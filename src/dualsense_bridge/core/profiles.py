@@ -387,7 +387,11 @@ class CommandArbiter:
     ) -> None:
         """Set or replace a priority layer (with optional TTL expiry)."""
         ts = time.monotonic() if now is None else now
-        expires = (ts + ttl_seconds) if ttl_seconds is not None and ttl_seconds > 0 else None
+        expires = (
+            (ts + ttl_seconds)
+            if source != "DEFAULT" and ttl_seconds is not None and ttl_seconds > 0
+            else None
+        )
         self._slots[source] = ArbitrationSlot(
             source=source,
             label=label or source.lower(),

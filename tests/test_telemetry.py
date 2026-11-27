@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import math
 import pathlib
+import random
 import socket
 import struct
+import sys
+from typing import Any
 
 import pytest
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.protocol.constants import TriggerOpcode
-from dualsense_bridge.telemetry.models import TelemetryFrame, map_telemetry_to_output
+from dualsense_bridge.telemetry.models import (
+    TelemetryFrame,
+    TelemetrySource,
+    clamp_unit,
+    finite_float,
+    map_telemetry_to_output,
+)
 from dualsense_bridge.telemetry.parsers import (
     AC_PHYSICS_FULL_LEN,
     BEAMNG_LIGHT_ABS,
@@ -28,9 +38,15 @@ from dualsense_bridge.telemetry.parsers import (
     parse_ac_evo_physics,
     parse_ac_physics,
     parse_beamng_outgauge,
+    parse_f1_header,
     parse_forza_packet,
 )
-from dualsense_bridge.telemetry.receivers import TelemetryManager
+from dualsense_bridge.telemetry.receivers import (
+    TelemetryManager,
+    _get_kernel32_shm,
+    drain_udp_socket,
+    read_win32_shared_memory,
+)
 from dualsense_bridge.transport.mock import MockDualSenseTransport
 
 
@@ -357,5 +373,429 @@ class TestTelemetryReceiversAndEngine:
                 assert dispatched == ["forza"]
             finally:
                 await mgr.stop()
+
+        asyncio.run(_run())
+
+
+@pytest.mark.unit
+class TestTelemetryTortureSuite:
+    """Exhaustive boundary, fuzz, NaN/Inf, SHM, UDP, and resilience tests for telemetry/."""
+
+    def test_models_sanitization_and_all_mapping_regimes(self) -> None:
+        # finite_float & clamp_unit boundaries
+        assert finite_float(3.5) == 3.5
+        assert finite_float(math.nan, 7.0) == 7.0
+        assert finite_float(math.inf, -1.0) == -1.0
+        assert finite_float(-math.inf, 2.0) == 2.0
+        assert clamp_unit(-0.1) == 0.0 and clamp_unit(0.4) == 0.4 and clamp_unit(1.5) == 1.0
+        assert clamp_unit(math.nan) == 0.0 and clamp_unit(math.inf) == 0.0
+
+        # Lightbar regimes: handbrake cyan, emerald, amber, red shift, max_rpm<=100 fallback
+        f_hb = TelemetryFrame(source="forza", handbrake=True, shift_light=True, rpm=7900)
+        assert f_hb.to_dict()["handbrake"] is True
+        assert map_telemetry_to_output(f_hb).lightbar_rgb == (56, 189, 248)
+
+        # Low RPM emerald + resting brake (<=0.03) + low speed throttle feedback + 0 rumble
+        cmd_idle = map_telemetry_to_output(
+            TelemetryFrame(source="forza", rpm=2000, max_rpm=8000, speed_kmh=20, brake=0.01)
+        )
+        assert cmd_idle.lightbar_rgb == (16, 185, 129)
+        assert cmd_idle.left_trigger is not None and cmd_idle.left_trigger.mode == "feedback"
+        assert cmd_idle.left_trigger.position == 2 and cmd_idle.left_trigger.strength == 2
+        assert cmd_idle.right_trigger is not None and cmd_idle.right_trigger.mode == "feedback"
+        assert cmd_idle.enable_rumble is False
+        assert cmd_idle.motor_left == 0 and cmd_idle.motor_right == 0
+
+        # Progressive hydraulic brake ramp (0.03 < brake <= 1.0, no ABS) + amber RPM + kerb throttle
+        cmd_prog = map_telemetry_to_output(
+            TelemetryFrame(
+                source="ac_acc",
+                rpm=6000,
+                max_rpm=8000,
+                brake=0.6,
+                brake_pressure=0.8,
+                kerb_vibration=0.5,
+                impact_g=2.0,
+            )
+        )
+        assert cmd_prog.lightbar_rgb == (245, 158, 11)
+        assert cmd_prog.left_trigger is not None and cmd_prog.left_trigger.mode == "feedback"
+        assert cmd_prog.left_trigger.zones is not None and len(cmd_prog.left_trigger.zones) == 10
+        assert cmd_prog.left_trigger.zones[-1] > cmd_prog.left_trigger.zones[0]
+        assert cmd_prog.right_trigger is not None and cmd_prog.right_trigger.mode == "vibration"
+        assert cmd_prog.enable_rumble is True
+        assert cmd_prog.motor_left > 0 and cmd_prog.motor_right > 0
+
+        # Brake lockup via slip (without abs_active flag) + abs_vibration alone + max_rpm=0 fallback
+        cmd_lock = map_telemetry_to_output(
+            TelemetryFrame(
+                source="forza",
+                rpm=7200,
+                max_rpm=0.0,
+                brake=0.5,
+                wheel_slip_front=0.8,
+                throttle=0.5,
+                wheel_slip_rear=0.8,
+            )
+        )
+        assert cmd_lock.lightbar_rgb == (239, 68, 68)  # 7200/8000 = 0.90 >= 0.88
+        assert cmd_lock.left_trigger is not None and cmd_lock.left_trigger.mode == "vibration"
+        assert cmd_lock.right_trigger is not None and cmd_lock.right_trigger.mode == "vibration"
+
+        cmd_absvib = map_telemetry_to_output(
+            TelemetryFrame(source="ac_acc", abs_vibration=0.4, shift_light=True, rpm=1000)
+        )
+        assert cmd_absvib.lightbar_rgb == (239, 68, 68)
+        assert cmd_absvib.left_trigger is not None and cmd_absvib.left_trigger.mode == "vibration"
+
+        # NaN/Inf TelemetryFrame torture: no OverflowError and no false-triggered ABS/TC
+        cmd_inf = map_telemetry_to_output(
+            TelemetryFrame(
+                source="forza",
+                rpm=math.nan,
+                max_rpm=math.nan,
+                speed_kmh=math.inf,
+                brake=math.inf,
+                brake_pressure=math.nan,
+                throttle=math.inf,
+                wheel_slip_front=0.9,
+                wheel_slip_rear=math.inf,
+                kerb_vibration=math.nan,
+                abs_vibration=math.inf,
+                impact_g=math.inf,
+            )
+        )
+        assert 0 <= cmd_inf.motor_left <= 255 and 0 <= cmd_inf.motor_right <= 255
+        # brake=Inf sanitizes to 0.0 -> must NOT trigger brake lockup vibration
+        assert cmd_inf.left_trigger is not None and cmd_inf.left_trigger.mode == "feedback"
+        assert cmd_inf.right_trigger is not None and cmd_inf.right_trigger.mode == "feedback"
+
+    def test_forza_f1_ac_beamng_parsers_boundary_and_fuzz(self) -> None:
+        # Forza invalid lengths & extreme values
+        for bad_len in (0, 1, 231, 233, 310, 312, 323, 325, 330, 332, 512):
+            assert parse_forza_packet(bytes(bad_len)) is None
+
+        # Forza handbrake threshold (20=False, 21=True), negative speed/rpm, low max_rpm, Inf impact
+        p_hb20 = _make_forza_packet(
+            324, handbrake=20, speed_ms=-10.0, rpm=-500.0, max_rpm=50.0, gear=255
+        )
+        f_hb20 = parse_forza_packet(p_hb20)
+        assert f_hb20 is not None and f_hb20.handbrake is False and f_hb20.speed_kmh == 0.0
+        assert f_hb20.rpm == 0.0 and f_hb20.max_rpm == 1000.0 and f_hb20.gear == 255
+
+        p_hb21 = bytearray(_make_forza_packet(331, handbrake=21, accel=255, brake=0, slip_r=0.9))
+        struct.pack_into("<3f", p_hb21, 20, math.nan, math.inf, -math.inf)
+        f_hb21 = parse_forza_packet(bytes(p_hb21))
+        assert f_hb21 is not None and f_hb21.handbrake is True and f_hb21.tc_active is True
+        assert f_hb21.impact_g == 0.0
+
+        # Deterministic fuzzing of Forza packets across all 4 valid sizes (200 packets)
+        rng = random.Random(20260401)  # noqa: S311
+        for length in (232, 311, 324, 331):
+            for _ in range(50):
+                raw = rng.randbytes(length)
+                frame = parse_forza_packet(raw)
+                assert frame is not None
+                assert math.isfinite(frame.speed_kmh) and math.isfinite(frame.rpm)
+                assert math.isfinite(frame.impact_g)
+                cmd = map_telemetry_to_output(frame)
+                assert 0 <= cmd.motor_left <= 255 and 0 <= cmd.motor_right <= 255
+
+        # F1 header boundaries: short, format < 2023, player_idx out of range (2025 vs 2026)
+        assert parse_f1_header(b"\x00" * 28) is None
+        bad_fmt = bytearray(F1_HEADER_LEN)
+        struct.pack_into("<H", bad_fmt, 0, 2022)
+        assert parse_f1_header(bytes(bad_fmt)) is None
+
+        hdr25_oor = bytearray(F1_HEADER_LEN)
+        struct.pack_into("<H", hdr25_oor, 0, 2025)
+        hdr25_oor[27] = 22  # max is 21 pre-2026
+        assert parse_f1_header(bytes(hdr25_oor)) is None
+        hdr25_oor[27] = 21
+        assert parse_f1_header(bytes(hdr25_oor)) is not None
+
+        hdr26_oor = bytearray(F1_HEADER_LEN)
+        struct.pack_into("<H", hdr26_oor, 0, 2026)
+        hdr26_oor[27] = 24  # max is 23 in 2026+
+        assert parse_f1_header(bytes(hdr26_oor)) is None
+        hdr26_oor[27] = 23
+        assert parse_f1_header(bytes(hdr26_oor)) is not None
+
+        # F1 assembler edge cases: invalid header, short Packet 13, short Packet 6, NaN/Inf floats
+        asm = F1TelemetryAssembler()
+        assert asm.ingest(b"\x00" * 10) is None
+        short_p13 = bytearray(F1_HEADER_LEN + 95)
+        struct.pack_into("<H", short_p13, 0, 2025)
+        short_p13[6] = F1_PACKET_MOTION_EX
+        assert asm.ingest(bytes(short_p13)) is None
+
+        short_p6 = bytearray(F1_HEADER_LEN + 19)
+        struct.pack_into("<H", short_p6, 0, 2025)
+        short_p6[6] = F1_PACKET_CAR_TELEMETRY
+        assert asm.ingest(bytes(short_p6)) is None
+
+        # Packet 13 with NaN/Inf in slip ratios & high slip angle (dominates slip ratio)
+        p13_nan = bytearray(_make_f1_packet13(2026, slip_rear=0.0, slip_front=0.0))
+        struct.pack_into(
+            "<4f", p13_nan, F1_HEADER_LEN + 64, math.nan, math.inf, -math.inf, math.nan
+        )
+        struct.pack_into("<4f", p13_nan, F1_HEADER_LEN + 80, 0.2, 0.2, 0.9, 0.9)
+        assert asm.ingest(bytes(p13_nan)) is None
+
+        # Packet 6 with Inf brake/throttle must sanitize cleanly AND NOT false-trigger abs_active!
+        p6_inf = bytearray(_make_f1_packet6(2026, player_idx=0, drs=1, rev_pct=87))
+        struct.pack_into("<3f", p6_inf, F1_HEADER_LEN + 2, math.inf, math.nan, math.inf)
+        struct.pack_into("<b", p6_inf, F1_HEADER_LEN + 15, -1)  # reverse gear
+        f_inf = asm.ingest(bytes(p6_inf))
+        assert f_inf is not None
+        assert f_inf.gear == -1 and f_inf.shift_light is False
+        assert f_inf.throttle == 0.0 and f_inf.brake == 0.0
+        assert f_inf.abs_active is False and f_inf.tc_active is False
+
+        # AC/ACC progressive buffer lengths (256B, 656B, 732B, 800B), pkt_id=0, non-finite floats
+        assert parse_ac_physics(bytes(255)) is None
+        ac256 = bytearray(256)
+        struct.pack_into("<i", ac256, 0, 0)  # paused
+        struct.pack_into("<2f", ac256, 4, math.nan, math.inf)
+        struct.pack_into("<2i", ac256, 16, 0, -200)  # R gear, negative RPM
+        struct.pack_into("<f", ac256, 28, -50.0)
+        f_256 = parse_ac_physics(bytes(ac256))
+        assert f_256 is not None and f_256.is_race_on is False
+        assert f_256.gear == -1 and f_256.rpm == 0.0 and f_256.speed_kmh == 0.0
+
+        ac656 = bytearray(656)
+        struct.pack_into("<i", ac656, 0, 5)
+        struct.pack_into("<4f", ac656, 640, 0.85, 0.85, 0.4, 0.4)
+        f_656 = parse_ac_physics(bytes(ac656))
+        assert f_656 is not None and f_656.wheel_slip_front == pytest.approx(0.85, abs=0.01)
+
+        ac732 = bytearray(732)
+        struct.pack_into("<i", ac732, 0, 6)
+        struct.pack_into("<4f", ac732, 716, math.nan, 0.77, 0.2, 0.3)
+        f_732 = parse_ac_physics(bytes(ac732))
+        assert f_732 is not None and f_732.brake_pressure == pytest.approx(0.77, abs=0.01)
+
+        # BeamNG OutGauge: 91B rejected, NaN/Inf sanitized, individual show_lights flags
+        assert parse_beamng_outgauge(bytes(91)) is None
+        b_nan = _make_beamng_outgauge(speed_ms=math.nan, rpm=-100.0, show_lights=0x8000)
+        f_bn = parse_beamng_outgauge(b_nan)
+        assert f_bn is not None and f_bn.speed_kmh == 0.0 and f_bn.rpm == 0.0
+        assert not (f_bn.abs_active or f_bn.tc_active or f_bn.handbrake or f_bn.shift_light)
+
+        for flag, attr in (
+            (BEAMNG_LIGHT_ABS, "abs_active"),
+            (BEAMNG_LIGHT_TC, "tc_active"),
+            (BEAMNG_LIGHT_HANDBRAKE, "handbrake"),
+            (BEAMNG_LIGHT_SHIFT, "shift_light"),
+        ):
+            fb = parse_beamng_outgauge(_make_beamng_outgauge(show_lights=flag))
+            assert fb is not None and getattr(fb, attr) is True
+
+    def test_win32_shm_reader_and_drain_udp_error_paths(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Real Windows non-existent SHM name returns None (strictly read-only!)
+        if sys.platform == "win32":
+            assert _get_kernel32_shm() is not None
+            assert read_win32_shared_memory(r"Local\dualsense_nonexistent_shm_test_999", 64) is None
+
+        # Mocked kernel32 covering OpenFileMappingW=0, MapViewOfFile=0, and valid mapped read
+        backing = ctypes.create_string_buffer(b"AC_PHYSICS_TEST_DATA" + b"\x00" * 44, 64)
+        calls: list[str] = []
+
+        class _FakeK32Shm:
+            def __init__(self, *, open_h: int, view_ptr: int) -> None:
+                self.open_h = open_h
+                self.view_ptr = view_ptr
+
+            def OpenFileMappingW(self, _access: int, _inherit: bool, _name: str) -> int:  # noqa: N802
+                calls.append("open")
+                return self.open_h
+
+            def MapViewOfFile(self, _h: int, _a: int, _hi: int, _lo: int, _sz: int) -> int:  # noqa: N802
+                calls.append("map")
+                return self.view_ptr
+
+            def UnmapViewOfFile(self, _v: int) -> bool:  # noqa: N802
+                calls.append("unmap")
+                return True
+
+            def CloseHandle(self, _h: int) -> bool:  # noqa: N802
+                calls.append("close")
+                return True
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm",
+            lambda: _FakeK32Shm(open_h=0, view_ptr=0),
+        )
+        assert read_win32_shared_memory("Local\\test", 64) is None
+        assert calls == ["open"]
+
+        calls.clear()
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm",
+            lambda: _FakeK32Shm(open_h=123, view_ptr=0),
+        )
+        assert read_win32_shared_memory("Local\\test", 64) is None
+        assert calls == ["open", "map", "close"]
+
+        calls.clear()
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm",
+            lambda: _FakeK32Shm(open_h=123, view_ptr=ctypes.addressof(backing)),
+        )
+        data = read_win32_shared_memory("Local\\test", 20)
+        assert data == b"AC_PHYSICS_TEST_DATA"
+        assert calls == ["open", "map", "unmap", "close"]
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert read_win32_shared_memory("Local\\test", 20) is None
+
+        # drain_udp_socket handles OSError gracefully
+        class _ErrSock:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def recvfrom(self, _bufsize: int) -> tuple[bytes, tuple[str, int]]:
+                self.n += 1
+                if self.n == 1:
+                    return b"pkt1", ("127.0.0.1", 1234)
+                raise OSError("socket reset")
+
+        assert drain_udp_socket(_ErrSock(), max_packets=5) == [b"pkt1"]  # type: ignore[arg-type]
+
+    def test_telemetry_manager_lifecycle_bind_fail_resilience_and_simulate(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def _run() -> None:
+            # 1. Start/stop/restart idempotency, negative port skip, UDP bind failure warning
+            blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            blocker.bind(("127.0.0.1", 0))
+            busy_port = int(blocker.getsockname()[1])
+            try:
+                mgr = TelemetryManager(
+                    forza_port=busy_port,
+                    f1_port=0,
+                    beamng_port=-1,  # explicitly disabled
+                    shm_reader=lambda _n, _s: None,
+                )
+                assert mgr.is_running is False
+                await mgr.stop()  # stop before start is idempotent
+                st1 = await mgr.start(poll_hz=60.0)
+                assert mgr.is_running is True
+                assert "f1" in mgr.bound_ports and "beamng" not in mgr.bound_ports
+                assert any("forza" in w for w in st1["warnings"])
+
+                # Double start returns current status without rebinding
+                f1_port_before = mgr.bound_ports["f1"]
+                st2 = await mgr.start(poll_hz=60.0)
+                assert mgr.bound_ports["f1"] == f1_port_before
+                assert st2["running"] is True
+
+                await mgr.stop()
+                assert mgr.is_running is False
+                await mgr.stop()  # double stop is idempotent
+
+                # Restart cleanly and exercise dispatch with on_frame=None
+                await mgr.start(poll_hz=60.0)
+                assert mgr.is_running is True
+                mgr.simulate_frame("forza")
+                await mgr.stop()
+            finally:
+                blocker.close()
+
+            # 2. Live UDP F1 + BeamNG + malformed datagrams + SHM edge cases + callback exception!
+            shm_data: dict[str, bytes | None] = {
+                r"Local\acpmf_physics": None,
+                r"Local\acevo_pmf_physics": None,
+            }
+            seen: list[str] = []
+            fail_next = [True]
+
+            def _flaky_callback(frame: TelemetryFrame, _cmd: Any) -> None:
+                if fail_next[0]:
+                    fail_next[0] = False
+                    raise RuntimeError("downstream boom")
+                seen.append(frame.source)
+
+            mgr2 = TelemetryManager(
+                on_frame=_flaky_callback,
+                forza_port=0,
+                f1_port=0,
+                beamng_port=0,
+                shm_reader=lambda n, _s: shm_data.get(n),
+            )
+            await mgr2.start(poll_hz=120.0)
+            try:
+                # Callback exception during ingest_raw_udp MUST NOT crash manager or _poll_loop!
+                with caplog.at_level("WARNING"):
+                    f_f1 = mgr2.ingest_raw_udp("f1", _make_f1_packet6(2025))
+                assert f_f1 is not None
+                assert any("on_frame callback failed" in r.message for r in caplog.records)
+                assert mgr2.is_running is True
+                assert mgr2._task is not None and not mgr2._task.done()
+
+                # Direct ingest_raw_udp for beamng (valid + malformed) and forza (malformed)
+                assert mgr2.ingest_raw_udp("beamng", b"\x00" * 10) is None
+                assert mgr2.ingest_raw_udp("forza", b"\x00" * 10) is None
+                assert mgr2.ingest_raw_udp("beamng", _make_beamng_outgauge()) is not None
+
+                # Live loopback UDP F1 valid + BeamNG valid + malformed datagrams
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.sendto(b"garbage", ("127.0.0.1", mgr2.bound_ports["forza"]))
+                    s.sendto(
+                        _make_f1_packet6(2026, player_idx=1),
+                        ("127.0.0.1", mgr2.bound_ports["f1"]),
+                    )
+                    s.sendto(
+                        _make_beamng_outgauge(show_lights=BEAMNG_LIGHT_ABS),
+                        ("127.0.0.1", mgr2.bound_ports["beamng"]),
+                    )
+                    s.sendto(b"short", ("127.0.0.1", mgr2.bound_ports["beamng"]))
+                await asyncio.sleep(0.05)
+                assert mgr2._task is not None and not mgr2._task.done()
+                st_live = mgr2.get_status()
+                assert st_live["packets_by_source"]["f1"] >= 2
+
+                # SHM edge cases: corrupt short SHM (4..255B with pkt_id > 0) MUST NOT poison pkt_id
+                shm_data[r"Local\acpmf_physics"] = struct.pack("<i", 10) + bytes(20)
+                assert mgr2.poll_once() is None
+                # Now valid 800B arrives with same pkt_id=10 -> MUST be parsed & dispatched!
+                shm_data[r"Local\acpmf_physics"] = _make_ac_800b(pkt_id=10)
+                f_ac10 = mgr2.poll_once()
+                assert f_ac10 is not None and f_ac10.source == "ac_acc"
+                # Same pkt_id=10 repeated -> deduplicated (returns None)
+                assert mgr2.poll_once() is None
+                # Short < 4B SHM while active -> emits pause frame
+                shm_data[r"Local\acpmf_physics"] = b"\x00"
+                f_pause = mgr2.poll_once()
+                assert f_pause is not None and f_pause.source == "ac_acc"
+                assert f_pause.is_race_on is False
+                # pkt_id == 0 while already inactive -> ignored
+                shm_data[r"Local\acpmf_physics"] = _make_ac_800b(pkt_id=0)
+                assert mgr2.poll_once() is None
+
+                # simulate_frame across EVERY supported TelemetrySource
+                sources: tuple[TelemetrySource, ...] = ("forza", "f1", "ac_acc", "ac_evo", "beamng")
+                for src in sources:
+                    sim_f, sim_cmd = mgr2.simulate_frame(
+                        src,
+                        is_race_on=True,
+                        rpm=7500.0,
+                        max_rpm=8000.0,
+                        abs_active=True,
+                        tc_active=True,
+                        kerb_vibration=0.3,
+                    )
+                    assert sim_f.source == src and sim_f.format_tag == f"{src}_simulated"
+                    assert sim_f.shift_light is True
+                    assert sim_cmd.left_trigger is not None
+                # simulate_frame with max_rpm=0 and is_race_on=False
+                sim_off, cmd_off = mgr2.simulate_frame("forza", is_race_on=False, max_rpm=0.0)
+                assert sim_off.shift_light is False and sim_off.is_race_on is False
+                assert cmd_off.left_trigger is not None and cmd_off.left_trigger.mode == "off"
+            finally:
+                await mgr2.stop()
 
         asyncio.run(_run())

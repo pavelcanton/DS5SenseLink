@@ -9,18 +9,27 @@ import json
 import socket
 import struct
 import wave
+from dataclasses import replace
 
 import pytest
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.mods.dsx_udp import (
+    MAX_UDP_PACKET_BYTES,
     DsxInstructionType,
     DsxTriggerMode,
     DsxUdpServer,
+    _DsxDatagramProtocol,
     process_dsx_packet,
     translate_dsx_trigger,
 )
-from dualsense_bridge.protocol.constants import MuteLedMode, TriggerOpcode
+from dualsense_bridge.protocol.constants import (
+    DANGEROUS_TRIGGER_OPCODES,
+    DEPRECATED_TRIGGER_OPCODES,
+    DUALSENSE_EDGE_PID,
+    MuteLedMode,
+    TriggerOpcode,
+)
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
 from dualsense_bridge.transport.mock import MockDualSenseTransport
 
@@ -298,5 +307,294 @@ def test_dsx_udp_server_live_localhost_roundtrip() -> None:
                 client.close()
         finally:
             await server.stop()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.unit
+class TestDsxUdpTorture:
+    def test_all_19_trigger_modes_and_custom_opcodes_and_firewall(self) -> None:
+        # Every single DsxTriggerMode 0..18 produces a valid, encodable 11-byte TriggerEffect
+        for mode in DsxTriggerMode:
+            extra: list[object]
+            if mode == DsxTriggerMode.CUSTOM_TRIGGER_VALUE:
+                extra = [0x21, 2, 6]
+            else:
+                extra = [1, 6, 4, 7, 15, 3]
+            eff = translate_dsx_trigger(int(mode), extra)
+            block = eff.encode(allow_unofficial=True)
+            assert len(block) == 11
+
+        # Empty extra uses safe defaults for every parameterized mode
+        for mode in (
+            DsxTriggerMode.RESISTANCE,
+            DsxTriggerMode.BOW,
+            DsxTriggerMode.GALLOPING,
+            DsxTriggerMode.SEMI_AUTOMATIC_GUN,
+            DsxTriggerMode.AUTOMATIC_GUN,
+            DsxTriggerMode.VIBRATE_TRIGGER,
+            DsxTriggerMode.MACHINE,
+            DsxTriggerMode.CUSTOM_TRIGGER_VALUE,
+        ):
+            eff_def = translate_dsx_trigger(int(mode), [])
+            assert len(eff_def.encode(allow_unofficial=True)) == 11
+
+        # Extreme out-of-range parameters are clamped safely without TriggerEffect ValueError
+        for extreme in ([-999, -999, -999, -999, -999, -999], [999, 999, 999, 999, 999, 999]):
+            for mode in (
+                DsxTriggerMode.RESISTANCE,
+                DsxTriggerMode.BOW,
+                DsxTriggerMode.GALLOPING,
+                DsxTriggerMode.SEMI_AUTOMATIC_GUN,
+                DsxTriggerMode.AUTOMATIC_GUN,
+                DsxTriggerMode.MACHINE,
+            ):
+                eff_cl = translate_dsx_trigger(int(mode), extreme)
+                assert len(eff_cl.encode(allow_unofficial=True)) == 11
+
+        # All 7 allowed custom opcodes via CUSTOM_TRIGGER_VALUE
+        custom_cases = [
+            ([], "off"),
+            ([0x05], "off"),
+            ([0x21, 3, 7], "feedback"),
+            ([0x22, 1, 5, 4, 6], "bow"),
+            ([0x23, 1, 8, 2, 6, 12], "galloping"),
+            ([0x25, 2, 6, 7], "weapon"),
+            ([0x26, 3, 6, 35], "vibration"),
+            ([0x27, 1, 7, 2, 6, 25, 4], "machine"),
+        ]
+        for arr, expected_mode in custom_cases:
+            eff_c = translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, arr)
+            assert eff_c.mode == expected_mode
+            assert len(eff_c.encode(allow_unofficial=True)) == 11
+
+        # ALL dangerous, ALL deprecated, unknown, and out-of-range opcodes strictly rejected
+        blocked_opcodes = (
+            set(DANGEROUS_TRIGGER_OPCODES)
+            | set(DEPRECATED_TRIGGER_OPCODES)
+            | {0x00, 0x03, 0x20, 0x24, 0x28, 0x99, 0xFF, -1, 256}
+        )
+        for bad_op in sorted(blocked_opcodes):
+            with pytest.raises(UnsafeTriggerOpcodeError):
+                translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [bad_op, 1, 2, 3])
+
+        # Unsupported DsxTriggerMode raises ValueError
+        for bad_mode in (-1, 19, 999):
+            with pytest.raises(ValueError, match="Unsupported DSX TriggerMode"):
+                translate_dsx_trigger(bad_mode, [])
+
+    def test_all_instructions_variants_leds_status_edge_and_disconnected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine, _ = _make_engine()
+
+        # Left trigger update + left trigger threshold + all MIC_LED modes + all NEW_REV player LEDs
+        mic_cases = (
+            (0, MuteLedMode.ON),
+            (1, MuteLedMode.PULSE),
+            (2, MuteLedMode.OFF),
+            (99, MuteLedMode.OFF),
+        )
+        for dsx_mic, expected_led in mic_cases:
+            res = process_dsx_packet(
+                json.dumps({"Instructions": [{"Type": 5, "Parameters": [0, dsx_mic]}]}).encode(),
+                engine,
+            )
+            assert res.applied_count == 1
+            assert engine.get_snapshot()["output"]["mute_led"] == int(expected_led)
+
+        led_cases = (
+            (0, 0x04),
+            (1, 0x0A),
+            (2, 0x15),
+            (3, 0x1B),
+            (4, 0x1F),
+            (5, 0x00),
+            (99, 0x04),
+        )
+        for idx, mask in led_cases:
+            res = process_dsx_packet(
+                json.dumps({"instructions": [{"type": 6, "parameters": [0, idx]}]}).encode(),
+                engine,
+            )
+            assert res.applied_count == 1
+            assert engine.get_snapshot()["output"]["player_leds"] == mask
+
+        # Left trigger update + threshold boundaries + invalid trigger id on threshold
+        pkt = json.dumps(
+            {
+                "Instructions": [
+                    {"Type": 1, "Parameters": [0, 1, int(DsxTriggerMode.RIGID)]},
+                    {"Type": 4, "Parameters": [0, 2, 255]},
+                    {"Type": 4, "Parameters": [0, 0, 128]},  # Invalid trigger id 0
+                    {"Type": 9, "Parameters": [0]},  # Haptic defaults (128, 128)
+                    {"Type": 10, "Parameters": [0]},  # Empty base64 audio -> error caught
+                    {"Type": 10, "Parameters": [0, "!!!not-base64!!!"]},
+                ]
+            }
+        ).encode()
+        res_mix = process_dsx_packet(pkt, engine)
+        assert res_mix.applied_count == 3
+        assert len(res_mix.errors) == 3
+
+        # Status reply for DualSense Edge (PID 0x0DF2)
+        edge_mock = MockDualSenseTransport(wire_mode="bluetooth")
+        monkeypatch.setattr(
+            edge_mock,
+            "_info",
+            replace(edge_mock.device_info, pid=DUALSENSE_EDGE_PID, connection_mode="bluetooth"),
+        )
+        edge_mock.open()
+        edge_engine = DualSenseWorkbenchEngine(edge_mock, os_build=19045)
+        res_edge = process_dsx_packet(
+            json.dumps({"instructions": [{"type": 11, "parameters": None}]}).encode(),
+            edge_engine,
+        )
+        assert res_edge.status_reply is not None
+        assert res_edge.status_reply["Devices"][0]["DeviceType"] == "DUALSENSE_EDGE"
+        assert res_edge.status_reply["Devices"][0]["ConnectionType"] == "BLUETOOTH"
+
+        # Status reply when controller disconnected
+        edge_mock.close()
+        res_disc = process_dsx_packet(
+            json.dumps({"Instructions": [{"Type": 11}]}).encode(),
+            edge_engine,
+        )
+        assert res_disc.status_reply is not None
+        assert res_disc.status_reply["Status"] == "Disconnected"
+        assert res_disc.status_reply["isControllerConnected"] is False
+        assert res_disc.status_reply["Devices"] == []
+
+    def test_malformed_adversarial_packets_and_non_finite_float_regression(self) -> None:
+        engine, _ = _make_engine()
+
+        # Valid empty / missing instructions envelopes
+        for raw_ok in (b"{}", b'{"instructions": null}', b'{"Instructions": null}'):
+            res_ok = process_dsx_packet(raw_ok, engine)
+            assert res_ok.applied_count == 0 and res_ok.errors == ()
+
+        # Invalid encodings, non-dict roots, non-list instructions, non-dict items, schema bounds
+        invalid_payloads = [
+            b"\xff\xfe\x00",
+            b"[]",
+            b"123",
+            b'"hello"',
+            b"null",
+            b'{"instructions": "not-a-list"}',
+            b'{"Instructions": {}}',
+            b'{"instructions": [42]}',
+            json.dumps({"instructions": [{"type": -1, "parameters": []}]}).encode(),
+            json.dumps({"instructions": [{"type": 12, "parameters": []}]}).encode(),
+            json.dumps({"instructions": [{"type": 2, "parameters": [0] * 33}]}).encode(),
+            json.dumps({"instructions": [{"type": 0, "parameters": []}] * 65}).encode(),
+            # Non-standard JSON constants (Infinity / -Infinity / NaN) rejected cleanly!
+            b'{"instructions": [{"type": 2, "parameters": [0, Infinity, 0, 0]}]}',
+            b'{"instructions": [{"type": 2, "parameters": [0, -Infinity, 0, 0]}]}',
+            b'{"instructions": [{"type": 2, "parameters": [0, NaN, 0, 0]}]}',
+        ]
+        for raw in invalid_payloads:
+            res = process_dsx_packet(raw, engine)
+            assert res.applied_count == 0 and len(res.errors) == 1
+
+        # Regression: valid JSON overflow float 1e400 / -1e400 & bad param types never crash!
+        for raw_param_err in (
+            b'{"instructions": [{"type": 2, "parameters": [0, 1e400, 0, 0]}]}',
+            b'{"instructions": [{"type": 2, "parameters": [0, -1e400, 0, 0]}]}',
+            b'{"instructions": [{"type": 2, "parameters": [0, "bad", 0, 0]}]}',
+            b'{"instructions": [{"type": 2, "parameters": [0, null, 0, 0]}]}',
+            b'{"instructions": [{"type": 2, "parameters": [0, {}, 0, 0]}]}',
+        ):
+            res_p = process_dsx_packet(raw_param_err, engine)
+            assert res_p.applied_count == 0 and len(res_p.errors) == 1
+
+        # Exact 65_535 byte packet accepted vs 65_536 byte packet rejected
+        prefix = b'{"instructions":[]}'
+        exact_max = prefix + b" " * (MAX_UDP_PACKET_BYTES - len(prefix))
+        assert len(exact_max) == MAX_UDP_PACKET_BYTES
+        assert process_dsx_packet(exact_max, engine).errors == ()
+        over_max = exact_max + b" "
+        assert "64 KiB" in process_dsx_packet(over_max, engine).errors[0]
+
+    def test_server_loopback_validation_sendto_oserror_and_recent_events_cap(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        engine, _ = _make_engine()
+        for host in ("127.0.0.1", "localhost", "::1"):
+            srv = DsxUdpServer(engine, host=host, port=0)
+            assert srv.bound_port is None and not srv.is_running
+            # stop() before start() is a clean no-op
+            asyncio.run(srv.stop())
+
+        for bad_host in ("0.0.0.0", "::", "192.168.1.10", "example.com"):
+            with pytest.raises(ValueError, match="loopback"):
+                DsxUdpServer(engine, host=bad_host, port=0)
+
+        # _DsxDatagramProtocol handles sendto OSError cleanly without crashing
+        server = DsxUdpServer(engine, host="127.0.0.1", port=0)
+        proto = _DsxDatagramProtocol(server)
+
+        class _BrokenTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def sendto(self, _data: bytes, _addr: tuple[str, int]) -> None:
+                self.calls += 1
+                raise OSError("network unreachable")
+
+        broken = _BrokenTransport()
+        proto.connection_made(broken)  # type: ignore[arg-type]
+        status_pkt = json.dumps({"instructions": [{"type": 11, "parameters": [0]}]}).encode()
+        with caplog.at_level("WARNING"):
+            proto.datagram_received(status_pkt, ("127.0.0.1", 40000))
+        assert broken.calls == 1
+        assert "Failed sending DSX UDP status reply" in caplog.text
+
+        # Non-status packet produces None reply (sendto not called)
+        rgb_pkt = json.dumps({"instructions": [{"type": 2, "parameters": [0, 1, 2, 3]}]}).encode()
+        proto.datagram_received(rgb_pkt, ("127.0.0.1", 40001))
+        assert broken.calls == 1
+
+        # recent_events deque caps at 25 entries
+        for i in range(30):
+            server.handle_datagram(rgb_pkt, ("127.0.0.1", 41000 + i))
+        stats = server.get_stats()
+        assert stats["packets_received"] == 32
+        assert len(stats["recent_events"]) == 25
+
+
+@pytest.mark.integration
+def test_dsx_udp_live_loopback_bound_port_and_overflow_resilience() -> None:
+    async def _run() -> None:
+        engine, _ = _make_engine()
+        server = DsxUdpServer(engine, host="127.0.0.1", port=0)
+        assert server.bound_port is None
+        port = await server.start()
+        assert server.bound_port == port and port > 0
+        try:
+            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client.settimeout(1.0)
+            try:
+                # Send adversarial 1e400 float packet, then status query -> server stays alive!
+                client.sendto(
+                    b'{"instructions":[{"type":2,"parameters":[0,1e400,0,0]}]}',
+                    ("127.0.0.1", port),
+                )
+                client.sendto(
+                    json.dumps({"instructions": [{"type": 11, "parameters": [0]}]}).encode(),
+                    ("127.0.0.1", port),
+                )
+                await asyncio.sleep(0.05)
+                reply_bytes, _ = client.recvfrom(4096)
+                reply = json.loads(reply_bytes.decode("utf-8"))
+                assert reply["Status"] == "Connected"
+                stats = server.get_stats()
+                assert stats["packets_received"] == 2
+                assert stats["packets_rejected"] == 1
+            finally:
+                client.close()
+        finally:
+            await server.stop()
+            await server.stop()  # Idempotent second stop
+            assert server.bound_port is None and not server.is_running
 
     asyncio.run(_run())

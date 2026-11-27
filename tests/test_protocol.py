@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import struct
 import zlib
+from typing import Any, cast
 
 import pytest
 
 from dualsense_bridge.protocol.constants import (
+    ALLOWED_TRIGGER_OPCODES,
+    AUDIO_CONTROL2_DEFAULT,
+    AUDIO_CONTROL_SPEAKER_AND_HP,
+    AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
+    AUDIO_CONTROL_SPEAKER_ONLY,
     BT_CRC_HEADER_FEATURE_GET,
     BT_CRC_HEADER_FEATURE_SET,
     BT_CRC_HEADER_INPUT,
@@ -21,9 +27,12 @@ from dualsense_bridge.protocol.constants import (
     DANGEROUS_TRIGGER_OPCODES,
     DEPRECATED_TRIGGER_OPCODES,
     LIGHTBAR_SETUP_LIGHT_OUT,
+    OFFICIAL_TRIGGER_OPCODES,
+    UNOFFICIAL_EXTENDED_TRIGGER_OPCODES,
     USB_INPUT_REPORT_SIZE,
     USB_OUTPUT_REPORT_SIZE,
     BtTlvTag,
+    LedBrightness,
     MuteLedMode,
     TriggerOpcode,
     ValidFlag0,
@@ -32,6 +41,7 @@ from dualsense_bridge.protocol.constants import (
 )
 from dualsense_bridge.protocol.crc32 import (
     append_bt_crc32,
+    compute_bt_crc32,
     compute_bt_feature_get_crc32,
     compute_bt_feature_set_crc32,
     compute_bt_input_crc32,
@@ -42,8 +52,10 @@ from dualsense_bridge.protocol.reports import (
     BtMicPacket,
     InputState,
     OutputCommand,
+    _append_sized_tlv,
     build_bt_audio_sync,
     build_bt_output_report,
+    build_common_output_payload,
     build_usb_output_report,
     parse_bt_compat_input_report,
     parse_bt_input_report,
@@ -441,3 +453,456 @@ class TestInputAndOutputReports:
         with pytest.raises(ValueError, match="mic_volume"):
             OutputCommand(mic_volume=100)
         assert int(ValidFlag1.HAPTIC_LPF) == 0x20
+
+
+@pytest.mark.unit
+class TestProtocolTortureSuite:
+    """Exhaustive boundary, firewall, bit-packing, and error-injection tests for protocol/."""
+
+    def test_crc32_edge_cases_empty_slices_and_short_buffers(self) -> None:
+        # Empty payload leaves seed unchanged (masked to u32)
+        for seed in (
+            0,
+            0xFFFFFFFF,
+            BT_CRC_SEED_INPUT,
+            BT_CRC_SEED_OUTPUT,
+            BT_CRC_SEED_FEATURE_GET,
+            BT_CRC_SEED_FEATURE_SET,
+        ):
+            assert compute_bt_crc32(b"", seed) == (seed & 0xFFFFFFFF)
+
+        # Memoryview slice and bytearray produce identical CRC and do not mutate caller buffer
+        backing = bytearray(b"HEADER" + bytes(range(64)) + b"TAIL")
+        mv = memoryview(backing)[6:-4]
+        expected_crc = compute_bt_output_crc32(bytes(range(64)))
+        assert compute_bt_output_crc32(mv) == expected_crc
+        snap = bytes(backing)
+        signed = append_bt_crc32(backing, seed=BT_CRC_SEED_OUTPUT)
+        assert isinstance(signed, bytes)
+        assert bytes(backing) == snap
+        assert len(signed) == len(backing) + 4
+        assert verify_bt_crc32(signed, seed=BT_CRC_SEED_OUTPUT) is True
+
+        # Length boundary: 0..4 bytes always fail verification; 5 bytes (1B body + 4B CRC) works
+        for bad_len in range(5):
+            assert verify_bt_crc32(b"\x00" * bad_len, seed=BT_CRC_SEED_INPUT) is False
+        min_signed = append_bt_crc32(b"\x31", seed=BT_CRC_SEED_INPUT)
+        assert len(min_signed) == 5
+        assert verify_bt_crc32(min_signed, seed=BT_CRC_SEED_INPUT) is True
+        # Flipping any bit in the trailing CRC itself must fail verification
+        for bit_idx in range(4):
+            corrupted = bytearray(min_signed)
+            corrupted[1 + bit_idx] ^= 0x80
+            assert verify_bt_crc32(corrupted, seed=BT_CRC_SEED_INPUT) is False
+
+    def test_trigger_opcode_firewall_all_256_opcodes_and_out_of_range(self) -> None:
+        # Disjointness invariants on opcode sets
+        assert OFFICIAL_TRIGGER_OPCODES.isdisjoint(UNOFFICIAL_EXTENDED_TRIGGER_OPCODES)
+        assert ALLOWED_TRIGGER_OPCODES.isdisjoint(DEPRECATED_TRIGGER_OPCODES)
+        assert ALLOWED_TRIGGER_OPCODES.isdisjoint(DANGEROUS_TRIGGER_OPCODES)
+        assert DEPRECATED_TRIGGER_OPCODES.isdisjoint(DANGEROUS_TRIGGER_OPCODES)
+
+        # Out-of-byte-range values must always be rejected
+        for bad_op in (-256, -1, 256, 0x1000):
+            with pytest.raises(UnsafeTriggerOpcodeError, match="out of byte range"):
+                validate_trigger_opcode(bad_op, allow_unofficial=True)
+            with pytest.raises(UnsafeTriggerOpcodeError, match="out of byte range"):
+                validate_trigger_opcode(bad_op, allow_unofficial=False)
+
+        # Exhaustive scan of every single byte opcode 0x00..0xFF
+        for opcode in range(256):
+            raw_block = bytes([opcode] + [0] * 10)
+            if opcode in DANGEROUS_TRIGGER_OPCODES:
+                with pytest.raises(UnsafeTriggerOpcodeError, match="dangerous debug"):
+                    validate_trigger_opcode(opcode, allow_unofficial=True)
+                with pytest.raises(UnsafeTriggerOpcodeError, match="dangerous debug"):
+                    validate_raw_trigger_block(raw_block, allow_unofficial=False)
+            elif opcode in DEPRECATED_TRIGGER_OPCODES:
+                with pytest.raises(UnsafeTriggerOpcodeError, match="deprecated legacy"):
+                    validate_trigger_opcode(opcode, allow_unofficial=True)
+                with pytest.raises(UnsafeTriggerOpcodeError, match="deprecated legacy"):
+                    validate_raw_trigger_block(raw_block, allow_unofficial=False)
+            elif opcode in OFFICIAL_TRIGGER_OPCODES:
+                validate_trigger_opcode(opcode, allow_unofficial=True)
+                validate_trigger_opcode(opcode, allow_unofficial=False)
+                assert validate_raw_trigger_block(raw_block, allow_unofficial=False) == raw_block
+            elif opcode in UNOFFICIAL_EXTENDED_TRIGGER_OPCODES:
+                validate_trigger_opcode(opcode, allow_unofficial=True)
+                assert validate_raw_trigger_block(raw_block, allow_unofficial=True) == raw_block
+                with pytest.raises(UnsafeTriggerOpcodeError, match="not permitted"):
+                    validate_trigger_opcode(opcode, allow_unofficial=False)
+            else:
+                with pytest.raises(UnsafeTriggerOpcodeError, match="not permitted"):
+                    validate_trigger_opcode(opcode, allow_unofficial=True)
+                with pytest.raises(UnsafeTriggerOpcodeError, match="not permitted"):
+                    validate_raw_trigger_block(raw_block, allow_unofficial=True)
+
+        # Invalid block lengths (empty, 10B, 12B)
+        for bad_len in (0, 1, 10, 12, 20):
+            with pytest.raises(ValueError, match="11 bytes"):
+                validate_raw_trigger_block(bytes([TriggerOpcode.OFF]) + bytes(max(0, bad_len - 1))
+                                           if bad_len > 0 else b"")
+
+    def test_trigger_effect_exhaustive_boundaries_and_invalid_params(self) -> None:
+        # Zones validation: empty, short (9), long (11), negative, >8
+        for bad_zones in ((), (1,) * 9, (1,) * 11, (-1,) + (0,) * 9, (0,) * 9 + (9,)):
+            with pytest.raises(ValueError):
+                TriggerEffect(mode="feedback", zones=bad_zones)
+
+        # All-10 zones at max force (8) and min active force (1)
+        all_max = TriggerEffect(mode="feedback", zones=(8,) * 10).encode()
+        assert all_max[0] == TriggerOpcode.FEEDBACK
+        assert all_max[1] == 0xFF and all_max[2] == 0x03
+        assert struct.unpack_from("<I", all_max, 3)[0] == 0x3FFFFFFF
+        all_one = TriggerEffect(mode="feedback", zones=(1,) * 10).encode()
+        assert all_one[1] == 0xFF and all_one[2] == 0x03
+        assert struct.unpack_from("<I", all_one, 3)[0] == 0x00000000
+
+        # Parameter scalar range violations (negative and above max)
+        bad_kwargs: list[dict[str, Any]] = [
+            {"position": -1},
+            {"position": 10},
+            {"end_position": -1},
+            {"end_position": 10},
+            {"strength": -1},
+            {"strength": 9},
+            {"snap_force": -1},
+            {"snap_force": 9},
+            {"frequency": -1},
+            {"frequency": 256},
+            {"first_foot": -1},
+            {"first_foot": 8},
+            {"second_foot": -1},
+            {"second_foot": 8},
+            {"amplitude_a": -1},
+            {"amplitude_a": 8},
+            {"amplitude_b": -1},
+            {"amplitude_b": 8},
+            {"period": -1},
+            {"period": 256},
+            # Mode-specific bounds
+            {"mode": "weapon", "position": 8, "end_position": 9, "strength": 1},
+            {"mode": "weapon", "position": 7, "end_position": 9, "strength": 1},
+            {"mode": "bow", "position": 8, "end_position": 9, "strength": 1, "snap_force": 1},
+            {"mode": "bow", "position": 5, "end_position": 5, "strength": 1, "snap_force": 1},
+            {"mode": "bow", "position": 5, "end_position": 9, "strength": 1, "snap_force": 1},
+            {"mode": "galloping", "position": 9, "end_position": 9, "frequency": 1},
+            {"mode": "galloping", "position": 5, "end_position": 5, "frequency": 1},
+            {
+                "mode": "galloping",
+                "position": 1,
+                "end_position": 5,
+                "first_foot": 7,
+                "second_foot": 7,
+                "frequency": 1,
+            },
+            {
+                "mode": "galloping",
+                "position": 1,
+                "end_position": 5,
+                "first_foot": 4,
+                "second_foot": 4,
+                "frequency": 1,
+            },
+            {"mode": "machine", "position": 9, "end_position": 9, "frequency": 1},
+            {"mode": "machine", "position": 4, "end_position": 4, "frequency": 1},
+        ]
+        for kw in bad_kwargs:
+            with pytest.raises(ValueError):
+                TriggerEffect(**kw)
+
+        # Extreme VALID boundaries for every single allowed opcode
+        w_min = TriggerEffect(mode="weapon", position=2, end_position=3, strength=1)
+        w_max = TriggerEffect(mode="weapon", position=7, end_position=8, strength=8)
+        assert w_min.encode()[0:4] == bytes([TriggerOpcode.WEAPON, 0x0C, 0x00, 0])
+        assert w_max.encode()[0:4] == bytes([TriggerOpcode.WEAPON, 0x80, 0x01, 7])
+
+        b_min = TriggerEffect(mode="bow", position=0, end_position=1, strength=1, snap_force=1)
+        b_max = TriggerEffect(mode="bow", position=7, end_position=8, strength=8, snap_force=8)
+        assert b_min.encode()[0:4] == bytes([TriggerOpcode.BOW, 0x03, 0x00, 0x00])
+        assert b_max.encode()[0:4] == bytes([TriggerOpcode.BOW, 0x80, 0x01, 7 | (7 << 3)])
+
+        g_max = TriggerEffect(
+            mode="galloping",
+            position=8,
+            end_position=9,
+            first_foot=6,
+            second_foot=7,
+            frequency=255,
+        )
+        assert g_max.encode()[0:5] == bytes(
+            [TriggerOpcode.GALLOPING, 0x00, 0x03, 7 | (6 << 3), 255]
+        )
+
+        # Machine with one amplitude zero and the other non-zero is valid and active
+        m_a = TriggerEffect(
+            mode="machine", position=8, end_position=9, amplitude_a=7, amplitude_b=0,
+            frequency=255, period=255,
+        )
+        m_b = TriggerEffect(
+            mode="machine", position=0, end_position=1, amplitude_a=0, amplitude_b=7,
+            frequency=1, period=0,
+        )
+        assert m_a.encode()[0:6] == bytes([TriggerOpcode.MACHINE, 0x00, 0x03, 7, 255, 255])
+        assert m_b.encode()[0:6] == bytes([TriggerOpcode.MACHINE, 0x03, 0x00, 7 << 3, 1, 0])
+
+        # Vibration with all-zero custom zones falls back to OFF even when frequency > 0
+        vib_zero_zones = TriggerEffect(mode="vibration", zones=(0,) * 10, frequency=40)
+        assert vib_zero_zones.encode()[0] == TriggerOpcode.OFF
+        assert vib_zero_zones.sample_force_curve() == [0.0] * 10
+
+        # Unsupported runtime mode must be rejected by firewall (never fall through to machine!)
+        with pytest.raises(UnsafeTriggerOpcodeError, match="Unsupported trigger mode"):
+            TriggerEffect(mode=cast(Any, "unknown_mode"))
+
+    def test_sample_force_curve_all_modes_and_edge_cases(self) -> None:
+        assert TriggerEffect(mode="off").sample_force_curve() == [0.0] * 10
+
+        fb = TriggerEffect(mode="feedback", position=8, strength=4)
+        assert fb.sample_force_curve() == [0.0] * 8 + [0.5, 0.5]
+
+        vib = TriggerEffect(mode="vibration", position=9, strength=8, frequency=255)
+        assert vib.sample_force_curve() == [0.0] * 9 + [1.0]
+
+        wpn = TriggerEffect(mode="weapon", position=2, end_position=5, strength=4)
+        assert wpn.sample_force_curve() == [0.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert TriggerEffect(mode="weapon", strength=0).sample_force_curve() == [0.0] * 10
+
+        bow = TriggerEffect(mode="bow", position=2, end_position=5, strength=8, snap_force=4)
+        assert bow.sample_force_curve() == [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 0.0, 0.0, 0.0, 0.0]
+        bow_zero = TriggerEffect(mode="bow", strength=0, snap_force=4)
+        assert bow_zero.sample_force_curve() == [0.0] * 10
+
+        gal = TriggerEffect(mode="galloping", position=3, end_position=5, frequency=5)
+        assert gal.sample_force_curve() == [0.0, 0.0, 0.0, 0.75, 0.75, 0.75, 0.0, 0.0, 0.0, 0.0]
+
+        mach = TriggerEffect(
+            mode="machine", position=1, end_position=3, amplitude_a=0, amplitude_b=7, frequency=10
+        )
+        assert mach.sample_force_curve() == [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        mach_zero_amp = TriggerEffect(
+            mode="machine", position=1, end_position=3, amplitude_a=0, amplitude_b=0, frequency=10
+        )
+        assert mach_zero_amp.sample_force_curve() == [0.0] * 10
+
+    def test_output_command_all_audio_led_rumble_flags_and_validation(self) -> None:
+        # Full audio control, speaker mute, volumes, motor power reduction, smooth player LEDs
+        cmd = OutputCommand(
+            headphone_volume=127,
+            speaker_volume=0,
+            mic_volume=64,
+            audio_control=AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
+            audio_control2=AUDIO_CONTROL2_DEFAULT,
+            motor_power_reduction=0x34,
+            player_leds=0x1F,
+            player_leds_instant=False,
+            led_brightness=LedBrightness.LOW,
+            mute_led=MuteLedMode.ON,
+            lightbar_rgb=(0, 128, 255),
+        )
+        common = build_common_output_payload(cmd)
+        assert len(common) == 47
+        flag0, flag1, flag2 = common[0], common[1], common[38]
+        assert flag0 & ValidFlag0.HEADPHONE_VOLUME and common[4] == 127
+        assert flag0 & ValidFlag0.SPEAKER_VOLUME and common[5] == 0
+        assert flag0 & ValidFlag0.MIC_VOLUME and common[6] == 64
+        assert flag0 & ValidFlag0.AUDIO_CONTROL and common[7] == AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS
+        assert flag1 & ValidFlag1.MUTE_LED and common[8] == int(MuteLedMode.ON)
+        assert flag1 & ValidFlag1.MOTOR_POWER_REDUCTION and common[36] == 0x34
+        assert flag1 & ValidFlag1.AUDIO_CONTROL2 and common[37] == AUDIO_CONTROL2_DEFAULT
+        assert flag1 & ValidFlag1.PLAYER_INDICATORS
+        assert common[42] == int(LedBrightness.LOW)
+        assert common[43] == 0x1F  # instant=False -> bit 0x20 NOT set
+        assert flag1 & ValidFlag1.LIGHTBAR and common[44:47] == bytes([0, 128, 255])
+        # Rumble was not requested -> rumble flags must be clear
+        assert (flag0 & (ValidFlag0.COMPATIBLE_VIBRATION | ValidFlag0.HAPTICS_SELECT)) == 0
+        assert (flag2 & ValidFlag2.COMPATIBLE_VIBRATION2) == 0
+
+        # Speaker routing constants smoke-check
+        for route in (AUDIO_CONTROL_SPEAKER_AND_HP, AUDIO_CONTROL_SPEAKER_ONLY):
+            c = build_common_output_payload(OutputCommand(audio_control=route))
+            assert (c[0] & ValidFlag0.AUDIO_CONTROL) and c[7] == route
+
+        # preserve_audio_haptics: None -> flag2 set; True -> flag2 set; False -> flag2 clear
+        for preserve, expect_v2 in ((None, True), (True, True), (False, False)):
+            raw = build_usb_output_report(
+                OutputCommand(
+                    motor_left=50,
+                    motor_right=25,
+                    enable_rumble=False,
+                    preserve_audio_haptics=preserve,
+                )
+            )
+            assert (raw[1] & 0x03) == 0x03  # 0x01 | 0x02 ALWAYS paired
+            assert bool(raw[39] & ValidFlag2.COMPATIBLE_VIBRATION2) is expect_v2
+            assert raw[3] == 25 and raw[4] == 50
+
+        # Explicit enable_rumble=True with 0 motors still sends 0x01|0x02 + 0x04
+        stop_rumble = build_usb_output_report(OutputCommand(enable_rumble=True))
+        assert (stop_rumble[1] & 0x03) == 0x03
+        assert (stop_rumble[39] & ValidFlag2.COMPATIBLE_VIBRATION2) != 0
+        assert stop_rumble[3] == 0 and stop_rumble[4] == 0
+
+        # Validation error paths including audio_control, audio_control2, motor_power_reduction,
+        # negative values, and wrong lightbar_rgb tuple length
+        invalid_cmds: list[dict[str, Any]] = [
+            {"motor_left": -1},
+            {"motor_right": -1},
+            {"motor_right": 256},
+            {"lightbar_rgb": (-1, 0, 0)},
+            {"lightbar_rgb": (0, 0, 256)},
+            {"lightbar_rgb": (10, 20)},
+            {"lightbar_rgb": (10, 20, 30, 40)},
+            {"player_leds": -1},
+            {"player_leds": 32},
+            {"speaker_volume": -1},
+            {"speaker_volume": 256},
+            {"headphone_volume": -1},
+            {"headphone_volume": 128},
+            {"mic_volume": -1},
+            {"mic_volume": 65},
+            {"audio_control": -1},
+            {"audio_control": 256},
+            {"audio_control2": -1},
+            {"audio_control2": 256},
+            {"motor_power_reduction": -1},
+            {"motor_power_reduction": 256},
+        ]
+        for kw in invalid_cmds:
+            with pytest.raises(ValueError):
+                OutputCommand(**kw)
+
+    def test_bt_output_reports_0x39_seq_wraparound_and_tlv_limits(self) -> None:
+        cmd = OutputCommand(lightbar_rgb=(1, 2, 3))
+        # Verify full 0..255 sequence wraparound for BT output report seq nibble AND audio_sync byte
+        for seq in range(256):
+            r = build_bt_output_report(cmd, seq=seq, report_id=0x31)
+            assert r[1] == ((seq & 0x0F) << 4)
+            assert verify_bt_crc32(r, seed=BT_CRC_SEED_OUTPUT) is True
+            sync = build_bt_audio_sync(seq)
+            assert sync == bytes([0xFE, 0x40, 0x40, 0x40, 0x40, 0x40, seq])
+        assert build_bt_audio_sync(256)[-1] == 0x00
+
+        # 0x32 with include_state=False and no extra TLVs -> clean zero body + valid CRC
+        r32_empty = build_bt_output_report(cmd, report_id=0x32, include_state=False)
+        assert len(r32_empty) == BT_OUTPUT_REPORT_SIZES[0x32]
+        assert r32_empty[2:138] == bytes(136)
+        assert verify_bt_crc32(r32_empty, seed=BT_CRC_SEED_OUTPUT) is True
+
+        # 0x32 with audio_sync + state + haptics overflows 138B body (2+9+65+66 = 142 > 138)
+        sync = build_bt_audio_sync(1)
+        hap = bytes([0x7F] * 64)
+        opus = bytes([0x33] * 200)
+        with pytest.raises(ValueError, match="capacity"):
+            build_bt_output_report(
+                cmd, report_id=0x32, audio_sync=sync, haptics_tlv_64b=hap, include_state=True
+            )
+
+        # 0x39 (547B -> 543B body) fits sync + haptics + speaker_opus + headset_opus (no state)
+        r39 = build_bt_output_report(
+            cmd,
+            seq=15,
+            report_id=0x39,
+            audio_sync=sync,
+            haptics_tlv_64b=hap,
+            speaker_opus_200b=opus,
+            headset_opus_200b=opus,
+            include_state=False,
+        )
+        assert len(r39) == BT_OUTPUT_REPORT_SIZES[0x39]
+        assert r39[0] == 0x39 and r39[1] == 0xF0
+        assert verify_bt_crc32(r39, seed=BT_CRC_SEED_OUTPUT) is True
+
+        # 0x39 with ALL five TLVs (2+9+65+66+202+202 = 546 > 543) overflows cleanly
+        with pytest.raises(ValueError, match="capacity"):
+            build_bt_output_report(
+                cmd,
+                report_id=0x39,
+                audio_sync=sync,
+                haptics_tlv_64b=hap,
+                speaker_opus_200b=opus,
+                headset_opus_200b=opus,
+                include_state=True,
+            )
+
+        # Direct _append_sized_tlv > 255B payload guard
+        with pytest.raises(ValueError, match="exceeds 255 bytes"):
+            _append_sized_tlv(bytearray(300), 2, BtTlvTag.SPEAKER_OPUS, bytes(256), 300)
+
+    def test_input_report_parsing_exhaustive_battery_touch_sensors_and_errors(self) -> None:
+        # Exhaustive battery status nibbles 0x0..0xF across raw values 0, 5, 10, 15
+        for status_nibble in range(16):
+            for raw_level in (0, 5, 10, 15):
+                buf = bytearray(USB_INPUT_REPORT_SIZE)
+                buf[0] = 0x01
+                buf[53] = (status_nibble << 4) | raw_level
+                st = parse_usb_input_report(buf)
+                assert st.battery_raw == raw_level
+                if status_nibble in (0xA, 0xB, 0xF):
+                    assert st.battery_status == "error" and st.battery_percent == 0
+                elif status_nibble == 0x2:
+                    assert st.battery_status == "full" and st.battery_percent == 100
+                else:
+                    expected_status = {0x0: "discharging", 0x1: "charging"}.get(
+                        status_nibble, "unknown"
+                    )
+                    assert st.battery_status == expected_status
+                    assert st.battery_percent == min((raw_level + 1) * 10, 100)
+
+        # Signed extremes for gyro, accel, negative temperature, max u32 timestamp, dual touches,
+        # feedback status bytes, and all 5 plug_byte flags individually
+        buf = bytearray(USB_INPUT_REPORT_SIZE + 14)  # Oversized buffer accepted
+        buf[0] = 0x01
+        struct.pack_into("<6h", buf, 16, -32768, 32767, -1, 32767, -32768, 0)
+        struct.pack_into("<I", buf, 28, 0xFFFFFFFF)
+        struct.pack_into("<b", buf, 32, -40)
+        # Touch 0 active max 12-bit coords (4095, 4095), id=127
+        buf[33:37] = bytes([0x7F, 0xFF, 0xFF, 0xFF])
+        # Touch 1 active min coords (0, 0), id=0
+        buf[37:41] = bytes([0x00, 0x00, 0x00, 0x00])
+        buf[42] = 0xA5  # r2_feedback_status (payload[41])
+        buf[43] = 0x5A  # l2_feedback_status (payload[42])
+        buf[54] = 0x1F  # all 5 plug bits
+        st = parse_usb_input_report(buf)
+        assert st.gyro == (-32768, 32767, -1)
+        assert st.accel == (32767, -32768, 0)
+        assert st.sensor_timestamp == 0xFFFFFFFF
+        assert st.temperature == -40
+        assert st.touch_0.active is True and st.touch_0.contact_id == 127
+        assert st.touch_0.x == 4095 and st.touch_0.y == 4095
+        assert st.touch_1.active is True and st.touch_1.x == 0 and st.touch_1.y == 0
+        assert st.r2_feedback_status == 0xA5 and st.l2_feedback_status == 0x5A
+        assert (
+            st.headphones_connected
+            and st.mic_connected
+            and st.mic_muted
+            and st.usb_data
+            and st.usb_power
+        )
+
+        # BT compat 0x01 error paths (truncated & wrong ID) and seq/buttons_2 decoding
+        with pytest.raises(ValueError, match=">= 10 bytes"):
+            parse_bt_compat_input_report(bytes([0x01] + [0] * 8))
+        with pytest.raises(ValueError, match="0x01"):
+            parse_bt_compat_input_report(bytes([0x31] + [0] * 9))
+        compat_full = bytes([0x01, 1, 2, 3, 4, 0xF7, 0xAB, 0xFF, 88, 99])
+        st_c = parse_bt_compat_input_report(compat_full)
+        assert st_c.seq == 0x3F and st_c.buttons_2 == 0x03
+        assert st_c.usb_data is False and st_c.usb_power is False
+
+        # BT 0x31 with verify_crc=False returns BtMicPacket(crc_valid=False) and 12-bit max seq
+        bad_mic = bytearray(BT_INPUT_REPORT_SIZE)
+        bad_mic[0] = 0x31
+        bad_mic[1] = 0xF2  # high nibble 0xF, subtype 0x02
+        bad_mic[2] = 0xFF  # upper 8 bits -> sequence = 0xFFF = 4095
+        parsed_mic = parse_bt_input_report(bad_mic, verify_crc=False)
+        assert isinstance(parsed_mic, BtMicPacket)
+        assert parsed_mic.sequence == 0xFFF and parsed_mic.crc_valid is False
+
+        # BT 0x31 gameplay with verify_crc=False & bad CRC still parses cleanly
+        bad_gp = bytearray(BT_INPUT_REPORT_SIZE)
+        bad_gp[0] = 0x31
+        bad_gp[1] = 0x01
+        bad_gp[2] = 177
+        parsed_gp = parse_bt_input_report(bad_gp, verify_crc=False)
+        assert isinstance(parsed_gp, InputState) and parsed_gp.lx == 177

@@ -26,6 +26,10 @@ TriggerModeName = Literal[
 
 TriggerSide = Literal["left", "right"]
 
+_VALID_TRIGGER_MODES: frozenset[str] = frozenset(
+    {"off", "feedback", "weapon", "vibration", "bow", "galloping", "machine"}
+)
+
 
 class UnsafeTriggerOpcodeError(ValueError):
     """Raised when a dangerous (0xFC-0xFE), deprecated, or unknown trigger opcode is encountered."""
@@ -107,6 +111,8 @@ class TriggerEffect:
     zones: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.mode not in _VALID_TRIGGER_MODES:
+            raise UnsafeTriggerOpcodeError(f"Unsupported trigger mode: {self.mode}")
         if self.zones is not None:
             if len(self.zones) != 10:
                 raise ValueError(f"zones must have exactly 10 entries, got {len(self.zones)}")
@@ -164,9 +170,7 @@ class TriggerEffect:
             return self._encode_bow()
         if self.mode == "galloping":
             return self._encode_galloping()
-        if self.mode == "machine":
-            return self._encode_machine()
-        raise UnsafeTriggerOpcodeError(f"Unsupported trigger mode: {self.mode}")
+        return self._encode_machine()
 
     def _encode_feedback(self) -> bytes:
         zones = self._effective_zones()

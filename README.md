@@ -8,7 +8,7 @@
 [![Status: v0.2.0-beta](https://img.shields.io/badge/Status-v0.2.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.2.0-beta)
 
 > [!NOTE]
-> **Статус `v0.2.0-beta`:** Программная часть, USB/BT HID-протокол DualSense и CRC-32, WASAPI loopback-захват и потоковый рендер, парсеры Racing Telemetry, безопасность и откат Mod Hub, локальная защита Web UI (только loopback, CSP/CSRF/CSWSH) и живой 9-вкладочный интерфейс проверены (**106 тестов пройдено, покрытие 92%**). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты с реальных контроллеров и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Статус `v0.2.0-beta`:** Программная часть, USB/BT HID-протокол DualSense и CRC-32, WASAPI loopback-захват и потоковый рендер, парсеры Racing Telemetry, безопасность и откат Mod Hub, локальная защита Web UI (только loopback, CSP/CSRF/CSWSH) и живой 9-вкладочный интерфейс проверены (**269 тестов пройдено, покрытие 99.9% строк / 99.4% веток**). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты с реальных контроллеров и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

@@ -42,7 +42,7 @@ MAX_REDIRECT_HOPS: int = 5
 USER_AGENT: str = f"DualSense-Bridge/{__version__}"
 _LOGGER = logging.getLogger(__name__)
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
-_SHA256_HEX_RE = re.compile(r"\b([a-fA-F0-9]{64})\b")
+_GNU_SHA_RE = re.compile(r"^([a-fA-F0-9]{64})(?:[ \t]+\*?(.+))?$")
 _MANUAL_EXEC_EXTENSIONS = frozenset({".exe", ".msi", ".bat", ".cmd", ".ps1", ".rar", ".7z", ".uf2"})
 _STAGE_LOCKS_GUARD = threading.Lock()
 _STAGE_LOCKS: dict[str, threading.Lock] = {}
@@ -135,7 +135,7 @@ def sanitize_filename(name: str) -> str:
     return cleaned
 
 
-_OPENSSL_SHA_RE = re.compile(r"^SHA256\((.+?)\)\s*=\s*([a-fA-F0-9]{64})$", re.IGNORECASE)
+_OPENSSL_SHA_RE = re.compile(r"^SHA256\s*\((.+?)\)\s*=\s*([a-fA-F0-9]{64})$", re.IGNORECASE)
 
 
 def parse_sha256_manifest(
@@ -146,20 +146,29 @@ def parse_sha256_manifest(
 ) -> str | None:
     """Extract expected SHA-256 hex digest from SHA256SUMS or single-file .sha256 text."""
     raw_targets = [target_filename] if isinstance(target_filename, str) else list(target_filename)
-    targets = {pathlib.Path(t).name.lower() for t in raw_targets if t}
-    lines = [ln.strip() for ln in manifest_text.splitlines() if ln.strip()]
+    targets = {pathlib.Path(t.replace("\\", "/")).name.lower() for t in raw_targets if t}
+    lines = [
+        ln.strip()
+        for ln in manifest_text.lstrip("\ufeff").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
     for line in lines:
         ossl = _OPENSSL_SHA_RE.match(line)
-        if ossl and pathlib.Path(ossl.group(1).strip()).name.lower() in targets:
-            return ossl.group(2).lower()
-        match = _SHA256_HEX_RE.search(line)
+        if ossl:
+            fname = pathlib.Path(ossl.group(1).strip().replace("\\", "/")).name.lower()
+            if fname in targets:
+                return ossl.group(2).lower()
+            continue
+        match = _GNU_SHA_RE.match(line)
         if not match:
             continue
         digest = match.group(1).lower()
-        rest = line[match.end() :].strip().lstrip("*").strip()
-        if rest and pathlib.Path(rest).name.lower() in targets:
-            return digest
-        if allow_bare_hash and len(lines) == 1 and line == match.group(1):
+        rest_raw = match.group(2)
+        if rest_raw is not None:
+            rest = rest_raw.strip().lstrip("*").strip()
+            if rest and pathlib.Path(rest.replace("\\", "/")).name.lower() in targets:
+                return digest
+        elif allow_bare_hash and len(lines) == 1:
             return digest
     return None
 
@@ -181,7 +190,12 @@ class AiohttpSafeFetcher:
             if resp.status in (301, 302, 303, 307, 308):
                 return HttpResponseData(status=resp.status, headers=resp_headers, body=b"")
             content_len = resp_headers.get("content-length")
-            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+            if (
+                content_len
+                and content_len.isascii()
+                and content_len.isdigit()
+                and int(content_len) > max_bytes
+            ):
                 raise ValueError(f"Download exceeded safety limit of {max_bytes} bytes")
             chunks: list[bytes] = []
             total = 0
@@ -302,6 +316,18 @@ def _sanitize_batch_error(exc: Exception) -> str:
     return str(exc)
 
 
+def _parse_nexus_file_id(chosen: dict[str, Any], mod_id: str) -> int:
+    raw_id = chosen.get("file_id")
+    if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
+        raise ValueError(f"Invalid NexusMods file_id for {mod_id}")
+    if isinstance(raw_id, str) and (not raw_id.isascii() or not raw_id.isdigit()):
+        raise ValueError(f"Invalid NexusMods file_id for {mod_id}")
+    file_id = int(raw_id)
+    if file_id < 0:
+        raise ValueError(f"Invalid NexusMods file_id for {mod_id}")
+    return file_id
+
+
 class ModDownloader:
     """Secure allowlisted downloader staging mods into downloads/mods/<mod_id>/."""
 
@@ -370,15 +396,15 @@ class ModDownloader:
         if not isinstance(assets, list):
             raise ValueError(f"Invalid GitHub release payload for {entry.repo}")
         primary, checksum_asset = _select_github_assets(entry, assets)
-        raw_name = str(primary["name"])
+        raw_name = str(primary.get("name") or "")
         filename = sanitize_filename(raw_name)
-        asset_url = str(primary["browser_download_url"])
+        asset_url = str(primary.get("browser_download_url") or "")
 
         expected_sha: str | None = None
         if checksum_asset is not None:
-            chk_name = str(checksum_asset.get("name", ""))
+            chk_name = str(checksum_asset.get("name") or "")
             _, chk_bytes = await self._fetch_allowlisted(
-                str(checksum_asset["browser_download_url"]),
+                str(checksum_asset.get("browser_download_url") or ""),
                 headers={"User-Agent": USER_AGENT},
                 max_bytes=512 * 1024,
             )
@@ -414,12 +440,15 @@ class ModDownloader:
         files_json = json.loads(files_bytes.decode("utf-8"))
         if not isinstance(files_json, dict):
             raise ValueError(f"Invalid NexusMods files payload for {entry.id}")
-        files_list = [f for f in files_json.get("files", []) if isinstance(f, dict)]
+        raw_files = files_json.get("files", [])
+        if not isinstance(raw_files, list):
+            raise ValueError(f"Invalid NexusMods files payload for {entry.id}")
+        files_list = [f for f in raw_files if isinstance(f, dict)]
         if not files_list:
             raise ValueError(f"No files returned by NexusMods API for {entry.id}")
         main_files = [f for f in files_list if f.get("category_name") == "MAIN"]
         chosen = (main_files or files_list)[-1]
-        file_id = int(chosen["file_id"])
+        file_id = _parse_nexus_file_id(chosen, entry.id)
         filename = sanitize_filename(str(chosen.get("file_name") or f"{entry.id}.zip"))
         link_url = entry.release_api_url.replace(
             "/files.json", f"/files/{file_id}/download_link.json"

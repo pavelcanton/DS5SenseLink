@@ -180,6 +180,8 @@ def is_dualsense_instance_id(instance_id: str) -> bool:
 def _vtable_func(com_ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
     if not com_ptr:
         raise OSError("Null COM interface pointer")
+    if slot < 0:
+        raise OSError(f"Invalid COM vtable slot {slot}")
     vtable_ptr = ctypes.cast(com_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value
     if not vtable_ptr:
         raise OSError("Null COM vtable pointer")
@@ -416,6 +418,9 @@ def inspect_render_mix_format(
             f"DualSense WASAPI render requires native >= 4 channels, got {channels} "
             "(refusing AUTOCONVERTPCM downmix)."
         )
+    sample_rate = int(wfx.nSamplesPerSec)
+    if sample_rate <= 0:
+        raise ValueError(f"Invalid WASAPI render sample rate: {sample_rate}")
     tag = int(wfx.wFormatTag)
     bits = int(wfx.wBitsPerSample)
     sample_fmt: RenderSampleFormat

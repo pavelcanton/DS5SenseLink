@@ -97,6 +97,10 @@ def decode_base64_audio(
     default_sample_rate: int = USB_AUDIO_SAMPLE_RATE,
 ) -> PcmAudioBuffer:
     """Safely decode a base64 WAV (8/16/24-bit PCM) or raw 16-bit stereo PCM payload."""
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
+    if default_sample_rate <= 0:
+        raise ValueError(f"default_sample_rate must be positive, got {default_sample_rate}")
     compact = "".join(b64_data.split())
     if not compact:
         raise ValueError("Empty base64 audio payload")
@@ -127,6 +131,8 @@ def _decode_wav_bytes(raw: bytes) -> PcmAudioBuffer:
         raise ValueError(f"Only 8/16/24-bit PCM WAV is supported, got {sampwidth * 8}-bit")
     if channels not in (1, 2):
         raise ValueError(f"Only mono or stereo WAV is supported, got {channels} channels")
+    if sample_rate <= 0:
+        raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
     return _decode_raw_pcm(frames, sample_rate=sample_rate, channels=channels, sampwidth=sampwidth)
 
 
@@ -255,6 +261,8 @@ def build_wave_format_extensible_4ch(
     channels = USB_AUDIO_OUT_CHANNELS
     bits_per_sample = 16
     block_align = channels * (bits_per_sample // 8)
+    if sample_rate <= 0 or sample_rate * block_align > 0xFFFF_FFFF:
+        raise ValueError(f"Invalid sample_rate for WAVEFORMATEXTENSIBLE: {sample_rate}")
     avg_bytes_per_sec = sample_rate * block_align
     # KSDATAFORMAT_SUBTYPE_PCM GUID: 00000001-0000-0010-8000-00aa00389b71
     pcm_guid = bytes.fromhex("0100000000001000800000aa00389b71")

@@ -136,6 +136,10 @@ class OutputCommand:
             if not 0 <= val <= hi:
                 raise ValueError(f"{name} must be in [0, {hi}], got {val}")
         if self.lightbar_rgb is not None:
+            if len(self.lightbar_rgb) != 3:
+                raise ValueError(
+                    f"lightbar_rgb must have 3 channels (R, G, B), got {len(self.lightbar_rgb)}"
+                )
             for ch in self.lightbar_rgb:
                 if not 0 <= ch <= 255:
                     raise ValueError(f"RGB channel must be in [0, 255], got {ch}")
@@ -151,6 +155,10 @@ class OutputCommand:
             raise ValueError(f"audio_control must be in [0, 255], got {self.audio_control}")
         if self.audio_control2 is not None and not 0 <= self.audio_control2 <= 255:
             raise ValueError(f"audio_control2 must be in [0, 255], got {self.audio_control2}")
+        if self.motor_power_reduction is not None and not 0 <= self.motor_power_reduction <= 255:
+            raise ValueError(
+                f"motor_power_reduction must be in [0, 255], got {self.motor_power_reduction}"
+            )
 
 
 def _parse_touch(buf: memoryview, offset: int) -> TouchPoint:

@@ -26,6 +26,8 @@ def db_to_linear(db: float) -> float:
 
 def linear_to_db(amplitude: float) -> float:
     """Convert linear amplitude to decibels (clamped at -120 dBFS)."""
+    if not math.isfinite(amplitude):
+        return -120.0
     return 20.0 * math.log10(max(abs(amplitude), 1e-6))
 
 
@@ -48,6 +50,19 @@ class MicDspConfig:
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
             raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
+        float_fields = (
+            self.hpf_cutoff_hz,
+            self.hop_ms,
+            self.lookahead_ms,
+            self.attack_open_ms,
+            self.release_ms,
+            self.open_threshold_db,
+            self.close_threshold_db,
+            self.closed_floor_db,
+            self.boost_db,
+        )
+        if not all(math.isfinite(v) for v in float_fields):
+            raise ValueError("MicDspConfig float parameters must be finite")
         if not 10.0 <= self.hpf_cutoff_hz < self.sample_rate / 2.0:
             raise ValueError(f"hpf_cutoff_hz out of range: {self.hpf_cutoff_hz}")
         if (
@@ -61,6 +76,8 @@ class MicDspConfig:
             raise ValueError(f"closed_floor_db must be <= 0.0 dB, got {self.closed_floor_db}")
         if self.close_threshold_db > self.open_threshold_db:
             raise ValueError("close_threshold_db must be <= open_threshold_db (hysteresis)")
+        if not -120.0 <= self.boost_db <= 120.0:
+            raise ValueError(f"boost_db must be in [-120.0, 120.0], got {self.boost_db}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,9 +105,19 @@ class BiquadFilter:
         self._z1 = 0.0
         self._z2 = 0.0
 
+    @staticmethod
+    def _validate_butterworth(cutoff_hz: float, sample_rate: int) -> None:
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+        if not math.isfinite(cutoff_hz) or not 0.0 < cutoff_hz < sample_rate / 2.0:
+            raise ValueError(
+                f"cutoff_hz must be finite and in (0, {sample_rate / 2.0}), got {cutoff_hz}"
+            )
+
     @classmethod
     def butterworth_highpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
         """Design a 2nd-order Butterworth HPF (Q = 1/sqrt(2)) via bilinear transform."""
+        cls._validate_butterworth(cutoff_hz, sample_rate)
         w0 = 2.0 * math.pi * cutoff_hz / sample_rate
         cos_w0 = math.cos(w0)
         alpha = math.sin(w0) / math.sqrt(2.0)
@@ -106,6 +133,7 @@ class BiquadFilter:
     @classmethod
     def butterworth_lowpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
         """Design a 2nd-order Butterworth LPF (Q = 1/sqrt(2)) via bilinear transform."""
+        cls._validate_butterworth(cutoff_hz, sample_rate)
         w0 = 2.0 * math.pi * cutoff_hz / sample_rate
         cos_w0 = math.cos(w0)
         alpha = math.sin(w0) / math.sqrt(2.0)
@@ -124,10 +152,15 @@ class BiquadFilter:
         self._z2 = 0.0
 
     def process_sample(self, x: float) -> float:
-        """Filter a single sample."""
+        """Filter a single sample (sanitizing non-finite input to prevent register poisoning)."""
+        if not math.isfinite(x):
+            x = 0.0
         y = self._b0 * x + self._z1
         self._z1 = self._b1 * x - self._a1 * y + self._z2
         self._z2 = self._b2 * x - self._a2 * y
+        if not (math.isfinite(y) and math.isfinite(self._z1) and math.isfinite(self._z2)):
+            self.reset()
+            return 0.0
         return y
 
 

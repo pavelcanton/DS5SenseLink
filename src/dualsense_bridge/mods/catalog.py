@@ -73,13 +73,13 @@ def _parse_strict_https_host(url: str) -> str:
     if parsed.scheme != "https":
         raise ValueError(f"Blocked non-HTTPS download URL: {url!r}")
     netloc = parsed.netloc
-    if not netloc or "@" in netloc or "%5c" in netloc.lower():
-        raise ValueError(f"Blocked unsafe URL authority: {url!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Blocked URL containing embedded credentials")
+    if not netloc or "%5c" in netloc.lower():
+        raise ValueError(f"Blocked unsafe URL authority: {url!r}")
     if ":" in netloc:
         host_part, _, port_part = netloc.partition(":")
-        if not port_part or not port_part.isdigit() or ":" in port_part:
+        if not port_part or not port_part.isascii() or not port_part.isdigit():
             raise ValueError(f"Blocked invalid port in URL: {url!r}")
         port = int(port_part)
         if port != 443:
@@ -87,7 +87,7 @@ def _parse_strict_https_host(url: str) -> str:
     else:
         host_part = netloc
     host = host_part.lower()
-    if not host or not _RFC1123_HOST_RE.match(host):
+    if not host or not _RFC1123_HOST_RE.match(host) or host.rsplit(".", 1)[-1].isdigit():
         raise ValueError(f"Blocked invalid RFC 1123 hostname {host!r} in URL: {url!r}")
     return host
 

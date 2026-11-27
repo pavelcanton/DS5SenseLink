@@ -130,7 +130,9 @@ def _compute_rms_peak(frames: list[tuple[float, float]]) -> tuple[float, float, 
     sum_r = 0.0
     peak_l = 0.0
     peak_r = 0.0
-    for lv, rv in frames:
+    for raw_l, raw_r in frames:
+        lv = raw_l if math.isfinite(raw_l) else 0.0
+        rv = raw_r if math.isfinite(raw_r) else 0.0
         al = abs(lv)
         ar = abs(rv)
         sum_l += lv * lv
@@ -163,8 +165,12 @@ def resample_stereo_linear(
         lo = min(int(pos), n_in - 1)
         hi = min(lo + 1, n_in - 1)
         frac = pos - lo
-        l0, r0 = frames[lo]
-        l1, r1 = frames[hi]
+        l0_raw, r0_raw = frames[lo]
+        l1_raw, r1_raw = frames[hi]
+        l0 = l0_raw if math.isfinite(l0_raw) else 0.0
+        r0 = r0_raw if math.isfinite(r0_raw) else 0.0
+        l1 = l1_raw if math.isfinite(l1_raw) else 0.0
+        r1 = r1_raw if math.isfinite(r1_raw) else 0.0
         out.append((l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac))
     return out
 
@@ -371,7 +377,8 @@ class LiveAudioHapticsWorker:
         if need_prime:
             self._bt_sink.prime_bt_audio()
             with self._lock:
-                self._bt_primed = True
+                if not self._paused:
+                    self._bt_primed = True
             self._next_bt_tick = time.perf_counter()
         sent = 0
         while not self._stop_event.is_set():
@@ -466,10 +473,10 @@ class LiveAudioHapticsWorker:
                 sink_mode=mode,
                 capture_endpoint=st.capture_endpoint,
                 render_endpoint=st.render_endpoint,
-                rms_left=rms_l,
-                rms_right=rms_r,
-                peak_left=peak_l,
-                peak_right=peak_r,
+                rms_left=0.0 if self._paused else rms_l,
+                rms_right=0.0 if self._paused else rms_r,
+                peak_left=0.0 if self._paused else peak_l,
+                peak_right=0.0 if self._paused else peak_r,
                 frames_processed=st.frames_processed + frames_delta,
                 bt_packets_sent=st.bt_packets_sent + bt_sent_delta,
                 mmcss_active=st.mmcss_active,
@@ -510,6 +517,11 @@ class LiveAudioHapticsWorker:
                 else Win32WasapiDualSenseRender()
             )
             usb_render.open()
+            with self._lock:
+                self._status = replace(
+                    self._status,
+                    render_endpoint=usb_render.endpoint_name or "DualSense 4-ch WASAPI",
+                )
         return usb_render
 
     def _run_worker(self, mode: ResolvedSinkMode) -> None:

@@ -6,7 +6,7 @@ import json
 import time
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dualsense_bridge.core.profiles import TriggerConfigModel
 from dualsense_bridge.protocol.reports import OutputCommand
@@ -27,6 +27,13 @@ class RecordingFrame(BaseModel):
     motor_right: int = Field(default=0, ge=0, le=255)
     lightbar_rgb: tuple[int, int, int] | None = None
     note: str = ""
+
+    @field_validator("lightbar_rgb")
+    @classmethod
+    def _validate_rgb(cls, value: tuple[int, int, int] | None) -> tuple[int, int, int] | None:
+        if value is not None and any(not 0 <= c <= 255 for c in value):
+            raise ValueError("RGB channels must be in [0, 255]")
+        return value
 
     def to_output_command(self) -> OutputCommand:
         return OutputCommand(

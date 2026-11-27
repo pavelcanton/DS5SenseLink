@@ -190,7 +190,10 @@ class TelemetryManager:
         self._packets_by_source[frame.source] = self._packets_by_source.get(frame.source, 0) + 1
         cmd = map_telemetry_to_output(frame)
         if self._on_frame is not None:
-            self._on_frame(frame, cmd)
+            try:
+                self._on_frame(frame, cmd)
+            except Exception as exc:
+                logger.warning("Telemetry on_frame callback failed: %s", exc)
         return cmd
 
     def ingest_raw_udp(
@@ -261,9 +264,9 @@ class TelemetryManager:
                 continue
             if pkt_id == self._last_ac_pkt_id[src]:
                 continue
-            self._last_ac_pkt_id[src] = pkt_id
             frame = parser(raw)
             if frame is not None:
+                self._last_ac_pkt_id[src] = pkt_id
                 self._dispatch_frame(frame)
                 return frame
         return None

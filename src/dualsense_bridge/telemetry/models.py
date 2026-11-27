@@ -69,13 +69,14 @@ def _compute_rpm_lightbar(frame: TelemetryFrame) -> tuple[int, int, int]:
 def _build_brake_trigger(frame: TelemetryFrame) -> TriggerEffect:
     slip_f = clamp_unit(frame.wheel_slip_front)
     abs_vib = clamp_unit(frame.abs_vibration)
-    if frame.abs_active or abs_vib > 0.12 or (frame.brake > 0.25 and slip_f > 0.65):
+    brake = clamp_unit(frame.brake)
+    if frame.abs_active or abs_vib > 0.12 or (brake > 0.25 and slip_f > 0.65):
         intensity = max(slip_f, abs_vib, 0.5 if frame.abs_active else 0.0)
         strength = max(3, min(8, round(3 + intensity * 5)))
         freq = max(20, min(55, round(24 + intensity * 26)))
         return TriggerEffect(mode="vibration", position=1, strength=strength, frequency=freq)
 
-    pressure = max(clamp_unit(frame.brake), clamp_unit(frame.brake_pressure))
+    pressure = max(brake, clamp_unit(frame.brake_pressure))
     if pressure > 0.03:
         peak = max(2, min(8, round(2 + pressure * 6)))
         zones = tuple(max(0, min(8, round((idx / 9.0) * peak))) for idx in range(10))
@@ -87,7 +88,8 @@ def _build_brake_trigger(frame: TelemetryFrame) -> TriggerEffect:
 def _build_throttle_trigger(frame: TelemetryFrame) -> TriggerEffect:
     slip_r = clamp_unit(frame.wheel_slip_rear)
     kerb = clamp_unit(frame.kerb_vibration)
-    if frame.tc_active or (frame.throttle > 0.20 and slip_r > 0.65):
+    throttle = clamp_unit(frame.throttle)
+    if frame.tc_active or (throttle > 0.20 and slip_r > 0.65):
         intensity = max(slip_r, 0.55 if frame.tc_active else 0.0)
         strength = max(3, min(8, round(3 + intensity * 5)))
         freq = max(18, min(48, round(20 + intensity * 24)))
@@ -117,8 +119,9 @@ def map_telemetry_to_output(frame: TelemetryFrame) -> OutputCommand:
 
     impact = clamp_unit(frame.impact_g / 4.0)
     kerb = clamp_unit(frame.kerb_vibration)
+    slip_r = clamp_unit(frame.wheel_slip_rear)
     motor_l = max(0, min(255, round(max(impact, kerb * 0.7) * 200)))
-    motor_r = max(0, min(255, round(max(kerb, frame.wheel_slip_rear * 0.5) * 160)))
+    motor_r = max(0, min(255, round(max(kerb, slip_r * 0.5) * 160)))
     return OutputCommand(
         left_trigger=_build_brake_trigger(frame),
         right_trigger=_build_throttle_trigger(frame),

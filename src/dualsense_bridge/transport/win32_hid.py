@@ -444,7 +444,11 @@ class Win32HidTransport:
             err = self._get_last_error()
             raise OSError(f"Failed to open DualSense HID handle (Win32 error {err})")
         read_evt = int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
-        write_evt = int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
+        write_evt = (
+            int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
+            if read_evt is not None
+            else None
+        )
         if read_evt is None or write_evt is None:
             err = self._get_last_error()
             for h in (read_evt, write_evt, int(handle)):
@@ -486,7 +490,7 @@ class Win32HidTransport:
                 handle, k32, write_evt = self._handle, self._kernel32, self._write_event
                 closing = self._closing
             if closing or handle is None or k32 is None or write_evt is None:
-                return False, 0, 6
+                return False, 6, 0
             feat_len = max(min_len, self._feature_report_length)
             buf = (ctypes.c_ubyte * feat_len)()
             buf[0] = report_id
@@ -536,22 +540,35 @@ class Win32HidTransport:
             k32 = self._kernel32
             if handle is None and self._read_event is None and self._write_event is None:
                 return
+            if self._closing:
+                while self._closing:
+                    self._io_cond.wait(timeout=0.05)
+                return
             self._closing = True
         if k32 is not None and handle is not None:
             with contextlib.suppress(OSError):
                 k32.CancelIoEx(handle, None)
-        with self._write_lock, self._io_cond:
+        with self._write_lock:
             deadline = time.monotonic() + 1.0
-            while self._active_reads > 0:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._io_cond.wait(timeout=remaining)
-            handles = (self._handle, self._read_event, self._write_event)
-            self._handle = None
-            self._read_event = None
-            self._write_event = None
-            self._closing = False
+            while True:
+                with self._io_cond:
+                    if self._active_reads <= 0:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._io_cond.wait(timeout=min(remaining, 0.02))
+                    still_reading = self._active_reads > 0
+                if still_reading and k32 is not None and handle is not None:
+                    with contextlib.suppress(OSError):
+                        k32.CancelIoEx(handle, None)
+            with self._io_cond:
+                handles = (self._handle, self._read_event, self._write_event)
+                self._handle = None
+                self._read_event = None
+                self._write_event = None
+                self._closing = False
+                self._io_cond.notify_all()
         if k32 is not None:
             for h in handles:
                 if h is not None:
@@ -648,13 +665,17 @@ class Win32HidTransport:
             return None
         return None
 
+    def _ensure_open_for_write(self) -> None:
+        if self._closing or self._handle is None:
+            raise OSError("HID device is not open")
+
     def _write_raw_locked(self, raw: bytes) -> tuple[bool, int, int, int]:
         """Transmit raw HID report while holding self._write_lock (Windows padded WriteFile)."""
         with self._state_lock:
             handle, k32, write_evt = self._handle, self._kernel32, self._write_event
             closing = self._closing
         if closing or handle is None or k32 is None or write_evt is None:
-            raise RuntimeError("Win32HidTransport is not open")
+            raise OSError("HID device is not open")
         # Windows HID WriteFile requires buffer length >= Caps.OutputReportByteLength
         # (e.g. 547 bytes on Windows BT HID even when sending 78B 0x31 or 142B 0x32).
         tx_bytes = raw.ljust(self._output_report_length, b"\x00")
@@ -684,7 +705,9 @@ class Win32HidTransport:
             )
 
     def send_output(self, command: OutputCommand) -> bytes:
+        self._ensure_open_for_write()
         with self._write_lock:
+            self._ensure_open_for_write()
             if self._info.connection_mode == "bluetooth":
                 raw = build_bt_output_report(command, seq=self._bt_seq)
                 self._bt_seq = (self._bt_seq + 1) & 0x0F
@@ -698,6 +721,7 @@ class Win32HidTransport:
         """Send mandatory 142B BT 0x32 init-prime report (seq=1, 0x90 0x3F + 47B state + CRC32)."""
         if self._info.connection_mode != "bluetooth":
             raise RuntimeError("prime_bt_audio is only valid on a Bluetooth DualSense connection")
+        self._ensure_open_for_write()
         prime_cmd = OutputCommand(
             speaker_volume=0,
             headphone_volume=0x7F,
@@ -706,6 +730,7 @@ class Win32HidTransport:
             preserve_audio_haptics=True,
         )
         with self._write_lock:
+            self._ensure_open_for_write()
             raw = build_bt_output_report(prime_cmd, seq=1, report_id=0x32, include_state=True)
             self._bt_seq = 2
             self._bt_audio_pkt = 0
@@ -717,7 +742,9 @@ class Win32HidTransport:
         """Send 142B BT 0x32 haptics frame (0x91 0x07 sync + 0x92 0x40 64B 3kHz int8 + CRC32)."""
         if self._info.connection_mode != "bluetooth":
             raise RuntimeError("send_bt_haptics is only valid on a Bluetooth DualSense connection")
+        self._ensure_open_for_write()
         with self._write_lock:
+            self._ensure_open_for_write()
             sync = build_bt_audio_sync(self._bt_audio_pkt)
             raw = build_bt_output_report(
                 OutputCommand(),

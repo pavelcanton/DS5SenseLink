@@ -11,6 +11,7 @@ import asyncio
 import datetime
 import json
 import logging
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -120,10 +121,17 @@ class DsxProcessResult:
     status_reply: dict[str, Any] | None = None
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid non-standard JSON constant: {token}")
+
+
 def _as_int(params: list[Any], idx: int, default: int = 0) -> int:
     if idx >= len(params):
         return default
-    return int(params[idx])
+    val = params[idx]
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(f"Non-finite numeric parameter at index {idx}: {val!r}")
+    return int(val)
 
 
 def _clamp(value: int, low: int, high: int) -> int:
@@ -286,7 +294,8 @@ def process_dsx_packet(
     if len(raw_bytes) > MAX_UDP_PACKET_BYTES:
         return DsxProcessResult(0, 0, ("Packet exceeds 64 KiB safety cap",))
     try:
-        data = _normalize_dsx_json(json.loads(raw_bytes.decode("utf-8")))
+        raw_obj = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+        data = _normalize_dsx_json(raw_obj)
         packet = DsxPacketModel.model_validate(data)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return DsxProcessResult(0, 0, (f"Invalid DSX JSON packet: {exc}",))
@@ -384,7 +393,7 @@ def _dispatch_led_and_trigger(
     elif itype == DsxInstructionType.MIC_LED:
         mode = _DSX_MIC_LED_MAP.get(_as_int(p, 1, 2), MuteLedMode.OFF)
         engine.apply_mod_command(OutputCommand(mute_led=mode), ttl_seconds=ttl)
-    elif itype == DsxInstructionType.PLAYER_LED_NEW_REVISION:
+    else:
         mask = _NEW_REV_PLAYER_LEDS.get(_as_int(p, 1, 0), 0x04)
         engine.apply_mod_command(OutputCommand(player_leds=mask), ttl_seconds=ttl)
 
@@ -434,9 +443,7 @@ def _dispatch_instruction(
     if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
         engine.process_base64_haptic_audio(str(p[1]) if len(p) > 1 else "")
         return None
-    if itype == DsxInstructionType.GET_CONTROLLER_STATUS:
-        return _build_status_reply(engine)
-    return None
+    return _build_status_reply(engine)
 
 
 class _DsxDatagramProtocol(asyncio.DatagramProtocol):

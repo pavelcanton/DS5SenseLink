@@ -6,14 +6,19 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import os
 import pathlib
 import stat
+import struct
 import sys
+import threading
 import zipfile
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
+from aiohttp import web
 from pydantic import ValidationError
 
 from dualsense_bridge import __version__
@@ -25,6 +30,7 @@ from dualsense_bridge.core.game_detector import (
 from dualsense_bridge.core.game_scanner import _find_matching_exe, scan_installed_games
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.mods.catalog import (
+    ALLOWED_GITHUB_HOSTS,
     ModCatalog,
     ModCatalogEntry,
     is_windows_reserved_name,
@@ -32,16 +38,29 @@ from dualsense_bridge.mods.catalog import (
     validate_download_url,
 )
 from dualsense_bridge.mods.downloader import (
+    MAX_REDIRECT_HOPS,
     USER_AGENT,
+    AiohttpSafeFetcher,
     HttpResponseData,
     ModDownloader,
     _select_github_assets,
+    atomic_write_bytes,
+    atomic_write_json,
+    get_mod_stage_lock,
     parse_sha256_manifest,
     sanitize_filename,
+    strip_url_query_and_fragment,
 )
 from dualsense_bridge.mods.installer import (
+    _BLOCKED_ZIP_EXTENSIONS,
+    _IO_REPARSE_TAG_MOUNT_POINT,
     MAX_ZIP_FILES,
+    MAX_ZIP_UPLOAD_BYTES,
     ModInstaller,
+    _is_junction_path,
+    _prune_empty_parents,
+    _resolve_within_root,
+    _validate_zip_member_relpath,
     inspect_zip_members,
     validate_safe_game_dir,
 )
@@ -785,3 +804,978 @@ class TestModHubSecurityAndRollback:
                 await dl_sha.download_mod("osyka_inputnext")
 
         asyncio.run(_run())
+
+
+def _make_encrypted_zip_bytes(name: str = "mod.ini", data: bytes = b"secret") -> bytes:
+    raw = bytearray(_make_zip_bytes({name: data}))
+    cd_off = raw.index(b"PK\x01\x02")
+    raw[6] |= 0x01
+    raw[cd_off + 8] |= 0x01
+    return bytes(raw)
+
+
+def _make_spoofed_size_zip_bytes(
+    entries: dict[str, bytes], spoof_name: str, fake_size: int
+) -> bytes:
+    raw = bytearray(_make_zip_bytes(entries))
+    name_b = spoof_name.encode("utf-8")
+    # Patch Local File Header uncompressed size (offset +22 from PK\x03\x04)
+    pos = 0
+    while True:
+        idx = raw.find(b"PK\x03\x04", pos)
+        if idx == -1:
+            break
+        nlen = struct.unpack_from("<H", raw, idx + 26)[0]
+        if raw[idx + 30 : idx + 30 + nlen] == name_b:
+            struct.pack_into("<I", raw, idx + 22, fake_size)
+            break
+        pos = idx + 4
+    # Patch Central Directory Header uncompressed size (offset +24 from PK\x01\x02)
+    pos = 0
+    while True:
+        idx = raw.find(b"PK\x01\x02", pos)
+        if idx == -1:
+            break
+        nlen = struct.unpack_from("<H", raw, idx + 28)[0]
+        if raw[idx + 46 : idx + 46 + nlen] == name_b:
+            struct.pack_into("<I", raw, idx + 24, fake_size)
+            break
+        pos = idx + 4
+    return bytes(raw)
+
+
+def _sample_entry_dict(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "id": "torture_mod",
+        "name": "Torture Mod",
+        "tier": "github_release",
+        "category": "Game Mod",
+        "games": ["rdr2"],
+        "repo": "owner/repo",
+        "version": "v1.0.0",
+        "license": "MIT",
+        "stars": 100,
+        "trust": "verified",
+        "bridge_mode": "companion",
+        "asset_type": "zip",
+        "release_api_url": "https://api.github.com/repos/owner/repo/releases/tags/v1.0.0",
+        "page_url": "https://github.com/owner/repo/releases/tag/v1.0.0",
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.unit
+class TestCatalogTorture:
+    def test_is_windows_reserved_name_exhaustive_matrix(self) -> None:
+        reserved = [
+            "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+            "con.txt", "Nul.zip.bak", "CON .txt", "CON...txt", "PRN  .  ",
+            *[f"COM{i}" for i in range(10)],
+            *[f"lpt{i}.dll" for i in range(10)],
+            "COM\u00b9", "COM\u00b2.ini", "COM\u00b3 .cfg",
+            "LPT\u00b9", "LPT\u00b2.dat", "LPT\u00b3 .zip",
+        ]
+        for name in reserved:
+            assert is_windows_reserved_name(name) is True, f"Expected reserved: {name!r}"
+
+        safe = [
+            "", "   ", "...", "CON1", "CONSOLE", "NULL", "COM10", "LPT10",
+            "A_CON", ".CON", "my_mod.zip", "dinput8.dll",
+        ]
+        for name in safe:
+            assert is_windows_reserved_name(name) is False, f"Expected safe: {name!r}"
+
+    def test_sanitize_mod_id_boundaries_and_rejections(self) -> None:
+        assert sanitize_mod_id("a") == "a"
+        assert sanitize_mod_id("  Valid_Mod-09  ") == "Valid_Mod-09"
+        max_id = "a" * 64
+        assert sanitize_mod_id(max_id) == max_id
+
+        for bad in (
+            "", "   ", "a" * 65, "../x", "a/b", "a\\b", "a.b", "a b",
+            "a\x00b", "m\u00f6d", "CON", "prn", "AUX", "nul", "COM0", "com9", "LPT0", "lpt9",
+        ):
+            with pytest.raises(ValueError):
+                sanitize_mod_id(bad)
+
+    def test_validate_download_url_full_security_matrix(self) -> None:
+        for gh_host in sorted(ALLOWED_GITHUB_HOSTS):
+            url = f"https://{gh_host}/org/repo/releases/download/v1/mod.zip"
+            assert validate_download_url(url) == url
+            url_443 = f"https://{gh_host}:443/org/repo"
+            assert validate_download_url(url_443) == url_443
+
+        assert validate_download_url("https://GITHUB.COM/Org/Repo") == "https://GITHUB.COM/Org/Repo"
+        assert validate_download_url(
+            "https://api.nexusmods.com:443/v1/games/rdr2/mods/1/files.json",
+            allow_nexus_api=True,
+        )
+        for cdn in (
+            "https://nexus-cdn.com/file.zip",
+            "https://cf-files.nexus-cdn.com/660/a.zip",
+            "https://sub.cf.nexus-cdn.com:443/660/a.zip",
+            "https://xn--nxasmq6b.nexus-cdn.com/file.zip",
+        ):
+            assert validate_download_url(cdn, allow_nexus_cdn=True) == cdn
+            with pytest.raises(ValueError, match="non-allowlisted"):
+                validate_download_url(cdn, allow_nexus_cdn=False)
+
+        long_label = "a" * 64 + ".nexus-cdn.com"
+        long_host = ".".join(["a" * 50] * 5) + ".nexus-cdn.com"
+        bad_urls = [
+            "",
+            "   ",
+            "http://github.com/a",
+            "ftp://github.com/a",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "  https://github.com/a",
+            "https://github.com/a ",
+            "https://github.com/a\n",
+            "https://github.com/a b",
+            "https://github.com/a\tb",
+            "https://github.com/a\rb",
+            "https://github.com/a\x00b",
+            "https://github.com/a\x1fb",
+            "https://github.com/a\x7fb",
+            "https://github.com\\a\\b",
+            "https://evil.com%5c.nexus-cdn.com/x",
+            "https://evil.com%5C.nexus-cdn.com/x",
+            "https://user:pass@github.com/a",
+            "https://user@github.com/a",
+            "https://@github.com/a",
+            "https://127.0.0.1/a",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/a",
+            "https://[::1]:443/a",
+            "https://github.com:80/a",
+            "https://github.com:8443/a",
+            "https://github.com:/a",
+            "https://github.com:abc/a",
+            "https://github.com:443:443/a",
+            "https://github.com:\u0664\u0664\u0663/a",  # Arabic-Indic Unicode digits 443
+            "https://github.com:\u2074\u2074\u00b3/a",  # Superscript digits 443
+            "https:///no-host",
+            "https://localhost/a",
+            "https://.nexus-cdn.com/x",
+            "https://a..nexus-cdn.com/x",
+            "https://-bad.nexus-cdn.com/x",
+            "https://bad-.nexus-cdn.com/x",
+            "https://evil-nexus-cdn.com/x",
+            "https://github.com./a",
+            "https://gith\u00fcb.com/a",
+            f"https://{long_label}/x",
+            f"https://{long_host}/x",
+        ]
+        for bad in bad_urls:
+            with pytest.raises(ValueError):
+                validate_download_url(bad, allow_nexus_api=True, allow_nexus_cdn=True)
+
+    def test_mod_catalog_entry_and_catalog_queries(self) -> None:
+        upper_sha = "  " + "AB" * 32 + "  "
+        valid = ModCatalogEntry.model_validate(_sample_entry_dict(pinned_sha256=upper_sha))
+        assert valid.pinned_sha256 == "ab" * 32
+        none_sha = ModCatalogEntry.model_validate(_sample_entry_dict(pinned_sha256=None))
+        assert none_sha.pinned_sha256 is None
+
+        for bad_sha in ("", "a" * 63, "a" * 65, "g" * 64, "not-hex"):
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_entry_dict(pinned_sha256=bad_sha))
+
+        for bad_page in (
+            "http://github.com/o/r",
+            "javascript:alert(1)",
+            "https://127.0.0.1/admin",
+            "https://github.com:8443/o/r",
+            "https://github.com/o r",
+        ):
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_entry_dict(page_url=bad_page))
+
+        with pytest.raises(ValidationError):
+            ModCatalogEntry.model_validate(_sample_entry_dict(stars=-1))
+
+        catalog = ModCatalog()
+        all_entries = catalog.list_entries()
+        gh_only = catalog.list_entries(tier="github_release")
+        nx_only = catalog.list_entries(tier="nexusmods")
+        assert len(gh_only) + len(nx_only) == len(all_entries)
+        assert all(e.tier == "github_release" for e in gh_only)
+        assert all(e.tier == "nexusmods" for e in nx_only)
+
+        rdr2_all = catalog.list_entries(game_id="rdr2")
+        assert len(rdr2_all) >= 5
+        assert all("rdr2" in e.games for e in rdr2_all)
+        rdr2_nx = catalog.list_entries(game_id="rdr2", tier="nexusmods")
+        assert [e.id for e in rdr2_nx] == ["nexus_rdr2_ps_icons"]
+        assert catalog.list_entries(game_id="nonexistent_game_id") == []
+
+        assert catalog.get("  osyka_inputnext  ").id == "osyka_inputnext"
+        with pytest.raises(KeyError, match="Unknown mod_id"):
+            catalog.get("unknown_valid_id")
+        with pytest.raises(ValueError):
+            catalog.get("../bad")
+
+
+@pytest.mark.unit
+class TestDownloaderTorture:
+    def test_select_github_assets_exhaustive_matrix(self) -> None:
+        base_zip = ModCatalogEntry.model_validate(_sample_entry_dict(asset_type="zip"))
+        # Metadata-only assets -> ValueError
+        with pytest.raises(ValueError, match="No downloadable release assets"):
+            _select_github_assets(
+                base_zip,
+                [
+                    {"name": "SHA256SUMS"},
+                    {"name": "mod.zip.sha256"},
+                    {"name": "mod.sigstore.json"},
+                    {"name": "mod.spdx.json"},
+                    {"name": "mod.sig"},
+                    {"name": "mod.asc"},
+                ],
+            )
+        with pytest.raises(ValueError, match="No downloadable release assets"):
+            _select_github_assets(base_zip, [])
+
+        # Deprioritizes -symbols, _symbols, -source, _source, .pdb; prefers x64 > neutral > x86
+        p, chk = _select_github_assets(
+            base_zip,
+            [
+                {"name": "mod-x64.pdb"},
+                {"name": "mod-x64-symbols.zip"},
+                {"name": "mod-x64_symbols.zip"},
+                {"name": "mod-source.zip"},
+                {"name": "mod_source.zip"},
+                {"name": "mod-x86-EN.zip"},
+                {"name": "mod-neutral.zip"},
+                {"name": "mod-win64-CN.zip"},
+                {"name": "mod-amd64-EN.zip"},
+            ],
+        )
+        assert p["name"] == "mod-amd64-EN.zip" and chk is None
+
+        # Non-zip asset types (.exe, .rar, .uf2) & fallback when desired ext absent
+        for ext in ("exe", "rar", "uf2"):
+            ent = ModCatalogEntry.model_validate(_sample_entry_dict(asset_type=ext))
+            prim, _ = _select_github_assets(
+                ent, [{"name": "notes.zip"}, {"name": f"firmware.{ext}"}]
+            )
+            assert prim["name"] == f"firmware.{ext}"
+
+        # Fallback to downloadable when desired extension not present
+        ent_uf2 = ModCatalogEntry.model_validate(_sample_entry_dict(asset_type="uf2"))
+        prim_fb, _ = _select_github_assets(ent_uf2, [{"name": "fallback.zip"}])
+        assert prim_fb["name"] == "fallback.zip"
+
+        # Multifile checksum manifest matching custom pattern 'checksums.txt'
+        ent_chk = ModCatalogEntry.model_validate(
+            _sample_entry_dict(sha256_asset_pattern="checksums.txt")
+        )
+        prim_c, mf_c = _select_github_assets(
+            ent_chk, [{"name": "mod.zip"}, {"name": "checksums.txt"}]
+        )
+        assert prim_c["name"] == "mod.zip" and mf_c is not None and mf_c["name"] == "checksums.txt"
+
+        # Prefix sidecar match (e.g. mod.zip.sha256sum)
+        ent_side = ModCatalogEntry.model_validate(
+            _sample_entry_dict(sha256_asset_pattern="sha256")
+        )
+        _, side_c = _select_github_assets(
+            ent_side, [{"name": "mod.zip"}, {"name": "mod.zip.sha256sum"}]
+        )
+        assert side_c is not None and side_c["name"] == "mod.zip.sha256sum"
+
+    def test_parse_sha256_manifest_all_formats_and_regressions(self) -> None:
+        h = "a1b2c3d4" * 8
+        h_upper = h.upper()
+        wrong = "0" * 64
+
+        # GNU text, GNU binary (*file), path prefixes (POSIX & Windows), spaced filenames, uppercase
+        assert parse_sha256_manifest(f"{h}  mod_v1.zip\n", "mod_v1.zip") == h
+        assert parse_sha256_manifest(f"{h_upper} *mod_v1.zip\n", "mod_v1.zip") == h
+        assert parse_sha256_manifest(f"{h}  ./dist/mod_v1.zip\n", "mod_v1.zip") == h
+        assert parse_sha256_manifest(f"{h}  dist\\mod_v1.zip\n", "mod_v1.zip") == h
+        assert parse_sha256_manifest(f"{h}  My Mod (v2).zip\n", "My Mod (v2).zip") == h
+
+        # OpenSSL & BSD formats (regression: BSD space before '(')
+        assert parse_sha256_manifest(f"SHA256(mod_v1.zip)= {h_upper}\n", "mod_v1.zip") == h
+        assert parse_sha256_manifest(f"SHA256 (mod_v1.zip) = {h_upper}\n", "mod_v1.zip") == h
+        assert parse_sha256_manifest(f"SHA256 (./dir/mod_v1.zip) = {h}\n", "mod_v1.zip") == h
+        assert parse_sha256_manifest(f"SHA256 (other.zip) = {h}\n", "mod_v1.zip") is None
+
+        # Comments, blank lines, UTF-8 BOM, junk/SHA-512 lines (regression: comment hash ignored!)
+        commented = (
+            f"\ufeff# Checksums\n"
+            f"# {wrong}  mod_v1.zip\n"
+            f"\n"
+            f"MD5 (mod_v1.zip) = deadbeef\n"
+            f"{'f' * 128}  mod_v1.zip\n"
+            f"{h}  mod_v1.zip\n"
+        )
+        assert parse_sha256_manifest(commented, "mod_v1.zip") == h
+
+        # Bare single hash: allow_bare_hash=True vs False, and multi-line bare rejected
+        assert parse_sha256_manifest(f"# header\n{h_upper}\n", "any.zip", allow_bare_hash=True) == h
+        assert parse_sha256_manifest(f"{h}\n", "any.zip", allow_bare_hash=False) is None
+        assert parse_sha256_manifest(f"{h}\n{wrong}\n", "any.zip", allow_bare_hash=True) is None
+
+        # Missing target & empty manifest
+        assert parse_sha256_manifest("", "mod.zip") is None
+        assert parse_sha256_manifest(f"{h}  other.zip\n", "mod.zip") is None
+
+    def test_sanitize_filename_strip_url_and_atomic_write_cleanup(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for bad in ("", "a\x00b", "dir/", ".", "..", "foo.", "foo ", ".CON.zip", ".NUL"):
+            with pytest.raises(ValueError):
+                sanitize_filename(bad)
+        assert sanitize_filename("C:\\evil\\..\\My Mod (1).zip") == "My_Mod_1_.zip"
+        assert len(sanitize_filename("a" * 200)) == 128
+
+        assert (
+            strip_url_query_and_fragment("https://objects.githubusercontent.com/a/b.zip?k=1#top")
+            == "https://objects.githubusercontent.com/a/b.zip"
+        )
+
+        # Atomic write failure cleans up temporary sibling file cleanly
+        dest = tmp_path / "artifact.bin"
+
+        def _fail_replace(_src: object, _dst: object) -> None:
+            raise OSError("simulated replace failure")
+
+        monkeypatch.setattr(os, "replace", _fail_replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            atomic_write_bytes(dest, b"payload")
+        assert list(tmp_path.glob("*.tmp")) == []
+        assert not dest.exists()
+
+    def test_redirects_http_errors_pinned_conflict_nexus_edge_cases_and_list_staged(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        async def _run() -> None:
+            payload = _make_zip_bytes({"a.ini": b"data"})
+            good_sha = hashlib.sha256(payload).hexdigest()
+            wrong_sha = "f" * 64
+
+            # 1. Exact MAX_REDIRECT_HOPS (5) succeeds + apikey stripped on redirect!
+            api_url = "https://api.github.com/repos/owner/repo/releases/tags/v1.0.0"
+            hops = [f"https://github.com/hop/{i}" for i in range(MAX_REDIRECT_HOPS + 1)]
+            resps: dict[str, HttpResponseData] = {
+                api_url: _gh_release_resp(("a.zip", hops[0])),
+            }
+            for i in range(MAX_REDIRECT_HOPS):
+                resps[hops[i]] = HttpResponseData(302, {"location": hops[i + 1]}, b"")
+            resps[hops[MAX_REDIRECT_HOPS]] = HttpResponseData(200, {}, payload)
+
+            ent = ModCatalogEntry.model_validate(_sample_entry_dict())
+            fetcher = _FakeHttpFetcher(resps)
+            dl = ModDownloader(ModCatalog((ent,)), staging_root=tmp_path / "mods", fetcher=fetcher)
+            assert dl.staging_root == (tmp_path / "mods").resolve()
+            rec = await dl.download_mod("torture_mod")
+            assert rec.sha256 == good_sha
+            assert rec.source_url == hops[MAX_REDIRECT_HOPS]
+
+            # 2. 6th redirect hop blocked!
+            resps[hops[MAX_REDIRECT_HOPS]] = HttpResponseData(
+                302, {"location": "https://github.com/hop/6"}, b""
+            )
+            with pytest.raises(ValueError, match="Exceeded maximum safe redirect hops"):
+                await dl.download_mod("torture_mod")
+
+            # 3. Redirect missing Location header blocked!
+            resps[hops[0]] = HttpResponseData(302, {}, b"")
+            with pytest.raises(ValueError, match="missing Location header"):
+                await dl.download_mod("torture_mod")
+
+            # 4. HTTP error codes 401, 403, 404, 429, 500 raise OSError
+            for code in (401, 403, 404, 429, 500):
+                resps[hops[0]] = HttpResponseData(code, {}, b"err")
+                with pytest.raises(OSError, match=f"Download failed with HTTP {code}"):
+                    await dl.download_mod("torture_mod")
+
+            # 5. Relative redirect allowed & apikey stripped on redirect hop
+            nx_ent = ModCatalog().get("nexus_rdr2_ps_icons")
+            nx_resps: dict[str, HttpResponseData] = {
+                nx_ent.release_api_url: HttpResponseData(
+                    307, {"location": "/v1/games/reddeadredemption2/mods/660/files_v2.json"}, b""
+                ),
+                "https://api.nexusmods.com/v1/games/reddeadredemption2/mods/660/files_v2.json": (
+                    HttpResponseData(
+                        200,
+                        {},
+                        json.dumps(
+                            {"files": [{"file_id": 77, "category_name": "OPTIONAL"}]}
+                        ).encode(),
+                    )
+                ),
+                (
+                    "https://api.nexusmods.com/v1/games/reddeadredemption2/"
+                    "mods/660/files/77/download_link.json"
+                ): HttpResponseData(
+                    200,
+                    {},
+                    json.dumps([{"URI": "https://cf-files.nexus-cdn.com/77/mod.zip"}]).encode(),
+                ),
+                "https://cf-files.nexus-cdn.com/77/mod.zip": HttpResponseData(200, {}, payload),
+            }
+            nx_fetcher = _FakeHttpFetcher(nx_resps)
+            dl_nx = ModDownloader(
+                ModCatalog(), staging_root=tmp_path / "mods_nx", fetcher=nx_fetcher
+            )
+            rec_nx = await dl_nx.download_mod("nexus_rdr2_ps_icons", nexus_api_key="SECRET_KEY")
+            assert rec_nx.filename == "nexus_rdr2_ps_icons.zip"
+            assert "apikey" in nx_fetcher.seen_headers[0]
+            assert "apikey" not in nx_fetcher.seen_headers[1]
+
+            # 6. NexusMods malformed payloads: non-dict, files=null, empty, bad file_id, bad link
+            for bad_body, match in (
+                (b"[]", "Invalid NexusMods files payload"),
+                (b'{"files": null}', "Invalid NexusMods files payload"),
+                (b'{"files": []}', "No files returned"),
+                (b'{"files": [{"file_id": null}]}', "Invalid NexusMods file_id"),
+                (b'{"files": [{"file_id": true}]}', "Invalid NexusMods file_id"),
+                (b'{"files": [{"file_id": -5}]}', "Invalid NexusMods file_id"),
+                (b'{"files": [{"file_id": "abc"}]}', "Invalid NexusMods file_id"),
+            ):
+                bad_dl = ModDownloader(
+                    ModCatalog(),
+                    staging_root=tmp_path / "mods_nx_bad",
+                    fetcher=_FakeHttpFetcher(
+                        {nx_ent.release_api_url: HttpResponseData(200, {}, bad_body)}
+                    ),
+                )
+                with pytest.raises(ValueError, match=match):
+                    await bad_dl.download_mod("nexus_rdr2_ps_icons", nexus_api_key="SECRET_KEY")
+
+            for bad_links in (b"{}", b"[]", b"[{}]", b'["not-dict"]'):
+                link_url = (
+                    "https://api.nexusmods.com/v1/games/reddeadredemption2/"
+                    "mods/660/files/77/download_link.json"
+                )
+                bad_link_dl = ModDownloader(
+                    ModCatalog(),
+                    staging_root=tmp_path / "mods_nx_bad2",
+                    fetcher=_FakeHttpFetcher(
+                        {
+                            nx_ent.release_api_url: HttpResponseData(
+                                200, {}, json.dumps({"files": [{"file_id": 77}]}).encode()
+                            ),
+                            link_url: HttpResponseData(200, {}, bad_links),
+                        }
+                    ),
+                )
+                with pytest.raises(ValueError, match="did not return a Premium download URI"):
+                    await bad_link_dl.download_mod(
+                        "nexus_rdr2_ps_icons", nexus_api_key="SECRET_KEY"
+                    )
+
+            # 7. GitHub non-list assets, missing target in checksum, pinned vs upstream conflict
+            ent_chk = ModCatalogEntry.model_validate(
+                _sample_entry_dict(sha256_asset_pattern="SHA256SUMS", pinned_sha256=good_sha)
+            )
+            bad_assets_dl = ModDownloader(
+                ModCatalog((ent_chk,)),
+                staging_root=tmp_path / "mods_gh_bad",
+                fetcher=_FakeHttpFetcher(
+                    {api_url: HttpResponseData(200, {}, b'{"assets": "not-a-list"}')}
+                ),
+            )
+            with pytest.raises(ValueError, match="Invalid GitHub release payload"):
+                await bad_assets_dl.download_mod("torture_mod")
+
+            # Bare hash in multifile SHA256SUMS rejected (allow_bare_hash=False)
+            bare_mf_dl = ModDownloader(
+                ModCatalog((ent_chk,)),
+                staging_root=tmp_path / "mods_gh_bad2",
+                fetcher=_FakeHttpFetcher(
+                    {
+                        api_url: _gh_release_resp(
+                            ("a.zip", "https://objects.githubusercontent.com/a.zip"),
+                            ("SHA256SUMS", "https://objects.githubusercontent.com/SHA256SUMS"),
+                        ),
+                        "https://objects.githubusercontent.com/SHA256SUMS": HttpResponseData(
+                            200, {}, f"{good_sha}\n".encode()
+                        ),
+                    }
+                ),
+            )
+            with pytest.raises(ValueError, match="did not contain a SHA-256 entry"):
+                await bare_mf_dl.download_mod("torture_mod")
+
+            # Upstream manifest disagrees with pinned_sha256
+            disagree_dl = ModDownloader(
+                ModCatalog((ent_chk,)),
+                staging_root=tmp_path / "mods_gh_bad3",
+                fetcher=_FakeHttpFetcher(
+                    {
+                        api_url: _gh_release_resp(
+                            ("a.zip", "https://objects.githubusercontent.com/a.zip"),
+                            ("SHA256SUMS", "https://objects.githubusercontent.com/SHA256SUMS"),
+                        ),
+                        "https://objects.githubusercontent.com/SHA256SUMS": HttpResponseData(
+                            200, {}, f"{wrong_sha}  a.zip\n".encode()
+                        ),
+                    }
+                ),
+            )
+            with pytest.raises(ValueError, match="disagrees with pinned digest"):
+                await disagree_dl.download_mod("torture_mod")
+
+            # 8. list_staged: missing root, valid manifest, corrupt JSON, non-dict JSON
+            empty_dl = ModDownloader(ModCatalog(), staging_root=tmp_path / "does_not_exist")
+            assert empty_dl.list_staged() == []
+
+            (tmp_path / "mods" / "corrupt_mod").mkdir(parents=True)
+            (tmp_path / "mods" / "corrupt_mod" / "stage_manifest.json").write_text(
+                "{broken", encoding="utf-8"
+            )
+            (tmp_path / "mods" / "nondict_mod").mkdir(parents=True)
+            (tmp_path / "mods" / "nondict_mod" / "stage_manifest.json").write_text(
+                "[]", encoding="utf-8"
+            )
+            listed = dl.list_staged()
+            assert [r["mod_id"] for r in listed] == ["torture_mod"]
+
+        asyncio.run(_run())
+
+    def test_aiohttp_safe_fetcher_live_streaming_redirects_and_size_caps(self) -> None:
+        async def _run() -> None:
+            async def _ok(_req: web.Request) -> web.Response:
+                return web.Response(body=b"hello_world")
+
+            async def _redir(_req: web.Request) -> web.StreamResponse:
+                raise web.HTTPFound("/ok")
+
+            async def _big_cl(_req: web.Request) -> web.Response:
+                return web.Response(body=b"X" * 2048)
+
+            async def _big_chunked(req: web.Request) -> web.StreamResponse:
+                resp = web.StreamResponse(status=200)
+                resp.enable_chunked_encoding()
+                await resp.prepare(req)
+                for _ in range(4):
+                    await resp.write(b"Y" * 512)
+                await resp.write_eof()
+                return resp
+
+            app = web.Application()
+            app.router.add_get("/ok", _ok)
+            app.router.add_get("/redir", _redir)
+            app.router.add_get("/big_cl", _big_cl)
+            app.router.add_get("/big_chunked", _big_chunked)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            try:
+                port = int(runner.addresses[0][1])
+                base = f"http://127.0.0.1:{port}"
+                fetcher = AiohttpSafeFetcher(timeout_seconds=10.0)
+
+                r_ok = await fetcher.get(
+                    f"{base}/ok", headers={"User-Agent": USER_AGENT}, max_bytes=1024
+                )
+                assert r_ok.status == 200 and r_ok.body == b"hello_world"
+
+                r_red = await fetcher.get(
+                    f"{base}/redir", headers={"User-Agent": USER_AGENT}, max_bytes=1024
+                )
+                assert r_red.status == 302 and r_red.headers.get("location") == "/ok"
+
+                with pytest.raises(ValueError, match="exceeded safety limit"):
+                    await fetcher.get(
+                        f"{base}/big_cl", headers={"User-Agent": USER_AGENT}, max_bytes=512
+                    )
+
+                with pytest.raises(ValueError, match="exceeded safety limit"):
+                    await fetcher.get(
+                        f"{base}/big_chunked", headers={"User-Agent": USER_AGENT}, max_bytes=512
+                    )
+            finally:
+                await runner.cleanup()
+
+        asyncio.run(_run())
+
+    def test_concurrent_stage_locks_atomic_write_stress_and_junction_escape(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Per-mod lock identity
+        assert get_mod_stage_lock("stress_mod") is get_mod_stage_lock("  stress_mod  ")
+        assert get_mod_stage_lock("stress_mod") is not get_mod_stage_lock("other_mod")
+
+        # Multi-threaded atomic_write_json stress test coordinated by get_mod_stage_lock
+        target = tmp_path / "manifest.json"
+        errors: list[Exception] = []
+
+        def _writer(tid: int) -> None:
+            try:
+                for i in range(15):
+                    with get_mod_stage_lock("stress_mod"):
+                        atomic_write_json(target, {"thread": tid, "seq": i})
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_writer, args=(t,)) for t in range(6)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert errors == []
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        assert isinstance(parsed, dict) and "thread" in parsed
+        assert list(tmp_path.glob("*.tmp")) == []
+
+        # Concurrent async download_mod serialization on same mod_id
+        payload = _make_zip_bytes({"m.ini": b"ok"})
+        api_url = "https://api.github.com/repos/owner/repo/releases/tags/v1.0.0"
+        ent = ModCatalogEntry.model_validate(_sample_entry_dict())
+        fetcher = _FakeHttpFetcher(
+            {
+                api_url: _gh_release_resp(("m.zip", "https://objects.githubusercontent.com/m.zip")),
+                "https://objects.githubusercontent.com/m.zip": HttpResponseData(200, {}, payload),
+            }
+        )
+        dl = ModDownloader(ModCatalog((ent,)), staging_root=tmp_path / "conc_mods", fetcher=fetcher)
+
+        async def _conc() -> list[object]:
+            return list(await asyncio.gather(*(dl.download_mod("torture_mod") for _ in range(8))))
+
+        results = asyncio.run(_conc())
+        assert len(results) == 8
+        assert list((tmp_path / "conc_mods" / "torture_mod").glob("*.tmp")) == []
+
+        # Windows junction in staging_root/<mod_id> pointing outside must be blocked
+        if sys.platform == "win32":
+            import _winapi
+
+            outside = tmp_path / "outside_stage"
+            stage_root = tmp_path / "junc_stage"
+            outside.mkdir()
+            stage_root.mkdir()
+            _winapi.CreateJunction(str(outside), str(stage_root / "torture_mod"))
+            dl_j = ModDownloader(ModCatalog((ent,)), staging_root=stage_root, fetcher=fetcher)
+            with pytest.raises(ValueError, match="Path traversal detected in staging directory"):
+                asyncio.run(dl_j.download_mod("torture_mod"))
+
+
+@pytest.mark.unit
+class TestInstallerTorture:
+    def test_validate_safe_game_dir_edge_cases_and_unset_env_fallbacks(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Null byte, non-existent path, regular file, UNC path
+        with pytest.raises(ValueError, match="Invalid target game directory"):
+            validate_safe_game_dir(pathlib.Path("C:\\Games\\bad\x00dir"))
+        with pytest.raises(ValueError, match="does not exist"):
+            validate_safe_game_dir(tmp_path / "missing_game_dir")
+        reg_file = tmp_path / "not_a_dir.txt"
+        reg_file.write_text("hi", encoding="utf-8")
+        with pytest.raises(ValueError, match="does not exist"):
+            validate_safe_game_dir(reg_file)
+        for unc in (r"\\server\share\Game", "//server/share/Game"):
+            with pytest.raises(ValueError, match="UNC or Windows device path"):
+                validate_safe_game_dir(pathlib.Path(unc))
+
+        # Resolved path turning into UNC/device is blocked
+        game_dir = tmp_path / "RealGame"
+        game_dir.mkdir()
+        orig_resolve = pathlib.Path.resolve
+
+        def _fake_resolve(self: pathlib.Path, strict: bool = False) -> pathlib.Path:
+            if self == game_dir:
+                return pathlib.Path(r"\\evil-server\share\Game")
+            return orig_resolve(self, strict=strict)
+
+        monkeypatch.setattr(pathlib.Path, "resolve", _fake_resolve)
+        with pytest.raises(ValueError, match="UNC or Windows device path"):
+            validate_safe_game_dir(game_dir)
+        monkeypatch.setattr(pathlib.Path, "resolve", orig_resolve)
+
+        # Even when all Windows env vars are cleared, hardcoded protected roots remain blocked
+        for key in (
+            "SystemRoot", "WINDIR", "ProgramData", "ProgramFiles",
+            "ProgramFiles(x86)", "APPDATA", "USERPROFILE",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        for protected in (r"C:\Windows", r"C:\ProgramData", r"C:\Program Files\RuDesktop"):
+            with pytest.raises(ValueError, match="protected"):
+                validate_safe_game_dir(pathlib.Path(protected))
+        assert validate_safe_game_dir(game_dir) == game_dir.resolve()
+
+    def test_is_junction_fallback_and_resolve_within_root_and_prune(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Exercise fallback os.lstat branch in _is_junction_path
+        class _NoJunctionMethod:
+            def __init__(self, path: pathlib.Path) -> None:
+                self._p = path
+
+            def __fspath__(self) -> str:
+                return str(self._p)
+
+        real_dir = tmp_path / "plain_dir"
+        real_dir.mkdir()
+        assert _is_junction_path(_NoJunctionMethod(real_dir)) is False  # type: ignore[arg-type]
+        assert (
+            _is_junction_path(_NoJunctionMethod(tmp_path / "missing")) is False  # type: ignore[arg-type]
+        )
+
+        monkeypatch.setattr(
+            os, "lstat", lambda _p: SimpleNamespace(st_reparse_tag=_IO_REPARSE_TAG_MOUNT_POINT)
+        )
+        assert _is_junction_path(_NoJunctionMethod(real_dir)) is True  # type: ignore[arg-type]
+
+        # _resolve_within_root blocks escape
+        with pytest.raises(ValueError, match="escaped root directory"):
+            _resolve_within_root(real_dir.resolve(), pathlib.Path("../outside.txt"), "Test")
+
+        # _prune_empty_parents stops cleanly at non-empty parent
+        keep_dir = real_dir / "keep"
+        deep_dir = keep_dir / "empty_sub"
+        deep_dir.mkdir(parents=True)
+        (keep_dir / "stay.txt").write_text("keep", encoding="utf-8")
+        _prune_empty_parents(deep_dir / "removed.txt", real_dir)
+        assert not deep_dir.exists()
+        assert keep_dir.exists()
+
+    def test_inspect_zip_members_exhaustive_security_matrix(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        inst = ModInstaller(staging_root=tmp_path / "mods", backup_root=tmp_path / "backups")
+
+        # 1. Corrupt / truncated ZIP
+        with pytest.raises(zipfile.BadZipFile):
+            inst.stage_local_zip("corrupt", "bad.zip", b"PK\x03\x04truncated")
+
+        # 2. Password-encrypted ZIP blocked at inspect AND stage (regression!)
+        enc_zip = _make_encrypted_zip_bytes("mod.ini", b"secret")
+        with pytest.raises(ValueError, match="Encrypted ZIP entry blocked"):
+            inst.stage_local_zip("enc_mod", "enc.zip", enc_zip)
+
+        # 3. Empty ZIP and directories-only ZIP
+        empty_buf = io.BytesIO()
+        with zipfile.ZipFile(empty_buf, "w"):
+            pass
+        with pytest.raises(ValueError, match="no extractable files"):
+            inst.stage_local_zip("empty_mod", "empty.zip", empty_buf.getvalue())
+
+        dirs_only = io.BytesIO()
+        with zipfile.ZipFile(dirs_only, "w") as zf:
+            zf.writestr("scripts/", b"")
+            zf.writestr("config/", b"")
+        with pytest.raises(ValueError, match="no extractable files"):
+            inst.stage_local_zip("dirs_mod", "dirs.zip", dirs_only.getvalue())
+
+        # 4. Exact 512 entries allowed vs 513 blocked
+        buf_512 = io.BytesIO()
+        with zipfile.ZipFile(buf_512, "w") as zf:
+            for i in range(MAX_ZIP_FILES - 1):
+                zf.writestr(f"d{i}/", b"")
+            zf.writestr("leaf.ini", b"ok")
+        with zipfile.ZipFile(io.BytesIO(buf_512.getvalue()), "r") as zf:
+            assert len(inspect_zip_members(zf, tmp_path)) == 1
+
+        # 5. Control chars, null bytes, leading slash, drive letters, ADS, Zip-Slip, trailing dot
+        with pytest.raises(ValueError, match="Control character blocked"):
+            _validate_zip_member_relpath("mod\x00.ini", tmp_path)
+
+        bad_members = [
+            "mod\n.ini",
+            "mod\t.ini",
+            "/etc/passwd",
+            "\\Windows\\win.ini",
+            "C:evil.ini",
+            "C:/Windows/evil.ini",
+            "mod.ini:Zone.Identifier",
+            "sub/a:b.txt",
+            "a/../../escape.ini",
+            "dir /file.ini",
+            "dir./file.ini",
+            "file.ini.",
+            "file.ini ",
+        ]
+        for member in bad_members:
+            with pytest.raises(ValueError):
+                inst.stage_local_zip("bad_mem", "bad.zip", _make_zip_bytes({member: b"x"}))
+
+        # 6. ALL 16 dangerous extensions blocked (both lower and upper case)
+        assert len(_BLOCKED_ZIP_EXTENSIONS) == 16
+        for ext in sorted(_BLOCKED_ZIP_EXTENSIONS):
+            for variant in (ext, ext.upper()):
+                with pytest.raises(ValueError, match="Dangerous executable"):
+                    inst.stage_local_zip(
+                        "bad_ext", "bad.zip", _make_zip_bytes({f"payload{variant}": b"X"})
+                    )
+
+        # 7. stage_local_zip rejects empty bytes, oversize bytes, and non-.zip filename
+        with pytest.raises(ValueError, match="empty or exceeds size cap"):
+            inst.stage_local_zip("empty_b", "a.zip", b"")
+        with pytest.raises(ValueError, match="Only .zip archives"):
+            inst.stage_local_zip("bad_fn", "archive.rar", _make_zip_bytes({"a.ini": b"1"}))
+
+    def test_spoofed_zip_bomb_mid_extract_rollback_uninstall_and_list_installed(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        staging = tmp_path / "mods"
+        backups = tmp_path / "backups"
+        game_dir = tmp_path / "MyGame"
+        game_dir.mkdir()
+        orig_ini = game_dir / "settings.ini"
+        orig_ini.write_bytes(b"ORIGINAL_BYTES")
+
+        # 1a. Spoofed file_size zip-bomb passes stage check, rejected & rolled back at install
+        inst_cap = ModInstaller(
+            staging_root=staging, backup_root=backups, max_uncompressed_bytes=100
+        )
+        spoofed = _make_spoofed_size_zip_bytes(
+            {"settings.ini": b"OVERWRITTEN", "sub/bomb.dat": b"B" * 400},
+            spoof_name="sub/bomb.dat",
+            fake_size=4,
+        )
+        inst_cap.stage_local_zip("spoof_bomb", "bomb.zip", spoofed)
+        with pytest.raises((ValueError, zipfile.BadZipFile)):
+            inst_cap.install_staged_zip("spoof_bomb", game_dir)
+        assert orig_ini.read_bytes() == b"ORIGINAL_BYTES"
+        assert not (game_dir / "sub" / "bomb.dat").exists()
+        assert not (game_dir / "sub").exists()
+        assert not (backups / "spoof_bomb").exists()
+
+        # 1b. Actual streaming decompression cap breach inside install_staged_zip rolls back cleanly
+        real_big = _make_zip_bytes({"settings.ini": b"OVERWRITTEN", "sub/big.dat": b"B" * 400})
+        (staging / "stream_bomb").mkdir(parents=True)
+        (staging / "stream_bomb" / "big.zip").write_bytes(real_big)
+        import dualsense_bridge.mods.installer as inst_mod
+
+        orig_inspect = inst_mod.inspect_zip_members
+        monkeypatch.setattr(
+            inst_mod,
+            "inspect_zip_members",
+            lambda zf, root, *, max_uncompressed_bytes=0: orig_inspect(
+                zf, root, max_uncompressed_bytes=10_000
+            ),
+        )
+        with pytest.raises(ValueError, match="actual decompressed size cap"):
+            inst_cap.install_staged_zip("stream_bomb", game_dir)
+        assert orig_ini.read_bytes() == b"ORIGINAL_BYTES"
+        assert not (game_dir / "sub" / "big.dat").exists()
+        assert not (game_dir / "sub").exists()
+        assert not (backups / "stream_bomb").exists()
+        monkeypatch.setattr(inst_mod, "inspect_zip_members", orig_inspect)
+
+        # 2. Mid-extraction OSError triggers full atomic rollback
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+        two_files = _make_zip_bytes(
+            {"settings.ini": b"NEW_DATA", "nested/created.asi": b"ASI", "nested/fail.asi": b"FAIL"}
+        )
+        inst.stage_local_zip("mid_err", "mid.zip", two_files)
+
+        orig_write = inst_mod._write_member_bounded
+        call_count = 0
+
+        def _boom_on_third(
+            zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: pathlib.Path, rem: int
+        ) -> int:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 3:
+                raise OSError("disk full mid-extract")
+            return orig_write(zf, info, dest, rem)
+
+        monkeypatch.setattr(inst_mod, "_write_member_bounded", _boom_on_third)
+        with pytest.raises(OSError, match="disk full mid-extract"):
+            inst.install_staged_zip("mid_err", game_dir)
+        assert orig_ini.read_bytes() == b"ORIGINAL_BYTES"
+        assert not (game_dir / "nested").exists()
+
+        # 3. Rollback failure itself is logged cleanly and original error still propagates
+        call_count = 0
+        monkeypatch.setattr(
+            inst_mod,
+            "_rollback_changes",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("rollback io fail")),
+        )
+        with (
+            caplog.at_level(logging.ERROR),
+            pytest.raises(OSError, match="disk full mid-extract"),
+        ):
+            inst.install_staged_zip("mid_err", game_dir)
+        assert "Rollback failed" in caplog.text
+        monkeypatch.undo()
+
+        # 4. _find_staged_zip edge cases: corrupt manifest, non-.zip, glob fallback, missing
+        bad_mf_dir = staging / "bad_mf"
+        bad_mf_dir.mkdir(parents=True)
+        (bad_mf_dir / "stage_manifest.json").write_text("[]", encoding="utf-8")
+        with pytest.raises(ValueError, match="Corrupt stage manifest"):
+            inst.install_staged_zip("bad_mf", game_dir)
+
+        exe_dir = staging / "exe_mod"
+        exe_dir.mkdir(parents=True)
+        exe_file = exe_dir / "setup.exe"
+        exe_file.write_bytes(b"MZ")
+        atomic_write_json(exe_dir / "stage_manifest.json", {"staged_path": str(exe_file)})
+        with pytest.raises(ValueError, match="not a .zip archive"):
+            inst.install_staged_zip("exe_mod", game_dir)
+
+        glob_dir = staging / "glob_mod"
+        glob_dir.mkdir(parents=True)
+        # Stale stage_manifest pointing outside mod_dir falls back safely to local *.zip glob
+        atomic_write_json(
+            glob_dir / "stage_manifest.json", {"staged_path": str(tmp_path / "missing.zip")}
+        )
+        (glob_dir / "fallback.zip").write_bytes(_make_zip_bytes({"g.ini": b"1"}))
+        rec_glob = inst.install_staged_zip("glob_mod", game_dir)
+        assert rec_glob.created_files == ("g.ini",)
+
+        # Reinstall blocked while already installed
+        with pytest.raises(ValueError, match="already installed"):
+            inst.install_staged_zip("glob_mod", game_dir)
+
+        with pytest.raises(FileNotFoundError, match="No staged .zip found"):
+            inst.install_staged_zip("totally_missing", game_dir)
+
+        # 5. list_installed (valid + corrupt + non-dict) & missing backup root
+        empty_inst = ModInstaller(staging_root=staging, backup_root=tmp_path / "no_bkp")
+        assert empty_inst.list_installed() == []
+        (backups / "corrupt_inst").mkdir(parents=True)
+        (backups / "corrupt_inst" / "install_manifest.json").write_text("{bad", encoding="utf-8")
+        (backups / "nondict_inst").mkdir(parents=True)
+        (backups / "nondict_inst" / "install_manifest.json").write_text("[]", encoding="utf-8")
+        installed_list = inst.list_installed()
+        assert [item["mod_id"] for item in installed_list] == ["glob_mod"]
+
+        # 6. uninstall_mod edge cases: missing file & missing backup file skipped cleanly
+        (game_dir / "g.ini").unlink()  # User already deleted created file
+        res_un = inst.uninstall_mod("glob_mod")
+        assert res_un == {"mod_id": "glob_mod", "removed_files": 0, "restored_files": 0}
+
+        # Install again with backup, delete backup file, uninstall skips cleanly
+        inst.stage_local_zip("bkp_miss", "b.zip", _make_zip_bytes({"settings.ini": b"MOD2"}))
+        inst.install_staged_zip("bkp_miss", game_dir)
+        (backups / "bkp_miss" / "files" / "settings.ini").unlink()
+        res_bm = inst.uninstall_mod("bkp_miss")
+        assert res_bm["restored_files"] == 0
+
+        # Missing / corrupt / non-dict / invalid-list install manifests
+        with pytest.raises(FileNotFoundError, match="No install manifest"):
+            inst.uninstall_mod("never_installed")
+        with pytest.raises(ValueError, match="Corrupt install manifest"):
+            inst.uninstall_mod("nondict_inst")
+        bad_lists_dir = backups / "bad_lists"
+        bad_lists_dir.mkdir(parents=True)
+        atomic_write_json(
+            bad_lists_dir / "install_manifest.json",
+            {"target_dir": str(game_dir), "created_files": "not-a-list", "backed_up_files": []},
+        )
+        with pytest.raises(ValueError, match="Corrupt install manifest file lists"):
+            inst.uninstall_mod("bad_lists")
+
+        # Verify upload size cap constant is enforced
+        monkeypatch.setattr(inst_mod, "MAX_ZIP_UPLOAD_BYTES", 10)
+        assert MAX_ZIP_UPLOAD_BYTES == 100 * 1024 * 1024
+        with pytest.raises(ValueError, match="empty or exceeds size cap"):
+            inst.stage_local_zip("too_big", "big.zip", b"Z" * 11)

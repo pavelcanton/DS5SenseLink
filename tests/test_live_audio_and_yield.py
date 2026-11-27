@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import ctypes
 import io
 import pathlib
@@ -11,6 +13,7 @@ import struct
 import sys
 import threading
 import time
+import wave
 import zipfile
 from typing import Any
 
@@ -20,6 +23,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.test_win32_hid import _make_libs
 
 from dualsense_bridge.audio import wasapi_com, wasapi_ctypes
+from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.audio.live_stream import LiveAudioHapticsWorker, resample_stereo_linear
 from dualsense_bridge.audio.wasapi_ctypes import (
@@ -49,7 +53,9 @@ from dualsense_bridge.audio.wasapi_ctypes import (
     unpack_capture_float32_stereo,
 )
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
-from dualsense_bridge.core.game_detector import GameDetector
+from dualsense_bridge.core.game_detector import GameDetector, GameMetadata
+from dualsense_bridge.core.profiles import ProfileConfigModel
+from dualsense_bridge.core.recorder import RecordingFrame, TriggerRecording
 from dualsense_bridge.mods.catalog import ModCatalog
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.installer import ModInstaller
@@ -66,6 +72,7 @@ from dualsense_bridge.protocol.reports import (
     OutputCommand,
     build_usb_output_report,
 )
+from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.telemetry.receivers import read_win32_shared_memory
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport
@@ -794,6 +801,372 @@ class TestNativeGameYieldInEngine:
         switched_snap = race_engine.tick(poll_game=True)
         assert switched_snap["arbitration"]["active_source"] == "GAME_PROFILE"
         assert switched_snap["arbitration"]["label"] == "cyberpunk_2077"
+
+    def test_engine_start_stop_idempotency_run_loop_oserror_recovery_and_subscribers(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        class _FlakyPhysicalTransport(_FakePhysicalTransport):
+            def __init__(self) -> None:
+                super().__init__("usb")
+                self._connected = False
+                self.open_calls = 0
+                self.close_calls = 0
+                self.read_plan: list[InputState | None | BaseException] = [
+                    OSError("transient HID disconnect"),
+                    None,
+                    InputState(lx=210, r2=190),
+                ]
+
+            def open(self) -> None:
+                self.open_calls += 1
+                self._connected = True
+
+            def close(self) -> None:
+                self.close_calls += 1
+                self._connected = False
+
+            def read_input(self, timeout_ms: int = 16) -> InputState | None:
+                del timeout_ms
+                if self.read_plan:
+                    nxt = self.read_plan.pop(0)
+                    if isinstance(nxt, BaseException):
+                        raise nxt
+                    return nxt
+                return InputState(lx=210, r2=190)
+
+        async def _run() -> None:
+            tx = _FlakyPhysicalTransport()
+            engine = DualSenseWorkbenchEngine(
+                tx,
+                profile_dir=tmp_path / "p1",
+                game_detector=GameDetector(probe=_FakeProcessProbe()),
+            )
+            assert engine.is_running is False
+            assert engine.is_mock is False
+            # Calling _run_loop while stopped exits immediately
+            await engine._run_loop(0.001)
+            q1 = engine.subscribe()
+            q_unknown: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
+
+            await engine.start(poll_hz=200.0)
+            first_task = engine._loop_task
+            assert engine.is_running is True and tx.open_calls == 1
+            # Second start() is idempotent
+            await engine.start(poll_hz=200.0)
+            assert tx.open_calls == 1 and engine._loop_task is first_task
+
+            # Wait until flaky transport finishes error -> None -> recovered InputState
+            for _ in range(40):
+                if engine.get_snapshot()["input"]["lx"] == 210:
+                    break
+                await asyncio.sleep(0.01)
+            assert engine.get_snapshot()["input"]["lx"] == 210
+            assert engine.get_snapshot()["input"]["r2"] == 190
+            assert not q1.empty()
+
+            # Unsubscribe stops updates; unknown queue discard is safe
+            engine.unsubscribe(q1)
+            engine.unsubscribe(q_unknown)
+            await engine.stop()
+            assert engine.is_running is False
+            # Second stop() is idempotent
+            await engine.stop()
+            assert engine.is_running is False
+
+            # Subscriber queue-full backpressure drops oldest and retains newest 16
+            mock = MockDualSenseTransport(wire_mode="usb")
+            mock_engine = DualSenseWorkbenchEngine(
+                mock,
+                profile_dir=tmp_path / "p2",
+                game_detector=GameDetector(probe=_FakeProcessProbe()),
+            )
+            await mock_engine.start(poll_hz=100.0)
+            await asyncio.sleep(0.025)
+            await mock_engine.stop()
+
+            mock.open()
+            q_full = mock_engine.subscribe()
+            for idx in range(20):
+                mock_engine.set_mock_input(lx=idx)
+                mock_engine.tick(poll_game=False)
+            assert q_full.qsize() == 16
+            drained = [q_full.get_nowait()["input"]["lx"] for _ in range(16)]
+            assert drained == list(range(4, 20))
+            mock_engine.unsubscribe(q_full)
+
+        asyncio.run(_run())
+
+    def test_engine_5_layer_priority_triggers_profiles_and_error_resilience(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        mock = MockDualSenseTransport(wire_mode="usb")
+        mock.open()
+        probe = _FakeProcessProbe("AssettoCorsaEVO.exe")
+        engine = DualSenseWorkbenchEngine(
+            mock, profile_dir=tmp_path / "profiles", game_detector=GameDetector(probe=probe)
+        )
+
+        # Profiles list/save/select
+        assert len(engine.list_profiles()) == 12
+        custom = ProfileConfigModel(id="torture_prof", name="Torture", lightbar_rgb=(11, 22, 33))
+        saved = engine.save_custom_profile(custom)
+        assert saved.id == "torture_prof"
+        selected = engine.select_profile("torture_prof")
+        assert selected.lightbar_rgb == (11, 22, 33)
+        assert engine.get_snapshot()["arbitration"]["active_source"] == "DEFAULT"
+
+        # Layer 2: GAME_PROFILE (AC EVO -> racing_sim)
+        engine.tick(poll_game=True)
+        assert engine.get_snapshot()["arbitration"]["active_source"] == "GAME_PROFILE"
+
+        # Layer 3: TELEMETRY
+        engine.simulate_telemetry("ac_evo", is_race_on=True, brake=0.8, abs_active=True)
+        assert engine.get_snapshot()["arbitration"]["active_source"] == "TELEMETRY"
+
+        # Layer 4: MANUAL_LAB via apply_trigger (left + right) & firewall rejection
+        l_eff = TriggerEffect(mode="feedback", position=2, strength=5)
+        r_eff = TriggerEffect(mode="weapon", position=2, end_position=5, strength=7)
+        wire_l = engine.apply_trigger("left", l_eff)
+        wire_r = engine.apply_trigger("right", r_eff)
+        assert len(wire_l) == 48 and len(wire_r) == 48
+        snap_lab = engine.get_snapshot()
+        assert snap_lab["arbitration"]["active_source"] == "MANUAL_LAB"
+        assert snap_lab["output"]["left_trigger"]["mode"] == "feedback"
+        assert snap_lab["output"]["right_trigger"]["mode"] == "weapon"
+
+        # Layer 5: MOD_UDP
+        engine.apply_mod_command(OutputCommand(lightbar_rgb=(250, 10, 10)), ttl_seconds=10.0)
+        snap_mod = engine.get_snapshot()
+        assert snap_mod["arbitration"]["active_source"] == "MOD_UDP"
+        assert snap_mod["arbitration"]["active_layers"] == [
+            "MOD_UDP",
+            "MANUAL_LAB",
+            "TELEMETRY",
+            "GAME_PROFILE",
+            "DEFAULT",
+        ]
+
+        # Peel layers back cleanly: reset_mod -> clear_manual -> stop_telemetry -> disable auto
+        engine.reset_mod_override()
+        assert engine.get_snapshot()["arbitration"]["active_source"] == "MANUAL_LAB"
+        engine.clear_manual_override()
+        assert engine.get_snapshot()["arbitration"]["active_source"] == "TELEMETRY"
+        asyncio.run(engine.stop_telemetry())
+        assert engine.get_snapshot()["arbitration"]["active_source"] == "GAME_PROFILE"
+        engine.set_auto_profile_enabled(False)
+        assert engine.get_snapshot()["arbitration"]["active_source"] == "DEFAULT"
+        engine.set_auto_profile_enabled(True)
+        assert engine.get_snapshot()["arbitration"]["auto_profile_enabled"] is True
+
+        # Error resilience when transport fails during flush_output across engine paths
+        class _FailOutputTransport(_FakePhysicalTransport):
+            def __init__(self) -> None:
+                super().__init__("usb")
+                self.fail_send = True
+
+            def read_input(self, timeout_ms: int = 16) -> InputState | None:
+                del timeout_ms
+                return None
+
+            def send_output(self, command: OutputCommand) -> bytes:
+                if self.fail_send:
+                    raise OSError("HID write failed")
+                return super().send_output(command)
+
+        fail_tx = _FailOutputTransport()
+        err_engine = DualSenseWorkbenchEngine(
+            fail_tx,
+            profile_dir=tmp_path / "err_p",
+            game_detector=GameDetector(probe=_FakeProcessProbe("RDR2.exe")),
+        )
+        # All of these must catch OSError cleanly without crashing
+        err_engine.tick(poll_game=True, read_transport=True)
+        err_engine.tick(poll_game=False, read_transport=False)
+        err_engine.set_connection_policy(
+            direct_hid_yield_games=["  ", "other_game"], force_override_native=False
+        )
+        err_engine.toggle_direct_hid_yield_game("  ", True)
+        err_engine.toggle_direct_hid_yield_game("unknown_game", False)
+        err_engine.simulate_telemetry("forza", is_race_on=True, brake=0.7)
+        asyncio.run(err_engine.stop_telemetry())
+        err_engine._mute_usb_speaker_for_haptics()
+
+        # set_mock_input rejected on non-mock transport
+        with pytest.raises(RuntimeError, match="Mock mode"):
+            err_engine.set_mock_input(lx=128)
+
+    def test_engine_yield_policy_edge_cases_haptics_mic_and_replay_concurrency(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # 1. Custom catalog with direct_hid_mod_yield + unknown profile_id fallback
+        custom_catalog = (
+            GameMetadata(
+                game_id="mod_yield_game",
+                title="Direct Mod Game",
+                exe_names=("directmod.exe",),
+                profile_id="default",
+                native_dualsense_usb=False,
+                native_dualsense_bt=False,
+                passthrough_mode="direct_hid_mod_yield",
+                notes="yields always",
+            ),
+            GameMetadata(
+                game_id="bad_profile_game",
+                title="Missing Profile Game",
+                exe_names=("badprof.exe",),
+                profile_id="does_not_exist_profile",
+                native_dualsense_usb=False,
+                native_dualsense_bt=False,
+                passthrough_mode="profile",
+                notes="unknown profile fallback",
+            ),
+        )
+        mock = MockDualSenseTransport(wire_mode="usb")
+        mock.open()
+        probe = _FakeProcessProbe("badprof.exe")
+        engine = DualSenseWorkbenchEngine(
+            mock,
+            profile_dir=tmp_path / "p_edge",
+            game_detector=GameDetector(probe=probe, catalog=custom_catalog),
+        )
+        # Unknown profile_id falls back cleanly to DEFAULT
+        assert engine.tick(poll_game=True)["arbitration"]["active_source"] == "DEFAULT"
+
+        # Mock simulated_connection_mode transitions: usb -> bluetooth -> mock
+        def _eff_mode() -> ConnectionMode:
+            return engine.effective_connection_mode
+
+        assert _eff_mode() == "mock"
+        engine.set_connection_policy(simulated_connection_mode="usb")
+        assert _eff_mode() == "usb"
+        engine.set_connection_policy(simulated_connection_mode="bluetooth")
+        assert _eff_mode() == "bluetooth"
+        engine.set_connection_policy(simulated_connection_mode="mock")
+        assert _eff_mode() == "mock"
+
+        # Catalog direct_hid_mod_yield yields + toggle/policy skips flush while yielding
+        probe.exe = "directmod.exe"
+        snap_y = engine.tick(poll_game=True)
+        assert snap_y["arbitration"]["yield_active"] is True
+        assert snap_y["arbitration"]["yield_reason"] == "direct_hid_mod_yield"
+        tx_cnt = len(mock.sent_reports)
+        engine.set_connection_policy(direct_hid_yield_games=["mod_yield_game"])
+        engine.toggle_direct_hid_yield_game("mod_yield_game", True)
+        assert len(mock.sent_reports) == tx_cnt  # Zero HID writes while yielded!
+
+        # set_auto_profile_enabled(False) while yielding WITHOUT live haptics unyields cleanly
+        engine.set_auto_profile_enabled(False)
+        assert engine.is_yielding_hid is False
+
+        # _mute_usb_speaker_for_haptics is a no-op on non-USB mode
+        bt_tx = _FakePhysicalTransport("bluetooth")
+        bt_eng = DualSenseWorkbenchEngine(bt_tx, profile_dir=tmp_path / "p_bt")
+        bt_eng._mute_usb_speaker_for_haptics()
+        assert bt_tx.sent_commands == []
+
+        # 2. Haptics config, live status, pipeline (empty / short / full), base64 WAV, Mic DSP
+        hcfg = engine.update_haptics_config(HapticsConfig(crossover_hz=180.0, haptics_gain=1.1))
+        assert hcfg.crossover_hz == 180.0
+        assert engine.get_live_haptics_status().running is False
+        engine.start_live_haptics(sink_mode="mock")
+        assert engine.get_live_haptics_status().running is True
+        engine.stop_live_haptics()
+        assert engine.get_live_haptics_status().running is False
+
+        res_empty = engine.run_haptics_pipeline([])
+        assert res_empty["frames_processed"] == 512 and len(res_empty["bt_tlv_0x12_hex"]) == 128
+        res_short = engine.run_haptics_pipeline([(0.5, -0.5)] * 64)
+        assert res_short["frames_processed"] == 64 and res_short["bt_tlv_0x12_hex"] == ""
+        res_full = engine.run_haptics_pipeline(
+            [(0.7, -0.7)] * 512, rumble_left=200, rumble_right=120
+        )
+        assert res_full["vcm_rms_left"] > 0.0 and len(res_full["bt_tlv_0x12_hex"]) == 128
+
+        # Base64 WAV decode -> pipeline
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(48_000)
+            wf.writeframes(struct.pack("<2h", 12000, -12000) * 512)
+        b64_wav = base64.b64encode(wav_buf.getvalue()).decode("ascii")
+        res_b64 = engine.process_base64_haptic_audio(b64_wav)
+        assert res_b64["frames_processed"] == 512
+
+        # Mic DSP config + test
+        mcfg = engine.update_mic_dsp_config(MicDspConfig(boost_db=6.0))
+        assert mcfg.boost_db == 6.0
+        mic_res = engine.run_mic_dsp_test([0.2, -0.2] * 256)
+        assert mic_res["sample_count"] == 512 and len(mic_res["preview"]) == 64
+
+        # 3. Telemetry start/status/stop lifecycle
+        async def _test_telemetry_and_replay() -> None:
+            t_started = await engine.start_telemetry()
+            assert "running" in t_started
+            assert engine.get_telemetry_status()["running"] == t_started["running"]
+            t_stopped = await engine.stop_telemetry()
+            assert t_stopped["running"] is False
+
+            # Recording lifecycle: start -> flush captures frame -> stop -> get_last_recording
+            assert engine.get_last_recording() is None
+            assert await engine.replay_recording() == 0
+
+            started_info = engine.start_recording("lab_run")
+            assert started_info == {"recording": True, "name": "lab_run"}
+            engine.apply_manual_command(OutputCommand(lightbar_rgb=(44, 55, 66)), label="step1")
+            recorded = engine.stop_recording()
+            assert engine.get_last_recording() == recorded
+            assert len(recorded.frames) >= 2
+
+            # Empty recording replay returns 0
+            engine.load_recording(TriggerRecording(name="empty", frames=()))
+            assert await engine.replay_recording() == 0
+
+            # 0ms delta frames replay without sleeping
+            zero_rec = TriggerRecording(
+                name="instant",
+                frames=(
+                    RecordingFrame(offset_ms=0, lightbar_rgb=(1, 2, 3)),
+                    RecordingFrame(offset_ms=0, lightbar_rgb=(4, 5, 6)),
+                ),
+            )
+            engine.load_recording(zero_rec)
+            assert await engine.replay_recording(speed=100.0) == 2
+
+            # Concurrent replays serialize cleanly via _replay_lock (no interleaving)
+            timed_rec = TriggerRecording(
+                name="timed",
+                frames=(
+                    RecordingFrame(offset_ms=0, lightbar_rgb=(10, 0, 0)),
+                    RecordingFrame(offset_ms=40, lightbar_rgb=(20, 0, 0)),
+                ),
+            )
+            engine.load_recording(timed_rec)
+            c1, c2 = await asyncio.gather(
+                engine.replay_recording(speed=10.0), engine.replay_recording(speed=10.0)
+            )
+            assert c1 == 2 and c2 == 2
+
+            # Cancelling a slow replay mid-sleep releases _replay_lock cleanly
+            slow_rec = TriggerRecording(
+                name="slow",
+                frames=(
+                    RecordingFrame(offset_ms=0, lightbar_rgb=(1, 1, 1)),
+                    RecordingFrame(offset_ms=5000, lightbar_rgb=(2, 2, 2)),
+                ),
+            )
+            engine.load_recording(slow_rec)
+            task = asyncio.create_task(engine.replay_recording(speed=0.1))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            assert not engine._replay_lock.locked()
+            # Subsequent replay works after cancellation
+            engine.load_recording(zero_rec)
+            assert await engine.replay_recording() == 2
+
+        asyncio.run(_test_telemetry_and_replay())
 
 
 @pytest.mark.e2e

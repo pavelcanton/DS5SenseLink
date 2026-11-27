@@ -165,6 +165,8 @@ class F1TelemetryAssembler:
         # m_drs remains at +18 and m_revLightsPercent remains at +19 in F1 2026
         # (the 59B stride shrank m_engineTemperature at +38 from uint16 to uint8).
         rev_pct = int(data[offset + 19])
+        clamped_throttle = clamp_unit(throttle)
+        clamped_brake = clamp_unit(brake)
         frame = TelemetryFrame(
             source="f1",
             is_race_on=True,
@@ -172,10 +174,10 @@ class F1TelemetryAssembler:
             rpm=rpm,
             max_rpm=13_500.0,
             gear=gear,
-            throttle=clamp_unit(throttle),
-            brake=clamp_unit(brake),
-            abs_active=brake > 0.3 and self._slip_front > 0.6,
-            tc_active=throttle > 0.3 and self._slip_rear > 0.6,
+            throttle=clamped_throttle,
+            brake=clamped_brake,
+            abs_active=clamped_brake > 0.3 and self._slip_front > 0.6,
+            tc_active=clamped_throttle > 0.3 and self._slip_rear > 0.6,
             shift_light=rev_pct >= 88,
             wheel_slip_front=self._slip_front,
             wheel_slip_rear=self._slip_rear,

@@ -99,8 +99,10 @@ def pack_render_frames(
     speaker_gain: float = 0.0,
 ) -> bytes:
     """Pack stereo + VCM channels into native DualSense render format (float32 or pcm16)."""
-    n_frames = min(len(stereo_frames), len(vcm_frames))
     ch = fmt.channels
+    if ch < 4:
+        raise ValueError(f"DualSense render format requires >= 4 channels, got {ch}")
+    n_frames = min(len(stereo_frames), len(vcm_frames))
     gain = speaker_gain if math.isfinite(speaker_gain) else 0.0
     if fmt.sample_format == "float32":
         stride = ch * 4
@@ -252,6 +254,7 @@ class Win32WasapiLoopbackCapture:
         )
         if hr < 0:
             raise OSError(f"WASAPI loopback GetBuffer failed: 0x{hr & 0xFFFFFFFF:08X}")
+        hr_rel = 0
         try:
             n = int(frames.value)
             if n > 0:
@@ -261,7 +264,9 @@ class Win32WasapiLoopbackCapture:
                     raw = ctypes.string_at(data_ptr.value, n * 8)
                     out.extend(unpack_capture_float32_stereo(raw))
         finally:
-            rel_buf(assert_cap, frames.value)
+            hr_rel = int(rel_buf(assert_cap, frames.value))
+        if hr_rel < 0:
+            raise OSError(f"WASAPI loopback ReleaseBuffer failed: 0x{hr_rel & 0xFFFFFFFF:08X}")
 
     def read_stereo_frames(
         self, timeout_ms: int = CAPTURE_WAIT_TIMEOUT_MS
@@ -438,6 +443,8 @@ class Win32WasapiDualSenseRender:
         com_release(self._client)
         self._render = None
         self._client = None
+        self._fmt = None
+        self._buf_frames = 0
         if self._co_init and self._ole32:
             self._ole32.CoUninitialize()
             self._co_init = False

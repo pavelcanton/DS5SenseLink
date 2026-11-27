@@ -4,31 +4,62 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import io
 import json
+import os
 import pathlib
+import runpy
 import socket
+import subprocess
+import sys
+import time
 import zipfile
 from collections.abc import AsyncIterator
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
+from dualsense_bridge.audio.playback import AudioEndpointInfo
 from dualsense_bridge.cli import _run_serve
 from dualsense_bridge.cli import main as cli_main
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+from dualsense_bridge.core.game_scanner import InstalledGame
+from dualsense_bridge.doctor.checks import DiagnosticItem, DiagnosticReport
 from dualsense_bridge.mods.catalog import ModCatalog
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
-from dualsense_bridge.mods.installer import ModInstaller
+from dualsense_bridge.mods.installer import MAX_ZIP_UPLOAD_BYTES, ModInstaller
+from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport
-from dualsense_bridge.web.http_utils import CSRF_TOKEN_HEADER, sanitize_error_message
+from dualsense_bridge.web.http_utils import (
+    CSRF_TOKEN_HEADER,
+    MAX_JSON_BODY_BYTES,
+    UnsupportedMediaTypeError,
+    parse_json_object,
+    read_json_text,
+    require_json_content_type,
+    sanitize_error_message,
+)
+from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+from dualsense_bridge.web.routes_mods import (
+    APP_MOD_DOWNLOADER_KEY,
+    APP_MOD_INSTALLER_KEY,
+    _read_bounded_part_bytes,
+    _read_bounded_part_text,
+    _read_multipart_zip,
+)
 from dualsense_bridge.web.server import (
     APP_WS_CLIENTS_KEY,
     MAX_WS_CLIENTS,
+    _expected_server_port,
     _is_local_host,
+    _is_local_origin,
+    _ws_sender_loop,
     create_web_app,
 )
 
@@ -262,10 +293,11 @@ async def _check_redaction_and_multipart(
     assert r_missing.status == 404 and "ExistingGame" not in (await r_missing.text())
 
     bad_form = aiohttp.FormData()
-    bad_form.add_field("unexpected", "junk")
-    assert (
-        await client.post("/api/mods/upload-zip", data=bad_form, headers={CSRF_TOKEN_HEADER: token})
-    ).status == 400
+    bad_form.add_field("unexpected", "junk", content_type="text/plain")
+    r_unexp = await client.post(
+        "/api/mods/upload-zip", data=bad_form, headers={CSRF_TOKEN_HEADER: token}
+    )
+    assert r_unexp.status == 400 and "Unexpected multipart field" in (await r_unexp.text())
 
     for headers, expected in (({"Origin": same_origin}, 403), (browser_auth, 200)):
         form = aiohttp.FormData()
@@ -557,3 +589,762 @@ async def _poll_state_until_ready(port: int) -> dict[str, Any]:
             except aiohttp.ClientError:
                 await asyncio.sleep(0.05)
     raise AssertionError(f"Server on port {port} did not become ready in time")
+
+
+def _find_free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _FakeBodyPart:
+    def __init__(
+        self, chunks: list[bytes], name: str = "file", filename: str | None = None
+    ) -> None:
+        self._chunks = list(chunks)
+        self.name = name
+        self.filename = filename
+
+    async def read_chunk(self, size: int = 65_536) -> bytes:
+        del size
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+@pytest.mark.unit
+def test_http_utils_sanitizer_and_json_helpers_torture() -> None:
+    class _RootCheckModel(BaseModel):
+        a: int = Field(ge=0)
+
+        @model_validator(mode="after")
+        def _reject(self) -> _RootCheckModel:
+            if self.a == 99:
+                raise ValueError(r"Bad root C:\Secret\path.txt")
+            return self
+
+    with pytest.raises(ValidationError) as exc_field:
+        _RootCheckModel(a=-1)
+    assert "Validation error: a:" in sanitize_error_message(exc_field.value)
+
+    with pytest.raises(ValidationError) as exc_root:
+        _RootCheckModel(a=99)
+    root_msg = sanitize_error_message(exc_root.value)
+    assert "Validation error:" in root_msg and "Secret" not in root_msg and "<path>" in root_msg
+
+    assert sanitize_error_message(FileNotFoundError(r"C:\a")) == "Requested resource not found"
+    assert sanitize_error_message(PermissionError(r"C:\b")) == "Filesystem permission denied"
+    assert sanitize_error_message(OSError(r"C:\c")) == "System I/O operation failed"
+    assert (
+        sanitize_error_message(json.JSONDecodeError("x", "y", 0)) == "Malformed JSON request body"
+    )
+    assert (
+        sanitize_error_message(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"))
+        == "Request body must be valid UTF-8"
+    )
+    assert (
+        sanitize_error_message(zipfile.BadZipFile("corrupt")) == "Invalid or corrupted ZIP archive"
+    )
+    assert sanitize_error_message(aiohttp.ClientError("net")) == "Upstream download request failed"
+    assert sanitize_error_message(KeyError("secret_id")) == "Requested item not found"
+    assert sanitize_error_message(ValueError(""), default="Fallback") == "Fallback"
+
+    long_msg = sanitize_error_message(ValueError("A" * 400))
+    assert len(long_msg) == 280 and long_msg.endswith("...")
+
+    # Multi-path Windows / UNC / extended-path redaction (regression: second drive path safe)
+    multi = sanitize_error_message(
+        ValueError(r"Copy C:\Users\Alice\foo.txt to D:\Users\Bob\secret.txt")
+    )
+    assert "Alice" not in multi and "Bob" not in multi and "secret.txt" not in multi
+
+    unc_multi = sanitize_error_message(
+        ValueError(r"Bad UNC \\?\UNC\fileserver\share\my file.txt and C:\Temp\a.txt")
+    )
+    assert "fileserver" not in unc_multi and "Temp" not in unc_multi and "a.txt" not in unc_multi
+
+    ext_dev = sanitize_error_message(ValueError(r"Device \\.\PhysicalDrive0 failed"))
+    assert "PhysicalDrive0" not in ext_dev and "<path>" in ext_dev
+
+    unc_net = sanitize_error_message(ValueError(r"Share \\corp\private\file.zip denied"))
+    assert "corp" not in unc_net and "private" not in unc_net
+
+    # Linear-time regex guard against long whitespace runs
+    t0 = time.perf_counter()
+    _ = sanitize_error_message(ValueError("C:\\a" + " " * 5000 + "end"))
+    assert time.perf_counter() - t0 < 0.25
+
+
+@pytest.mark.unit
+def test_http_utils_content_type_read_and_parse_torture() -> None:
+    async def _run() -> None:
+        with pytest.raises(UnsupportedMediaTypeError):
+            require_json_content_type(make_mocked_request("POST", "/api/x"))
+        with pytest.raises(UnsupportedMediaTypeError):
+            require_json_content_type(
+                make_mocked_request("POST", "/api/x", headers={"Content-Type": "text/plain"})
+            )
+        require_json_content_type(
+            make_mocked_request(
+                "POST", "/api/x", headers={"Content-Type": "APPLICATION/JSON; charset=utf-8"}
+            )
+        )
+
+        # Oversized via Content-Length header
+        req_hdr_big = make_mocked_request(
+            "POST",
+            "/api/x",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(MAX_JSON_BODY_BYTES + 1),
+            },
+        )
+        with pytest.raises(ValueError, match="512 KiB"):
+            await read_json_text(req_hdr_big)
+
+        # Oversized chunked body (content_length is None)
+        req_chunk_big = make_mocked_request(
+            "POST", "/api/x", headers={"Content-Type": "application/json"}
+        )
+        req_chunk_big.read = AsyncMock(return_value=b"x" * (MAX_JSON_BODY_BYTES + 1))  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="512 KiB"):
+            await read_json_text(req_chunk_big)
+
+        # Invalid UTF-8 body
+        req_utf8 = make_mocked_request(
+            "POST", "/api/x", headers={"Content-Type": "application/json"}
+        )
+        req_utf8.read = AsyncMock(return_value=b"\xff\xfe")  # type: ignore[method-assign]
+        with pytest.raises(UnicodeDecodeError):
+            await read_json_text(req_utf8)
+
+        # Empty body: allow_empty=True vs allow_empty=False
+        req_empty = make_mocked_request(
+            "POST", "/api/x", headers={"Content-Type": "application/json"}
+        )
+        req_empty.read = AsyncMock(return_value=b"   ")  # type: ignore[method-assign]
+        assert await parse_json_object(req_empty, allow_empty=True) == {}
+        with pytest.raises(json.JSONDecodeError):
+            await parse_json_object(req_empty, allow_empty=False)
+
+        # Non-object JSON payloads (list, int, string, null)
+        for raw in (b"[1,2,3]", b"42", b'"hello"', b"null"):
+            req_non_obj = make_mocked_request(
+                "POST", "/api/x", headers={"Content-Type": "application/json"}
+            )
+            req_non_obj.read = AsyncMock(return_value=raw)  # type: ignore[method-assign]
+            with pytest.raises(ValueError, match="object"):
+                await parse_json_object(req_non_obj)
+
+        req_ok = make_mocked_request(
+            "POST", "/api/x", headers={"Content-Type": "application/json"}
+        )
+        req_ok.read = AsyncMock(return_value=b'{"a": 1}')  # type: ignore[method-assign]
+        assert await parse_json_object(req_ok) == {"a": 1}
+
+    asyncio.run(_run())
+
+
+@pytest.mark.unit
+def test_origin_and_ws_sender_loop_edge_cases() -> None:
+    no_sock_transport = MagicMock()
+    no_sock_transport.get_extra_info.return_value = None
+    req_no_transport = make_mocked_request(
+        "POST",
+        "/api/output",
+        headers={"Host": "127.0.0.1:8765"},
+        transport=no_sock_transport,
+    )
+    assert _expected_server_port(req_no_transport) == 8765
+    req_null_transport = make_mocked_request(
+        "POST", "/api/output", headers={"Host": "127.0.0.1:8765"}
+    )
+    req_null_transport._protocol.transport = None  # noqa: SLF001
+    assert _expected_server_port(req_null_transport) == 8765
+    assert _is_local_origin(None, req_no_transport) is True
+    assert _is_local_origin("http://127.0.0.1:8765", req_no_transport) is True
+    assert _is_local_origin("http://user:pw@127.0.0.1:8765", req_no_transport) is False
+    assert _is_local_origin("http://127.0.0.1:", req_no_transport) is False
+    assert _is_local_origin("http://127.0.0.1:8765\x00", req_no_transport) is False
+    assert _is_local_origin("http://127.0.0.1", req_no_transport) is False
+    assert _is_local_origin("https://localhost", req_no_transport) is False
+
+    req_http80 = make_mocked_request(
+        "POST",
+        "/api/output",
+        headers={"Host": "127.0.0.1:80"},
+        transport=no_sock_transport,
+    )
+    assert _is_local_origin("http://localhost", req_http80) is True
+    assert _is_local_origin("https://localhost", req_http80) is False
+
+    async def _run_ws_loop_cases() -> None:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        closed_ws = MagicMock(closed=True)
+        await _ws_sender_loop(closed_ws, q, None)
+
+        broken_ws = MagicMock(closed=False)
+        broken_ws.send_json = AsyncMock(side_effect=ConnectionResetError("gone"))
+        await q.put({"device": {}})
+        await _ws_sender_loop(broken_ws, q, None)
+        broken_ws.send_json.assert_awaited_once()
+
+    asyncio.run(_run_ws_loop_cases())
+
+
+@pytest.mark.unit
+def test_multipart_helpers_unit_torture() -> None:
+    async def _run() -> None:
+        # _read_bounded_part_text overflow
+        big_txt = _FakeBodyPart([b"a" * 300], name="mod_id")
+        with pytest.raises(ValueError, match="safety limit"):
+            await _read_bounded_part_text(big_txt, max_bytes=256)  # type: ignore[arg-type]
+
+        # _read_bounded_part_bytes overflow
+        big_bin = _FakeBodyPart([b"0" * 20, b"1" * 20], name="file")
+        with pytest.raises(ValueError, match="maximum safety cap"):
+            await _read_bounded_part_bytes(big_bin, max_bytes=32)  # type: ignore[arg-type]
+
+        # _read_multipart_zip non-multipart Content-Type
+        req_ct = make_mocked_request(
+            "POST", "/api/mods/upload-zip", headers={"Content-Type": "application/json"}
+        )
+        with pytest.raises(ValueError, match="multipart/form-data"):
+            await _read_multipart_zip(req_ct)
+
+        # _read_multipart_zip Content-Length exceeds cap
+        req_cl = make_mocked_request(
+            "POST",
+            "/api/mods/upload-zip",
+            headers={
+                "Content-Type": "multipart/form-data; boundary=abc",
+                "Content-Length": str(MAX_ZIP_UPLOAD_BYTES + 100_000),
+            },
+        )
+        with pytest.raises(ValueError, match="maximum safety cap"):
+            await _read_multipart_zip(req_cl)
+
+        # Nested multipart part (not a BodyPartReader)
+        nested_reader = MagicMock()
+        nested_reader.next = AsyncMock(side_effect=[object(), None])
+        req_nested = make_mocked_request(
+            "POST",
+            "/api/mods/upload-zip",
+            headers={"Content-Type": "multipart/form-data; boundary=abc"},
+        )
+        req_nested.multipart = AsyncMock(return_value=nested_reader)  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="Nested multipart"):
+            await _read_multipart_zip(req_nested)
+
+        # > _MAX_MULTIPART_PARTS safety guard
+        with patch("dualsense_bridge.web.routes_mods._MAX_MULTIPART_PARTS", 0):
+            many_reader = MagicMock()
+            many_reader.next = AsyncMock(side_effect=[object(), None])
+            req_many = make_mocked_request(
+                "POST",
+                "/api/mods/upload-zip",
+                headers={"Content-Type": "multipart/form-data; boundary=abc"},
+            )
+            req_many.multipart = AsyncMock(return_value=many_reader)  # type: ignore[method-assign]
+            with pytest.raises(ValueError, match="Too many multipart fields"):
+                await _read_multipart_zip(req_many)
+
+    asyncio.run(_run())
+
+
+async def _torture_core_server_routes(
+    client: TestClient[Any, Any], app: aiohttp.web.Application, auth: dict[str, str]
+) -> None:
+    # Favicon & Referer CSRF protection
+    fav = await client.get("/favicon.ico")
+    assert fav.status == 200 and "<svg" in (await fav.text())
+    _assert_security_headers(fav.headers)
+    r_ref = await client.post(
+        "/api/output",
+        json={},
+        headers={"Referer": f"http://127.0.0.1:{client.port}/"},
+    )
+    assert r_ref.status == 403
+
+    # Regression for Bug #2: out-of-range lightbar_rgb must fail 400 WITHOUT poisoning MANUAL_LAB
+    r_bad_rgb = await client.post(
+        "/api/output", json={"lightbar_rgb": [999, -5, 300]}, headers=auth
+    )
+    assert r_bad_rgb.status == 400
+    r_after_bad_rgb = await client.post(
+        "/api/triggers", json={"side": "left", "trigger": {"mode": "off"}}, headers=auth
+    )
+    assert r_after_bad_rgb.status == 200
+
+    # Manual clear_override & all 7 trigger modes + 10-zone curve
+    r_clr = await client.post("/api/output", json={"clear_override": True}, headers=auth)
+    assert r_clr.status == 200
+    for trig in (
+        {"mode": "off"},
+        {"mode": "feedback", "position": 2, "strength": 6},
+        {"mode": "weapon", "position": 2, "end_position": 5, "strength": 7},
+        {"mode": "vibration", "position": 1, "strength": 5, "frequency": 30},
+        {"mode": "bow", "position": 1, "end_position": 5, "strength": 6, "snap_force": 5},
+        {
+            "mode": "galloping",
+            "position": 1,
+            "end_position": 6,
+            "first_foot": 2,
+            "second_foot": 5,
+            "frequency": 15,
+        },
+        {
+            "mode": "machine",
+            "position": 1,
+            "end_position": 7,
+            "amplitude_a": 3,
+            "amplitude_b": 7,
+            "frequency": 20,
+            "period": 3,
+        },
+        {"mode": "feedback", "zones": [0, 1, 2, 3, 4, 5, 6, 7, 8, 8]},
+    ):
+        resp = await client.post(
+            "/api/triggers", json={"side": "right", "trigger": trig}, headers=auth
+        )
+        assert resp.status == 200, f"trigger failed: {trig}"
+
+    # Haptics (no burst + invalid) and Mic DSP (no signal, quiet_noise, hysteresis error)
+    r_hap_no_burst = await client.post(
+        "/api/audio/haptics", json={"crossover_hz": 150.0, "run_test_burst": False}, headers=auth
+    )
+    assert r_hap_no_burst.status == 200 and "burst" not in (await r_hap_no_burst.json())["data"]
+    assert (
+        await client.post("/api/audio/haptics", json={"crossover_hz": 5.0}, headers=auth)
+    ).status == 400
+
+    r_mic_no_sig = await client.post(
+        "/api/audio/mic-dsp", json={"run_test_signal": False}, headers=auth
+    )
+    assert r_mic_no_sig.status == 200 and "test" not in (await r_mic_no_sig.json())["data"]
+    r_mic_quiet = await client.post(
+        "/api/audio/mic-dsp",
+        json={"run_test_signal": True, "signal_mode": "quiet_noise"},
+        headers=auth,
+    )
+    assert r_mic_quiet.status == 200
+    assert (await r_mic_quiet.json())["data"]["test"]["sample_count"] == 2880
+    assert (
+        await client.post(
+            "/api/audio/mic-dsp",
+            json={"open_threshold_db": -50.0, "close_threshold_db": -20.0},
+            headers=auth,
+        )
+    ).status == 400
+
+    # Recorder error paths + valid JSON import roundtrip
+    assert (await client.post("/api/recorder/start", json={"name": ""}, headers=auth)).status == 400
+    assert (
+        await client.post("/api/recorder/replay", json={"speed": 0.0}, headers=auth)
+    ).status == 400
+    await client.post("/api/recorder/start", json={"name": "roundtrip"}, headers=auth)
+    await client.post("/api/recorder/stop", json={}, headers=auth)
+    exported = (await (await client.get("/api/recorder/export")).json())["data"]
+    r_imp = await client.post("/api/recorder/import", json=exported, headers=auth)
+    assert r_imp.status == 200 and (await r_imp.json())["data"]["name"] == "roundtrip"
+
+    # Mock input validation error & DSX invalid JSON
+    assert (await client.post("/api/mock/input", json={"l2": 999}, headers=auth)).status == 400
+    assert (
+        await client.post(
+            "/api/dsx/test",
+            data=b"[]",
+            headers={"Content-Type": "application/json", **auth},
+        )
+    ).status == 400
+
+    # OSError -> 503 on output, triggers, profile select, recorder replay
+    engine = app[APP_ENGINE_KEY]
+    with patch.object(engine, "apply_manual_command", side_effect=OSError(r"C:\hid\err")):
+        r_os_out = await client.post("/api/output", json={"lightbar_rgb": [1, 2, 3]}, headers=auth)
+        assert r_os_out.status == 503 and "hid" not in (await r_os_out.text())
+    with patch.object(engine, "apply_trigger", side_effect=OSError(r"C:\hid\err")):
+        r_os_trig = await client.post(
+            "/api/triggers", json={"side": "left", "trigger": {"mode": "off"}}, headers=auth
+        )
+        assert r_os_trig.status == 503
+    with patch.object(engine, "select_profile", side_effect=OSError(r"C:\hid\err")):
+        assert (
+            await client.post("/api/profiles/select", json={"profile_id": "default"}, headers=auth)
+        ).status == 503
+    with patch.object(engine, "replay_recording", side_effect=OSError(r"C:\hid\err")):
+        assert (
+            await client.post("/api/recorder/replay", json={"speed": 2.0}, headers=auth)
+        ).status == 503
+
+
+async def _torture_live_and_mod_routes(
+    client: TestClient[Any, Any],
+    app: aiohttp.web.Application,
+    tmp_path: pathlib.Path,
+    auth: dict[str, str],
+) -> None:
+    # Live haptics start/status/stop + errors + 415
+    r_ls = await client.post("/api/audio/live/start", json={"sink_mode": "mock"}, headers=auth)
+    assert r_ls.status == 200 and (await r_ls.json())["data"]["running"] is True
+    r_lst = await client.get("/api/audio/live/status")
+    assert r_lst.status == 200 and (await r_lst.json())["data"]["running"] is True
+    r_lstop = await client.post("/api/audio/live/stop", json={}, headers=auth)
+    assert r_lstop.status == 200 and (await r_lstop.json())["data"]["running"] is False
+    assert (
+        await client.post("/api/audio/live/start", json={"sink_mode": "bad"}, headers=auth)
+    ).status == 400
+    r_l_empty = await client.post(
+        "/api/audio/live/start",
+        data=b"",
+        headers={"Content-Type": "application/json", **auth},
+    )
+    assert r_l_empty.status == 200
+    await client.post("/api/audio/live/stop", json={}, headers=auth)
+
+    # Telemetry start/status/simulate/stop + errors + 415
+    engine = app[APP_ENGINE_KEY]
+    with (
+        patch.object(engine, "start_telemetry", new=AsyncMock(return_value={"running": True})),
+        patch.object(engine, "stop_telemetry", new=AsyncMock(return_value={"running": False})),
+    ):
+        assert (await client.post("/api/telemetry/start", json={}, headers=auth)).status == 200
+        assert (await client.get("/api/telemetry/status")).status == 200
+        assert (await client.post("/api/telemetry/stop", json={}, headers=auth)).status == 200
+    for route in ("/api/telemetry/start", "/api/telemetry/stop"):
+        assert (
+            await client.post(route, data=b"{}", headers={"Content-Type": "text/plain", **auth})
+        ).status == 415
+    for sim_body in (
+        {"source": "forza", "speed_kmh": 210.0, "abs_active": True, "tc_active": True},
+        {"source": "f1", "speed_kmh": 300.0, "handbrake": True},
+        {"source": "ac_evo", "is_race_on": False},
+    ):
+        assert (
+            await client.post("/api/telemetry/simulate", json=sim_body, headers=auth)
+        ).status == 200
+    assert (
+        await client.post("/api/telemetry/simulate", json={"speed_kmh": -5.0}, headers=auth)
+    ).status == 400
+
+    # Connection policy branches
+    r_pol1 = await client.post(
+        "/api/connection/policy",
+        json={
+            "auto_profile_enabled": False,
+            "force_override_native": True,
+            "simulated_connection_mode": "bluetooth",
+            "direct_hid_yield_games": ["rdr2"],
+        },
+        headers=auth,
+    )
+    assert r_pol1.status == 200 and (await r_pol1.json())["data"]["auto_profile_enabled"] is False
+    with patch.object(engine, "toggle_direct_hid_yield_game", return_value={"custom": True}):
+        r_pol2 = await client.post(
+            "/api/connection/policy",
+            json={"toggle_direct_hid_game": "rdr2", "toggle_direct_hid_enabled": False},
+            headers=auth,
+        )
+        assert r_pol2.status == 200 and (await r_pol2.json())["data"] == {"custom": True}
+    assert (
+        await client.post(
+            "/api/connection/policy", json={"simulated_connection_mode": "invalid"}, headers=auth
+        )
+    ).status == 400
+
+    # Mod Hub catalog filters, download, upload-zip, install/uninstall, games scan, buyers guide
+    for qs in ("", "?tier=github_release", "?tier=nexusmods", "?tier=other", "?game_id=rdr2"):
+        r_cat = await client.get(f"/api/mods/catalog{qs}")
+        assert r_cat.status == 200 and "mods" in (await r_cat.json())["data"]
+
+    downloader = app[APP_MOD_DOWNLOADER_KEY]
+    with patch.object(
+        downloader, "download_batch", new=AsyncMock(return_value={"staged": [], "errors": []})
+    ) as mock_dl:
+        r_dl = await client.post(
+            "/api/mods/download",
+            json={"mod_ids": ["awalol_ds5dongle"], "nexus_api_key": "k123"},
+            headers=auth,
+        )
+        assert r_dl.status == 200
+        mock_dl.assert_awaited_once_with(["awalol_ds5dongle"], nexus_api_key="k123")
+    with patch.object(
+        downloader, "download_batch", new=AsyncMock(side_effect=aiohttp.ClientError("boom"))
+    ):
+        r_dl_err = await client.post(
+            "/api/mods/download", json={"mod_ids": ["awalol_ds5dongle"]}, headers=auth
+        )
+        assert r_dl_err.status == 400 and "Upstream" in (await r_dl_err.text())
+
+    # Multipart error cases: missing/dup/oversized mod_id, bad ZIP, non-multipart
+    f_no_id = aiohttp.FormData()
+    f_no_id.add_field("file", _make_valid_zip(), filename="ok.zip")
+    r_no_id = await client.post("/api/mods/upload-zip", data=f_no_id, headers=auth)
+    assert r_no_id.status == 400 and "Missing mod_id" in (await r_no_id.text())
+
+    f_dup = aiohttp.FormData()
+    f_dup.add_field("mod_id", "a", content_type="text/plain")
+    f_dup.add_field("mod_id", "b", content_type="text/plain")
+    r_dup = await client.post("/api/mods/upload-zip", data=f_dup, headers=auth)
+    assert r_dup.status == 400 and "Duplicate multipart field" in (await r_dup.text())
+
+    f_big_id = aiohttp.FormData()
+    f_big_id.add_field("mod_id", "x" * 300, content_type="text/plain")
+    r_big_id = await client.post("/api/mods/upload-zip", data=f_big_id, headers=auth)
+    assert r_big_id.status == 400 and "safety limit" in (await r_big_id.text())
+
+    f_bad_zip = aiohttp.FormData()
+    f_bad_zip.add_field("mod_id", "nexus_rdr2_ps_icons")
+    f_bad_zip.add_field("file", b"not-a-zip", filename="bad.zip")
+    r_bad_zip = await client.post("/api/mods/upload-zip", data=f_bad_zip, headers=auth)
+    assert r_bad_zip.status == 400 and "ZIP" in (await r_bad_zip.text())
+
+    r_not_mp = await client.post("/api/mods/upload-zip", json={"mod_id": "x"}, headers=auth)
+    assert r_not_mp.status == 400 and "multipart/form-data" in (await r_not_mp.text())
+
+    # Full valid ZIP upload -> install -> uninstall -> uninstall 404 -> uninstall OSError 400
+    f_ok = aiohttp.FormData()
+    f_ok.add_field("mod_id", "nexus_rdr2_ps_icons")
+    f_ok.add_field("file", _make_valid_zip(), filename="valid.zip")
+    assert (await client.post("/api/mods/upload-zip", data=f_ok, headers=auth)).status == 200
+
+    game_dir = tmp_path / "GameInstallDir"
+    game_dir.mkdir()
+    r_inst = await client.post(
+        "/api/mods/install",
+        json={"mod_id": "nexus_rdr2_ps_icons", "target_dir": str(game_dir)},
+        headers=auth,
+    )
+    assert r_inst.status == 200 and (game_dir / "mod.txt").exists()
+
+    r_uninst = await client.post(
+        "/api/mods/uninstall", json={"mod_id": "nexus_rdr2_ps_icons"}, headers=auth
+    )
+    assert r_uninst.status == 200 and not (game_dir / "mod.txt").exists()
+    assert (
+        await client.post(
+            "/api/mods/uninstall", json={"mod_id": "nexus_rdr2_ps_icons"}, headers=auth
+        )
+    ).status == 404
+    installer = app[APP_MOD_INSTALLER_KEY]
+    with patch.object(installer, "uninstall_mod", side_effect=OSError(r"C:\locked")):
+        assert (
+            await client.post(
+                "/api/mods/uninstall", json={"mod_id": "nexus_rdr2_ps_icons"}, headers=auth
+            )
+        ).status == 400
+
+    fake_games = [
+        InstalledGame(
+            game_id="rdr2", title="RDR2", launcher="steam", install_dir=str(game_dir)
+        )
+    ]
+    with patch("dualsense_bridge.web.routes_mods.scan_installed_games", return_value=fake_games):
+        r_scan = await client.get("/api/games/scan")
+        assert r_scan.status == 200 and len((await r_scan.json())["data"]["installed_games"]) == 1
+
+    r_guide = await client.get("/api/buyers-guide")
+    guide_data = (await r_guide.json())["data"]
+    assert r_guide.status == 200 and "revisions" in guide_data and "connection_plans" in guide_data
+
+
+@pytest.mark.e2e
+def test_all_rest_routes_ws_broadcast_and_disabled_modes_torture(tmp_path: pathlib.Path) -> None:
+    async def _run() -> None:
+        async with _open_test_server(tmp_path) as (client, app, _dsx):
+            auth = {CSRF_TOKEN_HEADER: await _fetch_csrf_token(client)}
+            await _torture_core_server_routes(client, app, auth)
+            await _torture_live_and_mod_routes(client, app, tmp_path, auth)
+
+            # Plain HTTP GET /ws (not an upgrade) must return 400 with security headers & clean up
+            r_no_upg = await client.get("/ws")
+            assert r_no_upg.status == 400
+            _assert_security_headers(r_no_upg.headers)
+            assert len(app[APP_WS_CLIENTS_KEY]) == 0
+
+            # Live WebSocket telemetry broadcast + non-ping + binary messages
+            engine = app[APP_ENGINE_KEY]
+            async with client.ws_connect("/ws") as ws:
+                first = await ws.receive_json(timeout=2.0)
+                assert first["type"] == "telemetry"
+                engine.tick(poll_game=False, read_transport=False)
+                pushed = await ws.receive_json(timeout=2.0)
+                assert pushed["type"] == "telemetry"
+                await ws.send_str("ignored")
+                await ws.send_bytes(b"\x01\x02")
+                await ws.send_str("ping")
+                assert (await ws.receive_str(timeout=2.0)) == "pong"
+                await ws.close()
+
+        # Secondary app with dsx_server=None and non-mock engine
+        mock = MockDualSenseTransport(wire_mode="usb")
+        mock.open()
+        engine2 = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "p2", os_build=19045)
+        app2 = create_web_app(engine2, dsx_server=None)
+        async with TestClient(TestServer(app2)) as client2:
+            try:
+                tok2 = await _fetch_csrf_token(client2)
+                r_no_dsx = await client2.post(
+                    "/api/dsx/test", json={"instructions": []}, headers={CSRF_TOKEN_HEADER: tok2}
+                )
+                assert r_no_dsx.status == 400 and "disabled" in (await r_no_dsx.text()).lower()
+                with patch.object(type(engine2), "is_mock", new=property(lambda _self: False)):
+                    r_no_mock = await client2.post(
+                        "/api/mock/input", json={"l2": 10}, headers={CSRF_TOKEN_HEADER: tok2}
+                    )
+                    assert r_no_mock.status == 400
+                async with client2.ws_connect("/ws") as ws2:
+                    msg2 = await ws2.receive_json(timeout=2.0)
+                    assert msg2["data"]["dsx_udp"] == {"running": False}
+            finally:
+                await engine2.stop()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.integration
+def test_cli_full_branch_coverage_and_entrypoints(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Doctor with error level -> exit code 1 (text & JSON)
+    err_report = DiagnosticReport(
+        os_build=19045,
+        recommended_usbip_port=3241,
+        items=(
+            DiagnosticItem(
+                code="ERR_TEST", title="Broken", level="error", summary="Fail", recommendation=None
+            ),
+        ),
+    )
+    with patch("dualsense_bridge.cli.run_diagnostics", return_value=err_report):
+        assert cli_main(["doctor"]) == 1
+        assert cli_main(["doctor", "--json"]) == 1
+    capsys.readouterr()
+
+    # probe-hid with discovered HID + DualSense audio endpoints
+    fake_hid = [
+        DeviceInfo(
+            path=r"\\?\hid#vid_054c",
+            vid=0x054C,
+            pid=0x0CE6,
+            product_name="DualSense",
+            connection_mode="usb",
+            serial="G523TEST",
+        )
+    ]
+    fake_audio = [
+        AudioEndpointInfo(
+            device_id=1,
+            name="Wireless Controller",
+            direction="output",
+            channels=4,
+            is_dualsense=True,
+        )
+    ]
+    with (
+        patch("dualsense_bridge.cli.enumerate_dualsense_hid_devices", return_value=fake_hid),
+        patch("dualsense_bridge.cli.enumerate_winmm_audio_devices", return_value=fake_audio),
+    ):
+        assert cli_main(["probe-hid"]) == 0
+    probe_out = capsys.readouterr().out
+    assert "G523TEST" in probe_out and "Wireless Controller" in probe_out
+
+    # trigger-test left side + invalid side rejected by argparse
+    assert cli_main(["trigger-test", "--preset", "heavy_rifle", "--side", "left", "--mock"]) == 0
+    with pytest.raises(SystemExit) as exc_side:
+        cli_main(["trigger-test", "--side", "middle", "--mock"])
+    assert exc_side.value.code == 2
+
+    # _run_serve with free UDP port (DSX active) AND udp_port=0 + open_browser=True
+    async def _run_serve_cases() -> None:
+        tcp1 = _find_free_tcp_port()
+        udp1 = _find_free_udp_port()
+        t1 = asyncio.create_task(
+            _run_serve(
+                host="127.0.0.1",
+                port=tcp1,
+                udp_port=udp1,
+                prefer_mock=True,
+                wire_mode="bluetooth",
+                open_browser=False,
+            )
+        )
+        try:
+            st1 = await _poll_state_until_ready(tcp1)
+            assert st1["dsx_udp"]["running"] is True and st1["dsx_udp"]["port"] == udp1
+        finally:
+            t1.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t1
+
+        tcp2 = _find_free_tcp_port()
+        with patch("dualsense_bridge.cli.webbrowser.open") as mock_open:
+            t2 = asyncio.create_task(
+                _run_serve(
+                    host="127.0.0.1",
+                    port=tcp2,
+                    udp_port=0,
+                    prefer_mock=True,
+                    wire_mode="usb",
+                    open_browser=True,
+                )
+            )
+            try:
+                st2 = await _poll_state_until_ready(tcp2)
+                assert st2["dsx_udp"]["running"] is False
+                mock_open.assert_called_once_with(f"http://127.0.0.1:{tcp2}")
+            finally:
+                t2.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t2
+
+        # Early failure before runner is created
+        with (
+            patch.object(
+                DualSenseWorkbenchEngine,
+                "start",
+                new=AsyncMock(side_effect=RuntimeError("boom")),
+            ),
+            pytest.raises(RuntimeError, match="boom"),
+        ):
+            await _run_serve(
+                host="127.0.0.1",
+                port=_find_free_tcp_port(),
+                udp_port=0,
+                prefer_mock=True,
+                wire_mode="usb",
+                open_browser=False,
+            )
+
+    asyncio.run(_run_serve_cases())
+
+    # cli_main serve normal return & KeyboardInterrupt return 0
+    def _close_ok(coro: Any) -> None:
+        coro.close()
+
+    def _close_kb(coro: Any) -> None:
+        coro.close()
+        raise KeyboardInterrupt
+
+    with patch("dualsense_bridge.cli.asyncio.run", side_effect=_close_ok):
+        assert cli_main(["serve", "--mock", "--no-browser", "--udp-port", "0"]) == 0
+    with patch("dualsense_bridge.cli.asyncio.run", side_effect=_close_kb):
+        assert cli_main(["serve", "--mock", "--no-browser", "--udp-port", "0"]) == 0
+
+    # __main__.py in-process coverage (both branches, zero runpy RuntimeWarning)
+    monkeypatch.setattr(sys, "argv", ["dualsense_bridge", "--help"])
+    with pytest.raises(SystemExit) as exc_help:
+        runpy.run_module("dualsense_bridge", run_name="__main__")
+    assert exc_help.value.code == 0
+    capsys.readouterr()
+    main_mod = importlib.reload(importlib.import_module("dualsense_bridge.__main__"))
+    assert hasattr(main_mod, "main")
+
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    env_with_src = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    for cmd, env in (
+        ([sys.executable, "-m", "dualsense_bridge", "--help"], env_with_src),
+        ([sys.executable, "run.py", "--help"], None),
+    ):
+        res = subprocess.run(  # noqa: S603
+            cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=False, timeout=15
+        )
+        assert res.returncode == 0 and "dualsense-bridge" in res.stdout

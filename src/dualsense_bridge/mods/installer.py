@@ -325,6 +325,8 @@ def inspect_zip_members(
     for info in all_infos:
         if _is_zip_symlink(info):
             raise ValueError(f"Symlink entry blocked in ZIP archive: {info.filename!r}")
+        if info.flag_bits & 0x1:
+            raise ValueError(f"Encrypted ZIP entry blocked: {info.filename!r}")
         if info.is_dir():
             continue
         total_size += max(0, info.file_size)

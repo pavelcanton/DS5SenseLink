@@ -13,7 +13,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from aiohttp import WSMsgType, web
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsConfig
@@ -79,6 +79,15 @@ class ManualOutputRequest(BaseModel):
     player_leds: int | None = Field(default=None, ge=0, le=31)
     mute_led: int | None = Field(default=None, ge=0, le=2)
     preserve_audio_haptics: bool | None = None
+
+    @field_validator("lightbar_rgb")
+    @classmethod
+    def _validate_lightbar_rgb(
+        cls, value: tuple[int, int, int] | None
+    ) -> tuple[int, int, int] | None:
+        if value is not None and any(not 0 <= channel <= 255 for channel in value):
+            raise ValueError("lightbar_rgb channels must be integers in 0..255")
+        return value
 
 
 class ProfileSelectRequest(BaseModel):

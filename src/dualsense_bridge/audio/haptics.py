@@ -46,16 +46,30 @@ class HapticsConfig:
     rumble_to_vcm_enabled: bool = True
 
     def __post_init__(self) -> None:
-        if not 40.0 <= self.crossover_hz <= 500.0:
+        if self.sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
+        if not math.isfinite(self.crossover_hz) or not 40.0 <= self.crossover_hz <= 500.0:
             raise ValueError(f"crossover_hz must be in [40, 500], got {self.crossover_hz}")
-        if not 0.0 <= self.haptics_gain <= 4.0:
+        if self.crossover_hz >= self.sample_rate / 2.0:
+            raise ValueError(
+                f"crossover_hz ({self.crossover_hz}) must be < Nyquist ({self.sample_rate / 2.0})"
+            )
+        if not math.isfinite(self.haptics_gain) or not 0.0 <= self.haptics_gain <= 4.0:
             raise ValueError(f"haptics_gain must be in [0.0, 4.0], got {self.haptics_gain}")
+        if not math.isfinite(self.speaker_passthrough_gain) or self.speaker_passthrough_gain < 0.0:
+            raise ValueError(
+                f"speaker_passthrough_gain must be finite >= 0, got {self.speaker_passthrough_gain}"
+            )
+        if not math.isfinite(self.rumble_vcm_gain) or self.rumble_vcm_gain < 0.0:
+            raise ValueError(f"rumble_vcm_gain must be finite >= 0, got {self.rumble_vcm_gain}")
 
 
 class RumbleToVcmSynthesizer:
     """Synthesizes smooth 60 Hz (heavy) + 160 Hz (light) dual-band VCM audio from rumble."""
 
     def __init__(self, sample_rate: int = USB_AUDIO_SAMPLE_RATE) -> None:
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
         self._sample_rate = sample_rate
         self._phase_heavy: float = 0.0
         self._phase_light: float = 0.0
@@ -75,8 +89,9 @@ class RumbleToVcmSynthesizer:
         """Generate stereo VCM float frames in [-1.0, 1.0] for (left_heavy, right_light)."""
         if num_frames <= 0:
             return []
-        amp_heavy = (max(0, min(255, left_motor)) / 255.0) * gain
-        amp_light = (max(0, min(255, right_motor)) / 255.0) * gain
+        safe_gain = gain if math.isfinite(gain) else 0.0
+        amp_heavy = (max(0, min(255, left_motor)) / 255.0) * safe_gain
+        amp_light = (max(0, min(255, right_motor)) / 255.0) * safe_gain
         inc_heavy = 2.0 * math.pi * HEAVY_RUMBLE_HZ / self._sample_rate
         inc_light = 2.0 * math.pi * LIGHT_RUMBLE_HZ / self._sample_rate
 
@@ -133,8 +148,10 @@ class AudioToHapticsProcessor:
             else [(0.0, 0.0)] * len(stereo_frames)
         )
         vcm_out: list[tuple[float, float]] = []
-        for (in_l, in_r), (rum_l, rum_r) in zip(stereo_frames, rumble_frames, strict=True):
+        for (raw_l, raw_r), (rum_l, rum_r) in zip(stereo_frames, rumble_frames, strict=True):
             if self._config.audio_to_haptics_enabled:
+                in_l = raw_l if math.isfinite(raw_l) else 0.0
+                in_r = raw_r if math.isfinite(raw_r) else 0.0
                 bass_l = self._lpf_left.process_sample(in_l) * self._config.haptics_gain
                 bass_r = self._lpf_right.process_sample(in_r) * self._config.haptics_gain
             else:
@@ -222,7 +239,11 @@ def resample_16_to_15(
         lo = int(pos)
         hi = min(lo + 1, 511)
         frac = pos - lo
-        l0, r0 = stereo_512[lo]
-        l1, r1 = stereo_512[hi]
+        l0_raw, r0_raw = stereo_512[lo]
+        l1_raw, r1_raw = stereo_512[hi]
+        l0 = l0_raw if math.isfinite(l0_raw) else 0.0
+        r0 = r0_raw if math.isfinite(r0_raw) else 0.0
+        l1 = l1_raw if math.isfinite(l1_raw) else 0.0
+        r1 = r1_raw if math.isfinite(r1_raw) else 0.0
         out.append((l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac))
     return out
