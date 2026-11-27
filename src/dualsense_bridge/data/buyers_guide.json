@@ -1,0 +1,137 @@
+{
+  "target_pc": "ПК на Windows 10 / 11 (USB-C, DS5Dongle или Bluetooth; с учётом изоляции USB/IP :3240 и чипсетов без Intel CNVi)",
+  "recommended_controller": {
+    "revision": "BDM-060",
+    "model": "CFI-ZCT2W",
+    "fcc_id": "AK8CFIZCT2",
+    "summary": "Лучший выбор для покупки в 2026 году: обновлённая ревизия с батареей ~12–15 часов, усиленными адаптивными триггерами и подтверждённой поддержкой в DS5Dongle v0.8.0 (баги #141 и #235 исправлены).",
+    "fallback": "BDM-050 (MODEL: CFI-ZCT1W, FCC ID: AK8CFIZCT1B, 2-й символ серийного номера '5') — отличный запасной вариант.",
+    "avoid": "Избегайте старых ревизий BDM-010 / BDM-020 (слабые пружины триггеров, повышенный износ потенциометров, меньшее время работы).",
+    "sticks_note": "Все стоковые ревизии DualSense (включая BDM-060) по-прежнему используют потенциометры ALPS, но плата легко апгрейдится на TMR-стики при необходимости."
+  },
+  "revisions": [
+    {
+      "revision": "BDM-060",
+      "model": "CFI-ZCT2W",
+      "fcc_id": "AK8CFIZCT2",
+      "serial_hint": "Новая маркировка CFI-ZCT2W / AK8CFIZCT2 на коробке и спинке геймпада",
+      "battery_hours": "12–15 ч",
+      "triggers": "Усиленные шестерни и пружины R2/L2",
+      "sticks": "ALPS (апгрейд до TMR)",
+      "ds5dongle": "Полная поддержка в v0.8.0 (#141, #235 исправлены)",
+      "verdict": "recommended"
+    },
+    {
+      "revision": "BDM-050",
+      "model": "CFI-ZCT1W",
+      "fcc_id": "AK8CFIZCT1B",
+      "serial_hint": "FCC ID AK8CFIZCT1B, 2-й символ серийного номера = '5'",
+      "battery_hours": "8–12 ч",
+      "triggers": "Надёжный обновлённый механизм",
+      "sticks": "ALPS (апгрейд до TMR)",
+      "ds5dongle": "Полная поддержка",
+      "verdict": "fallback"
+    },
+    {
+      "revision": "BDM-040",
+      "model": "CFI-ZCT1W",
+      "fcc_id": "AK8CFIZCT1B",
+      "serial_hint": "FCC ID AK8CFIZCT1B, 2-й символ серийного номера = '4'",
+      "battery_hours": "7–10 ч",
+      "triggers": "Усиленные (лучше 010/020)",
+      "sticks": "ALPS",
+      "ds5dongle": "Полная поддержка",
+      "verdict": "acceptable"
+    },
+    {
+      "revision": "BDM-030",
+      "model": "CFI-ZCT1W",
+      "fcc_id": "AK8CFIZCT1A",
+      "serial_hint": "FCC ID AK8CFIZCT1A, 2-й символ серийного номера = '3'",
+      "battery_hours": "7–10 ч",
+      "triggers": "Усиленные пружины и редукторы (переработанный узел L2/R2)",
+      "sticks": "ALPS",
+      "ds5dongle": "Полная поддержка",
+      "verdict": "acceptable"
+    },
+    {
+      "revision": "BDM-020",
+      "model": "CFI-ZCT1W",
+      "fcc_id": "AK8CFIZCT1A",
+      "serial_hint": "FCC ID AK8CFIZCT1A, 2-й символ серийного номера = '2'",
+      "battery_hours": "5–8 ч",
+      "triggers": "Тонкие пружины R2/L2 (чаще ломаются)",
+      "sticks": "ALPS (ранний дрифт)",
+      "ds5dongle": "Поддерживается, но железо устарело",
+      "verdict": "avoid"
+    },
+    {
+      "revision": "BDM-010",
+      "model": "CFI-ZCT1W",
+      "fcc_id": "AK8CFIZCT1",
+      "serial_hint": "FCC ID AK8CFIZCT1 (без суффикса A/B), 2-й символ серийного номера = '1'",
+      "battery_hours": "5–8 ч",
+      "triggers": "Тонкие пружины R2/L2 первой ревизии (чаще ломаются)",
+      "sticks": "ALPS (ранний дрифт)",
+      "ds5dongle": "Поддерживается, но железо устарело",
+      "verdict": "avoid"
+    },
+    {
+      "revision": "DualSense Edge",
+      "model": "CFI-ZCP1",
+      "fcc_id": "AK8CFIZCP1",
+      "serial_hint": "Сменные модули стиков + задние лепестки",
+      "battery_hours": "5–6 ч",
+      "triggers": "Механические ограничители хода + адаптивные",
+      "sticks": "Сменные модули ALPS",
+      "ds5dongle": "Открытые баги в DS5Dongle (#269, #285, #292)",
+      "verdict": "tradeoff"
+    }
+  ],
+  "connection_plans": [
+    {
+      "id": "wired_usbc",
+      "priority": "Вариант 1 (Провод)",
+      "title": "Кабель USB-C с передачей данных (2–3 м)",
+      "price_hint": "$5–15",
+      "pros": [
+        "100% нативные триггеры и 4-кан. аудио-хаптика в TLOU 1/2, GTA V Enhanced, RDR2 и новинках",
+        "Нулевая задержка, одновременная зарядка, 0 драйверов и 0 риска античита",
+        "Памятка USB-after-BT: если геймпад был по BT, зажмите кнопку PS на 10 сек (выключение), затем подключите кабель"
+      ],
+      "warnings": [
+        "Не берите зарядные кабели без линий данных (USB 2.0/3.0 Data обязательны)"
+      ]
+    },
+    {
+      "id": "wireless_ds5dongle",
+      "priority": "Беспровод #1 (Рекомендуется)",
+      "title": "Raspberry Pi Pico 2 W + прошивка awalol/DS5Dongle v0.8.0 (MIT)",
+      "price_hint": "$7–15",
+      "pros": [
+        "Windows и игры видят геймпад как НАТИВНЫЙ USB DualSense (работает всё в TLOU 1/2, GTA V Enhanced, Returnal, KCD II, DOOM: The Dark Ages)",
+        "0 системных драйверов на ПК, 0 риска kernel-античитов (Vanguard / EAC / Ricochet)",
+        "0 конфликта с локальными USB/IP-службами на порту TCP 3240 (например, RuDesktop)",
+        "В v0.8.0 исправлены баги BDM-060 / CFI-ZCT2W (#141, #235)"
+      ],
+      "warnings": [
+        "Для DualSense Edge (CFI-ZCP1) остаются открытые баги #269/#285/#292 — берите стандартный BDM-060"
+      ]
+    },
+    {
+      "id": "wireless_bt_pc",
+      "priority": "Беспровод #2 (Обычный Bluetooth для настольного ПК)",
+      "title": "PCIe Intel AX200 / AX210 (НЕ CNVi!) или USB TP-Link UB500 Plus / ASUS USB-BT500",
+      "price_hint": "$10–30",
+      "pros": [
+        "Работает со встроенным BT Audio-to-Haptics (отчёт 0x32 TLV) и автопрофилями в DualSense Bridge",
+        "TP-Link UB500 Plus (BT 5.4) и ASUS USB-BT500 построены на проверенном Realtek RTL8761B/BU",
+        "Intel AX200 / AX210 через PCIe работают на любых десктопных чипсетах (включая старые платформы вроде Intel X99) без ограничений Intel CNVi"
+      ],
+      "warnings": [
+        "НИКОГДА не покупайте M.2 Intel CNVi карты (AX101 / AX201 / AX211) для старых десктопных чипсетов вроде Intel X99 или плат AMD — они физически не поддерживают CNVi!",
+        "USB BT-донгл обязательно включайте через короткий удлинитель USB 2.0 вдали от портов USB 3.0 (защита от 2.4 ГГц помех)"
+      ]
+    }
+  ]
+}

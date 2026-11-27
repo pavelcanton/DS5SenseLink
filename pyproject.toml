@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dualsense-bridge"
+version = "0.2.0"
+description = "Open-source MIT DualSense PC software adapter, Trigger Lab, Audio/Haptics DSP & DSX UDP workbench"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.10.0",
+    "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.8.0",
+    "mypy>=1.10.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/pavelcanton/dualsense-bridge"
+Repository = "https://github.com/pavelcanton/dualsense-bridge"
+Issues = "https://github.com/pavelcanton/dualsense-bridge/issues"
+
+[project.scripts]
+dualsense-bridge = "dualsense_bridge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+dualsense_bridge = ["web/static/*", "data/*.json"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "S"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S104", "S108"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "--strict-markers --cov=dualsense_bridge --cov-report=term-missing"
+markers = [
+    "unit: fast deterministic unit tests",
+    "integration: multi-component async/network tests",
+    "e2e: full server + client end-to-end tests",
+]

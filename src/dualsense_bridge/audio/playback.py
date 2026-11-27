@@ -1,0 +1,275 @@
+"""Audio endpoint enumeration, Win10 19045 loopback detection, and safe WAV/PCM decode."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import ctypes
+import io
+import struct
+import sys
+import wave
+from dataclasses import dataclass
+from typing import Literal
+
+from dualsense_bridge.protocol.constants import (
+    USB_AUDIO_CHANNEL_MASK,
+    USB_AUDIO_OUT_CHANNELS,
+    USB_AUDIO_SAMPLE_RATE,
+)
+
+WIN11_PROCESS_LOOPBACK_MIN_BUILD: int = 20348
+MAX_BASE64_AUDIO_BYTES: int = 262_144  # 256 KiB hard safety cap
+
+LoopbackMode = Literal["process_loopback", "system_loopback_fallback", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class LoopbackCapability:
+    """Detected OS audio loopback capability (Win10 19045 vs Win11 20348+ aware)."""
+
+    os_build: int
+    mode: LoopbackMode
+    process_loopback_supported: bool
+    warning: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AudioEndpointInfo:
+    """Enumerated Windows audio playback or capture endpoint."""
+
+    device_id: int
+    name: str
+    direction: Literal["output", "input"]
+    channels: int
+    is_dualsense: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PcmAudioBuffer:
+    """Decoded 16-bit PCM audio payload normalized into stereo float frames."""
+
+    sample_rate: int
+    channels: int
+    stereo_frames: tuple[tuple[float, float], ...]
+
+
+def get_windows_build_number() -> int:
+    """Return Windows build number (0 on non-Windows platforms)."""
+    if sys.platform != "win32":
+        return 0
+    return int(sys.getwindowsversion().build)
+
+
+def detect_loopback_capability(os_build: int | None = None) -> LoopbackCapability:
+    """Determine whether per-process WASAPI loopback is supported on this OS build."""
+    build = get_windows_build_number() if os_build is None else os_build
+    if build <= 0:
+        return LoopbackCapability(
+            os_build=build,
+            mode="unavailable",
+            process_loopback_supported=False,
+            warning="Non-Windows platform detected; WASAPI loopback unavailable.",
+        )
+    if build >= WIN11_PROCESS_LOOPBACK_MIN_BUILD:
+        return LoopbackCapability(
+            os_build=build,
+            mode="process_loopback",
+            process_loopback_supported=True,
+            warning=None,
+        )
+    return LoopbackCapability(
+        os_build=build,
+        mode="system_loopback_fallback",
+        process_loopback_supported=False,
+        warning=(
+            f"Windows build {build} (< {WIN11_PROCESS_LOOPBACK_MIN_BUILD}) does not support "
+            "AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK. Using system-wide WASAPI loopback "
+            "fallback (Discord/browser audio may also trigger Audio-to-Haptics)."
+        ),
+    )
+
+
+def decode_base64_audio(
+    b64_data: str,
+    *,
+    max_bytes: int = MAX_BASE64_AUDIO_BYTES,
+    default_sample_rate: int = USB_AUDIO_SAMPLE_RATE,
+) -> PcmAudioBuffer:
+    """Safely decode a base64 WAV (8/16/24-bit PCM) or raw 16-bit stereo PCM payload."""
+    compact = "".join(b64_data.split())
+    if not compact:
+        raise ValueError("Empty base64 audio payload")
+    # Pre-check encoded length before allocating decoded buffer
+    if len(compact) > (max_bytes * 4 // 3) + 16:
+        raise ValueError(f"Base64 audio payload exceeds safety limit ({max_bytes} decoded bytes)")
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Malformed base64 audio payload") from exc
+    if len(raw) > max_bytes:
+        raise ValueError(f"Decoded audio payload exceeds safety limit ({len(raw)} > {max_bytes})")
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        return _decode_wav_bytes(raw)
+    return _decode_raw_pcm(raw, sample_rate=default_sample_rate, channels=2, sampwidth=2)
+
+
+def _decode_wav_bytes(raw: bytes) -> PcmAudioBuffer:
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+    except (wave.Error, EOFError, struct.error) as exc:
+        raise ValueError(f"Invalid WAV container: {exc}") from exc
+    if sampwidth not in (1, 2, 3):
+        raise ValueError(f"Only 8/16/24-bit PCM WAV is supported, got {sampwidth * 8}-bit")
+    if channels not in (1, 2):
+        raise ValueError(f"Only mono or stereo WAV is supported, got {channels} channels")
+    return _decode_raw_pcm(frames, sample_rate=sample_rate, channels=channels, sampwidth=sampwidth)
+
+
+def _unpack_pcm_samples(raw: bytes, sampwidth: int) -> list[float]:
+    if sampwidth == 1:
+        return [(b - 128) / 128.0 for b in raw]
+    if sampwidth == 2:
+        return [s / 32768.0 for (s,) in struct.iter_unpack("<h", raw)]
+    # 24-bit little-endian signed PCM
+    out: list[float] = []
+    for i in range(0, len(raw), 3):
+        val = int.from_bytes(raw[i : i + 3], byteorder="little", signed=True)
+        out.append(val / 8_388_608.0)
+    return out
+
+
+def _decode_raw_pcm(
+    raw: bytes, *, sample_rate: int, channels: int, sampwidth: int
+) -> PcmAudioBuffer:
+    frame_bytes = channels * sampwidth
+    usable_len = (len(raw) // frame_bytes) * frame_bytes
+    if usable_len == 0:
+        return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=())
+    floats = _unpack_pcm_samples(raw[:usable_len], sampwidth)
+    if channels == 1:
+        stereo = tuple((v, v) for v in floats)
+    else:
+        stereo = tuple((floats[i], floats[i + 1]) for i in range(0, len(floats), 2))
+    return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=stereo)
+
+
+class _WaveOutCapsW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", ctypes.c_uint16),
+        ("wPid", ctypes.c_uint16),
+        ("vDriverVersion", ctypes.c_uint32),
+        ("szPname", ctypes.c_wchar * 32),
+        ("dwFormats", ctypes.c_uint32),
+        ("wChannels", ctypes.c_uint16),
+        ("wReserved1", ctypes.c_uint16),
+        ("dwSupport", ctypes.c_uint32),
+    ]
+
+
+class _WaveInCapsW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", ctypes.c_uint16),
+        ("wPid", ctypes.c_uint16),
+        ("vDriverVersion", ctypes.c_uint32),
+        ("szPname", ctypes.c_wchar * 32),
+        ("dwFormats", ctypes.c_uint32),
+        ("wChannels", ctypes.c_uint16),
+        ("wReserved1", ctypes.c_uint16),
+    ]
+
+
+def _is_dualsense_audio_name(name: str) -> bool:
+    lower = name.lower()
+    return "dualsense" in lower or "wireless controller" in lower
+
+
+def _load_winmm() -> ctypes.WinDLL:
+    winmm = ctypes.WinDLL("winmm", use_last_error=True)
+    winmm.waveOutGetNumDevs.argtypes = []
+    winmm.waveOutGetNumDevs.restype = ctypes.c_uint
+    winmm.waveOutGetDevCapsW.argtypes = [
+        ctypes.c_size_t,
+        ctypes.POINTER(_WaveOutCapsW),
+        ctypes.c_uint,
+    ]
+    winmm.waveOutGetDevCapsW.restype = ctypes.c_uint
+    winmm.waveInGetNumDevs.argtypes = []
+    winmm.waveInGetNumDevs.restype = ctypes.c_uint
+    winmm.waveInGetDevCapsW.argtypes = [
+        ctypes.c_size_t,
+        ctypes.POINTER(_WaveInCapsW),
+        ctypes.c_uint,
+    ]
+    winmm.waveInGetDevCapsW.restype = ctypes.c_uint
+    return winmm
+
+
+def enumerate_winmm_audio_devices() -> list[AudioEndpointInfo]:
+    """Enumerate Windows audio playback and capture endpoints via winmm.dll (non-admin)."""
+    if sys.platform != "win32":
+        return []
+    winmm = _load_winmm()
+    endpoints: list[AudioEndpointInfo] = []
+
+    num_out = int(winmm.waveOutGetNumDevs())
+    for dev_id in range(num_out):
+        caps = _WaveOutCapsW()
+        if winmm.waveOutGetDevCapsW(dev_id, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+            name = caps.szPname.strip()
+            endpoints.append(
+                AudioEndpointInfo(
+                    device_id=dev_id,
+                    name=name,
+                    direction="output",
+                    channels=int(caps.wChannels),
+                    is_dualsense=_is_dualsense_audio_name(name),
+                )
+            )
+
+    num_in = int(winmm.waveInGetNumDevs())
+    for dev_id in range(num_in):
+        in_caps = _WaveInCapsW()
+        if winmm.waveInGetDevCapsW(dev_id, ctypes.byref(in_caps), ctypes.sizeof(in_caps)) == 0:
+            name = in_caps.szPname.strip()
+            endpoints.append(
+                AudioEndpointInfo(
+                    device_id=dev_id,
+                    name=name,
+                    direction="input",
+                    channels=int(in_caps.wChannels),
+                    is_dualsense=_is_dualsense_audio_name(name),
+                )
+            )
+    return endpoints
+
+
+def build_wave_format_extensible_4ch(
+    sample_rate: int = USB_AUDIO_SAMPLE_RATE,
+) -> bytes:
+    """Build Windows WAVEFORMATEXTENSIBLE header bytes for 4-ch 48kHz 16-bit DualSense UAC."""
+    channels = USB_AUDIO_OUT_CHANNELS
+    bits_per_sample = 16
+    block_align = channels * (bits_per_sample // 8)
+    avg_bytes_per_sec = sample_rate * block_align
+    # KSDATAFORMAT_SUBTYPE_PCM GUID: 00000001-0000-0010-8000-00aa00389b71
+    pcm_guid = bytes.fromhex("0100000000001000800000aa00389b71")
+    return (
+        struct.pack(
+            "<HHIIHHHHI",
+            0xFFFE,  # WAVE_FORMAT_EXTENSIBLE
+            channels,
+            sample_rate,
+            avg_bytes_per_sec,
+            block_align,
+            bits_per_sample,
+            22,  # cbSize
+            bits_per_sample,  # wValidBitsPerSample
+            USB_AUDIO_CHANNEL_MASK,  # 0x0033 = FL|FR|BL|BR
+        )
+        + pcm_guid
+    )

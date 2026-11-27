@@ -1,0 +1,244 @@
+"""Click-proof DualSense microphone DSP (DualPulse-inspired pipeline).
+
+Pipeline stages (@ 48 kHz mono):
+1. 100 Hz 2nd-order Butterworth high-pass biquad filter (removes rumble/DC/handling thumps).
+2. 5 ms hop (240 samples) RMS noise gate with 30 ms look-ahead (1440 samples),
+   20 ms smooth open ramp (960 samples), smooth release ramp, and -30 dB closed floor.
+3. +12 dB soft-clip boost (tanh saturation below +/-1.0 to prevent harsh digital clipping).
+"""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from dualsense_bridge.protocol.constants import USB_AUDIO_SAMPLE_RATE
+
+EPSILON: float = 1e-9
+
+
+def db_to_linear(db: float) -> float:
+    """Convert decibels to linear amplitude gain."""
+    return float(10.0 ** (db / 20.0))
+
+
+def linear_to_db(amplitude: float) -> float:
+    """Convert linear amplitude to decibels (clamped at -120 dBFS)."""
+    return 20.0 * math.log10(max(abs(amplitude), 1e-6))
+
+
+@dataclass(frozen=True, slots=True)
+class MicDspConfig:
+    """Immutable configuration for the click-proof microphone DSP chain."""
+
+    sample_rate: int = USB_AUDIO_SAMPLE_RATE
+    hpf_cutoff_hz: float = 100.0
+    hop_ms: float = 5.0
+    lookahead_ms: float = 30.0
+    attack_open_ms: float = 20.0
+    release_ms: float = 100.0
+    open_threshold_db: float = -38.0
+    close_threshold_db: float = -44.0
+    closed_floor_db: float = -30.0
+    boost_db: float = 12.0
+    enabled: bool = True
+
+    def __post_init__(self) -> None:
+        if self.sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
+        if not 10.0 <= self.hpf_cutoff_hz < self.sample_rate / 2.0:
+            raise ValueError(f"hpf_cutoff_hz out of range: {self.hpf_cutoff_hz}")
+        if (
+            self.hop_ms <= 0
+            or self.lookahead_ms < 0
+            or self.attack_open_ms <= 0
+            or self.release_ms <= 0
+        ):
+            raise ValueError("Timing parameters must be positive (lookahead >= 0)")
+        if self.closed_floor_db > 0.0:
+            raise ValueError(f"closed_floor_db must be <= 0.0 dB, got {self.closed_floor_db}")
+        if self.close_threshold_db > self.open_threshold_db:
+            raise ValueError("close_threshold_db must be <= open_threshold_db (hysteresis)")
+
+
+@dataclass(frozen=True, slots=True)
+class MicDspTelemetry:
+    """Immutable telemetry snapshot for a processed microphone block."""
+
+    input_rms_db: float
+    output_rms_db: float
+    gate_gain_db: float
+    gate_open: bool
+    peak_level: float
+
+
+class BiquadFilter:
+    """Direct-Form II Transposed 2nd-order IIR biquad filter."""
+
+    __slots__ = ("_a1", "_a2", "_b0", "_b1", "_b2", "_z1", "_z2")
+
+    def __init__(self, b0: float, b1: float, b2: float, a1: float, a2: float) -> None:
+        self._b0 = b0
+        self._b1 = b1
+        self._b2 = b2
+        self._a1 = a1
+        self._a2 = a2
+        self._z1 = 0.0
+        self._z2 = 0.0
+
+    @classmethod
+    def butterworth_highpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
+        """Design a 2nd-order Butterworth HPF (Q = 1/sqrt(2)) via bilinear transform."""
+        w0 = 2.0 * math.pi * cutoff_hz / sample_rate
+        cos_w0 = math.cos(w0)
+        alpha = math.sin(w0) / math.sqrt(2.0)
+        a0 = 1.0 + alpha
+        return cls(
+            b0=((1.0 + cos_w0) / 2.0) / a0,
+            b1=(-(1.0 + cos_w0)) / a0,
+            b2=((1.0 + cos_w0) / 2.0) / a0,
+            a1=(-2.0 * cos_w0) / a0,
+            a2=(1.0 - alpha) / a0,
+        )
+
+    @classmethod
+    def butterworth_lowpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
+        """Design a 2nd-order Butterworth LPF (Q = 1/sqrt(2)) via bilinear transform."""
+        w0 = 2.0 * math.pi * cutoff_hz / sample_rate
+        cos_w0 = math.cos(w0)
+        alpha = math.sin(w0) / math.sqrt(2.0)
+        a0 = 1.0 + alpha
+        return cls(
+            b0=((1.0 - cos_w0) / 2.0) / a0,
+            b1=(1.0 - cos_w0) / a0,
+            b2=((1.0 - cos_w0) / 2.0) / a0,
+            a1=(-2.0 * cos_w0) / a0,
+            a2=(1.0 - alpha) / a0,
+        )
+
+    def reset(self) -> None:
+        """Clear filter delay registers."""
+        self._z1 = 0.0
+        self._z2 = 0.0
+
+    def process_sample(self, x: float) -> float:
+        """Filter a single sample."""
+        y = self._b0 * x + self._z1
+        self._z1 = self._b1 * x - self._a1 * y + self._z2
+        self._z2 = self._b2 * x - self._a2 * y
+        return y
+
+
+def soft_clip_boost(sample: float, boost_linear: float) -> float:
+    """Apply linear boost followed by smooth tanh soft clipping bounded to (-1.0, 1.0)."""
+    return math.tanh(sample * boost_linear)
+
+
+class ClickProofMicDsp:
+    """Stateful click-proof microphone DSP processor."""
+
+    def __init__(self, config: MicDspConfig | None = None) -> None:
+        self._config = config or MicDspConfig()
+        self._hpf = BiquadFilter.butterworth_highpass(
+            self._config.hpf_cutoff_hz, self._config.sample_rate
+        )
+        self._hop_samples = max(1, round(self._config.sample_rate * self._config.hop_ms / 1000.0))
+        self._lookahead_samples = round(
+            self._config.sample_rate * self._config.lookahead_ms / 1000.0
+        )
+        self._closed_gain = db_to_linear(self._config.closed_floor_db)
+        self._boost_linear = db_to_linear(self._config.boost_db)
+
+        open_steps = max(1, round(self._config.sample_rate * self._config.attack_open_ms / 1000.0))
+        close_steps = max(1, round(self._config.sample_rate * self._config.release_ms / 1000.0))
+        self._open_step = (1.0 - self._closed_gain) / open_steps
+        self._close_step = (1.0 - self._closed_gain) / close_steps
+
+        self._delay_line: deque[float] = deque([0.0] * self._lookahead_samples)
+        self._hop_accum: list[float] = []
+        self._gate_open: bool = False
+        self._current_gain: float = self._closed_gain
+
+    @property
+    def config(self) -> MicDspConfig:
+        """Return immutable DSP configuration."""
+        return self._config
+
+    @property
+    def lookahead_samples(self) -> int:
+        """Return exact look-ahead latency in samples."""
+        return self._lookahead_samples
+
+    def reset(self) -> None:
+        """Reset filter memory, look-ahead buffer, and gate envelope."""
+        self._hpf.reset()
+        self._delay_line = deque([0.0] * self._lookahead_samples)
+        self._hop_accum.clear()
+        self._gate_open = False
+        self._current_gain = self._closed_gain
+
+    def process(self, samples: Sequence[float]) -> tuple[list[float], MicDspTelemetry]:
+        """Process a block of mono float samples in [-1.0, 1.0]."""
+        if not samples:
+            return [], MicDspTelemetry(
+                -120.0, -120.0, linear_to_db(self._current_gain), self._gate_open, 0.0
+            )
+        if not self._config.enabled:
+            clean = [s if math.isfinite(s) else 0.0 for s in samples]
+            in_rms = math.sqrt(sum(s * s for s in clean) / len(clean))
+            peak = max(abs(s) for s in clean)
+            db = linear_to_db(in_rms)
+            return clean, MicDspTelemetry(db, db, 0.0, True, peak)
+
+        in_sq = 0.0
+        out_sq = 0.0
+        peak = 0.0
+        output: list[float] = []
+
+        for raw_in in samples:
+            raw = raw_in if math.isfinite(raw_in) else 0.0
+            in_sq += raw * raw
+            filtered = self._hpf.process_sample(raw)
+            self._update_hop_detector(filtered)
+            delayed = self._push_lookahead(filtered)
+            self._advance_gate_gain()
+            boosted = soft_clip_boost(delayed * self._current_gain, self._boost_linear)
+            out_sq += boosted * boosted
+            peak = max(peak, abs(boosted))
+            output.append(boosted)
+
+        n = len(samples)
+        telemetry = MicDspTelemetry(
+            input_rms_db=round(linear_to_db(math.sqrt(in_sq / n)), 2),
+            output_rms_db=round(linear_to_db(math.sqrt(out_sq / n)), 2),
+            gate_gain_db=round(linear_to_db(self._current_gain), 2),
+            gate_open=self._gate_open,
+            peak_level=round(peak, 4),
+        )
+        return output, telemetry
+
+    def _update_hop_detector(self, sample: float) -> None:
+        self._hop_accum.append(sample)
+        if len(self._hop_accum) < self._hop_samples:
+            return
+        rms = math.sqrt(sum(s * s for s in self._hop_accum) / len(self._hop_accum))
+        rms_db = linear_to_db(rms)
+        self._hop_accum.clear()
+        if not self._gate_open and rms_db >= self._config.open_threshold_db:
+            self._gate_open = True
+        elif self._gate_open and rms_db < self._config.close_threshold_db:
+            self._gate_open = False
+
+    def _push_lookahead(self, sample: float) -> float:
+        if self._lookahead_samples == 0:
+            return sample
+        self._delay_line.append(sample)
+        return self._delay_line.popleft()
+
+    def _advance_gate_gain(self) -> None:
+        if self._gate_open:
+            self._current_gain = min(1.0, self._current_gain + self._open_step)
+        else:
+            self._current_gain = max(self._closed_gain, self._current_gain - self._close_step)

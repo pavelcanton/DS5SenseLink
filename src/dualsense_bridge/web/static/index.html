@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DualSense Bridge — PC Adapter, Mod Hub &amp; Live Haptics Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Перейти к основному содержимому</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <div>
+        <h1>DualSense Bridge</h1>
+        <p class="subtitle">USB-C &amp; Bluetooth · Auto-Yield · 57 Игр · Mod Hub · Live WASAPI/BT 0x32 · Racing Telemetry</p>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span id="pill-ws" class="pill pill-warn" aria-live="polite" aria-atomic="true">WS: подключение…</span>
+      <span id="pill-device" class="pill pill-info">Связь: —</span>
+      <span id="pill-yield" class="pill pill-ok" aria-live="polite" aria-atomic="true">Мост: Активен</span>
+      <span id="pill-source" class="pill pill-accent">Слой: DEFAULT</span>
+      <span id="pill-battery" class="pill pill-ok">Батарея: —</span>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="Разделы панели управления">
+    <div class="tablist" role="tablist" aria-label="Разделы панели управления">
+      <button id="tab-btn-overview" type="button" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-tab="overview">Контроллер и Связь</button>
+      <button id="tab-btn-triggers" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-triggers" tabindex="-1" data-tab="triggers">Trigger Lab &amp; Запись</button>
+      <button id="tab-btn-audio" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-audio" tabindex="-1" data-tab="audio">Аудио-хаптика Live</button>
+      <button id="tab-btn-telemetry" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-telemetry" tabindex="-1" data-tab="telemetry">Racing Telemetry</button>
+      <button id="tab-btn-profiles" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-profiles" tabindex="-1" data-tab="profiles">Игры и Профили</button>
+      <button id="tab-btn-mods" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-mods" tabindex="-1" data-tab="mods">Mod Hub</button>
+      <button id="tab-btn-dsx" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-dsx" tabindex="-1" data-tab="dsx">DSX UDP 6969</button>
+      <button id="tab-btn-guide" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-guide" tabindex="-1" data-tab="guide">Гайд покупки</button>
+      <button id="tab-btn-doctor" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-doctor" tabindex="-1" data-tab="doctor">System Doctor</button>
+    </div>
+  </nav>
+
+  <main id="main-content" class="container" tabindex="-1">
+    <div id="banner-alert" class="alert hidden" role="status" aria-live="polite">
+      <span id="banner-alert-text"></span>
+      <button id="btn-dismiss-alert" type="button" class="alert-close" aria-label="Закрыть уведомление">×</button>
+    </div>
+
+    <!-- TAB 1: OVERVIEW & DUAL CONNECTION -->
+    <section id="tab-overview" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-overview" tabindex="0">
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <h2>Интерактивный DualSense</h2>
+            <span id="device-mode-badge" class="badge">USB / Mock</span>
+          </div>
+          <div class="svg-wrap">
+            <svg id="ds-svg" viewBox="0 0 440 260" role="img" aria-label="Схема контроллера DualSense">
+              <rect x="70" y="12" width="76" height="14" rx="4" fill="#1e293b" stroke="#334155"/>
+              <rect id="svg-l2-fill" x="70" y="12" width="0" height="14" rx="4" fill="#38bdf8"/>
+              <text x="108" y="23" text-anchor="middle" fill="#e2e8f0" font-size="10">L2</text>
+
+              <rect x="294" y="12" width="76" height="14" rx="4" fill="#1e293b" stroke="#334155"/>
+              <rect id="svg-r2-fill" x="294" y="12" width="0" height="14" rx="4" fill="#f43f5e"/>
+              <text x="332" y="23" text-anchor="middle" fill="#e2e8f0" font-size="10">R2</text>
+
+              <path d="M90,46 C64,46 42,74 36,120 L26,204 C22,232 46,246 68,236 L112,188 L328,188 L372,236 C394,246 418,232 414,204 L404,120 C398,74 376,46 350,46 Z"
+                    fill="#111827" stroke="#475569" stroke-width="2.5"/>
+
+              <rect x="150" y="54" width="140" height="72" rx="10" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+              <path id="svg-lightbar-l" d="M148,58 L148,122" stroke="#0070f3" stroke-width="4" stroke-linecap="round"/>
+              <path id="svg-lightbar-r" d="M292,58 L292,122" stroke="#0070f3" stroke-width="4" stroke-linecap="round"/>
+
+              <circle id="svg-pled-0" cx="196" cy="120" r="2.8" fill="#334155"/>
+              <circle id="svg-pled-1" cx="208" cy="120" r="2.8" fill="#334155"/>
+              <circle id="svg-pled-2" cx="220" cy="120" r="2.8" fill="#e2e8f0"/>
+              <circle id="svg-pled-3" cx="232" cy="120" r="2.8" fill="#334155"/>
+              <circle id="svg-pled-4" cx="244" cy="120" r="2.8" fill="#334155"/>
+
+              <rect id="svg-mute-led" x="210" y="152" width="20" height="6" rx="3" fill="#475569"/>
+
+              <rect x="92" y="84" width="16" height="44" rx="3" fill="#334155"/>
+              <rect x="78" y="98" width="44" height="16" rx="3" fill="#334155"/>
+
+              <circle id="svg-btn-tri" cx="340" cy="84" r="9" fill="#1e293b" stroke="#10b981" stroke-width="2"/>
+              <circle id="svg-btn-cir" cx="360" cy="104" r="9" fill="#1e293b" stroke="#f43f5e" stroke-width="2"/>
+              <circle id="svg-btn-cro" cx="340" cy="124" r="9" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+              <circle id="svg-btn-squ" cx="320" cy="104" r="9" fill="#1e293b" stroke="#c084fc" stroke-width="2"/>
+
+              <circle cx="155" cy="160" r="24" fill="#0f172a" stroke="#475569" stroke-width="2"/>
+              <circle id="svg-ls-dot" cx="155" cy="160" r="9" fill="#38bdf8"/>
+
+              <circle cx="285" cy="160" r="24" fill="#0f172a" stroke="#475569" stroke-width="2"/>
+              <circle id="svg-rs-dot" cx="285" cy="160" r="9" fill="#38bdf8"/>
+            </svg>
+          </div>
+          <div class="metrics-row">
+            <div class="metric"><span class="metric-label">TX пакетов</span><strong id="m-tx">0</strong></div>
+            <div class="metric"><span class="metric-label">L2 / R2</span><strong id="m-triggers">0 / 0</strong></div>
+            <div class="metric"><span class="metric-label">Гироскоп</span><strong id="m-gyro">0, 0, 0</strong></div>
+            <div class="metric"><span class="metric-label">Активная игра</span><strong id="m-game">—</strong></div>
+          </div>
+          <div class="hex-box">
+            <span class="metric-label">Последний HID-пакет (HEX):</span>
+            <code id="wire-hex">—</code>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Двойное подключение (USB-C / Bluetooth) &amp; Auto-Yield</h2>
+            <span id="conn-yield-badge" class="badge badge-ok">Активный мост</span>
+          </div>
+          <p class="hint">По <strong>USB-C / DS5Dongle</strong> мост автоматически уступает HID и 4-кан. WASAPI нативным играм (TLOU 1/2, GTA V Enhanced, KCD II, DOOM: The Dark Ages). По обычному <strong>Bluetooth</strong> автоматически включает профиль и BT 0x32 Audio-to-Haptics.</p>
+          <div class="form-grid">
+            <label class="field-wide">Режим связи (Mock тест)
+              <select id="conn-sim-mode">
+                <option value="mock">Mock (Профили без Yield)</option>
+                <option value="usb">USB-C / DS5Dongle (Auto-Yield)</option>
+                <option value="bluetooth">Bluetooth (Автопрофиль + BT 0x32)</option>
+              </select>
+            </label>
+            <label class="checkbox-row">
+              <input id="conn-auto-profile" type="checkbox" checked> Авто-детект игр
+            </label>
+            <label class="checkbox-row">
+              <input id="conn-force-override" type="checkbox"> Принудительно отключить Yield
+            </label>
+            <label class="checkbox-row">
+              <input id="conn-rdr2-direct-yield" type="checkbox"> RDR2 Direct-HID Yield (OldKrab мод)
+            </label>
+          </div>
+          <hr class="divider">
+          <div class="card-header">
+            <h3>Подсветка, Rumble и Симулятор Mock</h3>
+            <button id="btn-clear-manual" type="button" class="btn btn-secondary">Сброс Manual</button>
+          </div>
+          <div class="form-grid">
+            <label>Цвет Lightbar (RGB)
+              <input id="inp-rgb" type="color" value="#0070f3">
+            </label>
+            <label>Mute LED
+              <select id="inp-mute-led">
+                <option value="0">Выкл (0x00)</option>
+                <option value="1">Горит (0x01)</option>
+                <option value="2">Пульсация (0x02)</option>
+              </select>
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Rumble Left (60Hz Heavy)</span><span id="lbl-rumble-l" class="slider-val">0</span></span>
+              <input id="inp-rumble-l" type="range" min="0" max="255" value="0">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Rumble Right (160Hz Light)</span><span id="lbl-rumble-r" class="slider-val">0</span></span>
+              <input id="inp-rumble-r" type="range" min="0" max="255" value="0">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Player LEDs (5-bit 0..31)</span><span id="lbl-pled" class="slider-val">4</span></span>
+              <input id="inp-pled" type="range" min="0" max="31" value="4">
+            </label>
+            <label class="checkbox-row">
+              <input id="inp-preserve-haptics" type="checkbox" checked>
+              Сохранять аудио-хаптику (flag0 0x03 + flag2 0x04)
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-apply-output" type="button" class="btn btn-primary">Применить на контроллер</button>
+            <button id="btn-stop-rumble" type="button" class="btn btn-secondary">Стоп Rumble</button>
+          </div>
+
+          <div id="mock-panel">
+            <hr class="divider">
+            <h3>Симулятор входов (Mock Mode)</h3>
+            <div class="form-grid">
+              <label class="slider-label">
+                <span class="label-head"><span>Сим. L2</span><span id="lbl-mock-l2" class="slider-val">0</span></span>
+                <input id="mock-l2" type="range" min="0" max="255" value="0">
+              </label>
+              <label class="slider-label">
+                <span class="label-head"><span>Сим. R2</span><span id="lbl-mock-r2" class="slider-val">0</span></span>
+                <input id="mock-r2" type="range" min="0" max="255" value="0">
+              </label>
+              <label class="slider-label">
+                <span class="label-head"><span>Сим. Left Stick X</span><span id="lbl-mock-lx" class="slider-val">128</span></span>
+                <input id="mock-lx" type="range" min="0" max="255" value="128">
+              </label>
+              <label class="slider-label">
+                <span class="label-head"><span>Сим. Left Stick Y</span><span id="lbl-mock-ly" class="slider-val">128</span></span>
+                <input id="mock-ly" type="range" min="0" max="255" value="128">
+              </label>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 2: TRIGGER LAB & RECORDER -->
+    <section id="tab-triggers" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-triggers" tabindex="0" hidden>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <h2>Trigger Lab (Nielk1 + Opcode Firewall)</h2>
+            <span class="badge badge-ok">0xFC–0xFE заблокированы</span>
+          </div>
+          <div class="form-grid">
+            <label>Сторона триггера
+              <select id="trig-side">
+                <option value="right">Right (R2)</option>
+                <option value="left">Left (L2)</option>
+              </select>
+            </label>
+            <label>Пресет
+              <select id="trig-preset">
+                <option value="">— выбрать пресет —</option>
+              </select>
+            </label>
+            <label>Режим / Опкод
+              <select id="trig-mode">
+                <option value="off">0x05 Off</option>
+                <option value="feedback">0x21 Feedback (офиц.)</option>
+                <option value="weapon" selected>0x25 Weapon (офиц.)</option>
+                <option value="vibration">0x26 Vibration (офиц.)</option>
+                <option value="bow">0x22 Bow (расшир.)</option>
+                <option value="galloping">0x23 Galloping (расшир.)</option>
+                <option value="machine">0x27 Machine (расшир.)</option>
+              </select>
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Позиция старта (0..9)</span><span id="lbl-t-pos" class="slider-val">2</span></span>
+              <input id="trig-pos" type="range" min="0" max="9" value="2">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Конечная позиция (0..9)</span><span id="lbl-t-end" class="slider-val">5</span></span>
+              <input id="trig-end" type="range" min="0" max="9" value="5">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Сила / Strength (0..8)</span><span id="lbl-t-str" class="slider-val">7</span></span>
+              <input id="trig-str" type="range" min="0" max="8" value="7">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Частота Hz (0..255)</span><span id="lbl-t-freq" class="slider-val">25</span></span>
+              <input id="trig-freq" type="range" min="0" max="255" value="25">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Snap Force (Bow, 1..8)</span><span id="lbl-t-snap" class="slider-val">6</span></span>
+              <input id="trig-snap" type="range" min="1" max="8" value="6">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>First Foot (Galloping, 0..6)</span><span id="lbl-t-f1" class="slider-val">2</span></span>
+              <input id="trig-f1" type="range" min="0" max="6" value="2">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Second Foot (Galloping, 1..7)</span><span id="lbl-t-f2" class="slider-val">5</span></span>
+              <input id="trig-f2" type="range" min="1" max="7" value="5">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Amp A (Machine, 0..7)</span><span id="lbl-t-ampa" class="slider-val">3</span></span>
+              <input id="trig-ampa" type="range" min="0" max="7" value="3">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Amp B (Machine, 0..7)</span><span id="lbl-t-ampb" class="slider-val">7</span></span>
+              <input id="trig-ampb" type="range" min="0" max="7" value="7">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Period (Machine, 0..255)</span><span id="lbl-t-period" class="slider-val">3</span></span>
+              <input id="trig-period" type="range" min="0" max="255" value="3">
+            </label>
+            <label>10-Zone Curve (опц., 10 чисел 0..8)
+              <input id="trig-zones" type="text" placeholder="напр. 0,1,2,3,4,5,6,7,8,8">
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-apply-trigger" type="button" class="btn btn-primary">Применить триггер</button>
+            <button id="btn-off-triggers" type="button" class="btn btn-secondary">Отключить оба (0x05)</button>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Кривая сопротивления (10 зон) и Рекордер</h2>
+            <span id="rec-status-badge" class="badge">Готов</span>
+          </div>
+          <canvas id="curve-canvas" width="460" height="190" role="img" aria-label="График кривой силы триггеров">График кривой сопротивления L2 и R2 по 10 зонам хода (0..9).</canvas>
+          <hr class="divider">
+          <h3>Запись и воспроизведение сессии Trigger Lab</h3>
+          <div class="btn-row wrap">
+            <input id="rec-name" type="text" value="lab_session" aria-label="Имя записи">
+            <button id="btn-rec-start" type="button" class="btn btn-danger">● Запись</button>
+            <button id="btn-rec-stop" type="button" class="btn btn-secondary">■ Стоп</button>
+            <button id="btn-rec-replay" type="button" class="btn btn-primary">▶ Воспроизвести</button>
+            <button id="btn-rec-export" type="button" class="btn btn-secondary">Экспорт JSON</button>
+            <button id="btn-rec-import" type="button" class="btn btn-secondary">Импорт JSON</button>
+          </div>
+          <textarea id="rec-json-out" class="code-out" rows="6" aria-label="JSON записи Trigger Lab" placeholder="Запишите несколько изменений триггера для экспорта JSON."></textarea>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 3: LIVE AUDIO-TO-HAPTICS & MIC DSP -->
+    <section id="tab-audio" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-audio" tabindex="0" hidden>
+      <div id="loopback-warning" class="alert alert-warn hidden" role="status" aria-live="polite"></div>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <h2>Живой поток Audio-to-Haptics (USB 4-ch WASAPI &amp; BT 0x32)</h2>
+            <span id="live-hap-badge" class="badge badge-info">Остановлен</span>
+          </div>
+          <p class="hint">Чистый ctypes WASAPI loopback (0x88060000, защита тишины 10 мс, MMCSS «Pro Audio») → USB 4-кан. (без AUTOCONVERTPCM, строгий фильтр VID_054C) или BT 0x32 TLV (10.67 мс). Автопауза при Native USB Yield!</p>
+          <div class="form-grid">
+            <label class="field-wide">Режим вывода (Sink)
+              <select id="live-sink-mode">
+                <option value="auto">Auto (USB 4-ch / BT 0x32 / Mock)</option>
+                <option value="usb_4ch">USB 4-ch WASAPI (только нативный 4+ кан.)</option>
+                <option value="bt_0x32">Bluetooth 0x32 TLV (3 кГц int8)</option>
+                <option value="mock">Mock Симулятор потока</option>
+              </select>
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Кроссовер ФНЧ (Hz)</span><span id="lbl-hap-hz" class="slider-val">160</span></span>
+              <input id="hap-hz" type="range" min="40" max="400" value="160">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Усиление хаптики</span><span id="lbl-hap-gain" class="slider-val">1.25</span></span>
+              <input id="hap-gain" type="range" min="0" max="3" step="0.05" value="1.25">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Rumble-to-VCM</span><span id="lbl-hap-rumble" class="slider-val">0.85</span></span>
+              <input id="hap-rumble" type="range" min="0" max="2" step="0.05" value="0.85">
+            </label>
+            <label class="checkbox-row">
+              <input id="hap-a2h" type="checkbox" checked> Audio-to-Haptics активен
+            </label>
+            <label class="checkbox-row">
+              <input id="hap-r2v" type="checkbox" checked> Синтез 60/160 Гц VCM
+            </label>
+          </div>
+          <div class="btn-row wrap">
+            <button id="btn-live-start" type="button" class="btn btn-primary">▶ Запустить Live поток</button>
+            <button id="btn-live-stop" type="button" class="btn btn-danger">■ Остановить поток</button>
+            <button id="btn-hap-save" type="button" class="btn btn-secondary">Сохранить кроссовер</button>
+            <button id="btn-hap-burst" type="button" class="btn btn-secondary">Импульс 4-ch + BT TLV</button>
+          </div>
+          <div class="meter-stack">
+            <label class="slider-label">
+              <span class="label-head"><span>VCM Left Live RMS</span><strong id="m-live-l" class="slider-val">0.000</strong></span>
+              <progress id="meter-vcm-l" max="1" value="0"></progress>
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>VCM Right Live RMS</span><strong id="m-live-r" class="slider-val">0.000</strong></span>
+              <progress id="meter-vcm-r" max="1" value="0"></progress>
+            </label>
+          </div>
+          <div class="metrics-row">
+            <div class="metric"><span class="metric-label">Кадров Live</span><strong id="m-live-frames">0</strong></div>
+            <div class="metric"><span class="metric-label">BT 0x32 пак.</span><strong id="m-live-bt">0</strong></div>
+            <div class="metric"><span class="metric-label">Burst RMS L/R</span><strong id="m-vcm-l">0.000</strong> / <strong id="m-vcm-r">0.000</strong></div>
+            <div class="metric"><span class="metric-label">Loopback</span><strong id="loopback-badge">—</strong></div>
+          </div>
+          <div class="hex-box">
+            <span class="metric-label">BT 3kHz TLV 0x12 (64B int8):</span>
+            <code id="bt-tlv-hex">—</code>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Click-Proof Mic DSP (DualPulse Pipeline)</h2>
+            <span id="mic-gate-badge" class="badge">Gate: Closed</span>
+          </div>
+          <p class="hint">100 Гц 2nd-order Butterworth HPF → 5 мс hop RMS Gate (20 мс open, 30 мс look-ahead, -30 дБ пол) → +12 дБ tanh soft-clip.</p>
+          <div class="form-grid">
+            <label class="slider-label">
+              <span class="label-head"><span>HPF срез (Hz)</span><span id="lbl-mic-hpf" class="slider-val">100</span></span>
+              <input id="mic-hpf" type="range" min="40" max="250" value="100">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Порог открытия (dBFS)</span><span id="lbl-mic-open" class="slider-val">-38</span></span>
+              <input id="mic-open" type="range" min="-60" max="-15" value="-38">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Порог закрытия (dBFS)</span><span id="lbl-mic-close" class="slider-val">-44</span></span>
+              <input id="mic-close" type="range" min="-70" max="-20" value="-44">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Soft-Clip Boost (dB)</span><span id="lbl-mic-boost" class="slider-val">12</span></span>
+              <input id="mic-boost" type="range" min="0" max="20" value="12">
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-mic-speech" type="button" class="btn btn-primary">Тест: Речь + 45 Гц гул</button>
+            <button id="btn-mic-noise" type="button" class="btn btn-secondary">Тест: Тихий фон</button>
+          </div>
+          <div class="metrics-row">
+            <div class="metric"><span class="metric-label">Вход RMS</span><strong id="m-mic-in">—</strong></div>
+            <div class="metric"><span class="metric-label">Выход RMS</span><strong id="m-mic-out">—</strong></div>
+            <div class="metric"><span class="metric-label">Gate Gain</span><strong id="m-mic-gain">—</strong></div>
+            <div class="metric"><span class="metric-label">Peak</span><strong id="m-mic-peak">—</strong></div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 4: RACING TELEMETRY -->
+    <section id="tab-telemetry" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-telemetry" tabindex="0" hidden>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <h2>Приёмники телеметрии (Forza / F1 / AC / AC EVO / BeamNG)</h2>
+            <span id="tel-status-badge" class="badge badge-info">Остановлен</span>
+          </div>
+          <p class="hint">Forza UDP <code>:5300</code> (232/311/324/331B), F1 24/25/26 UDP <code>:20777</code> (60B/59B + MotionEx), BeamNG OutGauge <code>:4444</code>, AC/ACC <code>Local\acpmf_physics</code> (800B) и AC EVO <code>Local\acevo_pmf_physics</code>.</p>
+          <div class="btn-row wrap">
+            <button id="btn-tel-start" type="button" class="btn btn-primary">▶ Запустить приёмники</button>
+            <button id="btn-tel-stop" type="button" class="btn btn-danger">■ Остановить и отпустить триггеры</button>
+          </div>
+          <div class="metrics-row">
+            <div class="metric"><span class="metric-label">Источник</span><strong id="m-tel-src">—</strong></div>
+            <div class="metric"><span class="metric-label">Скорость</span><strong id="m-tel-spd">0 км/ч</strong></div>
+            <div class="metric"><span class="metric-label">Обороты / Пер.</span><strong id="m-tel-rpm">0 / N</strong></div>
+            <div class="metric"><span class="metric-label">ABS / TC / HB</span><strong id="m-tel-flags">—</strong></div>
+          </div>
+          <div class="metrics-row">
+            <div class="metric"><span class="metric-label">Forza пак.</span><strong id="m-tel-c-forza">0</strong></div>
+            <div class="metric"><span class="metric-label">F1 пак.</span><strong id="m-tel-c-f1">0</strong></div>
+            <div class="metric"><span class="metric-label">AC / EVO</span><strong id="m-tel-c-ac">0 / 0</strong></div>
+            <div class="metric"><span class="metric-label">BeamNG</span><strong id="m-tel-c-beamng">0</strong></div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Симулятор телеметрии (тест триггеров без запуска игры)</h2>
+          </div>
+          <div class="form-grid">
+            <label class="field-wide">Симулятор
+              <select id="tel-sim-source">
+                <option value="forza">Forza Horizon 5 / 6 / FM2023</option>
+                <option value="f1">EA SPORTS F1 24 / 25 / 26</option>
+                <option value="ac_acc">Assetto Corsa / ACC</option>
+                <option value="ac_evo">Assetto Corsa EVO</option>
+                <option value="beamng">BeamNG.drive OutGauge</option>
+              </select>
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Скорость (км/ч)</span><span id="lbl-tel-spd" class="slider-val">195</span></span>
+              <input id="tel-sim-spd" type="range" min="0" max="360" value="195">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>RPM</span><span id="lbl-tel-rpm" class="slider-val">7200</span></span>
+              <input id="tel-sim-rpm" type="range" min="800" max="13500" step="100" value="7200">
+            </label>
+            <label class="slider-label">
+              <span class="label-head"><span>Тормоз (0..1)</span><span id="lbl-tel-brk" class="slider-val">0.80</span></span>
+              <input id="tel-sim-brk" type="range" min="0" max="1" step="0.05" value="0.8">
+            </label>
+            <label class="checkbox-row"><input id="tel-sim-abs" type="checkbox" checked> ABS активен (L2 вибр.)</label>
+            <label class="checkbox-row"><input id="tel-sim-tc" type="checkbox"> TC / Пробуксовка (R2)</label>
+            <label class="checkbox-row"><input id="tel-sim-hb" type="checkbox"> Ручник (Cyan Lightbar)</label>
+          </div>
+          <div class="btn-row wrap">
+            <button id="btn-tel-sim-send" type="button" class="btn btn-primary">Отправить кадр телеметрии</button>
+            <button id="btn-tel-sim-pause" type="button" class="btn btn-secondary">IsRaceOn=0 (Авто-сброс)</button>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 5: PROFILES & 57 GAMES -->
+    <section id="tab-profiles" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-profiles" tabindex="0" hidden>
+      <div class="card mb-1">
+        <div class="card-header">
+          <h2>Сканер установленных игр (Read-Only: Steam / Epic / Rockstar)</h2>
+          <button id="btn-scan-games" type="button" class="btn btn-primary">Найти установленные игры</button>
+        </div>
+        <p class="hint">Только чтение манифестов VDF/ACF, Epic .item и реестра Rockstar. Никогда не меняет файлы игр.</p>
+        <div id="installed-games-list" class="card-list">Нажмите «Найти установленные игры» для сканирования библиотек.</div>
+      </div>
+
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <h2>Профили контроллера</h2>
+          </div>
+          <div id="profiles-list" class="card-list"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>База игр (<span id="games-count-badge">0</span>)</h2>
+          </div>
+          <div class="form-grid mb-1">
+            <label>Поиск игры / .exe
+              <input id="games-search" type="text" placeholder="TLOU, RDR2, GTA, Cyberpunk, DOOM…">
+            </label>
+            <label>Режим
+              <select id="games-mode-filter">
+                <option value="">Все режимы</option>
+                <option value="native_usb_yield">Native USB Yield</option>
+                <option value="telemetry">Racing Telemetry</option>
+                <option value="dsx_udp">DSX UDP 6969</option>
+                <option value="profile">Auto-Profile</option>
+              </select>
+            </label>
+          </div>
+          <div id="games-list" class="card-list scroll-list"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 6: COMPLIANT MOD HUB -->
+    <section id="tab-mods" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-mods" tabindex="0" hidden>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <h2>Mod Hub — Каталог модов и прошивок (Галочки)</h2>
+            <span id="mods-selected-badge" class="badge badge-info">Выбрано: 0</span>
+          </div>
+          <p class="hint">HTTPS-allowlist (GitHub Releases + официальный API NexusMods). Проверяет SHA-256 / SHA256SUMS. Установщики <code>.exe</code> сохраняются в <code>downloads/mods/</code> и НИКОГДА не запускаются автоматически.</p>
+          <div class="form-grid mb-1">
+            <label>Фильтр категории
+              <select id="mods-tier-filter">
+                <option value="">Все источники (GitHub + NexusMods)</option>
+                <option value="github_release">Tier 1: GitHub Releases</option>
+                <option value="nexusmods">Tier 2: NexusMods (Официальные ссылки)</option>
+              </select>
+            </label>
+            <label>NexusMods Premium API Key (опц., только на сессию)
+              <input id="mods-nexus-key" type="password" autocomplete="off" placeholder="Не сохраняется на диск и не логируется">
+            </label>
+          </div>
+          <div class="btn-row wrap mb-1">
+            <button id="btn-mods-download" type="button" class="btn btn-primary">⬇ Скачать выбранные моды</button>
+            <button id="btn-mods-select-rdr2" type="button" class="btn btn-secondary">Выбрать набор RDR2 + DS5Dongle</button>
+            <button id="btn-mods-clear-sel" type="button" class="btn btn-secondary">Снять галочки</button>
+          </div>
+          <div id="mods-catalog-list" class="card-list scroll-list">Загрузка каталога модов…</div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Локальный импорт .zip, установка и откат (Rollback)</h2>
+            <button id="btn-mods-refresh" type="button" class="btn btn-secondary">Обновить</button>
+          </div>
+          <h3>1. Загрузить локальный .zip (напр. с NexusMods)</h3>
+          <div class="form-grid">
+            <label class="field-wide">ID мода (для привязки)
+              <select id="zip-mod-id"></select>
+            </label>
+            <label class="field-wide">Архив .zip (Zip-Slip &amp; Symlink защита)
+              <input id="zip-file-input" type="file" accept=".zip">
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-zip-upload" type="button" class="btn btn-primary">Сохранить .zip в downloads/mods/</button>
+          </div>
+
+          <hr class="divider">
+          <h3>2. Установить скачанный .zip в папку игры (с авто-бэкапом)</h3>
+          <div class="form-grid">
+            <label>Подготовленный мод
+              <select id="install-mod-id">
+                <option value="">Нет загруженных .zip</option>
+              </select>
+            </label>
+            <label>Папка игры (напр. C:\Games\RDR2)
+              <input id="install-target-dir" type="text" placeholder="Выберите из сканера игр или введите путь">
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-mod-install" type="button" class="btn btn-primary">Установить с бэкапом</button>
+          </div>
+
+          <hr class="divider">
+          <h3>3. Скачанные артефакты (SHA-256) и Установленные моды (1-клик откат)</h3>
+          <div id="mods-staged-list" class="card-list mb-1"></div>
+          <div id="mods-installed-list" class="card-list"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 7: DSX UDP 6969 -->
+    <section id="tab-dsx" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-dsx" tabindex="0" hidden>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <h2>DSX Legacy UDP 6969 (v2 + v3.1+)</h2>
+            <span id="dsx-status-badge" class="badge">UDP</span>
+          </div>
+          <p class="hint">Открытый протокол Types 0..11 на 127.0.0.1:6969 для модов RDR2-DSX-Rumble, GTA V, Skyrim SE, Cyberpunk.</p>
+          <div class="metrics-row">
+            <div class="metric"><span class="metric-label">Принято</span><strong id="m-dsx-rx">0</strong></div>
+            <div class="metric"><span class="metric-label">Отклонено</span><strong id="m-dsx-rej">0</strong></div>
+            <div class="metric"><span class="metric-label">Блок. опкодов</span><strong id="m-dsx-blk">0</strong></div>
+          </div>
+          <div class="btn-row wrap">
+            <button id="btn-dsx-weapon" type="button" class="btn btn-primary">Тест: Weapon R2</button>
+            <button id="btn-dsx-rgb" type="button" class="btn btn-secondary">Тест: Neon RGB</button>
+            <button id="btn-dsx-rumble" type="button" class="btn btn-secondary">Тест: Rumble v3.1</button>
+            <button id="btn-dsx-status" type="button" class="btn btn-secondary">Ping Status (Type 11)</button>
+            <button id="btn-dsx-reset" type="button" class="btn btn-secondary">Reset (Type 7)</button>
+            <button id="btn-dsx-firewall" type="button" class="btn btn-danger">Тест фаервола (0xFE)</button>
+          </div>
+          <pre id="dsx-reply-out" class="code-out">Нажмите любую кнопку теста или отправьте UDP JSON на 127.0.0.1:6969.</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Журнал DSX UDP пакетов</h2>
+          </div>
+          <div id="dsx-events" class="event-list">Нет событий.</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 8: BUYER'S GUIDE -->
+    <section id="tab-guide" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-guide" tabindex="0" hidden>
+      <article class="card mb-1">
+        <div class="card-header">
+          <h2>Гайд покупки DualSense и беспроводного подключения на ПК</h2>
+          <span class="badge badge-ok">Топ выбор: BDM-060 (CFI-ZCT2W)</span>
+        </div>
+        <div id="guide-summary" class="alert"></div>
+        <div class="form-grid mb-1">
+          <label>Проверка ревизии по модели / серийному номеру с коробки
+            <input id="guide-serial-input" type="text" placeholder="Введите CFI-ZCT2W, AK8CFIZCT2 или серийник напр. G523...">
+          </label>
+          <div class="metric">
+            <span class="metric-label">Результат проверки</span>
+            <strong id="guide-serial-result" role="status" aria-live="polite">Введите модель или серийник</strong>
+          </div>
+        </div>
+      </article>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-header">
+            <h2>Сравнение ревизий DualSense</h2>
+          </div>
+          <div id="guide-revisions" class="card-list"></div>
+        </article>
+        <article class="card">
+          <div class="card-header">
+            <h2>Двойное подключение (Провод + Беспровод) на Windows</h2>
+          </div>
+          <div id="guide-connections" class="card-list"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 9: SYSTEM DOCTOR -->
+    <section id="tab-doctor" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-doctor" tabindex="0" hidden>
+      <article class="card">
+        <div class="card-header">
+          <h2>System Environment Doctor (Read-Only)</h2>
+          <button id="btn-run-doctor" type="button" class="btn btn-primary">Обновить диагностику</button>
+        </div>
+        <p class="hint">Безопасная проверка только для чтения: Windows 10/11 WASAPI loopback (Build 20348+), изоляция порта 3240 (напр. RuDesktop), версия usbip2_ude, Bluetooth, HID и 4-канальный звук DualSense.</p>
+        <div id="doctor-list" class="card-list">Загрузка диагностики…</div>
+      </article>
+    </section>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+  <script src="/static/panels.js" defer></script>
+</body>
+</html>

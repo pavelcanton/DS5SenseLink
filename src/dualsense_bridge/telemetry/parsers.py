@@ -1,0 +1,284 @@
+"""Verified binary racing telemetry parsers: Forza, F1 24/25/26, AC/ACC/EVO, BeamNG (Layer 2c)."""
+
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass, replace
+
+from dualsense_bridge.telemetry.models import (
+    TelemetryFrame,
+    TelemetrySource,
+    clamp_unit,
+    finite_float,
+)
+
+FORZA_SLED_LEN = 232
+FORZA_FM7_LEN = 311
+FORZA_FH456_LEN = 324
+FORZA_FM2023_LEN = 331
+FORZA_VALID_LENGTHS = frozenset({FORZA_SLED_LEN, FORZA_FM7_LEN, FORZA_FH456_LEN, FORZA_FM2023_LEN})
+
+F1_HEADER_LEN = 29
+F1_PACKET_CAR_TELEMETRY = 6
+F1_PACKET_MOTION_EX = 13
+F1_CAR_STRIDE_LEGACY = 60
+F1_CAR_STRIDE_2026 = 59
+
+AC_PHYSICS_MIN_LEN = 256
+AC_PHYSICS_FULL_LEN = 800
+
+BEAMNG_OUTGAUGE_MIN_LEN = 92
+BEAMNG_LIGHT_SHIFT = 0x0001
+BEAMNG_LIGHT_HANDBRAKE = 0x0004
+BEAMNG_LIGHT_TC = 0x0010
+BEAMNG_LIGHT_ABS = 0x0400
+
+
+def _avg_abs_pair(a: float, b: float) -> float:
+    return (abs(finite_float(a)) + abs(finite_float(b))) * 0.5
+
+
+def _decode_forza_dash(data: bytes, pkt_len: int) -> tuple[float, float, float, bool, int]:
+    if pkt_len < FORZA_FM7_LEN:
+        return 0.0, 0.0, 0.0, False, 1
+    dash_base = 244 if pkt_len == FORZA_FH456_LEN else 232
+    speed_ms = finite_float(struct.unpack_from("<f", data, dash_base + 12)[0])
+    accel_b, brake_b, _clutch_b, hb_b, gear_b = struct.unpack_from("<5B", data, dash_base + 71)
+    return max(0.0, speed_ms * 3.6), accel_b / 255.0, brake_b / 255.0, hb_b > 20, int(gear_b)
+
+
+def parse_forza_packet(data: bytes) -> TelemetryFrame | None:
+    """Parse Forza Sled (232B), FM7 (311B), FH4/5/6 (324B), or FM2023 (331B) UDP packet."""
+    pkt_len = len(data)
+    if pkt_len not in FORZA_VALID_LENGTHS:
+        return None
+    fmt_tag = {
+        FORZA_SLED_LEN: "forza_sled_232",
+        FORZA_FM7_LEN: "forza_fm7_311",
+        FORZA_FH456_LEN: "forza_fh456_324",
+        FORZA_FM2023_LEN: "forza_fm2023_331",
+    }[pkt_len]
+    if struct.unpack_from("<i", data, 0)[0] == 0:
+        return TelemetryFrame(source="forza", is_race_on=False, format_tag=fmt_tag)
+
+    max_rpm, _idle_rpm, cur_rpm = struct.unpack_from("<3f", data, 8)
+    ax, ay, az = struct.unpack_from("<3f", data, 20)
+    slip_fl, slip_fr, slip_rl, slip_rr = struct.unpack_from("<4f", data, 84)
+    speed_kmh, throttle, brake, handbrake, gear = _decode_forza_dash(data, pkt_len)
+
+    slip_f = clamp_unit(_avg_abs_pair(slip_fl, slip_fr))
+    slip_r = clamp_unit(_avg_abs_pair(slip_rl, slip_rr))
+    impact_g = math.sqrt(
+        finite_float(ax) ** 2 + finite_float(ay) ** 2 + finite_float(az) ** 2
+    ) / 9.81
+    return TelemetryFrame(
+        source="forza",
+        is_race_on=True,
+        speed_kmh=round(speed_kmh, 1),
+        rpm=max(0.0, finite_float(cur_rpm)),
+        max_rpm=max(1000.0, finite_float(max_rpm, 8000.0)),
+        gear=gear,
+        throttle=clamp_unit(throttle),
+        brake=clamp_unit(brake),
+        abs_active=brake > 0.35 and slip_f > 0.72,
+        tc_active=throttle > 0.35 and slip_r > 0.72,
+        handbrake=handbrake,
+        wheel_slip_front=slip_f,
+        wheel_slip_rear=slip_r,
+        impact_g=round(finite_float(impact_g), 2),
+        format_tag=fmt_tag,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class F1PacketHeader:
+    """Decoded 29-byte EA SPORTS F1 24/25/26 UDP header."""
+
+    packet_format: int
+    packet_id: int
+    player_car_index: int
+
+
+def parse_f1_header(data: bytes) -> F1PacketHeader | None:
+    """Parse 29-byte F1 24/25/26 UDP header (22 cars pre-2026, 24 cars in 2026+)."""
+    if len(data) < F1_HEADER_LEN:
+        return None
+    pkt_fmt = struct.unpack_from("<H", data, 0)[0]
+    pkt_id = data[6]
+    player_idx = data[27]
+    max_player_idx = 23 if pkt_fmt >= 2026 else 21
+    if pkt_fmt < 2023 or player_idx > max_player_idx:
+        return None
+    return F1PacketHeader(packet_format=pkt_fmt, packet_id=pkt_id, player_car_index=player_idx)
+
+
+class F1TelemetryAssembler:
+    """Stateful F1 24/25/26 assembler merging Packet 6 (59B/60B) + Packet 13 (MotionEx slip)."""
+
+    def __init__(self) -> None:
+        self._slip_front: float = 0.0
+        self._slip_rear: float = 0.0
+        self._last_frame: TelemetryFrame | None = None
+
+    def ingest(self, data: bytes) -> TelemetryFrame | None:
+        """Process an F1 UDP datagram (Packet 6 CarTelemetry or Packet 13 MotionEx)."""
+        hdr = parse_f1_header(data)
+        if hdr is None:
+            return None
+        if hdr.packet_id == F1_PACKET_MOTION_EX:
+            return self._ingest_motion_ex(data)
+        if hdr.packet_id == F1_PACKET_CAR_TELEMETRY:
+            return self._ingest_car_telemetry(data, hdr)
+        return None
+
+    def _ingest_motion_ex(self, data: bytes) -> TelemetryFrame | None:
+        # Packet 13 MotionEx: wheelSlipRatio[4] at header+64 (93), wheelSlipAngle[4] at +80 (109)
+        if len(data) < F1_HEADER_LEN + 96:
+            return None
+        sr_rl, sr_rr, sr_fl, sr_fr = struct.unpack_from("<4f", data, F1_HEADER_LEN + 64)
+        sa_rl, sa_rr, sa_fl, sa_fr = struct.unpack_from("<4f", data, F1_HEADER_LEN + 80)
+        self._slip_rear = clamp_unit(max(_avg_abs_pair(sr_rl, sr_rr), _avg_abs_pair(sa_rl, sa_rr)))
+        self._slip_front = clamp_unit(max(_avg_abs_pair(sr_fl, sr_fr), _avg_abs_pair(sa_fl, sa_fr)))
+        if self._last_frame is None:
+            return None
+        self._last_frame = replace(
+            self._last_frame,
+            wheel_slip_front=self._slip_front,
+            wheel_slip_rear=self._slip_rear,
+            abs_active=self._last_frame.brake > 0.3 and self._slip_front > 0.6,
+            tc_active=self._last_frame.throttle > 0.3 and self._slip_rear > 0.6,
+        )
+        return self._last_frame
+
+    def _ingest_car_telemetry(self, data: bytes, hdr: F1PacketHeader) -> TelemetryFrame | None:
+        is_2026 = hdr.packet_format >= 2026
+        stride = F1_CAR_STRIDE_2026 if is_2026 else F1_CAR_STRIDE_LEGACY
+        min_car_fields = 20
+        offset = F1_HEADER_LEN + hdr.player_car_index * stride
+        if len(data) < offset + min_car_fields:
+            return None
+        speed = float(struct.unpack_from("<H", data, offset)[0])
+        throttle, _steer, brake = struct.unpack_from("<3f", data, offset + 2)
+        gear = int(struct.unpack_from("<b", data, offset + 15)[0])
+        rpm = float(struct.unpack_from("<H", data, offset + 16)[0])
+        # m_drs remains at +18 and m_revLightsPercent remains at +19 in F1 2026
+        # (the 59B stride shrank m_engineTemperature at +38 from uint16 to uint8).
+        rev_pct = int(data[offset + 19])
+        frame = TelemetryFrame(
+            source="f1",
+            is_race_on=True,
+            speed_kmh=speed,
+            rpm=rpm,
+            max_rpm=13_500.0,
+            gear=gear,
+            throttle=clamp_unit(throttle),
+            brake=clamp_unit(brake),
+            abs_active=brake > 0.3 and self._slip_front > 0.6,
+            tc_active=throttle > 0.3 and self._slip_rear > 0.6,
+            shift_light=rev_pct >= 88,
+            wheel_slip_front=self._slip_front,
+            wheel_slip_rear=self._slip_rear,
+            format_tag=f"f1_{hdr.packet_format}_stride{stride}",
+        )
+        self._last_frame = frame
+        return frame
+
+
+def _parse_ac_extended_fields(
+    data: bytes, slip_f: float, slip_r: float, brake: float
+) -> tuple[float, float, float, float, float, float]:
+    brake_pressure = clamp_unit(brake)
+    kerb_vib = 0.0
+    abs_vib = 0.0
+    impact_g = 0.0
+    if len(data) >= 656:
+        sr_fl, sr_fr, sr_rl, sr_rr = struct.unpack_from("<4f", data, 640)
+        slip_f = max(slip_f, clamp_unit(_avg_abs_pair(sr_fl, sr_fr)))
+        slip_r = max(slip_r, clamp_unit(_avg_abs_pair(sr_rl, sr_rr)))
+    if len(data) >= 732:
+        bp = struct.unpack_from("<4f", data, 716)
+        brake_pressure = clamp_unit(max(finite_float(x) for x in bp))
+    if len(data) >= AC_PHYSICS_FULL_LEN:
+        kerb_vib, slip_vib, g_vib, abs_vib = (
+            clamp_unit(v) for v in struct.unpack_from("<4f", data, 784)
+        )
+        slip_r = max(slip_r, slip_vib)
+        impact_g = g_vib * 3.0
+    return slip_f, slip_r, brake_pressure, kerb_vib, abs_vib, impact_g
+
+
+def parse_ac_physics(
+    data: bytes, *, source: TelemetrySource = "ac_acc"
+) -> TelemetryFrame | None:
+    """Parse Assetto Corsa / ACC (Local\\acpmf_physics 800B) or AC EVO physics shared memory."""
+    if len(data) < AC_PHYSICS_MIN_LEN:
+        return None
+    pkt_id = struct.unpack_from("<i", data, 0)[0]
+    gas, brake = struct.unpack_from("<2f", data, 4)
+    gear_raw, rpms = struct.unpack_from("<2i", data, 16)
+    speed_kmh = finite_float(struct.unpack_from("<f", data, 28)[0])
+    ws_fl, ws_fr, ws_rl, ws_rr = struct.unpack_from("<4f", data, 56)
+    tc_val = finite_float(struct.unpack_from("<f", data, 204)[0])
+    abs_val = finite_float(struct.unpack_from("<f", data, 252)[0])
+
+    slip_f, slip_r, brake_pressure, kerb_vib, abs_vib, impact_g = _parse_ac_extended_fields(
+        data,
+        clamp_unit(_avg_abs_pair(ws_fl, ws_fr)),
+        clamp_unit(_avg_abs_pair(ws_rl, ws_rr)),
+        brake,
+    )
+    return TelemetryFrame(
+        source=source,
+        is_race_on=pkt_id > 0,
+        speed_kmh=round(max(0.0, speed_kmh), 1),
+        rpm=float(max(0, rpms)),
+        max_rpm=8500.0,
+        gear=int(gear_raw) - 1,  # AC gear: 0=R, 1=N, 2=1st -> -1, 0, 1
+        throttle=clamp_unit(gas),
+        brake=clamp_unit(brake),
+        brake_pressure=brake_pressure,
+        abs_active=abs_val > 0.0 or abs_vib > 0.1,
+        tc_active=tc_val > 0.0,
+        wheel_slip_front=slip_f,
+        wheel_slip_rear=slip_r,
+        kerb_vibration=kerb_vib,
+        abs_vibration=abs_vib,
+        impact_g=round(impact_g, 2),
+        format_tag="ac_evo_shm" if source == "ac_evo" else "ac_acc_800b",
+    )
+
+
+def parse_ac_evo_physics(data: bytes) -> TelemetryFrame | None:
+    """Parse Assetto Corsa EVO shared memory (Local\\acevo_pmf_physics)."""
+    return parse_ac_physics(data, source="ac_evo")
+
+
+def parse_beamng_outgauge(data: bytes) -> TelemetryFrame | None:
+    """Parse BeamNG.drive OutGauge UDP packet (92/96B, show_lights at offset 44)."""
+    if len(data) < BEAMNG_OUTGAUGE_MIN_LEN:
+        return None
+    fields = struct.unpack_from("<I4sH2B7f2I3f16s16s", data, 0)
+    gear = int(fields[3]) - 1  # OutGauge: 0=R, 1=N, 2=1st -> -1, 0, 1
+    speed_ms = finite_float(fields[5])
+    rpm = finite_float(fields[6])
+    show_lights = int(fields[13])  # Exact offset 44
+    throttle = clamp_unit(fields[14])
+    brake = clamp_unit(fields[15])
+    return TelemetryFrame(
+        source="beamng",
+        is_race_on=True,
+        speed_kmh=round(max(0.0, speed_ms * 3.6), 1),
+        rpm=max(0.0, rpm),
+        max_rpm=7500.0,
+        gear=gear,
+        throttle=throttle,
+        brake=brake,
+        abs_active=bool(show_lights & BEAMNG_LIGHT_ABS),
+        tc_active=bool(show_lights & BEAMNG_LIGHT_TC),
+        handbrake=bool(show_lights & BEAMNG_LIGHT_HANDBRAKE),
+        shift_light=bool(show_lights & BEAMNG_LIGHT_SHIFT),
+        wheel_slip_front=0.8 if (show_lights & BEAMNG_LIGHT_ABS) else 0.0,
+        wheel_slip_rear=0.8 if (show_lights & BEAMNG_LIGHT_TC) else 0.0,
+        format_tag=f"beamng_outgauge_{len(data)}b",
+    )
