@@ -1,20 +1,26 @@
-# DualSense Bridge (MIT)
+# DualSense Bridge
 
-> **English summary:** Open-source MIT modular **Sony DualSense / DualSense Edge** PC software adapter and local 9-tab Web UI workbench for Windows 10 / 11 (USB-C, `DS5Dongle`, and Bluetooth). Features a **57-game catalog** with Dual-Connection `native_usb_yield`, read-only Steam/Epic/Rockstar game scanner, compliant **Mod Hub** (SHA-256 + Zip-Slip protection + 1-click rollback + no auto-exec), pure-`ctypes` **Live Audio-to-Haptics** (USB 4-ch WASAPI `0x0033` & Bluetooth `0x32` TLV) + Click-Proof Mic DSP, **Racing Telemetry** (Forza, EA SPORTS F1 24/25/26, Assetto Corsa / ACC / AC EVO, BeamNG.drive), **Trigger Lab** with an Opcode Firewall (`0xFC–0xFE` blocked), **DSX Legacy UDP 6969** server, Buyer's Guide, and read-only **System Doctor** (zero driver installs, TCP port `3240` isolation).
+**🇷🇺 Русский** | [🇬🇧 English](README.en.md)
+
+[![CI](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
+[![Status: v0.2.0-beta](https://img.shields.io/badge/Status-v0.2.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.2.0-beta)
 
 > [!NOTE]
-> **`v0.2.0-beta` Status:** Software, DualSense USB/BT HID protocol & CRC-32 encoding, WASAPI loopback detection/streaming, Racing Telemetry parsers, Mod Hub security & rollback, local web security (loopback-only, CSP/CSRF/CSWSH), and the live 9-tab Web UI are verified (**106 tests passing, 92% coverage**). Physical hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is pending first hardware test — hardware test reports and PRs are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Статус `v0.2.0-beta`:** Программная часть, USB/BT HID-протокол DualSense и CRC-32, WASAPI loopback-захват и потоковый рендер, парсеры Racing Telemetry, безопасность и откат Mod Hub, локальная защита Web UI (только loopback, CSP/CSRF/CSWSH) и живой 9-вкладочный интерфейс проверены (**106 тестов пройдено, покрытие 92%**). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты с реальных контроллеров и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
-Открытый модульный софт-переходник и локальная панель управления для **Sony DualSense / DualSense Edge** на **Windows 10 / 11** (провод **USB-C / DS5Dongle** и беспроводной **Bluetooth**):
-- база из **57 игр** с авто-уступкой `native_usb_yield` (TLOU 1/2, GTA V Enhanced, предзагрузка **GTA VI** и свежие релизы) и **read-only сканером установленных игр** (Steam / Epic / Rockstar);
-- **Mod Hub** с галочками пакетного скачивания, верификацией SHA-256, защитой от Zip-Slip/symlink, бэкапом и откатом в 1 клик + комплаентный поток для **NexusMods**;
+Открытый модульный софт-переходник (MIT) и локальная 9-вкладочная панель управления для **Sony DualSense / DualSense Edge** на **Windows 10 / 11** (провод **USB-C / `DS5Dongle`** и беспроводной **Bluetooth**):
+
+- каталог из **57 игр** с двойной политикой авто-уступки `native_usb_yield` (TLOU 1/2, RDR2, GTA V Enhanced, предзагруженный профиль **GTA VI** и свежие релизы) и **read-only сканером установленных игр** (Steam / Epic / Rockstar);
+- комплаентный **Mod Hub** (**25 записей**: 21 GitHub Releases + 4 NexusMods) с пакетным выбором галочками, проверкой SHA-256, защитой от Zip-Slip/симлинков, автобэкапом и откатом в 1 клик + безопасным потоком для **NexusMods** без автозапуска;
 - живой движок **Live Audio-to-Haptics** на чистом `ctypes` **WASAPI 4-ch (`0x0033`)** + потокобезопасный **Bluetooth `0x32` TLV** и **Click-Proof Mic DSP**;
 - нативная **Racing Telemetry** (Forza, EA SPORTS F1 24/25/26, Assetto Corsa / ACC / AC EVO, BeamNG.drive);
-- **Trigger Lab**, сервер модов **DSX Legacy UDP 6969 (v2 + v3.1+)**, **9-вкладочный Web UI**, **Гайд покупки DualSense** и **System Doctor**.
+- **Trigger Lab** с фаерволом опкодов (`0xFC–0xFE` заблокированы), сервер модов **DSX Legacy UDP 6969 (v2 + v3.1+)**, **9-вкладочный Web UI**, **Гайд покупки DualSense** и read-only **System Doctor**.
 
-Запускается **немедленно** на Python 3.11+ (проверено на **Python 3.13** через `py`) без сторонних C/аудио-библиотек, без установки драйверов, без модификации системных служб и без конфликта с существующими локальными USB/IP-службами (такими как `RuDesktop` `usbipd.exe` на TCP-порту `3240`).
+Запускается **сразу** на Python 3.11+ (проверено на **Python 3.13** через `py`) без сторонних C/аудио-библиотек, без установки драйверов, без изменения системных служб и без конфликта с существующими локальными USB/IP-службами (например, `RuDesktop` `usbipd.exe` на TCP-порту `3240`).
 
 ---
 
@@ -45,25 +51,25 @@ py run.py serve --mock
 
 - **Каталог из 57 игр, Dual-Connection Auto-Yield и Read-Only Сканер (`core/`, `data/games_catalog.json`)**:
   - **57 проверенных игр** (`33` с `native_usb_yield`, `9` гоночных симуляторов, `3` под DSX UDP 6969, `12` автопрофилей), включая **The Last of Us Part I & II Remastered**, **Red Dead Redemption 2**, **GTA V Enhanced / Legacy**, предзагруженный профиль **Grand Theft Auto VI (Preload)**, Cyberpunk 2077, Kingdom Come: Deliverance II, DOOM: The Dark Ages и новинки.
-  - **Двойная политика подключения**: по **USB-C / DS5Dongle** мост автоматически переходит в `native_usb_yield` (уступает HID и 4-кан. WASAPI нативному Sony PC SDK игры); по обычному **Bluetooth** автоматически применяет игровой профиль и живой BT `0x32` Audio-to-Haptics. Отдельно поддерживается режим `Direct-HID Yield` для прямых HID-модов (например, `OldKrab/rdr2-dualsense`).
+  - **Двойная политика подключения**: по **USB-C / `DS5Dongle`** мост автоматически переходит в `native_usb_yield` (уступает HID и 4-канальный WASAPI нативному Sony PC SDK игры); по обычному **Bluetooth** автоматически применяет игровой профиль и живой BT `0x32` Audio-to-Haptics. Отдельно поддерживается режим `Direct-HID Yield` для прямых HID-модов (например, `OldKrab/rdr2-dualsense`).
   - **Read-Only Сканер установленных игр (`core/game_scanner.py`)**: только чтение Steam `libraryfolders.vdf` / `appmanifest_*.acf`, манифестов Epic `.item` и реестра Rockstar — без каких-либо изменений в папках игр.
 - **Комплаентный Mod Hub (`mods/`, `data/mods_catalog.json`)**:
   - **25 записей** (`21` Tier 1 GitHub Releases, включая прошивку `awalol/DS5Dongle v0.8.0 .uf2`, моды RDR2/GTA V/Control/Dead Space/DOOM/SH2 и загрузчики ScriptHook/LemonUI/ASI Loader + `4` Tier 2 NexusMods) с выбором **галочками** для пакетной загрузки.
   - Строгий **HTTPS-allowlist** (`github.com`, `api.github.com`, `objects/release-assets.githubusercontent.com`, `api.nexusmods.com`, `*.nexus-cdn.com`), проверка контрольных сумм **SHA-256 / `SHA256SUMS` / `.sha256`**, блокировка **Zip-Slip**, POSIX-симлинков, case-коллизий NTFS, зарезервированных имён Windows и zip-бомб.
   - Автоматический **бэкап перезаписываемых файлов и откат (Rollback) в 1 клик**; установщики `.exe`, архивы `.rar` и прошивки `.uf2` только сохраняются в `downloads/mods/` и **никогда не запускаются автоматически**.
   - **Комплаентный NexusMods-поток**: официальные ссылки в 1 клик + локальный импорт `.zip` в панель, либо опциональный эфемерный **Premium API Key** только на текущую сессию (никогда не записывается на диск и не попадает в манифесты/логи).
-- **Live Audio-to-Haptics & Click-Proof Mic DSP (`audio/`)**:
+- **Live Audio-to-Haptics и Click-Proof Mic DSP (`audio/`)**:
   - **Чистый `ctypes` WASAPI (`audio/wasapi_ctypes.py`, `audio/wasapi_com.py`, `audio/live_stream.py`)**: системный loopback-захват (`0x88060000`, 10 мс silence guard, MMCSS `"Pro Audio"`) без сторонних аудиопакетов → нативный **4-канальный USB-рендер `0x0033`** (строгий отбор `VID_054C` по `PKEY_Device_InstanceId`, без `AUTOCONVERTPCM`) либо **потокобезопасный Bluetooth `0x32` TLV** (`3 кГц int8`, такт `10.67 мс`, авто-пауза при `native_usb_yield`).
-  - 4-канальный кроссовер, синтез **Rumble-to-VCM 60/160 Гц**, 16:15 ресемплер (`512 → 480`) и **Click-Proof Mic DSP** (`DualPulse`: 100 Гц 2-й порядок Баттерворт HPF + 5 мс hop RMS gate, 20 мс open, 30 мс look-ahead, -30 дБ пол + `+12 дБ` tanh soft-clip).
+  - 4-канальный кроссовер, синтез **Rumble-to-VCM 60/160 Гц**, ресемплер 16:15 (`512 → 480`) и **Click-Proof Mic DSP** (`DualPulse`: 100 Гц 2-й порядок Баттерворт HPF + 5 мс hop RMS gate, 20 мс open, 30 мс look-ahead, -30 дБ пол + `+12 дБ` tanh soft-clip).
   - Автоматическое распознавание сборки ОС: на **Windows 10 (< Build 20348, включая 22H2 / 19045)** включается явный fallback на system-wide WASAPI loopback, а на **Windows 11 / Build 20348+** поддерживается per-process loopback.
 - **Racing Telemetry (`telemetry/`)**:
   - Встроенные приёмники и бинарные парсеры: **Forza** UDP `:5300` (`232/311/324/331 B` — FH5, FH6 Preload, FM2023), **EA SPORTS F1 24/25/26** UDP `:20777` (`60 B`/`59 B` + `MotionEx`), **Assetto Corsa / ACC** (`Local\acpmf_physics`, `800 B`), **Assetto Corsa EVO** (`Local\acevo_pmf_physics`) и **BeamNG.drive** OutGauge `:4444`.
-  - Динамическая трансляция ABS/TC/пробуксовки/оборотов/ручника на адаптивные триггеры L2/R2 и Lightbar с автоматическим сбросом при `IsRaceOn=0`.
-- **Byte-Exact HID Protocol & Trigger Opcode Firewall (`protocol/`)**:
+  - Динамическая трансляция ABS, трекшн-контроля, пробуксовки, оборотов и ручника на адаптивные триггеры L2/R2 и Lightbar с автоматическим сбросом при `IsRaceOn=0`.
+- **Побитовый HID-протокол и Trigger Opcode Firewall (`protocol/`)**:
   - USB `0x01`/`0x02` (`64 B`/`48 B`), BT `0x31`/`0x32`/`0x36`/`0x39` (`78 B..547 B`) с TLV (`0x10..0x16`), IEEE CRC-32 (`0xA1`/`0xA2`/`0xA3`/`0x53`), автозащита от сброса аудио-хаптики (`valid_flag0 = 0x01|0x02` + `valid_flag2 = 0x04`).
-  - Все официальные (`0x05/0x21/0x25/0x26`) и расширенные (`0x22/0x23/0x27`) опкоды `Nielk1` + строгий **Trigger Opcode Firewall**, блокирующий опасные `0xFC–0xFE` и legacy-опкоды.
-- **DSX v2 + v3.1+ Legacy UDP 6969 (`mods/dsx_udp.py`) & Priority Arbitration (`core/`)**:
-  - Полная обработка Types `0..11` (триггеры, RGB, LEDs, Rumble, Haptics, Base64 Audio, Status Reply) с фаерволом опкодов и арбитражем `MOD_UDP > MANUAL_LAB > TELEMETRY > GAME_PROFILE > DEFAULT` + запись/экспорт/воспроизведение кривых Trigger Lab.
+  - Все официальные (`0x05/0x21/0x25/0x26`) и расширенные (`0x22/0x23/0x27`) опкоды `Nielk1` + строгий **Trigger Opcode Firewall**, блокирующий опасные `0xFC–0xFE` и устаревшие legacy-опкоды.
+- **DSX v2 + v3.1+ Legacy UDP 6969 (`mods/dsx_udp.py`) и арбитраж приоритетов (`core/`)**:
+  - Полная обработка пакетов Types `0..11` (триггеры, RGB, LEDs, Rumble, Haptics, Base64 Audio, Status Reply) с фаерволом опкодов и арбитражем `MOD_UDP > MANUAL_LAB > TELEMETRY > GAME_PROFILE > DEFAULT` + запись, экспорт и воспроизведение кривых Trigger Lab.
 - **9-вкладочный Local Web UI (`web/`)**:
   - Вкладки: **Контроллер и Связь** (интерактивный SVG DualSense + Dual-Connection Auto-Yield), **Trigger Lab & Запись** (10-зонная кривая + рекордер), **Аудио-хаптика Live** (WASAPI / BT `0x32` + Mic DSP), **Racing Telemetry** (живые счётчики + симулятор), **Игры и Профили** (сканер + 57 игр), **Mod Hub** (галочки + локальный `.zip` + откат), **DSX UDP 6969**, **Гайд покупки** (с проверкой ревизии по модели/FCC ID/серийнику) и **System Doctor**.
   - Строгий биндинг на loopback (`127.0.0.1`), `CSP default-src 'self'`, `X-Frame-Options: DENY`, защита от CSRF/CSWSH и DNS rebinding.
@@ -72,11 +78,11 @@ py run.py serve --mock
 
 ## Документация
 
-- [docs/BUYERS_GUIDE.md](docs/BUYERS_GUIDE.md) — **Гайд по покупке DualSense** (`BDM-060` / `CFI-ZCT2W` `AK8CFIZCT2`, точная таблица FCC ID `BDM-010..060` и Edge, план двойного подключения USB-C + `DS5Dongle` / Bluetooth для Windows PC, предупреждение про Intel CNVi на старых чипсетах вроде Intel X99).
+- [docs/BUYERS_GUIDE.md](docs/BUYERS_GUIDE.md) — **Гайд по покупке DualSense** (`BDM-060` / `CFI-ZCT2W` `AK8CFIZCT2`, точная таблица FCC ID `BDM-010..060` и Edge, план двойного подключения USB-C + `DS5Dongle` / Bluetooth для Windows PC, предупреждение о несовместимости Intel CNVi на старых чипсетах).
 - [docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md) — верифицированный обзор open-source проектов, аппаратных донглов (`DS5Dongle` ~$7), честное сравнение с DSX в Steam и сценарии для Windows 10 / 11.
 - [docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md) — байтовая спецификация USB/BT отчётов, CRC-32 сидов, опкодов триггеров, аудио-хаптики и драйверной безопасности (включая изоляцию порта `3240`).
-- [docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md) — слоистая архитектура (`deslop-please`) и дорожная карта Фазы 2 на `.NET 10` / `HIDMaestro.Core` / `usbip-win2` (порт `3241+`).
-- [CONTRIBUTING.md](CONTRIBUTING.md) — правила разработки, лицензионная гигиена MIT, требования безопасности Mod Hub и Trigger Opcode Firewall.
+- [docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md) — слоистая архитектура и дорожная карта Фазы 2 на `.NET 10` / `HIDMaestro.Core` / `usbip-win2` (порт `3241+`).
+- [CONTRIBUTING.md](CONTRIBUTING.md) — правила разработки (на английском), лицензионная гигиена MIT, требования безопасности Mod Hub и Trigger Opcode Firewall.
 
 ---
 
@@ -90,6 +96,8 @@ py -m mypy --strict src run.py
 node --check src/dualsense_bridge/web/static/app.js
 node --check src/dualsense_bridge/web/static/panels.js
 ```
+
+---
 
 ## Лицензия
 
