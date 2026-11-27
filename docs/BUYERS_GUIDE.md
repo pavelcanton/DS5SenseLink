@@ -2,6 +2,8 @@
 
 Универсальное руководство для ПК под управлением **Windows 10 / 11** (с учётом изоляции локальных USB/IP-служб вроде `RuDesktop` на TCP `3240` и особенностей старых десктопных чипсетов без поддержки Intel CNVi) — с фокусом на **The Last of Us Part I & II**, **Red Dead Redemption 2**, **GTA V Enhanced / Legacy**, будущий **GTA VI** и свежие релизы.
 
+![Гайд покупки DualSense во встроенном Web UI (Mock-симулятор)](screenshots/buyers_guide.png)
+
 ---
 
 ## 1. Какую ревизию DualSense брать

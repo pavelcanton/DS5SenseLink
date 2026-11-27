@@ -10,6 +10,12 @@
 > [!NOTE]
 > **`v0.2.0-beta` Status:** The software stack is thoroughly verified (**284 tests passing, 99.7% statement / 99.0% branch coverage, 0 Semgrep findings, permanent property-fuzz suite**): DualSense USB/BT HID protocol & CRC-32 encoding, WASAPI loopback detection/streaming, Racing Telemetry parsers, Mod Hub security & 1-click rollback, local web security (loopback-only, CSP/CSRF/CSWSH), and the live 9-tab Web UI. Live hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and pull requests are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+<p align="center">
+  <img src="docs/screenshots/overview.png" alt="DualSense Bridge — Local Web UI (Controller & Connection tab, Mock Simulator)" width="100%" />
+  <br />
+  <sub><em>DualSense Bridge local Web UI ("Controller &amp; Connection" tab). All screenshots in this README are captured from the built-in <code>Mock</code> simulator (<code>py run.py serve --mock</code>).</em></sub>
+</p>
+
 ---
 
 An open-source (MIT) modular software adapter and local 9-tab Web UI workbench for **Sony DualSense / DualSense Edge** controllers on **Windows 10 / 11** (wired **USB-C / `DS5Dongle`** and wireless **Bluetooth**):
@@ -44,6 +50,37 @@ py run.py serve --mock
 ```
 
 *(Also works via `$env:PYTHONPATH = "src"; py -m dualsense_bridge ...` or the `dualsense-bridge ...` CLI command after `py -m pip install -e .`. When a physical DualSense is connected over USB-C, `DS5Dongle`, or Bluetooth, omit `--mock` and the adapter will automatically open the native Win32 HID interface.)*
+
+---
+
+## UI Screenshots
+
+> All screenshots (`1440×900`) are captured locally from the built-in **`Mock` simulator** (`py run.py serve --mock`). Click any image to view full resolution.
+
+| Trigger Lab & 10-Zone Curve (`0xFC–0xFE` Blocked) | Live Audio-to-Haptics (WASAPI / BT `0x32` + Mic DSP) |
+| :---: | :---: |
+| [![Trigger Lab](docs/screenshots/trigger_lab.png)](docs/screenshots/trigger_lab.png) | [![Live Audio-to-Haptics](docs/screenshots/audio_haptics.png)](docs/screenshots/audio_haptics.png) |
+
+| Racing Telemetry (Forza / F1 / AC / AC EVO / BeamNG) | Mod Hub (25 Entries, SHA-256, Local `.zip`, Rollback) |
+| :---: | :---: |
+| [![Racing Telemetry](docs/screenshots/telemetry.png)](docs/screenshots/telemetry.png) | [![Mod Hub](docs/screenshots/mod_hub.png)](docs/screenshots/mod_hub.png) |
+
+<details>
+<summary><strong>More UI tabs: Games &amp; Profiles, DSX UDP 6969, Buyer's Guide</strong></summary>
+
+<br />
+
+| Games & Profiles (57-Game Catalog + Read-Only Scanner) | DSX Legacy UDP 6969 (v2 + v3.1+ & Opcode Firewall) |
+| :---: | :---: |
+| [![Games & Profiles](docs/screenshots/games.png)](docs/screenshots/games.png) | [![DSX UDP 6969](docs/screenshots/dsx_udp.png)](docs/screenshots/dsx_udp.png) |
+
+**DualSense Buyer's Guide & Interactive Revision Checker (`BDM-060` / `AK8CFIZCT2`):**
+
+[![DualSense Buyer's Guide](docs/screenshots/buyers_guide.png)](docs/screenshots/buyers_guide.png)
+
+<sub><em>Note: the <strong>System Doctor</strong> tab (read-only local host diagnostics, also available via <code>py run.py doctor</code>) is intentionally omitted from the public gallery to avoid exposing host-specific system configuration.</em></sub>
+
+</details>
 
 ---
 

@@ -10,6 +10,12 @@
 > [!NOTE]
 > **Статус `v0.2.0-beta`:** Программная часть, USB/BT HID-протокол DualSense и CRC-32, WASAPI loopback-захват и потоковый рендер, парсеры Racing Telemetry, безопасность и откат Mod Hub, локальная защита Web UI (только loopback, CSP/CSRF/CSWSH) и живой 9-вкладочный интерфейс проверены (**284 теста пройдено, покрытие 99.7% строк / 99.0% веток, 0 находок Semgrep, постоянный property-fuzz набор**). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты с реальных контроллеров и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
+<p align="center">
+  <img src="docs/screenshots/overview.png" alt="DualSense Bridge — локальная Web-панель (вкладка Контроллер и Связь, Mock-симулятор)" width="100%" />
+  <br />
+  <sub><em>Локальная Web-панель DualSense Bridge (вкладка «Контроллер и Связь»). Все скриншоты в README сняты во встроенном <code>Mock</code>-симуляторе (<code>py run.py serve --mock</code>).</em></sub>
+</p>
+
 ---
 
 Открытый модульный софт-переходник (MIT) и локальная 9-вкладочная панель управления для **Sony DualSense / DualSense Edge** на **Windows 10 / 11** (провод **USB-C / `DS5Dongle`** и беспроводной **Bluetooth**):
@@ -44,6 +50,37 @@ py run.py serve --mock
 ```
 
 *(Также работает через `$env:PYTHONPATH = "src"; py -m dualsense_bridge ...` или командой `dualsense-bridge ...` после `py -m pip install -e .`. Когда физический DualSense подключён по USB-C, `DS5Dongle` или Bluetooth, уберите `--mock` — адаптер автоматически откроет нативный Win32 HID интерфейс.)*
+
+---
+
+## Скриншоты интерфейса
+
+> Все скриншоты (`1440×900`) сняты локально во встроенном **`Mock`-симуляторе** (`py run.py serve --mock`). Нажмите на любое изображение, чтобы открыть в полном размере.
+
+| Trigger Lab & 10-зонная кривая (`0xFC–0xFE` заблокированы) | Живой поток Audio-to-Haptics (WASAPI / BT `0x32` + Mic DSP) |
+| :---: | :---: |
+| [![Trigger Lab](docs/screenshots/trigger_lab.png)](docs/screenshots/trigger_lab.png) | [![Live Audio-to-Haptics](docs/screenshots/audio_haptics.png)](docs/screenshots/audio_haptics.png) |
+
+| Racing Telemetry (Forza / F1 / AC / AC EVO / BeamNG) | Mod Hub (25 записей, SHA-256, локальный `.zip`, откат) |
+| :---: | :---: |
+| [![Racing Telemetry](docs/screenshots/telemetry.png)](docs/screenshots/telemetry.png) | [![Mod Hub](docs/screenshots/mod_hub.png)](docs/screenshots/mod_hub.png) |
+
+<details>
+<summary><strong>Ещё вкладки интерфейса: Игры и Профили, DSX UDP 6969, Гайд покупки</strong></summary>
+
+<br />
+
+| Игры и Профили (57 игр + Read-Only сканер) | DSX Legacy UDP 6969 (v2 + v3.1+ и фаервол опкодов) |
+| :---: | :---: |
+| [![Игры и Профили](docs/screenshots/games.png)](docs/screenshots/games.png) | [![DSX UDP 6969](docs/screenshots/dsx_udp.png)](docs/screenshots/dsx_udp.png) |
+
+**Гайд покупки DualSense и интерактивная проверка ревизии (`BDM-060` / `AK8CFIZCT2`):**
+
+[![Гайд покупки DualSense](docs/screenshots/buyers_guide.png)](docs/screenshots/buyers_guide.png)
+
+<sub><em>Примечание: вкладка <strong>System Doctor</strong> (read-only диагностика локального ПК, также доступна через <code>py run.py doctor</code>) намеренно опущена из галереи, чтобы не публиковать локальную конфигурацию хоста.</em></sub>
+
+</details>
 
 ---
 
