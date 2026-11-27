@@ -722,8 +722,16 @@ def test_http_utils_content_type_read_and_parse_torture() -> None:
         )
         req_empty.read = AsyncMock(return_value=b"   ")  # type: ignore[method-assign]
         assert await parse_json_object(req_empty, allow_empty=True) == {}
-        with pytest.raises(json.JSONDecodeError):
+        with pytest.raises(ValueError, match="Invalid JSON payload"):
             await parse_json_object(req_empty, allow_empty=False)
+
+        # Deeply nested JSON triggering RecursionError -> ValueError("Invalid JSON payload")
+        req_deep = make_mocked_request(
+            "POST", "/api/x", headers={"Content-Type": "application/json"}
+        )
+        req_deep.read = AsyncMock(return_value=b"[" * 3500 + b"]" * 3500)  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="Invalid JSON payload"):
+            await parse_json_object(req_deep)
 
         # Non-object JSON payloads (list, int, string, null)
         for raw in (b"[1,2,3]", b"42", b'"hello"', b"null"):
@@ -1348,3 +1356,211 @@ def test_cli_full_branch_coverage_and_entrypoints(
             cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=False, timeout=15
         )
         assert res.returncode == 0 and "dualsense-bridge" in res.stdout
+
+
+@pytest.mark.unit
+def test_win_path_scrubbing_hardening_and_redos_budget() -> None:
+    cases = (
+        (r"C:\aD:\Users\Player\secret.txt", ("Users", "Player", "secret.txt", "C:\\", "D:\\")),
+        (r"path_C:\Users\Player\a.txt", ("Users", "Player", "a.txt", "C:\\")),
+        (r"prefixC:\Users\Player\a.txt", ("Users", "Player", "a.txt", "C:\\")),
+        (r"1C:\Users\Player\a.txt", ("Users", "Player", "a.txt", "C:\\")),
+        (r"path_C:/Users/Player/a.txt", ("Users", "Player", "a.txt", "C:/")),
+        (r"Open C:Users\Player\a.txt failed", ("Users", "Player", "a.txt", "C:")),
+        (r"C:\aD:Users\Player\secret.txt", ("Users", "Player", "secret.txt", "C:", "D:")),
+        (r"Bad C://Users/Player/a.txt", ("Users", "Player", "a.txt")),
+    )
+    for raw, forbidden in cases:
+        msg = sanitize_error_message(ValueError(raw))
+        assert "<path>" in msg, f"missing placeholder for {raw!r}: {msg!r}"
+        for token in forbidden:
+            assert token not in msg, f"leaked {token!r} from {raw!r}: {msg!r}"
+
+    for url in (
+        "Blocked URL https://github.com/awalol/DS5Dongle",
+        "Allowed http://127.0.0.1:8765/api/state",
+    ):
+        assert sanitize_error_message(ValueError(url)) == url
+
+    assert sanitize_error_message(RecursionError("depth")) == "Invalid JSON payload"
+
+    redos_inputs = (
+        "C:\\" + " " * 4096,
+        "a:b" * 1400,
+        "\\\\" * 2048,
+        "C:\\a:" + "b" * 4096,
+        "C:\\a " * 800,
+    )
+    for payload in redos_inputs:
+        t0 = time.perf_counter()
+        _ = sanitize_error_message(ValueError(payload))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 5.0, f"ReDoS regression ({elapsed_ms:.2f}ms)"
+
+
+@pytest.mark.unit
+def test_leading_zero_ports_and_trailing_origin_delimiters_rejected() -> None:
+    for bad_host in (
+        "localhost:00080",
+        "127.0.0.1:008765",
+        "127.0.0.1:080",
+        "[::1]:008765",
+    ):
+        assert _is_local_host(bad_host) is False, f"expected reject: {bad_host!r}"
+
+    req = make_mocked_request("POST", "/api/output", headers={"Host": "127.0.0.1:8765"})
+    for bad_origin in (
+        "http://127.0.0.1:008765",
+        "http://localhost:00080",
+        "http://127.0.0.1:8765?",
+        "http://127.0.0.1:8765#",
+        "http://127.0.0.1:8765;",
+    ):
+        assert _is_local_origin(bad_origin, req) is False, f"expected reject: {bad_origin!r}"
+
+
+@pytest.mark.e2e
+def test_nested_json_recursion_and_origin_delimiter_http_responses(tmp_path: pathlib.Path) -> None:
+    async def _run() -> None:
+        async with _open_test_server(tmp_path) as (client, _app, _dsx):
+            token = await _fetch_csrf_token(client)
+            hdrs = {"Content-Type": "application/json", CSRF_TOKEN_HEADER: token}
+            nested_arr = b"[" * 3500 + b"]" * 3500
+            nested_obj = b'{"a":' * 3500 + b"1" + b"}" * 3500
+
+            for route in ("/api/triggers", "/api/output", "/api/recorder/import"):
+                for body in (nested_arr, nested_obj):
+                    resp = await client.post(route, data=body, headers=hdrs)
+                    assert resp.status == 400, f"expected 400 on {route}, got {resp.status}"
+                    data = await resp.json()
+                    assert data["ok"] is False
+
+            base = f"http://127.0.0.1:{client.port}"
+            for bad_origin in (f"{base}?", f"{base}#", f"http://127.0.0.1:00{client.port}"):
+                r_post = await client.post(
+                    "/api/output",
+                    json={},
+                    headers={"Origin": bad_origin, CSRF_TOKEN_HEADER: token},
+                )
+                assert r_post.status == 403, f"expected 403 for Origin={bad_origin!r}"
+                assert (await client.get("/ws", headers={"Origin": bad_origin})).status == 403
+
+    asyncio.run(_run())
+
+
+@pytest.mark.e2e
+def test_chunked_multipart_line_too_long_and_preamble_cap(tmp_path: pathlib.Path) -> None:
+    async def _gen_chunks(chunks: list[bytes]) -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            yield chunk
+
+    async def _run() -> None:
+        async with _open_test_server(tmp_path) as (client, _app, _dsx):
+            token = await _fetch_csrf_token(client)
+            hdrs = {
+                "Content-Type": "multipart/form-data; boundary=testbound",
+                CSRF_TOKEN_HEADER: token,
+            }
+
+            # Single >512 KiB preamble line without newline -> aiohttp LineTooLong -> HTTP 400
+            long_line = _gen_chunks([b"A" * 600_000, b"\r\n--testbound--\r\n"])
+            r_long = await client.post("/api/mods/upload-zip", data=long_line, headers=hdrs)
+            assert r_long.status == 400
+            body_long = await r_long.json()
+            assert body_long["error"] == "Invalid multipart upload"
+
+            # Chunked unbounded short preamble lines (>64 KiB) -> overhead cap -> HTTP 413
+            preamble_chunks = [b"preamble-junk-line\r\n" * 200 for _ in range(30)]
+            preamble_chunks.append(b"--testbound--\r\n")
+            r_pre = await client.post(
+                "/api/mods/upload-zip", data=_gen_chunks(preamble_chunks), headers=hdrs
+            )
+            assert r_pre.status == 413
+
+            # Chunked total stream cap check with reduced cap
+            with patch("dualsense_bridge.web.routes_mods._MAX_MULTIPART_STREAM_BYTES", 512):
+                big_part = _gen_chunks(
+                    [
+                        b"--testbound\r\n"
+                        b'Content-Disposition: form-data; name="file"; filename="a.zip"\r\n\r\n',
+                        b"Z" * 1024,
+                        b"\r\n--testbound--\r\n",
+                    ]
+                )
+                r_cap = await client.post("/api/mods/upload-zip", data=big_part, headers=hdrs)
+                assert r_cap.status == 413
+
+    asyncio.run(_run())
+
+
+@pytest.mark.unit
+def test_bounded_multipart_stream_proxy_methods() -> None:
+    from dualsense_bridge.web.routes_mods import _BoundedMultipartStream, _MultipartSizeLimitError
+
+    async def _run() -> None:
+        raw = MagicMock()
+        raw.readline = AsyncMock(return_value=b"abc\r\n")
+        raw.read = AsyncMock(return_value=b"1234")
+        raw.readany = AsyncMock(return_value=b"56")
+        raw.readexactly = AsyncMock(return_value=b"78")
+        raw.readchunk = AsyncMock(return_value=(b"90", True))
+        raw.at_eof.return_value = False
+        raw.custom_flag = 42
+
+        proxy = _BoundedMultipartStream(raw, max_total_bytes=20, max_overhead_bytes=12)
+        assert await proxy.readline() == b"abc\r\n"
+        proxy.unread_data(b"ab")
+        assert proxy.total_bytes == 3 and proxy.overhead_bytes == 3
+        proxy.in_part_body = True
+        assert await proxy.read(4) == b"1234"
+        assert await proxy.readany() == b"56"
+        assert await proxy.readexactly(2) == b"78"
+        assert await proxy.readchunk() == (b"90", True)
+        assert proxy.at_eof() is False and proxy.custom_flag == 42
+        proxy.unread_data(b"90")
+        assert proxy.total_bytes == 11
+
+        raw.read = AsyncMock(return_value=b"X" * 15)
+        with pytest.raises(_MultipartSizeLimitError, match="maximum safety cap"):
+            await proxy.read(15)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.e2e
+def test_app_on_shutdown_closes_open_websockets_promptly(tmp_path: pathlib.Path) -> None:
+    async def _run() -> None:
+        mock = MockDualSenseTransport(wire_mode="usb")
+        mock.open()
+        engine = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "p_ws", os_build=19045)
+        app = create_web_app(engine, dsx_server=None)
+        runner = aiohttp.web.AppRunner(app)
+        await runner.setup()
+        port = _find_free_tcp_port()
+        site = aiohttp.web.TCPSite(runner, host="127.0.0.1", port=port)
+        await site.start()
+        try:
+            async with aiohttp.ClientSession() as session:
+                ws = await session.ws_connect(f"http://127.0.0.1:{port}/ws")
+                first = await ws.receive_json(timeout=2.0)
+                assert first["type"] == "telemetry"
+                assert len(app[APP_WS_CLIENTS_KEY]) == 1
+
+                # Include an unprepared dummy WS to verify graceful skip branch
+                unprepared = aiohttp.web.WebSocketResponse()
+                app[APP_WS_CLIENTS_KEY].add(unprepared)
+
+                t0 = time.perf_counter()
+                await asyncio.wait_for(runner.cleanup(), timeout=3.0)
+                elapsed = time.perf_counter() - t0
+                assert elapsed < 2.5, f"runner.cleanup() stalled for {elapsed:.2f}s"
+
+                close_msg = await ws.receive(timeout=2.0)
+                assert close_msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
+                await ws.close()
+                app[APP_WS_CLIENTS_KEY].discard(unprepared)
+                assert len(app[APP_WS_CLIENTS_KEY]) == 0
+        finally:
+            await engine.stop()
+
+    asyncio.run(_run())

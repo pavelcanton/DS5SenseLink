@@ -164,6 +164,12 @@ class BiquadFilter:
         return y
 
 
+def _clamp_unit_sample(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return max(-1.0, min(1.0, value))
+
+
 def soft_clip_boost(sample: float, boost_linear: float) -> float:
     """Apply linear boost followed by smooth tanh soft clipping bounded to (-1.0, 1.0)."""
     return math.tanh(sample * boost_linear)
@@ -219,7 +225,7 @@ class ClickProofMicDsp:
                 -120.0, -120.0, linear_to_db(self._current_gain), self._gate_open, 0.0
             )
         if not self._config.enabled:
-            clean = [s if math.isfinite(s) else 0.0 for s in samples]
+            clean = [_clamp_unit_sample(s) for s in samples]
             in_rms = math.sqrt(sum(s * s for s in clean) / len(clean))
             peak = max(abs(s) for s in clean)
             db = linear_to_db(in_rms)
@@ -231,7 +237,7 @@ class ClickProofMicDsp:
         output: list[float] = []
 
         for raw_in in samples:
-            raw = raw_in if math.isfinite(raw_in) else 0.0
+            raw = _clamp_unit_sample(raw_in)
             in_sq += raw * raw
             filtered = self._hpf.process_sample(raw)
             self._update_hop_detector(filtered)

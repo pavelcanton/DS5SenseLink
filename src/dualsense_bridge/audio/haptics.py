@@ -226,6 +226,12 @@ def encode_bt_haptics_tlv(vcm_stereo_48k: Sequence[tuple[float, float]]) -> byte
     return bytes(out)
 
 
+def _clamp_unit_sample(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return max(-1.0, min(1.0, value))
+
+
 def resample_16_to_15(
     stereo_512: Sequence[tuple[float, float]],
 ) -> list[tuple[float, float]]:
@@ -241,9 +247,9 @@ def resample_16_to_15(
         frac = pos - lo
         l0_raw, r0_raw = stereo_512[lo]
         l1_raw, r1_raw = stereo_512[hi]
-        l0 = l0_raw if math.isfinite(l0_raw) else 0.0
-        r0 = r0_raw if math.isfinite(r0_raw) else 0.0
-        l1 = l1_raw if math.isfinite(l1_raw) else 0.0
-        r1 = r1_raw if math.isfinite(r1_raw) else 0.0
+        l0 = _clamp_unit_sample(l0_raw)
+        r0 = _clamp_unit_sample(r0_raw)
+        l1 = _clamp_unit_sample(l1_raw)
+        r1 = _clamp_unit_sample(r1_raw)
         out.append((l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac))
     return out

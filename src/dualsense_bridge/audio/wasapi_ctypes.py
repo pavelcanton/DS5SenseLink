@@ -66,7 +66,6 @@ from dualsense_bridge.audio.wasapi_com import (
     _get_audio_service,
     _init_wasapi_client,
     _load_ole32,
-    _read_prop_string,
     _vtable_func,
     build_capture_float32_format,
     com_release,
@@ -149,14 +148,14 @@ def _extract_mix_format(client_ptr: int, ole32: Any) -> tuple[int, WasapiRenderF
     get_mix = _vtable_func(client_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
     if int(get_mix(client_ptr, ctypes.byref(mix_ptr))) < 0 or not mix_ptr.value:
         raise OSError("DualSense IAudioClient::GetMixFormat failed")
-    wfx = ctypes.cast(mix_ptr.value, ctypes.POINTER(WaveFormatEx)).contents
-    sub_bytes: bytes | None = None
-    if int(wfx.wFormatTag) == WAVE_FORMAT_EXTENSIBLE and int(wfx.cbSize) >= 22:
-        ext = ctypes.cast(mix_ptr.value, ctypes.POINTER(WaveFormatExtensible)).contents
-        sub_bytes = ext.SubFormat.to_bytes()
     try:
+        wfx = ctypes.cast(mix_ptr.value, ctypes.POINTER(WaveFormatEx)).contents
+        sub_bytes: bytes | None = None
+        if int(wfx.wFormatTag) == WAVE_FORMAT_EXTENSIBLE and int(wfx.cbSize) >= 22:
+            ext = ctypes.cast(mix_ptr.value, ctypes.POINTER(WaveFormatExtensible)).contents
+            sub_bytes = ext.SubFormat.to_bytes()
         fmt = inspect_render_mix_format(wfx, sub_bytes)
-    except ValueError:
+    except Exception:
         ole32.CoTaskMemFree(mix_ptr)
         raise
     return int(mix_ptr.value), fmt
@@ -185,11 +184,16 @@ class Win32WasapiLoopbackCapture:
         )
         hr_def = int(get_def(enum_ptr, E_RENDER, E_CONSOLE, ctypes.byref(dev_ptr)))
         if hr_def >= 0 and dev_ptr.value:
-            desc = _describe_imm_device(ole32, int(dev_ptr.value))
+            dev_addr = int(dev_ptr.value)
+            try:
+                desc = _describe_imm_device(ole32, dev_addr)
+            except Exception:
+                com_release(dev_addr)
+                raise
             if not desc.is_dualsense:
                 self._endpoint_name = desc.friendly_name or desc.endpoint_id
-                return int(dev_ptr.value)
-            com_release(int(dev_ptr.value))
+                return dev_addr
+            com_release(dev_addr)
         for ep in enumerate_wasapi_render_endpoints():
             if not ep.is_dualsense and ep.endpoint_id:
                 get_dev = _vtable_func(
@@ -463,7 +467,7 @@ __all__ = [
     "WASAPI_RENDER_FLAGS", "WAVE_FORMAT_EXTENSIBLE", "WAVE_FORMAT_IEEE_FLOAT", "WAVE_FORMAT_PCM",
     "ComGuid", "PropVariant", "PropertyKey", "RenderSampleFormat", "WasapiEndpointDescriptor",
     "WasapiRenderFormat", "WaveFormatEx", "WaveFormatExtensible", "Win32WasapiDualSenseRender",
-    "Win32WasapiLoopbackCapture", "_read_prop_string", "build_capture_float32_format",
+    "Win32WasapiLoopbackCapture", "build_capture_float32_format",
     "com_release", "enter_pro_audio_mmcss", "enumerate_wasapi_render_endpoints",
     "inspect_render_mix_format", "is_dualsense_instance_id", "leave_pro_audio_mmcss",
     "make_guid", "pack_render_frames", "unpack_capture_float32_stereo",

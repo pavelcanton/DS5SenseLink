@@ -12,7 +12,7 @@ import secrets
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from dualsense_bridge.audio.dsp import MicDspConfig
@@ -45,7 +45,7 @@ from dualsense_bridge.web.routes_mods import register_mod_routes
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 MAX_WS_CLIENTS = 32
-_LOCAL_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?\Z", re.ASCII)
+_LOCAL_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?\Z", re.ASCII)
 _CSP_POLICY = (
     "default-src 'self'; "
     "script-src 'self'; "
@@ -174,7 +174,11 @@ def _expected_server_port(request: web.Request) -> int | None:
 def _is_local_origin(origin: str | None, request: web.Request) -> bool:
     if origin is None:
         return True
-    if not origin or any(ch.isspace() or ord(ch) < 32 for ch in origin):
+    if (
+        not origin
+        or any(ch.isspace() or ord(ch) < 32 for ch in origin)
+        or any(ch in origin for ch in "?#;")
+    ):
         return False
     try:
         parsed = urlparse(origin)
@@ -186,11 +190,11 @@ def _is_local_origin(origin: str | None, request: web.Request) -> bool:
         or parsed.username is not None
         or parsed.password is not None
         or parsed.hostname not in LOOPBACK_HOSTS
+        or not _is_local_host(parsed.netloc)
         or parsed.path
         or parsed.params
         or parsed.query
         or parsed.fragment
-        or parsed.netloc.endswith(":")
     ):
         return False
     effective_port = (
@@ -454,7 +458,13 @@ async def _handle_recorder_import(request: web.Request) -> web.Response:
         raw_text = await read_json_text(request)
         rec = TriggerRecording.from_json(raw_text)
         loaded = engine.load_recording(rec)
-    except (ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError) as exc:
+    except (
+        ValidationError,
+        UnsafeTriggerOpcodeError,
+        ValueError,
+        UnicodeDecodeError,
+        RecursionError,
+    ) as exc:
         return error_json(sanitize_error_message(exc), status=400)
     return web.json_response({"ok": True, "data": loaded.model_dump()})
 
@@ -542,6 +552,23 @@ async def _handle_ws(request: web.Request) -> web.StreamResponse:
     return ws
 
 
+async def _close_one_ws(ws: web.WebSocketResponse) -> None:
+    if ws.closed or not ws.prepared:
+        return
+    with contextlib.suppress(ConnectionResetError, RuntimeError, OSError, TimeoutError):
+        await asyncio.wait_for(
+            ws.close(code=WSCloseCode.GOING_AWAY, message=b"Server shutdown"),
+            timeout=2.0,
+        )
+
+
+async def _close_active_websockets(app: web.Application) -> None:
+    ws_clients = app[APP_WS_CLIENTS_KEY]
+    clients = list(ws_clients)
+    if clients:
+        await asyncio.gather(*(_close_one_ws(ws) for ws in clients), return_exceptions=True)
+
+
 def create_web_app(
     engine: DualSenseWorkbenchEngine,
     dsx_server: DsxUdpServer | None = None,
@@ -556,6 +583,7 @@ def create_web_app(
     app[APP_DSX_KEY] = dsx_server
     app[APP_CSRF_TOKEN_KEY] = secrets.token_urlsafe(32)
     app[APP_WS_CLIENTS_KEY] = set()
+    app.on_shutdown.append(_close_active_websockets)
 
     app.router.add_get("/", _handle_index)
     app.router.add_get("/favicon.ico", _handle_favicon)

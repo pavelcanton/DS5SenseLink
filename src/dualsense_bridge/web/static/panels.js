@@ -536,8 +536,7 @@
       const token = await window.DSB.ensureCsrfToken();
       const headers = token ? { "X-CSRF-Token": token } : {};
       const resp = await fetch("/api/mods/upload-zip", { method: "POST", headers, body: form });
-      const payload = await resp.json();
-      if (!resp.ok || !payload.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
+      const payload = await window.DSB.parseJsonResponse(resp);
       window.DSB.showAlert(`Архив ${payload.data.filename} проверен и сохранён (SHA-256: ${payload.data.sha256.slice(0, 12)}…).`);
       await loadModHub();
     }));
@@ -560,11 +559,11 @@
   }
 
   window.addEventListener("DOMContentLoaded", async () => {
-    wireExtendedPanels();
     try {
+      wireExtendedPanels();
       await Promise.all([loadProfilesAndGames(), loadModHub(), loadBuyersGuide()]);
     } catch (err) {
-      window.DSB.showAlert(`Ошибка загрузки панелей: ${err.message}`, "error");
+      window.DSB.showAlert(`Ошибка загрузки панелей: ${err.message || String(err)}`, "error");
     }
   });
 })();

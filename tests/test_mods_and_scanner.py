@@ -1599,8 +1599,8 @@ class TestInstallerTorture:
             with pytest.raises(ValueError):
                 inst.stage_local_zip("bad_mem", "bad.zip", _make_zip_bytes({member: b"x"}))
 
-        # 6. ALL 16 dangerous extensions blocked (both lower and upper case)
-        assert len(_BLOCKED_ZIP_EXTENSIONS) == 16
+        # 6. ALL 30 dangerous extensions blocked (both lower and upper case)
+        assert len(_BLOCKED_ZIP_EXTENSIONS) == 30
         for ext in sorted(_BLOCKED_ZIP_EXTENSIONS):
             for variant in (ext, ext.upper()):
                 with pytest.raises(ValueError, match="Dangerous executable"):
@@ -1779,3 +1779,95 @@ class TestInstallerTorture:
         assert MAX_ZIP_UPLOAD_BYTES == 100 * 1024 * 1024
         with pytest.raises(ValueError, match="empty or exceeds size cap"):
             inst.stage_local_zip("too_big", "big.zip", b"Z" * 11)
+
+    def test_hardening_protected_roots_zip_collisions_weak_locks_and_path_scrub(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        import gc
+
+        from dualsense_bridge.mods import downloader as dl_mod
+
+        staging, backups = tmp_path / "mods_h", tmp_path / "bkp_h"
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+
+        # 1. Expanded protected user roots blocked while tmp_path (%TEMP%) remains allowed
+        user_blocked: list[pathlib.Path] = []
+        if os.environ.get("APPDATA"):
+            user_blocked.append(pathlib.Path(os.environ["APPDATA"]))
+            user_blocked.append(pathlib.Path(os.environ["APPDATA"]) / "Python")
+        if os.environ.get("LOCALAPPDATA"):
+            la = pathlib.Path(os.environ["LOCALAPPDATA"])
+            user_blocked.extend([la, la / "Programs", la / "Microsoft", la / "Packages"])
+        if os.environ.get("USERPROFILE"):
+            up = pathlib.Path(os.environ["USERPROFILE"])
+            user_blocked.extend(
+                [up, up / ".ssh", up / "Desktop", up / "Documents", up / "Downloads"]
+            )
+        for p in user_blocked:
+            with pytest.raises(ValueError, match="protected"):
+                validate_safe_game_dir(p)
+        ok_dir = tmp_path / "AllowedGame"
+        ok_dir.mkdir()
+        assert validate_safe_game_dir(ok_dir) == ok_dir.resolve()
+
+        # 2. Windows-illegal chars (<>|?*" and \x7f) & file/dir collisions rejected at staging
+        illegal_names = (
+            "a<b.ini",
+            "a>b.ini",
+            "a|b.ini",
+            "a?b.ini",
+            "a*b.ini",
+            'a"b.ini',
+            "a\x7f.ini",
+        )
+        for illegal in illegal_names:
+            with pytest.raises(ValueError):
+                inst.stage_local_zip("ill_char", "ill.zip", _make_zip_bytes({illegal: b"x"}))
+
+        for collide in (
+            {"foo": b"file", "foo/bar.txt": b"nested"},
+            {"foo/bar.txt": b"nested", "foo": b"file"},
+            {"FOO": b"file", "foo/bar.txt": b"nested"},
+        ):
+            with pytest.raises(ValueError, match="collision"):
+                inst.stage_local_zip("col_mod", "col.zip", _make_zip_bytes(collide))
+
+        # 3. uninstall_mod re-validates target_dir against tampered manifest
+        tampered_dir = backups / "tampered_mod"
+        tampered_dir.mkdir(parents=True)
+        atomic_write_json(
+            tampered_dir / "install_manifest.json",
+            {"target_dir": r"C:\Windows", "created_files": ["evil.ini"], "backed_up_files": []},
+        )
+        with pytest.raises(ValueError, match="protected"):
+            inst.uninstall_mod("tampered_mod")
+
+        # 4. _STAGE_LOCKS WeakValueDictionary reclaims unreferenced per-mod locks
+        for i in range(100):
+            get_mod_stage_lock(f"ephemeral_mod_{i}")
+        gc.collect()
+        assert len(dl_mod._STAGE_LOCKS) == 0
+
+        # 5. _sanitize_batch_error scrubs Windows paths across ClientError & ValueError
+        for exc in (
+            aiohttp.ClientPayloadError(r"read error at C:\Users\Secret\a.zip"),
+            ValueError(r"C:\aD:\Users\Secret\secret.txt"),
+            ValueError(r"path_C:\Users\Secret\a.txt"),
+            ValueError(r"Open C:Users\Secret\a.txt failed"),
+        ):
+            sanitized = dl_mod._sanitize_batch_error(exc)
+            assert "Secret" not in sanitized and "<path>" in sanitized
+
+        # 6. Deeply nested GitHub/Nexus JSON triggers ValueError, never uncaught RecursionError
+        deep_json = (b"[" * 3000) + (b"]" * 3000)
+        cat = ModCatalog()
+        gh_ent = cat.get("osyka_inputnext")
+        dl_deep = ModDownloader(
+            cat,
+            staging_root=tmp_path / "mods_deep",
+            fetcher=_FakeHttpFetcher(
+                {gh_ent.release_api_url: HttpResponseData(200, {}, deep_json)}
+            ),
+        )
+        with pytest.raises(ValueError, match="Invalid GitHub release"):
+            asyncio.run(dl_deep.download_mod("osyka_inputnext"))

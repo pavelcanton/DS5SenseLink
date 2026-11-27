@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import pathlib
 import zipfile
+from typing import Any
 
 import aiohttp
-from aiohttp import web
+from aiohttp import http_exceptions, web
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from dualsense_bridge.core.game_scanner import scan_installed_games
@@ -27,6 +28,76 @@ APP_MOD_INSTALLER_KEY: web.AppKey[ModInstaller] = web.AppKey("mod_installer", Mo
 
 _MAX_MULTIPART_PARTS = 8
 _MULTIPART_OVERHEAD_BYTES = 65_536
+_MAX_MULTIPART_STREAM_BYTES = MAX_ZIP_UPLOAD_BYTES + _MULTIPART_OVERHEAD_BYTES
+
+
+class _MultipartSizeLimitError(ValueError):
+    """Raised when a multipart upload exceeds cumulative stream or overhead byte caps."""
+
+
+class _BoundedMultipartStream:
+    """StreamReader proxy enforcing cumulative total and non-body overhead byte caps."""
+
+    def __init__(
+        self,
+        stream: aiohttp.StreamReader,
+        *,
+        max_total_bytes: int,
+        max_overhead_bytes: int,
+    ) -> None:
+        self._stream = stream
+        self._max_total_bytes = max_total_bytes
+        self._max_overhead_bytes = max_overhead_bytes
+        self.total_bytes = 0
+        self.overhead_bytes = 0
+        self.in_part_body = False
+
+    def _account(self, n: int) -> None:
+        self.total_bytes += n
+        if not self.in_part_body:
+            self.overhead_bytes += n
+            if self.overhead_bytes > self._max_overhead_bytes:
+                raise _MultipartSizeLimitError("Uploaded ZIP exceeds maximum safety cap")
+        if self.total_bytes > self._max_total_bytes:
+            raise _MultipartSizeLimitError("Uploaded ZIP exceeds maximum safety cap")
+
+    async def readline(self, *args: Any, **kwargs: Any) -> bytes:
+        data = await self._stream.readline(*args, **kwargs)
+        self._account(len(data))
+        return data
+
+    async def read(self, n: int = -1) -> bytes:
+        data = await self._stream.read(n)
+        self._account(len(data))
+        return data
+
+    async def readany(self) -> bytes:
+        data = await self._stream.readany()
+        self._account(len(data))
+        return data
+
+    async def readexactly(self, n: int) -> bytes:
+        data = await self._stream.readexactly(n)
+        self._account(len(data))
+        return data
+
+    async def readchunk(self) -> tuple[bytes, bool]:
+        data, end_of_chunk = await self._stream.readchunk()
+        self._account(len(data))
+        return data, end_of_chunk
+
+    def unread_data(self, data: bytes) -> None:
+        n = len(data)
+        self.total_bytes = max(0, self.total_bytes - n)
+        if not self.in_part_body:
+            self.overhead_bytes = max(0, self.overhead_bytes - n)
+        self._stream.unread_data(data)
+
+    def at_eof(self) -> bool:
+        return self._stream.at_eof()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
 
 
 class ModDownloadRequest(BaseModel):
@@ -105,44 +176,68 @@ async def _read_bounded_part_bytes(part: aiohttp.BodyPartReader, max_bytes: int)
         if not chunk:
             break
         if len(buf) + len(chunk) > max_bytes:
-            raise ValueError("Uploaded ZIP exceeds maximum safety cap")
+            raise _MultipartSizeLimitError("Uploaded ZIP exceeds maximum safety cap")
         buf.extend(chunk)
     return bytes(buf)
+
+
+async def _consume_multipart_part(
+    part: Any,
+    seen_parts: set[str],
+    bounded: _BoundedMultipartStream | None,
+) -> tuple[str, str, bytes]:
+    if not isinstance(part, aiohttp.BodyPartReader):
+        raise ValueError("Nested multipart payloads are not supported")
+    if part.name not in ("mod_id", "file"):
+        raise ValueError("Unexpected multipart field in ZIP upload")
+    if part.name in seen_parts:
+        raise ValueError("Duplicate multipart field in ZIP upload")
+    seen_parts.add(part.name)
+    if bounded is not None:
+        bounded.in_part_body = True
+    try:
+        if part.name == "mod_id":
+            return "mod_id", await _read_bounded_part_text(part, max_bytes=256), b""
+        return "file", part.filename or "mod.zip", await _read_bounded_part_bytes(
+            part, MAX_ZIP_UPLOAD_BYTES
+        )
+    finally:
+        if bounded is not None:
+            bounded.in_part_body = False
 
 
 async def _read_multipart_zip(request: web.Request) -> tuple[str, str, bytes]:
     if not (request.content_type or "").lower().startswith("multipart/"):
         raise ValueError("Expected multipart/form-data Content-Type for ZIP upload")
-    if (
-        request.content_length is not None
-        and request.content_length > MAX_ZIP_UPLOAD_BYTES + _MULTIPART_OVERHEAD_BYTES
-    ):
-        raise ValueError("Uploaded ZIP exceeds maximum safety cap")
-    reader = await request.multipart()
-    mod_id = ""
-    filename = ""
-    payload = b""
-    seen_parts: set[str] = set()
-    part_count = 0
-    while True:
-        part = await reader.next()
-        if part is None:
-            break
-        part_count += 1
-        if part_count > _MAX_MULTIPART_PARTS:
-            raise ValueError("Too many multipart fields in ZIP upload")
-        if not isinstance(part, aiohttp.BodyPartReader):
-            raise ValueError("Nested multipart payloads are not supported")
-        if part.name not in ("mod_id", "file"):
-            raise ValueError("Unexpected multipart field in ZIP upload")
-        if part.name in seen_parts:
-            raise ValueError("Duplicate multipart field in ZIP upload")
-        seen_parts.add(part.name)
-        if part.name == "mod_id":
-            mod_id = await _read_bounded_part_text(part, max_bytes=256)
-        else:
-            filename = part.filename or "mod.zip"
-            payload = await _read_bounded_part_bytes(part, MAX_ZIP_UPLOAD_BYTES)
+    if request.content_length is not None and request.content_length > _MAX_MULTIPART_STREAM_BYTES:
+        raise _MultipartSizeLimitError("Uploaded ZIP exceeds maximum safety cap")
+    try:
+        reader = await request.multipart()
+        bounded: _BoundedMultipartStream | None = None
+        if isinstance(reader, aiohttp.MultipartReader):
+            bounded = _BoundedMultipartStream(
+                reader._content,  # noqa: SLF001
+                max_total_bytes=_MAX_MULTIPART_STREAM_BYTES,
+                max_overhead_bytes=_MULTIPART_OVERHEAD_BYTES,
+            )
+            reader._content = bounded  # type: ignore[assignment]  # noqa: SLF001
+        mod_id, filename, payload = "", "", b""
+        seen_parts: set[str] = set()
+        part_count = 0
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            part_count += 1
+            if part_count > _MAX_MULTIPART_PARTS:
+                raise ValueError("Too many multipart fields in ZIP upload")
+            kind, text_val, raw_val = await _consume_multipart_part(part, seen_parts, bounded)
+            if kind == "mod_id":
+                mod_id = text_val
+            else:
+                filename, payload = text_val, raw_val
+    except http_exceptions.HttpProcessingError as exc:
+        raise ValueError("Invalid multipart upload") from exc
     return mod_id, filename, payload
 
 
@@ -153,6 +248,8 @@ async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
         if not mod_id:
             raise ValueError("Missing mod_id field in ZIP upload")
         rec = await asyncio.to_thread(installer.stage_local_zip, mod_id, filename, raw_bytes)
+    except _MultipartSizeLimitError as exc:
+        return error_json(sanitize_error_message(exc), status=413)
     except (
         ValueError,
         UnicodeDecodeError,

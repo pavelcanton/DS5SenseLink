@@ -18,10 +18,12 @@ APP_CSRF_TOKEN_KEY: web.AppKey[str] = web.AppKey("csrf_token", str)
 
 _WIN_PATH_RE = re.compile(
     r"(?:\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*]+\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]+)"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]"
+    r"|[A-Za-z]:(?:\\|/(?!/))"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:/"
+    r"|[A-Za-z]:[^\\/\r\n'\",;:|<>?*\s]+\\"
     r"|\\\\[^\\\r\n'\",;:|<>?*\s]+\\)"
-    r"(?:(?:(?!(?<![A-Za-z0-9_])[A-Za-z]:[\\/])[^\r\n'\",;:|<>?*])*"
-    r"(?!(?<![A-Za-z0-9_])[A-Za-z]:[\\/])[^\r\n'\",;:|<>?*\s])?"
+    r"(?:(?:(?![A-Za-z]:(?:[\\/]|[^\\/\r\n'\",;:|<>?*\s]+\\))[^\r\n'\",;:|<>?*])*"
+    r"(?![A-Za-z]:(?:[\\/]|[^\\/\r\n'\",;:|<>?*\s]+\\))[^\r\n'\",;:|<>?*\s])?"
 )
 
 
@@ -62,6 +64,8 @@ def sanitize_error_message(exc: BaseException, *, default: str = "Invalid reques
         return "System I/O operation failed"
     if isinstance(exc, json.JSONDecodeError):
         return "Malformed JSON request body"
+    if isinstance(exc, RecursionError):
+        return "Invalid JSON payload"
     if isinstance(exc, UnicodeDecodeError):
         return "Request body must be valid UTF-8"
     if isinstance(exc, zipfile.BadZipFile):
@@ -98,7 +102,10 @@ async def parse_json_object(request: web.Request, *, allow_empty: bool = False) 
     text = await read_json_text(request)
     if allow_empty and not text.strip():
         return {}
-    data: Any = json.loads(text)
+    try:
+        data: Any = json.loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError("Invalid JSON payload") from exc
     if not isinstance(data, dict):
         raise ValueError("JSON request body must be an object")
     return data

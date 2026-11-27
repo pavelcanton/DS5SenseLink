@@ -1751,3 +1751,121 @@ class TestDoctorExhaustiveTorture:
         assert err_report.to_dict()["has_errors"] is True
         with contextlib.suppress(Exception):
             assert isinstance(err_report.to_dict()["items"], list)
+
+    def test_hardening_monotonic_recorder_replay_cap_scanner_unc_and_atomic_profiles(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # 1. Non-monotonic TriggerRecording rejected & deeply nested JSON -> ValueError
+        with pytest.raises(ValidationError, match="offset_ms"):
+            TriggerRecording(
+                name="non_mono",
+                frames=(RecordingFrame(offset_ms=5000), RecordingFrame(offset_ms=100)),
+            )
+        with pytest.raises(ValueError, match="nesting depth"):
+            TriggerRecording.from_json("[" * 3000 + "]" * 3000)
+
+        # 2. replay_recording enforces hard 600s cumulative sleep cap immediately
+        mock = MockDualSenseTransport(wire_mode="usb")
+        mock.open()
+        engine = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "prof_cap", os_build=19045)
+        long_rec = TriggerRecording(
+            name="long",
+            frames=(RecordingFrame(offset_ms=0), RecordingFrame(offset_ms=600_000)),
+        )
+        engine.load_recording(long_rec)
+        with pytest.raises(ValueError, match="exceeds cap"):
+            asyncio.run(engine.replay_recording(speed=0.1))
+
+        # 3. Scanner rejects UNC/device/relative BEFORE stat, requires is_dir, caps >4 MiB
+        stat_probed: list[str] = []
+        orig_exists = pathlib.Path.exists
+
+        def _spy_exists(self: pathlib.Path, **kw: Any) -> bool:
+            stat_probed.append(str(self))
+            return orig_exists(self, **kw)
+
+        steam_root = tmp_path / "SteamUnc"
+        (steam_root / "steamapps").mkdir(parents=True)
+        (steam_root / "steamapps" / "libraryfolders.vdf").write_text(
+            '"libraryfolders" {\n'
+            '  "0" { "path" "\\\\\\\\evil-smb\\\\share\\\\Steam" }\n'
+            '  "1" { "path" "\\\\\\\\?\\\\C:\\\\Games" }\n'
+            '  "2" { "path" "..\\\\..\\\\Windows" }\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        epic_dir = tmp_path / "EpicHard"
+        epic_dir.mkdir()
+        (epic_dir / "unc.item").write_text(
+            json.dumps(
+                {"InstallLocation": r"\\evil-smb\share\AW2", "LaunchExecutable": "AlanWake2.exe"}
+            ),
+            encoding="utf-8",
+        )
+        (epic_dir / "rel.item").write_text(
+            json.dumps({"InstallLocation": r"..\..\Windows", "LaunchExecutable": "AlanWake2.exe"}),
+            encoding="utf-8",
+        )
+        (epic_dir / "missing.item").write_text(
+            json.dumps(
+                {
+                    "InstallLocation": str(tmp_path / "NoSuchGameDir"),
+                    "LaunchExecutable": "AlanWake2.exe",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (epic_dir / "deep.item").write_text("[" * 3000 + "]" * 3000, encoding="utf-8")
+        (epic_dir / "huge.item").write_text(" " * (4 * 1024 * 1024 + 64), encoding="utf-8")
+
+        monkeypatch.setattr(pathlib.Path, "exists", _spy_exists)
+        assert _parse_steam_library_dirs(steam_root) == [steam_root]
+        assert scan_epic_manifests(manifests_dir=epic_dir) == []
+        monkeypatch.undo()
+        assert not any("evil-smb" in p for p in stat_probed)
+
+        # 4. Atomic ProfileStore.save cleans temp on replace failure & skips RecursionError JSON
+        pdir = tmp_path / "atomic_profiles"
+        pdir.mkdir()
+        (pdir / "deep_nest.json").write_text("[" * 3000 + "]" * 3000, encoding="utf-8")
+        store = ProfileStore(pdir)
+        prof = ProfileConfigModel(id="atomic_ok", name="Atomic OK")
+        store.save(prof)
+        assert list(pdir.glob("*.tmp")) == []
+        assert store.get("atomic_ok").name == "Atomic OK"
+
+        monkeypatch.setattr(
+            "dualsense_bridge.core.profiles.os.replace",
+            lambda *_a: (_ for _ in ()).throw(OSError("replace fail")),
+        )
+        with pytest.raises(OSError, match="replace fail"):
+            store.save(ProfileConfigModel(id="atomic_fail", name="Fail"))
+        assert list(pdir.glob("*.tmp")) == []
+        monkeypatch.undo()
+
+        # 5. Debug logs emitted on invalid game profile & Bluetooth OSError
+        from dualsense_bridge.core.game_detector import GameMetadata
+
+        bad_game = GameMetadata(
+            game_id="bad_prof_game",
+            title="Bad Prof",
+            exe_names=("badprof.exe",),
+            profile_id="does_not_exist_profile",
+            native_dualsense_usb=False,
+            native_dualsense_bt=False,
+            notes="",
+        )
+        with caplog.at_level(logging.DEBUG, logger="dualsense_bridge.core.engine"):
+            engine._apply_yield_and_game_layer(bad_game, now=1.0)
+        assert "Clearing GAME_PROFILE layer" in caplog.text
+
+        if sys.platform == "win32":
+            monkeypatch.setattr(
+                ctypes, "WinDLL", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no bth dll"))
+            )
+            with caplog.at_level(logging.DEBUG, logger="dualsense_bridge.doctor.checks"):
+                assert WindowsSystemProbe().has_active_bluetooth_radio() is False
+            assert "Bluetooth radio probe failed" in caplog.text

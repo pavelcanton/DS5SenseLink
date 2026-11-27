@@ -236,6 +236,7 @@ def _bind_kernel32() -> ctypes.WinDLL:
 def _bind_hid() -> ctypes.WinDLL:
     hid = ctypes.WinDLL("hid", use_last_error=True)
     hid.HidD_GetHidGuid.argtypes = [ctypes.POINTER(_Guid)]
+    hid.HidD_GetHidGuid.restype = None
     hid.HidD_GetAttributes.argtypes = [ctypes.c_void_p, ctypes.POINTER(_HiddAttributes)]
     hid.HidD_GetAttributes.restype = wintypes.BOOLEAN
     hid.HidD_GetProductString.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
@@ -275,7 +276,7 @@ def _query_hid_device_info(
     handle = kernel32.CreateFileW(
         path, 0, _FILE_SHARE_READ | _FILE_SHARE_WRITE, None, _OPEN_EXISTING, 0, None
     )
-    if handle is None or handle == _INVALID_HANDLE_VALUE:
+    if not handle or handle == _INVALID_HANDLE_VALUE:
         return None
     try:
         attrs = _HiddAttributes(Size=ctypes.sizeof(_HiddAttributes))
@@ -374,11 +375,17 @@ def _extract_interface_path(
         dev_info, ctypes.byref(iface), detail_buf, needed.value, None, None
     ):
         return None
-    return ctypes.wstring_at(ctypes.addressof(detail_buf) + 4)
+    max_chars = (needed.value - 4) // 2
+    if max_chars <= 0:
+        return None
+    raw_path = ctypes.wstring_at(ctypes.addressof(detail_buf) + 4, max_chars)
+    return raw_path.split("\x00", 1)[0] or None
 
 
 class Win32HidTransport:
     """Non-blocking overlapped Windows HID transport for USB (0x01/0x02) & BT (0x31) DualSense."""
+
+    _close_drain_timeout_s: float = 1.0
 
     def __init__(self, device_info: DeviceInfo, *, libs: _Win32HidLibs | None = None) -> None:
         self._info = device_info
@@ -440,7 +447,7 @@ class Win32HidTransport:
             _FILE_FLAG_OVERLAPPED,
             None,
         )
-        if handle is None or handle == _INVALID_HANDLE_VALUE:
+        if not handle or handle == _INVALID_HANDLE_VALUE:
             err = self._get_last_error()
             raise OSError(f"Failed to open DualSense HID handle (Win32 error {err})")
         read_evt = int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
@@ -534,6 +541,21 @@ class Win32HidTransport:
         except OSError as exc:
             logger.debug("BT LIGHT_OUT init output failed: %s", exc)
 
+    def _drain_active_reads(self, k32: Any, handle: int | None) -> bool:
+        deadline = time.monotonic() + self._close_drain_timeout_s
+        while True:
+            with self._io_cond:
+                if self._active_reads <= 0:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._io_cond.wait(timeout=min(remaining, 0.02))
+                still_reading = self._active_reads > 0
+            if still_reading and k32 is not None and handle is not None:
+                with contextlib.suppress(OSError):
+                    k32.CancelIoEx(handle, None)
+
     def close(self) -> None:
         with self._state_lock:
             handle = self._handle
@@ -549,21 +571,21 @@ class Win32HidTransport:
             with contextlib.suppress(OSError):
                 k32.CancelIoEx(handle, None)
         with self._write_lock:
-            deadline = time.monotonic() + 1.0
-            while True:
-                with self._io_cond:
-                    if self._active_reads <= 0:
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._io_cond.wait(timeout=min(remaining, 0.02))
-                    still_reading = self._active_reads > 0
-                if still_reading and k32 is not None and handle is not None:
-                    with contextlib.suppress(OSError):
-                        k32.CancelIoEx(handle, None)
+            drained = self._drain_active_reads(k32, handle)
             with self._io_cond:
-                handles = (self._handle, self._read_event, self._write_event)
+                if drained:
+                    handles: tuple[int | None, ...] = (
+                        self._handle,
+                        self._read_event,
+                        self._write_event,
+                    )
+                else:
+                    handles = (self._write_event,)
+                    logger.error(
+                        "Win32HidTransport.close() drain timed out with %d active read(s); "
+                        "skipping CloseHandle on active device/read handles to avoid UAF",
+                        self._active_reads,
+                    )
                 self._handle = None
                 self._read_event = None
                 self._write_event = None

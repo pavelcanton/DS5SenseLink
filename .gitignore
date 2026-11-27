@@ -16,3 +16,4 @@ recordings/*.local.json
 downloads/
 .env
 .env.*
+.serena/

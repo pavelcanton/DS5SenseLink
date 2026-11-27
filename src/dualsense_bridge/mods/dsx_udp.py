@@ -21,6 +21,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+from dualsense_bridge.mods.downloader import scrub_windows_paths
 from dualsense_bridge.protocol.constants import MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import (
@@ -297,8 +298,9 @@ def process_dsx_packet(
         raw_obj = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
         data = _normalize_dsx_json(raw_obj)
         packet = DsxPacketModel.model_validate(data)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        return DsxProcessResult(0, 0, (f"Invalid DSX JSON packet: {exc}",))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        err_msg = f"Invalid DSX JSON packet: {scrub_windows_paths(str(exc))}"
+        return DsxProcessResult(0, 0, (err_msg,))
 
     applied = 0
     blocked = 0
@@ -314,14 +316,16 @@ def process_dsx_packet(
                 status_reply = reply
         except UnsafeTriggerOpcodeError as exc:
             blocked += 1
-            errors.append(str(exc))
+            errors.append(scrub_windows_paths(str(exc)))
         except (ValueError, TypeError) as exc:
-            errors.append(f"Instruction type {instr.type} error: {exc}")
+            errors.append(f"Instruction type {instr.type} error: {scrub_windows_paths(str(exc))}")
         except OSError as exc:
             _LOGGER.warning(
                 "HID I/O error handling DSX instruction type %s: %s", instr.type, exc
             )
-            errors.append(f"Instruction type {instr.type} HID I/O error: {exc}")
+            errors.append(
+                f"Instruction type {instr.type} HID I/O error: {scrub_windows_paths(str(exc))}"
+            )
 
     return DsxProcessResult(applied, blocked, tuple(errors), status_reply)
 
@@ -373,29 +377,35 @@ def _dispatch_led_and_trigger(
         side = _dsx_trigger_side(_as_int(p, 1, 2))
         effect = translate_dsx_trigger(_as_int(p, 2, 0), p[3:])
         engine.apply_trigger(side, effect, source="MOD_UDP", ttl_seconds=ttl)
-    elif itype == DsxInstructionType.RGB_UPDATE:
+        return
+    if itype == DsxInstructionType.RGB_UPDATE:
         rgb = (
             _clamp(_as_int(p, 1, 0), 0, 255),
             _clamp(_as_int(p, 2, 0), 0, 255),
             _clamp(_as_int(p, 3, 0), 0, 255),
         )
         engine.apply_mod_command(OutputCommand(lightbar_rgb=rgb), ttl_seconds=ttl)
-    elif itype == DsxInstructionType.PLAYER_LED:
+        return
+    if itype == DsxInstructionType.PLAYER_LED:
         mask = sum((1 << bit) for bit in range(5) if _as_int(p, 1 + bit, 0))
         engine.apply_mod_command(OutputCommand(player_leds=mask), ttl_seconds=ttl)
-    elif itype == DsxInstructionType.TRIGGER_THRESHOLD:
+        return
+    if itype == DsxInstructionType.TRIGGER_THRESHOLD:
         side_t = _dsx_trigger_side(_as_int(p, 1, 2))
         pos = _clamp(round((_clamp(_as_int(p, 2, 128), 0, 255) / 255.0) * 9), 0, 9)
         engine.apply_trigger(
-            side_t, TriggerEffect(mode="feedback", position=pos, strength=3),
-            source="MOD_UDP", ttl_seconds=ttl,
+            side_t,
+            TriggerEffect(mode="feedback", position=pos, strength=3),
+            source="MOD_UDP",
+            ttl_seconds=ttl,
         )
-    elif itype == DsxInstructionType.MIC_LED:
+        return
+    if itype == DsxInstructionType.MIC_LED:
         mode = _DSX_MIC_LED_MAP.get(_as_int(p, 1, 2), MuteLedMode.OFF)
         engine.apply_mod_command(OutputCommand(mute_led=mode), ttl_seconds=ttl)
-    else:
-        mask = _NEW_REV_PLAYER_LEDS.get(_as_int(p, 1, 0), 0x04)
-        engine.apply_mod_command(OutputCommand(player_leds=mask), ttl_seconds=ttl)
+        return
+    mask = _NEW_REV_PLAYER_LEDS.get(_as_int(p, 1, 0), 0x04)
+    engine.apply_mod_command(OutputCommand(player_leds=mask), ttl_seconds=ttl)
 
 
 def _dispatch_instruction(
@@ -531,7 +541,7 @@ class DsxUdpServer:
                 "bytes": len(data),
                 "applied": result.applied_count,
                 "blocked_opcodes": result.blocked_opcodes,
-                "errors": list(result.errors),
+                "errors": [scrub_windows_paths(err) for err in result.errors],
             }
         )
         if result.status_reply is not None:

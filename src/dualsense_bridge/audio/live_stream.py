@@ -150,12 +150,20 @@ def _compute_rms_peak(frames: list[tuple[float, float]]) -> tuple[float, float, 
     )
 
 
+def _sanitize_unit_sample(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return max(-1.0, min(1.0, value))
+
+
 def resample_stereo_linear(
     frames: list[tuple[float, float]], src_rate: int, dst_rate: int
 ) -> list[tuple[float, float]]:
     """Linearly resample stereo float frames when render endpoint rate differs from 48 kHz."""
-    if not frames or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
-        return frames
+    if not frames:
+        return []
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return [(_sanitize_unit_sample(lv), _sanitize_unit_sample(rv)) for lv, rv in frames]
     n_in = len(frames)
     n_out = max(1, round(n_in * dst_rate / src_rate))
     ratio = src_rate / dst_rate
@@ -167,10 +175,10 @@ def resample_stereo_linear(
         frac = pos - lo
         l0_raw, r0_raw = frames[lo]
         l1_raw, r1_raw = frames[hi]
-        l0 = l0_raw if math.isfinite(l0_raw) else 0.0
-        r0 = r0_raw if math.isfinite(r0_raw) else 0.0
-        l1 = l1_raw if math.isfinite(l1_raw) else 0.0
-        r1 = r1_raw if math.isfinite(r1_raw) else 0.0
+        l0 = _sanitize_unit_sample(l0_raw)
+        r0 = _sanitize_unit_sample(r0_raw)
+        l1 = _sanitize_unit_sample(l1_raw)
+        r1 = _sanitize_unit_sample(r1_raw)
         out.append((l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac))
     return out
 

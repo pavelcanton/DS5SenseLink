@@ -311,7 +311,8 @@ class WindowsSystemProbe:
                     kernel32.CloseHandle(radio_handle)
                 return True
             return False
-        except OSError:
+        except OSError as exc:
+            logger.debug("Bluetooth radio probe failed: %s", exc)
             return False
 
     def list_dualsense_hid(self) -> list[DeviceInfo]:

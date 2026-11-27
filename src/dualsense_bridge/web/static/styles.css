@@ -170,6 +170,7 @@ textarea:focus-visible {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 1.2rem;
+  min-width: 0;
 }
 
 .card-header {
@@ -207,6 +208,14 @@ h3 { margin: 0.75rem 0; font-size: 0.95rem; color: var(--accent); }
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 0.55rem 0.7rem;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.metric strong {
+  font-size: 0.92rem;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
 }
 
 .metric-label {

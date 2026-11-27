@@ -1305,3 +1305,83 @@ class TestTransportTortureSuite:
             assert not w.is_alive()
         assert errors == []
         mock.close()
+
+    def test_win32_hid_hardening_restype_null_handle_bounded_wstring_and_drain_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # 1. HidD_GetHidGuid.restype explicitly set to None on Windows
+        if sys.platform == "win32":
+            real_libs = _load_win32_hid_libs()
+            assert real_libs.hid.HidD_GetHidGuid.restype is None
+
+        # 2. CreateFileW returning 0 (NULL) is rejected in both open() and _query_hid_device_info()
+        dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5", "usb")
+        libs_null, hid_null, k32_null = _make_libs(in_len=64, out_len=48)
+        monkeypatch.setattr(k32_null, "CreateFileW", lambda *_a: 0)
+        k32_null.last_error = 6
+        assert _query_hid_device_info(dev.path, hid_null, k32_null) is None  # type: ignore[arg-type]
+        tx_null = Win32HidTransport(dev, libs=libs_null)
+        with pytest.raises(OSError, match="Win32 error 6"):
+            tx_null.open()
+
+        # 3. _extract_interface_path bounds wstring_at even without NUL terminator
+        class _NoNulSetupApi:
+            def SetupDiGetDeviceInterfaceDetailW(
+                self,
+                _dev_info: int,
+                _iface: Any,
+                detail_buf: Any,
+                detail_size: int,
+                needed_ptr: Any,
+                _dev_data: Any,
+            ) -> bool:
+                raw_utf16 = r"\\?\hid#no_nul".encode("utf-16-le")
+                total = 4 + len(raw_utf16)
+                if detail_buf is None:
+                    ctypes.cast(needed_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = total
+                    return False
+                assert detail_size == total
+                ctypes.memmove(ctypes.addressof(detail_buf) + 4, raw_utf16, len(raw_utf16))
+                return True
+
+        iface = _SpDeviceInterfaceData(cbSize=ctypes.sizeof(_SpDeviceInterfaceData))
+        cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+        extracted = _extract_interface_path(
+            _NoNulSetupApi(), 0x5555, iface, cb_detail  # type: ignore[arg-type]
+        )
+        assert extracted == r"\\?\hid#no_nul"
+
+        # 4. close() drain timeout skips CloseHandle on active device & read_event (prevents UAF)
+        libs_hung, _, k32_hung = _make_libs(in_len=64, out_len=48)
+        k32_hung.wait_entered_event = threading.Event()
+        release_hung = threading.Event()
+
+        def _hung_wait(event: int, _timeout_ms: int) -> int:
+            del event
+            assert k32_hung.wait_entered_event is not None
+            k32_hung.wait_entered_event.set()
+            release_hung.wait(timeout=2.0)
+            return _WAIT_TIMEOUT
+
+        monkeypatch.setattr(k32_hung, "WaitForSingleObject", _hung_wait)
+        monkeypatch.setattr(k32_hung, "CancelIoEx", lambda *_a: True)
+        tx_hung = Win32HidTransport(dev, libs=libs_hung)
+        tx_hung._close_drain_timeout_s = 0.04
+        tx_hung.open()
+        orig_handle = tx_hung._handle
+        orig_read_evt = tx_hung._read_event
+        orig_write_evt = tx_hung._write_event
+        assert orig_handle and orig_read_evt and orig_write_evt
+
+        reader = threading.Thread(target=tx_hung.read_input, kwargs={"timeout_ms": 500})
+        reader.start()
+        assert k32_hung.wait_entered_event.wait(timeout=1.0)
+        with caplog.at_level("ERROR"):
+            tx_hung.close()
+        release_hung.set()
+        reader.join(timeout=2.0)
+
+        assert "skipping CloseHandle" in caplog.text
+        assert orig_write_evt in k32_hung.closed_handles
+        assert orig_handle not in k32_hung.closed_handles
+        assert orig_read_evt not in k32_hung.closed_handles

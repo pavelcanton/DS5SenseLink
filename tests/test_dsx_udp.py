@@ -561,6 +561,36 @@ class TestDsxUdpTorture:
         assert stats["packets_received"] == 32
         assert len(stats["recent_events"]) == 25
 
+    def test_dsx_recursion_wav_crash_and_path_scrubbing_regressions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine, mock = _make_engine()
+
+        # 1. Deeply nested JSON (depth 3000 < 64 KiB) caught cleanly (no RecursionError crash)
+        deep_pkt = b"[" * 3000 + b"]" * 3000
+        res_deep = process_dsx_packet(deep_pkt, engine)
+        assert res_deep.applied_count == 0 and len(res_deep.errors) == 1
+
+        # 2. Crafted RIFF/WAVE sub-chunk in DSX Type 10 caught cleanly (no RuntimeError crash)
+        wav_crash_pkt = (
+            b'{"instructions":[{"type":10,"parameters":[0,"UklGRhAAAABXQVZFYWJjZP///38="]}]}'
+        )
+        res_wav = process_dsx_packet(wav_crash_pkt, engine)
+        assert res_wav.applied_count == 0 and len(res_wav.errors) == 1
+        assert "Invalid WAV audio payload" in res_wav.errors[0]
+
+        # 3. Windows paths in HID OSError messages are scrubbed in errors & recent_events
+        def _path_boom(_cmd: object) -> bytes:
+            raise OSError(r"Write failed on C:\Users\Secret\device.hid")
+
+        monkeypatch.setattr(mock, "send_output", _path_boom)
+        srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
+        pkt = json.dumps({"instructions": [{"type": 2, "parameters": [0, 10, 20, 30]}]}).encode()
+        srv.handle_datagram(pkt, ("127.0.0.1", 51234))
+        ev_errors = srv.get_stats()["recent_events"][0]["errors"]
+        assert len(ev_errors) == 1
+        assert "Secret" not in ev_errors[0] and "<path>" in ev_errors[0]
+
 
 @pytest.mark.integration
 def test_dsx_udp_live_loopback_bound_port_and_overflow_resilience() -> None:

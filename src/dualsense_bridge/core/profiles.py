@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import pathlib
 import re
+import threading
 import time
+import uuid
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -450,11 +454,24 @@ class CommandArbiter:
         )
 
 
+def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
+    """Atomically write UTF-8 text via a unique sibling temp file and os.replace."""
+    tmp = dest.with_name(f".{dest.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, dest)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 class ProfileStore:
     """Safe JSON profile repository grounded in a dedicated directory."""
 
     def __init__(self, directory: pathlib.Path) -> None:
         self._dir = directory.resolve()
+        self._lock = threading.Lock()
         self._profiles: dict[str, ProfileConfigModel] = dict(BUILTIN_PROFILES)
         self._load_disk_profiles()
 
@@ -468,26 +485,29 @@ class ProfileStore:
                 # Eagerly verify triggers pass firewall
                 profile.to_output_command()
                 self._profiles[profile.id] = profile
-            except (OSError, ValueError, TypeError) as exc:
+            except (OSError, ValueError, TypeError, RecursionError) as exc:
                 logger.warning("Skipping invalid disk profile %s: %s", path.name, exc)
                 continue
 
     def list_profiles(self) -> list[ProfileConfigModel]:
-        return list(self._profiles.values())
+        with self._lock:
+            return list(self._profiles.values())
 
     def get(self, profile_id: str) -> ProfileConfigModel:
         safe_id = sanitize_profile_id(profile_id)
-        if safe_id not in self._profiles:
-            raise KeyError(f"Profile not found: {safe_id}")
-        return self._profiles[safe_id]
+        with self._lock:
+            if safe_id not in self._profiles:
+                raise KeyError(f"Profile not found: {safe_id}")
+            return self._profiles[safe_id]
 
     def save(self, profile: ProfileConfigModel) -> ProfileConfigModel:
         safe_id = sanitize_profile_id(profile.id)
         profile.to_output_command()  # Enforce trigger safety firewall before persistence
-        self._dir.mkdir(parents=True, exist_ok=True)
-        target = (self._dir / f"{safe_id}.json").resolve()
-        if target.parent != self._dir:
-            raise ValueError("Path traversal detected while saving profile")
-        target.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
-        self._profiles[safe_id] = profile
-        return profile
+        with self._lock:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            target = (self._dir / f"{safe_id}.json").resolve()
+            if target.parent != self._dir:
+                raise ValueError("Path traversal detected while saving profile")
+            _atomic_write_text(target, profile.model_dump_json(indent=2))
+            self._profiles[safe_id] = profile
+            return profile

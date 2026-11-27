@@ -125,8 +125,8 @@ def _decode_wav_bytes(raw: bytes) -> PcmAudioBuffer:
             sampwidth = wf.getsampwidth()
             sample_rate = wf.getframerate()
             frames = wf.readframes(wf.getnframes())
-    except (wave.Error, EOFError, struct.error) as exc:
-        raise ValueError(f"Invalid WAV container: {exc}") from exc
+    except (wave.Error, EOFError, struct.error, RuntimeError) as exc:
+        raise ValueError("Invalid WAV audio payload") from exc
     if sampwidth not in (1, 2, 3):
         raise ValueError(f"Only 8/16/24-bit PCM WAV is supported, got {sampwidth * 8}-bit")
     if channels not in (1, 2):

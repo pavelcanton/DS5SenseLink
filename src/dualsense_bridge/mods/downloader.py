@@ -21,6 +21,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
@@ -44,17 +45,46 @@ _LOGGER = logging.getLogger(__name__)
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _GNU_SHA_RE = re.compile(r"^([a-fA-F0-9]{64})(?:[ \t]+\*?(.+))?$")
 _MANUAL_EXEC_EXTENSIONS = frozenset({".exe", ".msi", ".bat", ".cmd", ".ps1", ".rar", ".7z", ".uf2"})
+class _WeakRefLock:
+    """Weak-referenceable lock wrapper preventing unbounded per-mod lock accumulation."""
+
+    __slots__ = ("__weakref__", "_lock")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> bool:
+        return self._lock.acquire()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: object,
+    ) -> None:
+        self._lock.release()
+
+
 _STAGE_LOCKS_GUARD = threading.Lock()
-_STAGE_LOCKS: dict[str, threading.Lock] = {}
+_STAGE_LOCKS: weakref.WeakValueDictionary[str, _WeakRefLock] = weakref.WeakValueDictionary()
 
 
-def get_mod_stage_lock(mod_id: str) -> threading.Lock:
-    """Return shared per-mod threading lock coordinating downloader and installer writes."""
+def get_mod_stage_lock(mod_id: str) -> _WeakRefLock:
+    """Return shared per-mod lock coordinating downloader and installer writes."""
     safe_id = sanitize_mod_id(mod_id)
     with _STAGE_LOCKS_GUARD:
         lock = _STAGE_LOCKS.get(safe_id)
         if lock is None:
-            lock = threading.Lock()
+            lock = _WeakRefLock()
             _STAGE_LOCKS[safe_id] = lock
         return lock
 
@@ -300,6 +330,29 @@ def _select_github_assets(
 
 
 _HTTP_STATUS_ERR_RE = re.compile(r"^Download failed with HTTP \d{3}$")
+_WIN_PATH_RE = re.compile(
+    r"(?:\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]+\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]+)"
+    r"|\\\\[^\\\r\n'\",;:|<>?*\s]+\\"
+    r"|[A-Za-z]:\\"
+    r"|(?<![A-Za-z])[A-Za-z]:/(?!/)"
+    r"|(?<![A-Za-z])[A-Za-z]:[^\\\r\n'\",;:|<>?*\s/]+\\)"
+    r"(?:(?![A-Za-z]:\\)[^\r\n'\",;:|<>?*])*"
+)
+
+
+def scrub_windows_paths(text: str, *, max_len: int = 280) -> str:
+    """Scrub Windows drive, UNC, and device paths plus control newlines from error text."""
+    cleaned = _WIN_PATH_RE.sub("<path>", text).replace("\r", " ").replace("\n", " ").strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def _parse_json_bytes(raw: bytes, label: str) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid {label} JSON payload") from exc
 
 
 def _sanitize_batch_error(exc: Exception) -> str:
@@ -313,7 +366,10 @@ def _sanitize_batch_error(exc: Exception) -> str:
             return msg
         _LOGGER.warning("Mod download/staging I/O error: %s", exc)
         return "Download or local staging I/O error"
-    return str(exc)
+    if isinstance(exc, aiohttp.ClientError):
+        _LOGGER.warning("Mod download HTTP client error: %s", exc)
+        return scrub_windows_paths(str(exc)) or "Upstream download request failed"
+    return scrub_windows_paths(str(exc)) or "Mod download failed"
 
 
 def _parse_nexus_file_id(chosen: dict[str, Any], mod_id: str) -> int:
@@ -389,7 +445,7 @@ class ModDownloader:
         _, meta_bytes = await self._fetch_allowlisted(
             entry.release_api_url, headers=gh_headers, max_bytes=2 * 1024 * 1024
         )
-        release = json.loads(meta_bytes.decode("utf-8"))
+        release = _parse_json_bytes(meta_bytes, f"GitHub release for {entry.repo}")
         if not isinstance(release, dict):
             raise ValueError(f"Invalid GitHub release payload for {entry.repo}")
         assets = release.get("assets", [])
@@ -437,7 +493,7 @@ class ModDownloader:
             max_bytes=2 * 1024 * 1024,
             allow_nexus_api=True,
         )
-        files_json = json.loads(files_bytes.decode("utf-8"))
+        files_json = _parse_json_bytes(files_bytes, f"NexusMods files for {entry.id}")
         if not isinstance(files_json, dict):
             raise ValueError(f"Invalid NexusMods files payload for {entry.id}")
         raw_files = files_json.get("files", [])
@@ -459,7 +515,7 @@ class ModDownloader:
             max_bytes=256 * 1024,
             allow_nexus_api=True,
         )
-        links = json.loads(dl_bytes.decode("utf-8"))
+        links = _parse_json_bytes(dl_bytes, f"NexusMods download link for {entry.id}")
         if (
             not isinstance(links, list)
             or not links
@@ -588,7 +644,7 @@ class ModDownloader:
                 data = json.loads(manifest.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     records.append(data)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, RecursionError) as exc:
                 _LOGGER.warning("Skipping unreadable stage manifest %s: %s", manifest, exc)
                 continue
         return records

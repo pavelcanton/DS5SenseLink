@@ -134,8 +134,8 @@ async def _run_serve(
         print("Press Ctrl+C to stop.")
         if open_browser:
             webbrowser.open(url)
-        while True:
-            await asyncio.sleep(3600)
+        stop_event = asyncio.Event()
+        await stop_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:

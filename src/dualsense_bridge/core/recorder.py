@@ -6,13 +6,14 @@ import json
 import time
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from dualsense_bridge.core.profiles import TriggerConfigModel
 from dualsense_bridge.protocol.reports import OutputCommand
 
 MAX_RECORDING_FRAMES: int = 5000
 MAX_RECORDING_OFFSET_MS: int = 600_000  # 10 minutes max per recording timeline
+MAX_REPLAY_CUMULATIVE_SLEEP_S: float = 600.0  # 10 minutes hard wall-clock sleep cap
 
 
 class RecordingFrame(BaseModel):
@@ -54,6 +55,18 @@ class TriggerRecording(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     frames: tuple[RecordingFrame, ...] = Field(default=(), max_length=MAX_RECORDING_FRAMES)
 
+    @model_validator(mode="after")
+    def _validate_monotonic_offsets(self) -> TriggerRecording:
+        prev = -1
+        for idx, frame in enumerate(self.frames):
+            if frame.offset_ms < prev:
+                raise ValueError(
+                    f"Recording frame {idx} offset_ms ({frame.offset_ms}) must be >= "
+                    f"previous frame offset_ms ({prev})"
+                )
+            prev = frame.offset_ms
+        return self
+
     @property
     def duration_ms(self) -> int:
         return self.frames[-1].offset_ms if self.frames else 0
@@ -63,7 +76,10 @@ class TriggerRecording(BaseModel):
 
     @classmethod
     def from_json(cls, raw_json: str) -> TriggerRecording:
-        data: Any = json.loads(raw_json)
+        try:
+            data: Any = json.loads(raw_json)
+        except RecursionError as exc:
+            raise ValueError("Recording JSON exceeds maximum nesting depth") from exc
         recording = cls.model_validate(data)
         # Validate every trigger frame against the opcode firewall eagerly
         for frame in recording.frames:
@@ -107,6 +123,8 @@ class SessionRecorder:
             return None
         ts = time.monotonic() if now is None else now
         offset_ms = min(MAX_RECORDING_OFFSET_MS, max(0, round((ts - self._started_at) * 1000.0)))
+        if self._frames and offset_ms < self._frames[-1].offset_ms:
+            offset_ms = self._frames[-1].offset_ms
         frame = RecordingFrame(
             offset_ms=offset_ms,
             left_trigger=(

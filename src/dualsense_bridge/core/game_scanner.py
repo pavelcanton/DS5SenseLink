@@ -23,6 +23,7 @@ LauncherKind = Literal["steam", "epic", "rockstar"]
 
 _VDF_KV_RE = re.compile(r'"((?:\\.|[^"\\])+)"\s+"((?:\\.|[^"\\])*)"')
 _VDF_UNESCAPE_RE = re.compile(r'\\(["\\])')
+MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024  # 4 MiB read cap for VDF/ACF/Epic manifests
 _DEFAULT_EPIC_MANIFEST_DIR = pathlib.Path(
     r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"
 )
@@ -106,25 +107,62 @@ def _unescape_vdf(value: str) -> str:
     return _VDF_UNESCAPE_RE.sub(r"\1", value)
 
 
+def _validate_local_abs_dir_str(raw: str) -> pathlib.Path | None:
+    """Reject UNC, Windows device prefixes, NUL bytes, and relative paths before any FS stat."""
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned:
+        return None
+    if cleaned.replace("/", "\\").startswith("\\\\"):
+        return None
+    candidate = pathlib.Path(cleaned)
+    if not candidate.is_absolute():
+        return None
+    return candidate
+
+
+def _resolve_local_dir(raw: str) -> pathlib.Path | None:
+    """Validate and resolve a local existing directory, blocking UNC/device/relative paths."""
+    candidate = _validate_local_abs_dir_str(raw)
+    if candidate is None:
+        return None
+    try:
+        if not candidate.exists():
+            return None
+        resolved = candidate.resolve()
+        if str(resolved).replace("/", "\\").startswith("\\\\") or not resolved.is_dir():
+            return None
+        return resolved
+    except (OSError, ValueError):
+        return None
+
+
+def _read_manifest_text(path: pathlib.Path, *, max_bytes: int = MAX_MANIFEST_BYTES) -> str:
+    """Read a UTF-8 launcher manifest file with a strict 4 MiB safety cap."""
+    if path.stat().st_size > max_bytes:
+        raise ValueError(f"Manifest {path.name} exceeds {max_bytes}-byte safety cap")
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    if len(text.encode("utf-8", errors="ignore")) > max_bytes:
+        raise ValueError(f"Manifest {path.name} exceeds {max_bytes}-byte safety cap")
+    return text
+
+
 def _parse_steam_library_dirs(steam_root: pathlib.Path) -> list[pathlib.Path]:
     dirs: list[pathlib.Path] = [steam_root]
+    seen_resolved: set[pathlib.Path] = {steam_root.resolve()}
     vdf_path = steam_root / "steamapps" / "libraryfolders.vdf"
     if not vdf_path.is_file():
         return dirs
     try:
-        text = vdf_path.read_text(encoding="utf-8", errors="ignore")
-    except OSError as exc:
+        text = _read_manifest_text(vdf_path)
+    except (OSError, ValueError) as exc:
         logger.debug("Could not read Steam libraryfolders.vdf at %s: %s", vdf_path, exc)
         return dirs
     for key, val in _VDF_KV_RE.findall(text):
         if key.lower() == "path" and val:
-            candidate = pathlib.Path(_unescape_vdf(val))
-            try:
-                exists = candidate.exists()
-            except (OSError, ValueError):
-                continue
-            if exists and candidate not in dirs:
-                dirs.append(candidate)
+            resolved = _resolve_local_dir(_unescape_vdf(val))
+            if resolved is not None and resolved not in seen_resolved:
+                seen_resolved.add(resolved)
+                dirs.append(resolved)
     return dirs
 
 
@@ -137,7 +175,7 @@ def _parse_steam_acf(
     try:
         kv = {
             k.lower(): _unescape_vdf(v)
-            for k, v in _VDF_KV_RE.findall(acf.read_text(encoding="utf-8", errors="ignore"))
+            for k, v in _VDF_KV_RE.findall(_read_manifest_text(acf))
         }
         appid = int(kv.get("appid", "0"))
     except (OSError, ValueError) as exc:
@@ -203,15 +241,16 @@ def _parse_epic_item(
     seen_ids: set[str],
 ) -> InstalledGame | None:
     try:
-        data = json.loads(item_file.read_text(encoding="utf-8", errors="ignore"))
-    except (OSError, ValueError) as exc:
+        data = json.loads(_read_manifest_text(item_file))
+    except (OSError, ValueError, RecursionError) as exc:
         logger.debug("Skipping unreadable Epic manifest %s: %s", item_file.name, exc)
         return None
     if not isinstance(data, dict):
         logger.warning("Skipping non-object Epic manifest %s", item_file.name)
         return None
     raw_loc = data.get("InstallLocation")
-    if not isinstance(raw_loc, str) or not raw_loc.strip():
+    loc_path = _resolve_local_dir(raw_loc) if isinstance(raw_loc, str) else None
+    if loc_path is None:
         return None
     raw_launch = data.get("LaunchExecutable")
     launch_exe = (
@@ -219,7 +258,6 @@ def _parse_epic_item(
         if isinstance(raw_launch, str) and raw_launch.strip()
         else ""
     )
-    loc_path = pathlib.Path(raw_loc.strip())
     game = by_exe.get(launch_exe)
     if game is None:
         for candidate_game in catalog:

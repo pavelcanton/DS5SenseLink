@@ -3,8 +3,15 @@
 
 const $ = (id) => document.getElementById(id);
 
+const ALLOWED_DOCTOR_LEVELS = new Set(["ok", "warn", "error", "info"]);
+const LOOPBACK_MODE_LABELS = {
+  process_loopback: "Process Loopback",
+  system_loopback_fallback: "System Fallback",
+};
+
 let csrfTokenPromise = null;
 let lastDsxEventsKey = "";
+let wsReconnectTimer = null;
 
 function setText(el, value) {
   if (!el) return;
@@ -39,13 +46,34 @@ function showAlert(message, kind = "info") {
   setClass(el, cls);
 }
 
+async function parseJsonResponse(resp) {
+  const ct = (resp.headers.get("content-type") || "").toLowerCase();
+  if (!ct.includes("application/json")) {
+    const text = (await resp.text()).trim();
+    if (!resp.ok) {
+      throw new Error(text ? `HTTP ${resp.status}: ${text.slice(0, 140)}` : `HTTP ${resp.status}`);
+    }
+    throw new Error(`Unexpected non-JSON response (HTTP ${resp.status})`);
+  }
+  let payload = null;
+  try {
+    payload = await resp.json();
+  } catch (_err) {
+    throw new Error(`Invalid JSON response (HTTP ${resp.status})`);
+  }
+  if (!resp.ok || !payload || !payload.ok) {
+    throw new Error((payload && payload.error) || `HTTP ${resp.status}`);
+  }
+  return payload;
+}
+
 async function ensureCsrfToken() {
   if (window.DSB.csrfToken) return window.DSB.csrfToken;
   if (!csrfTokenPromise) {
     csrfTokenPromise = fetch("/api/state")
-      .then((resp) => resp.json())
+      .then((resp) => parseJsonResponse(resp))
       .then((payload) => {
-        if (payload && payload.ok && payload.data && payload.data.csrf_token) {
+        if (payload.data && payload.data.csrf_token) {
           window.DSB.csrfToken = payload.data.csrf_token;
         }
         return window.DSB.csrfToken || "";
@@ -66,10 +94,7 @@ async function apiJson(url, method = "GET", body = null) {
     opts.body = JSON.stringify(body === null ? {} : body);
   }
   const resp = await fetch(url, opts);
-  const payload = await resp.json();
-  if (!resp.ok || !payload.ok) {
-    throw new Error(payload.error || `HTTP ${resp.status}`);
-  }
+  const payload = await parseJsonResponse(resp);
   if (url === "/api/state" && payload.data && payload.data.csrf_token) {
     window.DSB.csrfToken = payload.data.csrf_token;
   }
@@ -87,6 +112,7 @@ window.DSB = {
   setClass,
   showAlert,
   dismissAlert,
+  parseJsonResponse,
   ensureCsrfToken,
   apiJson,
   renderTelemetrySnapshot: null,
@@ -172,7 +198,11 @@ function renderSvgController(inp, out) {
 
 function renderAudioSnapshot(audio) {
   const lb = audio.loopback || {};
-  setText($("loopback-badge"), lb.mode || "unknown");
+  const lbMode = lb.mode || "unknown";
+  const lbEl = $("loopback-badge");
+  setText(lbEl, LOOPBACK_MODE_LABELS[lbMode] || lbMode);
+  setAttr(lbEl, "title", lbMode);
+  setAttr(lbEl, "data-mode", lbMode);
   const warnEl = $("loopback-warning");
   if (lb.warning) {
     setText(warnEl, lb.warning);
@@ -349,9 +379,11 @@ async function loadDoctor() {
     head.className = "list-item-head";
     const title = document.createElement("strong");
     title.textContent = `${item.title} (${item.code})`;
+    const rawLevel = String(item.level || "info").toLowerCase();
+    const safeLevel = ALLOWED_DOCTOR_LEVELS.has(rawLevel) ? rawLevel : "info";
     const badge = document.createElement("span");
-    badge.className = `badge badge-${item.level}`;
-    badge.textContent = item.level.toUpperCase();
+    badge.className = `badge badge-${safeLevel}`;
+    badge.textContent = safeLevel.toUpperCase();
     head.append(title, badge);
     const summary = document.createElement("p");
     summary.textContent = item.summary;
@@ -365,7 +397,23 @@ async function loadDoctor() {
   });
 }
 
+function scheduleWsReconnect() {
+  if (wsReconnectTimer !== null) return;
+  wsReconnectTimer = setTimeout(() => {
+    wsReconnectTimer = null;
+    connectWebSocket();
+  }, 1500);
+}
+
 function connectWebSocket() {
+  if (wsReconnectTimer !== null) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  const prev = window.DSB.ws;
+  if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
   window.DSB.ws = ws;
@@ -382,9 +430,10 @@ function connectWebSocket() {
     }
   });
   ws.addEventListener("close", () => {
+    if (window.DSB.ws === ws) window.DSB.ws = null;
     setText($("pill-ws"), "WS: переподключение…");
     setClass($("pill-ws"), "pill pill-warn");
-    setTimeout(connectWebSocket, 1500);
+    scheduleWsReconnect();
   });
 }
 
@@ -582,8 +631,7 @@ function wireCoreControls() {
       headers,
       body: raw,
     });
-    const payload = await resp.json();
-    if (!resp.ok || !payload.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
+    const payload = await parseJsonResponse(resp);
     showAlert(`Запись «${payload.data.name}» импортирована (${payload.data.frames.length} кадров).`);
   }));
 
@@ -639,13 +687,13 @@ function wireCoreControls() {
 }
 
 window.addEventListener("DOMContentLoaded", async () => {
-  wireCoreControls();
   try {
+    wireCoreControls();
     const initial = await apiJson("/api/state");
     renderSnapshot(initial);
     await loadDoctor();
   } catch (err) {
-    showAlert(`Ошибка инициализации: ${err.message}`, "error");
+    showAlert(`Ошибка инициализации: ${err.message || String(err)}`, "error");
   }
   connectWebSocket();
 });

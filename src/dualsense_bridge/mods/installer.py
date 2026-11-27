@@ -40,12 +40,15 @@ _ALLOWED_PF_GAME_LIBRARY_SUBPATHS: tuple[tuple[str, ...], ...] = (
     ("ubisoft", "ubisoft game launcher", "games"),
     ("ea games",),
 )
+_WIN_ILLEGAL_ZIP_CHARS: frozenset[str] = frozenset('<>|?*"')
 _BLOCKED_ZIP_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".exe",
         ".bat",
         ".cmd",
         ".ps1",
+        ".psm1",
+        ".psd1",
         ".vbs",
         ".vbe",
         ".js",
@@ -58,6 +61,18 @@ _BLOCKED_ZIP_EXTENSIONS: frozenset[str] = frozenset(
         ".msi",
         ".hta",
         ".pif",
+        ".pth",
+        ".py",
+        ".pyw",
+        ".reg",
+        ".msc",
+        ".cpl",
+        ".sct",
+        ".url",
+        ".scf",
+        ".chm",
+        ".jar",
+        ".library-ms",
     }
 )
 
@@ -140,6 +155,16 @@ def _is_allowed_pf_game_subdir(cand_norm: str, pf_root_norm: str) -> bool:
     )
 
 
+def _get_exact_blocked_roots() -> list[pathlib.Path]:
+    """Return user root directories blocked as exact targets without blocking %TEMP%."""
+    roots: list[pathlib.Path] = []
+    for env_key in ("USERPROFILE", "LOCALAPPDATA"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            roots.append(pathlib.Path(val))
+    return roots
+
+
 def _get_protected_roots(extra_blocked_roots: Sequence[pathlib.Path] = ()) -> list[pathlib.Path]:
     roots: list[pathlib.Path] = [
         pathlib.Path("C:\\Windows"),
@@ -150,27 +175,31 @@ def _get_protected_roots(extra_blocked_roots: Sequence[pathlib.Path] = ()) -> li
         pathlib.Path(__file__).resolve().parents[2],
         pathlib.Path.cwd().resolve(),
     ]
-    for env_key in ("SystemRoot", "WINDIR", "ProgramData"):
+    for env_key in ("SystemRoot", "WINDIR", "ProgramData", "APPDATA"):
         val = os.environ.get(env_key, "").strip()
         if val:
             roots.append(pathlib.Path(val))
     for pf_root in _get_program_files_roots():
         roots.append(pf_root / "RuDesktop")
-    appdata = os.environ.get("APPDATA", "").strip()
-    if appdata:
-        roots.append(
-            pathlib.Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-        )
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        la_path = pathlib.Path(local_appdata)
+        for sub in ("Programs", "Microsoft", "Packages"):
+            roots.append(la_path / sub)
     userprofile = os.environ.get("USERPROFILE", "").strip()
     if userprofile:
-        roots.append(pathlib.Path(userprofile) / ".ssh")
+        up_path = pathlib.Path(userprofile)
+        for sub in (".ssh", "Desktop", "Documents", "Downloads"):
+            roots.append(up_path / sub)
     roots.extend(extra_blocked_roots)
     return roots
 
 
 def _validate_zip_member_relpath(raw_name: str, target_root: pathlib.Path) -> pathlib.Path:
-    if "\x00" in raw_name or any(ord(ch) < 0x20 for ch in raw_name):
+    if "\x00" in raw_name or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_name):
         raise ValueError(f"Control character blocked in ZIP member path: {raw_name!r}")
+    if any(ch in _WIN_ILLEGAL_ZIP_CHARS for ch in raw_name):
+        raise ValueError(f"Illegal Windows filename character blocked in ZIP: {raw_name!r}")
     normalized = raw_name.replace("\\", "/")
     if not normalized or normalized.startswith("/") or ":" in normalized:
         raise ValueError(f"Unsafe ZIP member path blocked: {raw_name!r}")
@@ -290,6 +319,9 @@ def validate_safe_game_dir(
     if resolved == resolved.parent:
         raise ValueError(f"Refusing to install mod into filesystem root: {resolved}")
     cand_norm = os.path.normcase(os.path.normpath(str(resolved))).rstrip("\\/")
+    for exact_blocked in _get_exact_blocked_roots():
+        if cand_norm == _normalize_for_compare(exact_blocked):
+            raise ValueError(f"Refusing to modify protected user root directory: {resolved}")
     for blocked in _get_protected_roots(extra_blocked_roots):
         blocked_norm = _normalize_for_compare(blocked)
         if blocked_norm and (
@@ -309,6 +341,28 @@ def validate_safe_game_dir(
     return resolved
 
 
+def _register_zip_path(
+    rel: pathlib.Path,
+    seen_files: set[str],
+    seen_dirs: set[str],
+    raw_name: str,
+) -> None:
+    key = rel.as_posix().lower()
+    if key in seen_files:
+        raise ValueError(f"Duplicate or case-colliding ZIP member blocked: {raw_name!r}")
+    if key in seen_dirs:
+        raise ValueError(f"File/directory path collision blocked in ZIP: {raw_name!r}")
+    ancestors: list[str] = []
+    prefix = ""
+    for part in rel.parts[:-1]:
+        prefix = f"{prefix}/{part.lower()}" if prefix else part.lower()
+        if prefix in seen_files:
+            raise ValueError(f"File/directory path collision blocked in ZIP: {raw_name!r}")
+        ancestors.append(prefix)
+    seen_files.add(key)
+    seen_dirs.update(ancestors)
+
+
 def inspect_zip_members(
     zf: zipfile.ZipFile,
     target_root: pathlib.Path,
@@ -321,6 +375,7 @@ def inspect_zip_members(
         raise ValueError(f"ZIP archive exceeds max file count ({MAX_ZIP_FILES})")
     entries: list[tuple[zipfile.ZipInfo, pathlib.Path]] = []
     seen_casefold: set[str] = set()
+    seen_dirs: set[str] = set()
     total_size = 0
     for info in all_infos:
         if _is_zip_symlink(info):
@@ -337,10 +392,7 @@ def inspect_zip_members(
             raise ValueError(
                 f"Dangerous executable or script file blocked in game mod ZIP: {info.filename!r}"
             )
-        key = rel.as_posix().lower()
-        if key in seen_casefold:
-            raise ValueError(f"Duplicate or case-colliding ZIP member blocked: {info.filename!r}")
-        seen_casefold.add(key)
+        _register_zip_path(rel, seen_casefold, seen_dirs, info.filename)
         entries.append((info, rel))
     if not entries:
         raise ValueError("ZIP archive contains no extractable files")
@@ -404,7 +456,10 @@ class ModInstaller:
         mod_dir = (self._staging_root / safe_id).resolve()
         manifest_file = mod_dir / "stage_manifest.json"
         if manifest_file.is_file():
-            meta = json.loads(manifest_file.read_text(encoding="utf-8"))
+            try:
+                meta = json.loads(manifest_file.read_text(encoding="utf-8"))
+            except RecursionError as exc:
+                raise ValueError(f"Corrupt stage manifest for mod {safe_id!r}") from exc
             if not isinstance(meta, dict):
                 raise ValueError(f"Corrupt stage manifest for mod {safe_id!r}")
             staged_path = pathlib.Path(str(meta.get("staged_path", ""))).resolve()
@@ -450,18 +505,18 @@ class ModInstaller:
         except Exception:
             try:
                 _rollback_changes(target_root, backup_files_dir, created, backed_up)
-            except (OSError, ValueError) as rb_exc:
-                _LOGGER.error("Rollback failed for %s: %s", target_root, rb_exc)
+            except (OSError, ValueError):
+                _LOGGER.exception("Rollback failed for %s", target_root)
             raise
         return created, backed_up
 
     def install_staged_zip(self, mod_id: str, target_game_dir: pathlib.Path) -> InstalledModRecord:
         """Extract a staged .zip into target_game_dir with full backup & atomic rollback."""
         safe_id = sanitize_mod_id(mod_id)
-        target_root = validate_safe_game_dir(
-            target_game_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
-        )
         with self._lock, get_mod_stage_lock(safe_id):
+            target_root = validate_safe_game_dir(
+                target_game_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
+            )
             zip_path = self._find_staged_zip(safe_id)
             zip_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
             backup_dir = (self._backup_root / safe_id).resolve()
@@ -505,14 +560,20 @@ class ModInstaller:
             manifest_path = backup_dir / "install_manifest.json"
             if not manifest_path.is_file():
                 raise FileNotFoundError(f"No install manifest found for mod {safe_id!r}")
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            try:
+                data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except RecursionError as exc:
+                raise ValueError(f"Corrupt install manifest for mod {safe_id!r}") from exc
             if not isinstance(data, dict) or not isinstance(data.get("target_dir"), str):
                 raise ValueError(f"Corrupt install manifest for mod {safe_id!r}")
             created_raw = data.get("created_files", [])
             backed_up_raw = data.get("backed_up_files", [])
             if not isinstance(created_raw, list) or not isinstance(backed_up_raw, list):
                 raise ValueError(f"Corrupt install manifest file lists for mod {safe_id!r}")
-            target_root = pathlib.Path(data["target_dir"]).resolve()
+            target_root = validate_safe_game_dir(
+                pathlib.Path(data["target_dir"]),
+                extra_blocked_roots=(self._staging_root, self._backup_root),
+            )
             removed_count, restored_count = _rollback_changes(
                 target_root,
                 backup_dir / "files",
@@ -536,7 +597,7 @@ class ModInstaller:
                 data = json.loads(mf.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     items.append(data)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, RecursionError) as exc:
                 _LOGGER.warning("Skipping unreadable install manifest %s: %s", mf, exc)
                 continue
         return items

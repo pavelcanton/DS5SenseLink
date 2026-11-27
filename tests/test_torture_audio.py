@@ -2128,3 +2128,92 @@ class TestTortureLiveStream:
         worker.stop()
         assert not errors
         assert worker.get_status().running is False
+
+    def test_hardening_regressions_wav_resamplers_dsp_and_wasapi_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Crafted RIFF/WAVE chunk triggering wave.py RuntimeError -> ValueError
+        with pytest.raises(ValueError, match="Invalid WAV audio payload"):
+            decode_base64_audio("UklGRhAAAABXQVZFYWJjZP///38=")
+
+        # 2. Extreme finite floats in resample_16_to_15 and resample_stereo_linear stay in [-1, 1]
+        ext_512 = [(-1e308, -1e308), (1e308, 1e308)] + [(0.0, 0.0)] * 510
+        res15 = resample_16_to_15(ext_512)
+        assert all(math.isfinite(lv) and math.isfinite(rv) for lv, rv in res15)
+        assert all(-1.0 <= lv <= 1.0 and -1.0 <= rv <= 1.0 for lv, rv in res15)
+
+        res_lin = resample_stereo_linear([(-1e308, 1e308), (1e308, -1e308)], 48_000, 96_000)
+        assert all(math.isfinite(lv) and math.isfinite(rv) for lv, rv in res_lin)
+        assert all(-1.0 <= lv <= 1.0 and -1.0 <= rv <= 1.0 for lv, rv in res_lin)
+
+        # 3. resample_stereo_linear fast-path (same rate / non-positive rate) sanitizes NaN/Inf
+        fast_same = resample_stereo_linear(
+            [(float("nan"), float("inf")), (2.5, -2.5)], 48_000, 48_000
+        )
+        assert fast_same == [(0.0, 0.0), (1.0, -1.0)]
+        fast_zero = resample_stereo_linear([(float("-inf"), 5.0)], 0, 48_000)
+        assert fast_zero == [(0.0, 1.0)]
+
+        # 4. ClickProofMicDsp clamps finite out-of-range inputs on BOTH bypass and enabled paths
+        bypass = ClickProofMicDsp(MicDspConfig(enabled=False))
+        b_out, b_tel = bypass.process([1e200, -1e200])
+        assert b_out == [1.0, -1.0]
+        assert b_tel.input_rms_db == pytest.approx(0.0) and b_tel.peak_level == 1.0
+
+        active = ClickProofMicDsp(MicDspConfig(enabled=True, lookahead_ms=0.0))
+        a_out, a_tel = active.process([1e200 if i % 2 == 0 else -1e200 for i in range(480)])
+        assert all(math.isfinite(v) and -1.0 <= v <= 1.0 for v in a_out)
+        assert a_tel.input_rms_db == pytest.approx(0.0)
+        assert a_tel.gate_open is True
+
+        # 5. WASAPI _extract_mix_format frees mix_ptr on unexpected Exception & __all__ clean
+        assert "_read_prop_string" not in wasapi_ctypes.__all__
+        freed_mix: list[int] = []
+        mix_buf = WaveFormatEx(WAVE_FORMAT_IEEE_FLOAT, 4, 48_000, 768_000, 16, 32, 0)
+
+        class _OleFree:
+            def CoTaskMemFree(self, ptr: Any) -> None:
+                freed_mix.append(int(ptr.value if hasattr(ptr, "value") else ptr))
+
+        def _vt_mix(_ptr: int, _slot: int, _res: Any, *_args: Any) -> Any:
+            def _call(_self: int, out_p: Any) -> int:
+                ctypes.cast(out_p, ctypes.POINTER(ctypes.c_void_p)).contents.value = (
+                    ctypes.addressof(mix_buf)
+                )
+                return 0
+
+            return _call
+
+        monkeypatch.setattr(wasapi_ctypes, "_vtable_func", _vt_mix)
+        monkeypatch.setattr(
+            wasapi_ctypes,
+            "inspect_render_mix_format",
+            lambda *_a: (_ for _ in ()).throw(RuntimeError("unexpected inspect error")),
+        )
+        with pytest.raises(RuntimeError, match="unexpected inspect error"):
+            _extract_mix_format(0x1, _OleFree())
+        assert freed_mix == [ctypes.addressof(mix_buf)]
+
+        # 6. _pick_capture_device releases dev_ptr when _describe_imm_device raises OSError
+        released_devs: list[int] = []
+
+        def _vt_pick(_ptr: int, _slot: int, _res: Any, *_args: Any) -> Any:
+            def _call(_self: int, _flow: int, _role: int, out_p: Any) -> int:
+                ctypes.cast(out_p, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x999
+                return 0
+
+            return _call
+
+        monkeypatch.setattr(wasapi_ctypes, "_vtable_func", _vt_pick)
+        monkeypatch.setattr(
+            wasapi_ctypes,
+            "_describe_imm_device",
+            lambda *_a: (_ for _ in ()).throw(OSError("describe boom")),
+        )
+        monkeypatch.setattr(
+            wasapi_ctypes, "com_release", lambda p: released_devs.append(int(p or 0))
+        )
+        cap = Win32WasapiLoopbackCapture()
+        with pytest.raises(OSError, match="describe boom"):
+            cap._pick_capture_device(_OleFree(), 0x10)
+        assert released_devs == [0x999]

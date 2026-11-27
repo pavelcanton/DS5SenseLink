@@ -37,7 +37,11 @@ from dualsense_bridge.core.profiles import (
     ProfileStore,
     TriggerConfigModel,
 )
-from dualsense_bridge.core.recorder import SessionRecorder, TriggerRecording
+from dualsense_bridge.core.recorder import (
+    MAX_REPLAY_CUMULATIVE_SLEEP_S,
+    SessionRecorder,
+    TriggerRecording,
+)
 from dualsense_bridge.protocol.constants import (
     AUDIO_CONTROL2_DEFAULT,
     AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
@@ -209,7 +213,13 @@ class DualSenseWorkbenchEngine:
                     label=profile.id,
                     now=now,
                 )
-            except (KeyError, ValueError):
+            except (KeyError, ValueError) as exc:
+                logger.debug(
+                    "Clearing GAME_PROFILE layer for %s (invalid profile %r): %s",
+                    game.game_id,
+                    game.profile_id,
+                    exc,
+                )
                 self._arbiter.clear_layer("GAME_PROFILE")
         else:
             self._arbiter.clear_layer("GAME_PROFILE")
@@ -538,14 +548,31 @@ class DualSenseWorkbenchEngine:
         rec = self._recorder.last_recording
         if rec is None or not rec.frames:
             return 0
-        clamped_speed = max(0.1, min(10.0, speed))
+        safe_speed = speed if math.isfinite(speed) else 1.0
+        clamped_speed = max(0.1, min(10.0, safe_speed))
+        total_sleep_s = 0.0
+        prev_check_ms = 0
+        for frame in rec.frames:
+            if frame.offset_ms < prev_check_ms:
+                raise ValueError("Recording frames must have monotonically non-decreasing offsets")
+            total_sleep_s += (frame.offset_ms - prev_check_ms) / 1000.0 / clamped_speed
+            prev_check_ms = frame.offset_ms
+        if total_sleep_s > MAX_REPLAY_CUMULATIVE_SLEEP_S:
+            raise ValueError(
+                f"Replay duration ({total_sleep_s:.1f}s) exceeds cap "
+                f"({MAX_REPLAY_CUMULATIVE_SLEEP_S:.0f}s); increase replay speed"
+            )
         async with self._replay_lock:
             prev_ms = 0
             played = 0
+            slept_s = 0.0
             for frame in rec.frames:
                 delta_s = max(0.0, (frame.offset_ms - prev_ms) / 1000.0) / clamped_speed
                 if delta_s > 0:
+                    if slept_s + delta_s > MAX_REPLAY_CUMULATIVE_SLEEP_S:
+                        raise ValueError("Replay exceeded cumulative sleep cap")
                     await asyncio.sleep(delta_s)
+                    slept_s += delta_s
                 prev_ms = frame.offset_ms
                 self.apply_manual_command(frame.to_output_command(), label=f"replay:{rec.name}")
                 played += 1
