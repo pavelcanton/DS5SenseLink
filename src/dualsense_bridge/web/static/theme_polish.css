@@ -329,12 +329,221 @@ progress::-webkit-progress-value {
   background: rgba(22, 33, 56, 0.42);
 }
 
+/* Feature Wave 2 — Obsidian-Cobalt Hardware Deck, Eco Guardian, Health Lab & DSU UI */
+input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  background: var(--panel-deep);
+  color: var(--text);
+  border: 1px solid var(--border-control);
+  border-radius: 9px;
+  padding: 0.48rem 0.68rem;
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+input[type="number"]:hover {
+  border-color: #88a4cc;
+}
+input.fw2-input-invalid {
+  border-color: #f87171;
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.25);
+}
+
+.fw2-telemetry-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.72rem 0.82rem;
+  margin-bottom: 0.75rem;
+  background: #0b1120;
+  border: 1px solid var(--border-control);
+  border-radius: 10px;
+}
+.fw2-vol-wrap {
+  width: 100%;
+}
+#deck-vol-meter::-webkit-progress-value {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 9px, rgba(5, 8, 17, 0.34) 9px 11px),
+    linear-gradient(90deg, #0060d6 0%, #56ccf2 65%, #34d399 100%);
+}
+#deck-vol-meter::-moz-progress-bar {
+  background: linear-gradient(90deg, #0060d6 0%, #56ccf2 65%, #34d399 100%);
+}
+
+.fw2-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.42rem;
+}
+
+.fw2-edge-strip {
+  padding: 0.68rem 0.8rem;
+  background: #11192c;
+  border: 1px solid var(--border-control);
+  border-radius: 10px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.fw2-edge-strip[data-edge="true"] {
+  border-color: #56ccf2;
+  box-shadow: 0 0 0 1px rgba(86, 204, 242, 0.24), inset 0 1px 0 rgba(186, 230, 253, 0.16);
+}
+.fw2-strip-note {
+  margin: 0 0 0.5rem;
+  font-size: 0.78rem;
+  color: #a3b5cc;
+  line-height: 1.4;
+}
+
+.fw2-edge-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.24rem 0.62rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: #0f172a;
+  border: 1px solid #627a9e;
+  color: #cbd5e1;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.fw2-edge-pill[data-state="active"] {
+  background: rgba(0, 96, 214, 0.34);
+  border-color: #7dd3fc;
+  color: #f0f9ff;
+  box-shadow: 0 0 10px rgba(86, 204, 242, 0.45);
+}
+.fw2-edge-meta {
+  background: #162038;
+  color: #bae6fd;
+  border-color: #5b7294;
+}
+
+.fw2-inline-status {
+  margin: 0;
+  font-size: 0.78rem;
+  color: #a3b5cc;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+.fw2-led-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.68rem;
+  margin-top: 0.85rem;
+  padding: 0.6rem 0.78rem;
+  background: #070c18;
+  border: 1px solid var(--border-control);
+  border-radius: 10px;
+}
+.fw2-led-svg {
+  display: block;
+  width: 64px;
+  height: 24px;
+  flex-shrink: 0;
+}
+.fw2-led-hex {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #bae6fd;
+  font-variant-numeric: tabular-nums;
+}
+
+.fw2-health-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 0.5rem;
+  background: linear-gradient(180deg, #0b1120 0%, #070c18 100%);
+  border: 1px solid var(--border-control);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(226, 240, 255, 0.08);
+}
+
+#btn-health-off {
+  border-color: #34d399;
+  color: #6ee7b7;
+}
+#btn-health-l2 {
+  border-color: #56ccf2;
+  color: #bae6fd;
+}
+#btn-health-r2 {
+  border-color: #fb7185;
+  color: #fecdd3;
+}
+#btn-health-both {
+  border-color: #60a5fa;
+  color: #dbeafe;
+}
+#btn-health-rl,
+#btn-health-rr {
+  border-color: #fbbf24;
+  color: #fde68a;
+}
+
+.fw2-passport-out {
+  max-height: 280px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #dbe7f5;
+}
+
+.fw2-imu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 0.65rem;
+  margin-top: 0.65rem;
+}
+.fw2-imu-chip {
+  background: #0b1120;
+  border: 1px solid var(--border-control);
+  border-radius: 10px;
+  padding: 0.58rem 0.78rem;
+  color: #e2e8f0;
+}
+.fw2-imu-val {
+  display: block;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.84rem;
+  color: #7dd3fc;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (forced-colors: active) {
+  input[type="number"],
+  .fw2-telemetry-bar,
+  .fw2-edge-strip,
+  .fw2-edge-pill,
+  .fw2-led-preview,
+  .fw2-health-canvas,
+  .fw2-imu-chip {
+    border-color: CanvasText;
+  }
+  .fw2-edge-pill[data-state="active"] {
+    border-color: Highlight;
+    box-shadow: none;
+  }
+}
+
 /* Reduced Motion: disable all animation/transitions while keeping static active glow */
 @media (prefers-reduced-motion: reduce) {
   .tab-panel.active,
   #pill-device[data-conn="offline"]::before,
   #ds-svg .mute-pulse {
     animation: none !important;
+  }
+  input[type="number"],
+  .fw2-edge-strip,
+  .fw2-edge-pill {
+    transition: none !important;
   }
   #ds-svg .mute-pulse {
     opacity: 1;

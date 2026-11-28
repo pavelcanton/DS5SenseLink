@@ -1,0 +1,473 @@
+/* DualSense Bridge — FW2 F3 Hardware Mute/Edge Deck & F4 Eco-Battery Guardian / Dynamic Lightbar (Strict CSP) */
+"use strict";
+
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  const DECK_ACTIONS = [
+    ["none", "Нет действия (none)"],
+    ["toggle_mic_mute", "Микрофон Mute (toggle_mic_mute)"],
+    ["toggle_master_mute", "Звук Mute (toggle_master_mute)"],
+    ["cycle_profile", "Следующий профиль (cycle_profile)"],
+    ["toggle_live_haptics", "Live-хаптика Вкл/Выкл (toggle_live_haptics)"],
+  ];
+  const BT_DISCONNECT_OPTIONS = [
+    ["0", "Выкл (0 мин)"], ["5", "5 мин"], ["10", "10 мин"], ["15", "15 мин"], ["30", "30 мин"],
+    ["45", "45 мин"], ["60", "60 мин"], ["90", "90 мин"], ["120", "120 мин"], ["180", "180 мин"],
+  ];
+  const LED_MODES = [
+    ["static", "Статический (static)"], ["battery", "Индикатор батареи (battery)"],
+    ["charging_pulse", "Пульсация зарядки (charging_pulse)"], ["audio_reactive", "Аудио-реактивный (audio_reactive)"],
+  ];
+
+  const makeGuard = () => ({ dirty: false, editGen: 0, inFlight: 0, last: null });
+  const deckGuard = makeGuard();
+  const ecoGuard = makeGuard();
+  const ledGuard = makeGuard();
+
+  const unwrap = (res, key) => (res && typeof res === "object" && key in res ? res[key] : res);
+  const clampByte = (v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0)));
+  const rgbToHex = (rgb) => {
+    const arr = Array.isArray(rgb) && rgb.length >= 3 ? rgb : [0, 112, 243];
+    return "#" + arr.slice(0, 3).map((c) => clampByte(c).toString(16).padStart(2, "0")).join("");
+  };
+
+  function buildNode(node, props, children, isSvg) {
+    Object.entries(props).forEach(([k, v]) => {
+      if (!isSvg && k === "className") node.className = v;
+      else if (!isSvg && k === "textContent") node.textContent = v;
+      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
+        node.setAttribute(k, String(v));
+      }
+    });
+    children.forEach((c) => { if (c !== null && c !== undefined) node.append(c); });
+    return node;
+  }
+
+  const el = (tag, props = {}, children = []) => buildNode(document.createElement(tag), props, children, false);
+  const svgEl = (tag, attrs = {}, children = []) => buildNode(document.createElementNS(SVG_NS, tag), attrs, children, true);
+
+  function makeSelect(id, options) {
+    const sel = el("select", { id });
+    options.forEach(([v, t]) => sel.append(el("option", { value: v, textContent: t })));
+    return sel;
+  }
+
+  function makeSlider(id, lblId, title, min, max, value, step = "1") {
+    const inp = el("input", { id, type: "range", min: String(min), max: String(max), step: String(step), value: String(value) });
+    const valEl = el("span", { id: lblId, className: "slider-val", textContent: String(value) });
+    inp.addEventListener("input", () => {
+      window.DSB.setText(valEl, inp.value);
+      if (typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(inp);
+    });
+    if (window.DSB && typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(inp);
+    return el("label", { for: id, className: "slider-label" }, [
+      el("span", { className: "label-head" }, [el("span", { textContent: title }), valEl]),
+      inp,
+    ]);
+  }
+
+  function formatIdleSeconds(raw) {
+    const total = Math.max(0, Math.floor(Number(raw) || 0));
+    if (total >= 3600) return `${Math.floor(total / 3600)}ч ${String(Math.floor((total % 3600) / 60)).padStart(2, "0")}м`;
+    if (total >= 60) return `${Math.floor(total / 60)}м ${String(total % 60).padStart(2, "0")}с`;
+    return `${total} с`;
+  }
+
+  function setBadge(id, text, cls) {
+    const node = $(id);
+    window.DSB.setText(node, text);
+    window.DSB.setClass(node, cls);
+  }
+
+  function syncFieldValue(id, val, lblId = null, active = null) {
+    const node = $(id);
+    if (!node || active === node || val === undefined || val === null) return;
+    const strVal = String(val);
+    if (node.tagName === "SELECT" && !Array.from(node.options).some((o) => o.value === strVal)) {
+      node.append(el("option", { value: strVal, textContent: `${strVal} мин` }));
+    }
+    if (node.value !== strVal) node.value = strVal;
+    if (lblId) window.DSB.setText($(lblId), node.value);
+    if (node.type === "range" && typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(node);
+  }
+
+  function syncCheckbox(id, val, active = null) {
+    const node = $(id);
+    if (node && active !== node && typeof val === "boolean" && node.checked !== val) node.checked = val;
+  }
+
+  function wireDirty(nodes, guard) {
+    const mark = () => { guard.dirty = true; guard.editGen += 1; };
+    nodes.filter(Boolean).forEach((node) => {
+      node.addEventListener("input", mark);
+      node.addEventListener("change", mark);
+    });
+  }
+
+  async function guardedPost(guard, url, payload, onApply, getFallback, okMsg) {
+    const gen = guard.editGen;
+    guard.inFlight += 1;
+    let res = null;
+    try {
+      res = await window.DSB.apiJson(url, "POST", payload);
+      if (guard.editGen === gen) guard.dirty = false;
+    } catch (err) {
+      if (guard.editGen === gen) guard.dirty = false;
+      guard.inFlight = Math.max(0, guard.inFlight - 1);
+      const fb = guard.last || getFallback();
+      if (guard.inFlight === 0 && guard.editGen === gen && fb) onApply(fb, true);
+      throw err;
+    }
+    guard.inFlight = Math.max(0, guard.inFlight - 1);
+    onApply(res, guard.inFlight === 0 && guard.editGen === gen);
+    window.DSB.showAlert(okMsg);
+  }
+
+  // --- F3: HARDWARE MUTE & DUALSENSE EDGE DECK ---
+  function renderHardwareDeck(raw, forceSync = false) {
+    const st = unwrap(raw, "hardware_deck");
+    if (!st || typeof st !== "object") return;
+    deckGuard.last = st;
+    const cfg = st.config || {};
+    const edge = st.edge || {};
+    const audio = st.audio || {};
+    const audioReady = audio.available !== false;
+    const isEdge = Boolean(edge.is_edge);
+
+    setBadge("deck-edge-badge", isEdge ? "DualSense Edge 0x0DF2" : "Standard DualSense", isEdge ? "badge badge-accent" : "badge badge-info");
+
+    const rawVol = st.master_volume !== null && st.master_volume !== undefined ? st.master_volume : (audioReady ? audio.master_volume : null);
+    const hasVol = rawVol !== null && rawVol !== undefined && Number.isFinite(Number(rawVol));
+    const volPct = hasVol ? Math.max(0, Math.min(100, Math.round(Number(rawVol) * 100))) : 0;
+    const meter = $("deck-vol-meter");
+    if (meter && meter.value !== volPct) meter.value = volPct;
+    window.DSB.setText($("deck-vol-pct"), hasVol ? `${volPct}%` : "—");
+
+    const masterMuted = st.master_muted !== null && st.master_muted !== undefined
+      ? Boolean(st.master_muted) : (audioReady && typeof audio.master_muted === "boolean" ? audio.master_muted : null);
+    const micMuted = st.mic_muted !== null && st.mic_muted !== undefined
+      ? Boolean(st.mic_muted) : (audioReady && typeof audio.mic_muted === "boolean" ? audio.mic_muted : null);
+
+    setBadge("deck-master-mute-badge", masterMuted === null ? "Звук: —" : (masterMuted ? "Звук: Mute" : "Звук: Вкл"),
+      masterMuted === null ? "badge badge-info" : (masterMuted ? "badge badge-warn" : "badge badge-ok"));
+    setBadge("deck-mic-mute-badge", micMuted === null ? "Микрофон: —" : (micMuted ? "Микрофон: Mute" : "Микрофон: Вкл"),
+      micMuted === null ? "badge badge-info" : (micMuted ? "badge badge-warn" : "badge badge-ok"));
+
+    window.DSB.setAttr($("deck-edge-strip"), "data-edge", isEdge ? "true" : "false");
+    window.DSB.setText($("deck-edge-standby"), isEdge
+      ? "DualSense Edge 0x0DF2 активен: Fn / Paddle / Trigger Stop в реальном времени."
+      : "Режим ожидания Edge: подключите DualSense Edge (PID 0x0DF2) для телеметрии Fn, лепестков и стопоров.");
+    const setPill = (id, on) => window.DSB.setAttr($(id), "data-state", isEdge && on ? "active" : "idle");
+    setPill("edge-pill-fnl", Boolean(edge.fn_left));
+    setPill("edge-pill-fnr", Boolean(edge.fn_right));
+    setPill("edge-pill-pl", Boolean(edge.paddle_left));
+    setPill("edge-pill-pr", Boolean(edge.paddle_right));
+    const slotNum = Math.max(1, Math.min(4, (Number(edge.active_profile_slot) || 0) + 1));
+    window.DSB.setText($("edge-pill-slot"), isEdge ? `Slot ${slotNum}` : "Slot —");
+    window.DSB.setText($("edge-pill-l2stop"), `L2 Stop: ${isEdge ? (edge.left_trigger_stop || "unknown") : "—"}`);
+    window.DSB.setText($("edge-pill-r2stop"), `R2 Stop: ${isEdge ? (edge.right_trigger_stop || "unknown") : "—"}`);
+    window.DSB.setText($("deck-status-note"), st.last_error
+      ? `Core Audio: ${st.last_error}`
+      : `Пульт: ${cfg.enabled ? "ВКЛ" : "ВЫКЛ (Opt-in)"} · Действий: ${st.action_count ?? 0}`);
+
+    if (!forceSync && (deckGuard.dirty || deckGuard.inFlight > 0)) return;
+    const active = forceSync ? null : document.activeElement;
+    syncCheckbox("deck-enabled", cfg.enabled, active);
+    syncFieldValue("deck-short-action", cfg.mute_short_action, null, active);
+    syncFieldValue("deck-long-action", cfg.mute_long_action, null, active);
+    syncFieldValue("deck-paddle-l", cfg.edge_paddle_left_action, null, active);
+    syncFieldValue("deck-paddle-r", cfg.edge_paddle_right_action, null, active);
+    syncCheckbox("deck-sync-led", cfg.sync_mute_led, active);
+    syncCheckbox("deck-edge-fn-vol", cfg.edge_fn_volume_enabled, active);
+  }
+
+  function buildHardwareDeckCard() {
+    const chkEnabled = el("input", { id: "deck-enabled", type: "checkbox" });
+    const chkSyncLed = el("input", { id: "deck-sync-led", type: "checkbox" });
+    chkSyncLed.checked = true;
+    const chkFnVol = el("input", { id: "deck-edge-fn-vol", type: "checkbox" });
+    chkFnVol.checked = true;
+
+    const selShort = makeSelect("deck-short-action", DECK_ACTIONS);
+    selShort.value = "toggle_mic_mute";
+    const selLong = makeSelect("deck-long-action", DECK_ACTIONS);
+    selLong.value = "toggle_master_mute";
+    const selPaddleL = makeSelect("deck-paddle-l", DECK_ACTIONS);
+    const selPaddleR = makeSelect("deck-paddle-r", DECK_ACTIONS);
+
+    const btnMic = el("button", { id: "btn-deck-mic", type: "button", className: "btn btn-secondary btn-xs", textContent: "Mic Mute" });
+    const btnMaster = el("button", { id: "btn-deck-master", type: "button", className: "btn btn-secondary btn-xs", textContent: "Master Mute" });
+    const btnVDown = el("button", { id: "btn-deck-vdown", type: "button", className: "btn btn-secondary btn-xs", textContent: "Vol -5%" });
+    const btnVUp = el("button", { id: "btn-deck-vup", type: "button", className: "btn btn-secondary btn-xs", textContent: "Vol +5%" });
+    const btnSave = el("button", { id: "btn-deck-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить пульт" });
+
+    const wireQuick = (btn, action, label) => btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
+      renderHardwareDeck(await window.DSB.apiJson("/api/hardware-deck/action", "POST", { action }));
+      window.DSB.showAlert(`Команда Core Audio выполнена: ${label}.`);
+    }));
+    wireQuick(btnMic, "toggle_mic_mute", "Mic Mute");
+    wireQuick(btnMaster, "toggle_master_mute", "Master Mute");
+    wireQuick(btnVDown, "volume_down", "Vol -5%");
+    wireQuick(btnVUp, "volume_up", "Vol +5%");
+    wireDirty([chkEnabled, selShort, selLong, selPaddleL, selPaddleR, chkSyncLed, chkFnVol], deckGuard);
+
+    btnSave.addEventListener("click", window.DSB.safeButtonAction(btnSave, async () => {
+      const payload = {
+        enabled: Boolean(chkEnabled.checked), mute_short_action: selShort.value,
+        mute_long_action: selLong.value, edge_paddle_left_action: selPaddleL.value,
+        edge_paddle_right_action: selPaddleR.value, sync_mute_led: Boolean(chkSyncLed.checked),
+        edge_fn_volume_enabled: Boolean(chkFnVol.checked),
+      };
+      await guardedPost(
+        deckGuard, "/api/hardware-deck/config", payload, renderHardwareDeck,
+        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.hardware_deck,
+        `Настройки пульта Mute / Edge сохранены (${payload.enabled ? "ВКЛ" : "ВЫКЛ"}).`,
+      );
+    }));
+
+    const edgeStrip = el("div", { id: "deck-edge-strip", className: "fw2-edge-strip", "data-edge": "false" }, [
+      el("p", { id: "deck-edge-standby", className: "fw2-strip-note", textContent: "Режим ожидания Edge: подключите DualSense Edge (PID 0x0DF2)." }),
+      el("div", { className: "fw2-pill-row" }, [
+        el("span", { id: "edge-pill-fnl", className: "fw2-edge-pill", "data-state": "idle", textContent: "Fn-L" }),
+        el("span", { id: "edge-pill-fnr", className: "fw2-edge-pill", "data-state": "idle", textContent: "Fn-R" }),
+        el("span", { id: "edge-pill-pl", className: "fw2-edge-pill", "data-state": "idle", textContent: "Paddle-L" }),
+        el("span", { id: "edge-pill-pr", className: "fw2-edge-pill", "data-state": "idle", textContent: "Paddle-R" }),
+        el("span", { id: "edge-pill-slot", className: "fw2-edge-pill fw2-edge-meta", textContent: "Slot —" }),
+        el("span", { id: "edge-pill-l2stop", className: "fw2-edge-pill fw2-edge-meta", textContent: "L2 Stop: —" }),
+        el("span", { id: "edge-pill-r2stop", className: "fw2-edge-pill fw2-edge-meta", textContent: "R2 Stop: —" }),
+      ]),
+    ]);
+
+    return el("article", { id: "fw2-deck-card", className: "card fw2-card" }, [
+      el("div", { className: "card-header" }, [
+        el("h2", { textContent: "Пульт кнопки Mute и DualSense Edge (0x0DF2)" }),
+        el("div", { className: "header-actions" }, [
+          el("span", { className: "badge badge-info", textContent: "Zero-SendInput · Core Audio COM" }),
+          el("span", { id: "deck-edge-badge", className: "badge badge-info", textContent: "Standard DualSense" }),
+        ]),
+      ]),
+      el("div", { className: "fw2-telemetry-bar" }, [
+        el("label", { for: "deck-vol-meter", className: "slider-label fw2-vol-wrap" }, [
+          el("span", { className: "label-head" }, [
+            el("span", { textContent: "Системная громкость (Core Audio)" }),
+            el("strong", { id: "deck-vol-pct", className: "slider-val", textContent: "—" }),
+          ]),
+          el("progress", { id: "deck-vol-meter", max: "100", value: "0", "aria-label": "Уровень системной громкости Windows" }),
+        ]),
+        el("div", { className: "fw2-pill-row" }, [
+          el("span", { id: "deck-master-mute-badge", className: "badge badge-info", role: "status", "aria-live": "polite", textContent: "Звук: —" }),
+          el("span", { id: "deck-mic-mute-badge", className: "badge badge-info", role: "status", "aria-live": "polite", textContent: "Микрофон: —" }),
+        ]),
+      ]),
+      edgeStrip,
+      el("div", { className: "btn-row wrap" }, [btnMic, btnMaster, btnVDown, btnVUp]),
+      el("hr", { className: "divider" }),
+      el("div", { className: "form-grid" }, [
+        el("label", { for: "deck-enabled", className: "checkbox-row field-wide" }, [chkEnabled, el("span", { textContent: "Включить пульт кнопки Mute и Edge (Opt-in)" })]),
+        el("label", { for: "deck-short-action" }, [document.createTextNode("Короткое нажатие Mute"), selShort]),
+        el("label", { for: "deck-long-action" }, [document.createTextNode("Долгое нажатие Mute"), selLong]),
+        el("label", { for: "deck-paddle-l" }, [document.createTextNode("Edge Левый лепесток (Paddle L)"), selPaddleL]),
+        el("label", { for: "deck-paddle-r" }, [document.createTextNode("Edge Правый лепесток (Paddle R)"), selPaddleR]),
+        el("label", { for: "deck-sync-led", className: "checkbox-row" }, [chkSyncLed, el("span", { textContent: "Синхронизация Mute LED" })]),
+        el("label", { for: "deck-edge-fn-vol", className: "checkbox-row" }, [chkFnVol, el("span", { textContent: "Edge: Fn + D-Pad ↑/↓ громкость" })]),
+      ]),
+      el("div", { className: "btn-row wrap" }, [
+        btnSave,
+        el("span", { id: "deck-status-note", className: "fw2-inline-status", role: "status", "aria-live": "polite", textContent: "Пульт: ВЫКЛ (Opt-in)" }),
+      ]),
+    ]);
+  }
+
+  // --- F4: ECO-BATTERY GUARDIAN & DYNAMIC LIGHTBAR ---
+  function renderPowerGuardian(raw, forceSync = false) {
+    const st = unwrap(raw, "power_guardian");
+    if (!st || typeof st !== "object") return;
+    ecoGuard.last = st;
+    const cfg = st.config || {};
+    const dec = st.last_decision || {};
+
+    window.DSB.setText($("eco-pill-idle"), `Idle: ${formatIdleSeconds(dec.idle_seconds)}`);
+    setBadge("eco-pill-coils", dec.disarm_triggers ? "Trigger Coils: Охлаждение / Disarm" : "Trigger Coils: Активны",
+      dec.disarm_triggers ? "badge badge-warn" : "badge badge-ok");
+    const ecoOn = Boolean(st.eco_active || dec.eco_active);
+    setBadge("eco-pill-throttle", ecoOn ? "Eco-Throttle: Активен" : "Eco-Throttle: Обычный", ecoOn ? "badge badge-accent" : "badge badge-info");
+    const btMins = Number(cfg.auto_bt_disconnect_minutes) || 0;
+    setBadge("eco-pill-btoff", btMins > 0 ? `BT Auto-Off: ${btMins} мин` : "BT Auto-Off: Выкл", btMins > 0 ? "badge badge-accent" : "badge badge-info");
+
+    if (!forceSync && (ecoGuard.dirty || ecoGuard.inFlight > 0)) return;
+    const active = forceSync ? null : document.activeElement;
+    syncCheckbox("eco-idle-disarm", cfg.idle_trigger_disarm_enabled, active);
+    syncFieldValue("eco-idle-sec", cfg.idle_disarm_seconds !== undefined ? Math.round(Number(cfg.idle_disarm_seconds)) : undefined, null, active);
+    syncCheckbox("eco-auto-throttle", cfg.auto_eco_throttle_enabled, active);
+    syncFieldValue("eco-bat-thr", cfg.eco_battery_threshold_pct, "lbl-eco-bat-thr", active);
+    syncCheckbox("eco-fuel-bar", cfg.battery_fuel_bar_enabled, active);
+    syncFieldValue("eco-bt-mins", cfg.auto_bt_disconnect_minutes, null, active);
+  }
+
+  function renderLedEffects(raw, fallbackOut = null, forceSync = false) {
+    const st = unwrap(raw, "led_effects");
+    if (st && typeof st === "object") ledGuard.last = st;
+    const cfg = (st && st.config) || {};
+    const outRgb = fallbackOut && Array.isArray(fallbackOut.lightbar_rgb) ? fallbackOut.lightbar_rgb : null;
+    const liveRgb = (st && Array.isArray(st.last_rgb) && st.last_rgb.length >= 3) ? st.last_rgb : (outRgb || [0, 112, 243]);
+    const hex = rgbToHex(liveRgb);
+    window.DSB.setAttr($("led-preview-chip"), "fill", hex);
+    window.DSB.setText($("led-preview-hex"), hex.toUpperCase());
+    if (st && typeof st === "object") {
+      window.DSB.setText($("led-emit-meta"), `Режим: ${cfg.mode || "static"} · Кадров: ${st.emit_count ?? 0}`);
+    }
+
+    if (!st || (!forceSync && (ledGuard.dirty || ledGuard.inFlight > 0))) return;
+    const active = forceSync ? null : document.activeElement;
+    syncFieldValue("led-mode", cfg.mode, null, active);
+    syncFieldValue("led-brightness", cfg.brightness, "lbl-led-brightness", active);
+    syncFieldValue("led-bt-hz", cfg.bt_max_hz, "lbl-led-bt-hz", active);
+  }
+
+  function buildEcoLightbarCard() {
+    const chkDisarm = el("input", { id: "eco-idle-disarm", type: "checkbox" });
+    chkDisarm.checked = true;
+    const inpIdleSec = el("input", { id: "eco-idle-sec", type: "number", min: "10", max: "7200", step: "10", value: "300" });
+    const chkThrottle = el("input", { id: "eco-auto-throttle", type: "checkbox" });
+    chkThrottle.checked = true;
+    const chkFuelBar = el("input", { id: "eco-fuel-bar", type: "checkbox" });
+    const selBtMins = makeSelect("eco-bt-mins", BT_DISCONNECT_OPTIONS);
+    const btnEcoSave = el("button", { id: "btn-eco-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить Eco" });
+    const btnBtDisc = el("button", {
+      id: "btn-eco-bt-disc", type: "button", className: "btn btn-secondary btn-xs",
+      title: "Чистый разрыв ACL-соединения через IOCTL_BTH_DISCONNECT_DEVICE (0x0041000C) без удаления сопряжения (BluetoothRemoveDevice не вызывается).",
+      textContent: "Отключить Bluetooth (без отвязки)",
+    });
+
+    const selLedMode = makeSelect("led-mode", LED_MODES);
+    const btnLedSave = el("button", { id: "btn-led-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить Lightbar" });
+    const ledSvg = svgEl("svg", { id: "led-preview-svg", class: "fw2-led-svg", viewBox: "0 0 64 24", role: "img", "aria-label": "Превью текущего цвета Lightbar" }, [
+      svgEl("rect", { id: "led-preview-chip", x: "2", y: "2", width: "60", height: "20", rx: "6", fill: "#0070f3", stroke: "#7dd3fc", "stroke-width": "1.5" }),
+    ]);
+
+    const ecoGrid = el("div", { className: "form-grid" }, [
+      el("label", { for: "eco-idle-disarm", className: "checkbox-row" }, [chkDisarm, el("span", { textContent: "Idle Disarm триггеров" })]),
+      el("label", { for: "eco-idle-sec" }, [document.createTextNode("Таймаут Idle Disarm (10..7200 с)"), inpIdleSec]),
+      el("label", { for: "eco-auto-throttle", className: "checkbox-row" }, [chkThrottle, el("span", { textContent: "Auto Eco-Throttle (BT)" })]),
+      makeSlider("eco-bat-thr", "lbl-eco-bat-thr", "Порог батареи Eco (%)", 5, 50, 20, "1"),
+      el("label", { for: "eco-fuel-bar", className: "checkbox-row" }, [chkFuelBar, el("span", { textContent: "5-LED Battery Fuel Bar (Opt-in)" })]),
+      el("label", { for: "eco-bt-mins" }, [document.createTextNode("Auto BT Disconnect (0 = Выкл, 5..180 мин)"), selBtMins]),
+    ]);
+    const ledGrid = el("div", { className: "form-grid" }, [
+      el("label", { for: "led-mode" }, [document.createTextNode("Режим Lightbar"), selLedMode]),
+      makeSlider("led-brightness", "lbl-led-brightness", "Яркость (0.1..1.0)", 0.1, 1.0, 1.0, "0.05"),
+      makeSlider("led-bt-hz", "lbl-led-bt-hz", "BT Max Hz (1..10 Гц)", 1.0, 10.0, 10.0, "0.5"),
+    ]);
+
+    wireDirty([chkDisarm, inpIdleSec, chkThrottle, ecoGrid.querySelector("#eco-bat-thr"), chkFuelBar, selBtMins], ecoGuard);
+    inpIdleSec.addEventListener("input", () => {
+      const raw = String(inpIdleSec.value || "").trim();
+      const val = Number(raw);
+      inpIdleSec.classList.toggle("fw2-input-invalid", !/^\d+$/.test(raw) || val < 10 || val > 7200);
+    });
+    wireDirty([selLedMode, ledGrid.querySelector("#led-brightness"), ledGrid.querySelector("#led-bt-hz")], ledGuard);
+
+    btnEcoSave.addEventListener("click", window.DSB.safeButtonAction(btnEcoSave, async () => {
+      const rawIdle = String(inpIdleSec.value || "").trim();
+      const idleSec = Number(rawIdle);
+      if (!/^\d+$/.test(rawIdle) || !Number.isFinite(idleSec) || idleSec < 10 || idleSec > 7200) {
+        inpIdleSec.classList.add("fw2-input-invalid");
+        throw new Error("Таймаут Idle Disarm должен быть целым числом в диапазоне 10..7200 сек.");
+      }
+      inpIdleSec.classList.remove("fw2-input-invalid");
+      const btMins = Number(selBtMins.value);
+      if (!Number.isInteger(btMins) || (btMins !== 0 && (btMins < 5 || btMins > 180))) {
+        throw new Error("Auto BT Disconnect должен быть 0 (Выкл) или в диапазоне 5..180 мин.");
+      }
+      const payload = {
+        idle_trigger_disarm_enabled: Boolean(chkDisarm.checked), idle_disarm_seconds: idleSec,
+        auto_eco_throttle_enabled: Boolean(chkThrottle.checked),
+        eco_battery_threshold_pct: Math.round(Number($("eco-bat-thr").value)),
+        battery_fuel_bar_enabled: Boolean(chkFuelBar.checked), auto_bt_disconnect_minutes: btMins,
+      };
+      await guardedPost(
+        ecoGuard, "/api/power-guardian/config", payload, renderPowerGuardian,
+        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.power_guardian,
+        "Параметры Eco-Battery Guardian сохранены.",
+      );
+    }));
+
+    btnBtDisc.addEventListener("click", window.DSB.safeButtonAction(btnBtDisc, async () => {
+      const info = unwrap(await window.DSB.apiJson("/api/power-guardian/disconnect-bt", "POST", {}), "result") || {};
+      const msg = info.message || (info.ok ? "Bluetooth ACL соединение разорвано без отвязки." : "Не удалось разорвать BT-соединение.");
+      window.DSB.setText($("eco-bt-status"), msg);
+      window.DSB.showAlert(msg, info.ok === false ? "warn" : "info");
+    }));
+
+    btnLedSave.addEventListener("click", window.DSB.safeButtonAction(btnLedSave, async () => {
+      const payload = { mode: selLedMode.value, brightness: Number($("led-brightness").value), bt_max_hz: Number($("led-bt-hz").value) };
+      await guardedPost(
+        ledGuard, "/api/led-effects/config", payload,
+        (data, force) => renderLedEffects(data, window.DSB.lastSnapshot && window.DSB.lastSnapshot.output, force),
+        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.led_effects,
+        `Динамический Lightbar обновлён (${payload.mode}, BT ≤${payload.bt_max_hz} Гц).`,
+      );
+    }));
+
+    return el("article", { id: "fw2-eco-card", className: "card fw2-card" }, [
+      el("div", { className: "card-header" }, [
+        el("h2", { textContent: "Eco-Battery Guardian и Динамический Lightbar" }),
+        el("span", { className: "badge badge-ok", textContent: "BT ≤10 Гц · Zero-Unpair" }),
+      ]),
+      el("div", { className: "fw2-pill-row mb-1" }, [
+        el("span", { id: "eco-pill-idle", className: "badge badge-info", role: "timer", textContent: "Idle: 0 с" }),
+        el("span", { id: "eco-pill-coils", className: "badge badge-ok", role: "status", "aria-live": "polite", textContent: "Trigger Coils: Активны" }),
+        el("span", { id: "eco-pill-throttle", className: "badge badge-info", role: "status", "aria-live": "polite", textContent: "Eco-Throttle: Обычный" }),
+        el("span", { id: "eco-pill-btoff", className: "badge badge-info", textContent: "BT Auto-Off: Выкл" }),
+      ]),
+      ecoGrid,
+      el("div", { className: "btn-row wrap" }, [btnEcoSave, btnBtDisc]),
+      el("p", { id: "eco-bt-status", className: "fw2-inline-status mt-sm", role: "status", "aria-live": "polite", textContent: "Кнопка Bluetooth разрывает только ACL-канал (IOCTL_BTH_DISCONNECT_DEVICE), сохраняя сопряжение Windows." }),
+      el("hr", { className: "divider" }),
+      el("div", { className: "card-header" }, [
+        el("h3", { textContent: "Динамический Lightbar" }),
+        el("span", { className: "badge badge-accent", textContent: "BT ≤10 Гц" }),
+      ]),
+      ledGrid,
+      el("div", { className: "fw2-led-preview" }, [
+        ledSvg,
+        el("code", { id: "led-preview-hex", className: "fw2-led-hex", textContent: "#0070F3" }),
+        el("span", { id: "led-emit-meta", className: "fw2-inline-status", role: "status", "aria-live": "polite", textContent: "Режим: static · Кадров: 0" }),
+        btnLedSave,
+      ]),
+    ]);
+  }
+
+  function handleSnapshot(evt) {
+    const snap = evt && evt.detail;
+    if (!snap) return;
+    if (snap.hardware_deck) renderHardwareDeck(snap.hardware_deck);
+    if (snap.power_guardian) renderPowerGuardian(snap.power_guardian);
+    if (snap.led_effects || snap.output) renderLedEffects(snap.led_effects, snap.output);
+  }
+
+  window.addEventListener("DOMContentLoaded", () => {
+    const overview = $("tab-overview");
+    if (!overview) return;
+    let row = $("fw2-power-deck-row");
+    if (!row) {
+      row = el("div", { id: "fw2-power-deck-row", className: "grid-2 mt-1" });
+      overview.append(row);
+    }
+    row.replaceChildren(buildHardwareDeckCard(), buildEcoLightbarCard());
+    if (typeof window.DSB.syncAllRangeFills === "function") window.DSB.syncAllRangeFills(row);
+
+    window.DSB.apiJson("/api/hardware-deck").then((res) => renderHardwareDeck(res)).catch(() => {});
+    window.DSB.apiJson("/api/power-guardian").then((res) => {
+      renderPowerGuardian(res);
+      if (res && typeof res === "object" && "led_effects" in res) {
+        renderLedEffects(res.led_effects, window.DSB.lastSnapshot && window.DSB.lastSnapshot.output);
+      }
+    }).catch(() => {});
+
+    window.addEventListener("dsb:snapshot", handleSnapshot);
+    if (window.DSB && window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
+  });
+})();
