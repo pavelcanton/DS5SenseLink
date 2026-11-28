@@ -447,10 +447,15 @@ async def _handle_output_apply(request: web.Request) -> web.Response:
             mic_volume=req.mic_volume, audio_control=req.audio_control,
             audio_control2=req.audio_control2, motor_power_reduction=req.motor_power_reduction,
         )
+        explicit_led: bool | None = (
+            True
+            if req.led_brightness is not None
+            else (False if req.player_leds is not None else None)
+        )
         wire = await asyncio.to_thread(
             engine.apply_manual_command,
             cmd,
-            explicit_led_brightness=(req.led_brightness is not None),
+            explicit_led_brightness=explicit_led,
         )
         if rumble_enabled:
             await asyncio.to_thread(

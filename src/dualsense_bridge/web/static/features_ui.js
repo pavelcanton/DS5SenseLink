@@ -121,7 +121,23 @@
   let a2tLang = "ru";
   let companionLang = "ru";
   let mixerSendTimer = null;
-  let a2tSyncBusy = false;
+  let mixerDragging = false;
+  let mixerInFlight = 0;
+  const dirtyMixerFields = new Set();
+  const mixerFieldGen = new Map();
+  let a2tDirty = false;
+  let a2tInFlight = 0;
+  let a2tEditGen = 0;
+
+  const MIXER_FIELDS = [
+    ["speaker_volume", "hw-speaker-volume", "lbl-hw-spk"],
+    ["headphone_volume", "hw-headphone-volume", "lbl-hw-hp"],
+    ["mic_volume", "hw-mic-volume", "lbl-hw-mic"],
+    ["audio_control", "hw-audio-control", "lbl-hw-ac1"],
+    ["audio_control2", "hw-audio-control2", "lbl-hw-ac2"],
+    ["led_brightness", "hw-led-brightness", null],
+    ["motor_power_reduction", "hw-motor-power-reduction", "lbl-hw-mpr"],
+  ];
 
   function el(tag, props = {}, children = []) {
     const node = document.createElement(tag);
@@ -151,28 +167,39 @@
   }
 
   // --- F1: HARDWARE MIXER & CHANNEL TEST CARD ---
-  function readMixerPayload() {
-    return {
-      speaker_volume: Number($("hw-speaker-volume").value),
-      headphone_volume: Number($("hw-headphone-volume").value),
-      mic_volume: Number($("hw-mic-volume").value),
-      audio_control: Number($("hw-audio-control").value),
-      audio_control2: Number($("hw-audio-control2").value),
-      led_brightness: Number($("hw-led-brightness").value),
-      motor_power_reduction: Number($("hw-motor-power-reduction").value),
-    };
+  function readMixerPayload(fieldFilter = null) {
+    const body = {};
+    MIXER_FIELDS.forEach(([key, id]) => {
+      if (fieldFilter && !fieldFilter.has(key)) return;
+      const node = $(id);
+      if (node) body[key] = Number(node.value);
+    });
+    return body;
   }
 
-  async function applyHardwareMixer(silent) {
-    await window.DSB.apiJson("/api/output", "POST", readMixerPayload());
-    if (!silent) window.DSB.showAlert("Параметры аппаратного микшера DualSense применены.");
+  async function applyHardwareMixer(silent, partialKeys = null) {
+    const keys = partialKeys ? Array.from(partialKeys) : MIXER_FIELDS.map(([k]) => k);
+    if (!keys.length) return;
+    const payload = readMixerPayload(partialKeys ? new Set(keys) : null);
+    const snapGens = new Map(keys.map((k) => [k, mixerFieldGen.get(k) || 0]));
+    mixerInFlight += 1;
+    try {
+      await window.DSB.apiJson("/api/output", "POST", payload);
+      keys.forEach((k) => {
+        if ((mixerFieldGen.get(k) || 0) === snapGens.get(k)) dirtyMixerFields.delete(k);
+      });
+      if (!silent) window.DSB.showAlert("Параметры аппаратного микшера DualSense применены.");
+    } finally {
+      mixerInFlight = Math.max(0, mixerInFlight - 1);
+    }
   }
 
   function scheduleMixerLiveApply() {
     if (mixerSendTimer !== null) clearTimeout(mixerSendTimer);
     mixerSendTimer = setTimeout(() => {
       mixerSendTimer = null;
-      applyHardwareMixer(true).catch((err) => window.DSB.showAlert(err.message || String(err), "error"));
+      const toSend = new Set(dirtyMixerFields);
+      applyHardwareMixer(true, toSend).catch((err) => window.DSB.showAlert(err.message || String(err), "error"));
     }, 120);
   }
 
@@ -230,9 +257,31 @@
       testResult,
     ]);
 
-    ["hw-speaker-volume", "hw-headphone-volume", "hw-mic-volume", "hw-audio-control", "hw-audio-control2", "hw-motor-power-reduction"]
-      .forEach((id) => { const n = card.querySelector(`#${id}`); if (n) n.addEventListener("change", scheduleMixerLiveApply); });
-    ledSel.addEventListener("change", scheduleMixerLiveApply);
+    const markMixerDirty = (key) => {
+      dirtyMixerFields.add(key);
+      mixerFieldGen.set(key, (mixerFieldGen.get(key) || 0) + 1);
+    };
+    const endDrag = () => { mixerDragging = false; };
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+    window.addEventListener("mouseup", endDrag);
+    window.addEventListener("touchend", endDrag);
+    window.addEventListener("blur", endDrag);
+
+    MIXER_FIELDS.forEach(([key, id]) => {
+      const node = card.querySelector(`#${id}`);
+      if (!node) return;
+      if (node.tagName === "INPUT") {
+        node.addEventListener("pointerdown", () => { mixerDragging = true; });
+        node.addEventListener("mousedown", () => { mixerDragging = true; });
+        node.addEventListener("touchstart", () => { mixerDragging = true; }, { passive: true });
+        node.addEventListener("input", () => markMixerDirty(key));
+      }
+      node.addEventListener("change", () => {
+        markMixerDirty(key);
+        scheduleMixerLiveApply();
+      });
+    });
     return card;
   }
 
@@ -275,7 +324,7 @@
     window.DSB.setText($("a2t-limited"), st.rate_limited_count ?? 0);
     window.DSB.setText($("a2t-max-hz"), `${st.max_hz ?? 10} Hz`);
 
-    if (a2tSyncBusy) return;
+    if (a2tDirty || a2tInFlight > 0) return;
     const active = document.activeElement;
     const chk = $("a2t-enabled");
     if (chk && active !== chk && typeof cfg.enabled === "boolean" && chk.checked !== cfg.enabled) {
@@ -353,14 +402,20 @@
       el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Лимит Hz" }), el("strong", { id: "a2t-max-hz", textContent: "10 Hz" })]),
     ]);
 
+    const markA2tDirty = () => {
+      a2tDirty = true;
+      a2tEditGen += 1;
+    };
     const pushPatch = async (silent) => {
-      a2tSyncBusy = true;
+      const gen = a2tEditGen;
+      a2tInFlight += 1;
       try {
         const st = await window.DSB.apiJson("/api/audio-trigger", "POST", readA2tPatch());
+        if (a2tEditGen === gen) a2tDirty = false;
         renderA2tStatus(st);
         if (!silent) window.DSB.showAlert(`Audio-to-Trigger: ${st.config.enabled ? "ВКЛ" : "ВЫКЛ"} (${st.config.effect_style}).`);
       } finally {
-        a2tSyncBusy = false;
+        a2tInFlight = Math.max(0, a2tInFlight - 1);
       }
     };
 
@@ -368,7 +423,17 @@
       a2tLang = a2tLang === "ru" ? "en" : "ru";
       renderA2tCopy();
     });
-    chk.addEventListener("change", () => pushPatch(false).catch((e) => window.DSB.showAlert(e.message || String(e), "error")));
+    chk.addEventListener("change", () => {
+      markA2tDirty();
+      pushPatch(false).catch((e) => window.DSB.showAlert(e.message || String(e), "error"));
+    });
+    ["a2t-target", "a2t-style", "a2t-threshold", "a2t-delta", "a2t-strength", "a2t-cooldown", "a2t-pulse", "a2t-bthz"]
+      .forEach((id) => {
+        const node = grid.querySelector(`#${id}`);
+        if (!node) return;
+        node.addEventListener("input", markA2tDirty);
+        node.addEventListener("change", markA2tDirty);
+      });
     saveBtn.addEventListener("click", window.DSB.safeButtonAction(saveBtn, () => pushPatch(false)));
     testBtn.addEventListener("click", window.DSB.safeButtonAction(testBtn, async () => {
       const st = await window.DSB.apiJson("/api/audio-trigger/test", "POST", { rms: 0.55, peak: 0.85 });
@@ -461,14 +526,14 @@
   }
 
   // --- COMPANION & OUT-OF-SCOPE EXTERNAL TOOLS CARD (TAB 8 GUIDE) ---
-  function renderCompanionToolsCard() {
+  function renderCompanionToolsCard(restoreFocus = false) {
     const host = $("mount-companion-tools");
     if (!host) return;
     const copy = COMPANION_COPY[companionLang];
     const langBtn = el("button", { id: "btn-companion-lang", type: "button", className: "btn btn-secondary btn-xs", textContent: copy.langBtn });
     langBtn.addEventListener("click", () => {
       companionLang = companionLang === "ru" ? "en" : "ru";
-      renderCompanionToolsCard();
+      renderCompanionToolsCard(true);
     });
 
     const overlayLink = el("a", {
@@ -515,30 +580,24 @@
       el("div", { className: "card-list" }, items),
     ]);
     host.replaceChildren(card);
+    if (restoreFocus) {
+      const rebuilt = $("btn-companion-lang");
+      if (rebuilt) rebuilt.focus();
+    }
   }
 
   function syncHardwareMixerFromSnapshot(out) {
-    if (!out) return;
+    if (!out || mixerDragging || mixerSendTimer !== null || mixerInFlight > 0) return;
     const active = document.activeElement;
-    const pairs = [
-      ["hw-speaker-volume", "lbl-hw-spk", out.speaker_volume],
-      ["hw-headphone-volume", "lbl-hw-hp", out.headphone_volume],
-      ["hw-mic-volume", "lbl-hw-mic", out.mic_volume],
-      ["hw-audio-control", "lbl-hw-ac1", out.audio_control],
-      ["hw-audio-control2", "lbl-hw-ac2", out.audio_control2],
-      ["hw-motor-power-reduction", "lbl-hw-mpr", out.motor_power_reduction],
-    ];
-    pairs.forEach(([id, lblId, val]) => {
+    MIXER_FIELDS.forEach(([key, id, lblId]) => {
+      if (dirtyMixerFields.has(key)) return;
       const node = $(id);
+      const val = out[key];
       if (node && active !== node && val !== null && val !== undefined && String(node.value) !== String(val)) {
         node.value = String(val);
-        window.DSB.setText($(lblId), String(val));
+        if (lblId) window.DSB.setText($(lblId), String(val));
       }
     });
-    const ledNode = $("hw-led-brightness");
-    if (ledNode && active !== ledNode && out.led_brightness !== null && out.led_brightness !== undefined) {
-      if (String(ledNode.value) !== String(out.led_brightness)) ledNode.value = String(out.led_brightness);
-    }
   }
 
   function handleSnapshot(evt) {

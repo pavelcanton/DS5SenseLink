@@ -288,10 +288,10 @@ def test_recipe_export_import_roundtrip_save_and_apply_with_mixer(tmp_path: path
             assert r_min.status == 200
             min_code = (await r_min.json())["data"]["code"]
 
-            # Decode only (apply_now=False)
+            # Decode only (apply_now=False, explicit None optional text fields)
             r_dec = await client.post(
                 "/api/profiles/import-recipe",
-                json={"code": code, "apply_now": False},
+                json={"code": code, "name": None, "description": None, "apply_now": False},
                 headers=headers,
             )
             assert r_dec.status == 200
@@ -318,6 +318,7 @@ def test_recipe_export_import_roundtrip_save_and_apply_with_mixer(tmp_path: path
             assert engine.get_snapshot()["output"]["led_brightness"] == 2
 
             # Save + apply code WITH led_brightness=0 -> overrides back to HIGH (0) + saves profile
+            before_tx = len(mock.sent_reports)
             r_save = await client.post(
                 "/api/profiles/import-recipe",
                 json={
@@ -334,7 +335,9 @@ def test_recipe_export_import_roundtrip_save_and_apply_with_mixer(tmp_path: path
             assert save_data["applied"] is True
             assert save_data["saved_profile"]["id"] == "shared_rally_v1"
             assert save_data["saved_profile"]["name"] == "Saved Rally"
-            snap_out = engine.get_snapshot()["output"]
+            snap = engine.get_snapshot()
+            assert snap["arbitration"]["label"] == "recipe:Saved Rally"
+            snap_out = snap["output"]
             assert snap_out["led_brightness"] == 0
             assert snap_out["speaker_volume"] == 120
             assert snap_out["headphone_volume"] == 95
@@ -342,7 +345,18 @@ def test_recipe_export_import_roundtrip_save_and_apply_with_mixer(tmp_path: path
             assert snap_out["audio_control"] == 32
             assert snap_out["audio_control2"] == 1
             assert snap_out["motor_power_reduction"] == 18
-            assert mock.sent_reports, "Expected HID wire transmission on apply_now=True"
+            assert len(mock.sent_reports) > before_tx
+            wire = mock.sent_reports[-1].raw_bytes
+            assert wire[0] == 0x02
+            assert wire[5] == 95  # headphone_volume
+            assert wire[6] == 120  # speaker_volume
+            assert wire[7] == 42  # mic_volume
+            assert wire[8] == 32  # audio_control
+            assert wire[11] == 0x25  # right_trigger weapon opcode
+            assert wire[22] == 0x21  # left_trigger feedback opcode
+            assert wire[37] == 18  # motor_power_reduction
+            assert wire[38] == 1  # audio_control2
+            assert wire[43] == 0  # led_brightness HIGH
 
             # Verify saved profile is now exportable by profile_id
             r_reexp = await client.post(
@@ -450,30 +464,64 @@ def test_recipe_endpoints_reject_invalid_bool_zipbomb_opcode_and_oserror(
             opcode_fc = _frame_raw_recipe(
                 json.dumps({"v": 1, "n": "bad", "l": {"mode": "0xfc"}, "r": {}}).encode("utf-8")
             )
+            # Bad CRC-32 & non-canonical base64url recipes
             valid_code = encode_triggers_recipe(TriggerConfigModel(), TriggerConfigModel())
+            raw_valid = base64.urlsafe_b64decode(
+                valid_code[len(RECIPE_PREFIX) :]
+                + ("=" * (-len(valid_code[len(RECIPE_PREFIX) :]) % 4))
+            )
+            bad_crc_blob = bytes([raw_valid[0] ^ 0xFF]) + raw_valid[1:]
+            bad_crc_code = RECIPE_PREFIX + base64.urlsafe_b64encode(bad_crc_blob).rstrip(
+                b"="
+            ).decode("ascii")
+            # Build non-canonical base64url (non-zero unused trailing bits on 1-byte remainder)
+            non_canon_body = base64.urlsafe_b64encode(raw_valid[:7]).rstrip(b"=").decode("ascii")
+            last_ch = "B" if non_canon_body[-1] == "A" else "A"
+            non_canon_code = RECIPE_PREFIX + non_canon_body[:-1] + last_ch
 
             bad_import_payloads: list[dict[str, Any]] = [
                 {"code": 123},
                 {"code": "NOT_DSB1:abc"},
                 {"code": zip_bomb},
                 {"code": opcode_fc},
+                {"code": bad_crc_code},
+                {"code": non_canon_code},
                 {"code": valid_code, "apply_now": 1},
                 {"code": valid_code, "save_as_profile_id": "../traversal"},
                 {"code": valid_code, "save_as_profile_id": 42},
                 {"code": valid_code, "extra_unknown": True},
+                # A-4: unconditional name/description bounds & control/bidi rejection
+                {"code": valid_code, "name": "bad\x00name"},
+                {"code": valid_code, "name": "bad\u202ename"},
+                {"code": valid_code, "name": "   "},
+                {"code": valid_code, "name": "A" * 50_000},
+                {"code": valid_code, "name": 123},
+                {"code": valid_code, "description": "bad\x00desc"},
+                {"code": valid_code, "description": "bad\u2066desc"},
+                {"code": valid_code, "description": "B" * 50_000},
+                {"code": valid_code, "description": 456},
+                {"code": valid_code, "save_as_profile_id": "x" * 60},
             ]
             for bad in bad_import_payloads:
                 resp = await client.post("/api/profiles/import-recipe", json=bad, headers=headers)
                 assert resp.status == 400, f"Expected 400 for import {bad!r}, got {resp.status}"
 
-            # 503 on transport OSError during apply_now=True
+            # A-2: atomic ordering — transport OSError with save_as_profile_id + apply_now=True
+            # returns 503 and leaves ZERO ghost profile on disk or in engine.list_profiles()
             with patch.object(engine, "apply_manual_command", side_effect=OSError("hid gone")):
                 r_503 = await client.post(
                     "/api/profiles/import-recipe",
-                    json={"code": valid_code, "apply_now": True},
+                    json={
+                        "code": valid_code,
+                        "save_as_profile_id": "ghost_should_not_exist",
+                        "name": "Ghost",
+                        "apply_now": True,
+                    },
                     headers=headers,
                 )
                 assert r_503.status == 503
+            assert "ghost_should_not_exist" not in {p.id for p in engine.list_profiles()}
+            assert not (tmp_path / "profiles" / "ghost_should_not_exist.json").exists()
 
             # 503 on disk OSError during save_custom_profile
             with patch.object(engine, "save_custom_profile", side_effect=OSError("disk full")):
@@ -591,6 +639,26 @@ def test_channel_test_all_five_targets_mock_and_fake_usb_sink(tmp_path: pathlib.
                 expected_gain = 1.0 if target.startswith("usb_speaker") else 0.0
                 assert set(last_sink.speaker_gains) == {expected_gain}
 
+        # A-3: USB sink OSError containing a Windows host path is scrubbed in data.reason
+        class _LeakingUsbSink(_FakeUsbSink):
+            def open(self) -> None:
+                raise OSError(r"Failed opening C:\Users\SecretUser\AppData\Local\audio.dll")
+
+        async with _open_server(
+            tmp_path / "usb_leak", usb_render_factory=_LeakingUsbSink, simulated_mode="usb"
+        ) as (client, _eng, _mock):
+            headers = await _csrf_headers(client)
+            r_leak = await client.post(
+                "/api/audio/channel-test", json={"target": "vcm_left"}, headers=headers
+            )
+            assert r_leak.status == 200
+            leak_data = (await r_leak.json())["data"]
+            assert leak_data["played"] is False
+            assert leak_data["backend"] == "usb_4ch_unavailable"
+            assert "SecretUser" not in leak_data["reason"]
+            assert "C:\\Users" not in leak_data["reason"]
+            assert "<path>" in leak_data["reason"]
+
     asyncio.run(_run())
 
 
@@ -613,6 +681,11 @@ def test_audio_trigger_routes_opt_in_pulse_clear_and_strict_validation(
             st0 = (await r_get.json())["data"]
             assert st0["config"]["enabled"] is False
             assert "opt_in_experimental" in st0["badges"]
+
+            # Empty {} partial patch is a valid no-op returning current status
+            r_empty = await client.post("/api/audio-trigger", json={}, headers=headers)
+            assert r_empty.status == 200
+            assert (await r_empty.json())["data"]["config"]["enabled"] is False
 
             # Test kick while OFF does not trigger
             r_t0 = await client.post("/api/audio-trigger/test", json={}, headers=headers)
@@ -651,9 +724,9 @@ def test_audio_trigger_routes_opt_in_pulse_clear_and_strict_validation(
             snap = engine.get_snapshot()
             assert "AUDIO_TRIGGER" in snap["arbitration"]["active_layers"]
             last_report = mock.sent_reports[-1].raw_bytes
-            # USB report 0x02: right trigger opcode at byte 11, left trigger opcode at byte 22
-            assert last_report[11] not in (0xFC, 0xFD, 0xFE)
-            assert last_report[22] not in (0xFC, 0xFD, 0xFE)
+            # USB report 0x02: right trigger opcode [11], left trigger opcode [22] == WEAPON (0x25)
+            assert last_report[11] == 0x25
+            assert last_report[22] == 0x25
 
             # Disable -> immediately clears AUDIO_TRIGGER layer
             r_off = await client.post(
@@ -756,6 +829,36 @@ def test_output_apply_seven_hw_fields_explicit_led_brightness_and_bool_reject(
             assert wire[38] == 0x04  # audio_control2
             assert wire[43] == 0  # led_brightness
 
+            # A-1: partial /api/output calls preserve prior MANUAL_LAB explicit HIGH (0)
+            r_part_hi = await client.post(
+                "/api/output", json={"speaker_volume": 111}, headers=headers
+            )
+            assert r_part_hi.status == 200
+            assert engine.get_snapshot()["output"]["led_brightness"] == int(LedBrightness.HIGH)
+            r_stop_hi = await client.post(
+                "/api/output", json={"motor_left": 0, "motor_right": 0}, headers=headers
+            )
+            assert r_stop_hi.status == 200
+            assert engine.get_snapshot()["output"]["led_brightness"] == int(LedBrightness.HIGH)
+
+            # A-1: partial /api/output calls preserve prior MANUAL_LAB explicit LOW (2)
+            engine.select_profile("default")  # DEFAULT has HIGH (0)
+            r_set_low = await client.post(
+                "/api/output", json={"led_brightness": 2}, headers=headers
+            )
+            assert r_set_low.status == 200
+            assert engine.get_snapshot()["output"]["led_brightness"] == int(LedBrightness.LOW)
+            for partial in (
+                {"speaker_volume": 80},
+                {"motor_left": 0, "motor_right": 0},
+                {"lightbar_rgb": [10, 20, 30]},
+            ):
+                r_p = await client.post("/api/output", json=partial, headers=headers)
+                assert r_p.status == 200
+                assert engine.get_snapshot()["output"]["led_brightness"] == int(
+                    LedBrightness.LOW
+                ), f"Partial update {partial!r} clobbered manual led_brightness=LOW"
+
             # Reject bool & out-of-range for all 7 HW fields
             hw_fields = (
                 "speaker_volume",
@@ -841,6 +944,22 @@ def test_overlay_and_new_static_assets_serve_200_with_strict_csp(tmp_path: pathl
                 _assert_strict_csp(resp.headers)
                 text = await resp.text()
                 assert len(text) > 50
+
+        # Frozen _MEIPASS / static_dir_fn resolution check on GET /overlay
+        frozen_static = tmp_path / "frozen_static"
+        frozen_static.mkdir(parents=True)
+        (frozen_static / "overlay.html").write_text(
+            "<!DOCTYPE html><html><body>frozen-overlay-marker</body></html>", encoding="utf-8"
+        )
+        with (
+            patch("dualsense_bridge.web.server.is_frozen", return_value=True),
+            patch("dualsense_bridge.web.server.static_dir", return_value=frozen_static),
+        ):
+            async with _open_server(tmp_path / "frozen") as (client, _eng, _mock):
+                r_ov = await client.get("/overlay")
+                assert r_ov.status == 200
+                _assert_strict_csp(r_ov.headers)
+                assert "frozen-overlay-marker" in await r_ov.text()
 
     asyncio.run(_run())
 

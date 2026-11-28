@@ -84,10 +84,18 @@ html, body {
 .pill-info { color: #cbd5e1; }
 
 .hud-body {
-  display: grid;
-  grid-template-columns: 1fr auto;
+  display: flex;
+  flex-wrap: nowrap;
   gap: 0.55rem;
   align-items: stretch;
+}
+
+.hud-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .hud-section {
@@ -181,7 +189,7 @@ progress.bar-vcm::-moz-progress-bar { background: #10b981; }
   background: rgba(6, 10, 19, 0.72);
 }
 
-.hidden { display: none; }
+.hidden, [hidden] { display: none; }
 
 body.compact .hud-shell {
   min-width: 260px;

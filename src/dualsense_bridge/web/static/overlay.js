@@ -10,6 +10,7 @@
   let ws = null;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
+  let batteryHidden = false;
 
   function setText(el, val) {
     if (!el) return;
@@ -37,6 +38,7 @@
         rawShow.split(",").map((s) => s.trim().toLowerCase()).filter((s) => VALID_SECTIONS.has(s)),
       );
       if (requested.size > 0) {
+        batteryHidden = !requested.has("battery");
         const map = {
           triggers: $("ov-sec-triggers"),
           haptics: $("ov-sec-haptics"),
@@ -44,8 +46,24 @@
           battery: $("ov-battery"),
         };
         Object.entries(map).forEach(([key, node]) => {
-          if (node) node.classList.toggle("hidden", !requested.has(key));
+          const hidden = !requested.has(key);
+          if (node) {
+            node.classList.toggle("hidden", hidden);
+            node.hidden = hidden;
+          }
         });
+        const colMain = $("ov-col-main");
+        const hideMain = !requested.has("triggers") && !requested.has("haptics");
+        if (colMain) {
+          colMain.classList.toggle("hidden", hideMain);
+          colMain.hidden = hideMain;
+        }
+        const bodyWrap = $("ov-body");
+        const hideBody = hideMain && !requested.has("gyro");
+        if (bodyWrap) {
+          bodyWrap.classList.toggle("hidden", hideBody);
+          bodyWrap.hidden = hideBody;
+        }
       }
     }
   }
@@ -126,13 +144,14 @@
 
     const g = Array.isArray(gyro) && gyro.length === 3 ? gyro : [0, 0, 0];
     const a = Array.isArray(accel) && accel.length === 3 ? accel : [0, 0, 0];
-    // Combine accel tilt with gyro rate for responsive movement even in mock/desktop
-    const rawX = Number(a[0] || 0) / 8192 + Number(g[1] || 0) / 4096;
-    const rawY = Number(a[2] || 0) / 8192 + Number(g[0] || 0) / 4096;
-    const nx = Math.max(-1, Math.min(1, rawX));
-    const ny = Math.max(-1, Math.min(1, rawY));
-    const dx = cx + nx * (r - 6);
-    const dy = cy + ny * (r - 6);
+    const safeNum = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+    const rawX = safeNum(a[0]) / 8192 + safeNum(g[1]) / 4096;
+    const rawY = safeNum(a[2]) / 8192 + safeNum(g[0]) / 4096;
+    const mag = Math.hypot(rawX, rawY);
+    const nx = mag > 1 ? rawX / mag : rawX;
+    const ny = mag > 1 ? rawY / mag : rawY;
+    const dx = cx + nx * (r - 7);
+    const dy = cy + ny * (r - 7);
 
     ctx.fillStyle = "#38bdf8";
     ctx.beginPath(); ctx.arc(dx, dy, 6, 0, Math.PI * 2); ctx.fill();
@@ -143,7 +162,7 @@
 
   function renderBattery(inp, connected) {
     const el = $("ov-battery");
-    if (!el) return;
+    if (!el || batteryHidden) return;
     if (!connected) {
       setText(el, "BAT —");
       setClass(el, "hud-pill pill-info");
@@ -157,7 +176,7 @@
     } else if (st === "error") {
       setText(el, "BAT ERR");
       setClass(el, "hud-pill pill-warn");
-    } else if (pct === undefined || pct === null) {
+    } else if (st === "unknown" || pct === undefined || pct === null) {
       setText(el, "BAT —");
       setClass(el, "hud-pill pill-info");
     } else {
@@ -193,9 +212,9 @@
     setText($("ov-trig-fb"), `L2 ${fmtByte(inp.l2_feedback_status)} · R2 ${fmtByte(inp.r2_feedback_status)}`);
     drawTriggerCurves(out.left_curve, out.right_curve, l2, r2);
 
-    const vcmArr = Array.isArray(audio.vcm_rms) ? audio.vcm_rms : [0, 0];
-    const vcmL = Math.min(1, Math.max(Number(live.rms_left || 0), Number(vcmArr[0] || 0)));
-    const vcmR = Math.min(1, Math.max(Number(live.rms_right || 0), Number(vcmArr[1] || 0)));
+    const liveActive = Boolean(live.running && !live.paused);
+    const vcmL = liveActive ? Math.max(0, Math.min(1, Number(live.rms_left || 0))) : 0;
+    const vcmR = liveActive ? Math.max(0, Math.min(1, Number(live.rms_right || 0))) : 0;
     const mL = $("ov-vcm-l");
     const mR = $("ov-vcm-r");
     if (mL && mL.value !== vcmL) mL.value = vcmL;

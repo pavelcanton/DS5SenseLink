@@ -121,27 +121,27 @@
       ctx.restore();
     }
 
-    // Live L2 & R2 travel cursors
-    const drawTravel = (val, color, label) => {
+    // Live L2 & R2 travel cursors (tags inside plot area to avoid header collision)
+    const drawTravel = (val, color, label, tagY) => {
       const ratio = Math.max(0, Math.min(1, Number(val || 0) / 255));
       const x = b.l + ratio * b.pw;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(x, b.t - 4); ctx.lineTo(x, b.t + b.ph); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.t + b.ph); ctx.stroke();
       ctx.fillStyle = color;
       ctx.font = "bold 9px system-ui";
-      ctx.fillText(label, Math.min(b.w - b.r - 18, Math.max(b.l, x - 6)), b.t - 8);
+      ctx.fillText(label, Math.min(b.w - b.r - 18, Math.max(b.l + 2, x + 3)), tagY);
       ctx.restore();
     };
-    drawTravel(liveInput.l2, "#38bdf8", "L2");
-    drawTravel(liveInput.r2, "#fb7185", "R2");
+    drawTravel(liveInput.l2, "#38bdf8", "L2", b.t + 11);
+    drawTravel(liveInput.r2, "#fb7185", "R2", b.t + 22);
 
-    // Top-right live feedback status overlay
+    // Top-right live feedback status overlay (dedicated header band above b.t)
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "10px ui-monospace, Consolas, monospace";
     const fbTxt = `L2 fb:${formatFeedbackByte(liveInput.l2_feedback_status)} | R2 fb:${formatFeedbackByte(liveInput.r2_feedback_status)}`;
-    ctx.fillText(fbTxt, Math.max(b.l + 4, b.w - b.r - 165), 13);
+    ctx.fillText(fbTxt, b.l, 14);
 
     // Bottom legend
     ctx.fillStyle = "#94a3b8";
@@ -219,6 +219,7 @@
       syncZonesToLabInput(true);
     });
     canvas.addEventListener("pointerdown", (evt) => {
+      if (evt.pointerType === "mouse" && evt.button !== 0) return;
       painting = true;
       canvas.focus();
       if (typeof canvas.setPointerCapture === "function") {
@@ -226,10 +227,19 @@
       }
       paintFromPointer(evt);
     });
-    canvas.addEventListener("pointermove", (evt) => { if (painting) paintFromPointer(evt); });
+    canvas.addEventListener("pointermove", (evt) => {
+      if (!painting) return;
+      if (evt.pointerType === "mouse" && (evt.buttons & 1) === 0) {
+        painting = false;
+        return;
+      }
+      paintFromPointer(evt);
+    });
     const stopPaint = () => { painting = false; };
     canvas.addEventListener("pointerup", stopPaint);
     canvas.addEventListener("pointercancel", stopPaint);
+    canvas.addEventListener("lostpointercapture", stopPaint);
+    window.addEventListener("blur", stopPaint);
     canvas.addEventListener("keydown", (evt) => {
       let handled = true;
       if (evt.key === "ArrowLeft") focusedZone = Math.max(0, focusedZone - 1);
@@ -273,9 +283,9 @@
     const labZones = $("trig-zones");
     if (labZones) {
       labZones.addEventListener("input", () => {
-        const parts = labZones.value.trim().split(",").map((s) => Number(s.trim()));
-        if (parts.length === ZONE_COUNT && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= MAX_FORCE)) {
-          zones = parts;
+        const tokens = labZones.value.trim().split(",").map((s) => s.trim());
+        if (tokens.length === ZONE_COUNT && tokens.every((tok) => /^[0-8]$/.test(tok))) {
+          zones = tokens.map((tok) => Number(tok));
           drawPainterCanvas();
           updatePainterStatus();
         }
@@ -391,13 +401,31 @@
     btnCopy.addEventListener("click", window.DSB.safeButtonAction(btnCopy, async () => {
       const text = codeBox.value.trim();
       if (!text) throw new Error("Сначала экспортируйте или вставьте код DSB1:.");
+      let copied = false;
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(text);
-      } else {
-        codeBox.select();
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch (_err) {
+          copied = false;
+        }
       }
-      window.DSB.setText(statusOut, "Код DSB1: скопирован в буфер обмена.");
-      window.DSB.showAlert("Рецепт DSB1: скопирован.");
+      if (!copied) {
+        codeBox.focus();
+        codeBox.select();
+        try {
+          copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy"));
+        } catch (_err) {
+          copied = false;
+        }
+      }
+      if (copied) {
+        window.DSB.setText(statusOut, "Код DSB1: скопирован в буфер обмена.");
+        window.DSB.showAlert("Рецепт DSB1: скопирован.");
+      } else {
+        window.DSB.setText(statusOut, "Код выделен — нажмите Ctrl+C для копирования.");
+        window.DSB.showAlert("Код выделен — нажмите Ctrl+C для копирования.", "warn");
+      }
     }));
 
     const runImport = async ({ applyNow, saveProfile }) => {

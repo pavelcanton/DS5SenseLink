@@ -29,8 +29,41 @@ from dualsense_bridge.paths import static_dir
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
-from dualsense_bridge.web.http_utils import error_json, error_response_for, parse_json_object
+from dualsense_bridge.web.http_utils import (
+    error_json,
+    error_response_for,
+    parse_json_object,
+    sanitize_error_message,
+)
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+
+
+def _is_disallowed_text_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        cp < 0x20
+        or cp == 0x7F
+        or 0x80 <= cp <= 0x9F
+        or 0xD800 <= cp <= 0xDFFF
+        or 0x2028 <= cp <= 0x202E
+        or 0x2066 <= cp <= 0x2069
+    )
+
+
+def _validate_safe_optional_text(
+    value: Any, *, field_name: str, require_non_blank: bool
+) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ValueError(f"{field_name} must be a string, got {type(value).__name__}")
+    if any(_is_disallowed_text_char(ch) for ch in value):
+        raise ValueError(
+            f"{field_name} contains disallowed control, bidi, separator, or surrogate characters"
+        )
+    if require_non_blank and not value.strip():
+        raise ValueError(f"{field_name} must not be blank")
+    return value
 
 
 def _strict_int(value: Any, *, field_name: str = "value") -> int:
@@ -204,9 +237,9 @@ class ImportRecipeRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     code: str = Field(min_length=1, max_length=4096)
-    save_as_profile_id: str | None = None
-    name: str | None = None
-    description: str | None = None
+    save_as_profile_id: str | None = Field(default=None, min_length=1, max_length=48)
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=240)
     apply_now: bool = False
 
     @field_validator("code", mode="before")
@@ -216,10 +249,22 @@ class ImportRecipeRequest(BaseModel):
             raise ValueError(f"code must be a string, got {type(value).__name__}")
         return value
 
-    @field_validator("save_as_profile_id", "name", "description", mode="before")
+    @field_validator("save_as_profile_id", mode="before")
     @classmethod
-    def _val_opt_str(cls, value: Any) -> str | None:
-        return _strict_optional_str(value, field_name="string field")
+    def _val_save_id(cls, value: Any) -> str | None:
+        return _strict_optional_str(value, field_name="save_as_profile_id")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _val_name(cls, value: Any) -> str | None:
+        return _validate_safe_optional_text(value, field_name="name", require_non_blank=True)
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _val_description(cls, value: Any) -> str | None:
+        return _validate_safe_optional_text(
+            value, field_name="description", require_non_blank=False
+        )
 
     @field_validator("apply_now", mode="before")
     @classmethod
@@ -387,28 +432,29 @@ async def _handle_recipe_import(request: web.Request) -> web.Response:
         req = ImportRecipeRequest.model_validate(await parse_json_object(request))
         decoded = decode_recipe(req.code)
         cmd, explicit_led = _decoded_recipe_to_output(decoded)
-        saved_profile: dict[str, Any] | None = None
-        if req.save_as_profile_id is not None:
-            profile = decoded.to_profile(
-                req.save_as_profile_id, name=req.name, description=req.description
-            )
-            saved = await asyncio.to_thread(engine.save_custom_profile, profile)
-            saved_profile = saved.model_dump()
+        profile: ProfileConfigModel | None = (
+            decoded.to_profile(req.save_as_profile_id, name=req.name, description=req.description)
+            if req.save_as_profile_id is not None
+            else None
+        )
     except (ValidationError, RecipeValidationError, UnsafeTriggerOpcodeError, ValueError) as exc:
         return error_response_for(exc, status=400)
-    except OSError as exc:
-        return error_response_for(exc, status=503)
 
-    if req.apply_now:
-        try:
+    try:
+        if req.apply_now:
+            label_name = (req.name or decoded.name)[:32]
             await asyncio.to_thread(
                 engine.apply_manual_command,
                 cmd,
-                label=f"recipe:{decoded.name[:32]}",
+                label=f"recipe:{label_name}",
                 explicit_led_brightness=explicit_led,
             )
-        except OSError as exc:
-            return error_response_for(exc, status=503)
+        saved_profile: dict[str, Any] | None = None
+        if profile is not None:
+            saved = await asyncio.to_thread(engine.save_custom_profile, profile)
+            saved_profile = saved.model_dump()
+    except OSError as exc:
+        return error_response_for(exc, status=503)
 
     return web.json_response(
         {
@@ -426,7 +472,7 @@ async def _handle_channel_test(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = ChannelTestRequest.model_validate(await parse_json_object(request))
-        result = await asyncio.to_thread(
+        raw_result = await asyncio.to_thread(
             engine.run_channel_test,
             req.target,
             duration_ms=req.duration_ms,
@@ -437,6 +483,10 @@ async def _handle_channel_test(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except OSError as exc:
         return error_response_for(exc, status=503)
+    result = dict(raw_result)
+    raw_reason = result.get("reason")
+    if isinstance(raw_reason, str) and raw_reason:
+        result["reason"] = sanitize_error_message(ValueError(raw_reason))
     return web.json_response({"ok": True, "data": result})
 
 
