@@ -16,7 +16,15 @@ def open_transport(
 ) -> ControllerTransport:
     """Open the first usable physical DualSense controller, or fall back to Mock."""
     if not prefer_mock:
-        for dev in enumerate_dualsense_hid_devices():
+        try:
+            devices = enumerate_dualsense_hid_devices()
+        except OSError as exc:
+            logger.warning(
+                "Could not enumerate DualSense HID devices: %s. Falling back to Mock transport.",
+                exc,
+            )
+            devices = []
+        for dev in devices:
             transport: ControllerTransport = Win32HidTransport(dev)
             try:
                 transport.open()

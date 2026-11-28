@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from dualsense_bridge.protocol.constants import (
@@ -20,6 +21,28 @@ from dualsense_bridge.protocol.reports import (
     build_usb_output_report,
 )
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
+
+_VALID_WIRE_MODES: frozenset[str] = frozenset({"usb", "bluetooth"})
+
+
+def _validate_wire_mode(wire_mode: ConnectionMode) -> ConnectionMode:
+    if wire_mode not in _VALID_WIRE_MODES:
+        raise ValueError(f"wire_mode must be 'usb' or 'bluetooth', got {wire_mode!r}")
+    return wire_mode
+
+
+def _normalize_gyro(gyro: object) -> tuple[int, int, int]:
+    if isinstance(gyro, (str, bytes, bytearray)) or not isinstance(gyro, Sequence):
+        raise ValueError("gyro must be a 3-element sequence of integers")
+    if len(gyro) != 3 or any(
+        not isinstance(axis, int) or isinstance(axis, bool) for axis in gyro
+    ):
+        raise ValueError("gyro must be a 3-element sequence of integers")
+    return (
+        max(-32768, min(32767, int(gyro[0]))),
+        max(-32768, min(32767, int(gyro[1]))),
+        max(-32768, min(32767, int(gyro[2]))),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,9 +64,12 @@ class MockDualSenseTransport:
         wire_mode: ConnectionMode = "usb",
         history_limit: int = 64,
     ) -> None:
-        self._wire_mode: ConnectionMode = wire_mode
+        validated_mode = _validate_wire_mode(wire_mode)
+        if isinstance(history_limit, bool) or history_limit < 1:
+            raise ValueError(f"history_limit must be >= 1, got {history_limit!r}")
+        self._wire_mode: ConnectionMode = validated_mode
         self._info = DeviceInfo(
-            path=f"mock://dualsense/{wire_mode}",
+            path=f"mock://dualsense/{validated_mode}",
             vid=SONY_VID,
             pid=DUALSENSE_PID,
             product_name="DualSense Wireless Controller (Mock Simulator)",
@@ -61,39 +87,50 @@ class MockDualSenseTransport:
         self._state = InputState(
             battery_raw=9,
             battery_percent=90,
-            battery_status="charging" if wire_mode == "usb" else "discharging",
-            usb_data=(wire_mode == "usb"),
-            usb_power=(wire_mode == "usb"),
+            battery_status="charging" if validated_mode == "usb" else "discharging",
+            usb_data=(validated_mode == "usb"),
+            usb_power=(validated_mode == "usb"),
         )
         self._history: deque[SentReportRecord] = deque(maxlen=history_limit)
 
     @property
     def device_info(self) -> DeviceInfo:
-        return self._info
+        with self._lock:
+            return self._info
 
     @property
     def wire_mode(self) -> ConnectionMode:
         """Return simulated wire protocol mode ('usb' or 'bluetooth')."""
-        return self._wire_mode
+        with self._lock:
+            return self._wire_mode
 
     @property
     def bt_primed(self) -> bool:
-        return self._bt_primed
+        with self._lock:
+            return self._bt_primed
 
     @property
     def bt_haptics_count(self) -> int:
-        return self._bt_haptics_count
+        with self._lock:
+            return self._bt_haptics_count
+
+    def _reset_bt_session_locked(self) -> None:
+        self._bt_primed = False
+        self._bt_seq = 0
+        self._bt_audio_pkt = 0
 
     def set_wire_mode(self, wire_mode: ConnectionMode) -> DeviceInfo:
         """Switch mock wire simulation between USB and Bluetooth."""
+        validated_mode = _validate_wire_mode(wire_mode)
         with self._lock:
-            self._wire_mode = wire_mode
-            self._info = replace(self._info, path=f"mock://dualsense/{wire_mode}")
+            self._wire_mode = validated_mode
+            self._reset_bt_session_locked()
+            self._info = replace(self._info, path=f"mock://dualsense/{validated_mode}")
             self._state = replace(
                 self._state,
-                battery_status="charging" if wire_mode == "usb" else "discharging",
-                usb_data=(wire_mode == "usb"),
-                usb_power=(wire_mode == "usb"),
+                battery_status="charging" if validated_mode == "usb" else "discharging",
+                usb_data=(validated_mode == "usb"),
+                usb_power=(validated_mode == "usb"),
             )
             return self._info
 
@@ -110,10 +147,12 @@ class MockDualSenseTransport:
 
     def open(self) -> None:
         with self._lock:
+            self._reset_bt_session_locked()
             self._connected = True
 
     def close(self) -> None:
         with self._lock:
+            self._reset_bt_session_locked()
             self._connected = False
 
     def set_simulated_input(
@@ -142,14 +181,17 @@ class MockDualSenseTransport:
             ("r2", r2),
             ("buttons_0", buttons_0),
             ("buttons_1", buttons_1),
-            ("dpad", dpad),
         ):
             if val is not None:
                 updates[key] = max(0, min(255, val))
+        if dpad is not None:
+            updates["dpad"] = max(0, min(8, dpad))
         if gyro is not None:
-            updates["gyro"] = gyro
+            updates["gyro"] = _normalize_gyro(gyro)
         if battery_percent is not None:
-            updates["battery_percent"] = max(0, min(100, battery_percent))
+            pct = max(0, min(100, battery_percent))
+            updates["battery_percent"] = pct
+            updates["battery_raw"] = min(10, pct // 10)
         with self._lock:
             self._state = replace(self._state, **updates)  # type: ignore[arg-type]
             return self._state
@@ -170,7 +212,7 @@ class MockDualSenseTransport:
     def send_output(self, command: OutputCommand) -> bytes:
         with self._lock:
             if not self._connected:
-                raise RuntimeError("Cannot send output report while transport is closed")
+                raise OSError("HID device is not open")
             if self._wire_mode == "bluetooth":
                 raw = build_bt_output_report(command, seq=self._bt_seq)
                 self._bt_seq = (self._bt_seq + 1) & 0x0F
@@ -198,8 +240,12 @@ class MockDualSenseTransport:
             preserve_audio_haptics=True,
         )
         with self._lock:
+            if self._wire_mode != "bluetooth":
+                raise RuntimeError(
+                    "prime_bt_audio is only valid on a Bluetooth DualSense connection"
+                )
             if not self._connected:
-                raise RuntimeError("Cannot prime BT audio while transport is closed")
+                raise OSError("HID device is not open")
             raw = build_bt_output_report(prime_cmd, seq=1, report_id=0x32, include_state=True)
             self._bt_seq = 2
             self._bt_audio_pkt = 0
@@ -219,8 +265,12 @@ class MockDualSenseTransport:
     def send_bt_haptics(self, tlv_64b: bytes) -> bytes:
         """Simulate 142B BT 0x32 haptics frame (0x91 0x07 + 0x92 0x40 + CRC32)."""
         with self._lock:
+            if self._wire_mode != "bluetooth":
+                raise RuntimeError(
+                    "send_bt_haptics is only valid on a Bluetooth DualSense connection"
+                )
             if not self._connected:
-                raise RuntimeError("Cannot send BT haptics while transport is closed")
+                raise OSError("HID device is not open")
             raw = build_bt_haptics_report(self._bt_seq, self._bt_audio_pkt, tlv_64b)
             self._bt_seq = (self._bt_seq + 1) & 0x0F
             self._bt_audio_pkt = (self._bt_audio_pkt + 1) & 0xFF

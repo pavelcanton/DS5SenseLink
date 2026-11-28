@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from ctypes import wintypes
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from dualsense_bridge.protocol.constants import (
@@ -20,15 +20,12 @@ from dualsense_bridge.protocol.constants import (
     BT_INPUT_REPORT_ID,
     BT_INPUT_REPORT_SIZE,
     BT_OUTPUT_REPORT_SIZES,
-    DUALSENSE_EDGE_PID,
     FEATURE_REPORT_CALIBRATION_ID,
     FEATURE_REPORT_CALIBRATION_SIZE,
     FEATURE_REPORT_FIRMWARE_ID,
     FEATURE_REPORT_FIRMWARE_SIZE,
     FEATURE_REPORT_PAIRING_ID,
     FEATURE_REPORT_PAIRING_SIZE,
-    SONY_VID,
-    SUPPORTED_PIDS,
     USB_INPUT_REPORT_ID,
     USB_INPUT_REPORT_SIZE,
     USB_OUTPUT_REPORT_SIZE,
@@ -46,196 +43,87 @@ from dualsense_bridge.protocol.reports import (
     parse_feature_pairing_info,
     parse_usb_input_report,
 )
-from dualsense_bridge.transport._win32_api import _bind_hid, _bind_kernel32, _bind_setupapi
+from dualsense_bridge.transport._win32_api import _get_cached_win32_hid_libs
 from dualsense_bridge.transport._win32_api import _Guid as _Guid
 from dualsense_bridge.transport._win32_api import _HiddAttributes as _HiddAttributes
 from dualsense_bridge.transport._win32_api import _HidpCaps as _HidpCaps
 from dualsense_bridge.transport._win32_api import _Overlapped as _Overlapped
 from dualsense_bridge.transport._win32_api import _SpDeviceInterfaceData as _SpDeviceInterfaceData
 from dualsense_bridge.transport._win32_api import _Win32HidLibs as _Win32HidLibs
-from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
+from dualsense_bridge.transport._win32_enum import _BT_PATH_MARKERS as _BT_PATH_MARKERS
+from dualsense_bridge.transport._win32_enum import (
+    _DIGCF_DEVICEINTERFACE as _DIGCF_DEVICEINTERFACE,
+)
+from dualsense_bridge.transport._win32_enum import _DIGCF_PRESENT as _DIGCF_PRESENT
+from dualsense_bridge.transport._win32_enum import (
+    _FILE_SHARE_READ,
+    _FILE_SHARE_WRITE,
+    _INVALID_HANDLE_VALUE,
+    _OPEN_EXISTING,
+    _enumerate_dualsense_with_libs,
+)
+from dualsense_bridge.transport._win32_enum import _HID_USAGE_GAMEPAD as _HID_USAGE_GAMEPAD
+from dualsense_bridge.transport._win32_enum import (
+    _HID_USAGE_PAGE_GENERIC_DESKTOP as _HID_USAGE_PAGE_GENERIC_DESKTOP,
+)
+from dualsense_bridge.transport._win32_enum import _HIDP_STATUS_SUCCESS as _HIDP_STATUS_SUCCESS
+from dualsense_bridge.transport._win32_enum import _build_device_info as _build_device_info
+from dualsense_bridge.transport._win32_enum import (
+    _extract_interface_path as _extract_interface_path,
+)
+from dualsense_bridge.transport._win32_enum import (
+    _query_hid_device_info as _query_hid_device_info,
+)
+from dualsense_bridge.transport._win32_enum import _read_hid_caps as _read_hid_caps
+from dualsense_bridge.transport._win32_enum import infer_connection_mode as infer_connection_mode
+from dualsense_bridge.transport.base import DeviceInfo
 
-_DIGCF_PRESENT = 0x00000002
-_DIGCF_DEVICEINTERFACE = 0x00000010
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
-_FILE_SHARE_READ = 0x00000001
-_FILE_SHARE_WRITE = 0x00000002
-_OPEN_EXISTING = 3
 _FILE_FLAG_OVERLAPPED = 0x40000000
-_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
+_ERROR_IO_INCOMPLETE = 996
 _ERROR_IO_PENDING = 997
 _WAIT_OBJECT_0 = 0
+_WAIT_ABANDONED = 0x80
 _WAIT_TIMEOUT = 258
+_WAIT_FAILED = 0xFFFFFFFF
+_MAX_WAIT_TIMEOUT_MS = 0xFFFFFFFE
 # INVALID_HANDLE(6), GEN_FAILURE(31), DEV_NOT_EXIST(55), NO_SUCH_DEVICE(433), NOT_CONNECTED(1167)
 _DISCONNECT_ERRORS = frozenset({6, 31, 55, 433, 1167})
 
-_HID_USAGE_PAGE_GENERIC_DESKTOP = 0x01
-_HID_USAGE_GAMEPAD = 0x05
-_HIDP_STATUS_SUCCESS = 0x00110000
 _WRITE_TIMEOUT_MS = 250
 _FEATURE_TIMEOUT_MS = 250
 _IOCTL_HID_GET_FEATURE = 0x000B0192
 _HID_INPUT_RING_BUFFERS = 2
-
-_BT_PATH_MARKERS: tuple[str, ...] = (
-    "00001124-0000-1000-8000-00805f9b34fb",
-    "bthenum",
-    "#bth",
-    "bthle",
-)
 _ZERO_MAC = "00:00:00:00:00:00"
 
 logger = logging.getLogger(__name__)
 
 
-def infer_connection_mode(device_path: str, *, input_report_len: int = 0) -> ConnectionMode:
-    """Infer whether a Windows HID device path/caps represents USB or Bluetooth."""
-    if input_report_len >= BT_INPUT_REPORT_SIZE:
-        return "bluetooth"
-    lower = device_path.lower()
-    if any(marker in lower for marker in _BT_PATH_MARKERS):
-        return "bluetooth"
-    return "usb"
-
-
 def _load_win32_hid_libs() -> _Win32HidLibs:
-    return _Win32HidLibs(setupapi=_bind_setupapi(), hid=_bind_hid(), kernel32=_bind_kernel32())
-
-
-def _read_hid_caps(handle: int, hid: ctypes.WinDLL) -> _HidpCaps | None:
-    preparsed = ctypes.c_void_p()
-    if not hid.HidD_GetPreparsedData(handle, ctypes.byref(preparsed)) or not preparsed.value:
-        return None
-    try:
-        caps = _HidpCaps()
-        status = int(hid.HidP_GetCaps(preparsed, ctypes.byref(caps)))
-        return caps if status == _HIDP_STATUS_SUCCESS else None
-    finally:
-        hid.HidD_FreePreparsedData(preparsed)
-
-
-def _query_hid_device_info(
-    path: str, hid: ctypes.WinDLL, kernel32: ctypes.WinDLL
-) -> DeviceInfo | None:
-    handle = kernel32.CreateFileW(
-        path, 0, _FILE_SHARE_READ | _FILE_SHARE_WRITE, None, _OPEN_EXISTING, 0, None
-    )
-    if not handle or handle == _INVALID_HANDLE_VALUE:
-        return None
-    try:
-        attrs = _HiddAttributes(Size=ctypes.sizeof(_HiddAttributes))
-        if not hid.HidD_GetAttributes(handle, ctypes.byref(attrs)):
-            return None
-        if attrs.VendorID != SONY_VID or attrs.ProductID not in SUPPORTED_PIDS:
-            return None
-        caps = _read_hid_caps(int(handle), hid)
-        if (
-            caps is None
-            or caps.UsagePage != _HID_USAGE_PAGE_GENERIC_DESKTOP
-            or caps.Usage != _HID_USAGE_GAMEPAD
-        ):
-            return None
-        return _build_device_info(
-            path, int(handle), attrs, hid, input_report_len=int(caps.InputReportByteLength)
-        )
-    finally:
-        kernel32.CloseHandle(handle)
-
-
-def _build_device_info(
-    path: str,
-    handle: int,
-    attrs: _HiddAttributes,
-    hid: ctypes.WinDLL,
-    *,
-    input_report_len: int = 0,
-) -> DeviceInfo:
-    prod_buf = ctypes.create_unicode_buffer(128)
-    serial_buf = ctypes.create_unicode_buffer(128)
-    default_name = (
-        "DualSense Edge Wireless Controller"
-        if attrs.ProductID == DUALSENSE_EDGE_PID
-        else "DualSense Wireless Controller"
-    )
-    name = (
-        prod_buf.value.strip()
-        if hid.HidD_GetProductString(handle, prod_buf, ctypes.sizeof(prod_buf))
-        else default_name
-    ) or default_name
-    serial = (
-        serial_buf.value.strip()
-        if hid.HidD_GetSerialNumberString(handle, serial_buf, ctypes.sizeof(serial_buf))
-        else ""
-    )
-    return DeviceInfo(
-        path=path,
-        vid=int(attrs.VendorID),
-        pid=int(attrs.ProductID),
-        product_name=name,
-        connection_mode=infer_connection_mode(path, input_report_len=input_report_len),
-        serial=serial,
-    )
+    return _get_cached_win32_hid_libs()
 
 
 def enumerate_dualsense_hid_devices() -> list[DeviceInfo]:
     """Discover Sony DualSense / Edge gamepad HID collections (sorted USB before Bluetooth)."""
     if sys.platform != "win32":
         return []
-    libs = _load_win32_hid_libs()
-    hid_guid = _Guid()
-    libs.hid.HidD_GetHidGuid(ctypes.byref(hid_guid))
-
-    dev_info = libs.setupapi.SetupDiGetClassDevsW(
-        ctypes.byref(hid_guid), None, None, _DIGCF_PRESENT | _DIGCF_DEVICEINTERFACE
-    )
-    if not dev_info or dev_info == _INVALID_HANDLE_VALUE:
-        return []
-
-    found: list[DeviceInfo] = []
-    cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
-    try:
-        index = 0
-        while True:
-            iface = _SpDeviceInterfaceData(cbSize=ctypes.sizeof(_SpDeviceInterfaceData))
-            if not libs.setupapi.SetupDiEnumDeviceInterfaces(
-                dev_info, None, ctypes.byref(hid_guid), index, ctypes.byref(iface)
-            ):
-                break
-            index += 1
-            path = _extract_interface_path(libs.setupapi, dev_info, iface, cb_detail)
-            if not path:
-                continue
-            info = _query_hid_device_info(path, libs.hid, libs.kernel32)
-            if info is not None:
-                found.append(info)
-    finally:
-        libs.setupapi.SetupDiDestroyDeviceInfoList(dev_info)
-    found.sort(key=lambda d: (0 if d.connection_mode == "usb" else 1, d.path.lower()))
-    return found
+    return _enumerate_dualsense_with_libs(_load_win32_hid_libs())
 
 
-def _extract_interface_path(
-    setupapi: ctypes.WinDLL, dev_info: int, iface: _SpDeviceInterfaceData, cb_detail: int
-) -> str | None:
-    needed = wintypes.DWORD(0)
-    setupapi.SetupDiGetDeviceInterfaceDetailW(
-        dev_info, ctypes.byref(iface), None, 0, ctypes.byref(needed), None
-    )
-    if needed.value <= cb_detail:
-        return None
-    detail_buf = ctypes.create_string_buffer(needed.value)
-    ctypes.memmove(detail_buf, ctypes.byref(wintypes.DWORD(cb_detail)), 4)
-    if not setupapi.SetupDiGetDeviceInterfaceDetailW(
-        dev_info, ctypes.byref(iface), detail_buf, needed.value, None, None
-    ):
-        return None
-    max_chars = (needed.value - 4) // 2
-    if max_chars <= 0:
-        return None
-    raw_path = ctypes.wstring_at(ctypes.addressof(detail_buf) + 4, max_chars)
-    return raw_path.split("\x00", 1)[0] or None
+@dataclass(slots=True)
+class _HidSession:
+    """Per-open Win32 handle bundle isolating read serialization, drain, and disconnect closes."""
+
+    handle: int
+    read_event: int
+    write_event: int
+    hid: Any
+    kernel32: Any
+    read_lock: threading.Lock = field(default_factory=threading.Lock)
+    active_reads: int = 0
+    published: bool = False
 
 
 class Win32HidTransport:
@@ -246,13 +134,14 @@ class Win32HidTransport:
     def __init__(self, device_info: DeviceInfo, *, libs: _Win32HidLibs | None = None) -> None:
         self._info = device_info
         self._injected_libs = libs
+        self._session: _HidSession | None = None
         self._handle: int | None = None
         self._read_event: int | None = None
         self._write_event: int | None = None
+        self._open_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._io_cond = threading.Condition(self._state_lock)
         self._closing = False
-        self._active_reads = 0
         self._write_lock = threading.Lock()
         self._bt_seq = 0
         self._bt_audio_pkt = 0
@@ -273,29 +162,27 @@ class Win32HidTransport:
 
     @property
     def device_info(self) -> DeviceInfo:
-        return self._info
+        with self._state_lock:
+            return self._info
 
     @property
     def is_connected(self) -> bool:
         with self._state_lock:
-            return self._handle is not None and not self._closing
+            return self._session is not None and not self._closing
 
     @property
     def output_report_length(self) -> int:
-        return self._output_report_length
+        with self._state_lock:
+            return self._output_report_length
 
     @property
     def feature_report_length(self) -> int:
-        return self._feature_report_length
+        with self._state_lock:
+            return self._feature_report_length
 
-    def open(self) -> None:
-        if sys.platform != "win32" and self._injected_libs is None:
-            raise RuntimeError("Win32HidTransport is only supported on Windows")
-        self.close()
-        libs = self._injected_libs or _load_win32_hid_libs()
-        self._get_last_error = libs.get_last_error
+    def _create_os_handles(self, libs: _Win32HidLibs) -> tuple[int, int, int]:
         handle = libs.kernel32.CreateFileW(
-            self._info.path,
+            self.device_info.path,
             _GENERIC_READ | _GENERIC_WRITE,
             _FILE_SHARE_READ | _FILE_SHARE_WRITE,
             None,
@@ -306,42 +193,101 @@ class Win32HidTransport:
         if not handle or handle == _INVALID_HANDLE_VALUE:
             err = self._get_last_error()
             raise OSError(f"Failed to open DualSense HID handle (Win32 error {err})")
-        read_evt = int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
-        write_evt = (
-            int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
-            if read_evt is not None
-            else None
-        )
-        if read_evt is None or write_evt is None:
-            err = self._get_last_error()
-            for h in (read_evt, write_evt, int(handle)):
+        h_int = int(handle)
+        read_evt: int | None = None
+        write_evt: int | None = None
+        try:
+            read_evt = int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
+            if read_evt is not None:
+                write_evt = int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
+            if read_evt is None or write_evt is None:
+                err = self._get_last_error()
+                raise OSError(
+                    f"Failed to create Win32 HID overlapped event (Win32 error {err})"
+                )
+            return h_int, read_evt, write_evt
+        except BaseException:
+            for h in (read_evt, write_evt, h_int):
                 if h is not None:
                     libs.kernel32.CloseHandle(h)
-            raise OSError(f"Failed to create Win32 HID overlapped event (Win32 error {err})")
-        with self._state_lock:
-            self._handle = int(handle)
-            self._hid = libs.hid
-            self._kernel32 = libs.kernel32
-            self._read_event = read_evt
-            self._write_event = write_evt
-            self._closing = False
-        try:
-            self._query_report_lengths()
-            self._set_num_input_buffers(_HID_INPUT_RING_BUFFERS)
-            if self._info.connection_mode == "bluetooth":
-                self._init_bluetooth_session()
-            self._query_device_metadata()
-        except Exception:
-            self.close()
             raise
 
-    def _query_report_lengths(self) -> None:
+    def _reset_default_report_lengths(self) -> None:
         with self._state_lock:
-            handle, hid = self._handle, self._hid
+            is_bt = self._info.connection_mode == "bluetooth"
+            self._input_report_length = BT_INPUT_REPORT_SIZE if is_bt else USB_INPUT_REPORT_SIZE
+            self._output_report_length = (
+                BT_OUTPUT_REPORT_SIZES[0x39] if is_bt else USB_OUTPUT_REPORT_SIZE
+            )
+            self._feature_report_length = 64
+
+    def _publish_and_init_session(self, session: _HidSession) -> OSError | None:
+        with self._write_lock:
+            self._bt_seq = 0
+            self._bt_audio_pkt = 0
+            with self._state_lock:
+                self._session = session
+                self._handle = session.handle
+                self._read_event = session.read_event
+                self._write_event = session.write_event
+                self._hid = session.hid
+                self._kernel32 = session.kernel32
+                self._closing = False
+                session.published = True
+                is_bt = self._info.connection_mode == "bluetooth"
+            if is_bt:
+                return self._init_bluetooth_session_locked(session)
+        return None
+
+    def open(self) -> None:
+        if sys.platform != "win32" and self._injected_libs is None:
+            raise RuntimeError("Win32HidTransport is only supported on Windows")
+        with self._open_lock:
+            self._open_locked()
+
+    def _open_locked(self) -> None:
+        self.close()
+        libs = self._injected_libs or _load_win32_hid_libs()
+        self._get_last_error = libs.get_last_error
+        h_int, read_evt, write_evt = self._create_os_handles(libs)
+        session = _HidSession(
+            handle=h_int,
+            read_event=read_evt,
+            write_event=write_evt,
+            hid=libs.hid,
+            kernel32=libs.kernel32,
+        )
+        try:
+            self._reset_default_report_lengths()
+            self._query_report_lengths(handle=h_int, hid=libs.hid)
+            self._set_num_input_buffers(_HID_INPUT_RING_BUFFERS, handle=h_int, hid=libs.hid)
+            bt_disconnect_err = self._publish_and_init_session(session)
+            if bt_disconnect_err is not None:
+                self._close_session(session)
+                raise bt_disconnect_err
+            self._query_device_metadata()
+            with self._state_lock:
+                still_active = self._session is session and not self._closing
+            if not still_active:
+                raise OSError("DualSense HID device disconnected during open")
+        except BaseException:
+            if session.published:
+                self._close_session(session)
+            else:
+                for h in (read_evt, write_evt, h_int):
+                    libs.kernel32.CloseHandle(h)
+            raise
+
+    def _query_report_lengths(self, *, handle: int | None = None, hid: Any = None) -> None:
+        if handle is None or hid is None:
+            with self._state_lock:
+                handle, hid = self._handle, self._hid
         if handle is None or hid is None:
             return
         caps = _read_hid_caps(handle, hid)
-        if caps is not None:
+        if caps is None:
+            return
+        with self._state_lock:
             if caps.InputReportByteLength > 0:
                 self._input_report_length = int(caps.InputReportByteLength)
             if caps.OutputReportByteLength > 0:
@@ -349,9 +295,12 @@ class Win32HidTransport:
             if caps.FeatureReportByteLength > 0:
                 self._feature_report_length = int(caps.FeatureReportByteLength)
 
-    def _set_num_input_buffers(self, num_buffers: int) -> None:
-        with self._state_lock:
-            handle, hid = self._handle, self._hid
+    def _set_num_input_buffers(
+        self, num_buffers: int, *, handle: int | None = None, hid: Any = None
+    ) -> None:
+        if handle is None or hid is None:
+            with self._state_lock:
+                handle, hid = self._handle, self._hid
         if handle is None or hid is None:
             return
         set_bufs = getattr(hid, "HidD_SetNumInputBuffers", None)
@@ -363,44 +312,59 @@ class Win32HidTransport:
         except (OSError, ctypes.ArgumentError) as exc:
             logger.debug("HidD_SetNumInputBuffers(%d) failed: %s", num_buffers, exc)
 
+    def _get_feature_raw_overlapped_locked(
+        self, report_id: int, min_len: int
+    ) -> tuple[bytes | None, int, int, bool, _HidSession | None]:
+        with self._state_lock:
+            session = self._session
+            closing = self._closing
+            feat_len = max(min_len, self._feature_report_length)
+        if closing or session is None:
+            return None, 6, 0, False, None
+        handle, k32, write_evt = session.handle, session.kernel32, session.write_event
+        buf = (ctypes.c_ubyte * feat_len)()
+        buf[0] = report_id
+        returned = wintypes.DWORD(0)
+        if not k32.ResetEvent(write_evt):
+            err = self._get_last_error()
+            return None, err, feat_len, err in _DISCONNECT_ERRORS, session
+        ol = _Overlapped(hEvent=write_evt)
+        ok = bool(
+            k32.DeviceIoControl(
+                handle,
+                _IOCTL_HID_GET_FEATURE,
+                None,
+                0,
+                ctypes.byref(buf),
+                feat_len,
+                ctypes.byref(returned),
+                ctypes.byref(ol),
+            )
+        )
+        n_ret = int(returned.value)
+        err = 0
+        if not ok:
+            err = self._get_last_error()
+            if err == _ERROR_IO_PENDING:
+                ok, n_ret, err = self._complete_overlapped(
+                    handle, k32, ol, write_evt, _FEATURE_TIMEOUT_MS
+                )
+        if not ok:
+            return None, err, feat_len, False, session
+        if n_ret <= 0:
+            return None, 0, feat_len, False, session
+        return bytes(buf[: min(n_ret, feat_len)]), 0, feat_len, False, session
+
     def _get_feature_raw_overlapped(
         self, report_id: int, min_len: int
     ) -> tuple[bytes | None, int, int]:
         with self._write_lock:
-            with self._state_lock:
-                handle, k32, write_evt = self._handle, self._kernel32, self._write_event
-                closing = self._closing
-            if closing or handle is None or k32 is None or write_evt is None:
-                return None, 6, 0
-            feat_len = max(min_len, self._feature_report_length)
-            buf = (ctypes.c_ubyte * feat_len)()
-            buf[0] = report_id
-            returned = wintypes.DWORD(0)
-            k32.ResetEvent(write_evt)
-            ol = _Overlapped(hEvent=write_evt)
-            ok = bool(
-                k32.DeviceIoControl(
-                    handle,
-                    _IOCTL_HID_GET_FEATURE,
-                    None,
-                    0,
-                    ctypes.byref(buf),
-                    feat_len,
-                    ctypes.byref(returned),
-                    ctypes.byref(ol),
-                )
+            data, err, feat_len, reset_disc, session = self._get_feature_raw_overlapped_locked(
+                report_id, min_len
             )
-            n_ret = int(returned.value)
-            err = 0
-            if not ok:
-                err = self._get_last_error()
-                if err == _ERROR_IO_PENDING:
-                    ok, n_ret, err = self._complete_overlapped(
-                        handle, k32, ol, write_evt, _FEATURE_TIMEOUT_MS
-                    )
-            if not ok:
-                return None, err, feat_len
-            return bytes(buf[: n_ret or feat_len]), 0, feat_len
+        if reset_disc and session is not None:
+            self._close_session(session)
+        return data, err, feat_len
 
     def _get_bt_feature_overlapped(self, report_id: int, min_len: int) -> tuple[bool, int, int]:
         data, err, feat_len = self._get_feature_raw_overlapped(report_id, min_len)
@@ -411,7 +375,7 @@ class Win32HidTransport:
         data, _err, _feat_len = self._get_feature_raw_overlapped(report_id, min_len)
         if data is None or len(data) < min_len:
             return None
-        if self._info.connection_mode == "bluetooth" and not (
+        if self.device_info.connection_mode == "bluetooth" and not (
             verify_bt_crc32(data[:min_len], seed=BT_CRC_SEED_FEATURE_GET)
             or (len(data) > min_len and verify_bt_crc32(data, seed=BT_CRC_SEED_FEATURE_GET))
         ):
@@ -419,14 +383,8 @@ class Win32HidTransport:
             return None
         return data
 
-    def _query_device_metadata(self) -> None:
-        """Best-effort query of Feature 0x09 (MAC) & 0x20 (firmware) to enrich DeviceInfo."""
-        mac = self._info.mac_address
-        fw_ver = self._info.firmware_version
-        upd_ver = self._info.update_version
-        hw_info = self._info.hardware_info
-        build_date = self._info.build_date
-        changed = False
+    def _parse_metadata_updates(self) -> dict[str, str]:
+        updates: dict[str, str] = {}
         raw_09 = self._get_feature_report_overlapped(
             FEATURE_REPORT_PAIRING_ID, FEATURE_REPORT_PAIRING_SIZE
         )
@@ -434,8 +392,7 @@ class Win32HidTransport:
             try:
                 pairing = parse_feature_pairing_info(raw_09)
                 if pairing.mac_address != _ZERO_MAC:
-                    mac = pairing.mac_address
-                    changed = True
+                    updates["mac_address"] = pairing.mac_address
             except ValueError as exc:
                 logger.debug("Feature 0x09 parse skipped: %s", exc)
         raw_20 = self._get_feature_report_overlapped(
@@ -445,103 +402,129 @@ class Win32HidTransport:
             try:
                 fw = parse_feature_firmware_info(raw_20)
                 if fw.firmware_version or fw.hardware_info or fw.build_date:
-                    fw_ver = fw.firmware_version_hex
-                    upd_ver = fw.update_version_str
-                    hw_info = fw.hardware_info_hex
-                    build_date = fw.build_date
-                    changed = True
+                    updates["firmware_version"] = fw.firmware_version_hex
+                    updates["update_version"] = fw.update_version_str
+                    updates["hardware_info"] = fw.hardware_info_hex
+                    updates["build_date"] = fw.build_date
             except ValueError as exc:
                 logger.debug("Feature 0x20 parse skipped: %s", exc)
-        if changed:
-            self._info = replace(
-                self._info,
-                mac_address=mac,
-                firmware_version=fw_ver,
-                update_version=upd_ver,
-                hardware_info=hw_info,
-                build_date=build_date,
-            )
+        return updates
 
-    def _init_bluetooth_session(self) -> None:
+    def _query_device_metadata(self) -> None:
+        """Best-effort query of Feature 0x09 (MAC) & 0x20 (firmware) to enrich DeviceInfo."""
+        updates = self._parse_metadata_updates()
+        if not updates:
+            return
+        with self._state_lock:
+            self._info = replace(self._info, **updates)  # type: ignore[arg-type]
+
+    def _init_bluetooth_session_locked(self, session: _HidSession) -> OSError | None:
         # Reading Feature Report 0x05 via overlapped IOCTL_HID_GET_FEATURE switches BT DualSense
         # into enhanced 0x31 report mode (buffer >= max(41, Caps.FeatureReportByteLength)).
-        ok, err, feat_len = self._get_bt_feature_overlapped(
+        data, err, feat_len, reset_disc, _ = self._get_feature_raw_overlapped_locked(
             FEATURE_REPORT_CALIBRATION_ID, FEATURE_REPORT_CALIBRATION_SIZE
         )
-        if not ok:
+        if reset_disc:
+            return OSError(f"BT Feature 0x05 ResetEvent failed (Win32 error {err})")
+        if data is None:
             logger.warning(
                 "BT Feature 0x05 enhanced-mode request failed (Win32 error %d, buf_len=%d)",
                 err,
                 feat_len,
             )
         # Clear PS5 Bluetooth boot lightbar fade animation once (Linux hid-playstation.c)
+        raw = build_bt_output_report(OutputCommand(lightbar_fade_out=True), seq=self._bt_seq)
         try:
-            self.send_output(OutputCommand(lightbar_fade_out=True))
+            ok, n_written, expected_len, w_err = self._write_raw_locked(raw)
         except OSError as exc:
             logger.debug("BT LIGHT_OUT init output failed: %s", exc)
+            return exc
+        if ok and n_written == expected_len:
+            self._bt_seq = (self._bt_seq + 1) & 0x0F
+            return None
+        write_exc = OSError(
+            f"HID WriteFile failed (Win32 error {w_err}, wrote {n_written}/{expected_len})"
+        )
+        logger.debug("BT LIGHT_OUT init output failed: %s", write_exc)
+        with self._state_lock:
+            still_connected = self._session is session and not self._closing
+        if w_err in _DISCONNECT_ERRORS or not still_connected:
+            return write_exc
+        return None
 
-    def _drain_active_reads(self, k32: Any, handle: int | None) -> bool:
+    def _drain_active_reads(self, session: _HidSession) -> bool:
         deadline = time.monotonic() + self._close_drain_timeout_s
         while True:
             with self._io_cond:
-                if self._active_reads <= 0:
+                if session.active_reads <= 0:
                     return True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
                 self._io_cond.wait(timeout=min(remaining, 0.02))
-                still_reading = self._active_reads > 0
-            if still_reading and k32 is not None and handle is not None:
+                still_reading = session.active_reads > 0
+            if still_reading and session.kernel32 is not None:
                 with contextlib.suppress(OSError):
-                    k32.CancelIoEx(handle, None)
+                    session.kernel32.CancelIoEx(session.handle, None)
 
-    def close(self) -> None:
+    def _collect_close_handles(self, session: _HidSession) -> tuple[int | None, ...]:
+        with self._write_lock:
+            drained = self._drain_active_reads(session)
+            with self._io_cond:
+                if drained:
+                    return (session.handle, session.read_event, session.write_event)
+                logger.error(
+                    "Win32HidTransport.close() drain timed out with %d active read(s); "
+                    "skipping CloseHandle on active device/read handles to avoid UAF",
+                    session.active_reads,
+                )
+                return (session.write_event,)
+
+    @staticmethod
+    def _close_handles(k32: Any, handles: tuple[int | None, ...]) -> None:
+        for h in handles:
+            if h is not None:
+                k32.CloseHandle(h)
+
+    def _close_session(self, target_session: _HidSession | None = None) -> None:
         with self._state_lock:
-            handle = self._handle
-            k32 = self._kernel32
-            if handle is None and self._read_event is None and self._write_event is None:
-                return
             if self._closing:
+                if target_session is not None and self._session is not target_session:
+                    return
                 while self._closing:
                     self._io_cond.wait(timeout=0.05)
                 return
+            session = self._session
+            if session is None or (target_session is not None and session is not target_session):
+                return
             self._closing = True
-        if k32 is not None and handle is not None:
-            with contextlib.suppress(OSError):
-                k32.CancelIoEx(handle, None)
-        with self._write_lock:
-            drained = self._drain_active_reads(k32, handle)
+        try:
+            if session.kernel32 is not None:
+                with contextlib.suppress(OSError):
+                    session.kernel32.CancelIoEx(session.handle, None)
+            handles = self._collect_close_handles(session)
+            self._close_handles(session.kernel32, handles)
+        finally:
             with self._io_cond:
-                if drained:
-                    handles: tuple[int | None, ...] = (
-                        self._handle,
-                        self._read_event,
-                        self._write_event,
-                    )
-                else:
-                    handles = (self._write_event,)
-                    logger.error(
-                        "Win32HidTransport.close() drain timed out with %d active read(s); "
-                        "skipping CloseHandle on active device/read handles to avoid UAF",
-                        self._active_reads,
-                    )
-                self._handle = None
-                self._read_event = None
-                self._write_event = None
+                if self._session is session:
+                    self._session = None
+                    self._handle = None
+                    self._read_event = None
+                    self._write_event = None
                 self._closing = False
                 self._io_cond.notify_all()
-        if k32 is not None:
-            for h in handles:
-                if h is not None:
-                    k32.CloseHandle(h)
+
+    def close(self) -> None:
+        self._close_session(None)
 
     def _complete_overlapped(
         self, handle: int, k32: Any, ol: _Overlapped, event: int, timeout_ms: int
     ) -> tuple[bool, int, int]:
         if not handle or k32 is None:
             raise RuntimeError("Win32HidTransport handle is not open")
+        clamped_ms = min(max(0, int(timeout_ms)), _MAX_WAIT_TIMEOUT_MS)
         transferred = wintypes.DWORD(0)
-        wait_res = int(k32.WaitForSingleObject(event, max(0, timeout_ms)))
+        wait_res = int(k32.WaitForSingleObject(event, clamped_ms))
         if wait_res == _WAIT_OBJECT_0:
             ok = bool(
                 k32.GetOverlappedResult(
@@ -549,25 +532,39 @@ class Win32HidTransport:
                 )
             )
             err = 0 if ok else self._get_last_error()
-            return ok, int(transferred.value), err
-        err = _WAIT_TIMEOUT if wait_res == _WAIT_TIMEOUT else self._get_last_error()
+            if ok or err != _ERROR_IO_INCOMPLETE:
+                return ok, int(transferred.value), err
+        elif wait_res == _WAIT_TIMEOUT:
+            err = _WAIT_TIMEOUT
+        elif wait_res == _WAIT_FAILED:
+            err = self._get_last_error()
+        else:
+            err = wait_res
         # Must cancel and wait for completion before freeing buffer/OVERLAPPED!
         k32.CancelIoEx(handle, ctypes.byref(ol))
-        k32.GetOverlappedResult(handle, ctypes.byref(ol), ctypes.byref(transferred), True)
+        reaped_ok = bool(
+            k32.GetOverlappedResult(handle, ctypes.byref(ol), ctypes.byref(transferred), True)
+        )
+        if reaped_ok:
+            return True, int(transferred.value), 0
+        reaped_err = self._get_last_error()
+        if reaped_err in _DISCONNECT_ERRORS:
+            return False, 0, reaped_err
         return False, 0, err
 
     def _read_raw_once(
         self, handle: int, k32: Any, read_event: int, timeout_ms: int
     ) -> tuple[bytes | None, bool]:
-        expected = (
-            BT_INPUT_REPORT_SIZE
-            if self._info.connection_mode == "bluetooth"
-            else USB_INPUT_REPORT_SIZE
-        )
-        buf_size = max(expected, self._input_report_length)
+        with self._state_lock:
+            in_len = self._input_report_length
+            is_bt = self._info.connection_mode == "bluetooth"
+        expected = BT_INPUT_REPORT_SIZE if is_bt else USB_INPUT_REPORT_SIZE
+        buf_size = max(expected, in_len)
         buf = (ctypes.c_ubyte * buf_size)()
         read_bytes = wintypes.DWORD(0)
-        k32.ResetEvent(read_event)
+        if not k32.ResetEvent(read_event):
+            err = self._get_last_error()
+            return None, err in _DISCONNECT_ERRORS
         ol = _Overlapped(hEvent=read_event)
         ok = bool(
             k32.ReadFile(
@@ -587,23 +584,24 @@ class Win32HidTransport:
 
     def _read_one_packet(self, timeout_ms: int) -> tuple[InputState | None, bool]:
         with self._state_lock:
-            if (
-                self._closing
-                or self._handle is None
-                or self._kernel32 is None
-                or self._read_event is None
-            ):
+            session = self._session
+            if self._closing or session is None:
                 return None, False
-            handle, k32, read_event = self._handle, self._kernel32, self._read_event
-            self._active_reads += 1
-        try:
-            raw_out, disconnected = self._read_raw_once(handle, k32, read_event, timeout_ms)
-        finally:
-            with self._io_cond:
-                self._active_reads -= 1
-                self._io_cond.notify_all()
+        with session.read_lock:
+            with self._state_lock:
+                if self._closing or self._session is not session:
+                    return None, False
+                session.active_reads += 1
+            try:
+                raw_out, disconnected = self._read_raw_once(
+                    session.handle, session.kernel32, session.read_event, timeout_ms
+                )
+            finally:
+                with self._io_cond:
+                    session.active_reads -= 1
+                    self._io_cond.notify_all()
         if disconnected:
-            self.close()
+            self._close_session(session)
             return None, False
         if raw_out is None:
             return None, False
@@ -630,7 +628,7 @@ class Win32HidTransport:
         if not raw:
             return None
         try:
-            if self._info.connection_mode == "bluetooth":
+            if self.device_info.connection_mode == "bluetooth":
                 if raw[0] == USB_INPUT_REPORT_ID and len(raw) >= 10:
                     return parse_bt_compat_input_report(raw)
                 if raw[0] == BT_INPUT_REPORT_ID and len(raw) >= BT_INPUT_REPORT_SIZE:
@@ -644,23 +642,29 @@ class Win32HidTransport:
             return None
         return None
 
-    def _ensure_open_for_write(self) -> None:
-        if self._closing or self._handle is None:
-            raise OSError("HID device is not open")
+    def _ensure_open_for_write(self) -> _HidSession:
+        with self._state_lock:
+            if self._closing or self._session is None:
+                raise OSError("HID device is not open")
+            return self._session
 
     def _write_raw_locked(self, raw: bytes) -> tuple[bool, int, int, int]:
         """Transmit raw HID report while holding self._write_lock (Windows padded WriteFile)."""
         with self._state_lock:
-            handle, k32, write_evt = self._handle, self._kernel32, self._write_event
+            session = self._session
             closing = self._closing
-        if closing or handle is None or k32 is None or write_evt is None:
+            out_len = self._output_report_length
+        if closing or session is None:
             raise OSError("HID device is not open")
+        handle, k32, write_evt = session.handle, session.kernel32, session.write_event
         # Windows HID WriteFile requires buffer length >= Caps.OutputReportByteLength
         # (e.g. 547 bytes on Windows BT HID even when sending 78B 0x31 or 142B 0x32).
-        tx_bytes = raw.ljust(self._output_report_length, b"\x00")
+        tx_bytes = raw.ljust(out_len, b"\x00")
         tx_buf = ctypes.create_string_buffer(tx_bytes, len(tx_bytes))
         written = wintypes.DWORD(0)
-        k32.ResetEvent(write_evt)
+        if not k32.ResetEvent(write_evt):
+            err = self._get_last_error()
+            return False, 0, len(tx_bytes), err
         ol = _Overlapped(hEvent=write_evt)
         ok = bool(
             k32.WriteFile(handle, tx_buf, len(tx_bytes), ctypes.byref(written), ctypes.byref(ol))
@@ -675,10 +679,18 @@ class Win32HidTransport:
                 )
         return ok, n_written, len(tx_bytes), err
 
-    def _finish_write(self, ok: bool, n_written: int, expected_len: int, err: int) -> None:
+    def _finish_write(
+        self,
+        ok: bool,
+        n_written: int,
+        expected_len: int,
+        err: int,
+        *,
+        session: _HidSession,
+    ) -> None:
         if not ok or n_written != expected_len:
             if err in _DISCONNECT_ERRORS:
-                self.close()
+                self._close_session(session)
             raise OSError(
                 f"HID WriteFile failed (Win32 error {err}, wrote {n_written}/{expected_len})"
             )
@@ -686,19 +698,21 @@ class Win32HidTransport:
     def send_output(self, command: OutputCommand) -> bytes:
         self._ensure_open_for_write()
         with self._write_lock:
-            self._ensure_open_for_write()
-            if self._info.connection_mode == "bluetooth":
+            session = self._ensure_open_for_write()
+            is_bt = self.device_info.connection_mode == "bluetooth"
+            if is_bt:
                 raw = build_bt_output_report(command, seq=self._bt_seq)
-                self._bt_seq = (self._bt_seq + 1) & 0x0F
             else:
                 raw = build_usb_output_report(command)
             ok, n_written, expected_len, err = self._write_raw_locked(raw)
-        self._finish_write(ok, n_written, expected_len, err)
+            if is_bt and ok and n_written == expected_len:
+                self._bt_seq = (self._bt_seq + 1) & 0x0F
+        self._finish_write(ok, n_written, expected_len, err, session=session)
         return raw
 
     def prime_bt_audio(self) -> bytes:
         """Send mandatory 142B BT 0x32 init-prime report (seq=1, 0x90 0x3F + 47B state + CRC32)."""
-        if self._info.connection_mode != "bluetooth":
+        if self.device_info.connection_mode != "bluetooth":
             raise RuntimeError("prime_bt_audio is only valid on a Bluetooth DualSense connection")
         self._ensure_open_for_write()
         prime_cmd = OutputCommand(
@@ -709,24 +723,26 @@ class Win32HidTransport:
             preserve_audio_haptics=True,
         )
         with self._write_lock:
-            self._ensure_open_for_write()
+            session = self._ensure_open_for_write()
             raw = build_bt_output_report(prime_cmd, seq=1, report_id=0x32, include_state=True)
-            self._bt_seq = 2
-            self._bt_audio_pkt = 0
             ok, n_written, expected_len, err = self._write_raw_locked(raw)
-        self._finish_write(ok, n_written, expected_len, err)
+            if ok and n_written == expected_len:
+                self._bt_seq = 2
+                self._bt_audio_pkt = 0
+        self._finish_write(ok, n_written, expected_len, err, session=session)
         return raw
 
     def send_bt_haptics(self, tlv_64b: bytes) -> bytes:
         """Send 142B BT 0x32 haptics frame (0x91 0x07 sync + 0x92 0x40 64B 3kHz int8 + CRC32)."""
-        if self._info.connection_mode != "bluetooth":
+        if self.device_info.connection_mode != "bluetooth":
             raise RuntimeError("send_bt_haptics is only valid on a Bluetooth DualSense connection")
         self._ensure_open_for_write()
         with self._write_lock:
-            self._ensure_open_for_write()
+            session = self._ensure_open_for_write()
             raw = build_bt_haptics_report(self._bt_seq, self._bt_audio_pkt, tlv_64b)
-            self._bt_seq = (self._bt_seq + 1) & 0x0F
-            self._bt_audio_pkt = (self._bt_audio_pkt + 1) & 0xFF
             ok, n_written, expected_len, err = self._write_raw_locked(raw)
-        self._finish_write(ok, n_written, expected_len, err)
+            if ok and n_written == expected_len:
+                self._bt_seq = (self._bt_seq + 1) & 0x0F
+                self._bt_audio_pkt = (self._bt_audio_pkt + 1) & 0xFF
+        self._finish_write(ok, n_written, expected_len, err, session=session)
         return raw

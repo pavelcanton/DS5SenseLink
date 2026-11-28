@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -192,3 +193,9 @@ def _bind_hid() -> ctypes.WinDLL:
     hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(_HidpCaps)]
     hid.HidP_GetCaps.restype = ctypes.c_long
     return hid
+
+
+@functools.lru_cache(maxsize=1)
+def _get_cached_win32_hid_libs() -> _Win32HidLibs:
+    """Return process-wide cached Win32 HID DLL handles to avoid LoadLibrary refcount leaks."""
+    return _Win32HidLibs(setupapi=_bind_setupapi(), hid=_bind_hid(), kernel32=_bind_kernel32())
