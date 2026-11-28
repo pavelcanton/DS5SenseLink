@@ -20,11 +20,19 @@ from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect, TriggerModeName
 
-PrioritySource = Literal["MOD_UDP", "MANUAL_LAB", "TELEMETRY", "GAME_PROFILE", "DEFAULT"]
+PrioritySource = Literal[
+    "MOD_UDP",
+    "MANUAL_LAB",
+    "TELEMETRY",
+    "AUDIO_TRIGGER",
+    "GAME_PROFILE",
+    "DEFAULT",
+]
 _PRIORITY_ORDER: tuple[PrioritySource, ...] = (
     "MOD_UDP",
     "MANUAL_LAB",
     "TELEMETRY",
+    "AUDIO_TRIGGER",
     "GAME_PROFILE",
     "DEFAULT",
 )
@@ -127,6 +135,13 @@ class ProfileConfigModel(BaseModel):
     player_leds: int = Field(default=0x04, ge=0, le=0x1F)
     mute_led: int = Field(default=0, ge=0, le=2)
     preserve_audio_haptics: bool = True
+    speaker_volume: int | None = Field(default=None, ge=0, le=255)
+    headphone_volume: int | None = Field(default=None, ge=0, le=127)
+    mic_volume: int | None = Field(default=None, ge=0, le=64)
+    audio_control: int | None = Field(default=None, ge=0, le=255)
+    audio_control2: int | None = Field(default=None, ge=0, le=255)
+    led_brightness: int | None = Field(default=None, ge=0, le=2)
+    motor_power_reduction: int | None = Field(default=None, ge=0, le=255)
 
     @field_validator("id")
     @classmethod
@@ -140,14 +155,44 @@ class ProfileConfigModel(BaseModel):
             raise ValueError("RGB channels must be in [0, 255]")
         return value
 
+    @field_validator(
+        "speaker_volume",
+        "headphone_volume",
+        "mic_volume",
+        "audio_control",
+        "audio_control2",
+        "led_brightness",
+        "motor_power_reduction",
+        mode="before",
+    )
+    @classmethod
+    def _validate_optional_hw_int(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"Hardware control field must be an int or None, got {type(value).__name__}"
+            )
+        return value
+
     def to_output_command(self) -> OutputCommand:
         return OutputCommand(
             left_trigger=self.left_trigger.to_effect(),
             right_trigger=self.right_trigger.to_effect(),
             lightbar_rgb=self.lightbar_rgb,
             player_leds=self.player_leds,
-            led_brightness=LedBrightness.HIGH,
+            led_brightness=(
+                LedBrightness(self.led_brightness)
+                if self.led_brightness is not None
+                else LedBrightness.HIGH
+            ),
             mute_led=MuteLedMode(self.mute_led),
+            speaker_volume=self.speaker_volume,
+            headphone_volume=self.headphone_volume,
+            mic_volume=self.mic_volume,
+            audio_control=self.audio_control,
+            audio_control2=self.audio_control2,
+            motor_power_reduction=self.motor_power_reduction,
             preserve_audio_haptics=self.preserve_audio_haptics,
         )
 
@@ -368,7 +413,9 @@ def merge_output_commands(base: OutputCommand, override: OutputCommand) -> Outpu
 
 
 class CommandArbiter:
-    """Deterministic priority arbiter: MOD_UDP > MANUAL_LAB > TELEMETRY > GAME_PROFILE > DEFAULT."""
+    """Deterministic priority arbiter:
+    MOD_UDP > MANUAL_LAB > TELEMETRY > AUDIO_TRIGGER > GAME_PROFILE > DEFAULT.
+    """
 
     def __init__(self, default_profile: ProfileConfigModel | None = None) -> None:
         base_profile = default_profile or BUILTIN_PROFILES["default"]

@@ -240,7 +240,61 @@ class SnapshotOutputCache:
             "preserve_audio_haptics": cmd.preserve_audio_haptics is not False,
             "lightbar_rgb": list(cmd.lightbar_rgb) if cmd.lightbar_rgb else [0, 112, 243],
             "player_leds": cmd.player_leds if cmd.player_leds is not None else 0x04,
+            "led_brightness": int(cmd.led_brightness),
             "mute_led": int(cmd.mute_led) if cmd.mute_led is not None else 0,
+            "speaker_volume": cmd.speaker_volume,
+            "headphone_volume": cmd.headphone_volume,
+            "mic_volume": cmd.mic_volume,
+            "audio_control": cmd.audio_control,
+            "audio_control2": cmd.audio_control2,
+            "motor_power_reduction": cmd.motor_power_reduction,
             "tx_count": tx_count,
             "last_wire_hex": last_raw_tx.hex(),
         }
+
+
+def audio_trigger_status_copy(status: dict[str, Any]) -> dict[str, Any]:
+    """Return an isolated JSON-serializable copy of an Audio-to-Trigger status dict."""
+    copied = dict(status)
+    cfg = status.get("config")
+    if isinstance(cfg, dict):
+        copied["config"] = dict(cfg)
+    badges = status.get("badges")
+    if isinstance(badges, list):
+        copied["badges"] = list(badges)
+    return copied
+
+
+def build_engine_snapshot(
+    *,
+    timestamp: float,
+    cache: SnapshotOutputCache,
+    device_info: DeviceInfo,
+    connected: bool,
+    is_mock: bool,
+    latest_input: InputState,
+    resolved: ResolvedArbitration,
+    arbitration_meta: dict[str, Any],
+    tx_count: int,
+    last_raw_tx: bytes,
+    audio_snapshot: dict[str, Any],
+    audio_trigger: dict[str, Any],
+    telemetry: dict[str, Any],
+    recorder: SessionRecorder,
+) -> dict[str, Any]:
+    """Assemble the complete JSON-serializable workbench state snapshot."""
+    return {
+        "timestamp": timestamp,
+        "device": cache.serialize_device(device_info),
+        "connected": connected,
+        "is_mock": is_mock,
+        "input": input_state_to_dict(latest_input),
+        "arbitration": arbitration_to_dict(resolved, **arbitration_meta),
+        "output": cache.serialize_output(
+            resolved.command, tx_count=tx_count, last_raw_tx=last_raw_tx
+        ),
+        "audio": audio_snapshot,
+        "audio_trigger": audio_trigger,
+        "telemetry": telemetry,
+        "recorder": recorder_to_dict(recorder),
+    }

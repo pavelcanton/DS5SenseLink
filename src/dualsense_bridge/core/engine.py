@@ -9,42 +9,26 @@ import math
 import pathlib
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
-from dualsense_bridge.audio.dsp import ClickProofMicDsp, MicDspConfig, MicDspTelemetry
-from dualsense_bridge.audio.haptics import (
-    AudioToHapticsProcessor,
-    HapticsConfig,
-    encode_bt_haptics_tlv,
-)
+from dualsense_bridge.audio.channel_test import ChannelTestTarget
+from dualsense_bridge.audio.dsp import MicDspConfig
+from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.audio.live_stream import (
-    BtHapticsSink,
     LiveAudioHapticsWorker,
     LiveHapticsStatus,
     LiveSinkMode,
+    UsbRenderSink,
 )
-from dualsense_bridge.audio.playback import (
-    LoopbackCapability,
-    decode_base64_audio,
-    detect_loopback_capability,
-)
+from dualsense_bridge.core._engine_audio import EngineAudioCoordinator
 from dualsense_bridge.core._hid_async import (
     CoalescedAsyncFlusher,
     discover_and_open_hid_transport,
     read_transport_latest,
 )
-from dualsense_bridge.core._snapshot import (
-    SnapshotOutputCache,
-    arbitration_to_dict,
-    haptics_config_to_dict,
-    input_state_to_dict,
-    loopback_to_dict,
-    mic_config_to_dict,
-    mic_telemetry_to_dict,
-    recorder_to_dict,
-)
+from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
 from dualsense_bridge.core.game_detector import GameDetector, GameMetadata
 from dualsense_bridge.core.profiles import (
     CommandArbiter,
@@ -58,10 +42,6 @@ from dualsense_bridge.core.recorder import (
     TriggerRecording,
 )
 from dualsense_bridge.paths import default_profiles_dir
-from dualsense_bridge.protocol.constants import (
-    AUDIO_CONTROL2_DEFAULT,
-    AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
-)
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect, TriggerSide
 from dualsense_bridge.telemetry.models import TelemetryFrame, TelemetrySource
@@ -89,6 +69,7 @@ class DualSenseWorkbenchEngine:
         live_haptics: LiveAudioHapticsWorker | None = None,
         telemetry_manager: TelemetryManager | None = None,
         explicit_mock: bool = False,
+        usb_render_factory: Callable[[], UsbRenderSink] | None = None,
     ) -> None:
         self._transport = transport
         self._explicit_mock: bool = explicit_mock
@@ -96,13 +77,15 @@ class DualSenseWorkbenchEngine:
         self._arbiter = CommandArbiter(self._profiles.get("default"))
         self._detector = game_detector or GameDetector()
         self._recorder = SessionRecorder()
-        self._haptics = AudioToHapticsProcessor(HapticsConfig())
-        self._live_haptics = live_haptics or LiveAudioHapticsWorker(config=self._haptics.config)
+        self._audio = EngineAudioCoordinator(
+            os_build=os_build, usb_render_factory=usb_render_factory
+        )
+        self._live_haptics = live_haptics or LiveAudioHapticsWorker(
+            config=self._audio.haptics_config
+        )
         self._telemetry = telemetry_manager or TelemetryManager(
             on_frame=self._handle_telemetry_frame
         )
-        self._mic_dsp = ClickProofMicDsp(MicDspConfig())
-        self._loopback: LoopbackCapability = detect_loopback_capability(os_build)
         self._init_runtime_state()
 
     def _init_runtime_state(self) -> None:
@@ -119,9 +102,6 @@ class DualSenseWorkbenchEngine:
         self._direct_hid_yield_games: set[str] = set()
         self._yield_active = False
         self._yield_reason = ""
-        self._last_haptic_vcm_rms: tuple[float, float] = (0.0, 0.0)
-        self._last_bt_haptics_hex = ""
-        self._last_mic_telemetry = MicDspTelemetry(-120.0, -120.0, -30.0, False, 0.0)
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._loop_task: asyncio.Task[None] | None = None
         self._replay_lock = asyncio.Lock()
@@ -133,9 +113,6 @@ class DualSenseWorkbenchEngine:
         self._last_input_rx_monotonic: float | None = None
         self._was_connected = self._transport.is_connected
         self._snapshot_cache = SnapshotOutputCache()
-        self._loopback_dict = loopback_to_dict(self._loopback)
-        self._haptics_cfg_dict = haptics_config_to_dict(self._haptics.config)
-        self._mic_cfg_dict = mic_config_to_dict(self._mic_dsp.config)
         self._running = False
 
     @property
@@ -170,9 +147,10 @@ class DualSenseWorkbenchEngine:
             self._loop_task = asyncio.create_task(self._run_loop(1.0 / max(1.0, poll_hz)))
 
     async def stop(self) -> None:
-        """Stop background tasks, live haptics, telemetry, and controller transport cleanly."""
+        """Stop background tasks, live haptics, burst runner, telemetry, and transport cleanly."""
         self._running = False
         self._live_haptics.stop()
+        self._audio.stop()
         await self._telemetry.stop()
         if self._loop_task is not None and not self._loop_task.done():
             self._loop_task.cancel()
@@ -183,18 +161,8 @@ class DualSenseWorkbenchEngine:
         self._was_connected = False
 
     def _notify_live_haptics_transport(self) -> None:
-        reconfig = getattr(self._live_haptics, "reconfigure_transport", None)
-        if not callable(reconfig):
-            return
-        bt_sink: BtHapticsSink | None = (
-            self._transport
-            if self._transport.is_connected and isinstance(self._transport, BtHapticsSink)
-            else None
-        )
-        reconfig(
-            connection_mode=self.effective_connection_mode,
-            bt_sink=bt_sink,
-            connected=self._transport.is_connected,
+        self._audio.notify_live_haptics_transport(
+            self._live_haptics, self._transport, connection_mode=self.effective_connection_mode
         )
 
     def _swap_transport(self, new_transport: ControllerTransport) -> ControllerTransport:
@@ -304,45 +272,38 @@ class DualSenseWorkbenchEngine:
         return False, ""
 
     def _mute_usb_speaker_for_haptics(self) -> None:
-        if self.effective_connection_mode != "usb" or self._yield_active:
-            return
-        mute_cmd = OutputCommand(
-            speaker_volume=0,
-            audio_control=AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
-            audio_control2=AUDIO_CONTROL2_DEFAULT,
-            preserve_audio_haptics=True,
+        self._audio.mute_usb_speaker_for_haptics(
+            self._transport,
+            connection_mode=self.effective_connection_mode,
+            yield_active=self._yield_active,
         )
-        try:
-            self._transport.send_output(mute_cmd)
-        except (OSError, RuntimeError) as exc:
-            logger.debug("USB speaker mute command skipped: %s", exc)
 
     def _apply_yield_and_game_layer(self, game: GameMetadata | None, *, now: float | None) -> bool:
         was_yielding = self._yield_active
         should_yield, reason = self._compute_yield_decision(game)
         yield_changed = should_yield != self._yield_active or reason != self._yield_reason
-        self._yield_active = should_yield
-        self._yield_reason = reason
+        self._yield_active, self._yield_reason = should_yield, reason
         if yield_changed:
             if was_yielding and not should_yield and self._live_haptics.get_status().running:
                 self._mute_usb_speaker_for_haptics()
             self._live_haptics.set_paused(should_yield, reason=reason)
         if should_yield:
             self._arbiter.clear_layer("GAME_PROFILE")
+            self._arbiter.clear_layer("AUDIO_TRIGGER")
+            self._audio.cancel_active_burst()
             return yield_changed
-        if game is not None:
-            try:
-                profile = self._profiles.get(game.profile_id)
-                self._arbiter.set_layer(
-                    "GAME_PROFILE", profile.to_output_command(), label=profile.id, now=now
-                )
-            except (KeyError, ValueError) as exc:
-                logger.debug(
-                    "Clearing GAME_PROFILE layer for %s (invalid profile %r): %s",
-                    game.game_id, game.profile_id, exc,
-                )
-                self._arbiter.clear_layer("GAME_PROFILE")
-        else:
+        if game is None:
+            self._arbiter.clear_layer("GAME_PROFILE")
+            return True
+        try:
+            profile = self._profiles.get(game.profile_id)
+            self._arbiter.set_layer(
+                "GAME_PROFILE", profile.to_output_command(), label=profile.id, now=now
+            )
+        except (KeyError, ValueError) as exc:
+            logger.debug(
+                "Clearing GAME_PROFILE for %s (%r): %s", game.game_id, game.profile_id, exc
+            )
             self._arbiter.clear_layer("GAME_PROFILE")
         return True
 
@@ -350,11 +311,12 @@ class DualSenseWorkbenchEngine:
         exe, game = self._detector.detect_active_game()
         self._foreground_exe = exe
         should_yield, reason = self._compute_yield_decision(game)
-        if (
+        unchanged = (
             game == self._active_game
             and should_yield == self._yield_active
             and reason == self._yield_reason
-        ):
+        )
+        if unchanged:
             return False
         if game != self._active_game and (game is None or game.passthrough_mode != "telemetry"):
             self._arbiter.clear_layer("TELEMETRY")
@@ -414,9 +376,18 @@ class DualSenseWorkbenchEngine:
             if (poll_game and self._auto_profile_enabled)
             else False
         )
+        a2t_fired = self._audio.feed_live_audio_trigger(
+            self._arbiter,
+            self._live_haptics.get_status(),
+            connection_mode=self.effective_connection_mode,
+            yield_active=self._yield_active,
+            now=now,
+        )
         resolved = self._arbiter.resolve(now=now)
-        return changed or (
-            self._last_sent_command is not None and resolved.command != self._last_sent_command
+        return (
+            changed
+            or a2t_fired
+            or (self._last_sent_command is not None and resolved.command != self._last_sent_command)
         )
 
     def tick(
@@ -562,27 +533,21 @@ class DualSenseWorkbenchEngine:
             self._flush_output_safe(note="auto_profile_disabled")
 
     def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig:
-        self._haptics = AudioToHapticsProcessor(config)
-        self._haptics_cfg_dict = haptics_config_to_dict(config)
-        self._live_haptics.update_config(config)
-        return config
+        updated = self._audio.update_haptics_config(config)
+        self._live_haptics.update_config(updated)
+        return updated
 
     def start_live_haptics(self, sink_mode: LiveSinkMode = "auto") -> LiveHapticsStatus:
         """Start dual-mode live Audio-to-Haptics (USB 4-ch WASAPI, BT 0x32 TLV, or Mock)."""
-        if sink_mode in ("auto", "usb_4ch"):
-            self._mute_usb_speaker_for_haptics()
-        bt_sink: BtHapticsSink | None = (
-            self._transport if isinstance(self._transport, BtHapticsSink) else None
-        )
-        self._live_haptics.set_paused(self._yield_active, reason=self._yield_reason)
-        return self._live_haptics.start(
-            sink_mode=sink_mode,
+        return self._audio.start_live_haptics(
+            self._live_haptics, self._transport, sink_mode=sink_mode,
             connection_mode=self.effective_connection_mode,
-            bt_sink=bt_sink,
+            yield_active=self._yield_active, yield_reason=self._yield_reason,
         )
 
     def stop_live_haptics(self) -> LiveHapticsStatus:
         """Stop live Audio-to-Haptics worker cleanly."""
+        self._audio.reset_live_a2t_cursor()
         return self._live_haptics.stop()
 
     def get_live_haptics_status(self) -> LiveHapticsStatus:
@@ -634,56 +599,63 @@ class DualSenseWorkbenchEngine:
         return self._telemetry.get_status()
 
     def update_mic_dsp_config(self, config: MicDspConfig) -> MicDspConfig:
-        self._mic_dsp = ClickProofMicDsp(config)
-        self._mic_cfg_dict = mic_config_to_dict(config)
-        return config
+        return self._audio.update_mic_dsp_config(config)
 
     def process_base64_haptic_audio(self, b64_payload: str) -> dict[str, Any]:
-        """Decode base64 WAV/PCM (DSX Type 10) and run through 4-ch 0x0033 + BT TLV pipeline."""
-        decoded = decode_base64_audio(b64_payload)
-        return self.run_haptics_pipeline(decoded.stereo_frames)
+        """Decode base64 WAV/PCM (DSX Type 10), run DSP, and dispatch bounded live playback."""
+        return self._audio.process_type10_for_transport(
+            b64_payload, self._transport, connection_mode=self.effective_connection_mode,
+            yield_active=self._yield_active, is_mock=self.is_mock,
+        )
 
     def run_haptics_pipeline(
-        self,
-        stereo_frames: Sequence[tuple[float, float]],
-        *,
-        rumble_left: int = 0,
-        rumble_right: int = 0,
+        self, stereo_frames: Sequence[tuple[float, float]],
+        *, rumble_left: int = 0, rumble_right: int = 0,
     ) -> dict[str, Any]:
         """Run stereo frames + rumble through 4-ch PCM & BT 3kHz TLV in one pass."""
-        frames = list(stereo_frames) if stereo_frames else [(0.0, 0.0)] * 512
-        vcm, pcm_4ch = self._haptics.process_to_vcm_and_4ch_pcm16(
-            frames, rumble_left=rumble_left, rumble_right=rumble_right
+        return self._audio.run_haptics_pipeline(
+            stereo_frames, rumble_left=rumble_left, rumble_right=rumble_right
         )
-        rms_l = math.sqrt(sum(s[0] * s[0] for s in vcm) / max(1, len(vcm)))
-        rms_r = math.sqrt(sum(s[1] * s[1] for s in vcm) / max(1, len(vcm)))
-        self._last_haptic_vcm_rms = (round(rms_l, 4), round(rms_r, 4))
-
-        bt_tlv_hex = ""
-        if len(vcm) >= 512:
-            bt_tlv = encode_bt_haptics_tlv(vcm[:512])
-            bt_tlv_hex = bt_tlv.hex()
-            self._last_bt_haptics_hex = bt_tlv_hex
-
-        return {
-            "frames_processed": len(frames),
-            "pcm_4ch_bytes": len(pcm_4ch),
-            "vcm_rms_left": self._last_haptic_vcm_rms[0],
-            "vcm_rms_right": self._last_haptic_vcm_rms[1],
-            "bt_tlv_0x12_hex": bt_tlv_hex,
-            "loopback_mode": self._loopback.mode,
-        }
 
     def run_mic_dsp_test(self, samples: Sequence[float]) -> dict[str, Any]:
         """Process mono 48kHz samples through Click-Proof Mic DSP and report telemetry."""
-        out, telemetry = self._mic_dsp.process(samples)
-        self._last_mic_telemetry = telemetry
-        return {
-            "telemetry": mic_telemetry_to_dict(telemetry),
-            "lookahead_samples": self._mic_dsp.lookahead_samples,
-            "sample_count": len(out),
-            "preview": [round(s, 4) for s in out[:64]],
-        }
+        return self._audio.run_mic_dsp_test(samples)
+
+    def run_channel_test(
+        self, target: ChannelTestTarget, *, duration_ms: int = 350,
+        gain: float = 0.6, frequency_hz: float | None = None,
+    ) -> dict[str, Any]:
+        """Run an isolated VCM or USB speaker channel test on the active transport."""
+        return self._audio.run_channel_test_for_transport(
+            target, self._transport, connection_mode=self.effective_connection_mode,
+            yield_active=self._yield_active, is_mock=self.is_mock,
+            duration_ms=duration_ms, gain=gain, frequency_hz=frequency_hz,
+        )
+
+    def get_audio_trigger_status(self, *, now: float | None = None) -> dict[str, Any]:
+        """Return opt-in Audio-to-Trigger recoil status and guardrail metadata."""
+        return self._audio.get_audio_trigger_status(
+            connection_mode=self.effective_connection_mode, now=now
+        )
+
+    def update_audio_trigger_config(
+        self, patch: dict[str, Any], *, now: float | None = None
+    ) -> dict[str, Any]:
+        """Update opt-in Audio-to-Trigger config; disabling clears AUDIO_TRIGGER immediately."""
+        return self._audio.update_audio_trigger_layer(
+            self._arbiter, patch, connection_mode=self.effective_connection_mode,
+            flush_cb=lambda note: self._flush_output_safe(now=now, note=note), now=now,
+        )
+
+    def evaluate_audio_trigger_sample(
+        self, rms: float, peak: float, *, now: float | None = None
+    ) -> dict[str, Any]:
+        """Evaluate an audio RMS/peak sample into the AUDIO_TRIGGER layer with TTL auto-release."""
+        return self._audio.evaluate_audio_trigger_layer(
+            self._arbiter, rms, peak, connection_mode=self.effective_connection_mode,
+            yield_active=self._yield_active,
+            flush_cb=lambda note: self._flush_output_safe(now=now, note=note), now=now,
+        )
 
     def start_recording(self, name: str = "trigger_session") -> dict[str, Any]:
         self._recorder.start(name)
@@ -762,37 +734,26 @@ class DualSenseWorkbenchEngine:
 
     def get_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
         """Produce a complete immutable JSON-serializable state snapshot."""
-        resolved = self._arbiter.resolve(now=now)
-        cache = self._snapshot_cache
-        return {
-            "timestamp": round(time.time(), 3),
-            "device": cache.serialize_device(self._transport.device_info),
-            "connected": self._transport.is_connected,
-            "is_mock": self.is_mock,
-            "input": input_state_to_dict(self._latest_input),
-            "arbitration": arbitration_to_dict(
-                resolved,
-                auto_profile_enabled=self._auto_profile_enabled,
-                foreground_exe=self._foreground_exe,
-                active_game=self._active_game,
-                connection_mode=self.effective_connection_mode,
-                yield_active=self._yield_active,
-                yield_reason=self._yield_reason,
-                force_override_native=self._force_override_native,
-                direct_hid_yield_games=self._direct_hid_yield_games,
-            ),
-            "output": cache.serialize_output(
-                resolved.command, tx_count=self._tx_count, last_raw_tx=self._last_raw_tx
-            ),
-            "audio": {
-                "loopback": dict(self._loopback_dict),
-                "haptics_config": dict(self._haptics_cfg_dict),
-                "vcm_rms": list(self._last_haptic_vcm_rms),
-                "last_bt_tlv_0x12_hex": self._last_bt_haptics_hex,
-                "live_haptics": cache.serialize_live_haptics(self._live_haptics.get_status()),
-                "mic_dsp_config": dict(self._mic_cfg_dict),
-                "mic_telemetry": mic_telemetry_to_dict(self._last_mic_telemetry),
-            },
-            "telemetry": self._telemetry.get_status(),
-            "recorder": recorder_to_dict(self._recorder),
+        mode = self.effective_connection_mode
+        arb_meta = {
+            "auto_profile_enabled": self._auto_profile_enabled,
+            "foreground_exe": self._foreground_exe,
+            "active_game": self._active_game,
+            "connection_mode": mode,
+            "yield_active": self._yield_active,
+            "yield_reason": self._yield_reason,
+            "force_override_native": self._force_override_native,
+            "direct_hid_yield_games": self._direct_hid_yield_games,
         }
+        return build_engine_snapshot(
+            timestamp=round(time.time(), 3), cache=self._snapshot_cache,
+            device_info=self._transport.device_info, connected=self._transport.is_connected,
+            is_mock=self.is_mock, latest_input=self._latest_input,
+            resolved=self._arbiter.resolve(now=now), arbitration_meta=arb_meta,
+            tx_count=self._tx_count, last_raw_tx=self._last_raw_tx,
+            audio_snapshot=self._audio.serialize_audio_snapshot(
+                self._snapshot_cache, self._live_haptics.get_status()
+            ),
+            audio_trigger=self._audio.get_audio_trigger_snapshot(connection_mode=mode, now=now),
+            telemetry=self._telemetry.get_status(), recorder=self._recorder,
+        )

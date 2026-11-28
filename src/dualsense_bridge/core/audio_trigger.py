@@ -1,0 +1,322 @@
+"""Opt-in experimental Audio-to-Trigger (A2T) transient recoil engine (Layer 3)."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from dualsense_bridge.protocol.reports import OutputCommand
+from dualsense_bridge.protocol.triggers import TriggerEffect
+
+AudioTriggerTarget = Literal["r2", "l2", "both"]
+AudioTriggerStyle = Literal["recoil_kick", "vibration_burst", "heavy_wall"]
+
+VALID_AUDIO_TRIGGER_TARGETS: frozenset[str] = frozenset({"r2", "l2", "both"})
+VALID_AUDIO_TRIGGER_STYLES: frozenset[str] = frozenset(
+    {"recoil_kick", "vibration_burst", "heavy_wall"}
+)
+AUDIO_TRIGGER_BADGES: tuple[str, ...] = (
+    "opt_in_experimental",
+    "official_opcodes_only",
+    "bt_rate_guarded",
+)
+
+_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "target",
+        "effect_style",
+        "threshold",
+        "transient_delta",
+        "strength",
+        "cooldown_ms",
+        "pulse_ms",
+        "bt_max_hz",
+    }
+)
+_EMA_ALPHA: float = 0.12
+_USB_MAX_HZ: float = 30.0
+_RATE_WINDOW_S: float = 1.0
+_TIME_EPSILON_S: float = 1e-9
+_NOTES_TEXT: str = (
+    "Opt-in experimental Audio-to-Trigger recoil using official trigger opcodes only "
+    "(0x21/0x25/0x26) with adaptive EMA floor suppression and transport Hz rate guard."
+)
+
+
+def _require_bool(name: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _require_int_in_range(name: str, value: object, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int (not {type(value).__name__})")
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be in [{low}, {high}], got {value}")
+    return value
+
+
+def _require_float_in_range(name: str, value: object, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric (not {type(value).__name__})")
+    val = float(value)
+    if not math.isfinite(val) or not low <= val <= high:
+        raise ValueError(f"{name} must be finite in [{low}, {high}], got {value!r}")
+    return val
+
+
+@dataclass(frozen=True, slots=True)
+class AudioTriggerConfig:
+    """Validated immutable configuration for opt-in Audio-to-Trigger recoil synthesis."""
+
+    enabled: bool = False
+    target: AudioTriggerTarget = "r2"
+    effect_style: AudioTriggerStyle = "recoil_kick"
+    threshold: float = 0.35
+    transient_delta: float = 0.12
+    strength: int = 6
+    cooldown_ms: int = 160
+    pulse_ms: int = 220
+    bt_max_hz: float = 10.0
+
+    def __post_init__(self) -> None:
+        _require_bool("enabled", self.enabled)
+        if not isinstance(self.target, str) or self.target not in VALID_AUDIO_TRIGGER_TARGETS:
+            raise ValueError(f"target must be one of {sorted(VALID_AUDIO_TRIGGER_TARGETS)}")
+        if (
+            not isinstance(self.effect_style, str)
+            or self.effect_style not in VALID_AUDIO_TRIGGER_STYLES
+        ):
+            raise ValueError(f"effect_style must be one of {sorted(VALID_AUDIO_TRIGGER_STYLES)}")
+        object.__setattr__(
+            self, "threshold", _require_float_in_range("threshold", self.threshold, 0.05, 0.95)
+        )
+        object.__setattr__(
+            self,
+            "transient_delta",
+            _require_float_in_range("transient_delta", self.transient_delta, 0.0, 0.8),
+        )
+        _require_int_in_range("strength", self.strength, 1, 8)
+        _require_int_in_range("cooldown_ms", self.cooldown_ms, 50, 2000)
+        _require_int_in_range("pulse_ms", self.pulse_ms, 60, 1000)
+        object.__setattr__(
+            self, "bt_max_hz", _require_float_in_range("bt_max_hz", self.bt_max_hz, 1.0, 10.0)
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {
+            "enabled": self.enabled,
+            "target": self.target,
+            "effect_style": self.effect_style,
+            "threshold": self.threshold,
+            "transient_delta": self.transient_delta,
+            "strength": self.strength,
+            "cooldown_ms": self.cooldown_ms,
+            "pulse_ms": self.pulse_ms,
+            "bt_max_hz": self.bt_max_hz,
+        }
+
+    def with_patch(self, patch: Mapping[str, Any]) -> AudioTriggerConfig:
+        """Return a validated copy updated with patch keys (strictly rejects unknown keys)."""
+        if not isinstance(patch, Mapping):
+            raise ValueError("patch must be a mapping")
+        unknown = sorted(str(k) for k in patch if not isinstance(k, str) or k not in _CONFIG_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown audio_trigger config field(s): {', '.join(unknown)}")
+        merged = self.to_dict()
+        merged.update(patch)
+        return AudioTriggerConfig(**merged)
+
+
+def _sanitize_audio_level(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric (not {type(value).__name__})")
+    val = float(value)
+    if not math.isfinite(val):
+        return 0.0
+    return 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else val)
+
+
+def _resolve_timestamp(now: float | None) -> float:
+    if now is None:
+        return time.monotonic()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise ValueError(f"now must be numeric or None, got {type(now).__name__}")
+    ts = float(now)
+    if not math.isfinite(ts):
+        raise ValueError(f"now must be finite, got {now!r}")
+    return ts
+
+
+def _build_official_trigger_command(cfg: AudioTriggerConfig) -> OutputCommand:
+    if cfg.effect_style == "recoil_kick":
+        effect = TriggerEffect(mode="weapon", position=2, end_position=6, strength=cfg.strength)
+    elif cfg.effect_style == "vibration_burst":
+        effect = TriggerEffect(
+            mode="vibration", position=2, strength=cfg.strength, frequency=32
+        )
+    else:
+        effect = TriggerEffect(mode="feedback", position=3, strength=cfg.strength)
+    effect.encode(allow_unofficial=False)
+    return OutputCommand(
+        left_trigger=effect if cfg.target in ("l2", "both") else None,
+        right_trigger=effect if cfg.target in ("r2", "both") else None,
+        allow_unofficial_triggers=False,
+    )
+
+
+def _transport_max_hz(cfg: AudioTriggerConfig, connection_mode: str) -> float:
+    if connection_mode == "bluetooth":
+        return cfg.bt_max_hz
+    return _USB_MAX_HZ
+
+
+class AudioToTriggerEngine:
+    """Thread-safe transient audio detector driving official-opcode adaptive trigger pulses."""
+
+    def __init__(self, config: AudioTriggerConfig | None = None) -> None:
+        self._lock = threading.Lock()
+        self._config = config or AudioTriggerConfig()
+        self._ema_floor: float = 0.0
+        self._last_rms: float = 0.0
+        self._last_peak: float = 0.0
+        self._last_pulse_ts: float | None = None
+        self._active_until: float = 0.0
+        self._pulse_count: int = 0
+        self._rate_limited_count: int = 0
+        self._pulse_timestamps: deque[float] = deque()
+
+    @property
+    def config(self) -> AudioTriggerConfig:
+        with self._lock:
+            return self._config
+
+    def reset(self) -> None:
+        """Reset noise floor, pulse history, and rate-limiter counters."""
+        with self._lock:
+            self._ema_floor = 0.0
+            self._last_rms = 0.0
+            self._last_peak = 0.0
+            self._last_pulse_ts = None
+            self._active_until = 0.0
+            self._pulse_count = 0
+            self._rate_limited_count = 0
+            self._pulse_timestamps.clear()
+
+    def _prune_window_locked(self, ts: float, pulse_s: float) -> None:
+        if self._last_pulse_ts is not None and ts < self._last_pulse_ts:
+            self._last_pulse_ts = None
+            if self._active_until > ts + pulse_s:
+                self._active_until = 0.0
+        while self._pulse_timestamps and (
+            self._pulse_timestamps[0] > ts
+            or (ts - self._pulse_timestamps[0]) >= _RATE_WINDOW_S - _TIME_EPSILON_S
+        ):
+            self._pulse_timestamps.popleft()
+        while self._pulse_timestamps and self._pulse_timestamps[-1] > ts:
+            self._pulse_timestamps.pop()
+
+    def _status_locked(self, *, connection_mode: str, ts: float) -> dict[str, Any]:
+        cfg = self._config
+        not_before_pulse = self._last_pulse_ts is None or ts >= self._last_pulse_ts
+        active = bool(cfg.enabled and self._active_until > ts and not_before_pulse)
+        return {
+            "config": cfg.to_dict(),
+            "active": active,
+            "active_until": self._active_until if active else 0.0,
+            "pulse_count": self._pulse_count,
+            "last_peak": round(self._last_peak, 4),
+            "last_rms": round(self._last_rms, 4),
+            "ema_floor": round(self._ema_floor, 4),
+            "rate_limited_count": self._rate_limited_count,
+            "max_hz": _transport_max_hz(cfg, connection_mode),
+            "badges": list(AUDIO_TRIGGER_BADGES),
+            "notes": _NOTES_TEXT,
+        }
+
+    def get_status(
+        self, *, connection_mode: str = "mock", now: float | None = None
+    ) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of Audio-to-Trigger state and guardrails."""
+        ts = _resolve_timestamp(now)
+        with self._lock:
+            return self._status_locked(connection_mode=connection_mode, ts=ts)
+
+    def update_config(
+        self,
+        patch: Mapping[str, Any],
+        *,
+        connection_mode: str = "mock",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Apply a validated partial config update and return updated status."""
+        ts = _resolve_timestamp(now)
+        with self._lock:
+            new_cfg = self._config.with_patch(patch)
+            self._config = new_cfg
+            if not new_cfg.enabled:
+                self._active_until = 0.0
+            return self._status_locked(connection_mode=connection_mode, ts=ts)
+
+    def _check_fire_allowed_locked(
+        self, cfg: AudioTriggerConfig, connection_mode: str, ts: float
+    ) -> bool:
+        cooldown_s = cfg.cooldown_ms / 1000.0
+        if (
+            self._last_pulse_ts is not None
+            and (ts - self._last_pulse_ts) < cooldown_s - _TIME_EPSILON_S
+        ):
+            return False
+        max_hz = _transport_max_hz(cfg, connection_mode)
+        min_interval_s = 1.0 / max_hz
+        max_in_window = max(1, math.floor(max_hz + _TIME_EPSILON_S))
+        interval_blocked = (
+            self._last_pulse_ts is not None
+            and (ts - self._last_pulse_ts) < min_interval_s - _TIME_EPSILON_S
+        )
+        if interval_blocked or len(self._pulse_timestamps) >= max_in_window:
+            self._rate_limited_count += 1
+            return False
+        return True
+
+    def evaluate_sample(
+        self,
+        rms: float,
+        peak: float,
+        *,
+        connection_mode: str = "mock",
+        now: float | None = None,
+    ) -> tuple[OutputCommand | None, float, dict[str, Any]]:
+        """Evaluate an audio RMS/peak sample; return (OutputCommand | None, ttl_s, status)."""
+        clean_rms = _sanitize_audio_level("rms", rms)
+        clean_peak = _sanitize_audio_level("peak", peak)
+        ts = _resolve_timestamp(now)
+        with self._lock:
+            cfg = self._config
+            ema_before = self._ema_floor
+            self._last_rms = clean_rms
+            self._last_peak = clean_peak
+            self._ema_floor = (1.0 - _EMA_ALPHA) * ema_before + _EMA_ALPHA * clean_peak
+            pulse_s = cfg.pulse_ms / 1000.0
+            self._prune_window_locked(ts, pulse_s)
+            is_transient = (
+                cfg.enabled
+                and clean_peak >= cfg.threshold
+                and (clean_peak - ema_before) >= cfg.transient_delta - _TIME_EPSILON_S
+            )
+            if not is_transient or not self._check_fire_allowed_locked(cfg, connection_mode, ts):
+                return None, 0.0, self._status_locked(connection_mode=connection_mode, ts=ts)
+            cmd = _build_official_trigger_command(cfg)
+            self._last_pulse_ts = ts
+            self._active_until = ts + pulse_s
+            self._pulse_timestamps.append(ts)
+            self._pulse_count += 1
+            return cmd, pulse_s, self._status_locked(connection_mode=connection_mode, ts=ts)
