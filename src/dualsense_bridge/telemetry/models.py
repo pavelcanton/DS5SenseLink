@@ -4,23 +4,55 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
 
 TelemetrySource = Literal["forza", "f1", "ac_acc", "ac_evo", "beamng", "codemasters", "scs"]
+VALID_TELEMETRY_SOURCES: frozenset[str] = frozenset(
+    {"forza", "f1", "ac_acc", "ac_evo", "beamng", "codemasters", "scs"}
+)
+
+_FRAME_FLOAT_DEFAULTS: tuple[tuple[str, float], ...] = (
+    ("speed_kmh", 0.0),
+    ("rpm", 0.0),
+    ("max_rpm", 8000.0),
+    ("throttle", 0.0),
+    ("brake", 0.0),
+    ("brake_pressure", 0.0),
+    ("wheel_slip_front", 0.0),
+    ("wheel_slip_rear", 0.0),
+    ("kerb_vibration", 0.0),
+    ("abs_vibration", 0.0),
+    ("impact_g", 0.0),
+)
 
 
-def finite_float(value: float, default: float = 0.0) -> float:
-    """Sanitize NaN/Inf telemetry floats into safe finite values."""
-    return float(value) if math.isfinite(value) else default
+def _coerce_finite(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return 0.0 if f == 0.0 else f
 
 
-def clamp_unit(value: float) -> float:
-    """Clamp a finite float into [0.0, 1.0]."""
+def finite_float(value: Any, default: Any = 0.0) -> float:
+    """Sanitize NaN/Inf/-0.0/bool/overflow telemetry values into safe finite floats."""
+    safe_default = _coerce_finite(default)
+    fallback = safe_default if safe_default is not None else 0.0
+    clean = _coerce_finite(value)
+    return clean if clean is not None else fallback
+
+
+def clamp_unit(value: Any) -> float:
+    """Clamp a finite float into [0.0, 1.0] with -0.0 normalized to +0.0."""
     val = finite_float(value, 0.0)
-    return 0.0 if val < 0.0 else (1.0 if val > 1.0 else val)
+    return 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else val)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +79,10 @@ class TelemetryFrame:
     impact_g: float = 0.0
     format_tag: str = ""
 
+    def __post_init__(self) -> None:
+        for field_name, default in _FRAME_FLOAT_DEFAULTS:
+            object.__setattr__(self, field_name, finite_float(getattr(self, field_name), default))
+
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
@@ -54,11 +90,10 @@ class TelemetryFrame:
 def _compute_rpm_lightbar(frame: TelemetryFrame) -> tuple[int, int, int]:
     if frame.handbrake:
         return (56, 189, 248)  # Cyan handbrake indicator
-    rpm_ratio = (
-        clamp_unit(frame.rpm / frame.max_rpm)
-        if math.isfinite(frame.max_rpm) and frame.max_rpm > 100.0
-        else clamp_unit(frame.rpm / 8000.0)
-    )
+    rpm = finite_float(frame.rpm, 0.0)
+    max_rpm = finite_float(frame.max_rpm, 8000.0)
+    denom = max_rpm if max_rpm > 100.0 else 8000.0
+    rpm_ratio = clamp_unit(rpm / denom)
     if frame.shift_light or rpm_ratio >= 0.88:
         return (239, 68, 68)  # Red shift zone
     if rpm_ratio >= 0.70:
@@ -100,7 +135,8 @@ def _build_throttle_trigger(frame: TelemetryFrame) -> TriggerEffect:
         freq = max(25, min(60, round(28 + kerb * 28)))
         return TriggerEffect(mode="vibration", position=1, strength=strength, frequency=freq)
 
-    speed_weight = max(1, min(4, round(1 + clamp_unit(frame.speed_kmh / 260.0) * 3)))
+    speed_kmh = finite_float(frame.speed_kmh, 0.0)
+    speed_weight = max(1, min(4, round(1 + clamp_unit(speed_kmh / 260.0) * 3)))
     return TriggerEffect(mode="feedback", position=1, strength=speed_weight)
 
 
@@ -117,7 +153,7 @@ def map_telemetry_to_output(frame: TelemetryFrame) -> OutputCommand:
             lightbar_rgb=(0, 112, 243),
         )
 
-    impact = clamp_unit(frame.impact_g / 4.0)
+    impact = clamp_unit(finite_float(frame.impact_g, 0.0) / 4.0)
     kerb = clamp_unit(frame.kerb_vibration)
     slip_r = clamp_unit(frame.wheel_slip_rear)
     motor_l = max(0, min(255, round(max(impact, kerb * 0.7) * 200)))
@@ -127,7 +163,7 @@ def map_telemetry_to_output(frame: TelemetryFrame) -> OutputCommand:
         right_trigger=_build_throttle_trigger(frame),
         motor_left=motor_l,
         motor_right=motor_r,
-        enable_rumble=motor_l > 0 or motor_r > 0,
+        enable_rumble=True,
         preserve_audio_haptics=True,
         lightbar_rgb=_compute_rpm_lightbar(frame),
     )

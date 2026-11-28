@@ -25,21 +25,30 @@ F1_MAX_PACKET_FORMAT = 2030
 F1_PACKET_CAR_TELEMETRY = 6
 F1_PACKET_CAR_STATUS = 7
 F1_PACKET_MOTION_EX = 13
+F1_CAR_COUNT_LEGACY = 22
+F1_CAR_COUNT_2026 = 24
 F1_CAR_STRIDE_LEGACY = 60
 F1_CAR_STRIDE_2026 = 59
 F1_CAR_STATUS_STRIDE = 55
 F1_DEFAULT_MAX_RPM = 13_500.0
+F1_MAX_PACKET_LEN = 2048
+F1_MOTION_EX_MIN_LEN = F1_HEADER_LEN + 96
+F1_MOTION_EX_MAX_LEN = 512
+F1_OOO_JITTER_WINDOW = 60
+F1_SLIP_STALE_FRAME_GAP = 5
 
 AC_PHYSICS_MIN_LEN = 256
 AC_PHYSICS_FULL_LEN = 800
 
 BEAMNG_OUTGAUGE_MIN_LEN = 92
+BEAMNG_OUTGAUGE_VALID_LENGTHS = frozenset({92, 96})
 BEAMNG_LIGHT_SHIFT = 0x0001
 BEAMNG_LIGHT_HANDBRAKE = 0x0004
 BEAMNG_LIGHT_TC = 0x0010
 BEAMNG_LIGHT_ABS = 0x0400
 
 CODEMASTERS_UDP_MIN_LEN = 264
+CODEMASTERS_UDP_MAX_LEN = 1024
 
 SCS_SHM_MIN_LEN = 1640
 SCS_SHM_READ_LEN = 2000
@@ -72,32 +81,38 @@ def parse_forza_packet(data: bytes) -> TelemetryFrame | None:
         FORZA_FH456_LEN: "forza_fh456_324",
         FORZA_FM2023_LEN: "forza_fm2023_331",
     }[pkt_len]
-    if struct.unpack_from("<i", data, 0)[0] == 0:
+    if struct.unpack_from("<i", data, 0)[0] <= 0:
         return TelemetryFrame(source="forza", is_race_on=False, format_tag=fmt_tag)
 
     max_rpm, _idle_rpm, cur_rpm = struct.unpack_from("<3f", data, 8)
     ax, ay, az = struct.unpack_from("<3f", data, 20)
     slip_fl, slip_fr, slip_rl, slip_rr = struct.unpack_from("<4f", data, 84)
+    sr_fl, sr_fr, sr_rl, sr_rr = struct.unpack_from("<4f", data, 148)
     comb_fl, comb_fr, comb_rl, comb_rr = struct.unpack_from("<4f", data, 180)
     speed_kmh, throttle, brake, handbrake, gear = _decode_forza_dash(data, pkt_len)
 
+    rpm = max(0.0, finite_float(cur_rpm))
+    safe_max_rpm = max(1000.0, finite_float(max_rpm, 8000.0))
     slip_f = clamp_unit(max(_avg_abs_pair(slip_fl, slip_fr), _avg_abs_pair(comb_fl, comb_fr)))
     slip_r = clamp_unit(max(_avg_abs_pair(slip_rl, slip_rr), _avg_abs_pair(comb_rl, comb_rr)))
+    kerb_vib = clamp_unit(max(_avg_abs_pair(sr_fl, sr_fr), _avg_abs_pair(sr_rl, sr_rr)))
     impact_g = math.hypot(finite_float(ax), finite_float(ay), finite_float(az)) / 9.81
     return TelemetryFrame(
         source="forza",
         is_race_on=True,
         speed_kmh=round(speed_kmh, 1),
-        rpm=max(0.0, finite_float(cur_rpm)),
-        max_rpm=max(1000.0, finite_float(max_rpm, 8000.0)),
+        rpm=rpm,
+        max_rpm=safe_max_rpm,
         gear=gear,
         throttle=clamp_unit(throttle),
         brake=clamp_unit(brake),
         abs_active=brake > 0.35 and slip_f > 0.72,
         tc_active=throttle > 0.35 and slip_r > 0.72,
         handbrake=handbrake,
+        shift_light=(rpm / safe_max_rpm) >= 0.88,
         wheel_slip_front=slip_f,
         wheel_slip_rear=slip_r,
+        kerb_vibration=kerb_vib,
         impact_g=round(finite_float(impact_g), 2),
         format_tag=fmt_tag,
     )
@@ -141,20 +156,55 @@ class F1TelemetryAssembler:
 
     def __init__(self) -> None:
         self._session_uid: int | None = None
-        self._last_frame_id: int = -1
+        self._last_frame_id: int = 0
         self._slip_front: float = 0.0
         self._slip_rear: float = 0.0
+        self._slip_frame_id: int | None = None
         self._max_rpm: float = F1_DEFAULT_MAX_RPM
+        self._network_paused: bool = False
         self._last_frame: TelemetryFrame | None = None
 
-    def _sync_session(self, hdr: F1PacketHeader) -> None:
-        if self._session_uid != hdr.session_uid or hdr.frame_identifier < self._last_frame_id:
+    def reset(self) -> None:
+        """Clear all session, slip, pause, max_rpm, and cached frame state."""
+        self._session_uid = None
+        self._last_frame_id = 0
+        self._reset_volatile_state(reset_max_rpm=True)
+
+    def _reset_volatile_state(self, *, reset_max_rpm: bool) -> None:
+        self._slip_front = 0.0
+        self._slip_rear = 0.0
+        self._slip_frame_id = None
+        self._network_paused = False
+        self._last_frame = None
+        if reset_max_rpm:
+            self._max_rpm = F1_DEFAULT_MAX_RPM
+
+    def _sync_session(self, hdr: F1PacketHeader) -> bool:
+        if self._session_uid is None or self._session_uid != hdr.session_uid:
+            self._reset_volatile_state(reset_max_rpm=True)
             self._session_uid = hdr.session_uid
+            self._last_frame_id = hdr.frame_identifier
+            return True
+        delta = (hdr.frame_identifier - self._last_frame_id) & 0xFFFFFFFF
+        if delta == 0:
+            return True
+        if delta < 0x80000000:
+            self._last_frame_id = hdr.frame_identifier
+            return True
+        back = 0x100000000 - delta
+        if back <= F1_OOO_JITTER_WINDOW:
+            return False
+        self._reset_volatile_state(reset_max_rpm=hdr.session_uid == 0)
+        self._last_frame_id = hdr.frame_identifier
+        return True
+
+    def _expire_stale_slip(self, frame_id: int) -> None:
+        if self._slip_frame_id is None:
+            return
+        if ((frame_id - self._slip_frame_id) & 0xFFFFFFFF) > F1_SLIP_STALE_FRAME_GAP:
             self._slip_front = 0.0
             self._slip_rear = 0.0
-            self._max_rpm = F1_DEFAULT_MAX_RPM
-            self._last_frame = None
-        self._last_frame_id = hdr.frame_identifier
+            self._slip_frame_id = None
 
     def ingest(self, data: bytes) -> TelemetryFrame | None:
         """Process an F1 UDP datagram (Packet 6 CarTelemetry, 7 CarStatus, or 13 MotionEx)."""
@@ -170,28 +220,44 @@ class F1TelemetryAssembler:
         return None
 
     def _ingest_car_status(self, data: bytes, hdr: F1PacketHeader) -> TelemetryFrame | None:
-        offset = F1_HEADER_LEN + hdr.player_car_index * F1_CAR_STATUS_STRIDE
-        if len(data) < offset + F1_CAR_STATUS_STRIDE:
+        car_count = F1_CAR_COUNT_2026 if hdr.packet_format >= 2026 else F1_CAR_COUNT_LEGACY
+        min_len = F1_HEADER_LEN + car_count * F1_CAR_STATUS_STRIDE
+        if not (min_len <= len(data) <= F1_MAX_PACKET_LEN):
             return None
-        self._sync_session(hdr)
+        if not self._sync_session(hdr):
+            return None
+        offset = F1_HEADER_LEN + hdr.player_car_index * F1_CAR_STATUS_STRIDE
         max_rpm = float(struct.unpack_from("<H", data, offset + 17)[0])
         if max_rpm > 100.0:
             self._max_rpm = max_rpm
+        paused = data[offset + 54] != 0
+        self._network_paused = paused
+        if paused:
+            self._last_frame = None
+            return TelemetryFrame(
+                source="f1",
+                is_race_on=False,
+                max_rpm=self._max_rpm,
+                format_tag=f"f1_{hdr.packet_format}_status",
+            )
         return None
 
     def _ingest_motion_ex(self, data: bytes, hdr: F1PacketHeader) -> TelemetryFrame | None:
         # Packet 13 MotionEx: wheelSlipRatio[4] at header+64 (93), wheelSlipAngle[4] at +80 (109)
-        if len(data) < F1_HEADER_LEN + 96:
+        if not (F1_MOTION_EX_MIN_LEN <= len(data) <= F1_MOTION_EX_MAX_LEN):
             return None
-        self._sync_session(hdr)
+        if not self._sync_session(hdr):
+            return None
         sr_rl, sr_rr, sr_fl, sr_fr = struct.unpack_from("<4f", data, F1_HEADER_LEN + 64)
         sa_rl, sa_rr, sa_fl, sa_fr = struct.unpack_from("<4f", data, F1_HEADER_LEN + 80)
         self._slip_rear = clamp_unit(max(_avg_abs_pair(sr_rl, sr_rr), _avg_abs_pair(sa_rl, sa_rr)))
         self._slip_front = clamp_unit(max(_avg_abs_pair(sr_fl, sr_fr), _avg_abs_pair(sa_fl, sa_fr)))
-        if self._last_frame is None:
+        self._slip_frame_id = hdr.frame_identifier
+        if self._network_paused or self._last_frame is None:
             return None
         self._last_frame = replace(
             self._last_frame,
+            max_rpm=self._max_rpm,
             wheel_slip_front=self._slip_front,
             wheel_slip_rear=self._slip_rear,
             abs_active=self._last_frame.brake > 0.3 and self._slip_front > 0.6,
@@ -200,11 +266,22 @@ class F1TelemetryAssembler:
         return self._last_frame
 
     def _ingest_car_telemetry(self, data: bytes, hdr: F1PacketHeader) -> TelemetryFrame | None:
-        stride = F1_CAR_STRIDE_2026 if hdr.packet_format >= 2026 else F1_CAR_STRIDE_LEGACY
-        offset = F1_HEADER_LEN + hdr.player_car_index * stride
-        if len(data) < offset + stride:
+        is_2026 = hdr.packet_format >= 2026
+        stride = F1_CAR_STRIDE_2026 if is_2026 else F1_CAR_STRIDE_LEGACY
+        car_count = F1_CAR_COUNT_2026 if is_2026 else F1_CAR_COUNT_LEGACY
+        min_len = F1_HEADER_LEN + car_count * stride + 3
+        if not (min_len <= len(data) <= F1_MAX_PACKET_LEN):
             return None
-        self._sync_session(hdr)
+        if not self._sync_session(hdr):
+            return None
+        self._expire_stale_slip(hdr.frame_identifier)
+        fmt_tag = f"f1_{hdr.packet_format}_stride{stride}"
+        if self._network_paused:
+            self._last_frame = None
+            return TelemetryFrame(
+                source="f1", is_race_on=False, max_rpm=self._max_rpm, format_tag=fmt_tag
+            )
+        offset = F1_HEADER_LEN + hdr.player_car_index * stride
         speed = float(struct.unpack_from("<H", data, offset)[0])
         throttle, _steer, brake = struct.unpack_from("<3f", data, offset + 2)
         gear = int(struct.unpack_from("<b", data, offset + 15)[0])
@@ -228,7 +305,7 @@ class F1TelemetryAssembler:
             shift_light=rev_pct >= 88,
             wheel_slip_front=self._slip_front,
             wheel_slip_rear=self._slip_rear,
-            format_tag=f"f1_{hdr.packet_format}_stride{stride}",
+            format_tag=fmt_tag,
         )
         self._last_frame = frame
         return frame
@@ -236,15 +313,26 @@ class F1TelemetryAssembler:
 
 def _parse_ac_extended_fields(
     data: bytes, slip_f: float, slip_r: float, brake: float
-) -> tuple[float, float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, float, float, bool, bool]:
+    max_rpm = 8500.0
     brake_pressure = clamp_unit(brake)
     kerb_vib = 0.0
     abs_vib = 0.0
     impact_g = 0.0
+    tc_in_action = False
+    abs_in_action = False
+    if len(data) >= 592:
+        raw_max = int(struct.unpack_from("<i", data, 588)[0])
+        if raw_max > 100:
+            max_rpm = float(raw_max)
     if len(data) >= 656:
         sr_fl, sr_fr, sr_rl, sr_rr = struct.unpack_from("<4f", data, 640)
         slip_f = max(slip_f, clamp_unit(_avg_abs_pair(sr_fl, sr_fr)))
         slip_r = max(slip_r, clamp_unit(_avg_abs_pair(sr_rl, sr_rr)))
+    if len(data) >= 680:
+        tc_act, abs_act = struct.unpack_from("<2i", data, 672)
+        tc_in_action = int(tc_act) > 0
+        abs_in_action = int(abs_act) > 0
     if len(data) >= 732:
         bp = struct.unpack_from("<4f", data, 716)
         brake_pressure = clamp_unit(max(finite_float(x) for x in bp))
@@ -254,7 +342,17 @@ def _parse_ac_extended_fields(
         )
         slip_r = max(slip_r, slip_vib)
         impact_g = g_vib * 3.0
-    return slip_f, slip_r, brake_pressure, kerb_vib, abs_vib, impact_g
+    return (
+        max_rpm,
+        slip_f,
+        slip_r,
+        brake_pressure,
+        kerb_vib,
+        abs_vib,
+        impact_g,
+        tc_in_action,
+        abs_in_action,
+    )
 
 
 def parse_ac_physics(
@@ -271,24 +369,27 @@ def parse_ac_physics(
     tc_val = finite_float(struct.unpack_from("<f", data, 204)[0])
     abs_val = finite_float(struct.unpack_from("<f", data, 252)[0])
 
-    slip_f, slip_r, brake_pressure, kerb_vib, abs_vib, impact_g = _parse_ac_extended_fields(
+    ext = _parse_ac_extended_fields(
         data,
         clamp_unit(_avg_abs_pair(ws_fl, ws_fr)),
         clamp_unit(_avg_abs_pair(ws_rl, ws_rr)),
         brake,
     )
+    max_rpm, slip_f, slip_r, brake_pressure, kerb_vib, abs_vib, impact_g, tc_act, abs_act = ext
+    rpm = float(max(0, rpms))
     return TelemetryFrame(
         source=source,
         is_race_on=pkt_id > 0,
         speed_kmh=round(max(0.0, speed_kmh), 1),
-        rpm=float(max(0, rpms)),
-        max_rpm=8500.0,
+        rpm=rpm,
+        max_rpm=max_rpm,
         gear=int(gear_raw) - 1,  # AC gear: 0=R, 1=N, 2=1st -> -1, 0, 1
         throttle=clamp_unit(gas),
         brake=clamp_unit(brake),
         brake_pressure=brake_pressure,
-        abs_active=abs_val > 0.0 or abs_vib > 0.1,
-        tc_active=tc_val > 0.0,
+        abs_active=abs_val > 0.0 or abs_vib > 0.1 or abs_act,
+        tc_active=tc_val > 0.0 or tc_act,
+        shift_light=(rpm / max_rpm) >= 0.88,
         wheel_slip_front=slip_f,
         wheel_slip_rear=slip_r,
         kerb_vibration=kerb_vib,
@@ -304,8 +405,8 @@ def parse_ac_evo_physics(data: bytes) -> TelemetryFrame | None:
 
 
 def parse_beamng_outgauge(data: bytes) -> TelemetryFrame | None:
-    """Parse BeamNG.drive OutGauge UDP packet (92/96B, show_lights at offset 44)."""
-    if len(data) < BEAMNG_OUTGAUGE_MIN_LEN:
+    """Parse BeamNG.drive OutGauge UDP packet (strictly 92B or 96B, show_lights at offset 44)."""
+    if len(data) not in BEAMNG_OUTGAUGE_VALID_LENGTHS:
         return None
     fields = struct.unpack_from("<I4sH2B7f2I3f16s16s", data, 0)
     gear = int(fields[3]) - 1  # OutGauge: 0=R, 1=N, 2=1st -> -1, 0, 1
@@ -351,8 +452,8 @@ def _compute_wheel_slip(wheel_speed: float, car_speed: float) -> float:
 
 
 def parse_codemasters_udp(data: bytes) -> TelemetryFrame | None:
-    """Parse Codemasters UDP packet (DiRT Rally 2.0 / EA WRC / DiRT 4, >=264B <66f)."""
-    if len(data) < CODEMASTERS_UDP_MIN_LEN:
+    """Parse Codemasters UDP packet (DiRT Rally 2.0 / EA WRC / DiRT 4, 264..1024B <66f)."""
+    if not (CODEMASTERS_UDP_MIN_LEN <= len(data) <= CODEMASTERS_UDP_MAX_LEN):
         return None
     f = struct.unpack_from("<66f", data, 0)
     speed_ms = max(0.0, finite_float(f[7]))

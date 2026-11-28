@@ -905,9 +905,11 @@ class TestCodemastersUdpOracle:
         assert sanitized.impact_g == 0.0
         assert sanitized.kerb_vibration == 0.0
 
-        # Truncated packets <264B -> None
-        for size in (0, 64, 263):
+        # Truncated (<264B) and oversized (>1024B) packets -> None; 1024B upper bound accepted
+        for size in (0, 64, 263, 1025, 1352):
             assert parse_codemasters_udp(bytes(size)) is None
+        at_cap = parse_codemasters_udp(_encode_codemasters_raw(extra_bytes=b"\x00" * (1024 - 264)))
+        assert at_cap is not None and at_cap.format_tag == "codemasters_udp_1024b"
 
 
 class TestScsShmOracle:
@@ -1073,6 +1075,28 @@ class TestScsShmOracle:
 
         for sz in (0, 64, 1639):
             assert parse_scs_telemetry(bytes(sz)) is None
+
+        # Extreme float32 (+/-3.4e38) and -0.0 stay strictly JSON-safe with zero -0.0 leakage
+        for val in (3.4e38, -3.4e38, -0.0):
+            f_ext = parse_scs_telemetry(
+                _encode_scs_raw(
+                    speed_ms=val,
+                    engine_rpm=val,
+                    engine_rpm_max=val,
+                    user_throttle=val,
+                    user_brake=val,
+                    game_throttle=val,
+                    game_brake=val,
+                    accel_xyz=(val, -val, val),
+                )
+            )
+            assert f_ext is not None
+            payload = f_ext.to_dict()
+            json.dumps(payload, allow_nan=False)
+            for v in payload.values():
+                if isinstance(v, float):
+                    assert math.isfinite(v)
+                    assert not (v == 0.0 and math.copysign(1.0, v) < 0.0)
 
 
 # ===========================================================================

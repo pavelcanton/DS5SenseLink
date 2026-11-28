@@ -4,22 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import errno
+import gc
+import json
 import math
 import pathlib
 import random
 import socket
 import struct
 import sys
+import threading
 from typing import Any, Literal
 
 import pytest
 
+import dualsense_bridge.telemetry as telemetry_pkg
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+from dualsense_bridge.core.profiles import merge_output_commands
 from dualsense_bridge.protocol.constants import (
     DANGEROUS_TRIGGER_OPCODES,
     DEPRECATED_TRIGGER_OPCODES,
     TriggerOpcode,
 )
+from dualsense_bridge.protocol.reports import OutputCommand, build_usb_output_report
 from dualsense_bridge.telemetry.models import (
     TelemetryFrame,
     TelemetrySource,
@@ -28,17 +35,22 @@ from dualsense_bridge.telemetry.models import (
     map_telemetry_to_output,
 )
 from dualsense_bridge.telemetry.parsers import (
+    F1PacketHeader,
     F1TelemetryAssembler,
     parse_ac_evo_physics,
     parse_ac_physics,
     parse_beamng_outgauge,
+    parse_codemasters_udp,
     parse_f1_header,
     parse_forza_packet,
+    parse_scs_telemetry,
 )
 from dualsense_bridge.telemetry.receivers import (
+    SCS_SHM_NAME,
     TelemetryManager,
     _get_kernel32_shm,
     _get_winmm_timer,
+    _is_valid_win32_ptr,
     _PersistentWin32ShmView,
     _scoped_winmm_timer_period,
     drain_udp_socket,
@@ -264,6 +276,8 @@ def encode_ac_physics(
     abs_val: float = 0.0,
     current_max_rpm: int = 8500,
     slip_ratio: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
+    tcin_action: int = 0,
+    abs_in_action: int = 0,
     brake_pressure: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
     kerb_vib: float = 0.0,
     slip_vib: float = 0.0,
@@ -283,6 +297,8 @@ def encode_ac_physics(
         struct.pack_into("<i", buf, 588, current_max_rpm)
     if size >= 656:
         struct.pack_into("<4f", buf, 640, *slip_ratio)
+    if size >= 680:
+        struct.pack_into("<2i", buf, 672, tcin_action, abs_in_action)
     if size >= 732:
         struct.pack_into("<4f", buf, 716, *brake_pressure)
     if size >= 800:
@@ -1585,3 +1601,1014 @@ class TestTelemetryReceiverConcurrencyOracle:
 
         frame = asyncio.run(_run())
         assert frame is not None and frame.is_race_on is False
+
+
+# =============================================================================
+# 7. WAVE 2 ADVERSARIAL HARD-ORACLE REGRESSION TESTS (A-1..A-8, B-1..B-14)
+# =============================================================================
+
+
+def _assert_no_neg_zero_or_non_finite_json(frame: TelemetryFrame) -> None:
+    payload = frame.to_dict()
+    json.dumps(payload, allow_nan=False)
+    for key, val in payload.items():
+        if isinstance(val, float):
+            assert math.isfinite(val), f"Non-finite {key}={val!r}"
+            assert not (val == 0.0 and math.copysign(1.0, val) < 0.0), f"-0.0 leaked in {key}"
+
+
+@pytest.mark.unit
+class TestWave2ModelsAndParsersHardOracles:
+    """Hard oracles for A-1..A-8 across models.py and parsers.py."""
+
+    def test_a1_active_zero_rumble_wire_motor_stop_and_arbiter_no_bleed(self) -> None:
+        kerb_cmd = map_telemetry_to_output(
+            TelemetryFrame(source="forza", is_race_on=True, kerb_vibration=0.8)
+        )
+        assert kerb_cmd.enable_rumble is True
+        assert kerb_cmd.motor_left > 0 and kerb_cmd.motor_right > 0
+
+        smooth_cmd = map_telemetry_to_output(
+            TelemetryFrame(
+                source="forza",
+                is_race_on=True,
+                kerb_vibration=0.0,
+                impact_g=0.0,
+                wheel_slip_rear=0.0,
+            )
+        )
+        assert smooth_cmd.enable_rumble is True
+        assert smooth_cmd.preserve_audio_haptics is True
+        assert smooth_cmd.motor_left == 0 and smooth_cmd.motor_right == 0
+
+        usb = build_usb_output_report(smooth_cmd)
+        assert (usb[1] & 0x03) == 0x03  # valid_flag0 explicitly sends motor-stop
+        assert usb[3] == 0 and usb[4] == 0
+        assert (usb[39] & 0x04) == 0x04  # valid_flag2 preserves audio haptics
+
+        base_rumble = OutputCommand(motor_left=150, motor_right=120, enable_rumble=True)
+        merged = merge_output_commands(base_rumble, smooth_cmd)
+        assert merged.motor_left == 0 and merged.motor_right == 0
+        assert merged.enable_rumble is True
+
+    def test_a2_f1_ooo_jitter_uint32_rollover_flashback_and_reset(self) -> None:
+        asm = F1TelemetryAssembler()
+        uid = 0x1111
+        assert asm.ingest(
+            encode_f1_car_status(session_uid=uid, frame_identifier=100, max_rpm=8750)
+        ) is None
+        f101 = asm.ingest(
+            encode_f1_car_telemetry(session_uid=uid, frame_identifier=101, brake=0.8)
+        )
+        assert f101 is not None and f101.max_rpm == 8750.0
+
+        # Delayed OOO jitter (back = 1 and exact boundary back = 60) must be dropped cleanly
+        assert asm.ingest(
+            encode_f1_motion_ex(
+                session_uid=uid,
+                frame_identifier=100,
+                wheel_slip_ratio_rl_rr_fl_fr=(0.0, 0.0, -0.95, -0.95),
+            )
+        ) is None
+        assert asm.ingest(
+            encode_f1_car_status(
+                session_uid=uid, frame_identifier=41, max_rpm=12_000, network_paused=1
+            )
+        ) is None
+        assert asm.ingest(
+            encode_f1_car_telemetry(session_uid=uid, frame_identifier=100, speed_kmh=50)
+        ) is None
+
+        # State survived OOO jitter intact: max_rpm still 8750, no stale slip, not paused
+        f102 = asm.ingest(
+            encode_f1_car_telemetry(session_uid=uid, frame_identifier=102, brake=0.8)
+        )
+        assert f102 is not None
+        assert f102.is_race_on is True
+        assert f102.max_rpm == 8750.0
+        assert f102.wheel_slip_front == 0.0
+
+        # Flashback rewind (back = 62 > 60) resets volatile slip while preserving max_rpm (uid!=0)
+        assert asm.ingest(
+            encode_f1_motion_ex(
+                session_uid=uid,
+                frame_identifier=102,
+                wheel_slip_ratio_rl_rr_fl_fr=(0.9, 0.9, 0.9, 0.9),
+            )
+        ) is not None
+        f_rewind = asm.ingest(
+            encode_f1_car_telemetry(session_uid=uid, frame_identifier=40, brake=0.8)
+        )
+        assert f_rewind is not None
+        assert f_rewind.max_rpm == 8750.0
+        assert f_rewind.wheel_slip_front == 0.0 and f_rewind.wheel_slip_rear == 0.0
+
+        # Offline session_uid == 0 large rewind resets max_rpm back to default 13500
+        asm_off = F1TelemetryAssembler()
+        asm_off.ingest(encode_f1_car_status(session_uid=0, frame_identifier=200, max_rpm=9200))
+        f_off_rew = asm_off.ingest(encode_f1_car_telemetry(session_uid=0, frame_identifier=10))
+        assert f_off_rew is not None and f_off_rew.max_rpm == 13_500.0
+
+        # uint32 wraparound 0xFFFFFFFF -> 0 advances cleanly & drops OOO across wrap
+        asm_wrap = F1TelemetryAssembler()
+        asm_wrap.ingest(
+            encode_f1_car_status(session_uid=0x3333, frame_identifier=0xFFFFFFFF, max_rpm=8750)
+        )
+        f_zero = asm_wrap.ingest(
+            encode_f1_car_telemetry(session_uid=0x3333, frame_identifier=0)
+        )
+        assert f_zero is not None and f_zero.max_rpm == 8750.0
+        f_two = asm_wrap.ingest(
+            encode_f1_car_telemetry(session_uid=0x3333, frame_identifier=2)
+        )
+        assert f_two is not None and f_two.max_rpm == 8750.0
+        assert asm_wrap.ingest(
+            encode_f1_car_telemetry(session_uid=0x3333, frame_identifier=0xFFFFFFFE)
+        ) is None
+
+        # Public reset() clears all assembler state
+        asm_wrap.reset()
+        f_after_reset = asm_wrap.ingest(
+            encode_f1_car_telemetry(session_uid=0x3333, frame_identifier=0xFFFFFFFE)
+        )
+        assert f_after_reset is not None and f_after_reset.max_rpm == 13_500.0
+
+    def test_a3_f1_stale_slip_expiry_network_paused_and_p6_p7_p13_max_rpm(self) -> None:
+        asm = F1TelemetryAssembler()
+        uid = 0x2222
+        # 1. Stale MotionEx slip persists up to gap == 5 and expires at gap > 5
+        asm.ingest(
+            encode_f1_motion_ex(
+                session_uid=uid,
+                frame_identifier=100,
+                wheel_slip_ratio_rl_rr_fl_fr=(0.0, 0.0, -0.95, -0.95),
+            )
+        )
+        f_fresh = asm.ingest(
+            encode_f1_car_telemetry(session_uid=uid, frame_identifier=105, brake=0.8)
+        )
+        assert f_fresh is not None and f_fresh.wheel_slip_front == pytest.approx(0.95, abs=1e-4)
+        assert f_fresh.abs_active is True
+
+        f_stale = asm.ingest(
+            encode_f1_car_telemetry(session_uid=uid, frame_identifier=106, brake=0.8)
+        )
+        assert f_stale is not None and f_stale.wheel_slip_front == 0.0
+        assert f_stale.abs_active is False
+
+        # 2. P6 -> P7 -> P13 ordering updates max_rpm on replace() instead of retaining 13500
+        asm_ord = F1TelemetryAssembler()
+        f_p6 = asm_ord.ingest(encode_f1_car_telemetry(session_uid=0x4444, frame_identifier=10))
+        assert f_p6 is not None and f_p6.max_rpm == 13_500.0
+        assert asm_ord.ingest(
+            encode_f1_car_status(session_uid=0x4444, frame_identifier=10, max_rpm=8750)
+        ) is None
+        f_p13 = asm_ord.ingest(
+            encode_f1_motion_ex(
+                session_uid=0x4444,
+                frame_identifier=10,
+                wheel_slip_ratio_rl_rr_fl_fr=(0.1, 0.1, 0.2, 0.2),
+            )
+        )
+        assert f_p13 is not None and f_p13.max_rpm == 8750.0
+
+        # 3. Packet 7 network_paused=1 emits pause, blocks P13 resurrection, forces P6 pause
+        f_paused = asm_ord.ingest(
+            encode_f1_car_status(
+                session_uid=0x4444, frame_identifier=11, max_rpm=8750, network_paused=1
+            )
+        )
+        assert f_paused is not None
+        assert f_paused.is_race_on is False
+        assert f_paused.max_rpm == 8750.0
+        assert f_paused.format_tag == "f1_2024_status"
+        assert asm_ord.ingest(
+            encode_f1_motion_ex(
+                session_uid=0x4444,
+                frame_identifier=12,
+                wheel_slip_ratio_rl_rr_fl_fr=(0.8, 0.8, 0.8, 0.8),
+            )
+        ) is None
+        f_p6_paused = asm_ord.ingest(
+            encode_f1_car_telemetry(session_uid=0x4444, frame_identifier=12)
+        )
+        assert f_p6_paused is not None
+        assert f_p6_paused.is_race_on is False
+        assert f_p6_paused.format_tag == "f1_2024_stride60"
+
+        # Unpausing via P7 network_paused=0 restores active P6 frames
+        assert asm_ord.ingest(
+            encode_f1_car_status(
+                session_uid=0x4444, frame_identifier=13, max_rpm=8750, network_paused=0
+            )
+        ) is None
+        f_resumed = asm_ord.ingest(
+            encode_f1_car_telemetry(session_uid=0x4444, frame_identifier=13)
+        )
+        assert f_resumed is not None and f_resumed.is_race_on is True
+
+    def test_a4_finite_float_clamp_unit_and_telemetry_frame_strict_json(self) -> None:
+        assert finite_float(True, 3.5) == 3.5
+        assert finite_float(False, 3.5) == 3.5
+        assert finite_float(10**400, 2.5) == 2.5
+        assert finite_float("bad", 1.5) == 1.5
+        assert finite_float(None, 1.5) == 1.5
+        assert finite_float(math.nan, math.inf) == 0.0
+        assert finite_float(math.nan, True) == 0.0
+        assert finite_float(math.nan, 10**400) == 0.0
+        z = finite_float(-0.0)
+        assert z == 0.0 and math.copysign(1.0, z) > 0.0
+        zd = finite_float(math.nan, -0.0)
+        assert zd == 0.0 and math.copysign(1.0, zd) > 0.0
+
+        cu_z = clamp_unit(-0.0)
+        assert cu_z == 0.0 and math.copysign(1.0, cu_z) > 0.0
+        assert clamp_unit(True) == 0.0
+        assert clamp_unit(10**400) == 0.0
+
+        frame = TelemetryFrame(
+            source="forza",
+            speed_kmh=-math.inf,
+            rpm=math.nan,
+            max_rpm=math.inf,
+            throttle=10**400,  # type: ignore[arg-type]
+            brake=-0.0,
+            brake_pressure=True,  # type: ignore[arg-type]
+            wheel_slip_front=-0.0,
+            wheel_slip_rear=math.nan,
+            kerb_vibration=math.inf,
+            abs_vibration=-0.0,
+            impact_g=10**400,  # type: ignore[arg-type]
+        )
+        assert frame.max_rpm == 8000.0
+        assert frame.rpm == 0.0
+        assert frame.speed_kmh == 0.0
+        _assert_no_neg_zero_or_non_finite_json(frame)
+        assert map_telemetry_to_output(frame).lightbar_rgb is not None
+
+        # Finite max_rpm=0.0 is preserved
+        frame_zero_max = TelemetryFrame(source="forza", rpm=7300.0, max_rpm=0.0)
+        assert frame_zero_max.max_rpm == 0.0
+
+    def test_a5_ac_current_max_rpm_shift_light_and_v18_action_flags(self) -> None:
+        # AMG/Bentley GT3 with 7200 RPM redline at offset 588 -> shift_light & red lightbar
+        f_gt3 = parse_ac_physics(
+            encode_ac_physics(size=800, packet_id=10, rpms=7000, current_max_rpm=7200)
+        )
+        assert f_gt3 is not None
+        assert f_gt3.max_rpm == 7200.0
+        assert f_gt3.shift_light is True
+        assert map_telemetry_to_output(f_gt3).lightbar_rgb == (239, 68, 68)
+
+        # currentMaxRpm <= 100 falls back to 8500.0
+        f_fb = parse_ac_physics(
+            encode_ac_physics(size=800, packet_id=11, rpms=5000, current_max_rpm=50)
+        )
+        assert f_fb is not None and f_fb.max_rpm == 8500.0 and f_fb.shift_light is False
+
+        # ACC v1.8+ tcinAction (672) and absInAction (676) activate even with legacy tc/abs == 0
+        f_v18 = parse_ac_physics(
+            encode_ac_physics(
+                size=800,
+                packet_id=12,
+                tc=0.0,
+                abs_val=0.0,
+                abs_vib=0.0,
+                tcin_action=1,
+                abs_in_action=1,
+            )
+        )
+        assert f_v18 is not None and f_v18.tc_active is True and f_v18.abs_active is True
+
+    def test_a6_forza_surface_rumble_negative_is_race_on_and_shift_light(self) -> None:
+        f_kerb = parse_forza_packet(
+            encode_forza_packet(
+                "fh4",
+                is_race_on=1,
+                max_rpm=8000.0,
+                current_rpm=7600.0,
+                surface_rumble=(0.9, 0.7, 0.2, 0.4),
+            )
+        )
+        assert f_kerb is not None
+        assert f_kerb.kerb_vibration == pytest.approx(0.8, abs=1e-4)
+        assert f_kerb.shift_light is True
+        cmd = map_telemetry_to_output(f_kerb)
+        assert cmd.right_trigger is not None and cmd.right_trigger.mode == "vibration"
+        assert cmd.motor_left > 0 and cmd.motor_right > 0
+
+        # Negative IsRaceOn treated as paused/inactive
+        f_neg = parse_forza_packet(encode_forza_packet("fm2023", is_race_on=-1))
+        assert f_neg is not None and f_neg.is_race_on is False
+
+    def test_a7_strict_packet_length_bounds_beamng_codemasters_and_f1(self) -> None:
+        # BeamNG strictly 92 or 96 bytes
+        for bad_len in (91, 93, 95, 97, 1352, 4096):
+            assert parse_beamng_outgauge(bytes(bad_len)) is None
+        assert parse_beamng_outgauge(encode_beamng_outgauge()) is not None
+        assert parse_beamng_outgauge(encode_beamng_outgauge(outgauge_id=7)) is not None
+
+        # Codemasters strictly 264..1024 bytes
+        assert parse_codemasters_udp(bytes(263)) is None
+        assert parse_codemasters_udp(bytes(264)) is not None
+        assert parse_codemasters_udp(bytes(1024)) is not None
+        assert parse_codemasters_udp(bytes(1025)) is None
+        assert parse_codemasters_udp(bytes(1352)) is None
+
+        # F1 full-grid minimums & upper caps (also covers truncated Packet 7!)
+        asm = F1TelemetryAssembler()
+        p7_2024 = encode_f1_car_status(packet_format=2024, max_rpm=9000)
+        assert asm.ingest(p7_2024[:-1]) is None  # 1238B < 1239B
+        assert asm.ingest(p7_2024 + bytes(2049 - len(p7_2024))) is None  # > 2048B
+        p7_2026 = encode_f1_car_status(packet_format=2026, max_rpm=9000)
+        assert asm.ingest(p7_2026[:-1]) is None  # 1348B < 1349B
+
+        p6_2024 = encode_f1_car_telemetry(packet_format=2024)
+        assert asm.ingest(p6_2024[:89]) is None  # Truncated single-car struct
+        assert asm.ingest(p6_2024[:-1]) is None  # 1351B < 1352B
+        assert asm.ingest(p6_2024 + bytes(2049 - len(p6_2024))) is None  # > 2048B
+        p6_2026 = encode_f1_car_telemetry(packet_format=2026)
+        assert asm.ingest(p6_2026[:-1]) is None  # 1447B < 1448B
+
+        p13 = encode_f1_motion_ex(packet_format=2024)
+        assert asm.ingest(p13[:124]) is None  # < 125B
+        assert asm.ingest(p13 + bytes(513 - len(p13))) is None  # > 512B
+
+    def test_a8_extreme_float32_zero_neg_zero_and_codemasters_scs_f1_fuzz_oracle(self) -> None:
+        # Extreme +/-3.4e38 and -0.0 across Forza, F1, AC, BeamNG
+        for val in (3.4e38, -3.4e38, -0.0):
+            for variant in ("sled", "fm2023"):
+                f_fz = parse_forza_packet(
+                    encode_forza_packet(
+                        variant,
+                        max_rpm=val,
+                        current_rpm=val,
+                        accel_xyz=(val, -val, val),
+                        velocity_xyz=(val, -val, val),
+                        tire_slip_ratio=(val, -val, val, -val),
+                        surface_rumble=(val, -val, val, -val),
+                        tire_combined_slip=(val, -val, val, -val),
+                        dash_speed_ms=val,
+                    )
+                )
+                assert f_fz is not None
+                _assert_no_neg_zero_or_non_finite_json(f_fz)
+                assert len(build_usb_output_report(map_telemetry_to_output(f_fz))) == 48
+
+            f_ac = parse_ac_physics(
+                encode_ac_physics(
+                    size=800,
+                    packet_id=5,
+                    gas=val,
+                    brake=val,
+                    speed_kmh=val,
+                    wheel_slip=(val, -val, val, -val),
+                    tc=val,
+                    abs_val=val,
+                    slip_ratio=(val, -val, val, -val),
+                    brake_pressure=(val, -val, val, -val),
+                    kerb_vib=val,
+                    slip_vib=val,
+                    g_vib=val,
+                    abs_vib=val,
+                )
+            )
+            assert f_ac is not None
+            _assert_no_neg_zero_or_non_finite_json(f_ac)
+
+            f_bng = parse_beamng_outgauge(
+                encode_beamng_outgauge(
+                    speed_ms=val, rpm=val, throttle=val, brake=val, outgauge_id=1
+                )
+            )
+            assert f_bng is not None
+            _assert_no_neg_zero_or_non_finite_json(f_bng)
+
+            asm = F1TelemetryAssembler()
+            asm.ingest(
+                encode_f1_motion_ex(
+                    wheel_slip_ratio_rl_rr_fl_fr=(val, -val, val, -val),
+                    wheel_slip_angle_rl_rr_fl_fr=(-val, val, -val, val),
+                )
+            )
+            f_f1 = asm.ingest(encode_f1_car_telemetry(throttle=val, brake=val))
+            assert f_f1 is not None
+            _assert_no_neg_zero_or_non_finite_json(f_f1)
+
+        # Fuzz oracle covering Codemasters, SCS, and full-size F1 P6/P7/P13
+        rng = random.Random(20261129)  # noqa: S311
+        special_f32 = (0x00000000, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x7F7FFFFF)
+        sizes = (237, 264, 300, 1024, 1239, 1349, 1352, 1448, 1640, 2000)
+        blocked = DANGEROUS_TRIGGER_OPCODES | DEPRECATED_TRIGGER_OPCODES
+        asm_fuzz = F1TelemetryAssembler()
+        for i in range(400):
+            sz = sizes[i % len(sizes)]
+            buf = bytearray(rng.randbytes(sz))
+            for _ in range(10):
+                off = rng.randrange(0, sz - 3)
+                struct.pack_into("<I", buf, off, rng.choice(special_f32))
+            if sz in (237, 1239, 1349, 1352, 1448):
+                pkt_fmt = 2026 if sz in (1349, 1448) else 2024
+                struct.pack_into("<H", buf, 0, pkt_fmt)
+                buf[6] = {237: 13, 1239: 7, 1349: 7, 1352: 6, 1448: 6}[sz]
+                buf[27] = rng.randint(0, 23 if pkt_fmt == 2026 else 21)
+            raw = bytes(buf)
+            for frame in (
+                parse_codemasters_udp(raw),
+                parse_scs_telemetry(raw),
+                asm_fuzz.ingest(raw),
+            ):
+                if frame is not None:
+                    _assert_no_neg_zero_or_non_finite_json(frame)
+                    usb = build_usb_output_report(map_telemetry_to_output(frame))
+                    assert len(usb) == 48
+                    assert usb[11] not in blocked and usb[22] not in blocked
+
+
+@pytest.mark.integration
+class TestWave2ReceiversAndInitHardOracles:
+    """Hard oracles for B-1..B-14 across receivers.py and __init__.py."""
+
+    def test_b1_poll_loop_survives_poll_once_exception_and_clears_running_in_finally(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def _run() -> int:
+            mgr = TelemetryManager(
+                forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+                shm_reader=lambda _n, _s: None,
+            )
+            calls = 0
+
+            def _flaky_poll() -> TelemetryFrame | None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError("transient shm read explosion")
+                if calls >= 3:
+                    mgr._running = False
+                return None
+
+            mgr.poll_once = _flaky_poll  # type: ignore[method-assign]
+            with caplog.at_level("WARNING"):
+                await mgr.start(poll_hz=200.0)
+                assert mgr._task is not None
+                await asyncio.wait_for(mgr._task, timeout=1.0)
+            assert mgr.is_running is False
+            assert any("poll_once failed" in r.message for r in caplog.records)
+            await mgr.stop()
+            return calls
+
+        assert asyncio.run(_run()) == 3
+
+    def test_b2_b3_win32_shm_handle_leaks_invalid_ptrs_del_and_validation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        invalid_h = ctypes.c_void_p(-1).value
+        assert invalid_h is not None
+        assert _is_valid_win32_ptr(0) is False
+        assert _is_valid_win32_ptr(-1) is False
+        assert _is_valid_win32_ptr(invalid_h) is False
+        assert _is_valid_win32_ptr(0x1001) is True
+
+        # B-3: Validation runs BEFORE sys.platform check (tested on linux)
+        monkeypatch.setattr(sys, "platform", "linux")
+        for bad_name in ("", 123, None):
+            with pytest.raises(ValueError):
+                read_win32_shared_memory(bad_name, 64)  # type: ignore[arg-type]
+        for bad_size in (0, -1, -5, True, False, 16 * 1024 * 1024 + 1, 1.5):
+            with pytest.raises(ValueError):
+                read_win32_shared_memory(r"Local\x", bad_size)  # type: ignore[arg-type]
+        for bad_intv in (math.inf, -math.inf, math.nan, -0.1, True, 10**400, "0.5"):
+            with pytest.raises(ValueError):
+                _PersistentWin32ShmView(
+                    r"Local\x", 64, absent_probe_interval_s=bad_intv  # type: ignore[arg-type]
+                )
+        v_check = _PersistentWin32ShmView(r"Local\x", 64, absent_probe_interval_s=0.5)
+        for bad_now in (math.nan, math.inf, -math.inf, True, 10**400):
+            with pytest.raises(ValueError):
+                v_check.read(now=bad_now)
+            with pytest.raises(ValueError):
+                v_check.close(defer_probe=True, now=bad_now)
+
+        # B-2: Handle/view error isolation on win32
+        monkeypatch.setattr(sys, "platform", "win32")
+        ops: list[str] = []
+        backing = ctypes.create_string_buffer(b"A" * 64, 64)
+        mode: dict[str, Any] = {
+            "open_ret": 0x1001,
+            "map_ret": ctypes.addressof(backing),
+            "map_err": None,
+            "unmap_err": None,
+        }
+
+        class _FaultyK32:
+            def OpenFileMappingW(self, *_a: Any) -> Any:  # noqa: N802
+                ops.append("open")
+                return mode["open_ret"]
+
+            def MapViewOfFile(self, *_a: Any) -> Any:  # noqa: N802
+                ops.append("map")
+                if mode["map_err"] is not None:
+                    raise mode["map_err"]
+                return mode["map_ret"]
+
+            def UnmapViewOfFile(self, *_a: Any) -> bool:  # noqa: N802
+                ops.append("unmap")
+                if mode["unmap_err"] is not None:
+                    raise mode["unmap_err"]
+                return True
+
+            def CloseHandle(self, *_a: Any) -> bool:  # noqa: N802
+                ops.append("close")
+                return True
+
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm", lambda: _FaultyK32()
+        )
+
+        # 1. INVALID_HANDLE_VALUE rejected cleanly
+        mode["open_ret"] = invalid_h
+        assert read_win32_shared_memory(r"Local\x", 64) is None
+        assert ops == ["open"]
+
+        # 2. read_win32_shared_memory still calls CloseHandle when UnmapViewOfFile raises OSError
+        ops.clear()
+        mode["open_ret"] = 0x1001
+        mode["unmap_err"] = OSError("unmap failed")
+        assert read_win32_shared_memory(r"Local\x", 64) is None
+        assert ops == ["open", "map", "unmap", "close"]
+
+        # 3. _open_view closes handle when MapViewOfFile raises ArgumentError & read defers probe
+        ops.clear()
+        mode["unmap_err"] = None
+        mode["map_err"] = ctypes.ArgumentError("bad map")
+        pview = _PersistentWin32ShmView(r"Local\x", 64, absent_probe_interval_s=0.5)
+        assert pview.read(now=50.0) is None
+        assert ops == ["open", "map", "close"]
+        # Deferred probe suppresses immediate retry at 50.1
+        ops.clear()
+        assert pview.read(now=50.1) is None
+        assert ops == []
+
+        # 4. _PersistentWin32ShmView.close isolates UnmapViewOfFile RuntimeError & runs CloseHandle
+        ops.clear()
+        mode["map_err"] = None
+        assert pview.read(now=51.0) == b"A" * 64
+        ops.clear()
+        mode["unmap_err"] = RuntimeError("unmap boom")
+        pview.close()
+        assert ops == ["unmap", "close"]
+        assert pview._next_probe_at == 0.0
+
+        # 5. _PersistentWin32ShmView.close survives _get_kernel32_shm raising
+        mode["unmap_err"] = None
+        assert pview.read(now=52.0) == b"A" * 64
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm",
+            lambda: (_ for _ in ()).throw(OSError("kernel32 gone")),
+        )
+        pview.close()
+        assert pview.is_mapped is False
+
+        # 6. __del__ closes leaked mapping on GC
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm", lambda: _FaultyK32()
+        )
+        ops.clear()
+        ephemeral = _PersistentWin32ShmView(r"Local\x", 64)
+        assert ephemeral.read(now=60.0) == b"A" * 64
+        ops.clear()
+        del ephemeral
+        gc.collect()
+        assert ops == ["unmap", "close"]
+
+    def test_b4_b5_concurrent_start_stop_task_error_cleanup_and_full_reset(self) -> None:
+        async def _run() -> None:
+            shm_data: dict[str, bytes | None] = {
+                r"Local\acpmf_physics": encode_ac_physics(packet_id=42),
+            }
+            mgr = TelemetryManager(
+                forza_port=0, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+                shm_reader=lambda n, _s: shm_data.get(n),
+            )
+            await mgr.start(poll_hz=60.0)
+            # Populate AC pkt_id, F1 assembler state, and SHM _next_probe_at
+            assert mgr.poll_once() is not None
+            mgr.ingest_raw_udp("f1", encode_f1_car_status(max_rpm=8800, network_paused=1))
+            mgr._shm_views["scs"]._next_probe_at = 999_999.0
+
+            # Concurrent stop() + start() serialized cleanly via _lifecycle_lock
+            await asyncio.gather(mgr.stop(), mgr.start(poll_hz=60.0))
+            if mgr.is_running:
+                assert mgr._task is not None and not mgr._task.done()
+                assert all(s.fileno() != -1 for s in mgr._sockets.values())
+                await mgr.stop()
+
+            # Verify B-5 full state reset after stop()
+            assert mgr._last_ac_pkt_id == {"ac_acc": -1, "ac_evo": -1}
+            assert mgr._shm_views["scs"]._next_probe_at == 0.0
+            # Absent AC SHM after stop() emits NO spurious pause frame
+            shm_data[r"Local\acpmf_physics"] = None
+            assert mgr.poll_once() is None
+            # Same AC packet_id=42 accepted on restart (not deduplicated)
+            shm_data[r"Local\acpmf_physics"] = encode_ac_physics(packet_id=42)
+            assert mgr.poll_once() is not None
+            # F1 assembler reset: next P6 is active with default 13500 max_rpm
+            f_f1 = mgr.ingest_raw_udp("f1", encode_f1_car_telemetry())
+            assert f_f1 is not None and f_f1.is_race_on is True and f_f1.max_rpm == 13_500.0
+
+            # B-4: stop() still closes sockets & resets state when task failed with exception
+            await mgr.start(poll_hz=60.0)
+            opened = list(mgr._sockets.values())
+            assert mgr._task is not None
+            mgr._task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await mgr._task
+
+            async def _boom() -> None:
+                raise RuntimeError("unhandled task crash")
+
+            mgr._task = asyncio.create_task(_boom())
+            await asyncio.sleep(0.01)
+            await mgr.stop()
+            assert mgr._task is None
+            assert all(s.fileno() == -1 for s in opened)
+
+        asyncio.run(_run())
+
+    def test_b6_ac_persistent_shm_closes_both_physics_and_graphics_on_pause_and_vanish(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        phys_buf = ctypes.create_string_buffer(encode_ac_physics(packet_id=10), 800)
+        gfx_buf = ctypes.create_string_buffer(encode_ac_graphics(packet_id=10, status=2), 256)
+        present = {r"Local\acpmf_physics": True, r"Local\acpmf_graphics": True}
+
+        class _AcK32:
+            def OpenFileMappingW(self, _a: int, _inh: bool, name: str) -> int:  # noqa: N802
+                if name == r"Local\acpmf_physics" and present[name]:
+                    return 0xA1
+                if name == r"Local\acpmf_graphics" and present[name]:
+                    return 0xA2
+                return 0
+
+            def MapViewOfFile(self, h: int, *_a: Any) -> int:  # noqa: N802
+                return ctypes.addressof(phys_buf) if h == 0xA1 else ctypes.addressof(gfx_buf)
+
+            def UnmapViewOfFile(self, _v: int) -> bool:  # noqa: N802
+                return True
+
+            def CloseHandle(self, _h: int) -> bool:  # noqa: N802
+                return True
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm", lambda: _AcK32()
+        )
+        mgr = TelemetryManager(forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1)
+        try:
+            f_live = mgr.poll_once()
+            assert f_live is not None and f_live.is_race_on is True
+            assert mgr._shm_views["ac_acc"].is_mapped is True
+            assert mgr._shm_views["ac_acc_graphics"].is_mapped is True
+
+            # Graphics status -> AC_PAUSE (3) with frozen pkt_id=10 MUST close BOTH views!
+            ctypes.memmove(gfx_buf, encode_ac_graphics(packet_id=11, status=3), 8)
+            f_pause = mgr.poll_once()
+            assert f_pause is not None and f_pause.is_race_on is False
+            assert mgr._shm_views["ac_acc"].is_mapped is False
+            assert mgr._shm_views["ac_acc_graphics"].is_mapped is False
+
+            # Resume, then physics vanishes while graphics still mapped -> MUST close BOTH!
+            mgr._shm_views["ac_acc"]._next_probe_at = 0.0
+            mgr._shm_views["ac_acc_graphics"]._next_probe_at = 0.0
+            ctypes.memmove(gfx_buf, encode_ac_graphics(packet_id=12, status=2), 8)
+            ctypes.memmove(phys_buf, encode_ac_physics(packet_id=12), 800)
+            assert mgr.poll_once() is not None
+            assert mgr._shm_views["ac_acc_graphics"].is_mapped is True
+
+            # Simulate physics read failing (closes physics view, leaves graphics mapped)
+            mgr._shm_views["ac_acc"].close()
+            present[r"Local\acpmf_physics"] = False
+            f_gone = mgr.poll_once()
+            assert f_gone is not None and f_gone.is_race_on is False
+            assert mgr._shm_views["ac_acc_graphics"].is_mapped is False
+        finally:
+            asyncio.run(mgr.stop())
+
+    def test_b7_drain_udp_socket_validation_cap_and_wsaemsgsize_recovery(self) -> None:
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            rx.bind(("127.0.0.1", 0))
+            rx.setblocking(False)
+            port = int(rx.getsockname()[1])
+
+            for bad_max in (0, -1, True, False, 1.5, "64"):
+                with pytest.raises(ValueError):
+                    drain_udp_socket(rx, max_packets=bad_max)  # type: ignore[arg-type]
+
+            # Real loopback oversized datagram (>4096B) followed by valid datagram
+            tx.sendto(b"X" * 5000, ("127.0.0.1", port))
+            tx.sendto(b"VALID_PKT", ("127.0.0.1", port))
+            drained = drain_udp_socket(rx, max_packets=16)
+            assert b"VALID_PKT" in drained
+        finally:
+            tx.close()
+            rx.close()
+
+        # Deterministic WSAEMSGSIZE errno mock + 1024 iteration cap
+        class _OversizedThenValidSock:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def recvfrom(self, _n: int) -> tuple[bytes, tuple[str, int]]:
+                self.calls += 1
+                if self.calls == 1:
+                    err = OSError(getattr(errno, "WSAEMSGSIZE", 10040), "msg too big")
+                    raise err
+                if self.calls == 2:
+                    return b"after_oversized", ("127.0.0.1", 1234)
+                raise BlockingIOError
+
+        assert drain_udp_socket(_OversizedThenValidSock(), max_packets=5000) == [b"after_oversized"]  # type: ignore[arg-type]
+
+    def test_b8_b9_b10_validation_socket_leak_guard_poll_hz_and_simulate_frame(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B-8: Port & callable validation
+        for bad_port in (True, False, 65536, 70000, 5300.0, "5300"):
+            with pytest.raises(ValueError):
+                TelemetryManager(forza_port=bad_port)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            TelemetryManager(forza_port=5300, f1_port=5300)
+        with pytest.raises(TypeError):
+            TelemetryManager(on_frame="not_callable")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            TelemetryManager(shm_reader="not_callable")  # type: ignore[arg-type]
+
+        # B-8: poll_hz validation & clamping [10, 240]
+        async def _check_poll_hz() -> None:
+            mgr = TelemetryManager(
+                forza_port=0, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+                shm_reader=lambda _n, _s: None,
+            )
+            for bad_hz in (0, 0.0, -10.0, math.nan, math.inf, -math.inf, True, 10**400, "60"):
+                with pytest.raises(ValueError):
+                    await mgr.start(poll_hz=bad_hz)  # type: ignore[arg-type]
+                assert mgr.is_running is False and mgr._sockets == {}
+
+            recorded_intervals: list[float] = []
+
+            async def _fake_loop(interval_s: float) -> None:
+                recorded_intervals.append(interval_s)
+
+            monkeypatch.setattr(mgr, "_poll_loop", _fake_loop)
+            await mgr.start(poll_hz=1e9)
+            await asyncio.sleep(0)
+            assert recorded_intervals[-1] == pytest.approx(1.0 / 240.0)
+            await mgr.stop()
+            await mgr.start(poll_hz=1.0)
+            await asyncio.sleep(0)
+            assert recorded_intervals[-1] == pytest.approx(1.0 / 10.0)
+            await mgr.stop()
+
+            # BaseException during socket setup closes opened sockets & resets _running
+            opened_refs: list[socket.socket] = []
+            orig_sock = socket.socket
+
+            class _FailingSock(orig_sock):
+                def setblocking(self, _flag: bool) -> None:
+                    raise RuntimeError("setblocking boom")
+
+            class _FailingSecondSock:
+                count = 0
+
+                def __new__(cls, *a: Any, **kw: Any) -> socket.socket:
+                    cls.count += 1
+                    s = _FailingSock(*a, **kw) if cls.count == 2 else orig_sock(*a, **kw)
+                    opened_refs.append(s)
+                    return s
+
+            mgr_leak = TelemetryManager(
+                forza_port=0, f1_port=0, beamng_port=-1, codemasters_port=-1,
+                shm_reader=lambda _n, _s: None,
+            )
+            monkeypatch.setattr(socket, "socket", _FailingSecondSock)
+            with pytest.raises(RuntimeError, match="setblocking boom"):
+                await mgr_leak.start(poll_hz=60.0)
+            monkeypatch.setattr(socket, "socket", orig_sock)
+            assert mgr_leak.is_running is False
+            assert mgr_leak._sockets == {}
+            assert len(opened_refs) == 2 and all(s.fileno() == -1 for s in opened_refs)
+
+        asyncio.run(_check_poll_hz())
+
+        # B-9: simulate_frame validation & sanitization
+        mgr = TelemetryManager(
+            forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+            shm_reader=lambda _n, _s: None,
+        )
+        with pytest.raises(ValueError):
+            mgr.simulate_frame("bogus_src")  # type: ignore[arg-type]
+        for bad_flag_kw in (
+            {"is_race_on": 1},
+            {"abs_active": "yes"},
+            {"tc_active": 0},
+            {"handbrake": None},
+            {"gear": True},
+            {"gear": 3.5},
+        ):
+            with pytest.raises(ValueError):
+                mgr.simulate_frame("forza", **bad_flag_kw)  # type: ignore[arg-type]
+
+        sim_f, _ = mgr.simulate_frame(
+            "forza",
+            speed_kmh=math.nan,
+            rpm=math.inf,
+            max_rpm=1e-320,
+            gear=999,
+            throttle=5.0,
+            brake=5.0,
+            wheel_slip_front=-0.0,
+            wheel_slip_rear=math.inf,
+            kerb_vibration=-3.0,
+        )
+        assert sim_f.gear == 18
+        assert sim_f.speed_kmh == 0.0 and sim_f.rpm == 0.0
+        assert sim_f.brake == 1.0 and sim_f.brake_pressure == 1.0
+        assert sim_f.shift_light is False
+        _assert_no_neg_zero_or_non_finite_json(sim_f)
+        json.dumps(mgr.get_status(), allow_nan=False)
+
+        # B-10: ingest_raw_udp & _ingest_udp_batch strict source & bytes-like checks
+        with pytest.raises(ValueError):
+            mgr.ingest_raw_udp("bogus", b"\x00" * 96)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            mgr._ingest_udp_batch("bogus", [b"\x00" * 96])
+        with pytest.raises(TypeError):
+            mgr.ingest_raw_udp("beamng", "not-bytes")  # type: ignore[arg-type]
+        raw_bng = encode_beamng_outgauge()
+        assert mgr.ingest_raw_udp("beamng", bytearray(raw_bng)) is not None  # type: ignore[arg-type]
+        assert mgr.ingest_raw_udp("beamng", memoryview(raw_bng)) is not None  # type: ignore[arg-type]
+
+    def test_b11_multi_shm_no_starvation_udp_live_precedence_and_short_scs_close(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Active ac_acc does NOT starve scs disconnect; ac_acc pause yields to live ac_evo
+        scs_live = bytearray(2000)
+        scs_live[0] = 1
+        struct.pack_into("<Q", scs_live, 8, 500)
+        struct.pack_into("<I", scs_live, 52, 1)
+        shm_store: dict[str, bytes | None] = {
+            r"Local\acpmf_physics": encode_ac_physics(packet_id=1),
+            r"Local\acevo_pmf_physics": None,
+            SCS_SHM_NAME: bytes(scs_live),
+        }
+        mgr = TelemetryManager(
+            forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+            shm_reader=lambda n, _s: shm_store.get(n),
+        )
+        # First poll activates both ac_acc (live returned) and scs (state updated)
+        f1 = mgr.poll_once()
+        assert f1 is not None and f1.source == "ac_acc"
+        assert mgr._scs_active is True
+
+        # Next tick: ac_acc emits new live frame AND scs disconnects simultaneously
+        shm_store[r"Local\acpmf_physics"] = encode_ac_physics(packet_id=2)
+        shm_store[SCS_SHM_NAME] = None
+        f2 = mgr.poll_once()
+        assert f2 is not None and f2.source == "ac_acc" and f2.is_race_on is True
+        assert mgr._scs_active is False  # SCS disconnect processed without starvation!
+
+        # Next tick: ac_acc pauses AND ac_evo goes live -> live ac_evo wins over ac_acc pause
+        shm_store[r"Local\acpmf_physics"] = encode_ac_physics(packet_id=0)
+        shm_store[r"Local\acevo_pmf_physics"] = encode_ac_physics(packet_id=10)
+        f3 = mgr.poll_once()
+        assert f3 is not None and f3.source == "ac_evo" and f3.is_race_on is True
+        assert mgr._last_ac_pkt_id["ac_acc"] == 0
+
+        # 2. Live UDP frame on same tick as SHM pause is NOT clobbered by SHM pause
+        async def _check_udp_precedence() -> None:
+            dispatched: list[TelemetryFrame] = []
+            mgr_udp = TelemetryManager(
+                on_frame=lambda f, _c: dispatched.append(f),
+                forza_port=0, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+                shm_reader=lambda n, _s: shm_store.get(n),
+            )
+            shm_store[r"Local\acpmf_physics"] = encode_ac_physics(packet_id=20)
+            shm_store[r"Local\acevo_pmf_physics"] = None
+            await mgr_udp.start(poll_hz=60.0)
+            try:
+                assert mgr_udp._task is not None
+                mgr_udp._task.cancel()
+                assert mgr_udp.poll_once() is not None  # Activate ac_acc
+                dispatched.clear()
+                # Simultaneous live Forza UDP + ac_acc pause
+                shm_store[r"Local\acpmf_physics"] = encode_ac_physics(packet_id=0)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+                    tx.sendto(
+                        encode_forza_packet("fh4", is_race_on=1),
+                        ("127.0.0.1", mgr_udp.bound_ports["forza"]),
+                    )
+                await asyncio.sleep(0.02)
+                res = mgr_udp.poll_once()
+                assert res is not None and res.source == "forza" and res.is_race_on is True
+                assert len(dispatched) == 1 and dispatched[0].source == "forza"
+                assert mgr_udp._last_ac_pkt_id["ac_acc"] == 0
+            finally:
+                await mgr_udp.stop()
+
+        asyncio.run(_check_udp_precedence())
+
+        # 3. Truncated SCS SHM while inactive closes mapped persistent SCS view
+        mgr_scs = TelemetryManager(forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1)
+        closed_calls: list[bool] = []
+        monkeypatch.setattr(mgr_scs._shm_views["scs"], "read", lambda: b"\x00" * 100)
+        monkeypatch.setattr(
+            mgr_scs._shm_views["scs"],
+            "close",
+            lambda *, defer_probe=False, now=None: closed_calls.append(defer_probe),
+        )
+        assert mgr_scs._poll_scs_shm() is None
+        assert closed_calls == [True]
+
+    def test_b12_b13_b14_winmm_validation_thread_safety_and_public_exports(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B-12: period_ms validation runs even on non-win32
+        monkeypatch.setattr(sys, "platform", "linux")
+        for bad_period in (0, -1, 1001, True, False, 1.5, "1"):
+            with (
+                pytest.raises(ValueError),
+                _scoped_winmm_timer_period(bad_period),  # type: ignore[arg-type]
+            ):
+                pass
+
+        monkeypatch.setattr(sys, "platform", "win32")
+
+        class _ArgErrWinmm:
+            def timeBeginPeriod(self, _p: int) -> int:  # noqa: N802
+                raise ctypes.ArgumentError("bad arg")
+
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_winmm_timer", lambda: _ArgErrWinmm()
+        )
+        with _scoped_winmm_timer_period(1) as active:
+            assert active is False
+
+        class _EndErrWinmm:
+            def timeBeginPeriod(self, _p: int) -> int:  # noqa: N802
+                return 0
+
+            def timeEndPeriod(self, _p: int) -> int:  # noqa: N802
+                raise RuntimeError("end failed")
+
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_winmm_timer", lambda: _EndErrWinmm()
+        )
+        with _scoped_winmm_timer_period(1) as active_end:
+            assert active_end is True
+
+        # B-13: Thread-safe concurrent simulate_frame + get_status + property reads
+        mgr = TelemetryManager(
+            forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+            shm_reader=lambda _n, _s: None,
+        )
+        errors: list[Exception] = []
+
+        def _writer() -> None:
+            try:
+                for idx in range(100):
+                    mgr.simulate_frame("forza", rpm=float(2000 + idx * 40))
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _reader() -> None:
+            try:
+                for _ in range(100):
+                    st = mgr.get_status()
+                    json.dumps(st, allow_nan=False)
+                    _ = mgr.is_running
+                    _ = mgr.bound_ports
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_writer) for _ in range(3)] + [
+            threading.Thread(target=_reader) for _ in range(2)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        assert mgr.get_status()["packets_by_source"]["forza"] == 300
+
+        # B-14: Public package exports in telemetry/__init__.py
+        for symbol_name, expected_obj in (
+            ("F1PacketHeader", F1PacketHeader),
+            ("parse_codemasters_udp", parse_codemasters_udp),
+            ("parse_f1_header", parse_f1_header),
+            ("parse_scs_telemetry", parse_scs_telemetry),
+        ):
+            assert symbol_name in telemetry_pkg.__all__
+            assert getattr(telemetry_pkg, symbol_name) is expected_obj
