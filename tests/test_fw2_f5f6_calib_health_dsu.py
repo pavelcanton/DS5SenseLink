@@ -405,6 +405,9 @@ class TestTransportRawImuCalibration:
         monkeypatch.setattr(tx_u, "_get_feature_report_overlapped", _get_feat_then_close)
         tx_u._query_device_metadata()
         assert tx_u.raw_imu_calibration is None
+        # Calling _query_device_metadata on already-closed USB transport returns early cleanly
+        tx_u._query_device_metadata()
+        assert tx_u.raw_imu_calibration is None
 
 
 # =============================================================================
@@ -478,6 +481,30 @@ class TestControllerHealthBench:
         assert m_jit["polling"]["rf_drop_count"] == 0
         assert math.isclose(m_jit["polling"]["os_jitter_p95_ms"], 3.0, abs_tol=0.05)
 
+        # Duplicate timestamp plateau (40ms) MUST NOT inject bogus OS jitter on next sample
+        bench.reset()
+        bench.record_sample(InputState(sensor_timestamp=0), host_monotonic_s=10.000)
+        bench.record_sample(InputState(sensor_timestamp=12_000), host_monotonic_s=10.004)
+        bench.record_sample(InputState(sensor_timestamp=12_000), host_monotonic_s=10.044)
+        bench.record_sample(InputState(sensor_timestamp=24_000), host_monotonic_s=10.048)
+        assert bench.get_metrics()["polling"]["os_jitter_p95_ms"] == 0.0
+
+        # High RF drop rate (>=50%: 60% 8ms / 40% 4ms) caught via min(p50, p25) baseline
+        bench.reset()
+        ts, host_t = 0, 1.0
+        for idx in range(21):
+            bench.record_sample(
+                InputState(sensor_timestamp=ts),
+                host_monotonic_s=host_t,
+                connection_mode="bluetooth",
+            )
+            step_ms = 8.0 if idx >= 8 else 4.0
+            ts += int(step_ms * 3000)
+            host_t += step_ms / 1000.0
+        m_heavy = bench.get_metrics()
+        assert m_heavy["polling"]["rf_drop_count"] == 12
+        assert m_heavy["polling"]["rf_drop_pct"] >= 55.0
+
         # Single interval percentile & default monotonic clock
         bench.reset()
         bench.record_sample(InputState(sensor_timestamp=0))
@@ -509,19 +536,31 @@ class TestControllerHealthBench:
         assert m_circ["sectors_covered"] == 36
         assert m_circ["circularity_error_pct"] < 1.0
 
-        # 3. Snapback true positive (arm >0.85, opposite >0.12 within 120ms, no double-count!)
+        # 3. Snapback peak tracking across multi-sample 250Hz release without double-counting
         bench.reset()
         bench.record_sample(InputState(lx=255, ly=128), host_monotonic_s=10.000)
         bench.record_sample(InputState(lx=255, ly=128), host_monotonic_s=10.500)
         bench.record_sample(InputState(lx=128, ly=128), host_monotonic_s=10.520)
-        bench.record_sample(InputState(lx=95, ly=128), host_monotonic_s=10.550)
-        bench.record_sample(InputState(lx=95, ly=128), host_monotonic_s=10.560)
+        bench.record_sample(InputState(lx=112, ly=128), host_monotonic_s=10.528)  # -0.126
+        bench.record_sample(InputState(lx=80, ly=128), host_monotonic_s=10.532)  # -0.378 peak!
+        bench.record_sample(InputState(lx=110, ly=128), host_monotonic_s=10.536)  # receding
+        bench.record_sample(InputState(lx=128, ly=128), host_monotonic_s=10.540)  # disarms!
+        bench.record_sample(InputState(lx=95, ly=128), host_monotonic_s=10.548)  # still disarmed!
         left = bench.get_metrics()["sticks"]["left"]
         assert left["snapback_count"] == 1
-        assert math.isclose(left["max_snapback_overshoot"], (128 - 95) / 127.0, abs_tol=1e-3)
+        assert math.isclose(left["max_snapback_overshoot"], (128 - 80) / 127.0, abs_tol=1e-3)
 
-        # 4. Snapback false positives rejected
+        # Rapid flick straight to opposite edge (>0.85) triggers once and re-arms cleanly
         bench.reset()
+        bench.record_sample(InputState(lx=255, ly=128), host_monotonic_s=12.000)
+        bench.record_sample(InputState(lx=0, ly=128), host_monotonic_s=12.030)
+        bench.record_sample(InputState(lx=180, ly=128), host_monotonic_s=12.060)
+        assert bench.get_metrics()["sticks"]["left"]["snapback_count"] == 2
+
+        # 4. Snapback false positives rejected (incl. curved outer-arc move 102.6 deg!)
+        bench.reset()
+        bench.record_sample(InputState(lx=255, ly=128), host_monotonic_s=19.000)
+        bench.record_sample(InputState(lx=108, ly=217), host_monotonic_s=19.030)  # (-0.157, +0.701)
         bench.record_sample(InputState(lx=255, ly=128), host_monotonic_s=20.000)
         bench.record_sample(InputState(lx=50, ly=128), host_monotonic_s=20.200)  # >120ms
         bench.record_sample(InputState(lx=255, ly=128), host_monotonic_s=21.000)
@@ -638,7 +677,21 @@ class TestControllerHealthBench:
         assert any("OS scheduling jitter" in tip for tip in p_warn["advice"])
         assert any("Moderate packet drops" in tip for tip in p_warn["advice"])
 
-        # Degraded grade + ZERO-PII torture test (OS user, compound host, MAC, serial, paths)
+        # Circularity error >= 12% across >= 18 sectors -> warn grade
+        bench.reset()
+        for deg in range(0, 360, 5):
+            rad = math.radians(deg)
+            rx = max(0, min(255, round(128 + 90 * math.cos(rad))))
+            ry = max(0, min(255, round(128 + 90 * math.sin(rad))))
+            bench.record_sample(InputState(rx=rx, ry=ry), host_monotonic_s=1.0 + deg * 0.001)
+        p_circ = bench.export_passport(
+            device_model="DualSense", connection_mode="usb", firmware_hex="0x00010203",
+            calibration=valid_cal, battery_percent=90, battery_status="full",
+        )
+        assert p_circ["metrics"]["sticks"]["right"]["sectors_covered"] == 36
+        assert p_circ["grade"] == "warn"
+
+        # Degraded grade + ZERO-PII torture test (underscores, spaced paths, MD injection, dict)
         bench.reset()
         ts, ht = 0, 1.0
         for i in range(10):
@@ -657,13 +710,16 @@ class TestControllerHealthBench:
         monkeypatch.setattr(socket, "gethostname", lambda: "HUANANZHI-X99-TF")
 
         poisoned_model = (
-            r"DualSense C:\Users\Will\Desktop\diag.log on HUANANZHI X99-TF "
-            r"AA:BB:CC:DD:EE:FF serial=SN99887766 %USERPROFILE%\app"
+            r'DualSense "C:\Users\Will Smith\My Files\diag.log" C:\Program Files\DualSense\app.exe '
+            r"hid_C:\Users\Will\log.txt ~/secret $HOME/tok ${HOME}/k on HUANANZHI X99-TF "
+            r"bt_AA:BB:CC:DD:EE:FF dev_serial=SN99887766 mac=AABBCCDDEEFF %USERPROFILE%\app"
         )
         p_deg = bench.export_passport(
             device_model=poisoned_model,
             connection_mode="bluetooth",
-            firmware_hex=r"0x00010203 \\SERVER\share\Will\fw.bin S/N:ABCD-1234",
+            firmware_hex=(
+                r"0x01` [pwn](https://evil.test) ` | \\SERVER\share\Will\fw.bin S/N:ABCD-1234"
+            ),
             calibration=valid_cal,
             battery_percent=120,
             battery_status="charging\n11-22-33-44-55-66",
@@ -672,12 +728,26 @@ class TestControllerHealthBench:
         assert p_deg["controller"]["battery_percent"] == 100
         md = format_passport_markdown(p_deg)
 
-        combined = json.dumps(p_deg) + "\n" + md
+        # Crafted non-numeric fields in passport dict MUST NOT leak PII into Markdown
+        crafted = {
+            "grade": "ok",
+            "controller": {"model": "DS5", "battery_percent": "Will AA:BB:CC:DD:EE:FF"},
+            "metrics": {
+                "polling": {"effective_hz": r"C:\Users\Will\leak", "rf_drop_count": True},
+                "sticks": {"left": {"center_offset": "HUANANZHI", "snapback_count": "X99-TF"}},
+            },
+            "advice": ["ok"],
+        }
+        md_crafted = format_passport_markdown(crafted)
+
+        combined = json.dumps(p_deg) + "\n" + md + "\n" + md_crafted
         for forbidden in (
             "Will", "HUANANZHI", "X99-TF", "AA:BB:CC:DD:EE:FF", "11-22-33-44-55-66",
-            "SN99887766", "ABCD-1234", r"C:\Users", r"\\SERVER", "%USERPROFILE%",
+            "AABBCCDDEEFF", "SN99887766", "ABCD-1234", r"C:\Users", r"C:\Program",
+            r"\\SERVER", "%USERPROFILE%", "$HOME", "${HOME}", "~/secret", "My Files",
         ):
             assert forbidden not in combined, f"PII leaked into Passport/Markdown: {forbidden}"
+        assert "` [pwn]" not in md and "0x01`" not in p_deg["controller"]["firmware_hex"]
         for forbidden_key in ("mac_address", "serial", "path", "username", "hostname"):
             assert forbidden_key not in p_deg["controller"]
         assert "Read-Only" in md and "Zero-PII" in md
@@ -901,7 +971,28 @@ class TestDsuMotionServerLiveUdp:
                 await asyncio.sleep(0.03)
                 assert server.get_status()["bad_crc_dropped"] >= 1
 
-                # 6. TTL expiry evicts inactive client
+                # 6. Cross-thread push_input_state marshals safely onto event loop thread
+                sent_before = server.get_status()["packets_sent"]
+                thread_res: list[int] = []
+                worker = threading.Thread(
+                    target=lambda: thread_res.append(
+                        server.push_input_state(
+                            InputState(lx=99, sensor_timestamp=0x00000900),
+                            calibration=cal,
+                            connection_mode="usb",
+                            connected=True,
+                        )
+                    )
+                )
+                worker.start()
+                worker.join(timeout=2.0)
+                assert not worker.is_alive() and thread_res == [1]
+                pad_x = await asyncio.wait_for(c_proto.queue.get(), timeout=1.0)
+                _, _, _, body_x = _oracle_verify_dsus(pad_x)
+                assert body_x[20] == 99
+                assert server.get_status()["packets_sent"] == sent_before + 1
+
+                # 7. TTL expiry evicts inactive client
                 await asyncio.sleep(0.16)
                 assert server.get_status()["active_clients"] == 0
                 assert server.push_input_state(st2) == 0
@@ -911,7 +1002,68 @@ class TestDsuMotionServerLiveUdp:
                 await server.stop()
                 assert server.get_status()["running"] is False
 
+            # 8. stop() -> immediate start() on the EXACT same port succeeds without WinError 10048
+            for _ in range(3):
+                assert await server.start() == port
+                await server.stop()
+                assert server.get_status()["running"] is False
+
         asyncio.run(_scenario())
+
+    def test_start_bind_firewall_cleanup_and_closed_loop_cross_thread_push(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeEndpointTx:
+            def __init__(self, sockname: tuple[str, int]) -> None:
+                self._sockname = sockname
+                self.closed = False
+
+            def get_extra_info(self, name: str) -> Any:
+                return self._sockname if name == "sockname" else None
+
+            def close(self) -> None:
+                self.closed = True
+
+            def is_closing(self) -> bool:
+                return self.closed
+
+            def sendto(self, _data: bytes, _addr: Any) -> None:
+                pass
+
+        async def _check_bind_guards() -> None:
+            loop = asyncio.get_running_loop()
+            for bad_sock, err_re in (
+                (("192.168.1.50", 26760), "non-loopback"),
+                (("127.0.0.1", DSU_FORBIDDEN_PORT), "forbidden port"),
+            ):
+                fake_tx = _FakeEndpointTx(bad_sock)
+
+                def _make_ep(tx: Any) -> Any:
+                    async def _fake_ep(proto_factory: Any, **_kw: Any) -> Any:
+                        return tx, proto_factory()
+
+                    return _fake_ep
+
+                monkeypatch.setattr(loop, "create_datagram_endpoint", _make_ep(fake_tx))
+                srv = DsuMotionServer(port=26761)
+                with pytest.raises(ValueError, match=err_re):
+                    await srv.start()
+                assert fake_tx.closed is True
+
+        asyncio.run(_check_bind_guards())
+
+        # Closed loop during cross-thread push returns 0 safely without raising
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        srv_closed = DsuMotionServer(port=26762)
+        srv_closed._handle_datagram(
+            _oracle_build_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0, 0, b"\x00" * 6)),
+            ("127.0.0.1", 51000),
+        )
+        srv_closed._transport = cast(Any, _FakeEndpointTx(("127.0.0.1", 26762)))
+        srv_closed._loop = closed_loop
+        assert srv_closed.push_input_state(InputState()) == 0
+        assert srv_closed.get_status()["packets_sent"] == 0
 
     def test_client_cap_filters_battery_states_non_loopback_drop_and_winerror_10054(self) -> None:
         server = DsuMotionServer(max_clients=16, client_ttl_s=10.0)
@@ -923,18 +1075,24 @@ class TestDsuMotionServerLiveUdp:
             DSU_MSG_PAD_DATA, struct.pack("<BB6s", 1, 2, b"\x00" * 6)
         )
 
-        # Non-loopback peer dropped silently without counting
+        # Non-loopback peers (IPv4 & IPv4-mapped IPv6) dropped silently without counting
         assert server._handle_datagram(sub_all, ("203.0.113.5", 40000)) == []
+        assert server._handle_datagram(sub_all, ("::ffff:192.168.1.5", 40000)) == []
         assert server.get_status()["packets_received"] == 0
 
-        # Malformed payloads increment bad_crc_dropped; unknown msg_type ignored cleanly
+        # Malformed payloads & invalid 0x100002 flags/slot increment bad_crc_dropped, not clients
         for malformed in (
             _oracle_build_dsuc(DSU_MSG_PORTS_INFO, b"\x01\x02"),
             _oracle_build_dsuc(DSU_MSG_PORTS_INFO, struct.pack("<i", 9)),
             _oracle_build_dsuc(DSU_MSG_PAD_DATA, b"\x00" * 4),
+            _oracle_build_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0xFF, 0, b"\x00" * 6)),
+            _oracle_build_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x04, 0, b"\x00" * 6)),
+            _oracle_build_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 4, b"\x00" * 6)),
+            _oracle_build_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x03, 99, b"\x00" * 6)),
         ):
             assert server._handle_datagram(malformed, ("127.0.0.1", 40001)) == []
-        assert server.get_status()["bad_crc_dropped"] == 3
+        assert server.get_status()["bad_crc_dropped"] == 7
+        assert server.get_status()["active_clients"] == 0
         assert server._handle_datagram(
             _oracle_build_dsuc(0x100099, b""), ("127.0.0.1", 40001)
         ) == []
@@ -949,8 +1107,11 @@ class TestDsuMotionServerLiveUdp:
         assert server.get_status()["active_clients"] == 16
 
         class _FlakyTransport:
-            def __init__(self, exc: OSError | None = None) -> None:
+            def __init__(
+                self, exc: OSError | None = None, *, fail_ports: set[int] | None = None
+            ) -> None:
                 self.exc = exc
+                self.fail_ports = fail_ports or set()
                 self.sent: list[tuple[bytes, Any]] = []
                 self.closed = False
 
@@ -958,7 +1119,7 @@ class TestDsuMotionServerLiveUdp:
                 return self.closed
 
             def sendto(self, data: bytes, addr: Any) -> None:
-                if self.exc is not None:
+                if self.exc is not None and (not self.fail_ports or addr[1] in self.fail_ports):
                     raise self.exc
                 self.sent.append((data, addr))
 
@@ -971,6 +1132,20 @@ class TestDsuMotionServerLiveUdp:
         server._transport = cast(Any, tx_ok)
         proto.error_received(ConnectionResetError(10054, "peer reset"))
         proto.error_received(OSError("generic udp err"))
+
+        # Mixed failing + healthy subscriber isolation (peer 50000 fails, 14 healthy get pkt)
+        tx_mixed = _FlakyTransport(ConnectionResetError(10054, "peer 0 dead"), fail_ports={50000})
+        server._transport = cast(Any, tx_mixed)
+        assert server.push_input_state(InputState()) == 14
+        assert len(tx_mixed.sent) == 14 and all(addr[1] != 50000 for _, addr in tx_mixed.sent)
+
+        # Closing transport guard inside _send_to_peer does NOT increment packets_sent
+        before_closing = server.get_status()["packets_sent"]
+        tx_ok.closed = True
+        assert server._send_to_peer(cast(Any, tx_ok), b"x", ("127.0.0.1", 50000)) is False
+        assert server.get_status()["packets_sent"] == before_closing
+        tx_ok.closed = False
+        server._transport = cast(Any, tx_ok)
 
         # All battery encoding states via push_input_state (15 matching clients; client 1 skipped)
         for bat_pct, bat_stat, usb_pwr in (

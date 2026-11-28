@@ -429,17 +429,19 @@ class Win32HidTransport:
     def _query_device_metadata(self) -> None:
         """Best-effort query of Feature 0x09 (MAC), 0x20 (firmware), and USB 0x05 (IMU calib)."""
         updates = self._parse_metadata_updates()
-        if updates:
-            with self._state_lock:
+        with self._state_lock:
+            if updates:
                 self._info = replace(self._info, **updates)  # type: ignore[arg-type]
-        if self.device_info.connection_mode == "bluetooth":
+            session = self._session
+            is_bt = self._info.connection_mode == "bluetooth"
+        if is_bt or session is None:
             return
         raw_05 = self._get_feature_report_overlapped(
             FEATURE_REPORT_CALIBRATION_ID, FEATURE_REPORT_CALIBRATION_SIZE
         )
         if raw_05 is not None and raw_05[0] == FEATURE_REPORT_CALIBRATION_ID:
             with self._state_lock:
-                if self._session is not None and not self._closing:
+                if self._session is session and not self._closing:
                     self._raw_imu_calibration = raw_05[:FEATURE_REPORT_CALIBRATION_SIZE]
 
     def _init_bluetooth_session_locked(self, session: _HidSession) -> OSError | None:

@@ -8,13 +8,13 @@ import os
 import pathlib
 import re
 import socket
-import statistics
 import threading
 import time
 from collections import deque
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from dualsense_bridge.doctor._scrub import _scrub_pii_text
 from dualsense_bridge.protocol.calibration import ImuCalibration
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
@@ -32,17 +32,17 @@ _SNAPBACK_ARM_THRESHOLD, _SNAPBACK_WINDOW_S, _SNAPBACK_OVERSHOOT_THRESHOLD = 0.8
 _NUM_SECTORS = 36
 _GRADES: tuple[HealthGrade, ...] = ("excellent", "good", "warn", "degraded")
 
-_PATH_RE = re.compile(
-    r"(?i)(?:file://[^\s'\"<>|;,?*]+|\\\\[?.]\\[^\s'\"<>|;,?*]+"
-    r"|\\\\[^\\\s'\"<>|;,?*]+\\[^\s'\"<>|;,?*]+|\\(?:Device|SystemRoot|\?\?)\\[^\s'\"<>|;,?*]+"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"<>|;,?*]+|(?<![A-Za-z0-9_])/(?:Users|home)/[^\s'\"<>|;,?*]+"
-    r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:[\\/][^\s'\"<>|;,?*]+)?)"
+_EXTRA_PATH_RE = re.compile(
+    r"(?i)(?:file://[^\s'\"<>|;,?*]+"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,?*]+"
+    r"|(?<![A-Za-z0-9])(?:~|\$HOME|\$\{HOME\})[\\/][^\s'\"<>|;,?*]+)"
 )
-_MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
+_MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
+_COMPACT_MAC_RE = re.compile(r"(?i)(?<![A-Za-z0-9])mac\s*[:=#]\s*[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
 _SERIAL_KV_RE = re.compile(
-    r"(?i)\b(?:serial(?:[\s_-]?number)?|s/n|sn)\s*[:=#]\s*[^\s,;|)\]}'\"]+"
+    r"(?i)(?<![A-Za-z0-9])(?:serial(?:[\s_-]?number)?|s/n|sn)\s*[:=#]\s*[^\s,;|)\]}'\"]+"
 )
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_CTRL_MD_RE = re.compile(r"[\x00-\x1f\x7f`|]+")
 _SEP_SPLIT_RE = re.compile(r"([\s._-]+)")
 
 
@@ -88,42 +88,36 @@ def _expand_identity_tokens(raw_val: str, tokens: set[str]) -> None:
     if len(cleaned) >= 2:
         tokens.add(cleaned)
     chunks = _SEP_SPLIT_RE.split(cleaned)
-    for word in chunks[::2]:
-        has_mix = any(ch.isalpha() for ch in word) and any(ch.isdigit() for ch in word)
-        if len(word) >= 4 or (len(word) >= 3 and has_mix):
-            tokens.add(word)
+    for w in chunks[::2]:
+        alnum_mix = any(c.isalpha() for c in w) and any(c.isdigit() for c in w)
+        if len(w) >= 4 or (len(w) >= 3 and alnum_mix):
+            tokens.add(w)
     for idx in range(0, len(chunks) - 2, 2):
-        pair = "".join(chunks[idx : idx + 3]).strip()
-        if len(pair) >= 4:
+        if len(pair := "".join(chunks[idx : idx + 3]).strip()) >= 4:
             tokens.add(pair)
 
 
 def _collect_local_identity_tokens() -> tuple[str, ...]:
-    raw_candidates = [
-        val for k in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN")
-        if (val := os.environ.get(k))
-    ]
-    for fn in (getpass.getuser, socket.gethostname):
+    env_keys = ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN")
+    raw = [v for k in env_keys if (v := os.environ.get(k))]
+    for fn in (getpass.getuser, socket.gethostname, lambda: pathlib.Path.home().name):
         try:
             if val := fn():
-                raw_candidates.append(val)
-        except OSError:
+                raw.append(val)
+        except (OSError, RuntimeError):
             pass
-    try:
-        if home_name := pathlib.Path.home().name:
-            raw_candidates.append(home_name)
-    except (OSError, RuntimeError):
-        pass
     tokens: set[str] = set()
-    for item in raw_candidates:
+    for item in raw:
         _expand_identity_tokens(item, tokens)
     return tuple(sorted(tokens, key=len, reverse=True))
 
 
 def _scrub_passport_text(text: str, *, max_len: int = 160) -> str:
-    """Strip local paths, MAC addresses, serial tags, env vars, and local user/host tokens."""
-    cleaned = _PATH_RE.sub("<path>", _CTRL_CHARS_RE.sub(" ", text).strip())
-    cleaned = _SERIAL_KV_RE.sub("<redacted>", _MAC_RE.sub("<redacted>", cleaned))
+    """Strip paths, MACs, serials, env/home vars, local user/host tokens, and MD delimiters."""
+    cleaned = _CTRL_MD_RE.sub(" ", text).strip()
+    for pat in (_SERIAL_KV_RE, _MAC_RE, _COMPACT_MAC_RE):
+        cleaned = pat.sub("<redacted>", cleaned)
+    cleaned = _EXTRA_PATH_RE.sub("<path>", _scrub_pii_text(cleaned))
     for token in _collect_local_identity_tokens():
         pat = re.compile(rf"(?i)(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])")
         cleaned = pat.sub("<redacted>", cleaned)
@@ -143,6 +137,7 @@ class _StickTracker:
         self._sectors: list[float] = [0.0] * _NUM_SECTORS
         self._armed_vec: tuple[float, float] | None = None
         self._armed_at_s = self._max_snapback_overshoot = 0.0
+        self._snapback_triggered = False
         self._snapback_count = 0
 
     def record(self, raw_x: int, raw_y: int, now_s: float) -> None:
@@ -153,25 +148,32 @@ class _StickTracker:
         elif r >= _STICK_OUTER_THRESHOLD:
             sector = int((math.degrees(math.atan2(y, x)) % 360.0) // 10.0) % _NUM_SECTORS
             self._sectors[sector] = max(self._sectors[sector], r)
-        if self._check_snapback(x, y, now_s):
+        if self._check_snapback(x, y, r, now_s):
             return
         if r > _SNAPBACK_ARM_THRESHOLD:
             self._armed_vec, self._armed_at_s = (x / r, y / r), now_s
+            self._snapback_triggered = False
 
-    def _check_snapback(self, x: float, y: float, now_s: float) -> bool:
+    def _check_snapback(self, x: float, y: float, r: float, now_s: float) -> bool:
         if self._armed_vec is None:
             return False
         elapsed = now_s - self._armed_at_s
         if elapsed < 0.0 or elapsed > _SNAPBACK_WINDOW_S:
-            self._armed_vec = None
+            self._armed_vec, self._snapback_triggered = None, False
             return False
         ux, uy = self._armed_vec
-        opp_proj = -(x * ux + y * uy)
-        if opp_proj > _SNAPBACK_OVERSHOOT_THRESHOLD:
-            self._snapback_count += 1
+        opp_proj, perp = -(x * ux + y * uy), -x * uy + y * ux
+        if opp_proj > _SNAPBACK_OVERSHOOT_THRESHOLD and opp_proj >= abs(perp):
+            if not self._snapback_triggered:
+                self._snapback_count += 1
+                self._snapback_triggered = True
             self._max_snapback_overshoot = max(self._max_snapback_overshoot, opp_proj)
-            self._armed_vec = None
+            if r > _SNAPBACK_ARM_THRESHOLD:
+                self._armed_vec, self._armed_at_s = (x / r, y / r), now_s
+                self._snapback_triggered = False
             return True
+        if self._snapback_triggered:
+            self._armed_vec, self._snapback_triggered = None, False
         return False
 
     def snapshot(self) -> dict[str, Any]:
@@ -205,11 +207,8 @@ def build_actuator_bench_command(step: ActuatorBenchStep) -> OutputCommand:
 
 
 def _evaluate_stick_and_imu_advice(
-    metrics: Mapping[str, Any],
-    connection_mode: ConnectionMode,
-    calibration: ImuCalibration | None,
-    severity: int,
-    advice: list[str],
+    metrics: Mapping[str, Any], connection_mode: ConnectionMode,
+    calibration: ImuCalibration | None, severity: int, advice: list[str],
 ) -> int:
     left, right = metrics["sticks"]["left"], metrics["sticks"]["right"]
     max_drift = max(float(left["center_offset"]), float(right["center_offset"]))
@@ -241,9 +240,7 @@ def _evaluate_stick_and_imu_advice(
 
 
 def _evaluate_health_grade_and_advice(
-    metrics: Mapping[str, Any],
-    connection_mode: ConnectionMode,
-    calibration: ImuCalibration | None,
+    metrics: Mapping[str, Any], connection_mode: ConnectionMode, calibration: ImuCalibration | None,
 ) -> tuple[HealthGrade, list[str]]:
     severity, advice = 0, []
     polling = metrics["polling"]
@@ -283,36 +280,29 @@ class ControllerHealthBench:
 
     def __init__(self, window_size: int = 512) -> None:
         if isinstance(window_size, bool) or not isinstance(window_size, int):
-            raise TypeError(
-                f"window_size must be an int (not bool), got {type(window_size).__name__}"
-            )
+            raise TypeError(f"window_size must be int (not bool), got {type(window_size).__name__}")
         if not 4 <= window_size <= 8192:
             raise ValueError(f"window_size must be in [4, 8192], got {window_size}")
         self._lock = threading.Lock()
         self._hw_dts_ms: deque[float] = deque(maxlen=window_size)
         self._os_jitters_ms: deque[float] = deque(maxlen=window_size)
-        self._prev_sensor_ts: int | None = None
-        self._prev_host_s: float | None = None
-        self._sample_count = 0
+        self._left_stick, self._right_stick = _StickTracker(window_size), _StickTracker(window_size)
         self._connection_mode: ConnectionMode = "usb"
-        self._left_stick = _StickTracker(window_size)
-        self._right_stick = _StickTracker(window_size)
+        self.reset()
 
     def reset(self) -> None:
         """Clear all recorded polling and stick metrics."""
         with self._lock:
             self._hw_dts_ms.clear()
             self._os_jitters_ms.clear()
-            self._prev_sensor_ts = self._prev_host_s = None
+            self._prev_sensor_ts: int | None = None
+            self._prev_host_s: float | None = None
             self._sample_count = 0
             self._left_stick.reset()
             self._right_stick.reset()
 
     def record_sample(
-        self,
-        state: InputState,
-        *,
-        host_monotonic_s: float | None = None,
+        self, state: InputState, *, host_monotonic_s: float | None = None,
         connection_mode: ConnectionMode = "usb",
     ) -> None:
         """Record a parsed InputState sample into rolling polling and stick diagnostics."""
@@ -342,6 +332,7 @@ class ControllerHealthBench:
             return
         delta_ticks = (cur_ts - self._prev_sensor_ts) & 0xFFFFFFFF
         if delta_ticks == 0:
+            self._prev_host_s = None
             return
         hw_dt_ms = delta_ticks / _TICKS_PER_MS
         prev_host = self._prev_host_s
@@ -361,10 +352,11 @@ class ControllerHealthBench:
             sample_count, conn_mode = self._sample_count, self._connection_mode
             left_snap, right_snap = self._left_stick.snapshot(), self._right_stick.snapshot()
         sorted_hw, sorted_jit = sorted(hw_dts), sorted(jitters)
+        p50_ms = _percentile(sorted_hw, 50.0)
         if sorted_hw:
             effective_hz = 1000.0 / (sum(sorted_hw) / len(sorted_hw))
-            drop_thresh = _RF_DROP_MULTIPLIER * float(statistics.median(sorted_hw))
-            rf_drops = sum(1 for dt in sorted_hw if dt > drop_thresh)
+            baseline_ms = min(p50_ms, _percentile(sorted_hw, 25.0))
+            rf_drops = sum(1 for dt in sorted_hw if dt > _RF_DROP_MULTIPLIER * baseline_ms)
             rf_drop_pct = (rf_drops / len(sorted_hw)) * 100.0
         else:
             effective_hz, rf_drops, rf_drop_pct = 0.0, 0, 0.0
@@ -372,8 +364,7 @@ class ControllerHealthBench:
             "sample_count": sample_count, "connection_mode": conn_mode,
             "polling": {
                 "intervals": len(sorted_hw), "effective_hz": round(effective_hz, 2),
-                "p50_ms": round(_percentile(sorted_hw, 50.0), 3),
-                "p95_ms": round(_percentile(sorted_hw, 95.0), 3),
+                "p50_ms": round(p50_ms, 3), "p95_ms": round(_percentile(sorted_hw, 95.0), 3),
                 "p99_ms": round(_percentile(sorted_hw, 99.0), 3),
                 "rf_drop_count": rf_drops, "rf_drop_pct": round(rf_drop_pct, 2),
                 "os_jitter_p95_ms": round(_percentile(sorted_jit, 95.0), 3),
@@ -413,31 +404,46 @@ class ControllerHealthBench:
         }
 
 
-def _format_stick_md_row(label: str, stick: Mapping[str, Any]) -> str:
-    return (
-        f"| {label} | {stick.get('center_offset', 0.0)} ({stick.get('drift_pct', 0.0)}%) | "
-        f"{stick.get('jitter_radius', 0.0)} | {stick.get('sectors_covered', 0)}/36 | "
-        f"{stick.get('circularity_error_pct', 0.0)}% | {stick.get('snapback_count', 0)} "
-        f"(max {stick.get('max_snapback_overshoot', 0.0)}) |"
-    )
+def _as_map(obj: object) -> Mapping[str, Any]:
+    return obj if isinstance(obj, Mapping) else {}
+
+
+def _safe_num(src: Mapping[str, Any], key: str, *, as_int: bool = False) -> int | float:
+    val = src.get(key, 0 if as_int else 0.0)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return 0 if as_int else 0.0
+    return int(val) if as_int else float(val)
 
 
 def _scrub_field(src: Mapping[str, Any], key: str, default: str, max_len: int = 48) -> str:
     return _scrub_passport_text(str(src.get(key, default)), max_len=max_len)
 
 
+def _format_stick_md_row(label: str, stick: Mapping[str, Any]) -> str:
+    off, drift = _safe_num(stick, "center_offset"), _safe_num(stick, "drift_pct")
+    jit = _safe_num(stick, "jitter_radius")
+    secs = _safe_num(stick, "sectors_covered", as_int=True)
+    circ = _safe_num(stick, "circularity_error_pct")
+    snap = _safe_num(stick, "snapback_count", as_int=True)
+    over = _safe_num(stick, "max_snapback_overshoot")
+    return f"| {label} | {off} ({drift}%) | {jit} | {secs}/36 | {circ}% | {snap} (max {over}) |"
+
+
 def format_passport_markdown(passport: Mapping[str, Any]) -> str:
     """Render a Health Lab Passport dictionary as clean Zero-PII GitHub-flavored Markdown."""
-    ctrl, imu = passport.get("controller", {}), passport.get("imu_calibration", {})
-    polling = passport.get("metrics", {}).get("polling", {})
-    sticks = passport.get("metrics", {}).get("sticks", {})
-    drops = f"{polling.get('rf_drop_count', 0)} ({polling.get('rf_drop_pct', 0.0)}%)"
-    p50 = polling.get("p50_ms", 0.0)
-    p95 = polling.get("p95_ms", 0.0)
-    p99 = polling.get("p99_ms", 0.0)
+    ctrl, imu = _as_map(passport.get("controller")), _as_map(passport.get("imu_calibration"))
+    metrics = _as_map(passport.get("metrics"))
+    polling, sticks = _as_map(metrics.get("polling")), _as_map(metrics.get("sticks"))
+    drop_n = _safe_num(polling, "rf_drop_count", as_int=True)
+    drop_p = _safe_num(polling, "rf_drop_pct")
+    p50, p95, p99 = (
+        _safe_num(polling, "p50_ms"), _safe_num(polling, "p95_ms"), _safe_num(polling, "p99_ms"),
+    )
     imu_state = "valid" if imu.get("available") else "fallback"
     bat_st = _scrub_field(ctrl, "battery_status", "unknown", 32)
-    bat = f"{ctrl.get('battery_percent', 0)}% ({bat_st})"
+    bat = f"{_safe_num(ctrl, 'battery_percent', as_int=True)}% ({bat_st})"
+    raw_adv = passport.get("advice")
+    advice_items = raw_adv if isinstance(raw_adv, (list, tuple)) else ()
     lines = [
         "# DualSense Health Lab Passport (Read-Only)", "",
         f"- **Overall Grade**: `{_scrub_field(passport, 'grade', 'unknown', 32)}`",
@@ -447,17 +453,17 @@ def format_passport_markdown(passport: Mapping[str, Any]) -> str:
         f"- **Battery**: {bat}",
         f"- **IMU Calibration**: `{imu_state}` (`{_scrub_field(imu, 'source', 'fallback', 32)}`)",
         "", "## Polling & Link Quality", "", "| Metric | Value |", "| --- | --- |",
-        f"| Effective Rate | {polling.get('effective_hz', 0.0)} Hz |",
+        f"| Effective Rate | {_safe_num(polling, 'effective_hz')} Hz |",
         f"| Interval p50 / p95 / p99 | {p50} / {p95} / {p99} ms |",
-        f"| RF/USB Drops | {drops} |",
-        f"| OS Scheduling Jitter (p95) | {polling.get('os_jitter_p95_ms', 0.0)} ms |",
+        f"| RF/USB Drops | {drop_n} ({drop_p}%) |",
+        f"| OS Scheduling Jitter (p95) | {_safe_num(polling, 'os_jitter_p95_ms')} ms |",
         "", "## Analog Stick Health", "",
         "| Stick | Center Offset | Jitter Radius | Sectors | Circularity Err | Snapback |",
         "| --- | --- | --- | --- | --- | --- |",
-        _format_stick_md_row("Left", sticks.get("left", {})),
-        _format_stick_md_row("Right", sticks.get("right", {})),
+        _format_stick_md_row("Left", _as_map(sticks.get("left"))),
+        _format_stick_md_row("Right", _as_map(sticks.get("right"))),
         "", "## Recommendations", "",
-        *[f"- {_scrub_passport_text(str(a), max_len=240)}" for a in passport.get("advice", [])],
+        *[f"- {_scrub_passport_text(str(a), max_len=240)}" for a in advice_items],
         "", "_Zero-PII export: hardware MAC, serial, user, host, and local paths are omitted._",
     ]
     return "\n".join(lines)
