@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import math
+import contextlib
 import pathlib
 from collections.abc import Callable
 from typing import Any
@@ -13,7 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from dualsense_bridge.audio.channel_test import ChannelTestTarget
 from dualsense_bridge.core.audio_trigger import AudioTriggerStyle, AudioTriggerTarget
+from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.profiles import (
+    ArbitrationSlot,
     ProfileConfigModel,
     TriggerConfigModel,
     sanitize_profile_id,
@@ -33,133 +35,22 @@ from dualsense_bridge.web.http_utils import (
     error_json,
     error_response_for,
     parse_json_object,
+    safe_static_file_response,
     sanitize_error_message,
+    strict_bool,
+    strict_float,
+    strict_int,
+    strict_optional_bool,
+    strict_optional_float,
+    strict_optional_int,
+    strict_optional_str,
+    strict_str,
+    validate_extras_strict,
+    validate_rgb_strict,
+    validate_safe_optional_text,
+    validate_trigger_dict_strict,
 )
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
-
-
-def _is_disallowed_text_char(ch: str) -> bool:
-    cp = ord(ch)
-    return (
-        cp < 0x20
-        or cp == 0x7F
-        or 0x80 <= cp <= 0x9F
-        or 0xD800 <= cp <= 0xDFFF
-        or 0x2028 <= cp <= 0x202E
-        or 0x2066 <= cp <= 0x2069
-    )
-
-
-def _validate_safe_optional_text(
-    value: Any, *, field_name: str, require_non_blank: bool
-) -> str | None:
-    if value is None:
-        return None
-    if type(value) is not str:
-        raise ValueError(f"{field_name} must be a string, got {type(value).__name__}")
-    if any(_is_disallowed_text_char(ch) for ch in value):
-        raise ValueError(
-            f"{field_name} contains disallowed control, bidi, separator, or surrogate characters"
-        )
-    if require_non_blank and not value.strip():
-        raise ValueError(f"{field_name} must not be blank")
-    return value
-
-
-def _strict_int(value: Any, *, field_name: str = "value") -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field_name} must be an integer, got {type(value).__name__}")
-    return value
-
-
-def _strict_optional_int(value: Any, *, field_name: str = "value") -> int | None:
-    if value is None:
-        return None
-    return _strict_int(value, field_name=field_name)
-
-
-def _strict_float(value: Any, *, field_name: str = "value") -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field_name} must be numeric, got {type(value).__name__}")
-    num = float(value)
-    if not math.isfinite(num):
-        raise ValueError(f"{field_name} must be finite")
-    return num
-
-
-def _strict_optional_float(value: Any, *, field_name: str = "value") -> float | None:
-    if value is None:
-        return None
-    return _strict_float(value, field_name=field_name)
-
-
-def _strict_bool(value: Any, *, field_name: str = "value") -> bool:
-    if type(value) is not bool:
-        raise ValueError(f"{field_name} must be a bool, got {type(value).__name__}")
-    return value
-
-
-def _strict_optional_bool(value: Any, *, field_name: str = "value") -> bool | None:
-    if value is None:
-        return None
-    return _strict_bool(value, field_name=field_name)
-
-
-def _strict_optional_str(value: Any, *, field_name: str = "value") -> str | None:
-    if value is None:
-        return None
-    if type(value) is not str:
-        raise ValueError(f"{field_name} must be a string, got {type(value).__name__}")
-    return value
-
-
-def _validate_zones_strict(zones: Any) -> None:
-    if zones is None:
-        return
-    if not isinstance(zones, list) or len(zones) != 10:
-        raise ValueError("trigger.zones must be a list of 10 integers")
-    for idx, item in enumerate(zones):
-        _strict_int(item, field_name=f"trigger.zones[{idx}]")
-
-
-def _validate_trigger_dict_strict(value: Any) -> Any:
-    if value is None or isinstance(value, TriggerConfigModel):
-        return value
-    if not isinstance(value, dict):
-        raise ValueError(f"trigger must be a JSON object, got {type(value).__name__}")
-    for key, item in value.items():
-        if key == "mode":
-            if type(item) is not str:
-                raise ValueError(f"trigger.mode must be a string, got {type(item).__name__}")
-        elif key == "zones":
-            _validate_zones_strict(item)
-        else:
-            _strict_int(item, field_name=f"trigger.{key}")
-    return value
-
-
-def _validate_rgb_strict(value: Any) -> tuple[int, int, int] | None:
-    if value is None:
-        return None
-    if not isinstance(value, (list, tuple)) or len(value) != 3:
-        raise ValueError("lightbar_rgb must be a 3-element list/tuple of ints in 0..255")
-    channels = tuple(_strict_int(c, field_name=f"lightbar_rgb[{i}]") for i, c in enumerate(value))
-    if any(not 0 <= c <= 255 for c in channels):
-        raise ValueError("lightbar_rgb channels must be in 0..255")
-    return (channels[0], channels[1], channels[2])
-
-
-def _validate_extras_strict(value: Any) -> dict[str, int] | None:
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        raise ValueError("extras must be a JSON object mapping mixer keys to integers")
-    cleaned: dict[str, int] = {}
-    for key, item in value.items():
-        if type(key) is not str:
-            raise ValueError("extras keys must be strings")
-        cleaned[key] = _strict_int(item, field_name=f"extras.{key}")
-    return cleaned
 
 
 class ExportRecipeRequest(BaseModel):
@@ -170,43 +61,57 @@ class ExportRecipeRequest(BaseModel):
     profile_id: str | None = None
     left_trigger: TriggerConfigModel | None = None
     right_trigger: TriggerConfigModel | None = None
-    name: str | None = None
-    description: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=240)
     lightbar_rgb: tuple[int, int, int] | None = None
     player_leds: int | None = Field(default=None, ge=0, le=31)
     mute_led: int | None = Field(default=None, ge=0, le=2)
     preserve_audio_haptics: bool | None = None
     extras: dict[str, int] | None = None
 
-    @field_validator("profile_id", "name", "description", mode="before")
+    @field_validator("profile_id", mode="before")
     @classmethod
-    def _val_opt_str(cls, value: Any) -> str | None:
-        return _strict_optional_str(value, field_name="string field")
+    def _val_profile_id(cls, value: Any) -> str | None:
+        return validate_safe_optional_text(value, field_name="profile_id", require_non_blank=False)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _val_name(cls, value: Any) -> str | None:
+        return validate_safe_optional_text(
+            value, field_name="name", require_non_blank=True, max_len=80
+        )
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _val_description(cls, value: Any) -> str | None:
+        return validate_safe_optional_text(
+            value, field_name="description", require_non_blank=False, max_len=240
+        )
 
     @field_validator("left_trigger", "right_trigger", mode="before")
     @classmethod
     def _val_triggers(cls, value: Any) -> Any:
-        return _validate_trigger_dict_strict(value)
+        return validate_trigger_dict_strict(value)
 
     @field_validator("lightbar_rgb", mode="before")
     @classmethod
     def _val_rgb(cls, value: Any) -> tuple[int, int, int] | None:
-        return _validate_rgb_strict(value)
+        return validate_rgb_strict(value)
 
     @field_validator("player_leds", "mute_led", mode="before")
     @classmethod
     def _val_opt_int(cls, value: Any) -> int | None:
-        return _strict_optional_int(value, field_name="integer field")
+        return strict_optional_int(value, field_name="integer field")
 
     @field_validator("preserve_audio_haptics", mode="before")
     @classmethod
     def _val_opt_bool(cls, value: Any) -> bool | None:
-        return _strict_optional_bool(value, field_name="preserve_audio_haptics")
+        return strict_optional_bool(value, field_name="preserve_audio_haptics")
 
     @field_validator("extras", mode="before")
     @classmethod
     def _val_extras(cls, value: Any) -> dict[str, int] | None:
-        return _validate_extras_strict(value)
+        return validate_extras_strict(value)
 
     @model_validator(mode="after")
     def _val_mode_exclusivity(self) -> ExportRecipeRequest:
@@ -245,31 +150,29 @@ class ImportRecipeRequest(BaseModel):
     @field_validator("code", mode="before")
     @classmethod
     def _val_code(cls, value: Any) -> str:
-        if type(value) is not str:
-            raise ValueError(f"code must be a string, got {type(value).__name__}")
-        return value
+        return strict_str(value, field_name="code")
 
     @field_validator("save_as_profile_id", mode="before")
     @classmethod
     def _val_save_id(cls, value: Any) -> str | None:
-        return _strict_optional_str(value, field_name="save_as_profile_id")
+        return strict_optional_str(value, field_name="save_as_profile_id")
 
     @field_validator("name", mode="before")
     @classmethod
     def _val_name(cls, value: Any) -> str | None:
-        return _validate_safe_optional_text(value, field_name="name", require_non_blank=True)
+        return validate_safe_optional_text(value, field_name="name", require_non_blank=True)
 
     @field_validator("description", mode="before")
     @classmethod
     def _val_description(cls, value: Any) -> str | None:
-        return _validate_safe_optional_text(
+        return validate_safe_optional_text(
             value, field_name="description", require_non_blank=False
         )
 
     @field_validator("apply_now", mode="before")
     @classmethod
     def _val_apply_now(cls, value: Any) -> bool:
-        return _strict_bool(value, field_name="apply_now")
+        return strict_bool(value, field_name="apply_now")
 
 
 class ChannelTestRequest(BaseModel):
@@ -285,17 +188,17 @@ class ChannelTestRequest(BaseModel):
     @field_validator("duration_ms", mode="before")
     @classmethod
     def _val_dur(cls, value: Any) -> int:
-        return _strict_int(value, field_name="duration_ms")
+        return strict_int(value, field_name="duration_ms")
 
     @field_validator("gain", mode="before")
     @classmethod
     def _val_gain(cls, value: Any) -> float:
-        return _strict_float(value, field_name="gain")
+        return strict_float(value, field_name="gain")
 
     @field_validator("frequency_hz", mode="before")
     @classmethod
     def _val_freq(cls, value: Any) -> float | None:
-        return _strict_optional_float(value, field_name="frequency_hz")
+        return strict_optional_float(value, field_name="frequency_hz")
 
 
 class AudioTriggerPatchRequest(BaseModel):
@@ -326,17 +229,17 @@ class AudioTriggerPatchRequest(BaseModel):
     @field_validator("enabled", mode="before")
     @classmethod
     def _val_enabled(cls, value: Any) -> bool | None:
-        return _strict_optional_bool(value, field_name="enabled")
+        return strict_optional_bool(value, field_name="enabled")
 
     @field_validator("threshold", "transient_delta", "bt_max_hz", mode="before")
     @classmethod
     def _val_floats(cls, value: Any) -> float | None:
-        return _strict_optional_float(value, field_name="float field")
+        return strict_optional_float(value, field_name="float field")
 
     @field_validator("strength", "cooldown_ms", "pulse_ms", mode="before")
     @classmethod
     def _val_ints(cls, value: Any) -> int | None:
-        return _strict_optional_int(value, field_name="integer field")
+        return strict_optional_int(value, field_name="integer field")
 
 
 class AudioTriggerTestRequest(BaseModel):
@@ -350,7 +253,13 @@ class AudioTriggerTestRequest(BaseModel):
     @field_validator("rms", "peak", mode="before")
     @classmethod
     def _val_levels(cls, value: Any) -> float:
-        return _strict_float(value, field_name="audio level")
+        return strict_float(value, field_name="audio level")
+
+    @model_validator(mode="after")
+    def _val_rms_le_peak(self) -> AudioTriggerTestRequest:
+        if self.rms > self.peak:
+            raise ValueError("rms must be <= peak")
+        return self
 
 
 def _find_profile_by_id(
@@ -363,26 +272,22 @@ def _find_profile_by_id(
 
 
 def _encode_inline_request(req: ExportRecipeRequest) -> str:
+    if req.left_trigger is None or req.right_trigger is None:
+        raise ValueError("Provide either profile_id or both left_trigger and right_trigger")
     kwargs: dict[str, Any] = {}
-    if req.name is not None:
-        kwargs["name"] = req.name
-    if req.description is not None:
-        kwargs["description"] = req.description
-    if req.lightbar_rgb is not None:
-        kwargs["lightbar_rgb"] = req.lightbar_rgb
-    if req.player_leds is not None:
-        kwargs["player_leds"] = req.player_leds
-    if req.mute_led is not None:
-        kwargs["mute_led"] = req.mute_led
-    if req.preserve_audio_haptics is not None:
-        kwargs["preserve_audio_haptics"] = req.preserve_audio_haptics
-    if req.extras is not None:
-        kwargs["extras"] = req.extras
-    return encode_triggers_recipe(
-        req.left_trigger,  # type: ignore[arg-type]
-        req.right_trigger,  # type: ignore[arg-type]
-        **kwargs,
-    )
+    for key in (
+        "name",
+        "description",
+        "lightbar_rgb",
+        "player_leds",
+        "mute_led",
+        "preserve_audio_haptics",
+        "extras",
+    ):
+        val = getattr(req, key)
+        if val is not None:
+            kwargs[key] = val
+    return encode_triggers_recipe(req.left_trigger, req.right_trigger, **kwargs)
 
 
 def _decoded_recipe_to_output(decoded: DecodedRecipe) -> tuple[OutputCommand, bool]:
@@ -409,13 +314,48 @@ def _decoded_recipe_to_output(decoded: DecodedRecipe) -> tuple[OutputCommand, bo
     return cmd, has_led_brightness
 
 
+def _capture_manual_layer(engine: DualSenseWorkbenchEngine) -> tuple[bool, ArbitrationSlot | None]:
+    snap = engine.get_snapshot()
+    active_layers = snap.get("arbitration", {}).get("active_layers", ())
+    had_manual = "MANUAL_LAB" in active_layers
+    arbiter = getattr(engine, "_arbiter", None)
+    slots = getattr(arbiter, "_slots", None)
+    prev_slot = slots.get("MANUAL_LAB") if isinstance(slots, dict) else None
+    if not isinstance(prev_slot, ArbitrationSlot):
+        prev_slot = None
+    return had_manual, prev_slot
+
+
+def _rollback_manual_layer(
+    engine: DualSenseWorkbenchEngine,
+    had_manual: bool,
+    prev_slot: ArbitrationSlot | None,
+) -> None:
+    with contextlib.suppress(OSError, RuntimeError):
+        if not had_manual:
+            engine.clear_manual_override()
+            return
+        arbiter = getattr(engine, "_arbiter", None)
+        if prev_slot is not None and arbiter is not None:
+            arbiter.set_layer(
+                "MANUAL_LAB",
+                prev_slot.command,
+                label=prev_slot.label,
+                explicit_led_brightness=prev_slot.explicit_led_brightness,
+            )
+            engine.flush_output(note="recipe_rollback")
+        else:
+            engine.clear_manual_override()
+
+
 async def _handle_recipe_export(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = ExportRecipeRequest.model_validate(await parse_json_object(request))
         if req.profile_id is not None:
             safe_id = sanitize_profile_id(req.profile_id)
-            profile = _find_profile_by_id(engine.list_profiles(), safe_id)
+            profiles = await asyncio.to_thread(engine.list_profiles)
+            profile = _find_profile_by_id(profiles, safe_id)
             if profile is None:
                 return error_json(f"Profile not found: {safe_id}", status=404)
             code = encode_profile_recipe(profile)
@@ -423,7 +363,41 @@ async def _handle_recipe_export(request: web.Request) -> web.Response:
             code = _encode_inline_request(req)
     except (ValidationError, RecipeValidationError, UnsafeTriggerOpcodeError, ValueError) as exc:
         return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": {"code": code, "length": len(code)}})
+
+
+async def _apply_and_save_recipe(
+    engine: DualSenseWorkbenchEngine,
+    req: ImportRecipeRequest,
+    decoded: DecodedRecipe,
+    cmd: OutputCommand,
+    explicit_led: bool,
+    profile: ProfileConfigModel | None,
+) -> dict[str, Any] | None:
+    had_manual, prev_slot = (
+        _capture_manual_layer(engine) if (req.apply_now and profile is not None) else (False, None)
+    )
+    applied = False
+    try:
+        if req.apply_now:
+            label_name = (req.name or decoded.name)[:32]
+            await asyncio.to_thread(
+                engine.apply_manual_command,
+                cmd,
+                label=f"recipe:{label_name}",
+                explicit_led_brightness=explicit_led,
+            )
+            applied = True
+        if profile is None:
+            return None
+        saved = await asyncio.to_thread(engine.save_custom_profile, profile)
+        return saved.model_dump()
+    except (OSError, RuntimeError):
+        if applied:
+            await asyncio.to_thread(_rollback_manual_layer, engine, had_manual, prev_slot)
+        raise
 
 
 async def _handle_recipe_import(request: web.Request) -> web.Response:
@@ -439,23 +413,12 @@ async def _handle_recipe_import(request: web.Request) -> web.Response:
         )
     except (ValidationError, RecipeValidationError, UnsafeTriggerOpcodeError, ValueError) as exc:
         return error_response_for(exc, status=400)
-
     try:
-        if req.apply_now:
-            label_name = (req.name or decoded.name)[:32]
-            await asyncio.to_thread(
-                engine.apply_manual_command,
-                cmd,
-                label=f"recipe:{label_name}",
-                explicit_led_brightness=explicit_led,
-            )
-        saved_profile: dict[str, Any] | None = None
-        if profile is not None:
-            saved = await asyncio.to_thread(engine.save_custom_profile, profile)
-            saved_profile = saved.model_dump()
-    except OSError as exc:
+        saved_profile = await _apply_and_save_recipe(
+            engine, req, decoded, cmd, explicit_led, profile
+        )
+    except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-
     return web.json_response(
         {
             "ok": True,
@@ -481,7 +444,7 @@ async def _handle_channel_test(request: web.Request) -> web.Response:
         )
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     result = dict(raw_result)
     raw_reason = result.get("reason")
@@ -503,6 +466,8 @@ async def _handle_audio_trigger_update(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(engine.update_audio_trigger_config, patch)
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": status})
 
 
@@ -513,6 +478,8 @@ async def _handle_audio_trigger_test(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(engine.evaluate_audio_trigger_sample, req.rms, req.peak)
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": status})
 
 
@@ -524,7 +491,7 @@ def register_feature_routes(
     """Attach Feature Wave 1 REST routes (DSB1 recipes, channel tests, A2T) and /overlay HUD."""
 
     async def _handle_overlay(_request: web.Request) -> web.StreamResponse:
-        return web.FileResponse(static_dir_fn() / "overlay.html")
+        return safe_static_file_response(static_dir_fn(), "overlay.html")
 
     app.router.add_get("/overlay", _handle_overlay)
     app.router.add_post("/api/profiles/export-recipe", _handle_recipe_export)

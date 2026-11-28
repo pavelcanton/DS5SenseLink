@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import pathlib
 import zipfile
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 from aiohttp import http_exceptions, web
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
+from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.game_scanner import scan_installed_games
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.mods.catalog import ModCatalog, ModTier
@@ -19,8 +20,10 @@ from dualsense_bridge.mods.installer import MAX_ZIP_UPLOAD_BYTES, ModInstaller
 from dualsense_bridge.web.http_utils import (
     error_json,
     error_response_for,
+    is_disallowed_text_char,
     parse_json_object,
     sanitize_error_message,
+    validate_safe_text,
 )
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 
@@ -31,6 +34,7 @@ APP_MOD_INSTALLER_KEY: web.AppKey[ModInstaller] = web.AppKey("mod_installer", Mo
 _MAX_MULTIPART_PARTS = 8
 _MULTIPART_OVERHEAD_BYTES = 65_536
 _MAX_MULTIPART_STREAM_BYTES = MAX_ZIP_UPLOAD_BYTES + _MULTIPART_OVERHEAD_BYTES
+_MAX_UPLOAD_FILENAME_CHARS = 256
 
 
 class _MultipartSizeLimitError(ValueError):
@@ -103,39 +107,85 @@ class _BoundedMultipartStream:
 
 
 class ModDownloadRequest(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     mod_ids: list[str] = Field(min_length=1, max_length=32)
     nexus_api_key: SecretStr | None = Field(default=None, max_length=256)
 
+    @field_validator("mod_ids", mode="before")
+    @classmethod
+    def _val_mod_ids(cls, value: Any) -> list[str]:
+        if not isinstance(value, list) or not 1 <= len(value) <= 32:
+            raise ValueError("mod_ids must be a list of 1 to 32 mod IDs")
+        return [
+            validate_safe_text(
+                item,
+                field_name=f"mod_ids[{idx}]",
+                min_len=1,
+                max_len=64,
+                require_non_blank=True,
+            )
+            for idx, item in enumerate(value)
+        ]
+
+    @field_validator("nexus_api_key", mode="before")
+    @classmethod
+    def _val_api_key(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value() if isinstance(value, SecretStr) else value
+        if type(raw) is not str:
+            raise ValueError("nexus_api_key must be a string")
+        if any(is_disallowed_text_char(ch) for ch in raw):
+            raise ValueError("nexus_api_key contains disallowed control or bidi characters")
+        if len(raw) > 256:
+            raise ValueError("nexus_api_key exceeds maximum length")
+        return raw
+
 
 class ModInstallRequest(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     mod_id: str = Field(min_length=1, max_length=64)
     target_dir: str = Field(min_length=1, max_length=512)
 
+    @field_validator("mod_id", mode="before")
+    @classmethod
+    def _val_mod_id(cls, value: Any) -> str:
+        return validate_safe_text(
+            value, field_name="mod_id", min_len=1, max_len=64, require_non_blank=True
+        )
+
+    @field_validator("target_dir", mode="before")
+    @classmethod
+    def _val_target_dir(cls, value: Any) -> str:
+        return validate_safe_text(
+            value, field_name="target_dir", min_len=1, max_len=512, require_non_blank=True
+        )
+
 
 class ModUninstallRequest(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     mod_id: str = Field(min_length=1, max_length=64)
 
+    @field_validator("mod_id", mode="before")
+    @classmethod
+    def _val_mod_id(cls, value: Any) -> str:
+        return validate_safe_text(
+            value, field_name="mod_id", min_len=1, max_len=64, require_non_blank=True
+        )
 
-async def _handle_mods_catalog(request: web.Request) -> web.Response:
-    catalog = request.app[APP_MOD_CATALOG_KEY]
-    downloader = request.app[APP_MOD_DOWNLOADER_KEY]
-    installer = request.app[APP_MOD_INSTALLER_KEY]
-    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
-    game_id = request.query.get("game_id") or None
-    tier_raw = request.query.get("tier") or None
-    tier: ModTier | None = (
-        "github_release"
-        if tier_raw == "github_release"
-        else "nexusmods"
-        if tier_raw == "nexusmods"
-        else None
-    )
+
+def _build_mods_catalog_data(
+    catalog: ModCatalog,
+    downloader: ModDownloader,
+    installer: ModInstaller,
+    manager: CatalogManager | None,
+    *,
+    game_id: str | None,
+    tier: ModTier | None,
+) -> dict[str, Any]:
     source_map = (
         {str(m["id"]): m["source"] for m in manager.list_mods_dicts()}
         if manager is not None
@@ -152,6 +202,35 @@ async def _handle_mods_catalog(request: web.Request) -> web.Response:
     }
     if manager is not None:
         data["catalog_status"] = manager.get_status()
+    return data
+
+
+async def _handle_mods_catalog(request: web.Request) -> web.Response:
+    catalog = request.app[APP_MOD_CATALOG_KEY]
+    downloader = request.app[APP_MOD_DOWNLOADER_KEY]
+    installer = request.app[APP_MOD_INSTALLER_KEY]
+    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
+    game_id = request.query.get("game_id") or None
+    tier_raw = request.query.get("tier") or None
+    tier: ModTier | None = (
+        "github_release"
+        if tier_raw == "github_release"
+        else "nexusmods"
+        if tier_raw == "nexusmods"
+        else None
+    )
+    try:
+        data = await asyncio.to_thread(
+            _build_mods_catalog_data,
+            catalog,
+            downloader,
+            installer,
+            manager,
+            game_id=game_id,
+            tier=tier,
+        )
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": data})
 
 
@@ -168,8 +247,9 @@ async def _handle_mods_download(request: web.Request) -> web.Response:
 
 async def _read_bounded_part_text(part: aiohttp.BodyPartReader, max_bytes: int = 256) -> str:
     buf = bytearray()
+    chunk_size = max(1024, max_bytes + 1)
     while True:
-        chunk = await part.read_chunk(max_bytes + 1 - len(buf))
+        chunk = await part.read_chunk(chunk_size)
         if not chunk:
             break
         buf.extend(chunk)
@@ -190,6 +270,16 @@ async def _read_bounded_part_bytes(part: aiohttp.BodyPartReader, max_bytes: int)
     return bytes(buf)
 
 
+def _validate_upload_filename(raw_filename: str | None) -> str:
+    if not raw_filename:
+        return "mod.zip"
+    if len(raw_filename) > _MAX_UPLOAD_FILENAME_CHARS or any(
+        is_disallowed_text_char(ch) for ch in raw_filename
+    ):
+        raise ValueError("Invalid filename in ZIP upload")
+    return raw_filename
+
+
 async def _consume_multipart_part(
     part: Any,
     seen_parts: set[str],
@@ -206,30 +296,54 @@ async def _consume_multipart_part(
         bounded.in_part_body = True
     try:
         if part.name == "mod_id":
-            return "mod_id", await _read_bounded_part_text(part, max_bytes=256), b""
-        return "file", part.filename or "mod.zip", await _read_bounded_part_bytes(
-            part, MAX_ZIP_UPLOAD_BYTES
-        )
+            mod_id = await _read_bounded_part_text(part, max_bytes=256)
+            if any(is_disallowed_text_char(ch) for ch in mod_id):
+                raise ValueError("Invalid mod_id in ZIP upload")
+            return "mod_id", mod_id, b""
+        safe_name = _validate_upload_filename(part.filename)
+        return "file", safe_name, await _read_bounded_part_bytes(part, MAX_ZIP_UPLOAD_BYTES)
     finally:
         if bounded is not None:
             bounded.in_part_body = False
 
 
-async def _read_multipart_zip(request: web.Request) -> tuple[str, str, bytes]:
-    if not (request.content_type or "").lower().startswith("multipart/"):
+def _validate_multipart_headers(request: web.Request) -> None:
+    ct_values = request.headers.getall("Content-Type", [])
+    if len(ct_values) != 1 or (request.content_type or "").lower() != "multipart/form-data":
         raise ValueError("Expected multipart/form-data Content-Type for ZIP upload")
+    boundaries: list[str] = []
+    for param in ct_values[0].split(";")[1:]:
+        key, sep, val = param.partition("=")
+        if sep and key.strip().lower() == "boundary":
+            boundaries.append(val.strip().strip('"'))
+    if (
+        len(boundaries) != 1
+        or not boundaries[0]
+        or any(is_disallowed_text_char(ch) for ch in boundaries[0])
+    ):
+        raise ValueError("Invalid multipart upload")
+
+
+async def _open_multipart_reader(
+    request: web.Request,
+) -> tuple[Any, _BoundedMultipartStream | None]:
+    if "multipart" in vars(request):
+        return await request.multipart(), None
+    bounded = _BoundedMultipartStream(
+        request.content,
+        max_total_bytes=_MAX_MULTIPART_STREAM_BYTES,
+        max_overhead_bytes=_MULTIPART_OVERHEAD_BYTES,
+    )
+    reader = aiohttp.MultipartReader(request.headers, cast(aiohttp.StreamReader, bounded))
+    return reader, bounded
+
+
+async def _read_multipart_zip(request: web.Request) -> tuple[str, str, bytes]:
+    _validate_multipart_headers(request)
     if request.content_length is not None and request.content_length > _MAX_MULTIPART_STREAM_BYTES:
         raise _MultipartSizeLimitError("Uploaded ZIP exceeds maximum safety cap")
     try:
-        reader = await request.multipart()
-        bounded: _BoundedMultipartStream | None = None
-        if isinstance(reader, aiohttp.MultipartReader):
-            bounded = _BoundedMultipartStream(
-                reader._content,
-                max_total_bytes=_MAX_MULTIPART_STREAM_BYTES,
-                max_overhead_bytes=_MULTIPART_OVERHEAD_BYTES,
-            )
-            reader._content = bounded  # type: ignore[assignment]
+        reader, bounded = await _open_multipart_reader(request)
         mod_id, filename, payload = "", "", b""
         seen_parts: set[str] = set()
         part_count = 0
@@ -245,8 +359,12 @@ async def _read_multipart_zip(request: web.Request) -> tuple[str, str, bytes]:
                 mod_id = text_val
             else:
                 filename, payload = text_val, raw_val
-    except http_exceptions.HttpProcessingError as exc:
+    except (http_exceptions.HttpProcessingError, RuntimeError, LookupError) as exc:
         raise ValueError("Invalid multipart upload") from exc
+    if "mod_id" not in seen_parts or not mod_id:
+        raise ValueError("Missing mod_id field in ZIP upload")
+    if "file" not in seen_parts:
+        raise ValueError("Missing file field in ZIP upload")
     return mod_id, filename, payload
 
 
@@ -254,18 +372,17 @@ async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
     installer = request.app[APP_MOD_INSTALLER_KEY]
     try:
         mod_id, filename, raw_bytes = await _read_multipart_zip(request)
-        if not mod_id:
-            raise ValueError("Missing mod_id field in ZIP upload")
         rec = await asyncio.to_thread(installer.stage_local_zip, mod_id, filename, raw_bytes)
     except _MultipartSizeLimitError as exc:
         return error_json(sanitize_error_message(exc), status=413)
+    except AssertionError:
+        return error_json("Invalid multipart upload", status=400)
     except (
         ValueError,
         UnicodeDecodeError,
         OSError,
         zipfile.BadZipFile,
         aiohttp.ClientError,
-        AssertionError,
     ) as exc:
         return error_json(sanitize_error_message(exc), status=400)
     return web.json_response({"ok": True, "data": rec.to_dict()})
@@ -299,18 +416,30 @@ async def _handle_mods_uninstall(request: web.Request) -> web.Response:
 
 async def _handle_games_scan(request: web.Request) -> web.Response:
     manager = request.app.get(APP_CATALOG_MANAGER_KEY)
-    if manager is not None:
-        installed = await asyncio.to_thread(scan_installed_games, catalog=manager.games)
-    else:
-        installed = await asyncio.to_thread(scan_installed_games)
+    try:
+        if manager is not None:
+            installed = await asyncio.to_thread(scan_installed_games, catalog=manager.games)
+        else:
+            installed = await asyncio.to_thread(scan_installed_games)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
     return web.json_response(
         {"ok": True, "data": {"installed_games": [g.to_dict() for g in installed]}}
     )
 
 
+def _load_buyers_guide(manager: CatalogManager | None) -> Any:
+    if manager is not None:
+        return manager.buyers_guide
+    return load_json_resource("buyers_guide.json")
+
+
 async def _handle_buyers_guide(request: web.Request) -> web.Response:
     manager = request.app.get(APP_CATALOG_MANAGER_KEY)
-    guide = manager.buyers_guide if manager is not None else load_json_resource("buyers_guide.json")
+    try:
+        guide = await asyncio.to_thread(_load_buyers_guide, manager)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": guide})
 
 
