@@ -43,6 +43,10 @@ class ControllerTransport(Protocol):
     def is_connected(self) -> bool:
         """Return True when the transport handle is open and ready."""
 
+    @property
+    def raw_imu_calibration(self) -> bytes | None:
+        """Return raw Feature Report 0x05 IMU calibration bytes, or None if unavailable."""
+
     def open(self) -> None:
         """Open connection to the controller."""
 

@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from dualsense_bridge.protocol.calibration import build_feature_calibration_report
 from dualsense_bridge.protocol.constants import (
     AUDIO_CONTROL2_DEFAULT,
     AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
@@ -23,6 +24,15 @@ from dualsense_bridge.protocol.reports import (
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
 
 _VALID_WIRE_MODES: frozenset[str] = frozenset({"usb", "bluetooth"})
+_DEFAULT_MOCK_CALIBRATION: bytes = build_feature_calibration_report(sign_bt_crc=True)
+
+
+def _coerce_optional_calibration(raw: bytes | None) -> bytes | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise TypeError(f"raw_imu_calibration must be bytes or None, got {type(raw).__name__}")
+    return bytes(raw)
 
 
 def _validate_wire_mode(wire_mode: ConnectionMode) -> ConnectionMode:
@@ -63,10 +73,16 @@ class MockDualSenseTransport:
         *,
         wire_mode: ConnectionMode = "usb",
         history_limit: int = 64,
+        raw_imu_calibration: bytes | None = None,
     ) -> None:
         validated_mode = _validate_wire_mode(wire_mode)
         if isinstance(history_limit, bool) or history_limit < 1:
             raise ValueError(f"history_limit must be >= 1, got {history_limit!r}")
+        self._raw_imu_calibration: bytes | None = (
+            _DEFAULT_MOCK_CALIBRATION
+            if raw_imu_calibration is None
+            else _coerce_optional_calibration(raw_imu_calibration)
+        )
         self._wire_mode: ConnectionMode = validated_mode
         self._info = DeviceInfo(
             path=f"mock://dualsense/{validated_mode}",
@@ -138,6 +154,17 @@ class MockDualSenseTransport:
     def is_connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    @property
+    def raw_imu_calibration(self) -> bytes | None:
+        with self._lock:
+            return self._raw_imu_calibration
+
+    def set_raw_imu_calibration(self, raw: bytes | None) -> None:
+        """Override or clear the mock Feature Report 0x05 IMU calibration bytes."""
+        coerced = _coerce_optional_calibration(raw)
+        with self._lock:
+            self._raw_imu_calibration = coerced
 
     @property
     def sent_reports(self) -> tuple[SentReportRecord, ...]:

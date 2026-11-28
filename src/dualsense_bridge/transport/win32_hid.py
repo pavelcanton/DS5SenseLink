@@ -105,6 +105,16 @@ def _load_win32_hid_libs() -> _Win32HidLibs:
     return _get_cached_win32_hid_libs()
 
 
+def _extract_bt_feature(data: bytes, min_len: int) -> bytes | None:
+    if len(data) < min_len:
+        return None
+    if verify_bt_crc32(data[:min_len], seed=BT_CRC_SEED_FEATURE_GET):
+        return data[:min_len]
+    if len(data) > min_len and verify_bt_crc32(data, seed=BT_CRC_SEED_FEATURE_GET):
+        return data
+    return None
+
+
 def enumerate_dualsense_hid_devices() -> list[DeviceInfo]:
     """Discover Sony DualSense / Edge gamepad HID collections (sorted USB before Bluetooth)."""
     if sys.platform != "win32":
@@ -158,6 +168,7 @@ class Win32HidTransport:
         self._feature_report_length = 64
         self._hid: Any = None
         self._kernel32: Any = None
+        self._raw_imu_calibration: bytes | None = None
         self._get_last_error: Callable[[], int] = ctypes.get_last_error
 
     @property
@@ -169,6 +180,11 @@ class Win32HidTransport:
     def is_connected(self) -> bool:
         with self._state_lock:
             return self._session is not None and not self._closing
+
+    @property
+    def raw_imu_calibration(self) -> bytes | None:
+        with self._state_lock:
+            return self._raw_imu_calibration
 
     @property
     def output_report_length(self) -> int:
@@ -232,6 +248,7 @@ class Win32HidTransport:
                 self._write_event = session.write_event
                 self._hid = session.hid
                 self._kernel32 = session.kernel32
+                self._raw_imu_calibration = None
                 self._closing = False
                 session.published = True
                 is_bt = self._info.connection_mode == "bluetooth"
@@ -375,12 +392,11 @@ class Win32HidTransport:
         data, _err, _feat_len = self._get_feature_raw_overlapped(report_id, min_len)
         if data is None or len(data) < min_len:
             return None
-        if self.device_info.connection_mode == "bluetooth" and not (
-            verify_bt_crc32(data[:min_len], seed=BT_CRC_SEED_FEATURE_GET)
-            or (len(data) > min_len and verify_bt_crc32(data, seed=BT_CRC_SEED_FEATURE_GET))
-        ):
-            logger.debug("BT Feature 0x%02X failed CRC-32 verification", report_id)
-            return None
+        if self.device_info.connection_mode == "bluetooth":
+            verified = _extract_bt_feature(data, min_len)
+            if verified is None:
+                logger.debug("BT Feature 0x%02X failed CRC-32 verification", report_id)
+            return verified
         return data
 
     def _parse_metadata_updates(self) -> dict[str, str]:
@@ -411,12 +427,20 @@ class Win32HidTransport:
         return updates
 
     def _query_device_metadata(self) -> None:
-        """Best-effort query of Feature 0x09 (MAC) & 0x20 (firmware) to enrich DeviceInfo."""
+        """Best-effort query of Feature 0x09 (MAC), 0x20 (firmware), and USB 0x05 (IMU calib)."""
         updates = self._parse_metadata_updates()
-        if not updates:
+        if updates:
+            with self._state_lock:
+                self._info = replace(self._info, **updates)  # type: ignore[arg-type]
+        if self.device_info.connection_mode == "bluetooth":
             return
-        with self._state_lock:
-            self._info = replace(self._info, **updates)  # type: ignore[arg-type]
+        raw_05 = self._get_feature_report_overlapped(
+            FEATURE_REPORT_CALIBRATION_ID, FEATURE_REPORT_CALIBRATION_SIZE
+        )
+        if raw_05 is not None and raw_05[0] == FEATURE_REPORT_CALIBRATION_ID:
+            with self._state_lock:
+                if self._session is not None and not self._closing:
+                    self._raw_imu_calibration = raw_05[:FEATURE_REPORT_CALIBRATION_SIZE]
 
     def _init_bluetooth_session_locked(self, session: _HidSession) -> OSError | None:
         # Reading Feature Report 0x05 via overlapped IOCTL_HID_GET_FEATURE switches BT DualSense
@@ -432,6 +456,13 @@ class Win32HidTransport:
                 err,
                 feat_len,
             )
+        elif (
+            data[0] == FEATURE_REPORT_CALIBRATION_ID
+            and (calib := _extract_bt_feature(data, FEATURE_REPORT_CALIBRATION_SIZE)) is not None
+        ):
+            with self._state_lock:
+                if self._session is session and not self._closing:
+                    self._raw_imu_calibration = calib
         # Clear PS5 Bluetooth boot lightbar fade animation once (Linux hid-playstation.c)
         raw = build_bt_output_report(OutputCommand(lightbar_fade_out=True), seq=self._bt_seq)
         try:
@@ -511,6 +542,7 @@ class Win32HidTransport:
                     self._handle = None
                     self._read_event = None
                     self._write_event = None
+                    self._raw_imu_calibration = None
                 self._closing = False
                 self._io_cond.notify_all()
 
