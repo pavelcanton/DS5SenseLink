@@ -1,0 +1,311 @@
+/* DualSense Bridge — Flagship PS5 Hardware Craft, Tactile Controls & Micro-Interactions (Strict CSP) */
+
+/* Navigation vs Primary CTA Hierarchy: Frosted Obsidian Capsule + Luminous PS5 Lightbar Seam */
+.tab.active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary-hi) 0%, var(--accent) 55%, #bae6fd 100%);
+  box-shadow: 0 0 10px rgba(86, 204, 242, 0.85);
+}
+
+/* Sculpted Hardware Micro-Headers */
+h3 {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding-left: 0.55rem;
+  border-left: 3px solid var(--primary-hi);
+  color: #7dd3fc;
+}
+
+/* Subtle 140ms Panel Entrance & Tactile Button Detent */
+@keyframes panel-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.tab-panel.active {
+  animation: panel-enter 140ms ease-out;
+}
+
+.btn:hover:not(:disabled) {
+  box-shadow: 0 4px 12px rgba(2, 6, 23, 0.45), inset 0 1px 0 rgba(226, 240, 255, 0.16);
+}
+
+/* Semantic Transport Badges on #pill-device (preserves .pill-* classes) */
+#pill-device[data-conn]::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+#pill-device[data-conn="usb"] {
+  border-color: rgba(16, 185, 129, 0.74);
+  background: rgba(6, 78, 59, 0.36);
+  color: #6ee7b7;
+}
+#pill-device[data-conn="usb"]::before {
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.9);
+}
+
+#pill-device[data-conn="bluetooth"] {
+  border-color: rgba(96, 165, 250, 0.78);
+  background: rgba(30, 58, 138, 0.38);
+  color: #93c5fd;
+}
+#pill-device[data-conn="bluetooth"]::before {
+  background: #60a5fa;
+  box-shadow: 0 0 8px rgba(96, 165, 250, 0.92);
+}
+
+#pill-device[data-conn="mock"] {
+  border-color: rgba(196, 181, 253, 0.68);
+  background: rgba(76, 29, 149, 0.3);
+  color: #ddd6fe;
+}
+#pill-device[data-conn="mock"]::before {
+  background: #c4b5fd;
+  box-shadow: 0 0 7px rgba(196, 181, 253, 0.85);
+}
+
+#pill-device[data-conn="offline"] {
+  border-color: rgba(245, 158, 11, 0.78);
+  background: rgba(120, 53, 15, 0.38);
+  color: #fde68a;
+}
+#pill-device[data-conn="offline"]::before {
+  background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.9);
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+/* DualSense SVG Hardware States (Zero inline styles — SVG attrs + CSS classes) */
+@keyframes mute-amber-pulse {
+  0%, 100% { opacity: 1; filter: drop-shadow(0 0 6px rgba(245, 158, 11, 0.95)); }
+  50% { opacity: 0.42; filter: drop-shadow(0 0 2px rgba(245, 158, 11, 0.45)); }
+}
+
+#ds-svg .led-on {
+  filter: drop-shadow(0 0 4px rgba(226, 240, 255, 0.95));
+}
+
+#ds-svg .mute-on {
+  filter: drop-shadow(0 0 5px rgba(245, 158, 11, 0.9));
+}
+
+#ds-svg .mute-pulse {
+  animation: mute-amber-pulse 1.3s ease-in-out infinite;
+}
+
+#ds-svg .btn-pressed {
+  filter: drop-shadow(0 0 6px rgba(125, 211, 252, 0.95));
+}
+
+#ds-svg.rumble-active {
+  filter: drop-shadow(0 0 12px rgba(86, 204, 242, 0.28));
+}
+
+/* Tactile Filled Range Sliders via data-fill="0".."20" (ZERO JS inline styles) */
+input[type="range"][data-fill="0"]::-webkit-slider-runnable-track { background: #0a1224; }
+input[type="range"][data-fill="1"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 5%, #0a1224 5%, #0a1224 100%); }
+input[type="range"][data-fill="2"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 10%, #0a1224 10%, #0a1224 100%); }
+input[type="range"][data-fill="3"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 15%, #0a1224 15%, #0a1224 100%); }
+input[type="range"][data-fill="4"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 20%, #0a1224 20%, #0a1224 100%); }
+input[type="range"][data-fill="5"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 25%, #0a1224 25%, #0a1224 100%); }
+input[type="range"][data-fill="6"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 30%, #0a1224 30%, #0a1224 100%); }
+input[type="range"][data-fill="7"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 35%, #0a1224 35%, #0a1224 100%); }
+input[type="range"][data-fill="8"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 40%, #0a1224 40%, #0a1224 100%); }
+input[type="range"][data-fill="9"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 45%, #0a1224 45%, #0a1224 100%); }
+input[type="range"][data-fill="10"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 50%, #0a1224 50%, #0a1224 100%); }
+input[type="range"][data-fill="11"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 55%, #0a1224 55%, #0a1224 100%); }
+input[type="range"][data-fill="12"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 60%, #0a1224 60%, #0a1224 100%); }
+input[type="range"][data-fill="13"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 65%, #0a1224 65%, #0a1224 100%); }
+input[type="range"][data-fill="14"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 70%, #0a1224 70%, #0a1224 100%); }
+input[type="range"][data-fill="15"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 75%, #0a1224 75%, #0a1224 100%); }
+input[type="range"][data-fill="16"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 80%, #0a1224 80%, #0a1224 100%); }
+input[type="range"][data-fill="17"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 85%, #0a1224 85%, #0a1224 100%); }
+input[type="range"][data-fill="18"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 90%, #0a1224 90%, #0a1224 100%); }
+input[type="range"][data-fill="19"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 95%, #0a1224 95%, #0a1224 100%); }
+input[type="range"][data-fill="20"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, #0060d6 0%, #56ccf2 100%); }
+
+input[type="range"]:active::-webkit-slider-thumb {
+  transform: scale(1.16);
+  box-shadow: 0 0 0 6px rgba(86, 204, 242, 0.34), 0 2px 10px rgba(2, 6, 23, 0.85);
+}
+
+/* Custom PS5 Checkboxes (Pure CSS — zero external/data URIs) */
+.checkbox-row input[type="checkbox"],
+.mod-check-head input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--panel-deep);
+  border: 1.5px solid var(--border-control);
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.checkbox-row input[type="checkbox"]:hover,
+.mod-check-head input[type="checkbox"]:hover {
+  border-color: var(--accent);
+}
+
+.checkbox-row input[type="checkbox"]:checked,
+.mod-check-head input[type="checkbox"]:checked {
+  background: var(--primary-hi);
+  border-color: #7dd3fc;
+  box-shadow: 0 0 10px rgba(0, 96, 214, 0.45);
+}
+
+.checkbox-row input[type="checkbox"]:checked::after,
+.mod-check-head input[type="checkbox"]:checked::after {
+  content: "";
+  width: 5px;
+  height: 10px;
+  border-right: 2.2px solid #ffffff;
+  border-bottom: 2.2px solid #ffffff;
+  transform: translateY(-1px) rotate(42deg);
+}
+
+/* Pure-CSS Select Chevron (Zero external/data URIs) */
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 2.1rem;
+  background-color: var(--panel-deep);
+  background-image:
+    linear-gradient(45deg, transparent 50%, #a3b5cc 50%),
+    linear-gradient(135deg, #a3b5cc 50%, transparent 50%);
+  background-position:
+    calc(100% - 16px) 52%,
+    calc(100% - 11px) 52%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+@media (forced-colors: active) {
+  .checkbox-row input[type="checkbox"],
+  .mod-check-head input[type="checkbox"],
+  select {
+    -webkit-appearance: auto;
+    appearance: auto;
+    background-image: none;
+  }
+  .checkbox-row input[type="checkbox"]:checked::after,
+  .mod-check-head input[type="checkbox"]:checked::after {
+    display: none;
+  }
+}
+
+/* Segmented Hardware VU Meters, A2T Distinct Ramps & Threshold Marker */
+progress::-webkit-progress-value {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 9px, rgba(5, 8, 17, 0.36) 9px 11px),
+    linear-gradient(90deg, var(--primary-hi) 0%, var(--accent) 44%, #10b981 74%, #f59e0b 92%, #f43f5e 100%);
+}
+
+#a2t-meter-peak::-webkit-progress-value {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 9px, rgba(5, 8, 17, 0.36) 9px 11px),
+    linear-gradient(90deg, #0060d6 0%, #f59e0b 62%, #f43f5e 100%);
+}
+#a2t-meter-peak::-moz-progress-bar {
+  background: linear-gradient(90deg, #0060d6 0%, #f59e0b 62%, #f43f5e 100%);
+}
+
+#a2t-meter-ema::-webkit-progress-value {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 9px, rgba(5, 8, 17, 0.32) 9px 11px),
+    linear-gradient(90deg, #334155 0%, #3b82f6 55%, #56ccf2 100%);
+}
+#a2t-meter-ema::-moz-progress-bar {
+  background: linear-gradient(90deg, #334155 0%, #3b82f6 55%, #56ccf2 100%);
+}
+
+.a2t-thr-scale {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 2px;
+  overflow: visible;
+}
+.a2t-thr-track { stroke: rgba(148, 163, 184, 0.32); stroke-width: 1; }
+.a2t-thr-tick { stroke: rgba(148, 163, 184, 0.45); stroke-width: 1; }
+#a2t-thr-marker { stroke: #fbbf24; stroke-width: 2.2; }
+
+#a2t-active-badge.badge-ok {
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25), 0 0 14px rgba(16, 185, 129, 0.55);
+}
+
+/* Color-Coded VCM & USB Speaker Channel Test Pads */
+#btn-ch-vcm_left { border-color: rgba(86, 204, 242, 0.78); color: #bae6fd; }
+#btn-ch-vcm_right { border-color: rgba(251, 113, 133, 0.78); color: #fecdd3; }
+#btn-ch-vcm_both { border-color: rgba(96, 165, 250, 0.82); color: #dbeafe; }
+#btn-ch-usb_speaker_left,
+#btn-ch-usb_speaker_right {
+  border-color: rgba(245, 158, 11, 0.78);
+  color: #fde68a;
+  background: linear-gradient(180deg, rgba(69, 41, 11, 0.75) 0%, rgba(36, 22, 8, 0.9) 100%);
+}
+
+/* DSB1 Token Vault & Emerald Confirm Save CTA (WCAG AA+ >= 5.4:1) */
+#recipe-code-input {
+  word-break: break-all;
+  background: #050a14;
+  border-color: var(--border-control);
+  box-shadow: inset 0 2px 8px rgba(2, 6, 23, 0.75);
+}
+#recipe-code-input:focus-visible {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 4px rgba(5, 8, 17, 0.92), 0 0 16px rgba(0, 96, 214, 0.45);
+}
+
+#btn-recipe-save {
+  color: #ffffff;
+  background: linear-gradient(180deg, #047857 0%, #065f46 100%);
+  border-color: rgba(110, 231, 183, 0.72);
+  box-shadow: 0 4px 14px rgba(4, 120, 87, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+#btn-recipe-save:hover:not(:disabled) {
+  background: linear-gradient(180deg, #065f46 0%, #064e3b 100%);
+  filter: none;
+}
+
+/* Trigger Lab Mode Parameter Clarity (never disabled — restores on hover/focus) */
+.param-inactive {
+  opacity: 0.62;
+  transition: opacity 0.16s ease;
+}
+.param-inactive:hover,
+.param-inactive:focus-within {
+  opacity: 1;
+}
+.param-active {
+  padding-left: 0.48rem;
+  border-left: 2px solid var(--accent);
+}
+
+/* Reduced Motion: disable all animation/transitions while keeping static active glow */
+@media (prefers-reduced-motion: reduce) {
+  .tab-panel.active,
+  #pill-device[data-conn="offline"]::before,
+  #ds-svg .mute-pulse {
+    animation: none !important;
+  }
+  #ds-svg .mute-pulse {
+    opacity: 1;
+    filter: drop-shadow(0 0 5px rgba(245, 158, 11, 0.9));
+  }
+}

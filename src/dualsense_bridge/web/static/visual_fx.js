@@ -1,0 +1,364 @@
+/* DualSense Bridge — PS5 Reactive FX, HiDPI Curve Renderer, SVG Halo, Slider Fills & Hydration (Strict CSP) */
+"use strict";
+
+(function () {
+  const $ = (id) => document.getElementById(id);
+
+  const MODE_ACTIVE_PARAMS = {
+    off: [],
+    feedback: ["trig-pos", "trig-str", "trig-zones"],
+    weapon: ["trig-pos", "trig-end", "trig-str"],
+    vibration: ["trig-pos", "trig-str", "trig-freq", "trig-zones"],
+    bow: ["trig-pos", "trig-end", "trig-str", "trig-snap"],
+    galloping: ["trig-pos", "trig-end", "trig-freq", "trig-f1", "trig-f2"],
+    machine: ["trig-pos", "trig-end", "trig-freq", "trig-ampa", "trig-ampb", "trig-period"],
+  };
+  const ALL_TRIG_PARAMS = [
+    "trig-pos", "trig-end", "trig-str", "trig-freq", "trig-snap",
+    "trig-f1", "trig-f2", "trig-ampa", "trig-ampb", "trig-period", "trig-zones",
+  ];
+
+  let lastHaloKey = "";
+  let hydratedInitial = false;
+
+  function clampByte(v) {
+    return Math.max(0, Math.min(255, Math.round(Number(v) || 0)));
+  }
+
+  function rgbToHexClamped(r, g, b) {
+    return "#" + [r, g, b].map((v) => clampByte(v).toString(16).padStart(2, "0")).join("");
+  }
+
+  function relativeLuminance(r, g, b) {
+    const lin = (c) => {
+      const s = clampByte(c) / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  }
+
+  function syncCanvasDpr(canvas, logicalW, logicalH) {
+    if (!canvas) return null;
+    const dpr = Math.min(2.5, Math.max(1, Number(window.devicePixelRatio) || 1));
+    const targetW = Math.round(logicalW * dpr);
+    const targetH = Math.round(logicalH * dpr);
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return ctx;
+  }
+
+  function plotSeriesEnhanced(ctx, b, pts, stroke, fillTop, fillMid, dashed) {
+    const coords = pts.map((v, idx) => {
+      const clamped = Math.max(0, Math.min(1, Number(v) || 0));
+      return [b.l + (b.pw * idx) / 9, b.h - b.b - clamped * b.ph, clamped];
+    });
+    ctx.save();
+    if (!dashed && fillTop) {
+      const grad = ctx.createLinearGradient(0, b.t, 0, b.h - b.b);
+      grad.addColorStop(0, fillTop);
+      grad.addColorStop(0.55, fillMid);
+      grad.addColorStop(1, "rgba(7, 12, 24, 0)");
+      ctx.beginPath();
+      ctx.moveTo(coords[0][0], b.h - b.b);
+      coords.forEach(([x, y]) => ctx.lineTo(x, y));
+      ctx.lineTo(coords[coords.length - 1][0], b.h - b.b);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+    if (!dashed) {
+      ctx.strokeStyle = fillTop || stroke;
+      ctx.lineWidth = 6;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      coords.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+      ctx.stroke();
+    }
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = dashed ? 2 : 2.5;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    if (dashed) ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    coords.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = stroke;
+    coords.forEach(([x, y, v]) => {
+      if (v > 0.01) {
+        ctx.beginPath();
+        ctx.arc(x, y, dashed ? 2.4 : 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+    ctx.restore();
+  }
+
+  function drawForceCurveEnhanced(canvas, lPts, rPts, preview, liveL2 = 0, liveR2 = 0) {
+    const w = 460;
+    const h = 190;
+    const ctx = syncCanvasDpr(canvas, w, h);
+    if (!ctx) return;
+    const b = { w, h, l: 34, r: 16, t: 18, b: 32, pw: w - 50, ph: h - 50 };
+    ctx.clearRect(0, 0, w, h);
+
+    // Precision grid & WCAG 2.2 AA #94a3b8 axis labels (7.29:1)
+    ctx.font = "10px ui-monospace, Consolas, monospace";
+    for (let i = 0; i <= 4; i += 1) {
+      const y = b.t + (b.ph * i) / 4;
+      ctx.strokeStyle = i === 4 ? "rgba(148, 163, 184, 0.34)" : "rgba(71, 85, 105, 0.38)";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(b.l, y); ctx.lineTo(b.w - b.r, y); ctx.stroke();
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(String(8 - i * 2), 12, y + 3.5);
+    }
+    for (let z = 0; z < 10; z += 1) {
+      const x = b.l + (b.pw * z) / 9;
+      ctx.strokeStyle = "rgba(51, 65, 85, 0.32)";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(String(z), x - 3, b.h - b.b + 13);
+    }
+
+    plotSeriesEnhanced(ctx, b, lPts, "#56ccf2", "rgba(86, 204, 242, 0.32)", "rgba(0, 96, 214, 0.12)", false);
+    plotSeriesEnhanced(ctx, b, rPts, "#fb7185", "rgba(251, 113, 133, 0.30)", "rgba(225, 29, 72, 0.11)", false);
+    if (preview && Array.isArray(preview.curve)) {
+      plotSeriesEnhanced(ctx, b, preview.curve, preview.side === "left" ? "#bae6fd" : "#fecdd3", null, null, true);
+    }
+
+    // Live L2 / R2 travel cursor needles
+    const drawNeedle = (raw, color, tag, tagY) => {
+      const n = Math.max(0, Math.min(255, Number(raw) || 0));
+      if (n <= 0) return;
+      const ratio = n / 255;
+      const x = b.l + ratio * b.pw;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = "bold 9px ui-monospace, Consolas, monospace";
+      const tx = x > b.w - b.r - 36 ? x - 34 : x + 4;
+      ctx.fillText(`${tag}:${Math.round(ratio * 100)}%`, tx, tagY);
+      ctx.restore();
+    };
+    drawNeedle(liveL2, "#7dd3fc", "L2", b.t + 10);
+    drawNeedle(liveR2, "#fda4af", "R2", b.t + 21);
+
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "11px system-ui";
+    const lbl = preview
+      ? `L2 (Cyan) · R2 (Rose) · Пунктир: превью ${preview.side.toUpperCase()}`
+      : "L2 (Cyan) · R2 (Rose) — Сила 0..8 по 10 зонам хода (0..9)";
+    ctx.fillText(lbl, b.l, b.h - 4);
+  }
+
+  function syncRangeFill(el) {
+    if (!el || el.tagName !== "INPUT" || el.type !== "range") return;
+    const min = Number(el.min === "" ? 0 : el.min);
+    const max = Number(el.max === "" ? 100 : el.max);
+    const val = Number(el.value);
+    const ratio = Number.isFinite(val) && max > min ? Math.max(0, Math.min(1, (val - min) / (max - min))) : 0;
+    const bucket = String(Math.round(ratio * 20));
+    if (el.getAttribute("data-fill") !== bucket) el.setAttribute("data-fill", bucket);
+  }
+
+  function syncAllRangeFills(root = document) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    root.querySelectorAll('input[type="range"]').forEach(syncRangeFill);
+  }
+
+  function syncA2tThresholdMarker() {
+    const thr = $("a2t-threshold");
+    const marker = $("a2t-thr-marker");
+    if (!thr || !marker) return;
+    const v = Number(thr.value);
+    const x = Number.isFinite(v) ? Math.max(2, Math.min(98, v * 100)).toFixed(1) : "35.0";
+    if (marker.getAttribute("x1") !== x) marker.setAttribute("x1", x);
+    if (marker.getAttribute("x2") !== x) marker.setAttribute("x2", x);
+  }
+
+  function syncTriggerLabModeUi() {
+    const modeEl = $("trig-mode");
+    if (!modeEl) return;
+    const activeSet = new Set(MODE_ACTIVE_PARAMS[modeEl.value] || []);
+    ALL_TRIG_PARAMS.forEach((id) => {
+      const inp = $(id);
+      const wrap = inp ? inp.closest("label") : null;
+      if (!wrap) return;
+      const isActive = activeSet.has(id);
+      wrap.classList.toggle("param-active", isActive);
+      wrap.classList.toggle("param-inactive", !isActive);
+    });
+  }
+
+  function updateAmbientHalo(out, connected) {
+    const s0 = $("svg-lb-stop-0");
+    const s1 = $("svg-lb-stop-1");
+    if (!s0 || !s1) return;
+    const rgb = Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3 ? out.lightbar_rgb : [0, 112, 243];
+    const r = clampByte(rgb[0]);
+    const g = clampByte(rgb[1]);
+    const b = clampByte(rgb[2]);
+    const hex = rgbToHexClamped(r, g, b);
+    const isDark = !connected || r + g + b < 18;
+    const lum = relativeLuminance(r, g, b);
+    const op0 = isDark ? "0.02" : (0.28 - lum * 0.14).toFixed(3);
+    const op1 = isDark ? "0.01" : (0.11 - lum * 0.05).toFixed(3);
+    const key = `${hex}:${op0}:${op1}`;
+    if (key === lastHaloKey) return;
+    lastHaloKey = key;
+    s0.setAttribute("stop-color", hex);
+    s0.setAttribute("stop-opacity", op0);
+    s1.setAttribute("stop-color", hex);
+    s1.setAttribute("stop-opacity", op1);
+  }
+
+  function updateSvgHardwareStates(inp, out) {
+    const svg = $("ds-svg");
+    if (!svg) return;
+    const b0 = inp.buttons_0 || 0;
+    const b1 = inp.buttons_1 || 0;
+    const b2 = inp.buttons_2 || 0;
+    const dp = inp.dpad ?? 8;
+
+    const togglePressed = (id, on) => {
+      const node = $(id);
+      if (node) node.classList.toggle("btn-pressed", Boolean(on));
+    };
+    togglePressed("svg-btn-squ", b0 & 0x10);
+    togglePressed("svg-btn-cro", b0 & 0x20);
+    togglePressed("svg-btn-cir", b0 & 0x40);
+    togglePressed("svg-btn-tri", b0 & 0x80);
+    togglePressed("svg-btn-l1", b1 & 0x01);
+    togglePressed("svg-btn-r1", b1 & 0x02);
+    togglePressed("svg-dpad-up", dp === 0 || dp === 1 || dp === 7);
+    togglePressed("svg-dpad-right", dp === 1 || dp === 2 || dp === 3);
+    togglePressed("svg-dpad-down", dp === 3 || dp === 4 || dp === 5);
+    togglePressed("svg-dpad-left", dp === 5 || dp === 6 || dp === 7);
+
+    const createOn = Boolean(b1 & 0x10);
+    const optionsOn = Boolean(b1 & 0x20);
+    const psOn = Boolean(b2 & 0x01);
+    const setFillAndGlow = (id, on, onColor, offColor) => {
+      const node = $(id);
+      if (!node) return;
+      const next = on ? onColor : offColor;
+      if (node.getAttribute("fill") !== next) node.setAttribute("fill", next);
+      node.classList.toggle("btn-pressed", on);
+    };
+    setFillAndGlow("svg-btn-create", createOn, "#56ccf2", "#334155");
+    setFillAndGlow("svg-btn-options", optionsOn, "#56ccf2", "#334155");
+    setFillAndGlow("svg-btn-ps", psOn, "#56ccf2", "#0f172a");
+    togglePressed("svg-ls-dot", b1 & 0x40);
+    togglePressed("svg-rs-dot", b1 & 0x80);
+
+    const rumbling = (Number(out.motor_left) || 0) > 0 || (Number(out.motor_right) || 0) > 0;
+    svg.classList.toggle("rumble-active", rumbling);
+  }
+
+  function hydrateInitialControls(snap) {
+    if (hydratedInitial || !snap) return;
+    hydratedInitial = true;
+    const active = document.activeElement;
+    const setVal = (id, val, lblId = null) => {
+      const el = $(id);
+      if (!el || active === el || val === undefined || val === null) return;
+      el.value = String(val);
+      if (lblId && window.DSB) window.DSB.setText($(lblId), el.value);
+      syncRangeFill(el);
+    };
+    const setChk = (id, val) => {
+      const el = $(id);
+      if (!el || active === el || typeof val !== "boolean") return;
+      el.checked = val;
+    };
+    const out = snap.output || {};
+    if (Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3) {
+      setVal("inp-rgb", rgbToHexClamped(out.lightbar_rgb[0], out.lightbar_rgb[1], out.lightbar_rgb[2]));
+    }
+    setVal("inp-mute-led", out.mute_led);
+    setVal("inp-pled", out.player_leds, "lbl-pled");
+    setChk("inp-preserve-haptics", out.preserve_audio_haptics);
+
+    const audio = snap.audio || {};
+    const hc = audio.haptics_config || {};
+    setVal("hap-hz", hc.crossover_hz, "lbl-hap-hz");
+    setVal("hap-gain", hc.haptics_gain, "lbl-hap-gain");
+    setVal("hap-rumble", hc.rumble_vcm_gain, "lbl-hap-rumble");
+    setChk("hap-a2h", hc.audio_to_haptics_enabled);
+    setChk("hap-r2v", hc.rumble_to_vcm_enabled);
+
+    const mc = audio.mic_dsp_config || {};
+    setVal("mic-hpf", mc.hpf_cutoff_hz, "lbl-mic-hpf");
+    setVal("mic-open", mc.open_threshold_db, "lbl-mic-open");
+    setVal("mic-close", mc.close_threshold_db, "lbl-mic-close");
+    setVal("mic-boost", mc.boost_db, "lbl-mic-boost");
+  }
+
+  function handleSnapshot(evt) {
+    const snap = evt.detail;
+    if (!snap) return;
+    const connected = snap.connected !== false;
+    const out = snap.output || {};
+    const inp = snap.input || {};
+    const arb = snap.arbitration || {};
+    const dev = snap.device || {};
+    const rawMode = String(arb.connection_mode || dev.connection_mode || "").toLowerCase();
+    const connTag = !connected ? "offline" : rawMode === "usb" ? "usb" : rawMode === "bluetooth" ? "bluetooth" : "mock";
+    const devPill = $("pill-device");
+    if (devPill && devPill.getAttribute("data-conn") !== connTag) {
+      devPill.setAttribute("data-conn", connTag);
+    }
+    updateAmbientHalo(out, connected);
+    updateSvgHardwareStates(inp, out);
+    hydrateInitialControls(snap);
+    syncA2tThresholdMarker();
+  }
+
+  window.DSB = window.DSB || {};
+  window.DSB.syncCanvasDpr = syncCanvasDpr;
+  window.DSB.drawForceCurveEnhanced = drawForceCurveEnhanced;
+  window.DSB.syncRangeFill = syncRangeFill;
+  window.DSB.syncAllRangeFills = syncAllRangeFills;
+  window.DSB.syncA2tThresholdMarker = syncA2tThresholdMarker;
+  window.DSB.syncTriggerLabModeUi = syncTriggerLabModeUi;
+
+  document.addEventListener("input", (evt) => {
+    const target = evt.target;
+    if (target && target.tagName === "INPUT" && target.type === "range") {
+      syncRangeFill(target);
+      if (target.id === "a2t-threshold") syncA2tThresholdMarker();
+    }
+  });
+  document.addEventListener("change", (evt) => {
+    const target = evt.target;
+    if (!target) return;
+    if (target.tagName === "INPUT" && target.type === "range") {
+      syncRangeFill(target);
+      if (target.id === "a2t-threshold") syncA2tThresholdMarker();
+    } else if (target.id === "trig-mode" || target.id === "trig-preset") {
+      syncTriggerLabModeUi();
+      syncAllRangeFills($("tab-triggers") || document);
+    }
+  });
+  window.addEventListener("dsb:snapshot", handleSnapshot);
+  window.addEventListener("DOMContentLoaded", () => {
+    syncAllRangeFills();
+    syncTriggerLabModeUi();
+    syncA2tThresholdMarker();
+    if (typeof queueMicrotask === "function") {
+      queueMicrotask(() => {
+        syncAllRangeFills();
+        syncTriggerLabModeUi();
+        syncA2tThresholdMarker();
+      });
+    }
+    if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
+  });
+})();

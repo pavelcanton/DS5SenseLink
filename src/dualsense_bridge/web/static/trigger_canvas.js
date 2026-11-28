@@ -5,13 +5,17 @@
   const $ = (id) => document.getElementById(id);
   const ZONE_COUNT = 10;
   const MAX_FORCE = 8;
+  const LOGICAL_W = 540;
+  const LOGICAL_H = 210;
   const RAMP_ZONES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8];
 
   let zones = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8];
   let activeSide = "right";
   let activeMode = "feedback";
   let focusedZone = 0;
+  let hoveredZone = -1;
   let painting = false;
+  let statusDebounceTimer = null;
   let liveInput = { l2: 0, r2: 0, l2_feedback_status: 0, r2_feedback_status: 0 };
   let liveCurves = { left: Array(10).fill(0), right: Array(10).fill(0) };
   let cachedProfiles = [];
@@ -21,7 +25,9 @@
     Object.entries(props).forEach(([k, v]) => {
       if (k === "className") node.className = v;
       else if (k === "textContent") node.textContent = v;
-      else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
+        node.setAttribute(k, String(v));
+      }
     });
     children.forEach((c) => node.append(c));
     return node;
@@ -38,8 +44,8 @@
     return `0x${n.toString(16).toUpperCase().padStart(2, "0")}`;
   }
 
-  function getCanvasBounds(canvas) {
-    return { w: canvas.width, h: canvas.height, l: 34, r: 16, t: 24, b: 30, pw: canvas.width - 50, ph: canvas.height - 54 };
+  function getCanvasBounds() {
+    return { w: LOGICAL_W, h: LOGICAL_H, l: 38, r: 16, t: 24, b: 32, pw: LOGICAL_W - 54, ph: LOGICAL_H - 56 };
   }
 
   function syncZonesToLabInput(notifyPreview) {
@@ -50,65 +56,149 @@
     const modeSel = $("trig-mode");
     if (modeSel && (activeMode === "feedback" || activeMode === "vibration") && modeSel.value !== activeMode) {
       modeSel.value = activeMode;
+      if (typeof window.DSB.syncTriggerLabModeUi === "function") window.DSB.syncTriggerLabModeUi();
     }
     if (notifyPreview && window.DSB && typeof window.DSB.setLocalTriggerPreview === "function") {
       window.DSB.setLocalTriggerPreview({ side: activeSide, curve: zones.map((z) => z / MAX_FORCE) });
     }
   }
 
+  function drawRoundedTopBar(ctx, x, y, w, h, radius) {
+    if (h <= 0.5) return;
+    const r = Math.min(radius, w / 2, h);
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
+  }
+
+  function sampleZoneEnvelope(ratio) {
+    const pos = Math.max(0, Math.min(ZONE_COUNT - 1, ratio * (ZONE_COUNT - 1)));
+    const lo = Math.floor(pos);
+    const hi = Math.min(ZONE_COUNT - 1, lo + 1);
+    const t = pos - lo;
+    return (zones[lo] * (1 - t) + zones[hi] * t) / MAX_FORCE;
+  }
+
   function drawPainterCanvas() {
     const canvas = $("painter-canvas");
     if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    const b = getCanvasBounds(canvas);
+    const ctx = window.DSB && typeof window.DSB.syncCanvasDpr === "function"
+      ? window.DSB.syncCanvasDpr(canvas, LOGICAL_W, LOGICAL_H)
+      : canvas.getContext("2d");
+    if (!ctx) return;
+    const b = getCanvasBounds();
     const colW = b.pw / ZONE_COUNT;
     ctx.clearRect(0, 0, b.w, b.h);
 
-    // Grid & Y-axis labels (0..8)
-    ctx.strokeStyle = "rgba(51, 65, 85, 0.45)";
-    ctx.fillStyle = "#64748b";
-    ctx.font = "10px system-ui";
-    ctx.lineWidth = 1;
+    // Precision oscilloscope grid & WCAG AA #94a3b8 labels (7.29:1)
+    ctx.font = "10px ui-monospace, Consolas, monospace";
     for (let f = 0; f <= MAX_FORCE; f += 2) {
       const y = b.t + b.ph - (f / MAX_FORCE) * b.ph;
+      ctx.strokeStyle = f === 0 ? "rgba(148, 163, 184, 0.36)" : "rgba(71, 85, 105, 0.38)";
+      ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(b.l, y); ctx.lineTo(b.w - b.r, y); ctx.stroke();
-      ctx.fillText(String(f), 12, y + 3.5);
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(`F${f}`, 10, y + 3.5);
     }
 
-    // 10 interactive zone bars
     const isLeft = activeSide === "left";
-    const fillBase = isLeft ? "rgba(56, 189, 248, 0.34)" : "rgba(244, 63, 94, 0.34)";
-    const strokeBase = isLeft ? "#38bdf8" : "#f43f5e";
+    const strokeBase = isLeft ? "#56ccf2" : "#fb7185";
+    const glowStroke = isLeft ? "rgba(86, 204, 242, 0.28)" : "rgba(251, 113, 133, 0.28)";
+    const activeVal = isLeft ? liveInput.l2 : liveInput.r2;
+    const activeLiveZone = activeVal > 4 ? Math.min(ZONE_COUNT - 1, Math.floor((activeVal / 255) * ZONE_COUNT)) : -1;
+
+    // 10 interactive rounded-top gradient zone bars
+    const centers = [];
     for (let z = 0; z < ZONE_COUNT; z += 1) {
       const x = b.l + z * colW;
       const force = zones[z];
       const barH = (force / MAX_FORCE) * b.ph;
       const barY = b.t + b.ph - barH;
-      if (z === focusedZone) {
-        ctx.fillStyle = "rgba(148, 163, 184, 0.14)";
+      centers.push([x + colW / 2, barY]);
+
+      if (z === activeLiveZone) {
+        ctx.fillStyle = isLeft ? "rgba(86, 204, 242, 0.14)" : "rgba(251, 113, 133, 0.14)";
         ctx.fillRect(x + 1, b.t, colW - 2, b.ph);
       }
-      ctx.fillStyle = fillBase;
-      ctx.fillRect(x + 3, barY, colW - 6, barH);
-      ctx.strokeStyle = strokeBase;
-      ctx.lineWidth = z === focusedZone ? 2.2 : 1.3;
-      ctx.strokeRect(x + 3, barY, colW - 6, Math.max(1, barH));
-
+      if (z === focusedZone || z === hoveredZone) {
+        ctx.fillStyle = z === focusedZone ? "rgba(148, 163, 184, 0.16)" : "rgba(148, 163, 184, 0.09)";
+        ctx.fillRect(x + 1, b.t, colW - 2, b.ph);
+      }
+      if (barH > 0.5) {
+        const grad = ctx.createLinearGradient(0, barY, 0, b.t + b.ph);
+        if (isLeft) {
+          grad.addColorStop(0, "rgba(86, 204, 242, 0.56)");
+          grad.addColorStop(0.55, "rgba(0, 96, 214, 0.34)");
+          grad.addColorStop(1, "rgba(0, 75, 181, 0.12)");
+        } else {
+          grad.addColorStop(0, "rgba(251, 113, 133, 0.56)");
+          grad.addColorStop(0.55, "rgba(225, 29, 72, 0.32)");
+          grad.addColorStop(1, "rgba(159, 18, 57, 0.12)");
+        }
+        drawRoundedTopBar(ctx, x + 4, barY, colW - 8, barH, 4);
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.strokeStyle = strokeBase;
+        ctx.lineWidth = z === focusedZone ? 1.8 : 1.1;
+        ctx.stroke();
+      }
       ctx.fillStyle = z === focusedZone ? "#f8fafc" : "#94a3b8";
-      ctx.font = z === focusedZone ? "bold 10px system-ui" : "10px system-ui";
-      ctx.fillText(String(z), x + colW / 2 - 3, b.h - b.b + 13);
+      ctx.font = z === focusedZone ? "bold 10px ui-monospace, Consolas, monospace" : "10px ui-monospace, Consolas, monospace";
+      ctx.fillText(`Z${z}`, x + colW / 2 - 7, b.h - b.b + 14);
       if (force > 0) {
         ctx.fillStyle = "#e2e8f0";
-        ctx.fillText(String(force), x + colW / 2 - 3, Math.max(b.t + 10, barY - 4));
+        ctx.font = "bold 10px ui-monospace, Consolas, monospace";
+        ctx.fillText(String(force), x + colW / 2 - 3, Math.max(b.t + 11, barY - 8));
       }
     }
+
+    // Continuous luminous force-envelope curve
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.strokeStyle = glowStroke;
+    ctx.lineWidth = 5.5;
+    ctx.beginPath();
+    centers.forEach(([cx, cy], idx) => (idx === 0 ? ctx.moveTo(cx, cy) : ctx.lineTo(cx, cy)));
+    ctx.stroke();
+    ctx.strokeStyle = strokeBase;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    centers.forEach(([cx, cy], idx) => (idx === 0 ? ctx.moveTo(cx, cy) : ctx.lineTo(cx, cy)));
+    ctx.stroke();
+    ctx.restore();
+
+    // Tactile draggable circular control handles with focus/hover halo rings
+    centers.forEach(([cx, cy], z) => {
+      const active = z === focusedZone || z === hoveredZone;
+      ctx.save();
+      if (active) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, z === focusedZone ? 8.5 : 7, 0, Math.PI * 2);
+        ctx.fillStyle = isLeft ? "rgba(86, 204, 242, 0.24)" : "rgba(251, 113, 133, 0.24)";
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(cx, cy, active ? 4.4 : 3.4, 0, Math.PI * 2);
+      ctx.fillStyle = active ? "#ffffff" : strokeBase;
+      ctx.fill();
+      ctx.strokeStyle = active ? strokeBase : "#070c18";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
+    });
 
     // Active applied curve dashed reference
     const applied = isLeft ? liveCurves.left : liveCurves.right;
     if (Array.isArray(applied) && applied.length === ZONE_COUNT) {
       ctx.save();
-      ctx.strokeStyle = isLeft ? "rgba(125, 211, 252, 0.8)" : "rgba(253, 164, 175, 0.8)";
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = isLeft ? "rgba(186, 230, 253, 0.85)" : "rgba(254, 205, 211, 0.85)";
+      ctx.lineWidth = 1.5;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
       applied.forEach((v, idx) => {
@@ -121,58 +211,76 @@
       ctx.restore();
     }
 
-    // Live L2 & R2 travel cursors (tags inside plot area to avoid header collision)
-    const drawTravel = (val, color, label, tagY) => {
-      const ratio = Math.max(0, Math.min(1, Number(val || 0) / 255));
-      const x = b.l + ratio * b.pw;
+    // Live L2 & R2 travel needles with intersection dots & anti-collision tags
+    const l2Ratio = Math.max(0, Math.min(1, Number(liveInput.l2 || 0) / 255));
+    const r2Ratio = Math.max(0, Math.min(1, Number(liveInput.r2 || 0) / 255));
+    const l2X = b.l + l2Ratio * b.pw;
+    const r2X = b.l + r2Ratio * b.pw;
+    const collide = Math.abs(l2X - r2X) < 30;
+    const drawTravel = (ratio, x, color, label, tagY, flipLeft) => {
       ctx.save();
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 1.9;
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.t + b.ph); ctx.stroke();
-      ctx.fillStyle = color;
-      ctx.font = "bold 9px system-ui";
-      ctx.fillText(label, Math.min(b.w - b.r - 18, Math.max(b.l + 2, x + 3)), tagY);
+      const iy = b.t + b.ph - sampleZoneEnvelope(ratio) * b.ph;
+      ctx.beginPath(); ctx.arc(x, iy, 3.6, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
+      ctx.font = "bold 9px ui-monospace, Consolas, monospace";
+      const tx = flipLeft ? Math.max(b.l + 2, x - 20) : Math.min(b.w - b.r - 18, Math.max(b.l + 2, x + 4));
+      ctx.fillText(label, tx, tagY);
       ctx.restore();
     };
-    drawTravel(liveInput.l2, "#38bdf8", "L2", b.t + 11);
-    drawTravel(liveInput.r2, "#fb7185", "R2", b.t + 22);
+    drawTravel(l2Ratio, l2X, "#56ccf2", "L2", b.t + 10, false);
+    drawTravel(r2Ratio, r2X, "#fb7185", "R2", collide ? b.t + 22 : b.t + 10, collide && r2X < l2X);
 
-    // Top-right live feedback status overlay (dedicated header band above b.t)
+    // Header band & bottom legend
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "10px ui-monospace, Consolas, monospace";
-    const fbTxt = `L2 fb:${formatFeedbackByte(liveInput.l2_feedback_status)} | R2 fb:${formatFeedbackByte(liveInput.r2_feedback_status)}`;
-    ctx.fillText(fbTxt, b.l, 14);
-
-    // Bottom legend
+    ctx.fillText(`L2 fb:${formatFeedbackByte(liveInput.l2_feedback_status)} | R2 fb:${formatFeedbackByte(liveInput.r2_feedback_status)}`, b.l, 14);
     ctx.fillStyle = "#94a3b8";
     ctx.font = "10px system-ui";
     ctx.fillText(`Зона ${focusedZone}: сила ${zones[focusedZone]}/8 · Drag/←→/↑↓/0–8`, b.l, b.h - 4);
   }
 
-  function updatePainterStatus(extra = "") {
-    const st = $("painter-status");
-    const base = `Сторона ${activeSide.toUpperCase()} · Зона ${focusedZone} = ${zones[focusedZone]}/8 · L2:${liveInput.l2} (${formatFeedbackByte(liveInput.l2_feedback_status)}) · R2:${liveInput.r2} (${formatFeedbackByte(liveInput.r2_feedback_status)})`;
-    window.DSB.setText(st, extra ? `${base} · ${extra}` : base);
+  function updatePainterStatus(extra = "", immediate = true) {
+    const emit = () => {
+      statusDebounceTimer = null;
+      const st = $("painter-status");
+      const base = `Сторона ${activeSide.toUpperCase()} · Зона ${focusedZone} = ${zones[focusedZone]}/8 · L2:${liveInput.l2} (${formatFeedbackByte(liveInput.l2_feedback_status)}) · R2:${liveInput.r2} (${formatFeedbackByte(liveInput.r2_feedback_status)})`;
+      window.DSB.setText(st, extra ? `${base} · ${extra}` : base);
+    };
+    if (statusDebounceTimer !== null) {
+      clearTimeout(statusDebounceTimer);
+      statusDebounceTimer = null;
+    }
+    if (immediate) emit();
+    else statusDebounceTimer = setTimeout(emit, 120);
   }
 
-  function paintFromPointer(evt) {
-    const canvas = $("painter-canvas");
-    if (!canvas) return;
+  function zoneFromPointer(canvas, evt) {
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / Math.max(1, rect.width);
-    const scaleY = canvas.height / Math.max(1, rect.height);
-    const x = (evt.clientX - rect.left) * scaleX;
-    const y = (evt.clientY - rect.top) * scaleY;
-    const b = getCanvasBounds(canvas);
+    const x = (evt.clientX - rect.left) * (LOGICAL_W / Math.max(1, rect.width));
+    const y = (evt.clientY - rect.top) * (LOGICAL_H / Math.max(1, rect.height));
+    const b = getCanvasBounds();
     const z = Math.max(0, Math.min(ZONE_COUNT - 1, Math.floor(((x - b.l) / b.pw) * ZONE_COUNT)));
     const force = Math.max(0, Math.min(MAX_FORCE, Math.round(((b.t + b.ph - y) / b.ph) * MAX_FORCE)));
+    return { z, force };
+  }
+
+  function paintFromPointer(evt, immediateStatus = false) {
+    const canvas = $("painter-canvas");
+    if (!canvas) return;
+    const { z, force } = zoneFromPointer(canvas, evt);
+    const changedZone = focusedZone !== z;
+    const changedForce = zones[z] !== force;
+    if (!changedZone && !changedForce && hoveredZone === z) return;
     focusedZone = z;
-    if (zones[z] !== force) {
+    hoveredZone = z;
+    if (changedForce) {
       zones[z] = force;
       syncZonesToLabInput(true);
     }
     drawPainterCanvas();
-    updatePainterStatus();
+    updatePainterStatus("", immediateStatus);
   }
 
   function buildPainterCard() {
@@ -181,10 +289,11 @@
     const canvas = el("canvas", {
       id: "painter-canvas",
       className: "painter-canvas",
-      width: "540",
-      height: "210",
+      width: String(LOGICAL_W),
+      height: String(LOGICAL_H),
       tabindex: "0",
       role: "application",
+      "aria-describedby": "painter-status",
       "aria-label": "Интерактивный редактор сопротивления триггера по 10 зонам (0..8). Стрелки влево/вправо выбирают зону, вверх/вниз или цифры 0–8 задают силу.",
     });
     const status = el("div", { id: "painter-status", className: "hint painter-status", role: "status", "aria-live": "polite", textContent: "Перетаскивайте по зонам 0..9 или используйте клавиши ←/→, ↑/↓, 0–8." });
@@ -225,17 +334,36 @@
       if (typeof canvas.setPointerCapture === "function") {
         try { canvas.setPointerCapture(evt.pointerId); } catch (_err) { /* ignore synthetic events */ }
       }
-      paintFromPointer(evt);
+      paintFromPointer(evt, true);
     });
     canvas.addEventListener("pointermove", (evt) => {
-      if (!painting) return;
-      if (evt.pointerType === "mouse" && (evt.buttons & 1) === 0) {
-        painting = false;
+      if (painting) {
+        if (evt.pointerType === "mouse" && (evt.buttons & 1) === 0) {
+          painting = false;
+          updatePainterStatus("", true);
+          return;
+        }
+        paintFromPointer(evt, false);
         return;
       }
-      paintFromPointer(evt);
+      const { z } = zoneFromPointer(canvas, evt);
+      if (hoveredZone !== z) {
+        hoveredZone = z;
+        drawPainterCanvas();
+      }
     });
-    const stopPaint = () => { painting = false; };
+    canvas.addEventListener("pointerleave", () => {
+      if (hoveredZone !== -1) {
+        hoveredZone = -1;
+        drawPainterCanvas();
+      }
+    });
+    const stopPaint = () => {
+      if (painting) {
+        painting = false;
+        updatePainterStatus("", true);
+      }
+    };
     canvas.addEventListener("pointerup", stopPaint);
     canvas.addEventListener("pointercancel", stopPaint);
     canvas.addEventListener("lostpointercapture", stopPaint);
@@ -254,20 +382,20 @@
       evt.preventDefault();
       syncZonesToLabInput(true);
       drawPainterCanvas();
-      updatePainterStatus();
+      updatePainterStatus("", true);
     });
 
     btnRamp.addEventListener("click", () => {
       zones = RAMP_ZONES.slice();
       syncZonesToLabInput(true);
       drawPainterCanvas();
-      updatePainterStatus("Рампа применена");
+      updatePainterStatus("Рампа применена", true);
     });
     btnClear.addEventListener("click", () => {
       zones = Array(ZONE_COUNT).fill(0);
       syncZonesToLabInput(true);
       drawPainterCanvas();
-      updatePainterStatus("Зоны очищены");
+      updatePainterStatus("Зоны очищены", true);
     });
     btnApply.addEventListener("click", window.DSB.safeButtonAction(btnApply, async () => {
       syncZonesToLabInput(false);
@@ -287,7 +415,34 @@
         if (tokens.length === ZONE_COUNT && tokens.every((tok) => /^[0-8]$/.test(tok))) {
           zones = tokens.map((tok) => Number(tok));
           drawPainterCanvas();
-          updatePainterStatus();
+          updatePainterStatus("", true);
+        }
+      });
+    }
+    const labSide = $("trig-side");
+    if (labSide) {
+      labSide.addEventListener("change", () => {
+        if (labSide.value !== activeSide) {
+          activeSide = labSide.value;
+          sideSel.value = activeSide;
+          drawPainterCanvas();
+          updatePainterStatus("", true);
+        }
+      });
+    }
+    const labPreset = $("trig-preset");
+    if (labPreset) {
+      labPreset.addEventListener("change", () => {
+        const p = (window.DSB.presets || {})[labPreset.value];
+        if (!p) return;
+        if (p.mode === "feedback" || p.mode === "vibration") {
+          activeMode = p.mode;
+          modeSel.value = activeMode;
+        }
+        if (Array.isArray(p.zones) && p.zones.length === ZONE_COUNT) {
+          zones = p.zones.map((v) => Math.max(0, Math.min(MAX_FORCE, Math.round(Number(v) || 0))));
+          drawPainterCanvas();
+          updatePainterStatus("", true);
         }
       });
     }
@@ -311,25 +466,34 @@
     });
   }
 
-  async function refreshRecipeProfileSelect() {
+  function renderRecipeProfileSelect(profiles) {
+    cachedProfiles = Array.isArray(profiles) ? profiles : [];
     const sel = $("recipe-export-source");
     if (!sel) return;
-    try {
-      const data = await window.DSB.apiJson("/api/profiles");
-      cachedProfiles = data.profiles || [];
-      if (data.trigger_presets && (!window.DSB.presets || !Object.keys(window.DSB.presets).length)) {
-        window.DSB.presets = data.trigger_presets;
-      }
-      populatePresetSelectors();
-    } catch (_err) {
-      return;
-    }
     const prev = sel.value;
     sel.replaceChildren(el("option", { value: "__inline__", textContent: "Текущие триггеры (Inline)" }));
     cachedProfiles.forEach((p) => {
       sel.append(el("option", { value: p.id, textContent: `Профиль: ${p.name} (${p.id})` }));
     });
     if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+  }
+
+  async function refreshRecipeProfileSelect(forceFetch = false) {
+    if (!forceFetch && Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) {
+      renderRecipeProfileSelect(window.DSB.profiles);
+      populatePresetSelectors();
+      return;
+    }
+    try {
+      const data = await window.DSB.apiJson("/api/profiles");
+      if (data.trigger_presets && (!window.DSB.presets || !Object.keys(window.DSB.presets).length)) {
+        window.DSB.presets = data.trigger_presets;
+      }
+      renderRecipeProfileSelect(data.profiles || []);
+      populatePresetSelectors();
+    } catch (_err) {
+      /* ignore transient fetch failure */
+    }
   }
 
   function buildAbAndRecipeCard() {
@@ -355,7 +519,6 @@
       await applyPair();
     }));
 
-    // DSB1: Recipe Share Bar
     const srcSel = makeSelect("recipe-export-source", [["__inline__", "Текущие триггеры (Inline)"]], "Источник экспорта рецепта");
     const codeBox = el("textarea", {
       id: "recipe-code-input",
@@ -403,21 +566,12 @@
       if (!text) throw new Error("Сначала экспортируйте или вставьте код DSB1:.");
       let copied = false;
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        try {
-          await navigator.clipboard.writeText(text);
-          copied = true;
-        } catch (_err) {
-          copied = false;
-        }
+        try { await navigator.clipboard.writeText(text); copied = true; } catch (_err) { copied = false; }
       }
       if (!copied) {
         codeBox.focus();
         codeBox.select();
-        try {
-          copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy"));
-        } catch (_err) {
-          copied = false;
-        }
+        try { copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); } catch (_err) { copied = false; }
       }
       if (copied) {
         window.DSB.setText(statusOut, "Код DSB1: скопирован в буфер обмена.");
@@ -445,9 +599,9 @@
       const extrasTxt = extrasKeys.length ? ` · HW: ${extrasKeys.join(",")}` : "";
       window.DSB.setText(lenBadge, `OK: ${r.name}`);
       window.DSB.setText(statusOut, `«${r.name}» — L2:${r.left_trigger.mode}, R2:${r.right_trigger.mode}${extrasTxt}${res.saved_profile ? ` · сохранён как ${res.saved_profile.id}` : ""}${res.applied ? " · применён" : ""}`);
-      if (res.saved_profile && typeof window.DSB.reloadProfilesAndGames === "function") {
-        await window.DSB.reloadProfilesAndGames();
-        await refreshRecipeProfileSelect();
+      if (res.saved_profile) {
+        if (typeof window.DSB.reloadProfilesAndGames === "function") await window.DSB.reloadProfilesAndGames();
+        else await refreshRecipeProfileSelect(true);
       }
       window.DSB.showAlert(`Рецепт «${r.name}» ${res.applied ? "применён" : "проверен"}.`);
     };
@@ -501,8 +655,18 @@
       $("painter-fb-badge"),
       `L2 ${formatFeedbackByte(liveInput.l2_feedback_status)} · R2 ${formatFeedbackByte(liveInput.r2_feedback_status)}`,
     );
-    drawPainterCanvas();
+    const trigPanel = $("tab-triggers");
+    if (!trigPanel || !trigPanel.hidden) drawPainterCanvas();
   }
+
+  window.addEventListener("dsb:profiles-loaded", (evt) => {
+    const data = evt.detail || {};
+    renderRecipeProfileSelect(data.profiles || window.DSB.profiles || []);
+    populatePresetSelectors();
+  });
+  window.addEventListener("dsb:tab-change", (evt) => {
+    if (evt.detail && evt.detail.tab === "triggers") drawPainterCanvas();
+  });
 
   window.addEventListener("DOMContentLoaded", () => {
     const host = $("mount-trigger-workbench");
@@ -511,12 +675,9 @@
     host.replaceChildren(grid);
     drawPainterCanvas();
     populatePresetSelectors();
-
-    const presetSel = $("trig-preset");
-    if (presetSel && typeof MutationObserver !== "undefined") {
-      new MutationObserver(() => populatePresetSelectors()).observe(presetSel, { childList: true });
+    if (Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) {
+      renderRecipeProfileSelect(window.DSB.profiles);
     }
-    refreshRecipeProfileSelect();
     window.addEventListener("dsb:snapshot", handleSnapshot);
     if (window.DSB && window.DSB.lastSnapshot) {
       handleSnapshot({ detail: window.DSB.lastSnapshot });

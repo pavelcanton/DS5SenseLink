@@ -6,6 +6,7 @@
   <title>DualSense Bridge — PC Adapter, Mod Hub &amp; Live Haptics Workbench</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/theme_polish.css">
 </head>
 <body>
   <a href="#main-content" class="skip-link">Перейти к основному содержимому</a>
@@ -86,6 +87,9 @@
                   <stop offset="0%" stop-color="#162136"/>
                   <stop offset="100%" stop-color="#070c17"/>
                 </radialGradient>
+                <radialGradient id="ds-lb-ambient" cx="50%" cy="46%" r="54%">
+                  <stop id="svg-lb-stop-0" offset="0%" stop-color="#0070f3" stop-opacity="0.22"/><stop id="svg-lb-stop-1" offset="56%" stop-color="#0070f3" stop-opacity="0.08"/><stop offset="100%" stop-color="#0070f3" stop-opacity="0"/>
+                </radialGradient>
                 <filter id="ds-glow-lb" x="-80%" y="-25%" width="260%" height="150%">
                   <feGaussianBlur stdDeviation="3.4" result="blur"/>
                   <feMerge>
@@ -101,6 +105,7 @@
                   </feMerge>
                 </filter>
               </defs>
+              <ellipse id="svg-lb-halo" cx="220" cy="118" rx="205" ry="96" fill="url(#ds-lb-ambient)"/>
 
               <rect x="36" y="10" width="28" height="17" rx="5" fill="#0b1220" stroke="#334155"/>
               <text x="50" y="22" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">L2</text>
@@ -116,13 +121,14 @@
 
               <path d="M90,46 C62,46 40,76 34,122 L24,206 C20,235 45,250 68,240 L114,191 L326,191 L372,240 C395,250 420,235 416,206 L406,122 C400,76 378,46 350,46 Z"
                     fill="url(#ds-shell)" stroke="#475569" stroke-width="2.2"/>
+              <path d="M94,48 L346,48" fill="none" stroke="#94a3b8" stroke-width="1.1" stroke-linecap="round" opacity="0.48"/>
               <path d="M114,191 L126,144 C132,132 146,129 162,129 L278,129 C294,129 308,132 314,144 L326,191 Z"
                     fill="url(#ds-trim)" stroke="#273549" stroke-width="1.3"/>
               <path d="M52,190 C54,212 62,226 74,230" fill="none" stroke="#334155" stroke-width="1.4" stroke-linecap="round" opacity="0.7"/>
               <path d="M388,190 C386,212 378,226 366,230" fill="none" stroke="#334155" stroke-width="1.4" stroke-linecap="round" opacity="0.7"/>
 
-              <rect x="134" y="61" width="5" height="13" rx="2.5" fill="#334155"/>
-              <rect x="301" y="61" width="5" height="13" rx="2.5" fill="#334155"/>
+              <rect id="svg-btn-create" x="134" y="61" width="5" height="13" rx="2.5" fill="#334155"/>
+              <rect id="svg-btn-options" x="301" y="61" width="5" height="13" rx="2.5" fill="#334155"/>
 
               <path d="M148,53 L292,53 L285,126 C284,129 281,130 278,130 L162,130 C159,130 156,129 155,126 Z"
                     fill="url(#ds-pad)" stroke="#334155" stroke-width="1.8"/>
@@ -132,11 +138,11 @@
 
               <circle id="svg-pled-0" cx="196" cy="121" r="2.8" fill="#334155"/>
               <circle id="svg-pled-1" cx="208" cy="121" r="2.8" fill="#334155"/>
-              <circle id="svg-pled-2" cx="220" cy="121" r="2.8" fill="#e2e8f0" filter="url(#ds-glow-soft)"/>
+              <circle id="svg-pled-2" cx="220" cy="121" r="2.8" fill="#e2e8f0" class="led-on"/>
               <circle id="svg-pled-3" cx="232" cy="121" r="2.8" fill="#334155"/>
               <circle id="svg-pled-4" cx="244" cy="121" r="2.8" fill="#334155"/>
 
-              <circle cx="220" cy="143" r="6" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+              <circle id="svg-btn-ps" cx="220" cy="143" r="6" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
               <rect id="svg-mute-led" x="210" y="156" width="20" height="5.5" rx="2.75" fill="#475569"/>
               <g fill="#334155" opacity="0.75">
                 <circle cx="212" cy="171" r="1.2"/><circle cx="217" cy="171" r="1.2"/><circle cx="223" cy="171" r="1.2"/><circle cx="228" cy="171" r="1.2"/>
@@ -500,7 +506,7 @@
             <div class="metric"><span class="metric-label">Обороты / Пер.</span><strong id="m-tel-rpm">0 / N</strong></div>
             <div class="metric"><span class="metric-label">ABS / TC / HB</span><strong id="m-tel-flags">—</strong></div>
           </div>
-          <div class="rpm-cluster" aria-label="Индикатор оборотов и тормоза">
+          <div class="rpm-cluster" role="group" aria-label="Индикатор оборотов и тормоза">
             <div class="label-head">
               <span class="metric-label">Shift-Light &amp; RPM</span>
               <strong id="m-tel-rpm-pct" class="slider-val">0%</strong>
@@ -604,6 +610,7 @@
               <select id="games-mode-filter">
                 <option value="">Все режимы</option>
                 <option value="native_usb_yield">Native USB Yield</option>
+                <option value="direct_hid_mod_yield">Direct-HID Yield</option>
                 <option value="telemetry">Racing Telemetry</option>
                 <option value="dsx_udp">DSX UDP 6969</option>
                 <option value="profile">Auto-Profile</option>
@@ -711,7 +718,7 @@
             <button id="btn-dsx-reset" type="button" class="btn btn-secondary">Reset (Type 7)</button>
             <button id="btn-dsx-firewall" type="button" class="btn btn-danger">Тест фаервола (0xFE)</button>
           </div>
-          <pre id="dsx-reply-out" class="code-out">Нажмите любую кнопку теста или отправьте UDP JSON на 127.0.0.1:6969.</pre>
+          <pre id="dsx-reply-out" class="code-out" tabindex="0">Нажмите любую кнопку теста или отправьте UDP JSON на 127.0.0.1:6969.</pre>
         </article>
 
         <article class="card">
@@ -730,7 +737,7 @@
           <h2>Гайд покупки DualSense и беспроводного подключения на ПК</h2>
           <span class="badge badge-ok">Топ выбор: BDM-060 (CFI-ZCT2W)</span>
         </div>
-        <div id="guide-summary" class="alert"></div>
+        <div id="guide-summary" class="alert hidden"></div>
         <div class="form-grid mb-1">
           <label>Проверка ревизии по модели / серийному номеру с коробки
             <input id="guide-serial-input" type="text" placeholder="Введите CFI-ZCT2W, AK8CFIZCT2 или серийник напр. G523...">
@@ -772,6 +779,7 @@
   </main>
 
   <script src="/static/app.js" defer></script>
+  <script src="/static/visual_fx.js" defer></script>
   <script src="/static/panels.js" defer></script>
   <script src="/static/catalog_ui.js" defer></script>
   <script src="/static/trigger_canvas.js" defer></script>

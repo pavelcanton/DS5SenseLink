@@ -6,11 +6,16 @@
   const VALID_SECTIONS = new Set(["triggers", "haptics", "gyro", "battery"]);
   const WS_BASE_BACKOFF_MS = 500;
   const WS_MAX_BACKOFF_MS = 15000;
+  const TRIG_W = 320;
+  const TRIG_H = 72;
+  const GYRO_SIZE = 110;
 
   let ws = null;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
+  let hasConnectedOnce = false;
   let batteryHidden = false;
+  let lastLightbarHex = "";
 
   function setText(el, val) {
     if (!el) return;
@@ -24,6 +29,28 @@
 
   function fmtByte(val) {
     return `0x${(Number(val || 0) & 0xff).toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+
+  function clampByte(val) {
+    return Math.max(0, Math.min(255, Math.round(Number(val) || 0)));
+  }
+
+  function rgbToHex(rgb) {
+    const arr = Array.isArray(rgb) && rgb.length >= 3 ? rgb : [0, 112, 209];
+    return "#" + [arr[0], arr[1], arr[2]].map((v) => clampByte(v).toString(16).padStart(2, "0")).join("");
+  }
+
+  function syncCanvasDpr(canvas, logicalW, logicalH) {
+    if (!canvas) return null;
+    const dpr = Math.min(2.5, Math.max(1, Number(window.devicePixelRatio) || 1));
+    const targetW = Math.round(logicalW * dpr);
+    const targetH = Math.round(logicalH * dpr);
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return ctx;
   }
 
   function applyQueryParams() {
@@ -71,16 +98,15 @@
   function drawTriggerCurves(leftCurve, rightCurve, l2Val, r2Val) {
     const canvas = $("ov-trig-canvas");
     if (!canvas || canvas.closest(".hidden")) return;
-    const ctx = canvas.getContext("2d");
-    const w = canvas.width;
-    const h = canvas.height;
+    const ctx = syncCanvasDpr(canvas, TRIG_W, TRIG_H);
+    if (!ctx) return;
     const padX = 10;
     const padY = 8;
-    const pw = w - padX * 2;
-    const ph = h - padY * 2;
-    ctx.clearRect(0, 0, w, h);
+    const pw = TRIG_W - padX * 2;
+    const ph = TRIG_H - padY * 2;
+    ctx.clearRect(0, 0, TRIG_W, TRIG_H);
 
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(padX, padY + ph);
@@ -89,9 +115,12 @@
     ctx.lineTo(padX + pw, padY + ph / 2);
     ctx.stroke();
 
-    const plot = (pts, stroke, fill) => {
+    const plot = (pts, stroke, fillTop, glow) => {
       if (!Array.isArray(pts) || pts.length !== 10) return;
       ctx.save();
+      const grad = ctx.createLinearGradient(0, padY, 0, padY + ph);
+      grad.addColorStop(0, fillTop);
+      grad.addColorStop(1, "rgba(5, 8, 17, 0)");
       ctx.beginPath();
       pts.forEach((v, idx) => {
         const x = padX + (pw * idx) / 9;
@@ -99,44 +128,54 @@
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
+      ctx.strokeStyle = glow;
+      ctx.lineWidth = 4.5;
+      ctx.lineJoin = "round";
+      ctx.stroke();
       ctx.strokeStyle = stroke;
-      ctx.lineWidth = 2.2;
+      ctx.lineWidth = 2.1;
       ctx.stroke();
       ctx.lineTo(padX + pw, padY + ph);
       ctx.lineTo(padX, padY + ph);
       ctx.closePath();
-      ctx.fillStyle = fill;
+      ctx.fillStyle = grad;
       ctx.fill();
       ctx.restore();
     };
-    plot(leftCurve, "#38bdf8", "rgba(56, 189, 248, 0.2)");
-    plot(rightCurve, "#f43f5e", "rgba(244, 63, 94, 0.2)");
+    plot(leftCurve, "#56ccf2", "rgba(86, 204, 242, 0.34)", "rgba(86, 204, 242, 0.24)");
+    plot(rightCurve, "#fb7185", "rgba(251, 113, 133, 0.34)", "rgba(251, 113, 133, 0.24)");
 
-    const drawCursor = (raw, color) => {
+    const drawCursor = (raw, color, glow) => {
       const x = padX + (Math.max(0, Math.min(255, Number(raw || 0))) / 255) * pw;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
+      ctx.save();
+      ctx.strokeStyle = glow;
+      ctx.lineWidth = 4.5;
       ctx.beginPath(); ctx.moveTo(x, padY); ctx.lineTo(x, padY + ph); ctx.stroke();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.9;
+      ctx.beginPath(); ctx.moveTo(x, padY); ctx.lineTo(x, padY + ph); ctx.stroke();
+      ctx.restore();
     };
-    drawCursor(l2Val, "#7dd3fc");
-    drawCursor(r2Val, "#fda4af");
+    drawCursor(l2Val, "#bae6fd", "rgba(86, 204, 242, 0.35)");
+    drawCursor(r2Val, "#fecdd3", "rgba(251, 113, 133, 0.35)");
   }
 
   function drawGyroDot(gyro, accel) {
     const canvas = $("ov-gyro-canvas");
     if (!canvas || canvas.closest(".hidden")) return;
-    const ctx = canvas.getContext("2d");
-    const w = canvas.width;
-    const h = canvas.height;
-    const cx = w / 2;
-    const cy = h / 2;
+    const ctx = syncCanvasDpr(canvas, GYRO_SIZE, GYRO_SIZE);
+    if (!ctx) return;
+    const cx = GYRO_SIZE / 2;
+    const cy = GYRO_SIZE / 2;
     const r = Math.min(cx, cy) - 8;
-    ctx.clearRect(0, 0, w, h);
+    ctx.clearRect(0, 0, GYRO_SIZE, GYRO_SIZE);
 
     ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
-    ctx.lineWidth = 1.2;
-    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
-    ctx.beginPath(); ctx.arc(cx, cy, r * 0.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 1.1;
+    [1, 0.66, 0.33].forEach((scale) => {
+      ctx.beginPath(); ctx.arc(cx, cy, r * scale, 0, Math.PI * 2); ctx.stroke();
+    });
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.26)";
     ctx.beginPath();
     ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy);
     ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r);
@@ -153,9 +192,21 @@
     const dx = cx + nx * (r - 7);
     const dy = cy + ny * (r - 7);
 
-    ctx.fillStyle = "#38bdf8";
-    ctx.beginPath(); ctx.arc(dx, dy, 6, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "#e0f2fe";
+    // Center-to-puck tilt vector tether
+    ctx.strokeStyle = "rgba(86, 204, 242, 0.65)";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(dx, dy); ctx.stroke();
+
+    // Glowing puck
+    const puckHalo = ctx.createRadialGradient(dx, dy, 2, dx, dy, 12);
+    puckHalo.addColorStop(0, "rgba(86, 204, 242, 0.5)");
+    puckHalo.addColorStop(1, "rgba(86, 204, 242, 0)");
+    ctx.fillStyle = puckHalo;
+    ctx.beginPath(); ctx.arc(dx, dy, 12, 0, Math.PI * 2); ctx.fill();
+
+    ctx.fillStyle = "#56ccf2";
+    ctx.beginPath(); ctx.arc(dx, dy, 5.8, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#f0f9ff";
     ctx.lineWidth = 1.5;
     ctx.stroke();
   }
@@ -195,6 +246,13 @@
     const connected = snap.connected !== false;
     const mode = (arb.connection_mode || (snap.device && snap.device.connection_mode) || "offline").toUpperCase();
 
+    const lbHex = connected ? rgbToHex(out.lightbar_rgb) : "#334155";
+    if (lbHex !== lastLightbarHex) {
+      lastLightbarHex = lbHex;
+      const lbFill = $("ov-lb-fill");
+      if (lbFill) lbFill.setAttribute("fill", lbHex);
+    }
+
     setText($("ov-game"), arb.active_game || arb.foreground_exe || "DualSense Bridge");
     setText($("ov-profile"), arb.label ? `${arb.active_source || "DEFAULT"}: ${arb.label}` : (arb.active_source || "DEFAULT"));
     setText($("ov-conn"), connected ? (arb.yield_active ? `YIELD (${mode})` : mode) : "OFFLINE");
@@ -228,9 +286,17 @@
     drawGyroDot(gyro, inp.accel);
   }
 
+  function fetchInitialState() {
+    fetch("/api/state")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((payload) => { if (payload && payload.ok && payload.data) renderSnapshot(payload.data); })
+      .catch(() => {});
+  }
+
   function computeBackoffMs(attempt) {
     const exp = Math.min(WS_MAX_BACKOFF_MS, WS_BASE_BACKOFF_MS * Math.pow(2, attempt));
-    return Math.round(exp * (0.75 + Math.random() * 0.5));
+    const jittered = Math.round(exp * (0.75 + Math.random() * 0.5));
+    return Math.max(WS_BASE_BACKOFF_MS / 2, Math.min(WS_MAX_BACKOFF_MS, jittered));
   }
 
   function scheduleReconnect() {
@@ -238,6 +304,8 @@
     const delay = computeBackoffMs(reconnectAttempt);
     reconnectAttempt += 1;
     setClass($("ov-ws-dot"), "ws-dot dot-warn");
+    setText($("ov-conn"), "RECONNECTING");
+    setClass($("ov-conn"), "hud-pill pill-warn");
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       connectWs();
@@ -251,11 +319,20 @@
     }
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const sock = new WebSocket(`${proto}://${location.host}/ws`);
+    let sock;
+    try {
+      sock = new WebSocket(`${proto}://${location.host}/ws`);
+    } catch (_err) {
+      scheduleReconnect();
+      return;
+    }
     ws = sock;
     sock.addEventListener("open", () => {
+      const isReconnect = hasConnectedOnce;
+      hasConnectedOnce = true;
       reconnectAttempt = 0;
       setClass($("ov-ws-dot"), "ws-dot dot-ok");
+      if (isReconnect) fetchInitialState();
     });
     sock.addEventListener("message", (evt) => {
       try {
@@ -273,10 +350,7 @@
 
   window.addEventListener("DOMContentLoaded", () => {
     applyQueryParams();
-    fetch("/api/state")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((payload) => { if (payload && payload.ok && payload.data) renderSnapshot(payload.data); })
-      .catch(() => {});
+    fetchInitialState();
     connectWs();
   });
 })();

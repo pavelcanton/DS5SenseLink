@@ -9,6 +9,9 @@
 </head>
 <body>
   <main id="hud-root" class="hud-shell" aria-label="DualSense Bridge Live Telemetry Overlay">
+    <svg id="ov-lb-bar" class="ov-lb-bar" viewBox="0 0 320 3" preserveAspectRatio="none" aria-hidden="true">
+      <rect id="ov-lb-fill" width="320" height="3" rx="1.5" fill="#0070D1"/>
+    </svg>
     <header class="hud-head">
       <div class="hud-title-group">
         <span id="ov-ws-dot" class="ws-dot dot-warn" aria-hidden="true"></span>
@@ -31,12 +34,12 @@
           <div class="trig-bars">
             <div class="bar-row">
               <span class="bar-tag tag-l2">L2</span>
-              <progress id="ov-l2-bar" class="bar-l2" max="255" value="0"></progress>
+              <progress id="ov-l2-bar" class="bar-l2" max="255" value="0" aria-label="L2 trigger travel"></progress>
               <span id="ov-l2-val" class="sec-mono">0%</span>
             </div>
             <div class="bar-row">
               <span class="bar-tag tag-r2">R2</span>
-              <progress id="ov-r2-bar" class="bar-r2" max="255" value="0"></progress>
+              <progress id="ov-r2-bar" class="bar-r2" max="255" value="0" aria-label="R2 trigger travel"></progress>
               <span id="ov-r2-val" class="sec-mono">0%</span>
             </div>
           </div>
@@ -51,12 +54,12 @@
           <div class="trig-bars">
             <div class="bar-row">
               <span class="bar-tag tag-l2">VL</span>
-              <progress id="ov-vcm-l" class="bar-vcm" max="1" value="0"></progress>
+              <progress id="ov-vcm-l" class="bar-vcm" max="1" value="0" aria-label="VCM Left haptics RMS"></progress>
               <span id="ov-vcm-l-val" class="sec-mono">0.00</span>
             </div>
             <div class="bar-row">
               <span class="bar-tag tag-r2">VR</span>
-              <progress id="ov-vcm-r" class="bar-vcm" max="1" value="0"></progress>
+              <progress id="ov-vcm-r" class="bar-vcm" max="1" value="0" aria-label="VCM Right haptics RMS"></progress>
               <span id="ov-vcm-r-val" class="sec-mono">0.00</span>
             </div>
           </div>

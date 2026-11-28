@@ -3,13 +3,26 @@
 
 (function () {
   const $ = (id) => document.getElementById(id);
+  const DEFAULT_PROFILE_OPTIONS = [
+    ["default", "Default Balanced"],
+    ["fps_tactical", "FPS Tactical Rifle"],
+    ["racing_abs", "Racing Brake & ABS"],
+    ["bow_adventure", "Bow & Adventure"],
+    ["cyberpunk_2077", "Cyberpunk 2077"],
+    ["spider_man", "Marvel's Spider-Man"],
+    ["tlou_stealth", "TLOU Stealth"],
+    ["gta_action", "GTA Action"],
+    ["horror_tension", "Horror Tension"],
+  ];
 
   function el(tag, props = {}, children = []) {
     const node = document.createElement(tag);
     Object.entries(props).forEach(([k, v]) => {
       if (k === "className") node.className = v;
       else if (k === "textContent") node.textContent = v;
-      else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
+        node.setAttribute(k, String(v));
+      }
     });
     children.forEach((c) => node.append(c));
     return node;
@@ -26,6 +39,18 @@
     const sel = el("select", { id });
     options.forEach(([val, text]) => sel.append(el("option", { value: val, textContent: text })));
     return sel;
+  }
+
+  function syncCustomGameProfileSelect(profiles) {
+    const sel = $("cg-profile");
+    if (!sel) return;
+    const items = Array.isArray(profiles) && profiles.length
+      ? profiles.map((p) => [p.id, `${p.name} (${p.id})`])
+      : DEFAULT_PROFILE_OPTIONS;
+    const prev = sel.value;
+    sel.replaceChildren();
+    items.forEach(([val, text]) => sel.append(el("option", { value: val, textContent: text })));
+    if (prev && items.some(([val]) => val === prev)) sel.value = prev;
   }
 
   function formatSyncTimestamp(ts) {
@@ -57,7 +82,7 @@
     if (typeof window.DSB.reloadProfilesAndGames === "function") tasks.push(window.DSB.reloadProfilesAndGames());
     if (typeof window.DSB.reloadModHub === "function") tasks.push(window.DSB.reloadModHub());
     if (typeof window.DSB.reloadBuyersGuide === "function") tasks.push(window.DSB.reloadBuyersGuide());
-    await Promise.all(tasks);
+    await Promise.allSettled(tasks);
   }
 
   function buildCustomGameDrawer() {
@@ -73,17 +98,7 @@
         ["dsx_udp", "DSX UDP 6969"],
         ["telemetry", "Racing Telemetry"],
       ])),
-      makeField("Профиль триггеров", makeSelect("cg-profile", [
-        ["default", "Default Balanced"],
-        ["fps_tactical", "FPS Tactical Rifle"],
-        ["racing_abs", "Racing Brake & ABS"],
-        ["bow_adventure", "Bow & Adventure"],
-        ["cyberpunk_2077", "Cyberpunk 2077"],
-        ["spider_man", "Marvel's Spider-Man"],
-        ["tlou_stealth", "TLOU Stealth"],
-        ["gta_action", "GTA Action"],
-        ["horror_tension", "Horror Tension"],
-      ])),
+      makeField("Профиль триггеров", makeSelect("cg-profile", DEFAULT_PROFILE_OPTIONS)),
       makeField("Примечание (опц.)", el("input", { id: "cg-notes", type: "text", placeholder: "напр. Нативные триггеры по USB-C" }), true),
     ]);
     const saveBtn = el("button", { id: "btn-add-user-game", type: "button", className: "btn btn-primary", textContent: "Сохранить свою игру" });
@@ -92,6 +107,9 @@
       el("div", { className: "drawer-body" }, [grid, el("div", { className: "btn-row" }, [saveBtn])]),
     ]);
     host.replaceChildren(details);
+    if (window.DSB && Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) {
+      syncCustomGameProfileSelect(window.DSB.profiles);
+    }
 
     saveBtn.addEventListener("click", window.DSB.safeButtonAction(saveBtn, async () => {
       const title = $("cg-title").value.trim();
@@ -141,8 +159,8 @@
         ["rar", ".rar (ручная распаковка)"],
         ["exe", ".exe (без автозапуска)"],
       ])),
-      makeField("Release / API URL (HTTPS)", el("input", { id: "cm-api-url", type: "text", placeholder: "https://api.github.com/repos/owner/repo/releases/latest" }), true),
-      makeField("Страница мода (HTTPS)", el("input", { id: "cm-page-url", type: "text", placeholder: "https://github.com/owner/repo/releases" }), true),
+      makeField("Release / API URL (HTTPS)", el("input", { id: "cm-api-url", type: "url", placeholder: "https://api.github.com/repos/owner/repo/releases/latest" }), true),
+      makeField("Страница мода (HTTPS)", el("input", { id: "cm-page-url", type: "url", placeholder: "https://github.com/owner/repo/releases" }), true),
       makeField("SHA-256 (опц., 64 hex)", el("input", { id: "cm-sha", type: "text", placeholder: "Оставьте пустым для авто-проверки GitHub digest" })),
       makeField("Примечание (опц.)", el("input", { id: "cm-notes", type: "text", placeholder: "Краткое описание установки" })),
     ]);
@@ -208,6 +226,7 @@
   }
 
   async function deleteUserGame(gameId) {
+    if (typeof window.confirm === "function" && !window.confirm(`Удалить пользовательскую игру «${gameId}»?`)) return;
     const status = await window.DSB.apiJson(`/api/catalog/games/${encodeURIComponent(gameId)}`, "DELETE");
     renderCatalogStatus(status);
     await refreshAllCatalogViews();
@@ -215,11 +234,17 @@
   }
 
   async function deleteUserMod(modId) {
+    if (typeof window.confirm === "function" && !window.confirm(`Удалить пользовательский мод «${modId}»?`)) return;
     const status = await window.DSB.apiJson(`/api/catalog/mods/${encodeURIComponent(modId)}`, "DELETE");
     renderCatalogStatus(status);
     await refreshAllCatalogViews();
     window.DSB.showAlert(`Пользовательский мод «${modId}» удалён.`);
   }
+
+  window.addEventListener("dsb:profiles-loaded", (evt) => {
+    const data = evt.detail || {};
+    syncCustomGameProfileSelect(data.profiles || window.DSB.profiles || []);
+  });
 
   window.addEventListener("DOMContentLoaded", () => {
     window.DSB.renderCatalogStatus = renderCatalogStatus;

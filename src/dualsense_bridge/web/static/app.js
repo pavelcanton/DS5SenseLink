@@ -18,14 +18,21 @@ let wsHasConnectedOnce = false;
 let lastConnected = null;
 let lastConnMode = null;
 let lastIsMock = true;
-let policySyncPending = false;
+let policyInFlight = 0;
+let policyGen = 0;
 let mockInFlight = false;
 let mockPending = false;
 let mockThrottleTimer = null;
 let lastMockSentAt = 0;
 let lastCurveKey = "";
 let lastAppliedCurves = { left: Array(10).fill(0), right: Array(10).fill(0) };
+let lastLiveTriggers = { l2: 0, r2: 0 };
 let localTriggerPreview = null;
+
+function finiteNum(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
 
 function setText(el, value) {
   if (!el) return;
@@ -47,6 +54,7 @@ function dismissAlert() {
   const el = $("banner-alert");
   if (!el) return;
   el.classList.add("hidden");
+  setAttr(el, "role", "status");
   setText($("banner-alert-text"), "");
 }
 
@@ -54,6 +62,7 @@ function showAlert(message, kind = "info") {
   const el = $("banner-alert");
   if (!el) return;
   const textEl = $("banner-alert-text");
+  setAttr(el, "role", kind === "error" ? "alert" : "status");
   setText(textEl || el, message);
   const cls = `alert ${kind === "error" ? "alert-error" : kind === "warn" ? "alert-warn" : ""}`.trim();
   setClass(el, cls);
@@ -143,18 +152,23 @@ function safeButtonAction(btnOrId, fn) {
       showAlert(err.message || String(err), "error");
     } finally {
       if (btn) {
-        btn.disabled = btn.id === "btn-apply-output" && lastConnected === false && !lastIsMock;
+        const keepOff =
+          (btn.id === "btn-apply-output" && lastConnected === false && !lastIsMock) ||
+          (typeof window.DSB.shouldKeepDisabled === "function" && Boolean(window.DSB.shouldKeepDisabled(btn)));
+        btn.disabled = keepOff;
       }
     }
   };
 }
 
 function rgbToHex(r, g, b) {
-  return "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+  return "#" + [r, g, b]
+    .map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))).toString(16).padStart(2, "0"))
+    .join("");
 }
 
 function hexToRgb(hex) {
-  const clean = hex.replace("#", "");
+  const clean = String(hex || "").replace("#", "");
   return [
     parseInt(clean.slice(0, 2), 16) || 0,
     parseInt(clean.slice(2, 4), 16) || 0,
@@ -162,76 +176,27 @@ function hexToRgb(hex) {
   ];
 }
 
-function drawCurveGrid(ctx, b) {
-  ctx.strokeStyle = "rgba(51, 65, 85, 0.45)";
-  ctx.fillStyle = "#64748b";
-  ctx.font = "10px system-ui";
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 4; i += 1) {
-    const y = b.t + (b.ph * i) / 4;
-    ctx.beginPath(); ctx.moveTo(b.l, y); ctx.lineTo(b.w - b.r, y); ctx.stroke();
-    ctx.fillText(String(8 - i * 2), 10, y + 3.5);
-  }
-  for (let z = 0; z < 10; z += 1) {
-    const x = b.l + (b.pw * z) / 9;
-    ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
-    ctx.fillText(String(z), x - 3, b.h - b.b + 12);
-  }
-}
-
-function plotCurveSeries(ctx, b, pts, stroke, fillTop, dashed) {
-  const coords = pts.map((v, idx) => [b.l + (b.pw * idx) / 9, b.h - b.b - v * b.ph, v]);
-  ctx.save();
-  if (!dashed && fillTop) {
-    const grad = ctx.createLinearGradient(0, b.t, 0, b.h - b.b);
-    grad.addColorStop(0, fillTop);
-    grad.addColorStop(1, "rgba(9, 14, 26, 0)");
-    ctx.beginPath();
-    ctx.moveTo(coords[0][0], b.h - b.b);
-    coords.forEach(([x, y]) => ctx.lineTo(x, y));
-    ctx.lineTo(coords[coords.length - 1][0], b.h - b.b);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
-  }
-  ctx.strokeStyle = stroke;
-  ctx.lineWidth = dashed ? 2 : 2.6;
-  if (dashed) ctx.setLineDash([6, 4]);
-  ctx.beginPath();
-  coords.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.fillStyle = stroke;
-  coords.forEach(([x, y, v]) => {
-    if (v > 0.01) { ctx.beginPath(); ctx.arc(x, y, dashed ? 2.5 : 3.2, 0, Math.PI * 2); ctx.fill(); }
-  });
-  ctx.restore();
-}
-
-function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview) {
+function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview, force = false) {
   const canvas = $("curve-canvas");
   if (!canvas) return;
+  const trigPanel = $("tab-triggers");
+  if (!force && trigPanel && trigPanel.hidden) return;
   const lPts = Array.isArray(leftCurve) && leftCurve.length === 10 ? leftCurve : Array(10).fill(0);
   const rPts = Array.isArray(rightCurve) && rightCurve.length === 10 ? rightCurve : Array(10).fill(0);
-  const nextKey = JSON.stringify([lPts, rPts, preview]);
-  if (nextKey === lastCurveKey) return;
+  const nextKey = JSON.stringify([lPts, rPts, preview, lastLiveTriggers.l2, lastLiveTriggers.r2]);
+  if (!force && nextKey === lastCurveKey) return;
   lastCurveKey = nextKey;
 
-  const ctx = canvas.getContext("2d");
-  const b = { w: canvas.width, h: canvas.height, l: 32, r: 16, t: 18, b: 30, pw: canvas.width - 48, ph: canvas.height - 48 };
-  ctx.clearRect(0, 0, b.w, b.h);
-  drawCurveGrid(ctx, b);
-  plotCurveSeries(ctx, b, lPts, "#38bdf8", "rgba(56, 189, 248, 0.24)", false);
-  plotCurveSeries(ctx, b, rPts, "#f43f5e", "rgba(244, 63, 94, 0.24)", false);
-  if (preview && Array.isArray(preview.curve)) {
-    plotCurveSeries(ctx, b, preview.curve, preview.side === "left" ? "#7dd3fc" : "#fda4af", null, true);
+  if (typeof window.DSB.drawForceCurveEnhanced === "function") {
+    window.DSB.drawForceCurveEnhanced(canvas, lPts, rPts, preview, lastLiveTriggers.l2, lastLiveTriggers.r2);
+    return;
   }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = "#94a3b8";
   ctx.font = "11px system-ui";
-  const lbl = preview
-    ? `L2 (Cyan) · R2 (Rose) · Пунктир: превью ${preview.side.toUpperCase()}`
-    : "L2 (Cyan) · R2 (Rose) — Сила 0..8 по 10 зонам хода (0..9)";
-  ctx.fillText(lbl, b.l, b.h - 4);
+  ctx.fillText("L2 (Cyan) · R2 (Rose) — Сила 0..8 по 10 зонам хода (0..9)", 32, canvas.height - 6);
 }
 
 function setLocalTriggerPreview(preview) {
@@ -240,33 +205,40 @@ function setLocalTriggerPreview(preview) {
 }
 
 window.DSB = {
-  presets: {}, games: [], mods: [], csrfToken: null, lastSnapshot: null, ws: null,
+  presets: {}, profiles: [], games: [], mods: [], csrfToken: null, lastSnapshot: null, ws: null,
   setText, setClass, setAttr, showAlert, dismissAlert, parseJsonResponse, ensureCsrfToken,
   fetchWithCsrf, apiJson, safeButtonAction, drawForceCurve, setLocalTriggerPreview,
-  renderTelemetrySnapshot: null, renderDsxStats: null,
+  renderTelemetrySnapshot: null, renderDsxStats: null, shouldKeepDisabled: null,
 };
 
 function renderSvgController(inp, out, connected) {
   const svg = $("ds-svg");
   if (svg) svg.classList.toggle("disconnected", !connected);
-  setAttr($("svg-l2-fill"), "width", Math.round(((inp.l2 || 0) / 255) * 76));
-  setAttr($("svg-r2-fill"), "width", Math.round(((inp.r2 || 0) / 255) * 76));
-  setAttr($("svg-ls-dot"), "cx", 155 + Math.round(((inp.lx ?? 128) - 128) / 8));
-  setAttr($("svg-ls-dot"), "cy", 160 + Math.round(((inp.ly ?? 128) - 128) / 8));
-  setAttr($("svg-rs-dot"), "cx", 285 + Math.round(((inp.rx ?? 128) - 128) / 8));
-  setAttr($("svg-rs-dot"), "cy", 160 + Math.round(((inp.ry ?? 128) - 128) / 8));
+  setAttr($("svg-l2-fill"), "width", Math.round((Math.max(0, Math.min(255, finiteNum(inp.l2))) / 255) * 76));
+  setAttr($("svg-r2-fill"), "width", Math.round((Math.max(0, Math.min(255, finiteNum(inp.r2))) / 255) * 76));
+  setAttr($("svg-ls-dot"), "cx", 155 + Math.round((finiteNum(inp.lx, 128) - 128) / 8));
+  setAttr($("svg-ls-dot"), "cy", 160 + Math.round((finiteNum(inp.ly, 128) - 128) / 8));
+  setAttr($("svg-rs-dot"), "cx", 285 + Math.round((finiteNum(inp.rx, 128) - 128) / 8));
+  setAttr($("svg-rs-dot"), "cy", 160 + Math.round((finiteNum(inp.ry, 128) - 128) / 8));
 
-  const rgb = out.lightbar_rgb || [0, 112, 243];
+  const rgb = Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3 ? out.lightbar_rgb : [0, 112, 243];
   const hexColor = rgbToHex(rgb[0], rgb[1], rgb[2]);
   setAttr($("svg-lightbar-l"), "stroke", hexColor);
   setAttr($("svg-lightbar-r"), "stroke", hexColor);
   const pled = out.player_leds ?? 4;
   for (let i = 0; i < 5; i += 1) {
-    setAttr($(`svg-pled-${i}`), "fill", (pled & (1 << i)) ? "#e2e8f0" : "#334155");
+    const led = $(`svg-pled-${i}`);
+    const on = Boolean(pled & (1 << i));
+    setAttr(led, "fill", on ? "#e2e8f0" : "#334155");
+    if (led) led.classList.toggle("led-on", on);
   }
-  const muteColors = ["#475569", "#f59e0b", "#38bdf8"];
   const effectiveMute = out.mute_led ? out.mute_led : (inp.mic_muted ? 1 : 0);
-  setAttr($("svg-mute-led"), "fill", muteColors[effectiveMute] || "#475569");
+  const muteEl = $("svg-mute-led");
+  setAttr(muteEl, "fill", effectiveMute > 0 ? "#f59e0b" : "#475569");
+  if (muteEl) {
+    muteEl.classList.toggle("mute-on", effectiveMute > 0);
+    muteEl.classList.toggle("mute-pulse", effectiveMute === 2);
+  }
 
   const b0 = inp.buttons_0 || 0;
   setAttr($("svg-btn-squ"), "fill", (b0 & 0x10) ? "#c084fc" : "#1e293b");
@@ -285,8 +257,8 @@ function renderSvgController(inp, out, connected) {
 
   const t0 = inp.touch_0;
   if (t0 && t0.active) {
-    setAttr($("svg-touch-0"), "cx", 156 + Math.round((Math.min(1919, Math.max(0, t0.x || 0)) / 1919) * 128));
-    setAttr($("svg-touch-0"), "cy", 60 + Math.round((Math.min(1079, Math.max(0, t0.y || 0)) / 1079) * 58));
+    setAttr($("svg-touch-0"), "cx", 156 + Math.round((Math.min(1919, Math.max(0, finiteNum(t0.x))) / 1919) * 128));
+    setAttr($("svg-touch-0"), "cy", 60 + Math.round((Math.min(1079, Math.max(0, finiteNum(t0.y))) / 1079) * 58));
     setAttr($("svg-touch-0"), "opacity", "1");
   } else {
     setAttr($("svg-touch-0"), "opacity", "0");
@@ -297,29 +269,19 @@ function renderLiveHapticsStatus(live) {
   const badge = $("live-hap-badge");
   const errEl = $("live-hap-error");
   if (live.pause_reason === "device_reconnecting" || live.reconnecting) {
-    setText(badge, "Переподключение");
-    setClass(badge, "badge badge-warn");
+    setText(badge, "Переподключение"); setClass(badge, "badge badge-warn");
   } else if (live.paused) {
-    setText(badge, `Пауза (${live.pause_reason || "yield"})`);
-    setClass(badge, "badge badge-warn");
+    setText(badge, `Пауза (${live.pause_reason || "yield"})`); setClass(badge, "badge badge-warn");
   } else if (live.running) {
-    setText(badge, `LIVE: ${live.sink_mode || "active"}`);
-    setClass(badge, "badge badge-ok");
+    setText(badge, `LIVE: ${live.sink_mode || "active"}`); setClass(badge, "badge badge-ok");
   } else if (live.last_error) {
-    setText(badge, "Ошибка");
-    setClass(badge, "badge badge-error");
+    setText(badge, "Ошибка"); setClass(badge, "badge badge-error");
   } else {
-    setText(badge, "Остановлен");
-    setClass(badge, "badge badge-info");
+    setText(badge, "Остановлен"); setClass(badge, "badge badge-info");
   }
   if (!errEl) return;
-  if (live.last_error) {
-    setText(errEl, live.last_error);
-    errEl.classList.remove("hidden");
-  } else if (!errEl.classList.contains("hidden")) {
-    setText(errEl, "");
-    errEl.classList.add("hidden");
-  }
+  if (live.last_error) { setText(errEl, live.last_error); errEl.classList.remove("hidden"); }
+  else if (!errEl.classList.contains("hidden")) { setText(errEl, ""); errEl.classList.add("hidden"); }
 }
 
 function renderAudioSnapshot(audio) {
@@ -330,28 +292,32 @@ function renderAudioSnapshot(audio) {
   setAttr(lbEl, "title", lbMode);
   setAttr(lbEl, "data-mode", lbMode);
   const warnEl = $("loopback-warning");
-  if (lb.warning) {
-    setText(warnEl, lb.warning);
-    warnEl.classList.remove("hidden");
-  } else if (!warnEl.classList.contains("hidden")) {
-    warnEl.classList.add("hidden");
+  if (warnEl) {
+    if (lb.warning) {
+      setText(warnEl, lb.warning);
+      warnEl.classList.remove("hidden");
+    } else if (!warnEl.classList.contains("hidden")) {
+      warnEl.classList.add("hidden");
+    }
   }
 
-  const vcm = audio.vcm_rms || [0, 0];
-  setText($("m-vcm-l"), Number(vcm[0]).toFixed(3));
-  setText($("m-vcm-r"), Number(vcm[1]).toFixed(3));
+  const vcm = Array.isArray(audio.vcm_rms) ? audio.vcm_rms : [0, 0];
+  setText($("m-vcm-l"), finiteNum(vcm[0]).toFixed(3));
+  setText($("m-vcm-r"), finiteNum(vcm[1]).toFixed(3));
   if (audio.last_bt_tlv_0x12_hex) setText($("bt-tlv-hex"), audio.last_bt_tlv_0x12_hex);
 
   const live = audio.live_haptics || {};
   renderLiveHapticsStatus(live);
-  const rmsL = Number(live.rms_left || 0);
-  const rmsR = Number(live.rms_right || 0);
+  const rmsL = Math.max(0, finiteNum(live.rms_left));
+  const rmsR = Math.max(0, finiteNum(live.rms_right));
   setText($("m-live-l"), rmsL.toFixed(3));
   setText($("m-live-r"), rmsR.toFixed(3));
   const cL = Math.min(1, rmsL);
   const cR = Math.min(1, rmsR);
-  if ($("meter-vcm-l").value !== cL) $("meter-vcm-l").value = cL;
-  if ($("meter-vcm-r").value !== cR) $("meter-vcm-r").value = cR;
+  const mL = $("meter-vcm-l");
+  const mR = $("meter-vcm-r");
+  if (mL && mL.value !== cL) mL.value = cL;
+  if (mR && mR.value !== cR) mR.value = cR;
   setText($("m-live-frames"), live.frames_processed || 0);
   setText($("m-live-bt"), live.bt_packets_sent || 0);
 
@@ -393,9 +359,9 @@ function renderDeviceMeta(dev) {
   }
 }
 
-function syncPolicyControlsFromSnapshot(arb, connMode, isMock) {
-  if (policySyncPending) return;
-  const active = document.activeElement;
+function syncPolicyControlsFromSnapshot(arb, connMode, isMock, force = false) {
+  if (!force && policyInFlight > 0) return;
+  const active = force ? null : document.activeElement;
   const setChk = (id, val) => {
     const el = $(id);
     if (el && active !== el && el.checked !== val) el.checked = val;
@@ -435,10 +401,8 @@ function announceConnectionTransitions(connected, connMode) {
 
 function renderConnectionAndYieldStatus(connected, connMode, arb, isMock) {
   const devPill = $("pill-device");
-  if (!connected) {
-    setText(devPill, "Отключён · поиск…");
-    setClass(devPill, "pill pill-warn");
-  } else {
+  if (!connected) { setText(devPill, "Отключён · поиск…"); setClass(devPill, "pill pill-warn"); }
+  else {
     setText(devPill, `Связь: ${connMode.toUpperCase()}`);
     setClass(devPill, connMode === "usb" || connMode === "bluetooth" ? "pill pill-ok" : "pill pill-info");
   }
@@ -450,25 +414,20 @@ function renderConnectionAndYieldStatus(connected, connMode, arb, isMock) {
   const yieldPill = $("pill-yield");
   const yieldBadge = $("conn-yield-badge");
   if (!connected) {
-    setText(yieldPill, "Ожидание контроллера");
-    setClass(yieldPill, "pill pill-warn");
-    setText(yieldBadge, "Отключён");
-    setClass(yieldBadge, "badge badge-warn");
+    setText(yieldPill, "Ожидание контроллера"); setClass(yieldPill, "pill pill-warn");
+    setText(yieldBadge, "Отключён"); setClass(yieldBadge, "badge badge-warn");
   } else if (arb.yield_active) {
     const lbl = `YIELD: ${arb.yield_reason || "native"}`;
-    setText(yieldPill, lbl);
-    setClass(yieldPill, "pill pill-warn");
-    setText(yieldBadge, lbl);
-    setClass(yieldBadge, "badge badge-warn");
+    setText(yieldPill, lbl); setClass(yieldPill, "pill pill-warn");
+    setText(yieldBadge, lbl); setClass(yieldBadge, "badge badge-warn");
   } else {
-    setText(yieldPill, "Мост: Активен");
-    setClass(yieldPill, "pill pill-ok");
-    setText(yieldBadge, `Активный мост (${connMode.toUpperCase()})`);
-    setClass(yieldBadge, "badge badge-ok");
+    setText(yieldPill, "Мост: Активен"); setClass(yieldPill, "pill pill-ok");
+    setText(yieldBadge, `Активный мост (${connMode.toUpperCase()})`); setClass(yieldBadge, "badge badge-ok");
   }
 }
 
 function renderSnapshot(snap) {
+  if (!snap) return;
   window.DSB.lastSnapshot = snap;
   if (snap.csrf_token) window.DSB.csrfToken = snap.csrf_token;
   const dev = snap.device || {};
@@ -492,10 +451,12 @@ function renderSnapshot(snap) {
   renderSvgController(inp, out, connected);
   setText($("m-tx"), out.tx_count ?? 0);
   setText($("m-triggers"), `${inp.l2 ?? 0} / ${inp.r2 ?? 0}`);
-  setText($("m-gyro"), (inp.gyro || [0, 0, 0]).join(", "));
+  const gyro = Array.isArray(inp.gyro) ? inp.gyro : [0, 0, 0];
+  setText($("m-gyro"), gyro.join(", "));
   setText($("m-game"), arb.active_game || arb.foreground_exe || "—");
   setText($("wire-hex"), out.last_wire_hex || "—");
 
+  lastLiveTriggers = { l2: finiteNum(inp.l2), r2: finiteNum(inp.r2) };
   lastAppliedCurves = {
     left: out.left_curve || Array(10).fill(0),
     right: out.right_curve || Array(10).fill(0),
@@ -517,7 +478,8 @@ function renderSnapshot(snap) {
   if (snap.telemetry && typeof window.DSB.renderTelemetrySnapshot === "function") {
     window.DSB.renderTelemetrySnapshot(snap.telemetry);
   }
-  $("mock-panel").classList.toggle("hidden", !isMock);
+  const mockPanel = $("mock-panel");
+  if (mockPanel) mockPanel.classList.toggle("hidden", !isMock);
   window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: snap }));
 }
 
@@ -554,7 +516,13 @@ function connectWebSocket() {
     return;
   }
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  let ws;
+  try {
+    ws = new WebSocket(`${proto}://${location.host}/ws`);
+  } catch (_err) {
+    scheduleWsReconnect();
+    return;
+  }
   window.DSB.ws = ws;
   ws.addEventListener("open", () => {
     const isReconnect = wsHasConnectedOnce;
@@ -641,6 +609,10 @@ function wireTabNavigation() {
       panel.hidden = !active;
     });
     dismissAlert();
+    if (target === "triggers") {
+      drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview, true);
+    }
+    window.dispatchEvent(new CustomEvent("dsb:tab-change", { detail: { tab: target } }));
     if (shouldFocus) btn.focus();
   };
   tabs.forEach((btn, idx) => {
@@ -661,7 +633,8 @@ function wireTabNavigation() {
 
 function wireConnectionAndOutputControls() {
   const syncPolicy = async () => {
-    policySyncPending = true;
+    const myGen = ++policyGen;
+    policyInFlight += 1;
     try {
       const body = {
         auto_profile_enabled: $("conn-auto-profile").checked,
@@ -676,8 +649,14 @@ function wireConnectionAndOutputControls() {
       showAlert("Политика подключения и Auto-Yield обновлена.");
     } catch (err) {
       showAlert(err.message || String(err), "error");
+      if (myGen === policyGen && window.DSB.lastSnapshot) {
+        const snap = window.DSB.lastSnapshot;
+        const arb = snap.arbitration || {};
+        const cm = arb.connection_mode || (snap.device && snap.device.connection_mode) || "mock";
+        syncPolicyControlsFromSnapshot(arb, cm, Boolean(snap.is_mock), true);
+      }
     } finally {
-      policySyncPending = false;
+      policyInFlight = Math.max(0, policyInFlight - 1);
     }
   };
   ["conn-sim-mode", "conn-auto-profile", "conn-force-override", "conn-rdr2-direct-yield"]
@@ -699,6 +678,10 @@ function wireConnectionAndOutputControls() {
     $("inp-rumble-r").value = "0";
     setText($("lbl-rumble-l"), "0");
     setText($("lbl-rumble-r"), "0");
+    if (typeof window.DSB.syncRangeFill === "function") {
+      window.DSB.syncRangeFill($("inp-rumble-l"));
+      window.DSB.syncRangeFill($("inp-rumble-r"));
+    }
     await apiJson("/api/output", "POST", { motor_left: 0, motor_right: 0 });
     showAlert("Rumble остановлен.");
   }));
@@ -749,6 +732,12 @@ function wireCoreControls() {
   wireTabNavigation();
   const dismissBtn = $("btn-dismiss-alert");
   if (dismissBtn) dismissBtn.addEventListener("click", dismissAlert);
+  document.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape") {
+      const alertEl = $("banner-alert");
+      if (alertEl && !alertEl.classList.contains("hidden")) dismissAlert();
+    }
+  });
   [
     ["inp-rumble-l", "lbl-rumble-l"], ["inp-rumble-r", "lbl-rumble-r"], ["inp-pled", "lbl-pled"],
     ["mock-l2", "lbl-mock-l2"], ["mock-r2", "lbl-mock-r2"], ["mock-lx", "lbl-mock-lx"],
