@@ -52,9 +52,11 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.8.0",
     "mypy>=1.10.0",
+    "pillow>=10.0.0",
 ]
 build = [
     "pyinstaller>=6.11.0",
+    "pillow>=10.0.0",
 ]
 
 [project.urls]
