@@ -1186,9 +1186,9 @@ class TestB1B2B4B5B6B9B10B12B14CatalogDataDetectorScanner:
         )
         assert saved_m["id"] == "user_mod_null_id_mod"
         mods_copy = mgr_u.mods
-        orig_len = len(mods_copy[0].games)
-        mods_copy[0].games.append("MUTATED")
-        assert len(mgr_u.mods[0].games) == orig_len
+        assert isinstance(mods_copy, tuple)
+        assert isinstance(mods_copy[0].games, tuple)
+        assert mods_copy[0] is not mgr_u.mods[0]
 
         # Pop-and-reinsert: user overriding bundled game id with exe from another game moves to end
         first_bundled_id = mgr_u.games[0].game_id

@@ -1069,12 +1069,12 @@ def test_w17_w18_symlink_confinement_method_norm_catalog_wiring_and_hygiene(
 
     # W17 + W18: Live offloaded routes, symlink denial, method norm, isolated mod_catalog
     async def _run() -> None:
-        with (
-            patch("dualsense_bridge.web.server.is_frozen", return_value=True),
-            patch("dualsense_bridge.web.server.static_dir", return_value=static_root),
-            patch.object(pathlib.Path, "is_symlink", return_value=True),
-        ):
-            async with _open_app(tmp_path / "sym_app") as (client, _app, _eng, _dsx):
+        async with _open_app(tmp_path / "sym_app") as (client, _app, _eng, _dsx):
+            with (
+                patch("dualsense_bridge.web.server.is_frozen", return_value=True),
+                patch("dualsense_bridge.web.server.static_dir", return_value=static_root),
+                patch.object(pathlib.Path, "is_symlink", return_value=True),
+            ):
                 for path in ("/", "/favicon.ico", "/overlay"):
                     r = await client.get(path)
                     assert r.status == 404
