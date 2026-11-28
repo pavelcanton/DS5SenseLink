@@ -350,6 +350,9 @@ input.fw2-input-invalid {
   border-color: #f87171;
   box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.25);
 }
+input.fw2-input-invalid:focus-visible {
+  box-shadow: 0 0 0 4px rgba(5, 8, 17, 0.92), 0 0 0 6px rgba(248, 113, 113, 0.35);
+}
 
 .fw2-telemetry-bar {
   display: flex;
@@ -526,6 +529,10 @@ input.fw2-input-invalid {
   .fw2-health-canvas,
   .fw2-imu-chip {
     border-color: CanvasText;
+  }
+  input.fw2-input-invalid {
+    border-color: Mark;
+    outline: 2px solid Mark;
   }
   .fw2-edge-pill[data-state="active"] {
     border-color: Highlight;

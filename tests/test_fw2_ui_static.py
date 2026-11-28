@@ -272,11 +272,19 @@ def test_fw2_wcag22_programmatic_contrast_and_accessibility() -> None:
     assert "@media (prefers-reduced-motion: reduce)" in fw2_css
     assert ".fw2-edge-pill" in fw2_css and "transition: none !important;" in fw2_css
 
-    # Live status regions present in both FW2 modules (and 1 Hz idle timer avoids polite spam)
+    # Live status regions, fail-closed DSB guard, ARIA attributes & zero spam on high-rate counters
     power_js = (STATIC_DIR / "power_deck_ui.js").read_text(encoding="utf-8")
     assert 'role: "status"' in power_js and '"aria-live": "polite"' in power_js
     assert 'role: "status"' in health_js and '"aria-live": "polite"' in health_js
     assert 'id: "eco-pill-idle", className: "badge badge-info", role: "timer"' in power_js
+    assert "if (!window.DSB) return;" in power_js and "if (!window.DSB) return;" in health_js
+    assert "aria-valuetext" in power_js
+    assert "aria-invalid" in power_js and "aria-invalid" in health_js
+    assert '"aria-describedby": "dsu-port-warn"' in health_js
+    led_meta_match = re.search(r'\{[^}]*id:\s*"led-emit-meta"[^}]*\}', power_js)
+    assert led_meta_match is not None, "Missing #led-emit-meta node"
+    assert "aria-live" not in led_meta_match.group(0)
+    assert 'role: "status"' not in led_meta_match.group(0)
 
     # Health Lab canvas labels must use accessible #94a3b8 and never #64748b
     assert "#94a3b8" in health_js and "#64748b" not in health_js
@@ -284,6 +292,16 @@ def test_fw2_wcag22_programmatic_contrast_and_accessibility() -> None:
         assert _contrast_ratio(_hex_to_rgb("#94a3b8"), surf_rgb) >= 4.5, (
             f"Canvas #94a3b8 fails 4.5:1 on {surf_name}"
         )
+
+    # Health Lab outer 1.0 unit reference circle stroke (>= 3.0:1 SC 1.4.11 on canvas backgrounds)
+    ring_match = re.search(r'ring\(\s*r\s*,\s*"(rgba\([^)]+\))"', health_js)
+    assert ring_match is not None, "Missing outer unit ring(r, 'rgba(...)') in health_lab.js"
+    ring_rgba = _parse_rgba(ring_match.group(1))
+    for surf_name in ("#0b1120", "#070c18"):
+        surf_rgb = OBSIDIAN_SURFACES[surf_name]
+        comp_ring = _composite_rgba(ring_rgba, surf_rgb)
+        ratio = _contrast_ratio(comp_ring, surf_rgb)
+        assert ratio >= 3.0, f"Canvas outer ring contrast {ratio:.2f}:1 < 3.0:1 on {surf_name}"
 
     # Programmatically audit ALL hex text colors declared in FW2 CSS rules against all 5 surfaces
     text_colors = sorted(set(re.findall(r"(?<![a-z-])color\s*:\s*(#[0-9a-fA-F]{6})", fw2_css)))
@@ -296,13 +314,40 @@ def test_fw2_wcag22_programmatic_contrast_and_accessibility() -> None:
                 f"FW2 text color {hex_col} contrast {ratio:.2f}:1 < 4.5:1 on {surf_name}"
             )
 
-    # Active Edge pill foreground over composited cobalt tint on every Obsidian surface
-    active_bg = _parse_rgba("rgba(0, 96, 214, 0.34)")
-    active_fg = _hex_to_rgb("#f0f9ff")
+    # Parse .fw2-edge-pill[data-state="active"] directly from fw2_css (no hardcoded literals)
+    active_pill_match = re.search(
+        r'\.fw2-edge-pill\[data-state="active"\]\s*\{([^}]*)\}', fw2_css, flags=re.DOTALL
+    )
+    assert active_pill_match is not None, "Missing .fw2-edge-pill[data-state='active'] rule"
+    pill_body = active_pill_match.group(1)
+    bg_m = re.search(r"background\s*:\s*(rgba\([^)]+\))", pill_body)
+    fg_m = re.search(r"(?<![a-z-])color\s*:\s*(#[0-9a-fA-F]{6})", pill_body)
+    bd_m = re.search(r"border-color\s*:\s*(#[0-9a-fA-F]{6})", pill_body)
+    assert bg_m and fg_m and bd_m, f"Incomplete active Edge pill CSS tokens: {pill_body!r}"
+    active_bg = _parse_rgba(bg_m.group(1))
+    active_fg = _hex_to_rgb(fg_m.group(1))
+    active_bd = _hex_to_rgb(bd_m.group(1))
     for surf_name, surf_rgb in OBSIDIAN_SURFACES.items():
         comp_bg = _composite_rgba(active_bg, surf_rgb)
-        ratio = _contrast_ratio(active_fg, comp_bg)
-        assert ratio >= 4.5, f"Active Edge pill contrast {ratio:.2f}:1 < 4.5:1 on {surf_name}"
+        assert _contrast_ratio(active_fg, comp_bg) >= 4.5, (
+            f"Active Edge pill text contrast < 4.5:1 on {surf_name}"
+        )
+        assert _contrast_ratio(active_bd, comp_bg) >= 3.0, (
+            f"Active Edge pill border contrast < 3.0:1 on {surf_name}"
+        )
+
+    # Audit #btn-health-* text (>=4.5:1) & border (>=3.0:1) against .btn-secondary top #1d2b45
+    btn_secondary_top = _hex_to_rgb("#1d2b45")
+    health_btn_blocks = re.findall(r"(#btn-health-[^{]+)\{([^}]*)\}", fw2_css, flags=re.DOTALL)
+    assert len(health_btn_blocks) >= 5, (
+        f"Expected #btn-health-* rules, found {len(health_btn_blocks)}"
+    )
+    for sel, body in health_btn_blocks:
+        c_m = re.search(r"(?<![a-z-])color\s*:\s*(#[0-9a-fA-F]{6})", body)
+        b_m = re.search(r"border-color\s*:\s*(#[0-9a-fA-F]{6})", body)
+        assert c_m and b_m, f"Missing color/border-color on {sel.strip()}"
+        assert _contrast_ratio(_hex_to_rgb(c_m.group(1)), btn_secondary_top) >= 4.5
+        assert _contrast_ratio(_hex_to_rgb(b_m.group(1)), btn_secondary_top) >= 3.0
 
     # Programmatically audit ALL hex border colors declared in FW2 CSS rules (>= 3.0:1 SC 1.4.11)
     border_colors = sorted(set(re.findall(r"border(?:-color)?\s*:[^;]*(#[0-9a-fA-F]{6})", fw2_css)))

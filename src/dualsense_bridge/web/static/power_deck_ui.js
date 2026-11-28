@@ -6,11 +6,9 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   const DECK_ACTIONS = [
-    ["none", "Нет действия (none)"],
-    ["toggle_mic_mute", "Микрофон Mute (toggle_mic_mute)"],
+    ["none", "Нет действия (none)"], ["toggle_mic_mute", "Микрофон Mute (toggle_mic_mute)"],
     ["toggle_master_mute", "Звук Mute (toggle_master_mute)"],
-    ["cycle_profile", "Следующий профиль (cycle_profile)"],
-    ["toggle_live_haptics", "Live-хаптика Вкл/Выкл (toggle_live_haptics)"],
+    ["cycle_profile", "Следующий профиль (cycle_profile)"], ["toggle_live_haptics", "Live-хаптика Вкл/Выкл (toggle_live_haptics)"],
   ];
   const BT_DISCONNECT_OPTIONS = [
     ["0", "Выкл (0 мин)"], ["5", "5 мин"], ["10", "10 мин"], ["15", "15 мин"], ["30", "30 мин"],
@@ -22,11 +20,10 @@
   ];
 
   const makeGuard = () => ({ dirty: false, editGen: 0, inFlight: 0, last: null });
-  const deckGuard = makeGuard();
-  const ecoGuard = makeGuard();
-  const ledGuard = makeGuard();
+  const deckGuard = makeGuard(), ecoGuard = makeGuard(), ledGuard = makeGuard();
 
   const unwrap = (res, key) => (res && typeof res === "object" && key in res ? res[key] : res);
+  const isValidNum = (v) => v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v));
   const clampByte = (v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0)));
   const rgbToHex = (rgb) => {
     const arr = Array.isArray(rgb) && rgb.length >= 3 ? rgb : [0, 112, 243];
@@ -37,9 +34,7 @@
     Object.entries(props).forEach(([k, v]) => {
       if (!isSvg && k === "className") node.className = v;
       else if (!isSvg && k === "textContent") node.textContent = v;
-      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
-        node.setAttribute(k, String(v));
-      }
+      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") node.setAttribute(k, String(v));
     });
     children.forEach((c) => { if (c !== null && c !== undefined) node.append(c); });
     return node;
@@ -75,18 +70,19 @@
     return `${total} с`;
   }
 
-  function setBadge(id, text, cls) {
-    const node = $(id);
-    window.DSB.setText(node, text);
-    window.DSB.setClass(node, cls);
-  }
+  const setBadge = (id, text, cls) => { const n = $(id); window.DSB.setText(n, text); window.DSB.setClass(n, cls); };
+  const setIdleInvalid = (inp, inv) => {
+    if (!inp) return;
+    inp.classList.toggle("fw2-input-invalid", Boolean(inv));
+    window.DSB.setAttr(inp, "aria-invalid", inv ? "true" : "false");
+  };
 
   function syncFieldValue(id, val, lblId = null, active = null) {
     const node = $(id);
     if (!node || active === node || val === undefined || val === null) return;
     const strVal = String(val);
     if (node.tagName === "SELECT" && !Array.from(node.options).some((o) => o.value === strVal)) {
-      node.append(el("option", { value: strVal, textContent: `${strVal} мин` }));
+      node.append(el("option", { value: strVal, textContent: id === "eco-bt-mins" ? `${strVal} мин` : strVal }));
     }
     if (node.value !== strVal) node.value = strVal;
     if (lblId) window.DSB.setText($(lblId), node.value);
@@ -100,10 +96,7 @@
 
   function wireDirty(nodes, guard) {
     const mark = () => { guard.dirty = true; guard.editGen += 1; };
-    nodes.filter(Boolean).forEach((node) => {
-      node.addEventListener("input", mark);
-      node.addEventListener("change", mark);
-    });
+    nodes.filter(Boolean).forEach((node) => { node.addEventListener("input", mark); node.addEventListener("change", mark); });
   }
 
   async function guardedPost(guard, url, payload, onApply, getFallback, okMsg) {
@@ -138,17 +131,25 @@
 
     setBadge("deck-edge-badge", isEdge ? "DualSense Edge 0x0DF2" : "Standard DualSense", isEdge ? "badge badge-accent" : "badge badge-info");
 
-    const rawVol = st.master_volume !== null && st.master_volume !== undefined ? st.master_volume : (audioReady ? audio.master_volume : null);
-    const hasVol = rawVol !== null && rawVol !== undefined && Number.isFinite(Number(rawVol));
-    const volPct = hasVol ? Math.max(0, Math.min(100, Math.round(Number(rawVol) * 100))) : 0;
-    const meter = $("deck-vol-meter");
-    if (meter && meter.value !== volPct) meter.value = volPct;
-    window.DSB.setText($("deck-vol-pct"), hasVol ? `${volPct}%` : "—");
-
     const masterMuted = st.master_muted !== null && st.master_muted !== undefined
       ? Boolean(st.master_muted) : (audioReady && typeof audio.master_muted === "boolean" ? audio.master_muted : null);
     const micMuted = st.mic_muted !== null && st.mic_muted !== undefined
       ? Boolean(st.mic_muted) : (audioReady && typeof audio.mic_muted === "boolean" ? audio.mic_muted : null);
+
+    const rawVol = st.master_volume !== null && st.master_volume !== undefined ? st.master_volume : (audioReady ? audio.master_volume : null);
+    const hasVol = isValidNum(rawVol);
+    const volPct = hasVol ? Math.max(0, Math.min(100, Math.round(Number(rawVol) * 100))) : 0;
+    const meter = $("deck-vol-meter");
+    if (meter) {
+      if (hasVol) {
+        if (!meter.hasAttribute("value") || meter.value !== volPct) meter.value = volPct;
+        window.DSB.setAttr(meter, "aria-valuetext", masterMuted ? `${volPct}%, звук отключён` : `${volPct}%`);
+      } else {
+        meter.removeAttribute("value");
+        window.DSB.setAttr(meter, "aria-valuetext", "Недоступно");
+      }
+    }
+    window.DSB.setText($("deck-vol-pct"), hasVol ? `${volPct}%` : "—");
 
     setBadge("deck-master-mute-badge", masterMuted === null ? "Звук: —" : (masterMuted ? "Звук: Mute" : "Звук: Вкл"),
       masterMuted === null ? "badge badge-info" : (masterMuted ? "badge badge-warn" : "badge badge-ok"));
@@ -160,10 +161,8 @@
       ? "DualSense Edge 0x0DF2 активен: Fn / Paddle / Trigger Stop в реальном времени."
       : "Режим ожидания Edge: подключите DualSense Edge (PID 0x0DF2) для телеметрии Fn, лепестков и стопоров.");
     const setPill = (id, on) => window.DSB.setAttr($(id), "data-state", isEdge && on ? "active" : "idle");
-    setPill("edge-pill-fnl", Boolean(edge.fn_left));
-    setPill("edge-pill-fnr", Boolean(edge.fn_right));
-    setPill("edge-pill-pl", Boolean(edge.paddle_left));
-    setPill("edge-pill-pr", Boolean(edge.paddle_right));
+    [["edge-pill-fnl", edge.fn_left], ["edge-pill-fnr", edge.fn_right], ["edge-pill-pl", edge.paddle_left], ["edge-pill-pr", edge.paddle_right]]
+      .forEach(([id, on]) => setPill(id, Boolean(on)));
     const slotNum = Math.max(1, Math.min(4, (Number(edge.active_profile_slot) || 0) + 1));
     window.DSB.setText($("edge-pill-slot"), isEdge ? `Slot ${slotNum}` : "Slot —");
     window.DSB.setText($("edge-pill-l2stop"), `L2 Stop: ${isEdge ? (edge.left_trigger_stop || "unknown") : "—"}`);
@@ -254,7 +253,7 @@
             el("span", { textContent: "Системная громкость (Core Audio)" }),
             el("strong", { id: "deck-vol-pct", className: "slider-val", textContent: "—" }),
           ]),
-          el("progress", { id: "deck-vol-meter", max: "100", value: "0", "aria-label": "Уровень системной громкости Windows" }),
+          el("progress", { id: "deck-vol-meter", max: "100", "aria-label": "Уровень системной громкости Windows", "aria-valuetext": "Недоступно" }),
         ]),
         el("div", { className: "fw2-pill-row" }, [
           el("span", { id: "deck-master-mute-badge", className: "badge badge-info", role: "status", "aria-live": "polite", textContent: "Звук: —" }),
@@ -299,7 +298,8 @@
     if (!forceSync && (ecoGuard.dirty || ecoGuard.inFlight > 0)) return;
     const active = forceSync ? null : document.activeElement;
     syncCheckbox("eco-idle-disarm", cfg.idle_trigger_disarm_enabled, active);
-    syncFieldValue("eco-idle-sec", cfg.idle_disarm_seconds !== undefined ? Math.round(Number(cfg.idle_disarm_seconds)) : undefined, null, active);
+    syncFieldValue("eco-idle-sec", isValidNum(cfg.idle_disarm_seconds) ? Math.round(Number(cfg.idle_disarm_seconds)) : undefined, null, active);
+    if (forceSync) setIdleInvalid($("eco-idle-sec"), false);
     syncCheckbox("eco-auto-throttle", cfg.auto_eco_throttle_enabled, active);
     syncFieldValue("eco-bat-thr", cfg.eco_battery_threshold_pct, "lbl-eco-bat-thr", active);
     syncCheckbox("eco-fuel-bar", cfg.battery_fuel_bar_enabled, active);
@@ -315,9 +315,7 @@
     const hex = rgbToHex(liveRgb);
     window.DSB.setAttr($("led-preview-chip"), "fill", hex);
     window.DSB.setText($("led-preview-hex"), hex.toUpperCase());
-    if (st && typeof st === "object") {
-      window.DSB.setText($("led-emit-meta"), `Режим: ${cfg.mode || "static"} · Кадров: ${st.emit_count ?? 0}`);
-    }
+    if (st && typeof st === "object") window.DSB.setText($("led-emit-meta"), `Режим: ${cfg.mode || "static"} · Кадров: ${st.emit_count ?? 0}`);
 
     if (!st || (!forceSync && (ledGuard.dirty || ledGuard.inFlight > 0))) return;
     const active = forceSync ? null : document.activeElement;
@@ -329,7 +327,7 @@
   function buildEcoLightbarCard() {
     const chkDisarm = el("input", { id: "eco-idle-disarm", type: "checkbox" });
     chkDisarm.checked = true;
-    const inpIdleSec = el("input", { id: "eco-idle-sec", type: "number", min: "10", max: "7200", step: "10", value: "300" });
+    const inpIdleSec = el("input", { id: "eco-idle-sec", type: "number", min: "10", max: "7200", step: "10", value: "300", "aria-invalid": "false" });
     const chkThrottle = el("input", { id: "eco-auto-throttle", type: "checkbox" });
     chkThrottle.checked = true;
     const chkFuelBar = el("input", { id: "eco-fuel-bar", type: "checkbox" });
@@ -365,7 +363,7 @@
     inpIdleSec.addEventListener("input", () => {
       const raw = String(inpIdleSec.value || "").trim();
       const val = Number(raw);
-      inpIdleSec.classList.toggle("fw2-input-invalid", !/^\d+$/.test(raw) || val < 10 || val > 7200);
+      setIdleInvalid(inpIdleSec, !/^\d+$/.test(raw) || val < 10 || val > 7200);
     });
     wireDirty([selLedMode, ledGrid.querySelector("#led-brightness"), ledGrid.querySelector("#led-bt-hz")], ledGuard);
 
@@ -373,10 +371,10 @@
       const rawIdle = String(inpIdleSec.value || "").trim();
       const idleSec = Number(rawIdle);
       if (!/^\d+$/.test(rawIdle) || !Number.isFinite(idleSec) || idleSec < 10 || idleSec > 7200) {
-        inpIdleSec.classList.add("fw2-input-invalid");
+        setIdleInvalid(inpIdleSec, true);
         throw new Error("Таймаут Idle Disarm должен быть целым числом в диапазоне 10..7200 сек.");
       }
-      inpIdleSec.classList.remove("fw2-input-invalid");
+      setIdleInvalid(inpIdleSec, false);
       const btMins = Number(selBtMins.value);
       if (!Number.isInteger(btMins) || (btMins !== 0 && (btMins < 5 || btMins > 180))) {
         throw new Error("Auto BT Disconnect должен быть 0 (Выкл) или в диапазоне 5..180 мин.");
@@ -434,7 +432,7 @@
       el("div", { className: "fw2-led-preview" }, [
         ledSvg,
         el("code", { id: "led-preview-hex", className: "fw2-led-hex", textContent: "#0070F3" }),
-        el("span", { id: "led-emit-meta", className: "fw2-inline-status", role: "status", "aria-live": "polite", textContent: "Режим: static · Кадров: 0" }),
+        el("span", { id: "led-emit-meta", className: "fw2-inline-status", textContent: "Режим: static · Кадров: 0" }),
         btnLedSave,
       ]),
     ]);
@@ -449,6 +447,7 @@
   }
 
   window.addEventListener("DOMContentLoaded", () => {
+    if (!window.DSB) return;
     const overview = $("tab-overview");
     if (!overview) return;
     let row = $("fw2-power-deck-row");
@@ -459,15 +458,15 @@
     row.replaceChildren(buildHardwareDeckCard(), buildEcoLightbarCard());
     if (typeof window.DSB.syncAllRangeFills === "function") window.DSB.syncAllRangeFills(row);
 
-    window.DSB.apiJson("/api/hardware-deck").then((res) => renderHardwareDeck(res)).catch(() => {});
+    window.DSB.apiJson("/api/hardware-deck").then((res) => { if (!deckGuard.last && deckGuard.editGen === 0) renderHardwareDeck(res); }).catch(() => {});
     window.DSB.apiJson("/api/power-guardian").then((res) => {
-      renderPowerGuardian(res);
-      if (res && typeof res === "object" && "led_effects" in res) {
+      if (!ecoGuard.last && ecoGuard.editGen === 0) renderPowerGuardian(res);
+      if (res && typeof res === "object" && "led_effects" in res && !ledGuard.last && ledGuard.editGen === 0) {
         renderLedEffects(res.led_effects, window.DSB.lastSnapshot && window.DSB.lastSnapshot.output);
       }
     }).catch(() => {});
 
     window.addEventListener("dsb:snapshot", handleSnapshot);
-    if (window.DSB && window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
+    if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   });
 })();

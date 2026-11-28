@@ -15,7 +15,11 @@
   let lastCanvasKey = "";
 
   const unwrap = (res, key) => (res && typeof res === "object" && key in res ? res[key] : res);
-  const finiteNum = (val, fallback = 0) => { const n = Number(val); return Number.isFinite(n) ? n : fallback; };
+  const finiteNum = (val, fallback = 0) => {
+    if (val === null || val === undefined || val === "" || typeof val === "boolean") return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  };
   const normAxis = (raw) => Math.max(-1, Math.min(1, (finiteNum(raw, 128) - 128) / 127));
 
   function el(tag, props = {}, children = []) {
@@ -40,7 +44,7 @@
       ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
     };
     ring(r * 0.5, "rgba(148, 163, 184, 0.24)", 1);
-    ring(r, "rgba(148, 163, 184, 0.52)", 1.4);
+    ring(r, "rgba(148, 163, 184, 0.64)", 1.4);
 
     ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
     ctx.lineWidth = 1;
@@ -104,7 +108,11 @@
     const ly = normAxis(inp.ly);
     const rx = normAxis(inp.rx);
     const ry = normAxis(inp.ry);
-    const key = JSON.stringify([ls.sector_radii, ls.center_x, ls.center_y, rs.sector_radii, rs.center_x, rs.center_y, lx.toFixed(2), ly.toFixed(2), rx.toFixed(2), ry.toFixed(2)]);
+    const key = JSON.stringify([
+      ls.sector_radii, ls.center_x, ls.center_y, ls.drift_pct, ls.circularity_error_pct, ls.sectors_covered,
+      rs.sector_radii, rs.center_x, rs.center_y, rs.drift_pct, rs.circularity_error_pct, rs.sectors_covered,
+      lx.toFixed(2), ly.toFixed(2), rx.toFixed(2), ry.toFixed(2), window.devicePixelRatio || 1,
+    ]);
     if (!force && key === lastCanvasKey) return;
     lastCanvasKey = key;
 
@@ -270,7 +278,10 @@
       window.DSB.setText(warnEl, errMsg);
       warnEl.classList.toggle("hidden", !errMsg);
     }
-    if (inp) inp.classList.toggle("fw2-input-invalid", Boolean(errMsg));
+    if (inp) {
+      inp.classList.toggle("fw2-input-invalid", Boolean(errMsg));
+      window.DSB.setAttr(inp, "aria-invalid", errMsg ? "true" : "false");
+    }
     return { valid: !errMsg, port, error: errMsg };
   }
 
@@ -297,7 +308,10 @@
   }
 
   function buildDsuCard() {
-    const inpPort = el("input", { id: "dsu-port-input", type: "number", min: "1", max: "65535", step: "1", value: String(DSU_DEFAULT_PORT) });
+    const inpPort = el("input", {
+      id: "dsu-port-input", type: "number", min: "1", max: "65535", step: "1",
+      value: String(DSU_DEFAULT_PORT), "aria-describedby": "dsu-port-warn", "aria-invalid": "false",
+    });
     const btnStart = el("button", { id: "btn-dsu-start", type: "button", className: "btn btn-primary btn-xs", textContent: "Запустить DSU Server" });
     const btnStop = el("button", { id: "btn-dsu-stop", type: "button", className: "btn btn-danger btn-xs", textContent: "Остановить" });
 
@@ -373,7 +387,12 @@
     if (snap.dsu) renderDsuStatus(snap.dsu);
   }
 
+  function handleTabChange(evt) {
+    if (evt && evt.detail && evt.detail.tab === "doctor") drawStickCanvas(true);
+  }
+
   window.addEventListener("DOMContentLoaded", () => {
+    if (!window.DSB) return;
     const doctorTab = $("tab-doctor");
     if (doctorTab) {
       const existingHealth = $("fw2-health-card");
@@ -381,7 +400,7 @@
       if (existingHealth) existingHealth.replaceWith(healthCard);
       else doctorTab.append(healthCard);
       drawStickCanvas();
-      window.DSB.apiJson("/api/health-lab/summary").then((res) => renderHealthLab(res)).catch(() => {});
+      window.DSB.apiJson("/api/health-lab/summary").then((res) => { if (!lastHealth) renderHealthLab(res); }).catch(() => {});
     }
     const telemetryTab = $("tab-telemetry");
     if (telemetryTab) {
@@ -389,12 +408,10 @@
       const dsuCard = buildDsuCard();
       if (existingDsu) existingDsu.replaceWith(dsuCard);
       else telemetryTab.append(dsuCard);
-      window.DSB.apiJson("/api/dsu/status").then((res) => renderDsuStatus(res)).catch(() => {});
+      window.DSB.apiJson("/api/dsu/status").then((res) => { if (!lastDsuStatus && dsuEditGen === 0) renderDsuStatus(res); }).catch(() => {});
     }
     window.addEventListener("dsb:snapshot", handleSnapshot);
-    window.addEventListener("dsb:tab-change", (evt) => {
-      if (evt && evt.detail && evt.detail.tab === "doctor") drawStickCanvas(true);
-    });
-    if (window.DSB && window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
+    window.addEventListener("dsb:tab-change", handleTabChange);
+    if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   });
 })();
