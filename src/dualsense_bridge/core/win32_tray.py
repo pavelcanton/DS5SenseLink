@@ -34,10 +34,11 @@ _MENU_ATTRS = {MENU_OPEN_UI: "on_open_ui", MENU_TOGGLE_LIVE_HAPTICS: "on_toggle_
                MENU_QUIT: "on_quit"}
 _CLASS_SEQ, _CTRL_RE = itertools.count(1), re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 _VALID_BAT = frozenset({"discharging", "charging", "full", "error", "unknown"})
+_SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
 _EXTRA_PII_RE = re.compile("|".join((
-    r'["\']?<path>["\']?|(?<![a-z0-9_])~[^\s/\\]*[\\/][^\s]*|\$\{?HOME\}?[\\/][^\s]*',
-    r"(?<![a-z0-9_\\])\\(?:[^\s\\]+(?:[ \t]+[^\s\\]+){0,2}\\)+[^\s]*",
-    r"(?<![a-z0-9_])/(?:[^\s/]+/)+[^\s]*|(?<![a-z0-9])[a-z]:[^\s]+",
+    rf'["\']?<path>["\']?|(?:(?<![a-z0-9_])~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]{_SEG}*[^\s]*',
+    rf"(?<![a-z0-9_\\])\\{{1,2}}{_SEG}+[^\s]*|(?<![a-z0-9_])/{_SEG}+[^\s]*",
+    rf"(?<![a-z0-9])[a-z]:(?:[\\/]|(?=\S)){_SEG}*[^\s]*",
     r"(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])",
     r"(?<![0-9a-f])(?:(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}|[0-9a-f]{12})(?![0-9a-f])",
     r"(?<![a-z0-9])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}(?![a-z0-9])")), re.I)
@@ -234,9 +235,9 @@ class Win32TrayBackend:
                                    0, 0, 0, 0, 0, None, None, self._hinstance, None)
         if not hwnd:
             return False
-        self._hicon = u32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
         with self._io_lock:
             self._hwnd = hwnd
+        self._hicon = u32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
         nid = self._build_nid(format_tray_tooltip(state), hwnd=hwnd)
         added = bool(libs.shell32.Shell_NotifyIconW(NIM_ADD, byref(nid)))
         with self._io_lock:
@@ -410,17 +411,18 @@ class WindowsTrayController:
                 self.current_state, self._callbacks, lambda: self.current_state))
             with self._lock:
                 run = ok and not self._stop_requested
-                self._start_ok, self._running, self._starting = run, run, False
+                if run:
+                    self._start_ok, self._running, self._starting = True, True, False
                 if not ok and self._last_error is None:
                     self._last_error = "Tray backend initialization failed"
-            self._ready_event.set()
             if run:
+                self._ready_event.set()
                 self._backend.run_message_loop()
         except Exception as exc:
             msg = f"Tray message loop failed ({type(exc).__name__})"
             logger.warning("%s", msg)
             with self._lock:
-                self._start_ok, self._starting, self._last_error = False, False, msg
+                self._start_ok, self._last_error = False, msg
         finally:
             _safe_call("cleanup", self._backend.cleanup)
             with self._lock:

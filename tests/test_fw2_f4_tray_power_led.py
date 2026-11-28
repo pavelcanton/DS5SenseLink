@@ -100,6 +100,7 @@ class _FakeUser32:
         self.fail_create_window: bool = False
         self.fail_create_menu: bool = False
         self.raise_on_create_window: bool = False
+        self.raise_on_load_icon: bool = False
         self.raise_on_track_menu: bool = False
         self.raise_on_destroy_window: bool = False
         self.open_menus: set[int] = set()
@@ -156,6 +157,8 @@ class _FakeUser32:
     def LoadIconW(self, hinst: Any, res: Any) -> int:  # noqa: N802
         self.load_icon_res_seen = res
         self.calls.append(("LoadIconW", (hinst, getattr(res, "value", res))))
+        if self.raise_on_load_icon:
+            raise RuntimeError("load icon crash")
         return self.hicon_handle
 
     def DefWindowProcW(self, hwnd: Any, msg: int, wp: int, lp: int) -> int:  # noqa: N802
@@ -359,7 +362,11 @@ def test_tooltip_formatting_comprehensive_pii_scrubbing_and_utf16_truncation() -
         ("\\\\MyServer\\Private Share\\Alice\\game.exe", ("MyServer", "Private", "Share", "Alice")),
         ("/Users/Jane Smith/Games/app", ("Jane", "Smith", "Games")),
         ("~/secret_file.txt ~alice/secret.txt", ("secret_file", "alice", "secret.txt")),
+        ("~/My Documents/secret.txt", ("My", "Documents", "secret.txt")),
+        ("$HOME/My Documents/secret.txt", ("HOME", "My", "Documents", "secret.txt")),
+        ("${HOME}/My Files/Sub Dir/a.txt", ("HOME", "Files", "Sub", "a.txt")),
         ("$HOME/private/a ${HOME}/private/b", ("HOME", "private")),
+        ("foo_C:\\Users\\John Doe\\game.exe", ("Users", "John", "Doe", "game.exe")),
         ("C:Users\\Alice\\game.exe \\Users\\Alice\\game.exe", ("Alice", "Users")),
         (
             "\\Device\\HarddiskVolume3\\Users\\Alice\\game.exe",
@@ -378,6 +385,10 @@ def test_tooltip_formatting_comprehensive_pii_scrubbing_and_utf16_truncation() -
         assert "<path>" not in out
         for leak in forbidden:
             assert leak not in out, f"Leaked {leak!r} from {raw_label!r} into {out!r}"
+
+    # Normal titles with colons/slashes remain intact
+    for safe_lbl in ("God of War: Ragnarok", "A: Story / Mode"):
+        assert safe_lbl in format_tray_tooltip(TrayState(connected=False, active_label=safe_lbl))
 
     # Astral emoji surrogate pair truncation (2 UTF-16 code units each)
     emoji_tip = format_tray_tooltip(TrayState(connected=True, active_label="\U0001f3ae" * 80))
@@ -594,6 +605,68 @@ def test_win32_tray_lifecycle_races_concurrent_start_timeout_and_stop_during_ini
     assert be_st.cleaned.is_set() and not be_st.loop_entered.is_set()
     assert starter_res == [False] and not ctrl_st.is_running
 
+    # 4. Immediate start() retry after failed initialize() with slow cleanup() (#406/#407 P1):
+    # thread_1 MUST complete cleanup() before _starting=False/_ready_event.set() so thread_2's
+    # live HWND / _wndproc_ref / is_running are NEVER clobbered or freed!
+    libs_r, u32_r, s32_r = _make_fake_tray_libs()
+    s32_r.fail_add = True
+    cleanup_entered = threading.Event()
+    release_cleanup = threading.Event()
+    cleanup_done = threading.Event()
+    init_count = 0
+
+    class _SlowCleanupWin32Backend(Win32TrayBackend):
+        def __init__(self, *, libs: Win32TrayLibs) -> None:
+            super().__init__(libs=libs)
+            self._slow_post_init = False
+
+        def initialize(
+            self, state: TrayState, callbacks: TrayCallbacks, state_getter: Any
+        ) -> bool:
+            nonlocal init_count
+            init_count += 1
+            ok = super().initialize(state, callbacks, state_getter)
+            if not ok and init_count == 1:
+                self._slow_post_init = True
+            return ok
+
+        def cleanup(self) -> None:
+            if self._slow_post_init:
+                self._slow_post_init = False
+                cleanup_entered.set()
+                release_cleanup.wait(timeout=2.0)
+                super().cleanup()
+                cleanup_done.set()
+                return
+            super().cleanup()
+
+    be_retry = _SlowCleanupWin32Backend(libs=libs_r)
+    ctrl_retry = WindowsTrayController(backend=be_retry, start_timeout_s=2.0)
+    r_pair: list[bool] = []
+    t_first = threading.Thread(target=lambda: r_pair.append(ctrl_retry.start()))
+    t_second = threading.Thread(target=lambda: r_pair.append(ctrl_retry.start()))
+    t_first.start()
+    assert cleanup_entered.wait(timeout=1.0)
+    # Concurrent start() during slow cleanup MUST wait instead of spawning overlapping init
+    t_second.start()
+    time.sleep(0.03)
+    assert init_count == 1
+    release_cleanup.set()
+    t_first.join(timeout=2.0)
+    t_second.join(timeout=2.0)
+    assert cleanup_done.is_set() and r_pair == [False, False] and init_count == 1
+    assert not ctrl_retry.is_running
+
+    # Immediate retry now succeeds with intact HWND, WNDPROC, icon, and zero NIM_DELETE theft
+    s32_r.fail_add = False
+    assert ctrl_retry.start() is True
+    assert ctrl_retry.is_running is True
+    assert be_retry._hwnd == u32_r.hwnd_handle
+    assert be_retry._wndproc_ref is not None and be_retry._icon_added is True
+    assert not any(ev[0] == NIM_DELETE for ev in s32_r.nid_events)
+    ctrl_retry.stop()
+    assert not ctrl_retry.is_running and be_retry._wndproc_ref is None
+
 
 def test_win32_tray_on_quit_calling_stop_from_pump_thread_no_deadlock() -> None:
     libs, u32, _ = _make_fake_tray_libs()
@@ -651,16 +724,20 @@ def test_win32_tray_direct_init_rollback_error_resilience_and_pii_free_logs(
     assert backend._wndproc_ref is None
 
     # Direct initialize() rollback on failure & exception (without controller!)
-    for fail_mode in ("register", "window", "add", "exc"):
+    for fail_mode in ("register", "window", "load_icon", "add", "exc"):
         l2, u2, s2 = _make_fake_tray_libs()
         u2.fail_register_class = fail_mode == "register"
         u2.fail_create_window = fail_mode == "window"
         u2.raise_on_create_window = fail_mode == "exc"
+        u2.raise_on_load_icon = fail_mode == "load_icon"
         s2.fail_add = fail_mode == "add"
         b2 = Win32TrayBackend(libs=l2)
-        if fail_mode == "exc":
-            with pytest.raises(RuntimeError, match="create window crash"):
+        if fail_mode in ("exc", "load_icon"):
+            pat = "create window crash" if fail_mode == "exc" else "load icon crash"
+            with pytest.raises(RuntimeError, match=pat):
                 b2.initialize(TrayState(), TrayCallbacks(), TrayState)
+            if fail_mode == "load_icon":
+                assert any(n == "DestroyWindow" and a == (u2.hwnd_handle,) for n, a in u2.calls)
             assert any(n == "UnregisterClassW" for n, _ in u2.calls)
         else:
             assert b2.initialize(TrayState(), TrayCallbacks(), TrayState) is False
