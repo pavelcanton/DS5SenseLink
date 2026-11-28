@@ -69,16 +69,17 @@ class SnapshotBroadcaster:
             current_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             current_loop = None
-        isolate = len(items) > 1
         dead: list[asyncio.Queue[dict[str, Any]]] = []
         for queue, owner_loop in items:
-            payload = copy.deepcopy(snapshot) if isolate else snapshot
+            payload = copy.deepcopy(snapshot)
             if owner_loop is not None and owner_loop is not current_loop:
                 if owner_loop.is_closed():
                     dead.append(queue)
                     continue
-                with contextlib.suppress(RuntimeError):
+                try:
                     owner_loop.call_soon_threadsafe(_push_drop_oldest, queue, payload)
+                except RuntimeError:
+                    dead.append(queue)
                 continue
             _push_drop_oldest(queue, payload)
         if dead:

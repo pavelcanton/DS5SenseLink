@@ -152,6 +152,8 @@ class DualSenseWorkbenchEngine:
         """Open transport if needed and begin periodic polling + arbitration loop."""
         hz = _yield_policy.validate_poll_hz(poll_hz)
         async with self._lifecycle_lock:
+            if self._running and self._loop_task is not None and not self._loop_task.done():
+                return
             tx = self._transport
             if not tx.is_connected:
                 tx.open()
@@ -216,12 +218,11 @@ class DualSenseWorkbenchEngine:
     ) -> dict[str, Any]:
         """Configure native-game yield override, direct-HID mod games, or Mock USB/BT mode."""
         clean_now = _yield_policy.validate_now(now)
-        mode_changed = self._policy.update_connection_policy(
+        mode_changed = self._policy.apply_connection_policy(
             self._transport, force_override_native=force_override_native,
             simulated_connection_mode=simulated_connection_mode,
-            direct_hid_yield_games=direct_hid_yield_games,
+            direct_hid_yield_games=direct_hid_yield_games, now=clean_now,
         )
-        self._apply_yield_and_game_layer(self._policy.active_game, now=clean_now)
         if mode_changed:
             self._notify_live_haptics_transport()
         if not self._policy.yield_active:
@@ -230,8 +231,7 @@ class DualSenseWorkbenchEngine:
 
     def toggle_direct_hid_yield_game(self, game_id: str, enabled: bool) -> dict[str, Any]:
         """Enable or disable Direct-HID mod yield for a game ID and return updated snapshot."""
-        self._policy.toggle_direct_hid_yield_game(game_id, enabled)
-        self._apply_yield_and_game_layer(self._policy.active_game, now=None)
+        self._policy.apply_toggle_direct_hid_yield_game(game_id, enabled, transport=self._transport)
         if not self._policy.yield_active:
             self._flush_output_safe(note="toggle_direct_hid_yield")
         return self.get_snapshot()
@@ -339,6 +339,8 @@ class DualSenseWorkbenchEngine:
         self, side: TriggerSide, effect: TriggerEffect, *, source: PrioritySource = "MANUAL_LAB",
         ttl_seconds: float | None = None, now: float | None = None,
     ) -> bytes:
+        if not isinstance(effect, TriggerEffect):
+            raise TypeError(f"Expected TriggerEffect, got {type(effect).__name__}")
         clean_side = _yield_policy.validate_trigger_side(side)
         clean_src = _yield_policy.validate_priority_source(source)
         clean_ttl = _yield_policy.validate_ttl(ttl_seconds)

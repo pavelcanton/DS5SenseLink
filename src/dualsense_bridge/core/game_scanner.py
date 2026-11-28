@@ -17,6 +17,7 @@ from typing import Literal
 
 from dualsense_bridge.core._fs_guard import (
     has_reparse_segment,
+    has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,
     loads_strict_json,
     read_bounded_regular_text,
@@ -59,37 +60,78 @@ class InstalledGame:
         return data
 
 
-_EXE_SUBPATH_PATTERNS: tuple[str, ...] = (
-    "*/{exe}",
-    "bin/*/{exe}",
-    "Bin/*/{exe}",
-    "*/Binaries/Win64/{exe}",
-    "*/*/Win64/{exe}",
-)
-_WILDCARD_EXE_PATTERNS: tuple[str, ...] = (
-    "*/*.exe",
-    "bin/*/*.exe",
-    "Bin/*/*.exe",
-    "*/Binaries/Win64/*.exe",
-    "*/*/Win64/*.exe",
+_SAFE_SUBPATH_LAYOUTS: tuple[tuple[str, ...], ...] = (
+    (),
+    ("*",),
+    ("bin", "*"),
+    ("*", "Binaries", "Win64"),
+    ("*", "*", "Win64"),
 )
 
 
-def _is_safe_regular_candidate(root: pathlib.Path, candidate: pathlib.Path) -> bool:
+def _list_safe_child_dirs(cur: pathlib.Path, segment: str) -> list[pathlib.Path]:
+    seg_low = segment.lower()
+    out: list[pathlib.Path] = []
     try:
-        rel = candidate.relative_to(root)
-        if has_reparse_segment(root, rel):
-            return False
-        return candidate.is_file()
-    except (OSError, ValueError):
-        return False
-
-
-def _safe_glob(base: pathlib.Path, pattern: str) -> list[pathlib.Path]:
-    try:
-        return list(base.glob(pattern))
+        with os.scandir(cur) as entries:
+            for entry in entries:
+                if segment != "*" and entry.name.lower() != seg_low:
+                    continue
+                child = pathlib.Path(entry.path)
+                if not is_symlink_or_reparse(child) and entry.is_dir(follow_symlinks=False):
+                    out.append(child)
     except OSError:
         return []
+    return out
+
+
+def _resolve_safe_layout_dirs(
+    root: pathlib.Path, segments: tuple[str, ...]
+) -> list[pathlib.Path]:
+    dirs = [root]
+    for seg in segments:
+        nxt: list[pathlib.Path] = []
+        for cur in dirs:
+            nxt.extend(_list_safe_child_dirs(cur, seg))
+        if not nxt:
+            return []
+        dirs = nxt
+    return dirs
+
+
+def _find_safe_exe_in_dir(
+    leaf_dir: pathlib.Path, wanted_lower: frozenset[str] | dict[str, GameMetadata]
+) -> pathlib.Path | None:
+    try:
+        with os.scandir(leaf_dir) as entries:
+            for entry in entries:
+                if entry.name.lower() not in wanted_lower:
+                    continue
+                child = pathlib.Path(entry.path)
+                if not is_symlink_or_reparse(child) and entry.is_file(follow_symlinks=False):
+                    return child
+    except OSError:
+        return None
+    return None
+
+
+def _list_safe_dir_files(
+    base: pathlib.Path, *, prefix: str = "", suffix: str = ""
+) -> list[pathlib.Path]:
+    pref_low, suf_low = prefix.lower(), suffix.lower()
+    out: list[pathlib.Path] = []
+    try:
+        with os.scandir(base) as entries:
+            for entry in entries:
+                low = entry.name.lower()
+                if not low.startswith(pref_low) or not low.endswith(suf_low):
+                    continue
+                child = pathlib.Path(entry.path)
+                if not is_symlink_or_reparse(child) and entry.is_file(follow_symlinks=False):
+                    out.append(child)
+    except OSError:
+        return []
+    return sorted(out)
 
 
 def _find_matching_exe(install_dir: pathlib.Path, exe_names: tuple[str, ...]) -> str | None:
@@ -98,43 +140,13 @@ def _find_matching_exe(install_dir: pathlib.Path, exe_names: tuple[str, ...]) ->
             return None
     except OSError:
         return None
-    for exe in exe_names:
-        if _is_safe_regular_candidate(install_dir, install_dir / exe):
-            return exe
-    for pattern in _EXE_SUBPATH_PATTERNS:
-        for exe in exe_names:
-            for candidate in _safe_glob(install_dir, pattern.format(exe=exe)):
-                if _is_safe_regular_candidate(install_dir, candidate):
-                    return exe
-    return None
-
-
-def _match_exe_against_catalog(
-    install_dir: pathlib.Path,
-    candidate: pathlib.Path,
-    by_exe: dict[str, GameMetadata],
-) -> tuple[GameMetadata, str] | None:
-    game = by_exe.get(candidate.name.lower())
-    if game is None or not _is_safe_regular_candidate(install_dir, candidate):
-        return None
-    low = candidate.name.lower()
-    canonical = next((e for e in game.exe_names if e.lower() == low), candidate.name)
-    return game, canonical
-
-
-def _scan_root_dir_exes(
-    install_dir: pathlib.Path,
-    by_exe: dict[str, GameMetadata],
-) -> tuple[GameMetadata, str] | None:
-    try:
-        with os.scandir(install_dir) as entries:
-            names = [e.path for e in entries if e.name.lower().endswith(".exe")]
-    except OSError:
-        return None
-    for path_str in names:
-        hit = _match_exe_against_catalog(install_dir, pathlib.Path(path_str), by_exe)
-        if hit is not None:
-            return hit
+    canonical_by_low = {exe.lower(): exe for exe in exe_names}
+    wanted = frozenset(canonical_by_low)
+    for layout in _SAFE_SUBPATH_LAYOUTS:
+        for leaf_dir in _resolve_safe_layout_dirs(install_dir, layout):
+            hit = _find_safe_exe_in_dir(leaf_dir, wanted)
+            if hit is not None:
+                return canonical_by_low[hit.name.lower()]
     return None
 
 
@@ -142,17 +154,17 @@ def _scan_dir_for_catalog_exe(
     install_dir: pathlib.Path,
     by_exe: dict[str, GameMetadata],
 ) -> tuple[GameMetadata, str] | None:
-    """Scan bounded install_dir layouts once and match .exe filenames in O(1)."""
+    """Scan bounded install_dir layouts via os.scandir, skipping reparse dirs before descent."""
     if is_symlink_or_reparse(install_dir):
         return None
-    root_hit = _scan_root_dir_exes(install_dir, by_exe)
-    if root_hit is not None:
-        return root_hit
-    for pattern in _WILDCARD_EXE_PATTERNS:
-        for candidate in _safe_glob(install_dir, pattern):
-            hit = _match_exe_against_catalog(install_dir, candidate, by_exe)
+    for layout in _SAFE_SUBPATH_LAYOUTS:
+        for leaf_dir in _resolve_safe_layout_dirs(install_dir, layout):
+            hit = _find_safe_exe_in_dir(leaf_dir, by_exe)
             if hit is not None:
-                return hit
+                low = hit.name.lower()
+                game = by_exe[low]
+                canonical = next((e for e in game.exe_names if e.lower() == low), hit.name)
+                return game, canonical
     return None
 
 
@@ -204,7 +216,11 @@ def _resolve_local_dir(raw: str) -> pathlib.Path | None:
     if candidate is None:
         return None
     try:
-        if is_symlink_or_reparse(candidate) or not candidate.exists():
+        if (
+            has_symlink_or_mount_ancestor(candidate)
+            or is_symlink_or_reparse(candidate)
+            or not candidate.exists()
+        ):
             return None
         resolved = candidate.resolve()
         if str(resolved).replace("/", "\\").startswith("\\\\") or not resolved.is_dir():
@@ -252,9 +268,10 @@ def _parse_steam_library_dirs(steam_root: pathlib.Path) -> list[pathlib.Path]:
         seen_resolved: set[pathlib.Path] = {steam_root.resolve()}
     except OSError:
         return dirs
-    vdf_path = steam_root / "steamapps" / "libraryfolders.vdf"
+    vdf_rel = pathlib.Path("steamapps") / "libraryfolders.vdf"
+    vdf_path = steam_root / vdf_rel
     try:
-        if is_symlink_or_reparse(vdf_path) or not vdf_path.is_file():
+        if has_reparse_segment(steam_root, vdf_rel) or not vdf_path.is_file():
             return dirs
         text = _read_manifest_text(vdf_path)
     except (OSError, ValueError) as exc:
@@ -365,7 +382,7 @@ def scan_steam_libraries(
             common_root = _resolve_safe_common_root(steamapps)
             if common_root is None:
                 continue
-            for acf in sorted(_safe_glob(steamapps, "appmanifest_*.acf")):
+            for acf in _list_safe_dir_files(steamapps, prefix="appmanifest_", suffix=".acf"):
                 item = _parse_steam_acf(acf, common_root, by_appid, seen_ids)
                 if item is not None:
                     found.append(item)
@@ -431,7 +448,7 @@ def scan_epic_manifests(
     by_exe = {exe.lower(): g for g in catalog for exe in g.exe_names}
     found: list[InstalledGame] = []
     seen_ids: set[str] = set()
-    for item_file in sorted(_safe_glob(safe_dir, "*.item")):
+    for item_file in _list_safe_dir_files(safe_dir, suffix=".item"):
         item = _parse_epic_item(item_file, by_exe, seen_ids)
         if item is not None:
             found.append(item)

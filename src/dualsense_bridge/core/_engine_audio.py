@@ -212,6 +212,7 @@ class EngineAudioCoordinator:
         self._channel_test_cancel: threading.Event | None = None
         self._channel_test_idle = threading.Event()
         self._channel_test_idle.set()
+        self._active_channel_tests = 0
         self._stopping_channel_tests = False
         self._audio_trigger = AudioToTriggerEngine()
         self._last_a2t_live_frames: int = 0
@@ -289,65 +290,51 @@ class EngineAudioCoordinator:
                 logger.debug("USB speaker mute command skipped: %s", type(exc).__name__)
 
     def notify_live_haptics_transport(
-        self,
-        live_haptics: LiveAudioHapticsWorker,
-        transport: ControllerTransport,
-        *,
-        connection_mode: ConnectionMode,
-        is_mock: bool = False,
+        self, live_haptics: LiveAudioHapticsWorker, transport: ControllerTransport,
+        *, connection_mode: ConnectionMode, is_mock: bool = False,
     ) -> None:
         reconfig = getattr(live_haptics, "reconfigure_transport", None)
         if not callable(reconfig):
             return
         connected = transport.is_connected
+        eff_mode: ConnectionMode = "mock" if is_mock else connection_mode
         bt_sink: BtHapticsSink | None = (
             transport
             if (not is_mock and connected and isinstance(transport, BtHapticsSink))
             else None
         )
-        reconfig(connection_mode=connection_mode, bt_sink=bt_sink, connected=connected)
+        reconfig(connection_mode=eff_mode, bt_sink=bt_sink, connected=connected)
 
     def start_live_haptics(
-        self,
-        live_haptics: LiveAudioHapticsWorker,
-        transport: ControllerTransport,
-        *,
-        sink_mode: LiveSinkMode,
-        connection_mode: ConnectionMode,
-        yield_active: bool,
-        yield_reason: str,
-        is_mock: bool = False,
-        is_yielding: Callable[[], bool] | None = None,
-        flush_lock: threading.Lock | None = None,
+        self, live_haptics: LiveAudioHapticsWorker, transport: ControllerTransport,
+        *, sink_mode: LiveSinkMode, connection_mode: ConnectionMode,
+        yield_active: bool, yield_reason: str, is_mock: bool = False,
+        is_yielding: Callable[[], bool] | None = None, flush_lock: threading.Lock | None = None,
     ) -> LiveHapticsStatus:
         self.reset_live_a2t_cursor()
-        live_yield = yield_active or (is_yielding is not None and is_yielding())
-        if sink_mode in ("auto", "usb_4ch"):
-            self.mute_usb_speaker_for_haptics(
-                transport,
-                connection_mode=connection_mode,
-                yield_active=live_yield,
-                is_yielding=is_yielding,
-                flush_lock=flush_lock,
-            )
         connected = transport.is_connected
+        eff_mode: ConnectionMode = "mock" if (is_mock and sink_mode == "auto") else connection_mode
+        live_yield = yield_active or (is_yielding is not None and is_yielding())
+        if not is_mock and connected and sink_mode in ("auto", "usb_4ch"):
+            self.mute_usb_speaker_for_haptics(
+                transport, connection_mode=eff_mode, yield_active=live_yield,
+                is_yielding=is_yielding, flush_lock=flush_lock,
+            )
         bt_sink: BtHapticsSink | None = (
             transport
             if (not is_mock and connected and isinstance(transport, BtHapticsSink))
             else None
         )
         live_yield = yield_active or (is_yielding is not None and is_yielding())
-        live_haptics.set_paused(live_yield, reason=yield_reason if live_yield else "")
-        status = live_haptics.start(
-            sink_mode=sink_mode, connection_mode=connection_mode, bt_sink=bt_sink
-        )
         if not connected and not is_mock:
+            live_haptics.set_paused(True, reason="device_reconnecting")
+            live_haptics.start(sink_mode=sink_mode, connection_mode=eff_mode, bt_sink=None)
             reconfig = getattr(live_haptics, "reconfigure_transport", None)
             if callable(reconfig):
-                status = reconfig(
-                    connection_mode=connection_mode, bt_sink=None, connected=False
-                )
-        return status
+                reconfig(connection_mode=eff_mode, bt_sink=None, connected=False)
+            return live_haptics.set_paused(live_yield, reason=yield_reason if live_yield else "")
+        live_haptics.set_paused(live_yield, reason=yield_reason if live_yield else "")
+        return live_haptics.start(sink_mode=sink_mode, connection_mode=eff_mode, bt_sink=bt_sink)
 
     def get_audio_trigger_snapshot(
         self, *, connection_mode: str, now: float | None = None
@@ -530,18 +517,26 @@ class EngineAudioCoordinator:
             "preview": [round(_finite_float(s), 4) for s in out[:64]],
         }
 
+    def _enter_channel_test(self) -> bool:
+        with self._channel_state_lock:
+            if self._stopping_channel_tests:
+                return False
+            self._active_channel_tests += 1
+            self._channel_test_idle.clear()
+            return True
+
+    def _exit_channel_test(self, cancel_evt: threading.Event | None) -> None:
+        with self._channel_state_lock:
+            if cancel_evt is not None and self._channel_test_cancel is cancel_evt:
+                self._channel_test_cancel = None
+            self._active_channel_tests = max(0, self._active_channel_tests - 1)
+            if self._active_channel_tests == 0:
+                self._channel_test_idle.set()
+
     def run_channel_test(
-        self,
-        target: ChannelTestTarget,
-        *,
-        connection_mode: str,
-        connected: bool,
-        yield_active: bool,
-        is_mock: bool,
-        bt_sink: BtHapticsSink | None,
-        duration_ms: int = 350,
-        gain: float = 0.6,
-        frequency_hz: float | None = None,
+        self, target: ChannelTestTarget, *, connection_mode: str, connected: bool,
+        yield_active: bool, is_mock: bool, bt_sink: BtHapticsSink | None,
+        duration_ms: int = 350, gain: float = 0.6, frequency_hz: float | None = None,
         is_yielding: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Run an isolated speaker or VCM channel test serialized against Type 10 bursts."""
@@ -550,34 +545,30 @@ class EngineAudioCoordinator:
             if (is_mock and (connection_mode != "usb" or self._usb_render_factory is None))
             else connection_mode
         )
-        self._cancel_active_channel_test()
-        self._burst_runner.cancel_active(wait_s=0.2)
-        with self._playback_lock:
-            cancel_evt = threading.Event()
-            with self._channel_state_lock:
-                if self._stopping_channel_tests:
-                    cancel_evt.set()
-                self._channel_test_cancel = cancel_evt
-                self._channel_test_idle.clear()
-            try:
+        if not self._enter_channel_test():
+            return {"target": target, "played": False, "backend": "stopping", "reason": "Stopping."}
+        cancel_evt: threading.Event | None = None
+        try:
+            self._cancel_active_channel_test()
+            self._burst_runner.cancel_active(wait_s=0.2)
+            with self._playback_lock:
+                cancel_evt = threading.Event()
+                with self._channel_state_lock:
+                    if self._stopping_channel_tests:
+                        return {
+                            "target": target, "played": False, "backend": "stopping",
+                            "reason": "Stopping.",
+                        }
+                    self._channel_test_cancel = cancel_evt
                 live_yield = yield_active or (is_yielding is not None and is_yielding())
                 return run_channel_test_burst(
-                    target,
-                    connection_mode=effective_mode,
-                    connected=connected,
-                    yield_active=live_yield,
-                    bt_sink=bt_sink,
-                    usb_render_factory=self._usb_render_factory,
-                    duration_ms=duration_ms,
-                    frequency_hz=frequency_hz,
-                    gain=gain,
-                    cancel_event=cancel_evt,
+                    target, connection_mode=effective_mode, connected=connected,
+                    yield_active=live_yield, bt_sink=bt_sink,
+                    usb_render_factory=self._usb_render_factory, duration_ms=duration_ms,
+                    frequency_hz=frequency_hz, gain=gain, cancel_event=cancel_evt,
                 )
-            finally:
-                with self._channel_state_lock:
-                    if self._channel_test_cancel is cancel_evt:
-                        self._channel_test_cancel = None
-                    self._channel_test_idle.set()
+        finally:
+            self._exit_channel_test(cancel_evt)
 
     def get_audio_trigger_status(
         self, *, connection_mode: str, now: float | None = None

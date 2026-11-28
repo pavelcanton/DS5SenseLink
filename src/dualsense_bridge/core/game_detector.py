@@ -147,6 +147,8 @@ class GameCatalogEntry(BaseModel):
     def _validate_telemetry_source(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        if _has_disallowed_control_char(value):
+            raise ValueError(f"Invalid telemetry_source {value!r}: control characters disallowed")
         cleaned = value.strip().lower()
         if not cleaned:
             return None

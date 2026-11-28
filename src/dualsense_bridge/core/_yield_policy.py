@@ -266,6 +266,19 @@ class YieldPolicyController:
             self._apply_game_profile_layer(game, now=now)
             return True, needs_deferred_mute
 
+    def reapply_active_game(
+        self, *, connection_mode: ConnectionMode, now: float | None,
+        defer_speaker_mute: bool = False,
+    ) -> tuple[bool, bool]:
+        """Re-apply yield and GAME_PROFILE for current active_game atomically under _policy_lock."""
+        with self._policy_lock:
+            return self.apply_yield_and_game_layer(
+                self._active_game,
+                connection_mode=connection_mode,
+                now=now,
+                defer_speaker_mute=defer_speaker_mute,
+            )
+
     def sync_foreground_game(
         self,
         exe: str | None,
@@ -332,6 +345,30 @@ class YieldPolicyController:
                 mode_changed = True
             return mode_changed
 
+    def apply_connection_policy(
+        self,
+        transport: ControllerTransport,
+        *,
+        force_override_native: bool | None,
+        simulated_connection_mode: ConnectionMode | None,
+        direct_hid_yield_games: Iterable[str] | None,
+        now: float | None,
+    ) -> bool:
+        """Atomically update connection policy and reapply active_game under _policy_lock."""
+        with self._policy_lock:
+            mode_changed = self.update_connection_policy(
+                transport,
+                force_override_native=force_override_native,
+                simulated_connection_mode=simulated_connection_mode,
+                direct_hid_yield_games=direct_hid_yield_games,
+            )
+            self.apply_yield_and_game_layer(
+                self._active_game,
+                connection_mode=self.effective_connection_mode(transport),
+                now=now,
+            )
+            return mode_changed
+
     def toggle_direct_hid_yield_game(self, game_id: str, enabled: bool) -> None:
         """Add or remove a single game ID in the immutable Direct-HID yield set."""
         if not isinstance(game_id, str):
@@ -345,6 +382,18 @@ class YieldPolicyController:
                 self._direct_hid_yield_games = self._direct_hid_yield_games | {cleaned}
             else:
                 self._direct_hid_yield_games = self._direct_hid_yield_games - {cleaned}
+
+    def apply_toggle_direct_hid_yield_game(
+        self, game_id: str, enabled: bool, *, transport: ControllerTransport
+    ) -> None:
+        """Atomically toggle Direct-HID yield game and reapply active_game under _policy_lock."""
+        with self._policy_lock:
+            self.toggle_direct_hid_yield_game(game_id, enabled)
+            self.apply_yield_and_game_layer(
+                self._active_game,
+                connection_mode=self.effective_connection_mode(transport),
+                now=None,
+            )
 
     def set_auto_profile_enabled(self, enabled: bool) -> bool:
         """Enable or disable automatic foreground profile & yield handling."""

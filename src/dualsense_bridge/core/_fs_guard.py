@@ -12,6 +12,8 @@ from collections.abc import Callable
 from typing import Any
 
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
+_IO_REPARSE_TAG_MOUNT_POINT: int = 0xA0000003
+_IO_REPARSE_TAG_SYMLINK: int = 0xA000000C
 _ORIG_PATH_READ_TEXT = pathlib.Path.read_text
 
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
@@ -55,6 +57,34 @@ def refuse_symlink_or_reparse(path: pathlib.Path, *, label: str = "path") -> Non
     """Raise ValueError if path is a symlink or Windows NTFS junction/reparse point."""
     if is_symlink_or_reparse(path):
         raise ValueError(f"Refusing symlink or junction {label}: {path.name!r}")
+
+
+def _stat_is_symlink_or_mount(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    tag = getattr(st, "st_reparse_tag", 0)
+    if tag != 0:
+        return tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT)
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def has_symlink_or_mount_ancestor(path: pathlib.Path) -> bool:
+    """Incrementally check every path component for symlink or NTFS junction/mount reparse tags."""
+    parts = path.parts
+    if not parts:
+        return False
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        try:
+            st = os.lstat(cursor)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if _stat_is_symlink_or_mount(st):
+            return True
+    return False
 
 
 def has_reparse_segment(root: pathlib.Path, rel: pathlib.Path) -> bool:
@@ -120,6 +150,32 @@ def read_bounded_regular_text(
         return text
     raw = read_bounded_regular_bytes(path, max_bytes=max_bytes)
     return raw.decode(encoding, errors=errors)
+
+
+def atomic_write_bytes(
+    dest: pathlib.Path,
+    content: bytes,
+    *,
+    replace_fn: Callable[[os.PathLike[str], os.PathLike[str]], object] = os.replace,
+) -> None:
+    """Atomically write raw bytes with symlink refusal, flush+fsync & BaseException cleanup."""
+    parent = dest.parent
+    refuse_symlink_or_reparse(parent, label="directory")
+    parent.mkdir(parents=True, exist_ok=True)
+    refuse_symlink_or_reparse(parent, label="directory")
+    refuse_symlink_or_reparse(dest, label="target file")
+    tmp = dest.with_name(f".{dest.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        refuse_symlink_or_reparse(dest, label="target file")
+        replace_fn(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def atomic_write_text(

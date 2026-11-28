@@ -49,28 +49,69 @@ async def run_teardown_steps(
         raise cancelled
 
 
+def _close_quietly(tx: ControllerTransport | None) -> None:
+    if tx is not None:
+        with contextlib.suppress(OSError, RuntimeError):
+            tx.close()
+
+
+def _discover_with_handoff(
+    enumerate_fn: Callable[[], list[DeviceInfo]],
+    transport_cls: Callable[[DeviceInfo], Any],
+    cancel_evt: threading.Event,
+    handoff_lock: threading.Lock,
+    state: dict[str, Any],
+) -> ControllerTransport | None:
+    candidate = discover_and_open_hid_transport(
+        enumerate_fn, transport_cls, cancel_event=cancel_evt
+    )
+    if candidate is None:
+        return None
+    with handoff_lock:
+        if state["cancelled"] or cancel_evt.is_set():
+            to_close: ControllerTransport | None = candidate
+        else:
+            state["tx"] = candidate
+            to_close = None
+    if to_close is not None:
+        _close_quietly(to_close)
+        return None
+    return candidate
+
+
 async def discover_hid_cancellable(
     enumerate_fn: Callable[[], list[DeviceInfo]],
     transport_cls: Callable[[DeviceInfo], Any],
     active_cancels: set[threading.Event],
 ) -> tuple[ControllerTransport | None, threading.Event]:
-    """Run hot-plug HID discovery on a worker thread with cancellation-safe handle cleanup."""
+    """Run hot-plug HID discovery on a worker thread with cancellation-safe handle handoff."""
     cancel_evt = threading.Event()
+    handoff_lock = threading.Lock()
+    state: dict[str, Any] = {"cancelled": False, "tx": None}
     active_cancels.add(cancel_evt)
     try:
         tx = await asyncio.to_thread(
-            discover_and_open_hid_transport,
-            enumerate_fn,
-            transport_cls,
-            cancel_event=cancel_evt,
+            _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock, state
         )
+        with handoff_lock:
+            published: ControllerTransport | None = state["tx"]
+            state["tx"] = None
+            cancelled = bool(state["cancelled"]) or cancel_evt.is_set()
+        if cancelled:
+            await asyncio.to_thread(_close_quietly, published or tx)
+            return None, cancel_evt
         return tx, cancel_evt
-    except asyncio.CancelledError:
-        cancel_evt.set()
-        raise
     except (OSError, RuntimeError) as exc:
         logger.debug("Hot-plug HID discovery failed (%s)", type(exc).__name__)
         return None, cancel_evt
+    except BaseException:
+        cancel_evt.set()
+        with handoff_lock:
+            state["cancelled"] = True
+            leaked: ControllerTransport | None = state["tx"]
+            state["tx"] = None
+        _close_quietly(leaked)
+        raise
     finally:
         active_cancels.discard(cancel_evt)
 
@@ -184,7 +225,11 @@ async def try_hotplug_reconnect(
     with contextlib.suppress(OSError, RuntimeError):
         await asyncio.to_thread(old_tx.close)
     host._was_connected, host._last_input_rx_monotonic = new_tx.is_connected, time.monotonic()
-    host._apply_yield_and_game_layer(host._policy.active_game, now=None, defer_speaker_mute=True)
+    host._policy.reapply_active_game(
+        connection_mode=host._policy.effective_connection_mode(new_tx),
+        now=None,
+        defer_speaker_mute=True,
+    )
     host._notify_live_haptics_transport()
     if (
         host._live_haptics.get_status().running
@@ -262,7 +307,8 @@ async def run_engine_loop(host: EngineLifecycleHost, interval_s: float) -> None:
             detect_counter += 1
             await asyncio.sleep(interval_s)
     finally:
-        host._running = False
+        if host._loop_task is None or host._loop_task is asyncio.current_task():
+            host._running = False
 
 
 def read_transport_latest(

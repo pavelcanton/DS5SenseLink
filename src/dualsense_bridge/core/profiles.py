@@ -109,6 +109,8 @@ def sanitize_profile_id(profile_id: str) -> str:
     """Validate a profile identifier to prevent path traversal or Windows device-name collisions."""
     if not isinstance(profile_id, str):
         raise ValueError(f"Invalid profile_id type: {type(profile_id).__name__}")
+    if any(_is_disallowed_profile_char(ch) for ch in profile_id):
+        raise ValueError("Invalid profile_id: control or surrogate characters are disallowed.")
     cleaned = profile_id.strip()
     if not _SAFE_ID_RE.match(cleaned) or is_windows_reserved_name(cleaned):
         raise ValueError(
@@ -562,89 +564,87 @@ class CommandArbiter:
         if source == "DEFAULT" or ttl is None or ttl == 0.0:
             return None
         expires = ts + ttl
-        if not math.isfinite(expires):
-            raise ValueError("Layer expiry timestamp overflowed float range")
+        if not math.isfinite(expires) or expires <= ts:
+            raise ValueError("Layer expiry timestamp overflowed or lost float precision")
         return expires
 
+    @staticmethod
+    def _validate_command_and_explicit(
+        command: object, explicit_led_brightness: object
+    ) -> tuple[OutputCommand, bool | None]:
+        if not isinstance(command, OutputCommand):
+            raise TypeError(f"Expected OutputCommand, got {type(command).__name__}")
+        if explicit_led_brightness is not None and type(explicit_led_brightness) is not bool:
+            raise ValueError(
+                f"explicit_led_brightness must be bool or None, got "
+                f"{type(explicit_led_brightness).__name__}"
+            )
+        return command, explicit_led_brightness
+
     def set_layer(
-        self,
-        source: PrioritySource,
-        command: OutputCommand,
-        *,
-        label: str = "",
-        ttl_seconds: float | None = None,
-        explicit_led_brightness: bool | None = None,
+        self, source: PrioritySource, command: OutputCommand, *, label: str = "",
+        ttl_seconds: float | None = None, explicit_led_brightness: bool | None = None,
         now: float | None = None,
     ) -> None:
         """Set or replace a priority layer (with optional TTL expiry)."""
         valid_src = _validate_arbiter_source(source)
-        ts = _validate_arbiter_now(now)
-        clean_ttl = _validate_arbiter_ttl(ttl_seconds)
+        valid_cmd, valid_explicit = self._validate_command_and_explicit(
+            command, explicit_led_brightness
+        )
+        ts, clean_ttl = _validate_arbiter_now(now), _validate_arbiter_ttl(ttl_seconds)
         if valid_src == "AUDIO_TRIGGER":
-            _enforce_official_audio_triggers(command)
+            _enforce_official_audio_triggers(valid_cmd)
         expires = self._compute_expires(valid_src, ts, clean_ttl)
         with self._lock:
             self._slots[valid_src] = ArbitrationSlot(
-                source=valid_src,
-                label=label or valid_src.lower(),
-                command=command,
-                expires_at=expires,
-                explicit_led_brightness=explicit_led_brightness,
+                source=valid_src, label=label or valid_src.lower(), command=valid_cmd,
+                expires_at=expires, explicit_led_brightness=valid_explicit,
             )
 
     def update_layer(
-        self,
-        source: PrioritySource,
-        patch: OutputCommand,
-        *,
-        label: str | None = None,
-        ttl_seconds: float | None = None,
-        explicit_led_brightness: bool | None = None,
+        self, source: PrioritySource, patch: OutputCommand, *, label: str | None = None,
+        ttl_seconds: float | None = None, explicit_led_brightness: bool | None = None,
         now: float | None = None,
     ) -> None:
         """Merge partial updates into an existing layer (creating it if absent)."""
         valid_src = _validate_arbiter_source(source)
-        ts = _validate_arbiter_now(now)
-        clean_ttl = _validate_arbiter_ttl(ttl_seconds)
+        valid_patch, valid_explicit = self._validate_command_and_explicit(
+            patch, explicit_led_brightness
+        )
+        ts, clean_ttl = _validate_arbiter_now(now), _validate_arbiter_ttl(ttl_seconds)
         with self._lock:
             existing = self._active_slot_locked(valid_src, ts)
             merged = (
                 merge_output_commands(
-                    existing.command, patch, explicit_led_brightness=explicit_led_brightness
+                    existing.command, valid_patch, explicit_led_brightness=valid_explicit
                 )
-                if existing
-                else patch
+                if existing else valid_patch
             )
             if valid_src == "AUDIO_TRIGGER":
                 _enforce_official_audio_triggers(merged)
             effective_label = label or (existing.label if existing else valid_src.lower())
             effective_explicit = _compute_effective_led_explicit(
-                existing, patch, explicit_led_brightness
+                existing, valid_patch, valid_explicit
             )
             if clean_ttl is None:
                 expires = existing.expires_at if (existing and valid_src != "DEFAULT") else None
             else:
                 expires = self._compute_expires(valid_src, ts, clean_ttl)
             self._slots[valid_src] = ArbitrationSlot(
-                source=valid_src,
-                label=effective_label,
-                command=merged,
-                expires_at=expires,
-                explicit_led_brightness=effective_explicit,
+                source=valid_src, label=effective_label, command=merged,
+                expires_at=expires, explicit_led_brightness=effective_explicit,
             )
 
     def select_default_profile(
         self, command: OutputCommand, *, label: str, now: float | None = None
     ) -> None:
         """Atomically update DEFAULT profile and clear MANUAL_LAB under a single lock."""
+        valid_cmd, _ = self._validate_command_and_explicit(command, None)
         _validate_arbiter_now(now)
         with self._lock:
             self._slots["DEFAULT"] = ArbitrationSlot(
-                source="DEFAULT",
-                label=label or "default",
-                command=command,
-                expires_at=None,
-                explicit_led_brightness=None,
+                source="DEFAULT", label=label or "default", command=valid_cmd,
+                expires_at=None, explicit_led_brightness=None,
             )
             self._slots.pop("MANUAL_LAB", None)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -20,6 +21,7 @@ import yarl
 from pydantic import ValidationError
 
 from dualsense_bridge.core._fs_guard import (
+    atomic_write_bytes,
     atomic_write_text,
     is_symlink_or_reparse,
     loads_strict_json,
@@ -66,7 +68,7 @@ def _validate_sync_netloc(netloc: str) -> None:
         raise ValueError("Blocked empty host in catalog sync URL")
     if ":" in netloc:
         host_part, _, port_part = netloc.partition(":")
-        if not port_part or not port_part.isdigit() or int(port_part) != 443:
+        if port_part != "443":
             raise ValueError(f"Blocked invalid or non-standard HTTPS port in {netloc!r}")
     else:
         host_part = netloc
@@ -232,6 +234,7 @@ class CatalogManager:
         self._lock = threading.RLock()
         self._notify_lock = threading.Lock()
         self._sync_lock = asyncio.Lock()
+        self._reset_epoch = 0
 
         self._bundled_games = tuple(
             _parse_games_list(load_json_resource("games_catalog.json"), require_non_empty=True)
@@ -272,12 +275,13 @@ class CatalogManager:
         self._user_mods = self._load_optional_mods(_USER_MODS_FILE)
         meta_raw = _read_local_json(self._dir / _SYNC_META_FILE)
         raw_ts = meta_raw.get("last_sync_ts") if isinstance(meta_raw, dict) else None
-        if (
-            not isinstance(raw_ts, bool)
-            and isinstance(raw_ts, (int, float))
-            and math.isfinite(float(raw_ts))
-        ):
-            self._last_sync_ts = float(raw_ts)
+        if not isinstance(raw_ts, bool) and isinstance(raw_ts, (int, float)):
+            try:
+                parsed_ts = float(raw_ts)
+            except OverflowError:
+                parsed_ts = math.nan
+            if math.isfinite(parsed_ts):
+                self._last_sync_ts = parsed_ts
 
     def _load_optional_games(self, filename: str) -> list[GameCatalogEntry]:
         raw = _read_local_json(self._dir / filename)
@@ -410,32 +414,73 @@ class CatalogManager:
                 "mods_user": len(self._user_mods),
             }
 
+    def _snapshot_synced_files(
+        self, paths: Sequence[pathlib.Path]
+    ) -> dict[pathlib.Path, bytes | None]:
+        backups: dict[pathlib.Path, bytes | None] = {}
+        for path in paths:
+            refuse_symlink_or_reparse(path, label="synced catalog file")
+            if path.exists():
+                try:
+                    backups[path] = read_bounded_regular_bytes(
+                        path, max_bytes=MAX_CATALOG_JSON_BYTES
+                    )
+                except (OSError, ValueError):
+                    backups[path] = None
+            else:
+                backups[path] = None
+        return backups
+
+    def _rollback_synced_files(
+        self, written: Sequence[pathlib.Path], backups: dict[pathlib.Path, bytes | None]
+    ) -> None:
+        for path in reversed(written):
+            prev = backups.get(path)
+            with contextlib.suppress(OSError, ValueError):
+                if prev is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(path, prev)
+
     def _persist_synced_locked(
         self,
         parsed_games: list[GameCatalogEntry],
         parsed_mods: list[ModCatalogEntry],
         parsed_guide: dict[str, Any],
         now: float,
-    ) -> None:
+        expected_epoch: int,
+    ) -> bool:
         with self._lock:
+            if self._reset_epoch != expected_epoch:
+                return False
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
-            _atomic_write_json(
-                self._dir / _SYNCED_GAMES_FILE, [g.model_dump() for g in parsed_games]
+            writes: tuple[tuple[pathlib.Path, Any], ...] = (
+                (self._dir / _SYNCED_GAMES_FILE, [g.model_dump() for g in parsed_games]),
+                (self._dir / _SYNCED_MODS_FILE, [m.model_dump() for m in parsed_mods]),
+                (self._dir / _SYNCED_GUIDE_FILE, parsed_guide),
+                (self._dir / _SYNC_META_FILE, {"last_sync_ts": now}),
             )
-            _atomic_write_json(
-                self._dir / _SYNCED_MODS_FILE, [m.model_dump() for m in parsed_mods]
-            )
-            _atomic_write_json(self._dir / _SYNCED_GUIDE_FILE, parsed_guide)
-            _atomic_write_json(self._dir / _SYNC_META_FILE, {"last_sync_ts": now})
+            backups = self._snapshot_synced_files([p for p, _ in writes])
+            written: list[pathlib.Path] = []
+            try:
+                for path, payload in writes:
+                    _atomic_write_json(path, payload)
+                    written.append(path)
+            except BaseException:
+                self._rollback_synced_files(written, backups)
+                raise
             self._synced_games = tuple(parsed_games)
             self._synced_mods = tuple(parsed_mods)
             self._synced_guide = parsed_guide
             self._last_sync_ts = now
             self._rebuild_merged()
+            return True
 
     async def sync_from_github(self) -> dict[str, object]:
         """Download, validate, and atomically persist latest catalogs from official GitHub repo."""
         async with self._sync_lock:
+            with self._lock:
+                start_epoch = self._reset_epoch
             games_raw = await self._fetch_json("games_catalog.json")
             mods_raw = await self._fetch_json("mods_catalog.json")
             guide_raw = await self._fetch_json("buyers_guide.json")
@@ -445,10 +490,16 @@ class CatalogManager:
             parsed_guide = _parse_buyers_guide(guide_raw)
             now = round(time.time(), 3)
 
-            await asyncio.to_thread(
-                self._persist_synced_locked, parsed_games, parsed_mods, parsed_guide, now
+            persisted = await asyncio.to_thread(
+                self._persist_synced_locked,
+                parsed_games,
+                parsed_mods,
+                parsed_guide,
+                now,
+                start_epoch,
             )
-            self._notify_listeners()
+            if persisted:
+                self._notify_listeners()
             return self.get_status()
 
     async def _fetch_json(self, filename: str) -> Any:
@@ -461,6 +512,7 @@ class CatalogManager:
     def reset_synced(self) -> dict[str, object]:
         """Remove synced remote overlays while preserving all user-added games and mods."""
         with self._lock:
+            self._reset_epoch += 1
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
             for fname in (
                 _SYNCED_GAMES_FILE,

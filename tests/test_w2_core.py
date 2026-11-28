@@ -25,11 +25,13 @@ from pydantic import ValidationError
 from dualsense_bridge.audio.dsp import MicDspConfig, MicDspTelemetry
 from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.audio.live_stream import LiveAudioHapticsWorker, LiveHapticsStatus
+from dualsense_bridge.core import catalog_sync as catalog_sync_mod
 from dualsense_bridge.core import engine as engine_mod
 from dualsense_bridge.core import profiles as profiles_mod
 from dualsense_bridge.core._engine_audio import _CoalescedBurstRunner
 from dualsense_bridge.core._fs_guard import (
     atomic_write_text,
+    has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,
     loads_strict_json,
     read_bounded_regular_bytes,
@@ -37,6 +39,8 @@ from dualsense_bridge.core._fs_guard import (
 from dualsense_bridge.core._hid_async import (
     CoalescedAsyncFlusher,
     discover_and_open_hid_transport,
+    discover_hid_cancellable,
+    run_engine_loop,
 )
 from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
 from dualsense_bridge.core._subscribers import SnapshotBroadcaster
@@ -60,8 +64,10 @@ from dualsense_bridge.core.game_detector import (
 from dualsense_bridge.core.game_scanner import (
     _find_matching_exe,
     _parse_steam_acf,
+    _parse_steam_library_dirs,
     _parse_top_level_vdf_kv,
     _read_manifest_text,
+    _resolve_local_dir,
     scan_epic_manifests,
     scan_rockstar_installs,
     scan_steam_libraries,
@@ -72,6 +78,7 @@ from dualsense_bridge.core.profiles import (
     ProfileConfigModel,
     ProfileStore,
     TriggerConfigModel,
+    sanitize_profile_id,
 )
 from dualsense_bridge.core.recipes import (
     RecipeValidationError,
@@ -81,6 +88,7 @@ from dualsense_bridge.core.recipes import (
 from dualsense_bridge.core.recorder import (
     MAX_RECORDING_JSON_BYTES,
     RecordingFrame,
+    RecordingReplayer,
     SessionRecorder,
     TriggerRecording,
 )
@@ -1411,3 +1419,466 @@ class TestB1B2B4B5B6B9B10B12B14CatalogDataDetectorScanner:
         target = tmp_path / "guard.json"
         atomic_write_text(target, '{"ok": 1}\n')
         assert loads_strict_json(target.read_text(encoding="utf-8")) == {"ok": 1}
+
+
+# ===========================================================================
+# PART 3: Step 3 Round 2 Re-Audit Hard-Oracle Regressions (R2-A1..A6, R2-B1..B4)
+# ===========================================================================
+
+
+@pytest.mark.unit
+class TestRound2AuditOracles:
+    """Hard-oracle tests for all 10 Round 2 re-audit fixes (R2-A1..A6, R2-B1..B4)."""
+
+    def test_r2_a1_mock_usb_no_hw_leak_and_disconnected_physical_no_open_race(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # (a) Mock + simulated USB MUST NOT open 4-ch WASAPI sink or emit USB speaker mute
+        usb_opens = [0]
+
+        class _CountingUsbSink(_FakeUsbSink):
+            def open(self) -> None:
+                usb_opens[0] += 1
+                super().open()
+
+        mock = MockDualSenseTransport(wire_mode="usb")
+        mock.open()
+        live_mock = LiveAudioHapticsWorker(usb_render_factory=lambda: _CountingUsbSink())
+        eng_mock = DualSenseWorkbenchEngine(
+            mock, profile_dir=tmp_path / "p_m", live_haptics=live_mock
+        )
+        eng_mock.set_connection_policy(simulated_connection_mode="usb")
+        tx_before = len(mock.sent_reports)
+        st_m = eng_mock.start_live_haptics("auto")
+        time.sleep(0.05)
+        assert st_m.sink_mode == "mock"
+        assert usb_opens[0] == 0
+        assert len(mock.sent_reports) == tx_before
+        # Re-switching policy while live is running in mock must also keep 0 USB opens
+        eng_mock.set_connection_policy(simulated_connection_mode="bluetooth")
+        eng_mock.set_connection_policy(simulated_connection_mode="usb")
+        time.sleep(0.05)
+        assert usb_opens[0] == 0
+        eng_mock.stop_live_haptics()
+
+        # (b) Disconnected physical USB MUST NOT open render sink before reconnecting=True
+        fatal_opens = [0]
+
+        class _FatalUsbSink(_FakeUsbSink):
+            def open(self) -> None:
+                fatal_opens[0] += 1
+                raise RuntimeError("Access denied fatal")
+
+        disc_tx = _FakePhysicalTx("usb", connected=False)
+        live_disc = LiveAudioHapticsWorker(usb_render_factory=lambda: _FatalUsbSink())
+        eng_disc = DualSenseWorkbenchEngine(
+            disc_tx, profile_dir=tmp_path / "p_d", live_haptics=live_disc
+        )
+        st_d = eng_disc.start_live_haptics("usb_4ch")
+        try:
+            time.sleep(0.05)
+            st_d2 = eng_disc.get_live_haptics_status()
+            assert fatal_opens[0] == 0
+            assert st_d.reconnecting is True and st_d.paused is True
+            assert st_d2.running is True and st_d2.reconnecting is True
+            assert st_d2.last_error is None
+        finally:
+            eng_disc.stop_live_haptics()
+
+    def test_r2_a2_discover_hid_cancellable_late_cancel_closes_handle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        info = DeviceInfo("usb://late_cancel", SONY_VID, DUALSENSE_PID, "DS5", "usb")
+        late_tx = _FakePhysicalTx("usb", connected=False)
+        published = threading.Event()
+        release_worker = threading.Event()
+        orig_discover = engine_mod._hid_async._discover_with_handoff
+
+        def _slow_handoff(*args: Any, **kwargs: Any) -> Any:
+            res = orig_discover(*args, **kwargs)
+            published.set()
+            release_worker.wait(timeout=2.0)
+            return res
+
+        monkeypatch.setattr(engine_mod._hid_async, "_discover_with_handoff", _slow_handoff)
+
+        async def _run() -> None:
+            cancels: set[threading.Event] = set()
+            task = asyncio.create_task(
+                discover_hid_cancellable(lambda: [info], lambda _d: late_tx, cancels)
+            )
+            await asyncio.to_thread(published.wait, 2.0)
+            task.cancel()
+            release_worker.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_run())
+        assert late_tx.close_calls == 1
+
+    def test_r2_a3_unvalidated_command_effect_explicit_led_never_brick_arbiter(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        mock = MockDualSenseTransport()
+        mock.open()
+        eng = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "p_val")
+
+        with pytest.raises(TypeError):
+            eng.apply_manual_command("not_a_cmd")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            eng.apply_mod_command(123)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            eng.apply_trigger("left", "bad_effect")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            eng.apply_manual_command(
+                OutputCommand(), explicit_led_brightness="false"  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError):
+            eng._arbiter.set_layer(
+                "MANUAL_LAB",
+                OutputCommand(),
+                explicit_led_brightness=1,  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError):
+            eng._arbiter.select_default_profile("bad", label="x")  # type: ignore[arg-type]
+        # Arbiter and engine remain completely healthy (not bricked!)
+        snap = eng.tick()
+        assert snap["arbitration"]["active_source"] == "DEFAULT"
+        assert eng.flush_output() != b""
+
+    def test_r2_a4_atomic_policy_reapply_prevents_stale_active_game_toctou(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        native_game = GameMetadata(
+            exe_names=("tlou.exe",),
+            title="TLOU",
+            profile_id="default",
+            native_dualsense_usb=True,
+            native_dualsense_bt=False,
+            notes="",
+            game_id="tlou_r2",
+            passthrough_mode="native_usb_yield",
+        )
+        probe = _StaticProbe("tlou.exe")
+        det = GameDetector(probe=probe, catalog=(native_game,))
+        mock = MockDualSenseTransport(wire_mode="usb")
+        mock.open()
+        eng = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "p_pol", game_detector=det)
+        eng.set_connection_policy(simulated_connection_mode="usb")
+        # Stress concurrent foreground sync + set_connection_policy + toggle + reapply
+        errs: list[Exception] = []
+
+        def _sync_worker() -> None:
+            try:
+                for _ in range(80):
+                    eng._policy.sync_foreground_game(
+                        "tlou.exe", native_game, connection_mode="usb", now=None
+                    )
+            except Exception as exc:  # pragma: no cover
+                errs.append(exc)
+
+        def _policy_worker() -> None:
+            try:
+                for i in range(80):
+                    eng.toggle_direct_hid_yield_game("other_game", bool(i % 2))
+                    eng._policy.reapply_active_game(connection_mode="usb", now=None)
+            except Exception as exc:  # pragma: no cover
+                errs.append(exc)
+
+        t1, t2 = threading.Thread(target=_sync_worker), threading.Thread(target=_policy_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert errs == []
+        assert eng._policy.active_game == native_game
+        assert eng.is_yielding_hid is True and eng._yield_reason == "native_usb_yield"
+
+    def test_r2_a5_single_subscriber_deepcopy_and_closed_loop_pruning(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        mock = MockDualSenseTransport()
+        mock.open()
+        eng = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "p_sub")
+        q = eng.subscribe()
+        assert len(eng._subscribers) == 1
+        ret_snap = eng.tick()
+        queued = q.get_nowait()
+        assert ret_snap is not queued
+        ret_snap["device"]["product_name"] = "MUTATED_BY_CALLER"
+        assert queued["device"]["product_name"] != "MUTATED_BY_CALLER"
+
+        # Closed-loop RuntimeError from call_soon_threadsafe prunes queue into dead
+        bc = SnapshotBroadcaster()
+
+        class _DyingLoop:
+            def is_closed(self) -> bool:
+                return False
+
+            def call_soon_threadsafe(self, *_a: Any) -> None:
+                raise RuntimeError("Event loop is closed")
+
+        q_dead: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=4)
+        bc._entries[q_dead] = _DyingLoop()  # type: ignore[assignment]
+        assert len(bc) == 1
+        bc.broadcast({"v": 1})
+        assert len(bc) == 0
+
+    def test_r2_a6_lifecycle_start_idempotent_loop_guard_channel_drain_and_replayer(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # (a) start() while already running & momentarily disconnected must NOT call tx.open()
+        tx = _FakePhysicalTx("usb", connected=True)
+        eng = DualSenseWorkbenchEngine(tx, profile_dir=tmp_path / "p_lc")
+
+        async def _test_start_and_loop_guard() -> None:
+            await eng.start(poll_hz=60.0)
+            tx._connected = False
+            opens_before = tx.open_calls
+            await eng.start(poll_hz=60.0)
+            assert tx.open_calls == opens_before
+            await eng.stop()
+
+            # (b) Stale run_engine_loop exiting must NOT clear host._running for a newer _loop_task
+            eng._running = True
+            newer_task = asyncio.create_task(asyncio.sleep(10.0))
+            eng._loop_task = newer_task
+            stale_task = asyncio.create_task(run_engine_loop(eng, 0.001))
+            await asyncio.sleep(0.01)
+            stale_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stale_task
+            assert eng._running is True
+            newer_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await newer_task
+            eng._running = False
+            eng._loop_task = None
+
+        asyncio.run(_test_start_and_loop_guard())
+
+        # (c) Queued channel test blocked on _playback_lock is drained by finish_stop & fast-returns
+        t1_in = threading.Event()
+        t1_release = threading.Event()
+
+        def _blocking_burst(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            t1_in.set()
+            t1_release.wait(timeout=2.0)
+            return {"target": "vcm_left", "played": True, "backend": "mock"}
+
+        monkeypatch.setattr(
+            "dualsense_bridge.core._engine_audio.run_channel_test_burst", _blocking_burst
+        )
+        res2: list[dict[str, Any]] = []
+        th1 = threading.Thread(target=lambda: eng.run_channel_test("vcm_left"))
+        th2 = threading.Thread(target=lambda: res2.append(eng.run_channel_test("vcm_right")))
+        th1.start()
+        assert t1_in.wait(timeout=2.0)
+        th2.start()
+        time.sleep(0.03)
+        eng._audio.begin_stop()
+        finish_done = threading.Event()
+        th_fin = threading.Thread(target=lambda: (eng._audio.finish_stop(), finish_done.set()))
+        th_fin.start()
+        time.sleep(0.03)
+        assert not finish_done.is_set()
+        t1_release.set()
+        th1.join(timeout=2.0)
+        th2.join(timeout=2.0)
+        th_fin.join(timeout=2.0)
+        assert finish_done.is_set()
+        assert res2 and res2[0]["backend"] == "stopping"
+        monkeypatch.undo()
+
+        # (d) RecordingReplayer.cancel_all loops until newly registered tasks are also cancelled
+        async def _test_replayer_loop() -> None:
+            rep = RecordingReplayer()
+            spawned: list[asyncio.Task[object]] = []
+
+            async def _sleeper(spawn_child: bool) -> None:
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    if spawn_child:
+                        child: asyncio.Task[object] = asyncio.create_task(_sleeper(False))
+                        rep._tasks.add(child)
+                        spawned.append(child)
+                    raise
+
+            first: asyncio.Task[object] = asyncio.create_task(_sleeper(True))
+            rep._tasks.add(first)
+            await asyncio.sleep(0.01)
+            await rep.cancel_all()
+            assert first.cancelled()
+            assert spawned and spawned[0].cancelled()
+            assert len(rep._tasks) == 0
+
+        asyncio.run(_test_replayer_loop())
+
+    def test_r2_b1_b3_b4_catalog_sync_overflow_rollback_reset_epoch_and_port_0443(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # R2-B4(c): Leading-zero port :0443 rejected
+        with pytest.raises(ValueError, match="port"):
+            validate_catalog_sync_url(
+                "https://raw.githubusercontent.com:0443/pavelcanton/dualsense-bridge/main/x.json"
+            )
+
+        # R2-B1: 400-digit int in sync_meta.json ignored cleanly without OverflowError
+        cdir = tmp_path / "ovf_cat"
+        cdir.mkdir()
+        (cdir / "sync_meta.json").write_text(
+            '{"last_sync_ts": ' + ("1" + "0" * 399) + "}", encoding="utf-8"
+        )
+        mgr_ovf = CatalogManager(catalogs_dir=cdir)
+        assert mgr_ovf.get_status()["last_sync_ts"] is None
+
+        # R2-B3(a): Partial write failure on write #2 rolls back write #1 (fresh + existing)
+        games_b = json.dumps(load_json_resource("games_catalog.json")).encode("utf-8")
+        mods_b = json.dumps(load_json_resource("mods_catalog.json")).encode("utf-8")
+        guide_b = json.dumps(load_json_resource("buyers_guide.json")).encode("utf-8")
+
+        async def _ok_fetch(url: str, _mb: int) -> bytes:
+            if url.endswith("games_catalog.json"):
+                return games_b
+            if url.endswith("mods_catalog.json"):
+                return mods_b
+            return guide_b
+
+        fresh_dir = tmp_path / "torn_fresh"
+        mgr_torn = CatalogManager(catalogs_dir=fresh_dir, fetcher=_ok_fetch)
+        orig_write = catalog_sync_mod._atomic_write_json
+
+        def _fail_on_mods(path: pathlib.Path, payload: Any) -> None:
+            if path.name == "synced_mods.json":
+                raise PermissionError("disk locked")
+            orig_write(path, payload)
+
+        monkeypatch.setattr(catalog_sync_mod, "_atomic_write_json", _fail_on_mods)
+        with pytest.raises(PermissionError):
+            asyncio.run(mgr_torn.sync_from_github())
+        monkeypatch.undo()
+        assert not (fresh_dir / "synced_games.json").exists()
+        assert mgr_torn.get_status()["has_synced_overlay"] is False
+
+        # Existing synced files restored verbatim when subsequent sync fails mid-write
+        asyncio.run(mgr_torn.sync_from_github())
+        prev_games = (fresh_dir / "synced_games.json").read_bytes()
+        monkeypatch.setattr(catalog_sync_mod, "_atomic_write_json", _fail_on_mods)
+        with pytest.raises(PermissionError):
+            asyncio.run(mgr_torn.sync_from_github())
+        monkeypatch.undo()
+        assert (fresh_dir / "synced_games.json").read_bytes() == prev_games
+
+        # R2-B3(b): Concurrent reset_synced() mid-fetch aborts stale persistence
+        async def _test_reset_race() -> None:
+            in_fetch = asyncio.Event()
+            release_fetch = asyncio.Event()
+
+            async def _paused_fetch(url: str, mb: int) -> bytes:
+                if url.endswith("games_catalog.json"):
+                    in_fetch.set()
+                    await release_fetch.wait()
+                return await _ok_fetch(url, mb)
+
+            rdir = tmp_path / "reset_race"
+            mgr_r = CatalogManager(catalogs_dir=rdir, fetcher=_paused_fetch)
+            sync_task = asyncio.create_task(mgr_r.sync_from_github())
+            await in_fetch.wait()
+            mgr_r.reset_synced()
+            release_fetch.set()
+            st = await sync_task
+            assert st["has_synced_overlay"] is False
+            assert not (rdir / "synced_games.json").exists()
+
+        asyncio.run(_test_reset_race())
+
+    def test_r2_b2_game_scanner_junction_steamapps_ancestor_and_scandir(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # (a) Junctioned steamapps rejected by _parse_steam_library_dirs
+        evil_sa = tmp_path / "EvilSteamApps"
+        evil_sa.mkdir()
+        extra_lib = tmp_path / "ExtraLib"
+        extra_lib.mkdir()
+        escaped_lib = str(extra_lib).replace("\\", "\\\\")
+        (evil_sa / "libraryfolders.vdf").write_text(
+            f'"libraryfolders"\n{{\n  "1" {{ "path" "{escaped_lib}" }}\n}}\n',
+            encoding="utf-8",
+        )
+        steam_root = tmp_path / "SteamRoot"
+        steam_root.mkdir()
+        sa_link = steam_root / "steamapps"
+        if _create_link_or_junction(sa_link, evil_sa, is_dir=True):
+            libs = _parse_steam_library_dirs(steam_root)
+            assert libs == [steam_root]
+
+        # (b) Ancestor NTFS junction rejected BEFORE resolve(); cloud tag 0x9000001A allowed
+        real_parent = tmp_path / "RealParent"
+        (real_parent / "SubGame").mkdir(parents=True)
+        junc_parent = tmp_path / "JuncParent"
+        if _create_link_or_junction(junc_parent, real_parent, is_dir=True):
+            assert _resolve_local_dir(str(junc_parent / "SubGame")) is None
+
+        # Verify OneDrive cloud reparse tag (0x9000001A) is NOT falsely flagged as symlink/mount
+        benign_st = types.SimpleNamespace(
+            st_mode=0o040755, st_file_attributes=0x0400, st_reparse_tag=0x9000001A
+        )
+        mount_st = types.SimpleNamespace(
+            st_mode=0o040755, st_file_attributes=0x0400, st_reparse_tag=0xA0000003
+        )
+        monkeypatch.setattr(os, "lstat", lambda _p: benign_st)
+        assert has_symlink_or_mount_ancestor(tmp_path / "OneDriveDir" / "Game") is False
+        monkeypatch.setattr(os, "lstat", lambda _p: mount_st)
+        assert has_symlink_or_mount_ancestor(tmp_path / "Junc" / "Game") is True
+        monkeypatch.undo()
+
+        # (c) os.scandir traversal NEVER descends into junctioned subdirs and never calls Path.glob
+        game_dir = tmp_path / "GameInstall"
+        game_dir.mkdir()
+        evil_exe_dir = tmp_path / "EvilExeTarget"
+        evil_exe_dir.mkdir()
+        (evil_exe_dir / "Cyberpunk2077.exe").write_bytes(b"MZ")
+        junc_sub = game_dir / "JuncSub"
+        if _create_link_or_junction(junc_sub, evil_exe_dir, is_dir=True):
+            scanned_dirs: list[pathlib.Path] = []
+            orig_scandir = os.scandir
+
+            def _spy_scandir(p: Any) -> Any:
+                scanned_dirs.append(pathlib.Path(p))
+                return orig_scandir(p)
+
+            monkeypatch.setattr(os, "scandir", _spy_scandir)
+            monkeypatch.setattr(
+                pathlib.Path,
+                "glob",
+                lambda *_a: (_ for _ in ()).throw(AssertionError("Path.glob must not be called")),
+            )
+            assert _find_matching_exe(game_dir, ("Cyberpunk2077.exe",)) is None
+            assert junc_sub not in scanned_dirs
+            monkeypatch.undo()
+
+        # Verify os.scandir OSError degrades gracefully
+        monkeypatch.setattr(
+            os, "scandir", lambda _p: (_ for _ in ()).throw(OSError("access denied"))
+        )
+        assert _find_matching_exe(game_dir, ("Cyberpunk2077.exe",)) is None
+        monkeypatch.undo()
+
+    def test_r2_b4_arbiter_ttl_precision_collapse_and_prestrip_control_chars(self) -> None:
+        arb = CommandArbiter()
+        with pytest.raises(ValueError, match="precision|overflow"):
+            arb.set_layer("MANUAL_LAB", OutputCommand(), ttl_seconds=5.0, now=1e308)
+
+        assert sanitize_profile_id(" ok_id ") == "ok_id"
+        for bad_pid in ("ok\n", "ok\r", "ok\t", "ok\x85", "\x00ok", "ok\ud800"):
+            with pytest.raises(ValueError):
+                sanitize_profile_id(bad_pid)
+
+        for bad_entry in (
+            {"id": "g1", "title": "G", "exe_names": ["g.exe"], "profile_id": "default\n"},
+            {"id": "g1", "title": "G", "exe_names": ["g.exe"], "telemetry_source": "forza\n"},
+            {"id": "g1", "title": "G", "exe_names": ["g.exe"], "telemetry_source": "forza\x85"},
+        ):
+            with pytest.raises(ValidationError):
+                GameCatalogEntry.model_validate(bad_entry)

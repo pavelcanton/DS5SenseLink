@@ -289,12 +289,20 @@ class RecordingReplayer:
     async def cancel_all(self) -> None:
         """Cancel and await all active replay tasks (called on engine stop)."""
         current = asyncio.current_task()
-        tasks = [t for t in list(self._tasks) if t is not current and not t.done()]
-        for task in tasks:
-            task.cancel()
-        if tasks:
+        while True:
+            snapshot = list(self._tasks)
+            for finished in snapshot:
+                if finished.done():
+                    self._tasks.discard(finished)
+            tasks = [t for t in snapshot if t is not current and not t.done()]
+            if not tasks:
+                return
+            for task in tasks:
+                task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        self._tasks.clear()
+            for task in tasks:
+                if task.done():
+                    self._tasks.discard(task)
 
     async def replay(
         self,
