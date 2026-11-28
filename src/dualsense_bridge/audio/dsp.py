@@ -16,12 +16,17 @@ from dataclasses import dataclass
 from dualsense_bridge.protocol.constants import USB_AUDIO_SAMPLE_RATE
 
 EPSILON: float = 1e-9
-_STATE_SAFE_BOUND: float = 1e300
+_STATE_SAFE_BOUND: float = 1e100
+_DENORMAL_FLUSH: float = 1e-30
+_MAX_SAMPLE_RATE: int = 768_000
 
 
 def db_to_linear(db: float) -> float:
-    """Convert decibels to linear amplitude gain."""
-    return float(10.0 ** (db / 20.0))
+    """Convert decibels to linear amplitude gain (non-finite -> 0.0, safely clamped)."""
+    if not math.isfinite(db):
+        return 0.0
+    clamped = 6000.0 if db > 6000.0 else (-6500.0 if db < -6500.0 else db)
+    return float(10.0 ** (clamped / 20.0))
 
 
 def linear_to_db(amplitude: float) -> float:
@@ -48,8 +53,10 @@ class MicDspConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
-        if self.sample_rate <= 0:
-            raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
+        if isinstance(self.sample_rate, bool) or not 0 < self.sample_rate <= _MAX_SAMPLE_RATE:
+            raise ValueError(
+                f"sample_rate must be an integer in (0, {_MAX_SAMPLE_RATE}], got {self.sample_rate}"
+            )
         float_fields = (
             self.hpf_cutoff_hz,
             self.hop_ms,
@@ -65,15 +72,18 @@ class MicDspConfig:
             raise ValueError("MicDspConfig float parameters must be finite")
         if not 10.0 <= self.hpf_cutoff_hz < self.sample_rate / 2.0:
             raise ValueError(f"hpf_cutoff_hz out of range: {self.hpf_cutoff_hz}")
+        BiquadFilter._butterworth_coeffs(self.hpf_cutoff_hz, self.sample_rate, highpass=True)
         if (
-            self.hop_ms <= 0
-            or self.lookahead_ms < 0
-            or self.attack_open_ms <= 0
-            or self.release_ms <= 0
+            not 0.0 < self.hop_ms <= 1000.0
+            or not 0.0 <= self.lookahead_ms <= 1000.0
+            or not 0.0 < self.attack_open_ms <= 10_000.0
+            or not 0.0 < self.release_ms <= 60_000.0
         ):
-            raise ValueError("Timing parameters must be positive (lookahead >= 0)")
+            raise ValueError("Timing parameters out of safe bounds")
         if self.closed_floor_db > 0.0:
             raise ValueError(f"closed_floor_db must be <= 0.0 dB, got {self.closed_floor_db}")
+        if self.open_threshold_db > 120.0 or self.close_threshold_db > 120.0:
+            raise ValueError("Gate thresholds must be <= 120.0 dB")
         if self.close_threshold_db > self.open_threshold_db:
             raise ValueError("close_threshold_db must be <= open_threshold_db (hysteresis)")
         if not -120.0 <= self.boost_db <= 120.0:
@@ -107,7 +117,7 @@ class BiquadFilter:
 
     @staticmethod
     def _validate_butterworth(cutoff_hz: float, sample_rate: int) -> None:
-        if sample_rate <= 0:
+        if isinstance(sample_rate, bool) or sample_rate <= 0:
             raise ValueError(f"sample_rate must be positive, got {sample_rate}")
         if not math.isfinite(cutoff_hz) or not 0.0 < cutoff_hz < sample_rate / 2.0:
             raise ValueError(
@@ -115,36 +125,42 @@ class BiquadFilter:
             )
 
     @classmethod
-    def butterworth_highpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
-        """Design a 2nd-order Butterworth HPF (Q = 1/sqrt(2)) via bilinear transform."""
+    def _butterworth_coeffs(
+        cls, cutoff_hz: float, sample_rate: int, *, highpass: bool
+    ) -> tuple[float, float, float, float, float]:
         cls._validate_butterworth(cutoff_hz, sample_rate)
-        w0 = 2.0 * math.pi * cutoff_hz / sample_rate
-        cos_w0 = math.cos(w0)
-        alpha = math.sin(w0) / math.sqrt(2.0)
+        ratio = cutoff_hz / sample_rate
+        s = math.sin(math.pi * ratio)
+        c = math.sin(math.pi * (0.5 - ratio))
+        alpha = math.sqrt(2.0) * s * c
         a0 = 1.0 + alpha
-        return cls(
-            b0=((1.0 + cos_w0) / 2.0) / a0,
-            b1=(-(1.0 + cos_w0)) / a0,
-            b2=((1.0 + cos_w0) / 2.0) / a0,
-            a1=(-2.0 * cos_w0) / a0,
-            a2=(1.0 - alpha) / a0,
-        )
+        a1 = (-2.0 * (c * c - s * s)) / a0
+        a2 = (1.0 - alpha) / a0
+        b0 = ((c * c) if highpass else (s * s)) / a0
+        b1 = (-2.0 * b0) if highpass else (2.0 * b0)
+        b2 = b0
+        if not (
+            b0 > 0.0
+            and s * s >= 1e-11
+            and c * c >= 1e-11
+            and (1.0 + a1 + a2) > 0.0
+            and (1.0 - a1 + a2) > 0.0
+            and abs(a2) < 1.0
+        ):
+            raise ValueError(
+                f"Butterworth cutoff_hz={cutoff_hz} at sample_rate={sample_rate} is singular"
+            )
+        return b0, b1, b2, a1, a2
+
+    @classmethod
+    def butterworth_highpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
+        """Design a 2nd-order Butterworth HPF (Q = 1/sqrt(2)) via half-angle bilinear form."""
+        return cls(*cls._butterworth_coeffs(cutoff_hz, sample_rate, highpass=True))
 
     @classmethod
     def butterworth_lowpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
-        """Design a 2nd-order Butterworth LPF (Q = 1/sqrt(2)) via bilinear transform."""
-        cls._validate_butterworth(cutoff_hz, sample_rate)
-        w0 = 2.0 * math.pi * cutoff_hz / sample_rate
-        cos_w0 = math.cos(w0)
-        alpha = math.sin(w0) / math.sqrt(2.0)
-        a0 = 1.0 + alpha
-        return cls(
-            b0=((1.0 - cos_w0) / 2.0) / a0,
-            b1=(1.0 - cos_w0) / a0,
-            b2=((1.0 - cos_w0) / 2.0) / a0,
-            a1=(-2.0 * cos_w0) / a0,
-            a2=(1.0 - alpha) / a0,
-        )
+        """Design a 2nd-order Butterworth LPF (Q = 1/sqrt(2)) via half-angle bilinear form."""
+        return cls(*cls._butterworth_coeffs(cutoff_hz, sample_rate, highpass=False))
 
     def reset(self) -> None:
         """Clear filter delay registers."""
@@ -152,19 +168,20 @@ class BiquadFilter:
         self._z2 = 0.0
 
     def process_sample(self, x: float) -> float:
-        """Filter a single sample (sanitizing non-finite input to prevent register poisoning)."""
-        isfinite = math.isfinite
-        if not isfinite(x):
+        """Filter a single sample (sanitizing non-finite input and flushing denormals)."""
+        if not math.isfinite(x):
             x = 0.0
         y = self._b0 * x + self._z1
         z1 = self._b1 * x - self._a1 * y + self._z2
         z2 = self._b2 * x - self._a2 * y
-        if not (isfinite(y) and isfinite(z1) and isfinite(z2)):
+        sb = _STATE_SAFE_BOUND
+        if not (-sb < y < sb and -sb < z1 < sb and -sb < z2 < sb):
             self._z1 = 0.0
             self._z2 = 0.0
             return 0.0
-        self._z1 = z1
-        self._z2 = z2
+        df = _DENORMAL_FLUSH
+        self._z1 = 0.0 if -df < z1 < df else z1
+        self._z2 = 0.0 if -df < z2 < df else z2
         return y
 
 
@@ -292,6 +309,7 @@ class ClickProofMicDsp:
         gate_open, gain = self._gate_open, self._current_gain
         closed_gain, open_step, close_step = self._closed_gain, self._open_step, self._close_step
         boost, tanh, isfinite = self._boost_linear, math.tanh, math.isfinite
+        sb, df = _STATE_SAFE_BOUND, _DENORMAL_FLUSH
         in_sq = out_sq = peak = 0.0
         output: list[float] = []
         out_append = output.append
@@ -301,6 +319,10 @@ class ClickProofMicDsp:
             filtered = b0 * raw + z1
             z1 = b1 * raw - a1 * filtered + z2
             z2 = b2 * raw - a2 * filtered
+            if not (-sb < filtered < sb and -sb < z1 < sb and -sb < z2 < sb):
+                filtered = z1 = z2 = 0.0
+            z1 = 0.0 if -df < z1 < df else z1
+            z2 = 0.0 if -df < z2 < df else z2
             hop_sq += filtered * filtered
             hop_count += 1
             if hop_count >= hop_n:

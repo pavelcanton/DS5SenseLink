@@ -31,6 +31,7 @@ from dualsense_bridge.audio.live_stream import (
 from dualsense_bridge.audio.wasapi_com import WasapiEndpointDescriptor, WasapiRenderFormat
 from dualsense_bridge.audio.wasapi_ctypes import (
     AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_RESOURCES_INVALIDATED,
     AUDCLNT_E_SERVICE_NOT_RUNNING,
     WasapiDeviceInvalidatedError,
 )
@@ -1019,3 +1020,507 @@ class TestWasapiInvalidationRecoveryAndCleanup:
         st = LiveHapticsStatus()
         d = st.to_dict()
         assert d["running"] is False and d["sink_mode"] == "mock" and d["last_error"] is None
+
+
+# =============================================================================
+# 5. Arbitrated RT Concurrency, Generation Isolation & Recovery Oracles (TB1-3,5,6,8,10)
+# =============================================================================
+
+
+@pytest.mark.unit
+class TestArbitratedLiveConcurrencyOracles:
+    def test_tb1_resampler_concurrent_pause_reconfigure_no_attribute_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TB1 (kills B1): Pause/reconfig between resampler lookup & .process() never crashes."""
+        entered_process = threading.Event()
+        release_process = threading.Event()
+        orig_process = live_stream.StereoLinearResampler.process
+        hook_armed = [True]
+
+        def _hooked_process(
+            self_r: live_stream.StereoLinearResampler, frames: list[tuple[float, float]]
+        ) -> list[tuple[float, float]]:
+            if hook_armed[0]:
+                hook_armed[0] = False
+                entered_process.set()
+                release_process.wait(timeout=2.0)
+            return orig_process(self_r, frames)
+
+        monkeypatch.setattr(live_stream.StereoLinearResampler, "process", _hooked_process)
+
+        sink = _ScriptedUsbRender(sample_rate=44_100)
+        worker = LiveAudioHapticsWorker(
+            capture_factory=_ScriptedCapture, usb_render_factory=lambda: sink
+        )
+        worker.start(sink_mode="usb_4ch", connection_mode="usb")
+        assert entered_process.wait(timeout=2.0)
+        # Clear _usb_*_resampler concurrently while worker is about to call .process()
+        worker.set_paused(True, reason="native_usb_yield")
+        worker.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=True)
+        release_process.set()
+
+        # Worker MUST stay alive (no AttributeError thread crash!) and resume cleanly
+        time.sleep(0.05)
+        assert worker.get_status().running is True
+        assert worker.get_status().last_error is None
+        assert len(_live_worker_threads()) == 1
+        worker.set_paused(False)
+        assert _wait_until(lambda: sink.frames_written > 0, timeout_s=2.0)
+        worker.stop()
+        assert not _live_worker_threads()
+
+        # Non-positive render sample_rate falls back cleanly to 48 kHz
+        bad_rate_sink = _ScriptedUsbRender(sample_rate=48_000)
+        bad_rate_sink.render_format = WasapiRenderFormat(4, -44_100, 32, "float32")
+        fresh_w = LiveAudioHapticsWorker()
+        wrote = fresh_w._write_usb_render(bad_rate_sink, [(0.1, -0.1)] * 8, [(0.1, -0.1)] * 8, 0.0)
+        assert wrote == 8
+
+    def test_tb2_generation_stop_event_isolation_and_thread_start_rollback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TB2 (kills B2): Per-gen stop event prevents dual live workers; Thread.start rollback."""
+        # (a) Thread.start() failure rolls back running=False cleanly
+        w_fail = LiveAudioHapticsWorker(capture_factory=_ScriptedCapture)
+
+        def _boom_start(self_t: threading.Thread) -> None:
+            del self_t
+            raise RuntimeError("can't start new thread")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(threading.Thread, "start", _boom_start)
+            with pytest.raises(RuntimeError, match="can't start"):
+                w_fail.start(sink_mode="mock")
+        assert w_fail.get_status().running is False
+
+        # (b) Thread #1 blocked in read_stereo_frames beyond join timeout -> gen #2 stays isolated
+        t1_blocked = threading.Event()
+        release_t1 = threading.Event()
+        t1_reads = [0]
+        t2_reads = [0]
+        caps: list[Any] = []
+        mmcss_events: list[str] = []
+
+        def _enter_mmcss_tb2() -> int:
+            mmcss_events.append("enter")
+            return 0x123
+
+        def _leave_mmcss_tb2(_h: int | None) -> None:
+            mmcss_events.append("leave")
+
+        monkeypatch.setattr(live_stream, "enter_pro_audio_mmcss", _enter_mmcss_tb2)
+        monkeypatch.setattr(live_stream, "leave_pro_audio_mmcss", _leave_mmcss_tb2)
+
+        class _GenCapture:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.open_count = 0
+                self.close_count = 0
+
+            @property
+            def endpoint_name(self) -> str:
+                return f"GenCapture-{self.idx}"
+
+            def open(self) -> None:
+                self.open_count += 1
+
+            def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+                del timeout_ms
+                if self.idx == 0:
+                    t1_reads[0] += 1
+                    t1_blocked.set()
+                    release_t1.wait(timeout=5.0)
+                    return [(0.5, -0.5)] * 64
+                time.sleep(0.002)
+                t2_reads[0] += 1
+                return [(0.25, -0.25)] * 64
+
+            def close(self) -> None:
+                self.close_count += 1
+
+        def _cap_factory() -> _GenCapture:
+            c = _GenCapture(len(caps))
+            caps.append(c)
+            return c
+
+        # Use a short join timeout via Thread.join wrapper on Thread #1 so test runs in <0.2s
+        orig_join = threading.Thread.join
+
+        def _fast_join(self_t: threading.Thread, timeout: float | None = None) -> None:
+            orig_join(self_t, timeout=0.05 if timeout == 1.5 else timeout)
+
+        monkeypatch.setattr(threading.Thread, "join", _fast_join)
+
+        w = LiveAudioHapticsWorker(capture_factory=_cap_factory)
+        w.start(sink_mode="mock")
+        assert t1_blocked.wait(timeout=2.0)
+
+        # Stop times out while Thread #1 is still blocked, then immediately start Thread #2!
+        st_stopped = w.stop()
+        assert st_stopped.running is False
+        w.start(sink_mode="mock")
+        assert _wait_until(
+            lambda: t2_reads[0] >= 3 and w.get_status().capture_endpoint == "GenCapture-1"
+        )
+
+        # Release Thread #1 -> MUST exit immediately via its own stop_event (never loop or clobber!)
+        release_t1.set()
+        assert _wait_until(lambda: caps[0].close_count == 1, timeout_s=2.0)
+        assert t1_reads[0] == 1
+        assert w.get_status().running is True
+        assert w.get_status().capture_endpoint == "GenCapture-1"
+
+        w.stop()
+        assert _wait_until(lambda: not _live_worker_threads(), timeout_s=2.0)
+        assert caps[0].open_count == caps[0].close_count == 1
+        assert caps[1].open_count == caps[1].close_count == 1
+        assert mmcss_events.count("enter") == mmcss_events.count("leave") == 2
+
+    def test_tb3_reconfigure_transport_does_not_hold_lock_across_wasapi_enum(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TB3 (kills B3): Lock stays free during blocking COM enum; stale enum cannot clobber."""
+        enum_entered = threading.Event()
+        enum_release = threading.Event()
+
+        def _blocking_enum() -> list[WasapiEndpointDescriptor]:
+            enum_entered.set()
+            enum_release.wait(timeout=3.0)
+            return [WasapiEndpointDescriptor("{ep}", "DS5", "VID_054C&PID_0CE6", True)]
+
+        monkeypatch.setattr(live_stream, "enumerate_wasapi_render_endpoints", _blocking_enum)
+
+        worker = LiveAudioHapticsWorker(capture_factory=_ScriptedCapture)
+        worker.start(sink_mode="auto", connection_mode="mock")
+        assert _wait_until(lambda: worker.get_status().frames_processed > 0)
+
+        reconf_done = threading.Event()
+
+        def _do_reconf() -> None:
+            worker.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=True)
+            reconf_done.set()
+
+        t = threading.Thread(target=_do_reconf, daemon=True)
+        t.start()
+        assert enum_entered.wait(timeout=2.0)
+
+        # While COM enumeration is blocked, hot-path operations MUST complete in <50ms!
+        t0 = time.perf_counter()
+        _ = worker.get_status()
+        worker.set_paused(True, reason="yield")
+        worker.set_paused(False)
+        worker._process_batch([(0.1, -0.1)] * 32, "mock", None)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.05, f"Hot-path blocked on _lock during COM enum: {elapsed:.3f}s"
+
+        # Newer disconnect arrives while slow enumeration is in-flight -> MUST NOT be overwritten!
+        worker.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=False)
+        enum_release.set()
+        assert reconf_done.wait(timeout=2.0)
+        assert worker.get_status().reconnecting is True
+        assert worker._transport_connected is False
+        worker.stop()
+        assert not _live_worker_threads()
+
+    def test_tb5_worker_recovers_on_audclnt_e_resources_invalidated(self) -> None:
+        """TB5 (kills B5 worker): 0x88890026 triggers automatic reconnect to Cycle 2."""
+        assert _is_recoverable_device_error(
+            WasapiDeviceInvalidatedError("reclaimed", hresult=AUDCLNT_E_RESOURCES_INVALIDATED)
+        )
+        assert _is_recoverable_device_error(OSError("IAudioClient::Start failed: 0x88890026"))
+
+        sinks: list[_ScriptedUsbRender] = []
+
+        def _make_sink() -> _ScriptedUsbRender:
+            if not sinks:
+                s = _ScriptedUsbRender(
+                    write_plan=[
+                        256,
+                        WasapiDeviceInvalidatedError(
+                            "resources reclaimed", hresult=AUDCLNT_E_RESOURCES_INVALIDATED
+                        ),
+                    ]
+                )
+            else:
+                s = _ScriptedUsbRender()
+            sinks.append(s)
+            return s
+
+        worker = LiveAudioHapticsWorker(
+            capture_factory=_ScriptedCapture, usb_render_factory=_make_sink
+        )
+        worker._reconnect_backoff_min_s = 0.015
+        worker.start(sink_mode="usb_4ch", connection_mode="usb")
+        assert _wait_until(
+            lambda: len(sinks) >= 2
+            and sinks[1].frames_written > 0
+            and worker.get_status().reconnecting is False,
+            timeout_s=2.0,
+        )
+        worker.stop()
+        assert all(s.open_count == s.close_count for s in sinks)
+
+    def test_tb6_bt_prime_race_with_pause_and_transport_swap(self) -> None:
+        """TB6 (kills B6): Yield/transport-swap during prime_bt_audio() keeps _bt_primed False."""
+        # (a) Pause triggered inside prime_bt_audio() during _open_backends("bt_0x32")
+        events_a: list[str] = []
+        w_a = LiveAudioHapticsWorker(capture_factory=_ScriptedCapture)
+        first_prime = [True]
+
+        class _PauseOnFirstPrimeBt:
+            def prime_bt_audio(self) -> bytes:
+                events_a.append("prime")
+                if first_prime[0]:
+                    first_prime[0] = False
+                    w_a.set_paused(True, reason="direct_hid_mod_yield")
+                return b""
+
+            def send_bt_haptics(self, _tlv: bytes) -> bytes:
+                events_a.append("send")
+                return b""
+
+        sink_a = _PauseOnFirstPrimeBt()
+        w_a.start(sink_mode="bt_0x32", connection_mode="bluetooth", bt_sink=sink_a)
+        assert _wait_until(lambda: events_a == ["prime"], timeout_s=2.0)
+        time.sleep(0.03)
+        assert w_a._bt_primed is False
+        assert "send" not in events_a
+        w_a.set_paused(False)
+        assert _wait_until(lambda: "send" in events_a, timeout_s=2.0)
+        assert events_a[:3] == ["prime", "prime", "send"]
+        w_a.stop()
+
+        # (b) Transport swap during prime_bt_audio() -> new sink MUST prime before any send!
+        events_b: list[str] = []
+        w_b = LiveAudioHapticsWorker(capture_factory=_ScriptedCapture)
+
+        class _RecordingBtSink:
+            def __init__(self, tag: str, on_prime: Callable[[], None] | None = None) -> None:
+                self.tag = tag
+                self.on_prime = on_prime
+
+            def prime_bt_audio(self) -> bytes:
+                events_b.append(f"{self.tag}:prime")
+                if self.on_prime is not None:
+                    cb = self.on_prime
+                    self.on_prime = None
+                    cb()
+                return b""
+
+            def send_bt_haptics(self, _tlv: bytes) -> bytes:
+                events_b.append(f"{self.tag}:send")
+                return b""
+
+        bt_tx_2 = _RecordingBtSink("tx2")
+
+        def _swap_to_tx2() -> None:
+            w_b.reconfigure_transport(connection_mode="bluetooth", bt_sink=bt_tx_2, connected=True)
+
+        bt_tx_1 = _RecordingBtSink("tx1", on_prime=_swap_to_tx2)
+        w_b.start(sink_mode="bt_0x32", connection_mode="bluetooth", bt_sink=bt_tx_1)
+        assert _wait_until(lambda: "tx2:send" in events_b, timeout_s=2.0)
+        assert "tx1:send" not in events_b
+        assert events_b.index("tx2:prime") < events_b.index("tx2:send")
+        w_b.stop()
+
+    def test_tb8_unplug_mid_open_unexpected_exception_and_pause_toctou(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TB8 (kills B8 & B9): Unplug mid-open, TypeError non-zombie, no pause TOCTOU/inflation."""
+        # (a) Unplug mid-_open_backends() MUST NOT clobber reconnecting=False
+        in_open = threading.Event()
+        release_open = threading.Event()
+        opened_caps: list[Any] = []
+
+        class _SlowOpenCapture(_ScriptedCapture):
+            def open(self) -> None:
+                super().open()
+                if len(opened_caps) == 1:
+                    in_open.set()
+                    release_open.wait(timeout=2.0)
+
+        def _cap_f() -> _SlowOpenCapture:
+            c = _SlowOpenCapture()
+            opened_caps.append(c)
+            return c
+
+        w_unplug = LiveAudioHapticsWorker(
+            capture_factory=_cap_f, usb_render_factory=_ScriptedUsbRender
+        )
+        w_unplug._reconnect_backoff_min_s = 0.02
+        w_unplug.start(sink_mode="usb_4ch", connection_mode="usb")
+        assert in_open.wait(timeout=2.0)
+        w_unplug.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=False)
+        release_open.set()
+        time.sleep(0.05)
+        assert w_unplug.get_status().reconnecting is True
+        assert opened_caps[0].close_count == 1
+        w_unplug.stop()
+
+        # (b) Unexpected TypeError in capture stops worker cleanly (no zombie running=True!)
+        mmcss_log: list[str] = []
+
+        def _enter_mmcss_tb8() -> int:
+            mmcss_log.append("in")
+            return 1
+
+        def _leave_mmcss_tb8(_h: int | None) -> None:
+            mmcss_log.append("out")
+
+        monkeypatch.setattr(live_stream, "enter_pro_audio_mmcss", _enter_mmcss_tb8)
+        monkeypatch.setattr(live_stream, "leave_pro_audio_mmcss", _leave_mmcss_tb8)
+        cap_err = _ScriptedCapture(plan=[TypeError("unexpected ctypes type mismatch")])
+        ren_err = _ScriptedUsbRender()
+        w_err = LiveAudioHapticsWorker(
+            capture_factory=lambda: cap_err, usb_render_factory=lambda: ren_err
+        )
+        w_err.start(sink_mode="usb_4ch", connection_mode="usb")
+        assert _wait_until(lambda: w_err.get_status().running is False, timeout_s=2.0)
+        err_msg = w_err.get_status().last_error
+        assert err_msg is not None and "TypeError" in err_msg
+        assert _wait_until(lambda: not _live_worker_threads(), timeout_s=2.0)
+        assert cap_err.open_count == cap_err.close_count == 1
+        assert ren_err.open_count == ren_err.close_count == 1
+        assert mmcss_log == ["in", "out"]
+
+        # (c) Pause mid-render.open() closes immediately + _process_batch never inflates on None
+        w_p = LiveAudioHapticsWorker(capture_factory=_ScriptedCapture)
+        w_p._process_batch([(0.5, -0.5)] * 64, "usb_4ch", None)
+        assert w_p.get_status().frames_processed == 0 and w_p.get_status().rms_left == 0.0
+
+        pause_once = [True]
+
+        class _PauseDuringOpenRender(_ScriptedUsbRender):
+            def open(self) -> object:
+                res = super().open()
+                if pause_once[0]:
+                    pause_once[0] = False
+                    w_race.set_paused(True, reason="native_usb_yield")
+                return res
+
+        sink_r = _PauseDuringOpenRender()
+        w_race = LiveAudioHapticsWorker(
+            capture_factory=_ScriptedCapture, usb_render_factory=lambda: sink_r
+        )
+        w_race.start(sink_mode="usb_4ch", connection_mode="usb")
+        assert _wait_until(
+            lambda: sink_r.open_count == 1 and sink_r.close_count == 1, timeout_s=2.0
+        )
+        assert w_race.get_status().frames_processed == sink_r.frames_written == 0
+        w_race.set_paused(False)
+        assert _wait_until(lambda: sink_r.frames_written > 0, timeout_s=2.0)
+        w_race.stop()
+        assert w_race.get_status().frames_processed == sink_r.frames_written
+        assert sink_r.open_count == sink_r.close_count
+
+        # (d) Mock mode with disconnected transport MUST NOT spin open/close in a loop!
+        mock_in_open = threading.Event()
+        mock_release = threading.Event()
+        mock_cap_opens = [0]
+
+        class _MockOpenHookCapture(_ScriptedCapture):
+            def open(self) -> None:
+                super().open()
+                mock_cap_opens[0] += 1
+                if mock_cap_opens[0] == 1:
+                    mock_in_open.set()
+                    mock_release.wait(timeout=2.0)
+
+        w_mock_disc = LiveAudioHapticsWorker(capture_factory=_MockOpenHookCapture)
+        w_mock_disc.start(sink_mode="mock")
+        assert mock_in_open.wait(timeout=2.0)
+        w_mock_disc.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=False)
+        mock_release.set()
+        assert _wait_until(lambda: w_mock_disc.get_status().frames_processed > 0, timeout_s=2.0)
+        time.sleep(0.05)
+        assert mock_cap_opens[0] == 1
+        assert w_mock_disc.get_status().reconnecting is False
+        w_mock_disc.stop()
+        assert not _live_worker_threads()
+
+    def test_tb10_bt_saturation_concurrency_and_usb_pending_reconfig_guard(self) -> None:
+        """TB10 (kills B11 + BT stress): Bounded BT queue under concurrency & clean USB reconfig."""
+        # (a) Multi-threaded BT saturation stress with slow send + concurrent pause/status/stop
+        sent_payloads: list[bytes] = []
+        max_pending_seen = [0]
+
+        class _SlowBtSink:
+            def prime_bt_audio(self) -> bytes:
+                return b""
+
+            def send_bt_haptics(self, tlv_64b: bytes) -> bytes:
+                assert len(tlv_64b) == 64
+                time.sleep(0.003)
+                sent_payloads.append(tlv_64b)
+                return b""
+
+        class _BurstCapture(_ScriptedCapture):
+            def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+                del timeout_ms
+                time.sleep(0.001)
+                return [(0.6, -0.6)] * 1_024
+
+        w_bt = LiveAudioHapticsWorker(capture_factory=_BurstCapture)
+        w_bt.start(sink_mode="bt_0x32", connection_mode="bluetooth", bt_sink=_SlowBtSink())
+        for step in range(25):
+            with w_bt._lock:
+                cur_len = len(w_bt._bt_pending)
+            if cur_len > max_pending_seen[0]:
+                max_pending_seen[0] = cur_len
+            _ = w_bt.get_status()
+            if step in (8, 16):
+                w_bt.set_paused(True, reason="yield")
+            elif step in (10, 18):
+                w_bt.set_paused(False)
+            time.sleep(0.004)
+        st_final = w_bt.stop()
+        assert not _live_worker_threads()
+        assert max_pending_seen[0] <= _BT_MAX_PENDING_FRAMES
+        assert st_final.bt_packets_sent == len(sent_payloads)
+
+        # (b) reconfigure_transport() mid-write_frames() stall MUST NOT repopulate _usb_pending_*
+        reconf_triggered = threading.Event()
+        sinks_u2: list[_ScriptedUsbRender] = []
+
+        class _StallDisconnectRender(_ScriptedUsbRender):
+            def write_frames(
+                self,
+                stereo_frames: list[tuple[float, float]],
+                vcm_frames: list[tuple[float, float]],
+                *,
+                speaker_gain: float = 0.0,
+            ) -> int:
+                del stereo_frames, vcm_frames, speaker_gain
+                if not reconf_triggered.is_set():
+                    reconf_triggered.set()
+                    w_u2.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=False)
+                return 0
+
+        def _u2_sink_factory() -> _ScriptedUsbRender:
+            s: _ScriptedUsbRender = (
+                _StallDisconnectRender() if not sinks_u2 else _ScriptedUsbRender()
+            )
+            sinks_u2.append(s)
+            return s
+
+        w_u2 = LiveAudioHapticsWorker(
+            capture_factory=_ScriptedCapture, usb_render_factory=_u2_sink_factory
+        )
+        w_u2._reconnect_backoff_min_s = 0.02
+        w_u2.start(sink_mode="usb_4ch", connection_mode="usb")
+        assert reconf_triggered.wait(timeout=2.0)
+        assert _wait_until(
+            lambda: w_u2.get_status().reconnecting is True and sinks_u2[0].close_count == 1,
+            timeout_s=2.0,
+        )
+        with w_u2._lock:
+            assert w_u2._usb_pending_vcm == [] and w_u2._usb_pending_stereo == []
+        # Reconnect into Cycle 2 and confirm clean streaming with zero leaked handles
+        w_u2.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=True)
+        assert _wait_until(
+            lambda: len(sinks_u2) >= 2 and sinks_u2[1].frames_written > 0, timeout_s=2.0
+        )
+        w_u2.stop()
+        assert not _live_worker_threads()
+        assert all(s.open_count == s.close_count for s in sinks_u2)

@@ -22,7 +22,9 @@ from typing import Any
 from dualsense_bridge.audio.wasapi_com import (
     AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_RESOURCES_INVALIDATED,
     AUDCLNT_E_SERVICE_NOT_RUNNING,
+    AUDCLNT_S_BUFFER_EMPTY,
     AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -115,7 +117,7 @@ def _pack_f32_slice(
         (
             1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)
             for v in (
-                ((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * gain) if isfinite(s) else 0.0
+                (s * gain) if isfinite(s) else 0.0
                 for s in (f[idx] for f in frames)
             )
         ),
@@ -163,7 +165,7 @@ def _pack_i16_slice(
         (
             rnd((1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)) * 32767.0)
             for v in (
-                ((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * gain) if isfinite(s) else 0.0
+                (s * gain) if isfinite(s) else 0.0
                 for s in (f[idx] for f in frames)
             )
         ),
@@ -205,7 +207,7 @@ def pack_render_frames(
     n_frames = min(len(stereo_frames), len(vcm_frames))
     if n_frames == 0:
         return b""
-    gain = speaker_gain if math.isfinite(speaker_gain) else 0.0
+    gain = speaker_gain if math.isfinite(speaker_gain) and speaker_gain > 0.0 else 0.0
     if fmt.sample_format == "float32":
         return _pack_render_float32(stereo_frames, vcm_frames, n_frames, ch, gain)
     return _pack_render_pcm16(stereo_frames, vcm_frames, n_frames, ch, gain)
@@ -236,7 +238,7 @@ def _extract_mix_format(client_ptr: int, ole32: Any) -> tuple[int, WasapiRenderF
             ext = ctypes.cast(mix_ptr.value, ctypes.POINTER(WaveFormatExtensible)).contents
             sub_bytes = ext.SubFormat.to_bytes()
         fmt = inspect_render_mix_format(wfx, sub_bytes)
-    except Exception:
+    except BaseException:
         ole32.CoTaskMemFree(mix_ptr)
         raise
     return int(mix_ptr.value), fmt
@@ -289,15 +291,15 @@ class Win32WasapiLoopbackCapture:
             dev_addr = int(dev_ptr.value)
             try:
                 desc = _describe_imm_device(ole32, dev_addr)
-            except Exception:
+            except BaseException:
                 com_release(dev_addr)
                 raise
-            if not desc.is_dualsense:
+            if desc.instance_id and not desc.is_dualsense:
                 self._endpoint_name = desc.friendly_name or desc.endpoint_id
                 return dev_addr
             com_release(dev_addr)
         for ep in enumerate_wasapi_render_endpoints():
-            if not ep.is_dualsense and ep.endpoint_id:
+            if ep.instance_id and not ep.is_dualsense and ep.endpoint_id:
                 get_dev = _vtable_func(
                     enum_ptr, 5, ctypes.c_long, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)
                 )
@@ -340,16 +342,16 @@ class Win32WasapiLoopbackCapture:
                 # Release local COM pointers BEFORE self.close() calls CoUninitialize()
                 com_release(dev_ptr)
                 com_release(enum_ptr)
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
     def _drain_packet(
         self, get_buf: Any, rel_buf: Any, out: list[tuple[float, float]]
-    ) -> None:
+    ) -> bool:
         cap_ptr = self._capture
         if not cap_ptr:
-            return
+            return False
         data_ptr, frames, flags = ctypes.c_void_p(), wintypes.UINT(0), wintypes.DWORD(0)
         hr = int(
             get_buf(
@@ -363,6 +365,8 @@ class Win32WasapiLoopbackCapture:
         )
         if hr < 0:
             _raise_wasapi_hr("WASAPI loopback GetBuffer", hr)
+        if hr == AUDCLNT_S_BUFFER_EMPTY:
+            return False
         hr_rel = 0
         try:
             n = int(frames.value)
@@ -376,6 +380,7 @@ class Win32WasapiLoopbackCapture:
             hr_rel = int(rel_buf(cap_ptr, frames.value))
         if hr_rel < 0:
             _raise_wasapi_hr("WASAPI loopback ReleaseBuffer", hr_rel)
+        return True
 
     def read_stereo_frames(
         self, timeout_ms: int = CAPTURE_WAIT_TIMEOUT_MS
@@ -394,7 +399,8 @@ class Win32WasapiLoopbackCapture:
                 _raise_wasapi_hr("WASAPI GetNextPacketSize", hr_next)
             if pkt_len.value == 0:
                 break
-            self._drain_packet(get_buf, rel_buf, out)
+            if not self._drain_packet(get_buf, rel_buf, out):
+                break
         return out
 
     def close(self) -> None:
@@ -410,12 +416,15 @@ class Win32WasapiLoopbackCapture:
         self._fn_get_next = None
         self._fn_get_buf = None
         self._fn_rel_buf = None
-        if self._event and self._k32:
-            self._k32.CloseHandle(self._event)
-            self._event = None
-        if self._co_init and self._ole32:
-            self._ole32.CoUninitialize()
-            self._co_init = False
+        try:
+            if self._event and self._k32:
+                evt = self._event
+                self._event = None
+                self._k32.CloseHandle(evt)
+        finally:
+            if self._co_init and self._ole32:
+                self._co_init = False
+                self._ole32.CoUninitialize()
 
 
 class Win32WasapiDualSenseRender:
@@ -441,70 +450,117 @@ class Win32WasapiDualSenseRender:
     def render_format(self) -> WasapiRenderFormat | None:
         return self._fmt
 
+    @staticmethod
+    def _resolve_render_vtable(client_ptr: int, render_ptr: int) -> tuple[Any, Any, Any]:
+        fn_get_pad = _vtable_func(
+            client_ptr, 6, ctypes.c_long, ctypes.POINTER(wintypes.UINT)
+        )
+        fn_get_buf = _vtable_func(
+            render_ptr, 3, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+        )
+        fn_rel_buf = _vtable_func(
+            render_ptr, 4, ctypes.c_long, wintypes.UINT, wintypes.DWORD
+        )
+        return fn_get_pad, fn_get_buf, fn_rel_buf
+
     def _bind_render_vtable(self) -> None:
         if not self._client or not self._render:
             return
-        self._fn_get_pad = _vtable_func(
-            self._client, 6, ctypes.c_long, ctypes.POINTER(wintypes.UINT)
-        )
-        self._fn_get_buf = _vtable_func(
-            self._render, 3, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
-        )
-        self._fn_rel_buf = _vtable_func(
-            self._render, 4, ctypes.c_long, wintypes.UINT, wintypes.DWORD
+        self._fn_get_pad, self._fn_get_buf, self._fn_rel_buf = self._resolve_render_vtable(
+            self._client, self._render
         )
 
-    def _open_dualsense_device(self, enum_ptr: int) -> int:
-        ds_eps = [ep for ep in enumerate_wasapi_render_endpoints() if ep.is_dualsense]
-        if not ds_eps:
-            raise OSError("No active DualSense WASAPI render endpoint (VID_054C&PID_0CE6/0DF2)")
-        target = ds_eps[0]
-        self._endpoint_name = target.friendly_name or target.endpoint_id
+    def _get_device_ptr(self, enum_ptr: int, endpoint_id: str) -> int:
         dev_ptr = ctypes.c_void_p()
         get_dev = _vtable_func(
             enum_ptr, 5, ctypes.c_long, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)
         )
-        hr_dev = int(get_dev(enum_ptr, target.endpoint_id, ctypes.byref(dev_ptr)))
+        hr_dev = int(get_dev(enum_ptr, endpoint_id, ctypes.byref(dev_ptr)))
         if hr_dev < 0 or not dev_ptr.value:
             _raise_wasapi_hr("IMMDeviceEnumerator::GetDevice", hr_dev)
         return int(dev_ptr.value)
+
+    def _open_candidate_device(
+        self, enum_ptr: int, ep: WasapiEndpointDescriptor
+    ) -> WasapiRenderFormat:
+        dev_ptr: int | None = None
+        mix_ptr_val: int | None = None
+        client_ptr: int | None = None
+        render_ptr: int | None = None
+        try:
+            dev_ptr = self._get_device_ptr(enum_ptr, ep.endpoint_id)
+            client_ptr = _activate_audio_client(dev_ptr)
+            mix_ptr_val, fmt = _extract_mix_format(client_ptr, self._ole32)
+            _init_wasapi_client(client_ptr, WASAPI_RENDER_FLAGS, mix_ptr_val)
+            buf_sz = wintypes.UINT(0)
+            hr_sz = int(
+                _vtable_func(client_ptr, 4, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
+                    client_ptr, ctypes.byref(buf_sz)
+                )
+            )
+            if hr_sz < 0 or buf_sz.value == 0:
+                _raise_wasapi_hr("DualSense GetBufferSize", hr_sz)
+            render_ptr = _get_audio_service(client_ptr, IID_IAUDIO_RENDER_CLIENT)
+            fn_get_pad, fn_get_buf, fn_rel_buf = self._resolve_render_vtable(
+                client_ptr, render_ptr
+            )
+            hr_start = int(_vtable_func(client_ptr, 10, ctypes.c_long)(client_ptr))
+            if hr_start < 0:
+                _raise_wasapi_hr("DualSense render Start", hr_start)
+            self._endpoint_name = ep.friendly_name or ep.endpoint_id
+            self._client = client_ptr
+            self._render = render_ptr
+            self._fmt = fmt
+            self._buf_frames = int(buf_sz.value)
+            self._fn_get_pad = fn_get_pad
+            self._fn_get_buf = fn_get_buf
+            self._fn_rel_buf = fn_rel_buf
+            client_ptr = None
+            render_ptr = None
+            return fmt
+        except BaseException:
+            com_release(render_ptr)
+            com_release(client_ptr)
+            raise
+        finally:
+            if mix_ptr_val:
+                self._ole32.CoTaskMemFree(mix_ptr_val)
+            com_release(dev_ptr)
+
+    def _probe_dualsense_endpoints(self, enum_ptr: int) -> WasapiRenderFormat:
+        ds_eps = [
+            ep
+            for ep in enumerate_wasapi_render_endpoints()
+            if ep.is_dualsense and ep.endpoint_id
+        ]
+        if not ds_eps:
+            raise OSError("No active DualSense WASAPI render endpoint (VID_054C&PID_0CE6/0DF2)")
+        last_err: Exception | None = None
+        for ep in ds_eps:
+            try:
+                return self._open_candidate_device(enum_ptr, ep)
+            except (OSError, ValueError) as exc:
+                if not isinstance(last_err, WasapiDeviceInvalidatedError) or isinstance(
+                    exc, WasapiDeviceInvalidatedError
+                ):
+                    last_err = exc
+        if last_err is not None:
+            raise last_err
+        raise OSError("No active DualSense WASAPI render endpoint (VID_054C&PID_0CE6/0DF2)")
 
     def open(self) -> WasapiRenderFormat:
         self.close()
         self._ole32 = _load_ole32()
         self._co_init = int(self._ole32.CoInitializeEx(None, COINIT_MULTITHREADED)) >= 0
         enum_ptr: int | None = None
-        dev_ptr: int | None = None
-        mix_ptr_val: int | None = None
         try:
             try:
                 enum_ptr = _create_device_enumerator(self._ole32)
-                dev_ptr = self._open_dualsense_device(enum_ptr)
-                self._client = _activate_audio_client(dev_ptr)
-                mix_ptr_val, self._fmt = _extract_mix_format(self._client, self._ole32)
-                _init_wasapi_client(self._client, WASAPI_RENDER_FLAGS, mix_ptr_val)
-                buf_sz = wintypes.UINT(0)
-                hr_sz = int(
-                    _vtable_func(self._client, 4, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
-                        self._client, ctypes.byref(buf_sz)
-                    )
-                )
-                if hr_sz < 0 or buf_sz.value == 0:
-                    _raise_wasapi_hr("DualSense GetBufferSize", hr_sz)
-                self._buf_frames = int(buf_sz.value)
-                self._render = _get_audio_service(self._client, IID_IAUDIO_RENDER_CLIENT)
-                self._bind_render_vtable()
-                hr_start = int(_vtable_func(self._client, 10, ctypes.c_long)(self._client))
-                if hr_start < 0:
-                    _raise_wasapi_hr("DualSense render Start", hr_start)
-                return self._fmt
+                return self._probe_dualsense_endpoints(enum_ptr)
             finally:
-                # Release local COM pointers & CoTaskMem BEFORE self.close() calls CoUninitialize()
-                if mix_ptr_val:
-                    self._ole32.CoTaskMemFree(mix_ptr_val)
-                com_release(dev_ptr)
+                # Release local COM pointers BEFORE self.close() calls CoUninitialize()
                 com_release(enum_ptr)
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -572,12 +628,14 @@ class Win32WasapiDualSenseRender:
 __all__ = [
     "AUDCLNT_BUFFERFLAGS_SILENT",
     "AUDCLNT_E_DEVICE_INVALIDATED",
+    "AUDCLNT_E_RESOURCES_INVALIDATED",
     "AUDCLNT_E_SERVICE_NOT_RUNNING",
     "AUDCLNT_SHAREMODE_SHARED",
     "AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM",
     "AUDCLNT_STREAMFLAGS_EVENTCALLBACK",
     "AUDCLNT_STREAMFLAGS_LOOPBACK",
     "AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY",
+    "AUDCLNT_S_BUFFER_EMPTY",
     "CAPTURE_WAIT_TIMEOUT_MS",
     "CLSCTX_ALL",
     "CLSID_MMDEVICE_ENUMERATOR",

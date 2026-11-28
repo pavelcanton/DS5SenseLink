@@ -37,6 +37,15 @@ class StereoLinearResampler:
     )
 
     def __init__(self, src_rate: int, dst_rate: int) -> None:
+        if (
+            isinstance(src_rate, bool)
+            or isinstance(dst_rate, bool)
+            or src_rate <= 0
+            or dst_rate <= 0
+        ):
+            raise ValueError(
+                f"src_rate and dst_rate must be positive integers, got ({src_rate}, {dst_rate})"
+            )
         self.src_rate = src_rate
         self.dst_rate = dst_rate
         g = math.gcd(src_rate, dst_rate)
@@ -107,7 +116,13 @@ def resample_stereo_linear(
     """Linearly resample stereo float frames when render endpoint rate differs from 48 kHz."""
     if not frames:
         return []
-    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+    if (
+        isinstance(src_rate, bool)
+        or isinstance(dst_rate, bool)
+        or src_rate <= 0
+        or dst_rate <= 0
+        or src_rate == dst_rate
+    ):
         clean_l, clean_r = _sanitize_stereo(frames)
         return list(zip(clean_l, clean_r, strict=True))
     resampler = StereoLinearResampler(src_rate, dst_rate)

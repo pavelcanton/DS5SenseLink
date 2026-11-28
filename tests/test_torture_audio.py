@@ -39,7 +39,7 @@ from dualsense_bridge.audio.haptics import (
 from dualsense_bridge.audio.haptics import (
     _clamp_unit_sample as haptics_clamp_unit_sample,
 )
-from dualsense_bridge.audio.live_stream import _compute_rms_peak
+from dualsense_bridge.audio.live_stream import StereoLinearResampler, _compute_rms_peak
 from dualsense_bridge.audio.playback import decode_base64_audio
 from dualsense_bridge.audio.wasapi_com import (
     AUDCLNT_BUFFERFLAGS_SILENT,
@@ -81,7 +81,9 @@ from dualsense_bridge.audio.wasapi_com import (
 )
 from dualsense_bridge.audio.wasapi_ctypes import (
     AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_RESOURCES_INVALIDATED,
     AUDCLNT_E_SERVICE_NOT_RUNNING,
+    AUDCLNT_S_BUFFER_EMPTY,
     WasapiDeviceInvalidatedError,
     Win32WasapiDualSenseRender,
     Win32WasapiLoopbackCapture,
@@ -96,9 +98,12 @@ from dualsense_bridge.audio.wasapi_ctypes import (
 S_OK = 0
 S_FALSE = 1
 E_FAIL = -0x7FFF_BFFB  # 0x80004005
+E_ACCESSDENIED = -0x7FF8_FFFB  # 0x80070005
 RPC_E_CHANGED_MODE = -0x7FFE_FEFA  # 0x80010106
 HR_DEVICE_INVALIDATED = -0x7776_FFFC  # 0x88890004
+HR_OUT_OF_ORDER = -0x7776_FFF9  # 0x88890007
 HR_SERVICE_NOT_RUNNING = -0x7776_FFF0  # 0x88890010
+HR_RESOURCES_INVALIDATED = -0x7776_FFDA  # 0x88890026
 
 
 def _raw_wav(
@@ -593,6 +598,10 @@ class _InstrumentedComRuntime:
         self.cap_next_pkt_hr: int = S_OK
         self.cap_get_buf_hr: int = S_OK
         self.cap_rel_buf_hr: int = S_OK
+        self.cap_empty_race: bool = False
+        self.enforce_capture_release_abi: bool = False
+        self._cap_buffer_acquired: bool = False
+        self.fail_close_handle: bool = False
         self.ren_get_buf_hr: int = S_OK
         self.ren_get_buf_null: bool = False
         self.ren_rel_buf_hr: int = S_OK
@@ -720,6 +729,8 @@ class _InstrumentedComRuntime:
             self.violations.append(f"CloseHandle on unknown/closed handle {handle}")
             return False
         self.open_events.remove(handle)
+        if self.fail_close_handle:
+            raise OSError("CloseHandle injected failure")
         return True
 
     # --- Real-vtable COM object factories ---
@@ -784,6 +795,12 @@ class _InstrumentedComRuntime:
             self.assert_com_active("IAudioCaptureClient::GetBuffer")
             if self.cap_get_buf_hr < 0:
                 return self.cap_get_buf_hr
+            if not self.capture_packets and self.cap_empty_race:
+                ctypes.cast(data_pp, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0
+                ctypes.cast(frames_p, ctypes.POINTER(wintypes.UINT)).contents.value = 0
+                ctypes.cast(flags_p, ctypes.POINTER(wintypes.DWORD)).contents.value = 0
+                self._cap_buffer_acquired = False
+                return AUDCLNT_S_BUFFER_EMPTY
             n_frames, flags, payload = self.capture_packets.pop(0)
             if payload is not None:
                 buf = ctypes.create_string_buffer(payload, len(payload))
@@ -794,10 +811,17 @@ class _InstrumentedComRuntime:
             ctypes.cast(data_pp, ctypes.POINTER(ctypes.c_void_p)).contents.value = addr
             ctypes.cast(frames_p, ctypes.POINTER(wintypes.UINT)).contents.value = n_frames
             ctypes.cast(flags_p, ctypes.POINTER(wintypes.DWORD)).contents.value = flags
+            self._cap_buffer_acquired = True
             return S_OK
 
         def _rel_buffer(_self: int, n_frames: int) -> int:
             self.assert_com_active("IAudioCaptureClient::ReleaseBuffer")
+            if self.enforce_capture_release_abi and not self._cap_buffer_acquired:
+                self.violations.append(
+                    "IAudioCaptureClient::ReleaseBuffer called without acquired packet"
+                )
+                return HR_OUT_OF_ORDER
+            self._cap_buffer_acquired = False
             self.cap_released.append(int(n_frames))
             return self.cap_rel_buf_hr
 
@@ -805,7 +829,11 @@ class _InstrumentedComRuntime:
             self.assert_com_active("IAudioCaptureClient::GetNextPacketSize")
             if self.cap_next_pkt_hr < 0:
                 return self.cap_next_pkt_hr
-            n_frames = self.capture_packets[0][0] if self.capture_packets else 0
+            n_frames = (
+                self.capture_packets[0][0]
+                if self.capture_packets
+                else (1 if self.cap_empty_race else 0)
+            )
             ctypes.cast(pkt_p, ctypes.POINTER(wintypes.UINT)).contents.value = n_frames
             return S_OK
 
@@ -871,7 +899,13 @@ class _InstrumentedComRuntime:
             },
         )
 
-    def _make_audio_client(self) -> _FakeComObject:
+    def _make_audio_client(
+        self,
+        mix_format_override: WaveFormatEx | WaveFormatExtensible | None = None,
+        *,
+        start_hr_override: int | None = None,
+        null_padding_slot: bool = False,
+    ) -> _FakeComObject:
         def _initialize(
             _self: int,
             _share: int,
@@ -903,13 +937,14 @@ class _InstrumentedComRuntime:
             self.assert_com_active("IAudioClient::GetMixFormat")
             if self.get_mix_hr < 0:
                 return self.get_mix_hr
-            addr = 0 if self.get_mix_null else self.alloc_struct_copy(self.mix_format)
+            fmt_obj = self.mix_format if mix_format_override is None else mix_format_override
+            addr = 0 if self.get_mix_null else self.alloc_struct_copy(fmt_obj)
             ctypes.cast(out_pp, ctypes.POINTER(ctypes.c_void_p)).contents.value = addr
             return S_OK
 
         def _start(_self: int) -> int:
             self.assert_com_active("IAudioClient::Start")
-            return self.start_hr
+            return self.start_hr if start_hr_override is None else start_hr_override
 
         def _stop(_self: int) -> int:
             self.assert_com_active("IAudioClient::Stop")
@@ -933,7 +968,7 @@ class _InstrumentedComRuntime:
             ctypes.cast(out_pp, ctypes.POINTER(ctypes.c_void_p)).contents.value = svc.ptr
             return S_OK
 
-        return _FakeComObject(
+        obj = _FakeComObject(
             self,
             "IAudioClient",
             {
@@ -985,6 +1020,9 @@ class _InstrumentedComRuntime:
                 ),
             },
         )
+        if null_padding_slot:
+            obj._vtable[6] = 0
+        return obj
 
     def _make_device(self, dev: dict[str, Any]) -> _FakeComObject:
         def _activate(
@@ -993,7 +1031,11 @@ class _InstrumentedComRuntime:
             self.assert_com_active("IMMDevice::Activate")
             if self.activate_hr < 0:
                 return self.activate_hr
-            client = self._make_audio_client()
+            client = self._make_audio_client(
+                dev.get("mix_format"),
+                start_hr_override=dev.get("start_hr"),
+                null_padding_slot=bool(dev.get("null_padding_slot", False)),
+            )
             ctypes.cast(out_pp, ctypes.POINTER(ctypes.c_void_p)).contents.value = client.ptr
             return S_OK
 
@@ -1690,3 +1732,422 @@ class TestWasapiComAbiAndRefcounts:
         com_release(cli.ptr)
         rt_mix.CoUninitialize()
         rt_mix.assert_zero_leaks()
+
+
+# =============================================================================
+# 4. Arbitrated DSP Torture & WASAPI COM ABI Regression Suite (TA1-3,7,10 & TB4,5,7,9)
+# =============================================================================
+
+
+@pytest.mark.unit
+class TestArbitratedDspAndComTorture:
+    def test_ta1_stereo_linear_resampler_rate_validation(self) -> None:
+        """TA1 (kills A1): StereoLinearResampler rejects non-positive and bool rates."""
+        for bad_src, bad_dst in (
+            (0, 48_000),
+            (48_000, 0),
+            (0, 0),
+            (-48_000, 44_100),
+            (48_000, -44_100),
+            (True, 48_000),
+            (48_000, True),
+            (False, 48_000),
+        ):
+            with pytest.raises(ValueError):
+                StereoLinearResampler(bad_src, bad_dst)
+
+    @pytest.mark.parametrize("lookahead_ms", [0.0, 30.0])
+    @pytest.mark.parametrize("poison_val", [1e308, 1e305])
+    def test_ta2_mic_dsp_state_poisoning_and_lookahead_recovery(
+        self, lookahead_ms: float, poison_val: float
+    ) -> None:
+        """TA2 (kills A2): Per-sample safe bound prevents NaN/Inf/spike leakage into delay buf."""
+        proc = ClickProofMicDsp(MicDspConfig(lookahead_ms=lookahead_ms))
+        proc._hpf._z1 = poison_val
+        out1, _ = proc.process([0.0] * 10)
+        assert len(out1) == 10
+        assert all(math.isfinite(y) and -1.0 <= y <= 1.0 for y in out1)
+        assert proc._hop_sq == 0.0 and math.isfinite(proc._hop_sq)
+        assert proc._hpf._z1 == 0.0 and proc._hpf._z2 == 0.0
+        assert all(math.isfinite(v) and v == 0.0 for v in proc._delay_buf)
+
+        out2, _ = proc.process([0.0] * 1_600)
+        assert all(math.isfinite(y) and -1.0 <= y <= 1.0 for y in out2)
+        assert max(abs(y) for y in out2) < 1e-6
+
+    def test_ta3_mic_dsp_config_upper_bounds_and_db_to_linear_totality(self) -> None:
+        """TA3 (kills A3): Upper bounds stop OOM/OverflowError; db_to_linear is total."""
+        for bad_kw in (
+            {"open_threshold_db": 3100.0},
+            {"close_threshold_db": 3100.0, "open_threshold_db": 3100.0},
+            {"open_threshold_db": 120.1},
+            {"lookahead_ms": 1e12},
+            {"lookahead_ms": 1000.1},
+            {"attack_open_ms": 1e308},
+            {"attack_open_ms": 10_000.1},
+            {"hop_ms": 1e308},
+            {"hop_ms": 1000.1},
+            {"release_ms": 1e308},
+            {"release_ms": 60_000.1},
+            {"sample_rate": 768_001},
+            {"sample_rate": True},
+        ):
+            with pytest.raises(ValueError):
+                MicDspConfig(**bad_kw)
+
+        assert math.isfinite(db_to_linear(7000.0)) and db_to_linear(7000.0) == 1e300
+        assert db_to_linear(-1e9) == 0.0
+        assert db_to_linear(float("nan")) == 0.0
+        assert db_to_linear(float("inf")) == 0.0
+        assert db_to_linear(float("-inf")) == 0.0
+
+    def test_ta7_haptics_post_spike_silence_recovery_oracle(self) -> None:
+        """TA7 (kills A7): Pre-LPF clamp prevents 1e308/3.4e38 spikes pinning VCM motors."""
+        for spike_block in ([(1e308, -1e308)] * 4, [(3.4e38, -3.4e38)]):
+            proc = AudioToHapticsProcessor(HapticsConfig())
+            _ = proc.process_to_vcm_stereo(spike_block)
+            for z in (
+                proc._lpf_left._z1,
+                proc._lpf_left._z2,
+                proc._lpf_right._z1,
+                proc._lpf_right._z2,
+            ):
+                assert abs(z) < 10.0
+            silence = proc.process_to_vcm_stereo([(0.0, 0.0)] * 4_800)
+            assert max(max(abs(a), abs(b)) for a, b in silence[2_400:]) < 1e-3
+
+        proc_mid = AudioToHapticsProcessor(HapticsConfig())
+        mid_out = proc_mid.process_to_vcm_stereo([(1e308, 0.0)] + [(0.0, 0.0)] * 5_000)
+        assert abs(proc_mid._lpf_left._z1) < 10.0
+        assert max(max(abs(a), abs(b)) for a, b in mid_out[2_400:]) < 1e-3
+
+        # Direct register poison recovers immediately via per-sample bound guard
+        proc_mid._lpf_left._z1 = 1e308
+        rec = proc_mid.process_to_vcm_stereo([(0.0, 0.0)] * 8)
+        assert all(math.isfinite(a) and math.isfinite(b) for a, b in rec)
+        assert proc_mid._lpf_left._z1 == 0.0 and proc_mid._lpf_left._z2 == 0.0
+
+    def test_ta10_biquad_subnormal_freedom_and_silence_decay_oracle(self) -> None:
+        """TA10 (kills A10): Flush subnormals to exact 0.0 after impulse + 100k silence."""
+        fmin = sys.float_info.min
+        for flt in (
+            BiquadFilter.butterworth_lowpass(160.0, 48_000),
+            BiquadFilter.butterworth_highpass(100.0, 48_000),
+        ):
+            flt.process_sample(1.0)
+            for _ in range(100_000):
+                flt.process_sample(0.0)
+            assert flt._z1 == 0.0 and flt._z2 == 0.0
+            assert not (0.0 < abs(flt._z1) < fmin) and not (0.0 < abs(flt._z2) < fmin)
+
+        mic = ClickProofMicDsp(MicDspConfig())
+        mic.process([1.0] + [0.0] * 100_000)
+        assert mic._hpf._z1 == 0.0 and mic._hpf._z2 == 0.0
+
+        hap = AudioToHapticsProcessor(HapticsConfig())
+        hap.process_to_vcm_stereo([(1.0, -1.0)] + [(0.0, 0.0)] * 100_000)
+        assert (
+            hap._lpf_left._z1 == 0.0
+            and hap._lpf_left._z2 == 0.0
+            and hap._lpf_right._z1 == 0.0
+            and hap._lpf_right._z2 == 0.0
+        )
+
+    def test_tb4_capture_buffer_empty_skips_release_buffer_and_breaks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TB4 (kills B4): AUDCLNT_S_BUFFER_EMPTY must NOT call ReleaseBuffer and must break."""
+        rt = _InstrumentedComRuntime()
+        rt.default_device_index = 0
+        rt.cap_empty_race = True
+        rt.enforce_capture_release_abi = True
+        rt.capture_packets = [(2, 0, struct.pack("<4f", 0.25, -0.25, 0.5, -0.5))]
+        _bind_runtime(monkeypatch, rt)
+
+        cap = Win32WasapiLoopbackCapture()
+        cap.open()
+        frames = cap.read_stereo_frames(timeout_ms=5)
+        assert len(frames) == 2
+        assert frames[0] == pytest.approx((0.25, -0.25))
+        assert frames[1] == pytest.approx((0.5, -0.5))
+        assert rt.cap_released == [2]
+        cap.close()
+        rt.assert_zero_leaks()
+
+    def test_tb5_resources_invalidated_hresult_classification_and_zero_leaks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TB5 (kills B5 COM): 0x88890026 maps to WasapiDeviceInvalidatedError everywhere."""
+        for target, field in (
+            ("capture_open", "start_hr"),
+            ("capture_read", "cap_next_pkt_hr"),
+            ("capture_read", "cap_get_buf_hr"),
+            ("capture_read", "cap_rel_buf_hr"),
+            ("render_open", "get_mix_hr"),
+            ("render_open", "start_hr"),
+            ("render_write", "get_padding_hr"),
+            ("render_write", "ren_get_buf_hr"),
+            ("render_write", "ren_rel_buf_hr"),
+        ):
+            rt = _InstrumentedComRuntime()
+            rt.capture_packets = [(1, 0, struct.pack("<2f", 0.1, -0.1))]
+            _bind_runtime(monkeypatch, rt)
+            if target == "capture_open":
+                setattr(rt, field, HR_RESOURCES_INVALIDATED)
+                with pytest.raises(WasapiDeviceInvalidatedError) as ei:
+                    Win32WasapiLoopbackCapture().open()
+                assert ei.value.hresult == AUDCLNT_E_RESOURCES_INVALIDATED
+            elif target == "capture_read":
+                c = Win32WasapiLoopbackCapture()
+                c.open()
+                setattr(rt, field, HR_RESOURCES_INVALIDATED)
+                with pytest.raises(WasapiDeviceInvalidatedError) as ei:
+                    c.read_stereo_frames()
+                assert ei.value.hresult == AUDCLNT_E_RESOURCES_INVALIDATED
+                c.close()
+            elif target == "render_open":
+                setattr(rt, field, HR_RESOURCES_INVALIDATED)
+                with pytest.raises(WasapiDeviceInvalidatedError) as ei:
+                    Win32WasapiDualSenseRender().open()
+                assert ei.value.hresult == AUDCLNT_E_RESOURCES_INVALIDATED
+            else:
+                r = Win32WasapiDualSenseRender()
+                r.open()
+                setattr(rt, field, HR_RESOURCES_INVALIDATED)
+                with pytest.raises(WasapiDeviceInvalidatedError) as ei:
+                    r.write_frames([(0.0, 0.0)], [(0.2, -0.2)])
+                assert ei.value.hresult == AUDCLNT_E_RESOURCES_INVALIDATED
+                r.close()
+            rt.assert_zero_leaks()
+
+    def test_tb7_dualsense_render_probes_all_candidates_skipping_2ch_and_empty_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TB7 (kills B7): Probes past 2-ch and empty-ID DualSense endpoints with zero leaks."""
+        stereo_2ch = WaveFormatEx(WAVE_FORMAT_IEEE_FLOAT, 2, 48_000, 384_000, 8, 32, 0)
+        quad_4ch = WaveFormatExtensible(
+            Format=WaveFormatEx(WAVE_FORMAT_EXTENSIBLE, 4, 48_000, 768_000, 16, 32, 22),
+            wValidBitsPerSample=32,
+            dwChannelMask=0x0033,
+            SubFormat=KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        )
+
+        # Scenario A: 2-ch DualSense Headset precedes 4-ch DualSense Speakers
+        rt_a = _InstrumentedComRuntime()
+        rt_a.devices = [
+            {
+                "id": "{ds5-2ch}",
+                "friendly": "Headset (DualSense 2-ch)",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6&MI_00\1",
+                "mix_format": stereo_2ch,
+            },
+            {
+                "id": "{ds5-4ch}",
+                "friendly": "Speakers (DualSense 4-ch)",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6&MI_00\2",
+                "mix_format": quad_4ch,
+            },
+        ]
+        _bind_runtime(monkeypatch, rt_a)
+        ren_a = Win32WasapiDualSenseRender()
+        fmt_a = ren_a.open()
+        assert fmt_a.channels == 4 and ren_a.endpoint_name == "Speakers (DualSense 4-ch)"
+        ren_a.close()
+        rt_a.assert_zero_leaks()
+
+        # Scenario B: Empty endpoint_id precedes valid 4-ch DualSense Speakers
+        rt_b = _InstrumentedComRuntime()
+        rt_b.devices = [
+            {
+                "id": "",
+                "friendly": "Broken DualSense",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6&MI_00\0",
+                "mix_format": quad_4ch,
+            },
+            {
+                "id": "{ds5-4ch}",
+                "friendly": "Speakers (DualSense 4-ch)",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6&MI_00\2",
+                "mix_format": quad_4ch,
+            },
+        ]
+        _bind_runtime(monkeypatch, rt_b)
+        ren_b = Win32WasapiDualSenseRender()
+        assert ren_b.open().channels == 4
+        ren_b.close()
+        rt_b.assert_zero_leaks()
+
+        # Scenario C: All DualSense candidates are 2-ch -> re-raises ValueError with zero leaks
+        rt_c = _InstrumentedComRuntime()
+        rt_c.devices = [
+            {
+                "id": "{ds5-2a}",
+                "friendly": "DS5 2ch A",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6\1",
+                "mix_format": stereo_2ch,
+            },
+            {
+                "id": "{ds5-2b}",
+                "friendly": "DS5 2ch B",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6\2",
+                "mix_format": stereo_2ch,
+            },
+        ]
+        _bind_runtime(monkeypatch, rt_c)
+        with pytest.raises(ValueError, match=">= 4 channels"):
+            Win32WasapiDualSenseRender().open()
+        rt_c.assert_zero_leaks()
+
+        # Scenario D: Candidate #1 fails vtable bind (null slot 6) -> releases cleanly & opens #2
+        rt_d = _InstrumentedComRuntime()
+        rt_d.devices = [
+            {
+                "id": "{ds5-bad-vt}",
+                "friendly": "DS5 Broken Vtable",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6\1",
+                "mix_format": quad_4ch,
+                "null_padding_slot": True,
+            },
+            {
+                "id": "{ds5-good}",
+                "friendly": "Speakers (DualSense 4-ch)",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6\2",
+                "mix_format": quad_4ch,
+            },
+        ]
+        _bind_runtime(monkeypatch, rt_d)
+        ren_d = Win32WasapiDualSenseRender()
+        assert ren_d.open().channels == 4 and ren_d.endpoint_name == "Speakers (DualSense 4-ch)"
+        ren_d.close()
+        rt_d.assert_zero_leaks()
+
+        # Scenario E: 4-ch invalidated + later 2-ch sibling ValueError preserves invalidated error!
+        rt_e = _InstrumentedComRuntime()
+        rt_e.devices = [
+            {
+                "id": "{ds5-4ch-inv}",
+                "friendly": "Speakers (DualSense 4-ch)",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6\1",
+                "mix_format": quad_4ch,
+                "start_hr": HR_RESOURCES_INVALIDATED,
+            },
+            {
+                "id": "{ds5-2ch-sib}",
+                "friendly": "Headset (DualSense 2-ch)",
+                "mm_inst": r"{1}.USB\VID_054C&PID_0CE6\2",
+                "mix_format": stereo_2ch,
+            },
+        ]
+        _bind_runtime(monkeypatch, rt_e)
+        with pytest.raises(WasapiDeviceInvalidatedError) as ei:
+            Win32WasapiDualSenseRender().open()
+        assert ei.value.hresult == AUDCLNT_E_RESOURCES_INVALIDATED
+        rt_e.assert_zero_leaks()
+
+    def test_tb9_rpc_changed_mode_fail_closed_loop_guard_abi_offsets_and_close_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TB9 (kills B10, B11 & ABI gaps): RPC_E_CHANGED_MODE, fail-closed guard, ABI, cleanup."""
+        # (a) RPC_E_CHANGED_MODE on both capture and render (happy + fault paths) -> 0 CoUninit
+        for cls, fault_attr in (
+            (Win32WasapiLoopbackCapture, "start_hr"),
+            (Win32WasapiDualSenseRender, "start_hr"),
+        ):
+            rt_ok = _InstrumentedComRuntime()
+            rt_ok.co_init_hr = RPC_E_CHANGED_MODE
+            _bind_runtime(monkeypatch, rt_ok)
+            obj: Any = cls()
+            obj.open()
+            obj.close()
+            assert rt_ok.co_uninit_calls == 0
+            rt_ok.assert_zero_leaks()
+
+            rt_err = _InstrumentedComRuntime()
+            rt_err.co_init_hr = RPC_E_CHANGED_MODE
+            setattr(rt_err, fault_attr, E_FAIL)
+            _bind_runtime(monkeypatch, rt_err)
+            with pytest.raises(OSError):
+                cls().open()
+            assert rt_err.co_uninit_calls == 0
+            rt_err.assert_zero_leaks()
+
+        # (b) Failing OpenPropertyStore on default endpoint fails CLOSED -> picks verified Realtek
+        rt_guard = _InstrumentedComRuntime()
+        rt_guard.default_device_index = 0
+        rt_guard.devices = [
+            {
+                "id": "{ep-mystery}",
+                "friendly": "Unknown Default",
+                "open_store_hr": E_ACCESSDENIED,
+            },
+            {
+                "id": "{ep-realtek}",
+                "friendly": "Speakers (Verified Realtek)",
+                "mm_inst": r"{1}.HDAUDIO\FUNC_01&VEN_10EC",
+            },
+        ]
+        _bind_runtime(monkeypatch, rt_guard)
+        cap = Win32WasapiLoopbackCapture()
+        cap.open()
+        assert cap.endpoint_name == "Speakers (Verified Realtek)"
+        cap.close()
+        rt_guard.assert_zero_leaks()
+
+        # All endpoints unverified -> fails closed with OSError
+        rt_none = _InstrumentedComRuntime()
+        rt_none.devices = [{"id": "{ep-mystery}", "open_store_hr": E_ACCESSDENIED}]
+        _bind_runtime(monkeypatch, rt_none)
+        with pytest.raises(OSError, match="loop guard"):
+            Win32WasapiLoopbackCapture().open()
+        rt_none.assert_zero_leaks()
+
+        # (c) Explicit byte-offset & UUID/PID assertions for PKEYs, PropVariant, WaveFormat*
+        assert PKEY_MMDEVICE_INSTANCE_ID.fmtid.to_bytes() == uuid.UUID(
+            "B3F8FA53-0004-438E-9003-51A46E139BFC"
+        ).bytes_le
+        assert PKEY_MMDEVICE_INSTANCE_ID.pid == 2
+        assert PKEY_MMDEVICE_INTERFACE_PATH.fmtid.to_bytes() == uuid.UUID(
+            "233164C8-1B2C-4C7D-BC68-B671687A2567"
+        ).bytes_le
+        assert PKEY_MMDEVICE_INTERFACE_PATH.pid == 1
+        assert PropVariant.pwszVal.offset == 8
+        assert (
+            WaveFormatEx.wFormatTag.offset,
+            WaveFormatEx.nChannels.offset,
+            WaveFormatEx.nSamplesPerSec.offset,
+            WaveFormatEx.nAvgBytesPerSec.offset,
+            WaveFormatEx.nBlockAlign.offset,
+            WaveFormatEx.wBitsPerSample.offset,
+            WaveFormatEx.cbSize.offset,
+        ) == (0, 2, 4, 8, 12, 14, 16)
+        assert (
+            WaveFormatExtensible.Format.offset,
+            WaveFormatExtensible.wValidBitsPerSample.offset,
+            WaveFormatExtensible.dwChannelMask.offset,
+            WaveFormatExtensible.SubFormat.offset,
+        ) == (0, 18, 20, 24)
+
+        # (d) B11: CloseHandle failure still calls CoUninitialize() + BaseException rollback
+        rt_ch = _InstrumentedComRuntime()
+        rt_ch.fail_close_handle = True
+        _bind_runtime(monkeypatch, rt_ch)
+        cap_ch = Win32WasapiLoopbackCapture()
+        cap_ch.open()
+        with pytest.raises(OSError, match="CloseHandle"):
+            cap_ch.close()
+        assert rt_ch.co_uninit_calls == 1
+        rt_ch.assert_zero_leaks()
+
+        rt_kb = _InstrumentedComRuntime()
+        _bind_runtime(monkeypatch, rt_kb)
+
+        def _kb_interrupt(*_a: Any, **_k: Any) -> Any:
+            raise KeyboardInterrupt("injected interrupt")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(wasapi_ctypes, "_init_wasapi_client", _kb_interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                Win32WasapiLoopbackCapture().open()
+            with pytest.raises(KeyboardInterrupt):
+                Win32WasapiDualSenseRender().open()
+        rt_kb.assert_zero_leaks()

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import sys
+from collections.abc import Iterator
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn
@@ -12,10 +14,27 @@ from typing import Any, Literal, NoReturn
 logger = logging.getLogger(__name__)
 
 DUALSENSE_INSTANCE_MARKERS: tuple[str, ...] = ("vid_054c&pid_0ce6", "vid_054c&pid_0df2")
+AUDCLNT_S_BUFFER_EMPTY: int = 0x08890001
 AUDCLNT_E_DEVICE_INVALIDATED: int = 0x88890004
 AUDCLNT_E_SERVICE_NOT_RUNNING: int = 0x88890010
+AUDCLNT_E_RESOURCES_INVALIDATED: int = 0x88890026
 _INVALIDATED_HRESULTS: frozenset[int] = frozenset(
-    {AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING}
+    {
+        AUDCLNT_E_DEVICE_INVALIDATED,
+        AUDCLNT_E_SERVICE_NOT_RUNNING,
+        AUDCLNT_E_RESOURCES_INVALIDATED,
+    }
+)
+_RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
+    "88890004",
+    "88890010",
+    "88890026",
+    "win32 error 6",
+    "win32 error 31",
+    "win32 error 55",
+    "win32 error 433",
+    "win32 error 1167",
+    "hid device is not open",
 )
 _MAX_COM_VTABLE_SLOT: int = 64
 
@@ -184,11 +203,45 @@ def is_dualsense_instance_id(instance_id: str) -> bool:
 
 
 class WasapiDeviceInvalidatedError(OSError):
-    """Raised when Windows Core Audio invalidates an endpoint (0x88890004 / 0x88890010)."""
+    """Raised when Windows Core Audio invalidates an endpoint (0x88890004 / 0010 / 0026)."""
 
     def __init__(self, message: str, *, hresult: int = AUDCLNT_E_DEVICE_INVALIDATED) -> None:
         super().__init__(message)
         self.hresult: int = hresult & 0xFFFFFFFF
+
+
+@contextlib.contextmanager
+def _high_res_timer_scope(period_ms: int = 1) -> Iterator[bool]:
+    """Acquire Windows 1ms timer resolution ONLY while the live audio worker loop runs."""
+    if sys.platform != "win32":
+        yield False
+        return
+    acquired = False
+    winmm: Any = None
+    try:
+        winmm = ctypes.WinDLL("winmm", use_last_error=True)
+        winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
+        winmm.timeBeginPeriod.restype = ctypes.c_uint
+        winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
+        winmm.timeEndPeriod.restype = ctypes.c_uint
+        acquired = int(winmm.timeBeginPeriod(period_ms)) == 0
+    except OSError as exc:
+        logger.debug("winmm.timeBeginPeriod(%d) unavailable: %s", period_ms, exc)
+    try:
+        yield acquired
+    finally:
+        if acquired and winmm is not None:
+            with contextlib.suppress(OSError):
+                winmm.timeEndPeriod(period_ms)
+
+
+def _is_recoverable_device_error(exc: BaseException) -> bool:
+    if isinstance(exc, WasapiDeviceInvalidatedError):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _RECOVERABLE_ERROR_MARKERS)
 
 
 def _raise_wasapi_hr(action: str, hr: int) -> NoReturn:

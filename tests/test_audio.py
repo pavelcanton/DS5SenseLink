@@ -1065,3 +1065,304 @@ class TestRawRiffWavePlaybackOracle:
         assert eps[0].is_dualsense is True and eps[0].channels == 4 and eps[0].direction == "output"
         assert eps[1].is_dualsense is False and eps[1].direction == "output"
         assert eps[2].is_dualsense is True and eps[2].direction == "input"
+
+
+# =============================================================================
+# 5. Arbitrated Mutation-Killing Regression Oracles (TA4, TA5, TA6, TA8, TA9, TA11, TA12)
+# =============================================================================
+
+
+@pytest.mark.unit
+class TestArbitratedDspAndWavOracles:
+    def test_ta4_multichannel_3_0_5_1_7_1_and_channel_mask_downmix_symmetry(self) -> None:
+        """TA4 (kills A4): Center/LFE route equally to L & R and dwChannelMask is honored."""
+        # 5.1 standard (FL, FR, FC, LFE, BL, BR)
+        for tag, mask in ((1, 0), (0xFFFE, 0x003F)):
+            kw: dict[str, Any] = (
+                {"extensible_subformat": _KSDATAFORMAT_PCM_UUID, "channel_mask": mask}
+                if tag == 0xFFFE
+                else {}
+            )
+            samples = [
+                (0, 0, 0, 32_767, 0, 0),  # pure LFE
+                (0, 0, 32_767, 0, 0, 0),  # pure FC
+                (32_767, 0, 0, 0, 0, 0),  # pure FL
+                (0, 32_767, 0, 0, 0, 0),  # pure FR
+                (32_767, 32_767, 32_767, 32_767, 32_767, 32_767),  # full scale
+            ]
+            raw = b"".join(struct.pack("<6h", *row) for row in samples)
+            wav = _build_riff_wave(
+                fmt_tag=tag, channels=6, sample_rate=48_000, bits_per_sample=16, data_bytes=raw,
+                **kw,
+            )
+            frames = decode_base64_audio(base64.b64encode(wav).decode("ascii")).stereo_frames
+            assert len(frames) == 5
+            assert frames[0][0] > 0.0 and frames[0][0] == pytest.approx(frames[0][1], abs=1e-6)
+            assert frames[1][0] > 0.0 and frames[1][0] == pytest.approx(frames[1][1], abs=1e-6)
+            assert frames[2][0] > 0.0 and frames[2][1] == 0.0
+            assert frames[3][0] == 0.0 and frames[3][1] > 0.0
+            assert -1.0 <= frames[4][0] <= 1.0 and -1.0 <= frames[4][1] <= 1.0
+
+        # 3.0 (FL, FR, FC)
+        wav3 = _build_riff_wave(
+            fmt_tag=1, channels=3, sample_rate=48_000, bits_per_sample=16,
+            data_bytes=struct.pack("<3h", 0, 0, 32_767),
+        )
+        f3 = decode_base64_audio(base64.b64encode(wav3).decode("ascii")).stereo_frames
+        assert f3[0][0] > 0.0 and f3[0][0] == pytest.approx(f3[0][1], abs=1e-6)
+
+        # 7.1 (FL, FR, FC, LFE, BL, BR, SL, SR)
+        rows8 = [
+            (0, 0, 0, 32_767, 0, 0, 0, 0),  # LFE
+            (0, 0, 32_767, 0, 0, 0, 0, 0),  # FC
+            (0, 0, 0, 0, 0, 0, 32_767, 0),  # SL
+            (0, 0, 0, 0, 0, 0, 0, 32_767),  # SR
+        ]
+        wav8 = _build_riff_wave(
+            fmt_tag=1, channels=8, sample_rate=48_000, bits_per_sample=16,
+            data_bytes=b"".join(struct.pack("<8h", *r) for r in rows8),
+        )
+        f8 = decode_base64_audio(base64.b64encode(wav8).decode("ascii")).stereo_frames
+        assert f8[0][0] > 0.0 and f8[0][0] == pytest.approx(f8[0][1], abs=1e-6)
+        assert f8[1][0] > 0.0 and f8[1][0] == pytest.approx(f8[1][1], abs=1e-6)
+        assert f8[2][0] > 0.0 and f8[2][1] == 0.0
+        assert f8[3][0] == 0.0 and f8[3][1] > 0.0
+
+        # Custom dwChannelMask: 0x000D = FL | FC | LFE (3-ch), 0x000C = FC | LFE (2-ch)
+        wav_custom = _build_riff_wave(
+            fmt_tag=0xFFFE, channels=3, sample_rate=48_000, bits_per_sample=16,
+            data_bytes=struct.pack("<6h", 0, 32_767, 0, 32_767, 32_767, 32_767),
+            extensible_subformat=_KSDATAFORMAT_PCM_UUID, channel_mask=0x000D,
+        )
+        fc_frames = decode_base64_audio(base64.b64encode(wav_custom).decode("ascii")).stereo_frames
+        assert fc_frames[0][0] > 0.0 and fc_frames[0][0] == pytest.approx(fc_frames[0][1], abs=1e-6)
+        assert -1.0 <= fc_frames[1][0] <= 1.0 and -1.0 <= fc_frames[1][1] <= 1.0
+
+        wav_2c = _build_riff_wave(
+            fmt_tag=0xFFFE, channels=2, sample_rate=48_000, bits_per_sample=16,
+            data_bytes=struct.pack("<2h", 32_767, 0),
+            extensible_subformat=_KSDATAFORMAT_PCM_UUID, channel_mask=0x000C,
+        )
+        f2c = decode_base64_audio(base64.b64encode(wav_2c).decode("ascii")).stereo_frames
+        assert f2c[0][0] > 0.0 and f2c[0][0] == pytest.approx(f2c[0][1], abs=1e-6)
+
+    def test_ta5_strict_riff_wave_float32_extensible_lsb_mask_and_bounds(self) -> None:
+        """TA5 (kills A5): 64-bit float rejected, 0xFFFE checks, LSB mask, alignment & bounds."""
+        # (a) 64-bit IEEE float (0x0003 and 0xFFFE + FLOAT GUID) rejected per documented 32-bit
+        # contract (test_dsx_udp.py:524-532); 32-bit float sanitizes NaN and clamps >1.0
+        raw_f64 = struct.pack("<2d", 0.25, -0.75)
+        for tag, subfmt in ((3, None), (0xFFFE, _KSDATAFORMAT_FLOAT_UUID)):
+            wav64 = _build_riff_wave(
+                fmt_tag=tag,
+                channels=2,
+                sample_rate=48_000,
+                bits_per_sample=64,
+                data_bytes=raw_f64,
+                extensible_subformat=subfmt,
+                channel_mask=0x0003,
+            )
+            with pytest.raises(ValueError, match="Unsupported WAV bit depth"):
+                decode_base64_audio(base64.b64encode(wav64).decode("ascii"))
+        raw_f32 = struct.pack("<4f", 0.25, -0.75, float("nan"), 2.5)
+        wav32 = _build_riff_wave(
+            fmt_tag=0xFFFE,
+            channels=2,
+            sample_rate=48_000,
+            bits_per_sample=32,
+            data_bytes=raw_f32,
+            extensible_subformat=_KSDATAFORMAT_FLOAT_UUID,
+            channel_mask=0x0003,
+        )
+        dec32 = decode_base64_audio(base64.b64encode(wav32).decode("ascii"))
+        assert dec32.stereo_frames[0] == pytest.approx((0.25, -0.75), abs=1e-6)
+        assert dec32.stereo_frames[1] == pytest.approx((0.0, 1.0), abs=1e-6)
+
+        def _wrap_custom_fmt(fmt_bytes: bytes, data: bytes = b"\x00" * 8) -> str:
+            body = b"WAVE" + _riff_chunk(b"fmt ", fmt_bytes) + _riff_chunk(b"data", data)
+            return base64.b64encode(b"RIFF" + struct.pack("<I", len(body)) + body).decode("ascii")
+
+        # (b) Malformed 0xFFFE: len(fmt)<40, cbSize<22, 18+cbSize>len(fmt), validBits==0 / >bits
+        bad_fmts = [
+            struct.pack("<HHIIHHH", 0xFFFE, 2, 48_000, 192_000, 4, 16, 22) + b"\x00" * 10,
+            struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 192_000, 4, 16, 0, 16, 3)
+            + _KSDATAFORMAT_PCM_UUID,
+            struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 192_000, 4, 16, 30, 16, 3)
+            + _KSDATAFORMAT_PCM_UUID,
+            struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 192_000, 4, 16, 22, 0, 3)
+            + _KSDATAFORMAT_PCM_UUID,
+            struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 192_000, 4, 16, 22, 99, 3)
+            + _KSDATAFORMAT_PCM_UUID,
+            struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 384_000, 8, 32, 22, 16, 3)
+            + _KSDATAFORMAT_FLOAT_UUID,
+            struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 384_000, 8, 32, 22, 0, 3)
+            + _KSDATAFORMAT_FLOAT_UUID,
+            # (d) nBlockAlign mismatch, channels > 32, sample_rate out of [1000, 768000]
+            struct.pack("<HHIIHH", 1, 2, 48_000, 192_000, 0, 16),
+            struct.pack("<HHIIHH", 1, 2, 48_000, 192_000, 2, 16),
+            struct.pack("<HHIIHH", 1, 33, 48_000, 48_000 * 66, 66, 16),
+            struct.pack("<HHIIHH", 1, 65_535, 48_000, 48_000 * 65_535, 65_535, 8),
+            struct.pack("<HHIIHH", 1, 2, 1, 4, 4, 16),
+            struct.pack("<HHIIHH", 1, 2, 999, 3_996, 4, 16),
+            struct.pack("<HHIIHH", 1, 2, 768_001, 768_001 * 4, 4, 16),
+            struct.pack("<HHIIHH", 1, 2, 0xFFFF_FFFF, 0, 4, 16),
+        ]
+        for bad_fmt in bad_fmts:
+            with pytest.raises(ValueError):
+                decode_base64_audio(_wrap_custom_fmt(bad_fmt))
+
+        # Verify valid_bits == 0 emits accurate range error (not "0 > 16-bit")
+        fmt_vb0 = (
+            struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 192_000, 4, 16, 22, 0, 3)
+            + _KSDATAFORMAT_PCM_UUID
+        )
+        with pytest.raises(ValueError, match=r"not in \[1, 16\]"):
+            decode_base64_audio(_wrap_custom_fmt(fmt_vb0))
+
+        # Reject bool passed as int parameters in playback APIs (C3)
+        with pytest.raises(ValueError, match="max_bytes"):
+            decode_base64_audio("AAAA", max_bytes=True)
+        with pytest.raises(ValueError, match="default_sample_rate"):
+            decode_base64_audio("AAAA", default_sample_rate=True)
+        with pytest.raises(ValueError, match="sample_rate"):
+            build_wave_format_extensible_4ch(True)
+
+        # (c) 24-in-32 0xFFFE masks dirty LSBs (0x0000007F -> 0.0, (-0x40000000 | 0x5A) -> -0.5)
+        fmt_24in32 = (
+            struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 384_000, 8, 32, 22, 24, 3)
+            + _KSDATAFORMAT_PCM_UUID
+        )
+        dirty_neg_half = -1_073_741_824 + 0x5A  # 0xC000005A signed
+        dec_24 = decode_base64_audio(
+            _wrap_custom_fmt(fmt_24in32, struct.pack("<2i", 0x0000007F, dirty_neg_half))
+        )
+        assert dec_24.stereo_frames == ((0.0, -0.5),)
+
+    def test_ta6_biquad_extreme_cutoff_jury_stability_and_half_angle_oracle(self) -> None:
+        """TA6 (kills A6): Half-angle precision & Jury stability across extreme cutoffs."""
+        sr = 48_000
+        for fc in (0.05, 0.1, 1.0, 23_999.9, 23_999.95):
+            lpf = BiquadFilter.butterworth_lowpass(fc, sr)
+            hpf = BiquadFilter.butterworth_highpass(fc, sr)
+            s = math.sin(math.pi * fc / sr)
+            c = math.sin(math.pi * (0.5 - fc / sr))
+            a0 = 1.0 + math.sqrt(2.0) * s * c
+            assert lpf._b0 == pytest.approx((s * s) / a0, rel=1e-12, abs=0.0)
+            assert hpf._b0 == pytest.approx((c * c) / a0, rel=1e-12, abs=0.0)
+            for flt in (lpf, hpf):
+                assert (1.0 + flt._a1 + flt._a2) > 0.0
+                assert (1.0 - flt._a1 + flt._a2) > 0.0
+                assert abs(flt._a2) < 1.0
+            dc_gain = (lpf._b0 + lpf._b1 + lpf._b2) / (1.0 + lpf._a1 + lpf._a2)
+            nyq_gain = (hpf._b0 - hpf._b1 + hpf._b2) / (1.0 - hpf._a1 + hpf._a2)
+            assert dc_gain == pytest.approx(1.0, abs=1e-4)
+            assert nyq_gain == pytest.approx(1.0, abs=1e-4)
+
+        for singular_fc in (
+            1e-6,
+            1e-5,
+            1e-4,
+            0.01,
+            23_999.99,
+            23_999.999,
+            23_999.9998,
+            23_999.99999,
+        ):
+            with pytest.raises(ValueError):
+                BiquadFilter.butterworth_lowpass(singular_fc, sr)
+            with pytest.raises(ValueError):
+                BiquadFilter.butterworth_highpass(singular_fc, sr)
+        with pytest.raises(ValueError):
+            MicDspConfig(hpf_cutoff_hz=23_999.9998)
+
+    def test_ta8_rumble_vcm_unity_ceiling_and_single_saturation_invariant(self) -> None:
+        """TA8 (kills A8): No double-tanh cap on Rumble-to-VCM."""
+        proc_hi = AudioToHapticsProcessor(
+            HapticsConfig(audio_to_haptics_enabled=False, rumble_vcm_gain=10.0)
+        )
+        out_hi = proc_hi.process_to_vcm_stereo(
+            [(0.0, 0.0)] * 2_400, rumble_left=255, rumble_right=255
+        )
+        peak_hi = max(max(abs(lv), abs(rv)) for lv, rv in out_hi)
+        assert peak_hi > 0.99
+
+        proc_mix = AudioToHapticsProcessor(
+            HapticsConfig(audio_to_haptics_enabled=True, rumble_vcm_gain=1.0)
+        )
+        ref_synth = RumbleToVcmSynthesizer(48_000)
+        got = proc_mix.process_to_vcm_stereo(
+            [(0.0, 0.0)] * 1_024, rumble_left=200, rumble_right=180
+        )
+        exp = ref_synth.synthesize(1_024, 200, 180, gain=1.0)
+        _assert_frames_approx(got, exp, abs_tol=1e-12)
+
+        # Extreme gain never produces Inf - Inf = NaN
+        out_extreme = RumbleToVcmSynthesizer(48_000).synthesize(256, 255, 255, gain=1e308)
+        assert all(
+            math.isfinite(a) and math.isfinite(b) and -1.0 <= a <= 1.0 and -1.0 <= b <= 1.0
+            for a, b in out_extreme
+        )
+
+    def test_ta9_pack_4ch_and_render_headroom_attenuation_and_negative_gain(self) -> None:
+        """TA9 (kills A9): Multiply finite s * gain BEFORE clamping; negative gain -> 0.0."""
+        for inp in ([(2.0, -2.0)], [(1e308, -1e308)]):
+            pcm = pack_4ch_pcm16(inp, [(0.0, 0.0)], speaker_passthrough_gain=0.5)
+            assert struct.unpack("<4h", pcm) == (32_767, -32_767, 0, 0)
+            r_f32 = pack_render_frames(
+                inp, [(0.0, 0.0)], WasapiRenderFormat(4, 48_000, 32, "float32"), speaker_gain=0.5
+            )
+            assert struct.unpack("<4f", r_f32) == pytest.approx((1.0, -1.0, 0.0, 0.0))
+            r_i16 = pack_render_frames(
+                inp, [(0.0, 0.0)], WasapiRenderFormat(4, 48_000, 16, "pcm16"), speaker_gain=0.5
+            )
+            assert struct.unpack("<4h", r_i16) == (32_767, -32_767, 0, 0)
+
+        # Negative gain sanitized to 0.0 (zero polarity inversion)
+        neg_pcm = pack_4ch_pcm16([(0.5, -0.5)], [(0.25, -0.25)], speaker_passthrough_gain=-1.0)
+        assert struct.unpack("<4h", neg_pcm)[:2] == (0, 0)
+        neg_f32 = pack_render_frames(
+            [(0.5, -0.5)], [(0.25, -0.25)], WasapiRenderFormat(4, 48_000, 32, "float32"),
+            speaker_gain=-0.5,
+        )
+        assert struct.unpack("<4f", neg_f32)[:2] == (0.0, 0.0)
+
+    def test_ta11_haptics_config_nyquist_safe_rate_and_negative_rumble_gain(self) -> None:
+        """TA11 (kills A11): Reject rate <= 320 / > 768k / bool; negative rumble gain -> 0."""
+        for bad_sr in (200, 320, 768_001, True, False):
+            with pytest.raises(ValueError):
+                HapticsConfig(sample_rate=bad_sr, crossover_hz=80.0)
+            with pytest.raises(ValueError):
+                RumbleToVcmSynthesizer(bad_sr)
+        assert HapticsConfig(sample_rate=321, crossover_hz=80.0).sample_rate == 321
+        assert RumbleToVcmSynthesizer(48_000).synthesize(64, 255, 255, gain=-1.0) == [
+            (0.0, 0.0)
+        ] * 64
+
+    def test_ta12_resampler_coprime_1frame_chunking_and_zero_drift_lock(self) -> None:
+        """TA12 (resampler lock): Co-prime 1-frame chunking & 480k-frame exact zero drift."""
+        cases = (
+            (47_981, 44_089, 256),
+            (7, 13, 64),
+            (13, 7, 64),
+            (1, 97, 16),
+            (97, 1, 200),
+        )
+        for src_r, dst_r, n_frames in cases:
+            frames = [
+                (math.sin(0.17 * i), math.cos(0.23 * i)) for i in range(n_frames)
+            ]
+            mono = resample_stereo_linear(frames, src_r, dst_r)
+            res = StereoLinearResampler(src_r, dst_r)
+            chunked: list[tuple[float, float]] = []
+            for f in frames:
+                chunked.extend(res.process([f]))
+            chunked.extend(res.flush())
+            _assert_frames_approx(chunked, mono, abs_tol=1e-12)
+
+        # 10,000 x 48 = 480,000 frames @ 48 kHz -> exact 441,000 frames @ 44.1 kHz (0 drift)
+        res_441 = StereoLinearResampler(48_000, 44_100)
+        blk = [(0.25, -0.25)] * 48
+        total_out = 0
+        for _ in range(10_000):
+            total_out += len(res_441.process(blk))
+        total_out += len(res_441.flush())
+        assert total_out == 441_000

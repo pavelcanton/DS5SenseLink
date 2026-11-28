@@ -35,6 +35,24 @@ _EXTENSIBLE_SUBFORMATS: dict[bytes, int] = {
     _KSDATAFORMAT_PCM_GUID: _WAV_FMT_PCM,
     _KSDATAFORMAT_FLOAT_GUID: _WAV_FMT_IEEE_FLOAT,
 }
+_MIN_WAV_SAMPLE_RATE: int = 1_000
+_MAX_WAV_SAMPLE_RATE: int = 768_000
+_MAX_WAV_CHANNELS: int = 32
+_CENTER_WEIGHT: float = math.sqrt(0.5)
+_LEFT_SPEAKER_MASK: int = (
+    0x0000_0001 | 0x0000_0010 | 0x0000_0040 | 0x0000_0200 | 0x0000_1000 | 0x0000_8000
+)
+_RIGHT_SPEAKER_MASK: int = (
+    0x0000_0002 | 0x0000_0020 | 0x0000_0080 | 0x0000_0400 | 0x0000_4000 | 0x0002_0000
+)
+_DEFAULT_CHANNEL_MASKS: dict[int, int] = {
+    3: 0x0007,  # FL, FR, FC
+    4: 0x0033,  # FL, FR, BL, BR
+    5: 0x0037,  # FL, FR, FC, BL, BR
+    6: 0x003F,  # FL, FR, FC, LFE, BL, BR
+    7: 0x070F,  # FL, FR, FC, LFE, BC, SL, SR
+    8: 0x063F,  # FL, FR, FC, LFE, BL, BR, SL, SR
+}
 
 LoopbackMode = Literal["process_loopback", "system_loopback_fallback", "unavailable"]
 
@@ -114,9 +132,9 @@ def decode_base64_audio(
     """Safely decode a base64 WAV (8/16/24/32-bit PCM, 32-bit IEEE float,
     WAVEFORMATEXTENSIBLE, and multi-channel stereo downmix) or raw 16-bit stereo PCM.
     """
-    if max_bytes <= 0:
+    if isinstance(max_bytes, bool) or max_bytes <= 0:
         raise ValueError(f"max_bytes must be positive, got {max_bytes}")
-    if default_sample_rate <= 0:
+    if isinstance(default_sample_rate, bool) or default_sample_rate <= 0:
         raise ValueError(f"default_sample_rate must be positive, got {default_sample_rate}")
     compact = "".join(b64_data.split())
     if not compact:
@@ -157,48 +175,80 @@ def _parse_wav_chunks(raw: bytes) -> tuple[bytes, bytes]:
     raise ValueError("Invalid WAV audio payload: missing fmt or data chunk")
 
 
-def _decode_wav_bytes(raw: bytes) -> PcmAudioBuffer:
-    fmt_chunk, data_chunk = _parse_wav_chunks(raw)
+def _parse_wav_fmt(fmt_chunk: bytes) -> tuple[int, int, int, bool, int, int]:
     if len(fmt_chunk) < 16:
         raise ValueError("Invalid WAV audio payload: truncated fmt chunk")
-    fmt_tag, channels, sample_rate, _byte_rate, _block_align, bits = struct.unpack_from(
+    fmt_tag, channels, sample_rate, _byte_rate, block_align, bits = struct.unpack_from(
         "<HHIIHH", fmt_chunk, 0
     )
-    eff_tag = (
-        _EXTENSIBLE_SUBFORMATS.get(fmt_chunk[24:40], 0)
-        if fmt_tag == _WAV_FMT_EXTENSIBLE
-        else fmt_tag
-    )
+    valid_bits = bits
+    channel_mask = 0
+    if fmt_tag == _WAV_FMT_EXTENSIBLE:
+        if len(fmt_chunk) < 40:
+            raise ValueError("Invalid WAV audio payload: truncated WAVEFORMATEXTENSIBLE fmt chunk")
+        cb_size, valid_bits, channel_mask = struct.unpack_from("<HHI", fmt_chunk, 16)
+        if cb_size < 22 or 18 + cb_size > len(fmt_chunk):
+            raise ValueError(
+                f"Invalid WAV audio payload: bad WAVEFORMATEXTENSIBLE cbSize {cb_size}"
+            )
+        eff_tag = _EXTENSIBLE_SUBFORMATS.get(fmt_chunk[24:40], 0)
+    else:
+        eff_tag = fmt_tag
     if eff_tag not in (_WAV_FMT_PCM, _WAV_FMT_IEEE_FLOAT):
         raise ValueError(f"Invalid WAV audio payload: unsupported format tag 0x{fmt_tag:04X}")
-    if channels <= 0:
+    if not 1 <= channels <= _MAX_WAV_CHANNELS:
         raise ValueError(f"Invalid WAV channel count: {channels}")
-    if sample_rate <= 0:
+    if not _MIN_WAV_SAMPLE_RATE <= sample_rate <= _MAX_WAV_SAMPLE_RATE:
         raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
     is_float = eff_tag == _WAV_FMT_IEEE_FLOAT
-    valid_bits = (32,) if is_float else (8, 16, 24, 32)
-    if bits not in valid_bits:
+    allowed_bits = (32,) if is_float else (8, 16, 24, 32)
+    if bits not in allowed_bits:
         raise ValueError(f"Unsupported WAV bit depth: {bits}-bit")
+    if fmt_tag == _WAV_FMT_EXTENSIBLE:
+        if is_float and valid_bits != bits:
+            raise ValueError(
+                f"Invalid WAV audio payload: float wValidBitsPerSample {valid_bits} != {bits}"
+            )
+        if not 1 <= valid_bits <= bits:
+            raise ValueError(
+                f"Invalid WAV audio payload: wValidBitsPerSample {valid_bits} not in [1, {bits}]"
+            )
+    expected_align = channels * (bits // 8)
+    if block_align != expected_align:
+        raise ValueError(
+            f"Invalid WAV audio payload: nBlockAlign {block_align} != {expected_align}"
+        )
+    return channels, sample_rate, bits, is_float, valid_bits, channel_mask
+
+
+def _decode_wav_bytes(raw: bytes) -> PcmAudioBuffer:
+    fmt_chunk, data_chunk = _parse_wav_chunks(raw)
+    channels, sample_rate, bits, is_float, valid_bits, channel_mask = _parse_wav_fmt(fmt_chunk)
     return _decode_raw_pcm(
         data_chunk,
         sample_rate=sample_rate,
         channels=channels,
         sampwidth=bits // 8,
         is_float=is_float,
+        valid_bits=valid_bits,
+        channel_mask=channel_mask,
     )
 
 
-def _decode_24bit_samples(data: bytes) -> list[float]:
+def _decode_24bit_samples(data: bytes, mask: int = -1) -> list[float]:
     inv24 = _INV_I24
     out: list[float] = []
     append_v = out.append
     for i in range(0, len(data), 3):
         raw_u = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16)
-        append_v((raw_u - 0x1000000 if raw_u >= 0x800000 else raw_u) * inv24)
+        signed = raw_u - 0x1000000 if raw_u >= 0x800000 else raw_u
+        append_v((signed & mask) * inv24 if mask != -1 else signed * inv24)
     return out
 
 
-def _decode_pcm_samples(data: bytes, sampwidth: int, is_float: bool) -> list[float]:
+def _decode_pcm_samples(
+    data: bytes, sampwidth: int, is_float: bool, valid_bits: int = 0
+) -> list[float]:
     if is_float:
         f_arr = array.array("f")
         f_arr.frombytes(data)
@@ -208,37 +258,76 @@ def _decode_pcm_samples(data: bytes, sampwidth: int, is_float: bool) -> list[flo
         return [
             (1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) if isfinite(s) else 0.0 for s in f_arr
         ]
+    bits = sampwidth * 8
+    mask = ~((1 << (bits - valid_bits)) - 1) if 0 < valid_bits < bits else -1
     if sampwidth == 2:
         h_arr = array.array("h")
         h_arr.frombytes(data)
         if sys.byteorder != "little":
             h_arr.byteswap()
         inv16 = _INV_I16
-        return [s * inv16 for s in h_arr]
+        return [(s & mask) * inv16 for s in h_arr] if mask != -1 else [s * inv16 for s in h_arr]
     if sampwidth == 3:
-        return _decode_24bit_samples(data)
+        return _decode_24bit_samples(data, mask)
     i_arr = array.array("i")
     i_arr.frombytes(data)
     if sys.byteorder != "little":
         i_arr.byteswap()
     inv32 = _INV_I32
-    return [s * inv32 for s in i_arr]
+    return [(s & mask) * inv32 for s in i_arr] if mask != -1 else [s * inv32 for s in i_arr]
 
 
-def _fold_channels_to_stereo(vals: list[float], channels: int) -> tuple[tuple[float, float], ...]:
+def _build_downmix_weights(channels: int, channel_mask: int) -> tuple[tuple[float, float], ...]:
+    mask = (
+        channel_mask
+        if channel_mask > 0 and channel_mask.bit_count() == channels
+        else _DEFAULT_CHANNEL_MASKS.get(channels, 0)
+    )
+    raw: list[tuple[float, float]] = []
+    if mask:
+        rem = mask
+        while rem:
+            bit = rem & -rem
+            rem ^= bit
+            if bit & _LEFT_SPEAKER_MASK:
+                raw.append((1.0, 0.0))
+            elif bit & _RIGHT_SPEAKER_MASK:
+                raw.append((0.0, 1.0))
+            else:
+                raw.append((_CENTER_WEIGHT, _CENTER_WEIGHT))
+    else:
+        for idx in range(channels):
+            if channels % 2 == 1 and idx == channels - 1:
+                raw.append((_CENTER_WEIGHT, _CENTER_WEIGHT))
+            elif idx % 2 == 0:
+                raw.append((1.0, 0.0))
+            else:
+                raw.append((0.0, 1.0))
+    scale = max(sum(w[0] for w in raw), sum(w[1] for w in raw))
+    inv = 1.0 / scale if scale > 0.0 else 0.0
+    return tuple((wl * inv, wr * inv) for wl, wr in raw)
+
+
+def _fold_channels_to_stereo(
+    vals: list[float], channels: int, channel_mask: int = 0
+) -> tuple[tuple[float, float], ...]:
     if channels == 1:
         return tuple(zip(vals, vals, strict=True))
-    if channels == 2:
+    if channels == 2 and (channel_mask in (0, 0x0003) or channel_mask.bit_count() != 2):
         return tuple(zip(vals[0::2], vals[1::2], strict=True))
-    inv_l = 1.0 / ((channels + 1) // 2)
-    inv_r = 1.0 / (channels // 2)
-    return tuple(
-        (
-            sum(vals[i : i + channels : 2]) * inv_l,
-            sum(vals[i + 1 : i + channels : 2]) * inv_r,
-        )
-        for i in range(0, len(vals), channels)
-    )
+    weights = _build_downmix_weights(channels, channel_mask)
+    l_w = tuple(w[0] for w in weights)
+    r_w = tuple(w[1] for w in weights)
+    out: list[tuple[float, float]] = []
+    append_f = out.append
+    for i in range(0, len(vals), channels):
+        sl = sr = 0.0
+        for c in range(channels):
+            v = vals[i + c]
+            sl += v * l_w[c]
+            sr += v * r_w[c]
+        append_f((sl, sr))
+    return tuple(out)
 
 
 def _decode_raw_pcm(
@@ -248,6 +337,8 @@ def _decode_raw_pcm(
     channels: int,
     sampwidth: int,
     is_float: bool = False,
+    valid_bits: int = 0,
+    channel_mask: int = 0,
 ) -> PcmAudioBuffer:
     frame_bytes = channels * sampwidth
     usable_len = (len(raw) // frame_bytes) * frame_bytes
@@ -256,14 +347,19 @@ def _decode_raw_pcm(
     data = raw if usable_len == len(raw) else raw[:usable_len]
 
     if sampwidth == 1:
+        if 0 < valid_bits < 8:
+            u8_mask = (0xFF << (8 - valid_bits)) & 0xFF
+            data = bytes(b & u8_mask for b in data)
         if channels == 1:
             stereo = tuple(map(_U8_MONO_LUT.__getitem__, data))
         else:
-            stereo = _fold_channels_to_stereo(list(map(_U8_VAL_LUT.__getitem__, data)), channels)
+            stereo = _fold_channels_to_stereo(
+                list(map(_U8_VAL_LUT.__getitem__, data)), channels, channel_mask
+            )
         return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=stereo)
 
-    vals = _decode_pcm_samples(data, sampwidth, is_float)
-    stereo = _fold_channels_to_stereo(vals, channels)
+    vals = _decode_pcm_samples(data, sampwidth, is_float, valid_bits)
+    stereo = _fold_channels_to_stereo(vals, channels, channel_mask)
     return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=stereo)
 
 
@@ -364,7 +460,7 @@ def build_wave_format_extensible_4ch(
     channels = USB_AUDIO_OUT_CHANNELS
     bits_per_sample = 16
     block_align = channels * (bits_per_sample // 8)
-    if sample_rate <= 0 or sample_rate * block_align > 0xFFFF_FFFF:
+    if isinstance(sample_rate, bool) or sample_rate <= 0 or sample_rate * block_align > 0xFFFF_FFFF:
         raise ValueError(f"Invalid sample_rate for WAVEFORMATEXTENSIBLE: {sample_rate}")
     avg_bytes_per_sec = sample_rate * block_align
     # KSDATAFORMAT_SUBTYPE_PCM GUID: 00000001-0000-0010-8000-00aa00389b71
