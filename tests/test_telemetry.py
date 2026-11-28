@@ -2072,7 +2072,7 @@ class TestWave2ReceiversAndInitHardOracles:
 
         # B-3: Validation runs BEFORE sys.platform check (tested on linux)
         monkeypatch.setattr(sys, "platform", "linux")
-        for bad_name in ("", 123, None):
+        for bad_name in ("", "Local\\bad\x00name", 123, None):
             with pytest.raises(ValueError):
                 read_win32_shared_memory(bad_name, 64)  # type: ignore[arg-type]
         for bad_size in (0, -1, -5, True, False, 16 * 1024 * 1024 + 1, 1.5):
@@ -2291,6 +2291,81 @@ class TestWave2ReceiversAndInitHardOracles:
             present[r"Local\acpmf_physics"] = False
             f_gone = mgr.poll_once()
             assert f_gone is not None and f_gone.is_race_on is False
+            assert mgr._shm_views["ac_acc_graphics"].is_mapped is False
+
+            # Inactive ac_acc with mapped physics/graphics still closes cleanly on short/None read
+            mgr._shm_views["ac_acc"]._view = 0x1111
+            mgr._shm_views["ac_acc_graphics"]._view = 0x2222
+            monkeypatch.setattr(mgr._shm_views["ac_acc"], "read", lambda: b"\x00")
+            assert mgr._poll_ac_source("ac_acc", r"Local\acpmf_physics", parse_ac_physics) is None
+            assert mgr._shm_views["ac_acc"].is_mapped is False
+            assert mgr._shm_views["ac_acc_graphics"].is_mapped is False
+
+            mgr._shm_views["ac_acc_graphics"]._view = 0x3333
+            monkeypatch.setattr(mgr._shm_views["ac_acc"], "read", lambda: None)
+            assert mgr._poll_ac_source("ac_acc", r"Local\acpmf_physics", parse_ac_physics) is None
+            assert mgr._shm_views["ac_acc_graphics"].is_mapped is False
+        finally:
+            asyncio.run(mgr.stop())
+
+    def test_br1_ac_pause_atomic_probe_deadline_prevents_spurious_live_frame(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """B-R1: Closing ac_acc and ac_acc_graphics must share one monotonic timestamp."""
+        phys_buf = ctypes.create_string_buffer(
+            encode_ac_physics(packet_id=101, brake=0.9), 800
+        )
+        gfx_buf = ctypes.create_string_buffer(
+            encode_ac_graphics(packet_id=101, status=2), 256
+        )
+        clock = [100.0]
+
+        class _ClockAdvancingK32:
+            def OpenFileMappingW(self, _a: int, _inh: bool, name: str) -> int:  # noqa: N802
+                if name == r"Local\acpmf_physics":
+                    return 0xB1
+                if name == r"Local\acpmf_graphics":
+                    return 0xB2
+                return 0
+
+            def MapViewOfFile(self, h: int, *_a: Any) -> int:  # noqa: N802
+                return ctypes.addressof(phys_buf) if h == 0xB1 else ctypes.addressof(gfx_buf)
+
+            def UnmapViewOfFile(self, _v: int) -> bool:  # noqa: N802
+                # Advance monotonic clock by 0.5 ms during unmap syscall
+                clock[0] += 0.0005
+                return True
+
+            def CloseHandle(self, _h: int) -> bool:  # noqa: N802
+                return True
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm",
+            lambda: _ClockAdvancingK32(),
+        )
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers.time.monotonic", lambda: clock[0]
+        )
+
+        mgr = TelemetryManager(forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1)
+        try:
+            # Tick 1: AC/ACC live
+            f_live = mgr.poll_once()
+            assert f_live is not None and f_live.is_race_on is True
+
+            # Tick 2: Player pauses (graphics.status=3); unmap advances clock by 0.5 ms
+            ctypes.memmove(gfx_buf, encode_ac_graphics(packet_id=102, status=3), 256)
+            f_pause = mgr.poll_once()
+            assert f_pause is not None and f_pause.is_race_on is False
+            ac_next = mgr._shm_views["ac_acc"]._next_probe_at
+            gfx_next = mgr._shm_views["ac_acc_graphics"]._next_probe_at
+            assert ac_next == gfx_next
+
+            # Tick 3 at exact t = ac_next while STILL paused: MUST return None, NEVER live!
+            clock[0] = ac_next
+            assert mgr.poll_once() is None
+            assert mgr._shm_views["ac_acc"].is_mapped is False
             assert mgr._shm_views["ac_acc_graphics"].is_mapped is False
         finally:
             asyncio.run(mgr.stop())

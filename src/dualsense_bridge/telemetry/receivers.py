@@ -81,8 +81,8 @@ def _coerce_win32_ptr(raw: Any) -> int:
 
 
 def _validate_shm_name_and_size(name: Any, size: Any) -> None:
-    if not isinstance(name, str) or not name:
-        raise ValueError("SHM name must be a non-empty string")
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError("SHM name must be a non-empty string without NUL bytes")
     valid_size = not isinstance(size, bool) and isinstance(size, int)
     if not valid_size or not (1 <= size <= _MAX_WIN32_SHM_SIZE):
         raise ValueError(f"SHM size must be an int in [1, {_MAX_WIN32_SHM_SIZE}]")
@@ -628,9 +628,10 @@ class TelemetryManager:
     def _close_persistent_shm(self, src: str) -> None:
         if not self._use_persistent_shm:
             return
-        self._shm_views[src].close(defer_probe=True)
+        now = time.monotonic()
+        self._shm_views[src].close(defer_probe=True, now=now)
         if src == "ac_acc":
-            self._shm_views["ac_acc_graphics"].close(defer_probe=True)
+            self._shm_views["ac_acc_graphics"].close(defer_probe=True, now=now)
 
     def _is_ac_graphics_paused(self, src: str) -> bool:
         if src != "ac_acc":
