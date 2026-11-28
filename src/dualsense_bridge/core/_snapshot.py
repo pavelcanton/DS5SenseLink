@@ -311,9 +311,14 @@ def build_engine_snapshot(
     audio_trigger: dict[str, Any],
     telemetry: dict[str, Any],
     recorder: SessionRecorder,
+    hardware_deck: dict[str, Any] | None = None,
+    power_guardian: dict[str, Any] | None = None,
+    led_effects: dict[str, Any] | None = None,
+    health_lab: dict[str, Any] | None = None,
+    dsu: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete strict-JSON-serializable workbench state snapshot."""
-    return {
+    snap: dict[str, Any] = {
         "timestamp": _finite_float(timestamp),
         "device": cache.serialize_device(device_info),
         "connected": connected,
@@ -328,3 +333,13 @@ def build_engine_snapshot(
         "telemetry": _sanitize_json_value(telemetry),
         "recorder": recorder_to_dict(recorder),
     }
+    for key, block in (
+        ("hardware_deck", hardware_deck),
+        ("power_guardian", power_guardian),
+        ("led_effects", led_effects),
+        ("health_lab", health_lab),
+        ("dsu", dsu),
+    ):
+        if block is not None:
+            snap[key] = _sanitize_json_value(block)
+    return snap

@@ -70,6 +70,7 @@ from dualsense_bridge.web.routes_catalog import (
     register_catalog_routes,
 )
 from dualsense_bridge.web.routes_features import register_feature_routes
+from dualsense_bridge.web.routes_fw2 import register_fw2_routes
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY, register_live_routes
 from dualsense_bridge.web.routes_mods import register_mod_routes
 
@@ -701,6 +702,7 @@ def create_web_app(
     app.router.add_post("/api/mock/input", _handle_mock_input)
     register_live_routes(app)
     register_feature_routes(app, static_dir_fn=_active_static_dir)
+    register_fw2_routes(app)
     _wire_catalog_services(
         app, engine, mod_catalog=mod_catalog, mod_downloader=mod_downloader,
         mod_installer=mod_installer, catalog_manager=catalog_manager,

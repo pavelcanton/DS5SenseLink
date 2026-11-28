@@ -122,6 +122,7 @@ class EngineLifecycleHost(Protocol):
     _transport: ControllerTransport
     _explicit_mock: bool
     _flush_lock: threading.Lock
+    _hid_read_lock: threading.Lock
     _running: bool
     _was_connected: bool
     _last_sent_command: Any
@@ -134,12 +135,14 @@ class EngineLifecycleHost(Protocol):
     _wake_resync_silence_s: float
     _last_input_rx_monotonic: float | None
     _async_flusher: CoalescedAsyncFlusher
+    _fast_hid_pump: FastHidInputPump
     _broadcaster: Any
     _replayer: Any
     _live_haptics: Any
     _telemetry: Any
     _audio: Any
     _policy: Any
+    _fw2: Any
 
     @property
     def is_mock(self) -> bool: ...
@@ -153,9 +156,15 @@ class EngineLifecycleHost(Protocol):
         self, *, now: float | None = None, poll_game: bool = True,
         read_transport: bool = True, defer_speaker_mute: bool = False,
     ) -> tuple[bool, bool]: ...
+    def _flush_output_safe(
+        self, *, now: float | None = None, note: str = "", record: bool = True
+    ) -> bytes: ...
     async def _flush_output_async_safe(
         self, *, now: float | None = None, note: str = "", record: bool = True
     ) -> bytes: ...
+    def _on_fw2_input_sample(
+        self, tx: ControllerTransport, inp: InputState, *, now: float | None = None
+    ) -> bool: ...
     def _broadcast(self, snapshot: dict[str, Any]) -> None: ...
     def get_snapshot(self, *, now: float | None = None) -> dict[str, Any]: ...
     async def _try_hotplug_reconnect(self) -> bool: ...
@@ -163,8 +172,123 @@ class EngineLifecycleHost(Protocol):
     async def _maybe_handle_hotplug(self) -> None: ...
 
 
+def _ingest_physical_input(
+    host: EngineLifecycleHost, tx: ControllerTransport, inp: InputState, *, sync_flush: bool
+) -> str | None:
+    """Ingest one physical HID input sample (must be called under host._hid_read_lock)."""
+    now_rx, prev_rx = time.monotonic(), host._last_input_rx_monotonic
+    host._last_input_rx_monotonic = now_rx
+    with host._flush_lock:
+        host._latest_input = inp
+    yield_active = bool(host._policy.yield_active)
+    wake_resync = (
+        prev_rx is not None
+        and (now_rx - prev_rx) >= host._wake_resync_silence_s
+        and not yield_active
+    )
+    fw2_flush = host._on_fw2_input_sample(tx, inp, now=now_rx)
+    flush_note: str | None = None
+    if wake_resync:
+        with host._flush_lock:
+            host._last_sent_command = None
+        flush_note = "wake_resync"
+    elif fw2_flush and not yield_active:
+        flush_note = "fw2_overlay"
+    if flush_note is not None and sync_flush:
+        host._flush_output_safe(note=flush_note)
+        return None
+    return flush_note
+
+
+class FastHidInputPump:
+    """Dedicated daemon reader pumping physical HID input at >=125-250 Hz without CPU spin."""
+
+    def __init__(self, host: EngineLifecycleHost) -> None:
+        self._host = host
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return (
+                self._thread is not None
+                and self._thread.is_alive()
+                and not self._stop_event.is_set()
+            )
+
+    def start(self) -> None:
+        """Start the background HID input pump thread idempotently."""
+        with self._lock:
+            if (
+                self._thread is not None
+                and self._thread.is_alive()
+                and not self._stop_event.is_set()
+            ):
+                return
+            self._stop_event.clear()
+            th = threading.Thread(target=self._run, name="dualsense-fast-hid", daemon=True)
+            self._thread = th
+            th.start()
+
+    def request_stop(self) -> None:
+        """Signal the pump loop to exit promptly without blocking."""
+        self._stop_event.set()
+
+    def stop(self, timeout_s: float = 1.5) -> None:
+        """Stop and join the background HID input pump thread cleanly."""
+        self._stop_event.set()
+        with self._lock:
+            th = self._thread
+        if th is not None and th is not threading.current_thread() and th.is_alive():
+            th.join(timeout=timeout_s)
+        with self._lock:
+            if th is not None and self._thread is th and not th.is_alive():
+                self._thread = None
+
+    def _step(self) -> None:
+        host = self._host
+        if host._policy.yield_active:
+            self._stop_event.wait(0.02)
+            return
+        tx = host._transport
+        if isinstance(tx, MockDualSenseTransport) or not tx.is_connected:
+            self._stop_event.wait(0.02)
+            return
+        t0 = time.monotonic()
+        got_input = False
+        with host._hid_read_lock:
+            if self._stop_event.is_set() or host._policy.yield_active:
+                return
+            cur_tx = host._transport
+            if isinstance(cur_tx, MockDualSenseTransport) or not cur_tx.is_connected:
+                return
+            inp = cur_tx.read_input(timeout_ms=4)
+            if inp is not None:
+                got_input = True
+                _ingest_physical_input(host, cur_tx, inp, sync_flush=True)
+        if not got_input and (time.monotonic() - t0) < 0.001:
+            self._stop_event.wait(0.004)
+
+    def _run(self) -> None:
+        cur = threading.current_thread()
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    self._step()
+                except (OSError, RuntimeError) as exc:
+                    logger.debug("Fast HID pump step error: %s", type(exc).__name__)
+                    self._stop_event.wait(0.02)
+        finally:
+            with self._lock:
+                if self._thread is cur:
+                    self._thread = None
+
+
 def _signal_hotplug_cancels(host: EngineLifecycleHost) -> None:
     host._running = False
+    host._fast_hid_pump.request_stop()
     for evt in list(host._active_hotplug_cancels):
         evt.set()
 
@@ -177,7 +301,7 @@ def _close_host_transport_locked(host: EngineLifecycleHost) -> None:
 
 
 async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
-    """Stop replay, live haptics, telemetry, poll loop, flushers, and transport cleanly."""
+    """Stop replay, live haptics, telemetry, FW2, fast HID pump, poll loop & transport cleanly."""
     _signal_hotplug_cancels(host)
     async with host._lifecycle_lock:
         _signal_hotplug_cancels(host)
@@ -188,6 +312,7 @@ async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
             await cancel_task_safely(task)
 
         def _cancelled_fallback() -> None:
+            host._fast_hid_pump.request_stop()
             _close_host_transport_locked(host)
             host._audio.finish_stop()
 
@@ -196,6 +321,8 @@ async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
                 host._replayer.cancel_all,
                 lambda: asyncio.to_thread(host._live_haptics.stop),
                 host._telemetry.stop,
+                host._fw2.stop,
+                lambda: asyncio.to_thread(host._fast_hid_pump.stop),
                 _cancel_loop,
                 host._async_flusher.cancel_all,
                 host._broadcaster.clear,
@@ -244,25 +371,28 @@ async def try_hotplug_reconnect(
 
 
 async def poll_physical_input(host: EngineLifecycleHost) -> None:
-    """Poll latest physical HID input off the event loop and trigger wake resync after silence."""
+    """Poll physical HID input off the event loop and trigger wake resync / FW2 flush."""
     tx = host._transport
     if isinstance(tx, MockDualSenseTransport) or not tx.is_connected:
         return
-    inp = await asyncio.to_thread(read_transport_latest, tx, 4)
-    if inp is None:
-        return
-    now_rx, prev_rx = time.monotonic(), host._last_input_rx_monotonic
-    host._last_input_rx_monotonic = now_rx
-    with host._flush_lock:
-        host._latest_input = inp
-    if (
-        prev_rx is not None
-        and (now_rx - prev_rx) >= host._wake_resync_silence_s
-        and not host._policy.yield_active
-    ):
-        with host._flush_lock:
-            host._last_sent_command = None
-        await host._flush_output_async_safe(note="wake_resync")
+
+    def _read_and_ingest() -> str | None:
+        with host._hid_read_lock:
+            cur_tx = host._transport
+            if isinstance(cur_tx, MockDualSenseTransport) or not cur_tx.is_connected:
+                return None
+            inp = (
+                cur_tx.read_input(timeout_ms=0)
+                if host._fast_hid_pump.is_running
+                else read_transport_latest(cur_tx, 4)
+            )
+            if inp is None:
+                return None
+            return _ingest_physical_input(host, cur_tx, inp, sync_flush=False)
+
+    flush_note = await asyncio.to_thread(_read_and_ingest)
+    if flush_note is not None:
+        await host._flush_output_async_safe(note=flush_note)
 
 
 async def maybe_handle_hotplug(host: EngineLifecycleHost) -> None:
@@ -290,7 +420,8 @@ async def run_engine_loop(host: EngineLifecycleHost, interval_s: float) -> None:
         while host._running:
             try:
                 await host._maybe_handle_hotplug()
-                await host._poll_physical_input()
+                if not host._policy.yield_active:
+                    await host._poll_physical_input()
                 needs_flush, needs_mute = host._sync_arbiter_step_ex(
                     poll_game=(detect_counter % 15 == 0),
                     read_transport=host.is_mock,

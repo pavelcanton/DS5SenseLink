@@ -1,0 +1,347 @@
+"""Web REST routes for Feature Wave 2: Hardware Deck, Power Guardian, LED, Health Lab & DSU."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Annotated, Any, Literal
+
+from aiohttp import web
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
+
+from dualsense_bridge.core.hardware_deck import DeckAction
+from dualsense_bridge.core.health_bench import ActuatorBenchStep
+from dualsense_bridge.core.led_effects import DynamicLightbarMode
+from dualsense_bridge.telemetry.dsu_server import (
+    DSU_DEFAULT_HOST,
+    DSU_DEFAULT_PORT,
+    DSU_FORBIDDEN_PORT,
+)
+from dualsense_bridge.web.http_utils import (
+    StrictInt,
+    StrictOptBool,
+    StrictOptFloat,
+    StrictOptInt,
+    error_response_for,
+    parse_json_object,
+    require_empty_json_object,
+    strict_optional_str,
+    strict_str,
+    validate_safe_text,
+)
+from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+
+DeckDirectAction = Literal[
+    "toggle_mic_mute", "toggle_master_mute", "volume_up", "volume_down", "set_volume"
+]
+
+
+def _ok_fw2(**fields: Any) -> web.Response:
+    """Return FW2 JSON envelope supporting both top-level keys and window.DSB.apiJson (data)."""
+    return web.json_response({"ok": True, **fields, "data": dict(fields)})
+
+
+def _reject_null_patch_fields(data: Any) -> Any:
+    if not isinstance(data, dict):
+        raise ValueError("JSON request body must be an object")
+    for key, item in data.items():
+        if item is None:
+            raise ValueError(f"{key} must not be null")
+    return data
+
+
+def _validate_dsu_host(value: Any) -> str:
+    return validate_safe_text(
+        value, field_name="host", min_len=1, max_len=64, require_non_blank=True
+    ).strip()
+
+
+class HardwareDeckConfigPatchRequest(BaseModel):
+    """Strict partial-patch request for Hardware Mute & Edge Control Deck config."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictOptBool = None
+    mute_short_action: Annotated[DeckAction | None, BeforeValidator(strict_optional_str)] = None
+    mute_long_action: Annotated[DeckAction | None, BeforeValidator(strict_optional_str)] = None
+    mute_long_press_ms: StrictOptInt = Field(default=None, ge=300, le=3000)
+    sync_mute_led: StrictOptBool = None
+    edge_fn_volume_enabled: StrictOptBool = None
+    edge_fn_vol_step: StrictOptFloat = Field(default=None, ge=0.01, le=0.25)
+    edge_paddle_left_action: Annotated[
+        DeckAction | None, BeforeValidator(strict_optional_str)
+    ] = None
+    edge_paddle_right_action: Annotated[
+        DeckAction | None, BeforeValidator(strict_optional_str)
+    ] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return _reject_null_patch_fields(data)
+
+
+class HardwareDeckActionRequest(BaseModel):
+    """Strict request for direct Hardware Deck Core Audio actions."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    action: Annotated[DeckDirectAction, BeforeValidator(strict_str)]
+    level: StrictOptFloat = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _check_level_rules(self) -> HardwareDeckActionRequest:
+        if self.action == "set_volume" and self.level is None:
+            raise ValueError("level is required when action is 'set_volume'")
+        if self.action in ("toggle_mic_mute", "toggle_master_mute") and self.level is not None:
+            raise ValueError(f"level is not allowed when action is '{self.action}'")
+        if (
+            self.action in ("volume_up", "volume_down")
+            and self.level is not None
+            and self.level <= 0.0
+        ):
+            raise ValueError("level step must be > 0.0")
+        return self
+
+
+class PowerGuardianConfigPatchRequest(BaseModel):
+    """Strict partial-patch request for Power Guardian config."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictOptBool = None
+    idle_trigger_disarm_enabled: StrictOptBool = None
+    idle_disarm_seconds: StrictOptFloat = Field(default=None, ge=10.0, le=7200.0)
+    auto_eco_throttle_enabled: StrictOptBool = None
+    eco_battery_threshold_pct: StrictOptInt = Field(default=None, ge=5, le=50)
+    eco_hysteresis_pct: StrictOptInt = Field(default=None, ge=5, le=25)
+    eco_motor_power_reduction: StrictOptInt = Field(default=None, ge=0, le=255)
+    battery_fuel_bar_enabled: StrictOptBool = None
+    auto_bt_disconnect_minutes: StrictOptInt = Field(default=None, ge=0, le=180)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return _reject_null_patch_fields(data)
+
+    @model_validator(mode="after")
+    def _check_disconnect_minutes(self) -> PowerGuardianConfigPatchRequest:
+        mins = self.auto_bt_disconnect_minutes
+        if mins is not None and mins != 0 and mins < 5:
+            raise ValueError("auto_bt_disconnect_minutes must be 0 or in [5, 180]")
+        return self
+
+
+class LedEffectsConfigPatchRequest(BaseModel):
+    """Strict partial-patch request for Dynamic Lightbar config."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: Annotated[DynamicLightbarMode | None, BeforeValidator(strict_optional_str)] = None
+    brightness: StrictOptFloat = Field(default=None, ge=0.1, le=1.0)
+    bt_max_hz: StrictOptFloat = Field(default=None, ge=1.0, le=10.0)
+    usb_max_hz: StrictOptFloat = Field(default=None, ge=1.0, le=60.0)
+    min_channel_delta: StrictOptInt = Field(default=None, ge=1, le=32)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return _reject_null_patch_fields(data)
+
+
+class ActuatorBenchRequest(BaseModel):
+    """Strict request for read-only-safe Controller Health Lab actuator bench."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    step: Annotated[ActuatorBenchStep, BeforeValidator(strict_str)]
+
+
+class DsuStartRequest(BaseModel):
+    """Strict request for starting or reconfiguring the loopback DSU Motion UDP server."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    host: Annotated[str, BeforeValidator(_validate_dsu_host)] = Field(
+        default=DSU_DEFAULT_HOST, min_length=1, max_length=64
+    )
+    port: StrictInt = Field(default=DSU_DEFAULT_PORT, ge=1, le=65535)
+
+    @model_validator(mode="after")
+    def _reject_forbidden_port(self) -> DsuStartRequest:
+        if self.port == DSU_FORBIDDEN_PORT:
+            raise ValueError(
+                f"Port {DSU_FORBIDDEN_PORT} is forbidden (reserved for local USB/IP services)"
+            )
+        return self
+
+
+async def _handle_hardware_deck_get(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    return _ok_fw2(hardware_deck=engine.get_hardware_deck_status())
+
+
+async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = HardwareDeckConfigPatchRequest.model_validate(await parse_json_object(request))
+        status = await asyncio.to_thread(
+            engine.update_hardware_deck_config, req.model_dump(exclude_none=True)
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(hardware_deck=status)
+
+
+async def _handle_hardware_deck_action(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = HardwareDeckActionRequest.model_validate(await parse_json_object(request))
+        status = await asyncio.to_thread(
+            engine.execute_hardware_deck_action, req.action, level=req.level
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(hardware_deck=status)
+
+
+async def _handle_power_guardian_get(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    return _ok_fw2(
+        power_guardian=engine.get_power_guardian_status(),
+        led_effects=engine.get_led_effects_status(),
+    )
+
+
+async def _handle_power_guardian_config(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = PowerGuardianConfigPatchRequest.model_validate(await parse_json_object(request))
+        status = await asyncio.to_thread(
+            engine.update_power_guardian_config, req.model_dump(exclude_none=True)
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(power_guardian=status)
+
+
+async def _handle_power_guardian_disconnect_bt(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        await require_empty_json_object(request)
+    except (ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    try:
+        result = await asyncio.to_thread(engine.disconnect_bluetooth)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(result=result)
+
+
+async def _handle_led_effects_config(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = LedEffectsConfigPatchRequest.model_validate(await parse_json_object(request))
+        status = await asyncio.to_thread(
+            engine.update_led_effects_config, req.model_dump(exclude_none=True)
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(led_effects=status)
+
+
+async def _handle_health_lab_summary(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    return _ok_fw2(health_lab=engine.get_health_lab_summary())
+
+
+async def _handle_health_lab_reset(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        await require_empty_json_object(request)
+    except (ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    try:
+        summary = await asyncio.to_thread(engine.reset_health_lab)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(health_lab=summary)
+
+
+async def _handle_health_lab_actuator_bench(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = ActuatorBenchRequest.model_validate(await parse_json_object(request))
+        await asyncio.to_thread(engine.apply_actuator_bench, req.step)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(step=req.step)
+
+
+async def _handle_health_lab_passport(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        passport, markdown = await asyncio.to_thread(engine.export_health_passport)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(passport=passport, markdown=markdown)
+
+
+async def _handle_dsu_status(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    return _ok_fw2(dsu=engine.get_dsu_status())
+
+
+async def _handle_dsu_start(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = DsuStartRequest.model_validate(await parse_json_object(request))
+        status = await engine.start_dsu(host=req.host, port=req.port)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(dsu=status)
+
+
+async def _handle_dsu_stop(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        await require_empty_json_object(request)
+    except (ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    try:
+        status = await engine.stop_dsu()
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw2(dsu=status)
+
+
+def register_fw2_routes(app: web.Application) -> None:
+    """Attach all 14 Feature Wave 2 REST routes onto the local aiohttp application."""
+    app.router.add_get("/api/hardware-deck", _handle_hardware_deck_get)
+    app.router.add_post("/api/hardware-deck/config", _handle_hardware_deck_config)
+    app.router.add_post("/api/hardware-deck/action", _handle_hardware_deck_action)
+    app.router.add_get("/api/power-guardian", _handle_power_guardian_get)
+    app.router.add_post("/api/power-guardian/config", _handle_power_guardian_config)
+    app.router.add_post("/api/power-guardian/disconnect-bt", _handle_power_guardian_disconnect_bt)
+    app.router.add_post("/api/led-effects/config", _handle_led_effects_config)
+    app.router.add_get("/api/health-lab/summary", _handle_health_lab_summary)
+    app.router.add_post("/api/health-lab/reset", _handle_health_lab_reset)
+    app.router.add_post("/api/health-lab/actuator-bench", _handle_health_lab_actuator_bench)
+    app.router.add_get("/api/health-lab/passport", _handle_health_lab_passport)
+    app.router.add_get("/api/dsu/status", _handle_dsu_status)
+    app.router.add_post("/api/dsu/start", _handle_dsu_start)
+    app.router.add_post("/api/dsu/stop", _handle_dsu_stop)
+
+
+__all__ = ["register_fw2_routes"]
