@@ -166,9 +166,31 @@ def _sleep_interruptible(delay_s: float, cancel_event: threading.Event | None) -
 
 def _extract_render_sample_rate(render: UsbRenderSink) -> int:
     raw = getattr(getattr(render, "render_format", None), "sample_rate", USB_AUDIO_SAMPLE_RATE)
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+    if (
+        isinstance(raw, int)
+        and not isinstance(raw, bool)
+        and _MIN_SAMPLE_RATE <= raw <= _MAX_SAMPLE_RATE
+    ):
         return raw
     return USB_AUDIO_SAMPLE_RATE
+
+
+def _require_positive_finite(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number, got {type(value).__name__}")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be positive and finite, got {value!r}")
+    return val
+
+
+def _compute_usb_tail_cap_s(render: UsbRenderSink, dst_rate: int) -> float:
+    raw_buf = getattr(render, "_buf_frames", 0)
+    if isinstance(raw_buf, int) and not isinstance(raw_buf, bool) and raw_buf > 0:
+        return min(0.10, raw_buf / max(1, dst_rate))
+    if isinstance(render, Win32WasapiDualSenseRender):
+        return 0.03
+    return 0.0
 
 
 def _resample_frames(
@@ -186,20 +208,14 @@ def _write_usb_chunks_bounded(
     vcm: list[tuple[float, float]],
     *,
     speaker_gain: float,
-    dst_rate: int,
+    deadline: float,
     cancel_event: threading.Event | None,
-    max_wall_seconds: float | None,
     stall_timeout_s: float,
 ) -> int:
     total = min(len(stereo), len(vcm))
     if total == 0:
         return 0
-    audio_dur = total / max(1, dst_rate)
-    default_wall = min(MAX_BURST_PLAYBACK_SECONDS, audio_dur) + _USB_DEADLINE_SLACK_S
-    wall_cap = max(0.05, default_wall if max_wall_seconds is None else max_wall_seconds)
-    now = time.monotonic()
-    deadline = now + wall_cap
-    last_progress = now
+    last_progress = time.monotonic()
     offset = 0
     while offset < total:
         if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() >= deadline:
@@ -217,6 +233,92 @@ def _write_usb_chunks_bounded(
     return offset
 
 
+def _drain_usb_tail(
+    render: UsbRenderSink,
+    written: int,
+    dst_rate: int,
+    *,
+    start_s: float,
+    deadline: float,
+    cancel_event: threading.Event | None,
+) -> None:
+    if written <= 0 or (cancel_event is not None and cancel_event.is_set()):
+        return
+    tail_cap_s = _compute_usb_tail_cap_s(render, dst_rate)
+    if tail_cap_s <= 0.0:
+        return
+    now = time.monotonic()
+    remaining_audio_s = max(0.0, written / max(1, dst_rate) - max(0.0, now - start_s))
+    remaining_deadline_s = max(0.0, deadline - now)
+    drain_s = min(remaining_audio_s, tail_cap_s, remaining_deadline_s)
+    if drain_s > 0.0:
+        _sleep_interruptible(drain_s, cancel_event)
+
+
+def _validate_usb_burst_args(
+    source_sample_rate: object,
+    stall_timeout_s: object,
+    max_wall_seconds: object,
+    drain_tail: object,
+) -> tuple[int, float, float | None]:
+    sr = _require_strict_int(
+        "source_sample_rate", source_sample_rate, _MIN_SAMPLE_RATE, _MAX_SAMPLE_RATE
+    )
+    validated_stall = _require_positive_finite("stall_timeout_s", stall_timeout_s)
+    validated_wall = (
+        None
+        if max_wall_seconds is None
+        else _require_positive_finite("max_wall_seconds", max_wall_seconds)
+    )
+    if not isinstance(drain_tail, bool):
+        raise ValueError(f"drain_tail must be bool, got {type(drain_tail).__name__}")
+    return sr, validated_stall, validated_wall
+
+
+def _stream_usb_burst(
+    render: UsbRenderSink,
+    st: list[tuple[float, float]],
+    vcm: list[tuple[float, float]],
+    *,
+    sr: int,
+    speaker_gain: float,
+    validated_wall: float | None,
+    validated_stall: float,
+    cancel_event: threading.Event | None,
+    drain_tail: bool,
+) -> tuple[int, str]:
+    render.open()
+    endpoint = render.endpoint_name or "DualSense 4-ch WASAPI"
+    dst_rate = _extract_render_sample_rate(render)
+    if dst_rate != sr:
+        st = _resample_frames(st, sr, dst_rate)
+        vcm = _resample_frames(vcm, sr, dst_rate)
+    audio_dur = min(len(st), len(vcm)) / max(1, dst_rate)
+    default_wall = min(MAX_BURST_PLAYBACK_SECONDS, audio_dur) + _USB_DEADLINE_SLACK_S
+    wall_cap = max(0.05, default_wall if validated_wall is None else validated_wall)
+    start_s = time.monotonic()
+    deadline = start_s + wall_cap
+    written = _write_usb_chunks_bounded(
+        render,
+        st,
+        vcm,
+        speaker_gain=speaker_gain,
+        deadline=deadline,
+        cancel_event=cancel_event,
+        stall_timeout_s=validated_stall,
+    )
+    if drain_tail:
+        _drain_usb_tail(
+            render,
+            written,
+            dst_rate,
+            start_s=start_s,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+    return written, endpoint
+
+
 def play_usb_4ch_burst(
     stereo_frames: Sequence[tuple[float, float]],
     vcm_frames: Sequence[tuple[float, float]],
@@ -227,38 +329,31 @@ def play_usb_4ch_burst(
     cancel_event: threading.Event | None = None,
     max_wall_seconds: float | None = None,
     stall_timeout_s: float = _DEFAULT_USB_STALL_TIMEOUT_S,
+    drain_tail: bool = True,
 ) -> tuple[int, str]:
     """Play a bounded 4-ch WASAPI burst with guaranteed close() and optional resampling."""
-    sr = _require_strict_int(
-        "source_sample_rate", source_sample_rate, _MIN_SAMPLE_RATE, _MAX_SAMPLE_RATE
+    sr, validated_stall, validated_wall = _validate_usb_burst_args(
+        source_sample_rate, stall_timeout_s, max_wall_seconds, drain_tail
     )
     max_in = int(round(sr * MAX_BURST_PLAYBACK_SECONDS))
     n_in = min(len(stereo_frames), len(vcm_frames), max_in)
     if n_in <= 0 or (cancel_event is not None and cancel_event.is_set()):
         return 0, ""
-    st = list(stereo_frames[:n_in])
-    vcm = list(vcm_frames[:n_in])
     render: UsbRenderSink = (
         usb_render_factory() if usb_render_factory is not None else Win32WasapiDualSenseRender()
     )
     try:
-        render.open()
-        endpoint = render.endpoint_name or "DualSense 4-ch WASAPI"
-        dst_rate = _extract_render_sample_rate(render)
-        if dst_rate != sr:
-            st = _resample_frames(st, sr, dst_rate)
-            vcm = _resample_frames(vcm, sr, dst_rate)
-        written = _write_usb_chunks_bounded(
+        return _stream_usb_burst(
             render,
-            st,
-            vcm,
+            list(stereo_frames[:n_in]),
+            list(vcm_frames[:n_in]),
+            sr=sr,
             speaker_gain=speaker_gain,
-            dst_rate=dst_rate,
+            validated_wall=validated_wall,
+            validated_stall=validated_stall,
             cancel_event=cancel_event,
-            max_wall_seconds=max_wall_seconds,
-            stall_timeout_s=stall_timeout_s,
+            drain_tail=drain_tail,
         )
-        return written, endpoint
     finally:
         try:
             render.close()
@@ -339,6 +434,7 @@ def _dispatch_usb_channel_test(
     vcm_frames: list[tuple[float, float]],
     *,
     usb_render_factory: Callable[[], UsbRenderSink] | None,
+    cancel_event: threading.Event | None,
 ) -> dict[str, Any]:
     try:
         written, endpoint = play_usb_4ch_burst(
@@ -346,8 +442,9 @@ def _dispatch_usb_channel_test(
             vcm_frames,
             speaker_gain=1.0 if params.usb_only else 0.0,
             usb_render_factory=usb_render_factory,
+            cancel_event=cancel_event,
         )
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return _burst_result(params, played=False, backend="usb_4ch_unavailable", reason=str(exc))
     if written <= 0:
         return _burst_result(
@@ -355,7 +452,7 @@ def _dispatch_usb_channel_test(
             played=False,
             backend="usb_4ch_unavailable",
             endpoint=endpoint,
-            reason="USB 4-ch WASAPI render accepted 0 frames (buffer stalled).",
+            reason="USB 4-ch WASAPI render accepted 0 frames (buffer stalled or cancelled).",
         )
     return _burst_result(
         params, played=True, backend="usb_4ch", frames_played=written, endpoint=endpoint
@@ -368,6 +465,7 @@ def _dispatch_bt_channel_test(
     *,
     bt_sink: BtHapticsSink | None,
     bt_pace: bool,
+    cancel_event: threading.Event | None,
 ) -> dict[str, Any]:
     if bt_sink is None:
         return _burst_result(
@@ -377,14 +475,17 @@ def _dispatch_bt_channel_test(
             reason="Bluetooth 0x32 haptic sink is unavailable.",
         )
     try:
-        sent = play_bt_0x32_burst(vcm_frames, bt_sink, bt_pace=bt_pace)
+        sent = play_bt_0x32_burst(
+            vcm_frames, bt_sink, cancel_event=cancel_event, bt_pace=bt_pace
+        )
     except (OSError, RuntimeError) as exc:
         return _burst_result(params, played=False, backend="bt_0x32_unavailable", reason=str(exc))
+    frames_played = min(len(vcm_frames), sent * BT_HAPTICS_CHUNK_FRAMES) if sent > 0 else 0
     return _burst_result(
         params,
         played=sent > 0,
         backend="bt_0x32" if sent > 0 else "bt_0x32_unavailable",
-        frames_played=len(vcm_frames) if sent > 0 else 0,
+        frames_played=frames_played,
         bt_packets_sent=sent,
         endpoint="DualSense BT 0x32 (3 kHz TLV)" if sent > 0 else "",
         reason="" if sent > 0 else "No Bluetooth 0x32 haptic packets were transmitted.",
@@ -433,6 +534,7 @@ def run_channel_test_burst(
     frequency_hz: float | None = None,
     gain: float = 0.6,
     bt_pace: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute an isolated VCM or USB speaker channel test with graceful transport fallbacks."""
     tgt, dur, freq, gn, _sr = _validate_channel_test_params(
@@ -449,10 +551,16 @@ def run_channel_test_burst(
         return blocked
     if connection_mode == "usb":
         return _dispatch_usb_channel_test(
-            params, speaker_frames, vcm_frames, usb_render_factory=usb_render_factory
+            params,
+            speaker_frames,
+            vcm_frames,
+            usb_render_factory=usb_render_factory,
+            cancel_event=cancel_event,
         )
     if connection_mode == "bluetooth":
-        return _dispatch_bt_channel_test(params, vcm_frames, bt_sink=bt_sink, bt_pace=bt_pace)
+        return _dispatch_bt_channel_test(
+            params, vcm_frames, bt_sink=bt_sink, bt_pace=bt_pace, cancel_event=cancel_event
+        )
     return _burst_result(
         params,
         played=False,

@@ -329,6 +329,7 @@ class ArbitrationSlot:
     label: str
     command: OutputCommand
     expires_at: float | None = None
+    explicit_led_brightness: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,9 +343,16 @@ class ResolvedArbitration:
 
 
 def _merge_led_and_audio_fields(
-    base: OutputCommand, override: OutputCommand
+    base: OutputCommand,
+    override: OutputCommand,
+    *,
+    explicit_led_brightness: bool | None = None,
 ) -> dict[str, object]:
     leds_set = override.player_leds is not None
+    if explicit_led_brightness is not None:
+        use_override_brightness = explicit_led_brightness
+    else:
+        use_override_brightness = leds_set or override.led_brightness != LedBrightness.HIGH
     return {
         "lightbar_rgb": (
             override.lightbar_rgb if override.lightbar_rgb is not None else base.lightbar_rgb
@@ -357,9 +365,7 @@ def _merge_led_and_audio_fields(
             else base.player_leds_instant
         ),
         "led_brightness": (
-            override.led_brightness
-            if (leds_set or override.led_brightness != LedBrightness.HIGH)
-            else base.led_brightness
+            override.led_brightness if use_override_brightness else base.led_brightness
         ),
         "mute_led": override.mute_led if override.mute_led is not None else base.mute_led,
         "speaker_volume": (
@@ -385,10 +391,17 @@ def _merge_led_and_audio_fields(
     }
 
 
-def merge_output_commands(base: OutputCommand, override: OutputCommand) -> OutputCommand:
+def merge_output_commands(
+    base: OutputCommand,
+    override: OutputCommand,
+    *,
+    explicit_led_brightness: bool | None = None,
+) -> OutputCommand:
     """Overlay non-None fields of override onto base while preserving rumble/haptics safety."""
     rumble_set = override.enable_rumble or override.motor_left > 0 or override.motor_right > 0
-    extras = _merge_led_and_audio_fields(base, override)
+    extras = _merge_led_and_audio_fields(
+        base, override, explicit_led_brightness=explicit_led_brightness
+    )
     return replace(
         base,
         left_trigger=(
@@ -410,6 +423,13 @@ def merge_output_commands(base: OutputCommand, override: OutputCommand) -> Outpu
         ),
         **extras,  # type: ignore[arg-type]
     )
+
+
+def _enforce_official_audio_triggers(command: OutputCommand) -> None:
+    if command.left_trigger is not None:
+        command.left_trigger.encode(allow_unofficial=False)
+    if command.right_trigger is not None:
+        command.right_trigger.encode(allow_unofficial=False)
 
 
 class CommandArbiter:
@@ -434,9 +454,12 @@ class CommandArbiter:
         *,
         label: str = "",
         ttl_seconds: float | None = None,
+        explicit_led_brightness: bool | None = None,
         now: float | None = None,
     ) -> None:
         """Set or replace a priority layer (with optional TTL expiry)."""
+        if source == "AUDIO_TRIGGER":
+            _enforce_official_audio_triggers(command)
         ts = time.monotonic() if now is None else now
         expires = (
             (ts + ttl_seconds)
@@ -448,6 +471,7 @@ class CommandArbiter:
             label=label or source.lower(),
             command=command,
             expires_at=expires,
+            explicit_led_brightness=explicit_led_brightness,
         )
 
     def update_layer(
@@ -457,14 +481,37 @@ class CommandArbiter:
         *,
         label: str | None = None,
         ttl_seconds: float | None = None,
+        explicit_led_brightness: bool | None = None,
         now: float | None = None,
     ) -> None:
         """Merge partial updates into an existing layer (creating it if absent)."""
         ts = time.monotonic() if now is None else now
         existing = self._active_slot(source, ts)
-        merged = merge_output_commands(existing.command, patch) if existing else patch
+        merged = (
+            merge_output_commands(
+                existing.command, patch, explicit_led_brightness=explicit_led_brightness
+            )
+            if existing
+            else patch
+        )
         effective_label = label or (existing.label if existing else source.lower())
-        self.set_layer(source, merged, label=effective_label, ttl_seconds=ttl_seconds, now=ts)
+        if explicit_led_brightness is not None:
+            effective_explicit: bool | None = explicit_led_brightness
+        elif existing is not None:
+            patch_sets_led = (
+                patch.player_leds is not None or patch.led_brightness != LedBrightness.HIGH
+            )
+            effective_explicit = True if patch_sets_led else existing.explicit_led_brightness
+        else:
+            effective_explicit = None
+        self.set_layer(
+            source,
+            merged,
+            label=effective_label,
+            ttl_seconds=ttl_seconds,
+            explicit_led_brightness=effective_explicit,
+            now=ts,
+        )
 
     def clear_layer(self, source: PrioritySource) -> None:
         """Remove an override layer (DEFAULT cannot be deleted)."""
@@ -491,7 +538,18 @@ class CommandArbiter:
 
         merged = active[0].command
         for slot in active[1:]:
-            merged = merge_output_commands(merged, slot.command)
+            prev_allow = merged.allow_unofficial_triggers
+            merged = merge_output_commands(
+                merged,
+                slot.command,
+                explicit_led_brightness=slot.explicit_led_brightness,
+            )
+            if (
+                slot.source == "AUDIO_TRIGGER"
+                and prev_allow
+                and not merged.allow_unofficial_triggers
+            ):
+                merged = replace(merged, allow_unofficial_triggers=True)
         top = active[-1]
         return ResolvedArbitration(
             active_source=top.source,

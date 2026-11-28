@@ -42,7 +42,11 @@ from dualsense_bridge.core._snapshot import (
     mic_config_to_dict,
     mic_telemetry_to_dict,
 )
-from dualsense_bridge.core.audio_trigger import AudioToTriggerEngine, _sanitize_audio_level
+from dualsense_bridge.core.audio_trigger import (
+    AudioToTriggerEngine,
+    _resolve_timestamp,
+    _sanitize_audio_level,
+)
 from dualsense_bridge.core.profiles import CommandArbiter
 from dualsense_bridge.protocol.constants import (
     AUDIO_CONTROL2_DEFAULT,
@@ -67,11 +71,11 @@ class _CoalescedBurstRunner:
         self._current_cancel = threading.Event()
         self._stopping = False
 
-    def submit(self, job: Callable[[threading.Event], object]) -> None:
+    def submit(self, job: Callable[[threading.Event], object]) -> bool:
         """Cancel any in-flight burst and coalesce this job into the single worker slot."""
         with self._lock:
             if self._stopping:
-                return
+                return False
             self._pending_job = job
             self._current_cancel.set()
             if self._thread is None or not self._thread.is_alive():
@@ -80,41 +84,61 @@ class _CoalescedBurstRunner:
                 )
                 self._thread = th
                 th.start()
+            return True
 
-    def cancel_active(self) -> None:
+    def cancel_active(self, *, wait_s: float = 0.0) -> None:
         """Abort any queued or in-flight burst without shutting down future submissions."""
         with self._lock:
             self._pending_job = None
             self._current_cancel.set()
+            thread = self._thread
+        if wait_s > 0.0 and thread is not None and thread.is_alive():
+            thread.join(timeout=wait_s)
 
-    def stop(self, *, timeout_s: float = 1.5) -> None:
-        """Cancel any active burst and join the background worker thread cleanly."""
+    def begin_stop(self) -> None:
+        """Reject new submissions and cancel any active burst immediately."""
         with self._lock:
             self._stopping = True
             self._pending_job = None
             self._current_cancel.set()
-            thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=timeout_s)
+
+    def finish_stop(self, *, timeout_s: float = 1.5) -> None:
+        """Join the background worker thread and reset stopping flag cleanly."""
         with self._lock:
-            if self._thread is thread and (thread is None or not thread.is_alive()):
-                self._thread = None
-            self._stopping = False
+            thread = self._thread
+        try:
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=timeout_s)
+        finally:
+            with self._lock:
+                if self._thread is thread and (thread is None or not thread.is_alive()):
+                    self._thread = None
+                self._stopping = False
+
+    def stop(self, *, timeout_s: float = 1.5) -> None:
+        """Cancel any active burst and join the background worker thread cleanly."""
+        self.begin_stop()
+        self.finish_stop(timeout_s=timeout_s)
 
     def _run_loop(self) -> None:
-        while True:
+        cur = threading.current_thread()
+        try:
+            while True:
+                with self._lock:
+                    if self._stopping or self._pending_job is None:
+                        return
+                    job = self._pending_job
+                    self._pending_job = None
+                    cancel_evt = threading.Event()
+                    self._current_cancel = cancel_evt
+                try:
+                    job(cancel_evt)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    logger.debug("Haptic burst playback failed: %s", exc)
+        finally:
             with self._lock:
-                if self._stopping or self._pending_job is None:
+                if self._thread is cur:
                     self._thread = None
-                    return
-                job = self._pending_job
-                self._pending_job = None
-                cancel_evt = threading.Event()
-                self._current_cancel = cancel_evt
-            try:
-                job(cancel_evt)
-            except (OSError, RuntimeError) as exc:
-                logger.debug("Haptic burst playback failed: %s", exc)
 
 
 def _prepare_48k_frames(
@@ -157,6 +181,10 @@ class EngineAudioCoordinator:
         self._last_mic_telemetry = MicDspTelemetry(-120.0, -120.0, -30.0, False, 0.0)
         self._usb_render_factory = usb_render_factory
         self._burst_runner = _CoalescedBurstRunner()
+        self._channel_test_lock = threading.Lock()
+        self._channel_state_lock = threading.Lock()
+        self._channel_test_cancel: threading.Event | None = None
+        self._stopping_channel_tests = False
         self._audio_trigger = AudioToTriggerEngine()
         self._last_a2t_live_frames: int = 0
 
@@ -168,11 +196,38 @@ class EngineAudioCoordinator:
     def audio_trigger_enabled(self) -> bool:
         return self._audio_trigger.config.enabled
 
+    def _cancel_active_channel_test(self) -> None:
+        with self._channel_state_lock:
+            if self._channel_test_cancel is not None:
+                self._channel_test_cancel.set()
+
+    def begin_stop(self) -> None:
+        with self._channel_state_lock:
+            self._stopping_channel_tests = True
+            if self._channel_test_cancel is not None:
+                self._channel_test_cancel.set()
+        self._burst_runner.begin_stop()
+
+    def finish_stop(self) -> None:
+        try:
+            self._burst_runner.finish_stop()
+        finally:
+            with self._channel_state_lock:
+                self._stopping_channel_tests = False
+
     def stop(self) -> None:
-        self._burst_runner.stop()
+        self.begin_stop()
+        self.finish_stop()
 
     def cancel_active_burst(self) -> None:
+        self._cancel_active_channel_test()
         self._burst_runner.cancel_active()
+
+    def on_enter_yield(self, arbiter: CommandArbiter) -> None:
+        """Clear AUDIO_TRIGGER layer/status and cancel in-flight bursts when entering yield."""
+        arbiter.clear_layer("AUDIO_TRIGGER")
+        self._audio_trigger.clear_active()
+        self.cancel_active_burst()
 
     def reset_live_a2t_cursor(self) -> None:
         self._last_a2t_live_frames = 0
@@ -307,12 +362,13 @@ class EngineAudioCoordinator:
         if not connected:
             return False, "disconnected", 0
         if not stereo_frames or not vcm_frames:
-            return False, "mock" if is_mock else connection_mode, 0
+            return False, "empty", 0
         if connection_mode == "usb":
             if is_mock and self._usb_render_factory is None:
                 return False, "mock", 0
+            self._cancel_active_channel_test()
             factory = self._usb_render_factory
-            self._burst_runner.submit(
+            submitted = self._burst_runner.submit(
                 lambda cancel: play_usb_4ch_burst(
                     stereo_frames,
                     vcm_frames,
@@ -321,17 +377,18 @@ class EngineAudioCoordinator:
                     cancel_event=cancel,
                 )
             )
-            return True, "usb_4ch", len(vcm_frames)
+            return (True, "usb_4ch", len(vcm_frames)) if submitted else (False, "stopping", 0)
         if connection_mode == "bluetooth":
             if is_mock:
                 return False, "mock", 0
             if bt_sink is None:
                 return False, "bt_0x32_unavailable", 0
+            self._cancel_active_channel_test()
             sink = bt_sink
-            self._burst_runner.submit(
+            submitted = self._burst_runner.submit(
                 lambda cancel: play_bt_0x32_burst(vcm_frames, sink, cancel_event=cancel)
             )
-            return True, "bt_0x32", len(vcm_frames)
+            return (True, "bt_0x32", len(vcm_frames)) if submitted else (False, "stopping", 0)
         return False, "mock", 0
 
     def process_base64_haptic_audio(
@@ -387,23 +444,37 @@ class EngineAudioCoordinator:
         gain: float = 0.6,
         frequency_hz: float | None = None,
     ) -> dict[str, Any]:
-        """Run an isolated speaker or VCM channel test without leaking COM handles."""
+        """Run an isolated speaker or VCM channel test serialized against Type 10 bursts."""
         effective_mode = (
             "mock"
-            if (is_mock and connection_mode == "usb" and self._usb_render_factory is None)
+            if (is_mock and (connection_mode != "usb" or self._usb_render_factory is None))
             else connection_mode
         )
-        return run_channel_test_burst(
-            target,
-            connection_mode=effective_mode,
-            connected=connected,
-            yield_active=yield_active,
-            bt_sink=bt_sink,
-            usb_render_factory=self._usb_render_factory,
-            duration_ms=duration_ms,
-            frequency_hz=frequency_hz,
-            gain=gain,
-        )
+        self._cancel_active_channel_test()
+        self._burst_runner.cancel_active(wait_s=0.2)
+        with self._channel_test_lock:
+            cancel_evt = threading.Event()
+            with self._channel_state_lock:
+                if self._stopping_channel_tests:
+                    cancel_evt.set()
+                self._channel_test_cancel = cancel_evt
+            try:
+                return run_channel_test_burst(
+                    target,
+                    connection_mode=effective_mode,
+                    connected=connected,
+                    yield_active=yield_active,
+                    bt_sink=bt_sink,
+                    usb_render_factory=self._usb_render_factory,
+                    duration_ms=duration_ms,
+                    frequency_hz=frequency_hz,
+                    gain=gain,
+                    cancel_event=cancel_evt,
+                )
+            finally:
+                with self._channel_state_lock:
+                    if self._channel_test_cancel is cancel_evt:
+                        self._channel_test_cancel = None
 
     def get_audio_trigger_status(
         self, *, connection_mode: str, now: float | None = None
@@ -514,10 +585,11 @@ class EngineAudioCoordinator:
         flush_cb: Callable[[str], object],
         now: float | None = None,
     ) -> dict[str, Any]:
-        had_layer = "AUDIO_TRIGGER" in arbiter.resolve(now=now).active_layers
+        ts = _resolve_timestamp(now)
         was_enabled = self.audio_trigger_enabled
-        status = self.update_audio_trigger_config(patch, connection_mode=connection_mode, now=now)
+        status = self.update_audio_trigger_config(patch, connection_mode=connection_mode, now=ts)
         if not status["config"]["enabled"]:
+            had_layer = "AUDIO_TRIGGER" in arbiter.resolve(now=ts).active_layers
             arbiter.clear_layer("AUDIO_TRIGGER")
             if was_enabled or had_layer:
                 flush_cb("audio_trigger_disabled")
@@ -534,15 +606,21 @@ class EngineAudioCoordinator:
         flush_cb: Callable[[str], object],
         now: float | None = None,
     ) -> dict[str, Any]:
+        ts = _resolve_timestamp(now)
+        _sanitize_audio_level("rms", rms)
+        _sanitize_audio_level("peak", peak)
         if yield_active:
             arbiter.clear_layer("AUDIO_TRIGGER")
+            self._audio_trigger.clear_active()
+            status = self.get_audio_trigger_status(connection_mode=connection_mode, now=ts)
+            return {**status, "triggered": False}
         cmd, ttl_s, status = self.evaluate_audio_trigger_sample(
-            rms, peak, connection_mode=connection_mode, yield_active=yield_active, now=now
+            rms, peak, connection_mode=connection_mode, yield_active=False, now=ts
         )
         if cmd is not None:
             style = str(status["config"]["effect_style"])
             arbiter.set_layer(
-                "AUDIO_TRIGGER", cmd, label=f"audio_trigger:{style}", ttl_seconds=ttl_s, now=now
+                "AUDIO_TRIGGER", cmd, label=f"audio_trigger:{style}", ttl_seconds=ttl_s, now=ts
             )
             flush_cb(f"audio_trigger:{style}")
         return {**status, "triggered": cmd is not None}

@@ -1070,3 +1070,350 @@ def test_engine_run_channel_test_end_to_end(tmp_path: pathlib.Path) -> None:
     res_m_spk = eng_m.run_channel_test("usb_speaker_left", duration_ms=60)
     assert res_m_spk["played"] is False and res_m_spk["backend"] == "usb_only_unavailable"
 
+
+# ---------------------------------------------------------------------------
+# 5. Dual-reviewer regression tests (Round 2: B1-B7 / A1-A9)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_a2t_composited_with_unofficial_triggers_never_crashes(
+    tmp_path: pathlib.Path,
+) -> None:
+    tx = MockDualSenseTransport(wire_mode="usb")
+    tx.open()
+    eng = DualSenseWorkbenchEngine(tx, profile_dir=tmp_path)
+
+    # 1. cyberpunk_2077 (R2 machine 0x27) + A2T on L2 (official weapon 0x25)
+    eng.select_profile("cyberpunk_2077", now=1.0)
+    eng.update_audio_trigger_config({"enabled": True, "target": "l2", "strength": 6}, now=1.0)
+    ev1 = eng.evaluate_audio_trigger_sample(0.5, 0.9, now=1.0)
+    assert ev1["triggered"] is True
+    raw1 = eng.flush_output(now=1.05)
+    assert len(raw1) == 48 and raw1[1 + 10] == 0x27 and raw1[1 + 21] == 0x25
+    eng.tick(now=1.06, poll_game=False)
+
+    # 2. bow_adventure (R2 bow 0x22) + A2T on L2 -> flush & tick succeed cleanly
+    eng.select_profile("bow_adventure", now=2.0)
+    ev2 = eng.evaluate_audio_trigger_sample(0.5, 0.95, now=2.0)
+    assert ev2["triggered"] is True
+    raw2 = eng.flush_output(now=2.05)
+    assert raw2[1 + 10] == 0x22 and raw2[1 + 21] == 0x25
+
+    # 3. MANUAL_LAB(bow 0x22 on L2) + A2T active on R2 -> flush succeeds cleanly
+    eng.select_profile("default", now=3.0)
+    eng.update_audio_trigger_config({"enabled": True, "target": "r2"}, now=3.0)
+    eng.apply_trigger(
+        "left", TriggerEffect(mode="bow", position=1, end_position=6, strength=5, snap_force=6),
+        now=3.0,
+    )
+    ev3 = eng.evaluate_audio_trigger_sample(0.5, 0.95, now=3.0)
+    assert ev3["triggered"] is True
+    raw3 = eng.flush_output(now=3.05)
+    assert raw3[1 + 21] == 0x22 and raw3[1 + 10] == 0x25
+
+    # 4. CommandArbiter rejects unofficial trigger stored directly into AUDIO_TRIGGER slot
+    arbiter = CommandArbiter()
+    bow_cmd = OutputCommand(
+        right_trigger=TriggerEffect(mode="bow", position=1, end_position=6, strength=5)
+    )
+    with pytest.raises(ValueError, match="not permitted"):
+        arbiter.set_layer("AUDIO_TRIGGER", bow_cmd, now=1.0)
+
+    # 5. DEFAULT allow_unofficial_triggers=False is preserved (never upgraded to True)
+    strict_arb = CommandArbiter()
+    strict_arb.set_layer("DEFAULT", OutputCommand(allow_unofficial_triggers=False), now=1.0)
+    strict_arb.set_layer(
+        "AUDIO_TRIGGER",
+        OutputCommand(
+            right_trigger=TriggerEffect(mode="weapon", position=2, end_position=6, strength=6),
+            allow_unofficial_triggers=False,
+        ),
+        now=1.0,
+    )
+    assert strict_arb.resolve(now=1.0).command.allow_unofficial_triggers is False
+
+
+def test_b2_led_brightness_arbitration_both_directions(tmp_path: pathlib.Path) -> None:
+    tx = MockDualSenseTransport(wire_mode="usb")
+    tx.open()
+    # Cyberpunk 2077 has led_brightness=None on GAME_PROFILE; DEFAULT has LOW (2)
+    det = GameDetector(probe=_StaticProbe("Cyberpunk2077.exe"))
+    eng = DualSenseWorkbenchEngine(tx, profile_dir=tmp_path, game_detector=det)
+    low_prof = ProfileConfigModel(id="dim_default", name="Dim", led_brightness=2)
+    eng.save_custom_profile(low_prof)
+    eng.select_profile("dim_default", now=1.0)
+    eng.tick(now=1.1, poll_game=True)
+    snap_gp = eng.get_snapshot(now=1.1)
+    assert snap_gp["arbitration"]["active_source"] == "GAME_PROFILE"
+    assert snap_gp["output"]["led_brightness"] == int(LedBrightness.LOW)
+
+    # MANUAL_LAB explicit_led_brightness=True overrides LOW back to HIGH WITHOUT player_leds
+    eng.apply_manual_command(
+        OutputCommand(led_brightness=LedBrightness.HIGH), explicit_led_brightness=True, now=1.2
+    )
+    assert eng.get_snapshot(now=1.2)["output"]["led_brightness"] == int(LedBrightness.HIGH)
+    # Subsequent trigger-only MANUAL_LAB update preserves explicit HIGH
+    eng.apply_trigger("right", TriggerEffect(mode="feedback", position=2, strength=4), now=1.3)
+    assert eng.get_snapshot(now=1.3)["output"]["led_brightness"] == int(LedBrightness.HIGH)
+
+    # MOD_UDP explicit_led_brightness=True overrides MEDIUM back to HIGH without player_leds
+    eng.apply_manual_command(OutputCommand(led_brightness=LedBrightness.MEDIUM), now=1.4)
+    assert eng.get_snapshot(now=1.4)["output"]["led_brightness"] == int(LedBrightness.MEDIUM)
+    eng.apply_mod_command(
+        OutputCommand(led_brightness=LedBrightness.HIGH), explicit_led_brightness=True, now=1.5
+    )
+    assert eng.get_snapshot(now=1.5)["output"]["led_brightness"] == int(LedBrightness.HIGH)
+
+
+def test_a1_b3_usb_burst_tail_drain_and_cancel_during_tail() -> None:
+    spk, vcm = generate_channel_test_frames("vcm_left", duration_ms=60, sample_rate=48_000)
+
+    # Sink with _buf_frames=4800 (100ms ring) drains ~60ms tail before close()
+    sink_drain = _FakeUsbRenderSink()
+    sink_drain._buf_frames = 4800  # type: ignore[attr-defined]
+    t0 = time.monotonic()
+    written, _ = play_usb_4ch_burst(
+        spk, vcm, usb_render_factory=lambda: sink_drain, drain_tail=True
+    )
+    elapsed_drain = time.monotonic() - t0
+    assert written == len(spk) and sink_drain.close_count == 1
+    assert elapsed_drain >= 0.04
+
+    # drain_tail=False skips tail wait
+    sink_fast = _FakeUsbRenderSink()
+    sink_fast._buf_frames = 4800  # type: ignore[attr-defined]
+    t1 = time.monotonic()
+    play_usb_4ch_burst(spk, vcm, usb_render_factory=lambda: sink_fast, drain_tail=False)
+    assert time.monotonic() - t1 < 0.04
+
+    # Cancel event interrupts tail drain immediately
+    spk_long, vcm_long = generate_channel_test_frames("vcm_left", duration_ms=200)
+    sink_cancel = _FakeUsbRenderSink()
+    sink_cancel._buf_frames = 4800  # type: ignore[attr-defined]
+    cancel = threading.Event()
+    timer = threading.Timer(0.015, cancel.set)
+    timer.start()
+    try:
+        t2 = time.monotonic()
+        play_usb_4ch_burst(
+            spk_long, vcm_long, usb_render_factory=lambda: sink_cancel, cancel_event=cancel
+        )
+        assert time.monotonic() - t2 < 0.08
+        assert sink_cancel.close_count == 1
+    finally:
+        timer.cancel()
+
+
+def test_a2_usb_2ch_value_error_graceful_and_burst_runner_survives(
+    tmp_path: pathlib.Path,
+) -> None:
+    bad_sink = _FakeUsbRenderSink(fail_on_open=ValueError("2-ch stereo mix unsupported"))
+    res_ch = run_channel_test_burst(
+        "vcm_left",
+        connection_mode="usb",
+        connected=True,
+        duration_ms=60,
+        usb_render_factory=lambda: bad_sink,
+    )
+    assert res_ch["played"] is False and res_ch["backend"] == "usb_4ch_unavailable"
+    assert "2-ch" in res_ch["reason"] and bad_sink.close_count == 1
+
+    # Burst runner catches ValueError on job 1 and still runs job 2 cleanly
+    calls = 0
+    good_sink = _FakeUsbRenderSink()
+
+    def factory() -> _FakeUsbRenderSink:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeUsbRenderSink(fail_on_open=ValueError("2-ch endpoint"))
+        return good_sink
+
+    eng = DualSenseWorkbenchEngine(
+        _StubPhysicalTransport("usb", connected=True),
+        profile_dir=tmp_path,
+        usb_render_factory=factory,
+    )
+    wav_payload = _make_wav_b64(48_000, 512)
+    eng.process_base64_haptic_audio(wav_payload)
+    time.sleep(0.05)
+    eng.process_base64_haptic_audio(wav_payload)
+    assert good_sink.closed_event.wait(timeout=2.0)
+    assert good_sink.open_count == 1 and good_sink.close_count == 1
+    asyncio.run(eng.stop())
+
+
+def test_a3_engine_stop_concurrent_type10_race_and_disconnect_cancels(
+    tmp_path: pathlib.Path,
+) -> None:
+    stall_started = threading.Event()
+    stall_sink = _FakeUsbRenderSink(
+        stall_forever=True, on_write_hook=lambda _c: stall_started.set()
+    )
+    usb_tx = _StubPhysicalTransport("usb", connected=True)
+    eng = DualSenseWorkbenchEngine(
+        usb_tx, profile_dir=tmp_path, usb_render_factory=lambda: stall_sink
+    )
+    wav_payload = _make_wav_b64(48_000, 512)
+    eng.process_base64_haptic_audio(wav_payload)
+    assert stall_started.wait(timeout=2.0)
+
+    # Hotplug disconnect cancels active burst immediately
+    usb_tx._connected = False
+    asyncio.run(eng._maybe_handle_hotplug())
+    assert stall_sink.closed_event.wait(timeout=2.0)
+    assert stall_sink.close_count == 1
+
+    # Concurrent Type 10 submission while begin_stop() is active returns backend="stopping"
+    usb_tx._connected = True
+    eng._audio.begin_stop()
+    res_stopping = eng.process_base64_haptic_audio(wav_payload)
+    assert res_stopping["played"] is False and res_stopping["playback_backend"] == "stopping"
+    eng._audio.finish_stop()
+
+    # After full engine.stop(), zero dualsense-haptic-burst threads remain alive
+    asyncio.run(eng.stop())
+    live_burst_threads = [t for t in threading.enumerate() if t.name == "dualsense-haptic-burst"]
+    assert live_burst_threads == []
+
+
+def test_a4_b4_channel_test_cancel_bt_frames_and_mock_sim_bt(tmp_path: pathlib.Path) -> None:
+    # 1. Mock + simulated BT returns fast backend="mock" (no BT pacing sleep!)
+    mock_tx = MockDualSenseTransport(wire_mode="usb")
+    mock_tx.open()
+    eng_m = DualSenseWorkbenchEngine(mock_tx, profile_dir=tmp_path)
+    eng_m.set_connection_policy(simulated_connection_mode="bluetooth")
+    t0 = time.monotonic()
+    res_sim_bt = eng_m.run_channel_test("vcm_left", duration_ms=500)
+    assert time.monotonic() - t0 < 0.1
+    assert res_sim_bt["played"] is False and res_sim_bt["backend"] == "mock"
+    assert mock_tx.bt_haptics_count == 0
+    res_sim_spk = eng_m.run_channel_test("usb_speaker_left", duration_ms=100)
+    assert res_sim_spk["backend"] == "usb_only_unavailable" and res_sim_spk["usb_only"] is True
+
+    # 2. BT channel test interrupted mid-burst reports accurate partial frames_played
+    cancel = threading.Event()
+    bt_sink = _FakeBtSink(on_send=lambda n: cancel.set() if n == 2 else None)
+    res_partial = run_channel_test_burst(
+        "vcm_both",
+        connection_mode="bluetooth",
+        connected=True,
+        duration_ms=200,  # 9600 frames = 19 chunks
+        bt_sink=bt_sink,
+        bt_pace=False,
+        cancel_event=cancel,
+    )
+    assert res_partial["played"] is True and res_partial["bt_packets_sent"] == 2
+    assert res_partial["frames_played"] == 2 * 512
+
+    # 3. In-flight channel test on engine is cancelled immediately on yield/cancel_active_burst
+    bt_tx = _StubPhysicalTransport("bluetooth", connected=True)
+    eng_bt = DualSenseWorkbenchEngine(bt_tx, profile_dir=tmp_path)
+    holder: dict[str, Any] = {}
+    worker = threading.Thread(
+        target=lambda: holder.update(eng_bt.run_channel_test("vcm_left", duration_ms=1500))
+    )
+    worker.start()
+    assert bt_tx.bt_sent_event.wait(timeout=2.0)
+    eng_bt._audio.cancel_active_burst()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert holder["bt_packets_sent"] < 140
+    asyncio.run(eng_bt.stop())
+
+
+def test_a5_unbounded_render_sample_rate_and_nonfinite_timeouts() -> None:
+    spk, vcm = generate_channel_test_frames("vcm_left", duration_ms=60, sample_rate=48_000)
+
+    # Unbounded render sample_rate (10M Hz) falls back safely to 48_000
+    huge_sr_sink = _FakeUsbRenderSink(sample_rate=10_000_000)
+    written, _ = play_usb_4ch_burst(spk, vcm, usb_render_factory=lambda: huge_sr_sink)
+    assert written == len(spk) and huge_sr_sink.close_count == 1
+
+    # Non-finite / non-positive / bool timeouts & non-bool drain_tail rejected
+    for bad_kwargs in (
+        {"max_wall_seconds": float("inf")},
+        {"max_wall_seconds": float("nan")},
+        {"max_wall_seconds": 0.0},
+        {"max_wall_seconds": -1.0},
+        {"max_wall_seconds": True},
+        {"stall_timeout_s": float("nan")},
+        {"stall_timeout_s": float("inf")},
+        {"stall_timeout_s": 0.0},
+        {"stall_timeout_s": -0.1},
+        {"stall_timeout_s": False},
+        {"drain_tail": 1},
+    ):
+        with pytest.raises(ValueError):
+            play_usb_4ch_burst(spk, vcm, usb_render_factory=_FakeUsbRenderSink, **bad_kwargs)  # type: ignore[arg-type]
+
+
+def test_a6_b6_a7_b5_a2t_clock_jump_negative_now_and_yield_active(
+    tmp_path: pathlib.Path,
+) -> None:
+    # A7: Negative now on fresh enabled engine must NOT report active=True
+    a2t_neg = AudioToTriggerEngine(AudioTriggerConfig(enabled=True))
+    st_neg = a2t_neg.get_status(connection_mode="usb", now=-5.0)
+    assert st_neg["active"] is False and st_neg["active_until"] == 0.0
+
+    # A6/B6: Mid-window backwards clock jump preserves earlier pulse in 1s window
+    a2t = AudioToTriggerEngine(
+        AudioTriggerConfig(
+            enabled=True, threshold=0.3, transient_delta=0.0, cooldown_ms=160, bt_max_hz=10.0
+        )
+    )
+    c1, _, _ = a2t.evaluate_sample(0.5, 0.9, connection_mode="bluetooth", now=10.00)
+    c2, _, _ = a2t.evaluate_sample(0.5, 0.9, connection_mode="bluetooth", now=10.20)
+    assert c1 is not None and c2 is not None
+    # Jump backwards to 10.05 (between 10.00 and 10.20): 10.00 still blocks via 160ms cooldown!
+    c_back, _, st_back = a2t.evaluate_sample(0.5, 0.9, connection_mode="bluetooth", now=10.05)
+    assert c_back is None and st_back["active"] is False and st_back["active_until"] == 0.0
+    # After 10.00 + 0.16 (e.g. 10.20), firing resumes cleanly
+    c_resume, _, _ = a2t.evaluate_sample(0.5, 0.9, connection_mode="bluetooth", now=10.20)
+    assert c_resume is not None
+
+    # B5: Entering yield clears BOTH AUDIO_TRIGGER layer AND snapshot["audio_trigger"]["active"]
+    det = GameDetector(probe=_StaticProbe("Spider-Man.exe"))
+    eng = DualSenseWorkbenchEngine(
+        _StubPhysicalTransport("usb", connected=True), profile_dir=tmp_path, game_detector=det
+    )
+    eng.update_audio_trigger_config({"enabled": True, "pulse_ms": 500}, now=20.0)
+    assert eng.evaluate_audio_trigger_sample(0.5, 0.9, now=20.0)["triggered"] is True
+    assert eng.get_snapshot(now=20.05)["audio_trigger"]["active"] is True
+    eng.tick(now=20.06, poll_game=True)
+    snap_y = eng.get_snapshot(now=20.06)
+    assert snap_y["arbitration"]["yield_active"] is True
+    assert "AUDIO_TRIGGER" not in snap_y["arbitration"]["active_layers"]
+    assert snap_y["audio_trigger"]["active"] is False
+
+
+def test_a8_b7_a9_invalid_a2t_no_mutation_and_empty_wav_backend(
+    tmp_path: pathlib.Path,
+) -> None:
+    tx = _StubPhysicalTransport("usb", connected=True)
+    eng = DualSenseWorkbenchEngine(tx, profile_dir=tmp_path)
+    eng.update_audio_trigger_config({"enabled": True, "pulse_ms": 500}, now=5.0)
+    eng.evaluate_audio_trigger_sample(0.5, 0.9, now=5.0)
+    assert "AUDIO_TRIGGER" in eng.get_snapshot(now=5.05)["arbitration"]["active_layers"]
+
+    # Invalid patch / invalid now must raise BEFORE mutating or clearing arbiter
+    with pytest.raises(ValueError):
+        eng.update_audio_trigger_config({"enabled": False, "unknown": 1}, now=5.05)
+    with pytest.raises(ValueError):
+        eng.update_audio_trigger_config({"enabled": False}, now=float("nan"))
+    with pytest.raises(ValueError):
+        eng.evaluate_audio_trigger_sample(True, 0.9, now=5.05)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        eng.evaluate_audio_trigger_sample(0.5, 0.9, now=True)  # type: ignore[arg-type]
+    assert "AUDIO_TRIGGER" in eng.get_snapshot(now=5.05)["arbitration"]["active_layers"]
+
+    # A9: Empty WAV data chunk (0 frames) returns playback_backend="empty"
+    empty_wav = _make_wav_b64(48_000, 0)
+    res_empty = eng.process_base64_haptic_audio(empty_wav)
+    assert res_empty["played"] is False
+    assert res_empty["playback_backend"] == "empty"
+    assert res_empty["playback_frames"] == 0
+    assert res_empty["playback_capped"] is False
+    asyncio.run(eng.stop())
+
+

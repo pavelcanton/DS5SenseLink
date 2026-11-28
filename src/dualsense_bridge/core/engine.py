@@ -149,16 +149,19 @@ class DualSenseWorkbenchEngine:
     async def stop(self) -> None:
         """Stop background tasks, live haptics, burst runner, telemetry, and transport cleanly."""
         self._running = False
-        self._live_haptics.stop()
-        self._audio.stop()
-        await self._telemetry.stop()
-        if self._loop_task is not None and not self._loop_task.done():
-            self._loop_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._loop_task
-        await self._async_flusher.cancel_all()
-        self._transport.close()
-        self._was_connected = False
+        self._audio.begin_stop()
+        try:
+            self._live_haptics.stop()
+            await self._telemetry.stop()
+            if self._loop_task is not None and not self._loop_task.done():
+                self._loop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._loop_task
+            await self._async_flusher.cancel_all()
+            self._transport.close()
+            self._was_connected = False
+        finally:
+            self._audio.finish_stop()
 
     def _notify_live_haptics_transport(self) -> None:
         self._audio.notify_live_haptics_transport(
@@ -166,6 +169,7 @@ class DualSenseWorkbenchEngine:
         )
 
     def _swap_transport(self, new_transport: ControllerTransport) -> ControllerTransport:
+        self._audio.cancel_active_burst()
         with self._flush_lock:
             old_transport = self._transport
             self._transport = new_transport
@@ -230,6 +234,7 @@ class DualSenseWorkbenchEngine:
         if self._was_connected and not connected:
             self._was_connected = False
             self._last_sent_command = None
+            self._audio.cancel_active_burst()
             self._notify_live_haptics_transport()
         if self._explicit_mock or (connected and not self.is_mock):
             return
@@ -289,8 +294,7 @@ class DualSenseWorkbenchEngine:
             self._live_haptics.set_paused(should_yield, reason=reason)
         if should_yield:
             self._arbiter.clear_layer("GAME_PROFILE")
-            self._arbiter.clear_layer("AUDIO_TRIGGER")
-            self._audio.cancel_active_burst()
+            self._audio.on_enter_yield(self._arbiter)
             return yield_changed
         if game is None:
             self._arbiter.clear_layer("GAME_PROFILE")
@@ -298,7 +302,8 @@ class DualSenseWorkbenchEngine:
         try:
             profile = self._profiles.get(game.profile_id)
             self._arbiter.set_layer(
-                "GAME_PROFILE", profile.to_output_command(), label=profile.id, now=now
+                "GAME_PROFILE", profile.to_output_command(), label=profile.id,
+                explicit_led_brightness=(profile.led_brightness is not None), now=now,
             )
         except (KeyError, ValueError) as exc:
             logger.debug(
@@ -456,13 +461,8 @@ class DualSenseWorkbenchEngine:
             self._flush_output_safe(note=note)
 
     def apply_trigger(
-        self,
-        side: TriggerSide,
-        effect: TriggerEffect,
-        *,
-        source: PrioritySource = "MANUAL_LAB",
-        ttl_seconds: float | None = None,
-        now: float | None = None,
+        self, side: TriggerSide, effect: TriggerEffect, *, source: PrioritySource = "MANUAL_LAB",
+        ttl_seconds: float | None = None, now: float | None = None,
     ) -> bytes:
         """Validate and apply an adaptive trigger effect on the specified arbitration layer."""
         effect.encode()  # Enforce opcode firewall before updating state
@@ -475,10 +475,14 @@ class DualSenseWorkbenchEngine:
         return self.flush_output(now=now, note=f"{side}:{effect.mode}")
 
     def apply_manual_command(
-        self, command: OutputCommand, *, label: str = "manual_lab", now: float | None = None
+        self, command: OutputCommand, *, label: str = "manual_lab",
+        explicit_led_brightness: bool | None = None, now: float | None = None,
     ) -> bytes:
         """Apply a manual Trigger Lab / RGB / rumble command."""
-        self._arbiter.update_layer("MANUAL_LAB", command, label=label, now=now)
+        self._arbiter.update_layer(
+            "MANUAL_LAB", command, label=label,
+            explicit_led_brightness=explicit_led_brightness, now=now,
+        )
         return self.flush_output(now=now, note=label)
 
     def clear_manual_override(self, *, now: float | None = None) -> bytes:
@@ -487,16 +491,13 @@ class DualSenseWorkbenchEngine:
         return self.flush_output(now=now, note="clear_manual")
 
     def apply_mod_command(
-        self,
-        command: OutputCommand,
-        *,
-        ttl_seconds: float = 5.0,
-        label: str = "dsx_udp",
-        now: float | None = None,
+        self, command: OutputCommand, *, ttl_seconds: float = 5.0, label: str = "dsx_udp",
+        explicit_led_brightness: bool | None = None, now: float | None = None,
     ) -> bytes:
         """Apply a high-priority MOD_UDP override (e.g., from DSX UDP 6969)."""
         self._arbiter.update_layer(
-            "MOD_UDP", command, label=label, ttl_seconds=ttl_seconds, now=now
+            "MOD_UDP", command, label=label, ttl_seconds=ttl_seconds,
+            explicit_led_brightness=explicit_led_brightness, now=now,
         )
         return self.flush_output(now=now, note=label)
 
@@ -554,26 +555,21 @@ class DualSenseWorkbenchEngine:
         return self._live_haptics.get_status()
 
     def _handle_telemetry_frame(self, frame: TelemetryFrame, cmd: OutputCommand) -> None:
-        label = (
-            f"telemetry:{frame.source}" if frame.is_race_on else f"telemetry:{frame.source}:paused"
-        )
+        label = f"telemetry:{frame.source}" + ("" if frame.is_race_on else ":paused")
         # Hold explicit 'off' triggers while paused so non-repeating pause sources
         # never fall back to heavy racing_sim profile; cleared on stop/resume/game switch.
         self._arbiter.set_layer(
             "TELEMETRY", cmd, label=label, ttl_seconds=(1.5 if frame.is_race_on else None)
         )
         resolved = self._arbiter.resolve()
-        stop_motor_needed = (
+        rc = resolved.command
+        stop_motor = (
             self._motors_active
-            and resolved.command.motor_left == 0
-            and resolved.command.motor_right == 0
-            and not resolved.command.enable_rumble
+            and rc.motor_left == 0
+            and rc.motor_right == 0
+            and not rc.enable_rumble
         )
-        if (
-            self._last_sent_command is not None
-            and resolved.command == self._last_sent_command
-            and not stop_motor_needed
-        ):
+        if self._last_sent_command is not None and rc == self._last_sent_command and not stop_motor:
             return
         self._schedule_bg_flush(note=label)
 

@@ -189,7 +189,7 @@ class AudioToTriggerEngine:
         self._last_rms: float = 0.0
         self._last_peak: float = 0.0
         self._last_pulse_ts: float | None = None
-        self._active_until: float = 0.0
+        self._active_until: float | None = None
         self._pulse_count: int = 0
         self._rate_limited_count: int = 0
         self._pulse_timestamps: deque[float] = deque()
@@ -206,32 +206,44 @@ class AudioToTriggerEngine:
             self._last_rms = 0.0
             self._last_peak = 0.0
             self._last_pulse_ts = None
-            self._active_until = 0.0
+            self._active_until = None
             self._pulse_count = 0
             self._rate_limited_count = 0
             self._pulse_timestamps.clear()
 
-    def _prune_window_locked(self, ts: float, pulse_s: float) -> None:
-        if self._last_pulse_ts is not None and ts < self._last_pulse_ts:
-            self._last_pulse_ts = None
-            if self._active_until > ts + pulse_s:
-                self._active_until = 0.0
-        while self._pulse_timestamps and (
-            self._pulse_timestamps[0] > ts
-            or (ts - self._pulse_timestamps[0]) >= _RATE_WINDOW_S - _TIME_EPSILON_S
-        ):
-            self._pulse_timestamps.popleft()
+    def clear_active(self) -> None:
+        """Clear any active pulse indicator immediately (e.g. when entering HID yield)."""
+        with self._lock:
+            self._active_until = None
+
+    def _prune_window_locked(self, ts: float) -> None:
         while self._pulse_timestamps and self._pulse_timestamps[-1] > ts:
             self._pulse_timestamps.pop()
+        while self._pulse_timestamps and (
+            (ts - self._pulse_timestamps[0]) >= _RATE_WINDOW_S - _TIME_EPSILON_S
+        ):
+            self._pulse_timestamps.popleft()
+        if self._last_pulse_ts is not None and ts < self._last_pulse_ts:
+            self._active_until = None
+            self._last_pulse_ts = (
+                self._pulse_timestamps[-1] if self._pulse_timestamps else None
+            )
 
     def _status_locked(self, *, connection_mode: str, ts: float) -> dict[str, Any]:
         cfg = self._config
         not_before_pulse = self._last_pulse_ts is None or ts >= self._last_pulse_ts
-        active = bool(cfg.enabled and self._active_until > ts and not_before_pulse)
+        active = bool(
+            cfg.enabled
+            and self._active_until is not None
+            and ts < self._active_until
+            and not_before_pulse
+        )
         return {
             "config": cfg.to_dict(),
             "active": active,
-            "active_until": self._active_until if active else 0.0,
+            "active_until": (
+                self._active_until if (active and self._active_until is not None) else 0.0
+            ),
             "pulse_count": self._pulse_count,
             "last_peak": round(self._last_peak, 4),
             "last_rms": round(self._last_rms, 4),
@@ -263,7 +275,7 @@ class AudioToTriggerEngine:
             new_cfg = self._config.with_patch(patch)
             self._config = new_cfg
             if not new_cfg.enabled:
-                self._active_until = 0.0
+                self._active_until = None
             return self._status_locked(connection_mode=connection_mode, ts=ts)
 
     def _check_fire_allowed_locked(
@@ -306,7 +318,7 @@ class AudioToTriggerEngine:
             self._last_peak = clean_peak
             self._ema_floor = (1.0 - _EMA_ALPHA) * ema_before + _EMA_ALPHA * clean_peak
             pulse_s = cfg.pulse_ms / 1000.0
-            self._prune_window_locked(ts, pulse_s)
+            self._prune_window_locked(ts)
             is_transient = (
                 cfg.enabled
                 and clean_peak >= cfg.threshold
