@@ -18,7 +18,11 @@ from dualsense_bridge.audio.wasapi_com import (
     WasapiEndpointDescriptor,
     enumerate_wasapi_render_endpoints,
 )
-from dualsense_bridge.doctor.checks import run_diagnostics
+from dualsense_bridge.doctor.checks import (
+    RUDESKTOP_DEFAULT_PORT,
+    _scrub_pii_text,
+    run_diagnostics,
+)
 from dualsense_bridge.paths import is_frozen
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS
 from dualsense_bridge.transport import (
@@ -38,11 +42,64 @@ _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEFAULT_DSX_UDP_PORT = 6969
 _ENV_NO_BROWSER = "DUALSENSE_NO_BROWSER"
 _ENV_NO_PAUSE = "DUALSENSE_NO_PAUSE"
+_ENV_MOCK = "DUALSENSE_MOCK"
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+
+class _HostValidationError(ValueError):
+    """Raised when --host is not an allowed loopback address."""
+
+
+class _PortValidationError(ValueError):
+    """Raised when --port or --udp-port is out of bounds or targets reserved port 3240."""
+
+
+class _ServeStartupError(RuntimeError):
+    """Raised when non-bind OSError occurs during serve startup before site.start()."""
 
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _format_http_url(host: str, port: int) -> str:
+    host_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"http://{host_url}:{port}"
+
+
+def _suggest_alt_port(port: int) -> int:
+    if 1 <= port < 65535:
+        alt = port + 1
+        return alt + 1 if alt == RUDESKTOP_DEFAULT_PORT else alt
+    return 8766
+
+
+def _validate_serve_endpoint(host: str, port: int, udp_port: int) -> None:
+    if host not in _LOOPBACK_HOSTS:
+        raise _HostValidationError(
+            f"DualSense Bridge Web UI must bind to a loopback host ({sorted(_LOOPBACK_HOSTS)}), "
+            f"got {host!r}"
+        )
+    if isinstance(port, bool) or not (0 <= port <= 65535):
+        raise _PortValidationError(
+            f"Invalid --port {port}: must be 0 (ephemeral) or 1..65535 "
+            f"(excluding reserved port {RUDESKTOP_DEFAULT_PORT})."
+        )
+    if port == RUDESKTOP_DEFAULT_PORT:
+        raise _PortValidationError(
+            f"Port {RUDESKTOP_DEFAULT_PORT} is reserved for local USB/IP services "
+            "(e.g. RuDesktop) and cannot be used by DualSense Bridge."
+        )
+    if isinstance(udp_port, bool) or not (0 <= udp_port <= 65535):
+        raise _PortValidationError(
+            f"Invalid --udp-port {udp_port}: must be 0 (disabled) or 1..65535 "
+            f"(excluding reserved port {RUDESKTOP_DEFAULT_PORT})."
+        )
+    if udp_port == RUDESKTOP_DEFAULT_PORT:
+        raise _PortValidationError(
+            f"UDP port {RUDESKTOP_DEFAULT_PORT} is reserved for local USB/IP services "
+            "(e.g. RuDesktop) and cannot be used by DualSense Bridge."
+        )
 
 
 def _should_pause_on_error() -> bool:
@@ -81,7 +138,7 @@ def _resolve_cli_argv(argv: Sequence[str] | None) -> tuple[Sequence[str] | None,
 
 
 def _print_missing_dependency(exc: ModuleNotFoundError) -> int:
-    pkg = exc.name or "required dependency"
+    pkg = _scrub_pii_text(exc.name or "required dependency")
     print(
         f"ERROR: Missing runtime dependency '{pkg}'.\n"
         "Run: py -m pip install -e .\n"
@@ -103,7 +160,7 @@ def _build_engine(
 def _cmd_doctor(as_json: bool) -> int:
     report = run_diagnostics()
     if as_json:
-        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=True))
         return 1 if report.has_errors else 0
 
     print(
@@ -113,12 +170,12 @@ def _cmd_doctor(as_json: bool) -> int:
     print("-" * 78)
     for item in report.items:
         badge = item.level.upper().ljust(5)
-        print(f"[{badge}] {item.title} ({item.code})")
-        print(f"        {item.summary}")
+        print(f"[{badge}] {_scrub_pii_text(item.title)} ({item.code})")
+        print(f"        {_scrub_pii_text(item.summary)}")
         if item.recommendation:
-            print(f"        -> {item.recommendation}")
+            print(f"        -> {_scrub_pii_text(item.recommendation)}")
     print("-" * 78)
-    print(f"Warnings: {report.warning_count} | Errors: {int(report.has_errors)}")
+    print(f"Warnings: {report.warning_count} | Errors: {report.error_count}")
     return 1 if report.has_errors else 0
 
 
@@ -138,26 +195,16 @@ def _format_device_extras(dev: object) -> str:
     return ", ".join(parts)
 
 
-def _cmd_probe_hid() -> int:
-    devices = enumerate_dualsense_hid_devices()
-    print(f"DualSense HID devices found: {len(devices)}")
-    for d in devices:
-        print(
-            f"  - {d.product_name} (VID=0x{d.vid:04X}, PID=0x{d.pid:04X}, "
-            f"mode={d.connection_mode}, serial={d.serial or 'n/a'})"
-        )
-        extras = _format_device_extras(d)
-        if extras:
-            print(f"    details: {extras}")
-
+def _print_probe_audio() -> None:
     wasapi_render: list[WasapiEndpointDescriptor] = []
     wasapi_ok = False
     try:
         wasapi_render = enumerate_wasapi_render_endpoints()
         wasapi_ok = True
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         print(
-            f"WARNING: WASAPI render enumeration unavailable ({exc}); falling back to winmm.",
+            "WARNING: WASAPI render enumeration unavailable "
+            f"({_scrub_pii_text(str(exc))}); falling back to winmm.",
             file=sys.stderr,
         )
 
@@ -170,7 +217,14 @@ def _cmd_probe_hid() -> int:
         for ep in ds_wasapi:
             print(f"  - [wasapi-render] {ep.friendly_name} (instance={ep.instance_id})")
 
-    audio = enumerate_winmm_audio_devices()
+    try:
+        audio = enumerate_winmm_audio_devices()
+    except OSError as exc:
+        print(
+            f"WARNING: winmm audio enumeration unavailable ({_scrub_pii_text(str(exc))}).",
+            file=sys.stderr,
+        )
+        audio = []
     ds_audio = [audio_ep for audio_ep in audio if audio_ep.is_dualsense]
     print(f"DualSense Audio endpoints found: {len(ds_audio)} (total system audio: {len(audio)})")
     for audio_ep in ds_audio:
@@ -178,17 +232,41 @@ def _cmd_probe_hid() -> int:
             f"  - [{audio_ep.direction}] #{audio_ep.device_id}: "
             f"{audio_ep.name} ({audio_ep.channels} ch)"
         )
+
+
+def _cmd_probe_hid() -> int:
+    try:
+        devices = enumerate_dualsense_hid_devices()
+    except OSError as exc:
+        print(
+            f"ERROR: DualSense HID probe failed: {_scrub_pii_text(str(exc))}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    print(f"DualSense HID devices found: {len(devices)}")
+    for d in devices:
+        print(
+            f"  - {d.product_name} (VID=0x{d.vid:04X}, PID=0x{d.pid:04X}, "
+            f"mode={d.connection_mode}, serial={d.serial or 'n/a'})"
+        )
+        extras = _format_device_extras(d)
+        if extras:
+            print(f"    details: {extras}")
+    _print_probe_audio()
     return 0
 
 
 def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
     if preset_name not in TRIGGER_PRESETS:
         valid = ", ".join(sorted(TRIGGER_PRESETS))
-        print(f"Unknown preset '{preset_name}'. Valid presets: {valid}", file=sys.stderr)
+        safe_preset = _scrub_pii_text(preset_name)
+        print(f"Unknown preset '{safe_preset}'. Valid presets: {valid}", file=sys.stderr)
         return 2
     effect = TRIGGER_PRESETS[preset_name]
-    transport = open_transport(prefer_mock=prefer_mock)
+    transport: ControllerTransport | None = None
     try:
+        transport = open_transport(prefer_mock=prefer_mock)
         engine = _build_engine(transport, explicit_mock=prefer_mock)
         wire = engine.apply_trigger(
             "left" if side == "left" else "right",
@@ -203,8 +281,17 @@ def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
         return 0
     except ModuleNotFoundError as exc:
         return _print_missing_dependency(exc)
+    except Exception as exc:
+        print(
+            f"ERROR: Trigger test failed: {_scrub_pii_text(str(exc))}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     finally:
-        transport.close()
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
 
 
 async def _start_dsx_udp(
@@ -219,7 +306,7 @@ async def _start_dsx_udp(
         bound_udp = await dsx.start()
     except OSError as exc:
         print(
-            f"WARNING: Could not bind DSX UDP port {udp_port}: {exc}",
+            f"WARNING: Could not bind DSX UDP port {udp_port}: {_scrub_pii_text(str(exc))}",
             file=sys.stderr,
             flush=True,
         )
@@ -231,13 +318,58 @@ async def _start_dsx_udp(
 def _announce_server_ready(
     host: str, bound_port: int, product_name: str, *, open_browser: bool
 ) -> str:
-    host_url = f"[{host}]" if ":" in host else host
-    url = f"http://{host_url}:{bound_port}"
+    url = _format_http_url(host, bound_port)
     print(f"DualSense Bridge Workbench running at {url} ({product_name})", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
-    if open_browser:
-        webbrowser.open(url)
+    if open_browser and bound_port > 0:
+        try:
+            webbrowser.open(url)
+        except (OSError, webbrowser.Error) as exc:
+            print(
+                f"WARNING: Could not open browser automatically: {_scrub_pii_text(str(exc))}",
+                file=sys.stderr,
+                flush=True,
+            )
     return url
+
+
+async def _teardown_serve(
+    runner: web.AppRunner | None,
+    dsx: DsxUdpServer | None,
+    engine: DualSenseWorkbenchEngine | None,
+    transport: ControllerTransport | None,
+) -> None:
+    if runner is not None:
+        try:
+            await runner.cleanup()
+        except Exception as exc:
+            print(
+                f"WARNING: Web runner cleanup failed: {_scrub_pii_text(str(exc))}",
+                file=sys.stderr,
+                flush=True,
+            )
+    if dsx is not None:
+        try:
+            await dsx.stop()
+        except Exception as exc:
+            print(
+                f"WARNING: DSX UDP shutdown failed: {_scrub_pii_text(str(exc))}",
+                file=sys.stderr,
+                flush=True,
+            )
+    if engine is not None:
+        try:
+            await engine.stop()
+            return
+        except Exception as exc:
+            print(
+                f"WARNING: Engine shutdown failed: {_scrub_pii_text(str(exc))}",
+                file=sys.stderr,
+                flush=True,
+            )
+    if transport is not None:
+        with contextlib.suppress(Exception):
+            transport.close()
 
 
 async def _run_serve(
@@ -249,25 +381,26 @@ async def _run_serve(
     wire_mode: ConnectionMode,
     open_browser: bool,
 ) -> None:
-    if host not in _LOOPBACK_HOSTS:
-        raise ValueError(
-            f"DualSense Bridge Web UI must bind to a loopback host ({sorted(_LOOPBACK_HOSTS)}), "
-            f"got {host!r}"
-        )
+    _validate_serve_endpoint(host, port, udp_port)
     from aiohttp import web
 
     from dualsense_bridge.web.server import create_web_app
 
-    transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
-    engine = _build_engine(transport, explicit_mock=prefer_mock)
+    transport: ControllerTransport | None = None
+    engine: DualSenseWorkbenchEngine | None = None
     dsx: DsxUdpServer | None = None
     runner: web.AppRunner | None = None
     try:
-        await engine.start(poll_hz=25.0)
-        dsx = await _start_dsx_udp(engine, udp_port)
-        app = create_web_app(engine, dsx)
-        runner = web.AppRunner(app)
-        await runner.setup()
+        try:
+            transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
+            engine = _build_engine(transport, explicit_mock=prefer_mock)
+            await engine.start(poll_hz=25.0)
+            dsx = await _start_dsx_udp(engine, udp_port)
+            app = create_web_app(engine, dsx)
+            runner = web.AppRunner(app)
+            await runner.setup()
+        except OSError as exc:
+            raise _ServeStartupError(_scrub_pii_text(str(exc))) from exc
         site = web.TCPSite(runner, host=host, port=port)
         await site.start()
         _announce_server_ready(
@@ -280,11 +413,7 @@ async def _run_serve(
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
-        if runner is not None:
-            await runner.cleanup()
-        if dsx is not None:
-            await dsx.stop()
-        await engine.stop()
+        await _teardown_serve(runner, dsx, engine, transport)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -347,10 +476,14 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
     except ModuleNotFoundError as exc:
         return _print_missing_dependency(exc)
     except Exception as exc:
-        print(f"ERROR: Catalog sync failed: {exc}", file=sys.stderr, flush=True)
+        print(
+            f"ERROR: Catalog sync failed: {_scrub_pii_text(str(exc))}",
+            file=sys.stderr,
+            flush=True,
+        )
         return 1
     if as_json:
-        print(json.dumps(status, indent=2, ensure_ascii=False))
+        print(json.dumps(status, indent=2, ensure_ascii=True))
     else:
         print(
             f"Catalogs synced: {status['games_total']} games "
@@ -360,47 +493,66 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
     return 0
 
 
+def _report_serve_error(exc: Exception, args: argparse.Namespace) -> int:
+    if isinstance(exc, ModuleNotFoundError):
+        return _print_missing_dependency(exc)
+    if isinstance(exc, _HostValidationError):
+        print(
+            f"ERROR: {_scrub_pii_text(str(exc))}\nHint: Use --host 127.0.0.1 (loopback only).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    if isinstance(exc, _PortValidationError):
+        print(
+            f"ERROR: {_scrub_pii_text(str(exc))}\n"
+            f"Hint: Use port 0 or 1..65535 (excluding reserved USB/IP port "
+            f"{RUDESKTOP_DEFAULT_PORT}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    if isinstance(exc, ValueError):
+        print(f"ERROR: {_scrub_pii_text(str(exc))}", file=sys.stderr, flush=True)
+        return 2
+    if isinstance(exc, OSError):
+        alt_port = _suggest_alt_port(args.port)
+        url = _format_http_url(args.host, args.port)
+        print(
+            f"ERROR: Could not bind Web UI on {url}: {_scrub_pii_text(str(exc))}\n"
+            f"Hint: Port {args.port} may already be in use. Retry with --port {alt_port}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    print(
+        f"ERROR: DualSense Bridge failed to start: {_scrub_pii_text(str(exc))}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return 1
+
+
 def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) -> int:
     open_browser = not bool(args.no_browser) and not _env_flag(_ENV_NO_BROWSER)
+    prefer_mock = bool(args.mock) or _env_flag(_ENV_MOCK)
     exit_code = 0
     try:
+        _validate_serve_endpoint(args.host, args.port, args.udp_port)
         asyncio.run(
             _run_serve(
                 host=args.host,
                 port=args.port,
                 udp_port=args.udp_port,
-                prefer_mock=bool(args.mock),
+                prefer_mock=prefer_mock,
                 wire_mode=args.wire_mode,
                 open_browser=open_browser,
             )
         )
     except KeyboardInterrupt:
         return 0
-    except ModuleNotFoundError as exc:
-        exit_code = _print_missing_dependency(exc)
-    except ValueError as exc:
-        print(
-            f"ERROR: {exc}\nHint: Use --host 127.0.0.1 (loopback only).",
-            file=sys.stderr,
-            flush=True,
-        )
-        exit_code = 2
-    except OSError as exc:
-        alt_port = args.port + 1 if 1 <= args.port < 65535 else 8766
-        print(
-            f"ERROR: Could not bind Web UI on http://{args.host}:{args.port}: {exc}\n"
-            f"Hint: Port {args.port} may already be in use. Retry with --port {alt_port}.",
-            file=sys.stderr,
-            flush=True,
-        )
-        exit_code = 1
     except Exception as exc:
-        print(
-            f"ERROR: DualSense Bridge failed to start: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
-        exit_code = 1
+        exit_code = _report_serve_error(exc, args)
     if exit_code != 0 and pause_on_error:
         _maybe_pause_before_exit()
     return exit_code
@@ -410,14 +562,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     effective_argv, double_clicked = _resolve_cli_argv(argv)
     parser = build_parser()
     args = parser.parse_args(effective_argv)
-    if args.command == "doctor":
-        return _cmd_doctor(as_json=bool(args.json))
-    if args.command == "probe-hid":
-        return _cmd_probe_hid()
-    if args.command == "trigger-test":
-        return _cmd_trigger_test(args.preset, args.side, prefer_mock=bool(args.mock))
     if args.command == "serve":
         return _run_serve_cli(args, pause_on_error=double_clicked)
-    if args.command == "sync-catalogs":
-        return _cmd_sync_catalogs(as_json=bool(args.json))
+    try:
+        if args.command == "doctor":
+            return _cmd_doctor(as_json=bool(args.json))
+        if args.command == "probe-hid":
+            return _cmd_probe_hid()
+        if args.command == "trigger-test":
+            return _cmd_trigger_test(args.preset, args.side, prefer_mock=bool(args.mock))
+        if args.command == "sync-catalogs":
+            return _cmd_sync_catalogs(as_json=bool(args.json))
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr, flush=True)
+        return 130
     return 0

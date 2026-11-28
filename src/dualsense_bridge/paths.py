@@ -4,10 +4,34 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import sys
+import tempfile
 
 APP_DATA_DIR_NAME: str = "DualSenseBridge"
 ENV_DATA_DIR: str = "DUALSENSE_DATA_DIR"
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]?$")
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_POSIX_PROTECTED_ROOTS: frozenset[str] = frozenset({"etc", "usr", "bin", "sbin", "system"})
+_WIN_PROTECTED_ENV_VARS: tuple[str, ...] = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+)
 
 
 def is_frozen() -> bool:
@@ -17,9 +41,15 @@ def is_frozen() -> bool:
 
 def _meipass_path() -> pathlib.Path | None:
     meipass = getattr(sys, "_MEIPASS", None)
-    if is_frozen() and meipass:
-        return pathlib.Path(str(meipass)).resolve()
-    return None
+    if not is_frozen() or not isinstance(meipass, (str, os.PathLike)):
+        return None
+    raw = os.fspath(meipass)
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned:
+        return None
+    return pathlib.Path(cleaned).resolve()
 
 
 def bundle_root() -> pathlib.Path:
@@ -42,6 +72,11 @@ def static_dir() -> pathlib.Path:
     return _package_resource_root() / "web" / "static"
 
 
+def _is_windows_reserved_filename(filename: str) -> bool:
+    stem = filename.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED_NAMES
+
+
 def data_file(filename: str) -> pathlib.Path:
     """Resolve a bundled read-only data file inside dualsense_bridge/data."""
     if (
@@ -49,7 +84,10 @@ def data_file(filename: str) -> pathlib.Path:
         or "/" in filename
         or "\\" in filename
         or "\x00" in filename
+        or ":" in filename
         or filename in (".", "..")
+        or filename.endswith((".", " "))
+        or _is_windows_reserved_filename(filename)
     ):
         raise ValueError(f"Invalid bundled data filename: {filename!r}")
     data_dir = (_package_resource_root() / "data").resolve()
@@ -63,22 +101,87 @@ def _env_data_dir() -> str:
     return os.environ.get(ENV_DATA_DIR, "").strip()
 
 
+def _is_symlink_or_reparse_point(path: pathlib.Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction) and bool(isjunction(path)):
+        return True
+    try:
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return False
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_protected_system_dir(raw_text: str, target: pathlib.Path) -> bool:
+    normalized_raw = raw_text.replace("\\", "/")
+    if normalized_raw.startswith("/") and not normalized_raw.startswith("//"):
+        posix_parts = [p for p in normalized_raw.split("/") if p and p != "."]
+        if not posix_parts or posix_parts[0].lower() in _POSIX_PROTECTED_ROOTS:
+            return True
+
+    parts = target.parts
+    if len(parts) >= 2 and _WIN_DRIVE_RE.match(parts[0]):
+        top = parts[1].lower()
+        if top in ("windows", "programdata") or top.startswith("program files"):
+            return True
+    elif len(parts) >= 2 and parts[0] == "/" and parts[1].lower() in _POSIX_PROTECTED_ROOTS:
+        return True
+
+    for var in _WIN_PROTECTED_ENV_VARS:
+        env_val = os.environ.get(var, "").strip()
+        if not env_val or "\x00" in env_val:
+            continue
+        protected = pathlib.Path(env_val).resolve()
+        if target == protected or target.is_relative_to(protected):
+            return True
+    return False
+
+
+def _validate_user_data_target(raw_path: str | pathlib.Path) -> pathlib.Path:
+    raw_text = str(raw_path)
+    if not raw_text.strip() or "\x00" in raw_text:
+        raise ValueError("User data directory path is empty or contains NUL bytes")
+    expanded = pathlib.Path(raw_text).expanduser()
+    if _is_symlink_or_reparse_point(expanded):
+        raise ValueError("User data directory cannot be a symlink or reparse point")
+    if expanded.exists() and not expanded.is_dir():
+        raise ValueError("User data directory path points to an existing regular file")
+    target = expanded.resolve()
+    if target.exists() and not target.is_dir():
+        raise ValueError("User data directory path points to an existing regular file")
+    if target == target.parent:
+        raise ValueError("User data directory cannot be a drive or filesystem root")
+    if _is_protected_system_dir(raw_text, target):
+        raise ValueError("Refusing to use a protected system directory as user data directory")
+    return target
+
+
+def _frozen_default_data_dir() -> pathlib.Path:
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata and "\x00" not in local_appdata:
+        return pathlib.Path(local_appdata) / APP_DATA_DIR_NAME
+    try:
+        return pathlib.Path.home() / ".dualsense_bridge"
+    except (RuntimeError, OSError):
+        pass
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata and "\x00" not in appdata:
+        return pathlib.Path(appdata) / APP_DATA_DIR_NAME
+    return pathlib.Path(tempfile.gettempdir()) / APP_DATA_DIR_NAME
+
+
 def user_data_dir(*, create: bool = True) -> pathlib.Path:
     """Return writable per-user data root (%LOCALAPPDATA%\\DualSenseBridge when frozen)."""
     override = _env_data_dir()
     if override:
-        target = pathlib.Path(override).expanduser().resolve()
+        target = _validate_user_data_target(override)
         if create:
             target.mkdir(parents=True, exist_ok=True)
         return target
     if is_frozen():
-        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
-        base = (
-            pathlib.Path(local_appdata) / APP_DATA_DIR_NAME
-            if local_appdata
-            else pathlib.Path.home() / ".dualsense_bridge"
-        )
-        target = base.resolve()
+        target = _validate_user_data_target(_frozen_default_data_dir())
         if create:
             target.mkdir(parents=True, exist_ok=True)
         return target
@@ -88,28 +191,28 @@ def user_data_dir(*, create: bool = True) -> pathlib.Path:
 def default_profiles_dir() -> pathlib.Path:
     """Return default profiles dir (per-user data dir when frozen/overridden, relative in dev)."""
     if is_frozen() or _env_data_dir():
-        return user_data_dir() / "profiles"
+        return user_data_dir(create=False) / "profiles"
     return pathlib.Path("profiles")
 
 
 def default_mods_staging_dir() -> pathlib.Path:
     """Return default Mod Hub staging dir (per-user data dir when frozen/overridden, else dev)."""
     if is_frozen() or _env_data_dir():
-        return user_data_dir() / "downloads" / "mods"
+        return user_data_dir(create=False) / "downloads" / "mods"
     return pathlib.Path("downloads/mods")
 
 
 def default_mods_backup_dir() -> pathlib.Path:
     """Return default Mod Hub backup dir (per-user data dir when frozen/overridden, else dev)."""
     if is_frozen() or _env_data_dir():
-        return user_data_dir() / "downloads" / "backups"
+        return user_data_dir(create=False) / "downloads" / "backups"
     return pathlib.Path("downloads/backups")
 
 
 def default_catalogs_dir() -> pathlib.Path:
     """Return writable dir for synced catalog overlays and user-added games/mods."""
     if is_frozen() or _env_data_dir():
-        return user_data_dir() / "catalogs"
+        return user_data_dir(create=False) / "catalogs"
     return pathlib.Path("catalogs")
 
 

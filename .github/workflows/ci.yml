@@ -6,17 +6,19 @@ on:
       - main
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
     name: Windows Python 3.13 + Node 24
     runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -39,6 +41,15 @@ jobs:
 
       - name: Install package and dev dependencies
         run: python -m pip install -e ".[dev]"
+
+      - name: Verify CLI version
+        run: python run.py --version
+
+      - name: Verify CLI doctor JSON
+        run: python run.py doctor --json
+
+      - name: Validate bundled JSON catalogs
+        run: python -c "from scripts.check_catalog_updates import validate_all_bundled_catalogs; validate_all_bundled_catalogs()"
 
       - name: Run pytest with branch coverage gate
         run: python -m pytest -q --cov-branch --cov-fail-under=95

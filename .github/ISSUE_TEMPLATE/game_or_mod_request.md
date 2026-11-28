@@ -20,7 +20,7 @@ assignees: []
 ## For Mod Hub Entries Only
 - **Official source URL (GitHub Releases or NexusMods only):**
 - **License:** (e.g., MIT, BSD-2-Clause, Apache-2.0 — no unofficial mirrors)
-- **Asset type:** (`.zip` / `.uf2` / manual `.exe` — note: `.exe` assets are staged only and never auto-executed)
+- **Asset type:** (`.zip` / `.uf2` / manual `.rar` / manual `.exe` — note: `.exe` and `.rar` assets are staged for manual handling only and never auto-executed)
 - **SHA-256 / checksum asset (if published):**
 - **Requires Direct-HID Yield or DSX UDP 6969?**
 

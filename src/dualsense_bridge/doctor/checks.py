@@ -7,11 +7,11 @@ STRICT SAFETY GUARANTEE:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import datetime
 import functools
 import logging
-import os
 import pathlib
 import re
 import socket
@@ -27,6 +27,15 @@ from dualsense_bridge.audio.playback import (
     get_windows_build_number,
 )
 from dualsense_bridge.audio.wasapi_com import enumerate_wasapi_render_endpoints
+from dualsense_bridge.doctor._scrub import (
+    _extract_service_executable as _extract_service_executable,
+)
+from dualsense_bridge.doctor._scrub import (
+    _scrub_diag_value as _scrub_diag_value,
+)
+from dualsense_bridge.doctor._scrub import (
+    _scrub_pii_text as _scrub_pii_text,
+)
 from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.win32_hid import enumerate_dualsense_hid_devices
 
@@ -40,35 +49,15 @@ RECOMMENDED_USBIP_PORT: int = 3241
 DSX_DEFAULT_UDP_PORT: int = 6969
 
 _DRIVER_VER_RE = re.compile(r"DriverVer\s*=\s*(\d{2}/\d{2}/\d{4})\s*,\s*([0-9.]+)", re.IGNORECASE)
-_QUOTED_PATH_RE = re.compile(
-    r'"(?:'
-    r'\\\\[?.]\\[^\r\n"]+'
-    r'|\\\\[^\\\r\n"\s]+\\[^\r\n"]+'
-    r'|[A-Za-z]:[\\/][^\r\n"]+'
-    r'|%[A-Za-z_][A-Za-z0-9_()]*%(?:[\\/][^\r\n"]*)?'
-    r')"'
-)
-_PATH_PII_RE = re.compile(
-    r"(?:"
-    r"\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
-    r"|\\\\[^\\\r\n\s\"',;:|<>?*]+\\"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:[\\/]|[^\\/\r\n\s\"',;:|<>?*]+\\)"
-    r"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/"
-    r"|(?<![A-Za-z0-9_])/(?:Users|home)/"
-    r"|%[A-Za-z_][A-Za-z0-9_()]*%[\\/]"
-    r")"
-    r"(?:[^\\/\r\n\"',;:|<>?*\s](?:[^\\/\r\n\"',;:|<>?*]*[^\\/\r\n\"',;:|<>?*\s])?\\)*"
-    r"[^\s\"',;:|<>?*()]*"
-)
-_ENV_PII_RE = re.compile(
-    r"%(?:USERPROFILE|USERNAME|HOMEPATH|APPDATA|LOCALAPPDATA|TEMP|TMP|HOME)%",
-    re.IGNORECASE,
-)
 _NO_ERROR = 0
 _ERROR_INSUFFICIENT_BUFFER = 122
 _AF_INET = 2
 _AF_INET6 = 23
 _TCP_TABLE_OWNER_PID_LISTENER = 3
+_MAX_TCP_TABLE_BYTES = 64 * 1024 * 1024
+_MAX_INF_BYTES = 256 * 1024
+_ORIG_WINDLL: Any = getattr(ctypes, "WinDLL", None)
+_INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
 
 logger = logging.getLogger(__name__)
 
@@ -98,26 +87,6 @@ class DiagnosticItem:
     details: dict[str, object] | None = None
 
 
-def _scrub_pii_text(text: str) -> str:
-    """Scrub Windows/UNC/Unix local paths and user-profile env vars without external deps."""
-    cleaned = _QUOTED_PATH_RE.sub('"<path>"', text)
-    cleaned = _PATH_PII_RE.sub("<path>", cleaned)
-    return _ENV_PII_RE.sub("<path>", cleaned)
-
-
-def _scrub_diag_value(value: Any) -> Any:
-    """Recursively scrub PII/paths and redact SecretStr-like objects for safe JSON export."""
-    if callable(getattr(value, "get_secret_value", None)):
-        return "[REDACTED]"
-    if isinstance(value, str):
-        return _scrub_pii_text(value)
-    if isinstance(value, dict):
-        return {_scrub_pii_text(str(k)): _scrub_diag_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_scrub_diag_value(item) for item in value]
-    return value
-
-
 @dataclass(frozen=True, slots=True)
 class DiagnosticReport:
     """Complete immutable environment diagnostic report."""
@@ -131,6 +100,10 @@ class DiagnosticReport:
         return any(item.level == "error" for item in self.items)
 
     @property
+    def error_count(self) -> int:
+        return sum(1 for item in self.items if item.level == "error")
+
+    @property
     def warning_count(self) -> int:
         return sum(1 for item in self.items if item.level == "warn")
 
@@ -139,6 +112,7 @@ class DiagnosticReport:
             "os_build": self.os_build,
             "recommended_usbip_port": self.recommended_usbip_port,
             "has_errors": self.has_errors,
+            "error_count": self.error_count,
             "warning_count": self.warning_count,
             "items": [
                 {
@@ -228,7 +202,9 @@ def _query_windows_tcp_listener_ports(
             None, ctypes.byref(size), False, family, _TCP_TABLE_OWNER_PID_LISTENER, 0
         )
     )
-    if ret not in (_NO_ERROR, _ERROR_INSUFFICIENT_BUFFER) or size.value < 4:
+    if ret not in (_NO_ERROR, _ERROR_INSUFFICIENT_BUFFER) or not (
+        4 <= size.value <= _MAX_TCP_TABLE_BYTES
+    ):
         return set()
     buf = ctypes.create_string_buffer(size.value)
     for _ in range(3):
@@ -239,7 +215,7 @@ def _query_windows_tcp_listener_ports(
         )
         if ret == _NO_ERROR:
             break
-        if ret == _ERROR_INSUFFICIENT_BUFFER and size.value >= 4:
+        if ret == _ERROR_INSUFFICIENT_BUFFER and 4 <= size.value <= _MAX_TCP_TABLE_BYTES:
             buf = ctypes.create_string_buffer(size.value)
             continue
         return set()
@@ -258,27 +234,83 @@ def _query_windows_tcp_listener_ports(
     return ports
 
 
+def _read_inf_text(inf_file: pathlib.Path) -> str | None:
+    try:
+        if inf_file.stat().st_size > _MAX_INF_BYTES:
+            return None
+        text = inf_file.read_text(encoding="utf-8", errors="ignore")
+        if "\x00" in text:
+            try:
+                text = inf_file.read_text(encoding="utf-16", errors="ignore")
+            except UnicodeError:
+                text = inf_file.read_text(encoding="utf-16-le", errors="ignore")
+        return text
+    except (OSError, UnicodeError) as exc:
+        logger.debug("Could not read driver INF %s: %s", inf_file, exc)
+        return None
+
+
 def _parse_driver_inf_version(image_path: str) -> tuple[str | None, str | None]:
     """Read DriverVer date & version from DriverStore .inf next to a .sys image path."""
-    if not image_path:
+    cleaned = _extract_service_executable(image_path)
+    if not cleaned:
         return None, None
-    cleaned = image_path.strip().strip('"')
-    if cleaned.lower().startswith("\\systemroot\\"):
-        sys_root = os.environ.get("SYSTEMROOT", r"C:\Windows").rstrip("\\")
-        cleaned = f"{sys_root}\\" + cleaned[len("\\systemroot\\") :]
     sys_path = pathlib.Path(cleaned)
-    if not sys_path.parent.exists():
+    if sys_path.suffix.lower() != ".sys":
         return None, None
-    for inf_file in sys_path.parent.glob("*.inf"):
-        try:
-            text = inf_file.read_text(encoding="utf-8", errors="ignore")
-        except OSError as exc:
-            logger.debug("Could not read driver INF %s: %s", inf_file, exc)
+    try:
+        if not sys_path.parent.exists():
+            return None, None
+        preferred_name = f"{sys_path.stem.lower()}.inf"
+        inf_files = sorted(
+            sys_path.parent.glob("*.inf"),
+            key=lambda p: (0 if p.name.lower() == preferred_name else 1, p.name.lower()),
+        )
+    except OSError as exc:
+        logger.debug("Could not inspect driver directory %s: %s", sys_path.parent, exc)
+        return None, None
+    for inf_file in inf_files:
+        text = _read_inf_text(inf_file)
+        if text is None:
             continue
         match = _DRIVER_VER_RE.search(text)
         if match:
             return match.group(1), match.group(2)
     return None, None
+
+
+def _configure_bluetooth_dlls(bth: Any, kernel32: Any) -> tuple[Any, Any]:
+    bth.BluetoothFindFirstRadio.argtypes = [
+        ctypes.POINTER(_BluetoothFindRadioParams),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    bth.BluetoothFindFirstRadio.restype = ctypes.c_void_p
+    bth.BluetoothFindRadioClose.argtypes = [ctypes.c_void_p]
+    bth.BluetoothFindRadioClose.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return bth, kernel32
+
+
+@functools.lru_cache(maxsize=1)
+def _get_cached_bluetooth_dlls() -> tuple[Any, Any]:
+    bth = ctypes.WinDLL("BluetoothAPIs", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    return _configure_bluetooth_dlls(bth, kernel32)
+
+
+def _load_bluetooth_dlls() -> tuple[Any, Any]:
+    if getattr(ctypes, "WinDLL", None) is _ORIG_WINDLL and _ORIG_WINDLL is not None:
+        return _get_cached_bluetooth_dlls()
+    bth = ctypes.WinDLL("BluetoothAPIs", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    return _configure_bluetooth_dlls(bth, kernel32)
+
+
+def _is_valid_win_handle(handle: Any) -> bool:
+    if not handle:
+        return False
+    return int(handle) != _INVALID_HANDLE_VALUE
 
 
 class WindowsSystemProbe:
@@ -300,9 +332,15 @@ class WindowsSystemProbe:
         return False
 
     def is_udp_port_available(self, port: int) -> bool:
+        if isinstance(port, bool) or not (1 <= port <= 65535):
+            return False
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.bind(("127.0.0.1", port))
+                if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    sock.bind(("", port))
+                else:
+                    sock.bind(("127.0.0.1", port))
                 return True
         except OSError:
             return False
@@ -334,43 +372,41 @@ class WindowsSystemProbe:
     def has_active_bluetooth_radio(self) -> bool:
         if sys.platform != "win32":
             return False
+        find_handle: Any = None
+        radio_handle = ctypes.c_void_p()
+        bth: Any = None
+        kernel32: Any = None
         try:
-            bth = ctypes.WinDLL("BluetoothAPIs", use_last_error=True)
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            bth.BluetoothFindFirstRadio.argtypes = [
-                ctypes.POINTER(_BluetoothFindRadioParams),
-                ctypes.POINTER(ctypes.c_void_p),
-            ]
-            bth.BluetoothFindFirstRadio.restype = ctypes.c_void_p
-            bth.BluetoothFindRadioClose.argtypes = [ctypes.c_void_p]
-            bth.BluetoothFindRadioClose.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-
+            bth, kernel32 = _load_bluetooth_dlls()
             params = _BluetoothFindRadioParams(ctypes.sizeof(_BluetoothFindRadioParams))
-            radio_handle = ctypes.c_void_p()
             find_handle = bth.BluetoothFindFirstRadio(
                 ctypes.byref(params), ctypes.byref(radio_handle)
             )
-            if find_handle:
-                bth.BluetoothFindRadioClose(find_handle)
-                if radio_handle.value:
-                    kernel32.CloseHandle(radio_handle)
-                return True
-            return False
+            return _is_valid_win_handle(find_handle)
         except OSError as exc:
             logger.debug("Bluetooth radio probe failed: %s", exc)
             return False
+        finally:
+            if bth is not None and _is_valid_win_handle(find_handle):
+                with contextlib.suppress(OSError):
+                    bth.BluetoothFindRadioClose(find_handle)
+            if kernel32 is not None and _is_valid_win_handle(radio_handle.value):
+                with contextlib.suppress(OSError):
+                    kernel32.CloseHandle(radio_handle)
 
     def list_dualsense_hid(self) -> list[DeviceInfo]:
         return enumerate_dualsense_hid_devices()
 
     def list_audio_endpoints(self) -> list[AudioEndpointInfo]:
         """Prefer VID/PID-verified WASAPI render endpoints, falling back to winmm."""
-        winmm_eps = enumerate_winmm_audio_devices()
+        try:
+            winmm_eps = enumerate_winmm_audio_devices()
+        except OSError as exc:
+            logger.debug("winmm audio enumeration failed: %s", exc)
+            winmm_eps = []
         try:
             wasapi_render = enumerate_wasapi_render_endpoints()
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             logger.debug("WASAPI render enumeration failed; falling back to winmm: %s", exc)
             return winmm_eps
         if not wasapi_render:
@@ -447,7 +483,8 @@ def _check_os_loopback(build: int) -> DiagnosticItem:
 def _check_port_3240_and_rudesktop(probe: SystemProbe) -> tuple[DiagnosticItem, int]:
     port_3240_busy = probe.is_tcp_port_listening(RUDESKTOP_DEFAULT_PORT)
     usbipd_svc = probe.query_service("usbipd")
-    is_rudesktop = "rudesktop" in usbipd_svc.image_path.lower()
+    safe_image = _extract_service_executable(usbipd_svc.image_path)
+    is_rudesktop = "rudesktop" in safe_image.lower()
 
     if port_3240_busy or is_rudesktop:
         owner = "RuDesktop usbipd.exe" if is_rudesktop else "existing TCP service"
@@ -458,7 +495,7 @@ def _check_port_3240_and_rudesktop(probe: SystemProbe) -> tuple[DiagnosticItem, 
                 level="warn",
                 summary=(
                     f"TCP port 3240 is occupied by {owner} "
-                    f"({usbipd_svc.image_path or 'active listener'}). "
+                    f"({safe_image or 'active listener'}). "
                     "Do NOT kill or overwrite this service."
                 ),
                 recommendation=(
@@ -469,7 +506,7 @@ def _check_port_3240_and_rudesktop(probe: SystemProbe) -> tuple[DiagnosticItem, 
                 details={
                     "port_3240_listening": port_3240_busy,
                     "usbipd_installed": usbipd_svc.installed,
-                    "usbipd_image": usbipd_svc.image_path,
+                    "usbipd_image": safe_image,
                     "recommended_port": RECOMMENDED_USBIP_PORT,
                 },
             ),
@@ -489,14 +526,38 @@ def _check_port_3240_and_rudesktop(probe: SystemProbe) -> tuple[DiagnosticItem, 
     )
 
 
-def _is_driver_date_outdated(driver_date: str | None) -> bool:
+def _parse_driver_date(driver_date: str | None) -> datetime.date | None:
     if not driver_date:
-        return False
+        return None
     try:
-        parsed = datetime.datetime.strptime(driver_date.strip(), "%m/%d/%Y").date()
+        return datetime.datetime.strptime(driver_date.strip(), "%m/%d/%Y").date()
     except ValueError:
-        return False
-    return parsed < _LATEST_USBIP_DATE_OBJ
+        return None
+
+
+def _is_driver_date_outdated(driver_date: str | None) -> bool:
+    parsed = _parse_driver_date(driver_date)
+    return parsed is not None and parsed < _LATEST_USBIP_DATE_OBJ
+
+
+def _usbip_driver_status(
+    parsed_date: datetime.date | None,
+) -> tuple[DiagnosticLevel, str, str | None]:
+    if parsed_date is None:
+        return (
+            "info",
+            "Driver date could not be verified from INF.",
+            f"Keep current driver untouched while RuDesktop relies on it; verify version "
+            f"against upstream usbip-win2 v{LATEST_USBIP_WIN2_VERSION} ({LATEST_USBIP_WIN2_DATE}).",
+        )
+    if parsed_date < _LATEST_USBIP_DATE_OBJ:
+        return (
+            "warn",
+            f"Older than upstream v{LATEST_USBIP_WIN2_VERSION} ({LATEST_USBIP_WIN2_DATE}).",
+            "Keep current driver untouched while RuDesktop relies on it; create a restore point "
+            f"before upgrading to usbip-win2 v{LATEST_USBIP_WIN2_VERSION}.",
+        )
+    return ("ok", "Driver appears current.", None)
 
 
 def _check_usbip_driver(probe: SystemProbe) -> DiagnosticItem:
@@ -513,31 +574,20 @@ def _check_usbip_driver(probe: SystemProbe) -> DiagnosticItem:
             ),
             details={"installed": False},
         )
+    safe_image = _extract_service_executable(drv.image_path)
     ver_label = f"{drv.driver_version or 'unknown'} ({drv.driver_date or 'unknown date'})"
-    outdated = _is_driver_date_outdated(drv.driver_date)
+    level, status_note, recommendation = _usbip_driver_status(_parse_driver_date(drv.driver_date))
     return DiagnosticItem(
         code="USBIP_WIN2_DRIVER",
         title="usbip-win2 Driver Version",
-        level="warn" if outdated else "ok",
-        summary=(
-            f"Installed usbip2_ude driver: {ver_label}. "
-            + (
-                f"Older than upstream v{LATEST_USBIP_WIN2_VERSION} ({LATEST_USBIP_WIN2_DATE})."
-                if outdated
-                else "Driver appears current."
-            )
-        ),
-        recommendation=(
-            "Keep current driver untouched while RuDesktop relies on it; create a restore point "
-            f"before upgrading to usbip-win2 v{LATEST_USBIP_WIN2_VERSION}."
-            if outdated
-            else None
-        ),
+        level=level,
+        summary=f"Installed usbip2_ude driver: {ver_label}. {status_note}",
+        recommendation=recommendation,
         details={
             "installed": True,
             "driver_version": drv.driver_version,
             "driver_date": drv.driver_date,
-            "image_path": drv.image_path,
+            "image_path": safe_image,
         },
     )
 
@@ -605,10 +655,22 @@ def _device_diag_row(device: DeviceInfo) -> dict[str, object]:
 
 
 def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
-    devices = probe.list_dualsense_hid()
-    audio_eps = probe.list_audio_endpoints()
+    try:
+        devices = probe.list_dualsense_hid()
+        audio_eps = probe.list_audio_endpoints()
+    except OSError as exc:
+        err_msg = _scrub_pii_text(str(exc))
+        return DiagnosticItem(
+            code="DUALSENSE_HARDWARE",
+            title="DualSense Controller & Audio Endpoints",
+            level="warn",
+            summary=f"Hardware/audio enumeration degraded: {err_msg}",
+            recommendation="Reconnect controller or restart audio service; Mock Simulator works.",
+            details={"probe_error": err_msg},
+        )
     ds_out = [ep for ep in audio_eps if ep.is_dualsense and ep.direction == "output"]
     ds_in = [ep for ep in audio_eps if ep.is_dualsense and ep.direction == "input"]
+    audio_out_count = sum(1 for ep in audio_eps if ep.direction == "output")
     if not devices:
         return DiagnosticItem(
             code="DUALSENSE_HARDWARE",
@@ -616,7 +678,7 @@ def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
             level="info",
             summary="No DualSense detected. Workbench runs cleanly in Mock Simulator mode.",
             recommendation="Connect DualSense via USB-C (10s power-cycle if previously on BT).",
-            details={"hid_count": 0, "audio_outputs": len(audio_eps)},
+            details={"hid_count": 0, "audio_outputs": audio_out_count},
         )
     if any(d.connection_mode == "usb" for d in devices) and not ds_out:
         return DiagnosticItem(
@@ -630,14 +692,13 @@ def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
             ),
             details={"hid_count": len(devices), "ds_audio_out": 0, "ds_audio_in": len(ds_in)},
         )
-    dev_rows = [_device_diag_row(d) for d in devices]
     return DiagnosticItem(
         code="DUALSENSE_HARDWARE",
         title="DualSense Controller & Audio Endpoints",
         level="ok",
         summary=f"Found {len(devices)} DualSense HID; audio out={len(ds_out)}, in={len(ds_in)}.",
         details={
-            "devices": dev_rows,
+            "devices": [_device_diag_row(d) for d in devices],
             "ds_audio_out": [{"name": e.name, "channels": e.channels} for e in ds_out],
             "ds_audio_in": [{"name": e.name, "channels": e.channels} for e in ds_in],
         },

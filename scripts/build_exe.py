@@ -18,10 +18,12 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import aiohttp
+if TYPE_CHECKING:
+    import aiohttp
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC_FILE = REPO_ROOT / "dualsense_bridge.spec"
@@ -39,6 +41,47 @@ _ICON_SIZES: tuple[tuple[int, int], ...] = (
 )
 _URL_RE = re.compile(r"http://127\.0\.0\.1:(\d+)")
 _CSRF_HEADER = "X-CSRF-Token"
+_PYINSTALLER_TIMEOUT_S = 600
+_PATH_SCRUB_RE = re.compile(
+    r"(?:\\\\[?.]\\[^\s\"']+|\\\\[^\\\s\"']+\\[^\s\"']+"
+    r"|[A-Za-z]:[\\/][^\s\"',;:|<>?*()]+|/(?:Users|home)/[^\s\"',;:|<>?*()]+)",
+    re.IGNORECASE,
+)
+_MAC_SCRUB_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
+_SERIAL_SCRUB_RE = re.compile(r"\b(serial=)([^\s,)]+)", re.IGNORECASE)
+
+
+def _display_path(path: pathlib.Path) -> str:
+    """Format a path relative to REPO_ROOT so logs never leak local usernames/directories."""
+    try:
+        return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _scrub_excerpt(text: str, *, limit: int = 300) -> str:
+    cleaned = _MAC_SCRUB_RE.sub("<mac>", text)
+    cleaned = _SERIAL_SCRUB_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _PATH_SCRUB_RE.sub("<path>", cleaned)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
+    if len(cleaned) > limit:
+        return cleaned[:limit] + "..."
+    return cleaned
+
+
+def _validate_repo_artifact(
+    path: pathlib.Path, *, expected_suffix: str, require_repo_root: bool = True
+) -> pathlib.Path:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink artifact path: {_display_path(path)}")
+    resolved = path.resolve()
+    if resolved.suffix.lower() != expected_suffix.lower():
+        raise ValueError(
+            f"Expected {expected_suffix} artifact path, got: {_display_path(resolved)}"
+        )
+    if require_repo_root and not resolved.is_relative_to(REPO_ROOT.resolve()):
+        raise ValueError(f"Artifact path escapes repository root: {resolved.name}")
+    return resolved
 
 
 def _read_expected_version() -> str:
@@ -46,20 +89,17 @@ def _read_expected_version() -> str:
     text = init_file.read_text(encoding="utf-8")
     match = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.MULTILINE)
     if not match:
-        raise RuntimeError(f"Could not parse __version__ from {init_file}")
+        raise RuntimeError(f"Could not parse __version__ from {_display_path(init_file)}")
     return match.group(1)
 
 
 def _draw_controller_glyph(draw: Any) -> None:
     """Draw a high-contrast PlayStation-inspired DualSense silhouette on a 256x256 canvas."""
-    # Outer PlayStation blue badge + deep slate border
     draw.rounded_rectangle((8, 8, 248, 248), radius=52, fill=(0, 112, 209, 255))
     draw.rounded_rectangle(
         (16, 16, 240, 240), radius=46, outline=(56, 189, 248, 255), width=6
     )
-    # Top lightbar glow accent
     draw.rounded_rectangle((88, 56, 168, 68), radius=6, fill=(125, 211, 252, 255))
-    # DualSense white shell: center body + left/right sculpted grips
     body_fill = (241, 245, 249, 255)
     body_outline = (11, 17, 32, 255)
     draw.rounded_rectangle(
@@ -75,18 +115,14 @@ def _draw_controller_glyph(draw: Any) -> None:
         fill=body_fill,
         outline=body_outline,
     )
-    # Dark lower bridge + touchpad
     draw.rounded_rectangle((96, 84, 160, 120), radius=8, fill=(15, 23, 42, 255))
     draw.rounded_rectangle((96, 126, 160, 152), radius=10, fill=(30, 41, 59, 255))
-    # Dual analog sticks
     draw.ellipse((86, 134, 116, 164), fill=(15, 23, 42, 255), outline=(56, 189, 248, 255), width=3)
     draw.ellipse(
         (140, 134, 170, 164), fill=(15, 23, 42, 255), outline=(56, 189, 248, 255), width=3
     )
-    # Left D-pad cross
     draw.rectangle((66, 102, 76, 128), fill=(15, 23, 42, 255))
     draw.rectangle((58, 110, 84, 120), fill=(15, 23, 42, 255))
-    # Right 4-action cluster accents (Triangle/Circle/Cross/Square colors)
     draw.ellipse((178, 96, 190, 108), fill=(16, 185, 129, 255))
     draw.ellipse((190, 108, 202, 120), fill=(244, 63, 94, 255))
     draw.ellipse((178, 120, 190, 132), fill=(59, 130, 246, 255))
@@ -132,27 +168,48 @@ def _ensure_pyinstaller_available() -> str:
 
 def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathlib.Path:
     """Run PyInstaller against dualsense_bridge.spec and return built .exe path."""
+    spec_path = _validate_repo_artifact(SPEC_FILE, expected_suffix=".spec", require_repo_root=True)
+    if not spec_path.is_file():
+        raise FileNotFoundError(f"PyInstaller spec not found: {_display_path(spec_path)}")
     pyi_ver = _ensure_pyinstaller_available()
     print(f"[build] PyInstaller {pyi_ver} | mode={'onedir' if onedir else 'onefile'}", flush=True)
     if not skip_icon or not ICON_FILE.is_file():
         icon_out = generate_app_icon(ICON_FILE)
-        print(f"[build] Generated multi-resolution icon: {icon_out}", flush=True)
+        print(f"[build] Generated multi-resolution icon: {_display_path(icon_out)}", flush=True)
 
     env = dict(os.environ)
     env["DUALSENSE_BUILD_MODE"] = "onedir" if onedir else "onefile"
-    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", str(SPEC_FILE)]
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=False)  # noqa: S603
+    dist_dir = REPO_ROOT / "dist"
+    work_dir = REPO_ROOT / "build"
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--distpath",
+        str(dist_dir),
+        "--workpath",
+        str(work_dir),
+        str(spec_path),
+    ]
+    proc = subprocess.run(  # noqa: S603
+        cmd, cwd=REPO_ROOT, env=env, check=False, timeout=_PYINSTALLER_TIMEOUT_S
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"PyInstaller build failed with exit code {proc.returncode}")
 
-    exe_path = DIST_ONEDIR if onedir else DIST_ONEFILE
+    exe_path = _validate_repo_artifact(
+        DIST_ONEDIR if onedir else DIST_ONEFILE, expected_suffix=".exe", require_repo_root=True
+    )
     if not exe_path.is_file():
-        raise FileNotFoundError(f"Expected built executable not found: {exe_path}")
+        raise FileNotFoundError(f"Expected built executable not found: {_display_path(exe_path)}")
 
     size_bytes = exe_path.stat().st_size
     digest = compute_sha256(exe_path)
     print(
-        f"[build] Built {exe_path} ({size_bytes / (1024 * 1024):.2f} MiB, {size_bytes} bytes)",
+        f"[build] Built {_display_path(exe_path)} "
+        f"({size_bytes / (1024 * 1024):.2f} MiB, {size_bytes} bytes)",
         flush=True,
     )
     print(f"[build] SHA-256: {digest}", flush=True)
@@ -164,6 +221,7 @@ def _isolated_smoke_env(data_dir: pathlib.Path) -> dict[str, str]:
     env["DUALSENSE_DATA_DIR"] = str(data_dir)
     env["DUALSENSE_NO_BROWSER"] = "1"
     env["DUALSENSE_NO_PAUSE"] = "1"
+    env["DUALSENSE_MOCK"] = "1"
     return env
 
 
@@ -185,14 +243,16 @@ def _verify_doctor_json(exe_path: pathlib.Path, env: dict[str, str]) -> None:
     res_doc = _run_cli_cmd(exe_path, ("doctor", "--json"), env)
     if res_doc.returncode != 0:
         raise AssertionError(
-            f"doctor --json exited {res_doc.returncode}: err={res_doc.stderr!r}"
+            f"doctor --json exited {res_doc.returncode}: err={_scrub_excerpt(res_doc.stderr)!r}"
         )
     doc_payload = json.loads(res_doc.stdout)
-    if doc_payload.get("recommended_usbip_port") != 3241:
-        raise AssertionError(f"Unexpected doctor recommended_usbip_port: {doc_payload!r}")
+    rec_port = doc_payload.get("recommended_usbip_port")
+    if rec_port != 3241:
+        raise AssertionError(f"Unexpected doctor recommended_usbip_port: {rec_port!r}")
     items = doc_payload.get("items")
     if not isinstance(items, list) or len(items) < 6:
-        raise AssertionError(f"Unexpected doctor items payload: {items!r}")
+        item_desc = len(items) if isinstance(items, list) else type(items).__name__
+        raise AssertionError(f"Unexpected doctor items count: {item_desc}")
 
 
 def _verify_cli_subcommands(
@@ -202,15 +262,31 @@ def _verify_cli_subcommands(
     if res_ver.returncode != 0 or expected_version not in res_ver.stdout:
         raise AssertionError(
             f"--version failed (rc={res_ver.returncode}): "
-            f"out={res_ver.stdout!r}, err={res_ver.stderr!r}"
+            f"out={_scrub_excerpt(res_ver.stdout)!r}, err={_scrub_excerpt(res_ver.stderr)!r}"
         )
     _verify_doctor_json(exe_path, env)
     res_hid = _run_cli_cmd(exe_path, ("probe-hid",), env)
     if res_hid.returncode != 0 or "DualSense HID devices found:" not in res_hid.stdout:
         raise AssertionError(
             f"probe-hid failed (rc={res_hid.returncode}): "
-            f"out={res_hid.stdout!r}, err={res_hid.stderr!r}"
+            f"out={_scrub_excerpt(res_hid.stdout)!r}, err={_scrub_excerpt(res_hid.stderr)!r}"
         )
+
+
+def _start_stderr_drain(proc: subprocess.Popen[str]) -> tuple[deque[str], threading.Thread | None]:
+    err_tail: deque[str] = deque(maxlen=200)
+    stderr = proc.stderr
+    if stderr is None:
+        return err_tail, None
+
+    def _drain() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            for raw in stderr:
+                err_tail.append(raw.rstrip("\r\n"))
+
+    thread = threading.Thread(target=_drain, daemon=True)
+    thread.start()
+    return err_tail, thread
 
 
 def _wait_for_server_url(
@@ -221,14 +297,15 @@ def _wait_for_server_url(
         raise RuntimeError("Subprocess stdout pipe is not available")
     lines: list[str] = []
     out_q: queue.Queue[str | None] = queue.Queue()
+    err_tail, err_thread = _start_stderr_drain(proc)
 
     def _reader() -> None:
-        for raw in stdout:
-            out_q.put(raw.rstrip("\r\n"))
+        with contextlib.suppress(OSError, ValueError):
+            for raw in stdout:
+                out_q.put(raw.rstrip("\r\n"))
         out_q.put(None)
 
-    thread = threading.Thread(target=_reader, daemon=True)
-    thread.start()
+    threading.Thread(target=_reader, daemon=True).start()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         remaining = max(0.05, deadline - time.monotonic())
@@ -243,41 +320,52 @@ def _wait_for_server_url(
         lines.append(line)
         match = _URL_RE.search(line)
         if match:
-            port = int(match.group(1))
-            if port <= 0:
-                raise AssertionError(f"Server reported invalid port 0 in line: {line!r}")
+            if int(match.group(1)) <= 0:
+                raise AssertionError(f"Server reported invalid port 0: {_scrub_excerpt(line)!r}")
             return match.group(0), lines
-    stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+
+    if proc.poll() is not None and err_thread is not None:
+        err_thread.join(timeout=0.2)
     raise AssertionError(
-        f"Server did not report a bound URL within {timeout_s:.0f}s "
-        f"(rc={proc.poll()}). stdout={lines!r} stderr={stderr_text!r}"
+        f"Server did not report a bound URL within {timeout_s:.1f}s (rc={proc.poll()}). "
+        f"stdout={_scrub_excerpt(' | '.join(lines[-20:]))!r} "
+        f"stderr={_scrub_excerpt(' | '.join(err_tail))!r}"
     )
 
 
-async def _verify_static_and_catalog_routes(
-    session: aiohttp.ClientSession, base_url: str
-) -> str:
-    static_paths = (
+async def _verify_static_assets(session: aiohttp.ClientSession, base_url: str) -> None:
+    text_static = (
         "/",
-        "/favicon.ico",
+        "/static/favicon.svg",
         "/static/app.js",
         "/static/panels.js",
         "/static/catalog_ui.js",
         "/static/styles.css",
     )
-    for path in static_paths:
+    for path in text_static:
         async with session.get(f"{base_url}{path}") as resp:
-            body = await resp.text()
-            if resp.status != 200 or not body:
+            if resp.status != 200 or not await resp.text():
                 raise AssertionError(f"GET {path} failed: status={resp.status}")
 
+    async with session.get(f"{base_url}/favicon.ico") as fav_resp:
+        if fav_resp.status != 200 or not await fav_resp.read():
+            raise AssertionError(f"GET /favicon.ico failed: status={fav_resp.status}")
+
+
+async def _verify_static_and_catalog_routes(
+    session: aiohttp.ClientSession, base_url: str
+) -> str:
+    await _verify_static_assets(session, base_url)
     async with session.get(f"{base_url}/api/state") as resp:
-        if resp.status != 200:
-            raise AssertionError(f"GET /api/state failed: {resp.status}")
         state_json = await resp.json()
-        csrf_token = str(state_json["data"]["csrf_token"])
-        if not state_json["ok"] or not state_json["data"]["is_mock"] or len(csrf_token) < 32:
-            raise AssertionError(f"Unexpected /api/state payload: {state_json!r}")
+        csrf_token = str(state_json.get("data", {}).get("csrf_token", ""))
+        if (
+            resp.status != 200
+            or not state_json.get("ok")
+            or not state_json["data"]["is_mock"]
+            or len(csrf_token) < 32
+        ):
+            raise AssertionError(f"Unexpected /api/state response: status={resp.status}")
 
     async with session.get(f"{base_url}/api/profiles") as resp:
         prof_json = await resp.json()
@@ -286,24 +374,26 @@ async def _verify_static_and_catalog_routes(
             or not prof_json["data"]["profiles"]
             or not prof_json["data"]["games"]
         ):
-            raise AssertionError(f"GET /api/profiles failed: {resp.status} {prof_json!r}")
+            raise AssertionError(f"GET /api/profiles failed: status={resp.status}")
 
     async with session.get(f"{base_url}/api/mods/catalog") as resp:
         mods_json = await resp.json()
         if resp.status != 200 or not mods_json["data"]["mods"]:
-            raise AssertionError(f"GET /api/mods/catalog failed: {resp.status}")
+            raise AssertionError(f"GET /api/mods/catalog failed: status={resp.status}")
 
-    for extra_api in ("/api/games/scan", "/api/buyers-guide"):
+    for extra_api in ("/api/games/scan", "/api/buyers-guide", "/api/doctor"):
         async with session.get(f"{base_url}{extra_api}") as resp:
             payload = await resp.json()
             if resp.status != 200 or not payload.get("ok"):
-                raise AssertionError(f"GET {extra_api} failed: {resp.status}")
+                raise AssertionError(f"GET {extra_api} failed: status={resp.status}")
     return csrf_token
 
 
 async def _await_ws_pong(
     ws: aiohttp.ClientWebSocketResponse, timeout_s: float = 5.0
 ) -> None:
+    import aiohttp
+
     deadline = time.monotonic() + timeout_s
     drained = 0
     while True:
@@ -324,10 +414,9 @@ async def _await_ws_pong(
             aiohttp.WSMsgType.CLOSING,
             aiohttp.WSMsgType.ERROR,
         ):
-            raise AssertionError(f"WebSocket closed before 'pong': {msg!r}")
+            raise AssertionError(f"WebSocket closed before 'pong': {msg.type}")
     raise AssertionError(
-        f"Timed out waiting for WebSocket 'pong' within {timeout_s:.1f}s "
-        f"(drained {drained} frames)"
+        f"Timed out waiting for WebSocket 'pong' within {timeout_s:.1f}s (drained {drained} frames)"
     )
 
 
@@ -351,20 +440,20 @@ async def _verify_csrf_and_ws(
     ) as auth_resp:
         auth_json = await auth_resp.json()
         if auth_resp.status != 200 or not auth_json.get("ok"):
-            raise AssertionError(
-                f"Authenticated POST /api/output failed: {auth_resp.status} {auth_json!r}"
-            )
+            raise AssertionError(f"Authenticated POST /api/output failed: {auth_resp.status}")
 
     ws_url = base_url.replace("http://", "ws://", 1) + "/ws"
     async with session.ws_connect(ws_url, headers={"Origin": base_url}) as ws:
         frame = await ws.receive_json(timeout=5.0)
         if frame.get("type") != "telemetry" or not frame.get("data", {}).get("is_mock"):
-            raise AssertionError(f"Unexpected WebSocket telemetry frame: {frame!r}")
+            raise AssertionError("Unexpected WebSocket telemetry frame")
         await ws.send_str("ping")
         await _await_ws_pong(ws, timeout_s=5.0)
 
 
 async def _verify_live_http_and_ws(base_url: str) -> None:
+    import aiohttp
+
     timeout = aiohttp.ClientTimeout(total=15.0)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         csrf_token = await _verify_static_and_catalog_routes(session, base_url)
@@ -386,39 +475,57 @@ def _spawn_server_process(
     )
 
 
+def _resolve_taskkill_path() -> pathlib.Path | None:
+    sys_root_raw = os.environ.get("SYSTEMROOT", "").strip()
+    if not sys_root_raw or "\x00" in sys_root_raw:
+        return None
+    sys_root = pathlib.Path(sys_root_raw)
+    if not sys_root.is_absolute() or not sys_root.is_dir():
+        return None
+    candidate = sys_root / "System32" / "taskkill.exe"
+    return candidate if candidate.is_file() else None
+
+
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if sys.platform == "win32":
-        with contextlib.suppress(OSError):
-            proc.send_signal(signal.CTRL_BREAK_EVENT)
-        try:
-            proc.wait(timeout=6.0)
-            return
-        except subprocess.TimeoutExpired:
-            taskkill = str(
-                pathlib.Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
-                / "System32"
-                / "taskkill.exe"
-            )
-            subprocess.run(  # noqa: S603
-                [taskkill, "/PID", str(proc.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=10,
-            )
-            proc.wait(timeout=5.0)
-            return
-    proc.terminate()
     try:
-        proc.wait(timeout=8.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5.0)
+        if proc.poll() is not None:
+            return
+        if sys.platform == "win32":
+            with contextlib.suppress(OSError):
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            try:
+                proc.wait(timeout=6.0)
+                return
+            except subprocess.TimeoutExpired:
+                taskkill = _resolve_taskkill_path()
+                if taskkill is not None:
+                    subprocess.run(  # noqa: S603
+                        [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                        timeout=10,
+                    )
+                else:
+                    proc.kill()
+                proc.wait(timeout=5.0)
+                return
+        proc.terminate()
+        try:
+            proc.wait(timeout=8.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
 
 
 async def _verify_zero_arg_ready(base_url: str) -> None:
+    import aiohttp
+
     timeout = aiohttp.ClientTimeout(total=10.0)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.get(f"{base_url}/") as idx_resp:
@@ -427,9 +534,7 @@ async def _verify_zero_arg_ready(base_url: str) -> None:
         async with session.get(f"{base_url}/api/state") as state_resp:
             payload = await state_resp.json()
             if state_resp.status != 200 or not payload.get("ok"):
-                raise AssertionError(
-                    f"Zero-arg GET /api/state failed: {state_resp.status} {payload!r}"
-                )
+                raise AssertionError(f"Zero-arg GET /api/state failed: status={state_resp.status}")
 
 
 def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) -> None:
@@ -438,6 +543,8 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
     we_bound_8765 = False
     try:
         try:
+            if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             blocker.bind(("127.0.0.1", 8765))
             blocker.listen(1)
             we_bound_8765 = True
@@ -456,7 +563,7 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
         if res_busy.returncode == 0 or "Could not bind Web UI" not in res_busy.stderr:
             raise AssertionError(
                 f"Zero-arg port-busy check failed (rc={res_busy.returncode}): "
-                f"out={res_busy.stdout!r}, err={res_busy.stderr!r}"
+                f"out={_scrub_excerpt(res_busy.stdout)!r}, err={_scrub_excerpt(res_busy.stderr)!r}"
             )
     finally:
         blocker.close()
@@ -474,22 +581,36 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
         _terminate_process(proc)
 
 
-def run_smoke_tests(exe_path: pathlib.Path) -> None:
+def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -> None:
     """Execute full CLI, HTTP, CSRF, bundled-asset, and WebSocket smoke suite on built .exe."""
-    if not exe_path.is_file():
-        raise FileNotFoundError(f"Executable not found for smoke test: {exe_path}")
+    validated_exe = _validate_repo_artifact(
+        exe_path, expected_suffix=".exe", require_repo_root=require_repo_root
+    )
+    if not validated_exe.is_file():
+        raise FileNotFoundError(
+            f"Executable not found for smoke test: {_display_path(validated_exe)}"
+        )
     expected_version = _read_expected_version()
     with tempfile.TemporaryDirectory(prefix="dualsense_exe_smoke_") as tmp_dir:
         env = _isolated_smoke_env(pathlib.Path(tmp_dir))
-        print(f"[smoke] Testing CLI subcommands on {exe_path}...", flush=True)
-        _verify_cli_subcommands(exe_path, env, expected_version)
+        print(f"[smoke] Testing CLI subcommands on {_display_path(validated_exe)}...", flush=True)
+        _verify_cli_subcommands(validated_exe, env, expected_version)
 
         print(
             "[smoke] Starting live serve --mock --port 0 --udp-port 0 --no-browser...",
             flush=True,
         )
         proc = _spawn_server_process(
-            [str(exe_path), "serve", "--mock", "--port", "0", "--udp-port", "0", "--no-browser"],
+            [
+                str(validated_exe),
+                "serve",
+                "--mock",
+                "--port",
+                "0",
+                "--udp-port",
+                "0",
+                "--no-browser",
+            ],
             env,
         )
         try:
@@ -498,7 +619,7 @@ def run_smoke_tests(exe_path: pathlib.Path) -> None:
             asyncio.run(_verify_live_http_and_ws(base_url))
         finally:
             _terminate_process(proc)
-        _verify_zero_arg_frozen_launch(exe_path, env)
+        _verify_zero_arg_frozen_launch(validated_exe, env)
         print("[smoke] All standalone .exe smoke checks PASSED!", flush=True)
 
 
@@ -511,12 +632,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Build onedir bundle (dist/DualSenseBridge/DualSenseBridge.exe) instead of onefile",
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--skip-smoke",
         action="store_true",
         help="Skip live executable smoke tests after building",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--smoke-only",
         action="store_true",
         help="Skip building and run live smoke tests against existing dist binary",
@@ -527,11 +649,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     exe_path = DIST_ONEDIR if args.onedir else DIST_ONEFILE
-    if not args.smoke_only:
-        exe_path = build_executable(onedir=bool(args.onedir))
-    if not args.skip_smoke:
-        run_smoke_tests(exe_path)
-    return 0
+    try:
+        if not args.smoke_only:
+            exe_path = build_executable(onedir=bool(args.onedir))
+        if not args.skip_smoke:
+            run_smoke_tests(exe_path)
+        return 0
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr, flush=True)
+        return 130
+    except (RuntimeError, ValueError, OSError, AssertionError, subprocess.TimeoutExpired) as exc:
+        print(f"ERROR: {_scrub_excerpt(str(exc))}", file=sys.stderr, flush=True)
+        return 1
 
 
 if __name__ == "__main__":
