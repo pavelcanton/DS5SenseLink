@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import pathlib
 import zipfile
+import zlib
 from typing import Any, cast
 
 import aiohttp
-from aiohttp import http_exceptions, web
+from aiohttp import http_exceptions, web, web_protocol
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from dualsense_bridge.core.catalog_sync import CatalogManager
@@ -242,6 +243,8 @@ async def _handle_mods_download(request: web.Request) -> web.Response:
         result = await downloader.download_batch(req.mod_ids, nexus_api_key=api_key)
     except (ValidationError, ValueError, OSError, aiohttp.ClientError) as exc:
         return error_response_for(exc, status=400)
+    except RuntimeError as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": result})
 
 
@@ -307,19 +310,31 @@ async def _consume_multipart_part(
             bounded.in_part_body = False
 
 
+def _extract_multipart_boundary(raw_content_type: str) -> str:
+    boundaries: list[str] = []
+    for param in raw_content_type.split(";")[1:]:
+        key, sep, val = param.partition("=")
+        if sep and key.strip().lower() == "boundary":
+            raw_val = val.strip()
+            if len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"':
+                raw_val = raw_val[1:-1]
+            boundaries.append(raw_val)
+    if len(boundaries) != 1:
+        raise ValueError("Invalid multipart upload")
+    return boundaries[0]
+
+
 def _validate_multipart_headers(request: web.Request) -> None:
     ct_values = request.headers.getall("Content-Type", [])
     if len(ct_values) != 1 or (request.content_type or "").lower() != "multipart/form-data":
         raise ValueError("Expected multipart/form-data Content-Type for ZIP upload")
-    boundaries: list[str] = []
-    for param in ct_values[0].split(";")[1:]:
-        key, sep, val = param.partition("=")
-        if sep and key.strip().lower() == "boundary":
-            boundaries.append(val.strip().strip('"'))
+    bnd = _extract_multipart_boundary(ct_values[0])
     if (
-        len(boundaries) != 1
-        or not boundaries[0]
-        or any(is_disallowed_text_char(ch) for ch in boundaries[0])
+        not bnd
+        or not bnd.strip()
+        or bnd != bnd.strip()
+        or len(bnd) > 70
+        or any(ch.isspace() or is_disallowed_text_char(ch) for ch in bnd)
     ):
         raise ValueError("Invalid multipart upload")
 
@@ -359,7 +374,13 @@ async def _read_multipart_zip(request: web.Request) -> tuple[str, str, bytes]:
                 mod_id = text_val
             else:
                 filename, payload = text_val, raw_val
-    except (http_exceptions.HttpProcessingError, RuntimeError, LookupError) as exc:
+    except (
+        http_exceptions.HttpProcessingError,
+        web_protocol.RequestPayloadError,
+        aiohttp.ClientPayloadError,
+        RuntimeError,
+        LookupError,
+    ) as exc:
         raise ValueError("Invalid multipart upload") from exc
     if "mod_id" not in seen_parts or not mod_id:
         raise ValueError("Missing mod_id field in ZIP upload")
@@ -377,6 +398,8 @@ async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
         return error_json(sanitize_error_message(exc), status=413)
     except AssertionError:
         return error_json("Invalid multipart upload", status=400)
+    except (zlib.error, NotImplementedError):
+        return error_json("Invalid or corrupted ZIP archive", status=400)
     except (
         ValueError,
         UnicodeDecodeError,
@@ -385,6 +408,8 @@ async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
         aiohttp.ClientError,
     ) as exc:
         return error_json(sanitize_error_message(exc), status=400)
+    except RuntimeError as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": rec.to_dict()})
 
 
@@ -397,8 +422,12 @@ async def _handle_mods_install(request: web.Request) -> web.Response:
         )
     except FileNotFoundError as exc:
         return error_json(sanitize_error_message(exc), status=404)
+    except (zlib.error, NotImplementedError):
+        return error_json("Invalid or corrupted ZIP archive", status=400)
     except (ValidationError, ValueError, OSError, zipfile.BadZipFile) as exc:
         return error_response_for(exc, status=400)
+    except RuntimeError as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": rec.to_dict()})
 
 
@@ -411,6 +440,8 @@ async def _handle_mods_uninstall(request: web.Request) -> web.Response:
         return error_json(sanitize_error_message(exc), status=404)
     except (ValidationError, ValueError, OSError) as exc:
         return error_response_for(exc, status=400)
+    except RuntimeError as exc:
+        return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": res})
 
 

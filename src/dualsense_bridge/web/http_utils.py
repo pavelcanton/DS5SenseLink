@@ -9,11 +9,12 @@ import pathlib
 import re
 import secrets
 import zipfile
+import zlib
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import aiohttp
-from aiohttp import web
+from aiohttp import http_exceptions, web, web_protocol
 from pydantic import BeforeValidator, ValidationError
 
 from dualsense_bridge.core.profiles import TriggerConfigModel
@@ -44,17 +45,20 @@ _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb
 
 _BEARER_RE = re.compile(r"(?i)\bBearer[ \t]++[^\s'\",;)]++")
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(csrf_token|api_key|apikey|nexus_api_key)[ \t]*+=[ \t]*+['\"]?+[^\s'\",;&})>]++"
+    r"(?i)(['\"]?+\b(?:csrf_token|api_key|apikey|nexus_api_key)\b['\"]?+"
+    r"[ \t]*+[:=][ \t]*+)(?:['\"][^'\"\r\n]*+['\"]|['\"]?+[^\s'\",;&})>]++)"
 )
 _WIN_TAIL = r"[^\r\n'\",;:|<>?*\s]*+(?:[ ]++(?![A-Za-z]:)[^\r\n'\",;:|<>?*\s]++)*+"
 _PATH_SCRUB_RE = re.compile(
-    r"(https?://[^\s'\"<>]++)"
-    r"|file://[^\s'\"<>|;,?*]++"
-    r"|\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]++\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]++)"
+    r"((?i:https?://)[^\s'\"<>]++)"
+    r"|(?i:file://)[^\s'\"<>|;,?*]++"
+    + _WIN_TAIL
+    + r"|\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]++\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]++)"
     + _WIN_TAIL
     + r"|\\\\[^\\\r\n'\",;:|<>?*\s]++\\"
     + _WIN_TAIL
     + r"|(?<![A-Za-z0-9_:])//[^/\s'\"<>|;,?*]++/[^\s'\"<>|;,?*]*+"
+    + _WIN_TAIL
     + r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/)|(?=[A-Za-z0-9_.-]))"
     + _WIN_TAIL
     + r"|(?<![A-Za-z0-9_./:-])/(?:[A-Za-z0-9._-]++/)++[A-Za-z0-9._-]*+"
@@ -68,8 +72,14 @@ _EXCEPTION_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
     (UnicodeDecodeError, "Request body must be valid UTF-8"),
     (UnicodeEncodeError, "Request contains unsupported characters"),
     (zipfile.BadZipFile, "Invalid or corrupted ZIP archive"),
+    (zlib.error, "Invalid or corrupted ZIP archive"),
     (aiohttp.ClientError, "Upstream download request failed"),
     (KeyError, "Requested item not found"),
+)
+_PAYLOAD_READ_ERRORS: tuple[type[BaseException], ...] = (
+    web_protocol.RequestPayloadError,
+    http_exceptions.HttpProcessingError,
+    aiohttp.ClientPayloadError,
 )
 
 _TRIGGER_ALLOWED_KEYS: frozenset[str] = frozenset(TriggerConfigModel.model_fields.keys())
@@ -89,27 +99,6 @@ _RECORDING_FRAME_KEYS: frozenset[str] = frozenset(
     {
         "offset_ms", "left_trigger", "right_trigger",
         "motor_left", "motor_right", "lightbar_rgb", "note",
-    }
-)
-_CATALOG_GAME_OPT_TEXT: tuple[tuple[str, int], ...] = (
-    ("profile_id", 48), ("category", 64), ("passthrough_mode", 32),
-)
-_CATALOG_GAME_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "id", "title", "exe_names", "profile_id", "category", "native_dualsense_usb",
-        "native_dualsense_bt", "passthrough_mode", "telemetry_source",
-        "recommended_mods", "steam_app_id", "notes",
-    }
-)
-_CATALOG_MOD_REQ_TEXT: tuple[tuple[str, int], ...] = (
-    ("name", 160), ("tier", 32), ("category", 64), ("repo", 160), ("version", 64),
-    ("license", 64), ("trust", 32), ("bridge_mode", 32), ("asset_type", 16),
-    ("release_api_url", 2048), ("page_url", 2048),
-)
-_CATALOG_MOD_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "id", "games", "stars", "sha256_asset_pattern", "pinned_sha256",
-        "requires_manual_exec", "notes", *(name for name, _limit in _CATALOG_MOD_REQ_TEXT),
     }
 )
 
@@ -141,10 +130,15 @@ def _replace_path_match(match: re.Match[str]) -> str:
 
 def _scrub_paths(text: str) -> str:
     redacted = _BEARER_RE.sub("Bearer <redacted>", text)
-    redacted = _SECRET_KV_RE.sub(r"\1=<redacted>", redacted)
+    redacted = _SECRET_KV_RE.sub(r"\1<redacted>", redacted)
     cleaned = _PATH_SCRUB_RE.sub(_replace_path_match, redacted)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
     return (cleaned[:277] + "...") if len(cleaned) > 280 else cleaned
+
+
+def _sanitize_log_route(path: str) -> str:
+    cleaned = "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in path)
+    return cleaned[:120]
 
 
 def _format_validation_error(exc: ValidationError) -> str:
@@ -306,6 +300,16 @@ def _check_request_security(request: web.Request) -> web.Response | None:
     return _check_csrf_token(request, enforce=is_state_changing)
 
 
+def _finalize_error_connection(request: web.Request, response: web.StreamResponse) -> None:
+    if response.prepared:
+        return
+    has_payload_err = request.content.exception() is not None
+    if has_payload_err or response.status == 413:
+        response.force_close()
+    if has_payload_err:
+        request.content.feed_eof()
+
+
 @web.middleware
 async def _security_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
     is_api = request.path == "/api" or request.path.startswith("/api/")
@@ -319,6 +323,8 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
         response = error_json(str(exc), status=415)
     except web.HTTPRequestEntityTooLarge:
         response = error_json("Request body exceeds safety limit", status=413)
+    except (web_protocol.RequestPayloadError, aiohttp.ClientPayloadError):
+        response = error_json("Invalid request body encoding", status=400)
     except web.HTTPException as exc:
         _apply_security_headers(exc, is_api=is_api)
         raise
@@ -326,10 +332,11 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
         _LOGGER.warning(
             "Unhandled request error on %s %s: %s",
             request.method.upper(),
-            _scrub_paths(request.path),
+            _sanitize_log_route(request.path),
             sanitize_error_message(exc),
         )
         response = error_json("Internal server error", status=500)
+    _finalize_error_connection(request, response)
     _apply_security_headers(response, is_api=is_api)
     return response
 
@@ -368,22 +375,30 @@ def require_json_content_type(request: web.Request) -> None:
     _validate_json_charset(ct_values[0])
 
 
-async def read_json_text(request: web.Request) -> str:
-    """Validate JSON Content-Type, stream-enforce 512 KiB cap, and decode UTF-8 text."""
-    require_json_content_type(request)
-    if request.content_length is not None and request.content_length > MAX_JSON_BODY_BYTES:
-        raise PayloadTooLargeError("Request body exceeds 512 KiB limit")
+async def _stream_bounded_body(request: web.Request) -> bytes:
     if "read" in vars(request):
         raw = await request.read()
         if len(raw) > MAX_JSON_BODY_BYTES:
             raise PayloadTooLargeError("Request body exceeds 512 KiB limit")
-        return raw.decode("utf-8")
+        return raw
     buf = bytearray()
     async for chunk in request.content.iter_chunked(65_536):
         if len(buf) + len(chunk) > MAX_JSON_BODY_BYTES:
             raise PayloadTooLargeError("Request body exceeds 512 KiB limit")
         buf.extend(chunk)
-    return bytes(buf).decode("utf-8")
+    return bytes(buf)
+
+
+async def read_json_text(request: web.Request) -> str:
+    """Validate JSON Content-Type, stream-enforce 512 KiB cap, and decode UTF-8 text."""
+    require_json_content_type(request)
+    if request.content_length is not None and request.content_length > MAX_JSON_BODY_BYTES:
+        raise PayloadTooLargeError("Request body exceeds 512 KiB limit")
+    try:
+        raw = await _stream_bounded_body(request)
+    except _PAYLOAD_READ_ERRORS as exc:
+        raise ValueError("Invalid request body encoding") from exc
+    return raw.decode("utf-8")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -618,15 +633,17 @@ def validate_catalog_id(raw_id: str, *, field_name: str = "id") -> str:
     return cleaned
 
 
-def _reject_unknown_keys(data: dict[str, Any], allowed: frozenset[str], label: str) -> None:
+def reject_unknown_keys(data: dict[str, Any], allowed: frozenset[str], label: str) -> None:
+    """Raise ValueError if any unexpected keys appear in data."""
     unknown = sorted(set(data.keys()) - allowed)
     if unknown:
         raise ValueError(f"Unexpected {label} field(s): {', '.join(unknown[:5])}")
 
 
-def _validate_str_list(
+def validate_str_list(
     value: Any, *, field_name: str, min_items: int, max_items: int, max_item_len: int
 ) -> list[str]:
+    """Validate a bounded list of non-blank safe strings."""
     if not isinstance(value, list) or not min_items <= len(value) <= max_items:
         raise ValueError(f"{field_name} must be a list of {min_items} to {max_items} strings")
     return [
@@ -641,29 +658,24 @@ def _validate_str_list(
     ]
 
 
-def _check_present_ints(data: dict[str, Any], keys: tuple[str, ...], *, optional: bool) -> None:
+def check_present_ints(data: dict[str, Any], keys: tuple[str, ...], *, optional: bool) -> None:
+    """Validate all present integer fields in data against strict int or optional int."""
     fn = strict_optional_int if optional else strict_int
     for key in keys:
         if key in data:
             fn(data[key], field_name=key)
 
 
-def _check_present_bools(data: dict[str, Any], keys: tuple[str, ...]) -> None:
+def check_present_bools(data: dict[str, Any], keys: tuple[str, ...]) -> None:
+    """Validate all present boolean fields in data against exact bool."""
     for key in keys:
         if key in data:
             strict_bool(data[key], field_name=key)
 
 
-def _check_optional_catalog_id(data: dict[str, Any]) -> None:
-    if "id" in data:
-        raw_id = strict_str(data["id"], field_name="id")
-        if raw_id.strip():
-            validate_catalog_id(raw_id, field_name="id")
-
-
 def validate_profile_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
     """Strictly pre-validate POST /api/profiles/save payloads before ProfileConfigModel."""
-    _reject_unknown_keys(data, _PROFILE_ALLOWED_KEYS, "profile")
+    reject_unknown_keys(data, _PROFILE_ALLOWED_KEYS, "profile")
     validate_safe_text(
         data.get("id"), field_name="id", min_len=1, max_len=48, require_non_blank=True
     )
@@ -681,18 +693,18 @@ def validate_profile_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
         if data["lightbar_rgb"] is None:
             raise ValueError("lightbar_rgb must not be null")
         validate_rgb_strict(data["lightbar_rgb"])
-    _check_present_bools(data, ("preserve_audio_haptics",))
-    _check_present_ints(data, _PROFILE_REQ_INTS, optional=False)
-    _check_present_ints(data, _PROFILE_OPT_INTS, optional=True)
+    check_present_bools(data, ("preserve_audio_haptics",))
+    check_present_ints(data, _PROFILE_REQ_INTS, optional=False)
+    check_present_ints(data, _PROFILE_OPT_INTS, optional=True)
     return data
 
 
 def _validate_recording_frame_dict(frame: Any, idx: int) -> None:
     if not isinstance(frame, dict):
         raise ValueError(f"frames[{idx}] must be a JSON object")
-    _reject_unknown_keys(frame, _RECORDING_FRAME_KEYS, f"frames[{idx}]")
+    reject_unknown_keys(frame, _RECORDING_FRAME_KEYS, f"frames[{idx}]")
     strict_int(frame.get("offset_ms"), field_name=f"frames[{idx}].offset_ms")
-    _check_present_ints(frame, ("motor_left", "motor_right"), optional=False)
+    check_present_ints(frame, ("motor_left", "motor_right"), optional=False)
     for key in ("left_trigger", "right_trigger"):
         if key in frame:
             if frame[key] is None:
@@ -706,7 +718,7 @@ def _validate_recording_frame_dict(frame: Any, idx: int) -> None:
 
 def validate_recording_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
     """Strictly pre-validate POST /api/recorder/import payloads before TriggerRecording."""
-    _reject_unknown_keys(data, _RECORDING_ALLOWED_KEYS, "recording")
+    reject_unknown_keys(data, _RECORDING_ALLOWED_KEYS, "recording")
     validate_safe_text(
         data.get("name"), field_name="name", min_len=1, max_len=64, require_non_blank=True
     )
@@ -716,66 +728,4 @@ def validate_recording_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("frames must be a list of at most 5000 recording frames")
         for idx, frame in enumerate(frames):
             _validate_recording_frame_dict(frame, idx)
-    return data
-
-
-def _check_game_optional_fields(data: dict[str, Any]) -> None:
-    for key, limit in _CATALOG_GAME_OPT_TEXT:
-        if key in data:
-            validate_safe_text(
-                data[key], field_name=key, min_len=1, max_len=limit, require_non_blank=True
-            )
-    _check_present_bools(data, ("native_dualsense_usb", "native_dualsense_bt"))
-    if "telemetry_source" in data:
-        validate_safe_optional_text(
-            data["telemetry_source"], field_name="telemetry_source", max_len=32
-        )
-    if "recommended_mods" in data:
-        _validate_str_list(
-            data["recommended_mods"],
-            field_name="recommended_mods",
-            min_items=0,
-            max_items=16,
-            max_item_len=64,
-        )
-    _check_present_ints(data, ("steam_app_id",), optional=True)
-    if "notes" in data:
-        validate_safe_text(data["notes"], field_name="notes", max_len=500)
-
-
-def validate_catalog_game_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
-    """Strictly pre-validate POST /api/catalog/games payloads before GameCatalogEntry."""
-    _reject_unknown_keys(data, _CATALOG_GAME_ALLOWED_KEYS, "game")
-    _check_optional_catalog_id(data)
-    validate_safe_text(
-        data.get("title"), field_name="title", min_len=1, max_len=120, require_non_blank=True
-    )
-    _validate_str_list(
-        data.get("exe_names"), field_name="exe_names", min_items=1, max_items=16, max_item_len=132
-    )
-    _check_game_optional_fields(data)
-    return data
-
-
-def validate_catalog_mod_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
-    """Strictly pre-validate POST /api/catalog/mods payloads before ModCatalogEntry."""
-    _reject_unknown_keys(data, _CATALOG_MOD_ALLOWED_KEYS, "mod")
-    _check_optional_catalog_id(data)
-    for key, limit in _CATALOG_MOD_REQ_TEXT:
-        validate_safe_text(
-            data.get(key), field_name=key, min_len=1, max_len=limit, require_non_blank=True
-        )
-    strict_int(data.get("stars"), field_name="stars")
-    if "games" in data:
-        _validate_str_list(
-            data["games"], field_name="games", min_items=0, max_items=128, max_item_len=64
-        )
-    for key, limit in (("sha256_asset_pattern", 128), ("pinned_sha256", 64)):
-        if key in data:
-            validate_safe_optional_text(
-                data[key], field_name=key, require_non_blank=True, max_len=limit
-            )
-    _check_present_bools(data, ("requires_manual_exec",))
-    if "notes" in data:
-        validate_safe_text(data["notes"], field_name="notes", max_len=1000)
     return data

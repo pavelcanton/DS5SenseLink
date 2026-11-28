@@ -521,10 +521,13 @@ async def _handle_dsx_test(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     try:
         reply = await asyncio.to_thread(dsx.handle_datagram, raw, ("127.0.0.1", 0))
-        decoded_reply = json.loads(reply.decode("utf-8")) if reply else None
         stats = dsx.get_stats()
-    except (OSError, RuntimeError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+    except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
+    try:
+        decoded_reply = json.loads(reply.decode("utf-8")) if reply else None
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return error_json("Malformed DSX UDP response", status=503)
     return web.json_response({"ok": True, "data": {"stats": stats, "reply": decoded_reply}})
 
 
@@ -548,7 +551,17 @@ async def _send_ws_text(ws: web.WebSocketResponse, payload: str) -> bool:
     return True
 
 
-async def _run_ws_session(
+async def _close_ws_internal_error(ws: web.WebSocketResponse) -> None:
+    if ws.closed or not ws.prepared:
+        return
+    with contextlib.suppress(ConnectionResetError, RuntimeError, OSError, TimeoutError):
+        await asyncio.wait_for(
+            ws.close(code=WSCloseCode.INTERNAL_ERROR, message=b"Internal error"),
+            timeout=_WS_SEND_TIMEOUT_S,
+        )
+
+
+async def _ws_session_body(
     ws: web.WebSocketResponse,
     engine: DualSenseWorkbenchEngine,
     dsx: DsxUdpServer | None,
@@ -571,6 +584,19 @@ async def _run_ws_session(
         last_pong_ts = now
         if not await _send_ws_text(ws, "pong"):
             break
+
+
+async def _run_ws_session(
+    ws: web.WebSocketResponse,
+    engine: DualSenseWorkbenchEngine,
+    dsx: DsxUdpServer | None,
+    broadcaster: _WsBroadcaster,
+) -> None:
+    try:
+        await _ws_session_body(ws, engine, dsx, broadcaster)
+    except Exception as exc:
+        _LOGGER.warning("WebSocket session fault: %s", sanitize_error_message(exc))
+        await _close_ws_internal_error(ws)
 
 
 async def _handle_ws(request: web.Request) -> web.StreamResponse:

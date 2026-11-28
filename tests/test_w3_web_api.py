@@ -1146,6 +1146,254 @@ def test_w17_w18_symlink_confinement_method_norm_catalog_wiring_and_hygiene(
         assert len(lines) < 800, f"{py_file.name} exceeded 800L ({len(lines)}L)"
         if py_file.name == "server.py":
             assert len(lines) < 720, f"server.py exceeded 720L target ({len(lines)}L)"
+        if py_file.name == "http_utils.py":
+            assert len(lines) < 750, f"http_utils.py exceeded 750L headroom ({len(lines)}L)"
         assert "type: ignore" not in src, f"Forbidden type: ignore in {py_file.name}"
         tree = ast.parse(src)
         assert not any(isinstance(n, ast.Assert) for n in ast.walk(tree))
+
+
+# ---------------------------------------------------------------------------
+# Round 2 Hard-Oracle Regressions (R2-1 .. R2-8)
+# ---------------------------------------------------------------------------
+
+
+def _make_corrupt_deflate_zip() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mod.txt", b"DualSense Bridge mod content " * 40)
+    raw = bytearray(buf.getvalue())
+    # Corrupt DEFLATE stream bytes right after local header + filename ("mod.txt")
+    raw[37] ^= 0xFF
+    raw[38] ^= 0xAA
+    return bytes(raw)
+
+
+def _make_unsupported_method_zip() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("mod.txt", b"safe-content")
+    raw = bytearray(buf.getvalue())
+    # Patch compression method = 99 in both local file header (offset 8..10) and central dir
+    raw[8] = 99
+    raw[9] = 0
+    cd_idx = raw.find(b"PK\x01\x02")
+    assert cd_idx > 0
+    raw[cd_idx + 10] = 99
+    raw[cd_idx + 11] = 0
+    return bytes(raw)
+
+
+@pytest.mark.e2e
+def test_r2_1_to_r2_8_regressions(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def _run() -> None:
+        async with _open_app(tmp_path) as (client, app, engine, dsx):
+            hdrs = await _auth_headers(client)
+            csrf = hdrs[CSRF_TOKEN_HEADER]
+            assert dsx is not None
+
+            # R2-1: Corrupt Content-Encoding: gzip/deflate -> 400 (NEVER 500!) on JSON & multipart
+            for enc in ("gzip", "deflate"):
+                for route in ("/api/output", "/api/recorder/stop"):
+                    r_bad_enc = await client.post(
+                        route,
+                        data=b"not-valid-compressed-bytes!",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Content-Encoding": enc,
+                            CSRF_TOKEN_HEADER: csrf,
+                        },
+                    )
+                    assert r_bad_enc.status == 400, f"{route} ({enc}) returned {r_bad_enc.status}"
+                    _assert_full_security_headers(r_bad_enc.headers, expect_no_store=True)
+
+                r_mp_enc = await client.post(
+                    "/api/mods/upload-zip",
+                    data=b"not-valid-gzip-multipart",
+                    headers={
+                        "Content-Type": "multipart/form-data; boundary=testbnd",
+                        "Content-Encoding": enc,
+                        CSRF_TOKEN_HEADER: csrf,
+                    },
+                )
+                assert r_mp_enc.status == 400
+                _assert_full_security_headers(r_mp_enc.headers, expect_no_store=True)
+
+            # R2-1 defense-in-depth: RequestPayloadError raised directly in handler -> 400
+            with patch.object(
+                engine,
+                "get_snapshot",
+                side_effect=aiohttp.web_protocol.RequestPayloadError("bad encoding"),
+            ):
+                r_rpe = await client.get("/api/state")
+                assert r_rpe.status == 400
+                _assert_full_security_headers(r_rpe.headers, expect_no_store=True)
+
+            # R2-2: Corrupt DEFLATE (zlib.error) & unsupported compression (NotImplementedError)
+            game_dir = tmp_path / "GameInstallDir"
+            game_dir.mkdir()
+            for mod_id, zip_blob in (
+                ("corrupt_deflate_mod", _make_corrupt_deflate_zip()),
+                ("unsup_method_mod", _make_unsupported_method_zip()),
+            ):
+                form = aiohttp.FormData()
+                form.add_field("mod_id", mod_id, content_type="text/plain")
+                form.add_field("file", zip_blob, filename="bad.zip")
+                r_up = await client.post(
+                    "/api/mods/upload-zip",
+                    data=form,
+                    headers={CSRF_TOKEN_HEADER: csrf},
+                )
+                assert r_up.status in (200, 400)
+                if r_up.status == 200:
+                    r_in = await client.post(
+                        "/api/mods/install",
+                        json={"mod_id": mod_id, "target_dir": str(game_dir)},
+                        headers=hdrs,
+                    )
+                    assert r_in.status == 400
+                    assert "ZIP" in (await r_in.json())["error"]
+
+            # R2-2: RuntimeError -> 503 on all 4 mod mutation endpoints (preserving OSError 400)
+            installer = app[APP_MOD_INSTALLER_KEY]
+            with patch.object(installer, "stage_local_zip", side_effect=RuntimeError("rt")):
+                form_ok = aiohttp.FormData()
+                form_ok.add_field("mod_id", "rt_mod", content_type="text/plain")
+                form_ok.add_field("file", _make_clean_zip(), filename="ok.zip")
+                r_u503 = await client.post(
+                    "/api/mods/upload-zip", data=form_ok, headers={CSRF_TOKEN_HEADER: csrf}
+                )
+                assert r_u503.status == 503
+            with patch.object(installer, "install_staged_zip", side_effect=RuntimeError("rt")):
+                r_i503 = await client.post(
+                    "/api/mods/install",
+                    json={"mod_id": "rt_mod", "target_dir": str(game_dir)},
+                    headers=hdrs,
+                )
+                assert r_i503.status == 503
+            with patch.object(installer, "uninstall_mod", side_effect=RuntimeError("rt")):
+                r_x503 = await client.post(
+                    "/api/mods/uninstall", json={"mod_id": "rt_mod"}, headers=hdrs
+                )
+                assert r_x503.status == 503
+            from dualsense_bridge.web.routes_mods import APP_MOD_DOWNLOADER_KEY
+
+            dl = app[APP_MOD_DOWNLOADER_KEY]
+            with patch.object(
+                dl, "download_batch", new=AsyncMock(side_effect=RuntimeError("rt"))
+            ):
+                r_d503 = await client.post(
+                    "/api/mods/download", json={"mod_ids": ["awalol_ds5dongle"]}, headers=hdrs
+                )
+                assert r_d503.status == 503
+
+            # R2-3: Post-upgrade exception in _run_ws_session closes cleanly with INTERNAL_ERROR
+            with patch.object(engine, "get_snapshot", side_effect=RuntimeError("snap_boom")):
+                async with client.ws_connect("/ws") as ws_err:
+                    msg = await ws_err.receive(timeout=2.0)
+                    assert msg.type == WSMsgType.CLOSE
+                    assert msg.data == WSCloseCode.INTERNAL_ERROR
+            await asyncio.sleep(0.05)
+            assert len(app[APP_WS_CLIENTS_KEY]) == 0
+
+            # R2-5: Control chars in whitespace-only catalog id -> 400 (games & mods)
+            r_tab_g = await client.post(
+                "/api/catalog/games",
+                json={"id": "\t\n", "title": "TabId", "exe_names": ["tabid.exe"]},
+                headers=hdrs,
+            )
+            assert r_tab_g.status == 400
+            r_tab_m = await client.post(
+                "/api/catalog/mods",
+                json={
+                    "id": "\r\n",
+                    "name": "TabMod",
+                    "tier": "github_release",
+                    "category": "C",
+                    "repo": "a/b",
+                    "version": "v1",
+                    "license": "MIT",
+                    "stars": 0,
+                    "trust": "community",
+                    "bridge_mode": "dsx_udp",
+                    "asset_type": "zip",
+                    "release_api_url": "https://api.github.com/repos/a/b/releases/latest",
+                    "page_url": "https://github.com/a/b",
+                },
+                headers=hdrs,
+            )
+            assert r_tab_m.status == 400
+
+            # R2-6: Whitespace-only, spaced, or >70-char multipart boundary -> 400 clean message
+            for bad_bnd in ('"   "', '" bad "', '"a b"', "x" * 71):
+                r_bnd = await client.post(
+                    "/api/mods/upload-zip",
+                    data=b"--x--\r\n",
+                    headers={
+                        CSRF_TOKEN_HEADER: csrf,
+                        "Content-Type": f"multipart/form-data; boundary={bad_bnd}",
+                    },
+                )
+                assert r_bnd.status == 400
+                assert (await r_bnd.json())["error"] == "Invalid multipart upload"
+
+            # R2-7: Malformed DSX UDP reply returns explicit "Malformed DSX UDP response" (503)
+            with patch.object(dsx, "handle_datagram", return_value=b"{corrupt-dsx-reply"):
+                r_dsx = await client.post("/api/dsx/test", json={"instructions": []}, headers=hdrs)
+                assert r_dsx.status == 503
+                assert (await r_dsx.json())["error"] == "Malformed DSX UDP response"
+
+            # R2-8: Middleware warning log preserves route path (/api/state) rather than <path>
+            caplog.clear()
+            with (
+                caplog.at_level("WARNING", logger="dualsense_bridge.web.http_utils"),
+                patch.object(engine, "get_snapshot", side_effect=ZeroDivisionError("boom")),
+            ):
+                r_log = await client.get("/api/state")
+                assert r_log.status == 500
+            assert any("/api/state" in rec.getMessage() for rec in caplog.records)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.unit
+def test_r2_4_sanitizer_case_insensitive_file_spaced_unc_and_colon_secrets() -> None:
+    cases: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "URI file:///C:/Users/Alice/My Documents/secret.txt failed",
+            ("Alice", "Documents", "secret.txt"),
+        ),
+        (
+            "Error at //corp/share/my folder/secret.txt",
+            ("corp", "share", "folder", "secret.txt"),
+        ),
+        ("URI FILE:///etc/passwd failed", ("FILE://", "etc", "passwd")),
+        ("Auth failed apikey: NXS_SECRET_99999", ("NXS_SECRET_99999",)),
+        ('{"nexus_api_key": "NXS_SECRET_99999"}', ("NXS_SECRET_99999",)),
+        ("Header 'csrf_token': 'TOK_SECRET_777'", ("TOK_SECRET_777",)),
+    )
+    for raw, forbidden in cases:
+        cleaned = sanitize_error_message(ValueError(raw))
+        for tok in forbidden:
+            assert tok not in cleaned, f"{tok!r} leaked in {cleaned!r}"
+
+    # Verify HTTP/HTTPS URLs still preserved verbatim
+    for url in (
+        "Blocked URL https://github.com/example/repo",
+        "Blocked URL http://127.0.0.1:8765/api/state",
+    ):
+        assert sanitize_error_message(ValueError(url)) == url
+
+    # Linear O(N) budget on new patterns (50k adversarial inputs)
+    for payload in (
+        "file://" + " " * 50_000,
+        "FILE:///a " * 10_000,
+        "//corp/share " * 10_000,
+        'api_key: "' + "A" * 50_000,
+        "apikey: " + " " * 50_000,
+    ):
+        t0 = time.perf_counter()
+        _ = sanitize_error_message(ValueError(payload))
+        assert (time.perf_counter() - t0) < 0.05
