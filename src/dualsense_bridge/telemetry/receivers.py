@@ -294,6 +294,8 @@ class TelemetryManager:
         self._bound_ports.clear()
         for view in self._shm_views.values():
             view.close()
+        self._scs_active = False
+        self._last_scs_time = -1
 
     def _open_udp_sockets(self) -> None:
         for name, port in self._ports.items():

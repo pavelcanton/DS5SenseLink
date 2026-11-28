@@ -1095,9 +1095,11 @@ class TestReceiverIntegrationF8:
             shm_reader=lambda _n, _s: None,
         )
 
-        async def _run() -> None:
+        async def _run() -> TelemetryFrame | None:
             status = await mgr.start(poll_hz=60.0)
             try:
+                assert mgr._task is not None
+                mgr._task.cancel()
                 port = mgr.bound_ports["codemasters"]
                 assert port > 0
                 assert status["ports"]["codemasters"] == port
@@ -1107,19 +1109,19 @@ class TestReceiverIntegrationF8:
                     sender.sendto(valid_pkt, ("127.0.0.1", port))
                     # Trailing malformed datagram MUST NOT drop the preceding valid packet!
                     sender.sendto(b"malformed_short", ("127.0.0.1", port))
-                    await asyncio.sleep(0.06)
-                    # Also test direct poll_once with burst
-                    mgr.poll_once()
+                    await asyncio.sleep(0.02)
+                    return mgr.poll_once()
                 finally:
                     sender.close()
             finally:
                 await mgr.stop()
 
-        asyncio.run(_run())
-        assert len(received) >= 1
-        assert received[-1].source == "codemasters"
-        assert received[-1].speed_kmh == 120.0
-        assert mgr.get_status()["packets_by_source"]["codemasters"] >= 1
+        polled = asyncio.run(_run())
+        assert polled is not None
+        assert polled.source == "codemasters"
+        assert polled.speed_kmh == 120.0
+        assert len(received) == 1
+        assert mgr.get_status()["packets_by_source"]["codemasters"] == 1
 
         # Direct ingest_raw_udp check (valid + invalid) and all-malformed batch
         assert mgr.ingest_raw_udp("codemasters", b"too_short") is None
@@ -1292,3 +1294,234 @@ class TestReceiverIntegrationF8:
         assert counts["codemasters"] == 5
         assert counts["scs"] == 5
         assert set(counts.keys()) == set(all_sources)
+
+
+class TestDualReviewHardeningRegressions:
+    """Regression oracles for dual-review findings (A1-A6 / B1-B6)."""
+
+    @pytest.mark.parametrize(
+        "bad_escape",
+        [
+            r"\ud800",  # Unpaired high surrogate
+            r"\udfff",  # Unpaired low surrogate
+            r"\ud83d",  # Truncated emoji surrogate
+            r"\u0080",  # C1 control start
+            r"\u0085",  # C1 NEL
+            r"\u009f",  # C1 control end
+            r"\u2028",  # Unicode line separator
+            r"\u2029",  # Unicode paragraph separator
+            r"\u202a",  # Bidi LRE
+            r"\u202e",  # Bidi RLO
+            r"\u2066",  # Bidi LRI
+            r"\u2069",  # Bidi PDI
+        ],
+    )
+    def test_unpaired_surrogates_c1_bidi_and_separators_rejected(self, bad_escape: str) -> None:
+        raw_name = ('{"v":1,"n":"Bad' + bad_escape + 'Name","l":{},"r":{}}').encode("utf-8")
+        with pytest.raises(RecipeValidationError):
+            decode_recipe(_frame_raw_recipe(raw_name))
+
+        raw_desc = ('{"v":1,"n":"OK","d":"Bad' + bad_escape + 'Desc","l":{},"r":{}}').encode(
+            "utf-8"
+        )
+        with pytest.raises(RecipeValidationError):
+            decode_recipe(_frame_raw_recipe(raw_desc))
+
+        bad_char = json.loads(f'"{bad_escape}"')
+        with pytest.raises(RecipeValidationError):
+            encode_triggers_recipe(TriggerConfigModel(), TriggerConfigModel(), name=f"X{bad_char}Y")
+        dec = decode_recipe(encode_profile_recipe(BUILTIN_PROFILES["default"]))
+        with pytest.raises(RecipeValidationError):
+            dec.to_profile("valid_id", name=f"X{bad_char}Y")
+        with pytest.raises(RecipeValidationError):
+            dec.to_profile("valid_id", description=f"X{bad_char}Y")
+
+    def test_valid_emoji_surrogate_pair_allowed_and_roundtrips(self) -> None:
+        raw_emoji = b'{"v":1,"n":"Rocket \\ud83d\\ude80","d":"Fast \\ud83c\\udfce","l":{},"r":{}}'
+        dec = decode_recipe(_frame_raw_recipe(raw_emoji))
+        assert dec.name == "Rocket \U0001f680"
+        assert dec.description == "Fast \U0001f3ce"
+        prof = dec.to_profile("rocket_emoji")
+        assert prof.name == "Rocket \U0001f680"
+        assert decode_recipe(encode_profile_recipe(prof)).name == "Rocket \U0001f680"
+
+    @pytest.mark.parametrize("bad_id", [None, 123, ["id"], {"id": "x"}])
+    def test_to_profile_non_string_profile_id_raises_recipe_validation_error(
+        self, bad_id: Any
+    ) -> None:
+        dec = decode_recipe(encode_profile_recipe(BUILTIN_PROFILES["default"]))
+        with pytest.raises(RecipeValidationError):
+            dec.to_profile(bad_id)
+
+    def test_exact_decompressed_boundary_and_zlib_framing_attacks(self) -> None:
+        # Exact 8192B valid JSON accepted; 8193B valid JSON rejected
+        prefix = b'{"v":1,"n":"Exact","l":{"mode":"off","zones":null},"r":{'
+        suffix = b"}}"
+        exact_json = prefix + b" " * (MAX_DECOMPRESSED_BYTES - len(prefix) - len(suffix)) + suffix
+        assert len(exact_json) == MAX_DECOMPRESSED_BYTES
+        dec_exact = decode_recipe(_frame_raw_recipe(exact_json))
+        assert dec_exact.name == "Exact"
+        assert dec_exact.left_trigger.zones is None
+
+        over_pad = b" " * (MAX_DECOMPRESSED_BYTES + 1 - len(prefix) - len(suffix))
+        over_json = prefix + over_pad + suffix
+        assert len(over_json) == MAX_DECOMPRESSED_BYTES + 1
+        with pytest.raises(RecipeValidationError):
+            decode_recipe(_frame_raw_recipe(over_json))
+
+        valid_json = b'{"v":1,"n":"OK","l":{},"r":{}}'
+        crc = zlib.crc32(valid_json) & 0xFFFFFFFF
+
+        def _wrap(stream: bytes, hdr_crc: int = crc) -> str:
+            framed = struct.pack(">I", hdr_crc) + stream
+            return RECIPE_PREFIX + base64.urlsafe_b64encode(framed).rstrip(b"=").decode("ascii")
+
+        # Raw deflate (wbits=-15)
+        raw_comp = zlib.compressobj(level=9, wbits=-15)
+        raw_deflate = raw_comp.compress(valid_json) + raw_comp.flush()
+        with pytest.raises(RecipeValidationError):
+            decode_recipe(_wrap(raw_deflate))
+
+        # Gzip (wbits=31)
+        gz_comp = zlib.compressobj(level=9, wbits=31)
+        gz_stream = gz_comp.compress(valid_json) + gz_comp.flush()
+        with pytest.raises(RecipeValidationError):
+            decode_recipe(_wrap(gz_stream))
+
+        # Zlib with preset dictionary (FDICT)
+        dict_comp = zlib.compressobj(level=9, zdict=b"preset_dict_bytes")
+        fdict_stream = dict_comp.compress(valid_json) + dict_comp.flush()
+        with pytest.raises(RecipeValidationError):
+            decode_recipe(_wrap(fdict_stream))
+
+        # Concatenated valid zlib streams (second stream left in unused_data)
+        z1 = zlib.compress(valid_json, level=9)
+        with pytest.raises(RecipeValidationError):
+            decode_recipe(_wrap(z1 + z1))
+
+        # CRC32 computed over compressed bytes instead of raw JSON bytes
+        comp_crc = zlib.crc32(z1) & 0xFFFFFFFF
+        assert comp_crc != crc
+        with pytest.raises(RecipeValidationError):
+            decode_recipe(_wrap(z1, hdr_crc=comp_crc))
+
+        # Additional mode-bound rejections: bow end_position=9, machine end_position <= position
+        for bad_trig in (
+            {"mode": "bow", "position": 2, "end_position": 9, "strength": 5, "snap_force": 5},
+            {
+                "mode": "machine",
+                "position": 5,
+                "end_position": 5,
+                "amplitude_a": 3,
+                "amplitude_b": 5,
+                "frequency": 20,
+            },
+        ):
+            payload = {"v": 1, "n": "BadBounds", "l": bad_trig, "r": {}}
+            with pytest.raises(RecipeValidationError):
+                decode_recipe(_frame_raw_recipe(json.dumps(payload).encode("utf-8")))
+
+    def test_codemasters_negative_wheels_fractional_gears_and_extreme_float32(self) -> None:
+        # Negative wheel speeds take abs() -> match speed_ms with 0 slip
+        f_neg = parse_codemasters_udp(
+            _encode_codemasters_raw(speed_ms=30.0, wheel_speed=(-30.0, -30.0, -30.0, -30.0))
+        )
+        assert f_neg is not None
+        assert f_neg.wheel_slip_front == 0.0
+        assert f_neg.wheel_slip_rear == 0.0
+
+        # Fractional gears: -0.0 -> 0, -0.1 -> -1, 9.6 -> -1 (rounds to 10), 10.4 -> -1
+        for raw_g, expected in ((-0.0, 0), (-0.1, -1), (9.6, -1), (10.4, -1)):
+            fg = parse_codemasters_udp(_encode_codemasters_raw(gear=raw_g))
+            assert fg is not None and fg.gear == expected
+
+        # Extreme finite float32 values (+/-3.4e38) remain finite and never overflow
+        for val in (3.4e38, -3.4e38):
+            fe = parse_codemasters_udp(
+                _encode_codemasters_raw(
+                    speed_ms=val,
+                    susp_vel=(val, -val, val, -val),
+                    wheel_speed=(val, val, -val, -val),
+                    throttle=val,
+                    brake=val,
+                    gear=val,
+                    g_lat=val,
+                    g_lon=-val,
+                    rpm_div10=val,
+                    max_rpm_div10=val,
+                )
+            )
+            assert fe is not None
+            assert math.isfinite(fe.speed_kmh)
+            assert math.isfinite(fe.rpm)
+            assert math.isfinite(fe.max_rpm)
+            assert math.isfinite(fe.impact_g)
+            assert -1 <= fe.gear <= 12
+
+    def test_scs_edge_cases_stop_reset_and_ac_paused_coexistence(self) -> None:
+        # retarder_brake > retarder_steps clamps ratio to 1.0
+        f_clamped = parse_scs_telemetry(
+            _encode_scs_raw(retarder_steps=3, retarder_brake=9, user_brake=0.0)
+        )
+        assert f_clamped is not None
+        assert f_clamped.brake_pressure == pytest.approx(0.75)
+        assert f_clamped.kerb_vibration == pytest.approx(0.35)
+
+        # 1903B (<1904) safely skips Zone 6 acceleration
+        f_1903 = parse_scs_telemetry(_encode_scs_raw(size=1903, accel_xyz=(9.81, 0.0, 0.0)))
+        assert f_1903 is not None and f_1903.impact_g == 0.0
+
+        # engineRpmMax == 100.0 falls back to 2500.0
+        f_rpm_fb = parse_scs_telemetry(_encode_scs_raw(engine_rpm_max=100.0))
+        assert f_rpm_fb is not None and f_rpm_fb.max_rpm == 2500.0
+
+        # AC paused (pkt_id=0) + SCS live coexistence returns live SCS frame
+        ac_paused = bytearray(800)  # pkt_id == 0
+        shm_both: dict[str, bytes | None] = {
+            r"Local\acpmf_physics": bytes(ac_paused),
+            r"Local\acevo_pmf_physics": None,
+            SCS_SHM_NAME: _encode_scs_raw(timestamp=777, game=2, speed_ms=20.0),
+        }
+        mgr_coex = TelemetryManager(
+            forza_port=-1,
+            f1_port=-1,
+            beamng_port=-1,
+            codemasters_port=-1,
+            shm_reader=lambda n, _s: shm_both.get(n),
+        )
+        f_live = mgr_coex.poll_once()
+        assert f_live is not None and f_live.source == "scs" and f_live.format_tag == "scs_ats_shm"
+
+        # stop() resets _scs_active & _last_scs_time so restart avoids stale pause/dedup
+        async def _check_stop_reset() -> None:
+            shm_restart: dict[str, bytes | None] = {
+                SCS_SHM_NAME: _encode_scs_raw(timestamp=500, game=1, speed_ms=15.0)
+            }
+            mgr = TelemetryManager(
+                forza_port=-1,
+                f1_port=-1,
+                beamng_port=-1,
+                codemasters_port=-1,
+                shm_reader=lambda n, _s: shm_restart.get(n),
+            )
+            await mgr.start(poll_hz=60.0)
+            assert mgr._task is not None
+            mgr._task.cancel()
+            f_before = mgr.poll_once()
+            assert f_before is not None and f_before.is_race_on is True
+            await mgr.stop()
+
+            # After stop(), absent SHM must NOT emit a spurious pause frame
+            shm_restart[SCS_SHM_NAME] = None
+            assert mgr.poll_once() is None
+
+            # And restarting with the SAME timestamp=500 MUST dispatch cleanly (not deduplicated!)
+            shm_restart[SCS_SHM_NAME] = _encode_scs_raw(timestamp=500, game=1, speed_ms=18.0)
+            await mgr.start(poll_hz=60.0)
+            assert mgr._task is not None
+            mgr._task.cancel()
+            f_after = mgr.poll_once()
+            assert f_after is not None and f_after.is_race_on is True and f_after.speed_kmh == 64.8
+            await mgr.stop()
+
+        asyncio.run(_check_stop_reset())

@@ -1346,7 +1346,11 @@ class TestTelemetryReceiverConcurrencyOracle:
 
         async def _run() -> int:
             mgr = TelemetryManager(
-                forza_port=-1, f1_port=-1, beamng_port=-1, shm_reader=lambda _n, _s: None
+                forza_port=-1,
+                f1_port=-1,
+                beamng_port=-1,
+                codemasters_port=-1,
+                shm_reader=lambda _n, _s: None,
             )
             fake_clock = [100.0]
             ticks = 0
@@ -1392,6 +1396,7 @@ class TestTelemetryReceiverConcurrencyOracle:
                     forza_port=busy_port,
                     f1_port=0,
                     beamng_port=-1,
+                    codemasters_port=-1,
                     shm_reader=lambda _n, _s: None,
                 )
                 await mgr_bind.stop()  # Stop before start is idempotent
@@ -1442,6 +1447,7 @@ class TestTelemetryReceiverConcurrencyOracle:
                 forza_port=0,
                 f1_port=0,
                 beamng_port=0,
+                codemasters_port=-1,
                 shm_reader=lambda n, _s: shm_data.get(n),
             )
             await mgr.start(poll_hz=60.0)
@@ -1556,7 +1562,11 @@ class TestTelemetryReceiverConcurrencyOracle:
         """
         async def _run() -> TelemetryFrame | None:
             mgr = TelemetryManager(
-                forza_port=0, f1_port=-1, beamng_port=-1, shm_reader=lambda _n, _s: None
+                forza_port=0,
+                f1_port=-1,
+                beamng_port=-1,
+                codemasters_port=-1,
+                shm_reader=lambda _n, _s: None,
             )
             await mgr.start(poll_hz=60.0)
             try:

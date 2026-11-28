@@ -83,6 +83,10 @@ class DecodedRecipe:
         description: str | None = None,
     ) -> ProfileConfigModel:
         """Materialize a validated ProfileConfigModel with forward-compatible mixer extras."""
+        if not isinstance(profile_id, str):
+            raise RecipeValidationError(
+                f"profile_id must be a string, got {type(profile_id).__name__}"
+            )
         safe_id = sanitize_profile_id(profile_id)
         resolved_name = self.name if name is None else _validate_text("name", name, 1, 80)
         resolved_desc = (
@@ -144,11 +148,25 @@ def _require_encode_int(label: str, value: Any, low: int, high: int) -> int:
     return int_val
 
 
+def _is_disallowed_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        cp < 0x20
+        or cp == 0x7F
+        or 0x80 <= cp <= 0x9F
+        or 0xD800 <= cp <= 0xDFFF
+        or 0x2028 <= cp <= 0x202E
+        or 0x2066 <= cp <= 0x2069
+    )
+
+
 def _validate_text(label: str, value: Any, min_stripped_len: int, max_len: int) -> str:
     if not isinstance(value, str):
         raise RecipeValidationError(f"{label} must be a string, got {type(value).__name__}")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise RecipeValidationError(f"{label} contains disallowed ASCII control characters")
+    if any(_is_disallowed_char(ch) for ch in value):
+        raise RecipeValidationError(
+            f"{label} contains disallowed control, bidi, separator, or surrogate characters"
+        )
     if len(value) > max_len or len(value.strip()) < min_stripped_len:
         raise RecipeValidationError(
             f"{label} length must be in [{min_stripped_len}, {max_len}]"
