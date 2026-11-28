@@ -938,7 +938,7 @@ class TestAssettoCorsaShmOracle:
         closes the SHM view on every poll without advancing _next_probe_at, causing a 60 Hz
         OpenFileMappingW/MapViewOfFile/UnmapViewOfFile/CloseHandle storm!
         """
-        backing = ctypes.create_string_buffer(encode_ac_physics(packet_id=0), 800)
+        backing = ctypes.create_string_buffer(encode_ac_physics(packet_id=0), 2000)
         open_calls = 0
 
         class _CountingK32:
@@ -967,8 +967,8 @@ class TestAssettoCorsaShmOracle:
             # Simulate 20 rapid 60 Hz ticks (all within ~0.3s while AC sits in menu with pkt_id=0)
             for _ in range(20):
                 mgr.poll_once()
-            # Must throttle probes (at most 1 per SHM target = 2), NOT 40 open/map/close cycles!
-            assert open_calls <= 2
+            # Must throttle probes (at most 1 per SHM target = 3), NOT 60 open/map/close cycles!
+            assert open_calls <= 3
         finally:
             asyncio.run(mgr.stop())
 

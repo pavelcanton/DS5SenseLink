@@ -9,7 +9,7 @@ from typing import Literal
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
 
-TelemetrySource = Literal["forza", "f1", "ac_acc", "ac_evo", "beamng"]
+TelemetrySource = Literal["forza", "f1", "ac_acc", "ac_evo", "beamng", "codemasters", "scs"]
 
 
 def finite_float(value: float, default: float = 0.0) -> float:

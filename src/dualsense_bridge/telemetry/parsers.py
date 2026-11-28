@@ -1,4 +1,4 @@
-"""Verified binary racing telemetry parsers: Forza, F1 24/25/26, AC/ACC/EVO, BeamNG (Layer 2c)."""
+"""Verified binary telemetry parsers: Forza, F1, AC/ACC/EVO, BeamNG, Codemasters, SCS (Layer 2c)."""
 
 from __future__ import annotations
 
@@ -38,6 +38,13 @@ BEAMNG_LIGHT_SHIFT = 0x0001
 BEAMNG_LIGHT_HANDBRAKE = 0x0004
 BEAMNG_LIGHT_TC = 0x0010
 BEAMNG_LIGHT_ABS = 0x0400
+
+CODEMASTERS_UDP_MIN_LEN = 264
+
+SCS_SHM_MIN_LEN = 1640
+SCS_SHM_READ_LEN = 2000
+SCS_GAME_ETS2 = 1
+SCS_GAME_ATS = 2
 
 
 def _avg_abs_pair(a: float, b: float) -> float:
@@ -323,4 +330,130 @@ def parse_beamng_outgauge(data: bytes) -> TelemetryFrame | None:
         wheel_slip_front=0.8 if (show_lights & BEAMNG_LIGHT_ABS) else 0.0,
         wheel_slip_rear=0.8 if (show_lights & BEAMNG_LIGHT_TC) else 0.0,
         format_tag=f"beamng_outgauge_{len(data)}b",
+    )
+
+
+def _decode_codemasters_gear(raw_gear: float) -> int:
+    gear_f = finite_float(raw_gear)
+    if gear_f < 0.0 or round(gear_f) == 10:
+        return -1
+    rounded = int(round(gear_f))
+    if rounded == 0:
+        return 0
+    return max(1, min(12, rounded))
+
+
+def _compute_wheel_slip(wheel_speed: float, car_speed: float) -> float:
+    peak = max(car_speed, wheel_speed)
+    if peak <= 0.5:
+        return 0.0
+    return clamp_unit(abs(wheel_speed - car_speed) / max(peak, 1.0))
+
+
+def parse_codemasters_udp(data: bytes) -> TelemetryFrame | None:
+    """Parse Codemasters UDP packet (DiRT Rally 2.0 / EA WRC / DiRT 4, >=264B <66f)."""
+    if len(data) < CODEMASTERS_UDP_MIN_LEN:
+        return None
+    f = struct.unpack_from("<66f", data, 0)
+    speed_ms = max(0.0, finite_float(f[7]))
+    svs = tuple(abs(finite_float(f[idx])) for idx in (21, 22, 23, 24))
+    avg_sv = sum(svs) * 0.25
+    kerb_vib = clamp_unit(max(avg_sv, max(svs) * 0.6) / 2.0)
+
+    ws_r = _avg_abs_pair(f[25], f[26])
+    ws_f = _avg_abs_pair(f[27], f[28])
+    slip_f = _compute_wheel_slip(ws_f, speed_ms)
+    slip_r = _compute_wheel_slip(ws_r, speed_ms)
+
+    throttle = clamp_unit(f[29])
+    brake = clamp_unit(f[31])
+    gear = _decode_codemasters_gear(f[33])
+    impact_g = round(finite_float(math.hypot(finite_float(f[34]), finite_float(f[35]))), 2)
+    rpm = max(0.0, finite_float(finite_float(f[37]) * 10.0))
+    raw_max_rpm = finite_float(finite_float(f[63]) * 10.0)
+    max_rpm = raw_max_rpm if raw_max_rpm > 100.0 else 8000.0
+    return TelemetryFrame(
+        source="codemasters",
+        is_race_on=speed_ms > 0.05 or rpm > 100.0 or throttle > 0.01 or brake > 0.01,
+        speed_kmh=round(finite_float(speed_ms * 3.6), 1),
+        rpm=rpm,
+        max_rpm=max_rpm,
+        gear=gear,
+        throttle=throttle,
+        brake=brake,
+        abs_active=brake > 0.30 and slip_f > 0.40,
+        tc_active=throttle > 0.30 and slip_r > 0.40,
+        shift_light=(rpm / max_rpm) >= 0.88,
+        wheel_slip_front=slip_f,
+        wheel_slip_rear=slip_r,
+        kerb_vibration=kerb_vib,
+        impact_g=impact_g,
+        format_tag=f"codemasters_udp_{len(data)}b",
+    )
+
+
+def _scs_format_tag(game_id: int) -> str:
+    if game_id == SCS_GAME_ETS2:
+        return "scs_ets2_shm"
+    if game_id == SCS_GAME_ATS:
+        return "scs_ats_shm"
+    return "scs_shm"
+
+
+def _compute_scs_retarder_ratio(retarder_brake: int, retarder_steps: int) -> float:
+    if retarder_steps > 0:
+        return clamp_unit(retarder_brake / retarder_steps)
+    if retarder_brake > 0:
+        return clamp_unit(retarder_brake / 5.0)
+    return 0.0
+
+
+def _parse_scs_impact_g(data: bytes) -> float:
+    if len(data) < 1904:
+        return 0.0
+    ax, ay, az = (finite_float(v) for v in struct.unpack_from("<3f", data, 1892))
+    return round(finite_float(math.hypot(ax, ay, az) / 9.81), 2)
+
+
+def parse_scs_telemetry(data: bytes) -> TelemetryFrame | None:
+    """Parse RenCloud scs-sdk-plugin (rev 12) Local\\SCSTelemetry SHM for ETS2 / ATS."""
+    if len(data) < SCS_SHM_MIN_LEN:
+        return None
+    fmt_tag = _scs_format_tag(int(struct.unpack_from("<I", data, 52)[0]))
+    if data[0] == 0 or data[4] != 0:
+        return TelemetryFrame(source="scs", is_race_on=False, format_tag=fmt_tag)
+
+    retarder_steps = int(struct.unpack_from("<I", data, 76)[0])
+    retarder_brake = int(struct.unpack_from("<I", data, 108)[0])
+    gear = int(struct.unpack_from("<i", data, 504)[0])
+    raw_max_rpm = finite_float(struct.unpack_from("<f", data, 740)[0])
+    speed_ms, raw_rpm = struct.unpack_from("<2f", data, 948)
+    user_throttle, user_brake = struct.unpack_from("<2f", data, 960)
+    game_throttle, game_brake = struct.unpack_from("<2f", data, 976)
+    park_brake, motor_brake, air_warn, air_emerg = (data[idx] != 0 for idx in range(1566, 1570))
+
+    brake = max(clamp_unit(user_brake), clamp_unit(game_brake))
+    retarder_ratio = _compute_scs_retarder_ratio(retarder_brake, retarder_steps)
+    air_load = 0.90 if air_emerg else (0.45 if air_warn else 0.0)
+    max_rpm = raw_max_rpm if raw_max_rpm > 100.0 else 2500.0
+    rpm = max(0.0, finite_float(raw_rpm))
+    return TelemetryFrame(
+        source="scs",
+        is_race_on=True,
+        speed_kmh=round(finite_float(abs(finite_float(speed_ms)) * 3.6), 1),
+        rpm=rpm,
+        max_rpm=max_rpm,
+        gear=gear,
+        throttle=max(clamp_unit(user_throttle), clamp_unit(game_throttle)),
+        brake=brake,
+        brake_pressure=clamp_unit(
+            max(brake, retarder_ratio * 0.75, 0.55 if motor_brake else 0.0, air_load)
+        ),
+        abs_active=air_emerg,
+        handbrake=park_brake,
+        shift_light=(rpm / max_rpm) >= 0.88,
+        kerb_vibration=clamp_unit(max(retarder_ratio * 0.35, 0.25 if motor_brake else 0.0)),
+        abs_vibration=0.85 if air_emerg else (0.40 if air_warn else 0.0),
+        impact_g=_parse_scs_impact_g(data),
+        format_tag=fmt_tag,
     )

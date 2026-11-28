@@ -1,4 +1,4 @@
-"""Loopback UDP (Forza/F1/BeamNG) & Win32 Shared Memory (AC/ACC/AC EVO) receivers (Layer 2c)."""
+"""Loopback UDP (Forza/F1/BeamNG/Codemasters) & Win32 SHM (AC/EVO/SCS) receivers (Layer 2c)."""
 
 from __future__ import annotations
 
@@ -22,21 +22,27 @@ from dualsense_bridge.telemetry.models import (
 )
 from dualsense_bridge.telemetry.parsers import (
     AC_PHYSICS_FULL_LEN,
+    SCS_SHM_MIN_LEN,
+    SCS_SHM_READ_LEN,
     F1TelemetryAssembler,
     parse_ac_evo_physics,
     parse_ac_physics,
     parse_beamng_outgauge,
+    parse_codemasters_udp,
     parse_forza_packet,
+    parse_scs_telemetry,
 )
 
 DEFAULT_FORZA_PORT = 5300
 DEFAULT_F1_PORT = 20777
 DEFAULT_BEAMNG_PORT = 4444
+DEFAULT_CODEMASTERS_PORT = 20778
 MAX_UDP_DRAIN_PER_TICK = 64
 
 AC_SHM_NAME = r"Local\acpmf_physics"
 AC_GRAPHICS_SHM_NAME = r"Local\acpmf_graphics"
 AC_EVO_SHM_NAME = r"Local\acevo_pmf_physics"
+SCS_SHM_NAME = r"Local\SCSTelemetry"
 AC_GRAPHICS_MIN_LEN = 8
 AC_STATUS_LIVE = 2
 _FILE_MAP_READ = 0x0004
@@ -207,7 +213,7 @@ def drain_udp_socket(sock: socket.socket, max_packets: int = MAX_UDP_DRAIN_PER_T
 
 
 class TelemetryManager:
-    """Manages live Forza/F1/BeamNG UDP + AC/ACC/EVO SHM racing telemetry feeds."""
+    """Manages live Forza/F1/BeamNG/Codemasters UDP + AC/ACC/EVO/SCS SHM telemetry feeds."""
 
     def __init__(
         self,
@@ -216,6 +222,7 @@ class TelemetryManager:
         forza_port: int = DEFAULT_FORZA_PORT,
         f1_port: int = DEFAULT_F1_PORT,
         beamng_port: int = DEFAULT_BEAMNG_PORT,
+        codemasters_port: int = DEFAULT_CODEMASTERS_PORT,
         shm_reader: Callable[[str, int], bytes | None] = read_win32_shared_memory,
     ) -> None:
         self._on_frame = on_frame
@@ -223,6 +230,7 @@ class TelemetryManager:
             "forza": forza_port,
             "f1": f1_port,
             "beamng": beamng_port,
+            "codemasters": codemasters_port,
         }
         self._bound_ports: dict[str, int] = {}
         self._sockets: dict[str, socket.socket] = {}
@@ -232,6 +240,7 @@ class TelemetryManager:
             "ac_acc": _PersistentWin32ShmView(AC_SHM_NAME, AC_PHYSICS_FULL_LEN),
             "ac_acc_graphics": _PersistentWin32ShmView(AC_GRAPHICS_SHM_NAME, AC_GRAPHICS_MIN_LEN),
             "ac_evo": _PersistentWin32ShmView(AC_EVO_SHM_NAME, AC_PHYSICS_FULL_LEN),
+            "scs": _PersistentWin32ShmView(SCS_SHM_NAME, SCS_SHM_READ_LEN),
         }
         self._f1_assembler = F1TelemetryAssembler()
         self._running = False
@@ -244,8 +253,12 @@ class TelemetryManager:
             "ac_acc": 0,
             "ac_evo": 0,
             "beamng": 0,
+            "codemasters": 0,
+            "scs": 0,
         }
         self._last_ac_pkt_id: dict[str, int] = {"ac_acc": -1, "ac_evo": -1}
+        self._scs_active: bool = False
+        self._last_scs_time: int = -1
         self._bind_warnings: list[str] = []
 
     @property
@@ -322,7 +335,7 @@ class TelemetryManager:
         return cmd
 
     def ingest_raw_udp(
-        self, source: Literal["forza", "f1", "beamng"], data: bytes
+        self, source: Literal["forza", "f1", "beamng", "codemasters"], data: bytes
     ) -> TelemetryFrame | None:
         """Parse and dispatch a single raw UDP telemetry payload."""
         frame: TelemetryFrame | None
@@ -330,6 +343,8 @@ class TelemetryManager:
             frame = parse_forza_packet(data)
         elif source == "f1":
             frame = self._f1_assembler.ingest(data)
+        elif source == "codemasters":
+            frame = parse_codemasters_udp(data)
         else:
             frame = parse_beamng_outgauge(data)
         if frame is not None:
@@ -338,7 +353,7 @@ class TelemetryManager:
 
     def _ingest_udp_batch(self, name: str, packets: list[bytes]) -> TelemetryFrame | None:
         if name == "f1":
-            # Track F1 frame locally so ignored F1 packets never re-dispatch Forza/BeamNG
+            # Track F1 frame locally so ignored F1 packets never re-dispatch other sources
             f1_latest: TelemetryFrame | None = None
             for pkt in packets:
                 f = self._f1_assembler.ingest(pkt)
@@ -348,7 +363,13 @@ class TelemetryManager:
                 self._dispatch_frame(f1_latest)
             return f1_latest
         # Scan newest to oldest so a trailing malformed datagram cannot drop a valid frame
-        src: Literal["forza", "beamng"] = "forza" if name == "forza" else "beamng"
+        src: Literal["forza", "beamng", "codemasters"]
+        if name == "forza":
+            src = "forza"
+        elif name == "codemasters":
+            src = "codemasters"
+        else:
+            src = "beamng"
         for pkt in reversed(packets):
             f = self.ingest_raw_udp(src, pkt)
             if f is not None:
@@ -356,7 +377,7 @@ class TelemetryManager:
         return None
 
     def poll_once(self) -> TelemetryFrame | None:
-        """Drain UDP queues (up to 64 packets each) and poll AC/ACC/AC EVO shared memory."""
+        """Drain UDP queues (up to 64 packets each) and poll AC/ACC/AC EVO/SCS shared memory."""
         latest: TelemetryFrame | None = None
         for name, sock in list(self._sockets.items()):
             packets = drain_udp_socket(sock, MAX_UDP_DRAIN_PER_TICK)
@@ -401,6 +422,40 @@ class TelemetryManager:
         status = int.from_bytes(raw[4:8], "little", signed=True)
         return status != AC_STATUS_LIVE
 
+    def _poll_scs_shm(self) -> TelemetryFrame | None:
+        raw = self._read_sim_shm("scs", SCS_SHM_NAME, SCS_SHM_READ_LEN)
+        if raw is None or len(raw) < SCS_SHM_MIN_LEN:
+            if self._scs_active:
+                self._scs_active = False
+                self._last_scs_time = -1
+                self._close_persistent_shm("scs")
+                pause_frame = TelemetryFrame(source="scs", is_race_on=False, format_tag="scs_shm")
+                self._dispatch_frame(pause_frame)
+                return pause_frame
+            return None
+        sdk_active = raw[0] != 0
+        paused = raw[4] != 0
+        scs_time = int.from_bytes(raw[8:16], "little", signed=False)
+        if not sdk_active or paused:
+            self._close_persistent_shm("scs")
+            if self._scs_active:
+                self._scs_active = False
+                self._last_scs_time = -1
+                pause_frame = parse_scs_telemetry(raw) or TelemetryFrame(
+                    source="scs", is_race_on=False, format_tag="scs_shm"
+                )
+                self._dispatch_frame(pause_frame)
+                return pause_frame
+            return None
+        if self._scs_active and scs_time == self._last_scs_time:
+            return None
+        frame = parse_scs_telemetry(raw)
+        if frame is not None:
+            self._scs_active = True
+            self._last_scs_time = scs_time
+            self._dispatch_frame(frame)
+        return frame
+
     def _poll_shared_memory(self) -> TelemetryFrame | None:
         for src, shm_name, parser in (
             ("ac_acc", AC_SHM_NAME, parse_ac_physics),
@@ -426,7 +481,7 @@ class TelemetryManager:
                 self._last_ac_pkt_id[src] = pkt_id
                 self._dispatch_frame(frame)
                 return frame
-        return None
+        return self._poll_scs_shm()
 
     def simulate_frame(
         self,

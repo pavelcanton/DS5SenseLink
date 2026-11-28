@@ -1,0 +1,468 @@
+"""Shareable compact, deterministic, security-hardened DSB1: trigger & profile recipes (Layer 3)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import struct
+import zlib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import IntEnum
+from types import MappingProxyType
+from typing import Any
+
+from pydantic import ValidationError
+
+from dualsense_bridge.core.profiles import (
+    ProfileConfigModel,
+    TriggerConfigModel,
+    sanitize_profile_id,
+)
+
+RECIPE_PREFIX: str = "DSB1:"
+RECIPE_SCHEMA_VERSION: int = 1
+MAX_RECIPE_CHARS: int = 2048
+MAX_DECOMPRESSED_BYTES: int = 8192
+MAX_JSON_DEPTH: int = 6
+
+_DEFAULT_RGB: tuple[int, int, int] = (0, 112, 243)
+_DEFAULT_PLAYER_LEDS: int = 0x04
+_DEFAULT_MUTE_LED: int = 0
+_DEFAULT_AUDIO_HAPTICS: bool = True
+
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
+_EMPTY_EXTRAS: Mapping[str, int] = MappingProxyType({})
+_TRIGGER_DEFAULTS: Mapping[str, Any] = MappingProxyType(TriggerConfigModel().model_dump())
+_ALLOWED_TRIGGER_KEYS: frozenset[str] = frozenset(TriggerConfigModel.model_fields.keys())
+_OPTIONAL_MIXER_BOUNDS: Mapping[str, tuple[int, int]] = MappingProxyType(
+    {
+        "speaker_volume": (0, 255),
+        "headphone_volume": (0, 127),
+        "mic_volume": (0, 64),
+        "audio_control": (0, 255),
+        "audio_control2": (0, 255),
+        "led_brightness": (0, 2),
+        "motor_power_reduction": (0, 255),
+    }
+)
+_REQUIRED_TOP_KEYS: frozenset[str] = frozenset({"v", "n", "l", "r"})
+_ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
+    {"v", "n", "d", "l", "r", "rgb", "pl", "ml", "ah", *_OPTIONAL_MIXER_BOUNDS}
+)
+
+
+class RecipeValidationError(ValueError):
+    """Raised when a shareable DSB1: recipe code or input payload fails validation."""
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedRecipe:
+    """Validated immutable decoded DualSense Bridge shareable recipe."""
+
+    name: str
+    description: str
+    left_trigger: TriggerConfigModel
+    right_trigger: TriggerConfigModel
+    lightbar_rgb: tuple[int, int, int]
+    player_leds: int
+    mute_led: int
+    preserve_audio_haptics: bool
+    extras: Mapping[str, int] = field(default_factory=lambda: _EMPTY_EXTRAS)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.extras, MappingProxyType):
+            object.__setattr__(self, "extras", MappingProxyType(dict(self.extras)))
+
+    def to_profile(
+        self,
+        profile_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> ProfileConfigModel:
+        """Materialize a validated ProfileConfigModel with forward-compatible mixer extras."""
+        safe_id = sanitize_profile_id(profile_id)
+        resolved_name = self.name if name is None else _validate_text("name", name, 1, 80)
+        resolved_desc = (
+            self.description
+            if description is None
+            else _validate_text("description", description, 0, 240)
+        )
+        kwargs: dict[str, Any] = {
+            "id": safe_id,
+            "name": resolved_name,
+            "description": resolved_desc,
+            "left_trigger": self.left_trigger,
+            "right_trigger": self.right_trigger,
+            "lightbar_rgb": self.lightbar_rgb,
+            "player_leds": self.player_leds,
+            "mute_led": self.mute_led,
+            "preserve_audio_haptics": self.preserve_audio_haptics,
+        }
+        supported_fields = ProfileConfigModel.model_fields
+        for key, value in self.extras.items():
+            if key in supported_fields:
+                kwargs[key] = value
+        profile = ProfileConfigModel(**kwargs)
+        profile.to_output_command()
+        return profile
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary dictionary."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "left_trigger": self.left_trigger.model_dump(),
+            "right_trigger": self.right_trigger.model_dump(),
+            "lightbar_rgb": list(self.lightbar_rgb),
+            "player_leds": self.player_leds,
+            "mute_led": self.mute_led,
+            "preserve_audio_haptics": self.preserve_audio_haptics,
+            "extras": dict(self.extras),
+        }
+
+
+def _require_strict_int(label: str, value: Any, low: int, high: int) -> int:
+    if type(value) is not int:
+        raise RecipeValidationError(f"{label} must be an integer, got {type(value).__name__}")
+    if not low <= value <= high:
+        raise RecipeValidationError(f"{label} must be in [{low}, {high}], got {value}")
+    return value
+
+
+def _require_encode_int(label: str, value: Any, low: int, high: int) -> int:
+    if type(value) is int:
+        int_val = value
+    elif isinstance(value, IntEnum) and not isinstance(value, bool):
+        int_val = int(value)
+    else:
+        raise RecipeValidationError(f"{label} must be an integer, got {type(value).__name__}")
+    if not low <= int_val <= high:
+        raise RecipeValidationError(f"{label} must be in [{low}, {high}], got {int_val}")
+    return int_val
+
+
+def _validate_text(label: str, value: Any, min_stripped_len: int, max_len: int) -> str:
+    if not isinstance(value, str):
+        raise RecipeValidationError(f"{label} must be a string, got {type(value).__name__}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise RecipeValidationError(f"{label} contains disallowed ASCII control characters")
+    if len(value) > max_len or len(value.strip()) < min_stripped_len:
+        raise RecipeValidationError(
+            f"{label} length must be in [{min_stripped_len}, {max_len}]"
+        )
+    return value
+
+
+def _validate_rgb(value: Any, *, expect_list: bool) -> tuple[int, int, int]:
+    expected_type = list if expect_list else tuple
+    if not isinstance(value, expected_type) or len(value) != 3:
+        raise RecipeValidationError(
+            f"lightbar_rgb must be a 3-element {expected_type.__name__} of ints"
+        )
+    r = _require_strict_int("lightbar_rgb[0]", value[0], 0, 255)
+    g = _require_strict_int("lightbar_rgb[1]", value[1], 0, 255)
+    b = _require_strict_int("lightbar_rgb[2]", value[2], 0, 255)
+    return (r, g, b)
+
+
+def _validate_extras(raw: Any, *, allow_enum: bool) -> dict[str, int]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise RecipeValidationError("extras must be a mapping of hardware mixer fields to ints")
+    checker = _require_encode_int if allow_enum else _require_strict_int
+    validated: dict[str, int] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or key not in _OPTIONAL_MIXER_BOUNDS:
+            raise RecipeValidationError(f"Unknown hardware mixer key: {key!r}")
+        low, high = _OPTIONAL_MIXER_BOUNDS[key]
+        validated[key] = checker(key, val, low, high)
+    return validated
+
+
+def _validate_trigger_zones(side: str, val: Any) -> None:
+    if val is None:
+        return
+    if not isinstance(val, list) or len(val) != 10:
+        raise RecipeValidationError(f"{side}.zones must be a list of 10 integers")
+    for idx, zone in enumerate(val):
+        _require_strict_int(f"{side}.zones[{idx}]", zone, 0, 8)
+
+
+def _validate_trigger_dict(side: str, raw: Any) -> TriggerConfigModel:
+    if not isinstance(raw, dict):
+        raise RecipeValidationError(f"{side} trigger must be a JSON object")
+    unknown = set(raw.keys()) - _ALLOWED_TRIGGER_KEYS
+    if unknown:
+        raise RecipeValidationError(f"Unknown keys in {side} trigger: {sorted(unknown)}")
+    for key, val in raw.items():
+        if key == "mode":
+            if type(val) is not str:
+                raise RecipeValidationError(f"{side}.mode must be a string")
+            continue
+        if key == "zones":
+            _validate_trigger_zones(side, val)
+            continue
+        if type(val) is not int:
+            raise RecipeValidationError(
+                f"{side}.{key} must be an integer, got {type(val).__name__}"
+            )
+    try:
+        model = TriggerConfigModel.model_validate(raw)
+        model.to_effect()
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise RecipeValidationError(f"Invalid {side} trigger: {exc}") from exc
+    return model
+
+
+def _validate_trigger_model(side: str, trigger: Any) -> TriggerConfigModel:
+    if not isinstance(trigger, TriggerConfigModel):
+        raise RecipeValidationError(
+            f"{side} trigger must be TriggerConfigModel, got {type(trigger).__name__}"
+        )
+    try:
+        trigger.to_effect()
+    except (ValueError, TypeError) as exc:
+        raise RecipeValidationError(f"Invalid {side} trigger: {exc}") from exc
+    return trigger
+
+
+def _compact_trigger(trigger: TriggerConfigModel) -> dict[str, Any]:
+    dumped = trigger.model_dump()
+    return {key: val for key, val in dumped.items() if val != _TRIGGER_DEFAULTS[key]}
+
+
+def _frame_and_encode(payload: dict[str, Any]) -> str:
+    try:
+        raw_json = json.dumps(
+            payload,
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise RecipeValidationError(f"Failed to serialize recipe payload: {exc}") from exc
+    if len(raw_json) > MAX_DECOMPRESSED_BYTES:
+        raise RecipeValidationError(
+            f"Serialized recipe ({len(raw_json)}B) exceeds {MAX_DECOMPRESSED_BYTES}B limit"
+        )
+    crc = zlib.crc32(raw_json) & 0xFFFFFFFF
+    framed = struct.pack(">I", crc) + zlib.compress(raw_json, level=9)
+    encoded = RECIPE_PREFIX + base64.urlsafe_b64encode(framed).rstrip(b"=").decode("ascii")
+    if len(encoded) > MAX_RECIPE_CHARS:
+        raise RecipeValidationError(
+            f"Encoded recipe ({len(encoded)} chars) exceeds {MAX_RECIPE_CHARS} char limit"
+        )
+    return encoded
+
+
+def encode_triggers_recipe(
+    left: TriggerConfigModel,
+    right: TriggerConfigModel,
+    *,
+    name: str = "Shared Recipe",
+    description: str = "",
+    lightbar_rgb: tuple[int, int, int] = _DEFAULT_RGB,
+    player_leds: int = _DEFAULT_PLAYER_LEDS,
+    mute_led: int = _DEFAULT_MUTE_LED,
+    preserve_audio_haptics: bool = _DEFAULT_AUDIO_HAPTICS,
+    extras: Mapping[str, int] | None = None,
+) -> str:
+    """Validate and encode trigger configs + optional settings into a compact DSB1: code."""
+    left_m = _validate_trigger_model("left", left)
+    right_m = _validate_trigger_model("right", right)
+    clean_name = _validate_text("name", name, 1, 80)
+    clean_desc = _validate_text("description", description, 0, 240)
+    rgb = _validate_rgb(lightbar_rgb, expect_list=False)
+    pl = _require_encode_int("player_leds", player_leds, 0, 0x1F)
+    ml = _require_encode_int("mute_led", mute_led, 0, 2)
+    if type(preserve_audio_haptics) is not bool:
+        raise RecipeValidationError("preserve_audio_haptics must be a bool")
+    valid_extras = _validate_extras(extras, allow_enum=True)
+
+    payload: dict[str, Any] = {
+        "v": RECIPE_SCHEMA_VERSION,
+        "n": clean_name,
+        "l": _compact_trigger(left_m),
+        "r": _compact_trigger(right_m),
+    }
+    if clean_desc:
+        payload["d"] = clean_desc
+    if rgb != _DEFAULT_RGB:
+        payload["rgb"] = list(rgb)
+    if pl != _DEFAULT_PLAYER_LEDS:
+        payload["pl"] = pl
+    if ml != _DEFAULT_MUTE_LED:
+        payload["ml"] = ml
+    if preserve_audio_haptics is not _DEFAULT_AUDIO_HAPTICS:
+        payload["ah"] = preserve_audio_haptics
+    payload.update(valid_extras)
+    return _frame_and_encode(payload)
+
+
+def encode_profile_recipe(profile: ProfileConfigModel) -> str:
+    """Validate and encode a ProfileConfigModel into a deterministic DSB1: recipe code."""
+    if not isinstance(profile, ProfileConfigModel):
+        raise RecipeValidationError(
+            f"profile must be ProfileConfigModel, got {type(profile).__name__}"
+        )
+    extras: dict[str, int] = {}
+    for key in _OPTIONAL_MIXER_BOUNDS:
+        val = getattr(profile, key, None)
+        if val is not None:
+            low, high = _OPTIONAL_MIXER_BOUNDS[key]
+            extras[key] = _require_encode_int(key, val, low, high)
+    return encode_triggers_recipe(
+        profile.left_trigger,
+        profile.right_trigger,
+        name=profile.name,
+        description=profile.description,
+        lightbar_rgb=profile.lightbar_rgb,
+        player_leds=profile.player_leds,
+        mute_led=profile.mute_led,
+        preserve_audio_haptics=profile.preserve_audio_haptics,
+        extras=extras or None,
+    )
+
+
+def _decode_and_decompress(code: Any) -> bytes:
+    if not isinstance(code, str):
+        raise RecipeValidationError(f"Recipe code must be a string, got {type(code).__name__}")
+    if len(code) > MAX_RECIPE_CHARS * 2:
+        raise RecipeValidationError("Recipe code exceeds maximum input length")
+    stripped = code.strip()
+    if not stripped.startswith(RECIPE_PREFIX) or len(stripped) > MAX_RECIPE_CHARS:
+        raise RecipeValidationError(
+            f"Recipe code must start with {RECIPE_PREFIX!r} and be <= {MAX_RECIPE_CHARS} chars"
+        )
+    body = stripped[len(RECIPE_PREFIX) :]
+    if not body or _B64URL_RE.fullmatch(body) is None or len(body) % 4 == 1:
+        raise RecipeValidationError("Recipe code contains invalid base64url body")
+    try:
+        padded = body + ("=" * (-len(body) % 4))
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except ValueError as exc:
+        raise RecipeValidationError(f"Failed to decode base64url payload: {exc}") from exc
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != body:
+        raise RecipeValidationError("Non-canonical base64url encoding rejected")
+    if len(raw) < 6:
+        raise RecipeValidationError("Recipe binary payload is truncated")
+    expected_crc = struct.unpack_from(">I", raw, 0)[0]
+    raw_json = _bounded_zlib_decompress(raw[4:])
+    if (zlib.crc32(raw_json) & 0xFFFFFFFF) != expected_crc:
+        raise RecipeValidationError("Recipe CRC-32 integrity check failed")
+    return raw_json
+
+
+def _bounded_zlib_decompress(compressed: bytes) -> bytes:
+    try:
+        decomp = zlib.decompressobj()
+        raw_json = decomp.decompress(compressed, MAX_DECOMPRESSED_BYTES + 1)
+        if len(raw_json) > MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+            raise RecipeValidationError("Recipe exceeds maximum decompressed byte budget")
+        tail = decomp.flush()
+        if len(raw_json) + len(tail) > MAX_DECOMPRESSED_BYTES:
+            raise RecipeValidationError("Recipe exceeds maximum decompressed byte budget")
+        raw_json += tail
+        if not decomp.eof or decomp.unused_data:
+            raise RecipeValidationError("Truncated or trailing garbage in zlib stream")
+    except zlib.error as exc:
+        raise RecipeValidationError(f"Corrupt compressed recipe payload: {exc}") from exc
+    return raw_json
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise RecipeValidationError(f"Non-finite JSON constant rejected: {token}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in result:
+            raise RecipeValidationError(f"Duplicate JSON key rejected: {key!r}")
+        result[key] = val
+    return result
+
+
+def _check_json_depth(value: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > max_depth:
+            raise RecipeValidationError(f"Recipe JSON exceeds max nesting depth of {max_depth}")
+        if isinstance(item, dict):
+            children: Any = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            children = ()
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, depth + 1))
+
+
+def _parse_strict_json(raw_json: bytes) -> dict[str, Any]:
+    try:
+        text = raw_json.decode("utf-8")
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except RecipeValidationError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise RecipeValidationError(f"Malformed recipe JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RecipeValidationError("Recipe JSON root must be an object")
+    _check_json_depth(parsed)
+    return parsed
+
+
+def decode_recipe(code: str) -> DecodedRecipe:
+    """Strictly decode, integrity-check, and validate a DSB1: shareable recipe code."""
+    payload = _parse_strict_json(_decode_and_decompress(code))
+    keys = set(payload.keys())
+    unknown = keys - _ALLOWED_TOP_KEYS
+    if unknown:
+        raise RecipeValidationError(f"Unknown keys in recipe payload: {sorted(unknown)}")
+    missing = _REQUIRED_TOP_KEYS - keys
+    if missing:
+        raise RecipeValidationError(f"Missing required keys in recipe payload: {sorted(missing)}")
+
+    raw_version = payload["v"]
+    if type(raw_version) is not int or raw_version != RECIPE_SCHEMA_VERSION:
+        raise RecipeValidationError(f"Unsupported recipe schema version: {raw_version!r}")
+
+    name = _validate_text("n", payload["n"], 1, 80)
+    desc = _validate_text("d", payload["d"], 0, 240) if "d" in payload else ""
+    left = _validate_trigger_dict("left", payload["l"])
+    right = _validate_trigger_dict("right", payload["r"])
+    rgb = _validate_rgb(payload["rgb"], expect_list=True) if "rgb" in payload else _DEFAULT_RGB
+    pl = (
+        _require_strict_int("pl", payload["pl"], 0, 0x1F)
+        if "pl" in payload
+        else _DEFAULT_PLAYER_LEDS
+    )
+    ml = _require_strict_int("ml", payload["ml"], 0, 2) if "ml" in payload else _DEFAULT_MUTE_LED
+    ah = payload.get("ah", _DEFAULT_AUDIO_HAPTICS)
+    if type(ah) is not bool:
+        raise RecipeValidationError(f"ah must be a bool, got {type(ah).__name__}")
+
+    raw_extras = {k: payload[k] for k in _OPTIONAL_MIXER_BOUNDS if k in payload}
+    valid_extras = _validate_extras(raw_extras, allow_enum=False)
+    return DecodedRecipe(
+        name=name,
+        description=desc,
+        left_trigger=left,
+        right_trigger=right,
+        lightbar_rgb=rgb,
+        player_leds=pl,
+        mute_led=ml,
+        preserve_audio_haptics=ah,
+        extras=MappingProxyType(valid_extras) if valid_extras else _EMPTY_EXTRAS,
+    )
