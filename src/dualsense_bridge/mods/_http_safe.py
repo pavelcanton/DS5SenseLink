@@ -15,6 +15,7 @@ from aiohttp.abc import AbstractResolver, ResolveResult
 from aiohttp.resolver import DefaultResolver
 
 _CGNAT_V4_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_ORCHID_V6_NET = ipaddress.IPv6Network("2001:20::/28")
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,8 @@ def is_global_ip_address(addr: str) -> bool:
         return ip.is_global and _is_global_ipv4(ip.teredo[0]) and _is_global_ipv4(ip.teredo[1])
     return (
         ip.is_global
+        and ip not in _ORCHID_V6_NET
+        and not ip.is_site_local
         and not ip.is_private
         and not ip.is_loopback
         and not ip.is_link_local
@@ -183,9 +186,9 @@ class AiohttpSafeFetcher:
         self, url: str, *, headers: dict[str, str], max_bytes: int
     ) -> HttpResponseData:
         _validate_positive_int(max_bytes, "max_bytes")
+        req_headers = _prepare_request_headers(headers)
         block_private = self._should_block_private(url)
         connector = self._build_connector(url, block_private)
-        req_headers = _prepare_request_headers(headers)
         async with (
             aiohttp.ClientSession(
                 connector=connector,

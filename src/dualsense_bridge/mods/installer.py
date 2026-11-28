@@ -149,6 +149,10 @@ def _prevalidate_rollback_entries(
         _assert_no_symlink_target(backup_root, rel)
         bkp = _resolve_within_root(backup_root, rel, "Rollback backup")
         target = _resolve_within_root(target_root, rel, "Rollback restore")
+        if target.is_dir():
+            raise ValueError(
+                f"Rollback restore collision: target is a directory: {rel.as_posix()!r}"
+            )
         val_backed_up.append((rel, bkp, target))
     return val_created, val_backed_up
 
@@ -227,6 +231,29 @@ def _read_manifest_dict(path: pathlib.Path, label: str) -> dict[str, object]:
     if not isinstance(data, dict):
         raise ValueError(f"Corrupt {label}")
     return data
+
+
+def _try_rollback_changes(
+    target_root: pathlib.Path,
+    backup_files_dir: pathlib.Path,
+    created: Sequence[str],
+    backed_up: Sequence[str],
+    created_dirs: Sequence[pathlib.Path],
+    label: str,
+) -> bool:
+    try:
+        _rollback_changes(target_root, backup_files_dir, created, backed_up, created_dirs)
+        return True
+    except (OSError, ValueError):
+        _LOGGER.exception("%s failed for %s", label, target_root)
+        return False
+
+
+def _cleanup_backup_dir_quiet(backup_dir: pathlib.Path) -> None:
+    try:
+        _safe_rmtree(backup_dir)
+    except (OSError, ValueError) as exc:
+        _LOGGER.warning("Failed to remove temporary backup directory %s: %s", backup_dir, exc)
 
 
 def _stream_hash_zip_file(zip_path: pathlib.Path) -> str:
@@ -361,6 +388,7 @@ class ModInstaller:
         target_root: pathlib.Path,
         backup_files_dir: pathlib.Path,
         created_dirs_out: list[pathlib.Path] | None = None,
+        rollback_state: list[bool] | None = None,
     ) -> tuple[list[str], list[str]]:
         created: list[str] = []
         backed_up: list[str] = []
@@ -390,10 +418,11 @@ class ModInstaller:
                 written = _write_member_bounded(zf, info, dest, remaining)
                 remaining -= written
         except BaseException:
-            try:
-                _rollback_changes(target_root, backup_files_dir, created, backed_up, created_dirs)
-            except (OSError, ValueError):
-                _LOGGER.exception("Rollback failed for %s", target_root)
+            ok = _try_rollback_changes(
+                target_root, backup_files_dir, created, backed_up, created_dirs, "Rollback"
+            )
+            if rollback_state is not None:
+                rollback_state[0] = ok
             raise
         return created, backed_up
 
@@ -425,6 +454,28 @@ class ModInstaller:
                 safe_id, zip_path, zip_sha, target_root, backup_dir, backup_files_dir, manifest_path
             )
 
+    def _write_install_manifest(
+        self,
+        safe_id: str,
+        target_root: pathlib.Path,
+        zip_sha: str,
+        created: list[str],
+        backed_up: list[str],
+        backup_dir: pathlib.Path,
+        manifest_path: pathlib.Path,
+    ) -> InstalledModRecord:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        record = InstalledModRecord(
+            mod_id=safe_id,
+            target_dir=str(target_root),
+            zip_sha256=zip_sha,
+            created_files=tuple(created),
+            backed_up_files=tuple(backed_up),
+            installed_at=round(time.time(), 3),
+        )
+        atomic_write_json(manifest_path, record.to_dict())
+        return record
+
     def _run_install_transaction(
         self,
         safe_id: str,
@@ -438,6 +489,7 @@ class ModInstaller:
         created: list[str] = []
         backed_up: list[str] = []
         created_dirs: list[pathlib.Path] = []
+        rollback_ok = [True]
         extracted = False
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
@@ -445,29 +497,29 @@ class ModInstaller:
                     zf, target_root, max_uncompressed_bytes=self._max_uncompressed_bytes
                 )
                 created, backed_up = self._extract_members_atomic(
-                    zf, members, target_root, backup_files_dir, created_dirs_out=created_dirs
+                    zf,
+                    members,
+                    target_root,
+                    backup_files_dir,
+                    created_dirs_out=created_dirs,
+                    rollback_state=rollback_ok,
                 )
                 extracted = True
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            record = InstalledModRecord(
-                mod_id=safe_id,
-                target_dir=str(target_root),
-                zip_sha256=zip_sha,
-                created_files=tuple(created),
-                backed_up_files=tuple(backed_up),
-                installed_at=round(time.time(), 3),
+            return self._write_install_manifest(
+                safe_id, target_root, zip_sha, created, backed_up, backup_dir, manifest_path
             )
-            atomic_write_json(manifest_path, record.to_dict())
-            return record
         except BaseException:
             if extracted:
-                try:
-                    _rollback_changes(
-                        target_root, backup_files_dir, created, backed_up, created_dirs
-                    )
-                except (OSError, ValueError):
-                    _LOGGER.exception("Post-extract rollback failed for %s", target_root)
-            _safe_rmtree(backup_dir)
+                rollback_ok[0] = _try_rollback_changes(
+                    target_root,
+                    backup_files_dir,
+                    created,
+                    backed_up,
+                    created_dirs,
+                    "Post-extract rollback",
+                )
+            if rollback_ok[0]:
+                _cleanup_backup_dir_quiet(backup_dir)
             raise
 
     def uninstall_mod(self, mod_id: str) -> dict[str, object]:

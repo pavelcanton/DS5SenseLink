@@ -49,6 +49,9 @@ _SHA256_HEX_EXACT_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 _NEXUS_FILES_API_PATH_RE = re.compile(
     r"^/v1/games/[a-zA-Z0-9_-]{1,64}/mods/[0-9]{1,12}/files\.json$"
 )
+_GITHUB_RELEASE_API_PATH_RE = re.compile(
+    r"^/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases/(?:latest|tags/[A-Za-z0-9._/%+-]+)$"
+)
 _RFC1123_HOST_RE = re.compile(
     r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
@@ -68,6 +71,7 @@ def _has_control_chars(value: str) -> bool:
         ord(ch) < 0x20
         or ord(ch) == 0x7F
         or 0x80 <= ord(ch) <= 0x9F
+        or 0xD800 <= ord(ch) <= 0xDFFF
         or ch in ("\u2028", "\u2029")
         for ch in value
     )
@@ -99,6 +103,8 @@ def sanitize_mod_id(mod_id: str) -> str:
     """Validate mod identifier to prevent path traversal or Windows device-name collisions."""
     if not isinstance(mod_id, str):
         raise ValueError(f"Invalid mod_id {mod_id!r}: must be a string")
+    if _has_control_chars(mod_id):
+        raise ValueError(f"Invalid mod_id {mod_id!r}: control or surrogate characters blocked")
     cleaned = mod_id.strip()
     if not _SAFE_MOD_ID_RE.match(cleaned) or is_windows_reserved_name(cleaned):
         raise ValueError(
@@ -159,7 +165,16 @@ def validate_download_url(
 
 def _validate_release_api_for_tier(tier: ModTier, url: str) -> None:
     parsed = urlsplit(url)
-    if parsed.query or parsed.fragment or ".." in parsed.path or "%2e" in parsed.path.lower():
+    path_lower = parsed.path.lower()
+    if (
+        "?" in url
+        or "#" in url
+        or ";" in parsed.path
+        or ".." in parsed.path
+        or "//" in parsed.path
+        or "%2e" in path_lower
+        or "%25" in path_lower
+    ):
         raise ValueError(f"Blocked unsafe query/fragment/traversal in release_api_url: {url!r}")
     if tier == "nexusmods":
         validate_download_url(url, allow_github=False, allow_nexus_api=True)
@@ -172,8 +187,11 @@ def _validate_release_api_for_tier(tier: ModTier, url: str) -> None:
     host = _parse_strict_https_host(url)
     if host != "api.github.com":
         raise ValueError(f"GitHub release_api_url must target api.github.com, got {host!r}")
-    if not parsed.path.startswith("/repos/"):
-        raise ValueError(f"GitHub release_api_url path must start with /repos/: {url!r}")
+    if not _GITHUB_RELEASE_API_PATH_RE.match(parsed.path):
+        raise ValueError(
+            f"GitHub release_api_url must match /repos/<owner>/<repo>/releases/(latest|tags/...): "
+            f"{url!r}"
+        )
 
 
 def _validate_page_url_for_tier(tier: ModTier, url: str) -> None:
@@ -309,6 +327,8 @@ class ModCatalogEntry(BaseModel):
     def _validate_pinned_sha256(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        if _has_control_chars(value):
+            raise ValueError("pinned_sha256 must not contain control or surrogate characters")
         cleaned = value.strip().lower()
         if not _SHA256_HEX_EXACT_RE.match(cleaned):
             raise ValueError("pinned_sha256 must be a 64-character hexadecimal SHA-256 digest")

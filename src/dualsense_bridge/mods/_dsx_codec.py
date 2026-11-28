@@ -317,20 +317,14 @@ def _check_string_safe(val: str, limit: int, label: str) -> None:
 
 
 def _validate_single_param(val: Any, limit: int, idx: int) -> None:
+    if val is None or isinstance(val, (bool, int, float)):
+        return
     if isinstance(val, str):
         _check_string_safe(val, limit, f"at index {idx}")
         return
-    if isinstance(val, list):
-        for elem in val:
-            if isinstance(elem, str):
-                _check_string_safe(elem, MAX_DSX_PARAM_STR_LEN, f"nested at index {idx}")
-        return
-    if isinstance(val, dict):
-        for k, v in val.items():
-            if isinstance(k, str):
-                _check_string_safe(k, MAX_DSX_PARAM_STR_LEN, f"key at index {idx}")
-            if isinstance(v, str):
-                _check_string_safe(v, MAX_DSX_PARAM_STR_LEN, f"value at index {idx}")
+    raise ValueError(
+        f"DSX parameter at index {idx} must be a scalar value, got {type(val).__name__}"
+    )
 
 
 def _validate_param_strings(itype: Any, params: list[Any]) -> None:
@@ -390,10 +384,12 @@ def _validate_base64_audio_payload(payload: str) -> str:
 
 
 def _build_status_reply(engine: DualSenseWorkbenchEngine) -> dict[str, Any]:
-    snap = engine.get_snapshot()
+    raw_snap: object = engine.get_snapshot()
+    snap = raw_snap if isinstance(raw_snap, dict) else {}
     connected = bool(snap.get("connected", False))
     inp = snap.get("input")
-    battery = int(inp.get("battery_percent", 0)) if isinstance(inp, dict) else 0
+    raw_bat = inp.get("battery_percent", 0) if isinstance(inp, dict) else 0
+    battery = raw_bat if (isinstance(raw_bat, int) and not isinstance(raw_bat, bool)) else 0
     dev = snap.get("device")
     dev_map = dev if isinstance(dev, dict) else {}
     arb = snap.get("arbitration")
@@ -510,12 +506,11 @@ def _dispatch_instruction(
     *,
     ttl_seconds: float,
     on_base64_audio: Callable[[str], None] | None = None,
-    emit_status_reply: bool = True,
-) -> tuple[dict[str, Any] | None, tuple[int, int] | None]:
+) -> tuple[bool, tuple[int, int] | None]:
     itype = DsxInstructionType(instr.type)
     p = instr.parameters
     if itype == DsxInstructionType.INVALID:
-        return None, None
+        return False, None
     _validate_controller_index(
         p, allow_missing=(itype == DsxInstructionType.GET_CONTROLLER_STATUS)
     )
@@ -528,12 +523,12 @@ def _dispatch_instruction(
         DsxInstructionType.PLAYER_LED_NEW_REVISION,
     ):
         _dispatch_led_and_trigger(itype, p, engine, ttl_seconds)
-        return None, None
+        return False, None
     if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
         engine.reset_mod_override()
-        return None, None
+        return False, None
     if itype in (DsxInstructionType.RUMBLE_UPDATE, DsxInstructionType.HAPTIC_FEEDBACK):
-        return None, _dispatch_rumble_or_haptics(itype, p, engine, ttl_seconds)
+        return False, _dispatch_rumble_or_haptics(itype, p, engine, ttl_seconds)
     if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
         if len(p) < 2 or not isinstance(p[1], str):
             raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
@@ -542,8 +537,8 @@ def _dispatch_instruction(
             on_base64_audio(compact_b64)
         else:
             engine.process_base64_haptic_audio(compact_b64)
-        return None, None
-    return (_build_status_reply(engine) if emit_status_reply else None), None
+        return False, None
+    return True, None
 
 
 def _parse_dsx_packet(raw_bytes: bytes) -> DsxPacketModel:
@@ -564,13 +559,9 @@ def _flush_coalesced_haptics(
             [], rumble_left=pending_haptics[0], rumble_right=pending_haptics[1]
         )
     except OSError as exc:
-        _LOGGER.warning("HID I/O error running coalesced DSX haptics: %s", exc)
+        scrubbed = scrub_windows_paths(str(exc))
+        _LOGGER.warning("HID I/O error running coalesced DSX haptics: %s", scrubbed)
         errors.append(scrub_windows_paths(f"DSX coalesced haptics HID I/O error: {exc}"))
-
-
-def _last_status_index(instructions: list[DsxInstructionModel]) -> int:
-    status_type = DsxInstructionType.GET_CONTROLLER_STATUS
-    return max((i for i, ins in enumerate(instructions) if ins.type == status_type), default=-1)
 
 
 def _run_packet_instructions(
@@ -580,26 +571,23 @@ def _run_packet_instructions(
     valid_ttl: float,
     on_base64_audio: Callable[[str], None] | None,
 ) -> DsxProcessResult:
-    last_status_idx = _last_status_index(packet.instructions)
     applied = 0
     blocked = 0
     errors: list[str] = []
-    status_reply: dict[str, Any] | None = None
+    need_status_reply = False
     pending_haptics: tuple[int, int] | None = None
 
-    for idx, instr in enumerate(packet.instructions):
+    for instr in packet.instructions:
         try:
-            reply, haptics_pair = _dispatch_instruction(
-                instr,
-                engine,
-                ttl_seconds=valid_ttl,
-                on_base64_audio=on_base64_audio,
-                emit_status_reply=(idx == last_status_idx),
+            wants_status, haptics_pair = _dispatch_instruction(
+                instr, engine, ttl_seconds=valid_ttl, on_base64_audio=on_base64_audio
             )
             if instr.type != DsxInstructionType.INVALID:
                 applied += 1
-            if reply is not None:
-                status_reply = reply
+            if instr.type == DsxInstructionType.RESET_TO_USER_SETTINGS:
+                pending_haptics = None
+            if wants_status:
+                need_status_reply = True
             if haptics_pair is not None:
                 pending_haptics = haptics_pair
         except UnsafeTriggerOpcodeError as exc:
@@ -608,12 +596,16 @@ def _run_packet_instructions(
         except (ValueError, TypeError) as exc:
             errors.append(scrub_windows_paths(f"Instruction type {instr.type} error: {exc}"))
         except OSError as exc:
-            _LOGGER.warning("HID I/O error handling DSX instruction type %s: %s", instr.type, exc)
+            scrubbed = scrub_windows_paths(str(exc))
+            _LOGGER.warning(
+                "HID I/O error handling DSX instruction type %s: %s", instr.type, scrubbed
+            )
             errors.append(
                 scrub_windows_paths(f"Instruction type {instr.type} HID I/O error: {exc}")
             )
 
     _flush_coalesced_haptics(engine, pending_haptics, errors)
+    status_reply = _build_status_reply(engine) if need_status_reply else None
     return DsxProcessResult(applied, blocked, tuple(errors), status_reply)
 
 

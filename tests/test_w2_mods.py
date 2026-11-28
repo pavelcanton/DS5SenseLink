@@ -986,3 +986,129 @@ class TestInstallerW2Oracles:
             )
             is True
         )
+
+    def test_r3_step3_debate_regressions_catalog_http_fs_and_installer(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # R3-A5: Lone UTF-16 surrogates rejected in ModCatalogEntry; \r/\n rejected on id/sha256
+        for field, val in (
+            ("notes", "ok\ud800bad"),
+            ("name", "ok\udfffbad"),
+            ("id", "\nedge_mod\r"),
+            ("pinned_sha256", "\n" + "a" * 64 + "\r"),
+        ):
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_entry(**{field: val}))
+        with pytest.raises(ValueError, match="control or surrogate"):
+            sanitize_mod_id("\nmod_x\r")
+
+        # R3-A6: Bare trailing ?/#, ;, %252e, //, and non-release /repos/ GitHub paths rejected
+        for bad_nx in (
+            "https://api.nexusmods.com/v1/games/rdr2/mods/660/files.json?",
+            "https://api.nexusmods.com/v1/games/rdr2/mods/660/files.json#",
+            "https://api.nexusmods.com/v1/games/rdr2/mods/660/files.json;x=1",
+            "https://api.nexusmods.com/v1/games/rdr2//mods/660/files.json",
+        ):
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_nexus_entry(release_api_url=bad_nx))
+        for bad_gh in (
+            "https://api.github.com/repos/",
+            "https://api.github.com/repos/owner/repo/contents/evil.json",
+            "https://api.github.com/repos/owner/repo/releases/latest?",
+            "https://api.github.com/repos/owner/repo/releases/latest#",
+            "https://api.github.com/repos/owner/repo/releases/tags/%252e%252e",
+            "https://api.github.com/repos/owner/repo//releases/latest",
+        ):
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_entry(release_api_url=bad_gh))
+
+        # R3-B2: IPv6 Site-Local fec0::/10 and ORCHIDv2 2001:20::/28 blocked
+        assert is_global_ip_address("fec0::1") is False
+        assert is_global_ip_address("2001:20::1") is False
+
+        # R3-B3: Invalid headers fail BEFORE _build_connector (no leaked TCPConnector)
+        fetcher = AiohttpSafeFetcher(timeout_seconds=5.0, block_private_ips=True)
+        built = {"count": 0}
+        orig_build = fetcher._build_connector
+
+        def _spy_build(url: str, block_private: bool) -> Any:
+            built["count"] += 1
+            return orig_build(url, block_private)
+
+        monkeypatch.setattr(fetcher, "_build_connector", _spy_build)
+        bad_headers: Any = None
+        with pytest.raises(TypeError):
+            asyncio.run(fetcher.get("https://github.com/a", headers=bad_headers, max_bytes=128))
+        assert built["count"] == 0
+        monkeypatch.undo()
+
+        # R3-B5: Forward-slash UNC with spaces scrubbed while preserving trailing https:// URL
+        unc_sp = scrub_windows_paths("Error at //corp/share/my folder/secret.txt")
+        assert unc_sp == "Error at <path>"
+        unc_url = scrub_windows_paths("See //corp/share/my folder/a.txt and https://github.com/a")
+        assert "corp" not in unc_url and "my folder" not in unc_url
+        assert "https://github.com/a" in unc_url
+
+        # R3-B1: Rollback failure preserves backup_dir/files/orig.ini and keeps primary error
+        st = tmp_path / "r3_st"
+        bk = tmp_path / "r3_bk"
+        game = tmp_path / "r3_game"
+        game.mkdir()
+        (game / "orig.ini").write_bytes(b"ORIGINAL_DATA")
+        inst = ModInstaller(staging_root=st, backup_root=bk)
+        inst.stage_local_zip("r3_mod", "r3.zip", _build_zip({"orig.ini": b"MODDED_DATA"}))
+
+        monkeypatch.setattr(
+            installer_mod,
+            "atomic_write_json",
+            lambda *_a: (_ for _ in ()).throw(OSError("manifest disk full")),
+        )
+        monkeypatch.setattr(
+            installer_mod,
+            "_rollback_changes",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("AV locked orig.ini")),
+        )
+        with pytest.raises(OSError, match="manifest disk full"):
+            inst.install_staged_zip("r3_mod", game)
+        monkeypatch.undo()
+        assert (bk / "r3_mod" / "files" / "orig.ini").read_bytes() == b"ORIGINAL_DATA"
+
+        # Cleanup error after successful rollback never masks primary exception
+        game2 = tmp_path / "r3_game2"
+        game2.mkdir()
+        (game2 / "orig.ini").write_bytes(b"ORIG2")
+        inst.stage_local_zip("r3_mod2", "r3.zip", _build_zip({"orig.ini": b"MOD2"}))
+        monkeypatch.setattr(
+            installer_mod,
+            "atomic_write_json",
+            lambda *_a: (_ for _ in ()).throw(OSError("primary manifest fail")),
+        )
+        monkeypatch.setattr(
+            installer_mod,
+            "_safe_rmtree",
+            lambda *_a: (_ for _ in ()).throw(OSError("cleanup permission denied")),
+        )
+        with pytest.raises(OSError, match="primary manifest fail"):
+            inst.install_staged_zip("r3_mod2", game2)
+        monkeypatch.undo()
+        assert (game2 / "orig.ini").read_bytes() == b"ORIG2"
+
+        # R3-B4: Pre-validate target.is_dir() on backed_up_files before deleting created_files
+        game3 = tmp_path / "r3_game3"
+        game3.mkdir()
+        (game3 / "created.ini").write_bytes(b"CREATED_KEEP")
+        (game3 / "orig.ini").mkdir()  # Replaced original file slot with a directory!
+        bkp3 = bk / "r3_uninstall_dir"
+        (bkp3 / "files").mkdir(parents=True)
+        (bkp3 / "files" / "orig.ini").write_bytes(b"BKP")
+        atomic_write_json(
+            bkp3 / "install_manifest.json",
+            {
+                "target_dir": str(game3),
+                "created_files": ["created.ini"],
+                "backed_up_files": ["orig.ini"],
+            },
+        )
+        with pytest.raises(ValueError, match="target is a directory"):
+            inst.uninstall_mod("r3_uninstall_dir")
+        assert (game3 / "created.ini").read_bytes() == b"CREATED_KEEP"

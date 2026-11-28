@@ -1152,3 +1152,110 @@ class TestDsxW2HardeningOracles:
             encode_dsx_wire([{"type": 11, "parameters": [0]}]), ("::1", 50385, 0, 0)
         ) is not None
         assert srv.get_stats()["recent_events"][0]["peer"] == "[::1]:50385"
+
+    def test_r3_a1_a2_a3_a4_a7_step3_debate_regressions(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        engine, _ = _make_engine()
+
+        # R3-A1: Cross-event-loop reuse of a single DsxUdpServer instance succeeds cleanly
+        reusable_srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
+
+        async def _cycle() -> int:
+            ports = await asyncio.gather(reusable_srv.start(), reusable_srv.start())
+            assert ports[0] == ports[1]
+            await reusable_srv.stop()
+            return ports[0]
+
+        assert asyncio.run(_cycle()) > 0
+        assert asyncio.run(_cycle()) > 0
+
+        # R3-A2: Valid Type 11 followed by invalid Type 11 still produces status_reply
+        mixed_status = encode_dsx_wire(
+            [{"type": 11, "parameters": [0]}, {"type": 11, "parameters": [99]}]
+        )
+        res_st = process_dsx_packet(mixed_status, engine)
+        assert res_st.applied_count == 1
+        assert len(res_st.errors) == 1
+        assert res_st.status_reply is not None
+        assert res_st.status_reply["Status"] == "Connected"
+
+        # R3-A3: Type 7 RESET_TO_USER_SETTINGS cancels prior pending Type 8/9 coalesced haptics
+        hap_calls: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            engine,
+            "run_haptics_pipeline",
+            lambda _f, *, rumble_left=0, rumble_right=0: hap_calls.append(
+                (rumble_left, rumble_right)
+            ),
+        )
+        reset_pkt = encode_dsx_wire(
+            [{"type": 8, "parameters": [0, 255, 255]}, {"type": 7, "parameters": [0]}]
+        )
+        res_rst = process_dsx_packet(reset_pkt, engine)
+        assert res_rst.applied_count == 2 and res_rst.errors == ()
+        assert hap_calls == []
+        monkeypatch.undo()
+
+        # R3-A4: Nested list/dict container params rejected upfront (depth >= 2 bypass closed)
+        for bad_container in (
+            json.dumps({"instructions": [{"type": 0, "parameters": [[["A" * 60000]]]}]}).encode(),
+            b'{"instructions":[{"type":0,"parameters":[{"a":{"b":"\\ud800"}}]}]}',
+            json.dumps({"instructions": [{"type": 0, "parameters": [[["a\x00b"]]]}]}).encode(),
+            json.dumps({"instructions": [{"type": 0, "parameters": [[1, 2]]}]}).encode(),
+        ):
+            r_c = process_dsx_packet(bad_container, engine)
+            assert r_c.applied_count == 0 and len(r_c.errors) == 1
+            assert "scalar" in r_c.errors[0]
+
+        # R3-A7: Non-dict snapshot & bool/None battery_percent safe; OSError logs scrubbed
+        for weird_snap in (
+            "not-a-dict",
+            {"connected": True, "input": {"battery_percent": None}},
+            {"connected": True, "input": {"battery_percent": True}},
+        ):
+            monkeypatch.setattr(engine, "get_snapshot", lambda s=weird_snap: s)
+            r_w = process_dsx_packet(encode_dsx_wire([{"type": 11, "parameters": [0]}]), engine)
+            assert r_w.status_reply is not None and r_w.status_reply["BatteryLevel"] == 0
+        monkeypatch.undo()
+
+        monkeypatch.setattr(
+            engine,
+            "run_haptics_pipeline",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(r"HID C:\Users\Secret\dev.hid")),
+        )
+        with caplog.at_level("WARNING"):
+            process_dsx_packet(encode_dsx_wire([{"type": 9, "parameters": [0, 50, 50]}]), engine)
+        assert "Secret" not in caplog.text and "<path>" in caplog.text
+        monkeypatch.undo()
+
+        # R3-A7: Unexpected exception (struct.error) in audio worker caught, rejected, logged;
+        # done failed task exception consumed cleanly during stop()
+        wav_b64 = encode_pcm_wav_b64(num_frames=32, tone_hz=80.0)
+
+        async def _run_worker_exc() -> None:
+            srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
+            await srv.start()
+            monkeypatch.setattr(
+                engine,
+                "process_base64_haptic_audio",
+                lambda _p: (_ for _ in ()).throw(struct.error("corrupt unpack")),
+            )
+            with caplog.at_level("WARNING"):
+                srv._enqueue_base64_audio(wav_b64)
+                if srv._audio_worker_task is not None:
+                    await srv._audio_worker_task
+            assert srv.get_stats()["packets_rejected"] == 1
+            assert "Unexpected error in DSX Type 10 audio worker" in caplog.text
+
+            # Done failed task in _audio_worker_task has its exception retrieved cleanly on stop()
+            async def _boom() -> None:
+                raise ZeroDivisionError("boom")
+
+            bad_task = asyncio.create_task(_boom())
+            await asyncio.sleep(0.01)
+            srv._audio_worker_task = bad_task
+            await srv.stop()
+            assert srv._audio_worker_task is None
+
+        asyncio.run(_run_worker_exc())

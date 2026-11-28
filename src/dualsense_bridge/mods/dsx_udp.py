@@ -125,6 +125,12 @@ def _format_recent_errors(errors: Sequence[str]) -> list[str]:
     return trimmed
 
 
+def _consume_done_task_exception(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        with contextlib.suppress(BaseException):
+            task.exception()
+
+
 def _transport_is_closing(transport: asyncio.DatagramTransport | None) -> bool:
     if transport is None:
         return True
@@ -199,7 +205,8 @@ class DsxUdpServer:
         self._max_pps, self._burst_cap = _validate_rate_limit(max_packets_per_sec, burst_capacity)
         self._state_lock = threading.Lock()
         self._audio_sync_lock = threading.Lock()
-        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_lock: asyncio.Lock | None = None
+        self._lifecycle_lock_loop: asyncio.AbstractEventLoop | None = None
         self._transport: asyncio.DatagramTransport | None = None
         self._bound_port: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -230,8 +237,15 @@ class DsxUdpServer:
                 self._transport = None
                 self._bound_port = None
 
+    def _get_lifecycle_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lifecycle_lock is None or self._lifecycle_lock_loop is not loop:
+            self._lifecycle_lock = asyncio.Lock()
+            self._lifecycle_lock_loop = loop
+        return self._lifecycle_lock
+
     async def start(self) -> int:
-        async with self._lifecycle_lock:
+        async with self._get_lifecycle_lock():
             with self._state_lock:
                 if not _transport_is_closing(self._transport) and self._bound_port is not None:
                     return self._bound_port
@@ -260,7 +274,7 @@ class DsxUdpServer:
             return bound_port
 
     async def stop(self) -> None:
-        async with self._lifecycle_lock:
+        async with self._get_lifecycle_lock():
             with self._state_lock:
                 self._stopping = True
                 self._pending_audio_b64 = None
@@ -273,7 +287,10 @@ class DsxUdpServer:
                 while True:
                     with self._state_lock:
                         task = self._audio_worker_task
-                    if task is None or task.done():
+                    if task is None:
+                        break
+                    if task.done():
+                        _consume_done_task_exception(task)
                         break
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -345,6 +362,13 @@ class DsxUdpServer:
                     self._packets_rejected += 1
                 _LOGGER.debug(
                     "DSX async Type 10 audio processing failed: %s",
+                    scrub_windows_paths(str(exc)),
+                )
+            except Exception as exc:
+                with self._state_lock:
+                    self._packets_rejected += 1
+                _LOGGER.warning(
+                    "Unexpected error in DSX Type 10 audio worker: %s",
                     scrub_windows_paths(str(exc)),
                 )
 
