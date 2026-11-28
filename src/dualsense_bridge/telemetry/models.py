@@ -56,7 +56,7 @@ def _compute_rpm_lightbar(frame: TelemetryFrame) -> tuple[int, int, int]:
         return (56, 189, 248)  # Cyan handbrake indicator
     rpm_ratio = (
         clamp_unit(frame.rpm / frame.max_rpm)
-        if frame.max_rpm > 100.0
+        if math.isfinite(frame.max_rpm) and frame.max_rpm > 100.0
         else clamp_unit(frame.rpm / 8000.0)
     )
     if frame.shift_light or rpm_ratio >= 0.88:

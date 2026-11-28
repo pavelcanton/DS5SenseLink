@@ -14,12 +14,15 @@ from __future__ import annotations
 import array
 import ctypes
 import logging
+import math
 import sys
 from ctypes import wintypes
-from typing import Any, NoReturn
+from typing import Any
 
 from dualsense_bridge.audio.wasapi_com import (
     AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_SERVICE_NOT_RUNNING,
     AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -55,6 +58,7 @@ from dualsense_bridge.audio.wasapi_com import (
     PropertyKey,
     PropVariant,
     RenderSampleFormat,
+    WasapiDeviceInvalidatedError,
     WasapiEndpointDescriptor,
     WasapiRenderFormat,
     WaveFormatEx,
@@ -66,6 +70,7 @@ from dualsense_bridge.audio.wasapi_com import (
     _get_audio_service,
     _init_wasapi_client,
     _load_ole32,
+    _raise_wasapi_hr,
     _vtable_func,
     build_capture_float32_format,
     com_release,
@@ -79,41 +84,42 @@ from dualsense_bridge.audio.wasapi_com import (
 
 logger = logging.getLogger(__name__)
 
-AUDCLNT_E_DEVICE_INVALIDATED: int = 0x88890004
-AUDCLNT_E_SERVICE_NOT_RUNNING: int = 0x88890010
-_INVALIDATED_HRESULTS: frozenset[int] = frozenset(
-    {AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING}
-)
-_FINITE_BOUND: float = 1.79e308
-
-
-class WasapiDeviceInvalidatedError(OSError):
-    """Raised when Windows Core Audio invalidates an endpoint (0x88890004 / 0x88890010)."""
-
-    def __init__(self, message: str, *, hresult: int = AUDCLNT_E_DEVICE_INVALIDATED) -> None:
-        super().__init__(message)
-        self.hresult: int = hresult & 0xFFFFFFFF
-
-
-def _raise_wasapi_hr(action: str, hr: int) -> NoReturn:
-    code = hr & 0xFFFFFFFF
-    msg = f"{action} failed: 0x{code:08X}"
-    if code in _INVALIDATED_HRESULTS:
-        raise WasapiDeviceInvalidatedError(msg, hresult=code)
-    raise OSError(msg)
-
 
 def _clamp_f32(value: float) -> float:
-    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
+    if not math.isfinite(value):
         return 0.0
     return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
 
 
 def _clamp_i16(value: float) -> int:
-    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
+    if not math.isfinite(value):
         return 0
     clamped = 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
     return max(-32768, min(32767, round(clamped * 32767.0)))
+
+
+def _pack_f32_slice(
+    frames: list[tuple[float, float]], idx: int, gain: float
+) -> array.array[float]:
+    isfinite = math.isfinite
+    if gain == 1.0:
+        return array.array(
+            "f",
+            (
+                (1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) if isfinite(s) else 0.0
+                for s in (f[idx] for f in frames)
+            ),
+        )
+    return array.array(
+        "f",
+        (
+            1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)
+            for v in (
+                ((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * gain) if isfinite(s) else 0.0
+                for s in (f[idx] for f in frames)
+            )
+        ),
+    )
 
 
 def _pack_render_float32(
@@ -125,42 +131,13 @@ def _pack_render_float32(
 ) -> bytes:
     out_f = array.array("f")
     out_f.frombytes(b"\x00" * (n_frames * ch * 4))
-    bound = _FINITE_BOUND
     vcm_slice = vcm_frames if len(vcm_frames) == n_frames else vcm_frames[:n_frames]
     if gain != 0.0:
         st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
-        out_f[0::ch] = array.array(
-            "f",
-            (
-                (1.0 if lv * gain > 1.0 else (-1.0 if lv * gain < -1.0 else lv * gain))
-                if -bound < lv < bound and -bound < lv * gain < bound
-                else 0.0
-                for lv, _ in st_slice
-            ),
-        )
-        out_f[1::ch] = array.array(
-            "f",
-            (
-                (1.0 if rv * gain > 1.0 else (-1.0 if rv * gain < -1.0 else rv * gain))
-                if -bound < rv < bound and -bound < rv * gain < bound
-                else 0.0
-                for _, rv in st_slice
-            ),
-        )
-    out_f[2::ch] = array.array(
-        "f",
-        (
-            (1.0 if vl > 1.0 else (-1.0 if vl < -1.0 else vl)) if -bound < vl < bound else 0.0
-            for vl, _ in vcm_slice
-        ),
-    )
-    out_f[3::ch] = array.array(
-        "f",
-        (
-            (1.0 if vr > 1.0 else (-1.0 if vr < -1.0 else vr)) if -bound < vr < bound else 0.0
-            for _, vr in vcm_slice
-        ),
-    )
+        out_f[0::ch] = _pack_f32_slice(st_slice, 0, gain)
+        out_f[1::ch] = _pack_f32_slice(st_slice, 1, gain)
+    out_f[2::ch] = _pack_f32_slice(vcm_slice, 0, 1.0)
+    out_f[3::ch] = _pack_f32_slice(vcm_slice, 1, 1.0)
     if sys.byteorder != "little":
         out_f.byteswap()
     return out_f.tobytes()
@@ -169,14 +146,14 @@ def _pack_render_float32(
 def _pack_i16_slice(
     frames: list[tuple[float, float]], idx: int, gain: float
 ) -> array.array[int]:
-    bound = _FINITE_BOUND
+    isfinite = math.isfinite
     rnd = round
     if gain == 1.0:
         return array.array(
             "h",
             (
                 rnd((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * 32767.0)
-                if -bound < s < bound
+                if isfinite(s)
                 else 0
                 for s in (f[idx] for f in frames)
             ),
@@ -185,9 +162,10 @@ def _pack_i16_slice(
         "h",
         (
             rnd((1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)) * 32767.0)
-            if -bound < v < bound
-            else 0
-            for v in (f[idx] * gain if -bound < f[idx] < bound else 0.0 for f in frames)
+            for v in (
+                ((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * gain) if isfinite(s) else 0.0
+                for s in (f[idx] for f in frames)
+            )
         ),
     )
 
@@ -227,7 +205,7 @@ def pack_render_frames(
     n_frames = min(len(stereo_frames), len(vcm_frames))
     if n_frames == 0:
         return b""
-    gain = speaker_gain if -_FINITE_BOUND < speaker_gain < _FINITE_BOUND else 0.0
+    gain = speaker_gain if math.isfinite(speaker_gain) else 0.0
     if fmt.sample_format == "float32":
         return _pack_render_float32(stereo_frames, vcm_frames, n_frames, ch, gain)
     return _pack_render_pcm16(stereo_frames, vcm_frames, n_frames, ch, gain)
@@ -248,8 +226,9 @@ def unpack_capture_float32_stereo(raw: bytes) -> list[tuple[float, float]]:
 def _extract_mix_format(client_ptr: int, ole32: Any) -> tuple[int, WasapiRenderFormat]:
     mix_ptr = ctypes.c_void_p()
     get_mix = _vtable_func(client_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
-    if int(get_mix(client_ptr, ctypes.byref(mix_ptr))) < 0 or not mix_ptr.value:
-        raise OSError("DualSense IAudioClient::GetMixFormat failed")
+    hr_mix = int(get_mix(client_ptr, ctypes.byref(mix_ptr)))
+    if hr_mix < 0 or not mix_ptr.value:
+        _raise_wasapi_hr("DualSense IAudioClient::GetMixFormat", hr_mix)
     try:
         wfx = ctypes.cast(mix_ptr.value, ctypes.POINTER(WaveFormatEx)).contents
         sub_bytes: bytes | None = None
@@ -349,12 +328,14 @@ class Win32WasapiLoopbackCapture:
                 if not self._event:
                     raise OSError("Failed to create WASAPI capture event handle")
                 set_evt = _vtable_func(self._client, 13, ctypes.c_long, ctypes.c_void_p)
-                if int(set_evt(self._client, self._event)) < 0:
-                    raise OSError("IAudioClient::SetEventHandle failed")
+                hr_evt = int(set_evt(self._client, self._event))
+                if hr_evt < 0:
+                    _raise_wasapi_hr("IAudioClient::SetEventHandle", hr_evt)
                 self._capture = _get_audio_service(self._client, IID_IAUDIO_CAPTURE_CLIENT)
                 self._bind_capture_vtable()
-                if int(_vtable_func(self._client, 10, ctypes.c_long)(self._client)) < 0:
-                    raise OSError("Loopback IAudioClient::Start failed")
+                hr_start = int(_vtable_func(self._client, 10, ctypes.c_long)(self._client))
+                if hr_start < 0:
+                    _raise_wasapi_hr("Loopback IAudioClient::Start", hr_start)
             finally:
                 # Release local COM pointers BEFORE self.close() calls CoUninitialize()
                 com_release(dev_ptr)
@@ -485,7 +466,7 @@ class Win32WasapiDualSenseRender:
         )
         hr_dev = int(get_dev(enum_ptr, target.endpoint_id, ctypes.byref(dev_ptr)))
         if hr_dev < 0 or not dev_ptr.value:
-            raise OSError("Failed to open DualSense IMMDevice")
+            _raise_wasapi_hr("IMMDeviceEnumerator::GetDevice", hr_dev)
         return int(dev_ptr.value)
 
     def open(self) -> WasapiRenderFormat:
@@ -513,8 +494,9 @@ class Win32WasapiDualSenseRender:
                 self._buf_frames = int(buf_sz.value)
                 self._render = _get_audio_service(self._client, IID_IAUDIO_RENDER_CLIENT)
                 self._bind_render_vtable()
-                if int(_vtable_func(self._client, 10, ctypes.c_long)(self._client)) < 0:
-                    raise OSError("DualSense render Start failed")
+                hr_start = int(_vtable_func(self._client, 10, ctypes.c_long)(self._client))
+                if hr_start < 0:
+                    _raise_wasapi_hr("DualSense render Start", hr_start)
                 return self._fmt
             finally:
                 # Release local COM pointers & CoTaskMem BEFORE self.close() calls CoUninitialize()

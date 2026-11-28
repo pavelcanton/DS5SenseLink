@@ -47,10 +47,10 @@ jobs:
         run: python -m pytest -q --no-cov tests/test_fuzz_properties.py
 
       - name: Run ruff
-        run: python -m ruff check src tests run.py
+        run: python -m ruff check src tests run.py scripts
 
       - name: Run mypy --strict
-        run: python -m mypy --strict --explicit-package-bases src tests run.py
+        run: python -m mypy --strict --explicit-package-bases src tests run.py scripts
 
       - name: Check Web UI app.js syntax
         run: node --check src/dualsense_bridge/web/static/app.js

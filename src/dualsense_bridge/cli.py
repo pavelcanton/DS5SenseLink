@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import os
 import sys
 import webbrowser
 from collections.abc import Sequence
@@ -17,6 +19,7 @@ from dualsense_bridge.audio.wasapi_com import (
     enumerate_wasapi_render_endpoints,
 )
 from dualsense_bridge.doctor.checks import run_diagnostics
+from dualsense_bridge.paths import is_frozen
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS
 from dualsense_bridge.transport import (
     ConnectionMode,
@@ -33,6 +36,48 @@ if TYPE_CHECKING:
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEFAULT_DSX_UDP_PORT = 6969
+_ENV_NO_BROWSER = "DUALSENSE_NO_BROWSER"
+_ENV_NO_PAUSE = "DUALSENSE_NO_PAUSE"
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _should_pause_on_error() -> bool:
+    if _env_flag(_ENV_NO_PAUSE):
+        return False
+    stdin = sys.stdin
+    return stdin is not None and hasattr(stdin, "isatty") and bool(stdin.isatty())
+
+
+def _maybe_pause_before_exit() -> None:
+    if not _should_pause_on_error():
+        return
+    print("\nPress Enter to close this window...", file=sys.stderr, flush=True)
+    with contextlib.suppress(EOFError, OSError, KeyboardInterrupt):
+        input()
+
+
+def _resolve_bound_port(site: web.TCPSite, requested_port: int) -> int:
+    """Return actual OS-assigned TCP port after TCPSite.start() (resolves --port 0)."""
+    if requested_port != 0:
+        return requested_port
+    server = getattr(site, "_server", None)
+    sockets = getattr(server, "sockets", None) or ()
+    if sockets:
+        sockname: object = sockets[0].getsockname()
+        if isinstance(sockname, tuple) and len(sockname) >= 2 and isinstance(sockname[1], int):
+            return sockname[1]
+    return requested_port
+
+
+def _resolve_cli_argv(argv: Sequence[str] | None) -> tuple[Sequence[str] | None, bool]:
+    """Default zero-arg frozen executable launches (double-click) to `serve`."""
+    if argv is None and is_frozen() and len(sys.argv) <= 1:
+        return ["serve"], True
+    return argv, False
 
 
 def _print_missing_dependency(exc: ModuleNotFoundError) -> int:
@@ -42,6 +87,7 @@ def _print_missing_dependency(exc: ModuleNotFoundError) -> int:
         "Run: py -m pip install -e .\n"
         "(Note: 'doctor' and 'probe-hid' work zero-install using Python stdlib only.)",
         file=sys.stderr,
+        flush=True,
     )
     return 1
 
@@ -172,10 +218,26 @@ async def _start_dsx_udp(
     try:
         bound_udp = await dsx.start()
     except OSError as exc:
-        print(f"WARNING: Could not bind DSX UDP port {udp_port}: {exc}", file=sys.stderr)
+        print(
+            f"WARNING: Could not bind DSX UDP port {udp_port}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         return None
-    print(f"DSX Legacy UDP Server listening on udp://127.0.0.1:{bound_udp}")
+    print(f"DSX Legacy UDP Server listening on udp://127.0.0.1:{bound_udp}", flush=True)
     return dsx
+
+
+def _announce_server_ready(
+    host: str, bound_port: int, product_name: str, *, open_browser: bool
+) -> str:
+    host_url = f"[{host}]" if ":" in host else host
+    url = f"http://{host_url}:{bound_port}"
+    print(f"DualSense Bridge Workbench running at {url} ({product_name})", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
+    if open_browser:
+        webbrowser.open(url)
+    return url
 
 
 async def _run_serve(
@@ -208,14 +270,13 @@ async def _run_serve(
         await runner.setup()
         site = web.TCPSite(runner, host=host, port=port)
         await site.start()
-        host_url = f"[{host}]" if ":" in host else host
-        url = f"http://{host_url}:{port}"
-        print(f"DualSense Bridge Workbench running at {url} ({transport.device_info.product_name})")
-        print("Press Ctrl+C to stop.")
-        if open_browser:
-            webbrowser.open(url)
-        stop_event = asyncio.Event()
-        await stop_event.wait()
+        _announce_server_ready(
+            host,
+            _resolve_bound_port(site, port),
+            transport.device_info.product_name,
+            open_browser=open_browser,
+        )
+        await asyncio.Event().wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
@@ -271,7 +332,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_serve_cli(args: argparse.Namespace) -> int:
+def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) -> int:
+    open_browser = not bool(args.no_browser) and not _env_flag(_ENV_NO_BROWSER)
+    exit_code = 0
     try:
         asyncio.run(
             _run_serve(
@@ -280,30 +343,45 @@ def _run_serve_cli(args: argparse.Namespace) -> int:
                 udp_port=args.udp_port,
                 prefer_mock=bool(args.mock),
                 wire_mode=args.wire_mode,
-                open_browser=not bool(args.no_browser),
+                open_browser=open_browser,
             )
         )
     except KeyboardInterrupt:
         return 0
     except ModuleNotFoundError as exc:
-        return _print_missing_dependency(exc)
+        exit_code = _print_missing_dependency(exc)
     except ValueError as exc:
-        print(f"ERROR: {exc}\nHint: Use --host 127.0.0.1 (loopback only).", file=sys.stderr)
-        return 2
+        print(
+            f"ERROR: {exc}\nHint: Use --host 127.0.0.1 (loopback only).",
+            file=sys.stderr,
+            flush=True,
+        )
+        exit_code = 2
     except OSError as exc:
         alt_port = args.port + 1 if 1 <= args.port < 65535 else 8766
         print(
             f"ERROR: Could not bind Web UI on http://{args.host}:{args.port}: {exc}\n"
             f"Hint: Port {args.port} may already be in use. Retry with --port {alt_port}.",
             file=sys.stderr,
+            flush=True,
         )
-        return 1
-    return 0
+        exit_code = 1
+    except Exception as exc:
+        print(
+            f"ERROR: DualSense Bridge failed to start: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        exit_code = 1
+    if exit_code != 0 and pause_on_error:
+        _maybe_pause_before_exit()
+    return exit_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    effective_argv, double_clicked = _resolve_cli_argv(argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(effective_argv)
     if args.command == "doctor":
         return _cmd_doctor(as_json=bool(args.json))
     if args.command == "probe-hid":
@@ -311,5 +389,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "trigger-test":
         return _cmd_trigger_test(args.preset, args.side, prefer_mock=bool(args.mock))
     if args.command == "serve":
-        return _run_serve_cli(args)
+        return _run_serve_cli(args, pause_on_error=double_clicked)
     return 0

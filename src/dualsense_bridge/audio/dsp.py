@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from dualsense_bridge.protocol.constants import USB_AUDIO_SAMPLE_RATE
 
 EPSILON: float = 1e-9
-_FINITE_BOUND: float = 1.79e308
 _STATE_SAFE_BOUND: float = 1e300
 
 
@@ -154,13 +153,13 @@ class BiquadFilter:
 
     def process_sample(self, x: float) -> float:
         """Filter a single sample (sanitizing non-finite input to prevent register poisoning)."""
-        bound = _FINITE_BOUND
-        if not (-bound < x < bound):
+        isfinite = math.isfinite
+        if not isfinite(x):
             x = 0.0
         y = self._b0 * x + self._z1
         z1 = self._b1 * x - self._a1 * y + self._z2
         z2 = self._b2 * x - self._a2 * y
-        if not (-bound < y < bound and -bound < z1 < bound and -bound < z2 < bound):
+        if not (isfinite(y) and isfinite(z1) and isfinite(z2)):
             self._z1 = 0.0
             self._z2 = 0.0
             return 0.0
@@ -170,13 +169,15 @@ class BiquadFilter:
 
 
 def _clamp_unit_sample(value: float) -> float:
-    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
+    if not math.isfinite(value):
         return 0.0
     return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
 
 
 def soft_clip_boost(sample: float, boost_linear: float) -> float:
-    """Apply linear boost followed by smooth tanh soft clipping bounded to (-1.0, 1.0)."""
+    """Apply linear boost followed by smooth tanh soft clipping bounded to [-1.0, 1.0]."""
+    if not math.isfinite(sample) or not math.isfinite(boost_linear):
+        return 0.0
     return math.tanh(sample * boost_linear)
 
 
@@ -290,12 +291,12 @@ class ClickProofMicDsp:
         open_sq, close_sq = self._open_hop_sq, self._close_hop_sq
         gate_open, gain = self._gate_open, self._current_gain
         closed_gain, open_step, close_step = self._closed_gain, self._open_step, self._close_step
-        boost, tanh, bound = self._boost_linear, math.tanh, _FINITE_BOUND
+        boost, tanh, isfinite = self._boost_linear, math.tanh, math.isfinite
         in_sq = out_sq = peak = 0.0
         output: list[float] = []
         out_append = output.append
         for x in samples:
-            raw = (1.0 if x > 1.0 else (-1.0 if x < -1.0 else x)) if -bound < x < bound else 0.0
+            raw = (1.0 if x > 1.0 else (-1.0 if x < -1.0 else x)) if isfinite(x) else 0.0
             in_sq += raw * raw
             filtered = b0 * raw + z1
             z1 = b1 * raw - a1 * filtered + z2

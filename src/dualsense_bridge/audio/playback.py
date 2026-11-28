@@ -6,10 +6,9 @@ import array
 import base64
 import binascii
 import ctypes
-import io
+import math
 import struct
 import sys
-import wave
 from dataclasses import dataclass
 from typing import Literal
 
@@ -26,6 +25,16 @@ _U8_VAL_LUT: tuple[float, ...] = tuple((b - 128) / 128.0 for b in range(256))
 _U8_MONO_LUT: tuple[tuple[float, float], ...] = tuple((v, v) for v in _U8_VAL_LUT)
 _INV_I16: float = 1.0 / 32768.0
 _INV_I24: float = 1.0 / 8_388_608.0
+_INV_I32: float = 1.0 / 2_147_483_648.0
+_WAV_FMT_PCM: int = 0x0001
+_WAV_FMT_IEEE_FLOAT: int = 0x0003
+_WAV_FMT_EXTENSIBLE: int = 0xFFFE
+_KSDATAFORMAT_PCM_GUID: bytes = bytes.fromhex("0100000000001000800000aa00389b71")
+_KSDATAFORMAT_FLOAT_GUID: bytes = bytes.fromhex("0300000000001000800000aa00389b71")
+_EXTENSIBLE_SUBFORMATS: dict[bytes, int] = {
+    _KSDATAFORMAT_PCM_GUID: _WAV_FMT_PCM,
+    _KSDATAFORMAT_FLOAT_GUID: _WAV_FMT_IEEE_FLOAT,
+}
 
 LoopbackMode = Literal["process_loopback", "system_loopback_fallback", "unavailable"]
 
@@ -53,7 +62,7 @@ class AudioEndpointInfo:
 
 @dataclass(frozen=True, slots=True)
 class PcmAudioBuffer:
-    """Decoded 16-bit PCM audio payload normalized into stereo float frames."""
+    """Decoded PCM/float audio payload normalized into stereo float frames."""
 
     sample_rate: int
     channels: int
@@ -102,7 +111,9 @@ def decode_base64_audio(
     max_bytes: int = MAX_BASE64_AUDIO_BYTES,
     default_sample_rate: int = USB_AUDIO_SAMPLE_RATE,
 ) -> PcmAudioBuffer:
-    """Safely decode a base64 WAV (8/16/24-bit PCM) or raw 16-bit stereo PCM payload."""
+    """Safely decode a base64 WAV (8/16/24/32-bit PCM, 32-bit IEEE float,
+    WAVEFORMATEXTENSIBLE, and multi-channel stereo downmix) or raw 16-bit stereo PCM.
+    """
     if max_bytes <= 0:
         raise ValueError(f"max_bytes must be positive, got {max_bytes}")
     if default_sample_rate <= 0:
@@ -124,22 +135,57 @@ def decode_base64_audio(
     return _decode_raw_pcm(raw, sample_rate=default_sample_rate, channels=2, sampwidth=2)
 
 
+def _parse_wav_chunks(raw: bytes) -> tuple[bytes, bytes]:
+    fmt_chunk: bytes | None = None
+    data_chunk: bytes | None = None
+    offset = 12
+    total = len(raw)
+    while offset + 8 <= total:
+        fourcc = raw[offset : offset + 4]
+        chunk_size = struct.unpack_from("<I", raw, offset + 4)[0]
+        payload_start = offset + 8
+        payload_end = payload_start + chunk_size
+        if fourcc == b"data":
+            data_chunk = raw[payload_start : min(total, payload_end)]
+        elif payload_end > total:
+            break
+        elif fourcc == b"fmt ":
+            fmt_chunk = raw[payload_start:payload_end]
+        if fmt_chunk is not None and data_chunk is not None:
+            return fmt_chunk, data_chunk
+        offset = payload_end + (chunk_size & 1)
+    raise ValueError("Invalid WAV audio payload: missing fmt or data chunk")
+
+
 def _decode_wav_bytes(raw: bytes) -> PcmAudioBuffer:
-    try:
-        with wave.open(io.BytesIO(raw), "rb") as wf:
-            channels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            sample_rate = wf.getframerate()
-            frames = wf.readframes(wf.getnframes())
-    except (wave.Error, EOFError, struct.error, RuntimeError) as exc:
-        raise ValueError("Invalid WAV audio payload") from exc
-    if sampwidth not in (1, 2, 3):
-        raise ValueError(f"Only 8/16/24-bit PCM WAV is supported, got {sampwidth * 8}-bit")
-    if channels not in (1, 2):
-        raise ValueError(f"Only mono or stereo WAV is supported, got {channels} channels")
+    fmt_chunk, data_chunk = _parse_wav_chunks(raw)
+    if len(fmt_chunk) < 16:
+        raise ValueError("Invalid WAV audio payload: truncated fmt chunk")
+    fmt_tag, channels, sample_rate, _byte_rate, _block_align, bits = struct.unpack_from(
+        "<HHIIHH", fmt_chunk, 0
+    )
+    eff_tag = (
+        _EXTENSIBLE_SUBFORMATS.get(fmt_chunk[24:40], 0)
+        if fmt_tag == _WAV_FMT_EXTENSIBLE
+        else fmt_tag
+    )
+    if eff_tag not in (_WAV_FMT_PCM, _WAV_FMT_IEEE_FLOAT):
+        raise ValueError(f"Invalid WAV audio payload: unsupported format tag 0x{fmt_tag:04X}")
+    if channels <= 0:
+        raise ValueError(f"Invalid WAV channel count: {channels}")
     if sample_rate <= 0:
         raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
-    return _decode_raw_pcm(frames, sample_rate=sample_rate, channels=channels, sampwidth=sampwidth)
+    is_float = eff_tag == _WAV_FMT_IEEE_FLOAT
+    valid_bits = (32,) if is_float else (8, 16, 24, 32)
+    if bits not in valid_bits:
+        raise ValueError(f"Unsupported WAV bit depth: {bits}-bit")
+    return _decode_raw_pcm(
+        data_chunk,
+        sample_rate=sample_rate,
+        channels=channels,
+        sampwidth=bits // 8,
+        is_float=is_float,
+    )
 
 
 def _decode_24bit_samples(data: bytes) -> list[float]:
@@ -152,8 +198,56 @@ def _decode_24bit_samples(data: bytes) -> list[float]:
     return out
 
 
+def _decode_pcm_samples(data: bytes, sampwidth: int, is_float: bool) -> list[float]:
+    if is_float:
+        f_arr = array.array("f")
+        f_arr.frombytes(data)
+        if sys.byteorder != "little":
+            f_arr.byteswap()
+        isfinite = math.isfinite
+        return [
+            (1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) if isfinite(s) else 0.0 for s in f_arr
+        ]
+    if sampwidth == 2:
+        h_arr = array.array("h")
+        h_arr.frombytes(data)
+        if sys.byteorder != "little":
+            h_arr.byteswap()
+        inv16 = _INV_I16
+        return [s * inv16 for s in h_arr]
+    if sampwidth == 3:
+        return _decode_24bit_samples(data)
+    i_arr = array.array("i")
+    i_arr.frombytes(data)
+    if sys.byteorder != "little":
+        i_arr.byteswap()
+    inv32 = _INV_I32
+    return [s * inv32 for s in i_arr]
+
+
+def _fold_channels_to_stereo(vals: list[float], channels: int) -> tuple[tuple[float, float], ...]:
+    if channels == 1:
+        return tuple(zip(vals, vals, strict=True))
+    if channels == 2:
+        return tuple(zip(vals[0::2], vals[1::2], strict=True))
+    inv_l = 1.0 / ((channels + 1) // 2)
+    inv_r = 1.0 / (channels // 2)
+    return tuple(
+        (
+            sum(vals[i : i + channels : 2]) * inv_l,
+            sum(vals[i + 1 : i + channels : 2]) * inv_r,
+        )
+        for i in range(0, len(vals), channels)
+    )
+
+
 def _decode_raw_pcm(
-    raw: bytes, *, sample_rate: int, channels: int, sampwidth: int
+    raw: bytes,
+    *,
+    sample_rate: int,
+    channels: int,
+    sampwidth: int,
+    is_float: bool = False,
 ) -> PcmAudioBuffer:
     frame_bytes = channels * sampwidth
     usable_len = (len(raw) // frame_bytes) * frame_bytes
@@ -165,24 +259,11 @@ def _decode_raw_pcm(
         if channels == 1:
             stereo = tuple(map(_U8_MONO_LUT.__getitem__, data))
         else:
-            vals = list(map(_U8_VAL_LUT.__getitem__, data))
-            stereo = tuple(zip(vals[0::2], vals[1::2], strict=True))
+            stereo = _fold_channels_to_stereo(list(map(_U8_VAL_LUT.__getitem__, data)), channels)
         return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=stereo)
 
-    if sampwidth == 2:
-        arr = array.array("h")
-        arr.frombytes(data)
-        if sys.byteorder != "little":
-            arr.byteswap()
-        inv16 = _INV_I16
-        vals = [s * inv16 for s in arr]
-    else:
-        vals = _decode_24bit_samples(data)
-
-    if channels == 1:
-        stereo = tuple(zip(vals, vals, strict=True))
-    else:
-        stereo = tuple(zip(vals[0::2], vals[1::2], strict=True))
+    vals = _decode_pcm_samples(data, sampwidth, is_float)
+    stereo = _fold_channels_to_stereo(vals, channels)
     return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=stereo)
 
 

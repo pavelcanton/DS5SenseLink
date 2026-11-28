@@ -550,12 +550,11 @@ class Win32HidTransport:
             )
             err = 0 if ok else self._get_last_error()
             return ok, int(transferred.value), err
-        if wait_res == _WAIT_TIMEOUT:
-            # Must cancel and wait for completion before freeing buffer/OVERLAPPED!
-            k32.CancelIoEx(handle, ctypes.byref(ol))
-            k32.GetOverlappedResult(handle, ctypes.byref(ol), ctypes.byref(transferred), True)
-            return False, 0, _WAIT_TIMEOUT
-        return False, 0, self._get_last_error()
+        err = _WAIT_TIMEOUT if wait_res == _WAIT_TIMEOUT else self._get_last_error()
+        # Must cancel and wait for completion before freeing buffer/OVERLAPPED!
+        k32.CancelIoEx(handle, ctypes.byref(ol))
+        k32.GetOverlappedResult(handle, ctypes.byref(ol), ctypes.byref(transferred), True)
+        return False, 0, err
 
     def _read_raw_once(
         self, handle: int, k32: Any, read_event: int, timeout_ms: int

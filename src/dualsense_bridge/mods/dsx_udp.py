@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import ipaddress
 import json
 import logging
 import math
@@ -435,6 +436,30 @@ def _dispatch_rumble_or_haptics(
     engine.run_haptics_pipeline([], rumble_left=left, rumble_right=right)
 
 
+def _is_loopback_peer(host: str) -> bool:
+    """Return True iff host is a valid loopback IP (127.0.0.0/8, ::1, or ::ffff:127.x)."""
+    clean = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return ip.is_loopback
+
+
+def _validate_controller_index(params: list[Any], *, allow_missing: bool = False) -> None:
+    if not params:
+        if allow_missing:
+            return
+        raise ValueError("Missing DSX controllerIndex at Parameters[0]")
+    ctrl = params[0]
+    if isinstance(ctrl, bool) or not isinstance(ctrl, int) or ctrl != 0:
+        raise ValueError(
+            f"Unsupported DSX controllerIndex {ctrl!r}: only controller 0 is supported"
+        )
+
+
 def _dispatch_instruction(
     instr: DsxInstructionModel,
     engine: DualSenseWorkbenchEngine,
@@ -446,6 +471,9 @@ def _dispatch_instruction(
     p = instr.parameters
     if itype == DsxInstructionType.INVALID:
         return None
+    _validate_controller_index(
+        p, allow_missing=(itype == DsxInstructionType.GET_CONTROLLER_STATUS)
+    )
     if itype in (
         DsxInstructionType.TRIGGER_UPDATE,
         DsxInstructionType.RGB_UPDATE,
@@ -463,7 +491,9 @@ def _dispatch_instruction(
         _dispatch_rumble_or_haptics(itype, p, engine, ttl_seconds)
         return None
     if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
-        b64_payload = str(p[1]) if len(p) > 1 else ""
+        if len(p) < 2 or not isinstance(p[1], str):
+            raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
+        b64_payload = p[1]
         if on_base64_audio is not None:
             on_base64_audio(b64_payload)
         else:
@@ -482,7 +512,7 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         reply = self._server.handle_datagram(data, addr)
-        if reply is not None and self._transport is not None:
+        if reply is not None and self._transport is not None and _is_loopback_peer(addr[0]):
             try:
                 self._transport.sendto(reply, addr)
             except OSError as exc:
@@ -528,6 +558,8 @@ class DsxUdpServer:
         return self._transport is not None
 
     async def start(self) -> int:
+        if self.is_running and self._bound_port is not None:
+            return self._bound_port
         loop = asyncio.get_running_loop()
         transport, _ = await loop.create_datagram_endpoint(
             lambda: _DsxDatagramProtocol(self),
@@ -570,6 +602,7 @@ class DsxUdpServer:
             try:
                 await asyncio.to_thread(self._engine.process_base64_haptic_audio, payload)
             except (ValueError, TypeError, OSError) as exc:
+                self._packets_rejected += 1
                 _LOGGER.debug(
                     "DSX async Type 10 audio processing failed: %s",
                     scrub_windows_paths(str(exc)),
@@ -578,6 +611,21 @@ class DsxUdpServer:
     def handle_datagram(self, data: bytes, addr: tuple[str, int]) -> bytes | None:
         self._packets_received += 1
         self._last_packet_ts = round(time.time(), 3)
+        if not _is_loopback_peer(addr[0]):
+            self._packets_rejected += 1
+            err_msg = f"Rejected non-loopback DSX UDP peer: {addr[0]}"
+            _LOGGER.warning("%s:%s", err_msg, addr[1])
+            self._recent_events.appendleft(
+                {
+                    "ts": self._last_packet_ts,
+                    "peer": f"{addr[0]}:{addr[1]}",
+                    "bytes": len(data),
+                    "applied": 0,
+                    "blocked_opcodes": 0,
+                    "errors": [err_msg],
+                }
+            )
+            return None
         result = process_dsx_packet(
             data,
             self._engine,

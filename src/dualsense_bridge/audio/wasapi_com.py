@@ -7,11 +7,17 @@ import logging
 import sys
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 logger = logging.getLogger(__name__)
 
 DUALSENSE_INSTANCE_MARKERS: tuple[str, ...] = ("vid_054c&pid_0ce6", "vid_054c&pid_0df2")
+AUDCLNT_E_DEVICE_INVALIDATED: int = 0x88890004
+AUDCLNT_E_SERVICE_NOT_RUNNING: int = 0x88890010
+_INVALIDATED_HRESULTS: frozenset[int] = frozenset(
+    {AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING}
+)
+_MAX_COM_VTABLE_SLOT: int = 64
 
 COINIT_MULTITHREADED = 0x0
 CLSCTX_ALL = 0x17
@@ -177,10 +183,26 @@ def is_dualsense_instance_id(instance_id: str) -> bool:
     return any(marker in lower for marker in DUALSENSE_INSTANCE_MARKERS)
 
 
+class WasapiDeviceInvalidatedError(OSError):
+    """Raised when Windows Core Audio invalidates an endpoint (0x88890004 / 0x88890010)."""
+
+    def __init__(self, message: str, *, hresult: int = AUDCLNT_E_DEVICE_INVALIDATED) -> None:
+        super().__init__(message)
+        self.hresult: int = hresult & 0xFFFFFFFF
+
+
+def _raise_wasapi_hr(action: str, hr: int) -> NoReturn:
+    code = hr & 0xFFFFFFFF
+    msg = f"{action} failed: 0x{code:08X}"
+    if code in _INVALIDATED_HRESULTS:
+        raise WasapiDeviceInvalidatedError(msg, hresult=code)
+    raise OSError(msg)
+
+
 def _vtable_func(com_ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
     if not com_ptr:
         raise OSError("Null COM interface pointer")
-    if slot < 0:
+    if slot < 0 or slot >= _MAX_COM_VTABLE_SLOT:
         raise OSError(f"Invalid COM vtable slot {slot}")
     vtable_ptr = ctypes.cast(com_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value
     if not vtable_ptr:
@@ -302,7 +324,7 @@ def _create_device_enumerator(ole32: Any) -> int:
         )
     )
     if hr < 0 or not enum_ptr.value:
-        raise OSError(f"CoCreateInstance(MMDeviceEnumerator) failed: 0x{hr & 0xFFFFFFFF:08X}")
+        _raise_wasapi_hr("CoCreateInstance(MMDeviceEnumerator)", hr)
     return int(enum_ptr.value)
 
 
@@ -323,7 +345,7 @@ def _activate_audio_client(dev_ptr: int) -> int:
         )
     )
     if hr < 0 or not client_ptr.value:
-        raise OSError(f"IMMDevice::Activate(IAudioClient) failed: 0x{hr & 0xFFFFFFFF:08X}")
+        _raise_wasapi_hr("IMMDevice::Activate(IAudioClient)", hr)
     return int(client_ptr.value)
 
 
@@ -334,7 +356,7 @@ def _get_audio_service(client_ptr: int, riid: ComGuid) -> int:
     )
     hr = int(get_svc(client_ptr, ctypes.byref(riid), ctypes.byref(svc_ptr)))
     if hr < 0 or not svc_ptr.value:
-        raise OSError(f"IAudioClient::GetService failed: 0x{hr & 0xFFFFFFFF:08X}")
+        _raise_wasapi_hr("IAudioClient::GetService", hr)
     return int(svc_ptr.value)
 
 
@@ -358,7 +380,7 @@ def _init_wasapi_client(
         )
     )
     if hr < 0:
-        raise OSError(f"IAudioClient::Initialize failed: 0x{hr & 0xFFFFFFFF:08X}")
+        _raise_wasapi_hr("IAudioClient::Initialize", hr)
 
 
 def enter_pro_audio_mmcss() -> int | None:

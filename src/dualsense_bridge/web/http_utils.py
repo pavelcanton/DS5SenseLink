@@ -31,9 +31,19 @@ class UnsupportedMediaTypeError(Exception):
     """Raised when a JSON endpoint receives a non-JSON Content-Type."""
 
 
+class PayloadTooLargeError(ValueError):
+    """Raised when a JSON request body exceeds the maximum allowed byte cap (HTTP 413)."""
+
+
 def error_json(message: str, status: int = 400) -> web.Response:
     """Build a uniform JSON error envelope."""
     return web.json_response({"ok": False, "error": message}, status=status)
+
+
+def error_response_for(exc: BaseException, *, status: int = 400) -> web.Response:
+    """Build a sanitized JSON error response, preserving HTTP 413 for oversized bodies."""
+    http_status = 413 if isinstance(exc, PayloadTooLargeError) else status
+    return error_json(sanitize_error_message(exc), status=http_status)
 
 
 def _scrub_paths(text: str) -> str:
@@ -90,10 +100,10 @@ async def read_json_text(request: web.Request) -> str:
     """Validate JSON Content-Type, enforce body size cap, and decode UTF-8 text."""
     require_json_content_type(request)
     if request.content_length is not None and request.content_length > MAX_JSON_BODY_BYTES:
-        raise ValueError("Request body exceeds 512 KiB limit")
+        raise PayloadTooLargeError("Request body exceeds 512 KiB limit")
     raw = await request.read()
     if len(raw) > MAX_JSON_BODY_BYTES:
-        raise ValueError("Request body exceeds 512 KiB limit")
+        raise PayloadTooLargeError("Request body exceeds 512 KiB limit")
     return raw.decode("utf-8")
 
 

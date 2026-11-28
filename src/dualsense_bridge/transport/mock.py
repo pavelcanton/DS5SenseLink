@@ -57,6 +57,7 @@ class MockDualSenseTransport:
         self._bt_audio_pkt = 0
         self._bt_primed = False
         self._bt_haptics_count = 0
+        self._next_sequence = 0
         self._state = InputState(
             battery_raw=9,
             battery_percent=90,
@@ -175,9 +176,11 @@ class MockDualSenseTransport:
                 self._bt_seq = (self._bt_seq + 1) & 0x0F
             else:
                 raw = build_usb_output_report(command)
+            seq = self._next_sequence
+            self._next_sequence += 1
             self._history.append(
                 SentReportRecord(
-                    sequence=len(self._history),
+                    sequence=seq,
                     mode=self._wire_mode,
                     command=command,
                     raw_bytes=raw,
@@ -201,9 +204,11 @@ class MockDualSenseTransport:
             self._bt_seq = 2
             self._bt_audio_pkt = 0
             self._bt_primed = True
+            seq = self._next_sequence
+            self._next_sequence += 1
             self._history.append(
                 SentReportRecord(
-                    sequence=len(self._history),
+                    sequence=seq,
                     mode="bluetooth",
                     command=prime_cmd,
                     raw_bytes=raw,

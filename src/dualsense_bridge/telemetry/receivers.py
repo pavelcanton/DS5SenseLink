@@ -35,7 +35,10 @@ DEFAULT_BEAMNG_PORT = 4444
 MAX_UDP_DRAIN_PER_TICK = 64
 
 AC_SHM_NAME = r"Local\acpmf_physics"
+AC_GRAPHICS_SHM_NAME = r"Local\acpmf_graphics"
 AC_EVO_SHM_NAME = r"Local\acevo_pmf_physics"
+AC_GRAPHICS_MIN_LEN = 8
+AC_STATUS_LIVE = 2
 _FILE_MAP_READ = 0x0004
 _ABSENT_SHM_PROBE_INTERVAL_S = 0.5  # ~2 Hz probe when racing sim is not running
 
@@ -169,8 +172,11 @@ class _PersistentWin32ShmView:
             self.close()
             return None
 
-    def close(self) -> None:
-        """Unmap view and close handle cleanly."""
+    def close(self, *, defer_probe: bool = False, now: float | None = None) -> None:
+        """Unmap view and close handle cleanly, optionally throttling the next probe."""
+        if defer_probe:
+            ts = time.monotonic() if now is None else now
+            self._next_probe_at = ts + self._absent_probe_interval_s
         view, handle = self._view, self._handle
         self._view = None
         self._handle = None
@@ -224,6 +230,7 @@ class TelemetryManager:
         self._use_persistent_shm: bool = shm_reader is read_win32_shared_memory
         self._shm_views: dict[str, _PersistentWin32ShmView] = {
             "ac_acc": _PersistentWin32ShmView(AC_SHM_NAME, AC_PHYSICS_FULL_LEN),
+            "ac_acc_graphics": _PersistentWin32ShmView(AC_GRAPHICS_SHM_NAME, AC_GRAPHICS_MIN_LEN),
             "ac_evo": _PersistentWin32ShmView(AC_EVO_SHM_NAME, AC_PHYSICS_FULL_LEN),
         }
         self._f1_assembler = F1TelemetryAssembler()
@@ -329,6 +336,25 @@ class TelemetryManager:
             self._dispatch_frame(frame)
         return frame
 
+    def _ingest_udp_batch(self, name: str, packets: list[bytes]) -> TelemetryFrame | None:
+        if name == "f1":
+            # Track F1 frame locally so ignored F1 packets never re-dispatch Forza/BeamNG
+            f1_latest: TelemetryFrame | None = None
+            for pkt in packets:
+                f = self._f1_assembler.ingest(pkt)
+                if f is not None:
+                    f1_latest = f
+            if f1_latest is not None:
+                self._dispatch_frame(f1_latest)
+            return f1_latest
+        # Scan newest to oldest so a trailing malformed datagram cannot drop a valid frame
+        src: Literal["forza", "beamng"] = "forza" if name == "forza" else "beamng"
+        for pkt in reversed(packets):
+            f = self.ingest_raw_udp(src, pkt)
+            if f is not None:
+                return f
+        return None
+
     def poll_once(self) -> TelemetryFrame | None:
         """Drain UDP queues (up to 64 packets each) and poll AC/ACC/AC EVO shared memory."""
         latest: TelemetryFrame | None = None
@@ -336,22 +362,9 @@ class TelemetryManager:
             packets = drain_udp_socket(sock, MAX_UDP_DRAIN_PER_TICK)
             if not packets:
                 continue
-            if name == "f1":
-                # Track F1 frame locally so ignored F1 packets never re-dispatch Forza/BeamNG
-                f1_latest: TelemetryFrame | None = None
-                for pkt in packets:
-                    f = self._f1_assembler.ingest(pkt)
-                    if f is not None:
-                        f1_latest = f
-                if f1_latest is not None:
-                    self._dispatch_frame(f1_latest)
-                    latest = f1_latest
-            else:
-                # Keep newest packet to minimize trigger latency
-                src: Literal["forza", "beamng"] = "forza" if name == "forza" else "beamng"
-                f = self.ingest_raw_udp(src, packets[-1])
-                if f is not None:
-                    latest = f
+            frame = self._ingest_udp_batch(name, packets)
+            if frame is not None:
+                latest = frame
         shm_frame = self._poll_shared_memory()
         return shm_frame or latest
 
@@ -365,10 +378,28 @@ class TelemetryManager:
         self._dispatch_frame(pause_frame)
         return pause_frame
 
-    def _read_sim_shm(self, src: str, shm_name: str) -> bytes | None:
+    def _read_sim_shm(
+        self, view_key: str, shm_name: str, size: int = AC_PHYSICS_FULL_LEN
+    ) -> bytes | None:
         if self._use_persistent_shm:
-            return self._shm_views[src].read()
-        return self._shm_reader(shm_name, AC_PHYSICS_FULL_LEN)
+            return self._shm_views[view_key].read()
+        return self._shm_reader(shm_name, size)
+
+    def _close_persistent_shm(self, src: str) -> None:
+        if not self._use_persistent_shm:
+            return
+        self._shm_views[src].close(defer_probe=True)
+        if src == "ac_acc":
+            self._shm_views["ac_acc_graphics"].close(defer_probe=True)
+
+    def _is_ac_graphics_paused(self, src: str) -> bool:
+        if src != "ac_acc":
+            return False
+        raw = self._read_sim_shm("ac_acc_graphics", AC_GRAPHICS_SHM_NAME, AC_GRAPHICS_MIN_LEN)
+        if raw is None or len(raw) < AC_GRAPHICS_MIN_LEN:
+            return False
+        status = int.from_bytes(raw[4:8], "little", signed=True)
+        return status != AC_STATUS_LIVE
 
     def _poll_shared_memory(self) -> TelemetryFrame | None:
         for src, shm_name, parser in (
@@ -381,10 +412,10 @@ class TelemetryManager:
                     return self._emit_ac_pause(src)
                 continue
             pkt_id = int.from_bytes(raw[:4], "little", signed=True)
-            if pkt_id <= 0:
-                if self._use_persistent_shm:
-                    # Release refcount while sim is paused/exiting so kernel section can close
-                    self._shm_views[src].close()
+            if pkt_id <= 0 or self._is_ac_graphics_paused(src):
+                if pkt_id <= 0:
+                    # Release refcount while sim is paused/exiting and throttle reopen probes
+                    self._close_persistent_shm(src)
                 if self._last_ac_pkt_id[src] > 0:
                     return self._emit_ac_pause(src)
                 continue

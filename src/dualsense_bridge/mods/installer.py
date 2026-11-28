@@ -11,11 +11,13 @@ import os
 import pathlib
 import shutil
 import stat
+import sys
 import threading
 import time
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from typing import Any
 
 from dualsense_bridge.mods.catalog import is_windows_reserved_name, sanitize_mod_id
 from dualsense_bridge.mods.downloader import (
@@ -24,6 +26,11 @@ from dualsense_bridge.mods.downloader import (
     atomic_write_json,
     get_mod_stage_lock,
     sanitize_filename,
+)
+from dualsense_bridge.paths import (
+    default_mods_backup_dir,
+    default_mods_staging_dir,
+    is_frozen,
 )
 
 MAX_ZIP_UPLOAD_BYTES: int = 100 * 1024 * 1024  # 100 MiB upload cap
@@ -175,6 +182,8 @@ def _get_protected_roots(extra_blocked_roots: Sequence[pathlib.Path] = ()) -> li
         pathlib.Path(__file__).resolve().parents[2],
         pathlib.Path.cwd().resolve(),
     ]
+    if is_frozen():
+        roots.append(pathlib.Path(sys.executable).resolve().parent)
     for env_key in ("SystemRoot", "WINDIR", "ProgramData", "APPDATA"):
         val = os.environ.get(env_key, "").strip()
         if val:
@@ -216,10 +225,49 @@ def _validate_zip_member_relpath(raw_name: str, target_root: pathlib.Path) -> pa
     return rel
 
 
+_RMTREE_ERR_ARG = "onexc" if sys.version_info >= (3, 12) else "onerror"
+
+
 def _make_writable(path: pathlib.Path) -> None:
     if path.exists():
         with contextlib.suppress(OSError):
             os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+
+
+def _handle_rmtree_readonly(func: Callable[..., Any], path: str, _exc_info: object) -> None:
+    with contextlib.suppress(OSError):
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+
+
+def _safe_rmtree(path: pathlib.Path) -> None:
+    if not path.exists():
+        return
+    kwargs: dict[str, Any] = {_RMTREE_ERR_ARG: _handle_rmtree_readonly}
+    shutil.rmtree(path, **kwargs)
+
+
+def _has_blocked_zip_extension(rel: pathlib.Path) -> bool:
+    candidates = {rel.name.lower(), rel.suffix.lower(), *(s.lower() for s in rel.suffixes)}
+    return not candidates.isdisjoint(_BLOCKED_ZIP_EXTENSIONS)
+
+
+def _ensure_parent_dirs(
+    directory: pathlib.Path,
+    stop_root: pathlib.Path,
+    created_dirs: list[pathlib.Path],
+) -> None:
+    missing: list[pathlib.Path] = []
+    cur = directory
+    while cur != stop_root and cur.is_relative_to(stop_root) and not cur.exists():
+        missing.append(cur)
+        cur = cur.parent
+    if not missing:
+        directory.mkdir(parents=True, exist_ok=True)
+        return
+    for new_dir in reversed(missing):
+        new_dir.mkdir()
+        created_dirs.append(new_dir)
 
 
 def _assert_no_symlink_target(target_root: pathlib.Path, rel: pathlib.Path) -> None:
@@ -271,6 +319,7 @@ def _rollback_changes(
     backup_files_dir: pathlib.Path,
     created: list[str],
     backed_up: list[str],
+    created_dirs: Sequence[pathlib.Path] = (),
 ) -> tuple[int, int]:
     removed_count = 0
     restored_count = 0
@@ -296,6 +345,9 @@ def _rollback_changes(
             _make_writable(target)
             shutil.copy2(bkp, target)
             restored_count += 1
+    for created_dir in reversed(created_dirs):
+        with contextlib.suppress(OSError):
+            created_dir.rmdir()
     return removed_count, restored_count
 
 
@@ -388,7 +440,7 @@ def inspect_zip_members(
         if total_size > max_uncompressed_bytes:
             raise ValueError("ZIP archive exceeds decompressed size cap (zip-bomb guard)")
         rel = _validate_zip_member_relpath(info.filename, target_root)
-        if rel.suffix.lower() in _BLOCKED_ZIP_EXTENSIONS:
+        if _has_blocked_zip_extension(rel):
             raise ValueError(
                 f"Dangerous executable or script file blocked in game mod ZIP: {info.filename!r}"
             )
@@ -409,8 +461,8 @@ class ModInstaller:
         backup_root: pathlib.Path | None = None,
         max_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES,
     ) -> None:
-        self._staging_root = (staging_root or pathlib.Path("downloads/mods")).resolve()
-        self._backup_root = (backup_root or pathlib.Path("downloads/backups")).resolve()
+        self._staging_root = (staging_root or default_mods_staging_dir()).resolve()
+        self._backup_root = (backup_root or default_mods_backup_dir()).resolve()
         self._max_uncompressed_bytes = max_uncompressed_bytes
         self._lock = threading.Lock()
 
@@ -484,13 +536,14 @@ class ModInstaller:
     ) -> tuple[list[str], list[str]]:
         created: list[str] = []
         backed_up: list[str] = []
+        created_dirs: list[pathlib.Path] = []
         remaining = self._max_uncompressed_bytes
         backup_root = backup_files_dir.resolve()
         try:
             for info, rel in members:
                 _assert_no_symlink_target(target_root, rel)
                 dest = _resolve_within_root(target_root, rel, "Extraction")
-                dest.parent.mkdir(parents=True, exist_ok=True)
+                _ensure_parent_dirs(dest.parent, target_root, created_dirs)
                 _assert_no_symlink_target(target_root, rel)
                 dest = _resolve_within_root(target_root, rel, "Extraction")
                 if dest.exists():
@@ -504,7 +557,7 @@ class ModInstaller:
                 remaining -= written
         except Exception:
             try:
-                _rollback_changes(target_root, backup_files_dir, created, backed_up)
+                _rollback_changes(target_root, backup_files_dir, created, backed_up, created_dirs)
             except (OSError, ValueError):
                 _LOGGER.exception("Rollback failed for %s", target_root)
             raise
@@ -537,7 +590,7 @@ class ModInstaller:
                         zf, members, target_root, backup_files_dir
                     )
             except Exception:
-                shutil.rmtree(backup_dir, ignore_errors=True)
+                _safe_rmtree(backup_dir)
                 raise
 
             backup_dir.mkdir(parents=True, exist_ok=True)
@@ -580,7 +633,7 @@ class ModInstaller:
                 [str(x) for x in created_raw],
                 [str(x) for x in backed_up_raw],
             )
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            _safe_rmtree(backup_dir)
             return {
                 "mod_id": safe_id,
                 "removed_files": removed_count,

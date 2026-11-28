@@ -19,7 +19,6 @@ LIGHT_RUMBLE_HZ: float = 160.0
 BT_HAPTICS_DECIMATION: int = 16  # 48 kHz -> 3 kHz
 BT_HAPTICS_STEREO_SAMPLES: int = 32  # 32 stereo int8 = 64 bytes per TLV 0x12
 
-_FINITE_BOUND: float = 1.79e308
 _STATE_SAFE_BOUND: float = 1e300
 _BT_TLV_STRUCT = struct.Struct("<64b")
 _RESAMPLE_16_TO_15_TABLE: tuple[tuple[int, int, float], ...] = tuple(
@@ -33,7 +32,7 @@ _RESAMPLE_16_TO_15_TABLE: tuple[tuple[int, int, float], ...] = tuple(
 
 
 def _clamp_int16(value: float) -> int:
-    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
+    if not math.isfinite(value):
         return 0
     clamped = 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
     scaled = round(clamped * 32767.0)
@@ -41,7 +40,7 @@ def _clamp_int16(value: float) -> int:
 
 
 def _clamp_int8(value: float) -> int:
-    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
+    if not math.isfinite(value):
         return 0
     clamped = 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
     scaled = round(clamped * 127.0)
@@ -166,13 +165,13 @@ class AudioToHapticsProcessor:
         b0, b1, b2, a1, a2 = lpf_l._b0, lpf_l._b1, lpf_l._b2, lpf_l._a1, lpf_l._a2
         lz1_0, lz2_0, rz1_0, rz2_0 = lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2
         lz1, lz2, rz1, rz2 = lz1_0, lz2_0, rz1_0, rz2_0
-        gain, tanh, bound = self._config.haptics_gain, math.tanh, _FINITE_BOUND
+        gain, tanh, isfinite = self._config.haptics_gain, math.tanh, math.isfinite
 
         vcm_out: list[tuple[float, float]] = []
         append_v = vcm_out.append
         for raw_l, raw_r in stereo_frames:
-            in_l = raw_l if -bound < raw_l < bound else 0.0
-            in_r = raw_r if -bound < raw_r < bound else 0.0
+            in_l = raw_l if isfinite(raw_l) else 0.0
+            in_r = raw_r if isfinite(raw_r) else 0.0
             yl = b0 * in_l + lz1
             lz1 = b1 * in_l - a1 * yl + lz2
             lz2 = b2 * in_l - a2 * yl
@@ -203,13 +202,13 @@ class AudioToHapticsProcessor:
         b0, b1, b2, a1, a2 = lpf_l._b0, lpf_l._b1, lpf_l._b2, lpf_l._a1, lpf_l._a2
         lz1_0, lz2_0, rz1_0, rz2_0 = lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2
         lz1, lz2, rz1, rz2 = lz1_0, lz2_0, rz1_0, rz2_0
-        gain, tanh, bound = self._config.haptics_gain, math.tanh, _FINITE_BOUND
+        gain, tanh, isfinite = self._config.haptics_gain, math.tanh, math.isfinite
 
         vcm_out: list[tuple[float, float]] = []
         append_v = vcm_out.append
         for (raw_l, raw_r), (rum_l, rum_r) in zip(stereo_frames, rumble_frames, strict=True):
-            in_l = raw_l if -bound < raw_l < bound else 0.0
-            in_r = raw_r if -bound < raw_r < bound else 0.0
+            in_l = raw_l if isfinite(raw_l) else 0.0
+            in_r = raw_r if isfinite(raw_r) else 0.0
             yl = b0 * in_l + lz1
             lz1 = b1 * in_l - a1 * yl + lz2
             lz2 = b2 * in_l - a2 * yl
@@ -289,14 +288,14 @@ class AudioToHapticsProcessor:
 def _pack_i16_channel(
     frames: Sequence[tuple[float, float]], idx: int, gain: float
 ) -> array.array[int]:
-    bound = _FINITE_BOUND
+    isfinite = math.isfinite
     rnd = round
     if gain == 1.0:
         return array.array(
             "h",
             (
                 rnd((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * 32767.0)
-                if -bound < s < bound
+                if isfinite(s)
                 else 0
                 for s in (f[idx] for f in frames)
             ),
@@ -305,9 +304,10 @@ def _pack_i16_channel(
         "h",
         (
             rnd((1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)) * 32767.0)
-            if -bound < v < bound
-            else 0
-            for v in (f[idx] * gain if -bound < f[idx] < bound else 0.0 for f in frames)
+            for v in (
+                ((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * gain) if isfinite(s) else 0.0
+                for s in (f[idx] for f in frames)
+            )
         ),
     )
 
@@ -325,8 +325,7 @@ def pack_4ch_pcm16(
         )
     if n == 0:
         return b""
-    b = _FINITE_BOUND
-    gain = speaker_passthrough_gain if -b < speaker_passthrough_gain < b else 0.0
+    gain = speaker_passthrough_gain if math.isfinite(speaker_passthrough_gain) else 0.0
     out_h = array.array("h")
     out_h.frombytes(b"\x00" * (n * 8))
     if gain != 0.0:
@@ -349,32 +348,22 @@ def encode_bt_haptics_tlv(vcm_stereo_48k: Sequence[tuple[float, float]]) -> byte
         )
     vals: list[int] = []
     append_v = vals.append
-    bound = _FINITE_BOUND
+    isfinite = math.isfinite
     rnd = round
     inv_dec = 1.0 / BT_HAPTICS_DECIMATION
     for start in range(0, expected_frames, BT_HAPTICS_DECIMATION):
         sum_l = 0.0
         sum_r = 0.0
         for lv, rv in vcm_stereo_48k[start : start + BT_HAPTICS_DECIMATION]:
-            sum_l += lv
-            sum_r += rv
-        avg_l = sum_l * inv_dec
-        avg_r = sum_r * inv_dec
-        if -bound < avg_l < bound:
-            cl_l = 1.0 if avg_l > 1.0 else (-1.0 if avg_l < -1.0 else avg_l)
-            append_v(rnd(cl_l * 127.0))
-        else:
-            append_v(0)
-        if -bound < avg_r < bound:
-            cl_r = 1.0 if avg_r > 1.0 else (-1.0 if avg_r < -1.0 else avg_r)
-            append_v(rnd(cl_r * 127.0))
-        else:
-            append_v(0)
+            sum_l += (1.0 if lv > 1.0 else (-1.0 if lv < -1.0 else lv)) if isfinite(lv) else 0.0
+            sum_r += (1.0 if rv > 1.0 else (-1.0 if rv < -1.0 else rv)) if isfinite(rv) else 0.0
+        append_v(rnd(sum_l * inv_dec * 127.0))
+        append_v(rnd(sum_r * inv_dec * 127.0))
     return _BT_TLV_STRUCT.pack(*vals)
 
 
 def _clamp_unit_sample(value: float) -> float:
-    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
+    if not math.isfinite(value):
         return 0.0
     return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
 
@@ -385,13 +374,13 @@ def resample_16_to_15(
     """Linearly resample 512 stereo frames to 480 stereo frames (exact 16:15 = 512/480 grid)."""
     if len(stereo_512) != 512:
         raise ValueError(f"resample_16_to_15 expects exactly 512 frames, got {len(stereo_512)}")
-    bound = _FINITE_BOUND
+    isfinite = math.isfinite
     clean_l = [
-        (1.0 if lv > 1.0 else (-1.0 if lv < -1.0 else lv)) if -bound < lv < bound else 0.0
+        (1.0 if lv > 1.0 else (-1.0 if lv < -1.0 else lv)) if isfinite(lv) else 0.0
         for lv, _ in stereo_512
     ]
     clean_r = [
-        (1.0 if rv > 1.0 else (-1.0 if rv < -1.0 else rv)) if -bound < rv < bound else 0.0
+        (1.0 if rv > 1.0 else (-1.0 if rv < -1.0 else rv)) if isfinite(rv) else 0.0
         for _, rv in stereo_512
     ]
     return [

@@ -51,6 +51,25 @@ py run.py serve --mock
 
 *(Also works via `$env:PYTHONPATH = "src"; py -m dualsense_bridge ...` or the `dualsense-bridge ...` CLI command after `py -m pip install -e .`. When a physical DualSense is connected over USB-C, `DS5Dongle`, or Bluetooth, omit `--mock` and the adapter will automatically open the native Win32 HID interface.)*
 
+### Standalone Windows `.exe` (`DualSenseBridge.exe`)
+
+- **Double-click `DualSenseBridge.exe`:** launches the local Web UI (`http://127.0.0.1:8765`) + DSX UDP `6969` server and opens your browser automatically (falling back to the `Mock` simulator if no physical controller is attached). User profiles and Mod Hub staging/backups are stored under `%LOCALAPPDATA%\DualSenseBridge` (overrideable via `DUALSENSE_DATA_DIR`).
+- **CLI usage from PowerShell / Terminal:**
+  ```powershell
+  .\DualSenseBridge.exe --version
+  .\DualSenseBridge.exe doctor --json
+  .\DualSenseBridge.exe probe-hid
+  .\DualSenseBridge.exe serve --mock --port 8765 --no-browser
+  ```
+  *(Environment flags: `DUALSENSE_NO_BROWSER=1` disables auto-opening a browser tab; `DUALSENSE_NO_PAUSE=1` skips the interactive console pause on fatal startup errors.)*
+- **Build and live smoke-test from source:**
+  ```powershell
+  py -m pip install -e ".[build]"
+  py scripts/build_exe.py        # builds dist/DualSenseBridge.exe and runs CLI/HTTP/CSRF/WS smoke tests
+  py scripts/build_exe.py --onedir
+  py scripts/build_exe.py --smoke-only
+  ```
+
 ---
 
 ## UI Screenshots

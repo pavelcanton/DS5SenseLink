@@ -57,6 +57,7 @@ from dualsense_bridge.core.recorder import (
     SessionRecorder,
     TriggerRecording,
 )
+from dualsense_bridge.paths import default_profiles_dir
 from dualsense_bridge.protocol.constants import (
     AUDIO_CONTROL2_DEFAULT,
     AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
@@ -91,7 +92,7 @@ class DualSenseWorkbenchEngine:
     ) -> None:
         self._transport = transport
         self._explicit_mock: bool = explicit_mock
-        self._profiles = ProfileStore(profile_dir or pathlib.Path("profiles"))
+        self._profiles = ProfileStore(profile_dir or default_profiles_dir())
         self._arbiter = CommandArbiter(self._profiles.get("default"))
         self._detector = game_detector or GameDetector()
         self._recorder = SessionRecorder()

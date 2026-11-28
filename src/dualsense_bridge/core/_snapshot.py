@@ -194,42 +194,46 @@ class SnapshotOutputCache:
     """Memoizes immutable TriggerEffect curves, DeviceInfo, and LiveHapticsStatus dicts."""
 
     def __init__(self) -> None:
-        self._device_info: DeviceInfo | None = None
-        self._device_dict: dict[str, Any] = {}
-        self._live_status: LiveHapticsStatus | None = None
-        self._live_dict: dict[str, object] = {}
+        self._device_cache: tuple[DeviceInfo | None, dict[str, Any]] = (None, {})
+        self._live_cache: tuple[LiveHapticsStatus | None, dict[str, object]] = (None, {})
         self._left_curve: tuple[TriggerEffect | None, list[float]] = (None, [])
         self._right_curve: tuple[TriggerEffect | None, list[float]] = (None, [])
 
     def invalidate_device(self) -> None:
-        self._device_info = None
+        self._device_cache = (None, {})
 
     def serialize_device(self, info: DeviceInfo) -> dict[str, Any]:
-        if info != self._device_info:
-            self._device_info = info
-            self._device_dict = device_info_to_dict(info)
-        return dict(self._device_dict)
+        cached_info, cached_dict = self._device_cache
+        if info != cached_info:
+            cached_dict = device_info_to_dict(info)
+            self._device_cache = (info, cached_dict)
+        return dict(cached_dict)
 
     def serialize_live_haptics(self, status: LiveHapticsStatus) -> dict[str, object]:
-        if status != self._live_status:
-            self._live_status = status
-            self._live_dict = status.to_dict()
-        return dict(self._live_dict)
+        cached_status, cached_dict = self._live_cache
+        if status != cached_status:
+            cached_dict = status.to_dict()
+            self._live_cache = (status, cached_dict)
+        return dict(cached_dict)
 
     def serialize_output(
         self, cmd: OutputCommand, *, tx_count: int, last_raw_tx: bytes
     ) -> dict[str, Any]:
         left_eff = cmd.left_trigger or _DEFAULT_TRIGGER
         right_eff = cmd.right_trigger or _DEFAULT_TRIGGER
-        if self._left_curve[0] != left_eff:
-            self._left_curve = (left_eff, left_eff.sample_force_curve())
-        if self._right_curve[0] != right_eff:
-            self._right_curve = (right_eff, right_eff.sample_force_curve())
+        left_cached, left_pts = self._left_curve
+        if left_cached != left_eff:
+            left_pts = left_eff.sample_force_curve()
+            self._left_curve = (left_eff, left_pts)
+        right_cached, right_pts = self._right_curve
+        if right_cached != right_eff:
+            right_pts = right_eff.sample_force_curve()
+            self._right_curve = (right_eff, right_pts)
         return {
             "left_trigger": trigger_effect_to_dict(left_eff),
             "right_trigger": trigger_effect_to_dict(right_eff),
-            "left_curve": list(self._left_curve[1]),
-            "right_curve": list(self._right_curve[1]),
+            "left_curve": list(left_pts),
+            "right_curve": list(right_pts),
             "motor_left": cmd.motor_left,
             "motor_right": cmd.motor_right,
             "enable_rumble": cmd.enable_rumble,

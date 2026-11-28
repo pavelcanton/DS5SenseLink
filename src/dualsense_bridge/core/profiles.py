@@ -51,7 +51,7 @@ def sanitize_profile_id(profile_id: str) -> str:
 class TriggerConfigModel(BaseModel):
     """Validated serializable trigger effect schema."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     mode: TriggerModeName = "off"
     position: int = Field(default=0, ge=0, le=9)
@@ -116,7 +116,7 @@ class TriggerConfigModel(BaseModel):
 class ProfileConfigModel(BaseModel):
     """Immutable controller profile configuration."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: str
     name: str = Field(min_length=1, max_length=80)

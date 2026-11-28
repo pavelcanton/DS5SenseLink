@@ -18,6 +18,7 @@ from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.installer import MAX_ZIP_UPLOAD_BYTES, ModInstaller
 from dualsense_bridge.web.http_utils import (
     error_json,
+    error_response_for,
     parse_json_object,
     sanitize_error_message,
 )
@@ -153,7 +154,7 @@ async def _handle_mods_download(request: web.Request) -> web.Response:
         api_key = req.nexus_api_key.get_secret_value() if req.nexus_api_key is not None else None
         result = await downloader.download_batch(req.mod_ids, nexus_api_key=api_key)
     except (ValidationError, ValueError, OSError, aiohttp.ClientError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": result})
 
 
@@ -272,7 +273,7 @@ async def _handle_mods_install(request: web.Request) -> web.Response:
     except FileNotFoundError as exc:
         return error_json(sanitize_error_message(exc), status=404)
     except (ValidationError, ValueError, OSError, zipfile.BadZipFile) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": rec.to_dict()})
 
 
@@ -284,7 +285,7 @@ async def _handle_mods_uninstall(request: web.Request) -> web.Response:
     except FileNotFoundError as exc:
         return error_json(sanitize_error_message(exc), status=404)
     except (ValidationError, ValueError, OSError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": res})
 
 

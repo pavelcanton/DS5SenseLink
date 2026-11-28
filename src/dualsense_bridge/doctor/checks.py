@@ -40,6 +40,30 @@ RECOMMENDED_USBIP_PORT: int = 3241
 DSX_DEFAULT_UDP_PORT: int = 6969
 
 _DRIVER_VER_RE = re.compile(r"DriverVer\s*=\s*(\d{2}/\d{2}/\d{4})\s*,\s*([0-9.]+)", re.IGNORECASE)
+_QUOTED_PATH_RE = re.compile(
+    r'"(?:'
+    r'\\\\[?.]\\[^\r\n"]+'
+    r'|\\\\[^\\\r\n"\s]+\\[^\r\n"]+'
+    r'|[A-Za-z]:[\\/][^\r\n"]+'
+    r'|%[A-Za-z_][A-Za-z0-9_()]*%(?:[\\/][^\r\n"]*)?'
+    r')"'
+)
+_PATH_PII_RE = re.compile(
+    r"(?:"
+    r"\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
+    r"|\\\\[^\\\r\n\s\"',;:|<>?*]+\\"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:[\\/]|[^\\/\r\n\s\"',;:|<>?*]+\\)"
+    r"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/"
+    r"|(?<![A-Za-z0-9_])/(?:Users|home)/"
+    r"|%[A-Za-z_][A-Za-z0-9_()]*%[\\/]"
+    r")"
+    r"(?:[^\\/\r\n\"',;:|<>?*\s](?:[^\\/\r\n\"',;:|<>?*]*[^\\/\r\n\"',;:|<>?*\s])?\\)*"
+    r"[^\s\"',;:|<>?*()]*"
+)
+_ENV_PII_RE = re.compile(
+    r"%(?:USERPROFILE|USERNAME|HOMEPATH|APPDATA|LOCALAPPDATA|TEMP|TMP|HOME)%",
+    re.IGNORECASE,
+)
 _NO_ERROR = 0
 _ERROR_INSUFFICIENT_BUFFER = 122
 _AF_INET = 2
@@ -74,6 +98,26 @@ class DiagnosticItem:
     details: dict[str, object] | None = None
 
 
+def _scrub_pii_text(text: str) -> str:
+    """Scrub Windows/UNC/Unix local paths and user-profile env vars without external deps."""
+    cleaned = _QUOTED_PATH_RE.sub('"<path>"', text)
+    cleaned = _PATH_PII_RE.sub("<path>", cleaned)
+    return _ENV_PII_RE.sub("<path>", cleaned)
+
+
+def _scrub_diag_value(value: Any) -> Any:
+    """Recursively scrub PII/paths and redact SecretStr-like objects for safe JSON export."""
+    if callable(getattr(value, "get_secret_value", None)):
+        return "[REDACTED]"
+    if isinstance(value, str):
+        return _scrub_pii_text(value)
+    if isinstance(value, dict):
+        return {_scrub_pii_text(str(k)): _scrub_diag_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_diag_value(item) for item in value]
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class DiagnosticReport:
     """Complete immutable environment diagnostic report."""
@@ -99,11 +143,13 @@ class DiagnosticReport:
             "items": [
                 {
                     "code": i.code,
-                    "title": i.title,
+                    "title": _scrub_pii_text(i.title),
                     "level": i.level,
-                    "summary": i.summary,
-                    "recommendation": i.recommendation,
-                    "details": i.details or {},
+                    "summary": _scrub_pii_text(i.summary),
+                    "recommendation": (
+                        _scrub_pii_text(i.recommendation) if i.recommendation is not None else None
+                    ),
+                    "details": _scrub_diag_value(i.details) if i.details else {},
                 }
                 for i in self.items
             ],

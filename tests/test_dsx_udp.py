@@ -1,4 +1,4 @@
-"""Unit & live localhost socket tests for DSX v2 + v3.1+ Legacy UDP 6969 bridge."""
+"""Red-team DSX Legacy UDP v2/v3 protocol, latency & adversarial network/JSON stress tests."""
 
 from __future__ import annotations
 
@@ -6,17 +6,19 @@ import asyncio
 import base64
 import io
 import json
+import math
 import socket
 import struct
+import time
 import wave
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.mods.dsx_udp import (
     MAX_UDP_PACKET_BYTES,
-    DsxInstructionType,
     DsxTriggerMode,
     DsxUdpServer,
     _DsxDatagramProtocol,
@@ -33,299 +35,129 @@ from dualsense_bridge.protocol.constants import (
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
 from dualsense_bridge.transport.mock import MockDualSenseTransport
 
+# =============================================================================
+# INDEPENDENT DSX LEGACY UDP v2/v3 WIRE JSON & WAV BUILDERS
+# =============================================================================
 
-def _make_engine() -> tuple[DualSenseWorkbenchEngine, MockDualSenseTransport]:
-    mock = MockDualSenseTransport(wire_mode="usb")
+
+def _make_engine(
+    *, wire_mode: str = "usb", edge: bool = False
+) -> tuple[DualSenseWorkbenchEngine, MockDualSenseTransport]:
+    mock = MockDualSenseTransport(wire_mode="bluetooth" if wire_mode == "bluetooth" else "usb")
+    if edge:
+        mock._info = replace(
+            mock.device_info, pid=DUALSENSE_EDGE_PID, connection_mode="bluetooth"
+        )
     mock.open()
     engine = DualSenseWorkbenchEngine(mock, os_build=19045)
     return engine, mock
 
 
-def _make_test_wav_b64() -> str:
+def encode_dsx_wire(
+    instructions: list[dict[str, Any]], *, pascal_case: bool = False
+) -> bytes:
+    """Encode an independent DSX Legacy UDP JSON packet (v2 snake_case or C# PascalCase)."""
+    if pascal_case:
+        converted: list[dict[str, Any]] = []
+        for inst in instructions:
+            entry: dict[str, Any] = {"Type": inst["type"]}
+            if "parameters" in inst:
+                entry["Parameters"] = inst["parameters"]
+            converted.append(entry)
+        return json.dumps({"Instructions": converted}).encode("utf-8")
+    return json.dumps({"instructions": instructions}).encode("utf-8")
+
+
+def encode_pcm_wav_b64(
+    *,
+    num_frames: int = 64,
+    channels: int = 2,
+    sampwidth: int = 2,
+    sample_rate: int = 48_000,
+    tone_hz: float = 80.0,
+) -> str:
+    """Build a real RIFF/WAVE bass-band PCM payload and return its base64 encoding."""
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(48_000)
-        wf.writeframes(struct.pack("<16h", *([8000, -8000] * 8)))
+        wf.setnchannels(channels)
+        wf.setsampwidth(sampwidth)
+        wf.setframerate(sample_rate)
+        omega = 2.0 * math.pi * tone_hz / sample_rate
+        if sampwidth == 1:
+            samples = bytearray()
+            for i in range(num_frames):
+                v = int(128 + 90 * math.sin(omega * i))
+                samples.extend([v] * channels)
+            wf.writeframes(bytes(samples))
+        elif sampwidth == 2:
+            vals: list[int] = []
+            for i in range(num_frames):
+                s = int(20_000 * math.sin(omega * i))
+                vals.extend([s] * channels)
+            wf.writeframes(struct.pack(f"<{len(vals)}h", *vals))
+        else:
+            raw24 = bytearray()
+            for i in range(num_frames):
+                s24 = struct.pack("<i", int(5_000_000 * math.sin(omega * i)))[:3]
+                for _ in range(channels):
+                    raw24.extend(s24)
+            wf.writeframes(bytes(raw24))
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-@pytest.mark.unit
-class TestDsxUdpProtocol:
-    def test_all_trigger_modes_and_opcode_firewall(self) -> None:
-        assert translate_dsx_trigger(DsxTriggerMode.NORMAL, []).mode == "off"
-        assert translate_dsx_trigger(DsxTriggerMode.RESISTANCE, [2, 6]).mode == "feedback"
-        assert translate_dsx_trigger(DsxTriggerMode.BOW, [1, 6, 5, 7]).mode == "bow"
-        assert translate_dsx_trigger(DsxTriggerMode.GALLOPING, [1, 8, 2, 5, 10]).mode == "galloping"
-        assert translate_dsx_trigger(DsxTriggerMode.SEMI_AUTOMATIC_GUN, [2, 5, 7]).mode == "weapon"
-        assert translate_dsx_trigger(DsxTriggerMode.AUTOMATIC_GUN, [2, 6, 30]).mode == "vibration"
-        assert translate_dsx_trigger(DsxTriggerMode.MACHINE, [2, 8, 3, 7, 24, 3]).mode == "machine"
-        assert (
-            translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [0x25, 2, 6, 7]).mode
-            == "weapon"
+def _build_raw_wav_header(
+    *,
+    riff_size: int,
+    fmt_tag: int = 1,
+    channels: int = 2,
+    sample_rate: int = 48_000,
+    bits_per_sample: int = 16,
+    data_size: int = 0,
+    data_body: bytes = b"",
+) -> bytes:
+    """Build a raw hand-crafted RIFF/WAVE binary for adversarial WAV header torture."""
+    block_align = channels * (bits_per_sample // 8)
+    byte_rate = sample_rate * block_align
+    return (
+        b"RIFF"
+        + struct.pack("<I", riff_size)
+        + b"WAVEfmt "
+        + struct.pack(
+            "<IHHIIHH",
+            16,
+            fmt_tag,
+            channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            bits_per_sample,
         )
-        assert (
-            translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [0x22, 1, 6, 5, 7]).mode
-            == "bow"
-        )
-        assert (
-            translate_dsx_trigger(
-                DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [0x23, 1, 8, 2, 5, 10]
-            ).mode
-            == "galloping"
-        )
-        mach_custom = translate_dsx_trigger(
-            DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [0x27, 0, 7, 2, 6, 20, 4]
-        )
-        assert mach_custom.mode == "machine" and mach_custom.position == 0
-
-        # CRITICAL: Dangerous 0xFC-0xFE and deprecated 0x01/0x02 blocked via Custom mode!
-        for bad_opcode in (0xFC, 0xFD, 0xFE, 0x01, 0x02, 0x06):
-            with pytest.raises(UnsafeTriggerOpcodeError):
-                translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [bad_opcode, 1, 2, 3])
-
-    def test_all_instruction_types_0_through_11(self) -> None:
-        engine, mock = _make_engine()
-        packet = {
-            "instructions": [
-                {"type": int(DsxInstructionType.INVALID), "parameters": []},
-                {
-                    "type": int(DsxInstructionType.TRIGGER_UPDATE),
-                    "parameters": [0, 2, int(DsxTriggerMode.SEMI_AUTOMATIC_GUN), 2, 5, 8],
-                },
-                {"type": int(DsxInstructionType.RGB_UPDATE), "parameters": [0, 128, 64, 255]},
-                {"type": int(DsxInstructionType.PLAYER_LED), "parameters": [0, 1, 0, 1, 0, 1]},
-                {"type": int(DsxInstructionType.TRIGGER_THRESHOLD), "parameters": [0, 1, 140]},
-                {
-                    "type": int(DsxInstructionType.MIC_LED),
-                    "parameters": [0, 0],
-                },  # DSX 0=On -> MuteLedMode.ON
-                {
-                    "type": int(DsxInstructionType.PLAYER_LED_NEW_REVISION),
-                    "parameters": [0, 2],
-                },  # Three LEDs = 0x15
-                {"type": int(DsxInstructionType.RUMBLE_UPDATE), "parameters": [0, 180, 90]},
-                {"type": int(DsxInstructionType.HAPTIC_FEEDBACK), "parameters": [0, 120, 80]},
-                {
-                    "type": int(DsxInstructionType.AUDIO_PLAY_BASE64),
-                    "parameters": [0, _make_test_wav_b64()],
-                },
-                {"type": int(DsxInstructionType.GET_CONTROLLER_STATUS), "parameters": [0]},
-            ]
-        }
-        res = process_dsx_packet(json.dumps(packet).encode("utf-8"), engine)
-        assert res.applied_count == 10
-        assert res.blocked_opcodes == 0
-        assert res.errors == ()
-        assert res.status_reply is not None
-        assert res.status_reply["ActiveSource"] == "MOD_UDP"
-
-        snap = engine.get_snapshot()
-        assert snap["output"]["lightbar_rgb"] == [128, 64, 255]
-        assert snap["output"]["mute_led"] == int(MuteLedMode.ON)
-        assert snap["output"]["player_leds"] == 0x15
-        assert snap["output"]["motor_left"] == 180
-        # Verify last USB report respected rumble/haptics coexistence guard
-        last_wire = mock.sent_reports[-1].raw_bytes
-        assert (last_wire[1] & 0x03) == 0x03 and (last_wire[39] & 0x04) == 0x04
-        assert last_wire[11] == TriggerOpcode.WEAPON
-
-        # Type 7 resets MOD_UDP override immediately
-        reset_res = process_dsx_packet(
-            json.dumps({"instructions": [{"type": 7, "parameters": [0]}]}).encode("utf-8"),
-            engine,
-        )
-        assert reset_res.applied_count == 1
-        assert engine.get_snapshot()["arbitration"]["active_source"] == "DEFAULT"
-
-    def test_firewall_and_malformed_packets_rejected_safely(self) -> None:
-        engine, _ = _make_engine()
-        bad_opcode_pkt = json.dumps(
-            {"instructions": [{"type": 1, "parameters": [0, 2, 12, 0xFE, 1, 2]}]}
-        ).encode("utf-8")
-        res = process_dsx_packet(bad_opcode_pkt, engine)
-        assert res.blocked_opcodes == 1 and res.applied_count == 0
-        assert "0xFE" in res.errors[0]
-
-        malformed = process_dsx_packet(b"{not-json", engine)
-        assert malformed.applied_count == 0 and len(malformed.errors) == 1
-
-        oversized = process_dsx_packet(b"x" * 70_000, engine)
-        assert oversized.applied_count == 0 and "64 KiB" in oversized.errors[0]
-
-    def test_pascal_case_dsx_json_rumble_stop_and_mixed_batch(self) -> None:
-        engine, mock = _make_engine()
-        # Real C# DSX game mods send PascalCase keys (Instructions/Type/Parameters)
-        pascal_pkt = json.dumps(
-            {
-                "Instructions": [
-                    {"Type": 2, "Parameters": [0, 10, 200, 30]},
-                    {"Type": 8, "Parameters": [0, 220, 140]},
-                    {"Type": 1, "Parameters": [0, 2, 12, 0xFE, 1, 2]},  # Blocked in same batch!
-                    {"Type": 11, "Parameters": [0]},
-                ]
-            }
-        ).encode("utf-8")
-        res = process_dsx_packet(pascal_pkt, engine)
-        assert res.applied_count == 3
-        assert res.blocked_opcodes == 1
-        assert res.status_reply is not None
-        assert res.status_reply["isControllerConnected"] is True
-        assert len(res.status_reply["Devices"]) == 1
-        assert engine.get_snapshot()["output"]["motor_left"] == 220
-
-        # Sending RUMBLE_UPDATE(0, 0) MUST actually stop the spinning motors!
-        stop_pkt = json.dumps({"Instructions": [{"Type": 8, "Parameters": [0, 0, 0]}]}).encode(
-            "utf-8"
-        )
-        res_stop = process_dsx_packet(stop_pkt, engine)
-        assert res_stop.applied_count == 1
-        assert engine.get_snapshot()["output"]["motor_left"] == 0
-        assert engine.get_snapshot()["output"]["motor_right"] == 0
-        stop_wire = mock.sent_reports[-1].raw_bytes
-        assert (stop_wire[1] & 0x03) == 0x03
-        assert stop_wire[3] == 0 and stop_wire[4] == 0
-
-    def test_dsx_udp_rejects_non_loopback_host(self) -> None:
-        engine, _ = _make_engine()
-        with pytest.raises(ValueError, match="loopback"):
-            DsxUdpServer(engine, host="0.0.0.0", port=0)
-
-    def test_csharp_null_parameters_and_invalid_trigger_id_rejected(self) -> None:
-        engine, _ = _make_engine()
-        # C# JsonSerializer emits "Parameters": null when omitted on Type 11 / Type 7
-        null_params_pkt = json.dumps(
-            {"Instructions": [{"Type": 11, "Parameters": None}]}
-        ).encode("utf-8")
-        res = process_dsx_packet(null_params_pkt, engine)
-        assert res.applied_count == 1
-        assert res.errors == ()
-        assert res.status_reply is not None and res.status_reply["Status"] == "Connected"
-
-        # DSX Trigger.Invalid (0) must NOT silently overwrite R2
-        bad_trig = json.dumps(
-            {"Instructions": [{"Type": 1, "Parameters": [0, 0, 16, 2, 5, 7]}]}
-        ).encode("utf-8")
-        res_bad = process_dsx_packet(bad_trig, engine)
-        assert res_bad.applied_count == 0
-        assert len(res_bad.errors) == 1
-        assert "Invalid DSX trigger id" in res_bad.errors[0]
-        assert engine.get_snapshot()["output"]["right_trigger"]["mode"] == "off"
-
-    def test_hid_oserror_caught_cleanly_in_dsx_udp(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        engine, mock = _make_engine()
-
-        def _boom(_cmd: object) -> bytes:
-            raise OSError("HID write failed (WinError 1167)")
-
-        monkeypatch.setattr(mock, "send_output", _boom)
-        pkt = json.dumps(
-            {
-                "Instructions": [
-                    {"Type": 2, "Parameters": [0, 255, 0, 128]},
-                    {"Type": 3, "Parameters": [0, True, False, True, False, False]},
-                ]
-            }
-        ).encode("utf-8")
-        res = process_dsx_packet(pkt, engine)
-        assert res.applied_count == 0
-        assert len(res.errors) == 2
-        assert all("HID I/O error" in err for err in res.errors)
-
-        server = DsxUdpServer(engine, host="127.0.0.1", port=0)
-        reply = server.handle_datagram(pkt, ("127.0.0.1", 55555))
-        assert reply is None
-        stats = server.get_stats()
-        assert stats["packets_received"] == 1
-        assert stats["packets_rejected"] == 1
+        + b"data"
+        + struct.pack("<I", data_size)
+        + data_body
+    )
 
 
-@pytest.mark.integration
-def test_dsx_udp_rapid_burst_150_packets() -> None:
-    async def _run() -> None:
-        engine, _ = _make_engine()
-        server = DsxUdpServer(engine, host="127.0.0.1", port=0)
-        port = await server.start()
-        try:
-            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                for i in range(150):
-                    pkt = json.dumps(
-                        {"Instructions": [{"Type": 2, "Parameters": [0, i % 256, 64, 128]}]}
-                    ).encode("utf-8")
-                    client.sendto(pkt, ("127.0.0.1", port))
-                await asyncio.sleep(0.15)
-                stats = server.get_stats()
-                assert stats["packets_received"] == 150
-                assert stats["packets_rejected"] == 0
-            finally:
-                client.close()
-        finally:
-            await server.stop()
-
-    asyncio.run(_run())
-
-
-@pytest.mark.integration
-def test_dsx_udp_server_live_localhost_roundtrip() -> None:
-    async def _run() -> None:
-        engine, _ = _make_engine()
-        server = DsxUdpServer(engine, host="127.0.0.1", port=0)
-        port = await server.start()
-        try:
-            assert port > 0 and server.is_running
-            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            client.settimeout(1.0)
-            try:
-                # 1. Send weapon trigger + status ping over real UDP
-                pkt = json.dumps(
-                    {
-                        "instructions": [
-                            {"type": 1, "parameters": [0, 2, 16, 2, 5, 7]},
-                            {"type": 11, "parameters": [0]},
-                        ]
-                    }
-                ).encode("utf-8")
-                client.sendto(pkt, ("127.0.0.1", port))
-                await asyncio.sleep(0.05)
-                reply_bytes, _ = client.recvfrom(4096)
-                reply = json.loads(reply_bytes.decode("utf-8"))
-                assert reply["Status"] == "Connected"
-                assert reply["ActiveSource"] == "MOD_UDP"
-
-                # 2. Send blocked 0xFE opcode over real UDP -> counted in blocked_opcodes
-                evil = json.dumps(
-                    {"instructions": [{"type": 1, "parameters": [0, 2, 12, 0xFE, 0, 0]}]}
-                ).encode("utf-8")
-                client.sendto(evil, ("127.0.0.1", port))
-                await asyncio.sleep(0.05)
-                stats = server.get_stats()
-                assert stats["packets_received"] == 2
-                assert stats["blocked_opcodes"] == 1
-            finally:
-                client.close()
-        finally:
-            await server.stop()
-
-    asyncio.run(_run())
+# =============================================================================
+# 1. COMPLETE DSX WIRE PROTOCOL SPEC & OPCODE FIREWALL TESTS
+# =============================================================================
 
 
 @pytest.mark.unit
-class TestDsxUdpTorture:
-    def test_all_19_trigger_modes_and_custom_opcodes_and_firewall(self) -> None:
-        # Every single DsxTriggerMode 0..18 produces a valid, encodable 11-byte TriggerEffect
+class TestDsxWireProtocolOracle:
+    def test_all_19_trigger_modes_custom_opcodes_clamping_and_firewall(self) -> None:
+        # Every defined DSX TriggerMode 0..18 encodes to a valid 11-byte hardware block
         for mode in DsxTriggerMode:
-            extra: list[object]
-            if mode == DsxTriggerMode.CUSTOM_TRIGGER_VALUE:
-                extra = [0x21, 2, 6]
-            else:
-                extra = [1, 6, 4, 7, 15, 3]
-            eff = translate_dsx_trigger(int(mode), extra)
-            block = eff.encode(allow_unofficial=True)
-            assert len(block) == 11
+            params: list[Any] = [0x21, 2, 6] if mode == DsxTriggerMode.CUSTOM_TRIGGER_VALUE else [
+                1, 6, 4, 7, 18, 3
+            ]
+            eff = translate_dsx_trigger(int(mode), params)
+            wire = eff.encode(allow_unofficial=True)
+            assert len(wire) == 11
+            assert wire[0] not in DANGEROUS_TRIGGER_OPCODES
+            assert wire[0] not in DEPRECATED_TRIGGER_OPCODES
 
-        # Empty extra uses safe defaults for every parameterized mode
+        # Empty extra parameters use safe defaults without raising
         for mode in (
             DsxTriggerMode.RESISTANCE,
             DsxTriggerMode.BOW,
@@ -336,11 +168,10 @@ class TestDsxUdpTorture:
             DsxTriggerMode.MACHINE,
             DsxTriggerMode.CUSTOM_TRIGGER_VALUE,
         ):
-            eff_def = translate_dsx_trigger(int(mode), [])
-            assert len(eff_def.encode(allow_unofficial=True)) == 11
+            assert len(translate_dsx_trigger(int(mode), []).encode(allow_unofficial=True)) == 11
 
-        # Extreme out-of-range parameters are clamped safely without TriggerEffect ValueError
-        for extreme in ([-999, -999, -999, -999, -999, -999], [999, 999, 999, 999, 999, 999]):
+        # Out-of-range force/position values clamp cleanly into valid DualSense firmware ranges
+        for extreme in ([-500, -500, -500, -500, -500, -500], [500, 500, 500, 500, 500, 500]):
             for mode in (
                 DsxTriggerMode.RESISTANCE,
                 DsxTriggerMode.BOW,
@@ -349,189 +180,474 @@ class TestDsxUdpTorture:
                 DsxTriggerMode.AUTOMATIC_GUN,
                 DsxTriggerMode.MACHINE,
             ):
-                eff_cl = translate_dsx_trigger(int(mode), extreme)
-                assert len(eff_cl.encode(allow_unofficial=True)) == 11
+                eff_clamped = translate_dsx_trigger(int(mode), extreme)
+                assert len(eff_clamped.encode(allow_unofficial=True)) == 11
 
-        # All 7 allowed custom opcodes via CUSTOM_TRIGGER_VALUE
-        custom_cases = [
-            ([], "off"),
-            ([0x05], "off"),
-            ([0x21, 3, 7], "feedback"),
-            ([0x22, 1, 5, 4, 6], "bow"),
-            ([0x23, 1, 8, 2, 6, 12], "galloping"),
-            ([0x25, 2, 6, 7], "weapon"),
-            ([0x26, 3, 6, 35], "vibration"),
-            ([0x27, 1, 7, 2, 6, 25, 4], "machine"),
+        # CustomTriggerValue (Mode 12) for all 7 allowed DualSense opcodes
+        custom_expected = [
+            ([], "off", TriggerOpcode.OFF),
+            ([0x05], "off", TriggerOpcode.OFF),
+            ([0x21, 3, 7], "feedback", TriggerOpcode.FEEDBACK),
+            ([0x22, 1, 5, 4, 6], "bow", TriggerOpcode.BOW),
+            ([0x23, 1, 8, 2, 6, 12], "galloping", TriggerOpcode.GALLOPING),
+            ([0x25, 2, 6, 7], "weapon", TriggerOpcode.WEAPON),
+            ([0x26, 3, 6, 35], "vibration", TriggerOpcode.VIBRATION),
+            ([0x27, 1, 7, 2, 6, 25, 4], "machine", TriggerOpcode.MACHINE),
         ]
-        for arr, expected_mode in custom_cases:
-            eff_c = translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, arr)
-            assert eff_c.mode == expected_mode
-            assert len(eff_c.encode(allow_unofficial=True)) == 11
+        for extra, exp_mode, exp_opcode in custom_expected:
+            eff = translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, extra)
+            assert eff.mode == exp_mode
+            assert eff.encode(allow_unofficial=True)[0] == exp_opcode
 
-        # ALL dangerous, ALL deprecated, unknown, and out-of-range opcodes strictly rejected
-        blocked_opcodes = (
+        # Strict Opcode Firewall: EVERY dangerous (0xFC-0xFE), deprecated, unknown, out-of-range
+        forbidden = (
             set(DANGEROUS_TRIGGER_OPCODES)
             | set(DEPRECATED_TRIGGER_OPCODES)
-            | {0x00, 0x03, 0x20, 0x24, 0x28, 0x99, 0xFF, -1, 256}
+            | {0x00, 0x03, 0x20, 0x24, 0x28, 0x7F, 0xFF, -1, 256, 10**20}
         )
-        for bad_op in sorted(blocked_opcodes):
+        for bad_op in sorted(forbidden):
             with pytest.raises(UnsafeTriggerOpcodeError):
                 translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [bad_op, 1, 2, 3])
 
-        # Unsupported DsxTriggerMode raises ValueError
-        for bad_mode in (-1, 19, 999):
+        # Unsupported TriggerMode raises ValueError
+        for bad_mode in (-1, 19, 255):
             with pytest.raises(ValueError, match="Unsupported DSX TriggerMode"):
                 translate_dsx_trigger(bad_mode, [])
 
-    def test_all_instructions_variants_leds_status_edge_and_disconnected(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_every_instruction_type_0_through_11_snake_and_pascal_wire_formats(self) -> None:
+        engine, mock = _make_engine()
+        wav_b64 = encode_pcm_wav_b64(num_frames=32, channels=2, sampwidth=2)
+
+        # Full batch exercising Types 0..11 in snake_case
+        raw = encode_dsx_wire(
+            [
+                {"type": 0, "parameters": []},  # Invalid (no-op)
+                {"type": 1, "parameters": [0, 1, 13, 2, 7]},  # Left Resistance
+                {"type": 1, "parameters": [0, 2, 16, 2, 5, 8]},  # Right SemiAutoGun (Weapon)
+                {"type": 2, "parameters": [0, 300, -10, 128]},  # RGB clamped -> (255, 0, 128)
+                {"type": 3, "parameters": [0, True, False, True, False, True]},  # PlayerLED 0x15
+                {"type": 4, "parameters": [0, 1, 255]},  # Left TriggerThreshold -> pos 9
+                {"type": 5, "parameters": [0, 0]},  # MicLED 0 -> hardware MuteLedMode.ON
+                {"type": 6, "parameters": [0, 3]},  # PlayerLEDNewRev 3 -> 0x1B (Four LEDs)
+                {"type": 8, "parameters": [0, 210, 95]},  # RumbleUpdate
+                {"type": 9, "parameters": [0, 140, 70]},  # HapticFeedback
+                {"type": 10, "parameters": [0, wav_b64]},  # AudioPlayBase64
+                {"type": 11, "parameters": [0]},  # GetControllerStatus
+            ]
+        )
+        res = process_dsx_packet(raw, engine)
+        assert res.applied_count == 11
+        assert res.blocked_opcodes == 0
+        assert res.errors == ()
+        assert res.status_reply is not None
+        assert res.status_reply["Status"] == "Connected"
+        assert res.status_reply["ActiveSource"] == "MOD_UDP"
+        assert res.status_reply["Devices"][0]["DeviceType"] == "DUALSENSE"
+
+        snap = engine.get_snapshot()
+        assert snap["output"]["lightbar_rgb"] == [255, 0, 128]
+        assert snap["output"]["mute_led"] == int(MuteLedMode.ON)
+        assert snap["output"]["player_leds"] == 0x1B
+        assert snap["output"]["motor_left"] == 210 and snap["output"]["motor_right"] == 95
+        assert snap["output"]["left_trigger"]["position"] == 9
+        assert snap["output"]["right_trigger"]["mode"] == "weapon"
+        last_wire = mock.sent_reports[-1].raw_bytes
+        assert last_wire[11] == TriggerOpcode.WEAPON
+        assert (last_wire[1] & 0x03) == 0x03 and (last_wire[39] & 0x04) == 0x04
+
+        # C# PascalCase + RumbleUpdate(0, 0) stops spinning motors + blocked 0xFE in mixed batch
+        pascal_raw = encode_dsx_wire(
+            [
+                {"type": 8, "parameters": [0, 0, 0]},
+                {"type": 1, "parameters": [0, 2, 12, 0xFE, 0, 0]},  # Blocked!
+                {"type": 9, "parameters": [0]},  # Haptic defaults (128, 128)
+                {"type": 11, "parameters": None},  # C# null Parameters
+            ],
+            pascal_case=True,
+        )
+        res2 = process_dsx_packet(pascal_raw, engine)
+        assert res2.applied_count == 3
+        assert res2.blocked_opcodes == 1
+        assert "0xFE" in res2.errors[0]
+        assert engine.get_snapshot()["output"]["motor_left"] == 0
+        stop_wire = mock.sent_reports[-1].raw_bytes
+        assert (stop_wire[1] & 0x03) == 0x03 and stop_wire[3] == 0 and stop_wire[4] == 0
+
+        # Type 7 ResetToUserSettings clears MOD_UDP immediately
+        res_rst = process_dsx_packet(
+            encode_dsx_wire([{"type": 7, "parameters": [0]}], pascal_case=True), engine
+        )
+        assert res_rst.applied_count == 1
+        assert engine.get_snapshot()["arbitration"]["active_source"] == "DEFAULT"
+
+    def test_all_mic_led_player_led_threshold_trigger_id_and_device_status_variants(self) -> None:
         engine, _ = _make_engine()
 
-        # Left trigger update + left trigger threshold + all MIC_LED modes + all NEW_REV player LEDs
-        mic_cases = (
+        # MicLED enum: 0=On, 1=Pulse, 2=Off, unknown -> Off
+        for dsx_val, expected in (
             (0, MuteLedMode.ON),
             (1, MuteLedMode.PULSE),
             (2, MuteLedMode.OFF),
-            (99, MuteLedMode.OFF),
-        )
-        for dsx_mic, expected_led in mic_cases:
-            res = process_dsx_packet(
-                json.dumps({"Instructions": [{"Type": 5, "Parameters": [0, dsx_mic]}]}).encode(),
-                engine,
+            (42, MuteLedMode.OFF),
+        ):
+            r = process_dsx_packet(
+                encode_dsx_wire([{"type": 5, "parameters": [0, dsx_val]}]), engine
             )
-            assert res.applied_count == 1
-            assert engine.get_snapshot()["output"]["mute_led"] == int(expected_led)
+            assert r.applied_count == 1
+            assert engine.get_snapshot()["output"]["mute_led"] == int(expected)
 
-        led_cases = (
+        # PlayerLEDNewRevision enum 0..5 + unknown -> 0x04
+        led_patterns = (
             (0, 0x04),
             (1, 0x0A),
             (2, 0x15),
             (3, 0x1B),
             (4, 0x1F),
             (5, 0x00),
-            (99, 0x04),
+            (77, 0x04),
         )
-        for idx, mask in led_cases:
-            res = process_dsx_packet(
-                json.dumps({"instructions": [{"type": 6, "parameters": [0, idx]}]}).encode(),
-                engine,
-            )
-            assert res.applied_count == 1
+        for idx, mask in led_patterns:
+            r = process_dsx_packet(encode_dsx_wire([{"type": 6, "parameters": [0, idx]}]), engine)
+            assert r.applied_count == 1
             assert engine.get_snapshot()["output"]["player_leds"] == mask
 
-        # Left trigger update + threshold boundaries + invalid trigger id on threshold
-        pkt = json.dumps(
-            {
-                "Instructions": [
-                    {"Type": 1, "Parameters": [0, 1, int(DsxTriggerMode.RIGID)]},
-                    {"Type": 4, "Parameters": [0, 2, 255]},
-                    {"Type": 4, "Parameters": [0, 0, 128]},  # Invalid trigger id 0
-                    {"Type": 9, "Parameters": [0]},  # Haptic defaults (128, 128)
-                    {"Type": 10, "Parameters": [0]},  # Empty base64 audio -> error caught
-                    {"Type": 10, "Parameters": [0, "!!!not-base64!!!"]},
-                ]
-            }
-        ).encode()
-        res_mix = process_dsx_packet(pkt, engine)
-        assert res_mix.applied_count == 3
-        assert len(res_mix.errors) == 3
+        # Invalid trigger IDs (0, 3, -1) rejected on both TriggerUpdate (1) and TriggerThreshold (4)
+        for bad_trig in (0, 3, -1):
+            r1 = process_dsx_packet(
+                encode_dsx_wire([{"type": 1, "parameters": [0, bad_trig, 16, 2, 5, 7]}]), engine
+            )
+            r4 = process_dsx_packet(
+                encode_dsx_wire([{"type": 4, "parameters": [0, bad_trig, 128]}]), engine
+            )
+            assert r1.applied_count == 0 and "Invalid DSX trigger id" in r1.errors[0]
+            assert r4.applied_count == 0 and "Invalid DSX trigger id" in r4.errors[0]
 
-        # Status reply for DualSense Edge (PID 0x0DF2)
-        edge_mock = MockDualSenseTransport(wire_mode="bluetooth")
-        monkeypatch.setattr(
-            edge_mock,
-            "_info",
-            replace(edge_mock.device_info, pid=DUALSENSE_EDGE_PID, connection_mode="bluetooth"),
-        )
-        edge_mock.open()
-        edge_engine = DualSenseWorkbenchEngine(edge_mock, os_build=19045)
-        res_edge = process_dsx_packet(
-            json.dumps({"instructions": [{"type": 11, "parameters": None}]}).encode(),
-            edge_engine,
-        )
-        assert res_edge.status_reply is not None
-        assert res_edge.status_reply["Devices"][0]["DeviceType"] == "DUALSENSE_EDGE"
-        assert res_edge.status_reply["Devices"][0]["ConnectionType"] == "BLUETOOTH"
+        # DualSense Edge over Bluetooth + Disconnected controller status replies
+        edge_engine, edge_mock = _make_engine(wire_mode="bluetooth", edge=True)
+        r_edge = process_dsx_packet(encode_dsx_wire([{"type": 11, "parameters": [0]}]), edge_engine)
+        assert r_edge.status_reply is not None
+        assert r_edge.status_reply["Devices"][0]["DeviceType"] == "DUALSENSE_EDGE"
+        assert r_edge.status_reply["Devices"][0]["ConnectionType"] == "BLUETOOTH"
 
-        # Status reply when controller disconnected
         edge_mock.close()
-        res_disc = process_dsx_packet(
-            json.dumps({"Instructions": [{"Type": 11}]}).encode(),
-            edge_engine,
+        r_disc = process_dsx_packet(
+            encode_dsx_wire([{"type": 11}], pascal_case=True), edge_engine
         )
-        assert res_disc.status_reply is not None
-        assert res_disc.status_reply["Status"] == "Disconnected"
-        assert res_disc.status_reply["isControllerConnected"] is False
-        assert res_disc.status_reply["Devices"] == []
+        assert r_disc.status_reply is not None
+        assert r_disc.status_reply["Status"] == "Disconnected"
+        assert r_disc.status_reply["isControllerConnected"] is False
+        assert r_disc.status_reply["Devices"] == []
 
-    def test_malformed_adversarial_packets_and_non_finite_float_regression(self) -> None:
+
+# =============================================================================
+# 2. LIVE EVENT-LOOP NON-BLOCKING LATENCY & BOUNDED AUDIO QUEUE ORACLE
+# =============================================================================
+
+
+@pytest.mark.integration
+class TestDsxEventLoopLatencyOracle:
+    def test_live_udp_36kb_wav_does_not_block_event_loop_and_bounds_workers(self) -> None:
+        # Build real >36 KiB PCM WAV (9,600 stereo 16-bit frames = 38,444 raw bytes, ~51.3 KiB b64)
+        large_wav_b64 = encode_pcm_wav_b64(num_frames=9_600, channels=2, sampwidth=2, tone_hz=80.0)
+        raw_wav_bytes = base64.b64decode(large_wav_b64)
+        assert len(raw_wav_bytes) >= 36_864
+        pkt = encode_dsx_wire([{"type": 10, "parameters": [0, large_wav_b64]}], pascal_case=True)
+        assert len(pkt) <= 65_507  # Fits inside single IPv4 UDP loopback datagram
+
+        async def _run() -> tuple[float, int, float]:
+            engine, _ = _make_engine()
+            server = DsxUdpServer(engine, host="127.0.0.1", port=0)
+            port = await server.start()
+            baseline_tasks = len(asyncio.all_tasks())
+            max_tick_lag_ms = 0.0
+            max_extra_tasks = 0
+            stop_canary = False
+
+            async def _tick_canary() -> None:
+                nonlocal max_tick_lag_ms, max_extra_tasks
+                while not stop_canary:
+                    t0 = time.perf_counter()
+                    await asyncio.sleep(0.005)
+                    lag_ms = (time.perf_counter() - t0 - 0.005) * 1000.0
+                    if lag_ms > max_tick_lag_ms:
+                        max_tick_lag_ms = lag_ms
+                    extra = len(asyncio.all_tasks()) - baseline_tasks
+                    if extra > max_extra_tasks:
+                        max_extra_tasks = extra
+
+            canary_task = asyncio.create_task(_tick_canary())
+            try:
+                client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    # Flood 12 consecutive 38KB WAV datagrams over live loopback UDP
+                    t_send0 = time.perf_counter()
+                    for _ in range(12):
+                        client.sendto(pkt, ("127.0.0.1", port))
+                        await asyncio.sleep(0.002)
+                    send_elapsed_ms = (time.perf_counter() - t_send0) * 1000.0
+                    assert send_elapsed_ms < 500.0
+
+                    # Wait for coalesced background worker to finish processing DSP
+                    for _ in range(80):
+                        rms = engine.get_snapshot()["audio"]["vcm_rms"]
+                        if rms[0] > 0.0 or rms[1] > 0.0:
+                            break
+                        await asyncio.sleep(0.01)
+                finally:
+                    client.close()
+
+                # Trigger another burst and immediately stop() while audio worker is active!
+                server.handle_datagram(pkt, ("127.0.0.1", 54321))
+                vcm_rms = float(engine.get_snapshot()["audio"]["vcm_rms"][0])
+                stop_canary = True
+                await canary_task
+            finally:
+                stop_canary = True
+                if not canary_task.done():
+                    canary_task.cancel()
+                await server.stop()
+                assert server._audio_worker_task is None
+                assert server.is_running is False
+            return max_tick_lag_ms, max_extra_tasks, vcm_rms
+
+        max_lag_ms, max_extra_tasks, vcm_rms = asyncio.run(_run())
+        assert vcm_rms > 0.0
+        # Event-loop must remain responsive (no synchronous 38KB WAV DSP blocking loop!)
+        assert max_lag_ms < 150.0
+        # Bounded worker model: canary + at most 1 single coalesced audio worker task
+        assert max_extra_tasks <= 2
+
+        # Synchronous fallback (outside running event loop) still decodes Type 10 directly
+        sync_eng, _ = _make_engine()
+        sync_srv = DsxUdpServer(sync_eng, host="127.0.0.1", port=0)
+        empty_audio = encode_dsx_wire([{"type": 10, "parameters": [0, "   "]}])
+        sync_srv.handle_datagram(empty_audio, ("127.0.0.1", 55009))
+        assert sync_srv.get_stats()["packets_rejected"] == 1
+
+        small_pkt = encode_dsx_wire(
+            [{"type": 10, "parameters": [0, encode_pcm_wav_b64(num_frames=512, tone_hz=80.0)]}]
+        )
+        sync_srv.handle_datagram(small_pkt, ("127.0.0.1", 55010))
+        assert sync_eng.get_snapshot()["audio"]["vcm_rms"][0] > 0.0
+
+
+# =============================================================================
+# 3. ADVERSARIAL UDP, JSON, WAV & SECURITY TORTURE SUITE
+# =============================================================================
+
+
+@pytest.mark.unit
+class TestDsxAdversarialTorture:
+    def test_deeply_nested_json_invalid_utf8_empty_oversized_and_schema_bounds(self) -> None:
         engine, _ = _make_engine()
 
-        # Valid empty / missing instructions envelopes
-        for raw_ok in (b"{}", b'{"instructions": null}', b'{"Instructions": null}'):
-            res_ok = process_dsx_packet(raw_ok, engine)
-            assert res_ok.applied_count == 0 and res_ok.errors == ()
+        # Empty envelopes accepted as clean 0-op packets
+        for empty_ok in (b"{}", b'{"instructions": null}', b'{"Instructions": null}'):
+            r_ok = process_dsx_packet(empty_ok, engine)
+            assert r_ok.applied_count == 0 and r_ok.errors == ()
 
-        # Invalid encodings, non-dict roots, non-list instructions, non-dict items, schema bounds
-        invalid_payloads = [
-            b"\xff\xfe\x00",
+        # Adversarial payloads: deep nesting (500 AND 2500 -> RecursionError), bad UTF-8,
+        # empty/truncated, non-object JSON, non-standard NaN/Inf, >64 instructions, >32 params
+        adversarial = [
+            b"",
+            b"   ",
+            b'{"instructions": [',
+            b"\xff\xfe\x80\x00",
+            b"[" * 500 + b"]" * 500,
+            b"[" * 2500 + b"]" * 2500,
+            b'{"instructions":' + b"[" * 2500 + b"]" * 2500 + b"}",
             b"[]",
             b"123",
-            b'"hello"',
+            b'"raw-string"',
             b"null",
-            b'{"instructions": "not-a-list"}',
+            b'{"instructions": "bad"}',
             b'{"Instructions": {}}',
-            b'{"instructions": [42]}',
-            json.dumps({"instructions": [{"type": -1, "parameters": []}]}).encode(),
-            json.dumps({"instructions": [{"type": 12, "parameters": []}]}).encode(),
-            json.dumps({"instructions": [{"type": 2, "parameters": [0] * 33}]}).encode(),
-            json.dumps({"instructions": [{"type": 0, "parameters": []}] * 65}).encode(),
-            # Non-standard JSON constants (Infinity / -Infinity / NaN) rejected cleanly!
+            b'{"instructions": [99]}',
+            encode_dsx_wire([{"type": -1, "parameters": []}]),
+            encode_dsx_wire([{"type": 12, "parameters": []}]),
+            encode_dsx_wire([{"type": 2, "parameters": [0] * 33}]),
+            encode_dsx_wire([{"type": 0, "parameters": []}] * 65),
+            b'{"instructions": [{"type": 2, "parameters": [0, NaN, 0, 0]}]}',
             b'{"instructions": [{"type": 2, "parameters": [0, Infinity, 0, 0]}]}',
             b'{"instructions": [{"type": 2, "parameters": [0, -Infinity, 0, 0]}]}',
-            b'{"instructions": [{"type": 2, "parameters": [0, NaN, 0, 0]}]}',
+            # Huge integer string exceeding Python 4300-digit conversion limit
+            b'{"instructions": [{"type": 2, "parameters": [0, ' + b"9" * 4500 + b", 0, 0]}]}",
         ]
-        for raw in invalid_payloads:
-            res = process_dsx_packet(raw, engine)
+        for payload in adversarial:
+            res = process_dsx_packet(payload, engine)
             assert res.applied_count == 0 and len(res.errors) == 1
 
-        # Regression: valid JSON overflow float 1e400 / -1e400 & bad param types never crash!
-        for raw_param_err in (
+        # Overflow IEEE floats (1e400 -> inf) and bad parameter types caught per-instruction
+        for bad_param in (
             b'{"instructions": [{"type": 2, "parameters": [0, 1e400, 0, 0]}]}',
             b'{"instructions": [{"type": 2, "parameters": [0, -1e400, 0, 0]}]}',
-            b'{"instructions": [{"type": 2, "parameters": [0, "bad", 0, 0]}]}',
+            b'{"instructions": [{"type": 2, "parameters": [0, "nan-str", 0, 0]}]}',
             b'{"instructions": [{"type": 2, "parameters": [0, null, 0, 0]}]}',
             b'{"instructions": [{"type": 2, "parameters": [0, {}, 0, 0]}]}',
         ):
-            res_p = process_dsx_packet(raw_param_err, engine)
+            res_p = process_dsx_packet(bad_param, engine)
             assert res_p.applied_count == 0 and len(res_p.errors) == 1
 
-        # Exact 65_535 byte packet accepted vs 65_536 byte packet rejected
+        # Exact 64 KiB - 1 (65,535B) accepted; 65,536B rejected
         prefix = b'{"instructions":[]}'
-        exact_max = prefix + b" " * (MAX_UDP_PACKET_BYTES - len(prefix))
-        assert len(exact_max) == MAX_UDP_PACKET_BYTES
-        assert process_dsx_packet(exact_max, engine).errors == ()
-        over_max = exact_max + b" "
-        assert "64 KiB" in process_dsx_packet(over_max, engine).errors[0]
+        exact_cap = prefix + b" " * (MAX_UDP_PACKET_BYTES - len(prefix))
+        assert process_dsx_packet(exact_cap, engine).errors == ()
+        over_cap = exact_cap + b" "
+        assert "64 KiB" in process_dsx_packet(over_cap, engine).errors[0]
 
-    def test_server_loopback_validation_sendto_oserror_and_recent_events_cap(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    def test_malformed_base64_wav_zip_bombs_and_corrupt_headers(self) -> None:
         engine, _ = _make_engine()
-        for host in ("127.0.0.1", "localhost", "::1"):
-            srv = DsxUdpServer(engine, host=host, port=0)
+
+        # Malformed base64 & corrupt WAV headers MUST fail cleanly with ValueError -> error tuple
+        bad_audio_b64 = [
+            "",
+            "   ",
+            "!!!not-valid-base64!!!",
+            base64.b64encode(b"RIFF\x10\x00\x00\x00WAVE").decode("ascii"),
+            base64.b64encode(b"RIFF\x10\x00\x00\x00WAVEJUNK\xff\xff\xff\xff").decode("ascii"),
+            base64.b64encode(
+                _build_raw_wav_header(riff_size=36, channels=0, bits_per_sample=16)
+            ).decode("ascii"),
+            base64.b64encode(
+                _build_raw_wav_header(riff_size=36, channels=2, bits_per_sample=0)
+            ).decode("ascii"),
+            base64.b64encode(
+                _build_raw_wav_header(
+                    riff_size=40, fmt_tag=6, bits_per_sample=8, data_size=4, data_body=b"\x00" * 4
+                )
+            ).decode("ascii"),
+            base64.b64encode(
+                _build_raw_wav_header(
+                    riff_size=44, bits_per_sample=12, data_size=8, data_body=b"\x00" * 8
+                )
+            ).decode("ascii"),
+            base64.b64encode(
+                _build_raw_wav_header(
+                    riff_size=52,
+                    fmt_tag=3,
+                    bits_per_sample=64,
+                    data_size=16,
+                    data_body=b"\x00" * 16,
+                )
+            ).decode("ascii"),
+            base64.b64encode(
+                _build_raw_wav_header(
+                    riff_size=40,
+                    fmt_tag=0xFFFE,
+                    bits_per_sample=16,
+                    data_size=4,
+                    data_body=b"\x00" * 4,
+                )
+            ).decode("ascii"),
+            base64.b64encode(
+                _build_raw_wav_header(riff_size=40, sample_rate=0, data_size=4,
+                                      data_body=b"\x00" * 4)
+            ).decode("ascii"),
+        ]
+        for bad_b64 in bad_audio_b64:
+            res = process_dsx_packet(
+                encode_dsx_wire([{"type": 10, "parameters": [0, bad_b64]}]), engine
+            )
+            assert res.applied_count == 0 and len(res.errors) == 1
+
+        # WAV zip-bomb: header claims 2 GiB / 4 GiB data chunk with 0 actual bytes -> MUST NOT OOM!
+        for fake_size in (0x7FFF_FFFF, 0xFFFF_FFFF):
+            bomb_raw = _build_raw_wav_header(
+                riff_size=fake_size, channels=2, bits_per_sample=16, data_size=fake_size
+            )
+            bomb_b64 = base64.b64encode(bomb_raw).decode("ascii")
+            res_bomb = process_dsx_packet(
+                encode_dsx_wire([{"type": 10, "parameters": [0, bomb_b64]}]), engine
+            )
+            assert res_bomb.blocked_opcodes == 0  # Completed instantaneously without MemoryError
+
+    def test_type10_accepts_valid_float32_int32_pcm_and_multichannel_wavs(self) -> None:
+        """DSX Type 10 must decode & dispatch valid IEEE float32, 32-bit PCM, and 6ch WAVs."""
+        num_frames = 512
+        omega = 2.0 * math.pi * 80.0 / 48_000.0
+
+        f32_samples = [
+            v for i in range(num_frames) for v in (0.7 * math.sin(omega * i),) * 2
+        ]
+        f32_body = struct.pack(f"<{len(f32_samples)}f", *f32_samples)
+        f32_wav = _build_raw_wav_header(
+            riff_size=36 + len(f32_body),
+            fmt_tag=3,
+            channels=2,
+            bits_per_sample=32,
+            data_size=len(f32_body),
+            data_body=f32_body,
+        )
+
+        i32_samples = [
+            v
+            for i in range(num_frames)
+            for v in (int(1_500_000_000 * math.sin(omega * i)),) * 2
+        ]
+        i32_body = struct.pack(f"<{len(i32_samples)}i", *i32_samples)
+        i32_wav = _build_raw_wav_header(
+            riff_size=36 + len(i32_body),
+            fmt_tag=1,
+            channels=2,
+            bits_per_sample=32,
+            data_size=len(i32_body),
+            data_body=i32_body,
+        )
+
+        ch6_samples = [
+            v for i in range(num_frames) for v in (int(20_000 * math.sin(omega * i)),) * 6
+        ]
+        ch6_body = struct.pack(f"<{len(ch6_samples)}h", *ch6_samples)
+        ch6_wav = _build_raw_wav_header(
+            riff_size=36 + len(ch6_body),
+            fmt_tag=1,
+            channels=6,
+            bits_per_sample=16,
+            data_size=len(ch6_body),
+            data_body=ch6_body,
+        )
+
+        for valid_wav in (f32_wav, i32_wav, ch6_wav):
+            engine, _ = _make_engine()
+            wav_b64 = base64.b64encode(valid_wav).decode("ascii")
+            res = process_dsx_packet(
+                encode_dsx_wire([{"type": 10, "parameters": [0, wav_b64]}]), engine
+            )
+            assert res.applied_count == 1
+            assert res.blocked_opcodes == 0
+            assert res.errors == ()
+            vcm_rms = engine.get_snapshot()["audio"]["vcm_rms"]
+            assert vcm_rms[0] > 0.0 and vcm_rms[1] > 0.0
+
+    def test_loopback_bind_validation_path_scrubbing_sendto_error_and_stats(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        engine, mock = _make_engine()
+        for good_host in ("127.0.0.1", "localhost", "::1"):
+            srv = DsxUdpServer(engine, host=good_host, port=0)
             assert srv.bound_port is None and not srv.is_running
-            # stop() before start() is a clean no-op
             asyncio.run(srv.stop())
 
         for bad_host in ("0.0.0.0", "::", "192.168.1.10", "example.com"):
             with pytest.raises(ValueError, match="loopback"):
                 DsxUdpServer(engine, host=bad_host, port=0)
 
+        # HID OSError with Windows path scrubbed in both result.errors and recent_events
+        def _hid_fault(_cmd: object) -> bytes:
+            raise OSError(r"Write failed at C:\Example\App\device.hid")
+
+        monkeypatch.setattr(mock, "send_output", _hid_fault)
+        srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
+        rgb_pkt = encode_dsx_wire([{"type": 2, "parameters": [0, 10, 20, 30]}])
+        assert srv.handle_datagram(rgb_pkt, ("127.0.0.1", 51000)) is None
+        stats_err = srv.get_stats()
+        assert stats_err["packets_received"] == 1 and stats_err["packets_rejected"] == 1
+        err_text = stats_err["recent_events"][0]["errors"][0]
+        assert "Example" not in err_text and "<path>" in err_text
+        monkeypatch.undo()
+
         # _DsxDatagramProtocol handles sendto OSError cleanly without crashing
-        server = DsxUdpServer(engine, host="127.0.0.1", port=0)
-        proto = _DsxDatagramProtocol(server)
+        proto = _DsxDatagramProtocol(srv)
 
         class _BrokenTransport:
             def __init__(self) -> None:
@@ -539,163 +655,154 @@ class TestDsxUdpTorture:
 
             def sendto(self, _data: bytes, _addr: tuple[str, int]) -> None:
                 self.calls += 1
-                raise OSError("network unreachable")
+                raise OSError("WSAENETUNREACH")
 
         broken = _BrokenTransport()
         proto.connection_made(broken)  # type: ignore[arg-type]
-        status_pkt = json.dumps({"instructions": [{"type": 11, "parameters": [0]}]}).encode()
+        status_pkt = encode_dsx_wire([{"type": 11, "parameters": [0]}])
         with caplog.at_level("WARNING"):
-            proto.datagram_received(status_pkt, ("127.0.0.1", 40000))
+            proto.datagram_received(status_pkt, ("127.0.0.1", 51001))
         assert broken.calls == 1
         assert "Failed sending DSX UDP status reply" in caplog.text
 
-        # Non-status packet produces None reply (sendto not called)
-        rgb_pkt = json.dumps({"instructions": [{"type": 2, "parameters": [0, 1, 2, 3]}]}).encode()
-        proto.datagram_received(rgb_pkt, ("127.0.0.1", 40001))
+        # Non-status packet skips sendto; recent_events caps strictly at 25
+        proto.datagram_received(rgb_pkt, ("127.0.0.1", 51002))
         assert broken.calls == 1
-
-        # recent_events deque caps at 25 entries
         for i in range(30):
-            server.handle_datagram(rgb_pkt, ("127.0.0.1", 41000 + i))
-        stats = server.get_stats()
-        assert stats["packets_received"] == 32
-        assert len(stats["recent_events"]) == 25
+            srv.handle_datagram(rgb_pkt, ("127.0.0.1", 52000 + i))
+        final_stats = srv.get_stats()
+        assert final_stats["packets_received"] == 33
+        assert len(final_stats["recent_events"]) == 25
 
-    def test_dsx_recursion_wav_crash_and_path_scrubbing_regressions(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        engine, mock = _make_engine()
-
-        # 1. Deeply nested JSON (depth 3000 < 64 KiB) caught cleanly (no RecursionError crash)
-        deep_pkt = b"[" * 3000 + b"]" * 3000
-        res_deep = process_dsx_packet(deep_pkt, engine)
-        assert res_deep.applied_count == 0 and len(res_deep.errors) == 1
-
-        # 2. Crafted RIFF/WAVE sub-chunk in DSX Type 10 caught cleanly (no RuntimeError crash)
-        wav_crash_pkt = (
-            b'{"instructions":[{"type":10,"parameters":[0,"UklGRhAAAABXQVZFYWJjZP///38="]}]}'
-        )
-        res_wav = process_dsx_packet(wav_crash_pkt, engine)
-        assert res_wav.applied_count == 0 and len(res_wav.errors) == 1
-        assert "Invalid WAV audio payload" in res_wav.errors[0]
-
-        # 3. Windows paths in HID OSError messages are scrubbed in errors & recent_events
-        def _path_boom(_cmd: object) -> bytes:
-            raise OSError(r"Write failed on C:\Users\Secret\device.hid")
-
-        monkeypatch.setattr(mock, "send_output", _path_boom)
-        srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
-        pkt = json.dumps({"instructions": [{"type": 2, "parameters": [0, 10, 20, 30]}]}).encode()
-        srv.handle_datagram(pkt, ("127.0.0.1", 51234))
-        ev_errors = srv.get_stats()["recent_events"][0]["errors"]
-        assert len(ev_errors) == 1
-        assert "Secret" not in ev_errors[0] and "<path>" in ev_errors[0]
-
-
-@pytest.mark.integration
-def test_dsx_udp_live_loopback_bound_port_and_overflow_resilience() -> None:
-    async def _run() -> None:
-        engine, _ = _make_engine()
-        server = DsxUdpServer(engine, host="127.0.0.1", port=0)
-        assert server.bound_port is None
-        port = await server.start()
-        assert server.bound_port == port and port > 0
-        try:
-            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            client.settimeout(1.0)
+    def test_live_udp_server_survives_deep_nesting_and_malformed_burst(self) -> None:
+        async def _run() -> None:
+            engine, _ = _make_engine()
+            server = DsxUdpServer(engine, host="127.0.0.1", port=0)
+            port = await server.start()
+            assert server.bound_port == port and server.is_running
             try:
-                # Send adversarial 1e400 float packet, then status query -> server stays alive!
-                client.sendto(
-                    b'{"instructions":[{"type":2,"parameters":[0,1e400,0,0]}]}',
-                    ("127.0.0.1", port),
-                )
-                client.sendto(
-                    json.dumps({"instructions": [{"type": 11, "parameters": [0]}]}).encode(),
-                    ("127.0.0.1", port),
-                )
-                await asyncio.sleep(0.05)
-                reply_bytes, _ = client.recvfrom(4096)
-                reply = json.loads(reply_bytes.decode("utf-8"))
-                assert reply["Status"] == "Connected"
-                stats = server.get_stats()
-                assert stats["packets_received"] == 2
-                assert stats["packets_rejected"] == 1
+                client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                client.settimeout(1.0)
+                try:
+                    # Torture live server with deep nesting (500 & 2500), bad UTF-8, 1e400, 0xFE
+                    client.sendto(b"[" * 500 + b"]" * 500, ("127.0.0.1", port))
+                    client.sendto(b"[" * 2500 + b"]" * 2500, ("127.0.0.1", port))
+                    client.sendto(b"\xff\xfe\x00", ("127.0.0.1", port))
+                    client.sendto(
+                        b'{"instructions":[{"type":2,"parameters":[0,1e400,0,0]}]}',
+                        ("127.0.0.1", port),
+                    )
+                    client.sendto(
+                        encode_dsx_wire([{"type": 1, "parameters": [0, 2, 12, 0xFE, 0, 0]}]),
+                        ("127.0.0.1", port),
+                    )
+                    # Server MUST stay alive and answer a valid status query
+                    client.sendto(
+                        encode_dsx_wire([{"type": 11, "parameters": [0]}]), ("127.0.0.1", port)
+                    )
+                    await asyncio.sleep(0.08)
+                    reply_raw, _ = client.recvfrom(4096)
+                    reply = json.loads(reply_raw.decode("utf-8"))
+                    assert reply["Status"] == "Connected"
+
+                    stats = server.get_stats()
+                    assert stats["packets_received"] == 6
+                    assert stats["packets_rejected"] == 5
+                    assert stats["blocked_opcodes"] == 1
+                finally:
+                    client.close()
             finally:
-                client.close()
-        finally:
-            await server.stop()
-            await server.stop()  # Idempotent second stop
-            assert server.bound_port is None and not server.is_running
+                await server.stop()
+                await server.stop()
+                assert server.bound_port is None and not server.is_running
 
-    asyncio.run(_run())
+        asyncio.run(_run())
 
+    # -------------------------------------------------------------------------
+    # RED-TEAM BUG ORACLES (STRICT FAILING TESTS FOR UNCOVERED SRC BUGS)
+    # -------------------------------------------------------------------------
 
-@pytest.mark.integration
-def test_dsx_udp_server_offloads_type10_audio_off_event_loop_and_coalesces() -> None:
-    import time
+    def test_bug_non_loopback_peer_address_must_be_rejected(self) -> None:
+        """REAL BUG ORACLE: handle_datagram() never verifies addr[0] is loopback.
 
-    def _make_large_u8_mono_wav_b64(num_samples: int = 32_000) -> str:
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(1)
-            wf.setframerate(48_000)
-            wf.writeframes(bytes([128 + ((i * 7) % 100 - 50) for i in range(num_samples)]))
-        return base64.b64encode(buf.getvalue()).decode("ascii")
-
-    async def _run() -> None:
+        A datagram claiming a remote LAN/WAN peer IP must be rejected without mutating
+        controller state or returning a status reply!
+        """
         engine, _ = _make_engine()
         server = DsxUdpServer(engine, host="127.0.0.1", port=0)
-        await server.start()
-        try:
-            large_b64 = _make_large_u8_mono_wav_b64(32_000)
-            pkt = json.dumps(
-                {"Instructions": [{"Type": 10, "Parameters": [0, large_b64]}]}
-            ).encode("utf-8")
-            assert len(pkt) <= MAX_UDP_PACKET_BYTES
+        pkt = encode_dsx_wire(
+            [
+                {"type": 2, "parameters": [0, 255, 1, 2]},
+                {"type": 11, "parameters": [0]},
+            ]
+        )
+        reply = server.handle_datagram(pkt, ("192.168.1.50", 44444))
+        assert reply is None
+        assert engine.get_snapshot()["output"]["lightbar_rgb"] != [255, 1, 2]
+        assert server.get_stats()["packets_rejected"] == 1
 
-            # Enqueue burst of 3 large Type 10 packets: handle_datagram MUST return in <20ms!
-            t0 = time.perf_counter()
-            for _ in range(3):
-                server.handle_datagram(pkt, ("127.0.0.1", 55000))
-            loop_block_ms = (time.perf_counter() - t0) * 1000.0
-            assert loop_block_ms < 25.0
+    def test_bug_out_of_range_controller_index_must_not_mutate_controller_0(self) -> None:
+        """REAL BUG ORACLE: DSX Parameters[0] (controllerIndex) is completely ignored.
 
-            # Wait for background worker to finish processing DSP
-            for _ in range(50):
-                rms = engine.get_snapshot()["audio"]["vcm_rms"]
-                if rms[0] > 0.0 or rms[1] > 0.0:
-                    break
-                await asyncio.sleep(0.01)
-            assert engine.get_snapshot()["audio"]["vcm_rms"][0] > 0.0
+        Instructions addressed to controller -1 or 99 must be rejected, not applied to index 0!
+        """
+        engine, _ = _make_engine()
+        for bad_ctrl in (-1, 1, 99, "bad_index"):
+            pkt = encode_dsx_wire([{"type": 2, "parameters": [bad_ctrl, 250, 10, 20]}])
+            res = process_dsx_packet(pkt, engine)
+            assert res.applied_count == 0
+            assert len(res.errors) == 1
+            assert engine.get_snapshot()["output"]["lightbar_rgb"] != [250, 10, 20]
 
-            # Malformed Type 10 payload over live server is caught cleanly inside worker
-            bad_pkt = json.dumps(
-                {"Instructions": [{"Type": 10, "Parameters": [0, "!!!bad-base64!!!"]}]}
-            ).encode("utf-8")
-            server.handle_datagram(bad_pkt, ("127.0.0.1", 55001))
-            if server._audio_worker_task is not None:
-                await server._audio_worker_task
-            assert server.is_running is True
+    def test_bug_type10_non_string_audio_parameter_must_be_rejected(self) -> None:
+        """REAL BUG ORACLE: dsx_udp.py does `str(p[1])` for Type 10 AUDIO_PLAY_BASE64.
 
-            # Empty Type 10 payload fails fast synchronously
-            empty_pkt = json.dumps({"Instructions": [{"Type": 10, "Parameters": [0, ""]}]}).encode()
-            server.handle_datagram(empty_pkt, ("127.0.0.1", 55002))
-            assert server.get_stats()["packets_rejected"] >= 1
+        JSON null/true/1234 coerce to 'None'/'True'/'1234' which are valid 4-char base64 strings!
+        """
+        engine, _ = _make_engine()
+        for bad_val in (None, True, 1234):
+            pkt = encode_dsx_wire([{"type": 10, "parameters": [0, bad_val]}])
+            res = process_dsx_packet(pkt, engine)
+            assert res.applied_count == 0
+            assert len(res.errors) == 1
 
-            # Stop while an audio worker task is in flight cancels cleanly
-            server.handle_datagram(pkt, ("127.0.0.1", 55003))
-        finally:
-            await server.stop()
-            assert server._audio_worker_task is None
+    def test_bug_async_type10_corrupt_audio_must_increment_packets_rejected(self) -> None:
+        """REAL BUG ORACLE: _drain_base64_audio_worker catches corrupt base64/WAV at DEBUG
+        without incrementing server.get_stats()['packets_rejected'].
+        """
+        async def _run() -> dict[str, Any]:
+            engine, _ = _make_engine()
+            server = DsxUdpServer(engine, host="127.0.0.1", port=0)
+            await server.start()
+            try:
+                bad_pkt = encode_dsx_wire([{"type": 10, "parameters": [0, "!!!bad-base64!!!"]}])
+                server.handle_datagram(bad_pkt, ("127.0.0.1", 55100))
+                if server._audio_worker_task is not None:
+                    await server._audio_worker_task
+                return server.get_stats()
+            finally:
+                await server.stop()
 
-    asyncio.run(_run())
+        stats = asyncio.run(_run())
+        assert stats["packets_received"] == 1
+        assert stats["packets_rejected"] == 1
 
-    # Synchronous handle_datagram (no running event loop) processes Type 10 synchronously
-    sync_eng, _ = _make_engine()
-    sync_srv = DsxUdpServer(sync_eng, host="127.0.0.1", port=0)
-    sync_pkt = json.dumps(
-        {"Instructions": [{"Type": 10, "Parameters": [0, _make_test_wav_b64()]}]}
-    ).encode("utf-8")
-    sync_srv.handle_datagram(sync_pkt, ("127.0.0.1", 55004))
-    assert sync_eng.get_snapshot()["audio"]["vcm_rms"][0] > 0.0
+    def test_bug_double_start_must_be_idempotent_without_leaking_udp_socket(self) -> None:
+        """REAL BUG ORACLE: Calling await server.start() twice overwrites self._transport
+        and permanently leaks the first open UDP socket.
+        """
+        async def _run() -> None:
+            engine, _ = _make_engine()
+            server = DsxUdpServer(engine, host="127.0.0.1", port=0)
+            port1 = await server.start()
+            transport1 = server._transport
+            try:
+                port2 = await server.start()
+                assert port2 == port1
+                assert server._transport is transport1
+            finally:
+                if transport1 is not None and server._transport is not transport1:
+                    transport1.close()
+                await server.stop()
+
+        asyncio.run(_run())

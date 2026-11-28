@@ -37,6 +37,7 @@ from dualsense_bridge.mods.catalog import (
     sanitize_mod_id,
     validate_download_url,
 )
+from dualsense_bridge.paths import default_mods_staging_dir
 
 DEFAULT_MAX_DOWNLOAD_BYTES: int = 150 * 1024 * 1024  # 150 MiB safety cap
 MAX_REDIRECT_HOPS: int = 5
@@ -410,7 +411,7 @@ class ModDownloader:
         fetcher: AsyncHttpFetcher | None = None,
     ) -> None:
         self._catalog = catalog or ModCatalog()
-        self._root = (staging_root or pathlib.Path("downloads/mods")).resolve()
+        self._root = (staging_root or default_mods_staging_dir()).resolve()
         self._max_bytes = max_bytes
         self._fetcher = fetcher or AiohttpSafeFetcher()
         self._mod_locks: dict[str, asyncio.Lock] = {}

@@ -26,6 +26,7 @@ from dualsense_bridge.mods.catalog import ModCatalog
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.mods.installer import ModInstaller
+from dualsense_bridge.paths import is_frozen, static_dir
 from dualsense_bridge.protocol.constants import MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS, UnsafeTriggerOpcodeError
@@ -35,6 +36,7 @@ from dualsense_bridge.web.http_utils import (
     LOOPBACK_HOSTS,
     UnsupportedMediaTypeError,
     error_json,
+    error_response_for,
     parse_json_object,
     read_json_text,
     require_json_content_type,
@@ -43,7 +45,7 @@ from dualsense_bridge.web.http_utils import (
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY, register_live_routes
 from dualsense_bridge.web.routes_mods import register_mod_routes
 
-STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
+STATIC_DIR = static_dir()
 MAX_WS_CLIENTS = 32
 _LOCAL_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?\Z", re.ASCII)
 _CSP_POLICY = (
@@ -284,6 +286,8 @@ def _apply_security_headers(response: web.StreamResponse) -> None:
 def _check_request_security(request: web.Request) -> web.Response | None:
     if not _is_local_host(request.headers.get("Host")):
         return error_json("Forbidden Host header", status=403)
+    if "\x00" in request.path or "\x00" in request.raw_path or "%00" in request.raw_path:
+        return error_json("Invalid request path", status=400)
     is_state_changing = request.method not in ("GET", "HEAD", "OPTIONS")
     if is_state_changing or request.path == "/ws":
         if not _is_local_origin(request.headers.get("Origin"), request):
@@ -293,13 +297,9 @@ def _check_request_security(request: web.Request) -> web.Response | None:
             return error_json("Forbidden cross-site request", status=403)
     if is_state_changing:
         provided = request.headers.get(CSRF_TOKEN_HEADER)
-        has_browser_hdr = any(
-            hdr in request.headers for hdr in ("Origin", "Sec-Fetch-Site", "Referer")
-        )
-        if has_browser_hdr or provided is not None:
-            expected = request.app[APP_CSRF_TOKEN_KEY]
-            if not provided or not secrets.compare_digest(provided, expected):
-                return error_json("Invalid or missing CSRF token", status=403)
+        expected = request.app[APP_CSRF_TOKEN_KEY]
+        if not provided or not secrets.compare_digest(provided, expected):
+            return error_json("Invalid or missing CSRF token", status=403)
     return None
 
 
@@ -320,12 +320,16 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
     return response
 
 
+def _active_static_dir() -> pathlib.Path:
+    return static_dir() if is_frozen() else STATIC_DIR
+
+
 async def _handle_index(_request: web.Request) -> web.StreamResponse:
-    return web.FileResponse(STATIC_DIR / "index.html")
+    return web.FileResponse(_active_static_dir() / "index.html")
 
 
 async def _handle_favicon(_request: web.Request) -> web.StreamResponse:
-    return web.FileResponse(STATIC_DIR / "favicon.svg")
+    return web.FileResponse(_active_static_dir() / "favicon.svg")
 
 
 async def _handle_state(request: web.Request) -> web.Response:
@@ -364,7 +368,7 @@ async def _handle_profile_select(request: web.Request) -> web.Response:
         profile = await asyncio.to_thread(engine.select_profile, req.profile_id)
     except (ValidationError, ValueError, KeyError, OSError) as exc:
         status = 404 if isinstance(exc, KeyError) else 503 if isinstance(exc, OSError) else 400
-        return error_json(sanitize_error_message(exc), status=status)
+        return error_response_for(exc, status=status)
     return web.json_response({"ok": True, "data": profile.model_dump()})
 
 
@@ -374,7 +378,7 @@ async def _handle_profile_save(request: web.Request) -> web.Response:
         profile = ProfileConfigModel.model_validate(await parse_json_object(request))
         saved = await asyncio.to_thread(engine.save_custom_profile, profile)
     except (ValidationError, UnsafeTriggerOpcodeError, ValueError, OSError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": saved.model_dump()})
 
 
@@ -386,7 +390,7 @@ async def _handle_trigger_apply(request: web.Request) -> web.Response:
         wire = await asyncio.to_thread(engine.apply_trigger, req.side, effect, source="MANUAL_LAB")
     except (ValidationError, UnsafeTriggerOpcodeError, ValueError, OSError) as exc:
         status = 503 if isinstance(exc, OSError) else 400
-        return error_json(sanitize_error_message(exc), status=status)
+        return error_response_for(exc, status=status)
     return web.json_response(
         {"ok": True, "data": {"wire_hex": wire.hex(), "curve": effect.sample_force_curve()}}
     )
@@ -419,7 +423,7 @@ async def _handle_output_apply(request: web.Request) -> web.Response:
             )
     except (ValidationError, ValueError, OSError) as exc:
         status = 503 if isinstance(exc, OSError) else 400
-        return error_json(sanitize_error_message(exc), status=status)
+        return error_response_for(exc, status=status)
     return web.json_response({"ok": True, "data": {"wire_hex": wire.hex()}})
 
 
@@ -451,7 +455,7 @@ async def _handle_haptics(request: web.Request) -> web.Response:
                 rumble_right=req.test_rumble_right,
             )
     except (ValidationError, ValueError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": result})
 
 
@@ -482,7 +486,7 @@ async def _handle_mic_dsp(request: web.Request) -> web.Response:
                 ]
             result["test"] = await asyncio.to_thread(engine.run_mic_dsp_test, samples)
     except (ValidationError, ValueError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": result})
 
 
@@ -492,7 +496,7 @@ async def _handle_recorder_start(request: web.Request) -> web.Response:
         req = RecordingStartRequest.model_validate(await parse_json_object(request))
         data = engine.start_recording(req.name)
     except (ValidationError, ValueError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": data})
 
 
@@ -510,7 +514,7 @@ async def _handle_recorder_replay(request: web.Request) -> web.Response:
         played = await engine.replay_recording(speed=req.speed)
     except (ValidationError, ValueError, OSError) as exc:
         status = 503 if isinstance(exc, OSError) else 400
-        return error_json(sanitize_error_message(exc), status=status)
+        return error_response_for(exc, status=status)
     return web.json_response({"ok": True, "data": {"frames_played": played}})
 
 
@@ -535,7 +539,7 @@ async def _handle_recorder_import(request: web.Request) -> web.Response:
         UnicodeDecodeError,
         RecursionError,
     ) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": loaded.model_dump()})
 
 
@@ -548,7 +552,7 @@ async def _handle_dsx_test(request: web.Request) -> web.Response:
         raw = json.dumps(payload_dict).encode("utf-8")
         reply = await asyncio.to_thread(dsx.handle_datagram, raw, ("127.0.0.1", 0))
     except (ValueError, UnicodeDecodeError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     except OSError as exc:
         return error_json(sanitize_error_message(exc), status=503)
     return web.json_response(
@@ -570,7 +574,7 @@ async def _handle_mock_input(request: web.Request) -> web.Response:
         req = MockInputRequest.model_validate(await parse_json_object(request))
         engine.set_mock_input(**req.model_dump(exclude_none=True))
     except (ValidationError, ValueError, RuntimeError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": engine.get_snapshot()["input"]})
 
 
@@ -635,7 +639,7 @@ def create_web_app(
 
     app.router.add_get("/", _handle_index)
     app.router.add_get("/favicon.ico", _handle_favicon)
-    app.router.add_static("/static", STATIC_DIR, show_index=False)
+    app.router.add_static("/static", _active_static_dir(), show_index=False)
     app.router.add_get("/ws", _handle_ws)
     app.router.add_get("/api/state", _handle_state)
     app.router.add_get("/api/doctor", _handle_doctor)

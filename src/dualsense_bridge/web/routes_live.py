@@ -13,10 +13,9 @@ from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.telemetry.models import TelemetrySource
 from dualsense_bridge.transport.base import ConnectionMode
 from dualsense_bridge.web.http_utils import (
-    error_json,
+    error_response_for,
     parse_json_object,
     require_json_content_type,
-    sanitize_error_message,
 )
 
 APP_ENGINE_KEY: web.AppKey[DualSenseWorkbenchEngine] = web.AppKey(
@@ -91,7 +90,7 @@ async def _handle_live_start(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(engine.start_live_haptics, sink_mode=req.sink_mode)
     except (ValidationError, ValueError, OSError, RuntimeError) as exc:
         http_status = 503 if isinstance(exc, OSError) else 400
-        return error_json(sanitize_error_message(exc), status=http_status)
+        return error_response_for(exc, status=http_status)
     return web.json_response({"ok": True, "data": status.to_dict()})
 
 
@@ -133,7 +132,7 @@ async def _handle_telemetry_simulate(request: web.Request) -> web.Response:
         data = await asyncio.to_thread(engine.simulate_telemetry, **req.model_dump())
     except (ValidationError, ValueError, OSError) as exc:
         http_status = 503 if isinstance(exc, OSError) else 400
-        return error_json(sanitize_error_message(exc), status=http_status)
+        return error_response_for(exc, status=http_status)
     return web.json_response({"ok": True, "data": data})
 
 
@@ -146,7 +145,7 @@ async def _handle_connection_policy(request: web.Request) -> web.Response:
         arb = await asyncio.to_thread(_apply_connection_policy, engine, req)
     except (ValidationError, ValueError, OSError) as exc:
         http_status = 503 if isinstance(exc, OSError) else 400
-        return error_json(sanitize_error_message(exc), status=http_status)
+        return error_response_for(exc, status=http_status)
     return web.json_response({"ok": True, "data": arb})
 
 

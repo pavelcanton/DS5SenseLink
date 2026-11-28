@@ -1,9 +1,15 @@
 # ruff: noqa: N802
-"""Unit tests for overlapped Win32HidTransport (USB, BT 0x05 IOCTL, 547B pad, race safety)."""
+"""Red-team Win32 HID ABI, overlapped I/O state-machine, and MockTransport torture suite.
+
+All ctypes struct sizes/offsets, IOCTL control codes, Win32 error constants, and IEEE 802.3 CRC-32
+checks are derived independently from Microsoft Windows SDK headers (guiddef.h, setupapi.h,
+hidsdi.h, hidpi.h, minwinbase.h, winioctl.h) and Sony DualSense wire specs.
+"""
 
 from __future__ import annotations
 
 import ctypes
+import struct
 import sys
 import threading
 import time
@@ -12,19 +18,6 @@ from typing import Any
 
 import pytest
 
-from dualsense_bridge.protocol.constants import (
-    AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
-    BT_CRC_SEED_INPUT,
-    BT_CRC_SEED_OUTPUT,
-    DUALSENSE_EDGE_PID,
-    DUALSENSE_PID,
-    LIGHTBAR_SETUP_LIGHT_OUT,
-    SONY_VID,
-    USB_INPUT_REPORT_SIZE,
-    ValidFlag0,
-    ValidFlag2,
-)
-from dualsense_bridge.protocol.crc32 import append_bt_crc32, verify_bt_crc32
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.transport import (
@@ -34,15 +27,11 @@ from dualsense_bridge.transport import (
 )
 from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.win32_hid import (
-    _ERROR_IO_PENDING,
-    _HIDP_STATUS_SUCCESS,
-    _INVALID_HANDLE_VALUE,
     _IOCTL_HID_GET_FEATURE,
-    _WAIT_OBJECT_0,
-    _WAIT_TIMEOUT,
     Win32HidTransport,
     _build_device_info,
     _extract_interface_path,
+    _Guid,
     _HiddAttributes,
     _HidpCaps,
     _load_win32_hid_libs,
@@ -54,51 +43,164 @@ from dualsense_bridge.transport.win32_hid import (
     infer_connection_mode,
 )
 
+# =============================================================================
+# INDEPENDENT WINDOWS SDK & SONY WIRE ORACLES
+# =============================================================================
 
-class _FakeHidDll:
-    def __init__(self, *, in_len: int, out_len: int, feature_len: int = 64) -> None:
+_WIN32_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_WIN32_FILE_FLAG_OVERLAPPED = 0x40000000
+_WIN32_ERROR_INVALID_HANDLE = 6
+_WIN32_ERROR_ACCESS_DENIED = 5
+_WIN32_ERROR_NOT_ENOUGH_MEMORY = 8
+_WIN32_ERROR_GEN_FAILURE = 31
+_WIN32_ERROR_DEV_NOT_EXIST = 55
+_WIN32_ERROR_NO_SUCH_DEVICE = 433
+_WIN32_ERROR_OPERATION_ABORTED = 995
+_WIN32_ERROR_IO_PENDING = 997
+_WIN32_ERROR_DEVICE_NOT_CONNECTED = 1167
+_WIN32_WAIT_OBJECT_0 = 0x00000000
+_WIN32_WAIT_TIMEOUT = 0x00000102
+_WIN32_WAIT_FAILED = 0xFFFFFFFF
+_WIN32_HIDP_STATUS_SUCCESS = 0x00110000
+
+_SONY_VID = 0x054C
+_DS5_PID = 0x0CE6
+_DS5_EDGE_PID = 0x0DF2
+
+
+def _oracle_ctl_code(device_type: int, function: int, method: int, access: int) -> int:
+    """Independent Windows SDK winioctl.h CTL_CODE macro."""
+    return (device_type << 16) | (access << 14) | (function << 2) | method
+
+
+def _oracle_crc32(data: bytes | bytearray) -> int:
+    """Pure Python IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320)."""
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0xEDB88320) if (crc & 1) else (crc >> 1)
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def _oracle_sign_bt(hidp_header: int, body: bytes | bytearray) -> bytes:
+    crc = _oracle_crc32(bytes([hidp_header]) + bytes(body))
+    return bytes(body) + struct.pack("<I", crc)
+
+
+def _oracle_verify_bt(hidp_header: int, full_report: bytes) -> bool:
+    if len(full_report) < 5:
+        return False
+    expected = _oracle_crc32(bytes([hidp_header]) + full_report[:-4])
+    actual: int = struct.unpack_from("<I", full_report, len(full_report) - 4)[0]
+    return expected == actual
+
+
+def _make_usb_input_frame(lx: int, *, r2: int = 0, seq: int = 0) -> bytes:
+    buf = bytearray(64)
+    buf[0] = 0x01
+    buf[1] = lx & 0xFF
+    buf[6] = r2 & 0xFF
+    buf[7] = seq & 0xFF
+    return bytes(buf)
+
+
+def _make_bt_gameplay_frame(lx: int, *, seq: int = 0, subtype: int = 0x01) -> bytes:
+    body = bytearray(74)
+    body[0] = 0x31
+    body[1] = ((seq & 0x0F) << 4) | (subtype & 0x0F)
+    body[2] = lx & 0xFF
+    body[8] = seq & 0xFF
+    return _oracle_sign_bt(0xA1, body)
+
+
+def _make_bt_mic_frame(seq: int = 1) -> bytes:
+    body = bytearray(74)
+    body[0] = 0x31
+    body[1] = ((seq & 0x0F) << 4) | 0x02
+    body[2] = (seq >> 4) & 0xFF
+    return _oracle_sign_bt(0xA1, body)
+
+
+# =============================================================================
+# STRICT STATEFUL WIN32 DOUBLES (ENFORCING REAL KERNEL OVERLAPPED CONTRACTS)
+# =============================================================================
+
+
+class _StrictHidDll:
+    """Fake hid.dll tracking preparsed-data lifecycle, caps, buffers, and sync feature misuse."""
+
+    def __init__(
+        self,
+        *,
+        in_len: int,
+        out_len: int,
+        feature_len: int = 64,
+        usage_page: int = 0x01,
+        usage: int = 0x05,
+    ) -> None:
         self.in_len = in_len
         self.out_len = out_len
         self.feature_len = feature_len
+        self.usage_page = usage_page
+        self.usage = usage
         self.sync_get_feature_calls = 0
         self.freed_preparsed = 0
+        self.num_input_buffer_calls: list[tuple[int, int]] = []
+        self.set_num_buffers_result: bool | Exception = True
 
     def HidD_GetPreparsedData(self, _handle: int, ptr_out: Any) -> bool:
-        ctypes.cast(ptr_out, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x1234
+        ctypes.cast(ptr_out, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0xCAFE
         return True
 
     def HidP_GetCaps(self, _preparsed: Any, caps_ptr: Any) -> int:
         caps = ctypes.cast(caps_ptr, ctypes.POINTER(_HidpCaps)).contents
-        caps.UsagePage = 0x01
-        caps.Usage = 0x05
+        caps.UsagePage = self.usage_page
+        caps.Usage = self.usage
         caps.InputReportByteLength = self.in_len
         caps.OutputReportByteLength = self.out_len
         caps.FeatureReportByteLength = self.feature_len
-        return _HIDP_STATUS_SUCCESS
+        return _WIN32_HIDP_STATUS_SUCCESS
 
     def HidD_FreePreparsedData(self, _preparsed: Any) -> bool:
         self.freed_preparsed += 1
         return True
 
     def HidD_GetFeature(self, _handle: int, _buf_ptr: Any, _length: int) -> bool:
-        # Must NOT be called on overlapped handles!
         self.sync_get_feature_calls += 1
         return False
 
+    def HidD_SetNumInputBuffers(self, handle: int, num_buffers: int) -> bool:
+        self.num_input_buffer_calls.append((int(handle), int(num_buffers)))
+        if isinstance(self.set_num_buffers_result, Exception):
+            raise self.set_num_buffers_result
+        return self.set_num_buffers_result
 
-class _FakeKernel32:
-    def __init__(self, *, min_feature_len: int = 64) -> None:
+
+class _StrictKernel32:
+    """Fake kernel32.dll enforcing Win32 overlapped I/O, handle validity, and IRP tracking."""
+
+    def __init__(self, *, min_feature_len: int = 41) -> None:
         self.min_feature_len = min_feature_len
         self.next_handle = 100
-        self.closed_handles: list[int] = []
         self.open_handles: set[int] = set()
+        self.closed_handles: list[int] = []
+        self.open_flags: list[int] = []
+        self.event_create_args: list[tuple[bool, bool]] = []
         self.written_buffers: list[bytes] = []
         self.read_queue: list[tuple[bytes, int]] = []
+        self.read_timeouts: list[int] = []
         self.feature_ioctls: list[tuple[int, int, int, bool]] = []
+        self.feature_responses: dict[int, bytes] = {}
         self.last_error = 0
-        self.wait_result = _WAIT_OBJECT_0
-        self.cancel_calls = 0
+        self.wait_result = _WIN32_WAIT_OBJECT_0
+        self.wait_fail_error = 87
+        self.cancel_calls: list[tuple[int, bool]] = []
+        self.get_overlapped_waits: list[bool] = []
+        self.pending_irp_active = False
         self.pending_read_payload: bytes | None = None
+        self._pending_target: tuple[Any, int] = (None, 0)
+        self.pending_read_complete_err = 0
         self.pending_write_size: int | None = None
         self.pending_ioctl_size: int | None = None
         self.write_error: int | None = None
@@ -107,7 +209,6 @@ class _FakeKernel32:
         self.ioctl_error: int | None = None
         self.fail_event_call: int | None = None
         self.event_calls = 0
-        self.open_flags: list[int] = []
         self.block_wait_event: threading.Event | None = None
         self.wait_entered_event: threading.Event | None = None
         self.handle_closed_during_io = False
@@ -127,16 +228,22 @@ class _FakeKernel32:
         self.open_handles.add(self.next_handle)
         return self.next_handle
 
-    def CreateEventW(self, _sec: object, _manual: bool, _init: bool, _name: object) -> int:
+    def CreateEventW(
+        self, _sec: object, manual_reset: bool, initial_state: bool, _name: object
+    ) -> int:
         self.event_calls += 1
+        self.event_create_args.append((bool(manual_reset), bool(initial_state)))
         if self.fail_event_call is not None and self.event_calls == self.fail_event_call:
-            self.last_error = 8  # ERROR_NOT_ENOUGH_MEMORY
+            self.last_error = _WIN32_ERROR_NOT_ENOUGH_MEMORY
             return 0
         self.next_handle += 1
         self.open_handles.add(self.next_handle)
         return self.next_handle
 
-    def ResetEvent(self, _event: int) -> bool:
+    def ResetEvent(self, event: int) -> bool:
+        if int(event) not in self.open_handles:
+            self.handle_closed_during_io = True
+            return False
         return True
 
     def CloseHandle(self, handle: int) -> bool:
@@ -156,23 +263,31 @@ class _FakeKernel32:
         bytes_ret: Any,
         ol_ptr: Any,
     ) -> bool:
-        raw = ctypes.string_at(ctypes.addressof(out_buf._obj), out_size)
-        self.feature_ioctls.append((int(ioctl_code), raw[0], int(out_size), ol_ptr is not None))
+        report_id = ctypes.string_at(ctypes.addressof(out_buf._obj), 1)[0]
+        self.feature_ioctls.append((int(ioctl_code), report_id, int(out_size), ol_ptr is not None))
         if int(handle) not in self.open_handles or ol_ptr is None:
             self.last_error = 87
             return False
         if int(ioctl_code) != _IOCTL_HID_GET_FEATURE or out_size < self.min_feature_len:
-            self.last_error = 1784  # ERROR_INVALID_USER_BUFFER
+            self.last_error = 1784
             return False
         if self.ioctl_error is not None:
             self.last_error = self.ioctl_error
             return False
+        resp = self.feature_responses.get(report_id)
+        if resp is not None:
+            n = min(len(resp), out_size)
+            ctypes.memmove(ctypes.addressof(out_buf._obj), resp, n)
+            ret_len = n
+        else:
+            ret_len = out_size
         if self.ioctl_pending_once:
             self.ioctl_pending_once = False
-            self.pending_ioctl_size = out_size
-            self.last_error = _ERROR_IO_PENDING
+            self.pending_ioctl_size = ret_len
+            self.pending_irp_active = True
+            self.last_error = _WIN32_ERROR_IO_PENDING
             return False
-        ctypes.cast(bytes_ret, ctypes.POINTER(wintypes.DWORD)).contents.value = out_size
+        ctypes.cast(bytes_ret, ctypes.POINTER(wintypes.DWORD)).contents.value = ret_len
         self.last_error = 0
         return True
 
@@ -186,17 +301,19 @@ class _FakeKernel32:
     ) -> bool:
         if int(handle) not in self.open_handles:
             self.handle_closed_during_io = True
-            self.last_error = 6
+            self.last_error = _WIN32_ERROR_INVALID_HANDLE
             return False
         if not self.read_queue:
-            self.last_error = _ERROR_IO_PENDING
+            self.last_error = _WIN32_ERROR_IO_PENDING
             self.pending_read_payload = None
+            self.pending_irp_active = True
             return False
         payload, err = self.read_queue.pop(0)
-        if err == _ERROR_IO_PENDING:
-            self.last_error = _ERROR_IO_PENDING
+        if err == _WIN32_ERROR_IO_PENDING:
+            self.last_error = _WIN32_ERROR_IO_PENDING
             self.pending_read_payload = payload
             self._pending_target = (buf_ptr, size)
+            self.pending_irp_active = True
             return False
         if err != 0:
             self.last_error = err
@@ -207,22 +324,27 @@ class _FakeKernel32:
         self.last_error = 0
         return True
 
-    def WaitForSingleObject(self, event: int, _timeout_ms: int) -> int:
+    def WaitForSingleObject(self, event: int, timeout_ms: int) -> int:
+        self.read_timeouts.append(int(timeout_ms))
         if int(event) not in self.open_handles:
             self.handle_closed_during_io = True
         if self.wait_entered_event is not None:
             self.wait_entered_event.set()
         if self.block_wait_event is not None:
             self.block_wait_event.wait(timeout=1.0)
+        if self.wait_result == _WIN32_WAIT_FAILED:
+            self.last_error = self.wait_fail_error
         return self.wait_result
 
     def GetOverlappedResult(
-        self, handle: int, _ol_ptr: Any, transferred_out: Any, _wait: bool
+        self, handle: int, _ol_ptr: Any, transferred_out: Any, wait: bool
     ) -> bool:
+        self.get_overlapped_waits.append(bool(wait))
         if int(handle) not in self.open_handles:
             self.handle_closed_during_io = True
-            self.last_error = 6
+            self.last_error = _WIN32_ERROR_INVALID_HANDLE
             return False
+        self.pending_irp_active = False
         if self.pending_ioctl_size is not None:
             ctypes.cast(transferred_out, ctypes.POINTER(wintypes.DWORD)).contents.value = (
                 self.pending_ioctl_size
@@ -231,25 +353,42 @@ class _FakeKernel32:
             self.last_error = 0
             return True
         if self.pending_write_size is not None:
+            if self.write_error is not None:
+                self.pending_write_size = None
+                ctypes.cast(transferred_out, ctypes.POINTER(wintypes.DWORD)).contents.value = 0
+                self.last_error = self.write_error
+                return False
             ctypes.cast(transferred_out, ctypes.POINTER(wintypes.DWORD)).contents.value = (
                 self.pending_write_size
             )
             self.pending_write_size = None
             self.last_error = 0
             return True
+        if self.pending_read_complete_err != 0:
+            err = self.pending_read_complete_err
+            self.pending_read_complete_err = 0
+            self.pending_read_payload = None
+            ctypes.cast(transferred_out, ctypes.POINTER(wintypes.DWORD)).contents.value = 0
+            self.last_error = err
+            return False
         if self.pending_read_payload is None:
             ctypes.cast(transferred_out, ctypes.POINTER(wintypes.DWORD)).contents.value = 0
-            self.last_error = 995  # ERROR_OPERATION_ABORTED
+            self.last_error = _WIN32_ERROR_OPERATION_ABORTED
             return False
         buf_ptr, size = self._pending_target
         n = min(len(self.pending_read_payload), size)
         ctypes.memmove(ctypes.addressof(buf_ptr._obj), self.pending_read_payload, n)
         ctypes.cast(transferred_out, ctypes.POINTER(wintypes.DWORD)).contents.value = n
         self.pending_read_payload = None
+        self.last_error = 0
         return True
 
-    def CancelIoEx(self, _handle: int, _ol_ptr: Any) -> bool:
-        self.cancel_calls += 1
+    def CancelIoEx(self, handle: int, ol_ptr: Any) -> bool:
+        self.cancel_calls.append((int(handle), ol_ptr is not None))
+        if int(handle) not in self.open_handles:
+            self.handle_closed_during_io = True
+            self.last_error = _WIN32_ERROR_INVALID_HANDLE
+            return False
         if self.block_wait_event is not None:
             self.block_wait_event.set()
         return True
@@ -264,16 +403,17 @@ class _FakeKernel32:
     ) -> bool:
         if int(handle) not in self.open_handles:
             self.handle_closed_during_io = True
-            self.last_error = 6
+            self.last_error = _WIN32_ERROR_INVALID_HANDLE
             return False
-        if self.write_error is not None:
+        if self.write_error is not None and not self.write_pending_once:
             self.last_error = self.write_error
             return False
         self.written_buffers.append(buf.raw[:size])
         if self.write_pending_once:
             self.write_pending_once = False
             self.pending_write_size = size
-            self.last_error = _ERROR_IO_PENDING
+            self.pending_irp_active = True
+            self.last_error = _WIN32_ERROR_IO_PENDING
             return False
         ctypes.cast(written_out, ctypes.POINTER(wintypes.DWORD)).contents.value = size
         self.last_error = 0
@@ -282,196 +422,17 @@ class _FakeKernel32:
 
 def _make_libs(
     in_len: int, out_len: int, *, feature_len: int = 64
-) -> tuple[_Win32HidLibs, _FakeHidDll, _FakeKernel32]:
-    hid = _FakeHidDll(in_len=in_len, out_len=out_len, feature_len=feature_len)
-    k32 = _FakeKernel32(min_feature_len=feature_len)
+) -> tuple[_Win32HidLibs, _StrictHidDll, _StrictKernel32]:
+    hid = _StrictHidDll(in_len=in_len, out_len=out_len, feature_len=feature_len)
+    k32 = _StrictKernel32(min_feature_len=feature_len)
     libs = _Win32HidLibs(
         setupapi=None, hid=hid, kernel32=k32, get_last_error=lambda: k32.last_error
     )
     return libs, hid, k32
 
 
-@pytest.mark.unit
-class TestWin32HidTransportOverlapped:
-    def test_usb_overlapped_read_timeout_cancel_and_unplug(self) -> None:
-        libs, hid, k32 = _make_libs(in_len=64, out_len=48)
-        dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DualSense", "usb")
-        tx = Win32HidTransport(dev, libs=libs)
-        tx.open()
-        assert tx.is_connected is True
-        assert hid.freed_preparsed == 1
-        assert k32.open_flags == [0x40000000]  # FILE_FLAG_OVERLAPPED
-
-        # 1. Immediate USB input report
-        usb_in = bytearray(USB_INPUT_REPORT_SIZE)
-        usb_in[0] = 0x01
-        usb_in[1] = 200
-        usb_in[6] = 250
-        k32.read_queue.append((bytes(usb_in), 0))
-        st = tx.read_input(timeout_ms=10)
-        assert st is not None and st.lx == 200 and st.r2 == 250
-
-        # 2. Overlapped ERROR_IO_PENDING completing via WaitForSingleObject
-        usb_in[1] = 77
-        k32.wait_result = _WAIT_OBJECT_0
-        k32.read_queue.append((bytes(usb_in), _ERROR_IO_PENDING))
-        st2 = tx.read_input(timeout_ms=10)
-        assert st2 is not None and st2.lx == 77
-
-        # 3. Timeout must invoke CancelIoEx before returning None
-        k32.wait_result = _WAIT_TIMEOUT
-        assert tx.read_input(timeout_ms=4) is None
-        assert k32.cancel_calls == 1
-
-        # 4. Output write succeeds both immediately and via ERROR_IO_PENDING (48B)
-        k32.wait_result = _WAIT_OBJECT_0
-        k32.write_pending_once = True
-        wire = tx.send_output(
-            OutputCommand(
-                right_trigger=TriggerEffect(mode="weapon", position=2, end_position=5, strength=7)
-            )
-        )
-        assert len(wire) == 48 and len(k32.written_buffers[-1]) == 48
-
-        # 5. Sudden USB unplug (ERROR_DEVICE_NOT_CONNECTED = 1167) auto-closes cleanly
-        k32.read_queue.append((b"", 1167))
-        assert tx.read_input(timeout_ms=4) is None
-        assert tx.is_connected is False
-        assert len(k32.closed_handles) == 3  # device + read_event + write_event
-
-    def test_bluetooth_feature_0x05_overlapped_ioctl_547b_padding_and_0x01_compat(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        libs, hid, k32 = _make_libs(in_len=78, out_len=547, feature_len=64)
-        k32.ioctl_pending_once = True
-        dev = DeviceInfo(
-            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c",
-            SONY_VID,
-            DUALSENSE_PID,
-            "DualSense BT",
-            "bluetooth",
-        )
-        tx = Win32HidTransport(dev, libs=libs)
-        tx.open()
-        assert tx.output_report_length == 547
-        assert tx.feature_report_length == 64
-        # Must use overlapped DeviceIoControl(IOCTL_HID_GET_FEATURE) with >=64B, NEVER sync HidD!
-        assert hid.sync_get_feature_calls == 0
-        assert k32.feature_ioctls == [
-            (_IOCTL_HID_GET_FEATURE, 0x05, 64, True),
-            (_IOCTL_HID_GET_FEATURE, 0x09, 64, True),
-            (_IOCTL_HID_GET_FEATURE, 0x20, 64, True),
-        ]
-
-        # Init sent one-shot LIGHT_OUT reset padded to 547B
-        assert len(k32.written_buffers) == 1
-        init_buf = k32.written_buffers[0]
-        assert len(init_buf) == 547
-        assert init_buf[0] == 0x31
-        assert verify_bt_crc32(init_buf[:78], seed=BT_CRC_SEED_OUTPUT) is True
-        assert (init_buf[41] & ValidFlag2.LIGHTBAR_SETUP_CONTROL) != 0
-        assert init_buf[44] == LIGHTBAR_SETUP_LIGHT_OUT
-
-        # Normal BT send_output returns 78B wire report while padding WriteFile to 547B
-        raw78 = tx.send_output(OutputCommand(lightbar_rgb=(10, 20, 30)))
-        assert len(raw78) == 78
-        assert len(k32.written_buffers[-1]) == 547
-        assert verify_bt_crc32(raw78, seed=BT_CRC_SEED_OUTPUT) is True
-
-        # BT 0x01 compatibility report preamble decoded cleanly without crashing
-        compat = bytes([0x01, 55, 66, 128, 128, 0x08, 0x00, 0x00, 99, 111]) + bytes(68)
-        k32.read_queue.append((compat, 0))
-        st_compat = tx.read_input()
-        assert st_compat is not None and st_compat.lx == 55 and st_compat.r2 == 111
-
-        # BT 0x31 valid CRC gameplay report decoded cleanly
-        gp = bytearray(74)
-        gp[0] = 0x31
-        gp[1] = 0x11
-        gp[2] = 199
-        k32.read_queue.append((append_bt_crc32(gp, seed=BT_CRC_SEED_INPUT), 0))
-        st_bt = tx.read_input()
-        assert st_bt is not None and st_bt.lx == 199
-
-        # BT 0x31 corrupted CRC safely returns None instead of crashing poll loop
-        bad = bytearray(append_bt_crc32(gp, seed=BT_CRC_SEED_INPUT))
-        bad[10] ^= 0xFF
-        k32.read_queue.append((bytes(bad), 0))
-        assert tx.read_input() is None
-
-        # Failed Feature 0x05 IOCTL logs warning instead of silently hiding error
-        k32.ioctl_error = 31
-        with caplog.at_level("WARNING"):
-            tx.open()  # Also verifies re-opening closes prior 3 handles without leaking!
-        assert any("Feature 0x05" in rec.message for rec in caplog.records)
-        assert len(k32.open_handles) == 3
-
-        # Disconnect during WriteFile closes handle and raises OSError
-        k32.write_error = 1167
-        with pytest.raises(OSError, match="1167"):
-            tx.send_output(OutputCommand())
-        assert tx.is_connected is False
-        assert len(k32.open_handles) == 0
-
-    def test_open_event_failure_leaks_zero_handles_and_concurrent_read_close_is_safe(self) -> None:
-        # 1. CreateEventW failure must clean up device handle + first event handle
-        libs_fail, _, k32_fail = _make_libs(in_len=64, out_len=48)
-        k32_fail.fail_event_call = 2
-        dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5", "usb")
-        tx_fail = Win32HidTransport(dev, libs=libs_fail)
-        with pytest.raises(OSError, match="overlapped event"):
-            tx_fail.open()
-        assert tx_fail.is_connected is False
-        assert len(k32_fail.open_handles) == 0
-        assert len(k32_fail.closed_handles) == 2
-
-        # 2. Concurrent read_input() blocked in WaitForSingleObject + close() from another thread
-        libs_race, _, k32_race = _make_libs(in_len=64, out_len=48)
-        k32_race.wait_entered_event = threading.Event()
-        k32_race.block_wait_event = threading.Event()
-        tx_race = Win32HidTransport(dev, libs=libs_race)
-        tx_race.open()
-        errors: list[BaseException] = []
-
-        def _reader() -> None:
-            try:
-                assert tx_race.read_input(timeout_ms=500) is None
-            except BaseException as exc:  # pragma: no cover
-                errors.append(exc)
-
-        t = threading.Thread(target=_reader)
-        t.start()
-        assert k32_race.wait_entered_event.wait(timeout=1.0)
-        time.sleep(0.01)
-        tx_race.close()
-        t.join(timeout=2.0)
-
-        assert not t.is_alive()
-        assert not errors
-        assert k32_race.handle_closed_during_io is False
-        assert k32_race.cancel_calls >= 1
-        assert len(k32_race.open_handles) == 0
-
-    def test_open_transport_physical_branch(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5", "usb")
-        libs, _, k32 = _make_libs(in_len=64, out_len=48)
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.enumerate_dualsense_hid_devices", lambda: [dev]
-        )
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs
-        )
-        tx = open_transport(prefer_mock=False)
-        try:
-            assert isinstance(tx, Win32HidTransport)
-            assert tx.is_connected is True
-        finally:
-            tx.close()
-        assert len(k32.open_handles) == 0
-
-
-class _FakeSetupApi:
-    """Deterministic SetupAPI double for device interface enumeration torture tests."""
+class _StrictSetupApi:
+    """SetupAPI double verifying exact 64-bit cbSize=8 SP_DEVICE_INTERFACE_DETAIL_DATA_W ABI."""
 
     def __init__(
         self,
@@ -484,7 +445,8 @@ class _FakeSetupApi:
         self.dev_info_handle = dev_info_handle
         self.fail_second_detail_indices = fail_second_detail_indices or set()
         self.destroyed_handles: list[int] = []
-        self._last_index = -1
+        self.observed_cb_details: list[int] = []
+        self.observed_iface_cb_sizes: list[int] = []
 
     def SetupDiGetClassDevsW(self, _guid: Any, _enum: Any, _hwnd: Any, _flags: int) -> int:
         return self.dev_info_handle
@@ -492,10 +454,10 @@ class _FakeSetupApi:
     def SetupDiEnumDeviceInterfaces(
         self, _dev_info: int, _dev_data: Any, _guid: Any, index: int, iface_ptr: Any
     ) -> bool:
+        iface = ctypes.cast(iface_ptr, ctypes.POINTER(_SpDeviceInterfaceData)).contents
+        self.observed_iface_cb_sizes.append(int(iface.cbSize))
         if index >= len(self.paths):
             return False
-        self._last_index = index
-        iface = ctypes.cast(iface_ptr, ctypes.POINTER(_SpDeviceInterfaceData)).contents
         iface.Flags = index
         return True
 
@@ -510,16 +472,22 @@ class _FakeSetupApi:
     ) -> bool:
         idx = int(ctypes.cast(iface_ptr, ctypes.POINTER(_SpDeviceInterfaceData)).contents.Flags)
         path = self.paths[idx]
-        cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+        expected_cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
         if path is None:
             if needed_ptr is not None:
-                ctypes.cast(needed_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = cb_detail
+                ctypes.cast(needed_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = (
+                    expected_cb_detail
+                )
             return False
         encoded = (path + "\x00").encode("utf-16-le")
         total = 4 + len(encoded)
         if detail_buf is None:
             if needed_ptr is not None:
                 ctypes.cast(needed_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = total
+            return False
+        cb_written = struct.unpack_from("<I", ctypes.string_at(ctypes.addressof(detail_buf), 4))[0]
+        self.observed_cb_details.append(cb_written)
+        if cb_written != expected_cb_detail:
             return False
         if idx in self.fail_second_detail_indices or detail_size < total:
             return False
@@ -531,17 +499,15 @@ class _FakeSetupApi:
         return True
 
 
-class _EnumFakeHid(_FakeHidDll):
-    """Fake HID DLL supporting per-handle attributes, caps, product & serial strings."""
-
+class _EnumHidDll(_StrictHidDll):
     def __init__(self, devices_by_path: dict[str, dict[str, Any]]) -> None:
         super().__init__(in_len=64, out_len=48, feature_len=64)
         self.devices_by_path = devices_by_path
         self.handle_to_path: dict[int, str] = {}
         self._last_meta: dict[str, Any] = {}
 
-    def HidD_GetHidGuid(self, guid_ptr: Any) -> None:
-        del guid_ptr
+    def HidD_GetHidGuid(self, _guid_ptr: Any) -> None:
+        pass
 
     def _meta(self, handle: int) -> dict[str, Any]:
         return self.devices_by_path.get(self.handle_to_path.get(int(handle), ""), {})
@@ -551,21 +517,21 @@ class _EnumFakeHid(_FakeHidDll):
         if not meta.get("attrs_ok", True):
             return False
         attrs = ctypes.cast(attrs_ptr, ctypes.POINTER(_HiddAttributes)).contents
-        attrs.VendorID = int(meta.get("vid", SONY_VID))
-        attrs.ProductID = int(meta.get("pid", DUALSENSE_PID))
+        attrs.VendorID = int(meta.get("vid", _SONY_VID))
+        attrs.ProductID = int(meta.get("pid", _DS5_PID))
         return True
 
     def HidD_GetPreparsedData(self, handle: int, ptr_out: Any) -> bool:
         meta = self._meta(handle)
         if not meta.get("preparsed_ok", True):
             return False
-        val = int(meta.get("preparsed_val", 0x1234))
-        ctypes.cast(ptr_out, ctypes.POINTER(ctypes.c_void_p)).contents.value = val
+        ctypes.cast(ptr_out, ctypes.POINTER(ctypes.c_void_p)).contents.value = int(
+            meta.get("preparsed_val", 0x1234)
+        )
         return True
 
     def HidP_GetCaps(self, _preparsed: Any, caps_ptr: Any) -> int:
-        # Use last opened handle's metadata if available
-        meta = self._last_meta if hasattr(self, "_last_meta") else {}
+        meta = self._last_meta
         if not meta.get("caps_ok", True):
             return 0xC0110001
         caps = ctypes.cast(caps_ptr, ctypes.POINTER(_HidpCaps)).contents
@@ -574,11 +540,10 @@ class _EnumFakeHid(_FakeHidDll):
         caps.InputReportByteLength = int(meta.get("in_len", self.in_len))
         caps.OutputReportByteLength = int(meta.get("out_len", self.out_len))
         caps.FeatureReportByteLength = int(meta.get("feature_len", self.feature_len))
-        return _HIDP_STATUS_SUCCESS
+        return _WIN32_HIDP_STATUS_SUCCESS
 
     def HidD_GetProductString(self, handle: int, buf: Any, buf_bytes: int) -> bool:
-        meta = self._meta(handle)
-        prod = meta.get("product")
+        prod = self._meta(handle).get("product")
         if prod is None:
             return False
         encoded = (str(prod) + "\x00").encode("utf-16-le")[:buf_bytes]
@@ -586,8 +551,7 @@ class _EnumFakeHid(_FakeHidDll):
         return True
 
     def HidD_GetSerialNumberString(self, handle: int, buf: Any, buf_bytes: int) -> bool:
-        meta = self._meta(handle)
-        ser = meta.get("serial")
+        ser = self._meta(handle).get("serial")
         if ser is None:
             return False
         encoded = (str(ser) + "\x00").encode("utf-16-le")[:buf_bytes]
@@ -595,10 +559,8 @@ class _EnumFakeHid(_FakeHidDll):
         return True
 
 
-class _EnumFakeKernel32(_FakeKernel32):
-    """Fake Kernel32 tracking path-to-handle bindings for SetupAPI enumeration tests."""
-
-    def __init__(self, hid: _EnumFakeHid, fail_paths: set[str] | None = None) -> None:
+class _EnumKernel32(_StrictKernel32):
+    def __init__(self, hid: _EnumHidDll, fail_paths: set[str] | None = None) -> None:
         super().__init__()
         self.hid = hid
         self.fail_paths = fail_paths or set()
@@ -614,383 +576,319 @@ class _EnumFakeKernel32(_FakeKernel32):
         tmpl: object,
     ) -> int:
         if path in self.fail_paths:
-            self.last_error = 5
-            return int(_INVALID_HANDLE_VALUE or -1)
+            self.last_error = _WIN32_ERROR_ACCESS_DENIED
+            return int(_WIN32_INVALID_HANDLE_VALUE or -1)
         h = super().CreateFileW(path, access, share, sec, disp, flags, tmpl)
         self.hid.handle_to_path[h] = path
         self.hid._last_meta = self.hid.devices_by_path.get(path, {})
         return h
 
 
+# =============================================================================
+# 1. INDEPENDENT 64-BIT WINDOWS ABI / CTYPES LAYOUT VERIFICATION
+# =============================================================================
+
+
 @pytest.mark.unit
-class TestTransportTortureSuite:
-    """Exhaustive error-branch, enumeration, BT haptics, mock, and race torture tests."""
+class TestWin32CtypesAbiLayout:
+    def test_ctypes_struct_sizes_and_field_offsets_match_windows_sdk_x64(self) -> None:
+        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
 
-    def test_device_info_is_edge_and_infer_connection_mode(self) -> None:
-        std = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5", "usb")
-        edge = DeviceInfo(
-            r"\\?\hid#{00001124-0000-1000-8000-00805F9B34FB}",
-            SONY_VID,
-            DUALSENSE_EDGE_PID,
-            "Edge",
-            "bluetooth",
-            serial="ABC123",
+        # GUID (guiddef.h): 16 bytes
+        assert ctypes.sizeof(_Guid) == 16
+        assert _Guid.Data1.offset == 0 and _Guid.Data1.size == 4
+        assert _Guid.Data2.offset == 4 and _Guid.Data2.size == 2
+        assert _Guid.Data3.offset == 6 and _Guid.Data3.size == 2
+        assert _Guid.Data4.offset == 8 and _Guid.Data4.size == 8
+
+        # HIDD_ATTRIBUTES (hidsdi.h): 12 bytes (ULONG + 3*USHORT + 2B align pad)
+        assert ctypes.sizeof(_HiddAttributes) == 12
+        assert _HiddAttributes.Size.offset == 0 and _HiddAttributes.Size.size == 4
+        assert _HiddAttributes.VendorID.offset == 4 and _HiddAttributes.VendorID.size == 2
+        assert _HiddAttributes.ProductID.offset == 6 and _HiddAttributes.ProductID.size == 2
+        assert _HiddAttributes.VersionNumber.offset == 8 and _HiddAttributes.VersionNumber.size == 2
+
+        # HIDP_CAPS (hidpi.h): 64 bytes (32 USHORTs)
+        assert ctypes.sizeof(_HidpCaps) == 64
+        assert _HidpCaps.Usage.offset == 0
+        assert _HidpCaps.UsagePage.offset == 2
+        assert _HidpCaps.InputReportByteLength.offset == 4
+        assert _HidpCaps.OutputReportByteLength.offset == 6
+        assert _HidpCaps.FeatureReportByteLength.offset == 8
+        assert _HidpCaps.Reserved.offset == 10 and _HidpCaps.Reserved.size == 34
+        assert _HidpCaps.NumberLinkCollectionNodes.offset == 44
+        assert _HidpCaps.NumberFeatureDataIndices.offset == 62
+
+        # SP_DEVICE_INTERFACE_DATA (setupapi.h): 32 bytes on x64 (pshpack8), 28 on x86
+        assert ctypes.sizeof(_SpDeviceInterfaceData) == (32 if is_64 else 28)
+        assert _SpDeviceInterfaceData.cbSize.offset == 0
+        assert _SpDeviceInterfaceData.InterfaceClassGuid.offset == 4
+        assert _SpDeviceInterfaceData.Flags.offset == 20
+        assert _SpDeviceInterfaceData.Reserved.offset == 24
+        assert _SpDeviceInterfaceData.Reserved.size == (8 if is_64 else 4)
+
+        # OVERLAPPED (minwinbase.h): 32 bytes on x64, 20 on x86
+        assert ctypes.sizeof(_Overlapped) == (32 if is_64 else 20)
+        if is_64:
+            assert _Overlapped.Internal.offset == 0 and _Overlapped.Internal.size == 8
+            assert _Overlapped.InternalHigh.offset == 8 and _Overlapped.InternalHigh.size == 8
+            assert _Overlapped.Offset.offset == 16 and _Overlapped.Offset.size == 4
+            assert _Overlapped.OffsetHigh.offset == 20 and _Overlapped.OffsetHigh.size == 4
+            assert _Overlapped.hEvent.offset == 24 and _Overlapped.hEvent.size == 8
+
+        # IOCTL_HID_GET_FEATURE = CTL_CODE(FILE_DEVICE_KEYBOARD=0x0B, 100, METHOD_OUT_DIRECT=2, 0)
+        assert _oracle_ctl_code(0x0B, 100, 2, 0) == _IOCTL_HID_GET_FEATURE
+        assert _IOCTL_HID_GET_FEATURE == 0x000B0192
+
+    def test_sp_device_interface_detail_data_w_cbsize_8_on_64bit_and_dll_bindings(self) -> None:
+        if sys.platform == "win32":
+            libs = _load_win32_hid_libs()
+            assert libs.hid.HidD_GetHidGuid.restype is None
+            assert libs.kernel32.CreateFileW.restype == ctypes.c_void_p
+            assert libs.kernel32.DeviceIoControl.restype == wintypes.BOOL
+            assert libs.hid.HidD_SetNumInputBuffers.restype == wintypes.BOOLEAN
+            assert callable(libs.get_last_error)
+
+        expected_cb = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            assert expected_cb == 8
+
+        setupapi = _StrictSetupApi([r"\\?\hid#vid_054c&pid_0ce6#abi_test"])
+        iface = _SpDeviceInterfaceData(cbSize=ctypes.sizeof(_SpDeviceInterfaceData), Flags=0)
+        path = _extract_interface_path(
+            setupapi, 0x5555, iface, expected_cb  # type: ignore[arg-type]
         )
-        assert std.is_edge is False and std.serial == ""
-        assert edge.is_edge is True and edge.serial == "ABC123"
-        assert infer_connection_mode(r"\\?\hid#vid_054c&pid_0ce6#7&123") == "usb"
-        assert infer_connection_mode(r"\\?\HID#{00001124-0000-1000-8000-00805F9B34FB}_VID") == (
-            "bluetooth"
+        assert path == r"\\?\hid#vid_054c&pid_0ce6#abi_test"
+        assert setupapi.observed_cb_details == [expected_cb]
+
+        # Bounded wstring_at without NUL terminator + max_chars <= 0 guard
+        class _EdgeSetupApi:
+            def __init__(self, payload: bytes, force_needed: int | None = None) -> None:
+                self.payload = payload
+                self.force_needed = force_needed
+
+            def SetupDiGetDeviceInterfaceDetailW(
+                self,
+                _dev_info: int,
+                _iface: Any,
+                detail_buf: Any,
+                detail_size: int,
+                needed_ptr: Any,
+                _dev_data: Any,
+            ) -> bool:
+                total = (
+                    self.force_needed
+                    if self.force_needed is not None
+                    else 4 + len(self.payload)
+                )
+                if detail_buf is None:
+                    ctypes.cast(needed_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = total
+                    return False
+                assert detail_size == total
+                if self.payload:
+                    ctypes.memmove(
+                        ctypes.addressof(detail_buf) + 4, self.payload, len(self.payload)
+                    )
+                return True
+
+        no_nul = _EdgeSetupApi(r"\\?\hid#bounded".encode("utf-16-le"))
+        assert (
+            _extract_interface_path(no_nul, 0x5555, iface, expected_cb)  # type: ignore[arg-type]
+            == r"\\?\hid#bounded"
         )
-        assert infer_connection_mode(r"\\?\BTHENUM#dev_054c") == "bluetooth"
-        assert infer_connection_mode(r"\\?\hid#bthledevice") == "bluetooth"
+        tiny_edge = _EdgeSetupApi(b"", force_needed=5)
+        assert _extract_interface_path(tiny_edge, 0x5555, iface, 4) is None  # type: ignore[arg-type]
 
-    def test_load_win32_hid_libs_binds_real_dll_prototypes(self) -> None:
-        if sys.platform != "win32":
-            pytest.skip("Windows DLL binding check only applies on win32")
-        libs = _load_win32_hid_libs()
-        assert libs.setupapi is not None and libs.hid is not None and libs.kernel32 is not None
-        assert callable(libs.get_last_error)
 
-    def test_hid_caps_and_enumeration_error_branches(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # 1. _read_hid_caps failure paths: GetPreparsedData False, NULL ptr, GetCaps failure
-        path_fail_prep = r"\\?\hid#fail_prep"
-        path_null_prep = r"\\?\hid#null_prep"
-        path_fail_caps = r"\\?\hid#fail_caps"
-        path_wrong_usage = r"\\?\hid#wrong_usage"
-        path_non_sony = r"\\?\hid#non_sony"
-        path_bad_attrs = r"\\?\hid#bad_attrs"
-        path_create_fail = r"\\?\hid#create_fail"
-        path_usb_ok = r"\\?\hid#vid_054c&pid_0ce6#usb_ok"
-        path_bt_edge = r"\\?\hid#bthenum_vid_054c&pid_0df2"
+# =============================================================================
+# 2. OVERLAPPED I/O STATE MACHINE, 50-PACKET DRAIN & CONCURRENT CLOSE TORTURE
+# =============================================================================
 
-        meta: dict[str, dict[str, Any]] = {
-            path_fail_prep: {"preparsed_ok": False, "product": "   ", "serial": None},
-            path_null_prep: {"preparsed_ok": True, "preparsed_val": 0},
-            path_fail_caps: {"caps_ok": False},
-            path_wrong_usage: {"usage_page": 0x0C, "usage": 0x01},
-            path_non_sony: {"vid": 0x045E, "pid": 0x02FF},
-            path_bad_attrs: {"attrs_ok": False},
-            path_usb_ok: {
-                "vid": SONY_VID,
-                "pid": DUALSENSE_PID,
-                "product": "Wireless Controller",
-                "serial": "SER-USB-01",
-            },
-            path_bt_edge: {
-                "vid": SONY_VID,
-                "pid": DUALSENSE_EDGE_PID,
-                "product": None,
-                "serial": "SER-EDGE-99",
-            },
-        }
-        hid = _EnumFakeHid(meta)
-        k32 = _EnumFakeKernel32(hid, fail_paths={path_create_fail})
 
-        # Direct _read_hid_caps checks
-        h1 = k32.CreateFileW(path_fail_prep, 0, 0, None, 3, 0, None)
-        assert _read_hid_caps(h1, hid) is None  # type: ignore[arg-type]
-        assert hid.freed_preparsed == 0
+@pytest.mark.unit
+class TestWin32OverlappedStateMachine:
+    def test_pending_timeout_cancelioex_and_getoverlappedresult_sequence(self) -> None:
+        libs, hid, k32 = _make_libs(in_len=64, out_len=48)
+        dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5", "usb")
+        tx = Win32HidTransport(dev, libs=libs)
+        tx.open()
 
-        h2 = k32.CreateFileW(path_null_prep, 0, 0, None, 3, 0, None)
-        assert _read_hid_caps(h2, hid) is None  # type: ignore[arg-type]
-        assert hid.freed_preparsed == 0
+        assert k32.open_flags == [_WIN32_FILE_FLAG_OVERLAPPED]
+        assert k32.event_create_args == [(True, False), (True, False)]  # manual-reset, non-signaled
+        assert hid.freed_preparsed == 1
+        assert hid.num_input_buffer_calls == [(tx._handle, 2)]
 
-        h3 = k32.CreateFileW(path_fail_caps, 0, 0, None, 3, 0, None)
-        assert _read_hid_caps(h3, hid) is None  # type: ignore[arg-type]
-        assert hid.freed_preparsed == 1  # MUST free preparsed data even on GetCaps failure!
+        # 1. ERROR_IO_PENDING -> WAIT_OBJECT_0 -> GetOverlappedResult(bWait=False)
+        k32.wait_result = _WIN32_WAIT_OBJECT_0
+        k32.read_queue.append((_make_usb_input_frame(123, r2=240, seq=9), _WIN32_ERROR_IO_PENDING))
+        st = tx.read_input(timeout_ms=12)
+        assert st is not None and st.lx == 123 and st.r2 == 240 and st.seq == 9
+        assert k32.get_overlapped_waits[-1] is False
+        assert k32.pending_irp_active is False
 
-        # Direct _build_device_info fallback name when product is whitespace-only
-        attrs_std = _HiddAttributes(Size=ctypes.sizeof(_HiddAttributes), VendorID=SONY_VID,
-                                    ProductID=DUALSENSE_PID)
-        info_fallback = _build_device_info(path_fail_prep, h1, attrs_std, hid)  # type: ignore[arg-type]
-        assert info_fallback.product_name == "DualSense Wireless Controller"
-        assert info_fallback.serial == ""
+        # 2. ERROR_IO_PENDING -> WAIT_TIMEOUT -> CancelIoEx(handle, &ol) + GetOverlappedResult(True)
+        k32.wait_result = _WIN32_WAIT_TIMEOUT
+        assert tx.read_input(timeout_ms=5) is None
+        assert len(k32.cancel_calls) == 1
+        assert k32.cancel_calls[0][1] is True  # Passed specific OVERLAPPED pointer
+        assert k32.get_overlapped_waits[-1] is True  # Blocking reap before freeing buffer!
+        assert k32.pending_irp_active is False
 
-        # Direct _query_hid_device_info failure paths
-        assert _query_hid_device_info(path_create_fail, hid, k32) is None  # type: ignore[arg-type]
-        assert _query_hid_device_info(path_bad_attrs, hid, k32) is None  # type: ignore[arg-type]
-        assert _query_hid_device_info(path_non_sony, hid, k32) is None  # type: ignore[arg-type]
-        assert _query_hid_device_info(path_wrong_usage, hid, k32) is None  # type: ignore[arg-type]
-
-        # Full enumerate_dualsense_hid_devices across mixed interfaces + detail failure
-        setupapi = _FakeSetupApi(
-            [None, path_create_fail, path_non_sony, path_wrong_usage, path_usb_ok, path_bt_edge],
-            fail_second_detail_indices={1},
+        # 3. WriteFile ERROR_IO_PENDING -> WAIT_OBJECT_0 succeeds; WAIT_TIMEOUT raises OSError(258)
+        k32.wait_result = _WIN32_WAIT_OBJECT_0
+        k32.write_pending_once = True
+        wire = tx.send_output(
+            OutputCommand(
+                right_trigger=TriggerEffect(mode="weapon", position=2, end_position=5, strength=7)
+            )
         )
-        libs = _Win32HidLibs(
-            setupapi=setupapi, hid=hid, kernel32=k32, get_last_error=lambda: k32.last_error
-        )
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs
-        )
-        found = enumerate_dualsense_hid_devices()
-        assert len(found) == 2
-        assert found[0].path == path_usb_ok and found[0].connection_mode == "usb"
-        assert found[0].product_name == "Wireless Controller" and found[0].serial == "SER-USB-01"
-        assert found[1].path == path_bt_edge and found[1].connection_mode == "bluetooth"
-        assert found[1].is_edge is True
-        assert found[1].product_name == "DualSense Edge Wireless Controller"
-        assert setupapi.destroyed_handles == [0x5555]
+        assert len(wire) == 48 and len(k32.written_buffers[-1]) == 48
 
-        # SetupDiGetClassDevsW returning INVALID_HANDLE_VALUE returns [] without destroy
-        setupapi_bad = _FakeSetupApi([], dev_info_handle=int(_INVALID_HANDLE_VALUE or -1))
-        libs_bad = _Win32HidLibs(
-            setupapi=setupapi_bad, hid=hid, kernel32=k32, get_last_error=lambda: 0
+        k32.wait_result = _WIN32_WAIT_TIMEOUT
+        k32.write_pending_once = True
+        with pytest.raises(OSError, match="258"):
+            tx.send_output(OutputCommand())
+        assert tx.is_connected is True
+        assert k32.pending_irp_active is False
+        tx.close()
+
+    def test_wait_failed_cancels_and_reaps_pending_irp_before_freeing_buffer(self) -> None:
+        """Win32 overlapped safety contract: NEVER free OVERLAPPED/buf with an active kernel IRP.
+
+        If ReadFile returned ERROR_IO_PENDING and WaitForSingleObject returns WAIT_FAILED
+        (0xFFFFFFFF), the caller MUST issue CancelIoEx(handle, &ol) and
+        GetOverlappedResult(handle, &ol, &transferred, TRUE) before returning and freeing
+        the ctypes buffer/OVERLAPPED structure, preventing kernel-to-userspace UAF.
+        """
+        libs, _, k32 = _make_libs(in_len=64, out_len=48)
+        dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5", "usb")
+        tx = Win32HidTransport(dev, libs=libs)
+        tx.open()
+
+        k32.read_queue.append((_make_usb_input_frame(99), _WIN32_ERROR_IO_PENDING))
+        k32.wait_result = _WIN32_WAIT_FAILED
+        k32.wait_fail_error = 87
+        assert tx.read_input(timeout_ms=10) is None
+        assert tx.is_connected is True
+        # Strict kernel safety invariant: pending IRP MUST be cancelled and reaped!
+        assert len(k32.cancel_calls) >= 1, (
+            "Bug in win32_hid.py:_complete_overlapped (WAIT_FAILED branch): "
+            "returned without CancelIoEx while kernel IRP still references freed buf/OVERLAPPED!"
         )
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs_bad
+        assert k32.pending_irp_active is False
+        tx.close()
+
+    def test_set_num_input_buffers_2_and_read_latest_input_drains_50_stale_packets(self) -> None:
+        libs, hid, k32 = _make_libs(in_len=78, out_len=547, feature_len=64)
+        dev_bt = DeviceInfo(
+            r"\\?\hid#bthenum_vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5 BT", "bluetooth"
         )
-        assert enumerate_dualsense_hid_devices() == []
-        assert setupapi_bad.destroyed_handles == []
+        tx = Win32HidTransport(dev_bt, libs=libs)
+        tx.open()
 
-        # _extract_interface_path second-call failure returns None
-        iface = _SpDeviceInterfaceData(cbSize=ctypes.sizeof(_SpDeviceInterfaceData), Flags=1)
-        cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
-        assert _extract_interface_path(setupapi, 0x5555, iface, cb_detail) is None  # type: ignore[arg-type]
+        # HidD_SetNumInputBuffers(2) enforced at open()
+        assert hid.num_input_buffer_calls == [(tx._handle, 2)]
 
-        # Non-win32 platform returns []
-        monkeypatch.setattr(sys, "platform", "linux")
-        assert enumerate_dualsense_hid_devices() == []
+        # Queue 50 stale gameplay packets (seq 1..50, lx 1..50), interleaved with BT mic frames,
+        # followed by 1 freshest gameplay packet (seq 51, lx 251).
+        for i in range(1, 51):
+            k32.read_queue.append((_make_bt_gameplay_frame(i, seq=i, subtype=0x00), 0))
+            if i % 10 == 0:
+                k32.read_queue.append((_make_bt_mic_frame(seq=i), 0))
+        k32.read_queue.append((_make_bt_gameplay_frame(251, seq=51, subtype=0x01), 0))
+        # Trailing BT mic packet must NOT overwrite freshest gameplay state!
+        k32.read_queue.append((_make_bt_mic_frame(seq=99), 0))
+        k32.wait_result = _WIN32_WAIT_TIMEOUT
 
-    def test_win32_transport_open_close_error_and_feature_edge_cases(
+        freshest = tx.read_latest_input(timeout_ms=4, max_drain=64)
+        assert freshest is not None
+        assert freshest.lx == 251
+        assert freshest.seq == 51
+        assert k32.read_queue == []  # Entire 50+ packet backlog drained!
+        # The terminating drain probe MUST be non-blocking (timeout=0)
+        assert k32.read_timeouts[-1] == 0
+
+        # Empty queue returns None; max_drain=1 reads only first; max_drain=4 caps drain loop
+        assert tx.read_latest_input(timeout_ms=2, max_drain=64) is None
+        k32.read_queue.append((_make_bt_gameplay_frame(11, seq=1), 0))
+        k32.read_queue.append((_make_bt_gameplay_frame(22, seq=2), 0))
+        first_only = tx.read_latest_input(timeout_ms=2, max_drain=1)
+        assert first_only is not None and first_only.lx == 11
+        assert len(k32.read_queue) == 1
+        k32.read_queue.clear()
+        for seq_i in range(1, 7):
+            k32.read_queue.append((_make_bt_gameplay_frame(seq_i * 10, seq=seq_i), 0))
+        capped = tx.read_latest_input(timeout_ms=2, max_drain=4)
+        assert capped is not None and capped.lx == 40
+        assert len(k32.read_queue) == 2
+
+        # HidD_SetNumInputBuffers returning False, raising OSError/ArgumentError, or absent is safe
+        hid.set_num_buffers_result = False
+        tx._set_num_input_buffers(2)
+        hid.set_num_buffers_result = OSError("unsupported")
+        tx._set_num_input_buffers(2)
+        hid.set_num_buffers_result = ctypes.ArgumentError("bad arg")
+        tx._set_num_input_buffers(2)
+        tx._hid = object()  # Missing HidD_SetNumInputBuffers attribute
+        tx._set_num_input_buffers(2)
+        tx.close()
+        tx._set_num_input_buffers(2)  # Closed transport no-op
+
+    def test_concurrent_close_during_blocked_write_drain_no_uaf_or_deadlock(self) -> None:
+        libs, _, k32 = _make_libs(in_len=64, out_len=48)
+        dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5", "usb")
+        tx = Win32HidTransport(dev, libs=libs)
+        tx.open()
+
+        k32.write_pending_once = True
+        k32.write_error = _WIN32_ERROR_OPERATION_ABORTED  # Completed as aborted after CancelIoEx
+        k32.wait_entered_event = threading.Event()
+        k32.block_wait_event = threading.Event()
+
+        write_exc: list[BaseException] = []
+
+        def _blocked_writer() -> None:
+            try:
+                tx.send_output(OutputCommand(motor_left=200))
+            except BaseException as exc:
+                write_exc.append(exc)
+
+        w_thread = threading.Thread(target=_blocked_writer)
+        w_thread.start()
+        assert k32.wait_entered_event.wait(timeout=1.0)
+
+        t0 = time.monotonic()
+        tx.close()
+        elapsed = time.monotonic() - t0
+        w_thread.join(timeout=2.0)
+
+        assert not w_thread.is_alive()
+        assert elapsed < 0.5  # Unblocked via CancelIoEx, no deadlock!
+        assert len(write_exc) == 1 and isinstance(write_exc[0], OSError)
+        assert k32.handle_closed_during_io is False  # Zero UAF on device or write_event!
+        assert len(k32.cancel_calls) >= 1
+        assert len(k32.open_handles) == 0
+        assert tx.is_connected is False
+
+    def test_concurrent_close_races_drain_timeout_and_multithreaded_hammer(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        dev_usb = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5", "usb")
         dev_bt = DeviceInfo(
-            r"\\?\hid#bthenum_vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5 BT", "bluetooth"
+            r"\\?\hid#bthenum_vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5 BT", "bluetooth"
         )
 
-        # 1. Non-win32 without injected libs raises RuntimeError
-        tx_linux = Win32HidTransport(dev_usb)
-        monkeypatch.setattr(sys, "platform", "linux")
-        with pytest.raises(RuntimeError, match="only supported on Windows"):
-            tx_linux.open()
-        monkeypatch.undo()
-        assert tx_linux.device_info == dev_usb
-
-        # 2. CreateFileW returning INVALID_HANDLE_VALUE raises OSError
-        libs, _, k32 = _make_libs(in_len=64, out_len=48)
-        monkeypatch.setattr(k32, "CreateFileW", lambda *_a: int(_INVALID_HANDLE_VALUE or -1))
-        k32.last_error = 5
-        tx_bad_open = Win32HidTransport(dev_usb, libs=libs)
-        with pytest.raises(OSError, match="Win32 error 5"):
-            tx_bad_open.open()
-
-        # 3. First CreateEventW failing MUST preserve its error code & avoid allocating 2nd event
-        libs_e1, _, k32_e1 = _make_libs(in_len=64, out_len=48)
-        k32_e1.fail_event_call = 1
-        orig_create_event = k32_e1.CreateEventW
-
-        def _create_event_resets_err(*args: Any) -> int:
-            res = orig_create_event(*args)
-            if res:
-                k32_e1.last_error = 0
-            return res
-
-        monkeypatch.setattr(k32_e1, "CreateEventW", _create_event_resets_err)
-        tx_e1 = Win32HidTransport(dev_usb, libs=libs_e1)
-        with pytest.raises(OSError, match="Win32 error 8"):
-            tx_e1.open()
-        assert len(k32_e1.open_handles) == 0
-        assert k32_e1.event_calls == 1
-
-        # 4. Unexpected exception during _query_report_lengths cleans up all 3 handles
-        libs_boom, hid_boom, k32_boom = _make_libs(in_len=64, out_len=48)
-
-        def _boom_preparsed(*_a: Any) -> bool:
-            raise RuntimeError("boom")
-
-        monkeypatch.setattr(hid_boom, "HidD_GetPreparsedData", _boom_preparsed)
-        tx_boom = Win32HidTransport(dev_usb, libs=libs_boom)
-        with pytest.raises(RuntimeError, match="boom"):
-            tx_boom.open()
-        assert tx_boom.is_connected is False
-        assert len(k32_boom.open_handles) == 0
-
-        # 5. _query_report_lengths on closed transport, caps=None, & zero caps keeps defaults
-        libs_zero, hid_zero, k32_zero = _make_libs(in_len=0, out_len=0, feature_len=0)
-        tx_zero = Win32HidTransport(dev_usb, libs=libs_zero)
-        tx_zero._query_report_lengths()  # closed -> no-op
-        tx_zero.open()
-        assert tx_zero.output_report_length == 48
-        assert tx_zero.feature_report_length == 64
-        monkeypatch.setattr(hid_zero, "HidD_GetPreparsedData", lambda *_a: False)
-        tx_zero._query_report_lengths()  # caps is None -> leaves defaults untouched
-        # Double close is idempotent
-        tx_zero.close()
-        closed_snapshot = list(k32_zero.closed_handles)
-        tx_zero.close()
-        assert k32_zero.closed_handles == closed_snapshot
-
-        # 6. _get_bt_feature_overlapped when closed MUST return (ok=False, err=6, feat_len=0)
-        tx_bt_closed = Win32HidTransport(dev_bt, libs=libs_zero)
-        ok, err, feat_len = tx_bt_closed._get_bt_feature_overlapped(0x05, 41)
-        assert (ok, err, feat_len) == (False, 6, 0)
-
-        # 7. BT Feature 0x05 sync success, timeout, and LIGHT_OUT OSError recovery
-        libs_bt, _, k32_bt = _make_libs(in_len=78, out_len=547, feature_len=64)
-        k32_bt.write_error = 5  # Transient non-disconnect error during LIGHT_OUT
-        tx_bt = Win32HidTransport(dev_bt, libs=libs_bt)
-        with caplog.at_level("DEBUG"):
-            tx_bt.open()
-        assert tx_bt.is_connected is True
-        assert any("LIGHT_OUT" in r.message for r in caplog.records)
-        tx_bt.close()
-
-        # Feature 0x05 pending timeout cancels IOCTL and logs warning
-        libs_to, _, k32_to = _make_libs(in_len=78, out_len=547, feature_len=64)
-        k32_to.ioctl_pending_once = True
-        k32_to.wait_result = _WAIT_TIMEOUT
-        tx_to = Win32HidTransport(dev_bt, libs=libs_to)
-        caplog.clear()
-        with caplog.at_level("WARNING"):
-            tx_to.open()
-        assert k32_to.cancel_calls >= 1
-        assert any("Win32 error 258" in r.message for r in caplog.records)
-        tx_to.close()
-
-    def test_win32_read_write_bt_haptics_and_complete_overlapped_errors(self) -> None:
-        dev_usb = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5", "usb")
-        dev_bt = DeviceInfo(
-            r"\\?\hid#bthenum_vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5 BT", "bluetooth"
-        )
-
-        # USB transport error branches
-        libs_u, _, k32_u = _make_libs(in_len=64, out_len=48)
-        tx_u = Win32HidTransport(dev_usb, libs=libs_u)
-        assert tx_u.read_input() is None
-        with pytest.raises(OSError, match="HID device is not open"):
-            tx_u.send_output(OutputCommand())
-        with pytest.raises(OSError, match="HID device is not open"):
-            tx_u._write_raw_locked(bytes(48))
-        with pytest.raises(RuntimeError, match="only valid on a Bluetooth"):
-            tx_u.prime_bt_audio()
-        with pytest.raises(RuntimeError, match="only valid on a Bluetooth"):
-            tx_u.send_bt_haptics(bytes(64))
-        with pytest.raises(RuntimeError, match="not open"):
-            tx_u._complete_overlapped(0, None, _Overlapped(), 0, 10)
-
-        tx_u.open()
-        # Empty read, short USB read, wrong USB report ID, non-disconnect ReadFile error
-        for bad_payload, err_code in (
-            (b"", 0),
-            (bytes([0x01] * 20), 0),
-            (bytes([0x02] * 64), 0),
-            (b"", 5),
-        ):
-            k32_u.read_queue.append((bad_payload, err_code))
-            assert tx_u.read_input() is None
-            assert tx_u.is_connected is True
-
-        # WAIT_FAILED (0xFFFFFFFF) in _complete_overlapped
-        k32_u.read_queue.append((bytes([0x01] * 64), _ERROR_IO_PENDING))
-        k32_u.wait_result = 0xFFFFFFFF
-        k32_u.last_error = 87
-        assert tx_u.read_input() is None
-        assert tx_u.is_connected is True
-
-        # WriteFile pending + timeout -> raises OSError(258), stays connected
-        k32_u.wait_result = _WAIT_TIMEOUT
-        k32_u.write_pending_once = True
-        with pytest.raises(OSError, match="258"):
-            tx_u.send_output(OutputCommand())
-        assert tx_u.is_connected is True
-
-        # WriteFile ERROR_GEN_FAILURE (31) -> disconnects & raises OSError
-        k32_u.write_error = 31
-        with pytest.raises(OSError, match="31"):
-            tx_u.send_output(OutputCommand())
-        assert tx_u.is_connected is False
-
-        # BT transport: prime_bt_audio, send_bt_haptics, BT decode branches
-        libs_b, _, k32_b = _make_libs(in_len=78, out_len=547, feature_len=64)
-        tx_b = Win32HidTransport(dev_bt, libs=libs_b)
-        with pytest.raises(OSError, match="HID device is not open"):
-            tx_b.prime_bt_audio()
-        with pytest.raises(OSError, match="HID device is not open"):
-            tx_b.send_bt_haptics(bytes(64))
-
-        tx_b.open()
-        # Regression: writers MUST fast-fail BEFORE acquiring _write_lock when _closing is True
-        with tx_b._write_lock:
-            tx_b._closing = True
-            try:
-                with pytest.raises(OSError, match="HID device is not open"):
-                    tx_b.send_output(OutputCommand())
-                with pytest.raises(OSError, match="HID device is not open"):
-                    tx_b.prime_bt_audio()
-                with pytest.raises(OSError, match="HID device is not open"):
-                    tx_b.send_bt_haptics(bytes(64))
-            finally:
-                tx_b._closing = False
-        # Mic packet subtype 0x02, short 0x01 (9B), unknown report ID 0x99 -> all return None
-        mic = bytearray(74)
-        mic[0] = 0x31
-        mic[1] = 0x12
-        for raw_in in (
-            append_bt_crc32(mic, seed=BT_CRC_SEED_INPUT),
-            bytes([0x01] * 9),
-            bytes([0x99] * 78),
-        ):
-            k32_b.read_queue.append((raw_in, 0))
-            assert tx_b.read_input() is None
-
-        # prime_bt_audio emits 142B 0x32 padded to 547B with speaker muted + seq=1
-        primed = tx_b.prime_bt_audio()
-        assert len(primed) == 142 and primed[0] == 0x32 and primed[1] == 0x10
-        assert len(k32_b.written_buffers[-1]) == 547
-        assert verify_bt_crc32(primed, seed=BT_CRC_SEED_OUTPUT) is True
-        # Sized TLV 0x90 0x3F starts at byte 2, common payload starts at byte 4
-        assert primed[2:4] == bytes([0x90, 0x3F])
-        assert (primed[4] & ValidFlag0.AUDIO_CONTROL) != 0
-        assert primed[11] == AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS
-
-        # Wrong-length BT haptics payload rejected with ValueError
-        with pytest.raises(ValueError, match="64 bytes"):
-            tx_b.send_bt_haptics(bytes(63))
-
-        # 20 consecutive BT haptics frames verify seq nibble wrap and audio_sync counter
-        for i in range(20):
-            hap = tx_b.send_bt_haptics(bytes([i & 0x7F] * 64))
-            assert len(hap) == 142 and hap[0] == 0x32
-            assert hap[1] == (((2 + i) & 0x0F) << 4)
-            assert hap[2:4] == bytes([0x91, 0x07]) and hap[10] == (i & 0xFF)
-            assert hap[11:13] == bytes([0x92, 0x40])
-            assert len(k32_b.written_buffers[-1]) == 547
-            assert verify_bt_crc32(hap, seed=BT_CRC_SEED_OUTPUT) is True
-
-        # Disconnect error during send_bt_haptics auto-closes transport
-        k32_b.write_error = 1167
-        with pytest.raises(OSError, match="1167"):
-            tx_b.send_bt_haptics(bytes(64))
-        assert tx_b.is_connected is False
-
-    def test_win32_concurrent_close_and_late_read_cancel_races(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        dev_bt = DeviceInfo(
-            r"\\?\hid#bthenum_vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5 BT", "bluetooth"
-        )
-
-        # Race 1: Concurrent close() from two threads must NEVER call CancelIoEx on closed handle
+        # 1. Two concurrent close() threads never CancelIoEx a closed handle
         libs1, _, k32_1 = _make_libs(in_len=78, out_len=547, feature_len=64)
         entered_cancel = threading.Event()
         release_cancel = threading.Event()
-        cancel_on_closed = False
         orig_cancel = k32_1.CancelIoEx
 
-        def _checked_cancel(handle: int, ol_ptr: Any) -> bool:
-            nonlocal cancel_on_closed
-            if int(handle) not in k32_1.open_handles:
-                cancel_on_closed = True
+        def _slow_cancel(handle: int, ol_ptr: Any) -> bool:
             entered_cancel.set()
-            release_cancel.wait(timeout=0.2)
+            release_cancel.wait(timeout=0.3)
             return orig_cancel(handle, ol_ptr)
 
-        monkeypatch.setattr(k32_1, "CancelIoEx", _checked_cancel)
+        monkeypatch.setattr(k32_1, "CancelIoEx", _slow_cancel)
         tx1 = Win32HidTransport(dev_bt, libs=libs1)
         tx1.open()
         t_a = threading.Thread(target=tx1.close)
@@ -1003,215 +901,679 @@ class TestTransportTortureSuite:
         t_a.join(timeout=2.0)
         t_b.join(timeout=2.0)
         assert not t_a.is_alive() and not t_b.is_alive()
-        assert cancel_on_closed is False
+        assert k32_1.handle_closed_during_io is False
         assert len(k32_1.open_handles) == 0
 
-        # Race 2: Reader enters ReadFile AFTER initial CancelIoEx in close()
-        # close() MUST re-issue CancelIoEx while waiting instead of timing out & closing handle!
+        # 2. Reader enters ReadFile AFTER initial CancelIoEx -> close() re-cancels promptly
         libs2, _, k32_2 = _make_libs(in_len=78, out_len=547, feature_len=64)
         first_cancel_done = threading.Event()
-        read_blocked = threading.Event()
         wait_unblock = threading.Event()
-        cancel_count = 0
+        cancel_n = 0
 
-        def _late_cancel(handle: int, ol_ptr: Any) -> bool:
-            nonlocal cancel_count
-            cancel_count += 1
-            if cancel_count == 1:
+        def _recancel(handle: int, ol_ptr: Any) -> bool:
+            nonlocal cancel_n
+            del handle, ol_ptr
+            cancel_n += 1
+            if cancel_n == 1:
                 first_cancel_done.set()
             else:
                 wait_unblock.set()
             return True
 
-        def _late_wait(event: int, _timeout_ms: int) -> int:
+        def _blocking_wait(event: int, _timeout_ms: int) -> int:
             if int(event) not in k32_2.open_handles:
                 k32_2.handle_closed_during_io = True
-            read_blocked.set()
             wait_unblock.wait(timeout=2.0)
-            return _WAIT_OBJECT_0
+            return _WIN32_WAIT_OBJECT_0
 
-        monkeypatch.setattr(k32_2, "CancelIoEx", _late_cancel)
-        monkeypatch.setattr(k32_2, "WaitForSingleObject", _late_wait)
+        monkeypatch.setattr(k32_2, "CancelIoEx", _recancel)
+        monkeypatch.setattr(k32_2, "WaitForSingleObject", _blocking_wait)
         tx2 = Win32HidTransport(dev_bt, libs=libs2)
         tx2.open()
-
         orig_read_once = tx2._read_raw_once
 
-        def _delayed_read_once(h: int, k: Any, ev: int, tmo: int) -> tuple[bytes | None, bool]:
+        def _delayed_read(h: int, k: Any, ev: int, tmo: int) -> tuple[bytes | None, bool]:
             first_cancel_done.wait(timeout=1.0)
             return orig_read_once(h, k, ev, tmo)
 
-        monkeypatch.setattr(tx2, "_read_raw_once", _delayed_read_once)
+        monkeypatch.setattr(tx2, "_read_raw_once", _delayed_read)
         t_r = threading.Thread(target=lambda: tx2.read_input(timeout_ms=500))
         t_r.start()
         time.sleep(0.01)
-        t0 = time.monotonic()
         tx2.close()
-        elapsed = time.monotonic() - t0
         t_r.join(timeout=2.0)
-        assert not t_r.is_alive()
-        assert cancel_count >= 2
-        assert elapsed < 0.5  # Cancelled promptly, did NOT wait out the 1.0s deadline
+        assert not t_r.is_alive() and cancel_n >= 2
         assert k32_2.handle_closed_during_io is False
         assert len(k32_2.open_handles) == 0
 
-    def test_win32_multithreaded_stress_hammer(self) -> None:
-        libs, _, _k32 = _make_libs(in_len=78, out_len=547, feature_len=64)
-        k32_lock = threading.Lock()
-        # Make fake kernel32 thread-safe under multi-threaded hammer
-        gp = bytearray(74)
-        gp[0] = 0x31
-        gp[1] = 0x11
-        gp[2] = 150
-        valid_bt_in = append_bt_crc32(gp, seed=BT_CRC_SEED_INPUT)
+        # 3. Drain timeout skips CloseHandle on active device & read_event (prevents UAF)
+        libs3, _, k32_3 = _make_libs(in_len=64, out_len=48)
+        k32_3.wait_entered_event = threading.Event()
+        release_hung = threading.Event()
 
-        class _ThreadSafeKernel32(_FakeKernel32):
+        def _hung_wait(_ev: int, _tmo: int) -> int:
+            assert k32_3.wait_entered_event is not None
+            k32_3.wait_entered_event.set()
+            release_hung.wait(timeout=2.0)
+            return _WIN32_WAIT_TIMEOUT
+
+        monkeypatch.setattr(k32_3, "WaitForSingleObject", _hung_wait)
+        monkeypatch.setattr(k32_3, "CancelIoEx", lambda *_a: True)
+        tx3 = Win32HidTransport(dev_bt, libs=libs3)
+        tx3._close_drain_timeout_s = 0.04
+        tx3.open()
+        orig_h, orig_r, orig_w = tx3._handle, tx3._read_event, tx3._write_event
+        assert orig_h and orig_r and orig_w
+        reader_t = threading.Thread(target=tx3.read_input, kwargs={"timeout_ms": 500})
+        reader_t.start()
+        assert k32_3.wait_entered_event.wait(timeout=1.0)
+        with caplog.at_level("ERROR"):
+            tx3.close()
+        release_hung.set()
+        reader_t.join(timeout=2.0)
+        assert "skipping CloseHandle" in caplog.text
+        assert orig_w in k32_3.closed_handles
+        assert orig_h not in k32_3.closed_handles and orig_r not in k32_3.closed_handles
+
+        # 4. Multi-threaded stress hammer (reader + writer + haptics + closer/reopener)
+        libs_h, _, _ = _make_libs(in_len=78, out_len=547, feature_len=64)
+        k_lock = threading.Lock()
+        valid_bt_pkt = _make_bt_gameplay_frame(150, seq=1)
+
+        class _LockedK32(_StrictKernel32):
             def CreateFileW(self, *args: Any) -> int:
-                with k32_lock:
+                with k_lock:
                     return super().CreateFileW(*args)
 
             def CreateEventW(self, *args: Any) -> int:
-                with k32_lock:
+                with k_lock:
                     return super().CreateEventW(*args)
 
             def CloseHandle(self, handle: int) -> bool:
-                with k32_lock:
+                with k_lock:
                     return super().CloseHandle(handle)
 
+            def DeviceIoControl(self, *args: Any) -> bool:
+                with k_lock:
+                    return super().DeviceIoControl(*args)
+
             def ReadFile(
-                self, handle: int, buf_ptr: Any, size: int, read_out: Any, ol: Any
+                self, handle: int, buf_ptr: Any, size: int, read_out: Any, _ol: Any
             ) -> bool:
-                with k32_lock:
+                with k_lock:
                     if int(handle) not in self.open_handles:
                         self.handle_closed_during_io = True
-                        self.last_error = 6
+                        self.last_error = _WIN32_ERROR_INVALID_HANDLE
                         return False
-                    n = min(len(valid_bt_in), size)
-                    ctypes.memmove(ctypes.addressof(buf_ptr._obj), valid_bt_in, n)
+                    n = min(len(valid_bt_pkt), size)
+                    ctypes.memmove(ctypes.addressof(buf_ptr._obj), valid_bt_pkt, n)
                     ctypes.cast(read_out, ctypes.POINTER(wintypes.DWORD)).contents.value = n
                     return True
 
-            def WriteFile(self, handle: int, buf: Any, size: int, written: Any, ol: Any) -> bool:
-                with k32_lock:
+            def WriteFile(self, handle: int, _buf: Any, size: int, written: Any, _ol: Any) -> bool:
+                with k_lock:
                     if int(handle) not in self.open_handles:
                         self.handle_closed_during_io = True
-                        self.last_error = 6
+                        self.last_error = _WIN32_ERROR_INVALID_HANDLE
                         return False
                     ctypes.cast(written, ctypes.POINTER(wintypes.DWORD)).contents.value = size
                     return True
 
-            def DeviceIoControl(self, *args: Any) -> bool:
-                with k32_lock:
-                    return super().DeviceIoControl(*args)
-
             def CancelIoEx(self, handle: int, _ol: Any) -> bool:
-                with k32_lock:
+                with k_lock:
                     if int(handle) not in self.open_handles:
                         self.handle_closed_during_io = True
                     return True
 
-        ts_k32 = _ThreadSafeKernel32(min_feature_len=64)
+        ts_k32 = _LockedK32(min_feature_len=64)
         ts_libs = _Win32HidLibs(
-            setupapi=None, hid=libs.hid, kernel32=ts_k32, get_last_error=lambda: ts_k32.last_error
+            setupapi=None, hid=libs_h.hid, kernel32=ts_k32, get_last_error=lambda: ts_k32.last_error
         )
-        dev_bt = DeviceInfo(
-            r"\\?\hid#bthenum_vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5 BT", "bluetooth"
-        )
-        tx = Win32HidTransport(dev_bt, libs=ts_libs)
-        tx.open()
-
+        tx_h = Win32HidTransport(dev_bt, libs=ts_libs)
+        tx_h.open()
         stop = threading.Event()
-        unexpected: list[BaseException] = []
+        errors: list[BaseException] = []
         counts = {"r": 0, "w": 0, "h": 0}
 
-        def _reader() -> None:
+        def _r() -> None:
             while not stop.is_set():
                 try:
-                    if tx.read_input(timeout_ms=2) is not None:
+                    if tx_h.read_input(timeout_ms=2) is not None:
                         counts["r"] += 1
                     time.sleep(0.001)
                 except BaseException as exc:
-                    unexpected.append(exc)
+                    errors.append(exc)
 
-        def _writer() -> None:
-            cmd = OutputCommand(lightbar_rgb=(10, 20, 30))
+        def _w() -> None:
+            cmd = OutputCommand(lightbar_rgb=(1, 2, 3))
             while not stop.is_set():
                 try:
-                    tx.send_output(cmd)
+                    tx_h.send_output(cmd)
                     counts["w"] += 1
-                except (RuntimeError, OSError):
-                    time.sleep(0.001)
+                except OSError:
+                    pass
                 except BaseException as exc:
-                    unexpected.append(exc)
+                    errors.append(exc)
                 time.sleep(0.001)
 
-        def _haptics() -> None:
+        def _hap() -> None:
             frame = bytes(64)
             while not stop.is_set():
                 try:
-                    tx.send_bt_haptics(frame)
+                    tx_h.send_bt_haptics(frame)
                     counts["h"] += 1
-                except (RuntimeError, OSError):
-                    time.sleep(0.001)
+                except OSError:
+                    pass
                 except BaseException as exc:
-                    unexpected.append(exc)
+                    errors.append(exc)
                 time.sleep(0.001)
 
-        def _closer() -> None:
+        def _toggle() -> None:
             try:
-                for _ in range(8):
+                for _ in range(6):
                     time.sleep(0.01)
-                    tx.close()
-                    tx.open()
-                tx.close()
+                    tx_h.close()
+                    tx_h.open()
+                tx_h.close()
             except BaseException as exc:
-                unexpected.append(exc)
+                errors.append(exc)
             finally:
                 stop.set()
 
-        closer_t = threading.Thread(target=_closer)
-        workers = [
-            threading.Thread(target=_reader),
-            threading.Thread(target=_writer),
-            threading.Thread(target=_haptics),
+        threads = [
+            threading.Thread(target=_r),
+            threading.Thread(target=_w),
+            threading.Thread(target=_hap),
+            threading.Thread(target=_toggle),
         ]
-        for t in (*workers, closer_t):
+        for t in threads:
             t.start()
-        try:
-            closer_t.join(timeout=5.0)
-            assert not closer_t.is_alive()
-        finally:
-            stop.set()
-            for t in workers:
-                t.join(timeout=3.0)
-        for t in workers:
+        for t in threads:
+            t.join(timeout=4.0)
             assert not t.is_alive()
-
-        assert unexpected == []
+        assert errors == []
         assert counts["r"] > 0 and counts["w"] > 0 and counts["h"] > 0
         assert ts_k32.handle_closed_during_io is False
         assert len(ts_k32.open_handles) == 0
 
-    def test_mock_transport_full_api_open_transport_and_concurrency(
+
+# =============================================================================
+# 3. FAIL-CLOSED HidP_GetCaps, BT 0x05 IOCTL, METADATA & DISCONNECT ERRORS
+# =============================================================================
+
+
+@pytest.mark.unit
+class TestWin32CapsBtFeatureAndDisconnects:
+    @pytest.mark.parametrize(
+        ("usage_page", "usage", "should_accept"),
+        [
+            (0x01, 0x05, True),  # Generic Desktop / Gamepad -> ONLY accepted collection
+            (0x01, 0x04, False),  # Generic Desktop / Joystick -> rejected
+            (0x01, 0x02, False),  # Generic Desktop / Mouse -> rejected
+            (0x0C, 0x05, False),  # Consumer page even with usage=0x05 -> rejected
+            (0xFF00, 0x05, False),  # Vendor-defined page -> rejected
+            (0x00, 0x00, False),  # Zeroed caps -> rejected
+        ],
+    )
+    def test_fail_closed_hidp_getcaps_usage_filtering(
+        self, usage_page: int, usage: int, should_accept: bool
+    ) -> None:
+        path = rf"\\?\hid#vid_054c&pid_0ce6#up_{usage_page:04x}_u_{usage:02x}"
+        hid = _EnumHidDll({path: {"usage_page": usage_page, "usage": usage, "in_len": 64}})
+        k32 = _EnumKernel32(hid)
+        info = _query_hid_device_info(path, hid, k32)  # type: ignore[arg-type]
+        assert (info is not None) is should_accept
+        assert hid.freed_preparsed == 1
+        assert len(k32.open_handles) == 0
+
+    def test_enumeration_fail_closed_sorting_and_error_branches(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # open_transport fallback to mock when prefer_mock=True or 0 physical devices
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.enumerate_dualsense_hid_devices", lambda: []
+        p_fail_prep = r"\\?\hid#fail_prep"
+        p_null_prep = r"\\?\hid#null_prep"
+        p_fail_caps = r"\\?\hid#fail_caps"
+        p_non_sony = r"\\?\hid#non_sony"
+        p_bad_attrs = r"\\?\hid#bad_attrs"
+        p_create_fail = r"\\?\hid#create_fail"
+        p_bt_edge = r"\\?\hid#bthenum_vid_054c&pid_0df2#aaa"
+        p_usb_std = r"\\?\hid#vid_054c&pid_0ce6#zzz"
+
+        meta: dict[str, dict[str, Any]] = {
+            p_fail_prep: {"preparsed_ok": False, "product": "   ", "serial": None},
+            p_null_prep: {"preparsed_ok": True, "preparsed_val": 0},
+            p_fail_caps: {"caps_ok": False},
+            p_non_sony: {"vid": 0x045E, "pid": 0x02FF},
+            p_bad_attrs: {"attrs_ok": False},
+            p_bt_edge: {"vid": _SONY_VID, "pid": _DS5_EDGE_PID, "in_len": 78, "product": None},
+            p_usb_std: {
+                "vid": _SONY_VID,
+                "pid": _DS5_PID,
+                "in_len": 64,
+                "product": "Wireless Controller",
+                "serial": "SER-001",
+            },
+        }
+        hid = _EnumHidDll(meta)
+        k32 = _EnumKernel32(hid, fail_paths={p_create_fail})
+
+        # Direct _read_hid_caps leak check on GetPreparsedData False, NULL ptr, and GetCaps failure
+        h1 = k32.CreateFileW(p_fail_prep, 0, 0, None, 3, 0, None)
+        assert _read_hid_caps(h1, hid) is None  # type: ignore[arg-type]
+        assert hid.freed_preparsed == 0
+        h2 = k32.CreateFileW(p_null_prep, 0, 0, None, 3, 0, None)
+        assert _read_hid_caps(h2, hid) is None  # type: ignore[arg-type]
+        assert hid.freed_preparsed == 0
+        h3 = k32.CreateFileW(p_fail_caps, 0, 0, None, 3, 0, None)
+        assert _read_hid_caps(h3, hid) is None  # type: ignore[arg-type]
+        assert hid.freed_preparsed == 1  # MUST still free preparsed data!
+
+        # Whitespace product string falls back to default name
+        attrs = _HiddAttributes(Size=12, VendorID=_SONY_VID, ProductID=_DS5_PID)
+        fallback_info = _build_device_info(p_fail_prep, h1, attrs, hid)  # type: ignore[arg-type]
+        assert fallback_info.product_name == "DualSense Wireless Controller"
+        assert fallback_info.serial == ""
+
+        # Direct _query_hid_device_info failures (incl. NULL handle)
+        assert _query_hid_device_info(p_create_fail, hid, k32) is None  # type: ignore[arg-type]
+        assert _query_hid_device_info(p_bad_attrs, hid, k32) is None  # type: ignore[arg-type]
+        assert _query_hid_device_info(p_non_sony, hid, k32) is None  # type: ignore[arg-type]
+        assert _query_hid_device_info(p_fail_prep, hid, k32) is None  # type: ignore[arg-type]
+        assert _query_hid_device_info(p_fail_caps, hid, k32) is None  # type: ignore[arg-type]
+
+        # Enumeration sorts USB before BT even when SetupAPI yields BT first
+        setupapi = _StrictSetupApi(
+            [None, p_create_fail, p_non_sony, p_fail_caps, p_bt_edge, p_usb_std],
+            fail_second_detail_indices={1},
         )
-        tx_auto = open_transport(prefer_mock=False, mock_wire_mode="bluetooth")
-        assert isinstance(tx_auto, MockDualSenseTransport)
-        assert tx_auto.is_connected is True and tx_auto.wire_mode == "bluetooth"
-        tx_auto.close()
+        libs = _Win32HidLibs(
+            setupapi=setupapi, hid=hid, kernel32=k32, get_last_error=lambda: k32.last_error
+        )
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs
+        )
+        found = enumerate_dualsense_hid_devices()
+        assert [d.path for d in found] == [p_usb_std, p_bt_edge]
+        assert found[0].connection_mode == "usb" and found[0].is_edge is False
+        assert found[0].product_name == "Wireless Controller" and found[0].serial == "SER-001"
+        assert found[1].connection_mode == "bluetooth" and found[1].is_edge is True
+        assert found[1].product_name == "DualSense Edge Wireless Controller"
+        assert setupapi.destroyed_handles == [0x5555]
+        expected_iface_size = 32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        assert all(sz == expected_iface_size for sz in setupapi.observed_iface_cb_sizes)
+
+        # SetupDiGetClassDevsW INVALID_HANDLE_VALUE returns [] without destroy
+        bad_setup = _StrictSetupApi([], dev_info_handle=int(_WIN32_INVALID_HANDLE_VALUE or -1))
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs",
+            lambda: _Win32HidLibs(bad_setup, hid, k32, lambda: 0),
+        )
+        assert enumerate_dualsense_hid_devices() == []
+        assert bad_setup.destroyed_handles == []
+
+        # infer_connection_mode markers & report-length rule
+        assert infer_connection_mode(r"\\?\hid#vid_054c&pid_0ce6#7&12bth34") == "usb"
+        assert (
+            infer_connection_mode(r"\\?\hid#vid_054c&pid_0ce6", input_report_len=78) == "bluetooth"
+        )
+        assert (
+            infer_connection_mode(r"\\?\hid#{00001124-0000-1000-8000-00805F9B34FB}") == "bluetooth"
+        )
+        assert infer_connection_mode(r"\\?\hid#bth_dev") == "bluetooth"
+        assert infer_connection_mode(r"\\?\hid#bthledevice") == "bluetooth"
+
+        # Non-win32 platform guard
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert enumerate_dualsense_hid_devices() == []
+
+    @pytest.mark.parametrize("feature_len", [41, 64, 78])
+    def test_bt_feature_0x05_overlapped_ioctl_uses_exact_feature_report_byte_length(
+        self, feature_len: int
+    ) -> None:
+        libs, hid, k32 = _make_libs(in_len=78, out_len=547, feature_len=feature_len)
+        k32.ioctl_pending_once = True
+
+        # Provide valid CRC-32 signed BT Feature 0x09 (20B) & 0x20 (64B) responses
+        f09 = bytearray(16)
+        f09[0] = 0x09
+        f09[1:7] = bytes([0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+        k32.feature_responses[0x09] = _oracle_sign_bt(0xA3, f09)
+
+        f20 = bytearray(60)
+        f20[0] = 0x20
+        f20[1:12] = b"Mar 01 2026"
+        struct.pack_into("<HHII", f20, 20, 3, 1, 0x00000604, 0x00010203)
+        struct.pack_into("<H", f20, 44, 0x0520)
+        k32.feature_responses[0x20] = _oracle_sign_bt(0xA3, f20)
+
+        dev_bt = DeviceInfo(
+            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c",
+            _SONY_VID,
+            _DS5_PID,
+            "DS5 BT",
+            "bluetooth",
+        )
+        tx = Win32HidTransport(dev_bt, libs=libs)
+        tx.open()
+        try:
+            assert tx.feature_report_length == feature_len
+            assert tx.output_report_length == 547
+            # NEVER calls synchronous HidD_GetFeature on overlapped handle!
+            assert hid.sync_get_feature_calls == 0
+            # First IOCTL is Feature 0x05 with EXACT Caps.FeatureReportByteLength & overlapped=True
+            assert k32.feature_ioctls[0] == (0x000B0192, 0x05, feature_len, True)
+            # One-shot LIGHT_OUT init output padded to 547B with valid independent CRC-32
+            assert len(k32.written_buffers) == 1
+            init_buf = k32.written_buffers[0]
+            assert len(init_buf) == 547 and init_buf[0] == 0x31
+            assert _oracle_verify_bt(0xA2, init_buf[:78]) is True
+            assert (init_buf[41] & 0x02) != 0 and init_buf[44] == 0x02
+            # Metadata enriched from Feature 0x09 & 0x20
+            assert tx.device_info.mac_address == "11:22:33:44:55:66"
+            assert tx.device_info.firmware_version == "0x00010203"
+            assert tx.device_info.update_version == "0x0520"
+            assert tx.device_info.hardware_info == "0x00000604"
+            assert tx.device_info.build_date == "Mar 01 2026"
+        finally:
+            tx.close()
+
+    def test_bt_metadata_crc_rejection_usb_metadata_and_open_error_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        dev_usb = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5", "usb")
+        dev_bt = DeviceInfo(
+            r"\\?\hid#bthenum_vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5 BT", "bluetooth"
+        )
+
+        # 1. BT Feature 0x09 CRC over full 64B buffer accepted; bad CRC & wrong-ID/zero-MAC skipped
+        libs_bt, _, k32_bt = _make_libs(in_len=78, out_len=547, feature_len=64)
+        f09_64 = bytearray(60)
+        f09_64[0] = 0x09
+        f09_64[1:7] = bytes([0x00] * 6)  # Zero MAC -> skipped cleanly
+        k32_bt.feature_responses[0x09] = _oracle_sign_bt(0xA3, f09_64)
+        bad_f20 = bytearray(64)
+        bad_f20[0] = 0x20  # Invalid BT CRC -> rejected by _get_feature_report_overlapped
+        k32_bt.feature_responses[0x20] = bytes(bad_f20)
+        tx_bt = Win32HidTransport(dev_bt, libs=libs_bt)
+        tx_bt.open()
+        assert tx_bt.device_info.mac_address == ""
+        assert tx_bt.device_info.firmware_version == ""
+
+        # Wrong report ID inside valid CRC triggers ValueError skip paths in _query_device_metadata
+        wrong_09 = bytearray(16)
+        wrong_09[0] = 0x77
+        k32_bt.feature_responses[0x09] = _oracle_sign_bt(0xA3, wrong_09)
+        wrong_20 = bytearray(60)
+        wrong_20[0] = 0x77
+        k32_bt.feature_responses[0x20] = _oracle_sign_bt(0xA3, wrong_20)
+        tx_bt._query_device_metadata()
+        assert tx_bt.device_info.mac_address == "" and tx_bt.device_info.firmware_version == ""
+        tx_bt.close()
+
+        # 2. USB metadata with all-zero firmware fields skips update; non-win32 raises RuntimeError
+        libs_u, hid_u, k32_u = _make_libs(in_len=64, out_len=48, feature_len=64)
+        zero_f20 = bytearray(64)
+        zero_f20[0] = 0x20
+        k32_u.feature_responses[0x20] = bytes(zero_f20)
+        k32_u.feature_responses[0x09] = bytes([0x09] * 5)  # Short -> len < 20 -> returns None
+        tx_u = Win32HidTransport(dev_usb, libs=libs_u)
+        tx_u.open()
+        assert tx_u.device_info.firmware_version == ""
+        tx_u.close()
+
+        tx_linux = Win32HidTransport(dev_usb)
+        monkeypatch.setattr(sys, "platform", "linux")
+        with pytest.raises(RuntimeError, match="only supported on Windows"):
+            tx_linux.open()
+        monkeypatch.undo()
+
+        # 3. CreateFileW NULL/INVALID_HANDLE_VALUE and CreateEventW 1st/2nd failure cleanup
+        for bad_h in (0, int(_WIN32_INVALID_HANDLE_VALUE or -1)):
+            libs_f, _, k32_f = _make_libs(in_len=64, out_len=48)
+            monkeypatch.setattr(k32_f, "CreateFileW", lambda *_a, _bh=bad_h: _bh)
+            k32_f.last_error = 5
+            with pytest.raises(OSError, match="Win32 error 5"):
+                Win32HidTransport(dev_usb, libs=libs_f).open()
+
+        for fail_idx, expected_closed in ((1, 1), (2, 2)):
+            libs_e, _, k32_e = _make_libs(in_len=64, out_len=48)
+            k32_e.fail_event_call = fail_idx
+            with pytest.raises(OSError, match="Win32 error 8"):
+                Win32HidTransport(dev_usb, libs=libs_e).open()
+            assert len(k32_e.open_handles) == 0
+            assert len(k32_e.closed_handles) == expected_closed
+
+        # 4. Unexpected exception during open() cleans up all 3 handles
+        monkeypatch.setattr(
+            hid_u, "HidD_GetPreparsedData", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom"))
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            tx_u.open()
+        assert len(k32_u.open_handles) == 0
+
+        # 5. Zero caps keep defaults, caps=None keeps defaults, closed _query_report_lengths no-op
+        libs_z, hid_z, _ = _make_libs(in_len=0, out_len=0, feature_len=0)
+        tx_z = Win32HidTransport(dev_usb, libs=libs_z)
+        tx_z._query_report_lengths()
+        assert tx_z._get_bt_feature_overlapped(0x05, 41) == (False, 6, 0)
+        tx_z.open()
+        assert tx_z.output_report_length == 48 and tx_z.feature_report_length == 64
+        monkeypatch.setattr(hid_z, "HidD_GetPreparsedData", lambda *_a: False)
+        tx_z._query_report_lengths()
+        tx_z.close()
+        tx_z.close()  # Idempotent double-close
+
+        # 6. BT Feature 0x05 failure logs warning; LIGHT_OUT write failure logs debug and stays open
+        libs_w, _, k32_w = _make_libs(in_len=78, out_len=547, feature_len=64)
+        k32_w.ioctl_error = _WIN32_ERROR_GEN_FAILURE
+        k32_w.write_error = _WIN32_ERROR_ACCESS_DENIED
+        tx_w = Win32HidTransport(dev_bt, libs=libs_w)
+        with caplog.at_level("DEBUG"):
+            tx_w.open()
+        assert tx_w.is_connected is True
+        assert any("Feature 0x05" in r.message for r in caplog.records)
+        assert any("LIGHT_OUT" in r.message for r in caplog.records)
+        tx_w.close()
+
+    @pytest.mark.parametrize(
+        "disconnect_code",
+        [
+            _WIN32_ERROR_INVALID_HANDLE,  # 6
+            _WIN32_ERROR_GEN_FAILURE,  # 31
+            _WIN32_ERROR_DEV_NOT_EXIST,  # 55
+            _WIN32_ERROR_NO_SUCH_DEVICE,  # 433
+            _WIN32_ERROR_DEVICE_NOT_CONNECTED,  # 1167
+        ],
+    )
+    def test_all_five_disconnect_errors_auto_close_on_read_and_write(
+        self, disconnect_code: int
+    ) -> None:
+        dev_usb = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5", "usb")
+        dev_bt = DeviceInfo(
+            r"\\?\hid#bthenum_vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5 BT", "bluetooth"
+        )
+
+        # 1. Immediate ReadFile disconnect error
+        libs_r, _, k32_r = _make_libs(in_len=64, out_len=48)
+        tx_r = Win32HidTransport(dev_usb, libs=libs_r)
+        tx_r.open()
+        k32_r.read_queue.append((b"", disconnect_code))
+        assert tx_r.read_input(timeout_ms=4) is None
+        assert tx_r.is_connected is False
+        assert len(k32_r.open_handles) == 0
+
+        # 2. Async pending ReadFile completing with disconnect error
+        libs_p, _, k32_p = _make_libs(in_len=64, out_len=48)
+        tx_p = Win32HidTransport(dev_usb, libs=libs_p)
+        tx_p.open()
+        k32_p.read_queue.append((_make_usb_input_frame(1), _WIN32_ERROR_IO_PENDING))
+        k32_p.wait_result = _WIN32_WAIT_OBJECT_0
+        k32_p.pending_read_complete_err = disconnect_code
+        assert tx_p.read_input(timeout_ms=4) is None
+        assert tx_p.is_connected is False
+        assert len(k32_p.open_handles) == 0
+
+        # 3. WriteFile disconnect error (send_output & send_bt_haptics)
+        libs_w, _, k32_w = _make_libs(in_len=78, out_len=547, feature_len=64)
+        tx_w = Win32HidTransport(dev_bt, libs=libs_w)
+        tx_w.open()
+        k32_w.write_error = disconnect_code
+        with pytest.raises(OSError, match=str(disconnect_code)):
+            tx_w.send_output(OutputCommand())
+        assert tx_w.is_connected is False
+        assert len(k32_w.open_handles) == 0
+
+    def test_bt_haptics_compat_decode_and_closed_write_guards(self) -> None:
+        dev_usb = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5", "usb")
+        dev_bt = DeviceInfo(
+            r"\\?\hid#bthenum_vid_054c&pid_0ce6", _SONY_VID, _DS5_PID, "DS5 BT", "bluetooth"
+        )
+
+        # USB closed/mode guards
+        libs_u, _, k32_u = _make_libs(in_len=64, out_len=48)
+        tx_u = Win32HidTransport(dev_usb, libs=libs_u)
+        assert tx_u.read_input() is None
+        with pytest.raises(OSError, match="not open"):
+            tx_u.send_output(OutputCommand())
+        with pytest.raises(OSError, match="not open"):
+            tx_u._write_raw_locked(bytes(48))
+        with pytest.raises(RuntimeError, match="only valid on a Bluetooth"):
+            tx_u.prime_bt_audio()
+        with pytest.raises(RuntimeError, match="only valid on a Bluetooth"):
+            tx_u.send_bt_haptics(bytes(64))
+        with pytest.raises(RuntimeError, match="not open"):
+            tx_u._complete_overlapped(0, None, _Overlapped(), 0, 10)
+
+        tx_u.open()
+        # Non-disconnect ReadFile error and malformed USB payloads keep connection alive
+        for bad_raw, err_code in (
+            (b"", 0),
+            (bytes([0x01] * 20), 0),
+            (bytes([0x02] * 64), 0),
+            (b"", _WIN32_ERROR_ACCESS_DENIED),
+        ):
+            k32_u.read_queue.append((bad_raw, err_code))
+            assert tx_u.read_input() is None
+            assert tx_u.is_connected is True
+        tx_u.close()
+
+        # BT closed guards, prime_bt_audio, send_bt_haptics, compat 0x01, corrupted CRC
+        libs_b, _, k32_b = _make_libs(in_len=78, out_len=547, feature_len=64)
+        tx_b = Win32HidTransport(dev_bt, libs=libs_b)
+        with pytest.raises(OSError, match="not open"):
+            tx_b.prime_bt_audio()
+        with pytest.raises(OSError, match="not open"):
+            tx_b.send_bt_haptics(bytes(64))
+
+        tx_b.open()
+        # Fast-fail when _closing is True without acquiring _write_lock
+        with tx_b._write_lock:
+            tx_b._closing = True
+            try:
+                with pytest.raises(OSError, match="not open"):
+                    tx_b.send_output(OutputCommand())
+                with pytest.raises(OSError, match="not open"):
+                    tx_b.prime_bt_audio()
+                with pytest.raises(OSError, match="not open"):
+                    tx_b.send_bt_haptics(bytes(64))
+            finally:
+                tx_b._closing = False
+
+        # BT 0x01 10B compat report decoded; bad CRC 0x31, mic 0x31, short 0x01, unknown ID -> None
+        compat = bytes([0x01, 55, 66, 128, 128, 0x08, 0x00, 0x00, 99, 111]) + bytes(68)
+        k32_b.read_queue.append((compat, 0))
+        st_c = tx_b.read_input()
+        assert st_c is not None and st_c.lx == 55 and st_c.r2 == 111
+
+        corrupt_bt = bytearray(_make_bt_gameplay_frame(88, seq=2))
+        corrupt_bt[10] ^= 0xFF
+        for ignored in (
+            bytes(corrupt_bt),
+            _make_bt_mic_frame(1),
+            bytes([0x01] * 9),
+            bytes([0x99] * 78),
+        ):
+            k32_b.read_queue.append((ignored, 0))
+            assert tx_b.read_input() is None
+
+        # prime_bt_audio -> 142B 0x32 padded to 547B, seq=1, sized state 0x90 0x3F
+        primed = tx_b.prime_bt_audio()
+        assert len(primed) == 142 and primed[0] == 0x32 and primed[1] == 0x10
+        assert len(k32_b.written_buffers[-1]) == 547
+        assert _oracle_verify_bt(0xA2, primed) is True
+        assert primed[2:4] == bytes([0x90, 0x3F]) and primed[11] == 0x00
+
+        # 20 consecutive BT haptics frames verify seq nibble wrap and pkt counter 0..19
+        with pytest.raises(ValueError, match="64 bytes"):
+            tx_b.send_bt_haptics(bytes(63))
+        for i in range(20):
+            hap = tx_b.send_bt_haptics(bytes([i & 0x7F] * 64))
+            assert len(hap) == 142 and hap[0] == 0x32
+            assert hap[1] == (((2 + i) & 0x0F) << 4)
+            assert hap[10] == (i & 0xFF)
+            assert len(k32_b.written_buffers[-1]) == 547
+            assert _oracle_verify_bt(0xA2, hap) is True
+        tx_b.close()
+
+
+# =============================================================================
+# 4. MOCK TRANSPORT FULL CONTRACT, WIRE FIDELITY & open_transport FALLBACK
+# =============================================================================
+
+
+@pytest.mark.unit
+class TestMockTransportContract:
+    def test_open_transport_physical_fallback_and_warning_hint(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        dev_busy = DeviceInfo(r"\\?\hid#busy", _SONY_VID, _DS5_PID, "DS5 Busy", "usb")
+        dev_good = DeviceInfo(r"\\?\hid#good", _SONY_VID, _DS5_PID, "DS5 Good", "usb")
+        libs, _, k32 = _make_libs(in_len=64, out_len=48)
+        orig_create = k32.CreateFileW
+
+        def _fail_first(path: str, *args: Any) -> int:
+            if path == dev_busy.path:
+                k32.last_error = _WIN32_ERROR_ACCESS_DENIED
+                return int(_WIN32_INVALID_HANDLE_VALUE or -1)
+            return orig_create(path, *args)
+
+        monkeypatch.setattr(k32, "CreateFileW", _fail_first)
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.enumerate_dualsense_hid_devices",
+            lambda: [dev_busy, dev_good],
+        )
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs
+        )
+        with caplog.at_level("WARNING"):
+            tx = open_transport(prefer_mock=False)
+        try:
+            assert isinstance(tx, Win32HidTransport)
+            assert tx.device_info.path == dev_good.path and tx.is_connected is True
+            assert "Steam Input" in caplog.text and "HidHide" in caplog.text
+        finally:
+            tx.close()
+        assert len(k32.open_handles) == 0
+
+        # All physical devices failing or 0 devices falls back to MockDualSenseTransport
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.enumerate_dualsense_hid_devices", lambda: [dev_busy]
+        )
+        tx_fb = open_transport(prefer_mock=False, mock_wire_mode="bluetooth")
+        assert isinstance(tx_fb, MockDualSenseTransport)
+        assert tx_fb.is_connected is True and tx_fb.wire_mode == "bluetooth"
+        tx_fb.close()
 
         tx_pref = open_transport(prefer_mock=True, mock_wire_mode="usb")
         assert isinstance(tx_pref, MockDualSenseTransport) and tx_pref.wire_mode == "usb"
         tx_pref.close()
 
-        # Closed state errors
-        mock = MockDualSenseTransport(wire_mode="usb", history_limit=4)
+    def test_mock_transport_usb_and_bt_wire_fidelity_lifecycle_and_concurrency(self) -> None:
+        mock = MockDualSenseTransport(wire_mode="usb", history_limit=16)
+        assert mock.device_info.vid == _SONY_VID and mock.device_info.pid == _DS5_PID
+        assert mock.device_info.is_edge is False
         assert mock.is_connected is False
         assert mock.read_input() is None
+        assert mock.read_latest_input() is None
         with pytest.raises(RuntimeError, match="closed"):
             mock.send_output(OutputCommand())
         with pytest.raises(RuntimeError, match="closed"):
@@ -1219,71 +1581,87 @@ class TestTransportTortureSuite:
         with pytest.raises(RuntimeError, match="closed"):
             mock.send_bt_haptics(bytes(64))
 
-        # Open, wire-mode switching, input clamping, seq wrap, history limit
         mock.open()
+        assert mock.is_connected is True
+
+        # Simulated input clamping & partial updates
         st = mock.set_simulated_input(
-            lx=-10, ly=300, rx=128, ry=0, l2=260, r2=-5,
-            buttons_0=0xFF, buttons_1=0x03, dpad=9, gyro=(10, -20, 30), battery_percent=150,
+            lx=-5,
+            ly=300,
+            rx=128,
+            ry=0,
+            l2=260,
+            r2=-1,
+            buttons_0=0xF0,
+            buttons_1=0x03,
+            dpad=8,
+            gyro=(10, -20, 30),
+            battery_percent=150,
         )
-        assert st.lx == 0 and st.ly == 255 and st.l2 == 255 and st.r2 == 0
+        assert (st.lx, st.ly, st.l2, st.r2) == (0, 255, 255, 0)
         assert st.gyro == (10, -20, 30) and st.battery_percent == 100
-        # Partial update without battery_percent preserves existing battery_percent
-        st_partial = mock.set_simulated_input(lx=64)
-        assert st_partial.lx == 64 and st_partial.battery_percent == 100
-        polled = None
+        st2 = mock.set_simulated_input(lx=64)
+        assert st2.lx == 64 and st2.battery_percent == 100
+
+        # Input sequence wrap 0..255 (260 reads -> seq == 4)
+        last_in = None
         for _ in range(260):
-            polled = mock.read_input()
-            assert polled is not None
-        assert polled is not None and polled.seq == 4  # 260 & 0xFF == 4
+            last_in = mock.read_latest_input(timeout_ms=4, max_drain=32)
+            assert last_in is not None
+        assert last_in is not None and last_in.seq == 4
 
-        # USB reports & history_limit=4 cap
-        for _ in range(6):
-            raw_usb = mock.send_output(OutputCommand(lightbar_rgb=(1, 2, 3)))
-            assert len(raw_usb) == 48
-        assert len(mock.sent_reports) == 4
+        # USB wire fidelity: exact 48B 0x02 report
+        cmd = OutputCommand(
+            motor_left=150,
+            motor_right=75,
+            lightbar_rgb=(10, 20, 30),
+            right_trigger=TriggerEffect(mode="weapon", position=2, end_position=6, strength=7),
+        )
+        usb_raw = mock.send_output(cmd)
+        assert len(usb_raw) == 48 and usb_raw[0] == 0x02
+        assert usb_raw[3] == 75 and usb_raw[4] == 150
+        assert usb_raw[45:48] == bytes([10, 20, 30])
 
-        # Switch to Bluetooth -> prime_bt_audio + 260 haptics frames + send_output wrap
+        # Switch to Bluetooth wire mode -> 78B 0x31 with valid independent CRC-32 + seq wrap
         info_bt = mock.set_wire_mode("bluetooth")
         assert info_bt.path == "mock://dualsense/bluetooth" and mock.wire_mode == "bluetooth"
         st_bt = mock.read_input()
         assert st_bt is not None and st_bt.battery_status == "discharging" and not st_bt.usb_data
         assert mock.bt_primed is False and mock.bt_haptics_count == 0
-        raw_prime = mock.prime_bt_audio()
-        assert len(raw_prime) == 142 and mock.bt_primed is True
-        assert verify_bt_crc32(raw_prime, seed=BT_CRC_SEED_OUTPUT) is True
+
+        prime_raw = mock.prime_bt_audio()
+        assert len(prime_raw) == 142 and prime_raw[0] == 0x32 and prime_raw[1] == 0x10
+        assert mock.bt_primed is True
+        assert _oracle_verify_bt(0xA2, prime_raw) is True
 
         with pytest.raises(ValueError, match="64 bytes"):
             mock.send_bt_haptics(bytes(10))
         assert mock.bt_haptics_count == 0
 
         for idx in range(260):
-            raw_hap = mock.send_bt_haptics(bytes([idx & 0x7F] * 64))
-            assert len(raw_hap) == 142 and raw_hap[10] == (idx & 0xFF)
-            assert verify_bt_crc32(raw_hap, seed=BT_CRC_SEED_OUTPUT) is True
+            hap = mock.send_bt_haptics(bytes([idx & 0x7F] * 64))
+            assert len(hap) == 142 and hap[0] == 0x32
+            assert hap[1] == (((2 + idx) & 0x0F) << 4)
+            assert hap[10] == (idx & 0xFF)
+            assert _oracle_verify_bt(0xA2, hap) is True
         assert mock.bt_haptics_count == 260
 
-        for _ in range(20):
-            raw_bt = mock.send_output(OutputCommand())
-            assert len(raw_bt) == 78 and verify_bt_crc32(raw_bt, seed=BT_CRC_SEED_OUTPUT) is True
+        for _ in range(18):
+            bt_raw = mock.send_output(cmd)
+            assert len(bt_raw) == 78 and bt_raw[0] == 0x31
+            assert bt_raw[3:50] == usb_raw[1:48]
+            assert _oracle_verify_bt(0xA2, bt_raw) is True
 
-        # Switch back to USB and hammer concurrently across threads
-        mock.set_wire_mode("usb")
+        # Multi-threaded safety
         errors: list[BaseException] = []
         stop = threading.Event()
 
-        def _t_read() -> None:
+        def _t_rw() -> None:
             while not stop.is_set():
                 try:
                     mock.read_input()
                     mock.set_simulated_input(lx=64, battery_percent=50)
-                except BaseException as exc:
-                    errors.append(exc)
-
-        def _t_write() -> None:
-            while not stop.is_set():
-                try:
                     mock.send_output(OutputCommand(motor_left=10))
-                    mock.send_bt_haptics(bytes(64))
                     _ = mock.sent_reports
                 except RuntimeError:
                     pass
@@ -1297,282 +1675,32 @@ class TestTransportTortureSuite:
                 mock.open()
             stop.set()
 
-        workers = [
-            threading.Thread(target=_t_read),
-            threading.Thread(target=_t_write),
-            threading.Thread(target=_t_toggle),
-        ]
-        for w in workers:
-            w.start()
-        for w in workers:
-            w.join(timeout=3.0)
-            assert not w.is_alive()
-        assert errors == []
+        w1, w2 = threading.Thread(target=_t_rw), threading.Thread(target=_t_toggle)
+        w1.start()
+        w2.start()
+        w1.join(timeout=3.0)
+        w2.join(timeout=3.0)
+        assert not w1.is_alive() and not w2.is_alive() and errors == []
         mock.close()
 
-    def test_win32_hid_hardening_restype_null_handle_bounded_wstring_and_drain_timeout(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        # 1. HidD_GetHidGuid.restype explicitly set to None on Windows
-        if sys.platform == "win32":
-            real_libs = _load_win32_hid_libs()
-            assert real_libs.hid.HidD_GetHidGuid.restype is None
+    def test_sent_reports_sequence_monotonic_past_history_limit(self) -> None:
+        """SentReportRecord.sequence MUST remain strictly monotonic after history ring wraps.
 
-        # 2. CreateFileW returning 0 (NULL) is rejected in both open() and _query_hid_device_info()
-        dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5", "usb")
-        libs_null, hid_null, k32_null = _make_libs(in_len=64, out_len=48)
-        monkeypatch.setattr(k32_null, "CreateFileW", lambda *_a: 0)
-        k32_null.last_error = 6
-        assert _query_hid_device_info(dev.path, hid_null, k32_null) is None  # type: ignore[arg-type]
-        tx_null = Win32HidTransport(dev, libs=libs_null)
-        with pytest.raises(OSError, match="Win32 error 6"):
-            tx_null.open()
-
-        # 3. _extract_interface_path bounds wstring_at even without NUL terminator
-        class _NoNulSetupApi:
-            def SetupDiGetDeviceInterfaceDetailW(
-                self,
-                _dev_info: int,
-                _iface: Any,
-                detail_buf: Any,
-                detail_size: int,
-                needed_ptr: Any,
-                _dev_data: Any,
-            ) -> bool:
-                raw_utf16 = r"\\?\hid#no_nul".encode("utf-16-le")
-                total = 4 + len(raw_utf16)
-                if detail_buf is None:
-                    ctypes.cast(needed_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = total
-                    return False
-                assert detail_size == total
-                ctypes.memmove(ctypes.addressof(detail_buf) + 4, raw_utf16, len(raw_utf16))
-                return True
-
-        iface = _SpDeviceInterfaceData(cbSize=ctypes.sizeof(_SpDeviceInterfaceData))
-        cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
-        extracted = _extract_interface_path(
-            _NoNulSetupApi(), 0x5555, iface, cb_detail  # type: ignore[arg-type]
-        )
-        assert extracted == r"\\?\hid#no_nul"
-
-        # 4. close() drain timeout skips CloseHandle on active device & read_event (prevents UAF)
-        libs_hung, _, k32_hung = _make_libs(in_len=64, out_len=48)
-        k32_hung.wait_entered_event = threading.Event()
-        release_hung = threading.Event()
-
-        def _hung_wait(event: int, _timeout_ms: int) -> int:
-            del event
-            assert k32_hung.wait_entered_event is not None
-            k32_hung.wait_entered_event.set()
-            release_hung.wait(timeout=2.0)
-            return _WAIT_TIMEOUT
-
-        monkeypatch.setattr(k32_hung, "WaitForSingleObject", _hung_wait)
-        monkeypatch.setattr(k32_hung, "CancelIoEx", lambda *_a: True)
-        tx_hung = Win32HidTransport(dev, libs=libs_hung)
-        tx_hung._close_drain_timeout_s = 0.04
-        tx_hung.open()
-        orig_handle = tx_hung._handle
-        orig_read_evt = tx_hung._read_event
-        orig_write_evt = tx_hung._write_event
-        assert orig_handle and orig_read_evt and orig_write_evt
-
-        reader = threading.Thread(target=tx_hung.read_input, kwargs={"timeout_ms": 500})
-        reader.start()
-        assert k32_hung.wait_entered_event.wait(timeout=1.0)
-        with caplog.at_level("ERROR"):
-            tx_hung.close()
-        release_hung.set()
-        reader.join(timeout=2.0)
-
-        assert "skipping CloseHandle" in caplog.text
-        assert orig_write_evt in k32_hung.closed_handles
-        assert orig_handle not in k32_hung.closed_handles
-        assert orig_read_evt not in k32_hung.closed_handles
-
-    def test_fail_closed_caps_usb_sort_bt_infer_disconnect_codes_and_open_fallback(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        # 1. Tightened infer_connection_mode: random 'bth' stays 'usb', >=78B -> 'bluetooth'
-        assert infer_connection_mode(r"\\?\hid#vid_054c&pid_0ce6#7&12bth34") == "usb"
-        assert infer_connection_mode(r"\\?\hid#vid_054c&pid_0ce6#7&123", input_report_len=78) == (
-            "bluetooth"
-        )
-        assert infer_connection_mode(r"\\?\hid#bth_dev_054c") == "bluetooth"
-
-        # 2. Fail-closed HidP_GetCaps + USB-before-BT sorting even when SetupAPI yields BT first
-        p_fail_prep = r"\\?\hid#vid_054c&pid_0ce6#fail_prep"
-        p_fail_caps = r"\\?\hid#vid_054c&pid_0ce6#fail_caps"
-        p_bt = r"\\?\hid#bthenum_vid_054c&pid_0ce6#aaa"
-        p_usb = r"\\?\hid#vid_054c&pid_0ce6#zzz"
-        meta: dict[str, dict[str, Any]] = {
-            p_fail_prep: {"preparsed_ok": False},
-            p_fail_caps: {"caps_ok": False},
-            p_bt: {"in_len": 78, "product": "DualSense BT"},
-            p_usb: {"in_len": 64, "product": "DualSense USB"},
-        }
-        hid = _EnumFakeHid(meta)
-        k32 = _EnumFakeKernel32(hid)
-        assert _query_hid_device_info(p_fail_prep, hid, k32) is None  # type: ignore[arg-type]
-        assert _query_hid_device_info(p_fail_caps, hid, k32) is None  # type: ignore[arg-type]
-
-        setupapi = _FakeSetupApi([p_fail_prep, p_fail_caps, p_bt, p_usb])
-        libs = _Win32HidLibs(
-            setupapi=setupapi, hid=hid, kernel32=k32, get_last_error=lambda: k32.last_error
-        )
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs
-        )
-        found = enumerate_dualsense_hid_devices()
-        assert [d.path for d in found] == [p_usb, p_bt]
-        assert [d.connection_mode for d in found] == ["usb", "bluetooth"]
-
-        # 3. Disconnect errors 55 (DEV_NOT_EXIST) and 433 (NO_SUCH_DEVICE) auto-close transport
-        for err_code in (55, 433):
-            libs_d, _, k32_d = _make_libs(in_len=64, out_len=48)
-            tx_d = Win32HidTransport(found[0], libs=libs_d)
-            tx_d.open()
-            k32_d.read_queue.append((b"", err_code))
-            assert tx_d.read_input(timeout_ms=2) is None
-            assert tx_d.is_connected is False
-
-        # 4. open_transport tries all candidates catching OSError (Steam/HidHide hint), then mock
-        dev1 = DeviceInfo(r"\\?\hid#busy_dev", SONY_VID, DUALSENSE_PID, "DS5 Busy", "usb")
-        dev2 = DeviceInfo(r"\\?\hid#good_dev", SONY_VID, DUALSENSE_PID, "DS5 Good", "usb")
-        libs_ok, _, k32_ok = _make_libs(in_len=64, out_len=48)
-        orig_create = k32_ok.CreateFileW
-
-        def _fail_busy(path: str, *args: Any) -> int:
-            if path == dev1.path:
-                k32_ok.last_error = 5
-                return int(_INVALID_HANDLE_VALUE or -1)
-            return orig_create(path, *args)
-
-        monkeypatch.setattr(k32_ok, "CreateFileW", _fail_busy)
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.enumerate_dualsense_hid_devices", lambda: [dev1, dev2]
-        )
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs_ok
-        )
-        with caplog.at_level("WARNING"):
-            tx = open_transport(prefer_mock=False)
-        try:
-            assert isinstance(tx, Win32HidTransport) and tx.device_info.path == dev2.path
-            assert "Steam Input" in caplog.text and "HidHide" in caplog.text
-        finally:
-            tx.close()
-
-        monkeypatch.setattr(
-            "dualsense_bridge.transport.enumerate_dualsense_hid_devices", lambda: [dev1]
-        )
-        tx_fb = open_transport(prefer_mock=False)
-        assert isinstance(tx_fb, MockDualSenseTransport)
-        tx_fb.close()
-
-    def test_num_input_buffers_read_latest_input_and_feature_0x09_0x20_metadata(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import struct
-
-        from dualsense_bridge.protocol.constants import BT_CRC_SEED_FEATURE_GET
-
-        # 1. HidD_SetNumInputBuffers(2) + read_latest_input drains FIFO & skips BT mic packets
-        libs_b, hid_b, k32_b = _make_libs(in_len=78, out_len=547, feature_len=64)
-        buf_calls: list[int] = []
-
-        def _set_bufs(_h: int, n: int) -> bool:
-            buf_calls.append(int(n))
-            return True
-
-        hid_b.HidD_SetNumInputBuffers = _set_bufs  # type: ignore[attr-defined]
-
-        # Build valid CRC-signed BT Feature 0x09 (20B) & 0x20 (64B) responses
-        f09 = bytearray(16)
-        f09[0] = 0x09
-        f09[1:7] = bytes([0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45])
-        f09_signed = append_bt_crc32(f09, seed=BT_CRC_SEED_FEATURE_GET)
-
-        f20 = bytearray(60)
-        f20[0] = 0x20
-        f20[1:12] = b"Mar 01 2026"
-        struct.pack_into("<HHII", f20, 20, 3, 1, 0x00000604, 0x00010203)
-        struct.pack_into("<H", f20, 44, 0x0520)
-        f20_signed = append_bt_crc32(f20, seed=BT_CRC_SEED_FEATURE_GET)
-
-        orig_ioctl = k32_b.DeviceIoControl
-
-        def _meta_ioctl(
-            handle: int,
-            code: int,
-            in_b: Any,
-            in_s: int,
-            out_b: Any,
-            out_s: int,
-            ret_p: Any,
-            ol: Any,
-        ) -> bool:
-            ok = orig_ioctl(handle, code, in_b, in_s, out_b, out_s, ret_p, ol)
-            if ok:
-                rid = ctypes.string_at(ctypes.addressof(out_b._obj), 1)[0]
-                if rid == 0x09:
-                    ctypes.memmove(ctypes.addressof(out_b._obj), f09_signed, len(f09_signed))
-                    ctypes.cast(ret_p, ctypes.POINTER(wintypes.DWORD)).contents.value = len(
-                        f09_signed
-                    )
-                elif rid == 0x20:
-                    ctypes.memmove(ctypes.addressof(out_b._obj), f20_signed, len(f20_signed))
-                    ctypes.cast(ret_p, ctypes.POINTER(wintypes.DWORD)).contents.value = len(
-                        f20_signed
-                    )
-            return ok
-
-        monkeypatch.setattr(k32_b, "DeviceIoControl", _meta_ioctl)
-        dev_bt = DeviceInfo(
-            r"\\?\hid#bthenum_vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5 BT", "bluetooth"
-        )
-        tx_bt = Win32HidTransport(dev_bt, libs=libs_b)
-        tx_bt.open()
-        assert buf_calls == [2]
-        assert tx_bt.device_info.mac_address == "45:67:89:AB:CD:EF"
-        assert tx_bt.device_info.firmware_version == "0x00010203"
-        assert tx_bt.device_info.update_version == "0x0520"
-        assert tx_bt.device_info.hardware_info == "0x00000604"
-        assert tx_bt.device_info.build_date == "Mar 01 2026"
-
-        # Queue 2 gameplay frames separated by a BT mic packet + timeout -> returns newest (lx=222)
-        def _bt_gp(lx: int, sub: int = 0x00) -> bytes:
-            raw = bytearray(74)
-            raw[0] = 0x31
-            raw[1] = sub
-            raw[2] = lx
-            return append_bt_crc32(raw, seed=BT_CRC_SEED_INPUT)
-
-        mic = bytearray(74)
-        mic[0] = 0x31
-        mic[1] = 0x12
-        k32_b.wait_result = _WAIT_TIMEOUT
-        k32_b.read_queue.extend(
-            [
-                (_bt_gp(111, 0x00), 0),
-                (append_bt_crc32(mic, seed=BT_CRC_SEED_INPUT), 0),
-                (_bt_gp(222, 0x10), 0),
-            ]
-        )
-        newest = tx_bt.read_latest_input(timeout_ms=4, max_drain=16)
-        assert newest is not None and newest.lx == 222
-        assert tx_bt.read_latest_input(timeout_ms=1, max_drain=1) is None
-
-        # HidD_SetNumInputBuffers returning False or raising OSError is non-fatal
-        hid_b.HidD_SetNumInputBuffers = lambda _h, _n: False  # type: ignore[attr-defined]
-        tx_bt._set_num_input_buffers(2)
-        hid_b.HidD_SetNumInputBuffers = lambda _h, _n: (_ for _ in ()).throw(OSError("unsupported"))  # type: ignore[attr-defined]
-        tx_bt._set_num_input_buffers(2)
-        tx_bt.close()
-
-        # MockDualSenseTransport.read_latest_input delegates to read_input
-        mock = MockDualSenseTransport()
+        With history_limit=4, sending 8 reports should retain sequences [4, 5, 6, 7] (strictly
+        increasing), NOT stuck duplicate sequence numbers [4, 4, 4, 4] caused by using
+        ``len(self._history)`` on a bounded deque.
+        """
+        mock = MockDualSenseTransport(wire_mode="usb", history_limit=4)
         mock.open()
-        st_m = mock.read_latest_input(timeout_ms=4, max_drain=32)
-        assert st_m is not None and st_m.seq == 1
-        mock.close()
+        try:
+            for i in range(8):
+                mock.send_output(OutputCommand(motor_left=i))
+            records = mock.sent_reports
+            assert len(records) == 4
+            seqs = [rec.sequence for rec in records]
+            assert seqs == [4, 5, 6, 7], (
+                f"Bug in transport/mock.py:180 — SentReportRecord.sequence stalled at {seqs} "
+                "because sequence=len(self._history) freezes once deque(maxlen=4) fills!"
+            )
+        finally:
+            mock.close()

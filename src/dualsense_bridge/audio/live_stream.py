@@ -18,6 +18,12 @@ from dualsense_bridge.audio.haptics import (
     HapticsConfig,
     encode_bt_haptics_tlv,
 )
+from dualsense_bridge.audio.resampler import (
+    StereoLinearResampler as StereoLinearResampler,
+)
+from dualsense_bridge.audio.resampler import (
+    resample_stereo_linear as resample_stereo_linear,
+)
 from dualsense_bridge.audio.wasapi_com import (
     enter_pro_audio_mmcss,
     enumerate_wasapi_render_endpoints,
@@ -40,7 +46,6 @@ _USB_WRITE_MAX_RETRIES: int = 5
 _USB_MAX_PENDING_FRAMES: int = 4800  # 100 ms bounded queue to prevent latency buildup
 _RECONNECT_BACKOFF_MIN_S: float = 0.5
 _RECONNECT_BACKOFF_MAX_S: float = 2.0
-_FINITE_BOUND: float = 1.79e308
 
 _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
     "88890004",
@@ -193,10 +198,10 @@ def _compute_rms_peak(frames: list[tuple[float, float]]) -> tuple[float, float, 
     if n == 0:
         return 0.0, 0.0, 0.0, 0.0
     sum_l = sum_r = peak_l = peak_r = 0.0
-    bound = _FINITE_BOUND
+    isfinite = math.isfinite
     for raw_l, raw_r in frames:
-        lv = raw_l if -bound < raw_l < bound else 0.0
-        rv = raw_r if -bound < raw_r < bound else 0.0
+        lv = (1.0 if raw_l > 1.0 else (-1.0 if raw_l < -1.0 else raw_l)) if isfinite(raw_l) else 0.0
+        rv = (1.0 if raw_r > 1.0 else (-1.0 if raw_r < -1.0 else raw_r)) if isfinite(raw_r) else 0.0
         al = -lv if lv < 0.0 else lv
         ar = -rv if rv < 0.0 else rv
         sum_l += lv * lv
@@ -211,38 +216,6 @@ def _compute_rms_peak(frames: list[tuple[float, float]]) -> tuple[float, float, 
         round(peak_l, 4),
         round(peak_r, 4),
     )
-
-
-def resample_stereo_linear(
-    frames: list[tuple[float, float]], src_rate: int, dst_rate: int
-) -> list[tuple[float, float]]:
-    """Linearly resample stereo float frames when render endpoint rate differs from 48 kHz."""
-    n_in = len(frames)
-    if n_in == 0:
-        return []
-    bound = _FINITE_BOUND
-    clean_l = [
-        (1.0 if lv > 1.0 else (-1.0 if lv < -1.0 else lv)) if -bound < lv < bound else 0.0
-        for lv, _ in frames
-    ]
-    clean_r = [
-        (1.0 if rv > 1.0 else (-1.0 if rv < -1.0 else rv)) if -bound < rv < bound else 0.0
-        for _, rv in frames
-    ]
-    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
-        return list(zip(clean_l, clean_r, strict=True))
-    n_out = max(1, round(n_in * dst_rate / src_rate))
-    ratio, last_idx = src_rate / dst_rate, n_in - 1
-    out: list[tuple[float, float]] = []
-    append_f = out.append
-    for i in range(n_out):
-        pos = i * ratio
-        lo = min(int(pos), last_idx)
-        hi = lo + 1 if lo < last_idx else last_idx
-        frac = pos - lo
-        l0, r0 = clean_l[lo], clean_r[lo]
-        append_f((l0 + (clean_l[hi] - l0) * frac, r0 + (clean_r[hi] - r0) * frac))
-    return out
 
 
 class LiveAudioHapticsWorker:
@@ -280,6 +253,8 @@ class LiveAudioHapticsWorker:
         self._bt_pending: list[tuple[float, float]] = []
         self._usb_pending_stereo: list[tuple[float, float]] = []
         self._usb_pending_vcm: list[tuple[float, float]] = []
+        self._usb_stereo_resampler: StereoLinearResampler | None = None
+        self._usb_vcm_resampler: StereoLinearResampler | None = None
         self._next_bt_tick = 0.0
         self._status = LiveHapticsStatus()
 
@@ -297,6 +272,8 @@ class LiveAudioHapticsWorker:
         self._bt_pending.clear()
         self._usb_pending_stereo.clear()
         self._usb_pending_vcm.clear()
+        self._usb_stereo_resampler = None
+        self._usb_vcm_resampler = None
 
     def _effective_pause_locked(self) -> tuple[bool, str]:
         if self._paused:
@@ -544,8 +521,15 @@ class LiveAudioHapticsWorker:
         render_fmt = getattr(usb_render, "render_format", None)
         dst_rate = int(getattr(render_fmt, "sample_rate", 48_000) or 48_000)
         if dst_rate != 48_000:
-            stereo = resample_stereo_linear(stereo, 48_000, dst_rate)
-            vcm = resample_stereo_linear(vcm, 48_000, dst_rate)
+            if (
+                self._usb_stereo_resampler is None
+                or self._usb_vcm_resampler is None
+                or self._usb_stereo_resampler.dst_rate != dst_rate
+            ):
+                self._usb_stereo_resampler = StereoLinearResampler(48_000, dst_rate)
+                self._usb_vcm_resampler = StereoLinearResampler(48_000, dst_rate)
+            stereo = self._usb_stereo_resampler.process(stereo)
+            vcm = self._usb_vcm_resampler.process(vcm)
         with self._lock:
             if self._usb_pending_vcm:
                 stereo = self._usb_pending_stereo + stereo
@@ -678,17 +662,21 @@ class LiveAudioHapticsWorker:
     def _stream_until_event(
         self, cap: CaptureSource, usb_render: UsbRenderSink | None, mode: ResolvedSinkMode
     ) -> UsbRenderSink | None:
-        while not self._stop_event.is_set() and not self._reconfig_event.is_set():
-            usb_render = self._sync_usb_render_for_pause(mode, usb_render)
-            if self._is_paused():
-                time.sleep(0.025)
-                continue
-            stereo = cap.read_stereo_frames(timeout_ms=10)
-            if stereo:
-                self._process_batch(stereo, mode, usb_render)
-            else:
-                self._reset_silence_meters()
-        return usb_render
+        try:
+            while not self._stop_event.is_set() and not self._reconfig_event.is_set():
+                usb_render = self._sync_usb_render_for_pause(mode, usb_render)
+                if self._is_paused():
+                    time.sleep(0.025)
+                    continue
+                stereo = cap.read_stereo_frames(timeout_ms=10)
+                if stereo:
+                    self._process_batch(stereo, mode, usb_render)
+                else:
+                    self._reset_silence_meters()
+            return usb_render
+        except BaseException:
+            self._close_backends(None, usb_render)
+            raise
 
     def _should_wait_for_hardware(self, mode: ResolvedSinkMode) -> bool:
         with self._lock:
@@ -715,7 +703,9 @@ class LiveAudioHapticsWorker:
                     sink_mode=mode, capture_endpoint=cap.endpoint_name,
                     render_endpoint=render_label, mmcss_active=mmcss_active, last_error=None,
                 )
-            usb_render = self._stream_until_event(cap, usb_render, mode)
+            active_render = usb_render
+            usb_render = None  # ownership transferred to _stream_until_event
+            usb_render = self._stream_until_event(cap, active_render, mode)
             return True, self._reconnect_backoff_min_s
         except (OSError, RuntimeError, ValueError) as exc:
             if not (

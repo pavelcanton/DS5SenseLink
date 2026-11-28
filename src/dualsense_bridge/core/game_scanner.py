@@ -91,8 +91,8 @@ def _discover_steam_roots() -> list[pathlib.Path]:
             except OSError as exc:
                 logger.debug("Steam registry lookup skipped (%s): %s", subkey, exc)
                 continue
-            p = pathlib.Path(str(raw_path))
-            if p.exists() and p not in roots:
+            p = _validate_local_abs_dir_str(str(raw_path))
+            if p is not None and p.exists() and p not in roots:
                 roots.append(p)
     for fallback in (
         pathlib.Path(r"C:\Program Files (x86)\Steam"),
@@ -166,6 +166,19 @@ def _parse_steam_library_dirs(steam_root: pathlib.Path) -> list[pathlib.Path]:
     return dirs
 
 
+def _validate_steam_installdir(raw: str) -> pathlib.Path | None:
+    """Validate Steam ACF installdir as a safe relative subpath before any FS stat/resolve."""
+    if "\x00" in raw or ":" in raw:
+        return None
+    norm = raw.replace("\\", "/")
+    if norm.startswith("/"):
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    return pathlib.Path(*parts)
+
+
 def _parse_steam_acf(
     acf: pathlib.Path,
     common_root: pathlib.Path,
@@ -185,15 +198,19 @@ def _parse_steam_acf(
     installdir = kv.get("installdir", "").strip()
     if game is None or not installdir or game.game_id in seen_ids:
         return None
-    try:
-        full_dir = (common_root / installdir).resolve()
-        valid_dir = (
-            full_dir.is_relative_to(common_root)
-            and full_dir != common_root
-            and full_dir.is_dir()
-        )
-    except (OSError, ValueError):
-        valid_dir = False
+    rel_dir = _validate_steam_installdir(installdir)
+    valid_dir = False
+    full_dir = common_root
+    if rel_dir is not None:
+        try:
+            full_dir = (common_root / rel_dir).resolve()
+            valid_dir = (
+                full_dir.is_relative_to(common_root)
+                and full_dir != common_root
+                and full_dir.is_dir()
+            )
+        except (OSError, ValueError):
+            valid_dir = False
     if not valid_dir:
         logger.warning(
             "Skipping invalid or out-of-root Steam installdir %r in %s", installdir, acf.name
@@ -309,8 +326,8 @@ def _discover_rockstar_folders() -> dict[str, pathlib.Path]:
         except OSError as exc:
             logger.debug("Rockstar registry lookup skipped (%s): %s", subkey, exc)
             continue
-        p = pathlib.Path(str(folder))
-        if p.is_dir():
+        p = _validate_local_abs_dir_str(str(folder))
+        if p is not None and p.is_dir():
             folders[game_id] = p
     return folders
 
@@ -329,15 +346,16 @@ def scan_rockstar_installs(
     found: list[InstalledGame] = []
     for game_id, folder in candidates.items():
         game = by_id.get(game_id)
-        if game is None or not folder.is_dir():
+        safe_folder = _validate_local_abs_dir_str(str(folder)) if game is not None else None
+        if game is None or safe_folder is None or not safe_folder.is_dir():
             continue
         found.append(
             InstalledGame(
                 game_id=game.game_id,
                 title=game.title,
                 launcher="rockstar",
-                install_dir=str(folder),
-                exe_found=_find_matching_exe(folder, game.exe_names),
+                install_dir=str(safe_folder),
+                exe_found=_find_matching_exe(safe_folder, game.exe_names),
                 recommended_mods=game.recommended_mods,
             )
         )
