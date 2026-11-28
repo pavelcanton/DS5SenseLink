@@ -4,23 +4,54 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import io
-import json
 import logging
 import os
 import pathlib
+import re
 import shutil
-import stat
-import sys
 import threading
 import time
+import uuid
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from typing import Any
 
-from dualsense_bridge.mods.catalog import is_windows_reserved_name, sanitize_mod_id
+from dualsense_bridge.mods._fs_safe import (
+    _IO_REPARSE_TAG_MOUNT_POINT,
+    MAX_MANIFEST_BYTES,
+    _is_junction_path,
+    _is_symlink_or_junction,
+    _make_writable,
+    read_bounded_json_file,
+)
+from dualsense_bridge.mods._installer_paths import (
+    _ALLOWED_PF_GAME_LIBRARY_SUBPATHS,
+    _BLOCKED_ZIP_EXTENSIONS,
+    _WIN_ILLEGAL_ZIP_CHARS,
+    _assert_no_symlink_target,
+    _ensure_parent_dirs,
+    _get_exact_blocked_roots,
+    _get_program_files_roots,
+    _get_protected_roots,
+    _has_blocked_zip_extension,
+    _is_allowed_pf_game_subdir,
+    _normalize_for_compare,
+    _prune_empty_parents,
+    _register_zip_path,
+    _resolve_within_root,
+    _safe_child_dir,
+    _safe_rmtree,
+    _strip_device_prefix,
+    _validate_max_uncompressed_bytes,
+    _validate_zip_info_entry,
+    _validate_zip_member_relpath,
+    validate_safe_game_dir,
+)
+from dualsense_bridge.mods.catalog import sanitize_mod_id
 from dualsense_bridge.mods.downloader import (
+    DEFAULT_MAX_DOWNLOAD_BYTES,
     StagedModRecord,
     atomic_write_bytes,
     atomic_write_json,
@@ -30,7 +61,6 @@ from dualsense_bridge.mods.downloader import (
 from dualsense_bridge.paths import (
     default_mods_backup_dir,
     default_mods_staging_dir,
-    is_frozen,
 )
 
 MAX_ZIP_UPLOAD_BYTES: int = 100 * 1024 * 1024  # 100 MiB upload cap
@@ -38,50 +68,7 @@ MAX_ZIP_FILES: int = 512
 MAX_ZIP_UNCOMPRESSED_BYTES: int = 250 * 1024 * 1024  # 250 MiB zip-bomb cap
 
 _LOGGER = logging.getLogger(__name__)
-_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
-_ALLOWED_PF_GAME_LIBRARY_SUBPATHS: tuple[tuple[str, ...], ...] = (
-    ("steam", "steamapps", "common"),
-    ("epic games",),
-    ("rockstar games",),
-    ("gog galaxy", "games"),
-    ("ubisoft", "ubisoft game launcher", "games"),
-    ("ea games",),
-)
-_WIN_ILLEGAL_ZIP_CHARS: frozenset[str] = frozenset('<>|?*"')
-_BLOCKED_ZIP_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".exe",
-        ".bat",
-        ".cmd",
-        ".ps1",
-        ".psm1",
-        ".psd1",
-        ".vbs",
-        ".vbe",
-        ".js",
-        ".jse",
-        ".wsf",
-        ".wsh",
-        ".lnk",
-        ".scr",
-        ".com",
-        ".msi",
-        ".hta",
-        ".pif",
-        ".pth",
-        ".py",
-        ".pyw",
-        ".reg",
-        ".msc",
-        ".cpl",
-        ".sct",
-        ".url",
-        ".scf",
-        ".chm",
-        ".jar",
-        ".library-ms",
-    }
-)
+_SHA256_HEX_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,242 +89,89 @@ class InstalledModRecord:
         return data
 
 
-def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
-    mode = (info.external_attr >> 16) & 0o170000
-    return mode == stat.S_IFLNK
-
-
-def _is_junction_path(path: pathlib.Path) -> bool:
-    checker = getattr(path, "is_junction", None)
-    if callable(checker):
-        return bool(checker())
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return getattr(st, "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
-
-
-def _strip_device_prefix(raw: str) -> tuple[str, bool, bool]:
-    """Strip Windows extended/device prefixes; return (cleaned, had_prefix, is_unc_or_device)."""
-    norm = raw.replace("/", "\\")
-    upper = norm.upper()
-    if upper.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + norm[8:], True, True
-    if upper.startswith(("\\\\?\\", "\\\\.\\")):
-        stripped = norm[4:]
-        is_drive = len(stripped) >= 2 and stripped[0].isalpha() and stripped[1] == ":"
-        return stripped, True, not is_drive
-    return raw, norm.startswith("\\\\"), norm.startswith("\\\\")
-
-
-def _normalize_for_compare(path: pathlib.Path) -> str:
-    stripped, _, _ = _strip_device_prefix(str(path))
-    resolved = pathlib.Path(stripped).resolve()
-    res_stripped, _, _ = _strip_device_prefix(str(resolved))
-    return os.path.normcase(os.path.normpath(res_stripped)).rstrip("\\/")
-
-
-def _get_program_files_roots() -> list[pathlib.Path]:
-    roots: list[pathlib.Path] = [
-        pathlib.Path("C:\\Program Files"),
-        pathlib.Path("C:\\Program Files (x86)"),
-    ]
-    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            roots.append(pathlib.Path(val))
-    return roots
-
-
-def _is_allowed_pf_game_subdir(cand_norm: str, pf_root_norm: str) -> bool:
-    """Allow strictly nested game folders under standard Program Files game-library subtrees."""
-    prefix = pf_root_norm + os.sep
-    if not cand_norm.startswith(prefix):
-        return False
-    rel_parts = [p for p in cand_norm[len(prefix) :].split(os.sep) if p]
-    return any(
-        len(rel_parts) > len(lib) and tuple(rel_parts[: len(lib)]) == lib
-        for lib in _ALLOWED_PF_GAME_LIBRARY_SUBPATHS
-    )
-
-
-def _get_exact_blocked_roots() -> list[pathlib.Path]:
-    """Return user root directories blocked as exact targets without blocking %TEMP%."""
-    roots: list[pathlib.Path] = []
-    for env_key in ("USERPROFILE", "LOCALAPPDATA"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            roots.append(pathlib.Path(val))
-    return roots
-
-
-def _get_protected_roots(extra_blocked_roots: Sequence[pathlib.Path] = ()) -> list[pathlib.Path]:
-    roots: list[pathlib.Path] = [
-        pathlib.Path("C:\\Windows"),
-        pathlib.Path("C:\\ProgramData"),
-        pathlib.Path("C:\\Program Files\\RuDesktop"),
-        pathlib.Path("C:\\Program Files (x86)\\RuDesktop"),
-        pathlib.Path("C:\\ProgramData\\Microsoft"),
-        pathlib.Path(__file__).resolve().parents[2],
-        pathlib.Path.cwd().resolve(),
-    ]
-    if is_frozen():
-        roots.append(pathlib.Path(sys.executable).resolve().parent)
-    for env_key in ("SystemRoot", "WINDIR", "ProgramData", "APPDATA"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            roots.append(pathlib.Path(val))
-    for pf_root in _get_program_files_roots():
-        roots.append(pf_root / "RuDesktop")
-    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_appdata:
-        la_path = pathlib.Path(local_appdata)
-        for sub in ("Programs", "Microsoft", "Packages"):
-            roots.append(la_path / sub)
-    userprofile = os.environ.get("USERPROFILE", "").strip()
-    if userprofile:
-        up_path = pathlib.Path(userprofile)
-        for sub in (".ssh", "Desktop", "Documents", "Downloads"):
-            roots.append(up_path / sub)
-    roots.extend(extra_blocked_roots)
-    return roots
-
-
-def _validate_zip_member_relpath(raw_name: str, target_root: pathlib.Path) -> pathlib.Path:
-    if "\x00" in raw_name or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_name):
-        raise ValueError(f"Control character blocked in ZIP member path: {raw_name!r}")
-    if any(ch in _WIN_ILLEGAL_ZIP_CHARS for ch in raw_name):
-        raise ValueError(f"Illegal Windows filename character blocked in ZIP: {raw_name!r}")
-    normalized = raw_name.replace("\\", "/")
-    if not normalized or normalized.startswith("/") or ":" in normalized:
-        raise ValueError(f"Unsafe ZIP member path blocked: {raw_name!r}")
-    parts = [p for p in normalized.split("/") if p]
-    if not parts or any(p in (".", "..") for p in parts):
-        raise ValueError(f"Zip-Slip traversal blocked: {raw_name!r}")
-    for part in parts:
-        if part.endswith((".", " ")) or is_windows_reserved_name(part):
-            raise ValueError(f"Unsafe Windows filename component blocked in ZIP: {raw_name!r}")
-    rel = pathlib.Path(*parts)
-    resolved = (target_root / rel).resolve()
-    if not resolved.is_relative_to(target_root):
-        raise ValueError(f"Zip-Slip canonicalization escape blocked: {raw_name!r}")
-    return rel
-
-
-_RMTREE_ERR_ARG = "onexc" if sys.version_info >= (3, 12) else "onerror"
-
-
-def _make_writable(path: pathlib.Path) -> None:
-    if path.exists():
-        with contextlib.suppress(OSError):
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-
-
-def _handle_rmtree_readonly(func: Callable[..., Any], path: str, _exc_info: object) -> None:
-    with contextlib.suppress(OSError):
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        func(path)
-
-
-def _safe_rmtree(path: pathlib.Path) -> None:
-    if not path.exists():
-        return
-    kwargs: dict[str, Any] = {_RMTREE_ERR_ARG: _handle_rmtree_readonly}
-    shutil.rmtree(path, **kwargs)
-
-
-def _has_blocked_zip_extension(rel: pathlib.Path) -> bool:
-    candidates = {rel.name.lower(), rel.suffix.lower(), *(s.lower() for s in rel.suffixes)}
-    return not candidates.isdisjoint(_BLOCKED_ZIP_EXTENSIONS)
-
-
-def _ensure_parent_dirs(
-    directory: pathlib.Path,
-    stop_root: pathlib.Path,
-    created_dirs: list[pathlib.Path],
-) -> None:
-    missing: list[pathlib.Path] = []
-    cur = directory
-    while cur != stop_root and cur.is_relative_to(stop_root) and not cur.exists():
-        missing.append(cur)
-        cur = cur.parent
-    if not missing:
-        directory.mkdir(parents=True, exist_ok=True)
-        return
-    for new_dir in reversed(missing):
-        new_dir.mkdir()
-        created_dirs.append(new_dir)
-
-
-def _assert_no_symlink_target(target_root: pathlib.Path, rel: pathlib.Path) -> None:
-    cursor = target_root
-    for part in rel.parts:
-        cursor = cursor / part
-        if cursor.is_symlink() or _is_junction_path(cursor):
-            raise ValueError(
-                f"Refusing to traverse or overwrite symlink/junction inside target: {cursor}"
-            )
-
-
-def _resolve_within_root(root: pathlib.Path, rel: pathlib.Path, label: str) -> pathlib.Path:
-    resolved = (root / rel).resolve()
-    if not resolved.is_relative_to(root):
-        raise ValueError(f"{label} target escaped root directory: {rel.as_posix()!r}")
-    return resolved
-
-
 def _write_member_bounded(
     zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: pathlib.Path, remaining_bytes: int
 ) -> int:
+    if _is_symlink_or_junction(dest):
+        raise ValueError(f"Refusing to overwrite symlink/junction inside target: {dest}")
+    if dest.is_dir():
+        raise ValueError(f"Refusing to overwrite directory with file: {dest}")
     written = 0
-    _make_writable(dest)
-    with zf.open(info, "r") as src_stream, dest.open("wb") as out_stream:
-        while True:
-            chunk = src_stream.read(65_536)
-            if not chunk:
-                break
-            written += len(chunk)
-            if written > remaining_bytes:
-                raise ValueError("ZIP archive exceeded actual decompressed size cap (zip-bomb)")
-            out_stream.write(chunk)
+    safe_stem = dest.stem[:64] or "mod"
+    tmp = dest.with_name(f".{safe_stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with zf.open(info, "r") as src_stream, tmp.open("wb") as out_stream:
+            while True:
+                chunk = src_stream.read(65_536)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > remaining_bytes:
+                    raise ValueError("ZIP archive exceeded actual decompressed size cap (zip-bomb)")
+                out_stream.write(chunk)
+            out_stream.flush()
+            os.fsync(out_stream.fileno())
+        if _is_symlink_or_junction(dest):
+            raise ValueError(f"Refusing to overwrite symlink/junction inside target: {dest}")
+        _make_writable(dest)
+        os.replace(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     return written
 
 
-def _prune_empty_parents(path: pathlib.Path, stop_root: pathlib.Path) -> None:
-    parent = path.parent
-    while parent != stop_root and parent.is_relative_to(stop_root):
-        try:
-            parent.rmdir()
-        except OSError:
-            break
-        parent = parent.parent
+def _prevalidate_rollback_entries(
+    target_root: pathlib.Path,
+    backup_files_dir: pathlib.Path,
+    created: Sequence[object],
+    backed_up: Sequence[object],
+) -> tuple[list[pathlib.Path], list[tuple[pathlib.Path, pathlib.Path, pathlib.Path]]]:
+    if len(created) > MAX_ZIP_FILES or len(backed_up) > MAX_ZIP_FILES:
+        raise ValueError(f"Rollback manifest exceeds max file count ({MAX_ZIP_FILES})")
+    if _is_symlink_or_junction(backup_files_dir):
+        raise ValueError("Refusing rollback from symlink/junction backup directory")
+    backup_root = backup_files_dir.resolve()
+    val_created: list[pathlib.Path] = []
+    for raw_item in reversed(created):
+        if not isinstance(raw_item, str):
+            raise ValueError("Corrupt rollback manifest: non-string created_files entry")
+        rel = _validate_zip_member_relpath(raw_item, target_root)
+        _assert_no_symlink_target(target_root, rel)
+        val_created.append(_resolve_within_root(target_root, rel, "Rollback remove"))
+    val_backed_up: list[tuple[pathlib.Path, pathlib.Path, pathlib.Path]] = []
+    for raw_item in reversed(backed_up):
+        if not isinstance(raw_item, str):
+            raise ValueError("Corrupt rollback manifest: non-string backed_up_files entry")
+        rel = _validate_zip_member_relpath(raw_item, target_root)
+        _assert_no_symlink_target(target_root, rel)
+        _assert_no_symlink_target(backup_root, rel)
+        bkp = _resolve_within_root(backup_root, rel, "Rollback backup")
+        target = _resolve_within_root(target_root, rel, "Rollback restore")
+        val_backed_up.append((rel, bkp, target))
+    return val_created, val_backed_up
 
 
 def _rollback_changes(
     target_root: pathlib.Path,
     backup_files_dir: pathlib.Path,
-    created: list[str],
-    backed_up: list[str],
+    created: Sequence[str],
+    backed_up: Sequence[str],
     created_dirs: Sequence[pathlib.Path] = (),
 ) -> tuple[int, int]:
+    val_created, val_backed_up = _prevalidate_rollback_entries(
+        target_root, backup_files_dir, created, backed_up
+    )
     removed_count = 0
     restored_count = 0
-    backup_root = backup_files_dir.resolve()
-    for rel_str in reversed(created):
-        rel = _validate_zip_member_relpath(str(rel_str), target_root)
-        _assert_no_symlink_target(target_root, rel)
-        target = _resolve_within_root(target_root, rel, "Rollback remove")
+    for target in val_created:
         if target.is_file():
             _make_writable(target)
             target.unlink()
             _prune_empty_parents(target, target_root)
             removed_count += 1
-    for rel_str in reversed(backed_up):
-        rel = _validate_zip_member_relpath(str(rel_str), target_root)
-        _assert_no_symlink_target(target_root, rel)
-        bkp = _resolve_within_root(backup_root, rel, "Rollback backup")
-        target = _resolve_within_root(target_root, rel, "Rollback restore")
+    for rel, bkp, target in val_backed_up:
         if bkp.is_file():
             target.parent.mkdir(parents=True, exist_ok=True)
             _assert_no_symlink_target(target_root, rel)
@@ -351,70 +185,6 @@ def _rollback_changes(
     return removed_count, restored_count
 
 
-def validate_safe_game_dir(
-    target_dir: pathlib.Path,
-    *,
-    extra_blocked_roots: Sequence[pathlib.Path] = (),
-) -> pathlib.Path:
-    """Verify target game directory exists and is not a protected OS, Bridge, or RuDesktop path."""
-    raw = str(target_dir)
-    if not raw or "\x00" in raw:
-        raise ValueError(f"Invalid target game directory: {raw!r}")
-    stripped, had_prefix, is_unc_or_device = _strip_device_prefix(raw)
-    if had_prefix or is_unc_or_device:
-        raise ValueError(f"Refusing to install mod into UNC or Windows device path: {raw!r}")
-    resolved = pathlib.Path(stripped).resolve()
-    res_stripped, _, is_res_unc_or_device = _strip_device_prefix(str(resolved))
-    if is_res_unc_or_device:
-        raise ValueError(f"Refusing to install mod into UNC or Windows device path: {resolved}")
-    resolved = pathlib.Path(res_stripped)
-    if resolved == resolved.parent:
-        raise ValueError(f"Refusing to install mod into filesystem root: {resolved}")
-    cand_norm = os.path.normcase(os.path.normpath(str(resolved))).rstrip("\\/")
-    for exact_blocked in _get_exact_blocked_roots():
-        if cand_norm == _normalize_for_compare(exact_blocked):
-            raise ValueError(f"Refusing to modify protected user root directory: {resolved}")
-    for blocked in _get_protected_roots(extra_blocked_roots):
-        blocked_norm = _normalize_for_compare(blocked)
-        if blocked_norm and (
-            cand_norm == blocked_norm or cand_norm.startswith(blocked_norm + os.sep)
-        ):
-            raise ValueError(f"Refusing to modify protected system directory: {resolved}")
-    for pf_root in _get_program_files_roots():
-        pf_norm = _normalize_for_compare(pf_root)
-        if (
-            pf_norm
-            and (cand_norm == pf_norm or cand_norm.startswith(pf_norm + os.sep))
-            and not _is_allowed_pf_game_subdir(cand_norm, pf_norm)
-        ):
-            raise ValueError(f"Refusing to modify protected Program Files directory: {resolved}")
-    if not resolved.is_dir():
-        raise ValueError(f"Target game directory does not exist: {resolved}")
-    return resolved
-
-
-def _register_zip_path(
-    rel: pathlib.Path,
-    seen_files: set[str],
-    seen_dirs: set[str],
-    raw_name: str,
-) -> None:
-    key = rel.as_posix().lower()
-    if key in seen_files:
-        raise ValueError(f"Duplicate or case-colliding ZIP member blocked: {raw_name!r}")
-    if key in seen_dirs:
-        raise ValueError(f"File/directory path collision blocked in ZIP: {raw_name!r}")
-    ancestors: list[str] = []
-    prefix = ""
-    for part in rel.parts[:-1]:
-        prefix = f"{prefix}/{part.lower()}" if prefix else part.lower()
-        if prefix in seen_files:
-            raise ValueError(f"File/directory path collision blocked in ZIP: {raw_name!r}")
-        ancestors.append(prefix)
-    seen_files.add(key)
-    seen_dirs.update(ancestors)
-
-
 def inspect_zip_members(
     zf: zipfile.ZipFile,
     target_root: pathlib.Path,
@@ -422,6 +192,7 @@ def inspect_zip_members(
     max_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES,
 ) -> list[tuple[zipfile.ZipInfo, pathlib.Path]]:
     """Validate ZIP entries against Zip-Slip, symlinks, executables, collisions & zip-bomb caps."""
+    max_cap = _validate_max_uncompressed_bytes(max_uncompressed_bytes)
     all_infos = zf.infolist()
     if len(all_infos) > MAX_ZIP_FILES:
         raise ValueError(f"ZIP archive exceeds max file count ({MAX_ZIP_FILES})")
@@ -430,14 +201,14 @@ def inspect_zip_members(
     seen_dirs: set[str] = set()
     total_size = 0
     for info in all_infos:
-        if _is_zip_symlink(info):
-            raise ValueError(f"Symlink entry blocked in ZIP archive: {info.filename!r}")
-        if info.flag_bits & 0x1:
-            raise ValueError(f"Encrypted ZIP entry blocked: {info.filename!r}")
+        _validate_zip_info_entry(info)
         if info.is_dir():
+            _validate_zip_member_relpath(info.filename, target_root)
+            if info.file_size != 0:
+                raise ValueError(f"Non-empty directory entry blocked in ZIP: {info.filename!r}")
             continue
         total_size += max(0, info.file_size)
-        if total_size > max_uncompressed_bytes:
+        if total_size > max_cap:
             raise ValueError("ZIP archive exceeds decompressed size cap (zip-bomb guard)")
         rel = _validate_zip_member_relpath(info.filename, target_root)
         if _has_blocked_zip_extension(rel):
@@ -449,6 +220,25 @@ def inspect_zip_members(
     if not entries:
         raise ValueError("ZIP archive contains no extractable files")
     return entries
+
+
+def _read_manifest_dict(path: pathlib.Path, label: str) -> dict[str, object]:
+    data = read_bounded_json_file(path, max_bytes=MAX_MANIFEST_BYTES, label=label)
+    if not isinstance(data, dict):
+        raise ValueError(f"Corrupt {label}")
+    return data
+
+
+def _stream_hash_zip_file(zip_path: pathlib.Path) -> str:
+    if _is_symlink_or_junction(zip_path):
+        raise ValueError("Refusing to read symlink/junction staged ZIP")
+    st = os.lstat(zip_path)
+    if st.st_size > DEFAULT_MAX_DOWNLOAD_BYTES:
+        raise ValueError(
+            f"Staged ZIP exceeds maximum file size cap ({DEFAULT_MAX_DOWNLOAD_BYTES} bytes)"
+        )
+    with zip_path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 class ModInstaller:
@@ -463,7 +253,7 @@ class ModInstaller:
     ) -> None:
         self._staging_root = (staging_root or default_mods_staging_dir()).resolve()
         self._backup_root = (backup_root or default_mods_backup_dir()).resolve()
-        self._max_uncompressed_bytes = max_uncompressed_bytes
+        self._max_uncompressed_bytes = _validate_max_uncompressed_bytes(max_uncompressed_bytes)
         self._lock = threading.Lock()
 
     def stage_local_zip(
@@ -478,15 +268,18 @@ class ModInstaller:
             raise ValueError("Only .zip archives are accepted for local Mod Hub drop-in")
         with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
             inspect_zip_members(
-                zf,
-                self._staging_root,
-                max_uncompressed_bytes=self._max_uncompressed_bytes,
+                zf, self._staging_root, max_uncompressed_bytes=self._max_uncompressed_bytes
             )
 
         with self._lock, get_mod_stage_lock(safe_id):
-            mod_dir = (self._staging_root / safe_id).resolve()
+            mod_dir = _safe_child_dir(self._staging_root, safe_id, "staging")
             mod_dir.mkdir(parents=True, exist_ok=True)
-            dest = (mod_dir / safe_name).resolve()
+            raw_dest = mod_dir / safe_name
+            if _is_symlink_or_junction(raw_dest):
+                raise ValueError("Refusing symlink/junction in staged ZIP destination")
+            dest = raw_dest.resolve()
+            if dest.parent != mod_dir:
+                raise ValueError("Path traversal detected in staged ZIP destination")
             atomic_write_bytes(dest, raw_bytes)
             digest = hashlib.sha256(raw_bytes).hexdigest()
             record = StagedModRecord(
@@ -504,28 +297,62 @@ class ModInstaller:
             atomic_write_json(mod_dir / "stage_manifest.json", record.to_dict())
             return record
 
-    def _find_staged_zip(self, safe_id: str) -> pathlib.Path:
-        mod_dir = (self._staging_root / safe_id).resolve()
+    def _resolve_manifest_staged_zip(
+        self, mod_dir: pathlib.Path, safe_id: str
+    ) -> tuple[pathlib.Path | None, str | None]:
         manifest_file = mod_dir / "stage_manifest.json"
-        if manifest_file.is_file():
-            try:
-                meta = json.loads(manifest_file.read_text(encoding="utf-8"))
-            except RecursionError as exc:
-                raise ValueError(f"Corrupt stage manifest for mod {safe_id!r}") from exc
-            if not isinstance(meta, dict):
-                raise ValueError(f"Corrupt stage manifest for mod {safe_id!r}")
-            staged_path = pathlib.Path(str(meta.get("staged_path", ""))).resolve()
-            if staged_path.is_file() and staged_path.parent == mod_dir:
-                if staged_path.suffix.lower() != ".zip":
-                    raise ValueError(
-                        f"Staged artifact {staged_path.name} is not a .zip archive; "
-                        "install or flash manually after verifying SHA-256."
-                    )
-                return staged_path
-        zips = sorted(mod_dir.glob("*.zip"))
+        if _is_symlink_or_junction(manifest_file):
+            raise ValueError(f"Refusing symlink/junction stage manifest for mod {safe_id!r}")
+        if not manifest_file.is_file():
+            return None, None
+        meta = _read_manifest_dict(manifest_file, f"stage manifest for mod {safe_id!r}")
+        if meta.get("requires_manual_exec") is True:
+            raise ValueError(
+                f"Staged artifact for mod {safe_id!r} requires manual installation; "
+                "automatic extraction is disabled."
+            )
+        raw_staged = meta.get("staged_path", "")
+        if not isinstance(raw_staged, str):
+            raise ValueError(f"Corrupt stage manifest for mod {safe_id!r}")
+        if not raw_staged:
+            return None, None
+        _, had_prefix, is_unc_or_device = _strip_device_prefix(raw_staged)
+        if had_prefix or is_unc_or_device:
+            raise ValueError(f"Refusing UNC or device staged_path in manifest for {safe_id!r}")
+        raw_path = pathlib.Path(raw_staged)
+        if raw_path.suffix.lower() != ".zip":
+            raise ValueError(
+                f"Staged artifact {raw_path.name} is not a .zip archive; "
+                "install or flash manually after verifying SHA-256."
+            )
+        if _is_symlink_or_junction(raw_path):
+            raise ValueError(f"Refusing symlink/junction staged artifact for mod {safe_id!r}")
+        staged_path = raw_path.resolve()
+        if not (staged_path.is_file() and staged_path.parent == mod_dir):
+            return None, None
+        expected_sha = meta.get("sha256")
+        if expected_sha is not None:
+            if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.match(expected_sha):
+                raise ValueError(f"Corrupt stage manifest sha256 for mod {safe_id!r}")
+            return staged_path, expected_sha.lower()
+        return staged_path, None
+
+    def _resolve_staged_zip_and_sha(self, safe_id: str) -> tuple[pathlib.Path, str | None]:
+        mod_dir = _safe_child_dir(self._staging_root, safe_id, "staging")
+        staged_path, expected_sha = self._resolve_manifest_staged_zip(mod_dir, safe_id)
+        if staged_path is not None:
+            return staged_path, expected_sha
+        zips = [
+            z
+            for z in sorted(mod_dir.glob("*.zip"))
+            if not _is_symlink_or_junction(z) and z.resolve().parent == mod_dir and z.is_file()
+        ]
         if not zips:
             raise FileNotFoundError(f"No staged .zip found for mod {safe_id!r}")
-        return zips[-1]
+        return zips[-1].resolve(), None
+
+    def _find_staged_zip(self, safe_id: str) -> pathlib.Path:
+        return self._resolve_staged_zip_and_sha(safe_id)[0]
 
     def _extract_members_atomic(
         self,
@@ -533,11 +360,14 @@ class ModInstaller:
         members: list[tuple[zipfile.ZipInfo, pathlib.Path]],
         target_root: pathlib.Path,
         backup_files_dir: pathlib.Path,
+        created_dirs_out: list[pathlib.Path] | None = None,
     ) -> tuple[list[str], list[str]]:
         created: list[str] = []
         backed_up: list[str] = []
-        created_dirs: list[pathlib.Path] = []
+        created_dirs = created_dirs_out if created_dirs_out is not None else []
         remaining = self._max_uncompressed_bytes
+        if _is_symlink_or_junction(backup_files_dir):
+            raise ValueError("Refusing symlink/junction backup files directory")
         backup_root = backup_files_dir.resolve()
         try:
             for info, rel in members:
@@ -546,6 +376,10 @@ class ModInstaller:
                 _ensure_parent_dirs(dest.parent, target_root, created_dirs)
                 _assert_no_symlink_target(target_root, rel)
                 dest = _resolve_within_root(target_root, rel, "Extraction")
+                if dest.is_dir():
+                    raise ValueError(
+                        f"File/directory collision: target is a directory: {rel.as_posix()!r}"
+                    )
                 if dest.exists():
                     bkp = _resolve_within_root(backup_root, rel, "Backup")
                     bkp.parent.mkdir(parents=True, exist_ok=True)
@@ -555,7 +389,7 @@ class ModInstaller:
                     created.append(rel.as_posix())
                 written = _write_member_bounded(zf, info, dest, remaining)
                 remaining -= written
-        except Exception:
+        except BaseException:
             try:
                 _rollback_changes(target_root, backup_files_dir, created, backed_up, created_dirs)
             except (OSError, ValueError):
@@ -570,29 +404,50 @@ class ModInstaller:
             target_root = validate_safe_game_dir(
                 target_game_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
             )
-            zip_path = self._find_staged_zip(safe_id)
-            zip_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-            backup_dir = (self._backup_root / safe_id).resolve()
+            zip_path, expected_sha = self._resolve_staged_zip_and_sha(safe_id)
+            zip_sha = _stream_hash_zip_file(zip_path)
+            if expected_sha is not None and not hmac.compare_digest(zip_sha, expected_sha):
+                raise ValueError(
+                    f"Staged ZIP SHA-256 mismatch for mod {safe_id!r}: staged file was modified"
+                )
+            backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
             backup_files_dir = backup_dir / "files"
             manifest_path = backup_dir / "install_manifest.json"
+            if _is_symlink_or_junction(manifest_path) or _is_symlink_or_junction(backup_files_dir):
+                raise ValueError(f"Refusing symlink/junction in backup directory for {safe_id!r}")
             if manifest_path.is_file():
                 raise ValueError(
                     f"Mod {safe_id!r} is already installed; uninstall first to reinstall."
                 )
-            try:
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    members = inspect_zip_members(
-                        zf,
-                        target_root,
-                        max_uncompressed_bytes=self._max_uncompressed_bytes,
-                    )
-                    created, backed_up = self._extract_members_atomic(
-                        zf, members, target_root, backup_files_dir
-                    )
-            except Exception:
+            if backup_dir.exists():
                 _safe_rmtree(backup_dir)
-                raise
+            return self._run_install_transaction(
+                safe_id, zip_path, zip_sha, target_root, backup_dir, backup_files_dir, manifest_path
+            )
 
+    def _run_install_transaction(
+        self,
+        safe_id: str,
+        zip_path: pathlib.Path,
+        zip_sha: str,
+        target_root: pathlib.Path,
+        backup_dir: pathlib.Path,
+        backup_files_dir: pathlib.Path,
+        manifest_path: pathlib.Path,
+    ) -> InstalledModRecord:
+        created: list[str] = []
+        backed_up: list[str] = []
+        created_dirs: list[pathlib.Path] = []
+        extracted = False
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                members = inspect_zip_members(
+                    zf, target_root, max_uncompressed_bytes=self._max_uncompressed_bytes
+                )
+                created, backed_up = self._extract_members_atomic(
+                    zf, members, target_root, backup_files_dir, created_dirs_out=created_dirs
+                )
+                extracted = True
             backup_dir.mkdir(parents=True, exist_ok=True)
             record = InstalledModRecord(
                 mod_id=safe_id,
@@ -604,34 +459,46 @@ class ModInstaller:
             )
             atomic_write_json(manifest_path, record.to_dict())
             return record
+        except BaseException:
+            if extracted:
+                try:
+                    _rollback_changes(
+                        target_root, backup_files_dir, created, backed_up, created_dirs
+                    )
+                except (OSError, ValueError):
+                    _LOGGER.exception("Post-extract rollback failed for %s", target_root)
+            _safe_rmtree(backup_dir)
+            raise
 
     def uninstall_mod(self, mod_id: str) -> dict[str, object]:
         """1-click rollback: remove created files and restore backed-up originals."""
         safe_id = sanitize_mod_id(mod_id)
-        with self._lock:
-            backup_dir = (self._backup_root / safe_id).resolve()
+        with self._lock, get_mod_stage_lock(safe_id):
+            backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
             manifest_path = backup_dir / "install_manifest.json"
+            if _is_symlink_or_junction(manifest_path):
+                raise ValueError(f"Refusing symlink/junction install manifest for mod {safe_id!r}")
             if not manifest_path.is_file():
                 raise FileNotFoundError(f"No install manifest found for mod {safe_id!r}")
-            try:
-                data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except RecursionError as exc:
-                raise ValueError(f"Corrupt install manifest for mod {safe_id!r}") from exc
-            if not isinstance(data, dict) or not isinstance(data.get("target_dir"), str):
-                raise ValueError(f"Corrupt install manifest for mod {safe_id!r}")
+            data = _read_manifest_dict(manifest_path, f"install manifest for mod {safe_id!r}")
+            target_dir_raw = data.get("target_dir")
             created_raw = data.get("created_files", [])
             backed_up_raw = data.get("backed_up_files", [])
-            if not isinstance(created_raw, list) or not isinstance(backed_up_raw, list):
+            if not isinstance(target_dir_raw, str):
+                raise ValueError(f"Corrupt install manifest for mod {safe_id!r}")
+            if (
+                not isinstance(created_raw, list)
+                or not isinstance(backed_up_raw, list)
+                or not all(isinstance(x, str) for x in created_raw)
+                or not all(isinstance(x, str) for x in backed_up_raw)
+            ):
                 raise ValueError(f"Corrupt install manifest file lists for mod {safe_id!r}")
             target_root = validate_safe_game_dir(
-                pathlib.Path(data["target_dir"]),
+                pathlib.Path(target_dir_raw),
                 extra_blocked_roots=(self._staging_root, self._backup_root),
             )
             removed_count, restored_count = _rollback_changes(
-                target_root,
-                backup_dir / "files",
-                [str(x) for x in created_raw],
-                [str(x) for x in backed_up_raw],
+                target_root, backup_dir / "files", created_raw, backed_up_raw
             )
             _safe_rmtree(backup_dir)
             return {
@@ -647,10 +514,42 @@ class ModInstaller:
         items: list[dict[str, object]] = []
         for mf in sorted(self._backup_root.glob("*/install_manifest.json")):
             try:
-                data = json.loads(mf.read_text(encoding="utf-8"))
+                if _is_symlink_or_junction(mf.parent) or _is_symlink_or_junction(mf):
+                    continue
+                if mf.resolve().parent.parent != self._backup_root:
+                    continue
+                data = read_bounded_json_file(
+                    mf, max_bytes=MAX_MANIFEST_BYTES, label="install manifest"
+                )
                 if isinstance(data, dict):
                     items.append(data)
             except (OSError, ValueError, RecursionError) as exc:
                 _LOGGER.warning("Skipping unreadable install manifest %s: %s", mf, exc)
                 continue
         return items
+
+
+__all__ = [
+    "MAX_ZIP_FILES",
+    "MAX_ZIP_UNCOMPRESSED_BYTES",
+    "MAX_ZIP_UPLOAD_BYTES",
+    "_ALLOWED_PF_GAME_LIBRARY_SUBPATHS",
+    "_BLOCKED_ZIP_EXTENSIONS",
+    "_IO_REPARSE_TAG_MOUNT_POINT",
+    "_WIN_ILLEGAL_ZIP_CHARS",
+    "InstalledModRecord",
+    "ModInstaller",
+    "_get_exact_blocked_roots",
+    "_get_program_files_roots",
+    "_get_protected_roots",
+    "_is_allowed_pf_game_subdir",
+    "_is_junction_path",
+    "_normalize_for_compare",
+    "_prune_empty_parents",
+    "_resolve_within_root",
+    "_rollback_changes",
+    "_validate_zip_member_relpath",
+    "_write_member_bounded",
+    "inspect_zip_members",
+    "validate_safe_game_dir",
+]

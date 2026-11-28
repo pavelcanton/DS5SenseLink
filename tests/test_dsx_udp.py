@@ -806,3 +806,349 @@ class TestDsxAdversarialTorture:
                 await server.stop()
 
         asyncio.run(_run())
+
+
+# =============================================================================
+# 4. WAVE 2 ADVERSARIAL HARDENING ORACLES (A7..A16)
+# =============================================================================
+
+
+@pytest.mark.unit
+class TestDsxW2HardeningOracles:
+    """Hard oracles verifying Wave 2 lifecycle, concurrency, DoS, firewall & PII fixes."""
+
+    def test_a7_stop_yield_point_race_leaves_zero_orphan_audio_tasks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        wav_b64 = encode_pcm_wav_b64(num_frames=32, tone_hz=80.0)
+        pkt = encode_dsx_wire([{"type": 10, "parameters": [0, wav_b64]}])
+
+        async def _run() -> None:
+            engine, _ = _make_engine()
+            entered = asyncio.Event()
+            release_cleanup = asyncio.Event()
+
+            async def _stub_to_thread(_fn: Any, *_args: Any) -> None:
+                entered.set()
+                try:
+                    await asyncio.sleep(5.0)
+                finally:
+                    # Simulate non-instant cancellation cleanup so stop() is suspended mid-await
+                    await release_cleanup.wait()
+
+            monkeypatch.setattr(asyncio, "to_thread", _stub_to_thread)
+            srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
+            await srv.start()
+            srv.handle_datagram(pkt, ("127.0.0.1", 51234))
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+            stop_task = asyncio.create_task(srv.stop())
+            await asyncio.sleep(0.02)
+            # Transport is ALREADY closed and enqueues during stop() MUST be rejected
+            assert srv.is_running is False
+            assert srv._stopping is True
+            with pytest.raises(ValueError, match="stopping"):
+                srv._enqueue_base64_audio(wav_b64)
+
+            release_cleanup.set()
+            await stop_task
+
+            assert srv.is_running is False
+            assert srv.bound_port is None
+            assert srv._audio_worker_task is None
+            assert srv._pending_audio_b64 is None
+            assert srv._stopping is False
+
+        asyncio.run(_run())
+
+    def test_a8_thread_safety_concurrent_datagrams_stats_and_offloop_type10(self) -> None:
+        import threading
+
+        wav_b64 = encode_pcm_wav_b64(num_frames=128, tone_hz=80.0)
+        rgb_pkt = encode_dsx_wire([{"type": 2, "parameters": [0, 10, 20, 30]}])
+        audio_pkt = encode_dsx_wire([{"type": 10, "parameters": [0, wav_b64]}])
+
+        async def _run() -> None:
+            engine, _ = _make_engine()
+            srv = DsxUdpServer(
+                engine, host="127.0.0.1", port=0, max_packets_per_sec=10_000.0, burst_capacity=1000
+            )
+            await srv.start()
+            errors: list[Exception] = []
+
+            def _worker(tid: int) -> None:
+                try:
+                    for i in range(40):
+                        pkt = audio_pkt if (i % 10 == 0) else rgb_pkt
+                        srv.handle_datagram(pkt, ("127.0.0.1", 52000 + tid))
+                        stats = srv.get_stats()
+                        assert isinstance(stats["recent_events"], list)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(t,)) for t in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            await asyncio.sleep(0.05)
+            await srv.stop()
+            assert errors == []
+            assert srv.get_stats()["packets_received"] == 160
+
+        asyncio.run(_run())
+
+    def test_a9_dos_upfront_caps_coalescing_recent_errors_and_rate_limiter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.mods.dsx_udp import MAX_BASE64_AUDIO_CHARS, _normalize_dsx_json
+
+        engine, _ = _make_engine()
+
+        # Upfront length caps before iterating large instruction/parameter lists
+        with pytest.raises(ValueError, match="maximum of 64"):
+            _normalize_dsx_json({"instructions": [{}] * 21_800})
+        with pytest.raises(ValueError, match="maximum of 32"):
+            _normalize_dsx_json({"instructions": [{"type": 2, "parameters": [0] * 100}]})
+
+        # NUL, UTF-16 surrogates, >256 non-Type-10 string, oversized/invalid Type 10 base64
+        oversized_b64 = "A" * (MAX_BASE64_AUDIO_CHARS + 4)
+        for bad_raw in (
+            json.dumps({"instructions": [{"type": 0, "parameters": ["bad\x00str"]}]}).encode(),
+            b'{"instructions": [{"type": 0, "parameters": ["\\ud800"]}]}',
+            json.dumps({"instructions": [{"type": 0, "parameters": ["x" * 257]}]}).encode(),
+            json.dumps({"instructions": [{"type": 10, "parameters": [0, oversized_b64]}]}).encode(),
+            json.dumps({"instructions": [{"type": 10, "parameters": [0, "ABC"]}]}).encode(),
+            json.dumps({"instructions": [{"type": 10, "parameters": [0, "A\u2603AA"]}]}).encode(),
+        ):
+            r = process_dsx_packet(bad_raw, engine)
+            assert r.applied_count == 0 and len(r.errors) == 1
+
+        # 64x Type 11 calls get_snapshot() EXACTLY ONCE; 64x Type 9 calls run_haptics_pipeline ONCE
+        snap_calls = 0
+        orig_snap = engine.get_snapshot
+
+        def _count_snap() -> dict[str, Any]:
+            nonlocal snap_calls
+            snap_calls += 1
+            return orig_snap()
+
+        hap_calls: list[tuple[int, int]] = []
+        orig_hap = engine.run_haptics_pipeline
+
+        def _count_hap(
+            frames: list[tuple[float, float]], *, rumble_left: int = 0, rumble_right: int = 0
+        ) -> Any:
+            hap_calls.append((rumble_left, rumble_right))
+            return orig_hap(frames, rumble_left=rumble_left, rumble_right=rumble_right)
+
+        monkeypatch.setattr(engine, "get_snapshot", _count_snap)
+        monkeypatch.setattr(engine, "run_haptics_pipeline", _count_hap)
+
+        burst_status = encode_dsx_wire([{"type": 11, "parameters": [0]}] * 64)
+        res_st = process_dsx_packet(burst_status, engine)
+        assert res_st.applied_count == 64 and res_st.status_reply is not None
+        assert snap_calls == 1
+
+        burst_hap = encode_dsx_wire(
+            [{"type": 9, "parameters": [0, i, i + 1]} for i in range(64)]
+        )
+        res_hap = process_dsx_packet(burst_hap, engine)
+        assert res_hap.applied_count == 64
+        assert hap_calls == [(63, 64)]
+        monkeypatch.undo()
+
+        # _recent_events caps stored errors at 4 + (+N more), each <= 200 chars
+        srv = DsxUdpServer(
+            engine, host="127.0.0.1", port=0, max_packets_per_sec=10.0, burst_capacity=3
+        )
+        many_err_pkt = encode_dsx_wire([{"type": 1, "parameters": [0, 99, 0]}] * 10)
+        srv.handle_datagram(many_err_pkt, ("127.0.0.1", 55001))
+        stored_errs = srv.get_stats()["recent_events"][0]["errors"]
+        assert len(stored_errs) == 5
+        assert stored_errs[-1] == "(+6 more)"
+        assert all(len(e) <= 200 for e in stored_errs[:-1])
+
+        # Token-bucket rate limiter allows burst (2 remaining) then sheds excess
+        ok_pkt = encode_dsx_wire([{"type": 2, "parameters": [0, 1, 2, 3]}])
+        srv.handle_datagram(ok_pkt, ("127.0.0.1", 55002))
+        srv.handle_datagram(ok_pkt, ("127.0.0.1", 55003))
+        rej_before = srv.get_stats()["packets_rejected"]
+        assert srv.handle_datagram(ok_pkt, ("127.0.0.1", 55004)) is None
+        assert srv.get_stats()["packets_rejected"] == rej_before + 1
+
+    def test_a10_a16_strict_types_custom_opcode_firewall_and_0x21_zero_strength(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.mods import _dsx_codec
+
+        engine, _ = _make_engine()
+
+        # Bool / string / float instruction types rejected
+        for raw_bad_type in (
+            b'{"instructions": [{"type": true, "parameters": [0]}]}',
+            b'{"instructions": [{"type": "2", "parameters": [0, 1, 2, 3]}]}',
+            b'{"instructions": [{"type": 2.0, "parameters": [0, 1, 2, 3]}]}',
+        ):
+            r = process_dsx_packet(raw_bad_type, engine)
+            assert r.applied_count == 0 and len(r.errors) == 1
+
+        # _as_int rejects bool, float, Arabic-Indic Unicode digits
+        for raw_bad_param in (
+            b'{"instructions": [{"type": 2, "parameters": [0, true, 0, 0]}]}',
+            b'{"instructions": [{"type": 2, "parameters": [0, 33.9, 0, 0]}]}',
+            json.dumps(
+                {"instructions": [{"type": 2, "parameters": [0, "\u0662\u0665\u0665", 0, 0]}]}
+            ).encode(),
+        ):
+            r = process_dsx_packet(raw_bad_param, engine)
+            assert r.applied_count == 0 and len(r.errors) == 1
+
+        # Type 3 PLAYER_LED accepts bool and int, rejects string/float
+        r_led_ok = process_dsx_packet(
+            encode_dsx_wire([{"type": 3, "parameters": [0, True, 0, 1, False, True]}]), engine
+        )
+        assert r_led_ok.applied_count == 1
+        assert engine.get_snapshot()["output"]["player_leds"] == 0x15
+        r_led_bad = process_dsx_packet(
+            encode_dsx_wire([{"type": 3, "parameters": [0, "yes"]}]), engine
+        )
+        assert r_led_bad.applied_count == 0 and len(r_led_bad.errors) == 1
+
+        # translate_dsx_trigger rejects bool/float mode
+        with pytest.raises(ValueError, match="Unsupported DSX TriggerMode"):
+            translate_dsx_trigger(True, [])
+        with pytest.raises(ValueError, match="Unsupported DSX TriggerMode"):
+            translate_dsx_trigger(1.5, [])  # type: ignore[arg-type]
+
+        # Custom trigger opcode rejects bool/float/str with UnsafeTriggerOpcodeError
+        for bad_op in (True, 33.9, "33"):
+            with pytest.raises(UnsafeTriggerOpcodeError):
+                translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [bad_op, 1, 5])
+
+        # Fail-closed guard if validate_trigger_opcode somehow permitted an unknown opcode
+        monkeypatch.setattr(_dsx_codec, "validate_trigger_opcode", lambda *_a, **_kw: None)
+        with pytest.raises(UnsafeTriggerOpcodeError, match="Unhandled custom trigger opcode"):
+            translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [0x99, 1, 2])
+        monkeypatch.undo()
+
+        # A16: Custom 0x21 allows strength=0 (not clamped to 1)
+        eff_zero = translate_dsx_trigger(DsxTriggerMode.CUSTOM_TRIGGER_VALUE, [0x21, 2, 0])
+        assert eff_zero.mode == "feedback" and eff_zero.strength == 0
+
+    def test_a11_a12_concurrent_start_protocol_callbacks_and_audio_worker_resilience(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        wav_b64 = encode_pcm_wav_b64(num_frames=64, tone_hz=80.0)
+
+        async def _run() -> None:
+            engine, _ = _make_engine()
+            srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
+            ports = await asyncio.gather(srv.start(), srv.start(), srv.start())
+            assert len(set(ports)) == 1
+            transport = srv._transport
+            assert transport is not None and srv.is_running is True
+
+            # External transport.close() flips is_running to False immediately
+            transport.close()
+            assert srv.is_running is False
+            await srv.stop()
+
+            # Protocol error_received (WinError 10054 at DEBUG, other OSError at WARNING)
+            proto = _DsxDatagramProtocol(srv)
+            with caplog.at_level("DEBUG"):
+                proto.error_received(ConnectionResetError("peer reset"))
+                proto.error_received(OSError(r"socket fault C:\Users\Alice\sock"))
+            assert "transient peer reset" in caplog.text
+            assert "Alice" not in caplog.text and "<path>" in caplog.text
+
+            # connection_lost clears server transport state
+            await srv.start()
+            live_tr = srv._transport
+            proto.connection_made(live_tr)  # type: ignore[arg-type]
+            proto.connection_lost(None)
+            assert srv._transport is None and srv.is_running is False
+            if live_tr is not None:
+                live_tr.close()
+
+            # A12: RuntimeError in audio worker increments packets_rejected & drains next payload
+            await srv.start()
+            calls = 0
+
+            def _flaky_audio(_payload: str) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError("DSP backend hiccup")
+
+            monkeypatch.setattr(engine, "process_base64_haptic_audio", _flaky_audio)
+            srv._enqueue_base64_audio(wav_b64)
+            await asyncio.sleep(0.05)
+            srv._enqueue_base64_audio(wav_b64)
+            if srv._audio_worker_task is not None:
+                await srv._audio_worker_task
+            assert calls == 2
+            assert srv.get_stats()["packets_rejected"] == 1
+            await srv.stop()
+
+        asyncio.run(_run())
+
+    def test_a13_a14_a15_ttl_port_3240_pii_free_status_and_ipv6_zone_scrubbing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.mods.dsx_udp import _format_peer, _is_loopback_peer
+
+        engine, _ = _make_engine()
+
+        # A13: Port validation including strict rejection of port 3240 (RuDesktop/USB-IP)
+        for bad_port in (-1, 65536, 3240, True, "6969"):
+            with pytest.raises(ValueError):
+                DsxUdpServer(engine, host="127.0.0.1", port=bad_port)  # type: ignore[arg-type]
+
+        # A13: ttl_seconds validation in both DsxUdpServer and process_dsx_packet
+        for bad_ttl in (0.0, -5.0, float("nan"), float("inf"), True, 86_401.0):
+            with pytest.raises(ValueError, match="ttl_seconds"):
+                DsxUdpServer(engine, host="127.0.0.1", port=0, ttl_seconds=bad_ttl)
+            with pytest.raises(ValueError, match="ttl_seconds"):
+                process_dsx_packet(b"{}", engine, ttl_seconds=bad_ttl)
+
+        # A14: Type 11 NEVER exposes hardware MAC/serial and survives partial snapshots
+        monkeypatch.setattr(
+            engine,
+            "get_snapshot",
+            lambda: {
+                "connected": True,
+                "device": {"mac_address": "AA:BB:CC:DD:EE:FF", "serial": "SN123456"},
+            },
+        )
+        r_status = process_dsx_packet(encode_dsx_wire([{"type": 11, "parameters": [0]}]), engine)
+        assert r_status.status_reply is not None
+        assert r_status.status_reply["Devices"][0]["MacAddress"] == ""
+        assert r_status.status_reply["BatteryLevel"] == 0
+        monkeypatch.undo()
+
+        # A15: _is_loopback_peer zone rules, CRLF/C1 scrubbing, IPv6 4-tuple formatting
+        assert _is_loopback_peer("127.0.0.1") is True
+        assert _is_loopback_peer("::1") is True
+        assert _is_loopback_peer("::1%lo0") is True
+        assert _is_loopback_peer("::ffff:127.0.0.1") is True
+        for bad_peer in (
+            "",
+            "127.0.0.1%eth0",
+            "127.0.0.1%evil\r\n",
+            "::1%bad\r\n",
+            "::1%" + "a" * 33,
+            "192.168.1.50",
+        ):
+            assert _is_loopback_peer(bad_peer) is False
+
+        assert _format_peer(("::1", 50385, 0, 0)) == "[::1]:50385"
+        srv = DsxUdpServer(engine, host="127.0.0.1", port=0)
+        srv.handle_datagram(b"{}", ("192.168.1.50\r\n\x85\u2028FAKE", 9999))
+        ev = srv.get_stats()["recent_events"][0]
+        assert "\r" not in ev["peer"] and "\n" not in ev["peer"] and "\x85" not in ev["peer"]
+        assert "\u2028" not in ev["peer"] and "\r" not in ev["errors"][0]
+        assert srv.handle_datagram(
+            encode_dsx_wire([{"type": 11, "parameters": [0]}]), ("::1", 50385, 0, 0)
+        ) is not None
+        assert srv.get_stats()["recent_events"][0]["peer"] == "[::1]:50385"

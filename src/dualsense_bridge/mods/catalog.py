@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 import re
-from typing import Literal
-from urllib.parse import urlparse
+import threading
+from collections.abc import Iterable, Mapping
+from types import MappingProxyType
+from typing import Any, Literal
+from urllib.parse import urlparse, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from dualsense_bridge.data import load_json_resource
+
+_LOGGER = logging.getLogger(__name__)
 
 ModTier = Literal["github_release", "nexusmods"]
 ModTrust = Literal["verified", "community", "nexus_compliant"]
@@ -31,12 +37,23 @@ ALLOWED_GITHUB_HOSTS: frozenset[str] = frozenset(
     }
 )
 ALLOWED_NEXUS_API_HOSTS: frozenset[str] = frozenset({"api.nexusmods.com"})
+ALLOWED_GITHUB_PAGE_HOSTS: frozenset[str] = frozenset({"github.com"})
+ALLOWED_NEXUS_PAGE_HOSTS: frozenset[str] = frozenset({"nexusmods.com", "www.nexusmods.com"})
+
+_MAX_URL_LENGTH = 2048
+_MAX_STARS = 10_000_000
 _SAFE_MOD_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SAFE_ASSET_TYPE_RE = re.compile(r"^[a-zA-Z0-9]{1,16}$")
 _SHA256_HEX_EXACT_RE = re.compile(r"^[a-fA-F0-9]{64}$")
+_NEXUS_FILES_API_PATH_RE = re.compile(
+    r"^/v1/games/[a-zA-Z0-9_-]{1,64}/mods/[0-9]{1,12}/files\.json$"
+)
 _RFC1123_HOST_RE = re.compile(
     r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
+_VALID_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}
     | {f"COM{i}" for i in range(10)}
@@ -46,14 +63,42 @@ _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
 )
 
 
-def is_windows_reserved_name(component: str) -> bool:
+def _has_control_chars(value: str) -> bool:
+    return any(
+        ord(ch) < 0x20
+        or ord(ch) == 0x7F
+        or 0x80 <= ord(ch) <= 0x9F
+        or ch in ("\u2028", "\u2029")
+        for ch in value
+    )
+
+
+def _validate_bounded_text(value: Any, *, field_name: str, min_len: int, max_len: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if _has_control_chars(value):
+        raise ValueError(f"{field_name} must not contain control characters")
+    cleaned = value.strip()
+    if len(cleaned) < min_len or len(cleaned) > max_len:
+        raise ValueError(
+            f"{field_name} length must be in [{min_len}, {max_len}], got {len(cleaned)}"
+        )
+    return cleaned
+
+
+def is_windows_reserved_name(component: object) -> bool:
     """Return True if a path component collides with any Windows reserved DOS/device name."""
-    stem = component.rstrip(" .").split(".", 1)[0].rstrip(" .").upper()
+    if not isinstance(component, str):
+        return False
+    base = component.split(":", 1)[0]
+    stem = base.rstrip(" .").split(".", 1)[0].rstrip(" .").upper()
     return stem in _WIN_RESERVED_NAMES
 
 
 def sanitize_mod_id(mod_id: str) -> str:
     """Validate mod identifier to prevent path traversal or Windows device-name collisions."""
+    if not isinstance(mod_id, str):
+        raise ValueError(f"Invalid mod_id {mod_id!r}: must be a string")
     cleaned = mod_id.strip()
     if not _SAFE_MOD_ID_RE.match(cleaned) or is_windows_reserved_name(cleaned):
         raise ValueError(
@@ -65,29 +110,31 @@ def sanitize_mod_id(mod_id: str) -> str:
 
 def _parse_strict_https_host(url: str) -> str:
     """Validate strict HTTPS URL syntax, authority, port and RFC 1123 hostname."""
-    if not url or url != url.strip() or "\\" in url:
+    if not isinstance(url, str) or not url or len(url) > _MAX_URL_LENGTH:
+        raise ValueError(f"Blocked malformed or oversized download URL: {url!r}")
+    if url != url.strip() or "\\" in url:
         raise ValueError(f"Blocked malformed download URL: {url!r}")
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
-        raise ValueError(f"Blocked whitespace/control characters in URL: {url!r}")
+    if not url.startswith("https://"):
+        raise ValueError(f"Blocked non-HTTPS download URL: {url!r}")
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in url):
+        raise ValueError(f"Blocked whitespace/control/non-ASCII characters in URL: {url!r}")
     parsed = urlparse(url)
     if parsed.scheme != "https":
         raise ValueError(f"Blocked non-HTTPS download URL: {url!r}")
-    netloc = parsed.netloc
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Blocked URL containing embedded credentials")
+    netloc = parsed.netloc
     if not netloc or "%5c" in netloc.lower():
         raise ValueError(f"Blocked unsafe URL authority: {url!r}")
     if ":" in netloc:
         host_part, _, port_part = netloc.partition(":")
-        if not port_part or not port_part.isascii() or not port_part.isdigit():
-            raise ValueError(f"Blocked invalid port in URL: {url!r}")
-        port = int(port_part)
-        if port != 443:
-            raise ValueError(f"Blocked non-standard HTTPS port {port} in URL: {url!r}")
+        if port_part != "443":
+            raise ValueError(f"Blocked non-standard or invalid HTTPS port in URL: {url!r}")
     else:
         host_part = netloc
     host = host_part.lower()
-    if not host or not _RFC1123_HOST_RE.match(host) or host.rsplit(".", 1)[-1].isdigit():
+    tld = host.rsplit(".", 1)[-1] if "." in host else ""
+    if not host or not _RFC1123_HOST_RE.match(host) or not _VALID_TLD_RE.match(tld):
         raise ValueError(f"Blocked invalid RFC 1123 hostname {host!r} in URL: {url!r}")
     return host
 
@@ -95,12 +142,13 @@ def _parse_strict_https_host(url: str) -> str:
 def validate_download_url(
     url: str,
     *,
+    allow_github: bool = True,
     allow_nexus_api: bool = False,
     allow_nexus_cdn: bool = False,
 ) -> str:
     """Enforce strict HTTPS-only host & port allowlist before any request or redirect hop."""
     host = _parse_strict_https_host(url)
-    if host in ALLOWED_GITHUB_HOSTS:
+    if allow_github and host in ALLOWED_GITHUB_HOSTS:
         return url
     if allow_nexus_api and host in ALLOWED_NEXUS_API_HOSTS:
         return url
@@ -109,20 +157,46 @@ def validate_download_url(
     raise ValueError(f"Blocked non-allowlisted download host {host!r}")
 
 
+def _validate_release_api_for_tier(tier: ModTier, url: str) -> None:
+    parsed = urlsplit(url)
+    if parsed.query or parsed.fragment or ".." in parsed.path or "%2e" in parsed.path.lower():
+        raise ValueError(f"Blocked unsafe query/fragment/traversal in release_api_url: {url!r}")
+    if tier == "nexusmods":
+        validate_download_url(url, allow_github=False, allow_nexus_api=True)
+        if not _NEXUS_FILES_API_PATH_RE.match(parsed.path):
+            raise ValueError(
+                f"NexusMods release_api_url must match /v1/games/<game>/mods/<id>/files.json: "
+                f"{url!r}"
+            )
+        return
+    host = _parse_strict_https_host(url)
+    if host != "api.github.com":
+        raise ValueError(f"GitHub release_api_url must target api.github.com, got {host!r}")
+    if not parsed.path.startswith("/repos/"):
+        raise ValueError(f"GitHub release_api_url path must start with /repos/: {url!r}")
+
+
+def _validate_page_url_for_tier(tier: ModTier, url: str) -> None:
+    host = _parse_strict_https_host(url)
+    allowed = ALLOWED_NEXUS_PAGE_HOSTS if tier == "nexusmods" else ALLOWED_GITHUB_PAGE_HOSTS
+    if host not in allowed:
+        raise ValueError(f"Blocked non-allowlisted page_url host {host!r} for tier {tier!r}")
+
+
 class ModCatalogEntry(BaseModel):
     """Immutable curated mod catalog entry."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: str
     name: str
     tier: ModTier
     category: str
-    games: list[str] = Field(default_factory=list)
+    games: tuple[str, ...] = Field(default=(), max_length=128)
     repo: str
     version: str
     license: str
-    stars: int = Field(ge=0)
+    stars: int = Field(ge=0, le=_MAX_STARS)
     trust: ModTrust
     bridge_mode: ModBridgeMode
     asset_type: str
@@ -137,6 +211,92 @@ class ModCatalogEntry(BaseModel):
     @classmethod
     def _validate_id(cls, value: str) -> str:
         return sanitize_mod_id(value)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _validate_name(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="name", min_len=1, max_len=160)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _validate_category(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="category", min_len=1, max_len=64)
+
+    @field_validator("repo", mode="before")
+    @classmethod
+    def _validate_repo(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="repo", min_len=1, max_len=160)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _validate_version(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="version", min_len=1, max_len=64)
+
+    @field_validator("license", mode="before")
+    @classmethod
+    def _validate_license(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="license", min_len=1, max_len=64)
+
+    @field_validator("asset_type", mode="before")
+    @classmethod
+    def _validate_asset_type(cls, value: Any) -> str:
+        cleaned = _validate_bounded_text(value, field_name="asset_type", min_len=1, max_len=16)
+        if not _SAFE_ASSET_TYPE_RE.match(cleaned):
+            raise ValueError(f"Invalid asset_type {value!r}: must match ^[a-zA-Z0-9]{{1,16}}$")
+        return cleaned
+
+    @field_validator("games", mode="before")
+    @classmethod
+    def _validate_games(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, (list, tuple)):
+            raise ValueError("games must be a list or tuple of game identifiers")
+        if len(value) > 128:
+            raise ValueError(f"games exceeds max length of 128, got {len(value)}")
+        validated: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not _SAFE_GAME_ID_RE.match(item):
+                raise ValueError(
+                    f"Invalid game id {item!r}: must match ^[a-zA-Z0-9_-]{{1,64}}$"
+                )
+            validated.append(item)
+        return tuple(validated)
+
+    @field_validator("stars", mode="before")
+    @classmethod
+    def _validate_stars(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("stars must be an integer (not bool)")
+        return value
+
+    @field_validator("requires_manual_exec", mode="before")
+    @classmethod
+    def _validate_requires_manual_exec(cls, value: Any) -> bool:
+        if not isinstance(value, bool):
+            raise ValueError("requires_manual_exec must be a bool")
+        return value
+
+    @field_validator("sha256_asset_pattern", mode="before")
+    @classmethod
+    def _validate_sha256_asset_pattern(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = _validate_bounded_text(
+            value, field_name="sha256_asset_pattern", min_len=1, max_len=128
+        )
+        if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+            raise ValueError(f"Unsafe path characters in sha256_asset_pattern: {value!r}")
+        return cleaned
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def _validate_notes(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("notes must be a string")
+        if _has_control_chars(value):
+            raise ValueError("notes must not contain control characters")
+        if len(value) > 1000:
+            raise ValueError(f"notes exceeds maximum length of 1000, got {len(value)}")
+        return value
 
     @field_validator("page_url")
     @classmethod
@@ -156,28 +316,61 @@ class ModCatalogEntry(BaseModel):
 
     @model_validator(mode="after")
     def _validate_release_api_url(self) -> ModCatalogEntry:
-        validate_download_url(
-            self.release_api_url,
-            allow_nexus_api=(self.tier == "nexusmods"),
-        )
+        _validate_release_api_for_tier(self.tier, self.release_api_url)
+        _validate_page_url_for_tier(self.tier, self.page_url)
         return self
+
+
+_CatalogState = tuple[tuple[ModCatalogEntry, ...], Mapping[str, ModCatalogEntry]]
+
+
+def _build_state(entries: Iterable[ModCatalogEntry]) -> _CatalogState:
+    if isinstance(entries, (str, bytes, bytearray)):
+        raise ValueError("Catalog entries must be an iterable of ModCatalogEntry")
+    materialized = tuple(entries)
+    by_id: dict[str, ModCatalogEntry] = {}
+    for entry in materialized:
+        if not isinstance(entry, ModCatalogEntry):
+            raise ValueError(f"Expected ModCatalogEntry, got {type(entry).__name__}")
+        if entry.id in by_id:
+            raise ValueError(f"Duplicate mod_id in catalog: {entry.id!r}")
+        by_id[entry.id] = entry
+    return (materialized, MappingProxyType(by_id))
 
 
 class ModCatalog:
     """Repository of curated Tier 1 GitHub Releases, synced overlays, and user mod entries."""
 
-    def __init__(self, entries: tuple[ModCatalogEntry, ...] | None = None) -> None:
+    def __init__(self, entries: Iterable[ModCatalogEntry] | None = None) -> None:
+        self._lock = threading.RLock()
         if entries is None:
-            raw: list[dict[str, object]] = load_json_resource("mods_catalog.json")
-            entries = tuple(ModCatalogEntry.model_validate(item) for item in raw)
-        self._state: tuple[tuple[ModCatalogEntry, ...], dict[str, ModCatalogEntry]] = (
-            entries,
-            {entry.id: entry for entry in entries},
-        )
+            raw: object = load_json_resource("mods_catalog.json")
+            if not isinstance(raw, list):
+                raise ValueError("Bundled mods_catalog.json must be a JSON array")
+            parsed = tuple(ModCatalogEntry.model_validate(item) for item in raw)
+            self._state: _CatalogState = _build_state(parsed)
+        else:
+            self._state = _build_state(entries)
 
-    def update_entries(self, entries: tuple[ModCatalogEntry, ...]) -> None:
-        """Atomically swap active mod catalog entries and lookup table."""
-        self._state = (entries, {entry.id: entry for entry in entries})
+    def update_entries(self, entries: Iterable[ModCatalogEntry]) -> None:
+        """Atomically validate and swap active mod catalog entries and lookup table."""
+        new_state = _build_state(entries)
+        with self._lock:
+            self._state = new_state
+
+    def reload_from_raw(self, raw: object) -> bool:
+        """Validate a raw catalog payload and atomically swap, retaining previous state on error."""
+        try:
+            if not isinstance(raw, list):
+                raise ValueError("Raw mod catalog payload must be a list")
+            parsed = tuple(ModCatalogEntry.model_validate(item) for item in raw)
+            new_state = _build_state(parsed)
+        except (ValidationError, ValueError, TypeError) as exc:
+            _LOGGER.warning("Ignoring corrupt mod catalog reload payload: %s", type(exc).__name__)
+            return False
+        with self._lock:
+            self._state = new_state
+        return True
 
     def list_entries(
         self,
@@ -185,7 +378,9 @@ class ModCatalog:
         game_id: str | None = None,
         tier: ModTier | None = None,
     ) -> list[ModCatalogEntry]:
-        results = list(self._state[0])
+        with self._lock:
+            entries = self._state[0]
+        results = list(entries)
         if game_id:
             results = [e for e in results if game_id in e.games]
         if tier:
@@ -194,7 +389,8 @@ class ModCatalog:
 
     def get(self, mod_id: str) -> ModCatalogEntry:
         safe_id = sanitize_mod_id(mod_id)
-        by_id = self._state[1]
+        with self._lock:
+            by_id = self._state[1]
         if safe_id not in by_id:
             raise KeyError(f"Unknown mod_id: {safe_id}")
         return by_id[safe_id]
