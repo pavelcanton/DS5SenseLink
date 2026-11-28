@@ -58,8 +58,74 @@ _CSP_POLICY = (
     "form-action 'self'"
 )
 
+
+def _serialize_telemetry_frame(snap: dict[str, Any], dsx: DsxUdpServer | None) -> str:
+    """Serialize one telemetry broadcast frame once for fan-out across all WS clients."""
+    frame_data = dict(snap)
+    frame_data["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
+    return json.dumps({"type": "telemetry", "data": frame_data}, separators=(",", ":"))
+
+
+class _WsBroadcaster:
+    """Single-serialization fan-out broadcaster sharing one engine subscription across clients."""
+
+    def __init__(self, engine: DualSenseWorkbenchEngine, dsx: DsxUdpServer | None) -> None:
+        self._engine = engine
+        self._dsx = dsx
+        self._ready_clients: set[web.WebSocketResponse] = set()
+        self._queue: asyncio.Queue[dict[str, Any]] | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    def register(self, ws: web.WebSocketResponse) -> None:
+        self._ready_clients.add(ws)
+        if self._queue is None:
+            self._queue = self._engine.subscribe()
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._fanout_loop())
+
+    def unregister(self, ws: web.WebSocketResponse) -> None:
+        self._ready_clients.discard(ws)
+        if not self._ready_clients:
+            self._stop_background()
+
+    def _stop_background(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
+        if self._queue is not None:
+            self._engine.unsubscribe(self._queue)
+            self._queue = None
+
+    async def stop(self) -> None:
+        task = self._task
+        self._ready_clients.clear()
+        self._stop_background()
+        if task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _send_one(self, ws: web.WebSocketResponse, payload: str) -> None:
+        try:
+            await ws.send_str(payload)
+        except (ConnectionResetError, RuntimeError, OSError):
+            self._ready_clients.discard(ws)
+
+    async def _fanout_loop(self) -> None:
+        queue = self._queue
+        if queue is None:
+            return
+        while self._ready_clients and self._queue is queue:
+            snap = await queue.get()
+            targets = [ws for ws in list(self._ready_clients) if not ws.closed and ws.prepared]
+            if not targets:
+                continue
+            payload = _serialize_telemetry_frame(snap, self._dsx)
+            await asyncio.gather(*(self._send_one(ws, payload) for ws in targets))
+
+
 APP_DSX_KEY: web.AppKey[DsxUdpServer | None] = web.AppKey("dsx", DsxUdpServer | None)  # type: ignore[arg-type]
 APP_WS_CLIENTS_KEY: web.AppKey[set[web.WebSocketResponse]] = web.AppKey("ws_clients", set)
+APP_WS_BROADCASTER_KEY: web.AppKey[_WsBroadcaster] = web.AppKey("ws_broadcaster", _WsBroadcaster)
 
 
 class TriggerApplyRequest(BaseModel):
@@ -295,7 +361,7 @@ async def _handle_profile_select(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = ProfileSelectRequest.model_validate(await parse_json_object(request))
-        profile = engine.select_profile(req.profile_id)
+        profile = await asyncio.to_thread(engine.select_profile, req.profile_id)
     except (ValidationError, ValueError, KeyError, OSError) as exc:
         status = 404 if isinstance(exc, KeyError) else 503 if isinstance(exc, OSError) else 400
         return error_json(sanitize_error_message(exc), status=status)
@@ -306,7 +372,7 @@ async def _handle_profile_save(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         profile = ProfileConfigModel.model_validate(await parse_json_object(request))
-        saved = engine.save_custom_profile(profile)
+        saved = await asyncio.to_thread(engine.save_custom_profile, profile)
     except (ValidationError, UnsafeTriggerOpcodeError, ValueError, OSError) as exc:
         return error_json(sanitize_error_message(exc), status=400)
     return web.json_response({"ok": True, "data": saved.model_dump()})
@@ -317,7 +383,7 @@ async def _handle_trigger_apply(request: web.Request) -> web.Response:
     try:
         req = TriggerApplyRequest.model_validate(await parse_json_object(request))
         effect = req.trigger.to_effect()
-        wire = engine.apply_trigger(req.side, effect, source="MANUAL_LAB")
+        wire = await asyncio.to_thread(engine.apply_trigger, req.side, effect, source="MANUAL_LAB")
     except (ValidationError, UnsafeTriggerOpcodeError, ValueError, OSError) as exc:
         status = 503 if isinstance(exc, OSError) else 400
         return error_json(sanitize_error_message(exc), status=status)
@@ -331,7 +397,7 @@ async def _handle_output_apply(request: web.Request) -> web.Response:
     try:
         req = ManualOutputRequest.model_validate(await parse_json_object(request))
         if req.clear_override:
-            wire = engine.clear_manual_override()
+            wire = await asyncio.to_thread(engine.clear_manual_override)
             return web.json_response({"ok": True, "data": {"wire_hex": wire.hex()}})
         rumble_enabled = req.motor_left is not None or req.motor_right is not None
         cmd = OutputCommand(
@@ -343,10 +409,13 @@ async def _handle_output_apply(request: web.Request) -> web.Response:
             player_leds=req.player_leds,
             mute_led=MuteLedMode(req.mute_led) if req.mute_led is not None else None,
         )
-        wire = engine.apply_manual_command(cmd)
+        wire = await asyncio.to_thread(engine.apply_manual_command, cmd)
         if rumble_enabled:
-            engine.run_haptics_pipeline(
-                [], rumble_left=cmd.motor_left, rumble_right=cmd.motor_right
+            await asyncio.to_thread(
+                engine.run_haptics_pipeline,
+                [],
+                rumble_left=cmd.motor_left,
+                rumble_right=cmd.motor_right,
             )
     except (ValidationError, ValueError, OSError) as exc:
         status = 503 if isinstance(exc, OSError) else 400
@@ -375,7 +444,8 @@ async def _handle_haptics(request: web.Request) -> web.Response:
                 )
                 for i in range(512)
             ]
-            result["burst"] = engine.run_haptics_pipeline(
+            result["burst"] = await asyncio.to_thread(
+                engine.run_haptics_pipeline,
                 frames,
                 rumble_left=req.test_rumble_left,
                 rumble_right=req.test_rumble_right,
@@ -410,7 +480,7 @@ async def _handle_mic_dsp(request: web.Request) -> web.Response:
                 samples = [
                     0.002 * math.sin(2.0 * math.pi * 50.0 * i / 48_000.0) for i in range(2880)
                 ]
-            result["test"] = engine.run_mic_dsp_test(samples)
+            result["test"] = await asyncio.to_thread(engine.run_mic_dsp_test, samples)
     except (ValidationError, ValueError) as exc:
         return error_json(sanitize_error_message(exc), status=400)
     return web.json_response({"ok": True, "data": result})
@@ -476,7 +546,7 @@ async def _handle_dsx_test(request: web.Request) -> web.Response:
     try:
         payload_dict = await parse_json_object(request)
         raw = json.dumps(payload_dict).encode("utf-8")
-        reply = dsx.handle_datagram(raw, ("127.0.0.1", 0))
+        reply = await asyncio.to_thread(dsx.handle_datagram, raw, ("127.0.0.1", 0))
     except (ValueError, UnicodeDecodeError) as exc:
         return error_json(sanitize_error_message(exc), status=400)
     except OSError as exc:
@@ -504,21 +574,6 @@ async def _handle_mock_input(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "data": engine.get_snapshot()["input"]})
 
 
-async def _ws_sender_loop(
-    ws: web.WebSocketResponse,
-    queue: asyncio.Queue[dict[str, Any]],
-    dsx: DsxUdpServer | None,
-) -> None:
-    while not ws.closed:
-        snap = await queue.get()
-        snap_copy = dict(snap)
-        snap_copy["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
-        try:
-            await ws.send_json({"type": "telemetry", "data": snap_copy})
-        except (ConnectionResetError, RuntimeError):
-            break
-
-
 async def _handle_ws(request: web.Request) -> web.StreamResponse:
     ws_clients = request.app[APP_WS_CLIENTS_KEY]
     if len(ws_clients) >= MAX_WS_CLIENTS:
@@ -527,27 +582,18 @@ async def _handle_ws(request: web.Request) -> web.StreamResponse:
     ws_clients.add(ws)
     engine = request.app[APP_ENGINE_KEY]
     dsx = request.app[APP_DSX_KEY]
-    queue: asyncio.Queue[dict[str, Any]] | None = None
-    sender_task: asyncio.Task[None] | None = None
+    broadcaster = request.app[APP_WS_BROADCASTER_KEY]
     try:
         await ws.prepare(request)
-        queue = engine.subscribe()
-        initial = engine.get_snapshot()
-        initial["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
-        await ws.send_json({"type": "telemetry", "data": initial})
-        sender_task = asyncio.create_task(_ws_sender_loop(ws, queue, dsx))
+        await ws.send_str(_serialize_telemetry_frame(engine.get_snapshot(), dsx))
+        broadcaster.register(ws)
         async for msg in ws:
             if msg.type == WSMsgType.TEXT and msg.data == "ping":
                 await ws.send_str("pong")
             elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
                 break
     finally:
-        if sender_task is not None:
-            sender_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await sender_task
-        if queue is not None:
-            engine.unsubscribe(queue)
+        broadcaster.unregister(ws)
         ws_clients.discard(ws)
     return ws
 
@@ -563,6 +609,7 @@ async def _close_one_ws(ws: web.WebSocketResponse) -> None:
 
 
 async def _close_active_websockets(app: web.Application) -> None:
+    await app[APP_WS_BROADCASTER_KEY].stop()
     ws_clients = app[APP_WS_CLIENTS_KEY]
     clients = list(ws_clients)
     if clients:
@@ -583,6 +630,7 @@ def create_web_app(
     app[APP_DSX_KEY] = dsx_server
     app[APP_CSRF_TOKEN_KEY] = secrets.token_urlsafe(32)
     app[APP_WS_CLIENTS_KEY] = set()
+    app[APP_WS_BROADCASTER_KEY] = _WsBroadcaster(engine, dsx_server)
     app.on_shutdown.append(_close_active_websockets)
 
     app.router.add_get("/", _handle_index)

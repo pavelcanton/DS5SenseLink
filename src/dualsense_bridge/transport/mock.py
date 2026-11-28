@@ -15,7 +15,7 @@ from dualsense_bridge.protocol.constants import (
 from dualsense_bridge.protocol.reports import (
     InputState,
     OutputCommand,
-    build_bt_audio_sync,
+    build_bt_haptics_report,
     build_bt_output_report,
     build_usb_output_report,
 )
@@ -162,6 +162,10 @@ class MockDualSenseTransport:
             self._state = replace(self._state, seq=self._seq)
             return self._state
 
+    def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
+        del max_drain
+        return self.read_input(timeout_ms=timeout_ms)
+
     def send_output(self, command: OutputCommand) -> bytes:
         with self._lock:
             if not self._connected:
@@ -212,15 +216,7 @@ class MockDualSenseTransport:
         with self._lock:
             if not self._connected:
                 raise RuntimeError("Cannot send BT haptics while transport is closed")
-            sync = build_bt_audio_sync(self._bt_audio_pkt)
-            raw = build_bt_output_report(
-                OutputCommand(),
-                seq=self._bt_seq,
-                report_id=0x32,
-                audio_sync=sync,
-                haptics_tlv_64b=tlv_64b,
-                include_state=False,
-            )
+            raw = build_bt_haptics_report(self._bt_seq, self._bt_audio_pkt, tlv_64b)
             self._bt_seq = (self._bt_seq + 1) & 0x0F
             self._bt_audio_pkt = (self._bt_audio_pkt + 1) & 0xFF
             self._bt_haptics_count += 1

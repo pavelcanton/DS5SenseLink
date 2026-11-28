@@ -8,12 +8,14 @@ protocol with strict Pydantic schema validation, size limits, and Trigger Opcode
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import json
 import logging
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -290,6 +292,7 @@ def process_dsx_packet(
     engine: DualSenseWorkbenchEngine,
     *,
     ttl_seconds: float = 5.0,
+    on_base64_audio: Callable[[str], None] | None = None,
 ) -> DsxProcessResult:
     """Validate and dispatch a DSX Legacy UDP JSON packet into the workbench engine."""
     if len(raw_bytes) > MAX_UDP_PACKET_BYTES:
@@ -309,7 +312,9 @@ def process_dsx_packet(
 
     for instr in packet.instructions:
         try:
-            reply = _dispatch_instruction(instr, engine, ttl_seconds=ttl_seconds)
+            reply = _dispatch_instruction(
+                instr, engine, ttl_seconds=ttl_seconds, on_base64_audio=on_base64_audio
+            )
             if instr.type != DsxInstructionType.INVALID:
                 applied += 1
             if reply is not None:
@@ -347,7 +352,7 @@ def _build_status_reply(engine: DualSenseWorkbenchEngine) -> dict[str, Any]:
         "Devices": [
             {
                 "Index": 0,
-                "MacAddress": dev.get("serial", ""),
+                "MacAddress": dev.get("mac_address") or dev.get("serial", ""),
                 "DeviceType": "DUALSENSE_EDGE" if dev.get("pid") == 0x0DF2 else "DUALSENSE",
                 "ConnectionType": str(dev.get("connection_mode", "mock")).upper(),
                 "BatteryLevel": battery,
@@ -408,11 +413,34 @@ def _dispatch_led_and_trigger(
     engine.apply_mod_command(OutputCommand(player_leds=mask), ttl_seconds=ttl)
 
 
+def _dispatch_rumble_or_haptics(
+    itype: DsxInstructionType, p: list[Any], engine: DualSenseWorkbenchEngine, ttl_seconds: float
+) -> None:
+    if itype == DsxInstructionType.RUMBLE_UPDATE:
+        left = _clamp(_as_int(p, 1, 0), 0, 255)
+        right = _clamp(_as_int(p, 2, 0), 0, 255)
+        engine.apply_mod_command(
+            OutputCommand(
+                motor_left=left,
+                motor_right=right,
+                enable_rumble=True,  # Always explicit so (0, 0) stops spinning motors!
+                preserve_audio_haptics=True,
+            ),
+            ttl_seconds=ttl_seconds,
+        )
+        engine.run_haptics_pipeline([], rumble_left=left, rumble_right=right)
+        return
+    left = _clamp(_as_int(p, 1, 128), 0, 255)
+    right = _clamp(_as_int(p, 2, 128), 0, 255)
+    engine.run_haptics_pipeline([], rumble_left=left, rumble_right=right)
+
+
 def _dispatch_instruction(
     instr: DsxInstructionModel,
     engine: DualSenseWorkbenchEngine,
     *,
     ttl_seconds: float,
+    on_base64_audio: Callable[[str], None] | None = None,
 ) -> dict[str, Any] | None:
     itype = DsxInstructionType(instr.type)
     p = instr.parameters
@@ -431,27 +459,15 @@ def _dispatch_instruction(
     if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
         engine.reset_mod_override()
         return None
-    if itype == DsxInstructionType.RUMBLE_UPDATE:
-        left = _clamp(_as_int(p, 1, 0), 0, 255)
-        right = _clamp(_as_int(p, 2, 0), 0, 255)
-        engine.apply_mod_command(
-            OutputCommand(
-                motor_left=left,
-                motor_right=right,
-                enable_rumble=True,  # Always explicit so (0, 0) stops spinning motors!
-                preserve_audio_haptics=True,
-            ),
-            ttl_seconds=ttl_seconds,
-        )
-        engine.run_haptics_pipeline([], rumble_left=left, rumble_right=right)
-        return None
-    if itype == DsxInstructionType.HAPTIC_FEEDBACK:
-        left = _clamp(_as_int(p, 1, 128), 0, 255)
-        right = _clamp(_as_int(p, 2, 128), 0, 255)
-        engine.run_haptics_pipeline([], rumble_left=left, rumble_right=right)
+    if itype in (DsxInstructionType.RUMBLE_UPDATE, DsxInstructionType.HAPTIC_FEEDBACK):
+        _dispatch_rumble_or_haptics(itype, p, engine, ttl_seconds)
         return None
     if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
-        engine.process_base64_haptic_audio(str(p[1]) if len(p) > 1 else "")
+        b64_payload = str(p[1]) if len(p) > 1 else ""
+        if on_base64_audio is not None:
+            on_base64_audio(b64_payload)
+        else:
+            engine.process_base64_haptic_audio(b64_payload)
         return None
     return _build_status_reply(engine)
 
@@ -500,6 +516,8 @@ class DsxUdpServer:
         self._blocked_opcodes = 0
         self._last_packet_ts: float | None = None
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=25)
+        self._pending_audio_b64: str | None = None
+        self._audio_worker_task: asyncio.Task[None] | None = None
 
     @property
     def bound_port(self) -> int | None:
@@ -521,15 +539,51 @@ class DsxUdpServer:
         return self._bound_port
 
     async def stop(self) -> None:
+        self._pending_audio_b64 = None
+        if self._audio_worker_task is not None and not self._audio_worker_task.done():
+            self._audio_worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._audio_worker_task
+        self._audio_worker_task = None
         if self._transport is not None:
             self._transport.close()
             self._transport = None
             self._bound_port = None
 
+    def _enqueue_base64_audio(self, payload: str) -> None:
+        if not payload or not payload.strip():
+            raise ValueError("Empty base64 audio payload")
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._engine.process_base64_haptic_audio(payload)
+            return
+        # Single-slot overwrite coalesces bursts and prevents thread-pool saturation
+        self._pending_audio_b64 = payload
+        if self._audio_worker_task is None or self._audio_worker_task.done():
+            self._audio_worker_task = loop.create_task(self._drain_base64_audio_worker())
+
+    async def _drain_base64_audio_worker(self) -> None:
+        while self._pending_audio_b64 is not None:
+            payload = self._pending_audio_b64
+            self._pending_audio_b64 = None
+            try:
+                await asyncio.to_thread(self._engine.process_base64_haptic_audio, payload)
+            except (ValueError, TypeError, OSError) as exc:
+                _LOGGER.debug(
+                    "DSX async Type 10 audio processing failed: %s",
+                    scrub_windows_paths(str(exc)),
+                )
+
     def handle_datagram(self, data: bytes, addr: tuple[str, int]) -> bytes | None:
         self._packets_received += 1
         self._last_packet_ts = round(time.time(), 3)
-        result = process_dsx_packet(data, self._engine, ttl_seconds=self._ttl_seconds)
+        result = process_dsx_packet(
+            data,
+            self._engine,
+            ttl_seconds=self._ttl_seconds,
+            on_base64_audio=self._enqueue_base64_audio,
+        )
         self._blocked_opcodes += result.blocked_opcodes
         if result.errors and result.applied_count == 0:
             self._packets_rejected += 1

@@ -55,22 +55,28 @@
             <h2>Интерактивный DualSense</h2>
             <span id="device-mode-badge" class="badge">USB / Mock</span>
           </div>
+          <div id="hw-disconnect-banner" class="alert alert-warn hidden" role="status" aria-live="polite">
+            Контроллер DualSense не подключён — ожидание USB-C / DS5Dongle / Bluetooth…
+          </div>
           <div class="svg-wrap">
             <svg id="ds-svg" viewBox="0 0 440 260" role="img" aria-label="Схема контроллера DualSense">
               <rect x="38" y="11" width="26" height="16" rx="4" fill="#0b1220" stroke="#334155"/>
               <text x="51" y="22.5" text-anchor="middle" fill="#f1f5f9" font-size="10" font-weight="600">L2</text>
               <rect x="70" y="12" width="76" height="14" rx="4" fill="#1e293b" stroke="#334155"/>
               <rect id="svg-l2-fill" x="70" y="12" width="0" height="14" rx="4" fill="#38bdf8"/>
+              <rect id="svg-btn-l1" x="80" y="32" width="54" height="9" rx="4" fill="#1e293b" stroke="#475569"/>
 
               <rect x="294" y="12" width="76" height="14" rx="4" fill="#1e293b" stroke="#334155"/>
               <rect id="svg-r2-fill" x="294" y="12" width="0" height="14" rx="4" fill="#f43f5e"/>
               <rect x="376" y="11" width="26" height="16" rx="4" fill="#0b1220" stroke="#334155"/>
               <text x="389" y="22.5" text-anchor="middle" fill="#f1f5f9" font-size="10" font-weight="600">R2</text>
+              <rect id="svg-btn-r1" x="306" y="32" width="54" height="9" rx="4" fill="#1e293b" stroke="#475569"/>
 
               <path d="M90,46 C64,46 42,74 36,120 L26,204 C22,232 46,246 68,236 L112,188 L328,188 L372,236 C394,246 418,232 414,204 L404,120 C398,74 376,46 350,46 Z"
                     fill="#111827" stroke="#475569" stroke-width="2.5"/>
 
               <rect x="150" y="54" width="140" height="72" rx="10" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+              <circle id="svg-touch-0" cx="220" cy="86" r="5" fill="#38bdf8" opacity="0"/>
               <path id="svg-lightbar-l" d="M148,58 L148,122" stroke="#0070f3" stroke-width="4" stroke-linecap="round"/>
               <path id="svg-lightbar-r" d="M292,58 L292,122" stroke="#0070f3" stroke-width="4" stroke-linecap="round"/>
 
@@ -84,6 +90,10 @@
 
               <rect x="92" y="84" width="16" height="44" rx="3" fill="#334155"/>
               <rect x="78" y="98" width="44" height="16" rx="3" fill="#334155"/>
+              <rect id="svg-dpad-up" x="94" y="85" width="12" height="13" rx="2" fill="#334155"/>
+              <rect id="svg-dpad-down" x="94" y="114" width="12" height="13" rx="2" fill="#334155"/>
+              <rect id="svg-dpad-left" x="79" y="100" width="13" height="12" rx="2" fill="#334155"/>
+              <rect id="svg-dpad-right" x="108" y="100" width="13" height="12" rx="2" fill="#334155"/>
 
               <circle id="svg-btn-tri" cx="340" cy="84" r="9" fill="#1e293b" stroke="#10b981" stroke-width="2"/>
               <circle id="svg-btn-cir" cx="360" cy="104" r="9" fill="#1e293b" stroke="#f43f5e" stroke-width="2"/>
@@ -102,6 +112,10 @@
             <div class="metric"><span class="metric-label">L2 / R2</span><strong id="m-triggers">0 / 0</strong></div>
             <div class="metric"><span class="metric-label">Гироскоп</span><strong id="m-gyro">0, 0, 0</strong></div>
             <div class="metric"><span class="metric-label">Активная игра</span><strong id="m-game">—</strong></div>
+          </div>
+          <div id="device-hw-meta" class="device-meta hidden">
+            <span class="metric-label">Оборудование / Прошивка / MAC:</span>
+            <code id="m-hw-meta">—</code>
           </div>
           <div class="hex-box">
             <span class="metric-label">Последний HID-пакет (HEX):</span>
@@ -308,6 +322,7 @@
             <h2>Живой поток Audio-to-Haptics (USB 4-ch WASAPI &amp; BT 0x32)</h2>
             <span id="live-hap-badge" class="badge badge-info">Остановлен</span>
           </div>
+          <div id="live-hap-error" class="alert alert-error hidden" role="alert"></div>
           <p class="hint">Чистый ctypes WASAPI loopback (0x88060000, защита тишины 10 мс, MMCSS «Pro Audio») → USB 4-кан. (без AUTOCONVERTPCM, строгий фильтр VID_054C) или BT 0x32 TLV (10.67 мс). Автопауза при Native USB Yield!</p>
           <div class="form-grid">
             <label class="field-wide">Режим вывода (Sink)

@@ -24,7 +24,9 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
+from dualsense_bridge import __version__
 from dualsense_bridge.audio.playback import AudioEndpointInfo
+from dualsense_bridge.audio.wasapi_com import WasapiEndpointDescriptor
 from dualsense_bridge.cli import _run_serve
 from dualsense_bridge.cli import main as cli_main
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -54,12 +56,13 @@ from dualsense_bridge.web.routes_mods import (
     _read_multipart_zip,
 )
 from dualsense_bridge.web.server import (
+    APP_WS_BROADCASTER_KEY,
     APP_WS_CLIENTS_KEY,
     MAX_WS_CLIENTS,
     _expected_server_port,
     _is_local_host,
     _is_local_origin,
-    _ws_sender_loop,
+    _WsBroadcaster,
     create_web_app,
 )
 
@@ -536,8 +539,20 @@ class TestCliCommands:
 
         assert cli_main(["trigger-test", "--preset", "nonexistent", "--mock"]) == 2
 
+        assert cli_main(["serve", "--host", "0.0.0.0", "--no-browser", "--mock"]) == 2
+        assert "loopback" in capsys.readouterr().err.lower()
+
         with pytest.raises(ValueError, match="loopback"):
-            cli_main(["serve", "--host", "0.0.0.0", "--no-browser", "--mock"])
+            asyncio.run(
+                _run_serve(
+                    host="0.0.0.0",
+                    port=8765,
+                    udp_port=0,
+                    prefer_mock=True,
+                    wire_mode="usb",
+                    open_browser=False,
+                )
+            )
 
     def test_cli_run_serve_lifecycle_and_udp_bind_warning(
         self, capsys: pytest.CaptureFixture[str]
@@ -765,7 +780,7 @@ def test_origin_and_ws_sender_loop_edge_cases() -> None:
     req_null_transport = make_mocked_request(
         "POST", "/api/output", headers={"Host": "127.0.0.1:8765"}
     )
-    req_null_transport._protocol.transport = None  # noqa: SLF001
+    req_null_transport._protocol.transport = None
     assert _expected_server_port(req_null_transport) == 8765
     assert _is_local_origin(None, req_no_transport) is True
     assert _is_local_origin("http://127.0.0.1:8765", req_no_transport) is True
@@ -784,18 +799,42 @@ def test_origin_and_ws_sender_loop_edge_cases() -> None:
     assert _is_local_origin("http://localhost", req_http80) is True
     assert _is_local_origin("https://localhost", req_http80) is False
 
-    async def _run_ws_loop_cases() -> None:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        closed_ws = MagicMock(closed=True)
-        await _ws_sender_loop(closed_ws, q, None)
+    async def _run_ws_broadcaster_cases() -> None:
+        mock_tx = MockDualSenseTransport(wire_mode="usb")
+        mock_tx.open()
+        eng = DualSenseWorkbenchEngine(mock_tx, os_build=19045)
+        broadcaster = _WsBroadcaster(eng, None)
+        # Empty loop returns immediately if queue was not set
+        await broadcaster._fanout_loop()
 
-        broken_ws = MagicMock(closed=False)
-        broken_ws.send_json = AsyncMock(side_effect=ConnectionResetError("gone"))
-        await q.put({"device": {}})
-        await _ws_sender_loop(broken_ws, q, None)
-        broken_ws.send_json.assert_awaited_once()
+        closed_ws = MagicMock(closed=True, prepared=True)
+        broken_ws = MagicMock(closed=False, prepared=True)
+        broken_ws.send_str = AsyncMock(side_effect=ConnectionResetError("gone"))
+        ok_ws = MagicMock(closed=False, prepared=True)
+        ok_ws.send_str = AsyncMock()
 
-    asyncio.run(_run_ws_loop_cases())
+        broadcaster.register(closed_ws)
+        broadcaster.register(broken_ws)
+        broadcaster.register(ok_ws)
+        assert len(eng._subscribers) == 1
+
+        eng.tick(poll_game=False, read_transport=False)
+        await asyncio.sleep(0.02)
+        broken_ws.send_str.assert_awaited_once()
+        ok_ws.send_str.assert_awaited_once()
+        assert broken_ws not in broadcaster._ready_clients
+
+        # Tick with only closed client skips serialization cleanly
+        broadcaster.unregister(ok_ws)
+        eng.tick(poll_game=False, read_transport=False)
+        await asyncio.sleep(0.02)
+
+        broadcaster.unregister(closed_ws)
+        assert len(eng._subscribers) == 0
+        await broadcaster.stop()
+        await eng.stop()
+
+    asyncio.run(_run_ws_broadcaster_cases())
 
 
 @pytest.mark.unit
@@ -1564,3 +1603,225 @@ def test_app_on_shutdown_closes_open_websockets_promptly(tmp_path: pathlib.Path)
             await engine.stop()
 
     asyncio.run(_run())
+
+
+@pytest.mark.integration
+def test_cli_zero_install_version_port_busy_and_probe_wasapi(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. --version / -V exits 0 and prints package version
+    for flag in ("--version", "-V"):
+        with pytest.raises(SystemExit) as exc_ver:
+            cli_main([flag])
+        assert exc_ver.value.code == 0
+        assert f"dualsense-bridge {__version__}" in capsys.readouterr().out
+
+    # 2. Port-busy OSError in serve prints concise --port hint and exits 1
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    busy_port = int(blocker.getsockname()[1])
+    try:
+        rc = cli_main(
+            [
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(busy_port),
+                "--udp-port",
+                "0",
+                "--mock",
+                "--no-browser",
+            ]
+        )
+        assert rc == 1
+        err_out = capsys.readouterr().err
+        assert f"--port {busy_port + 1}" in err_out
+    finally:
+        blocker.close()
+
+    # 3. Missing dependency hints for trigger-test and serve
+    with patch(
+        "dualsense_bridge.cli._build_engine",
+        side_effect=ModuleNotFoundError("pydantic", name="pydantic"),
+    ):
+        assert cli_main(["trigger-test", "--preset", "heavy_rifle", "--mock"]) == 1
+        assert "py -m pip install -e ." in capsys.readouterr().err
+    with patch(
+        "dualsense_bridge.cli._run_serve",
+        side_effect=ModuleNotFoundError("aiohttp", name="aiohttp"),
+    ):
+        assert cli_main(["serve", "--mock", "--no-browser"]) == 1
+        assert "py -m pip install -e ." in capsys.readouterr().err
+
+    # 4. probe-hid displays VID/PID-verified WASAPI render endpoints + optional firmware/MAC extras
+    class _RichDevice:
+        path = r"\\?\hid#vid_054c"
+        vid = 0x054C
+        pid = 0x0CE6
+        product_name = "DualSense Wireless Controller"
+        connection_mode = "usb"
+        serial = "G600TEST"
+        mac_address = "AA:BB:CC:DD:EE:FF"
+        firmware_version = "0x00010203"
+        update_version = "0x0520"
+        hardware_info = "0x00000400"
+        build_date = "Jan 01 2025"
+
+    fake_wasapi = [
+        WasapiEndpointDescriptor(
+            endpoint_id="{ep1}",
+            friendly_name="Динамики (Wireless Controller)",
+            instance_id=r"USB\VID_054C&PID_0CE6&MI_00\1234",
+            is_dualsense=True,
+        ),
+        WasapiEndpointDescriptor(
+            endpoint_id="{ep2}",
+            friendly_name="Realtek Speakers",
+            instance_id=r"HDAUDIO\FUNC_01",
+            is_dualsense=False,
+        ),
+    ]
+    with (
+        patch("dualsense_bridge.cli.enumerate_dualsense_hid_devices", return_value=[_RichDevice()]),
+        patch("dualsense_bridge.cli.enumerate_wasapi_render_endpoints", return_value=fake_wasapi),
+        patch("dualsense_bridge.cli.enumerate_winmm_audio_devices", return_value=[]),
+    ):
+        assert cli_main(["probe-hid"]) == 0
+    out_rich = capsys.readouterr().out
+    assert "MAC=AA:BB:CC:DD:EE:FF" in out_rich
+    assert "FW=0x00010203" in out_rich
+    assert "VID/PID verified): 1 (total render: 2)" in out_rich
+    assert "VID_054C&PID_0CE6" in out_rich
+
+    # 5. probe-hid falls back cleanly when WASAPI COM enumeration raises OSError
+    with (
+        patch("dualsense_bridge.cli.enumerate_dualsense_hid_devices", return_value=[]),
+        patch(
+            "dualsense_bridge.cli.enumerate_wasapi_render_endpoints",
+            side_effect=OSError("no COM"),
+        ),
+        patch("dualsense_bridge.cli.enumerate_winmm_audio_devices", return_value=[]),
+    ):
+        assert cli_main(["probe-hid"]) == 0
+    captured = capsys.readouterr()
+    assert "falling back to winmm" in captured.err
+    assert "DualSense Audio endpoints found: 0" in captured.out
+
+    # 6. True zero-install subprocess test blocking aiohttp & pydantic via sys.meta_path
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    script = (
+        "import sys\n"
+        "class _Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        root = name.split('.')[0]\n"
+        "        if root in ('aiohttp', 'pydantic'):\n"
+        "            raise ModuleNotFoundError(f'Blocked {name}', name=root)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Block())\n"
+        "sys.path.insert(0, 'src')\n"
+        "from dualsense_bridge.cli import main\n"
+        "assert main(['doctor', '--json']) in (0, 1)\n"
+        "assert main(['probe-hid']) == 0\n"
+        "assert main(['serve', '--mock', '--no-browser']) == 1\n"
+        "assert main(['trigger-test', '--mock']) == 1\n"
+    )
+    res = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert res.returncode == 0, (
+        f"zero-install check failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}"
+    )
+    assert "py -m pip install -e ." in res.stderr
+
+
+@pytest.mark.e2e
+def test_ws_shared_single_serialization_and_routes_live_503_on_oserror(
+    tmp_path: pathlib.Path,
+) -> None:
+    async def _run() -> None:
+        async with _open_test_server(tmp_path) as (client, app, _dsx):
+            engine = app[APP_ENGINE_KEY]
+            broadcaster = app[APP_WS_BROADCASTER_KEY]
+            auth = {CSRF_TOKEN_HEADER: await _fetch_csrf_token(client)}
+
+            # 1. Shared single-serialization WS fan-out across 3 clients
+            async with (
+                client.ws_connect("/ws") as ws1,
+                client.ws_connect("/ws") as ws2,
+                client.ws_connect("/ws") as ws3,
+            ):
+                for ws in (ws1, ws2, ws3):
+                    assert (await ws.receive_json(timeout=2.0))["type"] == "telemetry"
+                assert len(engine._subscribers) == 1
+
+                orig_dumps = json.dumps
+                dumps_calls = 0
+
+                def _counting_dumps(*args: Any, **kwargs: Any) -> str:
+                    nonlocal dumps_calls
+                    dumps_calls += 1
+                    return orig_dumps(*args, **kwargs)
+
+                with patch("dualsense_bridge.web.server.json.dumps", side_effect=_counting_dumps):
+                    engine.tick(poll_game=False, read_transport=False)
+                    frames = await asyncio.gather(
+                        ws1.receive_json(timeout=2.0),
+                        ws2.receive_json(timeout=2.0),
+                        ws3.receive_json(timeout=2.0),
+                    )
+                assert dumps_calls == 1, (
+                    f"expected 1 json.dumps across 3 clients, got {dumps_calls}"
+                )
+                assert all(f["type"] == "telemetry" for f in frames)
+                assert frames[0] == frames[1] == frames[2]
+
+            await asyncio.sleep(0.02)
+            assert len(engine._subscribers) == 0
+            assert broadcaster._queue is None
+
+            # 2. routes_live HTTP 503 on OSError (sanitized, no host paths leaked)
+            with patch.object(
+                engine, "set_auto_profile_enabled", side_effect=OSError(r"C:\hid\disconnected")
+            ):
+                r_pol_auto = await client.post(
+                    "/api/connection/policy",
+                    json={"auto_profile_enabled": False},
+                    headers=auth,
+                )
+                assert r_pol_auto.status == 503 and "hid" not in (await r_pol_auto.text())
+
+            with patch.object(
+                engine, "set_connection_policy", side_effect=OSError(r"C:\hid\busy")
+            ):
+                r_pol = await client.post(
+                    "/api/connection/policy",
+                    json={"force_override_native": True},
+                    headers=auth,
+                )
+                assert r_pol.status == 503 and "busy" not in (await r_pol.text())
+
+            with patch.object(
+                engine, "start_live_haptics", side_effect=OSError(r"C:\wasapi\invalid")
+            ):
+                r_live = await client.post(
+                    "/api/audio/live/start", json={"sink_mode": "usb_4ch"}, headers=auth
+                )
+                assert r_live.status == 503 and "wasapi" not in (await r_live.text())
+
+            with patch.object(
+                engine, "simulate_telemetry", side_effect=OSError(r"C:\hid\write_err")
+            ):
+                r_tel = await client.post(
+                    "/api/telemetry/simulate", json={"source": "forza"}, headers=auth
+                )
+                assert r_tel.status == 503 and "write_err" not in (await r_tel.text())
+
+    asyncio.run(_run())
+

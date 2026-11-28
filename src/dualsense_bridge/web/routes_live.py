@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any
+
 from aiohttp import web
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -57,22 +60,46 @@ class ConnectionPolicyRequest(BaseModel):
     toggle_direct_hid_enabled: bool | None = None
 
 
+def _apply_connection_policy(
+    engine: DualSenseWorkbenchEngine, req: ConnectionPolicyRequest
+) -> dict[str, Any]:
+    if req.auto_profile_enabled is not None:
+        engine.set_auto_profile_enabled(req.auto_profile_enabled)
+    arb = engine.set_connection_policy(
+        force_override_native=req.force_override_native,
+        simulated_connection_mode=req.simulated_connection_mode,
+        direct_hid_yield_games=req.direct_hid_yield_games,
+    )
+    if req.toggle_direct_hid_game is not None and req.toggle_direct_hid_enabled is not None:
+        toggled = engine.toggle_direct_hid_yield_game(
+            req.toggle_direct_hid_game, req.toggle_direct_hid_enabled
+        )
+        arb = (
+            toggled["arbitration"]
+            if isinstance(toggled.get("arbitration"), dict)
+            else toggled
+        )
+    return arb
+
+
 async def _handle_live_start(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = LiveHapticsStartRequest.model_validate(
             await parse_json_object(request, allow_empty=True)
         )
-        status = engine.start_live_haptics(sink_mode=req.sink_mode)
+        status = await asyncio.to_thread(engine.start_live_haptics, sink_mode=req.sink_mode)
     except (ValidationError, ValueError, OSError, RuntimeError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        http_status = 503 if isinstance(exc, OSError) else 400
+        return error_json(sanitize_error_message(exc), status=http_status)
     return web.json_response({"ok": True, "data": status.to_dict()})
 
 
 async def _handle_live_stop(request: web.Request) -> web.Response:
     require_json_content_type(request)
     engine = request.app[APP_ENGINE_KEY]
-    return web.json_response({"ok": True, "data": engine.stop_live_haptics().to_dict()})
+    status = await asyncio.to_thread(engine.stop_live_haptics)
+    return web.json_response({"ok": True, "data": status.to_dict()})
 
 
 async def _handle_live_status(request: web.Request) -> web.Response:
@@ -103,9 +130,10 @@ async def _handle_telemetry_simulate(request: web.Request) -> web.Response:
         req = TelemetrySimulateRequest.model_validate(
             await parse_json_object(request, allow_empty=True)
         )
-        data = engine.simulate_telemetry(**req.model_dump())
-    except (ValidationError, ValueError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        data = await asyncio.to_thread(engine.simulate_telemetry, **req.model_dump())
+    except (ValidationError, ValueError, OSError) as exc:
+        http_status = 503 if isinstance(exc, OSError) else 400
+        return error_json(sanitize_error_message(exc), status=http_status)
     return web.json_response({"ok": True, "data": data})
 
 
@@ -115,24 +143,10 @@ async def _handle_connection_policy(request: web.Request) -> web.Response:
         req = ConnectionPolicyRequest.model_validate(
             await parse_json_object(request, allow_empty=True)
         )
-        if req.auto_profile_enabled is not None:
-            engine.set_auto_profile_enabled(req.auto_profile_enabled)
-        arb = engine.set_connection_policy(
-            force_override_native=req.force_override_native,
-            simulated_connection_mode=req.simulated_connection_mode,
-            direct_hid_yield_games=req.direct_hid_yield_games,
-        )
-        if req.toggle_direct_hid_game is not None and req.toggle_direct_hid_enabled is not None:
-            toggled = engine.toggle_direct_hid_yield_game(
-                req.toggle_direct_hid_game, req.toggle_direct_hid_enabled
-            )
-            arb = (
-                toggled["arbitration"]
-                if isinstance(toggled.get("arbitration"), dict)
-                else toggled
-            )
+        arb = await asyncio.to_thread(_apply_connection_policy, engine, req)
     except (ValidationError, ValueError, OSError) as exc:
-        return error_json(sanitize_error_message(exc), status=400)
+        http_status = 503 if isinstance(exc, OSError) else 400
+        return error_json(sanitize_error_message(exc), status=http_status)
     return web.json_response({"ok": True, "data": arb})
 
 

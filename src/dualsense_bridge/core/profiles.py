@@ -31,8 +31,8 @@ _PRIORITY_ORDER: tuple[PrioritySource, ...] = (
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 _WIN_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
-    | {f"COM{i}" for i in range(0, 10)}
-    | {f"LPT{i}" for i in range(0, 10)}
+    | {f"COM{i}" for i in range(10)}
+    | {f"LPT{i}" for i in range(10)}
 )
 
 logger = logging.getLogger(__name__)

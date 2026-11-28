@@ -357,7 +357,11 @@ class TestWin32HidTransportOverlapped:
         assert tx.feature_report_length == 64
         # Must use overlapped DeviceIoControl(IOCTL_HID_GET_FEATURE) with >=64B, NEVER sync HidD!
         assert hid.sync_get_feature_calls == 0
-        assert k32.feature_ioctls == [(_IOCTL_HID_GET_FEATURE, 0x05, 64, True)]
+        assert k32.feature_ioctls == [
+            (_IOCTL_HID_GET_FEATURE, 0x05, 64, True),
+            (_IOCTL_HID_GET_FEATURE, 0x09, 64, True),
+            (_IOCTL_HID_GET_FEATURE, 0x20, 64, True),
+        ]
 
         # Init sent one-shot LIGHT_OUT reset padded to 547B
         assert len(k32.written_buffers) == 1
@@ -1385,3 +1389,190 @@ class TestTransportTortureSuite:
         assert orig_write_evt in k32_hung.closed_handles
         assert orig_handle not in k32_hung.closed_handles
         assert orig_read_evt not in k32_hung.closed_handles
+
+    def test_fail_closed_caps_usb_sort_bt_infer_disconnect_codes_and_open_fallback(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # 1. Tightened infer_connection_mode: random 'bth' stays 'usb', >=78B -> 'bluetooth'
+        assert infer_connection_mode(r"\\?\hid#vid_054c&pid_0ce6#7&12bth34") == "usb"
+        assert infer_connection_mode(r"\\?\hid#vid_054c&pid_0ce6#7&123", input_report_len=78) == (
+            "bluetooth"
+        )
+        assert infer_connection_mode(r"\\?\hid#bth_dev_054c") == "bluetooth"
+
+        # 2. Fail-closed HidP_GetCaps + USB-before-BT sorting even when SetupAPI yields BT first
+        p_fail_prep = r"\\?\hid#vid_054c&pid_0ce6#fail_prep"
+        p_fail_caps = r"\\?\hid#vid_054c&pid_0ce6#fail_caps"
+        p_bt = r"\\?\hid#bthenum_vid_054c&pid_0ce6#aaa"
+        p_usb = r"\\?\hid#vid_054c&pid_0ce6#zzz"
+        meta: dict[str, dict[str, Any]] = {
+            p_fail_prep: {"preparsed_ok": False},
+            p_fail_caps: {"caps_ok": False},
+            p_bt: {"in_len": 78, "product": "DualSense BT"},
+            p_usb: {"in_len": 64, "product": "DualSense USB"},
+        }
+        hid = _EnumFakeHid(meta)
+        k32 = _EnumFakeKernel32(hid)
+        assert _query_hid_device_info(p_fail_prep, hid, k32) is None  # type: ignore[arg-type]
+        assert _query_hid_device_info(p_fail_caps, hid, k32) is None  # type: ignore[arg-type]
+
+        setupapi = _FakeSetupApi([p_fail_prep, p_fail_caps, p_bt, p_usb])
+        libs = _Win32HidLibs(
+            setupapi=setupapi, hid=hid, kernel32=k32, get_last_error=lambda: k32.last_error
+        )
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs
+        )
+        found = enumerate_dualsense_hid_devices()
+        assert [d.path for d in found] == [p_usb, p_bt]
+        assert [d.connection_mode for d in found] == ["usb", "bluetooth"]
+
+        # 3. Disconnect errors 55 (DEV_NOT_EXIST) and 433 (NO_SUCH_DEVICE) auto-close transport
+        for err_code in (55, 433):
+            libs_d, _, k32_d = _make_libs(in_len=64, out_len=48)
+            tx_d = Win32HidTransport(found[0], libs=libs_d)
+            tx_d.open()
+            k32_d.read_queue.append((b"", err_code))
+            assert tx_d.read_input(timeout_ms=2) is None
+            assert tx_d.is_connected is False
+
+        # 4. open_transport tries all candidates catching OSError (Steam/HidHide hint), then mock
+        dev1 = DeviceInfo(r"\\?\hid#busy_dev", SONY_VID, DUALSENSE_PID, "DS5 Busy", "usb")
+        dev2 = DeviceInfo(r"\\?\hid#good_dev", SONY_VID, DUALSENSE_PID, "DS5 Good", "usb")
+        libs_ok, _, k32_ok = _make_libs(in_len=64, out_len=48)
+        orig_create = k32_ok.CreateFileW
+
+        def _fail_busy(path: str, *args: Any) -> int:
+            if path == dev1.path:
+                k32_ok.last_error = 5
+                return int(_INVALID_HANDLE_VALUE or -1)
+            return orig_create(path, *args)
+
+        monkeypatch.setattr(k32_ok, "CreateFileW", _fail_busy)
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.enumerate_dualsense_hid_devices", lambda: [dev1, dev2]
+        )
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.win32_hid._load_win32_hid_libs", lambda: libs_ok
+        )
+        with caplog.at_level("WARNING"):
+            tx = open_transport(prefer_mock=False)
+        try:
+            assert isinstance(tx, Win32HidTransport) and tx.device_info.path == dev2.path
+            assert "Steam Input" in caplog.text and "HidHide" in caplog.text
+        finally:
+            tx.close()
+
+        monkeypatch.setattr(
+            "dualsense_bridge.transport.enumerate_dualsense_hid_devices", lambda: [dev1]
+        )
+        tx_fb = open_transport(prefer_mock=False)
+        assert isinstance(tx_fb, MockDualSenseTransport)
+        tx_fb.close()
+
+    def test_num_input_buffers_read_latest_input_and_feature_0x09_0x20_metadata(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import struct
+
+        from dualsense_bridge.protocol.constants import BT_CRC_SEED_FEATURE_GET
+
+        # 1. HidD_SetNumInputBuffers(2) + read_latest_input drains FIFO & skips BT mic packets
+        libs_b, hid_b, k32_b = _make_libs(in_len=78, out_len=547, feature_len=64)
+        buf_calls: list[int] = []
+
+        def _set_bufs(_h: int, n: int) -> bool:
+            buf_calls.append(int(n))
+            return True
+
+        hid_b.HidD_SetNumInputBuffers = _set_bufs  # type: ignore[attr-defined]
+
+        # Build valid CRC-signed BT Feature 0x09 (20B) & 0x20 (64B) responses
+        f09 = bytearray(16)
+        f09[0] = 0x09
+        f09[1:7] = bytes([0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45])
+        f09_signed = append_bt_crc32(f09, seed=BT_CRC_SEED_FEATURE_GET)
+
+        f20 = bytearray(60)
+        f20[0] = 0x20
+        f20[1:12] = b"Mar 01 2026"
+        struct.pack_into("<HHII", f20, 20, 3, 1, 0x00000604, 0x00010203)
+        struct.pack_into("<H", f20, 44, 0x0520)
+        f20_signed = append_bt_crc32(f20, seed=BT_CRC_SEED_FEATURE_GET)
+
+        orig_ioctl = k32_b.DeviceIoControl
+
+        def _meta_ioctl(
+            handle: int,
+            code: int,
+            in_b: Any,
+            in_s: int,
+            out_b: Any,
+            out_s: int,
+            ret_p: Any,
+            ol: Any,
+        ) -> bool:
+            ok = orig_ioctl(handle, code, in_b, in_s, out_b, out_s, ret_p, ol)
+            if ok:
+                rid = ctypes.string_at(ctypes.addressof(out_b._obj), 1)[0]
+                if rid == 0x09:
+                    ctypes.memmove(ctypes.addressof(out_b._obj), f09_signed, len(f09_signed))
+                    ctypes.cast(ret_p, ctypes.POINTER(wintypes.DWORD)).contents.value = len(
+                        f09_signed
+                    )
+                elif rid == 0x20:
+                    ctypes.memmove(ctypes.addressof(out_b._obj), f20_signed, len(f20_signed))
+                    ctypes.cast(ret_p, ctypes.POINTER(wintypes.DWORD)).contents.value = len(
+                        f20_signed
+                    )
+            return ok
+
+        monkeypatch.setattr(k32_b, "DeviceIoControl", _meta_ioctl)
+        dev_bt = DeviceInfo(
+            r"\\?\hid#bthenum_vid_054c&pid_0ce6", SONY_VID, DUALSENSE_PID, "DS5 BT", "bluetooth"
+        )
+        tx_bt = Win32HidTransport(dev_bt, libs=libs_b)
+        tx_bt.open()
+        assert buf_calls == [2]
+        assert tx_bt.device_info.mac_address == "45:67:89:AB:CD:EF"
+        assert tx_bt.device_info.firmware_version == "0x00010203"
+        assert tx_bt.device_info.update_version == "0x0520"
+        assert tx_bt.device_info.hardware_info == "0x00000604"
+        assert tx_bt.device_info.build_date == "Mar 01 2026"
+
+        # Queue 2 gameplay frames separated by a BT mic packet + timeout -> returns newest (lx=222)
+        def _bt_gp(lx: int, sub: int = 0x00) -> bytes:
+            raw = bytearray(74)
+            raw[0] = 0x31
+            raw[1] = sub
+            raw[2] = lx
+            return append_bt_crc32(raw, seed=BT_CRC_SEED_INPUT)
+
+        mic = bytearray(74)
+        mic[0] = 0x31
+        mic[1] = 0x12
+        k32_b.wait_result = _WAIT_TIMEOUT
+        k32_b.read_queue.extend(
+            [
+                (_bt_gp(111, 0x00), 0),
+                (append_bt_crc32(mic, seed=BT_CRC_SEED_INPUT), 0),
+                (_bt_gp(222, 0x10), 0),
+            ]
+        )
+        newest = tx_bt.read_latest_input(timeout_ms=4, max_drain=16)
+        assert newest is not None and newest.lx == 222
+        assert tx_bt.read_latest_input(timeout_ms=1, max_drain=1) is None
+
+        # HidD_SetNumInputBuffers returning False or raising OSError is non-fatal
+        hid_b.HidD_SetNumInputBuffers = lambda _h, _n: False  # type: ignore[attr-defined]
+        tx_bt._set_num_input_buffers(2)
+        hid_b.HidD_SetNumInputBuffers = lambda _h, _n: (_ for _ in ()).throw(OSError("unsupported"))  # type: ignore[attr-defined]
+        tx_bt._set_num_input_buffers(2)
+        tx_bt.close()
+
+        # MockDualSenseTransport.read_latest_input delegates to read_input
+        mock = MockDualSenseTransport()
+        mock.open()
+        st_m = mock.read_latest_input(timeout_ms=4, max_drain=32)
+        assert st_m is not None and st_m.seq == 1
+        mock.close()

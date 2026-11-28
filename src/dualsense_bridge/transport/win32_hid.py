@@ -10,32 +10,49 @@ import threading
 import time
 from collections.abc import Callable
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 
 from dualsense_bridge.protocol.constants import (
     AUDIO_CONTROL2_DEFAULT,
     AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
+    BT_CRC_SEED_FEATURE_GET,
     BT_INPUT_REPORT_ID,
     BT_INPUT_REPORT_SIZE,
     BT_OUTPUT_REPORT_SIZES,
     DUALSENSE_EDGE_PID,
+    FEATURE_REPORT_CALIBRATION_ID,
+    FEATURE_REPORT_CALIBRATION_SIZE,
+    FEATURE_REPORT_FIRMWARE_ID,
+    FEATURE_REPORT_FIRMWARE_SIZE,
+    FEATURE_REPORT_PAIRING_ID,
+    FEATURE_REPORT_PAIRING_SIZE,
     SONY_VID,
     SUPPORTED_PIDS,
     USB_INPUT_REPORT_ID,
     USB_INPUT_REPORT_SIZE,
     USB_OUTPUT_REPORT_SIZE,
 )
+from dualsense_bridge.protocol.crc32 import verify_bt_crc32
 from dualsense_bridge.protocol.reports import (
     InputState,
     OutputCommand,
-    build_bt_audio_sync,
+    build_bt_haptics_report,
     build_bt_output_report,
     build_usb_output_report,
     parse_bt_compat_input_report,
     parse_bt_input_report,
+    parse_feature_firmware_info,
+    parse_feature_pairing_info,
     parse_usb_input_report,
 )
+from dualsense_bridge.transport._win32_api import _bind_hid, _bind_kernel32, _bind_setupapi
+from dualsense_bridge.transport._win32_api import _Guid as _Guid
+from dualsense_bridge.transport._win32_api import _HiddAttributes as _HiddAttributes
+from dualsense_bridge.transport._win32_api import _HidpCaps as _HidpCaps
+from dualsense_bridge.transport._win32_api import _Overlapped as _Overlapped
+from dualsense_bridge.transport._win32_api import _SpDeviceInterfaceData as _SpDeviceInterfaceData
+from dualsense_bridge.transport._win32_api import _Win32HidLibs as _Win32HidLibs
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
 
 _DIGCF_PRESENT = 0x00000002
@@ -51,7 +68,8 @@ _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _ERROR_IO_PENDING = 997
 _WAIT_OBJECT_0 = 0
 _WAIT_TIMEOUT = 258
-_DISCONNECT_ERRORS = frozenset({6, 31, 1167})  # INVALID_HANDLE, GEN_FAILURE, DEVICE_NOT_CONNECTED
+# INVALID_HANDLE(6), GEN_FAILURE(31), DEV_NOT_EXIST(55), NO_SUCH_DEVICE(433), NOT_CONNECTED(1167)
+_DISCONNECT_ERRORS = frozenset({6, 31, 55, 433, 1167})
 
 _HID_USAGE_PAGE_GENERIC_DESKTOP = 0x01
 _HID_USAGE_GAMEPAD = 0x05
@@ -59,199 +77,27 @@ _HIDP_STATUS_SUCCESS = 0x00110000
 _WRITE_TIMEOUT_MS = 250
 _FEATURE_TIMEOUT_MS = 250
 _IOCTL_HID_GET_FEATURE = 0x000B0192
+_HID_INPUT_RING_BUFFERS = 2
+
+_BT_PATH_MARKERS: tuple[str, ...] = (
+    "00001124-0000-1000-8000-00805f9b34fb",
+    "bthenum",
+    "#bth",
+    "bthle",
+)
+_ZERO_MAC = "00:00:00:00:00:00"
 
 logger = logging.getLogger(__name__)
 
 
-class _Guid(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-
-class _SpDeviceInterfaceData(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("InterfaceClassGuid", _Guid),
-        ("Flags", wintypes.DWORD),
-        ("Reserved", ctypes.c_size_t),
-    ]
-
-
-class _HiddAttributes(ctypes.Structure):
-    _fields_ = [
-        ("Size", wintypes.ULONG),
-        ("VendorID", wintypes.USHORT),
-        ("ProductID", wintypes.USHORT),
-        ("VersionNumber", wintypes.USHORT),
-    ]
-
-
-class _HidpCaps(ctypes.Structure):
-    _fields_ = [
-        ("Usage", wintypes.USHORT),
-        ("UsagePage", wintypes.USHORT),
-        ("InputReportByteLength", wintypes.USHORT),
-        ("OutputReportByteLength", wintypes.USHORT),
-        ("FeatureReportByteLength", wintypes.USHORT),
-        ("Reserved", wintypes.USHORT * 17),
-        ("NumberLinkCollectionNodes", wintypes.USHORT),
-        ("NumberInputButtonCaps", wintypes.USHORT),
-        ("NumberInputValueCaps", wintypes.USHORT),
-        ("NumberInputDataIndices", wintypes.USHORT),
-        ("NumberOutputButtonCaps", wintypes.USHORT),
-        ("NumberOutputValueCaps", wintypes.USHORT),
-        ("NumberOutputDataIndices", wintypes.USHORT),
-        ("NumberFeatureButtonCaps", wintypes.USHORT),
-        ("NumberFeatureValueCaps", wintypes.USHORT),
-        ("NumberFeatureDataIndices", wintypes.USHORT),
-    ]
-
-
-class _Overlapped(ctypes.Structure):
-    _fields_ = [
-        ("Internal", ctypes.c_size_t),
-        ("InternalHigh", ctypes.c_size_t),
-        ("Offset", wintypes.DWORD),
-        ("OffsetHigh", wintypes.DWORD),
-        ("hEvent", ctypes.c_void_p),
-    ]
-
-
-@dataclass(frozen=True, slots=True)
-class _Win32HidLibs:
-    """Bound Win32 DLL handles (injectable for deterministic tests)."""
-
-    setupapi: Any
-    hid: Any
-    kernel32: Any
-    get_last_error: Callable[[], int] = ctypes.get_last_error
-
-
-def infer_connection_mode(device_path: str) -> ConnectionMode:
-    """Infer whether a Windows HID device path is USB or Bluetooth."""
+def infer_connection_mode(device_path: str, *, input_report_len: int = 0) -> ConnectionMode:
+    """Infer whether a Windows HID device path/caps represents USB or Bluetooth."""
+    if input_report_len >= BT_INPUT_REPORT_SIZE:
+        return "bluetooth"
     lower = device_path.lower()
-    if "00001124-0000-1000-8000-00805f9b34fb" in lower or "bthenum" in lower or "bth" in lower:
+    if any(marker in lower for marker in _BT_PATH_MARKERS):
         return "bluetooth"
     return "usb"
-
-
-def _bind_setupapi() -> ctypes.WinDLL:
-    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
-    setupapi.SetupDiGetClassDevsW.argtypes = [
-        ctypes.POINTER(_Guid),
-        wintypes.LPCWSTR,
-        wintypes.HWND,
-        wintypes.DWORD,
-    ]
-    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
-    setupapi.SetupDiEnumDeviceInterfaces.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.POINTER(_Guid),
-        wintypes.DWORD,
-        ctypes.POINTER(_SpDeviceInterfaceData),
-    ]
-    setupapi.SetupDiEnumDeviceInterfaces.restype = wintypes.BOOL
-    setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(_SpDeviceInterfaceData),
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.c_void_p,
-    ]
-    setupapi.SetupDiGetDeviceInterfaceDetailW.restype = wintypes.BOOL
-    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
-    setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
-    return setupapi
-
-
-def _bind_kernel32_overlapped(k32: ctypes.WinDLL) -> None:
-    k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
-    k32.CreateEventW.restype = ctypes.c_void_p
-    k32.ResetEvent.argtypes = [ctypes.c_void_p]
-    k32.ResetEvent.restype = wintypes.BOOL
-    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-    k32.WaitForSingleObject.restype = wintypes.DWORD
-    k32.GetOverlappedResult.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(_Overlapped),
-        ctypes.POINTER(wintypes.DWORD),
-        wintypes.BOOL,
-    ]
-    k32.GetOverlappedResult.restype = wintypes.BOOL
-    k32.CancelIoEx.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Overlapped)]
-    k32.CancelIoEx.restype = wintypes.BOOL
-    k32.DeviceIoControl.argtypes = [
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.POINTER(_Overlapped),
-    ]
-    k32.DeviceIoControl.restype = wintypes.BOOL
-
-
-def _bind_kernel32() -> ctypes.WinDLL:
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-    ]
-    k32.CreateFileW.restype = ctypes.c_void_p
-    k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    k32.CloseHandle.restype = wintypes.BOOL
-    k32.ReadFile.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.POINTER(_Overlapped),
-    ]
-    k32.ReadFile.restype = wintypes.BOOL
-    k32.WriteFile.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.POINTER(_Overlapped),
-    ]
-    k32.WriteFile.restype = wintypes.BOOL
-    _bind_kernel32_overlapped(k32)
-    return k32
-
-
-def _bind_hid() -> ctypes.WinDLL:
-    hid = ctypes.WinDLL("hid", use_last_error=True)
-    hid.HidD_GetHidGuid.argtypes = [ctypes.POINTER(_Guid)]
-    hid.HidD_GetHidGuid.restype = None
-    hid.HidD_GetAttributes.argtypes = [ctypes.c_void_p, ctypes.POINTER(_HiddAttributes)]
-    hid.HidD_GetAttributes.restype = wintypes.BOOLEAN
-    hid.HidD_GetProductString.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
-    hid.HidD_GetProductString.restype = wintypes.BOOLEAN
-    hid.HidD_GetSerialNumberString.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
-    hid.HidD_GetSerialNumberString.restype = wintypes.BOOLEAN
-    hid.HidD_GetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
-    hid.HidD_GetFeature.restype = wintypes.BOOLEAN
-    hid.HidD_GetPreparsedData.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-    hid.HidD_GetPreparsedData.restype = wintypes.BOOLEAN
-    hid.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
-    hid.HidD_FreePreparsedData.restype = wintypes.BOOLEAN
-    hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(_HidpCaps)]
-    hid.HidP_GetCaps.restype = ctypes.c_long
-    return hid
 
 
 def _load_win32_hid_libs() -> _Win32HidLibs:
@@ -285,17 +131,26 @@ def _query_hid_device_info(
         if attrs.VendorID != SONY_VID or attrs.ProductID not in SUPPORTED_PIDS:
             return None
         caps = _read_hid_caps(int(handle), hid)
-        if caps is not None and (
-            caps.UsagePage != _HID_USAGE_PAGE_GENERIC_DESKTOP or caps.Usage != _HID_USAGE_GAMEPAD
+        if (
+            caps is None
+            or caps.UsagePage != _HID_USAGE_PAGE_GENERIC_DESKTOP
+            or caps.Usage != _HID_USAGE_GAMEPAD
         ):
             return None
-        return _build_device_info(path, int(handle), attrs, hid)
+        return _build_device_info(
+            path, int(handle), attrs, hid, input_report_len=int(caps.InputReportByteLength)
+        )
     finally:
         kernel32.CloseHandle(handle)
 
 
 def _build_device_info(
-    path: str, handle: int, attrs: _HiddAttributes, hid: ctypes.WinDLL
+    path: str,
+    handle: int,
+    attrs: _HiddAttributes,
+    hid: ctypes.WinDLL,
+    *,
+    input_report_len: int = 0,
 ) -> DeviceInfo:
     prod_buf = ctypes.create_unicode_buffer(128)
     serial_buf = ctypes.create_unicode_buffer(128)
@@ -319,13 +174,13 @@ def _build_device_info(
         vid=int(attrs.VendorID),
         pid=int(attrs.ProductID),
         product_name=name,
-        connection_mode=infer_connection_mode(path),
+        connection_mode=infer_connection_mode(path, input_report_len=input_report_len),
         serial=serial,
     )
 
 
 def enumerate_dualsense_hid_devices() -> list[DeviceInfo]:
-    """Discover connected Sony DualSense / Edge gamepad HID collections via SetupAPI."""
+    """Discover Sony DualSense / Edge gamepad HID collections (sorted USB before Bluetooth)."""
     if sys.platform != "win32":
         return []
     libs = _load_win32_hid_libs()
@@ -357,6 +212,7 @@ def enumerate_dualsense_hid_devices() -> list[DeviceInfo]:
                 found.append(info)
     finally:
         libs.setupapi.SetupDiDestroyDeviceInfoList(dev_info)
+    found.sort(key=lambda d: (0 if d.connection_mode == "usb" else 1, d.path.lower()))
     return found
 
 
@@ -471,8 +327,10 @@ class Win32HidTransport:
             self._closing = False
         try:
             self._query_report_lengths()
+            self._set_num_input_buffers(_HID_INPUT_RING_BUFFERS)
             if self._info.connection_mode == "bluetooth":
                 self._init_bluetooth_session()
+            self._query_device_metadata()
         except Exception:
             self.close()
             raise
@@ -491,13 +349,29 @@ class Win32HidTransport:
             if caps.FeatureReportByteLength > 0:
                 self._feature_report_length = int(caps.FeatureReportByteLength)
 
-    def _get_bt_feature_overlapped(self, report_id: int, min_len: int) -> tuple[bool, int, int]:
+    def _set_num_input_buffers(self, num_buffers: int) -> None:
+        with self._state_lock:
+            handle, hid = self._handle, self._hid
+        if handle is None or hid is None:
+            return
+        set_bufs = getattr(hid, "HidD_SetNumInputBuffers", None)
+        if set_bufs is None:
+            return
+        try:
+            if not set_bufs(handle, num_buffers):
+                logger.debug("HidD_SetNumInputBuffers(%d) returned False", num_buffers)
+        except (OSError, ctypes.ArgumentError) as exc:
+            logger.debug("HidD_SetNumInputBuffers(%d) failed: %s", num_buffers, exc)
+
+    def _get_feature_raw_overlapped(
+        self, report_id: int, min_len: int
+    ) -> tuple[bytes | None, int, int]:
         with self._write_lock:
             with self._state_lock:
                 handle, k32, write_evt = self._handle, self._kernel32, self._write_event
                 closing = self._closing
             if closing or handle is None or k32 is None or write_evt is None:
-                return False, 6, 0
+                return None, 6, 0
             feat_len = max(min_len, self._feature_report_length)
             buf = (ctypes.c_ubyte * feat_len)()
             buf[0] = report_id
@@ -516,19 +390,84 @@ class Win32HidTransport:
                     ctypes.byref(ol),
                 )
             )
+            n_ret = int(returned.value)
             err = 0
             if not ok:
                 err = self._get_last_error()
                 if err == _ERROR_IO_PENDING:
-                    ok, _n, err = self._complete_overlapped(
+                    ok, n_ret, err = self._complete_overlapped(
                         handle, k32, ol, write_evt, _FEATURE_TIMEOUT_MS
                     )
-            return ok, err, feat_len
+            if not ok:
+                return None, err, feat_len
+            return bytes(buf[: n_ret or feat_len]), 0, feat_len
+
+    def _get_bt_feature_overlapped(self, report_id: int, min_len: int) -> tuple[bool, int, int]:
+        data, err, feat_len = self._get_feature_raw_overlapped(report_id, min_len)
+        return data is not None, err, feat_len
+
+    def _get_feature_report_overlapped(self, report_id: int, min_len: int) -> bytes | None:
+        """Read an overlapped HID Feature Report, verifying BT trailing CRC-32 when applicable."""
+        data, _err, _feat_len = self._get_feature_raw_overlapped(report_id, min_len)
+        if data is None or len(data) < min_len:
+            return None
+        if self._info.connection_mode == "bluetooth" and not (
+            verify_bt_crc32(data[:min_len], seed=BT_CRC_SEED_FEATURE_GET)
+            or (len(data) > min_len and verify_bt_crc32(data, seed=BT_CRC_SEED_FEATURE_GET))
+        ):
+            logger.debug("BT Feature 0x%02X failed CRC-32 verification", report_id)
+            return None
+        return data
+
+    def _query_device_metadata(self) -> None:
+        """Best-effort query of Feature 0x09 (MAC) & 0x20 (firmware) to enrich DeviceInfo."""
+        mac = self._info.mac_address
+        fw_ver = self._info.firmware_version
+        upd_ver = self._info.update_version
+        hw_info = self._info.hardware_info
+        build_date = self._info.build_date
+        changed = False
+        raw_09 = self._get_feature_report_overlapped(
+            FEATURE_REPORT_PAIRING_ID, FEATURE_REPORT_PAIRING_SIZE
+        )
+        if raw_09 is not None:
+            try:
+                pairing = parse_feature_pairing_info(raw_09)
+                if pairing.mac_address != _ZERO_MAC:
+                    mac = pairing.mac_address
+                    changed = True
+            except ValueError as exc:
+                logger.debug("Feature 0x09 parse skipped: %s", exc)
+        raw_20 = self._get_feature_report_overlapped(
+            FEATURE_REPORT_FIRMWARE_ID, FEATURE_REPORT_FIRMWARE_SIZE
+        )
+        if raw_20 is not None:
+            try:
+                fw = parse_feature_firmware_info(raw_20)
+                if fw.firmware_version or fw.hardware_info or fw.build_date:
+                    fw_ver = fw.firmware_version_hex
+                    upd_ver = fw.update_version_str
+                    hw_info = fw.hardware_info_hex
+                    build_date = fw.build_date
+                    changed = True
+            except ValueError as exc:
+                logger.debug("Feature 0x20 parse skipped: %s", exc)
+        if changed:
+            self._info = replace(
+                self._info,
+                mac_address=mac,
+                firmware_version=fw_ver,
+                update_version=upd_ver,
+                hardware_info=hw_info,
+                build_date=build_date,
+            )
 
     def _init_bluetooth_session(self) -> None:
         # Reading Feature Report 0x05 via overlapped IOCTL_HID_GET_FEATURE switches BT DualSense
         # into enhanced 0x31 report mode (buffer >= max(41, Caps.FeatureReportByteLength)).
-        ok, err, feat_len = self._get_bt_feature_overlapped(0x05, 41)
+        ok, err, feat_len = self._get_bt_feature_overlapped(
+            FEATURE_REPORT_CALIBRATION_ID, FEATURE_REPORT_CALIBRATION_SIZE
+        )
         if not ok:
             logger.warning(
                 "BT Feature 0x05 enhanced-mode request failed (Win32 error %d, buf_len=%d)",
@@ -647,7 +586,7 @@ class Win32HidTransport:
                 return None, err in _DISCONNECT_ERRORS
         return bytes(buf[:n_read]), False
 
-    def read_input(self, timeout_ms: int = 16) -> InputState | None:
+    def _read_one_packet(self, timeout_ms: int) -> tuple[InputState | None, bool]:
         with self._state_lock:
             if (
                 self._closing
@@ -655,7 +594,7 @@ class Win32HidTransport:
                 or self._kernel32 is None
                 or self._read_event is None
             ):
-                return None
+                return None, False
             handle, k32, read_event = self._handle, self._kernel32, self._read_event
             self._active_reads += 1
         try:
@@ -666,8 +605,27 @@ class Win32HidTransport:
                 self._io_cond.notify_all()
         if disconnected:
             self.close()
-            return None
-        return self._decode_input(raw_out) if raw_out is not None else None
+            return None, False
+        if raw_out is None:
+            return None, False
+        return self._decode_input(raw_out), True
+
+    def read_input(self, timeout_ms: int = 16) -> InputState | None:
+        state, _got_raw = self._read_one_packet(timeout_ms)
+        return state
+
+    def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
+        """Wait for input, then drain queued HID FIFO packets (timeout=0) returning newest state."""
+        latest, got_raw = self._read_one_packet(timeout_ms)
+        if not got_raw or max_drain <= 1:
+            return latest
+        for _ in range(max_drain - 1):
+            nxt, got_raw = self._read_one_packet(0)
+            if not got_raw:
+                break
+            if nxt is not None:
+                latest = nxt
+        return latest
 
     def _decode_input(self, raw: bytes) -> InputState | None:
         if not raw:
@@ -767,15 +725,7 @@ class Win32HidTransport:
         self._ensure_open_for_write()
         with self._write_lock:
             self._ensure_open_for_write()
-            sync = build_bt_audio_sync(self._bt_audio_pkt)
-            raw = build_bt_output_report(
-                OutputCommand(),
-                seq=self._bt_seq,
-                report_id=0x32,
-                audio_sync=sync,
-                haptics_tlv_64b=tlv_64b,
-                include_state=False,
-            )
+            raw = build_bt_haptics_report(self._bt_seq, self._bt_audio_pkt, tlv_64b)
             self._bt_seq = (self._bt_seq + 1) & 0x0F
             self._bt_audio_pkt = (self._bt_audio_pkt + 1) & 0xFF
             ok, n_written, expected_len, err = self._write_raw_locked(raw)

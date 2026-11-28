@@ -799,3 +799,164 @@ class TestTelemetryTortureSuite:
                 await mgr2.stop()
 
         asyncio.run(_run())
+
+    def test_persistent_shm_view_cache_reopen_close_and_absent_throttle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.telemetry.receivers import _PersistentWin32ShmView
+
+        backing = ctypes.create_string_buffer(_make_ac_800b(pkt_id=1), AC_PHYSICS_FULL_LEN)
+        counts = {"open": 0, "map": 0, "unmap": 0, "close": 0}
+        avail = {"open_h": 0x100, "view_ptr": ctypes.addressof(backing)}
+
+        class _FakeK32Persistent:
+            def OpenFileMappingW(self, _a: int, _inh: bool, _name: str) -> int:  # noqa: N802
+                counts["open"] += 1
+                return avail["open_h"]
+
+            def MapViewOfFile(self, _h: int, _a: int, _hi: int, _lo: int, _sz: int) -> int:  # noqa: N802
+                counts["map"] += 1
+                return avail["view_ptr"]
+
+            def UnmapViewOfFile(self, _v: int) -> bool:  # noqa: N802
+                counts["unmap"] += 1
+                return True
+
+            def CloseHandle(self, _h: int) -> bool:  # noqa: N802
+                counts["close"] += 1
+                return True
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_kernel32_shm",
+            lambda: _FakeK32Persistent(),
+        )
+
+        # 1. Persistent view maps ONCE across 5 consecutive active reads
+        view = _PersistentWin32ShmView(r"Local\acpmf_physics", AC_PHYSICS_FULL_LEN)
+        for _ in range(5):
+            raw = view.read(now=10.0)
+            assert raw is not None and len(raw) == AC_PHYSICS_FULL_LEN
+        assert view.is_mapped is True
+        assert counts == {"open": 1, "map": 1, "unmap": 0, "close": 0}
+
+        # 2. Read error resets cached view cleanly and reopens on next read
+        orig_string_at = ctypes.string_at
+        monkeypatch.setattr(
+            ctypes,
+            "string_at",
+            lambda *_a: (_ for _ in ()).throw(OSError("page fault")),
+        )
+        assert view.read(now=10.1) is None
+        assert view.is_mapped is False
+        assert counts["unmap"] == 1 and counts["close"] == 1
+        monkeypatch.setattr(ctypes, "string_at", orig_string_at)
+        assert view.read(now=10.2) is not None
+        assert counts["open"] == 2 and counts["map"] == 2
+        view.close()
+        assert view.is_mapped is False and counts["unmap"] == 2 and counts["close"] == 2
+
+        # 3. Absent-SHM probe throttle (~2 Hz = 0.5s interval) prevents 120/s OpenFileMappingW
+        counts.update(open=0, map=0, unmap=0, close=0)
+        avail["open_h"] = 0
+        view2 = _PersistentWin32ShmView(
+            r"Local\acpmf_physics", AC_PHYSICS_FULL_LEN, absent_probe_interval_s=0.5
+        )
+        assert view2.read(now=100.0) is None
+        assert view2.read(now=100.1) is None  # Throttled!
+        assert view2.read(now=100.49) is None  # Still throttled!
+        assert counts["open"] == 1
+        assert view2.read(now=100.51) is None  # Probe window elapsed -> probes again
+        assert counts["open"] == 2
+
+        # 3b. MapViewOfFile returning 0 closes handle cleanly; non-win32 returns None
+        avail["open_h"] = 0x150
+        avail["view_ptr"] = 0
+        assert view2.read(now=102.0) is None
+        assert counts["close"] >= 1
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert view2.read(now=103.0) is None
+        monkeypatch.setattr(sys, "platform", "win32")
+
+        # 4. TelemetryManager default persistent SHM releases handle on pkt_id=0 and stop()
+        avail["open_h"] = 0x200
+        avail["view_ptr"] = ctypes.addressof(backing)
+        counts.update(open=0, map=0, unmap=0, close=0)
+        mgr = TelemetryManager(forza_port=-1, f1_port=-1, beamng_port=-1)
+        f1 = mgr.poll_once()
+        assert f1 is not None and f1.source == "ac_acc"
+        assert counts["open"] >= 1 and mgr._shm_views["ac_acc"].is_mapped is True
+        # Second poll with updated pkt_id=2 reuses cached view (no second open!)
+        prev_opens = counts["open"]
+        struct.pack_into("<i", backing, 0, 2)
+        f2 = mgr.poll_once()
+        assert f2 is not None and counts["open"] == prev_opens
+        # pkt_id=0 releases view cleanly
+        struct.pack_into("<i", backing, 0, 0)
+        f_pause = mgr.poll_once()
+        assert f_pause is not None and f_pause.is_race_on is False
+        assert mgr._shm_views["ac_acc"].is_mapped is False
+        asyncio.run(mgr.stop())
+
+    def test_scoped_winmm_timer_period_and_deadline_paced_poll_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.telemetry.receivers import _scoped_winmm_timer_period
+
+        calls: list[tuple[str, int]] = []
+
+        class _FakeWinmm:
+            def timeBeginPeriod(self, p: int) -> int:  # noqa: N802
+                calls.append(("begin", p))
+                return 0
+
+            def timeEndPeriod(self, p: int) -> int:  # noqa: N802
+                calls.append(("end", p))
+                return 0
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_winmm_timer", lambda: _FakeWinmm()
+        )
+        with _scoped_winmm_timer_period(1) as active:
+            assert active is True
+        assert calls == [("begin", 1), ("end", 1)]
+
+        # Non-win32 and winmm OSError yield False cleanly
+        monkeypatch.setattr(
+            "dualsense_bridge.telemetry.receivers._get_winmm_timer",
+            lambda: (_ for _ in ()).throw(OSError("no winmm")),
+        )
+        with _scoped_winmm_timer_period(1) as active_err:
+            assert active_err is False
+        monkeypatch.setattr(sys, "platform", "linux")
+        with _scoped_winmm_timer_period(1) as active_linux:
+            assert active_linux is False
+        monkeypatch.undo()
+
+        # Real deadline-paced 60 Hz poll loop achieves >45 Hz on Windows 10 (vs old 32 Hz!)
+        async def _run_paced() -> int:
+            ticks = 0
+            mgr = TelemetryManager(
+                forza_port=-1,
+                f1_port=-1,
+                beamng_port=-1,
+                shm_reader=lambda _n, _s: None,
+            )
+            orig_poll = mgr.poll_once
+
+            def _count_poll() -> TelemetryFrame | None:
+                nonlocal ticks
+                ticks += 1
+                return orig_poll()
+
+            monkeypatch.setattr(mgr, "poll_once", _count_poll)
+            await mgr.start(poll_hz=60.0)
+            try:
+                await asyncio.sleep(0.20)
+            finally:
+                await mgr.stop()
+            return ticks
+
+        tick_count = asyncio.run(_run_paced())
+        assert tick_count >= 8

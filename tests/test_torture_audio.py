@@ -2217,3 +2217,166 @@ class TestTortureLiveStream:
         with pytest.raises(OSError, match="describe boom"):
             cap._pick_capture_device(_OleFree(), 0x10)
         assert released_devs == [0x999]
+
+    def test_high_res_timer_bt_pending_cap_vtable_cache_and_device_reconnect(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.audio.live_stream import (
+            _BT_MAX_PENDING_FRAMES,
+            _high_res_timer_scope,
+            _is_recoverable_device_error,
+        )
+        from dualsense_bridge.audio.wasapi_ctypes import (
+            AUDCLNT_E_SERVICE_NOT_RUNNING,
+            WasapiDeviceInvalidatedError,
+            _raise_wasapi_hr,
+        )
+
+        # 1. _high_res_timer_scope pairs timeBeginPeriod(1)/timeEndPeriod(1) & handles non-win32/err
+        calls: list[tuple[str, int]] = []
+
+        class _FakeFn:
+            def __init__(self, cb: Any) -> None:
+                self._cb = cb
+                self.argtypes: Any = None
+                self.restype: Any = None
+
+            def __call__(self, p: int) -> int:
+                return int(self._cb(p))
+
+        class _FakeWinmm:
+            def __init__(self, fail: bool = False) -> None:
+                def _begin(p: int) -> int:
+                    if fail:
+                        raise OSError("no winmm")
+                    calls.append(("begin", p))
+                    return 0
+
+                def _end(p: int) -> int:
+                    calls.append(("end", p))
+                    return 0
+
+                self.timeBeginPeriod = _FakeFn(_begin)
+                self.timeEndPeriod = _FakeFn(_end)
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        with _high_res_timer_scope(1) as ok_lin:
+            assert ok_lin is False
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: _FakeWinmm(False))
+        with _high_res_timer_scope(1) as ok_win:
+            assert ok_win is True
+        assert calls == [("begin", 1), ("end", 1)]
+        monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: _FakeWinmm(True))
+        with _high_res_timer_scope(1) as ok_err:
+            assert ok_err is False
+        monkeypatch.undo()
+
+        # 2. WasapiDeviceInvalidatedError for 0x88890004 & 0x88890010 + recoverable classifier
+        with pytest.raises(WasapiDeviceInvalidatedError) as ei1:
+            _raise_wasapi_hr("Test", AUDCLNT_E_DEVICE_INVALIDATED)
+        assert ei1.value.hresult == 0x88890004
+        with pytest.raises(WasapiDeviceInvalidatedError) as ei2:
+            _raise_wasapi_hr("Test", AUDCLNT_E_SERVICE_NOT_RUNNING)
+        assert ei2.value.hresult == 0x88890010
+        assert _is_recoverable_device_error(ei1.value) is True
+        hid_err = OSError("HID WriteFile failed (Win32 error 1167)")
+        assert _is_recoverable_device_error(hid_err) is True
+        assert _is_recoverable_device_error(ValueError("bad")) is False
+        assert _is_recoverable_device_error(OSError("unrelated")) is False
+
+        # 3. _bt_pending capped at _BT_MAX_PENDING_FRAMES (2048) + deadline pacing resync
+        bt_sink = _StubBtSink()
+        w_bt = LiveAudioHapticsWorker()
+        w_bt._bt_sink = bt_sink
+        w_bt._bt_primed = True
+        w_bt._next_bt_tick = time.perf_counter() - 1.0  # > 3 ticks behind -> resync
+        sent = w_bt._emit_bt_chunks([(0.2, -0.2)] * (_BT_MAX_PENDING_FRAMES + 1024))
+        assert sent == _BT_MAX_PENDING_FRAMES // BT_HAPTICS_CHUNK_FRAMES
+        assert w_bt._next_bt_tick >= time.perf_counter()
+
+        # 4. LiveAudioHapticsWorker recovers from WasapiDeviceInvalidatedError with backoff
+        attempts = {"render": 0}
+
+        class _FlakyRender(_StubUsbRender):
+            def write_frames(
+                self,
+                stereo_frames: list[tuple[float, float]],
+                vcm_frames: list[tuple[float, float]],
+                *,
+                speaker_gain: float = 0.0,
+            ) -> int:
+                attempts["render"] += 1
+                if attempts["render"] == 1:
+                    raise WasapiDeviceInvalidatedError("invalidated", hresult=0x88890004)
+                return super().write_frames(stereo_frames, vcm_frames, speaker_gain=speaker_gain)
+
+        flaky_sink = _FlakyRender()
+        w_rec = LiveAudioHapticsWorker(
+            capture_factory=lambda: _StubCapture(batches=[[(0.5, -0.5)] * 128] * 8),
+            usb_render_factory=lambda: flaky_sink,
+        )
+        w_rec._reconnect_backoff_min_s = 0.01
+        w_rec._reconnect_backoff_max_s = 0.02
+        w_rec.start(sink_mode="usb_4ch", connection_mode="usb")
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and flaky_sink.open_count < 2:
+            time.sleep(0.01)
+        time.sleep(0.03)
+        st_rec = w_rec.get_status()
+        w_rec.stop()
+        assert flaky_sink.open_count >= 2
+        assert st_rec.running is True and st_rec.reconnecting is False
+        assert st_rec.frames_processed > 0
+
+        # 5. reconfigure_transport: disconnect -> reconnect + USB <-> BT handoff + auto upgrade
+        bt_handoff = _StubBtSink()
+        usb_handoff = _StubUsbRender()
+        w_hand = LiveAudioHapticsWorker(
+            capture_factory=lambda: _StubCapture(batches=[[(0.4, -0.4)] * 512] * 20),
+            usb_render_factory=lambda: usb_handoff,
+        )
+        w_hand._reconnect_backoff_min_s = 0.01
+        w_hand._reconnect_backoff_max_s = 0.02
+        # Stopped worker reconfigure is safe no-op
+        st_stopped = w_hand.reconfigure_transport(
+            connection_mode="usb", bt_sink=None, connected=True
+        )
+        assert st_stopped.running is False
+
+        w_hand.start(sink_mode="auto", connection_mode="usb")
+        time.sleep(0.04)
+        assert w_hand.get_status().sink_mode == "usb_4ch"
+
+        # Disconnect enters reconnecting state without killing worker
+        st_disc = w_hand.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=False)
+        assert st_disc.running is True and st_disc.reconnecting is True
+        assert st_disc.pause_reason == "device_reconnecting"
+        time.sleep(0.03)
+
+        # Reconnect over Bluetooth transitions usb_4ch -> bt_0x32 seamlessly!
+        w_hand.reconfigure_transport(
+            connection_mode="bluetooth", bt_sink=bt_handoff, connected=True
+        )
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and len(bt_handoff.packets) == 0:
+            time.sleep(0.01)
+        st_bt = w_hand.get_status()
+        assert st_bt.running is True and st_bt.sink_mode == "bt_0x32"
+        assert st_bt.reconnecting is False and bt_handoff.prime_count >= 1
+        w_hand.stop()
+
+        # 6. Extreme 1e308 biquad fallback safety & rumble zero-amp fast path & dsp -120dB floor
+        proc = AudioToHapticsProcessor(HapticsConfig(crossover_hz=500.0, haptics_gain=1.0))
+        out_ext = proc.process_to_vcm_stereo([(1e308, -1e308), (0.5, -0.5)])
+        assert all(math.isfinite(a) and math.isfinite(b) for a, b in out_ext)
+        out_ext_r = proc.process_to_vcm_stereo(
+            [(1e308, -1e308), (0.5, -0.5)], rumble_left=120, rumble_right=80
+        )
+        assert all(math.isfinite(a) and math.isfinite(b) for a, b in out_ext_r)
+        assert RumbleToVcmSynthesizer().synthesize(8, 0, 0) == [(0.0, 0.0)] * 8
+        dsp_floor = ClickProofMicDsp(
+            MicDspConfig(open_threshold_db=-120.0, close_threshold_db=-120.0)
+        )
+        _, tel_fl = dsp_floor.process([0.0] * 480)
+        assert tel_fl.gate_open is True

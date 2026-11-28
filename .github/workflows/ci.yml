@@ -40,14 +40,17 @@ jobs:
       - name: Install package and dev dependencies
         run: python -m pip install -e ".[dev]"
 
-      - name: Run pytest
-        run: python -m pytest -q
+      - name: Run pytest with branch coverage gate
+        run: python -m pytest -q --cov-branch --cov-fail-under=95
+
+      - name: Run property-based fuzz suite
+        run: python -m pytest -q --no-cov tests/test_fuzz_properties.py
 
       - name: Run ruff
         run: python -m ruff check src tests run.py
 
       - name: Run mypy --strict
-        run: python -m mypy --strict src run.py
+        run: python -m mypy --strict --explicit-package-bases src tests run.py
 
       - name: Check Web UI app.js syntax
         run: node --check src/dualsense_bridge/web/static/app.js

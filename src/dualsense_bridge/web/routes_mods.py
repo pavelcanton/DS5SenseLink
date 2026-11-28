@@ -216,11 +216,11 @@ async def _read_multipart_zip(request: web.Request) -> tuple[str, str, bytes]:
         bounded: _BoundedMultipartStream | None = None
         if isinstance(reader, aiohttp.MultipartReader):
             bounded = _BoundedMultipartStream(
-                reader._content,  # noqa: SLF001
+                reader._content,
                 max_total_bytes=_MAX_MULTIPART_STREAM_BYTES,
                 max_overhead_bytes=_MULTIPART_OVERHEAD_BYTES,
             )
-            reader._content = bounded  # type: ignore[assignment]  # noqa: SLF001
+            reader._content = bounded  # type: ignore[assignment]
         mod_id, filename, payload = "", "", b""
         seen_parts: set[str] = set()
         part_count = 0

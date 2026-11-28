@@ -6,7 +6,7 @@ import re
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from dualsense_bridge.data import load_json_resource
 
@@ -133,6 +133,11 @@ class ModCatalogEntry(BaseModel):
     requires_manual_exec: bool = False
     notes: str = ""
 
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        return sanitize_mod_id(value)
+
     @field_validator("page_url")
     @classmethod
     def _validate_page_url(cls, value: str) -> str:
@@ -148,6 +153,14 @@ class ModCatalogEntry(BaseModel):
         if not _SHA256_HEX_EXACT_RE.match(cleaned):
             raise ValueError("pinned_sha256 must be a 64-character hexadecimal SHA-256 digest")
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_release_api_url(self) -> ModCatalogEntry:
+        validate_download_url(
+            self.release_api_url,
+            allow_nexus_api=(self.tier == "nexusmods"),
+        )
+        return self
 
 
 class ModCatalog:

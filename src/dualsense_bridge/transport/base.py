@@ -20,6 +20,11 @@ class DeviceInfo:
     product_name: str
     connection_mode: ConnectionMode
     serial: str = ""
+    mac_address: str = ""
+    firmware_version: str = ""
+    update_version: str = ""
+    hardware_info: str = ""
+    build_date: str = ""
 
     @property
     def is_edge(self) -> bool:
@@ -45,7 +50,10 @@ class ControllerTransport(Protocol):
         """Close connection and release OS handles."""
 
     def read_input(self, timeout_ms: int = 16) -> InputState | None:
-        """Read the latest parsed gameplay input state, or None on timeout."""
+        """Read the next parsed gameplay input state, or None on timeout."""
+
+    def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
+        """Wait for input, drain queued FIFO packets without blocking, and return newest state."""
 
     def send_output(self, command: OutputCommand) -> bytes:
         """Encode and transmit an OutputCommand; return the raw wire bytes sent."""

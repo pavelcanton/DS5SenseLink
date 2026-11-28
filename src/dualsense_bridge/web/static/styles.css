@@ -101,7 +101,7 @@ body {
 
 .pill-ok, .badge-ok { border-color: var(--ok); color: #6ee7b7; }
 .pill-warn, .badge-warn { border-color: var(--warn); color: #fcd34d; }
-.badge-error { border-color: var(--danger); color: #fca5a5; }
+.pill-error, .badge-error { border-color: var(--danger); color: #fca5a5; }
 .pill-accent, .badge-accent { border-color: var(--accent); color: #7dd3fc; }
 .pill-info, .badge-info { border-color: #475569; color: #cbd5e1; }
 
@@ -194,6 +194,28 @@ h3 { margin: 0.75rem 0; font-size: 0.95rem; color: var(--accent); }
   width: 100%;
   max-width: 440px;
   height: auto;
+  transition: opacity 0.2s ease, filter 0.2s ease;
+}
+
+#ds-svg.disconnected {
+  opacity: 0.42;
+  filter: grayscale(0.7);
+}
+
+.device-meta {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.55rem 0.75rem;
+  margin-top: 0.6rem;
+}
+
+.device-meta code {
+  display: block;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.76rem;
+  color: #cbd5e1;
 }
 
 .metrics-row {
@@ -390,6 +412,8 @@ input[type="color"] {
   border-color: var(--danger);
   background: rgba(239, 68, 68, 0.14);
   color: #fecaca;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .alert-close {

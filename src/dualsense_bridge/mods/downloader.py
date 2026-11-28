@@ -44,6 +44,7 @@ USER_AGENT: str = f"DualSense-Bridge/{__version__}"
 _LOGGER = logging.getLogger(__name__)
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _GNU_SHA_RE = re.compile(r"^([a-fA-F0-9]{64})(?:[ \t]+\*?(.+))?$")
+_GITHUB_SHA256_DIGEST_RE = re.compile(r"^sha256:([a-f0-9]{64})$")
 _MANUAL_EXEC_EXTENSIONS = frozenset({".exe", ".msi", ".bat", ".cmd", ".ps1", ".rar", ".7z", ".uf2"})
 class _WeakRefLock:
     """Weak-referenceable lock wrapper preventing unbounded per-mod lock accumulation."""
@@ -201,6 +202,19 @@ def parse_sha256_manifest(
         elif allow_bare_hash and len(lines) == 1:
             return digest
     return None
+
+
+def parse_github_asset_digest(digest: object) -> str | None:
+    """Extract 64-hex SHA-256 from GitHub's native assets[].digest ('sha256:<hex>').
+
+    NOTE: GitHub's native digest verifies CDN/transport integrity against the asset served
+    by the release API. Because upstream GitHub releases can be mutable (immutable=false),
+    entry.pinned_sha256 remains authoritative when configured and cross-checked against it.
+    """
+    if not isinstance(digest, str):
+        return None
+    match = _GITHUB_SHA256_DIGEST_RE.match(digest.strip())
+    return match.group(1) if match else None
 
 
 class AiohttpSafeFetcher:
@@ -475,6 +489,8 @@ class ModDownloader:
                     f"Checksum manifest '{chk_name}' did not contain "
                     f"a SHA-256 entry for {raw_name!r}"
                 )
+        else:
+            expected_sha = parse_github_asset_digest(primary.get("digest"))
         return filename, asset_url, expected_sha
 
     async def _resolve_nexus_download(

@@ -28,9 +28,10 @@ py run.py serve --mock
 Run all checks locally before opening a pull request — the same suite runs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 ```powershell
-py -m pytest -q
+py -m pytest -q --cov-branch --cov-fail-under=95
+py -m pytest -q --no-cov tests/test_fuzz_properties.py
 py -m ruff check src tests run.py
-py -m mypy --strict src run.py
+py -m mypy --strict --explicit-package-bases src tests run.py
 node --check src/dualsense_bridge/web/static/app.js
 node --check src/dualsense_bridge/web/static/panels.js
 ```
@@ -75,7 +76,7 @@ Pull requests must preserve these core safety guarantees:
 Before submitting your PR, please verify:
 
 - [ ] Tests added/updated for any new behavior, parser, game/mod catalog entry, or bug fix.
-- [ ] `py -m pytest -q`, `py -m ruff check src tests run.py`, `py -m mypy --strict src run.py`, and `node --check` on `app.js` / `panels.js` all pass locally.
+- [ ] `py -m pytest -q --cov-branch --cov-fail-under=95`, `py -m pytest -q --no-cov tests/test_fuzz_properties.py`, `py -m ruff check src tests run.py`, `py -m mypy --strict --explicit-package-bases src tests run.py`, and `node --check` on `app.js` / `panels.js` all pass locally.
 - [ ] Zero GPL/AGPL/non-commercial code copied (MIT license hygiene verified).
 - [ ] Trigger Opcode Firewall (`0xFC–0xFE`) and Mod Hub no-auto-exec / path-safety guards remain intact.
 - [ ] No personal usernames, local machine paths, API keys, or secrets included in diffs or test fixtures.

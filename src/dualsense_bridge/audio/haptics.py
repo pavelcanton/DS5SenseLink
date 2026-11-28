@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import array
 import math
 import struct
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from dualsense_bridge.audio.dsp import BiquadFilter
 from dualsense_bridge.protocol.constants import (
-    BT_HAPTICS_TLV_PAYLOAD_SIZE,
     USB_AUDIO_SAMPLE_RATE,
 )
 
@@ -18,19 +19,33 @@ LIGHT_RUMBLE_HZ: float = 160.0
 BT_HAPTICS_DECIMATION: int = 16  # 48 kHz -> 3 kHz
 BT_HAPTICS_STEREO_SAMPLES: int = 32  # 32 stereo int8 = 64 bytes per TLV 0x12
 
+_FINITE_BOUND: float = 1.79e308
+_STATE_SAFE_BOUND: float = 1e300
+_BT_TLV_STRUCT = struct.Struct("<64b")
+_RESAMPLE_16_TO_15_TABLE: tuple[tuple[int, int, float], ...] = tuple(
+    (
+        int(idx * (512.0 / 480.0)),
+        min(int(idx * (512.0 / 480.0)) + 1, 511),
+        (idx * (512.0 / 480.0)) - int(idx * (512.0 / 480.0)),
+    )
+    for idx in range(480)
+)
+
 
 def _clamp_int16(value: float) -> int:
-    if not math.isfinite(value):
+    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
         return 0
-    scaled = round(max(-1.0, min(1.0, value)) * 32767.0)
-    return max(-32768, min(32767, scaled))
+    clamped = 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
+    scaled = round(clamped * 32767.0)
+    return 32767 if scaled > 32767 else (-32768 if scaled < -32768 else scaled)
 
 
 def _clamp_int8(value: float) -> int:
-    if not math.isfinite(value):
+    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
         return 0
-    scaled = round(max(-1.0, min(1.0, value)) * 127.0)
-    return max(-128, min(127, scaled))
+    clamped = 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
+    scaled = round(clamped * 127.0)
+    return 127 if scaled > 127 else (-128 if scaled < -128 else scaled)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,19 +107,31 @@ class RumbleToVcmSynthesizer:
         safe_gain = gain if math.isfinite(gain) else 0.0
         amp_heavy = (max(0, min(255, left_motor)) / 255.0) * safe_gain
         amp_light = (max(0, min(255, right_motor)) / 255.0) * safe_gain
-        inc_heavy = 2.0 * math.pi * HEAVY_RUMBLE_HZ / self._sample_rate
-        inc_light = 2.0 * math.pi * LIGHT_RUMBLE_HZ / self._sample_rate
+        two_pi = 2.0 * math.pi
+        inc_h = two_pi * HEAVY_RUMBLE_HZ / self._sample_rate
+        inc_l = two_pi * LIGHT_RUMBLE_HZ / self._sample_rate
+        ph_h = self._phase_heavy
+        ph_l = self._phase_light
+        self._phase_heavy = (ph_h + num_frames * inc_h) % two_pi
+        self._phase_light = (ph_l + num_frames * inc_l) % two_pi
+        if amp_heavy == 0.0 and amp_light == 0.0:
+            return [(0.0, 0.0)] * num_frames
+
+        sh, ch = math.sin(ph_h), math.cos(ph_h)
+        sl, cl = math.sin(ph_l), math.cos(ph_l)
+        dsh, dch = math.sin(inc_h), math.cos(inc_h)
+        dsl, dcl = math.sin(inc_l), math.cos(inc_l)
+        tanh = math.tanh
 
         frames: list[tuple[float, float]] = []
+        append_f = frames.append
         for _ in range(num_frames):
-            heavy = math.sin(self._phase_heavy) * amp_heavy
-            light = math.sin(self._phase_light) * amp_light
+            heavy = sh * amp_heavy
+            light = sl * amp_light
             # Asymmetric blend gives distinct heavy-left / crisp-right VCM feel
-            vcm_l = math.tanh(heavy * 0.90 + light * 0.25)
-            vcm_r = math.tanh(heavy * 0.35 + light * 0.90)
-            frames.append((vcm_l, vcm_r))
-            self._phase_heavy = (self._phase_heavy + inc_heavy) % (2.0 * math.pi)
-            self._phase_light = (self._phase_light + inc_light) % (2.0 * math.pi)
+            append_f((tanh(heavy * 0.90 + light * 0.25), tanh(heavy * 0.35 + light * 0.90)))
+            sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
+            sl, cl = sl * dcl + cl * dsl, cl * dcl - sl * dsl
         return frames
 
 
@@ -132,6 +159,78 @@ class AudioToHapticsProcessor:
         self._lpf_right.reset()
         self._rumble_synth.reset()
 
+    def _process_audio_only(
+        self, stereo_frames: Sequence[tuple[float, float]]
+    ) -> list[tuple[float, float]]:
+        lpf_l, lpf_r = self._lpf_left, self._lpf_right
+        b0, b1, b2, a1, a2 = lpf_l._b0, lpf_l._b1, lpf_l._b2, lpf_l._a1, lpf_l._a2
+        lz1_0, lz2_0, rz1_0, rz2_0 = lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2
+        lz1, lz2, rz1, rz2 = lz1_0, lz2_0, rz1_0, rz2_0
+        gain, tanh, bound = self._config.haptics_gain, math.tanh, _FINITE_BOUND
+
+        vcm_out: list[tuple[float, float]] = []
+        append_v = vcm_out.append
+        for raw_l, raw_r in stereo_frames:
+            in_l = raw_l if -bound < raw_l < bound else 0.0
+            in_r = raw_r if -bound < raw_r < bound else 0.0
+            yl = b0 * in_l + lz1
+            lz1 = b1 * in_l - a1 * yl + lz2
+            lz2 = b2 * in_l - a2 * yl
+            yr = b0 * in_r + rz1
+            rz1 = b1 * in_r - a1 * yr + rz2
+            rz2 = b2 * in_r - a2 * yr
+            append_v((tanh(yl * gain), tanh(yr * gain)))
+
+        sb = _STATE_SAFE_BOUND
+        if not (-sb < lz1 < sb and -sb < lz2 < sb and -sb < rz1 < sb and -sb < rz2 < sb):
+            lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2 = lz1_0, lz2_0, rz1_0, rz2_0
+            return [
+                (
+                    tanh(lpf_l.process_sample(rl) * gain),
+                    tanh(lpf_r.process_sample(rr) * gain),
+                )
+                for rl, rr in stereo_frames
+            ]
+        lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2 = lz1, lz2, rz1, rz2
+        return vcm_out
+
+    def _process_audio_with_rumble(
+        self,
+        stereo_frames: Sequence[tuple[float, float]],
+        rumble_frames: list[tuple[float, float]],
+    ) -> list[tuple[float, float]]:
+        lpf_l, lpf_r = self._lpf_left, self._lpf_right
+        b0, b1, b2, a1, a2 = lpf_l._b0, lpf_l._b1, lpf_l._b2, lpf_l._a1, lpf_l._a2
+        lz1_0, lz2_0, rz1_0, rz2_0 = lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2
+        lz1, lz2, rz1, rz2 = lz1_0, lz2_0, rz1_0, rz2_0
+        gain, tanh, bound = self._config.haptics_gain, math.tanh, _FINITE_BOUND
+
+        vcm_out: list[tuple[float, float]] = []
+        append_v = vcm_out.append
+        for (raw_l, raw_r), (rum_l, rum_r) in zip(stereo_frames, rumble_frames, strict=True):
+            in_l = raw_l if -bound < raw_l < bound else 0.0
+            in_r = raw_r if -bound < raw_r < bound else 0.0
+            yl = b0 * in_l + lz1
+            lz1 = b1 * in_l - a1 * yl + lz2
+            lz2 = b2 * in_l - a2 * yl
+            yr = b0 * in_r + rz1
+            rz1 = b1 * in_r - a1 * yr + rz2
+            rz2 = b2 * in_r - a2 * yr
+            append_v((tanh(yl * gain + rum_l), tanh(yr * gain + rum_r)))
+
+        sb = _STATE_SAFE_BOUND
+        if not (-sb < lz1 < sb and -sb < lz2 < sb and -sb < rz1 < sb and -sb < rz2 < sb):
+            lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2 = lz1_0, lz2_0, rz1_0, rz2_0
+            return [
+                (
+                    tanh(lpf_l.process_sample(rl) * gain + rum_l),
+                    tanh(lpf_r.process_sample(rr) * gain + rum_r),
+                )
+                for (rl, rr), (rum_l, rum_r) in zip(stereo_frames, rumble_frames, strict=True)
+            ]
+        lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2 = lz1, lz2, rz1, rz2
+        return vcm_out
+
     def process_to_vcm_stereo(
         self,
         stereo_frames: Sequence[tuple[float, float]],
@@ -140,25 +239,24 @@ class AudioToHapticsProcessor:
         rumble_right: int = 0,
     ) -> list[tuple[float, float]]:
         """Extract VCM L/R float frames from stereo audio plus optional Rumble-to-VCM mix."""
-        rumble_frames = (
-            self._rumble_synth.synthesize(
-                len(stereo_frames), rumble_left, rumble_right, self._config.rumble_vcm_gain
+        n = len(stereo_frames)
+        if n == 0:
+            return []
+        has_rumble = self._config.rumble_to_vcm_enabled and (rumble_left > 0 or rumble_right > 0)
+        if not self._config.audio_to_haptics_enabled:
+            if not has_rumble:
+                return [(0.0, 0.0)] * n
+            rumble_frames = self._rumble_synth.synthesize(
+                n, rumble_left, rumble_right, self._config.rumble_vcm_gain
             )
-            if self._config.rumble_to_vcm_enabled and (rumble_left > 0 or rumble_right > 0)
-            else [(0.0, 0.0)] * len(stereo_frames)
+            tanh = math.tanh
+            return [(tanh(rl), tanh(rr)) for rl, rr in rumble_frames]
+        if not has_rumble:
+            return self._process_audio_only(stereo_frames)
+        rumble_frames = self._rumble_synth.synthesize(
+            n, rumble_left, rumble_right, self._config.rumble_vcm_gain
         )
-        vcm_out: list[tuple[float, float]] = []
-        for (raw_l, raw_r), (rum_l, rum_r) in zip(stereo_frames, rumble_frames, strict=True):
-            if self._config.audio_to_haptics_enabled:
-                in_l = raw_l if math.isfinite(raw_l) else 0.0
-                in_r = raw_r if math.isfinite(raw_r) else 0.0
-                bass_l = self._lpf_left.process_sample(in_l) * self._config.haptics_gain
-                bass_r = self._lpf_right.process_sample(in_r) * self._config.haptics_gain
-            else:
-                bass_l = 0.0
-                bass_r = 0.0
-            vcm_out.append((math.tanh(bass_l + rum_l), math.tanh(bass_r + rum_r)))
-        return vcm_out
+        return self._process_audio_with_rumble(stereo_frames, rumble_frames)
 
     def process_to_vcm_and_4ch_pcm16(
         self,
@@ -188,24 +286,57 @@ class AudioToHapticsProcessor:
         return pcm
 
 
+def _pack_i16_channel(
+    frames: Sequence[tuple[float, float]], idx: int, gain: float
+) -> array.array[int]:
+    bound = _FINITE_BOUND
+    rnd = round
+    if gain == 1.0:
+        return array.array(
+            "h",
+            (
+                rnd((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * 32767.0)
+                if -bound < s < bound
+                else 0
+                for s in (f[idx] for f in frames)
+            ),
+        )
+    return array.array(
+        "h",
+        (
+            rnd((1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)) * 32767.0)
+            if -bound < v < bound
+            else 0
+            for v in (f[idx] * gain if -bound < f[idx] < bound else 0.0 for f in frames)
+        ),
+    )
+
+
 def pack_4ch_pcm16(
     stereo_frames: Sequence[tuple[float, float]],
     vcm_frames: Sequence[tuple[float, float]],
     speaker_passthrough_gain: float = 1.0,
 ) -> bytes:
     """Interleave speaker stereo and VCM stereo float frames into 4-ch 16-bit PCM (0x0033)."""
-    out = bytearray(len(stereo_frames) * 8)
-    for idx, ((sp_l, sp_r), (v_l, v_r)) in enumerate(zip(stereo_frames, vcm_frames, strict=True)):
-        struct.pack_into(
-            "<4h",
-            out,
-            idx * 8,
-            _clamp_int16(sp_l * speaker_passthrough_gain),
-            _clamp_int16(sp_r * speaker_passthrough_gain),
-            _clamp_int16(v_l),
-            _clamp_int16(v_r),
+    n = len(stereo_frames)
+    if n != len(vcm_frames):
+        raise ValueError(
+            f"stereo_frames ({n}) and vcm_frames ({len(vcm_frames)}) must have equal length"
         )
-    return bytes(out)
+    if n == 0:
+        return b""
+    b = _FINITE_BOUND
+    gain = speaker_passthrough_gain if -b < speaker_passthrough_gain < b else 0.0
+    out_h = array.array("h")
+    out_h.frombytes(b"\x00" * (n * 8))
+    if gain != 0.0:
+        out_h[0::4] = _pack_i16_channel(stereo_frames, 0, gain)
+        out_h[1::4] = _pack_i16_channel(stereo_frames, 1, gain)
+    out_h[2::4] = _pack_i16_channel(vcm_frames, 0, 1.0)
+    out_h[3::4] = _pack_i16_channel(vcm_frames, 1, 1.0)
+    if sys.byteorder != "little":
+        out_h.byteswap()
+    return out_h.tobytes()
 
 
 def encode_bt_haptics_tlv(vcm_stereo_48k: Sequence[tuple[float, float]]) -> bytes:
@@ -216,20 +347,36 @@ def encode_bt_haptics_tlv(vcm_stereo_48k: Sequence[tuple[float, float]]) -> byte
             f"encode_bt_haptics_tlv expects exactly {expected_frames} stereo frames, "
             f"got {len(vcm_stereo_48k)}"
         )
-    out = bytearray(BT_HAPTICS_TLV_PAYLOAD_SIZE)
-    for i in range(BT_HAPTICS_STEREO_SAMPLES):
-        start = i * BT_HAPTICS_DECIMATION
-        chunk = vcm_stereo_48k[start : start + BT_HAPTICS_DECIMATION]
-        avg_l = sum(frame[0] for frame in chunk) / BT_HAPTICS_DECIMATION
-        avg_r = sum(frame[1] for frame in chunk) / BT_HAPTICS_DECIMATION
-        struct.pack_into("<2b", out, i * 2, _clamp_int8(avg_l), _clamp_int8(avg_r))
-    return bytes(out)
+    vals: list[int] = []
+    append_v = vals.append
+    bound = _FINITE_BOUND
+    rnd = round
+    inv_dec = 1.0 / BT_HAPTICS_DECIMATION
+    for start in range(0, expected_frames, BT_HAPTICS_DECIMATION):
+        sum_l = 0.0
+        sum_r = 0.0
+        for lv, rv in vcm_stereo_48k[start : start + BT_HAPTICS_DECIMATION]:
+            sum_l += lv
+            sum_r += rv
+        avg_l = sum_l * inv_dec
+        avg_r = sum_r * inv_dec
+        if -bound < avg_l < bound:
+            cl_l = 1.0 if avg_l > 1.0 else (-1.0 if avg_l < -1.0 else avg_l)
+            append_v(rnd(cl_l * 127.0))
+        else:
+            append_v(0)
+        if -bound < avg_r < bound:
+            cl_r = 1.0 if avg_r > 1.0 else (-1.0 if avg_r < -1.0 else avg_r)
+            append_v(rnd(cl_r * 127.0))
+        else:
+            append_v(0)
+    return _BT_TLV_STRUCT.pack(*vals)
 
 
 def _clamp_unit_sample(value: float) -> float:
-    if not math.isfinite(value):
+    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
         return 0.0
-    return max(-1.0, min(1.0, value))
+    return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
 
 
 def resample_16_to_15(
@@ -238,18 +385,19 @@ def resample_16_to_15(
     """Linearly resample 512 stereo frames to 480 stereo frames (exact 16:15 = 512/480 grid)."""
     if len(stereo_512) != 512:
         raise ValueError(f"resample_16_to_15 expects exactly 512 frames, got {len(stereo_512)}")
-    out: list[tuple[float, float]] = []
-    step = 512.0 / 480.0
-    for idx in range(480):
-        pos = idx * step
-        lo = int(pos)
-        hi = min(lo + 1, 511)
-        frac = pos - lo
-        l0_raw, r0_raw = stereo_512[lo]
-        l1_raw, r1_raw = stereo_512[hi]
-        l0 = _clamp_unit_sample(l0_raw)
-        r0 = _clamp_unit_sample(r0_raw)
-        l1 = _clamp_unit_sample(l1_raw)
-        r1 = _clamp_unit_sample(r1_raw)
-        out.append((l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac))
-    return out
+    bound = _FINITE_BOUND
+    clean_l = [
+        (1.0 if lv > 1.0 else (-1.0 if lv < -1.0 else lv)) if -bound < lv < bound else 0.0
+        for lv, _ in stereo_512
+    ]
+    clean_r = [
+        (1.0 if rv > 1.0 else (-1.0 if rv < -1.0 else rv)) if -bound < rv < bound else 0.0
+        for _, rv in stereo_512
+    ]
+    return [
+        (
+            clean_l[lo] + (clean_l[hi] - clean_l[lo]) * frac,
+            clean_r[lo] + (clean_r[hi] - clean_r[lo]) * frac,
+        )
+        for lo, hi, frac in _RESAMPLE_16_TO_15_TABLE
+    ]

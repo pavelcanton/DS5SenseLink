@@ -10,7 +10,7 @@ import logging
 import socket
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from typing import Any, Literal
 
@@ -37,6 +37,7 @@ MAX_UDP_DRAIN_PER_TICK = 64
 AC_SHM_NAME = r"Local\acpmf_physics"
 AC_EVO_SHM_NAME = r"Local\acevo_pmf_physics"
 _FILE_MAP_READ = 0x0004
+_ABSENT_SHM_PROBE_INTERVAL_S = 0.5  # ~2 Hz probe when racing sim is not running
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,38 @@ def _get_kernel32_shm() -> Any:
     return k32
 
 
+@functools.lru_cache(maxsize=1)
+def _get_winmm_timer() -> Any:
+    """Return cached winmm WinDLL for scoped 1 ms timer resolution on Windows 10."""
+    winmm = ctypes.WinDLL("winmm", use_last_error=True)
+    winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+    winmm.timeBeginPeriod.restype = wintypes.UINT
+    winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+    winmm.timeEndPeriod.restype = wintypes.UINT
+    return winmm
+
+
+@contextlib.contextmanager
+def _scoped_winmm_timer_period(period_ms: int = 1) -> Iterator[bool]:
+    """Request scoped 1 ms Windows multimedia timer only while 60 Hz polling is active."""
+    if sys.platform != "win32":
+        yield False
+        return
+    winmm: Any = None
+    acquired = False
+    try:
+        winmm = _get_winmm_timer()
+        acquired = int(winmm.timeBeginPeriod(period_ms)) == 0
+    except OSError as exc:
+        logger.debug("winmm timeBeginPeriod(%d) skipped: %s", period_ms, exc)
+    try:
+        yield acquired
+    finally:
+        if acquired and winmm is not None:
+            with contextlib.suppress(OSError):
+                winmm.timeEndPeriod(period_ms)
+
+
 def read_win32_shared_memory(name: str, size: int) -> bytes | None:
     """Strictly read-only Win32 OpenFileMappingW reader (never creates a phantom mapping)."""
     if sys.platform != "win32":
@@ -80,6 +113,76 @@ def read_win32_shared_memory(name: str, size: int) -> bytes | None:
         if view:
             k32.UnmapViewOfFile(view)
         k32.CloseHandle(handle)
+
+
+class _PersistentWin32ShmView:
+    """Persistent read-only Win32 SHM view cache with 2 Hz absent-mapping probe throttle."""
+
+    def __init__(
+        self,
+        name: str,
+        size: int,
+        *,
+        absent_probe_interval_s: float = _ABSENT_SHM_PROBE_INTERVAL_S,
+    ) -> None:
+        self._name = name
+        self._size = size
+        self._absent_probe_interval_s = max(0.0, absent_probe_interval_s)
+        self._handle: int | None = None
+        self._view: int | None = None
+        self._next_probe_at: float = 0.0
+
+    @property
+    def is_mapped(self) -> bool:
+        return self._view is not None
+
+    def _open_view(self, k32: Any) -> bool:
+        handle = int(k32.OpenFileMappingW(_FILE_MAP_READ, False, self._name) or 0)
+        if not handle:
+            return False
+        view = int(k32.MapViewOfFile(handle, _FILE_MAP_READ, 0, 0, self._size) or 0)
+        if not view:
+            k32.CloseHandle(handle)
+            return False
+        self._handle = handle
+        self._view = view
+        return True
+
+    def read(self, *, now: float | None = None) -> bytes | None:
+        """Read bytes from cached mapping or probe at ~2 Hz when sim mapping is absent."""
+        if sys.platform != "win32":
+            return None
+        k32 = _get_kernel32_shm()
+        view = self._view
+        if view is None:
+            ts = time.monotonic() if now is None else now
+            if ts < self._next_probe_at:
+                return None
+            if not self._open_view(k32) or self._view is None:
+                self._next_probe_at = ts + self._absent_probe_interval_s
+                return None
+            view = self._view
+        try:
+            return ctypes.string_at(view, self._size)
+        except (OSError, ValueError) as exc:
+            logger.debug("Persistent SHM read error for %s, resetting view: %s", self._name, exc)
+            self.close()
+            return None
+
+    def close(self) -> None:
+        """Unmap view and close handle cleanly."""
+        view, handle = self._view, self._handle
+        self._view = None
+        self._handle = None
+        if sys.platform != "win32" or (view is None and handle is None):
+            return
+        k32 = _get_kernel32_shm()
+        if view is not None:
+            with contextlib.suppress(OSError):
+                k32.UnmapViewOfFile(view)
+        if handle is not None:
+            with contextlib.suppress(OSError):
+                k32.CloseHandle(handle)
 
 
 def drain_udp_socket(sock: socket.socket, max_packets: int = MAX_UDP_DRAIN_PER_TICK) -> list[bytes]:
@@ -118,6 +221,11 @@ class TelemetryManager:
         self._bound_ports: dict[str, int] = {}
         self._sockets: dict[str, socket.socket] = {}
         self._shm_reader = shm_reader
+        self._use_persistent_shm: bool = shm_reader is read_win32_shared_memory
+        self._shm_views: dict[str, _PersistentWin32ShmView] = {
+            "ac_acc": _PersistentWin32ShmView(AC_SHM_NAME, AC_PHYSICS_FULL_LEN),
+            "ac_evo": _PersistentWin32ShmView(AC_EVO_SHM_NAME, AC_PHYSICS_FULL_LEN),
+        }
         self._f1_assembler = F1TelemetryAssembler()
         self._running = False
         self._task: asyncio.Task[None] | None = None
@@ -142,7 +250,7 @@ class TelemetryManager:
         return dict(self._bound_ports)
 
     async def start(self, poll_hz: float = 60.0) -> dict[str, Any]:
-        """Bind loopback UDP telemetry sockets and begin polling loop."""
+        """Bind loopback UDP telemetry sockets and begin deadline-paced polling loop."""
         if self._running:
             return self.get_status()
         self._bind_warnings.clear()
@@ -152,7 +260,7 @@ class TelemetryManager:
         return self.get_status()
 
     async def stop(self) -> None:
-        """Stop telemetry polling and close all UDP sockets."""
+        """Stop telemetry polling and close all UDP sockets & persistent SHM views."""
         self._running = False
         if self._task is not None and not self._task.done():
             self._task.cancel()
@@ -164,6 +272,8 @@ class TelemetryManager:
                 sock.close()
         self._sockets.clear()
         self._bound_ports.clear()
+        for view in self._shm_views.values():
+            view.close()
 
     def _open_udp_sockets(self) -> None:
         for name, port in self._ports.items():
@@ -180,9 +290,17 @@ class TelemetryManager:
                 self._bind_warnings.append(f"{name}:{port} ({exc})")
 
     async def _poll_loop(self, interval_s: float) -> None:
-        while self._running:
-            self.poll_once()
-            await asyncio.sleep(interval_s)
+        with _scoped_winmm_timer_period(1):
+            next_tick = time.perf_counter()
+            while self._running:
+                self.poll_once()
+                next_tick += interval_s
+                now = time.perf_counter()
+                delay = next_tick - now
+                if delay <= -3.0 * interval_s:
+                    next_tick = now
+                    delay = 0.0
+                await asyncio.sleep(delay if delay > 0.0 else 0.0)
 
     def _dispatch_frame(self, frame: TelemetryFrame) -> OutputCommand:
         self._last_frame = frame
@@ -247,18 +365,26 @@ class TelemetryManager:
         self._dispatch_frame(pause_frame)
         return pause_frame
 
+    def _read_sim_shm(self, src: str, shm_name: str) -> bytes | None:
+        if self._use_persistent_shm:
+            return self._shm_views[src].read()
+        return self._shm_reader(shm_name, AC_PHYSICS_FULL_LEN)
+
     def _poll_shared_memory(self) -> TelemetryFrame | None:
         for src, shm_name, parser in (
             ("ac_acc", AC_SHM_NAME, parse_ac_physics),
             ("ac_evo", AC_EVO_SHM_NAME, parse_ac_evo_physics),
         ):
-            raw = self._shm_reader(shm_name, AC_PHYSICS_FULL_LEN)
+            raw = self._read_sim_shm(src, shm_name)
             if raw is None or len(raw) < 4:
                 if self._last_ac_pkt_id[src] > 0:
                     return self._emit_ac_pause(src)
                 continue
             pkt_id = int.from_bytes(raw[:4], "little", signed=True)
             if pkt_id <= 0:
+                if self._use_persistent_shm:
+                    # Release refcount while sim is paused/exiting so kernel section can close
+                    self._shm_views[src].close()
                 if self._last_ac_pkt_id[src] > 0:
                     return self._emit_ac_pause(src)
                 continue

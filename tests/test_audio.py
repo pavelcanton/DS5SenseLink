@@ -187,6 +187,16 @@ class TestAudioToHapticsAndBtTlv:
         raw_i16 = pack_render_frames(bad_stereo, bad_vcm, pcm_fmt, speaker_gain=math.inf)
         assert struct.unpack("<4h", raw_i16) == (0, 0, 0, 0)
 
+        # Empty input, 6-ch stride, and non-zero speaker_gain paths
+        assert pack_render_frames([], [], f32_fmt) == b""
+        fmt6_f32 = WasapiRenderFormat(6, 48_000, 32, "float32")
+        fmt6_i16 = WasapiRenderFormat(6, 48_000, 16, "pcm16")
+        raw6_f32 = pack_render_frames([(0.5, -0.5)], [(0.25, -0.25)], fmt6_f32, speaker_gain=0.5)
+        assert struct.unpack("<6f", raw6_f32) == pytest.approx((0.25, -0.25, 0.25, -0.25, 0.0, 0.0))
+        raw6_i16 = pack_render_frames([(0.5, -0.5)], [(0.25, -0.25)], fmt6_i16, speaker_gain=0.5)
+        v6 = struct.unpack("<6h", raw6_i16)
+        assert v6[4:] == (0, 0) and v6[0] > 8000 and v6[1] < -8000
+
 
 @pytest.mark.unit
 class TestLoopbackAndBase64Audio:
@@ -262,6 +272,28 @@ class TestLoopbackAndBase64Audio:
         corrupt = base64.b64encode(b"RIFF\x10\x00\x00\x00WAVEbad!").decode("ascii")
         with pytest.raises(ValueError, match="Invalid WAV"):
             decode_base64_audio(corrupt)
+
+        # 8-bit stereo WAV & 24-bit mono WAV fast paths
+        buf8s = io.BytesIO()
+        with wave.open(buf8s, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(1)
+            wf.setframerate(48_000)
+            wf.writeframes(bytes([0, 255, 128, 128]))
+        dec8s = decode_base64_audio(base64.b64encode(buf8s.getvalue()).decode("ascii"))
+        assert len(dec8s.stereo_frames) == 2
+        assert dec8s.stereo_frames[0][0] == pytest.approx(-1.0, abs=1e-2)
+        assert dec8s.stereo_frames[0][1] == pytest.approx(1.0, abs=1e-2)
+
+        buf24m = io.BytesIO()
+        with wave.open(buf24m, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(3)
+            wf.setframerate(48_000)
+            wf.writeframes((4_194_304).to_bytes(3, "little", signed=True))
+        dec24m = decode_base64_audio(base64.b64encode(buf24m.getvalue()).decode("ascii"))
+        assert len(dec24m.stereo_frames) == 1
+        assert dec24m.stereo_frames[0] == pytest.approx((0.5, 0.5), abs=1e-4)
 
     def test_wave_format_extensible_4ch_header(self) -> None:
         hdr = build_wave_format_extensible_4ch(48_000)

@@ -144,7 +144,7 @@ class TestProtocolAndTelemetryFuzzProperties:
             bt_raw[0] = 0x31
             bt_good = append_bt_crc32(bt_raw, seed=BT_CRC_SEED_INPUT)
             subtype = bt_raw[1] & 0x0F
-            if subtype in (0x01, 0x02):
+            if subtype in (0x00, 0x01, 0x02):
                 st_bt = parse_bt_input_report(bt_good, verify_crc=True)
                 if isinstance(st_bt, InputState):
                     assert 0 <= st_bt.battery_percent <= 100

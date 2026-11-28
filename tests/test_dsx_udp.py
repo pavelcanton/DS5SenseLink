@@ -628,3 +628,74 @@ def test_dsx_udp_live_loopback_bound_port_and_overflow_resilience() -> None:
             assert server.bound_port is None and not server.is_running
 
     asyncio.run(_run())
+
+
+@pytest.mark.integration
+def test_dsx_udp_server_offloads_type10_audio_off_event_loop_and_coalesces() -> None:
+    import time
+
+    def _make_large_u8_mono_wav_b64(num_samples: int = 32_000) -> str:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(1)
+            wf.setframerate(48_000)
+            wf.writeframes(bytes([128 + ((i * 7) % 100 - 50) for i in range(num_samples)]))
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    async def _run() -> None:
+        engine, _ = _make_engine()
+        server = DsxUdpServer(engine, host="127.0.0.1", port=0)
+        await server.start()
+        try:
+            large_b64 = _make_large_u8_mono_wav_b64(32_000)
+            pkt = json.dumps(
+                {"Instructions": [{"Type": 10, "Parameters": [0, large_b64]}]}
+            ).encode("utf-8")
+            assert len(pkt) <= MAX_UDP_PACKET_BYTES
+
+            # Enqueue burst of 3 large Type 10 packets: handle_datagram MUST return in <20ms!
+            t0 = time.perf_counter()
+            for _ in range(3):
+                server.handle_datagram(pkt, ("127.0.0.1", 55000))
+            loop_block_ms = (time.perf_counter() - t0) * 1000.0
+            assert loop_block_ms < 25.0
+
+            # Wait for background worker to finish processing DSP
+            for _ in range(50):
+                rms = engine.get_snapshot()["audio"]["vcm_rms"]
+                if rms[0] > 0.0 or rms[1] > 0.0:
+                    break
+                await asyncio.sleep(0.01)
+            assert engine.get_snapshot()["audio"]["vcm_rms"][0] > 0.0
+
+            # Malformed Type 10 payload over live server is caught cleanly inside worker
+            bad_pkt = json.dumps(
+                {"Instructions": [{"Type": 10, "Parameters": [0, "!!!bad-base64!!!"]}]}
+            ).encode("utf-8")
+            server.handle_datagram(bad_pkt, ("127.0.0.1", 55001))
+            if server._audio_worker_task is not None:
+                await server._audio_worker_task
+            assert server.is_running is True
+
+            # Empty Type 10 payload fails fast synchronously
+            empty_pkt = json.dumps({"Instructions": [{"Type": 10, "Parameters": [0, ""]}]}).encode()
+            server.handle_datagram(empty_pkt, ("127.0.0.1", 55002))
+            assert server.get_stats()["packets_rejected"] >= 1
+
+            # Stop while an audio worker task is in flight cancels cleanly
+            server.handle_datagram(pkt, ("127.0.0.1", 55003))
+        finally:
+            await server.stop()
+            assert server._audio_worker_task is None
+
+    asyncio.run(_run())
+
+    # Synchronous handle_datagram (no running event loop) processes Type 10 synchronously
+    sync_eng, _ = _make_engine()
+    sync_srv = DsxUdpServer(sync_eng, host="127.0.0.1", port=0)
+    sync_pkt = json.dumps(
+        {"Instructions": [{"Type": 10, "Parameters": [0, _make_test_wav_b64()]}]}
+    ).encode("utf-8")
+    sync_srv.handle_datagram(sync_pkt, ("127.0.0.1", 55004))
+    assert sync_eng.get_snapshot()["audio"]["vcm_rms"][0] > 0.0

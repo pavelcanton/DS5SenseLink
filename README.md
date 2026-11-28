@@ -8,7 +8,7 @@
 [![Status: v0.2.0-beta](https://img.shields.io/badge/Status-v0.2.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.2.0-beta)
 
 > [!NOTE]
-> **Статус `v0.2.0-beta`:** Программная часть, USB/BT HID-протокол DualSense и CRC-32, WASAPI loopback-захват и потоковый рендер, парсеры Racing Telemetry, безопасность и откат Mod Hub, локальная защита Web UI (только loopback, CSP/CSRF/CSWSH) и живой 9-вкладочный интерфейс проверены (**284 теста пройдено, покрытие 99.7% строк / 99.0% веток, 0 находок Semgrep, постоянный property-fuzz набор**). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты с реальных контроллеров и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Статус `v0.2.0-beta`:** Программная часть, USB/BT HID-протокол DualSense и CRC-32, WASAPI loopback-захват и потоковый рендер, парсеры Racing Telemetry, безопасность и откат Mod Hub, локальная защита Web UI (только loopback, CSP/CSRF/CSWSH) и живой 9-вкладочный интерфейс проверены (**300 тестов пройдено, покрытие 99.3% строк / 97.7% веток, 0 находок Semgrep, постоянный property-fuzz набор**). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты с реальных контроллеров и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="DualSense Bridge — локальная Web-панель (вкладка Контроллер и Связь, Mock-симулятор)" width="100%" />
@@ -92,7 +92,7 @@ py run.py serve --mock
   - **Read-Only Сканер установленных игр (`core/game_scanner.py`)**: только чтение Steam `libraryfolders.vdf` / `appmanifest_*.acf`, манифестов Epic `.item` и реестра Rockstar — без каких-либо изменений в папках игр.
 - **Комплаентный Mod Hub (`mods/`, `data/mods_catalog.json`)**:
   - **25 записей** (`21` Tier 1 GitHub Releases, включая прошивку `awalol/DS5Dongle v0.8.0 .uf2`, моды RDR2/GTA V/Control/Dead Space/DOOM/SH2 и загрузчики ScriptHook/LemonUI/ASI Loader + `4` Tier 2 NexusMods) с выбором **галочками** для пакетной загрузки.
-  - Строгий **HTTPS-allowlist** (`github.com`, `api.github.com`, `objects/release-assets.githubusercontent.com`, `api.nexusmods.com`, `*.nexus-cdn.com`), проверка контрольных сумм **SHA-256 / `SHA256SUMS` / `.sha256`**, блокировка **Zip-Slip**, POSIX-симлинков, case-коллизий NTFS, зарезервированных имён Windows и zip-бомб.
+  - Строгий **HTTPS-allowlist** (`github.com`, `api.github.com`, `objects/release-assets.githubusercontent.com`, `api.nexusmods.com`, `*.nexus-cdn.com`), проверка контрольных сумм **SHA-256 / `SHA256SUMS` / `.sha256` / нативного `assets[].digest` GitHub** (транспортная целостность CDN; при задании `pinned_sha256` также защищает от перезаписи изменяемых тегов), блокировка **Zip-Slip**, POSIX-симлинков, case-коллизий NTFS, зарезервированных имён Windows и zip-бомб.
   - Автоматический **бэкап перезаписываемых файлов и откат (Rollback) в 1 клик**; установщики `.exe`, архивы `.rar` и прошивки `.uf2` только сохраняются в `downloads/mods/` и **никогда не запускаются автоматически**.
   - **Комплаентный NexusMods-поток**: официальные ссылки в 1 клик + локальный импорт `.zip` в панель, либо опциональный эфемерный **Premium API Key** только на текущую сессию (никогда не записывается на диск и не попадает в манифесты/логи).
 - **Live Audio-to-Haptics и Click-Proof Mic DSP (`audio/`)**:
@@ -123,13 +123,29 @@ py run.py serve --mock
 
 ---
 
+## Устранение неполадок (Windows 10 / 11)
+
+- **`py` vs `python` и виртуальное окружение (`.venv`):** На Windows рекомендуется запускать через лаунчер `py` и изолировать зависимости:
+  ```powershell
+  py -3.13 -m venv .venv
+  .\.venv\Scripts\Activate.ps1
+  python -m pip install -e .
+  ```
+- **Команда `dualsense-bridge` не найдена в `PATH`:** Запускайте напрямую через `py -m dualsense_bridge ...` или `py run.py ...` (команды `py run.py doctor` и `py run.py probe-hid` работают полностью на стандартной библиотеке даже до `pip install`).
+- **Баг «USB после Bluetooth» (тихая аудио-хаптика по кабелю):** Если DualSense ранее был подключён по Bluetooth, а затем воткнут по USB-C, прошивка Sony может не поднять 4-канальное USB-аудиоустройство. **Решение:** зажмите кнопку **PS на 10 секунд** до полного выключения геймпада, затем снова подключите кабель USB-C и проверьте `py run.py doctor` / `py run.py probe-hid`.
+- **Конфликт HID со Steam Input / DS4Windows / HidHide:** Если физический HID-интерфейс не открывается (`Access Denied` / занят) или в играх двоятся нажатия, отключите Steam Input для контроллеров PlayStation для нужной игры, закройте DS4Windows или добавьте Python / DualSense Bridge в исключения **HidHide**.
+- **Запрос брандмауэра Windows (UDP `6969` / гоночная телеметрия):** DSX UDP (`6969`) и приёмники Forza (`5300`), F1 (`20777`), BeamNG (`4444`) слушают **только `127.0.0.1` (loopback)** и не открывают порты в локальную сеть или интернет.
+
+---
+
 ## Разработка и тесты
 
 ```powershell
 py -m pip install -e ".[dev]"
-py -m pytest -q
+py -m pytest -q --cov-branch --cov-fail-under=95
+py -m pytest -q --no-cov tests/test_fuzz_properties.py
 py -m ruff check src tests run.py
-py -m mypy --strict src run.py
+py -m mypy --strict --explicit-package-bases src tests run.py
 node --check src/dualsense_bridge/web/static/app.js
 node --check src/dualsense_bridge/web/static/panels.js
 ```

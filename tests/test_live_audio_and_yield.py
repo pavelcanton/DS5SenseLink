@@ -25,7 +25,12 @@ from tests.test_win32_hid import _make_libs
 from dualsense_bridge.audio import wasapi_com, wasapi_ctypes
 from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsConfig
-from dualsense_bridge.audio.live_stream import LiveAudioHapticsWorker, resample_stereo_linear
+from dualsense_bridge.audio.live_stream import (
+    BtHapticsSink,
+    LiveAudioHapticsWorker,
+    LiveHapticsStatus,
+    resample_stereo_linear,
+)
 from dualsense_bridge.audio.wasapi_ctypes import (
     AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -113,6 +118,10 @@ class _FakePhysicalTransport:
     def read_input(self, timeout_ms: int = 16) -> InputState | None:
         del timeout_ms
         return InputState()
+
+    def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
+        del max_drain
+        return self.read_input(timeout_ms=timeout_ms)
 
     def send_output(self, command: OutputCommand) -> bytes:
         self.sent_commands.append(command)
@@ -1270,3 +1279,242 @@ def test_extended_web_api_mods_live_telemetry_guide_and_policy(
                 await engine.stop()
 
     asyncio.run(_run())
+
+
+@pytest.mark.integration
+class TestHotplugAsyncFlushAndSnapshotOptimizations:
+    def test_hotplug_reconnect_wake_resync_read_latest_and_skip_idle_snapshot(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.core import engine as engine_mod
+
+        class _SpyLiveHaptics(LiveAudioHapticsWorker):
+            def __init__(self) -> None:
+                super().__init__(
+                    capture_factory=_FakeCaptureSource, usb_render_factory=_FakeUsbRenderSink
+                )
+                self.reconfig_calls: list[tuple[str, bool, bool]] = []
+
+            def reconfigure_transport(
+                self,
+                *,
+                connection_mode: str,
+                bt_sink: BtHapticsSink | None,
+                connected: bool,
+            ) -> LiveHapticsStatus:
+                self.reconfig_calls.append((connection_mode, bt_sink is not None, connected))
+                return self.get_status()
+
+        class _FakeHotplugTransport(_FakePhysicalTransport):
+            def __init__(self, dev: DeviceInfo) -> None:
+                super().__init__(dev.connection_mode)
+                self._info = dev
+                self._connected = False
+                self.latest_calls = 0
+                self.next_input: InputState | None = InputState(lx=77, r2=111)
+
+            def open(self) -> None:
+                self._connected = True
+
+            def close(self) -> None:
+                self._connected = False
+
+            def read_latest_input(
+                self, timeout_ms: int = 4, max_drain: int = 64
+            ) -> InputState | None:
+                del timeout_ms, max_drain
+                self.latest_calls += 1
+                return self.next_input
+
+        async def _run() -> None:
+            usb_dev = DeviceInfo(
+                r"\\?\hid#vid_054c&pid_0ce6#1", SONY_VID, DUALSENSE_PID, "DS5", "usb"
+            )
+            bt_dev = DeviceInfo(
+                r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}",
+                SONY_VID,
+                DUALSENSE_PID,
+                "DS5 BT",
+                "bluetooth",
+            )
+            discovered: list[DeviceInfo] = [usb_dev]
+            created_txs: list[_FakeHotplugTransport] = []
+
+            def _make_tx(dev: DeviceInfo) -> _FakeHotplugTransport:
+                tx = _FakeHotplugTransport(dev)
+                created_txs.append(tx)
+                return tx
+
+            monkeypatch.setattr(
+                engine_mod, "enumerate_dualsense_hid_devices", lambda: list(discovered)
+            )
+            monkeypatch.setattr(engine_mod, "Win32HidTransport", _make_tx)
+
+            # 1. explicit_mock=True MUST NEVER upgrade out of mock!
+            explicit_mock = MockDualSenseTransport(wire_mode="usb")
+            explicit_eng = DualSenseWorkbenchEngine(
+                explicit_mock,
+                profile_dir=tmp_path / "p_exp",
+                game_detector=GameDetector(probe=_FakeProcessProbe()),
+                explicit_mock=True,
+            )
+            explicit_eng._discovery_interval_s = 0.0
+            explicit_eng._last_discovery_monotonic = 0.0
+            await explicit_eng.start(poll_hz=100.0)
+            await asyncio.sleep(0.04)
+            assert explicit_eng.is_mock is True
+            assert created_txs == []
+            await explicit_eng.stop()
+
+            # 2. explicit_mock=False upgrades mock -> USB, triggers yield & notifies worker
+            spy_live = _SpyLiveHaptics()
+            probe = _FakeProcessProbe("tlou-i.exe")
+            auto_mock = MockDualSenseTransport(wire_mode="usb")
+            eng = DualSenseWorkbenchEngine(
+                auto_mock,
+                profile_dir=tmp_path / "p_auto",
+                game_detector=GameDetector(probe=probe),
+                live_haptics=spy_live,
+                explicit_mock=False,
+            )
+            eng._discovery_interval_s = 0.0
+            eng._last_discovery_monotonic = 0.0
+            eng._wake_resync_silence_s = 0.03
+
+            def _eff_mode() -> ConnectionMode:
+                return eng.effective_connection_mode
+
+            # Verify _run_loop skips get_snapshot() when there are 0 subscribers!
+            snap_calls = 0
+            orig_get_snap = eng.get_snapshot
+
+            def _counting_snap(*, now: float | None = None) -> dict[str, Any]:
+                nonlocal snap_calls
+                snap_calls += 1
+                return orig_get_snap(now=now)
+
+            monkeypatch.setattr(eng, "get_snapshot", _counting_snap)
+
+            await eng.start(poll_hz=120.0)
+            try:
+                for _ in range(40):
+                    if not eng.is_mock:
+                        break
+                    await asyncio.sleep(0.01)
+                assert eng.is_mock is False
+                assert len(created_txs) == 1
+                usb_tx = created_txs[0]
+                assert _eff_mode() == "usb"
+                assert usb_tx.latest_calls >= 1
+                assert snap_calls == 0  # Zero subscribers -> zero _run_loop get_snapshot() calls!
+                assert spy_live.reconfig_calls
+                assert spy_live.reconfig_calls[-1] == ("usb", False, True)
+
+                # Attach subscriber -> get_snapshot() resumes broadcasting
+                q = eng.subscribe()
+                await asyncio.sleep(0.03)
+                assert snap_calls >= 1 and not q.empty()
+                eng.unsubscribe(q)
+
+                # Simulate DS5Dongle sleep -> wake (>= 3.0s, shortened to 0.03s for fast test)
+                probe.exe = None  # leave native_usb_yield so flush happens
+                await asyncio.sleep(0.03)
+                eng.tick(poll_game=True, read_transport=False)
+                usb_tx.next_input = None
+                await asyncio.sleep(0.05)
+                sent_before_wake = len(usb_tx.sent_commands)
+                usb_tx.next_input = InputState(lx=199, r2=88)
+                for _ in range(30):
+                    if len(usb_tx.sent_commands) > sent_before_wake:
+                        break
+                    await asyncio.sleep(0.01)
+                assert len(usb_tx.sent_commands) > sent_before_wake
+
+                # Mid-session disconnect + reconnect over BT updates yield & reconfigures worker
+                probe.exe = "tlou-i.exe"
+                discovered[:] = [bt_dev]
+                usb_tx.close()
+                for _ in range(40):
+                    if _eff_mode() == "bluetooth":
+                        break
+                    await asyncio.sleep(0.01)
+                assert _eff_mode() == "bluetooth"
+                assert eng.is_yielding_hid is False  # BT does not native_usb_yield TLOU!
+                assert any(c == ("bluetooth", False, True) for c in spy_live.reconfig_calls)
+            finally:
+                await eng.stop()
+
+        asyncio.run(_run())
+
+    def test_flush_output_async_coalescing_errors_and_telemetry_dedup(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        from dualsense_bridge.core._hid_async import discover_and_open_hid_transport
+
+        class _SlowPhysicalTransport(_FakePhysicalTransport):
+            def __init__(self) -> None:
+                super().__init__("bluetooth")
+                self.fail = False
+
+            def send_output(self, command: OutputCommand) -> bytes:
+                time.sleep(0.025)
+                if self.fail:
+                    raise OSError("BT HID disconnected")
+                return super().send_output(command)
+
+        class _FailOpenTx(_FakePhysicalTransport):
+            def __init__(self, dev: DeviceInfo) -> None:
+                super().__init__(dev.connection_mode)
+
+            def open(self) -> None:
+                raise OSError("HID busy")
+
+        # discover_and_open_hid_transport skips busy devices cleanly
+        busy_dev = DeviceInfo(r"\\?\hid#busy", SONY_VID, DUALSENSE_PID, "Busy", "usb")
+        assert discover_and_open_hid_transport(lambda: [busy_dev], _FailOpenTx) is None
+
+        async def _run() -> None:
+            # 1. Mock fast path + yielded fast path
+            mock = MockDualSenseTransport(wire_mode="usb")
+            mock.open()
+            mock_eng = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "p_m")
+            raw_m = await mock_eng.flush_output_async(note="mock_fast")
+            assert len(raw_m) == 48
+
+            # 2. Telemetry deduplication: repeated identical frames send only 1 report!
+            before_tel = len(mock.sent_reports)
+            mock_eng.simulate_telemetry("forza", is_race_on=True, brake=0.5, speed_kmh=120.0)
+            assert len(mock.sent_reports) == before_tel + 1
+            mock_eng.simulate_telemetry("forza", is_race_on=True, brake=0.5, speed_kmh=120.0)
+            assert len(mock.sent_reports) == before_tel + 1
+
+            # 3. Physical HID single-slot coalescing under slow writes
+            slow_tx = _SlowPhysicalTransport()
+            phys_eng = DualSenseWorkbenchEngine(slow_tx, profile_dir=tmp_path / "p_phys")
+            t0 = time.perf_counter()
+            results = await asyncio.gather(
+                *(phys_eng.flush_output_async(note=f"burst_{i}") for i in range(8))
+            )
+            elapsed = time.perf_counter() - t0
+            assert len(results) == 8 and all(len(r) == 48 for r in results)
+            # Coalesced: 8 concurrent requests trigger at most 2 physical writes, NOT 8!
+            assert len(slow_tx.sent_commands) <= 2
+            assert elapsed < 0.18
+
+            # 4. OSError propagates cleanly to waiters & background telemetry flush swallows OSError
+            slow_tx.fail = True
+            with pytest.raises(OSError, match="BT HID disconnected"):
+                await phys_eng.flush_output_async(note="fail_test")
+            phys_eng.simulate_telemetry("forza", is_race_on=True, brake=0.9, speed_kmh=210.0)
+            await asyncio.sleep(0.04)
+
+            # 5. Cancelling pending flush on stop() leaves zero leaked tasks
+            slow_tx.fail = False
+            pending_task = asyncio.create_task(phys_eng.flush_output_async(note="cancel_me"))
+            await asyncio.sleep(0.005)
+            await phys_eng.stop()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pending_task
+            await mock_eng.stop()
+
+        asyncio.run(_run())

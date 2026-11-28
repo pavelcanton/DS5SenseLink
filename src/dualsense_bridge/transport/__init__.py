@@ -2,21 +2,33 @@
 
 from __future__ import annotations
 
+import logging
+
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport
 from dualsense_bridge.transport.win32_hid import Win32HidTransport, enumerate_dualsense_hid_devices
+
+logger = logging.getLogger(__name__)
 
 
 def open_transport(
     *, prefer_mock: bool = False, mock_wire_mode: ConnectionMode = "usb"
 ) -> ControllerTransport:
-    """Open the first physical DualSense controller, or fall back to MockDualSenseTransport."""
+    """Open the first usable physical DualSense controller, or fall back to Mock."""
     if not prefer_mock:
-        devices = enumerate_dualsense_hid_devices()
-        if devices:
-            transport: ControllerTransport = Win32HidTransport(devices[0])
-            transport.open()
-            return transport
+        for dev in enumerate_dualsense_hid_devices():
+            transport: ControllerTransport = Win32HidTransport(dev)
+            try:
+                transport.open()
+                return transport
+            except OSError as exc:
+                logger.warning(
+                    "Could not open %s (%s): %s. Check Steam Input, DS4Windows, or HidHide "
+                    "exclusive access, or retry with --mock.",
+                    dev.product_name,
+                    dev.connection_mode,
+                    exc,
+                )
     mock = MockDualSenseTransport(wire_mode=mock_wire_mode)
     mock.open()
     return mock

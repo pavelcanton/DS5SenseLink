@@ -1871,3 +1871,117 @@ class TestInstallerTorture:
         )
         with pytest.raises(ValueError, match="Invalid GitHub release"):
             asyncio.run(dl_deep.download_mod("osyka_inputnext"))
+
+    def test_mod_catalog_entry_id_and_release_api_url_validators(self) -> None:
+        for bad_id in ("", "   ", "../evil", "a/b", "CON", "nul", "COM1"):
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_entry_dict(id=bad_id))
+
+        # Non-allowlisted release_api_url blocked at catalog validation time
+        for bad_api in (
+            "http://api.github.com/repos/o/r/releases/latest",
+            "https://evil.example/releases/latest",
+            "https://api.nexusmods.com/v1/games/rdr2/mods/1/files.json",  # Blocked on github tier!
+        ):
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_entry_dict(release_api_url=bad_api))
+
+        # Nexus API URL is allowed on tier="nexusmods"
+        nx_ok = ModCatalogEntry.model_validate(
+            _sample_entry_dict(
+                tier="nexusmods",
+                trust="nexus_compliant",
+                release_api_url="https://api.nexusmods.com/v1/games/rdr2/mods/660/files.json",
+                page_url="https://www.nexusmods.com/reddeadredemption2/mods/660",
+            )
+        )
+        assert nx_ok.tier == "nexusmods"
+
+    def test_github_native_asset_digest_verification_and_pinned_crosscheck(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        from dualsense_bridge.mods.downloader import parse_github_asset_digest
+
+        payload = _make_zip_bytes({"mod.ini": b"verified_via_gh_digest"})
+        good_sha = hashlib.sha256(payload).hexdigest()
+        wrong_sha = "f" * 64
+
+        assert parse_github_asset_digest(f"sha256:{good_sha}") == good_sha
+        assert parse_github_asset_digest(f"  sha256:{good_sha}  ") == good_sha
+        for bad_digest in (None, 123, "", "md5:abc", f"sha256:{good_sha.upper()}", "sha256:short"):
+            assert parse_github_asset_digest(bad_digest) is None
+
+        api_url = "https://api.github.com/repos/owner/repo/releases/tags/v1.0.0"
+        dl_url = "https://objects.githubusercontent.com/gh-digest/mod.zip"
+
+        async def _run() -> None:
+            # 1. checksum_asset is None -> uses GitHub's native assets[].digest -> sha256_verified!
+            entry = ModCatalogEntry.model_validate(_sample_entry_dict())
+            meta = json.dumps(
+                {
+                    "assets": [
+                        {
+                            "name": "mod.zip",
+                            "browser_download_url": dl_url,
+                            "digest": f"sha256:{good_sha}",
+                        }
+                    ]
+                }
+            ).encode()
+            fetcher = _FakeHttpFetcher(
+                {
+                    api_url: HttpResponseData(200, {}, meta),
+                    dl_url: HttpResponseData(200, {}, payload),
+                }
+            )
+            dl = ModDownloader(ModCatalog((entry,)), staging_root=tmp_path / "m1", fetcher=fetcher)
+            rec = await dl.download_mod("torture_mod")
+            assert rec.sha256_verified is True
+            assert rec.expected_sha256 == good_sha
+
+            # 2. Tampered CDN payload rejected against GitHub's assets[].digest
+            bad_fetcher = _FakeHttpFetcher(
+                {
+                    api_url: HttpResponseData(200, {}, meta),
+                    dl_url: HttpResponseData(200, {}, b"CORRUPTED_CDN_BYTES"),
+                }
+            )
+            dl_bad = ModDownloader(
+                ModCatalog((entry,)), staging_root=tmp_path / "m2", fetcher=bad_fetcher
+            )
+            with pytest.raises(ValueError, match="SHA-256 mismatch"):
+                await dl_bad.download_mod("torture_mod")
+
+            # 3. Cross-check with pinned_sha256: agreeing succeeds, disagreeing fails loudly
+            pinned_ok = ModCatalogEntry.model_validate(_sample_entry_dict(pinned_sha256=good_sha))
+            dl_pin_ok = ModDownloader(
+                ModCatalog((pinned_ok,)), staging_root=tmp_path / "m3", fetcher=fetcher
+            )
+            assert (await dl_pin_ok.download_mod("torture_mod")).sha256_verified is True
+
+            pinned_diff = ModCatalogEntry.model_validate(
+                _sample_entry_dict(pinned_sha256=wrong_sha)
+            )
+            dl_pin_diff = ModDownloader(
+                ModCatalog((pinned_diff,)), staging_root=tmp_path / "m4", fetcher=fetcher
+            )
+            with pytest.raises(ValueError, match="disagrees with pinned digest"):
+                await dl_pin_diff.download_mod("torture_mod")
+
+            # 4. Malformed digest ignored gracefully (sha256_verified=None)
+            meta_bad_fmt = json.dumps(
+                {"assets": [{"name": "mod.zip", "browser_download_url": dl_url, "digest": "bogus"}]}
+            ).encode()
+            dl_none = ModDownloader(
+                ModCatalog((entry,)),
+                staging_root=tmp_path / "m5",
+                fetcher=_FakeHttpFetcher(
+                    {
+                        api_url: HttpResponseData(200, {}, meta_bad_fmt),
+                        dl_url: HttpResponseData(200, {}, payload),
+                    }
+                ),
+            )
+            assert (await dl_none.download_mod("torture_mod")).sha256_verified is None
+
+        asyncio.run(_run())

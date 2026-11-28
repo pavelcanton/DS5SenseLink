@@ -8,7 +8,7 @@
 [![Status: v0.2.0-beta](https://img.shields.io/badge/Status-v0.2.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.2.0-beta)
 
 > [!NOTE]
-> **`v0.2.0-beta` Status:** The software stack is thoroughly verified (**284 tests passing, 99.7% statement / 99.0% branch coverage, 0 Semgrep findings, permanent property-fuzz suite**): DualSense USB/BT HID protocol & CRC-32 encoding, WASAPI loopback detection/streaming, Racing Telemetry parsers, Mod Hub security & 1-click rollback, local web security (loopback-only, CSP/CSRF/CSWSH), and the live 9-tab Web UI. Live hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and pull requests are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+> **`v0.2.0-beta` Status:** The software stack is thoroughly verified (**300 tests passing, 99.3% statement / 97.7% branch coverage, 0 Semgrep findings, permanent property-fuzz suite**): DualSense USB/BT HID protocol & CRC-32 encoding, WASAPI loopback detection/streaming, Racing Telemetry parsers, Mod Hub security & 1-click rollback, local web security (loopback-only, CSP/CSRF/CSWSH), and the live 9-tab Web UI. Live hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and pull requests are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="DualSense Bridge — Local Web UI (Controller & Connection tab, Mock Simulator)" width="100%" />
@@ -92,7 +92,7 @@ py run.py serve --mock
   - **Read-Only Installed-Game Scanner (`core/game_scanner.py`)**: inspects Steam `libraryfolders.vdf` / `appmanifest_*.acf`, Epic `.item` manifests, and Rockstar registry keys strictly read-only — never touching game directories.
 - **Compliant Mod Hub (`mods/`, `data/mods_catalog.json`)**:
   - **25 curated entries** (`21` Tier 1 GitHub Releases, including `awalol/DS5Dongle v0.8.0 .uf2` firmware, RDR2/GTA V/Control/Dead Space/DOOM/SH2 mods, and ScriptHook/LemonUI/ASI Loader + `4` Tier 2 NexusMods) with checkbox selection for batch staging.
-  - Strict **HTTPS allowlist** (`github.com`, `api.github.com`, `objects/release-assets.githubusercontent.com`, `api.nexusmods.com`, `*.nexus-cdn.com`), **SHA-256 / `SHA256SUMS` / `.sha256`** integrity verification, plus defenses against **Zip-Slip**, POSIX symlinks, NTFS case collisions, Windows reserved device names, and zip bombs.
+  - Strict **HTTPS allowlist** (`github.com`, `api.github.com`, `objects/release-assets.githubusercontent.com`, `api.nexusmods.com`, `*.nexus-cdn.com`), **SHA-256 / `SHA256SUMS` / `.sha256` / GitHub native `assets[].digest`** integrity verification (CDN/transport integrity; `pinned_sha256` additionally protects against mutable tag overwrites), plus defenses against **Zip-Slip**, POSIX symlinks, NTFS case collisions, Windows reserved device names, and zip bombs.
   - Automatic **backup of overwritten files and 1-click Rollback**; `.exe` installers, `.rar` archives, and `.uf2` firmware are staged exclusively under `downloads/mods/` and **never auto-executed**.
   - **Compliant NexusMods workflow**: 1-click official page links + local `.zip` import directly in the Web UI, or an optional ephemeral session-only **Premium API Key** (never persisted to disk, manifests, or logs).
 - **Live Audio-to-Haptics & Click-Proof Mic DSP (`audio/`)**:
@@ -126,13 +126,29 @@ py run.py serve --mock
 
 ---
 
+## Troubleshooting (Windows 10 / 11)
+
+- **`py` vs `python` & virtual environments (`.venv`):** On Windows, prefer the `py` launcher and a local `.venv`:
+  ```powershell
+  py -3.13 -m venv .venv
+  .\.venv\Scripts\Activate.ps1
+  python -m pip install -e .
+  ```
+- **`dualsense-bridge` command not found on `PATH`:** Invoke via `py -m dualsense_bridge ...` or `py run.py ...` instead (`py run.py doctor` and `py run.py probe-hid` run on pure Python stdlib with zero third-party packages required).
+- **USB-after-Bluetooth silent audio/haptics bug:** If your DualSense was previously paired over Bluetooth and is then plugged in over USB-C, Sony firmware can fail to expose the 4-channel USB audio device (`VID_054C`). **Fix:** hold the **PS button for 10 seconds** until the controller powers off completely, then reconnect USB-C and verify the 4-ch WASAPI audio endpoint with `py run.py doctor` or `py run.py probe-hid`.
+- **Steam Input / DS4Windows / HidHide contention:** If HID open fails (`Access Denied` / busy) or games see double inputs, disable Steam Input for PlayStation controllers, close DS4Windows, or allowlist Python / DualSense Bridge in **HidHide**.
+- **Windows Firewall prompts (UDP `6969` / racing telemetry):** The DSX UDP server (`6969`) and Forza (`5300`), F1 (`20777`), and BeamNG (`4444`) listeners bind strictly to **`127.0.0.1` (loopback only)** and never expose ports to LAN or WAN.
+
+---
+
 ## Development & Tests
 
 ```powershell
 py -m pip install -e ".[dev]"
-py -m pytest -q
+py -m pytest -q --cov-branch --cov-fail-under=95
+py -m pytest -q --no-cov tests/test_fuzz_properties.py
 py -m ruff check src tests run.py
-py -m mypy --strict src run.py
+py -m mypy --strict --explicit-package-bases src tests run.py
 node --check src/dualsense_bridge/web/static/app.js
 node --check src/dualsense_bridge/web/static/panels.js
 ```

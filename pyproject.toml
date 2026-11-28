@@ -10,6 +10,37 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [
+    { name = "Pavel Canton" },
+]
+keywords = [
+    "dualsense",
+    "dualsense-edge",
+    "playstation",
+    "ps5",
+    "adaptive-triggers",
+    "haptics",
+    "wasapi",
+    "hid",
+    "dsx",
+    "telemetry",
+    "windows",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Games/Entertainment",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Typing :: Typed",
+]
 dependencies = [
     "aiohttp>=3.10.0",
     "pydantic>=2.7.0",
@@ -25,6 +56,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://github.com/pavelcanton/dualsense-bridge"
+Documentation = "https://github.com/pavelcanton/dualsense-bridge/tree/main/docs"
 Repository = "https://github.com/pavelcanton/dualsense-bridge"
 Issues = "https://github.com/pavelcanton/dualsense-bridge/issues"
 
@@ -35,7 +67,7 @@ dualsense-bridge = "dualsense_bridge.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-dualsense_bridge = ["web/static/*", "data/*.json"]
+dualsense_bridge = ["py.typed", "web/static/*", "data/*.json"]
 
 [tool.ruff]
 line-length = 100
@@ -43,7 +75,24 @@ target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "S"]
+select = [
+    "E",
+    "F",
+    "I",
+    "N",
+    "W",
+    "UP",
+    "B",
+    "SIM",
+    "S",
+    "ASYNC",
+    "TRY400",
+    "RUF022",
+    "RUF023",
+    "C4",
+    "G",
+    "LOG",
+]
 ignore = ["S101"]
 
 [tool.ruff.lint.per-file-ignores]

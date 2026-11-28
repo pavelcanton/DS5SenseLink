@@ -26,6 +26,7 @@ from dualsense_bridge.audio.playback import (
     enumerate_winmm_audio_devices,
     get_windows_build_number,
 )
+from dualsense_bridge.audio.wasapi_com import enumerate_wasapi_render_endpoints
 from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.win32_hid import enumerate_dualsense_hid_devices
 
@@ -319,7 +320,38 @@ class WindowsSystemProbe:
         return enumerate_dualsense_hid_devices()
 
     def list_audio_endpoints(self) -> list[AudioEndpointInfo]:
-        return enumerate_winmm_audio_devices()
+        """Prefer VID/PID-verified WASAPI render endpoints, falling back to winmm."""
+        winmm_eps = enumerate_winmm_audio_devices()
+        try:
+            wasapi_render = enumerate_wasapi_render_endpoints()
+        except OSError as exc:
+            logger.debug("WASAPI render enumeration failed; falling back to winmm: %s", exc)
+            return winmm_eps
+        if not wasapi_render:
+            return winmm_eps
+        winmm_out_ch = {
+            ep.name.strip().lower(): ep.channels
+            for ep in winmm_eps
+            if ep.direction == "output" and ep.name.strip()
+        }
+        endpoints: list[AudioEndpointInfo] = []
+        for idx, ep in enumerate(wasapi_render):
+            name = ep.friendly_name or ep.endpoint_id
+            ch_attr = getattr(ep, "channels", 0)
+            channels = int(ch_attr) if isinstance(ch_attr, int) and ch_attr > 0 else 0
+            if channels == 0:
+                channels = winmm_out_ch.get(name[:31].strip().lower(), 4 if ep.is_dualsense else 2)
+            endpoints.append(
+                AudioEndpointInfo(
+                    device_id=idx,
+                    name=name,
+                    direction="output",
+                    channels=channels,
+                    is_dualsense=ep.is_dualsense,
+                )
+            )
+        endpoints.extend(ep for ep in winmm_eps if ep.direction == "input")
+        return endpoints
 
 
 def _reg_str(key: object, value_name: str) -> str:
@@ -511,6 +543,21 @@ def _check_bluetooth(probe: SystemProbe) -> DiagnosticItem:
     )
 
 
+def _device_diag_row(device: DeviceInfo) -> dict[str, object]:
+    row: dict[str, object] = {
+        "name": device.product_name,
+        "mode": device.connection_mode,
+        "pid": hex(device.pid),
+    }
+    mac = getattr(device, "mac_address", "")
+    fw = getattr(device, "firmware_version", "")
+    if mac:
+        row["mac_address"] = mac
+    if fw:
+        row["firmware_version"] = fw
+    return row
+
+
 def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
     devices = probe.list_dualsense_hid()
     audio_eps = probe.list_audio_endpoints()
@@ -537,9 +584,7 @@ def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
             ),
             details={"hid_count": len(devices), "ds_audio_out": 0, "ds_audio_in": len(ds_in)},
         )
-    dev_rows = [
-        {"name": d.product_name, "mode": d.connection_mode, "pid": hex(d.pid)} for d in devices
-    ]
+    dev_rows = [_device_diag_row(d) for d in devices]
     return DiagnosticItem(
         code="DUALSENSE_HARDWARE",
         title="DualSense Controller & Audio Endpoints",

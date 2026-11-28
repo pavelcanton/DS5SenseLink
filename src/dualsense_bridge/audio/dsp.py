@@ -10,13 +10,14 @@ Pipeline stages (@ 48 kHz mono):
 from __future__ import annotations
 
 import math
-from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from dualsense_bridge.protocol.constants import USB_AUDIO_SAMPLE_RATE
 
 EPSILON: float = 1e-9
+_FINITE_BOUND: float = 1.79e308
+_STATE_SAFE_BOUND: float = 1e300
 
 
 def db_to_linear(db: float) -> float:
@@ -153,21 +154,25 @@ class BiquadFilter:
 
     def process_sample(self, x: float) -> float:
         """Filter a single sample (sanitizing non-finite input to prevent register poisoning)."""
-        if not math.isfinite(x):
+        bound = _FINITE_BOUND
+        if not (-bound < x < bound):
             x = 0.0
         y = self._b0 * x + self._z1
-        self._z1 = self._b1 * x - self._a1 * y + self._z2
-        self._z2 = self._b2 * x - self._a2 * y
-        if not (math.isfinite(y) and math.isfinite(self._z1) and math.isfinite(self._z2)):
-            self.reset()
+        z1 = self._b1 * x - self._a1 * y + self._z2
+        z2 = self._b2 * x - self._a2 * y
+        if not (-bound < y < bound and -bound < z1 < bound and -bound < z2 < bound):
+            self._z1 = 0.0
+            self._z2 = 0.0
             return 0.0
+        self._z1 = z1
+        self._z2 = z2
         return y
 
 
 def _clamp_unit_sample(value: float) -> float:
-    if not math.isfinite(value):
+    if not (-_FINITE_BOUND < value < _FINITE_BOUND):
         return 0.0
-    return max(-1.0, min(1.0, value))
+    return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
 
 
 def soft_clip_boost(sample: float, boost_linear: float) -> float:
@@ -195,8 +200,22 @@ class ClickProofMicDsp:
         self._open_step = (1.0 - self._closed_gain) / open_steps
         self._close_step = (1.0 - self._closed_gain) / close_steps
 
-        self._delay_line: deque[float] = deque([0.0] * self._lookahead_samples)
-        self._hop_accum: list[float] = []
+        # Precompute squared hop RMS thresholds to avoid per-hop sqrt/log10 and list allocs
+        self._open_hop_sq = (
+            -1.0
+            if self._config.open_threshold_db <= -120.0
+            else (10.0 ** (self._config.open_threshold_db / 10.0)) * self._hop_samples
+        )
+        self._close_hop_sq = (
+            -1.0
+            if self._config.close_threshold_db <= -120.0
+            else (10.0 ** (self._config.close_threshold_db / 10.0)) * self._hop_samples
+        )
+
+        self._delay_buf: list[float] = [0.0] * self._lookahead_samples
+        self._delay_idx: int = 0
+        self._hop_sq: float = 0.0
+        self._hop_count: int = 0
         self._gate_open: bool = False
         self._current_gain: float = self._closed_gain
 
@@ -213,8 +232,10 @@ class ClickProofMicDsp:
     def reset(self) -> None:
         """Reset filter memory, look-ahead buffer, and gate envelope."""
         self._hpf.reset()
-        self._delay_line = deque([0.0] * self._lookahead_samples)
-        self._hop_accum.clear()
+        self._delay_buf = [0.0] * self._lookahead_samples
+        self._delay_idx = 0
+        self._hop_sq = 0.0
+        self._hop_count = 0
         self._gate_open = False
         self._current_gain = self._closed_gain
 
@@ -230,54 +251,76 @@ class ClickProofMicDsp:
             peak = max(abs(s) for s in clean)
             db = linear_to_db(in_rms)
             return clean, MicDspTelemetry(db, db, 0.0, True, peak)
+        return self._process_enabled(samples)
 
-        in_sq = 0.0
-        out_sq = 0.0
-        peak = 0.0
-        output: list[float] = []
-
-        for raw_in in samples:
-            raw = _clamp_unit_sample(raw_in)
-            in_sq += raw * raw
-            filtered = self._hpf.process_sample(raw)
-            self._update_hop_detector(filtered)
-            delayed = self._push_lookahead(filtered)
-            self._advance_gate_gain()
-            boosted = soft_clip_boost(delayed * self._current_gain, self._boost_linear)
-            out_sq += boosted * boosted
-            peak = max(peak, abs(boosted))
-            output.append(boosted)
-
-        n = len(samples)
-        telemetry = MicDspTelemetry(
+    def _commit_block_state(
+        self,
+        z1: float,
+        z2: float,
+        delay_idx: int,
+        hop_sq: float,
+        hop_count: int,
+        gate_open: bool,
+        gain: float,
+        in_sq: float,
+        out_sq: float,
+        peak: float,
+        n: int,
+    ) -> MicDspTelemetry:
+        sb = _STATE_SAFE_BOUND
+        if not (-sb < z1 < sb and -sb < z2 < sb):
+            z1 = z2 = 0.0
+        self._hpf._z1, self._hpf._z2 = z1, z2
+        self._delay_idx, self._hop_sq, self._hop_count = delay_idx, hop_sq, hop_count
+        self._gate_open, self._current_gain = gate_open, gain
+        return MicDspTelemetry(
             input_rms_db=round(linear_to_db(math.sqrt(in_sq / n)), 2),
             output_rms_db=round(linear_to_db(math.sqrt(out_sq / n)), 2),
-            gate_gain_db=round(linear_to_db(self._current_gain), 2),
-            gate_open=self._gate_open,
+            gate_gain_db=round(linear_to_db(gain), 2),
+            gate_open=gate_open,
             peak_level=round(peak, 4),
         )
-        return output, telemetry
 
-    def _update_hop_detector(self, sample: float) -> None:
-        self._hop_accum.append(sample)
-        if len(self._hop_accum) < self._hop_samples:
-            return
-        rms = math.sqrt(sum(s * s for s in self._hop_accum) / len(self._hop_accum))
-        rms_db = linear_to_db(rms)
-        self._hop_accum.clear()
-        if not self._gate_open and rms_db >= self._config.open_threshold_db:
-            self._gate_open = True
-        elif self._gate_open and rms_db < self._config.close_threshold_db:
-            self._gate_open = False
-
-    def _push_lookahead(self, sample: float) -> float:
-        if self._lookahead_samples == 0:
-            return sample
-        self._delay_line.append(sample)
-        return self._delay_line.popleft()
-
-    def _advance_gate_gain(self) -> None:
-        if self._gate_open:
-            self._current_gain = min(1.0, self._current_gain + self._open_step)
-        else:
-            self._current_gain = max(self._closed_gain, self._current_gain - self._close_step)
+    def _process_enabled(self, samples: Sequence[float]) -> tuple[list[float], MicDspTelemetry]:
+        hpf = self._hpf
+        b0, b1, b2, a1, a2 = hpf._b0, hpf._b1, hpf._b2, hpf._a1, hpf._a2
+        z1, z2 = hpf._z1, hpf._z2
+        delay_buf, delay_idx, lookahead = self._delay_buf, self._delay_idx, self._lookahead_samples
+        hop_n, hop_sq, hop_count = self._hop_samples, self._hop_sq, self._hop_count
+        open_sq, close_sq = self._open_hop_sq, self._close_hop_sq
+        gate_open, gain = self._gate_open, self._current_gain
+        closed_gain, open_step, close_step = self._closed_gain, self._open_step, self._close_step
+        boost, tanh, bound = self._boost_linear, math.tanh, _FINITE_BOUND
+        in_sq = out_sq = peak = 0.0
+        output: list[float] = []
+        out_append = output.append
+        for x in samples:
+            raw = (1.0 if x > 1.0 else (-1.0 if x < -1.0 else x)) if -bound < x < bound else 0.0
+            in_sq += raw * raw
+            filtered = b0 * raw + z1
+            z1 = b1 * raw - a1 * filtered + z2
+            z2 = b2 * raw - a2 * filtered
+            hop_sq += filtered * filtered
+            hop_count += 1
+            if hop_count >= hop_n:
+                if not gate_open and hop_sq >= open_sq:
+                    gate_open = True
+                elif gate_open and hop_sq < close_sq:
+                    gate_open = False
+                hop_sq, hop_count = 0.0, 0
+            if lookahead > 0:
+                delayed = delay_buf[delay_idx]
+                delay_buf[delay_idx] = filtered
+                delay_idx = 0 if delay_idx + 1 == lookahead else delay_idx + 1
+            else:
+                delayed = filtered
+            gain = min(1.0, gain + open_step) if gate_open else max(closed_gain, gain - close_step)
+            boosted = tanh(delayed * gain * boost)
+            out_sq += boosted * boosted
+            ab = -boosted if boosted < 0.0 else boosted
+            if ab > peak:
+                peak = ab
+            out_append(boosted)
+        return output, self._commit_block_state(
+            z1, z2, delay_idx, hop_sq, hop_count, gate_open, gain, in_sq, out_sq, peak, len(samples)
+        )

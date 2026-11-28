@@ -1869,3 +1869,155 @@ class TestDoctorExhaustiveTorture:
             with caplog.at_level(logging.DEBUG, logger="dualsense_bridge.doctor.checks"):
                 assert WindowsSystemProbe().has_active_bluetooth_radio() is False
             assert "Bluetooth radio probe failed" in caplog.text
+
+    def test_doctor_wasapi_vid_pid_verified_endpoints_and_hardware_metadata(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.audio.wasapi_com import WasapiEndpointDescriptor
+
+        # 1. Localized Windows truncates winmm szPname to 31 chars (winmm is_dualsense=False)
+        #    VID/PID-verified WASAPI render endpoint MUST still detect DualSense!
+        winmm_eps = [
+            AudioEndpointInfo(0, "Динамики (Беспроводной контролл", "output", 4, False),
+            AudioEndpointInfo(0, "Микрофон (Wireless Controller)", "input", 2, True),
+        ]
+        wasapi_eps = [
+            WasapiEndpointDescriptor(
+                endpoint_id="{0.0.0.00000000}.{ds5}",
+                friendly_name="Динамики (Беспроводной контроллер DualSense)",
+                instance_id=r"{1}.USB\VID_054C&PID_0CE6&MI_00\7&123",
+                is_dualsense=True,
+            ),
+            WasapiEndpointDescriptor(
+                endpoint_id="{0.0.0.00000000}.{spk}",
+                friendly_name="Speakers (Realtek High Definition Audio)",
+                instance_id=r"{1}.HDAUDIO\FUNC_01&VEN_10EC",
+                is_dualsense=False,
+            ),
+        ]
+        monkeypatch.setattr(doctor_checks_mod, "enumerate_winmm_audio_devices", lambda: winmm_eps)
+        monkeypatch.setattr(
+            doctor_checks_mod, "enumerate_wasapi_render_endpoints", lambda: wasapi_eps
+        )
+        probe = WindowsSystemProbe()
+        eps = probe.list_audio_endpoints()
+        ds_out = [e for e in eps if e.direction == "output" and e.is_dualsense]
+        ds_in = [e for e in eps if e.direction == "input" and e.is_dualsense]
+        assert len(ds_out) == 1 and ds_out[0].channels == 4
+        assert len(ds_in) == 1
+
+        # 2. Fallback to winmm when WASAPI raises OSError or returns empty
+        monkeypatch.setattr(
+            doctor_checks_mod,
+            "enumerate_wasapi_render_endpoints",
+            lambda: (_ for _ in ()).throw(OSError("COM unavailable")),
+        )
+        assert probe.list_audio_endpoints() == winmm_eps
+        monkeypatch.setattr(doctor_checks_mod, "enumerate_wasapi_render_endpoints", list)
+        assert probe.list_audio_endpoints() == winmm_eps
+        monkeypatch.undo()
+
+        # 3. _check_dualsense_hardware surfaces optional mac_address & firmware_version
+        dev_with_meta = types.SimpleNamespace(
+            path="usb://ds5",
+            vid=SONY_VID,
+            pid=DUALSENSE_PID,
+            product_name="DualSense",
+            connection_mode="usb",
+            serial="",
+            mac_address="AA:BB:CC:DD:EE:FF",
+            firmware_version="0x00010500",
+        )
+        hw = _check_dualsense_hardware(
+            _FakeProbe(
+                hid_devices=[dev_with_meta],  # type: ignore[list-item]
+                audio_endpoints=[AudioEndpointInfo(0, "DualSense", "output", 4, True)],
+            )
+        )
+        assert hw.level == "ok" and hw.details is not None
+        assert hw.details["devices"] == [
+            {
+                "name": "DualSense",
+                "mode": "usb",
+                "pid": "0xce6",
+                "mac_address": "AA:BB:CC:DD:EE:FF",
+                "firmware_version": "0x00010500",
+            }
+        ]
+
+    def test_fast_get_snapshot_schema_isolation_and_set_auto_profile_oserror_guard(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mock = MockDualSenseTransport(wire_mode="usb")
+        mock.open()
+        engine = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "snap_p", os_build=19045)
+        weapon = TriggerEffect(mode="weapon", position=2, end_position=5, strength=7)
+        engine.apply_trigger("right", weapon)
+
+        snap1 = engine.get_snapshot()
+        assert set(snap1["device"].keys()) >= {
+            "path",
+            "vid",
+            "pid",
+            "product_name",
+            "connection_mode",
+            "serial",
+            "mac_address",
+            "firmware_version",
+            "update_version",
+            "hardware_info",
+            "build_date",
+        }
+        assert snap1["output"]["right_trigger"] == TriggerConfigModel.from_effect(
+            TriggerEffect(mode="weapon", position=2, end_position=5, strength=7)
+        ).model_dump()
+        assert "touch_0" in snap1["input"] and "touch_1" in snap1["input"]
+
+        # Mutating returned snapshot must never corrupt engine's cached dicts/curves
+        snap1["device"]["product_name"] = "MUTATED"
+        snap1["audio"]["loopback"]["mode"] = "MUTATED"
+        snap1["output"]["right_curve"].clear()
+        snap2 = engine.get_snapshot()
+        assert snap2["device"]["product_name"] != "MUTATED"
+        assert snap2["audio"]["loopback"]["mode"] == "system_loopback_fallback"
+        assert len(snap2["output"]["right_curve"]) == 10
+
+        # set_auto_profile_enabled(False) catches OSError cleanly (regression for #101 #13)
+        monkeypatch.setattr(
+            mock,
+            "send_output",
+            lambda _cmd: (_ for _ in ()).throw(OSError("controller unplugged")),
+        )
+        engine.set_auto_profile_enabled(False)
+        assert engine.get_snapshot()["arbitration"]["auto_profile_enabled"] is False
+
+    def test_relative_markdown_links_integrity(self) -> None:
+        import re
+
+        repo_root = pathlib.Path(__file__).resolve().parents[1]
+        md_files: list[pathlib.Path] = [
+            repo_root / "README.md",
+            repo_root / "README.en.md",
+            repo_root / "CONTRIBUTING.md",
+            *sorted((repo_root / "docs").glob("*.md")),
+            *sorted((repo_root / ".github" / "ISSUE_TEMPLATE").glob("*.md")),
+        ]
+        link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)|(?:src|href)=\"([^\"]+)\"")
+        broken: list[str] = []
+        checked = 0
+        for md_path in md_files:
+            assert md_path.is_file(), f"Missing expected doc file: {md_path}"
+            text = md_path.read_text(encoding="utf-8")
+            for match in link_re.finditer(text):
+                raw_target = (match.group(1) or match.group(2) or "").strip()
+                if not raw_target or raw_target.startswith(("#", "http://", "https://", "mailto:")):
+                    continue
+                target_path = raw_target.split("#", 1)[0].split("?", 1)[0]
+                if not target_path:
+                    continue
+                checked += 1
+                resolved = (md_path.parent / target_path).resolve()
+                if not resolved.exists():
+                    broken.append(f"{md_path.relative_to(repo_root)} -> {raw_target}")
+        assert checked >= 20
+        assert broken == [], f"Broken local Markdown links: {broken}"

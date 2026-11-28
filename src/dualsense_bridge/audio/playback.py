@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import base64
 import binascii
 import ctypes
@@ -20,6 +21,11 @@ from dualsense_bridge.protocol.constants import (
 
 WIN11_PROCESS_LOOPBACK_MIN_BUILD: int = 20348
 MAX_BASE64_AUDIO_BYTES: int = 262_144  # 256 KiB hard safety cap
+
+_U8_VAL_LUT: tuple[float, ...] = tuple((b - 128) / 128.0 for b in range(256))
+_U8_MONO_LUT: tuple[tuple[float, float], ...] = tuple((v, v) for v in _U8_VAL_LUT)
+_INV_I16: float = 1.0 / 32768.0
+_INV_I24: float = 1.0 / 8_388_608.0
 
 LoopbackMode = Literal["process_loopback", "system_loopback_fallback", "unavailable"]
 
@@ -136,16 +142,13 @@ def _decode_wav_bytes(raw: bytes) -> PcmAudioBuffer:
     return _decode_raw_pcm(frames, sample_rate=sample_rate, channels=channels, sampwidth=sampwidth)
 
 
-def _unpack_pcm_samples(raw: bytes, sampwidth: int) -> list[float]:
-    if sampwidth == 1:
-        return [(b - 128) / 128.0 for b in raw]
-    if sampwidth == 2:
-        return [s / 32768.0 for (s,) in struct.iter_unpack("<h", raw)]
-    # 24-bit little-endian signed PCM
+def _decode_24bit_samples(data: bytes) -> list[float]:
+    inv24 = _INV_I24
     out: list[float] = []
-    for i in range(0, len(raw), 3):
-        val = int.from_bytes(raw[i : i + 3], byteorder="little", signed=True)
-        out.append(val / 8_388_608.0)
+    append_v = out.append
+    for i in range(0, len(data), 3):
+        raw_u = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16)
+        append_v((raw_u - 0x1000000 if raw_u >= 0x800000 else raw_u) * inv24)
     return out
 
 
@@ -156,11 +159,30 @@ def _decode_raw_pcm(
     usable_len = (len(raw) // frame_bytes) * frame_bytes
     if usable_len == 0:
         return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=())
-    floats = _unpack_pcm_samples(raw[:usable_len], sampwidth)
-    if channels == 1:
-        stereo = tuple((v, v) for v in floats)
+    data = raw if usable_len == len(raw) else raw[:usable_len]
+
+    if sampwidth == 1:
+        if channels == 1:
+            stereo = tuple(map(_U8_MONO_LUT.__getitem__, data))
+        else:
+            vals = list(map(_U8_VAL_LUT.__getitem__, data))
+            stereo = tuple(zip(vals[0::2], vals[1::2], strict=True))
+        return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=stereo)
+
+    if sampwidth == 2:
+        arr = array.array("h")
+        arr.frombytes(data)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        inv16 = _INV_I16
+        vals = [s * inv16 for s in arr]
     else:
-        stereo = tuple((floats[i], floats[i + 1]) for i in range(0, len(floats), 2))
+        vals = _decode_24bit_samples(data)
+
+    if channels == 1:
+        stereo = tuple(zip(vals, vals, strict=True))
+    else:
+        stereo = tuple(zip(vals[0::2], vals[1::2], strict=True))
     return PcmAudioBuffer(sample_rate=sample_rate, channels=channels, stereo_frames=stereo)
 
 

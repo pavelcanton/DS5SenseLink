@@ -89,8 +89,11 @@ def _pack_10_zones(zones: tuple[int, ...]) -> tuple[int, int, int, int, int, int
     )
 
 
+_OFF_TRIGGER_BLOCK: bytes = bytes([TriggerOpcode.OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+
 def _encode_off() -> bytes:
-    return bytes([TriggerOpcode.OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    return _OFF_TRIGGER_BLOCK
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +158,9 @@ class TriggerEffect:
     def encode(self, *, allow_unofficial: bool = True) -> bytes:
         """Encode this trigger effect into a validated 11-byte DualSense trigger block."""
         block = self._encode_unchecked()
-        return validate_raw_trigger_block(block, allow_unofficial=allow_unofficial)
+        if not allow_unofficial and block[0] not in OFFICIAL_TRIGGER_OPCODES:
+            validate_trigger_opcode(block[0], allow_unofficial=False)
+        return block
 
     def _encode_unchecked(self) -> bytes:
         if self.mode == "off":

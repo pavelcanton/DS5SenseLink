@@ -47,18 +47,25 @@ from dualsense_bridge.protocol.crc32 import (
     compute_bt_input_crc32,
     compute_bt_output_crc32,
     verify_bt_crc32,
+    write_bt_crc32_into,
 )
 from dualsense_bridge.protocol.reports import (
     BtMicPacket,
+    FirmwareInfo,
     InputState,
     OutputCommand,
+    PairingInfo,
     _append_sized_tlv,
+    _decode_battery,
     build_bt_audio_sync,
+    build_bt_haptics_report,
     build_bt_output_report,
     build_common_output_payload,
     build_usb_output_report,
     parse_bt_compat_input_report,
     parse_bt_input_report,
+    parse_feature_firmware_info,
+    parse_feature_pairing_info,
     parse_usb_input_report,
 )
 from dualsense_bridge.protocol.triggers import (
@@ -264,7 +271,7 @@ class TestInputAndOutputReports:
         buf[35] = ((1000 >> 8) & 0x0F) | ((500 & 0x0F) << 4)
         buf[36] = (500 >> 4) & 0xFF
         buf[37] = 0x80  # touch 1 inactive
-        buf[53] = (0x1 << 4) | 7  # charging, raw 7 -> 80%
+        buf[53] = (0x1 << 4) | 7  # charging, raw 7 -> 75% (Linux hid-playstation.c)
         buf[54] = 0x19  # headphones + usb_data + usb_power
 
         state = parse_usb_input_report(buf)
@@ -276,7 +283,7 @@ class TestInputAndOutputReports:
         assert state.temperature == 31
         assert state.touch_0.active is True and state.touch_0.x == 1000 and state.touch_0.y == 500
         assert state.touch_1.active is False
-        assert state.battery_status == "charging" and state.battery_percent == 80
+        assert state.battery_status == "charging" and state.battery_percent == 75
         assert state.headphones_connected is True and state.usb_data is True
 
     def test_bt_input_gameplay_and_mic_packets(self) -> None:
@@ -842,12 +849,12 @@ class TestProtocolTortureSuite:
                     assert st.battery_status == "error" and st.battery_percent == 0
                 elif status_nibble == 0x2:
                     assert st.battery_status == "full" and st.battery_percent == 100
-                else:
-                    expected_status = {0x0: "discharging", 0x1: "charging"}.get(
-                        status_nibble, "unknown"
-                    )
+                elif status_nibble in (0x0, 0x1):
+                    expected_status = "discharging" if status_nibble == 0x0 else "charging"
                     assert st.battery_status == expected_status
-                    assert st.battery_percent == min((raw_level + 1) * 10, 100)
+                    assert st.battery_percent == min(raw_level * 10 + 5, 100)
+                else:
+                    assert st.battery_status == "unknown" and st.battery_percent == 0
 
         # Signed extremes for gyro, accel, negative temperature, max u32 timestamp, dual touches,
         # feedback status bytes, and all 5 plug_byte flags individually
@@ -906,3 +913,90 @@ class TestProtocolTortureSuite:
         bad_gp[2] = 177
         parsed_gp = parse_bt_input_report(bad_gp, verify_crc=False)
         assert isinstance(parsed_gp, InputState) and parsed_gp.lx == 177
+
+    def test_bt_subtype_0x00_led_brightness_flag_feature_0x09_0x20_and_fast_haptics(self) -> None:
+        # 1. BT 0x31 subtype 0x00 (common real Sony BT firmware when mic inactive) parses gameplay
+        for seq_hi in (0x00, 0x10, 0xF0):
+            gp0 = bytearray(BT_INPUT_REPORT_SIZE - 4)
+            gp0[0] = 0x31
+            gp0[1] = seq_hi  # low nibble 0x00
+            gp0[2] = 42
+            gp0[54] = 0x05  # discharging, raw 5 -> 55%
+            signed = append_bt_crc32(gp0, seed=BT_CRC_SEED_INPUT)
+            st = parse_bt_input_report(signed, verify_crc=True)
+            assert isinstance(st, InputState)
+            assert st.lx == 42 and st.battery_status == "discharging" and st.battery_percent == 55
+
+        for bad_sub in range(0x03, 0x10):
+            bad_pkt = append_bt_crc32(
+                bytes([0x31, bad_sub] + [0] * 72), seed=BT_CRC_SEED_INPUT
+            )
+            with pytest.raises(ValueError, match="Unknown Bluetooth 0x31"):
+                parse_bt_input_report(bad_pkt, verify_crc=True)
+
+        # 2. ValidFlag2.LED_BRIGHTNESS_CONTROL (0x01) set for player_leds OR non-HIGH brightness
+        assert int(ValidFlag2.LED_BRIGHTNESS_CONTROL) == 0x01
+        default_raw = build_usb_output_report(OutputCommand())
+        assert (default_raw[39] & ValidFlag2.LED_BRIGHTNESS_CONTROL) == 0
+
+        leds_raw = build_usb_output_report(OutputCommand(player_leds=0x04))
+        assert (leds_raw[39] & ValidFlag2.LED_BRIGHTNESS_CONTROL) != 0
+        assert leds_raw[43] == int(LedBrightness.HIGH)
+
+        dim_only = build_usb_output_report(OutputCommand(led_brightness=LedBrightness.MEDIUM))
+        assert (dim_only[39] & ValidFlag2.LED_BRIGHTNESS_CONTROL) != 0
+        assert (dim_only[2] & ValidFlag1.PLAYER_INDICATORS) == 0
+        assert dim_only[43] == int(LedBrightness.MEDIUM)
+
+        # 3. Feature 0x20 firmware info & Feature 0x09 pairing info parsers
+        fw_buf = bytearray(64)
+        fw_buf[0] = 0x20
+        fw_buf[1:12] = b"Feb 10 2026"
+        fw_buf[12:20] = b"11:22:33"
+        struct.pack_into("<HHII", fw_buf, 20, 0x0003, 0x0001, 0x00000604, 0x01020304)
+        struct.pack_into("<H", fw_buf, 44, 0x0520)
+        fw = parse_feature_firmware_info(fw_buf)
+        assert isinstance(fw, FirmwareInfo)
+        assert fw.build_date == "Feb 10 2026" and fw.build_time == "11:22:33"
+        assert fw.fw_type == 3 and fw.sw_series == 1
+        assert fw.hardware_info_hex == "0x00000604"
+        assert fw.firmware_version_hex == "0x01020304"
+        assert fw.update_version_str == "0x0520"
+        with pytest.raises(ValueError, match="64 bytes"):
+            parse_feature_firmware_info(b"\x20" * 10)
+        with pytest.raises(ValueError, match="0x20"):
+            parse_feature_firmware_info(bytes([0x05] + [0] * 63))
+
+        pair_buf = bytearray(20)
+        pair_buf[0] = 0x09
+        pair_buf[1:7] = bytes([0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+        pair_buf[10:16] = bytes([0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA])
+        pair = parse_feature_pairing_info(pair_buf)
+        assert isinstance(pair, PairingInfo)
+        assert pair.mac_address == "11:22:33:44:55:66"
+        assert pair.host_mac_address == "AA:BB:CC:DD:EE:FF"
+        with pytest.raises(ValueError, match="20 bytes"):
+            parse_feature_pairing_info(b"\x09" * 10)
+        with pytest.raises(ValueError, match="0x09"):
+            parse_feature_pairing_info(bytes([0x05] + [0] * 19))
+
+        # 4. Fast build_bt_haptics_report exact wire parity + validation + helpers
+        for idx in (0, 1, 15, 16, 255):
+            tlv = bytes([(idx + j) & 0xFF for j in range(64)])
+            fast = build_bt_haptics_report(idx, idx, tlv)
+            ref = build_bt_output_report(
+                OutputCommand(),
+                seq=idx,
+                report_id=0x32,
+                audio_sync=build_bt_audio_sync(idx),
+                haptics_tlv_64b=tlv,
+                include_state=False,
+            )
+            assert fast == ref
+            assert verify_bt_crc32(fast, seed=BT_CRC_SEED_OUTPUT) is True
+        with pytest.raises(ValueError, match="64 bytes"):
+            build_bt_haptics_report(0, 0, bytes(10))
+        with pytest.raises(ValueError, match=">= 5 bytes"):
+            write_bt_crc32_into(bytearray(4))
+        assert _decode_battery(0x00) == (0, 5, "discharging")
+        assert _decode_battery(0x37) == (7, 0, "unknown")
