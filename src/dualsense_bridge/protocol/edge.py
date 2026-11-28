@@ -28,7 +28,9 @@ EDGE_BUTTONS2_PADDLE_LEFT: int = 0x40
 EDGE_BUTTONS2_PADDLE_RIGHT: int = 0x80
 
 # Read-only DualSense Edge offsets inside the 63-byte common input payload
-# (USB 0x01: common starts at byte 1; BT 0x31 gameplay: common starts at byte 2)
+# (USB 0x01: common starts at byte 1; BT 0x31 gameplay: common starts at byte 2).
+# Note: buttons_2 bits 0x10..0x80 are the authoritative hid-playstation.c Edge inputs;
+# trailing raw status/stop bytes degrade safely to 0/"unknown" when unset or unauthenticated.
 EDGE_COMMON_PROFILE_OFFSET: int = 54
 EDGE_COMMON_TRIGGER_STOP_OFFSET: int = 55
 EDGE_MAX_PROFILE_SLOT: int = 3
@@ -85,13 +87,16 @@ def is_mute_button_pressed(state: InputState) -> bool:
 def _as_byte_sequence(raw_report: object) -> bytes | bytearray | memoryview | None:
     if isinstance(raw_report, (bytes, bytearray)):
         return raw_report
-    if (
-        isinstance(raw_report, memoryview)
-        and raw_report.ndim == 1
-        and raw_report.format in ("B", "@B")
-        and raw_report.c_contiguous
-    ):
-        return raw_report
+    if isinstance(raw_report, memoryview):
+        try:
+            if (
+                raw_report.ndim == 1
+                and raw_report.format in ("B", "@B")
+                and raw_report.c_contiguous
+            ):
+                return raw_report
+        except ValueError:
+            return None
     return None
 
 

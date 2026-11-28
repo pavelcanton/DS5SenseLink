@@ -12,7 +12,7 @@ import threading
 from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 
 from dualsense_bridge.audio.wasapi_com import (
     CLSCTX_ALL,
@@ -30,6 +30,7 @@ from dualsense_bridge.audio.wasapi_com import (
 )
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 E_CAPTURE: int = 1
 RPC_E_CHANGED_MODE: int = 0x80010106
@@ -93,15 +94,13 @@ def _clamp_scalar(level: float) -> float:
     return 0.0 if level <= 0.0 else (1.0 if level >= 1.0 else level)
 
 
-def _sanitize_error_text(err: BaseException | str) -> str:
+def _sanitize_error_text(err: BaseException | str, fallback: str = "Audio endpoint error") -> str:
     raw = err if isinstance(err, str) else str(err)
     cleaned = _MAC_RE.sub("<mac>", _PATH_RE.sub("<path>", _CTRL_RE.sub(" ", raw))).strip()
-    return cleaned[:180] if cleaned else "Audio endpoint error"
+    return cleaned[:180] if cleaned else fallback
 
 
 class _ComCallError(OSError):
-    """Internal typed COM HRESULT error for clean degradation handling."""
-
     def __init__(self, action: str, hresult: int) -> None:
         self.hresult = hresult & 0xFFFFFFFF
         super().__init__(f"{action} failed: 0x{self.hresult:08X}")
@@ -172,8 +171,7 @@ class MockAudioEndpointController:
             if not (self._render_available if is_render else self._capture_available):
                 return False
             attr = "_master_muted" if is_render else "_mic_muted"
-            val = fn(bool(getattr(self, attr)))
-            setattr(self, attr, val)
+            setattr(self, attr, val := fn(bool(getattr(self, attr))))
             return val
 
     def get_master_volume(self) -> float:
@@ -228,9 +226,8 @@ class WindowsEndpointVolumeController:
         self._platform = sys.platform if _platform is None else _platform
         self._ole32_loader = _load_ole32 if _ole32_loader is None else _ole32_loader
         self._vtable_resolver = _vtable_func if _vtable_resolver is None else _vtable_resolver
-        self._releaser = _releaser
+        self._releaser, self._render_available, self._capture_available = _releaser, False, False
         self._last_error: str | None = None
-        self._render_available = self._capture_available = False
 
     def _release_ptr(self, ptr: int | None) -> None:
         if not ptr:
@@ -253,17 +250,19 @@ class WindowsEndpointVolumeController:
         if _hr_failed(hr) or not dev.value:
             raise _ComCallError("IMMDeviceEnumerator::GetDefaultAudioEndpoint", hr)
         dev_ptr = int(dev.value)
-        act = self._vtable_resolver(
-            dev_ptr, IMMDEVICE_ACTIVATE_SLOT, _LONG, ctypes.POINTER(ComGuid),
-            wintypes.DWORD, _VOIDP, ctypes.POINTER(_VOIDP),
-        )
-        hr2 = int(act(
-            dev_ptr, ctypes.byref(IID_IAUDIO_ENDPOINT_VOLUME), CLSCTX_ALL, None, ctypes.byref(vol)
-        ))
-        if _hr_failed(hr2) or not vol.value:
+        try:
+            act = self._vtable_resolver(
+                dev_ptr, IMMDEVICE_ACTIVATE_SLOT, _LONG, ctypes.POINTER(ComGuid),
+                wintypes.DWORD, _VOIDP, ctypes.POINTER(_VOIDP),
+            )
+            hr2 = int(act(dev_ptr, ctypes.byref(IID_IAUDIO_ENDPOINT_VOLUME), CLSCTX_ALL, None,
+                          ctypes.byref(vol)))
+            if _hr_failed(hr2) or not vol.value:
+                raise _ComCallError("IMMDevice::Activate(IAudioEndpointVolume)", hr2)
+            return dev_ptr, int(vol.value)
+        except BaseException:
             self._release_ptr(dev_ptr)
-            raise _ComCallError("IMMDevice::Activate(IAudioEndpointVolume)", hr2)
-        return dev_ptr, int(vol.value)
+            raise
 
     @contextlib.contextmanager
     def _endpoint_session(self, data_flow: int) -> Iterator[int]:
@@ -313,64 +312,64 @@ class WindowsEndpointVolumeController:
         return muted
 
     def _run_op(
-        self, flow: int, op: Callable[[int], Any], default: Any
-    ) -> tuple[bool, Any, str | None]:
+        self, flow: int, op: Callable[[int], _T], default: _T
+    ) -> tuple[bool, _T, str | None]:
         attr = "_render_available" if flow == E_RENDER else "_capture_available"
         try:
             with self._endpoint_session(flow) as vp:
-                result = op(vp)
+                res = op(vp)
             setattr(self, attr, True)
             self._last_error = None
-            return True, result, None
+            return True, res, None
         except OSError as exc:
             setattr(self, attr, False)
+            msg = _sanitize_error_text(exc)
             if isinstance(exc, _ComCallError) and exc.hresult == E_NOTFOUND:
-                lbl = "Render" if flow == E_RENDER else "Capture"
-                msg = f"{lbl} endpoint not found (0x{E_NOTFOUND:08X})"
-            else:
-                msg = _sanitize_error_text(exc)
+                kind = "Render" if flow == E_RENDER else "Capture"
+                msg = f"{kind} endpoint not found (0x{E_NOTFOUND:08X})"
             self._last_error = msg
             logger.debug("Core Audio endpoint op (flow=%d) degraded: %s", flow, msg)
             return False, default, msg
 
-    def _vol_op(self, op: Callable[[int], float]) -> float:
+    def _locked_op(self, flow: int, op: Callable[[int], _T], default: _T) -> _T:
         with self._lock:
-            return float(self._run_op(E_RENDER, op, 0.0)[1])
+            return self._run_op(flow, op, default)[1]
 
-    def _mute_op(self, flow: int, op: Callable[[int], bool]) -> bool:
-        with self._lock:
-            return bool(self._run_op(flow, op, False)[1])
+    def _flip_mute(self, vp: int) -> bool:
+        return self._write_mute(vp, not self._read_mute(vp))
 
     def get_master_volume(self) -> float:
-        return self._vol_op(self._read_scalar)
+        return self._locked_op(E_RENDER, self._read_scalar, 0.0)
 
     def set_master_volume(self, level: float) -> float:
         clamped = _clamp_scalar(_validate_finite_float("level", level))
-        return self._vol_op(lambda vp: self._write_scalar(vp, clamped))
+        return self._locked_op(E_RENDER, lambda vp: self._write_scalar(vp, clamped), 0.0)
 
     def step_master_volume(self, delta: float) -> float:
         dv = _validate_finite_float("delta", delta)
-        return self._vol_op(lambda vp: self._write_scalar(vp, self._read_scalar(vp) + dv))
+        return self._locked_op(
+            E_RENDER, lambda vp: self._write_scalar(vp, self._read_scalar(vp) + dv), 0.0
+        )
 
     def get_master_mute(self) -> bool:
-        return self._mute_op(E_RENDER, self._read_mute)
+        return self._locked_op(E_RENDER, self._read_mute, False)
 
     def set_master_mute(self, muted: bool) -> bool:
         val = _validate_bool("muted", muted)
-        return self._mute_op(E_RENDER, lambda vp: self._write_mute(vp, val))
+        return self._locked_op(E_RENDER, lambda vp: self._write_mute(vp, val), False)
 
     def toggle_master_mute(self) -> bool:
-        return self._mute_op(E_RENDER, lambda vp: self._write_mute(vp, not self._read_mute(vp)))
+        return self._locked_op(E_RENDER, self._flip_mute, False)
 
     def get_mic_mute(self) -> bool:
-        return self._mute_op(E_CAPTURE, self._read_mute)
+        return self._locked_op(E_CAPTURE, self._read_mute, False)
 
     def set_mic_mute(self, muted: bool) -> bool:
         val = _validate_bool("muted", muted)
-        return self._mute_op(E_CAPTURE, lambda vp: self._write_mute(vp, val))
+        return self._locked_op(E_CAPTURE, lambda vp: self._write_mute(vp, val), False)
 
     def toggle_mic_mute(self) -> bool:
-        return self._mute_op(E_CAPTURE, lambda vp: self._write_mute(vp, not self._read_mute(vp)))
+        return self._locked_op(E_CAPTURE, self._flip_mute, False)
 
     def get_status(self) -> EndpointVolumeStatus:
         with self._lock:
@@ -393,10 +392,9 @@ class WindowsEndpointVolumeController:
 
 def create_default_audio_endpoint_controller() -> AudioEndpointController:
     """Create the platform-appropriate Core Audio endpoint controller."""
-    return (
-        WindowsEndpointVolumeController() if sys.platform == "win32"
-        else MockAudioEndpointController(render_available=False, capture_available=False)
-    )
+    if sys.platform == "win32":
+        return WindowsEndpointVolumeController()
+    return MockAudioEndpointController(render_available=False, capture_available=False)
 
 
 __all__ = [
