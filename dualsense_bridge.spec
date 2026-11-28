@@ -32,7 +32,7 @@ BUILD_MODE = os.environ.get("DUALSENSE_BUILD_MODE", "onefile").strip().lower()
 def _read_version() -> str:
     init_text = (PKG_DIR / "__init__.py").read_text(encoding="utf-8")
     match = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
-    return match.group(1) if match else "0.3.0"
+    return match.group(1) if match else "0.4.0"
 
 
 def _parse_version_tuple(version_str: str) -> tuple[int, int, int, int]:

@@ -340,6 +340,19 @@ label.mod-check-head {
 .warn-note, .list-item p.warn-note { color: #fcd34d; font-size: 0.78rem; margin-top: 0.3rem; }
 .danger-note, .list-item p.danger-note { color: #fca5a5; font-size: 0.78rem; margin-top: 0.3rem; }
 
+.header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+.btn-xs { padding: 0.28rem 0.62rem; font-size: 0.75rem; border-radius: 7px; }
+.add-drawer {
+  background: rgba(9, 15, 29, 0.72); border: 1px solid var(--border);
+  border-radius: 10px; padding: 0.55rem 0.85rem;
+}
+.add-drawer summary {
+  cursor: pointer; font-weight: 600; font-size: 0.83rem; color: var(--accent);
+  list-style: none; user-select: none;
+}
+.add-drawer summary::-webkit-details-marker { display: none; }
+.add-drawer[open] .drawer-body { margin-top: 0.8rem; padding-top: 0.75rem; border-top: 1px solid var(--border); }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

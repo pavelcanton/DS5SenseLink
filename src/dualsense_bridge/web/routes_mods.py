@@ -22,6 +22,7 @@ from dualsense_bridge.web.http_utils import (
     parse_json_object,
     sanitize_error_message,
 )
+from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 
 APP_MOD_CATALOG_KEY: web.AppKey[ModCatalog] = web.AppKey("mod_catalog", ModCatalog)
 APP_MOD_DOWNLOADER_KEY: web.AppKey[ModDownloader] = web.AppKey("mod_downloader", ModDownloader)
@@ -125,6 +126,7 @@ async def _handle_mods_catalog(request: web.Request) -> web.Response:
     catalog = request.app[APP_MOD_CATALOG_KEY]
     downloader = request.app[APP_MOD_DOWNLOADER_KEY]
     installer = request.app[APP_MOD_INSTALLER_KEY]
+    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
     game_id = request.query.get("game_id") or None
     tier_raw = request.query.get("tier") or None
     tier: ModTier | None = (
@@ -134,17 +136,23 @@ async def _handle_mods_catalog(request: web.Request) -> web.Response:
         if tier_raw == "nexusmods"
         else None
     )
-    entries = [e.model_dump() for e in catalog.list_entries(game_id=game_id, tier=tier)]
-    return web.json_response(
-        {
-            "ok": True,
-            "data": {
-                "mods": entries,
-                "staged": downloader.list_staged(),
-                "installed": installer.list_installed(),
-            },
-        }
+    source_map = (
+        {str(m["id"]): m["source"] for m in manager.list_mods_dicts()}
+        if manager is not None
+        else {}
     )
+    entries = [
+        {**e.model_dump(), "source": source_map.get(e.id, "bundled")}
+        for e in catalog.list_entries(game_id=game_id, tier=tier)
+    ]
+    data: dict[str, Any] = {
+        "mods": entries,
+        "staged": downloader.list_staged(),
+        "installed": installer.list_installed(),
+    }
+    if manager is not None:
+        data["catalog_status"] = manager.get_status()
+    return web.json_response({"ok": True, "data": data})
 
 
 async def _handle_mods_download(request: web.Request) -> web.Response:
@@ -289,15 +297,20 @@ async def _handle_mods_uninstall(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "data": res})
 
 
-async def _handle_games_scan(_request: web.Request) -> web.Response:
-    installed = await asyncio.to_thread(scan_installed_games)
+async def _handle_games_scan(request: web.Request) -> web.Response:
+    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
+    if manager is not None:
+        installed = await asyncio.to_thread(scan_installed_games, catalog=manager.games)
+    else:
+        installed = await asyncio.to_thread(scan_installed_games)
     return web.json_response(
         {"ok": True, "data": {"installed_games": [g.to_dict() for g in installed]}}
     )
 
 
-async def _handle_buyers_guide(_request: web.Request) -> web.Response:
-    guide = load_json_resource("buyers_guide.json")
+async def _handle_buyers_guide(request: web.Request) -> web.Response:
+    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
+    guide = manager.buyers_guide if manager is not None else load_json_resource("buyers_guide.json")
     return web.json_response({"ok": True, "data": guide})
 
 

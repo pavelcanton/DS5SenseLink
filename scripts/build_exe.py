@@ -262,6 +262,7 @@ async def _verify_static_and_catalog_routes(
         "/favicon.ico",
         "/static/app.js",
         "/static/panels.js",
+        "/static/catalog_ui.js",
         "/static/styles.css",
     )
     for path in static_paths:

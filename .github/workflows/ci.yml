@@ -57,3 +57,6 @@ jobs:
 
       - name: Check Web UI panels.js syntax
         run: node --check src/dualsense_bridge/web/static/panels.js
+
+      - name: Check Web UI catalog_ui.js syntax
+        run: node --check src/dualsense_bridge/web/static/catalog_ui.js

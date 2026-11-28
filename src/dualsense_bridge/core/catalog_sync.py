@@ -1,0 +1,494 @@
+"""Dynamic 3-layer catalog manager: bundled baseline + GitHub sync + user games/mods (Layer 3)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+import pathlib
+import re
+import threading
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+import aiohttp
+from pydantic import ValidationError
+
+from dualsense_bridge.core.game_detector import GameCatalogEntry, GameMetadata
+from dualsense_bridge.data import load_json_resource
+from dualsense_bridge.mods.catalog import (
+    ModCatalogEntry,
+    is_windows_reserved_name,
+    sanitize_mod_id,
+)
+from dualsense_bridge.paths import default_catalogs_dir
+
+logger = logging.getLogger(__name__)
+
+CatalogSource = Literal["bundled", "synced", "user"]
+CatalogFetcher = Callable[[str, int], Awaitable[bytes]]
+
+DEFAULT_CATALOG_SYNC_BASE = (
+    "https://raw.githubusercontent.com/pavelcanton/dualsense-bridge/main/src/dualsense_bridge/data"
+)
+ALLOWED_SYNC_HOST = "raw.githubusercontent.com"
+ALLOWED_SYNC_PATH_PREFIX = "/pavelcanton/dualsense-bridge/"
+MAX_CATALOG_JSON_BYTES = 512 * 1024
+_SYNC_TIMEOUT_SECONDS = 15.0
+_MAX_USER_ENTRIES = 256
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+_SYNCED_GAMES_FILE = "synced_games.json"
+_SYNCED_MODS_FILE = "synced_mods.json"
+_SYNCED_GUIDE_FILE = "synced_buyers_guide.json"
+_SYNC_META_FILE = "sync_meta.json"
+_USER_GAMES_FILE = "user_games.json"
+_USER_MODS_FILE = "user_mods.json"
+
+
+def validate_catalog_sync_url(url: str) -> str:
+    """Enforce strict HTTPS pin to the official GitHub raw catalog prefix (zero SSRF)."""
+    if not url or url != url.strip() or "\\" in url:
+        raise ValueError("Blocked malformed catalog sync URL")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("Blocked control characters in catalog sync URL")
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError("Catalog sync requires HTTPS")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Blocked embedded credentials in catalog sync URL")
+    host = (parsed.hostname or "").lower()
+    if host != ALLOWED_SYNC_HOST:
+        raise ValueError(f"Blocked non-allowlisted catalog sync host: {host!r}")
+    if parsed.port is not None and parsed.port != 443:
+        raise ValueError(f"Blocked non-standard HTTPS port: {parsed.port}")
+    if not parsed.path.startswith(ALLOWED_SYNC_PATH_PREFIX) or ".." in parsed.path:
+        raise ValueError("Catalog sync path outside official repository prefix")
+    if not parsed.path.endswith(".json"):
+        raise ValueError("Catalog sync URL must target a .json file")
+    return url
+
+
+def slugify_user_id(prefix: str, label: str) -> str:
+    """Create a safe filesystem/URL identifier for user-added games or mods."""
+    slug = _SLUG_RE.sub("_", label.strip().lower()).strip("_")
+    if not slug:
+        slug = "entry"
+    candidate = f"{prefix}_{slug}"[:56].rstrip("_")
+    if is_windows_reserved_name(candidate):
+        candidate = f"{prefix}_item_{slug[:40]}"
+    return candidate
+
+
+def _atomic_write_json(path: pathlib.Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    try:
+        tmp.write_text(encoded, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _parse_games_list(raw: Any, *, require_non_empty: bool) -> list[GameCatalogEntry]:
+    if not isinstance(raw, list):
+        raise ValueError("games catalog payload must be a JSON array")
+    entries: list[GameCatalogEntry] = []
+    seen_ids: set[str] = set()
+    for item in raw:
+        entry = GameCatalogEntry.model_validate(item)
+        if entry.id in seen_ids:
+            raise ValueError(f"Duplicate game id in catalog: {entry.id!r}")
+        seen_ids.add(entry.id)
+        entries.append(entry)
+    if require_non_empty and not entries:
+        raise ValueError("Synced games catalog must not be empty")
+    return entries
+
+
+def _parse_mods_list(raw: Any, *, require_non_empty: bool) -> list[ModCatalogEntry]:
+    if not isinstance(raw, list):
+        raise ValueError("mods catalog payload must be a JSON array")
+    entries: list[ModCatalogEntry] = []
+    seen_ids: set[str] = set()
+    for item in raw:
+        entry = ModCatalogEntry.model_validate(item)
+        if entry.id in seen_ids:
+            raise ValueError(f"Duplicate mod id in catalog: {entry.id!r}")
+        seen_ids.add(entry.id)
+        entries.append(entry)
+    if require_non_empty and not entries:
+        raise ValueError("Synced mods catalog must not be empty")
+    return entries
+
+
+def _parse_buyers_guide(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("buyers_guide payload must be a JSON object")
+    if not isinstance(raw.get("revisions"), list) or not isinstance(
+        raw.get("connection_plans"), list
+    ):
+        raise ValueError("buyers_guide requires revisions and connection_plans lists")
+    return dict(raw)
+
+
+async def _default_https_fetcher(url: str, max_bytes: int) -> bytes:
+    safe_url = validate_catalog_sync_url(url)
+    timeout = aiohttp.ClientTimeout(total=_SYNC_TIMEOUT_SECONDS)
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "DualSenseBridge-CatalogSync/0.4",
+    }
+    async with (
+        aiohttp.ClientSession(timeout=timeout, headers=headers) as session,
+        session.get(safe_url, allow_redirects=False) as resp,
+    ):
+        if resp.status != 200:
+            name = pathlib.PurePosixPath(url).name
+            raise ValueError(f"Catalog sync HTTP {resp.status} for {name}")
+        if resp.content_length is not None and resp.content_length > max_bytes:
+            raise ValueError("Remote catalog file exceeds 512 KiB safety cap")
+        buf = bytearray()
+        async for chunk in resp.content.iter_chunked(16_384):
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError("Remote catalog stream exceeds 512 KiB safety cap")
+        return bytes(buf)
+
+
+def _read_local_json(path: pathlib.Path) -> Any | None:
+    if not path.is_file():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+        if len(raw_bytes) > MAX_CATALOG_JSON_BYTES:
+            logger.warning("Ignoring oversized local catalog file: %s", path.name)
+            return None
+        return json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        logger.warning("Ignoring unreadable local catalog %s (%s)", path.name, type(exc).__name__)
+        return None
+
+
+class CatalogManager:
+    """Owns 3-layer games/mods/guide catalogs (bundled < synced < user) with live hot-reload."""
+
+    def __init__(
+        self,
+        catalogs_dir: pathlib.Path | None = None,
+        *,
+        sync_base_url: str = DEFAULT_CATALOG_SYNC_BASE,
+        fetcher: CatalogFetcher | None = None,
+        on_games_changed: Callable[[tuple[GameMetadata, ...]], None] | None = None,
+        on_mods_changed: Callable[[tuple[ModCatalogEntry, ...]], None] | None = None,
+    ) -> None:
+        self._dir = catalogs_dir or default_catalogs_dir()
+        self._sync_base_url = sync_base_url.rstrip("/")
+        self._fetcher: CatalogFetcher = fetcher or _default_https_fetcher
+        self._on_games_changed = on_games_changed
+        self._on_mods_changed = on_mods_changed
+        self._lock = threading.RLock()
+
+        self._bundled_games = tuple(
+            _parse_games_list(load_json_resource("games_catalog.json"), require_non_empty=True)
+        )
+        self._bundled_mods = tuple(
+            _parse_mods_list(load_json_resource("mods_catalog.json"), require_non_empty=True)
+        )
+        self._bundled_guide = _parse_buyers_guide(load_json_resource("buyers_guide.json"))
+
+        self._synced_games: tuple[GameCatalogEntry, ...] = ()
+        self._synced_mods: tuple[ModCatalogEntry, ...] = ()
+        self._synced_guide: dict[str, Any] | None = None
+        self._user_games: list[GameCatalogEntry] = []
+        self._user_mods: list[ModCatalogEntry] = []
+        self._last_sync_ts: float | None = None
+
+        self._merged_games: tuple[GameMetadata, ...] = ()
+        self._game_sources: dict[str, CatalogSource] = {}
+        self._merged_mods: tuple[ModCatalogEntry, ...] = ()
+        self._mod_sources: dict[str, CatalogSource] = {}
+
+        self._load_disk_overlays()
+        self._rebuild_merged()
+
+    def _load_disk_overlays(self) -> None:
+        self._synced_games = tuple(self._load_optional_games(_SYNCED_GAMES_FILE))
+        self._synced_mods = tuple(self._load_optional_mods(_SYNCED_MODS_FILE))
+        guide_raw = _read_local_json(self._dir / _SYNCED_GUIDE_FILE)
+        if guide_raw is not None:
+            try:
+                self._synced_guide = _parse_buyers_guide(guide_raw)
+            except ValueError as exc:
+                logger.warning("Ignoring invalid synced buyers guide: %s", exc)
+        self._user_games = self._load_optional_games(_USER_GAMES_FILE)
+        self._user_mods = self._load_optional_mods(_USER_MODS_FILE)
+        meta_raw = _read_local_json(self._dir / _SYNC_META_FILE)
+        if isinstance(meta_raw, dict) and isinstance(meta_raw.get("last_sync_ts"), (int, float)):
+            self._last_sync_ts = float(meta_raw["last_sync_ts"])
+
+    def _load_optional_games(self, filename: str) -> list[GameCatalogEntry]:
+        raw = _read_local_json(self._dir / filename)
+        if raw is None:
+            return []
+        try:
+            return _parse_games_list(raw, require_non_empty=False)
+        except (ValidationError, ValueError) as exc:
+            logger.warning("Ignoring invalid %s: %s", filename, type(exc).__name__)
+            return []
+
+    def _load_optional_mods(self, filename: str) -> list[ModCatalogEntry]:
+        raw = _read_local_json(self._dir / filename)
+        if raw is None:
+            return []
+        try:
+            return _parse_mods_list(raw, require_non_empty=False)
+        except (ValidationError, ValueError) as exc:
+            logger.warning("Ignoring invalid %s: %s", filename, type(exc).__name__)
+            return []
+
+    def _rebuild_merged(self) -> None:
+        game_map: dict[str, GameCatalogEntry] = {}
+        game_src: dict[str, CatalogSource] = {}
+        game_layers: tuple[tuple[CatalogSource, Sequence[GameCatalogEntry]], ...] = (
+            ("bundled", self._bundled_games),
+            ("synced", self._synced_games),
+            ("user", self._user_games),
+        )
+        for src_name, game_bucket in game_layers:
+            for g in game_bucket:
+                game_map[g.id] = g
+                game_src[g.id] = src_name
+        self._merged_games = tuple(entry.to_metadata() for entry in game_map.values())
+        self._game_sources = game_src
+
+        mod_map: dict[str, ModCatalogEntry] = {}
+        mod_src: dict[str, CatalogSource] = {}
+        mod_layers: tuple[tuple[CatalogSource, Sequence[ModCatalogEntry]], ...] = (
+            ("bundled", self._bundled_mods),
+            ("synced", self._synced_mods),
+            ("user", self._user_mods),
+        )
+        for src_name, mod_bucket in mod_layers:
+            for m in mod_bucket:
+                mod_map[m.id] = m
+                mod_src[m.id] = src_name
+        self._merged_mods = tuple(mod_map.values())
+        self._mod_sources = mod_src
+
+    def attach_listeners(
+        self,
+        *,
+        on_games_changed: Callable[[tuple[GameMetadata, ...]], None] | None = None,
+        on_mods_changed: Callable[[tuple[ModCatalogEntry, ...]], None] | None = None,
+    ) -> None:
+        """Bind or replace hot-reload callbacks for live GameDetector and ModCatalog."""
+        with self._lock:
+            if on_games_changed is not None:
+                self._on_games_changed = on_games_changed
+            if on_mods_changed is not None:
+                self._on_mods_changed = on_mods_changed
+
+    def _notify_listeners(self) -> None:
+        games = self._merged_games
+        mods = self._merged_mods
+        if self._on_games_changed is not None:
+            self._on_games_changed(games)
+        if self._on_mods_changed is not None:
+            self._on_mods_changed(mods)
+
+    @property
+    def games(self) -> tuple[GameMetadata, ...]:
+        with self._lock:
+            return self._merged_games
+
+    @property
+    def mods(self) -> tuple[ModCatalogEntry, ...]:
+        with self._lock:
+            return self._merged_mods
+
+    @property
+    def buyers_guide(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._synced_guide or self._bundled_guide)
+
+    def list_games_dicts(self) -> list[dict[str, object]]:
+        with self._lock:
+            return [
+                {**g.to_dict(), "source": self._game_sources.get(g.game_id, "bundled")}
+                for g in self._merged_games
+            ]
+
+    def list_mods_dicts(
+        self,
+        *,
+        game_id: str | None = None,
+        tier: str | None = None,
+    ) -> list[dict[str, object]]:
+        with self._lock:
+            items: list[dict[str, object]] = []
+            for m in self._merged_mods:
+                if game_id and game_id not in m.games:
+                    continue
+                if tier and m.tier != tier:
+                    continue
+                items.append({**m.model_dump(), "source": self._mod_sources.get(m.id, "bundled")})
+            return items
+
+    def get_status(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "has_synced_overlay": bool(
+                    self._synced_games or self._synced_mods or self._synced_guide
+                ),
+                "last_sync_ts": self._last_sync_ts,
+                "games_total": len(self._merged_games),
+                "games_bundled": len(self._bundled_games),
+                "games_synced": len(self._synced_games),
+                "games_user": len(self._user_games),
+                "mods_total": len(self._merged_mods),
+                "mods_bundled": len(self._bundled_mods),
+                "mods_synced": len(self._synced_mods),
+                "mods_user": len(self._user_mods),
+            }
+
+    async def sync_from_github(self) -> dict[str, object]:
+        """Download, validate, and atomically persist latest catalogs from official GitHub repo."""
+        games_raw = await self._fetch_json("games_catalog.json")
+        mods_raw = await self._fetch_json("mods_catalog.json")
+        guide_raw = await self._fetch_json("buyers_guide.json")
+
+        parsed_games = _parse_games_list(games_raw, require_non_empty=True)
+        parsed_mods = _parse_mods_list(mods_raw, require_non_empty=True)
+        parsed_guide = _parse_buyers_guide(guide_raw)
+        now = round(time.time(), 3)
+
+        with self._lock:
+            _atomic_write_json(
+                self._dir / _SYNCED_GAMES_FILE, [g.model_dump() for g in parsed_games]
+            )
+            _atomic_write_json(
+                self._dir / _SYNCED_MODS_FILE, [m.model_dump() for m in parsed_mods]
+            )
+            _atomic_write_json(self._dir / _SYNCED_GUIDE_FILE, parsed_guide)
+            _atomic_write_json(self._dir / _SYNC_META_FILE, {"last_sync_ts": now})
+            self._synced_games = tuple(parsed_games)
+            self._synced_mods = tuple(parsed_mods)
+            self._synced_guide = parsed_guide
+            self._last_sync_ts = now
+            self._rebuild_merged()
+        self._notify_listeners()
+        return self.get_status()
+
+    async def _fetch_json(self, filename: str) -> Any:
+        url = validate_catalog_sync_url(f"{self._sync_base_url}/{filename}")
+        raw_bytes = await self._fetcher(url, MAX_CATALOG_JSON_BYTES)
+        if len(raw_bytes) > MAX_CATALOG_JSON_BYTES:
+            raise ValueError(f"Remote {filename} exceeds 512 KiB safety cap")
+        return json.loads(raw_bytes.decode("utf-8"))
+
+    def reset_synced(self) -> dict[str, object]:
+        """Remove synced remote overlays while preserving all user-added games and mods."""
+        with self._lock:
+            for fname in (
+                _SYNCED_GAMES_FILE,
+                _SYNCED_MODS_FILE,
+                _SYNCED_GUIDE_FILE,
+                _SYNC_META_FILE,
+            ):
+                (self._dir / fname).unlink(missing_ok=True)
+            self._synced_games = ()
+            self._synced_mods = ()
+            self._synced_guide = None
+            self._last_sync_ts = None
+            self._rebuild_merged()
+        self._notify_listeners()
+        return self.get_status()
+
+    def upsert_user_game(self, payload: dict[str, Any]) -> dict[str, object]:
+        """Validate and persist a custom game entry, then hot-reload GameDetector."""
+        data = dict(payload)
+        raw_id = str(data.get("id", "")).strip()
+        if not raw_id:
+            data["id"] = slugify_user_id("user_game", str(data.get("title", "game")))
+        entry = GameCatalogEntry.model_validate(data)
+        with self._lock:
+            existing_idx = next(
+                (i for i, g in enumerate(self._user_games) if g.id == entry.id), None
+            )
+            if existing_idx is None and len(self._user_games) >= _MAX_USER_ENTRIES:
+                raise ValueError(f"Maximum of {_MAX_USER_ENTRIES} custom games reached")
+            new_exes = {e.lower() for e in entry.exe_names}
+            for g in self._user_games:
+                if g.id != entry.id and new_exes.intersection(e.lower() for e in g.exe_names):
+                    raise ValueError(f"Executable already mapped by custom game {g.id!r}")
+            updated = list(self._user_games)
+            if existing_idx is not None:
+                updated[existing_idx] = entry
+            else:
+                updated.append(entry)
+            _atomic_write_json(self._dir / _USER_GAMES_FILE, [g.model_dump() for g in updated])
+            self._user_games = updated
+            self._rebuild_merged()
+        self._notify_listeners()
+        return {**entry.to_metadata().to_dict(), "source": "user"}
+
+    def delete_user_game(self, game_id: str) -> dict[str, object]:
+        """Delete a user-added game by ID and hot-reload GameDetector."""
+        cleaned = game_id.strip()
+        if not _SAFE_GAME_ID_RE.match(cleaned):
+            raise ValueError(f"Invalid game id: {game_id!r}")
+        with self._lock:
+            updated = [g for g in self._user_games if g.id != cleaned]
+            if len(updated) == len(self._user_games):
+                raise KeyError(f"Custom game not found: {cleaned}")
+            _atomic_write_json(self._dir / _USER_GAMES_FILE, [g.model_dump() for g in updated])
+            self._user_games = updated
+            self._rebuild_merged()
+        self._notify_listeners()
+        return self.get_status()
+
+    def upsert_user_mod(self, payload: dict[str, Any]) -> dict[str, object]:
+        """Validate and persist a custom GitHub/NexusMods entry, then hot-reload ModCatalog."""
+        data = dict(payload)
+        raw_id = str(data.get("id", "")).strip()
+        if not raw_id:
+            data["id"] = slugify_user_id("user_mod", str(data.get("name", "mod")))
+        entry = ModCatalogEntry.model_validate(data)
+        with self._lock:
+            existing_idx = next(
+                (i for i, m in enumerate(self._user_mods) if m.id == entry.id), None
+            )
+            if existing_idx is None and len(self._user_mods) >= _MAX_USER_ENTRIES:
+                raise ValueError(f"Maximum of {_MAX_USER_ENTRIES} custom mods reached")
+            updated = list(self._user_mods)
+            if existing_idx is not None:
+                updated[existing_idx] = entry
+            else:
+                updated.append(entry)
+            _atomic_write_json(self._dir / _USER_MODS_FILE, [m.model_dump() for m in updated])
+            self._user_mods = updated
+            self._rebuild_merged()
+        self._notify_listeners()
+        return {**entry.model_dump(), "source": "user"}
+
+    def delete_user_mod(self, mod_id: str) -> dict[str, object]:
+        """Delete a user-added mod by ID and hot-reload ModCatalog."""
+        safe_id = sanitize_mod_id(mod_id)
+        with self._lock:
+            updated = [m for m in self._user_mods if m.id != safe_id]
+            if len(updated) == len(self._user_mods):
+                raise KeyError(f"Custom mod not found: {safe_id}")
+            _atomic_write_json(self._dir / _USER_MODS_FILE, [m.model_dump() for m in updated])
+            self._user_mods = updated
+            self._rebuild_merged()
+        self._notify_listeners()
+        return self.get_status()

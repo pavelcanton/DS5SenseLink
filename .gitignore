@@ -16,6 +16,7 @@ venv/
 profiles/*.local.json
 recordings/*.local.json
 downloads/
+catalogs/
 .env
 .env.*
 .serena/

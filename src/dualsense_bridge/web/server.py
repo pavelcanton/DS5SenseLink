@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsConfig
+from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.game_detector import GAME_CATALOG
 from dualsense_bridge.core.profiles import ProfileConfigModel, TriggerConfigModel
@@ -41,6 +42,10 @@ from dualsense_bridge.web.http_utils import (
     read_json_text,
     require_json_content_type,
     sanitize_error_message,
+)
+from dualsense_bridge.web.routes_catalog import (
+    APP_CATALOG_MANAGER_KEY,
+    register_catalog_routes,
 )
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY, register_live_routes
 from dualsense_bridge.web.routes_mods import register_mod_routes
@@ -350,15 +355,21 @@ async def _handle_doctor(request: web.Request) -> web.Response:
 
 async def _handle_profiles(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
+    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
     profiles = [p.model_dump() for p in engine.list_profiles()]
     presets = {
         key: TriggerConfigModel.from_effect(eff).model_dump()
         for key, eff in TRIGGER_PRESETS.items()
     }
-    games = [g.to_dict() for g in GAME_CATALOG]
-    return web.json_response(
-        {"ok": True, "data": {"profiles": profiles, "trigger_presets": presets, "games": games}}
+    games = (
+        manager.list_games_dicts()
+        if manager is not None
+        else [g.to_dict() for g in GAME_CATALOG]
     )
+    data: dict[str, Any] = {"profiles": profiles, "trigger_presets": presets, "games": games}
+    if manager is not None:
+        data["catalog_status"] = manager.get_status()
+    return web.json_response({"ok": True, "data": data})
 
 
 async def _handle_profile_select(request: web.Request) -> web.Response:
@@ -620,6 +631,28 @@ async def _close_active_websockets(app: web.Application) -> None:
         await asyncio.gather(*(_close_one_ws(ws) for ws in clients), return_exceptions=True)
 
 
+def _wire_catalog_services(
+    app: web.Application,
+    engine: DualSenseWorkbenchEngine,
+    *,
+    mod_catalog: ModCatalog | None,
+    mod_downloader: ModDownloader | None,
+    mod_installer: ModInstaller | None,
+    catalog_manager: CatalogManager | None,
+) -> None:
+    cat = mod_catalog or ModCatalog()
+    mgr = catalog_manager or CatalogManager()
+    mgr.attach_listeners(
+        on_games_changed=engine.reload_game_catalog,
+        on_mods_changed=cat.update_entries,
+    )
+    if catalog_manager is not None or mod_catalog is None:
+        engine.reload_game_catalog(mgr.games)
+        cat.update_entries(mgr.mods)
+    register_catalog_routes(app, mgr)
+    register_mod_routes(app, catalog=cat, downloader=mod_downloader, installer=mod_installer)
+
+
 def create_web_app(
     engine: DualSenseWorkbenchEngine,
     dsx_server: DsxUdpServer | None = None,
@@ -627,6 +660,7 @@ def create_web_app(
     mod_catalog: ModCatalog | None = None,
     mod_downloader: ModDownloader | None = None,
     mod_installer: ModInstaller | None = None,
+    catalog_manager: CatalogManager | None = None,
 ) -> web.Application:
     """Construct the configured local-only aiohttp Web Application."""
     app = web.Application(middlewares=[_security_middleware])
@@ -659,7 +693,12 @@ def create_web_app(
     app.router.add_post("/api/mock/input", _handle_mock_input)
 
     register_live_routes(app)
-    register_mod_routes(
-        app, catalog=mod_catalog, downloader=mod_downloader, installer=mod_installer
+    _wire_catalog_services(
+        app,
+        engine,
+        mod_catalog=mod_catalog,
+        mod_downloader=mod_downloader,
+        mod_installer=mod_installer,
+        catalog_manager=catalog_manager,
     )
     return app

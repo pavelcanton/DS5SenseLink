@@ -5,10 +5,10 @@
 [![CI](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
-[![Status: v0.3.0-beta](https://img.shields.io/badge/Status-v0.3.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta)
+[![Status: v0.4.0-beta](https://img.shields.io/badge/Status-v0.4.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.4.0-beta)
 
 > [!NOTE]
-> **`v0.3.0-beta` Status:** The software stack has been re-verified from scratch with independent first-principles tests (**289 tests passing: 283 core + 6 property-fuzz across 6,000+ deterministic inputs, 99.7% statement / 98.4% branch coverage, 15/15 = 100% mutation kill score, 0 Semgrep findings, 0 `ruff` / `mypy --strict` / `node --check` issues**), 41 real bugs fixed, the 9-tab Web UI visually upgraded, and a standalone **`DualSenseBridge.exe`** published in [Releases](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta). Live hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and pull requests are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+> **`v0.4.0-beta` Status:** Adds **1-click GitHub catalog sync** for games, mods, and Buyer's Guide (no `.exe` rebuild and zero background network calls), **in-UI custom game (`.exe`) & custom mod CRUD** with live hot-reload into `GameDetector` / `ModCatalog`, and a **weekly GitHub Actions auto-PR workflow** checking upstream mod releases. Verified by an independent hard-oracle suite (**318 tests: 312 core + 6 property-fuzz across 6,000+ inputs, 99.1% statement / 97.5% branch coverage [98.7% combined], 15/15 mutation kill score, 0 Semgrep / `ruff` / `mypy --strict` / `node --check` issues**), with a standalone **`DualSenseBridge.exe`** in [Releases](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.4.0-beta). Live hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and PRs are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="DualSense Bridge — Local Web UI (Controller & Connection tab, Mock Simulator)" width="100%" />
@@ -53,14 +53,15 @@ py run.py serve --mock
 
 ### Standalone Windows `.exe` (`DualSenseBridge.exe`)
 
-A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.3.0-beta`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta) alongside `SHA256SUMS.txt`.
+A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.4.0-beta`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.4.0-beta) alongside `SHA256SUMS.txt`.
 
-- **Double-click `DualSenseBridge.exe`:** launches the local Web UI (`http://127.0.0.1:8765`) + DSX UDP `6969` server and opens your browser automatically (falling back to the `Mock` simulator if no physical controller is attached). User profiles and Mod Hub staging/backups are stored under `%LOCALAPPDATA%\DualSenseBridge` (overrideable via `DUALSENSE_DATA_DIR`).
+- **Double-click `DualSenseBridge.exe`:** launches the local Web UI (`http://127.0.0.1:8765`) + DSX UDP `6969` server and opens your browser automatically (falling back to the `Mock` simulator if no physical controller is attached). User profiles, synced/custom catalogs, and Mod Hub staging/backups are stored under `%LOCALAPPDATA%\DualSenseBridge` (overrideable via `DUALSENSE_DATA_DIR`).
 - **CLI usage from PowerShell / Terminal:**
   ```powershell
   .\DualSenseBridge.exe --version
   .\DualSenseBridge.exe doctor --json
   .\DualSenseBridge.exe probe-hid
+  .\DualSenseBridge.exe sync-catalogs
   .\DualSenseBridge.exe serve --mock --port 8765 --no-browser
   ```
   *(Environment flags: `DUALSENSE_NO_BROWSER=1` disables auto-opening a browser tab; `DUALSENSE_NO_PAUSE=1` skips the interactive console pause on fatal startup errors.)*
@@ -172,6 +173,7 @@ py -m ruff check src tests run.py scripts
 py -m mypy --strict --explicit-package-bases src tests run.py scripts
 node --check src/dualsense_bridge/web/static/app.js
 node --check src/dualsense_bridge/web/static/panels.js
+node --check src/dualsense_bridge/web/static/catalog_ui.js
 ```
 
 ---

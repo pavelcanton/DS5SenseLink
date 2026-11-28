@@ -5,10 +5,13 @@ from __future__ import annotations
 import ctypes
 import functools
 import pathlib
+import re
 import sys
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dualsense_bridge.data import load_json_resource
 
@@ -19,6 +22,91 @@ PassthroughMode = Literal[
     "telemetry",
     "dsx_udp",
 ]
+_SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SAFE_EXE_NAME_RE = re.compile(r"^[a-zA-Z0-9._ -]{1,128}\.exe$", re.IGNORECASE)
+_ALLOWED_TELEMETRY_SOURCES = frozenset({"forza", "f1", "ac_acc", "ac_evo", "beamng"})
+
+
+class GameCatalogEntry(BaseModel):
+    """Strict validated schema for bundled, synced, and user-added game catalog entries."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=120)
+    exe_names: list[str] = Field(min_length=1, max_length=16)
+    profile_id: str = Field(default="default", min_length=1, max_length=48)
+    category: str = Field(default="Custom", min_length=1, max_length=64)
+    native_dualsense_usb: bool = False
+    native_dualsense_bt: bool = False
+    passthrough_mode: PassthroughMode = "profile"
+    telemetry_source: str | None = Field(default=None, max_length=32)
+    recommended_mods: list[str] = Field(default_factory=list, max_length=16)
+    steam_app_id: int | None = Field(default=None, ge=1, le=999_999_999)
+    notes: str = Field(default="", max_length=500)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _SAFE_GAME_ID_RE.match(cleaned):
+            raise ValueError(f"Invalid game id {value!r}: expected ^[a-zA-Z0-9_-]{{1,64}}$")
+        return cleaned
+
+    @field_validator("title", "category", "profile_id")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or any(ord(ch) < 0x20 for ch in cleaned):
+            raise ValueError("Text field must be non-empty without control characters")
+        return cleaned
+
+    @field_validator("exe_names")
+    @classmethod
+    def _validate_exe_names(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            item = raw.strip()
+            if not item or "/" in item or "\\" in item or ".." in item or "\x00" in item:
+                raise ValueError(f"Invalid executable filename: {raw!r}")
+            if not _SAFE_EXE_NAME_RE.match(item):
+                raise ValueError(f"Executable must be a valid .exe basename: {raw!r}")
+            low = item.lower()
+            if low not in seen:
+                seen.add(low)
+                cleaned.append(item)
+        if not cleaned:
+            raise ValueError("At least one valid .exe filename is required")
+        return cleaned
+
+    @field_validator("telemetry_source")
+    @classmethod
+    def _validate_telemetry_source(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in _ALLOWED_TELEMETRY_SOURCES:
+            raise ValueError(f"Unsupported telemetry_source: {value!r}")
+        return cleaned
+
+    def to_metadata(self) -> GameMetadata:
+        return GameMetadata(
+            game_id=self.id,
+            title=self.title,
+            exe_names=tuple(self.exe_names),
+            profile_id=self.profile_id,
+            category=self.category,
+            native_dualsense_usb=self.native_dualsense_usb,
+            native_dualsense_bt=self.native_dualsense_bt,
+            passthrough_mode=self.passthrough_mode,
+            telemetry_source=self.telemetry_source,
+            recommended_mods=tuple(self.recommended_mods),
+            steam_app_id=self.steam_app_id,
+            notes=self.notes,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,32 +158,7 @@ def _parse_passthrough_mode(raw: object) -> PassthroughMode:
 
 def _load_bundled_game_catalog() -> tuple[GameMetadata, ...]:
     raw_entries: list[dict[str, object]] = load_json_resource("games_catalog.json")
-    items: list[GameMetadata] = []
-    for row in raw_entries:
-        exe_raw = row.get("exe_names")
-        mods_raw = row.get("recommended_mods")
-        steam_raw = row.get("steam_app_id")
-        tel_raw = row.get("telemetry_source")
-        mode = _parse_passthrough_mode(row.get("passthrough_mode", "profile"))
-        items.append(
-            GameMetadata(
-                game_id=str(row.get("id", "")),
-                title=str(row.get("title", "")),
-                exe_names=tuple(str(x) for x in exe_raw) if isinstance(exe_raw, list) else (),
-                profile_id=str(row.get("profile_id", "default")),
-                category=str(row.get("category", "General")),
-                native_dualsense_usb=bool(row.get("native_dualsense_usb", False)),
-                native_dualsense_bt=bool(row.get("native_dualsense_bt", False)),
-                passthrough_mode=mode,
-                telemetry_source=str(tel_raw) if tel_raw is not None else None,
-                recommended_mods=(
-                    tuple(str(m) for m in mods_raw) if isinstance(mods_raw, list) else ()
-                ),
-                steam_app_id=int(steam_raw) if isinstance(steam_raw, int) else None,
-                notes=str(row.get("notes", "")),
-            )
-        )
-    return tuple(items)
+    return tuple(GameCatalogEntry.model_validate(row).to_metadata() for row in raw_entries)
 
 
 GAME_CATALOG: tuple[GameMetadata, ...] = _load_bundled_game_catalog()
@@ -176,24 +239,32 @@ class GameDetector:
         catalog: tuple[GameMetadata, ...] = GAME_CATALOG,
     ) -> None:
         self._probe = probe or WindowsProcessProbe()
-        self._index: dict[str, GameMetadata] = {
-            exe.lower(): entry for entry in catalog for exe in entry.exe_names
-        }
-        self._by_id: dict[str, GameMetadata] = {
-            entry.game_id: entry for entry in catalog if entry.game_id
-        }
-        self._catalog = catalog
+        self._state: tuple[
+            tuple[GameMetadata, ...], dict[str, GameMetadata], dict[str, GameMetadata]
+        ] = self._build_state(catalog)
+
+    @staticmethod
+    def _build_state(
+        catalog: tuple[GameMetadata, ...],
+    ) -> tuple[tuple[GameMetadata, ...], dict[str, GameMetadata], dict[str, GameMetadata]]:
+        index = {exe.lower(): entry for entry in catalog for exe in entry.exe_names}
+        by_id = {entry.game_id: entry for entry in catalog if entry.game_id}
+        return (catalog, index, by_id)
+
+    def update_catalog(self, catalog: tuple[GameMetadata, ...]) -> None:
+        """Atomically swap the active game catalog and lookup indices."""
+        self._state = self._build_state(catalog)
 
     @property
     def catalog(self) -> tuple[GameMetadata, ...]:
-        return self._catalog
+        return self._state[0]
 
     def get_by_id(self, game_id: str) -> GameMetadata | None:
-        return self._by_id.get(game_id)
+        return self._state[2].get(game_id)
 
     def detect_active_game(self) -> tuple[str | None, GameMetadata | None]:
         """Return (foreground_exe, matched GameMetadata or None)."""
         exe = self._probe.get_foreground_exe()
         if not exe:
             return None, None
-        return exe.lower(), self._index.get(exe.lower())
+        return exe.lower(), self._state[1].get(exe.lower())

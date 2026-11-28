@@ -335,7 +335,19 @@
         profile: [`Profile: ${g.profile_id}`, "badge-info"],
       };
       const [badgeText, badgeCls] = modeMap[g.passthrough_mode] || ["Profile", "badge-info"];
-      head.append(title, makeBadge(badgeText, badgeCls));
+      const actions = document.createElement("div");
+      actions.className = "header-actions";
+      actions.append(makeBadge(badgeText, badgeCls));
+      if (g.source === "user") {
+        actions.append(makeBadge("Своя", "badge-accent"));
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn btn-danger btn-xs";
+        del.textContent = "Удалить";
+        del.addEventListener("click", safeAction(del, () => window.DSB.deleteUserGame(g.id)));
+        actions.append(del);
+      }
+      head.append(title, actions);
       const desc = document.createElement("p");
       desc.textContent = `EXE: ${(g.exe_names || []).join(", ")} · ${g.notes}`;
       card.append(head, desc);
@@ -347,6 +359,9 @@
     const data = await window.DSB.apiJson("/api/profiles");
     window.DSB.presets = data.trigger_presets || {};
     window.DSB.games = data.games || [];
+    if (data.catalog_status && typeof window.DSB.renderCatalogStatus === "function") {
+      window.DSB.renderCatalogStatus(data.catalog_status);
+    }
     const presetSel = $("trig-preset");
     presetSel.replaceChildren();
     const blank = document.createElement("option");
@@ -475,6 +490,15 @@
     else if (m.bridge_mode === "dsx_udp") badges.append(makeBadge("DSX UDP 6969", "badge-ok"));
     else if (m.bridge_mode === "hardware_dongle") badges.append(makeBadge("Pico 2 W .uf2", "badge-accent"));
     if (m.requires_manual_exec) badges.append(makeBadge("Без автозапуска", "badge-warn"));
+    if (m.source === "user") {
+      badges.append(makeBadge("Свой мод", "badge-accent"));
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-danger btn-xs";
+      del.textContent = "Удалить";
+      del.addEventListener("click", safeAction(del, () => window.DSB.deleteUserMod(m.id)));
+      badges.append(del);
+    }
     const desc = document.createElement("p");
     desc.textContent = m.notes;
     card.append(head, badges, desc);
@@ -563,6 +587,9 @@
   function renderModHub(data) {
     cachedModHubData = data;
     window.DSB.mods = data.mods || [];
+    if (data.catalog_status && typeof window.DSB.renderCatalogStatus === "function") {
+      window.DSB.renderCatalogStatus(data.catalog_status);
+    }
     const zipSel = $("zip-mod-id");
     const prevZipMod = zipSel.value;
     zipSel.replaceChildren();
@@ -621,45 +648,30 @@
       `Цель: ${g.target_pc}. Рекомендуем ${rec.revision} (${rec.model}, FCC ${rec.fcc_id}): ${rec.summary} ${rec.sticks_note}`;
     const revBox = $("guide-revisions");
     revBox.replaceChildren();
+    function push(node, parent) { parent.append(node); }
     (g.revisions || []).forEach((r) => {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      const head = document.createElement("div");
-      head.className = "list-item-head";
-      const title = document.createElement("strong");
-      title.textContent = `${r.revision} · ${r.model} (${r.fcc_id})`;
+      const row = document.createElement("div"); row.className = "list-item";
+      const head = document.createElement("div"); head.className = "list-item-head";
+      const title = document.createElement("strong"); title.textContent = `${r.revision} · ${r.model} (${r.fcc_id})`;
       const cls = r.verdict === "recommended" ? "badge-ok" : r.verdict === "avoid" ? "badge-error" : "badge-warn";
       head.append(title, makeBadge(`${r.battery_hours} · ${r.verdict.toUpperCase()}`, cls));
-      const p1 = document.createElement("p");
-      p1.textContent = `Признак: ${r.serial_hint} | Триггеры: ${r.triggers}`;
-      const p2 = document.createElement("p");
-      p2.textContent = `Стики: ${r.sticks} | DS5Dongle: ${r.ds5dongle}`;
-      row.append(head, p1, p2);
-      revBox.append(row);
+      const p1 = document.createElement("p"); p1.textContent = `Признак: ${r.serial_hint} | Триггеры: ${r.triggers}`;
+      const p2 = document.createElement("p"); p2.textContent = `Стики: ${r.sticks} | DS5Dongle: ${r.ds5dongle}`;
+      row.append(head, p1, p2); push(row, revBox);
     });
     const connBox = $("guide-connections");
     connBox.replaceChildren();
     (g.connection_plans || []).forEach((c) => {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      const head = document.createElement("div");
-      head.className = "list-item-head";
-      const title = document.createElement("strong");
-      title.textContent = `${c.priority}: ${c.title}`;
-      head.append(title, makeBadge(c.price_hint, "badge-accent"));
-      row.append(head);
-      (c.pros || []).forEach((pr) => {
-        const p = document.createElement("p");
-        p.textContent = `✓ ${pr}`;
-        row.append(p);
-      });
+      const row = document.createElement("div"); row.className = "list-item";
+      const head = document.createElement("div"); head.className = "list-item-head";
+      const title = document.createElement("strong"); title.textContent = `${c.priority}: ${c.title}`;
+      head.append(title, makeBadge(c.price_hint, "badge-accent")); row.append(head);
+      (c.pros || []).forEach((pr) => { const p = document.createElement("p"); p.textContent = `✓ ${pr}`; row.append(p); });
       (c.warnings || []).forEach((w) => {
-        const p = document.createElement("p");
-        p.className = w.includes("НИКОГДА") ? "danger-note" : "warn-note";
-        p.textContent = `⚠ ${w}`;
-        row.append(p);
+        const p = document.createElement("p"); p.className = w.includes("НИКОГДА") ? "danger-note" : "warn-note";
+        p.textContent = `⚠ ${w}`; row.append(p);
       });
-      connBox.append(row);
+      push(row, connBox);
     });
   }
 
@@ -767,6 +779,9 @@
     try {
       window.DSB.renderTelemetrySnapshot = renderTelemetrySnapshot;
       window.DSB.renderDsxStats = renderDsxStats;
+      window.DSB.reloadProfilesAndGames = loadProfilesAndGames;
+      window.DSB.reloadModHub = loadModHub;
+      window.DSB.reloadBuyersGuide = loadBuyersGuide;
       wireTriggerLabControls();
       wireRecorderControls();
       wireTelemetryAndGamesControls();

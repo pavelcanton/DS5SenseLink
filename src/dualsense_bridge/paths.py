@@ -106,11 +106,19 @@ def default_mods_backup_dir() -> pathlib.Path:
     return pathlib.Path("downloads/backups")
 
 
+def default_catalogs_dir() -> pathlib.Path:
+    """Return writable dir for synced catalog overlays and user-added games/mods."""
+    if is_frozen() or _env_data_dir():
+        return user_data_dir() / "catalogs"
+    return pathlib.Path("catalogs")
+
+
 __all__ = [
     "APP_DATA_DIR_NAME",
     "ENV_DATA_DIR",
     "bundle_root",
     "data_file",
+    "default_catalogs_dir",
     "default_mods_backup_dir",
     "default_mods_staging_dir",
     "default_profiles_dir",

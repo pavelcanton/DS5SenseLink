@@ -15,7 +15,7 @@
       <span class="brand-dot" aria-hidden="true"></span>
       <div>
         <h1>DualSense Bridge</h1>
-        <p class="subtitle">v0.3.0-beta · USB-C &amp; Bluetooth · Auto-Yield · 57 Игр · Mod Hub · Live WASAPI/BT 0x32 · Racing Telemetry</p>
+        <p class="subtitle">v0.4.0-beta · USB-C &amp; Bluetooth · Auto-Yield · 57+ Игр · Mod Hub · Live WASAPI/BT 0x32 · Racing Telemetry</p>
       </div>
     </div>
     <div class="status-pills">
@@ -587,7 +587,12 @@
         <article class="card">
           <div class="card-header">
             <h2>База игр (<span id="games-count-badge">0</span>)</h2>
+            <div class="header-actions">
+              <span id="catalog-sync-badge" class="badge badge-info">База: встроенная</span>
+              <button id="btn-catalog-sync-games" type="button" class="btn btn-secondary btn-xs">↻ Обновить с GitHub</button>
+            </div>
           </div>
+          <div id="custom-game-drawer"></div>
           <div class="form-grid mb-1">
             <label>Поиск игры / .exe
               <input id="games-search" type="text" placeholder="TLOU, RDR2, GTA, Cyberpunk, DOOM…">
@@ -632,7 +637,10 @@
             <button id="btn-mods-download" type="button" class="btn btn-primary">⬇ Скачать выбранные моды</button>
             <button id="btn-mods-select-rdr2" type="button" class="btn btn-secondary">Выбрать набор RDR2 + DS5Dongle</button>
             <button id="btn-mods-clear-sel" type="button" class="btn btn-secondary">Снять галочки</button>
+            <button id="btn-catalog-sync-mods" type="button" class="btn btn-secondary">↻ Обновить каталог</button>
+            <button id="btn-catalog-reset-mods" type="button" class="btn btn-secondary hidden">Сброс кэша</button>
           </div>
+          <div id="custom-mod-drawer"></div>
           <div id="mods-catalog-list" class="card-list scroll-list">Загрузка каталога модов…</div>
         </article>
 
@@ -761,5 +769,6 @@
 
   <script src="/static/app.js" defer></script>
   <script src="/static/panels.js" defer></script>
+  <script src="/static/catalog_ui.js" defer></script>
 </body>
 </html>

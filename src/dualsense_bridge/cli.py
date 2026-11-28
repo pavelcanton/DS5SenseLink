@@ -329,7 +329,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Simulated wire report mode when using --mock",
     )
     p_srv.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+
+    p_sync = sub.add_parser(
+        "sync-catalogs",
+        help="Fetch latest validated games/mods/guide catalogs from GitHub into user data dir",
+    )
+    p_sync.add_argument("--json", action="store_true", help="Output catalog sync status as JSON")
     return parser
+
+
+def _cmd_sync_catalogs(as_json: bool) -> int:
+    try:
+        from dualsense_bridge.core.catalog_sync import CatalogManager
+
+        manager = CatalogManager()
+        status = asyncio.run(manager.sync_from_github())
+    except ModuleNotFoundError as exc:
+        return _print_missing_dependency(exc)
+    except Exception as exc:
+        print(f"ERROR: Catalog sync failed: {exc}", file=sys.stderr, flush=True)
+        return 1
+    if as_json:
+        print(json.dumps(status, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Catalogs synced: {status['games_total']} games "
+            f"(+{status['games_user']} custom), {status['mods_total']} mods "
+            f"(+{status['mods_user']} custom)."
+        )
+    return 0
 
 
 def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) -> int:
@@ -390,4 +418,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_trigger_test(args.preset, args.side, prefer_mock=bool(args.mock))
     if args.command == "serve":
         return _run_serve_cli(args, pause_on_error=double_clicked)
+    if args.command == "sync-catalogs":
+        return _cmd_sync_catalogs(as_json=bool(args.json))
     return 0

@@ -751,6 +751,15 @@ class DualSenseWorkbenchEngine:
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(snapshot)
 
+    @property
+    def game_catalog(self) -> tuple[GameMetadata, ...]:
+        """Return the currently active game detection catalog."""
+        return self._detector.catalog
+
+    def reload_game_catalog(self, catalog: tuple[GameMetadata, ...]) -> None:
+        """Hot-reload the active game catalog without restarting the engine."""
+        self._detector.update_catalog(catalog)
+
     def get_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
         """Produce a complete immutable JSON-serializable state snapshot."""
         resolved = self._arbiter.resolve(now=now)

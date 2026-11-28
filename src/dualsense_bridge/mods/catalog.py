@@ -164,14 +164,20 @@ class ModCatalogEntry(BaseModel):
 
 
 class ModCatalog:
-    """Read-only repository of curated Tier 1 GitHub Releases and Tier 2 NexusMods entries."""
+    """Repository of curated Tier 1 GitHub Releases, synced overlays, and user mod entries."""
 
     def __init__(self, entries: tuple[ModCatalogEntry, ...] | None = None) -> None:
         if entries is None:
             raw: list[dict[str, object]] = load_json_resource("mods_catalog.json")
             entries = tuple(ModCatalogEntry.model_validate(item) for item in raw)
-        self._entries = entries
-        self._by_id = {entry.id: entry for entry in entries}
+        self._state: tuple[tuple[ModCatalogEntry, ...], dict[str, ModCatalogEntry]] = (
+            entries,
+            {entry.id: entry for entry in entries},
+        )
+
+    def update_entries(self, entries: tuple[ModCatalogEntry, ...]) -> None:
+        """Atomically swap active mod catalog entries and lookup table."""
+        self._state = (entries, {entry.id: entry for entry in entries})
 
     def list_entries(
         self,
@@ -179,7 +185,7 @@ class ModCatalog:
         game_id: str | None = None,
         tier: ModTier | None = None,
     ) -> list[ModCatalogEntry]:
-        results = list(self._entries)
+        results = list(self._state[0])
         if game_id:
             results = [e for e in results if game_id in e.games]
         if tier:
@@ -188,6 +194,7 @@ class ModCatalog:
 
     def get(self, mod_id: str) -> ModCatalogEntry:
         safe_id = sanitize_mod_id(mod_id)
-        if safe_id not in self._by_id:
+        by_id = self._state[1]
+        if safe_id not in by_id:
             raise KeyError(f"Unknown mod_id: {safe_id}")
-        return self._by_id[safe_id]
+        return by_id[safe_id]
