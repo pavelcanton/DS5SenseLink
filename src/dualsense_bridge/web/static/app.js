@@ -162,6 +162,52 @@ function hexToRgb(hex) {
   ];
 }
 
+function drawCurveGrid(ctx, b) {
+  ctx.strokeStyle = "rgba(51, 65, 85, 0.45)";
+  ctx.fillStyle = "#64748b";
+  ctx.font = "10px system-ui";
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i += 1) {
+    const y = b.t + (b.ph * i) / 4;
+    ctx.beginPath(); ctx.moveTo(b.l, y); ctx.lineTo(b.w - b.r, y); ctx.stroke();
+    ctx.fillText(String(8 - i * 2), 10, y + 3.5);
+  }
+  for (let z = 0; z < 10; z += 1) {
+    const x = b.l + (b.pw * z) / 9;
+    ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
+    ctx.fillText(String(z), x - 3, b.h - b.b + 12);
+  }
+}
+
+function plotCurveSeries(ctx, b, pts, stroke, fillTop, dashed) {
+  const coords = pts.map((v, idx) => [b.l + (b.pw * idx) / 9, b.h - b.b - v * b.ph, v]);
+  ctx.save();
+  if (!dashed && fillTop) {
+    const grad = ctx.createLinearGradient(0, b.t, 0, b.h - b.b);
+    grad.addColorStop(0, fillTop);
+    grad.addColorStop(1, "rgba(9, 14, 26, 0)");
+    ctx.beginPath();
+    ctx.moveTo(coords[0][0], b.h - b.b);
+    coords.forEach(([x, y]) => ctx.lineTo(x, y));
+    ctx.lineTo(coords[coords.length - 1][0], b.h - b.b);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = dashed ? 2 : 2.6;
+  if (dashed) ctx.setLineDash([6, 4]);
+  ctx.beginPath();
+  coords.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = stroke;
+  coords.forEach(([x, y, v]) => {
+    if (v > 0.01) { ctx.beginPath(); ctx.arc(x, y, dashed ? 2.5 : 3.2, 0, Math.PI * 2); ctx.fill(); }
+  });
+  ctx.restore();
+}
+
 function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview) {
   const canvas = $("curve-canvas");
   if (!canvas) return;
@@ -172,44 +218,20 @@ function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview) {
   lastCurveKey = nextKey;
 
   const ctx = canvas.getContext("2d");
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.clearRect(0, 0, w, h);
-  ctx.strokeStyle = "#1e293b";
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 4; i += 1) {
-    const y = 16 + ((h - 36) * i) / 4;
-    ctx.beginPath();
-    ctx.moveTo(28, y);
-    ctx.lineTo(w - 14, y);
-    ctx.stroke();
-  }
-  const plot = (pts, color, dashed) => {
-    ctx.save();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = dashed ? 2 : 2.5;
-    if (dashed) ctx.setLineDash([6, 4]);
-    ctx.beginPath();
-    pts.forEach((v, idx) => {
-      const x = 28 + ((w - 42) * idx) / 9;
-      const y = h - 20 - v * (h - 36);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-    ctx.restore();
-  };
-  plot(lPts, "#38bdf8", false);
-  plot(rPts, "#f43f5e", false);
+  const b = { w: canvas.width, h: canvas.height, l: 32, r: 16, t: 18, b: 30, pw: canvas.width - 48, ph: canvas.height - 48 };
+  ctx.clearRect(0, 0, b.w, b.h);
+  drawCurveGrid(ctx, b);
+  plotCurveSeries(ctx, b, lPts, "#38bdf8", "rgba(56, 189, 248, 0.24)", false);
+  plotCurveSeries(ctx, b, rPts, "#f43f5e", "rgba(244, 63, 94, 0.24)", false);
   if (preview && Array.isArray(preview.curve)) {
-    plot(preview.curve, preview.side === "left" ? "#7dd3fc" : "#fda4af", true);
+    plotCurveSeries(ctx, b, preview.curve, preview.side === "left" ? "#7dd3fc" : "#fda4af", null, true);
   }
   ctx.fillStyle = "#94a3b8";
   ctx.font = "11px system-ui";
   const lbl = preview
-    ? `L2 (Cyan) / R2 (Red) / Пунктир: превью ${preview.side.toUpperCase()}`
-    : "L2 (Cyan) / R2 (Red) — Зоны хода 0..9";
-  ctx.fillText(lbl, 30, h - 5);
+    ? `L2 (Cyan) · R2 (Rose) · Пунктир: превью ${preview.side.toUpperCase()}`
+    : "L2 (Cyan) · R2 (Rose) — Сила 0..8 по 10 зонам хода (0..9)";
+  ctx.fillText(lbl, b.l, b.h - 4);
 }
 
 function setLocalTriggerPreview(preview) {
@@ -218,26 +240,10 @@ function setLocalTriggerPreview(preview) {
 }
 
 window.DSB = {
-  presets: {},
-  games: [],
-  mods: [],
-  csrfToken: null,
-  lastSnapshot: null,
-  ws: null,
-  setText,
-  setClass,
-  setAttr,
-  showAlert,
-  dismissAlert,
-  parseJsonResponse,
-  ensureCsrfToken,
-  fetchWithCsrf,
-  apiJson,
-  safeButtonAction,
-  drawForceCurve,
-  setLocalTriggerPreview,
-  renderTelemetrySnapshot: null,
-  renderDsxStats: null,
+  presets: {}, games: [], mods: [], csrfToken: null, lastSnapshot: null, ws: null,
+  setText, setClass, setAttr, showAlert, dismissAlert, parseJsonResponse, ensureCsrfToken,
+  fetchWithCsrf, apiJson, safeButtonAction, drawForceCurve, setLocalTriggerPreview,
+  renderTelemetrySnapshot: null, renderDsxStats: null,
 };
 
 function renderSvgController(inp, out, connected) {
@@ -359,29 +365,14 @@ function renderAudioSnapshot(audio) {
 
 function renderBatteryPill(inp, connected) {
   const pill = $("pill-battery");
-  if (!connected) {
-    setText(pill, "Батарея: —");
-    setClass(pill, "pill pill-info");
-    return;
-  }
+  if (!connected) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); return; }
   const pct = inp.battery_percent;
   const st = inp.battery_status || "discharging";
-  if (st === "error") {
-    setText(pill, "Батарея: ошибка");
-    setClass(pill, "pill pill-error");
-  } else if (st === "unknown" || pct === undefined || pct === null) {
-    setText(pill, "Батарея: —");
-    setClass(pill, "pill pill-info");
-  } else if (st === "charging") {
-    setText(pill, `Батарея: ${pct}% ⚡`);
-    setClass(pill, "pill pill-accent");
-  } else if (st === "full") {
-    setText(pill, `Батарея: ${pct}% (полная)`);
-    setClass(pill, "pill pill-ok");
-  } else {
-    setText(pill, `Батарея: ${pct}%`);
-    setClass(pill, Number(pct) <= 15 ? "pill pill-warn" : "pill pill-ok");
-  }
+  if (st === "error") { setText(pill, "Батарея: ошибка"); setClass(pill, "pill pill-error"); }
+  else if (st === "unknown" || pct === undefined || pct === null) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); }
+  else if (st === "charging") { setText(pill, `Батарея: ${pct}% ⚡`); setClass(pill, "pill pill-accent"); }
+  else if (st === "full") { setText(pill, `Батарея: ${pct}% (полная)`); setClass(pill, "pill pill-ok"); }
+  else { setText(pill, `Батарея: ${pct}%`); setClass(pill, Number(pct) <= 15 ? "pill pill-warn" : "pill pill-ok"); }
 }
 
 function renderDeviceMeta(dev) {

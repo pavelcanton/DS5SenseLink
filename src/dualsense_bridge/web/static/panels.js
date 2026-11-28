@@ -250,6 +250,34 @@
     });
   }
 
+  function renderTelemetryGauges(f) {
+    const ledsWrap = $("tel-rpm-leds");
+    const rpmMeter = $("meter-tel-rpm");
+    const brkMeter = $("meter-tel-brk");
+    const active = Boolean(f && f.is_race_on);
+    const rpm = active ? Math.max(0, Number(f.rpm || 0)) : 0;
+    const maxRpm = active ? Math.max(1000, Number(f.max_rpm || 8500)) : 8500;
+    const rpmRatio = active ? Math.min(1, rpm / maxRpm) : 0;
+    const brkRatio = active ? Math.min(1, Math.max(0, Number(f.brake || 0))) : 0;
+    window.DSB.setText($("m-tel-rpm-pct"), `${Math.round(rpmRatio * 100)}%`);
+    window.DSB.setText($("m-tel-rpm-bar"), `${Math.round(rpm)} / ${Math.round(maxRpm)}`);
+    window.DSB.setText($("m-tel-brk-pct"), `${Math.round(brkRatio * 100)}%`);
+    if (rpmMeter && rpmMeter.value !== rpmRatio) rpmMeter.value = rpmRatio;
+    if (brkMeter && brkMeter.value !== brkRatio) brkMeter.value = brkRatio;
+    if (!ledsWrap) return;
+    const leds = Array.from(ledsWrap.children);
+    const litCount = active ? Math.round(rpmRatio * leds.length) : 0;
+    leds.forEach((led, idx) => {
+      let cls = "rpm-led";
+      if (active && f.handbrake) cls = "rpm-led lit-cyan";
+      else if (active && f.shift_light) cls = "rpm-led lit-shift";
+      else if (idx < litCount) {
+        cls = idx < 6 ? "rpm-led lit-green" : idx < 9 ? "rpm-led lit-amber" : "rpm-led lit-red";
+      }
+      window.DSB.setClass(led, cls);
+    });
+  }
+
   // --- RACING TELEMETRY ---
   function renderTelemetrySnapshot(tel) {
     if (!tel) return;
@@ -262,6 +290,7 @@
     window.DSB.setText($("m-tel-c-ac"), `${counts.ac_acc || 0} / ${counts.ac_evo || 0}`);
     window.DSB.setText($("m-tel-c-beamng"), counts.beamng || 0);
     const f = tel.last_frame;
+    renderTelemetryGauges(f);
     if (!f) return;
     window.DSB.setText($("m-tel-src"), `${f.source} (${f.format_tag || ""})`);
     window.DSB.setText($("m-tel-spd"), `${Number(f.speed_kmh || 0).toFixed(1)} км/ч`);

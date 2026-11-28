@@ -5,10 +5,10 @@
 [![CI](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
-[![Status: v0.2.0-beta](https://img.shields.io/badge/Status-v0.2.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.2.0-beta)
+[![Status: v0.3.0-beta](https://img.shields.io/badge/Status-v0.3.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta)
 
 > [!NOTE]
-> **Статус `v0.2.0-beta`:** Программная часть, USB/BT HID-протокол DualSense и CRC-32, WASAPI loopback-захват и потоковый рендер, парсеры Racing Telemetry, безопасность и откат Mod Hub, локальная защита Web UI (только loopback, CSP/CSRF/CSWSH) и живой 9-вкладочный интерфейс проверены (**300 тестов пройдено, покрытие 99.3% строк / 97.7% веток, 0 находок Semgrep, постоянный property-fuzz набор**). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты с реальных контроллеров и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Статус `v0.3.0-beta`:** Программная часть полностью перепроверена независимыми хард-тестами (**289 тестов пройдено: 283 основных + 6 property-fuzz с 6000+ детерминированных входов, покрытие 99.7% строк / 98.4% веток, 15/15 мутантов убиты на 100%, 0 находок Semgrep, 0 ошибок `ruff` / `mypy --strict` / `node --check`**), исправлен 41 реальный баг, обновлён визуал 9-вкладочной Web-панели и собран готовый автономный **`DualSenseBridge.exe`** (см. [Releases](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta)). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты с реальных контроллеров и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="DualSense Bridge — локальная Web-панель (вкладка Контроллер и Связь, Mock-симулятор)" width="100%" />
@@ -52,6 +52,8 @@ py run.py serve --mock
 *(Также работает через `$env:PYTHONPATH = "src"; py -m dualsense_bridge ...` или командой `dualsense-bridge ...` после `py -m pip install -e .`. Когда физический DualSense подключён по USB-C, `DS5Dongle` или Bluetooth, уберите `--mock` — адаптер автоматически откроет нативный Win32 HID интерфейс.)*
 
 ### Автономный Windows `.exe` (`DualSenseBridge.exe`)
+
+Готовый бинарник без установки Python доступен в [GitHub Releases (`v0.3.0-beta`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta) вместе с файлом контрольных сумм `SHA256SUMS.txt`.
 
 - **Двойной клик по `DualSenseBridge.exe`:** запускает локальную Web-панель (`http://127.0.0.1:8765`) + DSX UDP `6969` и автоматически открывает браузер (при отсутствии физического контроллера включается `Mock`-симулятор). Пользовательские профили и кэш Mod Hub сохраняются в `%LOCALAPPDATA%\DualSenseBridge` (или в папку из переменной `DUALSENSE_DATA_DIR`).
 - **Запуск из терминала с флагами:**
@@ -163,8 +165,8 @@ py run.py serve --mock
 py -m pip install -e ".[dev]"
 py -m pytest -q --cov-branch --cov-fail-under=95
 py -m pytest -q --no-cov tests/test_fuzz_properties.py
-py -m ruff check src tests run.py
-py -m mypy --strict --explicit-package-bases src tests run.py
+py -m ruff check src tests run.py scripts
+py -m mypy --strict --explicit-package-bases src tests run.py scripts
 node --check src/dualsense_bridge/web/static/app.js
 node --check src/dualsense_bridge/web/static/panels.js
 ```

@@ -5,10 +5,10 @@
 [![CI](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
-[![Status: v0.2.0-beta](https://img.shields.io/badge/Status-v0.2.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.2.0-beta)
+[![Status: v0.3.0-beta](https://img.shields.io/badge/Status-v0.3.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta)
 
 > [!NOTE]
-> **`v0.2.0-beta` Status:** The software stack is thoroughly verified (**300 tests passing, 99.3% statement / 97.7% branch coverage, 0 Semgrep findings, permanent property-fuzz suite**): DualSense USB/BT HID protocol & CRC-32 encoding, WASAPI loopback detection/streaming, Racing Telemetry parsers, Mod Hub security & 1-click rollback, local web security (loopback-only, CSP/CSRF/CSWSH), and the live 9-tab Web UI. Live hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and pull requests are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+> **`v0.3.0-beta` Status:** The software stack has been re-verified from scratch with independent first-principles tests (**289 tests passing: 283 core + 6 property-fuzz across 6,000+ deterministic inputs, 99.7% statement / 98.4% branch coverage, 15/15 = 100% mutation kill score, 0 Semgrep findings, 0 `ruff` / `mypy --strict` / `node --check` issues**), 41 real bugs fixed, the 9-tab Web UI visually upgraded, and a standalone **`DualSenseBridge.exe`** published in [Releases](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta). Live hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and pull requests are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="DualSense Bridge — Local Web UI (Controller & Connection tab, Mock Simulator)" width="100%" />
@@ -52,6 +52,8 @@ py run.py serve --mock
 *(Also works via `$env:PYTHONPATH = "src"; py -m dualsense_bridge ...` or the `dualsense-bridge ...` CLI command after `py -m pip install -e .`. When a physical DualSense is connected over USB-C, `DS5Dongle`, or Bluetooth, omit `--mock` and the adapter will automatically open the native Win32 HID interface.)*
 
 ### Standalone Windows `.exe` (`DualSenseBridge.exe`)
+
+A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.3.0-beta`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.3.0-beta) alongside `SHA256SUMS.txt`.
 
 - **Double-click `DualSenseBridge.exe`:** launches the local Web UI (`http://127.0.0.1:8765`) + DSX UDP `6969` server and opens your browser automatically (falling back to the `Mock` simulator if no physical controller is attached). User profiles and Mod Hub staging/backups are stored under `%LOCALAPPDATA%\DualSenseBridge` (overrideable via `DUALSENSE_DATA_DIR`).
 - **CLI usage from PowerShell / Terminal:**
@@ -166,8 +168,8 @@ py run.py serve --mock
 py -m pip install -e ".[dev]"
 py -m pytest -q --cov-branch --cov-fail-under=95
 py -m pytest -q --no-cov tests/test_fuzz_properties.py
-py -m ruff check src tests run.py
-py -m mypy --strict --explicit-package-bases src tests run.py
+py -m ruff check src tests run.py scripts
+py -m mypy --strict --explicit-package-bases src tests run.py scripts
 node --check src/dualsense_bridge/web/static/app.js
 node --check src/dualsense_bridge/web/static/panels.js
 ```

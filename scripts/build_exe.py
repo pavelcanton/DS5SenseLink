@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
 import pathlib
 import queue
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -368,9 +370,45 @@ async def _verify_live_http_and_ws(base_url: str) -> None:
         await _verify_csrf_and_ws(session, base_url, csrf_token)
 
 
+def _spawn_server_process(
+    cmd: Sequence[str], env: dict[str, str]
+) -> subprocess.Popen[str]:
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0
+    return subprocess.Popen(  # noqa: S603
+        list(cmd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=flags,
+    )
+
+
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError):
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        try:
+            proc.wait(timeout=6.0)
+            return
+        except subprocess.TimeoutExpired:
+            taskkill = str(
+                pathlib.Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+                / "System32"
+                / "taskkill.exe"
+            )
+            subprocess.run(  # noqa: S603
+                [taskkill, "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+            proc.wait(timeout=5.0)
+            return
     proc.terminate()
     try:
         proc.wait(timeout=8.0)
@@ -427,14 +465,7 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
         return
 
     print("[smoke] Verifying zero-arg double-click frozen launch on 127.0.0.1:8765...", flush=True)
-    proc = subprocess.Popen(  # noqa: S603
-        [str(exe_path)],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        errors="replace",
-    )
+    proc = _spawn_server_process([str(exe_path)], env)
     try:
         base_url, _lines = _wait_for_server_url(proc, timeout_s=30.0)
         asyncio.run(_verify_zero_arg_ready(base_url))
@@ -456,13 +487,9 @@ def run_smoke_tests(exe_path: pathlib.Path) -> None:
             "[smoke] Starting live serve --mock --port 0 --udp-port 0 --no-browser...",
             flush=True,
         )
-        proc = subprocess.Popen(  # noqa: S603
+        proc = _spawn_server_process(
             [str(exe_path), "serve", "--mock", "--port", "0", "--udp-port", "0", "--no-browser"],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            encoding="utf-8",
-            errors="replace",
+            env,
         )
         try:
             base_url, _lines = _wait_for_server_url(proc, timeout_s=30.0)
