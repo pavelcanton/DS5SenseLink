@@ -782,9 +782,12 @@ def test_fw2_runtime_overlays_deck_power_led_bt_and_edge_cases(tmp_path: pathlib
     asyncio.run(fault_fw2.stop())
     assert fault_fw2.get_power_guardian_status()["last_bt_disconnect"]["ok"] is False
 
-    # Disabling Power Guardian clears all Power Guardian overlays
+    # Disabling Power Guardian queues one-shot Eco unlatch (motor_power_reduction=0), then clears
     _, pg_off_changed = fw2.update_power_guardian_config({"enabled": False})
     assert pg_off_changed is True
+    unlatched = fw2.apply_output_overlays(base_cmd)
+    assert unlatched.motor_power_reduction == 0
+    fw2.on_output_flushed(unlatched)
     assert fw2.apply_output_overlays(base_cmd) is base_cmd
 
     # 5. Hardware Control Deck: mute button, Edge paddles, Fn+Dpad, direct actions & mute LED
@@ -1138,3 +1141,269 @@ def test_fw2_ecc_ast_loc_security_and_layer_dag_invariants() -> None:
     assert not any(
         m.startswith(("aiohttp", "pydantic")) or m.endswith(".win32_tray") for m in cli_imps
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 1 Audit Regression Suite (Items #1-#13)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_fw2_audit_round1_regressions_pump_yield_reset_eco_cli_and_routes(
+    tmp_path: pathlib.Path,
+) -> None:
+    import argparse
+
+    from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
+
+    # --- Item #1: FastHidInputPump rapid stop/start -> per-thread stop_evt, 0 duplicates ---
+    async def _test_pump_and_lifecycle() -> None:
+        info = DeviceInfo("usb://r1", SONY_VID, DUALSENSE_PID, "DS5", "usb")
+        tx = _BurstPhysicalTransport(info, raw_imu_calibration=build_feature_calibration_report())
+        eng = DualSenseWorkbenchEngine(
+            tx,
+            profile_dir=tmp_path / "r1_p",
+            audio_endpoint_controller=MockAudioEndpointController(),
+        )
+        eng.set_auto_profile_enabled(False)
+        await eng.start(poll_hz=20.0)
+        pump = eng._fast_hid_pump
+        for _ in range(5):
+            pump.stop()
+            pump.start()
+        alive_pumps = [
+            t for t in threading.enumerate() if t.name == "dualsense-fast-hid" and t.is_alive()
+        ]
+        assert len(alive_pumps) == 1
+
+        # --- Item #4: Auto-Yield read firewall in poll_physical_input & _sync_arbiter_step_ex ---
+        eng._yield_active = True
+        await asyncio.sleep(0.03)
+        tx.enqueue([InputState(lx=250)])
+        reads_before = tx.read_calls
+        await eng._poll_physical_input()
+        eng._sync_arbiter_step_ex(poll_game=False, read_transport=True)
+        assert tx.read_calls == reads_before
+        eng._yield_active = False
+
+        # --- Item #5: _hid_read_lock NOT held inside _on_fw2_input_sample / _flush_output_safe ---
+        lock_held_in_cb: list[bool] = []
+        orig_on_sample = eng._fw2.on_input_sample
+
+        def _spy_sample(*args: Any, **kwargs: Any) -> Any:
+            acquired = eng._hid_read_lock.acquire(blocking=False)
+            lock_held_in_cb.append(not acquired)
+            if acquired:
+                eng._hid_read_lock.release()
+            return orig_on_sample(*args, **kwargs)
+
+        with patch.object(eng._fw2, "on_input_sample", side_effect=_spy_sample):
+            tx.enqueue([InputState(lx=140, sensor_timestamp=24_000)])
+            await eng._poll_physical_input()
+        assert lock_held_in_cb and all(not held for held in lock_held_in_cb)
+
+        # --- Item #3: on_transport_reset on _swap_transport & hotplug disconnect ---
+        udp_port = _find_free_udp_port()
+        await eng.start_dsu(host="127.0.0.1", port=udp_port)
+        eng.update_power_guardian_config({"battery_fuel_bar_enabled": True})
+        eng._on_fw2_input_sample(
+            tx, InputState(battery_percent=50, battery_status="discharging"), now=1.0
+        )
+        assert eng.get_health_lab_summary()["imu_calibrated"] is True
+        tx_no_cal = _BurstPhysicalTransport(
+            DeviceInfo("usb://r2", SONY_VID, DUALSENSE_PID, "DS5-2", "usb"),
+            raw_imu_calibration=None,
+        )
+        eng._swap_transport(tx_no_cal)
+        assert eng.get_health_lab_summary()["imu_calibrated"] is False
+        assert eng._fw2.apply_output_overlays(OutputCommand()) == OutputCommand()
+        tx_no_cal.close()
+        eng._was_connected = True
+        await eng._maybe_handle_hotplug()
+        assert eng._fw2._dsu._connected is False
+
+        # --- Item #2: stop() order (producers before consumers) & stopping guards ---
+        eng._stopping = True
+        eng._fw2.begin_stop()
+        eng._cycle_profile_cb()
+        eng._toggle_live_haptics_cb()
+        assert eng._fw2._trigger_bt_disconnect_async("AA:BB:CC:DD:EE:FF") is False
+        assert eng.get_live_haptics_status().running is False
+        eng._stopping = False
+        await eng.stop()
+
+    asyncio.run(_test_pump_and_lifecycle())
+
+    # --- Item #7: Eco ON -> Eco OFF one-shot firmware motor_power_reduction=0x00 unlatch ---
+    from dualsense_bridge.protocol.constants import ValidFlag1
+
+    mpr_flag = int(ValidFlag1.MOTOR_POWER_REDUCTION)
+    mock_bt = MockDualSenseTransport(wire_mode="bluetooth")
+    mock_bt.open()
+    eng_eco = DualSenseWorkbenchEngine(
+        mock_bt, profile_dir=tmp_path / "eco_p", explicit_mock=True
+    )
+    eng_eco.set_connection_policy(simulated_connection_mode="bluetooth")
+    eng_eco.update_power_guardian_config(
+        {"eco_battery_threshold_pct": 20, "eco_hysteresis_pct": 10}
+    )
+    eng_eco.set_mock_input(battery_percent=15)
+    eng_eco.tick(poll_game=False, now=10.0)
+    rec_on = mock_bt.sent_reports[-1]
+    assert rec_on.command.motor_power_reduction == 0x44
+    # BT 0x31 unsized layout: [0]=0x31, [1]=seq, [2]=0x10 tag, [3]=flag0, [4]=flag1, [39]=mpr
+    assert (rec_on.raw_bytes[4] & mpr_flag) != 0 and rec_on.raw_bytes[39] == 0x44
+
+    # Recover battery above threshold+hysteresis -> one-shot 0x00 unlatch!
+    eng_eco.set_mock_input(battery_percent=50)
+    eng_eco.tick(poll_game=False, now=11.0)
+    rec_off = mock_bt.sent_reports[-1]
+    assert rec_off.command.motor_power_reduction == 0
+    assert (rec_off.raw_bytes[4] & mpr_flag) != 0 and rec_off.raw_bytes[39] == 0x00
+
+    # Subsequent flush clears the ValidFlag1 motor_power_reduction bit (strictly one-shot!)
+    eng_eco.flush_output(now=12.0, note="post_unlatch")
+    rec_next = mock_bt.sent_reports[-1]
+    assert rec_next.command.motor_power_reduction is None
+    assert (rec_next.raw_bytes[4] & mpr_flag) == 0
+
+    # Also test Eco OFF via update_power_guardian_config({"auto_eco_throttle_enabled": False})
+    eng_eco.set_mock_input(battery_percent=15)
+    eng_eco.tick(poll_game=False, now=13.0)
+    assert mock_bt.sent_reports[-1].command.motor_power_reduction == 0x44
+    eng_eco.update_power_guardian_config({"auto_eco_throttle_enabled": False})
+    assert mock_bt.sent_reports[-1].command.motor_power_reduction == 0
+
+    # --- Item #8: TOCTOU race in _commit_tick_overlays cannot re-enable disabled features ---
+    from dualsense_bridge.core.power_guardian import PowerGuardianDecision
+
+    eng_eco.update_power_guardian_config({"enabled": False})
+    eng_eco.update_hardware_deck_config({"enabled": False})
+    eng_eco.update_led_effects_config({"mode": "static"})
+    stale_dec = PowerGuardianDecision(
+        500.0, False, True, True, 0x44, LedBrightness.LOW, 0x1F, False, 10, "discharging"
+    )
+    eng_eco._fw2._commit_tick_overlays(stale_dec, MuteLedMode.ON, "battery", (255, 0, 0))
+    base = OutputCommand()
+    assert eng_eco._fw2.apply_output_overlays(base) is base
+
+    # --- Item #9: MockDualSenseTransport in simulated BT mode never calls real BT disconnect ---
+    bt_ops = _FakeBtDisconnectOps(succeed=True)
+    eng_eco._fw2._bt_disconnect_ops = bt_ops
+    mock_bt._info = DeviceInfo(
+        path="mock://bt", vid=SONY_VID, pid=DUALSENSE_PID, product_name="Mock",
+        connection_mode="mock", mac_address="AA:BB:CC:DD:EE:FF",
+    )
+    res_mock_bt = eng_eco.disconnect_bluetooth()
+    assert res_mock_bt["ok"] is False and bt_ops.disconnected_addrs == []
+
+    # --- Item #10: _cycle_profile_cb advances even when MANUAL_LAB is active ---
+    eng_eco.apply_manual_command(OutputCommand(lightbar_rgb=(1, 2, 3)), label="manual_override")
+    first_id = eng_eco._default_profile_id
+    eng_eco._cycle_profile_cb()
+    second_id = eng_eco._default_profile_id
+    eng_eco._cycle_profile_cb()
+    third_id = eng_eco._default_profile_id
+    assert len({first_id, second_id, third_id}) >= 2
+
+    # --- Item #13: build_engine_snapshot backwards-compat + NaN sanitization in FW2 blocks ---
+    cache = SnapshotOutputCache()
+    compat_snap = build_engine_snapshot(
+        timestamp=1.0, cache=cache, device_info=mock_bt.device_info, connected=True, is_mock=True,
+        latest_input=InputState(), resolved=eng_eco._arbiter.resolve(),
+        arbitration_meta=eng_eco._policy.snapshot_meta(connection_mode="mock"),
+        tx_count=0, last_raw_tx=b"", audio_snapshot={}, audio_trigger={}, telemetry={},
+        recorder=eng_eco._recorder,
+    )
+    for key in ("hardware_deck", "power_guardian", "led_effects", "health_lab", "dsu"):
+        assert key not in compat_snap
+    nan_snap = build_engine_snapshot(
+        timestamp=1.0, cache=cache, device_info=mock_bt.device_info, connected=True, is_mock=True,
+        latest_input=InputState(), resolved=eng_eco._arbiter.resolve(),
+        arbitration_meta=eng_eco._policy.snapshot_meta(connection_mode="mock"),
+        tx_count=0, last_raw_tx=b"", audio_snapshot={}, audio_trigger={}, telemetry={},
+        recorder=eng_eco._recorder,
+        health_lab={"val": float("nan")}, dsu={"inf": float("inf")},
+    )
+    dumped = json.dumps(nan_snap, allow_nan=False)
+    assert "NaN" not in dumped and "Infinity" not in dumped
+    asyncio.run(eng_eco.stop())
+
+    # --- Item #11: Synthetic Namespace(dsu_port=True) rejected with rc=2 ---
+    bad_ns = argparse.Namespace(
+        host="127.0.0.1", port=8765, udp_port=0, dsu_port=True,
+        mock=True, wire_mode="usb", no_browser=True, tray=False, minimized=False,
+    )
+    assert cli._run_serve_cli(bad_ns) == 2
+
+    # --- Item #6: _teardown_serve defers CancelledError & cancels tray_bg_tasks ---
+    async def _test_teardown_cancel() -> None:
+        order: list[str] = []
+
+        async def _cancel_runner() -> None:
+            order.append("runner")
+            raise asyncio.CancelledError
+
+        runner = MagicMock()
+        runner.cleanup = AsyncMock(side_effect=_cancel_runner)
+        dsx = MagicMock()
+        dsx.stop = AsyncMock(side_effect=lambda: order.append("dsx"))
+        eng_m = MagicMock()
+        eng_m.stop = AsyncMock(side_effect=lambda: order.append("engine"))
+        tx_m = MagicMock()
+        bg_task = asyncio.create_task(asyncio.sleep(10))
+        with pytest.raises(asyncio.CancelledError):
+            await cli._teardown_serve(
+                runner, dsx, eng_m, tx_m, tray_bg_tasks={bg_task}
+            )
+        assert bg_task.cancelled()
+        assert order == ["runner", "dsx", "engine"]
+
+    asyncio.run(_test_teardown_cancel())
+
+    # --- Items #12 & #13 REST edge cases: 10**400, NaN/Inf, bool-for-float, {}, level=null ---
+    async def _test_rest_edges() -> None:
+        async with _open_fw2_server(tmp_path) as (client, engine, auth):
+            # Overflow 10**400 -> HTTP 400 (not 500)
+            r_ovf = await client.post(
+                "/api/power-guardian/config",
+                data=f'{{"idle_disarm_seconds": {10**400}}}'.encode(),
+                headers={"Content-Type": "application/json", **auth},
+            )
+            assert r_ovf.status == 400
+            # NaN / Inf / bool-for-float -> HTTP 400
+            for raw in (
+                b'{"brightness": NaN}',
+                b'{"brightness": Infinity}',
+                b'{"brightness": true}',
+                b'{"action": "set_volume", "level": false}',
+            ):
+                route = (
+                    "/api/hardware-deck/action" if b"action" in raw else "/api/led-effects/config"
+                )
+                r_bad = await client.post(
+                    route, data=raw, headers={"Content-Type": "application/json", **auth}
+                )
+                assert r_bad.status == 400
+            # Non-loopback host rejected inside Pydantic _validate_dsu_host -> 400
+            r_host = await client.post(
+                "/api/dsu/start", json={"host": "192.168.1.99", "port": 26761}, headers=auth
+            )
+            assert r_host.status == 400
+            # toggle_mic_mute with explicit level=null -> 200
+            r_null = await client.post(
+                "/api/hardware-deck/action",
+                json={"action": "toggle_mic_mute", "level": None},
+                headers=auth,
+            )
+            assert r_null.status == 200
+            # Empty {} DSU start uses defaults (mocked so we don't touch port 26760)
+            with patch.object(
+                engine, "start_dsu",
+                new=AsyncMock(return_value={"running": True, "host": "127.0.0.1", "port": 26760}),
+            ) as mock_dsu:
+                r_def = await client.post("/api/dsu/start", json={}, headers=auth)
+                assert r_def.status == 200
+                mock_dsu.assert_awaited_once_with(host="127.0.0.1", port=26760)
+
+    asyncio.run(_test_rest_edges())

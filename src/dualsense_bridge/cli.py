@@ -80,8 +80,8 @@ def _suggest_alt_port(port: int) -> int:
     return 8766
 
 
-def _validate_port(flag: str, label: str, value: int, zero_desc: str) -> None:
-    if isinstance(value, bool) or not (0 <= value <= 65535):
+def _validate_port(flag: str, label: str, value: Any, zero_desc: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 65535):
         raise _PortValidationError(
             f"Invalid {flag} {value}: must be 0 ({zero_desc}) or 1..65535 "
             f"(excluding reserved port {RUDESKTOP_DEFAULT_PORT})."
@@ -201,15 +201,13 @@ def _print_probe_audio() -> None:
     wasapi_render: list[WasapiEndpointDescriptor] = []
     wasapi_ok = False
     try:
-        wasapi_render = enumerate_wasapi_render_endpoints()
-        wasapi_ok = True
+        wasapi_render, wasapi_ok = enumerate_wasapi_render_endpoints(), True
     except (OSError, RuntimeError) as exc:
         print(
-            "WARNING: WASAPI render enumeration unavailable "
-            f"({_scrub_pii_text(str(exc))}); falling back to winmm.",
+            f"WARNING: WASAPI render enumeration unavailable ({_scrub_pii_text(str(exc))}); "
+            "falling back to winmm.",
             file=sys.stderr,
         )
-
     if wasapi_ok:
         ds_wasapi = [ep for ep in wasapi_render if ep.is_dualsense]
         print(
@@ -218,7 +216,6 @@ def _print_probe_audio() -> None:
         )
         for ep in ds_wasapi:
             print(f"  - [wasapi-render] {ep.friendly_name} (instance={ep.instance_id})")
-
     try:
         audio = enumerate_winmm_audio_devices()
     except OSError as exc:
@@ -242,8 +239,7 @@ def _cmd_probe_hid() -> int:
     except OSError as exc:
         print(
             f"ERROR: DualSense HID probe failed: {_scrub_pii_text(str(exc))}",
-            file=sys.stderr,
-            flush=True,
+            file=sys.stderr, flush=True,
         )
         return 1
     print(f"DualSense HID devices found: {len(devices)}")
@@ -262,8 +258,8 @@ def _cmd_probe_hid() -> int:
 def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
     if preset_name not in TRIGGER_PRESETS:
         valid = ", ".join(sorted(TRIGGER_PRESETS))
-        safe_preset = _scrub_pii_text(preset_name)
-        print(f"Unknown preset '{safe_preset}'. Valid presets: {valid}", file=sys.stderr)
+        safe = _scrub_pii_text(preset_name)
+        print(f"Unknown preset '{safe}'. Valid presets: {valid}", file=sys.stderr)
         return 2
     effect = TRIGGER_PRESETS[preset_name]
     transport: ControllerTransport | None = None
@@ -271,9 +267,7 @@ def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
         transport = open_transport(prefer_mock=prefer_mock)
         engine = _build_engine(transport, explicit_mock=prefer_mock)
         wire = engine.apply_trigger(
-            "left" if side == "left" else "right",
-            effect,
-            source="MANUAL_LAB",
+            "left" if side == "left" else "right", effect, source="MANUAL_LAB"
         )
         dev = transport.device_info
         print(f"Device:   {dev.product_name} ({dev.connection_mode})")
@@ -284,11 +278,8 @@ def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
     except ModuleNotFoundError as exc:
         return _print_missing_dependency(exc)
     except Exception as exc:
-        print(
-            f"ERROR: Trigger test failed: {_scrub_pii_text(str(exc))}",
-            file=sys.stderr,
-            flush=True,
-        )
+        err = _scrub_pii_text(str(exc))
+        print(f"ERROR: Trigger test failed: {err}", file=sys.stderr, flush=True)
         return 1
     finally:
         if transport is not None:
@@ -296,9 +287,7 @@ def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
                 transport.close()
 
 
-async def _start_dsx_udp(
-    engine: DualSenseWorkbenchEngine, udp_port: int
-) -> DsxUdpServer | None:
+async def _start_dsx_udp(engine: DualSenseWorkbenchEngine, udp_port: int) -> DsxUdpServer | None:
     if udp_port <= 0:
         return None
     from dualsense_bridge.mods.dsx_udp import DsxUdpServer
@@ -309,8 +298,7 @@ async def _start_dsx_udp(
     except OSError as exc:
         print(
             f"WARNING: Could not bind DSX UDP port {udp_port}: {_scrub_pii_text(str(exc))}",
-            file=sys.stderr,
-            flush=True,
+            file=sys.stderr, flush=True,
         )
         return None
     print(f"DSX Legacy UDP Server listening on udp://127.0.0.1:{bound_udp}", flush=True)
@@ -329,8 +317,7 @@ def _announce_server_ready(
         except (OSError, webbrowser.Error) as exc:
             print(
                 f"WARNING: Could not open browser automatically: {_scrub_pii_text(str(exc))}",
-                file=sys.stderr,
-                flush=True,
+                file=sys.stderr, flush=True,
             )
     return url
 
@@ -343,8 +330,7 @@ async def _start_dsu_udp(engine: DualSenseWorkbenchEngine, dsu_port: int) -> boo
     except (OSError, ValueError) as exc:
         print(
             f"WARNING: Could not bind DSU UDP port {dsu_port}: {_scrub_pii_text(str(exc))}",
-            file=sys.stderr,
-            flush=True,
+            file=sys.stderr, flush=True,
         )
         return False
     print(f"DSU Motion UDP Server listening on udp://127.0.0.1:{status['port']}", flush=True)
@@ -384,20 +370,22 @@ def _make_tray_callbacks(
     url: str,
     shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop,
+    bg_tasks: set[asyncio.Task[None]],
 ) -> TrayCallbacks:
     from dualsense_bridge.core.win32_tray import TrayCallbacks
 
-    bg_tasks: set[asyncio.Task[None]] = set()
-
     def _run_bg(fn: object) -> None:
-        if not callable(fn):
+        if not callable(fn) or shutdown_event.is_set():
             return
 
         async def _worker() -> None:
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(fn)
+            if not shutdown_event.is_set():
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(fn)
 
         def _spawn() -> None:
+            if shutdown_event.is_set():
+                return
             task = loop.create_task(_worker())
             bg_tasks.add(task)
             task.add_done_callback(bg_tasks.discard)
@@ -428,60 +416,82 @@ def _make_tray_callbacks(
     )
 
 
-def _start_tray_controller(
-    engine: DualSenseWorkbenchEngine,
-    url: str,
-    shutdown_event: asyncio.Event,
-    loop: asyncio.AbstractEventLoop,
-    *,
-    backend: TrayBackend | None = None,
-) -> tuple[WindowsTrayController | None, asyncio.Task[None] | None]:
+async def _start_tray_controller(
+    engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
+    loop: asyncio.AbstractEventLoop, *, backend: TrayBackend | None = None,
+) -> tuple[WindowsTrayController | None, asyncio.Task[None] | None, set[asyncio.Task[None]]]:
     from dualsense_bridge.core.win32_tray import WindowsTrayController
 
-    callbacks = _make_tray_callbacks(engine, url, shutdown_event, loop)
+    bg_tasks: set[asyncio.Task[None]] = set()
+    callbacks = _make_tray_callbacks(engine, url, shutdown_event, loop, bg_tasks)
     tray = WindowsTrayController(
         callbacks=callbacks, initial_state=_build_tray_state(engine), backend=backend
     )
-    if not tray.start():
+    if not await asyncio.to_thread(tray.start):
         err = _scrub_pii_text(tray.last_error or "unavailable")
         print(f"WARNING: System tray icon could not start ({err}).", file=sys.stderr, flush=True)
-        return None, None
-    return tray, asyncio.create_task(_tray_refresh_loop(tray, engine, shutdown_event))
+        return None, None, bg_tasks
+    return tray, asyncio.create_task(_tray_refresh_loop(tray, engine, shutdown_event)), bg_tasks
 
 
-async def _run_cleanup_step(label: str, coro: Any) -> bool:
+async def _cancel_tasks_deferred(
+    tasks: Sequence[asyncio.Task[Any]], cancelled: asyncio.CancelledError | None
+) -> asyncio.CancelledError | None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError as exc:
+                if not task.cancelled() and cancelled is None:
+                    cancelled = exc
+            except Exception as exc:
+                print(
+                    f"WARNING: Background task failed: {_scrub_pii_text(str(exc))}",
+                    file=sys.stderr, flush=True,
+                )
+    return cancelled
+
+
+async def _run_cleanup_step(
+    label: str, coro: Any, cancelled: asyncio.CancelledError | None
+) -> tuple[bool, asyncio.CancelledError | None]:
     try:
         await coro
-        return True
+        return True, cancelled
+    except asyncio.CancelledError as exc:
+        return False, exc if cancelled is None else cancelled
     except Exception as exc:
         print(f"WARNING: {label} failed: {_scrub_pii_text(str(exc))}", file=sys.stderr, flush=True)
-        return False
+        return False, cancelled
 
 
 async def _teardown_serve(
-    runner: web.AppRunner | None,
-    dsx: DsxUdpServer | None,
-    engine: DualSenseWorkbenchEngine | None,
-    transport: ControllerTransport | None,
-    *,
-    tray_task: asyncio.Task[None] | None = None,
-    tray: WindowsTrayController | None = None,
+    runner: web.AppRunner | None, dsx: DsxUdpServer | None,
+    engine: DualSenseWorkbenchEngine | None, transport: ControllerTransport | None,
+    *, tray_task: asyncio.Task[None] | None = None, tray: WindowsTrayController | None = None,
+    tray_bg_tasks: set[asyncio.Task[None]] | None = None,
 ) -> None:
-    if tray_task is not None and not tray_task.done():
-        tray_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await tray_task
-    if tray is not None:
-        await _run_cleanup_step("Tray shutdown", asyncio.to_thread(tray.stop))
-    if runner is not None:
-        await _run_cleanup_step("Web runner cleanup", runner.cleanup())
-    if dsx is not None:
-        await _run_cleanup_step("DSX UDP shutdown", dsx.stop())
-    if engine is not None and await _run_cleanup_step("Engine shutdown", engine.stop()):
-        return
-    if transport is not None:
+    cancelled: asyncio.CancelledError | None = None
+    pending: list[asyncio.Task[Any]] = [t for t in (tray_task,) if t is not None]
+    if tray_bg_tasks:
+        pending.extend(list(tray_bg_tasks))
+    cancelled = await _cancel_tasks_deferred(pending, cancelled)
+    for label, coro in (
+        ("Tray shutdown", asyncio.to_thread(tray.stop)) if tray is not None else ("", None),
+        ("Web runner cleanup", runner.cleanup()) if runner is not None else ("", None),
+        ("DSX UDP shutdown", dsx.stop()) if dsx is not None else ("", None),
+    ):
+        if coro is not None:
+            _, cancelled = await _run_cleanup_step(label, coro, cancelled)
+    engine_ok = False
+    if engine is not None:
+        engine_ok, cancelled = await _run_cleanup_step("Engine shutdown", engine.stop(), cancelled)
+    if not engine_ok and transport is not None:
         with contextlib.suppress(Exception):
             transport.close()
+    if cancelled is not None:
+        raise cancelled
 
 
 async def _run_serve(
@@ -500,6 +510,7 @@ async def _run_serve(
     runner: web.AppRunner | None = None
     tray: WindowsTrayController | None = None
     tray_task: asyncio.Task[None] | None = None
+    tray_bg_tasks: set[asyncio.Task[None]] = set()
     shutdown_event = asyncio.Event()
     try:
         try:
@@ -519,14 +530,18 @@ async def _run_serve(
             open_browser=open_browser,
         )
         if enable_tray:
-            tray, tray_task = _start_tray_controller(
+            tray, tray_task, tray_bg_tasks = await _start_tray_controller(
                 engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend
             )
         await shutdown_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
-        await _teardown_serve(runner, dsx, engine, transport, tray_task=tray_task, tray=tray)
+        shutdown_event.set()
+        await _teardown_serve(
+            runner, dsx, engine, transport,
+            tray_task=tray_task, tray=tray, tray_bg_tasks=tray_bg_tasks,
+        )
 
 
 def _add_serve_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -610,40 +625,29 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
 def _report_serve_error(exc: Exception, args: argparse.Namespace) -> int:
     if isinstance(exc, ModuleNotFoundError):
         return _print_missing_dependency(exc)
+    msg = _scrub_pii_text(str(exc))
     if isinstance(exc, _HostValidationError):
         print(
-            f"ERROR: {_scrub_pii_text(str(exc))}\nHint: Use --host 127.0.0.1 (loopback only).",
-            file=sys.stderr,
-            flush=True,
+            f"ERROR: {msg}\nHint: Use --host 127.0.0.1 (loopback only).",
+            file=sys.stderr, flush=True,
         )
         return 2
     if isinstance(exc, _PortValidationError):
-        print(
-            f"ERROR: {_scrub_pii_text(str(exc))}\n"
-            f"Hint: Use port 0 or 1..65535 (excluding reserved USB/IP port "
-            f"{RUDESKTOP_DEFAULT_PORT}).",
-            file=sys.stderr,
-            flush=True,
-        )
+        hint = f"Hint: Use port 0 or 1..65535 (not reserved USB/IP port {RUDESKTOP_DEFAULT_PORT})."
+        print(f"ERROR: {msg}\n{hint}", file=sys.stderr, flush=True)
         return 2
     if isinstance(exc, ValueError):
-        print(f"ERROR: {_scrub_pii_text(str(exc))}", file=sys.stderr, flush=True)
+        print(f"ERROR: {msg}", file=sys.stderr, flush=True)
         return 2
     if isinstance(exc, OSError):
-        alt_port = _suggest_alt_port(args.port)
-        url = _format_http_url(args.host, args.port)
+        alt_port, url = _suggest_alt_port(args.port), _format_http_url(args.host, args.port)
         print(
-            f"ERROR: Could not bind Web UI on {url}: {_scrub_pii_text(str(exc))}\n"
+            f"ERROR: Could not bind Web UI on {url}: {msg}\n"
             f"Hint: Port {args.port} may already be in use. Retry with --port {alt_port}.",
-            file=sys.stderr,
-            flush=True,
+            file=sys.stderr, flush=True,
         )
         return 1
-    print(
-        f"ERROR: DualSense Bridge failed to start: {_scrub_pii_text(str(exc))}",
-        file=sys.stderr,
-        flush=True,
-    )
+    print(f"ERROR: DualSense Bridge failed to start: {msg}", file=sys.stderr, flush=True)
     return 1
 
 
@@ -652,7 +656,7 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     enable_tray = bool(getattr(args, "tray", False)) or minimized
     open_browser = not minimized and not bool(args.no_browser) and not _env_flag(_ENV_NO_BROWSER)
     prefer_mock = bool(args.mock) or _env_flag(_ENV_MOCK)
-    dsu_port = int(getattr(args, "dsu_port", 0))
+    dsu_port = getattr(args, "dsu_port", 0)
     exit_code = 0
     try:
         _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port)

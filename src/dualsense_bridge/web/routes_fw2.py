@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Annotated, Any, Literal
 
 from aiohttp import web
@@ -15,11 +16,11 @@ from dualsense_bridge.telemetry.dsu_server import (
     DSU_DEFAULT_HOST,
     DSU_DEFAULT_PORT,
     DSU_FORBIDDEN_PORT,
+    _is_loopback_peer,
 )
 from dualsense_bridge.web.http_utils import (
     StrictInt,
     StrictOptBool,
-    StrictOptFloat,
     StrictOptInt,
     error_response_for,
     parse_json_object,
@@ -33,6 +34,23 @@ from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 DeckDirectAction = Literal[
     "toggle_mic_mute", "toggle_master_mute", "volume_up", "volume_down", "set_volume"
 ]
+
+
+def _strict_opt_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"float field must be numeric, got {type(value).__name__}")
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError("numeric value exceeds float range") from exc
+    if not math.isfinite(num):
+        raise ValueError("float field must be finite")
+    return num
+
+
+Fw2OptFloat = Annotated[float | None, BeforeValidator(_strict_opt_float)]
 
 
 def _ok_fw2(**fields: Any) -> web.Response:
@@ -50,9 +68,12 @@ def _reject_null_patch_fields(data: Any) -> Any:
 
 
 def _validate_dsu_host(value: Any) -> str:
-    return validate_safe_text(
+    clean = validate_safe_text(
         value, field_name="host", min_len=1, max_len=64, require_non_blank=True
     ).strip()
+    if clean.lower() != "localhost" and not _is_loopback_peer(clean):
+        raise ValueError("DSU host must be a loopback address")
+    return clean
 
 
 class HardwareDeckConfigPatchRequest(BaseModel):
@@ -66,7 +87,7 @@ class HardwareDeckConfigPatchRequest(BaseModel):
     mute_long_press_ms: StrictOptInt = Field(default=None, ge=300, le=3000)
     sync_mute_led: StrictOptBool = None
     edge_fn_volume_enabled: StrictOptBool = None
-    edge_fn_vol_step: StrictOptFloat = Field(default=None, ge=0.01, le=0.25)
+    edge_fn_vol_step: Fw2OptFloat = Field(default=None, ge=0.01, le=0.25)
     edge_paddle_left_action: Annotated[
         DeckAction | None, BeforeValidator(strict_optional_str)
     ] = None
@@ -86,7 +107,7 @@ class HardwareDeckActionRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     action: Annotated[DeckDirectAction, BeforeValidator(strict_str)]
-    level: StrictOptFloat = Field(default=None, ge=0.0, le=1.0)
+    level: Fw2OptFloat = Field(default=None, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _check_level_rules(self) -> HardwareDeckActionRequest:
@@ -110,7 +131,7 @@ class PowerGuardianConfigPatchRequest(BaseModel):
 
     enabled: StrictOptBool = None
     idle_trigger_disarm_enabled: StrictOptBool = None
-    idle_disarm_seconds: StrictOptFloat = Field(default=None, ge=10.0, le=7200.0)
+    idle_disarm_seconds: Fw2OptFloat = Field(default=None, ge=10.0, le=7200.0)
     auto_eco_throttle_enabled: StrictOptBool = None
     eco_battery_threshold_pct: StrictOptInt = Field(default=None, ge=5, le=50)
     eco_hysteresis_pct: StrictOptInt = Field(default=None, ge=5, le=25)
@@ -137,9 +158,9 @@ class LedEffectsConfigPatchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     mode: Annotated[DynamicLightbarMode | None, BeforeValidator(strict_optional_str)] = None
-    brightness: StrictOptFloat = Field(default=None, ge=0.1, le=1.0)
-    bt_max_hz: StrictOptFloat = Field(default=None, ge=1.0, le=10.0)
-    usb_max_hz: StrictOptFloat = Field(default=None, ge=1.0, le=60.0)
+    brightness: Fw2OptFloat = Field(default=None, ge=0.1, le=1.0)
+    bt_max_hz: Fw2OptFloat = Field(default=None, ge=1.0, le=10.0)
+    usb_max_hz: Fw2OptFloat = Field(default=None, ge=1.0, le=60.0)
     min_channel_delta: StrictOptInt = Field(default=None, ge=1, le=32)
 
     @model_validator(mode="before")
