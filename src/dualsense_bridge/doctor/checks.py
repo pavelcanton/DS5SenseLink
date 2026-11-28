@@ -36,6 +36,42 @@ from dualsense_bridge.doctor._scrub import (
 from dualsense_bridge.doctor._scrub import (
     _scrub_pii_text as _scrub_pii_text,
 )
+from dualsense_bridge.doctor._win32_net import (
+    _AF_INET as _AF_INET,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _AF_INET6 as _AF_INET6,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _ERROR_INSUFFICIENT_BUFFER as _ERROR_INSUFFICIENT_BUFFER,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _NO_ERROR as _NO_ERROR,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _TCP_TABLE_OWNER_PID_LISTENER as _TCP_TABLE_OWNER_PID_LISTENER,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _UDP_TABLE_OWNER_PID as _UDP_TABLE_OWNER_PID,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _get_iphlpapi as _get_iphlpapi,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _MibTcp6RowOwnerPid as _MibTcp6RowOwnerPid,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _MibTcpRowOwnerPid as _MibTcpRowOwnerPid,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _MibUdpRowOwnerPid as _MibUdpRowOwnerPid,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _query_windows_tcp_listener_ports as _query_windows_tcp_listener_ports,
+)
+from dualsense_bridge.doctor._win32_net import (
+    _query_windows_udp_loopback_bound_ports as _query_windows_udp_loopback_bound_ports,
+)
 from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.win32_hid import enumerate_dualsense_hid_devices
 
@@ -49,12 +85,6 @@ RECOMMENDED_USBIP_PORT: int = 3241
 DSX_DEFAULT_UDP_PORT: int = 6969
 
 _DRIVER_VER_RE = re.compile(r"DriverVer\s*=\s*(\d{2}/\d{2}/\d{4})\s*,\s*([0-9.]+)", re.IGNORECASE)
-_NO_ERROR = 0
-_ERROR_INSUFFICIENT_BUFFER = 122
-_AF_INET = 2
-_AF_INET6 = 23
-_TCP_TABLE_OWNER_PID_LISTENER = 3
-_MAX_TCP_TABLE_BYTES = 64 * 1024 * 1024
 _MAX_INF_BYTES = 256 * 1024
 _ORIG_WINDLL: Any = getattr(ctypes, "WinDLL", None)
 _INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
@@ -146,94 +176,6 @@ class _BluetoothFindRadioParams(ctypes.Structure):
     _fields_ = [("dwSize", ctypes.c_uint32)]
 
 
-class _MibTcpRowOwnerPid(ctypes.Structure):
-    _fields_ = [
-        ("dwState", wintypes.DWORD),
-        ("dwLocalAddr", wintypes.DWORD),
-        ("dwLocalPort", wintypes.DWORD),
-        ("dwRemoteAddr", wintypes.DWORD),
-        ("dwRemotePort", wintypes.DWORD),
-        ("dwOwningPid", wintypes.DWORD),
-    ]
-
-
-class _MibTcp6RowOwnerPid(ctypes.Structure):
-    _fields_ = [
-        ("ucLocalAddr", ctypes.c_ubyte * 16),
-        ("dwLocalScopeId", wintypes.DWORD),
-        ("dwLocalPort", wintypes.DWORD),
-        ("ucRemoteAddr", ctypes.c_ubyte * 16),
-        ("dwRemoteScopeId", wintypes.DWORD),
-        ("dwRemotePort", wintypes.DWORD),
-        ("dwState", wintypes.DWORD),
-        ("dwOwningPid", wintypes.DWORD),
-    ]
-
-
-@functools.lru_cache(maxsize=1)
-def _get_iphlpapi() -> Any:
-    iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
-    iphlpapi.GetExtendedTcpTable.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.DWORD),
-        wintypes.BOOL,
-        wintypes.ULONG,
-        ctypes.c_int,
-        wintypes.ULONG,
-    ]
-    iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
-    return iphlpapi
-
-
-def _query_windows_tcp_listener_ports(
-    family: int, *, iphlpapi: Any | None = None
-) -> set[int]:
-    """Passively read local listening TCP ports from iphlpapi.dll!GetExtendedTcpTable."""
-    if iphlpapi is None and sys.platform != "win32":
-        return set()
-    dll = iphlpapi if iphlpapi is not None else _get_iphlpapi()
-    row_cls: type[ctypes.Structure] = (
-        _MibTcp6RowOwnerPid if family == _AF_INET6 else _MibTcpRowOwnerPid
-    )
-    row_size = ctypes.sizeof(row_cls)
-    size = wintypes.DWORD(0)
-    ret = int(
-        dll.GetExtendedTcpTable(
-            None, ctypes.byref(size), False, family, _TCP_TABLE_OWNER_PID_LISTENER, 0
-        )
-    )
-    if ret not in (_NO_ERROR, _ERROR_INSUFFICIENT_BUFFER) or not (
-        4 <= size.value <= _MAX_TCP_TABLE_BYTES
-    ):
-        return set()
-    buf = ctypes.create_string_buffer(size.value)
-    for _ in range(3):
-        ret = int(
-            dll.GetExtendedTcpTable(
-                buf, ctypes.byref(size), False, family, _TCP_TABLE_OWNER_PID_LISTENER, 0
-            )
-        )
-        if ret == _NO_ERROR:
-            break
-        if ret == _ERROR_INSUFFICIENT_BUFFER and 4 <= size.value <= _MAX_TCP_TABLE_BYTES:
-            buf = ctypes.create_string_buffer(size.value)
-            continue
-        return set()
-    else:
-        return set()
-    num_entries = int(wintypes.DWORD.from_buffer(buf, 0).value)
-    max_entries = max(0, (len(buf) - 4) // row_size)
-    ports: set[int] = set()
-    for idx in range(min(num_entries, max_entries)):
-        off = 4 + idx * row_size
-        if family == _AF_INET6:
-            raw_port = int(_MibTcp6RowOwnerPid.from_buffer(buf, off).dwLocalPort) & 0xFFFF
-        else:
-            raw_port = int(_MibTcpRowOwnerPid.from_buffer(buf, off).dwLocalPort) & 0xFFFF
-        ports.add(socket.ntohs(raw_port))
-    return ports
-
-
 def _read_inf_text(inf_file: pathlib.Path) -> str | None:
     try:
         if inf_file.stat().st_size > _MAX_INF_BYTES:
@@ -310,7 +252,7 @@ def _load_bluetooth_dlls() -> tuple[Any, Any]:
 def _is_valid_win_handle(handle: Any) -> bool:
     if not handle:
         return False
-    return int(handle) != _INVALID_HANDLE_VALUE
+    return int(handle) not in (-1, _INVALID_HANDLE_VALUE)
 
 
 class WindowsSystemProbe:
@@ -332,15 +274,20 @@ class WindowsSystemProbe:
         return False
 
     def is_udp_port_available(self, port: int) -> bool:
+        """Passively check 127.0.0.1/0.0.0.0 UDP occupancy via GetExtendedUdpTable on Win32."""
         if isinstance(port, bool) or not (1 <= port <= 65535):
             return False
+        if sys.platform == "win32":
+            try:
+                bound_ports = _query_windows_udp_loopback_bound_ports()
+            except OSError as exc:
+                logger.debug("GetExtendedUdpTable lookup failed: %s", exc)
+                bound_ports = None
+            if bound_ports is not None:
+                return port not in bound_ports
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                    sock.bind(("", port))
-                else:
-                    sock.bind(("127.0.0.1", port))
+                sock.bind(("127.0.0.1", port))
                 return True
         except OSError:
             return False

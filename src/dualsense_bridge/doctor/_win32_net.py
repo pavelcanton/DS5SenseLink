@@ -1,0 +1,156 @@
+"""Passive Win32 iphlpapi.dll TCP/UDP table inspection helpers (100% stdlib, zero binds)."""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import socket
+import sys
+from ctypes import wintypes
+from typing import Any
+
+_NO_ERROR = 0
+_ERROR_INSUFFICIENT_BUFFER = 122
+_AF_INET = 2
+_AF_INET6 = 23
+_TCP_TABLE_OWNER_PID_LISTENER = 3
+_UDP_TABLE_OWNER_PID = 1
+_MAX_NET_TABLE_BYTES = 64 * 1024 * 1024
+_IPV4_ANY_ADDR = 0
+_IPV4_LOOPBACK_ADDR = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)
+
+
+class _MibTcpRowOwnerPid(ctypes.Structure):
+    _fields_ = [
+        ("dwState", wintypes.DWORD),
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwRemoteAddr", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+class _MibTcp6RowOwnerPid(ctypes.Structure):
+    _fields_ = [
+        ("ucLocalAddr", ctypes.c_ubyte * 16),
+        ("dwLocalScopeId", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("ucRemoteAddr", ctypes.c_ubyte * 16),
+        ("dwRemoteScopeId", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwState", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+class _MibUdpRowOwnerPid(ctypes.Structure):
+    _fields_ = [
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+@functools.lru_cache(maxsize=1)
+def _get_iphlpapi() -> Any:
+    iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+    sig: list[Any] = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+        wintypes.ULONG,
+        ctypes.c_int,
+        wintypes.ULONG,
+    ]
+    iphlpapi.GetExtendedTcpTable.argtypes = sig
+    iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
+    iphlpapi.GetExtendedUdpTable.argtypes = sig
+    iphlpapi.GetExtendedUdpTable.restype = wintypes.DWORD
+    return iphlpapi
+
+
+def _fetch_iphlpapi_table(
+    query_fn: Any, family: int, table_class: int
+) -> ctypes.Array[ctypes.c_char] | None:
+    size = wintypes.DWORD(0)
+    ret = int(query_fn(None, ctypes.byref(size), False, family, table_class, 0))
+    if ret not in (_NO_ERROR, _ERROR_INSUFFICIENT_BUFFER) or not (
+        4 <= size.value <= _MAX_NET_TABLE_BYTES
+    ):
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    for _ in range(3):
+        ret = int(query_fn(buf, ctypes.byref(size), False, family, table_class, 0))
+        if ret == _NO_ERROR:
+            return buf
+        if ret == _ERROR_INSUFFICIENT_BUFFER and 4 <= size.value <= _MAX_NET_TABLE_BYTES:
+            buf = ctypes.create_string_buffer(size.value)
+            continue
+        return None
+    return None
+
+
+def _query_windows_tcp_listener_ports(
+    family: int, *, iphlpapi: Any | None = None
+) -> set[int]:
+    """Passively read local listening TCP ports from iphlpapi.dll!GetExtendedTcpTable."""
+    if iphlpapi is None and sys.platform != "win32":
+        return set()
+    dll = iphlpapi if iphlpapi is not None else _get_iphlpapi()
+    buf = _fetch_iphlpapi_table(dll.GetExtendedTcpTable, family, _TCP_TABLE_OWNER_PID_LISTENER)
+    if buf is None:
+        return set()
+    row_cls: type[ctypes.Structure] = (
+        _MibTcp6RowOwnerPid if family == _AF_INET6 else _MibTcpRowOwnerPid
+    )
+    row_size = ctypes.sizeof(row_cls)
+    num_entries = int(wintypes.DWORD.from_buffer(buf, 0).value)
+    max_entries = max(0, (len(buf) - 4) // row_size)
+    ports: set[int] = set()
+    for idx in range(min(num_entries, max_entries)):
+        off = 4 + idx * row_size
+        if family == _AF_INET6:
+            raw_port = int(_MibTcp6RowOwnerPid.from_buffer(buf, off).dwLocalPort) & 0xFFFF
+        else:
+            raw_port = int(_MibTcpRowOwnerPid.from_buffer(buf, off).dwLocalPort) & 0xFFFF
+        ports.add(socket.ntohs(raw_port))
+    return ports
+
+
+def _query_windows_udp_loopback_bound_ports(*, iphlpapi: Any | None = None) -> set[int] | None:
+    """Passively read IPv4 UDP ports bound on 0.0.0.0 or 127.0.0.1 via GetExtendedUdpTable."""
+    if iphlpapi is None and sys.platform != "win32":
+        return None
+    dll = iphlpapi if iphlpapi is not None else _get_iphlpapi()
+    buf = _fetch_iphlpapi_table(dll.GetExtendedUdpTable, _AF_INET, _UDP_TABLE_OWNER_PID)
+    if buf is None:
+        return None
+    row_size = ctypes.sizeof(_MibUdpRowOwnerPid)
+    num_entries = int(wintypes.DWORD.from_buffer(buf, 0).value)
+    max_entries = max(0, (len(buf) - 4) // row_size)
+    ports: set[int] = set()
+    for idx in range(min(num_entries, max_entries)):
+        row = _MibUdpRowOwnerPid.from_buffer(buf, 4 + idx * row_size)
+        local_addr = int(row.dwLocalAddr)
+        if local_addr in (_IPV4_ANY_ADDR, _IPV4_LOOPBACK_ADDR):
+            ports.add(socket.ntohs(int(row.dwLocalPort) & 0xFFFF))
+    return ports
+
+
+__all__ = [
+    "_AF_INET",
+    "_AF_INET6",
+    "_ERROR_INSUFFICIENT_BUFFER",
+    "_IPV4_LOOPBACK_ADDR",
+    "_MAX_NET_TABLE_BYTES",
+    "_NO_ERROR",
+    "_TCP_TABLE_OWNER_PID_LISTENER",
+    "_UDP_TABLE_OWNER_PID",
+    "_MibTcp6RowOwnerPid",
+    "_MibTcpRowOwnerPid",
+    "_MibUdpRowOwnerPid",
+    "_get_iphlpapi",
+    "_query_windows_tcp_listener_ports",
+    "_query_windows_udp_loopback_bound_ports",
+]

@@ -57,8 +57,8 @@ jobs:
           gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin chore/catalog-updates || true
-          REMOTE_OID="$(git rev-parse --verify refs/remotes/origin/chore/catalog-updates 2>/dev/null || true)"
+          git fetch --depth=1 origin +refs/heads/chore/catalog-updates:refs/remotes/origin/chore/catalog-updates || true
+          REMOTE_OID="$(git ls-remote --heads origin refs/heads/chore/catalog-updates | awk '{print $1}')"
           git checkout -B chore/catalog-updates
           git add src/dualsense_bridge/data/mods_catalog.json
           if git diff --cached --quiet; then
@@ -72,8 +72,9 @@ jobs:
           else
             git push --force-with-lease="chore/catalog-updates:" origin chore/catalog-updates
           fi
-          if gh pr view chore/catalog-updates >/dev/null 2>&1; then
-            gh pr edit chore/catalog-updates \
+          OPEN_PR="$(gh pr list --head chore/catalog-updates --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "${OPEN_PR}" ]]; then
+            gh pr edit "${OPEN_PR}" \
               --title "${PR_TITLE}" \
               --body-file "${RUNNER_TEMP}/catalog_pr_body.md"
           else

@@ -12,6 +12,12 @@ APP_DATA_DIR_NAME: str = "DualSenseBridge"
 ENV_DATA_DIR: str = "DUALSENSE_DATA_DIR"
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_IO_REPARSE_TAG_SYMLINK = 0xA000000C
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_LINK_REPARSE_TAGS: frozenset[int] = frozenset(
+    {_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT}
+)
+_ILLEGAL_WIN_PATH_CHARS: frozenset[str] = frozenset('<>|?*"')
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]?$")
 _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
     {
@@ -77,13 +83,18 @@ def _is_windows_reserved_filename(filename: str) -> bool:
     return stem in _WINDOWS_RESERVED_NAMES
 
 
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
 def data_file(filename: str) -> pathlib.Path:
     """Resolve a bundled read-only data file inside dualsense_bridge/data."""
     if (
         not filename
+        or filename != filename.strip()
+        or _has_control_chars(filename)
         or "/" in filename
         or "\\" in filename
-        or "\x00" in filename
         or ":" in filename
         or filename in (".", "..")
         or filename.endswith((".", " "))
@@ -108,10 +119,25 @@ def _is_symlink_or_reparse_point(path: pathlib.Path) -> bool:
     if callable(isjunction) and bool(isjunction(path)):
         return True
     try:
-        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        st = os.lstat(path)
     except OSError:
         return False
+    reparse_tag = getattr(st, "st_reparse_tag", None)
+    if reparse_tag is not None:
+        return int(reparse_tag) in _LINK_REPARSE_TAGS
+    attrs = getattr(st, "st_file_attributes", 0)
     return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _has_symlink_or_junction_component(path: pathlib.Path) -> bool:
+    if _is_symlink_or_reparse_point(path):
+        return True
+    for parent in path.parents:
+        if parent == parent.parent:
+            break
+        if _is_symlink_or_reparse_point(parent):
+            return True
+    return False
 
 
 def _is_protected_system_dir(raw_text: str, target: pathlib.Path) -> bool:
@@ -139,13 +165,24 @@ def _is_protected_system_dir(raw_text: str, target: pathlib.Path) -> bool:
     return False
 
 
+def _has_invalid_windows_path_syntax(raw_text: str) -> bool:
+    if _has_control_chars(raw_text) or any(ch in _ILLEGAL_WIN_PATH_CHARS for ch in raw_text):
+        return True
+    has_drive = len(raw_text) >= 2 and raw_text[0].isalpha() and raw_text[1] == ":"
+    colon_tail = raw_text[2:] if has_drive else raw_text
+    return ":" in colon_tail
+
+
 def _validate_user_data_target(raw_path: str | pathlib.Path) -> pathlib.Path:
     raw_text = str(raw_path)
-    if not raw_text.strip() or "\x00" in raw_text:
-        raise ValueError("User data directory path is empty or contains NUL bytes")
-    expanded = pathlib.Path(raw_text).expanduser()
-    if _is_symlink_or_reparse_point(expanded):
-        raise ValueError("User data directory cannot be a symlink or reparse point")
+    if not raw_text.strip() or _has_invalid_windows_path_syntax(raw_text):
+        raise ValueError("User data directory path is empty or contains illegal path characters")
+    try:
+        expanded = pathlib.Path(raw_text).expanduser()
+    except (RuntimeError, OSError) as exc:
+        raise ValueError("Could not expand user data directory path") from exc
+    if _has_symlink_or_junction_component(expanded):
+        raise ValueError("User data directory cannot be or traverse a symlink or junction")
     if expanded.exists() and not expanded.is_dir():
         raise ValueError("User data directory path points to an existing regular file")
     target = expanded.resolve()

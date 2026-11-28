@@ -42,9 +42,35 @@ _ICON_SIZES: tuple[tuple[int, int], ...] = (
 _URL_RE = re.compile(r"http://127\.0\.0\.1:(\d+)")
 _CSRF_HEADER = "X-CSRF-Token"
 _PYINSTALLER_TIMEOUT_S = 600
+_NEXT_PATH_OR_FLAG = (
+    r"(?:[A-Za-z]:[\\/]|\\\\|\\(?:Device|SystemRoot|\?\?)\\|/(?:Users|home)/|%[A-Za-z_]|--?)"
+)
+_PROSE_STOPWORDS = r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when)\b"
+_ATOM_CHAR = r"[^\s\\/\r\n\"',;:|<>?*()]"
+_BALANCED_PAREN = r"\([^\r\n\\/\"',;:|<>?*()]+\)"
+_SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
+_DIR_SEGMENT = rf"(?:{_SEG_UNIT}(?:[ \t]+(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT})*[\\/])"
+_NO_EXT_WORD = rf"(?!{_NEXT_PATH_OR_FLAG})(?:[^\s\\/\r\n\"',;:|<>?*().]|{_BALANCED_PAREN})+"
+_EXT_WORD = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}(?=$|[\s\"',;:|<>?*().,;])"
+_EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
+_TAIL_WORD = rf"(?!{_PROSE_STOPWORDS})(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT}"
+_FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,3}})?"
+_QUOTED_PATH_RE = re.compile(
+    r'(?P<q>["\'])(?:\\\\[?.]\\[^\r\n"\']+|\\\\[^\\\r\n"\'\s]+\\[^\r\n"\']+'
+    r'|\\(?:Device|SystemRoot|\?\?)\\[^\r\n"\']+|[A-Za-z]:[\\/][^\r\n"\']+'
+    r'|/(?:Users|home)/[^\r\n"\']+)(?P=q)',
+    re.IGNORECASE,
+)
 _PATH_SCRUB_RE = re.compile(
-    r"(?:\\\\[?.]\\[^\s\"']+|\\\\[^\\\s\"']+\\[^\s\"']+"
-    r"|[A-Za-z]:[\\/][^\s\"',;:|<>?*()]+|/(?:Users|home)/[^\s\"',;:|<>?*()]+)",
+    r"(?:\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
+    r"|\\\\[^\\\r\n\s\"',;:|<>?*]+\\"
+    r"|\\\?\?\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
+    r"|\\(?:Device|SystemRoot)\\"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]"
+    r"|(?<![A-Za-z0-9_])/(?:Users|home)/)"
+    + _DIR_SEGMENT
+    + r"*"
+    + _FINAL_SEGMENT,
     re.IGNORECASE,
 )
 _MAC_SCRUB_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
@@ -62,6 +88,7 @@ def _display_path(path: pathlib.Path) -> str:
 def _scrub_excerpt(text: str, *, limit: int = 300) -> str:
     cleaned = _MAC_SCRUB_RE.sub("<mac>", text)
     cleaned = _SERIAL_SCRUB_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _QUOTED_PATH_RE.sub(lambda m: f"{m.group('q')}<path>{m.group('q')}", cleaned)
     cleaned = _PATH_SCRUB_RE.sub("<path>", cleaned)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
     if len(cleaned) > limit:
@@ -658,7 +685,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr, flush=True)
         return 130
-    except (RuntimeError, ValueError, OSError, AssertionError, subprocess.TimeoutExpired) as exc:
+    except Exception as exc:
         print(f"ERROR: {_scrub_excerpt(str(exc))}", file=sys.stderr, flush=True)
         return 1
 

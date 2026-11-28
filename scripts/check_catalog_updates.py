@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
 
@@ -78,9 +78,9 @@ def _has_control_or_backslash(text: str) -> bool:
 
 def _validate_github_api_url(url: str) -> str:
     """Strictly allowlist HTTPS GitHub Releases latest API URLs with zero traversal/SSRF."""
-    if not url or _has_control_or_backslash(url):
+    if not url or _has_control_or_backslash(url) or ";" in url:
         raise ValueError(f"Blocked malformed GitHub API URL: {url!r}")
-    parsed = urlparse(url)
+    parsed = urlsplit(url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() != "api.github.com":
         raise ValueError(f"Blocked non-GitHub API URL: {url!r}")
     if parsed.username is not None or parsed.password is not None:
@@ -123,9 +123,9 @@ def _validate_release_page_url(
     canonical = f"https://github.com/{owner}/{repo}/releases/tag/{quoted_tag}"
     if not raw_url:
         return canonical
-    if _has_control_or_backslash(raw_url):
+    if _has_control_or_backslash(raw_url) or ";" in raw_url:
         raise ValueError(f"Blocked malformed release html_url: {raw_url!r}")
-    parsed = urlparse(raw_url)
+    parsed = urlsplit(raw_url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() != "github.com":
         raise ValueError(f"Blocked untrusted release html_url host: {raw_url!r}")
     if parsed.username is not None or parsed.password is not None:
@@ -163,7 +163,7 @@ async def _fetch_with_session(
     session: aiohttp.ClientSession, url: str
 ) -> dict[str, Any] | None:
     safe_url = _validate_github_api_url(url)
-    api_path = urlparse(safe_url).path
+    api_path = urlsplit(safe_url).path
     try:
         async with session.get(safe_url, allow_redirects=False) as resp:
             if resp.status in (401, 403):
@@ -295,6 +295,24 @@ def _parse_pinned_tag_url(row: dict[str, Any]) -> tuple[str, str, str] | None:
     return owner, repo, current_tag
 
 
+def _resolve_updated_release_tag(
+    latest: dict[str, Any], current_tag: str
+) -> tuple[str, str] | None:
+    raw_tag_obj = latest.get("tag_name")
+    if not isinstance(raw_tag_obj, str):
+        return None
+    raw_new_tag = raw_tag_obj.strip()
+    if not raw_new_tag:
+        return None
+    new_tag = _validate_release_tag(raw_new_tag)
+    quoted_tag = _quote_tag_path(new_tag)
+    if new_tag == current_tag or unquote(current_tag) == new_tag or quoted_tag == current_tag:
+        return None
+    if not _is_matching_tag_namespace(unquote(current_tag), new_tag):
+        return None
+    return new_tag, quoted_tag
+
+
 def _check_single_mod(
     row: dict[str, Any], fetcher: ReleaseFetcher
 ) -> tuple[dict[str, Any], ModUpdateChange | None]:
@@ -305,15 +323,14 @@ def _check_single_mod(
     latest = fetcher(f"https://api.github.com/repos/{owner}/{repo}/releases/latest")
     if not latest or latest.get("draft") or latest.get("prerelease"):
         return row, None
-    raw_new_tag = str(latest.get("tag_name", "")).strip()
-    if not raw_new_tag or raw_new_tag == current_tag:
+    resolved_tag = _resolve_updated_release_tag(latest, current_tag)
+    if resolved_tag is None:
         return row, None
-    new_tag = _validate_release_tag(raw_new_tag)
-    if not _is_matching_tag_namespace(current_tag, new_tag):
-        return row, None
-    quoted_tag = _quote_tag_path(new_tag)
-    raw_html_url = str(latest.get("html_url") or "")
-    new_page = _validate_release_page_url(raw_html_url, owner, repo, new_tag, quoted_tag)
+    new_tag, quoted_tag = resolved_tag
+    raw_html_obj = latest.get("html_url")
+    if raw_html_obj is not None and not isinstance(raw_html_obj, str):
+        raise ValueError(f"Non-string release html_url rejected: {type(raw_html_obj).__name__}")
+    new_page = _validate_release_page_url(raw_html_obj or "", owner, repo, new_tag, quoted_tag)
     candidate = dict(row)
     candidate["version"] = new_tag
     candidate["release_api_url"] = (

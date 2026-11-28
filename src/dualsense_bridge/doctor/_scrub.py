@@ -29,17 +29,18 @@ _NEXT_PATH_OR_FLAG = (
     r"|--?"
     r")"
 )
-_PROSE_STOPWORDS = r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when)\b"
-_SEG_ATOM = r"[^\s\\/\r\n\"',;:|<>?*()]+"
-_DIR_SEGMENT = rf"(?:{_SEG_ATOM}(?:[ \t]+(?!{_NEXT_PATH_OR_FLAG}){_SEG_ATOM})*[\\/])"
-_EXT_PATTERN = r"[^\s\\/\r\n\"',;:|<>?*()]*\.[A-Za-z0-9]{1,10}(?=$|[\s\"',;:|<>?*().,;])"
-_TAIL_WORD = rf"(?!{_PROSE_STOPWORDS})(?!{_NEXT_PATH_OR_FLAG}){_SEG_ATOM}"
-_FINAL_SEGMENT = (
-    rf"(?:"
-    rf"{_EXT_PATTERN}"
-    rf"|{_SEG_ATOM}(?:[ \t]+{_TAIL_WORD}){{0,3}}"
-    rf")?"
+_PROSE_STOPWORDS = (
+    r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when)\b"
 )
+_ATOM_CHAR = r"[^\s\\/\r\n\"',;:|<>?*()]"
+_BALANCED_PAREN = r"\([^\r\n\\/\"',;:|<>?*()]+\)"
+_SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
+_DIR_SEGMENT = rf"(?:{_SEG_UNIT}(?:[ \t]+(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT})*[\\/])"
+_NO_EXT_WORD = rf"(?!{_NEXT_PATH_OR_FLAG})(?:[^\s\\/\r\n\"',;:|<>?*().]|{_BALANCED_PAREN})+"
+_EXT_WORD = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}(?=$|[\s\"',;:|<>?*().,;])"
+_EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
+_TAIL_WORD = rf"(?!{_PROSE_STOPWORDS})(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT}"
+_FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,3}})?"
 
 _PATH_PII_RE = re.compile(
     r"(?:"
@@ -100,7 +101,7 @@ def _scrub_home_dir(text: str) -> str:
 
 
 def _scrub_pii_text(text: str) -> str:
-    """Scrub Windows/UNC/NT/Unix local paths (including spaces), env vars, and home dir."""
+    """Scrub Windows/UNC/NT/Unix local paths (including spaces & parens), env vars, and home."""
     cleaned = _QUOTED_PATH_RE.sub(_quoted_path_repl, text)
     cleaned = _PATH_PII_RE.sub("<path>", cleaned)
     cleaned = _ENV_PII_RE.sub("<path>", cleaned)
@@ -145,6 +146,14 @@ def _scrub_diag_value(value: Any, *, key: str | None = None) -> Any:
     return value
 
 
+def _extract_unquoted_exe(text: str) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    ext_match = _UNQUOTED_EXE_RE.match(stripped)
+    return ext_match.group(1).strip() if ext_match else stripped.split(None, 1)[0]
+
+
 def _extract_service_executable(image_path: str) -> str:
     """Extract only the service executable path, stripping CLI args and normalizing NT prefixes."""
     raw = image_path.strip()
@@ -152,10 +161,11 @@ def _extract_service_executable(image_path: str) -> str:
         return ""
     if raw.startswith('"'):
         end_quote = raw.find('"', 1)
-        exe = raw[1:end_quote].strip() if end_quote > 1 else raw.lstrip('"').strip()
+        if end_quote == 1:
+            return ""
+        exe = raw[1:end_quote].strip() if end_quote > 1 else _extract_unquoted_exe(raw[1:])
     else:
-        ext_match = _UNQUOTED_EXE_RE.match(raw)
-        exe = ext_match.group(1).strip() if ext_match else raw.split(None, 1)[0]
+        exe = _extract_unquoted_exe(raw)
 
     if not exe:
         return ""

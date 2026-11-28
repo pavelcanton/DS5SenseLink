@@ -290,7 +290,72 @@ class TestF2ScrubbingJsonAndErrorCountOracle:
         # Linear-time check against backtracking
         start = time.monotonic()
         _ = _scrub_pii_text("C:\\Users\\" + "word " * 400 + "tail")
+        _ = _scrub_pii_text("C:\\Users\\" + "(grp) " * 300 + "tail.txt")
         assert time.monotonic() - start < 0.2
+
+    @pytest.mark.unit
+    def test_r2_a1_a2_parenthesized_spaced_paths_and_malformed_quotes_in_doctor(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # R2-A1: parenthesized folders, spaced filenames, and prose parens framing
+        cases: list[tuple[str, tuple[str, ...]]] = [
+            (
+                r"C:\Program Files (x86)\RuDesktop\usbipd.exe server",
+                ("Program Files", "(x86)", "RuDesktop", "usbipd.exe"),
+            ),
+            (
+                r"C:\Users\Alice (Work)\RuDesktop\usbipd.exe server",
+                ("Alice", "(Work)", "usbipd.exe"),
+            ),
+            (
+                r"C:\Users\Alice\OneDrive (Personal)\Documents\secret.txt",
+                ("Alice", "(Personal)", "Documents", "secret.txt"),
+            ),
+            (
+                r"C:\Users\Alice\file with spaces.txt",
+                ("Alice", "with", "spaces.txt"),
+            ),
+            (r"C:\Users\Alice\file(1).txt", ("Alice", "file", "(1).txt")),
+        ]
+        for raw, forbidden in cases:
+            cleaned = _scrub_pii_text(raw)
+            for tok in forbidden:
+                assert tok not in cleaned, f"{tok!r} leaked in {cleaned!r}"
+
+        framed = _scrub_pii_text(
+            r"TCP port 3240 occupied (C:\Program Files (x86)\RuDesktop\usbipd.exe). Keep safe."
+        )
+        assert framed == "TCP port 3240 occupied (<path>). Keep safe."
+
+        # R2-A2: empty leading quotes and unclosed leading quote never leak CLI args
+        assert doctor_scrub._extract_service_executable('"" --token=secret123') == ""
+        assert (
+            doctor_scrub._extract_service_executable(
+                r'"C:\Users\Alice\usbipd.exe --token=secret123'
+            )
+            == r"C:\Users\Alice\usbipd.exe"
+        )
+
+        # End-to-end doctor text + JSON with parenthesized path & malformed quoted ImagePath
+        for bad_img in (
+            r"C:\Program Files (x86)\RuDesktop\usbipd.exe server",
+            '"" --token=secret123',
+            r'"C:\Users\Alice (Work)\RuDesktop\usbipd.exe --token=secret123',
+        ):
+            rep = run_diagnostics(
+                _StubProbe(
+                    port_3240=True,
+                    services={"usbipd": ServiceRecord("usbipd", True, image_path=bad_img)},
+                )
+            )
+            with patch("dualsense_bridge.cli.run_diagnostics", return_value=rep):
+                assert cli.main(["doctor"]) == 0
+                txt = capsys.readouterr().out
+                assert cli.main(["doctor", "--json"]) == 0
+                js = capsys.readouterr().out
+            for out in (txt, js):
+                for tok in ("(x86)", "(Work)", "Alice", "secret123", "--token"):
+                    assert tok not in out, f"{tok!r} leaked for {bad_img!r}"
 
     @pytest.mark.unit
     def test_scrub_diag_value_handles_pathlike_and_masks_mac_in_to_dict_only(self) -> None:
@@ -736,17 +801,50 @@ class TestF6F7DriverInfAndProbesOracle:
         assert probe.is_udp_port_available(65536) is False
         assert probe.is_udp_port_available(True) is False
 
-        # Windows 0.0.0.0 UDP listener causes is_udp_port_available -> False via SO_EXCLUSIVEADDRUSE
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as wildcard:
-            wildcard.bind(("0.0.0.0", 0))
-            eph_port = int(wildcard.getsockname()[1])
-            assert probe.is_udp_port_available(eph_port) is False
-        assert probe.is_udp_port_available(eph_port) is True
+        # R2-A3: Win32 UDP check is 100% passive via GetExtendedUdpTable (0 active binds!)
+        # Flags 0.0.0.0 and 127.0.0.1, ignores 127.0.0.2!
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock_any,
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock_lo1,
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock_lo2,
+        ):
+            sock_any.bind(("0.0.0.0", 0))
+            sock_lo1.bind(("127.0.0.1", 0))
+            sock_lo2.bind(("127.0.0.2", 0))
+            p_any = int(sock_any.getsockname()[1])
+            p_lo1 = int(sock_lo1.getsockname()[1])
+            p_lo2 = int(sock_lo2.getsockname()[1])
+            with patch.object(
+                socket.socket, "bind", side_effect=AssertionError("Must not call active bind")
+            ):
+                assert probe.is_udp_port_available(p_any) is False
+                assert probe.is_udp_port_available(p_lo1) is False
+                assert probe.is_udp_port_available(p_lo2) is True
+        assert probe.is_udp_port_available(p_any) is True
 
-        # Non-win32 branch of is_udp_port_available also works
-        monkeypatch.setattr(sys, "platform", "linux")
-        assert probe.is_udp_port_available(eph_port) is True
+        # Fallback to 127.0.0.1 bind when GetExtendedUdpTable fails or on non-win32
+        monkeypatch.setattr(
+            doctor_checks,
+            "_query_windows_udp_loopback_bound_ports",
+            lambda: (_ for _ in ()).throw(OSError("udp table unavailable")),
+        )
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as fb_sock:
+            fb_sock.bind(("127.0.0.1", 0))
+            fb_port = int(fb_sock.getsockname()[1])
+            assert probe.is_udp_port_available(fb_port) is False
+        assert probe.is_udp_port_available(fb_port) is True
         monkeypatch.undo()
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert doctor_checks._query_windows_udp_loopback_bound_ports() is None
+        assert probe.is_udp_port_available(p_any) is True
+        monkeypatch.undo()
+
+        # R2-A5: Signed -1 handle rejected alongside unsigned INVALID_HANDLE_VALUE
+        assert doctor_checks._is_valid_win_handle(-1) is False
+        assert doctor_checks._is_valid_win_handle(ctypes.c_void_p(-1).value) is False
+        assert doctor_checks._is_valid_win_handle(0) is False
+        assert doctor_checks._is_valid_win_handle(0x44) is True
 
         # TCP listener table size cap (> 64 MiB rejected safely)
         class _HugeSizeDll:
@@ -881,6 +979,11 @@ class TestF8PathsHardeningOracle:
             "C:games_catalog.json",
             "trailing.",
             "trailing ",
+            " leading.json",
+            "\tleading.json",
+            "\nfoo.json",
+            "foo\t.json",
+            "foo\x7f.json",
         ],
     )
     def test_data_file_rejects_ads_reserved_and_trailing_chars(self, bad_name: str) -> None:
@@ -917,10 +1020,32 @@ class TestF8PathsHardeningOracle:
     def test_user_data_dir_rejects_nul_regular_file_symlink_reparse_and_survives_missing_home(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        with pytest.raises(ValueError, match="NUL"):
-            paths._validate_user_data_target("C:\\bad\x00dir")
-        with pytest.raises(ValueError, match="empty"):
-            paths._validate_user_data_target("   ")
+        for illegal in (
+            "C:\\bad\x00dir",
+            "   ",
+            "C:\\bad|dir",
+            "C:\\bad<dir",
+            "C:\\bad>dir",
+            "C:\\bad?dir",
+            "C:\\bad*dir",
+            'C:\\bad"dir',
+            "C:\\bad\ndir",
+            "C:\\foo:ads",
+            "foo:ads",
+        ):
+            with pytest.raises(ValueError):
+                paths._validate_user_data_target(illegal)
+
+        # R2-A4: expanduser RuntimeError wrapped cleanly as ValueError
+        monkeypatch.setenv(paths.ENV_DATA_DIR, "~/ds5")
+        monkeypatch.setattr(
+            pathlib.Path,
+            "expanduser",
+            lambda _self: (_ for _ in ()).throw(RuntimeError("no home")),
+        )
+        with pytest.raises(ValueError, match="Could not expand"):
+            paths.user_data_dir(create=False)
+        monkeypatch.undo()
 
         regular_file = tmp_path / "not_a_dir.txt"
         regular_file.write_text("x", encoding="utf-8")
@@ -928,9 +1053,43 @@ class TestF8PathsHardeningOracle:
         with pytest.raises(ValueError, match="regular file"):
             paths.user_data_dir(create=False)
 
-        # Reparse point detection (is_symlink, isjunction, and lstat FILE_ATTRIBUTE_REPARSE_POINT)
+        # R2-A4: OneDrive cloud reparse tag (0x9000001A) allowed; symlink/mount-point tags blocked
         fake_reparse = tmp_path / "reparse_dir"
         fake_reparse.mkdir()
+        monkeypatch.setattr(
+            os,
+            "lstat",
+            lambda _p: types.SimpleNamespace(st_file_attributes=0x0400, st_reparse_tag=0x9000001A),
+        )
+        assert paths._is_symlink_or_reparse_point(fake_reparse) is False
+        monkeypatch.setattr(
+            os,
+            "lstat",
+            lambda _p: types.SimpleNamespace(st_file_attributes=0x0400, st_reparse_tag=0xA000000C),
+        )
+        assert paths._is_symlink_or_reparse_point(fake_reparse) is True
+        monkeypatch.setattr(
+            os,
+            "lstat",
+            lambda _p: types.SimpleNamespace(st_file_attributes=0x0400, st_reparse_tag=0xA0000003),
+        )
+        assert paths._is_symlink_or_reparse_point(fake_reparse) is True
+        monkeypatch.undo()
+
+        # Ancestor symlink/junction component rejected even when leaf does not exist
+        ancestor_link = tmp_path / "evil_link"
+        ancestor_link.mkdir()
+        monkeypatch.setattr(
+            paths,
+            "_is_symlink_or_reparse_point",
+            lambda p: p == ancestor_link,
+        )
+        monkeypatch.setenv(paths.ENV_DATA_DIR, str(ancestor_link / "nested" / "subdir"))
+        with pytest.raises(ValueError, match="symlink or junction"):
+            paths.user_data_dir(create=False)
+        monkeypatch.undo()
+
+        # Reparse detection: is_symlink, isjunction, and lstat fallback without st_reparse_tag
         monkeypatch.setattr(pathlib.Path, "is_symlink", lambda _self: True)
         assert paths._is_symlink_or_reparse_point(fake_reparse) is True
         monkeypatch.undo()
@@ -1130,6 +1289,13 @@ class TestF9ToF12CatalogUpdaterOracle:
                 "tag_name": "v2.0.0",
                 "html_url": "https://github.com/owner/sample-mod/releases/tag/v2.0.0?x=1",
             },
+            {
+                "tag_name": "v2.0.0",
+                "html_url": "https://github.com/owner/sample-mod/releases/tag/v2.0.0;evil=1",
+            },
+            {"tag_name": None, "html_url": None},
+            {"tag_name": 123, "html_url": None},
+            {"tag_name": "v2.0.0", "html_url": 123},
             {"tag_name": "v2`|INJECT|[phish](https://evil.example)#"},
             {"tag_name": "../v2.0.0"},
             {"tag_name": "v2.0.0?foo=bar"},
@@ -1141,6 +1307,21 @@ class TestF9ToF12CatalogUpdaterOracle:
                 mods_file, fetcher=_const_fetcher(payload), write=False
             )
             assert changes == [], f"Poisoned release payload was accepted: {payload!r}"
+
+        # R2-B5: 2-run idempotency for SemVer '+' build-metadata tag (v1.0+build1 -> v1.0%2Bbuild1)
+        plus_payload: dict[str, Any] = {
+            "tag_name": "v1.0+build1",
+            "html_url": "https://github.com/owner/sample-mod/releases/tag/v1.0%2Bbuild1",
+            "assets": [],
+        }
+        run1 = check_catalog_updates.check_mods_updates(
+            mods_file, fetcher=_const_fetcher(plus_payload), write=True
+        )
+        assert len(run1) == 1 and run1[0].new_version == "v1.0+build1"
+        run2 = check_catalog_updates.check_mods_updates(
+            mods_file, fetcher=_const_fetcher(plus_payload), write=True
+        )
+        assert run2 == []
 
         # Markdown escaping prevents table/link breakout
         evil_change = check_catalog_updates.ModUpdateChange(
@@ -1168,6 +1349,7 @@ class TestF9ToF12CatalogUpdaterOracle:
             "https://api.github.com/repos/./r/releases/latest",
             "https://api.github.com/repos/o/r/releases/latest?per_page=1",
             "https://api.github.com/repos/o/r/releases/latest#frag",
+            "https://api.github.com/repos/o/r/releases/latest;evil=1",
             r"https://api.github.com/repos/o\r/releases/latest",
             "https://api.github.com/repos/o/r/releases/latest\nX: 1",
             "https://api.github.com/user",
@@ -1326,12 +1508,15 @@ class TestF13BuildExeHardeningOracle:
         assert build_exe._resolve_taskkill_path() is None
         monkeypatch.undo()
 
-        # _display_path & _scrub_excerpt hide local username/MAC/serial
+        # _display_path & _scrub_excerpt hide local spaced/parenthesized paths, MAC, and serial
         assert build_exe._display_path(build_exe.DIST_ONEFILE) == "dist/DualSenseBridge.exe"
         scrubbed = build_exe._scrub_excerpt(
-            r"Error in C:\Users\Alice\out.txt MAC=AA:BB:CC:DD:EE:FF serial=SN123456"
+            r"Error in C:\Users\Alice Smith\Documents\secret.txt "
+            r"(C:\Program Files (x86)\App\tool.exe) MAC=AA:BB:CC:DD:EE:FF serial=SN123456"
         )
-        assert "Alice" not in scrubbed and "DD:EE:FF" not in scrubbed and "SN123456" not in scrubbed
+        for leaked in ("Alice", "Smith", "secret.txt", "(x86)", "DD:EE:FF", "SN123456"):
+            assert leaked not in scrubbed, f"{leaked!r} leaked in {scrubbed!r}"
+        assert "(<path>)" in scrubbed
 
         # Lazy aiohttp: scripts/build_exe.py imports cleanly when aiohttp is blocked!
         lazy_probe = (
@@ -1355,10 +1540,14 @@ class TestF13BuildExeHardeningOracle:
         )
         assert res.returncode == 0, res.stderr
 
-        # main() handles KeyboardInterrupt -> 130 and errors -> 1 cleanly
+        # main() handles KeyboardInterrupt -> 130, RuntimeError & aiohttp.ClientError -> 1 cleanly
         with patch.object(build_exe, "build_executable", side_effect=KeyboardInterrupt):
             assert build_exe.main(["--skip-smoke"]) == 130
         with patch.object(build_exe, "run_smoke_tests", side_effect=RuntimeError("boom")):
+            assert build_exe.main(["--smoke-only"]) == 1
+        with patch.object(
+            build_exe, "run_smoke_tests", side_effect=aiohttp.ClientError("ws boom")
+        ):
             assert build_exe.main(["--smoke-only"]) == 1
 
 
@@ -1419,7 +1608,13 @@ class TestF14F15GithubWorkflowsAndTemplatesOracle:
         assert "UPDATE_COUNT: ${{ steps.check.outputs.update_count }}" in upd_text
         assert "set -euo pipefail" in upd_text
         assert "gh auth setup-git" in upd_text
-        assert "git fetch origin chore/catalog-updates" in upd_text
+        assert (
+            "+refs/heads/chore/catalog-updates:refs/remotes/origin/chore/catalog-updates"
+            in upd_text
+        )
+        assert "git ls-remote --heads origin refs/heads/chore/catalog-updates" in upd_text
+        assert "gh pr list --head chore/catalog-updates --state open" in upd_text
+        assert "gh pr view" not in upd_text
         assert "--force-with-lease=" in upd_text
         assert "validate_all_bundled_catalogs" in upd_text
         assert upd_text.count("--title") >= 2
