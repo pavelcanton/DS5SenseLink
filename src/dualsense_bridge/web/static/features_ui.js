@@ -1,0 +1,566 @@
+/* DualSense Bridge — F1 Hardware Mixer/Channel Test, A2T Recoil, F8 Sim Ext & Companion Tools (CSP-safe) */
+"use strict";
+
+(function () {
+  const $ = (id) => document.getElementById(id);
+
+  const A2T_COPY = {
+    ru: {
+      title: "Audio-to-Trigger Recoil (Опционально)",
+      badges: ["Экспериментально", "Opt-in (Выкл по умолч.)", "Для шутеров / экшена", "BT ≤10 Гц"],
+      hint: "Реактивный импульс на адаптивные триггеры от пиков игрового звука (только официальные опкоды 0x21/0x25/0x26, EMA-подавление шума и лимит частоты BT). Выключено по умолчанию.",
+      toggle: "Включить Audio-to-Trigger (Opt-in)",
+      langBtn: "EN",
+    },
+    en: {
+      title: "Audio-to-Trigger Recoil (Opt-in)",
+      badges: ["Experimental", "Opt-in", "Best for Shooters/Action", "BT ≤10 Hz"],
+      hint: "Transient audio-driven adaptive trigger pulses (official opcodes 0x21/0x25/0x26 only, adaptive EMA floor, BT Hz guard). Strictly OFF by default.",
+      toggle: "Enable Audio-to-Trigger (Opt-in)",
+      langBtn: "RU",
+    },
+  };
+
+  const COMPANION_COPY = {
+    ru: {
+      title: "Внешние сопутствующие инструменты (вне скоупа DualSense Bridge)",
+      badge: "Политика: Zero-Driver / Zero-Flash",
+      langBtn: "EN",
+      policy: "DualSense Bridge намеренно НЕ включает прошивальщики NVS-памяти, драйверы ядра (ViGEm/HidHide) и тяжёлые аудио-комбайны: наша политика — 0 драйверов ядра, 0 рискованных записей в контроллер, 0 опасных опкодов 0xFC–0xFE и полная безопасность для античитов. Для задач ниже используйте профильные внешние инструменты:",
+      overlayTitle: "Встроенный прозрачный HUD для OBS / стримов (/overlay)",
+      overlayDesc: "Откройте локальный OBS Browser Source без рамок и скриптов сторонних сайтов (поддерживает ?compact=1&show=triggers,haptics,gyro,battery).",
+      overlayLink: "Открыть OBS Overlay (/overlay) ↗",
+      tools: [
+        {
+          title: "Калибровка стиков / TMR (запись в NVS-память)",
+          badge: "WebHID · Вне скоупа",
+          badgeCls: "badge-warn",
+          desc: "Аппаратная калибровка центра и диапазона стиков (включая замену на Hall/TMR) напрямую в NVS DualSense через браузерный WebHID.",
+          links: [{ label: "dualshock-tools.github.io ↗", url: "https://dualshock-tools.github.io/" }],
+        },
+        {
+          title: "Официальная прошивка и профили DualSense Edge (EEPROM)",
+          badge: "Официально от Sony",
+          badgeCls: "badge-ok",
+          desc: "Официальное приложение Sony PlayStation Accessories для обновления прошивки контроллера и записи встроенных профилей DualSense Edge.",
+          links: [{ label: "Sony PlayStation Accessories ↗", url: "https://controller.dl.playstation.net/controller/lang/en/2100004.html" }],
+        },
+        {
+          title: "Эмуляция виртуального геймпада X360 / DS4 (драйвер ядра)",
+          badge: "⚠ Драйвер ядра / Античит",
+          badgeCls: "badge-error",
+          desc: "Для старых игр без DirectInput/DualSense. Требует драйверы ядра ViGEmBus и HidHide — учитывайте ограничения античитов (Vanguard / Ricochet / BattlEye / EAC).",
+          links: [
+            { label: "DS4Windows (schmaldeo) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
+            { label: "ViGEmBus ↗", url: "https://github.com/nefarius/ViGEmBus" },
+            { label: "HidHide ↗", url: "https://github.com/nefarius/HidHide" },
+          ],
+        },
+        {
+          title: "ИИ-шумоподавление микрофона",
+          badge: "Внешний аудио-стек",
+          badgeCls: "badge-info",
+          desc: "Для нейросетевого шумоподавления поверх встроенного Click-Proof Mic DSP используйте профильные системные решения.",
+          links: [
+            { label: "NVIDIA Broadcast ↗", url: "https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-app/" },
+            { label: "Krisp ↗", url: "https://krisp.ai/" },
+            { label: "SteelSeries Sonar ↗", url: "https://steelseries.com/gg/sonar" },
+          ],
+        },
+      ],
+    },
+    en: {
+      title: "Companion & Out-of-Scope External Tools",
+      badge: "Policy: Zero-Driver / Zero-Flash",
+      langBtn: "RU",
+      policy: "DualSense Bridge intentionally refuses to bundle NVS flashers, kernel drivers, or bloated audio suites: zero kernel drivers, zero controller flash writes, zero dangerous 0xFC–0xFE opcodes, and strict anti-cheat hygiene. Use these trusted external tools when needed:",
+      overlayTitle: "Built-in Transparent OBS / Streamer HUD (/overlay)",
+      overlayDesc: "Native local OBS Browser Source with transparent background (?compact=1&show=triggers,haptics,gyro,battery).",
+      overlayLink: "Open OBS Overlay (/overlay) ↗",
+      tools: [
+        {
+          title: "Stick / TMR NVS Flash Calibration",
+          badge: "WebHID · Out of Scope",
+          badgeCls: "badge-warn",
+          desc: "Hardware stick center and range calibration (including Hall/TMR stick swaps) written to DualSense NVS flash via browser WebHID.",
+          links: [{ label: "dualshock-tools.github.io ↗", url: "https://dualshock-tools.github.io/" }],
+        },
+        {
+          title: "Official Firmware & DualSense Edge EEPROM Profiles",
+          badge: "Official Sony Tool",
+          badgeCls: "badge-ok",
+          desc: "Official Sony PlayStation Accessories utility for firmware updates and onboard DualSense Edge EEPROM profile slots.",
+          links: [{ label: "Sony PlayStation Accessories ↗", url: "https://controller.dl.playstation.net/controller/lang/en/2100004.html" }],
+        },
+        {
+          title: "X360 / DS4 Virtual Controller Emulation (Kernel Driver)",
+          badge: "⚠ Kernel Driver / Anti-Cheat",
+          badgeCls: "badge-error",
+          desc: "For legacy games needing XInput emulation. Requires kernel drivers (ViGEmBus + HidHide) — check anti-cheat compatibility (Vanguard / EAC / BattlEye).",
+          links: [
+            { label: "DS4Windows (schmaldeo) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
+            { label: "ViGEmBus ↗", url: "https://github.com/nefarius/ViGEmBus" },
+            { label: "HidHide ↗", url: "https://github.com/nefarius/HidHide" },
+          ],
+        },
+        {
+          title: "Microphone AI Noise Suppression",
+          badge: "External Audio Suite",
+          badgeCls: "badge-info",
+          desc: "For neural voice isolation beyond our built-in Click-Proof Mic DSP, pair with a dedicated audio noise-suppression suite.",
+          links: [
+            { label: "NVIDIA Broadcast ↗", url: "https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-app/" },
+            { label: "Krisp ↗", url: "https://krisp.ai/" },
+            { label: "SteelSeries Sonar ↗", url: "https://steelseries.com/gg/sonar" },
+          ],
+        },
+      ],
+    },
+  };
+
+  let a2tLang = "ru";
+  let companionLang = "ru";
+  let mixerSendTimer = null;
+  let a2tSyncBusy = false;
+
+  function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    Object.entries(props).forEach(([k, v]) => {
+      if (k === "className") node.className = v;
+      else if (k === "textContent") node.textContent = v;
+      else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+    });
+    children.forEach((c) => node.append(c));
+    return node;
+  }
+
+  function makeSlider(id, lblId, title, min, max, value, step = "1") {
+    const inp = el("input", { id, type: "range", min: String(min), max: String(max), step: String(step), value: String(value) });
+    const valEl = el("span", { id: lblId, className: "slider-val", textContent: String(value) });
+    inp.addEventListener("input", () => window.DSB.setText(valEl, inp.value));
+    return el("label", { className: "slider-label" }, [
+      el("span", { className: "label-head" }, [el("span", { textContent: title }), valEl]),
+      inp,
+    ]);
+  }
+
+  function makeSelect(id, options) {
+    const sel = el("select", { id });
+    options.forEach(([v, t]) => sel.append(el("option", { value: v, textContent: t })));
+    return sel;
+  }
+
+  // --- F1: HARDWARE MIXER & CHANNEL TEST CARD ---
+  function readMixerPayload() {
+    return {
+      speaker_volume: Number($("hw-speaker-volume").value),
+      headphone_volume: Number($("hw-headphone-volume").value),
+      mic_volume: Number($("hw-mic-volume").value),
+      audio_control: Number($("hw-audio-control").value),
+      audio_control2: Number($("hw-audio-control2").value),
+      led_brightness: Number($("hw-led-brightness").value),
+      motor_power_reduction: Number($("hw-motor-power-reduction").value),
+    };
+  }
+
+  async function applyHardwareMixer(silent) {
+    await window.DSB.apiJson("/api/output", "POST", readMixerPayload());
+    if (!silent) window.DSB.showAlert("Параметры аппаратного микшера DualSense применены.");
+  }
+
+  function scheduleMixerLiveApply() {
+    if (mixerSendTimer !== null) clearTimeout(mixerSendTimer);
+    mixerSendTimer = setTimeout(() => {
+      mixerSendTimer = null;
+      applyHardwareMixer(true).catch((err) => window.DSB.showAlert(err.message || String(err), "error"));
+    }, 120);
+  }
+
+  function buildHardwareMixerCard() {
+    const ledSel = makeSelect("hw-led-brightness", [
+      ["0", "High (0x00)"],
+      ["1", "Medium (0x01)"],
+      ["2", "Low (0x02)"],
+    ]);
+    const grid = el("div", { className: "form-grid" }, [
+      makeSlider("hw-speaker-volume", "lbl-hw-spk", "Speaker Vol (0..255)", 0, 255, 100),
+      makeSlider("hw-headphone-volume", "lbl-hw-hp", "Headphone Vol (0..127)", 0, 127, 90),
+      makeSlider("hw-mic-volume", "lbl-hw-mic", "Mic Vol (0..64)", 0, 64, 48),
+      makeSlider("hw-audio-control", "lbl-hw-ac1", "Audio Ctrl (0..255)", 0, 255, 0),
+      makeSlider("hw-audio-control2", "lbl-hw-ac2", "Audio Ctrl 2 (0..255)", 0, 255, 0),
+      el("label", {}, [document.createTextNode("LED Brightness"), ledSel]),
+      makeSlider("hw-motor-power-reduction", "lbl-hw-mpr", "Motor Power Reduction (0..255)", 0, 255, 0),
+    ]);
+
+    const applyBtn = el("button", { id: "btn-hw-mixer-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить микшер" });
+    applyBtn.addEventListener("click", window.DSB.safeButtonAction(applyBtn, () => applyHardwareMixer(false)));
+
+    const chTargets = [
+      ["vcm_left", "VCM L"],
+      ["vcm_right", "VCM R"],
+      ["vcm_both", "VCM Both"],
+      ["usb_speaker_left", "USB Speaker L [USB-only]"],
+      ["usb_speaker_right", "USB Speaker R [USB-only]"],
+    ];
+    const testResult = el("div", { id: "channel-test-result", className: "hint painter-status", role: "status", "aria-live": "polite", textContent: "Нажмите кнопку теста для проверки изолированного канала VCM или USB-динамика." });
+    const chButtons = chTargets.map(([target, label]) => {
+      const btn = el("button", { id: `btn-ch-${target}`, type: "button", className: "btn btn-secondary btn-xs", textContent: label });
+      btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
+        const res = await window.DSB.apiJson("/api/audio/channel-test", "POST", { target, duration_ms: 350, gain: 0.6 });
+        const summary = res.played
+          ? `OK [${res.target}] · ${res.backend} · frames=${res.frames_played}${res.bt_packets_sent ? ` · bt_pkt=${res.bt_packets_sent}` : ""} · ${res.endpoint || ""}`
+          : `${res.target} → ${res.backend}: ${res.reason || "unavailable"}`;
+        window.DSB.setText(testResult, summary);
+        window.DSB.showAlert(summary, res.played ? "info" : "warn");
+      }));
+      return btn;
+    });
+
+    const card = el("article", { className: "card" }, [
+      el("div", { className: "card-header" }, [
+        el("h2", { textContent: "Аппаратный микшер DualSense и Тест каналов" }),
+        el("span", { className: "badge badge-accent", textContent: "USB / BT HID" }),
+      ]),
+      el("p", { className: "hint", textContent: "Прямое управление регистрами громкости, маршрутизации аудио (0x00 HP / 0x20 Spk+HP / 0x30 Spk), яркости LED и ослабления моторов." }),
+      grid,
+      el("div", { className: "btn-row wrap" }, [applyBtn]),
+      el("hr", { className: "divider" }),
+      el("h3", { textContent: "Изолированный тест каналов (VCM & USB Speaker)" }),
+      el("div", { className: "btn-row wrap" }, chButtons),
+      testResult,
+    ]);
+
+    ["hw-speaker-volume", "hw-headphone-volume", "hw-mic-volume", "hw-audio-control", "hw-audio-control2", "hw-motor-power-reduction"]
+      .forEach((id) => { const n = card.querySelector(`#${id}`); if (n) n.addEventListener("change", scheduleMixerLiveApply); });
+    ledSel.addEventListener("change", scheduleMixerLiveApply);
+    return card;
+  }
+
+  // --- A2T: AUDIO-TO-TRIGGER RECOIL CARD ---
+  function renderA2tCopy() {
+    const copy = A2T_COPY[a2tLang];
+    window.DSB.setText($("a2t-title"), copy.title);
+    window.DSB.setText($("a2t-hint"), copy.hint);
+    window.DSB.setText($("a2t-toggle-label"), copy.toggle);
+    window.DSB.setText($("btn-a2t-lang"), copy.langBtn);
+    const row = $("a2t-badges");
+    if (!row) return;
+    const classes = ["badge-warn", "badge-info", "badge-accent", "badge-ok"];
+    row.replaceChildren(...copy.badges.map((txt, idx) => el("span", { className: `badge ${classes[idx]}`, textContent: txt })));
+  }
+
+  function renderA2tStatus(st) {
+    if (!st) return;
+    const cfg = st.config || {};
+    const badge = $("a2t-active-badge");
+    if (st.active) {
+      window.DSB.setText(badge, "PULSE ACTIVE");
+      window.DSB.setClass(badge, "badge badge-ok");
+    } else if (cfg.enabled) {
+      window.DSB.setText(badge, "Armed (Opt-in)");
+      window.DSB.setClass(badge, "badge badge-accent");
+    } else {
+      window.DSB.setText(badge, "OFF (Opt-in)");
+      window.DSB.setClass(badge, "badge badge-info");
+    }
+    const peak = Math.max(0, Math.min(1, Number(st.last_peak || 0)));
+    const ema = Math.max(0, Math.min(1, Number(st.ema_floor || 0)));
+    const mPeak = $("a2t-meter-peak");
+    const mEma = $("a2t-meter-ema");
+    if (mPeak && mPeak.value !== peak) mPeak.value = peak;
+    if (mEma && mEma.value !== ema) mEma.value = ema;
+    window.DSB.setText($("a2t-val-peak"), peak.toFixed(3));
+    window.DSB.setText($("a2t-val-ema"), ema.toFixed(3));
+    window.DSB.setText($("a2t-pulses"), st.pulse_count ?? 0);
+    window.DSB.setText($("a2t-limited"), st.rate_limited_count ?? 0);
+    window.DSB.setText($("a2t-max-hz"), `${st.max_hz ?? 10} Hz`);
+
+    if (a2tSyncBusy) return;
+    const active = document.activeElement;
+    const chk = $("a2t-enabled");
+    if (chk && active !== chk && typeof cfg.enabled === "boolean" && chk.checked !== cfg.enabled) {
+      chk.checked = cfg.enabled;
+    }
+    const syncField = (id, val, lblId) => {
+      const node = $(id);
+      if (node && active !== node && val !== undefined && val !== null && String(node.value) !== String(val)) {
+        node.value = String(val);
+        if (lblId) window.DSB.setText($(lblId), String(val));
+      }
+    };
+    syncField("a2t-target", cfg.target);
+    syncField("a2t-style", cfg.effect_style);
+    syncField("a2t-threshold", cfg.threshold, "lbl-a2t-thr");
+    syncField("a2t-delta", cfg.transient_delta, "lbl-a2t-delta");
+    syncField("a2t-strength", cfg.strength, "lbl-a2t-str");
+    syncField("a2t-cooldown", cfg.cooldown_ms, "lbl-a2t-cool");
+    syncField("a2t-pulse", cfg.pulse_ms, "lbl-a2t-pulse");
+    syncField("a2t-bthz", cfg.bt_max_hz, "lbl-a2t-bthz");
+  }
+
+  function readA2tPatch() {
+    return {
+      enabled: Boolean($("a2t-enabled").checked),
+      target: $("a2t-target").value,
+      effect_style: $("a2t-style").value,
+      threshold: Number($("a2t-threshold").value),
+      transient_delta: Number($("a2t-delta").value),
+      strength: Number($("a2t-strength").value),
+      cooldown_ms: Number($("a2t-cooldown").value),
+      pulse_ms: Number($("a2t-pulse").value),
+      bt_max_hz: Number($("a2t-bthz").value),
+    };
+  }
+
+  function buildA2tCard() {
+    const langBtn = el("button", { id: "btn-a2t-lang", type: "button", className: "btn btn-secondary btn-xs", textContent: "EN" });
+    const chk = el("input", { id: "a2t-enabled", type: "checkbox" });
+    const targetSel = makeSelect("a2t-target", [["r2", "R2 (Right)"], ["l2", "L2 (Left)"], ["both", "Both (L2 + R2)"]]);
+    const styleSel = makeSelect("a2t-style", [
+      ["recoil_kick", "Recoil Kick (0x25 Weapon)"],
+      ["vibration_burst", "Vibration Burst (0x26)"],
+      ["heavy_wall", "Heavy Wall (0x21 Feedback)"],
+    ]);
+    const saveBtn = el("button", { id: "btn-a2t-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить A2T" });
+    const testBtn = el("button", { id: "btn-a2t-test", type: "button", className: "btn btn-secondary btn-xs", textContent: "Test Kick" });
+
+    const grid = el("div", { className: "form-grid" }, [
+      el("label", { className: "checkbox-row field-wide" }, [chk, el("span", { id: "a2t-toggle-label", textContent: A2T_COPY.ru.toggle })]),
+      el("label", {}, [document.createTextNode("Триггер / Target"), targetSel]),
+      el("label", {}, [document.createTextNode("Стиль / Style"), styleSel]),
+      makeSlider("a2t-threshold", "lbl-a2t-thr", "Threshold (0.05..0.95)", 0.05, 0.95, 0.35, "0.01"),
+      makeSlider("a2t-delta", "lbl-a2t-delta", "Transient Delta (0..0.8)", 0.0, 0.8, 0.12, "0.01"),
+      makeSlider("a2t-strength", "lbl-a2t-str", "Strength (1..8)", 1, 8, 6, "1"),
+      makeSlider("a2t-cooldown", "lbl-a2t-cool", "Cooldown ms (50..2000)", 50, 2000, 160, "10"),
+      makeSlider("a2t-pulse", "lbl-a2t-pulse", "Pulse ms (60..1000)", 60, 1000, 220, "10"),
+      makeSlider("a2t-bthz", "lbl-a2t-bthz", "BT Max Hz (1..10)", 1.0, 10.0, 10.0, "0.5"),
+    ]);
+
+    const meters = el("div", { className: "meter-stack" }, [
+      el("label", { className: "slider-label" }, [
+        el("span", { className: "label-head" }, [el("span", { textContent: "A2T Last Peak" }), el("strong", { id: "a2t-val-peak", className: "slider-val", textContent: "0.000" })]),
+        el("progress", { id: "a2t-meter-peak", max: "1", value: "0" }),
+      ]),
+      el("label", { className: "slider-label" }, [
+        el("span", { className: "label-head" }, [el("span", { textContent: "EMA Noise Floor" }), el("strong", { id: "a2t-val-ema", className: "slider-val", textContent: "0.000" })]),
+        el("progress", { id: "a2t-meter-ema", max: "1", value: "0" }),
+      ]),
+    ]);
+
+    const metrics = el("div", { className: "metrics-row" }, [
+      el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Импульсы" }), el("strong", { id: "a2t-pulses", textContent: "0" })]),
+      el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Rate-Limited" }), el("strong", { id: "a2t-limited", textContent: "0" })]),
+      el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Лимит Hz" }), el("strong", { id: "a2t-max-hz", textContent: "10 Hz" })]),
+    ]);
+
+    const pushPatch = async (silent) => {
+      a2tSyncBusy = true;
+      try {
+        const st = await window.DSB.apiJson("/api/audio-trigger", "POST", readA2tPatch());
+        renderA2tStatus(st);
+        if (!silent) window.DSB.showAlert(`Audio-to-Trigger: ${st.config.enabled ? "ВКЛ" : "ВЫКЛ"} (${st.config.effect_style}).`);
+      } finally {
+        a2tSyncBusy = false;
+      }
+    };
+
+    langBtn.addEventListener("click", () => {
+      a2tLang = a2tLang === "ru" ? "en" : "ru";
+      renderA2tCopy();
+    });
+    chk.addEventListener("change", () => pushPatch(false).catch((e) => window.DSB.showAlert(e.message || String(e), "error")));
+    saveBtn.addEventListener("click", window.DSB.safeButtonAction(saveBtn, () => pushPatch(false)));
+    testBtn.addEventListener("click", window.DSB.safeButtonAction(testBtn, async () => {
+      const st = await window.DSB.apiJson("/api/audio-trigger/test", "POST", { rms: 0.55, peak: 0.85 });
+      renderA2tStatus(st);
+      window.DSB.showAlert(
+        st.triggered
+          ? `A2T Test Kick сработал (${st.config.effect_style} → ${st.config.target.toUpperCase()}, импульсов: ${st.pulse_count}).`
+          : st.config.enabled
+            ? "A2T Test Kick подавлен порогом / cooldown / rate-limit."
+            : "A2T выключен (Opt-in). Включите переключатель для теста импульса.",
+        st.triggered ? "info" : "warn",
+      );
+    }));
+
+    return el("article", { className: "card" }, [
+      el("div", { className: "card-header" }, [
+        el("h2", { id: "a2t-title", textContent: A2T_COPY.ru.title }),
+        el("div", { className: "header-actions" }, [
+          el("span", { id: "a2t-active-badge", className: "badge badge-info", textContent: "OFF (Opt-in)" }),
+          langBtn,
+        ]),
+      ]),
+      el("div", { id: "a2t-badges", className: "badge-row mb-1" }),
+      el("p", { id: "a2t-hint", className: "hint", textContent: A2T_COPY.ru.hint }),
+      grid,
+      el("div", { className: "btn-row wrap" }, [saveBtn, testBtn]),
+      meters,
+      metrics,
+    ]);
+  }
+
+  // --- F8: SIM TELEMETRY EXTENSIONS (CODEMASTERS + SCS) ---
+  function mountTelemetryExtensions() {
+    const sel = $("tel-sim-source");
+    if (sel) {
+      const extras = [
+        ["codemasters", "Dirt Rally 2.0 / EA WRC — Codemasters UDP :20778"],
+        ["scs", "ETS2 / ATS — SCS SHM"],
+      ];
+      extras.forEach(([val, text]) => {
+        if (!Array.from(sel.options).some((o) => o.value === val)) {
+          sel.append(el("option", { value: val, textContent: text }));
+        }
+      });
+    }
+    const host = $("mount-telemetry-ext");
+    if (!host) return;
+    const btnCm = el("button", { id: "btn-tel-sim-codemasters", type: "button", className: "btn btn-secondary btn-xs", textContent: "Тест: Dirt Rally 2.0 / WRC" });
+    const btnScs = el("button", { id: "btn-tel-sim-scs", type: "button", className: "btn btn-secondary btn-xs", textContent: "Тест: ETS2 / ATS (SCS)" });
+
+    const simSource = (btn, payload, label) => btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
+      const res = await window.DSB.apiJson("/api/telemetry/simulate", "POST", payload);
+      if (typeof window.DSB.renderTelemetrySnapshot === "function") window.DSB.renderTelemetrySnapshot(res.status);
+      renderSimExtCounts(res.status);
+      window.DSB.showAlert(`Симулирован кадр ${label}: ${res.frame.speed_kmh} км/ч.`);
+    }));
+
+    simSource(btnCm, {
+      source: "codemasters", is_race_on: true, speed_kmh: 142, rpm: 6900, max_rpm: 7800,
+      gear: 4, brake: 0.72, abs_active: true, wheel_slip_front: 0.65, wheel_slip_rear: 0.45,
+    }, "Codemasters Rally");
+    simSource(btnScs, {
+      source: "scs", is_race_on: true, speed_kmh: 88, rpm: 1550, max_rpm: 2400,
+      gear: 10, brake: 0.55, abs_active: false, tc_active: false, handbrake: false,
+    }, "SCS Truck Sim");
+
+    const card = el("article", { className: "card" }, [
+      el("div", { className: "card-header" }, [
+        el("h2", { textContent: "Расширения телеметрии: Rally & Truck Sims" }),
+        el("div", { className: "header-actions" }, [
+          el("span", { className: "badge badge-accent", textContent: "Codemasters UDP :20778" }),
+          el("span", { className: "badge badge-ok", textContent: "SCS SHM" }),
+        ]),
+      ]),
+      el("p", { className: "hint", textContent: "Поддержка Codemasters Extradata v3 (Dirt Rally 2.0 / EA WRC / GRID на UDP :20778) и SCS Telemetry SDK (Euro Truck Simulator 2 / American Truck Simulator через Local\\SCSTelemetry)." }),
+      el("div", { className: "metrics-row" }, [
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Codemasters пак." }), el("strong", { id: "m-tel-c-codemasters", textContent: "0" })]),
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "SCS SHM пак." }), el("strong", { id: "m-tel-c-scs", textContent: "0" })]),
+      ]),
+      el("div", { className: "btn-row wrap" }, [btnCm, btnScs]),
+    ]);
+    host.replaceChildren(card);
+  }
+
+  function renderSimExtCounts(tel) {
+    if (!tel) return;
+    const counts = tel.packets_by_source || {};
+    window.DSB.setText($("m-tel-c-codemasters"), counts.codemasters || 0);
+    window.DSB.setText($("m-tel-c-scs"), counts.scs || 0);
+  }
+
+  // --- COMPANION & OUT-OF-SCOPE EXTERNAL TOOLS CARD (TAB 8 GUIDE) ---
+  function renderCompanionToolsCard() {
+    const host = $("mount-companion-tools");
+    if (!host) return;
+    const copy = COMPANION_COPY[companionLang];
+    const langBtn = el("button", { id: "btn-companion-lang", type: "button", className: "btn btn-secondary btn-xs", textContent: copy.langBtn });
+    langBtn.addEventListener("click", () => {
+      companionLang = companionLang === "ru" ? "en" : "ru";
+      renderCompanionToolsCard();
+    });
+
+    const overlayLink = el("a", {
+      id: "link-obs-overlay",
+      className: "btn btn-primary btn-xs link-btn",
+      href: "/overlay",
+      target: "_blank",
+      rel: "noopener noreferrer",
+      textContent: copy.overlayLink,
+    });
+    const overlayRow = el("div", { className: "list-item mb-1" }, [
+      el("div", { className: "list-item-head" }, [el("strong", { textContent: copy.overlayTitle }), overlayLink]),
+      el("p", { textContent: copy.overlayDesc }),
+    ]);
+
+    const items = copy.tools.map((tool) => {
+      const linkNodes = tool.links.map((lk) => el("a", {
+        className: "mod-link",
+        href: lk.url,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        textContent: lk.label,
+      }));
+      return el("div", { className: "list-item" }, [
+        el("div", { className: "list-item-head" }, [
+          el("strong", { textContent: tool.title }),
+          el("span", { className: `badge ${tool.badgeCls}`, textContent: tool.badge }),
+        ]),
+        el("p", { textContent: tool.desc }),
+        el("div", { className: "badge-row" }, linkNodes),
+      ]);
+    });
+
+    const card = el("article", { className: "card" }, [
+      el("div", { className: "card-header" }, [
+        el("h2", { textContent: copy.title }),
+        el("div", { className: "header-actions" }, [
+          el("span", { className: "badge badge-ok", textContent: copy.badge }),
+          langBtn,
+        ]),
+      ]),
+      el("p", { className: "hint", textContent: copy.policy }),
+      overlayRow,
+      el("div", { className: "card-list" }, items),
+    ]);
+    host.replaceChildren(card);
+  }
+
+  function syncHardwareMixerFromSnapshot(out) {
+    if (!out) return;
+    const active = document.activeElement;
+    const pairs = [
+      ["hw-speaker-volume", "lbl-hw-spk", out.speaker_volume],
+      ["hw-headphone-volume", "lbl-hw-hp", out.headphone_volume],
+      ["hw-mic-volume", "lbl-hw-mic", out.mic_volume],
+      ["hw-audio-control", "lbl-hw-ac1", out.audio_control],
+      ["hw-audio-control2", "lbl-hw-ac2", out.audio_control2],
+      ["hw-motor-power-reduction", "lbl-hw-mpr", out.motor_power_reduction],
+    ];
+    pairs.forEach(([id, lblId, val]) => {
+      const node = $(id);
+      if (node && active !== node && val !== null && val !== undefined && String(node.value) !== String(val)) {
+        node.value = String(val);
+        window.DSB.setText($(lblId), String(val));
+      }
+    });
+    const ledNode = $("hw-led-brightness");
+    if (ledNode && active !== ledNode && out.led_brightness !== null && out.led_brightness !== undefined) {
+      if (String(ledNode.value) !== String(out.led_brightness)) ledNode.value = String(out.led_brightness);
+    }
+  }
+
+  function handleSnapshot(evt) {
+    const snap = evt.detail;
+    if (!snap) return;
+    if (snap.output) syncHardwareMixerFromSnapshot(snap.output);
+    if (snap.audio_trigger) renderA2tStatus(snap.audio_trigger);
+    if (snap.telemetry) renderSimExtCounts(snap.telemetry);
+  }
+
+  window.addEventListener("DOMContentLoaded", () => {
+    const audioHost = $("mount-audio-features");
+    if (audioHost) {
+      audioHost.replaceChildren(buildHardwareMixerCard(), buildA2tCard());
+      renderA2tCopy();
+      window.DSB.apiJson("/api/audio-trigger").then(renderA2tStatus).catch(() => {});
+    }
+    mountTelemetryExtensions();
+    renderCompanionToolsCard();
+    window.addEventListener("dsb:snapshot", handleSnapshot);
+    if (window.DSB && window.DSB.lastSnapshot) {
+      handleSnapshot({ detail: window.DSB.lastSnapshot });
+    }
+  });
+})();

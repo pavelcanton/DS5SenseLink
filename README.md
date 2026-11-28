@@ -160,6 +160,17 @@ py run.py serve --mock
 
 ---
 
+## Внешние сопутствующие инструменты (вне скоупа DualSense Bridge) / External Companion Tools
+
+DualSense Bridge придерживается строгой политики **Zero-Driver / Zero-Flash / Anti-Cheat Hygiene**: мы намеренно **не** включаем запись в NVS-память контроллера, драйверы ядра (`ViGEmBus` / `HidHide`), опасные заводские опкоды `0xFC–0xFE` и сторонние аудио-комбайны. Для встроенного стримерского HUD откройте локальный OBS Browser Source: `http://127.0.0.1:8765/overlay` (`?compact=1&show=triggers,haptics,gyro,battery`). Для задач вне скоупа используйте профильные инструменты:
+
+- **Калибровка стиков / TMR (NVS Flash):** [dualshock-tools.github.io](https://dualshock-tools.github.io/) (браузерный WebHID)
+- **Официальная прошивка и профили DualSense Edge (EEPROM):** [Sony PlayStation Accessories](https://controller.dl.playstation.net/controller/lang/en/2100004.html)
+- **Эмуляция виртуального X360 / DS4 (драйвер ядра — учитывайте античиты):** [DS4Windows (`schmaldeo`)](https://github.com/schmaldeo/DS4Windows) + [ViGEmBus](https://github.com/nefarius/ViGEmBus) / [HidHide](https://github.com/nefarius/HidHide)
+- **ИИ-шумоподавление микрофона (поверх встроенного Click-Proof Mic DSP):** [NVIDIA Broadcast](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-app/) / [Krisp](https://krisp.ai/) / [SteelSeries Sonar](https://steelseries.com/gg/sonar)
+
+---
+
 ## Разработка и тесты
 
 ```powershell
@@ -171,6 +182,9 @@ py -m mypy --strict --explicit-package-bases src tests run.py scripts
 node --check src/dualsense_bridge/web/static/app.js
 node --check src/dualsense_bridge/web/static/panels.js
 node --check src/dualsense_bridge/web/static/catalog_ui.js
+node --check src/dualsense_bridge/web/static/trigger_canvas.js
+node --check src/dualsense_bridge/web/static/features_ui.js
+node --check src/dualsense_bridge/web/static/overlay.js
 ```
 
 ---

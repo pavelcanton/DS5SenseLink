@@ -28,7 +28,7 @@ from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.mods.installer import ModInstaller
 from dualsense_bridge.paths import is_frozen, static_dir
-from dualsense_bridge.protocol.constants import MuteLedMode
+from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS, UnsafeTriggerOpcodeError
 from dualsense_bridge.web.http_utils import (
@@ -47,6 +47,7 @@ from dualsense_bridge.web.routes_catalog import (
     APP_CATALOG_MANAGER_KEY,
     register_catalog_routes,
 )
+from dualsense_bridge.web.routes_features import register_feature_routes
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY, register_live_routes
 from dualsense_bridge.web.routes_mods import register_mod_routes
 
@@ -152,6 +153,23 @@ class ManualOutputRequest(BaseModel):
     player_leds: int | None = Field(default=None, ge=0, le=31)
     mute_led: int | None = Field(default=None, ge=0, le=2)
     preserve_audio_haptics: bool | None = None
+    speaker_volume: int | None = Field(default=None, ge=0, le=255)
+    headphone_volume: int | None = Field(default=None, ge=0, le=127)
+    mic_volume: int | None = Field(default=None, ge=0, le=64)
+    audio_control: int | None = Field(default=None, ge=0, le=255)
+    audio_control2: int | None = Field(default=None, ge=0, le=255)
+    led_brightness: int | None = Field(default=None, ge=0, le=2)
+    motor_power_reduction: int | None = Field(default=None, ge=0, le=255)
+
+    @field_validator(
+        "speaker_volume", "headphone_volume", "mic_volume", "audio_control",
+        "audio_control2", "led_brightness", "motor_power_reduction", mode="before",
+    )
+    @classmethod
+    def _validate_hw_int(cls, value: object) -> object:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ValueError(f"Hardware field must be int or None, got {type(value).__name__}")
+        return value
 
     @field_validator("lightbar_rgb")
     @classmethod
@@ -416,15 +434,24 @@ async def _handle_output_apply(request: web.Request) -> web.Response:
             return web.json_response({"ok": True, "data": {"wire_hex": wire.hex()}})
         rumble_enabled = req.motor_left is not None or req.motor_right is not None
         cmd = OutputCommand(
-            lightbar_rgb=req.lightbar_rgb,
-            motor_left=req.motor_left or 0,
-            motor_right=req.motor_right or 0,
-            enable_rumble=rumble_enabled,
-            preserve_audio_haptics=req.preserve_audio_haptics,
-            player_leds=req.player_leds,
+            lightbar_rgb=req.lightbar_rgb, motor_left=req.motor_left or 0,
+            motor_right=req.motor_right or 0, enable_rumble=rumble_enabled,
+            preserve_audio_haptics=req.preserve_audio_haptics, player_leds=req.player_leds,
+            led_brightness=(
+                LedBrightness(req.led_brightness)
+                if req.led_brightness is not None
+                else LedBrightness.HIGH
+            ),
             mute_led=MuteLedMode(req.mute_led) if req.mute_led is not None else None,
+            speaker_volume=req.speaker_volume, headphone_volume=req.headphone_volume,
+            mic_volume=req.mic_volume, audio_control=req.audio_control,
+            audio_control2=req.audio_control2, motor_power_reduction=req.motor_power_reduction,
         )
-        wire = await asyncio.to_thread(engine.apply_manual_command, cmd)
+        wire = await asyncio.to_thread(
+            engine.apply_manual_command,
+            cmd,
+            explicit_led_brightness=(req.led_brightness is not None),
+        )
         if rumble_enabled:
             await asyncio.to_thread(
                 engine.run_haptics_pipeline,
@@ -670,7 +697,6 @@ def create_web_app(
     app[APP_WS_CLIENTS_KEY] = set()
     app[APP_WS_BROADCASTER_KEY] = _WsBroadcaster(engine, dsx_server)
     app.on_shutdown.append(_close_active_websockets)
-
     app.router.add_get("/", _handle_index)
     app.router.add_get("/favicon.ico", _handle_favicon)
     app.router.add_static("/static", _active_static_dir(), show_index=False)
@@ -691,14 +717,10 @@ def create_web_app(
     app.router.add_post("/api/recorder/import", _handle_recorder_import)
     app.router.add_post("/api/dsx/test", _handle_dsx_test)
     app.router.add_post("/api/mock/input", _handle_mock_input)
-
     register_live_routes(app)
+    register_feature_routes(app, static_dir_fn=_active_static_dir)
     _wire_catalog_services(
-        app,
-        engine,
-        mod_catalog=mod_catalog,
-        mod_downloader=mod_downloader,
-        mod_installer=mod_installer,
-        catalog_manager=catalog_manager,
+        app, engine, mod_catalog=mod_catalog, mod_downloader=mod_downloader,
+        mod_installer=mod_installer, catalog_manager=catalog_manager,
     )
     return app

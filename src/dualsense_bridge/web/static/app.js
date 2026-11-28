@@ -518,6 +518,7 @@ function renderSnapshot(snap) {
     window.DSB.renderTelemetrySnapshot(snap.telemetry);
   }
   $("mock-panel").classList.toggle("hidden", !isMock);
+  window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: snap }));
 }
 
 function computeWsBackoffMs(attempt) {

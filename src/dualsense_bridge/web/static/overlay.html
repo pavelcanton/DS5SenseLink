@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DualSense Bridge — OBS Streamer HUD Overlay</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/overlay.css">
+</head>
+<body>
+  <main id="hud-root" class="hud-shell" aria-label="DualSense Bridge Live Telemetry Overlay">
+    <header class="hud-head">
+      <div class="hud-title-group">
+        <span id="ov-ws-dot" class="ws-dot dot-warn" aria-hidden="true"></span>
+        <strong id="ov-game" class="hud-game">DualSense Bridge</strong>
+        <span id="ov-profile" class="hud-pill pill-accent">DEFAULT</span>
+      </div>
+      <div class="hud-meta">
+        <span id="ov-conn" class="hud-pill pill-info">OFFLINE</span>
+        <span id="ov-battery" class="hud-pill pill-ok">BAT —</span>
+      </div>
+    </header>
+
+    <div class="hud-body">
+      <section id="ov-sec-triggers" class="hud-section" aria-label="Adaptive Triggers">
+        <div class="sec-head">
+          <span class="sec-label">TRIGGERS L2 / R2</span>
+          <span id="ov-trig-fb" class="sec-mono">L2 0x00 · R2 0x00</span>
+        </div>
+        <div class="trig-bars">
+          <div class="bar-row">
+            <span class="bar-tag tag-l2">L2</span>
+            <progress id="ov-l2-bar" class="bar-l2" max="255" value="0"></progress>
+            <span id="ov-l2-val" class="sec-mono">0%</span>
+          </div>
+          <div class="bar-row">
+            <span class="bar-tag tag-r2">R2</span>
+            <progress id="ov-r2-bar" class="bar-r2" max="255" value="0"></progress>
+            <span id="ov-r2-val" class="sec-mono">0%</span>
+          </div>
+        </div>
+        <canvas id="ov-trig-canvas" class="ov-canvas" width="320" height="72" role="img" aria-label="Live L2 and R2 resistance curves"></canvas>
+      </section>
+
+      <section id="ov-sec-haptics" class="hud-section" aria-label="VCM Haptics">
+        <div class="sec-head">
+          <span class="sec-label">VCM HAPTICS</span>
+          <span id="ov-hap-mode" class="sec-mono">IDLE</span>
+        </div>
+        <div class="trig-bars">
+          <div class="bar-row">
+            <span class="bar-tag tag-l2">VL</span>
+            <progress id="ov-vcm-l" class="bar-vcm" max="1" value="0"></progress>
+            <span id="ov-vcm-l-val" class="sec-mono">0.00</span>
+          </div>
+          <div class="bar-row">
+            <span class="bar-tag tag-r2">VR</span>
+            <progress id="ov-vcm-r" class="bar-vcm" max="1" value="0"></progress>
+            <span id="ov-vcm-r-val" class="sec-mono">0.00</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="ov-sec-gyro" class="hud-section hud-gyro-sec" aria-label="Gyroscope Tilt">
+        <div class="sec-head">
+          <span class="sec-label">GYRO / TILT</span>
+          <span id="ov-gyro-val" class="sec-mono">0, 0, 0</span>
+        </div>
+        <canvas id="ov-gyro-canvas" class="ov-gyro-canvas" width="110" height="110" role="img" aria-label="Gyroscope tilt indicator"></canvas>
+      </section>
+    </div>
+  </main>
+
+  <script src="/static/overlay.js" defer></script>
+</body>
+</html>

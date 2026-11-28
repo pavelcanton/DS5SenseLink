@@ -282,6 +282,24 @@ input[type="color"] {
 .list-item-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; }
 .list-item p { margin: 0.25rem 0 0; font-size: 0.8rem; color: var(--muted); line-height: 1.42; }
 .mb-1 { margin-bottom: 1rem; }
+.mt-1 { margin-top: 1.25rem; }
+.mt-sm { margin-top: 0.65rem; }
+
+.painter-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: none;
+  cursor: crosshair;
+  background: linear-gradient(180deg, #0b1222 0%, #070b15 100%);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(148, 163, 184, 0.08);
+}
+.painter-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.painter-status { margin-top: 0.55rem; margin-bottom: 0; font-family: ui-monospace, Consolas, monospace; font-size: 0.76rem; }
+.recipe-box { margin-top: 0.55rem; min-height: 66px; resize: vertical; }
+.link-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
 .scroll-list { max-height: 540px; overflow-y: auto; padding-right: 0.3rem; }
 .scroll-list, .code-out { scrollbar-width: thin; scrollbar-color: #334155 #0b1120; }
