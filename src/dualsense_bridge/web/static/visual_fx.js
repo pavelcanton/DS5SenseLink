@@ -143,7 +143,7 @@
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
       ctx.fillStyle = color;
       ctx.font = "bold 9px ui-monospace, Consolas, monospace";
-      const tx = x > b.w - b.r - 36 ? x - 34 : x + 4;
+      const tx = x > b.w - b.r - 46 ? x - 44 : x + 4;
       ctx.fillText(`${tag}:${Math.round(ratio * 100)}%`, tx, tagY);
       ctx.restore();
     };
@@ -200,6 +200,7 @@
   function updateAmbientHalo(out, connected) {
     const s0 = $("svg-lb-stop-0");
     const s1 = $("svg-lb-stop-1");
+    const s2 = $("svg-lb-stop-2");
     if (!s0 || !s1) return;
     const rgb = Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3 ? out.lightbar_rgb : [0, 112, 243];
     const r = clampByte(rgb[0]);
@@ -217,9 +218,10 @@
     s0.setAttribute("stop-opacity", op0);
     s1.setAttribute("stop-color", hex);
     s1.setAttribute("stop-opacity", op1);
+    if (s2) s2.setAttribute("stop-color", hex);
   }
 
-  function updateSvgHardwareStates(inp, out) {
+  function updateSvgHardwareStates(inp, out, connected) {
     const svg = $("ds-svg");
     if (!svg) return;
     const b0 = inp.buttons_0 || 0;
@@ -258,7 +260,7 @@
     togglePressed("svg-ls-dot", b1 & 0x40);
     togglePressed("svg-rs-dot", b1 & 0x80);
 
-    const rumbling = (Number(out.motor_left) || 0) > 0 || (Number(out.motor_right) || 0) > 0;
+    const rumbling = connected && ((Number(out.motor_left) || 0) > 0 || (Number(out.motor_right) || 0) > 0);
     svg.classList.toggle("rumble-active", rumbling);
   }
 
@@ -316,7 +318,7 @@
       devPill.setAttribute("data-conn", connTag);
     }
     updateAmbientHalo(out, connected);
-    updateSvgHardwareStates(inp, out);
+    updateSvgHardwareStates(inp, out, connected);
     hydrateInitialControls(snap);
     syncA2tThresholdMarker();
   }

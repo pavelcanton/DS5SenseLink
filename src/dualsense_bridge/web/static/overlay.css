@@ -26,17 +26,17 @@ html, body {
 .hud-shell {
   display: inline-flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: 0.45rem;
   min-width: 340px;
   max-width: 560px;
-  margin: 0.5rem;
-  padding: 0.58rem 0.86rem 0.74rem;
+  margin: 0.85rem;
+  padding: 0.48rem 0.86rem 0.74rem;
   border-radius: 14px;
   background: var(--ov-bg);
   border: 1px solid var(--ov-border);
   box-shadow:
     0 0 0 1px rgba(0, 0, 0, 0.78),
-    0 10px 30px rgba(0, 0, 0, 0.68),
+    0 6px 18px rgba(0, 0, 0, 0.65),
     inset 0 1px 0 rgba(226, 240, 255, 0.16);
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.82);
   backdrop-filter: blur(10px);
@@ -45,10 +45,8 @@ html, body {
 .ov-lb-bar {
   display: block;
   width: 100%;
-  height: 3px;
-  border-radius: 999px;
-  overflow: hidden;
-  filter: drop-shadow(0 0 6px rgba(86, 204, 242, 0.45));
+  height: 8px;
+  overflow: visible;
 }
 
 .hud-head {
@@ -150,7 +148,11 @@ html, body {
 }
 
 #ov-gyro-val {
-  min-width: 10ch;
+  width: 16ch;
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: right;
 }
 
@@ -217,7 +219,12 @@ body.compact .hud-shell {
   padding: 0.45rem 0.58rem;
   gap: 0.35rem;
 }
-body.compact .ov-canvas { max-height: 46px; }
+body.compact .ov-canvas {
+  aspect-ratio: 320 / 72;
+  width: auto;
+  max-width: 204px;
+  max-height: 46px;
+}
 body.compact .ov-gyro-canvas { width: 78px; height: 78px; }
 body.compact .hud-game { font-size: 0.78rem; }
 

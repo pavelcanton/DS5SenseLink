@@ -9,8 +9,17 @@
 </head>
 <body>
   <main id="hud-root" class="hud-shell" aria-label="DualSense Bridge Live Telemetry Overlay">
-    <svg id="ov-lb-bar" class="ov-lb-bar" viewBox="0 0 320 3" preserveAspectRatio="none" aria-hidden="true">
-      <rect id="ov-lb-fill" width="320" height="3" rx="1.5" fill="#0070D1"/>
+    <svg id="ov-lb-bar" class="ov-lb-bar" viewBox="0 0 320 8" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <filter id="ov-lb-glow" x="-4%" y="-120%" width="108%" height="340%">
+          <feGaussianBlur stdDeviation="1.8" result="b"/>
+          <feMerge>
+            <feMergeNode in="b"/>
+            <feMergeNode in="SourceGraphic"/>
+          </feMerge>
+        </filter>
+      </defs>
+      <rect id="ov-lb-fill" y="2.5" width="320" height="3" rx="1.5" fill="#0070D1" filter="url(#ov-lb-glow)"/>
     </svg>
     <header class="hud-head">
       <div class="hud-title-group">

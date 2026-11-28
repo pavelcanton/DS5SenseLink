@@ -108,9 +108,30 @@ h3 {
 #ds-svg .btn-pressed {
   filter: drop-shadow(0 0 6px rgba(125, 211, 252, 0.95));
 }
+#ds-svg #svg-btn-tri.btn-pressed {
+  filter: drop-shadow(0 0 6px rgba(52, 211, 153, 0.95));
+}
+#ds-svg #svg-btn-cir.btn-pressed,
+#ds-svg #svg-btn-r1.btn-pressed {
+  filter: drop-shadow(0 0 6px rgba(251, 113, 133, 0.95));
+}
+#ds-svg #svg-btn-squ.btn-pressed {
+  filter: drop-shadow(0 0 6px rgba(192, 132, 252, 0.95));
+}
 
 #ds-svg.rumble-active {
   filter: drop-shadow(0 0 12px rgba(86, 204, 242, 0.28));
+}
+
+/* Color Picker Swatch Polish */
+input[type="color"]::-webkit-color-swatch-wrapper { padding: 3px; }
+input[type="color"]::-webkit-color-swatch {
+  border: 1px solid rgba(226, 240, 255, 0.28);
+  border-radius: 6px;
+}
+input[type="color"]::-moz-color-swatch {
+  border: 1px solid rgba(226, 240, 255, 0.28);
+  border-radius: 6px;
 }
 
 /* Tactile Filled Range Sliders via data-fill="0".."20" (ZERO JS inline styles) */
@@ -283,18 +304,29 @@ progress::-webkit-progress-value {
   filter: none;
 }
 
-/* Trigger Lab Mode Parameter Clarity (never disabled — restores on hover/focus) */
+/* Trigger Lab Mode Parameter Clarity (zero layout jump + full WCAG 2.2 AA contrast) */
+.param-active,
 .param-inactive {
-  opacity: 0.62;
-  transition: opacity 0.16s ease;
+  padding: 0.24rem 0.42rem 0.24rem 0.5rem;
+  border-left: 2px solid transparent;
+  border-radius: 6px;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.param-active {
+  border-left-color: var(--accent);
+  background: rgba(56, 189, 248, 0.05);
+  color: var(--text);
+}
+.param-inactive {
+  opacity: 1;
+  border-left-color: rgba(42, 59, 88, 0.68);
+  background: rgba(7, 12, 24, 0.35);
+  color: var(--muted);
 }
 .param-inactive:hover,
 .param-inactive:focus-within {
-  opacity: 1;
-}
-.param-active {
-  padding-left: 0.48rem;
-  border-left: 2px solid var(--accent);
+  border-left-color: var(--border-control);
+  background: rgba(22, 33, 56, 0.42);
 }
 
 /* Reduced Motion: disable all animation/transitions while keeping static active glow */

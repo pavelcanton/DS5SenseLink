@@ -281,7 +281,9 @@
     setText($("ov-vcm-r-val"), vcmR.toFixed(2));
     setText($("ov-hap-mode"), live.running ? (live.paused ? "PAUSED" : String(live.sink_mode || "LIVE").toUpperCase()) : "IDLE");
 
-    const gyro = Array.isArray(inp.gyro) ? inp.gyro : [0, 0, 0];
+    const gyro = Array.isArray(inp.gyro)
+      ? inp.gyro.slice(0, 3).map((n) => Math.round(Number(n) || 0))
+      : [0, 0, 0];
     setText($("ov-gyro-val"), gyro.join(", "));
     drawGyroDot(gyro, inp.accel);
   }

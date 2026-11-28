@@ -76,12 +76,15 @@
     ctx.closePath();
   }
 
-  function sampleZoneEnvelope(ratio) {
-    const pos = Math.max(0, Math.min(ZONE_COUNT - 1, ratio * (ZONE_COUNT - 1)));
-    const lo = Math.floor(pos);
+  function sampleZoneEnvelope(ratio, side) {
+    const u = Math.max(0, Math.min(ZONE_COUNT - 1, ratio * ZONE_COUNT - 0.5));
+    const lo = Math.floor(u);
     const hi = Math.min(ZONE_COUNT - 1, lo + 1);
-    const t = pos - lo;
-    return (zones[lo] * (1 - t) + zones[hi] * t) / MAX_FORCE;
+    const t = u - lo;
+    const series = side === activeSide
+      ? zones.map((v) => v / MAX_FORCE)
+      : (Array.isArray(liveCurves[side]) && liveCurves[side].length === ZONE_COUNT ? liveCurves[side] : Array(ZONE_COUNT).fill(0));
+    return Math.max(0, Math.min(1, Number(series[lo] || 0) * (1 - t) + Number(series[hi] || 0) * t));
   }
 
   function drawPainterCanvas() {
@@ -211,26 +214,29 @@
       ctx.restore();
     }
 
-    // Live L2 & R2 travel needles with intersection dots & anti-collision tags
-    const l2Ratio = Math.max(0, Math.min(1, Number(liveInput.l2 || 0) / 255));
-    const r2Ratio = Math.max(0, Math.min(1, Number(liveInput.r2 || 0) / 255));
+    // Live L2 & R2 travel needles with intersection dots & anti-collision tags (hidden when idle <= 0)
+    const l2Raw = Math.max(0, Math.min(255, Number(liveInput.l2 || 0)));
+    const r2Raw = Math.max(0, Math.min(255, Number(liveInput.r2 || 0)));
+    const l2Ratio = l2Raw / 255;
+    const r2Ratio = r2Raw / 255;
     const l2X = b.l + l2Ratio * b.pw;
     const r2X = b.l + r2Ratio * b.pw;
-    const collide = Math.abs(l2X - r2X) < 30;
-    const drawTravel = (ratio, x, color, label, tagY, flipLeft) => {
+    const collide = l2Raw > 0 && r2Raw > 0 && Math.abs(l2X - r2X) < 30;
+    const drawTravel = (raw, ratio, x, side, color, label, tagY, flipLeft) => {
+      if (raw <= 0) return;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.9;
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.t + b.ph); ctx.stroke();
-      const iy = b.t + b.ph - sampleZoneEnvelope(ratio) * b.ph;
+      const iy = b.t + b.ph - sampleZoneEnvelope(ratio, side) * b.ph;
       ctx.beginPath(); ctx.arc(x, iy, 3.6, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
       ctx.font = "bold 9px ui-monospace, Consolas, monospace";
       const tx = flipLeft ? Math.max(b.l + 2, x - 20) : Math.min(b.w - b.r - 18, Math.max(b.l + 2, x + 4));
       ctx.fillText(label, tx, tagY);
       ctx.restore();
     };
-    drawTravel(l2Ratio, l2X, "#56ccf2", "L2", b.t + 10, false);
-    drawTravel(r2Ratio, r2X, "#fb7185", "R2", collide ? b.t + 22 : b.t + 10, collide && r2X < l2X);
+    drawTravel(l2Raw, l2Ratio, l2X, "left", "#56ccf2", "L2", b.t + 10, false);
+    drawTravel(r2Raw, r2Ratio, r2X, "right", "#fb7185", "R2", collide ? b.t + 22 : b.t + 10, collide && r2X < l2X);
 
     // Header band & bottom legend
     ctx.fillStyle = "#cbd5e1";

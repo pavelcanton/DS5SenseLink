@@ -197,6 +197,7 @@ def _extract_js_dom_lookups(src: str) -> set[str]:
     refs: set[str] = set()
     refs.update(re.findall(r'\$\(\s*"([a-zA-Z0-9_-]+)"\s*\)', src))
     refs.update(re.findall(r'getElementById\(\s*"([a-zA-Z0-9_-]+)"\s*\)', src))
+    refs.update(re.findall(r'querySelector\(\s*[\'"]#([a-zA-Z0-9_-]+)[\'"]\s*\)', src))
     return refs
 
 
@@ -352,6 +353,7 @@ def test_dom_id_uniqueness_and_js_cross_references() -> None:
         "svg-lb-halo",
         "svg-lb-stop-0",
         "svg-lb-stop-1",
+        "svg-lb-stop-2",
         "svg-lightbar-l",
         "svg-lightbar-r",
         "svg-btn-create",
@@ -473,6 +475,14 @@ def test_wcag22_html_accessibility_and_css_guardrails() -> None:
     for block in re.findall(r"(?:\.card|\.list-item)\s*\{[^}]*\}", styles_css + "\n" + polish_css):
         assert "backdrop-filter" not in block, "Do not apply backdrop-filter to scrolling cards"
 
+    # WCAG 2.2 SC 2.4.7 guardrail: .add-drawer must NOT clip summary:focus-visible via overflow
+    drawer_blocks = re.findall(r"\.add-drawer\s*\{([^}]*)\}", styles_css + "\n" + polish_css)
+    assert drawer_blocks, "Expected .add-drawer CSS block"
+    for body in drawer_blocks:
+        assert not re.search(r"overflow\s*:\s*hidden", body, flags=re.IGNORECASE), (
+            ".add-drawer must not set overflow: hidden (clips summary:focus-visible ring)"
+        )
+
 
 @pytest.mark.unit
 def test_wcag22_programmatic_contrast_ratios() -> None:
@@ -546,6 +556,32 @@ def test_wcag22_programmatic_contrast_ratios() -> None:
     assert _contrast_ratio(border_track, panel) >= 3.0
     assert _contrast_ratio(focus_ring, panel) >= 3.0
     assert _contrast_ratio(focus_ring, primary_hi) >= 3.0
+
+    # WCAG 2.2 SC 1.4.3 & 1.4.11 guardrail on Trigger Lab .param-inactive (must not dim below AA)
+    inactive_bodies = [
+        m.group(2)
+        for m in re.finditer(r"([^{}]+)\{([^}]*)\}", polish_css)
+        if any(sel.strip() == ".param-inactive" for sel in m.group(1).split(","))
+    ]
+    assert inactive_bodies, "Expected .param-inactive rule in theme_polish.css"
+    inactive_opacity = 1.0
+    inactive_bg = panel
+    for body in inactive_bodies:
+        op_match = re.search(r"opacity\s*:\s*([0-9]*\.?[0-9]+)", body)
+        if op_match:
+            inactive_opacity = float(op_match.group(1))
+        bg_match = re.search(r"background\s*:\s*(rgba\([^)]+\))", body)
+        if bg_match:
+            inactive_bg = _composite_rgba(_parse_rgba(bg_match.group(1)), panel)
+    assert inactive_opacity >= 0.85, (
+        f".param-inactive opacity {inactive_opacity} dims controls below WCAG 2.2 AA"
+    )
+    eff_muted = _composite_rgba((*muted, inactive_opacity), inactive_bg)
+    eff_bctrl = _composite_rgba((*border_ctrl, inactive_opacity), inactive_bg)
+    eff_btrack = _composite_rgba((*border_track, inactive_opacity), inactive_bg)
+    assert _contrast_ratio(eff_muted, inactive_bg) >= 4.5
+    assert _contrast_ratio(eff_bctrl, inactive_bg) >= 3.0
+    assert _contrast_ratio(eff_btrack, inactive_bg) >= 3.0
 
     # OBS overlay rose legibility over bright white gameplay frame (>=4.5:1)
     ov_bg = _parse_rgba(o_vars["--ov-bg"])

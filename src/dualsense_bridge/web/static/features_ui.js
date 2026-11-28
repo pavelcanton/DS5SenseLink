@@ -216,7 +216,7 @@
     const payload = readMixerPayload(partialKeys ? new Set(keys) : null);
     const snapGens = new Map(keys.map((k) => [k, mixerFieldGen.get(k) || 0]));
     mixerInFlight += 1;
-    let failed = false;
+    const failedKeys = new Set();
     try {
       await window.DSB.apiJson("/api/output", "POST", payload);
       keys.forEach((k) => {
@@ -224,15 +224,17 @@
       });
       if (!silent) window.DSB.showAlert("Параметры аппаратного микшера DualSense применены.");
     } catch (err) {
-      failed = true;
       keys.forEach((k) => {
-        if ((mixerFieldGen.get(k) || 0) === snapGens.get(k)) dirtyMixerFields.delete(k);
+        if ((mixerFieldGen.get(k) || 0) === snapGens.get(k)) {
+          dirtyMixerFields.delete(k);
+          failedKeys.add(k);
+        }
       });
       throw err;
     } finally {
       mixerInFlight = Math.max(0, mixerInFlight - 1);
-      if (failed && mixerInFlight === 0 && window.DSB.lastSnapshot && window.DSB.lastSnapshot.output) {
-        syncHardwareMixerFromSnapshot(window.DSB.lastSnapshot.output, true);
+      if (failedKeys.size && window.DSB.lastSnapshot && window.DSB.lastSnapshot.output) {
+        syncHardwareMixerFromSnapshot(window.DSB.lastSnapshot.output, true, failedKeys);
       }
     }
   }
@@ -676,14 +678,21 @@
     }
   }
 
-  function syncHardwareMixerFromSnapshot(out, forceSync = false) {
-    if (!out || (!forceSync && (mixerDragging || mixerSendTimer !== null || mixerInFlight > 0))) return;
-    const active = forceSync ? null : document.activeElement;
+  function syncHardwareMixerFromSnapshot(out, forceSync = false, onlyKeys = null) {
+    if (!out || (!onlyKeys && !forceSync && (mixerDragging || mixerSendTimer !== null || mixerInFlight > 0))) return;
+    const active = document.activeElement;
     MIXER_FIELDS.forEach(([key, id, lblId]) => {
-      if (!forceSync && dirtyMixerFields.has(key)) return;
+      if (onlyKeys && !onlyKeys.has(key)) return;
+      if (dirtyMixerFields.has(key)) return;
       const node = $(id);
+      if (!node) return;
+      if (onlyKeys) {
+        if (mixerDragging && active === node) return;
+      } else if (!forceSync && active === node) {
+        return;
+      }
       const val = out[key];
-      if (node && active !== node && val !== null && val !== undefined && String(node.value) !== String(val)) {
+      if (val !== null && val !== undefined && String(node.value) !== String(val)) {
         node.value = String(val);
         if (lblId) window.DSB.setText($(lblId), String(val));
         if (typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(node);

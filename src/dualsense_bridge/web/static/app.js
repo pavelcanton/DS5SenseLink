@@ -55,6 +55,7 @@ function dismissAlert() {
   if (!el) return;
   el.classList.add("hidden");
   setAttr(el, "role", "status");
+  setAttr(el, "aria-live", "polite");
   setText($("banner-alert-text"), "");
 }
 
@@ -63,6 +64,7 @@ function showAlert(message, kind = "info") {
   if (!el) return;
   const textEl = $("banner-alert-text");
   setAttr(el, "role", kind === "error" ? "alert" : "status");
+  setAttr(el, "aria-live", kind === "error" ? "assertive" : "polite");
   setText(textEl || el, message);
   const cls = `alert ${kind === "error" ? "alert-error" : kind === "warn" ? "alert-warn" : ""}`.trim();
   setClass(el, cls);
