@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
-import contextlib
-import json
 import logging
+import math
 import os
 import pathlib
 import re
 import threading
 import time
-import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from dualsense_bridge.core._fs_guard import (
+    atomic_write_text as _guard_atomic_write_text,
+)
+from dualsense_bridge.core._fs_guard import (
+    is_windows_reserved_name,
+    loads_strict_json,
+    read_bounded_regular_text,
+    refuse_symlink_or_reparse,
+)
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect, TriggerModeName
@@ -37,19 +46,71 @@ _PRIORITY_ORDER: tuple[PrioritySource, ...] = (
     "DEFAULT",
 )
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
-_WIN_RESERVED_NAMES = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
-    | {f"COM{i}" for i in range(10)}
-    | {f"LPT{i}" for i in range(10)}
-)
+MAX_PROFILE_JSON_BYTES: int = 64 * 1024
 
 logger = logging.getLogger(__name__)
 
 
+def _is_disallowed_profile_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        cp < 0x20
+        or cp == 0x7F
+        or 0x80 <= cp <= 0x9F
+        or 0xD800 <= cp <= 0xDFFF
+        or 0x2028 <= cp <= 0x202E
+        or 0x2066 <= cp <= 0x2069
+    )
+
+
+def _require_non_bool_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int, got {type(value).__name__}")
+    return value
+
+
+def _validate_arbiter_source(source: object) -> PrioritySource:
+    if isinstance(source, str) and source in _PRIORITY_ORDER:
+        for item in _PRIORITY_ORDER:
+            if item == source:
+                return item
+    raise ValueError(f"Invalid priority source: {source!r}")
+
+
+def _validate_arbiter_now(now: object) -> float:
+    if now is None:
+        return time.monotonic()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise ValueError(f"now must be numeric or None, got {type(now).__name__}")
+    try:
+        val = float(now)
+    except OverflowError as exc:
+        raise ValueError("now exceeds float range") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"now must be finite, got {now!r}")
+    return val
+
+
+def _validate_arbiter_ttl(ttl_seconds: object) -> float | None:
+    if ttl_seconds is None:
+        return None
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
+        raise ValueError(f"ttl_seconds must be numeric or None, got {type(ttl_seconds).__name__}")
+    try:
+        val = float(ttl_seconds)
+    except OverflowError as exc:
+        raise ValueError("ttl_seconds exceeds float range") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"ttl_seconds must be finite and >= 0, got {ttl_seconds!r}")
+    return val
+
+
 def sanitize_profile_id(profile_id: str) -> str:
     """Validate a profile identifier to prevent path traversal or Windows device-name collisions."""
+    if not isinstance(profile_id, str):
+        raise ValueError(f"Invalid profile_id type: {type(profile_id).__name__}")
     cleaned = profile_id.strip()
-    if not _SAFE_ID_RE.match(cleaned) or cleaned.upper() in _WIN_RESERVED_NAMES:
+    if not _SAFE_ID_RE.match(cleaned) or is_windows_reserved_name(cleaned):
         raise ValueError(
             "Invalid profile_id: must match ^[a-zA-Z0-9_-]{1,48}$ and not be a reserved OS name."
         )
@@ -72,16 +133,30 @@ class TriggerConfigModel(BaseModel):
     amplitude_a: int = Field(default=4, ge=0, le=7)
     amplitude_b: int = Field(default=7, ge=0, le=7)
     period: int = Field(default=4, ge=0, le=255)
-    zones: list[int] | None = None
+    zones: tuple[int, ...] | None = None
 
-    @field_validator("zones")
+    @field_validator(
+        "position", "end_position", "strength", "snap_force", "frequency",
+        "first_foot", "second_foot", "amplitude_a", "amplitude_b", "period",
+        mode="before",
+    )
     @classmethod
-    def _validate_zones(cls, value: list[int] | None) -> list[int] | None:
+    def _validate_strict_int(cls, value: object) -> int:
+        return _require_non_bool_int("Trigger parameter", value)
+
+    @field_validator("zones", mode="before")
+    @classmethod
+    def _validate_zones(cls, value: object) -> tuple[int, ...] | None:
         if value is None:
             return None
-        if len(value) != 10 or any(not 0 <= z <= 8 for z in value):
+        if not isinstance(value, (list, tuple)) or len(value) != 10:
             raise ValueError("zones must contain exactly 10 integers in [0, 8]")
-        return value
+        cleaned: list[int] = []
+        for z in value:
+            if isinstance(z, bool) or not isinstance(z, int) or not 0 <= z <= 8:
+                raise ValueError("zones must contain exactly 10 integers in [0, 8]")
+            cleaned.append(z)
+        return tuple(cleaned)
 
     def to_effect(self) -> TriggerEffect:
         """Convert to immutable domain TriggerEffect (enforcing mode bounds & firewall)."""
@@ -99,7 +174,6 @@ class TriggerConfigModel(BaseModel):
             period=self.period,
             zones=tuple(self.zones) if self.zones is not None else None,
         )
-        # Validate encoding eagerly against opcode firewall
         effect.encode()
         return effect
 
@@ -117,7 +191,7 @@ class TriggerConfigModel(BaseModel):
             amplitude_a=effect.amplitude_a,
             amplitude_b=effect.amplitude_b,
             period=effect.period,
-            zones=list(effect.zones) if effect.zones is not None else None,
+            zones=tuple(effect.zones) if effect.zones is not None else None,
         )
 
 
@@ -148,21 +222,49 @@ class ProfileConfigModel(BaseModel):
     def _validate_id(cls, value: str) -> str:
         return sanitize_profile_id(value)
 
-    @field_validator("lightbar_rgb")
+    @field_validator("name")
     @classmethod
-    def _validate_rgb(cls, value: tuple[int, int, int]) -> tuple[int, int, int]:
-        if any(not 0 <= c <= 255 for c in value):
+    def _validate_name(cls, value: str) -> str:
+        if not value.strip() or any(_is_disallowed_profile_char(ch) for ch in value):
+            raise ValueError("name must be non-empty without control or surrogate characters")
+        return value
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, value: str) -> str:
+        if any(_is_disallowed_profile_char(ch) for ch in value):
+            raise ValueError("description must not contain control or surrogate characters")
+        return value
+
+    @field_validator("lightbar_rgb", mode="before")
+    @classmethod
+    def _validate_rgb(cls, value: object) -> tuple[int, int, int]:
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            raise ValueError("lightbar_rgb must be a 3-element tuple/list of ints in [0, 255]")
+        c0 = _require_non_bool_int("lightbar_rgb[0]", value[0])
+        c1 = _require_non_bool_int("lightbar_rgb[1]", value[1])
+        c2 = _require_non_bool_int("lightbar_rgb[2]", value[2])
+        if any(not 0 <= c <= 255 for c in (c0, c1, c2)):
             raise ValueError("RGB channels must be in [0, 255]")
+        return (c0, c1, c2)
+
+    @field_validator("player_leds", "mute_led", mode="before")
+    @classmethod
+    def _validate_required_int(cls, value: object) -> int:
+        return _require_non_bool_int("LED control field", value)
+
+    @field_validator("preserve_audio_haptics", mode="before")
+    @classmethod
+    def _validate_strict_bool(cls, value: object) -> bool:
+        if type(value) is not bool:
+            raise ValueError(
+                f"preserve_audio_haptics must be a bool, got {type(value).__name__}"
+            )
         return value
 
     @field_validator(
-        "speaker_volume",
-        "headphone_volume",
-        "mic_volume",
-        "audio_control",
-        "audio_control2",
-        "led_brightness",
-        "motor_power_reduction",
+        "speaker_volume", "headphone_volume", "mic_volume", "audio_control",
+        "audio_control2", "led_brightness", "motor_power_reduction",
         mode="before",
     )
     @classmethod
@@ -197,128 +299,116 @@ class ProfileConfigModel(BaseModel):
         )
 
 
-BUILTIN_PROFILES: dict[str, ProfileConfigModel] = {
-    "default": ProfileConfigModel(
-        id="default",
-        name="Default Balanced",
-        description="Neutral triggers, PS Blue lightbar, audio-haptics preserved.",
-        lightbar_rgb=(0, 112, 243),
-        player_leds=0x04,
-    ),
-    "fps_shooter": ProfileConfigModel(
-        id="fps_shooter",
-        name="FPS Tactical Rifle",
-        description="Crisp ADS resistance on L2 + sharp weapon snap on R2.",
-        left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=4),
-        right_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=5, strength=7),
-        lightbar_rgb=(230, 57, 70),
-        player_leds=0x0A,
-    ),
-    "racing_sim": ProfileConfigModel(
-        id="racing_sim",
-        name="Racing Brake & ABS",
-        description="Progressive 10-zone brake pedal on L2 + 28 Hz ABS vibration on R2.",
-        left_trigger=TriggerConfigModel(mode="feedback", zones=[0, 1, 2, 3, 4, 5, 6, 7, 8, 8]),
-        right_trigger=TriggerConfigModel(mode="vibration", position=4, strength=6, frequency=28),
-        lightbar_rgb=(16, 185, 129),
-        player_leds=0x15,
-    ),
-    "bow_adventure": ProfileConfigModel(
-        id="bow_adventure",
-        name="Bow & Adventure",
-        description="Smooth focus pull on L2 + bow draw & snap release on R2.",
-        left_trigger=TriggerConfigModel(mode="feedback", position=3, strength=3),
-        right_trigger=TriggerConfigModel(
-            mode="bow", position=1, end_position=7, strength=6, snap_force=7
+BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
+    {
+        "default": ProfileConfigModel(
+            id="default", name="Default Balanced",
+            description="Neutral triggers, PS Blue lightbar, audio-haptics preserved.",
+            lightbar_rgb=(0, 112, 243), player_leds=0x04,
         ),
-        lightbar_rgb=(245, 158, 11),
-        player_leds=0x04,
-    ),
-    "cyberpunk_2077": ProfileConfigModel(
-        id="cyberpunk_2077",
-        name="Cyberpunk 2077 (Auto-Profile)",
-        description="Heavy cyber-optic ADS on L2 + rapid SMG machine recoil on R2.",
-        left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=5),
-        right_trigger=TriggerConfigModel(
-            mode="machine",
-            position=2,
-            end_position=8,
-            amplitude_a=3,
-            amplitude_b=7,
-            frequency=30,
-            period=3,
+        "fps_shooter": ProfileConfigModel(
+            id="fps_shooter", name="FPS Tactical Rifle",
+            description="Crisp ADS resistance on L2 + sharp weapon snap on R2.",
+            left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=4),
+            right_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=5, strength=7),
+            lightbar_rgb=(230, 57, 70), player_leds=0x0A,
         ),
-        lightbar_rgb=(6, 182, 212),
-        player_leds=0x11,
-    ),
-    "spiderman_pc": ProfileConfigModel(
-        id="spiderman_pc",
-        name="Marvel's Spider-Man (Auto-Profile)",
-        description="Elastic web-swing resistance on R2 + soft zip on L2.",
-        left_trigger=TriggerConfigModel(mode="feedback", position=3, strength=4),
-        right_trigger=TriggerConfigModel(
-            mode="bow", position=2, end_position=8, strength=5, snap_force=6
+        "racing_sim": ProfileConfigModel(
+            id="racing_sim", name="Racing Brake & ABS",
+            description="Progressive 10-zone brake pedal on L2 + 28 Hz ABS vibration on R2.",
+            left_trigger=TriggerConfigModel(mode="feedback", zones=(0, 1, 2, 3, 4, 5, 6, 7, 8, 8)),
+            right_trigger=TriggerConfigModel(
+                mode="vibration", position=4, strength=6, frequency=28
+            ),
+            lightbar_rgb=(16, 185, 129), player_leds=0x15,
         ),
-        lightbar_rgb=(220, 38, 38),
-        player_leds=0x0E,
-    ),
-    "tlou_stealth": ProfileConfigModel(
-        id="tlou_stealth",
-        name="The Last of Us / Stealth Action",
-        description="Steady aim resistance on L2 + crisp bow/revolver break on R2 (BT fallback).",
-        left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=4),
-        right_trigger=TriggerConfigModel(
-            mode="bow", position=2, end_position=7, strength=6, snap_force=7
+        "bow_adventure": ProfileConfigModel(
+            id="bow_adventure", name="Bow & Adventure",
+            description="Smooth focus pull on L2 + bow draw & snap release on R2.",
+            left_trigger=TriggerConfigModel(mode="feedback", position=3, strength=3),
+            right_trigger=TriggerConfigModel(
+                mode="bow", position=1, end_position=7, strength=6, snap_force=7
+            ),
+            lightbar_rgb=(245, 158, 11), player_leds=0x04,
         ),
-        lightbar_rgb=(132, 204, 22),
-        player_leds=0x04,
-    ),
-    "rdr2_western": ProfileConfigModel(
-        id="rdr2_western",
-        name="RDR2 Western Revolver & Bow",
-        description="Heavy Dead-Eye aim pull on L2 + single-action revolver break on R2.",
-        left_trigger=TriggerConfigModel(mode="feedback", position=1, strength=5),
-        right_trigger=TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=8),
-        lightbar_rgb=(185, 28, 28),
-        player_leds=0x11,
-    ),
-    "gta_action": ProfileConfigModel(
-        id="gta_action",
-        name="GTA V / GTA VI Action & Driving",
-        description="Progressive brake/ADS on L2 + responsive weapon/throttle resistance on R2.",
-        left_trigger=TriggerConfigModel(mode="feedback", zones=[0, 1, 2, 3, 4, 4, 5, 6, 6, 7]),
-        right_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=6, strength=6),
-        lightbar_rgb=(249, 115, 22),
-        player_leds=0x0A,
-    ),
-    "survival_horror": ProfileConfigModel(
-        id="survival_horror",
-        name="Survival Horror (SH2 / Alan Wake 2 / Dead Space)",
-        description="Tense heavy aim on L2 + deliberate firearm snap on R2.",
-        left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=6),
-        right_trigger=TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=7),
-        lightbar_rgb=(147, 51, 234),
-        player_leds=0x04,
-    ),
-    "action_rpg": ProfileConfigModel(
-        id="action_rpg",
-        name="Action RPG (GoW / Witcher / FFXVI / Expedition 33)",
-        description="Tactile guard/parry resistance on L2 + weighty strike feedback on R2.",
-        left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=5),
-        right_trigger=TriggerConfigModel(mode="feedback", position=3, strength=6),
-        lightbar_rgb=(59, 130, 246),
-        player_leds=0x0E,
-    ),
-    "melee_souls": ProfileConfigModel(
-        id="melee_souls",
-        name="Souls & Heavy Melee (Elden Ring / Wukong)",
-        description="Crisp parry wall on L2 + charged heavy attack resistance on R2.",
-        left_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=4, strength=6),
-        right_trigger=TriggerConfigModel(mode="feedback", zones=[0, 0, 2, 3, 4, 5, 6, 7, 8, 8]),
-        lightbar_rgb=(234, 179, 8),
-        player_leds=0x15,
-    ),
-}
+        "cyberpunk_2077": ProfileConfigModel(
+            id="cyberpunk_2077", name="Cyberpunk 2077 (Auto-Profile)",
+            description="Heavy cyber-optic ADS on L2 + rapid SMG machine recoil on R2.",
+            left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=5),
+            right_trigger=TriggerConfigModel(
+                mode="machine", position=2, end_position=8,
+                amplitude_a=3, amplitude_b=7, frequency=30, period=3,
+            ),
+            lightbar_rgb=(6, 182, 212), player_leds=0x11,
+        ),
+        "spiderman_pc": ProfileConfigModel(
+            id="spiderman_pc", name="Marvel's Spider-Man (Auto-Profile)",
+            description="Elastic web-swing resistance on R2 + soft zip on L2.",
+            left_trigger=TriggerConfigModel(mode="feedback", position=3, strength=4),
+            right_trigger=TriggerConfigModel(
+                mode="bow", position=2, end_position=8, strength=5, snap_force=6
+            ),
+            lightbar_rgb=(220, 38, 38), player_leds=0x0E,
+        ),
+        "tlou_stealth": ProfileConfigModel(
+            id="tlou_stealth",
+            name="The Last of Us / Stealth Action",
+            description="Steady aim resistance on L2 + crisp bow/revolver on R2 (BT fallback).",
+            left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=4),
+            right_trigger=TriggerConfigModel(
+                mode="bow", position=2, end_position=7, strength=6, snap_force=7
+            ),
+            lightbar_rgb=(132, 204, 22), player_leds=0x04,
+        ),
+        "rdr2_western": ProfileConfigModel(
+            id="rdr2_western",
+            name="RDR2 Western Revolver & Bow",
+            description="Heavy Dead-Eye aim pull on L2 + single-action revolver break on R2.",
+            left_trigger=TriggerConfigModel(mode="feedback", position=1, strength=5),
+            right_trigger=TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=8),
+            lightbar_rgb=(185, 28, 28), player_leds=0x11,
+        ),
+        "gta_action": ProfileConfigModel(
+            id="gta_action",
+            name="GTA V / GTA VI Action & Driving",
+            description=(
+                "Progressive brake/ADS on L2 + responsive weapon/throttle resistance on R2."
+            ),
+            left_trigger=TriggerConfigModel(mode="feedback", zones=(0, 1, 2, 3, 4, 4, 5, 6, 6, 7)),
+            right_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=6, strength=6),
+            lightbar_rgb=(249, 115, 22), player_leds=0x0A,
+        ),
+        "survival_horror": ProfileConfigModel(
+            id="survival_horror",
+            name="Survival Horror (SH2 / Alan Wake 2 / Dead Space)",
+            description="Tense heavy aim on L2 + deliberate firearm snap on R2.",
+            left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=6),
+            right_trigger=TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=7),
+            lightbar_rgb=(147, 51, 234),
+            player_leds=0x04,
+        ),
+        "action_rpg": ProfileConfigModel(
+            id="action_rpg",
+            name="Action RPG (GoW / Witcher / FFXVI / Expedition 33)",
+            description="Tactile guard/parry resistance on L2 + weighty strike feedback on R2.",
+            left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=5),
+            right_trigger=TriggerConfigModel(mode="feedback", position=3, strength=6),
+            lightbar_rgb=(59, 130, 246),
+            player_leds=0x0E,
+        ),
+        "melee_souls": ProfileConfigModel(
+            id="melee_souls",
+            name="Souls & Heavy Melee (Elden Ring / Wukong)",
+            description="Crisp parry wall on L2 + charged heavy attack resistance on R2.",
+            left_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=4, strength=6),
+            right_trigger=TriggerConfigModel(
+                mode="feedback", zones=(0, 0, 2, 3, 4, 5, 6, 7, 8, 8)
+            ),
+            lightbar_rgb=(234, 179, 8),
+            player_leds=0x15,
+        ),
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,12 +522,31 @@ def _enforce_official_audio_triggers(command: OutputCommand) -> None:
         command.right_trigger.encode(allow_unofficial=False)
 
 
+def _compute_effective_led_explicit(
+    existing: ArbitrationSlot | None,
+    patch: OutputCommand,
+    explicit_led_brightness: bool | None,
+) -> bool | None:
+    if explicit_led_brightness is True:
+        return True
+    if explicit_led_brightness is False:
+        return existing is not None and (
+            existing.explicit_led_brightness is True
+            or existing.command.led_brightness != LedBrightness.HIGH
+        )
+    if existing is None:
+        return None
+    patch_sets_led = patch.player_leds is not None or patch.led_brightness != LedBrightness.HIGH
+    return True if patch_sets_led else existing.explicit_led_brightness
+
+
 class CommandArbiter:
-    """Deterministic priority arbiter:
+    """Thread-safe deterministic priority arbiter:
     MOD_UDP > MANUAL_LAB > TELEMETRY > AUDIO_TRIGGER > GAME_PROFILE > DEFAULT.
     """
 
     def __init__(self, default_profile: ProfileConfigModel | None = None) -> None:
+        self._lock = threading.RLock()
         base_profile = default_profile or BUILTIN_PROFILES["default"]
         self._slots: dict[PrioritySource, ArbitrationSlot] = {
             "DEFAULT": ArbitrationSlot(
@@ -446,6 +555,16 @@ class CommandArbiter:
                 command=base_profile.to_output_command(),
             )
         }
+
+    def _compute_expires(
+        self, source: PrioritySource, ts: float, ttl: float | None
+    ) -> float | None:
+        if source == "DEFAULT" or ttl is None or ttl == 0.0:
+            return None
+        expires = ts + ttl
+        if not math.isfinite(expires):
+            raise ValueError("Layer expiry timestamp overflowed float range")
+        return expires
 
     def set_layer(
         self,
@@ -458,21 +577,20 @@ class CommandArbiter:
         now: float | None = None,
     ) -> None:
         """Set or replace a priority layer (with optional TTL expiry)."""
-        if source == "AUDIO_TRIGGER":
+        valid_src = _validate_arbiter_source(source)
+        ts = _validate_arbiter_now(now)
+        clean_ttl = _validate_arbiter_ttl(ttl_seconds)
+        if valid_src == "AUDIO_TRIGGER":
             _enforce_official_audio_triggers(command)
-        ts = time.monotonic() if now is None else now
-        expires = (
-            (ts + ttl_seconds)
-            if source != "DEFAULT" and ttl_seconds is not None and ttl_seconds > 0
-            else None
-        )
-        self._slots[source] = ArbitrationSlot(
-            source=source,
-            label=label or source.lower(),
-            command=command,
-            expires_at=expires,
-            explicit_led_brightness=explicit_led_brightness,
-        )
+        expires = self._compute_expires(valid_src, ts, clean_ttl)
+        with self._lock:
+            self._slots[valid_src] = ArbitrationSlot(
+                source=valid_src,
+                label=label or valid_src.lower(),
+                command=command,
+                expires_at=expires,
+                explicit_led_brightness=explicit_led_brightness,
+            )
 
     def update_layer(
         self,
@@ -485,40 +603,71 @@ class CommandArbiter:
         now: float | None = None,
     ) -> None:
         """Merge partial updates into an existing layer (creating it if absent)."""
-        ts = time.monotonic() if now is None else now
-        existing = self._active_slot(source, ts)
-        merged = (
-            merge_output_commands(
-                existing.command, patch, explicit_led_brightness=explicit_led_brightness
+        valid_src = _validate_arbiter_source(source)
+        ts = _validate_arbiter_now(now)
+        clean_ttl = _validate_arbiter_ttl(ttl_seconds)
+        with self._lock:
+            existing = self._active_slot_locked(valid_src, ts)
+            merged = (
+                merge_output_commands(
+                    existing.command, patch, explicit_led_brightness=explicit_led_brightness
+                )
+                if existing
+                else patch
             )
-            if existing
-            else patch
-        )
-        effective_label = label or (existing.label if existing else source.lower())
-        if explicit_led_brightness is not None:
-            effective_explicit: bool | None = explicit_led_brightness
-        elif existing is not None:
-            patch_sets_led = (
-                patch.player_leds is not None or patch.led_brightness != LedBrightness.HIGH
+            if valid_src == "AUDIO_TRIGGER":
+                _enforce_official_audio_triggers(merged)
+            effective_label = label or (existing.label if existing else valid_src.lower())
+            effective_explicit = _compute_effective_led_explicit(
+                existing, patch, explicit_led_brightness
             )
-            effective_explicit = True if patch_sets_led else existing.explicit_led_brightness
-        else:
-            effective_explicit = None
-        self.set_layer(
-            source,
-            merged,
-            label=effective_label,
-            ttl_seconds=ttl_seconds,
-            explicit_led_brightness=effective_explicit,
-            now=ts,
-        )
+            if clean_ttl is None:
+                expires = existing.expires_at if (existing and valid_src != "DEFAULT") else None
+            else:
+                expires = self._compute_expires(valid_src, ts, clean_ttl)
+            self._slots[valid_src] = ArbitrationSlot(
+                source=valid_src,
+                label=effective_label,
+                command=merged,
+                expires_at=expires,
+                explicit_led_brightness=effective_explicit,
+            )
+
+    def select_default_profile(
+        self, command: OutputCommand, *, label: str, now: float | None = None
+    ) -> None:
+        """Atomically update DEFAULT profile and clear MANUAL_LAB under a single lock."""
+        _validate_arbiter_now(now)
+        with self._lock:
+            self._slots["DEFAULT"] = ArbitrationSlot(
+                source="DEFAULT",
+                label=label or "default",
+                command=command,
+                expires_at=None,
+                explicit_led_brightness=None,
+            )
+            self._slots.pop("MANUAL_LAB", None)
 
     def clear_layer(self, source: PrioritySource) -> None:
         """Remove an override layer (DEFAULT cannot be deleted)."""
-        if source != "DEFAULT":
-            self._slots.pop(source, None)
+        valid_src = _validate_arbiter_source(source)
+        if valid_src != "DEFAULT":
+            with self._lock:
+                self._slots.pop(valid_src, None)
 
-    def _active_slot(self, source: PrioritySource, now: float) -> ArbitrationSlot | None:
+    def clear_layer_if_label(self, source: PrioritySource, expected_label: str) -> bool:
+        """Atomically clear a non-DEFAULT layer only if its current label matches expected_label."""
+        valid_src = _validate_arbiter_source(source)
+        if valid_src == "DEFAULT":
+            return False
+        with self._lock:
+            slot = self._slots.get(valid_src)
+            if slot is not None and slot.label == expected_label:
+                self._slots.pop(valid_src, None)
+                return True
+            return False
+
+    def _active_slot_locked(self, source: PrioritySource, now: float) -> ArbitrationSlot | None:
         slot = self._slots.get(source)
         if slot is None:
             return None
@@ -529,12 +678,13 @@ class CommandArbiter:
 
     def resolve(self, now: float | None = None) -> ResolvedArbitration:
         """Resolve effective OutputCommand by compositing active layers in priority order."""
-        ts = time.monotonic() if now is None else now
-        active: list[ArbitrationSlot] = []
-        for src in reversed(_PRIORITY_ORDER):
-            slot = self._active_slot(src, ts)
-            if slot is not None:
-                active.append(slot)
+        ts = _validate_arbiter_now(now)
+        with self._lock:
+            active: list[ArbitrationSlot] = []
+            for src in reversed(_PRIORITY_ORDER):
+                slot = self._active_slot_locked(src, ts)
+                if slot is not None:
+                    active.append(slot)
 
         merged = active[0].command
         for slot in active[1:]:
@@ -560,38 +710,39 @@ class CommandArbiter:
 
 
 def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
-    """Atomically write UTF-8 text via a unique sibling temp file and os.replace."""
-    tmp = dest.with_name(f".{dest.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, dest)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
+    """Atomically write UTF-8 text via sibling temp file, fsync, and os.replace."""
+    _guard_atomic_write_text(dest, content, replace_fn=os.replace)
 
 
 class ProfileStore:
     """Safe JSON profile repository grounded in a dedicated directory."""
 
     def __init__(self, directory: pathlib.Path) -> None:
+        refuse_symlink_or_reparse(directory, label="profile directory")
         self._dir = directory.resolve()
         self._lock = threading.Lock()
         self._profiles: dict[str, ProfileConfigModel] = dict(BUILTIN_PROFILES)
         self._load_disk_profiles()
 
     def _load_disk_profiles(self) -> None:
+        refuse_symlink_or_reparse(self._dir, label="profile directory")
         if not self._dir.exists():
             return
         for path in sorted(self._dir.glob("*.json")):
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw_text = read_bounded_regular_text(path, max_bytes=MAX_PROFILE_JSON_BYTES)
+                raw = loads_strict_json(raw_text, max_depth=16)
                 profile = ProfileConfigModel.model_validate(raw)
-                # Eagerly verify triggers pass firewall
+                if profile.id != path.stem:
+                    raise ValueError(
+                        f"Profile id {profile.id!r} does not match filename stem {path.stem!r}"
+                    )
                 profile.to_output_command()
                 self._profiles[profile.id] = profile
             except (OSError, ValueError, TypeError, RecursionError) as exc:
-                logger.warning("Skipping invalid disk profile %s: %s", path.name, exc)
+                logger.warning(
+                    "Skipping invalid disk profile %s: %s", path.name, type(exc).__name__
+                )
                 continue
 
     def list_profiles(self) -> list[ProfileConfigModel]:
@@ -607,10 +758,15 @@ class ProfileStore:
 
     def save(self, profile: ProfileConfigModel) -> ProfileConfigModel:
         safe_id = sanitize_profile_id(profile.id)
-        profile.to_output_command()  # Enforce trigger safety firewall before persistence
+        profile.to_output_command()
         with self._lock:
+            refuse_symlink_or_reparse(self._dir, label="profile directory")
             self._dir.mkdir(parents=True, exist_ok=True)
-            target = (self._dir / f"{safe_id}.json").resolve()
+            candidate = self._dir / f"{safe_id}.json"
+            if candidate.parent != self._dir or candidate.name != f"{safe_id}.json":
+                raise ValueError("Path traversal detected while saving profile")
+            refuse_symlink_or_reparse(candidate, label="profile file")
+            target = candidate.resolve()
             if target.parent != self._dir:
                 raise ValueError("Path traversal detected while saving profile")
             _atomic_write_text(target, profile.model_dump_json(indent=2))

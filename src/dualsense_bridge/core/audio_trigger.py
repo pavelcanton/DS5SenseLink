@@ -66,7 +66,10 @@ def _require_int_in_range(name: str, value: object, low: int, high: int) -> int:
 def _require_float_in_range(name: str, value: object, low: float, high: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be numeric (not {type(value).__name__})")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
     if not math.isfinite(val) or not low <= val <= high:
         raise ValueError(f"{name} must be finite in [{low}, {high}], got {value!r}")
     return val
@@ -139,7 +142,10 @@ class AudioTriggerConfig:
 def _sanitize_audio_level(name: str, value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be numeric (not {type(value).__name__})")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
     if not math.isfinite(val):
         return 0.0
     return 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else val)
@@ -150,9 +156,12 @@ def _resolve_timestamp(now: float | None) -> float:
         return time.monotonic()
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise ValueError(f"now must be numeric or None, got {type(now).__name__}")
-    ts = float(now)
-    if not math.isfinite(ts):
-        raise ValueError(f"now must be finite, got {now!r}")
+    try:
+        ts = float(now)
+    except OverflowError as exc:
+        raise ValueError("now numeric value exceeds float range") from exc
+    if not math.isfinite(ts) or not math.isfinite(ts + 0.001) or (ts + 0.001) <= ts:
+        raise ValueError(f"now must be a finite timestamp with ms precision, got {now!r}")
     return ts
 
 
@@ -289,7 +298,7 @@ class AudioToTriggerEngine:
             return False
         max_hz = _transport_max_hz(cfg, connection_mode)
         min_interval_s = 1.0 / max_hz
-        max_in_window = max(1, math.floor(max_hz + _TIME_EPSILON_S))
+        max_in_window = max(1, math.ceil(max_hz - _TIME_EPSILON_S))
         interval_blocked = (
             self._last_pulse_ts is not None
             and (ts - self._last_pulse_ts) < min_interval_s - _TIME_EPSILON_S

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import math
 import pathlib
 import threading
 import time
@@ -13,6 +11,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
+import dualsense_bridge.core._hid_async as _hid_async
+import dualsense_bridge.core._yield_policy as _yield_policy
 from dualsense_bridge.audio.channel_test import ChannelTestTarget
 from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsConfig
@@ -23,12 +23,8 @@ from dualsense_bridge.audio.live_stream import (
     UsbRenderSink,
 )
 from dualsense_bridge.core._engine_audio import EngineAudioCoordinator
-from dualsense_bridge.core._hid_async import (
-    CoalescedAsyncFlusher,
-    discover_and_open_hid_transport,
-    read_transport_latest,
-)
 from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
+from dualsense_bridge.core._subscribers import SnapshotBroadcaster
 from dualsense_bridge.core.game_detector import GameDetector, GameMetadata
 from dualsense_bridge.core.profiles import (
     CommandArbiter,
@@ -36,11 +32,7 @@ from dualsense_bridge.core.profiles import (
     ProfileConfigModel,
     ProfileStore,
 )
-from dualsense_bridge.core.recorder import (
-    MAX_REPLAY_CUMULATIVE_SLEEP_S,
-    SessionRecorder,
-    TriggerRecording,
-)
+from dualsense_bridge.core.recorder import RecordingReplayer, SessionRecorder, TriggerRecording
 from dualsense_bridge.paths import default_profiles_dir
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect, TriggerSide
@@ -60,19 +52,13 @@ class DualSenseWorkbenchEngine:
     """Single narrow-interface coordinator owning controller I/O, profiles, DSP, and recorder."""
 
     def __init__(
-        self,
-        transport: ControllerTransport,
-        *,
-        profile_dir: pathlib.Path | None = None,
-        game_detector: GameDetector | None = None,
-        os_build: int | None = None,
+        self, transport: ControllerTransport, *, profile_dir: pathlib.Path | None = None,
+        game_detector: GameDetector | None = None, os_build: int | None = None,
         live_haptics: LiveAudioHapticsWorker | None = None,
-        telemetry_manager: TelemetryManager | None = None,
-        explicit_mock: bool = False,
+        telemetry_manager: TelemetryManager | None = None, explicit_mock: bool = False,
         usb_render_factory: Callable[[], UsbRenderSink] | None = None,
     ) -> None:
-        self._transport = transport
-        self._explicit_mock: bool = explicit_mock
+        self._transport, self._explicit_mock = transport, explicit_mock
         self._profiles = ProfileStore(profile_dir or default_profiles_dir())
         self._arbiter = CommandArbiter(self._profiles.get("default"))
         self._detector = game_detector or GameDetector()
@@ -89,31 +75,28 @@ class DualSenseWorkbenchEngine:
         self._init_runtime_state()
 
     def _init_runtime_state(self) -> None:
-        self._latest_input: InputState = InputState()
-        self._last_raw_tx: bytes = b""
-        self._last_sent_command: OutputCommand | None = None
-        self._motors_active = False
-        self._tx_count = 0
-        self._active_game: GameMetadata | None = None
-        self._foreground_exe: str | None = None
-        self._auto_profile_enabled = True
-        self._force_override_native = False
-        self._simulated_connection_mode: ConnectionMode | None = None
-        self._direct_hid_yield_games: set[str] = set()
-        self._yield_active = False
-        self._yield_reason = ""
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
-        self._loop_task: asyncio.Task[None] | None = None
-        self._replay_lock = asyncio.Lock()
         self._flush_lock = threading.Lock()
-        self._async_flusher = CoalescedAsyncFlusher(self.flush_output)
+        self._policy = _yield_policy.YieldPolicyController(
+            flush_lock=self._flush_lock, profiles=self._profiles, arbiter=self._arbiter,
+            on_enter_yield=lambda: self._audio.on_enter_yield(self._arbiter),
+            set_live_paused=lambda p, r: self._live_haptics.set_paused(p, reason=r),
+            is_live_running=lambda: self._live_haptics.get_status().running,
+            mute_usb_speaker=self._mute_usb_speaker_for_haptics,
+        )
+        self._broadcaster, self._replayer = SnapshotBroadcaster(maxsize=16), RecordingReplayer()
+        self._latest_input, self._last_raw_tx = InputState(), b""
+        self._last_sent_command: OutputCommand | None = None
+        self._motors_active, self._running, self._tx_count = False, False, 0
+        self._loop_task: asyncio.Task[None] | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._active_hotplug_cancels: set[threading.Event] = set()
+        self._async_flusher = _hid_async.CoalescedAsyncFlusher(self.flush_output)
         self._discovery_interval_s = _HOTPLUG_DISCOVERY_INTERVAL_S
         self._last_discovery_monotonic = time.monotonic()
         self._wake_resync_silence_s = _WAKE_RESYNC_SILENCE_S
         self._last_input_rx_monotonic: float | None = None
         self._was_connected = self._transport.is_connected
         self._snapshot_cache = SnapshotOutputCache()
-        self._running = False
 
     @property
     def is_running(self) -> bool:
@@ -125,393 +108,289 @@ class DualSenseWorkbenchEngine:
 
     @property
     def effective_connection_mode(self) -> ConnectionMode:
-        """Return effective connection mode ('usb', 'bluetooth', or 'mock')."""
-        mode = self._transport.device_info.connection_mode
-        if mode != "mock":
-            return mode
-        return self._simulated_connection_mode or "mock"
+        return self._policy.effective_connection_mode(self._transport)
 
     @property
     def is_yielding_hid(self) -> bool:
-        """Return True when HID & 4-ch WASAPI are yielded to a native game or direct-HID mod."""
-        return self._yield_active
+        return self._policy.yield_active
+
+    @property
+    def _yield_active(self) -> bool:
+        return self._policy.yield_active
+
+    @_yield_active.setter
+    def _yield_active(self, value: bool) -> None:
+        self._policy.force_set_yield_active(bool(value))
+
+    @property
+    def _yield_reason(self) -> str:
+        return self._policy.yield_reason
+
+    @property
+    def _direct_hid_yield_games(self) -> frozenset[str]:
+        return self._policy.direct_hid_yield_games
+
+    @property
+    def _subscribers(self) -> set[asyncio.Queue[dict[str, Any]]]:
+        return self._broadcaster.queues_snapshot()
+
+    def _tx_context(self) -> tuple[ControllerTransport, ConnectionMode, bool]:
+        tx = self._transport
+        return (
+            tx,
+            self._policy.effective_connection_mode(tx),
+            isinstance(tx, MockDualSenseTransport),
+        )
+
+    def _needs_stop_rumble_locked(self, cmd: OutputCommand) -> bool:
+        return (
+            self._motors_active and not cmd.enable_rumble
+            and cmd.motor_left == 0 and cmd.motor_right == 0
+        )
 
     async def start(self, poll_hz: float = 30.0) -> None:
         """Open transport if needed and begin periodic polling + arbitration loop."""
-        if not self._transport.is_connected:
-            self._transport.open()
-        self._was_connected = self._transport.is_connected
-        self._running = True
-        self._flush_output_safe(note="start")
-        if self._loop_task is None or self._loop_task.done():
-            self._loop_task = asyncio.create_task(self._run_loop(1.0 / max(1.0, poll_hz)))
+        hz = _yield_policy.validate_poll_hz(poll_hz)
+        async with self._lifecycle_lock:
+            tx = self._transport
+            if not tx.is_connected:
+                tx.open()
+            self._was_connected, self._running = tx.is_connected, True
+            self._flush_output_safe(note="start")
+            if self._loop_task is None or self._loop_task.done():
+                self._loop_task = asyncio.create_task(self._run_loop(1.0 / max(1.0, hz)))
 
     async def stop(self) -> None:
-        """Stop background tasks, live haptics, burst runner, telemetry, and transport cleanly."""
-        self._running = False
-        self._audio.begin_stop()
-        try:
-            self._live_haptics.stop()
-            await self._telemetry.stop()
-            if self._loop_task is not None and not self._loop_task.done():
-                self._loop_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._loop_task
-            await self._async_flusher.cancel_all()
-            self._transport.close()
-            self._was_connected = False
-        finally:
-            self._audio.finish_stop()
+        """Stop replay, live haptics, telemetry, poll loop, flushers, and transport cleanly."""
+        await _hid_async.stop_engine_lifecycle(self)
 
     def _notify_live_haptics_transport(self) -> None:
+        tx, mode, is_mock = self._tx_context()
         self._audio.notify_live_haptics_transport(
-            self._live_haptics, self._transport, connection_mode=self.effective_connection_mode
+            self._live_haptics, tx, connection_mode=mode, is_mock=is_mock
         )
 
     def _swap_transport(self, new_transport: ControllerTransport) -> ControllerTransport:
         self._audio.cancel_active_burst()
         with self._flush_lock:
-            old_transport = self._transport
-            self._transport = new_transport
-            self._last_sent_command = None
+            old_transport, self._transport = self._transport, new_transport
+            self._last_sent_command, self._motors_active = None, False
+            self._last_raw_tx, self._latest_input = b"", InputState()
             self._snapshot_cache.invalidate_device()
         return old_transport
 
     async def _try_hotplug_reconnect(self) -> bool:
-        try:
-            new_tx = await asyncio.to_thread(
-                discover_and_open_hid_transport,
-                enumerate_dualsense_hid_devices,
-                Win32HidTransport,
-            )
-        except OSError as exc:
-            logger.debug("Hot-plug HID discovery failed: %s", exc)
-            return False
-        if new_tx is None:
-            return False
-        if not self._running:
-            with contextlib.suppress(OSError):
-                await asyncio.to_thread(new_tx.close)
-            return False
-        old_tx = self._swap_transport(new_tx)
-        with contextlib.suppress(OSError):
-            await asyncio.to_thread(old_tx.close)
-        self._was_connected = self._transport.is_connected
-        self._last_input_rx_monotonic = time.monotonic()
-        self._apply_yield_and_game_layer(self._active_game, now=None)
-        self._notify_live_haptics_transport()
-        if (
-            self._live_haptics.get_status().running
-            and self.effective_connection_mode == "usb"
-            and not self._yield_active
-        ):
-            await asyncio.to_thread(self._mute_usb_speaker_for_haptics)
-        await self._flush_output_async_safe(note="reconnect_resync")
-        info = self._transport.device_info
-        logger.info("Hot-plug connected DualSense (%s, pid=0x%04X)", info.connection_mode, info.pid)
-        return True
+        return await _hid_async.try_hotplug_reconnect(
+            self, enumerate_dualsense_hid_devices, Win32HidTransport
+        )
 
     async def _poll_physical_input(self) -> None:
-        if self.is_mock or not self._transport.is_connected:
-            return
-        inp = await asyncio.to_thread(read_transport_latest, self._transport, 4)
-        if inp is None:
-            return
-        now_rx = time.monotonic()
-        prev_rx = self._last_input_rx_monotonic
-        self._last_input_rx_monotonic = now_rx
-        self._latest_input = inp
-        if (
-            prev_rx is not None
-            and (now_rx - prev_rx) >= self._wake_resync_silence_s
-            and not self._yield_active
-        ):
-            self._last_sent_command = None
-            await self._flush_output_async_safe(note="wake_resync")
+        await _hid_async.poll_physical_input(self)
 
     async def _maybe_handle_hotplug(self) -> None:
-        connected = self._transport.is_connected
-        if self._was_connected and not connected:
-            self._was_connected = False
-            self._last_sent_command = None
-            self._audio.cancel_active_burst()
-            self._notify_live_haptics_transport()
-        if self._explicit_mock or (connected and not self.is_mock):
-            return
-        now_mono = time.monotonic()
-        if now_mono - self._last_discovery_monotonic >= self._discovery_interval_s:
-            self._last_discovery_monotonic = now_mono
-            await self._try_hotplug_reconnect()
+        await _hid_async.maybe_handle_hotplug(self)
 
     async def _run_loop(self, interval_s: float) -> None:
-        detect_counter = 0
-        while self._running:
-            try:
-                await self._maybe_handle_hotplug()
-                await self._poll_physical_input()
-                needs_flush = self._sync_arbiter_step(
-                    poll_game=(detect_counter % 15 == 0),
-                    read_transport=self.is_mock,
-                )
-                if needs_flush:
-                    await self._flush_output_async_safe(note="arbiter_sync")
-                if self._subscribers:
-                    self._broadcast(self.get_snapshot())
-            except OSError as exc:
-                logger.warning("HID poll/tick I/O error: %s", exc)
-            detect_counter += 1
-            await asyncio.sleep(interval_s)
-
-    def _compute_yield_decision(self, game: GameMetadata | None) -> tuple[bool, str]:
-        if game is None or self._force_override_native:
-            return False, ""
-        if (
-            game.passthrough_mode == "direct_hid_mod_yield"
-            or game.game_id in self._direct_hid_yield_games
-        ):
-            return True, "direct_hid_mod_yield"
-        if (
-            game.passthrough_mode == "native_usb_yield" or game.native_dualsense_usb
-        ) and self.effective_connection_mode == "usb":
-            return True, "native_usb_yield"
-        return False, ""
+        await _hid_async.run_engine_loop(self, interval_s)
 
     def _mute_usb_speaker_for_haptics(self) -> None:
+        tx, mode, _ = self._tx_context()
         self._audio.mute_usb_speaker_for_haptics(
-            self._transport,
-            connection_mode=self.effective_connection_mode,
-            yield_active=self._yield_active,
+            tx, connection_mode=mode, yield_active=self._policy.yield_active,
+            is_yielding=self._policy.is_yielding, flush_lock=self._flush_lock,
         )
 
-    def _apply_yield_and_game_layer(self, game: GameMetadata | None, *, now: float | None) -> bool:
-        was_yielding = self._yield_active
-        should_yield, reason = self._compute_yield_decision(game)
-        yield_changed = should_yield != self._yield_active or reason != self._yield_reason
-        self._yield_active, self._yield_reason = should_yield, reason
-        if yield_changed:
-            if was_yielding and not should_yield and self._live_haptics.get_status().running:
-                self._mute_usb_speaker_for_haptics()
-            self._live_haptics.set_paused(should_yield, reason=reason)
-        if should_yield:
-            self._arbiter.clear_layer("GAME_PROFILE")
-            self._audio.on_enter_yield(self._arbiter)
-            return yield_changed
-        if game is None:
-            self._arbiter.clear_layer("GAME_PROFILE")
-            return True
-        try:
-            profile = self._profiles.get(game.profile_id)
-            self._arbiter.set_layer(
-                "GAME_PROFILE", profile.to_output_command(), label=profile.id,
-                explicit_led_brightness=(profile.led_brightness is not None), now=now,
-            )
-        except (KeyError, ValueError) as exc:
-            logger.debug(
-                "Clearing GAME_PROFILE for %s (%r): %s", game.game_id, game.profile_id, exc
-            )
-            self._arbiter.clear_layer("GAME_PROFILE")
-        return True
-
-    def _sync_foreground_game(self, *, now: float | None) -> bool:
-        exe, game = self._detector.detect_active_game()
-        self._foreground_exe = exe
-        should_yield, reason = self._compute_yield_decision(game)
-        unchanged = (
-            game == self._active_game
-            and should_yield == self._yield_active
-            and reason == self._yield_reason
+    def _apply_yield_and_game_layer(
+        self, game: GameMetadata | None, *, now: float | None, defer_speaker_mute: bool = False
+    ) -> bool:
+        changed, _ = self._policy.apply_yield_and_game_layer(
+            game, connection_mode=self.effective_connection_mode,
+            now=now, defer_speaker_mute=defer_speaker_mute,
         )
-        if unchanged:
-            return False
-        if game != self._active_game and (game is None or game.passthrough_mode != "telemetry"):
-            self._arbiter.clear_layer("TELEMETRY")
-        self._active_game = game
-        return self._apply_yield_and_game_layer(game, now=now)
+        return changed
 
     def set_connection_policy(
-        self,
-        *,
-        force_override_native: bool | None = None,
+        self, *, force_override_native: bool | None = None,
         simulated_connection_mode: ConnectionMode | None = None,
-        direct_hid_yield_games: Sequence[str] | None = None,
-        now: float | None = None,
+        direct_hid_yield_games: Sequence[str] | None = None, now: float | None = None,
     ) -> dict[str, Any]:
         """Configure native-game yield override, direct-HID mod games, or Mock USB/BT mode."""
-        if force_override_native is not None:
-            self._force_override_native = force_override_native
-        if direct_hid_yield_games is not None:
-            self._direct_hid_yield_games = {g.strip() for g in direct_hid_yield_games if g.strip()}
-        mode_changed = False
-        if simulated_connection_mode is not None and isinstance(
-            self._transport, MockDualSenseTransport
-        ):
-            self._simulated_connection_mode = simulated_connection_mode
-            if simulated_connection_mode in ("usb", "bluetooth"):
-                self._transport.set_wire_mode(simulated_connection_mode)
-            mode_changed = True
-        self._apply_yield_and_game_layer(self._active_game, now=now)
+        clean_now = _yield_policy.validate_now(now)
+        mode_changed = self._policy.update_connection_policy(
+            self._transport, force_override_native=force_override_native,
+            simulated_connection_mode=simulated_connection_mode,
+            direct_hid_yield_games=direct_hid_yield_games,
+        )
+        self._apply_yield_and_game_layer(self._policy.active_game, now=clean_now)
         if mode_changed:
             self._notify_live_haptics_transport()
-        if not self._yield_active:
-            self._flush_output_safe(now=now, note="connection_policy")
-        return self.get_snapshot(now=now)["arbitration"]  # type: ignore[no-any-return]
+        if not self._policy.yield_active:
+            self._flush_output_safe(now=clean_now, note="connection_policy")
+        return self.get_snapshot(now=clean_now)["arbitration"]  # type: ignore[no-any-return]
 
     def toggle_direct_hid_yield_game(self, game_id: str, enabled: bool) -> dict[str, Any]:
         """Enable or disable Direct-HID mod yield for a game ID and return updated snapshot."""
-        cleaned = game_id.strip()
-        if cleaned:
-            if enabled:
-                self._direct_hid_yield_games.add(cleaned)
-            else:
-                self._direct_hid_yield_games.discard(cleaned)
-        self._apply_yield_and_game_layer(self._active_game, now=None)
-        if not self._yield_active:
+        self._policy.toggle_direct_hid_yield_game(game_id, enabled)
+        self._apply_yield_and_game_layer(self._policy.active_game, now=None)
+        if not self._policy.yield_active:
             self._flush_output_safe(note="toggle_direct_hid_yield")
         return self.get_snapshot()
 
-    def _sync_arbiter_step(
-        self, *, now: float | None = None, poll_game: bool = True, read_transport: bool = True
-    ) -> bool:
+    def _sync_arbiter_step_ex(
+        self, *, now: float | None = None, poll_game: bool = True,
+        read_transport: bool = True, defer_speaker_mute: bool = False,
+    ) -> tuple[bool, bool]:
         if read_transport:
-            inp = read_transport_latest(self._transport, 4)
+            inp = _hid_async.read_transport_latest(self._transport, 4)
             if inp is not None:
-                self._latest_input = inp
-        changed = (
-            self._sync_foreground_game(now=now)
-            if (poll_game and self._auto_profile_enabled)
-            else False
-        )
+                with self._flush_lock:
+                    self._latest_input = inp
+        changed, needs_mute = False, False
+        if poll_game and self._policy.auto_profile_enabled:
+            exe, game = self._detector.detect_active_game()
+            changed, needs_mute = self._policy.sync_foreground_game(
+                exe, game, connection_mode=self.effective_connection_mode,
+                now=now, defer_speaker_mute=defer_speaker_mute,
+            )
         a2t_fired = self._audio.feed_live_audio_trigger(
-            self._arbiter,
-            self._live_haptics.get_status(),
-            connection_mode=self.effective_connection_mode,
-            yield_active=self._yield_active,
-            now=now,
+            self._arbiter, self._live_haptics.get_status(),
+            connection_mode=self.effective_connection_mode, yield_active=self._policy.yield_active,
+            now=now, is_yielding=self._policy.is_yielding, policy_lock=self._policy.lock,
         )
         resolved = self._arbiter.resolve(now=now)
-        return (
-            changed
-            or a2t_fired
-            or (self._last_sent_command is not None and resolved.command != self._last_sent_command)
+        with self._flush_lock:
+            last_cmd = self._last_sent_command
+        return (changed or a2t_fired or (last_cmd is not None and resolved.command != last_cmd)), (
+            needs_mute
         )
 
     def tick(
         self, *, now: float | None = None, poll_game: bool = True, read_transport: bool = True
     ) -> dict[str, Any]:
         """Execute one deterministic poll + game detection + TTL expiry sync + broadcast step."""
-        if self._sync_arbiter_step(now=now, poll_game=poll_game, read_transport=read_transport):
-            self._flush_output_safe(now=now, note="arbiter_sync")
-        snapshot = self.get_snapshot(now=now)
+        clean_now = _yield_policy.validate_now(now)
+        needs_flush, _ = self._sync_arbiter_step_ex(
+            now=clean_now, poll_game=poll_game, read_transport=read_transport
+        )
+        if needs_flush:
+            self._flush_output_safe(now=clean_now, note="arbiter_sync")
+        snapshot = self.get_snapshot(now=clean_now)
         self._broadcast(snapshot)
         return snapshot
 
-    def _flush_output_safe(self, *, now: float | None = None, note: str = "") -> bytes:
+    def _flush_output_safe(
+        self, *, now: float | None = None, note: str = "", record: bool = True
+    ) -> bytes:
         try:
-            return self.flush_output(now=now, note=note)
+            return self.flush_output(now=now, note=note, record=record)
         except (OSError, RuntimeError) as exc:
-            logger.debug("Flush (%s) skipped: %s", note or "output", exc)
+            logger.debug("Flush (%s) skipped: %s", note or "output", type(exc).__name__)
             return b""
 
-    async def _flush_output_async_safe(self, *, now: float | None = None, note: str = "") -> bytes:
+    async def _flush_output_async_safe(
+        self, *, now: float | None = None, note: str = "", record: bool = True
+    ) -> bytes:
         try:
-            return await self.flush_output_async(now=now, note=note)
+            return await self.flush_output_async(now=now, note=note, record=record)
         except (OSError, RuntimeError) as exc:
-            logger.debug("Async flush (%s) skipped: %s", note or "output", exc)
+            logger.debug("Async flush (%s) skipped: %s", note or "output", type(exc).__name__)
             return b""
 
-    def flush_output(self, *, now: float | None = None, note: str = "") -> bytes:
+    def flush_output(
+        self, *, now: float | None = None, note: str = "", record: bool = True
+    ) -> bytes:
         """Resolve arbitration layers, send wire report (unless yielded), and record."""
-        if self._yield_active:
-            # CRITICAL: Never send HID output writes while yielding to native game or direct-HID mod
+        clean_now = _yield_policy.validate_now(now)
+        if self._policy.yield_active:
             return b""
         with self._flush_lock:
-            if self._yield_active:
+            if self._policy.yield_active:
                 return b""
-            resolved = self._arbiter.resolve(now=now)
+            resolved = self._arbiter.resolve(now=clean_now)
             wire_cmd = resolved.command
-            if (
-                self._motors_active
-                and wire_cmd.motor_left == 0
-                and wire_cmd.motor_right == 0
-                and not wire_cmd.enable_rumble
-            ):
-                # One-shot stop-motor report so hardware actually halts rumble on clear/TTL expiry
+            if self._needs_stop_rumble_locked(wire_cmd):
                 wire_cmd = replace(wire_cmd, enable_rumble=True)
             raw = self._transport.send_output(wire_cmd)
-            self._last_raw_tx = raw
-            self._last_sent_command = resolved.command
+            self._last_raw_tx, self._last_sent_command = raw, resolved.command
             self._motors_active = wire_cmd.motor_left > 0 or wire_cmd.motor_right > 0
             self._tx_count += 1
-            if self._recorder.is_recording:
-                self._recorder.capture(wire_cmd, note=note or resolved.active_source, now=now)
+            if record and self._recorder.is_recording:
+                self._recorder.capture(wire_cmd, note=note or resolved.active_source, now=clean_now)
             return raw
 
-    async def flush_output_async(self, *, now: float | None = None, note: str = "") -> bytes:
+    async def flush_output_async(
+        self, *, now: float | None = None, note: str = "", record: bool = True
+    ) -> bytes:
         """Non-blocking single-slot coalesced HID flush (zero thread overhead in Mock mode)."""
-        if self._yield_active:
+        clean_now = _yield_policy.validate_now(now)
+        if self._policy.yield_active:
             return b""
         if self.is_mock:
-            return self.flush_output(now=now, note=note)
-        return await self._async_flusher.flush(now=now, note=note)
+            return self.flush_output(now=clean_now, note=note, record=record)
+        return await self._async_flusher.flush(now=clean_now, note=note, record=record)
 
     def _schedule_bg_flush(self, *, note: str) -> None:
-        if self._yield_active:
-            return
-        if self.is_mock or not self._async_flusher.schedule_background(note=note):
+        if not self._policy.yield_active and (
+            self.is_mock or not self._async_flusher.schedule_background(note=note)
+        ):
             self._flush_output_safe(note=note)
 
     def apply_trigger(
         self, side: TriggerSide, effect: TriggerEffect, *, source: PrioritySource = "MANUAL_LAB",
         ttl_seconds: float | None = None, now: float | None = None,
     ) -> bytes:
-        """Validate and apply an adaptive trigger effect on the specified arbitration layer."""
-        effect.encode()  # Enforce opcode firewall before updating state
+        clean_side = _yield_policy.validate_trigger_side(side)
+        clean_src = _yield_policy.validate_priority_source(source)
+        clean_ttl = _yield_policy.validate_ttl(ttl_seconds)
+        clean_now = _yield_policy.validate_now(now)
+        effect.encode()
         patch = (
-            OutputCommand(left_trigger=effect)
-            if side == "left"
+            OutputCommand(left_trigger=effect) if clean_side == "left"
             else OutputCommand(right_trigger=effect)
         )
-        self._arbiter.update_layer(source, patch, ttl_seconds=ttl_seconds, now=now)
-        return self.flush_output(now=now, note=f"{side}:{effect.mode}")
+        self._arbiter.update_layer(clean_src, patch, ttl_seconds=clean_ttl, now=clean_now)
+        return self.flush_output(now=clean_now, note=f"{clean_side}:{effect.mode}")
 
     def apply_manual_command(
         self, command: OutputCommand, *, label: str = "manual_lab",
         explicit_led_brightness: bool | None = None, now: float | None = None,
     ) -> bytes:
-        """Apply a manual Trigger Lab / RGB / rumble command."""
+        clean_now = _yield_policy.validate_now(now)
         self._arbiter.update_layer(
             "MANUAL_LAB", command, label=label,
-            explicit_led_brightness=explicit_led_brightness, now=now,
+            explicit_led_brightness=explicit_led_brightness, now=clean_now,
         )
-        return self.flush_output(now=now, note=label)
+        return self.flush_output(now=clean_now, note=label)
 
     def clear_manual_override(self, *, now: float | None = None) -> bytes:
-        """Clear manual Trigger Lab overrides so active profile takes over."""
+        clean_now = _yield_policy.validate_now(now)
         self._arbiter.clear_layer("MANUAL_LAB")
-        return self.flush_output(now=now, note="clear_manual")
+        return self.flush_output(now=clean_now, note="clear_manual")
 
     def apply_mod_command(
         self, command: OutputCommand, *, ttl_seconds: float = 5.0, label: str = "dsx_udp",
         explicit_led_brightness: bool | None = None, now: float | None = None,
     ) -> bytes:
-        """Apply a high-priority MOD_UDP override (e.g., from DSX UDP 6969)."""
+        clean_ttl = _yield_policy.validate_ttl(ttl_seconds)
+        clean_now = _yield_policy.validate_now(now)
         self._arbiter.update_layer(
-            "MOD_UDP", command, label=label, ttl_seconds=ttl_seconds,
-            explicit_led_brightness=explicit_led_brightness, now=now,
+            "MOD_UDP", command, label=label, ttl_seconds=clean_ttl,
+            explicit_led_brightness=explicit_led_brightness, now=clean_now,
         )
-        return self.flush_output(now=now, note=label)
+        return self.flush_output(now=clean_now, note=label)
 
     def reset_mod_override(self, *, now: float | None = None) -> bytes:
-        """Clear MOD_UDP override immediately (DSX Instruction Type 7)."""
+        clean_now = _yield_policy.validate_now(now)
         self._arbiter.clear_layer("MOD_UDP")
-        return self.flush_output(now=now, note="dsx_reset")
+        return self.flush_output(now=clean_now, note="dsx_reset")
 
     def select_profile(self, profile_id: str, *, now: float | None = None) -> ProfileConfigModel:
-        """Set the active DEFAULT profile and clear manual overrides."""
+        clean_now = _yield_policy.validate_now(now)
         profile = self._profiles.get(profile_id)
-        self._arbiter.set_layer("DEFAULT", profile.to_output_command(), label=profile.id, now=now)
-        self._arbiter.clear_layer("MANUAL_LAB")
-        self.flush_output(now=now, note=f"profile:{profile.id}")
+        self._arbiter.select_default_profile(
+            profile.to_output_command(), label=profile.id, now=clean_now
+        )
+        self.flush_output(now=clean_now, note=f"profile:{profile.id}")
         return profile
 
     def save_custom_profile(self, profile: ProfileConfigModel) -> ProfileConfigModel:
@@ -521,16 +400,7 @@ class DualSenseWorkbenchEngine:
         return self._profiles.list_profiles()
 
     def set_auto_profile_enabled(self, enabled: bool) -> None:
-        self._auto_profile_enabled = enabled
-        if not enabled:
-            self._arbiter.clear_layer("GAME_PROFILE")
-            self._active_game = None
-            if self._yield_active:
-                self._yield_active = False
-                self._yield_reason = ""
-                if self._live_haptics.get_status().running:
-                    self._mute_usb_speaker_for_haptics()
-                self._live_haptics.set_paused(False, reason="")
+        if self._policy.set_auto_profile_enabled(enabled):
             self._flush_output_safe(note="auto_profile_disabled")
 
     def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig:
@@ -539,15 +409,15 @@ class DualSenseWorkbenchEngine:
         return updated
 
     def start_live_haptics(self, sink_mode: LiveSinkMode = "auto") -> LiveHapticsStatus:
-        """Start dual-mode live Audio-to-Haptics (USB 4-ch WASAPI, BT 0x32 TLV, or Mock)."""
-        return self._audio.start_live_haptics(
-            self._live_haptics, self._transport, sink_mode=sink_mode,
-            connection_mode=self.effective_connection_mode,
-            yield_active=self._yield_active, yield_reason=self._yield_reason,
-        )
+        with self._policy.lock:
+            tx, mode, is_mock = self._tx_context()
+            return self._audio.start_live_haptics(
+                self._live_haptics, tx, sink_mode=sink_mode, connection_mode=mode,
+                yield_active=self._policy.yield_active, yield_reason=self._policy.yield_reason,
+                is_mock=is_mock, is_yielding=self._policy.is_yielding, flush_lock=self._flush_lock,
+            )
 
     def stop_live_haptics(self) -> LiveHapticsStatus:
-        """Stop live Audio-to-Haptics worker cleanly."""
         self._audio.reset_live_a2t_cursor()
         return self._live_haptics.stop()
 
@@ -555,30 +425,26 @@ class DualSenseWorkbenchEngine:
         return self._live_haptics.get_status()
 
     def _handle_telemetry_frame(self, frame: TelemetryFrame, cmd: OutputCommand) -> None:
-        label = f"telemetry:{frame.source}" + ("" if frame.is_race_on else ":paused")
-        # Hold explicit 'off' triggers while paused so non-repeating pause sources
-        # never fall back to heavy racing_sim profile; cleared on stop/resume/game switch.
-        self._arbiter.set_layer(
-            "TELEMETRY", cmd, label=label, ttl_seconds=(1.5 if frame.is_race_on else None)
-        )
-        resolved = self._arbiter.resolve()
-        rc = resolved.command
-        stop_motor = (
-            self._motors_active
-            and rc.motor_left == 0
-            and rc.motor_right == 0
-            and not rc.enable_rumble
-        )
-        if self._last_sent_command is not None and rc == self._last_sent_command and not stop_motor:
-            return
-        self._schedule_bg_flush(note=label)
+        with self._policy.lock:
+            if self._policy.yield_active:
+                return
+            label = f"telemetry:{frame.source}" + ("" if frame.is_race_on else ":paused")
+            self._arbiter.set_layer(
+                "TELEMETRY", cmd, label=label, ttl_seconds=(1.5 if frame.is_race_on else None)
+            )
+            rc = self._arbiter.resolve().command
+        with self._flush_lock:
+            unchanged = (
+                self._last_sent_command is not None and rc == self._last_sent_command
+                and not self._needs_stop_rumble_locked(rc)
+            )
+        if not unchanged:
+            self._schedule_bg_flush(note=label)
 
     async def start_telemetry(self) -> dict[str, Any]:
-        """Start Forza / F1 / AC / AC EVO / BeamNG telemetry receivers."""
         return await self._telemetry.start()
 
     async def stop_telemetry(self) -> dict[str, Any]:
-        """Stop racing telemetry receivers and release TELEMETRY trigger layer."""
         await self._telemetry.stop()
         self._arbiter.clear_layer("TELEMETRY")
         await self._flush_output_async_safe(note="telemetry_stop")
@@ -587,7 +453,6 @@ class DualSenseWorkbenchEngine:
     def simulate_telemetry(
         self, source: TelemetrySource = "forza", **kwargs: Any
     ) -> dict[str, Any]:
-        """Inject a simulated racing telemetry frame into the engine."""
         frame, _cmd = self._telemetry.simulate_frame(source, **kwargs)
         return {"frame": frame.to_dict(), "status": self._telemetry.get_status()}
 
@@ -598,38 +463,35 @@ class DualSenseWorkbenchEngine:
         return self._audio.update_mic_dsp_config(config)
 
     def process_base64_haptic_audio(self, b64_payload: str) -> dict[str, Any]:
-        """Decode base64 WAV/PCM (DSX Type 10), run DSP, and dispatch bounded live playback."""
+        tx, mode, is_mock = self._tx_context()
         return self._audio.process_type10_for_transport(
-            b64_payload, self._transport, connection_mode=self.effective_connection_mode,
-            yield_active=self._yield_active, is_mock=self.is_mock,
+            b64_payload, tx, connection_mode=mode, yield_active=self._policy.yield_active,
+            is_mock=is_mock, is_yielding=self._policy.is_yielding,
         )
 
     def run_haptics_pipeline(
         self, stereo_frames: Sequence[tuple[float, float]],
         *, rumble_left: int = 0, rumble_right: int = 0,
     ) -> dict[str, Any]:
-        """Run stereo frames + rumble through 4-ch PCM & BT 3kHz TLV in one pass."""
         return self._audio.run_haptics_pipeline(
             stereo_frames, rumble_left=rumble_left, rumble_right=rumble_right
         )
 
     def run_mic_dsp_test(self, samples: Sequence[float]) -> dict[str, Any]:
-        """Process mono 48kHz samples through Click-Proof Mic DSP and report telemetry."""
         return self._audio.run_mic_dsp_test(samples)
 
     def run_channel_test(
         self, target: ChannelTestTarget, *, duration_ms: int = 350,
         gain: float = 0.6, frequency_hz: float | None = None,
     ) -> dict[str, Any]:
-        """Run an isolated VCM or USB speaker channel test on the active transport."""
+        tx, mode, is_mock = self._tx_context()
         return self._audio.run_channel_test_for_transport(
-            target, self._transport, connection_mode=self.effective_connection_mode,
-            yield_active=self._yield_active, is_mock=self.is_mock,
-            duration_ms=duration_ms, gain=gain, frequency_hz=frequency_hz,
+            target, tx, connection_mode=mode, yield_active=self._policy.yield_active,
+            is_mock=is_mock, duration_ms=duration_ms, gain=gain, frequency_hz=frequency_hz,
+            is_yielding=self._policy.is_yielding,
         )
 
     def get_audio_trigger_status(self, *, now: float | None = None) -> dict[str, Any]:
-        """Return opt-in Audio-to-Trigger recoil status and guardrail metadata."""
         return self._audio.get_audio_trigger_status(
             connection_mode=self.effective_connection_mode, now=now
         )
@@ -637,7 +499,6 @@ class DualSenseWorkbenchEngine:
     def update_audio_trigger_config(
         self, patch: dict[str, Any], *, now: float | None = None
     ) -> dict[str, Any]:
-        """Update opt-in Audio-to-Trigger config; disabling clears AUDIO_TRIGGER immediately."""
         return self._audio.update_audio_trigger_layer(
             self._arbiter, patch, connection_mode=self.effective_connection_mode,
             flush_cb=lambda note: self._flush_output_safe(now=now, note=note), now=now,
@@ -646,18 +507,17 @@ class DualSenseWorkbenchEngine:
     def evaluate_audio_trigger_sample(
         self, rms: float, peak: float, *, now: float | None = None
     ) -> dict[str, Any]:
-        """Evaluate an audio RMS/peak sample into the AUDIO_TRIGGER layer with TTL auto-release."""
         return self._audio.evaluate_audio_trigger_layer(
             self._arbiter, rms, peak, connection_mode=self.effective_connection_mode,
-            yield_active=self._yield_active,
-            flush_cb=lambda note: self._flush_output_safe(now=now, note=note), now=now,
+            yield_active=self._policy.yield_active, now=now, is_yielding=self._policy.is_yielding,
+            flush_cb=lambda note: self._flush_output_safe(now=now, note=note),
+            policy_lock=self._policy.lock,
         )
 
     def start_recording(self, name: str = "trigger_session") -> dict[str, Any]:
-        self._recorder.start(name)
-        resolved = self._arbiter.resolve()
-        self._recorder.capture(resolved.command, note="start")
-        return {"recording": True, "name": name}
+        sanitized = self._recorder.start(name)
+        self._recorder.capture(self._arbiter.resolve().command, note="start")
+        return {"recording": True, "name": sanitized}
 
     def stop_recording(self) -> TriggerRecording:
         return self._recorder.stop()
@@ -668,88 +528,69 @@ class DualSenseWorkbenchEngine:
     def get_last_recording(self) -> TriggerRecording | None:
         return self._recorder.last_recording
 
+    def _are_motors_active(self) -> bool:
+        with self._flush_lock:
+            return self._motors_active
+
     async def replay_recording(self, *, speed: float = 1.0) -> int:
-        """Replay the last captured/loaded TriggerRecording into MANUAL_LAB (serialized)."""
-        rec = self._recorder.last_recording
-        if rec is None or not rec.frames:
-            return 0
-        safe_speed = speed if math.isfinite(speed) else 1.0
-        clamped_speed = max(0.1, min(10.0, safe_speed))
-        total_sleep_s = rec.duration_ms / 1000.0 / clamped_speed
-        if total_sleep_s > MAX_REPLAY_CUMULATIVE_SLEEP_S:
-            raise ValueError(
-                f"Replay duration ({total_sleep_s:.1f}s) exceeds cap "
-                f"({MAX_REPLAY_CUMULATIVE_SLEEP_S:.0f}s); increase replay speed"
-            )
-        async with self._replay_lock:
-            prev_ms = 0
-            played = 0
-            label = f"replay:{rec.name}"
-            for frame in rec.frames:
-                delta_s = max(0.0, (frame.offset_ms - prev_ms) / 1000.0) / clamped_speed
-                if delta_s > 0:
-                    await asyncio.sleep(delta_s)
-                prev_ms = frame.offset_ms
-                self._arbiter.update_layer("MANUAL_LAB", frame.to_output_command(), label=label)
-                await self.flush_output_async(note=label)
-                played += 1
-            return played
+        return await self._replayer.replay(
+            self._recorder.last_recording, speed=speed, is_yielding=self._policy.is_yielding,
+            set_manual_layer=lambda c, lbl: self._arbiter.set_layer("MANUAL_LAB", c, label=lbl),
+            clear_manual_if_label=lambda lbl: self._arbiter.clear_layer_if_label("MANUAL_LAB", lbl),
+            are_motors_active=self._are_motors_active,
+            flush_async=lambda lbl: self.flush_output_async(note=lbl, record=False),
+            flush_async_safe=lambda lbl: self._flush_output_async_safe(note=lbl, record=False),
+            flush_sync_safe=lambda lbl: self._flush_output_safe(note=lbl, record=False),
+        )
 
     def set_mock_input(self, **kwargs: Any) -> InputState:
-        """Update simulated input controls when running on MockDualSenseTransport."""
-        if not isinstance(self._transport, MockDualSenseTransport):
+        tx = self._transport
+        if not isinstance(tx, MockDualSenseTransport):
             raise RuntimeError("Simulated input controls are only available in Mock mode")
-        updated = self._transport.set_simulated_input(**kwargs)
-        self._latest_input = updated
+        updated = tx.set_simulated_input(**kwargs)
+        with self._flush_lock:
+            if self._transport is tx:
+                self._latest_input = updated
         return updated
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
-        self._subscribers.add(queue)
-        return queue
+        return self._broadcaster.subscribe()
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
-        self._subscribers.discard(queue)
+        self._broadcaster.unsubscribe(queue)
 
     def _broadcast(self, snapshot: dict[str, Any]) -> None:
-        for queue in list(self._subscribers):
-            if queue.full():
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()
-            with contextlib.suppress(asyncio.QueueFull):
-                queue.put_nowait(snapshot)
+        self._broadcaster.broadcast(snapshot)
 
     @property
     def game_catalog(self) -> tuple[GameMetadata, ...]:
-        """Return the currently active game detection catalog."""
         return self._detector.catalog
 
     def reload_game_catalog(self, catalog: tuple[GameMetadata, ...]) -> None:
-        """Hot-reload the active game catalog without restarting the engine."""
         self._detector.update_catalog(catalog)
 
     def get_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
-        """Produce a complete immutable JSON-serializable state snapshot."""
-        mode = self.effective_connection_mode
-        arb_meta = {
-            "auto_profile_enabled": self._auto_profile_enabled,
-            "foreground_exe": self._foreground_exe,
-            "active_game": self._active_game,
-            "connection_mode": mode,
-            "yield_active": self._yield_active,
-            "yield_reason": self._yield_reason,
-            "force_override_native": self._force_override_native,
-            "direct_hid_yield_games": self._direct_hid_yield_games,
-        }
+        """Produce a complete immutable strict-JSON-serializable state snapshot."""
+        clean_now = _yield_policy.validate_now(now)
+        with self._flush_lock:
+            tx = self._transport
+            device_info, connected = tx.device_info, tx.is_connected
+            is_mock = isinstance(tx, MockDualSenseTransport)
+            latest_input, tx_count, last_raw_tx = (
+                self._latest_input, self._tx_count, self._last_raw_tx,
+            )
+        mode = self._policy.effective_connection_mode(tx)
         return build_engine_snapshot(
             timestamp=round(time.time(), 3), cache=self._snapshot_cache,
-            device_info=self._transport.device_info, connected=self._transport.is_connected,
-            is_mock=self.is_mock, latest_input=self._latest_input,
-            resolved=self._arbiter.resolve(now=now), arbitration_meta=arb_meta,
-            tx_count=self._tx_count, last_raw_tx=self._last_raw_tx,
+            device_info=device_info, connected=connected, is_mock=is_mock,
+            latest_input=latest_input, resolved=self._arbiter.resolve(now=clean_now),
+            arbitration_meta=self._policy.snapshot_meta(connection_mode=mode),
+            tx_count=tx_count, last_raw_tx=last_raw_tx,
             audio_snapshot=self._audio.serialize_audio_snapshot(
                 self._snapshot_cache, self._live_haptics.get_status()
             ),
-            audio_trigger=self._audio.get_audio_trigger_snapshot(connection_mode=mode, now=now),
+            audio_trigger=self._audio.get_audio_trigger_snapshot(
+                connection_mode=mode, now=clean_now
+            ),
             telemetry=self._telemetry.get_status(), recorder=self._recorder,
         )

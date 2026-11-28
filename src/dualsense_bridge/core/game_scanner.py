@@ -7,14 +7,20 @@ STRICT SAFETY GUARANTEE:
 
 from __future__ import annotations
 
-import json
 import logging
+import os
 import pathlib
 import re
 import sys
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from dualsense_bridge.core._fs_guard import (
+    has_reparse_segment,
+    is_symlink_or_reparse,
+    loads_strict_json,
+    read_bounded_regular_text,
+)
 from dualsense_bridge.core.game_detector import GAME_CATALOG, GameMetadata
 
 logger = logging.getLogger(__name__)
@@ -22,6 +28,7 @@ logger = logging.getLogger(__name__)
 LauncherKind = Literal["steam", "epic", "rockstar"]
 
 _VDF_KV_RE = re.compile(r'"((?:\\.|[^"\\])+)"\s+"((?:\\.|[^"\\])*)"')
+_VDF_TOKEN_RE = re.compile(r'"((?:\\.|[^"\\])*)"|(\{)|(\})')
 _VDF_UNESCAPE_RE = re.compile(r'\\(["\\])')
 MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024  # 4 MiB read cap for VDF/ACF/Epic manifests
 _DEFAULT_EPIC_MANIFEST_DIR = pathlib.Path(
@@ -59,20 +66,93 @@ _EXE_SUBPATH_PATTERNS: tuple[str, ...] = (
     "*/Binaries/Win64/{exe}",
     "*/*/Win64/{exe}",
 )
+_WILDCARD_EXE_PATTERNS: tuple[str, ...] = (
+    "*/*.exe",
+    "bin/*/*.exe",
+    "Bin/*/*.exe",
+    "*/Binaries/Win64/*.exe",
+    "*/*/Win64/*.exe",
+)
+
+
+def _is_safe_regular_candidate(root: pathlib.Path, candidate: pathlib.Path) -> bool:
+    try:
+        rel = candidate.relative_to(root)
+        if has_reparse_segment(root, rel):
+            return False
+        return candidate.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_glob(base: pathlib.Path, pattern: str) -> list[pathlib.Path]:
+    try:
+        return list(base.glob(pattern))
+    except OSError:
+        return []
 
 
 def _find_matching_exe(install_dir: pathlib.Path, exe_names: tuple[str, ...]) -> str | None:
-    if not install_dir.exists() or not install_dir.is_dir():
+    try:
+        if is_symlink_or_reparse(install_dir) or not install_dir.is_dir():
+            return None
+    except OSError:
         return None
     for exe in exe_names:
-        if (install_dir / exe).is_file():
+        if _is_safe_regular_candidate(install_dir, install_dir / exe):
             return exe
-    # Bounded multi-layout check (handles bin/x64, Bin/Win64*, and UE */Binaries/Win64)
     for pattern in _EXE_SUBPATH_PATTERNS:
         for exe in exe_names:
-            for candidate in install_dir.glob(pattern.format(exe=exe)):
-                if candidate.is_file():
+            for candidate in _safe_glob(install_dir, pattern.format(exe=exe)):
+                if _is_safe_regular_candidate(install_dir, candidate):
                     return exe
+    return None
+
+
+def _match_exe_against_catalog(
+    install_dir: pathlib.Path,
+    candidate: pathlib.Path,
+    by_exe: dict[str, GameMetadata],
+) -> tuple[GameMetadata, str] | None:
+    game = by_exe.get(candidate.name.lower())
+    if game is None or not _is_safe_regular_candidate(install_dir, candidate):
+        return None
+    low = candidate.name.lower()
+    canonical = next((e for e in game.exe_names if e.lower() == low), candidate.name)
+    return game, canonical
+
+
+def _scan_root_dir_exes(
+    install_dir: pathlib.Path,
+    by_exe: dict[str, GameMetadata],
+) -> tuple[GameMetadata, str] | None:
+    try:
+        with os.scandir(install_dir) as entries:
+            names = [e.path for e in entries if e.name.lower().endswith(".exe")]
+    except OSError:
+        return None
+    for path_str in names:
+        hit = _match_exe_against_catalog(install_dir, pathlib.Path(path_str), by_exe)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _scan_dir_for_catalog_exe(
+    install_dir: pathlib.Path,
+    by_exe: dict[str, GameMetadata],
+) -> tuple[GameMetadata, str] | None:
+    """Scan bounded install_dir layouts once and match .exe filenames in O(1)."""
+    if is_symlink_or_reparse(install_dir):
+        return None
+    root_hit = _scan_root_dir_exes(install_dir, by_exe)
+    if root_hit is not None:
+        return root_hit
+    for pattern in _WILDCARD_EXE_PATTERNS:
+        for candidate in _safe_glob(install_dir, pattern):
+            hit = _match_exe_against_catalog(install_dir, candidate, by_exe)
+            if hit is not None:
+                return hit
     return None
 
 
@@ -89,17 +169,15 @@ def _discover_steam_roots() -> list[pathlib.Path]:
                 with winreg.OpenKey(hive, subkey) as key:
                     raw_path, _ = winreg.QueryValueEx(key, val_name)
             except OSError as exc:
-                logger.debug("Steam registry lookup skipped (%s): %s", subkey, exc)
+                logger.debug("Steam registry lookup skipped (%s)", type(exc).__name__)
                 continue
-            p = _validate_local_abs_dir_str(str(raw_path))
-            if p is not None and p.exists() and p not in roots:
+            p = _resolve_local_dir(str(raw_path))
+            if p is not None and p not in roots:
                 roots.append(p)
-    for fallback in (
-        pathlib.Path(r"C:\Program Files (x86)\Steam"),
-        pathlib.Path(r"C:\Program Files\Steam"),
-    ):
-        if fallback.exists() and fallback not in roots:
-            roots.append(fallback)
+    for fallback in (r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"):
+        p = _resolve_local_dir(fallback)
+        if p is not None and p not in roots:
+            roots.append(p)
     return roots
 
 
@@ -121,12 +199,12 @@ def _validate_local_abs_dir_str(raw: str) -> pathlib.Path | None:
 
 
 def _resolve_local_dir(raw: str) -> pathlib.Path | None:
-    """Validate and resolve a local existing directory, blocking UNC/device/relative paths."""
+    """Validate and resolve a local non-symlink/junction directory without SMB/UNC egress."""
     candidate = _validate_local_abs_dir_str(raw)
     if candidate is None:
         return None
     try:
-        if not candidate.exists():
+        if is_symlink_or_reparse(candidate) or not candidate.exists():
             return None
         resolved = candidate.resolve()
         if str(resolved).replace("/", "\\").startswith("\\\\") or not resolved.is_dir():
@@ -137,25 +215,50 @@ def _resolve_local_dir(raw: str) -> pathlib.Path | None:
 
 
 def _read_manifest_text(path: pathlib.Path, *, max_bytes: int = MAX_MANIFEST_BYTES) -> str:
-    """Read a UTF-8 launcher manifest file with a strict 4 MiB safety cap."""
-    if path.stat().st_size > max_bytes:
-        raise ValueError(f"Manifest {path.name} exceeds {max_bytes}-byte safety cap")
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    if len(text.encode("utf-8", errors="ignore")) > max_bytes:
-        raise ValueError(f"Manifest {path.name} exceeds {max_bytes}-byte safety cap")
-    return text
+    """Read a regular non-symlink UTF-8 launcher manifest with a strict 4 MiB cap."""
+    return read_bounded_regular_text(
+        path, max_bytes=max_bytes, encoding="utf-8", errors="ignore"
+    )
+
+
+def _parse_top_level_vdf_kv(text: str) -> dict[str, str]:
+    """Extract first-seen depth-1 key-value pairs so nested ACF blocks never overwrite them."""
+    kv: dict[str, str] = {}
+    depth = 0
+    pending_key: str | None = None
+    for m in _VDF_TOKEN_RE.finditer(text):
+        quoted, open_b, close_b = m.groups()
+        if open_b is not None:
+            depth += 1
+            pending_key = None
+            continue
+        if close_b is not None:
+            depth = max(0, depth - 1)
+            pending_key = None
+            continue
+        if quoted is None or depth != 1:
+            continue
+        if pending_key is None:
+            pending_key = _unescape_vdf(quoted).lower()
+        else:
+            kv.setdefault(pending_key, _unescape_vdf(quoted))
+            pending_key = None
+    return kv
 
 
 def _parse_steam_library_dirs(steam_root: pathlib.Path) -> list[pathlib.Path]:
     dirs: list[pathlib.Path] = [steam_root]
-    seen_resolved: set[pathlib.Path] = {steam_root.resolve()}
-    vdf_path = steam_root / "steamapps" / "libraryfolders.vdf"
-    if not vdf_path.is_file():
-        return dirs
     try:
+        seen_resolved: set[pathlib.Path] = {steam_root.resolve()}
+    except OSError:
+        return dirs
+    vdf_path = steam_root / "steamapps" / "libraryfolders.vdf"
+    try:
+        if is_symlink_or_reparse(vdf_path) or not vdf_path.is_file():
+            return dirs
         text = _read_manifest_text(vdf_path)
     except (OSError, ValueError) as exc:
-        logger.debug("Could not read Steam libraryfolders.vdf at %s: %s", vdf_path, exc)
+        logger.debug("Could not read Steam libraryfolders.vdf (%s)", type(exc).__name__)
         return dirs
     for key, val in _VDF_KV_RE.findall(text):
         if key.lower() == "path" and val:
@@ -179,6 +282,24 @@ def _validate_steam_installdir(raw: str) -> pathlib.Path | None:
     return pathlib.Path(*parts)
 
 
+def _resolve_steam_game_dir(
+    common_root: pathlib.Path, rel_dir: pathlib.Path
+) -> pathlib.Path | None:
+    if has_reparse_segment(common_root, rel_dir):
+        return None
+    try:
+        full_dir = (common_root / rel_dir).resolve()
+        if (
+            full_dir.is_relative_to(common_root)
+            and full_dir != common_root
+            and full_dir.is_dir()
+        ):
+            return full_dir
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _parse_steam_acf(
     acf: pathlib.Path,
     common_root: pathlib.Path,
@@ -186,35 +307,19 @@ def _parse_steam_acf(
     seen_ids: set[str],
 ) -> InstalledGame | None:
     try:
-        kv = {
-            k.lower(): _unescape_vdf(v)
-            for k, v in _VDF_KV_RE.findall(_read_manifest_text(acf))
-        }
+        kv = _parse_top_level_vdf_kv(_read_manifest_text(acf))
         appid = int(kv.get("appid", "0"))
     except (OSError, ValueError) as exc:
-        logger.debug("Skipping unreadable Steam ACF %s: %s", acf.name, exc)
+        logger.debug("Skipping unreadable Steam ACF %s (%s)", acf.name, type(exc).__name__)
         return None
     game = by_appid.get(appid)
     installdir = kv.get("installdir", "").strip()
     if game is None or not installdir or game.game_id in seen_ids:
         return None
     rel_dir = _validate_steam_installdir(installdir)
-    valid_dir = False
-    full_dir = common_root
-    if rel_dir is not None:
-        try:
-            full_dir = (common_root / rel_dir).resolve()
-            valid_dir = (
-                full_dir.is_relative_to(common_root)
-                and full_dir != common_root
-                and full_dir.is_dir()
-            )
-        except (OSError, ValueError):
-            valid_dir = False
-    if not valid_dir:
-        logger.warning(
-            "Skipping invalid or out-of-root Steam installdir %r in %s", installdir, acf.name
-        )
+    full_dir = _resolve_steam_game_dir(common_root, rel_dir) if rel_dir is not None else None
+    if full_dir is None:
+        logger.warning("Skipping invalid or out-of-root Steam installdir in %s", acf.name)
         return None
     seen_ids.add(game.game_id)
     return InstalledGame(
@@ -227,6 +332,20 @@ def _parse_steam_acf(
     )
 
 
+def _resolve_safe_common_root(steamapps: pathlib.Path) -> pathlib.Path | None:
+    if is_symlink_or_reparse(steamapps):
+        return None
+    try:
+        if not steamapps.is_dir():
+            return None
+        common_cand = steamapps / "common"
+        if is_symlink_or_reparse(common_cand):
+            return None
+        return common_cand.resolve()
+    except OSError:
+        return None
+
+
 def scan_steam_libraries(
     catalog: tuple[GameMetadata, ...] = GAME_CATALOG,
     *,
@@ -234,17 +353,19 @@ def scan_steam_libraries(
 ) -> list[InstalledGame]:
     """Scan local Steam libraryfolders.vdf & appmanifest_*.acf (strictly read-only)."""
     by_appid = {g.steam_app_id: g for g in catalog if g.steam_app_id is not None}
-    roots = _discover_steam_roots() if steam_roots is None else steam_roots
+    raw_roots = _discover_steam_roots() if steam_roots is None else steam_roots
     found: list[InstalledGame] = []
     seen_ids: set[str] = set()
-
-    for root in roots:
-        for lib_dir in _parse_steam_library_dirs(root):
+    for raw_root in raw_roots:
+        safe_root = _resolve_local_dir(str(raw_root))
+        if safe_root is None:
+            continue
+        for lib_dir in _parse_steam_library_dirs(safe_root):
             steamapps = lib_dir / "steamapps"
-            if not steamapps.is_dir():
+            common_root = _resolve_safe_common_root(steamapps)
+            if common_root is None:
                 continue
-            common_root = (steamapps / "common").resolve()
-            for acf in sorted(steamapps.glob("appmanifest_*.acf")):
+            for acf in sorted(_safe_glob(steamapps, "appmanifest_*.acf")):
                 item = _parse_steam_acf(acf, common_root, by_appid, seen_ids)
                 if item is not None:
                     found.append(item)
@@ -253,14 +374,15 @@ def scan_steam_libraries(
 
 def _parse_epic_item(
     item_file: pathlib.Path,
-    catalog: tuple[GameMetadata, ...],
     by_exe: dict[str, GameMetadata],
     seen_ids: set[str],
 ) -> InstalledGame | None:
     try:
-        data = json.loads(_read_manifest_text(item_file))
+        data = loads_strict_json(_read_manifest_text(item_file), max_depth=16)
     except (OSError, ValueError, RecursionError) as exc:
-        logger.debug("Skipping unreadable Epic manifest %s: %s", item_file.name, exc)
+        logger.debug(
+            "Skipping unreadable Epic manifest %s (%s)", item_file.name, type(exc).__name__
+        )
         return None
     if not isinstance(data, dict):
         logger.warning("Skipping non-object Epic manifest %s", item_file.name)
@@ -276,11 +398,13 @@ def _parse_epic_item(
         else ""
     )
     game = by_exe.get(launch_exe)
+    exe_found: str | None = None
     if game is None:
-        for candidate_game in catalog:
-            if _find_matching_exe(loc_path, candidate_game.exe_names):
-                game = candidate_game
-                break
+        hit = _scan_dir_for_catalog_exe(loc_path, by_exe)
+        if hit is not None:
+            game, exe_found = hit
+    else:
+        exe_found = _find_matching_exe(loc_path, game.exe_names) or (launch_exe or None)
     if game is None or game.game_id in seen_ids:
         return None
     seen_ids.add(game.game_id)
@@ -289,7 +413,7 @@ def _parse_epic_item(
         title=game.title,
         launcher="epic",
         install_dir=str(loc_path),
-        exe_found=_find_matching_exe(loc_path, game.exe_names) or (launch_exe or None),
+        exe_found=exe_found,
         recommended_mods=game.recommended_mods,
     )
 
@@ -301,13 +425,14 @@ def scan_epic_manifests(
 ) -> list[InstalledGame]:
     """Scan local Epic Games Launcher .item JSON manifests (strictly read-only)."""
     target_dir = _DEFAULT_EPIC_MANIFEST_DIR if manifests_dir is None else manifests_dir
-    if not target_dir.is_dir():
+    safe_dir = _resolve_local_dir(str(target_dir))
+    if safe_dir is None:
         return []
     by_exe = {exe.lower(): g for g in catalog for exe in g.exe_names}
     found: list[InstalledGame] = []
     seen_ids: set[str] = set()
-    for item_file in sorted(target_dir.glob("*.item")):
-        item = _parse_epic_item(item_file, catalog, by_exe, seen_ids)
+    for item_file in sorted(_safe_glob(safe_dir, "*.item")):
+        item = _parse_epic_item(item_file, by_exe, seen_ids)
         if item is not None:
             found.append(item)
     return found
@@ -324,10 +449,10 @@ def _discover_rockstar_folders() -> dict[str, pathlib.Path]:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as key:
                 folder, _ = winreg.QueryValueEx(key, "InstallFolder")
         except OSError as exc:
-            logger.debug("Rockstar registry lookup skipped (%s): %s", subkey, exc)
+            logger.debug("Rockstar registry lookup skipped (%s)", type(exc).__name__)
             continue
-        p = _validate_local_abs_dir_str(str(folder))
-        if p is not None and p.is_dir():
+        p = _resolve_local_dir(str(folder))
+        if p is not None:
             folders[game_id] = p
     return folders
 
@@ -346,8 +471,8 @@ def scan_rockstar_installs(
     found: list[InstalledGame] = []
     for game_id, folder in candidates.items():
         game = by_id.get(game_id)
-        safe_folder = _validate_local_abs_dir_str(str(folder)) if game is not None else None
-        if game is None or safe_folder is None or not safe_folder.is_dir():
+        safe_folder = _resolve_local_dir(str(folder)) if game is not None else None
+        if game is None or safe_folder is None:
             continue
         found.append(
             InstalledGame(

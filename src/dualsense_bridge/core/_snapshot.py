@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Collection
 from typing import Any
 
 from dualsense_bridge.audio.dsp import MicDspConfig, MicDspTelemetry
@@ -16,6 +18,33 @@ from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
 
 _DEFAULT_TRIGGER = TriggerEffect()
+
+
+def _finite_float(val: object, default: float = 0.0) -> float:
+    """Normalize any numeric value to a strict-JSON finite float (rejecting bool/NaN/Inf)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    try:
+        num = float(val)
+    except OverflowError:
+        return default
+    if not math.isfinite(num):
+        return default
+    return 0.0 if num == 0.0 else num
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return _finite_float(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_value(item) for item in value]
+    return value
 
 
 def device_info_to_dict(info: DeviceInfo) -> dict[str, Any]:
@@ -109,43 +138,43 @@ def loopback_to_dict(cap: LoopbackCapability) -> dict[str, Any]:
 
 
 def haptics_config_to_dict(cfg: HapticsConfig) -> dict[str, Any]:
-    """Serialize HapticsConfig directly."""
+    """Serialize HapticsConfig directly with strict finite-float normalization."""
     return {
         "sample_rate": cfg.sample_rate,
-        "crossover_hz": cfg.crossover_hz,
-        "haptics_gain": cfg.haptics_gain,
-        "speaker_passthrough_gain": cfg.speaker_passthrough_gain,
-        "rumble_vcm_gain": cfg.rumble_vcm_gain,
-        "audio_to_haptics_enabled": cfg.audio_to_haptics_enabled,
-        "rumble_to_vcm_enabled": cfg.rumble_to_vcm_enabled,
+        "crossover_hz": _finite_float(cfg.crossover_hz, 160.0),
+        "haptics_gain": _finite_float(cfg.haptics_gain, 1.0),
+        "speaker_passthrough_gain": _finite_float(cfg.speaker_passthrough_gain, 0.0),
+        "rumble_vcm_gain": _finite_float(cfg.rumble_vcm_gain, 0.7),
+        "audio_to_haptics_enabled": bool(cfg.audio_to_haptics_enabled),
+        "rumble_to_vcm_enabled": bool(cfg.rumble_to_vcm_enabled),
     }
 
 
 def mic_config_to_dict(cfg: MicDspConfig) -> dict[str, Any]:
-    """Serialize MicDspConfig directly."""
+    """Serialize MicDspConfig directly with strict finite-float normalization."""
     return {
         "sample_rate": cfg.sample_rate,
-        "hpf_cutoff_hz": cfg.hpf_cutoff_hz,
-        "hop_ms": cfg.hop_ms,
-        "lookahead_ms": cfg.lookahead_ms,
-        "attack_open_ms": cfg.attack_open_ms,
-        "release_ms": cfg.release_ms,
-        "open_threshold_db": cfg.open_threshold_db,
-        "close_threshold_db": cfg.close_threshold_db,
-        "closed_floor_db": cfg.closed_floor_db,
-        "boost_db": cfg.boost_db,
-        "enabled": cfg.enabled,
+        "hpf_cutoff_hz": _finite_float(cfg.hpf_cutoff_hz, 85.0),
+        "hop_ms": _finite_float(cfg.hop_ms, 5.0),
+        "lookahead_ms": _finite_float(cfg.lookahead_ms, 10.0),
+        "attack_open_ms": _finite_float(cfg.attack_open_ms, 8.0),
+        "release_ms": _finite_float(cfg.release_ms, 120.0),
+        "open_threshold_db": _finite_float(cfg.open_threshold_db, -42.0),
+        "close_threshold_db": _finite_float(cfg.close_threshold_db, -48.0),
+        "closed_floor_db": _finite_float(cfg.closed_floor_db, -30.0),
+        "boost_db": _finite_float(cfg.boost_db, 6.0),
+        "enabled": bool(cfg.enabled),
     }
 
 
 def mic_telemetry_to_dict(tel: MicDspTelemetry) -> dict[str, Any]:
-    """Serialize MicDspTelemetry directly."""
+    """Serialize MicDspTelemetry directly with strict finite-float normalization."""
     return {
-        "input_rms_db": tel.input_rms_db,
-        "output_rms_db": tel.output_rms_db,
-        "gate_gain_db": tel.gate_gain_db,
-        "gate_open": tel.gate_open,
-        "peak_level": tel.peak_level,
+        "input_rms_db": _finite_float(tel.input_rms_db, -120.0),
+        "output_rms_db": _finite_float(tel.output_rms_db, -120.0),
+        "gate_gain_db": _finite_float(tel.gate_gain_db, -30.0),
+        "gate_open": bool(tel.gate_open),
+        "peak_level": _finite_float(tel.peak_level, 0.0),
     }
 
 
@@ -159,7 +188,7 @@ def arbitration_to_dict(
     yield_active: bool,
     yield_reason: str,
     force_override_native: bool,
-    direct_hid_yield_games: set[str],
+    direct_hid_yield_games: Collection[str],
 ) -> dict[str, Any]:
     """Serialize arbitration & yield policy state directly."""
     return {
@@ -212,7 +241,14 @@ class SnapshotOutputCache:
     def serialize_live_haptics(self, status: LiveHapticsStatus) -> dict[str, object]:
         cached_status, cached_dict = self._live_cache
         if status != cached_status:
-            cached_dict = status.to_dict()
+            raw = status.to_dict()
+            cached_dict = {
+                **raw,
+                "rms_left": _finite_float(raw.get("rms_left")),
+                "rms_right": _finite_float(raw.get("rms_right")),
+                "peak_left": _finite_float(raw.get("peak_left")),
+                "peak_right": _finite_float(raw.get("peak_right")),
+            }
             self._live_cache = (status, cached_dict)
         return dict(cached_dict)
 
@@ -223,11 +259,11 @@ class SnapshotOutputCache:
         right_eff = cmd.right_trigger or _DEFAULT_TRIGGER
         left_cached, left_pts = self._left_curve
         if left_cached != left_eff:
-            left_pts = left_eff.sample_force_curve()
+            left_pts = [_finite_float(p) for p in left_eff.sample_force_curve()]
             self._left_curve = (left_eff, left_pts)
         right_cached, right_pts = self._right_curve
         if right_cached != right_eff:
-            right_pts = right_eff.sample_force_curve()
+            right_pts = [_finite_float(p) for p in right_eff.sample_force_curve()]
             self._right_curve = (right_eff, right_pts)
         return {
             "left_trigger": trigger_effect_to_dict(left_eff),
@@ -254,14 +290,8 @@ class SnapshotOutputCache:
 
 
 def audio_trigger_status_copy(status: dict[str, Any]) -> dict[str, Any]:
-    """Return an isolated JSON-serializable copy of an Audio-to-Trigger status dict."""
-    copied = dict(status)
-    cfg = status.get("config")
-    if isinstance(cfg, dict):
-        copied["config"] = dict(cfg)
-    badges = status.get("badges")
-    if isinstance(badges, list):
-        copied["badges"] = list(badges)
+    """Return an isolated strict-JSON copy of an Audio-to-Trigger status dict."""
+    copied: dict[str, Any] = _sanitize_json_value(status)
     return copied
 
 
@@ -282,9 +312,9 @@ def build_engine_snapshot(
     telemetry: dict[str, Any],
     recorder: SessionRecorder,
 ) -> dict[str, Any]:
-    """Assemble the complete JSON-serializable workbench state snapshot."""
+    """Assemble the complete strict-JSON-serializable workbench state snapshot."""
     return {
-        "timestamp": timestamp,
+        "timestamp": _finite_float(timestamp),
         "device": cache.serialize_device(device_info),
         "connected": connected,
         "is_mock": is_mock,
@@ -293,8 +323,8 @@ def build_engine_snapshot(
         "output": cache.serialize_output(
             resolved.command, tx_count=tx_count, last_raw_tx=last_raw_tx
         ),
-        "audio": audio_snapshot,
-        "audio_trigger": audio_trigger,
-        "telemetry": telemetry,
+        "audio": _sanitize_json_value(audio_snapshot),
+        "audio_trigger": audio_trigger_status_copy(audio_trigger),
+        "telemetry": _sanitize_json_value(telemetry),
         "recorder": recorder_to_dict(recorder),
     }

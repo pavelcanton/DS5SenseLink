@@ -1,0 +1,87 @@
+"""Thread-safe, loop-aware snapshot subscriber broadcaster with copy isolation (Layer 3)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import copy
+import threading
+from typing import Any
+
+
+def _push_drop_oldest(queue: asyncio.Queue[dict[str, Any]], payload: dict[str, Any]) -> None:
+    if queue.full():
+        with contextlib.suppress(asyncio.QueueEmpty):
+            queue.get_nowait()
+    with contextlib.suppress(asyncio.QueueFull):
+        queue.put_nowait(payload)
+
+
+class SnapshotBroadcaster:
+    """Thread-safe asyncio.Queue registry with off-loop marshalling and multi-reader isolation."""
+
+    def __init__(self, *, maxsize: int = 16) -> None:
+        self._lock = threading.Lock()
+        self._maxsize = maxsize
+        self._entries: dict[asyncio.Queue[dict[str, Any]], asyncio.AbstractEventLoop | None] = {}
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def __bool__(self) -> bool:
+        with self._lock:
+            return bool(self._entries)
+
+    def queues_snapshot(self) -> set[asyncio.Queue[dict[str, Any]]]:
+        """Return a shallow snapshot set of currently subscribed queues."""
+        with self._lock:
+            return set(self._entries.keys())
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        """Register a bounded queue bound to the caller's running loop (if any)."""
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._maxsize)
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        with self._lock:
+            self._entries[queue] = loop
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        """Remove a subscriber queue cleanly."""
+        with self._lock:
+            self._entries.pop(queue, None)
+
+    def clear(self) -> None:
+        """Drop all subscriber queues (called on engine shutdown)."""
+        with self._lock:
+            self._entries.clear()
+
+    def broadcast(self, snapshot: dict[str, Any]) -> None:
+        """Deliver snapshot to all subscribers with loop-aware marshalling and isolation."""
+        with self._lock:
+            items = list(self._entries.items())
+        if not items:
+            return
+        try:
+            current_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        isolate = len(items) > 1
+        dead: list[asyncio.Queue[dict[str, Any]]] = []
+        for queue, owner_loop in items:
+            payload = copy.deepcopy(snapshot) if isolate else snapshot
+            if owner_loop is not None and owner_loop is not current_loop:
+                if owner_loop.is_closed():
+                    dead.append(queue)
+                    continue
+                with contextlib.suppress(RuntimeError):
+                    owner_loop.call_soon_threadsafe(_push_drop_oldest, queue, payload)
+                continue
+            _push_drop_oldest(queue, payload)
+        if dead:
+            with self._lock:
+                for q in dead:
+                    self._entries.pop(q, None)

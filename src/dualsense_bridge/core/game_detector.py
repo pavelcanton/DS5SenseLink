@@ -13,7 +13,10 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from dualsense_bridge.core._fs_guard import is_windows_reserved_name
+from dualsense_bridge.core.profiles import sanitize_profile_id
 from dualsense_bridge.data import load_json_resource
+from dualsense_bridge.telemetry.models import VALID_TELEMETRY_SOURCES
 
 PassthroughMode = Literal[
     "native_usb_yield",
@@ -23,8 +26,17 @@ PassthroughMode = Literal[
     "dsx_udp",
 ]
 _SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SAFE_MOD_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _SAFE_EXE_NAME_RE = re.compile(r"^[a-zA-Z0-9._ -]{1,128}\.exe$", re.IGNORECASE)
-_ALLOWED_TELEMETRY_SOURCES = frozenset({"forza", "f1", "ac_acc", "ac_evo", "beamng"})
+_ALLOWED_TELEMETRY_SOURCES: frozenset[str] = VALID_TELEMETRY_SOURCES
+
+
+def _has_disallowed_control_char(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF:
+            return True
+    return False
 
 
 class GameCatalogEntry(BaseModel):
@@ -48,18 +60,50 @@ class GameCatalogEntry(BaseModel):
     @field_validator("id")
     @classmethod
     def _validate_id(cls, value: str) -> str:
+        if _has_disallowed_control_char(value):
+            raise ValueError(f"Invalid game id {value!r}: control characters disallowed")
         cleaned = value.strip()
-        if not _SAFE_GAME_ID_RE.match(cleaned):
+        if not _SAFE_GAME_ID_RE.match(cleaned) or is_windows_reserved_name(cleaned):
             raise ValueError(f"Invalid game id {value!r}: expected ^[a-zA-Z0-9_-]{{1,64}}$")
         return cleaned
 
-    @field_validator("title", "category", "profile_id")
+    @field_validator("profile_id")
+    @classmethod
+    def _validate_profile_id(cls, value: str) -> str:
+        return sanitize_profile_id(value)
+
+    @field_validator("title", "category")
     @classmethod
     def _strip_required_text(cls, value: str) -> str:
+        if _has_disallowed_control_char(value):
+            raise ValueError("Text field must not contain control or surrogate characters")
         cleaned = value.strip()
-        if not cleaned or any(ord(ch) < 0x20 for ch in cleaned):
-            raise ValueError("Text field must be non-empty without control characters")
+        if not cleaned:
+            raise ValueError("Text field must be non-empty")
         return cleaned
+
+    @field_validator("notes")
+    @classmethod
+    def _validate_notes(cls, value: str) -> str:
+        if _has_disallowed_control_char(value):
+            raise ValueError("notes must not contain control or surrogate characters")
+        return value
+
+    @field_validator("native_dualsense_usb", "native_dualsense_bt", mode="before")
+    @classmethod
+    def _validate_strict_bool(cls, value: object) -> bool:
+        if type(value) is not bool:
+            raise ValueError(f"Boolean field must be a bool, got {type(value).__name__}")
+        return value
+
+    @field_validator("steam_app_id", mode="before")
+    @classmethod
+    def _validate_steam_app_id(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"steam_app_id must be an int or None, got {type(value).__name__}")
+        return value
 
     @field_validator("exe_names")
     @classmethod
@@ -67,10 +111,12 @@ class GameCatalogEntry(BaseModel):
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in values:
+            if _has_disallowed_control_char(raw):
+                raise ValueError(f"Invalid executable filename: {raw!r}")
             item = raw.strip()
             if not item or "/" in item or "\\" in item or ".." in item or "\x00" in item:
                 raise ValueError(f"Invalid executable filename: {raw!r}")
-            if not _SAFE_EXE_NAME_RE.match(item):
+            if not _SAFE_EXE_NAME_RE.match(item) or is_windows_reserved_name(item):
                 raise ValueError(f"Executable must be a valid .exe basename: {raw!r}")
             low = item.lower()
             if low not in seen:
@@ -78,6 +124,22 @@ class GameCatalogEntry(BaseModel):
                 cleaned.append(item)
         if not cleaned:
             raise ValueError("At least one valid .exe filename is required")
+        return cleaned
+
+    @field_validator("recommended_mods")
+    @classmethod
+    def _validate_recommended_mods(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            if _has_disallowed_control_char(raw):
+                raise ValueError(f"Invalid recommended mod id: {raw!r}")
+            item = raw.strip()
+            if not _SAFE_MOD_ID_RE.match(item) or is_windows_reserved_name(item):
+                raise ValueError(f"Invalid recommended mod id: {raw!r}")
+            if item not in seen:
+                seen.add(item)
+                cleaned.append(item)
         return cleaned
 
     @field_validator("telemetry_source")
@@ -225,7 +287,7 @@ class WindowsProcessProbe:
             buf = ctypes.create_unicode_buffer(buf_len.value)
             if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
                 return None
-            return pathlib.Path(buf.value).name.lower()
+            return pathlib.Path(buf.value).name.lower() or None
         finally:
             kernel32.CloseHandle(handle)
 
@@ -265,6 +327,9 @@ class GameDetector:
     def detect_active_game(self) -> tuple[str | None, GameMetadata | None]:
         """Return (foreground_exe, matched GameMetadata or None)."""
         exe = self._probe.get_foreground_exe()
-        if not exe:
+        if not isinstance(exe, str):
             return None, None
-        return exe.lower(), self._state[1].get(exe.lower())
+        cleaned = exe.strip().lower()
+        if not cleaned:
+            return None, None
+        return cleaned, self._state[1].get(cleaned)

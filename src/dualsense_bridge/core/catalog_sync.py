@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
-import os
+import math
 import pathlib
 import re
 import threading
 import time
-import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal
 from urllib.parse import urlparse
 
 import aiohttp
+import yarl
 from pydantic import ValidationError
 
+from dualsense_bridge.core._fs_guard import (
+    atomic_write_text,
+    is_symlink_or_reparse,
+    loads_strict_json,
+    read_bounded_regular_bytes,
+    refuse_symlink_or_reparse,
+)
 from dualsense_bridge.core.game_detector import GameCatalogEntry, GameMetadata
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.mods.catalog import (
@@ -38,10 +46,12 @@ DEFAULT_CATALOG_SYNC_BASE = (
 ALLOWED_SYNC_HOST = "raw.githubusercontent.com"
 ALLOWED_SYNC_PATH_PREFIX = "/pavelcanton/dualsense-bridge/"
 MAX_CATALOG_JSON_BYTES = 512 * 1024
+_MAX_CATALOG_JSON_DEPTH = 32
 _SYNC_TIMEOUT_SECONDS = 15.0
 _MAX_USER_ENTRIES = 256
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_FORBIDDEN_URL_CHARS = frozenset("?#;%\\")
 
 _SYNCED_GAMES_FILE = "synced_games.json"
 _SYNCED_MODS_FILE = "synced_mods.json"
@@ -51,25 +61,43 @@ _USER_GAMES_FILE = "user_games.json"
 _USER_MODS_FILE = "user_mods.json"
 
 
+def _validate_sync_netloc(netloc: str) -> None:
+    if not netloc:
+        raise ValueError("Blocked empty host in catalog sync URL")
+    if ":" in netloc:
+        host_part, _, port_part = netloc.partition(":")
+        if not port_part or not port_part.isdigit() or int(port_part) != 443:
+            raise ValueError(f"Blocked invalid or non-standard HTTPS port in {netloc!r}")
+    else:
+        host_part = netloc
+    if host_part.lower() != ALLOWED_SYNC_HOST:
+        raise ValueError(f"Blocked non-allowlisted catalog sync host: {host_part!r}")
+
+
 def validate_catalog_sync_url(url: str) -> str:
     """Enforce strict HTTPS pin to the official GitHub raw catalog prefix (zero SSRF)."""
-    if not url or url != url.strip() or "\\" in url:
+    if not isinstance(url, str) or not url or url != url.strip():
         raise ValueError("Blocked malformed catalog sync URL")
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
-        raise ValueError("Blocked control characters in catalog sync URL")
+    if any(not (0x21 <= ord(ch) <= 0x7E) or ch in _FORBIDDEN_URL_CHARS for ch in url):
+        raise ValueError("Blocked unsafe or non-ASCII characters in catalog sync URL")
     parsed = urlparse(url)
     if parsed.scheme != "https":
         raise ValueError("Catalog sync requires HTTPS")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Blocked embedded credentials in catalog sync URL")
-    host = (parsed.hostname or "").lower()
-    if host != ALLOWED_SYNC_HOST:
-        raise ValueError(f"Blocked non-allowlisted catalog sync host: {host!r}")
-    if parsed.port is not None and parsed.port != 443:
-        raise ValueError(f"Blocked non-standard HTTPS port: {parsed.port}")
-    if not parsed.path.startswith(ALLOWED_SYNC_PATH_PREFIX) or ".." in parsed.path:
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("Blocked params/query/fragment in catalog sync URL")
+    _validate_sync_netloc(parsed.netloc)
+    segments = parsed.path.split("/")[1:]
+    if not segments or any(seg in ("", ".", "..") for seg in segments):
+        raise ValueError("Blocked traversal or empty path segment in catalog sync URL")
+    canon_path = yarl.URL(url).raw_path
+    if (
+        not parsed.path.startswith(ALLOWED_SYNC_PATH_PREFIX)
+        or not canon_path.startswith(ALLOWED_SYNC_PATH_PREFIX)
+    ):
         raise ValueError("Catalog sync path outside official repository prefix")
-    if not parsed.path.endswith(".json"):
+    if not parsed.path.endswith(".json") or not canon_path.endswith(".json"):
         raise ValueError("Catalog sync URL must target a .json file")
     return url
 
@@ -86,16 +114,8 @@ def slugify_user_id(prefix: str, label: str) -> str:
 
 
 def _atomic_write_json(path: pathlib.Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    try:
-        tmp.write_text(encoded, encoding="utf-8")
-        os.replace(tmp, path)
-    except BaseException:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
+    encoded = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    atomic_write_text(path, encoded)
 
 
 def _parse_games_list(raw: Any, *, require_non_empty: bool) -> list[GameCatalogEntry]:
@@ -103,10 +123,16 @@ def _parse_games_list(raw: Any, *, require_non_empty: bool) -> list[GameCatalogE
         raise ValueError("games catalog payload must be a JSON array")
     entries: list[GameCatalogEntry] = []
     seen_ids: set[str] = set()
+    seen_exes: set[str] = set()
     for item in raw:
         entry = GameCatalogEntry.model_validate(item)
         if entry.id in seen_ids:
             raise ValueError(f"Duplicate game id in catalog: {entry.id!r}")
+        for exe in entry.exe_names:
+            low = exe.lower()
+            if low in seen_exes:
+                raise ValueError(f"Duplicate executable in catalog: {exe!r}")
+            seen_exes.add(low)
         seen_ids.add(entry.id)
         entries.append(entry)
     if require_non_empty and not entries:
@@ -137,7 +163,8 @@ def _parse_buyers_guide(raw: Any) -> dict[str, Any]:
         raw.get("connection_plans"), list
     ):
         raise ValueError("buyers_guide requires revisions and connection_plans lists")
-    return dict(raw)
+    json.dumps(raw, allow_nan=False)
+    return copy.deepcopy(raw)
 
 
 async def _default_https_fetcher(url: str, max_bytes: int) -> bytes:
@@ -148,11 +175,11 @@ async def _default_https_fetcher(url: str, max_bytes: int) -> bytes:
         "User-Agent": "DualSenseBridge-CatalogSync/0.4",
     }
     async with (
-        aiohttp.ClientSession(timeout=timeout, headers=headers) as session,
+        aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session,
         session.get(safe_url, allow_redirects=False) as resp,
     ):
         if resp.status != 200:
-            name = pathlib.PurePosixPath(url).name
+            name = pathlib.PurePosixPath(urlparse(safe_url).path).name
             raise ValueError(f"Catalog sync HTTP {resp.status} for {name}")
         if resp.content_length is not None and resp.content_length > max_bytes:
             raise ValueError("Remote catalog file exceeds 512 KiB safety cap")
@@ -165,17 +192,24 @@ async def _default_https_fetcher(url: str, max_bytes: int) -> bytes:
 
 
 def _read_local_json(path: pathlib.Path) -> Any | None:
-    if not path.is_file():
+    if not is_symlink_or_reparse(path) and not path.exists():
         return None
     try:
-        raw_bytes = path.read_bytes()
-        if len(raw_bytes) > MAX_CATALOG_JSON_BYTES:
-            logger.warning("Ignoring oversized local catalog file: %s", path.name)
-            return None
-        return json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw_bytes = read_bounded_regular_bytes(path, max_bytes=MAX_CATALOG_JSON_BYTES)
+        return loads_strict_json(raw_bytes.decode("utf-8"), max_depth=_MAX_CATALOG_JSON_DEPTH)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         logger.warning("Ignoring unreadable local catalog %s (%s)", path.name, type(exc).__name__)
         return None
+
+
+def _resolve_user_entry_id(
+    data: dict[str, Any], *, prefix: str, label_key: str, default_label: str
+) -> None:
+    raw_val = data.get("id")
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        raw_label = data.get(label_key)
+        label = raw_label if isinstance(raw_label, str) and raw_label.strip() else default_label
+        data["id"] = slugify_user_id(prefix, label)
 
 
 class CatalogManager:
@@ -196,6 +230,8 @@ class CatalogManager:
         self._on_games_changed = on_games_changed
         self._on_mods_changed = on_mods_changed
         self._lock = threading.RLock()
+        self._notify_lock = threading.Lock()
+        self._sync_lock = asyncio.Lock()
 
         self._bundled_games = tuple(
             _parse_games_list(load_json_resource("games_catalog.json"), require_non_empty=True)
@@ -221,6 +257,9 @@ class CatalogManager:
         self._rebuild_merged()
 
     def _load_disk_overlays(self) -> None:
+        if is_symlink_or_reparse(self._dir):
+            logger.warning("Ignoring symlink/junction catalogs directory")
+            return
         self._synced_games = tuple(self._load_optional_games(_SYNCED_GAMES_FILE))
         self._synced_mods = tuple(self._load_optional_mods(_SYNCED_MODS_FILE))
         guide_raw = _read_local_json(self._dir / _SYNCED_GUIDE_FILE)
@@ -228,12 +267,17 @@ class CatalogManager:
             try:
                 self._synced_guide = _parse_buyers_guide(guide_raw)
             except ValueError as exc:
-                logger.warning("Ignoring invalid synced buyers guide: %s", exc)
+                logger.warning("Ignoring invalid synced buyers guide (%s)", type(exc).__name__)
         self._user_games = self._load_optional_games(_USER_GAMES_FILE)
         self._user_mods = self._load_optional_mods(_USER_MODS_FILE)
         meta_raw = _read_local_json(self._dir / _SYNC_META_FILE)
-        if isinstance(meta_raw, dict) and isinstance(meta_raw.get("last_sync_ts"), (int, float)):
-            self._last_sync_ts = float(meta_raw["last_sync_ts"])
+        raw_ts = meta_raw.get("last_sync_ts") if isinstance(meta_raw, dict) else None
+        if (
+            not isinstance(raw_ts, bool)
+            and isinstance(raw_ts, (int, float))
+            and math.isfinite(float(raw_ts))
+        ):
+            self._last_sync_ts = float(raw_ts)
 
     def _load_optional_games(self, filename: str) -> list[GameCatalogEntry]:
         raw = _read_local_json(self._dir / filename)
@@ -265,6 +309,7 @@ class CatalogManager:
         )
         for src_name, game_bucket in game_layers:
             for g in game_bucket:
+                game_map.pop(g.id, None)
                 game_map[g.id] = g
                 game_src[g.id] = src_name
         self._merged_games = tuple(entry.to_metadata() for entry in game_map.values())
@@ -279,6 +324,7 @@ class CatalogManager:
         )
         for src_name, mod_bucket in mod_layers:
             for m in mod_bucket:
+                mod_map.pop(m.id, None)
                 mod_map[m.id] = m
                 mod_src[m.id] = src_name
         self._merged_mods = tuple(mod_map.values())
@@ -298,12 +344,16 @@ class CatalogManager:
                 self._on_mods_changed = on_mods_changed
 
     def _notify_listeners(self) -> None:
-        games = self._merged_games
-        mods = self._merged_mods
-        if self._on_games_changed is not None:
-            self._on_games_changed(games)
-        if self._on_mods_changed is not None:
-            self._on_mods_changed(mods)
+        with self._notify_lock:
+            with self._lock:
+                games = self._merged_games
+                mods = copy.deepcopy(self._merged_mods)
+                on_games = self._on_games_changed
+                on_mods = self._on_mods_changed
+            if on_games is not None:
+                on_games(games)
+            if on_mods is not None:
+                on_mods(mods)
 
     @property
     def games(self) -> tuple[GameMetadata, ...]:
@@ -313,7 +363,7 @@ class CatalogManager:
     @property
     def mods(self) -> tuple[ModCatalogEntry, ...]:
         with self._lock:
-            return self._merged_mods
+            return copy.deepcopy(self._merged_mods)
 
     @property
     def buyers_guide(self) -> dict[str, Any]:
@@ -360,18 +410,15 @@ class CatalogManager:
                 "mods_user": len(self._user_mods),
             }
 
-    async def sync_from_github(self) -> dict[str, object]:
-        """Download, validate, and atomically persist latest catalogs from official GitHub repo."""
-        games_raw = await self._fetch_json("games_catalog.json")
-        mods_raw = await self._fetch_json("mods_catalog.json")
-        guide_raw = await self._fetch_json("buyers_guide.json")
-
-        parsed_games = _parse_games_list(games_raw, require_non_empty=True)
-        parsed_mods = _parse_mods_list(mods_raw, require_non_empty=True)
-        parsed_guide = _parse_buyers_guide(guide_raw)
-        now = round(time.time(), 3)
-
+    def _persist_synced_locked(
+        self,
+        parsed_games: list[GameCatalogEntry],
+        parsed_mods: list[ModCatalogEntry],
+        parsed_guide: dict[str, Any],
+        now: float,
+    ) -> None:
         with self._lock:
+            refuse_symlink_or_reparse(self._dir, label="catalogs directory")
             _atomic_write_json(
                 self._dir / _SYNCED_GAMES_FILE, [g.model_dump() for g in parsed_games]
             )
@@ -385,26 +432,45 @@ class CatalogManager:
             self._synced_guide = parsed_guide
             self._last_sync_ts = now
             self._rebuild_merged()
-        self._notify_listeners()
-        return self.get_status()
+
+    async def sync_from_github(self) -> dict[str, object]:
+        """Download, validate, and atomically persist latest catalogs from official GitHub repo."""
+        async with self._sync_lock:
+            games_raw = await self._fetch_json("games_catalog.json")
+            mods_raw = await self._fetch_json("mods_catalog.json")
+            guide_raw = await self._fetch_json("buyers_guide.json")
+
+            parsed_games = _parse_games_list(games_raw, require_non_empty=True)
+            parsed_mods = _parse_mods_list(mods_raw, require_non_empty=True)
+            parsed_guide = _parse_buyers_guide(guide_raw)
+            now = round(time.time(), 3)
+
+            await asyncio.to_thread(
+                self._persist_synced_locked, parsed_games, parsed_mods, parsed_guide, now
+            )
+            self._notify_listeners()
+            return self.get_status()
 
     async def _fetch_json(self, filename: str) -> Any:
         url = validate_catalog_sync_url(f"{self._sync_base_url}/{filename}")
         raw_bytes = await self._fetcher(url, MAX_CATALOG_JSON_BYTES)
         if len(raw_bytes) > MAX_CATALOG_JSON_BYTES:
             raise ValueError(f"Remote {filename} exceeds 512 KiB safety cap")
-        return json.loads(raw_bytes.decode("utf-8"))
+        return loads_strict_json(raw_bytes.decode("utf-8"), max_depth=_MAX_CATALOG_JSON_DEPTH)
 
     def reset_synced(self) -> dict[str, object]:
         """Remove synced remote overlays while preserving all user-added games and mods."""
         with self._lock:
+            refuse_symlink_or_reparse(self._dir, label="catalogs directory")
             for fname in (
                 _SYNCED_GAMES_FILE,
                 _SYNCED_MODS_FILE,
                 _SYNCED_GUIDE_FILE,
                 _SYNC_META_FILE,
             ):
-                (self._dir / fname).unlink(missing_ok=True)
+                target = self._dir / fname
+                refuse_symlink_or_reparse(target, label="synced catalog file")
+                target.unlink(missing_ok=True)
             self._synced_games = ()
             self._synced_mods = ()
             self._synced_guide = None
@@ -416,9 +482,7 @@ class CatalogManager:
     def upsert_user_game(self, payload: dict[str, Any]) -> dict[str, object]:
         """Validate and persist a custom game entry, then hot-reload GameDetector."""
         data = dict(payload)
-        raw_id = str(data.get("id", "")).strip()
-        if not raw_id:
-            data["id"] = slugify_user_id("user_game", str(data.get("title", "game")))
+        _resolve_user_entry_id(data, prefix="user_game", label_key="title", default_label="game")
         entry = GameCatalogEntry.model_validate(data)
         with self._lock:
             existing_idx = next(
@@ -459,9 +523,7 @@ class CatalogManager:
     def upsert_user_mod(self, payload: dict[str, Any]) -> dict[str, object]:
         """Validate and persist a custom GitHub/NexusMods entry, then hot-reload ModCatalog."""
         data = dict(payload)
-        raw_id = str(data.get("id", "")).strip()
-        if not raw_id:
-            data["id"] = slugify_user_id("user_mod", str(data.get("name", "mod")))
+        _resolve_user_entry_id(data, prefix="user_mod", label_key="name", default_label="mod")
         entry = ModCatalogEntry.model_validate(data)
         with self._lock:
             existing_idx = next(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import threading
@@ -36,6 +37,7 @@ from dualsense_bridge.audio.playback import (
 from dualsense_bridge.audio.resampler import StereoLinearResampler
 from dualsense_bridge.core._snapshot import (
     SnapshotOutputCache,
+    _finite_float,
     audio_trigger_status_copy,
     haptics_config_to_dict,
     loopback_to_dict,
@@ -59,6 +61,12 @@ from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport
 logger = logging.getLogger(__name__)
 
 _MAX_PLAYBACK_FRAMES_48K: int = int(round(USB_AUDIO_SAMPLE_RATE * MAX_BURST_PLAYBACK_SECONDS))
+
+
+def _validate_rumble_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int (not {type(value).__name__})")
+    return value
 
 
 class _CoalescedBurstRunner:
@@ -103,15 +111,19 @@ class _CoalescedBurstRunner:
             self._current_cancel.set()
 
     def finish_stop(self, *, timeout_s: float = 1.5) -> None:
-        """Join the background worker thread and reset stopping flag cleanly."""
+        """Join the background worker thread, detach if timed out, and reset stopping flag."""
         with self._lock:
             thread = self._thread
         try:
             if thread is not None and thread.is_alive():
                 thread.join(timeout=timeout_s)
+                if thread.is_alive():
+                    logger.warning(
+                        "Haptic burst worker join(%.1fs) timed out; detaching", timeout_s
+                    )
         finally:
             with self._lock:
-                if self._thread is thread and (thread is None or not thread.is_alive()):
+                if self._thread is thread:
                     self._thread = None
                 self._stopping = False
 
@@ -120,21 +132,32 @@ class _CoalescedBurstRunner:
         self.begin_stop()
         self.finish_stop(timeout_s=timeout_s)
 
+    def _next_job_or_clear(
+        self, cur: threading.Thread
+    ) -> tuple[Callable[[threading.Event], object], threading.Event] | None:
+        with self._lock:
+            if self._stopping or self._pending_job is None:
+                if self._thread is cur:
+                    self._thread = None
+                return None
+            job = self._pending_job
+            self._pending_job = None
+            cancel_evt = threading.Event()
+            self._current_cancel = cancel_evt
+            return job, cancel_evt
+
     def _run_loop(self) -> None:
         cur = threading.current_thread()
         try:
             while True:
-                with self._lock:
-                    if self._stopping or self._pending_job is None:
-                        return
-                    job = self._pending_job
-                    self._pending_job = None
-                    cancel_evt = threading.Event()
-                    self._current_cancel = cancel_evt
+                item = self._next_job_or_clear(cur)
+                if item is None:
+                    return
+                job, cancel_evt = item
                 try:
                     job(cancel_evt)
                 except (OSError, RuntimeError, ValueError) as exc:
-                    logger.debug("Haptic burst playback failed: %s", exc)
+                    logger.debug("Haptic burst playback failed: %s", type(exc).__name__)
         finally:
             with self._lock:
                 if self._thread is cur:
@@ -170,6 +193,8 @@ class EngineAudioCoordinator:
         os_build: int | None = None,
         usb_render_factory: Callable[[], UsbRenderSink] | None = None,
     ) -> None:
+        self._haptics_dsp_lock = threading.Lock()
+        self._mic_dsp_lock = threading.Lock()
         self._haptics = AudioToHapticsProcessor(HapticsConfig())
         self._mic_dsp = ClickProofMicDsp(MicDspConfig())
         self._loopback: LoopbackCapability = detect_loopback_capability(os_build)
@@ -181,16 +206,20 @@ class EngineAudioCoordinator:
         self._last_mic_telemetry = MicDspTelemetry(-120.0, -120.0, -30.0, False, 0.0)
         self._usb_render_factory = usb_render_factory
         self._burst_runner = _CoalescedBurstRunner()
-        self._channel_test_lock = threading.Lock()
+        self._playback_lock = threading.Lock()
+        self._channel_test_lock = self._playback_lock
         self._channel_state_lock = threading.Lock()
         self._channel_test_cancel: threading.Event | None = None
+        self._channel_test_idle = threading.Event()
+        self._channel_test_idle.set()
         self._stopping_channel_tests = False
         self._audio_trigger = AudioToTriggerEngine()
         self._last_a2t_live_frames: int = 0
 
     @property
     def haptics_config(self) -> HapticsConfig:
-        return self._haptics.config
+        with self._haptics_dsp_lock:
+            return self._haptics.config
 
     @property
     def audio_trigger_enabled(self) -> bool:
@@ -211,6 +240,7 @@ class EngineAudioCoordinator:
     def finish_stop(self) -> None:
         try:
             self._burst_runner.finish_stop()
+            self._channel_test_idle.wait(timeout=1.5)
         finally:
             with self._channel_state_lock:
                 self._stopping_channel_tests = False
@@ -238,6 +268,8 @@ class EngineAudioCoordinator:
         *,
         connection_mode: ConnectionMode,
         yield_active: bool,
+        is_yielding: Callable[[], bool] | None = None,
+        flush_lock: threading.Lock | None = None,
     ) -> None:
         if connection_mode != "usb" or yield_active:
             return
@@ -247,10 +279,14 @@ class EngineAudioCoordinator:
             audio_control2=AUDIO_CONTROL2_DEFAULT,
             preserve_audio_haptics=True,
         )
-        try:
-            transport.send_output(mute_cmd)
-        except (OSError, RuntimeError) as exc:
-            logger.debug("USB speaker mute command skipped: %s", exc)
+        lock_ctx = flush_lock if flush_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            if yield_active or (is_yielding is not None and is_yielding()):
+                return
+            try:
+                transport.send_output(mute_cmd)
+            except (OSError, RuntimeError) as exc:
+                logger.debug("USB speaker mute command skipped: %s", type(exc).__name__)
 
     def notify_live_haptics_transport(
         self,
@@ -258,14 +294,18 @@ class EngineAudioCoordinator:
         transport: ControllerTransport,
         *,
         connection_mode: ConnectionMode,
+        is_mock: bool = False,
     ) -> None:
         reconfig = getattr(live_haptics, "reconfigure_transport", None)
         if not callable(reconfig):
             return
+        connected = transport.is_connected
         bt_sink: BtHapticsSink | None = (
-            transport if transport.is_connected and isinstance(transport, BtHapticsSink) else None
+            transport
+            if (not is_mock and connected and isinstance(transport, BtHapticsSink))
+            else None
         )
-        reconfig(connection_mode=connection_mode, bt_sink=bt_sink, connected=transport.is_connected)
+        reconfig(connection_mode=connection_mode, bt_sink=bt_sink, connected=connected)
 
     def start_live_haptics(
         self,
@@ -276,17 +316,38 @@ class EngineAudioCoordinator:
         connection_mode: ConnectionMode,
         yield_active: bool,
         yield_reason: str,
+        is_mock: bool = False,
+        is_yielding: Callable[[], bool] | None = None,
+        flush_lock: threading.Lock | None = None,
     ) -> LiveHapticsStatus:
         self.reset_live_a2t_cursor()
+        live_yield = yield_active or (is_yielding is not None and is_yielding())
         if sink_mode in ("auto", "usb_4ch"):
             self.mute_usb_speaker_for_haptics(
-                transport, connection_mode=connection_mode, yield_active=yield_active
+                transport,
+                connection_mode=connection_mode,
+                yield_active=live_yield,
+                is_yielding=is_yielding,
+                flush_lock=flush_lock,
             )
-        bt_sink = transport if isinstance(transport, BtHapticsSink) else None
-        live_haptics.set_paused(yield_active, reason=yield_reason)
-        return live_haptics.start(
+        connected = transport.is_connected
+        bt_sink: BtHapticsSink | None = (
+            transport
+            if (not is_mock and connected and isinstance(transport, BtHapticsSink))
+            else None
+        )
+        live_yield = yield_active or (is_yielding is not None and is_yielding())
+        live_haptics.set_paused(live_yield, reason=yield_reason if live_yield else "")
+        status = live_haptics.start(
             sink_mode=sink_mode, connection_mode=connection_mode, bt_sink=bt_sink
         )
+        if not connected and not is_mock:
+            reconfig = getattr(live_haptics, "reconfigure_transport", None)
+            if callable(reconfig):
+                status = reconfig(
+                    connection_mode=connection_mode, bt_sink=None, connected=False
+                )
+        return status
 
     def get_audio_trigger_snapshot(
         self, *, connection_mode: str, now: float | None = None
@@ -296,13 +357,15 @@ class EngineAudioCoordinator:
         )
 
     def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig:
-        self._haptics = AudioToHapticsProcessor(config)
-        self._haptics_cfg_dict = haptics_config_to_dict(config)
+        with self._haptics_dsp_lock:
+            self._haptics = AudioToHapticsProcessor(config)
+            self._haptics_cfg_dict = haptics_config_to_dict(config)
         return config
 
     def update_mic_dsp_config(self, config: MicDspConfig) -> MicDspConfig:
-        self._mic_dsp = ClickProofMicDsp(config)
-        self._mic_cfg_dict = mic_config_to_dict(config)
+        with self._mic_dsp_lock:
+            self._mic_dsp = ClickProofMicDsp(config)
+            self._mic_cfg_dict = mic_config_to_dict(config)
         return config
 
     def _run_haptics_with_vcm(
@@ -312,22 +375,26 @@ class EngineAudioCoordinator:
         rumble_left: int = 0,
         rumble_right: int = 0,
     ) -> tuple[dict[str, Any], list[tuple[float, float]], list[tuple[float, float]]]:
+        rl = _validate_rumble_int("rumble_left", rumble_left)
+        rr = _validate_rumble_int("rumble_right", rumble_right)
         frames = list(stereo_frames) if stereo_frames else [(0.0, 0.0)] * 512
-        vcm, pcm_4ch = self._haptics.process_to_vcm_and_4ch_pcm16(
-            frames, rumble_left=rumble_left, rumble_right=rumble_right
-        )
-        rms_l = math.sqrt(sum(s[0] * s[0] for s in vcm) / max(1, len(vcm)))
-        rms_r = math.sqrt(sum(s[1] * s[1] for s in vcm) / max(1, len(vcm)))
-        self._last_haptic_vcm_rms = (round(rms_l, 4), round(rms_r, 4))
-        bt_tlv_hex = ""
-        if len(vcm) >= 512:
-            bt_tlv_hex = encode_bt_haptics_tlv(vcm[:512]).hex()
-            self._last_bt_haptics_hex = bt_tlv_hex
+        with self._haptics_dsp_lock:
+            vcm, pcm_4ch = self._haptics.process_to_vcm_and_4ch_pcm16(
+                frames, rumble_left=rl, rumble_right=rr
+            )
+            rms_l = math.sqrt(sum(s[0] * s[0] for s in vcm) / max(1, len(vcm)))
+            rms_r = math.sqrt(sum(s[1] * s[1] for s in vcm) / max(1, len(vcm)))
+            rms_pair = (round(_finite_float(rms_l), 4), round(_finite_float(rms_r), 4))
+            self._last_haptic_vcm_rms = rms_pair
+            bt_tlv_hex = ""
+            if len(vcm) >= 512:
+                bt_tlv_hex = encode_bt_haptics_tlv(vcm[:512]).hex()
+                self._last_bt_haptics_hex = bt_tlv_hex
         telemetry: dict[str, Any] = {
             "frames_processed": len(frames),
             "pcm_4ch_bytes": len(pcm_4ch),
-            "vcm_rms_left": self._last_haptic_vcm_rms[0],
-            "vcm_rms_right": self._last_haptic_vcm_rms[1],
+            "vcm_rms_left": rms_pair[0],
+            "vcm_rms_right": rms_pair[1],
             "bt_tlv_0x12_hex": bt_tlv_hex,
             "loopback_mode": self._loopback.mode,
         }
@@ -346,6 +413,41 @@ class EngineAudioCoordinator:
         )
         return telemetry
 
+    def _make_usb_burst_job(
+        self,
+        stereo_frames: list[tuple[float, float]],
+        vcm_frames: list[tuple[float, float]],
+        factory: Callable[[], UsbRenderSink] | None,
+        is_yielding: Callable[[], bool] | None,
+    ) -> Callable[[threading.Event], object]:
+        def _job(cancel: threading.Event) -> object:
+            with self._playback_lock:
+                if cancel.is_set() or (is_yielding is not None and is_yielding()):
+                    return None
+                return play_usb_4ch_burst(
+                    stereo_frames,
+                    vcm_frames,
+                    speaker_gain=0.0,
+                    usb_render_factory=factory,
+                    cancel_event=cancel,
+                )
+
+        return _job
+
+    def _make_bt_burst_job(
+        self,
+        vcm_frames: list[tuple[float, float]],
+        sink: BtHapticsSink,
+        is_yielding: Callable[[], bool] | None,
+    ) -> Callable[[threading.Event], object]:
+        def _job(cancel: threading.Event) -> object:
+            with self._playback_lock:
+                if cancel.is_set() or (is_yielding is not None and is_yielding()):
+                    return None
+                return play_bt_0x32_burst(vcm_frames, sink, cancel_event=cancel)
+
+        return _job
+
     def _dispatch_type10_playback(
         self,
         stereo_frames: list[tuple[float, float]],
@@ -356,8 +458,9 @@ class EngineAudioCoordinator:
         connection_mode: str,
         is_mock: bool,
         bt_sink: BtHapticsSink | None,
+        is_yielding: Callable[[], bool] | None = None,
     ) -> tuple[bool, str, int]:
-        if yield_active:
+        if yield_active or (is_yielding is not None and is_yielding()):
             return False, "yielded", 0
         if not connected:
             return False, "disconnected", 0
@@ -367,16 +470,10 @@ class EngineAudioCoordinator:
             if is_mock and self._usb_render_factory is None:
                 return False, "mock", 0
             self._cancel_active_channel_test()
-            factory = self._usb_render_factory
-            submitted = self._burst_runner.submit(
-                lambda cancel: play_usb_4ch_burst(
-                    stereo_frames,
-                    vcm_frames,
-                    speaker_gain=0.0,
-                    usb_render_factory=factory,
-                    cancel_event=cancel,
-                )
+            job = self._make_usb_burst_job(
+                stereo_frames, vcm_frames, self._usb_render_factory, is_yielding
             )
+            submitted = self._burst_runner.submit(job)
             return (True, "usb_4ch", len(vcm_frames)) if submitted else (False, "stopping", 0)
         if connection_mode == "bluetooth":
             if is_mock:
@@ -384,10 +481,8 @@ class EngineAudioCoordinator:
             if bt_sink is None:
                 return False, "bt_0x32_unavailable", 0
             self._cancel_active_channel_test()
-            sink = bt_sink
-            submitted = self._burst_runner.submit(
-                lambda cancel: play_bt_0x32_burst(vcm_frames, sink, cancel_event=cancel)
-            )
+            job = self._make_bt_burst_job(vcm_frames, bt_sink, is_yielding)
+            submitted = self._burst_runner.submit(job)
             return (True, "bt_0x32", len(vcm_frames)) if submitted else (False, "stopping", 0)
         return False, "mock", 0
 
@@ -400,6 +495,7 @@ class EngineAudioCoordinator:
         connection_mode: str,
         is_mock: bool,
         bt_sink: BtHapticsSink | None,
+        is_yielding: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Decode base64 WAV/PCM (DSX Type 10), run DSP, and dispatch bounded live playback."""
         decoded = decode_base64_audio(b64_payload)
@@ -413,6 +509,7 @@ class EngineAudioCoordinator:
             connection_mode=connection_mode,
             is_mock=is_mock,
             bt_sink=bt_sink,
+            is_yielding=is_yielding,
         )
         telemetry["played"] = played
         telemetry["playback_backend"] = backend
@@ -422,13 +519,15 @@ class EngineAudioCoordinator:
 
     def run_mic_dsp_test(self, samples: Sequence[float]) -> dict[str, Any]:
         """Process mono 48kHz samples through Click-Proof Mic DSP and report telemetry."""
-        out, telemetry = self._mic_dsp.process(samples)
-        self._last_mic_telemetry = telemetry
+        with self._mic_dsp_lock:
+            out, telemetry = self._mic_dsp.process(samples)
+            self._last_mic_telemetry = telemetry
+            lookahead = self._mic_dsp.lookahead_samples
         return {
             "telemetry": mic_telemetry_to_dict(telemetry),
-            "lookahead_samples": self._mic_dsp.lookahead_samples,
+            "lookahead_samples": lookahead,
             "sample_count": len(out),
-            "preview": [round(s, 4) for s in out[:64]],
+            "preview": [round(_finite_float(s), 4) for s in out[:64]],
         }
 
     def run_channel_test(
@@ -443,6 +542,7 @@ class EngineAudioCoordinator:
         duration_ms: int = 350,
         gain: float = 0.6,
         frequency_hz: float | None = None,
+        is_yielding: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Run an isolated speaker or VCM channel test serialized against Type 10 bursts."""
         effective_mode = (
@@ -452,18 +552,20 @@ class EngineAudioCoordinator:
         )
         self._cancel_active_channel_test()
         self._burst_runner.cancel_active(wait_s=0.2)
-        with self._channel_test_lock:
+        with self._playback_lock:
             cancel_evt = threading.Event()
             with self._channel_state_lock:
                 if self._stopping_channel_tests:
                     cancel_evt.set()
                 self._channel_test_cancel = cancel_evt
+                self._channel_test_idle.clear()
             try:
+                live_yield = yield_active or (is_yielding is not None and is_yielding())
                 return run_channel_test_burst(
                     target,
                     connection_mode=effective_mode,
                     connected=connected,
-                    yield_active=yield_active,
+                    yield_active=live_yield,
                     bt_sink=bt_sink,
                     usb_render_factory=self._usb_render_factory,
                     duration_ms=duration_ms,
@@ -475,6 +577,7 @@ class EngineAudioCoordinator:
                 with self._channel_state_lock:
                     if self._channel_test_cancel is cancel_evt:
                         self._channel_test_cancel = None
+                    self._channel_test_idle.set()
 
     def get_audio_trigger_status(
         self, *, connection_mode: str, now: float | None = None
@@ -533,47 +636,31 @@ class EngineAudioCoordinator:
         )
 
     def process_type10_for_transport(
-        self,
-        b64_payload: str,
-        transport: ControllerTransport,
-        *,
-        connection_mode: str,
-        yield_active: bool,
-        is_mock: bool,
+        self, b64_payload: str, transport: ControllerTransport, *, connection_mode: str,
+        yield_active: bool, is_mock: bool, is_yielding: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        bt_sink = transport if isinstance(transport, BtHapticsSink) else None
+        bt_sink = (
+            transport if (not is_mock and isinstance(transport, BtHapticsSink)) else None
+        )
         return self.process_base64_haptic_audio(
-            b64_payload,
-            connected=transport.is_connected,
-            yield_active=yield_active,
-            connection_mode=connection_mode,
-            is_mock=is_mock,
-            bt_sink=bt_sink,
+            b64_payload, connected=transport.is_connected, yield_active=yield_active,
+            connection_mode=connection_mode, is_mock=is_mock, bt_sink=bt_sink,
+            is_yielding=is_yielding,
         )
 
     def run_channel_test_for_transport(
-        self,
-        target: ChannelTestTarget,
-        transport: ControllerTransport,
-        *,
-        connection_mode: str,
-        yield_active: bool,
-        is_mock: bool,
-        duration_ms: int = 350,
-        gain: float = 0.6,
-        frequency_hz: float | None = None,
+        self, target: ChannelTestTarget, transport: ControllerTransport, *, connection_mode: str,
+        yield_active: bool, is_mock: bool, duration_ms: int = 350, gain: float = 0.6,
+        frequency_hz: float | None = None, is_yielding: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        bt_sink = transport if isinstance(transport, BtHapticsSink) else None
+        bt_sink = (
+            transport if (not is_mock and isinstance(transport, BtHapticsSink)) else None
+        )
         return self.run_channel_test(
-            target,
-            connection_mode=connection_mode,
-            connected=transport.is_connected,
-            yield_active=yield_active,
-            is_mock=is_mock,
-            bt_sink=bt_sink,
-            duration_ms=duration_ms,
-            gain=gain,
-            frequency_hz=frequency_hz,
+            target, connection_mode=connection_mode, connected=transport.is_connected,
+            yield_active=yield_active, is_mock=is_mock, bt_sink=bt_sink,
+            duration_ms=duration_ms, gain=gain, frequency_hz=frequency_hz,
+            is_yielding=is_yielding,
         )
 
     def update_audio_trigger_layer(
@@ -605,25 +692,33 @@ class EngineAudioCoordinator:
         yield_active: bool,
         flush_cb: Callable[[str], object],
         now: float | None = None,
+        is_yielding: Callable[[], bool] | None = None,
+        policy_lock: threading.RLock | None = None,
     ) -> dict[str, Any]:
         ts = _resolve_timestamp(now)
         _sanitize_audio_level("rms", rms)
         _sanitize_audio_level("peak", peak)
-        if yield_active:
-            arbiter.clear_layer("AUDIO_TRIGGER")
-            self._audio_trigger.clear_active()
-            status = self.get_audio_trigger_status(connection_mode=connection_mode, now=ts)
-            return {**status, "triggered": False}
-        cmd, ttl_s, status = self.evaluate_audio_trigger_sample(
-            rms, peak, connection_mode=connection_mode, yield_active=False, now=ts
-        )
-        if cmd is not None:
-            style = str(status["config"]["effect_style"])
-            arbiter.set_layer(
-                "AUDIO_TRIGGER", cmd, label=f"audio_trigger:{style}", ttl_seconds=ttl_s, now=ts
+        lock_ctx = policy_lock if policy_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            if yield_active or (is_yielding is not None and is_yielding()):
+                arbiter.clear_layer("AUDIO_TRIGGER")
+                self._audio_trigger.clear_active()
+                status = self.get_audio_trigger_status(connection_mode=connection_mode, now=ts)
+                return {**status, "triggered": False}
+            cmd, ttl_s, status = self.evaluate_audio_trigger_sample(
+                rms, peak, connection_mode=connection_mode, yield_active=False, now=ts
             )
-            flush_cb(f"audio_trigger:{style}")
-        return {**status, "triggered": cmd is not None}
+            if cmd is not None:
+                style = str(status["config"]["effect_style"])
+                arbiter.set_layer(
+                    "AUDIO_TRIGGER",
+                    cmd,
+                    label=f"audio_trigger:{style}",
+                    ttl_seconds=ttl_s,
+                    now=ts,
+                )
+                flush_cb(f"audio_trigger:{style}")
+            return {**status, "triggered": cmd is not None}
 
     def feed_live_audio_trigger(
         self,
@@ -633,28 +728,43 @@ class EngineAudioCoordinator:
         connection_mode: str,
         yield_active: bool,
         now: float | None = None,
+        is_yielding: Callable[[], bool] | None = None,
+        policy_lock: threading.RLock | None = None,
     ) -> bool:
-        cmd, ttl_s, status = self.evaluate_live_status_for_a2t(
-            live_status, connection_mode=connection_mode, yield_active=yield_active, now=now
-        )
-        if cmd is None or status is None:
-            return False
-        style = str(status["config"]["effect_style"])
-        arbiter.set_layer(
-            "AUDIO_TRIGGER", cmd, label=f"audio_trigger:{style}", ttl_seconds=ttl_s, now=now
-        )
-        return True
+        lock_ctx = policy_lock if policy_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            live_yield = yield_active or (is_yielding is not None and is_yielding())
+            cmd, ttl_s, status = self.evaluate_live_status_for_a2t(
+                live_status, connection_mode=connection_mode, yield_active=live_yield, now=now
+            )
+            if cmd is None or status is None:
+                return False
+            style = str(status["config"]["effect_style"])
+            arbiter.set_layer(
+                "AUDIO_TRIGGER", cmd, label=f"audio_trigger:{style}", ttl_seconds=ttl_s, now=now
+            )
+            return True
 
     def serialize_audio_snapshot(
         self, cache: SnapshotOutputCache, live_status: LiveHapticsStatus
     ) -> dict[str, Any]:
         """Build the snapshot['audio'] dictionary with zero mutable cache leakage."""
+        with self._haptics_dsp_lock:
+            haptics_cfg = dict(self._haptics_cfg_dict)
+            vcm_rms = [
+                _finite_float(self._last_haptic_vcm_rms[0]),
+                _finite_float(self._last_haptic_vcm_rms[1]),
+            ]
+            bt_hex = self._last_bt_haptics_hex
+        with self._mic_dsp_lock:
+            mic_cfg = dict(self._mic_cfg_dict)
+            mic_tel = mic_telemetry_to_dict(self._last_mic_telemetry)
         return {
             "loopback": dict(self._loopback_dict),
-            "haptics_config": dict(self._haptics_cfg_dict),
-            "vcm_rms": list(self._last_haptic_vcm_rms),
-            "last_bt_tlv_0x12_hex": self._last_bt_haptics_hex,
+            "haptics_config": haptics_cfg,
+            "vcm_rms": vcm_rms,
+            "last_bt_tlv_0x12_hex": bt_hex,
             "live_haptics": cache.serialize_live_haptics(live_status),
-            "mic_dsp_config": dict(self._mic_cfg_dict),
-            "mic_telemetry": mic_telemetry_to_dict(self._last_mic_telemetry),
+            "mic_dsp_config": mic_cfg,
+            "mic_telemetry": mic_tel,
         }

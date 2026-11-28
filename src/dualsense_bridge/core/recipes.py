@@ -87,7 +87,10 @@ class DecodedRecipe:
             raise RecipeValidationError(
                 f"profile_id must be a string, got {type(profile_id).__name__}"
             )
-        safe_id = sanitize_profile_id(profile_id)
+        try:
+            safe_id = sanitize_profile_id(profile_id)
+        except ValueError as exc:
+            raise RecipeValidationError(str(exc)) from exc
         resolved_name = self.name if name is None else _validate_text("name", name, 1, 80)
         resolved_desc = (
             self.description
@@ -109,8 +112,11 @@ class DecodedRecipe:
         for key, value in self.extras.items():
             if key in supported_fields:
                 kwargs[key] = value
-        profile = ProfileConfigModel(**kwargs)
-        profile.to_output_command()
+        try:
+            profile = ProfileConfigModel(**kwargs)
+            profile.to_output_command()
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise RecipeValidationError(f"Failed to materialize recipe profile: {exc}") from exc
         return profile
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,8 +124,8 @@ class DecodedRecipe:
         return {
             "name": self.name,
             "description": self.description,
-            "left_trigger": self.left_trigger.model_dump(),
-            "right_trigger": self.right_trigger.model_dump(),
+            "left_trigger": self.left_trigger.model_dump(mode="json"),
+            "right_trigger": self.right_trigger.model_dump(mode="json"),
             "lightbar_rgb": list(self.lightbar_rgb),
             "player_leds": self.player_leds,
             "mute_led": self.mute_led,

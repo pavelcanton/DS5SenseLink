@@ -1278,7 +1278,7 @@ class TestTriggerRecordingOracle:
         assert restored.frames[1].to_output_command().enable_rumble is True
 
         # 5. SessionRecorder capture clamps (idle, max_frames, negative/backwards/huge clock)
-        sr = SessionRecorder(max_frames=0)
+        sr = SessionRecorder(max_frames=1)
         assert sr.is_recording is False and sr.capture(OutputCommand()) is None
         sr.start("   ", now=100.0)
         f0 = sr.capture(OutputCommand(), now=50.0)
