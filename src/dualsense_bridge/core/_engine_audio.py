@@ -326,14 +326,19 @@ class EngineAudioCoordinator:
             else None
         )
         live_yield = yield_active or (is_yielding is not None and is_yielding())
-        if not connected and not is_mock:
-            live_haptics.set_paused(True, reason="device_reconnecting")
-            live_haptics.start(sink_mode=sink_mode, connection_mode=eff_mode, bt_sink=None)
-            reconfig = getattr(live_haptics, "reconfigure_transport", None)
-            if callable(reconfig):
-                reconfig(connection_mode=eff_mode, bt_sink=None, connected=False)
-            return live_haptics.set_paused(live_yield, reason=yield_reason if live_yield else "")
-        live_haptics.set_paused(live_yield, reason=yield_reason if live_yield else "")
+        restore_reason = yield_reason if live_yield else ""
+        if not connected and not is_mock and sink_mode != "mock":
+            pre_reason = yield_reason if live_yield else "device_reconnecting"
+            live_haptics.set_paused(True, reason=pre_reason)
+            try:
+                live_haptics.start(sink_mode=sink_mode, connection_mode=eff_mode, bt_sink=None)
+                reconfig = getattr(live_haptics, "reconfigure_transport", None)
+                if callable(reconfig):
+                    reconfig(connection_mode=eff_mode, bt_sink=None, connected=False)
+            finally:
+                live_haptics.set_paused(live_yield, reason=restore_reason)
+            return live_haptics.get_status()
+        live_haptics.set_paused(live_yield, reason=restore_reason)
         return live_haptics.start(sink_mode=sink_mode, connection_mode=eff_mode, bt_sink=bt_sink)
 
     def get_audio_trigger_snapshot(

@@ -198,14 +198,15 @@ def _unescape_vdf(value: str) -> str:
 
 
 def _validate_local_abs_dir_str(raw: str) -> pathlib.Path | None:
-    """Reject UNC, Windows device prefixes, NUL bytes, and relative paths before any FS stat."""
+    """Reject UNC, device prefixes, NUL bytes, '..' segments, and relative paths."""
     cleaned = raw.strip()
     if not cleaned or "\x00" in cleaned:
         return None
-    if cleaned.replace("/", "\\").startswith("\\\\"):
+    norm_slash = cleaned.replace("\\", "/")
+    if norm_slash.startswith("//") or ".." in norm_slash.split("/"):
         return None
     candidate = pathlib.Path(cleaned)
-    if not candidate.is_absolute():
+    if not candidate.is_absolute() or ".." in candidate.parts:
         return None
     return candidate
 

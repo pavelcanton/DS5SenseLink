@@ -31,6 +31,7 @@ from dualsense_bridge.core import profiles as profiles_mod
 from dualsense_bridge.core._engine_audio import _CoalescedBurstRunner
 from dualsense_bridge.core._fs_guard import (
     atomic_write_text,
+    has_reparse_segment,
     has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,
     loads_strict_json,
@@ -1882,3 +1883,73 @@ class TestRound2AuditOracles:
         ):
             with pytest.raises(ValidationError):
                 GameCatalogEntry.model_validate(bad_entry)
+
+    def test_r3_a1_disconnected_start_exception_restores_pause_and_yield_state(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # (a) Unyielded disconnected physical transport: bt_0x32 raises ValueError,
+        #     MUST NOT leak paused=True / pause_reason='device_reconnecting'
+        disc_tx = _FakePhysicalTx("bluetooth", connected=False)
+        live = LiveAudioHapticsWorker()
+        eng = DualSenseWorkbenchEngine(disc_tx, profile_dir=tmp_path / "p_r3a1", live_haptics=live)
+        assert live.get_status().paused is False
+        assert live.get_status().pause_reason == ""
+        with pytest.raises(ValueError, match="bt_0x32"):
+            eng.start_live_haptics("bt_0x32")
+        st_after = eng.get_live_haptics_status()
+        assert st_after.running is False
+        assert st_after.paused is False
+        assert st_after.pause_reason == ""
+        assert st_after.reconnecting is False
+
+        # (b) Disconnected physical transport with sink_mode='mock' does not pre-pause/reconnect
+        st_mock = eng.start_live_haptics("mock")
+        try:
+            assert st_mock.running is True and st_mock.reconnecting is False
+            assert st_mock.paused is False
+        finally:
+            eng.stop_live_haptics()
+
+        # (c) Already yielded disconnected transport: failed bt_0x32 preserves yield pause_reason
+        native_game = GameMetadata(
+            exe_names=("native.exe",),
+            title="Native",
+            profile_id="default",
+            native_dualsense_usb=True,
+            native_dualsense_bt=False,
+            notes="",
+            game_id="native_r3",
+            passthrough_mode="native_usb_yield",
+        )
+        disc_usb = _FakePhysicalTx("usb", connected=False)
+        live_y = LiveAudioHapticsWorker()
+        eng_y = DualSenseWorkbenchEngine(
+            disc_usb, profile_dir=tmp_path / "p_r3a1y", live_haptics=live_y
+        )
+        eng_y._apply_yield_and_game_layer(native_game, now=None)
+        assert live_y.get_status().paused is True
+        assert live_y.get_status().pause_reason == "native_usb_yield"
+        with pytest.raises(ValueError, match="bt_0x32"):
+            eng_y.start_live_haptics("bt_0x32")
+        st_y = eng_y.get_live_haptics_status()
+        assert st_y.paused is True and st_y.pause_reason == "native_usb_yield"
+
+    def test_r3_b1_dotdot_after_missing_segment_blocked_in_fs_guard_and_scanner(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        real_parent = tmp_path / "RealParentR3"
+        (real_parent / "SubGame").mkdir(parents=True)
+        junc_parent = tmp_path / "JuncParentR3"
+        _create_link_or_junction(junc_parent, real_parent, is_dir=True)
+
+        win_bypass = f"{tmp_path}\\NoSuchDir\\..\\JuncParentR3\\SubGame"
+        posix_bypass = f"{tmp_path.as_posix()}/NoSuchDir/../JuncParentR3/SubGame"
+        for raw in (win_bypass, posix_bypass):
+            assert _resolve_local_dir(raw) is None
+            assert has_symlink_or_mount_ancestor(pathlib.Path(raw)) is True
+        assert has_reparse_segment(tmp_path, pathlib.Path("NoSuchDir/../JuncParentR3")) is True
+        assert has_reparse_segment(tmp_path / "NoSuchDir" / "..", pathlib.Path("SubGame")) is True
+        # Legitimate directory whose name contains '..' inside a component still resolves
+        dotted_dir = tmp_path / "Game..v2"
+        dotted_dir.mkdir()
+        assert _resolve_local_dir(str(dotted_dir)) == dotted_dir.resolve()

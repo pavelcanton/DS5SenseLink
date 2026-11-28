@@ -68,8 +68,14 @@ def _stat_is_symlink_or_mount(st: os.stat_result) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _has_dotdot_segment(path: pathlib.Path) -> bool:
+    return ".." in path.parts or ".." in str(path).replace("\\", "/").split("/")
+
+
 def has_symlink_or_mount_ancestor(path: pathlib.Path) -> bool:
     """Incrementally check every path component for symlink or NTFS junction/mount reparse tags."""
+    if _has_dotdot_segment(path):
+        return True
     parts = path.parts
     if not parts:
         return False
@@ -89,6 +95,8 @@ def has_symlink_or_mount_ancestor(path: pathlib.Path) -> bool:
 
 def has_reparse_segment(root: pathlib.Path, rel: pathlib.Path) -> bool:
     """Return True if root or any segment along root/rel is a symlink or reparse point."""
+    if _has_dotdot_segment(root) or _has_dotdot_segment(rel):
+        return True
     if is_symlink_or_reparse(root):
         return True
     cursor = root
