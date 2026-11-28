@@ -21,14 +21,14 @@ from dualsense_bridge.transport.base import ConnectionMode
 logger = logging.getLogger(__name__)
 IOCTL_BTH_DISCONNECT_DEVICE: int = 0x0041000C
 
+_INVALID_HANDLE_VALUE: int = ctypes.c_void_p(-1).value or -1
 _STICK_DELTA, _TRIGGER_DELTA = 12, 8
 _ERR_ACCESS_DENIED, _ERR_INVALID_PARAM = 5, 87
 _ERR_NOT_SUPPORTED, _ERR_MOD_NOT_FOUND, _ERR_NO_MORE_ITEMS = 50, 126, 259
 _FUEL_BANDS = ((5, 0x00), (20, 0x04), (40, 0x0A), (60, 0x15), (80, 0x1B))
-_STRICT_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
-_FLEX_MAC_RE = re.compile(
-    r"^([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})(?:[:-][0-9A-Fa-f]{2}){3}$"
-)
+_H2 = r"[0-9A-Fa-f]{2}"
+_STRICT_MAC_RE = re.compile(rf"^{_H2}(?::{_H2}){{5}}$")
+_FLEX_MAC_RE = re.compile(rf"^({_H2})([:-])({_H2})\2({_H2})(?:\2{_H2}){{3}}$")
 _REDACTED_MAC = "**:**:**:**:**:**"
 _MODE_ALIASES: dict[str, ConnectionMode] = {
     "usb": "usb", "bluetooth": "bluetooth", "bt": "bluetooth", "mock": "mock",
@@ -75,6 +75,10 @@ def _normalize_connection_mode(mode: object) -> ConnectionMode:
     return resolved
 
 
+def _valid_handle(raw: int | None) -> int | None:
+    return None if raw is None or int(raw) in (0, -1, _INVALID_HANDLE_VALUE) else int(raw)
+
+
 def battery_percent_to_fuel_bar(battery_percent: int) -> int:
     """Map battery percentage (0..100) to Sony 5-LED symmetric player indicator bitmask."""
     if isinstance(battery_percent, bool) or not isinstance(battery_percent, int):
@@ -88,12 +92,10 @@ def battery_percent_to_fuel_bar(battery_percent: int) -> int:
 
 def mask_mac_address(mac_address: str) -> str:
     """Mask a Bluetooth MAC address to its OUI prefix (AA:BB:CC:**:**:**) for PII safety."""
-    if not isinstance(mac_address, str):
-        return _REDACTED_MAC
-    m = _FLEX_MAC_RE.fullmatch(mac_address.strip())
+    m = _FLEX_MAC_RE.fullmatch(mac_address.strip()) if isinstance(mac_address, str) else None
     if m is None:
         return _REDACTED_MAC
-    return f"{m.group(1).upper()}:{m.group(2).upper()}:{m.group(3).upper()}:**:**:**"
+    return f"{m[1].upper()}:{m[3].upper()}:{m[4].upper()}:**:**:**"
 
 
 def parse_bth_addr(mac_address: str) -> int:
@@ -121,18 +123,16 @@ class PowerGuardianConfig:
     auto_bt_disconnect_minutes: int = 0
 
     def __post_init__(self) -> None:
-        for f in (
-            "enabled", "idle_trigger_disarm_enabled",
-            "auto_eco_throttle_enabled", "battery_fuel_bar_enabled",
-        ):
+        for f in ("enabled", "idle_trigger_disarm_enabled", "auto_eco_throttle_enabled",
+                  "battery_fuel_bar_enabled"):
             _require_bool(f, getattr(self, f))
         idle = _require_finite_float("idle_disarm_seconds", self.idle_disarm_seconds)
         if not 10.0 <= idle <= 7200.0:
             raise ValueError(f"idle_disarm_seconds must be in [10.0, 7200.0], got {idle}")
         object.__setattr__(self, "idle_disarm_seconds", idle)
-        _require_int_in_range("eco_battery_threshold_pct", self.eco_battery_threshold_pct, 5, 50)
-        _require_int_in_range("eco_hysteresis_pct", self.eco_hysteresis_pct, 5, 25)
-        _require_int_in_range("eco_motor_power_reduction", self.eco_motor_power_reduction, 0, 0xFF)
+        for name, lo, hi in (("eco_battery_threshold_pct", 5, 50), ("eco_hysteresis_pct", 5, 25),
+                             ("eco_motor_power_reduction", 0, 0xFF)):
+            _require_int_in_range(name, getattr(self, name), lo, hi)
         mins = self.auto_bt_disconnect_minutes
         if isinstance(mins, bool) or not isinstance(mins, int):
             raise ValueError(f"auto_bt_disconnect_minutes must be int, got {type(mins).__name__}")
@@ -148,9 +148,7 @@ class PowerGuardianConfig:
         unknown = sorted(str(k) for k in patch if not isinstance(k, str) or k not in _CONFIG_KEYS)
         if unknown:
             raise ValueError(f"Unknown power_guardian config field(s): {', '.join(unknown)}")
-        merged = self.to_dict()
-        merged.update(patch)
-        return PowerGuardianConfig(**merged)
+        return PowerGuardianConfig(**{**self.to_dict(), **patch})
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,49 +167,45 @@ class PowerGuardianDecision:
     battery_status: BatteryStatus
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        lb = self.led_brightness
+        data, lb = asdict(self), self.led_brightness
         data["idle_seconds"] = round(self.idle_seconds, 3)
         data["led_brightness"] = int(lb) if lb is not None else None
         return data
 
 
-_Anchor = tuple[
-    tuple[int, int, int, int], tuple[int, int], tuple[int, int, int, int], TouchPoint, TouchPoint
-]
+_Anchor = tuple[tuple[int, ...], tuple[int, int], tuple[int, ...], TouchPoint, TouchPoint]
 
 
 def _snapshot_anchor(s: InputState) -> _Anchor:
-    return (
-        (s.lx, s.ly, s.rx, s.ry), (s.l2, s.r2),
-        (s.dpad, s.buttons_0, s.buttons_1, s.buttons_2), s.touch_0, s.touch_1,
-    )
+    return ((s.lx, s.ly, s.rx, s.ry), (s.l2, s.r2),
+            (s.dpad, s.buttons_0, s.buttons_1, s.buttons_2), s.touch_0, s.touch_1)
 
 
 def _touch_changed(prev: TouchPoint, cur: TouchPoint) -> bool:
-    if cur.active != prev.active:
-        return True
-    return cur.active and (cur.contact_id != prev.contact_id or cur.x != prev.x or cur.y != prev.y)
+    return cur.active != prev.active or (
+        cur.active and (cur.contact_id, cur.x, cur.y) != (prev.contact_id, prev.x, prev.y)
+    )
 
 
 def _detect_activity(anchor: _Anchor, s: InputState) -> bool:
-    sticks, triggers, buttons, t0, t1 = anchor
-    cur_sticks = (s.lx, s.ly, s.rx, s.ry)
-    if max(abs(a - b) for a, b in zip(cur_sticks, sticks, strict=True)) >= _STICK_DELTA:
-        return True
-    if max(abs(s.l2 - triggers[0]), abs(s.r2 - triggers[1])) >= _TRIGGER_DELTA:
-        return True
-    if (s.dpad, s.buttons_0, s.buttons_1, s.buttons_2) != buttons:
-        return True
-    return _touch_changed(t0, s.touch_0) or _touch_changed(t1, s.touch_1)
+    sticks, trigs, btns, t0, t1 = anchor
+    cur = (s.lx, s.ly, s.rx, s.ry)
+    return (
+        max(abs(a - b) for a, b in zip(cur, sticks, strict=True)) >= _STICK_DELTA
+        or max(abs(s.l2 - trigs[0]), abs(s.r2 - trigs[1])) >= _TRIGGER_DELTA
+        or (s.dpad, s.buttons_0, s.buttons_1, s.buttons_2) != btns
+        or _touch_changed(t0, s.touch_0) or _touch_changed(t1, s.touch_1)
+    )
 
 
 class PowerGuardian:
     """Thread-safe power guardian for idle disarm, BT eco hysteresis, fuel bar, and idle BT off."""
 
     def __init__(self, config: PowerGuardianConfig | None = None) -> None:
+        if config is not None and not isinstance(config, PowerGuardianConfig):
+            raise ValueError(f"config must be PowerGuardianConfig, got {type(config).__name__}")
         self._lock = threading.Lock()
-        self._config: PowerGuardianConfig = config or PowerGuardianConfig()
+        self._config: PowerGuardianConfig = PowerGuardianConfig() if config is None else config
         self._anchor: _Anchor | None = None
         self._last_activity_ts: float | None = None
         self._eco_active, self._bt_disconnect_emitted = False, False
@@ -224,15 +218,13 @@ class PowerGuardian:
 
     def reset(self) -> None:
         with self._lock:
-            self._anchor, self._last_activity_ts, self._last_decision = None, None, None
-            self._eco_active, self._bt_disconnect_emitted = False, False
+            self._anchor = self._last_activity_ts = self._last_decision = None
+            self._eco_active = self._bt_disconnect_emitted = False
 
     def _status_locked(self) -> dict[str, Any]:
         last = self._last_decision.to_dict() if self._last_decision is not None else None
-        return {
-            "config": self._config.to_dict(), "eco_active": self._eco_active,
-            "bt_disconnect_emitted": self._bt_disconnect_emitted, "last_decision": last,
-        }
+        return {"config": self._config.to_dict(), "eco_active": self._eco_active,
+                "bt_disconnect_emitted": self._bt_disconnect_emitted, "last_decision": last}
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
@@ -240,9 +232,13 @@ class PowerGuardian:
 
     def update_config(self, patch: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
-            new_cfg = self._config.with_patch(patch)
-            self._config, self._bt_disconnect_emitted = new_cfg, False
-            if not new_cfg.enabled or not new_cfg.auto_eco_throttle_enabled:
+            old, new = self._config, self._config.with_patch(patch)
+            self._config = new
+            if not new.enabled or new.auto_bt_disconnect_minutes != old.auto_bt_disconnect_minutes:
+                self._bt_disconnect_emitted = False
+            if not new.enabled:
+                self._anchor = self._last_activity_ts = None
+            if not new.enabled or not new.auto_eco_throttle_enabled:
                 self._eco_active = False
             return self._status_locked()
 
@@ -257,13 +253,11 @@ class PowerGuardian:
         if ts < self._last_activity_ts:
             self._last_activity_ts = ts
             return False, 0.0
-        return False, ts - self._last_activity_ts
+        dt = ts - self._last_activity_ts
+        return False, (dt if math.isfinite(dt) else sys.float_info.max)
 
     def _update_eco_locked(self, cfg: PowerGuardianConfig, is_bt: bool, state: InputState) -> bool:
-        if not (
-            cfg.enabled and cfg.auto_eco_throttle_enabled
-            and is_bt and state.battery_status == "discharging"
-        ):
+        if not (cfg.auto_eco_throttle_enabled and is_bt and state.battery_status == "discharging"):
             self._eco_active = False
             return False
         pct = state.battery_percent
@@ -273,32 +267,23 @@ class PowerGuardian:
             self._eco_active = False
         return self._eco_active
 
-    def _evaluate_connected_locked(
-        self, state: InputState, is_bt: bool, ts: float
+    def _evaluate_enabled_locked(
+        self, state: InputState, is_bt: bool, ts: float,
     ) -> PowerGuardianDecision:
-        cfg = self._config
+        cfg, pct = self._config, state.battery_percent
         user_active, idle_s = self._update_idle_locked(state, ts)
-        if not is_bt or not cfg.enabled:
+        if not is_bt:
             self._bt_disconnect_emitted = False
-        disarm = (
-            cfg.enabled and cfg.idle_trigger_disarm_enabled and idle_s >= cfg.idle_disarm_seconds
-        )
+        disarm = cfg.idle_trigger_disarm_enabled and idle_s >= cfg.idle_disarm_seconds
         eco = self._update_eco_locked(cfg, is_bt, state)
-        fuel = (
-            battery_percent_to_fuel_bar(state.battery_percent)
-            if (cfg.enabled and cfg.battery_fuel_bar_enabled) else None
-        )
-        bt_hit = (
-            cfg.enabled and cfg.auto_bt_disconnect_minutes > 0 and is_bt
-            and idle_s >= cfg.auto_bt_disconnect_minutes * 60.0
-        )
-        should_disc = bt_hit and not self._bt_disconnect_emitted
-        if should_disc:
+        fuel = battery_percent_to_fuel_bar(pct) if cfg.battery_fuel_bar_enabled else None
+        mins = cfg.auto_bt_disconnect_minutes
+        disc = mins > 0 and is_bt and idle_s >= mins * 60.0 and not self._bt_disconnect_emitted
+        if disc:
             self._bt_disconnect_emitted = True
         return PowerGuardianDecision(
             idle_s, user_active, disarm, eco, cfg.eco_motor_power_reduction if eco else None,
-            LedBrightness.LOW if eco else None, fuel, should_disc,
-            state.battery_percent, state.battery_status,
+            LedBrightness.LOW if eco else None, fuel, disc, pct, state.battery_status,
         )
 
     def evaluate(
@@ -310,25 +295,24 @@ class PowerGuardian:
             raise ValueError(f"state must be InputState, got {type(state).__name__}")
         conn = _normalize_connection_mode(connection_mode)
         _require_bool("connected", connected)
-        ts = time.monotonic() if now is None else _require_finite_float("now", now)
+        explicit_ts = None if now is None else _require_finite_float("now", now)
         with self._lock:
-            if not connected:
-                self._anchor, self._last_activity_ts = None, None
-                self._eco_active, self._bt_disconnect_emitted = False, False
+            ts = time.monotonic() if explicit_ts is None else explicit_ts
+            if not connected or not self._config.enabled:
+                self._anchor = self._last_activity_ts = None
+                self._eco_active = self._bt_disconnect_emitted = False
                 decision = PowerGuardianDecision(
                     0.0, False, False, False, None, None, None, False,
                     state.battery_percent, state.battery_status,
                 )
             else:
-                decision = self._evaluate_connected_locked(state, conn == "bluetooth", ts)
+                decision = self._evaluate_enabled_locked(state, conn == "bluetooth", ts)
             self._last_decision = decision
             return decision
 
 
 @dataclass(frozen=True, slots=True)
 class BtDisconnectResult:
-    """Result of a clean Bluetooth ACL link disconnect request (never unpairs)."""
-
     ok: bool
     masked_mac: str
     radios_tried: int
@@ -340,8 +324,6 @@ class BtDisconnectResult:
 
 
 class BtDisconnectOps(Protocol):
-    """Injectable low-level Bluetooth radio enumeration & ACL disconnect operations."""
-
     def find_first_radio(self) -> tuple[int | None, int | None, int]: ...
     def find_next_radio(self, find_handle: int) -> tuple[int | None, int]: ...
     def find_radio_close(self, find_handle: int) -> None: ...
@@ -360,7 +342,10 @@ def _load_win32_bt_libs() -> tuple[Any, Any]:
         raise OSError("ctypes.WinDLL is unavailable on this platform")
     vp, u32, i32 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
     p_vp = ctypes.POINTER(vp)
-    bth = win_dll("bthprops.cpl", use_last_error=True)
+    try:
+        bth = win_dll("bthprops.cpl", use_last_error=True)
+    except OSError:
+        bth = win_dll("BluetoothAPIs", use_last_error=True)
     k32 = win_dll("kernel32", use_last_error=True)
     for dll, name, args, res in (
         (bth, "BluetoothFindFirstRadio", [ctypes.POINTER(_BluetoothFindRadioParams), p_vp], vp),
@@ -390,17 +375,16 @@ class Win32BtDisconnectOps:
 
     def find_first_radio(self) -> tuple[int | None, int | None, int]:
         params = _BluetoothFindRadioParams(dwSize=ctypes.sizeof(_BluetoothFindRadioParams))
-        radio = ctypes.c_void_p(0)
-        fh = self._bthprops.BluetoothFindFirstRadio(ctypes.byref(params), ctypes.byref(radio))
-        rh = int(radio.value) if radio.value else None
-        return (int(fh), rh, 0) if fh else (None, rh, int(self._get_last_error()))
+        radio, byref = ctypes.c_void_p(0), ctypes.byref
+        fh = _valid_handle(self._bthprops.BluetoothFindFirstRadio(byref(params), byref(radio)))
+        rh = _valid_handle(radio.value)
+        return (fh, rh, 0) if fh is not None else (None, rh, int(self._get_last_error()))
 
     def find_next_radio(self, find_handle: int) -> tuple[int | None, int]:
-        radio = ctypes.c_void_p(0)
-        ok = bool(
-            self._bthprops.BluetoothFindNextRadio(ctypes.c_void_p(find_handle), ctypes.byref(radio))
-        )
-        return (int(radio.value), 0) if ok and radio.value else (None, int(self._get_last_error()))
+        radio, c_vp = ctypes.c_void_p(0), ctypes.c_void_p(find_handle)
+        ok = bool(self._bthprops.BluetoothFindNextRadio(c_vp, ctypes.byref(radio)))
+        rh = _valid_handle(radio.value)
+        return (rh, 0) if ok and rh is not None else (None, int(self._get_last_error()))
 
     def find_radio_close(self, find_handle: int) -> None:
         self._bthprops.BluetoothFindRadioClose(ctypes.c_void_p(find_handle))
@@ -420,21 +404,22 @@ class Win32BtDisconnectOps:
 def _disconnect_over_radios(
     active_ops: BtDisconnectOps, bth_addr: int, masked: str, find_h: int, radio_h: int | None
 ) -> BtDisconnectResult:
-    radios_tried, last_err = 0, 0
+    radios_tried, last_err, cur = 0, 0, _valid_handle(radio_h)
     try:
-        while radio_h:
+        while cur is not None:
             try:
                 radios_tried += 1
-                ok, err = active_ops.disconnect_acl(radio_h, bth_addr)
+                ok, err = active_ops.disconnect_acl(cur, bth_addr)
                 if ok:
                     logger.info("Disconnected Bluetooth ACL link for %s", masked)
                     msg = f"Disconnected Bluetooth ACL link for {masked}"
                     return BtDisconnectResult(True, masked, radios_tried, 0, msg)
                 last_err = err
             finally:
-                active_ops.close_handle(radio_h)
-            radio_h, next_err = active_ops.find_next_radio(find_h)
-            if not radio_h and last_err == 0 and next_err not in (0, _ERR_NO_MORE_ITEMS):
+                active_ops.close_handle(cur)
+            raw_next, next_err = active_ops.find_next_radio(find_h)
+            cur = _valid_handle(raw_next)
+            if cur is None and last_err == 0 and next_err not in (0, _ERR_NO_MORE_ITEMS):
                 last_err = next_err
     finally:
         active_ops.find_radio_close(find_h)
@@ -466,9 +451,10 @@ def disconnect_bluetooth_device(
         except (OSError, AttributeError):
             msg = "Windows Bluetooth radio API unavailable"
             return BtDisconnectResult(False, masked, 0, _ERR_MOD_NOT_FOUND, msg)
-    find_h, radio_h, first_err = active_ops.find_first_radio()
-    if not find_h:
-        if radio_h:
+    raw_find, raw_radio, first_err = active_ops.find_first_radio()
+    find_h, radio_h = _valid_handle(raw_find), _valid_handle(raw_radio)
+    if find_h is None:
+        if radio_h is not None:
             active_ops.close_handle(radio_h)
         msg = f"No Bluetooth radio found for {masked} (error {first_err})"
         return BtDisconnectResult(False, masked, 0, first_err, msg)

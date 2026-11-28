@@ -59,9 +59,7 @@ def _normalize_connection_mode(mode: object) -> ConnectionMode:
     return resolved
 
 
-def _resolve_timestamp(now: float | None) -> float:
-    if now is None:
-        return time.monotonic()
+def _validate_explicit_timestamp(now: object) -> float:
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise ValueError(f"now must be numeric or None, got {type(now).__name__}")
     try:
@@ -86,7 +84,9 @@ def _sanitize_audio_level(name: str, value: object) -> float:
 
 
 def _clamp_u8(value: float) -> int:
-    return 0 if value <= 0.0 else (255 if value >= 255.0 else round(value))
+    if not math.isfinite(value) or value <= 0.0:
+        return 0
+    return 255 if value >= 255.0 else round(value)
 
 
 def _lerp_rgb(
@@ -108,7 +108,7 @@ def _battery_rgb(battery_percent: int, ts: float, brightness: float) -> tuple[in
         return _scale_rgb(_lerp_rgb(_RGB_AMBER, _RGB_GREEN, (pct - 40) / 60.0), brightness)
     if pct >= 15:
         return _scale_rgb(_lerp_rgb(_RGB_RED, _RGB_AMBER, (pct - 15) / 25.0), brightness)
-    pulse = 0.5 + 0.5 * math.sin(2.0 * math.pi * 0.6 * ts)
+    pulse = 0.5 + 0.5 * math.sin(2.0 * math.pi * ((ts * 0.6) % 1.0))
     return _scale_rgb((255.0, 18.0, 12.0), (0.35 + 0.65 * pulse) * brightness)
 
 
@@ -119,7 +119,7 @@ def _charging_pulse_rgb(
     if status == "full":
         return _scale_rgb(_RGB_EMERALD, brightness)
     if status == "charging":
-        wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * 0.45 * ts)
+        wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * ((ts * 0.45) % 1.0))
         blended = _lerp_rgb(_RGB_CHARGE_AMBER, _RGB_CHARGE_CYAN, wave)
         return _scale_rgb(blended, (0.65 + 0.35 * wave) * brightness)
     return _battery_rgb(battery_percent, ts, brightness)
@@ -191,8 +191,12 @@ class DynamicLightbarController:
     """Thread-safe dynamic RGB lightbar synthesizer with BT/USB rate & delta guards."""
 
     def __init__(self, config: DynamicLightbarConfig | None = None) -> None:
+        if config is not None and not isinstance(config, DynamicLightbarConfig):
+            raise ValueError(
+                f"config must be DynamicLightbarConfig or None, got {type(config).__name__}"
+            )
         self._lock = threading.Lock()
-        self._config: DynamicLightbarConfig = config or DynamicLightbarConfig()
+        self._config: DynamicLightbarConfig = DynamicLightbarConfig() if config is None else config
         self._last_emit_ts: float | None = None
         self._last_emitted_rgb: tuple[int, int, int] | None = None
         self._audio_ema: float = 0.0
@@ -294,8 +298,9 @@ class DynamicLightbarController:
         c_rms, c_peak = _sanitize_audio_level("audio_rms", audio_rms), _sanitize_audio_level(
             "audio_peak", audio_peak
         )
-        ts = _resolve_timestamp(now)
+        explicit_ts = None if now is None else _validate_explicit_timestamp(now)
         with self._lock:
+            ts = time.monotonic() if explicit_ts is None else explicit_ts
             cfg = self._config
             if cfg.mode == "static":
                 return LightbarTickResult(None, False, "static", False)
