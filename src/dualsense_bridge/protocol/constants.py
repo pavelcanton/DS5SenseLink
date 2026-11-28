@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import IntEnum, IntFlag
+from types import MappingProxyType
 
 SONY_VID: int = 0x054C
 DUALSENSE_PID: int = 0x0CE6
@@ -30,12 +32,14 @@ FEATURE_REPORT_PAIRING_SIZE: int = 20
 FEATURE_REPORT_FIRMWARE_ID: int = 0x20
 FEATURE_REPORT_FIRMWARE_SIZE: int = 64
 
-BT_OUTPUT_REPORT_SIZES: dict[int, int] = {
-    0x31: 78,
-    0x32: 142,
-    0x36: 398,
-    0x39: 547,
-}
+BT_OUTPUT_REPORT_SIZES: Mapping[int, int] = MappingProxyType(
+    {
+        0x31: 78,
+        0x32: 142,
+        0x36: 398,
+        0x39: 547,
+    }
+)
 
 
 # Bluetooth TLV subpacket tags inside output reports 0x31..0x39

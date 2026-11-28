@@ -15,53 +15,109 @@ from dualsense_bridge.protocol.constants import (
 _U32_LE = struct.Struct("<I")
 
 
+def _validate_byte_buffer(
+    data: bytes | bytearray | memoryview, name: str = "buffer"
+) -> bytes | bytearray | memoryview:
+    """Validate a 1D C-contiguous unsigned-byte buffer without pinning bytearray exports."""
+    t = type(data)
+    if t is bytes or t is bytearray:
+        return data
+    if isinstance(data, memoryview):
+        if data.ndim != 1 or data.format not in ("B", "@B") or not data.c_contiguous:
+            raise ValueError(
+                f"{name} memoryview must be 1D C-contiguous unsigned bytes ('B'), "
+                f"got ndim={data.ndim}, format={data.format!r}, c_contiguous={data.c_contiguous}"
+            )
+        return data
+    if isinstance(data, (bytes, bytearray)):
+        with memoryview(data) as mv:
+            return mv.tobytes()
+    raise TypeError(
+        f"{name} must be bytes, bytearray, or memoryview, got {t.__name__}"
+    )
+
+
+def _crc32_prefix(buf: bytes | bytearray | memoryview, length: int, seed: int) -> int:
+    if isinstance(buf, memoryview):
+        with buf[:length] as body:
+            return zlib.crc32(body, seed) & 0xFFFFFFFF
+    with memoryview(buf) as view, view[:length] as body:
+        return zlib.crc32(body, seed) & 0xFFFFFFFF
+
+
+def _validate_seed(seed: int) -> int:
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError(f"CRC-32 seed must be an int (not bool), got {type(seed).__name__}")
+    if not 0 <= seed <= 0xFFFFFFFF:
+        raise ValueError(f"CRC-32 seed must be in [0, 0xFFFFFFFF], got {seed}")
+    return seed
+
+
 def compute_bt_crc32(payload: bytes | bytearray | memoryview, seed: int) -> int:
     """Compute IEEE 802.3 CRC-32 starting from a DualSense HIDP header pre-seed."""
-    return zlib.crc32(payload, seed) & 0xFFFFFFFF
+    buf = _validate_byte_buffer(payload, "payload")
+    seed_val = _validate_seed(seed)
+    return zlib.crc32(buf, seed_val) & 0xFFFFFFFF
 
 
 def compute_bt_output_crc32(report_without_crc: bytes | bytearray | memoryview) -> int:
     """Compute CRC-32 for a Bluetooth output report (HIDP 0xA2 -> seed 0xEADA2D49)."""
-    return zlib.crc32(report_without_crc, BT_CRC_SEED_OUTPUT) & 0xFFFFFFFF
+    return compute_bt_crc32(report_without_crc, BT_CRC_SEED_OUTPUT)
 
 
 def compute_bt_input_crc32(report_without_crc: bytes | bytearray | memoryview) -> int:
     """Compute CRC-32 for a Bluetooth input report (HIDP 0xA1 -> seed 0x73D37CF3)."""
-    return zlib.crc32(report_without_crc, BT_CRC_SEED_INPUT) & 0xFFFFFFFF
+    return compute_bt_crc32(report_without_crc, BT_CRC_SEED_INPUT)
 
 
 def compute_bt_feature_set_crc32(report_without_crc: bytes | bytearray | memoryview) -> int:
     """Compute CRC-32 for a Bluetooth SET_REPORT feature frame (HIDP 0x53 -> 0x2060EFC3)."""
-    return zlib.crc32(report_without_crc, BT_CRC_SEED_FEATURE_SET) & 0xFFFFFFFF
+    return compute_bt_crc32(report_without_crc, BT_CRC_SEED_FEATURE_SET)
 
 
 def compute_bt_feature_get_crc32(report_without_crc: bytes | bytearray | memoryview) -> int:
     """Compute CRC-32 for a Bluetooth GET_REPORT feature response (HIDP 0xA3 -> 0x9DDD1DDF)."""
-    return zlib.crc32(report_without_crc, BT_CRC_SEED_FEATURE_GET) & 0xFFFFFFFF
+    return compute_bt_crc32(report_without_crc, BT_CRC_SEED_FEATURE_GET)
 
 
 def write_bt_crc32_into(buf: bytearray, seed: int = BT_CRC_SEED_OUTPUT) -> bytes:
     """Write trailing 4-byte little-endian CRC-32 in-place into buf and return immutable bytes."""
-    body_len = len(buf) - 4
+    if not isinstance(buf, bytearray):
+        raise TypeError(f"buf must be bytearray, got {type(buf).__name__}")
+    seed_val = _validate_seed(seed)
+    buf_len = bytearray.__len__(buf)
+    body_len = buf_len - 4
     if body_len < 1:
-        raise ValueError(f"BT report buffer must be >= 5 bytes for in-place CRC, got {len(buf)}")
-    crc = zlib.crc32(memoryview(buf)[:body_len], seed) & 0xFFFFFFFF
+        raise ValueError(f"BT report buffer must be >= 5 bytes for in-place CRC, got {buf_len}")
+    crc = _crc32_prefix(buf, body_len, seed_val)
     _U32_LE.pack_into(buf, body_len, crc)
     return bytes(buf)
 
 
-def append_bt_crc32(report_without_crc: bytes | bytearray, seed: int = BT_CRC_SEED_OUTPUT) -> bytes:
+def append_bt_crc32(
+    report_without_crc: bytes | bytearray | memoryview,
+    seed: int = BT_CRC_SEED_OUTPUT,
+) -> bytes:
     """Return a new immutable bytes buffer with the 4-byte little-endian CRC-32 appended."""
-    crc = zlib.crc32(report_without_crc, seed) & 0xFFFFFFFF
-    return bytes(report_without_crc) + _U32_LE.pack(crc)
+    buf = _validate_byte_buffer(report_without_crc, "report_without_crc")
+    seed_val = _validate_seed(seed)
+    if len(buf) < 1:
+        raise ValueError("BT report body must be >= 1 byte before appending CRC-32")
+    crc = zlib.crc32(buf, seed_val) & 0xFFFFFFFF
+    return bytes(buf) + _U32_LE.pack(crc)
 
 
-def verify_bt_crc32(full_report: bytes | bytearray, seed: int = BT_CRC_SEED_INPUT) -> bool:
+def verify_bt_crc32(
+    full_report: bytes | bytearray | memoryview,
+    seed: int = BT_CRC_SEED_INPUT,
+) -> bool:
     """Verify the trailing 4-byte little-endian CRC-32 on a complete BT HID report."""
-    n = len(full_report)
+    buf = _validate_byte_buffer(full_report, "full_report")
+    seed_val = _validate_seed(seed)
+    n = len(buf)
     if n < 5:
         return False
     body_len = n - 4
-    expected = zlib.crc32(memoryview(full_report)[:body_len], seed) & 0xFFFFFFFF
-    actual: int = _U32_LE.unpack_from(full_report, body_len)[0]
+    expected = _crc32_prefix(buf, body_len, seed_val)
+    actual: int = _U32_LE.unpack_from(buf, body_len)[0]
     return expected == actual

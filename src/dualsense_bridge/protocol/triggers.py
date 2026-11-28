@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Literal
 
 from dualsense_bridge.protocol.constants import (
@@ -13,6 +15,7 @@ from dualsense_bridge.protocol.constants import (
     TRIGGER_BLOCK_SIZE,
     TriggerOpcode,
 )
+from dualsense_bridge.protocol.crc32 import _validate_byte_buffer
 
 TriggerModeName = Literal[
     "off",
@@ -37,6 +40,12 @@ class UnsafeTriggerOpcodeError(ValueError):
 
 def validate_trigger_opcode(opcode: int, *, allow_unofficial: bool = True) -> None:
     """Enforce the strict DualSense adaptive trigger opcode firewall."""
+    if not isinstance(allow_unofficial, bool):
+        raise TypeError(f"allow_unofficial must be bool, got {type(allow_unofficial).__name__}")
+    if isinstance(opcode, bool) or not isinstance(opcode, int):
+        raise UnsafeTriggerOpcodeError(
+            f"Trigger opcode must be an int (not bool), got {type(opcode).__name__}: {opcode!r}"
+        )
     if not 0 <= opcode <= 0xFF:
         raise UnsafeTriggerOpcodeError(f"Trigger opcode out of byte range: {opcode}")
     if opcode in DANGEROUS_TRIGGER_OPCODES:
@@ -56,19 +65,31 @@ def validate_trigger_opcode(opcode: int, *, allow_unofficial: bool = True) -> No
         )
 
 
-def validate_raw_trigger_block(block: bytes, *, allow_unofficial: bool = True) -> bytes:
+def validate_raw_trigger_block(
+    block: bytes | bytearray | memoryview,
+    *,
+    allow_unofficial: bool = True,
+) -> bytes:
     """Validate an 11-byte raw trigger block against the opcode firewall."""
-    if len(block) != TRIGGER_BLOCK_SIZE:
+    buf = _validate_byte_buffer(block, "block")
+    if len(buf) != TRIGGER_BLOCK_SIZE:
         raise ValueError(
-            f"Trigger block must be exactly {TRIGGER_BLOCK_SIZE} bytes, got {len(block)}"
+            f"Trigger block must be exactly {TRIGGER_BLOCK_SIZE} bytes, got {len(buf)}"
         )
-    validate_trigger_opcode(block[0], allow_unofficial=allow_unofficial)
-    return bytes(block)
+    validate_trigger_opcode(buf[0], allow_unofficial=allow_unofficial)
+    return bytes(buf)
+
+
+def _require_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int (not bool), got {type(value).__name__}")
+    return value
 
 
 def _check_range(name: str, value: int, low: int, high: int) -> None:
-    if not low <= value <= high:
-        raise ValueError(f"{name} must be in [{low}, {high}], got {value}")
+    val = _require_int(name, value)
+    if not low <= val <= high:
+        raise ValueError(f"{name} must be in [{low}, {high}], got {val}")
 
 
 def _pack_10_zones(zones: tuple[int, ...]) -> tuple[int, int, int, int, int, int]:
@@ -114,9 +135,13 @@ class TriggerEffect:
     zones: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
-        if self.mode not in _VALID_TRIGGER_MODES:
+        if not isinstance(self.mode, str) or self.mode not in _VALID_TRIGGER_MODES:
             raise UnsafeTriggerOpcodeError(f"Unsupported trigger mode: {self.mode}")
         if self.zones is not None:
+            if not isinstance(self.zones, tuple):
+                raise TypeError(
+                    f"zones must be a tuple of 10 ints, got {type(self.zones).__name__}"
+                )
             if len(self.zones) != 10:
                 raise ValueError(f"zones must have exactly 10 entries, got {len(self.zones)}")
             for idx, val in enumerate(self.zones):
@@ -137,16 +162,22 @@ class TriggerEffect:
         if self.mode == "weapon" and self.strength > 0:
             _check_range("weapon.position", self.position, 2, 7)
             _check_range("weapon.end_position", self.end_position, self.position + 1, 8)
-        elif self.mode == "bow" and self.strength > 0 and self.snap_force > 0:
+            return
+        if self.mode == "bow" and self.strength > 0 and self.snap_force > 0:
             _check_range("bow.position", self.position, 0, 7)
             _check_range("bow.end_position", self.end_position, self.position + 1, 8)
-            _check_range("bow.snap_force", self.snap_force, 1, 8)
-        elif self.mode == "galloping" and self.frequency > 0:
+            return
+        if self.mode == "galloping" and self.frequency > 0:
             _check_range("galloping.position", self.position, 0, 8)
             _check_range("galloping.end_position", self.end_position, self.position + 1, 9)
             _check_range("galloping.first_foot", self.first_foot, 0, 6)
             _check_range("galloping.second_foot", self.second_foot, self.first_foot + 1, 7)
-        elif self.mode == "machine" and self.frequency > 0:
+            return
+        if (
+            self.mode == "machine"
+            and self.frequency > 0
+            and (self.amplitude_a > 0 or self.amplitude_b > 0)
+        ):
             _check_range("machine.position", self.position, 0, 8)
             _check_range("machine.end_position", self.end_position, self.position + 1, 9)
 
@@ -157,10 +188,9 @@ class TriggerEffect:
 
     def encode(self, *, allow_unofficial: bool = True) -> bytes:
         """Encode this trigger effect into a validated 11-byte DualSense trigger block."""
-        block = self._encode_unchecked()
-        if not allow_unofficial and block[0] not in OFFICIAL_TRIGGER_OPCODES:
-            validate_trigger_opcode(block[0], allow_unofficial=False)
-        return block
+        return validate_raw_trigger_block(
+            self._encode_unchecked(), allow_unofficial=allow_unofficial
+        )
 
     def _encode_unchecked(self) -> bytes:
         if self.mode == "off":
@@ -175,7 +205,9 @@ class TriggerEffect:
             return self._encode_bow()
         if self.mode == "galloping":
             return self._encode_galloping()
-        return self._encode_machine()
+        if self.mode == "machine":
+            return self._encode_machine()
+        raise UnsafeTriggerOpcodeError(f"Unsupported trigger mode: {self.mode}")
 
     def _encode_feedback(self) -> bytes:
         zones = self._effective_zones()
@@ -306,7 +338,7 @@ class TriggerEffect:
         if self.mode == "bow":
             if self.strength == 0 or self.snap_force == 0:
                 return [0.0] * 10
-            steps = max(1, self.end_position - self.position + 1)
+            steps = self.end_position - self.position + 1
             return [
                 round(min(1.0, (self.strength / 8.0) * ((i - self.position + 1) / steps)), 3)
                 if self.position <= i <= self.end_position
@@ -317,45 +349,49 @@ class TriggerEffect:
             if self.frequency == 0:
                 return [0.0] * 10
             return [0.75 if self.position <= i <= self.end_position else 0.0 for i in range(10)]
-        # machine
-        if self.frequency == 0:
-            return [0.0] * 10
-        peak = max(self.amplitude_a, self.amplitude_b) / 7.0
-        return [
-            round(peak, 3) if self.position <= i <= self.end_position else 0.0 for i in range(10)
-        ]
+        if self.mode == "machine":
+            if self.frequency == 0:
+                return [0.0] * 10
+            peak = max(self.amplitude_a, self.amplitude_b) / 7.0
+            return [
+                round(peak, 3) if self.position <= i <= self.end_position else 0.0
+                for i in range(10)
+            ]
+        raise UnsafeTriggerOpcodeError(f"Unsupported trigger mode: {self.mode}")
 
 
-TRIGGER_PRESETS: dict[str, TriggerEffect] = {
-    "off": TriggerEffect(mode="off"),
-    "fps_hair_trigger": TriggerEffect(mode="weapon", position=2, end_position=4, strength=6),
-    "heavy_rifle": TriggerEffect(mode="weapon", position=3, end_position=6, strength=8),
-    "smg_burst": TriggerEffect(
-        mode="machine",
-        position=2,
-        end_position=8,
-        amplitude_a=3,
-        amplitude_b=7,
-        frequency=32,
-        period=3,
-    ),
-    "bow_draw": TriggerEffect(mode="bow", position=1, end_position=7, strength=6, snap_force=7),
-    "racing_brake": TriggerEffect(
-        mode="feedback",
-        zones=(0, 1, 2, 3, 4, 5, 6, 7, 8, 8),
-    ),
-    "racing_abs": TriggerEffect(
-        mode="vibration",
-        position=4,
-        strength=6,
-        frequency=28,
-    ),
-    "horse_gallop": TriggerEffect(
-        mode="galloping",
-        position=2,
-        end_position=8,
-        first_foot=2,
-        second_foot=5,
-        frequency=6,
-    ),
-}
+TRIGGER_PRESETS: Mapping[str, TriggerEffect] = MappingProxyType(
+    {
+        "off": TriggerEffect(mode="off"),
+        "fps_hair_trigger": TriggerEffect(mode="weapon", position=2, end_position=4, strength=6),
+        "heavy_rifle": TriggerEffect(mode="weapon", position=3, end_position=6, strength=8),
+        "smg_burst": TriggerEffect(
+            mode="machine",
+            position=2,
+            end_position=8,
+            amplitude_a=3,
+            amplitude_b=7,
+            frequency=32,
+            period=3,
+        ),
+        "bow_draw": TriggerEffect(mode="bow", position=1, end_position=7, strength=6, snap_force=7),
+        "racing_brake": TriggerEffect(
+            mode="feedback",
+            zones=(0, 1, 2, 3, 4, 5, 6, 7, 8, 8),
+        ),
+        "racing_abs": TriggerEffect(
+            mode="vibration",
+            position=4,
+            strength=6,
+            frequency=28,
+        ),
+        "horse_gallop": TriggerEffect(
+            mode="galloping",
+            position=2,
+            end_position=8,
+            first_foot=2,
+            second_foot=5,
+            frequency=6,
+        ),
+    }
+)
