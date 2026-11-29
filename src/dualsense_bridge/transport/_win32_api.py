@@ -250,26 +250,84 @@ def _validate_max_drain(max_drain: int) -> int:
     return val
 
 
+def _cancel_and_wait_overlapped(
+    handle: int,
+    k32: Any,
+    ol: _Overlapped,
+    transferred: wintypes.DWORD,
+) -> bool:
+    """Cancel an in-flight IRP and block until the kernel completes it."""
+    with contextlib.suppress(OSError):
+        k32.CancelIoEx(handle, ctypes.byref(ol))
+    return bool(
+        k32.GetOverlappedResult(handle, ctypes.byref(ol), ctypes.byref(transferred), True)
+    )
+
+
 def _reap_overlapped_io(
     handle: int,
     k32: Any,
     ol: _Overlapped,
     transferred: wintypes.DWORD,
     pinned_buf: Any = None,
+    *,
+    on_orphan: Callable[[], None] | None = None,
 ) -> bool:
-    """Cancel and synchronously reap an in-flight IRP; quarantine buffers if interrupted."""
+    """Cancel and synchronously reap an in-flight IRP; quarantine buffers & handles on abort."""
     reaped = False
     try:
-        with contextlib.suppress(OSError):
-            k32.CancelIoEx(handle, ctypes.byref(ol))
-        ok = bool(
-            k32.GetOverlappedResult(handle, ctypes.byref(ol), ctypes.byref(transferred), True)
-        )
+        ok = _cancel_and_wait_overlapped(handle, k32, ol, transferred)
         reaped = True
         return ok
     finally:
         if not reaped:
             _ORPHANED_IRP_PINS.append((ol, pinned_buf))
+            if on_orphan is not None:
+                on_orphan()
+
+
+def _submit_overlapped_io(
+    handle: int,
+    k32: Any,
+    ol_ref: Any,
+    transferred: wintypes.DWORD,
+    get_last_error: Callable[[], int],
+    submit: Callable[[Any], Any],
+) -> tuple[bool, int, int] | None:
+    """Submit an overlapped call; return ``(ok, n_bytes, err)`` if settled or ``None`` if async."""
+    if submit(ol_ref):
+        if k32.GetOverlappedResult(handle, ol_ref, ctypes.byref(transferred), False):
+            return True, int(transferred.value), 0
+        err = int(get_last_error())
+        if err != _ERROR_IO_INCOMPLETE:
+            return False, 0, err
+        return None
+    err = int(get_last_error())
+    if err != _ERROR_IO_PENDING:
+        return False, 0, err
+    return None
+
+
+def _poll_wait_overlapped_io(
+    handle: int,
+    k32: Any,
+    event: int,
+    clamped_ms: int,
+    ol_ref: Any,
+    transferred: wintypes.DWORD,
+    get_last_error: Callable[[], int],
+) -> tuple[tuple[bool, int, int] | None, int]:
+    """Wait on an overlapped event; return ``(result, wait_err)`` (None if reap needed)."""
+    wait_res = int(k32.WaitForSingleObject(event, clamped_ms))
+    if wait_res == _WAIT_OBJECT_0:
+        res_ok = bool(k32.GetOverlappedResult(handle, ol_ref, ctypes.byref(transferred), False))
+        err = 0 if res_ok else int(get_last_error())
+        if res_ok or err != _ERROR_IO_INCOMPLETE:
+            return (res_ok, int(transferred.value), err), 0
+        return None, err
+    if wait_res == _WAIT_FAILED:
+        return None, int(get_last_error())
+    return None, wait_res
 
 
 def _execute_overlapped_io(
@@ -281,75 +339,36 @@ def _execute_overlapped_io(
     get_last_error: Callable[[], int],
     pinned_buf: Any,
     submit: Callable[[Any], Any],
+    on_orphan: Callable[[], None] | None = None,
 ) -> tuple[bool, int, int, bool]:
-    """Atomically submit, wait, and reap a Win32 overlapped I/O request.
-
-    Returns ``(ok, transferred_bytes, win32_err, reset_failed)``.
-
-    Enforces MSDN overlapped rules: callers MUST pass ``None`` (NULL) for
-    ``lpNumberOfBytes*``/``lpBytesReturned``, synchronous ``TRUE`` returns retrieve
-    transferred bytes via ``GetOverlappedResult(..., False)``, and any ``BaseException``
-    (including during ``get_last_error()``, wait, or poll) triggers ``CancelIoEx`` plus
-    blocking ``GetOverlappedResult(..., True)`` with quarantine pinning if reaping itself
-    is interrupted.
-    """
+    """Atomically submit, wait, and reap a Win32 overlapped I/O request."""
     if not handle or not event or k32 is None:
         raise RuntimeError("Win32HidTransport handle is not open")
     clamped_ms = _validate_timeout_ms(timeout_ms)
     if not k32.ResetEvent(event):
         return False, 0, int(get_last_error()), True
-
     ol = _Overlapped(hEvent=event)
-    ol_ref = ctypes.byref(ol)
-    transferred = wintypes.DWORD(0)
-    irp_pending = False
+    ol_ref, transferred, irp_pending = ctypes.byref(ol), wintypes.DWORD(0), True
     try:
-        ok = bool(submit(ol_ref))
-        if ok:
-            irp_pending = True
-            res_ok = bool(
-                k32.GetOverlappedResult(handle, ol_ref, ctypes.byref(transferred), False)
-            )
-            if res_ok:
-                irp_pending = False
-                return True, int(transferred.value), 0, False
-            err = int(get_last_error())
-            if err != _ERROR_IO_INCOMPLETE:
-                irp_pending = False
-                return False, 0, err, False
-        else:
-            # Submission returned FALSE: the kernel may have queued an async IRP
-            # (ERROR_IO_PENDING). Arm reaping BEFORE get_last_error() so a BaseException
-            # inside get_last_error() still cancels & reaps the kernel IRP.
-            irp_pending = True
-            err = int(get_last_error())
-            if err != _ERROR_IO_PENDING:
-                irp_pending = False
-                return False, 0, err, False
-
-        wait_res = int(k32.WaitForSingleObject(event, clamped_ms))
-        if wait_res == _WAIT_OBJECT_0:
-            res_ok = bool(
-                k32.GetOverlappedResult(handle, ol_ref, ctypes.byref(transferred), False)
-            )
-            err = 0 if res_ok else int(get_last_error())
-            if res_ok or err != _ERROR_IO_INCOMPLETE:
-                irp_pending = False
-                return res_ok, int(transferred.value), err, False
-        elif wait_res == _WAIT_FAILED:
-            err = int(get_last_error())
-        else:
-            err = wait_res
-
+        immediate = _submit_overlapped_io(handle, k32, ol_ref, transferred, get_last_error, submit)
+        if immediate is not None:
+            irp_pending = False
+            return (*immediate, False)
+        waited, wait_err = _poll_wait_overlapped_io(
+            handle, k32, event, clamped_ms, ol_ref, transferred, get_last_error
+        )
+        if waited is not None:
+            irp_pending = False
+            return (*waited, False)
+        reaped_ok = _cancel_and_wait_overlapped(handle, k32, ol, transferred)
         irp_pending = False
-        reaped_ok = _reap_overlapped_io(handle, k32, ol, transferred, pinned_buf)
         reaped_err = 0 if reaped_ok else int(get_last_error())
         if reaped_ok:
             return True, int(transferred.value), 0, False
-        return False, 0, reaped_err if reaped_err in _DISCONNECT_ERRORS else err, False
+        return False, 0, reaped_err if reaped_err in _DISCONNECT_ERRORS else wait_err, False
     finally:
         if irp_pending:
-            _reap_overlapped_io(handle, k32, ol, transferred, pinned_buf)
+            _reap_overlapped_io(handle, k32, ol, transferred, pinned_buf, on_orphan=on_orphan)
 
 
 def _create_hid_os_handles(

@@ -26,14 +26,18 @@ from dualsense_bridge.protocol.constants import (
     SONY_VID,
     LedBrightness,
 )
-from dualsense_bridge.transport import MockDualSenseTransport, open_transport
+from dualsense_bridge.transport import (
+    MockDualSenseTransport,
+    _sanitize_transport_error,
+    open_transport,
+)
 from dualsense_bridge.transport._win32_api import (
     _ORPHANED_IRP_PINS,
     _Overlapped,
     _Win32HidLibs,
 )
 from dualsense_bridge.transport._win32_enum import _enumerate_dualsense_with_libs
-from dualsense_bridge.transport.base import DeviceInfo
+from dualsense_bridge.transport.base import DeviceInfo, _redact_path, _redact_serial
 from dualsense_bridge.transport.win32_hid import Win32HidTransport
 
 _BAD_TRIG = frozenset({0x01, 0x02, 0x06, 0x11, 0x12, 0xFC, 0xFD, 0xFE})
@@ -105,6 +109,8 @@ class _FakeK32:
         self.closed_handles, self.double_closes = list[int](), list[int]()
         self.seen_handles, self.get_ol_waits = list[int](), list[bool]()
         self.cancel_calls: list[tuple[int, bool]] = []
+        self.cancel_on_closed: list[int] = []
+        self.ioctl_rids: list[int] = []
         self.last_error = self.reset_calls = self.read_calls = self.write_calls = 0
         self.ioctl_calls = self.write_err = self.ioctl_err = self.wait_result = 0
         self.pending_irp_active = self.handle_closed_during_io = False
@@ -119,6 +125,7 @@ class _FakeK32:
         self.on_cancel: Callable[[int, Any], bool] | None = None
         self.on_close: Callable[[int], bool] | None = None
         self.on_write_entry: Callable[[], None] | None = None
+        self.on_ioctl_entry: Callable[[int], None] | None = None
     def _alloc(self, *_a: Any) -> int:
         with self._lock:
             h = self._seq.popleft() if self._seq else self._next_h
@@ -213,9 +220,13 @@ class _FakeK32:
     def DeviceIoControl(
         self, h: int, _c: int, _i: Any, _in: int, op: Any, on: int, rp: Any, ol_p: Any
     ) -> bool:
+        rid = int(op._obj[0])
+        if self.on_ioctl_entry:
+            self.on_ioctl_entry(rid)
         with self._lock:
             self.ioctl_calls += 1
-            data = self.feature_map.get(int(op._obj[0]), b"")
+            self.ioctl_rids.append(rid)
+            data = self.feature_map.get(rid, b"")
             return self._xfer(
                 "ioctl", h, op, on, rp, ol_p, data, self.ioctl_err, self.ioctl_pending
             )
@@ -227,6 +238,9 @@ class _FakeK32:
         with self._lock:
             self.seen_handles.append(h)
             self.cancel_calls.append((h, ol_p is not None))
+            if h not in self.open_handles:
+                self.cancel_on_closed.append(h)
+                self.handle_closed_during_io = True
         return self.on_cancel(h, ol_p) if self.on_cancel else True
     def GetOverlappedResult(self, h: int, ol_p: Any, np: Any, wait: bool) -> bool:
         w = bool(wait)
@@ -359,8 +373,8 @@ def test_r2_overlapped_base_exception_and_invalid_timeout_reap_irp_no_uaf(inject
     assert tx._session is not None and tx._session.active_reads == 0
     k32.write_pending = True
     _assert_ki_reaps(k32, inject_site, lambda: tx.send_output(rep_mod.OutputCommand(motor_left=20)))
-    assert tx._write_lock.acquire(blocking=False)
-    tx._write_lock.release()
+    assert tx._session.write_lock.acquire(blocking=False)
+    tx._session.write_lock.release()
     assert tx._session.active_writes == 0
     k32.write_pending, k32.ioctl_pending = False, True
     _assert_ki_reaps(k32, inject_site, lambda: tx._get_feature_report_overlapped(0x05, 41))
@@ -475,34 +489,67 @@ def _verify_concurrent_close_takeover() -> None:
     assert tx._session is None and not k32.open_handles and not k32.double_closes
 @pytest.mark.unit
 def test_r2_close_base_exception_no_handle_orphan_and_partial_close_resilience() -> None:
-    """[P1-2] KeyboardInterrupt mid-close recovers cleanly; OSError on #1 closes #2/#3."""
+    """[P1-2 + V3] KI mid-close recovers cleanly; post-CloseHandle KI never double-closes."""
     tx1, k32_1 = _open_usb()
     k32_1.on_cancel = lambda _h, _o: (_ for _ in ()).throw(KeyboardInterrupt("cancel"))
     with pytest.raises(KeyboardInterrupt):
         tx1.close()
-    assert not tx1._closing and not tx1.is_connected and len(k32_1.open_handles) == 3
+    assert not tx1.is_connected and tx1._session is None and len(k32_1.open_handles) == 3
+    assert len(tx1._retiring_sessions) == 1 and not tx1._retiring_sessions[0].closing
     k32_1.on_cancel = None
     tx1.close()
     assert not tx1.is_connected and not k32_1.open_handles and not k32_1.double_closes
+    assert not tx1._retiring_sessions
+
+    # KI after default_close(h1) (kernel already closed h1) -> retry closes #2/#3, zero double-close
     tx2, k32_2 = _open_usb()
+    assert tx2._session is not None
+    h2_first = tx2._session.handle
     n_close = 0
-    def _ki2(h: int) -> bool:
+
+    def _ki_after_first_close(h: int) -> bool:
         nonlocal n_close
         n_close += 1
-        if n_close == 2:
-            raise KeyboardInterrupt("close2")
-        return k32_2.default_close(h)
-    k32_2.on_close = _ki2
-    with pytest.raises(KeyboardInterrupt):
+        res = k32_2.default_close(h)
+        if n_close == 1:
+            raise KeyboardInterrupt("post_close_h1")
+        return res
+
+    k32_2.on_close = _ki_after_first_close
+    with pytest.raises(KeyboardInterrupt, match="post_close_h1"):
         tx2.close()
-    assert not tx2._closing and not tx2.is_connected and tx2._session is not None
-    assert len(k32_2.open_handles) == 2 and tx2.read_input(timeout_ms=4) is None
+    assert not tx2.is_connected and tx2._session is None and tx2.raw_imu_calibration is None
+    assert len(tx2._retiring_sessions) == 1 and not tx2._retiring_sessions[0].closing
+    assert len(k32_2.open_handles) == 2 and h2_first not in k32_2.open_handles
+    assert tx2.read_input(timeout_ms=4) is None
     with pytest.raises(OSError):
         tx2.send_output(rep_mod.OutputCommand())
     assert not k32_2.handle_closed_during_io
     k32_2.on_close = None
     tx2.close()
     assert not k32_2.open_handles and len(k32_2.closed_handles) == 3 and not k32_2.double_closes
+    assert not tx2._retiring_sessions
+
+    # KI after default_close(h2) (between slot #2 and #3) -> retry closes #3, zero double-close!
+    tx2b, k32_2b = _open_usb()
+    n_close_b = 0
+
+    def _ki_after_second_close(h: int) -> bool:
+        nonlocal n_close_b
+        n_close_b += 1
+        res = k32_2b.default_close(h)
+        if n_close_b == 2:
+            raise KeyboardInterrupt("post_close_h2")
+        return res
+
+    k32_2b.on_close = _ki_after_second_close
+    with pytest.raises(KeyboardInterrupt, match="post_close_h2"):
+        tx2b.close()
+    assert len(k32_2b.open_handles) == 1 and tx2b._session is None
+    k32_2b.on_close = None
+    tx2b.close()
+    assert not k32_2b.open_handles and len(k32_2b.closed_handles) == 3 and not k32_2b.double_closes
+
     tx3, k32_3 = _open_usb()
     assert tx3._session is not None
     h1, h2, h3 = tx3._session.handle, tx3._session.read_event, tx3._session.write_event
@@ -943,7 +990,9 @@ def test_wave1_overlapped_get_last_error_ki_and_reap_quarantine_pin() -> None:
     assert k32.cancel_calls and k32.cancel_calls[-1][1] is True
     assert k32.get_ol_waits and k32.get_ol_waits[-1] is True
 
-    # 2. Nested BaseException during blocking reap quarantines (ol, buf) in _ORPHANED_IRP_PINS
+    # 2. Nested BaseException during blocking reap quarantines (ol, buf) AND (handle, read_event)
+    assert tx._session is not None
+    orig_h, orig_r, orig_w = tx._session.handle, tx._session.read_event, tx._session.write_event
     pins_before = len(_ORPHANED_IRP_PINS)
     k32.read_queue.append((_make_usb_in(77), 997))
     k32.on_wait = lambda _e, _t: (_ for _ in ()).throw(KeyboardInterrupt("outer_wait"))
@@ -954,10 +1003,434 @@ def test_wave1_overlapped_get_last_error_ki_and_reap_quarantine_pin() -> None:
         assert len(_ORPHANED_IRP_PINS) == pins_before + 1
         pinned_ol, pinned_buf = _ORPHANED_IRP_PINS[-1]
         assert isinstance(pinned_ol, _Overlapped) and pinned_buf is not None
+        # B1 / V2: session retired & detached, (handle, read_event) quarantined, write_event closed
+        assert not tx.is_connected and tx._session is None and tx.raw_imu_calibration is None
+        assert orig_h in k32.open_handles and orig_r in k32.open_handles
+        assert orig_w in k32.closed_handles and orig_w not in k32.open_handles
+        # Subsequent read_input MUST NOT reuse quarantined read_event
+        resets_before = k32.reset_calls
+        assert tx.read_input(timeout_ms=5) is None
+        assert k32.reset_calls == resets_before
     finally:
         # Clean up test pin so test isolation holds
         del _ORPHANED_IRP_PINS[pins_before:]
         k32.on_wait = None
         k32.on_get_ol = None
         tx.close()
+    assert k32.open_handles == {orig_h, orig_r}
+    assert orig_h not in k32.closed_handles and orig_r not in k32.closed_handles
+    assert not k32.double_closes and not tx._retiring_sessions
+
+
+def _make_signal_wait(
+    entered: threading.Event, release: threading.Event, result: int = 258
+) -> Callable[[int, int], int]:
+    def _wait(_ev: int, _tmo: int) -> int:
+        entered.set()
+        release.wait(1.0)
+        return result
+
+    return _wait
+
+
+def _make_signal_cancel(release: threading.Event) -> Callable[[int, Any], bool]:
+    def _cancel(_h: int, ol_p: Any) -> bool:
+        if ol_p is None:
+            release.set()
+        return True
+
+    return _cancel
+
+
+@pytest.mark.unit
+def test_v1_close_during_open_aborts_immediately_without_zombie_ioctls_usb_and_bt() -> None:
+    """[V1 | R2-V1 2A + B2] close() during open() aborts immediately; zero 0x20/0x05 zombies."""
+    # 1. USB open(): close() during Feature 0x09 aborts without issuing 0x20 or 0x05!
+    libs_u, _, k32_u, _ = _make_libs(in_l=64, out_l=48, feat_l=64)
+    k32_u.ioctl_pending = True
+    tx_u = Win32HidTransport(_usb_dev(), libs=libs_u)
+    in_09, cancel_seen = threading.Event(), threading.Event()
+    k32_u.on_wait = _make_signal_wait(in_09, cancel_seen)
+    k32_u.on_cancel = _make_signal_cancel(cancel_seen)
+    errs_u: list[BaseException] = []
+    t_open_u = threading.Thread(target=lambda: _capture_exc(tx_u.open, errs_u))
+    t_open_u.start()
+    assert in_09.wait(1.0)
+    tx_u.close()
+    t_open_u.join(2.0)
+    assert not t_open_u.is_alive() and len(errs_u) == 1 and isinstance(errs_u[0], OSError)
+    assert k32_u.ioctl_rids == [0x09]
+    assert not tx_u.is_connected and not k32_u.open_handles and not k32_u.double_closes
+    assert not k32_u.cancel_on_closed and not k32_u.handle_closed_during_io
+
+    # 2. BT open(): close() during Feature 0x05 aborts without LIGHT_OUT, 0x09, or 0x20!
+    libs_b, _, k32_b, _ = _make_libs(in_l=78, out_l=547, feat_l=64)
+    k32_b.ioctl_pending = True
+    tx_b = Win32HidTransport(_bt_dev(), libs=libs_b)
+    in_bt05, cancel_bt = threading.Event(), threading.Event()
+    k32_b.on_wait = _make_signal_wait(in_bt05, cancel_bt)
+    k32_b.on_cancel = _make_signal_cancel(cancel_bt)
+    errs_b: list[BaseException] = []
+    t_open_b = threading.Thread(target=lambda: _capture_exc(tx_b.open, errs_b))
+    t_open_b.start()
+    assert in_bt05.wait(1.0)
+    tx_b.close()
+    t_open_b.join(2.0)
+    assert not t_open_b.is_alive() and len(errs_b) == 1 and isinstance(errs_b[0], OSError)
+    assert k32_b.ioctl_rids == [0x05] and k32_b.write_calls == 0
+    assert not tx_b.is_connected and not k32_b.open_handles and not k32_b.double_closes
+    assert not k32_b.cancel_on_closed
+
+    # 3. BT open(): close() during LIGHT_OUT WriteFile aborts before 0x09 / 0x20!
+    libs_l, _, k32_l, _ = _make_libs(in_l=78, out_l=547, feat_l=64)
+    k32_l.write_pending = True
+    tx_l = Win32HidTransport(_bt_dev(), libs=libs_l)
+    in_lo, cancel_lo = threading.Event(), threading.Event()
+    k32_l.on_wait = _make_signal_wait(in_lo, cancel_lo)
+    k32_l.on_cancel = _make_signal_cancel(cancel_lo)
+    errs_l: list[BaseException] = []
+    t_open_l = threading.Thread(target=lambda: _capture_exc(tx_l.open, errs_l))
+    t_open_l.start()
+    assert in_lo.wait(1.0)
+    tx_l.close()
+    t_open_l.join(2.0)
+    assert not t_open_l.is_alive() and len(errs_l) == 1 and isinstance(errs_l[0], OSError)
+    assert k32_l.ioctl_rids == [0x05] and k32_l.write_calls == 1
+    assert not tx_l.is_connected and not k32_l.open_handles and not k32_l.double_closes
+
+
+@pytest.mark.unit
+def test_v1_cancel_io_ex_never_races_close_handle_during_open_unwind_or_drain(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[V1 | R2-V1 Probe 2B] active_cancels gates CloseHandle; zero CancelIoEx on closed handle."""
+    # 1. Hold close()'s CancelIoEx past _wait_session_cancels while open() unwinds!
+    libs, _, k32, _ = _make_libs(in_l=64, out_l=48, feat_l=64)
+    k32.ioctl_pending = True
+    tx = Win32HidTransport(_usb_dev(), libs=libs)
+    in_09 = threading.Event()
+    in_close_cancel = threading.Event()
+    release_close_cancel = threading.Event()
+    open_unwound = threading.Event()
+
+    def _on_wait(_ev: int, _tmo: int) -> int:
+        in_09.set()
+        in_close_cancel.wait(1.0)
+        return 258
+
+    def _on_cancel(h: int, ol_p: Any) -> bool:
+        if ol_p is None and not in_close_cancel.is_set():
+            in_close_cancel.set()
+            # Stay inside CancelIoEx even AFTER open() finishes unwinding (> 50ms wait)!
+            open_unwound.wait(1.0)
+            release_close_cancel.wait(1.0)
+            assert h in k32.open_handles, "handle MUST stay open while CancelIoEx is active!"
+        return True
+
+    k32.on_wait = _on_wait
+    k32.on_cancel = _on_cancel
+    errs: list[BaseException] = []
+
+    def _run_open() -> None:
+        _capture_exc(tx.open, errs)
+        open_unwound.set()
+
+    t_open = threading.Thread(target=_run_open)
+    t_close = threading.Thread(target=tx.close)
+    t_open.start()
+    assert in_09.wait(1.0)
+    t_close.start()
+    assert open_unwound.wait(1.5)
+    # Device handle stays open while CancelIoEx is still executing; events already closed!
+    assert len(k32.open_handles) == 1
+    release_close_cancel.set()
+    t_open.join(2.0)
+    t_close.join(2.0)
+    assert not t_open.is_alive() and not t_close.is_alive()
+    assert len(errs) == 1 and isinstance(errs[0], OSError)
+    assert not k32.cancel_on_closed and not k32.handle_closed_during_io
+    assert not k32.open_handles and not k32.double_closes and not tx._retiring_sessions
+
+    # 2. Drain timeout with active_cancels > 0 skips CloseHandle(handle) and logs cancel drain error
+    tx2, k32_2 = _open_usb()
+    tx2._close_drain_timeout_s = 0.04
+    assert tx2._session is not None
+    sess2 = tx2._session
+    sess2.active_cancels = 1
+    with caplog.at_level("ERROR"):
+        tx2.close()
+    assert "cancel drain timed out" in caplog.text
+    assert sess2.handle in k32_2.open_handles
+    assert sess2.read_event in k32_2.closed_handles and sess2.write_event in k32_2.closed_handles
+    assert not k32_2.cancel_on_closed
+    sess2.active_cancels = 0
+    tx2.close()
+    assert not k32_2.open_handles and not k32_2.double_closes and not tx2._retiring_sessions
+
+
+@pytest.mark.unit
+def test_v2_timeout_single_ki_retries_reap_cleanly_and_write_open_orphan_quarantine() -> None:
+    """[V2 | R2-V2 1B + B1] Single KI on timeout retries reap; write/open orphan quarantines."""
+    # 1. Single KI during CancelIoEx on WAIT_TIMEOUT retries CancelIoEx + GetOverlappedResult(True)!
+    tx, k32 = _open_usb()
+    pins_before = len(_ORPHANED_IRP_PINS)
+    k32.read_queue.append((_make_usb_in(42), 997))
+    k32.wait_result = 258
+    cancel_attempts = 0
+
+    def _ki_first_cancel(_h: int, _ol: Any) -> bool:
+        nonlocal cancel_attempts
+        cancel_attempts += 1
+        if cancel_attempts == 1:
+            raise KeyboardInterrupt("timeout_cancel_ki_once")
+        return True
+
+    k32.on_cancel = _ki_first_cancel
+    k32.get_ol_waits.clear()
+    with pytest.raises(KeyboardInterrupt, match="timeout_cancel_ki_once"):
+        tx.read_input(timeout_ms=5)
+    k32.on_cancel = None
+    assert cancel_attempts == 2
+    assert k32.get_ol_waits and k32.get_ol_waits[-1] is True
+    assert not k32.pending_irp_active
+    assert len(_ORPHANED_IRP_PINS) == pins_before
+    assert tx.is_connected  # Clean reap did NOT quarantine or break the session!
+    tx.close()
     assert not k32.open_handles
+
+    # 2. Nested KI during send_output reap quarantines (handle, write_event) and closes read_event!
+    tx_w, k32_w = _open_usb()
+    assert tx_w._session is not None
+    wh, wr, ww = tx_w._session.handle, tx_w._session.read_event, tx_w._session.write_event
+    pins_w = len(_ORPHANED_IRP_PINS)
+    k32_w.write_pending = True
+    k32_w.on_wait = lambda _e, _t: (_ for _ in ()).throw(KeyboardInterrupt("w_outer"))
+    k32_w.on_get_ol = lambda _h, _o, _np, _w: (_ for _ in ()).throw(KeyboardInterrupt("w_nested"))
+    try:
+        with pytest.raises(KeyboardInterrupt, match="w_nested"):
+            tx_w.send_output(rep_mod.OutputCommand(motor_left=30))
+        assert len(_ORPHANED_IRP_PINS) == pins_w + 1
+        assert not tx_w.is_connected and tx_w._session is None
+        assert wh in k32_w.open_handles and ww in k32_w.open_handles
+        assert wr in k32_w.closed_handles and wr not in k32_w.open_handles
+        resets_w = k32_w.reset_calls
+        with pytest.raises(OSError, match="not open"):
+            tx_w.send_output(rep_mod.OutputCommand(motor_left=10))
+        assert k32_w.reset_calls == resets_w
+    finally:
+        del _ORPHANED_IRP_PINS[pins_w:]
+        k32_w.on_wait = None
+        k32_w.on_get_ol = None
+        tx_w.close()
+    assert k32_w.open_handles == {wh, ww} and not k32_w.double_closes
+
+    # 3. Nested KI during open() Feature 0x09 reap quarantines (handle, write_event)
+    libs_o, _, k32_o, _ = _make_libs(in_l=64, out_l=48, feat_l=64)
+    k32_o.ioctl_pending = True
+    k32_o.on_wait = lambda _e, _t: (_ for _ in ()).throw(KeyboardInterrupt("o_outer"))
+    k32_o.on_get_ol = lambda _h, _o, _np, _w: (_ for _ in ()).throw(KeyboardInterrupt("o_nested"))
+    tx_o = Win32HidTransport(_usb_dev(), libs=libs_o)
+    pins_o = len(_ORPHANED_IRP_PINS)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="o_nested"):
+            tx_o.open()
+        assert len(_ORPHANED_IRP_PINS) == pins_o + 1
+        assert not tx_o.is_connected and tx_o._session is None and tx_o._opening_session is None
+        # read_event closed; (handle, write_event) quarantined and remain open!
+        assert len(k32_o.closed_handles) == 1 and len(k32_o.open_handles) == 2
+    finally:
+        del _ORPHANED_IRP_PINS[pins_o:]
+        k32_o.on_wait = None
+        k32_o.on_get_ol = None
+        tx_o.close()
+    assert len(k32_o.open_handles) == 2 and not k32_o.double_closes and not tx_o._retiring_sessions
+
+
+@pytest.mark.unit
+def test_v3_drain_base_exception_detaches_session_and_calibration_and_reaps_on_io_exit() -> None:
+    """[V3 | B4] KI during close() drain detaches _session/_raw_imu_calibration; IO exit reaps."""
+    tx, k32 = _open_usb()
+    assert tx._session is not None and tx.raw_imu_calibration is not None
+    orig_h, orig_r, orig_w = tx._session.handle, tx._session.read_event, tx._session.write_event
+    in_read, release_read = threading.Event(), threading.Event()
+    k32.on_wait = _make_signal_wait(in_read, release_read)
+    t_read = threading.Thread(target=lambda: tx.read_input(timeout_ms=50))
+    t_read.start()
+    assert in_read.wait(1.0)
+    cancel_count = 0
+
+    def _ki_during_drain(_h: int, _ol: Any) -> bool:
+        nonlocal cancel_count
+        cancel_count += 1
+        if cancel_count == 2:
+            raise KeyboardInterrupt("drain_ki")
+        return True
+
+    k32.on_cancel = _ki_during_drain
+    with pytest.raises(KeyboardInterrupt, match="drain_ki"):
+        tx.close()
+    # Immediately detached even though drain was interrupted by KeyboardInterrupt!
+    assert tx._session is None and tx.raw_imu_calibration is None and not tx.is_connected
+    k32.on_cancel = None
+    release_read.set()
+    t_read.join(2.0)
+    assert not t_read.is_alive()
+    assert set(k32.closed_handles) == {orig_h, orig_r, orig_w}
+    assert not k32.open_handles and not k32.double_closes and not tx._retiring_sessions
+    assert tx._session is None and tx.raw_imu_calibration is None
+
+
+@pytest.mark.unit
+def test_v4_zero_pii_error_sanitizer_and_device_info_control_char_hardening() -> None:
+    """[V4 | R2-V4 4 + B3] Zero-PII case-insensitive/underscore/path/UNC/NT & control chars."""
+    dev = DeviceInfo(
+        path=r"\\?\hid#vid_054c&pid_0ce6#aabbccddeeff",
+        vid=SONY_VID,
+        pid=DUALSENSE_PID,
+        product_name="DualSense",
+        connection_mode="bluetooth",
+        serial="AABBCCDDEEFF",
+        mac_address="11:22:33:44:55:66",
+    )
+    probes: tuple[tuple[OSError, DeviceInfo | None, tuple[str, ...]], ...] = (
+        (
+            OSError("BT device dev_aabbccddeeff_c00000000 failed"),
+            dev,
+            ("aabbccddeeff", "AABBCCDDEEFF"),
+        ),
+        (
+            OSError("Open failed for serial A1B2C3D4"),
+            DeviceInfo("mock://x", SONY_VID, DUALSENSE_PID, "DS5", "usb", serial="a1b2c3d4"),
+            ("A1B2C3D4", "a1b2c3d4"),
+        ),
+        (OSError("link_aa:bb:cc:dd:ee:ff_err"), None, ("aa:bb:cc:dd:ee:ff",)),
+        (
+            OSError(r"BT radio failed on BTHENUM\Dev_A1B2C3D4E5F6\7&1234"),
+            None,
+            ("BTHENUM", "A1B2C3D4E5F6"),
+        ),
+        (
+            OSError(r"USB\VID_054C&PID_0CE6\SONY99887766 failed"),
+            None,
+            ("SONY99887766", r"USB\VID"),
+        ),
+        (
+            OSError(r"BTHLE\Dev_001122334455\8&99 and BTH#MS_BTHBRB#ffeeddccbbaa"),
+            None,
+            ("BTHLE", "001122334455", "ffeeddccbbaa"),
+        ),
+        (
+            OSError(r"Cannot load C:\Users\Will\Downloads\hid.dll"),
+            None,
+            (r"C:\Users", "Will", "hid.dll"),
+        ),
+        (
+            OSError(r"Cannot open \\fileserver\share\Will\hid.dll"),
+            None,
+            ("fileserver", "Will"),
+        ),
+        (
+            OSError(r"NT open failed on \??\HID#VID_054C&PID_0CE6#1234"),
+            None,
+            (r"\??\HID", "VID_054C"),
+        ),
+    )
+    for exc, info, forbidden in probes:
+        scrubbed = _sanitize_transport_error(exc, info)
+        for leak in forbidden:
+            assert leak not in scrubbed, f"Leaked {leak!r} in {scrubbed!r}"
+
+    # Whitespace-only serial must NOT corrupt spaces in error messages or return "<redacted>"
+    ws_dev = DeviceInfo(
+        path="   ",
+        vid=SONY_VID,
+        pid=DUALSENSE_PID,
+        product_name="DS5",
+        connection_mode="usb",
+        serial="   ",
+    )
+    assert _redact_serial("   ") == "" and _redact_serial("\t\n") == ""
+    assert _redact_path("   ") == ""
+    assert _sanitize_transport_error(OSError("error   code 5"), ws_dev) == "OSError: error   code 5"
+
+    # DeviceInfo.to_public_dict() and __repr__() strip ANSI/control chars on public fields + mock
+    dirty = DeviceInfo(
+        path="mock://evil\x1b[31m\n ",
+        vid=SONY_VID,
+        pid=DUALSENSE_PID,
+        product_name=" DS5\x1b[31m\nINJ\r ",
+        connection_mode="mock",
+        serial="   ",
+        mac_address="AA:BB:CC:DD:EE:FF",
+        firmware_version=" 0x0102\x07 ",
+        update_version="\x1b[0m0004 ",
+        hardware_info=" 0x0405\x00",
+        build_date=" Jan\x1b]0;pwn\x07 2026 ",
+    )
+    pub = dirty.to_public_dict()
+    rep = repr(dirty)
+    assert pub["path"] == "mock://evil"
+    assert pub["product_name"] == "DS5INJ"
+    assert pub["serial"] == ""
+    assert pub["mac_address"] == "AA:BB:CC:**:**:FF"
+    assert pub["firmware_version"] == "0x0102"
+    assert pub["update_version"] == "0004"
+    assert pub["hardware_info"] == "0x0405"
+    assert pub["build_date"] == "Jan 2026"
+    for bad_seq in ("\x1b", "\x07", "\x00", "\n", "\r", "pwn"):
+        assert bad_seq not in str(pub)
+        assert bad_seq not in rep
+
+
+@pytest.mark.unit
+def test_v5_hung_retired_writer_does_not_block_reopen_or_corrupt_new_session_seq() -> None:
+    """[V5] Per-session write_lock: hung retired writer cannot block open() or corrupt new seq."""
+    libs, _, k32, _ = _make_libs(in_l=78, out_l=547, feat_l=64)
+    tx = Win32HidTransport(_bt_dev(), libs=libs)
+    tx._close_drain_timeout_s = 0.04
+    tx.open()
+    assert tx._session is not None and tx._bt_seq == 1
+    s1 = tx._session
+    s1_h, s1_r, s1_w = s1.handle, s1.read_event, s1.write_event
+
+    in_s1_write, release_s1_write = threading.Event(), threading.Event()
+    k32.write_pending = True
+
+    def _hang_s1_only(ev: int, _tmo: int) -> int:
+        if ev == s1_w:
+            in_s1_write.set()
+            release_s1_write.wait(2.0)
+            return 0  # Simulate late completion right after unblock!
+        return 0
+
+    k32.on_wait = _hang_s1_only
+    w1_errs: list[BaseException] = []
+    t_w1 = threading.Thread(
+        target=lambda: _capture_exc(lambda: tx.send_output(rep_mod.OutputCommand()), w1_errs)
+    )
+    t_w1.start()
+    assert in_s1_write.wait(1.0)
+
+    # First close times out draining s1 (closes s1.read_event, leaves s1.handle & s1.write_event)
+    tx.close()
+    assert s1_r in k32.closed_handles and s1_h in k32.open_handles and s1_w in k32.open_handles
+
+    # Reopen MUST succeed immediately without blocking on s1.write_lock or another full drain!
+    k32.write_pending = False
+    t0 = time.monotonic()
+    tx.open()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.3 and tx.is_connected and tx._session is not None and tx._session is not s1
+    assert tx._bt_seq == 1
+    # Writes on new session s2 succeed immediately while s1 writer is STILL hung!
+    out2 = tx.send_output(rep_mod.OutputCommand(motor_left=25))
+    assert (out2[1] >> 4) == 1 and tx._bt_seq == 2
+
+    # Release hung retired s1 writer -> late completion MUST NOT corrupt s2._bt_seq and reaps s1!
+    release_s1_write.set()
+    t_w1.join(2.0)
+    assert not t_w1.is_alive()
+    assert tx._bt_seq == 2 and tx.is_connected
+    assert s1_h in k32.closed_handles and s1_w in k32.closed_handles
+    tx.close()
+    assert not k32.open_handles and not k32.double_closes and not tx._retiring_sessions

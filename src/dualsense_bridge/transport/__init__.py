@@ -19,11 +19,14 @@ from dualsense_bridge.transport.win32_hid import Win32HidTransport, enumerate_du
 logger = logging.getLogger(__name__)
 
 _WIN32_PATH_RE = re.compile(
-    r"\\\\[?.]\\[^\s,;)'\"]+|\b(?:hid|usb|bthenum)#[^\s,;)'\"]+",
+    r"\\\\[^\s\"'<>|,;)]+"
+    r"|\\\?\?\\[^\s\"'<>|,;)]+"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|,;)]+"
+    r"|(?<![A-Za-z0-9])(?:hid|usb|bth|bthenum|bthle)[#\\][^\s\"'<>|,;)]+",
     re.IGNORECASE,
 )
-_MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
-_HEX12_RE = re.compile(r"\b[0-9A-Fa-f]{12}\b")
+_MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
+_HEX12_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
 
 
 def _sanitize_transport_error(exc: OSError, dev: DeviceInfo | None = None) -> str:
@@ -31,8 +34,9 @@ def _sanitize_transport_error(exc: OSError, dev: DeviceInfo | None = None) -> st
     msg = strip_control_chars(str(exc))
     if dev is not None:
         for secret in (dev.path, dev.serial, dev.mac_address):
-            if secret and not secret.startswith("mock://"):
-                msg = msg.replace(secret, "<redacted>")
+            cleaned = strip_control_chars(secret).strip()
+            if cleaned and not cleaned.startswith("mock://"):
+                msg = re.sub(re.escape(cleaned), "<redacted>", msg, flags=re.IGNORECASE)
     msg = _WIN32_PATH_RE.sub("<redacted-path>", msg)
     msg = _MAC_RE.sub("<redacted-mac>", msg)
     msg = _HEX12_RE.sub("<redacted-id>", msg)
@@ -62,7 +66,7 @@ def open_transport(
                 transport.open()
                 return transport
             except OSError as exc:
-                safe_name = strip_control_chars(dev.product_name)
+                safe_name = strip_control_chars(dev.product_name).strip()
                 logger.warning(
                     "Could not open %s (%s): %s. Check Steam Input, DS4Windows, or HidHide "
                     "exclusive access, or retry with --mock.",

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-from dualsense_bridge.protocol._validation import mask_mac_address
+from dualsense_bridge.protocol._validation import mask_mac_address, strip_control_chars
 from dualsense_bridge.protocol.constants import DUALSENSE_EDGE_PID
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 
@@ -21,16 +21,20 @@ def validate_wire_mode(wire_mode: ConnectionMode) -> ConnectionMode:
     return wire_mode
 
 
+def _clean_public_str(value: str) -> str:
+    return strip_control_chars(value).strip()
+
+
 def _redact_path(path: str) -> str:
-    if not path:
+    if not path.strip():
         return ""
     if path.startswith("mock://"):
-        return path
+        return _clean_public_str(path)
     return "<redacted>"
 
 
 def _redact_serial(serial: str) -> str:
-    return "<redacted>" if serial else ""
+    return "<redacted>" if serial.strip() else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,14 +63,14 @@ class DeviceInfo:
         return (
             f"DeviceInfo(path={_redact_path(self.path)!r}, "
             f"vid=0x{self.vid:04X}, pid=0x{self.pid:04X}, "
-            f"product_name={self.product_name!r}, "
+            f"product_name={_clean_public_str(self.product_name)!r}, "
             f"connection_mode={self.connection_mode!r}, "
             f"serial={_redact_serial(self.serial)!r}, "
             f"mac_address={mask_mac_address(self.mac_address)!r}, "
-            f"firmware_version={self.firmware_version!r}, "
-            f"update_version={self.update_version!r}, "
-            f"hardware_info={self.hardware_info!r}, "
-            f"build_date={self.build_date!r})"
+            f"firmware_version={_clean_public_str(self.firmware_version)!r}, "
+            f"update_version={_clean_public_str(self.update_version)!r}, "
+            f"hardware_info={_clean_public_str(self.hardware_info)!r}, "
+            f"build_date={_clean_public_str(self.build_date)!r})"
         )
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -75,14 +79,14 @@ class DeviceInfo:
             "path": _redact_path(self.path),
             "vid": self.vid,
             "pid": self.pid,
-            "product_name": self.product_name,
+            "product_name": _clean_public_str(self.product_name),
             "connection_mode": self.connection_mode,
             "serial": _redact_serial(self.serial),
             "mac_address": mask_mac_address(self.mac_address),
-            "firmware_version": self.firmware_version,
-            "update_version": self.update_version,
-            "hardware_info": self.hardware_info,
-            "build_date": self.build_date,
+            "firmware_version": _clean_public_str(self.firmware_version),
+            "update_version": _clean_public_str(self.update_version),
+            "hardware_info": _clean_public_str(self.hardware_info),
+            "build_date": _clean_public_str(self.build_date),
             "is_edge": self.is_edge,
         }
 

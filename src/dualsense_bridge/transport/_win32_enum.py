@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 from ctypes import wintypes
 
 from dualsense_bridge.protocol._validation import strip_control_chars
@@ -12,6 +13,11 @@ from dualsense_bridge.protocol.constants import (
     SONY_VID,
     SUPPORTED_PIDS,
 )
+from dualsense_bridge.protocol.crc32 import extract_bt_feature_report
+from dualsense_bridge.protocol.reports import (
+    parse_feature_firmware_info,
+    parse_feature_pairing_info,
+)
 from dualsense_bridge.transport._win32_api import (
     _Guid,
     _HiddAttributes,
@@ -20,6 +26,9 @@ from dualsense_bridge.transport._win32_api import (
     _Win32HidLibs,
 )
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
+
+_ZERO_MAC = "00:00:00:00:00:00"
+logger = logging.getLogger(__name__)
 
 _DIGCF_PRESENT = 0x00000002
 _DIGCF_DEVICEINTERFACE = 0x00000010
@@ -181,3 +190,42 @@ def _enumerate_dualsense_with_libs(libs: _Win32HidLibs) -> list[DeviceInfo]:
         libs.setupapi.SetupDiDestroyDeviceInfoList(dev_info)
     found.sort(key=lambda d: (0 if d.connection_mode == "usb" else 1, d.path.lower()))
     return found
+
+
+def _verify_feature_bytes(
+    data: bytes | None, report_id: int, min_len: int, *, is_bt: bool
+) -> bytes | None:
+    """Validate minimum feature report length and BT trailing CRC-32 when applicable."""
+    if data is None or len(data) < min_len:
+        return None
+    if not is_bt:
+        return data
+    verified = extract_bt_feature_report(data, min_len)
+    if verified is None:
+        logger.debug("BT Feature 0x%02X failed CRC-32 verification", report_id)
+    return verified
+
+
+def _decode_metadata_reports(
+    raw_09: bytes | None, raw_20: bytes | None
+) -> dict[str, str]:
+    """Decode Feature 0x09 (MAC) and 0x20 (firmware/hardware) metadata field updates."""
+    updates: dict[str, str] = {}
+    if raw_09 is not None:
+        try:
+            pairing = parse_feature_pairing_info(raw_09)
+            if pairing.mac_address != _ZERO_MAC:
+                updates["mac_address"] = pairing.mac_address
+        except ValueError as exc:
+            logger.debug("Feature 0x09 parse skipped: %s", exc)
+    if raw_20 is not None:
+        try:
+            fw = parse_feature_firmware_info(raw_20)
+            if fw.firmware_version or fw.hardware_info or fw.build_date:
+                updates["firmware_version"] = fw.firmware_version_hex
+                updates["update_version"] = fw.update_version_str
+                updates["hardware_info"] = fw.hardware_info_hex
+                updates["build_date"] = fw.build_date
+        except ValueError as exc:
+            logger.debug("Feature 0x20 parse skipped: %s", exc)
+    return updates

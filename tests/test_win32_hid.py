@@ -48,9 +48,9 @@ from dualsense_bridge.transport._win32_enum import (
     _query_hid_device_info,
     _read_hid_caps,
 )
+from dualsense_bridge.transport._win32_session import _IOCTL_HID_GET_FEATURE
 from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.win32_hid import (
-    _IOCTL_HID_GET_FEATURE,
     Win32HidTransport,
     infer_connection_mode,
 )
@@ -1569,9 +1569,10 @@ class TestWin32CapsBtFeatureAndDisconnects:
             tx_b.send_bt_haptics(bytes(64))
 
         tx_b.open()
-        # Fast-fail when _closing is True without acquiring _write_lock
-        with tx_b._write_lock:
-            tx_b._closing = True
+        # Fast-fail when session.closing is True without acquiring session.write_lock
+        assert tx_b._session is not None
+        with tx_b._session.write_lock:
+            tx_b._session.closing = True
             try:
                 with pytest.raises(OSError, match="not open"):
                     tx_b.send_output(OutputCommand())
@@ -1580,7 +1581,7 @@ class TestWin32CapsBtFeatureAndDisconnects:
                 with pytest.raises(OSError, match="not open"):
                     tx_b.send_bt_haptics(bytes(64))
             finally:
-                tx_b._closing = False
+                tx_b._session.closing = False
 
         # BT 0x01 10B compat report decoded; bad CRC 0x31, mic 0x31, short 0x01, unknown ID -> None
         compat = bytes([0x01, 55, 66, 128, 128, 0x08, 0x00, 0x00, 99, 111]) + bytes(68)
@@ -3088,7 +3089,7 @@ class TestWave1Win32AndMockHardening:
         built_fb = _build_device_info(raw_path, 42, attrs, enum_hid, input_report_len=78)  # type: ignore[arg-type]
         assert built_fb.product_name == "DualSense Wireless Controller"
 
-        # open_transport() scrubs raw HID path, MAC, serial, and ANSI escapes from warning logs
+        # open_transport() scrubs raw HID/PnP/drive/UNC/NT paths, case-insensitive serial, MAC, ANSI
         noisy_dev = DeviceInfo(
             path=raw_path,
             vid=_SONY_VID,
@@ -3105,7 +3106,9 @@ class TestWave1Win32AndMockHardening:
 
             def open(self) -> None:
                 raise OSError(
-                    f"denied on {raw_path} mac=11:22:33:44:55:66 serial=SECRET-SER-999 \x1b[31m"
+                    f"denied on {raw_path} BTHENUM\\Dev_A1B2C3D4E5F6\\7 "
+                    r"C:\Users\Will\hid.dll \\srv\share\a.dll \??\USB#1 "
+                    "link_11:22:33:44:55:66_x secret-ser-999 \x1b[31m"
                 )
 
         monkeypatch.setattr(
@@ -3115,7 +3118,18 @@ class TestWave1Win32AndMockHardening:
         with caplog.at_level("WARNING"):
             fb = open_transport(prefer_mock=False)
         fb.close()
-        for leak in (raw_path, "11:22:33:44:55:66", "SECRET-SER-999", "\x1b[31m", "\x07"):
+        for leak in (
+            raw_path,
+            "11:22:33:44:55:66",
+            "SECRET-SER-999",
+            "secret-ser-999",
+            "A1B2C3D4E5F6",
+            r"C:\Users",
+            "srv",
+            r"\??\USB",
+            "\x1b[31m",
+            "\x07",
+        ):
             assert leak not in caplog.text
         assert "DualSense" in caplog.text
 
