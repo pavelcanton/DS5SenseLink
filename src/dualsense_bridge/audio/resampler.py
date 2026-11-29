@@ -40,6 +40,8 @@ class StereoLinearResampler:
         if (
             isinstance(src_rate, bool)
             or isinstance(dst_rate, bool)
+            or not isinstance(src_rate, int)
+            or not isinstance(dst_rate, int)
             or src_rate <= 0
             or dst_rate <= 0
         ):
@@ -114,6 +116,10 @@ def resample_stereo_linear(
     frames: Sequence[tuple[float, float]], src_rate: int, dst_rate: int
 ) -> list[tuple[float, float]]:
     """Linearly resample stereo float frames when render endpoint rate differs from 48 kHz."""
+    if not isinstance(src_rate, int) or not isinstance(dst_rate, int):
+        raise ValueError(
+            f"src_rate and dst_rate must be integers, got ({src_rate!r}, {dst_rate!r})"
+        )
     if not frames:
         return []
     if (

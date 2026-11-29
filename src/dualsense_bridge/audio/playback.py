@@ -96,6 +96,8 @@ def get_windows_build_number() -> int:
 
 def detect_loopback_capability(os_build: int | None = None) -> LoopbackCapability:
     """Determine whether per-process WASAPI loopback is supported on this OS build."""
+    if os_build is not None and (isinstance(os_build, bool) or not isinstance(os_build, int)):
+        raise ValueError(f"os_build must be an integer or None, got {os_build!r}")
     build = get_windows_build_number() if os_build is None else os_build
     if build <= 0:
         return LoopbackCapability(
@@ -132,10 +134,21 @@ def decode_base64_audio(
     """Safely decode a base64 WAV (8/16/24/32-bit PCM, 32-bit IEEE float,
     WAVEFORMATEXTENSIBLE, and multi-channel stereo downmix) or raw 16-bit stereo PCM.
     """
-    if isinstance(max_bytes, bool) or max_bytes <= 0:
-        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
-    if isinstance(default_sample_rate, bool) or default_sample_rate <= 0:
-        raise ValueError(f"default_sample_rate must be positive, got {default_sample_rate}")
+    if not isinstance(b64_data, str):
+        raise ValueError(f"b64_data must be a str, got {type(b64_data).__name__}")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+    if (
+        isinstance(default_sample_rate, bool)
+        or not isinstance(default_sample_rate, int)
+        or not _MIN_WAV_SAMPLE_RATE <= default_sample_rate <= _MAX_WAV_SAMPLE_RATE
+    ):
+        raise ValueError(
+            f"default_sample_rate must be an integer in "
+            f"[{_MIN_WAV_SAMPLE_RATE}, {_MAX_WAV_SAMPLE_RATE}], got {default_sample_rate!r}"
+        )
+    if len(b64_data) > max_bytes * 4:
+        raise ValueError(f"Base64 audio payload exceeds safety limit ({max_bytes} decoded bytes)")
     compact = "".join(b64_data.split())
     if not compact:
         raise ValueError("Empty base64 audio payload")
@@ -175,25 +188,42 @@ def _parse_wav_chunks(raw: bytes) -> tuple[bytes, bytes]:
     raise ValueError("Invalid WAV audio payload: missing fmt or data chunk")
 
 
+def _parse_extensible_fmt(fmt_chunk: bytes) -> tuple[int, int, int]:
+    if len(fmt_chunk) < 40:
+        raise ValueError("Invalid WAV audio payload: truncated WAVEFORMATEXTENSIBLE fmt chunk")
+    cb_size, valid_bits, channel_mask = struct.unpack_from("<HHI", fmt_chunk, 16)
+    if cb_size < 22 or 18 + cb_size > len(fmt_chunk):
+        raise ValueError(f"Invalid WAV audio payload: bad WAVEFORMATEXTENSIBLE cbSize {cb_size}")
+    eff_tag = _EXTENSIBLE_SUBFORMATS.get(fmt_chunk[24:40], 0)
+    return eff_tag, valid_bits, channel_mask
+
+
+def _validate_wav_bits(fmt_tag: int, is_float: bool, bits: int, valid_bits: int) -> None:
+    allowed_bits = (32,) if is_float else (8, 16, 24, 32)
+    if bits not in allowed_bits:
+        raise ValueError(f"Unsupported WAV bit depth: {bits}-bit")
+    if fmt_tag != _WAV_FMT_EXTENSIBLE:
+        return
+    if is_float and valid_bits != bits:
+        raise ValueError(
+            f"Invalid WAV audio payload: float wValidBitsPerSample {valid_bits} != {bits}"
+        )
+    if not 1 <= valid_bits <= bits:
+        raise ValueError(
+            f"Invalid WAV audio payload: wValidBitsPerSample {valid_bits} not in [1, {bits}]"
+        )
+
+
 def _parse_wav_fmt(fmt_chunk: bytes) -> tuple[int, int, int, bool, int, int]:
     if len(fmt_chunk) < 16:
         raise ValueError("Invalid WAV audio payload: truncated fmt chunk")
     fmt_tag, channels, sample_rate, _byte_rate, block_align, bits = struct.unpack_from(
         "<HHIIHH", fmt_chunk, 0
     )
-    valid_bits = bits
-    channel_mask = 0
     if fmt_tag == _WAV_FMT_EXTENSIBLE:
-        if len(fmt_chunk) < 40:
-            raise ValueError("Invalid WAV audio payload: truncated WAVEFORMATEXTENSIBLE fmt chunk")
-        cb_size, valid_bits, channel_mask = struct.unpack_from("<HHI", fmt_chunk, 16)
-        if cb_size < 22 or 18 + cb_size > len(fmt_chunk):
-            raise ValueError(
-                f"Invalid WAV audio payload: bad WAVEFORMATEXTENSIBLE cbSize {cb_size}"
-            )
-        eff_tag = _EXTENSIBLE_SUBFORMATS.get(fmt_chunk[24:40], 0)
+        eff_tag, valid_bits, channel_mask = _parse_extensible_fmt(fmt_chunk)
     else:
-        eff_tag = fmt_tag
+        eff_tag, valid_bits, channel_mask = fmt_tag, bits, 0
     if eff_tag not in (_WAV_FMT_PCM, _WAV_FMT_IEEE_FLOAT):
         raise ValueError(f"Invalid WAV audio payload: unsupported format tag 0x{fmt_tag:04X}")
     if not 1 <= channels <= _MAX_WAV_CHANNELS:
@@ -201,18 +231,7 @@ def _parse_wav_fmt(fmt_chunk: bytes) -> tuple[int, int, int, bool, int, int]:
     if not _MIN_WAV_SAMPLE_RATE <= sample_rate <= _MAX_WAV_SAMPLE_RATE:
         raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
     is_float = eff_tag == _WAV_FMT_IEEE_FLOAT
-    allowed_bits = (32,) if is_float else (8, 16, 24, 32)
-    if bits not in allowed_bits:
-        raise ValueError(f"Unsupported WAV bit depth: {bits}-bit")
-    if fmt_tag == _WAV_FMT_EXTENSIBLE:
-        if is_float and valid_bits != bits:
-            raise ValueError(
-                f"Invalid WAV audio payload: float wValidBitsPerSample {valid_bits} != {bits}"
-            )
-        if not 1 <= valid_bits <= bits:
-            raise ValueError(
-                f"Invalid WAV audio payload: wValidBitsPerSample {valid_bits} not in [1, {bits}]"
-            )
+    _validate_wav_bits(fmt_tag, is_float, bits, valid_bits)
     expected_align = channels * (bits // 8)
     if block_align != expected_align:
         raise ValueError(
@@ -326,6 +345,8 @@ def _fold_channels_to_stereo(
             v = vals[i + c]
             sl += v * l_w[c]
             sr += v * r_w[c]
+        sl = 1.0 if sl > 1.0 else (-1.0 if sl < -1.0 else sl)
+        sr = 1.0 if sr > 1.0 else (-1.0 if sr < -1.0 else sr)
         append_f((sl, sr))
     return tuple(out)
 
@@ -460,7 +481,12 @@ def build_wave_format_extensible_4ch(
     channels = USB_AUDIO_OUT_CHANNELS
     bits_per_sample = 16
     block_align = channels * (bits_per_sample // 8)
-    if isinstance(sample_rate, bool) or sample_rate <= 0 or sample_rate * block_align > 0xFFFF_FFFF:
+    if (
+        isinstance(sample_rate, bool)
+        or not isinstance(sample_rate, int)
+        or sample_rate <= 0
+        or sample_rate * block_align > 0xFFFF_FFFF
+    ):
         raise ValueError(f"Invalid sample_rate for WAVEFORMATEXTENSIBLE: {sample_rate}")
     avg_bytes_per_sec = sample_rate * block_align
     # KSDATAFORMAT_SUBTYPE_PCM GUID: 00000001-0000-0010-8000-00aa00389b71

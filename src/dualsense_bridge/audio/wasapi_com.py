@@ -37,6 +37,14 @@ _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
     "hid device is not open",
 )
 _MAX_COM_VTABLE_SLOT: int = 64
+RPC_E_CHANGED_MODE: int = 0x80010106
+_MAX_CAPTURE_PACKETS_PER_READ: int = 64
+_MAX_CAPTURE_FRAMES_PER_READ: int = 16_384
+_MAX_CAPTURE_PACKET_FRAMES: int = 48_000
+_MAX_CONSECUTIVE_ZERO_FRAME_PACKETS: int = 2
+_MIN_RENDER_SAMPLE_RATE: int = 8_000
+_MAX_RENDER_SAMPLE_RATE: int = 768_000
+_MAX_RENDER_CHANNELS: int = 32
 
 COINIT_MULTITHREADED = 0x0
 CLSCTX_ALL = 0x17
@@ -244,12 +252,25 @@ def _is_recoverable_device_error(exc: BaseException) -> bool:
     return any(marker in msg for marker in _RECOVERABLE_ERROR_MARKERS)
 
 
+def _hr_failed(hr: int) -> bool:
+    return (hr & 0x80000000) != 0
+
+
 def _raise_wasapi_hr(action: str, hr: int) -> NoReturn:
     code = hr & 0xFFFFFFFF
     msg = f"{action} failed: 0x{code:08X}"
     if code in _INVALIDATED_HRESULTS:
         raise WasapiDeviceInvalidatedError(msg, hresult=code)
     raise OSError(msg)
+
+
+def _co_init_mta(ole32: Any) -> bool:
+    hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
+    if not _hr_failed(hr):
+        return True
+    if (hr & 0xFFFFFFFF) == RPC_E_CHANGED_MODE:
+        return False
+    _raise_wasapi_hr("CoInitializeEx", hr)
 
 
 def _vtable_func(com_ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
@@ -286,20 +307,39 @@ def _read_prop_string(ole32: Any, store_ptr: int, key: PropertyKey) -> str:
     )
     hr = int(get_val(store_ptr, ctypes.byref(key), ctypes.byref(pv)))
     try:
-        if hr >= 0 and pv.vt == VT_LPWSTR and pv.pwszVal:
+        if not _hr_failed(hr) and pv.vt == VT_LPWSTR and pv.pwszVal:
             return ctypes.wstring_at(pv.pwszVal)
         return ""
     finally:
         ole32.PropVariantClear(ctypes.byref(pv))
 
 
+def _read_device_props(ole32: Any, store_ptr: int) -> tuple[str, str]:
+    friendly = _read_prop_string(ole32, store_ptr, PKEY_DEVICE_FRIENDLY_NAME)
+    instance = ""
+    for pkey in (
+        PKEY_MMDEVICE_INSTANCE_ID,
+        PKEY_MMDEVICE_INTERFACE_PATH,
+        PKEY_DEVICE_INSTANCE_ID,
+    ):
+        val = _read_prop_string(ole32, store_ptr, pkey)
+        if val and not instance:
+            instance = val
+        if val and is_dualsense_instance_id(val):
+            instance = val
+            break
+    return friendly, instance
+
+
 def _describe_imm_device(ole32: Any, dev_ptr: int) -> WasapiEndpointDescriptor:
     id_ptr = ctypes.c_void_p()
     get_id = _vtable_func(dev_ptr, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
     ep_id = ""
-    if int(get_id(dev_ptr, ctypes.byref(id_ptr))) >= 0 and id_ptr.value:
+    hr_id = int(get_id(dev_ptr, ctypes.byref(id_ptr)))
+    if id_ptr.value:
         try:
-            ep_id = ctypes.wstring_at(id_ptr.value)
+            if not _hr_failed(hr_id):
+                ep_id = ctypes.wstring_at(id_ptr.value)
         finally:
             ole32.CoTaskMemFree(id_ptr)
 
@@ -309,20 +349,11 @@ def _describe_imm_device(ole32: Any, dev_ptr: int) -> WasapiEndpointDescriptor:
     )
     friendly = ""
     instance = ""
-    if int(open_store(dev_ptr, STGM_READ, ctypes.byref(store_ptr))) >= 0 and store_ptr.value:
+    hr_store = int(open_store(dev_ptr, STGM_READ, ctypes.byref(store_ptr)))
+    if store_ptr.value:
         try:
-            friendly = _read_prop_string(ole32, int(store_ptr.value), PKEY_DEVICE_FRIENDLY_NAME)
-            for pkey in (
-                PKEY_MMDEVICE_INSTANCE_ID,
-                PKEY_MMDEVICE_INTERFACE_PATH,
-                PKEY_DEVICE_INSTANCE_ID,
-            ):
-                val = _read_prop_string(ole32, int(store_ptr.value), pkey)
-                if val and not instance:
-                    instance = val
-                if val and is_dualsense_instance_id(val):
-                    instance = val
-                    break
+            if not _hr_failed(hr_store):
+                friendly, instance = _read_device_props(ole32, int(store_ptr.value))
         finally:
             com_release(int(store_ptr.value))
     return WasapiEndpointDescriptor(
@@ -376,7 +407,8 @@ def _create_device_enumerator(ole32: Any) -> int:
             ctypes.byref(enum_ptr),
         )
     )
-    if hr < 0 or not enum_ptr.value:
+    if _hr_failed(hr) or not enum_ptr.value:
+        com_release(int(enum_ptr.value) if enum_ptr.value else None)
         _raise_wasapi_hr("CoCreateInstance(MMDeviceEnumerator)", hr)
     return int(enum_ptr.value)
 
@@ -397,7 +429,8 @@ def _activate_audio_client(dev_ptr: int) -> int:
             dev_ptr, ctypes.byref(IID_IAUDIO_CLIENT), CLSCTX_ALL, None, ctypes.byref(client_ptr)
         )
     )
-    if hr < 0 or not client_ptr.value:
+    if _hr_failed(hr) or not client_ptr.value:
+        com_release(int(client_ptr.value) if client_ptr.value else None)
         _raise_wasapi_hr("IMMDevice::Activate(IAudioClient)", hr)
     return int(client_ptr.value)
 
@@ -408,7 +441,8 @@ def _get_audio_service(client_ptr: int, riid: ComGuid) -> int:
         client_ptr, 14, ctypes.c_long, ctypes.POINTER(ComGuid), ctypes.POINTER(ctypes.c_void_p)
     )
     hr = int(get_svc(client_ptr, ctypes.byref(riid), ctypes.byref(svc_ptr)))
-    if hr < 0 or not svc_ptr.value:
+    if _hr_failed(hr) or not svc_ptr.value:
+        com_release(int(svc_ptr.value) if svc_ptr.value else None)
         _raise_wasapi_hr("IAudioClient::GetService", hr)
     return int(svc_ptr.value)
 
@@ -432,7 +466,7 @@ def _init_wasapi_client(
             client_ptr, AUDCLNT_SHAREMODE_SHARED, stream_flags, duration_100ns, 0, fmt_ptr, None
         )
     )
-    if hr < 0:
+    if _hr_failed(hr):
         _raise_wasapi_hr("IAudioClient::Initialize", hr)
 
 
@@ -486,15 +520,19 @@ def build_capture_float32_format(sample_rate: int = 48_000, channels: int = 2) -
 def inspect_render_mix_format(
     wfx: WaveFormatEx, subformat_bytes: bytes | None = None
 ) -> WasapiRenderFormat:
-    """Validate DualSense render mix format: require >= 4 channels, detect float32 vs pcm16."""
+    """Validate DualSense render mix format: require 4..32 channels, detect float32 vs pcm16."""
     channels = int(wfx.nChannels)
     if channels < 4:
         raise ValueError(
             f"DualSense WASAPI render requires native >= 4 channels, got {channels} "
             "(refusing AUTOCONVERTPCM downmix)."
         )
+    if channels > _MAX_RENDER_CHANNELS:
+        raise ValueError(
+            f"Unsupported WASAPI render channel count: {channels} (max {_MAX_RENDER_CHANNELS})"
+        )
     sample_rate = int(wfx.nSamplesPerSec)
-    if sample_rate <= 0:
+    if not _MIN_RENDER_SAMPLE_RATE <= sample_rate <= _MAX_RENDER_SAMPLE_RATE:
         raise ValueError(f"Invalid WASAPI render sample rate: {sample_rate}")
     tag = int(wfx.wFormatTag)
     bits = int(wfx.wBitsPerSample)
@@ -515,12 +553,39 @@ def inspect_render_mix_format(
         sample_fmt = "pcm16"
     else:
         raise ValueError(f"Unsupported DualSense WASAPI mix format tag: 0x{tag:04X}")
+    expected_align = channels * (bits // 8)
+    actual_align = int(wfx.nBlockAlign)
+    if actual_align != expected_align:
+        raise ValueError(
+            f"Invalid WASAPI render nBlockAlign: {actual_align} != {expected_align}"
+        )
     return WasapiRenderFormat(
         channels=channels,
-        sample_rate=int(wfx.nSamplesPerSec),
+        sample_rate=sample_rate,
         bits_per_sample=bits,
         sample_format=sample_fmt,
     )
+
+
+def _enum_collection_devices(ole32: Any, coll_val: int) -> list[WasapiEndpointDescriptor]:
+    count = wintypes.UINT(0)
+    get_count = _vtable_func(coll_val, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))
+    get_item = _vtable_func(
+        coll_val, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+    )
+    if _hr_failed(int(get_count(coll_val, ctypes.byref(count)))):
+        return []
+    results: list[WasapiEndpointDescriptor] = []
+    for idx in range(int(count.value)):
+        dev_ptr = ctypes.c_void_p()
+        hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
+        if dev_ptr.value:
+            try:
+                if not _hr_failed(hr_item):
+                    results.append(_describe_imm_device(ole32, int(dev_ptr.value)))
+            finally:
+                com_release(int(dev_ptr.value))
+    return results
 
 
 def enumerate_wasapi_render_endpoints() -> list[WasapiEndpointDescriptor]:
@@ -528,43 +593,29 @@ def enumerate_wasapi_render_endpoints() -> list[WasapiEndpointDescriptor]:
     if sys.platform != "win32":
         return []
     ole32 = _load_ole32()
-    init_hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
-    should_uninit = init_hr >= 0
+    should_uninit = _co_init_mta(ole32)
     enum_ptr: int | None = None
     coll_ptr = ctypes.c_void_p()
     try:
-        enum_ptr = _create_device_enumerator(ole32)
-        enum_fn = _vtable_func(
-            enum_ptr,
-            3,
-            ctypes.c_long,
-            ctypes.c_int,
-            wintypes.DWORD,
-            ctypes.POINTER(ctypes.c_void_p),
-        )
-        if int(enum_fn(enum_ptr, E_RENDER, DEVICE_STATE_ACTIVE, ctypes.byref(coll_ptr))) < 0:
-            return []
-        if not coll_ptr.value:
-            return []
-        coll_val = int(coll_ptr.value)
-        count = wintypes.UINT(0)
-        get_count = _vtable_func(coll_val, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))
-        get_item = _vtable_func(
-            coll_val, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
-        )
-        if int(get_count(coll_val, ctypes.byref(count))) < 0:
-            return []
-        results: list[WasapiEndpointDescriptor] = []
-        for idx in range(int(count.value)):
-            dev_ptr = ctypes.c_void_p()
-            if int(get_item(coll_val, idx, ctypes.byref(dev_ptr))) >= 0 and dev_ptr.value:
-                try:
-                    results.append(_describe_imm_device(ole32, int(dev_ptr.value)))
-                finally:
-                    com_release(int(dev_ptr.value))
-        return results
+        try:
+            enum_ptr = _create_device_enumerator(ole32)
+            enum_fn = _vtable_func(
+                enum_ptr,
+                3,
+                ctypes.c_long,
+                ctypes.c_int,
+                wintypes.DWORD,
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            hr_enum = int(enum_fn(enum_ptr, E_RENDER, DEVICE_STATE_ACTIVE, ctypes.byref(coll_ptr)))
+            if _hr_failed(hr_enum) or not coll_ptr.value:
+                return []
+            return _enum_collection_devices(ole32, int(coll_ptr.value))
+        finally:
+            try:
+                com_release(int(coll_ptr.value) if coll_ptr.value else None)
+            finally:
+                com_release(enum_ptr)
     finally:
-        com_release(coll_ptr.value if coll_ptr.value else None)
-        com_release(enum_ptr)
         if should_uninit:
             ole32.CoUninitialize()

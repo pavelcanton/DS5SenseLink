@@ -36,6 +36,18 @@ def linear_to_db(amplitude: float) -> float:
     return 20.0 * math.log10(max(abs(amplitude), 1e-6))
 
 
+def _require_finite_mic_float(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric, got {type(value).__name__}")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return fval
+
+
 @dataclass(frozen=True, slots=True)
 class MicDspConfig:
     """Immutable configuration for the click-proof microphone DSP chain."""
@@ -53,23 +65,28 @@ class MicDspConfig:
     enabled: bool = True
 
     def __post_init__(self) -> None:
-        if isinstance(self.sample_rate, bool) or not 0 < self.sample_rate <= _MAX_SAMPLE_RATE:
+        if (
+            isinstance(self.sample_rate, bool)
+            or not isinstance(self.sample_rate, int)
+            or not 0 < self.sample_rate <= _MAX_SAMPLE_RATE
+        ):
             raise ValueError(
                 f"sample_rate must be an integer in (0, {_MAX_SAMPLE_RATE}], got {self.sample_rate}"
             )
-        float_fields = (
-            self.hpf_cutoff_hz,
-            self.hop_ms,
-            self.lookahead_ms,
-            self.attack_open_ms,
-            self.release_ms,
-            self.open_threshold_db,
-            self.close_threshold_db,
-            self.closed_floor_db,
-            self.boost_db,
-        )
-        if not all(math.isfinite(v) for v in float_fields):
-            raise ValueError("MicDspConfig float parameters must be finite")
+        if not isinstance(self.enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {type(self.enabled).__name__}")
+        for name, val in (
+            ("hpf_cutoff_hz", self.hpf_cutoff_hz),
+            ("hop_ms", self.hop_ms),
+            ("lookahead_ms", self.lookahead_ms),
+            ("attack_open_ms", self.attack_open_ms),
+            ("release_ms", self.release_ms),
+            ("open_threshold_db", self.open_threshold_db),
+            ("close_threshold_db", self.close_threshold_db),
+            ("closed_floor_db", self.closed_floor_db),
+            ("boost_db", self.boost_db),
+        ):
+            _require_finite_mic_float(name, val)
         if not 10.0 <= self.hpf_cutoff_hz < self.sample_rate / 2.0:
             raise ValueError(f"hpf_cutoff_hz out of range: {self.hpf_cutoff_hz}")
         BiquadFilter._butterworth_coeffs(self.hpf_cutoff_hz, self.sample_rate, highpass=True)
@@ -117,9 +134,10 @@ class BiquadFilter:
 
     @staticmethod
     def _validate_butterworth(cutoff_hz: float, sample_rate: int) -> None:
-        if isinstance(sample_rate, bool) or sample_rate <= 0:
-            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
-        if not math.isfinite(cutoff_hz) or not 0.0 < cutoff_hz < sample_rate / 2.0:
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+            raise ValueError(f"sample_rate must be a positive integer, got {sample_rate}")
+        cf = _require_finite_mic_float("cutoff_hz", cutoff_hz)
+        if not 0.0 < cf < sample_rate / 2.0:
             raise ValueError(
                 f"cutoff_hz must be finite and in (0, {sample_rate / 2.0}), got {cutoff_hz}"
             )
@@ -182,7 +200,7 @@ class BiquadFilter:
         df = _DENORMAL_FLUSH
         self._z1 = 0.0 if -df < z1 < df else z1
         self._z2 = 0.0 if -df < z2 < df else z2
-        return y
+        return 0.0 if -df < y < df else y
 
 
 def _clamp_unit_sample(value: float) -> float:
@@ -236,6 +254,7 @@ class ClickProofMicDsp:
         self._hop_count: int = 0
         self._gate_open: bool = False
         self._current_gain: float = self._closed_gain
+        self._hold_remaining: int = 0
 
     @property
     def config(self) -> MicDspConfig:
@@ -256,10 +275,13 @@ class ClickProofMicDsp:
         self._hop_count = 0
         self._gate_open = False
         self._current_gain = self._closed_gain
+        self._hold_remaining = 0
 
     def process(self, samples: Sequence[float]) -> tuple[list[float], MicDspTelemetry]:
         """Process a block of mono float samples in [-1.0, 1.0]."""
         if not samples:
+            if not self._config.enabled:
+                return [], MicDspTelemetry(-120.0, -120.0, 0.0, True, 0.0)
             return [], MicDspTelemetry(
                 -120.0, -120.0, linear_to_db(self._current_gain), self._gate_open, 0.0
             )
@@ -280,17 +302,15 @@ class ClickProofMicDsp:
         hop_count: int,
         gate_open: bool,
         gain: float,
+        hold_rem: int,
         in_sq: float,
         out_sq: float,
         peak: float,
         n: int,
     ) -> MicDspTelemetry:
-        sb = _STATE_SAFE_BOUND
-        if not (-sb < z1 < sb and -sb < z2 < sb):
-            z1 = z2 = 0.0
         self._hpf._z1, self._hpf._z2 = z1, z2
         self._delay_idx, self._hop_sq, self._hop_count = delay_idx, hop_sq, hop_count
-        self._gate_open, self._current_gain = gate_open, gain
+        self._gate_open, self._current_gain, self._hold_remaining = gate_open, gain, hold_rem
         return MicDspTelemetry(
             input_rms_db=round(linear_to_db(math.sqrt(in_sq / n)), 2),
             output_rms_db=round(linear_to_db(math.sqrt(out_sq / n)), 2),
@@ -306,30 +326,29 @@ class ClickProofMicDsp:
         delay_buf, delay_idx, lookahead = self._delay_buf, self._delay_idx, self._lookahead_samples
         hop_n, hop_sq, hop_count = self._hop_samples, self._hop_sq, self._hop_count
         open_sq, close_sq = self._open_hop_sq, self._close_hop_sq
-        gate_open, gain = self._gate_open, self._current_gain
+        gate_open, gain, hold_rem = self._gate_open, self._current_gain, self._hold_remaining
         closed_gain, open_step, close_step = self._closed_gain, self._open_step, self._close_step
         boost, tanh, isfinite = self._boost_linear, math.tanh, math.isfinite
-        sb, df = _STATE_SAFE_BOUND, _DENORMAL_FLUSH
-        in_sq = out_sq = peak = 0.0
+        sb, df, in_sq, out_sq, peak = _STATE_SAFE_BOUND, _DENORMAL_FLUSH, 0.0, 0.0, 0.0
         output: list[float] = []
         out_append = output.append
         for x in samples:
             raw = (1.0 if x > 1.0 else (-1.0 if x < -1.0 else x)) if isfinite(x) else 0.0
             in_sq += raw * raw
             filtered = b0 * raw + z1
-            z1 = b1 * raw - a1 * filtered + z2
-            z2 = b2 * raw - a2 * filtered
+            z1, z2 = b1 * raw - a1 * filtered + z2, b2 * raw - a2 * filtered
             if not (-sb < filtered < sb and -sb < z1 < sb and -sb < z2 < sb):
                 filtered = z1 = z2 = 0.0
-            z1 = 0.0 if -df < z1 < df else z1
-            z2 = 0.0 if -df < z2 < df else z2
-            hop_sq += filtered * filtered
-            hop_count += 1
+            filtered = 0.0 if -df < filtered < df else filtered
+            z1, z2 = (0.0 if -df < z1 < df else z1), (0.0 if -df < z2 < df else z2)
+            hold_rem = hold_rem - 1 if hold_rem > 0 else 0
+            hop_sq, hop_count = hop_sq + filtered * filtered, hop_count + 1
             if hop_count >= hop_n:
                 if not gate_open and hop_sq >= open_sq:
-                    gate_open = True
-                elif gate_open and hop_sq < close_sq:
-                    gate_open = False
+                    gate_open, hold_rem = True, lookahead
+                elif gate_open:
+                    hold_rem = lookahead if hop_sq >= close_sq else hold_rem
+                    gate_open = hop_sq >= close_sq or hold_rem > 0
                 hop_sq, hop_count = 0.0, 0
             if lookahead > 0:
                 delayed = delay_buf[delay_idx]
@@ -339,11 +358,12 @@ class ClickProofMicDsp:
                 delayed = filtered
             gain = min(1.0, gain + open_step) if gate_open else max(closed_gain, gain - close_step)
             boosted = tanh(delayed * gain * boost)
+            boosted = 0.0 if -df < boosted < df else boosted
             out_sq += boosted * boosted
             ab = -boosted if boosted < 0.0 else boosted
-            if ab > peak:
-                peak = ab
+            peak = ab if ab > peak else peak
             out_append(boosted)
         return output, self._commit_block_state(
-            z1, z2, delay_idx, hop_sq, hop_count, gate_open, gain, in_sq, out_sq, peak, len(samples)
+            z1, z2, delay_idx, hop_sq, hop_count, gate_open, gain, hold_rem,
+            in_sq, out_sq, peak, len(samples),
         )

@@ -56,7 +56,7 @@ _RL = Callable[[int | None], None] | None
 _StereoFrames = list[tuple[float, float]]
 _NONE_A: Any = None
 _NONE_I: int | None = None
-_PIN_LOCK = threading.Lock()
+_PIN_LOCK = threading.RLock()
 _PINNED_HANDLERS: dict[int, ComActivationCompletionHandler] = {}
 
 
@@ -187,38 +187,42 @@ def _thunk_qi(this_ptr: int | None, riid_ptr: int | None, ppv_out: int | None) -
             return _E_POINTER
         out_slot = ctypes.cast(ppv_out, _P_VOIDP)
         out_slot.contents.value = 0
-        h = _lookup_handler(this_ptr)
-        if h is None:
-            return _E_FAIL
-        if not riid_ptr:
-            return _E_POINTER
-        if ctypes.string_at(riid_ptr, 16) in _SUPPORTED_HANDLER_IIDS:
-            h._add_ref()
+        with _PIN_LOCK:
+            h = _lookup_handler(this_ptr)
+            if h is None:
+                return _E_FAIL
+            if not riid_ptr:
+                return _E_POINTER
+            if ctypes.string_at(riid_ptr, 16) not in _SUPPORTED_HANDLER_IIDS:
+                return _E_NOINTERFACE
+            if h._add_ref() == 0:
+                return _E_FAIL
             out_slot.contents.value = h.com_ptr
             return _S_OK
-        return _E_NOINTERFACE
-    except Exception:
+    except BaseException:
         return _E_FAIL
 
 
 def _thunk_addref(this_ptr: int | None) -> int:
     try:
-        return h._add_ref() if (h := _lookup_handler(this_ptr)) is not None else 0
-    except Exception:
+        with _PIN_LOCK:
+            h = _lookup_handler(this_ptr)
+            return h._add_ref() if h is not None else 0
+    except BaseException:
         return 0
 
 
 def _thunk_release(this_ptr: int | None) -> int:
     try:
         return h.release() if (h := _lookup_handler(this_ptr)) is not None else 0
-    except Exception:
+    except BaseException:
         return 0
 
 
 def _thunk_complete(this_ptr: int | None, operation_ptr: int | None) -> int:
     try:
         return h._activate_completed(operation_ptr) if (h := _lookup_handler(this_ptr)) else _E_FAIL
-    except Exception:
+    except BaseException:
         return _E_FAIL
 
 
@@ -253,8 +257,9 @@ class ComActivationCompletionHandler:
 
     def _add_ref(self) -> int:
         with _PIN_LOCK:
+            if self._refcount <= 0:
+                return 0
             self._refcount += 1
-            _PINNED_HANDLERS[self.com_ptr] = self
             return self._refcount
 
     def release(self) -> int:
@@ -284,31 +289,41 @@ class ComActivationCompletionHandler:
             hr, unk, self._activated_unk = self._activate_hr, self._activated_unk, None
             return True, hr, unk
 
+    def _read_activate_result(
+        self, operation_ptr: int, unk_ptr: ctypes.c_void_p
+    ) -> tuple[int, int | None, int | None]:
+        op, act_hr = int(operation_ptr), _LONG(_E_FAIL)
+        get_res = self._vtable_resolver(op, 3, _LONG, _P(_LONG), _P_VOIDP)
+        call_hr = int(get_res(op, _byref(act_hr), _byref(unk_ptr)))
+        raw_unk = int(unk_ptr.value) if unk_ptr.value else None
+        unk_ptr.value = 0
+        if _hr_failed(call_hr):
+            return call_hr, None, raw_unk
+        return int(act_hr.value), raw_unk, None
+
     def _activate_completed(self, operation_ptr: int | None) -> int:
         with _PIN_LOCK:
             if self._completed:
                 return _S_OK
         to_release: int | None = None
+        unk_val: int | None = None
+        unk_ptr = _VOIDP(0)
         try:
-            act_hr_val, unk_val = _E_POINTER, None
+            act_hr_val = _E_POINTER
             if operation_ptr:
-                op, act_hr, unk_ptr = int(operation_ptr), _LONG(_E_FAIL), _VOIDP(0)
-                get_res = self._vtable_resolver(op, 3, _LONG, _P(_LONG), _P_VOIDP)
-                call_hr = int(get_res(op, _byref(act_hr), _byref(unk_ptr)))
-                raw_unk = int(unk_ptr.value) if unk_ptr.value else None
-                if _hr_failed(call_hr):
-                    act_hr_val, to_release = call_hr, raw_unk
-                else:
-                    act_hr_val, unk_val = int(act_hr.value), raw_unk
+                act_hr_val, unk_val, to_release = self._read_activate_result(operation_ptr, unk_ptr)
             with _PIN_LOCK:
-                if self._completed or self._abandoned:
-                    to_release = unk_val if to_release is None else to_release
-                    if not self._completed:
-                        self._completed, self._activate_hr = True, act_hr_val
-                else:
+                if not self._completed:
                     self._completed, self._activate_hr = True, act_hr_val
-                    self._activated_unk = unk_val
-        except Exception:
+                    if not self._abandoned:
+                        self._activated_unk, unk_val = unk_val, None
+                if unk_val is not None and to_release is None:
+                    to_release, unk_val = unk_val, None
+        except BaseException:
+            raw_left = int(unk_ptr.value) if unk_ptr.value else None
+            uncommitted = unk_val if unk_val is not None else raw_left
+            if uncommitted is not None and to_release is None:
+                to_release = uncommitted
             with _PIN_LOCK:
                 if not self._completed:
                     self._completed, self._activate_hr = True, _E_FAIL
@@ -444,7 +459,10 @@ class Win32ProcessLoopbackCapture:
             return False
         hr_rel = 0
         try:
-            if (n := int(frames.value)) > 0:
+            n = int(frames.value)
+            if n > _wc._MAX_CAPTURE_PACKET_FRAMES:
+                raise OSError(f"Process loopback GetBuffer returned corrupt frame count: {n}")
+            if n > 0:
                 if (int(flags.value) & _wc.AUDCLNT_BUFFERFLAGS_SILENT) != 0 or not data_ptr.value:
                     out.extend([(0.0, 0.0)] * n)
                 else:
@@ -462,10 +480,22 @@ class Win32ProcessLoopbackCapture:
         if None in (self._fn_get_next, self._fn_get_buf, self._fn_rel_buf):
             self._bind_capture_vtable()
         out: _StereoFrames = []
-        pkt_len = _UINT(0)
-        while True:
+        pkt_len, packets, zero_streak = _UINT(0), 0, 0
+        max_pkts = _wc._MAX_CAPTURE_PACKETS_PER_READ
+        max_frames = _wc._MAX_CAPTURE_FRAMES_PER_READ
+        while packets < max_pkts and len(out) < max_frames:
             _check_hr("GetNextPacketSize", int(self._fn_get_next(self._capture, _byref(pkt_len))))
-            if not pkt_len.value or not self._drain_packet(self._fn_get_buf, self._fn_rel_buf, out):
+            pkt_n = int(pkt_len.value)
+            if not pkt_n:
+                break
+            if out and pkt_n <= _wc._MAX_CAPTURE_PACKET_FRAMES and len(out) + pkt_n > max_frames:
+                break
+            before = len(out)
+            if not self._drain_packet(self._fn_get_buf, self._fn_rel_buf, out):
+                break
+            packets += 1
+            zero_streak = (zero_streak + 1) if len(out) == before else 0
+            if zero_streak >= _wc._MAX_CONSECUTIVE_ZERO_FRAME_PACKETS:
                 break
         return out
 

@@ -232,7 +232,7 @@ class WindowsEndpointVolumeController:
     def _release_ptr(self, ptr: int | None) -> None:
         if not ptr:
             return
-        with contextlib.suppress(OSError, ValueError):
+        with contextlib.suppress(Exception):
             if self._releaser is not None:
                 self._releaser(ptr)
             elif self._custom_vtable:
@@ -248,6 +248,8 @@ class WindowsEndpointVolumeController:
         )
         hr = int(get_def(enum_ptr, data_flow, E_CONSOLE, ctypes.byref(dev)))
         if _hr_failed(hr) or not dev.value:
+            if dev.value:
+                self._release_ptr(int(dev.value))
             raise _ComCallError("IMMDeviceEnumerator::GetDefaultAudioEndpoint", hr)
         dev_ptr = int(dev.value)
         try:
@@ -258,6 +260,8 @@ class WindowsEndpointVolumeController:
             hr2 = int(act(dev_ptr, ctypes.byref(IID_IAUDIO_ENDPOINT_VOLUME), CLSCTX_ALL, None,
                           ctypes.byref(vol)))
             if _hr_failed(hr2) or not vol.value:
+                if vol.value:
+                    self._release_ptr(int(vol.value))
                 raise _ComCallError("IMMDevice::Activate(IAudioEndpointVolume)", hr2)
             return dev_ptr, int(vol.value)
         except BaseException:

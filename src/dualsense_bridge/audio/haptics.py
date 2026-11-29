@@ -57,15 +57,18 @@ def _clamp_int8(value: float) -> int:
     return 127 if scaled > 127 else (-128 if scaled < -128 else scaled)
 
 
-def _validate_range_float(name: str, value: object, lo: float, hi: float) -> None:
+def _validate_range_float(
+    name: str, value: object, lo: float, hi: float | None = None
+) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be numeric in [{lo}, {hi}], got {type(value).__name__}")
+        raise ValueError(f"{name} must be numeric, got {type(value).__name__}")
     try:
         fval = float(value)
     except OverflowError as exc:
         raise ValueError(f"{name} numeric value exceeds float range") from exc
-    if not math.isfinite(fval) or not lo <= fval <= hi:
-        raise ValueError(f"{name} must be finite in [{lo}, {hi}], got {value!r}")
+    if not math.isfinite(fval) or fval < lo or (hi is not None and fval > hi):
+        bound = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
+        raise ValueError(f"{name} must be finite {bound}, got {value!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,26 +89,32 @@ class HapticsConfig:
     def __post_init__(self) -> None:
         if (
             isinstance(self.sample_rate, bool)
+            or not isinstance(self.sample_rate, int)
             or not _MIN_HAPTICS_SAMPLE_RATE <= self.sample_rate <= _MAX_HAPTICS_SAMPLE_RATE
         ):
             raise ValueError(
                 f"sample_rate must be an integer in "
                 f"[{_MIN_HAPTICS_SAMPLE_RATE}, {_MAX_HAPTICS_SAMPLE_RATE}], got {self.sample_rate}"
             )
-        if not math.isfinite(self.crossover_hz) or not 40.0 <= self.crossover_hz <= 500.0:
-            raise ValueError(f"crossover_hz must be in [40, 500], got {self.crossover_hz}")
+        _validate_range_float("crossover_hz", self.crossover_hz, 40.0, 500.0)
         if self.crossover_hz >= self.sample_rate / 2.0:
             raise ValueError(
                 f"crossover_hz ({self.crossover_hz}) must be < Nyquist ({self.sample_rate / 2.0})"
             )
-        if not math.isfinite(self.haptics_gain) or not 0.0 <= self.haptics_gain <= 4.0:
-            raise ValueError(f"haptics_gain must be in [0.0, 4.0], got {self.haptics_gain}")
-        if not math.isfinite(self.speaker_passthrough_gain) or self.speaker_passthrough_gain < 0.0:
+        BiquadFilter._butterworth_coeffs(self.crossover_hz, self.sample_rate, highpass=False)
+        _validate_range_float("haptics_gain", self.haptics_gain, 0.0, 4.0)
+        _validate_range_float("speaker_passthrough_gain", self.speaker_passthrough_gain, 0.0)
+        _validate_range_float("rumble_vcm_gain", self.rumble_vcm_gain, 0.0)
+        if not isinstance(self.audio_to_haptics_enabled, bool):
             raise ValueError(
-                f"speaker_passthrough_gain must be finite >= 0, got {self.speaker_passthrough_gain}"
+                f"audio_to_haptics_enabled must be bool, got "
+                f"{type(self.audio_to_haptics_enabled).__name__}"
             )
-        if not math.isfinite(self.rumble_vcm_gain) or self.rumble_vcm_gain < 0.0:
-            raise ValueError(f"rumble_vcm_gain must be finite >= 0, got {self.rumble_vcm_gain}")
+        if not isinstance(self.rumble_to_vcm_enabled, bool):
+            raise ValueError(
+                f"rumble_to_vcm_enabled must be bool, got "
+                f"{type(self.rumble_to_vcm_enabled).__name__}"
+            )
         if not isinstance(self.haptics_mode, str) or self.haptics_mode not in _VALID_HAPTICS_MODES:
             raise ValueError(
                 f"haptics_mode must be one of {sorted(_VALID_HAPTICS_MODES)}, "
@@ -121,6 +130,7 @@ class RumbleToVcmSynthesizer:
     def __init__(self, sample_rate: int = USB_AUDIO_SAMPLE_RATE) -> None:
         if (
             isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, int)
             or not _MIN_HAPTICS_SAMPLE_RATE <= sample_rate <= _MAX_HAPTICS_SAMPLE_RATE
         ):
             raise ValueError(
@@ -237,15 +247,15 @@ class AudioToHapticsProcessor:
             lz2 = b2 * in_l - a2 * yl
             if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
                 yl = lz1 = lz2 = 0.0
-            lz1 = 0.0 if -df < lz1 < df else lz1
-            lz2 = 0.0 if -df < lz2 < df else lz2
+            yl = 0.0 if -df < yl < df else yl
+            lz1, lz2 = (0.0 if -df < lz1 < df else lz1), (0.0 if -df < lz2 < df else lz2)
             yr = b0 * in_r + rz1
             rz1 = b1 * in_r - a1 * yr + rz2
             rz2 = b2 * in_r - a2 * yr
             if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
                 yr = rz1 = rz2 = 0.0
-            rz1 = 0.0 if -df < rz1 < df else rz1
-            rz2 = 0.0 if -df < rz2 < df else rz2
+            yr = 0.0 if -df < yr < df else yr
+            rz1, rz2 = (0.0 if -df < rz1 < df else rz1), (0.0 if -df < rz2 < df else rz2)
             append_v((tanh(yl * gain), tanh(yr * gain)))
         lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2 = lz1, lz2, rz1, rz2
         return vcm_out
@@ -279,15 +289,15 @@ class AudioToHapticsProcessor:
             lz2 = b2 * in_l - a2 * yl
             if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
                 yl = lz1 = lz2 = 0.0
-            lz1 = 0.0 if -df < lz1 < df else lz1
-            lz2 = 0.0 if -df < lz2 < df else lz2
+            yl = 0.0 if -df < yl < df else yl
+            lz1, lz2 = (0.0 if -df < lz1 < df else lz1), (0.0 if -df < lz2 < df else lz2)
             yr = b0 * in_r + rz1
             rz1 = b1 * in_r - a1 * yr + rz2
             rz2 = b2 * in_r - a2 * yr
             if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
                 yr = rz1 = rz2 = 0.0
-            rz1 = 0.0 if -df < rz1 < df else rz1
-            rz2 = 0.0 if -df < rz2 < df else rz2
+            yr = 0.0 if -df < yr < df else yr
+            rz1, rz2 = (0.0 if -df < rz1 < df else rz1), (0.0 if -df < rz2 < df else rz2)
             append_v((tanh(yl * gain + rum_l), tanh(yr * gain + rum_r)))
         lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2 = lz1, lz2, rz1, rz2
         return vcm_out
@@ -322,11 +332,13 @@ class AudioToHapticsProcessor:
             lz1, lz2 = b1 * dl - a1 * yl + lz2, b2 * dl - a2 * yl
             if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
                 yl = lz1 = lz2 = 0.0
+            yl = 0.0 if -df < yl < df else yl
             lz1, lz2 = (0.0 if -df < lz1 < df else lz1), (0.0 if -df < lz2 < df else lz2)
             yr = b0 * dr + rz1
             rz1, rz2 = b1 * dr - a1 * yr + rz2, b2 * dr - a2 * yr
             if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
                 yr = rz1 = rz2 = 0.0
+            yr = 0.0 if -df < yr < df else yr
             rz1, rz2 = (0.0 if -df < rz1 < df else rz1), (0.0 if -df < rz2 < df else rz2)
             append_v((tanh(yl * eg), tanh(yr * eg)))
         lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2 = lz1, lz2, rz1, rz2
@@ -365,11 +377,13 @@ class AudioToHapticsProcessor:
             lz1, lz2 = b1 * dl - a1 * yl + lz2, b2 * dl - a2 * yl
             if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
                 yl = lz1 = lz2 = 0.0
+            yl = 0.0 if -df < yl < df else yl
             lz1, lz2 = (0.0 if -df < lz1 < df else lz1), (0.0 if -df < lz2 < df else lz2)
             yr = b0 * dr + rz1
             rz1, rz2 = b1 * dr - a1 * yr + rz2, b2 * dr - a2 * yr
             if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
                 yr = rz1 = rz2 = 0.0
+            yr = 0.0 if -df < yr < df else yr
             rz1, rz2 = (0.0 if -df < rz1 < df else rz1), (0.0 if -df < rz2 < df else rz2)
             append_v((tanh(yl * eg + rum_l), tanh(yr * eg + rum_r)))
         lpf_l._z1, lpf_l._z2, lpf_r._z1, lpf_r._z2 = lz1, lz2, rz1, rz2

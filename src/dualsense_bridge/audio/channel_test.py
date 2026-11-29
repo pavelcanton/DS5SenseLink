@@ -77,7 +77,10 @@ def _require_strict_int(name: str, value: object, low: int, high: int) -> int:
 def _require_strict_float(name: str, value: object, low: float, high: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be numeric (not {type(value).__name__})")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
     if not math.isfinite(val) or not low <= val <= high:
         raise ValueError(f"{name} must be finite in [{low}, {high}], got {value!r}")
     return val
@@ -178,7 +181,10 @@ def _extract_render_sample_rate(render: UsbRenderSink) -> int:
 def _require_positive_finite(name: str, value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a positive finite number, got {type(value).__name__}")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be positive and finite, got {value!r}")
     return val
@@ -256,11 +262,13 @@ def _drain_usb_tail(
 
 
 def _validate_usb_burst_args(
+    speaker_gain: object,
     source_sample_rate: object,
     stall_timeout_s: object,
     max_wall_seconds: object,
     drain_tail: object,
-) -> tuple[int, float, float | None]:
+) -> tuple[float, int, float, float | None]:
+    validated_gain = _require_strict_float("speaker_gain", speaker_gain, 0.0, 1.0)
     sr = _require_strict_int(
         "source_sample_rate", source_sample_rate, _MIN_SAMPLE_RATE, _MAX_SAMPLE_RATE
     )
@@ -272,7 +280,7 @@ def _validate_usb_burst_args(
     )
     if not isinstance(drain_tail, bool):
         raise ValueError(f"drain_tail must be bool, got {type(drain_tail).__name__}")
-    return sr, validated_stall, validated_wall
+    return validated_gain, sr, validated_stall, validated_wall
 
 
 def _stream_usb_burst(
@@ -332,10 +340,10 @@ def play_usb_4ch_burst(
     drain_tail: bool = True,
 ) -> tuple[int, str]:
     """Play a bounded 4-ch WASAPI burst with guaranteed close() and optional resampling."""
-    sr, validated_stall, validated_wall = _validate_usb_burst_args(
-        source_sample_rate, stall_timeout_s, max_wall_seconds, drain_tail
+    validated_gain, sr, validated_stall, validated_wall = _validate_usb_burst_args(
+        speaker_gain, source_sample_rate, stall_timeout_s, max_wall_seconds, drain_tail
     )
-    max_in = int(round(sr * MAX_BURST_PLAYBACK_SECONDS))
+    max_in = round(sr * MAX_BURST_PLAYBACK_SECONDS)
     n_in = min(len(stereo_frames), len(vcm_frames), max_in)
     if n_in <= 0 or (cancel_event is not None and cancel_event.is_set()):
         return 0, ""
@@ -348,7 +356,7 @@ def play_usb_4ch_burst(
             list(stereo_frames[:n_in]),
             list(vcm_frames[:n_in]),
             sr=sr,
-            speaker_gain=speaker_gain,
+            speaker_gain=validated_gain,
             validated_wall=validated_wall,
             validated_stall=validated_stall,
             cancel_event=cancel_event,
@@ -369,7 +377,7 @@ def play_bt_0x32_burst(
     bt_pace: bool = True,
 ) -> int:
     """Prime BT audio and transmit bounded 512-frame VCM chunks over BT 0x32 TLV 0x12."""
-    max_frames = int(round(USB_AUDIO_SAMPLE_RATE * MAX_BURST_PLAYBACK_SECONDS))
+    max_frames = round(USB_AUDIO_SAMPLE_RATE * MAX_BURST_PLAYBACK_SECONDS)
     frames = list(vcm_frames[:max_frames])
     if not frames or (cancel_event is not None and cancel_event.is_set()):
         return 0
@@ -541,14 +549,25 @@ def run_channel_test_burst(
         target, duration_ms, frequency_hz, gain, USB_AUDIO_SAMPLE_RATE
     )
     params = _BurstParams(tgt, tgt in _USB_ONLY_TARGETS, dur, freq, gn)
-    speaker_frames, vcm_frames = generate_channel_test_frames(
-        tgt, duration_ms=dur, frequency_hz=freq, gain=gn, sample_rate=USB_AUDIO_SAMPLE_RATE
-    )
     blocked = _check_channel_test_availability(
         params, connection_mode=connection_mode, connected=connected, yield_active=yield_active
     )
     if blocked is not None:
         return blocked
+    if connection_mode not in ("usb", "bluetooth"):
+        return _burst_result(
+            params,
+            played=False,
+            backend="mock",
+            reason="Mock mode active; connect a physical DualSense for tactile playback.",
+        )
+    if connection_mode == "bluetooth" and bt_sink is None:
+        return _dispatch_bt_channel_test(
+            params, [], bt_sink=None, bt_pace=bt_pace, cancel_event=cancel_event
+        )
+    speaker_frames, vcm_frames = generate_channel_test_frames(
+        tgt, duration_ms=dur, frequency_hz=freq, gain=gn, sample_rate=USB_AUDIO_SAMPLE_RATE
+    )
     if connection_mode == "usb":
         return _dispatch_usb_channel_test(
             params,
@@ -557,13 +576,6 @@ def run_channel_test_burst(
             usb_render_factory=usb_render_factory,
             cancel_event=cancel_event,
         )
-    if connection_mode == "bluetooth":
-        return _dispatch_bt_channel_test(
-            params, vcm_frames, bt_sink=bt_sink, bt_pace=bt_pace, cancel_event=cancel_event
-        )
-    return _burst_result(
-        params,
-        played=False,
-        backend="mock",
-        reason="Mock mode active; connect a physical DualSense for tactile playback.",
+    return _dispatch_bt_channel_test(
+        params, vcm_frames, bt_sink=bt_sink, bt_pace=bt_pace, cancel_event=cancel_event
     )
