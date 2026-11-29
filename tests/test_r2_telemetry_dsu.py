@@ -13,6 +13,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 import zlib
 from typing import Any, cast
 
@@ -45,6 +46,7 @@ from dualsense_bridge.telemetry.dsu_server import (
     DSU_VIRTUAL_SLOT_MAC,
     DsuClientPacket,
     DsuMotionServer,
+    _close_and_wait_transport,
     _close_transport_safely,
     _DsuDatagramProtocol,
     _is_loopback_peer,
@@ -52,6 +54,7 @@ from dualsense_bridge.telemetry.dsu_server import (
     _is_valid_peer_addr,
     _resolve_bind_target,
     _safe_f32,
+    _wait_foreign_close,
     build_dsu_packet,
     parse_dsu_client_packet,
 )
@@ -1979,3 +1982,199 @@ def test_w2_fix08_fix09_allow_unofficial_false_and_defensive_branch_coverage() -
     struct.pack_into("<I", ats_paused, 52, 2)
     p_scs = mgr._clear_scs_active(bytes(ats_paused))
     assert p_scs.is_race_on is False and p_scs.format_tag == "scs_ats_shm"
+
+
+# ===========================================================================
+# 15. Wave 2 Round 2 Blocker Regressions: R2-B1..R2-B3
+# ===========================================================================
+
+
+@pytest.mark.integration
+def test_w2_r2_b1_foreign_loop_sync_close_wait_and_immediate_rebind() -> None:
+    port = _pick_free_udp_port()
+    srv = DsuMotionServer(port=port)
+    bg_loop = asyncio.new_event_loop()
+    bg_ready = threading.Event()
+
+    def _run_bg() -> None:
+        asyncio.set_event_loop(bg_loop)
+        bg_ready.set()
+        bg_loop.run_forever()
+
+    bg_thread = threading.Thread(target=_run_bg, daemon=True)
+    bg_thread.start()
+    assert bg_ready.wait(timeout=2.0)
+
+    def _hold_bg_busy(delay_s: float = 0.025) -> None:
+        entered = threading.Event()
+
+        def _stall() -> None:
+            entered.set()
+            time.sleep(delay_s)
+
+        bg_loop.call_soon_threadsafe(_stall)
+        assert entered.wait(timeout=2.0)
+
+    try:
+        # (a) Immediate start() same-port takeover while bg_loop is 25ms-busy (ZERO manual sleep!)
+        assert asyncio.run_coroutine_threadsafe(srv.start(), bg_loop).result(timeout=2.0) == port
+        _hold_bg_busy(0.025)
+
+        async def _takeover_and_verify_udp() -> None:
+            assert await srv.start() == port
+            assert srv.get_status()["running"] is True
+            got: asyncio.Queue[bytes] = asyncio.Queue()
+
+            class _Rx(asyncio.DatagramProtocol):
+                def datagram_received(self, data: bytes, _addr: Any) -> None:
+                    got.put_nowait(data)
+
+            loop = asyncio.get_running_loop()
+            c_tx, _ = await loop.create_datagram_endpoint(_Rx, local_addr=("127.0.0.1", 0))
+            try:
+                c_tx.sendto(_enc_dsuc(DSU_MSG_VERSION, b""), ("127.0.0.1", port))
+                resp = await asyncio.wait_for(got.get(), timeout=1.0)
+                _, _, msg_t, _ = _verify_dsus(resp)
+                assert msg_t == DSU_MSG_VERSION
+            finally:
+                c_tx.close()
+                await srv.stop()
+
+        asyncio.run(_takeover_and_verify_udp())
+
+        # (b) Immediate stop() on busy foreign loop followed immediately by bind/re-start on port
+        assert asyncio.run_coroutine_threadsafe(srv.start(), bg_loop).result(timeout=2.0) == port
+        _hold_bg_busy(0.025)
+
+        async def _stop_then_rebind_immediately() -> None:
+            await srv.stop()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(("127.0.0.1", port))
+            assert await srv.start() == port
+            await srv.stop()
+
+        asyncio.run(_stop_then_rebind_immediately())
+
+        # (c) Foreign loop stops before connection_lost OR timeout -> raw socket fallback cleanly
+        raw_closed = [0]
+
+        class _MockSock:
+            def close(self) -> None:
+                raw_closed[0] += 1
+
+        class _MockTx:
+            def __init__(self) -> None:
+                self._sock = _MockSock()
+
+            def get_extra_info(self, _name: str) -> Any:
+                return None
+
+            def close(self) -> None:
+                pass
+
+        class _StoppedLoop:
+            def is_running(self) -> bool:
+                return False
+
+        _wait_foreign_close(
+            cast(Any, _MockTx()), cast(Any, _StoppedLoop()), threading.Event(), 1.0
+        )
+        assert raw_closed[0] == 1
+
+        class _HungRunningLoop:
+            def is_running(self) -> bool:
+                return True
+
+            def is_closed(self) -> bool:
+                return False
+
+            def call_soon_threadsafe(self, _fn: Any) -> None:
+                pass
+
+        _wait_foreign_close(
+            cast(Any, _MockTx()), cast(Any, _HungRunningLoop()), threading.Event(), 0.015
+        )
+        assert raw_closed[0] == 2
+
+        # _close_and_wait_transport with scheduled_foreign=True and closed_sync_evt=None fallback
+        async def _check_no_sync_evt_fallback() -> None:
+            await _close_and_wait_transport(
+                cast(Any, _MockTx()),
+                cast(Any, _HungRunningLoop()),
+                asyncio.get_running_loop(),
+                None,
+                None,
+            )
+
+        asyncio.run(_check_no_sync_evt_fallback())
+        assert raw_closed[0] == 3
+    finally:
+        bg_loop.call_soon_threadsafe(bg_loop.stop)
+        bg_thread.join(timeout=2.0)
+        bg_loop.close()
+
+
+@pytest.mark.unit
+def test_w2_r2_b2_push_early_return_advances_last_emitted_seq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("dualsense_bridge.telemetry.dsu_server.time.monotonic", lambda: clock[0])
+    sent: list[bytes] = []
+    queued: list[tuple[Any, tuple[Any, ...]]] = []
+
+    class _Tx:
+        def is_closing(self) -> bool:
+            return False
+
+        def sendto(self, data: bytes, _addr: Any) -> None:
+            sent.append(data)
+
+    class _Loop:
+        def __init__(self, *, raise_rt: bool = False) -> None:
+            self.raise_rt = raise_rt
+
+        def is_closed(self) -> bool:
+            return False
+
+        def call_soon_threadsafe(self, fn: Any, *args: Any) -> None:
+            if self.raise_rt:
+                raise RuntimeError("loop shutting down")
+            queued.append((fn, args))
+
+    srv = DsuMotionServer(client_ttl_s=5.0)
+    srv._transport = cast(Any, _Tx())
+    srv._loop = cast(Any, _Loop())
+    peer = ("127.0.0.1", 46111)
+    srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 0, b"\x00" * 6)), peer
+    )
+
+    # 1. TTL-boundary race: worker queues active connected=True (seq=1) before TTL expiry
+    assert srv.push_input_state(InputState(lx=250, sensor_timestamp=3000), connected=True) == 1
+    assert len(queued) == 1
+
+    # TTL expires -> disconnect push (seq=2) hits empty-targets early return, MUST advance seq!
+    clock[0] = 106.0
+    assert srv.push_input_state(InputState(sensor_timestamp=3000), connected=False) == 0
+    assert srv._last_emitted_seq == srv._state_seq == 2
+
+    # Peer re-subscribes while disconnected (no immediate active reply)
+    assert srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 0, b"\x00" * 6)), peer
+    ) == []
+
+    # Now drain the stale queued worker callback (seq=1): MUST be dropped (ZERO ghost pad!)
+    fn_stale, args_stale = queued.pop(0)
+    assert fn_stale(*args_stale) == 0
+    assert sent == []
+
+    # 2. call_soon_threadsafe RuntimeError path also advances _last_emitted_seq
+    assert srv.push_input_state(InputState(lx=240, sensor_timestamp=6000), connected=True) == 1
+    assert len(queued) == 1
+    srv._loop = cast(Any, _Loop(raise_rt=True))
+    assert srv.push_input_state(InputState(sensor_timestamp=6000), connected=False) == 0
+    assert srv._last_emitted_seq == srv._state_seq == 4
+    fn_stale2, args_stale2 = queued.pop(0)
+    assert fn_stale2(*args_stale2) == 0
+    assert sent == []

@@ -219,20 +219,58 @@ def _close_raw_socket(transport: asyncio.DatagramTransport) -> None:
 def _close_transport_safely(
     transport: asyncio.DatagramTransport,
     loop: asyncio.AbstractEventLoop | None,
-) -> None:
+) -> bool:
     if loop is not None and loop.is_closed():
         _close_raw_socket(transport)
-        return
+        return False
     try:
         if loop is None or _is_on_loop(loop):
             transport.close()
-        elif loop.is_running():
+            return False
+        if loop.is_running():
             loop.call_soon_threadsafe(transport.close)
-        else:
-            transport.close()
-            _close_raw_socket(transport)
+            return True
+        transport.close()
+        _close_raw_socket(transport)
+        return False
     except RuntimeError:
         _close_raw_socket(transport)
+        return False
+
+
+def _wait_foreign_close(
+    transport: asyncio.DatagramTransport,
+    old_loop: asyncio.AbstractEventLoop,
+    sync_evt: threading.Event,
+    timeout_s: float,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not sync_evt.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0 or not old_loop.is_running():
+            _close_raw_socket(transport)
+            return
+        sync_evt.wait(min(0.02, remaining))
+
+
+async def _close_and_wait_transport(
+    transport: asyncio.DatagramTransport,
+    old_loop: asyncio.AbstractEventLoop | None,
+    running_loop: asyncio.AbstractEventLoop,
+    closed_evt: asyncio.Event | None,
+    closed_sync_evt: threading.Event | None,
+) -> None:
+    scheduled_foreign = _close_transport_safely(transport, old_loop)
+    if closed_evt is not None and old_loop is running_loop and not old_loop.is_closed():
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(closed_evt.wait(), timeout=1.0)
+    elif scheduled_foreign and old_loop is not None:
+        if closed_sync_evt is not None:
+            await asyncio.to_thread(
+                _wait_foreign_close, transport, old_loop, closed_sync_evt, 1.0
+            )
+        else:
+            _close_raw_socket(transport)
 
 
 def _resolve_bind_target(host: str) -> tuple[str, int | None]:
@@ -349,10 +387,13 @@ class _DsuDatagramProtocol(asyncio.DatagramProtocol):
         self,
         server: DsuMotionServer,
         closed_event: asyncio.Event | None = None,
+        closed_sync_event: threading.Event | None = None,
         *,
         ready: bool = True,
     ) -> None:
-        self._server, self._closed_event = server, closed_event
+        self._server = server
+        self._closed_event = closed_event
+        self._closed_sync_event = closed_sync_event
         self._transport: asyncio.DatagramTransport | None = None
         self._ready = ready
 
@@ -383,6 +424,8 @@ class _DsuDatagramProtocol(asyncio.DatagramProtocol):
         self._server._on_transport_closed(transport)
         if self._closed_event is not None:
             self._closed_event.set()
+        if self._closed_sync_event is not None:
+            self._closed_sync_event.set()
 
 
 class DsuMotionServer:
@@ -406,6 +449,7 @@ class DsuMotionServer:
         self._bound_port: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed_event: asyncio.Event | None = None
+        self._closed_sync_event: threading.Event | None = None
         self._clients: dict[_UdpAddr, _DsuSubscriber] = {}
         self._packets_sent = self._packets_received = self._bad_crc_dropped = 0
         self._clients_rejected = 0
@@ -440,7 +484,7 @@ class DsuMotionServer:
         with self._state_lock:
             if transport is not None and self._transport is transport:
                 self._transport = self._bound_host = self._bound_port = None
-                self._loop = self._closed_event = None
+                self._loop = self._closed_event = self._closed_sync_event = None
 
     async def start(self) -> int:
         """Bind UDP socket and begin serving CemuHook/DSU requests."""
@@ -449,6 +493,7 @@ class DsuMotionServer:
             stale_tx: asyncio.DatagramTransport | None = None
             stale_loop: asyncio.AbstractEventLoop | None = None
             stale_evt: asyncio.Event | None = None
+            stale_sync_evt: threading.Event | None = None
             with self._state_lock:
                 if (
                     _is_transport_live(self._transport, self._loop)
@@ -456,19 +501,19 @@ class DsuMotionServer:
                     and (self._loop is None or self._loop is loop)
                 ):
                     return self._bound_port
-                stale_tx, stale_loop, stale_evt = self._transport, self._loop, self._closed_event
+                stale_tx, stale_loop = self._transport, self._loop
+                stale_evt, stale_sync_evt = self._closed_event, self._closed_sync_event
                 self._transport = self._bound_host = self._bound_port = None
-                self._loop = self._closed_event = None
+                self._loop = self._closed_event = self._closed_sync_event = None
             if stale_tx is not None:
-                _close_transport_safely(stale_tx, stale_loop)
-                if stale_evt is not None and stale_loop is loop:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(stale_evt.wait(), timeout=1.0)
-            closed_evt = asyncio.Event()
+                await _close_and_wait_transport(
+                    stale_tx, stale_loop, loop, stale_evt, stale_sync_evt
+                )
+            closed_evt, closed_sync_evt = asyncio.Event(), threading.Event()
             bind_host, family = _resolve_bind_target(self._host)
 
             def _make_proto() -> _DsuDatagramProtocol:
-                return _DsuDatagramProtocol(self, closed_evt, ready=False)
+                return _DsuDatagramProtocol(self, closed_evt, closed_sync_evt, ready=False)
 
             if family is not None:
                 transport, proto = await loop.create_datagram_endpoint(
@@ -488,7 +533,8 @@ class DsuMotionServer:
                 raise ValueError(f"DSU server bound to forbidden port {DSU_FORBIDDEN_PORT}")
             with self._state_lock:
                 self._transport, self._bound_host, self._bound_port = transport, b_host, b_port
-                self._loop, self._closed_event = loop, closed_evt
+                self._loop = loop
+                self._closed_event, self._closed_sync_event = closed_evt, closed_sync_evt
             proto.mark_ready()
             return b_port
 
@@ -497,17 +543,15 @@ class DsuMotionServer:
         async with self._get_lifecycle_lock():
             running_loop = asyncio.get_running_loop()
             with self._state_lock:
-                transport, old_loop, closed_evt = (
-                    self._transport, self._loop, self._closed_event
-                )
+                transport, old_loop = self._transport, self._loop
+                closed_evt, closed_sync_evt = self._closed_event, self._closed_sync_event
                 self._transport = self._bound_host = self._bound_port = None
-                self._loop = self._closed_event = None
+                self._loop = self._closed_event = self._closed_sync_event = None
                 self._clients.clear()
             if transport is not None:
-                _close_transport_safely(transport, old_loop)
-                if closed_evt is not None and old_loop is running_loop:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(closed_evt.wait(), timeout=1.0)
+                await _close_and_wait_transport(
+                    transport, old_loop, running_loop, closed_evt, closed_sync_evt
+                )
 
     def _evict_expired_locked(self, now: float) -> None:
         ttl = self._client_ttl_s
@@ -699,6 +743,7 @@ class DsuMotionServer:
                 if _subscriber_matches_slot0(s, now, self._client_ttl_s)
             ]
             if not targets or transport is None or not _is_transport_live(transport, loop):
+                self._last_emitted_seq = state_seq
                 return 0
             if loop is not None and not _is_on_loop(loop):
                 try:
@@ -708,6 +753,7 @@ class DsuMotionServer:
                     )
                     return len(targets)
                 except RuntimeError:
+                    self._last_emitted_seq = state_seq
                     return 0
             self._last_emitted_seq = state_seq
             packet = self._build_pad_data_packet_locked(

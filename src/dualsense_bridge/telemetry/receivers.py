@@ -582,8 +582,9 @@ class TelemetryManager:
                 await self._run_poll_ticks(interval_s)
         finally:
             with contextlib.suppress(RuntimeError):
-                if self._task is asyncio.current_task():
-                    with self._state_lock:
+                current = asyncio.current_task()
+                with self._state_lock:
+                    if self._task is current:
                         self._running = False
 
     def _dispatch_frame(self, frame: TelemetryFrame) -> OutputCommand:
