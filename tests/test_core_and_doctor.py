@@ -145,6 +145,10 @@ class _FakePhysicalTransport:
     def is_connected(self) -> bool:
         return self._connected
 
+    @property
+    def raw_imu_calibration(self) -> bytes | None:
+        return None
+
     def disconnect(self) -> None:
         self._connected = False
 
@@ -1054,7 +1058,12 @@ class TestProfilesAndCommandArbiterOracle:
         with pytest.raises(ValidationError):
             trig.strength = 8
 
-        for bad_zones in ([1] * 9, [1] * 11, [0, -1, 0, 0, 0, 0, 0, 0, 0, 0], [9] + [0] * 9):
+        for bad_zones in (
+            (1,) * 9,
+            (1,) * 11,
+            (0, -1, 0, 0, 0, 0, 0, 0, 0, 0),
+            (9,) + (0,) * 9,
+        ):
             with pytest.raises(ValidationError):
                 TriggerConfigModel(mode="feedback", zones=bad_zones)
         with pytest.raises(ValueError):

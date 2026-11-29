@@ -1831,14 +1831,14 @@ class TestWave2ModelsAndParsersHardOracles:
             speed_kmh=-math.inf,
             rpm=math.nan,
             max_rpm=math.inf,
-            throttle=10**400,  # type: ignore[arg-type]
+            throttle=10**400,
             brake=-0.0,
-            brake_pressure=True,  # type: ignore[arg-type]
+            brake_pressure=True,
             wheel_slip_front=-0.0,
             wheel_slip_rear=math.nan,
             kerb_vibration=math.inf,
             abs_vibration=-0.0,
-            impact_g=10**400,  # type: ignore[arg-type]
+            impact_g=10**400,
         )
         assert frame.max_rpm == 8000.0
         assert frame.rpm == 0.0
@@ -2451,24 +2451,24 @@ class TestWave2ReceiversAndInitHardOracles:
             opened_refs: list[socket.socket] = []
             orig_sock = socket.socket
 
-            class _FailingSock(orig_sock):
+            class _FailingSock(socket.socket):
                 def setblocking(self, _flag: bool) -> None:
                     raise RuntimeError("setblocking boom")
 
-            class _FailingSecondSock:
-                count = 0
+            call_count = 0
 
-                def __new__(cls, *a: Any, **kw: Any) -> socket.socket:
-                    cls.count += 1
-                    s = _FailingSock(*a, **kw) if cls.count == 2 else orig_sock(*a, **kw)
-                    opened_refs.append(s)
-                    return s
+            def _make_failing_second_sock(*a: Any, **kw: Any) -> socket.socket:
+                nonlocal call_count
+                call_count += 1
+                s = _FailingSock(*a, **kw) if call_count == 2 else orig_sock(*a, **kw)
+                opened_refs.append(s)
+                return s
 
             mgr_leak = TelemetryManager(
                 forza_port=0, f1_port=0, beamng_port=-1, codemasters_port=-1,
                 shm_reader=lambda _n, _s: None,
             )
-            monkeypatch.setattr(socket, "socket", _FailingSecondSock)
+            monkeypatch.setattr(socket, "socket", _make_failing_second_sock)
             with pytest.raises(RuntimeError, match="setblocking boom"):
                 await mgr_leak.start(poll_hz=60.0)
             monkeypatch.setattr(socket, "socket", orig_sock)
@@ -2494,7 +2494,7 @@ class TestWave2ReceiversAndInitHardOracles:
             {"gear": 3.5},
         ):
             with pytest.raises(ValueError):
-                mgr.simulate_frame("forza", **bad_flag_kw)  # type: ignore[arg-type]
+                mgr.simulate_frame("forza", **bad_flag_kw)
 
         sim_f, _ = mgr.simulate_frame(
             "forza",

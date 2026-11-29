@@ -239,11 +239,11 @@ class TestRecipeCodecFunctional:
         all_modes = [
             TriggerConfigModel(mode="off"),
             TriggerConfigModel(mode="feedback", position=2, strength=6),
-            TriggerConfigModel(mode="feedback", zones=[0, 1, 2, 3, 4, 5, 6, 7, 8, 8]),
+            TriggerConfigModel(mode="feedback", zones=(0, 1, 2, 3, 4, 5, 6, 7, 8, 8)),
             TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=8),
             TriggerConfigModel(mode="vibration", position=1, strength=5, frequency=40),
             TriggerConfigModel(
-                mode="vibration", zones=[0, 0, 3, 5, 7, 8, 6, 4, 2, 1], frequency=32
+                mode="vibration", zones=(0, 0, 3, 5, 7, 8, 6, 4, 2, 1), frequency=32
             ),
             TriggerConfigModel(mode="bow", position=1, end_position=7, strength=6, snap_force=7),
             TriggerConfigModel(
@@ -434,7 +434,7 @@ class TestRecipeCodecFunctional:
         with pytest.raises(RecipeValidationError):
             encode_triggers_recipe(valid_t, valid_t, lightbar_rgb=[0, 0, 0])  # type: ignore[arg-type]
         with pytest.raises(RecipeValidationError):
-            encode_triggers_recipe(valid_t, valid_t, lightbar_rgb=(True, 0, 0))  # type: ignore[arg-type]
+            encode_triggers_recipe(valid_t, valid_t, lightbar_rgb=(True, 0, 0))
         with pytest.raises(RecipeValidationError):
             encode_triggers_recipe(valid_t, valid_t, player_leds=True)
         with pytest.raises(RecipeValidationError):
@@ -638,7 +638,7 @@ class TestRecipeCodecAdversarialSecurity:
                 decode_recipe(_frame_raw_recipe(json.dumps(base).encode("utf-8")))
         # Wrong schema version including bool True == 1!
         for bad_v in (0, 2, -1, True, False, "1", 1.0, None):
-            payload = {"v": bad_v, "n": "X", "l": {}, "r": {}}
+            payload: dict[str, Any] = {"v": bad_v, "n": "X", "l": {}, "r": {}}
             with pytest.raises(RecipeValidationError):
                 decode_recipe(_frame_raw_recipe(json.dumps(payload).encode("utf-8")))
 
@@ -1306,7 +1306,7 @@ class TestReceiverIntegrationF8:
                 {"kerb_vibration": 0.7, "handbrake": True},
                 {"speed_kmh": 240.0, "rpm": 7600.0, "max_rpm": 8000.0},
             ):
-                frame, cmd = mgr.simulate_frame(src, **kwargs)  # type: ignore[arg-type]
+                frame, cmd = mgr.simulate_frame(src, **kwargs)
                 assert frame.source == src
                 assert cmd.left_trigger is not None
                 assert cmd.right_trigger is not None

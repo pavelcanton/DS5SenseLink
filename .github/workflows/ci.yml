@@ -63,11 +63,9 @@ jobs:
       - name: Run mypy --strict
         run: python -m mypy --strict --explicit-package-bases src tests run.py scripts
 
-      - name: Check Web UI app.js syntax
-        run: node --check src/dualsense_bridge/web/static/app.js
-
-      - name: Check Web UI panels.js syntax
-        run: node --check src/dualsense_bridge/web/static/panels.js
-
-      - name: Check Web UI catalog_ui.js syntax
-        run: node --check src/dualsense_bridge/web/static/catalog_ui.js
+      - name: Check all Web UI JavaScript files syntax
+        run: |
+          Get-ChildItem src/dualsense_bridge/web/static/*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

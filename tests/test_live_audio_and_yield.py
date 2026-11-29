@@ -88,6 +88,10 @@ class _FakeTransport:
     def is_connected(self) -> bool:
         return self._connected
 
+    @property
+    def raw_imu_calibration(self) -> bytes | None:
+        return None
+
     def open(self) -> None:
         self._connected = True
 

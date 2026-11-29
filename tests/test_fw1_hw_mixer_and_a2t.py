@@ -200,6 +200,10 @@ class _StubPhysicalTransport:
     def is_connected(self) -> bool:
         return self._connected
 
+    @property
+    def raw_imu_calibration(self) -> bytes | None:
+        return None
+
     def open(self) -> None:
         self._connected = True
 
@@ -209,6 +213,10 @@ class _StubPhysicalTransport:
     def read_input(self, timeout_ms: int = 16) -> InputState | None:
         del timeout_ms
         return InputState() if self._connected else None
+
+    def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
+        del max_drain
+        return self.read_input(timeout_ms=timeout_ms)
 
     def send_output(self, command: OutputCommand) -> bytes:
         if not self._connected:
@@ -505,22 +513,23 @@ def test_generate_channel_test_frames_isolation_and_hann_zero_endpoints(
     spk_r = [s[1] for s in spk]
     vcm_l = [v[0] for v in vcm]
     vcm_r = [v[1] for v in vcm]
-    max_abs = lambda xs: max(abs(x) for x in xs)  # noqa: E731
+    def _max_abs(xs: list[float]) -> float:
+        return max(abs(x) for x in xs)
 
     if expect_active == "vcm_l":
-        assert max_abs(spk_l) == 0.0 and max_abs(spk_r) == 0.0 and max_abs(vcm_r) == 0.0
-        assert _rms(vcm_l) > 0.3 and max_abs(vcm_l) <= 0.8 + 1e-9
+        assert _max_abs(spk_l) == 0.0 and _max_abs(spk_r) == 0.0 and _max_abs(vcm_r) == 0.0
+        assert _rms(vcm_l) > 0.3 and _max_abs(vcm_l) <= 0.8 + 1e-9
     elif expect_active == "vcm_r":
-        assert max_abs(spk_l) == 0.0 and max_abs(spk_r) == 0.0 and max_abs(vcm_l) == 0.0
-        assert _rms(vcm_r) > 0.3 and max_abs(vcm_r) <= 0.8 + 1e-9
+        assert _max_abs(spk_l) == 0.0 and _max_abs(spk_r) == 0.0 and _max_abs(vcm_l) == 0.0
+        assert _rms(vcm_r) > 0.3 and _max_abs(vcm_r) <= 0.8 + 1e-9
     elif expect_active == "vcm_both":
-        assert max_abs(spk_l) == 0.0 and max_abs(spk_r) == 0.0
+        assert _max_abs(spk_l) == 0.0 and _max_abs(spk_r) == 0.0
         assert vcm_l == vcm_r and _rms(vcm_l) > 0.3
     elif expect_active == "spk_l":
-        assert max_abs(vcm_l) == 0.0 and max_abs(vcm_r) == 0.0 and max_abs(spk_r) == 0.0
+        assert _max_abs(vcm_l) == 0.0 and _max_abs(vcm_r) == 0.0 and _max_abs(spk_r) == 0.0
         assert _rms(spk_l) > 0.3
     else:
-        assert max_abs(vcm_l) == 0.0 and max_abs(vcm_r) == 0.0 and max_abs(spk_l) == 0.0
+        assert _max_abs(vcm_l) == 0.0 and _max_abs(vcm_r) == 0.0 and _max_abs(spk_l) == 0.0
         assert _rms(spk_r) > 0.3
 
 
@@ -949,9 +958,9 @@ def test_audio_trigger_cooldown_bt_usb_rate_limits_nan_and_clock_backwards() -> 
 
     # NaN / Inf never poison EMA floor; bool raises ValueError
     with pytest.raises(ValueError):
-        a2t_usb.evaluate_sample(True, 0.5, now=2.0)  # type: ignore[arg-type]
+        a2t_usb.evaluate_sample(True, 0.5, now=2.0)
     with pytest.raises(ValueError):
-        a2t_usb.evaluate_sample(0.2, False, now=2.0)  # type: ignore[arg-type]
+        a2t_usb.evaluate_sample(0.2, False, now=2.0)
     cmd_nan, _, st_nan = a2t_usb.evaluate_sample(float("nan"), float("inf"), now=2.0)
     assert cmd_nan is None and math.isfinite(st_nan["ema_floor"])
     assert st_nan["last_rms"] == 0.0 and st_nan["last_peak"] == 0.0
@@ -1345,7 +1354,7 @@ def test_a5_unbounded_render_sample_rate_and_nonfinite_timeouts() -> None:
         {"drain_tail": 1},
     ):
         with pytest.raises(ValueError):
-            play_usb_4ch_burst(spk, vcm, usb_render_factory=_FakeUsbRenderSink, **bad_kwargs)  # type: ignore[arg-type]
+            play_usb_4ch_burst(spk, vcm, usb_render_factory=_FakeUsbRenderSink, **bad_kwargs)
 
 
 def test_a6_b6_a7_b5_a2t_clock_jump_negative_now_and_yield_active(
@@ -1402,9 +1411,9 @@ def test_a8_b7_a9_invalid_a2t_no_mutation_and_empty_wav_backend(
     with pytest.raises(ValueError):
         eng.update_audio_trigger_config({"enabled": False}, now=float("nan"))
     with pytest.raises(ValueError):
-        eng.evaluate_audio_trigger_sample(True, 0.9, now=5.05)  # type: ignore[arg-type]
+        eng.evaluate_audio_trigger_sample(True, 0.9, now=5.05)
     with pytest.raises(ValueError):
-        eng.evaluate_audio_trigger_sample(0.5, 0.9, now=True)  # type: ignore[arg-type]
+        eng.evaluate_audio_trigger_sample(0.5, 0.9, now=True)
     assert "AUDIO_TRIGGER" in eng.get_snapshot(now=5.05)["arbitration"]["active_layers"]
 
     # A9: Empty WAV data chunk (0 frames) returns playback_backend="empty"

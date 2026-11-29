@@ -27,7 +27,6 @@ from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.audio.live_stream import LiveAudioHapticsWorker, LiveHapticsStatus
 from dualsense_bridge.core import catalog_sync as catalog_sync_mod
 from dualsense_bridge.core import engine as engine_mod
-from dualsense_bridge.core import profiles as profiles_mod
 from dualsense_bridge.core._engine_audio import _CoalescedBurstRunner
 from dualsense_bridge.core._fs_guard import (
     atomic_write_text,
@@ -148,6 +147,10 @@ class _FakePhysicalTx:
     def is_connected(self) -> bool:
         return self._connected
 
+    @property
+    def raw_imu_calibration(self) -> bytes | None:
+        return None
+
     def open(self) -> None:
         self.open_calls += 1
         if self._open_error is not None:
@@ -161,6 +164,10 @@ class _FakePhysicalTx:
     def read_input(self, timeout_ms: int = 16) -> InputState | None:
         del timeout_ms
         return InputState() if self._connected else None
+
+    def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
+        del max_drain
+        return self.read_input(timeout_ms=timeout_ms)
 
     def send_output(self, command: OutputCommand) -> bytes:
         if not self._connected:
@@ -640,9 +647,16 @@ class TestA5ToA13AudioFlusherRecorderValidationSnapshot:
         for i in range(120):
             idx = i
             if i == 119:
-                runner.submit(lambda _c, k=idx: (completed.append(k), done_evt.set()))  # type: ignore[misc]
+                def _last_job(_c: Any, k: int = idx) -> None:
+                    completed.append(k)
+                    done_evt.set()
+
+                runner.submit(_last_job)
             else:
-                runner.submit(lambda _c, k=idx: completed.append(k))  # type: ignore[misc]
+                def _job(_c: Any, k: int = idx) -> None:
+                    completed.append(k)
+
+                runner.submit(_job)
             if i % 10 == 0:
                 time.sleep(0.001)
         assert done_evt.wait(timeout=3.0)
@@ -750,7 +764,7 @@ class TestA5ToA13AudioFlusherRecorderValidationSnapshot:
         sr.start("ok", now=10.0)
         for bad_now in (float("nan"), float("inf"), True):
             with pytest.raises(ValueError):
-                sr.capture(OutputCommand(), now=bad_now)  # type: ignore[arg-type]
+                sr.capture(OutputCommand(), now=bad_now)
         sr.capture(OutputCommand(), now=11.0)
         r1 = sr.stop()
         assert len(r1.frames) == 1 and sr.frame_count == 0
@@ -1016,8 +1030,7 @@ class TestC1AndProfilesRecipesAudioTrigger:
 
         # 5. BaseException (KeyboardInterrupt) cleans up .tmp in atomic_write_text
         monkeypatch.setattr(
-            profiles_mod.os,
-            "replace",
+            "dualsense_bridge.core.profiles.os.replace",
             lambda *_a: (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c")),
         )
         with pytest.raises(KeyboardInterrupt):
@@ -1493,7 +1506,9 @@ class TestRound2AuditOracles:
         late_tx = _FakePhysicalTx("usb", connected=False)
         published = threading.Event()
         release_worker = threading.Event()
-        orig_discover = engine_mod._hid_async._discover_with_handoff
+        import dualsense_bridge.core._hid_async as hid_async_mod
+
+        orig_discover = hid_async_mod._discover_with_handoff
 
         def _slow_handoff(*args: Any, **kwargs: Any) -> Any:
             res = orig_discover(*args, **kwargs)
@@ -1501,7 +1516,7 @@ class TestRound2AuditOracles:
             release_worker.wait(timeout=2.0)
             return res
 
-        monkeypatch.setattr(engine_mod._hid_async, "_discover_with_handoff", _slow_handoff)
+        monkeypatch.setattr(hid_async_mod, "_discover_with_handoff", _slow_handoff)
 
         async def _run() -> None:
             cancels: set[threading.Event] = set()
@@ -1679,7 +1694,12 @@ class TestRound2AuditOracles:
         time.sleep(0.03)
         eng._audio.begin_stop()
         finish_done = threading.Event()
-        th_fin = threading.Thread(target=lambda: (eng._audio.finish_stop(), finish_done.set()))
+
+        def _finish_and_signal() -> None:
+            eng._audio.finish_stop()
+            finish_done.set()
+
+        th_fin = threading.Thread(target=_finish_and_signal)
         th_fin.start()
         time.sleep(0.03)
         assert not finish_done.is_set()

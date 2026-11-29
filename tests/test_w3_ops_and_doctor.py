@@ -1625,7 +1625,7 @@ class TestF14F15GithubWorkflowsAndTemplatesOracle:
             encoding="utf-8"
         )
         assert "v0.2.0-beta" not in bug_md
-        assert "v0.4.0" in bug_md
+        assert "v0.5.0" in bug_md
         assert "DualSenseBridge.exe doctor --json" in bug_md
         lower_bug = bug_md.lower()
         for token in ("personal file paths", "usernames", "mac address", "serial", "api keys"):

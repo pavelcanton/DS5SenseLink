@@ -1070,7 +1070,7 @@ class TestDsxW2HardeningOracles:
             # connection_lost clears server transport state
             await srv.start()
             live_tr = srv._transport
-            proto.connection_made(live_tr)  # type: ignore[arg-type]
+            proto.connection_made(live_tr)
             proto.connection_lost(None)
             assert srv._transport is None and srv.is_running is False
             if live_tr is not None:
