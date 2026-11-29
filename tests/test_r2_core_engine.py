@@ -27,7 +27,11 @@ import dualsense_bridge.core.engine as engine_mod
 import dualsense_bridge.telemetry.dsu_server as dsu_mod
 import dualsense_bridge.transport.win32_hid as win32_hid_mod
 from dualsense_bridge.audio.endpoint_volume import MockAudioEndpointController
-from dualsense_bridge.audio.live_stream import LiveHapticsStatus
+from dualsense_bridge.audio.live_stream import (
+    LiveAudioHapticsWorker,
+    LiveHapticsStatus,
+    MockLoopbackCapture,
+)
 from dualsense_bridge.core._engine_audio import _CoalescedBurstRunner
 from dualsense_bridge.core._fw2_runtime import Fw2RuntimeCoordinator
 from dualsense_bridge.core._fw3_runtime import _MockProcessLoopbackCapture
@@ -144,6 +148,18 @@ class _FakePhysicalTx:
             if self._info.connection_mode == "bluetooth":
                 return build_bt_output_report(command)
             return build_usb_output_report(command)
+
+    def prime_bt_audio(self) -> bytes:
+        with self._lock:
+            if not self._connected:
+                raise OSError("HID transport closed")
+            return b"\x32" + bytes(77)
+
+    def send_bt_haptics(self, tlv_64b: bytes) -> bytes:
+        with self._lock:
+            if not self._connected:
+                raise OSError("HID transport closed")
+            return b"\x32" + tlv_64b[:64]
 
 
 class _SpyBtOps:
@@ -278,15 +294,72 @@ def test_r2_hotplug_bt_to_usb_native_yield_zero_hid_io_leak(tmp_path: pathlib.Pa
             assert usb_tx.sent_commands == []
             assert bt_tx.close_calls == 1
 
-            # Reverse direction: USB (yielding) -> BT (non-yielding) -> 0 writes to old USB tx!
+            # Reverse direction (R3): USB (yielding, live_haptics active with failing unplugged
+            # USB sink) -> BT (non-yielding) switches to bt_0x32 BEFORE unpausing (0 USB opens!)
+            usb_close_entered = threading.Event()
+            usb_close_release = threading.Event()
+            usb_unplugged = [False]
+            usb_render_opens = [0]
+
+            class _FailingUsbSink:
+                @property
+                def endpoint_name(self) -> str:
+                    return "Fake USB 4ch"
+
+                def open(self) -> object:
+                    usb_render_opens[0] += 1
+                    if usb_unplugged[0]:
+                        raise OSError("DualSense USB 4-ch WASAPI endpoint unplugged")
+                    return object()
+
+                def write_frames(
+                    self,
+                    stereo_frames: list[tuple[float, float]],
+                    vcm_frames: list[tuple[float, float]],
+                    *,
+                    speaker_gain: float = 0.0,
+                ) -> int:
+                    del vcm_frames, speaker_gain
+                    return len(stereo_frames)
+
+                def close(self) -> None:
+                    return None
+
+            live_w = LiveAudioHapticsWorker(
+                capture_factory=MockLoopbackCapture, usb_render_factory=_FailingUsbSink
+            )
+            eng._live_haptics = live_w
+            eng.start_live_haptics("auto")
+            assert eng.get_live_haptics_status().paused is True
+            usb_unplugged[0] = True
+            opens_before_hp = usb_render_opens[0]
+
+            def _slow_usb_close() -> None:
+                usb_close_entered.set()
+                usb_close_release.wait(timeout=2.0)
+
+            usb_tx._on_close = _slow_usb_close
             usb_sends_before = len(usb_tx.sent_commands)
             bt_tx2 = _FakePhysicalTx(_make_dev("bt://pad1", "bluetooth"), connected=False)
-            assert await try_hotplug_reconnect(
-                eng, lambda: [bt_tx2.device_info], lambda _d: bt_tx2
-            ) is True
+            hp_bt = asyncio.create_task(
+                try_hotplug_reconnect(eng, lambda: [bt_tx2.device_info], lambda _d: bt_tx2)
+            )
+            assert await asyncio.to_thread(usb_close_entered.wait, 2.0)
+            await asyncio.sleep(0.05)
+            assert usb_render_opens[0] == opens_before_hp
+            usb_close_release.set()
+            assert await hp_bt is True
+            deadline = time.monotonic() + 2.0
+            while eng.get_live_haptics_status().sink_mode != "bt_0x32":
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+            assert usb_render_opens[0] == opens_before_hp
             assert len(usb_tx.sent_commands) == usb_sends_before == 0
             assert eng.is_yielding_hid is False
             assert len(bt_tx2.sent_commands) >= 1
+            live_st = eng.get_live_haptics_status()
+            assert live_st.running is True and live_st.paused is False
+            assert live_st.sink_mode == "bt_0x32"
         finally:
             await eng.stop()
 
@@ -460,6 +533,46 @@ def test_r2_t3_post_enum_yield_toctou_post_stop_leak_and_slot_profile_firewall(
     eng._on_enter_yield()
     st_disc = eng._fw3.get_multi_pad_status()
     assert st_disc["slots"][1]["device_key"] != ""
+
+    # (e) R2: Stale scan_controllers() paused across yield exit NEVER kills newer scan's live pad!
+    prim_tx._info = prim_info
+    prim_tx.open()
+    eng._fw3.close_all()
+    in_sync_a = threading.Event()
+    rel_sync_a = threading.Event()
+    paused_once = [False]
+    orig_sync_r2 = eng._fw3._multi_pad.sync_discovered_devices
+
+    def _pause_first_sync(*a: Any, **kw: Any) -> Any:
+        if not paused_once[0] and not kw.get("yield_active", False):
+            paused_once[0] = True
+            res = orig_sync_r2(*a, **kw)
+            in_sync_a.set()
+            rel_sync_a.wait(timeout=2.0)
+            return res
+        return orig_sync_r2(*a, **kw)
+
+    with patch.object(
+        eng._fw3._multi_pad, "sync_discovered_devices", side_effect=_pause_first_sync
+    ):
+        t_scan_a = threading.Thread(target=eng.scan_controllers)
+        t_scan_a.start()
+        assert in_sync_a.wait(timeout=2.0)
+        # Yield enters (bumps _scan_gen) and exits before Thread B scans!
+        eng._policy.force_set_yield_active(True)
+        eng._on_enter_yield()
+        eng._policy.force_set_yield_active(False)
+        t_scan_b = threading.Thread(target=eng.scan_controllers)
+        t_scan_b.start()
+        time.sleep(0.03)
+        rel_sync_a.set()
+        t_scan_a.join(timeout=2.0)
+        t_scan_b.join(timeout=2.0)
+
+    st_r2 = eng.get_multi_pad_status()
+    assert st_r2["connected_count"] == 2
+    assert st_r2["slots"][1]["connected"] is True and st_r2["slots"][1]["device_key"] != ""
+    assert created_sec[-1].is_connected is True
     asyncio.run(eng.stop())
 
 
@@ -565,7 +678,7 @@ def test_r2_cancel_task_safely_and_flusher_cancel_all_propagate_caller_cancel() 
         await cancel_task_safely(normal)
         assert normal.cancelled() is True
 
-        # (b) CoalescedAsyncFlusher.cancel_all with blocked flush worker
+        # (b) CoalescedAsyncFlusher.cancel_all propagates caller cancel & retains _task on abort
         in_flush = threading.Event()
         release_flush = threading.Event()
 
@@ -584,6 +697,32 @@ def test_r2_cancel_task_safely_and_flusher_cancel_all_propagate_caller_cancel() 
             await c_task
         release_flush.set()
         await flusher.cancel_all()
+        assert flusher._task is None
+
+        # R7: If cancel_task_safely raises CancelledError while _drain is still active,
+        # cancel_all() retains _task so a retried cancel_all() still awaits & finishes _drain!
+        gate = asyncio.Event()
+        flusher2 = CoalescedAsyncFlusher(lambda **_kw: b"\x02")
+
+        async def _waiting_invoke(_now: float | None, _note: str, _rec: bool) -> bytes:
+            await gate.wait()
+            return b"\x02"
+
+        with patch.object(flusher2, "_invoke_flush", side_effect=_waiting_invoke):
+            assert flusher2.schedule_background(note="wait") is True
+            await asyncio.sleep(0)
+            orig_drain = flusher2._task
+            assert orig_drain is not None and not orig_drain.done()
+            with (
+                patch.object(
+                    hid_async_mod, "cancel_task_safely", side_effect=asyncio.CancelledError
+                ),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                await flusher2.cancel_all()
+            assert flusher2._task is orig_drain and not orig_drain.done()
+            await flusher2.cancel_all()
+            assert flusher2._task is None and orig_drain.done()
 
     asyncio.run(_run())
 
@@ -642,7 +781,40 @@ def test_r2_stale_transport_swap_and_dual_poller_detent_ordering(tmp_path: pathl
     assert s0["connected"] is True and s0["connection_mode"] == "usb"
     assert tx_b.sent_commands == []
 
-    # (b) _read_transport_for_step mock -> physical swap never reads physical without _hid_read_lock
+    # (a2) R1: Barrier-pause right BEFORE _fw2.on_input_sample inside _on_fw2_input_sample!
+    tx_r1a = _FakePhysicalTx(_make_dev("bt://r1-a", "bluetooth"), raw_imu_calibration=calib_a)
+    tx_r1b = _FakePhysicalTx(_make_dev("usb://r1-b", "usb"), raw_imu_calibration=None)
+    eng_r1 = DualSenseWorkbenchEngine(
+        tx_r1a, profile_dir=tmp_path / "p_r1",
+        audio_endpoint_controller=MockAudioEndpointController(),
+    )
+    eng_r1.update_power_guardian_config({"enabled": True, "battery_fuel_bar_enabled": True})
+    r1_entered, r1_release = threading.Event(), threading.Event()
+    orig_ingest = eng_r1._fw3.ingest_trigger_input
+
+    def _pause_before_fw2(inp: Any, **kw: Any) -> Any:
+        r1_entered.set()
+        r1_release.wait(timeout=2.0)
+        return orig_ingest(inp, **kw)
+
+    with patch.object(eng_r1._fw3, "ingest_trigger_input", side_effect=_pause_before_fw2):
+        t_r1 = threading.Thread(
+            target=eng_r1._on_fw2_input_sample,
+            args=(tx_r1a, InputState(battery_percent=15, battery_status="discharging")),
+        )
+        t_r1.start()
+        assert r1_entered.wait(timeout=2.0)
+        old_r1 = eng_r1._swap_transport(tx_r1b)
+        old_r1.close()
+        r1_release.set()
+        t_r1.join(timeout=2.0)
+
+    assert eng_r1.get_health_lab_summary()["imu_calibrated"] is False
+    assert eng_r1._fw2.apply_output_overlays(OutputCommand()) == OutputCommand()
+    asyncio.run(eng_r1.stop())
+
+    # (b) R8-1: _read_transport_for_step swaps mock -> physical inside nullcontext.__enter__
+    # (between is_mock check and with body) -> 0 unlocked physical reads & returns (mock_tx, None)
     mock_tx = MockDualSenseTransport(wire_mode="usb")
     mock_tx.open()
     eng_m = DualSenseWorkbenchEngine(
@@ -650,9 +822,11 @@ def test_r2_stale_transport_swap_and_dual_poller_detent_ordering(tmp_path: pathl
         audio_endpoint_controller=MockAudioEndpointController(),
     )
     phys_read_without_lock = False
+    spy_called = 0
 
     def _check_lock_read() -> InputState | None:
-        nonlocal phys_read_without_lock
+        nonlocal phys_read_without_lock, spy_called
+        spy_called += 1
         acquired = eng_m._hid_read_lock.acquire(blocking=False)
         if acquired:
             eng_m._hid_read_lock.release()
@@ -660,16 +834,19 @@ def test_r2_stale_transport_swap_and_dual_poller_detent_ordering(tmp_path: pathl
         return InputState()
 
     phys_spy = _FakePhysicalTx(_make_dev("usb://spy", "usb"), on_read=_check_lock_read)
-    orig_read_latest = hid_async_mod.read_transport_latest
 
-    def _swap_before_mock_read(tx: Any, timeout_ms: int = 4) -> InputState | None:
-        if tx is mock_tx:
+    class _SwappingNullContext:
+        def __enter__(self) -> None:
             eng_m._transport = phys_spy
-        return orig_read_latest(tx, timeout_ms)
 
-    with patch.object(hid_async_mod, "read_transport_latest", side_effect=_swap_before_mock_read):
-        eng_m._read_transport_for_step()
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    with patch.object(contextlib, "nullcontext", side_effect=_SwappingNullContext):
+        ret = eng_m._read_transport_for_step()
     assert phys_read_without_lock is False
+    assert spy_called == 0
+    assert ret == (mock_tx, None)
 
     # (c) Concurrent FastHidInputPump + poll_physical_input over monotonic l2 ramp -> 1 detent click
     det_tx = _FakePhysicalTx(_make_dev("usb://detent", "usb"))
@@ -817,18 +994,26 @@ def test_r2_stop_base_exception_prelock_cancel_audio_drain_and_start_rollback(
         assert eng._audio._stopping_channel_tests is False
         assert eng._audio._burst_runner._stopping is False
 
-        # (b) Pre-lock cancelled stop() does NOT wedge _stopping or _fw2/_fw3._stopping
-        async with eng._lifecycle_lock:
-            stop_task = asyncio.create_task(eng.stop())
-            await asyncio.sleep(0)
-            stop_task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await stop_task
+        # (b) R6: Pre-lock cancelled stop() after lock release preserves live secondary pads
+        # AND never wedges _stopping or _fw2/_fw3._stopping!
+        tx.open()
+        st_live = eng.scan_controllers()
+        assert st_live["connected_count"] == 2 and sec_txs[-1].is_connected is True
+        await eng._lifecycle_lock.acquire()
+        stop_task = asyncio.create_task(eng.stop())
+        await asyncio.sleep(0)
+        stop_task.cancel()
+        eng._lifecycle_lock.release()  # released BEFORE stop_task unwinds!
+        with pytest.raises(asyncio.CancelledError):
+            await stop_task
+        assert sec_txs[-1].is_connected is True
+        assert eng.get_multi_pad_status()["connected_count"] == 2
         assert eng._stopping is False
         assert eng._fw2._stopping is False
         assert eng._fw3._stopping is False
+        await eng.stop()
 
-        # (c) Partial start() failure rolls back _running, pump, and closes newly-opened tx
+        # (c) Partial start() failure rolls back _running, _was_connected, pump, and opened tx
         tx.close()
         with (
             patch.object(eng._fast_hid_pump, "start", side_effect=RuntimeError("pump boom")),
@@ -836,6 +1021,7 @@ def test_r2_stop_base_exception_prelock_cancel_audio_drain_and_start_rollback(
         ):
             await eng.start(poll_hz=20.0)
         assert eng.is_running is False
+        assert eng._was_connected is False
         assert eng._loop_task is None
         assert tx.is_connected is False
 
@@ -912,7 +1098,10 @@ def test_r2_flusher_closed_loop_recovery_and_replay_no_self_record(tmp_path: pat
         assert await asyncio.to_thread(first_entered.wait, 2.0)
         count_after_start = eng._recorder.frame_count
         t_rep = asyncio.create_task(eng.flush_output_async(note="replay:r", record=False))
+        await asyncio.sleep(0)
         assert eng._async_flusher.schedule_background(note="telemetry:forza", record=True) is True
+        assert eng._async_flusher._pending is not None
+        assert eng._async_flusher._pending[2] is False
         allow_first.set()
         await asyncio.gather(t1, t_rep)
         # initial_rec captured 1 frame, coalesced replay+telemetry MUST NOT capture (record=False)
@@ -1032,21 +1221,37 @@ def test_r2_fw2_yield_deck_suppression_no_phantom_long_press_and_bt_recovery() -
     assert eff_y.needs_flush is False
     assert ep.get_status().mic_muted == mic_before and cycles == []
 
-    # (b) Press Mute at t=100, enter yield -> on_enter_yield() resets timers; release at t=700 ->
-    # 0 phantom master-mute, 0 instant idle disarm, 0 spurious BT disconnect!
+    # (b) Arm idle disarm/eco (t=80..95), then press Mute at t=100, enter yield ->
+    # on_enter_yield() resets timers AND clears transient disarm/mute_led/eco (eco_mpr_clear=True)!
+    fw2.update_power_guardian_config({"auto_eco_throttle_enabled": True})
+    fw2.on_input_sample(
+        InputState(battery_percent=10, battery_status="discharging"),
+        pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True,
+        mac_address="AA:BB:CC:DD:EE:FF", now=80.0,
+    )
+    fw2.on_input_sample(
+        InputState(battery_percent=10, battery_status="discharging"),
+        pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True,
+        mac_address="AA:BB:CC:DD:EE:FF", now=95.0,
+    )
     master_before = ep.get_status().master_muted
     fw2.on_input_sample(
-        InputState(buttons_2=DS_BUTTONS2_MUTE), pid=DUALSENSE_PID,
-        connection_mode="bluetooth", connected=True, mac_address="AA:BB:CC:DD:EE:FF", now=100.0,
+        InputState(buttons_2=DS_BUTTONS2_MUTE, battery_percent=10, battery_status="discharging"),
+        pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True,
+        mac_address="AA:BB:CC:DD:EE:FF", now=100.0,
     )
     fw2.on_enter_yield()
+    fb = TriggerEffect(mode="feedback")
+    post_yield_ov = fw2.apply_output_overlays(OutputCommand(left_trigger=fb))
+    assert post_yield_ov.left_trigger == fb
+    assert post_yield_ov.mute_led is None
+    assert post_yield_ov.motor_power_reduction == 0  # eco_mpr_clear latched cleanly!
     eff_post = fw2.on_input_sample(
         InputState(), pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True,
         mac_address="AA:BB:CC:DD:EE:FF", now=700.0,
     )
     assert ep.get_status().master_muted == master_before
     assert eff_post.bt_disconnect_triggered is False
-    fb = TriggerEffect(mode="feedback")
     assert fw2.apply_output_overlays(OutputCommand(left_trigger=fb)).left_trigger == fb
 
     # (c) Idle across 5m during yield -> exit yield without moving sticks -> idle 5m post-yield ->
@@ -1072,7 +1277,7 @@ def test_r2_fw2_yield_deck_suppression_no_phantom_long_press_and_bt_recovery() -
 
 # 12. F8 [P1] FW2 BT-Thread Wedge Recovery & Concurrent start_dsu vs fw2.stop() Race
 @pytest.mark.integration
-def test_r2_fw2_bt_thread_wedge_and_dsu_stop_race() -> None:
+def test_r2_fw2_bt_thread_wedge_and_dsu_stop_race(tmp_path: pathlib.Path) -> None:
     ep = MockAudioEndpointController()
     bt_ops = _SpyBtOps(fault=_CustomFatal("fatal base exc"))
     fw2 = Fw2RuntimeCoordinator(ep, bt_disconnect_ops=bt_ops)
@@ -1133,6 +1338,50 @@ def test_r2_fw2_bt_thread_wedge_and_dsu_stop_race() -> None:
         assert len(created_srvs) == 1 and created_srvs[0].get_status()["running"] is False
         assert fw2.get_dsu_status()["running"] is False and fw2._stopping is False
 
+        # (b2) R5-4A: Cancelled fw2.stop() vs in-flight start_dsu() -> _stop_gen rejects leak!
+        start_entered.clear()
+        release_start.clear()
+        port2 = _free_udp_port()
+        with patch.object(dsu_mod.DsuMotionServer, "start", _slow_dsu_start):
+            t_start2 = asyncio.create_task(fw2.start_dsu(host="127.0.0.1", port=port2))
+            await start_entered.wait()
+            t_stop2 = asyncio.create_task(fw2.stop())
+            await asyncio.sleep(0)
+            t_stop2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_stop2
+            assert fw2._stopping is False
+            release_start.set()
+            with pytest.raises(RuntimeError, match="Stopping"):
+                await t_start2
+        assert created_srvs[-1].get_status()["running"] is False
+        assert fw2.get_dsu_status()["running"] is False
+
+        # (b3) R5-4B: Mid-engine.stop() (after fw2.stop, during audio.finish_stop) rejects start_dsu
+        dsu_tx = _FakePhysicalTx(_make_dev("usb://r5-dsu", "usb"))
+        eng_dsu = DualSenseWorkbenchEngine(
+            dsu_tx, profile_dir=tmp_path / "p_r5_dsu",
+            audio_endpoint_controller=MockAudioEndpointController(),
+        )
+        fin_enter, fin_rel = threading.Event(), threading.Event()
+        orig_fin = eng_dsu._audio.finish_stop
+
+        def _pause_fin() -> None:
+            fin_enter.set()
+            fin_rel.wait(timeout=2.0)
+            orig_fin()
+
+        with patch.object(eng_dsu._audio, "finish_stop", side_effect=_pause_fin):
+            t_eng_stop = asyncio.create_task(eng_dsu.stop())
+            assert await asyncio.to_thread(fin_enter.wait, 2.0)
+            assert eng_dsu._fw2._stopping is True
+            with pytest.raises(RuntimeError, match="Stopping"):
+                await eng_dsu.start_dsu(host="127.0.0.1", port=_free_udp_port())
+            fin_rel.set()
+            await t_eng_stop
+        assert eng_dsu.get_dsu_status()["running"] is False
+        assert eng_dsu._fw2._stopping is False
+
         # Even if stop_dsu() raises, fw2.stop() still joins active _bt_disconnect_thread!
         joined_done = threading.Event()
         block_bt = threading.Event()
@@ -1167,17 +1416,34 @@ def test_r2_fw2_tick_exception_isolation_and_fast_hid_pump_survival(tmp_path: pa
         {"enabled": True, "idle_disarm_seconds": 10.0, "auto_eco_throttle_enabled": True}
     )
 
-    # Fault DSU, Deck, and LED with ValueError -> PowerGuardian STILL commits disarm + eco!
+    # (a) R4: Active mute_led & rgb are PRESERVED on transient Deck/LED/HealthBench faults!
+    eng.update_hardware_deck_config({"enabled": True, "sync_mute_led": True})
+    eng.update_led_effects_config({"mode": "battery"})
+    with eng._fw2._lock:
+        eng._fw2._ov.mute_led = MuteLedMode.ON
+        eng._fw2._ov.rgb = (85, 215, 32)
+
     low_idle = InputState(battery_percent=10, battery_status="discharging")
     with (
+        patch.object(eng._fw2._health_bench, "record_sample", side_effect=ValueError("hb corrupt")),
         patch.object(eng._fw2._dsu, "push_input_state", side_effect=ValueError("dsu corrupt")),
         patch.object(eng._fw2._hardware_deck, "process_input", side_effect=ValueError("deck")),
         patch.object(eng._fw2._led_effects, "tick", side_effect=ValueError("led corrupt")),
     ):
         eng._fw2._dsu_running = True
-        eng._fw2.on_input_sample(
+        eff1 = eng._fw2.on_input_sample(
             low_idle, pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True, now=1.0
         )
+        ov1 = eng._fw2.apply_output_overlays(OutputCommand())
+        assert ov1.mute_led == MuteLedMode.ON and ov1.lightbar_rgb == (85, 215, 32)
+        assert eff1.overlay_changed is True or ov1.motor_power_reduction is not None
+        # Second sample while eco already active -> 0 spurious overlay wipe/flash!
+        eff2 = eng._fw2.on_input_sample(
+            low_idle, pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True, now=2.0
+        )
+        assert eff2.overlay_changed is False
+        ov2 = eng._fw2.apply_output_overlays(OutputCommand())
+        assert ov2.mute_led == MuteLedMode.ON and ov2.lightbar_rgb == (85, 215, 32)
         eng._fw2.on_input_sample(
             low_idle, pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True, now=15.0
         )
@@ -1188,6 +1454,7 @@ def test_r2_fw2_tick_exception_isolation_and_fast_hid_pump_survival(tmp_path: pa
     )
     assert overlaid.left_trigger == TriggerEffect(mode="off")
     assert overlaid.motor_power_reduction is not None
+    assert overlaid.mute_led == MuteLedMode.ON and overlaid.lightbar_rgb == (85, 215, 32)
 
     # FastHidInputPump survives non-OSError ValueError in read_input and keeps draining!
     async def _run_pump() -> None:

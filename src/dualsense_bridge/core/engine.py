@@ -41,6 +41,7 @@ _HOTPLUG_DISCOVERY_INTERVAL_S, _WAKE_RESYNC_SILENCE_S = 1.0, 3.0
 logger = logging.getLogger(__name__)
 PrioritySource = _profiles_mod.PrioritySource
 ProfileConfigModel = _profiles_mod.ProfileConfigModel
+_Dict = dict[str, Any]
 
 
 class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
@@ -105,8 +106,7 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
         self._motors_active = self._running = self._stopping = False
         self._tx_count, self._default_profile_id = 0, "default"
         self._loop_task: asyncio.Task[None] | None = None
-        self._lifecycle_lock = asyncio.Lock()
-        self._active_hotplug_cancels: set[threading.Event] = set()
+        self._lifecycle_lock, self._active_hotplug_cancels = asyncio.Lock(), set[threading.Event]()
         self._async_flusher = _hid_async.CoalescedAsyncFlusher(self.flush_output)
         self._fast_hid_pump = _hid_async.FastHidInputPump(self)
         self._discovery_interval_s = _HOTPLUG_DISCOVERY_INTERVAL_S
@@ -155,11 +155,17 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
         await _hid_async.start_engine_lifecycle(self, _yield_policy.validate_poll_hz(poll_hz))
     async def stop(self) -> None:
         """Stop replay, live haptics, telemetry, poll loop, flushers, and transport cleanly."""
-        gen_before = self._fw3._scan_gen
+        sgen_before, cur = self._fw3._stop_gen, asyncio.current_task()
         try:
             await _hid_async.stop_engine_lifecycle(self)
         except BaseException:
-            if self._fw3._scan_gen == gen_before and not self._lifecycle_lock.locked():
+            prelock = cur is not None and cur in _hid_async._PRELOCK_STOP_CANCELS
+            if cur is not None:
+                _hid_async._PRELOCK_STOP_CANCELS.discard(cur)
+            if (
+                not prelock and self._fw3._stop_gen == sgen_before
+                and not self._lifecycle_lock.locked()
+            ):
                 self._fw3.close_all()
             raise
     def _on_fw2_transport_reset(self, tx: ControllerTransport) -> None:
@@ -253,6 +259,10 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
     def _on_fw2_input_sample(
         self, tx: ControllerTransport, inp: InputState, *, now: float | None = None
     ) -> bool:
+        with self._flush_lock:
+            if self._transport is not tx:
+                return False
+            expected_gen = self._fw2.reset_gen
         yield_active = self._policy.yield_active
         self._sync_fw3_primary_slot(tx, inp)
         self._fw3.ingest_trigger_input(inp, yield_active=yield_active, now=now)
@@ -265,7 +275,7 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
             audio_rms=max(live.rms_left, live.rms_right) if active_audio else 0.0,
             audio_peak=max(live.peak_left, live.peak_right) if active_audio else 0.0,
             yield_active=yield_active, is_mock=isinstance(tx, MockDualSenseTransport),
-            mac_address=tx.device_info.mac_address, now=now,
+            mac_address=tx.device_info.mac_address, now=now, expected_gen=expected_gen,
         ).needs_flush
     def _read_transport_for_step(self) -> tuple[ControllerTransport, InputState | None]:
         tx = self._transport
@@ -593,36 +603,30 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
         if needs_flush and not self._policy.yield_active:
             self._flush_output_safe(note=note)
         return status
-    def get_hardware_deck_status(self) -> dict[str, Any]:
-        return self._fw2.get_hardware_deck_status()
-    def update_hardware_deck_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+    def get_hardware_deck_status(self) -> _Dict: return self._fw2.get_hardware_deck_status()
+    def update_hardware_deck_config(self, patch: _Dict) -> _Dict:
         return self._finish_fw2_mutation(self._fw2.update_hardware_deck_config(patch), "fw2_deck")
-    def execute_hardware_deck_action(
-        self, action: str, *, level: float | None = None
-    ) -> dict[str, Any]:
+    def execute_hardware_deck_action(self, action: str, *, level: float | None = None) -> _Dict:
         return self._finish_fw2_mutation(
             self._fw2.execute_hardware_deck_action(action, level=level), f"fw2_deck:{action}"
         )
-    def get_power_guardian_status(self) -> dict[str, Any]:
-        return self._fw2.get_power_guardian_status()
-    def update_power_guardian_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+    def get_power_guardian_status(self) -> _Dict: return self._fw2.get_power_guardian_status()
+    def update_power_guardian_config(self, patch: _Dict) -> _Dict:
         return self._finish_fw2_mutation(self._fw2.update_power_guardian_config(patch), "fw2_power")
-    def disconnect_bluetooth(self) -> dict[str, Any]:
+    def disconnect_bluetooth(self) -> _Dict:
         with self._flush_lock:
-            tx, mac, conn = (
-                self._transport, self._transport.device_info.mac_address,
-                self._transport.is_connected,
-            )
+            tx = self._transport
+            mac, conn = tx.device_info.mac_address, tx.is_connected
         mode: ConnectionMode = (
             "mock" if isinstance(tx, MockDualSenseTransport)
             else self._policy.effective_connection_mode(tx)
         )
         return self._fw2.disconnect_bluetooth(mac, connection_mode=mode, connected=conn)
-    def get_led_effects_status(self) -> dict[str, Any]: return self._fw2.get_led_effects_status()
-    def update_led_effects_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+    def get_led_effects_status(self) -> _Dict: return self._fw2.get_led_effects_status()
+    def update_led_effects_config(self, patch: _Dict) -> _Dict:
         return self._finish_fw2_mutation(self._fw2.update_led_effects_config(patch), "fw2_led")
-    def get_health_lab_summary(self) -> dict[str, Any]: return self._fw2.get_health_lab_summary()
-    def reset_health_lab(self) -> dict[str, Any]: return self._fw2.reset_health_lab()
+    def get_health_lab_summary(self) -> _Dict: return self._fw2.get_health_lab_summary()
+    def reset_health_lab(self) -> _Dict: return self._fw2.reset_health_lab()
     def apply_actuator_bench(self, step: ActuatorBenchStep) -> bytes:
         cmd = build_actuator_bench_command(step)
         if step == "off":
@@ -630,27 +634,24 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
             return self.flush_output(note="health_bench:off")
         self._arbiter.set_layer("MANUAL_LAB", cmd, label=f"health_bench:{step}", ttl_seconds=3.0)
         return self.flush_output(note=f"health_bench:{step}")
-    def export_health_passport(self) -> tuple[dict[str, Any], str]:
+    def export_health_passport(self) -> tuple[_Dict, str]:
         with self._flush_lock:
             tx, latest_input = self._transport, self._latest_input
         return self._fw2.export_health_passport(
             tx.device_info, self._policy.effective_connection_mode(tx), latest_input
         )
-    def get_dsu_status(self) -> dict[str, Any]: return self._fw2.get_dsu_status()
-    async def start_dsu(self, host: str = "127.0.0.1", port: int = 26760) -> dict[str, Any]:
+    def get_dsu_status(self) -> _Dict: return self._fw2.get_dsu_status()
+    async def start_dsu(self, host: str = "127.0.0.1", port: int = 26760) -> _Dict:
         return await self._fw2.start_dsu(host=host, port=port)
-    async def stop_dsu(self) -> dict[str, Any]: return await self._fw2.stop_dsu()
+    async def stop_dsu(self) -> _Dict: return await self._fw2.stop_dsu()
 
-    def get_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+    def get_snapshot(self, *, now: float | None = None) -> _Dict:
         """Produce a complete immutable strict-JSON-serializable state snapshot."""
         ts = _yield_policy.validate_now(now)
         with self._flush_lock:
-            tx, inp, tx_cnt, raw_tx = (
-                self._transport, self._latest_input, self._tx_count, self._last_raw_tx
-            )
-            info, conn, is_mock = (
-                tx.device_info, tx.is_connected, isinstance(tx, MockDualSenseTransport)
-            )
+            tx, inp = self._transport, self._latest_input
+            tx_cnt, raw_tx, info = self._tx_count, self._last_raw_tx, tx.device_info
+            conn, is_mock = tx.is_connected, isinstance(tx, MockDualSenseTransport)
         self._sync_fw3_primary_slot(tx, inp)
         with self._policy.lock:
             mode = self._policy.effective_connection_mode(tx)

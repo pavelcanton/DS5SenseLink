@@ -89,10 +89,12 @@ class Fw3RuntimeCoordinator:
             self._os_build, platform=self._platform
         )
         self._lock, self._pl_config_lock = threading.Lock(), threading.Lock()
+        self._scan_lock = threading.Lock()
         self._pgen, self._pexe, self._ptree = 0, "", True
         self._ppid: int | None = None
         self._perr: str | None = None
-        self._scan_gen, self._stopping, self._scan_local = 0, False, threading.local()
+        self._scan_gen, self._stop_gen, self._stopping = 0, 0, False
+        self._scan_local = threading.local()
         self._device_enumerator, self._process_enumerator = device_enumerator, _process_enumerator
         self._process_capture_factory = _process_capture_factory
         self._raw_tx_factory: _TxFac = transport_factory or Win32HidTransport
@@ -103,15 +105,19 @@ class Fw3RuntimeCoordinator:
         )
     def _guarded_tx_factory(self, dev: DeviceInfo) -> _Tx:
         lgen = getattr(self._scan_local, "gen", None)
+        lsgen = getattr(self._scan_local, "sgen", None)
         lyield = getattr(self._scan_local, "is_yielding", None)
         with self._lock:
-            aborted = self._stopping or (lgen is not None and self._scan_gen != lgen)
+            aborted = (
+                self._stopping or (lsgen is not None and self._stop_gen != lsgen)
+                or (lgen is not None and self._scan_gen != lgen)
+            )
         if aborted or (callable(lyield) and bool(lyield())):
             raise OSError("Aborted: yield or stop active")
         return self._raw_tx_factory(dev)
     def begin_stop(self) -> None:
         with self._lock:
-            self._stopping, self._scan_gen = True, self._scan_gen + 1
+            self._stopping, self._stop_gen = True, self._stop_gen + 1
     def clear_stop(self) -> None:
         with self._lock:
             self._stopping = False
@@ -266,7 +272,7 @@ class Fw3RuntimeCoordinator:
     ) -> _Dict:
         p = primary_device_path
         with self._lock:
-            gen, stopping = self._scan_gen, self._stopping
+            gen, sgen, stopping = self._scan_gen, self._stop_gen, self._stopping
         if stopping or (y := _chk_yield(yield_active, is_yielding)):
             return self._abort_status(p, y)
         enum_fn = self._device_enumerator or enumerate_dualsense_hid_devices
@@ -274,24 +280,26 @@ class Fw3RuntimeCoordinator:
             devices if devices is not None else enum_fn()
             if (not is_mock or self._device_enumerator is not None) else ()
         )
-        y = _chk_yield(yield_active, is_yielding)
-        with self._lock:
-            aborted = self._stopping or self._scan_gen != gen
-        if y or aborted:
-            return self._abort_status(p, y)
-        self._scan_local.gen, self._scan_local.is_yielding = gen, is_yielding
-        try:
-            self._multi_pad.sync_discovered_devices(devs, primary_device_path=p, yield_active=False)
-        finally:
-            self._scan_local.gen = self._scan_local.is_yielding = None
-        with self._lock:
-            post_stop, post_stale = self._stopping, self._scan_gen != gen
-        post_yield = _chk_yield(yield_active, is_yielding)
-        if post_stop or (post_stale and not post_yield):
-            self._multi_pad.close_all()
-        elif post_yield:
-            return self._yield_sync(p)
-        return self._multi_pad.get_status()
+        with self._scan_lock:
+            y = _chk_yield(yield_active, is_yielding)
+            with self._lock:
+                aborted = self._stopping or self._stop_gen != sgen or self._scan_gen != gen
+            if y or aborted:
+                return self._abort_status(p, y)
+            self._scan_local.gen, self._scan_local.sgen = gen, sgen
+            self._scan_local.is_yielding = is_yielding
+            try:
+                mp = self._multi_pad
+                mp.sync_discovered_devices(devs, primary_device_path=p, yield_active=False)
+            finally:
+                self._scan_local.gen = self._scan_local.sgen = self._scan_local.is_yielding = None
+            with self._lock:
+                stopped, bumped = self._stopping or self._stop_gen != sgen, self._scan_gen != gen
+            if stopped:
+                self._multi_pad.close_all()
+            elif _chk_yield(yield_active, is_yielding) or bumped:
+                return self._yield_sync(p)
+            return self._multi_pad.get_status()
     def set_active_slot(self, slot_id: int) -> _Dict:
         self._multi_pad.set_active_slot(slot_id)
         return self._multi_pad.get_status()
@@ -302,12 +310,10 @@ class Fw3RuntimeCoordinator:
     def sync_primary_slot_profile(self, profile_id: str) -> tuple[_Dict, _Dict]:
         snap = self._multi_pad.select_slot_profile(0, profile_id)
         return self._multi_pad.get_status(), snap.to_dict()
-    def _bump_gen_reset_detents(self) -> None:
+    def on_enter_yield(self, primary_device_path: str = "") -> None:
         with self._lock:
             self._scan_gen += 1
         self._detents.reset()
-    def on_enter_yield(self, primary_device_path: str = "") -> None:
-        self._bump_gen_reset_detents()
         self._yield_sync(primary_device_path)
     def on_transport_reset(
         self, *, device_info: DeviceInfo | None, connected: bool, profile_id: str
@@ -317,7 +323,9 @@ class Fw3RuntimeCoordinator:
             device_info=device_info, connected=connected, input_state=None, profile_id=profile_id
         )
     def close_all(self) -> None:
-        self._bump_gen_reset_detents()
+        with self._lock:
+            self._stop_gen += 1
+        self._detents.reset()
         self._multi_pad.close_all()
 class _Fw3Host(Protocol):
     _fw2: Any

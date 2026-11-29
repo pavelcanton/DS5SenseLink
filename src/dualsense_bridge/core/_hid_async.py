@@ -7,23 +7,28 @@ import inspect
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 from dualsense_bridge.protocol.reports import InputState
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
-from dualsense_bridge.transport.mock import MockDualSenseTransport
+from dualsense_bridge.transport.mock import MockDualSenseTransport as _MockTx
 
 logger = logging.getLogger(__name__)
 _Tx = ControllerTransport
 _Fut = asyncio.Future[bytes]
+_OptF = float | None
+_PRELOCK_STOP_CANCELS: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
 
+def _task_dead_or_foreign(task: asyncio.Task[Any] | None, loop: asyncio.AbstractEventLoop) -> bool:
+    if task is None or task.done():
+        return True
+    tlp = task.get_loop()
+    return tlp.is_closed() or tlp is not loop
 async def cancel_task_safely(task: asyncio.Task[Any] | None) -> None:
     """Cancel and await an optional asyncio task, propagating caller cancellation."""
-    if (
-        task is None or task.done() or task.get_loop().is_closed()
-        or task.get_loop() is not asyncio.get_running_loop()
-    ):
+    if _task_dead_or_foreign(task, asyncio.get_running_loop()) or task is None:
         return
     task.cancel()
     try:
@@ -147,24 +152,23 @@ class EngineLifecycleHost(Protocol):
         read_transport: bool = True, defer_speaker_mute: bool = False,
     ) -> tuple[bool, bool]: ...
     def _flush_output_safe(
-        self, *, now: float | None = None, note: str = "", record: bool = True
+        self, *, now: _OptF = None, note: str = "", record: bool = True
     ) -> bytes: ...
     async def _flush_output_async_safe(
-        self, *, now: float | None = None, note: str = "", record: bool = True
+        self, *, now: _OptF = None, note: str = "", record: bool = True
     ) -> bytes: ...
-    def _on_fw2_input_sample(
-        self, tx: _Tx, inp: InputState, *, now: float | None = None
-    ) -> bool: ...
+    def _on_fw2_input_sample(self, tx: _Tx, inp: InputState, *, now: _OptF = None) -> bool: ...
     def _on_fw2_transport_reset(self, tx: _Tx) -> None: ...
     def _broadcast(self, snapshot: dict[str, Any]) -> None: ...
-    def get_snapshot(self, *, now: float | None = None) -> dict[str, Any]: ...
+    def get_snapshot(self, *, now: _OptF = None) -> dict[str, Any]: ...
     async def _run_loop(self, interval_s: float) -> None: ...
     async def _try_hotplug_reconnect(self) -> bool: ...
     async def _poll_physical_input(self) -> None: ...
     async def _maybe_handle_hotplug(self) -> None: ...
+_Host = EngineLifecycleHost
 def _record_rx_locked(
-    host: EngineLifecycleHost, cur_tx: _Tx, inp: InputState, now_rx: float
-) -> tuple[float | None, int] | None:
+    host: _Host, cur_tx: _Tx, inp: InputState, now_rx: float
+) -> tuple[_OptF, int] | None:
     pump = host._fast_hid_pump
     with host._flush_lock:
         if host._transport is not cur_tx:
@@ -202,10 +206,8 @@ def _finalize_physical_input(
         host._flush_output_safe(note=note)
         return None
     return note
-def _skip_phys_read(host: EngineLifecycleHost, tx: _Tx) -> bool:
-    return bool(
-        host._policy.yield_active or isinstance(tx, MockDualSenseTransport) or not tx.is_connected
-    )
+def _skip_phys_read(host: _Host, tx: _Tx) -> bool:
+    return bool(host._policy.yield_active or isinstance(tx, _MockTx) or not tx.is_connected)
 class FastHidInputPump:
     """Dedicated daemon reader pumping physical HID input at >=125-250 Hz without CPU spin."""
     def __init__(self, host: EngineLifecycleHost) -> None:
@@ -216,10 +218,8 @@ class FastHidInputPump:
     @property
     def is_running(self) -> bool:
         with self._lock:
-            return bool(
-                self._thread and self._thread.is_alive()
-                and self._stop_evt and not self._stop_evt.is_set()
-            )
+            th, evt = self._thread, self._stop_evt
+            return bool(th and th.is_alive() and evt and not evt.is_set())
     def start(self, *, join_timeout_s: float = 1.5) -> None:
         """Start the background HID input pump thread idempotently (per-thread stop event)."""
         while True:
@@ -232,8 +232,7 @@ class FastHidInputPump:
                 else:
                     stop_evt = threading.Event()
                     new_th = threading.Thread(
-                        target=self._run, args=(stop_evt,), name="dualsense-fast-hid", daemon=True
-                    )
+                        target=self._run, args=(stop_evt,), name="dualsense-fast-hid", daemon=True)
                     self._thread, self._stop_evt = new_th, stop_evt
                     new_th.start()
                     return
@@ -260,7 +259,7 @@ class FastHidInputPump:
                 self._thread = self._stop_evt = None
     def _read_sample_locked(
         self, stop_evt: threading.Event
-    ) -> tuple[_Tx, InputState, float, float | None, int] | None:
+    ) -> tuple[_Tx, InputState, float, _OptF, int] | None:
         host = self._host
         with host._hid_read_lock:
             if stop_evt.is_set() or _skip_phys_read(host, cur_tx := host._transport):
@@ -320,15 +319,12 @@ def _stop_fallback(host: EngineLifecycleHost, fw3: Any) -> None:
         fw3.clear_stop()
     host._fw2.clear_stop()
     host._stopping = False
-async def start_engine_lifecycle(host: EngineLifecycleHost, hz: float) -> None:
+async def start_engine_lifecycle(host: _Host, hz: float) -> None:
     """Open transport if needed and start pump + poll loop with rollback on failure."""
     loop = asyncio.get_running_loop()
     async with host._lifecycle_lock:
         task = host._loop_task
-        live = bool(
-            task and not task.done()
-            and not task.get_loop().is_closed() and task.get_loop() is loop
-        )
+        live = not _task_dead_or_foreign(task, loop)
         if host._running and live and task is not None and not task.cancelling():
             return
         if task is not None:
@@ -352,13 +348,20 @@ async def start_engine_lifecycle(host: EngineLifecycleHost, hz: float) -> None:
             host._running = False
             host._fast_hid_pump.stop()
             if opened:
+                host._was_connected = False
                 _close_quietly(tx)
             raise
 async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
     """Stop producers (pump, loop), then consumers (replay, haptics, telemetry, FW2/3) & HID."""
     _signal_non_wedging_cancels(host)
-    async with host._lifecycle_lock:
-        fw3 = getattr(host, "_fw3", None)
+    try:
+        await host._lifecycle_lock.acquire()
+    except BaseException:
+        if (cur := asyncio.current_task()) is not None:
+            _PRELOCK_STOP_CANCELS.add(cur)
+        raise
+    fw3 = getattr(host, "_fw3", None)
+    try:
         _signal_non_wedging_cancels(host)
         host._stopping = True
         host._fw2.begin_stop()
@@ -377,14 +380,14 @@ async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
         ]
         if fw3 is not None:
             steps.append(lambda: asyncio.to_thread(fw3.close_all))
-        try:
-            await run_teardown_steps(steps, on_cancelled_fallback=lambda: _stop_fallback(host, fw3))
-        finally:
-            host._stopping = False
-            host._fw2.clear_stop()
-            if fw3 is not None:
-                fw3.clear_stop()
-def _commit_hotplug_swap(host: EngineLifecycleHost, new_tx: _Tx) -> tuple[_Tx, ConnectionMode]:
+        await run_teardown_steps(steps, on_cancelled_fallback=lambda: _stop_fallback(host, fw3))
+    finally:
+        host._stopping = False
+        host._fw2.clear_stop()
+        if fw3 is not None:
+            fw3.clear_stop()
+        host._lifecycle_lock.release()
+def _commit_hotplug_swap(host: _Host, new_tx: _Tx) -> tuple[_Tx, ConnectionMode, bool]:
     pol = host._policy
     with pol.lock:
         mode: ConnectionMode = pol.effective_connection_mode(new_tx)
@@ -392,15 +395,13 @@ def _commit_hotplug_swap(host: EngineLifecycleHost, new_tx: _Tx) -> tuple[_Tx, C
         if will_yield:
             pol.reapply_active_game(connection_mode=mode, now=None, defer_speaker_mute=True)
         old_tx = host._swap_transport(new_tx)
-        if not will_yield:
-            pol.reapply_active_game(connection_mode=mode, now=None, defer_speaker_mute=True)
         with host._flush_lock:
             if host._transport is new_tx:
                 host._was_connected = new_tx.is_connected
                 host._last_input_rx_monotonic = time.monotonic()
-    return old_tx, mode
+    return old_tx, mode, will_yield
 async def try_hotplug_reconnect(
-    host: EngineLifecycleHost, enumerate_fn: Callable[[], list[DeviceInfo]],
+    host: _Host, enumerate_fn: Callable[[], list[DeviceInfo]],
     transport_cls: Callable[[DeviceInfo], Any],
 ) -> bool:
     """Discover, open, swap, and resync a hot-plugged physical DualSense transport."""
@@ -412,11 +413,17 @@ async def try_hotplug_reconnect(
     if not host._running or cancel_evt.is_set():
         await _close_async_safe(new_tx)
         return False
-    old_tx, mode = _commit_hotplug_swap(host, new_tx)
+    old_tx, mode, will_yield = _commit_hotplug_swap(host, new_tx)
     await _close_async_safe(old_tx)
     if not host._running or host._transport is not new_tx:
         return False
     host._notify_live_haptics_transport()
+    if not will_yield:
+        pol = host._policy
+        with pol.lock:
+            if not host._running or host._transport is not new_tx:
+                return False
+            pol.reapply_active_game(connection_mode=mode, now=None, defer_speaker_mute=True)
     if host._live_haptics.get_status().running and mode == "usb" and not host._policy.yield_active:
         await asyncio.to_thread(host._mute_usb_speaker_for_haptics)
     if not host._running or host._transport is not new_tx:
@@ -425,7 +432,7 @@ async def try_hotplug_reconnect(
     info = new_tx.device_info
     logger.info("Hot-plug connected DualSense (%s, pid=0x%04X)", info.connection_mode, info.pid)
     return True
-async def poll_physical_input(host: EngineLifecycleHost) -> None:
+async def poll_physical_input(host: _Host) -> None:
     """Poll physical HID input off the event loop and trigger wake resync / FW2 flush."""
     if _skip_phys_read(host, host._transport):
         return
@@ -443,13 +450,12 @@ async def poll_physical_input(host: EngineLifecycleHost) -> None:
                 if inp is None or (rec := _record_rx_locked(host, cur_tx, inp, now_rx)) is None:
                     return None
             note = _finalize_physical_input(
-                host, cur_tx, inp, now_rx, rec[0], sync_flush=False, rx_seq=rec[1]
-            )
+                host, cur_tx, inp, now_rx, rec[0], sync_flush=False, rx_seq=rec[1])
         return (cur_tx, note) if note is not None else None
     result = await asyncio.to_thread(_read_and_ingest)
     if result is not None and not host._stopping and host._transport is result[0]:
         await host._flush_output_async_safe(note=result[1])
-async def maybe_handle_hotplug(host: EngineLifecycleHost) -> None:
+async def maybe_handle_hotplug(host: _Host) -> None:
     """Handle physical disconnect transition and rate-limited hot-plug discovery."""
     tx, connected = host._transport, host._transport.is_connected
     if host._was_connected and not connected:
@@ -459,13 +465,12 @@ async def maybe_handle_hotplug(host: EngineLifecycleHost) -> None:
         host._audio.cancel_active_burst()
         host._on_fw2_transport_reset(tx)
         host._notify_live_haptics_transport()
-    if host._explicit_mock or (connected and not isinstance(tx, MockDualSenseTransport)):
+    if host._explicit_mock or (connected and not isinstance(tx, _MockTx)):
         return
-    now_mono = time.monotonic()
-    if now_mono - host._last_discovery_monotonic >= host._discovery_interval_s:
-        host._last_discovery_monotonic = now_mono
+    if (now := time.monotonic()) - host._last_discovery_monotonic >= host._discovery_interval_s:
+        host._last_discovery_monotonic = now
         await host._try_hotplug_reconnect()
-async def run_engine_loop(host: EngineLifecycleHost, interval_s: float) -> None:
+async def run_engine_loop(host: _Host, interval_s: float) -> None:
     """Run periodic hotplug, physical HID read, arbitration sync, and snapshot broadcast loop."""
     detect_counter = 0
     try:
@@ -476,8 +481,7 @@ async def run_engine_loop(host: EngineLifecycleHost, interval_s: float) -> None:
                     await host._poll_physical_input()
                 needs_flush, needs_mute = host._sync_arbiter_step_ex(
                     poll_game=(detect_counter % 15 == 0), read_transport=host.is_mock,
-                    defer_speaker_mute=True,
-                )
+                    defer_speaker_mute=True)
                 if needs_mute:
                     await asyncio.to_thread(host._mute_usb_speaker_for_haptics)
                 if needs_flush:
@@ -541,7 +545,7 @@ class CoalescedAsyncFlusher:
         self._waiters: list[_Fut] = []
         self._task: asyncio.Task[None] | None = None
     def _enqueue(
-        self, loop: asyncio.AbstractEventLoop, *, now: float | None, note: str, record: bool,
+        self, loop: asyncio.AbstractEventLoop, *, now: _OptF, note: str, record: bool,
         fut: _Fut | None,
     ) -> None:
         task = self._task
@@ -557,9 +561,7 @@ class CoalescedAsyncFlusher:
             self._waiters.append(fut)
         if self._task is None:
             self._task = loop.create_task(self._drain())
-    async def flush(
-        self, *, now: float | None = None, note: str = "", record: bool = True
-    ) -> bytes:
+    async def flush(self, *, now: _OptF = None, note: str = "", record: bool = True) -> bytes:
         """Enqueue a single-slot coalesced HID flush and await its wire bytes."""
         loop = asyncio.get_running_loop()
         fut: _Fut = loop.create_future()
@@ -573,7 +575,7 @@ class CoalescedAsyncFlusher:
             return False
         self._enqueue(loop, now=None, note=note, record=record, fut=None)
         return True
-    async def _invoke_flush(self, now: float | None, note: str, record: bool) -> bytes:
+    async def _invoke_flush(self, now: _OptF, note: str, record: bool) -> bytes:
         if record:
             return await asyncio.to_thread(self._flush_fn, now=now, note=note)
         return await asyncio.to_thread(self._flush_fn, now=now, note=note, record=False)
@@ -606,12 +608,12 @@ class CoalescedAsyncFlusher:
         while True:
             self._pending, waiters, self._waiters = None, self._waiters, []
             _cancel_waiters(waiters)
-            task, self._task = self._task, None
-            if (
-                task is None or task.done()
-                or task.get_loop().is_closed() or task.get_loop() is not loop
-            ):
-                if not self._waiters and self._task is None:
+            task = self._task
+            if _task_dead_or_foreign(task, loop) or task is None:
+                self._task = None
+                if not self._waiters:
                     return
                 continue
             await cancel_task_safely(task)
+            if self._task is task:
+                self._task = None
