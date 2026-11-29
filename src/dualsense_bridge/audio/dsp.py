@@ -23,17 +23,26 @@ _MAX_SAMPLE_RATE: int = 768_000
 
 def db_to_linear(db: float) -> float:
     """Convert decibels to linear amplitude gain (non-finite -> 0.0, safely clamped)."""
-    if not math.isfinite(db):
+    try:
+        fval = float(db)
+    except OverflowError:
+        return 1e300 if db > 0 else 0.0
+    if not math.isfinite(fval):
         return 0.0
-    clamped = 6000.0 if db > 6000.0 else (-6500.0 if db < -6500.0 else db)
-    return float(10.0 ** (clamped / 20.0))
+    clamped = 6000.0 if fval > 6000.0 else (-6500.0 if fval < -6500.0 else fval)
+    val = float(10.0 ** (clamped / 20.0))
+    return 0.0 if val < _DENORMAL_FLUSH else val
 
 
 def linear_to_db(amplitude: float) -> float:
     """Convert linear amplitude to decibels (clamped at -120 dBFS)."""
-    if not math.isfinite(amplitude):
+    try:
+        fval = float(amplitude)
+    except OverflowError:
         return -120.0
-    return 20.0 * math.log10(max(abs(amplitude), 1e-6))
+    if not math.isfinite(fval):
+        return -120.0
+    return 20.0 * math.log10(max(abs(fval), 1e-6))
 
 
 def _require_finite_mic_float(name: str, value: object) -> float:
@@ -89,7 +98,7 @@ class MicDspConfig:
             _require_finite_mic_float(name, val)
         if not 10.0 <= self.hpf_cutoff_hz < self.sample_rate / 2.0:
             raise ValueError(f"hpf_cutoff_hz out of range: {self.hpf_cutoff_hz}")
-        BiquadFilter._butterworth_coeffs(self.hpf_cutoff_hz, self.sample_rate, highpass=True)
+        BiquadFilter.butterworth_coeffs(self.hpf_cutoff_hz, self.sample_rate, highpass=True)
         if (
             not 0.0 < self.hop_ms <= 1000.0
             or not 0.0 <= self.lookahead_ms <= 1000.0
@@ -133,21 +142,29 @@ class BiquadFilter:
         self._z2 = 0.0
 
     @staticmethod
-    def _validate_butterworth(cutoff_hz: float, sample_rate: int) -> None:
-        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
-            raise ValueError(f"sample_rate must be a positive integer, got {sample_rate}")
+    def _validate_butterworth(cutoff_hz: float, sample_rate: int) -> float:
+        if (
+            isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, int)
+            or not 0 < sample_rate <= _MAX_SAMPLE_RATE
+        ):
+            raise ValueError(
+                f"sample_rate must be an integer in (0, {_MAX_SAMPLE_RATE}], got {sample_rate}"
+            )
         cf = _require_finite_mic_float("cutoff_hz", cutoff_hz)
         if not 0.0 < cf < sample_rate / 2.0:
             raise ValueError(
                 f"cutoff_hz must be finite and in (0, {sample_rate / 2.0}), got {cutoff_hz}"
             )
+        return cf
 
     @classmethod
-    def _butterworth_coeffs(
+    def butterworth_coeffs(
         cls, cutoff_hz: float, sample_rate: int, *, highpass: bool
     ) -> tuple[float, float, float, float, float]:
-        cls._validate_butterworth(cutoff_hz, sample_rate)
-        ratio = cutoff_hz / sample_rate
+        """Compute validated 2nd-order Butterworth DF-II-T (b0, b1, b2, a1, a2) coefficients."""
+        cf = cls._validate_butterworth(cutoff_hz, sample_rate)
+        ratio = cf / sample_rate
         s = math.sin(math.pi * ratio)
         c = math.sin(math.pi * (0.5 - ratio))
         alpha = math.sqrt(2.0) * s * c
@@ -170,15 +187,32 @@ class BiquadFilter:
             )
         return b0, b1, b2, a1, a2
 
+    _butterworth_coeffs = butterworth_coeffs
+
     @classmethod
     def butterworth_highpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
         """Design a 2nd-order Butterworth HPF (Q = 1/sqrt(2)) via half-angle bilinear form."""
-        return cls(*cls._butterworth_coeffs(cutoff_hz, sample_rate, highpass=True))
+        return cls(*cls.butterworth_coeffs(cutoff_hz, sample_rate, highpass=True))
 
     @classmethod
     def butterworth_lowpass(cls, cutoff_hz: float, sample_rate: int) -> BiquadFilter:
         """Design a 2nd-order Butterworth LPF (Q = 1/sqrt(2)) via half-angle bilinear form."""
-        return cls(*cls._butterworth_coeffs(cutoff_hz, sample_rate, highpass=False))
+        return cls(*cls.butterworth_coeffs(cutoff_hz, sample_rate, highpass=False))
+
+    @property
+    def coefficients(self) -> tuple[float, float, float, float, float]:
+        """Return immutable (b0, b1, b2, a1, a2) filter coefficients."""
+        return (self._b0, self._b1, self._b2, self._a1, self._a2)
+
+    @property
+    def state(self) -> tuple[float, float]:
+        """Return immutable (z1, z2) delay register snapshot."""
+        return (self._z1, self._z2)
+
+    def set_state(self, z1: float, z2: float) -> None:
+        """Update filter delay registers."""
+        self._z1 = z1
+        self._z2 = z2
 
     def reset(self) -> None:
         """Clear filter delay registers."""
@@ -201,6 +235,38 @@ class BiquadFilter:
         self._z1 = 0.0 if -df < z1 < df else z1
         self._z2 = 0.0 if -df < z2 < df else z2
         return 0.0 if -df < y < df else y
+
+    @staticmethod
+    def filter_stereo_pair(
+        left: BiquadFilter,
+        right: BiquadFilter,
+        frames: Sequence[tuple[float, float]],
+    ) -> list[tuple[float, float]]:
+        """Filter a stereo block through two biquads with clamping, overflow & denormal guards."""
+        lb0, lb1, lb2, la1, la2 = left._b0, left._b1, left._b2, left._a1, left._a2
+        rb0, rb1, rb2, ra1, ra2 = right._b0, right._b1, right._b2, right._a1, right._a2
+        lz1, lz2, rz1, rz2 = left._z1, left._z2, right._z1, right._z2
+        isf, sb, df = math.isfinite, _STATE_SAFE_BOUND, _DENORMAL_FLUSH
+        out: list[tuple[float, float]] = []
+        append_f = out.append
+        for rl, rr in frames:
+            il = (1.0 if rl > 1.0 else (-1.0 if rl < -1.0 else rl)) if isf(rl) else 0.0
+            ir = (1.0 if rr > 1.0 else (-1.0 if rr < -1.0 else rr)) if isf(rr) else 0.0
+            yl = lb0 * il + lz1
+            lz1, lz2 = lb1 * il - la1 * yl + lz2, lb2 * il - la2 * yl
+            if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
+                yl = lz1 = lz2 = 0.0
+            yl = 0.0 if -df < yl < df else yl
+            lz1, lz2 = (0.0 if -df < lz1 < df else lz1), (0.0 if -df < lz2 < df else lz2)
+            yr = rb0 * ir + rz1
+            rz1, rz2 = rb1 * ir - ra1 * yr + rz2, rb2 * ir - ra2 * yr
+            if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
+                yr = rz1 = rz2 = 0.0
+            yr = 0.0 if -df < yr < df else yr
+            rz1, rz2 = (0.0 if -df < rz1 < df else rz1), (0.0 if -df < rz2 < df else rz2)
+            append_f((yl, yr))
+        left._z1, left._z2, right._z1, right._z2 = lz1, lz2, rz1, rz2
+        return out
 
 
 def _clamp_unit_sample(value: float) -> float:
@@ -308,7 +374,7 @@ class ClickProofMicDsp:
         peak: float,
         n: int,
     ) -> MicDspTelemetry:
-        self._hpf._z1, self._hpf._z2 = z1, z2
+        self._hpf.set_state(z1, z2)
         self._delay_idx, self._hop_sq, self._hop_count = delay_idx, hop_sq, hop_count
         self._gate_open, self._current_gain, self._hold_remaining = gate_open, gain, hold_rem
         return MicDspTelemetry(
@@ -320,9 +386,8 @@ class ClickProofMicDsp:
         )
 
     def _process_enabled(self, samples: Sequence[float]) -> tuple[list[float], MicDspTelemetry]:
-        hpf = self._hpf
-        b0, b1, b2, a1, a2 = hpf._b0, hpf._b1, hpf._b2, hpf._a1, hpf._a2
-        z1, z2 = hpf._z1, hpf._z2
+        b0, b1, b2, a1, a2 = self._hpf.coefficients
+        z1, z2 = self._hpf.state
         delay_buf, delay_idx, lookahead = self._delay_buf, self._delay_idx, self._lookahead_samples
         hop_n, hop_sq, hop_count = self._hop_samples, self._hop_sq, self._hop_count
         open_sq, close_sq = self._open_hop_sq, self._close_hop_sq

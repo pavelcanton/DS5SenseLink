@@ -18,6 +18,11 @@ from dualsense_bridge.audio.live_stream import (
     UsbRenderSink,
 )
 from dualsense_bridge.audio.resampler import StereoLinearResampler
+from dualsense_bridge.audio.wasapi_com import (
+    _MAX_RENDER_SAMPLE_RATE,
+    _MIN_RENDER_SAMPLE_RATE,
+    sanitize_audio_error,
+)
 from dualsense_bridge.audio.wasapi_ctypes import Win32WasapiDualSenseRender
 from dualsense_bridge.protocol.constants import USB_AUDIO_SAMPLE_RATE
 
@@ -172,7 +177,7 @@ def _extract_render_sample_rate(render: UsbRenderSink) -> int:
     if (
         isinstance(raw, int)
         and not isinstance(raw, bool)
-        and _MIN_SAMPLE_RATE <= raw <= _MAX_SAMPLE_RATE
+        and _MIN_RENDER_SAMPLE_RATE <= raw <= _MAX_RENDER_SAMPLE_RATE
     ):
         return raw
     return USB_AUDIO_SAMPLE_RATE
@@ -191,7 +196,9 @@ def _require_positive_finite(name: str, value: object) -> float:
 
 
 def _compute_usb_tail_cap_s(render: UsbRenderSink, dst_rate: int) -> float:
-    raw_buf = getattr(render, "_buf_frames", 0)
+    raw_buf = getattr(render, "buffer_frames", None)
+    if raw_buf is None:
+        raw_buf = getattr(render, "_buf_frames", 0)
     if isinstance(raw_buf, int) and not isinstance(raw_buf, bool) and raw_buf > 0:
         return min(0.10, raw_buf / max(1, dst_rate))
     if isinstance(render, Win32WasapiDualSenseRender):
@@ -453,7 +460,9 @@ def _dispatch_usb_channel_test(
             cancel_event=cancel_event,
         )
     except (OSError, RuntimeError, ValueError) as exc:
-        return _burst_result(params, played=False, backend="usb_4ch_unavailable", reason=str(exc))
+        return _burst_result(
+            params, played=False, backend="usb_4ch_unavailable", reason=sanitize_audio_error(exc)
+        )
     if written <= 0:
         return _burst_result(
             params,
@@ -487,7 +496,9 @@ def _dispatch_bt_channel_test(
             vcm_frames, bt_sink, cancel_event=cancel_event, bt_pace=bt_pace
         )
     except (OSError, RuntimeError) as exc:
-        return _burst_result(params, played=False, backend="bt_0x32_unavailable", reason=str(exc))
+        return _burst_result(
+            params, played=False, backend="bt_0x32_unavailable", reason=sanitize_audio_error(exc)
+        )
     frames_played = min(len(vcm_frames), sent * BT_HAPTICS_CHUNK_FRAMES) if sent > 0 else 0
     return _burst_result(
         params,

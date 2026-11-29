@@ -782,7 +782,7 @@ class TestExhaustiveConnectionYieldMatrix:
                 eng.start_live_haptics(sink_mode="auto")
                 # Upgrades mock -> USB and enters native_usb_yield for tlou-i.exe
                 for _ in range(50):
-                    if not eng.is_mock:
+                    if not eng.is_mock and eng.is_yielding_hid and live.get_status().paused:
                         break
                     await asyncio.sleep(0.01)
                 assert _eff_mode() == "usb"

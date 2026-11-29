@@ -10,8 +10,9 @@ import math
 import struct
 import sys
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
+from dualsense_bridge.audio.wasapi_com import _load_system_dll
 from dualsense_bridge.protocol.constants import (
     USB_AUDIO_CHANNEL_MASK,
     USB_AUDIO_OUT_CHANNELS,
@@ -414,8 +415,8 @@ def _is_dualsense_audio_name(name: str) -> bool:
     return "dualsense" in lower or "wireless controller" in lower
 
 
-def _load_winmm() -> ctypes.WinDLL:
-    winmm = ctypes.WinDLL("winmm", use_last_error=True)
+def _load_winmm() -> Any:
+    winmm = _load_system_dll("winmm")
     winmm.waveOutGetNumDevs.argtypes = []
     winmm.waveOutGetNumDevs.restype = ctypes.c_uint
     winmm.waveOutGetDevCapsW.argtypes = [

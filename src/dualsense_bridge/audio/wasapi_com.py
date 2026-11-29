@@ -2,33 +2,47 @@
 
 from __future__ import annotations
 
+import array
 import contextlib
 import ctypes
+import functools
 import logging
+import re
 import sys
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn
 
 logger = logging.getLogger(__name__)
 
+LOAD_LIBRARY_SEARCH_SYSTEM32: int = 0x00000800
+_ORIG_WINDLL: Any = getattr(ctypes, "WinDLL", None)
+
 DUALSENSE_INSTANCE_MARKERS: tuple[str, ...] = ("vid_054c&pid_0ce6", "vid_054c&pid_0df2")
 AUDCLNT_S_BUFFER_EMPTY: int = 0x08890001
 AUDCLNT_E_DEVICE_INVALIDATED: int = 0x88890004
+AUDCLNT_E_ENDPOINT_CREATE_FAILED: int = 0x8889000F
 AUDCLNT_E_SERVICE_NOT_RUNNING: int = 0x88890010
 AUDCLNT_E_RESOURCES_INVALIDATED: int = 0x88890026
+E_NOTFOUND: int = 0x80070490
 _INVALIDATED_HRESULTS: frozenset[int] = frozenset(
     {
         AUDCLNT_E_DEVICE_INVALIDATED,
+        AUDCLNT_E_ENDPOINT_CREATE_FAILED,
         AUDCLNT_E_SERVICE_NOT_RUNNING,
         AUDCLNT_E_RESOURCES_INVALIDATED,
+        E_NOTFOUND,
     }
 )
 _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
     "88890004",
+    "8889000f",
     "88890010",
     "88890026",
+    "80070490",
+    "no active dualsense wasapi render endpoint",
     "win32 error 6",
     "win32 error 31",
     "win32 error 55",
@@ -38,6 +52,8 @@ _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
 )
 _MAX_COM_VTABLE_SLOT: int = 64
 RPC_E_CHANGED_MODE: int = 0x80010106
+WAIT_FAILED: int = 0xFFFFFFFF
+_MAX_CAPTURE_WAIT_TIMEOUT_MS: int = 60_000
 _MAX_CAPTURE_PACKETS_PER_READ: int = 64
 _MAX_CAPTURE_FRAMES_PER_READ: int = 16_384
 _MAX_CAPTURE_PACKET_FRAMES: int = 48_000
@@ -45,6 +61,25 @@ _MAX_CONSECUTIVE_ZERO_FRAME_PACKETS: int = 2
 _MIN_RENDER_SAMPLE_RATE: int = 8_000
 _MAX_RENDER_SAMPLE_RATE: int = 768_000
 _MAX_RENDER_CHANNELS: int = 32
+
+_AUDIO_CTRL_RE = re.compile(r"[\x00-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]+")
+_AUDIO_PATH_PREFIX = r"(?:[A-Za-z]:[\\/]|\\\\|/(?:Users|home)/)"
+_AUDIO_QUOTED_DQ_RE = re.compile(rf'"{_AUDIO_PATH_PREFIX}[^\r\n"]+"', re.IGNORECASE)
+_AUDIO_QUOTED_SQ_RE = re.compile(rf"'{_AUDIO_PATH_PREFIX}[^\r\n']+'", re.IGNORECASE)
+_AUDIO_SEG_CH = r"[^\s\\/\"',;:|<>?*()]"
+_AUDIO_DIR_SEG = rf"{_AUDIO_SEG_CH}+(?:[ \t]+{_AUDIO_SEG_CH}+){{0,3}}[\\/]"
+_AUDIO_NO_DOT = r"[^\s\\/\"',;:|<>?*().]+"
+_AUDIO_EXT_LEAF = rf"(?:{_AUDIO_NO_DOT}[ \t]+){{0,2}}{_AUDIO_SEG_CH}+\.[A-Za-z0-9]{{1,8}}"
+_AUDIO_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_]){_AUDIO_PATH_PREFIX}(?:{_AUDIO_DIR_SEG})*(?:{_AUDIO_EXT_LEAF}|{_AUDIO_SEG_CH}*)",
+    re.IGNORECASE,
+)
+_AUDIO_PNP_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:HID|USB|BTHENUM|BTHLE|BTH)[#\\][^\s\"',;:|<>?*()]+", re.IGNORECASE
+)
+_AUDIO_MAC_RE = re.compile(
+    r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"
+)
 
 COINIT_MULTITHREADED = 0x0
 CLSCTX_ALL = 0x17
@@ -218,6 +253,33 @@ class WasapiDeviceInvalidatedError(OSError):
         self.hresult: int = hresult & 0xFFFFFFFF
 
 
+@functools.cache
+def _get_cached_system_dll(name: str) -> Any:
+    return _ORIG_WINDLL(name, use_last_error=True, winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
+
+
+def _load_system_dll(name: str) -> Any:
+    """Load a Windows system DLL strictly from System32, caching real loader handles."""
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        raise OSError(f"ctypes.WinDLL unavailable while loading {name}")
+    if win_dll is _ORIG_WINDLL and _ORIG_WINDLL is not None:
+        return _get_cached_system_dll(name)
+    return win_dll(name, use_last_error=True, winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
+
+
+def sanitize_audio_error(err: BaseException | str, fallback: str = "Audio error") -> str:
+    """Scrub local paths, PnP paths, MACs, and C0/C1/BiDi controls from audio errors."""
+    raw = err if isinstance(err, str) else str(err)
+    text = _AUDIO_CTRL_RE.sub(" ", raw)
+    text = _AUDIO_QUOTED_DQ_RE.sub('"<path>"', text)
+    text = _AUDIO_QUOTED_SQ_RE.sub("'<path>'", text)
+    text = _AUDIO_PATH_RE.sub("<path>", text)
+    text = _AUDIO_PNP_RE.sub("<path>", text)
+    cleaned = _AUDIO_MAC_RE.sub("<mac>", text).strip()
+    return cleaned[:180] if cleaned else fallback
+
+
 @contextlib.contextmanager
 def _high_res_timer_scope(period_ms: int = 1) -> Iterator[bool]:
     """Acquire Windows 1ms timer resolution ONLY while the live audio worker loop runs."""
@@ -227,7 +289,7 @@ def _high_res_timer_scope(period_ms: int = 1) -> Iterator[bool]:
     acquired = False
     winmm: Any = None
     try:
-        winmm = ctypes.WinDLL("winmm", use_last_error=True)
+        winmm = _load_system_dll("winmm")
         winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
         winmm.timeBeginPeriod.restype = ctypes.c_uint
         winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
@@ -273,6 +335,20 @@ def _co_init_mta(ole32: Any) -> bool:
     _raise_wasapi_hr("CoInitializeEx", hr)
 
 
+def _co_uninit_if_same_thread(ole32: Any, co_init_tid: int | None, label: str) -> None:
+    """Call CoUninitialize() only on the thread that originally called CoInitializeEx()."""
+    cur_tid = threading.get_ident()
+    if co_init_tid is None or co_init_tid == cur_tid:
+        ole32.CoUninitialize()
+    else:
+        logger.warning(
+            "%s: skipping CoUninitialize() on cross-thread close() (init_tid=%s, close_tid=%s)",
+            label,
+            co_init_tid,
+            cur_tid,
+        )
+
+
 def _vtable_func(com_ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
     if not com_ptr:
         raise OSError("Null COM interface pointer")
@@ -296,7 +372,7 @@ def com_release(ptr: int | None) -> None:
         return
     try:
         _vtable_func(ptr, 2, wintypes.ULONG)(ptr)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         logger.debug("COM Release failed for ptr=%s: %s", ptr, exc)
 
 
@@ -365,7 +441,7 @@ def _describe_imm_device(ole32: Any, dev_ptr: int) -> WasapiEndpointDescriptor:
 
 
 def _load_ole32() -> Any:
-    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    ole32 = _load_system_dll("ole32")
     ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
     ole32.CoInitializeEx.restype = ctypes.c_long
     ole32.CoUninitialize.argtypes = []
@@ -386,7 +462,7 @@ def _load_ole32() -> Any:
 
 
 def _bind_kernel32_events() -> Any:
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = _load_system_dll("kernel32")
     k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
     k32.CreateEventW.restype = ctypes.c_void_p
     k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
@@ -475,7 +551,7 @@ def enter_pro_audio_mmcss() -> int | None:
     if sys.platform != "win32":
         return None
     try:
-        avrt = ctypes.WinDLL("avrt", use_last_error=True)
+        avrt = _load_system_dll("avrt")
         avrt.AvSetMmThreadCharacteristicsW.argtypes = [
             wintypes.LPCWSTR,
             ctypes.POINTER(wintypes.DWORD),
@@ -494,7 +570,7 @@ def leave_pro_audio_mmcss(handle: int | None) -> None:
     if not handle or sys.platform != "win32":
         return
     try:
-        avrt = ctypes.WinDLL("avrt", use_last_error=True)
+        avrt = _load_system_dll("avrt")
         avrt.AvRevertMmThreadCharacteristics.argtypes = [ctypes.c_void_p]
         avrt.AvRevertMmThreadCharacteristics.restype = wintypes.BOOL
         avrt.AvRevertMmThreadCharacteristics(handle)
@@ -504,6 +580,23 @@ def leave_pro_audio_mmcss(handle: int | None) -> None:
 
 def build_capture_float32_format(sample_rate: int = 48_000, channels: int = 2) -> WaveFormatEx:
     """Build packed 18-byte WAVEFORMATEX for 2-ch 48kHz IEEE float32 loopback capture."""
+    if (
+        isinstance(sample_rate, bool)
+        or not isinstance(sample_rate, int)
+        or not _MIN_RENDER_SAMPLE_RATE <= sample_rate <= _MAX_RENDER_SAMPLE_RATE
+    ):
+        raise ValueError(
+            f"sample_rate must be an int in "
+            f"[{_MIN_RENDER_SAMPLE_RATE}, {_MAX_RENDER_SAMPLE_RATE}], got {sample_rate!r}"
+        )
+    if (
+        isinstance(channels, bool)
+        or not isinstance(channels, int)
+        or not 1 <= channels <= _MAX_RENDER_CHANNELS
+    ):
+        raise ValueError(
+            f"channels must be an int in [1, {_MAX_RENDER_CHANNELS}], got {channels!r}"
+        )
     bits = 32
     block_align = channels * (bits // 8)
     return WaveFormatEx(
@@ -515,6 +608,115 @@ def build_capture_float32_format(sample_rate: int = 48_000, channels: int = 2) -
         wBitsPerSample=bits,
         cbSize=0,
     )
+
+
+def unpack_capture_float32_stereo(raw: bytes) -> list[tuple[float, float]]:
+    """Unpack interleaved 2-ch float32 loopback PCM into stereo float tuples."""
+    usable = (len(raw) // 8) * 8
+    if usable == 0:
+        return []
+    arr = array.array("f")
+    arr.frombytes(memoryview(raw)[:usable])
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return list(zip(arr[0::2], arr[1::2], strict=True))
+
+
+def _validate_capture_timeout_ms(timeout_ms: object) -> int:
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int):
+        raise ValueError(f"timeout_ms must be an int, got {type(timeout_ms).__name__}")
+    if timeout_ms > _MAX_CAPTURE_WAIT_TIMEOUT_MS:
+        raise ValueError(
+            f"timeout_ms must be <= {_MAX_CAPTURE_WAIT_TIMEOUT_MS}, got {timeout_ms}"
+        )
+    return max(1, timeout_ms)
+
+
+def _drain_capture_packet(
+    cap_ptr: int | None,
+    get_buf: Any,
+    rel_buf: Any,
+    out: list[tuple[float, float]],
+    *,
+    label: str,
+) -> bool:
+    if not cap_ptr:
+        return False
+    data_ptr, frames, flags = ctypes.c_void_p(), wintypes.UINT(0), wintypes.DWORD(0)
+    hr = int(
+        get_buf(
+            cap_ptr,
+            ctypes.byref(data_ptr),
+            ctypes.byref(frames),
+            ctypes.byref(flags),
+            None,
+            None,
+        )
+    )
+    if _hr_failed(hr):
+        _raise_wasapi_hr(f"{label} GetBuffer", hr)
+    if (hr & 0xFFFFFFFF) == AUDCLNT_S_BUFFER_EMPTY:
+        return False
+    hr_rel = 0
+    try:
+        n = int(frames.value)
+        if n > _MAX_CAPTURE_PACKET_FRAMES:
+            raise OSError(f"{label} GetBuffer returned corrupt frame count: {n}")
+        if n > 0:
+            if (int(flags.value) & AUDCLNT_BUFFERFLAGS_SILENT) != 0 or not data_ptr.value:
+                out.extend([(0.0, 0.0)] * n)
+            else:
+                out.extend(unpack_capture_float32_stereo(ctypes.string_at(data_ptr.value, n * 8)))
+    finally:
+        hr_rel = int(rel_buf(cap_ptr, frames.value))
+    if _hr_failed(hr_rel):
+        _raise_wasapi_hr(f"{label} ReleaseBuffer", hr_rel)
+    return True
+
+
+def _read_capture_stereo_frames(
+    cap_ptr: int | None,
+    event: int | None,
+    k32: Any,
+    get_vtable: Callable[[], tuple[Any, Any, Any]],
+    *,
+    timeout_ms: object,
+    label: str,
+    next_pkt_label: str,
+) -> list[tuple[float, float]]:
+    safe_timeout = _validate_capture_timeout_ms(timeout_ms)
+    if not cap_ptr or not event or not k32:
+        return []
+    wait_rc = k32.WaitForSingleObject(event, safe_timeout)
+    if wait_rc is not None and (int(wait_rc) & 0xFFFFFFFF) == WAIT_FAILED:
+        raise WasapiDeviceInvalidatedError(
+            "WASAPI capture WaitForSingleObject failed (WAIT_FAILED)",
+            hresult=AUDCLNT_E_DEVICE_INVALIDATED,
+        )
+    get_next, get_buf, rel_buf = get_vtable()
+    out: list[tuple[float, float]] = []
+    pkt_len, packets, zero_streak = wintypes.UINT(0), 0, 0
+    while packets < _MAX_CAPTURE_PACKETS_PER_READ and len(out) < _MAX_CAPTURE_FRAMES_PER_READ:
+        hr_next = int(get_next(cap_ptr, ctypes.byref(pkt_len)))
+        if _hr_failed(hr_next):
+            _raise_wasapi_hr(next_pkt_label, hr_next)
+        pkt_n = int(pkt_len.value)
+        if pkt_n == 0:
+            break
+        if (
+            out
+            and pkt_n <= _MAX_CAPTURE_PACKET_FRAMES
+            and len(out) + pkt_n > _MAX_CAPTURE_FRAMES_PER_READ
+        ):
+            break
+        before = len(out)
+        if not _drain_capture_packet(cap_ptr, get_buf, rel_buf, out, label=label):
+            break
+        packets += 1
+        zero_streak = (zero_streak + 1) if len(out) == before else 0
+        if zero_streak >= _MAX_CONSECUTIVE_ZERO_FRAME_PACKETS:
+            break
+    return out
 
 
 def inspect_render_mix_format(

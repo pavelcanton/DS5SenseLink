@@ -5,6 +5,9 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+_MAX_RESAMPLE_RATE: int = 768_000
+_MAX_UPSAMPLE_RATIO: int = 1024
+
 
 def _sanitize_stereo(
     frames: Sequence[tuple[float, float]],
@@ -42,11 +45,17 @@ class StereoLinearResampler:
             or isinstance(dst_rate, bool)
             or not isinstance(src_rate, int)
             or not isinstance(dst_rate, int)
-            or src_rate <= 0
-            or dst_rate <= 0
+            or not 0 < src_rate <= _MAX_RESAMPLE_RATE
+            or not 0 < dst_rate <= _MAX_RESAMPLE_RATE
         ):
             raise ValueError(
-                f"src_rate and dst_rate must be positive integers, got ({src_rate}, {dst_rate})"
+                f"src_rate and dst_rate must be integers in (0, {_MAX_RESAMPLE_RATE}], "
+                f"got ({src_rate!r}, {dst_rate!r})"
+            )
+        if dst_rate > src_rate * _MAX_UPSAMPLE_RATIO:
+            raise ValueError(
+                f"Upsampling ratio dst_rate/src_rate exceeds max {_MAX_UPSAMPLE_RATIO}x: "
+                f"({src_rate} -> {dst_rate})"
             )
         self.src_rate = src_rate
         self.dst_rate = dst_rate
@@ -116,19 +125,18 @@ def resample_stereo_linear(
     frames: Sequence[tuple[float, float]], src_rate: int, dst_rate: int
 ) -> list[tuple[float, float]]:
     """Linearly resample stereo float frames when render endpoint rate differs from 48 kHz."""
-    if not isinstance(src_rate, int) or not isinstance(dst_rate, int):
+    if (
+        isinstance(src_rate, bool)
+        or isinstance(dst_rate, bool)
+        or not isinstance(src_rate, int)
+        or not isinstance(dst_rate, int)
+    ):
         raise ValueError(
             f"src_rate and dst_rate must be integers, got ({src_rate!r}, {dst_rate!r})"
         )
     if not frames:
         return []
-    if (
-        isinstance(src_rate, bool)
-        or isinstance(dst_rate, bool)
-        or src_rate <= 0
-        or dst_rate <= 0
-        or src_rate == dst_rate
-    ):
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
         clean_l, clean_r = _sanitize_stereo(frames)
         return list(zip(clean_l, clean_r, strict=True))
     resampler = StereoLinearResampler(src_rate, dst_rate)

@@ -6,7 +6,6 @@ import contextlib
 import ctypes
 import logging
 import math
-import re
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -19,57 +18,43 @@ from dualsense_bridge.audio.wasapi_com import (
     CLSID_MMDEVICE_ENUMERATOR,
     COINIT_MULTITHREADED,
     E_CONSOLE,
+    E_NOTFOUND,
     E_RENDER,
     IID_IMMDEVICE_ENUMERATOR,
+    RPC_E_CHANGED_MODE,
     ComGuid,
     _create_device_enumerator,
+    _hr_failed,
     _load_ole32,
     _vtable_func,
     com_release,
     make_guid,
+    sanitize_audio_error,
 )
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 E_CAPTURE: int = 1
-RPC_E_CHANGED_MODE: int = 0x80010106
-E_NOTFOUND: int = 0x80070490
 IID_IAUDIO_ENDPOINT_VOLUME: ComGuid = make_guid(
     0x5CDF2C82, 0x841E, 0x4546, (0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A)
 )
 
 # Exact Windows SDK COM vtable slots (mmdeviceapi.h / endpointvolume.h)
-IMMDEVICE_ENUMERATOR_GET_DEFAULT_AUDIO_ENDPOINT_SLOT: int = 4
-IMMDEVICE_ACTIVATE_SLOT: int = 3
-IAEV_REGISTER_CONTROL_CHANGE_NOTIFY_SLOT: int = 3
-IAEV_UNREGISTER_CONTROL_CHANGE_NOTIFY_SLOT: int = 4
-IAEV_GET_CHANNEL_COUNT_SLOT: int = 5
-IAEV_SET_MASTER_VOLUME_LEVEL_SLOT: int = 6
-IAEV_SET_MASTER_VOLUME_LEVEL_SCALAR_SLOT: int = 7
-IAEV_GET_MASTER_VOLUME_LEVEL_SLOT: int = 8
-IAEV_GET_MASTER_VOLUME_LEVEL_SCALAR_SLOT: int = 9
-IAEV_SET_CHANNEL_VOLUME_LEVEL_SLOT: int = 10
-IAEV_SET_CHANNEL_VOLUME_LEVEL_SCALAR_SLOT: int = 11
-IAEV_GET_CHANNEL_VOLUME_LEVEL_SLOT: int = 12
-IAEV_GET_CHANNEL_VOLUME_LEVEL_SCALAR_SLOT: int = 13
-IAEV_SET_MUTE_SLOT: int = 14
-IAEV_GET_MUTE_SLOT: int = 15
-IAEV_GET_VOLUME_STEP_INFO_SLOT: int = 16
-IAEV_VOLUME_STEP_UP_SLOT: int = 17
-IAEV_VOLUME_STEP_DOWN_SLOT: int = 18
+IMMDEVICE_ENUMERATOR_GET_DEFAULT_AUDIO_ENDPOINT_SLOT, IMMDEVICE_ACTIVATE_SLOT = 4, 3
+IAEV_REGISTER_CONTROL_CHANGE_NOTIFY_SLOT, IAEV_UNREGISTER_CONTROL_CHANGE_NOTIFY_SLOT = 3, 4
+IAEV_GET_CHANNEL_COUNT_SLOT, IAEV_SET_MASTER_VOLUME_LEVEL_SLOT = 5, 6
+IAEV_SET_MASTER_VOLUME_LEVEL_SCALAR_SLOT, IAEV_GET_MASTER_VOLUME_LEVEL_SLOT = 7, 8
+IAEV_GET_MASTER_VOLUME_LEVEL_SCALAR_SLOT, IAEV_SET_CHANNEL_VOLUME_LEVEL_SLOT = 9, 10
+IAEV_SET_CHANNEL_VOLUME_LEVEL_SCALAR_SLOT, IAEV_GET_CHANNEL_VOLUME_LEVEL_SLOT = 11, 12
+IAEV_GET_CHANNEL_VOLUME_LEVEL_SCALAR_SLOT, IAEV_SET_MUTE_SLOT = 13, 14
+IAEV_GET_MUTE_SLOT, IAEV_GET_VOLUME_STEP_INFO_SLOT = 15, 16
+IAEV_VOLUME_STEP_UP_SLOT, IAEV_VOLUME_STEP_DOWN_SLOT = 17, 18
 
 EndpointBackend = Literal["windows_core_audio", "mock"]
-_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|/(?:Users|home)/)[^\s\"',;:|<>?*()]*", re.IGNORECASE)
-_MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
-_CTRL_RE = re.compile(r"[\x00-\x1F\x7F]+")
 _LONG, _INT, _FLOAT, _BOOL, _VOIDP = (
     ctypes.c_long, ctypes.c_int, ctypes.c_float, wintypes.BOOL, ctypes.c_void_p
 )
-
-
-def _hr_failed(hr: int) -> bool:
-    return (hr & 0x80000000) != 0
 
 
 def _validate_bool(name: str, value: object) -> bool:
@@ -90,14 +75,16 @@ def _validate_finite_float(name: str, value: object) -> float:
     return val
 
 
+validate_bool = _validate_bool
+validate_finite_float = _validate_finite_float
+
+
 def _clamp_scalar(level: float) -> float:
     return 0.0 if level <= 0.0 else (1.0 if level >= 1.0 else level)
 
 
 def _sanitize_error_text(err: BaseException | str, fallback: str = "Audio endpoint error") -> str:
-    raw = err if isinstance(err, str) else str(err)
-    cleaned = _MAC_RE.sub("<mac>", _PATH_RE.sub("<path>", _CTRL_RE.sub(" ", raw))).strip()
-    return cleaned[:180] if cleaned else fallback
+    return sanitize_audio_error(err, fallback=fallback)
 
 
 class _ComCallError(OSError):
@@ -268,6 +255,17 @@ class WindowsEndpointVolumeController:
             self._release_ptr(dev_ptr)
             raise
 
+    def _release_session_ptrs(
+        self, vol_ptr: int | None, dev_ptr: int | None, enum_ptr: int | None
+    ) -> None:
+        try:
+            self._release_ptr(vol_ptr)
+        finally:
+            try:
+                self._release_ptr(dev_ptr)
+            finally:
+                self._release_ptr(enum_ptr)
+
     @contextlib.contextmanager
     def _endpoint_session(self, data_flow: int) -> Iterator[int]:
         if self._platform != "win32":
@@ -284,8 +282,7 @@ class WindowsEndpointVolumeController:
             yield vol_ptr
         finally:
             try:
-                for ptr in (vol_ptr, dev_ptr, enum_ptr):
-                    self._release_ptr(ptr)
+                self._release_session_ptrs(vol_ptr, dev_ptr, enum_ptr)
             finally:
                 if should_uninit:
                     ole32.CoUninitialize()
@@ -415,5 +412,5 @@ __all__ = [
     "IMMDEVICE_ACTIVATE_SLOT", "IMMDEVICE_ENUMERATOR_GET_DEFAULT_AUDIO_ENDPOINT_SLOT",
     "RPC_E_CHANGED_MODE", "AudioEndpointController", "EndpointBackend", "EndpointVolumeStatus",
     "MockAudioEndpointController", "WindowsEndpointVolumeController",
-    "create_default_audio_endpoint_controller",
+    "create_default_audio_endpoint_controller", "validate_bool", "validate_finite_float",
 ]

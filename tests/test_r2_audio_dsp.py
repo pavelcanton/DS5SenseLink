@@ -7,6 +7,7 @@ import base64
 import ctypes
 import gc
 import math
+import os
 import pathlib
 import random
 import statistics
@@ -27,7 +28,14 @@ from dualsense_bridge.audio import playback as pb
 from dualsense_bridge.audio import process_loopback as pl
 from dualsense_bridge.audio import wasapi_com as wc
 from dualsense_bridge.audio import wasapi_ctypes as wct
-from dualsense_bridge.audio.dsp import BiquadFilter, ClickProofMicDsp, MicDspConfig, MicDspTelemetry
+from dualsense_bridge.audio.dsp import (
+    BiquadFilter,
+    ClickProofMicDsp,
+    MicDspConfig,
+    MicDspTelemetry,
+    db_to_linear,
+    linear_to_db,
+)
 from dualsense_bridge.audio.haptics import (
     AudioToHapticsProcessor,
     HapticsConfig,
@@ -1634,3 +1642,1004 @@ def test_r2_auto_usb_replug_no_mock_downgrade_bool_guards_and_e2e_dsp_pipeline(
     )
     tlv = encode_bt_haptics_tlv(vcm[:512])
     assert len(tlv) == 64 and any(b != 0 for b in struct.unpack("<64b", tlv))
+
+
+# =============================================================================
+# Wave 1 Audio Hardening Regression Suite (F-01 .. F-12)
+# =============================================================================
+
+
+class _SpyDllFn:
+    def __init__(self, ret: Any = 0) -> None:
+        self._ret = ret
+        self.argtypes: list[Any] = []
+        self.restype: Any = None
+
+    def __call__(self, *_a: Any) -> Any:
+        return self._ret
+
+
+class _SpyDll:
+    def __getattr__(self, _name: str) -> _SpyDllFn:
+        fn = _SpyDllFn(1)
+        setattr(self, _name, fn)
+        return fn
+
+
+@pytest.mark.unit
+def test_w1_f01_system32_dll_hardening_and_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-01: Every WinDLL call uses LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) & caches unpatched."""
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def _spy_windll(name: str, **kwargs: Any) -> _SpyDll:
+        seen.append((name, dict(kwargs)))
+        return _SpyDll()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        mp.setattr(ctypes, "WinDLL", _spy_windll)
+        wc._load_ole32()
+        wc._bind_kernel32_events()
+        with wc._high_res_timer_scope(1):
+            pass
+        wc.enter_pro_audio_mmcss()
+        wc.leave_pro_audio_mmcss(1)
+        pl._load_mmdevapi()
+        pl._bind_kernel32_toolhelp()
+        pb._load_winmm()
+
+    expected_dlls = ["ole32", "kernel32", "winmm", "avrt", "avrt", "mmdevapi", "kernel32", "winmm"]
+    assert [name for name, _ in seen] == expected_dlls
+    assert all(
+        kw.get("winmode") == wc.LOAD_LIBRARY_SEARCH_SYSTEM32
+        and kw.get("use_last_error") is True
+        for _, kw in seen
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ctypes, "WinDLL", None, raising=False)
+        with pytest.raises(OSError, match="WinDLL unavailable"):
+            wc._load_system_dll("ole32")
+
+    if sys.platform == "win32":
+        d1 = wc._load_system_dll("kernel32")
+        d2 = wc._load_system_dll("kernel32")
+        assert d1 is d2
+
+
+@pytest.mark.unit
+def test_w1_f02_recoverable_usb_endpoint_absence_and_symmetric_wait_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-02: Transient DualSense USB endpoint absence recovers; fatal errors stay fatal."""
+    assert wc._is_recoverable_device_error(
+        wc.WasapiDeviceInvalidatedError("ep", hresult=wc.AUDCLNT_E_ENDPOINT_CREATE_FAILED)
+    )
+    assert wc._is_recoverable_device_error(
+        wc.WasapiDeviceInvalidatedError("nf", hresult=wc.E_NOTFOUND)
+    )
+    assert wc._is_recoverable_device_error(OSError("endpoint 0x8889000F"))
+    assert wc._is_recoverable_device_error(OSError("missing 0x80070490"))
+    assert wc._is_recoverable_device_error(
+        OSError("No active DualSense WASAPI render endpoint (VID_054C&PID_0CE6/0DF2)")
+    )
+    assert not wc._is_recoverable_device_error(OSError("Access denied"))
+    assert not wc._is_recoverable_device_error(OSError("render open boom"))
+    assert not wc._is_recoverable_device_error(RuntimeError("render open boom"))
+
+    ole = _FakeOle32()
+    tracker: list[_MemComObj] = []
+    enum_o = _MemComObj(tracker, {})
+    ole.enum_factory = _const(enum_o.ptr)
+    with monkeypatch.context() as mp:
+        mp.setattr(wct, "_load_ole32", _const(ole))
+        mp.setattr(wct, "enumerate_wasapi_render_endpoints", list)
+        with pytest.raises(wc.WasapiDeviceInvalidatedError, match="No active DualSense") as ei:
+            wct.Win32WasapiDualSenseRender().open()
+        assert ei.value.hresult == wc.E_NOTFOUND
+    assert enum_o.refcount == 0 and ole.couninit_calls == 1
+
+    # Yield-resume transient E_NOTFOUND / ENDPOINT_CREATE_FAILED recovers without dying
+    attempts = [0]
+    sinks: list[_ScriptUsbRender] = []
+
+    def _flaky_sink() -> _ScriptUsbRender:
+        idx = attempts[0]
+        attempts[0] += 1
+        err: Exception | None = None
+        if idx == 0:
+            err = wc.WasapiDeviceInvalidatedError(
+                "No active DualSense WASAPI render endpoint", hresult=wc.E_NOTFOUND
+            )
+        elif idx == 1:
+            err = wc.WasapiDeviceInvalidatedError(
+                "create failed", hresult=wc.AUDCLNT_E_ENDPOINT_CREATE_FAILED
+            )
+        s = _ScriptUsbRender(open_exc=err)
+        sinks.append(s)
+        return s
+
+    w = ls.LiveAudioHapticsWorker(
+        capture_factory=lambda: _ScriptCapture([[(0.3, -0.3)] * 64], repeat_empty=False),
+        usb_render_factory=_flaky_sink,
+    )
+    w._reconnect_backoff_min_s = 0.01
+    w._reconnect_backoff_max_s = 0.02
+    w.set_paused(True, reason="native_usb_yield")
+    w.start(sink_mode="usb_4ch", connection_mode="usb")
+    assert _wait_until(lambda: w.get_status().running and w.get_status().paused)
+    w.set_paused(False)
+    assert _wait_until(lambda: len(sinks) >= 3 and sinks[-1].frames_written > 0)
+    assert w.get_status().running and not w.get_status().reconnecting
+    w.stop()
+
+    # Fatal "Access denied" still stops the worker
+    w_fatal = ls.LiveAudioHapticsWorker(
+        capture_factory=lambda: _ScriptCapture([], repeat_empty=True),
+        usb_render_factory=lambda: _ScriptUsbRender(open_exc=OSError("Access denied")),
+    )
+    w_fatal.start(sink_mode="usb_4ch", connection_mode="usb")
+    assert _wait_until(lambda: not w_fatal.get_status().running)
+    assert w_fatal.get_status().last_error == "Access denied"
+    w_fatal.stop()
+
+    # Symmetric _should_wait_for_hardware guard for usb_4ch
+    w_guard = ls.LiveAudioHapticsWorker()
+    w_guard._requested_sink_mode = "usb_4ch"
+    w_guard._transport_connected = True
+    w_guard._connection_mode = "bluetooth"
+    assert w_guard._should_wait_for_hardware("usb_4ch") is True
+    w_guard._connection_mode = "usb"
+    assert w_guard._should_wait_for_hardware("usb_4ch") is False
+    w_guard._connection_mode = "bluetooth"
+    w_guard._usb_render_factory = _ScriptUsbRender
+    assert w_guard._should_wait_for_hardware("usb_4ch") is False
+
+
+@pytest.mark.unit
+def test_w1_f03_capture_timeout_validation_wait_failed_and_empty_read_throttle() -> None:
+    """F-03: Strict timeout_ms DWORD guard, WAIT_FAILED invalidation, & MMCSS anti-spin."""
+    for cap_obj in (wct.Win32WasapiLoopbackCapture(), pl.Win32ProcessLoopbackCapture(100)):
+        for bad_t in (0xFFFFFFFF, 1 << 32, 60_001, True, False, 1.5, "10"):
+            with pytest.raises(ValueError, match="timeout_ms"):
+                cap_obj.read_stereo_frames(timeout_ms=bad_t)  # type: ignore[arg-type]
+
+    # WAIT_FAILED raises WasapiDeviceInvalidatedError; None return stays mock-compatible; <=0 -> 1
+    tracker: list[_MemComObj] = []
+    for is_proc in (False, True):
+        cli, cap_c, _ = _build_capture_com(tracker, lambda: 0, lambda *_a: 0)
+        seen_t: list[int] = []
+        rc_box: list[Any] = [wc.WAIT_FAILED]
+        k32 = _FakeK32()
+
+        def _wait(_h: int, ms: int, box: list[Any] = rc_box, log: list[int] = seen_t) -> Any:
+            log.append(ms)
+            return box[0]
+
+        k32_dyn: Any = k32
+        k32_dyn.WaitForSingleObject = _wait
+        ole = _FakeOle32()
+        cap: Any = (
+            pl.Win32ProcessLoopbackCapture(101, _platform="win32")
+            if is_proc
+            else wct.Win32WasapiLoopbackCapture()
+        )
+        cap._ole32, cap._k32, cap._co_init = ole, k32, True
+        cap._client, cap._capture, cap._event = cli.ptr, cap_c.ptr, k32.CreateEventW()
+        with pytest.raises(wc.WasapiDeviceInvalidatedError) as ei:
+            cap.read_stereo_frames(timeout_ms=10)
+        assert ei.value.hresult == wc.AUDCLNT_E_DEVICE_INVALIDATED
+        rc_box[0] = None
+        assert cap.read_stereo_frames(timeout_ms=0) == []
+        assert cap.read_stereo_frames(timeout_ms=-5) == []
+        assert seen_t[-2:] == [1, 1]
+        cap.close()
+
+    # Fast empty-read capture does NOT spin (>1000 iter/50ms) and paces silent post-mix detents
+    read_count = [0]
+
+    class _InstantEmptyCap(_ScriptCapture):
+        def read_stereo_frames(self, timeout_ms: int = 10) -> _Frames:
+            _ = timeout_ms
+            read_count[0] += 1
+            return []
+
+    mix_count = [0]
+
+    def _detent_mix(vcm: _Frames) -> _Frames:
+        mix_count[0] += 1
+        vcm[0] = (0.5, -0.5)
+        return vcm
+
+    w = ls.LiveAudioHapticsWorker(
+        capture_factory=lambda: _InstantEmptyCap([]), vcm_post_mixer=_detent_mix
+    )
+    w.start(sink_mode="mock")
+    time.sleep(0.055)
+    # Trigger a reconfig so _worker_loop clears ctx.wake alongside ctx.reconfig
+    w.set_capture_factory(lambda: _InstantEmptyCap([]))
+    time.sleep(0.055)
+    w.stop()
+    assert read_count[0] < 60, f"Empty-read capture spun too fast: {read_count[0]}"
+    assert 1 <= mix_count[0] <= 14, f"Silent post-mix blasted too fast: {mix_count[0]}"
+
+
+@pytest.mark.unit
+def test_w1_f04_deferred_com_activation_caller_thread_and_error_cleanup() -> None:
+    """F-04: GetActivateResult runs on caller thread (not OS MTA callback thread) + zero leaks."""
+    with pytest.raises(ValueError, match="defer_result_read"):
+        pl.ComActivationCompletionHandler(defer_result_read=1)  # type: ignore[arg-type]
+
+    tracker: list[_MemComObj] = []
+    # Standalone read_deferred_result: null op, failed act_hr with leaked unk, BaseException leak
+    h_std = pl.ComActivationCompletionHandler(defer_result_read=True)
+    assert h_std.read_deferred_result(0) == (pl._E_POINTER, None)
+    leaked_a = _MemComObj(tracker, {})
+
+    def _fail_act_with_unk(_s: int, hp: Any, up: Any) -> int:
+        ctypes.cast(hp, _P(_LONG)).contents.value = _E_FAIL
+        return _set_ptr(up, leaked_a.ptr, 0)
+
+    op_fail = _MemComObj(
+        tracker, {3: (_WFN(_LONG, _VOIDP, _P(_LONG), _P(_VOIDP)), _fail_act_with_unk)}
+    )
+    assert h_std.read_deferred_result(op_fail.ptr) == (_E_FAIL, None)
+    assert leaked_a.refcount == 0
+    wc.com_release(op_fail.ptr)
+    assert h_std.release() == 0
+
+    leaked_ki = _MemComObj(tracker, {})
+
+    def _ki_res(_p: int, slot: int, *_a: Any) -> Any:
+        if slot == 3:
+            def _fn(_op: int, hp: Any, up: Any) -> int:
+                ctypes.cast(hp, _P(_LONG)).contents.value = 0
+                _set_ptr(up, leaked_ki.ptr)
+                raise KeyboardInterrupt("deferred abort")
+
+            return _fn
+        return wc._vtable_func(_p, slot, *_a)
+
+    h_ki = pl.ComActivationCompletionHandler(_vtable_resolver=_ki_res, defer_result_read=True)
+    with pytest.raises(KeyboardInterrupt, match="deferred abort"):
+        h_ki.read_deferred_result(0x1234)
+    assert leaked_ki.refcount == 0 and h_ki.release() == 0
+
+    # Verify Win32ProcessLoopbackCapture calls GetActivateResult on CALLER thread, not callback!
+    caller_tid = threading.get_ident()
+    callback_tids: list[int] = []
+    get_res_tids: list[int] = []
+    cli_o, cap_o, _ = _build_capture_com(tracker, lambda: 0, lambda *_a: 0)
+    init_fn = _WFN(
+        _LONG, _VOIDP, _INT, _DWORD, ctypes.c_int64, ctypes.c_int64, _VOIDP, _VOIDP
+    )
+    guid_fn = _WFN(_LONG, _VOIDP, _P(wc.ComGuid), _P(_VOIDP))
+    cli_init_o = _MemComObj(
+        tracker,
+        {
+            3: (init_fn, lambda *_a: 0),
+            10: (_WFN(_LONG, _VOIDP), lambda _s: 0),
+            11: (_WFN(_LONG, _VOIDP), lambda _s: 0),
+            13: (_WFN(_LONG, _VOIDP, _VOIDP), lambda _s, _e: 0),
+            14: (guid_fn, lambda _s, _i, p: _set_ptr(p, cap_o.ptr)),
+        },
+    )
+    unk_o = _MemComObj(
+        tracker,
+        {0: (guid_fn, lambda _s, _i, p: _set_ptr(p, cli_init_o.ptr))},
+    )
+
+    def _get_res(_s: int, hp: Any, up: Any) -> int:
+        get_res_tids.append(threading.get_ident())
+        ctypes.cast(hp, _P(_LONG)).contents.value = 0
+        return _set_ptr(up, unk_o.ptr, 0)
+
+    op_o = _MemComObj(tracker, {3: (_WFN(_LONG, _VOIDP, _P(_LONG), _P(_VOIDP)), _get_res)})
+    bg_threads: list[threading.Thread] = []
+
+    def _act_async(_dev: str, _riid: Any, _pv: Any, h_ptr: int, out_op: Any) -> int:
+        _set_ptr(out_op, op_o.ptr)
+        wc._vtable_func(h_ptr, 1, _ULONG)(h_ptr)
+        wc._vtable_func(op_o.ptr, 1, _ULONG)(op_o.ptr)
+
+        def _bg() -> None:
+            callback_tids.append(threading.get_ident())
+            try:
+                wc._vtable_func(h_ptr, 3, _LONG, _VOIDP)(h_ptr, op_o.ptr)
+            finally:
+                wc._vtable_func(op_o.ptr, 2, _ULONG)(op_o.ptr)
+                wc._vtable_func(h_ptr, 2, _ULONG)(h_ptr)
+
+        t = threading.Thread(target=_bg, daemon=True)
+        bg_threads.append(t)
+        t.start()
+        return 0
+
+    ole, k32 = _FakeOle32(), _FakeK32()
+    mm = type("_MM", (), {"ActivateAudioInterfaceAsync": staticmethod(_act_async)})()
+    with pl.Win32ProcessLoopbackCapture(
+        4242, os_build=26300, _platform="win32",
+        _ole32_loader=_const(ole), _k32_loader=_const(k32), _mmdevapi_loader=_const(mm),
+    ) as cap:
+        cap.open()
+    for t in bg_threads:
+        t.join(timeout=2.0)
+    wc.com_release(cli_o.ptr)
+    assert callback_tids and callback_tids[0] != caller_tid
+    assert get_res_tids == [caller_tid]
+    assert all(o.refcount == 0 for o in tracker)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 11 live Core Audio smoke test")
+def test_w1_f04_live_win11_mta_sta_process_loopback_and_endpoint_volume() -> None:
+    """F-04 Live Win11: Process loopback works on BOTH MTA & STA threads + EndpointVolume."""
+    if not pl.is_process_loopback_supported():
+        pytest.skip("Host Windows build < 20348")
+    errs: list[tuple[str, BaseException]] = []
+
+    def _run_apartment(label: str, coinit_flag: int) -> None:
+        ole32 = wc._load_ole32()
+        hr = int(ole32.CoInitializeEx(None, coinit_flag))
+        try:
+            with pl.Win32ProcessLoopbackCapture(os.getpid()) as cap:
+                cap.open()
+                frames = cap.read_stereo_frames(timeout_ms=15)
+                assert isinstance(frames, list)
+        except BaseException as exc:
+            errs.append((label, exc))
+        finally:
+            if not wc._hr_failed(hr):
+                ole32.CoUninitialize()
+
+    for lbl, flag in (("MTA", wc.COINIT_MULTITHREADED), ("STA", 0x2)):
+        th = threading.Thread(target=_run_apartment, args=(lbl, flag))
+        th.start()
+        th.join(timeout=5.0)
+        assert not th.is_alive()
+    assert not errs, f"Live Win11 apartment failures: {errs}"
+
+    st = ev.WindowsEndpointVolumeController().get_status()
+    assert st.backend == "windows_core_audio"
+    assert isinstance(st.to_dict(), dict)
+
+
+@pytest.mark.unit
+def test_w1_f05_cleanup_fault_isolation_baseexception_and_argumenterror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-05: Fault in releasing resource A never skips resource B or leaves handler pinned."""
+    # 1. com_release suppresses non-OSError/ValueError exceptions (RuntimeError, ArgumentError)
+    for exc in (RuntimeError("com rel"), ctypes.ArgumentError("bad ptr")):
+        with monkeypatch.context() as mp:
+            mp.setattr(wc, "_vtable_func", lambda *_a, e=exc: (_ for _ in ()).throw(e))
+            wc.com_release(0x1234)
+
+    # 2. _close_backends isolates usb_render.close() ArgumentError/KeyboardInterrupt from cap.close
+    for exc_obj in (ctypes.ArgumentError("arg"), KeyboardInterrupt("kb")):
+        cap = _ScriptCapture([])
+        ren = _ScriptUsbRender()
+        def _raise_close(err: BaseException = exc_obj) -> None:
+            raise err
+
+        ren_dyn: Any = ren
+        ren_dyn.close = _raise_close
+        w = ls.LiveAudioHapticsWorker()
+        with pytest.raises(type(exc_obj)):
+            w._close_backends(cap, ren)
+        assert cap.close_count == 1
+
+    # 3. _activate_loopback_client & _stop_and_release_com isolate BaseException & unpin handler
+    tracker: list[_MemComObj] = []
+    u_a, u_b = _MemComObj(tracker, {}), _MemComObj(tracker, {})
+    rel_seen: list[int | None] = []
+
+    def _ki_releaser(ptr: int | None) -> None:
+        rel_seen.append(ptr)
+        if ptr == u_a.ptr:
+            wc.com_release(ptr)
+            raise KeyboardInterrupt("release A abort")
+        wc.com_release(ptr)
+
+    cap_pl = pl.Win32ProcessLoopbackCapture(777, _releaser=_ki_releaser)
+    h = pl.ComActivationCompletionHandler(_releaser=_ki_releaser)
+    with pytest.raises(KeyboardInterrupt, match="release A abort"):
+        cap_pl._cleanup_activation(h, u_a.ptr, u_b.ptr)
+    assert u_a.refcount == 0 and u_b.refcount == 0 and h.refcount == 0
+    with pl._PIN_LOCK:
+        assert h.com_ptr not in pl._PINNED_HANDLERS
+
+    c1, c2 = _MemComObj(tracker, {}), _MemComObj(tracker, {})
+
+    def _ki_stop_rel(ptr: int | None) -> None:
+        if ptr == c2.ptr:
+            wc.com_release(ptr)
+            raise KeyboardInterrupt("cap rel abort")
+        wc.com_release(ptr)
+
+    cap_pl2 = pl.Win32ProcessLoopbackCapture(778, _releaser=_ki_stop_rel)
+    with pytest.raises(KeyboardInterrupt, match="cap rel abort"):
+        cap_pl2._stop_and_release_com(c1.ptr, c2.ptr)
+    assert c1.refcount == 0 and c2.refcount == 0
+
+
+@pytest.mark.unit
+def test_w1_f06_com_thread_affinity_couninit_guard_and_context_managers() -> None:
+    """F-06: Cross-thread close() never calls CoUninitialize() on wrong thread; `with` closes."""
+    tracker: list[_MemComObj] = []
+
+    def _close_in_other_thread(obj: Any) -> None:
+        err: list[BaseException] = []
+
+        def _bg() -> None:
+            try:
+                obj.close()
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=_bg)
+        t.start()
+        t.join(timeout=2.0)
+        assert not err
+
+    # 1. Win32WasapiLoopbackCapture cross-thread close + context manager
+    ole1, k32_1 = _FakeOle32(), _FakeK32()
+    cli1, cap1, _ = _build_capture_com(tracker, lambda: 0, lambda *_a: 0)
+    c_wasapi = wct.Win32WasapiLoopbackCapture()
+    c_wasapi._ole32, c_wasapi._k32, c_wasapi._co_init = ole1, k32_1, True
+    c_wasapi._co_init_tid = threading.get_ident()
+    c_wasapi._client, c_wasapi._capture, c_wasapi._event = cli1.ptr, cap1.ptr, k32_1.CreateEventW()
+    _close_in_other_thread(c_wasapi)
+    assert ole1.couninit_calls == 0 and not c_wasapi._co_init and c_wasapi._co_init_tid is None
+    assert cli1.refcount == 0 and cap1.refcount == 0 and not k32_1.open_handles
+
+    with wct.Win32WasapiLoopbackCapture() as ctx_cap:
+        assert isinstance(ctx_cap, wct.Win32WasapiLoopbackCapture)
+
+    # 2. Win32WasapiDualSenseRender cross-thread close + context manager
+    ole2 = _FakeOle32()
+    cli2 = _MemComObj(tracker, {11: (_WFN(_LONG, _VOIDP), lambda _s: 0)})
+    ren2 = _MemComObj(tracker, {})
+    r_wasapi = wct.Win32WasapiDualSenseRender()
+    r_wasapi._ole32, r_wasapi._co_init = ole2, True
+    r_wasapi._co_init_tid = threading.get_ident()
+    r_wasapi._client, r_wasapi._render = cli2.ptr, ren2.ptr
+    _close_in_other_thread(r_wasapi)
+    assert ole2.couninit_calls == 0 and not r_wasapi._co_init and r_wasapi._co_init_tid is None
+    assert cli2.refcount == 0 and ren2.refcount == 0
+
+    with wct.Win32WasapiDualSenseRender() as ctx_ren:
+        assert isinstance(ctx_ren, wct.Win32WasapiDualSenseRender)
+
+    # 3. Win32ProcessLoopbackCapture cross-thread close
+    ole3, k32_3 = _FakeOle32(), _FakeK32()
+    cli3, cap3, _ = _build_capture_com(tracker, lambda: 0, lambda *_a: 0)
+    c_proc = pl.Win32ProcessLoopbackCapture(505, _platform="win32")
+    c_proc._ole32, c_proc._k32, c_proc._co_init = ole3, k32_3, True
+    c_proc._co_init_tid = threading.get_ident()
+    c_proc._client, c_proc._capture, c_proc._event = cli3.ptr, cap3.ptr, k32_3.CreateEventW()
+    _close_in_other_thread(c_proc)
+    assert ole3.couninit_calls == 0 and not c_proc._co_init and c_proc._co_init_tid is None
+    assert cli3.refcount == 0 and cap3.refcount == 0 and not k32_3.open_handles
+
+
+@pytest.mark.unit
+def test_w1_f07_pack_render_strict_validation_and_memmove_exact_size_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-07: pack_render_frames validates channels/format/gain; write_frames checks exact bytes."""
+    st = [(0.5, -0.5)]
+    vcm = [(0.25, -0.25)]
+    for bad_ch in (True, False, 3, 33, 4.5):
+        with pytest.raises(ValueError, match=">= 4 channels"):
+            wct.pack_render_frames(
+                st, vcm, wc.WasapiRenderFormat(bad_ch, 48_000, 32, "float32")  # type: ignore[arg-type]
+            )
+    for bad_fmt in ("int24", "", "u8"):
+        with pytest.raises(ValueError, match="sample_format"):
+            wct.pack_render_frames(
+                st, vcm, wc.WasapiRenderFormat(4, 48_000, 16, bad_fmt)  # type: ignore[arg-type]
+            )
+    for bad_gain in (True, False, "0.5", 10**400):
+        with pytest.raises(ValueError, match="speaker_gain"):
+            wct.pack_render_frames(
+                st, vcm, wc.WasapiRenderFormat(4, 48_000, 32, "float32"),
+                speaker_gain=bad_gain,  # type: ignore[arg-type]
+            )
+    # Valid gain > 1.0 stays accepted; <= 0 or non-finite clamps to 0.0
+    ok_hi = wct.pack_render_frames(
+        [(0.5, -0.5)], [(0.25, -0.25)], wc.WasapiRenderFormat(4, 48_000, 32, "float32"),
+        speaker_gain=2.0,
+    )
+    assert struct.unpack("<4f", ok_hi) == pytest.approx((1.0, -1.0, 0.25, -0.25))
+    nan_g = wct.pack_render_frames(
+        [(0.5, -0.5)], [(0.25, -0.25)], wc.WasapiRenderFormat(4, 48_000, 16, "pcm16"),
+        speaker_gain=float("nan"),
+    )
+    assert struct.unpack("<4h", nan_g)[:2] == (0, 0)
+
+    # write_frames rejects payload byte mismatch BEFORE ctypes.memmove & releases 0 frames
+    released: list[int] = []
+    dst_buf = ctypes.create_string_buffer(64)
+    ren = wct.Win32WasapiDualSenseRender()
+    ren._client = 1
+    ren._render = 2
+    ren._buf_frames = 64
+    ren._fmt = wc.WasapiRenderFormat(4, 48_000, 16, "float32")  # 16-bit vs float32 mismatch!
+    def _fake_pad(_c: int, pad_p: Any) -> int:
+        ctypes.cast(pad_p, _P(_UINT)).contents.value = 0
+        return 0
+
+    def _fake_rel(_r: int, n: int, _f: int) -> int:
+        released.append(int(n))
+        return 0
+
+    ren._fn_get_pad = _fake_pad
+    ren._fn_get_buf = lambda _r, _n, dp: _set_ptr(dp, ctypes.addressof(dst_buf), 0)
+    ren._fn_rel_buf = _fake_rel
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ctypes, "memmove", lambda *_a: (_ for _ in ()).throw(AssertionError("memmove called"))
+        )
+        with pytest.raises(OSError, match="payload byte mismatch"):
+            ren.write_frames(st, vcm, speaker_gain=0.5)
+    assert released == [0]
+
+
+@pytest.mark.unit
+def test_w1_f08_start_concurrent_reconfigure_race_and_connected_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-08: Concurrent reconfigure_transport during start() is preserved; connected=False waits."""
+    w_bad = ls.LiveAudioHapticsWorker()
+    for bad_conn in (1, 0, "true", None):
+        with pytest.raises(ValueError, match="connected"):
+            w_bad.start(sink_mode="mock", connected=bad_conn)  # type: ignore[arg-type]
+
+    # 1. start(connected=False) starts in reconnecting without opening hardware, wakes on reconnect
+    caps: list[_ScriptCapture] = []
+    rens: list[_ScriptUsbRender] = []
+
+    def _mk_c() -> _ScriptCapture:
+        c = _ScriptCapture([[(0.3, -0.3)] * 64], repeat_empty=False)
+        caps.append(c)
+        return c
+
+    def _mk_r() -> _ScriptUsbRender:
+        r = _ScriptUsbRender()
+        rens.append(r)
+        return r
+
+    w1 = ls.LiveAudioHapticsWorker(capture_factory=_mk_c, usb_render_factory=_mk_r)
+    w1._reconnect_backoff_min_s = 0.01
+    st0 = w1.start(sink_mode="usb_4ch", connection_mode="usb", connected=False)
+    assert st0.running and st0.reconnecting and st0.paused
+    assert st0.pause_reason == "device_reconnecting"
+    time.sleep(0.03)
+    assert not caps and not rens
+    w1.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=True)
+    assert _wait_until(lambda: bool(rens) and rens[-1].frames_written > 0)
+    w1.stop()
+
+    # 2. Concurrent reconfigure_transport(connected=False) inside start()'s _resolve_sink_mode
+    in_enum = threading.Event()
+    go_enum = threading.Event()
+    caps2: list[_ScriptCapture] = []
+
+    def _slow_enum() -> list[wc.WasapiEndpointDescriptor]:
+        in_enum.set()
+        go_enum.wait(2.0)
+        return [wc.WasapiEndpointDescriptor("ep1", "DualSense", "vid_054c&pid_0ce6", True)]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ls, "enumerate_wasapi_render_endpoints", _slow_enum)
+        def _mk_c2() -> _ScriptCapture:
+            c2 = _ScriptCapture([])
+            caps2.append(c2)
+            return c2
+
+        w2 = ls.LiveAudioHapticsWorker(capture_factory=_mk_c2)
+        w2._reconnect_backoff_min_s = 0.01
+        starter = threading.Thread(
+            target=lambda: w2.start(sink_mode="auto", connection_mode="usb", connected=True)
+        )
+        starter.start()
+        assert in_enum.wait(2.0)
+        w2.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=False)
+        go_enum.set()
+        starter.join(timeout=2.0)
+        time.sleep(0.03)
+        st2 = w2.get_status()
+        assert st2.running and st2.reconnecting and st2.pause_reason == "device_reconnecting"
+        assert not caps2
+        w2.stop()
+
+    # 3. Concurrent reconfigure_transport(bluetooth, connected=True) during start() derives bt_0x32
+    in_enum2 = threading.Event()
+    go_enum2 = threading.Event()
+    bt = _ScriptBtSink()
+
+    def _slow_enum2() -> list[wc.WasapiEndpointDescriptor]:
+        in_enum2.set()
+        go_enum2.wait(2.0)
+        return []
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ls, "enumerate_wasapi_render_endpoints", _slow_enum2)
+        w3 = ls.LiveAudioHapticsWorker(
+            capture_factory=lambda: _ScriptCapture([[(0.4, -0.4)] * 512], repeat_empty=False)
+        )
+        w3._reconnect_backoff_min_s = 0.01
+        starter2 = threading.Thread(
+            target=lambda: w3.start(sink_mode="auto", connection_mode="usb", connected=True)
+        )
+        starter2.start()
+        assert in_enum2.wait(2.0)
+        w3.reconfigure_transport(connection_mode="bluetooth", bt_sink=bt, connected=True)
+        go_enum2.set()
+        starter2.join(timeout=2.0)
+        assert _wait_until(lambda: w3.get_status().sink_mode == "bt_0x32" and bool(bt.payloads))
+        w3.stop()
+
+
+@pytest.mark.unit
+def test_w1_f09_unified_768khz_render_sample_rate_resampling() -> None:
+    """F-09: 384 kHz and 768 kHz render endpoints resample cleanly in live_stream & channel_test."""
+    src = [(0.25, -0.25)] * 100
+    for hi_sr, mult in ((384_000, 8), (768_000, 16)):
+        sink_ls = _ScriptUsbRender(sample_rate=hi_sr)
+        w = ls.LiveAudioHapticsWorker()
+        wrote_ls = w._write_usb_render(sink_ls, src, src, 0.0)
+        assert wrote_ls >= (len(src) - 1) * mult
+
+        sink_ct = _ScriptUsbRender(sample_rate=hi_sr)
+        wrote_ct, _ = ct.play_usb_4ch_burst(
+            src,
+            src,
+            source_sample_rate=48_000,
+            usb_render_factory=_const(sink_ct),
+            drain_tail=False,
+        )
+        assert wrote_ct == len(src) * mult
+
+    # > 768 kHz falls back cleanly to 48 kHz in channel_test as well
+    sink_over = _ScriptUsbRender(sample_rate=768_001)
+    wrote_over, _ = ct.play_usb_4ch_burst(
+        src, src, source_sample_rate=48_000, usb_render_factory=_const(sink_over), drain_tail=False
+    )
+    assert wrote_over == len(src)
+
+
+@pytest.mark.unit
+def test_w1_f10_deslop_buffer_frames_biquad_public_api_and_ast_zero_field_leak() -> None:
+    """F-10: buffer_frames property, BiquadFilter public API, zero field-leak in haptics.py."""
+    ren = wct.Win32WasapiDualSenseRender()
+    assert ren.buffer_frames == 0
+    ren._buf_frames = 960
+    assert ren.buffer_frames == 960
+    assert ct._compute_usb_tail_cap_s(ren, 48_000) == pytest.approx(0.02)
+
+    class _PubBufSink(_ScriptUsbRender):
+        buffer_frames = 4800
+
+    assert ct._compute_usb_tail_cap_s(_PubBufSink(), 48_000) == pytest.approx(0.10)
+    ren._buf_frames = 0
+    assert ct._compute_usb_tail_cap_s(ren, 48_000) == pytest.approx(0.03)
+
+    # Public BiquadFilter API & endpoint_volume public validator aliases
+    coeffs = BiquadFilter.butterworth_coeffs(160.0, 48_000, highpass=False)
+    assert coeffs == BiquadFilter._butterworth_coeffs(160.0, 48_000, highpass=False)
+    lpf_l = BiquadFilter.butterworth_lowpass(160.0, 48_000)
+    lpf_r = BiquadFilter.butterworth_lowpass(160.0, 48_000)
+    assert lpf_l.coefficients == coeffs and lpf_l.state == (0.0, 0.0)
+    lpf_l.set_state(0.1, -0.2)
+    assert lpf_l.state == (0.1, -0.2)
+    lpf_l.reset()
+    out_pair = BiquadFilter.filter_stereo_pair(lpf_l, lpf_r, [(0.5, -0.5)] * 16)
+    assert len(out_pair) == 16 and lpf_l.state != (0.0, 0.0)
+    assert ev.validate_bool("flag", True) is True
+    assert ev.validate_finite_float("val", 0.5) == 0.5
+    assert {"validate_bool", "validate_finite_float"}.issubset(set(ev.__all__))
+
+    # AST check: ZERO private BiquadFilter attribute access in haptics.py
+    forbidden_attrs = {"_b0", "_b1", "_b2", "_a1", "_a2", "_z1", "_z2", "_butterworth_coeffs"}
+    hap_tree = ast.parse(
+        pathlib.Path("src/dualsense_bridge/audio/haptics.py").read_text(encoding="utf-8")
+    )
+    leaked = [
+        node.attr
+        for node in ast.walk(hap_tree)
+        if isinstance(node, ast.Attribute) and node.attr in forbidden_attrs
+    ]
+    assert not leaked, f"Private BiquadFilter attributes leaked in haptics.py: {leaked}"
+
+    # AST check: process_loopback.py does not import wasapi_ctypes
+    pl_tree = ast.parse(
+        pathlib.Path("src/dualsense_bridge/audio/process_loopback.py").read_text(encoding="utf-8")
+    )
+    pl_mods = {
+        node.module or ""
+        for node in ast.walk(pl_tree)
+        if isinstance(node, ast.ImportFrom)
+    }
+    assert "dualsense_bridge.audio.wasapi_ctypes" not in pl_mods
+
+
+@pytest.mark.unit
+def test_w1_f11_sharp_edges_numeric_hygiene_and_subnormal_flush() -> None:
+    """F-11: Strict bool/overflow/upsample/format guards, NaN motor -> 0, zero subnormals."""
+    # resampler.py bool rejection + upsample ratio cap + huge int ValueError
+    for a, b in ((True, 48_000), (48_000, False)):
+        with pytest.raises(ValueError):
+            resample_stereo_linear([(0.1, -0.1)], a, b)
+        with pytest.raises(ValueError):
+            resample_stereo_linear([], a, b)
+    for bad_sr, bad_dr in ((1, 768_000), (48_000, 768_001), (48_000, 10**400), (10**400, 48_000)):
+        with pytest.raises(ValueError):
+            StereoLinearResampler(bad_sr, bad_dr)
+
+    # dsp.py Butterworth sample_rate upper bound + huge ints + db_to_linear/linear_to_db overflow
+    for bad_cf, bad_sr in ((100.0, 768_001), (100.0, 10**400), (10**400, 48_000)):
+        with pytest.raises(ValueError):
+            BiquadFilter.butterworth_lowpass(bad_cf, bad_sr)
+    assert db_to_linear(10**400) == 1e300
+    assert db_to_linear(-(10**400)) == 0.0
+    assert db_to_linear(-6300.0) == 0.0 and not _is_sub(db_to_linear(-6300.0))
+    assert linear_to_db(10**400) == -120.0
+
+    # haptics.py upper caps + motor/gain validation + NaN motor silence + zero subnormals
+    with pytest.raises(ValueError):
+        HapticsConfig(speaker_passthrough_gain=1e308)
+    with pytest.raises(ValueError):
+        HapticsConfig(rumble_vcm_gain=1e308)
+    max_cfg = HapticsConfig(speaker_passthrough_gain=16.0, rumble_vcm_gain=16.0)
+    assert max_cfg.rumble_vcm_gain == 16.0
+
+    synth = RumbleToVcmSynthesizer(48_000)
+    assert synth.synthesize(16, float("nan"), 0) == [(0.0, 0.0)] * 16  # type: ignore[arg-type]
+    assert synth.synthesize(16, 0, float("inf")) == [(0.0, 0.0)] * 16  # type: ignore[arg-type]
+    assert synth.synthesize(16, -5, -1) == [(0.0, 0.0)] * 16
+    bad_synth_calls: tuple[Callable[[], Any], ...] = (
+        lambda: synth.synthesize(True, 100, 100),
+        lambda: synth.synthesize(8, True, 0),
+        lambda: synth.synthesize(8, 10**400, 0),
+        lambda: synth.synthesize(8, 100, 100, gain=True),
+        lambda: synth.synthesize(8, 100, 100, gain=10**400),
+    )
+    for bad_call in bad_synth_calls:
+        with pytest.raises(ValueError):
+            bad_call()
+
+    tiny_r = synth.synthesize(32, 255, 255, gain=1e-305)
+    assert all(not _is_sub(a) and not _is_sub(b) for a, b in tiny_r)
+    for mode in ("standard", "transient_center_duck"):
+        p_tiny = AudioToHapticsProcessor(HapticsConfig(haptics_mode=mode, haptics_gain=1e-305))
+        out_tiny = p_tiny.process_to_vcm_stereo([(0.5, -0.5)] * 32)
+        assert all(not _is_sub(a) and not _is_sub(b) for a, b in out_tiny)
+
+    # wasapi_com.py build_capture_float32_format validation
+    for sr, ch in ((0, 2), (48_000, 0), (True, 2), (48_000, True), (768_001, 2), (48_000, 33)):
+        with pytest.raises(ValueError):
+            wc.build_capture_float32_format(sr, ch)
+
+
+@pytest.mark.unit
+def test_w1_f12_zero_pii_sanitize_audio_error_and_wiring() -> None:
+    """F-12: sanitize_audio_error scrubs paths/spaces/UNC/POSIX/PnP/MAC/BiDi, preserves prose."""
+    cases: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+        (
+            r"Load C:\Users\John Doe\AppData\Local\foo.dll failed",
+            ("John", "Doe", "AppData", "foo.dll"),
+            ("<path>", "Load", "failed"),
+        ),
+        (
+            r'Open "C:\Users\John Doe\my audio.wav" error',
+            ("John", "Doe", "my audio.wav"),
+            ('"<path>"', "Open", "error"),
+        ),
+        (
+            r"Share \\fileserver\user share\John Doe\clip.dll offline",
+            ("fileserver", "John", "clip.dll"),
+            ("<path>", "Share", "offline"),
+        ),
+        (
+            "Posix /Users/John Doe/Library/a.so and /home/jane doe/cfg.ini",
+            ("John", "jane", "a.so", "cfg.ini"),
+            ("<path>", "Posix"),
+        ),
+        (
+            r"PnP HID#VID_054C&PID_0CE6#7&1234 USB#VID_054C&PID_0DF2#1 BTHENUM\Dev_1234",
+            ("VID_054C", "BTHENUM", "1234"),
+            ("<path>", "PnP"),
+        ),
+        (
+            "MAC AA:BB:CC:DD:EE:FF link_aa-bb-cc-dd-ee-ff_err",
+            ("AA:BB", "aa-bb"),
+            ("<mac>", "MAC"),
+        ),
+        (
+            "ctrl\x00\x1f\x7f\x85\u202e\u2066clean\u2069",
+            ("\x00", "\x1f", "\x7f", "\x85", "\u202e", "\u2066", "\u2069"),
+            ("ctrl", "clean"),
+        ),
+    )
+    for raw, forbidden, required in cases:
+        got = wc.sanitize_audio_error(raw)
+        for tok in forbidden:
+            assert tok not in got, f"PII/ctrl {tok!r} leaked in {got!r}"
+        for tok in required:
+            assert tok in got, f"Expected {tok!r} missing in {got!r}"
+
+    assert wc.sanitize_audio_error(" \x00\u202e ", fallback="Safe fallback") == "Safe fallback"
+    for normal in (
+        "render open boom",
+        "IAudioClient::Initialize failed: 0x88890004",
+        "No active DualSense WASAPI render endpoint (VID_054C&PID_0CE6/0DF2)",
+        "Access denied",
+    ):
+        assert wc.sanitize_audio_error(normal) == normal
+
+    # Wired in endpoint_volume, live_stream, and channel_test
+    pii_msg = r"Fail C:\Users\John Doe\AppData\ds.dll AA:BB:CC:DD:EE:FF"
+    ev_clean = ev._sanitize_error_text(pii_msg)
+    assert "John" not in ev_clean and "AA:BB" not in ev_clean
+
+    w = ls.LiveAudioHapticsWorker()
+    w._record_worker_error("usb_4ch", pii_msg)
+    assert "John" not in (w.get_status().last_error or "")
+    w._enter_reconnecting("usb_4ch", pii_msg, False)
+    assert "John" not in (w.get_status().last_error or "")
+
+    r_usb = ct.run_channel_test_burst(
+        "vcm_left", connection_mode="usb", connected=True,
+        usb_render_factory=lambda: _ScriptUsbRender(open_exc=OSError(pii_msg)),
+        duration_ms=60,
+    )
+    assert not r_usb["played"] and "John" not in r_usb["reason"] and "AA:BB" not in r_usb["reason"]
+
+    class _FailBt(_ScriptBtSink):
+        def prime_bt_audio(self) -> bytes:
+            raise OSError(pii_msg)
+
+    r_bt = ct.run_channel_test_burst(
+        "vcm_left", connection_mode="bluetooth", connected=True,
+        bt_sink=_FailBt(), bt_pace=False, duration_ms=60,
+    )
+    assert not r_bt["played"] and "John" not in r_bt["reason"] and "AA:BB" not in r_bt["reason"]
+
+
+@pytest.mark.unit
+def test_w1_channel_test_and_endpoint_volume_branch_completeness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover channel_test targets/tails/stalls/cancels and endpoint_volume mock/win32 paths."""
+    # 1. channel_test: all 5 targets + validation edge cases + USB stall/tail/close/cancel + BT
+    for tgt in ("vcm_left", "vcm_right", "vcm_both", "usb_speaker_left", "usb_speaker_right"):
+        spk, vcm = ct.generate_channel_test_frames(tgt, duration_ms=50, gain=0.5)
+        assert len(spk) == len(vcm) == 2400 and spk[0] == (0.0, 0.0) and vcm[0] == (0.0, 0.0)
+        assert spk[-1] == (0.0, 0.0) and vcm[-1] == (0.0, 0.0)
+
+    bad_ct_calls: tuple[Callable[[], Any], ...] = (
+        lambda: ct.generate_channel_test_frames("vcm_left", duration_ms=True),
+        lambda: ct.generate_channel_test_frames("vcm_left", duration_ms=10),
+        lambda: ct.generate_channel_test_frames(
+            "vcm_left", sample_rate=8_000, frequency_hz=4_000.0
+        ),
+        lambda: ct.play_usb_4ch_burst([(0.1, 0.1)], [(0.1, 0.1)], stall_timeout_s=True),
+        lambda: ct.play_usb_4ch_burst([(0.1, 0.1)], [(0.1, 0.1)], stall_timeout_s=10**400),
+        lambda: ct.play_usb_4ch_burst([(0.1, 0.1)], [(0.1, 0.1)], stall_timeout_s=0.0),
+        lambda: ct.play_usb_4ch_burst([(0.1, 0.1)], [(0.1, 0.1)], drain_tail="yes"),  # type: ignore[arg-type]
+        lambda: ct.play_usb_4ch_burst([(0.1, 0.1)], [(0.1, 0.1)], max_wall_seconds=-1.0),
+    )
+    for bad_call in bad_ct_calls:
+        with pytest.raises(ValueError):
+            bad_call()
+
+    assert ct.play_usb_4ch_burst([], []) == (0, "")
+    cancel_pre = threading.Event()
+    cancel_pre.set()
+    assert ct.play_usb_4ch_burst([(0.1, 0.1)], [(0.1, 0.1)], cancel_event=cancel_pre) == (0, "")
+    assert ct.play_bt_0x32_burst([], _ScriptBtSink()) == 0
+    assert ct.play_bt_0x32_burst([(0.1, 0.1)], _ScriptBtSink(), cancel_event=cancel_pre) == 0
+
+    class _CancelOnPrimeBt(_ScriptBtSink):
+        def prime_bt_audio(self) -> bytes:
+            cancel_prime.set()
+            return super().prime_bt_audio()
+
+    cancel_prime = threading.Event()
+    assert ct.play_bt_0x32_burst(
+        [(0.1, 0.1)] * 512, _CancelOnPrimeBt(), cancel_event=cancel_prime
+    ) == 0
+
+    class _StallCloseSink(_ScriptUsbRender):
+        buffer_frames = 960
+
+        def write_frames(
+            self, stereo_frames: _Frames, vcm_frames: _Frames, *, speaker_gain: float = 0.0
+        ) -> int:
+            _ = stereo_frames, vcm_frames, speaker_gain
+            return 0
+
+        def close(self) -> None:
+            super().close()
+            raise OSError("close err")
+
+    r_stall = ct.run_channel_test_burst(
+        "usb_speaker_left", connection_mode="usb", connected=True, duration_ms=50,
+        usb_render_factory=_StallCloseSink,
+    )
+    assert not r_stall["played"] and r_stall["backend"] == "usb_4ch_unavailable"
+
+    class _TailOkSink(_ScriptUsbRender):
+        buffer_frames = 480
+
+    r_ok_usb = ct.run_channel_test_burst(
+        "vcm_both", connection_mode="usb", connected=True, duration_ms=50,
+        usb_render_factory=_TailOkSink,
+    )
+    assert r_ok_usb["played"] and r_ok_usb["backend"] == "usb_4ch"
+    r_ok_bt = ct.run_channel_test_burst(
+        "vcm_right", connection_mode="bluetooth", connected=True, duration_ms=50,
+        bt_sink=_ScriptBtSink(), bt_pace=False,
+    )
+    assert r_ok_bt["played"] and r_ok_bt["backend"] == "bt_0x32"
+    assert ct._sleep_interruptible(0.0, None) is False
+    assert ct._sleep_interruptible(0.0, cancel_pre) is True
+
+    # 2. endpoint_volume: MockAudioEndpointController + WindowsEndpointVolumeController edges
+    m_on = ev.MockAudioEndpointController(master_volume=0.4, master_muted=False, mic_muted=True)
+    assert m_on.get_master_volume() == pytest.approx(0.4)
+    assert m_on.set_master_volume(1.5) == 1.0
+    assert m_on.step_master_volume(-0.25) == pytest.approx(0.75)
+    assert m_on.get_master_mute() is False and m_on.set_master_mute(True) is True
+    assert m_on.toggle_master_mute() is False
+    assert m_on.get_mic_mute() is True and m_on.set_mic_mute(False) is False
+    assert m_on.toggle_mic_mute() is True
+    assert m_on.get_status().to_dict()["available"] is True
+
+    m_off = ev.MockAudioEndpointController(render_available=False, capture_available=False)
+    assert m_off.get_master_volume() == 0.0 and m_off.get_master_mute() is False
+    assert m_off.get_mic_mute() is False and m_off.get_status().available is False
+
+    for bad_ev in (
+        lambda: ev.validate_bool("b", 1),
+        lambda: ev.validate_finite_float("f", True),
+        lambda: ev.validate_finite_float("f", 10**400),
+        lambda: ev.validate_finite_float("f", float("nan")),
+    ):
+        with pytest.raises(ValueError):
+            bad_ev()
+
+    c_lin = ev.WindowsEndpointVolumeController(_platform="linux")
+    assert c_lin.get_master_volume() == 0.0 and c_lin.set_master_volume(0.5) == 0.0
+    assert c_lin.get_master_mute() is False and c_lin.set_master_mute(True) is False
+    assert c_lin.get_mic_mute() is False and c_lin.set_mic_mute(True) is False
+    assert c_lin.get_status().available is False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "linux")
+        assert isinstance(
+            ev.create_default_audio_endpoint_controller(), ev.MockAudioEndpointController
+        )
+        mp.setattr(sys, "platform", "win32")
+        assert isinstance(
+            ev.create_default_audio_endpoint_controller(), ev.WindowsEndpointVolumeController
+        )
+
+    ole_bad = _FakeOle32(coinit_hr=_E_OOM_S)
+    c_bad = ev.WindowsEndpointVolumeController(_platform="win32", _ole32_loader=_const(ole_bad))
+    assert c_bad.get_master_volume() == 0.0 and "0x8007000E" in (c_bad._last_error or "")
+    c_bad._release_ptr(0)
+    custom_rel: list[int] = []
+
+    def _custom_rel_fn(p: int) -> int:
+        custom_rel.append(p)
+        return 0
+
+    c_vrel = ev.WindowsEndpointVolumeController(
+        _platform="win32",
+        _vtable_resolver=lambda _p, _s, *_a: _custom_rel_fn,
+    )
+    c_vrel._release_ptr(0x5555)
+    assert custom_rel == [0x5555]

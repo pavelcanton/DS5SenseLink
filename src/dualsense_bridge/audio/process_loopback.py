@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from dualsense_bridge.audio import wasapi_com as _wc
-from dualsense_bridge.audio.wasapi_ctypes import unpack_capture_float32_stereo as _unpack_f32
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +24,7 @@ VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK: str = "VAD\\Process_Loopback"
 AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 0, 1
 PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE: int = 0
 PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE: int = 1
-VT_BLOB, TH32CS_SNAPPROCESS, RPC_E_CHANGED_MODE = 65, 0x00000002, 0x80010106
+VT_BLOB, TH32CS_SNAPPROCESS, RPC_E_CHANGED_MODE = 65, 0x00000002, _wc.RPC_E_CHANGED_MODE
 _S_OK, _E_NOINTERFACE, _E_POINTER, _E_FAIL = 0, -0x7FFF_BFFE, -0x7FFF_BFFD, -0x7FFF_BFFB
 
 _g = _wc.make_guid
@@ -104,8 +103,7 @@ class ProcessCandidate:
         return {"pid": self.pid, "exe_name": self.exe_name}
 
 
-def _hr_failed(hr: int) -> bool:
-    return (hr & 0x80000000) != 0
+_hr_failed = _wc._hr_failed
 
 
 def _check_hr(action: str, hr: int) -> None:
@@ -160,14 +158,14 @@ def is_process_loopback_supported(
 
 
 def _load_mmdevapi() -> Any:
-    mm = ctypes.WinDLL("mmdevapi", use_last_error=True)
+    mm = _wc._load_system_dll("mmdevapi")
     fn = mm.ActivateAudioInterfaceAsync
     fn.argtypes, fn.restype = [_LPCWSTR, _P_GUID, _P(BlobPropVariant), _VOIDP, _P_VOIDP], _LONG
     return mm
 
 
 def _bind_kernel32_toolhelp() -> Any:
-    k32, pe, b = ctypes.WinDLL("kernel32", use_last_error=True), _P(ProcessEntry32W), wintypes.BOOL
+    k32, pe, b = _wc._load_system_dll("kernel32"), _P(ProcessEntry32W), wintypes.BOOL
     sn = k32.CreateToolhelp32Snapshot
     sn.argtypes, sn.restype = [_DWORD, _DWORD], _VOIDP
     k32.Process32FirstW.argtypes, k32.Process32FirstW.restype = [_VOIDP, pe], b
@@ -236,9 +234,20 @@ _HANDLER_VTABLE = (_VOIDP * 4)(*(ctypes.cast(cb, _VOIDP).value for cb in _HANDLE
 class ComActivationCompletionHandler:
     """Thread-safe pure-ctypes IActivateAudioInterfaceCompletionHandler + IAgileObject."""
 
-    def __init__(self, *, _vtable_resolver: _VR = None, _releaser: _RL = None) -> None:
+    def __init__(
+        self,
+        *,
+        _vtable_resolver: _VR = None,
+        _releaser: _RL = None,
+        defer_result_read: bool = False,
+    ) -> None:
+        if not isinstance(defer_result_read, bool):
+            raise ValueError(
+                f"defer_result_read must be a bool, got {type(defer_result_read).__name__}"
+            )
         self._custom_vtable, self._releaser = _vtable_resolver is not None, _releaser
         self._vtable_resolver = _vtable_resolver or _wc._vtable_func
+        self._defer_result_read = defer_result_read
         self.event, self._refcount = threading.Event(), 1
         self._completed = self._abandoned = False
         self._activate_hr = self._activated_unk = _NONE_I
@@ -301,7 +310,32 @@ class ComActivationCompletionHandler:
             return call_hr, None, raw_unk
         return int(act_hr.value), raw_unk, None
 
+    def read_deferred_result(self, operation_ptr: int) -> tuple[int, int | None]:
+        """Read GetActivateResult on the caller thread (same COM apartment for MTA & STA)."""
+        if not operation_ptr:
+            return _E_POINTER, None
+        unk_ptr = _VOIDP(0)
+        to_release: int | None = None
+        try:
+            act_hr, unk_val, to_release = self._read_activate_result(operation_ptr, unk_ptr)
+            if _hr_failed(act_hr) and unk_val is not None:
+                to_release, unk_val = unk_val, None
+            return act_hr, unk_val
+        except BaseException:
+            raw_left = int(unk_ptr.value) if unk_ptr.value else None
+            if raw_left is not None and to_release is None:
+                to_release = raw_left
+            raise
+        finally:
+            if to_release:
+                self._release_ptr(to_release)
+
     def _activate_completed(self, operation_ptr: int | None) -> int:
+        if self._defer_result_read:
+            with _PIN_LOCK:
+                self._completed = True
+            self.event.set()
+            return _S_OK
         with _PIN_LOCK:
             if self._completed:
                 return _S_OK
@@ -344,6 +378,13 @@ class Win32ProcessLoopbackCapture:
         _ole32_loader: _LD = None, _k32_loader: _LD = None, _mmdevapi_loader: _LD = None,
         _vtable_resolver: _VR = None, _releaser: _RL = None,
     ) -> None:
+        """Initialize Win11 per-process WASAPI loopback capture for ``target_pid``.
+
+        WARNING: ``include_tree=False`` selects
+        ``PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`` — Windows captures
+        all OTHER system audio processes while excluding ``target_pid`` and its
+        child process tree.
+        """
         if not isinstance(include_tree, bool):
             raise ValueError(f"include_tree must be a bool, got {type(include_tree).__name__}")
         self._target_pid = _req_int("target_pid", target_pid, 1, 0xFFFFFFFF)
@@ -361,6 +402,13 @@ class Win32ProcessLoopbackCapture:
         self._endpoint_name = f"Process Loopback (PID {self._target_pid}, {lbl})"
         self._ole32 = self._k32 = self._fn_get_next = self._fn_get_buf = self._fn_rel_buf = _NONE_A
         self._client, self._capture, self._event, self._co_init = _NONE_I, _NONE_I, _NONE_I, False
+        self._co_init_tid: int | None = None
+
+    def __enter__(self) -> Win32ProcessLoopbackCapture:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @property
     def endpoint_name(self) -> str:
@@ -377,12 +425,31 @@ class Win32ProcessLoopbackCapture:
         self._fn_get_buf = res(cap, 3, _LONG, _P_VOIDP, _P_UINT, _P_DWORD, _P_U64, _P_U64)
         self._fn_rel_buf = res(cap, 4, _LONG, _UINT)
 
+    def _cleanup_activation(
+        self,
+        handler: ComActivationCompletionHandler,
+        activated_unk: int | None,
+        op_ptr_val: int | None,
+    ) -> None:
+        try:
+            handler.abandon()
+        finally:
+            try:
+                self._release_ptr(activated_unk)
+            finally:
+                try:
+                    self._release_ptr(op_ptr_val)
+                finally:
+                    handler.release()
+
     def _activate_loopback_client(self, mmdevapi: Any) -> int:
         p = AudioClientProcessLoopbackParams(self._target_pid, 0 if self._include_tree else 1)
         act = AudioClientActivationParams(AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, p)
         pv = BlobPropVariant(VT_BLOB, 0, 0, 0, ctypes.sizeof(act), ctypes.addressof(act))
         vr = self._vtable_resolver if self._custom_vtable else None
-        handler = ComActivationCompletionHandler(_vtable_resolver=vr, _releaser=self._releaser)
+        handler = ComActivationCompletionHandler(
+            _vtable_resolver=vr, _releaser=self._releaser, defer_result_read=True
+        )
         op_ptr, activated_unk = _VOIDP(0), None
         try:
             hr_a = int(mmdevapi.ActivateAudioInterfaceAsync(
@@ -391,11 +458,14 @@ class Win32ProcessLoopbackCapture:
             ))
             _check_hr("ActivateAudioInterfaceAsync", hr_a)
             handler.event.wait(timeout=self._activation_timeout_s)
-            completed, act_hr, activated_unk = handler.take_result()
+            completed, _, _ = handler.take_result()
             if not completed:
                 raise TimeoutError(f"Activation timeout ({self._activation_timeout_s:.2f}s)")
-            if act_hr is None or _hr_failed(act_hr) or not activated_unk:
-                _wc._raise_wasapi_hr("ActivateAsync", _E_FAIL if act_hr is None else act_hr)
+            act_hr, activated_unk = handler.read_deferred_result(
+                int(op_ptr.value) if op_ptr.value else 0
+            )
+            if _hr_failed(act_hr) or not activated_unk:
+                _wc._raise_wasapi_hr("ActivateAsync", act_hr)
             client_ptr = _VOIDP(0)
             qi = self._vtable_resolver(activated_unk, 0, _LONG, _P_GUID, _P_VOIDP)
             hr_qi = int(qi(activated_unk, _byref(_wc.IID_IAUDIO_CLIENT), _byref(client_ptr)))
@@ -404,10 +474,9 @@ class Win32ProcessLoopbackCapture:
                 _wc._raise_wasapi_hr("IUnknown::QueryInterface(IAudioClient)", hr_qi)
             return int(client_ptr.value)
         finally:
-            self._release_ptr(activated_unk)
-            self._release_ptr(int(op_ptr.value) if op_ptr.value else None)
-            handler.abandon()
-            handler.release()
+            self._cleanup_activation(
+                handler, activated_unk, int(op_ptr.value) if op_ptr.value else None
+            )
 
     def _configure_audio_client(self, c: int) -> None:
         fmt, res = _wc.build_capture_float32_format(48_000, 2), self._vtable_resolver
@@ -438,10 +507,8 @@ class Win32ProcessLoopbackCapture:
         if not is_process_loopback_supported(self._os_build, platform=self._platform):
             raise ProcessLoopbackUnsupportedError(f"Need Win build >= {MIN_PROCESS_LOOPBACK_BUILD}")
         self._ole32, self._k32, mm = self._ole32_loader(), self._k32_loader(), self._mm_loader()
-        init_hr = int(self._ole32.CoInitializeEx(None, _wc.COINIT_MULTITHREADED))
-        if _hr_failed(init_hr) and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
-            _wc._raise_wasapi_hr("CoInitializeEx", init_hr)
-        self._co_init = not _hr_failed(init_hr)
+        self._co_init = _wc._co_init_mta(self._ole32)
+        self._co_init_tid = threading.get_ident() if self._co_init else None
         try:
             self._client = self._activate_loopback_client(mm)
             self._configure_audio_client(self._client)
@@ -450,54 +517,26 @@ class Win32ProcessLoopbackCapture:
             raise
 
     def _drain_packet(self, get_buf: Any, rel_buf: Any, out: _StereoFrames) -> bool:
-        if not (cap_ptr := self._capture):
-            return False
-        data_ptr, frames, flags = _VOIDP(), _UINT(0), _DWORD(0)
-        hr = int(get_buf(cap_ptr, _byref(data_ptr), _byref(frames), _byref(flags), None, None))
-        _check_hr("Process loopback GetBuffer", hr)
-        if (hr & 0xFFFFFFFF) == _wc.AUDCLNT_S_BUFFER_EMPTY:
-            return False
-        hr_rel = 0
-        try:
-            n = int(frames.value)
-            if n > _wc._MAX_CAPTURE_PACKET_FRAMES:
-                raise OSError(f"Process loopback GetBuffer returned corrupt frame count: {n}")
-            if n > 0:
-                if (int(flags.value) & _wc.AUDCLNT_BUFFERFLAGS_SILENT) != 0 or not data_ptr.value:
-                    out.extend([(0.0, 0.0)] * n)
-                else:
-                    out.extend(_unpack_f32(ctypes.string_at(data_ptr.value, n * 8)))
-        finally:
-            hr_rel = int(rel_buf(cap_ptr, frames.value))
-        _check_hr("Process loopback ReleaseBuffer", hr_rel)
-        return True
+        return _wc._drain_capture_packet(
+            self._capture, get_buf, rel_buf, out, label="Process loopback"
+        )
+
+    def _ensure_capture_vtable(self) -> tuple[Any, Any, Any]:
+        if None in (self._fn_get_next, self._fn_get_buf, self._fn_rel_buf):
+            self._bind_capture_vtable()
+        return self._fn_get_next, self._fn_get_buf, self._fn_rel_buf
 
     def read_stereo_frames(self, timeout_ms: int = _wc.CAPTURE_WAIT_TIMEOUT_MS) -> _StereoFrames:
         """Wait for WASAPI capture event and drain available 48 kHz float32 stereo frames."""
-        if not self._capture or not self._event or not self._k32:
-            return []
-        self._k32.WaitForSingleObject(self._event, max(1, timeout_ms))
-        if None in (self._fn_get_next, self._fn_get_buf, self._fn_rel_buf):
-            self._bind_capture_vtable()
-        out: _StereoFrames = []
-        pkt_len, packets, zero_streak = _UINT(0), 0, 0
-        max_pkts = _wc._MAX_CAPTURE_PACKETS_PER_READ
-        max_frames = _wc._MAX_CAPTURE_FRAMES_PER_READ
-        while packets < max_pkts and len(out) < max_frames:
-            _check_hr("GetNextPacketSize", int(self._fn_get_next(self._capture, _byref(pkt_len))))
-            pkt_n = int(pkt_len.value)
-            if not pkt_n:
-                break
-            if out and pkt_n <= _wc._MAX_CAPTURE_PACKET_FRAMES and len(out) + pkt_n > max_frames:
-                break
-            before = len(out)
-            if not self._drain_packet(self._fn_get_buf, self._fn_rel_buf, out):
-                break
-            packets += 1
-            zero_streak = (zero_streak + 1) if len(out) == before else 0
-            if zero_streak >= _wc._MAX_CONSECUTIVE_ZERO_FRAME_PACKETS:
-                break
-        return out
+        return _wc._read_capture_stereo_frames(
+            self._capture,
+            self._event,
+            self._k32,
+            self._ensure_capture_vtable,
+            timeout_ms=timeout_ms,
+            label="Process loopback",
+            next_pkt_label="GetNextPacketSize",
+        )
 
     def _stop_and_release_com(self, client: int | None, capture: int | None) -> None:
         try:
@@ -507,8 +546,10 @@ class Win32ProcessLoopbackCapture:
                 except (OSError, ValueError) as exc:
                     logger.debug("Process loopback IAudioClient::Stop failed: %s", exc)
         finally:
-            self._release_ptr(capture)
-            self._release_ptr(client)
+            try:
+                self._release_ptr(capture)
+            finally:
+                self._release_ptr(client)
 
     def close(self) -> None:
         """Stop stream, release COM interfaces & Win32 event, and uninit COM (idempotent)."""
@@ -524,8 +565,10 @@ class Win32ProcessLoopbackCapture:
                     self._k32.CloseHandle(evt)
             finally:
                 if self._co_init and self._ole32:
+                    co_tid = self._co_init_tid
                     self._co_init = False
-                    self._ole32.CoUninitialize()
+                    self._co_init_tid = None
+                    _wc._co_uninit_if_same_thread(self._ole32, co_tid, "Process loopback")
 
 
 def enumerate_audio_candidate_processes(
