@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import stat
 import sys
 
 from PyInstaller.utils.hooks import collect_submodules
@@ -31,11 +32,39 @@ if BUILD_MODE not in ("onefile", "onedir"):
     raise ValueError(f"Unsupported DUALSENSE_BUILD_MODE: {BUILD_MODE!r} (expected onefile|onedir)")
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
+
+
 def _is_symlink_or_junction(path: pathlib.Path) -> bool:
-    if path.is_symlink():
+    try:
+        if path.is_symlink():
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
         return True
     isjunction = getattr(os.path, "isjunction", None)
-    return bool(callable(isjunction) and isjunction(path))
+    if callable(isjunction):
+        try:
+            if bool(isjunction(path)):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(int(getattr(st, "st_mode", 0) or 0)):
+        return True
+    reparse_tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    if reparse_tag != 0:
+        return bool(reparse_tag & _IO_REPARSE_TAG_NAME_SURROGATE)
+    return bool(int(getattr(st, "st_file_attributes", 0) or 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _read_version() -> str:

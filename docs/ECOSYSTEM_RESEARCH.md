@@ -1,6 +1,6 @@
 # Исследование экосистемы DualSense на ПК (Ноябрь 2026)
 
-Полный верифицированный обзор существующих open-source и коммерческих решений для подключения Sony DualSense / DualSense Edge к Windows 10 / 11 с адаптивными триггерами, аудио-хаптикой, встроенным динамиком, микрофоном и модами — с учётом ключевых системных нюансов Windows (различий WASAPI loopback между **Windows 10 < Build 20348** и **Windows 11 20348+**, изоляции USB/IP-порта `3240` при наличии служб вроде `RuDesktop` `usbipd.exe` и совместимости драйвера `usbip2_ude`).
+Полный верифицированный обзор существующих open-source и коммерческих решений для подключения Sony DualSense / DualSense Edge к Windows 10 / 11 (включая актуальную **Windows 11 26H2, Build 26300**) с адаптивными триггерами, аудио-хаптикой, встроенным динамиком, микрофоном и модами — с учётом ключевых системных нюансов Windows (различий WASAPI loopback между **Windows 10 < Build 20348** и **Windows 11 20348+ / 26H2 Build 26300**, изоляции USB/IP-порта `3240` при наличии служб вроде `RuDesktop` `usbipd.exe` и совместимости драйвера `usbip2_ude`).
 
 ---
 
@@ -21,9 +21,9 @@
 
 | Проект | Звёзды | Стек | Лицензия | Актуальный релиз | Порт USB/IP | Ключевые плюсы и особенности |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Jac0b-Shi/OpenDS](https://github.com/Jac0b-Shi/OpenDS) | 98★ | Rust + VIIPER | GPL-3.0 | [`v0.4.3`](https://github.com/Jac0b-Shi/OpenDS/releases/tag/v0.4.3) | `3241` | Безопасный порт (не конфликтует с 3240), BT-микрофон, jitter-буфер, визуализация волн хаптики |
-| [DualSenseClient/DualSenseClient](https://github.com/DualSenseClient/DualSenseClient) | 72★ | C# .NET 10 + Avalonia | GPL-3.0 | [`v1.0.0-22.bcdae12`](https://github.com/DualSenseClient/DualSenseClient/releases/tag/v1.0.0-22.bcdae12) | `3241` | Чистый C# USB/IP + прямой VHCI IOCTL, BT-микрофон, встроенный UI для аппаратного DS5Dongle |
-| [florinp93/ZerkSense5](https://github.com/florinp93/ZerkSense5) | 49★ | C# .NET 8 + WPF | **MIT** | [`v0.8.0-alpha.1`](https://github.com/florinp93/ZerkSense5/releases/tag/v0.8.0-alpha.1) | `3240` ⚠️ | **По умолчанию использует порт `3240` (возможен конфликт с существующими USB/IP-службами вроде RuDesktop — переназначьте на `3241+`)!** Низкая задержка моста (~37 µs), Virtual DualSense + Virtual X360 через `usbip-win2` без ViGEmBus, авто-сканер PCGamingWiki, Trigger Lab, DSX v2 UDP `6969`, гиро-прицел, тачпад-мышь |
+| [Jac0b-Shi/OpenDS](https://github.com/Jac0b-Shi/OpenDS) | 110★ | Rust + VIIPER | GPL-3.0 | [`v0.4.3`](https://github.com/Jac0b-Shi/OpenDS/releases/tag/v0.4.3) | `3241` | Безопасный порт (не конфликтует с 3240), BT-микрофон, jitter-буфер, визуализация волн хаптики |
+| [DualSenseClient/DualSenseClient](https://github.com/DualSenseClient/DualSenseClient) | 80★ | C# .NET 10 + Avalonia | GPL-3.0 | [`v1.0.0-22.bcdae12`](https://github.com/DualSenseClient/DualSenseClient/releases/tag/v1.0.0-22.bcdae12) | `3241` | Чистый C# USB/IP + прямой VHCI IOCTL, BT-микрофон, встроенный UI для аппаратного DS5Dongle (включая форк `DualSenseClient/DS5Dongle`) |
+| [florinp93/ZerkSense5](https://github.com/florinp93/ZerkSense5) | 59★ | C# .NET 8 + WPF | **MIT** | [`v0.10.0-alpha.1`](https://github.com/florinp93/ZerkSense5/releases/tag/v0.10.0-alpha.1) *(2026-11-29)* | `3240` ⚠️ | **По умолчанию по-прежнему задаёт `UsbipPort = 3240` (возможен конфликт с существующими USB/IP-службами вроде RuDesktop — переназначьте на `3241+`)!** Низкая задержка моста (~37 µs), Virtual DualSense + Virtual X360 + режим DS4 через `usbip-win2` без ViGEmBus, ремаппинг кнопок и зоны тачпада, авто-сканер PCGamingWiki, Trigger Lab, DSX v2 UDP `6969`, гиро-прицел |
 | [hurryman2212/vds](https://github.com/hurryman2212/vds) | 202★ | C++ | **MIT** | [`0.4.0-rc1`](https://github.com/hurryman2212/vds/releases/tag/0.4.0-rc1) | настраив. | Лёгкий CLI-демон, минимальный оверхед, удобен как референс C++ USB/IP + BT TLV |
 | [elvisgraho/DualPulse](https://github.com/elvisgraho/DualPulse) | 3★ | C# .NET 10 + Avalonia | **MIT** | [`v0.4.4`](https://github.com/elvisgraho/DualPulse/releases/tag/v0.4.4) | настраив. | Чистый C# USB/IP, эталонный click-proof Mic DSP (100 Гц 2-й порядок Баттерворт HPF + 5 мс hop RMS gate, 20 мс open, 30 мс look-ahead, -30 дБ пол, +12 дБ soft-clip boost), DSX-моды; BT-микрофон пока не реализован |
 | [ligun0510/PadWave](https://github.com/ligun0510/PadWave) + [padwave-sdk](https://github.com/ligun0510/padwave-sdk) | 1★ | C++ (SDK) | **MIT** (SDK) | [`v0.9.0`](https://github.com/ligun0510/PadWave/releases/tag/v0.9.0) | — | Открытый протокол и C++ SDK модов через именованный канал (альтернатива закрытому `DSX.Mod.v1`; само приложение PadWave распространяется бинарно/Steam) |
@@ -36,7 +36,7 @@
 
 | Проект | Звёзды | Стек | Лицензия | Релиз | Назначение и ключевые фичи |
 | --- | --- | --- | --- | --- | --- |
-| [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMaestro) | 146★ | C# .NET 10 NativeAOT | **MIT** | [`v2.4.0`](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.0) | Полноценный 4-интерфейсный составной виртуальный USB DualSense / Edge + 4-кан. 48 кГц UAC-аудио + 2-кан. микрофон через встроенный USB/IP (избегает порта 3240). Лучшая MIT-база для Фазы 2. |
+| [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMaestro) | 148★ | C# .NET 10 NativeAOT | **MIT** | [`v2.4.1`](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.1) *(2026-11-28)* | Полноценный 4-интерфейсный составной виртуальный USB DualSense / Edge + 4-кан. 48 кГц UAC-аудио + 2-кан. микрофон через встроенный USB/IP (избегает порта 3240). Лучшая MIT-база для Фазы 2. |
 | [hifihedgehog/PadForge](https://github.com/hifihedgehog/PadForge) | 375★ | C# | CC BY-NC-SA 4.0 | [`v6.0.1`](https://github.com/hifihedgehog/PadForge/releases/tag/v6.0.1) | Мощный маппер/профайлер контроллеров (некоммерческая лицензия) |
 | [Valkirie/HandheldCompanion](https://github.com/Valkirie/HandheldCompanion) | 1758★ | C# | CC BY-NC-SA 4.0 | [`1.4.0.2`](https://github.com/Valkirie/HandheldCompanion/releases/tag/1.4.0.2) | Зрелая экосистема виртуальных контроллеров, гироскопа и профилей игр |
 | [WujekFoliarz/DualSenseY-v2](https://github.com/WujekFoliarz/DualSenseY-v2) + `duaLib` | 465★ | C++17 ImGui + miniaudio | **MIT** | [rel `59`](https://github.com/WujekFoliarz/DualSenseY-v2/releases/tag/59) | Быстрый нативный UI, Audio-to-Haptics, библиотека `duaLib` для работы с DualSense |
@@ -49,7 +49,7 @@
 | [egormanga/SAxense](https://github.com/egormanga/SAxense) | 202★ | C | MPL-2.0 | референс | Первый открытый POC для Bluetooth-хаптики DualSense (отчёт `0x32`, 3 кГц int8) |
 | [awalol/dualsense-bt-haptics](https://github.com/awalol/dualsense-bt-haptics) | 20★ | C# | **MIT** | [`1.0.0_Debug`](https://github.com/awalol/dualsense-bt-haptics/releases/tag/1.0.0_Debug) | Windows-утилита (поверх наработок `SAxense`) для пересылки аудио-хаптики DualSense по Bluetooth, референс BT TLV-субпакетов (`0x12`) |
 | [daidr/dualsense-tester](https://github.com/daidr/dualsense-tester) | 605★ | Vue / WebHID / TS | **MIT** | активный | Эталонный веб-тестер стиков, триггеров, гироскопа и LED |
-| [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2) | 1757★ | C++ (WDM/UDE) | BSD-2-Clause | [`v.0.9.8.1`](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) | WHQL-подписанный драйвер виртуального USB-контроллера для Windows |
+| [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2) | 1764★ | C++ (WDM/UDE) | BSD-2-Clause | [`v.0.9.8.1`](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) | WHQL-подписанный драйвер виртуального USB-контроллера для Windows |
 | [nefarius/HidHide](https://github.com/nefarius/HidHide) | 1603★ | C++ | **MIT** | [`v1.5.230.0`](https://github.com/nefarius/HidHide/releases/tag/v1.5.230.0) | Скрытие физического HID-устройства от игр во избежание двойного ввода |
 | [nefarius/ViGEmBus](https://github.com/nefarius/ViGEmBus) | 4220★ | C++ (KMDF) | BSD-3-Clause | [`v1.22.0`](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0) | Виртуальная шина Xbox 360 / DualShock 4 (EOL, но стабильно работает) |
 
@@ -61,7 +61,7 @@
 
 | Проект | Звёзды | Железо | Лицензия | Релиз | Цена | Особенности |
 | --- | --- | --- | --- | --- | --- | --- |
-| [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle) | **3133★** | Raspberry Pi Pico 2 W (RP2350) | **MIT** | [`v0.8.0`](https://github.com/awalol/DS5Dongle/releases/tag/v0.8.0) | ~$7 | Ноль драйверов на ПК, ноль риска для античита, полноценный USB Audio + триггеры + хаптика по BT; поддерживается напрямую в `DualSenseClient` |
+| [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle) | **3147★** | Raspberry Pi Pico 2 W (RP2350) | **MIT** | [`v0.8.0`](https://github.com/awalol/DS5Dongle/releases/tag/v0.8.0) | ~$7 | Ноль драйверов на ПК, ноль риска для античита, полноценный USB Audio + триггеры + хаптика по BT; поддерживается напрямую в `DualSenseClient` (также развивается companion-форк [`DualSenseClient/DS5Dongle`](https://github.com/DualSenseClient/DS5Dongle)) |
 | [SundayMoments/DS5_Bridge](https://github.com/SundayMoments/DS5_Bridge) | 443★ | Raspberry Pi Pico 2 W (RP2350) | AGPL-3.0 | [`v2.0.1`](https://github.com/SundayMoments/DS5_Bridge/releases/tag/v2.0.1) | ~$7 | Альтернативная аппаратная прошивка моста BT → USB для Pico 2 W с Windows companion app |
 | [sqlCRT/ds5dongle-bl618-opensource](https://github.com/sqlCRT/ds5dongle-bl618-opensource) | 260★ | Bouffalo BL616 / BL618 | GPL-3.0 | [`v3.24`](https://github.com/sqlCRT/ds5dongle-bl618-opensource/releases/tag/v3.24) | ~$5 | Открытая прошивка для дешёвых плат на BL616/BL618 с USB High-Speed |
 
@@ -106,8 +106,8 @@
 ### Сценарий B — Беспроводной BT → Virtual USB (с Bluetooth-адаптером)
 1. **Проверьте порт `3240`:** если на ПК запущена служба `RuDesktop` (`usbipd.exe` на порту `3240`) или другой USB/IP-сервер — не останавливайте его и не перезаписывайте драйвер без проверки совместимости и точки восстановления!
 2. При желании использовать программный виртуальный USB-мост установите или обновите драйвер [`usbip-win2 v.0.9.8.1`](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) (сделав точку восстановления Windows) и выбирайте строго порты **`3241+`**:
-   - готовые клиенты: [**OpenDS `v0.4.3`**](https://github.com/Jac0b-Shi/OpenDS/releases/tag/v0.4.3) (порт `3241`), [**DualSenseClient `v1.0.0-22.bcdae12`**](https://github.com/DualSenseClient/DualSenseClient/releases/tag/v1.0.0-22.bcdae12) (порт `3241`), [**HIDMaestro `v2.4.0`**](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.0) (избегает `3240`).
-   - для [**ZerkSense5 `v0.8.0-alpha.1`**](https://github.com/florinp93/ZerkSense5/releases/tag/v0.8.0-alpha.1) обязательно переназначить порт с `3240` на `3241+`!
+   - готовые клиенты: [**OpenDS `v0.4.3`**](https://github.com/Jac0b-Shi/OpenDS/releases/tag/v0.4.3) (порт `3241`), [**DualSenseClient `v1.0.0-22.bcdae12`**](https://github.com/DualSenseClient/DualSenseClient/releases/tag/v1.0.0-22.bcdae12) (порт `3241`), [**HIDMaestro `v2.4.1`**](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.1) (избегает `3240`).
+   - для [**ZerkSense5 `v0.10.0-alpha.1`**](https://github.com/florinp93/ZerkSense5/releases/tag/v0.10.0-alpha.1) обязательно переназначить `UsbipPort` с `3240` на `3241+`!
 3. Для игр без нативного DualSense — либо используйте **HIDMaestro** / **ZerkSense5**, либо установите [`ViGEmBus v1.22.0`](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0) + [`HidHide v1.5.230.0`](https://github.com/nefarius/HidHide/releases/tag/v1.5.230.0).
 
 ### Сценарий C — Идеальный беспроводной вариант без драйверов

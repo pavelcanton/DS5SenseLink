@@ -13,6 +13,7 @@ import queue
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,7 @@ _CSRF_HEADER = "X-CSRF-Token"
 _PYINSTALLER_TIMEOUT_S = 600
 _RUDESKTOP_PORT = 3240
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-_LINK_REPARSE_TAGS: frozenset[int] = frozenset({0xA000000C, 0xA0000003})
+_IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
 _LOCAL_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _UNC_OR_DEVICE_PREFIXES: tuple[str, ...] = ("\\\\", "//", "\\??\\", "/??/")
 _QUOTED_PATH_PREFIX = (
@@ -104,7 +105,10 @@ _DOT_MAC_SCRUB_RE = re.compile(
     r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
 _BEARER_SCRUB_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"']+", re.IGNORECASE)
-_SERIAL_SCRUB_RE = re.compile(r"\b(serial|api_key)=([^\s,;)\"']+)", re.IGNORECASE)
+_SERIAL_SCRUB_RE = re.compile(
+    r"\b(serial|api[_-]?key|token|password|passwd|secret)\s*[:=]\s*([^\s,;)\"'&]+)",
+    re.IGNORECASE,
+)
 
 
 def _display_path(path: pathlib.Path) -> str:
@@ -153,19 +157,34 @@ def _scrub_excerpt(text: str, *, limit: int = 300) -> str:
 
 
 def _is_symlink_or_junction(path: pathlib.Path) -> bool:
-    if path.is_symlink():
+    try:
+        if path.is_symlink():
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
         return True
     isjunction = getattr(os.path, "isjunction", None)
-    if callable(isjunction) and bool(isjunction(path)):
-        return True
+    if callable(isjunction):
+        try:
+            if bool(isjunction(path)):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
     try:
         st = os.lstat(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
-    reparse_tag = getattr(st, "st_reparse_tag", None)
-    if reparse_tag is not None:
-        return int(reparse_tag) in _LINK_REPARSE_TAGS
-    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return True
+    if stat.S_ISLNK(int(getattr(st, "st_mode", 0) or 0)):
+        return True
+    reparse_tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    if reparse_tag != 0:
+        return bool(reparse_tag & _IO_REPARSE_TAG_NAME_SURROGATE)
+    return bool(int(getattr(st, "st_file_attributes", 0) or 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _has_symlink_or_junction_component(path: pathlib.Path) -> bool:
@@ -298,6 +317,7 @@ def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathli
 
     env = dict(os.environ)
     env["DUALSENSE_BUILD_MODE"] = "onedir" if onedir else "onefile"
+    env.setdefault("PYTHONHASHSEED", "0")
     cmd = [
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
         "--distpath", str(REPO_ROOT / "dist"), "--workpath", str(REPO_ROOT / "build"),
@@ -449,7 +469,7 @@ async def _verify_static_assets(session: aiohttp.ClientSession, base_url: str) -
     discovered = sorted(p.name for p in static_root.iterdir() if p.is_file())
     if not discovered:
         raise AssertionError("No static assets found in src/dualsense_bridge/web/static")
-    text_static = ("/", *(f"/static/{name}" for name in discovered))
+    text_static = ("/", "/overlay", *(f"/static/{name}" for name in discovered))
     for path in text_static:
         async with session.get(f"{base_url}{path}") as resp:
             if resp.status != 200 or not await resp.text():
@@ -489,7 +509,14 @@ async def _verify_static_and_catalog_routes(
         if resp.status != 200 or not mods_json["data"]["mods"]:
             raise AssertionError(f"GET /api/mods/catalog failed: status={resp.status}")
 
-    for extra_api in ("/api/games/scan", "/api/buyers-guide", "/api/doctor"):
+    for extra_api in (
+        "/api/games/scan",
+        "/api/buyers-guide",
+        "/api/doctor",
+        "/api/health-lab/summary",
+        "/api/controllers",
+        "/api/wiretap/events",
+    ):
         async with session.get(f"{base_url}{extra_api}") as resp:
             payload = await resp.json()
             if resp.status != 200 or not payload.get("ok"):

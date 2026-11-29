@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import sys
 import uuid
 from collections.abc import Callable, Sequence
@@ -24,6 +25,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from dualsense_bridge.core.game_detector import GameCatalogEntry  # noqa: E402
+from dualsense_bridge.doctor._scrub import scrub_pii_text  # noqa: E402
 from dualsense_bridge.mods.catalog import ModCatalogEntry  # noqa: E402
 
 DATA_DIR = SRC_DIR / "dualsense_bridge" / "data"
@@ -34,7 +36,7 @@ BUYERS_GUIDE_PATH = DATA_DIR / "buyers_guide.json"
 _MAX_API_JSON_BYTES = 512 * 1024
 _STREAM_CHUNK_BYTES = 65_536
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-_LINK_REPARSE_TAGS: frozenset[int] = frozenset({0xA000000C, 0xA0000003})
+_IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
 _TAG_URL_RE = re.compile(
     r"^https://api\.github\.com/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)"
     r"/releases/tags/(?P<tag>.+)$"
@@ -42,7 +44,7 @@ _TAG_URL_RE = re.compile(
 _LATEST_API_PATH_RE = re.compile(
     r"^/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/releases/latest$"
 )
-_SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._+/~-]{1,128}$")
+_SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._/+-]{1,128}$")
 _SHA256_RE = re.compile(r"^sha256:([a-fA-F0-9]{64})$")
 
 _METADATA_ASSET_SUFFIXES = (".sha256", ".sigstore.json", ".spdx.json", ".sig", ".asc")
@@ -70,19 +72,46 @@ def _strict_json_loads(raw_text: str) -> Any:
 
 
 def _is_symlink_or_junction(path: pathlib.Path) -> bool:
-    if path.is_symlink():
+    try:
+        if path.is_symlink():
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
         return True
     isjunction = getattr(os.path, "isjunction", None)
-    if callable(isjunction) and bool(isjunction(path)):
-        return True
+    if callable(isjunction):
+        try:
+            if bool(isjunction(path)):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
     try:
         st = os.lstat(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
-    reparse_tag = getattr(st, "st_reparse_tag", None)
-    if reparse_tag is not None:
-        return int(reparse_tag) in _LINK_REPARSE_TAGS
-    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return True
+    if stat.S_ISLNK(int(getattr(st, "st_mode", 0) or 0)):
+        return True
+    reparse_tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    if reparse_tag != 0:
+        return bool(reparse_tag & _IO_REPARSE_TAG_NAME_SURROGATE)
+    return bool(int(getattr(st, "st_file_attributes", 0) or 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _has_symlink_or_junction_component(path: pathlib.Path) -> bool:
+    normalized = pathlib.Path(os.path.abspath(path))
+    if _is_symlink_or_junction(normalized):
+        return True
+    for parent in normalized.parents:
+        if parent == parent.parent:
+            break
+        if _is_symlink_or_junction(parent):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,10 +452,10 @@ def _check_single_mod(
 
 def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
     """Atomically write UTF-8 text via exclusive sibling temp file, fsync, and os.replace."""
-    if _is_symlink_or_junction(dest.parent) or _is_symlink_or_junction(dest):
+    if _has_symlink_or_junction_component(dest):
         raise ValueError(f"Refusing symlink or junction write target: {dest.name!r}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if _is_symlink_or_junction(dest.parent):
+    if _has_symlink_or_junction_component(dest.parent):
         raise ValueError(f"Refusing symlink or junction parent directory: {dest.parent.name!r}")
     tmp = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -443,7 +472,7 @@ def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        if _is_symlink_or_junction(dest):
+        if _has_symlink_or_junction_component(dest):
             raise ValueError(f"Refusing symlink or junction write target: {dest.name!r}")
         os.replace(tmp, dest)
     except BaseException:
@@ -459,9 +488,10 @@ def _validate_games_catalog(games_raw: Any) -> None:
     seen_exes: dict[str, str] = {}
     for row in games_raw:
         game_entry = GameCatalogEntry.model_validate(row)
-        if game_entry.id in seen_games:
+        game_key = game_entry.id.casefold()
+        if game_key in seen_games:
             raise ValueError(f"Duplicate game id in games_catalog.json: {game_entry.id!r}")
-        seen_games.add(game_entry.id)
+        seen_games.add(game_key)
         for exe in game_entry.exe_names:
             exe_key = exe.lower()
             if exe_key in seen_exes:
@@ -484,9 +514,10 @@ def _validate_mods_catalog(mods_raw: Any) -> None:
     seen_mods: set[str] = set()
     for row in mods_raw:
         mod_entry = ModCatalogEntry.model_validate(row)
-        if mod_entry.id in seen_mods:
+        mod_key = mod_entry.id.casefold()
+        if mod_key in seen_mods:
             raise ValueError(f"Duplicate mod id in mods_catalog.json: {mod_entry.id!r}")
-        seen_mods.add(mod_entry.id)
+        seen_mods.add(mod_key)
         if mod_entry.tier == "github_release" and mod_entry.repo:
             m = _GITHUB_API_REPO_RE.match(mod_entry.release_api_url)
             expected = f"{m.group('owner')}/{m.group('repo')}".lower() if m else ""
@@ -572,7 +603,11 @@ def check_mods_updates(
         except GitHubApiError:
             raise
         except Exception as exc:
-            print(f"[warn] Skipping invalid update for {row.get('id')}: {exc}", file=sys.stderr)
+            safe_id = scrub_pii_text(str(row.get("id")))
+            print(
+                f"[warn] Skipping invalid update for {safe_id}: {scrub_pii_text(str(exc))}",
+                file=sys.stderr,
+            )
             new_row, change = row, None
         updated_rows.append(new_row)
         if change is not None:
@@ -676,7 +711,7 @@ def _write_github_output(has_updates: bool, count: int) -> None:
     if not out_path:
         return
     target = pathlib.Path(out_path)
-    if _is_symlink_or_junction(target) or _is_symlink_or_junction(target.parent):
+    if _has_symlink_or_junction_component(target):
         raise ValueError("Refusing symlink or junction GITHUB_OUTPUT target")
     with target.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(f"has_updates={'true' if has_updates else 'false'}\n")
@@ -704,7 +739,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Interrupted.", file=sys.stderr)
         return 130
     except (GitHubApiError, ValueError, OSError, json.JSONDecodeError) as exc:
-        print(f"ERROR: Catalog update check failed: {exc}", file=sys.stderr)
+        print(f"ERROR: Catalog update check failed: {scrub_pii_text(str(exc))}", file=sys.stderr)
         return 1
 
 

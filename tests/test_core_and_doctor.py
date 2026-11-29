@@ -1962,3 +1962,114 @@ class TestDoctorPassiveAndPiiScrubbingOracle:
             )
             assert probe.has_active_bluetooth_radio() is False
             monkeypatch.undo()
+
+    def test_wave3_doctor_dll_pinning_log_scrub_loopback_and_public_exports(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import ctypes
+        import logging
+        import types
+
+        import dualsense_bridge.doctor as doctor_pkg
+        from dualsense_bridge.audio.wasapi_com import WasapiEndpointDescriptor
+        from dualsense_bridge.doctor import _scrub as doctor_scrub
+        from dualsense_bridge.doctor import _win32_net as win32_net
+        from dualsense_bridge.doctor import checks as doctor_checks
+
+        # 1. Public exports and removed unused relays
+        assert doctor_pkg.scrub_pii_text is doctor_scrub._scrub_pii_text
+        assert doctor_pkg.scrub_diag_value is doctor_scrub._scrub_diag_value
+        assert doctor_pkg.extract_service_executable is doctor_scrub._extract_service_executable
+        for removed in ("_UDP_TABLE_OWNER_PID", "_get_iphlpapi", "_MibUdpRowOwnerPid"):
+            assert not hasattr(doctor_checks, removed)
+
+        # 2. _win32_net._get_iphlpapi passes winmode=0x00000800 and raises when WinDLL is None
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        def _fake_windll(name: str, **kwargs: Any) -> Any:
+            calls.append((name, kwargs))
+            return types.SimpleNamespace(
+                GetExtendedTcpTable=types.SimpleNamespace(),
+                GetExtendedUdpTable=types.SimpleNamespace(),
+                BluetoothFindFirstRadio=types.SimpleNamespace(),
+                BluetoothFindRadioClose=types.SimpleNamespace(),
+                CloseHandle=types.SimpleNamespace(),
+            )
+
+        monkeypatch.setattr(ctypes, "WinDLL", _fake_windll)
+        dll = win32_net._get_iphlpapi()
+        assert dll is not None
+        assert calls[-1] == ("iphlpapi", {"use_last_error": True, "winmode": 0x00000800})
+
+        calls.clear()
+        bth, k32 = doctor_checks._load_bluetooth_dlls()
+        assert bth is not None and k32 is not None
+        assert calls == [
+            ("BluetoothAPIs", {"use_last_error": True, "winmode": 0x00000800}),
+            ("kernel32", {"use_last_error": True, "winmode": 0x00000800}),
+        ]
+
+        monkeypatch.setattr(ctypes, "WinDLL", None)
+        with pytest.raises(OSError, match="WinDLL"):
+            win32_net._get_iphlpapi()
+        with pytest.raises(OSError, match="WinDLL"):
+            doctor_checks._load_bluetooth_dlls()
+        monkeypatch.undo()
+
+        # 3. Debug logs scrub PII on Bluetooth, winmm, and WASAPI errors; unnamed WASAPI safe
+        probe = WindowsSystemProbe()
+        monkeypatch.setattr(sys, "platform", "win32")
+        caplog.set_level(logging.DEBUG, logger=doctor_checks.__name__)
+        monkeypatch.setattr(
+            doctor_checks,
+            "_load_bluetooth_dlls",
+            lambda: (_ for _ in ()).throw(
+                OSError(r"BTH fail C:\Users\SecretAlice\bt.log token=ghp_secret1234")
+            ),
+        )
+        assert probe.has_active_bluetooth_radio() is False
+        monkeypatch.setattr(
+            doctor_checks,
+            "enumerate_winmm_audio_devices",
+            lambda: (_ for _ in ()).throw(OSError(r"winmm C:\Users\SecretAlice\a.wav")),
+        )
+        monkeypatch.setattr(
+            doctor_checks,
+            "enumerate_wasapi_render_endpoints",
+            lambda: (_ for _ in ()).throw(RuntimeError(r"wasapi C:\Users\SecretAlice\b.wav")),
+        )
+        assert probe.list_audio_endpoints() == []
+        assert "SecretAlice" not in caplog.text and "ghp_secret1234" not in caplog.text
+
+        raw_guid = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}"
+        monkeypatch.setattr(doctor_checks, "enumerate_winmm_audio_devices", lambda: [])
+        monkeypatch.setattr(
+            doctor_checks,
+            "enumerate_wasapi_render_endpoints",
+            lambda: [
+                WasapiEndpointDescriptor(
+                    endpoint_id=raw_guid,
+                    friendly_name="",
+                    instance_id=r"USB\VID_054C&PID_0CE6\SERIAL99",
+                    is_dualsense=True,
+                )
+            ],
+        )
+        eps = probe.list_audio_endpoints()
+        assert len(eps) == 1 and eps[0].name == "Unnamed WASAPI Endpoint"
+        assert raw_guid not in eps[0].name
+
+        # 4. _check_os_loopback handles mode == "unavailable" cleanly
+        unavail = _check_os_loopback(0)
+        assert unavail.level == "warn"
+        assert unavail.title == "WASAPI Audio Loopback (Unavailable)"
+        assert "Win10 Fallback" not in unavail.title
+        assert unavail.details is not None and unavail.details["mode"] == "unavailable"
+
+        # 5. _check_usbip_driver handles unknown date cleanly alongside _is_driver_date_outdated
+        unk = _check_usbip_driver(
+            _FakeSystemProbe(
+                services={"usbip2_ude": ServiceRecord("usbip2_ude", True, driver_date=None)}
+            )
+        )
+        assert unk.level == "info"

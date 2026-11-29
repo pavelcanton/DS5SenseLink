@@ -391,3 +391,121 @@ def test_built_standalone_exe_live_smoke() -> None:
         pytest.skip("dist/DualSenseBridge.exe not built yet; run `py scripts/build_exe.py`")
     build_mod = _load_build_script_module()
     build_mod.run_smoke_tests(BUILT_EXE_PATH)
+
+
+@pytest.mark.unit
+def test_wave3_packaging_module_parity_and_build_script_hardening(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import os
+    import pkgutil
+    import stat
+    import subprocess
+    import types
+    from unittest.mock import patch
+
+    import dualsense_bridge
+
+    setuptools_mod = importlib.import_module("setuptools")
+
+    # 1. setuptools.find_packages('src') & collect_submodules('dualsense_bridge') parity
+    src_root = REPO_ROOT / "src"
+    pkg_root = src_root / "dualsense_bridge"
+    expected_pkgs = sorted(
+        ".".join(p.parent.relative_to(src_root).parts)
+        for p in pkg_root.rglob("__init__.py")
+    )
+    assert sorted(setuptools_mod.find_packages(str(src_root))) == expected_pkgs
+    assert "dualsense_bridge.core._runtime" in expected_pkgs
+
+    expected_mods = {"dualsense_bridge"}
+    for py_file in pkg_root.rglob("*.py"):
+        rel = py_file.relative_to(src_root).with_suffix("")
+        parts = rel.parts[:-1] if rel.name == "__init__" else rel.parts
+        expected_mods.add(".".join(parts))
+
+    walked_mods = {"dualsense_bridge"} | {
+        m.name for m in pkgutil.walk_packages(dualsense_bridge.__path__, "dualsense_bridge.")
+    }
+    assert walked_mods == expected_mods
+
+    try:
+        pyi_hooks = importlib.import_module("PyInstaller.utils.hooks")
+    except ImportError:
+        pyi_hooks = None
+    if pyi_hooks is not None:
+        collected = set(pyi_hooks.collect_submodules("dualsense_bridge"))
+        assert collected == expected_mods
+
+    # 2. build_exe.py: fail-closed reparse check, expanded secret scrub, PYTHONHASHSEED=0, routes
+    build_mod = _load_build_script_module()
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    monkeypatch.setattr(os, "lstat", lambda _p: (_ for _ in ()).throw(PermissionError("denied")))
+    assert build_mod._is_symlink_or_junction(probe_dir) is True
+    monkeypatch.setattr(os, "lstat", lambda _p: (_ for _ in ()).throw(FileNotFoundError()))
+    assert build_mod._is_symlink_or_junction(probe_dir) is False
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda _p: types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777),
+    )
+    assert build_mod._is_symlink_or_junction(probe_dir) is True
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda _p: types.SimpleNamespace(
+            st_mode=0, st_reparse_tag=0xA000001D, st_file_attributes=0x0400
+        ),
+    )
+    assert build_mod._is_symlink_or_junction(probe_dir) is True
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda _p: types.SimpleNamespace(
+            st_mode=0, st_reparse_tag=0x9000001A, st_file_attributes=0x0400
+        ),
+    )
+    assert build_mod._is_symlink_or_junction(probe_dir) is False
+    monkeypatch.undo()
+
+    scrubbed = build_mod._scrub_excerpt("token=ghp_12345 password=hunter2 secret: my_sec")
+    for leaked in ("ghp_12345", "hunter2", "my_sec"):
+        assert leaked not in scrubbed
+
+    seen_env: dict[str, str] = {}
+    fake_exe = tmp_path / "DualSenseBridge.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    def _fake_run(cmd: Any, **kwargs: Any) -> Any:
+        if "env" in kwargs:
+            seen_env.update(kwargs["env"])
+        return types.SimpleNamespace(returncode=0, stdout="6.11.0\n", stderr="")
+
+    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    monkeypatch.setattr(build_mod, "DIST_ONEFILE", fake_exe)
+    monkeypatch.setattr(
+        build_mod,
+        "_validate_repo_artifact",
+        lambda p, **_kw: p,
+    )
+    with patch.object(subprocess, "run", side_effect=_fake_run):
+        built = build_mod.build_executable(onedir=False, skip_icon=True)
+    assert built == fake_exe and seen_env.get("PYTHONHASHSEED") == "0"
+    monkeypatch.undo()
+
+    # Verify new smoke routes (/overlay, health-lab, controllers, wiretap)
+    build_src = (REPO_ROOT / "scripts" / "build_exe.py").read_text(encoding="utf-8")
+    for route in (
+        '"/overlay"',
+        '"/api/health-lab/summary"',
+        '"/api/controllers"',
+        '"/api/wiretap/events"',
+    ):
+        assert route in build_src
+
+    # 3. dualsense_bridge.spec fail-closed _is_symlink_or_junction check
+    spec_src = SPEC_PATH.read_text(encoding="utf-8")
+    assert "_IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000" in spec_src
+    assert "stat.S_ISLNK" in spec_src

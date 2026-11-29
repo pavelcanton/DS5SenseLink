@@ -179,7 +179,7 @@ def test_scrub_blocks_onedrive_hyphen_apostrophe_file_uri_escaped_inline_mac_and
     }
     cyc["self"] = cyc["branch"] = cyc
     sv = doctor_scrub._scrub_diag_value(cyc)
-    assert sv["mac"] == ["AA:BB:CC:**:**:**"] and sv["api_key"] == ["[REDACTED]"]
+    assert sv["mac"] == ["AA:BB:CC:**:**:**"] and sv["api_key"] == "[REDACTED]"
     assert sv["self"] == "[REDACTED]" and sv["branch"] == "[REDACTED]"
     assert sv["raw"] == "<path>" and sv["paths"] == ["<path>"] and "TestUser" not in json.dumps(sv)
     monkeypatch.setenv("SYSTEMROOT", r"C:\WinCustom")
@@ -734,6 +734,7 @@ def _exec_spec(
     monkeypatch: pytest.MonkeyPatch, *, mode: str = "onefile", root: pathlib.Path = REPO_ROOT
 ) -> dict[str, Any]:
     spec_src = (REPO_ROOT / "dualsense_bridge.spec").read_text(encoding="utf-8")
+    monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setenv("DUALSENSE_BUILD_MODE", mode)
     seen_filters: list[Callable[[str], bool]] = []
 
@@ -796,3 +797,329 @@ def test_spec_and_workflows_sha_pins_excludes_mode_validation_and_empty_js_guard
     assert "shell: bash" in upd and "^[1-9][0-9]*$" in upd
     assert "^[0-9a-f]{40}$" in upd and "^[0-9]+$" in upd
     assert "gh pr list --head chore/catalog-updates --state open --base main" in upd
+
+
+@pytest.mark.unit
+def test_wave3_cli_zero_pii_wasapi_instance_and_terminal_sanitization(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from dualsense_bridge.audio.wasapi_com import WasapiEndpointDescriptor
+
+    # _format_safe_wasapi_instance extracts VID/PID only; never leaks serial tail or BT MAC
+    assert (
+        cli._format_safe_wasapi_instance(r"{2}.USB\VID_054C&PID_0CE6&MI_00\7&1a2b3c4d&0&0000")
+        == "VID_054C&PID_0CE6"
+    )
+    assert (
+        cli._format_safe_wasapi_instance(r"BTHENUM\DEV_112233445566\7&1234&0&Bluetooth")
+        == "<redacted>"
+    )
+    assert cli._format_safe_wasapi_instance("") == "<redacted>"
+
+    # _public_device_dict handles both DeviceInfo and fallback duck-typed objects
+    dirty_dev = DeviceInfo(
+        path=r"\\?\hid#vid_054c&pid_0ce6#serial99",
+        vid=0x054C,
+        pid=0x0CE6,
+        product_name="DualSense\x1b[31m\r\nC:\\Users\\Alice\\pad",
+        connection_mode="bluetooth",
+        serial="RAW_SN_999",
+        mac_address="AA:BB:CC:DD:EE:FF",
+        firmware_version="0x0520",
+    )
+    pub = cli._public_device_dict(dirty_dev)
+    assert pub["serial"] == "<redacted>" and pub["mac_address"] == "AA:BB:CC:**:**:FF"
+
+    class _BadToPublic:
+        vid = 0x054C
+        pid = 0x0CE6
+        product_name = "Duck\x1b[32mPad"
+        connection_mode = "usb"
+        serial = "DUCK_SN_42"
+        mac_address = "11:22:33:44:55:66"
+
+        def to_public_dict(self) -> object:
+            return None
+
+    fallback_pub = cli._public_device_dict(_BadToPublic())
+    assert fallback_pub["product_name"] == "DuckPad"
+    assert fallback_pub["serial"] == "<redacted>"
+    assert fallback_pub["mac_address"] == "11:22:33:**:**:66"
+
+    fake_wasapi = [
+        WasapiEndpointDescriptor(
+            endpoint_id="{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}",
+            friendly_name="Speakers\x1b[31m (DualSense)",
+            instance_id=r"{2}.USB\VID_054C&PID_0CE6&MI_00\SERIALTAIL999",
+            is_dualsense=True,
+        ),
+        WasapiEndpointDescriptor(
+            endpoint_id="{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+            friendly_name="",
+            instance_id=r"BTHENUM\DEV_112233445566\7&1234",
+            is_dualsense=True,
+        ),
+    ]
+    with (
+        patch("dualsense_bridge.cli.enumerate_dualsense_hid_devices", return_value=[dirty_dev]),
+        patch("dualsense_bridge.cli.enumerate_wasapi_render_endpoints", return_value=fake_wasapi),
+        patch("dualsense_bridge.cli.enumerate_winmm_audio_devices", return_value=[]),
+    ):
+        assert cli._cmd_probe_hid() == 0
+    out = capsys.readouterr().out
+    assert "AA:BB:CC:**:**:FF" in out and "VID_054C&PID_0CE6" in out
+    assert "Unnamed WASAPI Endpoint" in out and "instance=<redacted>" in out
+    for leaked in ("RAW_SN_999", "DD:EE:FF", "SERIALTAIL999", "112233445566", "Alice", "\x1b[31m"):
+        assert leaked not in out
+
+    # _announce_server_ready sanitizes product_name
+    url = cli._announce_server_ready(
+        "127.0.0.1", 8765, "Pad\x1b[31m C:\\Users\\Alice\\x", open_browser=False
+    )
+    assert url == "http://127.0.0.1:8765"
+    ready_out = capsys.readouterr().out
+    assert "Alice" not in ready_out and "\x1b[31m" not in ready_out
+
+
+@pytest.mark.unit
+def test_wave3_catalog_script_ci_workflows_and_docs_hardening(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. check_catalog_updates: no '~' in _SAFE_TAG_RE, casefold dupes, fail-closed, scrubbed err
+    with pytest.raises(ValueError, match="Unsafe release tag"):
+        check_catalog_updates._validate_release_tag("v1.0~beta")
+
+    with pytest.raises(ValueError, match="Duplicate game id"):
+        check_catalog_updates._validate_games_catalog([
+            _sample_game(id="RDR2", exe_names=["a.exe"]),
+            _sample_game(id="rdr2", exe_names=["b.exe"]),
+        ])
+    with pytest.raises(ValueError, match="Duplicate mod id"):
+        check_catalog_updates._validate_mods_catalog([
+            _sample_mod(id="Demo_Mod"),
+            _sample_mod(id="demo_mod"),
+        ])
+
+    # Fail-closed lstat & ancestor symlink guard in _atomic_write_text / _write_github_output
+    monkeypatch.setattr(os, "lstat", lambda _p: (_ for _ in ()).throw(PermissionError("denied")))
+    assert check_catalog_updates._is_symlink_or_junction(tmp_path / "x.txt") is True
+    with pytest.raises(ValueError, match="symlink or junction"):
+        check_catalog_updates._atomic_write_text(tmp_path / "out.json", "{}")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "gh_out.txt"))
+    with pytest.raises(ValueError, match="symlink or junction"):
+        check_catalog_updates._write_github_output(True, 1)
+    monkeypatch.undo()
+
+    # Stderr exception scrubbing in check_mods_updates & main
+    bad_mods = tmp_path / "mods.json"
+    bad_mods.write_text(json.dumps([_sample_mod()]), encoding="utf-8")
+    check_catalog_updates.check_mods_updates(
+        bad_mods,
+        fetcher=lambda _u: (_ for _ in ()).throw(
+            RuntimeError(r"boom at C:\Users\SecretBob\x token=ghp_secret1234")
+        ),
+    )
+    err1 = capsys.readouterr().err
+    assert "SecretBob" not in err1 and "ghp_secret1234" not in err1
+
+    monkeypatch.setattr(
+        check_catalog_updates,
+        "validate_all_bundled_catalogs",
+        lambda: (_ for _ in ()).throw(ValueError(r"bad C:\Users\SecretBob\catalog.json")),
+    )
+    assert check_catalog_updates.main([]) == 1
+    assert "SecretBob" not in capsys.readouterr().err
+    monkeypatch.undo()
+
+    # 2. CI workflows upgraded to node24 SHAs, deduplicated fuzz, probe-hid, SAST, catalog pytest
+    ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    upd = (REPO_ROOT / ".github" / "workflows" / "update-catalogs.yml").read_text("utf-8")
+    for sha in (
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+    ):
+        assert sha in ci and sha in upd
+    assert "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1" in ci
+    assert "python run.py probe-hid" in ci
+    assert "tests/test_fuzz_properties.py" not in ci
+    assert "semgrep --error --config p/security-audit --config p/secrets --config p/github-actions" in ci  # noqa: E501
+    assert 'pip install -e ".[dev]"' in upd
+    assert "python -m pytest -q --no-cov tests/test_catalog_sync.py" in upd
+
+    # 3. Repository docs updated and synced
+    win11_doc = (REPO_ROOT / "docs" / "WIN11_MIGRATION_AND_SETUP.md").read_text(encoding="utf-8")
+    assert "26H2" in win11_doc and "26300" in win11_doc and "059bbb4d" not in win11_doc
+    buyers_doc = (REPO_ROOT / "docs" / "BUYERS_GUIDE.md").read_text(encoding="utf-8")
+    assert "WIN11_MIGRATION_AND_SETUP.md" in buyers_doc and "26300" in buyers_doc
+    eco_doc = (REPO_ROOT / "docs" / "ECOSYSTEM_RESEARCH.md").read_text(encoding="utf-8")
+    for token in ("v2.4.1", "v0.10.0-alpha.1", "DualSenseClient/DS5Dongle", "26300"):
+        assert token in eco_doc
+    arch_doc = (REPO_ROOT / "docs" / "ARCHITECTURE_AND_ROADMAP.md").read_text(encoding="utf-8")
+    for token in ("core/_runtime/", "_win32_sess", "protocol/", "26300"):
+        assert token in arch_doc
+
+
+@pytest.mark.unit
+def test_wave3_cli_tray_helpers_and_deferred_cancel(capsys: pytest.CaptureFixture[str]) -> None:
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        shutdown = asyncio.Event()
+        bg_tasks: set[asyncio.Task[None]] = set()
+        engine = MagicMock()
+        engine.get_snapshot.return_value = {
+            "connected": True,
+            "arbitration": {"connection_mode": "usb", "label": "Default"},
+            "input": {"battery_percent": 80, "battery_status": "charging"},
+            "audio": {"live_haptics": {"running": False}},
+            "power_guardian": {"eco_active": True},
+        }
+        engine.get_live_haptics_status.return_value = types.SimpleNamespace(running=False)
+        engine.get_power_guardian_status.return_value = {
+            "config": {"auto_eco_throttle_enabled": False}
+        }
+        state = cli._build_tray_state(engine)
+        assert state.connected is True and state.battery_percent == 80 and state.eco_active is True
+
+        with patch("dualsense_bridge.cli.webbrowser.open"):
+            cbs = cli._make_tray_callbacks(
+                engine, "http://127.0.0.1:8765", shutdown, loop, bg_tasks
+            )
+            for cb in (
+                cbs.on_open_ui,
+                cbs.on_toggle_live_haptics,
+                cbs.on_toggle_eco,
+                cbs.on_disconnect_bt,
+            ):
+                assert cb is not None
+                cb()
+            await asyncio.sleep(0.05)
+            assert cbs.on_quit is not None
+            cbs.on_quit()
+            await asyncio.sleep(0.02)
+        assert shutdown.is_set()
+        engine.start_live_haptics.assert_called_once_with("auto")
+        engine.update_power_guardian_config.assert_called_once_with(
+            {"auto_eco_throttle_enabled": True}
+        )
+        engine.disconnect_bluetooth.assert_called_once()
+
+        # _tray_refresh_loop exits cleanly once shutdown is set
+        fake_tray = MagicMock()
+        fake_tray.is_running = True
+        await cli._tray_refresh_loop(fake_tray, engine, shutdown)
+
+        # _start_tray_controller handles failed start cleanly with PII scrub
+        fail_tray = MagicMock()
+        fail_tray.start.return_value = False
+        fail_tray.last_error = r"tray fail C:\Users\SecretBob\x"
+        with patch(
+            "dualsense_bridge.core.win32_tray.WindowsTrayController", return_value=fail_tray
+        ):
+            res = await cli._start_tray_controller(
+                engine, "http://127.0.0.1:8765", asyncio.Event(), loop
+            )
+        assert res[0] is None and res[1] is None
+        assert "SecretBob" not in capsys.readouterr().err
+
+        # _cancel_tasks_deferred handles already-failed done task and cancelled pending task
+        async def _boom() -> None:
+            raise RuntimeError(r"bg err C:\Users\SecretBob\y")
+
+        async def _sleep() -> None:
+            await asyncio.sleep(10)
+
+        t_boom = asyncio.create_task(_boom())
+        t_sleep = asyncio.create_task(_sleep())
+        await asyncio.sleep(0.02)
+        cancelled = await cli._cancel_tasks_deferred([t_boom, t_sleep], None)
+        assert cancelled is None
+        assert "SecretBob" not in capsys.readouterr().err
+
+    asyncio.run(_run())
+
+
+@pytest.mark.unit
+def test_wave3_scrub_redos_linear_and_quoted_json_pnp_hwid_bypasses() -> None:
+    # R1-07: Strictly linear O(n) runtime on adversarial URL/secret/PnP payloads
+    adversarial_inputs = (
+        "A" * 8000,
+        "https://" + "a" * 8000,
+        "https://" + "a" * 4000 + ":" + "b" * 4000 + "@",
+        "https://" + "a:" * 3000 + " x@y",
+        'password="' + "a" * 8000,
+        "USB#VID_054C&PID_0CE6" + "&A" * 2000,
+    )
+    for payload in adversarial_inputs:
+        t0 = time.monotonic()
+        _ = doctor_scrub.scrub_pii_text(payload)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert elapsed_ms < 50.0, f"Scrubber took {elapsed_ms:.1f}ms on len={len(payload)}"
+
+    # R1-08: Quoted values with spaces/commas, JSON KVs, quoted Authorization headers
+    quoted_kv = 'password="my secret pass" token="abc,def" serial=\'SN 12345\''
+    out_qkv = doctor_scrub.scrub_pii_text(quoted_kv)
+    for leaked in ("my secret pass", "abc,def", "SN 12345"):
+        assert leaked not in out_qkv
+    assert out_qkv == 'password="[REDACTED]" token="[REDACTED]" serial=\'[REDACTED]\''
+
+    json_secrets = (
+        '{"serial": "SN998877", "token": "mysecret123", "password": "hunter2", '
+        '"Authorization": "Basic dXNlcjpwYXNz"}'
+    )
+    out_json = doctor_scrub.scrub_pii_text(json_secrets)
+    for leaked in ("SN998877", "mysecret123", "hunter2", "dXNlcjpwYXNz"):
+        assert leaked not in out_json
+    parsed = json.loads(out_json)
+    assert parsed == {
+        "serial": "[REDACTED]",
+        "token": "[REDACTED]",
+        "password": "[REDACTED]",
+        "Authorization": "[REDACTED]",
+    }
+
+    sq_auth = "{'Authorization': 'Bearer super_secret_99'}"
+    assert doctor_scrub.scrub_pii_text(sq_auth) == "{'Authorization': '[REDACTED]'}"
+
+    # Safe literal placeholders preserved even when quoted
+    safe_json = '{"serial": "n/a", "token": "<redacted>", "password": "[REDACTED]"}'
+    assert doctor_scrub.scrub_pii_text(safe_json) == safe_json
+    safe_sq = "serial='n/a' token='<redacted>'"
+    assert doctor_scrub.scrub_pii_text(safe_sq) == safe_sq
+
+    # R1-08: Win32 '#' & '\' delimiters for BTHENUM/BTHLE/HID/USB with &REV_/&MI_/&COL suffixes
+    hwid_cases = [
+        (r"BTHENUM#DEV_AABBCCDDEEFF#8&12345678", "<device-id>", ("AABBCCDDEEFF", "12345678")),
+        (r"BTHLE#DEV_112233445566#7&abcd", "<device-id>", ("112233445566", "abcd")),
+        (
+            r"BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054c_PID&0ce6\8&1&112233445566",
+            "<device-id>",
+            ("112233445566",),
+        ),
+        (
+            r"HID\VID_054C&PID_0CE6\7&1a2b3c4d&0&0000",
+            r"HID\VID_054C&PID_0CE6\<redacted>",
+            ("1a2b3c4d",),
+        ),
+        (
+            r"HID#VID_054C&PID_0CE6#7&1a2b3c4d&0&0000",
+            r"HID\VID_054C&PID_0CE6\<redacted>",
+            ("1a2b3c4d",),
+        ),
+        (
+            r"USB\VID_054C&PID_0CE6&REV_0100\7&1a2b3c4d&0&0000",
+            r"USB\VID_054C&PID_0CE6&REV_0100\<redacted>",
+            ("1a2b3c4d",),
+        ),
+        (
+            r"HID#VID_054C&PID_0CE6&MI_03&COL01#8&deadbeef&0&0000",
+            r"HID\VID_054C&PID_0CE6&MI_03&COL01\<redacted>",
+            ("deadbeef",),
+        ),
+    ]
+    for raw, expected, forbidden in hwid_cases:
+        cleaned = doctor_scrub.scrub_pii_text(raw)
+        assert cleaned == expected, f"Expected {expected!r}, got {cleaned!r} for {raw!r}"
+        for tok in forbidden:
+            assert tok not in cleaned

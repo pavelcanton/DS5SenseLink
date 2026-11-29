@@ -1,65 +1,73 @@
 # Архитектура DualSense Bridge и дорожная карта (Фаза 1 → Фаза 2)
 
-Проект спроектирован по принципам **deep modules, narrow interfaces** (*A Philosophy of Software Design* / `deslop-please`): строгая направленная иерархия слоёв без циклических зависимостей, неизменяемые доменные модели (`frozen` dataclasses / Pydantic v2), узкие публичные фасады и 100% детерминируемая бизнес-логика, независимая от ОС.
+Проект спроектирован по принципам **deep modules, narrow interfaces** (*A Philosophy of Software Design*): чёткое разделение слоёв с узкими публичными фасадами, неизменяемые доменные модели (`frozen` dataclasses / Pydantic v2), fail-closed проверки файловой системы и Zero-PII/System32-hardening (Waves 1–3, **v0.5.0** под Windows 10 и **Windows 11 26H2 / Build 26300**).
 
 ---
 
-## 1. Архитектурная схема слоёв (Strict DAG)
+## 1. Архитектурная схема слоёв и состав модулей (`src/dualsense_bridge/`)
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 4: Presentation & CLI                                                 │
-│   cli.py  ──▶  web/server.py + web/routes_live.py + web/routes_mods.py      │
-│                (127.0.0.1 aiohttp REST + WebSocket + 9-tab Web UI)          │
-└───────────────────────────────┬─────────────────────────────┬───────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Layer 4: Presentation & CLI                                                  │
+│   cli.py  ──▶  web/{server,http_utils,routes_live,routes_mods,               │
+│                     routes_catalog,routes_features,routes_fw2,routes_fw3}.py │
+│                (127.0.0.1 aiohttp REST + WS + 9-tab Web UI + OBS /overlay)   │
+└───────────────────────────────┬─────────────────────────────┬────────────────┘
                                 │                             │
                                 ▼                             ▼
-┌─────────────────────────────────────────────┐   ┌───────────────────────────┐
-│ Layer 3: Application Core & Mods            │   │ Layer 2b: System Doctor   │
-│   mods/dsx_udp.py (UDP 6969 v2/v3.1+)       │   │   doctor/checks.py        │
-│   mods/{catalog,downloader,installer}.py    │   │   (read-only Win10/11 /   │
-│         │                                   │   │    TCP/driver/BT/audio)   │
-│         ▼                                   │   └─────────────┬─────────────┘
-│   core/engine.py (Facade Coordinator)       │                 │
-│     ├── core/profiles.py  (5-Layer Arbiter) │                 │
-│     ├── core/recorder.py  (Lab Replay)      │                 │
-│     ├── core/game_detector.py (Win32)       │                 │
-│     └── core/game_scanner.py (Steam/Epic)   │                 │
-└─────────┬─────────────────┬─────────────────┘                 │
+┌──────────────────────────────────────────────┐  ┌────────────────────────────┐
+│ Layer 3: Application Core & Mods             │  │ Layer 2b: System Doctor    │
+│   core/engine.py (Facade Coordinator)        │  │   doctor/checks.py         │
+│   core/_runtime/{_engine_audio,_fs_guard,    │  │   doctor/_scrub.py         │
+│     _fw2_runtime,_fw3_runtime,_hid_async,    │  │   doctor/_win32_net.py     │
+│     _pii,_snapshot,_subscribers,             │  │   (read-only OS/TCP/UDP/   │
+│     _yield_policy}.py                        │  │    driver/BT/HID/WASAPI)   │
+│   core/{profiles,recorder,game_detector,     │  └─────────────┬──────────────┘
+│     game_scanner,catalog_sync,hardware_deck, │                │
+│     health_bench,power_guardian,win32_tray,  │                │
+│     audio_trigger,led_effects,multi_pad,     │                │
+│     recipes,trigger_detents,wiretap}.py      │                │
+│   mods/{dsx_udp,_dsx_codec,catalog,          │                │
+│     downloader,installer,_fs_safe,           │                │
+│     _http_safe,_installer_paths}.py          │                │
+└─────────┬─────────────────┬──────────────────┘                │
           │                 │                                   │
           ▼                 ▼                                   ▼
-┌────────────────────┐ ┌───────────────────────────┐ ┌────────────────────────┐
-│ Layer 1: Audio DSP │ │ Layer 2c: Racing Telemetry│ │ Layer 2a: Transport    │
-│  audio/dsp.py      │ │  telemetry/models.py      │ │  transport/base.py     │
-│  audio/haptics.py  │ │  telemetry/parsers.py     │ │  transport/win32_hid.py│
-│  audio/playback.py │ │  telemetry/receivers.py   │ │  transport/mock.py     │
-│  audio/wasapi_com  │ │  (Forza/F1/AC/EVO/BeamNG) │ └───────────┬────────────┘
-│  audio/wasapi_ct.. │ └─────────────┬─────────────┘             │
+┌────────────────────┐ ┌───────────────────────────┐ ┌─────────────────────────┐
+│ Layer 1: Audio DSP │ │ Layer 2c: Telemetry & DSU │ │ Layer 2a: Transport     │
+│  audio/dsp.py      │ │  telemetry/models.py      │ │  transport/base.py      │
+│  audio/haptics.py  │ │  telemetry/parsers.py     │ │  transport/win32_hid.py │
+│  audio/resampler   │ │  telemetry/receivers.py   │ │  transport/_win32_api   │
+│  audio/playback.py │ │  telemetry/dsu_server.py  │ │  transport/_win32_enum  │
+│  audio/channel_test│ │  (Forza/F1/AC/EVO/BeamNG  │ │  transport/_win32_sess. │
+│  audio/endpoint_vol│ │   + CemuHook DSU v1001)   │ │  transport/mock.py      │
+│  audio/wasapi_*    │ └─────────────┬─────────────┘ └───────────┬─────────────┘
+│  audio/process_lb  │               │                           │
 │  audio/live_stream │               │                           │
 └─────────┬──────────┘               │                           │
           │                          ▼                           ▼
-┌─────────┴───────────────────────────────────────────────────────────────────┐
-│ Layer 0: Pure DualSense Protocol & Bundled Catalogs (Zero OS / Zero I/O)    │
-│   protocol/constants.py · protocol/crc32.py                                 │
-│   protocol/triggers.py  (Nielk1 + Opcode Firewall)                          │
-│   protocol/reports.py   (USB 0x01/0x02, BT 0x31..0x39, TLV, Guard)          │
-│   data/{games_catalog,mods_catalog,buyers_guide}.json (deep-copy cached)    │
-└─────────────────────────────────────────────────────────────────────────────┘
+┌─────────┴────────────────────────────────────────────────────────────────────┐
+│ Layer 0: Pure Protocol, Paths & Bundled Catalogs (Zero OS / Zero I/O)        │
+│   paths.py (frozen-aware _MEIPASS & fail-closed user_data_dir)               │
+│   protocol/{constants,crc32,_validation,calibration,edge,triggers,reports}   │
+│   data/{games_catalog,mods_catalog,buyers_guide}.json (deep-copy cached)     │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Ключевые инварианты архитектуры
-- **Zero module cycles**: все импорты направлены строго сверху вниз (`Layer N → Layer < N`).
-- **No field-leaks**: все команды к состоянию идут через высокоуровневые методы `DualSenseWorkbenchEngine` (`apply_trigger`, `apply_manual_command`, `apply_mod_command`, `select_profile`, `toggle_direct_hid_yield_game`, `get_snapshot`), а не через мутацию внутренних словарей.
-- **Immutability**: доменные объекты (`TriggerEffect`, `OutputCommand`, `InputState`, `TelemetryFrame`, `ProfileConfigModel`, `DiagnosticReport`) неизменяемы; обновление состояния порождает новый снимок.
+- **Слоистая зависимость и честный статус циклов**: слои `0`, `1`, `2a/2b/2c` и `4` строго однонаправлены сверху вниз (`Layer N → Layer < N`) и не содержат обратных импортов. Внутри `Layer 3` на текущем этапе `v0.5.0` сохраняется локальная перекрёстная связь `core ↔ mods` (например, `core/catalog_sync.py` ↔ `mods/catalog.py` и `mods/dsx_udp.py` ↔ `core/engine.py`), которая зафиксирована и запланирована к развязыванию в Wave 4/6.
+- **No field-leaks**: все команды к состоянию идут через высокоуровневые методы `DualSenseWorkbenchEngine` (`apply_trigger`, `apply_manual_command`, `apply_mod_command`, `select_profile`, `toggle_direct_hid_yield_game`, `get_snapshot`), а вспомогательная оркестрация вынесена в приватный пакет `core/_runtime/*`.
+- **Immutability**: доменные объекты (`TriggerEffect`, `OutputCommand`, `InputState`, `TelemetryFrame`, `ProfileConfigModel`, `DiagnosticReport`, `DeviceInfo`) неизменяемы; обновление состояния порождает новый снимок.
 - **Priority Arbitration**:
   ```
   MOD_UDP (DSX 6969, с TTL)  >  MANUAL_LAB (Web UI / CLI)  >  TELEMETRY (Forza/F1/AC/BeamNG)  >  GAME_PROFILE (авто по процессу)  >  DEFAULT
   ```
-- **Security by default**:
-  - Web UI и DSX UDP привязаны строго к `127.0.0.1`.
-  - WebSocket проверяет `Origin` / `Host` (защита от CSWSH).
-  - Trigger Opcode Firewall перехватывает `0xFC–0xFE` и устаревшие опкоды на всех входах (REST, UDP, профили, рекордер).
-  - Файлы профилей и записей проходят жёсткую санитизацию имён (защита от path traversal).
+- **Security by default (усилено в Waves 1–3)**:
+  - Web UI, DSX UDP (`6969`), CemuHook/DSU (`26760`) и гоночная телеметрия привязаны строго к `127.0.0.1` / loopback.
+  - WebSocket и mutating REST проверяют `Origin` / `Host` и `X-CSRF-Token` (защита от CSWSH/CSRF).
+  - **Trigger Opcode Firewall** перехватывает `0xFC–0xFE` и устаревшие опкоды на всех входах (REST, UDP, профили, рекордер).
+  - **Zero-PII** на границах CLI, `doctor`, REST/WS и логов: `DeviceInfo.to_public_dict()`, `protocol/_validation.py` (`mask_mac_address`, `strip_control_chars`) и `doctor/_scrub.py` скрывают локальные пути, учётные данные, серийники, BT MAC и WASAPI/PnP ID.
+  - **Win32 DLL pinning & fail-closed FS guards**: все системные Win32 DLL загружаются с `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x00000800`); файловые операции в `paths.py`, `core/_runtime/_fs_guard.py`, `mods/_fs_safe.py` и скриптах сборки/обновления проверяют symlink/junction/reparse-точки fail-closed (битовая маска `IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000` + `os.lstat`).
 
 ---
 
@@ -79,8 +87,8 @@
 
 ## 3. Дорожная карта Фазы 2: Нативный C# `.NET 10` Virtual USB Composite DualSense
 
-Чтобы проект запускался немедленно на любом ПК с Windows 10 / 11 и Python 3.11+ без установки `.NET`/C++/Rust тулчейнов и системных драйверов, развитие разделено на две фазы:
-- **Фаза 1 (реализована сейчас на Python 3.11+ / 3.13)**: немедленно запускаемый локальный адаптер, нативный USB/BT HID через Win32 API (`ctypes`), Audio-to-Haptics + 4-ch `0x0033` вывод, Click-proof Mic DSP, DSX UDP `6969` сервер, Trigger Lab + Recorder/Replayer, детектор игр, системный Doctor и Web Dashboard.
+Чтобы проект запускался немедленно на любом ПК с Windows 10 / 11 (включая **Windows 11 26H2, Build 26300**) и Python 3.11+ без установки `.NET`/C++/Rust тулчейнов и системных драйверов, развитие разделено на две фазы:
+- **Фаза 1 (`v0.5.0`, реализована и усилена в Waves 1–3 на Python 3.11+ / 3.13)**: немедленно запускаемый локальный адаптер, нативный USB/BT HID через Win32 API (`ctypes` + `LOAD_LIBRARY_SEARCH_SYSTEM32`), Audio-to-Haptics + 4-ch `0x0033` вывод + `F7` Per-Process WASAPI Loopback (Win11 `20348+` / `26H2 Build 26300`), `T2` M/S Center-Duck + Transient Shaper, `T4` Trigger-Sync VCM Micro-Detents, Click-proof Mic DSP, DSX UDP `6969` сервер, `F6` CemuHook/DSU v1001, `F5` Controller Health Lab (`IMU 0x05`), `F3`/`F4` Hardware Control Deck + Win32 System Tray, `T3` Multi-Controller Hub (P1–P4), OBS `/overlay`, Trigger Lab + Recorder/Replayer, детектор игр, системный Doctor (Zero-PII) и 9-вкладочный Web Dashboard.
 - **Фаза 2 (когда потребуется программный мост BT → Virtual USB DualSense для игр без BT-поддержки)**:
 
 ### План реализации Фазы 2 (`.NET 10` + `HIDMaestro.Core` + `usbip-win2`)

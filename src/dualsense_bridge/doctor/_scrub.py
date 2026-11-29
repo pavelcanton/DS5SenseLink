@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import getpass
 import ipaddress
 import os
 import pathlib
 import re
+import socket
+from collections.abc import Callable
 from typing import Any
 
 _QUOTED_PATH_PREFIX = (
     r"(?:"
     r"\\\\[?.]\\"
     r"|\\\\[^\\\r\n\"'\s]+\\"
-    r"|\\(?:Device|SystemRoot|\?\?)\\"
-    r"|[A-Za-z]:(?:\\\\|[\\/])"
+    r"|(?:\\/|/\\)[^\\/\r\n\"'\s]+[\\/]"
+    r"|\\(?:Device|SystemRoot|Users|\?\?)\\"
+    r"|[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\"'\s]+(?:\\\\|[\\/]))"
     r"|file://"
     r"|//[^/\r\n\"'\s]+/"
     r"|/(?:Users|home)/"
@@ -27,7 +32,9 @@ _QUOTED_PATH_DQ_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTED_PATH_SQ_RE = re.compile(
-    r"'(?:" + _QUOTED_PATH_PREFIX + r"[^\r\n']+|%[A-Za-z_][A-Za-z0-9_()]*%)'",
+    r"'(?:"
+    + _QUOTED_PATH_PREFIX
+    + r"(?:[^\r\n']|'(?=[A-Za-z0-9\\]))+|%[A-Za-z_][A-Za-z0-9_()]*%)'",
     re.IGNORECASE,
 )
 
@@ -35,7 +42,8 @@ _NEXT_PATH_OR_FLAG = (
     r"(?:"
     r"[A-Za-z]:(?:\\\\|[\\/])"
     r"|\\\\"
-    r"|\\(?:Device|SystemRoot|\?\?)\\"
+    r"|(?:\\/|/\\)[^\\/\r\n\s]+[\\/]"
+    r"|\\(?:Device|SystemRoot|Users|\?\?)\\"
     r"|file://"
     r"|//[^/\r\n\s]+/"
     r"|/(?:Users|home)/"
@@ -48,7 +56,7 @@ _NEXT_PATH_OR_FLAG = (
 _PROSE_STOPWORDS = (
     r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when)\b"
 )
-_ATOM_CHAR = r"(?:[^\s\\/\r\n\"',;:|<>?*()]|'(?=[A-Za-z0-9]))"
+_ATOM_CHAR = r"(?:[^\s\\/\r\n\"',;:|<>?*()]|'(?=[A-Za-z0-9])|,(?=[^\s\\/\r\n\"',;:|<>?*()]))"
 _BALANCED_PAREN = r"\([^\r\n\\/\"',;:|<>?*()]+\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
 _PATH_SEP = r"(?:\\\\|[\\/])"
@@ -58,7 +66,8 @@ _NO_EXT_WORD = (
 )
 _EXT_WORD = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}(?=$|[\s\"',;:|<>?*().,;])"
 _EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
-_TAIL_WORD = rf"(?!{_PROSE_STOPWORDS})(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT}"
+_STOPWORD_NOT_TITLE = rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?-i:[A-Z]))"
+_TAIL_WORD = rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT}"
 _FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?"
 
 _PATH_PII_RE = re.compile(
@@ -66,10 +75,11 @@ _PATH_PII_RE = re.compile(
     r"\\\\\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\"
     r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
     r"|\\\\[^\\\r\n\s\"',;:|<>?*]+\\"
+    r"|(?:\\/|/\\)[^\\/\r\n\s\"',;:|<>?*]+[\\/]"
     r"|\\\?\?\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
-    r"|\\(?:Device|SystemRoot)\\"
+    r"|\\(?:Device|SystemRoot|Users)\\"
     r"|file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|\\))"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
     r"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/"
     r"|(?<![A-Za-z0-9_])/(?:Users|home)/"
     r"|(?<![A-Za-z0-9_])/mnt/[a-z]/"
@@ -106,8 +116,45 @@ _INLINE_MAC_RE = re.compile(
 _DOT_MAC_RE = re.compile(
     r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
-_BEARER_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"']+", re.IGNORECASE)
-_KV_SECRET_RE = re.compile(r"\b(serial|api_key)\s*=\s*([^\s,;)\"']+)", re.IGNORECASE)
+_URL_CREDS_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/@:]+:[^\s/@]+)@"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"""(?P<prefix>\bAuthorization(?P<kq>["']?)\s*:\s*)"""
+    r"""(?:(?P<dq>")(?:Basic|Bearer|Token)[ \t]+[^"\r\n]+"|"""
+    r"""(?P<sq>')(?:Basic|Bearer|Token)[ \t]+[^'\r\n]+'|"""
+    r"""(?:Basic|Bearer|Token)[ \t]+[^\s,;)"'}]+)""",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"'\}]+", re.IGNORECASE)
+_KNOWN_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
+    r"(?![A-Za-z0-9_-])"
+)
+_KV_SECRET_RE = re.compile(
+    r"""(?P<prefix>\b(?:serial|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"""
+    r"""|client[_-]?secret|private[_-]?key|token|password|passwd|secret)"""
+    r"""(?P<kq>["']?)\s*[:=]\s*)"""
+    r"""(?:"(?P<dqval>[^"\r\n]+)"|'(?P<sqval>[^'\r\n]+)'|(?P<uqval>[^\s,;)"'&}]+))""",
+    re.IGNORECASE,
+)
+_KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"n/a", "none", "<redacted>", "[redacted]", "redacted"}
+)
+_BTH_HWID_RE = re.compile(
+    r"\bBTH(?:ENUM|LE(?:DEVICE)?)(?:\\\\|[\\#])[^\s,;)\"']+",
+    re.IGNORECASE,
+)
+_USB_HWID_RE = re.compile(
+    r"(?:\{\d{1,6}\}\.)?\b(USB|HID)(?:\\\\|[\\#])"
+    r"(VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}(?:&[A-Za-z0-9_]{1,16}){0,8})"
+    r"(?:\\\\|[\\#])[^\s,;)\"']+",
+    re.IGNORECASE,
+)
+_WASAPI_ENDPOINT_RE = re.compile(
+    r"\{[0-9.]+\}\.\{[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}",
+    re.IGNORECASE,
+)
 _IPV6_BODY = r"(?:[0-9A-Fa-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})"
 _IPV6_ZONE = r"(?:%[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)?"
 _IPV6_BRACKET_RE = re.compile(
@@ -123,11 +170,8 @@ _PRIVATE_IPV4_RE = re.compile(
 )
 _UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re.IGNORECASE)
 
-_ACTIVE_ENV_VARS: tuple[tuple[str, str], ...] = (
-    ("COMPUTERNAME", "<host>"),
-    ("USERDOMAIN", "<host>"),
-    ("USERNAME", "<user>"),
-)
+_HOST_ENV_VARS: tuple[str, ...] = ("COMPUTERNAME", "HOSTNAME", "USERDOMAIN")
+_USER_ENV_VARS: tuple[str, ...] = ("USERNAME", "USER")
 _ACTIVE_ENV_SKIP: frozenset[str] = frozenset(
     {
         "user",
@@ -149,10 +193,149 @@ _ACTIVE_ENV_SKIP: frozenset[str] = frozenset(
         "sony",
         "bridge",
         "dualsense",
+        "dev",
+        "app",
+        "win",
+        "usb",
+        "hid",
+        "web",
+        "api",
+        "run",
+        "log",
+        "tmp",
+        "bin",
+        "src",
+        "sys",
+        "net",
+        "tcp",
+        "udp",
+        "mac",
+        "cpu",
+        "gpu",
+        "ram",
+        "led",
+        "mic",
+        "pad",
+        "ps5",
+        "ds5",
+        "dsx",
+        "mod",
+        "exe",
+        "dll",
+        "inf",
+        "com",
+        "org",
+        "all",
+        "any",
+        "one",
+        "two",
+        "new",
+        "old",
+        "set",
+        "get",
+        "put",
+        "add",
+        "end",
+        "top",
+        "key",
+        "off",
+        "out",
+        "err",
+    }
+)
+_AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset(
+    {
+        "will",
+        "may",
+        "can",
+        "mark",
+        "bill",
+        "pat",
+        "art",
+        "max",
+        "grant",
+        "grace",
+        "hope",
+        "joy",
+        "rob",
+        "ray",
+        "don",
+        "kit",
+        "van",
+        "wade",
+        "ward",
+        "chase",
+        "clay",
+        "dale",
+        "dean",
+        "drew",
+        "ford",
+        "gene",
+        "gray",
+        "grey",
+        "jack",
+        "jade",
+        "june",
+        "lane",
+        "link",
+        "long",
+        "miles",
+        "nick",
+        "page",
+        "reed",
+        "rich",
+        "rose",
+        "ruby",
+        "rush",
+        "sage",
+        "shaw",
+        "west",
+        "wood",
+        "amber",
+        "angel",
+        "april",
+        "august",
+        "brook",
+        "cliff",
+        "dawn",
+        "faith",
+        "frank",
+        "hazel",
+        "holly",
+        "iris",
+        "ivory",
+        "lance",
+        "lily",
+        "mason",
+        "mercy",
+        "olive",
+        "pearl",
+        "penny",
+        "robin",
+        "roman",
+        "sandy",
+        "stone",
+        "storm",
+        "sunny",
+        "victor",
+        "violet",
+        "winter",
     }
 )
 _MAC_KEYS: frozenset[str] = frozenset({"mac_address", "mac", "bt_mac", "device_mac"})
-_SENSITIVE_KEY_TOKENS: tuple[str, ...] = ("serial", "token", "secret", "api_key", "password")
+_SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
+    "serial",
+    "token",
+    "secret",
+    "api_key",
+    "api-key",
+    "apikey",
+    "password",
+    "passwd",
+    "private_key",
+    "private-key",
+    "authorization",
+)
 _MAX_SCRUB_DEPTH = 32
 
 
@@ -202,34 +385,98 @@ def _scrub_home_dir(text: str) -> str:
     return cleaned
 
 
+def _scrub_auth_header_repl(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    if match.group("dq") is not None:
+        return f'{prefix}"[REDACTED]"'
+    if match.group("sq") is not None:
+        return f"{prefix}'[REDACTED]'"
+    return f"{prefix}[REDACTED]"
+
+
+def _scrub_kv_secret_repl(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    dqval = match.group("dqval")
+    if dqval is not None:
+        if dqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+            return match.group(0)
+        return f'{prefix}"[REDACTED]"'
+    sqval = match.group("sqval")
+    if sqval is not None:
+        if sqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+            return match.group(0)
+        return f"{prefix}'[REDACTED]'"
+    uqval = match.group("uqval")
+    if uqval.lower() in _KV_SAFE_PLACEHOLDERS:
+        return match.group(0)
+    return f"{prefix}[REDACTED]"
+
+
+def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        return tok if tok.islower() else placeholder
+
+    return _repl
+
+
+def _gather_local_identity_tokens() -> list[tuple[str, str]]:
+    raw_items: list[tuple[str, str]] = [
+        (os.environ.get(var, ""), "<host>") for var in _HOST_ENV_VARS
+    ]
+    with contextlib.suppress(OSError):
+        raw_items.append((socket.gethostname(), "<host>"))
+    raw_items.extend((os.environ.get(var, ""), "<user>") for var in _USER_ENV_VARS)
+    with contextlib.suppress(OSError, KeyError, ImportError):
+        raw_items.append((getpass.getuser(), "<user>"))
+    with contextlib.suppress(OSError, RuntimeError):
+        raw_items.append((pathlib.Path.home().name, "<user>"))
+
+    dedup: dict[str, tuple[str, str]] = {}
+    for raw, placeholder in raw_items:
+        val = raw.strip()
+        lower = val.lower()
+        if len(val) < 3 or lower in _ACTIVE_ENV_SKIP:
+            continue
+        if lower not in dedup:
+            dedup[lower] = (val, placeholder)
+    return sorted(dedup.values(), key=lambda item: len(item[0]), reverse=True)
+
+
 def _scrub_active_env_tokens(text: str) -> str:
     cleaned = text
-    for var_name, placeholder in _ACTIVE_ENV_VARS:
-        val = os.environ.get(var_name, "").strip()
-        if len(val) < 4 or val.lower() in _ACTIVE_ENV_SKIP:
-            continue
+    for val, placeholder in _gather_local_identity_tokens():
         pattern = re.compile(
             r"(?<![A-Za-z0-9_])" + re.escape(val) + r"(?![A-Za-z0-9_])",
             re.IGNORECASE,
         )
-        cleaned = pattern.sub(placeholder, cleaned)
+        if val.lower() in _AMBIGUOUS_ENGLISH_WORDS:
+            cleaned = pattern.sub(_make_ambiguous_repl(placeholder), cleaned)
+        else:
+            cleaned = pattern.sub(placeholder, cleaned)
     return cleaned
 
 
 def _scrub_pii_text(text: str) -> str:
-    """Scrub Windows/UNC/NT/Unix/file:// paths, env vars, MACs, secrets, and private IPs."""
-    cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', text)
+    """Scrub Windows/UNC/NT/Unix/file:// paths, env vars, MACs, secrets, HW IDs, and IPs."""
+    cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", text) if "://" in text and "@" in text else text
+    cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', cleaned)
     cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
     cleaned = _PATH_PII_RE.sub("<path>", cleaned)
     cleaned = _ENV_PII_RE.sub("<path>", cleaned)
     cleaned = _scrub_home_dir(cleaned)
+    cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
+    cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
+    cleaned = _USB_HWID_RE.sub(r"\1\\\2\\<redacted>", cleaned)
     cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
     cleaned = _IPV6_CANDIDATE_RE.sub(_scrub_ipv6_repl, cleaned)
     cleaned = _COMPACT_MAC_RE.sub("<mac>", cleaned)
     cleaned = _INLINE_MAC_RE.sub("<mac>", cleaned)
     cleaned = _DOT_MAC_RE.sub("<mac>", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(_scrub_auth_header_repl, cleaned)
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1=[REDACTED]", cleaned)
+    cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(_scrub_kv_secret_repl, cleaned)
     cleaned = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, cleaned)
     return _scrub_active_env_tokens(cleaned)
 
@@ -256,8 +503,6 @@ def _is_sensitive_key(key: str | None) -> bool:
 def _scrub_scalar_text(text: str, *, key: str | None) -> str:
     if key is not None and key.lower() in _MAC_KEYS:
         return mask_mac_address(text)
-    if _is_sensitive_key(key):
-        return "[REDACTED]"
     return _scrub_pii_text(text)
 
 
@@ -285,6 +530,8 @@ def _scrub_diag_value(
     """Recursively scrub PII/paths, PathLike/bytes, MACs, sensitive keys, and SecretStr."""
     if _depth >= _MAX_SCRUB_DEPTH or callable(getattr(value, "get_secret_value", None)):
         return "[REDACTED]"
+    if value is not None and _is_sensitive_key(key):
+        return "[REDACTED]"
     if isinstance(value, os.PathLike):
         raw_path = os.fspath(value)
         text_path = (
@@ -299,8 +546,6 @@ def _scrub_diag_value(
         return _scrub_scalar_text(value, key=key)
     if isinstance(value, (dict, list, tuple, set, frozenset)):
         return _scrub_container(value, key=key, depth=_depth, seen=_seen)
-    if value is not None and _is_sensitive_key(key):
-        return "[REDACTED]"
     return value
 
 
@@ -350,9 +595,16 @@ def _extract_service_executable(image_path: str) -> str:
     return _normalize_service_exe_prefix(exe) if exe else ""
 
 
+extract_service_executable = _extract_service_executable
+scrub_diag_value = _scrub_diag_value
+scrub_pii_text = _scrub_pii_text
+
 __all__ = [
     "_extract_service_executable",
     "_scrub_diag_value",
     "_scrub_pii_text",
+    "extract_service_executable",
     "mask_mac_address",
+    "scrub_diag_value",
+    "scrub_pii_text",
 ]

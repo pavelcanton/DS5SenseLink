@@ -55,19 +55,10 @@ from dualsense_bridge.doctor._win32_net import (
     _TCP_TABLE_OWNER_PID_LISTENER as _TCP_TABLE_OWNER_PID_LISTENER,
 )
 from dualsense_bridge.doctor._win32_net import (
-    _UDP_TABLE_OWNER_PID as _UDP_TABLE_OWNER_PID,
-)
-from dualsense_bridge.doctor._win32_net import (
-    _get_iphlpapi as _get_iphlpapi,
-)
-from dualsense_bridge.doctor._win32_net import (
     _MibTcp6RowOwnerPid as _MibTcp6RowOwnerPid,
 )
 from dualsense_bridge.doctor._win32_net import (
     _MibTcpRowOwnerPid as _MibTcpRowOwnerPid,
-)
-from dualsense_bridge.doctor._win32_net import (
-    _MibUdpRowOwnerPid as _MibUdpRowOwnerPid,
 )
 from dualsense_bridge.doctor._win32_net import (
     _query_windows_tcp_listener_ports as _query_windows_tcp_listener_ports,
@@ -96,6 +87,7 @@ _DRIVER_VER_RE = re.compile(
 )
 _MAX_INF_BYTES = 256 * 1024
 _MAX_INF_FILES = 64
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 _ORIG_WINDLL: Any = getattr(ctypes, "WinDLL", None)
 _ORIG_PATH_READ_TEXT: Any = pathlib.Path.read_text
 _ORIG_QUERY_TCP_PORTS: Any = _query_windows_tcp_listener_ports
@@ -270,16 +262,27 @@ def _configure_bluetooth_dlls(bth: Any, kernel32: Any) -> tuple[Any, Any]:
 
 @functools.lru_cache(maxsize=1)
 def _get_cached_bluetooth_dlls() -> tuple[Any, Any]:
-    bth = ctypes.WinDLL("BluetoothAPIs", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    bth = ctypes.WinDLL(
+        "BluetoothAPIs", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+    )
+    kernel32 = ctypes.WinDLL(
+        "kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+    )
     return _configure_bluetooth_dlls(bth, kernel32)
 
 
 def _load_bluetooth_dlls() -> tuple[Any, Any]:
-    if getattr(ctypes, "WinDLL", None) is _ORIG_WINDLL and _ORIG_WINDLL is not None:
+    windll_cls: Any = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        raise OSError("ctypes.WinDLL is unavailable on this platform")
+    if windll_cls is _ORIG_WINDLL:
         return _get_cached_bluetooth_dlls()
-    bth = ctypes.WinDLL("BluetoothAPIs", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    bth = windll_cls(
+        "BluetoothAPIs", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+    )
+    kernel32 = windll_cls(
+        "kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+    )
     return _configure_bluetooth_dlls(bth, kernel32)
 
 
@@ -384,7 +387,7 @@ class WindowsSystemProbe:
             )
             return _is_valid_win_handle(find_handle)
         except OSError as exc:
-            logger.debug("Bluetooth radio probe failed: %s", exc)
+            logger.debug("Bluetooth radio probe failed: %s", _scrub_pii_text(str(exc)))
             return False
         finally:
             if bth is not None and _is_valid_win_handle(find_handle):
@@ -402,12 +405,15 @@ class WindowsSystemProbe:
         try:
             winmm_eps = enumerate_winmm_audio_devices()
         except OSError as exc:
-            logger.debug("winmm audio enumeration failed: %s", exc)
+            logger.debug("winmm audio enumeration failed: %s", _scrub_pii_text(str(exc)))
             winmm_eps = []
         try:
             wasapi_render = enumerate_wasapi_render_endpoints()
         except (OSError, RuntimeError) as exc:
-            logger.debug("WASAPI render enumeration failed; falling back to winmm: %s", exc)
+            logger.debug(
+                "WASAPI render enumeration failed; falling back to winmm: %s",
+                _scrub_pii_text(str(exc)),
+            )
             return winmm_eps
         if not wasapi_render:
             return winmm_eps
@@ -417,7 +423,7 @@ class WindowsSystemProbe:
         }
         endpoints: list[AudioEndpointInfo] = []
         for idx, ep in enumerate(wasapi_render):
-            name = ep.friendly_name or ep.endpoint_id
+            name = ep.friendly_name or "Unnamed WASAPI Endpoint"
             ch_attr = getattr(ep, "channels", 0)
             channels = int(ch_attr) if isinstance(ch_attr, int) and ch_attr > 0 else 0
             if channels == 0:
@@ -458,6 +464,16 @@ def _check_os_loopback(build: int) -> DiagnosticItem:
         return DiagnosticItem(
             code="OS_AUDIO_LOOPBACK", title="WASAPI Per-Process Loopback", level="ok",
             summary=f"Windows Build {build} supports per-process audio loopback capture.",
+            details={"os_build": build, "mode": cap.mode},
+        )
+    if cap.mode == "unavailable":
+        return DiagnosticItem(
+            code="OS_AUDIO_LOOPBACK", title="WASAPI Audio Loopback (Unavailable)", level="warn",
+            summary=cap.warning or "WASAPI loopback is unavailable on this platform.",
+            recommendation=(
+                "Run DualSense Bridge on Windows 11 (Build 20348+) for per-process WASAPI "
+                "loopback, or Windows 10 (19045) for system-wide loopback fallback."
+            ),
             details={"os_build": build, "mode": cap.mode},
         )
     return DiagnosticItem(
@@ -538,16 +554,16 @@ def _is_driver_date_outdated(driver_date: str | None) -> bool:
 
 
 def _usbip_driver_status(
-    parsed_date: datetime.date | None,
+    driver_date: str | None,
 ) -> tuple[DiagnosticLevel, str, str | None]:
-    if parsed_date is None:
+    if _parse_driver_date(driver_date) is None:
         return (
             "info",
             "Driver date could not be verified from INF.",
             f"Keep current driver untouched while RuDesktop relies on it; verify version "
             f"against upstream usbip-win2 v{LATEST_USBIP_WIN2_VERSION} ({LATEST_USBIP_WIN2_DATE}).",
         )
-    if parsed_date < _LATEST_USBIP_DATE_OBJ:
+    if _is_driver_date_outdated(driver_date):
         return (
             "warn",
             f"Older than upstream v{LATEST_USBIP_WIN2_VERSION} ({LATEST_USBIP_WIN2_DATE}).",
@@ -571,7 +587,7 @@ def _check_usbip_driver(probe: SystemProbe) -> DiagnosticItem:
         )
     safe_image = _extract_service_executable(drv.image_path)
     ver_label = f"{drv.driver_version or 'unknown'} ({drv.driver_date or 'unknown date'})"
-    level, status_note, recommendation = _usbip_driver_status(_parse_driver_date(drv.driver_date))
+    level, status_note, recommendation = _usbip_driver_status(drv.driver_date)
     return DiagnosticItem(
         code="USBIP_WIN2_DRIVER", title="usbip-win2 Driver Version", level=level,
         summary=f"Installed usbip2_ude driver: {ver_label}. {status_note}",

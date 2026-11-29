@@ -6,6 +6,7 @@ import contextlib
 import os
 import pathlib
 import re
+import stat
 import sys
 import tempfile
 
@@ -13,11 +14,7 @@ APP_DATA_DIR_NAME: str = "DualSenseBridge"
 ENV_DATA_DIR: str = "DUALSENSE_DATA_DIR"
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-_IO_REPARSE_TAG_SYMLINK = 0xA000000C
-_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
-_LINK_REPARSE_TAGS: frozenset[int] = frozenset(
-    {_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT}
-)
+_IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
 _ILLEGAL_WIN_PATH_CHARS: frozenset[str] = frozenset('<>|?*"')
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]?$")
 _WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
@@ -57,12 +54,7 @@ def _meipass_path() -> pathlib.Path | None:
     if not isinstance(raw, str):
         return None
     cleaned = raw.strip()
-    if (
-        not cleaned
-        or _has_control_chars(cleaned)
-        or _is_unc_or_device_prefix(cleaned)
-        or _WIN_DRIVE_RELATIVE_RE.match(cleaned)
-    ):
+    if not cleaned or _has_control_chars(raw) or _has_invalid_windows_path_syntax(cleaned):
         return None
     candidate = pathlib.Path(cleaned)
     if not candidate.is_absolute():
@@ -117,14 +109,14 @@ def data_file(filename: str) -> pathlib.Path:
         or filename.endswith((".", " "))
         or _is_windows_reserved_filename(filename)
     ):
-        raise ValueError(f"Invalid bundled data filename: {filename!r}")
+        raise ValueError("Invalid bundled data filename")
     data_dir = (_package_resource_root() / "data").resolve()
     candidate = data_dir / filename
     if _is_symlink_or_reparse_point(candidate):
-        raise ValueError(f"Invalid bundled data filename: {filename!r}")
+        raise ValueError("Invalid bundled data filename")
     resolved = candidate.resolve()
     if resolved.parent != data_dir:
-        raise ValueError(f"Invalid bundled data filename: {filename!r}")
+        raise ValueError("Invalid bundled data filename")
     return resolved
 
 
@@ -133,19 +125,34 @@ def _env_data_dir() -> str:
 
 
 def _is_symlink_or_reparse_point(path: pathlib.Path) -> bool:
-    if path.is_symlink():
+    try:
+        if path.is_symlink():
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
         return True
     isjunction = getattr(os.path, "isjunction", None)
-    if callable(isjunction) and bool(isjunction(path)):
-        return True
+    if callable(isjunction):
+        try:
+            if bool(isjunction(path)):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
     try:
         st = os.lstat(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
-    reparse_tag = getattr(st, "st_reparse_tag", None)
-    if reparse_tag is not None:
-        return int(reparse_tag) in _LINK_REPARSE_TAGS
-    attrs = getattr(st, "st_file_attributes", 0)
+    except OSError:
+        return True
+    if stat.S_ISLNK(int(getattr(st, "st_mode", 0) or 0)):
+        return True
+    reparse_tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    if reparse_tag != 0:
+        return bool(reparse_tag & _IO_REPARSE_TAG_NAME_SURROGATE)
+    attrs = int(getattr(st, "st_file_attributes", 0) or 0)
     return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
@@ -200,7 +207,12 @@ def _has_invalid_windows_path_syntax(raw_text: str) -> bool:
         or _WIN_DRIVE_RELATIVE_RE.match(stripped)
     ):
         return True
-    has_drive = len(raw_text) >= 2 and raw_text[0].isalpha() and raw_text[1] == ":"
+    has_drive = (
+        len(raw_text) >= 2
+        and raw_text[0].isascii()
+        and raw_text[0].isalpha()
+        and raw_text[1] == ":"
+    )
     colon_tail = raw_text[2:] if has_drive else raw_text
     if ":" in colon_tail:
         return True
@@ -308,6 +320,9 @@ def default_catalogs_dir() -> pathlib.Path:
     return pathlib.Path("catalogs")
 
 
+is_symlink_or_reparse_point = _is_symlink_or_reparse_point
+is_windows_reserved_filename = _is_windows_reserved_filename
+
 __all__ = [
     "APP_DATA_DIR_NAME",
     "ENV_DATA_DIR",
@@ -318,6 +333,8 @@ __all__ = [
     "default_mods_staging_dir",
     "default_profiles_dir",
     "is_frozen",
+    "is_symlink_or_reparse_point",
+    "is_windows_reserved_filename",
     "static_dir",
     "user_data_dir",
 ]

@@ -1689,7 +1689,7 @@ def test_cli_version_doctor_probe_and_trigger_test(capsys: pytest.CaptureFixture
     ):
         assert cli_main(["probe-hid"]) == 0
     probe_out = capsys.readouterr().out
-    assert "MAC=11:22:33:44:55:66" in probe_out and "VID_054C&PID_0CE6" in probe_out
+    assert "MAC=11:22:33:**:**:66" in probe_out and "VID_054C&PID_0CE6" in probe_out and "44:55:66" not in probe_out and "TESTSERIAL01" not in probe_out  # noqa: E501
     assert "Wireless Controller" in probe_out
 
     with (

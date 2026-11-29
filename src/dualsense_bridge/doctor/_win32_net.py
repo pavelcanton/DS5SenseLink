@@ -19,6 +19,8 @@ _MAX_NET_TABLE_BYTES = 64 * 1024 * 1024
 _RETRY_HEADROOM_BYTES = 4096
 _IPV4_ANY_ADDR = 0
 _IPV4_LOOPBACK_ADDR = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+_ORIG_WINDLL: Any = getattr(ctypes, "WinDLL", None)
 
 
 class _MibTcpRowOwnerPid(ctypes.Structure):
@@ -53,9 +55,7 @@ class _MibUdpRowOwnerPid(ctypes.Structure):
     ]
 
 
-@functools.lru_cache(maxsize=1)
-def _get_iphlpapi() -> Any:
-    iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+def _configure_iphlpapi(iphlpapi: Any) -> Any:
     sig: list[Any] = [
         ctypes.c_void_p,
         ctypes.POINTER(wintypes.DWORD),
@@ -69,6 +69,30 @@ def _get_iphlpapi() -> Any:
     iphlpapi.GetExtendedUdpTable.argtypes = sig
     iphlpapi.GetExtendedUdpTable.restype = wintypes.DWORD
     return iphlpapi
+
+
+@functools.lru_cache(maxsize=1)
+def _get_cached_iphlpapi() -> Any:
+    iphlpapi = ctypes.WinDLL(
+        "iphlpapi",
+        use_last_error=True,
+        winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32,
+    )
+    return _configure_iphlpapi(iphlpapi)
+
+
+def _get_iphlpapi() -> Any:
+    windll_cls: Any = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        raise OSError("ctypes.WinDLL is unavailable on this platform")
+    if windll_cls is _ORIG_WINDLL:
+        return _get_cached_iphlpapi()
+    iphlpapi = windll_cls(
+        "iphlpapi",
+        use_last_error=True,
+        winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32,
+    )
+    return _configure_iphlpapi(iphlpapi)
 
 
 def _fetch_iphlpapi_table(

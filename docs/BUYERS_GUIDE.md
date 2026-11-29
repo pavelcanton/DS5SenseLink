@@ -1,6 +1,8 @@
 # Гайд по покупке DualSense и подключению к ПК на Windows (Провод + Беспровод)
 
-Универсальное руководство для ПК под управлением **Windows 10 / 11** (с учётом изоляции локальных USB/IP-служб вроде `RuDesktop` на TCP `3240` и особенностей старых десктопных чипсетов без поддержки Intel CNVi) — с фокусом на **The Last of Us Part I & II**, **Red Dead Redemption 2**, **GTA V Enhanced / Legacy**, будущий **GTA VI** и свежие релизы.
+Универсальное руководство для ПК под управлением **Windows 10 / 11** (включая актуальную **Windows 11 26H2, Build 26300**, с учётом изоляции локальных USB/IP-служб вроде `RuDesktop` на TCP `3240` и особенностей старых десктопных чипсетов без поддержки Intel CNVi) — с фокусом на **The Last of Us Part I & II**, **Red Dead Redemption 2**, **GTA V Enhanced / Legacy**, будущий **GTA VI** и свежие релизы.
+
+> Подробную пошаговую инструкцию по переезду на Windows 11 (`23H2 / 24H2 / 25H2 / 26H2 Build 26300`), настройке 4-канального USB-аудио и проверке Per-Process WASAPI Loopback см. в [WIN11_MIGRATION_AND_SETUP.md](WIN11_MIGRATION_AND_SETUP.md).
 
 ![Гайд покупки DualSense во встроенном Web UI (Mock-симулятор)](screenshots/buyers_guide.png)
 

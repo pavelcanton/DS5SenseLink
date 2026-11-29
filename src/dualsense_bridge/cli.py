@@ -9,6 +9,7 @@ import ipaddress
 import json
 import multiprocessing
 import os
+import re
 import sys
 import webbrowser
 from collections.abc import Awaitable, Callable, Sequence
@@ -20,13 +21,10 @@ from dualsense_bridge.audio.wasapi_com import (
     WasapiEndpointDescriptor,
     enumerate_wasapi_render_endpoints,
 )
-from dualsense_bridge.doctor.checks import (
-    RUDESKTOP_DEFAULT_PORT,
-    _scrub_diag_value,
-    _scrub_pii_text,
-    run_diagnostics,
-)
+from dualsense_bridge.doctor._scrub import scrub_diag_value, scrub_pii_text
+from dualsense_bridge.doctor.checks import RUDESKTOP_DEFAULT_PORT, run_diagnostics
 from dualsense_bridge.paths import is_frozen
+from dualsense_bridge.protocol._validation import mask_mac_address, strip_control_chars
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS
 from dualsense_bridge.transport import (
     ConnectionMode,
@@ -57,6 +55,7 @@ _ENV_NO_BROWSER, _ENV_NO_PAUSE, _ENV_MOCK = (
     "DUALSENSE_NO_BROWSER", "DUALSENSE_NO_PAUSE", "DUALSENSE_MOCK",
 )
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_WASAPI_VID_PID_RE = re.compile(r"VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}", re.IGNORECASE)
 
 
 class _HostValidationError(ValueError): ...
@@ -168,7 +167,7 @@ def _resolve_cli_argv(argv: Sequence[str] | None) -> tuple[Sequence[str] | None,
 
 
 def _print_missing_dependency(exc: ModuleNotFoundError) -> int:
-    pkg = _scrub_pii_text(exc.name or "required dependency")
+    pkg = scrub_pii_text(exc.name or "required dependency")
     _err(
         f"ERROR: Missing runtime dependency '{pkg}'.\nRun: py -m pip install -e .\n"
         "(Note: 'doctor' and 'probe-hid' work zero-install using Python stdlib only.)"
@@ -188,7 +187,7 @@ def _cmd_doctor(as_json: bool) -> int:
     try:
         report = run_diagnostics()
     except Exception as exc:
-        err = _scrub_pii_text(str(exc))
+        err = scrub_pii_text(str(exc))
         if as_json:
             doc = {"error": err, "has_errors": True, "error_count": 1, "warning_count": 0}
             print(json.dumps({**doc, "items": []}, indent=2, ensure_ascii=True))
@@ -204,28 +203,73 @@ def _cmd_doctor(as_json: bool) -> int:
     )
     for item in report.items:
         _safe_print(
-            f"[{item.level.upper().ljust(5)}] {_scrub_pii_text(item.title)} ({item.code})\n"
-            f"        {_scrub_pii_text(item.summary)}"
+            f"[{item.level.upper().ljust(5)}] {scrub_pii_text(item.title)} ({item.code})\n"
+            f"        {scrub_pii_text(item.summary)}"
         )
         if item.recommendation:
-            _safe_print(f"        -> {_scrub_pii_text(item.recommendation)}")
+            _safe_print(f"        -> {scrub_pii_text(item.recommendation)}")
     _safe_print(f"{'-' * 78}\nWarnings: {report.warning_count} | Errors: {report.error_count}")
     return 1 if report.has_errors else 0
 
 
+def _clean_cli_text(text: str) -> str:
+    return scrub_pii_text(strip_control_chars(scrub_pii_text(text)))
+
+
+def _public_device_dict(dev: object) -> dict[str, Any]:
+    to_public = getattr(dev, "to_public_dict", None)
+    if callable(to_public):
+        raw = to_public()
+        if isinstance(raw, dict):
+            return raw
+    raw_serial = str(getattr(dev, "serial", "") or "").strip()
+    raw_mac = str(getattr(dev, "mac_address", "") or "")
+    return {
+        "vid": int(getattr(dev, "vid", 0)),
+        "pid": int(getattr(dev, "pid", 0)),
+        "product_name": strip_control_chars(str(getattr(dev, "product_name", "") or "")).strip(),
+        "connection_mode": strip_control_chars(
+            str(getattr(dev, "connection_mode", "") or "")
+        ).strip(),
+        "serial": "<redacted>" if raw_serial else "",
+        "mac_address": mask_mac_address(raw_mac),
+        "firmware_version": strip_control_chars(
+            str(getattr(dev, "firmware_version", "") or "")
+        ).strip(),
+        "update_version": strip_control_chars(
+            str(getattr(dev, "update_version", "") or "")
+        ).strip(),
+        "hardware_info": strip_control_chars(
+            str(getattr(dev, "hardware_info", "") or "")
+        ).strip(),
+        "build_date": strip_control_chars(str(getattr(dev, "build_date", "") or "")).strip(),
+    }
+
+
+def _format_safe_wasapi_instance(instance_id: str) -> str:
+    match = _WASAPI_VID_PID_RE.search(strip_control_chars(instance_id))
+    return match.group(0).upper() if match else "<redacted>"
+
+
 def _format_device_extras(dev: object) -> str:
+    pub = _public_device_dict(dev)
     fields = (
         ("MAC", "mac_address"), ("FW", "firmware_version"), ("update", "update_version"),
         ("HW", "hardware_info"), ("build", "build_date"),
     )
-    return ", ".join(f"{lbl}={val}" for lbl, attr in fields if (val := getattr(dev, attr, "")))
+    parts: list[str] = []
+    for lbl, key in fields:
+        val = _clean_cli_text(str(pub.get(key) or ""))
+        if val:
+            parts.append(f"{lbl}={val}")
+    return ", ".join(parts)
 
 
 def _print_probe_audio() -> None:
     try:
         wasapi_render: list[WasapiEndpointDescriptor] | None = enumerate_wasapi_render_endpoints()
     except (OSError, RuntimeError) as exc:
-        msg = _scrub_pii_text(str(exc))
+        msg = scrub_pii_text(str(exc))
         _err(f"WARNING: WASAPI render unavailable ({msg}); falling back to winmm.")
         wasapi_render = None
     if wasapi_render is not None:
@@ -235,29 +279,38 @@ def _print_probe_audio() -> None:
             f"(total render: {len(wasapi_render)})"
         )
         for ep in ds_w:
-            _safe_print(f"  - [wasapi-render] {ep.friendly_name} (instance={ep.instance_id})")
+            safe_name = _clean_cli_text(ep.friendly_name or "Unnamed WASAPI Endpoint")
+            safe_inst = _format_safe_wasapi_instance(ep.instance_id)
+            _safe_print(f"  - [wasapi-render] {safe_name} (instance={safe_inst})")
     try:
         audio = enumerate_winmm_audio_devices()
     except OSError as exc:
-        _err(f"WARNING: winmm audio enumeration unavailable ({_scrub_pii_text(str(exc))}).")
+        _err(f"WARNING: winmm audio enumeration unavailable ({scrub_pii_text(str(exc))}).")
         audio = []
     ds_a = [aep for aep in audio if aep.is_dualsense]
     _safe_print(f"DualSense Audio endpoints found: {len(ds_a)} (total system audio: {len(audio)})")
     for aep in ds_a:
-        _safe_print(f"  - [{aep.direction}] #{aep.device_id}: {aep.name} ({aep.channels} ch)")
+        safe_name = _clean_cli_text(aep.name)
+        _safe_print(f"  - [{aep.direction}] #{aep.device_id}: {safe_name} ({aep.channels} ch)")
 
 
 def _cmd_probe_hid() -> int:
     try:
         devices = enumerate_dualsense_hid_devices()
     except OSError as exc:
-        _err(f"ERROR: DualSense HID probe failed: {_scrub_pii_text(str(exc))}")
+        _err(f"ERROR: DualSense HID probe failed: {scrub_pii_text(str(exc))}")
         return 1
     _safe_print(f"DualSense HID devices found: {len(devices)}")
     for d in devices:
+        pub = _public_device_dict(d)
+        safe_name = _clean_cli_text(str(pub.get("product_name") or "DualSense"))
+        safe_mode = _clean_cli_text(str(pub.get("connection_mode") or "unknown"))
+        safe_serial = _clean_cli_text(str(pub.get("serial") or "")) or "n/a"
+        vid = int(pub.get("vid", 0))
+        pid = int(pub.get("pid", 0))
         _safe_print(
-            f"  - {d.product_name} (VID=0x{d.vid:04X}, PID=0x{d.pid:04X}, "
-            f"mode={d.connection_mode}, serial={d.serial or 'n/a'})"
+            f"  - {safe_name} (VID=0x{vid:04X}, PID=0x{pid:04X}, "
+            f"mode={safe_mode}, serial={safe_serial})"
         )
         if extras := _format_device_extras(d):
             _safe_print(f"    details: {extras}")
@@ -268,7 +321,7 @@ def _cmd_probe_hid() -> int:
 def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
     if preset_name not in TRIGGER_PRESETS:
         valid = ", ".join(sorted(TRIGGER_PRESETS))
-        _err(f"Unknown preset '{_scrub_pii_text(preset_name)}'. Valid presets: {valid}")
+        _err(f"Unknown preset '{scrub_pii_text(preset_name)}'. Valid presets: {valid}")
         return 2
     effect, transport = TRIGGER_PRESETS[preset_name], None
     try:
@@ -277,9 +330,11 @@ def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
         wire = engine.apply_trigger(
             "left" if side == "left" else "right", effect, source="MANUAL_LAB"
         )
-        dev = transport.device_info
-        print(
-            f"Device:   {dev.product_name} ({dev.connection_mode})\n"
+        pub = _public_device_dict(transport.device_info)
+        safe_prod = _clean_cli_text(str(pub.get("product_name") or "DualSense"))
+        safe_mode = _clean_cli_text(str(pub.get("connection_mode") or "unknown"))
+        _safe_print(
+            f"Device:   {safe_prod} ({safe_mode})\n"
             f"Preset:   {preset_name} ({effect.mode}) -> {side.upper()}\n"
             f"Curve:    {effect.sample_force_curve()}\nWire HEX: {wire.hex()} ({len(wire)} bytes)"
         )
@@ -287,7 +342,7 @@ def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
     except ModuleNotFoundError as exc:
         return _print_missing_dependency(exc)
     except Exception as exc:
-        _err(f"ERROR: Trigger test failed: {_scrub_pii_text(str(exc))}")
+        _err(f"ERROR: Trigger test failed: {scrub_pii_text(str(exc))}")
         return 1
     finally:
         if transport is not None:
@@ -304,7 +359,7 @@ async def _start_dsx_udp(engine: DualSenseWorkbenchEngine, udp_port: int) -> Dsx
     try:
         bound_udp = await dsx.start()
     except OSError as exc:
-        _err(f"WARNING: Could not bind DSX UDP port {udp_port}: {_scrub_pii_text(str(exc))}")
+        _err(f"WARNING: Could not bind DSX UDP port {udp_port}: {scrub_pii_text(str(exc))}")
         return None
     print(f"DSX Legacy UDP Server listening on udp://127.0.0.1:{bound_udp}", flush=True)
     return dsx
@@ -314,15 +369,16 @@ def _announce_server_ready(
     host: str, bound_port: int, product_name: str, *, open_browser: bool
 ) -> str:
     url = _format_http_url(host, bound_port)
-    print(
-        f"DualSense Bridge Workbench running at {url} ({product_name})\nPress Ctrl+C to stop.",
+    safe_prod = _clean_cli_text(product_name)
+    _safe_print(
+        f"DualSense Bridge Workbench running at {url} ({safe_prod})\nPress Ctrl+C to stop.",
         flush=True,
     )
     if open_browser and bound_port > 0:
         try:
             webbrowser.open(url)
         except (OSError, webbrowser.Error) as exc:
-            _err(f"WARNING: Could not open browser automatically: {_scrub_pii_text(str(exc))}")
+            _err(f"WARNING: Could not open browser automatically: {scrub_pii_text(str(exc))}")
     return url
 
 
@@ -332,7 +388,7 @@ async def _start_dsu_udp(engine: DualSenseWorkbenchEngine, dsu_port: int) -> boo
     try:
         status = await engine.start_dsu(host="127.0.0.1", port=dsu_port)
     except (OSError, ValueError) as exc:
-        _err(f"WARNING: Could not bind DSU UDP port {dsu_port}: {_scrub_pii_text(str(exc))}")
+        _err(f"WARNING: Could not bind DSU UDP port {dsu_port}: {scrub_pii_text(str(exc))}")
         return False
     print(f"DSU Motion UDP Server listening on udp://127.0.0.1:{status['port']}", flush=True)
     return True
@@ -449,7 +505,7 @@ async def _start_tray_controller(
         await _cleanup_aborted_tray_start(tray, start_fut)
         raise
     if not started:
-        err = _scrub_pii_text(tray.last_error or "unavailable")
+        err = scrub_pii_text(tray.last_error or "unavailable")
         _err(f"WARNING: System tray icon could not start ({err}).")
         return None, None, bg_tasks
     return tray, asyncio.create_task(_tray_refresh_loop(tray, engine, shutdown_event)), bg_tasks
@@ -462,7 +518,7 @@ async def _cancel_tasks_deferred(
     for task in tasks:
         if task.done():
             if not task.cancelled() and (exc := task.exception()) is not None:
-                _err(f"WARNING: Background task failed: {_scrub_pii_text(str(exc))}")
+                _err(f"WARNING: Background task failed: {scrub_pii_text(str(exc))}")
             continue
         task.cancel()
         try:
@@ -472,7 +528,7 @@ async def _cancel_tasks_deferred(
             if (not task.cancelled() or outer) and cancelled is None:
                 cancelled = exc
         except Exception as exc:
-            _err(f"WARNING: Background task failed: {_scrub_pii_text(str(exc))}")
+            _err(f"WARNING: Background task failed: {scrub_pii_text(str(exc))}")
     return cancelled
 
 
@@ -485,7 +541,7 @@ async def _run_cleanup_step(
     except asyncio.CancelledError as exc:
         return False, exc if cancelled is None else cancelled
     except Exception as exc:
-        _err(f"WARNING: {label} failed: {_scrub_pii_text(str(exc))}")
+        _err(f"WARNING: {label} failed: {scrub_pii_text(str(exc))}")
         return False, cancelled
 
 
@@ -545,19 +601,20 @@ async def _run_serve(
             runner = web.AppRunner(create_web_app(engine, dsx))
             await runner.setup()
         except OSError as exc:
-            raise _ServeStartupError(_scrub_pii_text(str(exc))) from exc
+            raise _ServeStartupError(scrub_pii_text(str(exc))) from exc
         site = web.TCPSite(runner, host=host, port=port)
         await site.start()
         try:
             bound = _verify_bound_sockets(site, port)
-            prod = transport.device_info.product_name
+            pub = _public_device_dict(transport.device_info)
+            prod = _clean_cli_text(str(pub.get("product_name") or "DualSense"))
             url = _announce_server_ready(host, bound, prod, open_browser=open_browser)
             if enable_tray:
                 tray_bundle = await _start_tray_controller(
                     engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend
                 )
         except OSError as exc:
-            raise _ServeStartupError(_scrub_pii_text(str(exc))) from exc
+            raise _ServeStartupError(scrub_pii_text(str(exc))) from exc
         await shutdown_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
@@ -610,9 +667,9 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
     except ModuleNotFoundError as exc:
         return _print_missing_dependency(exc)
     except Exception as exc:
-        _err(f"ERROR: Catalog sync failed: {_scrub_pii_text(str(exc))}")
+        _err(f"ERROR: Catalog sync failed: {scrub_pii_text(str(exc))}")
         return 1
-    safe_status: dict[str, Any] = _scrub_diag_value(status)
+    safe_status: dict[str, Any] = scrub_diag_value(status)
     if as_json:
         print(json.dumps(safe_status, indent=2, ensure_ascii=True))
     else:
@@ -626,7 +683,7 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
 def _report_serve_error(exc: Exception, args: argparse.Namespace) -> int:
     if isinstance(exc, ModuleNotFoundError):
         return _print_missing_dependency(exc)
-    msg = _scrub_pii_text(str(exc))
+    msg = scrub_pii_text(str(exc))
     if isinstance(exc, _HostValidationError):
         _err(f"ERROR: {msg}\nHint: Use --host 127.0.0.1 (loopback only).")
         return 2

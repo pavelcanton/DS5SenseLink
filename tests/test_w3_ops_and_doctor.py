@@ -1635,3 +1635,206 @@ class TestF14F15GithubWorkflowsAndTemplatesOracle:
             encoding="utf-8"
         )
         assert ".rar" in mod_md
+
+    @pytest.mark.unit
+    def test_wave3_paths_non_ascii_ads_meipass_fail_closed_and_zero_pii_data_file(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import stat
+
+        # Public aliases exported alongside _ names
+        assert paths.is_symlink_or_reparse_point is paths._is_symlink_or_reparse_point
+        assert paths.is_windows_reserved_filename is paths._is_windows_reserved_filename
+
+        # Non-ASCII drive-letter ADS bypasses blocked
+        for bad_non_ascii in ("\u03b1:secret_ads", "\u00e9:\\foo\\bar"):
+            assert paths._has_invalid_windows_path_syntax(bad_non_ascii) is True
+            with pytest.raises(ValueError):
+                paths._validate_user_data_target(bad_non_ascii)
+
+        # _meipass_path rejects ADS, illegal chars, '..', reserved names, control chars
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        for bad_mei in (
+            r"C:\Temp\mei:ads",
+            r"C:\Temp\bad<dir",
+            r"C:\Temp\..\evil",
+            r"C:\Temp\CON",
+            "\nC:\\Temp\\mei",
+        ):
+            monkeypatch.setattr(sys, "_MEIPASS", bad_mei, raising=False)
+            assert paths._meipass_path() is None
+        monkeypatch.undo()
+
+        # data_file raises Zero-PII ValueError without interpolating untrusted filename
+        untrusted_filename = "../C:\\Users\\SecretAlice\\creds.json"
+        with pytest.raises(ValueError) as exc_info:
+            paths.data_file(untrusted_filename)
+        assert str(exc_info.value) == "Invalid bundled data filename"
+        assert "SecretAlice" not in str(exc_info.value)
+
+        monkeypatch.setattr(paths, "_is_symlink_or_reparse_point", lambda _p: True)
+        with pytest.raises(ValueError) as exc_sym:
+            paths.data_file("games_catalog.json")
+        assert str(exc_sym.value) == "Invalid bundled data filename"
+        monkeypatch.undo()
+
+        # Fail-closed _is_symlink_or_reparse_point across is_symlink/isjunction/lstat
+        target = tmp_path / "probe_dir"
+        target.mkdir()
+
+        monkeypatch.setattr(
+            pathlib.Path, "is_symlink", lambda _s: (_ for _ in ()).throw(FileNotFoundError())
+        )
+        assert paths._is_symlink_or_reparse_point(target) is False
+        monkeypatch.setattr(
+            pathlib.Path, "is_symlink", lambda _s: (_ for _ in ()).throw(PermissionError("denied"))
+        )
+        assert paths._is_symlink_or_reparse_point(target) is True
+        monkeypatch.undo()
+
+        if hasattr(os.path, "isjunction"):
+            monkeypatch.setattr(
+                os.path, "isjunction", lambda _p: (_ for _ in ()).throw(FileNotFoundError())
+            )
+            assert paths._is_symlink_or_reparse_point(target) is False
+            monkeypatch.setattr(
+                os.path, "isjunction", lambda _p: (_ for _ in ()).throw(PermissionError("denied"))
+            )
+            assert paths._is_symlink_or_reparse_point(target) is True
+            monkeypatch.undo()
+
+        monkeypatch.setattr(os, "lstat", lambda _p: (_ for _ in ()).throw(NotADirectoryError()))
+        assert paths._is_symlink_or_reparse_point(target) is False
+        monkeypatch.setattr(os, "lstat", lambda _p: (_ for _ in ()).throw(PermissionError("e")))
+        assert paths._is_symlink_or_reparse_point(target) is True
+        monkeypatch.setattr(
+            os, "lstat", lambda _p: types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
+        )
+        assert paths._is_symlink_or_reparse_point(target) is True
+        monkeypatch.setattr(
+            os,
+            "lstat",
+            lambda _p: types.SimpleNamespace(
+                st_mode=0, st_reparse_tag=0xA000001D, st_file_attributes=0x0400
+            ),
+        )
+        assert paths._is_symlink_or_reparse_point(target) is True
+        monkeypatch.setattr(
+            os,
+            "lstat",
+            lambda _p: types.SimpleNamespace(
+                st_mode=0, st_reparse_tag=0, st_file_attributes=0x0400
+            ),
+        )
+        assert paths._is_symlink_or_reparse_point(target) is True
+
+    @pytest.mark.unit
+    def test_wave3_scrub_nested_secrets_hwids_paths_and_ambiguous_identity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import getpass
+        import socket
+
+        # 1. Nested dict / list / tuple sensitive keys redacted before container recursion
+        nested = {
+            "api_key": {"raw": "sk-proj-secret123456"},
+            "token": ["ghp_abcdef12345678"],
+            "secret": None,
+            "nested": {"password": {"val": "hunter2"}},
+        }
+        scrubbed = doctor_scrub.scrub_diag_value(nested)
+        redacted_marker = "[REDACTED]"
+        assert scrubbed["api_key"] == redacted_marker
+        assert scrubbed["token"] == redacted_marker
+        assert scrubbed["secret"] is None
+        assert scrubbed["nested"]["password"] == redacted_marker
+
+        # 2. Expanded KV secrets, Auth headers, known tokens, URL creds, HW IDs, paths
+        cases = [
+            (
+                "Authorization: Basic dXNlcjpwYXNz Authorization: Token tok_99",
+                ("dXNlcjpwYXNz", "tok_99"),
+            ),
+            (
+                "ghp_1234abcd gho_1234abcd ghs_1234abcd ghu_1234abcd ghr_1234abcd "
+                "github_pat_11AA_test sk-proj-abc123456",
+                ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-proj-"),
+            ),
+            (
+                "https://alice:hunter2@github.com/org/repo",
+                ("alice:hunter2", "hunter2"),
+            ),
+            (
+                "password: secret123 passwd=p99 access_token=a1 refresh_token=r2 "
+                "auth_token=t3 client_secret=c4 private_key=k5 api-key=k6 secret=s7&keep=ok",
+                ("secret123", "p99", "a1", "r2", "t3", "c4", "k5", "k6", "s7"),
+            ),
+            (
+                r"BTHENUM\DEV_112233445566\7&1234 BTHLE\DEV_aabbccddeeff\x",
+                ("112233445566", "aabbccddeeff"),
+            ),
+            (
+                r"{2}.USB\VID_054C&PID_0CE6&MI_00\7&1a2b3c4d&0&0000",
+                ("1a2b3c4d",),
+            ),
+            (
+                "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}",
+                ("11111111-2222",),
+            ),
+            (
+                r"\/corp-nas\share\secret.txt /\corp-nas/share/secret2.txt",
+                ("corp-nas", "secret.txt", "secret2.txt"),
+            ),
+            ("d:users/alice/secret.txt", ("alice", "secret.txt")),
+            (r"'C:\Users\O'Connor\secret.txt'", ("Connor", "secret.txt")),
+            (r"C:\Users\Smith,John\Docs\secret.txt", ("Smith", "John", "secret.txt")),
+            (r"C:\Users\Alice in Wonderland", ("Alice", "Wonderland")),
+        ]
+        for raw, forbidden in cases:
+            out = doctor_scrub.scrub_pii_text(raw)
+            for tok in forbidden:
+                assert tok not in out, f"{tok!r} leaked in {out!r} from {raw!r}"
+
+        # Safe placeholders & non-path prose preserved
+        assert doctor_scrub.scrub_pii_text("serial=n/a token=<redacted> secret=[REDACTED]") == (
+            "serial=n/a token=<redacted> secret=[REDACTED]"
+        )
+        assert "&keep=ok" in doctor_scrub.scrub_pii_text("secret=s7&keep=ok")
+        assert doctor_scrub.scrub_pii_text(
+            r"{2}.USB\VID_054C&PID_0CE6&MI_00\7&1a2b3c4d&0&0000"
+        ) == r"USB\VID_054C&PID_0CE6&MI_00\<redacted>"
+        assert (
+            doctor_scrub.scrub_pii_text("https://alice:hunter2@github.com/org/repo")
+            == "https://<redacted>@github.com/org/repo"
+        )
+        assert (
+            doctor_scrub.scrub_pii_text(r"Error at C:\Users\Alice in logs")
+            == "Error at <path> in logs"
+        )
+        assert (
+            doctor_scrub.scrub_pii_text(r"See C:\Users\Alice and C:\Users\Bob")
+            == "See <path> and <path>"
+        )
+
+        # 3. Local identity parity: 3-char 'Tom' scrubbed; ambiguous 'Will' preserves lowercase
+        monkeypatch.setenv("USERNAME", "Will")
+        monkeypatch.setenv("USER", "Tom")
+        monkeypatch.setenv("COMPUTERNAME", "WILL-PC")
+        monkeypatch.setenv("HOSTNAME", "LABBOX")
+        monkeypatch.setenv("USERDOMAIN", "CONTOSO")
+        monkeypatch.setattr(getpass, "getuser", lambda: "Will")
+        monkeypatch.setattr(socket, "gethostname", lambda: "WILL-PC")
+        monkeypatch.setattr(
+            pathlib.Path, "home", classmethod(lambda cls: pathlib.Path("/home/Will"))
+        )
+        assert (
+            doctor_scrub.scrub_pii_text("This will fail on port 3241.")
+            == "This will fail on port 3241."
+        )
+        assert doctor_scrub.scrub_pii_text("Will's DualSense") == "<user>'s DualSense"
+        assert doctor_scrub.scrub_pii_text("Host WILL-PC and LABBOX") == "Host <host> and <host>"
+        assert doctor_scrub.scrub_pii_text("Owner Tom connected") == "Owner <user> connected"
+        # Non-lowercase WILL outside hostname also scrubbed
+        monkeypatch.setenv("COMPUTERNAME", "OTHERBOX")
+        monkeypatch.setattr(socket, "gethostname", lambda: "OTHERBOX")
+        assert doctor_scrub.scrub_pii_text("WILL-PC") == "<user>-PC"
