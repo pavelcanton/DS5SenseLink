@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection
-from typing import Any
+from collections.abc import Collection, Sequence
+from typing import Any, Protocol
 
 from dualsense_bridge.audio.dsp import MicDspConfig, MicDspTelemetry
-from dualsense_bridge.audio.haptics import HapticsConfig
+from dualsense_bridge.audio.haptics import HapticsConfig, HapticsMode
 from dualsense_bridge.audio.live_stream import LiveHapticsStatus
 from dualsense_bridge.audio.playback import LoopbackCapability
 from dualsense_bridge.core.game_detector import GameMetadata
 from dualsense_bridge.core.profiles import ResolvedArbitration
 from dualsense_bridge.core.recorder import SessionRecorder
+from dualsense_bridge.core.wiretap import WiretapChannel
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
@@ -335,3 +336,70 @@ def build_engine_snapshot(
         if block is not None:
             snap[key] = _sanitize_json_value(block)
     return snap
+
+
+class _AuxHost(Protocol):
+    _audio: Any
+    _fw3: Any
+    def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig: ...
+
+
+class _EngineAuxMixin:
+    """Thin stateless audio/FW3 read & config delegators mixed into DualSenseWorkbenchEngine."""
+    def configure_haptics(
+        self: _AuxHost, *, crossover_hz: float | None = None, haptics_gain: float | None = None,
+        speaker_passthrough_gain: float | None = None, rumble_vcm_gain: float | None = None,
+        audio_to_haptics_enabled: bool | None = None, rumble_to_vcm_enabled: bool | None = None,
+        haptics_mode: HapticsMode | None = None, center_duck_strength: float | None = None,
+        transient_boost: float | None = None,
+    ) -> HapticsConfig:
+        cfg: HapticsConfig = self._audio.configure_haptics(
+            crossover_hz=crossover_hz, haptics_gain=haptics_gain, haptics_mode=haptics_mode,
+            speaker_passthrough_gain=speaker_passthrough_gain, rumble_vcm_gain=rumble_vcm_gain,
+            audio_to_haptics_enabled=audio_to_haptics_enabled, transient_boost=transient_boost,
+            rumble_to_vcm_enabled=rumble_to_vcm_enabled, center_duck_strength=center_duck_strength,
+            apply_fn=self.update_haptics_config,
+        )
+        return cfg
+    def list_audio_processes(self: _AuxHost, *, limit: int = 128) -> list[dict[str, Any]]:
+        res: list[dict[str, Any]] = self._fw3.list_audio_processes(limit=limit)
+        return res
+    def get_process_loopback_status(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw3.get_process_loopback_status()
+        return res
+    def get_trigger_detents_status(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw3.get_trigger_detents_status()
+        return res
+    def update_trigger_detents_config(self: _AuxHost, patch: dict[str, Any]) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw3.update_trigger_detents_config(patch)
+        return res
+    def is_wiretap_enabled(self: _AuxHost) -> bool:
+        return bool(self._fw3.wiretap_enabled)
+    def get_wiretap_status(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw3.get_wiretap_status()
+        return res
+    def set_wiretap_enabled(self: _AuxHost, enabled: bool) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw3.set_wiretap_enabled(enabled)
+        return res
+    def clear_wiretap(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw3.clear_wiretap()
+        return res
+    def get_wiretap_events(
+        self: _AuxHost, *, channel: WiretapChannel | None = None, since_seq: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        res: list[dict[str, Any]] = self._fw3.get_wiretap_events(
+            channel=channel, since_seq=since_seq, limit=limit
+        )
+        return res
+    def record_dsx_wiretap_packet(
+        self: _AuxHost, *, instruction_count: int, instruction_types: Sequence[int], applied: int,
+        errors: int, note: str = "", now: float | None = None,
+    ) -> None:
+        self._fw3.record_dsx_packet(
+            instruction_count=instruction_count, instruction_types=instruction_types,
+            applied=applied, errors=errors, note=note, now=now,
+        )
+    def set_active_controller_slot(self: _AuxHost, slot_id: int) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw3.set_active_slot(slot_id)
+        return res

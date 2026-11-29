@@ -93,7 +93,11 @@ class _CoalescedBurstRunner:
                     target=self._run_loop, name="dualsense-haptic-burst", daemon=True
                 )
                 self._thread = th
-                th.start()
+                try:
+                    th.start()
+                except BaseException:
+                    self._thread, self._pending_job = None, None
+                    raise
             return True
 
     def cancel_active(self, *, wait_s: float = 0.0) -> None:
@@ -195,7 +199,7 @@ class EngineAudioCoordinator:
         os_build: int | None = None,
         usb_render_factory: Callable[[], UsbRenderSink] | None = None,
     ) -> None:
-        self._haptics_dsp_lock = threading.Lock()
+        self._haptics_dsp_lock = threading.RLock()
         self._mic_dsp_lock = threading.Lock()
         self._haptics = AudioToHapticsProcessor(HapticsConfig())
         self._mic_dsp = ClickProofMicDsp(MicDspConfig())
@@ -266,12 +270,8 @@ class EngineAudioCoordinator:
         self._last_a2t_live_frames = 0
 
     def mute_usb_speaker_for_haptics(
-        self,
-        transport: ControllerTransport,
-        *,
-        connection_mode: ConnectionMode,
-        yield_active: bool,
-        is_yielding: Callable[[], bool] | None = None,
+        self, transport: ControllerTransport, *, connection_mode: ConnectionMode,
+        yield_active: bool, is_yielding: Callable[[], bool] | None = None,
         flush_lock: threading.Lock | None = None,
     ) -> None:
         if connection_mode != "usb" or yield_active:
@@ -313,6 +313,8 @@ class EngineAudioCoordinator:
         yield_active: bool, yield_reason: str, is_mock: bool = False,
         is_yielding: Callable[[], bool] | None = None, flush_lock: threading.Lock | None = None,
     ) -> LiveHapticsStatus:
+        if is_mock and sink_mode == "usb_4ch":
+            raise ValueError("usb_4ch mode requires a connected USB DualSense transport")
         self.reset_live_a2t_cursor()
         connected = transport.is_connected
         eff_mode: ConnectionMode = "mock" if (is_mock and sink_mode == "auto") else connection_mode
@@ -365,31 +367,32 @@ class EngineAudioCoordinator:
         apply_fn: Callable[[HapticsConfig], HapticsConfig] | None = None,
     ) -> HapticsConfig:
         """Update any subset of HapticsConfig fields while preserving omitted values."""
-        cur = self.haptics_config
-        cfg = HapticsConfig(
-            sample_rate=cur.sample_rate,
-            crossover_hz=cur.crossover_hz if crossover_hz is None else crossover_hz,
-            haptics_gain=cur.haptics_gain if haptics_gain is None else haptics_gain,
-            speaker_passthrough_gain=(
-                cur.speaker_passthrough_gain if speaker_passthrough_gain is None
-                else speaker_passthrough_gain
-            ),
-            rumble_vcm_gain=cur.rumble_vcm_gain if rumble_vcm_gain is None else rumble_vcm_gain,
-            audio_to_haptics_enabled=(
-                cur.audio_to_haptics_enabled if audio_to_haptics_enabled is None
-                else audio_to_haptics_enabled
-            ),
-            rumble_to_vcm_enabled=(
-                cur.rumble_to_vcm_enabled if rumble_to_vcm_enabled is None
-                else rumble_to_vcm_enabled
-            ),
-            haptics_mode=cur.haptics_mode if haptics_mode is None else haptics_mode,
-            center_duck_strength=(
-                cur.center_duck_strength if center_duck_strength is None else center_duck_strength
-            ),
-            transient_boost=cur.transient_boost if transient_boost is None else transient_boost,
-        )
-        return apply_fn(cfg) if apply_fn is not None else self.update_haptics_config(cfg)
+        with self._haptics_dsp_lock:
+            c = self._haptics.config
+            cfg = HapticsConfig(
+                sample_rate=c.sample_rate,
+                crossover_hz=c.crossover_hz if crossover_hz is None else crossover_hz,
+                haptics_gain=c.haptics_gain if haptics_gain is None else haptics_gain,
+                speaker_passthrough_gain=(
+                    c.speaker_passthrough_gain if speaker_passthrough_gain is None
+                    else speaker_passthrough_gain
+                ),
+                rumble_vcm_gain=c.rumble_vcm_gain if rumble_vcm_gain is None else rumble_vcm_gain,
+                audio_to_haptics_enabled=(
+                    c.audio_to_haptics_enabled if audio_to_haptics_enabled is None
+                    else audio_to_haptics_enabled
+                ),
+                rumble_to_vcm_enabled=(
+                    c.rumble_to_vcm_enabled if rumble_to_vcm_enabled is None
+                    else rumble_to_vcm_enabled
+                ),
+                haptics_mode=c.haptics_mode if haptics_mode is None else haptics_mode,
+                center_duck_strength=(
+                    c.center_duck_strength if center_duck_strength is None else center_duck_strength
+                ),
+                transient_boost=c.transient_boost if transient_boost is None else transient_boost,
+            )
+            return apply_fn(cfg) if apply_fn is not None else self.update_haptics_config(cfg)
 
     def apply_capture_factory(
         self, live_haptics: LiveAudioHapticsWorker,
@@ -600,21 +603,12 @@ class EngineAudioCoordinator:
         return self._audio_trigger.get_status(connection_mode=connection_mode, now=now)
 
     def update_audio_trigger_config(
-        self,
-        patch: Mapping[str, Any],
-        *,
-        connection_mode: str,
-        now: float | None = None,
+        self, patch: Mapping[str, Any], *, connection_mode: str, now: float | None = None,
     ) -> dict[str, Any]:
         return self._audio_trigger.update_config(patch, connection_mode=connection_mode, now=now)
 
     def evaluate_audio_trigger_sample(
-        self,
-        rms: float,
-        peak: float,
-        *,
-        connection_mode: str,
-        yield_active: bool,
+        self, rms: float, peak: float, *, connection_mode: str, yield_active: bool,
         now: float | None = None,
     ) -> tuple[OutputCommand | None, float, dict[str, Any]]:
         if yield_active:
@@ -644,8 +638,8 @@ class EngineAudioCoordinator:
         if frames_done == 0 or frames_done == self._last_a2t_live_frames:
             return None, 0.0, None
         self._last_a2t_live_frames = frames_done
-        rms = max(live_status.rms_left, live_status.rms_right)
-        peak = max(live_status.peak_left, live_status.peak_right)
+        rms = max(_finite_float(live_status.rms_left), _finite_float(live_status.rms_right))
+        peak = max(_finite_float(live_status.peak_left), _finite_float(live_status.peak_right))
         return self._audio_trigger.evaluate_sample(
             rms, peak, connection_mode=connection_mode, now=now
         )

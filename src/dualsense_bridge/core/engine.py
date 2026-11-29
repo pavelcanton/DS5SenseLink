@@ -13,6 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 import dualsense_bridge.core._hid_async as _hid_async
+import dualsense_bridge.core._snapshot as _snap
 import dualsense_bridge.core._yield_policy as _yield_policy
 import dualsense_bridge.core.profiles as _profiles_mod
 from dualsense_bridge.audio import endpoint_volume as _ep_vol
@@ -23,7 +24,6 @@ from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.core._engine_audio import EngineAudioCoordinator
 from dualsense_bridge.core._fw2_runtime import Fw2RuntimeCoordinator
 from dualsense_bridge.core._fw3_runtime import Fw3RuntimeCoordinator, _Fw3EngineMixin
-from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
 from dualsense_bridge.core._subscribers import SnapshotBroadcaster
 from dualsense_bridge.core.game_detector import GameDetector, GameMetadata
 from dualsense_bridge.core.health_bench import ActuatorBenchStep, build_actuator_bench_command
@@ -43,7 +43,7 @@ PrioritySource = _profiles_mod.PrioritySource
 ProfileConfigModel = _profiles_mod.ProfileConfigModel
 
 
-class DualSenseWorkbenchEngine(_Fw3EngineMixin):
+class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
     """Single narrow-interface coordinator owning controller I/O, profiles, DSP, and recorder."""
 
     def __init__(
@@ -114,7 +114,7 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
         self._last_discovery_monotonic = time.monotonic()
         self._last_input_rx_monotonic: float | None = None
         self._was_connected = self._transport.is_connected
-        self._snapshot_cache = SnapshotOutputCache()
+        self._snapshot_cache = _snap.SnapshotOutputCache()
         self._sync_fw3_primary_slot(self._transport, self._latest_input)
     @property
     def is_running(self) -> bool: return self._running
@@ -132,7 +132,7 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
         flag = bool(value)
         self._policy.force_set_yield_active(flag)
         if flag:
-            self._fw3.on_enter_yield(primary_device_path=self._transport.device_info.path)
+            self._fw3.on_enter_yield(primary_device_path=self._primary_path())
     @property
     def _yield_reason(self) -> str: return self._policy.yield_reason
     @property
@@ -152,28 +152,14 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
         )
     async def start(self, poll_hz: float = 30.0) -> None:
         """Open transport if needed and begin periodic polling + arbitration loop."""
-        hz = _yield_policy.validate_poll_hz(poll_hz)
-        async with self._lifecycle_lock:
-            if self._running and self._loop_task is not None and not self._loop_task.done():
-                return
-            tx = self._transport
-            if not tx.is_connected:
-                tx.open()
-            self._was_connected, self._running, self._stopping = tx.is_connected, True, False
-            self._on_fw2_transport_reset(tx)
-            self._flush_output_safe(note="start")
-            self._fast_hid_pump.start()
-            if self._loop_task is None or self._loop_task.done():
-                self._loop_task = asyncio.create_task(self._run_loop(1.0 / max(1.0, hz)))
+        await _hid_async.start_engine_lifecycle(self, _yield_policy.validate_poll_hz(poll_hz))
     async def stop(self) -> None:
         """Stop replay, live haptics, telemetry, poll loop, flushers, and transport cleanly."""
-        fw3_closed = False
+        gen_before = self._fw3._scan_gen
         try:
             await _hid_async.stop_engine_lifecycle(self)
-            await asyncio.to_thread(self._fw3.close_all)
-            fw3_closed = True
         except BaseException:
-            if not fw3_closed:
+            if self._fw3._scan_gen == gen_before and not self._lifecycle_lock.locked():
                 self._fw3.close_all()
             raise
     def _on_fw2_transport_reset(self, tx: ControllerTransport) -> None:
@@ -196,6 +182,7 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
             old_transport, self._transport = self._transport, new_transport
             self._last_sent_command, self._motors_active = None, False
             self._last_raw_tx, self._latest_input = b"", InputState()
+            self._last_input_rx_monotonic = None
             self._snapshot_cache.invalidate_device()
         self._on_fw2_transport_reset(new_transport)
         return old_transport
@@ -208,10 +195,11 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
     async def _run_loop(self, interval_s: float) -> None:
         await _hid_async.run_engine_loop(self, interval_s)
     def _mute_usb_speaker_for_haptics(self) -> None:
-        tx, mode, _ = self._tx_context()
+        tx, mode, is_mock = self._tx_context()
         self._audio.mute_usb_speaker_for_haptics(
-            tx, connection_mode=mode, yield_active=self._policy.yield_active,
-            is_yielding=self._policy.is_yielding, flush_lock=self._flush_lock,
+            tx, connection_mode=("mock" if is_mock else mode),
+            yield_active=self._policy.yield_active, is_yielding=self._policy.is_yielding,
+            flush_lock=self._flush_lock,
         )
     def _apply_yield_and_game_layer(
         self, game: GameMetadata | None, *, now: float | None, defer_speaker_mute: bool = False
@@ -237,7 +225,8 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
             self._record_yield_wiretap(now=clean_now)
         else:
             self._flush_output_safe(now=clean_now, note="connection_policy")
-        return self.get_snapshot(now=clean_now)["arbitration"]  # type: ignore[no-any-return]
+        arb: dict[str, Any] = self.get_snapshot(now=clean_now)["arbitration"]
+        return arb
     def toggle_direct_hid_yield_game(self, game_id: str, enabled: bool) -> dict[str, Any]:
         """Enable or disable Direct-HID mod yield for a game ID and return updated snapshot."""
         self._policy.apply_toggle_direct_hid_yield_game(game_id, enabled, transport=self._transport)
@@ -284,9 +273,10 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
         if not is_mock and self._policy.yield_active:
             return tx, None
         with (contextlib.nullcontext() if is_mock else self._hid_read_lock):
-            tx = self._transport
-            if not isinstance(tx, MockDualSenseTransport) and self._policy.yield_active:
-                return tx, None
+            if not is_mock:
+                tx = self._transport
+                if not isinstance(tx, MockDualSenseTransport) and self._policy.yield_active:
+                    return tx, None
             inp = _hid_async.read_transport_latest(tx, 4)
             if inp is not None:
                 with self._flush_lock:
@@ -317,7 +307,7 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
         )
         resolved = self._arbiter.resolve(now=now)
         eff_cmd = self._fw2.apply_output_overlays(resolved.command)
-        if self._fw3.wiretap_enabled and (changed or self._policy.yield_active):
+        if self._fw3.wiretap_enabled and changed:
             self._fw3.record_arbitration_state(
                 resolved, eff_cmd, yield_active=self._policy.yield_active, now=now
             )
@@ -375,9 +365,12 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
                 if self._needs_stop_rumble_locked(eff_cmd) else eff_cmd
             )
             raw = self._transport.send_output(wire_cmd)
-            self._fw2.on_output_flushed(wire_cmd)
+            unlatched = self._fw2.on_output_flushed(wire_cmd)
             self._last_raw_tx, self._tx_count = raw, self._tx_count + 1
-            self._last_sent_command = self._fw2.apply_output_overlays(resolved.command)
+            self._last_sent_command = (
+                replace(eff_cmd, motor_power_reduction=resolved.command.motor_power_reduction)
+                if unlatched else eff_cmd
+            )
             self._motors_active = wire_cmd.motor_left > 0 or wire_cmd.motor_right > 0
             self._record_fw3_flush_wiretap(resolved, wire_cmd, raw, note=note, now=clean_now)
             if record and self._recorder.is_recording:
@@ -447,9 +440,12 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
         return self.flush_output(now=ts, note="dsx_reset")
     def select_profile(self, profile_id: str, *, now: float | None = None) -> ProfileConfigModel:
         ts, profile = _yield_policy.validate_now(now), self._profiles.get(profile_id)
-        self._arbiter.select_default_profile(profile.to_output_command(), label=profile.id, now=ts)
-        self._default_profile_id = profile.id
-        self._fw3.sync_primary_slot_profile(profile.id)
+        with self._policy.lock:
+            self._arbiter.select_default_profile(
+                profile.to_output_command(), label=profile.id, now=ts
+            )
+            self._default_profile_id = profile.id
+            self._fw3.sync_primary_slot_profile(profile.id)
         self.flush_output(now=ts, note=f"profile:{profile.id}")
         return profile
     def save_custom_profile(self, profile: ProfileConfigModel) -> ProfileConfigModel:
@@ -656,12 +652,15 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
                 tx.device_info, tx.is_connected, isinstance(tx, MockDualSenseTransport)
             )
         self._sync_fw3_primary_slot(tx, inp)
-        mode, res = self._policy.effective_connection_mode(tx), self._arbiter.resolve(now=ts)
+        with self._policy.lock:
+            mode = self._policy.effective_connection_mode(tx)
+            res = self._arbiter.resolve(now=ts)
+            arb_meta = self._policy.snapshot_meta(connection_mode=mode)
         eff = replace(res, command=self._fw2.apply_output_overlays(res.command))
-        return build_engine_snapshot(
+        return _snap.build_engine_snapshot(
             timestamp=round(time.time(), 3), cache=self._snapshot_cache, device_info=info,
             connected=conn, is_mock=is_mock, latest_input=inp, resolved=eff,
-            arbitration_meta=self._policy.snapshot_meta(connection_mode=mode), tx_count=tx_cnt,
+            arbitration_meta=arb_meta, tx_count=tx_cnt,
             last_raw_tx=raw_tx, audio_snapshot=self._audio.serialize_audio_snapshot(
                 self._snapshot_cache, self._live_haptics.get_status()
             ),
