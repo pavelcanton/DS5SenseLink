@@ -425,6 +425,65 @@ class TestBridgeWiretap:
         assert bt36_secs[144] == "audio_mixer"  # speaker opus payload byte 0
         assert any(off >= 394 and sec == "bt_crc32" for off, sec in bt36_secs.items())
 
+        # --- BT 0x31 sized TLV (78B, buf[2] == 0x90 -> common_offset = 4) ---
+        bt31_sz_a = bytearray(78)
+        bt31_sz_a[0], bt31_sz_a[2], bt31_sz_a[3] = 0x31, 0x90, 63
+        bt31_sz_b = bytearray(bt31_sz_a)
+        bt31_sz_b[4] = 0x05  # common[0] valid_flags
+        bt31_sz_b[48] = 0xFF  # common[44] leds R
+        bt31_sz_b[77] = 0xAB  # bt_crc32
+        assert wt.record_hid_output(bt31_sz_a, wire_mode="bt_sz", now=5.5) is not None
+        ev_bt31_sz = wt.record_hid_output(bt31_sz_b, wire_mode="bt_sz", now=5.6)
+        assert ev_bt31_sz is not None
+        sz_secs = {d["offset"]: d["section"] for d in ev_bt31_sz.details["diffs"]}
+        assert sz_secs == {4: "valid_flags", 48: "leds", 77: "bt_crc32"}
+
+        # --- BT 0x39 (547B with 0x16 headset TLV + speaker + state + CRC32) ---
+        bt39_a = build_bt_output_report(
+            base_cmd,
+            seq=0,
+            report_id=0x39,
+            audio_sync=build_bt_audio_sync(1),
+            speaker_opus_200b=bytes(BT_SPEAKER_OPUS_PAYLOAD_SIZE),
+            headset_opus_200b=bytes(BT_SPEAKER_OPUS_PAYLOAD_SIZE),
+            include_state=True,
+        )
+        bt39_b = build_bt_output_report(
+            OutputCommand(left_trigger=TriggerEffect(mode="feedback", position=1, strength=3)),
+            seq=0,
+            report_id=0x39,
+            audio_sync=build_bt_audio_sync(1),
+            speaker_opus_200b=bytes(BT_SPEAKER_OPUS_PAYLOAD_SIZE),
+            headset_opus_200b=bytes([0x09]) + bytes(BT_SPEAKER_OPUS_PAYLOAD_SIZE - 1),
+            include_state=True,
+        )
+        assert len(bt39_a) == 547
+        assert wt.record_hid_output(bt39_a, wire_mode="bt39", now=6.0) is not None
+        ev_bt39 = wt.record_hid_output(bt39_b, wire_mode="bt39", now=6.1)
+        assert ev_bt39 is not None
+        bt39_secs = {d["offset"]: d["section"] for d in ev_bt39.details["diffs"]}
+        assert bt39_secs[13] == "valid_flags"  # sized state common[0]
+        assert bt39_secs[34] == "triggers_l2"  # sized state common[21]
+        assert bt39_secs[280] == "audio_mixer"  # 0x16 headset TLV payload byte 0
+        assert any(off >= 543 and sec == "bt_crc32" for off, sec in bt39_secs.items())
+
+        # --- Truncated BT 0x31 (50..53B) MUST NOT clobber trailing 4B bt_crc32 with leds ---
+        for trunc_len in (50, 51, 52, 53):
+            tr_a = bytearray(trunc_len)
+            tr_a[0], tr_a[2] = 0x31, 0x10
+            tr_b = bytearray(tr_a)
+            tr_b[3] = 0x01  # common[0] valid_flags
+            for crc_i in range(trunc_len - 4, trunc_len):
+                tr_b[crc_i] = 0xEE
+            mode_k = f"bt_tr_{trunc_len}"
+            wt.record_hid_output(tr_a, wire_mode=mode_k, now=7.0)
+            ev_tr = wt.record_hid_output(tr_b, wire_mode=mode_k, now=7.1)
+            assert ev_tr is not None
+            tr_secs = {d["offset"]: d["section"] for d in ev_tr.details["diffs"]}
+            assert tr_secs[3] == "valid_flags"
+            for crc_i in range(trunc_len - 4, trunc_len):
+                assert tr_secs[crc_i] == "bt_crc32"
+
     def test_hid_short_empty_unknown_and_bounded_caches_under_fuzz(self) -> None:
         wt = BridgeWiretap(max_events=50, enabled=True)
         # Empty 0-byte packet
@@ -520,6 +579,17 @@ class TestBridgeWiretap:
             ("AA:BB:CC:DD:EE:FF", "<mac>"),
             ("11-22-33-44-55-66", "<mac>"),
             ("mac=AABBCCDDEEFF", "<mac>"),
+            ("mac_address=AABBCCDDEEFF", "<mac>"),
+            ("mac='AABBCCDDEEFF'", "<mac>"),
+            ('mac="AABBCCDDEEFF"', "<mac>"),
+            ("mac:AA:BB:CC:DD:EE:FF", "<mac>"),
+            ("2001:db8:aa:bb:cc:dd:ee:ff", "<ip>"),
+            ("[2001:db8:aa:bb:cc:dd:ee:ff]:6969", "<ip>"),
+            ("11:22:33:44:55:66:77:88", "<ip>"),
+            ("[fe80::aa:bb:cc:dd:ee:ff]:6969", "<ip>"),
+            ("::1:2:3:4:5:6:7", "<ip>"),
+            ("1::2:3:4:5:6:7", "<ip>"),
+            ("[::1:2:3:4:5:6:7]:6969", "<ip>"),
             (r"C:\Users\Alice\secret.txt", "<path>"),
             (r"\\FILESRV\share\priv", "<path>"),
             ("/Users/bob/key", "<path>"),
@@ -527,6 +597,9 @@ class TestBridgeWiretap:
             (r"%USERPROFILE%\cfg", "<path>"),
             ("file:///C:/Users/Alice/x", "<path>"),
             ("~/secret/key", "<path>"),
+            ('"~/My Secret/key.pem"', "<path>"),
+            ("'$HOME/My Dir/tok.json'", "<path>"),
+            ('"${HOME}/My Folder/cfg"', "<path>"),
             ("$HOME/tok", "<path>"),
             ("${HOME}/k", "<path>"),
         ]
@@ -534,6 +607,33 @@ class TestBridgeWiretap:
             scrubbed = _scrub_wiretap_text(f"prefix {raw_tok} suffix")
             assert expected_placeholder in scrubbed, f"{raw_tok!r} -> {scrubbed!r}"
             assert raw_tok not in scrubbed, f"PII leaked: {raw_tok!r} in {scrubbed!r}"
+
+        # Sentence-ending/leading-dot IPv4 & ip:port scrubbed while 5-octet version chains intact!
+        assert _scrub_wiretap_text("Connected to 192.168.1.42.") == "Connected to <ip>."
+        assert _scrub_wiretap_text("Peer 192.168.1.42, 10.0.0.1.") == "Peer <ip>, <ip>."
+        assert _scrub_wiretap_text("Peer 192.168.1.42:6969.") == "Peer <ip>."
+        assert _scrub_wiretap_text(".192.168.1.42") == ".<ip>"
+        assert _scrub_wiretap_text("version 1.2.3.4.5 ok") == "version 1.2.3.4.5 ok"
+        # IPv6 with 6 consecutive 2-hex groups MUST NOT be partially mangled into <mac>
+        assert _scrub_wiretap_text("peer 2001:db8:aa:bb:cc:dd:ee:ff done") == "peer <ip> done"
+        assert _scrub_wiretap_text("peer [2001:db8:aa:bb:cc:dd:ee:ff]:6969") == "peer <ip>"
+        assert _scrub_wiretap_text("peer 11:22:33:44:55:66:77:88 done") == "peer <ip> done"
+        assert _scrub_wiretap_text("peer [fe80::aa:bb:cc:dd:ee:ff]:6969") == "peer <ip>"
+        assert _scrub_wiretap_text("peer ::1:2:3:4:5:6:7 done") == "peer <ip> done"
+        assert _scrub_wiretap_text('open "~/My Secret/key.pem" ok') == 'open "<path>" ok'
+
+        # Direct WiretapEvent construction MUST scrub summary AND details strings!
+        direct_pii = WiretapEvent(
+            seq=77,
+            timestamp_s=1.0,
+            channel="dsx_packet",
+            summary="From 192.168.1.42. mac_address=AABBCCDDEEFF",
+            details={"msg": "peer [fe80::aa:bb:cc:dd:ee:ff]:6969", "p": ['"~/My Secret/key.pem"']},
+        )
+        assert direct_pii.summary == "From <ip>. <mac>"
+        assert direct_pii.details == {"msg": "peer <ip>", "p": ['"<path>"']}
+        direct_pii.details["post_mut"] = "10.0.0.9."
+        assert direct_pii.to_dict()["details"]["post_mut"] == "<ip>."
 
         # Control chars stripped & length capped <= 256
         long_ctrl = "abc\x00\x0b\x1f\x7f" + ("Z" * 400)

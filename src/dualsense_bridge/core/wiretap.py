@@ -20,40 +20,44 @@ HidByteSection = Literal[
     "triggers_r2", "triggers_l2", "leds", "bt_crc32", "other",
 ]
 VALID_WIRETAP_CHANNELS: tuple[WiretapChannel, ...] = ("arbitration", "hid_diff", "dsx_packet")
-_VALID_CHANNEL_SET: frozenset[str] = frozenset(VALID_WIRETAP_CHANNELS)
-_MIN_EVENTS, _MAX_EVENTS, _MAX_DIFFS, _MAX_DSX_TYPES, _MAX_BASELINES, _MAX_TEXT_LEN = (
-    10, 500, 32, 16, 16, 256,
-)
+_VALID_CH: frozenset[str] = frozenset(VALID_WIRETAP_CHANNELS)
+_MIN_EVENTS, _MAX_EVENTS, _MAX_DIFFS, _MAX_DSX_TYPES, _MAX_BASELINES = 10, 500, 32, 16, 16
+_MAX_TEXT_LEN, _BT_STATE_TAG = 256, int(_c.BtTlvTag.STATE)
 _BT_WIRE_MODES: frozenset[str] = frozenset({"bluetooth", "bt"})
-_BT_STATE_TAG: int = int(_c.BtTlvTag.STATE)
 _BT_AUDIO_TLV_TAGS: frozenset[int] = frozenset({0x11, 0x12, 0x13, 0x16})
+_BYTES_STR = (str, bytes, bytearray, memoryview)
 
 _CTRL_RE, _WS_RE = re.compile(r"[\x00-\x1f\x7f]+"), re.compile(r"\s+")
+_QUOTED_EXTRA_PATH_RE = re.compile(
+    r"""(?i)(?P<q>["'])(?:file://|(?:\$\{HOME\}|\$HOME|~)[\\/])[^\r\n"']+(?P=q)"""
+)
 _EXTRA_PATH_RE = re.compile(
     r"(?i)(?:file://[^\s'\"<>|;,?*]+|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,?*]+"
     r"|(?<![A-Za-z0-9])(?:~|\$HOME|\$\{HOME\})[\\/][^\s'\"<>|;,?*]+)"
 )
-_MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
-_COMPACT_MAC_RE = re.compile(r"(?i)(?<![A-Za-z0-9])mac\s*[:=#]\s*[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
+_MAC_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])")
+_COMPACT_MAC_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])mac(?:[\s_-]?address)?\s*[:=#]\s*"
+    r"['\"]?(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})['\"]?(?![0-9A-Fa-f])"
+)
 _OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _IPV4 = rf"{_OCT}(?:\.{_OCT}){{3}}"
 _IPV6_BRACKET_RE = re.compile(
-    rf"\[(?:[0-9A-Fa-f]{{0,4}}:){{2,7}}(?:{_IPV4}|[0-9A-Fa-f]{{0,4}})"
+    rf"\[(?:[0-9A-Fa-f]{{0,4}}:){{2,8}}(?:{_IPV4}|[0-9A-Fa-f]{{0,4}})"
     r"(?:%[0-9A-Za-z._-]+)?\](?::\d{1,5})?"
 )
 _IPV6_BARE_RE = re.compile(
-    r"(?<![0-9A-Za-z])(?:"
-    rf"(?:[0-9A-Fa-f]{{1,4}}:){{7}}[0-9A-Fa-f]{{1,4}}|(?:[0-9A-Fa-f]{{1,4}}:){{6}}{_IPV4}"
-    rf"|(?:[0-9A-Fa-f]{{1,4}}:){{0,6}}[0-9A-Fa-f]{{1,4}}::"
-    rf"(?:(?:[0-9A-Fa-f]{{1,4}}:){{0,5}}(?:{_IPV4}|[0-9A-Fa-f]{{1,4}}))?"
-    rf"|::(?:[0-9A-Fa-f]{{1,4}}:){{0,5}}(?:{_IPV4}|[0-9A-Fa-f]{{1,4}})"
-    r")(?:%[0-9A-Za-z._-]+)?(?![0-9A-Za-z])"
+    rf"(?<![0-9A-Za-z])(?:(?:[0-9A-Fa-f]{{1,4}}:){{7}}[0-9A-Fa-f]{{1,4}}"
+    rf"|(?:[0-9A-Fa-f]{{1,4}}:){{6}}{_IPV4}|(?:[0-9A-Fa-f]{{1,4}}:){{0,6}}[0-9A-Fa-f]{{1,4}}::"
+    rf"(?:(?:[0-9A-Fa-f]{{1,4}}:){{0,6}}(?:{_IPV4}|[0-9A-Fa-f]{{1,4}}))?"
+    rf"|::(?:[0-9A-Fa-f]{{1,4}}:){{0,6}}(?:{_IPV4}|[0-9A-Fa-f]{{1,4}}))"
+    r"(?:%[0-9A-Za-z._-]+)?(?![0-9A-Za-z])"
 )
-_IPV4_RE = re.compile(rf"(?<![0-9.])(?:{_IPV4})(?::\d{{1,5}})?(?![0-9.])")
+_IPV4_RE = re.compile(rf"(?<![0-9])(?<![0-9]\.)(?:{_IPV4})(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])")
 
 
 def _build_common_section_map() -> tuple[HidByteSection, ...]:
-    sections: list[HidByteSection] = ["other"] * _c.COMMON_OUTPUT_PAYLOAD_SIZE
+    sec_map: list[HidByteSection] = ["other"] * _c.COMMON_OUTPUT_PAYLOAD_SIZE
     groups: tuple[tuple[HidByteSection, Sequence[int]], ...] = (
         ("valid_flags", (0, 1, 38)), ("rumble", (2, 3, 36)), ("audio_mixer", (4, 5, 6, 7, 37)),
         ("leds", (8, 41, 42, 43, 44, 45, 46)), ("triggers_r2", range(10, 21)),
@@ -61,18 +65,19 @@ def _build_common_section_map() -> tuple[HidByteSection, ...]:
     )
     for sec, idxs in groups:
         for i in idxs:
-            sections[i] = sec
-    return tuple(sections)
+            sec_map[i] = sec
+    return tuple(sec_map)
 
 
-_COMMON_SECTION_MAP: tuple[HidByteSection, ...] = _build_common_section_map()
+_COMMON_SECTION_MAP = _build_common_section_map()
 
 
 def _scrub_wiretap_text(text: str, *, max_len: int = _MAX_TEXT_LEN) -> str:
-    """Scrub file paths, MACs, IPv4/IPv6 addresses, and control chars; cap length."""
-    cleaned = _EXTRA_PATH_RE.sub("<path>", _scrub_pii_text(_CTRL_RE.sub(" ", text)))
-    cleaned = _COMPACT_MAC_RE.sub("<mac>", _MAC_RE.sub("<mac>", cleaned))
+    """Scrub file paths, IPv4/IPv6 addresses, MACs, and control chars; cap length."""
+    cleaned = _scrub_pii_text(_CTRL_RE.sub(" ", text))
+    cleaned = _EXTRA_PATH_RE.sub("<path>", _QUOTED_EXTRA_PATH_RE.sub(r"\g<q><path>\g<q>", cleaned))
     cleaned = _IPV4_RE.sub("<ip>", _IPV6_BARE_RE.sub("<ip>", _IPV6_BRACKET_RE.sub("<ip>", cleaned)))
+    cleaned = _COMPACT_MAC_RE.sub("<mac>", _MAC_RE.sub("<mac>", cleaned))
     cleaned = _WS_RE.sub(" ", cleaned).strip()
     return (cleaned[: max_len - 3].rstrip() + "...") if len(cleaned) > max_len else cleaned
 
@@ -94,8 +99,10 @@ def _finite_float(value: object) -> float:
 
 
 def _sanitize_json_value(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, str)):
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return _scrub_wiretap_text(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else 0.0
     if isinstance(value, dict):
@@ -179,7 +186,7 @@ def _mark_bt_sections(buf: bytes, sections: list[HidByteSection]) -> None:
             sections[cursor:tlv_end] = ["audio_mixer"] * (tlv_end - cursor)
         cursor = tlv_end
     if common_offset is not None:
-        end_c = min(pkt_len, common_offset + _c.COMMON_OUTPUT_PAYLOAD_SIZE)
+        end_c = min(body_end, common_offset + _c.COMMON_OUTPUT_PAYLOAD_SIZE)
         sections[common_offset:end_c] = _COMMON_SECTION_MAP[: end_c - common_offset]
 
 
@@ -223,6 +230,7 @@ class WiretapEvent:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "timestamp_s", _finite_float(self.timestamp_s))
+        object.__setattr__(self, "summary", _scrub_req_str("summary", self.summary))
         object.__setattr__(self, "details", _sanitize_json_dict(self.details))
 
     def to_dict(self) -> dict[str, Any]:
@@ -243,9 +251,7 @@ class BridgeWiretap:
         self._lock = threading.Lock()
         self._events: deque[WiretapEvent] = deque(maxlen=self._max_events)
         self._seq, self._dropped_total = 0, 0
-        self._counts: dict[WiretapChannel, int] = {
-            "arbitration": 0, "hid_diff": 0, "dsx_packet": 0,
-        }
+        self._counts: dict[WiretapChannel, int] = dict.fromkeys(VALID_WIRETAP_CHANNELS, 0)
         self._last_arb_state: tuple[Any, ...] | None = None
         self._hid_baselines: dict[tuple[str, int], bytes] = {}
         self._hid_last_meta: dict[str, tuple[int, int | None]] = {}
@@ -255,15 +261,18 @@ class BridgeWiretap:
         """Whether the wiretap is currently capturing events."""
         return self._enabled
 
+    def _reset_dedup_locked(self) -> None:
+        self._last_arb_state = None
+        self._hid_baselines.clear()
+        self._hid_last_meta.clear()
+
     def set_enabled(self, enabled: bool) -> bool:
         """Enable or disable capture; clears dedup baselines when disabled."""
         flag = _require_bool("enabled", enabled)
         with self._lock:
             self._enabled = flag
             if not flag:
-                self._last_arb_state = None
-                self._hid_baselines.clear()
-                self._hid_last_meta.clear()
+                self._reset_dedup_locked()
             return self._enabled
 
     def clear(self) -> None:
@@ -272,17 +281,16 @@ class BridgeWiretap:
             self._events.clear()
             self._dropped_total = 0
             self._counts = {"arbitration": 0, "hid_diff": 0, "dsx_packet": 0}
-            self._last_arb_state = None
-            self._hid_baselines.clear()
-            self._hid_last_meta.clear()
+            self._reset_dedup_locked()
 
     def _append_locked(
-        self, channel: WiretapChannel, summary: str, details: dict[str, Any], ts: float
+        self, channel: WiretapChannel, summary: str, details: dict[str, Any], exp_ts: float | None
     ) -> WiretapEvent:
         if len(self._events) >= self._max_events:
             self._dropped_total += 1
         self._seq += 1
-        ev = WiretapEvent(self._seq, ts, channel, _scrub_wiretap_text(summary), details)
+        ts = time.monotonic() if exp_ts is None else exp_ts
+        ev = WiretapEvent(self._seq, ts, channel, summary, details)
         self._events.append(ev)
         self._counts[channel] += 1
         return WiretapEvent(ev.seq, ev.timestamp_s, ev.channel, ev.summary, ev.details)
@@ -297,22 +305,22 @@ class BridgeWiretap:
             return None
         c_src, c_lbl = _scrub_req_str("source", source), _scrub_req_str("label", label)
         c_l2, c_r2 = _scrub_req_str("l2_mode", l2_mode), _scrub_req_str("r2_mode", r2_mode)
-        ml = _require_int("motor_left", motor_left, 0, 255)
-        mr = _require_int("motor_right", motor_right, 0, 255)
+        ml, mr = _require_int("motor_left", motor_left, 0, 255), _require_int(
+            "motor_right", motor_right, 0, 255
+        )
         rgb, yld = _validate_rgb(lightbar_rgb), _require_bool("yield_active", yield_active)
         exp_ts, state_key = _validate_now(now), (c_src, c_lbl, c_l2, c_r2, ml, mr, rgb, yld)
         with self._lock:
             if not self._enabled or self._last_arb_state == state_key:
                 return None
             self._last_arb_state = state_key
-            ts = time.monotonic() if exp_ts is None else exp_ts
             summary = f"{c_src}: {c_lbl} (L2={c_l2}, R2={c_r2}, rumble={ml}/{mr}, yield={yld})"
             details: dict[str, Any] = {
                 "source": c_src, "label": c_lbl, "l2_mode": c_l2, "r2_mode": c_r2,
                 "motor_left": ml, "motor_right": mr,
                 "lightbar_rgb": list(rgb) if rgb is not None else None, "yield_active": yld,
             }
-            return self._append_locked("arbitration", summary, details, ts)
+            return self._append_locked("arbitration", summary, details, exp_ts)
 
     def record_hid_output(
         self, raw_report: bytes | bytearray | memoryview, *, wire_mode: str,
@@ -321,37 +329,35 @@ class BridgeWiretap:
         """Record exact HID output byte diffs by protocol section (read-only, O(1) if disabled)."""
         if not self._enabled:
             return None
-        raw_bytes = _snapshot_byte_buffer(raw_report)
-        clean_mode = _scrub_req_str("wire_mode", wire_mode)
-        clean_note = _scrub_req_str("note", note)
-        exp_ts, pkt_len = _validate_now(now), len(raw_bytes)
+        raw_bytes, exp_ts = _snapshot_byte_buffer(raw_report), _validate_now(now)
+        c_mode, c_note = _scrub_req_str("wire_mode", wire_mode), _scrub_req_str("note", note)
+        pkt_len = len(raw_bytes)
         rid: int | None = raw_bytes[0] if pkt_len > 0 else None
-        meta_now, base_key = (pkt_len, rid), (clean_mode, pkt_len)
+        meta_now, base_key = (pkt_len, rid), (c_mode, pkt_len)
         with self._lock:
             if not self._enabled:
                 return None
             prev_bytes = self._hid_baselines.get(base_key)
-            layout_changed = self._hid_last_meta.get(clean_mode) != meta_now
+            layout_changed = self._hid_last_meta.get(c_mode) != meta_now
             diffs, total_chg, trunc = (
-                _compute_hid_diffs(prev_bytes, raw_bytes, clean_mode.lower())
+                _compute_hid_diffs(prev_bytes, raw_bytes, c_mode.lower())
                 if prev_bytes is not None else ([], 0, False)
             )
             _set_bounded(self._hid_baselines, base_key, raw_bytes, _MAX_BASELINES)
-            _set_bounded(self._hid_last_meta, clean_mode, meta_now, _MAX_BASELINES)
+            _set_bounded(self._hid_last_meta, c_mode, meta_now, _MAX_BASELINES)
             if prev_bytes is not None and total_chg == 0 and not layout_changed:
                 return None
-            ts = time.monotonic() if exp_ts is None else exp_ts
             rid_hex = f"0x{rid:02X}" if rid is not None else "empty"
-            summary = f"{clean_mode} {rid_hex} ({pkt_len}B): {total_chg}B changed" + (
-                f" - {clean_note}" if clean_note else ""
+            summary = f"{c_mode} {rid_hex} ({pkt_len}B): {total_chg}B changed" + (
+                f" - {c_note}" if c_note else ""
             )
             details: dict[str, Any] = {
-                "wire_mode": clean_mode, "report_id": rid, "report_id_hex": rid_hex,
+                "wire_mode": c_mode, "report_id": rid, "report_id_hex": rid_hex,
                 "length": pkt_len, "baseline": prev_bytes is None, "layout_changed": layout_changed,
                 "diffs": diffs, "total_changed_bytes": total_chg, "truncated": trunc,
-                "note": clean_note,
+                "note": c_note,
             }
-            return self._append_locked("hid_diff", summary, details, ts)
+            return self._append_locked("hid_diff", summary, details, exp_ts)
 
     def record_dsx_packet(
         self, *, instruction_count: int, instruction_types: Sequence[int], applied: int,
@@ -362,16 +368,13 @@ class BridgeWiretap:
             return None
         cnt = _require_int("instruction_count", instruction_count, 0)
         app, err = _require_int("applied", applied, 0), _require_int("errors", errors, 0)
-        if not isinstance(instruction_types, Sequence) or isinstance(
-            instruction_types, (str, bytes, bytearray, memoryview)
-        ):
+        if not isinstance(instruction_types, Sequence) or isinstance(instruction_types, _BYTES_STR):
             raise ValueError("instruction_types must be a Sequence of ints (not str/bytes)")
         validated = [_require_int("instruction_types element", t) for t in instruction_types]
         clean_note, exp_ts = _scrub_req_str("note", note), _validate_now(now)
         with self._lock:
             if not self._enabled:
                 return None
-            ts = time.monotonic() if exp_ts is None else exp_ts
             summary = f"DSX packet: {cnt} instr ({app} applied, {err} errors)" + (
                 f" - {clean_note}" if clean_note else ""
             )
@@ -380,15 +383,13 @@ class BridgeWiretap:
                 "types_truncated": len(validated) > _MAX_DSX_TYPES,
                 "applied": app, "errors": err, "note": clean_note,
             }
-            return self._append_locked("dsx_packet", summary, details, ts)
+            return self._append_locked("dsx_packet", summary, details, exp_ts)
 
     def get_events(
         self, *, channel: WiretapChannel | None = None, since_seq: int = 0, limit: int = 100
     ) -> list[dict[str, Any]]:
         """Return copy-isolated JSON-safe events in chronological sequence order."""
-        if channel is not None and (
-            not isinstance(channel, str) or channel not in _VALID_CHANNEL_SET
-        ):
+        if channel is not None and (not isinstance(channel, str) or channel not in _VALID_CH):
             raise ValueError(f"channel must be None or one of {VALID_WIRETAP_CHANNELS}")
         since, lim = _require_int("since_seq", since_seq, 0), _require_int("limit", limit, 0)
         if lim == 0:
