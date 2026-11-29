@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -131,6 +131,26 @@ def _consume_done_task_exception(task: asyncio.Task[None]) -> None:
             task.exception()
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def _summarize_dsx_instructions(data: bytes) -> tuple[int, list[int]]:
+    if len(data) > MAX_UDP_PACKET_BYTES:
+        return 0, []
+    try:
+        raw_obj = json.loads(data.decode("utf-8"), parse_constant=_reject_json_constant)
+        norm = _normalize_dsx_json(raw_obj)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return 0, []
+    instrs = norm.get("instructions", [])
+    types = [
+        item["type"] for item in instrs
+        if isinstance(item.get("type"), int) and not isinstance(item.get("type"), bool)
+    ]
+    return len(instrs), types
+
+
 def _transport_is_closing(transport: asyncio.DatagramTransport | None) -> bool:
     if transport is None:
         return True
@@ -184,42 +204,44 @@ class DsxUdpServer:
     """Asyncio local UDP server for DSX v2 + v3.1+ mods (default 127.0.0.1:6969)."""
 
     def __init__(
-        self,
-        engine: DualSenseWorkbenchEngine,
-        *,
-        host: str = "127.0.0.1",
-        port: int = DEFAULT_DSX_UDP_PORT,
-        ttl_seconds: float = 5.0,
-        max_packets_per_sec: float = 500.0,
-        burst_capacity: int = 200,
+        self, engine: DualSenseWorkbenchEngine, *, host: str = "127.0.0.1",
+        port: int = DEFAULT_DSX_UDP_PORT, ttl_seconds: float = 5.0,
+        max_packets_per_sec: float = 500.0, burst_capacity: int = 200,
+        on_packet_recorded: Callable[..., Any] | None = None,
     ) -> None:
         if host not in _LOOPBACK_HOSTS:
             raise ValueError(
                 f"DSX UDP server must bind to a loopback address ({sorted(_LOOPBACK_HOSTS)}), "
                 f"got {host!r}"
             )
-        self._engine = engine
-        self._host = host
+        if on_packet_recorded is not None and not callable(on_packet_recorded):
+            raise TypeError("on_packet_recorded must be callable or None")
+        self._engine, self._host = engine, host
         self._port = _validate_udp_port(port)
         self._ttl_seconds = _validate_ttl_seconds(ttl_seconds)
         self._max_pps, self._burst_cap = _validate_rate_limit(max_packets_per_sec, burst_capacity)
-        self._state_lock = threading.Lock()
-        self._audio_sync_lock = threading.Lock()
+        self._state_lock, self._audio_sync_lock = threading.Lock(), threading.Lock()
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_lock_loop: asyncio.AbstractEventLoop | None = None
         self._transport: asyncio.DatagramTransport | None = None
         self._bound_port: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._stopping: bool = False
-        self._packets_received = 0
-        self._packets_rejected = 0
-        self._blocked_opcodes = 0
+        self._stopping = False
+        self._packets_received = self._packets_rejected = self._blocked_opcodes = 0
         self._last_packet_ts: float | None = None
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=25)
         self._pending_audio_b64: str | None = None
         self._audio_worker_task: asyncio.Task[None] | None = None
         self._rl_tokens: float = float(self._burst_cap)
         self._rl_last_ts: float = time.monotonic()
+        self._on_packet_recorded: Callable[..., Any] | None = on_packet_recorded
+
+    def set_wiretap_callback(self, callback: Callable[..., Any] | None) -> None:
+        """Install or clear a thread-safe callback receiving sanitized DSX packet summaries."""
+        if callback is not None and not callable(callback):
+            raise TypeError("callback must be callable or None")
+        with self._state_lock:
+            self._on_packet_recorded = callback
 
     @property
     def bound_port(self) -> int | None:
@@ -382,6 +404,22 @@ class DsxUdpServer:
         self._rl_tokens -= 1.0
         return True
 
+    def _emit_wiretap_packet(
+        self, *, instruction_count: int, instruction_types: Sequence[int],
+        applied: int, errors: int, note: str = "",
+    ) -> None:
+        with self._state_lock:
+            cb = self._on_packet_recorded
+        if cb is None:
+            return
+        try:
+            cb(
+                instruction_count=instruction_count, instruction_types=instruction_types,
+                applied=applied, errors=errors, note=note,
+            )
+        except Exception as exc:
+            _LOGGER.debug("DSX wiretap callback failed: %s", type(exc).__name__)
+
     def _admit_datagram(
         self, data: bytes, addr: _UdpAddr, peer_label: str, now_ts: float
     ) -> str | None:
@@ -394,16 +432,10 @@ class DsxUdpServer:
                     f"Rejected non-loopback DSX UDP peer: {addr[0]}",
                     max_len=_MAX_RECENT_ERROR_CHARS,
                 )
-                self._recent_events.appendleft(
-                    {
-                        "ts": now_ts,
-                        "peer": peer_label,
-                        "bytes": len(data),
-                        "applied": 0,
-                        "blocked_opcodes": 0,
-                        "errors": [err_msg],
-                    }
-                )
+                self._recent_events.appendleft({
+                    "ts": now_ts, "peer": peer_label, "bytes": len(data),
+                    "applied": 0, "blocked_opcodes": 0, "errors": [err_msg],
+                })
                 return "non_loopback"
             if not self._consume_rate_limit_locked():
                 self._packets_rejected += 1
@@ -416,30 +448,41 @@ class DsxUdpServer:
         reject_reason = self._admit_datagram(data, addr, peer_label, now_ts)
         if reject_reason == "non_loopback":
             _LOGGER.warning("Rejected non-loopback DSX UDP peer: %s", peer_label)
+            self._emit_wiretap_packet(
+                instruction_count=0, instruction_types=[], applied=0, errors=1,
+                note="non_loopback_rejected",
+            )
             return None
         if reject_reason == "rate_limited":
             _LOGGER.debug("Rate-limited DSX UDP datagram from %s", peer_label)
+            self._emit_wiretap_packet(
+                instruction_count=0, instruction_types=[], applied=0, errors=1, note="rate_limited",
+            )
             return None
 
         result = process_dsx_packet(
-            data,
-            self._engine,
-            ttl_seconds=self._ttl_seconds,
+            data, self._engine, ttl_seconds=self._ttl_seconds,
             on_base64_audio=self._enqueue_base64_audio,
         )
         with self._state_lock:
             self._blocked_opcodes += result.blocked_opcodes
             if result.errors and result.applied_count == 0:
                 self._packets_rejected += 1
-            self._recent_events.appendleft(
-                {
-                    "ts": now_ts,
-                    "peer": peer_label,
-                    "bytes": len(data),
-                    "applied": result.applied_count,
-                    "blocked_opcodes": result.blocked_opcodes,
-                    "errors": _format_recent_errors(result.errors),
-                }
+            self._recent_events.appendleft({
+                "ts": now_ts, "peer": peer_label, "bytes": len(data),
+                "applied": result.applied_count, "blocked_opcodes": result.blocked_opcodes,
+                "errors": _format_recent_errors(result.errors),
+            })
+            has_wiretap = self._on_packet_recorded is not None
+        if has_wiretap:
+            cnt, types = _summarize_dsx_instructions(data)
+            note = (
+                f"blocked_opcodes={result.blocked_opcodes}" if result.blocked_opcodes
+                else ("packet_errors" if result.errors else "")
+            )
+            self._emit_wiretap_packet(
+                instruction_count=cnt, instruction_types=types,
+                applied=result.applied_count, errors=len(result.errors), note=note,
             )
         if result.status_reply is not None:
             return json.dumps(result.status_reply).encode("utf-8")
@@ -460,27 +503,11 @@ class DsxUdpServer:
 
 
 __all__ = [
-    "DEFAULT_DSX_UDP_PORT",
-    "FORBIDDEN_DSX_UDP_PORT",
-    "MAX_BASE64_AUDIO_CHARS",
-    "MAX_DSX_INSTRUCTIONS",
-    "MAX_DSX_PARAMS",
-    "MAX_DSX_PARAM_STR_LEN",
-    "MAX_UDP_PACKET_BYTES",
-    "DsxInstructionModel",
-    "DsxInstructionType",
-    "DsxPacketModel",
-    "DsxProcessResult",
-    "DsxTriggerMode",
-    "DsxUdpServer",
-    "_DsxDatagramProtocol",
-    "_as_bool_flag",
-    "_as_int",
-    "_build_status_reply",
-    "_is_loopback_peer",
-    "_normalize_dsx_json",
-    "_translate_custom_trigger",
-    "_validate_base64_audio_payload",
-    "process_dsx_packet",
+    "DEFAULT_DSX_UDP_PORT", "FORBIDDEN_DSX_UDP_PORT", "MAX_BASE64_AUDIO_CHARS",
+    "MAX_DSX_INSTRUCTIONS", "MAX_DSX_PARAMS", "MAX_DSX_PARAM_STR_LEN", "MAX_UDP_PACKET_BYTES",
+    "DsxInstructionModel", "DsxInstructionType", "DsxPacketModel", "DsxProcessResult",
+    "DsxTriggerMode", "DsxUdpServer", "_DsxDatagramProtocol", "_as_bool_flag", "_as_int",
+    "_build_status_reply", "_is_loopback_peer", "_normalize_dsx_json",
+    "_translate_custom_trigger", "_validate_base64_audio_payload", "process_dsx_packet",
     "translate_dsx_trigger",
 ]

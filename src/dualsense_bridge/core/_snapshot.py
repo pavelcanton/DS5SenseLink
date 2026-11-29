@@ -147,6 +147,9 @@ def haptics_config_to_dict(cfg: HapticsConfig) -> dict[str, Any]:
         "rumble_vcm_gain": _finite_float(cfg.rumble_vcm_gain, 0.7),
         "audio_to_haptics_enabled": bool(cfg.audio_to_haptics_enabled),
         "rumble_to_vcm_enabled": bool(cfg.rumble_to_vcm_enabled),
+        "haptics_mode": cfg.haptics_mode,
+        "center_duck_strength": _finite_float(cfg.center_duck_strength, 0.65),
+        "transient_boost": _finite_float(cfg.transient_boost, 0.50),
     }
 
 
@@ -296,26 +299,15 @@ def audio_trigger_status_copy(status: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_engine_snapshot(
-    *,
-    timestamp: float,
-    cache: SnapshotOutputCache,
-    device_info: DeviceInfo,
-    connected: bool,
-    is_mock: bool,
-    latest_input: InputState,
-    resolved: ResolvedArbitration,
-    arbitration_meta: dict[str, Any],
-    tx_count: int,
-    last_raw_tx: bytes,
-    audio_snapshot: dict[str, Any],
-    audio_trigger: dict[str, Any],
-    telemetry: dict[str, Any],
-    recorder: SessionRecorder,
-    hardware_deck: dict[str, Any] | None = None,
-    power_guardian: dict[str, Any] | None = None,
-    led_effects: dict[str, Any] | None = None,
-    health_lab: dict[str, Any] | None = None,
-    dsu: dict[str, Any] | None = None,
+    *, timestamp: float, cache: SnapshotOutputCache, device_info: DeviceInfo, connected: bool,
+    is_mock: bool, latest_input: InputState, resolved: ResolvedArbitration,
+    arbitration_meta: dict[str, Any], tx_count: int, last_raw_tx: bytes,
+    audio_snapshot: dict[str, Any], audio_trigger: dict[str, Any], telemetry: dict[str, Any],
+    recorder: SessionRecorder, hardware_deck: dict[str, Any] | None = None,
+    power_guardian: dict[str, Any] | None = None, led_effects: dict[str, Any] | None = None,
+    health_lab: dict[str, Any] | None = None, dsu: dict[str, Any] | None = None,
+    process_loopback: dict[str, Any] | None = None, trigger_detents: dict[str, Any] | None = None,
+    wiretap: dict[str, Any] | None = None, multi_pad: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete strict-JSON-serializable workbench state snapshot."""
     snap: dict[str, Any] = {
@@ -333,13 +325,13 @@ def build_engine_snapshot(
         "telemetry": _sanitize_json_value(telemetry),
         "recorder": recorder_to_dict(recorder),
     }
-    for key, block in (
-        ("hardware_deck", hardware_deck),
-        ("power_guardian", power_guardian),
-        ("led_effects", led_effects),
-        ("health_lab", health_lab),
-        ("dsu", dsu),
-    ):
+    optional_blocks = (
+        ("hardware_deck", hardware_deck), ("power_guardian", power_guardian),
+        ("led_effects", led_effects), ("health_lab", health_lab), ("dsu", dsu),
+        ("process_loopback", process_loopback), ("trigger_detents", trigger_detents),
+        ("wiretap", wiretap), ("multi_pad", multi_pad),
+    )
+    for key, block in optional_blocks:
         if block is not None:
             snap[key] = _sanitize_json_value(block)
     return snap

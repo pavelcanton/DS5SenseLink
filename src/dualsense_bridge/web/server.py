@@ -71,6 +71,7 @@ from dualsense_bridge.web.routes_catalog import (
 )
 from dualsense_bridge.web.routes_features import register_feature_routes
 from dualsense_bridge.web.routes_fw2 import register_fw2_routes
+from dualsense_bridge.web.routes_fw3 import register_fw3_routes
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY, register_live_routes
 from dualsense_bridge.web.routes_mods import register_mod_routes
 
@@ -678,6 +679,9 @@ def create_web_app(
     app[APP_ENGINE_KEY] = engine
     if dsx_server is not None:
         app[APP_DSX_KEY] = dsx_server
+        set_wt = getattr(dsx_server, "set_wiretap_callback", None)
+        if callable(set_wt):
+            set_wt(engine.record_dsx_wiretap_packet)
     app[APP_CSRF_TOKEN_KEY] = secrets.token_urlsafe(32)
     app[APP_WS_CLIENTS_KEY] = set()
     app[APP_WS_BROADCASTER_KEY] = _WsBroadcaster(engine, dsx_server)
@@ -703,6 +707,7 @@ def create_web_app(
     register_live_routes(app)
     register_feature_routes(app, static_dir_fn=_active_static_dir)
     register_fw2_routes(app)
+    register_fw3_routes(app)
     _wire_catalog_services(
         app, engine, mod_catalog=mod_catalog, mod_downloader=mod_downloader,
         mod_installer=mod_installer, catalog_manager=catalog_manager,

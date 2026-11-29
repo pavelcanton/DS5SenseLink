@@ -20,10 +20,12 @@ from dualsense_bridge.audio.dsp import ClickProofMicDsp, MicDspConfig, MicDspTel
 from dualsense_bridge.audio.haptics import (
     AudioToHapticsProcessor,
     HapticsConfig,
+    HapticsMode,
     encode_bt_haptics_tlv,
 )
 from dualsense_bridge.audio.live_stream import (
     BtHapticsSink,
+    CaptureSource,
     LiveAudioHapticsWorker,
     LiveHapticsStatus,
     LiveSinkMode,
@@ -354,6 +356,50 @@ class EngineAudioCoordinator:
             self._haptics_cfg_dict = haptics_config_to_dict(config)
         return config
 
+    def configure_haptics(
+        self, *, crossover_hz: float | None = None, haptics_gain: float | None = None,
+        speaker_passthrough_gain: float | None = None, rumble_vcm_gain: float | None = None,
+        audio_to_haptics_enabled: bool | None = None, rumble_to_vcm_enabled: bool | None = None,
+        haptics_mode: HapticsMode | None = None, center_duck_strength: float | None = None,
+        transient_boost: float | None = None,
+        apply_fn: Callable[[HapticsConfig], HapticsConfig] | None = None,
+    ) -> HapticsConfig:
+        """Update any subset of HapticsConfig fields while preserving omitted values."""
+        cur = self.haptics_config
+        cfg = HapticsConfig(
+            sample_rate=cur.sample_rate,
+            crossover_hz=cur.crossover_hz if crossover_hz is None else crossover_hz,
+            haptics_gain=cur.haptics_gain if haptics_gain is None else haptics_gain,
+            speaker_passthrough_gain=(
+                cur.speaker_passthrough_gain if speaker_passthrough_gain is None
+                else speaker_passthrough_gain
+            ),
+            rumble_vcm_gain=cur.rumble_vcm_gain if rumble_vcm_gain is None else rumble_vcm_gain,
+            audio_to_haptics_enabled=(
+                cur.audio_to_haptics_enabled if audio_to_haptics_enabled is None
+                else audio_to_haptics_enabled
+            ),
+            rumble_to_vcm_enabled=(
+                cur.rumble_to_vcm_enabled if rumble_to_vcm_enabled is None
+                else rumble_to_vcm_enabled
+            ),
+            haptics_mode=cur.haptics_mode if haptics_mode is None else haptics_mode,
+            center_duck_strength=(
+                cur.center_duck_strength if center_duck_strength is None else center_duck_strength
+            ),
+            transient_boost=cur.transient_boost if transient_boost is None else transient_boost,
+        )
+        return apply_fn(cfg) if apply_fn is not None else self.update_haptics_config(cfg)
+
+    def apply_capture_factory(
+        self, live_haptics: LiveAudioHapticsWorker,
+        capture_factory: Callable[[], CaptureSource] | None,
+    ) -> None:
+        """Hot-switch capture_factory on live_haptics when supported."""
+        setter = getattr(live_haptics, "set_capture_factory", None)
+        if callable(setter):
+            setter(capture_factory)
+
     def update_mic_dsp_config(self, config: MicDspConfig) -> MicDspConfig:
         with self._mic_dsp_lock:
             self._mic_dsp = ClickProofMicDsp(config)
@@ -406,30 +452,21 @@ class EngineAudioCoordinator:
         return telemetry
 
     def _make_usb_burst_job(
-        self,
-        stereo_frames: list[tuple[float, float]],
-        vcm_frames: list[tuple[float, float]],
-        factory: Callable[[], UsbRenderSink] | None,
-        is_yielding: Callable[[], bool] | None,
+        self, stereo_frames: list[tuple[float, float]], vcm_frames: list[tuple[float, float]],
+        factory: Callable[[], UsbRenderSink] | None, is_yielding: Callable[[], bool] | None,
     ) -> Callable[[threading.Event], object]:
         def _job(cancel: threading.Event) -> object:
             with self._playback_lock:
                 if cancel.is_set() or (is_yielding is not None and is_yielding()):
                     return None
                 return play_usb_4ch_burst(
-                    stereo_frames,
-                    vcm_frames,
-                    speaker_gain=0.0,
-                    usb_render_factory=factory,
-                    cancel_event=cancel,
+                    stereo_frames, vcm_frames, speaker_gain=0.0,
+                    usb_render_factory=factory, cancel_event=cancel,
                 )
-
         return _job
 
     def _make_bt_burst_job(
-        self,
-        vcm_frames: list[tuple[float, float]],
-        sink: BtHapticsSink,
+        self, vcm_frames: list[tuple[float, float]], sink: BtHapticsSink,
         is_yielding: Callable[[], bool] | None,
     ) -> Callable[[threading.Event], object]:
         def _job(cancel: threading.Event) -> object:
@@ -437,20 +474,12 @@ class EngineAudioCoordinator:
                 if cancel.is_set() or (is_yielding is not None and is_yielding()):
                     return None
                 return play_bt_0x32_burst(vcm_frames, sink, cancel_event=cancel)
-
         return _job
 
     def _dispatch_type10_playback(
-        self,
-        stereo_frames: list[tuple[float, float]],
-        vcm_frames: list[tuple[float, float]],
-        *,
-        connected: bool,
-        yield_active: bool,
-        connection_mode: str,
-        is_mock: bool,
-        bt_sink: BtHapticsSink | None,
-        is_yielding: Callable[[], bool] | None = None,
+        self, stereo_frames: list[tuple[float, float]], vcm_frames: list[tuple[float, float]],
+        *, connected: bool, yield_active: bool, connection_mode: str, is_mock: bool,
+        bt_sink: BtHapticsSink | None, is_yielding: Callable[[], bool] | None = None,
     ) -> tuple[bool, str, int]:
         if yield_active or (is_yielding is not None and is_yielding()):
             return False, "yielded", 0
@@ -473,20 +502,15 @@ class EngineAudioCoordinator:
             if bt_sink is None:
                 return False, "bt_0x32_unavailable", 0
             self._cancel_active_channel_test()
-            job = self._make_bt_burst_job(vcm_frames, bt_sink, is_yielding)
-            submitted = self._burst_runner.submit(job)
+            submitted = self._burst_runner.submit(
+                self._make_bt_burst_job(vcm_frames, bt_sink, is_yielding)
+            )
             return (True, "bt_0x32", len(vcm_frames)) if submitted else (False, "stopping", 0)
         return False, "mock", 0
 
     def process_base64_haptic_audio(
-        self,
-        b64_payload: str,
-        *,
-        connected: bool,
-        yield_active: bool,
-        connection_mode: str,
-        is_mock: bool,
-        bt_sink: BtHapticsSink | None,
+        self, b64_payload: str, *, connected: bool, yield_active: bool, connection_mode: str,
+        is_mock: bool, bt_sink: BtHapticsSink | None,
         is_yielding: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Decode base64 WAV/PCM (DSX Type 10), run DSP, and dispatch bounded live playback."""
@@ -494,19 +518,14 @@ class EngineAudioCoordinator:
         frames_48k, capped = _prepare_48k_frames(decoded.stereo_frames, decoded.sample_rate)
         telemetry, _padded_frames, vcm = self._run_haptics_with_vcm(frames_48k)
         played, backend, playback_frames = self._dispatch_type10_playback(
-            frames_48k,
-            vcm if frames_48k else [],
-            connected=connected,
-            yield_active=yield_active,
-            connection_mode=connection_mode,
-            is_mock=is_mock,
-            bt_sink=bt_sink,
+            frames_48k, vcm if frames_48k else [], connected=connected, yield_active=yield_active,
+            connection_mode=connection_mode, is_mock=is_mock, bt_sink=bt_sink,
             is_yielding=is_yielding,
         )
-        telemetry["played"] = played
-        telemetry["playback_backend"] = backend
-        telemetry["playback_frames"] = playback_frames
-        telemetry["playback_capped"] = capped
+        telemetry.update(
+            played=played, playback_backend=backend,
+            playback_frames=playback_frames, playback_capped=capped,
+        )
         return telemetry
 
     def run_mic_dsp_test(self, samples: Sequence[float]) -> dict[str, Any]:

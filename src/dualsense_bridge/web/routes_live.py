@@ -18,7 +18,7 @@ from pydantic import (
 )
 
 from dualsense_bridge.audio.dsp import MicDspConfig
-from dualsense_bridge.audio.haptics import HapticsConfig
+from dualsense_bridge.audio.haptics import HapticsMode
 from dualsense_bridge.audio.live_stream import LiveSinkMode
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.telemetry.models import TelemetrySource
@@ -277,6 +277,24 @@ async def _handle_connection_policy(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "data": arb})
 
 
+def _strict_opt_finite_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"numeric field must be numeric, got {type(value).__name__}")
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError("numeric value exceeds float range") from exc
+    if not math.isfinite(num):
+        raise ValueError("numeric field must be finite")
+    return num
+
+
+_OptFiniteFloat = Annotated[float | None, BeforeValidator(_strict_opt_finite_float)]
+_HAPTICS_T2_KEYS: tuple[str, ...] = ("haptics_mode", "center_duck_strength", "transient_boost")
+
+
 class HapticsRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -285,9 +303,21 @@ class HapticsRequest(BaseModel):
     rumble_vcm_gain: StrictFloat = Field(default=0.85, ge=0.0, le=2.0)
     audio_to_haptics_enabled: StrictBool = True
     rumble_to_vcm_enabled: StrictBool = True
+    haptics_mode: Annotated[HapticsMode | None, BeforeValidator(strict_optional_str)] = None
+    center_duck_strength: _OptFiniteFloat = Field(default=None, ge=0.0, le=1.0)
+    transient_boost: _OptFiniteFloat = Field(default=None, ge=0.0, le=2.0)
     run_test_burst: StrictBool = False
     test_rumble_left: StrictInt = Field(default=180, ge=0, le=255)
     test_rumble_right: StrictInt = Field(default=90, ge=0, le=255)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_null_t2_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for key in _HAPTICS_T2_KEYS:
+                if key in data and data[key] is None:
+                    raise ValueError(f"{key} must not be null")
+        return data
 
 
 class MicDspRequest(BaseModel):
@@ -315,14 +345,16 @@ async def _handle_haptics(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = HapticsRequest.model_validate(await parse_json_object(request))
-        cfg = HapticsConfig(
+        engine.configure_haptics(
             crossover_hz=req.crossover_hz,
             haptics_gain=req.haptics_gain,
             rumble_vcm_gain=req.rumble_vcm_gain,
             audio_to_haptics_enabled=req.audio_to_haptics_enabled,
             rumble_to_vcm_enabled=req.rumble_to_vcm_enabled,
+            haptics_mode=req.haptics_mode,
+            center_duck_strength=req.center_duck_strength,
+            transient_boost=req.transient_boost,
         )
-        engine.update_haptics_config(cfg)
         result: dict[str, Any] = {"updated": True}
         if req.run_test_burst:
             frames = [
