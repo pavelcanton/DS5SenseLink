@@ -316,6 +316,7 @@ class ComActivationCompletionHandler:
             return _E_POINTER, None
         unk_ptr = _VOIDP(0)
         to_release: int | None = None
+        unk_val: int | None = None
         try:
             act_hr, unk_val, to_release = self._read_activate_result(operation_ptr, unk_ptr)
             if _hr_failed(act_hr) and unk_val is not None:
@@ -323,8 +324,9 @@ class ComActivationCompletionHandler:
             return act_hr, unk_val
         except BaseException:
             raw_left = int(unk_ptr.value) if unk_ptr.value else None
-            if raw_left is not None and to_release is None:
-                to_release = raw_left
+            uncommitted = unk_val if unk_val is not None else raw_left
+            if uncommitted is not None and to_release is None:
+                to_release = uncommitted
             raise
         finally:
             if to_release:

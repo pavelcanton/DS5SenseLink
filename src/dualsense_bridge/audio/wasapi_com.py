@@ -62,23 +62,35 @@ _MIN_RENDER_SAMPLE_RATE: int = 8_000
 _MAX_RENDER_SAMPLE_RATE: int = 768_000
 _MAX_RENDER_CHANNELS: int = 32
 
-_AUDIO_CTRL_RE = re.compile(r"[\x00-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]+")
+_AUDIO_CTRL_RE = re.compile(
+    r"[\x00-\x1F\x7F-\x9F\u061C\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]+"
+)
 _AUDIO_PATH_PREFIX = r"(?:[A-Za-z]:[\\/]|\\\\|/(?:Users|home)/)"
 _AUDIO_QUOTED_DQ_RE = re.compile(rf'"{_AUDIO_PATH_PREFIX}[^\r\n"]+"', re.IGNORECASE)
 _AUDIO_QUOTED_SQ_RE = re.compile(rf"'{_AUDIO_PATH_PREFIX}[^\r\n']+'", re.IGNORECASE)
 _AUDIO_SEG_CH = r"[^\s\\/\"',;:|<>?*()]"
-_AUDIO_DIR_SEG = rf"{_AUDIO_SEG_CH}+(?:[ \t]+{_AUDIO_SEG_CH}+){{0,3}}[\\/]"
+_AUDIO_PAR_TOK = r"\([^()\\/\r\n]{1,24}\)"
+_AUDIO_DIR_SEG = (
+    rf"(?:{_AUDIO_SEG_CH}+|{_AUDIO_PAR_TOK})"
+    rf"(?:[ \t]+{_AUDIO_SEG_CH}+|[ \t]*{_AUDIO_PAR_TOK}){{0,3}}[\\/]"
+)
 _AUDIO_NO_DOT = r"[^\s\\/\"',;:|<>?*().]+"
-_AUDIO_EXT_LEAF = rf"(?:{_AUDIO_NO_DOT}[ \t]+){{0,2}}{_AUDIO_SEG_CH}+\.[A-Za-z0-9]{{1,8}}"
+_AUDIO_EXT_LEAF = (
+    rf"(?:{_AUDIO_NO_DOT}[ \t]+){{0,2}}(?:{_AUDIO_SEG_CH}+|{_AUDIO_PAR_TOK})"
+    rf"(?:[ \t]*{_AUDIO_PAR_TOK})?\.[A-Za-z0-9]{{1,8}}"
+)
 _AUDIO_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_]){_AUDIO_PATH_PREFIX}(?:{_AUDIO_DIR_SEG})*(?:{_AUDIO_EXT_LEAF}|{_AUDIO_SEG_CH}*)",
+    rf"(?<![A-Za-z0-9]){_AUDIO_PATH_PREFIX}(?:{_AUDIO_DIR_SEG})*(?:{_AUDIO_EXT_LEAF}|{_AUDIO_SEG_CH}*)",
     re.IGNORECASE,
 )
 _AUDIO_PNP_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:HID|USB|BTHENUM|BTHLE|BTH)[#\\][^\s\"',;:|<>?*()]+", re.IGNORECASE
+    r"(?<![A-Za-z0-9])(?:HID|USB|SWD|HDAUDIO|BTHENUM|BTHLEDEVICE|BTHLE|BTH)[#\\][^\s\"',;:|<>?*()]+",
+    re.IGNORECASE,
 )
 _AUDIO_MAC_RE = re.compile(
-    r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"
+    r"(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}"
+    r"|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})(?![0-9A-Fa-f])"
+    r"|(?<![0-9A-Fa-f-])[0-9A-Fa-f]{12}(?![0-9A-Fa-f-])"
 )
 
 COINIT_MULTITHREADED = 0x0

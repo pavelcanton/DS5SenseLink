@@ -427,13 +427,20 @@ def pack_4ch_pcm16(
         raise ValueError(
             f"stereo_frames ({n}) and vcm_frames ({len(vcm_frames)}) must have equal length"
         )
+    if isinstance(speaker_passthrough_gain, bool) or not isinstance(
+        speaker_passthrough_gain, (int, float)
+    ):
+        raise ValueError(
+            "speaker_passthrough_gain must be a number, "
+            f"got {type(speaker_passthrough_gain).__name__}"
+        )
+    try:
+        gain_f = float(speaker_passthrough_gain)
+    except OverflowError as exc:
+        raise ValueError("speaker_passthrough_gain out of float range") from exc
     if n == 0:
         return b""
-    gain = (
-        speaker_passthrough_gain
-        if math.isfinite(speaker_passthrough_gain) and speaker_passthrough_gain > 0.0
-        else 0.0
-    )
+    gain = gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
     out_h = array.array("h")
     out_h.frombytes(b"\x00" * (n * 8))
     if gain != 0.0:

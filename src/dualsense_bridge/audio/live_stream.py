@@ -303,16 +303,44 @@ class LiveAudioHapticsWorker:
                 bt_packets_sent=st.bt_packets_sent, last_error=st.last_error,
             )
             return self._status
-    def _derive_auto_mode_locked(
-        self, requested: LiveSinkMode, prior: ResolvedSinkMode
+    def _resolve_start_mode(
+        self, mode: LiveSinkMode, conn: str, bt: BtHapticsSink | None, ok: bool
     ) -> ResolvedSinkMode:
-        if requested != "auto":
-            return requested
-        if self._connection_mode == "bluetooth" and self._bt_sink is not None:
-            return "bt_0x32"
-        if self._connection_mode == "usb" and (self._usb_render_factory or prior == "usb_4ch"):
-            return "usb_4ch"
-        return "mock"
+        return "mock" if (mode == "auto" and not ok) else self._resolve_sink_mode(mode, conn, bt)
+    def _commit_start_locked(self, mode: LiveSinkMode, res: ResolvedSinkMode) -> _SessionCtx:
+        self._generation += 1
+        self._transport_version += 1
+        ev = threading.Event
+        ctx = _SessionCtx(self._generation, ev(), ev(), ev())
+        self._stop_event, self._reconfig_event, self._wake_event = ctx.stop, ctx.reconfig, ctx.wake
+        self._requested_sink_mode, self._active_mode = mode, res
+        self._reconnecting = mode != "mock" and not self._transport_connected
+        self._clear_pending_locked()
+        ep, er = self._effective_pause_locked()
+        self._status = LiveHapticsStatus(
+            running=True, paused=ep, pause_reason=er,
+            reconnecting=self._reconnecting, sink_mode=res,
+        )
+        return ctx
+    def _resolve_start(
+        self, mode: LiveSinkMode, conn: str, bt_sink: BtHapticsSink | None, ok: bool
+    ) -> tuple[ResolvedSinkMode, _SessionCtx]:
+        cur_conn, cur_bt, cur_ok, raced, attempt = conn, bt_sink, ok, False, 0
+        with self._lock:
+            start_ver = self._transport_version
+        while True:
+            resolved = self._resolve_start_mode(mode, cur_conn, cur_bt, cur_ok)
+            with self._lock:
+                unchanged = self._transport_version == start_ver
+                if not unchanged and attempt < 3:
+                    cur_conn, cur_bt = self._connection_mode, self._bt_sink
+                    cur_ok, start_ver = self._transport_connected, self._transport_version
+                    raced, attempt = True, attempt + 1
+                    continue
+                if not raced and unchanged:
+                    self._connection_mode, self._bt_sink = cur_conn, cur_bt
+                    self._transport_connected = cur_ok
+                return resolved, self._commit_start_locked(mode, resolved)
     def _launch_worker_thread(
         self, resolved: ResolvedSinkMode, ctx: _SessionCtx
     ) -> LiveHapticsStatus:
@@ -344,35 +372,8 @@ class LiveAudioHapticsWorker:
             raise ValueError("bt_0x32 mode requires a connected Bluetooth DualSense transport")
         with self._lifecycle_lock:
             self._stop_locked()
-            with self._lock:
-                start_ver = self._transport_version
-            resolved: ResolvedSinkMode = (
-                self._resolve_sink_mode(sink_mode, connection_mode, bt_sink)
-                if (connected or sink_mode != "auto")
-                else ("bt_0x32" if connection_mode == "bluetooth" and bt_sink else "mock")
-            )
-            with self._lock:
-                if self._transport_version != start_ver:
-                    resolved = self._derive_auto_mode_locked(sink_mode, resolved)
-                else:
-                    self._connection_mode, self._bt_sink = connection_mode, bt_sink
-                    self._transport_connected = connected
-                self._generation += 1
-                self._transport_version += 1
-                ev = threading.Event
-                ctx = _SessionCtx(self._generation, ev(), ev(), ev())
-                self._stop_event, self._reconfig_event, self._wake_event = (
-                    ctx.stop, ctx.reconfig, ctx.wake,
-                )
-                self._requested_sink_mode, self._active_mode = sink_mode, resolved
-                self._reconnecting = sink_mode != "mock" and not self._transport_connected
-                self._clear_pending_locked()
-                ep, er = self._effective_pause_locked()
-                self._status = LiveHapticsStatus(
-                    running=True, paused=ep, pause_reason=er,
-                    reconnecting=self._reconnecting, sink_mode=resolved,
-                )
-            return self._launch_worker_thread(resolved, ctx)
+            res, ctx = self._resolve_start(sink_mode, connection_mode, bt_sink, connected)
+            return self._launch_worker_thread(res, ctx)
     def stop(self) -> LiveHapticsStatus:
         """Stop the live worker thread and release WASAPI/MMCSS resources cleanly."""
         with self._lifecycle_lock:

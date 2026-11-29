@@ -2281,6 +2281,54 @@ def test_w1_f08_start_concurrent_reconfigure_race_and_connected_false(
         assert _wait_until(lambda: w3.get_status().sink_mode == "bt_0x32" and bool(bt.payloads))
         w3.stop()
 
+    # 4 & 5. Production (usb_render_factory=None) BT->USB and connected=False->USB start() races
+    ds_ep = [wc.WasapiEndpointDescriptor("ep1", "DualSense", "vid_054c&pid_0ce6", True)]
+    for init_conn, init_bt, init_ok in (("bluetooth", _ScriptBtSink(), True), ("usb", None, False)):
+        in_hook = threading.Event()
+        go_hook = threading.Event()
+        hooked = [False]
+        with monkeypatch.context() as mp:
+            mp.setattr(ls, "enumerate_wasapi_render_endpoints", lambda eps=ds_ep: list(eps))
+            mp.setattr(ls, "Win32WasapiDualSenseRender", _ScriptUsbRender)
+            w_p = ls.LiveAudioHapticsWorker(
+                capture_factory=lambda: _ScriptCapture([[(0.3, -0.3)] * 64], repeat_empty=False)
+            )
+            w_p._reconnect_backoff_min_s = 0.01
+            orig_resolve = w_p._resolve_start_mode
+
+            def _slow_start_resolve(
+                mode: ls.LiveSinkMode,
+                conn: str,
+                b: ls.BtHapticsSink | None,
+                ok: bool,
+                fn: Any = orig_resolve,
+                ev_in: threading.Event = in_hook,
+                ev_go: threading.Event = go_hook,
+                flag: list[bool] = hooked,
+            ) -> ls.ResolvedSinkMode:
+                if not flag[0]:
+                    flag[0] = True
+                    ev_in.set()
+                    ev_go.wait(2.0)
+                return fn(mode, conn, b, ok)  # type: ignore[no-any-return]
+
+            w_dyn: Any = w_p
+            w_dyn._resolve_start_mode = _slow_start_resolve
+            th = threading.Thread(
+                target=lambda c=init_conn, b=init_bt, k=init_ok, wrk=w_p: wrk.start(
+                    sink_mode="auto", connection_mode=c, bt_sink=b, connected=k
+                )
+            )
+            th.start()
+            assert in_hook.wait(2.0)
+            w_p.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=True)
+            go_hook.set()
+            th.join(timeout=2.0)
+            st_p = w_p.get_status()
+            assert st_p.sink_mode == "usb_4ch" and w_p._active_mode == "usb_4ch"
+            assert not st_p.reconnecting
+            w_p.stop()
+
 
 @pytest.mark.unit
 def test_w1_f09_unified_768khz_render_sample_rate_resampling() -> None:
@@ -2341,10 +2389,11 @@ def test_w1_f10_deslop_buffer_frames_biquad_public_api_and_ast_zero_field_leak()
     assert ev.validate_finite_float("val", 0.5) == 0.5
     assert {"validate_bool", "validate_finite_float"}.issubset(set(ev.__all__))
 
-    # AST check: ZERO private BiquadFilter attribute access in haptics.py
+    # AST check: ZERO private BiquadFilter attribute access in haptics.py (CWD-independent)
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
     forbidden_attrs = {"_b0", "_b1", "_b2", "_a1", "_a2", "_z1", "_z2", "_butterworth_coeffs"}
     hap_tree = ast.parse(
-        pathlib.Path("src/dualsense_bridge/audio/haptics.py").read_text(encoding="utf-8")
+        (repo_root / "src/dualsense_bridge/audio/haptics.py").read_text(encoding="utf-8")
     )
     leaked = [
         node.attr
@@ -2355,7 +2404,7 @@ def test_w1_f10_deslop_buffer_frames_biquad_public_api_and_ast_zero_field_leak()
 
     # AST check: process_loopback.py does not import wasapi_ctypes
     pl_tree = ast.parse(
-        pathlib.Path("src/dualsense_bridge/audio/process_loopback.py").read_text(encoding="utf-8")
+        (repo_root / "src/dualsense_bridge/audio/process_loopback.py").read_text(encoding="utf-8")
     )
     pl_mods = {
         node.module or ""
@@ -2422,6 +2471,16 @@ def test_w1_f11_sharp_edges_numeric_hygiene_and_subnormal_flush() -> None:
         with pytest.raises(ValueError):
             wc.build_capture_float32_format(sr, ch)
 
+    # pack_4ch_pcm16 strict speaker_passthrough_gain validation (parity with pack_render_frames)
+    bad_p4_gains: tuple[Any, ...] = (True, False, "0.5", None, 10**400)
+    for bad_g in bad_p4_gains:
+        with pytest.raises(ValueError, match="speaker_passthrough_gain"):
+            pack_4ch_pcm16([(0.5, -0.5)], [(0.25, -0.25)], speaker_passthrough_gain=bad_g)
+    ok_p4 = pack_4ch_pcm16([(0.5, -0.5)], [(0.25, -0.25)], speaker_passthrough_gain=2.0)
+    assert struct.unpack("<4h", ok_p4)[:2] == (32767, -32767)
+    nan_p4 = pack_4ch_pcm16([(0.5, -0.5)], [(0.25, -0.25)], speaker_passthrough_gain=float("nan"))
+    assert struct.unpack("<4h", nan_p4)[:2] == (0, 0)
+
 
 @pytest.mark.unit
 def test_w1_f12_zero_pii_sanitize_audio_error_and_wiring() -> None:
@@ -2458,8 +2517,36 @@ def test_w1_f12_zero_pii_sanitize_audio_error_and_wiring() -> None:
             ("<mac>", "MAC"),
         ),
         (
-            "ctrl\x00\x1f\x7f\x85\u202e\u2066clean\u2069",
-            ("\x00", "\x1f", "\x7f", "\x85", "\u202e", "\u2066", "\u2069"),
+            r"Failed at C:\Program Files (x86)\MyApp\alice_secret.dll now",
+            ("Program", "Files", "(x86)", "MyApp", "alice_secret.dll"),
+            ("Failed at <path> now",),
+        ),
+        (
+            r"Failed at C:\Users\Alice (Work)\foo.dll now",
+            ("Alice", "Work", "foo.dll"),
+            ("Failed at <path> now",),
+        ),
+        (
+            r"err_C:\Users\Alice\secret.dll failed",
+            ("Alice", "secret.dll"),
+            ("err_<path> failed",),
+        ),
+        (
+            r"PnP SWD\MMDEVAPI\{0.0.0.00000000}.{1234} BTHLEDEVICE\Dev_1 HDAUDIO\FUNC_01",
+            ("SWD", "MMDEVAPI", "BTHLEDEVICE", "HDAUDIO", "FUNC_01"),
+            ("<path>", "PnP"),
+        ),
+        (
+            "BT aabbccddeeff and aabb.ccdd.eeff and DEV_AABBCCDDEEFF",
+            ("aabbccddeeff", "aabb.ccdd.eeff", "AABBCCDDEEFF"),
+            ("BT <mac> and <mac> and DEV_<mac>",),
+        ),
+        (
+            "ctrl\x00\x1f\x7f\x85\u061c\u200b\u200e\u200f\u2028\u2029\u202e\u2066\ufeffclean\u2069",
+            (
+                "\x00", "\x1f", "\x7f", "\x85", "\u061c", "\u200b", "\u200e",
+                "\u200f", "\u2028", "\u2029", "\u202e", "\u2066", "\u2069", "\ufeff",
+            ),
             ("ctrl", "clean"),
         ),
     )
@@ -2470,14 +2557,31 @@ def test_w1_f12_zero_pii_sanitize_audio_error_and_wiring() -> None:
         for tok in required:
             assert tok in got, f"Expected {tok!r} missing in {got!r}"
 
+    # Outer prose parentheses stay intact around scrubbed paths
+    assert wc.sanitize_audio_error(r"Check (see C:\foo.dll) ok") == "Check (see <path>) ok"
+    assert (
+        wc.sanitize_audio_error(r"Check (see C:\Users\Alice (Work)\foo.dll) ok")
+        == "Check (see <path>) ok"
+    )
     assert wc.sanitize_audio_error(" \x00\u202e ", fallback="Safe fallback") == "Safe fallback"
     for normal in (
         "render open boom",
         "IAudioClient::Initialize failed: 0x88890004",
+        "UUID 550e8400-e29b-41d4-a716-446655440000 HR 0x88890004",
         "No active DualSense WASAPI render endpoint (VID_054C&PID_0CE6/0DF2)",
         "Access denied",
     ):
         assert wc.sanitize_audio_error(normal) == normal
+
+    # ReDoS timing guard (< 50ms on 5k-char adversarial strings)
+    for adv in (
+        "C:\\" + "a " * 2500,
+        "C:\\" + "(x) " * 1250,
+        "aabbccddeeff " * 400,
+    ):
+        t_start = time.perf_counter()
+        _ = wc.sanitize_audio_error(adv)
+        assert time.perf_counter() - t_start < 0.05
 
     # Wired in endpoint_volume, live_stream, and channel_test
     pii_msg = r"Fail C:\Users\John Doe\AppData\ds.dll AA:BB:CC:DD:EE:FF"
