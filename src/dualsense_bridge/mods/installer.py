@@ -11,12 +11,14 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
+from typing import BinaryIO
 
 from dualsense_bridge.mods._fs_safe import (
     _IO_REPARSE_TAG_MOUNT_POINT,
@@ -25,6 +27,7 @@ from dualsense_bridge.mods._fs_safe import (
     _is_symlink_or_junction,
     _make_writable,
     read_bounded_json_file,
+    scrub_windows_paths,
 )
 from dualsense_bridge.mods._installer_paths import (
     _ALLOWED_PF_GAME_LIBRARY_SUBPATHS,
@@ -37,6 +40,7 @@ from dualsense_bridge.mods._installer_paths import (
     _get_protected_roots,
     _has_blocked_zip_extension,
     _is_allowed_pf_game_subdir,
+    _is_windows_drive_relative,
     _normalize_for_compare,
     _prune_empty_parents,
     _register_zip_path,
@@ -157,12 +161,56 @@ def _prevalidate_rollback_entries(
     return val_created, val_backed_up
 
 
+def _atomic_restore_backup_file(
+    bkp: pathlib.Path,
+    target_root: pathlib.Path,
+    rel: pathlib.Path,
+    target: pathlib.Path,
+) -> None:
+    if _is_symlink_or_junction(bkp):
+        raise ValueError(
+            f"Refusing rollback restore from symlink/junction backup: {rel.as_posix()!r}"
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlink_target(target_root, rel)
+    resolved_target = _resolve_within_root(target_root, rel, "Rollback restore")
+    safe_stem = resolved_target.stem[:64] or "restore"
+    tmp = resolved_target.with_name(f".{safe_stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with bkp.open("rb") as src_fh:
+            st = os.fstat(src_fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(
+                    f"Refusing rollback restore from non-regular backup: {rel.as_posix()!r}"
+                )
+            with tmp.open("wb") as out_fh:
+                shutil.copyfileobj(src_fh, out_fh, length=65_536)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+        with contextlib.suppress(OSError):
+            shutil.copystat(bkp, tmp)
+        _assert_no_symlink_target(target_root, rel)
+        if _is_symlink_or_junction(resolved_target):
+            raise ValueError(
+                f"Refusing rollback restore over symlink/junction: {rel.as_posix()!r}"
+            )
+        _make_writable(resolved_target)
+        os.replace(tmp, resolved_target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            _make_writable(tmp)
+            tmp.unlink()
+        raise
+
+
 def _rollback_changes(
     target_root: pathlib.Path,
     backup_files_dir: pathlib.Path,
     created: Sequence[str],
     backed_up: Sequence[str],
     created_dirs: Sequence[pathlib.Path] = (),
+    *,
+    prune_parents: bool = True,
 ) -> tuple[int, int]:
     val_created, val_backed_up = _prevalidate_rollback_entries(
         target_root, backup_files_dir, created, backed_up
@@ -173,15 +221,12 @@ def _rollback_changes(
         if target.is_file():
             _make_writable(target)
             target.unlink()
-            _prune_empty_parents(target, target_root)
+            if prune_parents:
+                _prune_empty_parents(target, target_root)
             removed_count += 1
     for rel, bkp, target in val_backed_up:
         if bkp.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _assert_no_symlink_target(target_root, rel)
-            target = _resolve_within_root(target_root, rel, "Rollback restore")
-            _make_writable(target)
-            shutil.copy2(bkp, target)
+            _atomic_restore_backup_file(bkp, target_root, rel, target)
             restored_count += 1
     for created_dir in reversed(created_dirs):
         with contextlib.suppress(OSError):
@@ -240,12 +285,21 @@ def _try_rollback_changes(
     backed_up: Sequence[str],
     created_dirs: Sequence[pathlib.Path],
     label: str,
+    *,
+    prune_parents: bool = True,
 ) -> bool:
     try:
-        _rollback_changes(target_root, backup_files_dir, created, backed_up, created_dirs)
+        _rollback_changes(
+            target_root,
+            backup_files_dir,
+            created,
+            backed_up,
+            created_dirs,
+            prune_parents=prune_parents,
+        )
         return True
     except (OSError, ValueError):
-        _LOGGER.exception("%s failed for %s", label, target_root)
+        _LOGGER.exception("%s failed for %s", label, scrub_windows_paths(str(target_root)))
         return False
 
 
@@ -253,19 +307,98 @@ def _cleanup_backup_dir_quiet(backup_dir: pathlib.Path) -> None:
     try:
         _safe_rmtree(backup_dir)
     except (OSError, ValueError) as exc:
-        _LOGGER.warning("Failed to remove temporary backup directory %s: %s", backup_dir, exc)
+        _LOGGER.warning(
+            "Failed to remove temporary backup directory %s: %s",
+            scrub_windows_paths(str(backup_dir)),
+            scrub_windows_paths(str(exc)),
+        )
 
 
-def _stream_hash_zip_file(zip_path: pathlib.Path) -> str:
+@contextlib.contextmanager
+def _open_verified_zip_handle(
+    zip_path: pathlib.Path,
+    expected_sha: str | None,
+    safe_id: str,
+) -> Iterator[tuple[BinaryIO, str]]:
     if _is_symlink_or_junction(zip_path):
         raise ValueError("Refusing to read symlink/junction staged ZIP")
-    st = os.lstat(zip_path)
-    if st.st_size > DEFAULT_MAX_DOWNLOAD_BYTES:
-        raise ValueError(
-            f"Staged ZIP exceeds maximum file size cap ({DEFAULT_MAX_DOWNLOAD_BYTES} bytes)"
-        )
     with zip_path.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Refusing to read non-regular staged ZIP")
+        if st.st_size > DEFAULT_MAX_DOWNLOAD_BYTES:
+            raise ValueError(
+                f"Staged ZIP exceeds maximum file size cap ({DEFAULT_MAX_DOWNLOAD_BYTES} bytes)"
+            )
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = fh.read(65_536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > DEFAULT_MAX_DOWNLOAD_BYTES:
+                raise ValueError(
+                    f"Staged ZIP exceeds maximum file size cap ({DEFAULT_MAX_DOWNLOAD_BYTES} bytes)"
+                )
+            hasher.update(chunk)
+        zip_sha = hasher.hexdigest()
+        if expected_sha is not None and not hmac.compare_digest(zip_sha, expected_sha):
+            raise ValueError(
+                f"Staged ZIP SHA-256 mismatch for mod {safe_id!r}: staged file was modified"
+            )
+        fh.seek(0)
+        yield fh, zip_sha
+
+
+def _has_unsafe_staged_path_chars(raw_staged: str) -> bool:
+    return any(
+        ord(ch) < 0x20
+        or ord(ch) == 0x7F
+        or 0x80 <= ord(ch) <= 0x9F
+        or 0xD800 <= ord(ch) <= 0xDFFF
+        or ch in ("\u2028", "\u2029")
+        for ch in raw_staged
+    )
+
+
+def _validate_stage_manifest_meta(
+    meta: dict[str, object], safe_id: str
+) -> tuple[str, str | None]:
+    if "requires_manual_exec" in meta:
+        manual = meta["requires_manual_exec"]
+        if not isinstance(manual, bool):
+            raise ValueError(f"Corrupt stage manifest requires_manual_exec for mod {safe_id!r}")
+        if manual:
+            raise ValueError(
+                f"Staged artifact for mod {safe_id!r} requires manual installation; "
+                "automatic extraction is disabled."
+            )
+    if "mod_id" in meta:
+        mf_id = meta["mod_id"]
+        if not isinstance(mf_id, str) or mf_id != safe_id:
+            raise ValueError(f"Stage manifest mod_id mismatch for mod {safe_id!r}")
+    raw_sha = meta.get("sha256")
+    expected_sha: str | None = None
+    if raw_sha is not None:
+        if not isinstance(raw_sha, str) or not _SHA256_HEX_RE.match(raw_sha):
+            raise ValueError(f"Corrupt stage manifest sha256 for mod {safe_id!r}")
+        expected_sha = raw_sha.lower()
+    raw_staged = meta.get("staged_path", "")
+    if not isinstance(raw_staged, str):
+        raise ValueError(f"Corrupt stage manifest for mod {safe_id!r}")
+    return raw_staged, expected_sha
+
+
+def _backup_existing_target(
+    dest: pathlib.Path, backup_root: pathlib.Path, rel: pathlib.Path
+) -> None:
+    st = os.lstat(dest)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing to back up non-regular target file: {rel.as_posix()!r}")
+    bkp = _resolve_within_root(backup_root, rel, "Backup")
+    bkp.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(dest, bkp)
 
 
 class ModInstaller:
@@ -321,7 +454,13 @@ class ModInstaller:
                 requires_manual_exec=False,
                 staged_at=round(time.time(), 3),
             )
-            atomic_write_json(mod_dir / "stage_manifest.json", record.to_dict())
+            try:
+                atomic_write_json(mod_dir / "stage_manifest.json", record.to_dict())
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    _make_writable(dest)
+                    dest.unlink()
+                raise
             return record
 
     def _resolve_manifest_staged_zip(
@@ -333,16 +472,15 @@ class ModInstaller:
         if not manifest_file.is_file():
             return None, None
         meta = _read_manifest_dict(manifest_file, f"stage manifest for mod {safe_id!r}")
-        if meta.get("requires_manual_exec") is True:
-            raise ValueError(
-                f"Staged artifact for mod {safe_id!r} requires manual installation; "
-                "automatic extraction is disabled."
-            )
-        raw_staged = meta.get("staged_path", "")
-        if not isinstance(raw_staged, str):
-            raise ValueError(f"Corrupt stage manifest for mod {safe_id!r}")
+        raw_staged, expected_sha = _validate_stage_manifest_meta(meta, safe_id)
         if not raw_staged:
+            if expected_sha is not None:
+                raise FileNotFoundError(
+                    f"Pinned staged ZIP path missing in manifest for mod {safe_id!r}"
+                )
             return None, None
+        if _has_unsafe_staged_path_chars(raw_staged) or _is_windows_drive_relative(raw_staged):
+            raise ValueError(f"Unsafe staged_path in stage manifest for mod {safe_id!r}")
         _, had_prefix, is_unc_or_device = _strip_device_prefix(raw_staged)
         if had_prefix or is_unc_or_device:
             raise ValueError(f"Refusing UNC or device staged_path in manifest for {safe_id!r}")
@@ -356,13 +494,12 @@ class ModInstaller:
             raise ValueError(f"Refusing symlink/junction staged artifact for mod {safe_id!r}")
         staged_path = raw_path.resolve()
         if not (staged_path.is_file() and staged_path.parent == mod_dir):
+            if expected_sha is not None:
+                raise FileNotFoundError(
+                    f"Pinned staged ZIP for mod {safe_id!r} is missing or outside staging directory"
+                )
             return None, None
-        expected_sha = meta.get("sha256")
-        if expected_sha is not None:
-            if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.match(expected_sha):
-                raise ValueError(f"Corrupt stage manifest sha256 for mod {safe_id!r}")
-            return staged_path, expected_sha.lower()
-        return staged_path, None
+        return staged_path, expected_sha
 
     def _resolve_staged_zip_and_sha(self, safe_id: str) -> tuple[pathlib.Path, str | None]:
         mod_dir = _safe_child_dir(self._staging_root, safe_id, "staging")
@@ -409,9 +546,7 @@ class ModInstaller:
                         f"File/directory collision: target is a directory: {rel.as_posix()!r}"
                     )
                 if dest.exists():
-                    bkp = _resolve_within_root(backup_root, rel, "Backup")
-                    bkp.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(dest, bkp)
+                    _backup_existing_target(dest, backup_root, rel)
                     backed_up.append(rel.as_posix())
                 else:
                     created.append(rel.as_posix())
@@ -419,7 +554,13 @@ class ModInstaller:
                 remaining -= written
         except BaseException:
             ok = _try_rollback_changes(
-                target_root, backup_files_dir, created, backed_up, created_dirs, "Rollback"
+                target_root,
+                backup_files_dir,
+                created,
+                backed_up,
+                created_dirs,
+                "Rollback",
+                prune_parents=False,
             )
             if rollback_state is not None:
                 rollback_state[0] = ok
@@ -434,25 +575,31 @@ class ModInstaller:
                 target_game_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
             )
             zip_path, expected_sha = self._resolve_staged_zip_and_sha(safe_id)
-            zip_sha = _stream_hash_zip_file(zip_path)
-            if expected_sha is not None and not hmac.compare_digest(zip_sha, expected_sha):
-                raise ValueError(
-                    f"Staged ZIP SHA-256 mismatch for mod {safe_id!r}: staged file was modified"
+            with _open_verified_zip_handle(zip_path, expected_sha, safe_id) as (zip_fh, zip_sha):
+                backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
+                backup_files_dir = backup_dir / "files"
+                manifest_path = backup_dir / "install_manifest.json"
+                if _is_symlink_or_junction(manifest_path) or _is_symlink_or_junction(
+                    backup_files_dir
+                ):
+                    raise ValueError(
+                        f"Refusing symlink/junction in backup directory for {safe_id!r}"
+                    )
+                if manifest_path.is_file():
+                    raise ValueError(
+                        f"Mod {safe_id!r} is already installed; uninstall first to reinstall."
+                    )
+                if backup_dir.exists():
+                    _safe_rmtree(backup_dir)
+                return self._run_install_transaction(
+                    safe_id,
+                    zip_fh,
+                    zip_sha,
+                    target_root,
+                    backup_dir,
+                    backup_files_dir,
+                    manifest_path,
                 )
-            backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
-            backup_files_dir = backup_dir / "files"
-            manifest_path = backup_dir / "install_manifest.json"
-            if _is_symlink_or_junction(manifest_path) or _is_symlink_or_junction(backup_files_dir):
-                raise ValueError(f"Refusing symlink/junction in backup directory for {safe_id!r}")
-            if manifest_path.is_file():
-                raise ValueError(
-                    f"Mod {safe_id!r} is already installed; uninstall first to reinstall."
-                )
-            if backup_dir.exists():
-                _safe_rmtree(backup_dir)
-            return self._run_install_transaction(
-                safe_id, zip_path, zip_sha, target_root, backup_dir, backup_files_dir, manifest_path
-            )
 
     def _write_install_manifest(
         self,
@@ -479,7 +626,7 @@ class ModInstaller:
     def _run_install_transaction(
         self,
         safe_id: str,
-        zip_path: pathlib.Path,
+        zip_source: BinaryIO | pathlib.Path,
         zip_sha: str,
         target_root: pathlib.Path,
         backup_dir: pathlib.Path,
@@ -492,7 +639,7 @@ class ModInstaller:
         rollback_ok = [True]
         extracted = False
         try:
-            with zipfile.ZipFile(zip_path, "r") as zf:
+            with zipfile.ZipFile(zip_source, "r") as zf:
                 members = inspect_zip_members(
                     zf, target_root, max_uncompressed_bytes=self._max_uncompressed_bytes
                 )
@@ -517,6 +664,7 @@ class ModInstaller:
                     backed_up,
                     created_dirs,
                     "Post-extract rollback",
+                    prune_parents=False,
                 )
             if rollback_ok[0]:
                 _cleanup_backup_dir_quiet(backup_dir)
@@ -533,6 +681,10 @@ class ModInstaller:
             if not manifest_path.is_file():
                 raise FileNotFoundError(f"No install manifest found for mod {safe_id!r}")
             data = _read_manifest_dict(manifest_path, f"install manifest for mod {safe_id!r}")
+            if "mod_id" in data:
+                mf_id = data["mod_id"]
+                if not isinstance(mf_id, str) or mf_id != safe_id:
+                    raise ValueError(f"Install manifest mod_id mismatch for mod {safe_id!r}")
             target_dir_raw = data.get("target_dir")
             created_raw = data.get("created_files", [])
             backed_up_raw = data.get("backed_up_files", [])
@@ -576,7 +728,11 @@ class ModInstaller:
                 if isinstance(data, dict):
                     items.append(data)
             except (OSError, ValueError, RecursionError) as exc:
-                _LOGGER.warning("Skipping unreadable install manifest %s: %s", mf, exc)
+                _LOGGER.warning(
+                    "Skipping unreadable install manifest %s: %s",
+                    scrub_windows_paths(str(mf)),
+                    scrub_windows_paths(str(exc)),
+                )
                 continue
         return items
 

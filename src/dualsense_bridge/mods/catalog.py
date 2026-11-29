@@ -117,31 +117,31 @@ def sanitize_mod_id(mod_id: str) -> str:
 def _parse_strict_https_host(url: str) -> str:
     """Validate strict HTTPS URL syntax, authority, port and RFC 1123 hostname."""
     if not isinstance(url, str) or not url or len(url) > _MAX_URL_LENGTH:
-        raise ValueError(f"Blocked malformed or oversized download URL: {url!r}")
+        raise ValueError("Blocked malformed or oversized download URL")
     if url != url.strip() or "\\" in url:
-        raise ValueError(f"Blocked malformed download URL: {url!r}")
+        raise ValueError("Blocked malformed download URL")
     if not url.startswith("https://"):
-        raise ValueError(f"Blocked non-HTTPS download URL: {url!r}")
+        raise ValueError("Blocked non-HTTPS download URL")
     if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in url):
-        raise ValueError(f"Blocked whitespace/control/non-ASCII characters in URL: {url!r}")
+        raise ValueError("Blocked whitespace, control, or non-ASCII characters in URL")
     parsed = urlparse(url)
     if parsed.scheme != "https":
-        raise ValueError(f"Blocked non-HTTPS download URL: {url!r}")
+        raise ValueError("Blocked non-HTTPS download URL")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Blocked URL containing embedded credentials")
     netloc = parsed.netloc
     if not netloc or "%5c" in netloc.lower():
-        raise ValueError(f"Blocked unsafe URL authority: {url!r}")
+        raise ValueError("Blocked unsafe URL authority")
     if ":" in netloc:
         host_part, _, port_part = netloc.partition(":")
         if port_part != "443":
-            raise ValueError(f"Blocked non-standard or invalid HTTPS port in URL: {url!r}")
+            raise ValueError("Blocked non-standard or invalid HTTPS port in URL")
     else:
         host_part = netloc
     host = host_part.lower()
     tld = host.rsplit(".", 1)[-1] if "." in host else ""
     if not host or not _RFC1123_HOST_RE.match(host) or not _VALID_TLD_RE.match(tld):
-        raise ValueError(f"Blocked invalid RFC 1123 hostname {host!r} in URL: {url!r}")
+        raise ValueError(f"Blocked invalid RFC 1123 hostname {host[:128]!r}")
     return host
 
 
@@ -172,16 +172,19 @@ def _validate_release_api_for_tier(tier: ModTier, url: str) -> None:
         or ";" in parsed.path
         or ".." in parsed.path
         or "//" in parsed.path
+        or any(seg in (".", "..") for seg in parsed.path.split("/"))
         or "%2e" in path_lower
         or "%25" in path_lower
+        or "%2f" in path_lower
+        or "%5c" in path_lower
+        or "%00" in path_lower
     ):
-        raise ValueError(f"Blocked unsafe query/fragment/traversal in release_api_url: {url!r}")
+        raise ValueError("Blocked unsafe query/fragment/traversal in release_api_url")
     if tier == "nexusmods":
         validate_download_url(url, allow_github=False, allow_nexus_api=True)
         if not _NEXUS_FILES_API_PATH_RE.match(parsed.path):
             raise ValueError(
-                f"NexusMods release_api_url must match /v1/games/<game>/mods/<id>/files.json: "
-                f"{url!r}"
+                "NexusMods release_api_url must match /v1/games/<game>/mods/<id>/files.json"
             )
         return
     host = _parse_strict_https_host(url)
@@ -189,8 +192,7 @@ def _validate_release_api_for_tier(tier: ModTier, url: str) -> None:
         raise ValueError(f"GitHub release_api_url must target api.github.com, got {host!r}")
     if not _GITHUB_RELEASE_API_PATH_RE.match(parsed.path):
         raise ValueError(
-            f"GitHub release_api_url must match /repos/<owner>/<repo>/releases/(latest|tags/...): "
-            f"{url!r}"
+            "GitHub release_api_url must match /repos/<owner>/<repo>/releases/(latest|tags/...)"
         )
 
 
@@ -349,11 +351,14 @@ def _build_state(entries: Iterable[ModCatalogEntry]) -> _CatalogState:
         raise ValueError("Catalog entries must be an iterable of ModCatalogEntry")
     materialized = tuple(entries)
     by_id: dict[str, ModCatalogEntry] = {}
+    seen_folded: set[str] = set()
     for entry in materialized:
         if not isinstance(entry, ModCatalogEntry):
             raise ValueError(f"Expected ModCatalogEntry, got {type(entry).__name__}")
-        if entry.id in by_id:
-            raise ValueError(f"Duplicate mod_id in catalog: {entry.id!r}")
+        folded = entry.id.casefold()
+        if folded in seen_folded:
+            raise ValueError(f"Duplicate mod_id in catalog (case-colliding): {entry.id!r}")
+        seen_folded.add(folded)
         by_id[entry.id] = entry
     return (materialized, MappingProxyType(by_id))
 

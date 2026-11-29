@@ -15,7 +15,9 @@ from aiohttp.abc import AbstractResolver, ResolveResult
 from aiohttp.resolver import DefaultResolver
 
 _CGNAT_V4_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_SIXTOFOUR_RELAY_V4_NET = ipaddress.IPv4Network("192.88.99.0/24")
 _ORCHID_V6_NET = ipaddress.IPv6Network("2001:20::/28")
+_MAX_HTTP_URL_LENGTH: int = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +41,7 @@ def _is_global_ipv4(ip: ipaddress.IPv4Address) -> bool:
     return (
         ip.is_global
         and ip not in _CGNAT_V4_NET
+        and ip not in _SIXTOFOUR_RELAY_V4_NET
         and not ip.is_private
         and not ip.is_loopback
         and not ip.is_link_local
@@ -61,7 +64,7 @@ def is_global_ip_address(addr: str) -> bool:
     if ip.ipv4_mapped is not None:
         return _is_global_ipv4(ip.ipv4_mapped)
     if ip.sixtofour is not None:
-        return _is_global_ipv4(ip.sixtofour)
+        return ip.is_global and _is_global_ipv4(ip.sixtofour)
     if ip.teredo is not None:
         return ip.is_global and _is_global_ipv4(ip.teredo[0]) and _is_global_ipv4(ip.teredo[1])
     return (
@@ -134,8 +137,57 @@ def _check_literal_ip_target(host: str) -> None:
         raise ValueError(f"Blocked non-global literal IP target {host!r}")
 
 
+def _has_header_ctrl(text: str) -> bool:
+    return any(ch in ("\r", "\n", "\x00") or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _validate_request_url(url: str) -> str:
+    if (
+        not isinstance(url, str)
+        or not url
+        or len(url) > _MAX_HTTP_URL_LENGTH
+        or url != url.strip()
+        or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in url)
+    ):
+        raise ValueError("Blocked malformed HTTP request URL")
+    return url
+
+
+def validate_redirect_location(loc: object) -> str:
+    """Validate raw HTTP redirect Location header before urljoin normalization."""
+    if (
+        not isinstance(loc, str)
+        or not loc
+        or len(loc) > _MAX_HTTP_URL_LENGTH
+        or loc != loc.strip()
+        or "\\" in loc
+        or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in loc)
+    ):
+        raise ValueError("Blocked malformed or unsafe HTTP redirect Location header")
+    return loc
+
+
+def get_header_ci(headers: dict[str, str], name: str) -> str | None:
+    """Case-insensitive lookup for an HTTP response header."""
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target:
+            return value
+    return None
+
+
 def _prepare_request_headers(headers: dict[str, str]) -> dict[str, str]:
-    out = dict(headers)
+    out: dict[str, str] = {}
+    for key, val in dict(headers).items():
+        if (
+            not isinstance(key, str)
+            or not isinstance(val, str)
+            or not key
+            or _has_header_ctrl(key)
+            or _has_header_ctrl(val)
+        ):
+            raise ValueError("Blocked unsafe HTTP request header name or value")
+        out[key] = val
     if not any(k.lower() == "accept-encoding" for k in out):
         out["Accept-Encoding"] = "identity"
     return out
@@ -186,6 +238,7 @@ class AiohttpSafeFetcher:
         self, url: str, *, headers: dict[str, str], max_bytes: int
     ) -> HttpResponseData:
         _validate_positive_int(max_bytes, "max_bytes")
+        _validate_request_url(url)
         req_headers = _prepare_request_headers(headers)
         block_private = self._should_block_private(url)
         connector = self._build_connector(url, block_private)

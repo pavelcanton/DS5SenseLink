@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
+import ipaddress
 import json
 import logging
 import math
 import re
-from collections.abc import Callable
+import struct
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -25,16 +28,22 @@ from dualsense_bridge.protocol.triggers import (
     validate_trigger_opcode,
 )
 
+FORBIDDEN_DSX_UDP_PORT: int = 3240  # Reserved for RuDesktop / USB-IP — NEVER bind or reply!
 MAX_UDP_PACKET_BYTES: int = 65_535
 MAX_DSX_INSTRUCTIONS: int = 64
 MAX_DSX_PARAMS: int = 32
 MAX_DSX_PARAM_STR_LEN: int = 256
 MAX_BASE64_AUDIO_CHARS: int = 65_536
 MAX_TTL_SECONDS: float = 86_400.0
+_MAX_BURST_CAPACITY: int = 1_000_000
+_MAX_RECENT_EVENT_ERRORS: int = 4
+_MAX_RECENT_ERROR_CHARS: int = 200
+_IPV6_ZONE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 _LOGGER = logging.getLogger(__name__)
 _BASE64_COMPACT_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _B64_BAD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_UdpAddr = tuple[str, int] | tuple[str, int, int, int]
 
 
 class DsxInstructionType(IntEnum):
@@ -130,24 +139,119 @@ class DsxProcessResult:
     blocked_opcodes: int
     errors: tuple[str, ...]
     status_reply: dict[str, Any] | None = None
+    instruction_count: int | None = None
+    instruction_types: tuple[int, ...] = ()
+
+
+def _validate_udp_port(port: int) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
+        raise ValueError(f"DSX UDP port must be an int in [0, 65535], got {port!r}")
+    if port == FORBIDDEN_DSX_UDP_PORT:
+        raise ValueError(
+            f"Port {FORBIDDEN_DSX_UDP_PORT} is reserved (RuDesktop/USB-IP) "
+            "and forbidden for DSX UDP"
+        )
+    return port
+
+
+def _is_safe_reply_port(port: object, bound_port: int | None) -> bool:
+    """Return True iff port is a valid, non-forbidden, non-self UDP reply destination."""
+    if isinstance(port, bool) or not isinstance(port, int):
+        return False
+    if port < 1 or port > 65535 or port == FORBIDDEN_DSX_UDP_PORT:
+        return False
+    return bound_port is None or port != bound_port
+
+
+def _to_finite_positive_float(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be finite and > 0, got {value!r}")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label} must be finite and > 0, got {value!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{label} must be finite and > 0, got {value!r}")
+    return val
+
+
+def _validate_rate_limit(max_packets_per_sec: float, burst_capacity: int) -> tuple[float, int]:
+    pps = _to_finite_positive_float(max_packets_per_sec, "max_packets_per_sec")
+    if (
+        isinstance(burst_capacity, bool)
+        or not isinstance(burst_capacity, int)
+        or burst_capacity < 1
+        or burst_capacity > _MAX_BURST_CAPACITY
+    ):
+        raise ValueError(
+            f"burst_capacity must be an int in [1, {_MAX_BURST_CAPACITY}], got {burst_capacity!r}"
+        )
+    return pps, burst_capacity
+
+
+def _is_loopback_peer(host: str) -> bool:
+    """Return True iff host is a valid loopback IP (127.0.0.0/8, ::1, or ::ffff:127.x)."""
+    if not isinstance(host, str) or not host:
+        return False
+    clean = host
+    if "%" in host:
+        if ":" not in host:
+            return False
+        addr_part, _, zone = host.partition("%")
+        if not _IPV6_ZONE_RE.match(zone):
+            return False
+        clean = addr_part
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return ip.is_loopback
+
+
+def _format_peer(addr: _UdpAddr) -> str:
+    clean_host = scrub_windows_paths(str(addr[0]), max_len=128)
+    port_part = scrub_windows_paths(str(addr[1]), max_len=16)
+    return f"[{clean_host}]:{port_part}" if ":" in clean_host else f"{clean_host}:{port_part}"
+
+
+def _format_recent_errors(errors: Sequence[str]) -> list[str]:
+    trimmed = [
+        scrub_windows_paths(err, max_len=_MAX_RECENT_ERROR_CHARS)
+        for err in errors[:_MAX_RECENT_EVENT_ERRORS]
+    ]
+    extra = len(errors) - _MAX_RECENT_EVENT_ERRORS
+    if extra > 0:
+        trimmed.append(f"(+{extra} more)")
+    return trimmed
+
+
+def _transport_is_closing(transport: asyncio.DatagramTransport | None) -> bool:
+    if transport is None:
+        return True
+    checker = getattr(transport, "is_closing", None)
+    return bool(checker()) if callable(checker) else False
 
 
 def _validate_ttl_seconds(ttl_seconds: float) -> float:
-    if (
-        isinstance(ttl_seconds, bool)
-        or not isinstance(ttl_seconds, (int, float))
-        or not math.isfinite(ttl_seconds)
-        or ttl_seconds <= 0.0
-        or ttl_seconds > MAX_TTL_SECONDS
-    ):
+    val = _to_finite_positive_float(ttl_seconds, "ttl_seconds")
+    if val > MAX_TTL_SECONDS:
         raise ValueError(
             f"ttl_seconds must be a finite number in (0, {MAX_TTL_SECONDS}], got {ttl_seconds!r}"
         )
-    return float(ttl_seconds)
+    return val
 
 
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Invalid non-standard JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite JSON float: {token}")
+    return val
 
 
 def _as_int(params: list[Any], idx: int, default: int = 0) -> int:
@@ -317,7 +421,11 @@ def _check_string_safe(val: str, limit: int, label: str) -> None:
 
 
 def _validate_single_param(val: Any, limit: int, idx: int) -> None:
-    if val is None or isinstance(val, (bool, int, float)):
+    if val is None or isinstance(val, (bool, int)):
+        return
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"DSX parameter at index {idx} must be a finite float")
         return
     if isinstance(val, str):
         _check_string_safe(val, limit, f"at index {idx}")
@@ -505,12 +613,11 @@ def _dispatch_instruction(
     engine: DualSenseWorkbenchEngine,
     *,
     ttl_seconds: float,
-    on_base64_audio: Callable[[str], None] | None = None,
-) -> tuple[bool, tuple[int, int] | None]:
+) -> tuple[bool, tuple[int, int] | None, str | None]:
     itype = DsxInstructionType(instr.type)
     p = instr.parameters
     if itype == DsxInstructionType.INVALID:
-        return False, None
+        return False, None, None
     _validate_controller_index(
         p, allow_missing=(itype == DsxInstructionType.GET_CONTROLLER_STATUS)
     )
@@ -523,26 +630,25 @@ def _dispatch_instruction(
         DsxInstructionType.PLAYER_LED_NEW_REVISION,
     ):
         _dispatch_led_and_trigger(itype, p, engine, ttl_seconds)
-        return False, None
+        return False, None, None
     if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
         engine.reset_mod_override()
-        return False, None
+        return False, None, None
     if itype in (DsxInstructionType.RUMBLE_UPDATE, DsxInstructionType.HAPTIC_FEEDBACK):
-        return False, _dispatch_rumble_or_haptics(itype, p, engine, ttl_seconds)
+        return False, _dispatch_rumble_or_haptics(itype, p, engine, ttl_seconds), None
     if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
         if len(p) < 2 or not isinstance(p[1], str):
             raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
-        compact_b64 = _validate_base64_audio_payload(p[1])
-        if on_base64_audio is not None:
-            on_base64_audio(compact_b64)
-        else:
-            engine.process_base64_haptic_audio(compact_b64)
-        return False, None
-    return True, None
+        return False, None, _validate_base64_audio_payload(p[1])
+    return True, None, None
 
 
 def _parse_dsx_packet(raw_bytes: bytes) -> DsxPacketModel:
-    raw_obj = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    raw_obj = json.loads(
+        raw_bytes.decode("utf-8"),
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
     data = _normalize_dsx_json(raw_obj)
     return DsxPacketModel.model_validate(data)
 
@@ -558,10 +664,54 @@ def _flush_coalesced_haptics(
         engine.run_haptics_pipeline(
             [], rumble_left=pending_haptics[0], rumble_right=pending_haptics[1]
         )
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         scrubbed = scrub_windows_paths(str(exc))
-        _LOGGER.warning("HID I/O error running coalesced DSX haptics: %s", scrubbed)
-        errors.append(scrub_windows_paths(f"DSX coalesced haptics HID I/O error: {exc}"))
+        _LOGGER.warning("HID error running coalesced DSX haptics: %s", scrubbed)
+        errors.append(scrub_windows_paths(f"DSX coalesced haptics HID error: {exc}"))
+
+
+def _flush_coalesced_audio(
+    engine: DualSenseWorkbenchEngine,
+    pending_audio_b64: str | None,
+    on_base64_audio: Callable[[str], None] | None,
+    errors: list[str],
+) -> bool:
+    if pending_audio_b64 is None:
+        return False
+    try:
+        if on_base64_audio is not None:
+            on_base64_audio(pending_audio_b64)
+        else:
+            engine.process_base64_haptic_audio(pending_audio_b64)
+        return True
+    except (ValueError, TypeError, struct.error) as exc:
+        errors.append(
+            scrub_windows_paths(
+                f"Instruction type {int(DsxInstructionType.AUDIO_PLAY_BASE64)} error: {exc}"
+            )
+        )
+        return False
+    except (OSError, RuntimeError) as exc:
+        scrubbed = scrub_windows_paths(str(exc))
+        _LOGGER.warning("HID error handling coalesced DSX audio: %s", scrubbed)
+        errors.append(
+            scrub_windows_paths(
+                f"Instruction type {int(DsxInstructionType.AUDIO_PLAY_BASE64)} HID error: {exc}"
+            )
+        )
+        return False
+
+
+def _safe_build_status_reply(
+    engine: DualSenseWorkbenchEngine, errors: list[str]
+) -> dict[str, Any] | None:
+    try:
+        return _build_status_reply(engine)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        scrubbed = scrub_windows_paths(str(exc))
+        _LOGGER.warning("Error building DSX status reply: %s", scrubbed)
+        errors.append(scrub_windows_paths(f"DSX status reply error: {exc}"))
+        return None
 
 
 def _run_packet_instructions(
@@ -571,23 +721,25 @@ def _run_packet_instructions(
     valid_ttl: float,
     on_base64_audio: Callable[[str], None] | None,
 ) -> DsxProcessResult:
-    applied = 0
-    blocked = 0
+    applied = blocked = 0
     errors: list[str] = []
-    need_status_reply = False
+    need_status = False
     pending_haptics: tuple[int, int] | None = None
+    pending_audio_b64: str | None = None
 
     for instr in packet.instructions:
         try:
-            wants_status, haptics_pair = _dispatch_instruction(
-                instr, engine, ttl_seconds=valid_ttl, on_base64_audio=on_base64_audio
+            wants_status, haptics_pair, audio_b64 = _dispatch_instruction(
+                instr, engine, ttl_seconds=valid_ttl
             )
-            if instr.type != DsxInstructionType.INVALID:
+            if audio_b64 is not None:
+                pending_audio_b64 = audio_b64
+            elif instr.type != DsxInstructionType.INVALID:
                 applied += 1
             if instr.type == DsxInstructionType.RESET_TO_USER_SETTINGS:
-                pending_haptics = None
+                pending_haptics = pending_audio_b64 = None
             if wants_status:
-                need_status_reply = True
+                need_status = True
             if haptics_pair is not None:
                 pending_haptics = haptics_pair
         except UnsafeTriggerOpcodeError as exc:
@@ -595,18 +747,19 @@ def _run_packet_instructions(
             errors.append(scrub_windows_paths(str(exc)))
         except (ValueError, TypeError) as exc:
             errors.append(scrub_windows_paths(f"Instruction type {instr.type} error: {exc}"))
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             scrubbed = scrub_windows_paths(str(exc))
-            _LOGGER.warning(
-                "HID I/O error handling DSX instruction type %s: %s", instr.type, scrubbed
-            )
-            errors.append(
-                scrub_windows_paths(f"Instruction type {instr.type} HID I/O error: {exc}")
-            )
+            _LOGGER.warning("HID error handling DSX instruction type %s: %s", instr.type, scrubbed)
+            errors.append(scrub_windows_paths(f"Instruction type {instr.type} HID error: {exc}"))
 
     _flush_coalesced_haptics(engine, pending_haptics, errors)
-    status_reply = _build_status_reply(engine) if need_status_reply else None
-    return DsxProcessResult(applied, blocked, tuple(errors), status_reply)
+    if _flush_coalesced_audio(engine, pending_audio_b64, on_base64_audio, errors):
+        applied += 1
+    status_reply = _safe_build_status_reply(engine, errors) if need_status else None
+    instr_types = tuple(i.type for i in packet.instructions)
+    return DsxProcessResult(
+        applied, blocked, tuple(errors), status_reply, len(packet.instructions), instr_types
+    )
 
 
 def process_dsx_packet(

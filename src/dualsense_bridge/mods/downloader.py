@@ -12,6 +12,7 @@ SECURITY INVARIANTS:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -32,9 +33,11 @@ from dualsense_bridge import __version__
 from dualsense_bridge.mods._fs_safe import (
     MAX_MANIFEST_BYTES,
     _is_symlink_or_junction,
+    _make_writable,
     atomic_write_bytes,
     atomic_write_json,
     read_bounded_json_file,
+    scrub_url_secrets,
     scrub_windows_paths,
 )
 from dualsense_bridge.mods._http_safe import (
@@ -43,7 +46,9 @@ from dualsense_bridge.mods._http_safe import (
     HttpResponseData,
     _SafeIpResolver,
     _validate_positive_int,
+    get_header_ci,
     is_global_ip_address,
+    validate_redirect_location,
 )
 from dualsense_bridge.mods.catalog import (
     ModCatalog,
@@ -97,6 +102,9 @@ _X86_RE = re.compile(r"(?:^|[-_.])(x86|win32)(?:[-_.]|$)")
 _EN_RE = re.compile(r"(?:^|[-_.])en(?:[-_.]|$)")
 _CN_RE = re.compile(r"(?:^|[-_.])(?:cn|zh|chs)(?:[-_.]|$)")
 _HTTP_STATUS_ERR_RE = re.compile(r"^Download failed with HTTP \d{3}$")
+_RESERVED_MANIFEST_NAMES: frozenset[str] = frozenset(
+    {"stage_manifest.json", "install_manifest.json"}
+)
 
 
 class _WeakRefLock:
@@ -133,13 +141,14 @@ _STAGE_LOCKS: weakref.WeakValueDictionary[str, _WeakRefLock] = weakref.WeakValue
 
 
 def get_mod_stage_lock(mod_id: str) -> _WeakRefLock:
-    """Return shared per-mod lock coordinating downloader and installer writes."""
+    """Return shared case-insensitive per-mod lock coordinating downloader and installer writes."""
     safe_id = sanitize_mod_id(mod_id)
+    lock_key = safe_id.casefold()
     with _STAGE_LOCKS_GUARD:
-        lock = _STAGE_LOCKS.get(safe_id)
+        lock = _STAGE_LOCKS.get(lock_key)
         if lock is None:
             lock = _WeakRefLock()
-            _STAGE_LOCKS[safe_id] = lock
+            _STAGE_LOCKS[lock_key] = lock
         return lock
 
 
@@ -177,6 +186,8 @@ def sanitize_filename(name: str) -> str:
         raise ValueError(f"Unsafe or empty asset filename: {name!r}")
     if is_windows_reserved_name(raw_base):
         raise ValueError(f"Reserved Windows device filename blocked: {name!r}")
+    if raw_base.strip().lower() in _RESERVED_MANIFEST_NAMES:
+        raise ValueError(f"Reserved internal manifest filename blocked: {name!r}")
     cleaned = _SAFE_FILENAME_RE.sub("_", raw_base.strip()).lstrip(".")
     if len(cleaned) > 128:
         dot_idx = cleaned.rfind(".")
@@ -188,7 +199,11 @@ def sanitize_filename(name: str) -> str:
             cleaned = cleaned[:128].rstrip(" .")
     else:
         cleaned = cleaned.rstrip(" .")
-    if not cleaned or is_windows_reserved_name(cleaned):
+    if (
+        not cleaned
+        or is_windows_reserved_name(cleaned)
+        or cleaned.lower() in _RESERVED_MANIFEST_NAMES
+    ):
         raise ValueError(f"Unsafe or reserved asset filename: {name!r}")
     return cleaned
 
@@ -352,21 +367,23 @@ def _parse_json_bytes(raw: bytes, label: str) -> Any:
         raise ValueError(f"Invalid {label} JSON payload") from exc
 
 
-def _sanitize_batch_error(exc: Exception) -> str:
-    """Sanitize batch download exceptions so local Windows staging paths never leak via API."""
+def _sanitize_batch_error(exc: Exception, *, nexus_api_key: str | None = None) -> str:
+    """Sanitize batch download exceptions so paths, signed tokens & API keys never leak."""
+    secrets = (nexus_api_key,) if isinstance(nexus_api_key, str) and nexus_api_key.strip() else ()
+    scrubbed = scrub_url_secrets(str(exc), extra_secrets=secrets)
     if isinstance(exc, PermissionError):
-        _LOGGER.warning("Mod staging permission error: %s", exc)
+        _LOGGER.warning("Mod staging permission error: %s", scrubbed)
         return "Local staging permission denied"
     if isinstance(exc, OSError):
         msg = str(exc)
         if exc.filename is None and exc.filename2 is None and _HTTP_STATUS_ERR_RE.match(msg):
             return msg
-        _LOGGER.warning("Mod download/staging I/O error: %s", exc)
+        _LOGGER.warning("Mod download/staging I/O error: %s", scrubbed)
         return "Download or local staging I/O error"
     if isinstance(exc, aiohttp.ClientError):
-        _LOGGER.warning("Mod download HTTP client error: %s", exc)
-        return scrub_windows_paths(str(exc)) or "Upstream download request failed"
-    return scrub_windows_paths(str(exc)) or "Mod download failed"
+        _LOGGER.warning("Mod download HTTP client error: %s", scrubbed)
+        return scrubbed or "Upstream download request failed"
+    return scrubbed or "Mod download failed"
 
 
 def _parse_nexus_file_id(chosen: dict[str, Any], mod_id: str) -> int:
@@ -454,25 +471,25 @@ class ModDownloader:
         allow_nexus_cdn: bool = False,
     ) -> tuple[str, bytes]:
         has_apikey = any(k.lower() == "apikey" for k in headers)
+        eff_gh = False if has_apikey else allow_github
+        eff_nx_api = True if has_apikey else allow_nexus_api
+        eff_nx_cdn = False if has_apikey else allow_nexus_cdn
         current = validate_download_url(
-            url,
-            allow_github=False if has_apikey else allow_github,
-            allow_nexus_api=True if has_apikey else allow_nexus_api,
-            allow_nexus_cdn=False if has_apikey else allow_nexus_cdn,
+            url, allow_github=eff_gh, allow_nexus_api=eff_nx_api, allow_nexus_cdn=eff_nx_cdn
         )
         req_headers = dict(headers)
         for _ in range(MAX_REDIRECT_HOPS + 1):
             resp = await self._fetcher.get(current, headers=req_headers, max_bytes=max_bytes)
             if resp.status in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location")
-                if not loc:
+                raw_loc = get_header_ci(resp.headers, "location")
+                if raw_loc is None or raw_loc == "":
                     raise ValueError(f"HTTP {resp.status} redirect missing Location header")
-                next_url = urljoin(current, loc)
+                loc = validate_redirect_location(raw_loc)
                 current = validate_download_url(
-                    next_url,
-                    allow_github=allow_github,
-                    allow_nexus_api=allow_nexus_api,
-                    allow_nexus_cdn=allow_nexus_cdn,
+                    urljoin(current, loc),
+                    allow_github=eff_gh,
+                    allow_nexus_api=eff_nx_api,
+                    allow_nexus_cdn=eff_nx_cdn,
                 )
                 req_headers = {"User-Agent": req_headers.get("User-Agent", USER_AGENT)}
                 continue
@@ -576,10 +593,11 @@ class ModDownloader:
     ) -> StagedModRecord:
         """Download, SHA-256 verify, and stage a single curated catalog mod (serialized)."""
         entry = self._catalog.get(mod_id)
-        lock = self._mod_locks.get(entry.id)
+        lock_key = entry.id.casefold()
+        lock = self._mod_locks.get(lock_key)
         if lock is None:
             lock = asyncio.Lock()
-            self._mod_locks[entry.id] = lock
+            self._mod_locks[lock_key] = lock
         async with lock:
             return await self._download_mod_locked(entry, nexus_api_key=nexus_api_key)
 
@@ -607,6 +625,7 @@ class ModDownloader:
             dl_url,
             headers={"User-Agent": USER_AGENT},
             max_bytes=self._max_bytes,
+            allow_github=not allow_cdn,
             allow_nexus_cdn=allow_cdn,
         )
         return await asyncio.to_thread(
@@ -696,7 +715,13 @@ class ModDownloader:
                 requires_manual_exec=requires_manual,
                 staged_at=round(time.time(), 3),
             )
-            atomic_write_json(mod_dir / "stage_manifest.json", record.to_dict())
+            try:
+                atomic_write_json(mod_dir / "stage_manifest.json", record.to_dict())
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    _make_writable(artifact_path)
+                    artifact_path.unlink()
+                raise
             return record
 
     async def download_batch(
@@ -710,7 +735,8 @@ class ModDownloader:
                 rec = await self.download_mod(mid, nexus_api_key=nexus_api_key)
                 staged.append(rec.to_dict())
             except (KeyError, ValueError, OSError, aiohttp.ClientError, TimeoutError) as exc:
-                errors.append({"mod_id": mid, "error": _sanitize_batch_error(exc)})
+                err_msg = _sanitize_batch_error(exc, nexus_api_key=nexus_api_key)
+                errors.append({"mod_id": mid, "error": err_msg})
         return {"staged": staged, "errors": errors}
 
     def list_staged(self) -> list[dict[str, object]]:
@@ -730,7 +756,11 @@ class ModDownloader:
                 if isinstance(data, dict):
                     records.append(data)
             except (OSError, ValueError, RecursionError) as exc:
-                _LOGGER.warning("Skipping unreadable stage manifest %s: %s", manifest, exc)
+                _LOGGER.warning(
+                    "Skipping unreadable stage manifest %s: %s",
+                    scrub_windows_paths(str(manifest)),
+                    scrub_windows_paths(str(exc)),
+                )
                 continue
         return records
 

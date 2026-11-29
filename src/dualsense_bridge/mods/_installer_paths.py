@@ -13,7 +13,7 @@ import zipfile
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from dualsense_bridge.mods._fs_safe import _is_junction_path, _is_symlink_or_junction
+from dualsense_bridge.mods._fs_safe import _is_symlink_or_junction
 from dualsense_bridge.mods.catalog import is_windows_reserved_name
 
 _WIN_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -106,8 +106,19 @@ _BLOCKED_ZIP_EXTENSIONS: frozenset[str] = frozenset(
         ".iso",
         ".img",
         ".xbap",
+        ".pyz",
+        ".pyzw",
+        ".pssc",
+        ".application",
+        ".msu",
+        ".gadget",
+        ".xll",
+        ".theme",
+        ".themepack",
+        ".deskthemepack",
     }
 )
+_BLOCKED_ZIP_FILENAMES: frozenset[str] = frozenset({"desktop.ini"})
 _RMTREE_ERR_ARG = "onexc" if sys.version_info >= (3, 12) else "onerror"
 
 
@@ -252,7 +263,14 @@ def validate_safe_game_dir(
         raise ValueError(f"Refusing to install mod into UNC or Windows device path: {raw!r}")
     if _is_windows_drive_relative(stripped):
         raise ValueError(f"Refusing drive-relative target game directory: {raw!r}")
-    resolved = pathlib.Path(stripped).resolve()
+    has_drive = len(stripped) >= 2 and stripped[0].isalpha() and stripped[1] == ":"
+    after_drive = stripped[2:] if has_drive else stripped
+    if ":" in after_drive:
+        raise ValueError(f"Refusing NTFS stream or colon path in target game directory: {raw!r}")
+    raw_path = pathlib.Path(stripped)
+    if not raw_path.is_absolute():
+        raise ValueError(f"Target game directory must be an absolute path: {raw!r}")
+    resolved = raw_path.resolve()
     res_stripped, _, is_res_unc_or_device = _strip_device_prefix(str(resolved))
     if is_res_unc_or_device:
         raise ValueError(f"Refusing to install mod into UNC or Windows device path: {resolved}")
@@ -285,9 +303,27 @@ def _validate_zip_info_entry(info: zipfile.ZipInfo) -> None:
         raise ValueError(f"Encrypted ZIP entry blocked: {info.filename!r}")
 
 
+def _has_unsafe_zip_chars(raw_name: str) -> bool:
+    for ch in raw_name:
+        code = ord(ch)
+        if (
+            code < 0x20
+            or code == 0x7F
+            or 0x80 <= code <= 0x9F
+            or 0xD800 <= code <= 0xDFFF
+            or ch in ("\u2028", "\u2029", "\u200e", "\u200f", "\u061c")
+            or 0x202A <= code <= 0x202E
+            or 0x2066 <= code <= 0x2069
+        ):
+            return True
+    return False
+
+
 def _validate_zip_member_relpath(raw_name: str, target_root: pathlib.Path) -> pathlib.Path:
-    if "\x00" in raw_name or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_name):
-        raise ValueError(f"Control character blocked in ZIP member path: {raw_name!r}")
+    if _has_unsafe_zip_chars(raw_name):
+        raise ValueError(
+            f"Control character or BiDi/surrogate blocked in ZIP member path: {raw_name!r}"
+        )
     if any(ch in _WIN_ILLEGAL_ZIP_CHARS for ch in raw_name):
         raise ValueError(f"Illegal Windows filename character blocked in ZIP: {raw_name!r}")
     normalized = raw_name.replace("\\", "/")
@@ -313,7 +349,10 @@ def _validate_zip_member_relpath(raw_name: str, target_root: pathlib.Path) -> pa
 
 
 def _has_blocked_zip_extension(rel: pathlib.Path) -> bool:
-    candidates = {rel.name.lower(), rel.suffix.lower(), *(s.lower() for s in rel.suffixes)}
+    name_lower = rel.name.lower()
+    if name_lower in _BLOCKED_ZIP_FILENAMES:
+        return True
+    candidates = {name_lower, rel.suffix.lower(), *(s.lower() for s in rel.suffixes)}
     return not candidates.isdisjoint(_BLOCKED_ZIP_EXTENSIONS)
 
 
@@ -354,7 +393,7 @@ def _assert_no_symlink_target(target_root: pathlib.Path, rel: pathlib.Path) -> N
     cursor = target_root
     for part in rel.parts:
         cursor = cursor / part
-        if cursor.is_symlink() or _is_junction_path(cursor):
+        if _is_symlink_or_junction(cursor):
             raise ValueError(
                 f"Refusing to traverse or overwrite symlink/junction inside target: {cursor}"
             )
@@ -397,6 +436,8 @@ def _prune_empty_parents(path: pathlib.Path, stop_root: pathlib.Path) -> None:
 
 
 def _handle_rmtree_readonly(func: Callable[..., Any], path: str, _exc_info: object) -> None:
+    if _is_symlink_or_junction(pathlib.Path(path)):
+        return
     with contextlib.suppress(OSError):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
         func(path)
