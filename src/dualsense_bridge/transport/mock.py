@@ -14,6 +14,7 @@ from dualsense_bridge.protocol.constants import (
     DUALSENSE_PID,
     SONY_VID,
 )
+from dualsense_bridge.protocol.crc32 import _validate_byte_buffer
 from dualsense_bridge.protocol.reports import (
     InputState,
     OutputCommand,
@@ -27,12 +28,22 @@ _VALID_WIRE_MODES: frozenset[str] = frozenset({"usb", "bluetooth"})
 _DEFAULT_MOCK_CALIBRATION: bytes = build_feature_calibration_report(sign_bt_crc=True)
 
 
-def _coerce_optional_calibration(raw: bytes | None) -> bytes | None:
+def _require_strict_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int (not bool), got {type(value).__name__}")
+    return value
+
+
+def _coerce_optional_calibration(raw: bytes | bytearray | memoryview | None) -> bytes | None:
     if raw is None:
         return None
-    if not isinstance(raw, (bytes, bytearray, memoryview)):
-        raise TypeError(f"raw_imu_calibration must be bytes or None, got {type(raw).__name__}")
-    return bytes(raw)
+    buf = _validate_byte_buffer(raw, "raw_imu_calibration")
+    if type(buf) is bytes:
+        return buf
+    if isinstance(buf, memoryview):
+        return buf.tobytes()
+    with memoryview(buf) as mv:
+        return mv.tobytes()
 
 
 def _validate_wire_mode(wire_mode: ConnectionMode) -> ConnectionMode:
@@ -73,11 +84,15 @@ class MockDualSenseTransport:
         *,
         wire_mode: ConnectionMode = "usb",
         history_limit: int = 64,
-        raw_imu_calibration: bytes | None = None,
+        raw_imu_calibration: bytes | bytearray | memoryview | None = None,
     ) -> None:
         validated_mode = _validate_wire_mode(wire_mode)
-        if isinstance(history_limit, bool) or history_limit < 1:
-            raise ValueError(f"history_limit must be >= 1, got {history_limit!r}")
+        if (
+            isinstance(history_limit, bool)
+            or not isinstance(history_limit, int)
+            or history_limit < 1
+        ):
+            raise ValueError(f"history_limit must be an int >= 1, got {history_limit!r}")
         self._raw_imu_calibration: bytes | None = (
             _DEFAULT_MOCK_CALIBRATION
             if raw_imu_calibration is None
@@ -160,7 +175,7 @@ class MockDualSenseTransport:
         with self._lock:
             return self._raw_imu_calibration
 
-    def set_raw_imu_calibration(self, raw: bytes | None) -> None:
+    def set_raw_imu_calibration(self, raw: bytes | bytearray | memoryview | None) -> None:
         """Override or clear the mock Feature Report 0x05 IMU calibration bytes."""
         coerced = _coerce_optional_calibration(raw)
         with self._lock:
@@ -210,13 +225,14 @@ class MockDualSenseTransport:
             ("buttons_1", buttons_1),
         ):
             if val is not None:
-                updates[key] = max(0, min(255, val))
+                clamped = max(0, min(255, _require_strict_int(key, val)))
+                updates[key] = clamped & 0xF0 if key == "buttons_0" else clamped
         if dpad is not None:
-            updates["dpad"] = max(0, min(8, dpad))
+            updates["dpad"] = max(0, min(8, _require_strict_int("dpad", dpad)))
         if gyro is not None:
             updates["gyro"] = _normalize_gyro(gyro)
         if battery_percent is not None:
-            pct = max(0, min(100, battery_percent))
+            pct = max(0, min(100, _require_strict_int("battery_percent", battery_percent)))
             updates["battery_percent"] = pct
             updates["battery_raw"] = min(10, pct // 10)
         with self._lock:
@@ -224,7 +240,7 @@ class MockDualSenseTransport:
             return self._state
 
     def read_input(self, timeout_ms: int = 16) -> InputState | None:
-        del timeout_ms
+        _require_strict_int("timeout_ms", timeout_ms)
         with self._lock:
             if not self._connected:
                 return None
@@ -233,7 +249,8 @@ class MockDualSenseTransport:
             return self._state
 
     def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
-        del max_drain
+        _require_strict_int("timeout_ms", timeout_ms)
+        _require_strict_int("max_drain", max_drain)
         return self.read_input(timeout_ms=timeout_ms)
 
     def send_output(self, command: OutputCommand) -> bytes:

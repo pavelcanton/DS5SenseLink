@@ -72,12 +72,19 @@ def validate_raw_trigger_block(
 ) -> bytes:
     """Validate an 11-byte raw trigger block against the opcode firewall."""
     buf = _validate_byte_buffer(block, "block")
-    if len(buf) != TRIGGER_BLOCK_SIZE:
+    if type(buf) is bytes:
+        raw = buf
+    elif isinstance(buf, memoryview):
+        raw = buf.tobytes()
+    else:
+        with memoryview(buf) as mv:
+            raw = mv.tobytes()
+    if len(raw) != TRIGGER_BLOCK_SIZE:
         raise ValueError(
-            f"Trigger block must be exactly {TRIGGER_BLOCK_SIZE} bytes, got {len(buf)}"
+            f"Trigger block must be exactly {TRIGGER_BLOCK_SIZE} bytes, got {len(raw)}"
         )
-    validate_trigger_opcode(buf[0], allow_unofficial=allow_unofficial)
-    return bytes(buf)
+    validate_trigger_opcode(raw[0], allow_unofficial=allow_unofficial)
+    return raw
 
 
 def _require_int(name: str, value: object) -> int:

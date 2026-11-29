@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from dualsense_bridge.protocol.constants import (
+    BT_CRC_SEED_INPUT,
     BT_INPUT_REPORT_ID,
     BT_INPUT_REPORT_SIZE,
     BT_INPUT_SUBTYPE_GAMEPLAY,
@@ -14,7 +15,11 @@ from dualsense_bridge.protocol.constants import (
     USB_INPUT_REPORT_ID,
     USB_INPUT_REPORT_SIZE,
 )
-from dualsense_bridge.protocol.reports import InputState
+from dualsense_bridge.protocol.reports import (
+    InputState,
+    _validate_byte_buffer,
+    verify_bt_crc32,
+)
 
 TriggerStopLevel = Literal["full", "medium", "short", "unknown"]
 
@@ -85,19 +90,22 @@ def is_mute_button_pressed(state: InputState) -> bool:
 
 
 def _as_byte_sequence(raw_report: object) -> bytes | bytearray | memoryview | None:
-    if isinstance(raw_report, (bytes, bytearray)):
-        return raw_report
-    if isinstance(raw_report, memoryview):
-        try:
-            if (
-                raw_report.ndim == 1
-                and raw_report.format in ("B", "@B")
-                and raw_report.c_contiguous
-            ):
-                return raw_report
-        except ValueError:
-            return None
-    return None
+    if not isinstance(raw_report, (bytes, bytearray, memoryview)):
+        return None
+    try:
+        return _validate_byte_buffer(raw_report, "raw_report")
+    except (TypeError, ValueError):
+        return None
+
+
+def _verify_bt_frame_crc(buf: bytes | bytearray | memoryview) -> bool:
+    if len(buf) == BT_INPUT_REPORT_SIZE:
+        return verify_bt_crc32(buf, seed=BT_CRC_SEED_INPUT)
+    if isinstance(buf, memoryview):
+        with buf[:BT_INPUT_REPORT_SIZE] as frame:
+            return verify_bt_crc32(frame, seed=BT_CRC_SEED_INPUT)
+    with memoryview(buf) as view, view[:BT_INPUT_REPORT_SIZE] as frame:
+        return verify_bt_crc32(frame, seed=BT_CRC_SEED_INPUT)
 
 
 def _resolve_common_offset(buf: bytes | bytearray | memoryview) -> int | None:
@@ -108,9 +116,9 @@ def _resolve_common_offset(buf: bytes | bytearray | memoryview) -> int | None:
     if report_id == USB_INPUT_REPORT_ID:
         return 1 if length >= USB_INPUT_REPORT_SIZE else None
     if report_id == BT_INPUT_REPORT_ID:
-        if length < BT_INPUT_REPORT_SIZE:
+        if length < BT_INPUT_REPORT_SIZE or (buf[1] & 0x0F) not in _BT_GAMEPLAY_SUBTYPES:
             return None
-        return 2 if (buf[1] & 0x0F) in _BT_GAMEPLAY_SUBTYPES else None
+        return 2 if _verify_bt_frame_crc(buf) else None
     return None
 
 

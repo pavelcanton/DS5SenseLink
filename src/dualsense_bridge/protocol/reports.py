@@ -38,11 +38,9 @@ from dualsense_bridge.protocol.constants import (
     ValidFlag1,
     ValidFlag2,
 )
-from dualsense_bridge.protocol.crc32 import (
-    _validate_byte_buffer,
-    verify_bt_crc32,
-    write_bt_crc32_into,
-)
+from dualsense_bridge.protocol.crc32 import _validate_byte_buffer as _validate_byte_buffer
+from dualsense_bridge.protocol.crc32 import verify_bt_crc32 as verify_bt_crc32
+from dualsense_bridge.protocol.crc32 import write_bt_crc32_into
 from dualsense_bridge.protocol.triggers import (
     TriggerEffect,
     _check_range,
@@ -257,6 +255,7 @@ class OutputCommand:
     player_leds: int | None = None
     player_leds_instant: bool = True
     led_brightness: LedBrightness = LedBrightness.HIGH
+    explicit_led_brightness: bool = False
     mute_led: MuteLedMode | None = None
     speaker_volume: int | None = None
     headphone_volume: int | None = None
@@ -280,6 +279,7 @@ class OutputCommand:
         _require_bool("enable_rumble", self.enable_rumble)
         _require_bool("lightbar_fade_out", self.lightbar_fade_out)
         _require_bool("player_leds_instant", self.player_leds_instant)
+        _require_bool("explicit_led_brightness", self.explicit_led_brightness)
         _require_bool("allow_unofficial_triggers", self.allow_unofficial_triggers)
         if self.preserve_audio_haptics is not None:
             _require_bool("preserve_audio_haptics", self.preserve_audio_haptics)
@@ -514,7 +514,7 @@ def _apply_audio_and_led_fields(
         flag2 |= _F2_LED_BRIGHTNESS
         buf[offset + 42] = int(cmd.led_brightness)
         buf[offset + 43] = cmd.player_leds | (0x20 if cmd.player_leds_instant else 0x00)
-    elif cmd.led_brightness != LedBrightness.HIGH:
+    elif cmd.explicit_led_brightness or cmd.led_brightness != LedBrightness.HIGH:
         flag2 |= _F2_LED_BRIGHTNESS
         buf[offset + 42] = int(cmd.led_brightness)
     if cmd.lightbar_fade_out:

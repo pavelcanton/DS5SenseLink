@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
-from dualsense_bridge.transport.mock import MockDualSenseTransport
+from dualsense_bridge.transport.mock import MockDualSenseTransport, _validate_wire_mode
 from dualsense_bridge.transport.win32_hid import Win32HidTransport, enumerate_dualsense_hid_devices
 
 logger = logging.getLogger(__name__)
@@ -15,6 +15,7 @@ def open_transport(
     *, prefer_mock: bool = False, mock_wire_mode: ConnectionMode = "usb"
 ) -> ControllerTransport:
     """Open the first usable physical DualSense controller, or fall back to Mock."""
+    validated_mock_mode = _validate_wire_mode(mock_wire_mode)
     if not prefer_mock:
         try:
             devices = enumerate_dualsense_hid_devices()
@@ -37,7 +38,7 @@ def open_transport(
                     dev.connection_mode,
                     exc,
                 )
-    mock = MockDualSenseTransport(wire_mode=mock_wire_mode)
+    mock = MockDualSenseTransport(wire_mode=validated_mock_mode)
     mock.open()
     return mock
 

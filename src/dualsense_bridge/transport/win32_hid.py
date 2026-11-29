@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import logging
 import sys
@@ -43,7 +42,18 @@ from dualsense_bridge.protocol.reports import (
     parse_feature_pairing_info,
     parse_usb_input_report,
 )
-from dualsense_bridge.transport._win32_api import _get_cached_win32_hid_libs
+from dualsense_bridge.transport._win32_api import (
+    _DISCONNECT_ERRORS,
+    _ERROR_IO_PENDING,
+    _FEATURE_DISCONNECT_ERRORS,
+    _cancel_io_if_open,
+    _close_handle_slots,
+    _complete_overlapped_io,
+    _create_hid_os_handles,
+    _get_cached_win32_hid_libs,
+    _validate_max_drain,
+    _validate_timeout_ms,
+)
 from dualsense_bridge.transport._win32_api import _Guid as _Guid
 from dualsense_bridge.transport._win32_api import _HiddAttributes as _HiddAttributes
 from dualsense_bridge.transport._win32_api import _HidpCaps as _HidpCaps
@@ -55,19 +65,13 @@ from dualsense_bridge.transport._win32_enum import (
     _DIGCF_DEVICEINTERFACE as _DIGCF_DEVICEINTERFACE,
 )
 from dualsense_bridge.transport._win32_enum import _DIGCF_PRESENT as _DIGCF_PRESENT
-from dualsense_bridge.transport._win32_enum import (
-    _FILE_SHARE_READ,
-    _FILE_SHARE_WRITE,
-    _INVALID_HANDLE_VALUE,
-    _OPEN_EXISTING,
-    _enumerate_dualsense_with_libs,
-)
 from dualsense_bridge.transport._win32_enum import _HID_USAGE_GAMEPAD as _HID_USAGE_GAMEPAD
 from dualsense_bridge.transport._win32_enum import (
     _HID_USAGE_PAGE_GENERIC_DESKTOP as _HID_USAGE_PAGE_GENERIC_DESKTOP,
 )
 from dualsense_bridge.transport._win32_enum import _HIDP_STATUS_SUCCESS as _HIDP_STATUS_SUCCESS
 from dualsense_bridge.transport._win32_enum import _build_device_info as _build_device_info
+from dualsense_bridge.transport._win32_enum import _enumerate_dualsense_with_libs
 from dualsense_bridge.transport._win32_enum import (
     _extract_interface_path as _extract_interface_path,
 )
@@ -77,20 +81,6 @@ from dualsense_bridge.transport._win32_enum import (
 from dualsense_bridge.transport._win32_enum import _read_hid_caps as _read_hid_caps
 from dualsense_bridge.transport._win32_enum import infer_connection_mode as infer_connection_mode
 from dualsense_bridge.transport.base import DeviceInfo
-
-_GENERIC_READ = 0x80000000
-_GENERIC_WRITE = 0x40000000
-_FILE_FLAG_OVERLAPPED = 0x40000000
-
-_ERROR_IO_INCOMPLETE = 996
-_ERROR_IO_PENDING = 997
-_WAIT_OBJECT_0 = 0
-_WAIT_ABANDONED = 0x80
-_WAIT_TIMEOUT = 258
-_WAIT_FAILED = 0xFFFFFFFF
-_MAX_WAIT_TIMEOUT_MS = 0xFFFFFFFE
-# INVALID_HANDLE(6), GEN_FAILURE(31), DEV_NOT_EXIST(55), NO_SUCH_DEVICE(433), NOT_CONNECTED(1167)
-_DISCONNECT_ERRORS = frozenset({6, 31, 55, 433, 1167})
 
 _WRITE_TIMEOUT_MS = 250
 _FEATURE_TIMEOUT_MS = 250
@@ -134,6 +124,8 @@ class _HidSession:
     read_lock: threading.Lock = field(default_factory=threading.Lock)
     active_reads: int = 0
     published: bool = False
+    retiring: bool = False
+    closed_slots: set[str] = field(default_factory=set)
 
 
 class Win32HidTransport:
@@ -142,6 +134,11 @@ class Win32HidTransport:
     _close_drain_timeout_s: float = 1.0
 
     def __init__(self, device_info: DeviceInfo, *, libs: _Win32HidLibs | None = None) -> None:
+        if device_info.connection_mode not in ("usb", "bluetooth"):
+            raise ValueError(
+                "Win32HidTransport requires connection_mode 'usb' or 'bluetooth', "
+                f"got {device_info.connection_mode!r}"
+            )
         self._info = device_info
         self._injected_libs = libs
         self._session: _HidSession | None = None
@@ -176,10 +173,15 @@ class Win32HidTransport:
         with self._state_lock:
             return self._info
 
+    def _is_session_usable_locked(self, session: _HidSession | None) -> bool:
+        return session is not None and not (
+            self._closing or session.retiring or session.closed_slots
+        )
+
     @property
     def is_connected(self) -> bool:
         with self._state_lock:
-            return self._session is not None and not self._closing
+            return self._is_session_usable_locked(self._session)
 
     @property
     def raw_imu_calibration(self) -> bytes | None:
@@ -197,36 +199,7 @@ class Win32HidTransport:
             return self._feature_report_length
 
     def _create_os_handles(self, libs: _Win32HidLibs) -> tuple[int, int, int]:
-        handle = libs.kernel32.CreateFileW(
-            self.device_info.path,
-            _GENERIC_READ | _GENERIC_WRITE,
-            _FILE_SHARE_READ | _FILE_SHARE_WRITE,
-            None,
-            _OPEN_EXISTING,
-            _FILE_FLAG_OVERLAPPED,
-            None,
-        )
-        if not handle or handle == _INVALID_HANDLE_VALUE:
-            err = self._get_last_error()
-            raise OSError(f"Failed to open DualSense HID handle (Win32 error {err})")
-        h_int = int(handle)
-        read_evt: int | None = None
-        write_evt: int | None = None
-        try:
-            read_evt = int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
-            if read_evt is not None:
-                write_evt = int(libs.kernel32.CreateEventW(None, True, False, None) or 0) or None
-            if read_evt is None or write_evt is None:
-                err = self._get_last_error()
-                raise OSError(
-                    f"Failed to create Win32 HID overlapped event (Win32 error {err})"
-                )
-            return h_int, read_evt, write_evt
-        except BaseException:
-            for h in (read_evt, write_evt, h_int):
-                if h is not None:
-                    libs.kernel32.CloseHandle(h)
-            raise
+        return _create_hid_os_handles(self.device_info.path, libs, self._get_last_error)
 
     def _reset_default_report_lengths(self) -> None:
         with self._state_lock:
@@ -284,15 +257,17 @@ class Win32HidTransport:
                 raise bt_disconnect_err
             self._query_device_metadata()
             with self._state_lock:
-                still_active = self._session is session and not self._closing
+                still_active = self._session is session and self._is_session_usable_locked(session)
             if not still_active:
                 raise OSError("DualSense HID device disconnected during open")
         except BaseException:
             if session.published:
                 self._close_session(session)
             else:
-                for h in (read_evt, write_evt, h_int):
-                    libs.kernel32.CloseHandle(h)
+                self._close_handles(
+                    session,
+                    (("read_event", read_evt), ("write_event", write_evt), ("handle", h_int)),
+                )
             raise
 
     def _query_report_lengths(self, *, handle: int | None = None, hid: Any = None) -> None:
@@ -334,9 +309,9 @@ class Win32HidTransport:
     ) -> tuple[bytes | None, int, int, bool, _HidSession | None]:
         with self._state_lock:
             session = self._session
-            closing = self._closing
+            usable = self._is_session_usable_locked(session)
             feat_len = max(min_len, self._feature_report_length)
-        if closing or session is None:
+        if not usable or session is None:
             return None, 6, 0, False, None
         handle, k32, write_evt = session.handle, session.kernel32, session.write_event
         buf = (ctypes.c_ubyte * feat_len)()
@@ -348,26 +323,21 @@ class Win32HidTransport:
         ol = _Overlapped(hEvent=write_evt)
         ok = bool(
             k32.DeviceIoControl(
-                handle,
-                _IOCTL_HID_GET_FEATURE,
-                None,
-                0,
-                ctypes.byref(buf),
-                feat_len,
-                ctypes.byref(returned),
-                ctypes.byref(ol),
+                handle, _IOCTL_HID_GET_FEATURE, None, 0,
+                ctypes.byref(buf), feat_len, ctypes.byref(returned), ctypes.byref(ol),
             )
         )
-        n_ret = int(returned.value)
-        err = 0
-        if not ok:
+        if ok:
+            n_ret, err = int(returned.value), 0
+        else:
             err = self._get_last_error()
+            n_ret = 0
             if err == _ERROR_IO_PENDING:
                 ok, n_ret, err = self._complete_overlapped(
                     handle, k32, ol, write_evt, _FEATURE_TIMEOUT_MS
                 )
         if not ok:
-            return None, err, feat_len, False, session
+            return None, err, feat_len, err in _FEATURE_DISCONNECT_ERRORS, session
         if n_ret <= 0:
             return None, 0, feat_len, False, session
         return bytes(buf[: min(n_ret, feat_len)]), 0, feat_len, False, session
@@ -428,20 +398,25 @@ class Win32HidTransport:
 
     def _query_device_metadata(self) -> None:
         """Best-effort query of Feature 0x09 (MAC), 0x20 (firmware), and USB 0x05 (IMU calib)."""
+        with self._state_lock:
+            session = self._session
+            usable = self._is_session_usable_locked(session)
+            is_bt = self._info.connection_mode == "bluetooth"
+        if not usable or session is None:
+            return
         updates = self._parse_metadata_updates()
         with self._state_lock:
-            if updates:
+            still_active = self._session is session and self._is_session_usable_locked(session)
+            if updates and still_active:
                 self._info = replace(self._info, **updates)  # type: ignore[arg-type]
-            session = self._session
-            is_bt = self._info.connection_mode == "bluetooth"
-        if is_bt or session is None:
+        if is_bt or not still_active:
             return
         raw_05 = self._get_feature_report_overlapped(
             FEATURE_REPORT_CALIBRATION_ID, FEATURE_REPORT_CALIBRATION_SIZE
         )
         if raw_05 is not None and raw_05[0] == FEATURE_REPORT_CALIBRATION_ID:
             with self._state_lock:
-                if self._session is session and not self._closing:
+                if self._session is session and self._is_session_usable_locked(session):
                     self._raw_imu_calibration = raw_05[:FEATURE_REPORT_CALIBRATION_SIZE]
 
     def _init_bluetooth_session_locked(self, session: _HidSession) -> OSError | None:
@@ -451,7 +426,7 @@ class Win32HidTransport:
             FEATURE_REPORT_CALIBRATION_ID, FEATURE_REPORT_CALIBRATION_SIZE
         )
         if reset_disc:
-            return OSError(f"BT Feature 0x05 ResetEvent failed (Win32 error {err})")
+            return OSError(f"BT Feature 0x05 ResetEvent/IOCTL failed (Win32 error {err})")
         if data is None:
             logger.warning(
                 "BT Feature 0x05 enhanced-mode request failed (Win32 error %d, buf_len=%d)",
@@ -463,7 +438,7 @@ class Win32HidTransport:
             and (calib := _extract_bt_feature(data, FEATURE_REPORT_CALIBRATION_SIZE)) is not None
         ):
             with self._state_lock:
-                if self._session is session and not self._closing:
+                if self._session is session and self._is_session_usable_locked(session):
                     self._raw_imu_calibration = calib
         # Clear PS5 Bluetooth boot lightbar fade animation once (Linux hid-playstation.c)
         raw = build_bt_output_report(OutputCommand(lightbar_fade_out=True), seq=self._bt_seq)
@@ -480,7 +455,7 @@ class Win32HidTransport:
         )
         logger.debug("BT LIGHT_OUT init output failed: %s", write_exc)
         with self._state_lock:
-            still_connected = self._session is session and not self._closing
+            still_connected = self._session is session and self._is_session_usable_locked(session)
         if w_err in _DISCONNECT_ERRORS or not still_connected:
             return write_exc
         return None
@@ -496,50 +471,74 @@ class Win32HidTransport:
                     return False
                 self._io_cond.wait(timeout=min(remaining, 0.02))
                 still_reading = session.active_reads > 0
-            if still_reading and session.kernel32 is not None:
-                with contextlib.suppress(OSError):
-                    session.kernel32.CancelIoEx(session.handle, None)
+            if still_reading:
+                _cancel_io_if_open(session.kernel32, session.handle, session.closed_slots)
 
-    def _collect_close_handles(self, session: _HidSession) -> tuple[int | None, ...]:
-        with self._write_lock:
+    def _acquire_write_lock_for_close(self, session: _HidSession) -> bool:
+        deadline = time.monotonic() + self._close_drain_timeout_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self._write_lock.acquire(blocking=False)
+            if self._write_lock.acquire(timeout=min(remaining, 0.02)):
+                return True
+            _cancel_io_if_open(session.kernel32, session.handle, session.closed_slots)
+
+    def _collect_close_handles(self, session: _HidSession) -> tuple[tuple[str, int], ...]:
+        write_acquired = self._acquire_write_lock_for_close(session)
+        if not write_acquired:
+            logger.error(
+                "Win32HidTransport.close() write-lock drain timed out; "
+                "skipping CloseHandle on active device/write handles to avoid UAF"
+            )
+        try:
             drained = self._drain_active_reads(session)
             with self._io_cond:
-                if drained:
-                    return (session.handle, session.read_event, session.write_event)
-                logger.error(
-                    "Win32HidTransport.close() drain timed out with %d active read(s); "
-                    "skipping CloseHandle on active device/read handles to avoid UAF",
-                    session.active_reads,
-                )
-                return (session.write_event,)
+                if not drained:
+                    logger.error(
+                        "Win32HidTransport.close() drain timed out with %d active read(s); "
+                        "skipping CloseHandle on active device/read handles to avoid UAF",
+                        session.active_reads,
+                    )
+                    return (("write_event", session.write_event),) if write_acquired else ()
+                if write_acquired:
+                    return (
+                        ("handle", session.handle),
+                        ("read_event", session.read_event),
+                        ("write_event", session.write_event),
+                    )
+                return (("read_event", session.read_event),)
+        finally:
+            if write_acquired:
+                self._write_lock.release()
 
     @staticmethod
-    def _close_handles(k32: Any, handles: tuple[int | None, ...]) -> None:
-        for h in handles:
-            if h is not None:
-                k32.CloseHandle(h)
+    def _close_handles(session: _HidSession, handles: tuple[tuple[str, int], ...]) -> None:
+        _close_handle_slots(session.kernel32, session.closed_slots, handles, logger)
 
     def _close_session(self, target_session: _HidSession | None = None) -> None:
         with self._state_lock:
-            if self._closing:
+            observed = self._session
+            while self._closing:
                 if target_session is not None and self._session is not target_session:
                     return
-                while self._closing:
-                    self._io_cond.wait(timeout=0.05)
-                return
+                self._io_cond.wait(timeout=0.05)
+                if self._session is not observed:
+                    return
             session = self._session
             if session is None or (target_session is not None and session is not target_session):
                 return
             self._closing = True
+            session.retiring = True
+        close_done = False
         try:
-            if session.kernel32 is not None:
-                with contextlib.suppress(OSError):
-                    session.kernel32.CancelIoEx(session.handle, None)
+            _cancel_io_if_open(session.kernel32, session.handle, session.closed_slots)
             handles = self._collect_close_handles(session)
-            self._close_handles(session.kernel32, handles)
+            self._close_handles(session, handles)
+            close_done = True
         finally:
             with self._io_cond:
-                if self._session is session:
+                if close_done and self._session is session:
                     self._session = None
                     self._handle = None
                     self._read_event = None
@@ -554,41 +553,12 @@ class Win32HidTransport:
     def _complete_overlapped(
         self, handle: int, k32: Any, ol: _Overlapped, event: int, timeout_ms: int
     ) -> tuple[bool, int, int]:
-        if not handle or k32 is None:
-            raise RuntimeError("Win32HidTransport handle is not open")
-        clamped_ms = min(max(0, int(timeout_ms)), _MAX_WAIT_TIMEOUT_MS)
-        transferred = wintypes.DWORD(0)
-        wait_res = int(k32.WaitForSingleObject(event, clamped_ms))
-        if wait_res == _WAIT_OBJECT_0:
-            ok = bool(
-                k32.GetOverlappedResult(
-                    handle, ctypes.byref(ol), ctypes.byref(transferred), False
-                )
-            )
-            err = 0 if ok else self._get_last_error()
-            if ok or err != _ERROR_IO_INCOMPLETE:
-                return ok, int(transferred.value), err
-        elif wait_res == _WAIT_TIMEOUT:
-            err = _WAIT_TIMEOUT
-        elif wait_res == _WAIT_FAILED:
-            err = self._get_last_error()
-        else:
-            err = wait_res
-        # Must cancel and wait for completion before freeing buffer/OVERLAPPED!
-        k32.CancelIoEx(handle, ctypes.byref(ol))
-        reaped_ok = bool(
-            k32.GetOverlappedResult(handle, ctypes.byref(ol), ctypes.byref(transferred), True)
-        )
-        if reaped_ok:
-            return True, int(transferred.value), 0
-        reaped_err = self._get_last_error()
-        if reaped_err in _DISCONNECT_ERRORS:
-            return False, 0, reaped_err
-        return False, 0, err
+        return _complete_overlapped_io(handle, k32, ol, event, timeout_ms, self._get_last_error)
 
     def _read_raw_once(
         self, handle: int, k32: Any, read_event: int, timeout_ms: int
     ) -> tuple[bytes | None, bool]:
+        clamped_ms = _validate_timeout_ms(timeout_ms)
         with self._state_lock:
             in_len = self._input_report_length
             is_bt = self._info.connection_mode == "bluetooth"
@@ -605,25 +575,27 @@ class Win32HidTransport:
                 handle, ctypes.byref(buf), buf_size, ctypes.byref(read_bytes), ctypes.byref(ol)
             )
         )
-        n_read = int(read_bytes.value)
-        if not ok:
+        if ok:
+            n_read = int(read_bytes.value)
+        else:
             err = self._get_last_error()
-            if err == _ERROR_IO_PENDING:
-                ok, n_read, err = self._complete_overlapped(
-                    handle, k32, ol, read_event, timeout_ms
-                )
+            if err != _ERROR_IO_PENDING:
+                return None, err in _DISCONNECT_ERRORS
+            ok, n_read, err = self._complete_overlapped(handle, k32, ol, read_event, clamped_ms)
             if not ok:
                 return None, err in _DISCONNECT_ERRORS
+        if n_read <= 0:
+            return None, False
         return bytes(buf[:n_read]), False
 
     def _read_one_packet(self, timeout_ms: int) -> tuple[InputState | None, bool]:
         with self._state_lock:
             session = self._session
-            if self._closing or session is None:
+            if not self._is_session_usable_locked(session) or session is None:
                 return None, False
         with session.read_lock:
             with self._state_lock:
-                if self._closing or self._session is not session:
+                if self._session is not session or not self._is_session_usable_locked(session):
                     return None, False
                 session.active_reads += 1
             try:
@@ -642,15 +614,18 @@ class Win32HidTransport:
         return self._decode_input(raw_out), True
 
     def read_input(self, timeout_ms: int = 16) -> InputState | None:
-        state, _got_raw = self._read_one_packet(timeout_ms)
+        clamped_ms = _validate_timeout_ms(timeout_ms)
+        state, _got_raw = self._read_one_packet(clamped_ms)
         return state
 
     def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
         """Wait for input, then drain queued HID FIFO packets (timeout=0) returning newest state."""
-        latest, got_raw = self._read_one_packet(timeout_ms)
-        if not got_raw or max_drain <= 1:
+        clamped_ms = _validate_timeout_ms(timeout_ms)
+        drain_limit = _validate_max_drain(max_drain)
+        latest, got_raw = self._read_one_packet(clamped_ms)
+        if not got_raw or drain_limit <= 1:
             return latest
-        for _ in range(max_drain - 1):
+        for _ in range(drain_limit - 1):
             nxt, got_raw = self._read_one_packet(0)
             if not got_raw:
                 break
@@ -678,17 +653,18 @@ class Win32HidTransport:
 
     def _ensure_open_for_write(self) -> _HidSession:
         with self._state_lock:
-            if self._closing or self._session is None:
+            session = self._session
+            if not self._is_session_usable_locked(session) or session is None:
                 raise OSError("HID device is not open")
-            return self._session
+            return session
 
     def _write_raw_locked(self, raw: bytes) -> tuple[bool, int, int, int]:
         """Transmit raw HID report while holding self._write_lock (Windows padded WriteFile)."""
         with self._state_lock:
             session = self._session
-            closing = self._closing
+            usable = self._is_session_usable_locked(session)
             out_len = self._output_report_length
-        if closing or session is None:
+        if not usable or session is None:
             raise OSError("HID device is not open")
         handle, k32, write_evt = session.handle, session.kernel32, session.write_event
         # Windows HID WriteFile requires buffer length >= Caps.OutputReportByteLength
@@ -703,14 +679,16 @@ class Win32HidTransport:
         ok = bool(
             k32.WriteFile(handle, tx_buf, len(tx_bytes), ctypes.byref(written), ctypes.byref(ol))
         )
-        n_written = int(written.value)
-        err = 0
-        if not ok:
+        if ok:
+            n_written, err = int(written.value), 0
+        else:
             err = self._get_last_error()
             if err == _ERROR_IO_PENDING:
                 ok, n_written, err = self._complete_overlapped(
                     handle, k32, ol, write_evt, _WRITE_TIMEOUT_MS
                 )
+            else:
+                n_written = int(written.value)
         return ok, n_written, len(tx_bytes), err
 
     def _finish_write(

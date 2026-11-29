@@ -140,10 +140,12 @@ def _verify_calibration_bt_crc(buf: bytes | bytearray | memoryview) -> bool:
 
 
 def _compute_gyro_axis(
-    raw_bias: int, plus_val: int, minus_val: int, speed_2x: int
+    raw_bias: int, plus_val: int, minus_val: int, speed_2x: int, *, speed_ok: bool
 ) -> tuple[float, float, bool]:
-    denom = plus_val - minus_val
-    if speed_2x > 0 and denom != 0:
+    plus_delta = plus_val - raw_bias
+    minus_delta = minus_val - raw_bias
+    if speed_ok and speed_2x > 0 and plus_delta * minus_delta < 0:
+        denom = abs(plus_delta) + abs(minus_delta)
         scale = speed_2x / denom
         bias = float(raw_bias)
         if math.isfinite(scale) and math.isfinite(bias):
@@ -153,7 +155,7 @@ def _compute_gyro_axis(
 
 def _compute_accel_axis(plus_val: int, minus_val: int) -> tuple[float, float, bool]:
     range_2g = plus_val - minus_val
-    if range_2g != 0:
+    if range_2g > 0:
         bias = (plus_val + minus_val) / 2.0
         scale = 2.0 / range_2g
         if math.isfinite(scale) and math.isfinite(bias):
@@ -181,14 +183,15 @@ def parse_feature_calibration(
         raise ValueError("Feature 0x05 calibration report failed Bluetooth CRC-32 verification")
 
     f = _CALIB_FIELDS_STRUCT.unpack_from(buf, 1)
+    speed_ok = f[9] > 0 and f[10] > 0
     speed_2x = f[9] + f[10]
-    g0_b, g0_s, g0_ok = _compute_gyro_axis(f[0], f[3], f[4], speed_2x)
-    g1_b, g1_s, g1_ok = _compute_gyro_axis(f[1], f[5], f[6], speed_2x)
-    g2_b, g2_s, g2_ok = _compute_gyro_axis(f[2], f[7], f[8], speed_2x)
+    g0_b, g0_s, g0_ok = _compute_gyro_axis(f[0], f[3], f[4], speed_2x, speed_ok=speed_ok)
+    g1_b, g1_s, g1_ok = _compute_gyro_axis(f[1], f[5], f[6], speed_2x, speed_ok=speed_ok)
+    g2_b, g2_s, g2_ok = _compute_gyro_axis(f[2], f[7], f[8], speed_2x, speed_ok=speed_ok)
     a0_b, a0_s, a0_ok = _compute_accel_axis(f[11], f[12])
     a1_b, a1_s, a1_ok = _compute_accel_axis(f[13], f[14])
     a2_b, a2_s, a2_ok = _compute_accel_axis(f[15], f[16])
-    is_valid = speed_2x > 0 and g0_ok and g1_ok and g2_ok and a0_ok and a1_ok and a2_ok
+    is_valid = speed_ok and speed_2x > 0 and g0_ok and g1_ok and g2_ok and a0_ok and a1_ok and a2_ok
 
     return ImuCalibration(
         gyro_bias=(g0_b, g1_b, g2_b),

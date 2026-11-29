@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from dualsense_bridge.protocol.constants import DUALSENSE_EDGE_PID
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 
 ConnectionMode = Literal["usb", "bluetooth", "mock"]
@@ -29,7 +30,7 @@ class DeviceInfo:
     @property
     def is_edge(self) -> bool:
         """Return True if this controller is a DualSense Edge (PID 0x0DF2)."""
-        return self.pid == 0x0DF2
+        return self.pid == DUALSENSE_EDGE_PID
 
 
 class ControllerTransport(Protocol):

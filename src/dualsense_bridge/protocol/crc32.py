@@ -91,7 +91,8 @@ def write_bt_crc32_into(buf: bytearray, seed: int = BT_CRC_SEED_OUTPUT) -> bytes
         raise ValueError(f"BT report buffer must be >= 5 bytes for in-place CRC, got {buf_len}")
     crc = _crc32_prefix(buf, body_len, seed_val)
     _U32_LE.pack_into(buf, body_len, crc)
-    return bytes(buf)
+    with memoryview(buf) as mv:
+        return mv.tobytes()
 
 
 def append_bt_crc32(
