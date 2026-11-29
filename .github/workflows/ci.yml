@@ -64,8 +64,14 @@ jobs:
         run: python -m mypy --strict --explicit-package-bases src tests run.py scripts
 
       - name: Check all Web UI JavaScript files syntax
+        shell: pwsh
         run: |
-          Get-ChildItem src/dualsense_bridge/web/static/*.js | ForEach-Object {
+          $files = Get-ChildItem -File src/dualsense_bridge/web/static/*.js
+          if (-not $files) {
+            Write-Error "No JavaScript files found in src/dualsense_bridge/web/static"
+            exit 1
+          }
+          $files | ForEach-Object {
             node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

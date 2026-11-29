@@ -32,6 +32,9 @@ GAMES_CATALOG_PATH = DATA_DIR / "games_catalog.json"
 BUYERS_GUIDE_PATH = DATA_DIR / "buyers_guide.json"
 
 _MAX_API_JSON_BYTES = 512 * 1024
+_STREAM_CHUNK_BYTES = 65_536
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_LINK_REPARSE_TAGS: frozenset[int] = frozenset({0xA000000C, 0xA0000003})
 _TAG_URL_RE = re.compile(
     r"^https://api\.github\.com/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)"
     r"/releases/tags/(?P<tag>.+)$"
@@ -48,13 +51,38 @@ _X64_RE = re.compile(r"(?:^|[-_.])(x64|amd64|win64)(?:[-_.]|$)")
 _X86_RE = re.compile(r"(?:^|[-_.])(x86|win32)(?:[-_.]|$)")
 _EN_RE = re.compile(r"(?:^|[-_.])en(?:[-_.]|$)")
 _CN_RE = re.compile(r"(?:^|[-_.])(?:cn|zh|chs)(?:[-_.]|$)")
-_MD_ESCAPE_RE = re.compile(r"([\\`|\[\]()])")
+_MD_ESCAPE_RE = re.compile(r"([\\`|\[\]()*_~])")
+_BACKTICK_RUN_RE = re.compile(r"`+")
 
 ReleaseFetcher = Callable[[str], dict[str, Any] | None]
 
 
 class GitHubApiError(RuntimeError):
-    """Raised on fatal GitHub API auth or rate-limit responses (HTTP 401/403)."""
+    """Raised on fatal GitHub API auth or rate-limit responses (HTTP 401/403/429)."""
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant rejected: {token!r}")
+
+
+def _strict_json_loads(raw_text: str) -> Any:
+    return json.loads(raw_text, parse_constant=_reject_json_constant)
+
+
+def _is_symlink_or_junction(path: pathlib.Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction) and bool(isjunction(path)):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_tag = getattr(st, "st_reparse_tag", None)
+    if reparse_tag is not None:
+        return int(reparse_tag) in _LINK_REPARSE_TAGS
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +106,7 @@ def _has_control_or_backslash(text: str) -> bool:
 
 def _validate_github_api_url(url: str) -> str:
     """Strictly allowlist HTTPS GitHub Releases latest API URLs with zero traversal/SSRF."""
-    if not url or _has_control_or_backslash(url) or ";" in url:
+    if not url or _has_control_or_backslash(url) or any(ch in url for ch in (";", "?", "#")):
         raise ValueError(f"Blocked malformed GitHub API URL: {url!r}")
     parsed = urlsplit(url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() != "api.github.com":
@@ -87,6 +115,8 @@ def _validate_github_api_url(url: str) -> str:
         raise ValueError("Blocked embedded credentials in GitHub API URL")
     if parsed.port is not None and parsed.port != 443:
         raise ValueError(f"Blocked non-standard HTTPS port: {parsed.port}")
+    if parsed.netloc.lower() not in ("api.github.com", "api.github.com:443"):
+        raise ValueError(f"Blocked malformed GitHub API authority: {parsed.netloc!r}")
     if parsed.query or parsed.fragment or ".." in parsed.path.split("/"):
         raise ValueError(f"Blocked unsafe GitHub API path/query: {parsed.path!r}")
     match = _LATEST_API_PATH_RE.match(parsed.path)
@@ -123,7 +153,7 @@ def _validate_release_page_url(
     canonical = f"https://github.com/{owner}/{repo}/releases/tag/{quoted_tag}"
     if not raw_url:
         return canonical
-    if _has_control_or_backslash(raw_url) or ";" in raw_url:
+    if _has_control_or_backslash(raw_url) or any(ch in raw_url for ch in (";", "?", "#")):
         raise ValueError(f"Blocked malformed release html_url: {raw_url!r}")
     parsed = urlsplit(raw_url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() != "github.com":
@@ -132,18 +162,24 @@ def _validate_release_page_url(
         raise ValueError("Blocked embedded credentials in release html_url")
     if parsed.port is not None and parsed.port != 443:
         raise ValueError(f"Blocked non-standard port in release html_url: {parsed.port}")
-    if (
-        parsed.query
-        or parsed.fragment
-        or "//" in parsed.path
-        or ".." in parsed.path.split("/")
-    ):
+    if parsed.netloc.lower() not in ("github.com", "github.com:443"):
+        raise ValueError(f"Blocked malformed release html_url authority: {parsed.netloc!r}")
+    if parsed.query or parsed.fragment or "//" in parsed.path or ".." in parsed.path.split("/"):
         raise ValueError(f"Blocked unsafe release html_url path: {raw_url!r}")
     prefix = f"/{owner}/{repo}/releases/tag/"
     if not parsed.path.lower().startswith(prefix.lower()):
         raise ValueError(f"Release html_url points outside {owner}/{repo}: {raw_url!r}")
     tag_tail = parsed.path[len(prefix) :]
-    if tag_tail not in (new_tag, quoted_tag):
+    decoded_tail = unquote(tag_tail)
+    if (
+        not tag_tail
+        or ".." in tag_tail
+        or "//" in tag_tail
+        or _has_control_or_backslash(decoded_tail)
+        or ".." in decoded_tail
+        or "//" in decoded_tail
+        or (tag_tail not in (new_tag, quoted_tag) and decoded_tail != new_tag)
+    ):
         raise ValueError(f"Release html_url tag mismatch: {raw_url!r}")
     return canonical
 
@@ -151,12 +187,29 @@ def _validate_release_page_url(
 def _build_github_headers() -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "DualSenseBridge-CatalogUpdater/0.4",
+        "User-Agent": "DualSenseBridge-CatalogUpdater/0.5",
     }
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    raw_token = os.environ.get("GITHUB_TOKEN", "")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token):
+        raise ValueError("GITHUB_TOKEN contains invalid control characters")
+    token = raw_token.strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers
+
+
+async def _read_bounded_response(content: Any, max_bytes: int) -> bytes | None:
+    """Read an HTTP response body up to max_bytes, reassembling chunked StreamReader bodies."""
+    iter_chunked = getattr(content, "iter_chunked", None)
+    if callable(iter_chunked):
+        chunks = bytearray()
+        async for chunk in iter_chunked(_STREAM_CHUNK_BYTES):
+            if len(chunks) + len(chunk) > max_bytes:
+                return None
+            chunks.extend(chunk)
+        return bytes(chunks)
+    raw: bytes = await content.read(max_bytes + 1)
+    return None if len(raw) > max_bytes else raw
 
 
 async def _fetch_with_session(
@@ -166,7 +219,7 @@ async def _fetch_with_session(
     api_path = urlsplit(safe_url).path
     try:
         async with session.get(safe_url, allow_redirects=False) as resp:
-            if resp.status in (401, 403):
+            if resp.status in (401, 403, 429):
                 msg = f"GitHub API auth/rate-limit error (HTTP {resp.status}) for {api_path}"
                 print(f"[error] {msg}", file=sys.stderr)
                 raise GitHubApiError(msg)
@@ -179,18 +232,17 @@ async def _fetch_with_session(
             if resp.content_length is not None and resp.content_length > _MAX_API_JSON_BYTES:
                 print(f"[warn] GitHub API payload exceeded 512 KiB for {api_path}", file=sys.stderr)
                 return None
-            raw = await resp.content.read(_MAX_API_JSON_BYTES + 1)
-            if len(raw) > _MAX_API_JSON_BYTES:
+            raw = await _read_bounded_response(resp.content, _MAX_API_JSON_BYTES)
+            if raw is None:
                 print(f"[warn] GitHub API stream exceeded 512 KiB for {api_path}", file=sys.stderr)
                 return None
-            payload = json.loads(raw.decode("utf-8"))
+            payload = _strict_json_loads(raw.decode("utf-8"))
             return payload if isinstance(payload, dict) else None
     except (
         aiohttp.ClientError,
         OSError,
         TimeoutError,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
+        ValueError,
         RecursionError,
     ) as exc:
         print(f"[warn] Could not query {api_path}: {type(exc).__name__}", file=sys.stderr)
@@ -201,7 +253,7 @@ async def _fetch_releases_batch_async(urls: Sequence[str]) -> dict[str, dict[str
     headers = _build_github_headers()
     timeout = aiohttp.ClientTimeout(total=15.0)
     results: dict[str, dict[str, Any] | None] = {}
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session:
         for url in urls:
             results[url] = await _fetch_with_session(session, url)
     return results
@@ -213,7 +265,9 @@ def _default_github_fetch(url: str) -> dict[str, Any] | None:
     async def _single() -> dict[str, Any] | None:
         headers = _build_github_headers()
         timeout = aiohttp.ClientTimeout(total=15.0)
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        async with aiohttp.ClientSession(
+            timeout=timeout, headers=headers, trust_env=False
+        ) as session:
             return await _fetch_with_session(session, safe_url)
 
     return asyncio.run(_single())
@@ -278,8 +332,7 @@ def _extract_asset_sha256(release: dict[str, Any], asset_type: str) -> str | Non
 
 def _is_matching_tag_namespace(current_tag: str, new_tag: str) -> bool:
     if "/" in current_tag:
-        prefix = current_tag.rsplit("/", 1)[0] + "/"
-        return new_tag.startswith(prefix)
+        return "/" in new_tag and current_tag.rsplit("/", 1)[0] == new_tag.rsplit("/", 1)[0]
     return "/" not in new_tag
 
 
@@ -290,7 +343,15 @@ def _parse_pinned_tag_url(row: dict[str, Any]) -> tuple[str, str, str] | None:
     if not match:
         return None
     owner, repo, current_tag = match.group("owner"), match.group("repo"), match.group("tag")
-    if owner in (".", "..") or repo in (".", ".."):
+    decoded_tag = unquote(current_tag)
+    if (
+        owner in (".", "..")
+        or repo in (".", "..")
+        or any(tok in current_tag for tok in ("?", "#", "..", "\\"))
+        or any(tok in decoded_tag for tok in ("?", "#", "..", "\\"))
+        or _has_control_or_backslash(current_tag)
+        or _has_control_or_backslash(decoded_tag)
+    ):
         return None
     return owner, repo, current_tag
 
@@ -314,12 +375,16 @@ def _resolve_updated_release_tag(
 
 
 def _check_single_mod(
-    row: dict[str, Any], fetcher: ReleaseFetcher
+    row: dict[str, Any], fetcher: ReleaseFetcher, *, verify_repo: bool = False
 ) -> tuple[dict[str, Any], ModUpdateChange | None]:
     parsed_ref = _parse_pinned_tag_url(row)
     if parsed_ref is None:
         return row, None
     owner, repo, current_tag = parsed_ref
+    if verify_repo:
+        raw_repo = row.get("repo")
+        if raw_repo is not None and f"{owner}/{repo}".lower() != str(raw_repo).strip().lower():
+            raise ValueError(f"Mismatched repo {raw_repo!r} vs release_api_url {owner}/{repo}")
     latest = fetcher(f"https://api.github.com/repos/{owner}/{repo}/releases/latest")
     if not latest or latest.get("draft") or latest.get("prerelease"):
         return row, None
@@ -357,11 +422,29 @@ def _check_single_mod(
 
 
 def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
-    """Atomically write UTF-8 text via unique sibling temp file + os.replace."""
+    """Atomically write UTF-8 text via exclusive sibling temp file, fsync, and os.replace."""
+    if _is_symlink_or_junction(dest.parent) or _is_symlink_or_junction(dest):
+        raise ValueError(f"Refusing symlink or junction write target: {dest.name!r}")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if _is_symlink_or_junction(dest.parent):
+        raise ValueError(f"Refusing symlink or junction parent directory: {dest.parent.name!r}")
     tmp = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600)
     try:
-        tmp.write_text(content, encoding="utf-8")
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if _is_symlink_or_junction(dest):
+            raise ValueError(f"Refusing symlink or junction write target: {dest.name!r}")
         os.replace(tmp, dest)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -369,21 +452,33 @@ def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
         raise
 
 
-def validate_all_bundled_catalogs(data_dir: pathlib.Path = DATA_DIR) -> None:
-    """Validate games_catalog.json, mods_catalog.json, and buyers_guide.json schemas."""
-    games_raw = json.loads((data_dir / "games_catalog.json").read_text(encoding="utf-8"))
-    mods_raw = json.loads((data_dir / "mods_catalog.json").read_text(encoding="utf-8"))
-    guide_raw = json.loads((data_dir / "buyers_guide.json").read_text(encoding="utf-8"))
-
+def _validate_games_catalog(games_raw: Any) -> None:
     if not isinstance(games_raw, list) or not games_raw:
         raise ValueError("games_catalog.json must be a non-empty JSON array")
     seen_games: set[str] = set()
+    seen_exes: dict[str, str] = {}
     for row in games_raw:
         game_entry = GameCatalogEntry.model_validate(row)
         if game_entry.id in seen_games:
             raise ValueError(f"Duplicate game id in games_catalog.json: {game_entry.id!r}")
         seen_games.add(game_entry.id)
+        for exe in game_entry.exe_names:
+            exe_key = exe.lower()
+            if exe_key in seen_exes:
+                raise ValueError(
+                    f"Duplicate exe_name {exe!r} in games_catalog.json "
+                    f"({seen_exes[exe_key]!r} vs {game_entry.id!r})"
+                )
+            seen_exes[exe_key] = game_entry.id
 
+
+_GITHUB_API_REPO_RE = re.compile(
+    r"^https://api\.github\.com/repos/"
+    r"(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)/releases/(?:latest|tags/.+)$"
+)
+
+
+def _validate_mods_catalog(mods_raw: Any) -> None:
     if not isinstance(mods_raw, list) or not mods_raw:
         raise ValueError("mods_catalog.json must be a non-empty JSON array")
     seen_mods: set[str] = set()
@@ -392,21 +487,47 @@ def validate_all_bundled_catalogs(data_dir: pathlib.Path = DATA_DIR) -> None:
         if mod_entry.id in seen_mods:
             raise ValueError(f"Duplicate mod id in mods_catalog.json: {mod_entry.id!r}")
         seen_mods.add(mod_entry.id)
+        if mod_entry.tier == "github_release" and mod_entry.repo:
+            m = _GITHUB_API_REPO_RE.match(mod_entry.release_api_url)
+            expected = f"{m.group('owner')}/{m.group('repo')}".lower() if m else ""
+            if expected and expected != mod_entry.repo.strip().lower():
+                raise ValueError(
+                    f"Mismatched repo {mod_entry.repo!r} vs release_api_url for {mod_entry.id!r}"
+                )
 
+
+def _validate_buyers_guide(guide_raw: Any) -> None:
+    if not isinstance(guide_raw, dict):
+        raise ValueError("Invalid buyers_guide.json structure")
+    revisions = guide_raw.get("revisions")
+    plans = guide_raw.get("connection_plans")
     if (
-        not isinstance(guide_raw, dict)
-        or not isinstance(guide_raw.get("revisions"), list)
-        or not guide_raw["revisions"]
-        or not isinstance(guide_raw.get("connection_plans"), list)
-        or not guide_raw["connection_plans"]
+        not isinstance(revisions, list)
+        or not revisions
+        or not all(isinstance(entry, dict) for entry in revisions)
+        or not isinstance(plans, list)
+        or not plans
+        or not all(isinstance(entry, dict) for entry in plans)
     ):
         raise ValueError("Invalid buyers_guide.json structure")
 
 
-def _build_batch_fetcher(raw_rows: Sequence[dict[str, Any]]) -> ReleaseFetcher:
+def validate_all_bundled_catalogs(data_dir: pathlib.Path = DATA_DIR) -> None:
+    """Validate games_catalog.json, mods_catalog.json, and buyers_guide.json schemas."""
+    games_raw = _strict_json_loads((data_dir / "games_catalog.json").read_text(encoding="utf-8"))
+    mods_raw = _strict_json_loads((data_dir / "mods_catalog.json").read_text(encoding="utf-8"))
+    guide_raw = _strict_json_loads((data_dir / "buyers_guide.json").read_text(encoding="utf-8"))
+    _validate_games_catalog(games_raw)
+    _validate_mods_catalog(mods_raw)
+    _validate_buyers_guide(guide_raw)
+
+
+def _build_batch_fetcher(raw_rows: Sequence[Any]) -> ReleaseFetcher:
     unique_urls: list[str] = []
     seen: set[str] = set()
     for row in raw_rows:
+        if not isinstance(row, dict):
+            continue
         parsed_ref = _parse_pinned_tag_url(row)
         if parsed_ref is None:
             continue
@@ -426,9 +547,10 @@ def check_mods_updates(
     *,
     fetcher: ReleaseFetcher | None = None,
     write: bool = False,
+    verify_repo: bool = False,
 ) -> list[ModUpdateChange]:
     """Query GitHub API for pinned mods and optionally persist validated updates."""
-    raw_rows: Any = json.loads(mods_path.read_text(encoding="utf-8"))
+    raw_rows: Any = _strict_json_loads(mods_path.read_text(encoding="utf-8"))
     if not isinstance(raw_rows, list):
         raise ValueError("mods_catalog.json must be a JSON array")
     if fetcher is not None:
@@ -438,11 +560,15 @@ def check_mods_updates(
     else:
         fetch_fn = _default_github_fetch
 
-    updated_rows: list[dict[str, Any]] = []
+    updated_rows: list[Any] = []
     changes: list[ModUpdateChange] = []
     for row in raw_rows:
+        if not isinstance(row, dict):
+            print(f"[warn] Skipping non-dict catalog row: {type(row).__name__}", file=sys.stderr)
+            updated_rows.append(row)
+            continue
         try:
-            new_row, change = _check_single_mod(row, fetch_fn)
+            new_row, change = _check_single_mod(row, fetch_fn, verify_repo=verify_repo)
         except GitHubApiError:
             raise
         except Exception as exc:
@@ -454,26 +580,53 @@ def check_mods_updates(
     if write and changes:
         _atomic_write_text(
             mods_path,
-            json.dumps(updated_rows, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(updated_rows, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         )
     return changes
 
 
 def _escape_md(text: str) -> str:
     single_line = text.replace("\r", " ").replace("\n", " ")
-    return _MD_ESCAPE_RE.sub(r"\\\1", single_line)
+    html_safe = (
+        single_line.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+    return _MD_ESCAPE_RE.sub(r"\\\1", html_safe)
+
+
+def _md_code_span(text: str) -> str:
+    cleaned = text.replace("\r", " ").replace("\n", " ").replace("|", r"\|")
+    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(cleaned)), default=0)
+    fence = "`" * (max_run + 1)
+    if not cleaned or cleaned[0] in ("`", " ") or cleaned[-1] in ("`", " "):
+        return f"{fence} {cleaned} {fence}"
+    return f"{fence}{cleaned}{fence}"
 
 
 def _safe_md_url(url: str) -> str:
-    cleaned = url.replace("\r", "").replace("\n", "").strip()
-    return (
-        cleaned.replace(" ", "%20")
-        .replace("(", "%28")
-        .replace(")", "%29")
-        .replace("[", "%5B")
-        .replace("]", "%5D")
-        .replace("|", "%7C")
-    )
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return "#"
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return "#"
+    for src, dst in (
+        (" ", "%20"),
+        ("(", "%28"),
+        (")", "%29"),
+        ("[", "%5B"),
+        ("]", "%5D"),
+        ("|", "%7C"),
+        ("<", "%3C"),
+        (">", "%3E"),
+        ('"', "%22"),
+        ("`", "%60"),
+        ("\\", "%5C"),
+    ):
+        cleaned = cleaned.replace(src, dst)
+    return cleaned
 
 
 def format_pr_summary(changes: Sequence[ModUpdateChange]) -> str:
@@ -488,18 +641,18 @@ def format_pr_summary(changes: Sequence[ModUpdateChange]) -> str:
     ]
     for ch in changes:
         if ch.new_sha256:
-            sha_cell = f"`{_escape_md(ch.new_sha256[:12])}…`"
+            sha_cell = _md_code_span(f"{ch.new_sha256[:12]}…")
         elif ch.sha256_cleared:
             sha_cell = "**CLEARED** (missing upstream digest)"
         else:
             sha_cell = "—"
         safe_name = _escape_md(ch.name)
-        safe_id = _escape_md(ch.mod_id)
-        safe_old = _escape_md(ch.old_version)
-        safe_new = _escape_md(ch.new_version)
+        safe_id = _md_code_span(ch.mod_id)
+        safe_old = _md_code_span(ch.old_version)
+        safe_new = _md_code_span(ch.new_version)
         safe_url = _safe_md_url(ch.new_page_url)
         lines.append(
-            f"| **{safe_name}** (`{safe_id}`) | `{safe_old}` | `{safe_new}` "
+            f"| **{safe_name}** ({safe_id}) | {safe_old} | {safe_new} "
             f"| {sha_cell} | [Release]({safe_url}) |"
         )
     if any(ch.sha256_cleared for ch in changes):
@@ -516,10 +669,16 @@ def format_pr_summary(changes: Sequence[ModUpdateChange]) -> str:
 
 
 def _write_github_output(has_updates: bool, count: int) -> None:
-    out_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+    raw_out = os.environ.get("GITHUB_OUTPUT", "")
+    if "\x00" in raw_out:
+        raise ValueError("GITHUB_OUTPUT path contains NUL byte")
+    out_path = raw_out.strip()
     if not out_path:
         return
-    with pathlib.Path(out_path).open("a", encoding="utf-8") as fh:
+    target = pathlib.Path(out_path)
+    if _is_symlink_or_junction(target) or _is_symlink_or_junction(target.parent):
+        raise ValueError("Refusing symlink or junction GITHUB_OUTPUT target")
+    with target.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(f"has_updates={'true' if has_updates else 'false'}\n")
         fh.write(f"update_count={count}\n")
 
@@ -532,7 +691,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         validate_all_bundled_catalogs()
-        changes = check_mods_updates(write=bool(args.write))
+        changes = check_mods_updates(write=bool(args.write), verify_repo=True)
         if args.write and changes:
             validate_all_bundled_catalogs()
         summary = format_pr_summary(changes)

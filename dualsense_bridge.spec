@@ -27,32 +27,58 @@ ROOT = pathlib.Path(SPECPATH).resolve()  # noqa: F821
 SRC_DIR = ROOT / "src"
 PKG_DIR = SRC_DIR / "dualsense_bridge"
 BUILD_MODE = os.environ.get("DUALSENSE_BUILD_MODE", "onefile").strip().lower()
+if BUILD_MODE not in ("onefile", "onedir"):
+    raise ValueError(f"Unsupported DUALSENSE_BUILD_MODE: {BUILD_MODE!r} (expected onefile|onedir)")
+
+
+def _is_symlink_or_junction(path: pathlib.Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(callable(isjunction) and isjunction(path))
 
 
 def _read_version() -> str:
-    init_text = (PKG_DIR / "__init__.py").read_text(encoding="utf-8")
+    init_path = PKG_DIR / "__init__.py"
+    init_text = init_path.read_text(encoding="utf-8")
     match = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
-    return match.group(1) if match else "0.5.0"
+    if not match:
+        raise RuntimeError(f"Could not parse __version__ from {init_path.name}")
+    return match.group(1)
 
 
 def _parse_version_tuple(version_str: str) -> tuple[int, int, int, int]:
-    parts = [int(p) for p in re.findall(r"\d+", version_str)[:4]]
+    parts = [max(0, min(65535, int(p))) for p in re.findall(r"\d+", version_str)[:4]]
     while len(parts) < 4:
         parts.append(0)
     return (parts[0], parts[1], parts[2], parts[3])
 
 
 def _collect_bundle_datas() -> list[tuple[str, str]]:
-    items: list[tuple[str, str]] = []
+    static_items: list[tuple[str, str]] = []
     static_root = PKG_DIR / "web" / "static"
+    if _is_symlink_or_junction(static_root):
+        raise ValueError(f"Refusing symlink or junction static root: {static_root.name}")
     for asset in sorted(static_root.iterdir()):
+        if _is_symlink_or_junction(asset):
+            raise ValueError(f"Refusing symlink or junction static asset: {asset.name}")
         if asset.is_file():
-            items.append((str(asset), "dualsense_bridge/web/static"))
+            static_items.append((str(asset), "dualsense_bridge/web/static"))
+    if not static_items:
+        raise RuntimeError("No Web UI static assets found to bundle")
+
+    data_items: list[tuple[str, str]] = []
     data_root = PKG_DIR / "data"
+    if _is_symlink_or_junction(data_root):
+        raise ValueError(f"Refusing symlink or junction data root: {data_root.name}")
     for catalog in sorted(data_root.glob("*.json")):
+        if _is_symlink_or_junction(catalog):
+            raise ValueError(f"Refusing symlink or junction catalog file: {catalog.name}")
         if catalog.is_file():
-            items.append((str(catalog), "dualsense_bridge/data"))
-    return items
+            data_items.append((str(catalog), "dualsense_bridge/data"))
+    if not data_items:
+        raise RuntimeError("No bundled JSON catalogs found to bundle")
+    return [*static_items, *data_items]
 
 
 def _build_version_info(version_str: str) -> object | None:
@@ -98,17 +124,24 @@ def _build_version_info(version_str: str) -> object | None:
 
 APP_VERSION = _read_version()
 ICON_PATH = ROOT / "build" / "dualsense_bridge.ico"
+if _is_symlink_or_junction(ICON_PATH) or _is_symlink_or_junction(ICON_PATH.parent):
+    raise ValueError(f"Refusing symlink or junction icon path: {ICON_PATH.name}")
 VERSION_INFO = _build_version_info(APP_VERSION)
 
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+
+def _allow_aiohttp_submodule(name: str) -> bool:
+    parts = name.split(".")
+    return "pytest_plugin" not in parts and "test_utils" not in parts
+
+
 HIDDEN_IMPORTS = sorted(
     {
         *collect_submodules("dualsense_bridge"),
-        *collect_submodules("aiohttp"),
+        *collect_submodules("aiohttp", filter=_allow_aiohttp_submodule),
         *collect_submodules("pydantic"),
-        "dualsense_bridge.audio.resampler",
         "aiohappyeyeballs",
         "aiosignal",
         "annotated_types",

@@ -32,10 +32,12 @@ jobs:
           python-version: "3.13"
 
       - name: Install package dependencies
+        shell: bash
         run: python -m pip install -e .
 
       - name: Check upstream releases and validate catalogs
         id: check
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -45,12 +47,13 @@ jobs:
 
       - name: Open or update catalog refresh Pull Request
         if: steps.check.outputs.has_updates == 'true'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPDATE_COUNT: ${{ steps.check.outputs.update_count }}
         run: |
           set -euo pipefail
-          if [[ ! "${UPDATE_COUNT}" =~ ^[0-9]+$ ]]; then
+          if [[ ! "${UPDATE_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
             echo "Invalid UPDATE_COUNT value" >&2
             exit 1
           fi
@@ -59,6 +62,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch --depth=1 origin +refs/heads/chore/catalog-updates:refs/remotes/origin/chore/catalog-updates || true
           REMOTE_OID="$(git ls-remote --heads origin refs/heads/chore/catalog-updates | awk '{print $1}')"
+          if [[ -n "${REMOTE_OID}" && ! "${REMOTE_OID}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid REMOTE_OID value" >&2
+            exit 1
+          fi
           git checkout -B chore/catalog-updates
           git add src/dualsense_bridge/data/mods_catalog.json
           if git diff --cached --quiet; then
@@ -72,7 +79,11 @@ jobs:
           else
             git push --force-with-lease="chore/catalog-updates:" origin chore/catalog-updates
           fi
-          OPEN_PR="$(gh pr list --head chore/catalog-updates --state open --json number --jq '.[0].number // empty')"
+          OPEN_PR="$(gh pr list --head chore/catalog-updates --state open --base main --json number --jq '.[0].number // empty')"
+          if [[ -n "${OPEN_PR}" && ! "${OPEN_PR}" =~ ^[0-9]+$ ]]; then
+            echo "Invalid OPEN_PR value" >&2
+            exit 1
+          fi
           if [[ -n "${OPEN_PR}" ]]; then
             gh pr edit "${OPEN_PR}" \
               --title "${PR_TITLE}" \

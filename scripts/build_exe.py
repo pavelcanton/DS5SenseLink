@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -32,49 +33,78 @@ DIST_ONEFILE = REPO_ROOT / "dist" / "DualSenseBridge.exe"
 DIST_ONEDIR = REPO_ROOT / "dist" / "DualSenseBridge" / "DualSenseBridge.exe"
 
 _ICON_SIZES: tuple[tuple[int, int], ...] = (
-    (16, 16),
-    (32, 32),
-    (48, 48),
-    (64, 64),
-    (128, 128),
-    (256, 256),
+    (16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256),
 )
 _URL_RE = re.compile(r"http://127\.0\.0\.1:(\d+)")
 _CSRF_HEADER = "X-CSRF-Token"
 _PYINSTALLER_TIMEOUT_S = 600
+_RUDESKTOP_PORT = 3240
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_LINK_REPARSE_TAGS: frozenset[int] = frozenset({0xA000000C, 0xA0000003})
+_LOCAL_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_UNC_OR_DEVICE_PREFIXES: tuple[str, ...] = ("\\\\", "//", "\\??\\", "/??/")
+_QUOTED_PATH_PREFIX = (
+    r"(?:\\\\[?.]\\|\\\\[^\\\r\n\"'\s]+\\|\\(?:Device|SystemRoot|\?\?)\\"
+    r"|[A-Za-z]:(?:\\\\|[\\/])|file://|//[^/\r\n\"'\s]+/|/(?:Users|home)/"
+    r"|/mnt/[a-z]/|~[\\/]|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))"
+)
+_QUOTED_PATH_DQ_RE = re.compile(
+    r'"(?:' + _QUOTED_PATH_PREFIX + r'[^\r\n"]+|%[A-Za-z_][A-Za-z0-9_()]*%)"',
+    re.IGNORECASE,
+)
+_QUOTED_PATH_SQ_RE = re.compile(
+    r"'(?:" + _QUOTED_PATH_PREFIX + r"[^\r\n']+|%[A-Za-z_][A-Za-z0-9_()]*%)'",
+    re.IGNORECASE,
+)
 _NEXT_PATH_OR_FLAG = (
-    r"(?:[A-Za-z]:[\\/]|\\\\|\\(?:Device|SystemRoot|\?\?)\\|/(?:Users|home)/|%[A-Za-z_]|--?)"
+    r"(?:[A-Za-z]:(?:\\\\|[\\/])|\\\\|\\(?:Device|SystemRoot|\?\?)\\|file://"
+    r"|//[^/\r\n\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
 )
 _PROSE_STOPWORDS = r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when)\b"
-_ATOM_CHAR = r"[^\s\\/\r\n\"',;:|<>?*()]"
+_ATOM_CHAR = r"(?:[^\s\\/\r\n\"',;:|<>?*()]|'(?=[A-Za-z0-9]))"
 _BALANCED_PAREN = r"\([^\r\n\\/\"',;:|<>?*()]+\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
-_DIR_SEGMENT = rf"(?:{_SEG_UNIT}(?:[ \t]+(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT})*[\\/])"
-_NO_EXT_WORD = rf"(?!{_NEXT_PATH_OR_FLAG})(?:[^\s\\/\r\n\"',;:|<>?*().]|{_BALANCED_PAREN})+"
+_PATH_SEP = r"(?:\\\\|[\\/])"
+_DIR_SEGMENT = rf"(?:{_SEG_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT})*{_PATH_SEP})"
+_NO_EXT_WORD = (
+    rf"(?!{_NEXT_PATH_OR_FLAG})(?:[^\s\\/\r\n\"',;:|<>?*().]|'(?=[A-Za-z0-9])|{_BALANCED_PAREN})+"
+)
 _EXT_WORD = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}(?=$|[\s\"',;:|<>?*().,;])"
 _EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
 _TAIL_WORD = rf"(?!{_PROSE_STOPWORDS})(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT}"
-_FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,3}})?"
-_QUOTED_PATH_RE = re.compile(
-    r'(?P<q>["\'])(?:\\\\[?.]\\[^\r\n"\']+|\\\\[^\\\r\n"\'\s]+\\[^\r\n"\']+'
-    r'|\\(?:Device|SystemRoot|\?\?)\\[^\r\n"\']+|[A-Za-z]:[\\/][^\r\n"\']+'
-    r'|/(?:Users|home)/[^\r\n"\']+)(?P=q)',
-    re.IGNORECASE,
-)
+_FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?"
 _PATH_SCRUB_RE = re.compile(
-    r"(?:\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
+    r"(?:\\\\\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\"
+    r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
     r"|\\\\[^\\\r\n\s\"',;:|<>?*]+\\"
     r"|\\\?\?\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
     r"|\\(?:Device|SystemRoot)\\"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]"
-    r"|(?<![A-Za-z0-9_])/(?:Users|home)/)"
+    r"|file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|[\\/])"
+    r"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/"
+    r"|(?<![A-Za-z0-9_])/(?:Users|home)/"
+    r"|(?<![A-Za-z0-9_])/mnt/[a-z]/"
+    r"|(?<![A-Za-z0-9_~])~(?:\\\\|[\\/])"
+    r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))"
     + _DIR_SEGMENT
     + r"*"
     + _FINAL_SEGMENT,
     re.IGNORECASE,
 )
-_MAC_SCRUB_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
-_SERIAL_SCRUB_RE = re.compile(r"\b(serial=)([^\s,)]+)", re.IGNORECASE)
+_ENV_SCRUB_RE = re.compile(
+    r"%(?:USERPROFILE|USERNAME|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|TEMP|TMP|HOME"
+    r"|COMPUTERNAME|USERDOMAIN|USERDNSDOMAIN|LOGONSERVER|ONEDRIVE|ONEDRIVECONSUMER"
+    r"|ONEDRIVECOMMERCIAL|PUBLIC|PROGRAMDATA|SYSTEMROOT|WINDIR)%",
+    re.IGNORECASE,
+)
+_MAC_SCRUB_RE = re.compile(
+    r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])"
+)
+_DOT_MAC_SCRUB_RE = re.compile(
+    r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
+)
+_BEARER_SCRUB_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"']+", re.IGNORECASE)
+_SERIAL_SCRUB_RE = re.compile(r"\b(serial|api_key)=([^\s,;)\"']+)", re.IGNORECASE)
 
 
 def _display_path(path: pathlib.Path) -> str:
@@ -85,22 +115,76 @@ def _display_path(path: pathlib.Path) -> str:
         return path.name
 
 
+def _scrub_home_dir(text: str) -> str:
+    try:
+        home_raw = str(pathlib.Path.home()).rstrip("\\/")
+    except (OSError, RuntimeError):
+        return text
+    if len(home_raw) < 4:
+        return text
+    variants = [home_raw]
+    for alt in (home_raw.replace("\\", "/"), home_raw.replace("\\", "\\\\")):
+        if alt not in variants:
+            variants.append(alt)
+    cleaned = text
+    for variant in variants:
+        pat = re.compile(
+            re.escape(variant) + rf"(?:{_PATH_SEP}{_DIR_SEGMENT}*{_FINAL_SEGMENT})?",
+            re.IGNORECASE,
+        )
+        cleaned = pat.sub("<path>", cleaned)
+    return cleaned
+
+
 def _scrub_excerpt(text: str, *, limit: int = 300) -> str:
-    cleaned = _MAC_SCRUB_RE.sub("<mac>", text)
-    cleaned = _SERIAL_SCRUB_RE.sub(r"\1<redacted>", cleaned)
-    cleaned = _QUOTED_PATH_RE.sub(lambda m: f"{m.group('q')}<path>{m.group('q')}", cleaned)
+    cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', text)
+    cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
     cleaned = _PATH_SCRUB_RE.sub("<path>", cleaned)
+    cleaned = _ENV_SCRUB_RE.sub("<path>", cleaned)
+    cleaned = _scrub_home_dir(cleaned)
+    cleaned = _MAC_SCRUB_RE.sub("<mac>", cleaned)
+    cleaned = _DOT_MAC_SCRUB_RE.sub("<mac>", cleaned)
+    cleaned = _BEARER_SCRUB_RE.sub("Bearer <redacted>", cleaned)
+    cleaned = _SERIAL_SCRUB_RE.sub(r"\1=<redacted>", cleaned)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
     if len(cleaned) > limit:
         return cleaned[:limit] + "..."
     return cleaned
 
 
+def _is_symlink_or_junction(path: pathlib.Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction) and bool(isjunction(path)):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_tag = getattr(st, "st_reparse_tag", None)
+    if reparse_tag is not None:
+        return int(reparse_tag) in _LINK_REPARSE_TAGS
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _has_symlink_or_junction_component(path: pathlib.Path) -> bool:
+    normalized = pathlib.Path(os.path.abspath(path))
+    if _is_symlink_or_junction(normalized):
+        return True
+    for parent in normalized.parents:
+        if parent == parent.parent:
+            break
+        if _is_symlink_or_junction(parent):
+            return True
+    return False
+
+
 def _validate_repo_artifact(
     path: pathlib.Path, *, expected_suffix: str, require_repo_root: bool = True
 ) -> pathlib.Path:
-    if path.is_symlink():
-        raise ValueError(f"Refusing symlink artifact path: {_display_path(path)}")
+    if _has_symlink_or_junction_component(path):
+        raise ValueError(f"Refusing symlink or junction artifact path: {_display_path(path)}")
     resolved = path.resolve()
     if resolved.suffix.lower() != expected_suffix.lower():
         raise ValueError(
@@ -157,14 +241,26 @@ def _draw_controller_glyph(draw: Any) -> None:
 
 
 def generate_app_icon(output_path: pathlib.Path = ICON_FILE) -> pathlib.Path:
-    """Generate multi-resolution Windows .ico (16..256px) using Pillow."""
+    """Generate multi-resolution Windows .ico (16..256px) atomically using Pillow."""
+    if _has_symlink_or_junction_component(output_path):
+        raise ValueError(f"Refusing symlink or junction icon output: {_display_path(output_path)}")
     from PIL import Image, ImageDraw
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if _has_symlink_or_junction_component(output_path):
+        raise ValueError(f"Refusing symlink or junction icon output: {_display_path(output_path)}")
     canvas = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(canvas)
-    _draw_controller_glyph(draw)
-    canvas.save(output_path, format="ICO", sizes=list(_ICON_SIZES))
+    _draw_controller_glyph(ImageDraw.Draw(canvas))
+    tmp_path = output_path.parent / f".{output_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        canvas.save(tmp_path, format="ICO", sizes=list(_ICON_SIZES))
+        if _is_symlink_or_junction(output_path):
+            raise ValueError(f"Refusing symlink icon target: {_display_path(output_path)}")
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
     return output_path
 
 
@@ -180,11 +276,7 @@ def compute_sha256(path: pathlib.Path) -> str:
 def _ensure_pyinstaller_available() -> str:
     proc = subprocess.run(  # noqa: S603
         [sys.executable, "-m", "PyInstaller", "--version"],
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=20,
+        capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=20,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -206,18 +298,9 @@ def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathli
 
     env = dict(os.environ)
     env["DUALSENSE_BUILD_MODE"] = "onedir" if onedir else "onefile"
-    dist_dir = REPO_ROOT / "dist"
-    work_dir = REPO_ROOT / "build"
     cmd = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
-        "--clean",
-        "--distpath",
-        str(dist_dir),
-        "--workpath",
-        str(work_dir),
+        sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+        "--distpath", str(REPO_ROOT / "dist"), "--workpath", str(REPO_ROOT / "build"),
         str(spec_path),
     ]
     proc = subprocess.run(  # noqa: S603
@@ -236,10 +319,9 @@ def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathli
     digest = compute_sha256(exe_path)
     print(
         f"[build] Built {_display_path(exe_path)} "
-        f"({size_bytes / (1024 * 1024):.2f} MiB, {size_bytes} bytes)",
+        f"({size_bytes / (1024 * 1024):.2f} MiB, {size_bytes} bytes)\n[build] SHA-256: {digest}",
         flush=True,
     )
-    print(f"[build] SHA-256: {digest}", flush=True)
     return exe_path
 
 
@@ -255,15 +337,14 @@ def _isolated_smoke_env(data_dir: pathlib.Path) -> dict[str, str]:
 def _run_cli_cmd(
     exe_path: pathlib.Path, args: Sequence[str], env: dict[str, str], timeout_s: float = 30.0
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603
-        [str(exe_path), *args],
-        env=env,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=timeout_s,
-    )
+    cmd = [str(exe_path), *args]
+    proc = _spawn_server_process(cmd, env)
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    except BaseException:
+        _terminate_process(proc)
+        raise
 
 
 def _verify_doctor_json(exe_path: pathlib.Path, env: dict[str, str]) -> None:
@@ -347,8 +428,11 @@ def _wait_for_server_url(
         lines.append(line)
         match = _URL_RE.search(line)
         if match:
-            if int(match.group(1)) <= 0:
-                raise AssertionError(f"Server reported invalid port 0: {_scrub_excerpt(line)!r}")
+            bound_port = int(match.group(1))
+            if bound_port <= 0 or bound_port > 65535 or bound_port == _RUDESKTOP_PORT:
+                raise AssertionError(
+                    f"Server reported invalid/reserved port {bound_port}: {_scrub_excerpt(line)!r}"
+                )
             return match.group(0), lines
 
     if proc.poll() is not None and err_thread is not None:
@@ -361,14 +445,11 @@ def _wait_for_server_url(
 
 
 async def _verify_static_assets(session: aiohttp.ClientSession, base_url: str) -> None:
-    text_static = (
-        "/",
-        "/static/favicon.svg",
-        "/static/app.js",
-        "/static/panels.js",
-        "/static/catalog_ui.js",
-        "/static/styles.css",
-    )
+    static_root = REPO_ROOT / "src" / "dualsense_bridge" / "web" / "static"
+    discovered = sorted(p.name for p in static_root.iterdir() if p.is_file())
+    if not discovered:
+        raise AssertionError("No static assets found in src/dualsense_bridge/web/static")
+    text_static = ("/", *(f"/static/{name}" for name in discovered))
     for path in text_static:
         async with session.get(f"{base_url}{path}") as resp:
             if resp.status != 200 or not await resp.text():
@@ -504,13 +585,45 @@ def _spawn_server_process(
 
 def _resolve_taskkill_path() -> pathlib.Path | None:
     sys_root_raw = os.environ.get("SYSTEMROOT", "").strip()
-    if not sys_root_raw or "\x00" in sys_root_raw:
+    if (
+        not sys_root_raw
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sys_root_raw)
+        or sys_root_raw.startswith(_UNC_OR_DEVICE_PREFIXES)
+        or not _LOCAL_DRIVE_PREFIX_RE.match(sys_root_raw)
+    ):
         return None
     sys_root = pathlib.Path(sys_root_raw)
-    if not sys_root.is_absolute() or not sys_root.is_dir():
+    sys32 = sys_root / "System32"
+    candidate = sys32 / "taskkill.exe"
+    if (
+        _is_symlink_or_junction(sys_root)
+        or _is_symlink_or_junction(sys32)
+        or _is_symlink_or_junction(candidate)
+        or not sys_root.is_dir()
+        or not candidate.is_file()
+    ):
         return None
-    candidate = sys_root / "System32" / "taskkill.exe"
-    return candidate if candidate.is_file() else None
+    return candidate
+
+
+def _kill_process_tree_win32(proc: subprocess.Popen[str]) -> None:
+    taskkill = _resolve_taskkill_path()
+    if taskkill is not None:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(  # noqa: S603
+                [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2.0)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=5.0)
 
 
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
@@ -524,25 +637,17 @@ def _terminate_process(proc: subprocess.Popen[str]) -> None:
                 proc.wait(timeout=6.0)
                 return
             except subprocess.TimeoutExpired:
-                taskkill = _resolve_taskkill_path()
-                if taskkill is not None:
-                    subprocess.run(  # noqa: S603
-                        [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                        timeout=10,
-                    )
-                else:
-                    proc.kill()
-                proc.wait(timeout=5.0)
+                _kill_process_tree_win32(proc)
                 return
-        proc.terminate()
+        with contextlib.suppress(OSError):
+            proc.terminate()
         try:
             proc.wait(timeout=8.0)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5.0)
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5.0)
     finally:
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
@@ -578,15 +683,7 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
         except OSError:
             we_bound_8765 = False
 
-        res_busy = subprocess.run(  # noqa: S603
-            [str(exe_path)],
-            env=env,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=25,
-        )
+        res_busy = _run_cli_cmd(exe_path, (), env, timeout_s=25.0)
         if res_busy.returncode == 0 or "Could not bind Web UI" not in res_busy.stderr:
             raise AssertionError(
                 f"Zero-arg port-busy check failed (rc={res_busy.returncode}): "
@@ -614,32 +711,17 @@ def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -
         exe_path, expected_suffix=".exe", require_repo_root=require_repo_root
     )
     if not validated_exe.is_file():
-        raise FileNotFoundError(
-            f"Executable not found for smoke test: {_display_path(validated_exe)}"
-        )
+        raise FileNotFoundError(f"Executable not found: {_display_path(validated_exe)}")
     expected_version = _read_expected_version()
     with tempfile.TemporaryDirectory(prefix="dualsense_exe_smoke_") as tmp_dir:
         env = _isolated_smoke_env(pathlib.Path(tmp_dir))
         print(f"[smoke] Testing CLI subcommands on {_display_path(validated_exe)}...", flush=True)
         _verify_cli_subcommands(validated_exe, env, expected_version)
-
-        print(
-            "[smoke] Starting live serve --mock --port 0 --udp-port 0 --no-browser...",
-            flush=True,
-        )
-        proc = _spawn_server_process(
-            [
-                str(validated_exe),
-                "serve",
-                "--mock",
-                "--port",
-                "0",
-                "--udp-port",
-                "0",
-                "--no-browser",
-            ],
-            env,
-        )
+        print("[smoke] Starting live serve --mock --port 0 --udp-port 0...", flush=True)
+        serve_cmd = [
+            str(validated_exe), "serve", "--mock", "--port", "0", "--udp-port", "0", "--no-browser",
+        ]
+        proc = _spawn_server_process(serve_cmd, env)
         try:
             base_url, _lines = _wait_for_server_url(proc, timeout_s=30.0)
             print(f"[smoke] Server listening at {base_url}; verifying HTTP/CSRF/WS...", flush=True)
@@ -651,25 +733,14 @@ def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Build and smoke-test standalone Windows DualSenseBridge.exe"
-    )
+    parser = argparse.ArgumentParser(description="Build and smoke-test DualSenseBridge.exe")
     parser.add_argument(
-        "--onedir",
-        action="store_true",
+        "--onedir", action="store_true",
         help="Build onedir bundle (dist/DualSenseBridge/DualSenseBridge.exe) instead of onefile",
     )
     mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument(
-        "--skip-smoke",
-        action="store_true",
-        help="Skip live executable smoke tests after building",
-    )
-    mode_group.add_argument(
-        "--smoke-only",
-        action="store_true",
-        help="Skip building and run live smoke tests against existing dist binary",
-    )
+    mode_group.add_argument("--skip-smoke", action="store_true", help="Skip smoke tests")
+    mode_group.add_argument("--smoke-only", action="store_true", help="Smoke-test existing binary")
     return parser
 
 
