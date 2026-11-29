@@ -14,18 +14,27 @@ VALID_TELEMETRY_SOURCES: frozenset[str] = frozenset(
     {"forza", "f1", "ac_acc", "ac_evo", "beamng", "codemasters", "scs"}
 )
 
-_FRAME_FLOAT_DEFAULTS: tuple[tuple[str, float], ...] = (
+_FRAME_NON_NEG_FLOATS: tuple[tuple[str, float], ...] = (
     ("speed_kmh", 0.0),
     ("rpm", 0.0),
     ("max_rpm", 8000.0),
-    ("throttle", 0.0),
-    ("brake", 0.0),
-    ("brake_pressure", 0.0),
-    ("wheel_slip_front", 0.0),
-    ("wheel_slip_rear", 0.0),
-    ("kerb_vibration", 0.0),
-    ("abs_vibration", 0.0),
     ("impact_g", 0.0),
+)
+_FRAME_UNIT_FLOATS: tuple[str, ...] = (
+    "throttle",
+    "brake",
+    "brake_pressure",
+    "wheel_slip_front",
+    "wheel_slip_rear",
+    "kerb_vibration",
+    "abs_vibration",
+)
+_FRAME_BOOL_FIELDS: tuple[str, ...] = (
+    "is_race_on",
+    "abs_active",
+    "tc_active",
+    "handbrake",
+    "shift_light",
 )
 
 
@@ -80,8 +89,20 @@ class TelemetryFrame:
     format_tag: str = ""
 
     def __post_init__(self) -> None:
-        for field_name, default in _FRAME_FLOAT_DEFAULTS:
-            object.__setattr__(self, field_name, finite_float(getattr(self, field_name), default))
+        if not isinstance(self.source, str) or self.source not in VALID_TELEMETRY_SOURCES:
+            raise ValueError(f"Invalid telemetry source: {self.source!r}")
+        if not isinstance(self.format_tag, str):
+            raise TypeError(f"format_tag must be str, got {type(self.format_tag).__name__}")
+        if isinstance(self.gear, bool) or not isinstance(self.gear, int):
+            raise TypeError(f"gear must be int (not bool), got {type(self.gear).__name__}")
+        for flag_name in _FRAME_BOOL_FIELDS:
+            if not isinstance(getattr(self, flag_name), bool):
+                raise TypeError(f"{flag_name} must be bool")
+        for field_name, default in _FRAME_NON_NEG_FLOATS:
+            val = max(0.0, finite_float(getattr(self, field_name), default))
+            object.__setattr__(self, field_name, 0.0 if val == 0.0 else val)
+        for field_name in _FRAME_UNIT_FLOATS:
+            object.__setattr__(self, field_name, clamp_unit(getattr(self, field_name)))
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -142,6 +163,8 @@ def _build_throttle_trigger(frame: TelemetryFrame) -> TriggerEffect:
 
 def map_telemetry_to_output(frame: TelemetryFrame) -> OutputCommand:
     """Convert a live racing TelemetryFrame into safe DualSense triggers, rumble & RPM RGB."""
+    if not isinstance(frame, TelemetryFrame):
+        raise TypeError(f"frame must be TelemetryFrame, got {type(frame).__name__}")
     if not frame.is_race_on:
         return OutputCommand(
             left_trigger=TriggerEffect(mode="off"),

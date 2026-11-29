@@ -28,16 +28,21 @@ DSU_PROTOCOL_VERSION, DSU_DEFAULT_SERVER_ID = 1001, 0x44533501
 DSU_MSG_VERSION, DSU_MSG_PORTS_INFO, DSU_MSG_PAD_DATA = 0x100000, 0x100001, 0x100002
 DSU_VIRTUAL_SLOT_MAC = b"\x00\x00\x00\x00\x00\x01"
 DSU_MAX_DATAGRAM_BYTES, DSU_PAD_DATA_PACKET_SIZE = 1024, 100
+DSU_MAX_CLIENTS_CAP, DSU_MAX_CLIENT_TTL_S = 256, 3600.0
 
+_ZERO_MAC = b"\x00\x00\x00\x00\x00\x00"
 _DSU_HEADER, _DSU_PORT_INFO = struct.Struct("<4sHHIII"), struct.Struct("<BBBB6sBB")
 _DSU_PAD_BODY = struct.Struct("<BBBB6sBBIBBBB4B12BBBHHBBHHQ6f")
 _DSU_CLIENT_PAD_REQ = struct.Struct("<BB6s")
 _DSU_U16, _DSU_U32, _DSU_I32 = struct.Struct("<H"), struct.Struct("<I"), struct.Struct("<i")
-_IPV6_ZONE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+_IPV6_ZONE_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,32}\Z")
+_IPV4_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 _VALID_CONN_MODES: frozenset[str] = frozenset({"usb", "bluetooth", "mock"})
 _BAT_STEPS = ((10, 0x01), (30, 0x02), (60, 0x03), (90, 0x04))
-_F32_CLAMP = 1.0e6
+_F32_CLAMP, _F32_MIN_NORMAL = 1.0e6, 1.17549435e-38
+_NEUTRAL_INPUT = InputState()
 _UdpAddr = tuple[str, int] | tuple[str, int, int, int]
+_IpAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
 logger = logging.getLogger(__name__)
 
 
@@ -59,18 +64,64 @@ class _DsuSubscriber:
     last_seen: float
 
 
-def _is_loopback_peer(host: str) -> bool:
+def _parse_ip_addr(host: str) -> _IpAddr | None:
     if not isinstance(host, str) or not host:
-        return False
+        return None
     clean, sep, zone = host.partition("%")
-    if sep and (":" not in host or not _IPV6_ZONE_RE.match(zone)):
-        return False
+    if sep and (":" not in clean or not _IPV6_ZONE_RE.fullmatch(zone)):
+        return None
     try:
-        ip = ipaddress.ip_address(clean)
+        return ipaddress.ip_address(clean)
     except ValueError:
-        return False
+        return None
+
+
+def _unwrap_ip(ip: _IpAddr) -> _IpAddr:
     mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
-    return mapped.is_loopback if mapped is not None else ip.is_loopback
+    return mapped if mapped is not None else ip
+
+
+def _is_loopback_peer(host: str) -> bool:
+    ip = _parse_ip_addr(host)
+    return _unwrap_ip(ip).is_loopback if ip is not None else False
+
+
+def _is_self_peer(peer_ip: _IpAddr, bound_host: str | None) -> bool:
+    raw_bound = _parse_ip_addr(bound_host) if bound_host is not None else None
+    if raw_bound is None:
+        return True
+    bound_ip = _unwrap_ip(raw_bound)
+    return (
+        bound_ip.is_unspecified
+        or peer_ip == bound_ip
+        or (peer_ip.is_loopback and bound_ip.is_loopback)
+    )
+
+
+def _is_valid_peer_addr(
+    addr: _UdpAddr, bound_host: str | None, bound_port: int | None, allow_non_loopback: bool
+) -> bool:
+    if not isinstance(addr, tuple) or len(addr) < 2:
+        return False
+    peer_host, peer_port = addr[0], addr[1]
+    if isinstance(peer_port, bool) or not isinstance(peer_port, int):
+        return False
+    if not (1 <= peer_port <= 65535) or peer_port == DSU_FORBIDDEN_PORT:
+        return False
+    raw_ip = _parse_ip_addr(peer_host)
+    if raw_ip is None:
+        return False
+    peer_ip = _unwrap_ip(raw_ip)
+    if peer_ip.is_multicast or peer_ip.is_unspecified or peer_ip == _IPV4_BROADCAST:
+        return False
+    if not allow_non_loopback and not peer_ip.is_loopback:
+        return False
+    is_self = (
+        bound_port is not None
+        and peer_port == bound_port
+        and _is_self_peer(peer_ip, bound_host)
+    )
+    return not is_self
 
 
 def _validate_u32(name: str, value: int) -> int:
@@ -81,14 +132,14 @@ def _validate_u32(name: str, value: int) -> int:
     return value
 
 
-def _validate_server_config(
-    host: str, port: int, allow_non_loopback: bool, max_clients: int, client_ttl_s: float
-) -> tuple[str, int, int, float]:
-    if not isinstance(allow_non_loopback, bool):
-        raise TypeError("allow_non_loopback must be bool")
+def _validate_host_and_port(host: str, port: int, allow_non_loopback: bool) -> tuple[str, int]:
     if not isinstance(host, str) or not host.strip():
         raise ValueError("host must be a non-empty string")
     clean_host = host.strip()
+    if (parsed_ip := _parse_ip_addr(clean_host)) is not None:
+        unwrapped = _unwrap_ip(parsed_ip)
+        if unwrapped.is_multicast or unwrapped == _IPV4_BROADCAST:
+            raise ValueError(f"Multicast/broadcast DSU host rejected: {host!r}")
     is_local = clean_host.lower() == "localhost" or _is_loopback_peer(clean_host)
     if not allow_non_loopback and not is_local:
         raise ValueError(f"Non-loopback DSU host rejected without allow_non_loopback: {host!r}")
@@ -96,17 +147,43 @@ def _validate_server_config(
         raise ValueError(f"DSU port must be an int in [1, 65535], got {port!r}")
     if port == DSU_FORBIDDEN_PORT:
         raise ValueError(f"Port {DSU_FORBIDDEN_PORT} is forbidden (reserved for RuDesktop)")
-    if isinstance(max_clients, bool) or not isinstance(max_clients, int) or max_clients < 1:
-        raise ValueError(f"max_clients must be an int >= 1, got {max_clients!r}")
-    is_num = not isinstance(client_ttl_s, bool) and isinstance(client_ttl_s, (int, float))
-    if not is_num or not math.isfinite(client_ttl_s) or client_ttl_s <= 0.0:
-        raise ValueError(f"client_ttl_s must be finite and > 0, got {client_ttl_s!r}")
-    return clean_host, port, max_clients, float(client_ttl_s)
+    return clean_host, port
+
+
+def _validate_server_config(
+    host: str, port: int, allow_non_loopback: bool, max_clients: int, client_ttl_s: float
+) -> tuple[str, int, int, float]:
+    if not isinstance(allow_non_loopback, bool):
+        raise TypeError("allow_non_loopback must be bool")
+    clean_host, clean_port = _validate_host_and_port(host, port, allow_non_loopback)
+    valid_mc = not isinstance(max_clients, bool) and isinstance(max_clients, int)
+    if not valid_mc or not 1 <= max_clients <= DSU_MAX_CLIENTS_CAP:
+        raise ValueError(f"max_clients must be in [1, {DSU_MAX_CLIENTS_CAP}], got {max_clients!r}")
+    if isinstance(client_ttl_s, bool) or not isinstance(client_ttl_s, (int, float)):
+        raise ValueError(f"client_ttl_s must be finite in (0, {DSU_MAX_CLIENT_TTL_S}]")
+    try:
+        ttl = float(client_ttl_s)
+    except OverflowError as exc:
+        raise ValueError(f"client_ttl_s overflows float range: {client_ttl_s!r}") from exc
+    if not math.isfinite(ttl) or not (0.0 < ttl <= DSU_MAX_CLIENT_TTL_S):
+        raise ValueError(f"client_ttl_s must be finite in (0, {DSU_MAX_CLIENT_TTL_S}], got {ttl!r}")
+    return clean_host, clean_port, max_clients, ttl
 
 
 def _safe_f32(value: float) -> float:
-    clamped = max(-_F32_CLAMP, min(_F32_CLAMP, value)) if math.isfinite(value) else 0.0
-    return 0.0 if clamped == 0.0 else clamped
+    if not math.isfinite(value):
+        return 0.0
+    clamped = max(-_F32_CLAMP, min(_F32_CLAMP, value))
+    return 0.0 if abs(clamped) < _F32_MIN_NORMAL else clamped
+
+
+def _is_on_loop(loop: asyncio.AbstractEventLoop | None) -> bool:
+    if loop is None:
+        return True
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:
+        return False
 
 
 def _transport_is_closing(transport: asyncio.DatagramTransport | None) -> bool:
@@ -164,13 +241,18 @@ def build_dsu_packet(
     return bytes(buf)
 
 
-def parse_dsu_client_packet(datagram: bytes) -> DsuClientPacket:
+def parse_dsu_client_packet(datagram: bytes | bytearray | memoryview) -> DsuClientPacket:
     """Validate and decode an incoming CemuHook DSU client packet (`DSUC`)."""
     if not isinstance(datagram, (bytes, bytearray, memoryview)):
         raise TypeError(f"datagram must be bytes-like, got {type(datagram).__name__}")
-    raw = bytes(datagram)
-    if len(raw) < 20 or len(raw) > DSU_MAX_DATAGRAM_BYTES:
+    byte_len = datagram.nbytes if isinstance(datagram, memoryview) else len(datagram)
+    if byte_len < 20 or byte_len > DSU_MAX_DATAGRAM_BYTES:
         raise ValueError(f"DSU datagram length out of bounds [20, {DSU_MAX_DATAGRAM_BYTES}]")
+    if isinstance(datagram, memoryview):
+        view = datagram if datagram.c_contiguous else memoryview(datagram.tobytes())
+        raw = bytes(view if view.format == "B" and view.ndim == 1 else view.cast("B"))
+    else:
+        raw = bytes(datagram)
     magic, version, payload_len, actual_crc, client_id, msg_type = _DSU_HEADER.unpack_from(raw, 0)
     if magic != b"DSUC" or version != DSU_PROTOCOL_VERSION:
         raise ValueError(f"Invalid DSU header magic={magic!r} version={version}")
@@ -235,11 +317,13 @@ class DsuMotionServer:
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_loop: asyncio.AbstractEventLoop | None = None
         self._transport: asyncio.DatagramTransport | None = None
+        self._bound_host: str | None = None
         self._bound_port: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed_event: asyncio.Event | None = None
         self._clients: dict[_UdpAddr, _DsuSubscriber] = {}
         self._packets_sent = self._packets_received = self._bad_crc_dropped = 0
+        self._clients_rejected = 0
         self._packet_counter = self._unwrapped_sensor_ticks = 0
         self._last_raw_sensor_ts: int | None = None
         self._latest_state: InputState | None = None
@@ -256,7 +340,8 @@ class DsuMotionServer:
     def _on_transport_closed(self, transport: asyncio.DatagramTransport | None) -> None:
         with self._state_lock:
             if transport is not None and self._transport is transport:
-                self._transport = self._bound_port = self._loop = self._closed_event = None
+                self._transport = self._bound_host = self._bound_port = None
+                self._loop = self._closed_event = None
 
     async def start(self) -> int:
         """Bind UDP socket and begin serving CemuHook/DSU requests."""
@@ -277,7 +362,7 @@ class DsuMotionServer:
                 transport.close()
                 raise ValueError(f"DSU server bound to forbidden port {DSU_FORBIDDEN_PORT}")
             with self._state_lock:
-                self._transport, self._bound_port = transport, b_port
+                self._transport, self._bound_host, self._bound_port = transport, b_host, b_port
                 self._loop, self._closed_event = loop, closed_evt
             return b_port
 
@@ -286,7 +371,8 @@ class DsuMotionServer:
         async with self._get_lifecycle_lock():
             with self._state_lock:
                 transport, closed_evt = self._transport, self._closed_event
-                self._transport = self._bound_port = self._loop = self._closed_event = None
+                self._transport = self._bound_host = self._bound_port = None
+                self._loop = self._closed_event = None
                 self._clients.clear()
             if transport is not None:
                 transport.close()
@@ -303,26 +389,49 @@ class DsuMotionServer:
         active = slot == 0 and self._connected
         st = 2 if active else 0
         conn = (2 if self._connection_mode == "bluetooth" else 1) if active else 0
-        mac = DSU_VIRTUAL_SLOT_MAC if active else b"\x00\x00\x00\x00\x00\x00"
+        mac = DSU_VIRTUAL_SLOT_MAC if active else _ZERO_MAC
         bat = _encode_dsu_battery(self._latest_state, active)
         pay = _DSU_PORT_INFO.pack(slot, st, st, conn, mac, bat, 0)
         return build_dsu_packet(DSU_MSG_PORTS_INFO, pay, server_id=self._server_id)
 
-    def _build_pad_data_packet_locked(self, state: InputState) -> bytes:
-        conn = (2 if self._connection_mode == "bluetooth" else 1) if self._connected else 0
-        st, bat = (2 if self._connected else 0), _encode_dsu_battery(state, self._connected)
+    def _build_pad_data_packet_locked(
+        self,
+        state: InputState,
+        *,
+        calibration: ImuCalibration | None = None,
+        connection_mode: ConnectionMode | None = None,
+        connected: bool | None = None,
+        ts_us: int | None = None,
+    ) -> bytes:
+        is_conn = self._connected if connected is None else connected
+        mode = self._connection_mode if connection_mode is None else connection_mode
+        cal_cfg = self._latest_calibration if connected is None else calibration
+        eff = state if is_conn else _NEUTRAL_INPUT
+        conn = (2 if mode == "bluetooth" else 1) if is_conn else 0
+        st, bat = (2 if is_conn else 0), _encode_dsu_battery(eff, is_conn)
+        mac = DSU_VIRTUAL_SLOT_MAC if is_conn else _ZERO_MAC
         cnt = self._packet_counter
         self._packet_counter = (cnt + 1) & 0xFFFFFFFF
-        b1, b2, home, touch_btn, analog = _encode_dsu_buttons(state)
-        cal = calibrate_input_state(state, self._latest_calibration)
-        ts_us = (self._unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
-        t0, t1 = state.touch_0, state.touch_1
+        b1, b2, home, touch_btn, analog = _encode_dsu_buttons(eff)
+        if is_conn:
+            cal = calibrate_input_state(eff, cal_cfg)
+            imu: tuple[float, ...] = (*cal.accel_g, *cal.gyro_dps)
+            sticks = (
+                eff.lx & 0xFF, (255 - eff.ly) & 0xFF, eff.rx & 0xFF, (255 - eff.ry) & 0xFF
+            )
+        else:
+            imu, sticks = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), (128, 128, 128, 128)
+        eff_ts = (
+            (self._unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
+            if ts_us is None
+            else ts_us
+        )
+        t0, t1 = eff.touch_0, eff.touch_1
         pay = _DSU_PAD_BODY.pack(
-            0, st, st, conn, DSU_VIRTUAL_SLOT_MAC, bat, int(self._connected), cnt, b1, b2, home,
-            touch_btn, state.lx & 0xFF, (255 - state.ly) & 0xFF, state.rx & 0xFF,
-            (255 - state.ry) & 0xFF, *analog, int(t0.active), t0.contact_id & 0x7F, t0.x & 0xFFFF,
-            t0.y & 0xFFFF, int(t1.active), t1.contact_id & 0x7F, t1.x & 0xFFFF, t1.y & 0xFFFF,
-            ts_us, *(_safe_f32(v) for v in (*cal.accel_g, *cal.gyro_dps)),
+            0, st, st, conn, mac, bat, int(is_conn), cnt, b1, b2, home, touch_btn, *sticks,
+            *analog, int(t0.active), t0.contact_id & 0x7F, t0.x & 0xFFFF, t0.y & 0xFFFF,
+            int(t1.active), t1.contact_id & 0x7F, t1.x & 0xFFFF, t1.y & 0xFFFF,
+            eff_ts, *(_safe_f32(v) for v in imu),
         )
         return build_dsu_packet(DSU_MSG_PAD_DATA, pay, server_id=self._server_id)
 
@@ -332,22 +441,26 @@ class DsuMotionServer:
         return []
 
     def _handle_datagram(self, data: bytes, addr: _UdpAddr) -> list[bytes]:
-        if not self._allow_non_loopback and not _is_loopback_peer(addr[0]):
-            return []
         with self._state_lock:
+            if not _is_valid_peer_addr(
+                addr, self._bound_host, self._bound_port, self._allow_non_loopback
+            ):
+                return []
             self._packets_received += 1
         try:
             pkt = parse_dsu_client_packet(data)
         except ValueError:
             return self._drop_bad_packet()
         if pkt.msg_type == DSU_MSG_VERSION:
+            if len(pkt.payload) != 0:
+                return self._drop_bad_packet()
             ver = _DSU_U16.pack(DSU_PROTOCOL_VERSION)
             return [build_dsu_packet(DSU_MSG_VERSION, ver, self._server_id)]
         if pkt.msg_type == DSU_MSG_PORTS_INFO:
             count = int(_DSU_I32.unpack_from(pkt.payload, 0)[0]) if len(pkt.payload) >= 4 else -1
-            if count < 0 or count > 4 or len(pkt.payload) < 4 + count:
+            if count < 0 or count > 4 or not (4 + count <= len(pkt.payload) <= 8):
                 return self._drop_bad_packet()
-            slots = [s for s in pkt.payload[4 : 4 + count] if s <= 3]
+            slots = list(dict.fromkeys(s for s in pkt.payload[4 : 4 + count] if s <= 3))
             with self._state_lock:
                 return [self._build_port_info_packet_locked(s) for s in slots]
         if pkt.msg_type == DSU_MSG_PAD_DATA:
@@ -355,7 +468,7 @@ class DsuMotionServer:
         return []
 
     def _handle_pad_subscribe(self, payload: bytes, addr: _UdpAddr) -> list[bytes]:
-        if len(payload) < 8:
+        if len(payload) != 8:
             return self._drop_bad_packet()
         flags, slot, mac = _DSU_CLIENT_PAD_REQ.unpack_from(payload, 0)
         if (flags & ~0x03) != 0 or ((flags & 0x01) and slot > 3):
@@ -369,6 +482,7 @@ class DsuMotionServer:
                 sub = _DsuSubscriber(flags=flags, slot=slot, mac=mac, last_seen=now)
                 self._clients[addr] = sub
             else:
+                self._clients_rejected += 1
                 return []
             if self._connected and self._latest_state and _subscriber_matches_slot0(sub):
                 return [self._build_pad_data_packet_locked(self._latest_state)]
@@ -393,20 +507,37 @@ class DsuMotionServer:
     ) -> int:
         return sum(1 for addr in targets if self._send_to_peer(transport, packet, addr))
 
-    def _dispatch_broadcast(
-        self, transport: asyncio.DatagramTransport, loop: asyncio.AbstractEventLoop | None,
-        packet: bytes, targets: list[_UdpAddr],
+    def _send_pad_snapshot_on_loop(
+        self,
+        transport: asyncio.DatagramTransport,
+        targets: list[_UdpAddr],
+        state: InputState,
+        calibration: ImuCalibration | None,
+        connection_mode: ConnectionMode,
+        connected: bool,
+        ts_us: int,
     ) -> int:
-        if loop is not None:
-            with contextlib.suppress(RuntimeError):
-                if asyncio.get_running_loop() is loop:
-                    return self._broadcast_on_loop(transport, packet, targets)
-            try:
-                loop.call_soon_threadsafe(self._broadcast_on_loop, transport, packet, targets)
-                return len(targets)
-            except RuntimeError:
+        if _transport_is_closing(transport):
+            return 0
+        with self._state_lock:
+            if self._transport is not transport or _transport_is_closing(transport):
                 return 0
+            packet = self._build_pad_data_packet_locked(
+                state, calibration=calibration, connection_mode=connection_mode,
+                connected=connected, ts_us=ts_us,
+            )
         return self._broadcast_on_loop(transport, packet, targets)
+
+    def _advance_sensor_ticks_locked(self, raw_ts: int, connected: bool) -> int:
+        prev_ts, was_connected = self._last_raw_sensor_ts, self._connected
+        if prev_ts is None:
+            self._unwrapped_sensor_ticks = raw_ts
+        elif connected and was_connected:
+            delta = (raw_ts - prev_ts) & 0xFFFFFFFF
+            if delta < 0x80000000:
+                self._unwrapped_sensor_ticks += delta
+        self._last_raw_sensor_ts = raw_ts
+        return (self._unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
 
     def push_input_state(
         self, state: InputState, *, calibration: ImuCalibration | None = None,
@@ -421,20 +552,28 @@ class DsuMotionServer:
             raise ValueError(f"Invalid connection_mode: {connection_mode!r}")
         now, raw_ts = time.monotonic(), int(state.sensor_timestamp) & 0xFFFFFFFF
         with self._state_lock:
-            prev_ts, ticks = self._last_raw_sensor_ts, self._unwrapped_sensor_ticks
-            self._unwrapped_sensor_ticks = (
-                raw_ts if prev_ts is None else ticks + ((raw_ts - prev_ts) & 0xFFFFFFFF)
-            )
-            self._last_raw_sensor_ts, self._latest_state = raw_ts, state
-            self._latest_calibration = calibration
+            ts_us = self._advance_sensor_ticks_locked(raw_ts, connected)
+            self._latest_state, self._latest_calibration = state, calibration
             self._connection_mode, self._connected = connection_mode, connected
             self._evict_expired_locked(now)
             transport, loop = self._transport, self._loop
             targets = [a for a, s in self._clients.items() if _subscriber_matches_slot0(s)]
             if not targets or transport is None or _transport_is_closing(transport):
                 return 0
-            packet = self._build_pad_data_packet_locked(state)
-        return self._dispatch_broadcast(transport, loop, packet, targets)
+            if loop is not None and not _is_on_loop(loop):
+                try:
+                    loop.call_soon_threadsafe(
+                        self._send_pad_snapshot_on_loop, transport, targets,
+                        state, calibration, connection_mode, connected, ts_us,
+                    )
+                    return len(targets)
+                except RuntimeError:
+                    return 0
+            packet = self._build_pad_data_packet_locked(
+                state, calibration=calibration, connection_mode=connection_mode,
+                connected=connected, ts_us=ts_us,
+            )
+        return self._broadcast_on_loop(transport, packet, targets)
 
     def get_status(self) -> dict[str, Any]:
         """Return thread-safe runtime telemetry for the DSU Motion UDP server."""
@@ -447,12 +586,14 @@ class DsuMotionServer:
                 "active_clients": len(self._clients), "packets_sent": self._packets_sent,
                 "packets_received": self._packets_received,
                 "bad_crc_dropped": self._bad_crc_dropped,
+                "clients_rejected": self._clients_rejected,
             }
 
 
 __all__ = [
     "DSU_DEFAULT_HOST", "DSU_DEFAULT_PORT", "DSU_DEFAULT_SERVER_ID", "DSU_FORBIDDEN_PORT",
-    "DSU_MAX_DATAGRAM_BYTES", "DSU_MSG_PAD_DATA", "DSU_MSG_PORTS_INFO", "DSU_MSG_VERSION",
+    "DSU_MAX_CLIENTS_CAP", "DSU_MAX_CLIENT_TTL_S", "DSU_MAX_DATAGRAM_BYTES",
+    "DSU_MSG_PAD_DATA", "DSU_MSG_PORTS_INFO", "DSU_MSG_VERSION",
     "DSU_PAD_DATA_PACKET_SIZE", "DSU_PROTOCOL_VERSION", "DSU_VIRTUAL_SLOT_MAC",
     "DsuClientPacket", "DsuMotionServer", "build_dsu_packet", "parse_dsu_client_packet",
 ]
