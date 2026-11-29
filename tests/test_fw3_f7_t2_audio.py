@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable
 from ctypes import wintypes
 from types import SimpleNamespace
@@ -61,6 +62,8 @@ from dualsense_bridge.audio.process_loopback import (
 )
 from dualsense_bridge.audio.wasapi_com import (
     AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_E_RESOURCES_INVALIDATED,
+    AUDCLNT_E_SERVICE_NOT_RUNNING,
     AUDCLNT_S_BUFFER_EMPTY,
     IID_IAUDIO_CAPTURE_CLIENT,
     IID_IAUDIO_CLIENT,
@@ -73,12 +76,15 @@ from dualsense_bridge.audio.wasapi_com import (
 )
 
 S_OK = 0
+S_FALSE = 1
 E_NOINTERFACE = -0x7FFF_BFFE  # 0x80004002
 E_POINTER = -0x7FFF_BFFD  # 0x80004003
 E_FAIL = -0x7FFF_BFFB  # 0x80004005
 E_ACCESSDENIED = -0x7FF8_FFFB  # 0x80070005
 HR_RPC_CHANGED_MODE = -0x7FFE_FEFA  # 0x80010106
 HR_DEVICE_INVALIDATED = -0x7776_FFFC  # 0x88890004
+HR_SERVICE_NOT_RUNNING = -0x7776_FFF0  # 0x88890010
+HR_RESOURCES_INVALIDATED = -0x7776_FFDA  # 0x88890026
 
 
 # =============================================================================
@@ -184,10 +190,12 @@ class _ProcessLoopbackHarness:
         self.activate_unk_null: bool = False
         self.qi_client_hr: int = S_OK
         self.qi_client_null: bool = False
+        self.qi_client_leak_on_fail: bool = False
         self.init_hr: int = S_OK
         self.set_event_hr: int = S_OK
         self.get_service_hr: int = S_OK
         self.get_service_null: bool = False
+        self.get_service_leak_on_fail: bool = False
         self.start_hr: int = S_OK
         self.null_stop_slot: bool = False
         self.next_pkt_hr: int = S_OK
@@ -378,6 +386,9 @@ class _ProcessLoopbackHarness:
             if riid != IID_IAUDIO_CAPTURE_CLIENT.to_bytes():
                 self.violations.append("GetService called with wrong IID")
             if self.get_service_hr < 0:
+                if self.get_service_leak_on_fail:
+                    cap = self._make_capture_client()
+                    ctypes.cast(out_pp, ctypes.POINTER(ctypes.c_void_p)).contents.value = cap.ptr
                 return self.get_service_hr
             if self.get_service_null:
                 ctypes.cast(out_pp, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0
@@ -428,6 +439,9 @@ class _ProcessLoopbackHarness:
             if riid != IID_IAUDIO_CLIENT.to_bytes():
                 return E_NOINTERFACE
             if self.qi_client_hr < 0:
+                if self.qi_client_leak_on_fail:
+                    client = self._make_audio_client()
+                    out_slot.contents.value = client.ptr
                 return self.qi_client_hr
             if self.qi_client_null:
                 return S_OK
@@ -659,9 +673,10 @@ class TestProcessLoopbackOsSupport:
             assert h.mmdevapi_loads == 0
 
     def test_init_validation_rejects_bad_arguments(self) -> None:
-        for bad_pid in (0, -10, True, False, "123", 12.5):
+        for bad_pid in (0, -10, 1 << 32, (1 << 32) + 4, True, False, "123", 12.5):
             with pytest.raises(ValueError):
                 Win32ProcessLoopbackCapture(bad_pid)  # type: ignore[arg-type]
+        assert "4294967295" in Win32ProcessLoopbackCapture(0xFFFFFFFF).endpoint_name
         for bad_tree in (1, 0, "true", None):
             with pytest.raises(ValueError):
                 Win32ProcessLoopbackCapture(100, include_tree=bad_tree)  # type: ignore[arg-type]
@@ -926,6 +941,149 @@ class TestCompletionHandlerComTorture:
         assert vtable_rel_calls == [0x8888]
         assert h6.release() == 0
 
+    def test_static_immortal_vtable_dead_this_and_zero_gc_cycle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        h1 = ComActivationCompletionHandler()
+        h2 = ComActivationCompletionHandler()
+        vt1 = ctypes.cast(h1.com_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value
+        vt2 = ctypes.cast(h2.com_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value
+        immortal_vt = ctypes.addressof(pl._HANDLER_VTABLE)
+        assert vt1 == vt2 == immortal_vt
+
+        # Release h2 and verify zero GC cycle while immortal vtable stays intact
+        dead_ptr = h2.com_ptr
+        wref = weakref.ref(h2)
+        assert h2.release() == 0
+        del h2
+        gc.collect()
+        assert wref() is None
+        assert ctypes.addressof(pl._HANDLER_VTABLE) == immortal_vt
+
+        # Dead/unknown or null this_ptr calls through static thunks fail cleanly
+        out = ctypes.c_void_p(0xDEADBEEF)
+        iid_addr, out_addr = ctypes.addressof(IID_IUNKNOWN), ctypes.addressof(out)
+        assert pl._thunk_qi(dead_ptr, iid_addr, out_addr) == E_FAIL
+        assert out.value in (0, None)
+        assert pl._thunk_qi(0, iid_addr, out_addr) == E_FAIL
+        assert pl._thunk_qi(dead_ptr, ctypes.addressof(IID_IUNKNOWN), 0) == E_POINTER
+        assert pl._thunk_addref(dead_ptr) == 0
+        assert pl._thunk_addref(0) == 0
+        assert pl._thunk_release(dead_ptr) == 0
+        assert pl._thunk_release(0) == 0
+        assert pl._thunk_complete(dead_ptr, 0) == E_FAIL
+        assert pl._thunk_complete(0, 0) == E_FAIL
+
+        # Exception containment on all static thunks
+        def _explode(_ptr: int | None) -> Any:
+            raise RuntimeError("lookup exploded")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(pl, "_lookup_handler", _explode)
+            assert pl._thunk_addref(h1.com_ptr) == 0
+            assert pl._thunk_release(h1.com_ptr) == 0
+            assert pl._thunk_complete(h1.com_ptr, 0) == E_FAIL
+
+        assert h1.release() == 0
+
+    def test_double_callback_sequential_and_concurrent_race_zero_leak(self) -> None:
+        def _make_op(unk_obj: _FakeComObj, barrier: threading.Barrier | None = None) -> _FakeComObj:
+            def _get_res(_self: int, hr_p: Any, unk_pp: Any) -> int:
+                if barrier is not None:
+                    barrier.wait(timeout=3.0)
+                ctypes.cast(hr_p, ctypes.POINTER(ctypes.c_long)).contents.value = S_OK
+                ctypes.cast(unk_pp, ctypes.POINTER(ctypes.c_void_p)).contents.value = unk_obj.ptr
+                return S_OK
+
+            return _FakeComObj(
+                None,
+                f"Op({unk_obj.label})",
+                {
+                    3: (
+                        ctypes.WINFUNCTYPE(
+                            ctypes.c_long,
+                            ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_long),
+                            ctypes.POINTER(ctypes.c_void_p),
+                        ),
+                        _get_res,
+                    )
+                },
+            )
+
+        # 1. Sequential double-callback (normal+normal, normal+null, normal+exception)
+        u1 = _FakeComObj(None, "FirstUnk", {})
+        u2 = _FakeComObj(None, "SecondUnk", {})
+        op1, op2 = _make_op(u1), _make_op(u2)
+        h_seq = ComActivationCompletionHandler()
+        cb = _vtable_func(h_seq.com_ptr, 3, ctypes.c_long, ctypes.c_void_p)
+        assert int(cb(h_seq.com_ptr, op1.ptr)) == S_OK
+        assert int(cb(h_seq.com_ptr, op2.ptr)) == S_OK
+        assert int(cb(h_seq.com_ptr, 0)) == S_OK
+        done, hr, got = h_seq.take_result()
+        assert (done, hr, got) == (True, S_OK, u1.ptr)
+        assert u1.refcount == 1 and u2.refcount == 1  # op2 never called; u1 preserved
+        _vtable_func(u1.ptr, 2, wintypes.ULONG)(u1.ptr)
+        assert u1.refcount == 0
+        assert h_seq.release() == 0
+
+        # 2. Concurrent double-callback race: both pass fast-path, loser released outside lock
+        r1 = _FakeComObj(None, "RaceUnk1", {})
+        r2 = _FakeComObj(None, "RaceUnk2", {})
+        bar = threading.Barrier(2)
+        rop1, rop2 = _make_op(r1, bar), _make_op(r2, bar)
+        h_race = ComActivationCompletionHandler()
+        rcb = _vtable_func(h_race.com_ptr, 3, ctypes.c_long, ctypes.c_void_p)
+        t1 = threading.Thread(target=lambda: rcb(h_race.com_ptr, rop1.ptr))
+        t2 = threading.Thread(target=lambda: rcb(h_race.com_ptr, rop2.ptr))
+        t1.start()
+        t2.start()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+        done_r, hr_r, winner = h_race.take_result()
+        assert done_r is True and hr_r == S_OK and winner in (r1.ptr, r2.ptr)
+        assert winner is not None
+        _vtable_func(winner, 2, wintypes.ULONG)(winner)
+        assert r1.refcount == 0 and r2.refcount == 0
+        assert h_race.release() == 0
+
+        # 3. Concurrent race: Thread 1 succeeds while Thread 2 raises -> winner preserved!
+        r3 = _FakeComObj(None, "RaceWinUnk", {})
+        bar_exc = threading.Barrier(2)
+        entered = threading.Event()
+        win_done = threading.Event()
+
+        def _resolver_race(ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
+            if ptr == 0xDEAD:
+                entered.set()
+                bar_exc.wait(timeout=3.0)
+                win_done.wait(timeout=3.0)
+                raise RuntimeError("late callback exception")
+            return _vtable_func(ptr, slot, restype, *argtypes)
+
+        rop3 = _make_op(r3)
+        h_exc = ComActivationCompletionHandler(_vtable_resolver=_resolver_race)
+
+        def _run_bad() -> None:
+            h_exc._activate_completed(0xDEAD)
+
+        def _run_good() -> None:
+            entered.wait(timeout=3.0)
+            bar_exc.wait(timeout=3.0)
+            h_exc._activate_completed(rop3.ptr)
+            win_done.set()
+
+        tb = threading.Thread(target=_run_bad)
+        tg = threading.Thread(target=_run_good)
+        tb.start()
+        tg.start()
+        tb.join(timeout=3.0)
+        tg.join(timeout=3.0)
+        assert h_exc.take_result() == (True, S_OK, r3.ptr)
+        _vtable_func(r3.ptr, 2, wintypes.ULONG)(r3.ptr)
+        assert r3.refcount == 0
+        assert h_exc.release() == 0
+
 
 # =============================================================================
 # 4. Win32ProcessLoopbackCapture Full Lifecycle & Fault Injection Torture
@@ -1021,6 +1179,74 @@ class TestWin32ProcessLoopbackCapture:
         assert h.co_uninit_calls == 0
         h.assert_clean()
 
+    def test_co_initialize_s_false_still_calls_co_uninitialize(self) -> None:
+        h = _ProcessLoopbackHarness()
+        h.co_init_hr = S_FALSE
+        cap = Win32ProcessLoopbackCapture(
+            1338,
+            os_build=22631,
+            _platform="win32",
+            _ole32_loader=h.ole32_loader,
+            _k32_loader=h.k32_loader,
+            _mmdevapi_loader=h.mmdevapi_loader,
+        )
+        cap.open()
+        cap.close()
+        assert h.co_init_calls == 1
+        assert h.co_uninit_calls == 1
+        h.assert_clean()
+
+    @pytest.mark.parametrize(
+        ("bad_hr", "expected_code"),
+        [
+            (HR_SERVICE_NOT_RUNNING, AUDCLNT_E_SERVICE_NOT_RUNNING),
+            (HR_RESOURCES_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED),
+        ],
+    )
+    def test_service_not_running_and_resources_invalidated_errors(
+        self, bad_hr: int, expected_code: int
+    ) -> None:
+        h = _ProcessLoopbackHarness()
+        h.init_hr = bad_hr
+        cap = Win32ProcessLoopbackCapture(
+            1339,
+            os_build=22631,
+            _platform="win32",
+            _ole32_loader=h.ole32_loader,
+            _k32_loader=h.k32_loader,
+            _mmdevapi_loader=h.mmdevapi_loader,
+        )
+        with pytest.raises(WasapiDeviceInvalidatedError) as exc_info:
+            cap.open()
+        assert exc_info.value.hresult == expected_code
+        h.assert_clean()
+
+    def test_close_releases_com_on_non_oserror_stop_exception(self) -> None:
+        h = _ProcessLoopbackHarness()
+
+        def _boom_stop_resolver(ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
+            if slot == 11:
+                def _raise_rt(_p: int) -> int:
+                    raise RuntimeError("non-OSError stop failure")
+
+                return _raise_rt
+            return _vtable_func(ptr, slot, restype, *argtypes)
+
+        cap = Win32ProcessLoopbackCapture(
+            1340,
+            os_build=22631,
+            _platform="win32",
+            _ole32_loader=h.ole32_loader,
+            _k32_loader=h.k32_loader,
+            _mmdevapi_loader=h.mmdevapi_loader,
+            _vtable_resolver=_boom_stop_resolver,
+        )
+        cap.open()
+        with pytest.raises(RuntimeError, match="non-OSError stop failure"):
+            cap.close()
+        assert h.co_uninit_calls == 1
+        h.assert_clean()
+
     @pytest.mark.parametrize(
         "fault",
         [
@@ -1032,11 +1258,13 @@ class TestWin32ProcessLoopbackCapture:
             "activate_hr_fail",
             "activate_unk_null",
             "qi_fail",
+            "qi_fail_leaked_out",
             "qi_null",
             "init_invalidated",
             "create_event_null",
             "set_event_fail",
             "get_service_fail",
+            "get_service_fail_leaked_out",
             "get_service_null",
             "start_fail",
         ],
@@ -1065,6 +1293,9 @@ class TestWin32ProcessLoopbackCapture:
             h.activate_unk_null = True
         elif fault == "qi_fail":
             h.qi_client_hr = E_NOINTERFACE
+        elif fault == "qi_fail_leaked_out":
+            h.qi_client_hr = E_FAIL
+            h.qi_client_leak_on_fail = True
         elif fault == "qi_null":
             h.qi_client_null = True
         elif fault == "init_invalidated":
@@ -1076,6 +1307,9 @@ class TestWin32ProcessLoopbackCapture:
             h.set_event_hr = E_FAIL
         elif fault == "get_service_fail":
             h.get_service_hr = E_FAIL
+        elif fault == "get_service_fail_leaked_out":
+            h.get_service_hr = E_FAIL
+            h.get_service_leak_on_fail = True
         elif fault == "get_service_null":
             h.get_service_null = True
         elif fault == "start_fail":
@@ -1233,9 +1467,18 @@ class TestEnumerateAudioCandidateProcesses:
             (101, "system idle process"),
             (102, "   \r\n\t\x1f  "),
             (103, "C:\\Windows\\System32\\"),
+            (104, "C:"),
+            (105, "C:System"),
+            (106, "C:System Idle Process"),
+            (107, "\\\\server\\share"),
+            (108, "\\\\server\\share\\"),
             (500, "C:\\Users\\Alice\\Games\\eldenring.exe\r\n"),
             (500, "duplicate_pid_ignored.exe"),
             (300, "/home/alice/bin/Spotify.exe\x7f"),
+            (250, "\\\\fileserver\\games\\unc_app.exe"),
+            (240, "C:drive_rel.exe"),
+            (230, "dir\\sub/mixed_fwd.exe"),
+            (220, "dir/sub\\mixed_back.exe"),
             (200, "alpha.exe"),
             (150, "Alpha.exe"),
         ]
@@ -1248,10 +1491,10 @@ class TestEnumerateAudioCandidateProcesses:
         assert cands == [
             ProcessCandidate(pid=150, exe_name="Alpha.exe"),
             ProcessCandidate(pid=200, exe_name="alpha.exe"),
-            ProcessCandidate(pid=500, exe_name="eldenring.exe"),
+            ProcessCandidate(pid=240, exe_name="drive_rel.exe"),
         ]
         for c in cands:
-            assert "\\" not in c.exe_name and "/" not in c.exe_name
+            assert "\\" not in c.exe_name and "/" not in c.exe_name and ":" not in c.exe_name
             assert "alice" not in c.exe_name.lower()
 
         k32_all, _ = self._make_fake_k32(raw_entries)
@@ -1261,9 +1504,15 @@ class TestEnumerateAudioCandidateProcesses:
         assert [c.exe_name for c in all_cands] == [
             "Alpha.exe",
             "alpha.exe",
+            "drive_rel.exe",
             "eldenring.exe",
+            "mixed_back.exe",
+            "mixed_fwd.exe",
             "Spotify.exe",
+            "unc_app.exe",
         ]
+        for c in all_cands:
+            assert ":" not in c.exe_name and "server" not in c.exe_name.lower()
 
     def test_error_handles_finally_close_non_windows_and_limit_validation(self) -> None:
         for bad_limit in (0, -1, True, False, "10"):
