@@ -8,15 +8,28 @@ never copied from ``src/dualsense_bridge/protocol/``.
 
 from __future__ import annotations
 
+import inspect
 import math
 import struct
+import threading
+import time
 from collections.abc import Sequence
 from typing import Any, cast
 
 import pytest
 
 import dualsense_bridge.protocol as protocol_pkg
+import dualsense_bridge.protocol.crc32 as crc32_mod
 import dualsense_bridge.protocol.reports as reports_mod
+import dualsense_bridge.transport._win32_api as win32_api_mod
+import dualsense_bridge.transport.win32_hid as win32_hid_mod
+from dualsense_bridge.protocol._validation import mask_mac_address, strip_control_chars
+from dualsense_bridge.protocol.calibration import (
+    DEFAULT_ACCEL_SCALE_G_PER_LSB,
+    DEFAULT_GYRO_SCALE_DPS_PER_LSB,
+    calibrate_input_state,
+    parse_feature_calibration,
+)
 from dualsense_bridge.protocol.constants import (
     ALLOWED_TRIGGER_OPCODES,
     AUDIO_CONTROL2_DEFAULT,
@@ -72,11 +85,20 @@ from dualsense_bridge.protocol.crc32 import (
     append_bt_crc32,
     compute_bt_crc32,
     compute_bt_feature_get_crc32,
-    compute_bt_feature_set_crc32,
     compute_bt_input_crc32,
     compute_bt_output_crc32,
+    extract_bt_feature_report,
     verify_bt_crc32,
+    verify_bt_frame_crc32,
     write_bt_crc32_into,
+)
+from dualsense_bridge.protocol.edge import (
+    EDGE_BUTTONS2_FN_L,
+    EDGE_BUTTONS2_FN_R,
+    EDGE_BUTTONS2_PADDLE_LEFT,
+    EDGE_BUTTONS2_PADDLE_RIGHT,
+    EdgeTelemetryState,
+    decode_edge_telemetry,
 )
 from dualsense_bridge.protocol.reports import (
     BtMicPacket,
@@ -288,16 +310,20 @@ def _oracle_calibrate_imu_linux(
 
     speed_2x = speed_p + speed_m
     gyro_axes = (
-        (raw_gyro[0], pitch_bias, pitch_p - pitch_m),
-        (raw_gyro[1], yaw_bias, yaw_p - yaw_m),
-        (raw_gyro[2], roll_bias, roll_p - roll_m),
+        (raw_gyro[0], pitch_bias, pitch_p, pitch_m),
+        (raw_gyro[1], yaw_bias, yaw_p, yaw_m),
+        (raw_gyro[2], roll_bias, roll_p, roll_m),
     )
     gyro_dps: list[float] = []
-    for raw_v, bias, sens_denom in gyro_axes:
-        if sens_denom == 0 or speed_2x == 0:
-            gyro_dps.append(0.0)
+    for raw_v, raw_bias, plus_v, minus_v in gyro_axes:
+        plus_delta = plus_v - raw_bias
+        minus_delta = minus_v - raw_bias
+        sens_denom = abs(plus_delta) + abs(minus_delta)
+        if speed_p <= 0 or speed_m <= 0 or speed_2x <= 0 or plus_delta * minus_delta >= 0:
+            gyro_dps.append(raw_v * DEFAULT_GYRO_SCALE_DPS_PER_LSB)
         else:
-            gyro_dps.append((raw_v - bias) * (speed_2x / sens_denom))
+            # Linux 6.3+ hid-playstation.c: firmware already zero-biases streamed gyro (bias=0)
+            gyro_dps.append(raw_v * (speed_2x / sens_denom))
 
     accel_axes = (
         (raw_accel[0], ax_p, ax_m),
@@ -307,8 +333,8 @@ def _oracle_calibrate_imu_linux(
     accel_g: list[float] = []
     for raw_v, plus_v, minus_v in accel_axes:
         range_2g = plus_v - minus_v
-        if range_2g == 0:
-            accel_g.append(0.0)
+        if range_2g <= 0:
+            accel_g.append(raw_v * DEFAULT_ACCEL_SCALE_G_PER_LSB)
         else:
             bias_a = plus_v - (range_2g / 2.0)
             accel_g.append((raw_v - bias_a) * (2.0 / range_2g))
@@ -350,7 +376,6 @@ class TestIndependentCrc32Oracle:
             assert compute_bt_input_crc32(body) == _oracle_bt_hidp_crc32(0xA1, body)
             assert compute_bt_output_crc32(body) == _oracle_bt_hidp_crc32(0xA2, body)
             assert compute_bt_feature_get_crc32(body) == _oracle_bt_hidp_crc32(0xA3, body)
-            assert compute_bt_feature_set_crc32(body) == _oracle_bt_hidp_crc32(0x53, body)
             assert compute_bt_crc32(body, BT_CRC_SEED_OUTPUT) == _oracle_bt_hidp_crc32(0xA2, body)
 
         # Sliced memoryview and bytearray immutability
@@ -464,8 +489,6 @@ class TestIndependentCrc32Oracle:
                 compute_bt_output_crc32(bad_any)
             with pytest.raises(TypeError):
                 compute_bt_input_crc32(bad_any)
-            with pytest.raises(TypeError):
-                compute_bt_feature_set_crc32(bad_any)
             with pytest.raises(TypeError):
                 compute_bt_feature_get_crc32(bad_any)
             with pytest.raises(TypeError):
@@ -1555,11 +1578,17 @@ class TestInputReportsIndependentOracle:
         pkt_bad = parse_bt_input_report(bad_mic, verify_crc=False)
         assert isinstance(pkt_bad, BtMicPacket) and pkt_bad.crc_valid is False
 
-        # Unknown subtypes 0x03..0x0F rejected even with valid CRC
-        for bad_sub in range(0x03, 0x10):
-            unk = _oracle_sign_bt_report(0xA1, bytes([0x31, bad_sub]) + bytes(72))
-            with pytest.raises(ValueError, match="subtype"):
-                parse_bt_input_report(unk, verify_crc=True)
+        # Linux hid-playstation.c: CRC-valid BT 0x31 with low-nibble flags 0x03..0x0F parses as
+        # gameplay InputState (never silently drops real hardware packets).
+        for sub_flag in range(0x03, 0x10):
+            gp_body = bytearray(74)
+            gp_body[0] = 0x31
+            gp_body[1] = 0x40 | sub_flag
+            gp_body[2:65] = common
+            gp_body[3] = 44
+            gp_pkt = _oracle_sign_bt_report(0xA1, gp_body)
+            gp_st = parse_bt_input_report(gp_pkt, verify_crc=True)
+            assert isinstance(gp_st, InputState) and gp_st.lx == 177 and gp_st.ly == 44
 
         # Oversized USB & BT buffers accepted cleanly
         assert parse_usb_input_report(self._wrap_usb(common) + bytes(16)).lx == 177
@@ -1667,15 +1696,11 @@ class TestInputReportsIndependentOracle:
         # Unreleased export regression: caller bytearray remains resizable inside except blocks
         bad_bt_crc = bytearray(bt_pkt + bytes(8))
         bad_bt_crc[10] ^= 0xFF
-        bad_bt_sub = bytearray(
-            _oracle_sign_bt_report(0xA1, bytes([0x31, 0x09]) + bytes(72))
-        )
         export_cases: list[tuple[Any, bytearray]] = [
             (parse_usb_input_report, bytearray(b"\x01" + bytes(10))),
             (parse_bt_compat_input_report, bytearray(b"\x01" + bytes(5))),
             (parse_bt_input_report, bytearray(b"\x31" + bytes(10))),
             (parse_bt_input_report, bad_bt_crc),
-            (parse_bt_input_report, bad_bt_sub),
             (parse_feature_firmware_info, bytearray(b"\x20" + bytes(10))),
             (parse_feature_pairing_info, bytearray(b"\x09" + bytes(5))),
             (validate_raw_trigger_block, bytearray(b"\xfc" + bytes(10))),
@@ -1739,13 +1764,15 @@ class TestInputReportsIndependentOracle:
         calls = 0
 
         def _counting_verify(
-            data: bytes | bytearray | memoryview, seed: int = BT_CRC_SEED_INPUT
+            data: bytes | bytearray | memoryview,
+            frame_size: int,
+            seed: int = BT_CRC_SEED_INPUT,
         ) -> bool:
             nonlocal calls
             calls += 1
-            return verify_bt_crc32(data, seed)
+            return verify_bt_frame_crc32(data, frame_size, seed)
 
-        monkeypatch.setattr(reports_mod, "verify_bt_crc32", _counting_verify)
+        monkeypatch.setattr(reports_mod, "verify_bt_frame_crc32", _counting_verify)
         bt_gp = self._wrap_bt_gameplay(bytearray(63), subtype=0x01)
         res_gp = parse_bt_input_report(bt_gp, verify_crc=False)
         assert isinstance(res_gp, InputState)
@@ -1768,9 +1795,10 @@ class TestInputReportsIndependentOracle:
 @pytest.mark.unit
 class TestFeatureReportsIndependentSpec:
     def test_feature_0x05_41b_and_64b_crc32_and_analytical_imu_calibration_math(self) -> None:
-        # Build synthetic 41B and 64B DualSense Feature 0x05 reports with known factory constants
-        # Gyro speed_2x = 540 + 540 = 1080 deg/s across +/-10800 LSB => 0.1 deg/s per LSB
-        # Accel range_2g = 8192 - (-8192) = 16384 LSB => 8192 LSB/g
+        # Build synthetic 41B and 64B DualSense Feature 0x05 reports and verify production
+        # parse_feature_calibration + calibrate_input_state directly against Linux 6.3+ oracle:
+        # Gyro speed_2x = 540 + 540 = 1080 deg/s across |5410-10|+|-5390-10| = 10800 -> 0.1 dps/LSB
+        # Runtime gyro_bias MUST be (0.0, 0.0, 0.0) because DualSense firmware already zero-biases!
         for size in (41, 64):
             f05 = _oracle_build_feature_0x05_calibration(
                 gyro_bias=(10, -20, 30),
@@ -1793,20 +1821,60 @@ class TestFeatureReportsIndependentSpec:
                 flipped[idx] ^= 0x01
                 assert verify_bt_crc32(flipped, seed=BT_CRC_SEED_FEATURE_GET) is False
 
-            # Analytical calibration verification (deg/s & g)
-            gyro_dps, accel_g = _oracle_calibrate_imu_linux(
-                f05,
-                raw_gyro=(1010, -520, 30),  # (1000, -500, 0) * 0.1 = (100.0, -50.0, 0.0) deg/s
-                raw_accel=(8292, -100, -8192),  # (+1.0g, 0.0g, -1.0g)
-            )
-            assert math.isclose(gyro_dps[0], 100.0, abs_tol=1e-9)
-            assert math.isclose(gyro_dps[1], -50.0, abs_tol=1e-9)
-            assert math.isclose(gyro_dps[2], 0.0, abs_tol=1e-9)
-            assert math.isclose(accel_g[0], 1.0, abs_tol=1e-9)
-            assert math.isclose(accel_g[1], 0.0, abs_tol=1e-9)
-            assert math.isclose(accel_g[2], -1.0, abs_tol=1e-9)
+            cal = parse_feature_calibration(f05, verify_bt_crc=True)
+            assert cal.is_valid is True
+            assert cal.gyro_bias == (0.0, 0.0, 0.0)
+            assert cal.raw_gyro_bias == (10, -20, 30)
 
-        # Zero-denominator safety: corrupted/zeroed factory EEPROM (plus == minus or speed == 0)
+            # Stationary gyro=(0,0,0) with non-zero factory raw_bias MUST output 0.0 deg/s!
+            stationary = calibrate_input_state(
+                InputState(gyro=(0, 0, 0), accel=(100, -100, 0)), cal
+            )
+            assert stationary.calibrated is True
+            assert stationary.gyro_dps == (0.0, 0.0, 0.0)
+            assert stationary.accel_g == (0.0, 0.0, 0.0)
+
+            # Active motion sample matches Linux 6.3+ oracle directly through production code
+            sample = calibrate_input_state(
+                InputState(gyro=(1000, -500, 250), accel=(8292, -100, -8192)), cal
+            )
+            exp_gyro, exp_accel = _oracle_calibrate_imu_linux(
+                f05, raw_gyro=(1000, -500, 250), raw_accel=(8292, -100, -8192)
+            )
+            for got, exp in zip(sample.gyro_dps, exp_gyro, strict=True):
+                assert math.isclose(got, exp, abs_tol=1e-9)
+            for got, exp in zip(sample.accel_g, exp_accel, strict=True):
+                assert math.isclose(got, exp, abs_tol=1e-9)
+            assert math.isclose(sample.gyro_dps[0], 100.0, abs_tol=1e-9)
+            assert math.isclose(sample.gyro_dps[1], -50.0, abs_tol=1e-9)
+            assert math.isclose(sample.gyro_dps[2], 25.0, abs_tol=1e-9)
+            assert math.isclose(sample.accel_g[0], 1.0, abs_tol=1e-9)
+            assert math.isclose(sample.accel_g[1], 0.0, abs_tol=1e-9)
+            assert math.isclose(sample.accel_g[2], -1.0, abs_tol=1e-9)
+
+        # Inverted gyro spans with non-zero raw_bias (Linux 6.3+ abs denom + bias=0)
+        f05_inv = _oracle_build_feature_0x05_calibration(
+            gyro_bias=(50, -75, 120),
+            gyro_pitch_pm=(-5350, 5450),
+            gyro_yaw_pm=(-5475, 5325),
+            gyro_roll_pm=(-5280, 5520),
+            gyro_speed_pm=(540, 540),
+            accel_x_pm=(8192, -8192),
+            accel_y_pm=(8192, -8192),
+            accel_z_pm=(8192, -8192),
+            total_size=41,
+            sign_bt_crc=True,
+        )
+        cal_inv = parse_feature_calibration(f05_inv, verify_bt_crc=True)
+        assert cal_inv.is_valid is True and cal_inv.gyro_bias == (0.0, 0.0, 0.0)
+        st_inv = calibrate_input_state(InputState(gyro=(0, 0, 0)), cal_inv)
+        assert st_inv.gyro_dps == (0.0, 0.0, 0.0)
+        act_inv = calibrate_input_state(InputState(gyro=(100, -200, 300)), cal_inv)
+        assert math.isclose(act_inv.gyro_dps[0], 10.0, abs_tol=1e-9)
+        assert math.isclose(act_inv.gyro_dps[1], -20.0, abs_tol=1e-9)
+        assert math.isclose(act_inv.gyro_dps[2], 30.0, abs_tol=1e-9)
+
+        # Zero-denominator safety: corrupted/zeroed factory EEPROM falls back safely in production
         f05_zero = _oracle_build_feature_0x05_calibration(
             gyro_bias=(5, 5, 5),
             gyro_pitch_pm=(100, 100),  # denom == 0!
@@ -1819,12 +1887,15 @@ class TestFeatureReportsIndependentSpec:
             total_size=41,
             sign_bt_crc=True,
         )
-        gyro_safe, accel_safe = _oracle_calibrate_imu_linux(
-            f05_zero, raw_gyro=(1000, -1000, 500), raw_accel=(4096, -4096, 8192)
+        cal_zero = parse_feature_calibration(f05_zero, verify_bt_crc=True)
+        assert cal_zero.is_valid is False
+        smp_zero = calibrate_input_state(
+            InputState(gyro=(160, -320, 0), accel=(8192, -8192, 0)), cal_zero
         )
-        assert gyro_safe == (0.0, 0.0, 0.0)
-        assert accel_safe == (0.0, 0.0, 0.0)
-        assert all(math.isfinite(v) for v in (*gyro_safe, *accel_safe))
+        assert smp_zero.calibrated is False
+        assert smp_zero.gyro_dps == (10.0, -20.0, 0.0)
+        assert smp_zero.accel_g == (1.0, -1.0, 0.0)
+        assert all(math.isfinite(v) for v in (*smp_zero.gyro_dps, *smp_zero.accel_g))
 
         # §4.7: Real Sony 41B wire Feature 0x05 inside 64B Windows HID buffer ([0:37]->[37:41] CRC)
         f05_41 = _oracle_build_feature_0x05_calibration(
@@ -1843,18 +1914,20 @@ class TestFeatureReportsIndependentSpec:
         assert len(f05_41_in_64) == 64
         assert f05_41_in_64[37:41] == _oracle_u32_le(_oracle_bt_hidp_crc32(0xA3, f05_41_in_64[:37]))
         assert f05_41_in_64[41:64] == bytes(23)
-        assert verify_bt_crc32(f05_41_in_64[:41], seed=BT_CRC_SEED_FEATURE_GET) is True
-        assert verify_bt_crc32(memoryview(f05_41_in_64)[:41], seed=BT_CRC_SEED_FEATURE_GET) is True
-        assert verify_bt_crc32(f05_41_in_64, seed=BT_CRC_SEED_FEATURE_GET) is False
+        cal_win = parse_feature_calibration(f05_41_in_64, verify_bt_crc=True)
+        assert cal_win.is_valid is True and cal_win.gyro_bias == (0.0, 0.0, 0.0)
+        smp_win = calibrate_input_state(
+            InputState(gyro=(1000, -500, 0), accel=(8292, -100, -8192)), cal_win
+        )
+        assert math.isclose(smp_win.gyro_dps[0], 100.0, abs_tol=1e-9)
+        assert math.isclose(smp_win.gyro_dps[1], -50.0, abs_tol=1e-9)
+        assert math.isclose(smp_win.gyro_dps[2], 0.0, abs_tol=1e-9)
+        assert math.isclose(smp_win.accel_g[0], 1.0, abs_tol=1e-9)
         for idx in range(41):
             flipped = bytearray(f05_41_in_64)
             flipped[idx] ^= 0x01
-            assert verify_bt_crc32(memoryview(flipped)[:41], seed=BT_CRC_SEED_FEATURE_GET) is False
-        g_win, a_win = _oracle_calibrate_imu_linux(
-            f05_41_in_64, raw_gyro=(1010, -520, 30), raw_accel=(8292, -100, -8192)
-        )
-        assert math.isclose(g_win[0], 100.0, abs_tol=1e-9)
-        assert math.isclose(a_win[0], 1.0, abs_tol=1e-9)
+            with pytest.raises(ValueError):
+                parse_feature_calibration(flipped, verify_bt_crc=True)
 
     def test_feature_0x20_firmware_info_offsets_strings_and_malformed_guards(self) -> None:
         raw = bytearray(64)
@@ -2461,3 +2534,161 @@ class TestAdaptiveTriggersIndependentOracle:
         for kw in bad_int_fields:
             with pytest.raises(TypeError):
                 TriggerEffect(**kw)
+
+
+@pytest.mark.unit
+class TestWave1ProtocolHardeningRegressions:
+    def test_zero_flash_minimal_surface_no_feature_set_signer_or_binding(self) -> None:
+        assert not hasattr(crc32_mod, "compute_bt_feature_set_crc32")
+        api_src = inspect.getsource(win32_api_mod)
+        hid_src = inspect.getsource(win32_hid_mod)
+        for forbidden in (
+            "HidD_SetFeature",
+            "IOCTL_HID_SET_FEATURE",
+            "0x000B0191",
+            "HidD_GetFeature",
+        ):
+            assert forbidden not in api_src
+            assert forbidden not in hid_src
+
+    def test_pairing_info_zero_pii_repr_and_firmware_control_char_stripping(self) -> None:
+        info = PairingInfo(mac_address="11:22:33:44:55:66", host_mac_address="AA:BB:CC:DD:EE:FF")
+        rendered = repr(info)
+        assert "11:22:33:**:**:66" in rendered
+        assert "AA:BB:CC:**:**:FF" in rendered
+        assert "44:55" not in rendered
+        assert "DD:EE" not in rendered
+
+        assert mask_mac_address("") == ""
+        assert mask_mac_address("   ") == ""
+        assert mask_mac_address("aa-bb-cc-dd-ee-ff") == "AA:BB:CC:**:**:FF"
+        assert mask_mac_address("not-a-valid-mac") == "<redacted>"
+        assert strip_control_chars("\x1b[31mRed\x1b[0m\x07\r\n\x7f\x9bOK") == "RedOK"
+
+        dirty_fw = bytearray(64)
+        dirty_fw[0] = 0x20
+        dirty_fw[1:12] = b"\x1b[31mSep21\x07"
+        dirty_fw[12:20] = b"\x01\x0212:34\x7f\x0a"
+        fw = parse_feature_firmware_info(dirty_fw)
+        assert fw.build_date == "Sep21"
+        assert fw.build_time == "12:34"
+
+    def test_feature_0x09_and_0x20_bt_crc_verification_and_shared_helpers(self) -> None:
+        raw_09_body = bytearray(16)
+        raw_09_body[0] = 0x09
+        raw_09_body[1:7] = bytes([0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+        raw_09_body[10:16] = bytes([0x06, 0x05, 0x04, 0x03, 0x02, 0x01])
+        signed_09 = _oracle_sign_bt_report(0xA3, raw_09_body)
+        assert parse_feature_pairing_info(signed_09, verify_bt_crc=True).mac_address == (
+            "11:22:33:44:55:66"
+        )
+        assert (
+            parse_feature_pairing_info(signed_09 + bytes(44), verify_bt_crc=True).mac_address
+            == "11:22:33:44:55:66"
+        )
+        bad_09 = bytearray(signed_09)
+        bad_09[5] ^= 0x01
+        with pytest.raises(ValueError, match="CRC-32"):
+            parse_feature_pairing_info(bad_09, verify_bt_crc=True)
+        with pytest.raises(TypeError, match="verify_bt_crc"):
+            parse_feature_pairing_info(signed_09, verify_bt_crc=cast(Any, 1))
+
+        raw_20_body = bytearray(60)
+        raw_20_body[0] = 0x20
+        raw_20_body[1:12] = b"Oct 10 2024"
+        signed_20 = _oracle_sign_bt_report(0xA3, raw_20_body)
+        assert (
+            parse_feature_firmware_info(signed_20, verify_bt_crc=True).build_date == "Oct 10 2024"
+        )
+        assert parse_feature_firmware_info(
+            signed_20 + bytes(16), verify_bt_crc=True
+        ).build_date == "Oct 10 2024"
+        bad_20 = bytearray(signed_20)
+        bad_20[10] ^= 0x80
+        with pytest.raises(ValueError, match="CRC-32"):
+            parse_feature_firmware_info(bad_20, verify_bt_crc=True)
+        with pytest.raises(TypeError, match="verify_bt_crc"):
+            parse_feature_firmware_info(signed_20, verify_bt_crc=cast(Any, "yes"))
+
+        assert verify_bt_frame_crc32(b"\x31\x00", 78) is False
+        assert extract_bt_feature_report(b"\x05" * 10, 41) is None
+        with pytest.raises(ValueError, match=">= 5"):
+            verify_bt_frame_crc32(signed_09, 4)
+        with pytest.raises(ValueError, match=">= 5"):
+            extract_bt_feature_report(signed_09, 4)
+
+    def test_output_command_haptic_lpf_flag_and_validation(self) -> None:
+        cmd = OutputCommand(haptic_lpf=True, motor_power_reduction=0)
+        usb = build_usb_output_report(cmd)
+        assert usb[2] & int(ValidFlag1.HAPTIC_LPF)
+        assert usb[2] & int(ValidFlag1.MOTOR_POWER_REDUCTION)
+        bt31 = build_bt_output_report(cmd, seq=2, report_id=0x31)
+        assert bt31[4] & int(ValidFlag1.HAPTIC_LPF)
+        bt32 = build_bt_output_report(cmd, seq=3, report_id=0x32, include_state=True)
+        assert bt32[5] & int(ValidFlag1.HAPTIC_LPF)
+        with pytest.raises(TypeError, match="haptic_lpf"):
+            OutputCommand(haptic_lpf=cast(Any, 1))
+
+    def test_honest_edge_telemetry_and_single_snapshot_crc_toctou_safety(self) -> None:
+        std = decode_edge_telemetry(InputState(buttons_2=0xFF), pid=DUALSENSE_PID)
+        assert std == EdgeTelemetryState()
+        assert std.is_edge is False and std.active_profile_slot is None
+        assert std.left_trigger_stop == "unknown" and std.right_trigger_stop == "unknown"
+
+        edge = decode_edge_telemetry(
+            InputState(
+                buttons_2=EDGE_BUTTONS2_FN_L
+                | EDGE_BUTTONS2_FN_R
+                | EDGE_BUTTONS2_PADDLE_LEFT
+                | EDGE_BUTTONS2_PADDLE_RIGHT
+            ),
+            pid=DUALSENSE_EDGE_PID,
+            raw_report=b"\x01" + b"\xff" * 63,
+        )
+        assert edge.is_edge is True
+        assert edge.fn_left and edge.fn_right and edge.paddle_left and edge.paddle_right
+        assert edge.active_profile_slot is None
+        assert edge.left_trigger_stop == "unsupported"
+        assert edge.right_trigger_stop == "unsupported"
+
+        # Single-snapshot TOCTOU safety on concurrent mutating bytearray across CRC & parse
+        body = bytearray(b"\x31\x01" + bytes(72))
+        stop = threading.Event()
+
+        def _flipper() -> None:
+            i = 0
+            while not stop.is_set():
+                body[10] = i & 0xFF
+                i += 1
+                if i % 64 == 0:
+                    time.sleep(0)
+
+        t = threading.Thread(target=_flipper)
+        t.start()
+        try:
+            for _ in range(150):
+                signed = append_bt_crc32(body, seed=BT_CRC_SEED_INPUT)
+                assert verify_bt_crc32(signed, seed=BT_CRC_SEED_INPUT) is True
+        finally:
+            stop.set()
+            t.join(2.0)
+
+        # Concurrent shrink on mutable bytearray in verify_bt_crc32 never raises struct.error
+        shrink_ba = bytearray(_oracle_sign_bt_report(0xA1, bytes([0x31, 0x01]) + bytes(72)))
+        orig_len = len(shrink_ba)
+        stop2 = threading.Event()
+
+        def _shrinker() -> None:
+            while not stop2.is_set():
+                shrink_ba[:] = shrink_ba[:2]
+                shrink_ba.extend(bytes(orig_len - 2))
+
+        t2 = threading.Thread(target=_shrinker)
+        t2.start()
+        try:
+            for _ in range(150):
+                res = verify_bt_crc32(shrink_ba, seed=BT_CRC_SEED_INPUT)
+                assert isinstance(res, bool)
+        finally:
+            stop2.set()
+            t2.join(2.0)

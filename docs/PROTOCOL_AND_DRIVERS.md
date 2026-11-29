@@ -25,8 +25,8 @@
 | `7` | 1 | `seq` | Счётчик пакетов `0..255` |
 | `8` | 1 | `buttons_0` | Младший ниббл `0..7` = D-Pad (N, NE, E, SE, S, SW, W, NW; `8` = центр); биты `4..7`: Square (`0x10`), Cross (`0x20`), Circle (`0x40`), Triangle (`0x80`) |
 | `9` | 1 | `buttons_1` | `0x01` L1, `0x02` R1, `0x04` L2 digital, `0x08` R2 digital, `0x10` Create, `0x20` Options, `0x40` L3, `0x80` R3 |
-| `10` | 1 | `buttons_2` | `0x01` PS, `0x02` Touchpad Click, `0x04` Mute; DualSense Edge: `0x10` FnL, `0x20` FnR, `0x40` BLP, `0x80` BRP |
-| `16..21` | 6 | `gyro_x, y, z` | 3 × `int16` LE (угловая скорость) |
+| `10` | 1 | `buttons_2` | `0x01` PS, `0x02` Touchpad Click, `0x04` Mute; DualSense Edge (`0x0DF2`): `0x10` FnL, `0x20` FnR, `0x40` BLP, `0x80` BRP *(авторитетные поля Edge; 3-позиционные задние ограничители курков Edge — чисто механические и не передаются в стандартных входных отчётах `0x01`/`0x31`)* |
+| `16..21` | 6 | `gyro_x, y, z` | 3 × `int16` LE (угловая скорость; уже откалибрована по нулевому смещению в прошивке — см. §2.3) |
 | `22..27` | 6 | `accel_x, y, z` | 3 × `int16` LE (акселерометр) |
 | `28..31` | 4 | `sensor_ts` | `uint32` LE, тики по 0.33 мкс |
 | `32` | 1 | `temperature` | `int8` |
@@ -41,10 +41,17 @@
 | Смещение | Размер | Поле | Описание |
 | --- | --- | --- | --- |
 | `0` | 1 | `report_id` | `0x31` |
-| `1` | 1 | `flags` | `buf[1] & 0x0F == 0x01` — игровой отчёт; `buf[1] & 0x0F == 0x02` — пакет BT-микрофона |
-| `2..64` *(при `0x01`)* | 63 | `gameplay_payload` | Зеркально повторяет USB `buf[1..63]` |
+| `1` | 1 | `flags` | `buf[1] & 0x0F == 0x02` — пакет BT-микрофона (активен только после vendor audio-init); `0x00`/`0x01` и прочие валидные флаги младшего ниббла трактуются как игровой отчёт (в соответствии с Linux `hid-playstation.c`, без отбрасывания CRC-валидных кадров) |
+| `2..64` *(игровой отчёт)* | 63 | `gameplay_payload` | Зеркально повторяет USB `buf[1..63]` |
 | `3..73` *(при `0x02`)* | 71 | `mic_opus_frame` | 71 байт mono Opus @ 48 кГц (кадр 10 мс = 480 сэмплов) |
 | `74..77` | 4 | `crc32` | IEEE 802.3 CRC-32 LE с префиксом `0xA1` (pre-seed `0x73D37CF3`) по `buf[0..73]` |
+
+### 2.3 Feature Report `0x05` (Калибровка IMU, 41 байт)
+
+- Формула гироскопа соответствует mainline **Linux 6.3+ `drivers/hid/hid-playstation.c`**:
+  - `sens_denom = abs(plus - raw_bias) + abs(minus - raw_bias)`, `scale = (speed_plus + speed_minus) / sens_denom`
+  - **Смещение в рантайме `gyro_bias = 0.0`**, так как прошивка DualSense уже компенсирует заводской `raw_bias` в потоковых отсчётах гироскопа (`gyro = 0` в покое даёт `0.0 °/с`).
+- Акселерометр: `range_2g = plus - minus`, `bias = (plus + minus) / 2.0`, `scale = 2.0 / range_2g`.
 
 ---
 
@@ -52,7 +59,8 @@
 
 ### 3.1 Общий 47-байтный блок `common[0..46]`
 
-В **USB `0x02` (48 байт)** блок расположен по смещению `buf[1..47]`.  
+В **USB `0x02`** блок расположен по смещению `buf[1..47]`: дескриптор Windows HID использует **48 байт** (`1B report_id + 47B common`), тогда как Linux `hid-playstation.c` описывает структуру с `reserved[15]` (**63 байта** всего). При `Caps.OutputReportByteLength > 48` (например `64` байта) Windows `Win32HidTransport` дополняет буфер нулями до длины дескриптора.
+
 В **Bluetooth `0x31` (78 байт)** `buf[0] = 0x31`, `buf[1] = (seq & 0x0F) << 4`, `buf[2] = 0x10` (TLV-тег состояния), `buf[3..49] = common[0..46]`, `buf[50..73] = 0`, `buf[74..77] = CRC-32 LE`.
 
 | `common[i]` | USB `buf[i+1]` | Поле | Биты / значения |
@@ -71,7 +79,7 @@
 | `21..31` | `22..32` | `l2_trigger[11]` | Блок эффекта левого триггера (опкод + 10 байт параметров) |
 | `36` | `37` | `motor_reduction` | Младший ниббл = ослабление rumble (`0..7`), старший = ослабление триггеров (`0..7`) |
 | `37` | `38` | `audio_control2` | Усиление динамика / beamforming |
-| `38` | `39` | `valid_flag2` | `0x02` Lightbar Setup Control, `0x04` Compatible Vibration 2 |
+| `38` | `39` | `valid_flag2` | `0x01` LED Brightness Control (`LED_BRIGHTNESS_CONTROL`), `0x02` Lightbar Setup Control, `0x04` Compatible Vibration 2 |
 | `41` | `42` | `lightbar_setup` | `0x01` Light On (fade-in анимация), `0x02` Light Out (одноразовое отключение BT-анимации старта per `hid-playstation.c`; не выставлять `0x01` при обычных RGB-обновлениях!) |
 | `42` | `43` | `led_brightness` | `0x00` High, `0x01` Medium, `0x02` Low |
 | `43` | `44` | `player_leds` | 5-битная маска `0x01..0x1F` + `0x20` мгновенное переключение без плавности |
@@ -102,7 +110,7 @@
   - `0x12` → **`0x92 0x40`** — **BT-хаптика**: `64` байта = `32` стерео-сэмпла `int8` @ **3 кГц**
   - `0x13` → **`0x93 0xC8`** — **динамик**: `200` байт CBR Opus (с ресемплингом 16:15 `512 → 480` сэмплов на 10 мс кадр @ 48 кГц)
   - `0x16` → **`0x96 0xC8`** — **гарнитура** (`headset`, `200` байт CBR Opus)
-  - *(Примечание Windows HID: `WriteFile` на BT HID требует буфер длиной не менее `Caps.OutputReportByteLength` — обычно `547` байт, с нулевым дополнением после `0x31` CRC.)*
+  - *(Примечание Windows HID: `WriteFile` на BT HID требует буфер длиной не менее `Caps.OutputReportByteLength` — обычно `547` байт, с нулевым дополнением после `0x31`/`0x32` CRC; при `len(raw) > Caps.OutputReportByteLength` выполняется fail-fast `OSError`. По контракту WDK `IOCTL_HID_WRITE_REPORT`, минидрайверы `hidbth.sys`/`hidusb.sys` могут возвращать в `GetOverlappedResult` фактическую длину переданного отчёта (`78`, `142` или `48`), а не размер дополненного буфера (`547`/`64`), поэтому успешной считается запись в диапазоне `len(raw) <= n_written <= len(tx_bytes)`. Загрузка системных DLL `setupapi.dll`/`kernel32.dll`/`hid.dll` выполняется строго с флагом `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x00000800`) для защиты от DLL side-loading `CWE-427`.)*
 
 **IEEE 802.3 CRC-32 префиксы (HIDP Transaction Header):**
 

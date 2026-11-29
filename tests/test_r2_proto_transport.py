@@ -27,9 +27,14 @@ from dualsense_bridge.protocol.constants import (
     LedBrightness,
 )
 from dualsense_bridge.transport import MockDualSenseTransport, open_transport
+from dualsense_bridge.transport._win32_api import (
+    _ORPHANED_IRP_PINS,
+    _Overlapped,
+    _Win32HidLibs,
+)
 from dualsense_bridge.transport._win32_enum import _enumerate_dualsense_with_libs
 from dualsense_bridge.transport.base import DeviceInfo
-from dualsense_bridge.transport.win32_hid import Win32HidTransport, _Overlapped, _Win32HidLibs
+from dualsense_bridge.transport.win32_hid import Win32HidTransport
 
 _BAD_TRIG = frozenset({0x01, 0x02, 0x06, 0x11, 0x12, 0xFC, 0xFD, 0xFE})
 _OK_TRIG = frozenset({0x05, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27})
@@ -93,8 +98,9 @@ def _assert_wire_frame_safe(frame: bytes, *, is_bt: bool) -> None:
 
 
 class _FakeK32:
-    def __init__(self, *, handle_seq: list[int] | None = None) -> None:
+    def __init__(self, *, handle_seq: list[int] | None = None, out_cap: int = 0) -> None:
         self._lock, self._seq, self._next_h = threading.Lock(), deque(handle_seq or []), 0x1000
+        self.out_cap = out_cap
         self.open_handles: set[int] = set()
         self.closed_handles, self.double_closes = list[int](), list[int]()
         self.seen_handles, self.get_ol_waits = list[int](), list[bool]()
@@ -103,9 +109,11 @@ class _FakeK32:
         self.ioctl_calls = self.write_err = self.ioctl_err = self.wait_result = 0
         self.pending_irp_active = self.handle_closed_during_io = False
         self.write_pending = self.ioctl_pending = False
+        self.write_reported_len: int | None = None
         self.read_queue: deque[tuple[bytes, int]] = deque()
         self.written, self.feature_map = list[bytes](), {0x05: _make_bt_calib_05()}
-        self._pend: tuple[str, Any, int, bytes, int] = ("", None, 0, b"", 0)
+        # Per-OVERLAPPED address state: (kind, ptr, sz, data, err, is_sync)
+        self._ol_state: dict[int, tuple[str, Any, int, bytes, int, bool]] = {}
         self.on_wait: Callable[[int, int], int] | None = None
         self.on_get_ol: Callable[[int, Any, Any, bool], bool] | None = None
         self.on_cancel: Callable[[int, Any], bool] | None = None
@@ -130,23 +138,46 @@ class _FakeK32:
             ctypes.memmove(ctypes.addressof(ptr._obj), data, n)
         np._obj.value = n
         return True
+    @staticmethod
+    def _ol_key(ol_p: Any) -> int:
+        return int(ctypes.addressof(ol_p._obj))
     def _xfer(
-        self, kind: str, h: int, ptr: Any, sz: int, np: Any, data: bytes, err: int, pend: bool
+        self,
+        kind: str,
+        h: int,
+        ptr: Any,
+        sz: int,
+        np: Any,
+        ol_p: Any,
+        data: bytes,
+        err: int,
+        pend: bool,
     ) -> bool:
+        assert np is None, "MSDN R2-05: lpNumberOfBytes* must be NULL for overlapped I/O"
+        assert ol_p is not None
         if not self._open_ok(h):
             return False
+        if kind == "write" and self.out_cap > 0 and sz > self.out_cap:
+            self.last_error = 87
+            return False
+        key = self._ol_key(ol_p)
         if pend:
             self.pending_irp_active, self.last_error = True, 997
-            self._pend = (kind, ptr, sz, data, err)
+            self._ol_state[key] = (kind, ptr, sz, data, err, False)
             return False
         if err:
             self.last_error = err
             return False
         if kind == "write":
             self.written.append(data)
-            np._obj.value = sz
+            reported = sz if self.write_reported_len is None else self.write_reported_len
+            self._ol_state[key] = (kind, None, reported, data, 0, True)
             return True
-        return self._copy(ptr, data, sz, np)
+        n = min(len(data), sz)
+        if n:
+            ctypes.memmove(ctypes.addressof(ptr._obj), data, n)
+        self._ol_state[key] = (kind, ptr, n, data, 0, True)
+        return True
     def CloseHandle(self, h: int) -> bool:
         return self.on_close(h) if self.on_close else self.default_close(h)
     def default_close(self, h: int) -> bool:
@@ -163,25 +194,31 @@ class _FakeK32:
         with self._lock:
             self.reset_calls += 1
             return self._open_ok(ev)
-    def ReadFile(self, h: int, bp: Any, sz: int, np: Any, _ol: Any) -> bool:
+    def ReadFile(self, h: int, bp: Any, sz: int, np: Any, ol_p: Any) -> bool:
         with self._lock:
             self.read_calls += 1
             data, err = self.read_queue.popleft() if self.read_queue else (b"", 997)
-            return self._xfer("read", h, bp, sz, np, data, 0 if err == 997 else err, err == 997)
-    def WriteFile(self, h: int, tx: Any, sz: int, np: Any, _ol: Any) -> bool:
+            return self._xfer(
+                "read", h, bp, sz, np, ol_p, data, 0 if err == 997 else err, err == 997
+            )
+    def WriteFile(self, h: int, tx: Any, sz: int, np: Any, ol_p: Any) -> bool:
         if self.on_write_entry:
             self.on_write_entry()
         with self._lock:
             self.write_calls += 1
             raw = bytes(tx.raw[:sz])
-            return self._xfer("write", h, None, sz, np, raw, self.write_err, self.write_pending)
+            return self._xfer(
+                "write", h, None, sz, np, ol_p, raw, self.write_err, self.write_pending
+            )
     def DeviceIoControl(
-        self, h: int, _c: int, _i: Any, _in: int, op: Any, on: int, rp: Any, _ol: Any
+        self, h: int, _c: int, _i: Any, _in: int, op: Any, on: int, rp: Any, ol_p: Any
     ) -> bool:
         with self._lock:
             self.ioctl_calls += 1
             data = self.feature_map.get(int(op._obj[0]), b"")
-            return self._xfer("ioctl", h, op, on, rp, data, self.ioctl_err, self.ioctl_pending)
+            return self._xfer(
+                "ioctl", h, op, on, rp, ol_p, data, self.ioctl_err, self.ioctl_pending
+            )
     def WaitForSingleObject(self, ev: int, tmo: int) -> int:
         with self._lock:
             self._open_ok(ev)
@@ -196,24 +233,34 @@ class _FakeK32:
         with self._lock:
             self.seen_handles.append(h)
             self.get_ol_waits.append(w)
-        return self.on_get_ol(h, ol_p, np, w) if self.on_get_ol else self.finish_ol(np, w)
-    def finish_ol(self, np: Any, wait: bool) -> bool:
+        return (
+            self.on_get_ol(h, ol_p, np, w)
+            if self.on_get_ol
+            else self.finish_ol(ol_p, np, w)
+        )
+    def finish_ol(self, ol_p: Any, np: Any, wait: bool) -> bool:
         with self._lock:
+            key = self._ol_key(ol_p)
+            state = self._ol_state.pop(key, ("", None, 0, b"", 0, False))
+            kind, bp, sz, data, err, is_sync = state
+            if is_sync:
+                np._obj.value = sz
+                return True
             self.pending_irp_active = False
-            kind, bp, sz, data, err = self._pend
             if err or wait:
                 self.last_error = err or 995
                 return False
             if kind in ("read", "ioctl"):
                 return self._copy(bp, data, sz, np)
             self.written.append(data)
-            np._obj.value = sz
+            np._obj.value = sz if self.write_reported_len is None else self.write_reported_len
             return True
 def _make_libs(
     *, in_l: int = 64, out_l: int = 48, feat_l: int = 64,
     paths: list[str] | None = None, handle_seq: list[int] | None = None, dev_info_h: int = 0x7000,
 ) -> tuple[_Win32HidLibs, list[int], _FakeK32, list[int]]:
-    k32, hid_seen, di_seen = _FakeK32(handle_seq=handle_seq), list[int](), list[int]()
+    k32 = _FakeK32(handle_seq=handle_seq, out_cap=out_l)
+    hid_seen, di_seen = list[int](), list[int]()
     plist, n_p = paths or [], len(paths or [])
     def _set_val(h: int, obj: Any, val: Any) -> int:
         hid_seen.append(h)
@@ -279,8 +326,10 @@ def _assert_ki_reaps(k32: _FakeK32, site: str, fn: Callable[[], object]) -> None
         k32.on_get_ol = None
     else:
         k32.on_wait = lambda _e, _t: 0
-        k32.on_get_ol = lambda _h, _o, np, w: (
-            (_ for _ in ()).throw(KeyboardInterrupt("poll")) if not w else k32.finish_ol(np, True)
+        k32.on_get_ol = lambda _h, ol_p, np, w: (
+            (_ for _ in ()).throw(KeyboardInterrupt("poll"))
+            if not w
+            else k32.finish_ol(ol_p, np, True)
         )
     with pytest.raises(KeyboardInterrupt):
         fn()
@@ -292,13 +341,14 @@ def _assert_ki_reaps(k32: _FakeK32, site: str, fn: Callable[[], object]) -> None
 def test_r2_overlapped_base_exception_and_invalid_timeout_reap_irp_no_uaf(inject_site: str) -> None:
     """[P0-1/P0-2] KeyboardInterrupt reaps IRP on Read/Write/IOCTL; bad args pre-reject."""
     tx, k32 = _open_usb()
-    h, ev = int(tx._handle or 0), int(tx._read_event or 0)
+    assert tx._session is not None
+    sess = tx._session
     for bad in (True, False, 1.5, "5", None, float("nan")):
         br, brst = k32.read_calls, k32.reset_calls
         for bad_call in (
             lambda b=bad: tx.read_input(timeout_ms=cast(Any, b)),
             lambda b=bad: tx.read_latest_input(timeout_ms=cast(Any, b)),
-            lambda b=bad: tx._read_raw_once(h, k32, ev, cast(Any, b)),
+            lambda b=bad: tx._read_raw_once(sess, cast(Any, b)),
             lambda b=bad: tx.read_latest_input(timeout_ms=4, max_drain=cast(Any, b)),
         ):
             with pytest.raises(TypeError):
@@ -311,8 +361,10 @@ def test_r2_overlapped_base_exception_and_invalid_timeout_reap_irp_no_uaf(inject
     _assert_ki_reaps(k32, inject_site, lambda: tx.send_output(rep_mod.OutputCommand(motor_left=20)))
     assert tx._write_lock.acquire(blocking=False)
     tx._write_lock.release()
+    assert tx._session.active_writes == 0
     k32.write_pending, k32.ioctl_pending = False, True
     _assert_ki_reaps(k32, inject_site, lambda: tx._get_feature_report_overlapped(0x05, 41))
+    assert tx._session.active_writes == 0
     k32.on_wait, k32.on_get_ol, k32.ioctl_pending = None, None, False
     tx.close()
     assert not k32.open_handles
@@ -344,11 +396,13 @@ def _verify_missed_writer_cancel() -> None:
 def test_r2_close_writer_missed_cancel_and_hung_write_drain_timeout_no_deadlock(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """[P1-1] Missed writer cancel re-cancels; hung write + 2 concurrent closers never deadlock."""
+    """[P1-1 + FIX-03] Hung write/read drain timeout skips active handles & reaps on exit."""
     _verify_missed_writer_cancel()
+    # (a) Hung writer: close() skips active device/write handles, then writer exit reaps all 3
     tx, k32 = _open_usb()
     tx._close_drain_timeout_s = 0.05
-    orig_h, orig_r, orig_w = tx._handle, tx._read_event, tx._write_event
+    assert tx._session is not None
+    orig_h, orig_r, orig_w = tx._session.handle, tx._session.read_event, tx._session.write_event
     in_wait, rel_w, k32.write_pending = threading.Event(), threading.Event(), True
     def _hung(_e: int, _t: int) -> int:
         in_wait.set()
@@ -367,12 +421,37 @@ def test_r2_close_writer_missed_cancel_and_hung_write_drain_timeout_no_deadlock(
         for c in closers:
             c.join(1.0)
     elapsed = time.monotonic() - t0
-    rel_w.set()
-    tw.join(2.0)
     assert all(not c.is_alive() for c in closers) and elapsed < 0.6
     assert "skipping CloseHandle" in caplog.text and orig_r in k32.closed_handles
+    # Active device/write handles MUST stay open while hung writer is still in flight (zero UAF)
     assert orig_h not in k32.closed_handles and orig_w not in k32.closed_handles
-    assert not k32.handle_closed_during_io
+    rel_w.set()
+    tw.join(2.0)
+    # Once hung writer exits, deferred reap closes ALL remaining handles exactly once (zero leak!)
+    assert not k32.open_handles and not k32.double_closes and not k32.handle_closed_during_io
+    assert set(k32.closed_handles) == {orig_h, orig_r, orig_w}
+
+    # (b) Hung reader: close() skips active device/read handles, then reader exit reaps all 3
+    tx_r, k32_r = _open_usb()
+    tx_r._close_drain_timeout_s = 0.05
+    assert tx_r._session is not None
+    rh, rr, rw = tx_r._session.handle, tx_r._session.read_event, tx_r._session.write_event
+    r_in_wait, r_rel = threading.Event(), threading.Event()
+    def _hung_read(_e: int, _t: int) -> int:
+        r_in_wait.set()
+        r_rel.wait(2.0)
+        return 258
+    k32_r.on_wait = _hung_read
+    tr = threading.Thread(target=lambda: tx_r.read_input(timeout_ms=50))
+    tr.start()
+    assert r_in_wait.wait(1.0)
+    tx_r.close()
+    assert rw in k32_r.closed_handles and rh not in k32_r.closed_handles
+    assert rr not in k32_r.closed_handles
+    r_rel.set()
+    tr.join(2.0)
+    assert not k32_r.open_handles and not k32_r.double_closes
+    assert not k32_r.handle_closed_during_io and set(k32_r.closed_handles) == {rh, rr, rw}
 def _verify_concurrent_close_takeover() -> None:
     tx, k32 = _open_usb()
     in_cancel, go_ki = threading.Event(), threading.Event()
@@ -425,7 +504,8 @@ def test_r2_close_base_exception_no_handle_orphan_and_partial_close_resilience()
     tx2.close()
     assert not k32_2.open_handles and len(k32_2.closed_handles) == 3 and not k32_2.double_closes
     tx3, k32_3 = _open_usb()
-    h1, h2, h3 = tx3._handle, tx3._read_event, tx3._write_event
+    assert tx3._session is not None
+    h1, h2, h3 = tx3._session.handle, tx3._session.read_event, tx3._session.write_event
     k32_3.on_close = lambda h: (
         (_ for _ in ()).throw(OSError("h1")) if h == h1 else k32_3.default_close(h)
     )
@@ -604,31 +684,24 @@ class _EvilBA(bytearray):
         return 999
 @pytest.mark.unit
 def test_r2_edge_bt_crc_corruption_and_lying_bytes_subclass_fail_safe() -> None:
-    """[P1-7] Bit-flip at bytes 0..77 fails safe; oversized BT & lying subclasses stay safe."""
+    """[P1-7 + FIX-08] Edge telemetry stays honest & fail-safe on arbitrary/corrupt/lying raw."""
     b2_mask = edge_mod.EDGE_BUTTONS2_FN_L | edge_mod.EDGE_BUTTONS2_PADDLE_RIGHT
     st = rep_mod.InputState(buttons_2=b2_mask)
     for subtype in (0x00, 0x01):
         valid = _make_bt_in(128, subtype=subtype, seq=2, profile=2, stops=0x31)
         ok = edge_mod.decode_edge_telemetry(st, pid=DUALSENSE_EDGE_PID, raw_report=valid)
-        assert ok.is_edge and ok.fn_left and ok.paddle_right and ok.active_profile_slot == 2
-        assert ok.left_trigger_stop == "full" and ok.right_trigger_stop == "short"
-        for pos in range(78):
+        assert ok.is_edge and ok.fn_left and ok.paddle_right and ok.active_profile_slot is None
+        assert ok.left_trigger_stop == "unsupported" and ok.right_trigger_stop == "unsupported"
+        for pos in (0, 1, 10, 56, 57, 77):
             bad = bytearray(valid)
             bad[pos] ^= 0x01
             dec = edge_mod.decode_edge_telemetry(st, pid=DUALSENSE_EDGE_PID, raw_report=bad)
-            assert dec.is_edge and dec.fn_left and dec.active_profile_slot == 0
-            assert dec.left_trigger_stop == "unknown" and dec.right_trigger_stop == "unknown"
-        over_ok = bytearray(valid + b"\xAA" * 18)
-        d_ov = edge_mod.decode_edge_telemetry(st, pid=DUALSENSE_EDGE_PID, raw_report=over_ok)
-        assert d_ov.active_profile_slot == 2 and d_ov.left_trigger_stop == "full"
-        over_ok.append(0xFF)
-        over_bad = bytearray(over_ok)
-        over_bad[10] ^= 0x80
-        d_ob = edge_mod.decode_edge_telemetry(st, pid=DUALSENSE_EDGE_PID, raw_report=over_bad)
-        assert d_ob.active_profile_slot == 0 and d_ob.left_trigger_stop == "unknown"
+            assert dec.is_edge and dec.fn_left and dec.active_profile_slot is None
+            assert dec.left_trigger_stop == "unsupported"
+            assert dec.right_trigger_stop == "unsupported"
     for liar in (_LyingBytes(b"\x99" * 8), _EvilBA(b"\x99" * 8)):
         dec_l = edge_mod.decode_edge_telemetry(st, pid=DUALSENSE_EDGE_PID, raw_report=liar)
-        assert dec_l.active_profile_slot == 0 and dec_l.left_trigger_stop == "unknown"
+        assert dec_l.active_profile_slot is None and dec_l.left_trigger_stop == "unsupported"
         if isinstance(liar, bytearray):
             liar.append(1)
 @pytest.mark.unit
@@ -664,7 +737,7 @@ def test_r2_crc32_bytearray_subclass_spoof_and_released_memoryview_matrix() -> N
     d_r = edge_mod.decode_edge_telemetry(
         rep_mod.InputState(), pid=DUALSENSE_EDGE_PID, raw_report=rel
     )
-    assert d_r.active_profile_slot == 0 and d_r.left_trigger_stop == "unknown"
+    assert d_r.active_profile_slot is None and d_r.left_trigger_stop == "unsupported"
 @pytest.mark.unit
 def test_r2_mock_and_transport_contract_parity_type_bounds_and_wire_invariants(
     monkeypatch: pytest.MonkeyPatch,
@@ -730,7 +803,12 @@ def test_r2_zero_byte_read_no_drain_spin_and_high_64bit_handle_roundtrip() -> No
     assert len(found) == 1 and all(h == h_di for h in di_seen) and h_ef in hid_seen
     tx64 = Win32HidTransport(found[0], libs=libs64)
     tx64.open()
-    assert (tx64._handle, tx64._read_event, tx64._write_event) == (h_of, h_re, h_we)
+    assert tx64._session is not None
+    assert (tx64._session.handle, tx64._session.read_event, tx64._session.write_event) == (
+        h_of,
+        h_re,
+        h_we,
+    )
     k32_64.read_queue.append((_make_usb_in(99), 0))
     st64 = tx64.read_input(timeout_ms=4)
     assert st64 is not None and st64.lx == 99
@@ -766,22 +844,62 @@ def _run_bt_storm(tx_b: Win32HidTransport, k32_b: _FakeK32, cmd: rep_mod.OutputC
     assert not errs and all(not t.is_alive() for t in threads)
 @pytest.mark.unit
 def test_r2_small_caps_framing_and_concurrent_read_write_haptics_disconnect_storm() -> None:
-    """Small BT caps (10,48,16) + USB (64,64,64) + 4-thread storm + Session 2 isolation."""
+    """[FIX-01] Oversized fail-fast + short-report WriteFile completions + 4-thread BT storm."""
+    # USB 64B caps with 48B report: short-report 48/64 passes, 47/64 & 65/64 fail!
     tx_u, k32_u = _open_usb(64, 64)
     k32_u.read_queue.append((_make_usb_in(180), 0))
     st_u = tx_u.read_input(timeout_ms=4)
     assert st_u is not None and st_u.lx == 180
     u_trig = trig_mod.TriggerEffect(mode="weapon", position=2, end_position=5, strength=6)
+    k32_u.write_reported_len = 48  # Real hidusb.sys returns 48 for 64B-padded 0x02
     tx_u.send_output(rep_mod.OutputCommand(right_trigger=u_trig))
     assert len(k32_u.written[-1]) == 64
     _assert_wire_frame_safe(k32_u.written[-1], is_bt=False)
+    for bad_usb_n in (47, 65):
+        k32_u.write_reported_len = bad_usb_n
+        with pytest.raises(OSError, match="WriteFile failed"):
+            tx_u.send_output(rep_mod.OutputCommand(right_trigger=u_trig))
+    k32_u.write_reported_len = None
     tx_u.close()
-    libs_b, _, k32_b, _ = _make_libs(in_l=10, out_l=48, feat_l=16)
+
+    # BT caps out_l=48 (< 78B 0x31) fails fast BEFORE WriteFile!
+    libs_48, _, k32_48, _ = _make_libs(in_l=10, out_l=48, feat_l=16)
+    tx_48 = Win32HidTransport(_bt_dev(), libs=libs_48)
+    with pytest.raises(OSError, match="OutputReportByteLength"):
+        tx_48.open()
+    assert k32_48.write_calls == 0 and not tx_48.is_connected and not k32_48.open_handles
+
+    # BT caps out_l=78 allows 78B 0x31 but fails fast on 142B 0x32 prime/haptics BEFORE WriteFile
+    libs_78, _, k32_78, _ = _make_libs(in_l=78, out_l=78, feat_l=64)
+    tx_78 = Win32HidTransport(_bt_dev(), libs=libs_78)
+    tx_78.open()
+    writes_after_open = k32_78.write_calls
+    with pytest.raises(OSError, match="OutputReportByteLength"):
+        tx_78.prime_bt_audio()
+    with pytest.raises(OSError, match="OutputReportByteLength"):
+        tx_78.send_bt_haptics(bytes(64))
+    assert k32_78.write_calls == writes_after_open
+    tx_78.close()
+
+    # Valid BT caps out_l=547: short-report 78/547 & 142/547 succeed, 77/141/548 fail!
+    libs_b, _, k32_b, _ = _make_libs(in_l=10, out_l=547, feat_l=16)
+    k32_b.write_reported_len = 78  # Real hidbth.sys completion for 78B 0x31 LIGHT_OUT
     tx_b = Win32HidTransport(_bt_dev(), libs=libs_b)
     tx_b.open()
     assert tx_b.raw_imu_calibration is not None and len(tx_b.raw_imu_calibration) == 41
+    assert tx_b._bt_seq == 1
     k32_b.read_queue.extend((_make_bt_in(120 + (i % 50), seq=i & 0xF), 0) for i in range(40))
-    tx_b.prime_bt_audio()
+    k32_b.write_reported_len = 142  # Real hidbth.sys completion for 142B 0x32 prime
+    prime_raw = tx_b.prime_bt_audio()
+    assert len(prime_raw) == 142 and (prime_raw[1] >> 4) == 1 and tx_b._bt_seq == 2
+    for bad_hap_n in (141, 548):
+        k32_b.write_reported_len = bad_hap_n
+        with pytest.raises(OSError, match="WriteFile failed"):
+            tx_b.send_bt_haptics(bytes(64))
+    k32_b.write_reported_len = 77
+    with pytest.raises(OSError, match="WriteFile failed"):
+        tx_b.send_output(rep_mod.OutputCommand())
+    k32_b.write_reported_len = None
     t_cmd = rep_mod.OutputCommand(
         left_trigger=trig_mod.TriggerEffect(mode="feedback", position=2, strength=5)
     )
@@ -796,3 +914,50 @@ def test_r2_small_caps_framing_and_concurrent_read_write_haptics_disconnect_stor
         _assert_wire_frame_safe(wire, is_bt=True)
     tx_b.close()
     assert not k32_b.open_handles and not k32_b.double_closes
+
+
+@pytest.mark.unit
+def test_wave1_overlapped_get_last_error_ki_and_reap_quarantine_pin() -> None:
+    """[FIX-02] BaseException in get_last_error() reaps IRP; nested KI in reap pins buffers."""
+    libs, _, k32, _ = _make_libs(in_l=64, out_l=48, feat_l=64)
+    raise_on_gle = False
+
+    def _gle() -> int:
+        if raise_on_gle:
+            raise KeyboardInterrupt("gle_ki")
+        return k32.last_error
+
+    libs_ki = _Win32HidLibs(libs.setupapi, libs.hid, k32, _gle)
+    tx = Win32HidTransport(_usb_dev(), libs=libs_ki)
+    tx.open()
+
+    # 1. BaseException during get_last_error() after pending ReadFile STILL cancels & reaps IRP!
+    k32.read_queue.append((_make_usb_in(55), 997))
+    k32.cancel_calls.clear()
+    k32.get_ol_waits.clear()
+    raise_on_gle = True
+    with pytest.raises(KeyboardInterrupt, match="gle_ki"):
+        tx.read_input(timeout_ms=5)
+    raise_on_gle = False
+    assert not k32.pending_irp_active
+    assert k32.cancel_calls and k32.cancel_calls[-1][1] is True
+    assert k32.get_ol_waits and k32.get_ol_waits[-1] is True
+
+    # 2. Nested BaseException during blocking reap quarantines (ol, buf) in _ORPHANED_IRP_PINS
+    pins_before = len(_ORPHANED_IRP_PINS)
+    k32.read_queue.append((_make_usb_in(77), 997))
+    k32.on_wait = lambda _e, _t: (_ for _ in ()).throw(KeyboardInterrupt("outer_wait"))
+    k32.on_get_ol = lambda _h, _o, _np, _w: (_ for _ in ()).throw(KeyboardInterrupt("nested_reap"))
+    try:
+        with pytest.raises(KeyboardInterrupt, match="nested_reap"):
+            tx.read_input(timeout_ms=5)
+        assert len(_ORPHANED_IRP_PINS) == pins_before + 1
+        pinned_ol, pinned_buf = _ORPHANED_IRP_PINS[-1]
+        assert isinstance(pinned_ol, _Overlapped) and pinned_buf is not None
+    finally:
+        # Clean up test pin so test isolation holds
+        del _ORPHANED_IRP_PINS[pins_before:]
+        k32.on_wait = None
+        k32.on_get_ol = None
+        tx.close()
+    assert not k32.open_handles

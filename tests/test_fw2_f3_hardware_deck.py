@@ -73,8 +73,6 @@ from dualsense_bridge.protocol.edge import (
     EDGE_BUTTONS2_FN_R,
     EDGE_BUTTONS2_PADDLE_LEFT,
     EDGE_BUTTONS2_PADDLE_RIGHT,
-    EDGE_COMMON_PROFILE_OFFSET,
-    EDGE_COMMON_TRIGGER_STOP_OFFSET,
     EdgeTelemetryState,
     decode_edge_telemetry,
     is_dualsense_edge_pid,
@@ -383,8 +381,8 @@ def _make_usb_edge_report(
     buf = bytearray(USB_INPUT_REPORT_SIZE)
     buf[0] = USB_INPUT_REPORT_ID
     buf[10] = buttons_2 & 0xFF
-    buf[1 + EDGE_COMMON_PROFILE_OFFSET] = profile_nibble & 0xFF
-    buf[1 + EDGE_COMMON_TRIGGER_STOP_OFFSET] = stop_byte & 0xFF
+    buf[1 + 54] = profile_nibble & 0xFF
+    buf[1 + 55] = stop_byte & 0xFF
     return bytes(buf)
 
 
@@ -395,8 +393,8 @@ def _make_bt_edge_report(
     buf[0] = BT_INPUT_REPORT_ID
     buf[1] = 0xA0 | (subtype & 0x0F)
     buf[11] = buttons_2 & 0xFF
-    buf[2 + EDGE_COMMON_PROFILE_OFFSET] = profile_nibble & 0xFF
-    buf[2 + EDGE_COMMON_TRIGGER_STOP_OFFSET] = stop_byte & 0xFF
+    buf[2 + 54] = profile_nibble & 0xFF
+    buf[2 + 55] = stop_byte & 0xFF
     return write_bt_crc32_into(buf, BT_CRC_SEED_INPUT)
 
 
@@ -710,7 +708,7 @@ def test_edge_pid_mute_bit_and_standard_dualsense_isolation() -> None:
     usb_full = _make_usb_edge_report(profile_nibble=2, stop_byte=0x31)
     std = decode_edge_telemetry(InputState(buttons_2=0xFF), pid=DUALSENSE_PID, raw_report=usb_full)
     assert std == EdgeTelemetryState()
-    assert std.is_edge is False and std.active_profile_slot == 0
+    assert std.is_edge is False and std.active_profile_slot is None
     assert std.left_trigger_stop == "unknown" and std.right_trigger_stop == "unknown"
 
 
@@ -726,16 +724,21 @@ def test_edge_decode_buttons_usb_bt_roundtrip_and_malformed_reports() -> None:
         assert dec.is_edge is True and getattr(dec, field_name) is True
         other = {"fn_left", "fn_right", "paddle_left", "paddle_right"} - {field_name}
         assert all(getattr(dec, f) is False for f in other)
+        assert dec.active_profile_slot is None
+        assert dec.left_trigger_stop == "unsupported"
+        assert dec.right_trigger_stop == "unsupported"
 
     # End-to-end parse_usb_input_report / parse_bt_input_report -> decode_edge_telemetry roundtrip
+    # Speculative common[54..55] bytes are NOT fabricated into profile/stop claims.
     usb_wire = _make_usb_edge_report(
         profile_nibble=2, stop_byte=0x31, buttons_2=EDGE_BUTTONS2_FN_L | EDGE_BUTTONS2_PADDLE_RIGHT
     )
     usb_state = parse_usb_input_report(usb_wire)
     usb_edge = decode_edge_telemetry(usb_state, pid=DUALSENSE_EDGE_PID, raw_report=usb_wire)
     assert usb_edge.is_edge is True and usb_edge.fn_left is True and usb_edge.paddle_right is True
-    assert usb_edge.active_profile_slot == 2
-    assert usb_edge.left_trigger_stop == "full" and usb_edge.right_trigger_stop == "short"
+    assert usb_edge.active_profile_slot is None
+    assert usb_edge.left_trigger_stop == "unsupported"
+    assert usb_edge.right_trigger_stop == "unsupported"
 
     bt_wire = _make_bt_edge_report(
         subtype=0x01, profile_nibble=3, stop_byte=0x23,
@@ -745,32 +748,27 @@ def test_edge_decode_buttons_usb_bt_roundtrip_and_malformed_reports() -> None:
     assert isinstance(bt_parsed, InputState)
     bt_edge = decode_edge_telemetry(bt_parsed, pid=DUALSENSE_EDGE_PID, raw_report=bt_wire)
     assert bt_edge.is_edge is True and bt_edge.fn_right is True and bt_edge.paddle_left is True
-    assert bt_edge.active_profile_slot == 3
-    assert bt_edge.left_trigger_stop == "short" and bt_edge.right_trigger_stop == "medium"
+    assert bt_edge.active_profile_slot is None
+    assert bt_edge.left_trigger_stop == "unsupported"
+    assert bt_edge.right_trigger_stop == "unsupported"
 
-    # USB 0x01 bytes, bytearray, memoryview decoding + BT subtype 0x00
+    # USB 0x01 bytes, bytearray, memoryview + BT subtype 0x00 all stay honest & JSON-safe
     for slot in range(4):
         usb = _make_usb_edge_report(profile_nibble=0xA0 | slot, stop_byte=0x32)
         for buf in (usb, bytearray(usb), memoryview(usb)):
             dec = decode_edge_telemetry(
                 InputState(buttons_2=0xF0), pid=DUALSENSE_EDGE_PID, raw_report=buf
             )
-            assert dec.is_edge is True and dec.active_profile_slot == slot
-            assert dec.left_trigger_stop == "medium" and dec.right_trigger_stop == "short"
-            assert json.loads(json.dumps(dec.to_dict()))["active_profile_slot"] == slot
+            assert dec.is_edge is True and dec.active_profile_slot is None
+            assert dec.left_trigger_stop == "unsupported"
+            assert dec.right_trigger_stop == "unsupported"
+            assert json.loads(json.dumps(dec.to_dict()))["active_profile_slot"] is None
 
     bt_alt = _make_bt_edge_report(subtype=0x00, profile_nibble=1, stop_byte=0x13)
     dec_alt = decode_edge_telemetry(InputState(), pid=DUALSENSE_EDGE_PID, raw_report=bt_alt)
-    assert dec_alt.active_profile_slot == 1
-    assert dec_alt.left_trigger_stop == "short" and dec_alt.right_trigger_stop == "full"
-
-    # Out-of-range nibbles fall back cleanly to 0 / "unknown"
-    oob = decode_edge_telemetry(
-        InputState(), pid=DUALSENSE_EDGE_PID,
-        raw_report=_make_usb_edge_report(profile_nibble=0x0F, stop_byte=0x90),
-    )
-    assert oob.active_profile_slot == 0
-    assert oob.left_trigger_stop == "unknown" and oob.right_trigger_stop == "unknown"
+    assert dec_alt.active_profile_slot is None
+    assert dec_alt.left_trigger_stop == "unsupported"
+    assert dec_alt.right_trigger_stop == "unsupported"
 
     # Released & non-contiguous memoryview + malformed/truncated/BT-mic reports degrade safely
     released_mv = memoryview(bytearray(64))
@@ -797,16 +795,16 @@ def test_edge_decode_buttons_usb_bt_roundtrip_and_malformed_reports() -> None:
             InputState(buttons_2=EDGE_BUTTONS2_FN_L), pid=DUALSENSE_EDGE_PID, raw_report=bad_raw
         )
         assert dec_bad.is_edge is True and dec_bad.fn_left is True
-        assert dec_bad.active_profile_slot == 0
-        assert dec_bad.left_trigger_stop == "unknown"
-        assert dec_bad.right_trigger_stop == "unknown"
+        assert dec_bad.active_profile_slot is None
+        assert dec_bad.left_trigger_stop == "unsupported"
+        assert dec_bad.right_trigger_stop == "unsupported"
 
     # Released memoryview also must not crash HardwareControlDeck.process_input()
     deck = HardwareControlDeck(MockAudioEndpointController(), HardwareDeckConfig(enabled=True))
     res_rel_mv = deck.process_input(
         InputState(), pid=DUALSENSE_EDGE_PID, raw_report=released_mv, now=1.0
     )
-    assert res_rel_mv.edge.is_edge is True and res_rel_mv.edge.active_profile_slot == 0
+    assert res_rel_mv.edge.is_edge is True and res_rel_mv.edge.active_profile_slot is None
 
 
 # ---------------------------------------------------------------------------

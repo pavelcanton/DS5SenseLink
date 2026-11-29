@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 
+from dualsense_bridge.protocol._validation import strip_control_chars
 from dualsense_bridge.protocol.constants import (
     BT_INPUT_REPORT_SIZE,
     DUALSENSE_EDGE_PID,
@@ -104,16 +105,18 @@ def _build_device_info(
         if attrs.ProductID == DUALSENSE_EDGE_PID
         else "DualSense Wireless Controller"
     )
-    name = (
-        prod_buf.value.strip()
+    raw_name = (
+        prod_buf.value
         if hid.HidD_GetProductString(handle, prod_buf, ctypes.sizeof(prod_buf))
-        else default_name
-    ) or default_name
-    serial = (
-        serial_buf.value.strip()
+        else ""
+    )
+    name = strip_control_chars(raw_name).strip() or default_name
+    raw_serial = (
+        serial_buf.value
         if hid.HidD_GetSerialNumberString(handle, serial_buf, ctypes.sizeof(serial_buf))
         else ""
     )
+    serial = strip_control_chars(raw_serial).strip()
     return DeviceInfo(
         path=path,
         vid=int(attrs.VendorID),

@@ -3,26 +3,57 @@
 from __future__ import annotations
 
 import logging
+import re
 
-from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
-from dualsense_bridge.transport.mock import MockDualSenseTransport, _validate_wire_mode
+from dualsense_bridge.protocol._validation import strip_control_chars
+from dualsense_bridge.transport.base import (
+    BtHapticsTransport,
+    ConnectionMode,
+    ControllerTransport,
+    DeviceInfo,
+    validate_wire_mode,
+)
+from dualsense_bridge.transport.mock import MockDualSenseTransport
 from dualsense_bridge.transport.win32_hid import Win32HidTransport, enumerate_dualsense_hid_devices
 
 logger = logging.getLogger(__name__)
+
+_WIN32_PATH_RE = re.compile(
+    r"\\\\[?.]\\[^\s,;)'\"]+|\b(?:hid|usb|bthenum)#[^\s,;)'\"]+",
+    re.IGNORECASE,
+)
+_MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
+_HEX12_RE = re.compile(r"\b[0-9A-Fa-f]{12}\b")
+
+
+def _sanitize_transport_error(exc: OSError, dev: DeviceInfo | None = None) -> str:
+    """Scrub raw HID device paths, MACs, serials, and control characters from log messages."""
+    msg = strip_control_chars(str(exc))
+    if dev is not None:
+        for secret in (dev.path, dev.serial, dev.mac_address):
+            if secret and not secret.startswith("mock://"):
+                msg = msg.replace(secret, "<redacted>")
+    msg = _WIN32_PATH_RE.sub("<redacted-path>", msg)
+    msg = _MAC_RE.sub("<redacted-mac>", msg)
+    msg = _HEX12_RE.sub("<redacted-id>", msg)
+    msg = msg.strip()
+    if len(msg) > 200:
+        msg = msg[:200] + "..."
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
 
 def open_transport(
     *, prefer_mock: bool = False, mock_wire_mode: ConnectionMode = "usb"
 ) -> ControllerTransport:
     """Open the first usable physical DualSense controller, or fall back to Mock."""
-    validated_mock_mode = _validate_wire_mode(mock_wire_mode)
+    validated_mock_mode = validate_wire_mode(mock_wire_mode)
     if not prefer_mock:
         try:
             devices = enumerate_dualsense_hid_devices()
         except OSError as exc:
             logger.warning(
                 "Could not enumerate DualSense HID devices: %s. Falling back to Mock transport.",
-                exc,
+                _sanitize_transport_error(exc),
             )
             devices = []
         for dev in devices:
@@ -31,12 +62,13 @@ def open_transport(
                 transport.open()
                 return transport
             except OSError as exc:
+                safe_name = strip_control_chars(dev.product_name)
                 logger.warning(
                     "Could not open %s (%s): %s. Check Steam Input, DS4Windows, or HidHide "
                     "exclusive access, or retry with --mock.",
-                    dev.product_name,
+                    safe_name,
                     dev.connection_mode,
-                    exc,
+                    _sanitize_transport_error(exc, dev),
                 )
     mock = MockDualSenseTransport(wire_mode=validated_mock_mode)
     mock.open()
@@ -44,6 +76,7 @@ def open_transport(
 
 
 __all__ = [
+    "BtHapticsTransport",
     "ConnectionMode",
     "ControllerTransport",
     "DeviceInfo",

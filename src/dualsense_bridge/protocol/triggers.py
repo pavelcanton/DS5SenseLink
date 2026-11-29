@@ -7,6 +7,11 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
 
+from dualsense_bridge.protocol._validation import (
+    check_range,
+    require_bool,
+    snapshot_byte_buffer,
+)
 from dualsense_bridge.protocol.constants import (
     ALLOWED_TRIGGER_OPCODES,
     DANGEROUS_TRIGGER_OPCODES,
@@ -15,7 +20,6 @@ from dualsense_bridge.protocol.constants import (
     TRIGGER_BLOCK_SIZE,
     TriggerOpcode,
 )
-from dualsense_bridge.protocol.crc32 import _validate_byte_buffer
 
 TriggerModeName = Literal[
     "off",
@@ -40,8 +44,7 @@ class UnsafeTriggerOpcodeError(ValueError):
 
 def validate_trigger_opcode(opcode: int, *, allow_unofficial: bool = True) -> None:
     """Enforce the strict DualSense adaptive trigger opcode firewall."""
-    if not isinstance(allow_unofficial, bool):
-        raise TypeError(f"allow_unofficial must be bool, got {type(allow_unofficial).__name__}")
+    require_bool("allow_unofficial", allow_unofficial)
     if isinstance(opcode, bool) or not isinstance(opcode, int):
         raise UnsafeTriggerOpcodeError(
             f"Trigger opcode must be an int (not bool), got {type(opcode).__name__}: {opcode!r}"
@@ -71,32 +74,13 @@ def validate_raw_trigger_block(
     allow_unofficial: bool = True,
 ) -> bytes:
     """Validate an 11-byte raw trigger block against the opcode firewall."""
-    buf = _validate_byte_buffer(block, "block")
-    if type(buf) is bytes:
-        raw = buf
-    elif isinstance(buf, memoryview):
-        raw = buf.tobytes()
-    else:
-        with memoryview(buf) as mv:
-            raw = mv.tobytes()
+    raw = snapshot_byte_buffer(block, "block")
     if len(raw) != TRIGGER_BLOCK_SIZE:
         raise ValueError(
             f"Trigger block must be exactly {TRIGGER_BLOCK_SIZE} bytes, got {len(raw)}"
         )
     validate_trigger_opcode(raw[0], allow_unofficial=allow_unofficial)
     return raw
-
-
-def _require_int(name: str, value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int (not bool), got {type(value).__name__}")
-    return value
-
-
-def _check_range(name: str, value: int, low: int, high: int) -> None:
-    val = _require_int(name, value)
-    if not low <= val <= high:
-        raise ValueError(f"{name} must be in [{low}, {high}], got {val}")
 
 
 def _pack_10_zones(zones: tuple[int, ...]) -> tuple[int, int, int, int, int, int]:
@@ -152,41 +136,41 @@ class TriggerEffect:
             if len(self.zones) != 10:
                 raise ValueError(f"zones must have exactly 10 entries, got {len(self.zones)}")
             for idx, val in enumerate(self.zones):
-                _check_range(f"zones[{idx}]", val, 0, 8)
-        _check_range("position", self.position, 0, 9)
-        _check_range("end_position", self.end_position, 0, 9)
-        _check_range("strength", self.strength, 0, 8)
-        _check_range("snap_force", self.snap_force, 0, 8)
-        _check_range("frequency", self.frequency, 0, 255)
-        _check_range("first_foot", self.first_foot, 0, 7)
-        _check_range("second_foot", self.second_foot, 0, 7)
-        _check_range("amplitude_a", self.amplitude_a, 0, 7)
-        _check_range("amplitude_b", self.amplitude_b, 0, 7)
-        _check_range("period", self.period, 0, 255)
+                check_range(f"zones[{idx}]", val, 0, 8)
+        check_range("position", self.position, 0, 9)
+        check_range("end_position", self.end_position, 0, 9)
+        check_range("strength", self.strength, 0, 8)
+        check_range("snap_force", self.snap_force, 0, 8)
+        check_range("frequency", self.frequency, 0, 255)
+        check_range("first_foot", self.first_foot, 0, 7)
+        check_range("second_foot", self.second_foot, 0, 7)
+        check_range("amplitude_a", self.amplitude_a, 0, 7)
+        check_range("amplitude_b", self.amplitude_b, 0, 7)
+        check_range("period", self.period, 0, 255)
         self._validate_mode_bounds()
 
     def _validate_mode_bounds(self) -> None:
         if self.mode == "weapon" and self.strength > 0:
-            _check_range("weapon.position", self.position, 2, 7)
-            _check_range("weapon.end_position", self.end_position, self.position + 1, 8)
+            check_range("weapon.position", self.position, 2, 7)
+            check_range("weapon.end_position", self.end_position, self.position + 1, 8)
             return
         if self.mode == "bow" and self.strength > 0 and self.snap_force > 0:
-            _check_range("bow.position", self.position, 0, 7)
-            _check_range("bow.end_position", self.end_position, self.position + 1, 8)
+            check_range("bow.position", self.position, 0, 7)
+            check_range("bow.end_position", self.end_position, self.position + 1, 8)
             return
         if self.mode == "galloping" and self.frequency > 0:
-            _check_range("galloping.position", self.position, 0, 8)
-            _check_range("galloping.end_position", self.end_position, self.position + 1, 9)
-            _check_range("galloping.first_foot", self.first_foot, 0, 6)
-            _check_range("galloping.second_foot", self.second_foot, self.first_foot + 1, 7)
+            check_range("galloping.position", self.position, 0, 8)
+            check_range("galloping.end_position", self.end_position, self.position + 1, 9)
+            check_range("galloping.first_foot", self.first_foot, 0, 6)
+            check_range("galloping.second_foot", self.second_foot, self.first_foot + 1, 7)
             return
         if (
             self.mode == "machine"
             and self.frequency > 0
             and (self.amplitude_a > 0 or self.amplitude_b > 0)
         ):
-            _check_range("machine.position", self.position, 0, 8)
-            _check_range("machine.end_position", self.end_position, self.position + 1, 9)
+            check_range("machine.position", self.position, 0, 8)
+            check_range("machine.end_position", self.end_position, self.position + 1, 9)
 
     def _effective_zones(self) -> tuple[int, ...]:
         if self.zones is not None:

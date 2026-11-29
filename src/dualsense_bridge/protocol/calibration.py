@@ -6,14 +6,19 @@ import math
 import struct
 from dataclasses import dataclass
 
+from dualsense_bridge.protocol._validation import (
+    check_range,
+    require_bool,
+    require_int,
+    snapshot_byte_buffer,
+)
 from dualsense_bridge.protocol.constants import (
     BT_CRC_SEED_FEATURE_GET,
     FEATURE_REPORT_CALIBRATION_ID,
     FEATURE_REPORT_CALIBRATION_SIZE,
 )
 from dualsense_bridge.protocol.crc32 import (
-    _validate_byte_buffer,
-    verify_bt_crc32,
+    extract_bt_feature_report,
     write_bt_crc32_into,
 )
 from dualsense_bridge.protocol.reports import InputState
@@ -37,6 +42,7 @@ class ImuCalibration:
     accel_scale: tuple[float, float, float]
     is_valid: bool
     speed_2x: int
+    raw_gyro_bias: tuple[int, int, int] = (0, 0, 0)
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serializable snapshot of calibration parameters."""
@@ -47,6 +53,7 @@ class ImuCalibration:
             "accel_scale": list(self.accel_scale),
             "is_valid": self.is_valid,
             "speed_2x": self.speed_2x,
+            "raw_gyro_bias": list(self.raw_gyro_bias),
         }
 
 
@@ -70,18 +77,12 @@ DEFAULT_IMU_CALIBRATION: ImuCalibration = ImuCalibration(
 )
 
 
-def _require_int16(name: str, value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int (not bool), got {type(value).__name__}")
-    if not _INT16_MIN <= value <= _INT16_MAX:
-        raise ValueError(f"{name} must be in [{_INT16_MIN}, {_INT16_MAX}], got {value}")
-    return value
-
-
 def _require_int16_tuple(name: str, values: object, expected_len: int) -> tuple[int, ...]:
     if not isinstance(values, tuple) or len(values) != expected_len:
         raise ValueError(f"{name} must be a {expected_len}-tuple of int16 values")
-    return tuple(_require_int16(f"{name}[{i}]", v) for i, v in enumerate(values))
+    return tuple(
+        check_range(f"{name}[{i}]", v, _INT16_MIN, _INT16_MAX) for i, v in enumerate(values)
+    )
 
 
 def build_feature_calibration_report(
@@ -98,14 +99,12 @@ def build_feature_calibration_report(
     sign_bt_crc: bool = False,
 ) -> bytes:
     """Build a valid DualSense Feature Report 0x05 payload (>=41 bytes) with optional BT CRC-32."""
-    if isinstance(total_size, bool) or not isinstance(total_size, int):
-        raise TypeError(f"total_size must be an int (not bool), got {type(total_size).__name__}")
-    if total_size < FEATURE_REPORT_CALIBRATION_SIZE:
+    size_val = require_int("total_size", total_size)
+    if size_val < FEATURE_REPORT_CALIBRATION_SIZE:
         raise ValueError(
-            f"total_size must be >= {FEATURE_REPORT_CALIBRATION_SIZE}, got {total_size}"
+            f"total_size must be >= {FEATURE_REPORT_CALIBRATION_SIZE}, got {size_val}"
         )
-    if not isinstance(sign_bt_crc, bool):
-        raise TypeError(f"sign_bt_crc must be bool, got {type(sign_bt_crc).__name__}")
+    require_bool("sign_bt_crc", sign_bt_crc)
 
     fields = (
         *_require_int16_tuple("gyro_bias", gyro_bias, 3),
@@ -117,7 +116,7 @@ def build_feature_calibration_report(
         *_require_int16_tuple("accel_y_pm", accel_y_pm, 2),
         *_require_int16_tuple("accel_z_pm", accel_z_pm, 2),
     )
-    buf = bytearray(total_size)
+    buf = bytearray(size_val)
     buf[0] = FEATURE_REPORT_CALIBRATION_ID
     _CALIB_FIELDS_STRUCT.pack_into(buf, 1, *fields)
     if sign_bt_crc:
@@ -125,31 +124,19 @@ def build_feature_calibration_report(
     return bytes(buf)
 
 
-def _verify_calibration_bt_crc(buf: bytes | bytearray | memoryview) -> bool:
-    if len(buf) == FEATURE_REPORT_CALIBRATION_SIZE:
-        return verify_bt_crc32(buf, seed=BT_CRC_SEED_FEATURE_GET)
-    if isinstance(buf, memoryview):
-        with buf[:FEATURE_REPORT_CALIBRATION_SIZE] as prefix:
-            if verify_bt_crc32(prefix, seed=BT_CRC_SEED_FEATURE_GET):
-                return True
-    else:
-        with memoryview(buf) as view, view[:FEATURE_REPORT_CALIBRATION_SIZE] as prefix:
-            if verify_bt_crc32(prefix, seed=BT_CRC_SEED_FEATURE_GET):
-                return True
-    return verify_bt_crc32(buf, seed=BT_CRC_SEED_FEATURE_GET)
-
-
 def _compute_gyro_axis(
     raw_bias: int, plus_val: int, minus_val: int, speed_2x: int, *, speed_ok: bool
 ) -> tuple[float, float, bool]:
+    """Compute gyro scale per Linux 6.3+ hid-playstation.c (runtime bias=0.0)."""
     plus_delta = plus_val - raw_bias
     minus_delta = minus_val - raw_bias
     if speed_ok and speed_2x > 0 and plus_delta * minus_delta < 0:
         denom = abs(plus_delta) + abs(minus_delta)
         scale = speed_2x / denom
-        bias = float(raw_bias)
-        if math.isfinite(scale) and math.isfinite(bias):
-            return bias, scale, True
+        if math.isfinite(scale):
+            # DualSense firmware already zero-biases streamed gyro samples; subtracting
+            # raw_bias a second time introduces stationary drift (Linux 6.3+ hid-playstation.c).
+            return 0.0, scale, True
     return 0.0, DEFAULT_GYRO_SCALE_DPS_PER_LSB, False
 
 
@@ -169,9 +156,8 @@ def parse_feature_calibration(
     verify_bt_crc: bool = False,
 ) -> ImuCalibration:
     """Parse DualSense Feature Report 0x05 IMU calibration with zero-denominator guards."""
-    if not isinstance(verify_bt_crc, bool):
-        raise TypeError(f"verify_bt_crc must be bool, got {type(verify_bt_crc).__name__}")
-    buf = _validate_byte_buffer(raw, "raw")
+    require_bool("verify_bt_crc", verify_bt_crc)
+    buf = snapshot_byte_buffer(raw, "raw")
     if len(buf) < FEATURE_REPORT_CALIBRATION_SIZE:
         raise ValueError(
             f"Feature 0x05 calibration report requires >= {FEATURE_REPORT_CALIBRATION_SIZE} "
@@ -179,7 +165,7 @@ def parse_feature_calibration(
         )
     if buf[0] != FEATURE_REPORT_CALIBRATION_ID:
         raise ValueError(f"Expected Feature report ID 0x05, got 0x{buf[0]:02X}")
-    if verify_bt_crc and not _verify_calibration_bt_crc(buf):
+    if verify_bt_crc and extract_bt_feature_report(buf, FEATURE_REPORT_CALIBRATION_SIZE) is None:
         raise ValueError("Feature 0x05 calibration report failed Bluetooth CRC-32 verification")
 
     f = _CALIB_FIELDS_STRUCT.unpack_from(buf, 1)
@@ -200,6 +186,7 @@ def parse_feature_calibration(
         accel_scale=(a0_s, a1_s, a2_s),
         is_valid=is_valid,
         speed_2x=speed_2x,
+        raw_gyro_bias=(f[0], f[1], f[2]),
     )
 
 

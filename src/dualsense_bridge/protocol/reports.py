@@ -6,14 +6,22 @@ import struct
 from dataclasses import dataclass, field
 from typing import Literal
 
+from dualsense_bridge.protocol._validation import (
+    check_range,
+    mask_mac_address,
+    require_bool,
+    require_int,
+    require_non_negative_int,
+    snapshot_byte_buffer,
+    strip_control_chars,
+)
 from dualsense_bridge.protocol.constants import (
     BT_AUDIO_SYNC_TLV_PAYLOAD_SIZE,
+    BT_CRC_SEED_INPUT,
     BT_CRC_SEED_OUTPUT,
     BT_HAPTICS_TLV_PAYLOAD_SIZE,
     BT_INPUT_REPORT_ID,
     BT_INPUT_REPORT_SIZE,
-    BT_INPUT_SUBTYPE_GAMEPLAY,
-    BT_INPUT_SUBTYPE_GAMEPLAY_ALT,
     BT_INPUT_SUBTYPE_MIC,
     BT_MIC_OPUS_LENGTH,
     BT_MIC_OPUS_OFFSET,
@@ -38,15 +46,12 @@ from dualsense_bridge.protocol.constants import (
     ValidFlag1,
     ValidFlag2,
 )
-from dualsense_bridge.protocol.crc32 import _validate_byte_buffer as _validate_byte_buffer
-from dualsense_bridge.protocol.crc32 import verify_bt_crc32 as verify_bt_crc32
-from dualsense_bridge.protocol.crc32 import write_bt_crc32_into
-from dualsense_bridge.protocol.triggers import (
-    TriggerEffect,
-    _check_range,
-    _require_int,
-    validate_raw_trigger_block,
+from dualsense_bridge.protocol.crc32 import (
+    extract_bt_feature_report,
+    verify_bt_frame_crc32,
+    write_bt_crc32_into,
 )
+from dualsense_bridge.protocol.triggers import TriggerEffect, validate_raw_trigger_block
 
 BatteryStatus = Literal["discharging", "charging", "full", "error", "unknown"]
 
@@ -96,6 +101,7 @@ _F0_AUDIO_CTRL: int = int(ValidFlag0.AUDIO_CONTROL)
 _F1_MUTE_LED: int = int(ValidFlag1.MUTE_LED)
 _F1_LIGHTBAR: int = int(ValidFlag1.LIGHTBAR)
 _F1_PLAYER_LEDS: int = int(ValidFlag1.PLAYER_INDICATORS)
+_F1_HAPTIC_LPF: int = int(ValidFlag1.HAPTIC_LPF)
 _F1_MOTOR_POWER_RED: int = int(ValidFlag1.MOTOR_POWER_REDUCTION)
 _F1_AUDIO_CTRL2: int = int(ValidFlag1.AUDIO_CONTROL2)
 
@@ -107,9 +113,6 @@ _BT_TAG_STATE: int = int(BtTlvTag.STATE)
 _BT_TAG_AUDIO_SYNC_SIZED: int = int(BtTlvTag.AUDIO_SYNC) | BT_TLV_SIZED_FLAG
 _BT_TAG_HAPTICS_SIZED: int = int(BtTlvTag.HAPTICS_3KHZ) | BT_TLV_SIZED_FLAG
 _BT_STATE_ZERO_PAD: bytes = bytes(BT_STATE_TLV_PAYLOAD_SIZE - COMMON_OUTPUT_PAYLOAD_SIZE)
-_BT_GAMEPLAY_SUBTYPES: frozenset[int] = frozenset(
-    {BT_INPUT_SUBTYPE_GAMEPLAY_ALT, BT_INPUT_SUBTYPE_GAMEPLAY}
-)
 
 
 def _make_bt_haptics_template() -> bytes:
@@ -211,28 +214,23 @@ class PairingInfo:
     mac_address: str
     host_mac_address: str
 
-
-def _require_bool(name: str, value: object) -> None:
-    if not isinstance(value, bool):
-        raise TypeError(f"{name} must be bool, got {type(value).__name__}")
-
-
-def _require_non_negative_int(name: str, value: int) -> int:
-    val = _require_int(name, value)
-    if val < 0:
-        raise ValueError(f"{name} must be >= 0, got {val}")
-    return val
+    def __repr__(self) -> str:
+        """Zero-PII repr masking raw controller and host Bluetooth MAC addresses."""
+        return (
+            f"PairingInfo(mac_address={mask_mac_address(self.mac_address)!r}, "
+            f"host_mac_address={mask_mac_address(self.host_mac_address)!r})"
+        )
 
 
 def _check_optional_range(name: str, value: int | None, low: int, high: int) -> None:
     if value is not None:
-        _check_range(name, value, low, high)
+        check_range(name, value, low, high)
 
 
 def _require_tlv_buffer(
     payload: bytes | bytearray | memoryview, label: str, expected_size: int
-) -> bytes | bytearray | memoryview:
-    buf = _validate_byte_buffer(payload, label)
+) -> bytes:
+    buf = snapshot_byte_buffer(payload, label)
     if len(buf) != expected_size:
         raise ValueError(f"{label} must be {expected_size} bytes, got {len(buf)}")
     return buf
@@ -263,6 +261,7 @@ class OutputCommand:
     audio_control: int | None = None
     audio_control2: int | None = None
     motor_power_reduction: int | None = None
+    haptic_lpf: bool = False
     allow_unofficial_triggers: bool = True
 
     def __post_init__(self) -> None:
@@ -276,13 +275,14 @@ class OutputCommand:
                 "right_trigger must be TriggerEffect or None, "
                 f"got {type(self.right_trigger).__name__}"
             )
-        _require_bool("enable_rumble", self.enable_rumble)
-        _require_bool("lightbar_fade_out", self.lightbar_fade_out)
-        _require_bool("player_leds_instant", self.player_leds_instant)
-        _require_bool("explicit_led_brightness", self.explicit_led_brightness)
-        _require_bool("allow_unofficial_triggers", self.allow_unofficial_triggers)
+        require_bool("enable_rumble", self.enable_rumble)
+        require_bool("lightbar_fade_out", self.lightbar_fade_out)
+        require_bool("player_leds_instant", self.player_leds_instant)
+        require_bool("explicit_led_brightness", self.explicit_led_brightness)
+        require_bool("haptic_lpf", self.haptic_lpf)
+        require_bool("allow_unofficial_triggers", self.allow_unofficial_triggers)
         if self.preserve_audio_haptics is not None:
-            _require_bool("preserve_audio_haptics", self.preserve_audio_haptics)
+            require_bool("preserve_audio_haptics", self.preserve_audio_haptics)
         if not isinstance(self.led_brightness, LedBrightness):
             raise TypeError(
                 f"led_brightness must be LedBrightness, got {type(self.led_brightness).__name__}"
@@ -294,8 +294,8 @@ class OutputCommand:
         self._validate_numeric_fields()
 
     def _validate_numeric_fields(self) -> None:
-        _check_range("motor_left", self.motor_left, 0, 255)
-        _check_range("motor_right", self.motor_right, 0, 255)
+        check_range("motor_left", self.motor_left, 0, 255)
+        check_range("motor_right", self.motor_right, 0, 255)
         if self.lightbar_rgb is not None:
             if not isinstance(self.lightbar_rgb, tuple):
                 raise TypeError(
@@ -307,7 +307,7 @@ class OutputCommand:
                     f"lightbar_rgb must have 3 channels (R, G, B), got {len(self.lightbar_rgb)}"
                 )
             for idx, channel in enumerate(self.lightbar_rgb):
-                _check_range(f"RGB channel[{idx}]", channel, 0, 255)
+                check_range(f"RGB channel[{idx}]", channel, 0, 255)
         _check_optional_range("player_leds", self.player_leds, 0, 0x1F)
         _check_optional_range("speaker_volume", self.speaker_volume, 0, 255)
         _check_optional_range("headphone_volume", self.headphone_volume, 0, 127)
@@ -318,7 +318,7 @@ class OutputCommand:
 
 
 def _decode_battery(bat_byte: int) -> tuple[int, int, BatteryStatus]:
-    _check_range("bat_byte", bat_byte, 0, 255)
+    check_range("bat_byte", bat_byte, 0, 255)
     return _BAT_LUT[bat_byte]
 
 
@@ -367,7 +367,7 @@ def _parse_common_input(payload: bytes | bytearray | memoryview, offset: int = 0
 
 def parse_usb_input_report(report: bytes | bytearray | memoryview) -> InputState:
     """Parse a 64-byte USB Input Report (0x01)."""
-    buf = _validate_byte_buffer(report, "report")
+    buf = snapshot_byte_buffer(report, "report")
     if len(buf) < USB_INPUT_REPORT_SIZE:
         raise ValueError(
             f"USB input report requires {USB_INPUT_REPORT_SIZE} bytes, got {len(buf)}"
@@ -379,7 +379,7 @@ def parse_usb_input_report(report: bytes | bytearray | memoryview) -> InputState
 
 def parse_bt_compat_input_report(report: bytes | bytearray | memoryview) -> InputState:
     """Parse a 10-byte Bluetooth compatibility Input Report (0x01) before Feature 0x05 switch."""
-    buf = _validate_byte_buffer(report, "report")
+    buf = snapshot_byte_buffer(report, "report")
     if len(buf) < 10:
         raise ValueError(f"BT compat input report requires >= 10 bytes, got {len(buf)}")
     if buf[0] != USB_INPUT_REPORT_ID:
@@ -406,22 +406,17 @@ def parse_bt_compat_input_report(report: bytes | bytearray | memoryview) -> Inpu
     )
 
 
-def _verify_bt_input_frame(buf: bytes | bytearray | memoryview) -> bool:
-    if len(buf) == BT_INPUT_REPORT_SIZE:
-        return verify_bt_crc32(buf)
-    if isinstance(buf, memoryview):
-        with buf[:BT_INPUT_REPORT_SIZE] as frame:
-            return verify_bt_crc32(frame)
-    with memoryview(buf) as view, view[:BT_INPUT_REPORT_SIZE] as frame:
-        return verify_bt_crc32(frame)
-
-
 def parse_bt_input_report(
     report: bytes | bytearray | memoryview, *, verify_crc: bool = True
 ) -> InputState | BtMicPacket:
-    """Parse a 78-byte Bluetooth Input Report (0x31) into InputState or BtMicPacket."""
-    _require_bool("verify_crc", verify_crc)
-    buf = _validate_byte_buffer(report, "report")
+    """Parse a 78-byte Bluetooth Input Report (0x31) into InputState or BtMicPacket.
+
+    Aligns with mainline Linux hid-playstation.c: after length and IEEE CRC-32 (0xA1)
+    validation, subtype 0x02 yields BtMicPacket and all other low-nibble flag values
+    parse the 63-byte common gameplay payload at buf[2:65].
+    """
+    require_bool("verify_crc", verify_crc)
+    buf = snapshot_byte_buffer(report, "report")
     if len(buf) < BT_INPUT_REPORT_SIZE:
         raise ValueError(
             f"BT input report requires {BT_INPUT_REPORT_SIZE} bytes, got {len(buf)}"
@@ -429,26 +424,33 @@ def parse_bt_input_report(
     if buf[0] != BT_INPUT_REPORT_ID:
         raise ValueError(f"Expected BT report ID 0x31, got 0x{buf[0]:02X}")
 
-    if verify_crc and not _verify_bt_input_frame(buf):
+    if verify_crc and not verify_bt_frame_crc32(buf, BT_INPUT_REPORT_SIZE, seed=BT_CRC_SEED_INPUT):
         raise ValueError("Bluetooth input report 0x31 failed IEEE CRC-32 verification (seed 0xA1)")
 
     subtype = buf[1] & 0x0F
-    if subtype in _BT_GAMEPLAY_SUBTYPES:
-        return _parse_common_input(buf, 2)
     if subtype == BT_INPUT_SUBTYPE_MIC:
-        mic_crc_ok = True if verify_crc else _verify_bt_input_frame(buf)
+        mic_crc_ok = (
+            True
+            if verify_crc
+            else verify_bt_frame_crc32(buf, BT_INPUT_REPORT_SIZE, seed=BT_CRC_SEED_INPUT)
+        )
         opus_end = BT_MIC_OPUS_OFFSET + BT_MIC_OPUS_LENGTH
         return BtMicPacket(
             sequence=(buf[1] >> 4) | (buf[2] << 4),
-            opus_frame=bytes(buf[BT_MIC_OPUS_OFFSET:opus_end]),
+            opus_frame=buf[BT_MIC_OPUS_OFFSET:opus_end],
             crc_valid=mic_crc_ok,
         )
-    raise ValueError(f"Unknown Bluetooth 0x31 input subtype: 0x{subtype:02X}")
+    return _parse_common_input(buf, 2)
 
 
-def parse_feature_firmware_info(raw: bytes | bytearray | memoryview) -> FirmwareInfo:
+def parse_feature_firmware_info(
+    raw: bytes | bytearray | memoryview,
+    *,
+    verify_bt_crc: bool = False,
+) -> FirmwareInfo:
     """Parse a 64-byte DualSense Feature Report 0x20 (firmware/hardware info)."""
-    buf = _validate_byte_buffer(raw, "raw")
+    require_bool("verify_bt_crc", verify_bt_crc)
+    buf = snapshot_byte_buffer(raw, "raw")
     if len(buf) < FEATURE_REPORT_FIRMWARE_SIZE:
         raise ValueError(
             f"Feature 0x20 firmware report requires {FEATURE_REPORT_FIRMWARE_SIZE} bytes, "
@@ -456,8 +458,12 @@ def parse_feature_firmware_info(raw: bytes | bytearray | memoryview) -> Firmware
         )
     if buf[0] != FEATURE_REPORT_FIRMWARE_ID:
         raise ValueError(f"Expected Feature report ID 0x20, got 0x{buf[0]:02X}")
-    build_date = bytes(buf[1:12]).split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
-    build_time = bytes(buf[12:20]).split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+    if verify_bt_crc and extract_bt_feature_report(buf, FEATURE_REPORT_FIRMWARE_SIZE) is None:
+        raise ValueError("Feature 0x20 firmware report failed Bluetooth CRC-32 verification")
+    raw_date = buf[1:12].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    raw_time = buf[12:20].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    build_date = strip_control_chars(raw_date).strip()
+    build_time = strip_control_chars(raw_time).strip()
     fw_type, sw_series, hw_info, fw_ver, upd_ver = _FIRMWARE_NUMS_STRUCT.unpack_from(buf, 20)
     return FirmwareInfo(
         build_date=build_date,
@@ -470,9 +476,14 @@ def parse_feature_firmware_info(raw: bytes | bytearray | memoryview) -> Firmware
     )
 
 
-def parse_feature_pairing_info(raw: bytes | bytearray | memoryview) -> PairingInfo:
+def parse_feature_pairing_info(
+    raw: bytes | bytearray | memoryview,
+    *,
+    verify_bt_crc: bool = False,
+) -> PairingInfo:
     """Parse a 20-byte DualSense Feature Report 0x09 (controller & host MAC addresses)."""
-    buf = _validate_byte_buffer(raw, "raw")
+    require_bool("verify_bt_crc", verify_bt_crc)
+    buf = snapshot_byte_buffer(raw, "raw")
     if len(buf) < FEATURE_REPORT_PAIRING_SIZE:
         raise ValueError(
             f"Feature 0x09 pairing report requires {FEATURE_REPORT_PAIRING_SIZE} bytes, "
@@ -480,6 +491,8 @@ def parse_feature_pairing_info(raw: bytes | bytearray | memoryview) -> PairingIn
         )
     if buf[0] != FEATURE_REPORT_PAIRING_ID:
         raise ValueError(f"Expected Feature report ID 0x09, got 0x{buf[0]:02X}")
+    if verify_bt_crc and extract_bt_feature_report(buf, FEATURE_REPORT_PAIRING_SIZE) is None:
+        raise ValueError("Feature 0x09 pairing report failed Bluetooth CRC-32 verification")
     mac = ":".join(f"{b:02X}" for b in reversed(buf[1:7]))
     host_mac = ":".join(f"{b:02X}" for b in reversed(buf[10:16]))
     return PairingInfo(mac_address=mac, host_mac_address=host_mac)
@@ -503,6 +516,8 @@ def _apply_audio_and_led_fields(
     if cmd.mute_led is not None:
         flag1 |= _F1_MUTE_LED
         buf[offset + 8] = int(cmd.mute_led)
+    if cmd.haptic_lpf:
+        flag1 |= _F1_HAPTIC_LPF
     if cmd.motor_power_reduction is not None:
         flag1 |= _F1_MOTOR_POWER_RED
         buf[offset + 36] = cmd.motor_power_reduction
@@ -580,7 +595,7 @@ def build_usb_output_report(cmd: OutputCommand) -> bytes:
 
 def build_bt_audio_sync(packet_counter: int) -> bytes:
     """Build the 7-byte Bluetooth audio sync TLV (0x11) payload."""
-    counter = _require_non_negative_int("packet_counter", packet_counter)
+    counter = require_non_negative_int("packet_counter", packet_counter)
     return bytes([0xFE, 0x40, 0x40, 0x40, 0x40, 0x40, counter & 0xFF])
 
 
@@ -588,8 +603,8 @@ def build_bt_haptics_report(
     seq: int, pkt_counter: int, tlv_64b: bytes | bytearray | memoryview
 ) -> bytes:
     """Fast-path builder for 142-byte BT 0x32 haptics report (0x91 0x07 + 0x92 0x40 + CRC32)."""
-    seq_val = _require_non_negative_int("seq", seq)
-    pkt_val = _require_non_negative_int("pkt_counter", pkt_counter)
+    seq_val = require_non_negative_int("seq", seq)
+    pkt_val = require_non_negative_int("pkt_counter", pkt_counter)
     tlv_buf = _require_tlv_buffer(
         tlv_64b, "BT haptics TLV 0x12 payload", BT_HAPTICS_TLV_PAYLOAD_SIZE
     )
@@ -605,12 +620,7 @@ def _validate_bt_tlv_payloads(
     haptics_tlv_64b: bytes | bytearray | memoryview | None,
     speaker_opus_200b: bytes | bytearray | memoryview | None,
     headset_opus_200b: bytes | bytearray | memoryview | None,
-) -> tuple[
-    bytes | bytearray | memoryview | None,
-    bytes | bytearray | memoryview | None,
-    bytes | bytearray | memoryview | None,
-    bytes | bytearray | memoryview | None,
-]:
+) -> tuple[bytes | None, bytes | None, bytes | None, bytes | None]:
     sync_buf = (
         _require_tlv_buffer(
             audio_sync, "BT audio sync TLV 0x11 payload", BT_AUDIO_SYNC_TLV_PAYLOAD_SIZE
@@ -648,10 +658,10 @@ def _append_bt_report_tlvs(
     body_limit: int,
     *,
     include_state: bool,
-    audio_sync: bytes | bytearray | memoryview | None,
-    haptics_tlv_64b: bytes | bytearray | memoryview | None,
-    speaker_opus_200b: bytes | bytearray | memoryview | None,
-    headset_opus_200b: bytes | bytearray | memoryview | None,
+    audio_sync: bytes | None,
+    haptics_tlv_64b: bytes | None,
+    speaker_opus_200b: bytes | None,
+    headset_opus_200b: bytes | None,
 ) -> None:
     cursor = 2
     if audio_sync is not None:
@@ -674,9 +684,9 @@ def _validate_bt_report_header(
 ) -> tuple[int, int, int]:
     if not isinstance(cmd, OutputCommand):
         raise TypeError(f"cmd must be OutputCommand, got {type(cmd).__name__}")
-    seq_val = _require_non_negative_int("seq", seq)
-    rid_val = _require_int("report_id", report_id)
-    _require_bool("include_state", include_state)
+    seq_val = require_non_negative_int("seq", seq)
+    rid_val = require_int("report_id", report_id)
+    require_bool("include_state", include_state)
     total_size = BT_OUTPUT_REPORT_SIZES.get(rid_val)
     if total_size is None:
         raise ValueError(f"Unsupported BT output report ID: 0x{rid_val:02X}")
@@ -738,12 +748,12 @@ def _append_sized_tlv(
         raise TypeError(f"buf must be bytearray, got {type(buf).__name__}")
     if not isinstance(tag, BtTlvTag):
         raise TypeError(f"tag must be BtTlvTag, got {type(tag).__name__}")
-    cur = _require_non_negative_int("cursor", cursor)
-    lim = _require_non_negative_int("limit", limit)
+    cur = require_non_negative_int("cursor", cursor)
+    lim = require_non_negative_int("limit", limit)
     buf_len = bytearray.__len__(buf)
     if lim > buf_len:
         raise ValueError(f"limit ({lim}) exceeds buffer size ({buf_len})")
-    data = _validate_byte_buffer(payload, "payload")
+    data = snapshot_byte_buffer(payload, "payload")
     data_len = len(data)
     if data_len > 0xFF:
         raise ValueError(f"TLV 0x{int(tag):02X} payload exceeds 255 bytes: {data_len}")

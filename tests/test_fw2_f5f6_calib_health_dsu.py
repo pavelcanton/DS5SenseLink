@@ -92,14 +92,14 @@ def _oracle_linux_imu_calibrate(
     raw_gyro: tuple[int, int, int],
     raw_accel: tuple[int, int, int],
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """Independent Linux hid-playstation.c Feature 0x05 calibration oracle."""
+    """Independent Linux 6.3+ hid-playstation.c Feature 0x05 calibration oracle (gyro bias=0)."""
     fields = struct.unpack_from("<17h", raw_05, 1)
     speed_2x = fields[9] + fields[10]
     g_out: list[float] = []
     for idx in range(3):
-        bias = fields[idx]
-        denom = fields[3 + 2 * idx] - fields[4 + 2 * idx]
-        g_out.append((raw_gyro[idx] - bias) * (speed_2x / denom))
+        raw_bias = fields[idx]
+        denom = abs(fields[3 + 2 * idx] - raw_bias) + abs(fields[4 + 2 * idx] - raw_bias)
+        g_out.append(raw_gyro[idx] * (speed_2x / denom))
     a_out: list[float] = []
     for idx in range(3):
         plus_v, minus_v = fields[11 + 2 * idx], fields[12 + 2 * idx]
@@ -946,9 +946,9 @@ class TestDsuMotionServerLiveUdp:
                 assert math.isclose(ax, 1.0, abs_tol=1e-4)
                 assert math.isclose(ay, 0.0, abs_tol=1e-4)
                 assert math.isclose(az, -1.0, abs_tol=1e-4)
-                assert math.isclose(gp, 100.0, abs_tol=1e-3)
-                assert math.isclose(gy, -50.0, abs_tol=1e-3)
-                assert math.isclose(gr, 0.0, abs_tol=1e-3)
+                assert math.isclose(gp, 101.0, abs_tol=1e-3)
+                assert math.isclose(gy, -52.0, abs_tol=1e-3)
+                assert math.isclose(gr, 3.0, abs_tol=1e-3)
 
                 # 4. Second sample across 32-bit sensor_timestamp wrap (+0x600 ticks = +512 us)
                 st2 = InputState(
