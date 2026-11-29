@@ -588,6 +588,7 @@ class TestF1TelemetryOracle:
             asm.ingest(
                 encode_f1_motion_ex(
                     packet_format=2025,
+                    player_car_index=5,
                     wheel_slip_ratio_rl_rr_fl_fr=(0.05, 0.05, -0.90, -0.80),
                 )
             )
@@ -608,6 +609,7 @@ class TestF1TelemetryOracle:
         f2 = asm.ingest(
             encode_f1_motion_ex(
                 packet_format=2025,
+                player_car_index=5,
                 wheel_slip_ratio_rl_rr_fl_fr=(0.0, 0.0, 0.0, 0.0),
                 wheel_slip_angle_rl_rr_fl_fr=(0.88, 0.82, 0.10, 0.10),
             )
@@ -754,6 +756,74 @@ class TestF1TelemetryOracle:
         asm = F1TelemetryAssembler()
         truncated_p6 = encode_f1_car_telemetry(packet_format=2024, player_car_index=0)[:49]
         assert asm.ingest(truncated_p6) is None
+
+    def test_w2_fix08_f1_motion_ex_car0_resets_car5_and_isolates_slip(self) -> None:
+        """FIX-08: Car 0 (P1) in Packet 13 MotionEx is validated uniformly with Packets 6 and 7."""
+        # 1. Car 5 active -> Car 0 MotionEx arrives -> must reset Car 5 cached frame & max_rpm
+        asm = F1TelemetryAssembler()
+        assert (
+            asm.ingest(
+                encode_f1_car_status(
+                    packet_format=2025, player_car_index=5, max_rpm=9200, frame_identifier=100
+                )
+            )
+            is None
+        )
+        f5 = asm.ingest(
+            encode_f1_car_telemetry(
+                packet_format=2025, player_car_index=5, brake=0.9, frame_identifier=100
+            )
+        )
+        assert f5 is not None and f5.max_rpm == pytest.approx(9200.0)
+        # Car 0 MotionEx must reset Car 5 volatile state (returns None, does NOT patch Car 5 frame)
+        assert (
+            asm.ingest(
+                encode_f1_motion_ex(
+                    packet_format=2025,
+                    player_car_index=0,
+                    wheel_slip_ratio_rl_rr_fl_fr=(0.1, 0.1, 0.85, 0.85),
+                    frame_identifier=101,
+                )
+            )
+            is None
+        )
+        f0 = asm.ingest(
+            encode_f1_car_telemetry(
+                packet_format=2025, player_car_index=0, brake=0.9, frame_identifier=101
+            )
+        )
+        assert f0 is not None
+        assert f0.max_rpm == pytest.approx(13_500.0)
+        assert f0.wheel_slip_front == pytest.approx(0.85, abs=1e-4)
+        assert f0.abs_active is True
+
+        # 2. Car 0 MotionEx arrives first -> Car 5 CarTelemetry arrives next -> zero slip bleed
+        asm_iso = F1TelemetryAssembler()
+        assert (
+            asm_iso.ingest(
+                encode_f1_motion_ex(
+                    packet_format=2025,
+                    player_car_index=0,
+                    wheel_slip_ratio_rl_rr_fl_fr=(0.9, 0.9, 0.95, 0.95),
+                    frame_identifier=200,
+                )
+            )
+            is None
+        )
+        f5_iso = asm_iso.ingest(
+            encode_f1_car_telemetry(
+                packet_format=2025,
+                player_car_index=5,
+                throttle=0.9,
+                brake=0.9,
+                frame_identifier=200,
+            )
+        )
+        assert f5_iso is not None
+        assert f5_iso.wheel_slip_front == 0.0
+        assert f5_iso.wheel_slip_rear == 0.0
+        assert f5_iso.abs_active is False
+        assert f5_iso.tc_active is False
 
 
 # =============================================================================

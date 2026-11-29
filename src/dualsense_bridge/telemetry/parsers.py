@@ -200,26 +200,18 @@ class F1TelemetryAssembler:
             self._max_rpm = F1_DEFAULT_MAX_RPM
 
     def _sync_session(self, hdr: F1PacketHeader) -> bool:
-        car_idx_known = hdr.packet_id != F1_PACKET_MOTION_EX or hdr.player_car_index != 0
-        car_changed = (
-            car_idx_known
-            and self._player_car_index is not None
-            and self._player_car_index != hdr.player_car_index
-        )
         if (
             self._session_uid is None
             or self._session_uid != hdr.session_uid
             or self._packet_format != hdr.packet_format
-            or car_changed
+            or self._player_car_index != hdr.player_car_index
         ):
             self._reset_volatile_state(reset_max_rpm=True)
             self._session_uid = hdr.session_uid
             self._packet_format = hdr.packet_format
-            self._player_car_index = hdr.player_car_index if car_idx_known else None
+            self._player_car_index = hdr.player_car_index
             self._last_frame_id = hdr.frame_identifier
             return True
-        if car_idx_known and self._player_car_index is None:
-            self._player_car_index = hdr.player_car_index
         delta = (hdr.frame_identifier - self._last_frame_id) & 0xFFFFFFFF
         if delta == 0:
             return True

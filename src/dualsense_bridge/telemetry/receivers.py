@@ -359,7 +359,27 @@ def drain_udp_socket(sock: socket.socket, max_packets: int = MAX_UDP_DRAIN_PER_T
     return packets
 
 
+def _is_task_live(
+    task: asyncio.Task[None] | None,
+    running_loop: asyncio.AbstractEventLoop | None = None,
+) -> bool:
+    if task is None or task.done():
+        return False
+    task_loop = task.get_loop()
+    if task_loop.is_closed():
+        return False
+    return running_loop is None or task_loop is running_loop
+
+
 async def _await_task_shutdown(task: asyncio.Task[None]) -> None:
+    task_loop = task.get_loop()
+    if task_loop.is_closed():
+        return
+    if task_loop is not asyncio.get_running_loop():
+        if not task.done():
+            with contextlib.suppress(RuntimeError):
+                task_loop.call_soon_threadsafe(task.cancel)
+        return
     if not task.done():
         task.cancel()
     try:
@@ -421,6 +441,20 @@ class TelemetryManager:
         self._last_shm_advance_ts: dict[str, float] = {}
         self._bind_warnings: list[str] = []
 
+    def __del__(self, _suppress: Any = contextlib.suppress) -> None:
+        with _suppress(Exception):
+            sockets = getattr(self, "_sockets", None)
+            if sockets:
+                for sock in list(sockets.values()):
+                    with _suppress(OSError):
+                        sock.close()
+                sockets.clear()
+            shm_views = getattr(self, "_shm_views", None)
+            if shm_views:
+                for view in list(shm_views.values()):
+                    with _suppress(Exception):
+                        view.close()
+
     def _get_lifecycle_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
         if self._lifecycle_lock is None or self._lifecycle_loop is not loop:
@@ -430,7 +464,7 @@ class TelemetryManager:
     @property
     def is_running(self) -> bool:
         with self._state_lock:
-            return self._running
+            return self._running and _is_task_live(self._task)
 
     @property
     def bound_ports(self) -> dict[str, int]:
@@ -452,7 +486,9 @@ class TelemetryManager:
         self._f1_assembler.reset()
 
     def _cleanup_resources(self) -> None:
-        self._task = None
+        with self._state_lock:
+            self._task = None
+            self._running = False
         self._close_sockets()
         for view in self._shm_views.values():
             view.close()
@@ -462,23 +498,25 @@ class TelemetryManager:
         """Bind loopback UDP telemetry sockets and begin deadline-paced polling loop."""
         effective_hz = _validate_poll_hz(poll_hz)
         async with self._get_lifecycle_lock():
+            running_loop = asyncio.get_running_loop()
             with self._state_lock:
-                running = self._running
-            if self._task is not None and not self._task.done():
-                if running:
-                    return self.get_status()
-                await _await_task_shutdown(self._task)
+                running, old_task = self._running, self._task
+            if running and _is_task_live(old_task, running_loop=running_loop):
+                return self.get_status()
+            if old_task is not None:
+                await _await_task_shutdown(old_task)
             self._cleanup_resources()
             with self._state_lock:
                 self._bind_warnings.clear()
             try:
                 self._open_udp_sockets()
+                task = asyncio.create_task(self._poll_loop(1.0 / effective_hz))
                 with self._state_lock:
-                    self._running = True
-                self._task = asyncio.create_task(self._poll_loop(1.0 / effective_hz))
+                    self._task, self._running = task, True
             except BaseException:
                 with self._state_lock:
                     self._running = False
+                    self._task = None
                 self._close_sockets()
                 raise
             return self.get_status()
@@ -486,8 +524,8 @@ class TelemetryManager:
     async def stop(self) -> None:
         """Stop telemetry polling and close all UDP sockets & persistent SHM views."""
         async with self._get_lifecycle_lock():
-            task = self._task
             with self._state_lock:
+                task = self._task
                 self._running = False
             try:
                 if task is not None:
@@ -682,6 +720,9 @@ class TelemetryManager:
     ) -> TelemetryFrame | None:
         raw = self._read_sim_shm(src, shm_name)
         if raw is None and self._is_transient_shm_skip(src):
+            if self._is_shm_stale(src):
+                self._close_persistent_shm(src)
+                return self._make_ac_pause_frame(src, reset_pkt_id=False)
             return None
         if raw is None or len(raw) < AC_PHYSICS_MIN_LEN:
             return self._deactivate_ac(src, force_close=False)
@@ -724,6 +765,8 @@ class TelemetryManager:
     def _poll_scs_shm(self) -> TelemetryFrame | None:
         raw = self._read_sim_shm("scs", SCS_SHM_NAME, SCS_SHM_READ_LEN)
         if raw is None and self._is_transient_shm_skip("scs"):
+            if self._scs_active and self._is_shm_stale("scs"):
+                return self._clear_scs_active(reset_time=False)
             return None
         if raw is None or len(raw) < SCS_SHM_MIN_LEN:
             return self._deactivate_scs(force_close=raw is not None)
@@ -749,7 +792,10 @@ class TelemetryManager:
             ) if f is not None
         ]
         live = next((f for f in cands if f.is_race_on), None)
-        chosen = live or (None if udp_live else next((f for f in cands if not f.is_race_on), None))
+        suppress_pause = udp_live or self._has_active_shm()
+        chosen = live or (
+            None if suppress_pause else next((f for f in cands if not f.is_race_on), None)
+        )
         if chosen is not None:
             self._dispatch_frame(chosen)
         return chosen
@@ -782,9 +828,10 @@ class TelemetryManager:
 
     def get_status(self) -> dict[str, Any]:
         with self._state_lock:
+            live = self._running and _is_task_live(self._task)
             return {
-                "running": self._running,
-                "ports": dict(self._bound_ports) if self._running else dict(self._ports),
+                "running": live,
+                "ports": dict(self._bound_ports) if live else dict(self._ports),
                 "packets_by_source": dict(self._packets_by_source),
                 "last_frame_ts": self._last_frame_ts,
                 "last_frame": self._last_frame.to_dict() if self._last_frame else None,

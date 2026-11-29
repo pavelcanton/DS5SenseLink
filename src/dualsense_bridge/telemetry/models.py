@@ -174,6 +174,7 @@ def map_telemetry_to_output(frame: TelemetryFrame) -> OutputCommand:
             enable_rumble=True,
             preserve_audio_haptics=True,
             lightbar_rgb=(0, 112, 243),
+            allow_unofficial_triggers=False,
         )
 
     impact = clamp_unit(finite_float(frame.impact_g, 0.0) / 4.0)
@@ -189,4 +190,5 @@ def map_telemetry_to_output(frame: TelemetryFrame) -> OutputCommand:
         enable_rumble=True,
         preserve_audio_haptics=True,
         lightbar_rgb=_compute_rpm_lightbar(frame),
+        allow_unofficial_triggers=False,
     )

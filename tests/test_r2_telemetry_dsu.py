@@ -5,6 +5,8 @@ from __future__ import annotations
 import array
 import asyncio
 import ctypes
+import gc
+import ipaddress
 import json
 import math
 import socket
@@ -43,7 +45,12 @@ from dualsense_bridge.telemetry.dsu_server import (
     DSU_VIRTUAL_SLOT_MAC,
     DsuClientPacket,
     DsuMotionServer,
+    _close_transport_safely,
+    _DsuDatagramProtocol,
     _is_loopback_peer,
+    _is_self_peer,
+    _is_valid_peer_addr,
+    _resolve_bind_target,
     _safe_f32,
     build_dsu_packet,
     parse_dsu_client_packet,
@@ -1304,3 +1311,671 @@ def test_r2_multi_source_is_race_on_flapping_precedence_callback_survival_and_st
             assert f_reborn is not None and f_reborn.source == src and f_reborn.is_race_on is True
         finally:
             asyncio.run(mgr_p.stop())
+
+
+# ===========================================================================
+# 13. Wave 2 Audit Regressions: FIX-01..FIX-04 (DSU Server)
+# ===========================================================================
+
+
+@pytest.mark.unit
+def test_w2_fix01_dsu_multi_slot_subscription_and_independent_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("dualsense_bridge.telemetry.dsu_server.time.monotonic", lambda: clock[0])
+    srv = DsuMotionServer(max_clients=8, client_ttl_s=5.0)
+    sent: list[tuple[bytes, Any]] = []
+
+    class _Tx:
+        def is_closing(self) -> bool:
+            return False
+
+        def sendto(self, data: bytes, addr: Any) -> None:
+            sent.append((data, addr))
+
+    srv._transport = cast(Any, _Tx())
+    srv.push_input_state(InputState(lx=200, sensor_timestamp=3000), connected=True)
+    peer = ("127.0.0.1", 45123)
+
+    # Cemu/Dolphin/Yuzu/Ryujinx pattern: register slots 0, 1, 2, 3 from one UDP endpoint
+    r0 = srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 0, b"\x00" * 6)), peer
+    )
+    assert len(r0) == 1
+    for slot in (1, 2, 3):
+        rx = srv._handle_datagram(
+            _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, slot, b"\x00" * 6)), peer
+        )
+        assert rx == []  # No duplicate immediate pad push for non-slot-0 registrations
+
+    # Slot-0 subscription survived slots 1..3
+    sent.clear()
+    assert srv.push_input_state(InputState(lx=180, sensor_timestamp=6000), connected=True) == 1
+    assert len(sent) == 1 and sent[0][1] == peer
+
+    # Refresh ONLY slot 1 past client_ttl_s: peer remains tracked, slot0 expires independently
+    clock[0] = 104.0
+    assert srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 1, b"\x00" * 6)), peer
+    ) == []
+    clock[0] = 106.0
+    assert srv.get_status()["active_clients"] == 1
+    assert srv.push_input_state(InputState(lx=170, sensor_timestamp=9000), connected=True) == 0
+
+    # MAC-based subscription survives slot 2, then expires independently
+    r_mac = srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x02, 3, DSU_VIRTUAL_SLOT_MAC)), peer
+    )
+    assert len(r_mac) == 1
+    assert srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 2, b"\x00" * 6)), peer
+    ) == []
+    assert srv.push_input_state(InputState(sensor_timestamp=12000), connected=True) == 1
+    clock[0] = 110.0
+    srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 2, b"\x00" * 6)), peer
+    )
+    clock[0] = 112.0
+    assert srv.push_input_state(InputState(sensor_timestamp=15000), connected=True) == 0
+
+    # flags==0 (all) & flags==0x03 (both slot0 & mac0) survive slot 3 and expire independently
+    r_all = srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x00, 0, b"\x00" * 6)), peer
+    )
+    assert len(r_all) == 1
+    assert srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 3, b"\x00" * 6)), peer
+    ) == []
+    assert srv.push_input_state(InputState(sensor_timestamp=18000), connected=True) == 1
+    clock[0] = 116.0
+    srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 3, b"\x00" * 6)), peer
+    )
+    clock[0] = 118.0
+    assert srv.push_input_state(InputState(sensor_timestamp=21000), connected=True) == 0
+
+    r_both = srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x03, 0, DSU_VIRTUAL_SLOT_MAC)), peer
+    )
+    assert len(r_both) == 1
+    assert srv._clients[peer].slot0_seen == 118.0 and srv._clients[peer].mac0_seen == 118.0
+
+
+@pytest.mark.unit
+def test_w2_fix02_dsu_monotonic_state_seq_no_ghost_resurrection_or_ts_regression() -> None:
+    sent: list[bytes] = []
+
+    class _Tx:
+        def __init__(self, closing: bool = False) -> None:
+            self.closing = closing
+
+        def is_closing(self) -> bool:
+            return self.closing
+
+        def sendto(self, data: bytes, _addr: Any) -> None:
+            sent.append(data)
+
+    queued: list[tuple[Any, tuple[Any, ...]]] = []
+
+    class _FakeLoop:
+        def __init__(self, *, raise_rt: bool = False) -> None:
+            self.raise_rt = raise_rt
+
+        def is_closed(self) -> bool:
+            return False
+
+        def call_soon_threadsafe(self, fn: Any, *args: Any) -> None:
+            if self.raise_rt:
+                raise RuntimeError("loop closing")
+            queued.append((fn, args))
+
+    srv = DsuMotionServer(client_ttl_s=30.0)
+    tx = _Tx()
+    srv._transport = cast(Any, tx)
+    srv._loop = cast(Any, _FakeLoop())
+    peer = ("127.0.0.1", 46000)
+    srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 0, b"\x00" * 6)), peer
+    )
+
+    # 1. Worker thread pushes active frame (seq=1, queued); keepalive or disconnect overtakes it
+    assert srv.push_input_state(InputState(lx=250, sensor_timestamp=3000), connected=True) == 1
+    assert srv.push_input_state(InputState(lx=220, sensor_timestamp=9000), connected=True) == 1
+    assert len(queued) == 2
+
+    # Keepalive arrives before queued worker callbacks drain -> emits seq=2 (ts=3000us)
+    keepalive = srv._handle_datagram(
+        _enc_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x01, 0, b"\x00" * 6)), peer
+    )
+    assert len(keepalive) == 1
+    ts_keepalive = struct.unpack_from("<Q", _verify_dsus(keepalive[0])[3], 48)[0]
+
+    # Drain queued seq=1 (ts=1000us < keepalive): MUST be dropped (no backward ts regression!)
+    fn1, args1 = queued.pop(0)
+    assert fn1(*args1) == 0
+    assert sent == []
+    # Drain queued seq=2 (ts=3000us == keepalive): allowed without backward regression
+    fn2, args2 = queued.pop(0)
+    assert fn2(*args2) == 1
+    assert struct.unpack_from("<Q", _verify_dsus(sent[-1])[3], 48)[0] >= ts_keepalive
+
+    # 2. Ghost active-pad resurrection race: worker queues active (seq=3), on-loop sends disconnect
+    sent.clear()
+    assert srv.push_input_state(InputState(lx=240, sensor_timestamp=12000), connected=True) == 1
+    assert len(queued) == 1
+    # Simulate on-loop disconnect push overtaking queued worker snapshot
+    srv._loop = None
+    assert srv.push_input_state(InputState(sensor_timestamp=12000), connected=False) == 1
+    assert len(sent) == 1 and _verify_dsus(sent[0])[3][11] == 0  # disconnected neutral pad
+    fn3, args3 = queued.pop(0)
+    assert fn3(*args3) == 0  # Stale active snapshot MUST NOT resurrect pad!
+    assert len(sent) == 1
+
+    # 3. Defensive guards in _send_pad_snapshot_on_loop & call_soon_threadsafe RuntimeError
+    assert srv._send_pad_snapshot_on_loop(
+        cast(Any, _Tx(closing=True)), [peer], InputState(), None, "usb", True, 0, 99
+    ) == 0
+    assert srv._send_pad_snapshot_on_loop(
+        cast(Any, _Tx()), [peer], InputState(), None, "usb", True, 0, 99
+    ) == 0
+    srv._loop = cast(Any, _FakeLoop(raise_rt=True))
+    assert srv.push_input_state(InputState(sensor_timestamp=15000), connected=True) == 0
+
+
+@pytest.mark.integration
+def test_w2_fix03_dsu_localhost_ipv4_bind_and_pre_ready_datagram_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _resolve_bind_target("localhost") == ("127.0.0.1", socket.AF_INET)
+    assert _resolve_bind_target("LOCALHOST") == ("127.0.0.1", socket.AF_INET)
+    assert _resolve_bind_target("127.0.0.1") == ("127.0.0.1", socket.AF_INET)
+    assert _resolve_bind_target("::1") == ("::1", socket.AF_INET6)
+    assert _resolve_bind_target("::1%lo0") == ("::1%lo0", socket.AF_INET6)
+    assert _resolve_bind_target("custom-host.local") == ("custom-host.local", None)
+
+    async def _run() -> None:
+        port = _pick_free_udp_port()
+        srv = DsuMotionServer(host="localhost", port=port)
+        bound_port = await srv.start()
+        try:
+            assert bound_port == port
+            assert srv.get_status()["host"] == "localhost"
+            assert srv._bound_host == "127.0.0.1"
+            assert srv._transport is not None
+            raw_sock = srv._transport.get_extra_info("socket")
+            assert raw_sock is not None and raw_sock.family == socket.AF_INET
+
+            # Real IPv4 loopback client handshake succeeds deterministically
+            got: asyncio.Queue[bytes] = asyncio.Queue()
+
+            class _Rx(asyncio.DatagramProtocol):
+                def datagram_received(self, data: bytes, _addr: Any) -> None:
+                    got.put_nowait(data)
+
+            loop = asyncio.get_running_loop()
+            c_tx, _ = await loop.create_datagram_endpoint(_Rx, local_addr=("127.0.0.1", 0))
+            try:
+                c_tx.sendto(_enc_dsuc(DSU_MSG_VERSION, b""), ("127.0.0.1", port))
+                resp = await asyncio.wait_for(got.get(), timeout=1.0)
+                _, _, msg_t, _ = _verify_dsus(resp)
+                assert msg_t == DSU_MSG_VERSION
+            finally:
+                c_tx.close()
+        finally:
+            await srv.stop()
+
+        # Pre-ready gate & hostname family omission when allow_non_loopback=True
+        loop = asyncio.get_running_loop()
+        captured_kwargs: dict[str, Any] = {}
+        early_replies: list[bytes] = []
+
+        class _MockTx:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def get_extra_info(self, name: str) -> Any:
+                return ("198.51.100.5", port) if name == "sockname" else None
+
+            def is_closing(self) -> bool:
+                return self.closed
+
+            def sendto(self, data: bytes, _addr: Any) -> None:
+                early_replies.append(data)
+
+            def close(self) -> None:
+                self.closed = True
+
+        mock_tx = _MockTx()
+        created_proto: list[_DsuDatagramProtocol] = []
+
+        async def _fake_ep(proto_factory: Any, **kw: Any) -> Any:
+            captured_kwargs.update(kw)
+            proto = proto_factory()
+            created_proto.append(proto)
+            proto.connection_made(mock_tx)
+            # Deliver datagram BEFORE start() validates sockname & calls mark_ready()
+            proto.datagram_received(_enc_dsuc(DSU_MSG_VERSION, b""), ("198.51.100.9", 41111))
+            return mock_tx, proto
+
+        monkeypatch.setattr(loop, "create_datagram_endpoint", _fake_ep)
+        srv_host = DsuMotionServer(host="custom-host.local", port=port, allow_non_loopback=True)
+        assert await srv_host.start() == port
+        assert "family" not in captured_kwargs
+        assert early_replies == [] and srv_host.get_status()["packets_received"] == 0
+        # After start() calls mark_ready(), datagrams are served normally
+        created_proto[0].datagram_received(
+            _enc_dsuc(DSU_MSG_VERSION, b""), ("198.51.100.9", 41111)
+        )
+        assert len(early_replies) == 1 and srv_host.get_status()["packets_received"] == 1
+        await srv_host.stop()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.integration
+def test_w2_fix04_dsu_closed_cross_loop_lifecycle_and_zero_socket_leak() -> None:
+    # 1. Closed loop without stop(): running==False, push==0, restart & stop free OS UDP port
+    port = _pick_free_udp_port()
+    srv = DsuMotionServer(port=port)
+    asyncio.run(srv.start())  # Deliberately leave server open as loop closes!
+    assert srv.get_status()["running"] is False
+    assert srv.push_input_state(InputState()) == 0
+
+    async def _restart_and_stop() -> None:
+        assert await srv.start() == port
+        assert srv.get_status()["running"] is True
+        await srv.stop()
+        assert srv.get_status()["running"] is False
+
+    asyncio.run(_restart_and_stop())
+
+    # Closed loop followed by stop() on a fresh loop frees port immediately
+    asyncio.run(srv.start())
+    assert srv._transport is not None
+    leaked_sock = getattr(srv._transport, "_sock", None)
+    assert leaked_sock is not None and leaked_sock.fileno() != -1
+    asyncio.run(srv.stop())
+    assert leaked_sock.fileno() == -1
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", port))
+
+    # 2. Paused foreign loop: start() on fresh loop tears down foreign transport & rebinds port
+    foreign_loop = asyncio.new_event_loop()
+    try:
+        foreign_loop.run_until_complete(srv.start())
+        asyncio.run(_restart_and_stop())
+        foreign_loop.run_until_complete(asyncio.sleep(0))
+    finally:
+        foreign_loop.close()
+
+    # 3. Running foreign loop in another thread: stop() schedules close via call_soon_threadsafe
+    bg_loop = asyncio.new_event_loop()
+    bg_ready = threading.Event()
+
+    def _run_bg() -> None:
+        asyncio.set_event_loop(bg_loop)
+        bg_ready.set()
+        bg_loop.run_forever()
+
+    bg_thread = threading.Thread(target=_run_bg, daemon=True)
+    bg_thread.start()
+    assert bg_ready.wait(timeout=2.0)
+    try:
+        fut = asyncio.run_coroutine_threadsafe(srv.start(), bg_loop)
+        assert fut.result(timeout=2.0) == port
+        asyncio.run(srv.stop())
+        assert srv.get_status()["running"] is False
+        # Drain scheduled close on bg_loop before stopping it
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.02), bg_loop).result(timeout=2.0)
+    finally:
+        bg_loop.call_soon_threadsafe(bg_loop.stop)
+        bg_thread.join(timeout=2.0)
+        bg_loop.close()
+
+    # 4. Same-loop closing transport in start(), stop() with closed_evt=None & RuntimeError guard
+    async def _same_loop_stale_and_fallbacks() -> None:
+        srv_stale = DsuMotionServer(port=port)
+        evt = asyncio.Event()
+        evt.set()
+        closed_flag = [False]
+
+        class _ClosingTx:
+            def is_closing(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                closed_flag[0] = True
+
+        srv_stale._transport = cast(Any, _ClosingTx())
+        srv_stale._loop = asyncio.get_running_loop()
+        srv_stale._closed_event = evt
+        assert await srv_stale.start() == port
+        assert closed_flag[0] is True
+        await srv_stale.stop()
+
+        # stop() when closed_event is None (injected transport)
+        closed_no_evt = [False]
+
+        class _NoEvtTx:
+            def close(self) -> None:
+                closed_no_evt[0] = True
+
+        srv_stale._transport = cast(Any, _NoEvtTx())
+        srv_stale._closed_event = None
+        await srv_stale.stop()
+        assert closed_no_evt[0] is True
+
+    asyncio.run(_same_loop_stale_and_fallbacks())
+
+    raw_closed = [False]
+
+    class _DummySock:
+        def close(self) -> None:
+            raw_closed[0] = True
+
+    class _BoomCloseTx:
+        def get_extra_info(self, name: str) -> Any:
+            return _DummySock() if name == "socket" else None
+
+        def close(self) -> None:
+            raise RuntimeError("boom")
+
+    _close_transport_safely(cast(Any, _BoomCloseTx()), None)
+    assert raw_closed[0] is True
+
+    # 5. GC (__del__) frees raw OS UDP socket when started instance is dropped after loop closes
+    port_gc = _pick_free_udp_port()
+    srv_gc = DsuMotionServer(port=port_gc)
+    asyncio.run(srv_gc.start())
+    assert srv_gc._transport is not None
+    gc_sock = getattr(srv_gc._transport, "_sock", None)
+    assert gc_sock is not None and gc_sock.fileno() != -1
+    del srv_gc
+    gc.collect()
+    assert gc_sock.fileno() == -1
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", port_gc))
+
+
+# ===========================================================================
+# 14. Wave 2 Audit Regressions: FIX-05..FIX-09 (Receivers, Parsers, Models)
+# ===========================================================================
+
+
+@pytest.mark.integration
+def test_w2_fix05_telemetry_manager_closed_cross_loop_lifecycle_and_gc() -> None:
+    port = _pick_free_udp_port()
+
+    def _mk(p: int) -> TelemetryManager:
+        return TelemetryManager(
+            forza_port=p, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+            shm_reader=lambda _n, _s: None,
+        )
+
+    # 1. Closed loop without stop(): is_running==False, ports fallback, fresh start & stop succeed
+    mgr = _mk(port)
+    asyncio.run(mgr.start(poll_hz=60.0))  # Deliberately exit loop without stop()!
+    assert mgr.is_running is False
+    st = mgr.get_status()
+    assert st["running"] is False and st["ports"]["forza"] == port
+    old_sock = mgr._sockets["forza"]
+    assert old_sock.fileno() != -1
+    asyncio.run(mgr.stop())
+    assert old_sock.fileno() == -1 and mgr._sockets == {}
+
+    # Closed loop followed directly by start() on a fresh loop rebinds exact same port
+    asyncio.run(mgr.start(poll_hz=60.0))
+
+    async def _restart_and_stop() -> None:
+        st2 = await mgr.start(poll_hz=60.0)
+        assert mgr.is_running is True and st2["running"] is True
+        assert st2["ports"]["forza"] == port
+        await mgr.stop()
+        assert mgr.is_running is False
+
+    asyncio.run(_restart_and_stop())
+
+    # 1b. Manually closed loop with non-done task: _is_task_live returns False, stop() cleans up
+    raw_loop = asyncio.new_event_loop()
+    raw_loop.run_until_complete(mgr.start(poll_hz=60.0))
+    raw_loop.close()
+    assert mgr._task is not None and not mgr._task.done()
+    assert mgr.is_running is False
+    asyncio.run(mgr.stop())
+    assert mgr._sockets == {}
+
+    # 2. Cross-loop (running foreign loop in thread): stop() and start() cancel via threadsafe
+    bg_loop = asyncio.new_event_loop()
+    bg_ready = threading.Event()
+
+    def _run_bg() -> None:
+        asyncio.set_event_loop(bg_loop)
+        bg_ready.set()
+        bg_loop.run_forever()
+
+    bg_thread = threading.Thread(target=_run_bg, daemon=True)
+    bg_thread.start()
+    assert bg_ready.wait(timeout=2.0)
+    try:
+        asyncio.run_coroutine_threadsafe(mgr.start(poll_hz=60.0), bg_loop).result(timeout=2.0)
+        bg_task = mgr._task
+        assert bg_task is not None
+        asyncio.run(_restart_and_stop())
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.02), bg_loop).result(timeout=2.0)
+        assert bg_task.done()
+    finally:
+        bg_loop.call_soon_threadsafe(bg_loop.stop)
+        bg_thread.join(timeout=2.0)
+        bg_loop.close()
+
+    # 3. GC (__del__) closes unclosed sockets and frees OS UDP port when dropped after loop close
+    port_gc = _pick_free_udp_port()
+    mgr_gc = _mk(port_gc)
+    asyncio.run(mgr_gc.start(poll_hz=60.0))
+    gc_sock = mgr_gc._sockets["forza"]
+    assert gc_sock.fileno() != -1
+    del mgr_gc
+    gc.collect()
+    assert gc_sock.fileno() == -1
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", port_gc))
+
+
+@pytest.mark.unit
+def test_w2_fix06_sustained_shm_seqlock_torn_reads_honor_stale_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    clock = [100.0]
+    monkeypatch.setattr("dualsense_bridge.telemetry.receivers.time.monotonic", lambda: clock[0])
+
+    ac_v1, ac_v2 = _enc_ac(pkt_id=7, brake=0.8), _enc_ac(pkt_id=8, brake=0.8)
+    scs_v1, scs_v2 = _enc_scs(scs_time=500), _enc_scs(scs_time=501)
+    ac_buf = ctypes.create_string_buffer(ac_v1, 800)
+    scs_buf = ctypes.create_string_buffer(scs_v1, 2000)
+    allowed: set[str] = set()
+
+    class _K32:
+        def OpenFileMappingW(self, _a: Any, _i: Any, name: str) -> int:  # noqa: N802
+            if name not in allowed:
+                return 0
+            return 0xA1 if name == AC_SHM_NAME else 0xB1
+
+        def MapViewOfFile(self, h: int, *_a: Any) -> int:  # noqa: N802
+            return ctypes.addressof(ac_buf) if h == 0xA1 else ctypes.addressof(scs_buf)
+
+        def UnmapViewOfFile(self, _v: int) -> bool:  # noqa: N802
+            return True
+
+        def CloseHandle(self, _h: int) -> bool:  # noqa: N802
+            return True
+
+    monkeypatch.setattr("dualsense_bridge.telemetry.receivers._get_kernel32_shm", lambda: _K32())
+    orig_string_at = ctypes.string_at
+
+    for src, shm_name, v1, v2 in (
+        ("ac_acc", AC_SHM_NAME, ac_v1, ac_v2),
+        ("scs", SCS_SHM_NAME, scs_v1, scs_v2),
+    ):
+        allowed.clear()
+        allowed.add(shm_name)
+        clock[0] = 100.0
+        monkeypatch.setattr(ctypes, "string_at", orig_string_at)
+        cmds: list[OutputCommand] = []
+        mgr = TelemetryManager(
+            on_frame=lambda _f, c, out=cmds: out.append(c),  # type: ignore[misc]
+            forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+            shm_stale_timeout_s=0.5,
+        )
+        try:
+            f_live = mgr.poll_once()
+            assert f_live is not None and f_live.source == src and f_live.is_race_on is True
+            assert mgr._shm_views[src].is_mapped is True
+
+            # Continuous torn seqlock reads
+            tear_idx = [0]
+
+            def _torn(
+                _ptr: int, size: int = -1, a: bytes = v1, b: bytes = v2, idx: list[int] = tear_idx
+            ) -> bytes:
+                idx[0] += 1
+                return (a if idx[0] % 2 else b)[:size]
+
+            monkeypatch.setattr(ctypes, "string_at", _torn)
+
+            # Before stale timeout: transient skip, view stays mapped, no false pause
+            clock[0] = 100.2
+            assert mgr.poll_once() is None
+            assert mgr._shm_views[src].is_mapped is True
+
+            # Past stale timeout: MUST close persistent SHM & emit OFF pause frame!
+            clock[0] = 100.6
+            f_pause = mgr.poll_once()
+            assert f_pause is not None and f_pause.source == src and f_pause.is_race_on is False
+            assert mgr._shm_views[src].is_mapped is False
+            assert cmds[-1].left_trigger is not None and cmds[-1].left_trigger.mode == "off"
+            assert cmds[-1].allow_unofficial_triggers is False
+            if src == "ac_acc":
+                assert mgr._last_ac_pkt_id["ac_acc"] == 7
+            else:
+                assert mgr._last_scs_time == 500 and mgr._scs_active is False
+
+            # During probe backoff: no duplicate pause
+            clock[0] = 100.7
+            assert mgr.poll_once() is None
+        finally:
+            monkeypatch.setattr(ctypes, "string_at", orig_string_at)
+            asyncio.run(mgr.stop())
+
+
+@pytest.mark.unit
+def test_w2_fix07_shm_pause_suppressed_while_another_shm_sim_is_live() -> None:
+    shm_store: dict[str, bytes | None] = {
+        AC_SHM_NAME: _enc_ac(pkt_id=10, brake=0.8),
+        r"Local\acevo_pmf_physics": None,
+        SCS_SHM_NAME: _enc_scs(scs_time=500),
+    }
+    dispatched: list[tuple[str, bool]] = []
+    mgr = TelemetryManager(
+        on_frame=lambda f, _c: dispatched.append((f.source, f.is_race_on)),
+        forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+        shm_reader=lambda n, _s: shm_store.get(n),
+    )
+    # Activate both ac_acc and scs
+    f1 = mgr.poll_once()
+    assert f1 is not None and f1.source == "ac_acc" and f1.is_race_on is True
+    assert mgr._scs_active is True and "ac_acc" in mgr._last_shm_advance_ts
+    dispatched.clear()
+
+    # ac_acc stays live at same pkt_id (deduplicated -> None) while scs pauses -> MUST suppress!
+    shm_store[SCS_SHM_NAME] = _enc_scs(paused=1, scs_time=500)
+    assert mgr.poll_once() is None
+    assert dispatched == []
+    assert mgr._scs_active is False and mgr._has_active_shm() is True
+
+    # Symmetric: reactivate scs, then pause ac_acc while scs stays deduplicated -> MUST suppress!
+    shm_store[SCS_SHM_NAME] = _enc_scs(scs_time=501)
+    f_scs = mgr.poll_once()
+    assert f_scs is not None and f_scs.source == "scs" and f_scs.is_race_on is True
+    dispatched.clear()
+    shm_store[AC_SHM_NAME] = _enc_ac(pkt_id=0)
+    assert mgr.poll_once() is None
+    assert dispatched == []
+    assert mgr._scs_active is True and mgr._has_active_shm() is True
+
+    # When the last live SHM sim (scs) ALSO pauses -> pause IS dispatched cleanly
+    shm_store[SCS_SHM_NAME] = None
+    f_final = mgr.poll_once()
+    assert f_final is not None and f_final.source == "scs" and f_final.is_race_on is False
+    assert dispatched == [("scs", False)]
+    assert mgr._has_active_shm() is False
+
+
+@pytest.mark.unit
+def test_w2_fix08_fix09_allow_unofficial_false_and_defensive_branch_coverage() -> None:
+    # FIX-09: explicit allow_unofficial_triggers=False on both paused & live OutputCommand
+    cmd_off = map_telemetry_to_output(TelemetryFrame(source="forza", is_race_on=False))
+    cmd_on = map_telemetry_to_output(TelemetryFrame(source="forza", is_race_on=True, brake=0.5))
+    assert cmd_off.allow_unofficial_triggers is False and cmd_on.allow_unofficial_triggers is False
+
+    # FIX-08: Car 0 MotionEx vs Car 5 isolation + Car 0 normal pairing
+    asm = F1TelemetryAssembler()
+    assert asm.ingest(_enc_f1_p13(car_idx=0, uid=0x55, fid=10, slip_f=0.95)) is None
+    f5 = asm.ingest(_enc_f1_p6(car_idx=5, uid=0x55, fid=10, brake=0.9))
+    assert f5 is not None and f5.wheel_slip_front == 0.0 and f5.abs_active is False
+    assert asm.ingest(_enc_f1_p13(car_idx=0, uid=0x55, fid=11, slip_f=0.95)) is None
+    f0 = asm.ingest(_enc_f1_p6(car_idx=0, uid=0x55, fid=11, brake=0.9))
+    assert f0 is not None and f0.wheel_slip_front == pytest.approx(0.95) and f0.abs_active is True
+
+    # parsers.py:552,558,560 — SCS ATS format tag & retarder ratio (steps > 0 and steps == 0)
+    ats_buf = bytearray(_enc_scs(size=2000, active=1, paused=0, scs_time=77))
+    struct.pack_into("<I", ats_buf, 52, 2)  # SCS_GAME_ATS
+    struct.pack_into("<I", ats_buf, 76, 4)  # retarder_steps = 4
+    struct.pack_into("<I", ats_buf, 108, 2)  # retarder_brake = 2 -> 0.5
+    f_ats = parse_scs_telemetry(ats_buf)
+    assert f_ats is not None and f_ats.format_tag == "scs_ats_shm"
+    assert f_ats.brake_pressure == pytest.approx(0.375, abs=1e-4)
+
+    struct.pack_into("<I", ats_buf, 76, 0)  # retarder_steps = 0 fallback (/ 5.0)
+    struct.pack_into("<I", ats_buf, 108, 3)  # 3/5 = 0.6 -> 0.6 * 0.75 = 0.45
+    f_ats_fb = parse_scs_telemetry(ats_buf)
+    assert f_ats_fb is not None and f_ats_fb.brake_pressure == pytest.approx(0.45, abs=1e-4)
+
+    # dsu_server.py defensive lines: 93, 106, 109, 164, 307-308
+    assert _is_self_peer(ipaddress.IPv4Address("127.0.0.1"), None) is True
+    assert _is_self_peer(ipaddress.IPv4Address("127.0.0.1"), "not-an-ip") is True
+    assert _is_valid_peer_addr(cast(Any, "not-a-tuple"), "127.0.0.1", 26760, False) is False
+    assert _is_valid_peer_addr(cast(Any, ("127.0.0.1",)), "127.0.0.1", 26760, False) is False
+    assert _is_valid_peer_addr(cast(Any, ("127.0.0.1", True)), "127.0.0.1", 26760, False) is False
+    assert _is_valid_peer_addr(cast(Any, ("127.0.0.1", "40000")), "127.0.0.1", 26760, False) is False  # noqa: E501
+    for bad_ttl in (True, "5.0", None):
+        with pytest.raises(ValueError, match="client_ttl_s"):
+            DsuMotionServer(client_ttl_s=cast(Any, bad_ttl))
+
+    valid_dsuc = _enc_dsuc(DSU_MSG_VERSION, b"")  # 20 bytes (multiple of 4)
+    arr_u32 = array.array("I")
+    arr_u32.frombytes(valid_dsuc)
+    assert parse_dsu_client_packet(memoryview(arr_u32)).msg_type == DSU_MSG_VERSION
+    doubled = bytearray(len(valid_dsuc) * 2)
+    doubled[::2] = valid_dsuc
+    assert parse_dsu_client_packet(memoryview(doubled)[::2]).msg_type == DSU_MSG_VERSION
+
+    # receivers.py defensive lines: 243, 626, 630, 752
+    for bad_slice in ((4, 2), (True, 4), (0, 900), (0,)):
+        with pytest.raises(ValueError, match="seqlock_slice"):
+            _PersistentWin32ShmView(AC_SHM_NAME, 800, seqlock_slice=cast(Any, bad_slice))
+
+    dispatched: list[TelemetryFrame] = []
+    mgr = TelemetryManager(
+        on_frame=lambda f, _c: dispatched.append(f),
+        forza_port=-1, f1_port=-1, beamng_port=-1, codemasters_port=-1,
+        shm_reader=lambda _n, _s: None,
+    )
+    assert mgr._ingest_udp_batch("forza", [b"bad"]) is None
+    ok_batch = mgr._ingest_udp_batch("forza", [_enc_forza("fh4", is_race_on=1)])
+    assert ok_batch is not None and len(dispatched) == 1
+    ats_paused = bytearray(_enc_scs(size=2000, active=1, paused=1, scs_time=77))
+    struct.pack_into("<I", ats_paused, 52, 2)
+    p_scs = mgr._clear_scs_active(bytes(ats_paused))
+    assert p_scs.is_race_on is False and p_scs.format_tag == "scs_ats_shm"
