@@ -384,7 +384,12 @@ class Win32BtDisconnectOps:
         radio, c_vp = ctypes.c_void_p(0), ctypes.c_void_p(find_handle)
         ok = bool(self._bthprops.BluetoothFindNextRadio(c_vp, ctypes.byref(radio)))
         rh = _valid_handle(radio.value)
-        return (rh, 0) if ok and rh is not None else (None, int(self._get_last_error()))
+        if ok and rh is not None:
+            return (rh, 0)
+        err = int(self._get_last_error())
+        if rh is not None:
+            self.close_handle(rh)
+        return (None, err)
 
     def find_radio_close(self, find_handle: int) -> None:
         self._bthprops.BluetoothFindRadioClose(ctypes.c_void_p(find_handle))

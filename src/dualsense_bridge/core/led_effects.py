@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
@@ -22,6 +23,7 @@ _CONFIG_KEYS: frozenset[str] = frozenset(
 _MODE_ALIASES: dict[str, ConnectionMode] = {
     "usb": "usb", "bluetooth": "bluetooth", "bt": "bluetooth", "mock": "mock",
 }
+_RATE_WINDOW_S: float = 1.0
 _TIME_EPSILON_S: float = 1e-9
 _AUDIO_ATTACK_ALPHA, _AUDIO_RELEASE_ALPHA = 0.45, 0.18
 
@@ -198,6 +200,7 @@ class DynamicLightbarController:
         self._lock = threading.Lock()
         self._config: DynamicLightbarConfig = DynamicLightbarConfig() if config is None else config
         self._last_emit_ts: float | None = None
+        self._emit_timestamps: deque[float] = deque()
         self._last_emitted_rgb: tuple[int, int, int] | None = None
         self._audio_ema: float = 0.0
         self._emit_count = 0
@@ -213,6 +216,7 @@ class DynamicLightbarController:
         """Reset rate-limiter state, EMA energy, and cached RGB emission."""
         with self._lock:
             self._last_emit_ts = None
+            self._emit_timestamps.clear()
             self._last_emitted_rgb = None
             self._audio_ema = 0.0
             self._emit_count = 0
@@ -243,6 +247,7 @@ class DynamicLightbarController:
             self._config = new_cfg
             if new_cfg.mode != old_cfg.mode or new_cfg.brightness != old_cfg.brightness:
                 self._last_emit_ts = None
+                self._emit_timestamps.clear()
                 self._last_emitted_rgb = None
             if new_cfg.mode != "audio_reactive":
                 self._audio_ema = 0.0
@@ -265,6 +270,12 @@ class DynamicLightbarController:
     def _check_rate_limit_locked(
         self, cfg: DynamicLightbarConfig, mode: ConnectionMode, ts: float
     ) -> bool:
+        while self._emit_timestamps and self._emit_timestamps[-1] > ts:
+            self._emit_timestamps.pop()
+        while self._emit_timestamps and (
+            (ts - self._emit_timestamps[0]) >= _RATE_WINDOW_S - _TIME_EPSILON_S
+        ):
+            self._emit_timestamps.popleft()
         if self._last_emit_ts is None:
             return False
         dt = ts - self._last_emit_ts
@@ -273,7 +284,8 @@ class DynamicLightbarController:
             self._rate_limited_count += 1
             return True
         max_hz = cfg.bt_max_hz if mode == "bluetooth" else cfg.usb_max_hz
-        if dt < (1.0 / max_hz) - _TIME_EPSILON_S:
+        max_in_window = max(1, math.ceil(max_hz - _TIME_EPSILON_S))
+        if dt < (1.0 / max_hz) - _TIME_EPSILON_S or len(self._emit_timestamps) >= max_in_window:
             self._rate_limited_count += 1
             return True
         return False
@@ -313,6 +325,7 @@ class DynamicLightbarController:
                 self._delta_suppressed_count += 1
                 return LightbarTickResult(self._last_emitted_rgb, False, cfg.mode, False)
             self._last_emitted_rgb, self._last_emit_ts = target, ts
+            self._emit_timestamps.append(ts)
             self._emit_count += 1
             return LightbarTickResult(target, True, cfg.mode, False)
 

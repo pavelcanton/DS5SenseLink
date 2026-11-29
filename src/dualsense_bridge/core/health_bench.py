@@ -32,17 +32,52 @@ _SNAPBACK_ARM_THRESHOLD, _SNAPBACK_WINDOW_S, _SNAPBACK_OVERSHOOT_THRESHOLD = 0.8
 _NUM_SECTORS = 36
 _GRADES: tuple[HealthGrade, ...] = ("excellent", "good", "warn", "degraded")
 
+_SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
+_OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_IPV4 = rf"{_OCT}(?:\.{_OCT}){{3}}"
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_QUOTED_EXTRA_PATH_RE = re.compile(
+    r"""(?i)(?P<q>["'])(?:file://|(?:\$\{?HOME\}?|~[^\s/\\'"]*)[\\/])[^\r\n"']+(?P=q)"""
+)
+_FILE_URL_RE = re.compile(r"(?i)file://[^\s'\"<>|;,?*]+")
 _EXTRA_PATH_RE = re.compile(
-    r"(?i)(?:file://[^\s'\"<>|;,?*]+"
-    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,?*]+"
-    r"|(?<![A-Za-z0-9])(?:~|\$HOME|\$\{HOME\})[\\/][^\s'\"<>|;,?*]+)"
+    rf"(?i)(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,?*]+"
+    rf"|(?<![A-Za-z0-9_])(?:~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]{_SEG}*[^\s'\"<>|;,?*]+"
+    rf"|(?<![A-Za-z0-9_\\])\\(?:Users|home)\\{_SEG}*[^\s'\"<>|;,?*]+"
+    r"|(?<![A-Za-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s'\"<>|,;)]+"
+    r"|(?<![A-Za-z0-9_])/dev/[^\s'\"<>|,;)]+)"
 )
-_MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
-_COMPACT_MAC_RE = re.compile(r"(?i)(?<![A-Za-z0-9])mac\s*[:=#]\s*[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
+_IPV6_BRACKET_RE = re.compile(
+    rf"\[(?:[0-9A-Fa-f]{{0,4}}:){{2,8}}(?:{_IPV4}|[0-9A-Fa-f]{{0,4}})"
+    r"(?:%[0-9A-Za-z._-]+)?\](?::\d{1,5})?"
+)
+_IPV6_BARE_RE = re.compile(
+    rf"(?<![0-9A-Za-z])(?:(?:[0-9A-Fa-f]{{1,4}}:){{7}}[0-9A-Fa-f]{{1,4}}"
+    rf"|(?:[0-9A-Fa-f]{{1,4}}:){{6}}{_IPV4}|(?:[0-9A-Fa-f]{{1,4}}:){{0,6}}[0-9A-Fa-f]{{1,4}}::"
+    rf"(?:(?:[0-9A-Fa-f]{{1,4}}:){{0,6}}(?:{_IPV4}|[0-9A-Fa-f]{{1,4}}))?"
+    rf"|::(?:[0-9A-Fa-f]{{1,4}}:){{0,6}}(?:{_IPV4}|[0-9A-Fa-f]{{1,4}}))"
+    r"(?:%[0-9A-Za-z._-]+)?(?![0-9A-Za-z])"
+)
+_IPV4_RE = re.compile(rf"(?<![0-9])(?<![0-9]\.)(?:{_IPV4})(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])")
+_EMAIL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
+_MAC_RE = re.compile(
+    r"(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|"
+    r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|[0-9A-Fa-f]{12})(?![0-9A-Fa-f])"
+)
+_COMPACT_MAC_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])mac(?:[\s_-]?address)?\s*[:=#]\s*['\"]?"
+    r"(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|"
+    r"[0-9A-Fa-f]{12})['\"]?(?![0-9A-Fa-f])"
+)
 _SERIAL_KV_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:serial(?:[\s_-]?number)?|s/n|sn)\s*[:=#]\s*[^\s,;|)\]}'\"]+"
+    r"(?i)(?<![A-Za-z0-9])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*"
+    r"['\"]?[^\s,;|)\]}'\"]+['\"]?"
 )
-_CTRL_MD_RE = re.compile(r"[\x00-\x1f\x7f`|]+")
+_CTRL_MD_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff`|]+"
+)
 _SEP_SPLIT_RE = re.compile(r"([\s._-]+)")
 
 
@@ -79,8 +114,34 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
 
 
-def _normalize_stick_axis(raw_val: int) -> float:
-    return max(-1.0, min(1.0, (raw_val - 128) / 127.0))
+def _require_stick_axis(name: str, val: object) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be finite numeric, got {type(val).__name__}")
+    try:
+        fv = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return fv
+
+
+def _require_sensor_ts(val: object) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"sensor_timestamp must be an int, got {type(val).__name__}")
+    return val & 0xFFFFFFFF
+
+
+def _normalize_stick_axis(raw_val: int | float) -> float:
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        return 0.0
+    try:
+        norm = (float(raw_val) - 128.0) / 127.0
+    except OverflowError:
+        return 0.0
+    if not math.isfinite(norm):
+        return 0.0
+    return -1.0 if norm <= -1.0 else (1.0 if norm >= 1.0 else norm)
 
 
 def _expand_identity_tokens(raw_val: str, tokens: set[str]) -> None:
@@ -113,11 +174,13 @@ def _collect_local_identity_tokens() -> tuple[str, ...]:
 
 
 def _scrub_passport_text(text: str, *, max_len: int = 160) -> str:
-    """Strip paths, MACs, serials, env/home vars, local user/host tokens, and MD delimiters."""
-    cleaned = _CTRL_MD_RE.sub(" ", text).strip()
-    for pat in (_SERIAL_KV_RE, _MAC_RE, _COMPACT_MAC_RE):
-        cleaned = pat.sub("<redacted>", cleaned)
+    """Strip paths, IPs, emails, MACs, serials, env/home vars, user/host tokens, ANSI & bidi."""
+    cleaned = _CTRL_MD_RE.sub(" ", _ANSI_RE.sub(" ", text)).strip()
+    cleaned = _SERIAL_KV_RE.sub("<redacted>", cleaned)
+    cleaned = _FILE_URL_RE.sub("<path>", _QUOTED_EXTRA_PATH_RE.sub(r"\g<q><path>\g<q>", cleaned))
     cleaned = _EXTRA_PATH_RE.sub("<path>", _scrub_pii_text(cleaned))
+    for pat in (_IPV6_BRACKET_RE, _IPV6_BARE_RE, _IPV4_RE, _EMAIL_RE, _COMPACT_MAC_RE, _MAC_RE):
+        cleaned = pat.sub("<redacted>", cleaned)
     for token in _collect_local_identity_tokens():
         pat = re.compile(rf"(?i)(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])")
         cleaned = pat.sub("<redacted>", cleaned)
@@ -140,7 +203,7 @@ class _StickTracker:
         self._snapback_triggered = False
         self._snapback_count = 0
 
-    def record(self, raw_x: int, raw_y: int, now_s: float) -> None:
+    def record(self, raw_x: int | float, raw_y: int | float, now_s: float) -> None:
         x, y = _normalize_stick_axis(raw_x), _normalize_stick_axis(raw_y)
         r = math.hypot(x, y)
         if r < _STICK_REST_THRESHOLD:
@@ -310,21 +373,28 @@ class ControllerHealthBench:
             raise TypeError(f"state must be InputState, got {type(state).__name__}")
         if connection_mode not in _VALID_CONNECTION_MODES:
             raise ValueError(f"Invalid connection_mode: {connection_mode!r}")
-        if host_monotonic_s is None:
-            now_s = time.monotonic()
-        else:
+        exp_host_s: float | None = None
+        if host_monotonic_s is not None:
             if isinstance(host_monotonic_s, bool) or not isinstance(host_monotonic_s, (int, float)):
                 raise TypeError("host_monotonic_s must be a finite float or None")
-            now_s = float(host_monotonic_s)
-            if not math.isfinite(now_s):
+            try:
+                exp_host_s = float(host_monotonic_s)
+            except OverflowError as exc:
+                raise ValueError("host_monotonic_s numeric value exceeds float range") from exc
+            if not math.isfinite(exp_host_s):
                 raise ValueError("host_monotonic_s must be finite")
-        cur_ts = int(state.sensor_timestamp) & 0xFFFFFFFF
+        cur_ts = _require_sensor_ts(state.sensor_timestamp)
+        lx = _require_stick_axis("lx", state.lx)
+        ly = _require_stick_axis("ly", state.ly)
+        rx = _require_stick_axis("rx", state.rx)
+        ry = _require_stick_axis("ry", state.ry)
         with self._lock:
+            now_s = time.monotonic() if exp_host_s is None else exp_host_s
             self._sample_count += 1
             self._connection_mode = connection_mode
             self._record_timing_locked(cur_ts, now_s)
-            self._left_stick.record(state.lx, state.ly, now_s)
-            self._right_stick.record(state.rx, state.ry, now_s)
+            self._left_stick.record(lx, ly, now_s)
+            self._right_stick.record(rx, ry, now_s)
 
     def _record_timing_locked(self, cur_ts: int, now_s: float) -> None:
         if self._prev_sensor_ts is None:
@@ -410,9 +480,15 @@ def _as_map(obj: object) -> Mapping[str, Any]:
 
 def _safe_num(src: Mapping[str, Any], key: str, *, as_int: bool = False) -> int | float:
     val = src.get(key, 0 if as_int else 0.0)
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         return 0 if as_int else 0.0
-    return int(val) if as_int else float(val)
+    try:
+        fv = float(val)
+    except OverflowError:
+        return 0 if as_int else 0.0
+    if not math.isfinite(fv):
+        return 0 if as_int else 0.0
+    return int(val) if as_int else fv
 
 
 def _scrub_field(src: Mapping[str, Any], key: str, default: str, max_len: int = 48) -> str:

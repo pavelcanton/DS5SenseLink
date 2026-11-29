@@ -30,24 +30,38 @@ _LEDS, _MAX_ERR_LEN = SLOT_PLAYER_LED_MASKS, 200
 _DEFAULT_INPUT, _OFF_TRIG = InputState(), TriggerEffect(mode="off")
 _MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})$")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+")
+_CTRL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]+"
+)
 _WS_RE = re.compile(r"\s+")
 _KV_PATH_SEP_RE = re.compile(
     r"[ \t]+(?=[A-Za-z_][\w-]*=(?:\\\\|[A-Za-z]:[\\/]"
     r"|\\(?:Device|SystemRoot|\?\?)\\|/(?:Users|home)/|%))", re.I)
+_OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
+_SERIAL_RE = re.compile(
+    r"\b(?:serial(?:[_\s-]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?",
+    re.I,
+)
 _REDACT_PATS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:\\{2,}[?.]|\\\?\?)\\{1,2}[^\s\"'<>|,;)]+"),
+    re.compile(r"""(?i)(?P<q>["'])(?:file://|(?:\$\{?HOME\}?|~[^\s/\\'"]*)[\\/])[^\r\n"']+(?P=q)"""),
+    re.compile(
+        rf"(?i)(?:file://[^\s\"'<>|,;)]+|(?<![A-Za-z0-9_])(?:~[^\s/\\]*|\$\{{?HOME\}}?)"
+        rf"[\\/]{_SEG}*[^\s\"'<>|,;)]+)"
+    ),
     re.compile(r"\b(?:hid|usb|bth|bthenum)[#\\][^\s\"'<>|,;)]+", re.I),
     re.compile(r"(?<![A-Za-z0-9_])/dev/[^\s\"'<>|,;)]+"),
+    re.compile(
+        rf"(?<![0-9])(?<![0-9]\.)(?:{_OCT}\.){{3}}{_OCT}(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])"
+    ),
+    re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"),
     re.compile(
         r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{2}([:-]))"
         r"(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Za-z])"
     ),
+    re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f])"),
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])"),
-    re.compile(
-        r"\b(?:serial(?:[_\s-]?(?:no|num|number))?|s/n)\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?",
-        re.I,
-    ),
 )
 _TxFactory = Callable[[DeviceInfo], ControllerTransport]
 _CloseTarget = tuple[ControllerTransport, DeviceInfo | None]
@@ -70,10 +84,12 @@ def _validate_devices(devices: object) -> list[DeviceInfo]:
     if len(out) != len(devices):
         raise TypeError("devices entries must all be DeviceInfo")
     return out
+def _path_key(path: str) -> str:
+    return path.casefold()
 def _sanitize_text(text: str) -> str:
     return _WS_RE.sub(" ", _CTRL_RE.sub(" ", _ANSI_CSI_RE.sub(" ", text))).strip()
 def _merge_dev(a: DeviceInfo, b: DeviceInfo | None) -> DeviceInfo:
-    if b is None or b.path != a.path:
+    if b is None or _path_key(b.path) != _path_key(a.path):
         return a
     return replace(
         a, serial=a.serial or b.serial, mac_address=a.mac_address or b.mac_address,
@@ -81,7 +97,9 @@ def _merge_dev(a: DeviceInfo, b: DeviceInfo | None) -> DeviceInfo:
         update_version=a.update_version or b.update_version,
         hardware_info=a.hardware_info or b.hardware_info, build_date=a.build_date or b.build_date)
 def _tx_dev(tx: ControllerTransport | None, fb: DeviceInfo) -> DeviceInfo:
-    return _merge_dev(tx.device_info, fb) if tx and tx.device_info.path == fb.path else fb
+    if tx and _path_key(tx.device_info.path) == _path_key(fb.path):
+        return _merge_dev(tx.device_info, fb)
+    return fb
 def compute_device_key(device_path: str) -> str:
     """Return deterministic 12-hex-char SHA-256 device key, or '' for empty paths."""
     if not isinstance(device_path, str):
@@ -110,7 +128,7 @@ def scrub_slot_error(exc: BaseException | str, *, sensitive_tokens: Iterable[str
         text = exc
     else:
         raise TypeError(f"exc must be BaseException or str, got {type(exc).__name__}")
-    text = _ANSI_CSI_RE.sub(" ", text)
+    text = _SERIAL_RE.sub("[redacted]", _ANSI_CSI_RE.sub(" ", text))
     for tok in _expand_tokens(sensitive_tokens):
         text = re.sub(re.escape(tok), "[redacted]", text, flags=re.IGNORECASE)
     text = _scrub_pii_text(_KV_PATH_SEP_RE.sub("\n", text))
@@ -154,7 +172,11 @@ class _SlotRecord:
             self.device_info, self.player_led_mask = None, _LEDS[self.slot_id]
         self.transport, self.connected, self.latest_input, self.last_error = None, False, None, None
 def _same_unopened(s: _SlotRecord, path: str) -> bool:
-    return not s.transport and s.device_info is not None and s.device_info.path == path
+    return (
+        not s.transport
+        and s.device_info is not None
+        and _path_key(s.device_info.path) == _path_key(path)
+    )
 def _close_all_safe(transports: Sequence[_CloseTarget]) -> None:
     if not transports:
         return
@@ -240,19 +262,21 @@ class MultiControllerHub:
             s0 = self._slots[0]
             s0.device_info, s0.connected = device_info, conn
             s0.latest_input, s0.profile_id, s0.last_error = input_state, safe_pid, None
-    def _yield_slots_locked(self, primary: str) -> list[_CloseTarget]:
+    def _yield_slots_locked(self, primary_key: str) -> list[_CloseTarget]:
         self._epoch, self._synced_paths = self._epoch + 1, None
         self._opening.clear()
         to_close = [(s.transport, s.device_info) for s in self._slots[1:] if s.transport]
         for s in self._slots[1:]:
-            promoted = bool(primary and s.device_info and s.device_info.path == primary)
+            promoted = bool(
+                primary_key and s.device_info and _path_key(s.device_info.path) == primary_key
+            )
             s.reset_secondary(clear_device=promoted)
         return to_close
     def _reserve_locked(self, sid: int, dev: DeviceInfo, epoch: int) -> _OpenPlan:
         self._open_seq += 1
         tok, s = self._open_seq, self._slots[sid]
         s.device_info, s.connected, s.last_error = dev, False, None
-        self._opening[sid] = (dev.path, epoch, tok)
+        self._opening[sid] = (_path_key(dev.path), epoch, tok)
         return (sid, dev, epoch, tok)
     def _reset_unopened_locked(self, sid: int, dev: DeviceInfo, epoch: int) -> None:
         if self._epoch == epoch and _same_unopened(s := self._slots[sid], dev.path):
@@ -270,13 +294,14 @@ class MultiControllerHub:
         for s in self._slots[1:]:
             if s.slot_id in opening or (info := s.device_info) is None:
                 continue
-            if info.path not in cands:
+            pk = _path_key(info.path)
+            if pk not in cands:
                 if s.transport is not None:
                     to_close.append((s.transport, info))
                 s.reset_secondary(clear_device=True)
                 continue
-            s.device_info = merged = _merge_dev(cands[info.path], info)
-            assigned.add(info.path)
+            s.device_info = merged = _merge_dev(cands[pk], info)
+            assigned.add(pk)
             if not s.connected or s.transport is None:
                 to_open.append(self._reserve_locked(s.slot_id, merged, ep))
         busy = assigned | {entry[0] for entry in opening.values()}
@@ -288,7 +313,7 @@ class MultiControllerHub:
         self, sid: int, dev: DeviceInfo, epoch: int, tx: ControllerTransport | None = None,
         leds: int | None = None) -> bool:
         paths = self._synced_paths
-        if self._epoch != epoch or (paths is not None and dev.path not in paths):
+        if self._epoch != epoch or (paths is not None and _path_key(dev.path) not in paths):
             self._reset_unopened_locked(sid, dev, epoch)
             return False
         if tx is not None:
@@ -300,7 +325,9 @@ class MultiControllerHub:
     def _apply_and_commit_open(
         self, sid: int, dev: DeviceInfo, eff: DeviceInfo, epoch: int, tx: ControllerTransport,
         initial_pid: str) -> bool:
-        sent_pid: str | None = None if self._auto_leds else initial_pid
+        sent_pid: str | None = (
+            None if (self._auto_leds or initial_pid != "default") else initial_pid
+        )
         sent_leds: int | None = None
         for _ in range(3):
             with self._lock:
@@ -334,7 +361,7 @@ class MultiControllerHub:
             logger.warning("Secondary slot %d open/init failed: %s", sid, err)
             with self._lock:
                 s, paths = self._slots[sid], self._synced_paths
-                if paths is not None and dev.path not in paths:
+                if paths is not None and _path_key(dev.path) not in paths:
                     self._reset_unopened_locked(sid, dev, epoch)
                 elif self._epoch == epoch and _same_unopened(s, dev.path):
                     s.reset_secondary(clear_device=False)
@@ -357,14 +384,14 @@ class MultiControllerHub:
         with self._lock:
             s0 = self._slots[0]
             s0_path = s0.device_info.path if (s0.connected and s0.device_info) else ""
-            primary = primary_device_path or s0_path
+            primary_key = _path_key(primary_device_path or s0_path)
             if is_yield:
-                to_close = self._yield_slots_locked(primary)
+                to_close = self._yield_slots_locked(primary_key)
             else:
                 cands: dict[str, DeviceInfo] = {}
                 for dev in valid_devs:
-                    if dev.path and dev.path != primary:
-                        cands.setdefault(dev.path, dev)
+                    if dev.path and (pk := _path_key(dev.path)) != primary_key:
+                        cands.setdefault(pk, dev)
                 self._synced_paths = set(cands)
                 to_close, to_open = self._reconcile_and_allocate_locked(cands, self._epoch)
         try:

@@ -72,8 +72,8 @@ class DecodedRecipe:
     extras: Mapping[str, int] = field(default_factory=lambda: _EMPTY_EXTRAS)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.extras, MappingProxyType):
-            object.__setattr__(self, "extras", MappingProxyType(dict(self.extras)))
+        valid = _validate_extras(self.extras, allow_enum=False)
+        object.__setattr__(self, "extras", MappingProxyType(valid) if valid else _EMPTY_EXTRAS)
 
     def to_profile(
         self,
@@ -110,7 +110,7 @@ class DecodedRecipe:
         }
         supported_fields = ProfileConfigModel.model_fields
         for key, value in self.extras.items():
-            if key in supported_fields:
+            if key in _OPTIONAL_MIXER_BOUNDS and key in supported_fields:
                 kwargs[key] = value
         try:
             profile = ProfileConfigModel(**kwargs)
@@ -154,6 +154,9 @@ def _require_encode_int(label: str, value: Any, low: int, high: int) -> int:
     return int_val
 
 
+_EXTRA_DISALLOWED_CPS: frozenset[int] = frozenset({0x061C, 0x200B, 0x200E, 0x200F, ord("\ufeff")})
+
+
 def _is_disallowed_char(ch: str) -> bool:
     cp = ord(ch)
     return (
@@ -163,6 +166,7 @@ def _is_disallowed_char(ch: str) -> bool:
         or 0xD800 <= cp <= 0xDFFF
         or 0x2028 <= cp <= 0x202E
         or 0x2066 <= cp <= 0x2069
+        or cp in _EXTRA_DISALLOWED_CPS
     )
 
 

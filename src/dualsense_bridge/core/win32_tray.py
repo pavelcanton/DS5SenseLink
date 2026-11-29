@@ -6,9 +6,11 @@ import ctypes
 import functools
 import itertools
 import logging
+import math
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol, cast
@@ -32,50 +34,45 @@ MENU_DISCONNECT_BT, MENU_QUIT = 1004, 1005
 _MENU_ATTRS = {MENU_OPEN_UI: "on_open_ui", MENU_TOGGLE_LIVE_HAPTICS: "on_toggle_live_haptics",
                MENU_TOGGLE_ECO: "on_toggle_eco", MENU_DISCONNECT_BT: "on_disconnect_bt",
                MENU_QUIT: "on_quit"}
-_CLASS_SEQ, _CTRL_RE = itertools.count(1), re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_CLASS_SEQ, _SEG = itertools.count(1), r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
+_CTRL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]")
 _VALID_BAT = frozenset({"discharging", "charging", "full", "error", "unknown"})
-_SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
+_OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_SER_RE = re.compile(
+    r"(?i)(?:file://[^\s\"'<>|,;)]+|(?<![a-z0-9])(?:serial(?:[_ -]?(?:no|num|number))?|s/n|sn)"
+    r"\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?)")
 _EXTRA_PII_RE = re.compile("|".join((
+    r"(?<![a-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s\"'<>|,;)]+",
     rf'["\']?<path>["\']?|(?:(?<![a-z0-9_])~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]{_SEG}*[^\s]*',
     rf"(?<![a-z0-9_\\])\\{{1,2}}{_SEG}+[^\s]*|(?<![a-z0-9_])/{_SEG}+[^\s]*",
     rf"(?<![a-z0-9])[a-z]:(?:[\\/]|(?=\S)){_SEG}*[^\s]*",
-    r"(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])",
-    r"(?<![0-9a-f])(?:(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}|[0-9a-f]{12})(?![0-9a-f])",
+    rf"(?<![0-9])(?<![0-9]\.)(?:{_OCT}\.){{3}}{_OCT}(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])",
+    r"(?<![0-9a-f])(?:(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}|"
+    r"[0-9a-f]{12})(?![0-9a-f])",
     r"(?<![a-z0-9])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}(?![a-z0-9])")), re.I)
 _U32, _U16, _I32, _VP = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_int32, ctypes.c_void_p
 _WS, _WP, _LP = ctypes.c_wchar_p, ctypes.c_size_t, ctypes.c_ssize_t
 WNDPROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(_LP, _VP, _U32, _WP, _LP)
 _StateGetter = Callable[[], "TrayState"]
-
-
 class GUID(ctypes.Structure):
     _fields_ = [("Data1", _U32), ("Data2", _U16), ("Data3", _U16), ("Data4", ctypes.c_ubyte * 8)]
-
-
 class POINT(ctypes.Structure):
     _fields_ = [("x", _I32), ("y", _I32)]
-
-
 class MSG(ctypes.Structure):
     _fields_ = [("hwnd", _VP), ("message", _U32), ("wParam", _WP),
                 ("lParam", _LP), ("time", _U32), ("pt", POINT)]
-
-
 class WNDCLASSEXW(ctypes.Structure):
     _fields_ = [("cbSize", _U32), ("style", _U32), ("lpfnWndProc", WNDPROC),
                 ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", _VP),
                 ("hIcon", _VP), ("hCursor", _VP), ("hbrBackground", _VP),
                 ("lpszMenuName", _WS), ("lpszClassName", _WS), ("hIconSm", _VP)]
-
-
 class NOTIFYICONDATAW(ctypes.Structure):
     _fields_ = [("cbSize", _U32), ("hWnd", _VP), ("uID", _U32), ("uFlags", _U32),
                 ("uCallbackMessage", _U32), ("hIcon", _VP), ("szTip", ctypes.c_wchar * 128),
                 ("dwState", _U32), ("dwStateMask", _U32), ("szInfo", ctypes.c_wchar * 256),
                 ("uVersion", _U32), ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", _U32),
                 ("guidItem", GUID), ("hBalloonIcon", _VP)]
-
-
 @dataclass(frozen=True, slots=True)
 class TrayCallbacks:
     on_open_ui: Callable[[], None] | None = None
@@ -83,8 +80,6 @@ class TrayCallbacks:
     on_toggle_eco: Callable[[], None] | None = None
     on_disconnect_bt: Callable[[], None] | None = None
     on_quit: Callable[[], None] | None = None
-
-
 @dataclass(frozen=True, slots=True)
 class TrayState:
     connection_mode: ConnectionMode = "mock"
@@ -94,16 +89,22 @@ class TrayState:
     active_label: str = "Default"
     live_haptics_running: bool = False
     eco_active: bool = False
-
-
+def _req_timeout(name: str, val: object) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be finite numeric, got {type(val).__name__}")
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return min(60.0, max(0.05, f))
 def _safe_call(label: str, fn: Callable[..., Any] | None, *args: Any) -> None:
     if fn is not None:
         try:
             fn(*args)
         except Exception as exc:
             logger.warning("Tray operation %s failed (%s)", label, type(exc).__name__)
-
-
 def _truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
     budget, used, out, fit = max(0, max_units - 3), 0, list[str](), list[str]()
     for ch in text:
@@ -114,11 +115,10 @@ def _truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
         if used <= budget:
             fit.append(ch)
     return "".join(out)
-
-
 def format_tray_tooltip(state: TrayState) -> str:
     """Format a PII-free tray tooltip strictly bounded to <= 127 UTF-16 code units."""
-    text = _EXTRA_PII_RE.sub("", _scrub_pii_text(_CTRL_RE.sub("", state.active_label)))
+    clean = _SER_RE.sub("", _CTRL_RE.sub("", state.active_label))
+    text = _EXTRA_PII_RE.sub("", _scrub_pii_text(clean))
     label = " ".join(text.split()) or "Default"
     if not state.connected:
         return _truncate_utf16(f"DualSense Bridge | Disconnected | {label}")
@@ -129,8 +129,6 @@ def format_tray_tooltip(state: TrayState) -> str:
     tags = [f"DualSense Bridge | {mode} {pct}% ({bstat})", label]
     tags += ["Haptics"] * bool(state.live_haptics_running) + ["Eco"] * bool(state.eco_active)
     return _truncate_utf16(" | ".join(tags))
-
-
 class TrayBackend(Protocol):
     def initialize(
         self, state: TrayState, callbacks: TrayCallbacks, state_getter: _StateGetter) -> bool: ...
@@ -138,44 +136,32 @@ class TrayBackend(Protocol):
     def update_tooltip(self, tooltip: str, state: TrayState) -> None: ...
     def request_close(self) -> None: ...
     def cleanup(self) -> None: ...
-
-
 class NullTrayBackend:
     """Headless / non-Windows no-op tray backend."""
-
     def __init__(self) -> None:
         self._stop_event = threading.Event()
         self.initialized, self.cleaned_up, self.last_tooltip = False, False, ""
         self.state_updates: list[TrayState] = []
-
     def initialize(
         self, state: TrayState, callbacks: TrayCallbacks, state_getter: _StateGetter) -> bool:
         self._stop_event.clear()
         self.initialized, self.cleaned_up = True, False
         self.update_tooltip(format_tray_tooltip(state), state)
         return True
-
     def run_message_loop(self) -> None:
         self._stop_event.wait()
-
     def update_tooltip(self, tooltip: str, state: TrayState) -> None:
         self.last_tooltip = tooltip
         self.state_updates.append(state)
-
     def request_close(self) -> None:
         self._stop_event.set()
-
     def cleanup(self) -> None:
         self._stop_event.set()
         self.cleaned_up = True
-
-
 class Win32TrayLibs(NamedTuple):
     user32: Any
     shell32: Any
     kernel32: Any
-
-
 @functools.lru_cache(maxsize=1)
 def _get_win32_tray_libs() -> Win32TrayLibs:
     win_dll = getattr(ctypes, "WinDLL", None)
@@ -204,7 +190,6 @@ def _get_win32_tray_libs() -> Win32TrayLibs:
 
 class Win32TrayBackend:
     """Pure-ctypes Win32 system tray backend with invisible tool window & pump-thread updates."""
-
     def __init__(self, *, libs: Win32TrayLibs | None = None, icon_id: int = 1) -> None:
         self._injected_libs, self._libs, self._icon_id = libs, libs, icon_id
         self._io_lock = threading.Lock()
@@ -212,14 +197,12 @@ class Win32TrayBackend:
         self._hinstance = self._hwnd = self._hicon = self._wndproc_ref = cast(Any, None)
         self._class_registered, self._icon_added, self._taskbar_created_msg = False, False, 0
         self._callbacks, self._state_getter = TrayCallbacks(), cast(_StateGetter, TrayState)
-
     def _build_nid(self, tooltip: str = "", *, hwnd: Any = None) -> NOTIFYICONDATAW:
         tip = _truncate_utf16(_CTRL_RE.sub("", tooltip), MAX_TOOLTIP_UTF16_UNITS)
         return NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW),
             hWnd=self._hwnd if hwnd is None else hwnd, uID=self._icon_id,
             uFlags=NIF_MESSAGE | NIF_ICON | NIF_TIP, uCallbackMessage=WM_TRAY_CALLBACK,
             hIcon=self._hicon, szTip=tip)
-
     def _init_win32(self, libs: Win32TrayLibs, state: TrayState) -> bool:
         u32, byref = libs.user32, ctypes.byref
         self._hinstance = libs.kernel32.GetModuleHandleW(None)
@@ -243,7 +226,6 @@ class Win32TrayBackend:
         with self._io_lock:
             self._icon_added = added
         return added
-
     def initialize(
         self, state: TrayState, callbacks: TrayCallbacks, state_getter: _StateGetter) -> bool:
         self._callbacks, self._state_getter = callbacks, state_getter
@@ -264,7 +246,6 @@ class Win32TrayBackend:
         finally:
             if not ok:
                 self.cleanup()
-
     def _handle_tray_msg(self, libs: Win32TrayLibs, msg: int, lparam: int) -> bool:
         if msg == WM_TRAY_CALLBACK:
             ev = int(lparam) & 0xFFFF
@@ -280,8 +261,8 @@ class Win32TrayBackend:
                 hwnd, active = self._hwnd, self._icon_added
             if hwnd and (readd or active):
                 nid = self._build_nid(format_tray_tooltip(self._state_getter()), hwnd=hwnd)
-                op = NIM_ADD if readd else NIM_MODIFY
-                ok = bool(libs.shell32.Shell_NotifyIconW(op, ctypes.byref(nid)))
+                ok = bool(libs.shell32.Shell_NotifyIconW(
+                    NIM_ADD if readd else NIM_MODIFY, ctypes.byref(nid)))
                 if readd:
                     with self._io_lock:
                         self._icon_added = ok
@@ -290,37 +271,42 @@ class Win32TrayBackend:
             libs.user32.PostQuitMessage(0)
             return True
         return False
-
     def _wndproc(self, hwnd: Any, msg: int, wparam: int, lparam: int) -> int:
-        with self._io_lock:
-            libs = self._libs
-        if libs is None:
-            return 0
+        libs: Win32TrayLibs | None = None
         try:
+            with self._io_lock:
+                libs = self._libs
+            if libs is None:
+                return 0
             return 0 if self._handle_tray_msg(libs, msg, lparam) else int(
                 libs.user32.DefWindowProcW(hwnd, msg, wparam, lparam))
-        except Exception as exc:
+        except BaseException as exc:
             logger.warning("Win32 tray window procedure failed (%s)", type(exc).__name__)
+            if isinstance(exc, (SystemExit, KeyboardInterrupt)) and libs is not None:
+                try:
+                    libs.user32.PostQuitMessage(0)
+                except BaseException:
+                    return 0
             return 0
-
     def _show_context_menu(self) -> None:
         with self._io_lock:
             libs, hwnd = self._libs, self._hwnd
         if libs is None or not hwnd:
             return
+        st, cmd, pt = self._state_getter(), 0, POINT()
+        can_bt = st.connected and str(st.connection_mode).strip().lower() in ("bluetooth", "bt")
         u32, hmenu = libs.user32, libs.user32.CreatePopupMenu()
         if not hmenu:
             return
-        st, cmd, pt = self._state_getter(), 0, POINT()
-        can_bt = st.connected and str(st.connection_mode).strip().lower() in ("bluetooth", "bt")
         try:
-            hap = MF_CHECKED * st.live_haptics_running
-            for fl, cid, lbl in (
+            items = (
                 (MF_STRING, MENU_OPEN_UI, "Open Workbench UI"),
-                (hap, MENU_TOGGLE_LIVE_HAPTICS, "Toggle Live Haptics"),
+                (MF_CHECKED * st.live_haptics_running, MENU_TOGGLE_LIVE_HAPTICS,
+                 "Toggle Live Haptics"),
                 (MF_CHECKED * st.eco_active, MENU_TOGGLE_ECO, "Toggle Eco Mode"),
                 (MF_STRING if can_bt else MF_GRAYED, MENU_DISCONNECT_BT, "Disconnect Bluetooth"),
-                (MF_SEPARATOR, 0, None), (MF_STRING, MENU_QUIT, "Quit")):
+                (MF_SEPARATOR, 0, None), (MF_STRING, MENU_QUIT, "Quit"))
+            for fl, cid, lbl in items:
                 u32.AppendMenuW(hmenu, fl, cid, lbl)
             u32.GetCursorPos(ctypes.byref(pt))
             u32.SetForegroundWindow(hwnd)
@@ -328,11 +314,9 @@ class Win32TrayBackend:
             u32.PostMessageW(hwnd, WM_NULL, 0, 0)
         finally:
             u32.DestroyMenu(hmenu)
-        attr = _MENU_ATTRS.get(cmd)
-        if attr:
+        if attr := _MENU_ATTRS.get(cmd):
             cb = getattr(self._callbacks, attr) if can_bt or cmd != MENU_DISCONNECT_BT else None
             _safe_call(attr, cb)
-
     def run_message_loop(self) -> None:
         with self._io_lock:
             libs = self._libs
@@ -341,19 +325,16 @@ class Win32TrayBackend:
             while int(u32.GetMessageW(ctypes.byref(msg), None, 0, 0)) > 0:
                 u32.TranslateMessage(ctypes.byref(msg))
                 u32.DispatchMessageW(ctypes.byref(msg))
-
     def update_tooltip(self, tooltip: str, state: TrayState) -> None:
         with self._io_lock:
             libs, hwnd, active = self._libs, self._hwnd, self._icon_added
         if libs is not None and hwnd and active:
             libs.user32.PostMessageW(hwnd, WM_TRAY_UPDATE, 0, 0)
-
     def request_close(self) -> None:
         with self._io_lock:
             libs, hwnd = self._libs, self._hwnd
         if libs is not None and hwnd:
             libs.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-
     def cleanup(self) -> None:
         with self._io_lock:
             libs, hwnd, icon_added = self._libs, self._hwnd, self._icon_added
@@ -376,7 +357,6 @@ class Win32TrayBackend:
 
 class WindowsTrayController:
     """Thread-safe daemon controller owning a Win32 or injectable notification tray backend."""
-
     def __init__(
         self, callbacks: TrayCallbacks | None = None, initial_state: TrayState | None = None, *,
         backend: TrayBackend | None = None, start_timeout_s: float = 3.0,
@@ -384,27 +364,26 @@ class WindowsTrayController:
         self._callbacks, self._state = callbacks or TrayCallbacks(), initial_state or TrayState()
         be: TrayBackend = Win32TrayBackend() if sys.platform == "win32" else NullTrayBackend()
         self._backend: TrayBackend = be if backend is None else backend
-        self._timeouts = (max(0.05, float(start_timeout_s)), max(0.05, float(stop_timeout_s)))
+        self._timeouts = (
+            _req_timeout("start_timeout_s", start_timeout_s),
+            _req_timeout("stop_timeout_s", stop_timeout_s),
+        )
         self._lock, self._ready_event = threading.Lock(), threading.Event()
         self._thread: threading.Thread | None = None
         self._running = self._starting = self._stop_requested = self._start_ok = False
         self._last_error: str | None = None
-
     @property
     def is_running(self) -> bool:
         with self._lock:
             return self._running
-
     @property
     def current_state(self) -> TrayState:
         with self._lock:
             return self._state
-
     @property
     def last_error(self) -> str | None:
         with self._lock:
             return self._last_error
-
     def _pump_main(self) -> None:
         try:
             ok = bool(self._backend.initialize(
@@ -413,10 +392,10 @@ class WindowsTrayController:
                 run = ok and not self._stop_requested
                 if run:
                     self._start_ok, self._running, self._starting = True, True, False
+                    self._ready_event.set()
                 if not ok and self._last_error is None:
                     self._last_error = "Tray backend initialization failed"
             if run:
-                self._ready_event.set()
                 self._backend.run_message_loop()
         except Exception as exc:
             msg = f"Tray message loop failed ({type(exc).__name__})"
@@ -424,33 +403,54 @@ class WindowsTrayController:
             with self._lock:
                 self._start_ok, self._last_error = False, msg
         finally:
+            with self._lock:
+                self._running = False
             _safe_call("cleanup", self._backend.cleanup)
             with self._lock:
-                self._running = self._starting = False
-            self._ready_event.set()
-
+                if self._thread is threading.current_thread():
+                    self._starting, self._thread = False, None
+                    self._ready_event.set()
+    def _wait_or_spawn(self, deadline: float) -> str:
+        while True:
+            wait_t: threading.Thread | None = None
+            with self._lock:
+                if self._running and not self._stop_requested:
+                    return "running"
+                cur, busy_stop = self._thread, (not self._starting or self._stop_requested)
+                if cur is not None and cur.is_alive() and busy_stop:
+                    wait_t = cur
+                elif not self._starting:
+                    th = threading.Thread(target=self._pump_main, name="tray-pump", daemon=True)
+                    th.start()
+                    self._ready_event.clear()
+                    self._starting, self._stop_requested = True, False
+                    self._start_ok, self._last_error, self._thread = False, None, th
+                    return "wait_ready"
+                else:
+                    return "wait_ready"
+            rem = deadline - time.monotonic()
+            if wait_t is threading.current_thread() or rem <= 0.0:
+                return "timeout"
+            wait_t.join(timeout=rem)
+            if wait_t.is_alive():
+                return "timeout"
     def start(self) -> bool:
         """Start the tray pump daemon thread idempotently; returns True if icon is active."""
-        spawn: threading.Thread | None = None
-        with self._lock:
-            if self._running:
-                return True
-            if not self._starting:
-                self._ready_event.clear()
-                self._starting, self._stop_requested = True, False
-                self._start_ok, self._last_error = False, None
-                spawn = threading.Thread(target=self._pump_main, name="tray-pump", daemon=True)
-                self._thread = spawn
-        if spawn is not None:
-            spawn.start()
-        if not self._ready_event.wait(timeout=self._timeouts[0]):
+        deadline = time.monotonic() + self._timeouts[0]
+        state = self._wait_or_spawn(deadline)
+        if state == "running":
+            return True
+        if state == "timeout":
+            with self._lock:
+                self._last_error = "Tray startup timed out"
+            return False
+        if not self._ready_event.wait(timeout=max(0.0, deadline - time.monotonic())):
             with self._lock:
                 self._stop_requested, self._last_error = True, "Tray startup timed out"
             _safe_call("request_close", self._backend.request_close)
             return False
         with self._lock:
-            return self._start_ok and self._running
-
+            return self._start_ok and self._running and not self._stop_requested
     def update_state(self, state: TrayState) -> None:
         """Update cached tray state and push formatted tooltip to the active backend."""
         if not isinstance(state, TrayState):
@@ -460,7 +460,6 @@ class WindowsTrayController:
             self._state, running = state, self._running
         if running:
             _safe_call("update_tooltip", self._backend.update_tooltip, tooltip, state)
-
     def stop(self) -> None:
         """Post WM_CLOSE to stop the pump thread; safe when invoked from inside pump thread."""
         with self._lock:
@@ -472,5 +471,5 @@ class WindowsTrayController:
             if thread.is_alive():
                 thread.join(timeout=self._timeouts[1])
             with self._lock:
-                if self._thread is thread and not thread.is_alive():
+                if self._thread is thread and thread.ident is not None and not thread.is_alive():
                     self._thread = None

@@ -166,8 +166,12 @@ class _TriggerChannelState:
         self.last_pos: int | None = None
         self.clicks: int = 0
 
-    def sync_armed(self, positions: tuple[int, ...]) -> None:
-        self.armed = [True if self.last_pos is None else (self.last_pos < p) for p in positions]
+    def sync_armed(
+        self, positions: tuple[int, ...], prev: tuple[int, ...] | None = None
+    ) -> None:
+        pm = dict(zip(prev, self.armed, strict=True)) if prev is not None else {}
+        lp = self.last_pos
+        self.armed = [pm.get(p, True if lp is None else lp < p) for p in positions]
 
     def reset(self, detent_count: int) -> None:
         self.armed, self.last_fire_ts, self.last_pos, self.clicks = (
@@ -245,8 +249,9 @@ class TriggerVcmDetentSynthesizer:
             if (new_cfg.detent_positions != old_cfg.detent_positions) or (
                 new_cfg.enabled and not old_cfg.enabled
             ):
-                self._left.sync_armed(new_cfg.detent_positions)
-                self._right.sync_armed(new_cfg.detent_positions)
+                prev_pos = old_cfg.detent_positions if old_cfg.enabled else None
+                self._left.sync_armed(new_cfg.detent_positions, prev_pos)
+                self._right.sync_armed(new_cfg.detent_positions, prev_pos)
             return new_cfg
 
     def reset(self) -> None:
@@ -274,7 +279,7 @@ class TriggerVcmDetentSynthesizer:
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
         ch.last_pos = val
         if ch.last_fire_ts is not None and ts < ch.last_fire_ts:
-            ch.last_fire_ts = None
+            ch.last_fire_ts = ts
         press_fired, release_fired = [], []
         for idx, pos in enumerate(cfg.detent_positions):
             if ch.armed[idx] and val >= pos:
@@ -298,7 +303,8 @@ class TriggerVcmDetentSynthesizer:
             not math.isfinite(explicit_ts + 0.001) or (explicit_ts + 0.001) <= explicit_ts
         ):
             raise ValueError(f"now must have ms precision, got {now!r}")
-        l2_val, r2_val = max(0, min(255, int(state.l2))), max(0, min(255, int(state.r2)))
+        l2_val = max(0, min(255, int(_require_finite_float("l2", state.l2))))
+        r2_val = max(0, min(255, int(_require_finite_float("r2", state.r2))))
         with self._lock:
             cfg = self._config
             if not cfg.enabled:
@@ -320,7 +326,7 @@ class TriggerVcmDetentSynthesizer:
         self, num_frames: int, *, sample_rate: int = USB_AUDIO_SAMPLE_RATE
     ) -> list[tuple[float, float]]:
         """Synthesize damped-sinusoid stereo VCM frames in [-1.0, 1.0] (L2->ch0, R2->ch1)."""
-        count = _require_int("num_frames", num_frames, 0)
+        count = _require_int("num_frames", num_frames, 0, _MAX_SR)
         sr = _require_int("sample_rate", sample_rate, _MIN_SR, _MAX_SR)
         if count == 0:
             return []

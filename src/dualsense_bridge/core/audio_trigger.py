@@ -39,6 +39,12 @@ _CONFIG_KEYS: frozenset[str] = frozenset(
         "bt_max_hz",
     }
 )
+_MODE_ALIASES: dict[str, str] = {
+    "usb": "usb",
+    "bluetooth": "bluetooth",
+    "bt": "bluetooth",
+    "mock": "mock",
+}
 _EMA_ALPHA: float = 0.12
 _USB_MAX_HZ: float = 30.0
 _RATE_WINDOW_S: float = 1.0
@@ -151,9 +157,18 @@ def _sanitize_audio_level(name: str, value: object) -> float:
     return 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else val)
 
 
-def _resolve_timestamp(now: float | None) -> float:
+def _normalize_connection_mode(mode: object) -> str:
+    if not isinstance(mode, str):
+        raise ValueError(f"connection_mode must be a str, got {type(mode).__name__}")
+    resolved = _MODE_ALIASES.get(mode.strip().lower())
+    if resolved is None:
+        raise ValueError(f"Unsupported connection_mode: {mode!r}")
+    return resolved
+
+
+def _validate_explicit_timestamp(now: float | None) -> float | None:
     if now is None:
-        return time.monotonic()
+        return None
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise ValueError(f"now must be numeric or None, got {type(now).__name__}")
     try:
@@ -163,6 +178,11 @@ def _resolve_timestamp(now: float | None) -> float:
     if not math.isfinite(ts) or not math.isfinite(ts + 0.001) or (ts + 0.001) <= ts:
         raise ValueError(f"now must be a finite timestamp with ms precision, got {now!r}")
     return ts
+
+
+def _resolve_timestamp(now: float | None) -> float:
+    ts = _validate_explicit_timestamp(now)
+    return time.monotonic() if ts is None else ts
 
 
 def _build_official_trigger_command(cfg: AudioTriggerConfig) -> OutputCommand:
@@ -192,8 +212,12 @@ class AudioToTriggerEngine:
     """Thread-safe transient audio detector driving official-opcode adaptive trigger pulses."""
 
     def __init__(self, config: AudioTriggerConfig | None = None) -> None:
+        if config is not None and not isinstance(config, AudioTriggerConfig):
+            raise ValueError(
+                f"config must be AudioTriggerConfig or None, got {type(config).__name__}"
+            )
         self._lock = threading.Lock()
-        self._config = config or AudioTriggerConfig()
+        self._config: AudioTriggerConfig = AudioTriggerConfig() if config is None else config
         self._ema_floor: float = 0.0
         self._last_rms: float = 0.0
         self._last_peak: float = 0.0
@@ -225,18 +249,44 @@ class AudioToTriggerEngine:
         with self._lock:
             self._active_until = None
 
-    def _prune_window_locked(self, ts: float) -> None:
+    def _rebase_backward_locked(
+        self,
+        ts: float,
+        cfg: AudioTriggerConfig,
+        connection_mode: str,
+        had_active_pulse: bool,
+        popped_future: bool,
+    ) -> None:
+        self._active_until = None
+        if popped_future and self._pulse_timestamps:
+            min_gap = min(cfg.cooldown_ms / 1000.0, 1.0 / _transport_max_hz(cfg, connection_mode))
+            if (ts - self._pulse_timestamps[-1]) >= min_gap - _TIME_EPSILON_S:
+                self._last_pulse_ts = ts
+                self._pulse_timestamps.append(ts)
+            else:
+                self._last_pulse_ts = self._pulse_timestamps[-1]
+        elif popped_future or (had_active_pulse and not self._pulse_timestamps):
+            self._last_pulse_ts = ts
+            self._pulse_timestamps.append(ts)
+        elif self._pulse_timestamps:
+            self._last_pulse_ts = self._pulse_timestamps[-1]
+        else:
+            self._last_pulse_ts = None
+
+    def _prune_window_locked(
+        self, ts: float, cfg: AudioTriggerConfig, connection_mode: str
+    ) -> None:
+        had_active_pulse = bool(self._pulse_timestamps)
+        popped_future = False
         while self._pulse_timestamps and self._pulse_timestamps[-1] > ts:
             self._pulse_timestamps.pop()
+            popped_future = True
         while self._pulse_timestamps and (
             (ts - self._pulse_timestamps[0]) >= _RATE_WINDOW_S - _TIME_EPSILON_S
         ):
             self._pulse_timestamps.popleft()
         if self._last_pulse_ts is not None and ts < self._last_pulse_ts:
-            self._active_until = None
-            self._last_pulse_ts = (
-                self._pulse_timestamps[-1] if self._pulse_timestamps else None
-            )
+            self._rebase_backward_locked(ts, cfg, connection_mode, had_active_pulse, popped_future)
 
     def _status_locked(self, *, connection_mode: str, ts: float) -> dict[str, Any]:
         cfg = self._config
@@ -267,9 +317,11 @@ class AudioToTriggerEngine:
         self, *, connection_mode: str = "mock", now: float | None = None
     ) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of Audio-to-Trigger state and guardrails."""
-        ts = _resolve_timestamp(now)
+        conn = _normalize_connection_mode(connection_mode)
+        exp_ts = _validate_explicit_timestamp(now)
         with self._lock:
-            return self._status_locked(connection_mode=connection_mode, ts=ts)
+            ts = time.monotonic() if exp_ts is None else exp_ts
+            return self._status_locked(connection_mode=conn, ts=ts)
 
     def update_config(
         self,
@@ -279,13 +331,15 @@ class AudioToTriggerEngine:
         now: float | None = None,
     ) -> dict[str, Any]:
         """Apply a validated partial config update and return updated status."""
-        ts = _resolve_timestamp(now)
+        conn = _normalize_connection_mode(connection_mode)
+        exp_ts = _validate_explicit_timestamp(now)
         with self._lock:
+            ts = time.monotonic() if exp_ts is None else exp_ts
             new_cfg = self._config.with_patch(patch)
             self._config = new_cfg
             if not new_cfg.enabled:
                 self._active_until = None
-            return self._status_locked(connection_mode=connection_mode, ts=ts)
+            return self._status_locked(connection_mode=conn, ts=ts)
 
     def _check_fire_allowed_locked(
         self, cfg: AudioTriggerConfig, connection_mode: str, ts: float
@@ -317,27 +371,29 @@ class AudioToTriggerEngine:
         now: float | None = None,
     ) -> tuple[OutputCommand | None, float, dict[str, Any]]:
         """Evaluate an audio RMS/peak sample; return (OutputCommand | None, ttl_s, status)."""
+        conn = _normalize_connection_mode(connection_mode)
         clean_rms = _sanitize_audio_level("rms", rms)
         clean_peak = _sanitize_audio_level("peak", peak)
-        ts = _resolve_timestamp(now)
+        exp_ts = _validate_explicit_timestamp(now)
         with self._lock:
+            ts = time.monotonic() if exp_ts is None else exp_ts
             cfg = self._config
             ema_before = self._ema_floor
             self._last_rms = clean_rms
             self._last_peak = clean_peak
             self._ema_floor = (1.0 - _EMA_ALPHA) * ema_before + _EMA_ALPHA * clean_peak
             pulse_s = cfg.pulse_ms / 1000.0
-            self._prune_window_locked(ts)
+            self._prune_window_locked(ts, cfg, conn)
             is_transient = (
                 cfg.enabled
                 and clean_peak >= cfg.threshold
                 and (clean_peak - ema_before) >= cfg.transient_delta - _TIME_EPSILON_S
             )
-            if not is_transient or not self._check_fire_allowed_locked(cfg, connection_mode, ts):
-                return None, 0.0, self._status_locked(connection_mode=connection_mode, ts=ts)
+            if not is_transient or not self._check_fire_allowed_locked(cfg, conn, ts):
+                return None, 0.0, self._status_locked(connection_mode=conn, ts=ts)
             cmd = _build_official_trigger_command(cfg)
             self._last_pulse_ts = ts
             self._active_until = ts + pulse_s
             self._pulse_timestamps.append(ts)
             self._pulse_count += 1
-            return cmd, pulse_s, self._status_locked(connection_mode=connection_mode, ts=ts)
+            return cmd, pulse_s, self._status_locked(connection_mode=conn, ts=ts)

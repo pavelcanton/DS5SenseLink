@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -13,10 +14,10 @@ from typing import Any, Literal
 from dualsense_bridge.audio.endpoint_volume import (
     AudioEndpointController,
     EndpointVolumeStatus,
-    _sanitize_error_text,
     _validate_bool,
     _validate_finite_float,
 )
+from dualsense_bridge.doctor._scrub import _scrub_pii_text
 from dualsense_bridge.protocol.constants import MuteLedMode
 from dualsense_bridge.protocol.edge import (
     EdgeTelemetryState,
@@ -35,15 +36,39 @@ _ACTION_MAP: dict[str, DeckAction] = {
 }
 VALID_DECK_ACTIONS: frozenset[str] = frozenset(_ACTION_MAP)
 _DPAD_UP, _DPAD_DOWN, _EPS_S = frozenset({0, 1, 7}), frozenset({3, 4, 5}), 1e-9
-_ERR_FB = "Hardware deck error"
-
-
+_ERR_FB, _ANSI_RE = "Hardware deck error", re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CTRL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+")
+_SEG, _OCT = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])", r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_QPATH_RE = re.compile(
+    r"""(?i)(?P<q>["'])(?:file://|(?:\$\{?HOME\}?|~[^\s/\\'"]*)[\\/])[^\r\n"']+(?P=q)""")
+_SER_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:serial(?:[_ -]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*"
+    r"['\"]?[^\s\"'<>|,;)]+['\"]?")
+_ERR_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(
+        rf"(?i)(?:file://[^\s\"'<>|,;)]+|(?<![a-z0-9_])(?:~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]"
+        rf"{_SEG}*[^\s\"'<>|,;)]+|(?<![a-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s\"'<>|,;)]+"
+        r"|(?<![a-z0-9_])/dev/[^\s\"'<>|,;)]+)"), "<path>"),
+    (re.compile(
+        rf"(?<![0-9])(?<![0-9]\.)(?:{_OCT}\.){{3}}{_OCT}(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])"),
+        "<ip>"),
+    (re.compile(
+        r"(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|"
+        r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|[0-9A-Fa-f]{12})(?![0-9A-Fa-f])"), "<mac>"),
+)
+def _scrub_err(val: object) -> str:
+    raw = val if isinstance(val, str) else str(val)
+    text = _SER_RE.sub("<redacted>", _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", raw)))
+    text = _scrub_pii_text(_QPATH_RE.sub(r"\g<q><path>\g<q>", text))
+    for pat, repl in _ERR_PATS:
+        text = pat.sub(repl, text)
+    cleaned = " ".join(text.split())
+    return cleaned[:180] if cleaned else _ERR_FB
 def _req_int(name: str, val: object, low: int, high: int) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or not low <= val <= high:
         raise ValueError(f"{name} must be an int in [{low}, {high}], got {val!r}")
     return val
-
-
 def _req_float(
     name: str, val: object, *, low: float | None = None, high: float | None = None
 ) -> float:
@@ -51,14 +76,10 @@ def _req_float(
     if (low is not None and out < low) or (high is not None and out > high):
         raise ValueError(f"{name} out of range, got {val!r}")
     return out
-
-
 def _req_action(name: str, val: object) -> DeckAction:
     if not isinstance(val, str) or val not in _ACTION_MAP:
         raise ValueError(f"{name} must be one of {sorted(VALID_DECK_ACTIONS)}")
     return _ACTION_MAP[val]
-
-
 def _validate_explicit_ts(now: float | None) -> float | None:
     if now is None:
         return None
@@ -71,7 +92,6 @@ def _validate_explicit_ts(now: float | None) -> float | None:
 @dataclass(frozen=True, slots=True)
 class HardwareDeckConfig:
     """Validated immutable configuration for the hardware mute & DualSense Edge deck."""
-
     enabled: bool = False
     mute_short_action: DeckAction = "toggle_mic_mute"
     mute_long_action: DeckAction = "toggle_master_mute"
@@ -81,7 +101,6 @@ class HardwareDeckConfig:
     edge_fn_vol_step: float = 0.05
     edge_paddle_left_action: DeckAction = "none"
     edge_paddle_right_action: DeckAction = "none"
-
     def __post_init__(self) -> None:
         for k in ("enabled", "sync_mute_led", "edge_fn_volume_enabled"):
             _validate_bool(k, getattr(self, k))
@@ -91,11 +110,9 @@ class HardwareDeckConfig:
         _req_int("mute_long_press_ms", self.mute_long_press_ms, 300, 3000)
         step = _req_float("edge_fn_vol_step", self.edge_fn_vol_step, low=0.01, high=0.25)
         object.__setattr__(self, "edge_fn_vol_step", step)
-
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-serializable dictionary representation."""
         return asdict(self)
-
     def with_patch(self, patch: Mapping[str, Any]) -> HardwareDeckConfig:
         """Return a validated copy updated with patch keys (strictly rejects unknown keys)."""
         if not isinstance(patch, Mapping):
@@ -105,14 +122,11 @@ class HardwareDeckConfig:
             raise ValueError(f"Unknown hardware_deck config field(s): {', '.join(unknown)}")
         return HardwareDeckConfig(**(self.to_dict() | dict(patch)))
 
-
 _CONFIG_KEYS: frozenset[str] = frozenset(f.name for f in fields(HardwareDeckConfig))
-
 
 @dataclass(frozen=True, slots=True)
 class DeckTickResult:
     """Immutable per-tick result of hardware mute and Edge control deck evaluation."""
-
     actions_fired: tuple[str, ...] = ()
     desired_mute_led: MuteLedMode | None = None
     edge: EdgeTelemetryState = field(default_factory=EdgeTelemetryState)
@@ -120,7 +134,6 @@ class DeckTickResult:
     master_muted: bool | None = None
     mic_muted: bool | None = None
     error: str | None = None
-
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-serializable dictionary representation."""
         led = None if self.desired_mute_led is None else int(self.desired_mute_led)
@@ -130,7 +143,6 @@ class DeckTickResult:
             "master_muted": self.master_muted, "mic_muted": self.mic_muted, "error": self.error,
         }
 
-
 @dataclass(slots=True)
 class _TickExec:
     fired: list[str] = field(default_factory=list)
@@ -139,7 +151,6 @@ class _TickExec:
     obs_m: bool | None = None
     obs_mic: bool | None = None
     synced: EndpointVolumeStatus | None = None
-
 
 @dataclass(slots=True)
 class _DeckState:
@@ -165,10 +176,8 @@ class _DeckState:
     error_count: int = 0
     last_error: str | None = None
 
-
 class HardwareControlDeck:
     """Thread-safe mute-button and DualSense Edge deck without lock-held external I/O."""
-
     def __init__(
         self, audio_controller: AudioEndpointController, config: HardwareDeckConfig | None = None,
         on_cycle_profile: Callable[[], Any] | None = None,
@@ -189,17 +198,14 @@ class HardwareControlDeck:
         self._audio, self._on_cycle = audio_controller, on_cycle_profile
         self._on_haptics, self._lock = on_toggle_live_haptics, threading.Lock()
         self._config, self._st, self._epoch = config or HardwareDeckConfig(), _DeckState(), 0
-
     @property
     def config(self) -> HardwareDeckConfig:
         with self._lock:
             return self._config
-
     def reset(self) -> None:
         """Reset all runtime hold timers, debounce timestamps, and cached telemetry."""
         with self._lock:
             self._epoch, self._st = self._epoch + 1, _DeckState()
-
     def update_config(
         self, patch_or_config: HardwareDeckConfig | Mapping[str, Any]
     ) -> HardwareDeckConfig:
@@ -282,10 +288,10 @@ class HardwareControlDeck:
         try:
             st = self._audio.get_status()
             if st.last_error is not None:
-                st = replace(st, last_error=_sanitize_error_text(st.last_error, _ERR_FB))
+                st = replace(st, last_error=_scrub_err(st.last_error))
             return st, None
         except Exception as exc:
-            msg = _sanitize_error_text(exc, _ERR_FB)
+            msg = _scrub_err(exc)
             logger.warning("Hardware deck audio status sync failed: %s", msg)
             return None, msg
 
@@ -296,7 +302,7 @@ class HardwareControlDeck:
                 self._dispatch_op(name, delta, acc)
                 acc.fired.append(name)
             except Exception as exc:
-                msg = _sanitize_error_text(exc, _ERR_FB)
+                msg = _scrub_err(exc)
                 logger.warning("Hardware deck action %s failed: %s", name, msg)
                 acc.errors.append(msg)
         if sync:
@@ -311,12 +317,10 @@ class HardwareControlDeck:
         if self._st.mic_muted:
             return MuteLedMode.ON
         return MuteLedMode.PULSE if self._st.master_muted else MuteLedMode.OFF
-
     def _apply_status_locked(self, status: EndpointVolumeStatus) -> None:
         st = self._st
         st.audio_status, st.master_volume = status, status.master_volume
         st.master_muted, st.mic_muted = status.master_muted, status.mic_muted
-
     def _apply_obs_locked(self, acc: _TickExec) -> None:
         if acc.synced is not None:
             self._apply_status_locked(acc.synced)
@@ -331,7 +335,6 @@ class HardwareControlDeck:
                 st.audio_status, master_volume=st.master_volume or 0.0,
                 master_muted=bool(st.master_muted), mic_muted=bool(st.mic_muted), last_error=err,
             )
-
     def sync_audio_state(self, *, now: float | None = None) -> EndpointVolumeStatus | None:
         """Immediately poll audio endpoint status without holding the internal lock."""
         exp_ts = _validate_explicit_ts(now)
@@ -354,7 +357,6 @@ class HardwareControlDeck:
                 st.committed_gen, st.sync_ts, st.last_error = gen, ts, status.last_error
                 self._apply_status_locked(status)
         return status
-
     def _plan_tick_locked(
         self, state: InputState, edge: EdgeTelemetryState, mute_down: bool, exp_ts: float | None
     ) -> tuple[bool, list[tuple[str, float]], bool, int, int]:
@@ -380,7 +382,6 @@ class HardwareControlDeck:
         if sync:
             st.sync_ts, st.audio_gen = ts, gen
         return True, ops, sync, self._epoch, gen
-
     def _commit_tick(
         self, edge: EdgeTelemetryState, acc: _TickExec, epoch: int, gen: int
     ) -> DeckTickResult:
@@ -403,7 +404,6 @@ class HardwareControlDeck:
                 tuple(acc.fired), self._mute_led_locked(), edge, st.master_volume,
                 st.master_muted, st.mic_muted, acc.errors[-1] if acc.errors else None,
             )
-
     def process_input(
         self, state: InputState, *, pid: int,
         raw_report: bytes | bytearray | memoryview | None = None, now: float | None = None,
@@ -420,7 +420,6 @@ class HardwareControlDeck:
                 s = self._st
                 return DeckTickResult((), None, edge, s.master_volume, s.master_muted, s.mic_muted)
         return self._commit_tick(edge, self._exec_unlocked(ops, sync), epoch, gen)
-
     def get_status(self) -> dict[str, Any]:
         """Return a strict JSON-serializable snapshot of hardware deck state (zero PII)."""
         with self._lock:
@@ -439,8 +438,6 @@ class HardwareControlDeck:
                 "action_count": st.action_count, "last_actions": list(st.last_actions),
                 "error_count": st.error_count, "last_error": st.last_error,
             }
-
-
 __all__ = [
     "VALID_DECK_ACTIONS", "DeckAction", "DeckTickResult",
     "HardwareControlDeck", "HardwareDeckConfig",
