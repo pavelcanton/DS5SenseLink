@@ -39,9 +39,16 @@ _REDACT_PATS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:\\{2,}[?.]|\\\?\?)\\{1,2}[^\s\"'<>|,;)]+"),
     re.compile(r"\b(?:hid|usb|bth|bthenum)[#\\][^\s\"'<>|,;)]+", re.I),
     re.compile(r"(?<![A-Za-z0-9_])/dev/[^\s\"'<>|,;)]+"),
-    re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])"),
+    re.compile(
+        r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{2}([:-]))"
+        r"(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Za-z])"
+    ),
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])"),
-    re.compile(r"\b(?:serial(?:[_\s-]?number)?|s/n)\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?", re.I))
+    re.compile(
+        r"\b(?:serial(?:[_\s-]?(?:no|num|number))?|s/n)\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?",
+        re.I,
+    ),
+)
 _TxFactory = Callable[[DeviceInfo], ControllerTransport]
 _CloseTarget = tuple[ControllerTransport, DeviceInfo | None]
 _OpenPlan = tuple[int, DeviceInfo, int, int]
@@ -177,7 +184,7 @@ class MultiControllerHub:
         self._lookup, self._lock = profile_lookup, threading.Lock()
         self._active_slot = self._epoch = self._open_seq = 0
         self._synced_paths: set[str] | None = None
-        self._pref_slots, self._opening = dict[str, int](), dict[int, tuple[str, int, int]]()
+        self._opening: dict[int, tuple[str, int, int]] = {}
         self._slots = [_SlotRecord(i, player_led_mask=_LEDS[i]) for i in range(self._max_slots)]
     def _snap_locked(self, s: _SlotRecord) -> ControllerSlotSnapshot:
         info, inp = s.device_info, (s.latest_input if s.connected else None)
@@ -236,24 +243,20 @@ class MultiControllerHub:
     def _yield_slots_locked(self, primary: str) -> list[_CloseTarget]:
         self._epoch, self._synced_paths = self._epoch + 1, None
         self._opening.clear()
-        self._pref_slots.pop(primary, None)
         to_close = [(s.transport, s.device_info) for s in self._slots[1:] if s.transport]
         for s in self._slots[1:]:
             promoted = bool(primary and s.device_info and s.device_info.path == primary)
-            if s.device_info and not promoted:
-                self._pref_slots[s.device_info.path] = s.slot_id
             s.reset_secondary(clear_device=promoted)
         return to_close
     def _reserve_locked(self, sid: int, dev: DeviceInfo, epoch: int) -> _OpenPlan:
         self._open_seq += 1
         tok, s = self._open_seq, self._slots[sid]
         s.device_info, s.connected, s.last_error = dev, False, None
-        self._pref_slots[dev.path], self._opening[sid] = sid, (dev.path, epoch, tok)
+        self._opening[sid] = (dev.path, epoch, tok)
         return (sid, dev, epoch, tok)
     def _reset_unopened_locked(self, sid: int, dev: DeviceInfo, epoch: int) -> None:
         if self._epoch == epoch and _same_unopened(s := self._slots[sid], dev.path):
             s.reset_secondary(clear_device=True)
-            self._pref_slots.pop(dev.path, None)
     def _release_opening_locked(
         self, sid: int, dev: DeviceInfo, epoch: int, token: int, *, reset: bool) -> None:
         if (cur := self._opening.get(sid)) is not None and cur[2] == token:
@@ -280,10 +283,10 @@ class MultiControllerHub:
         new_d = [d for p, d in cands.items() if p not in busy]
         free = [s.slot_id for s in self._slots[1:] if not (s.device_info or s.slot_id in opening)]
         to_open.extend(self._reserve_locked(i, d, ep) for d, i in zip(new_d, free, strict=False))
-        self._pref_slots = {s.device_info.path: s.slot_id for s in self._slots[1:] if s.device_info}
         return to_close, to_open
     def _commit_open_locked(
-        self, sid: int, dev: DeviceInfo, epoch: int, tx: ControllerTransport | None = None) -> bool:
+        self, sid: int, dev: DeviceInfo, epoch: int, tx: ControllerTransport | None = None,
+        leds: int | None = None) -> bool:
         paths = self._synced_paths
         if self._epoch != epoch or (paths is not None and dev.path not in paths):
             self._reset_unopened_locked(sid, dev, epoch)
@@ -291,24 +294,25 @@ class MultiControllerHub:
         if tx is not None:
             s = self._slots[sid]
             s.device_info, s.transport, s.connected, s.last_error = dev, tx, True, None
-            s.player_led_mask = _LEDS[sid] if self._auto_leds else s.player_led_mask
-            self._pref_slots[dev.path] = sid
+            if leds is not None:
+                s.player_led_mask = leds
         return True
     def _apply_and_commit_open(
         self, sid: int, dev: DeviceInfo, eff: DeviceInfo, epoch: int, tx: ControllerTransport,
         initial_pid: str) -> bool:
         sent_pid: str | None = None if self._auto_leds else initial_pid
+        sent_leds: int | None = None
         for _ in range(3):
             with self._lock:
                 if not self._commit_open_locked(sid, dev, epoch):
                     return False
                 if (cur_pid := self._slots[sid].profile_id) == sent_pid:
-                    return self._commit_open_locked(sid, eff, epoch, tx=tx)
+                    return self._commit_open_locked(sid, eff, epoch, tx=tx, leds=sent_leds)
             cmd = self._sanitize_cmd(sid, self._resolve_profile_cmd(sid, cur_pid), force_leds=True)
             tx.send_output(cmd)
-            sent_pid = cur_pid
+            sent_pid, sent_leds = cur_pid, cmd.player_leds
         with self._lock:
-            return self._commit_open_locked(sid, eff, epoch, tx=tx)
+            return self._commit_open_locked(sid, eff, epoch, tx=tx, leds=sent_leds)
     def _open_slot(self, sid: int, dev: DeviceInfo, epoch: int, token: int) -> None:
         tx: ControllerTransport | None = None
         eff_dev, handled = dev, False
@@ -361,7 +365,6 @@ class MultiControllerHub:
                 for dev in valid_devs:
                     if dev.path and dev.path != primary:
                         cands.setdefault(dev.path, dev)
-                self._pref_slots.pop(primary, None)
                 self._synced_paths = set(cands)
                 to_close, to_open = self._reconcile_and_allocate_locked(cands, self._epoch)
         try:
@@ -467,7 +470,6 @@ class MultiControllerHub:
         with self._lock:
             self._epoch, self._synced_paths = self._epoch + 1, None
             self._opening.clear()
-            self._pref_slots.clear()
             to_close = [(s.transport, s.device_info) for s in self._slots[1:] if s.transport]
             for s in self._slots[1:]:
                 s.reset_secondary(clear_device=True)

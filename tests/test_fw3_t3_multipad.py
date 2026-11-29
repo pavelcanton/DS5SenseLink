@@ -442,9 +442,8 @@ def test_yield_mode_closes_all_secondary_handles_and_restores_exact_slots() -> N
     snaps_empty_p = hub.sync_discovered_devices([], yield_active=True)
     assert snaps_empty_p[0].connected is False
 
-    # close_all() performs full clean teardown (clears _pref_slots so fresh sync starts at Slot 1!)
+    # close_all() performs full clean teardown (fresh sync starts at Slot 1!)
     hub.close_all()
-    assert hub._pref_slots == {}
     snaps = hub.sync_discovered_devices([p1, p3, p2], primary_device_path=p1.path)
     assert snaps[1].device_key == compute_device_key(p3.path)
     assert snaps[2].device_key == compute_device_key(p2.path)
@@ -1236,7 +1235,7 @@ def test_vanish_and_promotion_mid_open_with_oserror_leaves_zero_ghost_state() ->
     assert s1["connected"] is False
     assert s1["device_key"] == ""
     assert s1["last_error"] is None
-    assert p1.path not in hub._pref_slots
+    assert hub._opening == {}
 
     # (b) Promoted to Slot 0 mid-open + OSError leaves Slot 1 completely clean
     started2, release2 = threading.Event(), threading.Event()
@@ -1332,18 +1331,19 @@ def test_poll_is_connected_oserror_stale_read_and_no_double_close() -> None:
     hub3.close_all()
 
 
-def test_pref_slots_bounded_across_churn_and_clean_close_all() -> None:
+def test_churn_and_clean_close_all_reopens_at_slot_one() -> None:
     hub = MultiControllerHub(transport_factory=lambda info: _FakeTransport(info))
     p0 = _make_dev(0)
     for batch in range(15):
         devs = [p0] + [_make_dev(100 + batch * 3 + k) for k in range(3)]
-        hub.sync_discovered_devices(devs, primary_device_path=p0.path)
-        assert len(hub._pref_slots) <= 3
+        snaps = hub.sync_discovered_devices(devs, primary_device_path=p0.path)
+        assert [s.connected for s in snaps[1:]] == [True, True, True]
+    # Plugging a previous Slot 3 pad solo after close_all() starts cleanly at Slot 1 (P2 LED 0x0A)
+    last_slot3 = _make_dev(100 + 14 * 3 + 2)
     hub.close_all()
-    assert hub._pref_slots == {}
-    solo = _make_dev(999)
-    snaps = hub.sync_discovered_devices([p0, solo], primary_device_path=p0.path)
-    assert snaps[1].device_key == compute_device_key(solo.path)
+    assert not hasattr(hub, "_pref_slots")
+    snaps = hub.sync_discovered_devices([p0, last_slot3], primary_device_path=p0.path)
+    assert snaps[1].device_key == compute_device_key(last_slot3.path)
     assert snaps[1].player_led_mask == SLOT_PLAYER_LED_MASKS[1]
     assert snaps[2].device_key == "" and snaps[3].device_key == ""
     hub.close_all()
@@ -1440,6 +1440,26 @@ def test_select_slot_profile_mid_open_toctou_sync() -> None:
     assert tx_b.write_count == 3
     hub_b.close_all()
 
+    # With auto_assign_player_leds=False, mid-open select_slot_profile syncs BOTH hardware & cached
+    # player_led_mask cleanly!
+    o_start, o_rel = threading.Event(), threading.Event()
+    tx_n = _FakeTransport(p1, open_started=o_start, open_release=o_rel)
+    hub_n = MultiControllerHub(transport_factory=lambda _: tx_n, auto_assign_player_leds=False)
+    th_n = threading.Thread(
+        target=hub_n.sync_discovered_devices,
+        args=([p0, p1],),
+        kwargs={"primary_device_path": p0.path},
+    )
+    th_n.start()
+    assert o_start.wait(timeout=2.0)
+    hub_n.select_slot_profile(1, "racing_sim")
+    o_rel.set()
+    th_n.join(timeout=3.0)
+    assert len(tx_n.sent_commands) == 1
+    assert tx_n.sent_commands[0].player_leds == BUILTIN_PROFILES["racing_sim"].player_leds
+    assert hub_n.get_status()["slots"][1]["player_led_mask"] == 0x15
+    hub_n.close_all()
+
 
 def test_zero_pii_bypasses_enriched_device_info_and_product_name_hygiene() -> None:
     # (a) Exhaustive PII bypass suite WITHOUT sensitive_tokens!
@@ -1478,9 +1498,17 @@ def test_zero_pii_bypasses_enriched_device_info_and_product_name_hygiene() -> No
             ("vid_054c", "1234abcd", "4d1e55b2", "}", "subdev"),
         ),
         ("Bluetooth peer AABBCCDDEEFF disconnected", ("aabbccddeeff",)),
+        ("mac:AA:BB:CC:DD:EE:FF failed", ("aa:bb", "cc:dd", "ee:ff")),
+        ("BT peer AA:BB:CC:DD:EE:FF: connection timed out", ("aa:bb", "cc:dd", "ee:ff")),
+        ("peer:aa:bb:cc:dd:ee:ff: dropped", ("aa:bb", "cc:dd", "ee:ff")),
+        ("BT peer AA-BB-CC-DD-EE-FF: dropped", ("aa-bb", "cc-dd", "ee-ff")),
         (
             'Device serial=SN-SECRET-9999 s/n: "SN-ALT-7777" disconnected',
             ("sn-secret-9999", "sn-alt"),
+        ),
+        (
+            'Controller serial_no=SN-NO-1234 serial_num="SN-NUM-5678" failed',
+            ("sn-no-1234", "sn-num-5678"),
         ),
         (
             "\x1b[31mRED\x1b[0m \u061c\u200e\u200f\u202eALERT",
