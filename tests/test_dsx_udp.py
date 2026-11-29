@@ -9,6 +9,7 @@ import json
 import math
 import socket
 import struct
+import sys
 import time
 import wave
 from dataclasses import replace
@@ -385,7 +386,11 @@ class TestDsxEventLoopLatencyOracle:
                         client.sendto(pkt, ("127.0.0.1", port))
                         await asyncio.sleep(0.002)
                     send_elapsed_ms = (time.perf_counter() - t_send0) * 1000.0
-                    assert send_elapsed_ms < 500.0
+                    mon = getattr(sys, "monitoring", None)
+                    cov_active = sys.gettrace() is not None or (
+                        mon is not None and mon.get_tool(mon.COVERAGE_ID) is not None
+                    )
+                    assert send_elapsed_ms < (1200.0 if cov_active else 500.0)
 
                     # Wait for coalesced background worker to finish processing DSP
                     for _ in range(80):

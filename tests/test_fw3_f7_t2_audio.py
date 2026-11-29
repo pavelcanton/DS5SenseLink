@@ -1883,6 +1883,11 @@ class TestHapticsTransientCenterDuck:
             proc.process_to_vcm_stereo(chunk)
             timings_ms.append((time.perf_counter() - t0) * 1000.0)
         median_ms = statistics.median(timings_ms)
-        assert median_ms < 2.0, (
-            f"480-frame transient_center_duck took {median_ms:.3f} ms (>= 2.0 ms)"
+        mon = getattr(sys, "monitoring", None)
+        cov_active = sys.gettrace() is not None or (
+            mon is not None and mon.get_tool(mon.COVERAGE_ID) is not None
+        )
+        budget_ms = 6.0 if cov_active else 2.0
+        assert median_ms < budget_ms, (
+            f"480-frame transient_center_duck took {median_ms:.3f} ms (>= {budget_ms:.1f} ms)"
         )
