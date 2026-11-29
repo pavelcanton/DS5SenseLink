@@ -511,7 +511,7 @@ __all__ = [
     "MAX_DSX_INSTRUCTIONS", "MAX_DSX_PARAMS", "MAX_DSX_PARAM_STR_LEN", "MAX_UDP_PACKET_BYTES",
     "DsxInstructionModel", "DsxInstructionType", "DsxPacketModel", "DsxProcessResult",
     "DsxTriggerMode", "DsxUdpServer", "_DsxDatagramProtocol", "_as_bool_flag", "_as_int",
-    "_build_status_reply", "_is_loopback_peer", "_is_safe_reply_port", "_normalize_dsx_json",
-    "_translate_custom_trigger", "_validate_base64_audio_payload", "process_dsx_packet",
-    "translate_dsx_trigger",
+    "_build_status_reply", "_format_peer", "_is_loopback_peer", "_is_safe_reply_port",
+    "_normalize_dsx_json", "_translate_custom_trigger", "_validate_base64_audio_payload",
+    "process_dsx_packet", "translate_dsx_trigger",
 ]
