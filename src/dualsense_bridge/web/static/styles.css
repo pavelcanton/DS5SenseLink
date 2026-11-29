@@ -548,29 +548,42 @@ label.mod-check-head {
     box-shadow: none;
   }
   .tab { border: 1px solid transparent; }
-  .tab.active {
+  .tab.active, .tab.active:hover {
     border: 2px solid Highlight;
+    background-image: none;
     background-color: Highlight;
     color: HighlightText;
+    box-shadow: none;
     forced-color-adjust: none;
   }
   .tab.active::after { display: none; }
   .btn, input[type="file"]::file-selector-button { border: 1px solid ButtonText; }
   .btn-primary { border: 2px solid Highlight; }
   .btn-danger { border: 2px dashed CanvasText; }
-  #pill-ws::before, #pill-device::before, #live-hap-badge::before {
+  progress { -webkit-appearance: auto; appearance: auto; }
+  .topbar #pill-ws::before,
+  .topbar #pill-ws.pill-ok::before,
+  .topbar #pill-device::before,
+  .topbar #pill-device[data-conn]::before,
+  .card #live-hap-badge::before,
+  .card #live-hap-badge.badge-ok::before {
     border: 2px solid Highlight;
+    background-image: none;
     background-color: Highlight;
+    box-shadow: none;
     forced-color-adjust: none;
   }
-  #pill-device[data-conn="offline"]::before {
+  .topbar #pill-device[data-conn="offline"]::before {
     border-color: CanvasText;
+    background-image: none;
     background-color: CanvasText;
+    box-shadow: none;
   }
   .rpm-led { border: 1px solid CanvasText; background-color: Canvas; }
   .rpm-led[class*="lit-"] {
     border-color: Highlight;
-    background-color: Highlight;
+    background: Highlight;
+    box-shadow: none;
     forced-color-adjust: none;
   }
   .list-item[data-active="true"] {

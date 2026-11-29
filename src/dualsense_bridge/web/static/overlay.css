@@ -253,20 +253,26 @@ body.compact .hud-game { font-size: 0.78rem; }
     text-shadow: none;
   }
   .hud-shell { border-width: 2px; }
+  progress { -webkit-appearance: auto; appearance: auto; }
   #ov-conn[data-conn="usb"], #ov-conn[data-conn="bluetooth"], #ov-conn[data-conn="mock"] {
     border-color: Highlight;
   }
-  .ws-dot {
+  .hud-head .ws-dot {
     border: 2px solid CanvasText;
+    box-shadow: none;
     forced-color-adjust: none;
   }
-  .ws-dot.dot-ok {
+  .hud-head .ws-dot.dot-ok {
     border-color: Highlight;
+    background-image: none;
     background-color: Highlight;
+    box-shadow: none;
   }
-  .ws-dot.dot-warn {
+  .hud-head .ws-dot.dot-warn {
     border-color: CanvasText;
+    background-image: none;
     background-color: CanvasText;
+    box-shadow: none;
   }
 }
 
