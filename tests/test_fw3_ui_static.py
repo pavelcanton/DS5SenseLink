@@ -1,4 +1,4 @@
-"""Feature Wave 3 UI Hard-Oracle Tests: CSP, WCAG 2.2 AA Contrast, Endpoint Parity & Live HTTP."""
+"""Feature Wave 3 UI Hard-Oracle Tests: CSP, WCAG 2.2 AA Contrast, Node DOM Races & Live HTTP."""
 
 from __future__ import annotations
 
@@ -125,6 +125,12 @@ def _extract_fw3_css_section(css_text: str) -> str:
     return css_text[idx:]
 
 
+def _extract_css_block(css_text: str, selector_regex: str) -> str:
+    match = re.search(rf"{selector_regex}\s*\{{([^}}]*)\}}", css_text, flags=re.DOTALL)
+    assert match is not None, f"Missing CSS rule matching {selector_regex!r}"
+    return match.group(1)
+
+
 class _HtmlIdExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -196,9 +202,10 @@ def test_fw3_node_syntax_line_caps_and_flat_packaging() -> None:
 
 @pytest.mark.unit
 def test_fw3_strict_csp_xss_polling_and_zero_pii_hygiene() -> None:
-    """Enforce zero .style.*, zero XSS sinks, zero setInterval, zero url(), and zero PII."""
+    """Enforce zero .style.*, zero XSS sinks, zero setInterval, zero backdrop-filter, zero PII."""
     index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     polish_css = (STATIC_DIR / "theme_polish.css").read_text(encoding="utf-8")
+    fw3_css = _extract_fw3_css_section(polish_css)
     pro_js = (STATIC_DIR / "pro_lab_ui.js").read_text(encoding="utf-8")
     this_test = pathlib.Path(__file__).read_text(encoding="utf-8")
 
@@ -207,10 +214,11 @@ def test_fw3_strict_csp_xss_polling_and_zero_pii_hygiene() -> None:
     assert not re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", index_html, flags=re.IGNORECASE)
     assert not re.search(r"<style\b|\bstyle\s*=|\bon[a-z]+\s*=", index_html, flags=re.IGNORECASE)
 
-    # CSS zero url(), zero @import, zero javascript:, zero backdrop-filter on cards/log items
+    # CSS zero url(), zero @import, zero javascript:, zero backdrop-filter anywhere in FW3 CSS
     assert not re.search(r"url\s*\(", polish_css, flags=re.IGNORECASE)
     assert "@import" not in polish_css.lower()
     assert "javascript:" not in polish_css.lower()
+    assert "backdrop-filter" not in fw3_css.lower(), "backdrop-filter forbidden in FW3 CSS section"
     for block in re.findall(
         r"(?:\.card|\.list-item|\.fw2-card|\.fw3-card|\.fw3-wt-item)\s*\{[^}]*\}", polish_css
     ):
@@ -260,7 +268,6 @@ def test_fw3_rest_endpoint_snapshot_dom_id_and_guard_parity() -> None:
     for snap_key in FW3_SNAPSHOT_KEYS:
         assert f".{snap_key}" in pro_js, f"Missing snapshot key .{snap_key} in pro_lab_ui.js"
 
-    # Core FW3 contract fields, events, DSB hooks, and race-free dirty guards
     required_tokens = (
         "if (!window.DSB) return;",
         'addEventListener("dsb:snapshot"',
@@ -292,6 +299,12 @@ def test_fw3_rest_endpoint_snapshot_dom_id_and_guard_parity() -> None:
         "editGen",
         "inFlight",
         "guardedPost",
+        "wtFetchGen",
+        "wtErrCount",
+        "pendingProfiles",
+        "pendingProcState",
+        'makeSlider("fw3-det-str", "lbl-fw3-det-str", "Сила импульса (Strength)", 0.05, 1.0,',
+        'makeSlider("fw3-det-hz", "lbl-fw3-det-hz", "Частота импульса (Pulse Hz)", 60, 320,',
     )
     for token in required_tokens:
         assert token in pro_js, f"Missing required contract token {token!r} in pro_lab_ui.js"
@@ -341,20 +354,29 @@ def test_fw3_rest_endpoint_snapshot_dom_id_and_guard_parity() -> None:
         else:
             assert f'for: "{cid}"' in pro_js, f"Missing <label for={cid!r}> in pro_lab_ui.js"
 
+    # F7 Win10 SR linkage via aria-describedby="fw3-pl-hint" on all 3 disabled controls
+    assert pro_js.count('"aria-describedby": "fw3-pl-hint"') == 3
+
 
 @pytest.mark.unit
 def test_fw3_wcag22_programmatic_contrast_and_accessibility() -> None:
-    """Verify WCAG 2.2 AA contrast (>=4.5:1 text, >=3.0:1 borders) & zero aria-live spam."""
+    """Verify WCAG 2.2 AA contrast (raw, composited, child text, dots, hover) & ARIA rules."""
     polish_css = (STATIC_DIR / "theme_polish.css").read_text(encoding="utf-8")
     pro_js = (STATIC_DIR / "pro_lab_ui.js").read_text(encoding="utf-8")
     fw3_css = _extract_fw3_css_section(polish_css)
 
-    # Reduced motion, forced-colors, and crisp :focus-visible coverage
+    # Reduced motion, forced-colors, disabled button, tabular-nums, and crisp :focus-visible
     assert "@media (forced-colors: active)" in fw3_css
     assert "@media (prefers-reduced-motion: reduce)" in fw3_css
     assert ".fw3-slot-btn:focus-visible" in fw3_css
     assert ".fw3-wt-log:focus-visible" in fw3_css
+    assert ".fw3-slot-btn:disabled" in fw3_css
     assert "transition: none !important;" in fw3_css
+    assert "border-style: dashed;" in fw3_css
+    assert "background-color: Highlight;" in fw3_css
+    assert "outline: 1px solid Highlight;" in fw3_css
+    assert "font-variant-numeric: tabular-nums;" in _extract_css_block(fw3_css, r"\.fw3-wt-seq")
+    assert "font-variant-numeric: tabular-nums;" in _extract_css_block(fw3_css, r"\.fw3-wt-diff")
 
     # High-frequency click & wiretap counters must NOT declare aria-live or role="status"
     for counter_id in (
@@ -398,7 +420,7 @@ def test_fw3_wcag22_programmatic_contrast_and_accessibility() -> None:
     border_colors = sorted(
         set(re.findall(r"border(?:-[a-z-]+)?\s*:[^;]*(#[0-9a-fA-F]{6})", fw3_css))
     )
-    assert len(border_colors) >= 4, f"Expected >= 4 FW3 border color tokens, found {border_colors}"
+    assert len(border_colors) >= 5, f"Expected >= 5 FW3 border color tokens, found {border_colors}"
     for hex_col in border_colors:
         fg = _hex_to_rgb(hex_col)
         for surf_name, surf_rgb in OBSIDIAN_SURFACES.items():
@@ -407,18 +429,81 @@ def test_fw3_wcag22_programmatic_contrast_and_accessibility() -> None:
                 f"FW3 border color {hex_col} contrast {ratio:.2f}:1 < 3.0:1 on {surf_name}"
             )
 
-    # Audit composited RGBA backgrounds for slot pills & wiretap channel pills on all 5 surfaces
-    pill_selectors = (
-        r'\.fw3-slot-btn\[data-state="active"\]',
-        r'\.fw3-slot-btn\[data-state="connected"\]',
+    # Extract child text tokens & unlit/lit LED dot borders directly from FW3 CSS
+    def _color_hex(sel_re: str) -> tuple[int, int, int]:
+        body = _extract_css_block(fw3_css, sel_re)
+        m = re.search(r"(?<![a-z-])color\s*:\s*(#[0-9a-fA-F]{6})", body)
+        assert m is not None, f"Missing color hex in {sel_re}"
+        return _hex_to_rgb(m.group(1))
+
+    def _border_hex(sel_re: str) -> tuple[int, int, int]:
+        body = _extract_css_block(fw3_css, sel_re)
+        m = re.search(r"border(?:-color)?\s*:[^;]*(#[0-9a-fA-F]{6})", body)
+        assert m is not None, f"Missing border hex in {sel_re}"
+        return _hex_to_rgb(m.group(1))
+
+    slot_mode_fg = _color_hex(r"\.fw3-slot-mode")
+    slot_meta_fg = _color_hex(r"\.fw3-slot-meta")
+    slot_active_meta_fg = _color_hex(r'\.fw3-slot-btn\[data-state="active"\]\s+\.fw3-slot-meta')
+    slot_err_fg = _color_hex(r"\.fw3-slot-err")
+    dot_unlit_bd = _border_hex(r"\.fw3-pled-dot")
+    dot_lit_bd = _border_hex(r'\.fw3-pled-dot\[data-on="true"\]')
+
+    # Audit .fw3-slot-active-tag on its own #070c18 background
+    tag_body = _extract_css_block(fw3_css, r"\.fw3-slot-active-tag")
+    tag_bg_m = re.search(r"background\s*:\s*(#[0-9a-fA-F]{6})", tag_body)
+    assert tag_bg_m is not None
+    tag_bg = _hex_to_rgb(tag_bg_m.group(1))
+    assert _contrast_ratio(_color_hex(r"\.fw3-slot-active-tag"), tag_bg) >= 4.5
+    assert _contrast_ratio(_border_hex(r"\.fw3-slot-active-tag"), tag_bg) >= 3.0
+
+    # Audit ALL composited slot states (active, active:hover, connected, connected:hover)
+    slot_states = (
+        (r'\.fw3-slot-btn\[data-state="active"\]', True),
+        (r'\.fw3-slot-btn\[data-state="active"\]:hover:not\(:disabled\)', True),
+        (r'\.fw3-slot-btn\[data-state="connected"\]', False),
+        (r'\.fw3-slot-btn\[data-state="connected"\]:hover:not\(:disabled\)', False),
+    )
+    active_base_fg = _color_hex(r'\.fw3-slot-btn\[data-state="active"\]')
+    conn_base_fg = _color_hex(r'\.fw3-slot-btn\[data-state="connected"\]')
+    for sel_pat, is_active in slot_states:
+        body = _extract_css_block(fw3_css, sel_pat)
+        bg_m = re.search(r"background\s*:\s*(rgba\([^)]+\))", body)
+        bd_m = re.search(r"border-color\s*:\s*(#[0-9a-fA-F]{6})", body)
+        assert bg_m and bd_m, f"Incomplete slot state tokens in {sel_pat}: {body!r}"
+        state_bg = _parse_rgba(bg_m.group(1))
+        state_bd = _hex_to_rgb(bd_m.group(1))
+        text_checks = (
+            ("base", active_base_fg if is_active else conn_base_fg),
+            ("mode", slot_mode_fg),
+            ("meta", slot_active_meta_fg if is_active else slot_meta_fg),
+            ("err", slot_err_fg),
+        )
+        for surf_name, surf_rgb in OBSIDIAN_SURFACES.items():
+            comp_bg = _composite_rgba(state_bg, surf_rgb)
+            for lbl, fg_rgb in text_checks:
+                ratio = _contrast_ratio(fg_rgb, comp_bg)
+                assert ratio >= 4.5, (
+                    f"{sel_pat} child {lbl} contrast {ratio:.2f}:1 < 4.5:1 on {surf_name}"
+                )
+            for bd_lbl, bd_rgb in (
+                ("slot-border", state_bd),
+                ("pled-dot-unlit", dot_unlit_bd),
+                ("pled-dot-lit", dot_lit_bd),
+                ("active-tag-border", _border_hex(r"\.fw3-slot-active-tag")),
+            ):
+                b_ratio = _contrast_ratio(bd_rgb, comp_bg)
+                assert b_ratio >= 3.0, (
+                    f"{sel_pat} {bd_lbl} contrast {b_ratio:.2f}:1 < 3.0:1 on {surf_name}"
+                )
+
+    # Audit composited Wiretap channel pills on all 5 surfaces
+    for sel_pat in (
         r'\.fw3-wt-ch\[data-ch="arbitration"\]',
         r'\.fw3-wt-ch\[data-ch="hid_diff"\]',
         r'\.fw3-wt-ch\[data-ch="dsx_packet"\]',
-    )
-    for sel_pat in pill_selectors:
-        block_m = re.search(rf"{sel_pat}\s*\{{([^}}]*)\}}", fw3_css, flags=re.DOTALL)
-        assert block_m is not None, f"Missing CSS rule matching {sel_pat}"
-        body = block_m.group(1)
+    ):
+        body = _extract_css_block(fw3_css, sel_pat)
         bg_m = re.search(r"background\s*:\s*(rgba\([^)]+\))", body)
         fg_m = re.search(r"(?<![a-z-])color\s*:\s*(#[0-9a-fA-F]{6})", body)
         bd_m = re.search(r"border-color\s*:\s*(#[0-9a-fA-F]{6})", body)
@@ -428,14 +513,321 @@ def test_fw3_wcag22_programmatic_contrast_and_accessibility() -> None:
         pill_bd = _hex_to_rgb(bd_m.group(1))
         for surf_name, surf_rgb in OBSIDIAN_SURFACES.items():
             comp_bg = _composite_rgba(pill_bg, surf_rgb)
-            fg_ratio = _contrast_ratio(pill_fg, comp_bg)
-            bd_ratio = _contrast_ratio(pill_bd, comp_bg)
-            assert fg_ratio >= 4.5, (
-                f"Pill {sel_pat} text contrast {fg_ratio:.2f}:1 < 4.5:1 on {surf_name}"
-            )
-            assert bd_ratio >= 3.0, (
-                f"Pill {sel_pat} border contrast {bd_ratio:.2f}:1 < 3.0:1 on {surf_name}"
-            )
+            assert _contrast_ratio(pill_fg, comp_bg) >= 4.5, f"{sel_pat} fg < 4.5 on {surf_name}"
+            assert _contrast_ratio(pill_bd, comp_bg) >= 3.0, f"{sel_pat} bd < 3.0 on {surf_name}"
+
+
+@pytest.mark.unit
+def test_fw3_node_behavioral_30hz_races_and_guards() -> None:
+    """Execute pro_lab_ui.js in Node VM with a DOM mock to prove all 30 Hz race invariants."""
+    node_exe = shutil.which("node")
+    assert node_exe is not None, "node executable not found on PATH"
+    pro_js_path = (STATIC_DIR / "pro_lab_ui.js").resolve()
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const byId = new Map();
+function makeClassList(el) {
+  const set = new Set();
+  const sync = () => { el._className = Array.from(set).join(" "); };
+  return {
+    add: (...cs) => { cs.forEach((c) => c && set.add(c)); sync(); },
+    remove: (...cs) => { cs.forEach((c) => set.delete(c)); sync(); },
+    toggle: (c, f) => {
+      const on = f === undefined ? !set.has(c) : Boolean(f);
+      if (on) set.add(c); else set.delete(c);
+      sync(); return on;
+    },
+    contains: (c) => set.has(c),
+    _reset: (s) => {
+      set.clear();
+      String(s || "").split(/\s+/).filter(Boolean).forEach((c) => set.add(c));
+      el._className = String(s || "");
+    },
+  };
+}
+function makeNode(tag) {
+  const el = {
+    tagName: tag.toUpperCase(), _className: "", _id: "", textContent: "",
+    value: "", checked: false, disabled: false, hidden: false, type: "",
+    attrs: {}, childNodes: [], listeners: new Map(), replaceCalls: 0,
+    get id() { return this._id; },
+    set id(v) {
+      if (this._id) byId.delete(this._id);
+      this._id = String(v);
+      if (this._id) byId.set(this._id, this);
+    },
+    get className() { return this._className; },
+    set className(v) { this.classList._reset(v); },
+    get options() { return this.childNodes.filter((c) => c.tagName === "OPTION"); },
+    get firstChild() { return this.childNodes[0] || null; },
+    setAttribute(k, v) {
+      const s = String(v);
+      this.attrs[k] = s;
+      if (k === "id") this.id = s;
+      else if (k === "type") this.type = s;
+      else if (k === "value") this.value = s;
+    },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    append(...kids) {
+      kids.forEach((k) => {
+        if (!k) return;
+        this.childNodes.push(k);
+        if (this.tagName === "SELECT" && this.options.length === 1 && !this.value) {
+          this.value = k.value || "";
+        }
+      });
+    },
+    replaceChildren(...kids) {
+      this.replaceCalls += 1; this.childNodes = []; this.append(...kids);
+    },
+    replaceWith(n) { this._replaced = n; },
+    addEventListener(t, fn) {
+      if (!this.listeners.has(t)) this.listeners.set(t, []);
+      this.listeners.get(t).push(fn);
+    },
+    dispatch(t, evt = {}) { (this.listeners.get(t) || []).forEach((fn) => fn(evt)); },
+    querySelector(sel) {
+      return sel.startsWith("#") ? (byId.get(sel.slice(1)) || null) : null;
+    },
+  };
+  el.classList = makeClassList(el);
+  return el;
+}
+
+const winListeners = new Map();
+const document = {
+  activeElement: null,
+  getElementById: (id) => byId.get(id) || null,
+  createElement: (tag) => makeNode(tag),
+  createTextNode: (t) => ({ tagName: "#TEXT", textContent: String(t) }),
+};
+["tab-overview", "tab-audio", "tab-dsx"].forEach((id) => {
+  const sec = makeNode("section"); sec.id = id; sec.hidden = id !== "tab-overview";
+});
+
+let nowMs = 1000;
+const timers = [];
+const mockSetTimeout = (fn, ms) => {
+  const t = { fn, ms, cleared: false }; timers.push(t); return t;
+};
+const mockClearTimeout = (t) => { if (t) t.cleared = true; };
+
+const apiCalls = [];
+let apiHandler = async () => ({});
+const windowObj = {
+  addEventListener: (t, fn) => {
+    if (!winListeners.has(t)) winListeners.set(t, []);
+    winListeners.get(t).push(fn);
+  },
+  dispatch: (t, detail) => {
+    (winListeners.get(t) || []).forEach((fn) => fn({ detail }));
+  },
+  DSB: {
+    profiles: [], lastSnapshot: null, shouldKeepDisabled: null,
+    setText: (n, v) => { if (n) n.textContent = String(v); },
+    setClass: (n, c) => { if (n) n.className = c; },
+    setAttr: (n, k, v) => { if (n) n.setAttribute(k, String(v)); },
+    showAlert: () => {}, syncRangeFill: () => {}, syncAllRangeFills: () => {},
+    apiJson: (url, method = "GET", body = null) => {
+      apiCalls.push({ url, method, body });
+      return apiHandler(url, method, body);
+    },
+    safeButtonAction: (btn, fn) => async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try { await fn(); } catch (_) {} finally {
+        const keep = typeof windowObj.DSB.shouldKeepDisabled === "function"
+          && windowObj.DSB.shouldKeepDisabled(btn);
+        btn.disabled = Boolean(keep);
+      }
+    },
+  },
+};
+
+const ctx = {
+  window: windowObj, document, performance: { now: () => nowMs },
+  setTimeout: mockSetTimeout, clearTimeout: mockClearTimeout,
+  encodeURIComponent, Number, String, Boolean, Array, Object, Set, Math, Error, Promise,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+
+function defer() {
+  let resolve, reject;
+  const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { p, resolve, reject };
+}
+const tick = () => new Promise((r) => setImmediate(r));
+
+(async () => {
+  apiHandler = async (url) => {
+    if (url === "/api/profiles") return { profiles: [] };
+    if (url === "/api/audio/processes") return { processes: [] };
+    return {};
+  };
+  windowObj.dispatch("DOMContentLoaded");
+  await tick();
+
+  // (a) Zero 30 Hz DOM thrashing on 30 idle wiretap buf===0 snapshots
+  const wtLog = byId.get("fw3-wt-log");
+  wtLog.replaceCalls = 0;
+  const idleWt = { enabled: false, buffered_count: 0, latest_seq: 0, dropped_total: 0 };
+  for (let i = 0; i < 30; i += 1) {
+    windowObj.dispatch("dsb:snapshot", { wiretap: idleWt });
+  }
+  assert.strictEqual(wtLog.replaceCalls, 0, "Expected 0 replaceChildren on 30 idle frames");
+
+  // (b1) Channel change while disabled & empty fires 0 GETs
+  byId.get("tab-dsx").hidden = false;
+  apiCalls.length = 0;
+  byId.get("fw3-wt-channel").value = "hid_diff";
+  byId.get("fw3-wt-channel").dispatch("change");
+  await tick();
+  assert.strictEqual(apiCalls.length, 0, "0 GETs on channel change when disabled & empty");
+
+  // (b2) Stale-GET seq non-rewind + follow-up fetch
+  byId.get("fw3-wt-channel").value = "all";
+  const dGet1 = defer(), dGet2 = defer();
+  let getIdx = 0;
+  apiHandler = (url) => {
+    if (url.startsWith("/api/wiretap/events")) return ++getIdx === 1 ? dGet1.p : dGet2.p;
+    return Promise.resolve({});
+  };
+  const wtAt = (seq, buf) => ({
+    enabled: true, buffered_count: buf, latest_seq: seq, dropped_total: 0,
+  });
+  const wt10 = wtAt(10, 5), wt12 = wtAt(12, 7);
+  windowObj.dispatch("dsb:snapshot", { wiretap: wt10 });
+  assert.strictEqual(getIdx, 1);
+  windowObj.dispatch("dsb:snapshot", { wiretap: wt12 });
+  dGet1.resolve({ wiretap: wt10, events: [{ seq: 10, channel: "arbitration", summary: "s10" }] });
+  await tick();
+  assert.strictEqual(byId.get("fw3-wt-seq").textContent, "12", "Stale GET must not rewind seq");
+  assert.strictEqual(timers.filter((t) => !t.cleared).length, 1);
+  nowMs += 300;
+  timers[timers.length - 1].fn();
+  assert.strictEqual(getIdx, 2, "Follow-up GET for seq 12 must fire");
+
+  // (b3) Clear gen guard discards in-flight pre-clear GET
+  const dClear = defer();
+  apiHandler = (url) => (url === "/api/wiretap/clear" ? dClear.p : Promise.resolve({}));
+  byId.get("btn-fw3-wt-clear").dispatch("click");
+  dClear.resolve({ wiretap: wtAt(12, 0) });
+  await tick();
+  dGet2.resolve({ wiretap: wt12, events: [{ seq: 12, channel: "arbitration", summary: "old" }] });
+  await tick();
+  assert.strictEqual(wtLog.firstChild.className, "fw3-wt-empty", "Pre-clear GET discarded");
+
+  // (b4) 5xx exponential backoff when seq keeps advancing
+  nowMs += 1000;
+  apiHandler = () => Promise.reject(new Error("HTTP 503"));
+  timers.length = 0;
+  windowObj.dispatch("dsb:snapshot", { wiretap: wtAt(13, 1) });
+  await tick();
+  nowMs += 10;
+  windowObj.dispatch("dsb:snapshot", { wiretap: wtAt(14, 2) });
+  assert.strictEqual(timers.length, 1);
+  assert.ok(timers[0].ms >= 480, `Expected 1st backoff >= 480ms, got ${timers[0].ms}`);
+  nowMs += 500;
+  timers[0].fn();
+  await tick();
+  nowMs += 10;
+  windowObj.dispatch("dsb:snapshot", { wiretap: wtAt(15, 3) });
+  assert.ok(timers[1].ms >= 980, `Expected 2nd backoff >= 980ms, got ${timers[1].ms}`);
+
+  // (c) mpActiveSlot frozen mid-POST & overlapping slot click serialization
+  const mkSlots = (active) => ({
+    max_slots: 4, active_slot: active, connected_count: 3,
+    bt_bandwidth_warning: false, bt_bandwidth_advisory: "",
+    slots: [0, 1, 2, 3].map((i) => ({
+      slot_id: i, connected: i < 3, connection_mode: "usb", battery_percent: 80,
+      battery_status: "discharging", player_led_mask: 4, profile_id: "default", last_error: null,
+    })),
+  });
+  windowObj.dispatch("dsb:snapshot", { multi_pad: mkSlots(1) });
+  assert.strictEqual(byId.get("fw3-mp-active-lbl").textContent, "P2");
+  const slotBtns = byId.get("fw3-multipad-card").childNodes[2].childNodes;
+  const dP3 = defer(), dP4 = defer();
+  apiHandler = (url, m, body) => (body && body.slot_id === 2 ? dP3.p : dP4.p);
+  slotBtns[2].dispatch("click");
+  slotBtns[3].dispatch("click");
+  windowObj.dispatch("dsb:snapshot", { multi_pad: mkSlots(0) });
+  assert.strictEqual(byId.get("fw3-mp-active-lbl").textContent, "P2", "Active frozen mid-POST");
+  dP3.resolve({ multi_pad: mkSlots(2) });
+  await tick();
+  assert.strictEqual(byId.get("fw3-mp-active-lbl").textContent, "P2", "Stale P3 ignored");
+  dP4.resolve({ multi_pad: mkSlots(3) });
+  await tick();
+  assert.strictEqual(byId.get("fw3-mp-active-lbl").textContent, "P4");
+  assert.strictEqual(slotBtns[3].getAttribute("data-state"), "active");
+
+  // (d) #btn-fw3-pl-apply disabled on Win10 <20348 AND locked mid-POST on Win11
+  const btnPlApply = byId.get("btn-fw3-pl-apply");
+  const plSnap = (sup, build) => ({
+    supported: sup, os_build: build, min_build: 20348,
+    target_pid: null, target_exe: "", include_tree: true, last_error: null,
+  });
+  windowObj.dispatch("dsb:snapshot", { process_loopback: plSnap(false, 19045) });
+  assert.strictEqual(btnPlApply.disabled, true);
+  assert.strictEqual(windowObj.DSB.shouldKeepDisabled(btnPlApply), true);
+  windowObj.dispatch("dsb:snapshot", { process_loopback: plSnap(true, 22631) });
+  assert.strictEqual(btnPlApply.disabled, false);
+  const dPl = defer();
+  apiHandler = () => dPl.p;
+  btnPlApply.dispatch("click");
+  assert.strictEqual(btnPlApply.disabled, true);
+  windowObj.dispatch("dsb:snapshot", { process_loopback: plSnap(true, 22631) });
+  assert.strictEqual(btnPlApply.disabled, true, "30 Hz snap must not unlock mid-POST");
+  dPl.resolve({ process_loopback: plSnap(true, 22631) });
+  await tick();
+  assert.strictEqual(btnPlApply.disabled, false);
+
+  // (e) Focus-defer -> blur flush on #fw3-mp-profile & #fw3-pl-proc + explicit null cleanup
+  const selProf = byId.get("fw3-mp-profile");
+  document.activeElement = selProf;
+  selProf.replaceCalls = 0;
+  windowObj.dispatch("dsb:profiles-loaded", {
+    profiles: [{ id: "default", name: "Default" }, { id: "fps", name: "FPS" }],
+  });
+  assert.strictEqual(selProf.replaceCalls, 0, "Defer profile rebuild while focused");
+  document.activeElement = null;
+  selProf.dispatch("blur");
+  assert.deepStrictEqual(selProf.options.map((o) => o.value), ["default", "fps"]);
+
+  const selProc = byId.get("fw3-pl-proc");
+  const pl9999 = { ...plSnap(true, 22631), target_pid: 9999, target_exe: "game.exe" };
+  apiHandler = async () => ({
+    processes: [{ pid: 9999, exe_name: "game.exe" }], process_loopback: pl9999,
+  });
+  await byId.get("btn-fw3-pl-refresh").listeners.get("click")[0]();
+  assert.strictEqual(selProc.value, "9999");
+  document.activeElement = selProc;
+  selProc.replaceCalls = 0;
+  apiHandler = async () => ({
+    processes: [{ pid: 4242, exe_name: "app.exe" }], process_loopback: plSnap(true, 22631),
+  });
+  await byId.get("btn-fw3-pl-refresh").listeners.get("click")[0]();
+  assert.strictEqual(selProc.replaceCalls, 0, "Defer process rebuild while focused");
+  document.activeElement = null;
+  selProc.dispatch("blur");
+  assert.strictEqual(selProc.value, "", "Explicit target_pid===null must clear selection");
+  assert.deepStrictEqual(selProc.options.map((o) => o.value), ["", "4242"]);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+
+    proc = subprocess.run(  # noqa: S603
+        [node_exe, "-e", harness, str(pro_js_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node behavioral oracle failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 @contextlib.asynccontextmanager
@@ -492,7 +884,7 @@ def test_fw3_live_http_serves_assets_with_strict_csp(tmp_path: pathlib.Path) -> 
                 (
                     "/static/theme_polish.css",
                     "text/css",
-                    (".fw3-slot-grid", ".fw3-wt-log"),
+                    (".fw3-slot-grid", ".fw3-wt-log", ".fw3-slot-active-tag"),
                 ),
             ):
                 resp = await client.get(path)
