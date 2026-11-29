@@ -704,21 +704,21 @@ class TestControllerHealthBench:
             ts += int(step_ms * 3000)
             ht += step_ms / 1000.0
 
-        monkeypatch.setenv("USERNAME", "Will")
-        monkeypatch.setenv("COMPUTERNAME", "HUANANZHI-X99-TF")
-        monkeypatch.setattr(getpass, "getuser", lambda: "Will")
-        monkeypatch.setattr(socket, "gethostname", lambda: "HUANANZHI-X99-TF")
+        monkeypatch.setenv("USERNAME", "TestUser")
+        monkeypatch.setenv("COMPUTERNAME", "MOCKBOARD-RIG-99")
+        monkeypatch.setattr(getpass, "getuser", lambda: "TestUser")
+        monkeypatch.setattr(socket, "gethostname", lambda: "MOCKBOARD-RIG-99")
 
         poisoned_model = (
-            r'DualSense "C:\Users\Will Smith\My Files\diag.log" C:\Program Files\DualSense\app.exe '
-            r"hid_C:\Users\Will\log.txt ~/secret $HOME/tok ${HOME}/k on HUANANZHI X99-TF "
+            r'DualSense "C:\Users\Alex Doe\My Files\diag.log" C:\Program Files\DualSense\app.exe '
+            r"hid_C:\Users\TestUser\log.txt ~/secret $HOME/tok ${HOME}/k on MOCKBOARD RIG-99 "
             r"bt_AA:BB:CC:DD:EE:FF dev_serial=SN99887766 mac=AABBCCDDEEFF %USERPROFILE%\app"
         )
         p_deg = bench.export_passport(
             device_model=poisoned_model,
             connection_mode="bluetooth",
             firmware_hex=(
-                r"0x01` [pwn](https://evil.test) ` | \\SERVER\share\Will\fw.bin S/N:ABCD-1234"
+                r"0x01` [pwn](https://evil.test) ` | \\SERVER\share\TestUser\fw.bin S/N:ABCD-1234"
             ),
             calibration=valid_cal,
             battery_percent=120,
@@ -731,10 +731,10 @@ class TestControllerHealthBench:
         # Crafted non-numeric fields in passport dict MUST NOT leak PII into Markdown
         crafted = {
             "grade": "ok",
-            "controller": {"model": "DS5", "battery_percent": "Will AA:BB:CC:DD:EE:FF"},
+            "controller": {"model": "DS5", "battery_percent": "TestUser AA:BB:CC:DD:EE:FF"},
             "metrics": {
-                "polling": {"effective_hz": r"C:\Users\Will\leak", "rf_drop_count": True},
-                "sticks": {"left": {"center_offset": "HUANANZHI", "snapback_count": "X99-TF"}},
+                "polling": {"effective_hz": r"C:\Users\TestUser\leak", "rf_drop_count": True},
+                "sticks": {"left": {"center_offset": "MOCKBOARD", "snapback_count": "RIG-99"}},
             },
             "advice": ["ok"],
         }
@@ -742,7 +742,7 @@ class TestControllerHealthBench:
 
         combined = json.dumps(p_deg) + "\n" + md + "\n" + md_crafted
         for forbidden in (
-            "Will", "HUANANZHI", "X99-TF", "AA:BB:CC:DD:EE:FF", "11-22-33-44-55-66",
+            "TestUser", "MOCKBOARD", "RIG-99", "AA:BB:CC:DD:EE:FF", "11-22-33-44-55-66",
             "AABBCCDDEEFF", "SN99887766", "ABCD-1234", r"C:\Users", r"C:\Program",
             r"\\SERVER", "%USERPROFILE%", "$HOME", "${HOME}", "~/secret", "My Files",
         ):
