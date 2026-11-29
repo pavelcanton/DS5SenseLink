@@ -147,6 +147,7 @@ def _summarize_dsx_instructions(data: bytes) -> tuple[int, list[int]]:
     types = [
         item["type"] for item in instrs
         if isinstance(item.get("type"), int) and not isinstance(item.get("type"), bool)
+        and 0 <= item["type"] <= 65535
     ]
     return len(instrs), types
 
@@ -208,6 +209,7 @@ class DsxUdpServer:
         port: int = DEFAULT_DSX_UDP_PORT, ttl_seconds: float = 5.0,
         max_packets_per_sec: float = 500.0, burst_capacity: int = 200,
         on_packet_recorded: Callable[..., Any] | None = None,
+        is_enabled: Callable[[], bool] | None = None,
     ) -> None:
         if host not in _LOOPBACK_HOSTS:
             raise ValueError(
@@ -216,6 +218,8 @@ class DsxUdpServer:
             )
         if on_packet_recorded is not None and not callable(on_packet_recorded):
             raise TypeError("on_packet_recorded must be callable or None")
+        if is_enabled is not None and not callable(is_enabled):
+            raise TypeError("is_enabled must be callable or None")
         self._engine, self._host = engine, host
         self._port = _validate_udp_port(port)
         self._ttl_seconds = _validate_ttl_seconds(ttl_seconds)
@@ -235,35 +239,35 @@ class DsxUdpServer:
         self._rl_tokens: float = float(self._burst_cap)
         self._rl_last_ts: float = time.monotonic()
         self._on_packet_recorded: Callable[..., Any] | None = on_packet_recorded
+        self._wiretap_is_enabled: Callable[[], bool] | None = is_enabled
 
-    def set_wiretap_callback(self, callback: Callable[..., Any] | None) -> None:
+    def set_wiretap_callback(
+        self, callback: Callable[..., Any] | None, *, is_enabled: Callable[[], bool] | None = None
+    ) -> None:
         """Install or clear a thread-safe callback receiving sanitized DSX packet summaries."""
         if callback is not None and not callable(callback):
             raise TypeError("callback must be callable or None")
+        if is_enabled is not None and not callable(is_enabled):
+            raise TypeError("is_enabled must be callable or None")
         with self._state_lock:
-            self._on_packet_recorded = callback
+            self._on_packet_recorded, self._wiretap_is_enabled = callback, is_enabled
 
     @property
     def bound_port(self) -> int | None:
         with self._state_lock:
             return self._bound_port
-
     @property
     def is_running(self) -> bool:
         with self._state_lock:
             return not _transport_is_closing(self._transport)
-
     def _on_transport_closed(self, transport: asyncio.DatagramTransport | None) -> None:
         with self._state_lock:
             if transport is not None and self._transport is transport:
-                self._transport = None
-                self._bound_port = None
-
+                self._transport = self._bound_port = None
     def _get_lifecycle_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
         if self._lifecycle_lock is None or self._lifecycle_lock_loop is not loop:
-            self._lifecycle_lock = asyncio.Lock()
-            self._lifecycle_lock_loop = loop
+            self._lifecycle_lock, self._lifecycle_lock_loop = asyncio.Lock(), loop
         return self._lifecycle_lock
 
     async def start(self) -> int:
@@ -404,12 +408,23 @@ class DsxUdpServer:
         self._rl_tokens -= 1.0
         return True
 
-    def _emit_wiretap_packet(
-        self, *, instruction_count: int, instruction_types: Sequence[int],
-        applied: int, errors: int, note: str = "",
-    ) -> None:
+    def _get_active_wiretap_cb(self) -> Callable[..., Any] | None:
         with self._state_lock:
-            cb = self._on_packet_recorded
+            cb, pred = self._on_packet_recorded, self._wiretap_is_enabled
+        if cb is None:
+            return None
+        if pred is not None:
+            try:
+                if not bool(pred()):
+                    return None
+            except Exception as exc:
+                _LOGGER.debug("DSX wiretap enabled check failed: %s", type(exc).__name__)
+                return None
+        return cb
+    def _invoke_wiretap_cb(
+        self, cb: Callable[..., Any] | None, *, instruction_count: int,
+        instruction_types: Sequence[int], applied: int, errors: int, note: str = "",
+    ) -> None:
         if cb is None:
             return
         try:
@@ -419,7 +434,6 @@ class DsxUdpServer:
             )
         except Exception as exc:
             _LOGGER.debug("DSX wiretap callback failed: %s", type(exc).__name__)
-
     def _admit_datagram(
         self, data: bytes, addr: _UdpAddr, peer_label: str, now_ts: float
     ) -> str | None:
@@ -443,23 +457,20 @@ class DsxUdpServer:
             return None
 
     def handle_datagram(self, data: bytes, addr: _UdpAddr) -> bytes | None:
-        peer_label = _format_peer(addr)
-        now_ts = round(time.time(), 3)
+        peer_label, now_ts = _format_peer(addr), round(time.time(), 3)
         reject_reason = self._admit_datagram(data, addr, peer_label, now_ts)
-        if reject_reason == "non_loopback":
-            _LOGGER.warning("Rejected non-loopback DSX UDP peer: %s", peer_label)
-            self._emit_wiretap_packet(
-                instruction_count=0, instruction_types=[], applied=0, errors=1,
-                note="non_loopback_rejected",
+        if reject_reason is not None:
+            if reject_reason == "non_loopback":
+                _LOGGER.warning("Rejected non-loopback DSX UDP peer: %s", peer_label)
+                note = "non_loopback_rejected"
+            else:
+                _LOGGER.debug("Rate-limited DSX UDP datagram from %s", peer_label)
+                note = "rate_limited"
+            self._invoke_wiretap_cb(
+                self._get_active_wiretap_cb(), instruction_count=0, instruction_types=[],
+                applied=0, errors=1, note=note,
             )
             return None
-        if reject_reason == "rate_limited":
-            _LOGGER.debug("Rate-limited DSX UDP datagram from %s", peer_label)
-            self._emit_wiretap_packet(
-                instruction_count=0, instruction_types=[], applied=0, errors=1, note="rate_limited",
-            )
-            return None
-
         result = process_dsx_packet(
             data, self._engine, ttl_seconds=self._ttl_seconds,
             on_base64_audio=self._enqueue_base64_audio,
@@ -473,32 +484,25 @@ class DsxUdpServer:
                 "applied": result.applied_count, "blocked_opcodes": result.blocked_opcodes,
                 "errors": _format_recent_errors(result.errors),
             })
-            has_wiretap = self._on_packet_recorded is not None
-        if has_wiretap:
+        if (cb := self._get_active_wiretap_cb()) is not None:
             cnt, types = _summarize_dsx_instructions(data)
             note = (
                 f"blocked_opcodes={result.blocked_opcodes}" if result.blocked_opcodes
                 else ("packet_errors" if result.errors else "")
             )
-            self._emit_wiretap_packet(
-                instruction_count=cnt, instruction_types=types,
+            self._invoke_wiretap_cb(
+                cb, instruction_count=cnt, instruction_types=types,
                 applied=result.applied_count, errors=len(result.errors), note=note,
             )
-        if result.status_reply is not None:
-            return json.dumps(result.status_reply).encode("utf-8")
-        return None
-
+        return json.dumps(result.status_reply).encode("utf-8") if result.status_reply else None
     def get_stats(self) -> dict[str, Any]:
         with self._state_lock:
             return {
-                "running": not _transport_is_closing(self._transport),
-                "host": self._host,
-                "port": self._bound_port or self._port,
-                "packets_received": self._packets_received,
+                "running": not _transport_is_closing(self._transport), "host": self._host,
+                "port": self._bound_port or self._port, "packets_received": self._packets_received,
                 "packets_rejected": self._packets_rejected,
                 "blocked_opcodes": self._blocked_opcodes,
-                "last_packet_ts": self._last_packet_ts,
-                "recent_events": list(self._recent_events),
+                "last_packet_ts": self._last_packet_ts, "recent_events": list(self._recent_events),
             }
 
 

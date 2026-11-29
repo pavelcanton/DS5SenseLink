@@ -362,9 +362,11 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
         """Resolve arbitration layers, send wire report (unless yielded), and record."""
         clean_now = _yield_policy.validate_now(now)
         if self._policy.yield_active:
+            self._record_yield_wiretap(now=clean_now)
             return b""
         with self._flush_lock:
             if self._policy.yield_active:
+                self._record_yield_wiretap(now=clean_now)
                 return b""
             resolved = self._arbiter.resolve(now=clean_now)
             eff_cmd = self._fw2.apply_output_overlays(resolved.command)
@@ -388,6 +390,7 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin):
         """Non-blocking single-slot coalesced HID flush (zero thread overhead in Mock mode)."""
         clean_now = _yield_policy.validate_now(now)
         if self._policy.yield_active:
+            self._record_yield_wiretap(now=clean_now)
             return b""
         if self.is_mock:
             return self.flush_output(now=clean_now, note=note, record=record)

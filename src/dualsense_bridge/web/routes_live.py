@@ -25,13 +25,11 @@ from dualsense_bridge.telemetry.models import TelemetrySource
 from dualsense_bridge.transport.base import ConnectionMode
 from dualsense_bridge.web.http_utils import (
     StrictBool,
-    StrictFloat,
     StrictInt,
     error_response_for,
     parse_json_object,
     require_empty_json_object,
     strict_bool,
-    strict_float,
     strict_int,
     strict_optional_bool,
     strict_optional_str,
@@ -43,6 +41,26 @@ from dualsense_bridge.web.http_utils import (
 APP_ENGINE_KEY: web.AppKey[DualSenseWorkbenchEngine] = web.AppKey(
     "engine", DualSenseWorkbenchEngine
 )
+
+
+def _strict_finite_float(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"numeric field must be numeric, got {type(value).__name__}")
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError("numeric value exceeds float range") from exc
+    if not math.isfinite(num):
+        raise ValueError("numeric field must be finite")
+    return num
+
+
+def _strict_opt_finite_float(value: Any) -> float | None:
+    return None if value is None else _strict_finite_float(value)
+
+
+_FiniteFloat = Annotated[float, BeforeValidator(_strict_finite_float)]
+_OptFiniteFloat = Annotated[float | None, BeforeValidator(_strict_opt_finite_float)]
 
 
 class LiveHapticsStartRequest(BaseModel):
@@ -102,7 +120,7 @@ class TelemetrySimulateRequest(BaseModel):
     )
     @classmethod
     def _val_floats(cls, value: Any) -> float:
-        return strict_float(value, field_name="numeric field")
+        return _strict_finite_float(value)
 
 
 class ConnectionPolicyRequest(BaseModel):
@@ -277,30 +295,15 @@ async def _handle_connection_policy(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "data": arb})
 
 
-def _strict_opt_finite_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"numeric field must be numeric, got {type(value).__name__}")
-    try:
-        num = float(value)
-    except OverflowError as exc:
-        raise ValueError("numeric value exceeds float range") from exc
-    if not math.isfinite(num):
-        raise ValueError("numeric field must be finite")
-    return num
-
-
-_OptFiniteFloat = Annotated[float | None, BeforeValidator(_strict_opt_finite_float)]
 _HAPTICS_T2_KEYS: tuple[str, ...] = ("haptics_mode", "center_duck_strength", "transient_boost")
 
 
 class HapticsRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    crossover_hz: StrictFloat = Field(default=160.0, ge=40.0, le=500.0)
-    haptics_gain: StrictFloat = Field(default=1.25, ge=0.0, le=4.0)
-    rumble_vcm_gain: StrictFloat = Field(default=0.85, ge=0.0, le=2.0)
+    crossover_hz: _FiniteFloat = Field(default=160.0, ge=40.0, le=500.0)
+    haptics_gain: _FiniteFloat = Field(default=1.25, ge=0.0, le=4.0)
+    rumble_vcm_gain: _FiniteFloat = Field(default=0.85, ge=0.0, le=2.0)
     audio_to_haptics_enabled: StrictBool = True
     rumble_to_vcm_enabled: StrictBool = True
     haptics_mode: Annotated[HapticsMode | None, BeforeValidator(strict_optional_str)] = None
@@ -324,11 +327,11 @@ class MicDspRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     enabled: StrictBool = True
-    hpf_cutoff_hz: StrictFloat = Field(default=100.0, ge=20.0, le=400.0)
-    open_threshold_db: StrictFloat = Field(default=-38.0, ge=-70.0, le=-5.0)
-    close_threshold_db: StrictFloat = Field(default=-44.0, ge=-80.0, le=-5.0)
-    closed_floor_db: StrictFloat = Field(default=-30.0, ge=-60.0, le=0.0)
-    boost_db: StrictFloat = Field(default=12.0, ge=0.0, le=24.0)
+    hpf_cutoff_hz: _FiniteFloat = Field(default=100.0, ge=20.0, le=400.0)
+    open_threshold_db: _FiniteFloat = Field(default=-38.0, ge=-70.0, le=-5.0)
+    close_threshold_db: _FiniteFloat = Field(default=-44.0, ge=-80.0, le=-5.0)
+    closed_floor_db: _FiniteFloat = Field(default=-30.0, ge=-60.0, le=0.0)
+    boost_db: _FiniteFloat = Field(default=12.0, ge=0.0, le=24.0)
     run_test_signal: StrictBool = False
     signal_mode: Annotated[
         Literal["speech_plus_rumble", "quiet_noise"], BeforeValidator(strict_str)

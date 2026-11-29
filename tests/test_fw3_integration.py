@@ -8,9 +8,10 @@ import contextlib
 import json
 import pathlib
 import re
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -26,9 +27,11 @@ from dualsense_bridge.audio.process_loopback import (
 )
 from dualsense_bridge.core._fw3_runtime import (
     Fw3RuntimeCoordinator,
+    _MockProcessLoopbackCapture,
     _require_bool,
     _require_int_range,
     _resolve_os_build,
+    _TrackedProcessCapture,
 )
 from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -114,6 +117,10 @@ class _FakeSecondaryTransport:
     def is_connected(self) -> bool:
         return self._connected
 
+    @property
+    def raw_imu_calibration(self) -> bytes | None:
+        return None
+
     def open(self) -> None:
         self._connected = True
         self.open_count += 1
@@ -125,6 +132,10 @@ class _FakeSecondaryTransport:
     def read_input(self, timeout_ms: int = 16) -> InputState | None:
         del timeout_ms
         return InputState(battery_percent=75, battery_status="discharging")
+
+    def read_latest_input(self, timeout_ms: int = 4, max_drain: int = 64) -> InputState | None:
+        del max_drain
+        return self.read_input(timeout_ms)
 
     def send_output(self, command: OutputCommand) -> bytes:
         if not self._connected:
@@ -523,13 +534,29 @@ def test_fw3_rest_security_validation_query_404_and_503_matrix(tmp_path: pathlib
                 assert (await r.json())["ok"] is False
 
             # OverflowError (10**400), non-dict JSON body [], and non-finite NaN -> 400
+            big = 10**400
             raw_400_cases: tuple[tuple[str, bytes], ...] = (
-                ("/api/trigger-detents/config", f'{{"strength": {10**400}}}'.encode()),
+                ("/api/trigger-detents/config", f'{{"strength": {big}}}'.encode()),
+                ("/api/trigger-detents/config", f'{{"pulse_ms": {big}}}'.encode()),
+                ("/api/trigger-detents/config", f'{{"pulse_hz": {big}}}'.encode()),
+                ("/api/trigger-detents/config", f'{{"cooldown_ms": {big}}}'.encode()),
+                ("/api/trigger-detents/config", f'{{"detent_positions": [{big}]}}'.encode()),
                 ("/api/trigger-detents/config", b"[]"),
                 ("/api/trigger-detents/config", b'{"strength": NaN}'),
-                ("/api/audio/haptics", f'{{"center_duck_strength": {10**400}}}'.encode()),
-                ("/api/audio/haptics", f'{{"transient_boost": {10**400}}}'.encode()),
-                ("/api/audio/process-loopback", f'{{"target_pid": {10**400}}}'.encode()),
+                ("/api/audio/haptics", f'{{"crossover_hz": {big}}}'.encode()),
+                ("/api/audio/haptics", f'{{"haptics_gain": {big}}}'.encode()),
+                ("/api/audio/haptics", f'{{"rumble_vcm_gain": {big}}}'.encode()),
+                ("/api/audio/haptics", f'{{"speaker_passthrough_gain": {big}}}'.encode()),
+                ("/api/audio/haptics", f'{{"center_duck_strength": {big}}}'.encode()),
+                ("/api/audio/haptics", f'{{"transient_boost": {big}}}'.encode()),
+                ("/api/audio/mic-dsp", f'{{"noise_gate_db": {big}}}'.encode()),
+                ("/api/telemetry/simulate", f'{{"speed_kmh": {big}}}'.encode()),
+                ("/api/audio/process-loopback", f'{{"target_pid": {big}}}'.encode()),
+                ("/api/controllers/active-slot", f'{{"slot_id": {big}}}'.encode()),
+                (
+                    "/api/controllers/slot-profile",
+                    f'{{"slot_id": {big}, "profile_id": "default"}}'.encode(),
+                ),
             )
             for route, raw in raw_400_cases:
                 r = await client.post(
@@ -537,24 +564,73 @@ def test_fw3_rest_security_validation_query_404_and_503_matrix(tmp_path: pathlib
                 )
                 assert r.status == 400, f"Expected 400 on {route} raw={raw[:40]!r}"
 
+            # Extra slot-profile adversarial inputs (-1, "0", bidi, path traversal, CON) -> 400
+            for bad_sp in (
+                {"slot_id": -1, "profile_id": "default"},
+                {"slot_id": "0", "profile_id": "default"},
+                {"slot_id": 0, "profile_id": "\u202eevil"},
+                {"slot_id": 0, "profile_id": "../evil"},
+                {"slot_id": 0, "profile_id": "CON"},
+            ):
+                r_sp = await client.post("/api/controllers/slot-profile", json=bad_sp, headers=auth)
+                assert r_sp.status == 400, f"Expected 400 for slot-profile {bad_sp!r}"
+
+            # HTTP 413 Payload Too Large on FW3 routes (> 512 KiB)
+            oversized = b'{"enabled":true,"pad":"' + (b"a" * 520_000) + b'"}'
+            for route_413 in ("/api/trigger-detents/config", "/api/controllers/slot-profile"):
+                r_413 = await client.post(
+                    route_413, data=oversized, headers={"Content-Type": "application/json", **auth}
+                )
+                assert r_413.status == 413, f"Expected 413 on {route_413}, got {r_413.status}"
+
             # Strict query parameter validation on GET /api/wiretap/events
             bad_queries = (
                 "?foo=bar",
                 "?channel=hid_diff&channel=arbitration",
+                "?limit=5&limit=10",
                 "?channel=invalid",
                 "?channel=",
                 "?since_seq=-1",
                 "?since_seq=+1",
                 "?since_seq=abc",
                 "?since_seq=",
+                "?since_seq=%D9%A5",
+                "?since_seq=%200%20",
+                f"?since_seq={'9' * 5000}",
                 "?limit=0",
                 "?limit=201",
                 "?limit=abc",
                 "?limit=-5",
+                "?limit=%D9%A1%D9%A2",
+                "?limit=%C2%B2",
+                "?limit=%2010%20",
+                f"?limit={'9' * 5000}",
             )
             for qs in bad_queries:
                 r_q = await client.get(f"/api/wiretap/events{qs}")
-                assert r_q.status == 400, f"Expected 400 for query {qs!r}, got {r_q.status}"
+                assert r_q.status == 400, f"Expected 400 for query {qs[:32]!r}, got {r_q.status}"
+
+            # Positive since_seq > 0 cursor pagination on GET /api/wiretap/events
+            r_wt_on = await client.post("/api/wiretap/config", json={"enabled": True}, headers=auth)
+            assert r_wt_on.status == 200
+            for idx in range(3):
+                engine.apply_manual_command(
+                    OutputCommand(lightbar_rgb=(idx, 10, 20)), label=f"page_{idx}"
+                )
+            ev_all = (await (await client.get("/api/wiretap/events?limit=100")).json())["events"]
+            assert len(ev_all) >= 3
+            cursor_seq = ev_all[0]["seq"]
+            ev_page = (
+                await (
+                    await client.get(f"/api/wiretap/events?since_seq={cursor_seq}&limit=2")
+                ).json()
+            )["events"]
+            assert 1 <= len(ev_page) <= 2
+            assert all(ev["seq"] > cursor_seq for ev in ev_page)
+            r_wt_off = await client.post(
+                "/api/wiretap/config", json={"enabled": False}, headers=auth
+            )
+            assert r_wt_off.status == 200
 
             # Unknown profile -> 404 on both slot 0 and secondary slot 1
             for sid in (0, 1):
@@ -565,7 +641,7 @@ def test_fw3_rest_security_validation_query_404_and_503_matrix(tmp_path: pathlib
                 )
                 assert r_404.status == 404
 
-            # 503 error mapping & host-path sanitization across all FW3 handlers
+            # 503 error mapping & host-path sanitization across all FW3 + haptics handlers
             secret_err = RuntimeError(r"Device fault in C:\Users\AliceSecret\hidden.dat")
             fault_targets: tuple[tuple[str, str, str, dict[str, Any] | None], ...] = (
                 ("GET", "/api/audio/processes", "list_audio_processes", None),
@@ -588,6 +664,10 @@ def test_fw3_rest_security_validation_query_404_and_503_matrix(tmp_path: pathlib
                 (
                     "POST", "/api/controllers/slot-profile",
                     "select_controller_slot_profile", {"slot_id": 0, "profile_id": "default"},
+                ),
+                (
+                    "POST", "/api/audio/haptics",
+                    "update_haptics_config", {"haptics_mode": "standard"},
                 ),
             )
             for method, route, attr, body in fault_targets:
@@ -801,9 +881,13 @@ def test_f8_wiretap_disabled_noop_dsx_yield_and_zero_pii(tmp_path: pathlib.Path)
 
     # Callback exception suppression & invalid callback validation
     with pytest.raises(TypeError):
-        DsxUdpServer(engine, on_packet_recorded="bad")  # type: ignore[arg-type]
+        DsxUdpServer(engine, on_packet_recorded=cast(Any, "bad"))
     with pytest.raises(TypeError):
-        dsx.set_wiretap_callback(123)  # type: ignore[arg-type]
+        DsxUdpServer(engine, is_enabled=cast(Any, "bad"))
+    with pytest.raises(TypeError):
+        dsx.set_wiretap_callback(cast(Any, 123))
+    with pytest.raises(TypeError):
+        dsx.set_wiretap_callback(None, is_enabled=cast(Any, 456))
     dsx.set_wiretap_callback(lambda **_kw: (_ for _ in ()).throw(RuntimeError("cb boom")))
     dsx.handle_datagram(b'{"instructions":[]}', ("192.168.1.55", 9999))  # must not raise
 
@@ -833,11 +917,11 @@ def test_t4_trigger_detents_live_vcm_injection_yield_and_transport_reset(
 
     # Validate worker setter type checks
     with pytest.raises(TypeError):
-        LiveAudioHapticsWorker(vcm_post_mixer="bad")  # type: ignore[arg-type]
+        LiveAudioHapticsWorker(vcm_post_mixer=cast(Any, "bad"))
     with pytest.raises(TypeError):
-        worker.set_vcm_post_mixer(123)  # type: ignore[arg-type]
+        worker.set_vcm_post_mixer(cast(Any, 123))
     with pytest.raises(TypeError):
-        worker.set_capture_factory(456)  # type: ignore[arg-type]
+        worker.set_capture_factory(cast(Any, 456))
 
     # Enable detents & start silent live worker
     engine.update_trigger_detents_config(
@@ -946,21 +1030,34 @@ def test_t3_multi_pad_bt_warning_yield_race_and_stop_cleanup(tmp_path: pathlib.P
     assert st_y["connected_count"] == 1
     eng._yield_active = False
 
-    # Mid-scan yield race: if yield flips True during enumeration, secondary handle is released!
+    # Mid-scan yield race: if yield flips True during enumeration, ZERO open/send calls happen!
     def _racing_enum() -> list[DeviceInfo]:
         eng._policy.force_set_yield_active(True)
         return [bt_primary.device_info, bt_sec1]
 
+    opened_before = len(opened_sec)
+    opens_before = sum(tx.open_count for tx in opened_sec)
+    sends_before = sum(len(tx.sent_commands) for tx in opened_sec)
     eng._fw3._device_enumerator = _racing_enum
     st_race = eng.scan_controllers()
     assert st_race["connected_count"] == 1
+    assert len(opened_sec) == opened_before
+    assert sum(tx.open_count for tx in opened_sec) == opens_before
+    assert sum(len(tx.sent_commands) for tx in opened_sec) == sends_before
     assert all(not tx.is_connected for tx in opened_sec)
     eng._policy.force_set_yield_active(False)
+
+    # Disconnected primary transport still scans cleanly with empty primary_device_path
+    eng._fw3._device_enumerator = lambda: [bt_primary.device_info, bt_sec1]
+    bt_primary.close()
+    assert eng.scan_controllers()["connected_count"] >= 1
+    bt_primary.open()
 
     # Re-scan cleanly, then verify stop() closes secondary handles even under CancelledError!
     eng._fw3._device_enumerator = lambda: [bt_primary.device_info, bt_sec1]
     assert eng.scan_controllers()["connected_count"] == 2
-    assert opened_sec[-1].is_connected is True
+    active_sec = [tx for tx in opened_sec if tx.is_connected]
+    assert len(active_sec) == 1 and active_sec[0].device_info.path == bt_sec1.path
 
     async def _stop_with_cancel() -> None:
         with patch(
@@ -970,11 +1067,332 @@ def test_t3_multi_pad_bt_warning_yield_race_and_stop_cleanup(tmp_path: pathlib.P
             await eng.stop()
 
     asyncio.run(_stop_with_cancel())
-    assert opened_sec[-1].is_connected is False
+    assert all(not tx.is_connected for tx in opened_sec)
 
 
 # ---------------------------------------------------------------------------
-# 7. Unit Coverage for _fw3_runtime, routes_fw3 Helpers, _engine_audio & Snapshot
+# 7. Round 1 Audit Regressions: F7 Errors/Mock/Concurrency, Live Audio, DSX, Yield & Slot 0
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_fw3_round1_f7_errors_mock_zero_com_and_concurrency(tmp_path: pathlib.Path) -> None:
+    # 1. --mock mode on Win11 uses _MockProcessLoopbackCapture with ZERO Win32 COM calls
+    mock0 = MockDualSenseTransport(wire_mode="usb")
+    mock0.open()
+    eng_mock = DualSenseWorkbenchEngine(
+        mock0, profile_dir=tmp_path / "f7_mock", os_build=22631, explicit_mock=True
+    )
+    eng_mock._fw3._platform = "win32"
+    eng_mock._fw3._process_loopback_supported = True
+    try:
+        with patch(
+            "dualsense_bridge.audio.process_loopback.Win32ProcessLoopbackCapture",
+            side_effect=AssertionError("Win32 COM must never be instantiated in --mock mode"),
+        ):
+            st_pl = eng_mock.configure_process_loopback(4242, include_tree=True)
+            assert st_pl["active"] is True and st_pl["target_pid"] == 4242
+            eng_mock.start_live_haptics("mock")
+            deadline = time.monotonic() + 2.0
+            while (
+                eng_mock.get_live_haptics_status().capture_endpoint
+                != "Mock Process Loopback (PID 4242)"
+            ):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+    finally:
+        eng_mock.stop_live_haptics()
+        asyncio.run(eng_mock.stop())
+
+    # 2. F7 open() failure -> scrubbed last_error & active=False; recovery -> cleared & active=True
+    open_attempts = 0
+    read_should_fail = False
+
+    class _FlakyProcessCap:
+        @property
+        def endpoint_name(self) -> str:
+            return "Flaky Process Cap"
+
+        def open(self) -> None:
+            nonlocal open_attempts
+            open_attempts += 1
+            if open_attempts == 1:
+                raise OSError(
+                    r"AUDCLNT_E_DEVICE_INVALIDATED C:\Users\AliceSecret\x.dll MAC AA:BB:CC:DD:EE:FF"
+                )
+
+        def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+            del timeout_ms
+            if read_should_fail:
+                raise RuntimeError(r"read fault C:\Users\BobSecret\priv.dat")
+            return [(0.0, 0.0)] * 64
+
+        def close(self) -> None:
+            return None
+
+    fw3_err = Fw3RuntimeCoordinator(
+        os_build=22631,
+        _platform="win32",
+        _process_capture_factory=lambda pid, include_tree=True, os_build=22631: _FlakyProcessCap(),
+    )
+    _, fac1 = fw3_err.configure_process_loopback(5555)
+    assert fac1 is not None
+    cap1 = fac1()
+    with pytest.raises(OSError):
+        cap1.open()
+    st_fail = fw3_err.get_process_loopback_status()
+    assert st_fail["active"] is False and st_fail["last_error"] is not None
+    assert "AliceSecret" not in st_fail["last_error"]
+    assert "AA:BB:CC:DD:EE:FF" not in st_fail["last_error"]
+
+    # Recovery: second open() succeeds -> clears last_error & active becomes True
+    cap1.open()
+    st_rec = fw3_err.get_process_loopback_status()
+    assert st_rec["active"] is True and st_rec["last_error"] is None
+
+    # read_stereo_frames() error -> records scrubbed last_error & active=False
+    read_should_fail = True
+    with pytest.raises(RuntimeError):
+        cap1.read_stereo_frames()
+    st_rf = fw3_err.get_process_loopback_status()
+    assert st_rf["active"] is False and st_rf["last_error"] is not None
+    assert "BobSecret" not in st_rf["last_error"]
+
+    # Stale-generation guard: after reset (gen increments), old capture error is ignored!
+    fw3_err.configure_process_loopback(None)
+    assert fw3_err.get_process_loopback_status()["last_error"] is None
+    with pytest.raises(RuntimeError):
+        cap1.read_stereo_frames()
+    assert fw3_err.get_process_loopback_status()["last_error"] is None
+
+    # Constructor failure inside custom factory records scrubbed last_error
+    fw3_ctor = Fw3RuntimeCoordinator(
+        os_build=22631,
+        _platform="win32",
+        _process_capture_factory=lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError(r"ctor err C:\Users\EveSecret\bad.bin")
+        ),
+    )
+    _, fac_ctor = fw3_ctor.configure_process_loopback(8888)
+    assert fac_ctor is not None
+    with pytest.raises(RuntimeError):
+        fac_ctor()
+    st_ctor = fw3_ctor.get_process_loopback_status()
+    assert st_ctor["active"] is False and st_ctor["last_error"] is not None
+    assert "EveSecret" not in st_ctor["last_error"]
+
+    # Direct _MockProcessLoopbackCapture label check
+    mp = _MockProcessLoopbackCapture(9009)
+    assert mp.endpoint_name == "Mock Process Loopback (PID 9009)"
+
+    # 3. Concurrent configure_process_loopback serialization (zero state/factory desync)
+    applied_fac: list[Callable[[], Any] | None] = [None]
+    fw3_conc = Fw3RuntimeCoordinator(
+        os_build=22631,
+        _platform="win32",
+        _process_capture_factory=lambda pid, include_tree=True, os_build=22631: (
+            _SilentCaptureSource(f"PID {pid}")
+        ),
+    )
+
+    def _slow_apply(fac: Callable[[], Any] | None) -> None:
+        time.sleep(0.002)
+        applied_fac[0] = fac
+
+    errors: list[BaseException] = []
+
+    def _worker(pid_val: int | None) -> None:
+        try:
+            for _ in range(10):
+                fw3_conc.configure_process_loopback(pid_val, apply_factory_cb=_slow_apply)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=(1234,))
+    t2 = threading.Thread(target=_worker, args=(None,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not errors
+    final_st = fw3_conc.get_process_loopback_status()
+    assert (final_st["target_pid"] is None) == (applied_fac[0] is None)
+
+
+@pytest.mark.integration
+def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. set_capture_factory(None) restores originally-injected capture_factory
+    worker_f = LiveAudioHapticsWorker(
+        capture_factory=lambda: _SilentCaptureSource("Injected Custom Default")
+    )
+    worker_f.start(sink_mode="mock")
+    try:
+        deadline = time.monotonic() + 2.0
+        while worker_f.get_status().capture_endpoint != "Injected Custom Default":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        worker_f.set_capture_factory(lambda: _SilentCaptureSource("Temporary Process Cap"))
+        deadline = time.monotonic() + 2.0
+        while worker_f.get_status().capture_endpoint != "Temporary Process Cap":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        worker_f.set_capture_factory(None)
+        deadline = time.monotonic() + 2.0
+        while worker_f.get_status().capture_endpoint != "Injected Custom Default":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        # 2. vcm_post_mixer exception & malformed-return resilience (worker stays alive & runs)
+        for bad_mixer in (
+            lambda vcm: (_ for _ in ()).throw(RuntimeError("mixer boom")),
+            lambda vcm: cast(Any, None),
+            lambda vcm: [(0.1, 0.1)],  # wrong length
+        ):
+            worker_f.set_vcm_post_mixer(bad_mixer)
+            before = worker_f.get_status().frames_processed
+            deadline = time.monotonic() + 1.5
+            while worker_f.get_status().frames_processed <= before:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            assert worker_f.get_status().running is True
+    finally:
+        worker_f.stop()
+
+    # 3. Empty [] WASAPI silence renders T4 detents while idle silence keeps frames==0 & meters==0
+    class _EmptySilenceCapture:
+        @property
+        def endpoint_name(self) -> str:
+            return "Empty WASAPI Silence"
+
+        def open(self) -> None:
+            return None
+
+        def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+            del timeout_ms
+            time.sleep(0.003)
+            return []
+
+        def close(self) -> None:
+            return None
+
+    worker_e = LiveAudioHapticsWorker(capture_factory=lambda: _EmptySilenceCapture())
+    mock = MockDualSenseTransport(wire_mode="usb")
+    mock.open()
+    eng = DualSenseWorkbenchEngine(
+        mock, profile_dir=tmp_path / "empty_sil", live_haptics=worker_e, explicit_mock=True
+    )
+    eng.update_trigger_detents_config(
+        {"enabled": True, "detent_positions": [96], "strength": 0.9, "pulse_ms": 20.0}
+    )
+    eng.start_live_haptics("mock")
+    try:
+        # Phase A: idle silence -> frames_processed stays 0, meters 0.0
+        time.sleep(0.04)
+        st_idle = eng.get_live_haptics_status()
+        assert st_idle.running is True and st_idle.frames_processed == 0
+        assert st_idle.peak_left == 0.0 and st_idle.peak_right == 0.0
+
+        # Phase B: trigger detent fires -> renders non-zero VCM pulse despite empty [] capture!
+        eng.set_mock_input(l2=140, r2=0)
+        eng.tick(poll_game=False, now=20.0)
+        deadline = time.monotonic() + 1.5
+        peak_seen = 0.0
+        while time.monotonic() < deadline:
+            st_now = eng.get_live_haptics_status()
+            peak_seen = max(peak_seen, st_now.peak_left)
+            if peak_seen > 0.05 and st_now.frames_processed >= 480:
+                break
+            time.sleep(0.003)
+        assert peak_seen > 0.05 and eng.get_live_haptics_status().frames_processed >= 480
+
+        # Phase C: pulse finishes -> silence meters reset back to 0.0
+        deadline = time.monotonic() + 1.5
+        while eng.get_live_haptics_status().peak_left > 0.0:
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        assert eng.get_live_haptics_status().peak_left == 0.0
+    finally:
+        eng.stop_live_haptics()
+        asyncio.run(eng.stop())
+
+
+@pytest.mark.integration
+def test_fw3_round1_dsx_o1_wiretap_yield_mutations_and_fresh_controllers_get(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. DSX O(1) disabled wiretap + huge int filtering + predicate exception suppression
+    mock = MockDualSenseTransport(wire_mode="usb")
+    mock.open()
+    eng = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "r1_dsx", explicit_mock=True)
+    dsx = DsxUdpServer(eng, port=0)
+    dsx.set_wiretap_callback(eng.record_dsx_wiretap_packet, is_enabled=eng.is_wiretap_enabled)
+
+    pkt = json.dumps({"instructions": [{"type": 2, "parameters": [0, 10, 20, 30]}]}).encode()
+    with patch("dualsense_bridge.mods.dsx_udp._summarize_dsx_instructions") as mock_sum:
+        dsx.handle_datagram(pkt, ("127.0.0.1", 51000))
+        mock_sum.assert_not_called()
+
+    # Enabled: huge/negative instruction types filtered cleanly (0..65535 only)
+    eng.set_wiretap_enabled(True)
+    huge_pkt = (
+        f'{{"instructions": [{{"type": 2, "parameters": [0, 1, 2, 3]}}, '
+        f'{{"type": 999999}}, {{"type": -5}}, {{"type": {10**400}}}]}}'
+    ).encode()
+    dsx.handle_datagram(huge_pkt, ("127.0.0.1", 51001))
+    dsx_evs = eng.get_wiretap_events(channel="dsx_packet")
+    assert len(dsx_evs) >= 1 and dsx_evs[-1]["details"]["instruction_types"] == [2]
+
+    # Failing is_enabled predicate is safely suppressed
+    called_cb: list[int] = []
+    dsx.set_wiretap_callback(
+        lambda **_kw: called_cb.append(1),
+        is_enabled=lambda: (_ for _ in ()).throw(RuntimeError("pred fail")),
+    )
+    dsx.handle_datagram(pkt, ("127.0.0.1", 51002))
+    assert called_cb == []
+
+    # 2. Yielded arbitration mutations (apply_trigger, apply_manual_command, flush_output_async)
+    eng._arbiter.clear_layer("MOD_UDP")
+    eng.clear_wiretap()
+    eng._policy.force_set_yield_active(True)
+    eng.apply_trigger("left", TriggerEffect(mode="feedback", position=2, strength=5))
+    eng.apply_manual_command(OutputCommand(lightbar_rgb=(1, 2, 3)), label="yield_manual")
+    eng._arbiter.set_layer("MANUAL_LAB", OutputCommand(lightbar_rgb=(4, 5, 6)), label="yield_async")
+    asyncio.run(eng.flush_output_async(note="yield_async"))
+    arb_y = eng.get_wiretap_events(channel="arbitration")
+    hid_y = eng.get_wiretap_events(channel="hid_diff")
+    assert len(arb_y) >= 3 and all(ev["details"]["yield_active"] is True for ev in arb_y)
+    assert hid_y == []
+    eng._policy.force_set_yield_active(False)
+    asyncio.run(eng.stop())
+
+    # 3. GET /api/controllers returns fresh synced Slot 0 WITHOUT prior /api/state or /scan!
+    async def _run_fresh_get() -> None:
+        mock_g = MockDualSenseTransport(wire_mode="usb")
+        mock_g.open()
+        eng_g = DualSenseWorkbenchEngine(
+            mock_g, profile_dir=tmp_path / "r1_ctrl", explicit_mock=True
+        )
+        eng_g._latest_input = InputState(battery_percent=63, battery_status="charging")
+        app = create_web_app(eng_g)
+        async with TestClient(TestServer(app)) as client:
+            try:
+                r = await client.get("/api/controllers")
+                assert r.status == 200
+                mp = (await r.json())["multi_pad"]
+                assert mp["connected_count"] == 1
+                assert mp["slots"][0]["connected"] is True
+                assert mp["slots"][0]["battery_percent"] == 63
+            finally:
+                await eng_g.stop()
+
+    asyncio.run(_run_fresh_get())
+
+
+# ---------------------------------------------------------------------------
+# 8. Unit Coverage for _fw3_runtime, routes_fw3 Helpers, _engine_audio & Snapshot
 # ---------------------------------------------------------------------------
 
 
@@ -1000,11 +1418,11 @@ def test_fw3_unit_helpers_runtime_branches_and_snapshot_compat(tmp_path: pathlib
 
     # Fw3RuntimeCoordinator invalid callable guards
     with pytest.raises(TypeError):
-        Fw3RuntimeCoordinator(device_enumerator="bad")  # type: ignore[arg-type]
+        Fw3RuntimeCoordinator(device_enumerator=cast(Any, "bad"))
     with pytest.raises(TypeError):
-        Fw3RuntimeCoordinator(_process_enumerator=123)  # type: ignore[arg-type]
+        Fw3RuntimeCoordinator(_process_enumerator=cast(Any, 123))
     with pytest.raises(TypeError):
-        Fw3RuntimeCoordinator(_process_capture_factory=456)  # type: ignore[arg-type]
+        Fw3RuntimeCoordinator(_process_capture_factory=cast(Any, 456))
 
     # Default Win32ProcessLoopbackCapture factory + enumerator miss & exception -> target_exe=""
     fw3_miss = Fw3RuntimeCoordinator(
@@ -1023,7 +1441,10 @@ def test_fw3_unit_helpers_runtime_branches_and_snapshot_compat(tmp_path: pathlib
     st, fac = fw3.configure_process_loopback(4321, include_tree=True)
     assert st["target_exe"] == "" and fac is not None
     cap_obj = fac()
-    assert isinstance(cap_obj, Win32ProcessLoopbackCapture)
+    assert isinstance(cap_obj, _TrackedProcessCapture)
+    assert isinstance(cap_obj._inner, Win32ProcessLoopbackCapture)
+    assert "4321" in cap_obj.endpoint_name
+    cap_obj.close()
 
     # Default process enumerator on non-win32 returns []
     fw3_lin = Fw3RuntimeCoordinator(os_build=0, _platform="linux")
@@ -1062,9 +1483,9 @@ def test_fw3_unit_helpers_runtime_branches_and_snapshot_compat(tmp_path: pathlib
         haptics_mode="transient_center_duck", center_duck_strength=0.7, transient_boost=1.1
     )
     assert isinstance(cfg, HapticsConfig) and cfg.haptics_mode == "transient_center_duck"
-    eng._audio.apply_capture_factory(object(), None)  # type: ignore[arg-type]
+    eng._audio.apply_capture_factory(cast(Any, object()), None)
     with pytest.raises(ValueError):
-        eng.select_controller_slot_profile(True, "default")  # type: ignore[arg-type]
+        eng.select_controller_slot_profile(cast(Any, True), "default")
 
     # build_engine_snapshot backwards-compat (omitting FW3 kwargs omits FW3 keys)
     cache = SnapshotOutputCache()

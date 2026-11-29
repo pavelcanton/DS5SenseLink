@@ -681,7 +681,7 @@ def create_web_app(
         app[APP_DSX_KEY] = dsx_server
         set_wt = getattr(dsx_server, "set_wiretap_callback", None)
         if callable(set_wt):
-            set_wt(engine.record_dsx_wiretap_packet)
+            set_wt(engine.record_dsx_wiretap_packet, is_enabled=engine.is_wiretap_enabled)
     app[APP_CSRF_TOKEN_KEY] = secrets.token_urlsafe(32)
     app[APP_WS_CLIENTS_KEY] = set()
     app[APP_WS_BROADCASTER_KEY] = _WsBroadcaster(engine, dsx_server)
