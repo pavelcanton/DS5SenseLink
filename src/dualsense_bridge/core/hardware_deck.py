@@ -17,6 +17,7 @@ from dualsense_bridge.audio.endpoint_volume import (
     _validate_bool,
     _validate_finite_float,
 )
+from dualsense_bridge.core._runtime._pii import scrub_local_identity
 from dualsense_bridge.doctor._scrub import _scrub_pii_text
 from dualsense_bridge.protocol.constants import MuteLedMode
 from dualsense_bridge.protocol.edge import (
@@ -54,6 +55,9 @@ _ERR_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
         rf"(?<![0-9])(?<![0-9]\.)(?:{_OCT}\.){{3}}{_OCT}(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])"),
         "<ip>"),
     (re.compile(
+        r"(?i)(?<![A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"),
+        "<email>"),
+    (re.compile(
         r"(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|"
         r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|[0-9A-Fa-f]{12})(?![0-9A-Fa-f])"), "<mac>"),
 )
@@ -63,7 +67,7 @@ def _scrub_err(val: object) -> str:
     text = _scrub_pii_text(_QPATH_RE.sub(r"\g<q><path>\g<q>", text))
     for pat, repl in _ERR_PATS:
         text = pat.sub(repl, text)
-    cleaned = " ".join(text.split())
+    cleaned = " ".join(scrub_local_identity(text, "<redacted>").split())
     return cleaned[:180] if cleaned else _ERR_FB
 def _req_int(name: str, val: object, low: int, high: int) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or not low <= val <= high:

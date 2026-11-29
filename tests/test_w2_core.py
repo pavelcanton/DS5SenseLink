@@ -27,8 +27,8 @@ from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.audio.live_stream import LiveAudioHapticsWorker, LiveHapticsStatus
 from dualsense_bridge.core import catalog_sync as catalog_sync_mod
 from dualsense_bridge.core import engine as engine_mod
-from dualsense_bridge.core._engine_audio import _CoalescedBurstRunner
-from dualsense_bridge.core._fs_guard import (
+from dualsense_bridge.core._runtime._engine_audio import _CoalescedBurstRunner
+from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_text,
     has_reparse_segment,
     has_symlink_or_mount_ancestor,
@@ -36,14 +36,14 @@ from dualsense_bridge.core._fs_guard import (
     loads_strict_json,
     read_bounded_regular_bytes,
 )
-from dualsense_bridge.core._hid_async import (
+from dualsense_bridge.core._runtime._hid_async import (
     CoalescedAsyncFlusher,
     discover_and_open_hid_transport,
     discover_hid_cancellable,
     run_engine_loop,
 )
-from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
-from dualsense_bridge.core._subscribers import SnapshotBroadcaster
+from dualsense_bridge.core._runtime._snapshot import SnapshotOutputCache, build_engine_snapshot
+from dualsense_bridge.core._runtime._subscribers import SnapshotBroadcaster
 from dualsense_bridge.core.audio_trigger import AudioToTriggerEngine, AudioTriggerConfig
 from dualsense_bridge.core.catalog_sync import (
     DEFAULT_CATALOG_SYNC_BASE,
@@ -1506,7 +1506,7 @@ class TestRound2AuditOracles:
         late_tx = _FakePhysicalTx("usb", connected=False)
         published = threading.Event()
         release_worker = threading.Event()
-        import dualsense_bridge.core._hid_async as hid_async_mod
+        import dualsense_bridge.core._runtime._hid_async as hid_async_mod
 
         orig_discover = hid_async_mod._discover_with_handoff
 
@@ -1683,7 +1683,7 @@ class TestRound2AuditOracles:
             return {"target": "vcm_left", "played": True, "backend": "mock"}
 
         monkeypatch.setattr(
-            "dualsense_bridge.core._engine_audio.run_channel_test_burst", _blocking_burst
+            "dualsense_bridge.core._runtime._engine_audio.run_channel_test_burst", _blocking_burst
         )
         res2: list[dict[str, Any]] = []
         th1 = threading.Thread(target=lambda: eng.run_channel_test("vcm_left"))
@@ -1973,3 +1973,51 @@ class TestRound2AuditOracles:
         dotted_dir = tmp_path / "Game..v2"
         dotted_dir.mkdir()
         assert _resolve_local_dir(str(dotted_dir)) == dotted_dir.resolve()
+
+    def test_w3_fix01_device_info_to_dict_zero_pii_and_mock_preservation(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        from dualsense_bridge.core._runtime._snapshot import device_info_to_dict
+        from dualsense_bridge.protocol.constants import DUALSENSE_EDGE_PID
+
+        raw_path = r"\\?\hid#vid_054c&pid_0df2#7&1234abcd&0&0000#{4d1e55b2}"
+        raw_serial = "SN-998877665544"
+        raw_mac = "11:22:33:44:55:66"
+        edge_info = DeviceInfo(
+            path=raw_path,
+            vid=SONY_VID,
+            pid=DUALSENSE_EDGE_PID,
+            product_name="\x1b[31mDualSense\x07 Edge\x00\x1b[0m",
+            connection_mode="bluetooth",
+            serial=raw_serial,
+            mac_address=raw_mac,
+            firmware_version="0x00010500\x00",
+        )
+        pub = device_info_to_dict(edge_info)
+        assert pub["path"] == "<redacted>"
+        assert pub["serial"] == "<redacted>"
+        assert pub["mac_address"] == "11:22:33:**:**:66"
+        assert pub["product_name"] == "DualSense Edge"
+        assert pub["firmware_version"] == "0x00010500"
+        assert pub["is_edge"] is True
+        dumped = json.dumps(pub, allow_nan=False)
+        for leaked in (raw_path, raw_serial, raw_mac, "44:55", "\x1b", "\x07", "\x00"):
+            assert leaked not in dumped
+
+        # Verify engine snapshot also redacts physical device PII and preserves mock:// path
+        mock_eng = DualSenseWorkbenchEngine(
+            MockDualSenseTransport(), profile_dir=tmp_path / "p_fix01_mock"
+        )
+        mock_snap = mock_eng.get_snapshot()["device"]
+        assert mock_snap["path"].startswith("mock://")
+        assert mock_snap["is_edge"] is False
+
+        phys_tx = _FakePhysicalTx("bluetooth", connected=True)
+        phys_tx._info = edge_info
+        phys_eng = DualSenseWorkbenchEngine(phys_tx, profile_dir=tmp_path / "p_fix01_phys")
+        phys_snap = phys_eng.get_snapshot()["device"]
+        assert phys_snap["path"] == "<redacted>"
+        assert phys_snap["serial"] == "<redacted>"
+        assert phys_snap["mac_address"] == "11:22:33:**:**:66"
+        assert phys_snap["product_name"] == "DualSense Edge"
+        assert phys_snap["is_edge"] is True

@@ -37,7 +37,7 @@ from dualsense_bridge.audio.playback import (
     detect_loopback_capability,
 )
 from dualsense_bridge.audio.resampler import StereoLinearResampler
-from dualsense_bridge.core._snapshot import (
+from dualsense_bridge.core._runtime._snapshot import (
     SnapshotOutputCache,
     _finite_float,
     audio_trigger_status_copy,

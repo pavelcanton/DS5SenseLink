@@ -49,20 +49,8 @@ def _sanitize_json_value(value: Any) -> Any:
 
 
 def device_info_to_dict(info: DeviceInfo) -> dict[str, Any]:
-    """Serialize DeviceInfo directly (including optional 0x09/0x20 hardware metadata)."""
-    return {
-        "path": info.path,
-        "vid": info.vid,
-        "pid": info.pid,
-        "product_name": info.product_name,
-        "connection_mode": info.connection_mode,
-        "serial": info.serial,
-        "mac_address": getattr(info, "mac_address", ""),
-        "firmware_version": getattr(info, "firmware_version", ""),
-        "update_version": getattr(info, "update_version", ""),
-        "hardware_info": getattr(info, "hardware_info", ""),
-        "build_date": getattr(info, "build_date", ""),
-    }
+    """Serialize DeviceInfo via its Zero-PII public dict representation."""
+    return info.to_public_dict()
 
 
 def input_state_to_dict(inp: InputState) -> dict[str, Any]:

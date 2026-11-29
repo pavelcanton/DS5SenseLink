@@ -115,6 +115,10 @@ class Fw3RuntimeCoordinator:
         if aborted or (callable(lyield) and bool(lyield())):
             raise OSError("Aborted: yield or stop active")
         return self._raw_tx_factory(dev)
+    @property
+    def stop_gen(self) -> int:
+        with self._lock:
+            return self._stop_gen
     def begin_stop(self) -> None:
         with self._lock:
             self._stopping, self._stop_gen = True, self._stop_gen + 1
@@ -233,8 +237,7 @@ class Fw3RuntimeCoordinator:
         return self._wiretap.record_arbitration(
             source=resolved.active_source, label=resolved.label, l2_mode=l2, r2_mode=r2,
             motor_left=cmd.motor_left, motor_right=cmd.motor_right,
-            lightbar_rgb=cmd.lightbar_rgb, yield_active=yield_active, now=now,
-        )
+            lightbar_rgb=cmd.lightbar_rgb, yield_active=yield_active, now=now)
     def record_hid_output(
         self, raw_report: bytes | bytearray | memoryview, *, wire_mode: str, note: str = "",
         now: float | None = None,
@@ -250,17 +253,15 @@ class Fw3RuntimeCoordinator:
             return None
         return self._wiretap.record_dsx_packet(
             instruction_count=instruction_count, instruction_types=instruction_types,
-            applied=applied, errors=errors, note=note, now=now,
-        )
+            applied=applied, errors=errors, note=note, now=now)
     def get_multi_pad_status(self) -> _Dict: return self._multi_pad.get_status()
     def sync_primary_slot(
         self, *, device_info: DeviceInfo | None, connected: bool,
         input_state: InputState | None, profile_id: str,
     ) -> None:
         self._multi_pad.update_primary_slot(
-            device_info=device_info, connected=connected, input_state=input_state,
-            profile_id=profile_id,
-        )
+            device_info=device_info, connected=connected,
+            input_state=input_state, profile_id=profile_id)
     def _yield_sync(self, path: str) -> _Dict:
         self._multi_pad.sync_discovered_devices((), primary_device_path=path, yield_active=True)
         return self._multi_pad.get_status()
@@ -320,8 +321,9 @@ class Fw3RuntimeCoordinator:
     ) -> None:
         self._detents.reset()
         self._multi_pad.update_primary_slot(
-            device_info=device_info, connected=connected, input_state=None, profile_id=profile_id
-        )
+            device_info=device_info, connected=connected, input_state=None, profile_id=profile_id)
+        if connected and device_info is not None and device_info.path:
+            self._multi_pad.evict_secondary_path(device_info.path)
     def close_all(self) -> None:
         with self._lock:
             self._stop_gen += 1
@@ -353,8 +355,7 @@ class _Fw3EngineMixin:
     def _sync_slot0(self: _H, tx: _Tx, inp: InputState | None) -> None:
         self._fw3.sync_primary_slot(
             device_info=tx.device_info, connected=tx.is_connected,
-            input_state=inp, profile_id=self._default_profile_id,
-        )
+            input_state=inp, profile_id=self._default_profile_id)
     def _sync_fw3_primary_slot(self: _H, tx: _Tx, inp: InputState | None) -> None:
         with self._flush_lock:
             if self._transport is tx:
@@ -371,8 +372,7 @@ class _Fw3EngineMixin:
         if self._fw3.wiretap_enabled:
             res = self._arbiter.resolve(now=now)
             self._fw3.record_arbitration_state(
-                res, self._fw2.apply_output_overlays(res.command), yield_active=True, now=now
-            )
+                res, self._fw2.apply_output_overlays(res.command), yield_active=True, now=now)
     def _record_fw3_flush_wiretap(
         self: _H, resolved: ResolvedArbitration, wire_cmd: OutputCommand, raw: bytes,
         *, note: str, now: float | None,
@@ -381,15 +381,13 @@ class _Fw3EngineMixin:
             self._fw3.record_arbitration_state(resolved, wire_cmd, yield_active=False, now=now)
             self._fw3.record_hid_output(
                 raw, wire_mode=self._policy.effective_connection_mode(self._transport),
-                note=note or resolved.active_source, now=now,
-            )
+                note=note or resolved.active_source, now=now)
     def configure_process_loopback(
         self: _H, target_pid: int | None, *, include_tree: bool = True
     ) -> _Dict:
         return self._fw3.configure_process_loopback(
             target_pid, include_tree=include_tree, is_mock=lambda: self.is_mock,
-            apply_factory_cb=lambda f: self._audio.apply_capture_factory(self._live_haptics, f),
-        )[0]
+            apply_factory_cb=lambda f: self._audio.apply_capture_factory(self._live_haptics, f))[0]
     def get_multi_pad_status(self: _H) -> _Dict:
         self._snap_sync_primary()
         return self._fw3.get_multi_pad_status()

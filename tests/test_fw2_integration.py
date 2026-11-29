@@ -25,7 +25,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from dualsense_bridge import cli
 from dualsense_bridge.audio.endpoint_volume import MockAudioEndpointController
 from dualsense_bridge.audio.live_stream import LiveHapticsStatus
-from dualsense_bridge.core._fw2_runtime import (
+from dualsense_bridge.core._runtime._fw2_runtime import (
     Fw2RuntimeCoordinator,
     _coerce_mute_led,
     _validate_level_opt,
@@ -121,7 +121,6 @@ class _BurstPhysicalTransport:
         self.sent_commands: list[OutputCommand] = []
         self.read_calls = 0
         self.read_error_once: Exception | None = None
-        self.last_raw_input: bytes | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -1083,10 +1082,10 @@ def test_cli_fw2_flags_port_3240_minimized_tray_dsu_and_teardown(
 @pytest.mark.unit
 def test_fw2_ecc_ast_loc_security_and_layer_dag_invariants() -> None:
     targets: tuple[tuple[str, int], ...] = (
-        ("src/dualsense_bridge/core/_fw2_runtime.py", 420),
+        ("src/dualsense_bridge/core/_runtime/_fw2_runtime.py", 420),
         ("src/dualsense_bridge/core/engine.py", 680),
-        ("src/dualsense_bridge/core/_hid_async.py", 620),
-        ("src/dualsense_bridge/core/_snapshot.py", 420),
+        ("src/dualsense_bridge/core/_runtime/_hid_async.py", 620),
+        ("src/dualsense_bridge/core/_runtime/_snapshot.py", 420),
         ("src/dualsense_bridge/cli.py", 700),
         ("src/dualsense_bridge/web/routes_fw2.py", 520),
         ("src/dualsense_bridge/web/server.py", 730),
@@ -1129,13 +1128,13 @@ def test_fw2_ecc_ast_loc_security_and_layer_dag_invariants() -> None:
                 mods.add(node.module)
         return mods
 
-    fw2_imps = _top_level_imports("src/dualsense_bridge/core/_fw2_runtime.py")
+    fw2_imps = _top_level_imports("src/dualsense_bridge/core/_runtime/_fw2_runtime.py")
     assert not any(
         m.endswith((".engine", "._hid_async", "._snapshot")) for m in fw2_imps
     )
-    hid_imps = _top_level_imports("src/dualsense_bridge/core/_hid_async.py")
+    hid_imps = _top_level_imports("src/dualsense_bridge/core/_runtime/_hid_async.py")
     assert not any(m.endswith((".engine", "._fw2_runtime")) for m in hid_imps)
-    snap_imps = _top_level_imports("src/dualsense_bridge/core/_snapshot.py")
+    snap_imps = _top_level_imports("src/dualsense_bridge/core/_runtime/_snapshot.py")
     assert not any(m.endswith((".engine", "._fw2_runtime")) for m in snap_imps)
     cli_imps = _top_level_imports("src/dualsense_bridge/cli.py")
     assert not any(
@@ -1154,7 +1153,7 @@ def test_fw2_audit_round1_regressions_pump_yield_reset_eco_cli_and_routes(
 ) -> None:
     import argparse
 
-    from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
+    from dualsense_bridge.core._runtime._snapshot import SnapshotOutputCache, build_engine_snapshot
 
     # --- Item #1: FastHidInputPump rapid stop/start -> per-thread stop_evt, 0 duplicates ---
     async def _test_pump_and_lifecycle() -> None:
@@ -1407,3 +1406,10 @@ def test_fw2_audit_round1_regressions_pump_yield_reset_eco_cli_and_routes(
                 mock_dsu.assert_awaited_once_with(host="127.0.0.1", port=26760)
 
     asyncio.run(_test_rest_edges())
+
+    # FIX-07: huge int 10**400 must raise ValueError (never raw OverflowError)
+    with pytest.raises(ValueError, match="float range"):
+        _validate_level_opt(10**400)
+    fw2_ovf = Fw2RuntimeCoordinator(MockAudioEndpointController())
+    with pytest.raises(ValueError, match="float range"):
+        fw2_ovf.execute_hardware_deck_action("set_volume", level=10**400)

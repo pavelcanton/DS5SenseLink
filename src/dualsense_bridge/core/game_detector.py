@@ -14,7 +14,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dualsense_bridge.core._fs_guard import is_windows_reserved_name
+from dualsense_bridge.core._runtime._fs_guard import is_windows_reserved_name
 from dualsense_bridge.core.profiles import sanitize_profile_id
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.telemetry.models import VALID_TELEMETRY_SOURCES
@@ -244,13 +244,18 @@ class ProcessProbe(Protocol):
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _IMAGE_PATH_BUFFER_CHARS = 1024
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 
 
 @functools.lru_cache(maxsize=1)
 def _get_win32_fg_libs() -> tuple[Any, Any]:
     """Return cached (user32, kernel32) WinDLLs with configured foreground-process prototypes."""
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32 = ctypes.WinDLL(
+        "user32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+    )
+    kernel32 = ctypes.WinDLL(
+        "kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+    )
 
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND

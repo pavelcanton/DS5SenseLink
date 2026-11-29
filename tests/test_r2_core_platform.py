@@ -25,10 +25,10 @@ import pytest
 from pydantic import ValidationError
 
 from dualsense_bridge import data as data_mod
-from dualsense_bridge.core import _fs_guard as fg
 from dualsense_bridge.core import game_scanner as gs
-from dualsense_bridge.core._subscribers import SnapshotBroadcaster
-from dualsense_bridge.core._yield_policy import (
+from dualsense_bridge.core._runtime import _fs_guard as fg
+from dualsense_bridge.core._runtime._subscribers import SnapshotBroadcaster
+from dualsense_bridge.core._runtime._yield_policy import (
     YieldPolicyController,
     validate_direct_hid_yield_games,
 )
@@ -87,11 +87,17 @@ def _sample_mod(**overrides: Any) -> dict[str, Any]:
 
 
 def _make_fake_stat(
-    *, mode: int = stat.S_IFREG, reparse_tag: int = 0, file_attrs: int = 0
-) -> types.SimpleNamespace:
+    *,
+    mode: int = stat.S_IFREG,
+    reparse_tag: int = 0,
+    file_attrs: int = 0,
+    size: int = 16,
+    dev: int = 1,
+    ino: int = 1,
+) -> Any:
     return types.SimpleNamespace(
         st_mode=mode, st_reparse_tag=reparse_tag, st_file_attributes=file_attrs,
-        st_size=16, st_dev=1, st_ino=1,
+        st_size=size, st_dev=dev, st_ino=ino,
     )
 
 
@@ -791,3 +797,352 @@ def test_r2_game_catalog_entry_immutability_bidi_degenerate_exe_and_data_loader_
     )
     assert probe.get_foreground_exe() == "cyberpunk2077.exe"
     _assert_data_loader_depth_and_isolation(tmp_path, monkeypatch)
+
+
+@pytest.mark.unit
+def test_w3_fix02_game_detector_win32_fg_libs_winmode(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+
+    from dualsense_bridge.core import game_detector as gd
+
+    calls: list[tuple[str, bool, int]] = []
+
+    class _DummyFn:
+        argtypes: Any = None
+        restype: Any = None
+
+    class _DummyDll:
+        def __getattr__(self, item: str) -> Any:
+            fn = _DummyFn()
+            setattr(self, item, fn)
+            return fn
+
+    def _fake_win_dll(name: str, *, use_last_error: bool = False, winmode: int = 0) -> Any:
+        calls.append((name, use_last_error, winmode))
+        return _DummyDll()
+
+    gd._get_win32_fg_libs.cache_clear()
+    try:
+        monkeypatch.setattr(ctypes, "WinDLL", _fake_win_dll, raising=False)
+        u32, k32 = gd._get_win32_fg_libs()
+        assert u32 is not None and k32 is not None
+        assert calls == [
+            ("user32", True, 0x00000800),
+            ("kernel32", True, 0x00000800),
+        ]
+    finally:
+        gd._get_win32_fg_libs.cache_clear()
+
+
+@pytest.mark.unit
+def test_w3_fix03_ntfs_ads_and_trailing_dot_space_guards(tmp_path: pathlib.Path) -> None:
+    normal = tmp_path / "normal.json"
+    assert fg._has_ads_segment(normal) is False
+    assert fg.is_symlink_or_reparse(normal) is False
+    fg.atomic_write_bytes(normal, b'{"ok":true}')
+    assert fg.read_bounded_regular_bytes(normal, max_bytes=128) == b'{"ok":true}'
+
+    ads_paths = (
+        pathlib.Path("C:file.txt"),
+        pathlib.Path(r"C:\dir\target.json:hidden"),
+        pathlib.Path("target.json:hidden"),
+        pathlib.Path(r"dir:ads\file.json"),
+        tmp_path / "target.json:hidden",
+        tmp_path / "dir:ads" / "file.json",
+    )
+    for bad in ads_paths:
+        assert fg._has_ads_segment(bad) is True, f"ADS not detected: {bad!r}"
+        assert fg.is_symlink_or_reparse(bad) is True
+        assert fg.has_symlink_or_mount_ancestor(bad) is True
+        with pytest.raises(ValueError):
+            fg.refuse_symlink_or_reparse(bad)
+        with pytest.raises(ValueError):
+            fg.read_bounded_regular_bytes(bad, max_bytes=128)
+        with pytest.raises(ValueError):
+            fg.atomic_write_bytes(bad, b"x")
+
+    assert fg.has_reparse_segment(tmp_path, pathlib.Path("target.json:hidden")) is True
+    assert fg.has_reparse_segment(tmp_path, pathlib.Path("dir:ads") / "file.json") is True
+
+    # Trailing dots/spaces & empty filename refused BEFORE creating any temp file
+    for bad_dest in (
+        tmp_path / "profile.json.",
+        tmp_path / "profile.json ",
+        tmp_path / "...",
+        tmp_path / " . ",
+        pathlib.Path(tmp_path.anchor),
+    ):
+        with pytest.raises(ValueError):
+            fg.atomic_write_bytes(bad_dest, b"{}")
+    assert list(tmp_path.rglob("*.tmp")) == []
+
+
+@pytest.mark.unit
+def test_w3_fix10_fs_guard_hardening_coverage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "data.json"
+    target.write_bytes(b"hello")
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+
+    # 1. _stat_is_symlink_or_reparse S_ISLNK branch + is_symlink True / FNF / fail-closed OSError
+    assert fg._stat_is_symlink_or_reparse(_make_fake_stat(mode=stat.S_IFLNK)) is True
+    monkeypatch.setattr(pathlib.Path, "is_symlink", lambda _self: True)
+    assert fg.is_symlink_or_reparse(target) is True
+    monkeypatch.setattr(
+        pathlib.Path, "is_symlink", lambda _self: (_ for _ in ()).throw(FileNotFoundError())
+    )
+    assert fg.is_symlink_or_reparse(target) is False
+    monkeypatch.setattr(
+        pathlib.Path, "is_symlink", lambda _self: (_ for _ in ()).throw(PermissionError("denied"))
+    )
+    assert fg.is_symlink_or_reparse(target) is True
+    monkeypatch.undo()
+
+    # 2. has_symlink_or_mount_ancestor UNC/empty parts + has_reparse_segment root short-circuit
+    monkeypatch.setattr(os.path, "abspath", lambda _p: r"\\SERVER\Share\file.json")
+    assert fg.has_symlink_or_mount_ancestor(pathlib.Path("rel.json")) is True
+    monkeypatch.setattr(os.path, "abspath", lambda _p: "")
+    assert fg.has_symlink_or_mount_ancestor(pathlib.Path("rel.json")) is False
+    monkeypatch.undo()
+
+    monkeypatch.setattr(fg, "is_symlink_or_reparse", lambda p: p == tmp_path)
+    assert fg.has_reparse_segment(tmp_path, pathlib.Path("data.json")) is True
+    monkeypatch.undo()
+
+    # 3. _lstat_regular_bounded: non-regular dir + second-lstat symlink race
+    with pytest.raises(ValueError, match="non-regular"):
+        fg.read_bounded_regular_bytes(subdir, max_bytes=1024)
+    orig_lstat = os.lstat
+    lstat_calls = {"n": 0}
+
+    def _race_lstat(p: Any) -> Any:
+        if pathlib.Path(os.path.abspath(p)) == target:
+            lstat_calls["n"] += 1
+            if lstat_calls["n"] >= 3:
+                return _make_fake_stat(mode=stat.S_IFLNK)
+        return orig_lstat(p)
+
+    monkeypatch.setattr(os, "lstat", _race_lstat)
+    with pytest.raises(ValueError, match="symlink or junction"):
+        fg.read_bounded_regular_bytes(target, max_bytes=1024)
+    monkeypatch.undo()
+
+    # 4. read_bounded_regular_bytes: fd-verified non-regular, dev/ino swap, fstat oversize,
+    #    fd close on BaseException, and concurrent file growth > max_bytes
+    real_st = os.lstat(target)
+    closed_fds: list[int] = []
+    orig_close = os.close
+
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        orig_close(fd)
+
+    monkeypatch.setattr(os, "close", _spy_close)
+    monkeypatch.setattr(
+        os, "fstat", lambda _fd: _make_fake_stat(mode=stat.S_IFDIR)
+    )
+    with pytest.raises(ValueError, match="non-regular"):
+        fg.read_bounded_regular_bytes(target, max_bytes=1024)
+    assert len(closed_fds) == 1
+
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda _fd: _make_fake_stat(
+            mode=stat.S_IFREG,
+            dev=(real_st.st_dev or 1) + 99,
+            ino=(real_st.st_ino or 1) + 99,
+            size=5,
+        ),
+    )
+    with pytest.raises(ValueError, match="replaced concurrently"):
+        fg.read_bounded_regular_bytes(target, max_bytes=1024)
+    assert len(closed_fds) == 2
+
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda _fd: _make_fake_stat(
+            mode=stat.S_IFREG, dev=real_st.st_dev, ino=real_st.st_ino, size=9999
+        ),
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        fg.read_bounded_regular_bytes(target, max_bytes=10)
+    assert len(closed_fds) == 3
+
+    monkeypatch.setattr(os, "fstat", lambda _fd: real_st)
+    monkeypatch.setattr(
+        os, "fdopen", lambda _fd, _mode: (_ for _ in ()).throw(KeyboardInterrupt("boom"))
+    )
+    with pytest.raises(KeyboardInterrupt, match="boom"):
+        fg.read_bounded_regular_bytes(target, max_bytes=1024)
+    assert len(closed_fds) == 4
+    monkeypatch.undo()
+
+    # Concurrent file growth between fstat and read()
+    growing = tmp_path / "growing.bin"
+    growing.write_bytes(b"0123456789ABCDEF")
+    grow_st = os.lstat(growing)
+    small_st = _make_fake_stat(mode=stat.S_IFREG, dev=grow_st.st_dev, ino=grow_st.st_ino, size=4)
+
+    def _small_lstat(p: Any) -> Any:
+        return small_st if pathlib.Path(os.path.abspath(p)) == growing else orig_lstat(p)
+
+    monkeypatch.setattr(os, "lstat", _small_lstat)
+    monkeypatch.setattr(os, "fstat", lambda _fd: small_st)
+    with pytest.raises(ValueError, match="exceeds"):
+        fg.read_bounded_regular_bytes(growing, max_bytes=8)
+    monkeypatch.undo()
+
+    # 5. read_bounded_regular_text patched Path.read_text branch (ok + oversize)
+    monkeypatch.setattr(pathlib.Path, "read_text", lambda _self, **_kw: "small")
+    assert fg.read_bounded_regular_text(target, max_bytes=16) == "small"
+    monkeypatch.setattr(pathlib.Path, "read_text", lambda _self, **_kw: "x" * 64)
+    with pytest.raises(ValueError, match="exceeds"):
+        fg.read_bounded_regular_text(target, max_bytes=16)
+    monkeypatch.undo()
+
+    # 6. atomic_write_bytes tmp fd close on error when os.fdopen fails
+    tmp_closed: list[int] = []
+
+    def _spy_tmp_close(fd: int) -> None:
+        tmp_closed.append(fd)
+        orig_close(fd)
+
+    monkeypatch.setattr(os, "close", _spy_tmp_close)
+    monkeypatch.setattr(
+        os, "fdopen", lambda _fd, _mode: (_ for _ in ()).throw(OSError("fdopen fail"))
+    )
+    with pytest.raises(OSError, match="fdopen fail"):
+        fg.atomic_write_bytes(tmp_path / "fail.json", b"abc")
+    assert len(tmp_closed) == 1
+    assert list(tmp_path.glob("*.tmp")) == []
+    monkeypatch.undo()
+
+    # 7. check_json_depth primitive root & depth exceeded
+    fg.check_json_depth(42, max_depth=2)
+    with pytest.raises(ValueError, match="maximum nesting depth"):
+        fg.check_json_depth([[[1]]], max_depth=2)
+
+
+@pytest.mark.unit
+def test_w3_fix06_fix10_recorder_foreign_closed_loop_yield_and_cancel() -> None:
+    import asyncio
+    import threading
+
+    from dualsense_bridge.core.recorder import (
+        RecordingFrame,
+        RecordingReplayer,
+        SessionRecorder,
+        TriggerRecording,
+        replay_recording_frames,
+    )
+
+    # SessionRecorder.load invalid type
+    with pytest.raises(ValueError, match="Expected TriggerRecording"):
+        SessionRecorder().load("not-a-recording")  # type: ignore[arg-type]
+
+    # FIX-06: cancel_all safely discards closed-loop & foreign-loop tasks while cancelling local
+    replayer = RecordingReplayer()
+
+    # Create a pending task attached to a CLOSED event loop (close coro after loop close -> 0 warns)
+    closed_loop = asyncio.new_event_loop()
+    closed_coro = asyncio.sleep(60)
+    closed_task: asyncio.Task[object] = closed_loop.create_task(closed_coro)
+    closed_loop.close()
+    closed_coro.close()
+
+    # Create a pending task attached to a FOREIGN still-open event loop on a worker thread
+    foreign_ready = threading.Event()
+    foreign_stop = threading.Event()
+    foreign_holder: list[tuple[asyncio.AbstractEventLoop, asyncio.Task[object]]] = []
+
+    def _foreign_worker() -> None:
+        floop = asyncio.new_event_loop()
+        asyncio.set_event_loop(floop)
+        ftask: asyncio.Task[object] = floop.create_task(asyncio.sleep(60))
+        foreign_holder.append((floop, ftask))
+        foreign_ready.set()
+        foreign_stop.wait(timeout=5.0)
+        ftask.cancel()
+        floop.run_until_complete(asyncio.gather(ftask, return_exceptions=True))
+        floop.close()
+
+    fthread = threading.Thread(target=_foreign_worker, daemon=True)
+    fthread.start()
+    assert foreign_ready.wait(timeout=2.0)
+
+    async def _run_cancel_and_replay_oracles() -> None:
+        _, foreign_task = foreign_holder[0]
+        local_task: asyncio.Task[object] = asyncio.create_task(asyncio.sleep(60))
+        done_task: asyncio.Task[object] = asyncio.create_task(asyncio.sleep(0))
+        await done_task
+        replayer._tasks.update({closed_task, foreign_task, local_task, done_task})
+
+        await replayer.cancel_all()
+        assert local_task.cancelled()
+        assert replayer._tasks == set()
+
+        # FIX-10: replay_recording_frames mid-replay yield break
+        rec = TriggerRecording(
+            name="yield_break",
+            frames=(
+                RecordingFrame(offset_ms=0, motor_left=40),
+                RecordingFrame(offset_ms=10, motor_left=80),
+            ),
+        )
+        yield_flag = {"v": False}
+        cleaned: list[str] = []
+
+        async def _apply_and_flip(_cmd: Any, _label: str) -> None:
+            yield_flag["v"] = True
+
+        async def _clean(label: str) -> None:
+            cleaned.append(label)
+
+        played = await replay_recording_frames(
+            rec,
+            speed=10.0,
+            is_yielding=lambda: yield_flag["v"],
+            apply_frame=_apply_and_flip,
+            cleanup=_clean,
+        )
+        assert played == 1 and len(cleaned) == 1
+
+        # FIX-10: RecordingReplayer.replay CancelledError triggers sync motor-stop fallback
+        sync_flushes: list[str] = []
+
+        async def _cancel_on_cleanup(_note: str) -> bytes:
+            raise asyncio.CancelledError
+
+        async def _ok_flush(_note: str) -> bytes:
+            return b"\x02"
+
+        def _sync_flush(note: str) -> bytes:
+            sync_flushes.append(note)
+            return b"\x02"
+
+        cancel_rec = TriggerRecording(
+            name="cancel_fb", frames=(RecordingFrame(offset_ms=0, motor_left=50),)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await replayer.replay(
+                cancel_rec,
+                speed=1.0,
+                is_yielding=lambda: False,
+                set_manual_layer=lambda _cmd, _lbl: None,
+                clear_manual_if_label=lambda _lbl: True,
+                are_motors_active=lambda: True,
+                flush_async=_ok_flush,
+                flush_async_safe=_cancel_on_cleanup,
+                flush_sync_safe=_sync_flush,
+            )
+        assert len(sync_flushes) == 1 and sync_flushes[0].endswith(":stop")
+
+    try:
+        asyncio.run(_run_cancel_and_replay_oracles())
+    finally:
+        foreign_stop.set()
+        fthread.join(timeout=3.0)

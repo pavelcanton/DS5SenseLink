@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from dualsense_bridge.core._fs_guard import loads_strict_json
+from dualsense_bridge.core._runtime._fs_guard import loads_strict_json
 from dualsense_bridge.core.profiles import TriggerConfigModel, _is_disallowed_profile_char
 from dualsense_bridge.protocol.reports import OutputCommand
 
@@ -311,13 +311,17 @@ class RecordingReplayer:
 
     async def cancel_all(self) -> None:
         """Cancel and await all active replay tasks (called on engine stop)."""
+        loop = asyncio.get_running_loop()
         current = asyncio.current_task()
         while True:
             snapshot = list(self._tasks)
-            for finished in snapshot:
-                if finished.done():
-                    self._tasks.discard(finished)
-            tasks = [t for t in snapshot if t is not current and not t.done()]
+            tasks: list[asyncio.Task[object]] = []
+            for task in snapshot:
+                task_loop = task.get_loop()
+                if task.done() or task_loop.is_closed() or task_loop is not loop:
+                    self._tasks.discard(task)
+                elif task is not current:
+                    tasks.append(task)
             if not tasks:
                 return
             for task in tasks:

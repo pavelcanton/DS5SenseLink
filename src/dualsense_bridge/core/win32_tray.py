@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol, cast
 
+from dualsense_bridge.core._runtime._pii import scrub_local_identity
 from dualsense_bridge.doctor._scrub import _scrub_pii_text
 from dualsense_bridge.protocol.reports import BatteryStatus
 from dualsense_bridge.transport.base import ConnectionMode
@@ -35,6 +36,7 @@ _MENU_ATTRS = {MENU_OPEN_UI: "on_open_ui", MENU_TOGGLE_LIVE_HAPTICS: "on_toggle_
                MENU_TOGGLE_ECO: "on_toggle_eco", MENU_DISCONNECT_BT: "on_disconnect_bt",
                MENU_QUIT: "on_quit"}
 _CLASS_SEQ, _SEG = itertools.count(1), r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CTRL_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]")
 _VALID_BAT = frozenset({"discharging", "charging", "full", "error", "unknown"})
@@ -117,8 +119,8 @@ def _truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
     return "".join(out)
 def format_tray_tooltip(state: TrayState) -> str:
     """Format a PII-free tray tooltip strictly bounded to <= 127 UTF-16 code units."""
-    clean = _SER_RE.sub("", _CTRL_RE.sub("", state.active_label))
-    text = _EXTRA_PII_RE.sub("", _scrub_pii_text(clean))
+    clean = _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", state.active_label)))
+    text = scrub_local_identity(_EXTRA_PII_RE.sub("", _scrub_pii_text(clean)), "")
     label = " ".join(text.split()) or "Default"
     if not state.connected:
         return _truncate_utf16(f"DualSense Bridge | Disconnected | {label}")
@@ -148,13 +150,11 @@ class NullTrayBackend:
         self.initialized, self.cleaned_up = True, False
         self.update_tooltip(format_tray_tooltip(state), state)
         return True
-    def run_message_loop(self) -> None:
-        self._stop_event.wait()
+    def run_message_loop(self) -> None: self._stop_event.wait()
     def update_tooltip(self, tooltip: str, state: TrayState) -> None:
         self.last_tooltip = tooltip
         self.state_updates.append(state)
-    def request_close(self) -> None:
-        self._stop_event.set()
+    def request_close(self) -> None: self._stop_event.set()
     def cleanup(self) -> None:
         self._stop_event.set()
         self.cleaned_up = True
@@ -162,13 +162,15 @@ class Win32TrayLibs(NamedTuple):
     user32: Any
     shell32: Any
     kernel32: Any
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 @functools.lru_cache(maxsize=1)
 def _get_win32_tray_libs() -> Win32TrayLibs:
     win_dll = getattr(ctypes, "WinDLL", None)
     if win_dll is None:
         raise OSError("ctypes.WinDLL is unavailable on this platform")
-    i32, ptr = ctypes.c_int, ctypes.POINTER
-    u32, s32, k32 = (win_dll(n, use_last_error=True) for n in ("user32", "shell32", "kernel32"))
+    i32, ptr, mode = ctypes.c_int, ctypes.POINTER, _LOAD_LIBRARY_SEARCH_SYSTEM32
+    u32, s32, k32 = (win_dll(n, use_last_error=True, winmode=mode)
+                     for n in ("user32", "shell32", "kernel32"))
     pm, pwc, ppt, pnid = ptr(MSG), ptr(WNDCLASSEXW), ptr(POINT), ptr(NOTIFYICONDATAW)
     cw = [_U32, _WS, _WS, _U32, i32, i32, i32, i32, _VP, _VP, _VP, _VP]
     for name, args, res in (

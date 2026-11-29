@@ -1281,6 +1281,7 @@ class TestAstEccAndSafetyGuards:
     def test_layer3_dag_and_pure_audio_safety_firewall(self) -> None:
         # Verify strict allowed internal imports (no higher layers, no circular deps)
         allowed_wiretap = {
+            "dualsense_bridge.core._runtime._pii",
             "dualsense_bridge.doctor._scrub",
             "dualsense_bridge.protocol.constants",
         }

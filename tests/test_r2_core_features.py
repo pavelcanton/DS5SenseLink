@@ -1226,3 +1226,46 @@ def test_win32_tray_spawn_stop_race_and_thread_start_error_never_wedge(
     assert ctrl2.start() is True and ctrl2.is_running is True
     ctrl2.stop()
     assert ctrl2.is_running is False
+
+
+def test_w3_fix05_hardware_deck_email_ansi_and_local_identity_scrubbing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pathlib
+    import socket
+
+    from dualsense_bridge.core._runtime import _pii
+    from dualsense_bridge.core.hardware_deck import _scrub_err
+
+    monkeypatch.setenv("USERNAME", "Bob")
+    monkeypatch.setenv("USER", "Bob")
+    monkeypatch.setenv("COMPUTERNAME", "DEVBOX-RIG-99")
+    monkeypatch.setenv("HOSTNAME", "DEVBOX-RIG-99")
+    monkeypatch.setenv("USERDOMAIN", "PC1")
+    monkeypatch.setattr(getpass, "getuser", lambda: "Bob")
+    monkeypatch.setattr(socket, "gethostname", lambda: "DEVBOX-RIG-99")
+
+    raw = (
+        "\x1b[31mRED\x1b[0m audio fault for Bob on DEVBOX-RIG-99 "
+        "contact alice.smith@corp.example.com"
+    )
+    cleaned = _scrub_err(raw)
+    assert "RED" in cleaned
+    assert "<email>" in cleaned
+    assert "<redacted>" in cleaned
+    for leaked in (
+        "Bob", "DEVBOX-RIG-99", "DEVBOX", "alice.smith@corp.example.com", "\x1b", "[31m",
+    ):
+        assert leaked not in cleaned, f"Leaked {leaked!r} in {cleaned!r}"
+
+    # Direct _pii coverage: empty string, OSError from OS identity hooks, and empty identity set
+    assert _pii.scrub_local_identity("") == ""
+    for k in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(getpass, "getuser", lambda: (_ for _ in ()).throw(OSError("no user")))
+    monkeypatch.setattr(
+        socket, "gethostname", lambda: (_ for _ in ()).throw(RuntimeError("no host"))
+    )
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda _cls: pathlib.Path("")))
+    assert _pii.get_local_identity_re() is None
+    assert _pii.scrub_local_identity("hello world") == "hello world"

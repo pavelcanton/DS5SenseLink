@@ -22,7 +22,7 @@ import dualsense_bridge.audio.live_stream as live_stream_mod
 import dualsense_bridge.audio.process_loopback as pl_mod
 import dualsense_bridge.audio.wasapi_com as wasapi_com_mod
 import dualsense_bridge.audio.wasapi_ctypes as wasapi_ctypes_mod
-import dualsense_bridge.core._hid_async as hid_async_mod
+import dualsense_bridge.core._runtime._hid_async as hid_async_mod
 import dualsense_bridge.core.engine as engine_mod
 import dualsense_bridge.telemetry.dsu_server as dsu_mod
 import dualsense_bridge.transport.win32_hid as win32_hid_mod
@@ -32,10 +32,10 @@ from dualsense_bridge.audio.live_stream import (
     LiveHapticsStatus,
     MockLoopbackCapture,
 )
-from dualsense_bridge.core._engine_audio import _CoalescedBurstRunner
-from dualsense_bridge.core._fw2_runtime import Fw2RuntimeCoordinator
-from dualsense_bridge.core._fw3_runtime import _MockProcessLoopbackCapture
-from dualsense_bridge.core._hid_async import (
+from dualsense_bridge.core._runtime._engine_audio import _CoalescedBurstRunner
+from dualsense_bridge.core._runtime._fw2_runtime import Fw2RuntimeCoordinator
+from dualsense_bridge.core._runtime._fw3_runtime import _MockProcessLoopbackCapture
+from dualsense_bridge.core._runtime._hid_async import (
     CoalescedAsyncFlusher,
     cancel_task_safely,
     discover_hid_cancellable,
@@ -89,7 +89,6 @@ class _FakePhysicalTx:
         self.close_calls = 0
         self.read_calls = 0
         self.read_error_once: BaseException | None = None
-        self.last_raw_input: bytes | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -1599,4 +1598,127 @@ def test_r2_mute_led_toctou_wiretap_yield_buffer_haptics_patch_and_snapshot_atom
         nan_status, connection_mode="usb", yield_active=False, now=100.0
     )
     assert cmd_a2t is not None and ttl_s > 0.0 and st_a2t is not None
+    asyncio.run(eng.stop())
+
+
+@pytest.mark.unit
+def test_w3_fix10_hid_async_handoff_pump_restart_and_prelock_cancel(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. consume_prelock_stop_cancel helper encapsulation oracle
+    assert hid_async_mod.consume_prelock_stop_cancel(None) is False
+
+    async def _check_prelock() -> None:
+        cur = asyncio.current_task()
+        assert cur is not None
+        assert hid_async_mod.consume_prelock_stop_cancel(cur) is False
+        hid_async_mod._PRELOCK_STOP_CANCELS.add(cur)
+        assert hid_async_mod.consume_prelock_stop_cancel(cur) is True
+        assert hid_async_mod.consume_prelock_stop_cancel(cur) is False
+
+    asyncio.run(_check_prelock())
+
+    # 2. _discover_with_handoff & discover_and_open_hid_transport late-cancel close
+    dev = DeviceInfo("usb://late-cancel", SONY_VID, DUALSENSE_PID, "DS5", "usb")
+    opened_txs: list[_FakePhysicalTx] = []
+
+    def _make_tx(d: DeviceInfo) -> _FakePhysicalTx:
+        tx = _FakePhysicalTx(d, connected=False)
+        opened_txs.append(tx)
+        return tx
+
+    # Pre-cancelled event before enumeration
+    pre_cancel = threading.Event()
+    pre_cancel.set()
+    assert (
+        hid_async_mod.discover_and_open_hid_transport(
+            lambda: [dev], _make_tx, cancel_event=pre_cancel
+        )
+        is None
+    )
+
+    # Cancelled inside enumerate_fn before opening candidate
+    mid_cancel = threading.Event()
+
+    def _enum_and_cancel() -> list[DeviceInfo]:
+        mid_cancel.set()
+        return [dev]
+
+    assert (
+        hid_async_mod.discover_and_open_hid_transport(
+            _enum_and_cancel, _make_tx, cancel_event=mid_cancel
+        )
+        is None
+    )
+
+    # Late cancel via state["cancelled"] = True right after candidate open -> handoff closes tx
+    late_cancel = threading.Event()
+    handoff_state: dict[str, Any] = {"cancelled": True, "tx": None}
+    assert (
+        hid_async_mod._discover_with_handoff(
+            lambda: [dev], _make_tx, late_cancel, threading.Lock(), handoff_state
+        )
+        is None
+    )
+    assert (
+        len(opened_txs) == 1
+        and opened_txs[0].close_calls == 1
+        and not opened_txs[0].is_connected
+    )
+
+    # discover_hid_cancellable: cancel_evt flips True after worker returns -> closes published tx
+    opened_txs.clear()
+    orig_handoff = hid_async_mod._discover_with_handoff
+
+    def _publish_then_cancel(
+        enum_fn: Any,
+        tx_cls: Any,
+        cancel_evt: threading.Event,
+        lock: threading.Lock,
+        st: dict[str, Any],
+    ) -> Any:
+        cand = orig_handoff(enum_fn, tx_cls, cancel_evt, lock, st)
+        cancel_evt.set()
+        return cand
+
+    async def _check_late_async_cancel() -> None:
+        cancels: set[threading.Event] = set()
+        with patch.object(
+            hid_async_mod, "_discover_with_handoff", side_effect=_publish_then_cancel
+        ):
+            res_tx, evt = await discover_hid_cancellable(lambda: [dev], _make_tx, cancels)
+        assert res_tx is None and evt.is_set() and cancels == set()
+
+    asyncio.run(_check_late_async_cancel())
+    assert len(opened_txs) == 1 and opened_txs[0].close_calls == 1
+
+    # 3. FastHidInputPump restart: join slow dying thread (defer if alive, restart once exited)
+    info = DeviceInfo("usb://pump-restart", SONY_VID, DUALSENSE_PID, "DS5", "usb")
+    tx = _FakePhysicalTx(info, connected=True)
+    eng = DualSenseWorkbenchEngine(
+        tx, profile_dir=tmp_path / "p_pump", audio_endpoint_controller=MockAudioEndpointController()
+    )
+    pump = eng._fast_hid_pump
+
+    block = threading.Event()
+    old_stop = threading.Event()
+    old_stop.set()
+
+    def _lingering_worker() -> None:
+        block.wait(timeout=3.0)
+
+    lingering = threading.Thread(target=_lingering_worker, daemon=True)
+    lingering.start()
+    with pump._lock:
+        pump._thread, pump._stop_evt = lingering, old_stop
+
+    # Still alive after short timeout -> start() defers restart cleanly
+    pump.start(join_timeout_s=0.02)
+    assert pump._thread is lingering
+
+    # Release old thread -> start() joins it and spawns fresh pump cleanly
+    block.set()
+    pump.start(join_timeout_s=2.0)
+    assert pump.is_running and pump._thread is not lingering
+    pump.stop()
     asyncio.run(eng.stop())

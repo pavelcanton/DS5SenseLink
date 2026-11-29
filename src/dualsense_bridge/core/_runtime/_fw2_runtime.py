@@ -28,9 +28,8 @@ _OptCb = Callable[[], Any] | None
 _RawBuf = bytes | bytearray | memoryview | None
 _T = TypeVar("_T")
 _OFF_TRIGGER = TriggerEffect(mode="off")
-_DECK_ACTIONS = frozenset({
-    "toggle_mic_mute", "toggle_master_mute", "volume_up", "volume_down", "set_volume"
-})
+_DECK_ACTIONS = frozenset(
+    {"toggle_mic_mute", "toggle_master_mute", "volume_up", "volume_down", "set_volume"})
 @dataclass(frozen=True, slots=True)
 class Fw2TickEffect:
     needs_flush: bool
@@ -58,7 +57,11 @@ def _validate_level_opt(level: float | None, *, require: bool = False) -> float 
         return None
     if isinstance(level, bool) or not isinstance(level, (int, float)):
         raise ValueError(f"level must be numeric, got {type(level).__name__}")
-    if not math.isfinite(val := float(level)) or not 0.0 <= val <= 1.0:
+    try:
+        val = float(level)
+    except OverflowError as exc:
+        raise ValueError(f"level numeric value exceeds float range: {level!r}") from exc
+    if not math.isfinite(val) or not 0.0 <= val <= 1.0:
         raise ValueError(f"level must be finite in [0.0, 1.0], got {level!r}")
     return val
 def _parse_imu_calibration_safe(raw: bytes | None, *, mode: ConnectionMode) -> _cal.ImuCalibration:
@@ -173,8 +176,8 @@ class Fw2RuntimeCoordinator:
             if (self._stopping or self._bt_disconnect_in_flight
                     or (expected_gen is not None and expected_gen != self._reset_gen)):
                 return False
-            th = threading.Thread(
-                target=self._bt_worker, args=(mac,), name="dualsense-bt-disconnect", daemon=True)
+            th = threading.Thread(target=self._bt_worker, args=(mac,),
+                                  name="dualsense-bt-disconnect", daemon=True)
             self._bt_disconnect_in_flight, self._bt_disconnect_thread = True, th
         try:
             th.start()
@@ -183,8 +186,8 @@ class Fw2RuntimeCoordinator:
             raise
         return True
     def _commit_tick_overlays(
-        self, pg: _pg.PowerGuardianDecision, mute_led: MuteLedMode | None,
-        lb_mode: str | None, lb_rgb: _Rgb | None, *, gen: int | None = None, dk_ok: bool = True,
+        self, pg: _pg.PowerGuardianDecision, mute_led: MuteLedMode | None, lb_mode: str | None,
+        lb_rgb: _Rgb | None, *, gen: int | None = None, dk_ok: bool = True,
     ) -> bool | None:
         with self._lock:
             if gen is not None and gen != self._reset_gen:
@@ -197,14 +200,10 @@ class Fw2RuntimeCoordinator:
             ov.eco_mpr, ov.eco_lb = (
                 (pg.motor_power_reduction, pg.led_brightness) if ov.eco else (None, None))
             ov.fuel = pg.player_leds_fuel_bar if p.enabled and p.battery_fuel_bar_enabled else None
-            if not (d.enabled and d.sync_mute_led):
-                ov.mute_led = None
-            elif dk_ok:
-                ov.mute_led = mute_led
-            if self._led_effects.config.mode == "static" or lb_mode == "static":
-                ov.rgb = None
-            elif lb_rgb is not None:
-                ov.rgb = lb_rgb
+            ov.mute_led = None if not (d.enabled and d.sync_mute_led) else (
+                mute_led if dk_ok else ov.mute_led)
+            static = self._led_effects.config.mode == "static" or lb_mode == "static"
+            ov.rgb = None if static else (lb_rgb if lb_rgb is not None else ov.rgb)
             return ov != before
     def on_input_sample(
         self, state: InputState, *, raw_report: _RawBuf = None,

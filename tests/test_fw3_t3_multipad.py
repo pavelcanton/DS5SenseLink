@@ -1617,3 +1617,126 @@ def test_consistent_default_profile_slot_rgb_everywhere() -> None:
     hub_c.sync_discovered_devices([p0, p1], primary_device_path=p0.path)
     assert tx_c[p1.path].sent_commands[-1].lightbar_rgb == custom_rgb
     hub_c.close_all()
+
+
+@pytest.mark.unit
+def test_w3_fix04_evict_secondary_path_and_mid_open_promotion_race() -> None:
+    from typing import cast
+
+    p0, p1, p2 = _make_dev(0), _make_dev(1), _make_dev(2)
+    created: dict[str, list[_FakeTransport]] = {}
+
+    def _factory(info: DeviceInfo) -> _FakeTransport:
+        tx = _FakeTransport(info)
+        created.setdefault(info.path, []).append(tx)
+        return tx
+
+    hub = MultiControllerHub(transport_factory=_factory)
+    hub.update_primary_slot(device_info=p0, connected=True, input_state=None, profile_id="default")
+    hub.sync_discovered_devices([p0, p1, p2], primary_device_path=p0.path)
+    assert created[p1.path][0].is_connected and created[p2.path][0].is_connected
+
+    # Non-string rejected; empty path is a clean no-op
+    with pytest.raises(TypeError):
+        hub.evict_secondary_path(cast(Any, 123))
+    hub.evict_secondary_path("")
+    assert created[p1.path][0].is_connected and created[p2.path][0].is_connected
+
+    # Evicting p1 (case-insensitive) closes ONLY p1 and leaves p2 untouched
+    hub.evict_secondary_path(p1.path.upper())
+    assert not created[p1.path][0].is_connected and created[p1.path][0].close_count == 1
+    assert created[p2.path][0].is_connected
+    st = hub.get_status()
+    assert st["slots"][1]["connected"] is False and st["slots"][1]["device_key"] == ""
+    assert st["slots"][2]["connected"] is True
+    hub.close_all()
+
+    # Concurrent mid-open race: p1 promoted to primary while Slot 1 is paused inside open()
+    entered, release = threading.Event(), threading.Event()
+    race_txs: list[_FakeTransport] = []
+
+    def _gated_factory(info: DeviceInfo) -> _FakeTransport:
+        tx = _FakeTransport(info)
+        race_txs.append(tx)
+        if info.path == p1.path:
+            entered.set()
+            release.wait(timeout=3.0)
+        return tx
+
+    race_hub = MultiControllerHub(transport_factory=_gated_factory)
+    race_hub.update_primary_slot(
+        device_info=p0, connected=True, input_state=None, profile_id="default"
+    )
+    t_sync = threading.Thread(
+        target=race_hub.sync_discovered_devices,
+        args=([p0, p1],),
+        kwargs={"primary_device_path": p0.path},
+    )
+    t_sync.start()
+    assert entered.wait(timeout=2.0)
+
+    # Promote p1 to Slot 0 and evict secondary path while Slot 1 open is still in flight
+    race_hub.update_primary_slot(
+        device_info=p1, connected=True, input_state=None, profile_id="default"
+    )
+    race_hub.evict_secondary_path(p1.path)
+    release.set()
+    t_sync.join(timeout=3.0)
+
+    assert len(race_txs) == 1
+    assert not race_txs[0].is_connected and race_txs[0].close_count == 1
+    st_race = race_hub.get_status()
+    assert st_race["slots"][0]["connected"] is True
+    assert st_race["slots"][0]["device_key"] == compute_device_key(p1.path)
+    assert st_race["slots"][1]["connected"] is False and st_race["slots"][1]["device_key"] == ""
+    race_hub.close_all()
+
+    # Guard _commit_open_locked even if update_primary_slot runs alone without evict_secondary_path
+    e2, r2 = threading.Event(), threading.Event()
+    race_txs2: list[_FakeTransport] = []
+
+    def _gated_factory2(info: DeviceInfo) -> _FakeTransport:
+        tx = _FakeTransport(info)
+        race_txs2.append(tx)
+        if info.path == p1.path:
+            e2.set()
+            r2.wait(timeout=3.0)
+        return tx
+
+    race_hub2 = MultiControllerHub(transport_factory=_gated_factory2)
+    t_sync2 = threading.Thread(
+        target=race_hub2.sync_discovered_devices,
+        args=([p0, p1],),
+        kwargs={"primary_device_path": p0.path},
+    )
+    t_sync2.start()
+    assert e2.wait(timeout=2.0)
+    race_hub2.update_primary_slot(
+        device_info=p1, connected=True, input_state=None, profile_id="default"
+    )
+    r2.set()
+    t_sync2.join(timeout=3.0)
+    assert len(race_txs2) == 1 and not race_txs2[0].is_connected
+    assert race_hub2.get_status()["slots"][1]["connected"] is False
+    race_hub2.close_all()
+
+
+@pytest.mark.unit
+def test_w3_fix05_scrub_slot_error_local_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import getpass
+    import socket
+
+    monkeypatch.setenv("USERNAME", "Bob")
+    monkeypatch.setenv("USER", "Bob")
+    monkeypatch.setenv("COMPUTERNAME", "DEVBOX-RIG-99")
+    monkeypatch.setenv("HOSTNAME", "DEVBOX-RIG-99")
+    monkeypatch.setenv("USERDOMAIN", "WORKGROUP")
+    monkeypatch.setattr(getpass, "getuser", lambda: "Bob")
+    monkeypatch.setattr(socket, "gethostname", lambda: "DEVBOX-RIG-99")
+
+    scrubbed = scrub_slot_error(
+        OSError("\x1b[31mRED\x1b[0m handle busy for Bob on DEVBOX-RIG-99")
+    )
+    assert "[redacted]" in scrubbed and "RED" in scrubbed
+    for leaked in ("Bob", "DEVBOX-RIG-99", "DEVBOX", "\x1b", "[31m"):
+        assert leaked not in scrubbed, f"Leaked {leaked!r} in {scrubbed!r}"

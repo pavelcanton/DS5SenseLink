@@ -35,15 +35,15 @@ from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.audio.live_stream import LiveAudioHapticsWorker, LiveHapticsStatus
 from dualsense_bridge.audio.playback import AudioEndpointInfo
 from dualsense_bridge.audio.wasapi_com import WasapiEndpointDescriptor
-from dualsense_bridge.core import _snapshot as snapshot_mod
 from dualsense_bridge.core import engine as engine_mod
 from dualsense_bridge.core import profiles as profiles_mod
-from dualsense_bridge.core._hid_async import (
+from dualsense_bridge.core._runtime import _snapshot as snapshot_mod
+from dualsense_bridge.core._runtime._hid_async import (
     CoalescedAsyncFlusher,
     discover_and_open_hid_transport,
     read_transport_latest,
 )
-from dualsense_bridge.core._snapshot import SnapshotOutputCache
+from dualsense_bridge.core._runtime._snapshot import SnapshotOutputCache
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.game_detector import (
     _IMAGE_PATH_BUFFER_CHARS,
@@ -429,9 +429,10 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
         new_tx = _FakePhysicalTransport(new_info, connected=True)
         engine._swap_transport(new_tx)
         s5 = engine.get_snapshot()
-        assert s5["device"]["path"] == "usb://ds5-edge-new"
+        assert s5["device"]["path"] == "<redacted>"
         assert s5["device"]["pid"] == DUALSENSE_EDGE_PID
-        assert s5["device"]["mac_address"] == "AA:BB:CC:DD:EE:FF"
+        assert s5["device"]["mac_address"] == "AA:BB:CC:**:**:FF"
+        assert s5["device"]["is_edge"] is True
 
         # 6. Caller mutating returned snapshot MUST NOT corrupt engine cache
         s5["device"]["product_name"] = "CORRUPTED"
@@ -449,7 +450,9 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
         cache = SnapshotOutputCache()
         info_a = DeviceInfo("usb://a", SONY_VID, DUALSENSE_PID, "DS5-A", "usb")
         info_b = DeviceInfo("usb://b", SONY_VID, DUALSENSE_EDGE_PID, "DS5-B", "usb")
-        assert cache.serialize_device(info_a)["path"] == "usb://a"
+        first_a = cache.serialize_device(info_a)
+        assert first_a["product_name"] == "DS5-A"
+        assert first_a["path"] == "<redacted>"
 
         entered = threading.Event()
         release = threading.Event()
@@ -473,10 +476,12 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
         t1.join(timeout=2.0)
         monkeypatch.undo()
 
-        assert concurrent_result.get("path") == "usb://b", (
+        assert concurrent_result.get("product_name") == "DS5-B", (
             f"Stale/torn SnapshotOutputCache dict returned to reader: {concurrent_result!r}"
         )
-        assert res_t1.get("path") == "usb://b"
+        assert concurrent_result.get("path") == "<redacted>"
+        assert res_t1.get("product_name") == "DS5-B"
+        assert res_t1.get("path") == "<redacted>"
 
     def test_hotplug_disconnect_auto_rediscover_and_ds5dongle_wake_resync(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -558,7 +563,9 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
             engine._last_discovery_monotonic = 0.0
             await engine._maybe_handle_hotplug()
             assert tx1.close_calls >= 1
-            assert engine.get_snapshot()["device"]["path"] == "usb://ds5-dongle"
+            snap_dev = engine.get_snapshot()["device"]
+            assert snap_dev["product_name"] == "DS5Dongle"
+            assert snap_dev["path"] == "<redacted>"
             assert spy_haptics.reconfig_calls[-1] == ("usb", True, True)
             assert len(tx2.sent_commands) >= 2
 

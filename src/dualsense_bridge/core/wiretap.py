@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-import functools
-import getpass
 import math
-import os
-import pathlib
 import re
-import socket
 import threading
 import time
 from collections import deque
@@ -17,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import dualsense_bridge.protocol.constants as _c
+from dualsense_bridge.core._runtime._pii import scrub_local_identity
 from dualsense_bridge.doctor._scrub import _scrub_pii_text
 
 WiretapChannel = Literal["arbitration", "hid_diff", "dsx_packet"]
@@ -29,9 +25,7 @@ _MAX_TEXT_LEN, _MAX_JSON_DEPTH, _MAX_HID_REPORT_BYTES = 256, 16, 4096
 _BT_STATE_TAG, _BT_WIRE_MODES = int(_c.BtTlvTag.STATE), frozenset({"bluetooth", "bt"})
 _BYTES_STR = (str, bytes, bytearray, memoryview)
 _BT_AUDIO_TLV_TAGS: frozenset[int] = frozenset({0x11, 0x12, 0x13, 0x16})
-_ENV_ID_KEYS = ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN")
 _ANSI_RE, _WS_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]"), re.compile(r"\s+")
-_SEP_RE = re.compile(r"([\s._-]+)")
 _CTRL_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+")
 _SEG, _OCT = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])", r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
@@ -74,32 +68,6 @@ _COMMON_SECTION_MAP: tuple[HidByteSection, ...] = tuple(
 )
 def _cap_text(text: str, max_len: int = _MAX_TEXT_LEN) -> str:
     return (text[: max_len - 3].rstrip() + "...") if len(text) > max_len else text
-@functools.lru_cache(maxsize=16)
-def _identity_re(items: tuple[str, ...]) -> re.Pattern[str] | None:
-    toks: set[str] = set()
-    for raw in items:
-        if len(c := raw.strip()) >= 2:
-            toks.add(c)
-        parts = _SEP_RE.split(c)
-        for w in parts[::2]:
-            if len(w) >= 4 or (len(w) >= 3 and any(x.isalpha() for x in w)
-                               and any(x.isdigit() for x in w)):
-                toks.add(w)
-        toks.update(p for i in range(0, len(parts) - 2, 2)
-                    if len(p := "".join(parts[i : i + 3]).strip()) >= 4)
-    if not toks:
-        return None
-    alts = "|".join(re.escape(t) for t in sorted(toks, key=len, reverse=True))
-    return re.compile(rf"(?i)(?<![A-Za-z0-9])(?:{alts})(?![A-Za-z0-9])")
-def _get_identity_re() -> re.Pattern[str] | None:
-    raw = [v for k in _ENV_ID_KEYS if (v := os.environ.get(k))]
-    for fn in (getpass.getuser, socket.gethostname, lambda: pathlib.Path.home().name):
-        try:
-            if v := fn():
-                raw.append(v)
-        except (OSError, RuntimeError):
-            continue
-    return _identity_re(tuple(raw))
 def _scrub_wiretap_text(text: str, *, max_len: int = _MAX_TEXT_LEN) -> str:
     """Scrub file/HID paths, IPv4/IPv6, MACs, serials, emails, identity, ANSI & control chars."""
     if not text:
@@ -108,8 +76,7 @@ def _scrub_wiretap_text(text: str, *, max_len: int = _MAX_TEXT_LEN) -> str:
     cleaned = _scrub_pii_text(_FILE_URL_RE.sub("<path>", _QPATH_RE.sub(r"\g<q><path>\g<q>", c)))
     for pat, repl in _SCRUB_PATS:
         cleaned = pat.sub(repl, cleaned)
-    if (id_re := _get_identity_re()) is not None:
-        cleaned = id_re.sub("<redacted>", cleaned)
+    cleaned = scrub_local_identity(cleaned, "<redacted>")
     return _cap_text(_WS_RE.sub(" ", cleaned).strip(), max_len)
 def _scrub_req_str(name: str, value: object) -> str:
     if not isinstance(value, str):

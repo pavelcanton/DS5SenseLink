@@ -20,7 +20,7 @@ import aiohttp
 import yarl
 from pydantic import ValidationError
 
-from dualsense_bridge.core._fs_guard import (
+from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_bytes,
     atomic_write_text,
     has_symlink_or_mount_ancestor,

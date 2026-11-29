@@ -25,7 +25,7 @@ from dualsense_bridge.audio.process_loopback import (
     ProcessLoopbackUnsupportedError,
     Win32ProcessLoopbackCapture,
 )
-from dualsense_bridge.core._fw3_runtime import (
+from dualsense_bridge.core._runtime._fw3_runtime import (
     Fw3RuntimeCoordinator,
     _MockProcessLoopbackCapture,
     _require_bool,
@@ -33,7 +33,7 @@ from dualsense_bridge.core._fw3_runtime import (
     _resolve_os_build,
     _TrackedProcessCapture,
 )
-from dualsense_bridge.core._snapshot import SnapshotOutputCache, build_engine_snapshot
+from dualsense_bridge.core._runtime._snapshot import SnapshotOutputCache, build_engine_snapshot
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.game_detector import GameDetector, GameMetadata
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
@@ -987,7 +987,9 @@ def test_t3_multi_pad_bt_warning_yield_race_and_stop_cleanup(tmp_path: pathlib.P
     mock0 = MockDualSenseTransport(wire_mode="usb")
     mock0.open()
     eng_mock = DualSenseWorkbenchEngine(mock0, profile_dir=tmp_path / "mp_mock", explicit_mock=True)
-    with patch("dualsense_bridge.core._fw3_runtime.enumerate_dualsense_hid_devices") as mock_enum:
+    with patch(
+        "dualsense_bridge.core._runtime._fw3_runtime.enumerate_dualsense_hid_devices"
+    ) as mock_enum:
         st_m = eng_mock.scan_controllers()
         mock_enum.assert_not_called()
     assert st_m["connected_count"] == 1
@@ -1064,13 +1066,33 @@ def test_t3_multi_pad_bt_warning_yield_race_and_stop_cleanup(tmp_path: pathlib.P
 
     async def _stop_with_cancel() -> None:
         with patch(
-            "dualsense_bridge.core._hid_async.stop_engine_lifecycle",
+            "dualsense_bridge.core._runtime._hid_async.stop_engine_lifecycle",
             side_effect=asyncio.CancelledError,
         ), pytest.raises(asyncio.CancelledError):
             await eng.stop()
 
     asyncio.run(_stop_with_cancel())
     assert all(not tx.is_connected for tx in opened_sec)
+
+    # FIX-04: Hot-plug primary promotion of an existing secondary pad immediately evicts Slot 1!
+    bt_primary.open()
+    eng._fw3._device_enumerator = lambda: [bt_primary.device_info, bt_sec1]
+    assert eng.scan_controllers()["connected_count"] == 2
+    sec_handles = [
+        tx for tx in opened_sec if tx.is_connected and tx.device_info.path == bt_sec1.path
+    ]
+    assert len(sec_handles) == 1
+
+    promoted_primary = _FakeSecondaryTransport(bt_sec1)
+    promoted_primary.open()
+    eng._swap_transport(promoted_primary)
+    assert sec_handles[0].is_connected is False
+    st_promoted = eng.get_multi_pad_status()
+    assert st_promoted["connected_count"] == 1
+    assert st_promoted["slots"][0]["connected"] is True
+    assert st_promoted["slots"][1]["connected"] is False
+    assert st_promoted["slots"][1]["device_key"] == ""
+    asyncio.run(eng.stop())
 
 
 # ---------------------------------------------------------------------------
@@ -1464,7 +1486,7 @@ def test_fw3_unit_helpers_runtime_branches_and_snapshot_compat(tmp_path: pathlib
     assert _resolve_os_build(None, "linux") == 0
     assert _resolve_os_build(22631, "win32") == 22631
     assert isinstance(_resolve_os_build(None, "win32"), int)
-    with patch("dualsense_bridge.core._fw3_runtime.sys") as fake_sys:
+    with patch("dualsense_bridge.core._runtime._fw3_runtime.sys") as fake_sys:
         fake_sys.getwindowsversion = None
         assert _resolve_os_build(None, "win32") == 0
 
@@ -1511,7 +1533,8 @@ def test_fw3_unit_helpers_runtime_branches_and_snapshot_compat(tmp_path: pathlib
     st_empty = fw3.scan_controllers([], primary_device_path="", yield_active=False)
     assert st_empty["connected_count"] == 0
     with patch(
-        "dualsense_bridge.core._fw3_runtime.enumerate_dualsense_hid_devices", return_value=[]
+        "dualsense_bridge.core._runtime._fw3_runtime.enumerate_dualsense_hid_devices",
+        return_value=[],
     ) as mock_def_enum:
         fw3.scan_controllers(None, is_mock=False)
         mock_def_enum.assert_called_once()
@@ -1561,11 +1584,11 @@ def test_fw3_unit_helpers_runtime_branches_and_snapshot_compat(tmp_path: pathlib
 @pytest.mark.unit
 def test_fw3_ecc_ast_loc_security_and_layer_dag_invariants() -> None:
     targets: tuple[tuple[str, int], ...] = (
-        ("src/dualsense_bridge/core/_fw3_runtime.py", 420),
+        ("src/dualsense_bridge/core/_runtime/_fw3_runtime.py", 420),
         ("src/dualsense_bridge/audio/live_stream.py", 791),
-        ("src/dualsense_bridge/core/_engine_audio.py", 795),
+        ("src/dualsense_bridge/core/_runtime/_engine_audio.py", 795),
         ("src/dualsense_bridge/core/engine.py", 680),
-        ("src/dualsense_bridge/core/_snapshot.py", 420),
+        ("src/dualsense_bridge/core/_runtime/_snapshot.py", 420),
         ("src/dualsense_bridge/mods/dsx_udp.py", 520),
         ("src/dualsense_bridge/web/routes_live.py", 450),
         ("src/dualsense_bridge/web/routes_fw3.py", 480),
@@ -1610,13 +1633,13 @@ def test_fw3_ecc_ast_loc_security_and_layer_dag_invariants() -> None:
                 mods.add(node.module)
         return mods
 
-    fw3_imps = _all_imports("src/dualsense_bridge/core/_fw3_runtime.py")
+    fw3_imps = _all_imports("src/dualsense_bridge/core/_runtime/_fw3_runtime.py")
     assert not any(
         m.startswith("dualsense_bridge.web")
         or m.endswith((".engine", "._hid_async", "._snapshot", "._fw2_runtime"))
         for m in fw3_imps
     )
-    snap_imps = _all_imports("src/dualsense_bridge/core/_snapshot.py")
+    snap_imps = _all_imports("src/dualsense_bridge/core/_runtime/_snapshot.py")
     assert not any(m.endswith((".engine", "._fw2_runtime", "._fw3_runtime")) for m in snap_imps)
     live_imps = _all_imports("src/dualsense_bridge/audio/live_stream.py")
     bad_live = ("dualsense_bridge.core", "dualsense_bridge.web", "dualsense_bridge.transport")

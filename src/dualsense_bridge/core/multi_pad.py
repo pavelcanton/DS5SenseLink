@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from dualsense_bridge.core._runtime._pii import scrub_local_identity
 from dualsense_bridge.core.profiles import BUILTIN_PROFILES, sanitize_profile_id
 from dualsense_bridge.doctor._scrub import _scrub_pii_text
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
@@ -134,6 +135,7 @@ def scrub_slot_error(exc: BaseException | str, *, sensitive_tokens: Iterable[str
     text = _scrub_pii_text(_KV_PATH_SEP_RE.sub("\n", text))
     for pat in _REDACT_PATS:
         text = pat.sub("[redacted]", text)
+    text = scrub_local_identity(text, "[redacted]")
     text = _sanitize_text(text)
     return text[: _MAX_ERR_LEN - 3].rstrip() + "..." if len(text) > _MAX_ERR_LEN else text
 def _scrub_dev(exc: BaseException, info: DeviceInfo | None) -> str:
@@ -309,11 +311,41 @@ class MultiControllerHub:
         free = [s.slot_id for s in self._slots[1:] if not (s.device_info or s.slot_id in opening)]
         to_open.extend(self._reserve_locked(i, d, ep) for d, i in zip(new_d, free, strict=False))
         return to_close, to_open
+    def _is_primary_path_locked(self, path_key: str) -> bool:
+        s0 = self._slots[0]
+        return bool(
+            s0.connected and s0.device_info is not None
+            and _path_key(s0.device_info.path) == path_key
+        )
+    def evict_secondary_path(self, device_path: str) -> None:
+        """Close and clear any secondary slot or in-flight open matching device_path."""
+        if not isinstance(device_path, str):
+            raise TypeError(f"device_path must be str, got {type(device_path).__name__}")
+        if not (key := _path_key(device_path)):
+            return
+        to_close: list[_CloseTarget] = []
+        with self._lock:
+            if self._synced_paths is not None:
+                self._synced_paths.discard(key)
+            for s in self._slots[1:]:
+                if s.device_info is not None and _path_key(s.device_info.path) == key:
+                    if s.transport is not None:
+                        to_close.append((s.transport, s.device_info))
+                    s.reset_secondary(clear_device=True)
+            for sid in [k for k, v in self._opening.items() if v[0] == key]:
+                del self._opening[sid]
+        _close_all_safe(to_close)
     def _commit_open_locked(
-        self, sid: int, dev: DeviceInfo, epoch: int, tx: ControllerTransport | None = None,
-        leds: int | None = None) -> bool:
-        paths = self._synced_paths
-        if self._epoch != epoch or (paths is not None and _path_key(dev.path) not in paths):
+        self, sid: int, dev: DeviceInfo, epoch: int, token: int,
+        tx: ControllerTransport | None = None, leds: int | None = None) -> bool:
+        pk, paths, cur = _path_key(dev.path), self._synced_paths, self._opening.get(sid)
+        stale = (
+            self._epoch != epoch
+            or cur is None or cur[2] != token
+            or (paths is not None and pk not in paths)
+            or self._is_primary_path_locked(pk)
+        )
+        if stale:
             self._reset_unopened_locked(sid, dev, epoch)
             return False
         if tx is not None:
@@ -323,36 +355,36 @@ class MultiControllerHub:
                 s.player_led_mask = leds
         return True
     def _apply_and_commit_open(
-        self, sid: int, dev: DeviceInfo, eff: DeviceInfo, epoch: int, tx: ControllerTransport,
-        initial_pid: str) -> bool:
+        self, sid: int, dev: DeviceInfo, eff: DeviceInfo, epoch: int, token: int,
+        tx: ControllerTransport, initial_pid: str) -> bool:
         sent_pid: str | None = (
             None if (self._auto_leds or initial_pid != "default") else initial_pid
         )
         sent_leds: int | None = None
         for _ in range(3):
             with self._lock:
-                if not self._commit_open_locked(sid, dev, epoch):
+                if not self._commit_open_locked(sid, dev, epoch, token):
                     return False
                 if (cur_pid := self._slots[sid].profile_id) == sent_pid:
-                    return self._commit_open_locked(sid, eff, epoch, tx=tx, leds=sent_leds)
+                    return self._commit_open_locked(sid, eff, epoch, token, tx=tx, leds=sent_leds)
             cmd = self._sanitize_cmd(sid, self._resolve_profile_cmd(sid, cur_pid), force_leds=True)
             tx.send_output(cmd)
             sent_pid, sent_leds = cur_pid, cmd.player_leds
         with self._lock:
-            return self._commit_open_locked(sid, eff, epoch, tx=tx, leds=sent_leds)
+            return self._commit_open_locked(sid, eff, epoch, token, tx=tx, leds=sent_leds)
     def _open_slot(self, sid: int, dev: DeviceInfo, epoch: int, token: int) -> None:
         tx: ControllerTransport | None = None
         eff_dev, handled = dev, False
         try:
             with self._lock:
                 init_pid = self._slots[sid].profile_id
-                if not self._commit_open_locked(sid, dev, epoch):
+                if not self._commit_open_locked(sid, dev, epoch, token):
                     handled = True
                     return
             tx = self._factory(dev)
             tx.open()
             eff_dev = _tx_dev(tx, dev)
-            if self._apply_and_commit_open(sid, dev, eff_dev, epoch, tx, init_pid):
+            if self._apply_and_commit_open(sid, dev, eff_dev, epoch, token, tx, init_pid):
                 tx = None
             handled = True
         except OSError as exc:
@@ -360,8 +392,14 @@ class MultiControllerHub:
             err = _scrub_dev(exc, eff_dev)
             logger.warning("Secondary slot %d open/init failed: %s", sid, err)
             with self._lock:
-                s, paths = self._slots[sid], self._synced_paths
-                if paths is not None and _path_key(dev.path) not in paths:
+                s, paths, cur = self._slots[sid], self._synced_paths, self._opening.get(sid)
+                pk = _path_key(dev.path)
+                evicted = (
+                    cur is None or cur[2] != token
+                    or (paths is not None and pk not in paths)
+                    or self._is_primary_path_locked(pk)
+                )
+                if evicted:
                     self._reset_unopened_locked(sid, dev, epoch)
                 elif self._epoch == epoch and _same_unopened(s, dev.path):
                     s.reset_secondary(clear_device=False)

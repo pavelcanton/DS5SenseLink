@@ -407,6 +407,34 @@ def test_tooltip_formatting_comprehensive_pii_scrubbing_and_utf16_truncation() -
     assert nid.szTip == "CleanTipOK"
 
 
+def test_w3_fix05_tray_tooltip_ansi_and_local_identity_scrubbing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import getpass
+    import socket
+
+    monkeypatch.setenv("USERNAME", "Bob")
+    monkeypatch.setenv("USER", "Bob")
+    monkeypatch.setenv("COMPUTERNAME", "DEVBOX-RIG-99")
+    monkeypatch.setenv("HOSTNAME", "DEVBOX-RIG-99")
+    monkeypatch.setenv("USERDOMAIN", "WORKGROUP")
+    monkeypatch.setattr(getpass, "getuser", lambda: "Bob")
+    monkeypatch.setattr(socket, "gethostname", lambda: "DEVBOX-RIG-99")
+
+    # ANSI CSI sequence stripped cleanly (no leftover '[31m' or '[0m')
+    ansi_tip = format_tray_tooltip(TrayState(connected=False, active_label="\x1b[31mRED\x1b[0m"))
+    assert "RED" in ansi_tip
+    assert "\x1b" not in ansi_tip and "[31m" not in ansi_tip and "[0m" not in ansi_tip
+
+    # Short username ('Bob') and hyphenated hostname ('DEVBOX-RIG-99') scrubbed
+    id_tip = format_tray_tooltip(
+        TrayState(connected=True, active_label="Profile for Bob on DEVBOX-RIG-99")
+    )
+    for leaked in ("Bob", "DEVBOX-RIG-99", "DEVBOX"):
+        assert leaked not in id_tip, f"Leaked {leaked!r} in {id_tip!r}"
+    assert "Profile for" in id_tip
+
+
 def test_win32_tray_backend_tool_window_pump_marshaling_menu_and_cleanup() -> None:
     libs, u32, s32 = _make_fake_tray_libs()
     backend = Win32TrayBackend(libs=libs)
@@ -788,6 +816,31 @@ def test_win32_tray_direct_init_rollback_error_resilience_and_pii_free_logs(
     if sys.platform == "win32":
         real_libs = win32_tray._get_win32_tray_libs()
         assert real_libs.user32 is not None and real_libs.shell32 is not None
+    # Verify _get_win32_tray_libs enforces LOAD_LIBRARY_SEARCH_SYSTEM32 (0x00000800)
+    tray_calls: list[tuple[str, bool, int]] = []
+
+    class _TrayDummyFn:
+        argtypes: Any = None
+        restype: Any = None
+
+    class _TrayDummyDll:
+        def __getattr__(self, item: str) -> Any:
+            fn = _TrayDummyFn()
+            setattr(self, item, fn)
+            return fn
+
+    def _fake_tray_win_dll(name: str, *, use_last_error: bool = False, winmode: int = 0) -> Any:
+        tray_calls.append((name, use_last_error, winmode))
+        return _TrayDummyDll()
+
+    win32_tray._get_win32_tray_libs.cache_clear()
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_tray_win_dll, raising=False)
+    win32_tray._get_win32_tray_libs()
+    assert tray_calls == [
+        ("user32", True, 0x00000800),
+        ("shell32", True, 0x00000800),
+        ("kernel32", True, 0x00000800),
+    ]
     win32_tray._get_win32_tray_libs.cache_clear()
     monkeypatch.setattr(ctypes, "WinDLL", None, raising=False)
     with pytest.raises(OSError):
@@ -1268,9 +1321,12 @@ def test_win32_bt_disconnect_ops_dll_bindings_and_bluetoothapis_fallback(
             setattr(self, item, fn)
             return fn
 
-    def _fake_win_dll(name: str, *, use_last_error: bool = False) -> Any:
+    dll_winmodes: list[int] = []
+
+    def _fake_win_dll(name: str, *, use_last_error: bool = False, winmode: int = 0) -> Any:
         _ = use_last_error
         dll_names_tried.append(name)
+        dll_winmodes.append(winmode)
         if name == "bthprops.cpl":
             raise OSError("bthprops missing")
         return _DummyDll()
@@ -1279,6 +1335,7 @@ def test_win32_bt_disconnect_ops_dll_bindings_and_bluetoothapis_fallback(
     monkeypatch.setattr(ctypes, "WinDLL", _fake_win_dll, raising=False)
     power_guardian._load_win32_bt_libs()
     assert dll_names_tried == ["bthprops.cpl", "BluetoothAPIs", "kernel32"]
+    assert dll_winmodes == [0x00000800, 0x00000800, 0x00000800]
 
     power_guardian._load_win32_bt_libs.cache_clear()
     monkeypatch.setattr(ctypes, "WinDLL", None, raising=False)

@@ -16,10 +16,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dualsense_bridge.core._fs_guard import (
+from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_text as _guard_atomic_write_text,
 )
-from dualsense_bridge.core._fs_guard import (
+from dualsense_bridge.core._runtime._fs_guard import (
     is_windows_reserved_name,
     loads_strict_json,
     read_bounded_regular_text,

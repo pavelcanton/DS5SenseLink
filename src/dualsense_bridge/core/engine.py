@@ -12,19 +12,19 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
-import dualsense_bridge.core._hid_async as _hid_async
-import dualsense_bridge.core._snapshot as _snap
-import dualsense_bridge.core._yield_policy as _yield_policy
+import dualsense_bridge.core._runtime._hid_async as _hid_async
+import dualsense_bridge.core._runtime._snapshot as _snap
+import dualsense_bridge.core._runtime._yield_policy as _yield_policy
 import dualsense_bridge.core.profiles as _profiles_mod
 from dualsense_bridge.audio import endpoint_volume as _ep_vol
 from dualsense_bridge.audio import live_stream as _live_stream
 from dualsense_bridge.audio.channel_test import ChannelTestTarget
 from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsConfig
-from dualsense_bridge.core._engine_audio import EngineAudioCoordinator
-from dualsense_bridge.core._fw2_runtime import Fw2RuntimeCoordinator
-from dualsense_bridge.core._fw3_runtime import Fw3RuntimeCoordinator, _Fw3EngineMixin
-from dualsense_bridge.core._subscribers import SnapshotBroadcaster
+from dualsense_bridge.core._runtime._engine_audio import EngineAudioCoordinator
+from dualsense_bridge.core._runtime._fw2_runtime import Fw2RuntimeCoordinator
+from dualsense_bridge.core._runtime._fw3_runtime import Fw3RuntimeCoordinator, _Fw3EngineMixin
+from dualsense_bridge.core._runtime._subscribers import SnapshotBroadcaster
 from dualsense_bridge.core.game_detector import GameDetector, GameMetadata
 from dualsense_bridge.core.health_bench import ActuatorBenchStep, build_actuator_bench_command
 from dualsense_bridge.core.recorder import RecordingReplayer, SessionRecorder, TriggerRecording
@@ -155,15 +155,13 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
         await _hid_async.start_engine_lifecycle(self, _yield_policy.validate_poll_hz(poll_hz))
     async def stop(self) -> None:
         """Stop replay, live haptics, telemetry, poll loop, flushers, and transport cleanly."""
-        sgen_before, cur = self._fw3._stop_gen, asyncio.current_task()
+        sgen_before, cur = self._fw3.stop_gen, asyncio.current_task()
         try:
             await _hid_async.stop_engine_lifecycle(self)
         except BaseException:
-            prelock = cur is not None and cur in _hid_async._PRELOCK_STOP_CANCELS
-            if cur is not None:
-                _hid_async._PRELOCK_STOP_CANCELS.discard(cur)
+            prelock = _hid_async.consume_prelock_stop_cancel(cur)
             if (
-                not prelock and self._fw3._stop_gen == sgen_before
+                not prelock and self._fw3.stop_gen == sgen_before
                 and not self._lifecycle_lock.locked()
             ):
                 self._fw3.close_all()
@@ -269,7 +267,7 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
         live = self._live_haptics.get_status()
         active_audio = live.running and not live.paused
         return self._fw2.on_input_sample(
-            inp, raw_report=getattr(tx, "last_raw_input", None),
+            inp,
             raw_imu_calibration=getattr(tx, "raw_imu_calibration", None), pid=tx.device_info.pid,
             connection_mode=self._policy.effective_connection_mode(tx), connected=tx.is_connected,
             audio_rms=max(live.rms_left, live.rms_right) if active_audio else 0.0,

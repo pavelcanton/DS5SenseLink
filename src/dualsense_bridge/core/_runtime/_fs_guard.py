@@ -35,9 +35,33 @@ def is_windows_reserved_name(component: object) -> bool:
     return stem in _WIN_RESERVED_NAMES
 
 
+def _has_ads_segment(path: pathlib.Path) -> bool:
+    """Return True if path contains a colon outside a valid rooted Windows drive prefix."""
+    raw = str(path)
+    if ":" not in raw:
+        return False
+    drive, parts = path.drive, path.parts
+    valid_drive_root = (
+        len(drive) == 2
+        and drive[0].isascii()
+        and drive[0].isalpha()
+        and drive[1] == ":"
+        and bool(path.root)
+        and bool(parts)
+        and parts[0] == f"{drive}{path.root}"
+    )
+    if not valid_drive_root:
+        return True
+    return any(":" in seg for seg in parts[1:])
+
+
 def _is_unc_or_device_path(path: pathlib.Path) -> bool:
     raw = str(path)
-    return "\x00" in raw or raw.replace("\\", "/").startswith(("//", "/??/"))
+    return (
+        "\x00" in raw
+        or raw.replace("\\", "/").startswith(("//", "/??/"))
+        or _has_ads_segment(path)
+    )
 
 
 def _stat_is_symlink_or_reparse(st: os.stat_result) -> bool:
@@ -199,8 +223,12 @@ def atomic_write_bytes(
 ) -> None:
     """Atomically write raw bytes with symlink refusal, exclusive tmp & BaseException cleanup."""
     if _is_unc_or_device_path(dest):
-        raise ValueError(f"Refusing UNC or device target file: {dest.name!r}")
-    if not dest.name or ":" in dest.name or is_windows_reserved_name(dest.name):
+        raise ValueError(f"Refusing UNC, device, or ADS target file: {dest.name!r}")
+    if (
+        not dest.name
+        or dest.name != dest.name.rstrip(" .")
+        or is_windows_reserved_name(dest.name)
+    ):
         raise ValueError(f"Refusing unsafe or reserved target filename: {dest.name!r}")
     parent = dest.parent
     refuse_symlink_or_reparse(parent, label="directory")

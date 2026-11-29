@@ -20,7 +20,11 @@ _Tx = ControllerTransport
 _Fut = asyncio.Future[bytes]
 _OptF = float | None
 _PRELOCK_STOP_CANCELS: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
-
+def consume_prelock_stop_cancel(task: asyncio.Task[Any] | None) -> bool:
+    if task is None or task not in _PRELOCK_STOP_CANCELS:
+        return False
+    _PRELOCK_STOP_CANCELS.discard(task)
+    return True
 def _task_dead_or_foreign(task: asyncio.Task[Any] | None, loop: asyncio.AbstractEventLoop) -> bool:
     if task is None or task.done():
         return True
@@ -69,8 +73,7 @@ def _discover_with_handoff(
     enum_fn: Callable[[], list[DeviceInfo]], tx_cls: Callable[[DeviceInfo], Any],
     cancel_evt: threading.Event, lock: threading.Lock, state: dict[str, Any],
 ) -> _Tx | None:
-    cand = discover_and_open_hid_transport(enum_fn, tx_cls, cancel_event=cancel_evt)
-    if cand is None:
+    if (cand := discover_and_open_hid_transport(enum_fn, tx_cls, cancel_event=cancel_evt)) is None:
         return None
     with lock:
         to_close: _Tx | None = cand if (state["cancelled"] or cancel_evt.is_set()) else None
@@ -406,8 +409,7 @@ async def try_hotplug_reconnect(
 ) -> bool:
     """Discover, open, swap, and resync a hot-plugged physical DualSense transport."""
     new_tx, cancel_evt = await discover_hid_cancellable(
-        enumerate_fn, transport_cls, host._active_hotplug_cancels
-    )
+        enumerate_fn, transport_cls, host._active_hotplug_cancels)
     if new_tx is None:
         return False
     if not host._running or cancel_evt.is_set():
@@ -442,10 +444,8 @@ async def poll_physical_input(host: _Host) -> None:
             with host._hid_read_lock:
                 if _skip_phys_read(host, cur_tx := host._transport):
                     return None
-                inp = (
-                    cur_tx.read_input(timeout_ms=0) if pump.is_running
-                    else read_transport_latest(cur_tx, 4)
-                )
+                inp = (cur_tx.read_input(timeout_ms=0) if pump.is_running
+                       else read_transport_latest(cur_tx, 4))
                 now_rx = time.monotonic()
                 if inp is None or (rec := _record_rx_locked(host, cur_tx, inp, now_rx)) is None:
                     return None
@@ -541,7 +541,7 @@ class CoalescedAsyncFlusher:
     """Serialized single-slot asyncio.to_thread flusher preventing HID write-lock stalls."""
     def __init__(self, flush_fn: Callable[..., bytes]) -> None:
         self._flush_fn = flush_fn
-        self._pending: tuple[float | None, str, bool] | None = None
+        self._pending: tuple[_OptF, str, bool] | None = None
         self._waiters: list[_Fut] = []
         self._task: asyncio.Task[None] | None = None
     def _enqueue(
@@ -596,8 +596,7 @@ class CoalescedAsyncFlusher:
                 waiters = []
         except BaseException:
             self._pending, pending_waiters, self._waiters = None, self._waiters, []
-            _cancel_waiters(waiters)
-            _cancel_waiters(pending_waiters)
+            _cancel_waiters(waiters + pending_waiters)
             raise
         finally:
             if self._task is current:

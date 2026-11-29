@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from dualsense_bridge.core._fs_guard import (
+from dualsense_bridge.core._runtime._fs_guard import (
     has_reparse_segment,
     has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,

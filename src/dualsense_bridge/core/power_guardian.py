@@ -335,6 +335,9 @@ class _BluetoothFindRadioParams(ctypes.Structure):
     _fields_ = [("dwSize", ctypes.c_uint32)]
 
 
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+
+
 @functools.lru_cache(maxsize=1)
 def _load_win32_bt_libs() -> tuple[Any, Any]:
     win_dll = getattr(ctypes, "WinDLL", None)
@@ -343,10 +346,14 @@ def _load_win32_bt_libs() -> tuple[Any, Any]:
     vp, u32, i32 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
     p_vp = ctypes.POINTER(vp)
     try:
-        bth = win_dll("bthprops.cpl", use_last_error=True)
+        bth = win_dll(
+            "bthprops.cpl", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+        )
     except OSError:
-        bth = win_dll("BluetoothAPIs", use_last_error=True)
-    k32 = win_dll("kernel32", use_last_error=True)
+        bth = win_dll(
+            "BluetoothAPIs", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
+        )
+    k32 = win_dll("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
     for dll, name, args, res in (
         (bth, "BluetoothFindFirstRadio", [ctypes.POINTER(_BluetoothFindRadioParams), p_vp], vp),
         (bth, "BluetoothFindNextRadio", [vp, p_vp], i32),
