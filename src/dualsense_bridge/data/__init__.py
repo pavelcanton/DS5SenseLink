@@ -44,12 +44,16 @@ def _validate_catalog_filename(filename: str) -> str:
     return filename
 
 
+def _loads_bundled_json(raw_text: str) -> Any:
+    try:
+        return json.loads(raw_text, parse_constant=_reject_nonfinite)
+    except RecursionError as exc:
+        raise ValueError("Bundled JSON exceeds parser nesting limit") from exc
+
+
 @functools.lru_cache(maxsize=8)
 def _load_json_path_cached(resolved_path: pathlib.Path) -> Any:
-    return json.loads(
-        resolved_path.read_text(encoding="utf-8"),
-        parse_constant=_reject_nonfinite,
-    )
+    return _loads_bundled_json(resolved_path.read_text(encoding="utf-8"))
 
 
 def load_json_resource(filename: str) -> Any:
@@ -59,9 +63,7 @@ def load_json_resource(filename: str) -> Any:
     if resolved.is_file():
         return copy.deepcopy(_load_json_path_cached(resolved))
     resource = resources.files("dualsense_bridge.data").joinpath(safe_name)
-    return copy.deepcopy(
-        json.loads(resource.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
-    )
+    return copy.deepcopy(_loads_bundled_json(resource.read_text(encoding="utf-8")))
 
 
 __all__ = ["load_json_resource"]

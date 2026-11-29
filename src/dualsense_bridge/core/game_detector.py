@@ -7,6 +7,7 @@ import functools
 import pathlib
 import re
 import sys
+from collections.abc import Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -27,14 +28,21 @@ PassthroughMode = Literal[
 ]
 _SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _SAFE_MOD_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-_SAFE_EXE_NAME_RE = re.compile(r"^[a-zA-Z0-9._ -]{1,128}\.exe$", re.IGNORECASE)
+_SAFE_EXE_NAME_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9._ -]{0,127}\.exe$", re.IGNORECASE)
 _ALLOWED_TELEMETRY_SOURCES: frozenset[str] = VALID_TELEMETRY_SOURCES
 
 
 def _has_disallowed_control_char(text: str) -> bool:
     for ch in text:
         cp = ord(ch)
-        if cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF:
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or 0x80 <= cp <= 0x9F
+            or 0xD800 <= cp <= 0xDFFF
+            or 0x2028 <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+        ):
             return True
     return False
 
@@ -46,14 +54,14 @@ class GameCatalogEntry(BaseModel):
 
     id: str = Field(min_length=1, max_length=64)
     title: str = Field(min_length=1, max_length=120)
-    exe_names: list[str] = Field(min_length=1, max_length=16)
+    exe_names: tuple[str, ...] = Field(min_length=1, max_length=16)
     profile_id: str = Field(default="default", min_length=1, max_length=48)
     category: str = Field(default="Custom", min_length=1, max_length=64)
     native_dualsense_usb: bool = False
     native_dualsense_bt: bool = False
     passthrough_mode: PassthroughMode = "profile"
     telemetry_source: str | None = Field(default=None, max_length=32)
-    recommended_mods: list[str] = Field(default_factory=list, max_length=16)
+    recommended_mods: tuple[str, ...] = Field(default=(), max_length=16)
     steam_app_id: int | None = Field(default=None, ge=1, le=999_999_999)
     notes: str = Field(default="", max_length=500)
 
@@ -107,7 +115,7 @@ class GameCatalogEntry(BaseModel):
 
     @field_validator("exe_names")
     @classmethod
-    def _validate_exe_names(cls, values: list[str]) -> list[str]:
+    def _validate_exe_names(cls, values: tuple[str, ...]) -> tuple[str, ...]:
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in values:
@@ -124,11 +132,11 @@ class GameCatalogEntry(BaseModel):
                 cleaned.append(item)
         if not cleaned:
             raise ValueError("At least one valid .exe filename is required")
-        return cleaned
+        return tuple(cleaned)
 
     @field_validator("recommended_mods")
     @classmethod
-    def _validate_recommended_mods(cls, values: list[str]) -> list[str]:
+    def _validate_recommended_mods(cls, values: tuple[str, ...]) -> tuple[str, ...]:
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in values:
@@ -140,7 +148,7 @@ class GameCatalogEntry(BaseModel):
             if item not in seen:
                 seen.add(item)
                 cleaned.append(item)
-        return cleaned
+        return tuple(cleaned)
 
     @field_validator("telemetry_source")
     @classmethod
@@ -289,7 +297,7 @@ class WindowsProcessProbe:
             buf = ctypes.create_unicode_buffer(buf_len.value)
             if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
                 return None
-            return pathlib.Path(buf.value).name.lower() or None
+            return pathlib.PureWindowsPath(buf.value).name.lower() or None
         finally:
             kernel32.CloseHandle(handle)
 
@@ -300,7 +308,7 @@ class GameDetector:
     def __init__(
         self,
         probe: ProcessProbe | None = None,
-        catalog: tuple[GameMetadata, ...] = GAME_CATALOG,
+        catalog: Sequence[GameMetadata] = GAME_CATALOG,
     ) -> None:
         self._probe = probe or WindowsProcessProbe()
         self._state: tuple[
@@ -309,13 +317,14 @@ class GameDetector:
 
     @staticmethod
     def _build_state(
-        catalog: tuple[GameMetadata, ...],
+        catalog: Sequence[GameMetadata],
     ) -> tuple[tuple[GameMetadata, ...], dict[str, GameMetadata], dict[str, GameMetadata]]:
-        index = {exe.lower(): entry for entry in catalog for exe in entry.exe_names}
-        by_id = {entry.game_id: entry for entry in catalog if entry.game_id}
-        return (catalog, index, by_id)
+        frozen = tuple(catalog)
+        index = {exe.lower(): entry for entry in frozen for exe in entry.exe_names}
+        by_id = {entry.game_id: entry for entry in frozen if entry.game_id}
+        return (frozen, index, by_id)
 
-    def update_catalog(self, catalog: tuple[GameMetadata, ...]) -> None:
+    def update_catalog(self, catalog: Sequence[GameMetadata]) -> None:
         """Atomically swap the active game catalog and lookup indices."""
         self._state = self._build_state(catalog)
 

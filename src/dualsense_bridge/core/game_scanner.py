@@ -10,8 +10,8 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
-import re
 import sys
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from typing import Literal
 
@@ -19,6 +19,7 @@ from dualsense_bridge.core._fs_guard import (
     has_reparse_segment,
     has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,
+    is_windows_reserved_name,
     loads_strict_json,
     read_bounded_regular_text,
 )
@@ -28,10 +29,8 @@ logger = logging.getLogger(__name__)
 
 LauncherKind = Literal["steam", "epic", "rockstar"]
 
-_VDF_KV_RE = re.compile(r'"((?:\\.|[^"\\])+)"\s+"((?:\\.|[^"\\])*)"')
-_VDF_TOKEN_RE = re.compile(r'"((?:\\.|[^"\\])*)"|(\{)|(\})')
-_VDF_UNESCAPE_RE = re.compile(r'\\(["\\])')
 MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024  # 4 MiB read cap for VDF/ACF/Epic manifests
+_MAX_LAYOUT_SCAN_DIRS: int = 512
 _DEFAULT_EPIC_MANIFEST_DIR = pathlib.Path(
     r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"
 )
@@ -69,16 +68,20 @@ _SAFE_SUBPATH_LAYOUTS: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _list_safe_child_dirs(cur: pathlib.Path, segment: str) -> list[pathlib.Path]:
+def _list_safe_child_dirs(
+    cur: pathlib.Path, segment: str, *, limit: int | None = None
+) -> list[pathlib.Path]:
     seg_low = segment.lower()
     out: list[pathlib.Path] = []
     try:
         with os.scandir(cur) as entries:
             for entry in entries:
+                if limit is not None and len(out) >= limit:
+                    break
                 if segment != "*" and entry.name.lower() != seg_low:
                     continue
                 child = pathlib.Path(entry.path)
-                if not is_symlink_or_reparse(child) and entry.is_dir(follow_symlinks=False):
+                if entry.is_dir(follow_symlinks=False) and not is_symlink_or_reparse(child):
                     out.append(child)
     except OSError:
         return []
@@ -89,14 +92,21 @@ def _resolve_safe_layout_dirs(
     root: pathlib.Path, segments: tuple[str, ...]
 ) -> list[pathlib.Path]:
     dirs = [root]
+    explored = 0
     for seg in segments:
         nxt: list[pathlib.Path] = []
         for cur in dirs:
-            nxt.extend(_list_safe_child_dirs(cur, seg))
+            if explored >= _MAX_LAYOUT_SCAN_DIRS:
+                break
+            remaining = _MAX_LAYOUT_SCAN_DIRS - len(nxt)
+            if remaining <= 0:
+                break
+            explored += 1
+            nxt.extend(_list_safe_child_dirs(cur, seg, limit=remaining))
         if not nxt:
             return []
         dirs = nxt
-    return dirs
+    return dirs[:_MAX_LAYOUT_SCAN_DIRS]
 
 
 def _find_safe_exe_in_dir(
@@ -108,7 +118,7 @@ def _find_safe_exe_in_dir(
                 if entry.name.lower() not in wanted_lower:
                     continue
                 child = pathlib.Path(entry.path)
-                if not is_symlink_or_reparse(child) and entry.is_file(follow_symlinks=False):
+                if entry.is_file(follow_symlinks=False) and not is_symlink_or_reparse(child):
                     return child
     except OSError:
         return None
@@ -127,7 +137,7 @@ def _list_safe_dir_files(
                 if not low.startswith(pref_low) or not low.endswith(suf_low):
                     continue
                 child = pathlib.Path(entry.path)
-                if not is_symlink_or_reparse(child) and entry.is_file(follow_symlinks=False):
+                if entry.is_file(follow_symlinks=False) and not is_symlink_or_reparse(child):
                     out.append(child)
     except OSError:
         return []
@@ -193,28 +203,85 @@ def _discover_steam_roots() -> list[pathlib.Path]:
     return roots
 
 
-def _unescape_vdf(value: str) -> str:
-    return _VDF_UNESCAPE_RE.sub(r"\1", value)
+def _read_vdf_quoted(text: str, start: int) -> tuple[str | None, int]:
+    """Read one VDF quoted string starting at text[start]=='"' in strict linear O(N)."""
+    n = len(text)
+    i = start + 1
+    parts: list[str] = []
+    seg_start = i
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            parts.append(text[seg_start:i])
+            return "".join(parts), i + 1
+        if ch == "\\":
+            parts.append(text[seg_start:i])
+            if i + 1 >= n:
+                return None, n
+            nxt = text[i + 1]
+            parts.append(nxt if nxt in ('"', "\\") else "\\" + nxt)
+            i += 2
+            seg_start = i
+            continue
+        i += 1
+    return None, n
+
+
+def _iter_vdf_tokens(text: str) -> Iterator[tuple[str, str]]:
+    """Yield ('str', value) or ('brace', '{'|'}') tokens in O(N), skipping // comments."""
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            val, i = _read_vdf_quoted(text, i)
+            if val is not None:
+                yield ("str", val)
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch in ("{", "}"):
+            yield ("brace", ch)
+        i += 1
+
+
+def _iter_vdf_kv_pairs(text: str) -> Iterator[tuple[str, str]]:
+    """Yield (key, value) string pairs at any brace depth, resetting pending key on braces."""
+    pending_key: str | None = None
+    for kind, tok in _iter_vdf_tokens(text):
+        if kind == "brace":
+            pending_key = None
+            continue
+        if pending_key is None:
+            pending_key = tok
+        else:
+            yield pending_key, tok
+            pending_key = None
 
 
 def _validate_local_abs_dir_str(raw: str) -> pathlib.Path | None:
-    """Reject UNC, device prefixes, NUL bytes, '..' segments, and relative paths."""
+    """Reject UNC, device prefixes, NUL bytes, '..' segments, reserved/ADS names, and rel paths."""
     cleaned = raw.strip()
     if not cleaned or "\x00" in cleaned:
         return None
     norm_slash = cleaned.replace("\\", "/")
-    if norm_slash.startswith("//") or ".." in norm_slash.split("/"):
+    if norm_slash.startswith(("//", "/??/")) or ".." in norm_slash.split("/"):
         return None
     candidate = pathlib.Path(cleaned)
     if not candidate.is_absolute() or ".." in candidate.parts:
         return None
+    for seg in candidate.parts[1:]:
+        if ":" in seg or is_windows_reserved_name(seg):
+            return None
     return candidate
 
 
 def _resolve_local_dir(raw: str) -> pathlib.Path | None:
     """Validate and resolve a local non-symlink/junction directory without SMB/UNC egress."""
     candidate = _validate_local_abs_dir_str(raw)
-    if candidate is None:
+    if candidate is None or candidate == candidate.parent:
         return None
     try:
         if (
@@ -224,7 +291,11 @@ def _resolve_local_dir(raw: str) -> pathlib.Path | None:
         ):
             return None
         resolved = candidate.resolve()
-        if str(resolved).replace("/", "\\").startswith("\\\\") or not resolved.is_dir():
+        if (
+            resolved == resolved.parent
+            or str(resolved).replace("/", "\\").startswith("\\\\")
+            or not resolved.is_dir()
+        ):
             return None
         return resolved
     except (OSError, ValueError):
@@ -243,22 +314,17 @@ def _parse_top_level_vdf_kv(text: str) -> dict[str, str]:
     kv: dict[str, str] = {}
     depth = 0
     pending_key: str | None = None
-    for m in _VDF_TOKEN_RE.finditer(text):
-        quoted, open_b, close_b = m.groups()
-        if open_b is not None:
-            depth += 1
+    for kind, tok in _iter_vdf_tokens(text):
+        if kind == "brace":
+            depth = depth + 1 if tok == "{" else max(0, depth - 1)
             pending_key = None
             continue
-        if close_b is not None:
-            depth = max(0, depth - 1)
-            pending_key = None
-            continue
-        if quoted is None or depth != 1:
+        if depth != 1:
             continue
         if pending_key is None:
-            pending_key = _unescape_vdf(quoted).lower()
+            pending_key = tok.lower()
         else:
-            kv.setdefault(pending_key, _unescape_vdf(quoted))
+            kv.setdefault(pending_key, tok)
             pending_key = None
     return kv
 
@@ -278,9 +344,9 @@ def _parse_steam_library_dirs(steam_root: pathlib.Path) -> list[pathlib.Path]:
     except (OSError, ValueError) as exc:
         logger.debug("Could not read Steam libraryfolders.vdf (%s)", type(exc).__name__)
         return dirs
-    for key, val in _VDF_KV_RE.findall(text):
+    for key, val in _iter_vdf_kv_pairs(text):
         if key.lower() == "path" and val:
-            resolved = _resolve_local_dir(_unescape_vdf(val))
+            resolved = _resolve_local_dir(val)
             if resolved is not None and resolved not in seen_resolved:
                 seen_resolved.add(resolved)
                 dirs.append(resolved)
@@ -295,7 +361,7 @@ def _validate_steam_installdir(raw: str) -> pathlib.Path | None:
     if norm.startswith("/"):
         return None
     parts = [p for p in norm.split("/") if p]
-    if not parts or any(p in (".", "..") for p in parts):
+    if not parts or any(p in (".", "..") or is_windows_reserved_name(p) for p in parts):
         return None
     return pathlib.Path(*parts)
 
@@ -390,6 +456,21 @@ def scan_steam_libraries(
     return found
 
 
+def _extract_epic_launch_exe(raw_launch: object) -> tuple[bool, str]:
+    """Validate Epic LaunchExecutable; return (is_valid, lowercase_basename)."""
+    if not isinstance(raw_launch, str):
+        return True, ""
+    cleaned = raw_launch.strip()
+    if not cleaned:
+        return True, ""
+    if "\x00" in cleaned:
+        return False, ""
+    norm = cleaned.replace("\\", "/")
+    if ".." in norm.split("/"):
+        return False, ""
+    return True, pathlib.PurePosixPath(norm).name.strip().lower()
+
+
 def _parse_epic_item(
     item_file: pathlib.Path,
     by_exe: dict[str, GameMetadata],
@@ -409,12 +490,9 @@ def _parse_epic_item(
     loc_path = _resolve_local_dir(raw_loc) if isinstance(raw_loc, str) else None
     if loc_path is None:
         return None
-    raw_launch = data.get("LaunchExecutable")
-    launch_exe = (
-        pathlib.Path(raw_launch).name.lower()
-        if isinstance(raw_launch, str) and raw_launch.strip()
-        else ""
-    )
+    launch_ok, launch_exe = _extract_epic_launch_exe(data.get("LaunchExecutable"))
+    if not launch_ok:
+        return None
     game = by_exe.get(launch_exe)
     exe_found: str | None = None
     if game is None:
@@ -422,7 +500,8 @@ def _parse_epic_item(
         if hit is not None:
             game, exe_found = hit
     else:
-        exe_found = _find_matching_exe(loc_path, game.exe_names) or (launch_exe or None)
+        canonical = next((e for e in game.exe_names if e.lower() == launch_exe), None)
+        exe_found = _find_matching_exe(loc_path, game.exe_names) or canonical
     if game is None or game.game_id in seen_ids:
         return None
     seen_ids.add(game.game_id)

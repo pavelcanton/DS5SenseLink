@@ -435,50 +435,43 @@ class ResolvedArbitration:
 
 
 def _merge_led_and_audio_fields(
-    base: OutputCommand,
-    override: OutputCommand,
-    *,
-    explicit_led_brightness: bool | None = None,
+    base: OutputCommand, override: OutputCommand, *, explicit_led_brightness: bool | None = None
 ) -> dict[str, object]:
-    leds_set = override.player_leds is not None
+    b, o = base, override
+    leds_set = o.player_leds is not None
     if explicit_led_brightness is not None:
-        use_override_brightness = explicit_led_brightness
+        use_bright = explicit_led_brightness
     else:
-        use_override_brightness = leds_set or override.led_brightness != LedBrightness.HIGH
+        use_bright = (
+            leds_set or o.explicit_led_brightness or o.led_brightness != LedBrightness.HIGH
+        )
+    eff_explicit = (
+        (o.explicit_led_brightness or bool(explicit_led_brightness))
+        if use_bright
+        else b.explicit_led_brightness
+    )
     return {
-        "lightbar_rgb": (
-            override.lightbar_rgb if override.lightbar_rgb is not None else base.lightbar_rgb
-        ),
-        "lightbar_fade_out": override.lightbar_fade_out or base.lightbar_fade_out,
-        "player_leds": override.player_leds if leds_set else base.player_leds,
+        "lightbar_rgb": o.lightbar_rgb if o.lightbar_rgb is not None else b.lightbar_rgb,
+        "lightbar_fade_out": o.lightbar_fade_out or b.lightbar_fade_out,
+        "player_leds": o.player_leds if leds_set else b.player_leds,
         "player_leds_instant": (
-            override.player_leds_instant
-            if (leds_set or not override.player_leds_instant)
-            else base.player_leds_instant
+            o.player_leds_instant if (leds_set or not o.player_leds_instant)
+            else b.player_leds_instant
         ),
-        "led_brightness": (
-            override.led_brightness if use_override_brightness else base.led_brightness
-        ),
-        "mute_led": override.mute_led if override.mute_led is not None else base.mute_led,
-        "speaker_volume": (
-            override.speaker_volume if override.speaker_volume is not None else base.speaker_volume
-        ),
+        "led_brightness": o.led_brightness if use_bright else b.led_brightness,
+        "explicit_led_brightness": eff_explicit,
+        "mute_led": o.mute_led if o.mute_led is not None else b.mute_led,
+        "speaker_volume": o.speaker_volume if o.speaker_volume is not None else b.speaker_volume,
         "headphone_volume": (
-            override.headphone_volume
-            if override.headphone_volume is not None
-            else base.headphone_volume
+            o.headphone_volume if o.headphone_volume is not None else b.headphone_volume
         ),
-        "mic_volume": override.mic_volume if override.mic_volume is not None else base.mic_volume,
-        "audio_control": (
-            override.audio_control if override.audio_control is not None else base.audio_control
-        ),
-        "audio_control2": (
-            override.audio_control2 if override.audio_control2 is not None else base.audio_control2
-        ),
+        "mic_volume": o.mic_volume if o.mic_volume is not None else b.mic_volume,
+        "audio_control": o.audio_control if o.audio_control is not None else b.audio_control,
+        "audio_control2": o.audio_control2 if o.audio_control2 is not None else b.audio_control2,
         "motor_power_reduction": (
-            override.motor_power_reduction
-            if override.motor_power_reduction is not None
-            else base.motor_power_reduction
+            o.motor_power_reduction
+            if o.motor_power_reduction is not None
+            else b.motor_power_reduction
         ),
     }
 
@@ -534,11 +527,16 @@ def _compute_effective_led_explicit(
     if explicit_led_brightness is False:
         return existing is not None and (
             existing.explicit_led_brightness is True
+            or existing.command.explicit_led_brightness
             or existing.command.led_brightness != LedBrightness.HIGH
         )
     if existing is None:
-        return None
-    patch_sets_led = patch.player_leds is not None or patch.led_brightness != LedBrightness.HIGH
+        return True if patch.explicit_led_brightness else None
+    patch_sets_led = (
+        patch.player_leds is not None
+        or patch.explicit_led_brightness
+        or patch.led_brightness != LedBrightness.HIGH
+    )
     return True if patch_sets_led else existing.explicit_led_brightness
 
 
@@ -579,6 +577,10 @@ class CommandArbiter:
                 f"explicit_led_brightness must be bool or None, got "
                 f"{type(explicit_led_brightness).__name__}"
             )
+        if command.left_trigger is not None:
+            command.left_trigger.encode(allow_unofficial=command.allow_unofficial_triggers)
+        if command.right_trigger is not None:
+            command.right_trigger.encode(allow_unofficial=command.allow_unofficial_triggers)
         return command, explicit_led_brightness
 
     def set_layer(
@@ -620,6 +622,8 @@ class CommandArbiter:
                 )
                 if existing else valid_patch
             )
+            if existing is not None:
+                self._validate_command_and_explicit(merged, None)
             if valid_src == "AUDIO_TRIGGER":
                 _enforce_official_audio_triggers(merged)
             effective_label = label or (existing.label if existing else valid_src.lower())
@@ -687,6 +691,8 @@ class CommandArbiter:
                     active.append(slot)
 
         merged = active[0].command
+        if active[0].explicit_led_brightness and not merged.explicit_led_brightness:
+            merged = replace(merged, explicit_led_brightness=True)
         for slot in active[1:]:
             prev_allow = merged.allow_unofficial_triggers
             merged = merge_output_commands(
@@ -720,6 +726,8 @@ class ProfileStore:
     def __init__(self, directory: pathlib.Path) -> None:
         refuse_symlink_or_reparse(directory, label="profile directory")
         self._dir = directory.resolve()
+        if self._dir.exists() and not self._dir.is_dir():
+            raise ValueError(f"Profile directory path is not a directory: {self._dir.name!r}")
         self._lock = threading.Lock()
         self._profiles: dict[str, ProfileConfigModel] = dict(BUILTIN_PROFILES)
         self._load_disk_profiles()
@@ -737,6 +745,9 @@ class ProfileStore:
                     raise ValueError(
                         f"Profile id {profile.id!r} does not match filename stem {path.stem!r}"
                     )
+                folded = profile.id.casefold()
+                if any(k != profile.id and k.casefold() == folded for k in self._profiles):
+                    raise ValueError(f"Case-colliding disk profile id: {profile.id!r}")
                 profile.to_output_command()
                 self._profiles[profile.id] = profile
             except (OSError, ValueError, TypeError, RecursionError) as exc:
@@ -760,6 +771,9 @@ class ProfileStore:
         safe_id = sanitize_profile_id(profile.id)
         profile.to_output_command()
         with self._lock:
+            folded = safe_id.casefold()
+            if any(k != safe_id and k.casefold() == folded for k in self._profiles):
+                raise ValueError(f"Case-colliding profile id: {safe_id!r}")
             refuse_symlink_or_reparse(self._dir, label="profile directory")
             self._dir.mkdir(parents=True, exist_ok=True)
             candidate = self._dir / f"{safe_id}.json"

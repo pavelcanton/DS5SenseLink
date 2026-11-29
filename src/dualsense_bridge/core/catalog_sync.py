@@ -23,16 +23,21 @@ from pydantic import ValidationError
 from dualsense_bridge.core._fs_guard import (
     atomic_write_bytes,
     atomic_write_text,
+    has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,
+    is_windows_reserved_name,
     loads_strict_json,
     read_bounded_regular_bytes,
     refuse_symlink_or_reparse,
 )
-from dualsense_bridge.core.game_detector import GameCatalogEntry, GameMetadata
+from dualsense_bridge.core.game_detector import (
+    GameCatalogEntry,
+    GameMetadata,
+    _has_disallowed_control_char,
+)
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.mods.catalog import (
     ModCatalogEntry,
-    is_windows_reserved_name,
     sanitize_mod_id,
 )
 from dualsense_bridge.paths import default_catalogs_dir
@@ -128,14 +133,15 @@ def _parse_games_list(raw: Any, *, require_non_empty: bool) -> list[GameCatalogE
     seen_exes: set[str] = set()
     for item in raw:
         entry = GameCatalogEntry.model_validate(item)
-        if entry.id in seen_ids:
+        folded = entry.id.casefold()
+        if folded in seen_ids:
             raise ValueError(f"Duplicate game id in catalog: {entry.id!r}")
         for exe in entry.exe_names:
             low = exe.lower()
             if low in seen_exes:
                 raise ValueError(f"Duplicate executable in catalog: {exe!r}")
             seen_exes.add(low)
-        seen_ids.add(entry.id)
+        seen_ids.add(folded)
         entries.append(entry)
     if require_non_empty and not entries:
         raise ValueError("Synced games catalog must not be empty")
@@ -149,9 +155,10 @@ def _parse_mods_list(raw: Any, *, require_non_empty: bool) -> list[ModCatalogEnt
     seen_ids: set[str] = set()
     for item in raw:
         entry = ModCatalogEntry.model_validate(item)
-        if entry.id in seen_ids:
+        folded = entry.id.casefold()
+        if folded in seen_ids:
             raise ValueError(f"Duplicate mod id in catalog: {entry.id!r}")
-        seen_ids.add(entry.id)
+        seen_ids.add(folded)
         entries.append(entry)
     if require_non_empty and not entries:
         raise ValueError("Synced mods catalog must not be empty")
@@ -161,11 +168,24 @@ def _parse_mods_list(raw: Any, *, require_non_empty: bool) -> list[ModCatalogEnt
 def _parse_buyers_guide(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("buyers_guide payload must be a JSON object")
-    if not isinstance(raw.get("revisions"), list) or not isinstance(
-        raw.get("connection_plans"), list
+    revisions = raw.get("revisions")
+    plans = raw.get("connection_plans")
+    if (
+        not isinstance(revisions, list)
+        or not revisions
+        or not all(isinstance(item, dict) for item in revisions)
     ):
-        raise ValueError("buyers_guide requires revisions and connection_plans lists")
-    json.dumps(raw, allow_nan=False)
+        raise ValueError("buyers_guide requires non-empty revisions list of objects")
+    if (
+        not isinstance(plans, list)
+        or not plans
+        or not all(isinstance(item, dict) for item in plans)
+    ):
+        raise ValueError("buyers_guide requires non-empty connection_plans list of objects")
+    try:
+        json.dumps(raw, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("buyers_guide contains invalid Unicode surrogate characters") from exc
     return copy.deepcopy(raw)
 
 
@@ -174,7 +194,8 @@ async def _default_https_fetcher(url: str, max_bytes: int) -> bytes:
     timeout = aiohttp.ClientTimeout(total=_SYNC_TIMEOUT_SECONDS)
     headers = {
         "Accept": "application/json",
-        "User-Agent": "DualSenseBridge-CatalogSync/0.4",
+        "Accept-Encoding": "identity",
+        "User-Agent": "DualSenseBridge-CatalogSync/0.5",
     }
     async with (
         aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session,
@@ -187,9 +208,9 @@ async def _default_https_fetcher(url: str, max_bytes: int) -> bytes:
             raise ValueError("Remote catalog file exceeds 512 KiB safety cap")
         buf = bytearray()
         async for chunk in resp.content.iter_chunked(16_384):
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
+            if len(buf) + len(chunk) > max_bytes:
                 raise ValueError("Remote catalog stream exceeds 512 KiB safety cap")
+            buf.extend(chunk)
         return bytes(buf)
 
 
@@ -212,6 +233,18 @@ def _resolve_user_entry_id(
         raw_label = data.get(label_key)
         label = raw_label if isinstance(raw_label, str) and raw_label.strip() else default_label
         data["id"] = slugify_user_id(prefix, label)
+
+
+def _check_id_case_collision(
+    new_id: str, layers: Sequence[Sequence[Any]], *, kind: str
+) -> None:
+    folded = new_id.casefold()
+    for bucket in layers:
+        for item in bucket:
+            if item.id != new_id and item.id.casefold() == folded:
+                raise ValueError(
+                    f"Case-colliding {kind} id {new_id!r} conflicts with existing {item.id!r}"
+                )
 
 
 class CatalogManager:
@@ -260,7 +293,7 @@ class CatalogManager:
         self._rebuild_merged()
 
     def _load_disk_overlays(self) -> None:
-        if is_symlink_or_reparse(self._dir):
+        if is_symlink_or_reparse(self._dir) or has_symlink_or_mount_ancestor(self._dir):
             logger.warning("Ignoring symlink/junction catalogs directory")
             return
         self._synced_games = tuple(self._load_optional_games(_SYNCED_GAMES_FILE))
@@ -306,6 +339,7 @@ class CatalogManager:
     def _rebuild_merged(self) -> None:
         game_map: dict[str, GameCatalogEntry] = {}
         game_src: dict[str, CatalogSource] = {}
+        game_folded: dict[str, str] = {}
         game_layers: tuple[tuple[CatalogSource, Sequence[GameCatalogEntry]], ...] = (
             ("bundled", self._bundled_games),
             ("synced", self._synced_games),
@@ -313,7 +347,12 @@ class CatalogManager:
         )
         for src_name, game_bucket in game_layers:
             for g in game_bucket:
-                game_map.pop(g.id, None)
+                folded = g.id.casefold()
+                prev = game_folded.pop(folded, None)
+                if prev is not None:
+                    game_map.pop(prev, None)
+                    game_src.pop(prev, None)
+                game_folded[folded] = g.id
                 game_map[g.id] = g
                 game_src[g.id] = src_name
         self._merged_games = tuple(entry.to_metadata() for entry in game_map.values())
@@ -321,6 +360,7 @@ class CatalogManager:
 
         mod_map: dict[str, ModCatalogEntry] = {}
         mod_src: dict[str, CatalogSource] = {}
+        mod_folded: dict[str, str] = {}
         mod_layers: tuple[tuple[CatalogSource, Sequence[ModCatalogEntry]], ...] = (
             ("bundled", self._bundled_mods),
             ("synced", self._synced_mods),
@@ -328,7 +368,12 @@ class CatalogManager:
         )
         for src_name, mod_bucket in mod_layers:
             for m in mod_bucket:
-                mod_map.pop(m.id, None)
+                folded = m.id.casefold()
+                prev = mod_folded.pop(folded, None)
+                if prev is not None:
+                    mod_map.pop(prev, None)
+                    mod_src.pop(prev, None)
+                mod_folded[folded] = m.id
                 mod_map[m.id] = m
                 mod_src[m.id] = src_name
         self._merged_mods = tuple(mod_map.values())
@@ -499,7 +544,7 @@ class CatalogManager:
                 start_epoch,
             )
             if persisted:
-                self._notify_listeners()
+                await asyncio.to_thread(self._notify_listeners)
             return self.get_status()
 
     async def _fetch_json(self, filename: str) -> Any:
@@ -537,6 +582,9 @@ class CatalogManager:
         _resolve_user_entry_id(data, prefix="user_game", label_key="title", default_label="game")
         entry = GameCatalogEntry.model_validate(data)
         with self._lock:
+            _check_id_case_collision(
+                entry.id, (self._bundled_games, self._synced_games, self._user_games), kind="game"
+            )
             existing_idx = next(
                 (i for i, g in enumerate(self._user_games) if g.id == entry.id), None
             )
@@ -559,8 +607,10 @@ class CatalogManager:
 
     def delete_user_game(self, game_id: str) -> dict[str, object]:
         """Delete a user-added game by ID and hot-reload GameDetector."""
+        if not isinstance(game_id, str) or _has_disallowed_control_char(game_id):
+            raise ValueError(f"Invalid game id: {game_id!r}")
         cleaned = game_id.strip()
-        if not _SAFE_GAME_ID_RE.match(cleaned):
+        if not _SAFE_GAME_ID_RE.match(cleaned) or is_windows_reserved_name(cleaned):
             raise ValueError(f"Invalid game id: {game_id!r}")
         with self._lock:
             updated = [g for g in self._user_games if g.id != cleaned]
@@ -578,6 +628,9 @@ class CatalogManager:
         _resolve_user_entry_id(data, prefix="user_mod", label_key="name", default_label="mod")
         entry = ModCatalogEntry.model_validate(data)
         with self._lock:
+            _check_id_case_collision(
+                entry.id, (self._bundled_mods, self._synced_mods, self._user_mods), kind="mod"
+            )
             existing_idx = next(
                 (i for i, m in enumerate(self._user_mods) if m.id == entry.id), None
             )

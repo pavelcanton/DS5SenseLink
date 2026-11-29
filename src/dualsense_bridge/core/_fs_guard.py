@@ -9,9 +9,10 @@ import pathlib
 import stat
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import IO, Any
 
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
+_IO_REPARSE_TAG_NAME_SURROGATE: int = 0x20000000
 _IO_REPARSE_TAG_MOUNT_POINT: int = 0xA0000003
 _IO_REPARSE_TAG_SYMLINK: int = 0xA000000C
 _ORIG_PATH_READ_TEXT = pathlib.Path.read_text
@@ -25,47 +26,59 @@ _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
 )
 
 
-def is_windows_reserved_name(component: str) -> bool:
+def is_windows_reserved_name(component: object) -> bool:
     """Return True if a path component collides with a Windows reserved DOS/device name."""
-    stem = component.rstrip(" .").split(".", 1)[0].rstrip(" .").upper()
+    if not isinstance(component, str):
+        return False
+    base = component.split(":", 1)[0]
+    stem = base.rstrip(" .").split(".", 1)[0].rstrip(" .").upper()
     return stem in _WIN_RESERVED_NAMES
+
+
+def _is_unc_or_device_path(path: pathlib.Path) -> bool:
+    raw = str(path)
+    return "\x00" in raw or raw.replace("\\", "/").startswith(("//", "/??/"))
 
 
 def _stat_is_symlink_or_reparse(st: os.stat_result) -> bool:
     if stat.S_ISLNK(st.st_mode):
         return True
-    if bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
-        return True
-    return getattr(st, "st_reparse_tag", 0) != 0
+    tag = getattr(st, "st_reparse_tag", 0)
+    if tag != 0:
+        return bool(tag & _IO_REPARSE_TAG_NAME_SURROGATE)
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def is_symlink_or_reparse(path: pathlib.Path) -> bool:
-    """Return True if path is a POSIX symlink or Windows NTFS junction/reparse point."""
+    """Return True if path is a UNC/device path, POSIX symlink, or name-surrogate reparse point."""
+    if _is_unc_or_device_path(path):
+        return True
     try:
         if path.is_symlink():
             return True
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        return True
     try:
         st = os.lstat(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        return True
     return _stat_is_symlink_or_reparse(st)
 
 
 def refuse_symlink_or_reparse(path: pathlib.Path, *, label: str = "path") -> None:
-    """Raise ValueError if path is a symlink or Windows NTFS junction/reparse point."""
-    if is_symlink_or_reparse(path):
+    """Raise ValueError if path is UNC/device, a symlink/junction, or has a reparse ancestor."""
+    if _is_unc_or_device_path(path):
+        raise ValueError(f"Refusing UNC or device {label}: {path.name!r}")
+    if has_symlink_or_mount_ancestor(path) or is_symlink_or_reparse(path):
         raise ValueError(f"Refusing symlink or junction {label}: {path.name!r}")
 
 
 def _stat_is_symlink_or_mount(st: os.stat_result) -> bool:
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    tag = getattr(st, "st_reparse_tag", 0)
-    if tag != 0:
-        return tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT)
-    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+    return _stat_is_symlink_or_reparse(st)
 
 
 def _has_dotdot_segment(path: pathlib.Path) -> bool:
@@ -73,10 +86,13 @@ def _has_dotdot_segment(path: pathlib.Path) -> bool:
 
 
 def has_symlink_or_mount_ancestor(path: pathlib.Path) -> bool:
-    """Incrementally check every path component for symlink or NTFS junction/mount reparse tags."""
-    if _has_dotdot_segment(path):
+    """Incrementally check every path component for symlink or name-surrogate reparse tags."""
+    if _is_unc_or_device_path(path) or _has_dotdot_segment(path):
         return True
-    parts = path.parts
+    target = path if path.is_absolute() else pathlib.Path(os.path.abspath(path))
+    if _is_unc_or_device_path(target):
+        return True
+    parts = target.parts
     if not parts:
         return False
     cursor = pathlib.Path(parts[0])
@@ -84,7 +100,7 @@ def has_symlink_or_mount_ancestor(path: pathlib.Path) -> bool:
         cursor = cursor / part
         try:
             st = os.lstat(cursor)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return False
         except OSError:
             return True
@@ -95,9 +111,17 @@ def has_symlink_or_mount_ancestor(path: pathlib.Path) -> bool:
 
 def has_reparse_segment(root: pathlib.Path, rel: pathlib.Path) -> bool:
     """Return True if root or any segment along root/rel is a symlink or reparse point."""
-    if _has_dotdot_segment(root) or _has_dotdot_segment(rel):
+    if (
+        _is_unc_or_device_path(root)
+        or _is_unc_or_device_path(rel)
+        or _has_dotdot_segment(root)
+        or _has_dotdot_segment(rel)
+        or rel.is_absolute()
+        or bool(rel.drive)
+        or bool(rel.root)
+    ):
         return True
-    if is_symlink_or_reparse(root):
+    if has_symlink_or_mount_ancestor(root) or is_symlink_or_reparse(root):
         return True
     cursor = root
     for part in rel.parts:
@@ -124,18 +148,25 @@ def read_bounded_regular_bytes(path: pathlib.Path, *, max_bytes: int) -> bytes:
     st = _lstat_regular_bounded(path, max_bytes)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
+    fh: IO[bytes] | None = None
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise ValueError(f"Refusing non-regular file: {path.name!r}")
-        if st.st_ino != 0 and fst.st_ino != 0 and fst.st_ino != st.st_ino:
+        same_dev = st.st_dev == 0 or fst.st_dev == 0 or fst.st_dev == st.st_dev
+        same_ino = st.st_ino == 0 or fst.st_ino == 0 or fst.st_ino == st.st_ino
+        if not (same_dev and same_ino):
             raise ValueError(f"File replaced concurrently during open: {path.name!r}")
         if fst.st_size > max_bytes:
             raise ValueError(f"File {path.name!r} exceeds {max_bytes}-byte safety cap")
+        fh = os.fdopen(fd, "rb")
     except BaseException:
-        os.close(fd)
+        if fh is None:
+            os.close(fd)
+        else:
+            fh.close()
         raise
-    with os.fdopen(fd, "rb") as fh:
+    with fh:
         data = fh.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"File {path.name!r} exceeds {max_bytes}-byte safety cap")
@@ -166,21 +197,40 @@ def atomic_write_bytes(
     *,
     replace_fn: Callable[[os.PathLike[str], os.PathLike[str]], object] = os.replace,
 ) -> None:
-    """Atomically write raw bytes with symlink refusal, flush+fsync & BaseException cleanup."""
+    """Atomically write raw bytes with symlink refusal, exclusive tmp & BaseException cleanup."""
+    if _is_unc_or_device_path(dest):
+        raise ValueError(f"Refusing UNC or device target file: {dest.name!r}")
+    if not dest.name or ":" in dest.name or is_windows_reserved_name(dest.name):
+        raise ValueError(f"Refusing unsafe or reserved target filename: {dest.name!r}")
     parent = dest.parent
     refuse_symlink_or_reparse(parent, label="directory")
+    refuse_symlink_or_reparse(dest, label="target file")
     parent.mkdir(parents=True, exist_ok=True)
     refuse_symlink_or_reparse(parent, label="directory")
     refuse_symlink_or_reparse(dest, label="target file")
-    tmp = dest.with_name(f".{dest.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp = dest.with_name(f".{dest.stem[:48]}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd: int | None = None
     try:
-        with tmp.open("wb") as fh:
+        fd = os.open(tmp, flags, 0o600)
+        fh = os.fdopen(fd, "wb")
+        fd = None
+        with fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
         refuse_symlink_or_reparse(dest, label="target file")
         replace_fn(tmp, dest)
     except BaseException:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
@@ -193,23 +243,7 @@ def atomic_write_text(
     replace_fn: Callable[[os.PathLike[str], os.PathLike[str]], object] = os.replace,
 ) -> None:
     """Atomically write UTF-8 text with symlink refusal, flush+fsync & BaseException cleanup."""
-    parent = dest.parent
-    refuse_symlink_or_reparse(parent, label="directory")
-    parent.mkdir(parents=True, exist_ok=True)
-    refuse_symlink_or_reparse(parent, label="directory")
-    refuse_symlink_or_reparse(dest, label="target file")
-    tmp = dest.with_name(f".{dest.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    try:
-        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        refuse_symlink_or_reparse(dest, label="target file")
-        replace_fn(tmp, dest)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(dest, content.encode("utf-8"), replace_fn=replace_fn)
 
 
 def reject_nonfinite_json_constant(token: str) -> Any:

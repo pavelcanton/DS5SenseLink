@@ -21,6 +21,8 @@ class SnapshotBroadcaster:
     """Thread-safe asyncio.Queue registry with off-loop marshalling and multi-reader isolation."""
 
     def __init__(self, *, maxsize: int = 16) -> None:
+        if isinstance(maxsize, bool) or not isinstance(maxsize, int) or maxsize < 1:
+            raise ValueError(f"maxsize must be an int >= 1, got {maxsize!r}")
         self._lock = threading.Lock()
         self._maxsize = maxsize
         self._entries: dict[asyncio.Queue[dict[str, Any]], asyncio.AbstractEventLoop | None] = {}
@@ -71,17 +73,25 @@ class SnapshotBroadcaster:
             current_loop = None
         dead: list[asyncio.Queue[dict[str, Any]]] = []
         for queue, owner_loop in items:
-            payload = copy.deepcopy(snapshot)
-            if owner_loop is not None and owner_loop is not current_loop:
-                if owner_loop.is_closed():
+            target_loop: asyncio.AbstractEventLoop | None = (
+                owner_loop if owner_loop is not None else getattr(queue, "_loop", None)
+            )
+            if target_loop is not None and target_loop is not current_loop:
+                if target_loop.is_closed():
                     dead.append(queue)
                     continue
+                payload = copy.deepcopy(snapshot)
                 try:
-                    owner_loop.call_soon_threadsafe(_push_drop_oldest, queue, payload)
+                    target_loop.call_soon_threadsafe(_push_drop_oldest, queue, payload)
                 except RuntimeError:
                     dead.append(queue)
                 continue
-            _push_drop_oldest(queue, payload)
+            payload = copy.deepcopy(snapshot)
+            if target_loop is None:
+                with self._lock:
+                    _push_drop_oldest(queue, payload)
+            else:
+                _push_drop_oldest(queue, payload)
         if dead:
             with self._lock:
                 for q in dead:

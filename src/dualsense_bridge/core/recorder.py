@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from dualsense_bridge.core._fs_guard import loads_strict_json
-from dualsense_bridge.core.profiles import TriggerConfigModel
+from dualsense_bridge.core.profiles import TriggerConfigModel, _is_disallowed_profile_char
 from dualsense_bridge.protocol.reports import OutputCommand
 
 MAX_RECORDING_FRAMES: int = 5000
@@ -86,6 +86,13 @@ class RecordingFrame(BaseModel):
             raise ValueError("RGB channels must be in [0, 255]")
         return (c0, c1, c2)
 
+    @field_validator("note")
+    @classmethod
+    def _validate_note(cls, value: str) -> str:
+        if any(_is_disallowed_profile_char(ch) for ch in value):
+            raise ValueError("note must not contain control, BiDi, or surrogate characters")
+        return value
+
     @model_validator(mode="after")
     def _validate_triggers_firewall(self) -> RecordingFrame:
         self.left_trigger.to_effect()
@@ -111,6 +118,13 @@ class TriggerRecording(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     frames: tuple[RecordingFrame, ...] = Field(default=(), max_length=MAX_RECORDING_FRAMES)
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if not value.strip() or any(_is_disallowed_profile_char(ch) for ch in value):
+            raise ValueError("name must be non-empty without control, BiDi, or surrogate chars")
+        return value
+
     @model_validator(mode="after")
     def _validate_monotonic_offsets(self) -> TriggerRecording:
         prev = -1
@@ -134,7 +148,10 @@ class TriggerRecording(BaseModel):
     def from_json(cls, raw_json: str) -> TriggerRecording:
         if not isinstance(raw_json, str):
             raise ValueError(f"Recording JSON must be a str, got {type(raw_json).__name__}")
-        if len(raw_json.encode("utf-8")) > MAX_RECORDING_JSON_BYTES:
+        if (
+            len(raw_json) > MAX_RECORDING_JSON_BYTES
+            or len(raw_json.encode("utf-8")) > MAX_RECORDING_JSON_BYTES
+        ):
             raise ValueError(
                 f"Recording JSON exceeds {MAX_RECORDING_JSON_BYTES}-byte safety cap"
             )
@@ -177,6 +194,8 @@ class SessionRecorder:
     def start(self, name: str = "session", *, now: float | None = None) -> str:
         if not isinstance(name, str):
             raise ValueError(f"Recording name must be a str, got {type(name).__name__}")
+        if any(_is_disallowed_profile_char(ch) for ch in name):
+            raise ValueError("Recording name must not contain control, BiDi, or surrogate chars")
         ts = _validate_recorder_now(now)
         cleaned = name.strip()[:64] or "session"
         with self._lock:
@@ -190,7 +209,11 @@ class SessionRecorder:
         self, command: OutputCommand, *, note: str = "", now: float | None = None
     ) -> RecordingFrame | None:
         ts = _validate_recorder_now(now)
-        safe_note = note[:256] if isinstance(note, str) else ""
+        safe_note = (
+            "".join(ch for ch in note if not _is_disallowed_profile_char(ch))[:256]
+            if isinstance(note, str)
+            else ""
+        )
         with self._lock:
             if not self._recording or len(self._frames) >= self._max_frames:
                 return None

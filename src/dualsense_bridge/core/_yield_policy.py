@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from dualsense_bridge.core.game_detector import GameMetadata
@@ -104,8 +104,8 @@ def validate_connection_mode(mode: object) -> ConnectionMode:
 
 
 def validate_direct_hid_yield_games(games: object) -> frozenset[str]:
-    """Validate iterable of game IDs, strictly rejecting bare str/bytes sequences."""
-    if isinstance(games, (str, bytes, bytearray)) or not isinstance(games, Iterable):
+    """Validate iterable of game IDs, strictly rejecting bare str/bytes/mapping objects."""
+    if isinstance(games, (str, bytes, bytearray, Mapping)) or not isinstance(games, Iterable):
         raise ValueError("direct_hid_yield_games must be a sequence of game ID strings")
     cleaned: set[str] = set()
     for item in games:
@@ -290,6 +290,8 @@ class YieldPolicyController:
     ) -> tuple[bool, bool]:
         """Update foreground game state and apply yield/profile changes if needed."""
         with self._policy_lock:
+            if not self._auto_profile_enabled:
+                return False, False
             self._foreground_exe = exe
             should_yield, reason = self.compute_yield_decision(
                 game, connection_mode=connection_mode
@@ -301,7 +303,7 @@ class YieldPolicyController:
             )
             if unchanged:
                 return False, False
-            if game != self._active_game and (game is None or game.passthrough_mode != "telemetry"):
+            if game != self._active_game:
                 self._arbiter.clear_layer("TELEMETRY")
             self._active_game = game
             return self.apply_yield_and_game_layer(
