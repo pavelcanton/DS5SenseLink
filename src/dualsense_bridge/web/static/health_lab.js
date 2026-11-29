@@ -68,12 +68,6 @@
       ctx.beginPath(); ctx.arc(cx, cy, rad * r, a0, a1); ctx.stroke();
     }
 
-    const restX = cx + Math.max(-1, Math.min(1, finiteNum(stick.center_x, 0))) * r;
-    const restY = cy + Math.max(-1, Math.min(1, finiteNum(stick.center_y, 0))) * r;
-    ctx.strokeStyle = "#fbbf24";
-    ctx.lineWidth = 1.6;
-    ctx.beginPath(); ctx.arc(restX, restY, 4.2, 0, Math.PI * 2); ctx.stroke();
-
     const vx = cx + liveX * r;
     const vy = cy + liveY * r;
     ctx.strokeStyle = accent;
@@ -82,15 +76,22 @@
     ctx.fillStyle = accent;
     ctx.beginPath(); ctx.arc(vx, vy, 4.4, 0, Math.PI * 2); ctx.fill();
 
+    // Draw amber rest-center reticle AFTER live stick dot so drift is never hidden at center
+    const restX = cx + Math.max(-1, Math.min(1, finiteNum(stick.center_x, 0))) * r;
+    const restY = cy + Math.max(-1, Math.min(1, finiteNum(stick.center_y, 0))) * r;
+    ctx.strokeStyle = "#fbbf24";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.arc(restX, restY, 5.2, 0, Math.PI * 2); ctx.stroke();
+
     ctx.textAlign = "center";
     ctx.fillStyle = "#e2e8f0";
-    ctx.font = "600 11px system-ui, sans-serif";
-    ctx.fillText(title, cx, 16);
+    ctx.font = "600 11.5px system-ui, sans-serif";
+    ctx.fillText(title, cx, 20);
     ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px ui-monospace, Consolas, monospace";
+    ctx.font = "10.5px ui-monospace, Consolas, monospace";
     ctx.fillText(
       `Drift ${finiteNum(stick.drift_pct).toFixed(1)}% · Err ${finiteNum(stick.circularity_error_pct).toFixed(1)}% · ${finiteNum(stick.sectors_covered)}/36`,
-      cx, 195,
+      cx, 222,
     );
     ctx.restore();
   }
@@ -116,19 +117,19 @@
     if (!force && key === lastCanvasKey) return;
     lastCanvasKey = key;
 
-    const w = 460;
-    const h = 220;
+    const w = 640;
+    const h = 250;
     const ctx = window.DSB && typeof window.DSB.syncCanvasDpr === "function"
       ? window.DSB.syncCanvasDpr(canvas, w, h) : canvas.getContext("2d");
     if (!ctx) return;
 
     ctx.clearRect(0, 0, w, h);
-    drawOneStickPlot(ctx, 118, 104, 68, "L-Stick (Cyan)", "#56ccf2", ls, lx, ly);
-    drawOneStickPlot(ctx, 342, 104, 68, "R-Stick (Rose)", "#fb7185", rs, rx, ry);
+    drawOneStickPlot(ctx, 165, 118, 78, "L-Stick (Cyan)", "#56ccf2", ls, lx, ly);
+    drawOneStickPlot(ctx, 475, 118, 78, "R-Stick (Rose)", "#fb7185", rs, rx, ry);
     ctx.textAlign = "center";
     ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px system-ui, sans-serif";
-    ctx.fillText("Кольца 0.5 / 1.0 · 36 секторов · Amber: центр покоя · Вектор: живой стик", w / 2, 212);
+    ctx.font = "10.5px system-ui, sans-serif";
+    ctx.fillText("Кольца 0.5 / 1.0 · 36 секторов · Amber: центр покоя · Вектор: живой стик", w / 2, 241);
   }
 
   function renderImuSample(sample) {
@@ -211,11 +212,21 @@
     }));
     btnCopyMd.addEventListener("click", window.DSB.safeButtonAction(btnCopyMd, async () => {
       const data = await fetchPassport();
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-        throw new Error("Буфер обмена недоступен — скопируйте текст из поля ниже.");
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try { await navigator.clipboard.writeText(data.markdown); copied = true; } catch (_err) { copied = false; }
       }
-      await navigator.clipboard.writeText(data.markdown);
-      window.DSB.showAlert("Zero-PII Markdown паспорт скопирован в буфер обмена.");
+      if (!copied) {
+        const ta = el("textarea", { className: "sr-only", "aria-hidden": "true", readonly: "" });
+        ta.value = data.markdown;
+        document.body.append(ta);
+        ta.focus();
+        ta.select();
+        try { copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); } catch (_err) { copied = false; }
+        ta.remove();
+      }
+      if (copied) window.DSB.showAlert("Zero-PII Markdown паспорт скопирован в буфер обмена.");
+      else window.DSB.showAlert("Буфер обмена недоступен — скопируйте текст из поля ниже.", "warn");
     }));
     btnDlJson.addEventListener("click", window.DSB.safeButtonAction(btnDlJson, async () => {
       const data = await fetchPassport();
@@ -250,7 +261,7 @@
         el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Left Stick (Drift / Circ / Snap)" }), el("strong", { id: "health-m-ls", textContent: "Drift 0.0% · Err 0.0% · Snap 0" })]),
         el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Right Stick (Drift / Circ / Snap)" }), el("strong", { id: "health-m-rs", textContent: "Drift 0.0% · Err 0.0% · Snap 0" })]),
       ]),
-      el("canvas", { id: "health-stick-canvas", className: "fw2-health-canvas", width: "460", height: "220", role: "img", "aria-label": "Круговой график калибровки и смещения центра левого и правого стиков" }),
+      el("canvas", { id: "health-stick-canvas", className: "fw2-health-canvas", width: "640", height: "250", role: "img", "aria-label": "Круговой график калибровки и смещения центра левого и правого стиков" }),
       el("hr", { className: "divider" }),
       el("h3", { textContent: "Safe Actuator Bench (только официальные 0x05 / 0x21 + Rumble)" }),
       el("div", { className: "btn-row wrap" }, [...benchBtns, btnReset]),

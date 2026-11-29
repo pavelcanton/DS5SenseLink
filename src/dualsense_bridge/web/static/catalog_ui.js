@@ -127,6 +127,7 @@
       $("cg-title").value = "";
       $("cg-exe").value = "";
       $("cg-notes").value = "";
+      details.open = false;
       renderCatalogStatus(res.status);
       await refreshAllCatalogViews();
       window.DSB.showAlert(`Игра «${res.game.title}» добавлена и сразу активна для авто-детекта.`);
@@ -197,6 +198,7 @@
         notes: $("cm-notes").value.trim(),
       });
       ["cm-name", "cm-repo", "cm-api-url", "cm-page-url", "cm-sha", "cm-notes"].forEach((id) => { $(id).value = ""; });
+      details.open = false;
       renderCatalogStatus(res.status);
       await refreshAllCatalogViews();
       window.DSB.showAlert(`Мод «${res.mod.name}» добавлен в Mod Hub.`);

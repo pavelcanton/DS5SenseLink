@@ -3,7 +3,7 @@
   color-scheme: dark;
   --ov-bg: rgba(6, 10, 20, 0.86);
   --ov-panel: rgba(12, 19, 34, 0.86);
-  --ov-border: rgba(125, 211, 252, 0.34);
+  --ov-border: rgba(125, 211, 252, 0.56);
   --ov-text: #f8fafc;
   --ov-muted: #a3b5cc;
   --ov-cyan: #56ccf2;
@@ -87,13 +87,18 @@ html, body {
   font-size: 0.7rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  border: 1px solid rgba(148, 163, 184, 0.5);
-  background: rgba(12, 19, 34, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.72);
+  background: rgba(12, 19, 34, 0.92);
 }
-.pill-ok { border-color: rgba(16, 185, 129, 0.68); color: #6ee7b7; }
-.pill-warn { border-color: rgba(245, 158, 11, 0.7); color: #fde68a; }
-.pill-accent { border-color: rgba(86, 204, 242, 0.68); color: #bae6fd; }
+.pill-ok { border-color: rgba(16, 185, 129, 0.78); color: #6ee7b7; }
+.pill-warn { border-color: rgba(245, 158, 11, 0.78); color: #fde68a; }
+.pill-accent { border-color: rgba(86, 204, 242, 0.78); color: #bae6fd; }
 .pill-info { color: #e2e8f0; }
+#ov-conn[data-conn="usb"] { border-color: rgba(52, 211, 153, 0.78); color: #6ee7b7; }
+#ov-conn[data-conn="bluetooth"] { border-color: rgba(96, 165, 250, 0.8); color: #93c5fd; }
+#ov-conn[data-conn="mock"] { border-color: rgba(196, 181, 253, 0.76); color: #ddd6fe; }
+#ov-conn[data-conn="yield"] { border-color: rgba(245, 158, 11, 0.78); color: #fde68a; }
+#ov-conn[data-conn="offline"] { border-color: rgba(248, 113, 113, 0.78); color: #fca5a5; }
 
 .hud-body {
   display: flex;
@@ -112,7 +117,7 @@ html, body {
 
 .hud-section {
   background: var(--ov-panel);
-  border: 1px solid rgba(98, 122, 158, 0.58);
+  border: 1px solid rgba(122, 152, 192, 0.78);
   border-radius: 10px;
   padding: 0.48rem 0.62rem;
 }
@@ -121,7 +126,7 @@ html, body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
 }
 
 .sec-head {
@@ -138,6 +143,7 @@ html, body {
   font-weight: 700;
   letter-spacing: 0.05em;
   color: var(--ov-muted);
+  white-space: nowrap;
 }
 
 .sec-mono {
@@ -148,8 +154,9 @@ html, body {
 }
 
 #ov-gyro-val {
-  width: 16ch;
-  max-width: 16ch;
+  width: auto;
+  min-width: 9ch;
+  max-width: 15ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -189,10 +196,18 @@ progress {
 progress::-webkit-progress-bar { background: rgba(6, 10, 20, 0.94); }
 progress.bar-l2::-webkit-progress-value { background: linear-gradient(90deg, #0060d6, #56ccf2); }
 progress.bar-r2::-webkit-progress-value { background: linear-gradient(90deg, #e11d48, #fb7185); }
-progress.bar-vcm::-webkit-progress-value { background: linear-gradient(90deg, #0060d6, #56ccf2, #10b981, #f59e0b); }
+progress.bar-vcm::-webkit-progress-value {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 7px, rgba(5, 8, 17, 0.36) 7px 9px),
+    linear-gradient(90deg, #0060d6, #56ccf2, #10b981, #f59e0b);
+}
 progress.bar-l2::-moz-progress-bar { background: #56ccf2; }
 progress.bar-r2::-moz-progress-bar { background: #fb7185; }
-progress.bar-vcm::-moz-progress-bar { background: #10b981; }
+progress.bar-vcm::-moz-progress-bar {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 7px, rgba(5, 8, 17, 0.36) 7px 9px),
+    linear-gradient(90deg, #0060d6, #56ccf2, #10b981, #f59e0b);
+}
 
 .ov-canvas {
   display: block;
@@ -201,15 +216,17 @@ progress.bar-vcm::-moz-progress-bar { background: #10b981; }
   margin-top: 0.35rem;
   border-radius: 6px;
   background: rgba(5, 8, 17, 0.84);
-  border: 1px solid rgba(91, 114, 148, 0.6);
+  border: 1px solid rgba(122, 152, 192, 0.72);
 }
 
 .ov-gyro-canvas {
   display: block;
   width: 110px;
   height: 110px;
+  margin: auto 0;
   border-radius: 50%;
   background: rgba(5, 8, 17, 0.84);
+  border: 1px solid rgba(122, 152, 192, 0.72);
 }
 
 .hidden, [hidden] { display: none; }
@@ -220,13 +237,38 @@ body.compact .hud-shell {
   gap: 0.35rem;
 }
 body.compact .ov-canvas {
-  aspect-ratio: 320 / 72;
-  width: auto;
-  max-width: 204px;
-  max-height: 46px;
+  width: 100%;
+  max-width: none;
+  height: 46px;
+  aspect-ratio: auto;
 }
 body.compact .ov-gyro-canvas { width: 78px; height: 78px; }
 body.compact .hud-game { font-size: 0.78rem; }
+
+@media (forced-colors: active) {
+  .hud-shell, .hud-section, .hud-pill, .ov-canvas, .ov-gyro-canvas, progress {
+    border-color: CanvasText;
+    box-shadow: none;
+    backdrop-filter: none;
+    text-shadow: none;
+  }
+  .hud-shell { border-width: 2px; }
+  #ov-conn[data-conn="usb"], #ov-conn[data-conn="bluetooth"], #ov-conn[data-conn="mock"] {
+    border-color: Highlight;
+  }
+  .ws-dot {
+    border: 2px solid CanvasText;
+    forced-color-adjust: none;
+  }
+  .ws-dot.dot-ok {
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+  .ws-dot.dot-warn {
+    border-color: CanvasText;
+    background-color: CanvasText;
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

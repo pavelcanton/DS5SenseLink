@@ -15,6 +15,7 @@ let csrfTokenPromise = null;
 let wsReconnectTimer = null;
 let wsReconnectAttempt = 0;
 let wsHasConnectedOnce = false;
+let wsTelemetryEpoch = 0;
 let lastConnected = null;
 let lastConnMode = null;
 let lastIsMock = true;
@@ -30,9 +31,12 @@ let lastLiveTriggers = { l2: 0, r2: 0 };
 let localTriggerPreview = null;
 
 function finiteNum(val, fallback = 0) {
+  if (val === null || val === undefined || val === "" || typeof val === "boolean") return fallback;
   const n = Number(val);
   return Number.isFinite(n) ? n : fallback;
 }
+
+const on = (id, ev, fn) => { const n = $(id); if (n) n.addEventListener(ev, fn); };
 
 function setText(el, value) {
   if (!el) return;
@@ -54,20 +58,15 @@ function dismissAlert() {
   const el = $("banner-alert");
   if (!el) return;
   el.classList.add("hidden");
-  setAttr(el, "role", "status");
-  setAttr(el, "aria-live", "polite");
   setText($("banner-alert-text"), "");
 }
 
 function showAlert(message, kind = "info") {
   const el = $("banner-alert");
   if (!el) return;
-  const textEl = $("banner-alert-text");
-  setAttr(el, "role", kind === "error" ? "alert" : "status");
-  setAttr(el, "aria-live", kind === "error" ? "assertive" : "polite");
-  setText(textEl || el, message);
   const cls = `alert ${kind === "error" ? "alert-error" : kind === "warn" ? "alert-warn" : ""}`.trim();
   setClass(el, cls);
+  setText($("banner-alert-text") || el, message);
 }
 
 async function parseJsonResponse(resp) {
@@ -185,7 +184,7 @@ function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview, fo
   if (!force && trigPanel && trigPanel.hidden) return;
   const lPts = Array.isArray(leftCurve) && leftCurve.length === 10 ? leftCurve : Array(10).fill(0);
   const rPts = Array.isArray(rightCurve) && rightCurve.length === 10 ? rightCurve : Array(10).fill(0);
-  const nextKey = JSON.stringify([lPts, rPts, preview, lastLiveTriggers.l2, lastLiveTriggers.r2]);
+  const nextKey = JSON.stringify([lPts, rPts, preview, lastLiveTriggers.l2, lastLiveTriggers.r2, window.devicePixelRatio || 1]);
   if (!force && nextKey === lastCurveKey) return;
   lastCurveKey = nextKey;
 
@@ -218,10 +217,11 @@ function renderSvgController(inp, out, connected) {
   if (svg) svg.classList.toggle("disconnected", !connected);
   setAttr($("svg-l2-fill"), "width", Math.round((Math.max(0, Math.min(255, finiteNum(inp.l2))) / 255) * 76));
   setAttr($("svg-r2-fill"), "width", Math.round((Math.max(0, Math.min(255, finiteNum(inp.r2))) / 255) * 76));
-  setAttr($("svg-ls-dot"), "cx", 155 + Math.round((finiteNum(inp.lx, 128) - 128) / 8));
-  setAttr($("svg-ls-dot"), "cy", 160 + Math.round((finiteNum(inp.ly, 128) - 128) / 8));
-  setAttr($("svg-rs-dot"), "cx", 285 + Math.round((finiteNum(inp.rx, 128) - 128) / 8));
-  setAttr($("svg-rs-dot"), "cy", 160 + Math.round((finiteNum(inp.ry, 128) - 128) / 8));
+  const stick = (v) => Math.max(0, Math.min(255, finiteNum(v, 128)));
+  setAttr($("svg-ls-dot"), "cx", 155 + Math.round((stick(inp.lx) - 128) / 8));
+  setAttr($("svg-ls-dot"), "cy", 160 + Math.round((stick(inp.ly) - 128) / 8));
+  setAttr($("svg-rs-dot"), "cx", 285 + Math.round((stick(inp.rx) - 128) / 8));
+  setAttr($("svg-rs-dot"), "cy", 160 + Math.round((stick(inp.ry) - 128) / 8));
 
   const rgb = Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3 ? out.lightbar_rgb : [0, 112, 243];
   const hexColor = rgbToHex(rgb[0], rgb[1], rgb[2]);
@@ -324,23 +324,25 @@ function renderAudioSnapshot(audio) {
   setText($("m-live-bt"), live.bt_packets_sent || 0);
 
   const mic = audio.mic_telemetry || {};
-  setText($("m-mic-in"), `${mic.input_rms_db ?? "—"} dB`);
-  setText($("m-mic-out"), `${mic.output_rms_db ?? "—"} dB`);
-  setText($("m-mic-gain"), `${mic.gate_gain_db ?? "—"} dB`);
-  setText($("m-mic-peak"), mic.peak_level ?? "—");
+  const fmtDb = (v) => { const n = finiteNum(v, NaN); return Number.isFinite(n) ? `${n} dB` : "—"; };
+  setText($("m-mic-in"), fmtDb(mic.input_rms_db));
+  setText($("m-mic-out"), fmtDb(mic.output_rms_db));
+  setText($("m-mic-gain"), fmtDb(mic.gate_gain_db));
+  const micPeak = finiteNum(mic.peak_level, NaN);
+  setText($("m-mic-peak"), Number.isFinite(micPeak) ? micPeak : "—");
   setText($("mic-gate-badge"), mic.gate_open ? "Gate: OPEN" : "Gate: Closed (-30 dB)");
 }
 
 function renderBatteryPill(inp, connected) {
   const pill = $("pill-battery");
   if (!connected) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); return; }
-  const pct = inp.battery_percent;
+  const pct = finiteNum(inp.battery_percent, NaN);
   const st = inp.battery_status || "discharging";
   if (st === "error") { setText(pill, "Батарея: ошибка"); setClass(pill, "pill pill-error"); }
-  else if (st === "unknown" || pct === undefined || pct === null) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); }
-  else if (st === "charging") { setText(pill, `Батарея: ${pct}% ⚡`); setClass(pill, "pill pill-accent"); }
-  else if (st === "full") { setText(pill, `Батарея: ${pct}% (полная)`); setClass(pill, "pill pill-ok"); }
-  else { setText(pill, `Батарея: ${pct}%`); setClass(pill, Number(pct) <= 15 ? "pill pill-warn" : "pill pill-ok"); }
+  else if (st === "unknown" || !Number.isFinite(pct)) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); }
+  else if (st === "charging") { setText(pill, `Батарея: ${Math.round(pct)}% ⚡`); setClass(pill, "pill pill-accent"); }
+  else if (st === "full") { setText(pill, `Батарея: ${Math.round(pct)}% (полная)`); setClass(pill, "pill pill-ok"); }
+  else { setText(pill, `Батарея: ${Math.round(pct)}%`); setClass(pill, pct <= 15 ? "pill pill-warn" : "pill pill-ok"); }
 }
 
 function renderDeviceMeta(dev) {
@@ -444,7 +446,9 @@ function renderSnapshot(snap) {
 
   announceConnectionTransitions(connected, connMode);
   renderConnectionAndYieldStatus(connected, connMode, arb, isMock);
-  setText($("pill-source"), `Слой: ${arb.active_source || "DEFAULT"} (${arb.label || ""})`);
+  const srcName = String(arb.active_source || "DEFAULT").trim() || "DEFAULT";
+  const srcLbl = String(arb.label || "").trim();
+  setText($("pill-source"), !srcLbl || srcLbl.toLowerCase() === srcName.toLowerCase() ? `Слой: ${srcName}` : `Слой: ${srcName} (${srcLbl})`);
   renderBatteryPill(inp, connected);
   setText($("device-mode-badge"), dev.product_name || "DualSense");
   renderDeviceMeta(dev);
@@ -452,13 +456,15 @@ function renderSnapshot(snap) {
 
   renderSvgController(inp, out, connected);
   setText($("m-tx"), out.tx_count ?? 0);
-  setText($("m-triggers"), `${inp.l2 ?? 0} / ${inp.r2 ?? 0}`);
-  const gyro = Array.isArray(inp.gyro) ? inp.gyro : [0, 0, 0];
+  const safeL2 = Math.round(Math.max(0, Math.min(255, finiteNum(inp.l2))));
+  const safeR2 = Math.round(Math.max(0, Math.min(255, finiteNum(inp.r2))));
+  setText($("m-triggers"), `${safeL2} / ${safeR2}`);
+  const gyro = Array.isArray(inp.gyro) ? inp.gyro.slice(0, 3).map((n) => Math.round(finiteNum(n))) : [0, 0, 0];
   setText($("m-gyro"), gyro.join(", "));
   setText($("m-game"), arb.active_game || arb.foreground_exe || "—");
   setText($("wire-hex"), out.last_wire_hex || "—");
 
-  lastLiveTriggers = { l2: finiteNum(inp.l2), r2: finiteNum(inp.r2) };
+  lastLiveTriggers = { l2: safeL2, r2: safeR2 };
   lastAppliedCurves = {
     left: out.left_curve || Array(10).fill(0),
     right: out.right_curve || Array(10).fill(0),
@@ -527,6 +533,7 @@ function connectWebSocket() {
   }
   window.DSB.ws = ws;
   ws.addEventListener("open", () => {
+    if (window.DSB.ws !== ws) return;
     const isReconnect = wsHasConnectedOnce;
     wsHasConnectedOnce = true;
     wsReconnectAttempt = 0;
@@ -534,19 +541,22 @@ function connectWebSocket() {
     setClass($("pill-ws"), "pill pill-ok");
     if (isReconnect) {
       window.DSB.csrfToken = null;
-      apiJson("/api/state").then((snap) => renderSnapshot(snap)).catch(() => {});
+      const reqEpoch = wsTelemetryEpoch;
+      apiJson("/api/state").then((snap) => { if (wsTelemetryEpoch === reqEpoch) renderSnapshot(snap); }).catch(() => {});
     }
   });
   ws.addEventListener("message", (evt) => {
+    if (window.DSB.ws !== ws) return;
     try {
       const msg = JSON.parse(evt.data);
-      if (msg.type === "telemetry" && msg.data) renderSnapshot(msg.data);
+      if (msg.type === "telemetry" && msg.data) { wsTelemetryEpoch += 1; renderSnapshot(msg.data); }
     } catch (_err) {
       // ignore non-JSON pong
     }
   });
   ws.addEventListener("close", () => {
-    if (window.DSB.ws === ws) window.DSB.ws = null;
+    if (window.DSB.ws !== ws) return;
+    window.DSB.ws = null;
     scheduleWsReconnect();
   });
 }
@@ -662,44 +672,40 @@ function wireConnectionAndOutputControls() {
     }
   };
   ["conn-sim-mode", "conn-auto-profile", "conn-force-override", "conn-rdr2-direct-yield"]
-    .forEach((id) => $(id).addEventListener("change", syncPolicy));
+    .forEach((id) => on(id, "change", syncPolicy));
 
-  $("btn-apply-output").addEventListener("click", safeButtonAction("btn-apply-output", async () => {
+  on("btn-apply-output", "click", safeButtonAction("btn-apply-output", async () => {
     await apiJson("/api/output", "POST", {
-      lightbar_rgb: hexToRgb($("inp-rgb").value),
-      motor_left: Number($("inp-rumble-l").value),
-      motor_right: Number($("inp-rumble-r").value),
-      player_leds: Number($("inp-pled").value),
-      mute_led: Number($("inp-mute-led").value),
-      preserve_audio_haptics: $("inp-preserve-haptics").checked,
+      lightbar_rgb: hexToRgb($("inp-rgb").value), motor_left: Number($("inp-rumble-l").value),
+      motor_right: Number($("inp-rumble-r").value), player_leds: Number($("inp-pled").value),
+      mute_led: Number($("inp-mute-led").value), preserve_audio_haptics: $("inp-preserve-haptics").checked,
     });
     showAlert("Выходные параметры отправлены на контроллер.");
   }));
-  $("btn-stop-rumble").addEventListener("click", safeButtonAction("btn-stop-rumble", async () => {
-    $("inp-rumble-l").value = "0";
-    $("inp-rumble-r").value = "0";
-    setText($("lbl-rumble-l"), "0");
-    setText($("lbl-rumble-r"), "0");
+  on("btn-stop-rumble", "click", safeButtonAction("btn-stop-rumble", async () => {
+    $("inp-rumble-l").value = "0"; $("inp-rumble-r").value = "0";
+    setText($("lbl-rumble-l"), "0"); setText($("lbl-rumble-r"), "0");
     if (typeof window.DSB.syncRangeFill === "function") {
-      window.DSB.syncRangeFill($("inp-rumble-l"));
-      window.DSB.syncRangeFill($("inp-rumble-r"));
+      window.DSB.syncRangeFill($("inp-rumble-l")); window.DSB.syncRangeFill($("inp-rumble-r"));
     }
     await apiJson("/api/output", "POST", { motor_left: 0, motor_right: 0 });
     showAlert("Rumble остановлен.");
   }));
-  $("btn-clear-manual").addEventListener("click", safeButtonAction("btn-clear-manual", async () => {
+  on("btn-clear-manual", "click", safeButtonAction("btn-clear-manual", async () => {
     await apiJson("/api/output", "POST", { clear_override: true });
+    const fresh = await apiJson("/api/state").catch(() => null);
+    if (fresh) { renderSnapshot(fresh); if (typeof window.DSB.syncOutputControls === "function") window.DSB.syncOutputControls(fresh.output || {}); }
     showAlert("Manual-переопределения очищены.");
   }));
-  ["mock-l2", "mock-r2", "mock-lx", "mock-ly"].forEach((id) => $(id).addEventListener("input", scheduleMockSend));
+  ["mock-l2", "mock-r2", "mock-lx", "mock-ly"].forEach((id) => on(id, "input", scheduleMockSend));
 }
 
 function wireAudioControls() {
-  $("btn-live-start").addEventListener("click", safeButtonAction("btn-live-start", async () => {
+  on("btn-live-start", "click", safeButtonAction("btn-live-start", async () => {
     const st = await apiJson("/api/audio/live/start", "POST", { sink_mode: $("live-sink-mode").value });
     showAlert(`Live Audio-to-Haptics запущен (режим: ${st.sink_mode}).`);
   }));
-  $("btn-live-stop").addEventListener("click", safeButtonAction("btn-live-stop", async () => {
+  on("btn-live-stop", "click", safeButtonAction("btn-live-stop", async () => {
     await apiJson("/api/audio/live/stop", "POST", {});
     showAlert("Live Audio-to-Haptics остановлен.");
   }));
@@ -713,32 +719,41 @@ function wireAudioControls() {
       ? `4-ch PCM: ${res.burst.pcm_4ch_bytes}B, VCM RMS: ${res.burst.vcm_rms_left}/${res.burst.vcm_rms_right}`
       : "Параметры Audio-to-Haptics обновлены.");
   });
-  $("btn-hap-save").addEventListener("click", sendHaptics("btn-hap-save", false));
-  $("btn-hap-burst").addEventListener("click", sendHaptics("btn-hap-burst", true));
+  on("btn-hap-save", "click", sendHaptics("btn-hap-save", false));
+  on("btn-hap-burst", "click", sendHaptics("btn-hap-burst", true));
+
+  const syncMicHyst = (moved) => {
+    const op = $("mic-open"), cl = $("mic-close");
+    if (!op || !cl) return;
+    const ov = finiteNum(op.value, -38), cv = finiteNum(cl.value, -44);
+    if (cv > ov) {
+      const tgt = moved === "open" ? cl : op;
+      tgt.value = String(moved === "open" ? ov : cv);
+      setText($(moved === "open" ? "lbl-mic-close" : "lbl-mic-open"), tgt.value);
+      if (typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(tgt);
+    }
+  };
+  on("mic-open", "input", () => syncMicHyst("open"));
+  on("mic-close", "input", () => syncMicHyst("close"));
 
   const runMicTest = (btnId, signalMode) => safeButtonAction(btnId, async () => {
+    syncMicHyst("open");
     const res = await apiJson("/api/audio/mic-dsp", "POST", {
       enabled: true, hpf_cutoff_hz: Number($("mic-hpf").value),
       open_threshold_db: Number($("mic-open").value), close_threshold_db: Number($("mic-close").value),
       boost_db: Number($("mic-boost").value), run_test_signal: true, signal_mode: signalMode,
     });
-    if (res.test) {
-      showAlert(`Mic DSP (${signalMode}): gate_open=${res.test.telemetry.gate_open}, out=${res.test.telemetry.output_rms_db} dB`);
-    }
+    if (res.test) showAlert(`Mic DSP (${signalMode}): gate_open=${res.test.telemetry.gate_open}, out=${res.test.telemetry.output_rms_db} dB`);
   });
-  $("btn-mic-speech").addEventListener("click", runMicTest("btn-mic-speech", "speech_plus_rumble"));
-  $("btn-mic-noise").addEventListener("click", runMicTest("btn-mic-noise", "quiet_noise"));
+  on("btn-mic-speech", "click", runMicTest("btn-mic-speech", "speech_plus_rumble"));
+  on("btn-mic-noise", "click", runMicTest("btn-mic-noise", "quiet_noise"));
 }
 
 function wireCoreControls() {
   wireTabNavigation();
-  const dismissBtn = $("btn-dismiss-alert");
-  if (dismissBtn) dismissBtn.addEventListener("click", dismissAlert);
+  on("btn-dismiss-alert", "click", dismissAlert);
   document.addEventListener("keydown", (evt) => {
-    if (evt.key === "Escape") {
-      const alertEl = $("banner-alert");
-      if (alertEl && !alertEl.classList.contains("hidden")) dismissAlert();
-    }
+    if (evt.key === "Escape") { const a = $("banner-alert"); if (a && !a.classList.contains("hidden")) dismissAlert(); }
   });
   [
     ["inp-rumble-l", "lbl-rumble-l"], ["inp-rumble-r", "lbl-rumble-r"], ["inp-pled", "lbl-pled"],
@@ -750,17 +765,11 @@ function wireCoreControls() {
     ["hap-gain", "lbl-hap-gain"], ["hap-rumble", "lbl-hap-rumble"], ["mic-hpf", "lbl-mic-hpf"],
     ["mic-open", "lbl-mic-open"], ["mic-close", "lbl-mic-close"], ["mic-boost", "lbl-mic-boost"],
     ["tel-sim-spd", "lbl-tel-spd"], ["tel-sim-rpm", "lbl-tel-rpm"], ["tel-sim-brk", "lbl-tel-brk"],
-  ].forEach(([i, l]) => {
-    const el = $(i);
-    if (el) el.addEventListener("input", () => { setText($(l), el.value); });
-  });
+  ].forEach(([i, l]) => on(i, "input", () => setText($(l), $(i).value)));
   wireConnectionAndOutputControls();
   wireAudioControls();
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && (!window.DSB.ws || window.DSB.ws.readyState === WebSocket.CLOSED)) {
-      wsReconnectAttempt = 0;
-      connectWebSocket();
-    }
+    if (!document.hidden && (!window.DSB.ws || window.DSB.ws.readyState === WebSocket.CLOSED)) { wsReconnectAttempt = 0; connectWebSocket(); }
   });
 }
 

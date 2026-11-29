@@ -39,13 +39,24 @@
     return sel;
   }
 
+  function safeNum(v, fb = 0) {
+    if (window.DSB && typeof window.DSB.safeNum === "function") return window.DSB.safeNum(v, fb);
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") return fb;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fb;
+  }
+
+  function clampByte(v) {
+    return Math.max(0, Math.min(255, Math.round(safeNum(v, 0))));
+  }
+
   function formatFeedbackByte(val) {
-    const n = Number(val || 0) & 0xff;
+    const n = clampByte(val) & 0xff;
     return `0x${n.toString(16).toUpperCase().padStart(2, "0")}`;
   }
 
   function getCanvasBounds() {
-    return { w: LOGICAL_W, h: LOGICAL_H, l: 38, r: 16, t: 24, b: 32, pw: LOGICAL_W - 54, ph: LOGICAL_H - 56 };
+    return { w: LOGICAL_W, h: LOGICAL_H, l: 38, r: 16, t: 30, b: 32, pw: LOGICAL_W - 54, ph: LOGICAL_H - 62 };
   }
 
   function syncZonesToLabInput(notifyPreview) {
@@ -56,7 +67,11 @@
     const modeSel = $("trig-mode");
     if (modeSel && (activeMode === "feedback" || activeMode === "vibration") && modeSel.value !== activeMode) {
       modeSel.value = activeMode;
-      if (typeof window.DSB.syncTriggerLabModeUi === "function") window.DSB.syncTriggerLabModeUi();
+      if (window.DSB && typeof window.DSB.enforceTriggerBounds === "function") window.DSB.enforceTriggerBounds();
+      if (window.DSB && typeof window.DSB.syncTriggerLabModeUi === "function") window.DSB.syncTriggerLabModeUi();
+      if (window.DSB && typeof window.DSB.syncAllRangeFills === "function") {
+        window.DSB.syncAllRangeFills($("tab-triggers") || document);
+      }
     }
     if (notifyPreview && window.DSB && typeof window.DSB.setLocalTriggerPreview === "function") {
       window.DSB.setLocalTriggerPreview({ side: activeSide, curve: zones.map((z) => z / MAX_FORCE) });
@@ -84,7 +99,7 @@
     const series = side === activeSide
       ? zones.map((v) => v / MAX_FORCE)
       : (Array.isArray(liveCurves[side]) && liveCurves[side].length === ZONE_COUNT ? liveCurves[side] : Array(ZONE_COUNT).fill(0));
-    return Math.max(0, Math.min(1, Number(series[lo] || 0) * (1 - t) + Number(series[hi] || 0) * t));
+    return Math.max(0, Math.min(1, safeNum(series[lo], 0) * (1 - t) + safeNum(series[hi], 0) * t));
   }
 
   function drawPainterCanvas() {
@@ -156,7 +171,7 @@
       if (force > 0) {
         ctx.fillStyle = "#e2e8f0";
         ctx.font = "bold 10px ui-monospace, Consolas, monospace";
-        ctx.fillText(String(force), x + colW / 2 - 3, Math.max(b.t + 11, barY - 8));
+        ctx.fillText(String(force), x + colW / 2 - 3, Math.max(22, barY - 6));
       }
     }
 
@@ -206,7 +221,7 @@
       ctx.beginPath();
       applied.forEach((v, idx) => {
         const px = b.l + (idx + 0.5) * colW;
-        const py = b.t + b.ph - Math.max(0, Math.min(1, Number(v || 0))) * b.ph;
+        const py = b.t + b.ph - Math.max(0, Math.min(1, safeNum(v, 0))) * b.ph;
         if (idx === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       });
@@ -214,15 +229,14 @@
       ctx.restore();
     }
 
-    // Live L2 & R2 travel needles with intersection dots & anti-collision tags (hidden when idle <= 0)
-    const l2Raw = Math.max(0, Math.min(255, Number(liveInput.l2 || 0)));
-    const r2Raw = Math.max(0, Math.min(255, Number(liveInput.r2 || 0)));
+    // Live L2 & R2 travel needles with curve intersection dots (tags live in dedicated top status strip)
+    const l2Raw = clampByte(liveInput.l2);
+    const r2Raw = clampByte(liveInput.r2);
     const l2Ratio = l2Raw / 255;
     const r2Ratio = r2Raw / 255;
     const l2X = b.l + l2Ratio * b.pw;
     const r2X = b.l + r2Ratio * b.pw;
-    const collide = l2Raw > 0 && r2Raw > 0 && Math.abs(l2X - r2X) < 30;
-    const drawTravel = (raw, ratio, x, side, color, label, tagY, flipLeft) => {
+    const drawTravel = (raw, ratio, x, side, color) => {
       if (raw <= 0) return;
       ctx.save();
       ctx.strokeStyle = color;
@@ -230,18 +244,40 @@
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.t + b.ph); ctx.stroke();
       const iy = b.t + b.ph - sampleZoneEnvelope(ratio, side) * b.ph;
       ctx.beginPath(); ctx.arc(x, iy, 3.6, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
-      ctx.font = "bold 9px ui-monospace, Consolas, monospace";
-      const tx = flipLeft ? Math.max(b.l + 2, x - 20) : Math.min(b.w - b.r - 18, Math.max(b.l + 2, x + 4));
-      ctx.fillText(label, tx, tagY);
       ctx.restore();
     };
-    drawTravel(l2Raw, l2Ratio, l2X, "left", "#56ccf2", "L2", b.t + 10, false);
-    drawTravel(r2Raw, r2Ratio, r2X, "right", "#fb7185", "R2", collide ? b.t + 22 : b.t + 10, collide && r2X < l2X);
+    drawTravel(l2Raw, l2Ratio, l2X, "left", "#56ccf2");
+    drawTravel(r2Raw, r2Ratio, r2X, "right", "#fb7185");
 
-    // Header band & bottom legend
+    // Dedicated non-colliding top status strip (left: feedback bytes, right: live L2/R2 pills)
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "10px ui-monospace, Consolas, monospace";
-    ctx.fillText(`L2 fb:${formatFeedbackByte(liveInput.l2_feedback_status)} | R2 fb:${formatFeedbackByte(liveInput.r2_feedback_status)}`, b.l, 14);
+    ctx.fillText(`L2 fb:${formatFeedbackByte(liveInput.l2_feedback_status)} | R2 fb:${formatFeedbackByte(liveInput.r2_feedback_status)}`, b.l, 13);
+    let pillRight = b.w - b.r;
+    const drawTopPill = (raw, ratio, tag, textCol, borderCol) => {
+      if (raw <= 0) return;
+      const label = `${tag}:${Math.round(ratio * 100)}%`;
+      ctx.save();
+      ctx.font = "bold 9px ui-monospace, Consolas, monospace";
+      const tw = typeof ctx.measureText === "function" ? ctx.measureText(label).width : label.length * 5.6;
+      const pw = Math.max(40, Math.ceil(tw + 10));
+      const px = pillRight - pw;
+      pillRight = px - 5;
+      ctx.fillStyle = "rgba(7, 12, 24, 0.92)";
+      ctx.strokeStyle = borderCol;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (typeof ctx.roundRect === "function") ctx.roundRect(px, 2, pw, 14, 4);
+      else ctx.rect(px, 2, pw, 14);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = textCol;
+      ctx.fillText(label, px + 5, 13);
+      ctx.restore();
+    };
+    drawTopPill(r2Raw, r2Ratio, "R2", "#fda4af", "#fb7185");
+    drawTopPill(l2Raw, l2Ratio, "L2", "#7dd3fc", "#56ccf2");
+
     ctx.fillStyle = "#94a3b8";
     ctx.font = "10px system-ui";
     ctx.fillText(`Зона ${focusedZone}: сила ${zones[focusedZone]}/8 · Drag/←→/↑↓/0–8`, b.l, b.h - 4);
@@ -251,7 +287,9 @@
     const emit = () => {
       statusDebounceTimer = null;
       const st = $("painter-status");
-      const base = `Сторона ${activeSide.toUpperCase()} · Зона ${focusedZone} = ${zones[focusedZone]}/8 · L2:${liveInput.l2} (${formatFeedbackByte(liveInput.l2_feedback_status)}) · R2:${liveInput.r2} (${formatFeedbackByte(liveInput.r2_feedback_status)})`;
+      const l2Safe = clampByte(liveInput.l2);
+      const r2Safe = clampByte(liveInput.r2);
+      const base = `Сторона ${activeSide.toUpperCase()} · Зона ${focusedZone} = ${zones[focusedZone]}/8 · L2:${l2Safe} (${formatFeedbackByte(liveInput.l2_feedback_status)}) · R2:${r2Safe} (${formatFeedbackByte(liveInput.r2_feedback_status)})`;
       window.DSB.setText(st, extra ? `${base} · ${extra}` : base);
     };
     if (statusDebounceTimer !== null) {
@@ -512,17 +550,30 @@
       const pA = (window.DSB.presets || {})[selA.value];
       const pB = (window.DSB.presets || {})[selB.value];
       if (!pA || !pB) throw new Error("Выберите оба пресета A (L2) и B (R2).");
-      await window.DSB.apiJson("/api/triggers", "POST", { side: "left", trigger: pA });
-      await window.DSB.apiJson("/api/triggers", "POST", { side: "right", trigger: pB });
+      const results = await Promise.allSettled([
+        window.DSB.apiJson("/api/triggers", "POST", { side: "left", trigger: pA }),
+        window.DSB.apiJson("/api/triggers", "POST", { side: "right", trigger: pB }),
+      ]);
+      const errs = results
+        .filter((r) => r.status === "rejected")
+        .map((r) => (r.reason && r.reason.message) || String(r.reason));
+      if (errs.length) throw new Error(errs.join("; "));
       if (typeof window.DSB.setLocalTriggerPreview === "function") window.DSB.setLocalTriggerPreview(null);
       window.DSB.showAlert(`A/B тест: L2=${selA.value} (${pA.mode}) · R2=${selB.value} (${pB.mode}).`);
     };
     btnAbApply.addEventListener("click", window.DSB.safeButtonAction(btnAbApply, applyPair));
     btnAbSwap.addEventListener("click", window.DSB.safeButtonAction(btnAbSwap, async () => {
-      const tmp = selA.value;
-      selA.value = selB.value;
-      selB.value = tmp;
-      await applyPair();
+      const prevA = selA.value;
+      const prevB = selB.value;
+      selA.value = prevB;
+      selB.value = prevA;
+      try {
+        await applyPair();
+      } catch (err) {
+        selA.value = prevA;
+        selB.value = prevB;
+        throw err;
+      }
     }));
 
     const srcSel = makeSelect("recipe-export-source", [["__inline__", "Текущие триггеры (Inline)"]], "Источник экспорта рецепта");
@@ -648,10 +699,10 @@
     const inp = snap.input || {};
     const out = snap.output || {};
     liveInput = {
-      l2: inp.l2 || 0,
-      r2: inp.r2 || 0,
-      l2_feedback_status: inp.l2_feedback_status || 0,
-      r2_feedback_status: inp.r2_feedback_status || 0,
+      l2: clampByte(inp.l2),
+      r2: clampByte(inp.r2),
+      l2_feedback_status: clampByte(inp.l2_feedback_status),
+      r2_feedback_status: clampByte(inp.r2_feedback_status),
     };
     liveCurves = {
       left: out.left_curve || Array(10).fill(0),

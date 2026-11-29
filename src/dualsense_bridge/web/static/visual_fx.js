@@ -21,8 +21,14 @@
   let lastHaloKey = "";
   let hydratedInitial = false;
 
+  function safeNum(v, fb = 0) {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") return fb;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fb;
+  }
+
   function clampByte(v) {
-    return Math.max(0, Math.min(255, Math.round(Number(v) || 0)));
+    return Math.max(0, Math.min(255, Math.round(safeNum(v, 0))));
   }
 
   function rgbToHexClamped(r, g, b) {
@@ -39,20 +45,23 @@
 
   function syncCanvasDpr(canvas, logicalW, logicalH) {
     if (!canvas) return null;
-    const dpr = Math.min(2.5, Math.max(1, Number(window.devicePixelRatio) || 1));
-    const targetW = Math.round(logicalW * dpr);
-    const targetH = Math.round(logicalH * dpr);
+    const dpr = Math.max(1, safeNum(window.devicePixelRatio, 1));
+    const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
+    const cssW = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : logicalW;
+    const scale = Math.min(2.5, Math.max(dpr, cssW / Math.max(1, logicalW)));
+    const targetW = Math.round(logicalW * scale);
+    const targetH = Math.round(logicalH * scale);
     if (canvas.width !== targetW) canvas.width = targetW;
     if (canvas.height !== targetH) canvas.height = targetH;
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
     return ctx;
   }
 
   function plotSeriesEnhanced(ctx, b, pts, stroke, fillTop, fillMid, dashed) {
     const coords = pts.map((v, idx) => {
-      const clamped = Math.max(0, Math.min(1, Number(v) || 0));
+      const clamped = Math.max(0, Math.min(1, safeNum(v, 0)));
       return [b.l + (b.pw * idx) / 9, b.h - b.b - clamped * b.ph, clamped];
     });
     ctx.save();
@@ -103,7 +112,7 @@
     const h = 190;
     const ctx = syncCanvasDpr(canvas, w, h);
     if (!ctx) return;
-    const b = { w, h, l: 34, r: 16, t: 18, b: 32, pw: w - 50, ph: h - 50 };
+    const b = { w, h, l: 34, r: 16, t: 18, b: 36, pw: w - 50, ph: h - 54 };
     ctx.clearRect(0, 0, w, h);
 
     // Precision grid & WCAG 2.2 AA #94a3b8 axis labels (7.29:1)
@@ -122,7 +131,7 @@
       ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
       ctx.fillStyle = "#94a3b8";
-      ctx.fillText(String(z), x - 3, b.h - b.b + 13);
+      ctx.fillText(String(z), x - 3, b.h - b.b + 12);
     }
 
     plotSeriesEnhanced(ctx, b, lPts, "#56ccf2", "rgba(86, 204, 242, 0.32)", "rgba(0, 96, 214, 0.12)", false);
@@ -131,31 +140,56 @@
       plotSeriesEnhanced(ctx, b, preview.curve, preview.side === "left" ? "#bae6fd" : "#fecdd3", null, null, true);
     }
 
-    // Live L2 / R2 travel cursor needles
-    const drawNeedle = (raw, color, tag, tagY) => {
-      const n = Math.max(0, Math.min(255, Number(raw) || 0));
-      if (n <= 0) return;
-      const ratio = n / 255;
-      const x = b.l + ratio * b.pw;
+    // Live L2 / R2 travel cursor needles with dark rounded pill backdrops & collision offset
+    const l2Raw = Math.max(0, Math.min(255, safeNum(liveL2, 0)));
+    const r2Raw = Math.max(0, Math.min(255, safeNum(liveR2, 0)));
+    const l2X = b.l + (l2Raw / 255) * b.pw;
+    const r2X = b.l + (r2Raw / 255) * b.pw;
+    const needlesClose = l2Raw > 0 && r2Raw > 0 && Math.abs(l2X - r2X) < 52;
+    const drawNeedle = (raw, x, color, borderColor, tag, pillY) => {
+      if (raw <= 0) return;
+      const text = `${tag}:${Math.round((raw / 255) * 100)}%`;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.8;
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
-      ctx.fillStyle = color;
       ctx.font = "bold 9px ui-monospace, Consolas, monospace";
-      const tx = x > b.w - b.r - 46 ? x - 44 : x + 4;
-      ctx.fillText(`${tag}:${Math.round(ratio * 100)}%`, tx, tagY);
+      const tw = typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * 5.6;
+      const pillW = Math.max(38, Math.ceil(tw + 10));
+      const pillH = 14;
+      const px = Math.min(
+        b.w - b.r - pillW - 1,
+        Math.max(b.l + 1, x > b.w - b.r - pillW - 8 ? x - pillW - 4 : x + 4),
+      );
+      ctx.fillStyle = "rgba(7, 12, 24, 0.92)";
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (typeof ctx.roundRect === "function") ctx.roundRect(px, pillY, pillW, pillH, 4);
+      else ctx.rect(px, pillY, pillW, pillH);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.fillText(text, px + 5, pillY + 10);
       ctx.restore();
     };
-    drawNeedle(liveL2, "#7dd3fc", "L2", b.t + 10);
-    drawNeedle(liveR2, "#fda4af", "R2", b.t + 21);
+    drawNeedle(l2Raw, l2X, "#7dd3fc", "#56ccf2", "L2", b.t + 3);
+    drawNeedle(r2Raw, r2X, "#fda4af", "#fb7185", "R2", needlesClose ? b.t + 20 : b.t + 3);
 
+    // Legend swatch dots + accessible #94a3b8 caption with clean clearance below X-axis
+    const legY = b.h - 6;
+    ctx.fillStyle = "#56ccf2";
+    ctx.beginPath(); ctx.arc(b.l + 4, legY - 3.5, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fb7185";
+    ctx.beginPath(); ctx.arc(b.l + 30, legY - 3.5, 3, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = "#94a3b8";
-    ctx.font = "11px system-ui";
+    ctx.font = "10.5px system-ui";
+    ctx.fillText("L2", b.l + 10, legY);
+    ctx.fillText("R2", b.l + 36, legY);
     const lbl = preview
-      ? `L2 (Cyan) · R2 (Rose) · Пунктир: превью ${preview.side.toUpperCase()}`
-      : "L2 (Cyan) · R2 (Rose) — Сила 0..8 по 10 зонам хода (0..9)";
-    ctx.fillText(lbl, b.l, b.h - 4);
+      ? `· Пунктир: превью ${String(preview.side || "").toUpperCase()}`
+      : "— Сила 0..8 по 10 зонам хода (0..9)";
+    ctx.fillText(lbl, b.l + 54, legY);
   }
 
   function syncRangeFill(el) {
@@ -264,6 +298,31 @@
     svg.classList.toggle("rumble-active", rumbling);
   }
 
+  function syncOutputControls(out) {
+    if (!out || typeof out !== "object") return;
+    const active = document.activeElement;
+    const setVal = (id, val, lblId = null) => {
+      const el = $(id);
+      if (!el || active === el || val === undefined || val === null) return;
+      el.value = String(val);
+      if (lblId && window.DSB) window.DSB.setText($(lblId), el.value);
+      syncRangeFill(el);
+    };
+    const setChk = (id, val) => {
+      const el = $(id);
+      if (!el || active === el || typeof val !== "boolean") return;
+      el.checked = val;
+    };
+    if (Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3) {
+      setVal("inp-rgb", rgbToHexClamped(out.lightbar_rgb[0], out.lightbar_rgb[1], out.lightbar_rgb[2]));
+    }
+    setVal("inp-rumble-l", out.motor_left !== undefined ? clampByte(out.motor_left) : undefined, "lbl-rumble-l");
+    setVal("inp-rumble-r", out.motor_right !== undefined ? clampByte(out.motor_right) : undefined, "lbl-rumble-r");
+    setVal("inp-mute-led", out.mute_led);
+    setVal("inp-pled", out.player_leds, "lbl-pled");
+    setChk("inp-preserve-haptics", out.preserve_audio_haptics);
+  }
+
   function hydrateInitialControls(snap) {
     if (hydratedInitial || !snap) return;
     hydratedInitial = true;
@@ -280,13 +339,7 @@
       if (!el || active === el || typeof val !== "boolean") return;
       el.checked = val;
     };
-    const out = snap.output || {};
-    if (Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3) {
-      setVal("inp-rgb", rgbToHexClamped(out.lightbar_rgb[0], out.lightbar_rgb[1], out.lightbar_rgb[2]));
-    }
-    setVal("inp-mute-led", out.mute_led);
-    setVal("inp-pled", out.player_leds, "lbl-pled");
-    setChk("inp-preserve-haptics", out.preserve_audio_haptics);
+    syncOutputControls(snap.output || {});
 
     const audio = snap.audio || {};
     const hc = audio.haptics_config || {};
@@ -324,12 +377,14 @@
   }
 
   window.DSB = window.DSB || {};
+  window.DSB.safeNum = safeNum;
   window.DSB.syncCanvasDpr = syncCanvasDpr;
   window.DSB.drawForceCurveEnhanced = drawForceCurveEnhanced;
   window.DSB.syncRangeFill = syncRangeFill;
   window.DSB.syncAllRangeFills = syncAllRangeFills;
   window.DSB.syncA2tThresholdMarker = syncA2tThresholdMarker;
   window.DSB.syncTriggerLabModeUi = syncTriggerLabModeUi;
+  window.DSB.syncOutputControls = syncOutputControls;
 
   document.addEventListener("input", (evt) => {
     const target = evt.target;

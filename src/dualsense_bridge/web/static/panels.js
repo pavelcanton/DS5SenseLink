@@ -22,6 +22,15 @@
   let cachedModHubData = null;
   let lastDsxEventsKey = "";
   let dsxRunning = false;
+  let activeProfileId = "default";
+
+  const on = (id, ev, fn) => { const n = $(id); if (n) n.addEventListener(ev, fn); };
+  function safeNum(val, fb = 0) {
+    if (window.DSB && typeof window.DSB.safeNum === "function") return window.DSB.safeNum(val, fb);
+    if (val === null || val === undefined || val === "" || typeof val === "boolean") return fb;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fb;
+  }
 
   function safeAction(btnOrFn, maybeFn) {
     if (typeof btnOrFn === "function") {
@@ -140,10 +149,9 @@
   }
 
   function wireTriggerLabControls() {
-    $("trig-preset").addEventListener("change", () => {
+    on("trig-preset", "change", () => {
       const p = window.DSB.presets[$("trig-preset").value];
       if (!p) return;
-      // Set mode and apply mode slider bounds BEFORE writing values so HTML range clamping never corrupts preset.
       $("trig-mode").value = String(p.mode);
       setSliderBoundsForMode(String(p.mode));
       const fields = {
@@ -161,14 +169,14 @@
       $("trig-zones").value = Array.isArray(p.zones) ? p.zones.join(",") : "";
       updateLocalTriggerPreview();
     });
-    ["trig-side", "trig-mode"].forEach((id) => $(id).addEventListener("change", updateLocalTriggerPreview));
+    ["trig-side", "trig-mode"].forEach((id) => on(id, "change", updateLocalTriggerPreview));
     [
       "trig-pos", "trig-end", "trig-str", "trig-freq", "trig-snap",
       "trig-f1", "trig-f2", "trig-ampa", "trig-ampb", "trig-period", "trig-zones",
-    ].forEach((id) => $(id).addEventListener("input", updateLocalTriggerPreview));
-    enforceTriggerBounds();
+    ].forEach((id) => on(id, "input", updateLocalTriggerPreview));
+    if ($("trig-mode")) enforceTriggerBounds();
 
-    $("btn-apply-trigger").addEventListener("click", safeAction("btn-apply-trigger", async () => {
+    on("btn-apply-trigger", "click", safeAction("btn-apply-trigger", async () => {
       enforceTriggerBounds();
       const parsedZones = parseStrictZones($("trig-zones").value);
       if (parsedZones === false) throw new Error("10-Zone Curve требует ровно 10 целых чисел 0..8.");
@@ -187,14 +195,12 @@
       window.DSB.setLocalTriggerPreview(null);
       window.DSB.showAlert(`Триггер ${payload.side.toUpperCase()} обновлён (${payload.trigger.mode}).`);
     }));
-    $("btn-off-triggers").addEventListener("click", safeAction("btn-off-triggers", async () => {
+    on("btn-off-triggers", "click", safeAction("btn-off-triggers", async () => {
       const results = await Promise.allSettled([
         window.DSB.apiJson("/api/triggers", "POST", { side: "left", trigger: { mode: "off" } }),
         window.DSB.apiJson("/api/triggers", "POST", { side: "right", trigger: { mode: "off" } }),
       ]);
-      const errs = results
-        .filter((r) => r.status === "rejected")
-        .map((r) => (r.reason && r.reason.message) || String(r.reason));
+      const errs = results.filter((r) => r.status === "rejected").map((r) => (r.reason && r.reason.message) || String(r.reason));
       if (errs.length) throw new Error(errs.join("; "));
       window.DSB.setLocalTriggerPreview(null);
       window.DSB.showAlert("Оба триггера переведены в безопасный режим Off (0x05).");
@@ -202,32 +208,32 @@
   }
 
   function wireRecorderControls() {
-    $("btn-rec-start").addEventListener("click", safeAction("btn-rec-start", async () => {
+    on("btn-rec-start", "click", safeAction("btn-rec-start", async () => {
       await window.DSB.apiJson("/api/recorder/start", "POST", { name: $("rec-name").value || "lab_session" });
       window.DSB.showAlert("Запись Trigger Lab начата.");
     }));
-    $("btn-rec-stop").addEventListener("click", safeAction("btn-rec-stop", async () => {
+    on("btn-rec-stop", "click", safeAction("btn-rec-stop", async () => {
       const rec = await window.DSB.apiJson("/api/recorder/stop", "POST", {});
       $("rec-json-out").value = JSON.stringify(rec, null, 2);
       window.DSB.showAlert(`Запись остановлена (${rec.frames.length} кадров).`);
     }));
-    $("btn-rec-replay").addEventListener("click", safeAction("btn-rec-replay", async () => {
+    on("btn-rec-replay", "click", safeAction("btn-rec-replay", async () => {
       const res = await window.DSB.apiJson("/api/recorder/replay", "POST", { speed: 1.0 });
       window.DSB.showAlert(`Воспроизведено кадров: ${res.frames_played}`);
     }));
-    $("btn-rec-export").addEventListener("click", safeAction("btn-rec-export", async () => {
+    on("btn-rec-export", "click", safeAction("btn-rec-export", async () => {
       const rec = await window.DSB.apiJson("/api/recorder/export");
       $("rec-json-out").value = JSON.stringify(rec, null, 2);
       window.DSB.showAlert(`Экспортировано кадров: ${rec.frames.length}`);
     }));
-    $("btn-rec-import").addEventListener("click", safeAction("btn-rec-import", async () => {
+    on("btn-rec-import", "click", safeAction("btn-rec-import", async () => {
       const raw = $("rec-json-out").value.trim();
       if (!raw) throw new Error("Вставьте JSON записи или сначала нажмите «Экспорт JSON».");
-      const payload = await window.DSB.fetchWithCsrf("/api/recorder/import", (token) => {
-        const headers = { "Content-Type": "application/json" };
-        if (token) headers["X-CSRF-Token"] = token;
-        return { method: "POST", headers, body: raw };
-      });
+      const payload = await window.DSB.fetchWithCsrf("/api/recorder/import", (token) => ({
+        method: "POST",
+        headers: token ? { "Content-Type": "application/json", "X-CSRF-Token": token } : { "Content-Type": "application/json" },
+        body: raw,
+      }));
       window.DSB.showAlert(`Запись «${payload.data.name}» импортирована (${payload.data.frames.length} кадров).`);
     }));
   }
@@ -289,10 +295,10 @@
     const rpmMeter = $("meter-tel-rpm");
     const brkMeter = $("meter-tel-brk");
     const active = Boolean(f && f.is_race_on);
-    const rpm = active ? Math.max(0, Number(f.rpm || 0)) : 0;
-    const maxRpm = active ? Math.max(1000, Number(f.max_rpm || 8500)) : 8500;
+    const rpm = active ? Math.max(0, safeNum(f.rpm, 0)) : 0;
+    const maxRpm = active ? Math.max(1000, safeNum(f.max_rpm, 8500)) : 8500;
     const rpmRatio = active ? Math.min(1, rpm / maxRpm) : 0;
-    const brkRatio = active ? Math.min(1, Math.max(0, Number(f.brake || 0))) : 0;
+    const brkRatio = active ? Math.min(1, Math.max(0, safeNum(f.brake, 0))) : 0;
     window.DSB.setText($("m-tel-rpm-pct"), `${Math.round(rpmRatio * 100)}%`);
     window.DSB.setText($("m-tel-rpm-bar"), `${Math.round(rpm)} / ${Math.round(maxRpm)}`);
     window.DSB.setText($("m-tel-brk-pct"), `${Math.round(brkRatio * 100)}%`);
@@ -330,9 +336,13 @@
       window.DSB.setText($("m-tel-flags"), "—");
       return;
     }
-    window.DSB.setText($("m-tel-src"), `${f.source} (${f.format_tag || ""})`);
-    window.DSB.setText($("m-tel-spd"), `${Number(f.speed_kmh || 0).toFixed(1)} км/ч`);
-    window.DSB.setText($("m-tel-rpm"), `${Math.round(f.rpm || 0)} / G${f.gear ?? 0}`);
+    const fmtTag = String(f.format_tag || "").trim();
+    const srcName = String(f.source || "—").trim() || "—";
+    window.DSB.setText($("m-tel-src"), fmtTag ? `${srcName} · ${fmtTag}` : srcName);
+    window.DSB.setText($("m-tel-spd"), `${Math.max(0, safeNum(f.speed_kmh, 0)).toFixed(1)} км/ч`);
+    const gearNum = Math.round(safeNum(f.gear, 0));
+    const gearStr = gearNum < 0 ? "R" : gearNum === 0 ? "N" : `G${gearNum}`;
+    window.DSB.setText($("m-tel-rpm"), `${Math.round(Math.max(0, safeNum(f.rpm, 0)))} / ${gearStr}`);
     const flags = [];
     if (!f.is_race_on) flags.push("PAUSED");
     if (f.abs_active) flags.push("ABS");
@@ -383,34 +393,72 @@
     });
   }
 
+  function resolveActiveProfileId(snap) {
+    if (!snap || typeof snap !== "object") return activeProfileId;
+    const known = new Set((window.DSB.profiles || []).map((p) => p.id));
+    const arb = snap.arbitration || {};
+    const lbl = String(arb.label || "").trim();
+    if (lbl && (known.has(lbl) || arb.active_source === "DEFAULT")) return lbl;
+    const mp = snap.multi_pad;
+    if (mp && Array.isArray(mp.slots)) {
+      const idx = Math.round(safeNum(mp.active_slot, 0));
+      const slot = mp.slots.find((s) => s && Math.round(safeNum(s.slot_id, -1)) === idx) || mp.slots[0];
+      if (slot && slot.profile_id) return String(slot.profile_id);
+    }
+    return activeProfileId;
+  }
+
+  function syncActiveProfileHighlight(profId) {
+    if (profId) activeProfileId = String(profId);
+    const pList = $("profiles-list");
+    if (!pList) return;
+    Array.from(pList.children).forEach((item) => {
+      const pid = item.getAttribute("data-profile-id");
+      if (!pid) return;
+      const isAct = pid === activeProfileId;
+      window.DSB.setAttr(item, "data-active", isAct ? "true" : "false");
+      const badge = typeof item.querySelector === "function" ? item.querySelector(".profile-active-badge") : null;
+      if (badge) badge.classList.toggle("hidden", !isAct);
+    });
+  }
+
   async function loadProfilesAndGames() {
     const data = await window.DSB.apiJson("/api/profiles");
     window.DSB.profiles = data.profiles || [];
     window.DSB.presets = data.trigger_presets || {};
     window.DSB.games = data.games || [];
-    if (data.catalog_status && typeof window.DSB.renderCatalogStatus === "function") {
-      window.DSB.renderCatalogStatus(data.catalog_status);
-    }
+    if (data.catalog_status && typeof window.DSB.renderCatalogStatus === "function") window.DSB.renderCatalogStatus(data.catalog_status);
     const presetSel = $("trig-preset");
-    presetSel.replaceChildren(mk("option", "", "— выбрать пресет —"));
-    presetSel.firstChild.value = "";
-    Object.keys(window.DSB.presets).forEach((name) => {
-      const opt = mk("option", "", `${name} (${window.DSB.presets[name].mode})`);
-      opt.value = name;
-      presetSel.append(opt);
-    });
+    if (presetSel) {
+      presetSel.replaceChildren(mk("option", "", "— выбрать пресет —"));
+      presetSel.firstChild.value = "";
+      Object.keys(window.DSB.presets).forEach((name) => {
+        const opt = mk("option", "", `${name} (${window.DSB.presets[name].mode})`);
+        opt.value = name;
+        presetSel.append(opt);
+      });
+    }
     const pList = $("profiles-list");
-    pList.replaceChildren();
-    window.DSB.profiles.forEach((prof) => {
-      const btn = makeBtn("Активировать", "btn-primary");
-      btn.addEventListener("click", safeAction(btn, async () => {
-        await window.DSB.apiJson("/api/profiles/select", "POST", { profile_id: prof.id });
-        window.DSB.showAlert(`Профиль «${prof.name}» активирован.`);
-      }));
-      const head = mk("div", "list-item-head", "", [mk("strong", "", prof.name), btn]);
-      const desc = mk("p", "", `${prof.description} (L2: ${prof.left_trigger.mode}, R2: ${prof.right_trigger.mode})`);
-      pList.append(mk("div", "list-item", "", [head, desc]));
-    });
+    if (pList) {
+      pList.replaceChildren();
+      activeProfileId = resolveActiveProfileId(window.DSB.lastSnapshot);
+      window.DSB.profiles.forEach((prof) => {
+        const isAct = prof.id === activeProfileId;
+        const activeBadge = makeBadge("Активен", isAct ? "badge-ok profile-active-badge" : "badge-ok profile-active-badge hidden");
+        const btn = makeBtn("Активировать", "btn-secondary");
+        btn.addEventListener("click", safeAction(btn, async () => {
+          await window.DSB.apiJson("/api/profiles/select", "POST", { profile_id: prof.id });
+          syncActiveProfileHighlight(prof.id);
+          window.DSB.showAlert(`Профиль «${prof.name}» активирован.`);
+        }));
+        const head = mk("div", "list-item-head", "", [mk("strong", "", prof.name), mk("div", "header-actions", "", [activeBadge, btn])]);
+        const desc = mk("p", "", `${prof.description} (L2: ${prof.left_trigger.mode}, R2: ${prof.right_trigger.mode})`);
+        const item = mk("div", "list-item", "", [head, desc]);
+        item.setAttribute("data-profile-id", prof.id);
+        item.setAttribute("data-active", isAct ? "true" : "false");
+        pList.append(item);
+      });
+    }
     renderGamesList();
     window.dispatchEvent(new CustomEvent("dsb:profiles-loaded", { detail: data }));
   }
@@ -638,15 +686,15 @@
   }
 
   function wireTelemetryAndGamesControls() {
-    $("btn-tel-start").addEventListener("click", safeAction("btn-tel-start", async () => {
+    on("btn-tel-start", "click", safeAction("btn-tel-start", async () => {
       renderTelemetrySnapshot(await window.DSB.apiJson("/api/telemetry/start", "POST", {}));
       window.DSB.showAlert("Приёмники гоночной телеметрии запущены (Forza/F1/AC/AC EVO/BeamNG).");
     }));
-    $("btn-tel-stop").addEventListener("click", safeAction("btn-tel-stop", async () => {
+    on("btn-tel-stop", "click", safeAction("btn-tel-stop", async () => {
       renderTelemetrySnapshot(await window.DSB.apiJson("/api/telemetry/stop", "POST", {}));
       window.DSB.showAlert("Телеметрия остановлена, триггеры отпущены.");
     }));
-    $("btn-tel-sim-send").addEventListener("click", safeAction("btn-tel-sim-send", async () => {
+    on("btn-tel-sim-send", "click", safeAction("btn-tel-sim-send", async () => {
       const res = await window.DSB.apiJson("/api/telemetry/simulate", "POST", {
         source: $("tel-sim-source").value, is_race_on: true,
         speed_kmh: Number($("tel-sim-spd").value), rpm: Number($("tel-sim-rpm").value),
@@ -656,62 +704,53 @@
       renderTelemetrySnapshot(res.status);
       window.DSB.showAlert(`Симулирован кадр ${res.frame.source}: ${res.frame.speed_kmh} км/ч.`);
     }));
-    $("btn-tel-sim-pause").addEventListener("click", safeAction("btn-tel-sim-pause", async () => {
-      const res = await window.DSB.apiJson("/api/telemetry/simulate", "POST", {
-        source: $("tel-sim-source").value, is_race_on: false,
-      });
+    on("btn-tel-sim-pause", "click", safeAction("btn-tel-sim-pause", async () => {
+      const res = await window.DSB.apiJson("/api/telemetry/simulate", "POST", { source: $("tel-sim-source").value, is_race_on: false });
       renderTelemetrySnapshot(res.status);
       window.DSB.showAlert("Отправлен IsRaceOn=0: триггеры автоматически сброшены.");
     }));
-    $("games-search").addEventListener("input", renderGamesList);
-    $("games-mode-filter").addEventListener("change", renderGamesList);
-    $("btn-scan-games").addEventListener("click", safeAction("btn-scan-games", scanInstalledGames));
+    on("games-search", "input", renderGamesList);
+    on("games-mode-filter", "change", renderGamesList);
+    on("btn-scan-games", "click", safeAction("btn-scan-games", scanInstalledGames));
   }
 
   function wireModHubControls() {
-    $("mods-tier-filter").addEventListener("change", () => { if (cachedModHubData) renderModCatalogList(); });
-    $("btn-mods-refresh").addEventListener("click", safeAction("btn-mods-refresh", loadModHub));
-    $("btn-mods-select-rdr2").addEventListener("click", () => {
+    on("mods-tier-filter", "change", () => { if (cachedModHubData) renderModCatalogList(); });
+    on("btn-mods-refresh", "click", safeAction("btn-mods-refresh", loadModHub));
+    on("btn-mods-select-rdr2", "click", () => {
       const validIds = new Set((window.DSB.mods || []).map((m) => m.id));
       RDR2_PRESET_IDS.forEach((id) => { if (!validIds.size || validIds.has(id)) selectedMods.add(id); });
-      if (cachedModHubData) renderModCatalogList();
-      else updateSelectedBadge();
+      if (cachedModHubData) renderModCatalogList(); else updateSelectedBadge();
     });
-    $("btn-mods-clear-sel").addEventListener("click", () => {
+    on("btn-mods-clear-sel", "click", () => {
       selectedMods.clear();
-      if (cachedModHubData) renderModCatalogList();
-      else updateSelectedBadge();
+      if (cachedModHubData) renderModCatalogList(); else updateSelectedBadge();
     });
-    $("btn-mods-download").addEventListener("click", safeAction("btn-mods-download", async () => {
+    on("btn-mods-download", "click", safeAction("btn-mods-download", async () => {
       if (!selectedMods.size) throw new Error("Отметьте галочками хотя бы один мод.");
       const res = await window.DSB.apiJson("/api/mods/download", "POST", {
         mod_ids: Array.from(selectedMods), nexus_api_key: $("mods-nexus-key").value.trim() || null,
       });
-      const okN = (res.staged || []).length;
-      const errN = (res.errors || []).length;
-      window.DSB.showAlert(
-        `Скачано: ${okN}, ошибок: ${errN}${errN ? ` (${res.errors[0].error})` : ""}`,
-        errN > 0 && okN === 0 ? "warn" : "info",
-      );
+      const okN = (res.staged || []).length, errN = (res.errors || []).length;
+      window.DSB.showAlert(`Скачано: ${okN}, ошибок: ${errN}${errN ? ` (${res.errors[0].error})` : ""}`, errN > 0 && okN === 0 ? "warn" : "info");
       await loadModHub();
     }));
-    $("btn-zip-upload").addEventListener("click", safeAction("btn-zip-upload", async () => {
+    on("btn-zip-upload", "click", safeAction("btn-zip-upload", async () => {
       const fileInp = $("zip-file-input");
       if (!fileInp.files || !fileInp.files.length) throw new Error("Выберите .zip файл.");
-      const modId = $("zip-mod-id").value;
+      const modId = ($("zip-mod-id").value || "").trim();
+      if (!modId) throw new Error("Выберите ID мода для привязки архива.");
       const file = fileInp.files[0];
       const payload = await window.DSB.fetchWithCsrf("/api/mods/upload-zip", (token) => {
-        const form = new FormData();
-        form.append("mod_id", modId);
-        form.append("file", file);
+        const form = new FormData(); form.append("mod_id", modId); form.append("file", file);
         return { method: "POST", headers: token ? { "X-CSRF-Token": token } : {}, body: form };
       });
+      fileInp.value = "";
       window.DSB.showAlert(`Архив ${payload.data.filename} проверен и сохранён (SHA-256: ${payload.data.sha256.slice(0, 12)}…).`);
       await loadModHub();
     }));
-    $("btn-mod-install").addEventListener("click", safeAction("btn-mod-install", async () => {
-      const modId = $("install-mod-id").value;
-      const targetDir = $("install-target-dir").value.trim();
+    on("btn-mod-install", "click", safeAction("btn-mod-install", async () => {
+      const modId = $("install-mod-id").value, targetDir = $("install-target-dir").value.trim();
       if (!modId || !targetDir) throw new Error("Укажите подготовленный .zip мод и папку игры.");
       const res = await window.DSB.apiJson("/api/mods/install", "POST", { mod_id: modId, target_dir: targetDir });
       window.DSB.showAlert(`Мод ${res.mod_id} установлен (новых: ${res.created_files.length}, бэкап: ${res.backed_up_files.length}).`);
@@ -725,34 +764,29 @@
       $("dsx-reply-out").textContent = JSON.stringify(res, null, 2);
       renderDsxStats(res.stats);
     });
-    $("btn-dsx-weapon").addEventListener("click", sendDsx("btn-dsx-weapon", { instructions: [{ type: 1, parameters: [0, 2, 16, 2, 5, 7] }] }));
-    $("btn-dsx-rgb").addEventListener("click", sendDsx("btn-dsx-rgb", { instructions: [{ type: 2, parameters: [0, 168, 85, 247] }] }));
-    $("btn-dsx-rumble").addEventListener("click", sendDsx("btn-dsx-rumble", { instructions: [{ type: 8, parameters: [0, 200, 120] }] }));
-    $("btn-dsx-status").addEventListener("click", sendDsx("btn-dsx-status", { instructions: [{ type: 11, parameters: [0] }] }));
-    $("btn-dsx-reset").addEventListener("click", sendDsx("btn-dsx-reset", { instructions: [{ type: 7, parameters: [0] }] }));
-    $("btn-dsx-firewall").addEventListener("click", sendDsx("btn-dsx-firewall", { instructions: [{ type: 1, parameters: [0, 2, 12, 0xFE, 1, 2] }] }));
-    $("btn-run-doctor").addEventListener("click", safeAction("btn-run-doctor", loadDoctor));
-    $("guide-serial-input").addEventListener("input", () => {
-      window.DSB.setText($("guide-serial-result"), decodeDualSenseSerial($("guide-serial-input").value));
-    });
+    on("btn-dsx-weapon", "click", sendDsx("btn-dsx-weapon", { instructions: [{ type: 1, parameters: [0, 2, 16, 2, 5, 7] }] }));
+    on("btn-dsx-rgb", "click", sendDsx("btn-dsx-rgb", { instructions: [{ type: 2, parameters: [0, 168, 85, 247] }] }));
+    on("btn-dsx-rumble", "click", sendDsx("btn-dsx-rumble", { instructions: [{ type: 8, parameters: [0, 200, 120] }] }));
+    on("btn-dsx-status", "click", sendDsx("btn-dsx-status", { instructions: [{ type: 11, parameters: [0] }] }));
+    on("btn-dsx-reset", "click", sendDsx("btn-dsx-reset", { instructions: [{ type: 7, parameters: [0] }] }));
+    on("btn-dsx-firewall", "click", sendDsx("btn-dsx-firewall", { instructions: [{ type: 1, parameters: [0, 2, 12, 0xFE, 1, 2] }] }));
+    on("btn-run-doctor", "click", safeAction("btn-run-doctor", loadDoctor));
+    on("guide-serial-input", "input", () => window.DSB.setText($("guide-serial-result"), decodeDualSenseSerial($("guide-serial-input").value)));
   }
 
+  window.addEventListener("dsb:snapshot", (evt) => {
+    if (evt && evt.detail) syncActiveProfileHighlight(resolveActiveProfileId(evt.detail));
+  });
+
   window.addEventListener("DOMContentLoaded", async () => {
-    window.DSB.renderTelemetrySnapshot = renderTelemetrySnapshot;
-    window.DSB.renderDsxStats = renderDsxStats;
-    window.DSB.reloadProfilesAndGames = loadProfilesAndGames;
-    window.DSB.reloadModHub = loadModHub;
-    window.DSB.reloadBuyersGuide = loadBuyersGuide;
-    window.DSB.shouldKeepDisabled = (btn) => Boolean(btn && DSX_BTN_IDS.has(btn.id) && !dsxRunning);
-    wireTriggerLabControls();
-    wireRecorderControls();
-    wireTelemetryAndGamesControls();
-    wireModHubControls();
-    wireDsxDoctorAndGuideControls();
+    Object.assign(window.DSB, {
+      renderTelemetrySnapshot, renderDsxStats, enforceTriggerBounds,
+      reloadProfilesAndGames: loadProfilesAndGames, reloadModHub: loadModHub, reloadBuyersGuide: loadBuyersGuide,
+      shouldKeepDisabled: (btn) => Boolean(btn && DSX_BTN_IDS.has(btn.id) && !dsxRunning),
+    });
+    wireTriggerLabControls(); wireRecorderControls(); wireTelemetryAndGamesControls(); wireModHubControls(); wireDsxDoctorAndGuideControls();
     const results = await Promise.allSettled([loadProfilesAndGames(), loadModHub(), loadBuyersGuide(), loadDoctor()]);
-    const errs = results
-      .filter((r) => r.status === "rejected")
-      .map((r) => (r.reason && r.reason.message) || String(r.reason));
+    const errs = results.filter((r) => r.status === "rejected").map((r) => (r.reason && r.reason.message) || String(r.reason));
     if (errs.length) window.DSB.showAlert(`Ошибка загрузки панелей: ${errs[0]}`, "error");
   });
 })();
