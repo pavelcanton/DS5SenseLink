@@ -581,10 +581,10 @@ class LiveAudioHapticsWorker:
             if self._is_stale_gen_locked(gen) or self._paused or self._vcm_post_mixer is None:
                 return None
             post_mix = self._vcm_post_mixer
-        silent_480 = [(0.0, 0.0)] * 480
-        mixed = _apply_vcm_post_mixer(post_mix, silent_480)
-        if mixed is not silent_480 and any(a or b for a, b in mixed):
-            return silent_480, mixed
+        silent = [(0.0, 0.0)] * BT_HAPTICS_CHUNK_FRAMES
+        mixed = _apply_vcm_post_mixer(post_mix, silent)
+        if mixed is not silent and any(a or b for a, b in mixed):
+            return silent, mixed
         return None
     def _process_batch(
         self, stereo: list[tuple[float, float]], mode: ResolvedSinkMode,

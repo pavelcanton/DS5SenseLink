@@ -546,10 +546,13 @@ def test_fw3_rest_security_validation_query_404_and_503_matrix(tmp_path: pathlib
                 ("/api/audio/haptics", f'{{"crossover_hz": {big}}}'.encode()),
                 ("/api/audio/haptics", f'{{"haptics_gain": {big}}}'.encode()),
                 ("/api/audio/haptics", f'{{"rumble_vcm_gain": {big}}}'.encode()),
-                ("/api/audio/haptics", f'{{"speaker_passthrough_gain": {big}}}'.encode()),
                 ("/api/audio/haptics", f'{{"center_duck_strength": {big}}}'.encode()),
                 ("/api/audio/haptics", f'{{"transient_boost": {big}}}'.encode()),
-                ("/api/audio/mic-dsp", f'{{"noise_gate_db": {big}}}'.encode()),
+                ("/api/audio/mic-dsp", f'{{"hpf_cutoff_hz": {big}}}'.encode()),
+                ("/api/audio/mic-dsp", f'{{"open_threshold_db": {big}}}'.encode()),
+                ("/api/audio/mic-dsp", f'{{"close_threshold_db": {big}}}'.encode()),
+                ("/api/audio/mic-dsp", f'{{"closed_floor_db": {big}}}'.encode()),
+                ("/api/audio/mic-dsp", f'{{"boost_db": {big}}}'.encode()),
                 ("/api/telemetry/simulate", f'{{"speed_kmh": {big}}}'.encode()),
                 ("/api/audio/process-loopback", f'{{"target_pid": {big}}}'.encode()),
                 ("/api/controllers/active-slot", f'{{"slot_id": {big}}}'.encode()),
@@ -1302,10 +1305,10 @@ def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
         while time.monotonic() < deadline:
             st_now = eng.get_live_haptics_status()
             peak_seen = max(peak_seen, st_now.peak_left)
-            if peak_seen > 0.05 and st_now.frames_processed >= 480:
+            if peak_seen > 0.05 and st_now.frames_processed >= 512:
                 break
             time.sleep(0.003)
-        assert peak_seen > 0.05 and eng.get_live_haptics_status().frames_processed >= 480
+        assert peak_seen > 0.05 and eng.get_live_haptics_status().frames_processed >= 512
 
         # Phase C: pulse finishes -> silence meters reset back to 0.0
         deadline = time.monotonic() + 1.5
@@ -1316,6 +1319,55 @@ def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
     finally:
         eng.stop_live_haptics()
         asyncio.run(eng.stop())
+
+    # 4. bt_0x32 + empty [] silence + short pulse_ms=8.0 emits >= 1 full 64B TLV (0 stranded!)
+    class _BtStubSink:
+        def __init__(self) -> None:
+            self.primed = 0
+            self.packets: list[bytes] = []
+
+        def prime_bt_audio(self) -> bytes:
+            self.primed += 1
+            return b"\x32"
+
+        def send_bt_haptics(self, tlv_64b: bytes) -> bytes:
+            self.packets.append(tlv_64b)
+            return tlv_64b
+
+    bt_sink = _BtStubSink()
+    worker_bt = LiveAudioHapticsWorker(capture_factory=lambda: _EmptySilenceCapture())
+    mock_bt = MockDualSenseTransport(wire_mode="bluetooth")
+    mock_bt.open()
+    eng_bt = DualSenseWorkbenchEngine(
+        mock_bt, profile_dir=tmp_path / "empty_bt", live_haptics=worker_bt, explicit_mock=True
+    )
+    eng_bt.update_trigger_detents_config(
+        {"enabled": True, "detent_positions": [96], "strength": 0.9, "pulse_ms": 8.0}
+    )
+    worker_bt.start(sink_mode="bt_0x32", connection_mode="bluetooth", bt_sink=bt_sink)
+    try:
+        # Wait for BT worker to become active & primed; idle silence emits 0 packets
+        deadline = time.monotonic() + 1.5
+        while bt_sink.primed < 1:
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        time.sleep(0.03)
+        assert worker_bt.get_status().bt_packets_sent == 0 and bt_sink.packets == []
+
+        # Single short 8.0 ms detent click must emit >= 1 full 64-byte BT 0x32 packet (0 pending!)
+        eng_bt.set_mock_input(l2=140, r2=0)
+        eng_bt.tick(poll_game=False, now=30.0)
+        deadline = time.monotonic() + 1.5
+        while worker_bt.get_status().bt_packets_sent < 1:
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        st_bt = worker_bt.get_status()
+        assert st_bt.bt_packets_sent >= 1 and len(bt_sink.packets) >= 1
+        assert all(len(pkt) == 64 for pkt in bt_sink.packets)
+        assert len(worker_bt._bt_pending) == 0
+    finally:
+        worker_bt.stop()
+        asyncio.run(eng_bt.stop())
 
 
 @pytest.mark.integration
