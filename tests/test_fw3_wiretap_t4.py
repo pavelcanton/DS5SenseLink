@@ -8,6 +8,7 @@ import math
 import pathlib
 import random
 import threading
+import time
 from typing import Any, cast
 
 import pytest
@@ -621,6 +622,28 @@ class TestBridgeWiretap:
         assert _scrub_wiretap_text("peer [fe80::aa:bb:cc:dd:ee:ff]:6969") == "peer <ip>"
         assert _scrub_wiretap_text("peer ::1:2:3:4:5:6:7 done") == "peer <ip> done"
         assert _scrub_wiretap_text('open "~/My Secret/key.pem" ok') == 'open "<path>" ok'
+        # Colon-adjacent MACs MUST scrub cleanly (regression guard for Round 2 P1)
+        assert _scrub_wiretap_text("AA:BB:CC:DD:EE:FF: disconnected") == "<mac>: disconnected"
+        assert _scrub_wiretap_text("peer:AA:BB:CC:DD:EE:FF") == "peer:<mac>"
+        assert _scrub_wiretap_text("bt:AA:BB:CC:DD:EE:FF") == "bt:<mac>"
+        assert _scrub_wiretap_text("AA-BB-CC-DD-EE-FF: disconnected") == "<mac>: disconnected"
+        assert _scrub_wiretap_text("mac:AA:BB:CC:DD:EE:FF") == "<mac>"
+        assert _scrub_wiretap_text("mac=AA:BB:CC:DD:EE:FF") == "<mac>"
+
+        # Hot-path throughput oracle: 100x 32-diff HID outputs + get_events(100) without regex stall
+        perf_wt = BridgeWiretap(max_events=100, enabled=True)
+        perf_wt.record_hid_output(bytes([0x02] + [0] * 47), wire_mode="usb", now=0.0)
+        t0 = time.perf_counter()
+        for idx in range(1, 101):
+            val = idx & 0xFF
+            perf_wt.record_hid_output(
+                bytes([0x02] + [val] * 40 + [0] * 7), wire_mode="usb", now=float(idx)
+            )
+        events_100 = perf_wt.get_events(limit=100)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert len(events_100) == 100
+        assert all(e["details"]["truncated"] is True for e in events_100)
+        assert elapsed_ms < 150.0, f"Hot-path wiretap stall: {elapsed_ms:.1f} ms (>= 150 ms)"
 
         # Direct WiretapEvent construction MUST scrub summary AND details strings!
         direct_pii = WiretapEvent(
