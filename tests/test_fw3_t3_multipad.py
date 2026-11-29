@@ -366,10 +366,12 @@ def test_hotplug_slot_stability_overflow_and_primary_promotion() -> None:
 
 def test_max_slots_one_never_opens_secondary_handles() -> None:
     opened: list[DeviceInfo] = []
-    hub = MultiControllerHub(
-        max_slots=1,
-        transport_factory=lambda info: (opened.append(info), _FakeTransport(info))[1],
-    )
+
+    def _track(info: DeviceInfo) -> _FakeTransport:
+        opened.append(info)
+        return _FakeTransport(info)
+
+    hub = MultiControllerHub(max_slots=1, transport_factory=_track)
     p0, p1 = _make_dev(0), _make_dev(1)
     hub.update_primary_slot(device_info=p0, connected=True, input_state=None, profile_id="default")
     snaps = hub.sync_discovered_devices([p0, p1])
@@ -440,11 +442,13 @@ def test_yield_mode_closes_all_secondary_handles_and_restores_exact_slots() -> N
     snaps_empty_p = hub.sync_discovered_devices([], yield_active=True)
     assert snaps_empty_p[0].connected is False
 
-    # After close_all(), preferred slots still restore p2->2 and p3->3 on re-sync!
+    # close_all() performs full clean teardown (clears _pref_slots so fresh sync starts at Slot 1!)
     hub.close_all()
+    assert hub._pref_slots == {}
     snaps = hub.sync_discovered_devices([p1, p3, p2], primary_device_path=p1.path)
+    assert snaps[1].device_key == compute_device_key(p3.path)
     assert snaps[2].device_key == compute_device_key(p2.path)
-    assert snaps[3].device_key == compute_device_key(p3.path)
+    assert snaps[3].device_key == ""
     hub.close_all()
 
 
@@ -968,7 +972,7 @@ def test_opcode_firewall_and_wire_audio_haptics_coexistence() -> None:
     for bad_op in (0xFC, 0xFD, 0xFE, 0x01, 0x02, 0x06, 0x11, 0x12):
         with pytest.raises(UnsafeTriggerOpcodeError):
             hub_u.apply_slot_output(1, OutputCommand(left_trigger=_RogueTrigger(raw_opcode=bad_op)))
-    assert TriggerOpcode.BOW == 0x22
+    assert int(TriggerOpcode.BOW) == 0x22
     hub.close_all()
     hub_u.close_all()
 
@@ -1114,3 +1118,474 @@ def test_strict_input_validation_all_boundaries() -> None:
         0, True, "", "", 0, "usb", False, 0, "unknown", 0x04, "default", None
     )
     assert isinstance(snap, ControllerSlotSnapshot)
+
+
+# =============================================================================
+# 10. ROUND 1 AUDIT REGRESSION SUITE (P0 / P1 / P2 HARD-ORACLE VERIFICATION)
+# =============================================================================
+
+
+def test_non_oserror_in_open_and_close_never_wedges_slots() -> None:
+    p0, p1, p2, p3 = (_make_dev(i) for i in range(4))
+
+    # (a) RuntimeError during Slot 1 open() must NOT wedge Slots 2 & 3!
+    boom_open = {"armed": True}
+
+    def factory_a(info: DeviceInfo) -> _FakeTransport:
+        tx = _FakeTransport(info)
+        if info.path == p1.path and boom_open["armed"]:
+            boom_open["armed"] = False
+
+            def _boom() -> None:
+                raise RuntimeError("non-Windows open boom")
+
+            tx.open = _boom  # type: ignore[method-assign]
+        return tx
+
+    hub_a = MultiControllerHub(transport_factory=factory_a)
+    with pytest.raises(RuntimeError, match="non-Windows open boom"):
+        hub_a.sync_discovered_devices([p0, p1, p2, p3], primary_device_path=p0.path)
+    assert hub_a._opening == {}
+    snaps_a = hub_a.sync_discovered_devices([p0, p1, p2, p3], primary_device_path=p0.path)
+    assert [s.connected for s in snaps_a[1:]] == [True, True, True]
+    hub_a.close_all()
+
+    # (b) UnsafeTriggerOpcodeError via profile_lookup on Slot 1 must close Slot 1 & not wedge Slot 2
+    use_bow = {"flag": True}
+    bow = TriggerEffect(mode="bow", position=1, end_position=6, strength=5, snap_force=6)
+    created_b: list[_FakeTransport] = []
+
+    def lookup_b(pid: str) -> OutputCommand:
+        del pid
+        if use_bow["flag"]:
+            return OutputCommand(right_trigger=bow, allow_unofficial_triggers=True)
+        return OutputCommand(lightbar_rgb=None)
+
+    def factory_b(info: DeviceInfo) -> _FakeTransport:
+        tx = _FakeTransport(info)
+        created_b.append(tx)
+        return tx
+
+    hub_b = MultiControllerHub(transport_factory=factory_b, profile_lookup=lookup_b)
+    with pytest.raises(UnsafeTriggerOpcodeError):
+        hub_b.sync_discovered_devices([p0, p1, p2], primary_device_path=p0.path)
+    assert created_b[0].close_count == 1
+    assert hub_b._opening == {}
+    use_bow["flag"] = False
+    snaps_b = hub_b.sync_discovered_devices([p0, p1, p2], primary_device_path=p0.path)
+    assert [s.connected for s in snaps_b[1:3]] == [True, True]
+    hub_b.close_all()
+
+    # (c) Non-OSError raised inside _close_all_safe(to_close) releases ALL unstarted reservations
+    tx_map_c: dict[str, _FakeTransport] = {}
+    hub_c = MultiControllerHub(
+        transport_factory=lambda info: tx_map_c.setdefault(info.path, _FakeTransport(info))
+    )
+    hub_c.sync_discovered_devices([p0, p1], primary_device_path=p0.path)
+
+    def _close_rt() -> None:
+        raise RuntimeError("close non-OS boom")
+
+    tx_map_c[p1.path].close = _close_rt  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="close non-OS boom"):
+        hub_c.sync_discovered_devices([p0, p2, p3], primary_device_path=p0.path)
+    assert hub_c._opening == {}
+    snaps_c = hub_c.sync_discovered_devices([p0, p2, p3], primary_device_path=p0.path)
+    assert [s.connected for s in snaps_c[1:3]] == [True, True]
+    hub_c.close_all()
+
+    # (d) Non-OSError inside _open_slot's finally close STILL releases self._opening token
+    def factory_d(info: DeviceInfo) -> _FakeTransport:
+        tx = _FakeTransport(info, fail_first_write=OSError("init write failed"))
+
+        def _bad_close() -> None:
+            raise RuntimeError("finally close boom")
+
+        tx.close = _bad_close  # type: ignore[method-assign]
+        return tx
+
+    hub_d = MultiControllerHub(transport_factory=factory_d)
+    with pytest.raises(RuntimeError, match="finally close boom"):
+        hub_d.sync_discovered_devices([p0, p1], primary_device_path=p0.path)
+    assert hub_d._opening == {}
+
+
+def test_vanish_and_promotion_mid_open_with_oserror_leaves_zero_ghost_state() -> None:
+    p0, p1 = _make_dev(0), _make_dev(1)
+
+    # (a) Vanished mid-open + OSError leaves NO ghost device_info, NO last_error, NO _pref_slots
+    started, release = threading.Event(), threading.Event()
+    tx_fail = _FakeTransport(
+        p1,
+        fail_open=OSError("Win32 error 1167"),
+        open_started=started,
+        open_release=release,
+    )
+    hub = MultiControllerHub(transport_factory=lambda _: tx_fail)
+    th = threading.Thread(
+        target=hub.sync_discovered_devices,
+        args=([p0, p1],),
+        kwargs={"primary_device_path": p0.path},
+    )
+    th.start()
+    assert started.wait(timeout=2.0)
+    hub.sync_discovered_devices([p0], primary_device_path=p0.path)
+    release.set()
+    th.join(timeout=3.0)
+    s1 = hub.get_status()["slots"][1]
+    assert s1["connected"] is False
+    assert s1["device_key"] == ""
+    assert s1["last_error"] is None
+    assert p1.path not in hub._pref_slots
+
+    # (b) Promoted to Slot 0 mid-open + OSError leaves Slot 1 completely clean
+    started2, release2 = threading.Event(), threading.Event()
+    tx_fail2 = _FakeTransport(
+        p1,
+        fail_open=OSError("Win32 error 31"),
+        open_started=started2,
+        open_release=release2,
+    )
+    hub2 = MultiControllerHub(transport_factory=lambda _: tx_fail2)
+    th2 = threading.Thread(
+        target=hub2.sync_discovered_devices,
+        args=([p0, p1],),
+        kwargs={"primary_device_path": p0.path},
+    )
+    th2.start()
+    assert started2.wait(timeout=2.0)
+    hub2.update_primary_slot(device_info=p1, connected=True, input_state=None, profile_id="default")
+    hub2.sync_discovered_devices([p1])
+    release2.set()
+    th2.join(timeout=3.0)
+    st2 = hub2.get_status()
+    assert st2["slots"][0]["device_key"] == compute_device_key(p1.path)
+    assert st2["slots"][1]["device_key"] == ""
+    assert st2["slots"][1]["last_error"] is None
+
+
+def test_poll_is_connected_oserror_stale_read_and_no_double_close() -> None:
+    p0, p1, p2 = _make_dev(0), _make_dev(1), _make_dev(2)
+
+    class _ExplodingIsConnTransport(_FakeTransport):
+        @property
+        def is_connected(self) -> bool:
+            raise OSError(f"status check failed on {self.device_info.path}")
+
+    tx1 = _ExplodingIsConnTransport(p1, inputs=[None])
+    tx2 = _FakeTransport(p2, inputs=[InputState(lx=99)])
+    hub = MultiControllerHub(
+        transport_factory=lambda info: tx1 if info.path == p1.path else tx2
+    )
+    hub.sync_discovered_devices([p0, p1, p2], primary_device_path=p0.path)
+    polled = hub.poll_secondary_inputs(timeout_ms=1)
+    assert list(polled) == [2]
+    assert polled[2].lx == 99
+    assert tx1.close_count == 1
+    assert hub.get_status()["slots"][1]["connected"] is False
+    assert hub.get_status()["slots"][1]["last_error"] is not None
+    hub.close_all()
+
+    # Stale read after concurrent swap must NOT return old InputState
+    r_start, r_rel = threading.Event(), threading.Event()
+    tx_old = _FakeTransport(
+        p1, inputs=[InputState(lx=250)], read_started=r_start, read_release=r_rel
+    )
+    tx_new = _FakeTransport(p2)
+    hub2 = MultiControllerHub(
+        transport_factory=lambda info: tx_old if info.path == p1.path else tx_new
+    )
+    hub2.sync_discovered_devices([p0, p1], primary_device_path=p0.path)
+    poll_out: dict[int, InputState] = {}
+
+    def _poll() -> None:
+        poll_out.update(hub2.poll_secondary_inputs(timeout_ms=1))
+
+    th = threading.Thread(target=_poll)
+    th.start()
+    assert r_start.wait(timeout=2.0)
+    hub2.sync_discovered_devices([p0, p2], primary_device_path=p0.path)
+    r_rel.set()
+    th.join(timeout=3.0)
+    assert poll_out == {}
+    assert hub2.get_status()["slots"][1]["device_key"] == compute_device_key(p2.path)
+    hub2.close_all()
+
+    # Detached transport failing read MUST NOT be double-closed!
+    e_start, e_rel = threading.Event(), threading.Event()
+    tx_det = _FakeTransport(
+        p1, fail_read=OSError("stale read fail"), read_started=e_start, read_release=e_rel
+    )
+    tx_rep = _FakeTransport(p2)
+    hub3 = MultiControllerHub(
+        transport_factory=lambda info: tx_det if info.path == p1.path else tx_rep
+    )
+    hub3.sync_discovered_devices([p0, p1], primary_device_path=p0.path)
+    th3 = threading.Thread(target=hub3.poll_secondary_inputs, args=(1,))
+    th3.start()
+    assert e_start.wait(timeout=2.0)
+    hub3.sync_discovered_devices([p0, p2], primary_device_path=p0.path)
+    assert tx_det.close_count == 1
+    e_rel.set()
+    th3.join(timeout=3.0)
+    assert tx_det.close_count == 1  # Not double-closed!
+    hub3.close_all()
+
+
+def test_pref_slots_bounded_across_churn_and_clean_close_all() -> None:
+    hub = MultiControllerHub(transport_factory=lambda info: _FakeTransport(info))
+    p0 = _make_dev(0)
+    for batch in range(15):
+        devs = [p0] + [_make_dev(100 + batch * 3 + k) for k in range(3)]
+        hub.sync_discovered_devices(devs, primary_device_path=p0.path)
+        assert len(hub._pref_slots) <= 3
+    hub.close_all()
+    assert hub._pref_slots == {}
+    solo = _make_dev(999)
+    snaps = hub.sync_discovered_devices([p0, solo], primary_device_path=p0.path)
+    assert snaps[1].device_key == compute_device_key(solo.path)
+    assert snaps[1].player_led_mask == SLOT_PLAYER_LED_MASKS[1]
+    assert snaps[2].device_key == "" and snaps[3].device_key == ""
+    hub.close_all()
+
+
+def test_yield_resume_during_stale_epoch_open_reopens_all_slots() -> None:
+    p0, p1, p2 = _make_dev(0), _make_dev(1), _make_dev(2)
+    started, release = threading.Event(), threading.Event()
+    stale_tx = _FakeTransport(p1, open_started=started, open_release=release)
+    first_p1 = {"flag": True}
+
+    def factory(info: DeviceInfo) -> _FakeTransport:
+        if info.path == p1.path and first_p1["flag"]:
+            first_p1["flag"] = False
+            return stale_tx
+        return _FakeTransport(info)
+
+    hub = MultiControllerHub(transport_factory=factory)
+    th = threading.Thread(
+        target=hub.sync_discovered_devices,
+        args=([p0, p1, p2],),
+        kwargs={"primary_device_path": p0.path},
+    )
+    th.start()
+    assert started.wait(timeout=2.0)
+
+    # Thread 2 runs yield_active=True -> yield_active=False while Thread 1 is blocked in epoch 0!
+    hub.sync_discovered_devices([p0, p1, p2], primary_device_path=p0.path, yield_active=True)
+    snaps = hub.sync_discovered_devices(
+        [p0, p1, p2], primary_device_path=p0.path, yield_active=False
+    )
+    assert snaps[1].connected is True
+    assert snaps[2].connected is True
+
+    release.set()
+    th.join(timeout=3.0)
+    assert stale_tx.close_count == 1
+    st = hub.get_status()
+    assert st["slots"][1]["connected"] is True
+    assert st["slots"][2]["connected"] is True
+    hub.close_all()
+
+
+def test_select_slot_profile_mid_open_toctou_sync() -> None:
+    p0, p1 = _make_dev(0), _make_dev(1)
+    first_send_started = threading.Event()
+    first_send_release = threading.Event()
+
+    class _SyncingSendTransport(_FakeTransport):
+        def send_output(self, command: OutputCommand) -> bytes:
+            if self.write_count == 0:
+                first_send_started.set()
+                assert first_send_release.wait(timeout=3.0)
+            return super().send_output(command)
+
+    tx1 = _SyncingSendTransport(p1)
+    hub = MultiControllerHub(transport_factory=lambda _: tx1)
+    th = threading.Thread(
+        target=hub.sync_discovered_devices,
+        args=([p0, p1],),
+        kwargs={"primary_device_path": p0.path},
+    )
+    th.start()
+    assert first_send_started.wait(timeout=2.0)
+
+    # Profile changes while initial send_output("default") is in flight!
+    snap_mid = hub.select_slot_profile(1, "fps_shooter")
+    assert snap_mid.connected is False and snap_mid.profile_id == "fps_shooter"
+    first_send_release.set()
+    th.join(timeout=3.0)
+
+    # Hardware MUST have received fps_shooter before commit!
+    assert len(tx1.sent_commands) == 2
+    assert tx1.sent_commands[-1].right_trigger is not None
+    assert tx1.sent_commands[-1].right_trigger.mode == "weapon"
+    assert hub.get_status()["slots"][1]["connected"] is True
+    assert hub.get_status()["slots"][1]["profile_id"] == "fps_shooter"
+    hub.close_all()
+
+    # Rapid profile churn on all 3 passes terminates via bounded 3-pass fallback and commits
+    profiles = ["fps_shooter", "racing_sim", "melee_souls"]
+
+    class _ChurnProfileTransport(_FakeTransport):
+        def send_output(self, command: OutputCommand) -> bytes:
+            res = super().send_output(command)
+            if profiles:
+                hub_b.select_slot_profile(1, profiles.pop(0))
+            return res
+
+    tx_b = _ChurnProfileTransport(p1)
+    hub_b = MultiControllerHub(transport_factory=lambda _: tx_b)
+    snaps_b = hub_b.sync_discovered_devices([p0, p1], primary_device_path=p0.path)
+    assert snaps_b[1].connected is True
+    assert tx_b.write_count == 3
+    hub_b.close_all()
+
+
+def test_zero_pii_bypasses_enriched_device_info_and_product_name_hygiene() -> None:
+    # (a) Exhaustive PII bypass suite WITHOUT sensitive_tokens!
+    bypasses: list[tuple[str, tuple[str, ...]]] = [
+        (r"Open C:\Users\John Doe\AppData\Local\Temp\hid.log failed", ("john", "doe", "hid.log")),
+        (
+            r"Load C:\Program Files (x86)\Sony\PlayStation\hid.dll failed",
+            ("program files", "sony", "hid.dll"),
+        ),
+        (r"Read C:\Users\Jane(admin)\Desktop\secret.cfg failed", ("jane", "admin", "secret.cfg")),
+        (
+            r"Copy \\fileserver\User Shares\John Doe\dump.bin failed",
+            ("fileserver", "user shares", "john", "dump.bin"),
+        ),
+        ("Open /Users/alice/Documents/secret.json failed", ("alice", "secret.json")),
+        ("Open /home/alice/.config/dualsense/token.json failed", ("alice", "token.json")),
+        ("Open /dev/hidraw0 failed", ("hidraw0",)),
+        (
+            r"PnP BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054C_PID&0CE6"
+            r"\7&1234ABCD&0&AABBCCDDEEFF_C00000000 failed",
+            ("bthenum", "00001124", "1234abcd", "aabbccddeeff"),
+        ),
+        (
+            r"Mount \Device\HarddiskVolume3\Users\Alice\secret.bin failed",
+            ("harddiskvolume3", "alice", "secret.bin"),
+        ),
+        (
+            r"Open \??\HID#VID_054C&PID_0CE6#7&1234ABCD&0&0000"
+            r"#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+            ("vid_054c", "1234abcd", "4d1e55b2", "}"),
+        ),
+        (r"Expand %USERPROFILE%\AppData\secret.txt failed", ("userprofile", "secret.txt")),
+        (
+            r"Open \\?\hid#vid_054c&pid_0ce6#7&1234abcd&0&0000"
+            r"#{4d1e55b2-f16f-11cf-88cb-001111000030}\subdev failed",
+            ("vid_054c", "1234abcd", "4d1e55b2", "}", "subdev"),
+        ),
+        ("Bluetooth peer AABBCCDDEEFF disconnected", ("aabbccddeeff",)),
+        (
+            'Device serial=SN-SECRET-9999 s/n: "SN-ALT-7777" disconnected',
+            ("sn-secret-9999", "sn-alt"),
+        ),
+        (
+            "\x1b[31mRED\x1b[0m \u061c\u200e\u200f\u202eALERT",
+            ("[31m", "[0m", "\u061c", "\u200e", "\u200f", "\u202e"),
+        ),
+    ]
+    for raw_text, forbidden in bypasses:
+        cleaned = scrub_slot_error(raw_text)
+        low = cleaned.lower()
+        for bad in forbidden:
+            assert bad not in low, f"Leaked {bad!r} in {cleaned!r} from {raw_text!r}"
+
+    # (b) Enriched tx.device_info (e.g. Win32 Feature 0x09 MAC + serial) preserved across resync
+    #     and passed into _scrub_dev, PLUS product_name ANSI/control/bidi hygiene!
+    p0 = _make_dev(0)
+    bare_enum = DeviceInfo(
+        path=r"\\?\hid#vid_054c&pid_0ce6#7&enr01&0&0000",
+        vid=SONY_VID,
+        pid=DUALSENSE_PID,
+        product_name="DualSense\x1b[31m\r\n\u202e\u200f\u061c\x00Edge",
+        connection_mode="bluetooth",
+        serial="",
+        mac_address="",
+    )
+
+    class _EnrichingTransport(_FakeTransport):
+        def open(self) -> None:
+            super().open()
+            self._info = DeviceInfo(
+                path=self._info.path,
+                vid=self._info.vid,
+                pid=self._info.pid,
+                product_name=self._info.product_name,
+                connection_mode=self._info.connection_mode,
+                serial="HW-UNLABELED-TOK-777",
+                mac_address="DE:AD:BE:EF:12:34",
+                firmware_version="0x00000402",
+            )
+
+    tx_enr = _EnrichingTransport(bare_enum)
+    hub = MultiControllerHub(transport_factory=lambda _: tx_enr)
+    snaps = hub.sync_discovered_devices([p0, bare_enum], primary_device_path=p0.path)
+    assert snaps[1].product_name == "DualSense Edge"
+
+    # Subsequent resync with blank enum DeviceInfo MUST preserve enriched serial/MAC/firmware!
+    hub.sync_discovered_devices([p0, bare_enum], primary_device_path=p0.path)
+    tx_enr.fail_read = OSError("Link lost for HW-UNLABELED-TOK-777 deadbeef1234 DE:AD:BE:EF:12:34")
+    hub.poll_secondary_inputs(timeout_ms=1)
+    err = (hub.get_status()["slots"][1]["last_error"] or "").lower()
+    assert "hw-unlabeled-tok-777" not in err
+    assert "deadbeef1234" not in err
+    assert "de:ad:be:ef:12:34" not in err
+    hub.close_all()
+
+
+def test_consistent_default_profile_slot_rgb_everywhere() -> None:
+    p0, p1, p2, p3 = (_make_dev(i) for i in range(4))
+    tx_map: dict[str, _FakeTransport] = {}
+    hub = MultiControllerHub(
+        transport_factory=lambda info: tx_map.setdefault(info.path, _FakeTransport(info))
+    )
+    hub.sync_discovered_devices([p0, p1, p2, p3], primary_device_path=p0.path)
+    for sid, dev in ((1, p1), (2, p2), (3, p3)):
+        assert tx_map[dev.path].sent_commands[-1].lightbar_rgb == SLOT_DEFAULT_RGB[sid]
+        # Switch away and back to "default" -> MUST keep Slot RGB, NEVER PS Blue!
+        hub.select_slot_profile(sid, "fps_shooter")
+        hub.select_slot_profile(sid, "default")
+        assert tx_map[dev.path].sent_commands[-1].lightbar_rgb == SLOT_DEFAULT_RGB[sid]
+    # Yield -> resume keeps exact Slot RGB!
+    hub.sync_discovered_devices([p0, p1, p2, p3], primary_device_path=p0.path, yield_active=True)
+    tx_map.clear()
+    hub.sync_discovered_devices([p0, p1, p2, p3], primary_device_path=p0.path, yield_active=False)
+    for sid, dev in ((1, p1), (2, p2), (3, p3)):
+        assert tx_map[dev.path].sent_commands[-1].lightbar_rgb == SLOT_DEFAULT_RGB[sid]
+    hub.close_all()
+
+    # With profile_lookup returning PS Blue or None for "default" -> Slots 1..3 get Slot RGB!
+    for lookup_rgb in (None, SLOT_DEFAULT_RGB[0]):
+        tx_l: dict[str, _FakeTransport] = {}
+
+        def _make_l(
+            info: DeviceInfo, store: dict[str, _FakeTransport] = tx_l
+        ) -> _FakeTransport:
+            return store.setdefault(info.path, _FakeTransport(info))
+
+        def _lookup_l(
+            _pid: str, rgb: tuple[int, int, int] | None = lookup_rgb
+        ) -> OutputCommand:
+            return OutputCommand(lightbar_rgb=rgb)
+
+        hub_l = MultiControllerHub(transport_factory=_make_l, profile_lookup=_lookup_l)
+        hub_l.sync_discovered_devices([p0, p1, p2], primary_device_path=p0.path)
+        assert tx_l[p1.path].sent_commands[-1].lightbar_rgb == SLOT_DEFAULT_RGB[1]
+        assert tx_l[p2.path].sent_commands[-1].lightbar_rgb == SLOT_DEFAULT_RGB[2]
+        hub_l.select_slot_profile(1, "default")
+        assert tx_l[p1.path].sent_commands[-1].lightbar_rgb == SLOT_DEFAULT_RGB[1]
+        hub_l.close_all()
+
+    # With profile_lookup returning explicit custom RGB (not None / not PS Blue) -> preserved!
+    custom_rgb = (100, 50, 200)
+    tx_c: dict[str, _FakeTransport] = {}
+    hub_c = MultiControllerHub(
+        transport_factory=lambda info: tx_c.setdefault(info.path, _FakeTransport(info)),
+        profile_lookup=lambda _: OutputCommand(lightbar_rgb=custom_rgb),
+    )
+    hub_c.sync_discovered_devices([p0, p1], primary_device_path=p0.path)
+    assert tx_c[p1.path].sent_commands[-1].lightbar_rgb == custom_rgb
+    hub_c.close_all()
