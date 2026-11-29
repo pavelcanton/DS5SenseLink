@@ -88,9 +88,26 @@ _MAX_DSX_UDP_BYTES = 65_535
 
 def _serialize_telemetry_frame(snap: dict[str, Any], dsx: DsxUdpServer | None) -> str:
     """Serialize one telemetry broadcast frame once for fan-out across all WS clients."""
-    frame_data = dict(snap)
-    frame_data["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
-    return json.dumps({"type": "telemetry", "data": frame_data}, separators=(",", ":"))
+    data = dict(snap)
+    data["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
+    return json.dumps({"type": "telemetry", "data": data}, separators=(",", ":"), allow_nan=False)
+
+
+async def _close_ws(
+    ws: web.WebSocketResponse, *, code: WSCloseCode = WSCloseCode.GOING_AWAY,
+    message: bytes = b"Server shutdown", close_timeout: float = _WS_CLOSE_TIMEOUT_S,
+    transport: asyncio.BaseTransport | None = None,
+) -> None:
+    if ws.closed or not ws.prepared:
+        return
+    tx = transport or getattr(getattr(ws, "_req", None), "transport", None)
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(ws.close(code=code, message=message), timeout=close_timeout)
+    if not ws.closed and tx is not None:
+        with contextlib.suppress(Exception):
+            if isinstance(tx, asyncio.WriteTransport):
+                tx.abort()
+            tx.close()
 
 
 class _WsBroadcaster:
@@ -100,6 +117,7 @@ class _WsBroadcaster:
         self._engine = engine
         self._dsx = dsx
         self._ready_clients: set[web.WebSocketResponse] = set()
+        self._transports: dict[web.WebSocketResponse, asyncio.BaseTransport] = {}
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._task: asyncio.Task[None] | None = None
         self._closing: bool = False
@@ -119,10 +137,14 @@ class _WsBroadcaster:
             with contextlib.suppress(BaseException):
                 _ = task.exception()
 
-    def register(self, ws: web.WebSocketResponse) -> bool:
+    def register(
+        self, ws: web.WebSocketResponse, transport: asyncio.BaseTransport | None = None
+    ) -> bool:
         if self._closing:
             return False
         self._ready_clients.add(ws)
+        if transport is not None:
+            self._transports[ws] = transport
         if self._queue is None:
             self._queue = self._engine.subscribe()
         if self._task is None or self._task.done():
@@ -131,6 +153,7 @@ class _WsBroadcaster:
 
     def unregister(self, ws: web.WebSocketResponse) -> None:
         self._ready_clients.discard(ws)
+        self._transports.pop(ws, None)
         if not self._ready_clients:
             self._stop_background()
 
@@ -148,6 +171,7 @@ class _WsBroadcaster:
         self._closing = True
         task = self._task
         self._ready_clients.clear()
+        self._transports.clear()
         self._stop_background()
         pending = list(self._bg_tasks)
         if task is not None and task not in pending:
@@ -157,23 +181,20 @@ class _WsBroadcaster:
         self._bg_tasks.clear()
         self._queue = None
 
-    async def _close_slow_client(self, ws: web.WebSocketResponse) -> None:
-        if ws.closed or not ws.prepared:
-            return
-        with contextlib.suppress(ConnectionResetError, RuntimeError, OSError, TimeoutError):
-            await asyncio.wait_for(
-                ws.close(code=WSCloseCode.POLICY_VIOLATION, message=b"Slow consumer"),
-                timeout=_WS_SEND_TIMEOUT_S,
-            )
-
     async def _send_one(self, ws: web.WebSocketResponse, payload: str) -> None:
         try:
             await asyncio.wait_for(ws.send_str(payload), timeout=_WS_SEND_TIMEOUT_S)
         except TimeoutError:
             self._ready_clients.discard(ws)
-            self._track_bg_task(asyncio.create_task(self._close_slow_client(ws)))
-        except (ConnectionResetError, RuntimeError, OSError):
+            tx = self._transports.pop(ws, None)
+            coro = _close_ws(
+                ws, code=WSCloseCode.POLICY_VIOLATION, message=b"Slow consumer",
+                close_timeout=_WS_SEND_TIMEOUT_S, transport=tx,
+            )
+            self._track_bg_task(asyncio.create_task(coro))
+        except Exception:
             self._ready_clients.discard(ws)
+            self._transports.pop(ws, None)
 
     async def _broadcast_snapshot(self, snap: dict[str, Any]) -> None:
         targets = [ws for ws in list(self._ready_clients) if not ws.closed and ws.prepared]
@@ -195,7 +216,8 @@ class _WsBroadcaster:
                 snap = await queue.get()
                 await self._broadcast_snapshot(snap)
         finally:
-            if (not self._ready_clients or self._closing) and self._queue is queue:
+            is_self = self._task is asyncio.current_task()
+            if (is_self or not self._ready_clients or self._closing) and self._queue is queue:
                 self._stop_background()
 
 
@@ -299,10 +321,14 @@ async def _handle_favicon(_request: web.Request) -> web.StreamResponse:
     return safe_static_file_response(_active_static_dir(), "favicon.svg")
 
 
+async def _handle_static(request: web.Request) -> web.StreamResponse:
+    return safe_static_file_response(_active_static_dir(), request.match_info["filename"])
+
+
 async def _handle_state(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     dsx = request.app.get(APP_DSX_KEY)
-    snap = engine.get_snapshot()
+    snap = await asyncio.to_thread(engine.get_snapshot)
     snap["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
     snap["csrf_token"] = request.app[APP_CSRF_TOKEN_KEY]
     return web.json_response({"ok": True, "data": snap}, headers={"Cache-Control": "no-store"})
@@ -323,13 +349,10 @@ def _build_profiles_payload(
 ) -> dict[str, Any]:
     profiles = [p.model_dump() for p in engine.list_profiles()]
     presets = {
-        key: TriggerConfigModel.from_effect(eff).model_dump()
-        for key, eff in TRIGGER_PRESETS.items()
+        k: TriggerConfigModel.from_effect(e).model_dump() for k, e in TRIGGER_PRESETS.items()
     }
     games = (
-        manager.list_games_dicts()
-        if manager is not None
-        else [g.to_dict() for g in GAME_CATALOG]
+        manager.list_games_dicts() if manager is not None else [g.to_dict() for g in GAME_CATALOG]
     )
     data: dict[str, Any] = {"profiles": profiles, "trigger_presets": presets, "games": games}
     if manager is not None:
@@ -391,25 +414,18 @@ async def _handle_trigger_apply(request: web.Request) -> web.Response:
 
 def _build_manual_output(req: ManualOutputRequest) -> tuple[OutputCommand, bool, bool | None]:
     rumble_enabled = req.motor_left is not None or req.motor_right is not None
+    led_br = (
+        LedBrightness(req.led_brightness) if req.led_brightness is not None else LedBrightness.HIGH
+    )
     cmd = OutputCommand(
-        lightbar_rgb=req.lightbar_rgb,
-        motor_left=req.motor_left or 0,
-        motor_right=req.motor_right or 0,
-        enable_rumble=rumble_enabled,
-        preserve_audio_haptics=req.preserve_audio_haptics,
-        player_leds=req.player_leds,
-        led_brightness=(
-            LedBrightness(req.led_brightness)
-            if req.led_brightness is not None
-            else LedBrightness.HIGH
-        ),
+        lightbar_rgb=req.lightbar_rgb, motor_left=req.motor_left or 0,
+        motor_right=req.motor_right or 0, enable_rumble=rumble_enabled,
+        preserve_audio_haptics=req.preserve_audio_haptics, player_leds=req.player_leds,
+        led_brightness=led_br,
         mute_led=MuteLedMode(req.mute_led) if req.mute_led is not None else None,
-        speaker_volume=req.speaker_volume,
-        headphone_volume=req.headphone_volume,
-        mic_volume=req.mic_volume,
-        audio_control=req.audio_control,
-        audio_control2=req.audio_control2,
-        motor_power_reduction=req.motor_power_reduction,
+        speaker_volume=req.speaker_volume, headphone_volume=req.headphone_volume,
+        mic_volume=req.mic_volume, audio_control=req.audio_control,
+        audio_control2=req.audio_control2, motor_power_reduction=req.motor_power_reduction,
     )
     explicit_led: bool | None = (
         True if req.led_brightness is not None else (False if req.player_leds is not None else None)
@@ -430,10 +446,8 @@ async def _handle_output_apply(request: web.Request) -> web.Response:
         )
         if rumble_enabled:
             await asyncio.to_thread(
-                engine.run_haptics_pipeline,
-                [],
-                rumble_left=cmd.motor_left,
-                rumble_right=cmd.motor_right,
+                engine.run_haptics_pipeline, [],
+                rumble_left=cmd.motor_left, rumble_right=cmd.motor_right,
             )
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
@@ -553,26 +567,15 @@ async def _send_ws_text(ws: web.WebSocketResponse, payload: str) -> bool:
     return True
 
 
-async def _close_ws_internal_error(ws: web.WebSocketResponse) -> None:
-    if ws.closed or not ws.prepared:
-        return
-    with contextlib.suppress(ConnectionResetError, RuntimeError, OSError, TimeoutError):
-        await asyncio.wait_for(
-            ws.close(code=WSCloseCode.INTERNAL_ERROR, message=b"Internal error"),
-            timeout=_WS_SEND_TIMEOUT_S,
-        )
-
-
 async def _ws_session_body(
-    ws: web.WebSocketResponse,
-    engine: DualSenseWorkbenchEngine,
-    dsx: DsxUdpServer | None,
-    broadcaster: _WsBroadcaster,
+    ws: web.WebSocketResponse, engine: DualSenseWorkbenchEngine, dsx: DsxUdpServer | None,
+    broadcaster: _WsBroadcaster, transport: asyncio.BaseTransport | None = None,
 ) -> None:
-    if not await _send_ws_text(ws, _serialize_telemetry_frame(engine.get_snapshot(), dsx)):
+    snap = await asyncio.to_thread(engine.get_snapshot)
+    if not await _send_ws_text(ws, _serialize_telemetry_frame(snap, dsx)):
         return
-    if not broadcaster.register(ws):
-        await _close_one_ws(ws)
+    if not broadcaster.register(ws, transport=transport):
+        await _close_ws(ws, transport=transport)
         return
     last_pong_ts = -_WS_PING_MIN_INTERVAL_S
     async for msg in ws:
@@ -589,16 +592,17 @@ async def _ws_session_body(
 
 
 async def _run_ws_session(
-    ws: web.WebSocketResponse,
-    engine: DualSenseWorkbenchEngine,
-    dsx: DsxUdpServer | None,
-    broadcaster: _WsBroadcaster,
+    ws: web.WebSocketResponse, engine: DualSenseWorkbenchEngine, dsx: DsxUdpServer | None,
+    broadcaster: _WsBroadcaster, transport: asyncio.BaseTransport | None = None,
 ) -> None:
     try:
-        await _ws_session_body(ws, engine, dsx, broadcaster)
+        await _ws_session_body(ws, engine, dsx, broadcaster, transport=transport)
     except Exception as exc:
         _LOGGER.warning("WebSocket session fault: %s", sanitize_error_message(exc))
-        await _close_ws_internal_error(ws)
+        await _close_ws(
+            ws, code=WSCloseCode.INTERNAL_ERROR, message=b"Internal error",
+            close_timeout=_WS_SEND_TIMEOUT_S, transport=transport,
+        )
 
 
 async def _handle_ws(request: web.Request) -> web.StreamResponse:
@@ -613,10 +617,11 @@ async def _handle_ws(request: web.Request) -> web.StreamResponse:
     try:
         await ws.prepare(request)
         if broadcaster.is_closing:
-            await _close_one_ws(ws)
+            await _close_ws(ws, transport=request.transport)
             return ws
         await _run_ws_session(
-            ws, request.app[APP_ENGINE_KEY], request.app.get(APP_DSX_KEY), broadcaster
+            ws, request.app[APP_ENGINE_KEY], request.app.get(APP_DSX_KEY),
+            broadcaster, transport=request.transport,
         )
     finally:
         broadcaster.unregister(ws)
@@ -624,22 +629,12 @@ async def _handle_ws(request: web.Request) -> web.StreamResponse:
     return ws
 
 
-async def _close_one_ws(ws: web.WebSocketResponse) -> None:
-    if ws.closed or not ws.prepared:
-        return
-    with contextlib.suppress(ConnectionResetError, RuntimeError, OSError, TimeoutError):
-        await asyncio.wait_for(
-            ws.close(code=WSCloseCode.GOING_AWAY, message=b"Server shutdown"),
-            timeout=_WS_CLOSE_TIMEOUT_S,
-        )
-
-
 async def _close_active_websockets(app: web.Application) -> None:
     await app[APP_WS_BROADCASTER_KEY].stop()
     ws_clients = app[APP_WS_CLIENTS_KEY]
     clients = list(ws_clients)
     if clients:
-        await asyncio.gather(*(_close_one_ws(ws) for ws in clients), return_exceptions=True)
+        await asyncio.gather(*(_close_ws(ws) for ws in clients), return_exceptions=True)
 
 
 def _wire_catalog_services(
@@ -688,7 +683,7 @@ def create_web_app(
     app.on_shutdown.append(_close_active_websockets)
     app.router.add_get("/", _handle_index)
     app.router.add_get("/favicon.ico", _handle_favicon)
-    app.router.add_static("/static", _active_static_dir(), show_index=False)
+    app.router.add_get("/static/{filename:.+}", _handle_static)
     app.router.add_get("/ws", _handle_ws)
     app.router.add_get("/api/state", _handle_state)
     app.router.add_get("/api/doctor", _handle_doctor)

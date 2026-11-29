@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import pathlib
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -320,10 +321,12 @@ def _capture_manual_layer(engine: DualSenseWorkbenchEngine) -> tuple[bool, Arbit
     had_manual = "MANUAL_LAB" in active_layers
     arbiter = getattr(engine, "_arbiter", None)
     slots = getattr(arbiter, "_slots", None)
-    prev_slot = slots.get("MANUAL_LAB") if isinstance(slots, dict) else None
-    if not isinstance(prev_slot, ArbitrationSlot):
-        prev_slot = None
-    return had_manual, prev_slot
+    if not isinstance(slots, dict):
+        return had_manual, None
+    lock = getattr(arbiter, "_lock", None)
+    with lock if lock is not None else contextlib.nullcontext():
+        prev_slot = slots.get("MANUAL_LAB")
+    return had_manual, prev_slot if isinstance(prev_slot, ArbitrationSlot) else None
 
 
 def _rollback_manual_layer(
@@ -331,21 +334,44 @@ def _rollback_manual_layer(
     had_manual: bool,
     prev_slot: ArbitrationSlot | None,
 ) -> None:
-    with contextlib.suppress(OSError, RuntimeError):
+    with contextlib.suppress(OSError, RuntimeError, ValueError):
         if not had_manual:
             engine.clear_manual_override()
             return
         arbiter = getattr(engine, "_arbiter", None)
-        if prev_slot is not None and arbiter is not None:
-            arbiter.set_layer(
-                "MANUAL_LAB",
-                prev_slot.command,
-                label=prev_slot.label,
-                explicit_led_brightness=prev_slot.explicit_led_brightness,
-            )
-            engine.flush_output(note="recipe_rollback")
-        else:
+        if prev_slot is None or arbiter is None:
             engine.clear_manual_override()
+            return
+        ttl_seconds: float | None = None
+        if prev_slot.expires_at is not None:
+            rem = prev_slot.expires_at - time.monotonic()
+            if rem <= 0.0:
+                engine.clear_manual_override()
+                return
+            ttl_seconds = rem
+        arbiter.set_layer(
+            "MANUAL_LAB",
+            prev_slot.command,
+            label=prev_slot.label,
+            ttl_seconds=ttl_seconds,
+            explicit_led_brightness=prev_slot.explicit_led_brightness,
+        )
+        engine.flush_output(note="recipe_rollback")
+
+
+async def _run_shielded_rollback(
+    engine: DualSenseWorkbenchEngine,
+    had_manual: bool,
+    prev_slot: ArbitrationSlot | None,
+) -> None:
+    task = asyncio.create_task(
+        asyncio.to_thread(_rollback_manual_layer, engine, had_manual, prev_slot)
+    )
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
 
 
 async def _handle_recipe_export(request: web.Request) -> web.Response:
@@ -377,7 +403,9 @@ async def _apply_and_save_recipe(
     profile: ProfileConfigModel | None,
 ) -> dict[str, Any] | None:
     had_manual, prev_slot = (
-        _capture_manual_layer(engine) if (req.apply_now and profile is not None) else (False, None)
+        await asyncio.to_thread(_capture_manual_layer, engine)
+        if (req.apply_now and profile is not None)
+        else (False, None)
     )
     applied = False
     try:
@@ -394,9 +422,9 @@ async def _apply_and_save_recipe(
             return None
         saved = await asyncio.to_thread(engine.save_custom_profile, profile)
         return saved.model_dump()
-    except (OSError, RuntimeError):
+    except BaseException:
         if applied:
-            await asyncio.to_thread(_rollback_manual_layer, engine, had_manual, prev_slot)
+            await _run_shielded_rollback(engine, had_manual, prev_slot)
         raise
 
 
@@ -417,6 +445,8 @@ async def _handle_recipe_import(request: web.Request) -> web.Response:
         saved_profile = await _apply_and_save_recipe(
             engine, req, decoded, cmd, explicit_led, profile
         )
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return web.json_response(

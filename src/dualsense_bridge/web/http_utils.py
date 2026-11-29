@@ -8,6 +8,7 @@ import math
 import pathlib
 import re
 import secrets
+import ssl
 import zipfile
 import zlib
 from typing import Annotated, Any
@@ -18,6 +19,7 @@ from aiohttp import http_exceptions, web, web_protocol
 from pydantic import BeforeValidator, ValidationError
 
 from dualsense_bridge.core.profiles import TriggerConfigModel
+from dualsense_bridge.paths import _is_symlink_or_reparse_point, _is_windows_reserved_filename
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,12 +31,9 @@ APP_CSRF_TOKEN_KEY: web.AppKey[str] = web.AppKey("csrf_token", str)
 
 _LOCAL_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?\Z", re.ASCII)
 _SAFE_CATALOG_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}\Z", re.ASCII)
-_WIN_RESERVED_NAMES: frozenset[str] = frozenset(
-    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}
-    | {f"COM{i}" for i in range(10)}
-    | {f"LPT{i}" for i in range(10)}
-    | {f"COM{s}" for s in ("\u00b9", "\u00b2", "\u00b3")}
-    | {f"LPT{s}" for s in ("\u00b9", "\u00b2", "\u00b3")}
+_EXTRA_DISALLOWED_CPS: frozenset[int] = frozenset({0x061C, 0x200B, 0x200E, 0x200F, ord("\ufeff")})
+_DISALLOWED_TEXT_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]"
 )
 _CSP_POLICY = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -43,12 +42,18 @@ _CSP_POLICY = (
 )
 _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), hid=()"
 
-_BEARER_RE = re.compile(r"(?i)\bBearer[ \t]++[^\s'\",;)]++")
+_AUTH_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic)[ \t]++[^\s'\",;)]++")
 _SECRET_KV_RE = re.compile(
-    r"(?i)(['\"]?+\b(?:csrf_token|api_key|apikey|nexus_api_key)\b['\"]?+"
-    r"[ \t]*+[:=][ \t]*+)(?:['\"][^'\"\r\n]*+['\"]|['\"]?+[^\s'\",;&})>]++)"
+    r"(?i)(['\"]?+\b(?:x-csrf-token|x-api-key|csrf_token|api_key|apikey|nexus_api_key"
+    r"|serial_number|serial|mac_address|mac|token|password|secret)\b['\"]?+"
+    r"[ \t]*+[:=][ \t]*+)(?:\"[^\"\r\n]*+\"|'[^'\r\n]*+'|['\"]?+[^\s'\",;&})>]++)"
 )
-_WIN_TAIL = r"[^\r\n'\",;:|<>?*\s]*+(?:[ ]++(?![A-Za-z]:)[^\r\n'\",;:|<>?*\s]++)*+"
+_MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b")
+_URL_USERINFO_RE = re.compile(r"((?i:https?://))[^/\s'\"<>@]++@")
+_WIN_SEG = r"(?:[^\r\n'\",;:|<>?*\s]++|'(?=[^\r\n'\",;:|<>?*\s]))++"
+_WIN_TAIL = rf"(?:{_WIN_SEG})?+(?:[ ]++(?![A-Za-z]:){_WIN_SEG})*+"
+_POSIX_WORD = r"(?:[A-Za-z0-9._-]++|'(?=[A-Za-z0-9._-]))++"
+_POSIX_DIR = rf"{_POSIX_WORD}(?:[ ]++{_POSIX_WORD})*+/"
 _PATH_SCRUB_RE = re.compile(
     r"((?i:https?://)[^\s'\"<>]++)"
     r"|(?i:file://)[^\s'\"<>|;,?*]++"
@@ -61,7 +66,7 @@ _PATH_SCRUB_RE = re.compile(
     + _WIN_TAIL
     + r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/)|(?=[A-Za-z0-9_.-]))"
     + _WIN_TAIL
-    + r"|(?<![A-Za-z0-9_./:-])/(?:[A-Za-z0-9._-]++/)++[A-Za-z0-9._-]*+"
+    + rf"|(?<![A-Za-z0-9_./:-])/(?:{_POSIX_DIR})++[A-Za-z0-9._-]*+"
 )
 _EXCEPTION_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
     (FileNotFoundError, "Requested resource not found"),
@@ -88,19 +93,15 @@ _PROFILE_OPT_INTS: tuple[str, ...] = (
     "speaker_volume", "headphone_volume", "mic_volume", "audio_control",
     "audio_control2", "led_brightness", "motor_power_reduction",
 )
-_PROFILE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "id", "name", "description", "left_trigger", "right_trigger",
-        "lightbar_rgb", "preserve_audio_haptics", *_PROFILE_REQ_INTS, *_PROFILE_OPT_INTS,
-    }
-)
+_PROFILE_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "id", "name", "description", "left_trigger", "right_trigger",
+    "lightbar_rgb", "preserve_audio_haptics", *_PROFILE_REQ_INTS, *_PROFILE_OPT_INTS,
+})
 _RECORDING_ALLOWED_KEYS: frozenset[str] = frozenset({"name", "frames"})
-_RECORDING_FRAME_KEYS: frozenset[str] = frozenset(
-    {
-        "offset_ms", "left_trigger", "right_trigger",
-        "motor_left", "motor_right", "lightbar_rgb", "note",
-    }
-)
+_RECORDING_FRAME_KEYS: frozenset[str] = frozenset({
+    "offset_ms", "left_trigger", "right_trigger",
+    "motor_left", "motor_right", "lightbar_rgb", "note",
+})
 
 
 class UnsupportedMediaTypeError(Exception):
@@ -125,14 +126,14 @@ def error_response_for(exc: BaseException, *, status: int = 400) -> web.Response
 
 
 def _replace_path_match(match: re.Match[str]) -> str:
-    return match.group(1) or "<path>"
+    url = match.group(1)
+    return _URL_USERINFO_RE.sub(r"\1<redacted>@", url) if url else "<path>"
 
 
 def _scrub_paths(text: str) -> str:
-    redacted = _BEARER_RE.sub("Bearer <redacted>", text)
-    redacted = _SECRET_KV_RE.sub(r"\1<redacted>", redacted)
-    cleaned = _PATH_SCRUB_RE.sub(_replace_path_match, redacted)
-    cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
+    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", text)
+    red = _MAC_RE.sub("<mac>", _SECRET_KV_RE.sub(r"\1<redacted>", red))
+    cleaned = _DISALLOWED_TEXT_RE.sub(" ", _PATH_SCRUB_RE.sub(_replace_path_match, red)).strip()
     return (cleaned[:277] + "...") if len(cleaned) > 280 else cleaned
 
 
@@ -144,10 +145,10 @@ def _sanitize_log_route(path: str) -> str:
 def _format_validation_error(exc: ValidationError) -> str:
     parts: list[str] = []
     for err in exc.errors(include_url=False, include_context=False, include_input=False)[:5]:
-        loc = ".".join(str(piece) for piece in err.get("loc", ()))
+        loc = ".".join(_scrub_paths(str(piece)) for piece in err.get("loc", ()))
         msg = _scrub_paths(str(err.get("msg", "invalid value")))
         parts.append(f"{loc}: {msg}" if loc else msg)
-    return "Validation error: " + "; ".join(parts) if parts else "Validation error"
+    return _scrub_paths("Validation error: " + "; ".join(parts)) if parts else "Validation error"
 
 
 def sanitize_error_message(exc: BaseException, *, default: str = "Invalid request") -> str:
@@ -198,6 +199,13 @@ def _expected_server_port(request: web.Request) -> int | None:
     return sock_port if sock_port is not None else request.url.port
 
 
+def _request_scheme(request: web.Request) -> str:
+    if request.transport is None:
+        return (request.scheme or "http").lower()
+    sslctx = request.transport.get_extra_info("sslcontext")
+    return "https" if isinstance(sslctx, ssl.SSLContext) else "http"
+
+
 def _is_local_origin(origin: str | None, request: web.Request) -> bool:
     if origin is None:
         return True
@@ -208,25 +216,32 @@ def _is_local_origin(origin: str | None, request: web.Request) -> bool:
         origin_port = parsed.port
     except ValueError:
         return False
-    req_scheme = (request.scheme or "http").lower()
+    req_scheme = _request_scheme(request)
     if (
-        parsed.scheme != req_scheme
-        or parsed.scheme not in ("http", "https")
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.hostname not in LOOPBACK_HOSTS
-        or not _is_local_host(parsed.netloc)
+        parsed.scheme != req_scheme or parsed.scheme not in ("http", "https")
+        or parsed.username is not None or parsed.password is not None
+        or parsed.hostname not in LOOPBACK_HOSTS or not _is_local_host(parsed.netloc)
         or any((parsed.path, parsed.params, parsed.query, parsed.fragment))
     ):
         return False
-    effective_port = (
-        origin_port if origin_port is not None else (443 if parsed.scheme == "https" else 80)
-    )
+    eff_port = origin_port if origin_port is not None else (443 if parsed.scheme == "https" else 80)
     server_port = _expected_server_port(request)
-    if server_port is not None and effective_port != server_port:
+    if server_port is not None and eff_port != server_port:
         return False
     host_port = request.url.port
-    return not (host_port is not None and effective_port != host_port)
+    return not (host_port is not None and eff_port != host_port)
+
+
+def _is_local_referer(referer: str | None, request: web.Request) -> bool:
+    if referer is None:
+        return True
+    if not referer or any(ch.isspace() or is_disallowed_text_char(ch) for ch in referer):
+        return False
+    try:
+        p = urlparse(referer)
+    except ValueError:
+        return False
+    return bool(p.scheme and p.netloc) and _is_local_origin(f"{p.scheme}://{p.netloc}", request)
 
 
 def _apply_security_headers(response: web.StreamResponse, *, is_api: bool = False) -> None:
@@ -243,13 +258,15 @@ def _apply_security_headers(response: web.StreamResponse, *, is_api: bool = Fals
 
 
 def _check_host_and_path(request: web.Request) -> web.Response | None:
+    if not request.raw_path.startswith("/"):
+        return error_json("Invalid request target", status=400)
     host_val, host_dup = _single_header(request, "Host")
     ok_host, explicit_port = (False, None) if host_dup else _parse_local_host_port(host_val)
     if not ok_host:
         return error_json("Forbidden Host header", status=403)
     sock_port = _socket_server_port(request)
     if sock_port is not None:
-        default_port = 443 if (request.scheme or "http").lower() == "https" else 80
+        default_port = 443 if _request_scheme(request) == "https" else 80
         effective_port = explicit_port if explicit_port is not None else default_port
         if effective_port != sock_port:
             return error_json("Forbidden Host header", status=403)
@@ -268,6 +285,9 @@ def _check_origin_and_fetch_site(request: web.Request, *, enforce: bool) -> web.
     if not enforce:
         return None
     if not _is_local_origin(origin_val, request):
+        return error_json("Forbidden cross-origin request", status=403)
+    ref_val, ref_dup = _single_header(request, "Referer")
+    if ref_dup or not _is_local_referer(ref_val, request):
         return error_json("Forbidden cross-origin request", status=403)
     if sfs_val is not None and sfs_val.lower() not in ("same-origin", "none"):
         return error_json("Forbidden cross-site request", status=403)
@@ -304,9 +324,10 @@ def _finalize_error_connection(request: web.Request, response: web.StreamRespons
     if response.prepared:
         return
     has_payload_err = request.content.exception() is not None
-    if has_payload_err or response.status == 413:
+    unread_err = response.status >= 400 and not request.content.at_eof()
+    if has_payload_err or response.status == 413 or unread_err:
         response.force_close()
-    if has_payload_err:
+    if has_payload_err or unread_err:
         request.content.feed_eof()
 
 
@@ -315,25 +336,25 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
     is_api = request.path == "/api" or request.path.startswith("/api/")
     denied = _check_request_security(request)
     if denied is not None:
+        _finalize_error_connection(request, denied)
         _apply_security_headers(denied, is_api=is_api)
         return denied
     try:
         response: web.StreamResponse = await handler(request)
     except UnsupportedMediaTypeError as exc:
-        response = error_json(str(exc), status=415)
+        response = error_json(sanitize_error_message(exc), status=415)
     except web.HTTPRequestEntityTooLarge:
         response = error_json("Request body exceeds safety limit", status=413)
     except (web_protocol.RequestPayloadError, aiohttp.ClientPayloadError):
         response = error_json("Invalid request body encoding", status=400)
     except web.HTTPException as exc:
+        _finalize_error_connection(request, exc)
         _apply_security_headers(exc, is_api=is_api)
         raise
     except Exception as exc:
         _LOGGER.warning(
             "Unhandled request error on %s %s: %s",
-            request.method.upper(),
-            _sanitize_log_route(request.path),
-            sanitize_error_message(exc),
+            request.method.upper(), _sanitize_log_route(request.path), sanitize_error_message(exc),
         )
         response = error_json("Internal server error", status=500)
     _finalize_error_connection(request, response)
@@ -342,20 +363,27 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
 
 
 def safe_static_file_response(base_dir: pathlib.Path, filename: str) -> web.StreamResponse:
-    """Serve a confined regular file from base_dir, rejecting symlinks and path escapes."""
-    if not filename or any(tok in filename for tok in ("/", "\\", "..", "\x00")):
+    """Serve a confined regular file from base_dir, rejecting symlinks, ADS, and escapes."""
+    if (
+        not filename or any(tok in filename for tok in ("/", "\\", "..", "\x00", ":"))
+        or any(is_disallowed_text_char(ch) for ch in filename)
+        or filename != filename.rstrip(" .") or _is_windows_reserved_filename(filename)
+    ):
         return error_json("Requested resource not found", status=404)
     try:
         resolved_base = base_dir.resolve(strict=True)
         candidate = base_dir / filename
-        if candidate.is_symlink():
+        if _is_symlink_or_reparse_point(candidate):
             return error_json("Requested resource not found", status=404)
         resolved_target = candidate.resolve(strict=True)
-        if not resolved_target.is_relative_to(resolved_base) or not resolved_target.is_file():
+        if (
+            not resolved_target.is_relative_to(resolved_base)
+            or not resolved_target.is_file() or resolved_target.name != filename
+        ):
             return error_json("Requested resource not found", status=404)
     except OSError:
         return error_json("Requested resource not found", status=404)
-    return web.FileResponse(resolved_target)
+    return web.FileResponse(resolved_target, headers={"Cache-Control": "no-cache"})
 
 
 def _validate_json_charset(raw_content_type: str) -> None:
@@ -468,12 +496,8 @@ def is_disallowed_text_char(ch: str) -> bool:
     """Return True if ch is a control, C1, surrogate, line-separator, or bidi character."""
     cp = ord(ch)
     return (
-        cp < 0x20
-        or cp == 0x7F
-        or 0x80 <= cp <= 0x9F
-        or 0xD800 <= cp <= 0xDFFF
-        or 0x2028 <= cp <= 0x202E
-        or 0x2066 <= cp <= 0x2069
+        cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF
+        or 0x2028 <= cp <= 0x202E or 0x2066 <= cp <= 0x2069 or cp in _EXTRA_DISALLOWED_CPS
     )
 
 
@@ -488,11 +512,7 @@ def strict_optional_str(value: Any, *, field_name: str = "value") -> str | None:
 
 
 def validate_safe_text(
-    value: Any,
-    *,
-    field_name: str,
-    min_len: int = 0,
-    max_len: int | None = None,
+    value: Any, *, field_name: str, min_len: int = 0, max_len: int | None = None,
     require_non_blank: bool = False,
 ) -> str:
     """Validate a required string with length bounds and zero control/bidi/surrogate chars."""
@@ -511,11 +531,7 @@ def validate_safe_text(
 
 
 def validate_safe_optional_text(
-    value: Any,
-    *,
-    field_name: str,
-    require_non_blank: bool = False,
-    max_len: int | None = None,
+    value: Any, *, field_name: str, require_non_blank: bool = False, max_len: int | None = None,
 ) -> str | None:
     if value is None:
         return None
@@ -537,7 +553,10 @@ def strict_optional_int(value: Any, *, field_name: str = "value") -> int | None:
 def strict_float(value: Any, *, field_name: str = "value") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be numeric, got {type(value).__name__}")
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field_name} exceeds float range") from exc
     if not math.isfinite(num):
         raise ValueError(f"{field_name} must be finite")
     return num
@@ -625,8 +644,7 @@ def validate_catalog_id(raw_id: str, *, field_name: str = "id") -> str:
     """Validate a catalog game/mod ID against safe charset and Windows reserved device names."""
     text = validate_safe_text(raw_id, field_name=field_name, min_len=1, max_len=64)
     cleaned = text.strip()
-    stem = cleaned.split(":", 1)[0].rstrip(" .").split(".", 1)[0].rstrip(" .").upper()
-    if not _SAFE_CATALOG_ID_RE.match(cleaned) or stem in _WIN_RESERVED_NAMES:
+    if not _SAFE_CATALOG_ID_RE.match(cleaned) or _is_windows_reserved_filename(cleaned):
         raise ValueError(
             f"Invalid {field_name}: must match ^[a-zA-Z0-9_-]{{1,64}}$ and not be reserved"
         )
@@ -648,11 +666,8 @@ def validate_str_list(
         raise ValueError(f"{field_name} must be a list of {min_items} to {max_items} strings")
     return [
         validate_safe_text(
-            item,
-            field_name=f"{field_name}[{idx}]",
-            min_len=1,
-            max_len=max_item_len,
-            require_non_blank=True,
+            item, field_name=f"{field_name}[{idx}]",
+            min_len=1, max_len=max_item_len, require_non_blank=True,
         )
         for idx, item in enumerate(value)
     ]
@@ -676,12 +691,10 @@ def check_present_bools(data: dict[str, Any], keys: tuple[str, ...]) -> None:
 def validate_profile_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
     """Strictly pre-validate POST /api/profiles/save payloads before ProfileConfigModel."""
     reject_unknown_keys(data, _PROFILE_ALLOWED_KEYS, "profile")
-    validate_safe_text(
-        data.get("id"), field_name="id", min_len=1, max_len=48, require_non_blank=True
-    )
-    validate_safe_text(
-        data.get("name"), field_name="name", min_len=1, max_len=80, require_non_blank=True
-    )
+    for key, lim in (("id", 48), ("name", 80)):
+        validate_safe_text(
+            data.get(key), field_name=key, min_len=1, max_len=lim, require_non_blank=True
+        )
     if "description" in data:
         validate_safe_text(data["description"], field_name="description", max_len=240)
     for key in ("left_trigger", "right_trigger"):

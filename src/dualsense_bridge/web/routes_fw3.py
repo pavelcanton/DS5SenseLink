@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 from typing import Annotated, Any
 
 from aiohttp import web
@@ -15,36 +14,25 @@ from dualsense_bridge.web.http_utils import (
     StrictBool,
     StrictInt,
     StrictOptBool,
+    StrictOptFloat,
     StrictOptInt,
     error_response_for,
     parse_json_object,
     require_empty_json_object,
     strict_int,
+    strict_optional_float,
     validate_safe_text,
 )
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 
 _WIRETAP_QUERY_KEYS: frozenset[str] = frozenset({"channel", "since_seq", "limit"})
 _DETENT_MIN_POS, _DETENT_MAX_POS, _DETENT_MIN_SPACING, _DETENT_MAX_COUNT = 16, 245, 12, 8
+_strict_opt_float = strict_optional_float
 
 
 def _ok_fw3(**fields: Any) -> web.Response:
     """Return FW3 JSON envelope supporting both top-level keys and window.DSB.apiJson (data)."""
     return web.json_response({"ok": True, **fields, "data": dict(fields)})
-
-
-def _strict_opt_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"float field must be numeric, got {type(value).__name__}")
-    try:
-        num = float(value)
-    except OverflowError as exc:
-        raise ValueError("numeric value exceeds float range") from exc
-    if not math.isfinite(num):
-        raise ValueError("float field must be finite")
-    return num
 
 
 def _reject_null_patch_fields(data: Any) -> Any:
@@ -115,9 +103,6 @@ def _parse_wiretap_query(request: web.Request) -> tuple[WiretapChannel | None, i
     return channel, since_seq, limit
 
 
-Fw3OptFloat = Annotated[float | None, BeforeValidator(_strict_opt_float)]
-
-
 class ProcessLoopbackRequest(BaseModel):
     """Strict request for configuring Win11 per-process WASAPI loopback."""
 
@@ -137,11 +122,11 @@ class TriggerDetentsConfigPatchRequest(BaseModel):
         list[int] | None, BeforeValidator(_validate_detent_positions_opt)
     ] = None
     hysteresis: StrictOptInt = Field(default=None, ge=2, le=32)
-    strength: Fw3OptFloat = Field(default=None, ge=0.05, le=1.0)
-    pulse_ms: Fw3OptFloat = Field(default=None, ge=4.0, le=30.0)
-    pulse_hz: Fw3OptFloat = Field(default=None, ge=60.0, le=320.0)
+    strength: StrictOptFloat = Field(default=None, ge=0.05, le=1.0)
+    pulse_ms: StrictOptFloat = Field(default=None, ge=4.0, le=30.0)
+    pulse_hz: StrictOptFloat = Field(default=None, ge=60.0, le=320.0)
     fire_on_release: StrictOptBool = None
-    cooldown_ms: Fw3OptFloat = Field(default=None, ge=10.0, le=250.0)
+    cooldown_ms: StrictOptFloat = Field(default=None, ge=10.0, le=250.0)
 
     @model_validator(mode="before")
     @classmethod
@@ -264,7 +249,11 @@ async def _handle_wiretap_clear(request: web.Request) -> web.Response:
 
 async def _handle_controllers_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return _ok_fw3(multi_pad=engine.get_multi_pad_status())
+    try:
+        status = await asyncio.to_thread(engine.get_multi_pad_status)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return _ok_fw3(multi_pad=status)
 
 
 async def _handle_controllers_scan(request: web.Request) -> web.Response:

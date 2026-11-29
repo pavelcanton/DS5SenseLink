@@ -24,6 +24,7 @@ from dualsense_bridge.web.http_utils import (
     is_disallowed_text_char,
     parse_json_object,
     sanitize_error_message,
+    validate_safe_optional_text,
     validate_safe_text,
 )
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
@@ -206,13 +207,20 @@ def _build_mods_catalog_data(
     return data
 
 
-async def _handle_mods_catalog(request: web.Request) -> web.Response:
-    catalog = request.app[APP_MOD_CATALOG_KEY]
-    downloader = request.app[APP_MOD_DOWNLOADER_KEY]
-    installer = request.app[APP_MOD_INSTALLER_KEY]
-    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
-    game_id = request.query.get("game_id") or None
-    tier_raw = request.query.get("tier") or None
+def _parse_mods_catalog_query(request: web.Request) -> tuple[str | None, ModTier | None]:
+    game_ids = request.query.getall("game_id", [])
+    tiers = request.query.getall("tier", [])
+    if len(game_ids) > 1:
+        raise ValueError("Duplicate query parameter: game_id")
+    if len(tiers) > 1:
+        raise ValueError("Duplicate query parameter: tier")
+    raw_gid = game_ids[0] if game_ids else None
+    game_id = (
+        validate_safe_optional_text(raw_gid, field_name="game_id", max_len=64) or None
+        if raw_gid is not None
+        else None
+    )
+    tier_raw = tiers[0] if tiers else None
     tier: ModTier | None = (
         "github_release"
         if tier_raw == "github_release"
@@ -220,6 +228,18 @@ async def _handle_mods_catalog(request: web.Request) -> web.Response:
         if tier_raw == "nexusmods"
         else None
     )
+    return game_id, tier
+
+
+async def _handle_mods_catalog(request: web.Request) -> web.Response:
+    catalog = request.app[APP_MOD_CATALOG_KEY]
+    downloader = request.app[APP_MOD_DOWNLOADER_KEY]
+    installer = request.app[APP_MOD_INSTALLER_KEY]
+    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
+    try:
+        game_id, tier = _parse_mods_catalog_query(request)
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
     try:
         data = await asyncio.to_thread(
             _build_mods_catalog_data,
@@ -258,7 +278,10 @@ async def _read_bounded_part_text(part: aiohttp.BodyPartReader, max_bytes: int =
         buf.extend(chunk)
         if len(buf) > max_bytes:
             raise ValueError("Multipart text field exceeds safety limit")
-    return buf.decode("utf-8").strip()
+    text = buf.decode("utf-8")
+    if any(is_disallowed_text_char(ch) for ch in text):
+        raise ValueError("Invalid mod_id in ZIP upload")
+    return text.strip()
 
 
 async def _read_bounded_part_bytes(part: aiohttp.BodyPartReader, max_bytes: int) -> bytes:
