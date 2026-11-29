@@ -8,25 +8,27 @@
 [![Status: v0.4.0-beta](https://img.shields.io/badge/Status-v0.4.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.4.0-beta)
 
 > [!NOTE]
-> **Статус `v0.4.0-beta`:** Добавлена **динамическая синхронизация каталогов игр, модов и гайда с GitHub в 1 клик** (без пересборки `.exe` и без фоновых запросов), **добавление и удаление собственных игр (`.exe`) и модов прямо из Web UI** с живым hot-reload, а также **еженедельный GitHub Actions авто-PR** для обновлений релизов модов. Программный стек проверен независимыми хард-тестами (**318 тестов: 312 основных + 6 property-fuzz с 6000+ входов, покрытие 99.1% строк / 97.5% веток [98.7% общее], 15/15 мутантов, 0 находок Semgrep, 0 ошибок `ruff` / `mypy --strict` / `node --check`**), готовый **`DualSenseBridge.exe`** доступен в [Releases](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.4.0-beta). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Статус ветки `main` (Feature Waves 1–3) и релиза `v0.4.0-beta`:** Готовый автономный **`DualSenseBridge.exe`** версии `v0.4.0-beta` доступен в [Releases](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.4.0-beta). Актуальная ветка **`main`** дополнительно включает **Feature Waves 1–3**: 7-регистровый аппаратный микшер + тест каналов (`F1`), интерактивный `<canvas>` Trigger Lab + `DSB1:` рецепты + A/B компаратор (`F2`), opt-in **Audio-to-Trigger Recoil (`A2T`)**, телеметрию **Codemasters UDP `:20778` / SCS SHM (`F8-Sim`)**, прозрачный **OBS Streamer HUD (`/overlay`)**, **Hardware Mute & DualSense Edge Deck (`F3`)**, **Win32 System Tray + Power Guardian + Dynamic Lightbar (`F4`)**, read-only **Controller Health Lab & Zero-PII Passport (`F5`)**, **CemuHook/DSU UDP `:26760` (`F6`)**, **Win11 Per-Process WASAPI Loopback (`F7`)**, **Center-Duck + Transient Shaper DSP (`T2`)**, **F8-Wiretap Inspector**, **Trigger VCM Micro-Detents (`T4`)** и **Multi-Controller Hub P1–P4 (`T3`)**.
+>
+> **Качество и безопасность (`main`):** **938 тестов пройдено** (**97.13%** комбинированного покрытия строк и веток по **18 909 строкам / 5 582 веткам**; **32 файла на 100%**), из них **77 нативных wall-clock / fuzz тестов** (`test_dsx_udp`, `test_fw3_f7_t2_audio`, `test_fuzz_properties` с 6 property-fuzz сьютами) дополнительно прогнаны с `--no-cov`; **0** ошибок `ruff`, **0** ошибок `mypy --strict` по **84 исходным файлам**, **10/10** `node --check` JS-файлов OK, **0** находок Semgrep по **158 правилам / 199 файлам**, соответствие **WCAG 2.2 AA** и строгому **CSP** (`0` `.style.*` / `innerHTML`), пассивный `doctor --json` завершается с кодом `0` и **0 PII**. Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="DualSense Bridge — локальная Web-панель (вкладка Контроллер и Связь, Mock-симулятор)" width="100%" />
   <br />
-  <sub><em>Локальная Web-панель DualSense Bridge (вкладка «Контроллер и Связь»). Все скриншоты в README сняты во встроенном <code>Mock</code>-симуляторе (<code>py run.py serve --mock</code>).</em></sub>
+  <sub><em>Локальная Web-панель DualSense Bridge (вкладка «Контроллер и Связь»). Все скриншоты в README сняты локально во встроенном <code>Mock</code>-симуляторе (<code>py run.py serve --mock</code>).</em></sub>
 </p>
 
 ---
 
 Открытый модульный софт-переходник (MIT) и локальная 9-вкладочная панель управления для **Sony DualSense / DualSense Edge** на **Windows 10 / 11** (провод **USB-C / `DS5Dongle`** и беспроводной **Bluetooth**):
 
-- каталог из **57 игр** с двойной политикой авто-уступки `native_usb_yield` (TLOU 1/2, RDR2, GTA V Enhanced, предзагруженный профиль **GTA VI** и свежие релизы) и **read-only сканером установленных игр** (Steam / Epic / Rockstar);
-- комплаентный **Mod Hub** (**25 записей**: 21 GitHub Releases + 4 NexusMods) с пакетным выбором галочками, проверкой SHA-256, защитой от Zip-Slip/симлинков, автобэкапом и откатом в 1 клик + безопасным потоком для **NexusMods** без автозапуска;
-- живой движок **Live Audio-to-Haptics** на чистом `ctypes` **WASAPI 4-ch (`0x0033`)** + потокобезопасный **Bluetooth `0x32` TLV** и **Click-Proof Mic DSP**;
-- нативная **Racing Telemetry** (Forza, EA SPORTS F1 24/25/26, Assetto Corsa / ACC / AC EVO, BeamNG.drive);
-- **Trigger Lab** с фаерволом опкодов (`0xFC–0xFE` заблокированы), сервер модов **DSX Legacy UDP 6969 (v2 + v3.1+)**, **9-вкладочный Web UI**, **Гайд покупки DualSense** и read-only **System Doctor**.
+- **Мульти-контроллеры (`T3`) и двойная связь:** до **4 одновременных DualSense / Edge** (слоты **P1–P4** с PS5 LED-масками `0x04 / 0x0A / 0x15 / 0x1B` и индивидуальными профилями), двойная политика авто-уступки `native_usb_yield`, **Hardware Mute & Edge Deck (`F3`)** через Core Audio COM (`IAudioEndpointVolume`, ноль `SendInput`), **Win32 System Tray (`--tray`, `--minimized`)**, **Eco-Battery Power Guardian** и **Dynamic Lightbar (`F4`)**;
+- **Trigger Lab (`F2`) и VCM-детенты (`T4`):** интерактивный 10-зонный `<canvas>` редактор кривых, A/B-компаратор (L2 vs R2), переносимые рецепты **`DSB1:`** (CRC-32 + фаервол опкодов `0xFC–0xFE`), рекордер сессий, opt-in **Audio-to-Trigger Recoil (`A2T`)** и opt-in **Trigger-Sync VCM Micro-Detents (`T4`)**;
+- **Live Audio-to-Haptics Pro (`F1`, `F7`, `T2`):** чистый `ctypes` **WASAPI 4-ch (`0x0033`)** + потокобезопасный **Bluetooth `0x32` TLV**, **Win11 (`Build >= 20348`) Per-Process Loopback (`F7`)** с явным fail-closed fallback на Win10, **M/S Center-Duck + Transient Shaper (`T2`)**, **7-регистровый аппаратный микшер + тест каналов (`F1`)** и **Click-Proof Mic DSP**;
+- **Racing Telemetry (`F8-Sim`), DSU Motion (`F6`) и OBS HUD (`T1`):** Forza `:5300`, EA SPORTS F1 24/25/26 `:20777`, Assetto Corsa / ACC / AC EVO SHM, BeamNG `:4444`, **Codemasters UDP `:20778`** (Dirt Rally 2.0 / EA WRC / GRID), **SCS SHM** (ETS2 / ATS), **CemuHook/DSU v1001 UDP `:26760`** с калибровкой IMU `0x05` и отдельным `FastHidInputPump` (`>=125–250 Гц`), а также прозрачный **OBS Browser Source HUD (`/overlay`)**;
+- **57 игр, Mod Hub (25 записей), DSX UDP 6969 + F8-Wiretap и Health Lab (`F5`):** каталог из **57 игр** с 1-клик синхронизацией с GitHub, CRUD своих игр/модов и read-only сканером (Steam / Epic / Rockstar); комплаентный **Mod Hub** (SHA-256, защита от Zip-Slip/симлинков, локальный `.zip` и откат в 1 клик); **DSX Legacy UDP 6969 (v2 + v3.1+, включая живой `Type 10`)** + read-only **F8-Wiretap Inspector**; read-only **Controller Health Lab & Zero-PII Passport (`F5`)** и **System Doctor**.
 
-Запускается **сразу** на Python 3.11+ (проверено на **Python 3.13** через `py`) без сторонних C/аудио-библиотек, без установки драйверов, без изменения системных служб и без конфликта с существующими локальными USB/IP-службами (например, `RuDesktop` `usbipd.exe` на TCP-порту `3240`).
+Запускается **сразу** на Python 3.11+ (проверено на **Python 3.13** через `py`) без сторонних C/аудио-библиотек, без установки драйверов ядра, без записи в NVS/EEPROM контроллера, без изменения системных служб и без конфликта с существующими локальными USB/IP-службами (например, `RuDesktop` `usbipd.exe` на TCP-порту `3240`).
 
 ---
 
@@ -47,13 +49,19 @@ py run.py trigger-test --preset heavy_rifle --side right --mock
 
 # 4. Запуск 9-вкладочной Web-панели (127.0.0.1:8765) + DSX UDP сервера (127.0.0.1:6969)
 py run.py serve --mock
+
+# 5. Расширенный запуск: системный трей Windows, свёрнутый старт и CemuHook/DSU UDP :26760
+py run.py serve --mock --tray --dsu-port 26760
+py run.py serve --minimized --dsu-port 26760   # --minimized автоматически включает --tray и --no-browser
 ```
+
+**Основные флаги `serve`:** `--host 127.0.0.1` (только loopback), `--port 8765`, `--udp-port 6969` (`0` — выкл.), `--dsu-port 0` (выкл. / opt-in по умолчанию; укажите `26760` для включения CemuHook/DSU; порт `3240` запрещён для `--port`, `--udp-port` и `--dsu-port`), `--mock`, `--wire-mode {usb,bluetooth}`, `--no-browser`, `--tray`, `--minimized`.
 
 *(Также работает через `$env:PYTHONPATH = "src"; py -m dualsense_bridge ...` или командой `dualsense-bridge ...` после `py -m pip install -e .`. Когда физический DualSense подключён по USB-C, `DS5Dongle` или Bluetooth, уберите `--mock` — адаптер автоматически откроет нативный Win32 HID интерфейс.)*
 
 ### Автономный Windows `.exe` (`DualSenseBridge.exe`)
 
-Готовый бинарник без установки Python доступен в [GitHub Releases (`v0.4.0-beta`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.4.0-beta) вместе с файлом контрольных сумм `SHA256SUMS.txt`.
+Готовый бинарник без установки Python доступен в [GitHub Releases (`v0.4.0-beta`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.4.0-beta) вместе с файлом контрольных сумм `SHA256SUMS.txt` *(для доступа к новым функциям Feature Waves 1–3 до следующего релиза соберите `.exe` из ветки `main` командой ниже или запускайте через `py run.py`)*.
 
 - **Двойной клик по `DualSenseBridge.exe`:** запускает локальную Web-панель (`http://127.0.0.1:8765`) + DSX UDP `6969` и автоматически открывает браузер (при отсутствии физического контроллера включается `Mock`-симулятор). Профили, синхронизированные/пользовательские каталоги и кэш Mod Hub сохраняются в `%LOCALAPPDATA%\DualSenseBridge` (или в папку из переменной `DUALSENSE_DATA_DIR`).
 - **Запуск из терминала с флагами:**
@@ -63,8 +71,9 @@ py run.py serve --mock
   .\DualSenseBridge.exe probe-hid
   .\DualSenseBridge.exe sync-catalogs
   .\DualSenseBridge.exe serve --mock --port 8765 --no-browser
+  .\DualSenseBridge.exe serve --tray --minimized --dsu-port 26760
   ```
-  *(Дополнительные переменные окружения: `DUALSENSE_NO_BROWSER=1` отключает автооткрытие браузера, `DUALSENSE_NO_PAUSE=1` отключает паузу консоли при фатальной ошибке.)*
+  *(Дополнительные переменные окружения: `DUALSENSE_MOCK=1` включает mock-транспорт, `DUALSENSE_NO_BROWSER=1` отключает автооткрытие браузера, `DUALSENSE_NO_PAUSE=1` отключает паузу консоли при фатальной ошибке, `DUALSENSE_DATA_DIR` переопределяет каталог данных.)*
 - **Сборка и живой smoke-тест из исходников:**
   ```powershell
   py -m pip install -e ".[build]"
@@ -77,30 +86,38 @@ py run.py serve --mock
 
 ## Скриншоты интерфейса
 
-> Все скриншоты (`1440×900`) сняты локально во встроенном **`Mock`-симуляторе** (`py run.py serve --mock`). Нажмите на любое изображение, чтобы открыть в полном размере.
+> Все скриншоты сняты локально во встроенном **`Mock`-симуляторе** (`py run.py serve --mock`): десктопные `1440px` viewport- и полноразмерные снимки вкладок/секций, изолированная карточка Controller Health Lab и компактный OBS HUD (`/overlay`). Нажмите на любое изображение, чтобы открыть в полном размере.
 
-| Trigger Lab & 10-зонная кривая (`0xFC–0xFE` заблокированы) | Живой поток Audio-to-Haptics (WASAPI / BT `0x32` + Mic DSP) |
+| Trigger Lab (`F2` 10-зонный `<canvas>`, A/B, `DSB1:`, Рекордер) | Live Audio-to-Haptics (WASAPI / BT `0x32` + Mic DSP) |
 | :---: | :---: |
 | [![Trigger Lab](docs/screenshots/trigger_lab.png)](docs/screenshots/trigger_lab.png) | [![Live Audio-to-Haptics](docs/screenshots/audio_haptics.png)](docs/screenshots/audio_haptics.png) |
 
-| Racing Telemetry (Forza / F1 / AC / AC EVO / BeamNG) | Mod Hub (25 записей, SHA-256, локальный `.zip`, откат) |
+| Hardware Deck & Edge (`F3`), Power Guardian (`F4`) & Multi-Pad (`T3`) | Pro Audio Lab (`F1` 7-рег. микшер + Тест, `A2T`, `F7` Win11, `T2` DSP, `T4` Детенты) |
 | :---: | :---: |
-| [![Racing Telemetry](docs/screenshots/telemetry.png)](docs/screenshots/telemetry.png) | [![Mod Hub](docs/screenshots/mod_hub.png)](docs/screenshots/mod_hub.png) |
+| [![Power Deck & Multi-Pad](docs/screenshots/power_deck_multipad.png)](docs/screenshots/power_deck_multipad.png) | [![Pro Audio Lab](docs/screenshots/pro_audio_lab.png)](docs/screenshots/pro_audio_lab.png) |
+
+| Racing Telemetry (`F8-Sim` Codemasters/SCS) & CemuHook/DSU (`F6`) | Controller Health Lab & Zero-PII Passport (`F5`, Read-Only) |
+| :---: | :---: |
+| [![Racing Telemetry & DSU](docs/screenshots/telemetry.png)](docs/screenshots/telemetry.png) | [![Controller Health Lab](docs/screenshots/health_lab.png)](docs/screenshots/health_lab.png) |
 
 <details>
-<summary><strong>Ещё вкладки интерфейса: Игры и Профили, DSX UDP 6969, Гайд покупки</strong></summary>
+<summary><strong>Ещё вкладки и режимы: DSX UDP + F8-Wiretap, OBS Overlay HUD, Игры и Профили, Mod Hub, Гайд покупки</strong></summary>
 
 <br />
 
-| Игры и Профили (57 игр + Read-Only сканер) | DSX Legacy UDP 6969 (v2 + v3.1+ и фаервол опкодов) |
+| DSX Legacy UDP 6969 + F8-Wiretap Inspector (HID Diff / Арбитраж) | Прозрачный OBS Browser Source HUD (`/overlay`, `T1`) |
 | :---: | :---: |
-| [![Игры и Профили](docs/screenshots/games.png)](docs/screenshots/games.png) | [![DSX UDP 6969](docs/screenshots/dsx_udp.png)](docs/screenshots/dsx_udp.png) |
+| [![DSX UDP 6969 & Wiretap](docs/screenshots/dsx_udp.png)](docs/screenshots/dsx_udp.png) | [![OBS Streamer HUD Overlay](docs/screenshots/overlay.png)](docs/screenshots/overlay.png) |
 
-**Гайд покупки DualSense и интерактивная проверка ревизии (`BDM-060` / `AK8CFIZCT2`):**
+| Игры и Профили (57 игр + Read-Only сканер + GitHub Sync) | Mod Hub (25 записей, SHA-256, локальный `.zip`, откат) |
+| :---: | :---: |
+| [![Игры и Профили](docs/screenshots/games.png)](docs/screenshots/games.png) | [![Mod Hub](docs/screenshots/mod_hub.png)](docs/screenshots/mod_hub.png) |
+
+**Гайд покупки DualSense (`BDM-060` / `AK8CFIZCT2`), проверка ревизии и внешние сопутствующие инструменты:**
 
 [![Гайд покупки DualSense](docs/screenshots/buyers_guide.png)](docs/screenshots/buyers_guide.png)
 
-<sub><em>Примечание: вкладка <strong>System Doctor</strong> (read-only диагностика локального ПК, также доступна через <code>py run.py doctor</code>) намеренно опущена из галереи, чтобы не публиковать локальную конфигурацию хоста.</em></sub>
+<sub><em>Примечание о приватности: вкладка <strong>System Doctor</strong> (read-only диагностика локального ПК, также доступна через <code>py run.py doctor</code>) намеренно исключена из галереи, чтобы не публиковать локальную конфигурацию хоста. На скриншоте <strong>Controller Health Lab</strong> показана исключительно Zero-PII карточка диагностики контроллера без данных хоста.</em></sub>
 
 </details>
 
@@ -108,30 +125,60 @@ py run.py serve --mock
 
 ## Что внутри
 
-- **Каталог из 57 игр, Dual-Connection Auto-Yield и Read-Only Сканер (`core/`, `data/games_catalog.json`)**:
-  - **57 проверенных игр** (`33` с `native_usb_yield`, `9` гоночных симуляторов, `3` под DSX UDP 6969, `12` автопрофилей), включая **The Last of Us Part I & II Remastered**, **Red Dead Redemption 2**, **GTA V Enhanced / Legacy**, предзагруженный профиль **Grand Theft Auto VI (Preload)**, Cyberpunk 2077, Kingdom Come: Deliverance II, DOOM: The Dark Ages и новинки.
-  - **Двойная политика подключения**: по **USB-C / `DS5Dongle`** мост автоматически переходит в `native_usb_yield` (уступает HID и 4-канальный WASAPI нативному Sony PC SDK игры); по обычному **Bluetooth** автоматически применяет игровой профиль и живой BT `0x32` Audio-to-Haptics. Отдельно поддерживается режим `Direct-HID Yield` для прямых HID-модов (например, `OldKrab/rdr2-dualsense`).
-  - **Read-Only Сканер установленных игр (`core/game_scanner.py`)**: только чтение Steam `libraryfolders.vdf` / `appmanifest_*.acf`, манифестов Epic `.item` и реестра Rockstar — без каких-либо изменений в папках игр.
-- **Комплаентный Mod Hub (`mods/`, `data/mods_catalog.json`)**:
-  - **25 записей** (`21` Tier 1 GitHub Releases, включая прошивку `awalol/DS5Dongle v0.8.0 .uf2`, моды RDR2/GTA V/Control/Dead Space/DOOM/SH2 и загрузчики ScriptHook/LemonUI/ASI Loader + `4` Tier 2 NexusMods) с выбором **галочками** для пакетной загрузки.
-  - Строгий **HTTPS-allowlist** (`github.com`, `api.github.com`, `objects/release-assets.githubusercontent.com`, `api.nexusmods.com`, `*.nexus-cdn.com`), проверка контрольных сумм **SHA-256 / `SHA256SUMS` / `.sha256` / нативного `assets[].digest` GitHub** (транспортная целостность CDN; при задании `pinned_sha256` также защищает от перезаписи изменяемых тегов), блокировка **Zip-Slip**, POSIX-симлинков, case-коллизий NTFS, зарезервированных имён Windows и zip-бомб.
-  - Автоматический **бэкап перезаписываемых файлов и откат (Rollback) в 1 клик**; установщики `.exe`, архивы `.rar` и прошивки `.uf2` только сохраняются в `downloads/mods/` и **никогда не запускаются автоматически**.
-  - **Комплаентный NexusMods-поток**: официальные ссылки в 1 клик + локальный импорт `.zip` в панель, либо опциональный эфемерный **Premium API Key** только на текущую сессию (никогда не записывается на диск и не попадает в манифесты/логи).
-- **Live Audio-to-Haptics и Click-Proof Mic DSP (`audio/`)**:
-  - **Чистый `ctypes` WASAPI (`audio/wasapi_ctypes.py`, `audio/wasapi_com.py`, `audio/live_stream.py`)**: системный loopback-захват (`0x88060000`, 10 мс silence guard, MMCSS `"Pro Audio"`) без сторонних аудиопакетов → нативный **4-канальный USB-рендер `0x0033`** (строгий отбор `VID_054C` по `PKEY_Device_InstanceId`, без `AUTOCONVERTPCM`) либо **потокобезопасный Bluetooth `0x32` TLV** (`3 кГц int8`, такт `10.67 мс`, авто-пауза при `native_usb_yield`).
-  - 4-канальный кроссовер, синтез **Rumble-to-VCM 60/160 Гц**, ресемплер 16:15 (`512 → 480`) и **Click-Proof Mic DSP** (`DualPulse`: 100 Гц 2-й порядок Баттерворт HPF + 5 мс hop RMS gate, 20 мс open, 30 мс look-ahead, -30 дБ пол + `+12 дБ` tanh soft-clip).
-  - Автоматическое распознавание сборки ОС: на **Windows 10 (< Build 20348, включая 22H2 / 19045)** включается явный fallback на system-wide WASAPI loopback, а на **Windows 11 / Build 20348+** поддерживается per-process loopback.
-- **Racing Telemetry (`telemetry/`)**:
-  - Встроенные приёмники и бинарные парсеры: **Forza** UDP `:5300` (`232/311/324/331 B` — FH5, FH6 Preload, FM2023), **EA SPORTS F1 24/25/26** UDP `:20777` (`60 B`/`59 B` + `MotionEx`), **Assetto Corsa / ACC** (`Local\acpmf_physics`, `800 B`), **Assetto Corsa EVO** (`Local\acevo_pmf_physics`) и **BeamNG.drive** OutGauge `:4444`.
-  - Динамическая трансляция ABS, трекшн-контроля, пробуксовки, оборотов и ручника на адаптивные триггеры L2/R2 и Lightbar с автоматическим сбросом при `IsRaceOn=0`.
-- **Побитовый HID-протокол и Trigger Opcode Firewall (`protocol/`)**:
-  - USB `0x01`/`0x02` (`64 B`/`48 B`), BT `0x31`/`0x32`/`0x36`/`0x39` (`78 B..547 B`) с TLV (`0x10..0x16`), IEEE CRC-32 (`0xA1`/`0xA2`/`0xA3`/`0x53`), автозащита от сброса аудио-хаптики (`valid_flag0 = 0x01|0x02` + `valid_flag2 = 0x04`).
-  - Все официальные (`0x05/0x21/0x25/0x26`) и расширенные (`0x22/0x23/0x27`) опкоды `Nielk1` + строгий **Trigger Opcode Firewall**, блокирующий опасные `0xFC–0xFE` и устаревшие legacy-опкоды.
-- **DSX v2 + v3.1+ Legacy UDP 6969 (`mods/dsx_udp.py`) и арбитраж приоритетов (`core/`)**:
-  - Полная обработка пакетов Types `0..11` (триггеры, RGB, LEDs, Rumble, Haptics, Base64 Audio, Status Reply) с фаерволом опкодов и арбитражем `MOD_UDP > MANUAL_LAB > TELEMETRY > GAME_PROFILE > DEFAULT` + запись, экспорт и воспроизведение кривых Trigger Lab.
-- **9-вкладочный Local Web UI (`web/`)**:
-  - Вкладки: **Контроллер и Связь** (интерактивный SVG DualSense + Dual-Connection Auto-Yield), **Trigger Lab & Запись** (10-зонная кривая + рекордер), **Аудио-хаптика Live** (WASAPI / BT `0x32` + Mic DSP), **Racing Telemetry** (живые счётчики + симулятор), **Игры и Профили** (сканер + 57 игр), **Mod Hub** (галочки + локальный `.zip` + откат), **DSX UDP 6969**, **Гайд покупки** (с проверкой ревизии по модели/FCC ID/серийнику) и **System Doctor**.
-  - Строгий биндинг на loopback (`127.0.0.1`), `CSP default-src 'self'`, `X-Frame-Options: DENY`, защита от CSRF/CSWSH и DNS rebinding.
+### Feature Wave 1 — Аппаратный микшер, Интерактивный Trigger Lab, A2T, Расширенная телеметрия и OBS HUD
+
+- **`F1` — 7-регистровый аппаратный микшер DualSense и тест каналов (`audio/channel_test.py`, `protocol/reports.py`, `mods/dsx_udp.py`):**
+  - Прямое управление регистрами `speaker_volume` (0..255), `headphone_volume` (0..127), `mic_volume` (0..64), `audio_control` (`0x00` HP / `0x20` Spk+HP / `0x30` Spk), `audio_control2`, `led_brightness` и `motor_power_reduction`.
+  - Изолированный тест каналов (**VCM L / VCM R / VCM Both** на USB & BT и **USB Speaker L / R** на USB-C) и живая обработка аудио-пакетов **DSX `Type 10`** (Base64 audio haptics).
+- **`F2` — Интерактивный 10-зонный Trigger Lab, A/B-компаратор и рецепты `DSB1:` (`core/recipes.py`, `web/static/trigger_canvas.js`):**
+  - HiDPI `<canvas>` редактор кривых по 10 зонам хода (0..8) с перетаскиванием мышью, полной клавиатурной доступностью (`←/→`, `↑/↓`, `0–8`) и живыми курсорами хода L2/R2 + статус-байтами обратной связи.
+  - **A/B Split Comparator** (мгновенное сравнение пресетов на L2 и R2 с кнопкой `A↔B`) и компактный формат обмена профилями **`DSB1:`** (`zlib` + `base64url` + IEEE CRC-32 + проверка Trigger Opcode Firewall).
+- **`A2T` — Opt-in Audio-to-Trigger Recoil (`core/audio_trigger.py`):**
+  - Выключено по умолчанию (**opt-in**); преобразует аудио-пики в короткие импульсы отдачи исключительно через официальные опкоды (`0x21` Feedback / `0x25` Weapon / `0x26` Vibration) с адаптивным EMA-полом шума, cooldown и жёстким ограничителем **BT `<= 10 Гц`**.
+- **`F8-Sim` — Расширение гоночных и автосимуляторов (`telemetry/parsers.py`, `telemetry/receivers.py`):**
+  - В дополнение к **Forza** UDP `:5300` (`232/311/324/331 B` — FH5, FH6 Preload, FM2023), **EA SPORTS F1 24/25/26** UDP `:20777` (`60 B`/`59 B` + `MotionEx`), **Assetto Corsa / ACC** (`Local\acpmf_physics`, `800 B`), **Assetto Corsa EVO** (`Local\acevo_pmf_physics`) и **BeamNG.drive** OutGauge `:4444` добавлены **Codemasters Extradata v3 UDP `:20778`** (Dirt Rally 2.0 / EA WRC / GRID) и **SCS Telemetry SDK SHM (`Local\SCSTelemetry`)** (Euro Truck Simulator 2 / American Truck Simulator).
+- **`T1` — Прозрачный OBS Browser Source HUD (`/overlay`, `web/static/overlay.*`):**
+  - Локальный прозрачный оверлей без сторонних скриптов (`http://127.0.0.1:8765/overlay`, поддерживает `?compact=1&show=triggers,haptics,gyro,battery`) с живой полосой Lightbar, ходом и 10-зонными кривыми L2/R2, VCM RMS и радаром гироскопа.
+
+### Feature Wave 2 — Аппаратный пульт & Edge, Трей / Power Guardian, Health Lab и CemuHook/DSU
+
+- **`F3` — Hardware Control Deck и Read-Only DualSense Edge (`core/hardware_deck.py`, `audio/endpoint_volume.py`, `protocol/edge.py`):**
+  - Opt-in управление громкостью и Mute Windows через чистый `ctypes` **Core Audio COM (`IAudioEndpointVolume`)** с **нулевой инъекцией клавиш (zero `SendInput`)** и синхронизацией аппаратного Mute LED контроллера.
+  - Поддержка стандартного **DualSense (`PID 0x0CE6`)** и строго read-only декодер **DualSense Edge (`PID 0x0DF2`)**: телеметрия кнопок `Fn-L` / `Fn-R`, задних лепестков `Paddle-L` / `Paddle-R`, активного слота профиля (1–4), механических ограничителей триггеров (`L2/R2 Stop`) и регулировки громкости `Fn + D-Pad ↑/↓`.
+- **`F4` — Win32 System Tray, Eco-Battery Power Guardian и Dynamic Lightbar (`core/win32_tray.py`, `core/power_guardian.py`, `core/led_effects.py`):**
+  - Нативная иконка в системном трее Windows на чистом `ctypes` (`--tray`, `--minimized`) с быстрым меню (открыть Web UI, вкл/выкл Live-хаптику, Eco-режим, чистый разрыв BT, выход).
+  - **Power Guardian:** автоматический **Idle Trigger Disarm** (снятие нагрузки с катушек триггеров при простое), **Auto Eco-Throttle** (фирменные `motor_power_reduction` и `LedBrightness.LOW` при низком заряде по BT), opt-in **5-LED Battery Fuel Bar** и чистый разрыв ACL-канала через **`IOCTL_BTH_DISCONNECT_DEVICE` (`0x0041000C`)** без удаления сопряжения (`BluetoothRemoveDevice` никогда не вызывается).
+  - **Dynamic Lightbar:** режимы `static`, `battery`, `charging_pulse`, `audio_reactive` с защитой радиоканала **BT `<= 10 Гц`**.
+- **`F5` — Controller Health Lab и Zero-PII Passport (`core/health_bench.py`, `web/static/health_lab.js`):**
+  - Строго read-only диагностика (**0 записей в NVS/EEPROM**): частота опроса HID (`Polling Hz`), перцентили `p50 / p95 / p99`, процент потерь RF/USB, OS scheduling jitter, **36-секторная круговая диаграмма стиков**, смещение центра (drift), детектор snapback, безопасный стенд актуаторов (только официальные `0x05` / `0x21` + Rumble) и экспорт **Zero-PII Health Passport** в Markdown/JSON (без MAC, серийника, имени пользователя и локальных путей).
+- **`F6` — CemuHook / DSU v1001 Motion UDP Server и Fast HID Input Pump (`telemetry/dsu_server.py`, `protocol/calibration.py`, `core/_hid_async.py`):**
+  - Loopback-сервер **DSU v1001** на `127.0.0.1:26760` (`--dsu-port`; порт `3240` запрещён) для **Dolphin / Cemu / Yuzu / Ryujinx / Steam**, использующий виртуальный MAC слота (`00:00:00:00:00:01` — реальный MAC не раскрывается), заводскую read-only калибровку IMU **Feature Report `0x05`** и отдельный фоновый поток `FastHidInputPump` (`>=125–250 Гц`).
+
+### Feature Wave 3 — Win11 Per-Process Loopback, DSP T2, Wiretap, VCM Micro-Detents и Multi-Pad
+
+- **`F7` — Win11 Per-Process WASAPI Loopback (`audio/process_loopback.py`):**
+  - На **Windows 11 (`Build >= 20348`)** захватывает аудио конкретной игры (включая дерево дочерних процессов) через `ActivateAudioInterfaceAsync` (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`), отсекая Discord и браузер; список процессов содержит только PID и безопасное имя `.exe` без путей.
+  - На **Windows 10 (`< Build 20348`, включая 22H2 / 19045)** срабатывает явный **fail-closed fallback** на system-wide WASAPI loopback с рекомендацией режима `T2`.
+- **`T2` — M/S Center-Duck + Transient Shaper Haptics DSP (`audio/haptics.py`):**
+  - Однопроходный DSP-режим `transient_center_duck` (подавление центрального канала с голосом/диалогами + быстрая/медленная огибающая 2 мс / 45 мс для акцента выстрелов и ударов, **`< 1 мс` на 480 фреймов**); режим `standard` остаётся побитово идентичным классическому LPF-кроссоверу.
+- **`F8-Wiretap` — Read-Only Bridge Wiretap Inspector (`core/wiretap.py`):**
+  - Opt-in кольцевой буфер на 100 событий с живым фильтром по каналам **`arbitration`** (смена приоритета слоёв и Yield), **`hid_diff`** (побайтовые изменения выходных HID-отчётов с именованными секциями) и **`dsx_packet`** (обезличенные пакеты DSX UDP с полным PII-scrubbing).
+- **`T4` — Trigger-Synchronized VCM Micro-Detents (`core/trigger_detents.py`):**
+  - Opt-in тактильные VCM-щелчки по порогам хода L2/R2 с гистерезисом Шмитта (одиночный/двойной/тройной пресет, опция `Fire-on-Release`), подмешиваемые в USB 4-ch WASAPI и Bluetooth `0x32` TLV без вмешательства в HID-опкоды адаптивных триггеров.
+- **`T3` — Multi-Controller Hub (`core/multi_pad.py`):**
+  - Поддержка до **4 одновременных DualSense / DualSense Edge** на слотах **P1–P4** с нативными PS5 LED-масками (`0x04`, `0x0A`, `0x15`, `0x1B`), переключением активного слота, раздельным назначением профилей и честным предупреждением о разделяемой полосе радиоканала Bluetooth `0x32` (3 кГц) при подключении 2+ геймпадов по BT.
+
+### Базовое ядро — Каталоги, Mod Hub, HID-протокол и Безопасность
+
+- **Каталог из 57 игр, Dual-Connection Auto-Yield и Read-Only Сканер (`core/`, `data/games_catalog.json`):**
+  - **57 проверенных игр** (`33` с `native_usb_yield`, `9` гоночных симуляторов, `3` под DSX UDP 6969, `12` автопрофилей), включая **The Last of Us Part I & II Remastered**, **Red Dead Redemption 2**, **GTA V Enhanced / Legacy**, предзагруженный профиль **Grand Theft Auto VI (Preload)**, Cyberpunk 2077, Kingdom Come: Deliverance II, DOOM: The Dark Ages и новинки + **1-клик синхронизация с GitHub** и CRUD своих игр в Web UI.
+  - **Двойная политика подключения:** по **USB-C / `DS5Dongle`** мост автоматически переходит в `native_usb_yield`; по обычному **Bluetooth** включает игровой профиль и живой BT `0x32` Audio-to-Haptics. Поддерживается `Direct-HID Yield` (напр. `OldKrab/rdr2-dualsense`) и read-only сканер Steam / Epic / Rockstar (`core/game_scanner.py`).
+- **Комплаентный Mod Hub (`mods/`, `data/mods_catalog.json`):**
+  - **25 записей** (`21` Tier 1 GitHub Releases, включая прошивку `awalol/DS5Dongle v0.8.0 .uf2`, моды RDR2/GTA V/Control/Dead Space/DOOM/SH2 и ScriptHook/LemonUI/ASI Loader + `4` Tier 2 NexusMods) с пакетным выбором галочками и CRUD своих модов.
+  - Строгий **HTTPS-allowlist**, проверка **SHA-256 / `SHA256SUMS` / `.sha256` / GitHub `assets[].digest`**, защита от **Zip-Slip**, POSIX-симлинков, NTFS case-коллизий и zip-бомб, автобэкап и **откат (Rollback) в 1 клик**; `.exe`/`.rar`/`.uf2` никогда не запускаются автоматически. Комплаентный поток **NexusMods** (официальные ссылки + локальный `.zip` или эфемерный сессионный Premium API Key).
+- **Побитовый HID-протокол, Trigger Opcode Firewall и Local Web UI (`protocol/`, `web/`):**
+  - USB `0x01`/`0x02` (`64 B`/`48 B`), BT `0x31`/`0x32`/`0x36`/`0x39` (`78 B..547 B`) с TLV (`0x10..0x16`), IEEE CRC-32 (`0xA1`/`0xA2`/`0xA3`/`0x53`), защита аудио-хаптики (`valid_flag0 = 0x01|0x02` + `valid_flag2 = 0x04`), **Trigger Opcode Firewall** (`0xFC–0xFE` и legacy-опкоды заблокированы) и 6-уровневый арбитраж `MOD_UDP > MANUAL_LAB > TELEMETRY > AUDIO_TRIGGER > GAME_PROFILE > DEFAULT`.
+  - Строгий loopback-биндинг (`127.0.0.1`), `CSP default-src 'self'` (0 inline-стилей и `innerHTML`), `X-Frame-Options: DENY`, защита от CSRF/CSWSH и DNS rebinding, соответствие **WCAG 2.2 AA**.
 
 ---
 
@@ -154,15 +201,15 @@ py run.py serve --mock
   python -m pip install -e .
   ```
 - **Команда `dualsense-bridge` не найдена в `PATH`:** Запускайте напрямую через `py -m dualsense_bridge ...` или `py run.py ...` (команды `py run.py doctor` и `py run.py probe-hid` работают полностью на стандартной библиотеке даже до `pip install`).
-- **Баг «USB после Bluetooth» (тихая аудио-хаптика по кабелю):** Если DualSense ранее был подключён по Bluetooth, а затем воткнут по USB-C, прошивка Sony может не поднять 4-канальное USB-аудиоустройство. **Решение:** зажмите кнопку **PS на 10 секунд** до полного выключения геймпада, затем снова подключите кабель USB-C и проверьте `py run.py doctor` / `py run.py probe-hid`.
+- **Баг «USB после Bluetooth» (тихая аудио-хаптика по кабелю):** Если DualSense ранее был подключён по Bluetooth, а затем воткнут по USB-C, прошивка Sony может не поднять 4-канальное USB-аудиоустройство (`VID_054C`). **Решение:** зажмите кнопку **PS на 10 секунд** до полного выключения геймпада, затем снова подключите кабель USB-C и проверьте 4-канальный WASAPI аудио-выход через `py run.py doctor` или `py run.py probe-hid`.
 - **Конфликт HID со Steam Input / DS4Windows / HidHide:** Если физический HID-интерфейс не открывается (`Access Denied` / занят) или в играх двоятся нажатия, отключите Steam Input для контроллеров PlayStation для нужной игры, закройте DS4Windows или добавьте Python / DualSense Bridge в исключения **HidHide**.
-- **Запрос брандмауэра Windows (UDP `6969` / гоночная телеметрия):** DSX UDP (`6969`) и приёмники Forza (`5300`), F1 (`20777`), BeamNG (`4444`) слушают **только `127.0.0.1` (loopback)** и не открывают порты в локальную сеть или интернет.
+- **Запрос брандмауэра Windows (UDP-порты):** Серверы **DSX UDP (`6969`)**, **CemuHook/DSU (`26760`)** и приёмники телеметрии **Forza (`5300`)**, **F1 (`20777`)**, **Codemasters (`20778`)** и **BeamNG (`4444`)** слушают **только `127.0.0.1` (loopback)** и не открывают порты в локальную сеть или интернет. TCP/UDP-порт `3240` жёстко зарезервирован под локальные USB/IP-службы и никогда не используется.
 
 ---
 
-## Внешние сопутствующие инструменты (вне скоупа DualSense Bridge) / External Companion Tools
+## Внешние сопутствующие инструменты (вне скоупа DualSense Bridge)
 
-DualSense Bridge придерживается строгой политики **Zero-Driver / Zero-Flash / Anti-Cheat Hygiene**: мы намеренно **не** включаем запись в NVS-память контроллера, драйверы ядра (`ViGEmBus` / `HidHide`), опасные заводские опкоды `0xFC–0xFE` и сторонние аудио-комбайны. Для встроенного стримерского HUD откройте локальный OBS Browser Source: `http://127.0.0.1:8765/overlay` (`?compact=1&show=triggers,haptics,gyro,battery`). Для задач вне скоупа используйте профильные инструменты:
+DualSense Bridge придерживается строгой политики **Zero-Driver / Zero-Flash / Anti-Cheat Hygiene**: мы намеренно **не** включаем запись в NVS/EEPROM-память контроллера, драйверы ядра (`ViGEmBus` / `HidHide`), опасные заводские опкоды `0xFC–0xFE` и сторонние аудио-комбайны. Для встроенного стримерского HUD откройте локальный OBS Browser Source: `http://127.0.0.1:8765/overlay` (`?compact=1&show=triggers,haptics,gyro,battery`). Для задач вне скоупа используйте профильные инструменты:
 
 - **Калибровка стиков / TMR (NVS Flash):** [dualshock-tools.github.io](https://dualshock-tools.github.io/) (браузерный WebHID)
 - **Официальная прошивка и профили DualSense Edge (EEPROM):** [Sony PlayStation Accessories](https://controller.dl.playstation.net/controller/lang/en/2100004.html)
@@ -175,17 +222,20 @@ DualSense Bridge придерживается строгой политики **
 
 ```powershell
 py -m pip install -e ".[dev]"
+
+# Основной набор (938 тестов, branch+statement coverage >= 95%)
 py -m pytest -q --cov-branch --cov-fail-under=95
-py -m pytest -q --no-cov tests/test_fuzz_properties.py
+
+# Из них 77 нативных wall-clock микробенчмарков и property-fuzz тестов (повторный прогон с --no-cov)
+py -m pytest -q --no-cov tests/test_dsx_udp.py tests/test_fw3_f7_t2_audio.py tests/test_fuzz_properties.py
+
+# Линтер, строгая типизация (84 исходных файла) и синтаксис всех 10 JS-модулей Web UI
 py -m ruff check src tests run.py scripts
-py -m mypy --strict --explicit-package-bases src tests run.py scripts
-node --check src/dualsense_bridge/web/static/app.js
-node --check src/dualsense_bridge/web/static/panels.js
-node --check src/dualsense_bridge/web/static/catalog_ui.js
-node --check src/dualsense_bridge/web/static/trigger_canvas.js
-node --check src/dualsense_bridge/web/static/features_ui.js
-node --check src/dualsense_bridge/web/static/overlay.js
+py -m mypy --strict --explicit-package-bases src run.py scripts
+Get-ChildItem src/dualsense_bridge/web/static/*.js | ForEach-Object { node --check $_.FullName }
 ```
+
+Полный список проверяемых JS-модулей в `src/dualsense_bridge/web/static/`: `app.js`, `catalog_ui.js`, `features_ui.js`, `health_lab.js`, `overlay.js`, `panels.js`, `power_deck_ui.js`, `pro_lab_ui.js`, `trigger_canvas.js`, `visual_fx.js`.
 
 ---
 
