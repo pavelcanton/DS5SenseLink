@@ -47,7 +47,13 @@ from dualsense_bridge.core.game_scanner import (
     validate_safe_scan_dir,
 )
 from dualsense_bridge.data import load_json_resource
-from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry
+from dualsense_bridge.mods.catalog import (
+    MOD_ROLES,
+    ModCatalog,
+    ModCatalogEntry,
+    is_windows_reserved_name,
+    sanitize_mod_id,
+)
 from dualsense_bridge.mods.downloader import (
     HttpResponseData,
     ModDownloader,
@@ -716,6 +722,121 @@ class TestCurated2025To2026CatalogsAndRequires:
         assert "nexus_fh5_dsx_104" in all_ids
         assert "tpetsas_dualsensitive" in all_ids
         assert "osyka_inputnext" in cat.get("osyka_inputnext_skyrim_se").requires
+        assert "nexus_cp2077_11463" not in all_ids
+        cp2077 = next(g for g in GAME_CATALOG if g.game_id == "cyberpunk_2077")
+        assert "nexus_cp2077_11463" not in cp2077.recommended_mods
+        assert "nexus_cp2077_4156" in cp2077.recommended_mods
+
+    def test_v061_mod_guide_fields_validation_compat_and_bundled_quality(self) -> None:
+        # 1. Backward compatibility when custom user JSON omits all v0.6.1 optional fields
+        legacy = ModCatalogEntry.model_validate(_sample_mod_dict())
+        assert legacy.recommended is False and legacy.recommended_label == ""
+        assert legacy.role == "triggers_haptics" and legacy.summary_ru == ""
+        assert legacy.what_it_adds == () and legacy.community_review == ""
+        assert legacy.connection_req == "" and legacy.pair_with == ()
+        pub = legacy.to_public_dict()
+        assert pub["id"] == "pnp_demo_mod" and pub["what_it_adds"] == [] and pub["pair_with"] == []
+
+        # 2. Valid explicit fields, None-to-empty-tuple & case-insensitive pair_with deduplication
+        rich = ModCatalogEntry.model_validate(
+            _sample_mod_dict(
+                recommended=True, recommended_label="⭐ Рекомендуем", role="ps_icons",
+                summary_ru="Меняет иконки.", what_it_adds=None, community_review="Хорошие отзывы.",
+                connection_req="USB или Bluetooth", pair_with=["m_a", "m_b", "M_A"],
+            )
+        )
+        assert rich.what_it_adds == () and rich.pair_with == ("m_a", "m_b")
+        assert ModCatalogEntry.model_validate(_sample_mod_dict(pair_with=None)).pair_with == ()
+
+        # 3. Fail-closed rejections across all v0.6.1 fields (incl. BiDi/ZWSP, case self-ref, pad)
+        bad_cases: tuple[dict[str, object], ...] = (
+            {"recommended": 1}, {"recommended": "true"}, {"recommended": None},
+            {"recommended_label": 123}, {"recommended_label": "a" * 97},
+            {"recommended_label": " " * 100 + "a"}, {"recommended_label": "ok\u2066x"},
+            {"recommended_label": "bad\x00lbl"}, {"role": "unknown_role"}, {"role": 42},
+            {"summary_ru": "x" * 401}, {"summary_ru": " " * 405 + "a"},
+            {"summary_ru": "ok\u202etext"}, {"summary_ru": "bad\x07sum"},
+            {"what_it_adds": "not-a-list"}, {"what_it_adds": ["   "]},
+            {"what_it_adds": ["\u200b"]}, {"what_it_adds": ["ok\ufeff"]},
+            {"what_it_adds": [f"b{i}" for i in range(13)]}, {"what_it_adds": ["z" * 181]},
+            {"community_review": "r" * 601}, {"community_review": "ok\u200fy"},
+            {"connection_req": "c" * 241}, {"connection_req": "ok\u061cz"},
+            {"pair_with": "not-a-list"}, {"pair_with": ["../evil"]}, {"pair_with": ["CON"]},
+            {"pair_with": [f"p{i}" for i in range(17)]}, {"pair_with": ["pnp_demo_mod"]},
+            {"pair_with": ["PNP_DEMO_MOD"]}, {"requires": ["pnp_demo_mod"]},
+            {"requires": ["PNP_DEMO_MOD"]},
+        )
+        for overrides in bad_cases:
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_mod_dict(**overrides))
+
+        # 4. Every bundled mod has plain-Russian guide metadata, valid role, pair_with & 0 jargon
+        cat = ModCatalog()
+        all_ids = {m.id for m in cat.list_entries()}
+        forbidden_jargon = ("Auto-Yield", "DSX UDP 6969", "Direct-HID Yield")
+        for mod in cat.list_entries():
+            assert mod.role in MOD_ROLES
+            assert mod.summary_ru and any("а" <= ch.lower() <= "я" for ch in mod.summary_ru)
+            assert len(mod.what_it_adds) >= 3
+            assert mod.community_review and mod.connection_req
+            for pid in mod.pair_with:
+                assert pid in all_ids and pid != mod.id
+            pub_text = json.dumps(mod.to_public_dict(), ensure_ascii=False)
+            for term in forbidden_jargon:
+                assert term not in pub_text, f"Jargon {term!r} found in mod {mod.id}"
+
+        # Exemplary RDR2 & special-role checks
+        oldkrab = cat.get("oldkrab_rdr2_dualsense")
+        ps_icons = cat.get("nexus_rdr2_ps_icons")
+        dsx_rdr2 = cat.get("zyancalili_rdr2_dsx")
+        assert oldkrab.recommended is True and oldkrab.role == "triggers_haptics"
+        assert "nexus_rdr2_ps_icons" in oldkrab.pair_with
+        assert ps_icons.recommended is True and ps_icons.role == "ps_icons"
+        assert "oldkrab_rdr2_dualsense" in ps_icons.pair_with
+        assert dsx_rdr2.recommended is False and dsx_rdr2.role == "triggers_haptics"
+        loader_ids = (
+            "scripthookrdr2dotnet_v2", "lemonui", "ultimate_asi_loader", "scripthookvdotnet"
+        )
+        for lid in loader_ids:
+            assert cat.get(lid).role == "loader_dependency"
+        assert cat.get("awalol_ds5dongle").role == "hardware_firmware"
+        assert cat.get("tpetsas_sh2_pacemaker").role == "performance_fix"
+        assert cat.get("wujekfoliarz_dualsensey").role == "companion"
+
+    def test_v061_mod_catalog_fail_closed_security_edges(self) -> None:
+        assert is_windows_reserved_name(123) is False
+        with pytest.raises(ValueError, match="string"):
+            sanitize_mod_id(123)  # type: ignore[arg-type]
+        bad_entries: tuple[dict[str, object], ...] = (
+            {"asset_type": "zip.exe"},
+            {"games": "rdr2"},
+            {"games": [f"g{i}" for i in range(129)]},
+            {"games": ["../evil"]},
+            {"stars": True},
+            {"sha256_asset_pattern": "../SHA256SUMS"},
+            {"notes": 123},
+            {"notes": "bad\x00note"},
+            {"notes": "n" * 1001},
+            {"pinned_sha256": "a" * 63 + "\n"},
+            {"release_api_url": "https://api.github.com/repos/o/r/other"},
+            {"page_url": "https://www.nexusmods.com/reddeadredemption2/mods/660"},
+            {
+                "tier": "nexusmods",
+                "release_api_url": "https://api.nexusmods.com/v1/games/g/mods/1/other.json",
+                "page_url": "https://www.nexusmods.com/g/mods/1",
+            },
+        )
+        for overrides in bad_entries:
+            with pytest.raises(ValidationError):
+                ModCatalogEntry.model_validate(_sample_mod_dict(**overrides))
+        with pytest.raises(ValueError, match="iterable"):
+            ModCatalog("bad")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="ModCatalogEntry"):
+            ModCatalog([123])  # type: ignore[list-item]
+        cat = ModCatalog([ModCatalogEntry.model_validate(_sample_mod_dict())])
+        assert cat.reload_from_raw("not-a-list") is False
+        assert cat.reload_from_raw([_sample_mod_dict(id="reloaded_mod")]) is True
+        assert cat.get("reloaded_mod").id == "reloaded_mod"
 
 
 # =============================================================================
@@ -764,9 +885,8 @@ class TestNexusFilenameAutoMatcher:
         assert match_nexus_mod_id_from_filename(
             "Cyberpunk DualSense-4156-2-0-1-1700000000.zip", cat
         ) == "nexus_cp2077_4156"
-        assert match_nexus_mod_id_from_filename("Enhanced_DualSense-11463-1-0.zip", cat) == (
-            "nexus_cp2077_11463"
-        )
+        # Bogus Cyberpunk #11463 (unrelated Camera Height Adjuster) was removed in v0.6.1
+        assert match_nexus_mod_id_from_filename("Enhanced_DualSense-11463-1-0.zip", cat) is None
         assert match_nexus_mod_id_from_filename("Skyrim SE Triggers-66165-1-3.zip", cat) == (
             "nexus_skyrim_dsx"
         )

@@ -186,7 +186,12 @@ class TestCatalogManagerThreeLayerOracle:
         # Add custom mod -> immediately resolvable in ModCatalog!
         saved_mod = mgr.upsert_user_mod(_sample_user_mod())
         assert saved_mod["source"] == "user"
-        assert mod_catalog.get(str(saved_mod["id"])).name == "Custom Game DualSense Mod"
+        loaded_mod = mod_catalog.get(str(saved_mod["id"]))
+        assert loaded_mod.name == "Custom Game DualSense Mod"
+        # Backward compatibility when custom JSON omits optional v0.6.1 guide fields
+        assert loaded_mod.recommended is False and loaded_mod.role == "triggers_haptics"
+        assert loaded_mod.what_it_adds == () and loaded_mod.pair_with == ()
+        assert loaded_mod.to_public_dict()["summary_ru"] == ""
 
         # Reject non-allowlisted mod URL (evil host)
         with pytest.raises(ValidationError):

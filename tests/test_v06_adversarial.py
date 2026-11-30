@@ -272,7 +272,7 @@ def test_v06_scale_trigger_effect_bad_types_and_zoned_vibration_regression() -> 
 
 _BUNDLED_MOD_CATALOG = ModCatalog()
 _BUNDLED_NEXUS_IDS = frozenset(m.id for m in _BUNDLED_MOD_CATALOG.list_entries(tier="nexusmods"))
-_KNOWN_NEXUS_NUMS = ("660", "4156", "11463", "66165", "104")
+_KNOWN_NEXUS_NUMS = ("660", "4156", "66165", "104")
 _UNSAFE_UNICODE_CHARS = (
     "\x00", "\x07", "\x1f", "\x7f", "\x85", "\x9f",
     "\ud800", "\udfff", "\u2028", "\u2029", "\u202e", "\u202a", "\u2066", "\u200e", "\u061c",

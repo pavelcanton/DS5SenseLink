@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.0 — Simple Mode Smart Game & Mod Hub, Custom Folders, Learn-Game & Nexus Dropzone (Strict CSP) */
+/* DualSense Bridge v0.6.1 — Simple Mode Smart Game & Mod Hub, Expandable Mod Guides & Loader Separation (Strict CSP) */
 "use strict";
 
 (function () {
@@ -9,13 +9,34 @@
     custom: "Своя папка", manual: "Вручную",
   };
   const PRESETS = { auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" };
-  const LEARN_CHOICES = [["fps", "🔫 Шутер"], ["race", "🏎️ Гонки"], ["story", "🎬 Сюжет"], ["native_usb", "🎮 Натив USB"], ["ignore", "✕ Не игра"]];
+  const LEARN_CHOICES = [["fps", "🔫 Шутер"], ["race", "🏎️ Гонки"], ["story", "🎬 Сюжет"], ["native_usb", "🎮 Родной DualSense (USB)"], ["ignore", "✕ Не игра"]];
+  const MODE_META = {
+    native_usb_yield: ["Родной DualSense (USB)", "badge badge-ok", "У игры есть своя поддержка DualSense по USB: при запуске мост сам уступит ей геймпад (авто-уступка), чтобы не было конфликтов"],
+    dsu: ["Эмулятор (гироскоп + курки)", "badge badge-accent", "Передаёт в эмулятор движения гироскопа и сопротивление курков"],
+    default: ["Через наш мост", "badge badge-accent", "DualSense Bridge сам подстраивает курки и вибрацию под эту игру"],
+  };
+  const isLoaderMod = (m) => Boolean(m && (m.role === "loader_dependency" || (!m.role && m.bridge_mode === "mod_loader")));
   const st = { mounted: false, games: [], scanDirs: [], health: new Map(), updates: new Map(), allMods: [], filter: "", unknown: null, offer: null };
 
   const api = () => window.DSB_API || window.DSB;
   const notify = (msg, kind = "info") => { const a = api(); if (a && typeof a.showAlert === "function") a.showAlert(msg, kind); };
   const isSafeHttps = (u) => { try { return typeof u === "string" && new URL(u.trim()).protocol === "https:"; } catch (_e) { return false; } };
   const safeSteamUri = (id) => (/^\d{1,10}$/.test(String(id ?? "").trim()) ? `steam://nav/games/details/${String(id).trim()}` : null);
+  function isNexusModLink(mod) {
+    const tier = String((mod && mod.tier) || ""), cat = String((mod && mod.catalog_tier) || "");
+    if (tier === "tier2_nexus" || cat === "nexusmods") return true;
+    return /^https:\/\/(?:www\.)?nexusmods\.com\//i.test(String((mod && mod.page_url) || ""));
+  }
+  function formatVersionBadge(raw) {
+    const v = String(raw || "").trim();
+    if (!v) return "v1.0";
+    const low = v.toLowerCase();
+    if (low === "latest") return "Актуальная";
+    if (low === "nexusmods") return "NexusMods";
+    if (/^\d/.test(v)) return `v${v}`;
+    if (/^[vV]\d/.test(v)) return `v${v.slice(1)}`;
+    return v;
+  }
 
   function el(tag, props = {}, kids = []) {
     const n = document.createElement(tag);
@@ -129,10 +150,10 @@
     const tInp = el("input", { id: "easy-cg-title", type: "text", placeholder: "Cyberpunk 2077", "aria-label": "Название игры" });
     const eInp = el("input", { id: "easy-cg-exe", type: "text", placeholder: "Cyberpunk2077.exe", "aria-label": "Имя EXE файла игры" });
     const pSel = el("select", { id: "easy-cg-preset", "aria-label": "Режим ощущений для игры" }, [
-      el("option", { value: "fps_shooter", textContent: "Шутер (FPS)" }),
-      el("option", { value: "racing_sim", textContent: "Гонки (Race)" }),
-      el("option", { value: "action_rpg", textContent: "Сюжет / Экшен (Story)" }),
-      el("option", { value: "default", textContent: "Нативный USB / По умолчанию" }),
+      el("option", { value: "fps_shooter", textContent: "Шутер" }),
+      el("option", { value: "racing_sim", textContent: "Гонки" }),
+      el("option", { value: "action_rpg", textContent: "Сюжет / Экшен" }),
+      el("option", { value: "default", textContent: "Родной DualSense (авто-уступка)" }),
     ]);
     const saveBtn = el("button", { id: "easy-cg-submit", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить игру" });
     saveBtn.addEventListener("click", async () => {
@@ -179,8 +200,8 @@
       finally { addBtn.disabled = false; }
     });
     return el("div", { id: "easy-scan-dirs-drawer", className: "easy-couch-panel hidden" }, [
-      el("strong", { textContent: "📁 Свои локальные папки игр (DRM-free / автономные установки)" }),
-      el("p", { className: "hint", textContent: "Сканирование только для чтения (глубина ≤ 3, без системных папок, UNC и симлинков)." }),
+      el("strong", { textContent: "📁 Свои папки с играми (если игра не в Steam / Epic)" }),
+      el("p", { className: "hint", textContent: "Мост только ищет .exe игр для чтения (глубина до 3 папок, без системных и сетевых папок)." }),
       el("div", { className: "easy-inline-form" }, [dirInp, addBtn]),
       el("div", { id: "easy-scan-dirs-list", className: "card-list" }),
     ]);
@@ -188,12 +209,12 @@
 
   function buildNexusDropzone() {
     const modSel = el("select", { id: "easy-nexus-mod-select", "aria-label": "Целевой мод для ZIP-архива NexusMods" }, [
-      el("option", { value: "auto", textContent: "Авто-определение по имени (*-<ID>-*.zip)" }),
+      el("option", { value: "auto", textContent: "Авто-определение по имени файла (*-<ID>-*.zip)" }),
     ]);
     const fileInp = el("input", { id: "easy-nexus-file", type: "file", accept: ".zip", "aria-label": "Выбрать ZIP-архив NexusMods" });
-    const statusEl = el("p", { id: "easy-nexus-status", className: "hint", role: "status", "aria-live": "polite", textContent: "Перетащите .zip с NexusMods сюда или выберите файл — ID мода определится автоматически." });
+    const statusEl = el("p", { id: "easy-nexus-status", className: "hint", role: "status", "aria-live": "polite", textContent: "Перетащите скачанный .zip с NexusMods сюда или выберите файл — нужный мод определится сам." });
     const zone = el("div", { id: "easy-nexus-dropzone", className: "easy-dropzone", role: "region", "aria-label": "Зона загрузки ZIP-архивов NexusMods" }, [
-      el("strong", { textContent: "📦 NexusMods Drag-and-Drop (.zip)" }), statusEl,
+      el("strong", { textContent: "📦 Установка архива с NexusMods (.zip)" }), statusEl,
       el("div", { className: "form-grid" }, [
         el("label", { for: "easy-nexus-mod-select" }, [el("span", { textContent: "Мод" }), modSel]),
         el("label", { for: "easy-nexus-file" }, [el("span", { textContent: "ZIP-архив" }), fileInp]),
@@ -257,11 +278,11 @@
     box.classList.remove("hidden");
     window.DSB.setText($("easy-offer-title"), `✨ Доступен DualSense-мод: ${s.mod_name || s.mod_id}`);
     window.DSB.setText($("easy-offer-game"), s.game_title || s.game_id);
-    window.DSB.setText($("easy-offer-desc"), "Профиль ощущений уже активен. Установите проверенный мод для полных нативных эффектов:");
+    window.DSB.setText($("easy-offer-desc"), "Базовый профиль уже активен. Можно установить проверенный мод для полных эффектов в игре:");
     const perksEl = $("easy-offer-perks"), actEl = $("easy-offer-actions");
     if (perksEl) {
       perksEl.replaceChildren();
-      (Array.isArray(s.perks) && s.perks.length ? s.perks : ["адаптивные курки", "хаптика", "иконки PS"])
+      (Array.isArray(s.perks) && s.perks.length ? s.perks : ["адаптивные курки", "вибрация", "иконки PlayStation"])
         .forEach((p) => perksEl.append(el("span", { className: "badge badge-ok", textContent: `✓ ${p}` })));
     }
     if (actEl) {
@@ -271,7 +292,8 @@
         instBtn.addEventListener("click", () => runSmartInstall(s.game_id, s.mod_id, false, instBtn));
         actEl.append(instBtn);
       } else if (isSafeHttps(s.page_url)) {
-        actEl.append(el("a", { className: "btn btn-primary btn-xs link-btn", href: s.page_url, target: "_blank", rel: "noopener noreferrer", textContent: "Открыть NexusMods ↗" }));
+        const lbl = isNexusModLink(s) ? "Открыть NexusMods ↗" : "Открыть GitHub ↗";
+        actEl.append(el("a", { className: "btn btn-primary btn-xs link-btn", href: s.page_url, target: "_blank", rel: "noopener noreferrer", textContent: lbl }));
       }
       const disBtn = el("button", { id: "easy-btn-offer-dismiss", type: "button", className: "btn btn-secondary btn-xs", textContent: "Не напоминать" });
       disBtn.addEventListener("click", async () => {
@@ -315,7 +337,7 @@
     try {
       const body = isUpdate ? { game_id: String(gameId), mod_id: String(modId), update: true } : { game_id: String(gameId), mod_id: String(modId) };
       const res = await api().apiJson("/api/mods/smart-install", "POST", body);
-      notify(`${isUpdate ? "Обновлено" : "Установлено"}: ${modId}${res && res.direct_hid_yield_enabled ? " (Auto-Yield включён)" : ""}.`);
+      notify(`${isUpdate ? "Обновлено" : "Установлено"}: ${modId}${res && res.direct_hid_yield_enabled ? " (Авто-уступка игре включена)" : ""}.`);
       if (st.offer && st.offer.mod_id === modId) { st.offer = null; renderOfferBanner(); }
       await refresh();
     } catch (err) { notify(err.message || String(err), "error"); }
@@ -332,15 +354,66 @@
     finally { if (btn) btn.disabled = false; }
   }
 
-  function renderModRow(game, mod) {
+  function buildModDetails(mod, modNameById) {
+    const bodyKids = [];
+    const bullets = Array.isArray(mod.what_it_adds) && mod.what_it_adds.length
+      ? mod.what_it_adds : (Array.isArray(mod.perks) ? mod.perks : []);
+    if (bullets.length) {
+      bodyKids.push(el("div", {}, [
+        el("strong", { textContent: "Что добавляет:" }),
+        el("ul", { className: "easy-mod-bullets" }, bullets.map((b) => el("li", { textContent: String(b) }))),
+      ]));
+    }
+    if (mod.community_review) {
+      bodyKids.push(el("div", { className: "easy-mod-review" }, [
+        el("strong", { textContent: "Сводка отзывов и нюансы: " }),
+        el("span", { textContent: String(mod.community_review) }),
+      ]));
+    }
+    if (mod.connection_req) {
+      bodyKids.push(el("p", { className: "easy-mod-meta" }, [
+        el("strong", { textContent: "Подключение: " }),
+        el("span", { textContent: String(mod.connection_req) }),
+      ]));
+    }
+    if (Array.isArray(mod.pair_with) && mod.pair_with.length) {
+      const pNames = mod.pair_with.map((id) => modNameById.get(id) || String(id));
+      bodyKids.push(el("p", { className: "easy-mod-meta" }, [
+        el("strong", { textContent: "В паре с: " }),
+        el("span", { textContent: pNames.join(", ") }),
+      ]));
+    }
+    if (Array.isArray(mod.requires) && mod.requires.length) {
+      const rNames = mod.requires.map((id) => modNameById.get(id) || String(id));
+      bodyKids.push(el("p", { className: "easy-mod-meta" }, [
+        el("strong", { textContent: "Требует: " }),
+        el("span", { textContent: rNames.join(", ") }),
+      ]));
+    }
+    if (!bodyKids.length) return null;
+    return el("details", { className: "easy-mod-details" }, [
+      el("summary", { textContent: "Что добавляет и отзывы игроков" }),
+      el("div", { className: "easy-mod-details-body" }, bodyKids),
+    ]);
+  }
+
+  function renderModRow(game, mod, modNameById) {
     const h = st.health.get(mod.id) || null, u = st.updates.get(mod.id) || null;
     const installed = Boolean(mod.installed), healthy = h ? Boolean(h.healthy) : (mod.healthy !== false);
     const missing = h ? Number(h.missing_files_count || 0) : Number(mod.missing_files_count || 0);
     const hasUpd = Boolean((u && u.update_available) || mod.update_available);
-    const badges = [el("span", { className: "badge badge-info", textContent: `v${mod.version || "1.0"}` })];
+    const badges = [];
+    if (mod.recommended) {
+      const rawLbl = String(mod.recommended_label || "").trim();
+      const recLbl = rawLbl ? (rawLbl.includes("⭐") ? rawLbl : `⭐ ${rawLbl}`) : "⭐ Рекомендуем";
+      badges.push(el("span", { className: "badge badge-ok", textContent: recLbl }));
+    } else if (mod.recommended_label) {
+      badges.push(el("span", { className: "badge badge-info", textContent: String(mod.recommended_label) }));
+    }
+    badges.push(el("span", { className: "badge badge-info", textContent: formatVersionBadge(mod.version) }));
     if (mod.pinned_sha256) badges.push(el("span", { className: "badge badge-ok", textContent: "SHA-256 ✓" }));
     if (installed) badges.push(healthy ? el("span", { className: "badge badge-ok", textContent: "✓ Файлы целы" }) : el("span", { className: "badge badge-warn", textContent: `⚠ После патча пропало: ${missing || 1}` }));
-    if (hasUpd) badges.push(el("span", { className: "badge badge-accent", textContent: `⬆ v${(u && u.latest_version) || mod.latest_version || "new"}` }));
+    if (hasUpd) badges.push(el("span", { className: "badge badge-accent", textContent: `⬆ ${formatVersionBadge((u && u.latest_version) || mod.latest_version || "Обновление")}` }));
 
     const actions = [];
     if (!installed) {
@@ -349,7 +422,8 @@
         b.addEventListener("click", () => runSmartInstall(game.game_id, mod.id, false, b));
         actions.push(b);
       } else if (isSafeHttps(mod.page_url)) {
-        actions.push(el("a", { className: "btn btn-secondary btn-xs link-btn", href: mod.page_url, target: "_blank", rel: "noopener noreferrer", textContent: "NexusMods ↗" }));
+        const lbl = isNexusModLink(mod) ? "NexusMods ↗" : "GitHub (вручную) ↗";
+        actions.push(el("a", { className: "btn btn-secondary btn-xs link-btn", href: mod.page_url, target: "_blank", rel: "noopener noreferrer", textContent: lbl }));
       }
     } else {
       if (!healthy) {
@@ -366,23 +440,31 @@
       rb.addEventListener("click", () => runModRollback(mod.id, rb));
       actions.push(rb);
     }
-    const perks = Array.isArray(mod.perks) ? mod.perks : [];
-    return el("div", { className: "list-item", "data-mod-id": mod.id }, [
+    const summaryTxt = String(mod.summary_ru || mod.notes || "").trim();
+    const rowCls = mod.recommended ? "list-item easy-mod-recommended" : "list-item";
+    return el("div", { className: rowCls, "data-mod-id": mod.id }, [
       el("div", { className: "list-item-head" }, [el("strong", { textContent: mod.name || mod.id }), el("div", { className: "badge-row" }, badges)]),
-      perks.length ? el("p", { textContent: `Даёт: ${perks.join(" · ")}` }) : null,
+      summaryTxt ? el("p", { className: "easy-mod-summary", textContent: summaryTxt }) : null,
+      buildModDetails(mod, modNameById),
       el("div", { className: "btn-row wrap" }, actions),
     ]);
   }
 
   function renderGameCard(game) {
     const mods = Array.isArray(game.mods) ? game.mods : [];
+    const mainMods = mods.filter((m) => !isLoaderMod(m));
+    const loaderMods = mods.filter((m) => isLoaderMod(m));
+    const modNameById = new Map();
+    st.allMods.forEach((m) => { if (m && m.id) modNameById.set(m.id, m.name || m.id); });
+    mods.forEach((m) => { if (m && m.id) modNameById.set(m.id, m.name || m.id); });
+
     const lLbl = LAUNCHERS[String(game.launcher || "custom").toLowerCase()] || String(game.launcher || "ПК");
-    const mLbl = game.passthrough_mode === "native_usb_yield" ? "Натив USB" : game.passthrough_mode === "dsu" ? "DSU Эмулятор" : "Мост DualSense";
+    const [mLbl, mCls, mTip] = MODE_META[game.passthrough_mode] || MODE_META.default;
     const badges = [
       el("span", { className: "badge badge-info", textContent: lLbl }),
-      el("span", { className: game.passthrough_mode === "native_usb_yield" ? "badge badge-ok" : "badge badge-accent", textContent: mLbl }),
+      el("span", { className: mCls, title: mTip, textContent: mLbl }),
     ];
-    if (mods.length) badges.push(el("span", { className: "badge badge-ok", textContent: "✨ Есть DualSense-мод" }));
+    if (mainMods.length) badges.push(el("span", { className: "badge badge-ok", textContent: "✨ Есть DualSense-мод" }));
 
     const preset = PRESETS[game.recommended_preset] ? game.recommended_preset : "auto";
     const applyBtn = el("button", { type: "button", className: "btn btn-primary btn-xs", textContent: `Режим: ${PRESETS[preset]}` });
@@ -396,19 +478,24 @@
       finally { applyBtn.disabled = false; }
     });
     const ctlCmd = `dualsense-bridge ctl easy preset ${preset}`;
-    const ctlBtn = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "📋 ctl Steam/Playnite", "data-ctl-cmd": ctlCmd });
-    ctlBtn.addEventListener("click", () => copyText(ctlCmd, "Команда Steam/Playnite"));
+    const ctlBtn = el("button", {
+      type: "button", className: "btn btn-secondary btn-xs", textContent: "📋 Команда для Steam",
+      title: "Скопировать команду запуска для Steam или Playnite — игра сама включит нужный режим DualSense", "data-ctl-cmd": ctlCmd,
+    });
+    ctlBtn.addEventListener("click", () => copyText(ctlCmd, "Команда для Steam / Playnite"));
 
     const kids = [
       el("div", { className: "list-item-head" }, [el("strong", { textContent: game.name || game.game_id }), el("div", { className: "badge-row" }, badges)]),
       el("p", { textContent: game.exe_name ? `Процесс: ${game.exe_name}` : "Готово к автоподстройке" }),
     ];
-    if (mods.length && Array.isArray(mods[0].perks) && mods[0].perks.length) {
-      kids.push(el("div", { className: "easy-perk-list" }, mods[0].perks.map((p) => el("span", { className: "badge badge-info", textContent: p }))));
+    const leadMod = mainMods.find((m) => m.recommended) || mainMods[0];
+    const leadPerks = leadMod ? (Array.isArray(leadMod.perks) && leadMod.perks.length ? leadMod.perks : (Array.isArray(leadMod.what_it_adds) ? leadMod.what_it_adds.slice(0, 3) : [])) : [];
+    if (leadPerks.length) {
+      kids.push(el("div", { className: "easy-perk-list" }, leadPerks.slice(0, 3).map((p) => el("span", { className: "badge badge-info", textContent: String(p) }))));
     }
     if (game.steam_input_conflict) {
       const sUri = safeSteamUri(game.steam_app_id);
-      const row = [el("span", { className: "warn-note", textContent: "⚠ Включён Steam Input — отключите для нативных курков." })];
+      const row = [el("span", { className: "warn-note", textContent: "⚠ Включён Steam Input — отключите в свойствах игры, чтобы заработали родные курки." })];
       if (sUri) {
         const sb = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "Скопировать steam:// ссылку" });
         sb.addEventListener("click", () => copyText(sUri, "Ссылка Steam"));
@@ -417,11 +504,24 @@
       kids.push(el("div", { className: "btn-row wrap" }, row));
     }
     kids.push(el("div", { className: "btn-row wrap" }, [applyBtn, ctlBtn]));
-    if (mods.length) {
+    if (mainMods.length || loaderMods.length) {
       const bad = mods.some((m) => { const h = st.health.get(m.id); return m.installed && ((h && !h.healthy) || m.healthy === false); });
+      const drawerKids = mainMods.map((m) => renderModRow(game, m, modNameById));
+      if (loaderMods.length) {
+        drawerKids.push(el("details", { className: "add-drawer easy-loaders-drawer mt-sm" }, [
+          el("summary", { textContent: `🔧 Вспомогательные загрузчики (${loaderMods.length}) — нужны только для отдельных модов` }),
+          el("div", { className: "drawer-body card-list" }, [
+            el("p", { className: "hint", textContent: "Ставить отдельно не нужно, если выбранный DualSense-мод их не требует — смотрите строку «Требует» в карточке мода." }),
+            ...loaderMods.map((m) => renderModRow(game, m, modNameById)),
+          ]),
+        ]));
+      }
+      const sumTitle = mainMods.length
+        ? `DualSense-моды (${mainMods.length})${bad ? " · ⚠ проверьте файлы" : ""}`
+        : `Вспомогательные загрузчики (${loaderMods.length})`;
       kids.push(el("details", { className: "add-drawer mt-sm" }, [
-        el("summary", { textContent: `DualSense-моды (${mods.length})${bad ? " · ⚠ проверьте файлы" : ""}` }),
-        el("div", { className: "drawer-body card-list" }, mods.map((m) => renderModRow(game, m))),
+        el("summary", { textContent: sumTitle }),
+        el("div", { className: "drawer-body card-list" }, drawerKids),
       ]));
     }
     return el("article", { className: "list-item", "data-game-id": game.game_id || "" }, kids);
@@ -445,7 +545,7 @@
     const sel = $("easy-nexus-mod-select");
     if (!sel) return;
     const prev = sel.value || "auto", seen = new Set();
-    sel.replaceChildren(el("option", { value: "auto", textContent: "Авто-определение по имени (*-<ID>-*.zip)" }));
+    sel.replaceChildren(el("option", { value: "auto", textContent: "Авто-определение по имени файла (*-<ID>-*.zip)" }));
     st.allMods = [];
     st.games.forEach((g) => (Array.isArray(g.mods) ? g.mods : []).forEach((m) => {
       if (!m || !m.id || seen.has(m.id)) return;
@@ -489,6 +589,7 @@
         el("h2", { textContent: "Мои игры и DualSense-моды" }),
         el("div", { className: "header-actions" }, [el("span", { id: "easy-games-count", className: "badge badge-info", textContent: "Игр: 0" }), scanBtn, addBtn, dirsBtn]),
       ]),
+      el("p", { className: "hint", textContent: "Мост сам находит установленные игры, подбирает режим курков и показывает проверенные моды с подробным описанием и откатом в 1 клик." }),
       buildAddGameDrawer(), buildScanDirsDrawer(),
       el("div", { className: "easy-inline-form mt-sm" }, [searchInp]),
       el("div", { id: "easy-games-list", className: "easy-game-grid" }),
