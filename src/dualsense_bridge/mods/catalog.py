@@ -301,6 +301,7 @@ class ModCatalogEntry(BaseModel):
     community_review: str = ""
     connection_req: str = ""
     pair_with: tuple[str, ...] = Field(default=(), max_length=16)
+    prerequisites_ru: tuple[str, ...] = Field(default=(), max_length=8)
 
     @field_validator("id")
     @classmethod
@@ -417,6 +418,13 @@ class ModCatalogEntry(BaseModel):
     def _validate_pair_with(cls, value: Any) -> tuple[str, ...]:
         return _validate_mod_id_tuple(value, field_name="pair_with", max_items=16)
 
+    @field_validator("prerequisites_ru", mode="before")
+    @classmethod
+    def _validate_prerequisites_ru(cls, value: Any) -> tuple[str, ...]:
+        return _validate_text_tuple(
+            value, field_name="prerequisites_ru", max_items=8, max_item_len=160
+        )
+
     @field_validator("sha256_asset_pattern", mode="before")
     @classmethod
     def _validate_sha256_asset_pattern(cls, value: Any) -> str | None:
@@ -499,6 +507,7 @@ class ModCatalogEntry(BaseModel):
             "community_review": self.community_review,
             "connection_req": self.connection_req,
             "pair_with": list(self.pair_with),
+            "prerequisites_ru": list(self.prerequisites_ru),
         }
 
 

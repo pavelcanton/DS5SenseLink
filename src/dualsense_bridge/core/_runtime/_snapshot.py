@@ -296,7 +296,7 @@ def build_engine_snapshot(
     process_loopback: dict[str, Any] | None = None, trigger_detents: dict[str, Any] | None = None,
     wiretap: dict[str, Any] | None = None, multi_pad: dict[str, Any] | None = None,
     reactive_triggers: dict[str, Any] | None = None, easy: dict[str, Any] | None = None,
-    _trusted_blocks: bool = False,
+    explicit_mock: bool = True, _trusted_blocks: bool = False,
 ) -> dict[str, Any]:
     """Assemble the complete strict-JSON-serializable workbench state snapshot."""
     l_mode = resolved.command.left_trigger.mode if resolved.command.left_trigger else "off"
@@ -304,8 +304,7 @@ def build_engine_snapshot(
     snap: dict[str, Any] = {
         "timestamp": _finite_float(timestamp),
         "device": cache.serialize_device(device_info),
-        "connected": connected,
-        "is_mock": is_mock,
+        "connected": connected, "is_mock": is_mock, "explicit_mock": bool(explicit_mock),
         "input": input_state_to_dict(latest_input),
         "trigger_feedback": decode_trigger_feedback_pair(
             latest_input.l2_feedback_status, latest_input.r2_feedback_status,

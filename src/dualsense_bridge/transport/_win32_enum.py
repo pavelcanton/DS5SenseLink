@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import functools
 import logging
 import sys
 import threading
@@ -249,7 +250,13 @@ def _decode_metadata_reports(
 
 DongleConnectionKind = Literal["usb_or_dongle", "bluetooth", "pico_bootsel", "none"]
 _PICO_VID_MARKER = "vid_2e8a"
-_PICO_BOOTSEL_MARKERS: tuple[str, ...] = ("vid_2e8a&pid_0003", "vid_2e8a&pid_000f")
+_PICO_BOOTSEL_MARKERS: tuple[str, ...] = (
+    "vid_2e8a&pid_0003", "vid_2e8a&pid_000f", "rp2350", "rpi-rp2",
+)
+_PICO_BOOTSEL_VOLUME_LABELS: frozenset[str] = frozenset({"RPI-RP2", "RP2350"})
+_DRIVE_REMOVABLE = 2
+_SEM_FAILCRITICALERRORS = 0x0001
+_SEM_NOOPENFILEERRORBOX = 0x8000
 _GUID_USB_DEVICE = _Guid(
     0xA5DCBF10, 0x6530, 0x11D2, (ctypes.c_ubyte * 8)(0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED)
 )
@@ -332,8 +339,11 @@ def _scan_usb_interface_markers() -> tuple[str, ...]:
                     break
                 idx += 1
                 path = _extract_interface_path(setupapi, dev_info, iface, cb_detail)
-                if path and _PICO_VID_MARKER in path.lower():
-                    markers.append(path.lower())
+                if path and (
+                    _PICO_VID_MARKER in (low := path.lower())
+                    or any(bm in low for bm in _PICO_BOOTSEL_MARKERS)
+                ):
+                    markers.append(low)
         finally:
             setupapi.SetupDiDestroyDeviceInfoList(dev_info)
         return tuple(markers)
@@ -341,10 +351,72 @@ def _scan_usb_interface_markers() -> tuple[str, ...]:
         return ()
 
 
+@functools.lru_cache(maxsize=1)
+def _bind_volume_kernel32() -> Any:
+    windll_cls: Any = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        raise OSError("ctypes.WinDLL unavailable")
+    k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    k32.GetLogicalDrives.argtypes = []
+    k32.GetLogicalDrives.restype = wintypes.DWORD
+    k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    k32.GetDriveTypeW.restype = wintypes.UINT
+    k32.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    k32.GetVolumeInformationW.restype = wintypes.BOOL
+    with contextlib.suppress(AttributeError):
+        k32.SetThreadErrorMode.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        k32.SetThreadErrorMode.restype = wintypes.BOOL
+    return k32
+
+
+def _detect_pico_bootsel_volume(
+    *, _kernel32: Any = None, _platform: str | None = None
+) -> bool:
+    """Passively detect a mounted RPI-RP2 / RP2350 BOOTSEL removable volume (Zero-PII bool)."""
+    if (sys.platform if _platform is None else _platform) != "win32":
+        return False
+    try:
+        k32 = _bind_volume_kernel32() if _kernel32 is None else _kernel32
+    except OSError:
+        return False
+    prev_mode, mode_set = wintypes.DWORD(0), False
+    set_err = getattr(k32, "SetThreadErrorMode", None)
+    if callable(set_err):
+        with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
+            mode_set = bool(
+                set_err(_SEM_FAILCRITICALERRORS | _SEM_NOOPENFILEERRORBOX, ctypes.byref(prev_mode))
+            )
+    try:
+        mask = int(k32.GetLogicalDrives() or 0)
+        for idx in range(26):
+            if not (mask & (1 << idx)):
+                continue
+            root = f"{chr(ord('A') + idx)}:\\"
+            if int(k32.GetDriveTypeW(root) or 0) != _DRIVE_REMOVABLE:
+                continue
+            vol_buf = ctypes.create_unicode_buffer(64)
+            if (
+                k32.GetVolumeInformationW(root, vol_buf, 64, None, None, None, None, 0)
+                and vol_buf.value.strip().upper() in _PICO_BOOTSEL_VOLUME_LABELS
+            ):
+                return True
+        return False
+    except (OSError, AttributeError, ctypes.ArgumentError, TypeError):
+        return False
+    finally:
+        if mode_set and callable(set_err):
+            with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
+                set_err(prev_mode.value, None)
+
+
 def probe_ds5_dongle_status(
     *,
     hid_devices: Sequence[DeviceInfo] | None = None,
     usb_markers: Sequence[str] | None = None,
+    bootsel_volume_detected: bool | None = None,
 ) -> DongleProbeStatus:
     """Passively classify DualSense USB/DS5Dongle, BT, or unflashed Pico BOOTSEL (Zero-PII)."""
     devices: Sequence[DeviceInfo]
@@ -361,8 +433,13 @@ def probe_ds5_dongle_status(
     bt_cnt = sum(1 for d in devices if d.connection_mode == "bluetooth")
     raw_markers = _scan_usb_interface_markers() if usb_markers is None else usb_markers
     low_markers = tuple(str(m).lower() for m in raw_markers if m)
+    bootsel_vol = (
+        _detect_pico_bootsel_volume()
+        if bootsel_volume_detected is None
+        else bool(bootsel_volume_detected)
+    )
     pico_usb = any(_PICO_VID_MARKER in m for m in low_markers)
-    pico_bootsel = any(
+    pico_bootsel = bootsel_vol or any(
         any(bm in m for bm in _PICO_BOOTSEL_MARKERS) or (_PICO_VID_MARKER in m and "bootsel" in m)
         for m in low_markers
     )

@@ -70,6 +70,32 @@ _SYNC_META_FILE = "sync_meta.json"
 _USER_GAMES_FILE = "user_games.json"
 _USER_MODS_FILE = "user_mods.json"
 _USER_SCAN_DIRS_FILE = "user_scan_dirs.json"
+_DEPRECATED_SYNCED_MOD_IDS: frozenset[str] = frozenset({"nexus_cp2077_11463"})
+_MERGED_MOD_OPTIONAL_FIELDS: tuple[str, ...] = (
+    "summary_ru", "what_it_adds", "community_review", "connection_req",
+    "pair_with", "requires", "prerequisites_ru",
+)
+
+
+def _filter_deprecated_synced_mods(entries: Sequence[ModCatalogEntry]) -> list[ModCatalogEntry]:
+    return [m for m in entries if m.id.casefold() not in _DEPRECATED_SYNCED_MOD_IDS]
+
+
+def _merge_synced_mod_with_bundled(
+    bundled: ModCatalogEntry, synced: ModCatalogEntry
+) -> ModCatalogEntry:
+    """Keep fresh remote version/URL/notes while preserving bundled UX/guide/dep defaults."""
+    updates: dict[str, Any] = {}
+    if synced.role == "triggers_haptics" and bundled.role != "triggers_haptics":
+        updates["role"] = bundled.role
+    if not synced.recommended_label and bundled.recommended_label:
+        updates["recommended_label"] = bundled.recommended_label
+    if not synced.recommended and not synced.recommended_label and bundled.recommended:
+        updates["recommended"] = True
+    for fld in _MERGED_MOD_OPTIONAL_FIELDS:
+        if not getattr(synced, fld) and getattr(bundled, fld):
+            updates[fld] = getattr(bundled, fld)
+    return synced.model_copy(update=updates) if updates else synced
 
 
 def _validate_sync_netloc(netloc: str) -> None:
@@ -301,7 +327,9 @@ class CatalogManager:
             logger.warning("Ignoring symlink/junction catalogs directory")
             return
         self._synced_games = tuple(self._load_optional_games(_SYNCED_GAMES_FILE))
-        self._synced_mods = tuple(self._load_optional_mods(_SYNCED_MODS_FILE))
+        self._synced_mods = tuple(
+            _filter_deprecated_synced_mods(self._load_optional_mods(_SYNCED_MODS_FILE))
+        )
         guide_raw = _read_local_json(self._dir / _SYNCED_GUIDE_FILE)
         if guide_raw is not None:
             try:
@@ -341,47 +369,45 @@ class CatalogManager:
             return []
 
     def _rebuild_merged(self) -> None:
-        game_map: dict[str, GameCatalogEntry] = {}
-        game_src: dict[str, CatalogSource] = {}
-        game_folded: dict[str, str] = {}
-        game_layers: tuple[tuple[CatalogSource, Sequence[GameCatalogEntry]], ...] = (
+        g_map: dict[str, GameCatalogEntry] = {}
+        g_src: dict[str, CatalogSource] = {}
+        g_fold: dict[str, str] = {}
+        g_layers: tuple[tuple[CatalogSource, Sequence[GameCatalogEntry]], ...] = (
             ("bundled", self._bundled_games),
             ("synced", self._synced_games),
             ("user", self._user_games),
         )
-        for src_name, game_bucket in game_layers:
-            for g in game_bucket:
+        for src_name, g_bucket in g_layers:
+            for g in g_bucket:
                 folded = g.id.casefold()
-                prev = game_folded.pop(folded, None)
-                if prev is not None:
-                    game_map.pop(prev, None)
-                    game_src.pop(prev, None)
-                game_folded[folded] = g.id
-                game_map[g.id] = g
-                game_src[g.id] = src_name
-        self._merged_games = tuple(entry.to_metadata() for entry in game_map.values())
-        self._game_sources = game_src
+                if (prev := g_fold.pop(folded, None)) is not None:
+                    g_map.pop(prev, None)
+                    g_src.pop(prev, None)
+                g_fold[folded], g_map[g.id], g_src[g.id] = g.id, g, src_name
+        self._merged_games = tuple(entry.to_metadata() for entry in g_map.values())
+        self._game_sources = g_src
 
-        mod_map: dict[str, ModCatalogEntry] = {}
-        mod_src: dict[str, CatalogSource] = {}
-        mod_folded: dict[str, str] = {}
-        mod_layers: tuple[tuple[CatalogSource, Sequence[ModCatalogEntry]], ...] = (
+        m_map: dict[str, ModCatalogEntry] = {}
+        m_src: dict[str, CatalogSource] = {}
+        m_fold: dict[str, str] = {}
+        bundled_fold = {m.id.casefold(): m for m in self._bundled_mods}
+        m_layers: tuple[tuple[CatalogSource, Sequence[ModCatalogEntry]], ...] = (
             ("bundled", self._bundled_mods),
             ("synced", self._synced_mods),
             ("user", self._user_mods),
         )
-        for src_name, mod_bucket in mod_layers:
-            for m in mod_bucket:
+        for src_name, m_bucket in m_layers:
+            for m in m_bucket:
                 folded = m.id.casefold()
-                prev = mod_folded.pop(folded, None)
-                if prev is not None:
-                    mod_map.pop(prev, None)
-                    mod_src.pop(prev, None)
-                mod_folded[folded] = m.id
-                mod_map[m.id] = m
-                mod_src[m.id] = src_name
-        self._merged_mods = tuple(mod_map.values())
-        self._mod_sources = mod_src
+                if src_name == "synced" and folded in _DEPRECATED_SYNCED_MOD_IDS:
+                    continue
+                base = bundled_fold.get(folded) if src_name == "synced" else None
+                item = _merge_synced_mod_with_bundled(base, m) if base is not None else m
+                if (prev := m_fold.pop(folded, None)) is not None:
+                    m_map.pop(prev, None)
+                    m_src.pop(prev, None)
+                m_fold[folded], m_map[item.id], m_src[item.id] = item.id, item, src_name
+        self._merged_mods, self._mod_sources = tuple(m_map.values()), m_src
 
     def attach_listeners(
         self,
@@ -399,10 +425,8 @@ class CatalogManager:
     def _notify_listeners(self) -> None:
         with self._notify_lock:
             with self._lock:
-                games = self._merged_games
-                mods = copy.deepcopy(self._merged_mods)
-                on_games = self._on_games_changed
-                on_mods = self._on_mods_changed
+                games, mods = self._merged_games, copy.deepcopy(self._merged_mods)
+                on_games, on_mods = self._on_games_changed, self._on_mods_changed
             if on_games is not None:
                 on_games(games)
             if on_mods is not None:
@@ -453,14 +477,10 @@ class CatalogManager:
                     self._synced_games or self._synced_mods or self._synced_guide
                 ),
                 "last_sync_ts": self._last_sync_ts,
-                "games_total": len(self._merged_games),
-                "games_bundled": len(self._bundled_games),
-                "games_synced": len(self._synced_games),
-                "games_user": len(self._user_games),
-                "mods_total": len(self._merged_mods),
-                "mods_bundled": len(self._bundled_mods),
-                "mods_synced": len(self._synced_mods),
-                "mods_user": len(self._user_mods),
+                "games_total": len(self._merged_games), "games_bundled": len(self._bundled_games),
+                "games_synced": len(self._synced_games), "games_user": len(self._user_games),
+                "mods_total": len(self._merged_mods), "mods_bundled": len(self._bundled_mods),
+                "mods_synced": len(self._synced_mods), "mods_user": len(self._user_mods),
             }
 
     def _snapshot_synced_files(
@@ -492,12 +512,8 @@ class CatalogManager:
                     atomic_write_bytes(path, prev)
 
     def _persist_synced_locked(
-        self,
-        parsed_games: list[GameCatalogEntry],
-        parsed_mods: list[ModCatalogEntry],
-        parsed_guide: dict[str, Any],
-        now: float,
-        expected_epoch: int,
+        self, parsed_games: list[GameCatalogEntry], parsed_mods: list[ModCatalogEntry],
+        parsed_guide: dict[str, Any], now: float, expected_epoch: int,
     ) -> bool:
         with self._lock:
             if self._reset_epoch != expected_epoch:
@@ -533,19 +549,17 @@ class CatalogManager:
             games_raw = await self._fetch_json("games_catalog.json")
             mods_raw = await self._fetch_json("mods_catalog.json")
             guide_raw = await self._fetch_json("buyers_guide.json")
-
             parsed_games = _parse_games_list(games_raw, require_non_empty=True)
-            parsed_mods = _parse_mods_list(mods_raw, require_non_empty=True)
+            parsed_mods = _filter_deprecated_synced_mods(
+                _parse_mods_list(mods_raw, require_non_empty=True)
+            )
+            if not parsed_mods:
+                raise ValueError("Synced mods catalog must not be empty")
             parsed_guide = _parse_buyers_guide(guide_raw)
             now = round(time.time(), 3)
-
             persisted = await asyncio.to_thread(
                 self._persist_synced_locked,
-                parsed_games,
-                parsed_mods,
-                parsed_guide,
-                now,
-                start_epoch,
+                parsed_games, parsed_mods, parsed_guide, now, start_epoch,
             )
             if persisted:
                 await asyncio.to_thread(self._notify_listeners)
@@ -564,18 +578,13 @@ class CatalogManager:
             self._reset_epoch += 1
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
             for fname in (
-                _SYNCED_GAMES_FILE,
-                _SYNCED_MODS_FILE,
-                _SYNCED_GUIDE_FILE,
-                _SYNC_META_FILE,
+                _SYNCED_GAMES_FILE, _SYNCED_MODS_FILE, _SYNCED_GUIDE_FILE, _SYNC_META_FILE
             ):
                 target = self._dir / fname
                 refuse_symlink_or_reparse(target, label="synced catalog file")
                 target.unlink(missing_ok=True)
-            self._synced_games = ()
-            self._synced_mods = ()
-            self._synced_guide = None
-            self._last_sync_ts = None
+            self._synced_games, self._synced_mods = (), ()
+            self._synced_guide, self._last_sync_ts = None, None
             self._rebuild_merged()
         self._notify_listeners()
         return self.get_status()

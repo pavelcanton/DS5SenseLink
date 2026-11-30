@@ -55,17 +55,14 @@ class _ServeStartupError(RuntimeError): ...
 def __getattr__(name: str) -> Any:
     if name == "asyncio":
         import asyncio as _asyncio
-
         globals()["asyncio"] = _asyncio
         return _asyncio
     if name == "webbrowser":
         import webbrowser as _webbrowser
-
         globals()["webbrowser"] = _webbrowser
         return _webbrowser
     if name == "TRIGGER_PRESETS":
         from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS as _PRESETS
-
         globals()["TRIGGER_PRESETS"] = _PRESETS
         return _PRESETS
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -131,12 +128,17 @@ def _env_flag(name: str) -> bool:
 
 def _safe_print(text: str, *, file: Any = None, flush: bool = False) -> None:
     stream = sys.stdout if file is None else file
+    if stream is None or getattr(stream, "closed", False):
+        return
     try:
         print(text, file=stream, flush=flush)
     except UnicodeEncodeError:
         enc = getattr(stream, "encoding", None) or "ascii"
         safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
-        print(safe, file=stream, flush=flush)
+        with contextlib.suppress(OSError):
+            print(safe, file=stream, flush=flush)
+    except OSError:
+        return
 
 
 def _err(text: str) -> None:
@@ -176,13 +178,12 @@ def _validate_serve_endpoint(host: str, port: int, udp_port: int, dsu_port: int 
         raise _PortValidationError(f"--udp-port and --dsu-port cannot both use port {udp_port}.")
 
 
-def _maybe_pause_before_exit() -> None:
-    stdin = sys.stdin
-    if _env_flag(_ENV_NO_PAUSE) or stdin is None or not getattr(stdin, "isatty", lambda: False)():
-        return
-    _err("\nPress Enter to close this window...")
-    with contextlib.suppress(EOFError, OSError, KeyboardInterrupt):
-        input()
+def _maybe_pause_before_exit(error_message: str = "") -> None:
+    from dualsense_bridge._cli_runtime import notify_double_click_failure
+    notify_double_click_failure(
+        error_message or "DualSense Bridge failed to start.",
+        no_pause=_env_flag(_ENV_NO_PAUSE), frozen=is_frozen(), err_fn=_err,
+    )
 
 
 def _resolve_bound_port(site: web.TCPSite, requested_port: int) -> int:
@@ -239,7 +240,6 @@ def _build_engine(
     transport: ControllerTransport, *, explicit_mock: bool
 ) -> DualSenseWorkbenchEngine:
     from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
-
     return DualSenseWorkbenchEngine(transport, explicit_mock=explicit_mock)
 
 
@@ -391,7 +391,7 @@ async def _start_dsx_udp(engine: DualSenseWorkbenchEngine, udp_port: int) -> Dsx
     except OSError as exc:
         _err(f"WARNING: Could not bind DSX UDP port {udp_port}: {_scrub_pii(str(exc))}")
         return None
-    print(f"DSX Legacy UDP Server listening on udp://127.0.0.1:{bound_udp}", flush=True)
+    _safe_print(f"DSX Legacy UDP Server listening on udp://127.0.0.1:{bound_udp}", flush=True)
     return dsx
 
 
@@ -421,13 +421,12 @@ async def _start_dsu_udp(engine: DualSenseWorkbenchEngine, dsu_port: int) -> boo
     except (OSError, ValueError) as exc:
         _err(f"WARNING: Could not bind DSU UDP port {dsu_port}: {_scrub_pii(str(exc))}")
         return False
-    print(f"DSU Motion UDP Server listening on udp://127.0.0.1:{status['port']}", flush=True)
+    _safe_print(f"DSU Motion UDP Server listening on udp://127.0.0.1:{status['port']}", flush=True)
     return True
 
 
 def _build_tray_state(engine: DualSenseWorkbenchEngine) -> TrayState:
     from dualsense_bridge._cli_runtime import build_tray_state
-
     return build_tray_state(engine)
 
 
@@ -435,7 +434,6 @@ async def _tray_refresh_loop(
     tray: WindowsTrayController, engine: DualSenseWorkbenchEngine, shutdown_event: asyncio.Event
 ) -> None:
     from dualsense_bridge._cli_runtime import tray_refresh_loop
-
     await tray_refresh_loop(tray, engine, shutdown_event)
 
 
@@ -444,7 +442,6 @@ def _make_tray_callbacks(
     loop: asyncio.AbstractEventLoop, bg_tasks: set[asyncio.Task[None]],
 ) -> TrayCallbacks:
     from dualsense_bridge._cli_runtime import make_tray_callbacks
-
     return make_tray_callbacks(
         engine, url, shutdown_event, loop, bg_tasks, open_url=_open_browser_url
     )
@@ -455,7 +452,6 @@ async def _start_tray_controller(
     loop: asyncio.AbstractEventLoop, *, backend: TrayBackend | None = None,
 ) -> _TrayBundle:
     from dualsense_bridge._cli_runtime import start_tray_controller
-
     return await start_tray_controller(
         engine, url, shutdown_event, loop, open_url=_open_browser_url, backend=backend
     )
@@ -465,7 +461,6 @@ async def _cancel_tasks_deferred(
     tasks: Sequence[asyncio.Task[Any]], cancelled: asyncio.CancelledError | None
 ) -> asyncio.CancelledError | None:
     from dualsense_bridge._cli_runtime import cancel_tasks_deferred
-
     return await cancel_tasks_deferred(tasks, cancelled)
 
 
@@ -476,7 +471,6 @@ async def _teardown_serve(
     tray_bg_tasks: set[asyncio.Task[None]] | None = None,
 ) -> None:
     from dualsense_bridge._cli_runtime import teardown_serve
-
     await teardown_serve(
         runner, dsx, engine, transport, tray_task=tray_task, tray=tray, tray_bg_tasks=tray_bg_tasks
     )
@@ -621,28 +615,28 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
     return 0
 
 
-def _report_serve_error(exc: Exception, args: argparse.Namespace) -> int:
+def _report_serve_error(exc: Exception, args: argparse.Namespace) -> tuple[int, str]:
     if isinstance(exc, ModuleNotFoundError):
-        return _print_missing_dependency(exc)
+        pkg = _scrub_pii(exc.name or "required dependency")
+        return _print_missing_dependency(exc), f"Missing runtime dependency '{pkg}'."
     msg = _scrub_pii(str(exc))
     if isinstance(exc, _HostValidationError):
-        _err(f"ERROR: {msg}\nHint: Use --host 127.0.0.1 (loopback only).")
-        return 2
-    if isinstance(exc, _PortValidationError):
-        _err(f"ERROR: {msg}\nHint: Use port 0 or 1..65535 (not reserved USB/IP port 3240).")
-        return 2
-    if isinstance(exc, ValueError):
-        _err(f"ERROR: {msg}")
-        return 2
-    if isinstance(exc, OSError):
+        code, text = 2, f"ERROR: {msg}\nHint: Use --host 127.0.0.1 (loopback only)."
+    elif isinstance(exc, _PortValidationError):
+        code = 2
+        text = f"ERROR: {msg}\nHint: Use port 0 or 1..65535 (not reserved USB/IP port 3240)."
+    elif isinstance(exc, ValueError):
+        code, text = 2, f"ERROR: {msg}"
+    elif isinstance(exc, OSError):
         alt, url = _suggest_alt_port(args.port), _format_http_url(args.host, args.port)
-        _err(
+        code, text = 1, (
             f"ERROR: Could not bind Web UI on {url}: {msg}\n"
             f"Hint: Port {args.port} may already be in use. Retry with --port {alt}."
         )
-        return 1
-    _err(f"ERROR: DualSense Bridge failed to start: {msg}")
-    return 1
+    else:
+        code, text = 1, f"ERROR: DualSense Bridge failed to start: {msg}"
+    _err(text)
+    return code, text
 
 
 def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) -> int:
@@ -651,7 +645,7 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     open_browser = not minimized and not bool(args.no_browser) and not _env_flag(_ENV_NO_BROWSER)
     prefer_mock = bool(args.mock) or _env_flag(_ENV_MOCK)
     dsu_port = getattr(args, "dsu_port", 0)
-    exit_code = 0
+    exit_code, err_msg = 0, ""
     try:
         _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port)
         _get_asyncio().run(_run_serve(
@@ -662,18 +656,26 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
-        exit_code = _report_serve_error(exc, args)
+        if pause_on_error and isinstance(exc, OSError):
+            from dualsense_bridge._cli_runtime import handle_double_click_serve_error
+            if handle_double_click_serve_error(
+                exc, args.host, args.port, open_browser=open_browser, open_url=_open_browser_url
+            ):
+                return 0
+        exit_code, err_msg = _report_serve_error(exc, args)
     if exit_code != 0 and pause_on_error:
-        _maybe_pause_before_exit()
+        _maybe_pause_before_exit(err_msg)
     return exit_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     if is_frozen():
         import multiprocessing
-
         multiprocessing.freeze_support()
     effective_argv, double_clicked = _resolve_cli_argv(argv)
+    if is_frozen() and not double_clicked:
+        from dualsense_bridge._cli_runtime import attach_parent_console_if_cli
+        attach_parent_console_if_cli(argv, double_clicked=double_clicked, _frozen=True)
     args = build_parser().parse_args(effective_argv)
     if args.command == "serve":
         return _run_serve_cli(args, pause_on_error=double_clicked)
@@ -688,7 +690,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_sync_catalogs(as_json=bool(args.json))
         if args.command == "ctl":
             from dualsense_bridge.web.client import run_ctl_command
-
             return run_ctl_command(args)
     except KeyboardInterrupt:
         _err("Interrupted.")

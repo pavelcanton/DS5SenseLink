@@ -256,7 +256,7 @@ def dsx_is_running(app: web.Application) -> bool:
 
 _GUIDE_KEYS: tuple[str, ...] = (
     "recommended", "recommended_label", "role", "summary_ru", "what_it_adds",
-    "community_review", "connection_req", "pair_with", "requires", "notes",
+    "community_review", "connection_req", "pair_with", "requires", "prerequisites_ru", "notes",
 )
 
 
@@ -288,11 +288,10 @@ def _smart_mod_sort_key(m: _mc.ModCatalogEntry) -> tuple[bool, bool, str]:
 
 def _mod_guide_fields(m: _mc.ModCatalogEntry | None) -> dict[str, object]:
     if m is None:
-        return {
-            k: ([] if k in ("what_it_adds", "pair_with", "requires") else (
-                False if k == "recommended" else ("triggers_haptics" if k == "role" else "")
-            )) for k in _GUIDE_KEYS
-        }
+        lists = ("what_it_adds", "pair_with", "requires", "prerequisites_ru")
+        return {k: ([] if k in lists else (
+            False if k == "recommended" else ("triggers_haptics" if k == "role" else "")
+        )) for k in _GUIDE_KEYS}
     pub = m.to_public_dict()
     return {k: pub[k] for k in _GUIDE_KEYS}
 
@@ -391,7 +390,7 @@ def format_mod_suggestion(
 
 def build_dongle_payload(cat: _mc.ModCatalog) -> dict[str, object]:
     out = probe_ds5_dongle_status().to_public_dict()
-    out["uf2_filename"] = "DS5Dongle.uf2"
+    out["uf2_filename"], out["checked_at"] = "DS5Dongle.uf2", round(time.time(), 3)
     dongle_entry = lookup_mod_safe(cat, "awalol_ds5dongle")
     if dongle_entry is not None and dongle_entry.pinned_sha256:
         out["uf2_sha256"] = dongle_entry.pinned_sha256
@@ -455,7 +454,8 @@ def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDic
             key=_smart_mod_sort_key,
         )
         out.append({
-            **g.to_public_dict(), "recommended_preset": _recommended_preset(g),
+            **g.to_public_dict(), "profile_id": g.profile_id,
+            "recommended_preset": _recommended_preset(g),
             "steam_input_conflict": bool(g.steam_app_id and g.steam_app_id in steam_bad),
             "mods": [_format_smart_mod(m, inst_map.get(m.id), hmap.get(m.id), staged_ids)
                      for m in entries],

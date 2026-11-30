@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import json
 import re
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -30,16 +34,169 @@ if TYPE_CHECKING:
     ]
 
 _WASAPI_VID_PID_RE = re.compile(r"VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}", re.IGNORECASE)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_ATTACH_PARENT_PROCESS = -1
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+_MB_OK = 0x00000000
+_MB_ICONERROR = 0x00000010
 
 
 def safe_print(text: str, *, file: Any = None, flush: bool = False) -> None:
     stream = sys.stdout if file is None else file
+    if stream is None or getattr(stream, "closed", False):
+        return
     try:
         print(text, file=stream, flush=flush)
     except UnicodeEncodeError:
         enc = getattr(stream, "encoding", None) or "ascii"
         safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
-        print(safe, file=stream, flush=flush)
+        with contextlib.suppress(OSError):
+            print(safe, file=stream, flush=flush)
+    except OSError:
+        return
+
+
+def _stream_needs_console(stream: Any) -> bool:
+    return (
+        stream is None
+        or not hasattr(stream, "fileno")
+        or bool(getattr(stream, "closed", False))
+    )
+
+
+def attach_parent_console_if_cli(
+    argv: Sequence[str] | None,
+    *,
+    double_clicked: bool = False,
+    _frozen: bool | None = None,
+    _platform: str | None = None,
+    _kernel32: Any = None,
+    _opener: Callable[..., Any] = open,
+) -> bool:
+    """Attach parent CMD/PowerShell console for frozen GUI EXE invoked with explicit CLI args."""
+    plat = sys.platform if _platform is None else _platform
+    frozen = bool(getattr(sys, "frozen", False)) if _frozen is None else _frozen
+    has_explicit_args = (len(argv) > 0) if argv is not None else (len(sys.argv) > 1)
+    if plat != "win32" or not frozen or double_clicked or not has_explicit_args:
+        return False
+    if not _stream_needs_console(sys.stdout):
+        return False
+    try:
+        k32 = _kernel32
+        if k32 is None:
+            windll_cls: Any = getattr(ctypes, "WinDLL", None)
+            if windll_cls is None:
+                return False
+            from ctypes import wintypes
+
+            k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+            k32.AttachConsole.argtypes = [wintypes.DWORD]
+            k32.AttachConsole.restype = wintypes.BOOL
+        if not k32.AttachConsole(_ATTACH_PARENT_PROCESS):
+            return False
+        sys.stdout = _opener("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        if _stream_needs_console(sys.stderr):
+            sys.stderr = _opener("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        return True
+    except (OSError, AttributeError, ctypes.ArgumentError, TypeError):
+        return False
+
+
+def probe_existing_bridge_instance(
+    host: str, port: int, *, timeout_s: float = 1.5, _opener: Any = None
+) -> bool:
+    """Return True iff a running local DualSense Bridge responds cleanly on loopback /api/state."""
+    if host not in _LOOPBACK_HOSTS or isinstance(port, bool) or not (1 <= port <= 65535):
+        return False
+    host_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    url = f"http://{host_url}:{port}/api/state"
+    opener = (
+        _opener
+        if _opener is not None
+        else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    )
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            raw = resp.read(256 * 1024)
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, urllib.error.URLError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(doc, dict) or doc.get("ok") is not True:
+        return False
+    data = doc.get("data")
+    return "arbitration" in doc or (isinstance(data, dict) and "arbitration" in data)
+
+
+def handle_double_click_serve_error(
+    exc: Exception,
+    host: str,
+    port: int,
+    *,
+    open_browser: bool,
+    open_url: Callable[[str], Any],
+) -> bool:
+    """When double-click hits an already-running Bridge port, open the UI and exit cleanly."""
+    if not isinstance(exc, OSError) or not probe_existing_bridge_instance(host, port):
+        return False
+    if open_browser:
+        host_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        with contextlib.suppress(Exception):
+            open_url(f"http://{host_url}:{port}")
+    return True
+
+
+def show_windows_error_dialog(
+    message: str,
+    *,
+    title: str = "DualSense Bridge",
+    _user32: Any = None,
+    _platform: str | None = None,
+) -> bool:
+    """Display a scrubbed Zero-PII Win32 MessageBoxW error dialog in windowed mode."""
+    if (sys.platform if _platform is None else _platform) != "win32":
+        return False
+    safe_msg = clean_cli_text(message)[:800] or "DualSense Bridge failed to start."
+    safe_title = clean_cli_text(title)[:120] or "DualSense Bridge"
+    try:
+        u32 = _user32
+        if u32 is None:
+            windll_cls: Any = getattr(ctypes, "WinDLL", None)
+            if windll_cls is None:
+                return False
+            from ctypes import wintypes
+
+            u32 = windll_cls("user32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+            u32.MessageBoxW.argtypes = [
+                wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT
+            ]
+            u32.MessageBoxW.restype = ctypes.c_int
+        u32.MessageBoxW(None, safe_msg, safe_title, _MB_OK | _MB_ICONERROR)
+        return True
+    except (OSError, AttributeError, ctypes.ArgumentError, TypeError):
+        return False
+
+
+def notify_double_click_failure(
+    message: str,
+    *,
+    no_pause: bool,
+    frozen: bool,
+    err_fn: Callable[[str], None],
+) -> None:
+    """Pause on interactive TTY or show Win32 MessageBoxW when frozen without console."""
+    if no_pause:
+        return
+    stdin = sys.stdin
+    if stdin is not None and getattr(stdin, "isatty", lambda: False)():
+        err_fn("\nPress Enter to close this window...")
+        with contextlib.suppress(EOFError, OSError, KeyboardInterrupt):
+            input()
+        return
+    if sys.platform == "win32" and frozen and (stdin is None or _stream_needs_console(sys.stderr)):
+        show_windows_error_dialog(message)
 
 
 def err(text: str) -> None:

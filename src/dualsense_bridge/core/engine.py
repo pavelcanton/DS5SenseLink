@@ -662,8 +662,8 @@ class DualSenseWorkbenchEngine(
                 command=self._apply_output_overlays(res.command, active_source=res.active_source))
         return _snap.build_engine_snapshot(
             timestamp=round(time.time(), 3), cache=self._snapshot_cache, device_info=info,
-            connected=conn, is_mock=is_mock, latest_input=inp, resolved=eff,
-            arbitration_meta=arb_meta, tx_count=tx_cnt, last_raw_tx=raw_tx,
+            connected=conn, is_mock=is_mock, explicit_mock=self._explicit_mock, latest_input=inp,
+            resolved=eff, arbitration_meta=arb_meta, tx_count=tx_cnt, last_raw_tx=raw_tx,
             audio_snapshot=self._audio.serialize_audio_snapshot(
                 self._snapshot_cache, self._live_haptics.get_status()),
             audio_trigger=self._audio.get_audio_trigger_snapshot(connection_mode=mode, now=ts),

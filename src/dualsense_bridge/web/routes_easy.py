@@ -78,6 +78,7 @@ async def _handle_easy_status(request: web.Request) -> web.Response:
     return _hu.compat_ok_json(
         easy=_em.build_easy_payload(engine, easy_ctrl), dongle=dongle,
         is_mock=bool(snap.get("is_mock", engine.is_mock)),
+        explicit_mock=bool(snap.get("explicit_mock", False)),
         connected=bool(snap.get("connected", False)), conflicts=conflicts,
         autostart_enabled=bool(autostart), unknown_game_candidate=unknown,
         mod_suggestion=_em.format_mod_suggestion(sugg_raw, cat, inst_ids),
