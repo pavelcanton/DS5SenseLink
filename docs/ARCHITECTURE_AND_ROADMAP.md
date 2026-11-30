@@ -1,6 +1,6 @@
 # Архитектура DualSense Bridge и дорожная карта (Фаза 1 → Фаза 2)
 
-Проект спроектирован по принципам **deep modules, narrow interfaces** (*A Philosophy of Software Design*): чёткое разделение слоёв с узкими публичными фасадами, неизменяемые доменные модели (`frozen` dataclasses / Pydantic v2), fail-closed проверки файловой системы и Zero-PII / System32 / Anti-Cheat hardening (**v0.6.0** — Simple «Простой» vs Pro UI + Plug-and-Play Suite `BUG-1..3`, `P1–P11` + Feature Waves 1–5 под Windows 10 и **Windows 11 26H2**).
+Проект спроектирован по принципам **deep modules, narrow interfaces** (*A Philosophy of Software Design*): чёткое разделение слоёв с узкими публичными фасадами, неизменяемые доменные модели (`frozen` dataclasses / Pydantic v2), fail-closed проверки файловой системы и Zero-PII / System32 / Anti-Cheat hardening (**v0.6.0** — Simple «Простой» vs Pro UI + Plug-and-Play Suite `BUG-1..3`, `P1–P11` + Feature Waves 1–5 под Windows 10 и **Windows 11 26H2 / Build 26300**).
 
 ---
 
@@ -99,7 +99,7 @@
 
 ## 3. Дорожная карта Фазы 2: Нативный C# `.NET 10` Virtual USB Composite DualSense
 
-Чтобы проект запускался немедленно на любом ПК с Windows 10 / 11 (включая **Windows 11 26H2**) и Python 3.11+ без установки `.NET`/C++/Rust тулчейнов и системных драйверов, развитие разделено на две фазы:
+Чтобы проект запускался немедленно на любом ПК с Windows 10 / 11 (включая **Windows 11 26H2, Build 26300**) и Python 3.11+ без установки `.NET`/C++/Rust тулчейнов и системных драйверов, развитие разделено на две фазы:
 - **Фаза 1 (`v0.6.0`, завершена и усилена в Waves 1–6 + v0.6.0 Simple/Pro & Plug-and-Play на Python 3.11+ / 3.13 — `1 249` тестов / `96.70%` branch+stmt coverage, `0` ошибок `ruff`/`mypy --strict`/`Semgrep`, `12/12` JS OK):** немедленно запускаемый локальный адаптер, единый интерфейс **`⚡ Простой | 🛠️ Pro`** (PS5 Minimal Dark/Light, WCAG 2.2 AA), Plug-and-Play автоматика `P1–P11` (с принудительно отключённым по умолчанию Couch Mode), Win11 COM/SetupAPI сенсоры без `OpenProcess`, 9 read-only лаунчеров + Свои локальные папки игр, 83 игры и 28 записей Mod Hub с проверкой целостности после патчей и атомарными обновлениями, нативный USB/BT HID (`LOAD_LIBRARY_SEARCH_SYSTEM32` + Win11 EcoQoS/MMCSS), планарный Audio-to-Haptics + 4-ch `0x0033` `EVENTCALLBACK` + `F7` Per-Process WASAPI + `T2`/`T4`, DSX UDP `6969`, авто-DSU `:26760` для 7 эмуляторов, `F5` Health Lab, `F3`/`F4` Deck & Tray, `T3` Multi-Pad P1–P4, OBS `/overlay`, Trigger Lab + `FEAT-04` ADS `L2→R2` и headless CLI-пульт `ctl` (включая `ctl easy preset`).
 - **Фаза 2 (когда потребуется программный мост BT → Virtual USB DualSense для игр без BT-поддержки):**
 
