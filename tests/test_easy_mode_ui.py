@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -12,15 +13,32 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
-import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Iterator
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+from aiohttp import web
+
+from dualsense_bridge.core.catalog_sync import CatalogManager
+from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+from dualsense_bridge.core.game_detector import GameDetector
+from dualsense_bridge.core.game_scanner import scan_custom_dirs
+from dualsense_bridge.mods.catalog import ModCatalog
+from dualsense_bridge.mods.downloader import ModDownloader
+from dualsense_bridge.mods.installer import ModInstaller
+from dualsense_bridge.transport._win32_enum import DongleProbeStatus
+from dualsense_bridge.transport.mock import MockDualSenseTransport
+from dualsense_bridge.web import _easy_models, routes_easy
+from dualsense_bridge.web.routes_easy import APP_UNKNOWN_TRACKER_KEY
+from dualsense_bridge.web.routes_mods import APP_MOD_CATALOG_KEY
+from dualsense_bridge.web.server import create_web_app
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 STATIC_DIR = REPO_ROOT / "src" / "dualsense_bridge" / "web" / "static"
@@ -157,209 +175,133 @@ def _live_mock_server() -> Iterator[str]:
             proc.wait(timeout=4)
 
 
-class _EasyApiStub:
-    """Isolated Playwright route stub for Track C1 /api/easy/* endpoints prior to merge."""
+@dataclass
+class _LiveEasyServer:
+    """Real live aiohttp server handle for unstubbed Simple-Mode Playwright E2E."""
 
-    def __init__(self) -> None:
-        self.easy: dict[str, Any] = {
-            "preset": "auto",
-            "trigger_strength": 80,
-            "haptics_strength": 75,
-            "auto_profile_enabled": True,
-            "chords_enabled": False,
-        }
-        self.dongle: dict[str, Any] = {
-            "connection_kind": "none",
-            "pico_detected": False,
-            "bootsel_detected": False,
-            "uf2_filename": "DS5Dongle.uf2",
-            "uf2_sha256": "a" * 64,
-        }
-        self.conflicts: dict[str, Any] = {"status": "ok", "count": 0, "items": []}
-        self.autostart_enabled: bool = False
-        self.unknown_game_candidate: dict[str, Any] | None = None
-        self.mod_suggestion: dict[str, Any] | None = None
-        self.scan_dirs: list[dict[str, Any]] = []
-        self.games: list[dict[str, Any]] = [
-            {
-                "game_id": "rdr2",
-                "name": "Red Dead Redemption 2",
-                "launcher": "steam",
-                "exe_name": "RDR2.exe",
-                "steam_app_id": 1174180,
-                "passthrough_mode": "bridge_profile",
-                "recommended_preset": "story",
-                "steam_input_conflict": True,
-                "mods": [
-                    {
-                        "id": "zyancalili_rdr2_dsx",
-                        "name": "RDR2 DualSense Adaptive Triggers",
-                        "tier": "tier1_auto",
-                        "version": "1.2.0",
-                        "perks": ["курки оружия", "хаптика выстрелов", "иконки PS"],
-                        "installed": True,
-                        "pinned_sha256": "b" * 64,
-                        "page_url": "https://github.com/example/rdr2-dsx",
-                    },
-                    {
-                        "id": "nexus_rdr2_ps_icons",
-                        "name": "RDR2 PlayStation Prompts",
-                        "tier": "tier2_nexus",
-                        "version": "1.0.0",
-                        "perks": ["иконки PS5"],
-                        "installed": False,
-                        "page_url": "https://www.nexusmods.com/reddeadredemption2/mods/660",
-                    },
-                ],
-            }
-        ]
-        self.health_items: list[dict[str, Any]] = [
-            {
-                "mod_id": "zyancalili_rdr2_dsx",
-                "game_id": "rdr2",
-                "healthy": False,
-                "missing_files_count": 1,
-                "backup_intact": True,
-                "yield_or_dsx_ready": True,
-            }
-        ]
-        self.update_items: list[dict[str, Any]] = [
-            {
-                "mod_id": "zyancalili_rdr2_dsx",
-                "current_version": "1.2.0",
-                "latest_version": "1.3.0",
-                "update_available": True,
-            }
-        ]
-        self.simulate_disconnected: bool = False
-        self.calls: list[tuple[str, str, Any]] = []
+    base_url: str
+    app: web.Application
+    engine: DualSenseWorkbenchEngine
+    mgr: CatalogManager
+    installer: ModInstaller
+    autostart_state: dict[str, bool]
 
-    def install(self, page: Any) -> None:
-        def _fulfill(route: Any, data: Any, status: int = 200) -> None:
-            route.fulfill(
-                status=status,
-                content_type="application/json",
-                body=json.dumps({"ok": status < 400, "data": data}),
+
+class _FixedFgProbe:
+    def __init__(self, exe: str | None = None) -> None:
+        self.exe = exe
+
+    def get_foreground_exe(self) -> str | None:
+        return self.exe
+
+
+@contextlib.contextmanager
+def _live_isolated_easy_server(
+    tmp_path: pathlib.Path, *, fg_exe: str | None = None
+) -> Iterator[_LiveEasyServer]:
+    """Run real create_web_app + routes_easy on a loopback port with isolated temp storage."""
+    ready = threading.Event()
+    stop_evt: asyncio.Event | None = None
+    loop_box: list[asyncio.AbstractEventLoop] = []
+    srv_box: list[_LiveEasyServer] = []
+    err_box: list[BaseException] = []
+    autostart_state = {"enabled": False}
+
+    def _runner() -> None:
+        nonlocal stop_evt
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop_box.append(loop)
+        stop_evt = asyncio.Event()
+
+        async def _main() -> None:
+            mock = MockDualSenseTransport()
+            mock.open()
+            det = GameDetector(probe=_FixedFgProbe(fg_exe)) if fg_exe is not None else None
+            engine = DualSenseWorkbenchEngine(
+                mock, profile_dir=tmp_path / "profiles", game_detector=det, explicit_mock=True
             )
+            engine.get_auto_chains()._prefs_path = tmp_path / "easy_prefs.json"
+            cat = ModCatalog()
+            dl = ModDownloader(cat, staging_root=tmp_path / "staging")
+            inst = ModInstaller(staging_root=tmp_path / "staging", backup_root=tmp_path / "backups")
+            mgr = CatalogManager(catalogs_dir=tmp_path / "catalogs")
+            app = create_web_app(
+                engine, mod_catalog=cat, mod_downloader=dl, mod_installer=inst, catalog_manager=mgr
+            )
+            await engine.start(poll_hz=30.0)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            sockets = site._server.sockets  # type: ignore[union-attr]
+            port = int(sockets[0].getsockname()[1])
+            srv_box.append(
+                _LiveEasyServer(f"http://127.0.0.1:{port}", app, engine, mgr, inst, autostart_state)
+            )
+            ready.set()
+            assert stop_evt is not None
+            await stop_evt.wait()
+            await runner.cleanup()
+            await engine.stop()
 
-        def _handle(route: Any) -> None:
-            req = route.request
-            method = str(req.method).upper()
-            url = str(req.url)
-            path = urllib.parse.urlparse(url).path
-            body: Any = None
-            if req.post_data:
+        try:
+            loop.run_until_complete(_main())
+        except BaseException as exc:  # pragma: no cover
+            err_box.append(exc)
+            ready.set()
+        finally:
+            loop.close()
+
+    def _fake_set_autostart(enabled: bool, *, port: int = 8765) -> bool:
+        assert port != 3240
+        autostart_state["enabled"] = enabled
+        return enabled
+
+    with (
+        patch.object(
+            routes_easy, "get_autostart_enabled", side_effect=lambda: autostart_state["enabled"]
+        ),
+        patch.object(routes_easy, "set_autostart_enabled", side_effect=_fake_set_autostart),
+    ):
+        th = threading.Thread(target=_runner, daemon=True)
+        th.start()
+        assert ready.wait(timeout=10.0), "Isolated Easy server did not start"
+        if err_box:
+            raise err_box[0]
+        try:
+            yield srv_box[0]
+        finally:
+            if loop_box and stop_evt is not None:
+                loop_box[0].call_soon_threadsafe(stop_evt.set)
+            th.join(timeout=8.0)
+
+
+def _install_disconnected_ws_toggle(page: Any) -> dict[str, bool]:
+    """Minimal WS frame override ONLY for simulating unplugged hardware in Smart Waiting test."""
+    flag = {"disconnected": False}
+
+    def _handle_ws(ws: Any) -> None:
+        server = ws.connect_to_server()
+
+        def _on_msg(msg: str | bytes) -> None:
+            if flag["disconnected"] and isinstance(msg, str):
                 try:
-                    body = json.loads(req.post_data)
-                except Exception:
-                    body = req.post_data
-            self.calls.append((method, path, body))
+                    parsed = json.loads(msg)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+                    parsed["data"]["connected"] = False
+                    parsed["data"]["is_mock"] = False
+                    ws.send(json.dumps(parsed))
+                    return
+            ws.send(msg)
 
-            if path == "/api/easy/status" and method == "GET":
-                _fulfill(
-                    route,
-                    {
-                        "easy": self.easy,
-                        "dongle": self.dongle,
-                        "is_mock": True,
-                        "connected": True,
-                        "conflicts": self.conflicts,
-                        "autostart_enabled": self.autostart_enabled,
-                        "unknown_game_candidate": self.unknown_game_candidate,
-                        "mod_suggestion": self.mod_suggestion,
-                        "scan_dirs_count": len(self.scan_dirs),
-                    },
-                )
-            elif path == "/api/easy/preset" and method == "POST":
-                assert isinstance(body, dict)
-                for k in ("trigger_strength", "haptics_strength"):
-                    if k in body:
-                        assert type(body[k]) is int, f"{k} must be strict int, got {body[k]!r}"
-                        assert 0 <= body[k] <= 100
-                self.easy.update(body)
-                _fulfill(route, {"easy": self.easy})
-            elif path == "/api/easy/feel-test" and method == "POST":
-                _fulfill(route, {"fired": True})
-            elif path == "/api/easy/autostart":
-                if method == "POST" and isinstance(body, dict):
-                    self.autostart_enabled = bool(body.get("enabled", False))
-                _fulfill(route, {"enabled": self.autostart_enabled})
-            elif path == "/api/easy/games/smart" and method == "GET":
-                _fulfill(route, {"games": self.games, "scan_dirs_count": len(self.scan_dirs)})
-            elif path == "/api/easy/learn-game" and method == "POST":
-                self.unknown_game_candidate = None
-                _fulfill(route, {"learned": True, **(body or {})})
-            elif path == "/api/easy/dismiss-mod-hint" and method == "POST":
-                self.mod_suggestion = None
-                _fulfill(route, {"dismissed": True, **(body or {})})
-            elif path == "/api/easy/scan-dirs":
-                if method == "POST" and isinstance(body, dict):
-                    p = str(body.get("path", "")).strip()
-                    self.scan_dirs.append({"id": f"dir_{len(self.scan_dirs) + 1}", "label": p})
-                elif method == "DELETE" and isinstance(body, dict):
-                    target_id = body.get("id")
-                    self.scan_dirs = [d for d in self.scan_dirs if d.get("id") != target_id]
-                _fulfill(route, {"dirs": self.scan_dirs})
-            elif path == "/api/mods/health" and method == "GET":
-                _fulfill(route, {"items": self.health_items})
-            elif path == "/api/mods/updates" and method == "GET":
-                _fulfill(route, {"items": self.update_items})
-            elif path == "/api/mods/smart-install" and method == "POST":
-                mod_id = str((body or {}).get("mod_id", ""))
-                for g in self.games:
-                    for m in g.get("mods", []):
-                        if m.get("id") == mod_id:
-                            m["installed"] = True
-                            m["healthy"] = True
-                            m["update_available"] = False
-                for h in self.health_items:
-                    if h.get("mod_id") == mod_id:
-                        h["healthy"] = True
-                        h["missing_files_count"] = 0
-                _fulfill(
-                    route,
-                    {
-                        "mod_id": mod_id,
-                        "status": "installed",
-                        "direct_hid_yield_enabled": True,
-                    },
-                )
-            elif path == "/api/mods/uninstall" and method == "POST":
-                mod_id = str((body or {}).get("mod_id", ""))
-                for g in self.games:
-                    for m in g.get("mods", []):
-                        if m.get("id") == mod_id:
-                            m["installed"] = False
-                _fulfill(route, {"uninstalled": True, "mod_id": mod_id})
-            else:
-                route.continue_()
+        server.on_message(_on_msg)
+        ws.on_message(lambda m: server.send(m))
 
-        page.route("**/api/easy/**", _handle)
-        page.route("**/api/mods/health", _handle)
-        page.route("**/api/mods/updates", _handle)
-        page.route("**/api/mods/smart-install", _handle)
-        page.route("**/api/mods/uninstall", _handle)
-
-        def _handle_ws(ws: Any) -> None:
-            server = ws.connect_to_server()
-
-            def _on_server_msg(msg: str | bytes) -> None:
-                if self.simulate_disconnected and isinstance(msg, str):
-                    try:
-                        parsed = json.loads(msg)
-                    except ValueError:
-                        parsed = None
-                    if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
-                        parsed["data"]["connected"] = False
-                        parsed["data"]["is_mock"] = False
-                        ws.send(json.dumps(parsed))
-                        return
-                ws.send(msg)
-
-            server.on_message(_on_server_msg)
-            ws.on_message(lambda m: server.send(m))
-
-        page.route_web_socket("**/ws", _handle_ws)
+    page.route_web_socket("**/ws", _handle_ws)
+    return flag
 
 
 def _attach_error_collectors(page: Any) -> list[str]:
@@ -556,8 +498,6 @@ def test_easy_mode_default_fail_closed_theme_wcag_and_zero_reload_pro_switch() -
         try:
             ctx = browser.new_context(viewport={"width": 1280, "height": 800})
             page = ctx.new_page()
-            stub = _EasyApiStub()
-            stub.install(page)
             errors = _attach_error_collectors(page)
 
             # Corrupt localStorage + XSS ?mode= query param -> MUST fail closed to simple + dark!
@@ -624,49 +564,60 @@ def test_easy_mode_default_fail_closed_theme_wcag_and_zero_reload_pro_switch() -
 
 
 @pytest.mark.e2e
-def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe() -> None:
-    """Verify Smart Waiting, 3-state Pico card, Demo live SVG, presets/sliders, conflicts, DSB1."""
+def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify live /api/easy/* conflicts, 3-state Pico, Smart Waiting, Demo SVG, presets, DSB1."""
     pw_sync = pytest.importorskip("playwright.sync_api")
-    with _live_mock_server() as base_url, pw_sync.sync_playwright() as p:
+    dongle_state: dict[str, Any] = {
+        "kind": "pico_bootsel",
+        "bootsel": True,
+        "usb": True,
+    }
+
+    def _fake_probe() -> DongleProbeStatus:
+        return DongleProbeStatus(
+            connection_kind=dongle_state["kind"],
+            pico_bootsel_detected=dongle_state["bootsel"],
+            pico_usb_detected=dongle_state["usb"],
+        )
+
+    with (
+        patch.object(_easy_models, "probe_ds5_dongle_status", side_effect=_fake_probe),
+        _live_isolated_easy_server(tmp_path) as srv,
+        pw_sync.sync_playwright() as p,
+    ):
+        srv.engine.get_auto_chains()._cached_conflicts = {
+            "ready": False,
+            "ok_count": 2,
+            "warn_count": 2,
+            "items": [
+                {
+                    "code": "AUDIO_DEFAULT_HIJACK",
+                    "level": "warn",
+                    "title": "Аудио переключено на DualSense",
+                    "summary": "Windows сменила устройство вывода по умолчанию.",
+                },
+                {
+                    "code": "STEAM_INPUT_CONFLICT",
+                    "level": "warn",
+                    "title": "Конфликт Steam Input",
+                    "summary": "Отключите Steam Input для нативных курков.",
+                    "steam_app_id": 1174180,
+                },
+            ],
+        }
         browser = p.chromium.launch(channel="msedge", headless=True)
         try:
             ctx = browser.new_context(viewport={"width": 1280, "height": 840})
             page = ctx.new_page()
-            stub = _EasyApiStub()
-            stub.dongle = {
-                "connection_kind": "pico_bootsel",
-                "pico_detected": True,
-                "bootsel_detected": True,
-                "uf2_filename": "DS5Dongle.uf2",
-                "uf2_sha256": "deadbeef" * 8,
-            }
-            stub.conflicts = {
-                "status": "warn",
-                "count": 2,
-                "items": [
-                    {
-                        "code": "audio_hijack",
-                        "level": "warn",
-                        "title": "Аудио переключено на DualSense",
-                        "summary": "Windows сменила устройство вывода по умолчанию.",
-                        "action_uri": "ms-settings:sound",
-                    },
-                    {
-                        "code": "steam_input",
-                        "level": "warn",
-                        "title": "Конфликт Steam Input",
-                        "summary": "Отключите Steam Input для нативных курков.",
-                        "steam_app_id": 1174180,
-                    },
-                ],
-            }
-            stub.install(page)
+            ws_flag = _install_disconnected_ws_toggle(page)
             errors = _attach_error_collectors(page)
 
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(srv.base_url, wait_until="networkidle")
             page.wait_for_timeout(300)
 
-            # 1. Conflicts pill & expandable details (ms-settings:sound + steam://)
+            # 1. Live /api/easy/status conflicts pill & expandable details (ms-settings + steam://)
             assert "Внимание (2)" in (page.text_content("#easy-conflict-pill") or "")
             assert not page.is_visible("#easy-conflict-drawer")
             page.click("#easy-conflict-pill")
@@ -675,20 +626,21 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe() -> None:
             assert "ms-settings:sound" in drawer_text
             assert "steam://" in drawer_text
 
-            # 2. Pico 2 W 3-state card transitions (pico_bootsel -> bluetooth -> usb_or_dongle)
+            # 2. Live Pico 2 W 3-state card transitions via real /api/easy/status
             assert page.get_attribute("#easy-dongle-card", "data-dongle-state") == "pico_bootsel"
             assert page.is_visible("#easy-dongle-sha")
-            assert "deadbeef" in (page.text_content("#easy-dongle-sha") or "")
             for next_kind in ("bluetooth", "usb_or_dongle"):
-                stub.dongle["connection_kind"] = next_kind
+                dongle_state["kind"] = next_kind
+                dongle_state["bootsel"] = False
+                dongle_state["usb"] = False
                 page.evaluate("() => window.DSB_EASY.refresh()")
-                page.wait_for_timeout(150)
+                page.wait_for_timeout(180)
                 assert page.get_attribute("#easy-dongle-card", "data-dongle-state") == next_kind
                 assert not page.is_visible("#easy-dongle-sha")
 
             # 3. Smart Waiting when disconnected -> explicit Demo/Mock -> live SVG updates
-            stub.simulate_disconnected = True
-            page.wait_for_timeout(120)
+            ws_flag["disconnected"] = True
+            page.wait_for_timeout(160)
             assert page.is_visible("#easy-waiting-box")
             assert page.is_visible("#easy-btn-demo-mock")
             page.click("#easy-btn-demo-mock")
@@ -719,7 +671,7 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe() -> None:
             # Live snapshot with Lightbar RGB + FEAT-04 decoded trigger feedback (atomic read)
             page.click("#easy-demo-exit")
             assert page.is_visible("#easy-waiting-box")
-            stub.simulate_disconnected = False
+            ws_flag["disconnected"] = False
             live_check: dict[str, Any] = page.evaluate("""() => {
                 window.DSB_EASY.onSnapshot({
                     connected: true, is_mock: false,
@@ -742,42 +694,43 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe() -> None:
             assert live_check["r2Stop"] == "S7 · weapon_wall"
             assert live_check["tri"] is True
 
-            # 4. Feel Mode tile (FPS) + sliders + Feel Test + Autostart + live DSB1 export/import
+            # 4. Live FPS tile + sliders + Feel Test + Autostart + DSB1 export/import roundtrip
             page.click("#easy-tile-fps")
-            page.wait_for_timeout(120)
-            assert stub.easy["preset"] == "fps"
+            page.wait_for_timeout(160)
+            assert srv.engine.get_easy_controller().get_state().preset == "fps"
             assert page.get_attribute("#easy-tile-fps", "aria-pressed") == "true"
 
             page.fill("#easy-slider-triggers", "65")
             page.dispatch_event("#easy-slider-triggers", "input")
             page.fill("#easy-slider-haptics", "55")
             page.dispatch_event("#easy-slider-haptics", "input")
-            page.wait_for_timeout(240)
-            assert stub.easy["trigger_strength"] == 65
-            assert stub.easy["haptics_strength"] == 55
+            page.wait_for_timeout(280)
+            est = srv.engine.get_easy_controller().get_state()
+            assert est.trigger_strength_pct == 65
+            assert est.haptics_strength_pct == 55
 
             page.click("#easy-btn-feel-test")
-            page.wait_for_timeout(120)
-            assert any(p == "/api/easy/feel-test" for _, p, _ in stub.calls)
+            page.wait_for_timeout(160)
+            assert srv.engine.get_easy_controller()._last_feel_ts > 0.0
 
             page.check("#easy-chk-autostart")
-            page.wait_for_timeout(120)
-            assert stub.autostart_enabled is True
+            page.wait_for_timeout(160)
+            assert srv.autostart_state["enabled"] is True
 
             # Real backend DSB1 export + paste/apply roundtrip + #recipe= hash import
             page.click("#easy-btn-recipe-copy")
-            page.wait_for_timeout(180)
+            page.wait_for_timeout(200)
             code = page.input_value("#easy-recipe-input")
             assert code.startswith("DSB1:"), f"Expected DSB1 recipe code, got {code!r}"
             page.click("#easy-btn-recipe-paste")
             page.click("#easy-btn-recipe-apply")
-            page.wait_for_timeout(180)
-
-            page.goto(f"{base_url}/#recipe={code}", wait_until="networkidle")
             page.wait_for_timeout(200)
+
+            page.goto(f"{srv.base_url}/#recipe={code}", wait_until="networkidle")
+            page.wait_for_timeout(220)
             assert page.is_visible("#easy-hash-recipe-banner")
             page.click("#easy-btn-apply-hash-recipe")
-            page.wait_for_timeout(180)
+            page.wait_for_timeout(200)
             assert not page.is_visible("#easy-hash-recipe-banner")
 
             assert not page.evaluate("() => window.__csp || []")
@@ -788,19 +741,19 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe() -> None:
 
 
 @pytest.mark.e2e
-def test_easy_mode_couch_mode_forced_off_guide_and_focus_gate() -> None:
-    """Verify Couch Mode (P10/P11) is strictly OFF by default, opens guide, blocks unfocused nav."""
+def test_easy_mode_couch_mode_forced_off_guide_and_focus_gate(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify Couch Mode (P10/P11) is strictly OFF by default, persists live, blocks unfocused."""
     pw_sync = pytest.importorskip("playwright.sync_api")
-    with _live_mock_server() as base_url, pw_sync.sync_playwright() as p:
+    with _live_isolated_easy_server(tmp_path) as srv, pw_sync.sync_playwright() as p:
         browser = p.chromium.launch(channel="msedge", headless=True)
         try:
             ctx = browser.new_context(viewport={"width": 1280, "height": 800})
             page = ctx.new_page()
-            stub = _EasyApiStub()
-            stub.install(page)
             errors = _attach_error_collectors(page)
 
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(srv.base_url, wait_until="networkidle")
             page.wait_for_timeout(250)
 
             # Forced OFF by default
@@ -810,6 +763,7 @@ def test_easy_mode_couch_mode_forced_off_guide_and_focus_gate() -> None:
             assert st0["chordsEnabled"] is False
             assert st0["couchNavEnabled"] is False
             assert st0["gpFocusId"] is None
+            assert srv.engine.get_hardware_deck_status()["config"]["chords_enabled"] is False
 
             # Sending D-Pad + Cross while Couch Mode OFF must do NOTHING
             page.evaluate(
@@ -829,10 +783,10 @@ def test_easy_mode_couch_mode_forced_off_guide_and_focus_gate() -> None:
             assert not page.is_checked("#easy-chk-couch-chords")
             assert not page.is_checked("#easy-chk-couch-nav")
 
-            # Opt-in to P10 chords -> posts chords_enabled=True
+            # Opt-in to P10 chords -> posts real POST /api/easy/preset chords_enabled=True
             page.check("#easy-chk-couch-chords")
-            page.wait_for_timeout(120)
-            assert stub.easy["chords_enabled"] is True
+            page.wait_for_timeout(160)
+            assert srv.engine.get_hardware_deck_status()["config"]["chords_enabled"] is True
             assert "вкл" in (page.text_content("#easy-btn-couch") or "")
 
             # Opt-in to P11 UI nav -> works ONLY when document.hasFocus() is true
@@ -864,84 +818,81 @@ def test_easy_mode_couch_mode_forced_off_guide_and_focus_gate() -> None:
 
 
 @pytest.mark.e2e
-def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop() -> None:
-    """Verify Unknown Game learning, Mod Offer banner, Custom Folders, Mod drawer & Nexus ZIP."""
+def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify LIVE unstubbed Learn-Game, Mod Offer, Zero-PII Folders, Nexus Drop & Patch Health."""
     pw_sync = pytest.importorskip("playwright.sync_api")
-    with _live_mock_server() as base_url, pw_sync.sync_playwright() as p:
+    custom_root = tmp_path / "PortableGames"
+    rdr2_dir = custom_root / "RDR2"
+    rdr2_dir.mkdir(parents=True)
+    (rdr2_dir / "RDR2.exe").write_bytes(b"MZ")
+
+    def _custom_only_scan(*, catalog: Any = None, user_scan_dirs: Any = None, **_kw: Any) -> Any:
+        return scan_custom_dirs(user_scan_dirs or (), catalog=catalog)
+
+    with (
+        patch.object(_easy_models, "scan_installed_games", side_effect=_custom_only_scan),
+        patch.object(routes_easy, "scan_installed_games", side_effect=_custom_only_scan),
+        _live_isolated_easy_server(tmp_path, fg_exe="IndieRacer.exe") as srv,
+        pw_sync.sync_playwright() as p,
+    ):
+        rdr2_meta = next(g for g in srv.mgr.games if g.game_id == "rdr2")
+        srv.engine.get_auto_chains().evaluate_mod_suggestion(
+            active_game=rdr2_meta,
+            mod_catalog=srv.app[APP_MOD_CATALOG_KEY],
+            installed_mod_ids=frozenset(),
+        )
+        srv.engine.tick(poll_game=True)
+        tracker = srv.app[APP_UNKNOWN_TRACKER_KEY]
+        tracker.observe("IndieRacer.exe", None, now=0.0)
+        tracker._since = time.monotonic() - 12.0
+
         browser = p.chromium.launch(channel="msedge", headless=True)
         try:
             ctx = browser.new_context(viewport={"width": 1280, "height": 900})
             page = ctx.new_page()
-            stub = _EasyApiStub()
-            stub.unknown_game_candidate = {
-                "exe_name": "IndieRacer.exe",
-                "window_title": "Indie Racer",
-                "elapsed_s": 9.5,
-            }
-            stub.mod_suggestion = {
-                "game_id": "rdr2",
-                "game_title": "Red Dead Redemption 2",
-                "mod_id": "zyancalili_rdr2_dsx",
-                "mod_name": "RDR2 DualSense Adaptive Triggers",
-                "tier": "tier1_auto",
-                "perks": ["курки оружия", "хаптика выстрелов", "иконки PS"],
-            }
-            stub.install(page)
             errors = _attach_error_collectors(page)
 
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(srv.base_url, wait_until="networkidle")
             page.wait_for_timeout(300)
 
-            # 1. Unknown Game 1-click learning banner
-            assert page.is_visible("#easy-unknown-game-banner")
-            assert "IndieRacer.exe" in (page.text_content("#easy-unknown-exe") or "")
+            # 1. Live Unknown Game 1-click learning -> persists & hot-reloads GameDetector
+            page.wait_for_selector("#easy-unknown-game-banner", state="visible", timeout=5000)
+            assert "indieracer.exe" in (page.text_content("#easy-unknown-exe") or "").lower()
             page.click('#easy-unknown-game-banner button[data-learn-choice="race"]')
-            page.wait_for_timeout(150)
-            assert not page.is_visible("#easy-unknown-game-banner")
+            page.wait_for_selector("#easy-unknown-game-banner", state="hidden", timeout=5000)
             assert any(
-                p == "/api/easy/learn-game"
-                and isinstance(b, dict)
-                and b.get("exe_name") == "IndieRacer.exe"
-                and b.get("choice") == "race"
-                for _, p, b in stub.calls
+                "indieracer.exe" in (e.lower() for e in g.exe_names)
+                for g in srv.engine.game_catalog
             )
 
-            # 2. Proactive Mod Offer banner + perks + dismiss
+            # 2. Live Proactive Mod Offer banner + perks + persisted dismiss
             assert page.is_visible("#easy-mod-offer-banner")
             assert "Доступен DualSense-мод" in (page.text_content("#easy-offer-title") or "")
             assert "курки оружия" in (page.text_content("#easy-offer-perks") or "")
             page.click("#easy-btn-offer-dismiss")
-            page.wait_for_timeout(150)
-            assert not page.is_visible("#easy-mod-offer-banner")
-            assert any(p == "/api/easy/dismiss-mod-hint" for _, p, _ in stub.calls)
+            page.wait_for_selector("#easy-mod-offer-banner", state="hidden", timeout=5000)
+            assert "rdr2" in srv.engine.get_auto_chains().get_dismissed_mod_suggestions()
 
-            # 3. Custom Local Game Folders drawer (add + remove)
+            # 3. Live Custom Local Game Folders (Zero-PII leaf label ONLY!) -> discovers RDR2
             page.click("#easy-btn-scan-dirs")
             assert page.is_visible("#easy-scan-dirs-drawer")
-            page.fill("#easy-scan-dir-input", "D:\\PortableGames")
+            page.fill("#easy-scan-dir-input", str(custom_root))
             page.click("#easy-btn-scan-dir-add")
-            page.wait_for_timeout(150)
-            assert "D:\\PortableGames" in (page.text_content("#easy-scan-dirs-list") or "")
-            page.click("#easy-scan-dirs-list button")
-            page.wait_for_timeout(150)
-            assert "D:\\PortableGames" not in (page.text_content("#easy-scan-dirs-list") or "")
+            page.wait_for_selector('#easy-games-list [data-game-id="rdr2"]', timeout=5000)
+            dirs_txt = page.text_content("#easy-scan-dirs-list") or ""
+            assert "PortableGames" in dirs_txt
+            assert str(tmp_path) not in dirs_txt
 
-            # 4. Smart Game Card + inline Mod Drawer (patch health, update, rollback, ctl chip)
+            # 4. Smart Game Card discovered via live /api/easy/games/smart
             game_txt = page.text_content("#easy-games-list") or ""
             assert "Red Dead Redemption 2" in game_txt
             assert "Есть DualSense-мод" in game_txt
             ctl_sel = '#easy-games-list button[data-ctl-cmd*="ctl easy preset"]'
             assert page.locator(ctl_sel).count() >= 1
-            page.click("#easy-games-list details summary")
-            page.wait_for_timeout(80)
-            drawer_txt = page.text_content("#easy-games-list details") or ""
-            assert "После патча пропало: 1" in drawer_txt
-            assert "SHA-256 ✓" in drawer_txt
-            page.click('#easy-games-list details button:has-text("Обновить")')
-            page.wait_for_timeout(150)
-            assert any(p == "/api/mods/smart-install" for _, p, _ in stub.calls)
 
-            # 5. NexusMods Dropzone auto-ID matching + live /api/mods/upload-zip upload!
+            # 5. NexusMods Dropzone auto-ID matching + live upload-zip + smart-install + health
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("ps5_icons/readme.txt", "DualSense Bridge Test ZIP")
@@ -953,10 +904,59 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop() -> None:
                     "buffer": buf.getvalue(),
                 },
             )
-            page.wait_for_timeout(250)
+            page.wait_for_function(
+                "() => (document.getElementById('easy-nexus-status')?.textContent || '')"
+                ".includes('nexus_rdr2_ps_icons')",
+                timeout=5000,
+            )
             nexus_status = page.text_content("#easy-nexus-status") or ""
-            assert "nexus_rdr2_ps_icons" in nexus_status, f"Unexpected nexus status: {nexus_status}"
+            assert "nexus_rdr2_ps_icons" in nexus_status
             assert "SHA-256" in nexus_status
+
+            nx_row = page.locator('#easy-games-list [data-mod-id="nexus_rdr2_ps_icons"]')
+            install_btn = nx_row.locator('button:has-text("Установить (SHA-256)")')
+            install_btn.wait_for(state="attached", timeout=5000)
+            page.click("#easy-games-list details summary")
+            install_btn.wait_for(state="visible", timeout=5000)
+            install_btn.click()
+            page.wait_for_function(
+                "() => (document.getElementById('easy-games-list')?.textContent || '')"
+                ".includes('Файлы целы')",
+                timeout=5000,
+            )
+            installed_file = rdr2_dir / "ps5_icons" / "readme.txt"
+            assert installed_file.is_file()
+
+            # Simulate patch wiping mod file -> real /api/mods/health flags missing file!
+            installed_file.unlink()
+            page.click("#easy-btn-scan-games")
+            page.wait_for_function(
+                "() => (document.getElementById('easy-games-list')?.textContent || '')"
+                ".includes('После патча пропало: 1')",
+                timeout=5000,
+            )
+            page.click("#easy-games-list details summary")
+            drawer_txt = page.text_content("#easy-games-list details") or ""
+            assert "После патча пропало: 1" in drawer_txt
+
+            # Live 1-click Rollback via REAL /api/mods/uninstall
+            nx_row.locator('button:has-text("Откатить")').click()
+            page.wait_for_function(
+                "() => !(document.getElementById('easy-games-list')?.textContent || '')"
+                ".includes('После патча пропало: 1')",
+                timeout=5000,
+            )
+            assert not srv.installer.list_installed()
+
+            # Live DELETE /api/easy/scan-dirs by opaque id
+            page.click("#easy-scan-dirs-list button")
+            page.wait_for_function(
+                "() => !(document.getElementById('easy-scan-dirs-list')?.textContent || '')"
+                ".includes('PortableGames')",
+                timeout=5000,
+            )
+            assert "PortableGames" not in (page.text_content("#easy-scan-dirs-list") or "")
+            assert srv.mgr.list_user_scan_dirs() == []
 
             assert not page.evaluate("() => window.__csp || []")
             assert not errors, f"Runtime errors: {errors}"
