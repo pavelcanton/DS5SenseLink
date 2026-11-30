@@ -252,12 +252,12 @@ def _cmd_doctor(as_json: bool) -> int:
         err = _scrub_pii(str(exc))
         if as_json:
             doc = {"error": err, "has_errors": True, "error_count": 1, "warning_count": 0}
-            print(json.dumps({**doc, "items": []}, indent=2, ensure_ascii=True))
+            _safe_print(json.dumps({**doc, "items": []}, indent=2, ensure_ascii=True))
         else:
             _err(f"ERROR: Doctor failed: {err}")
         return 1
     if as_json:
-        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=True))
+        _safe_print(json.dumps(report.to_dict(), indent=2, ensure_ascii=True))
         return 1 if report.has_errors else 0
     _safe_print(
         f"DualSense Bridge Doctor | Windows Build {report.os_build} | "
@@ -606,7 +606,7 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
         return 1
     safe_status: dict[str, Any] = _scrub_diag(status)
     if as_json:
-        print(json.dumps(safe_status, indent=2, ensure_ascii=True))
+        _safe_print(json.dumps(safe_status, indent=2, ensure_ascii=True))
     else:
         _safe_print(
             f"Catalogs synced: {safe_status['games_total']} games (+{safe_status['games_user']} "

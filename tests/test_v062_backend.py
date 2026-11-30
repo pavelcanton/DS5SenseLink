@@ -8,6 +8,7 @@ import ctypes
 import io
 import json
 import math
+import os
 import pathlib
 import re
 import socket
@@ -682,3 +683,249 @@ def test_v062_single_instance_double_click_reopens_browser_and_messagebox_gating
     ):
         assert cli.main() == 1
         mock_box_off.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 7. Dual Judge Court regressions (redirects, non-HTTP banner, --onefile, tray)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_v062_judge_probe_blocks_redirects_raw_banners_and_oversized_bodies() -> None:
+    import http.server
+    import threading
+
+    # 1. Local 302 redirect MUST return False and MUST NEVER hit redirect target
+    target_hits: list[str] = []
+
+    class _TargetHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            target_hits.append(self.path)
+            body = json.dumps({"ok": True, "data": {"arbitration": {}}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
+    target_port = int(target_srv.server_address[1])
+    t_target = threading.Thread(target=target_srv.serve_forever, daemon=True)
+    t_target.start()
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/api/state")
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    redir_port = int(redir_srv.server_address[1])
+    t_redir = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+    t_redir.start()
+    try:
+        assert (
+            _cli_runtime.probe_existing_bridge_instance("127.0.0.1", redir_port, timeout_s=1.0)
+            is False
+        )
+        assert target_hits == []
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+
+    # 2. Raw non-HTTP banner (SSH) MUST return False without raising BadStatusLine
+    banner_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    banner_srv.bind(("127.0.0.1", 0))
+    banner_srv.listen(2)
+    banner_port = int(banner_srv.getsockname()[1])
+
+    def _serve_ssh_banner() -> None:
+        try:
+            conn, _addr = banner_srv.accept()
+            with conn:
+                conn.sendall(b"SSH-2.0-OpenSSH_9.0\r\n")
+        except OSError:
+            pass
+
+    t_ssh = threading.Thread(target=_serve_ssh_banner, daemon=True)
+    t_ssh.start()
+    try:
+        assert (
+            _cli_runtime.probe_existing_bridge_instance("127.0.0.1", banner_port, timeout_s=1.0)
+            is False
+        )
+    finally:
+        banner_srv.close()
+        t_ssh.join(timeout=1.0)
+
+    # 3. Non-int port rejected cleanly
+    assert _cli_runtime.probe_existing_bridge_instance("127.0.0.1", True) is False
+    assert _cli_runtime.probe_existing_bridge_instance("127.0.0.1", "8765") is False  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+def test_v062_judge_onefile_ancestor_console_devnull_ctl_tray_and_dialog(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. --onefile ancestor PID walk: AttachConsole(-1) fails, grandparent PID succeeds!
+    attached_pids: list[int] = []
+    opened_paths: list[str] = []
+    fake_tree = [(100, 1), (200, 100), (300, 200)]  # shell=100 -> bootloader=200 -> child=300
+
+    class _OnefileK32:
+        def __init__(self, *, allow_pid: int | None) -> None:
+            self._allow_pid = allow_pid
+            self._idx = 0
+            self.closed: list[int] = []
+
+        def AttachConsole(self, pid: int) -> int:  # noqa: N802
+            attached_pids.append(pid)
+            return 1 if (self._allow_pid is not None and pid == self._allow_pid) else 0
+
+        def CreateToolhelp32Snapshot(self, _flags: int, _pid: int) -> int:  # noqa: N802
+            self._idx = 0
+            return 777
+
+        def _write_entry(self, ptr: Any) -> int:
+            if self._idx >= len(fake_tree):
+                return 0
+            pid, ppid = fake_tree[self._idx]
+            self._idx += 1
+            entry = ctypes.cast(ptr, ctypes.POINTER(_cli_runtime._ProcessEntry32W)).contents
+            entry.th32ProcessID = pid
+            entry.th32ParentProcessID = ppid
+            return 1
+
+        def Process32FirstW(self, _snap: int, ptr: Any) -> int:  # noqa: N802
+            return self._write_entry(ptr)
+
+        def Process32NextW(self, _snap: int, ptr: Any) -> int:  # noqa: N802
+            return self._write_entry(ptr)
+
+        def CloseHandle(self, handle: int) -> int:  # noqa: N802
+            self.closed.append(handle)
+            return 1
+
+    def _fake_open(name: str, *_a: Any, **_kw: Any) -> io.StringIO:
+        opened_paths.append(name)
+        return io.StringIO()
+
+    k32_anc = _OnefileK32(allow_pid=100)
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    assert (
+        _cli_runtime.attach_parent_console_if_cli(
+            ["--version"],
+            double_clicked=False,
+            _frozen=True,
+            _platform="win32",
+            _kernel32=k32_anc,
+            _opener=_fake_open,
+            _pid=300,
+        )
+        is True
+    )
+    assert attached_pids == [-1, 200, 100]
+    assert k32_anc.closed == [777]
+    assert opened_paths == ["CONOUT$", "CONOUT$"]
+
+    # 2. No console ancestor (e.g. Steam/Playnite launch): binds os.devnull so argparse/ctl work!
+    attached_pids.clear()
+    opened_paths.clear()
+    k32_none = _OnefileK32(allow_pid=None)
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    assert (
+        _cli_runtime.attach_parent_console_if_cli(
+            ["--help"],
+            double_clicked=False,
+            _frozen=True,
+            _platform="win32",
+            _kernel32=k32_none,
+            _opener=_fake_open,
+            _pid=300,
+        )
+        is False
+    )
+    assert sys.stdout is not None and sys.stderr is not None
+    assert len(opened_paths) == 2 and all(p == os.devnull for p in opened_paths)
+
+    # argparse --help / --version and ctl NEVER crash with None stdout/stderr!
+    with pytest.raises(SystemExit) as exc_help:
+        cli.build_parser().parse_args(["--help"])
+    assert exc_help.value.code == 0
+
+    from dualsense_bridge.web.client import run_ctl_command
+
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    bad_ctl = argparse.Namespace(
+        host="evil.example", port=8765, timeout=0.5, ctl_group="status", json=False
+    )
+    assert run_ctl_command(bad_ctl) == 2
+    assert cli._cmd_doctor(as_json=True) in (0, 1)
+
+    # 3. build_tray_state reports honest disconnected state when is_mock=True, explicit_mock=False
+    mock_standby = MockDualSenseTransport()
+    mock_standby.open()
+    eng_standby = DualSenseWorkbenchEngine(
+        mock_standby, profile_dir=tmp_path / "tray_standby", explicit_mock=False
+    )
+    st_standby = _cli_runtime.build_tray_state(eng_standby)
+    assert st_standby.connected is False
+    assert st_standby.battery_percent == 0
+    assert st_standby.battery_status == "unknown"
+    mock_standby.close()
+
+    mock_explicit = MockDualSenseTransport()
+    mock_explicit.open()
+    eng_explicit = DualSenseWorkbenchEngine(
+        mock_explicit, profile_dir=tmp_path / "tray_explicit", explicit_mock=True
+    )
+    st_explicit = _cli_runtime.build_tray_state(eng_explicit)
+    assert st_explicit.connected is True
+    assert st_explicit.battery_percent > 0
+    mock_explicit.close()
+
+    # 4. Piped stderr + stdin=None MUST NOT trigger MessageBoxW; closed stdin does not crash
+    monkeypatch.setattr(sys, "stdin", None)
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    with patch.object(_cli_runtime, "show_windows_error_dialog") as mock_mb_pipe:
+        _cli_runtime.notify_double_click_failure(
+            "ERROR: busy\nHint: alt", no_pause=False, frozen=True, err_fn=lambda _s: None
+        )
+        mock_mb_pipe.assert_not_called()
+
+    closed_in = io.StringIO()
+    closed_in.close()
+    monkeypatch.setattr(sys, "stdin", closed_in)
+    assert _cli_runtime._is_interactive_tty(closed_in) is False
+
+    # 5. MessageBoxW preserves newline between ERROR: and Hint: while scrubbing PII
+    mb_texts: list[str] = []
+
+    class _FakeU32:
+        def MessageBoxW(self, _h: Any, text: str, _c: str, _f: int) -> int:  # noqa: N802
+            mb_texts.append(text)
+            return 1
+
+    assert (
+        _cli_runtime.show_windows_error_dialog(
+            "ERROR: Could not bind on http://127.0.0.1:8765\nHint: Retry with --port 8766.",
+            _user32=_FakeU32(),
+            _platform="win32",
+        )
+        is True
+    )
+    assert len(mb_texts) == 1
+    assert "\n" in mb_texts[0]
+    assert mb_texts[0].splitlines()[0].startswith("ERROR:")
+    assert mb_texts[0].splitlines()[1].startswith("Hint:")
+

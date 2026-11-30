@@ -11,7 +11,6 @@ import os
 import pathlib
 import queue
 import re
-import signal
 import socket
 import stat
 import subprocess
@@ -633,17 +632,24 @@ def _resolve_taskkill_path() -> pathlib.Path | None:
     return candidate
 
 
+def _run_taskkill(taskkill: pathlib.Path, pid: int, *, force: bool) -> None:
+    cmd = [str(taskkill), "/PID", str(pid), "/T"]
+    if force:
+        cmd.append("/F")
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(  # noqa: S603
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10,
+        )
+
+
 def _kill_process_tree_win32(proc: subprocess.Popen[str]) -> None:
     taskkill = _resolve_taskkill_path()
     if taskkill is not None:
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(  # noqa: S603
-                [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=10,
-            )
+        _run_taskkill(taskkill, proc.pid, force=False)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=1.5)
+        if proc.poll() is None:
+            _run_taskkill(taskkill, proc.pid, force=True)
             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                 proc.wait(timeout=2.0)
     if proc.poll() is None:
@@ -658,14 +664,8 @@ def _terminate_process(proc: subprocess.Popen[str]) -> None:
         if proc.poll() is not None:
             return
         if sys.platform == "win32":
-            with contextlib.suppress(OSError):
-                proc.send_signal(signal.CTRL_BREAK_EVENT)
-            try:
-                proc.wait(timeout=6.0)
-                return
-            except subprocess.TimeoutExpired:
-                _kill_process_tree_win32(proc)
-                return
+            _kill_process_tree_win32(proc)
+            return
         with contextlib.suppress(OSError):
             proc.terminate()
         try:

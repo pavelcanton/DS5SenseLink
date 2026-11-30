@@ -12,6 +12,7 @@ STRICT SECURITY & PERFORMANCE INVARIANTS:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import ipaddress
 import json
@@ -591,21 +592,29 @@ def _format_human_output(group: str, result: Any) -> str:
     return json.dumps(result, indent=2, ensure_ascii=True)
 
 
+def _safe_write(text: str, *, file: Any = None, flush: bool = False) -> None:
+    stream = sys.stdout if file is None else file
+    if stream is None or getattr(stream, "closed", False):
+        return
+    with contextlib.suppress(OSError):
+        print(text, file=stream, flush=flush)
+
+
 def run_ctl_command(args: argparse.Namespace) -> int:
     """Execute a parsed `dualsense-bridge ctl` command with clean exit codes (0/2/3)."""
     try:
         client = BridgeLocalClient(host=args.host, port=args.port, timeout=args.timeout)
         result = strip_csrf_tokens(_dispatch_ctl(client, args))
     except ClientValidationError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
     except ClientTransportError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 3
     if bool(getattr(args, "json", False)):
-        print(json.dumps(result, indent=2, ensure_ascii=True))
+        _safe_write(json.dumps(result, indent=2, ensure_ascii=True))
     else:
-        print(_format_human_output(str(args.ctl_group), result))
+        _safe_write(_format_human_output(str(args.ctl_group), result))
     return 0
 
 

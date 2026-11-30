@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import http.client
 import json
+import os
 import re
 import sys
-import urllib.error
-import urllib.request
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -37,8 +37,28 @@ _WASAPI_VID_PID_RE = re.compile(r"VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}", re.IGN
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _ATTACH_PARENT_PROCESS = -1
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_MAX_PROBE_BYTES = 256 * 1024
 _MB_OK = 0x00000000
 _MB_ICONERROR = 0x00000010
+
+
+class _ProcessEntry32W(ctypes.Structure):
+    """Exact Win32 tlhelp32.h PROCESSENTRY32W struct (zero OpenProcess)."""
+
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", ctypes.c_uint32),
+        ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint32),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
 
 
 def safe_print(text: str, *, file: Any = None, flush: bool = False) -> None:
@@ -64,6 +84,81 @@ def _stream_needs_console(stream: Any) -> bool:
     )
 
 
+def _bind_console_kernel32() -> Any:
+    windll_cls: Any = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        return None
+    from ctypes import wintypes
+
+    k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    k32.AttachConsole.argtypes = [wintypes.DWORD]
+    k32.AttachConsole.restype = wintypes.BOOL
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    pe_ptr, b_type = ctypes.POINTER(_ProcessEntry32W), wintypes.BOOL
+    k32.Process32FirstW.argtypes, k32.Process32FirstW.restype = [ctypes.c_void_p, pe_ptr], b_type
+    k32.Process32NextW.argtypes, k32.Process32NextW.restype = [ctypes.c_void_p, pe_ptr], b_type
+    k32.CloseHandle.argtypes, k32.CloseHandle.restype = [ctypes.c_void_p], b_type
+    return k32
+
+
+def _list_ancestor_pids_win32(k32: Any, pid: int, *, max_depth: int = 3) -> tuple[int, ...]:
+    """Walk parent PIDs via Toolhelp32 snapshot (zero OpenProcess) for --onefile GUI child."""
+    create_snap = getattr(k32, "CreateToolhelp32Snapshot", None)
+    first_fn, next_fn = getattr(k32, "Process32FirstW", None), getattr(k32, "Process32NextW", None)
+    close_fn = getattr(k32, "CloseHandle", None)
+    if (
+        not callable(create_snap)
+        or not callable(first_fn)
+        or not callable(next_fn)
+        or not callable(close_fn)
+    ):
+        return ()
+    snap = create_snap(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return ()
+    parents: dict[int, int] = {}
+    try:
+        entry = _ProcessEntry32W(dwSize=ctypes.sizeof(_ProcessEntry32W))
+        ok = bool(first_fn(snap, ctypes.byref(entry)))
+        steps = 0
+        while ok and steps < 8192:
+            parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+            steps += 1
+            ok = bool(next_fn(snap, ctypes.byref(entry)))
+    finally:
+        with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
+            close_fn(snap)
+    ancestors: list[int] = []
+    cur, seen = pid, {pid}
+    for _ in range(max_depth):
+        parent = parents.get(cur, 0)
+        if parent <= 0 or parent in seen:
+            break
+        seen.add(parent)
+        ancestors.append(parent)
+        cur = parent
+    return tuple(ancestors)
+
+
+def _bind_devnull_streams(opener: Callable[..., Any]) -> None:
+    if _stream_needs_console(sys.stdout):
+        with contextlib.suppress(OSError):
+            sys.stdout = opener(os.devnull, "w", encoding="utf-8", errors="replace")
+    if _stream_needs_console(sys.stderr):
+        with contextlib.suppress(OSError):
+            sys.stderr = opener(os.devnull, "w", encoding="utf-8", errors="replace")
+
+
+def _try_attach_any_console(k32: Any, current_pid: int) -> bool:
+    if k32.AttachConsole(_ATTACH_PARENT_PROCESS):
+        return True
+    for anc_pid in _list_ancestor_pids_win32(k32, current_pid, max_depth=3):
+        if k32.AttachConsole(anc_pid):
+            return True
+    return False
+
+
 def attach_parent_console_if_cli(
     argv: Sequence[str] | None,
     *,
@@ -72,58 +167,62 @@ def attach_parent_console_if_cli(
     _platform: str | None = None,
     _kernel32: Any = None,
     _opener: Callable[..., Any] = open,
+    _pid: int | None = None,
 ) -> bool:
-    """Attach parent CMD/PowerShell console for frozen GUI EXE invoked with explicit CLI args."""
+    """Attach parent/ancestor CMD console for frozen GUI CLI; bind os.devnull if none exists."""
     plat = sys.platform if _platform is None else _platform
     frozen = bool(getattr(sys, "frozen", False)) if _frozen is None else _frozen
     has_explicit_args = (len(argv) > 0) if argv is not None else (len(sys.argv) > 1)
     if plat != "win32" or not frozen or double_clicked or not has_explicit_args:
         return False
     if not _stream_needs_console(sys.stdout):
+        if _stream_needs_console(sys.stderr):
+            with contextlib.suppress(OSError):
+                sys.stderr = _opener(os.devnull, "w", encoding="utf-8", errors="replace")
         return False
     try:
-        k32 = _kernel32
-        if k32 is None:
-            windll_cls: Any = getattr(ctypes, "WinDLL", None)
-            if windll_cls is None:
-                return False
-            from ctypes import wintypes
-
-            k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
-            k32.AttachConsole.argtypes = [wintypes.DWORD]
-            k32.AttachConsole.restype = wintypes.BOOL
-        if not k32.AttachConsole(_ATTACH_PARENT_PROCESS):
-            return False
-        sys.stdout = _opener("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
-        if _stream_needs_console(sys.stderr):
-            sys.stderr = _opener("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
-        return True
+        k32 = _bind_console_kernel32() if _kernel32 is None else _kernel32
+        cur_pid = os.getpid() if _pid is None else _pid
+        if k32 is not None and _try_attach_any_console(k32, cur_pid):
+            sys.stdout = _opener("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+            if _stream_needs_console(sys.stderr):
+                sys.stderr = _opener(
+                    "CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1
+                )
+            return True
     except (OSError, AttributeError, ctypes.ArgumentError, TypeError):
-        return False
+        pass
+    _bind_devnull_streams(_opener)
+    return False
 
 
 def probe_existing_bridge_instance(
-    host: str, port: int, *, timeout_s: float = 1.5, _opener: Any = None
+    host: str, port: int, *, timeout_s: float = 1.5
 ) -> bool:
     """Return True iff a running local DualSense Bridge responds cleanly on loopback /api/state."""
-    if host not in _LOOPBACK_HOSTS or isinstance(port, bool) or not (1 <= port <= 65535):
+    if host not in _LOOPBACK_HOSTS or isinstance(port, bool) or not isinstance(port, int):
         return False
-    host_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    url = f"http://{host_url}:{port}/api/state"
-    opener = (
-        _opener
-        if _opener is not None
-        else urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    )
-    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    if not (1 <= port <= 65535):
+        return False
+    conn: http.client.HTTPConnection | None = None
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            if getattr(resp, "status", 200) != 200:
-                return False
-            raw = resp.read(256 * 1024)
+        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+        conn.request(
+            "GET", "/api/state", headers={"Accept": "application/json", "Connection": "close"}
+        )
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return False
+        raw = resp.read(_MAX_PROBE_BYTES + 1)
+        if len(raw) > _MAX_PROBE_BYTES:
+            return False
         doc = json.loads(raw.decode("utf-8"))
-    except (OSError, urllib.error.URLError, ValueError, UnicodeDecodeError):
+    except (OSError, http.client.HTTPException, ValueError, UnicodeDecodeError):
         return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                conn.close()
     if not isinstance(doc, dict) or doc.get("ok") is not True:
         return False
     data = doc.get("data")
@@ -148,6 +247,11 @@ def handle_double_click_serve_error(
     return True
 
 
+def _scrub_multiline_dialog_text(text: str) -> str:
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line for part in norm.split("\n") if (line := clean_cli_text(part)))
+
+
 def show_windows_error_dialog(
     message: str,
     *,
@@ -158,7 +262,7 @@ def show_windows_error_dialog(
     """Display a scrubbed Zero-PII Win32 MessageBoxW error dialog in windowed mode."""
     if (sys.platform if _platform is None else _platform) != "win32":
         return False
-    safe_msg = clean_cli_text(message)[:800] or "DualSense Bridge failed to start."
+    safe_msg = _scrub_multiline_dialog_text(message)[:800] or "DualSense Bridge failed to start."
     safe_title = clean_cli_text(title)[:120] or "DualSense Bridge"
     try:
         u32 = _user32
@@ -179,6 +283,14 @@ def show_windows_error_dialog(
         return False
 
 
+def _is_interactive_tty(stream: Any) -> bool:
+    if stream is None:
+        return False
+    with contextlib.suppress(ValueError, OSError, AttributeError):
+        return bool(stream.isatty())
+    return False
+
+
 def notify_double_click_failure(
     message: str,
     *,
@@ -190,12 +302,12 @@ def notify_double_click_failure(
     if no_pause:
         return
     stdin = sys.stdin
-    if stdin is not None and getattr(stdin, "isatty", lambda: False)():
+    if _is_interactive_tty(stdin):
         err_fn("\nPress Enter to close this window...")
         with contextlib.suppress(EOFError, OSError, KeyboardInterrupt):
             input()
         return
-    if sys.platform == "win32" and frozen and (stdin is None or _stream_needs_console(sys.stderr)):
+    if sys.platform == "win32" and frozen and stdin is None and _stream_needs_console(sys.stderr):
         show_windows_error_dialog(message)
 
 
@@ -264,11 +376,12 @@ def build_tray_state(engine: DualSenseWorkbenchEngine) -> TrayState:
 
     snap = engine.get_snapshot()
     arb, inp = snap["arbitration"], snap["input"]
+    standby_no_hw = bool(snap.get("is_mock")) and snap.get("explicit_mock") is False
     return TrayState(
         connection_mode=arb["connection_mode"],
-        connected=bool(snap["connected"]),
-        battery_percent=int(inp["battery_percent"]),
-        battery_status=inp["battery_status"],
+        connected=False if standby_no_hw else bool(snap["connected"]),
+        battery_percent=0 if standby_no_hw else int(inp["battery_percent"]),
+        battery_status="unknown" if standby_no_hw else inp["battery_status"],
         active_label=str(arb.get("label") or "Default"),
         live_haptics_running=bool(snap["audio"]["live_haptics"]["running"]),
         eco_active=bool(snap.get("power_guardian", {}).get("eco_active", False)),
