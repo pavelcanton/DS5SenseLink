@@ -41,11 +41,60 @@
     notify(`${label}: ${text}`);
   }
 
-  function matchNexusModByFilename(filename) {
-    const m = String(filename || "").match(/-(\d{2,9})(?:-[^/\\]+)?\.zip$/i);
-    if (!m) return null;
-    const nid = m[1];
-    return st.allMods.find((x) => String(x.page_url || "").includes(`/mods/${nid}`) || String(x.nexus_mod_id || "") === nid) || null;
+  const NEXUS_URL_RE = /^https:\/\/(?:www\.)?nexusmods\.com\/([a-z0-9_-]+)\/mods\/(\d{1,12})(?:[/?#]|$)/i;
+  const NEXUS_STOP_TOKENS = new Set(["dualsense", "nexusmods", "triggers", "adaptive"]);
+
+  function hasUnsafeNexusChars(text) {
+    for (let i = 0; i < text.length; i += 1) {
+      const cp = text.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+        i += 1; continue;
+      }
+      if (cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f) || (cp >= 0xdc00 && cp <= 0xdfff)
+        || cp === 0x2028 || cp === 0x2029 || cp === 0x200e || cp === 0x200f || cp === 0x061c
+        || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069)) return true;
+    }
+    return false;
+  }
+
+  function isNexusTailToken(tok) {
+    return Boolean(tok && tok.length <= 16 && /^(?:\d|[vV]\d)[A-Za-z0-9._]*$/.test(tok));
+  }
+
+  function matchNexusModByFilename(filename, modsList) {
+    if (typeof filename !== "string" || !filename || filename.length > 512 || hasUnsafeNexusChars(filename)) return null;
+    const base = filename.replace(/\\/g, "/").split("/").pop().trim();
+    if (!base.toLowerCase().endsWith(".zip")) return null;
+    const parts = base.slice(0, -4).split("-").map((p) => p.trim());
+    if (parts.length < 2) return null;
+    let tailStart = parts.length;
+    while (tailStart > 0 && isNexusTailToken(parts[tailStart - 1])) tailStart -= 1;
+    if (tailStart < 1 || tailStart >= parts.length) return null;
+    const prefix = parts.slice(0, tailStart).join("-").trim();
+    if (!/[\p{L}\p{N}]/u.test(prefix)) return null;
+    const modNum = parts[tailStart];
+    if (!/^\d{1,12}$/.test(modNum)) return null;
+    const list = Array.isArray(modsList) ? modsList : st.allMods;
+    const byNum = new Map();
+    list.forEach((x) => {
+      if (!x || !(x.catalog_tier === "nexusmods" || x.tier === "tier2_nexus" || x.tier === "nexusmods")) return;
+      const m = String(x.page_url || "").trim().match(NEXUS_URL_RE);
+      if (!m) return;
+      const arr = byNum.get(m[2]) || [];
+      arr.push({ entry: x, slug: m[1].toLowerCase() });
+      byNum.set(m[2], arr);
+    });
+    const cands = byNum.get(modNum);
+    if (!cands || parts.slice(tailStart + 1).some((t) => t !== modNum && byNum.has(t))) return null;
+    if (cands.length === 1) return cands[0].entry;
+    const pLow = prefix.toLowerCase();
+    const hits = cands.filter(({ entry, slug }) => {
+      const toks = String(entry.name || "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 4 && !NEXUS_STOP_TOKENS.has(t));
+      return (slug && pLow.includes(slug)) || toks.some((t) => pLow.includes(t));
+    });
+    return hits.length === 1 ? hits[0].entry : null;
   }
 
   function buildOfferBanner() {
@@ -156,8 +205,9 @@
         statusEl.textContent = "Поддерживаются только проверенные .zip архивы (без .exe/.rar).";
         return;
       }
-      const matched = matchNexusModByFilename(file.name);
-      const chosenId = matched ? matched.id : (modSel.value !== "auto" ? modSel.value : "");
+      const explicitId = modSel.value !== "auto" ? modSel.value : "";
+      const matched = explicitId ? null : matchNexusModByFilename(file.name);
+      const chosenId = explicitId || (matched ? matched.id : "");
       if (!chosenId) { statusEl.textContent = `Не удалось определить мод из «${file.name}» — выберите его в списке выше.`; return; }
       statusEl.textContent = `Проверка SHA-256 и загрузка ${chosenId}…`;
       try {
