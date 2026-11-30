@@ -592,6 +592,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_serve_subparser(sub)
     p_sync = sub.add_parser("sync-catalogs", help="Fetch latest validated catalogs from GitHub")
     p_sync.add_argument("--json", action="store_true", help="Output catalog sync status as JSON")
+    from dualsense_bridge.web.client import register_ctl_subparser
+
+    register_ctl_subparser(sub)
     return parser
 
 
@@ -683,6 +686,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_trigger_test(args.preset, args.side, prefer_mock=bool(args.mock))
         if args.command == "sync-catalogs":
             return _cmd_sync_catalogs(as_json=bool(args.json))
+        if args.command == "ctl":
+            from dualsense_bridge.web.client import run_ctl_command
+
+            return run_ctl_command(args)
     except KeyboardInterrupt:
         _err("Interrupted.")
         return 130
