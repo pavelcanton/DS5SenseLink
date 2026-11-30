@@ -426,6 +426,9 @@ class DeviceArrivalWatcher:
         self._handles: list[int] = []
         self._cfg: Any = None
         self._cb_ref: Any = None
+        self._pinned_cbs: dict[int, Any] = {}
+        self._active_gen = 0
+        self._gen = 0
         self._on_event: Callable[[str], None] | None = None
         self._stopped = True
         self._callback_tids: set[int] = set()
@@ -464,42 +467,79 @@ class DeviceArrivalWatcher:
         )
         return int(out.value) if rc == 0 and out.value else None
 
+    def _drain_stale_handles(self) -> None:
+        with self._lock:
+            if not (self._stopped and self._handles):
+                return
+            stale_handles, self._handles = list(self._handles), []
+            stale_cfg, stale_gen = self._cfg, self._active_gen
+        if stale_cfg is not None and stale_handles:
+            self._unregister_handles(stale_cfg, stale_handles)
+        with self._lock:
+            self._pinned_cbs.pop(stale_gen, None)
+
+    def _abort_registration(self, cfg: Any, handles: list[int], gen: int) -> None:
+        if handles:
+            self._unregister_handles(cfg, handles)
+        with self._lock:
+            self._pinned_cbs.pop(gen, None)
+            if self._gen == gen:
+                self._stopped, self._on_event = True, None
+            if not self._handles and not self._pinned_cbs:
+                self._cb_ref = self._cfg = None
+
     def start(self, on_event: Callable[[str], None]) -> bool:
         """Register HID + audio-render notifications; fail closed to False on errors/non-Windows."""
         if self._platform != "win32":
             return False
+        tid = threading.get_ident()
         with self._lock:
+            if tid in self._callback_tids:
+                return False
             if not self._stopped and self._handles:
                 self._on_event = on_event
                 return True
+        self._drain_stale_handles()
+        cfg: Any = None
+        handles: list[int] = []
+        gen: int | None = None
         try:
             cfg = self._cfg_loader()
             cb_ref = _CM_CB_PROTO(self._on_cm_notify)
             with self._lock:
+                self._gen += 1
+                gen = self._gen
                 self._cfg, self._cb_ref = cfg, cb_ref
+                self._pinned_cbs[gen] = cb_ref
                 self._on_event, self._stopped = on_event, False
-            handles: list[int] = []
-            targets = ((_GUID_HID_INTERFACE, _CM_TAG_HID), (_GUID_AUDIO_RENDER, _CM_TAG_AUDIO))
-            for guid, tag in targets:
+            for guid, tag in ((_GUID_HID_INTERFACE, _CM_TAG_HID),
+                              (_GUID_AUDIO_RENDER, _CM_TAG_AUDIO)):
                 h = self._register_one(cfg, guid, tag, cb_ref)
                 if h is None:
-                    self._unregister_handles(cfg, handles)
-                    self._clear_state()
+                    self._abort_registration(cfg, handles, gen)
                     return False
                 handles.append(h)
             with self._lock:
-                self._handles = handles
+                abort = self._stopped or self._gen != gen
+                if not abort:
+                    self._handles, self._active_gen = handles, gen
+            if abort:
+                self._abort_registration(cfg, handles, gen)
+                return False
             return True
         except Exception as exc:
             logger.debug("DeviceArrivalWatcher unavailable: %s", exc)
-            self._clear_state()
+            if cfg is not None and gen is not None:
+                self._abort_registration(cfg, handles, gen)
+            else:
+                self._clear_state()
             return False
 
     def _clear_state(self) -> None:
         with self._lock:
             self._stopped = True
             self._on_event = None
-            if not self._handles:
+            if not self._handles and not self._pinned_cbs:
                 self._cb_ref = None
                 self._cfg = None
 
@@ -515,11 +555,14 @@ class DeviceArrivalWatcher:
         with self._lock:
             self._stopped = True
             self._on_event = None
+            self._gen += 1
             if tid in self._callback_tids:
                 return
-            handles = list(self._handles)
-            self._handles.clear()
-            cfg = self._cfg
+            handles, self._handles = list(self._handles), []
+            cfg, gen = self._cfg, self._active_gen
         if cfg is not None and handles:
             self._unregister_handles(cfg, handles)
-        self._clear_state()
+        with self._lock:
+            self._pinned_cbs.pop(gen, None)
+            if not self._handles and not self._pinned_cbs:
+                self._cb_ref = self._cfg = None

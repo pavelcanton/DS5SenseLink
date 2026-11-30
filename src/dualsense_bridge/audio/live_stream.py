@@ -747,11 +747,12 @@ class LiveAudioHapticsWorker:
             ctx.wake.clear()
             ep, er = self._effective_pause_locked()
             st = self._status
-            lbl = "DualSense 4-ch WASAPI (Yielded)" if mode == "usb_4ch" else st.render_endpoint
+            yld = mode == "usb_4ch" and er == "native_usb_yield"
+            lbl = "DualSense 4-ch WASAPI (Yielded)" if yld else st.render_endpoint
             self._status = replace(
-                st, running=True, paused=ep, pause_reason=er, reconnecting=False, sink_mode=mode,
-                render_endpoint=lbl, mmcss_active=mmcss_active, rms_left=0.0, rms_right=0.0,
-                peak_left=0.0, peak_right=0.0)
+                st, running=True, paused=ep, pause_reason=er, reconnecting=self._reconnecting,
+                sink_mode=mode, render_endpoint=lbl, mmcss_active=mmcss_active,
+                rms_left=0.0, rms_right=0.0, peak_left=0.0, peak_right=0.0)
         if not ctx.stop.is_set() and not ctx.reconfig.is_set():
             ctx.wake.wait()
     def _worker_loop(

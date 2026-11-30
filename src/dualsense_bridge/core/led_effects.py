@@ -192,7 +192,13 @@ class DynamicLightbarController:
             if not self._flash_active or self._flash_until is None:
                 return False
             if exp_ts is None:
-                return True
+                if not self._flash_wall_clock:
+                    return True
+                if time.monotonic() < self._flash_until - _TIME_EPSILON_S:
+                    return True
+                self._flash_active = self._flash_wall_clock = False
+                self._flash_mode = self._flash_rgb = self._flash_until = None
+                return False
             lo, hi = self._flash_start - _TIME_EPSILON_S, self._flash_until - _TIME_EPSILON_S
             return lo <= exp_ts < hi
     def trigger_mode_flash(

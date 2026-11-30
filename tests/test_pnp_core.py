@@ -827,8 +827,20 @@ def test_task3_telemetry_single_source_filter_and_p1_p4_auto_chains(
             )
             assert act3 == "skipped" and eng.get_live_haptics_status().running is False
 
-            # P2 active audio session F7 attach + BT->USB check
+            # P2 active audio session F7: blocked under manual override, attaches once reset!
             eng.start_live_haptics("mock")
+            assert (
+                chains.evaluate_p2_audio_session(
+                    active_game=None,
+                    fg_pid=7777,
+                    fg_exe="unlisted_game.exe",
+                    yield_active=False,
+                    is_mock=False,
+                    now=49.0,
+                )
+                is None
+            )
+            chains.reset_manual_haptics_override()
             attached_pid = chains.evaluate_p2_audio_session(
                 active_game=None,
                 fg_pid=7777,
@@ -1361,3 +1373,896 @@ def test_task3_win32_tray_quiet_balloon_flags_and_p4_hijack_dedup(
     finally:
         tray.stop()
     assert TrayState().active_label == "Default"
+
+
+# ---------------------------------------------------------------------------
+# Judge #275 & #276 Regression + >=95% Branch Coverage Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_judge_fixes_device_arrival_watcher_races_and_win32_enum_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#275-1 & #276-4: CM callback pinning, in-callback stop->start->stop, concurrent stop race."""
+    import ctypes
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    from dualsense_bridge.transport import _win32_enum as we
+
+    # 1. stop-inside-callback -> start(cb2) drains stale handles -> final stop (zero UAF/leak)
+    live_handles: list[int] = []
+    unregistered: list[int] = []
+    next_h = [100]
+    registered_cbs: list[object] = []
+
+    def _reg(_flt: object, _ctx: int, cb_fn: object, out_ptr: object) -> int:
+        next_h[0] += 1
+        h = next_h[0]
+        live_handles.append(h)
+        registered_cbs.append(cb_fn)
+        ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = h  # type: ignore[arg-type]
+        return 0
+
+    def _unreg(h: int) -> int:
+        if h in live_handles:
+            live_handles.remove(h)
+        unregistered.append(h)
+        return 0
+
+    fake_cfg = SimpleNamespace(
+        CM_Register_Notification=_reg, CM_Unregister_Notification=_unreg
+    )
+    w = we.DeviceArrivalWatcher(_platform="win32", _cfgmgr32_loader=lambda: fake_cfg)
+    seen: list[str] = []
+    in_cb_start_result: list[bool] = []
+
+    def _cb1(ev: str) -> None:
+        seen.append(ev)
+        w.stop()
+        in_cb_start_result.append(w.start(lambda _e: None))
+
+    assert w.start(_cb1) is True
+    assert live_handles == [101, 102]
+    first_cb_ref = w._cb_ref
+    # Simulate CM notification firing on callback thread
+    w._on_cm_notify(101, we._CM_TAG_HID, we._CM_NOTIFY_ACTION_ARRIVAL, None, 0)
+    assert seen == ["hid_arrival"] and in_cb_start_result == [False]
+    # Deferred stop kept handles registered AND old cb_ref still pinned!
+    assert live_handles == [101, 102] and first_cb_ref in w._pinned_cbs.values()
+    # Callback while stopped returns 0 immediately
+    assert w._on_cm_notify(101, we._CM_TAG_HID, we._CM_NOTIFY_ACTION_REMOVAL, None, 0) == 0
+    # Restart off-callback unregisters stale [101, 102], drops old cb_ref, registers [103, 104]
+    seen2: list[str] = []
+    assert w.start(seen2.append) is True
+    assert unregistered == [101, 102] and live_handles == [103, 104]
+    assert first_cb_ref not in w._pinned_cbs.values()
+    # Duplicate start while running updates callback & returns True
+    assert w.start(lambda e: seen2.append(f"dup:{e}")) is True
+    w._on_cm_notify(103, we._CM_TAG_AUDIO, we._CM_NOTIFY_ACTION_REMOVAL, None, 0)
+    assert seen2 == ["dup:audio_render_removal"]
+    # Callback raising exception is swallowed cleanly
+    assert w.start(lambda _e: (_ for _ in ()).throw(RuntimeError("boom"))) is True
+    assert w._on_cm_notify(103, we._CM_TAG_HID, we._CM_NOTIFY_ACTION_REMOVAL, None, 0) == 0
+    w.stop()
+    assert live_handles == [] and unregistered == [101, 102, 103, 104]
+    assert w._pinned_cbs == {} and w._cb_ref is None
+
+    # 2. Concurrent stop() while start() is inside CM_Register_Notification -> abort & zero leak!
+    entered_reg = threading.Event()
+    allow_reg = threading.Event()
+    race_handles: list[int] = []
+    race_unreg: list[int] = []
+
+    def _blocking_reg(_flt: object, _ctx: int, _cb: object, out_ptr: object) -> int:
+        h = 200 + len(race_handles) + 1
+        race_handles.append(h)
+        ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = h  # type: ignore[arg-type]
+        if len(race_handles) == 1:
+            entered_reg.set()
+            allow_reg.wait(timeout=2.0)
+        return 0
+
+    def _race_unreg(h: int) -> int:
+        race_unreg.append(h)
+        return 0
+
+    w_race = we.DeviceArrivalWatcher(
+        _platform="win32",
+        _cfgmgr32_loader=lambda: SimpleNamespace(
+            CM_Register_Notification=_blocking_reg, CM_Unregister_Notification=_race_unreg
+        ),
+    )
+    res_box: list[bool] = []
+    th = threading.Thread(target=lambda: res_box.append(w_race.start(lambda _e: None)))
+    th.start()
+    assert entered_reg.wait(timeout=2.0)
+    w_race.stop()
+    allow_reg.set()
+    th.join(timeout=2.0)
+    assert res_box == [False]
+    assert set(race_unreg) == set(race_handles) and w_race._pinned_cbs == {}
+
+    # 3. Partial failure rollback + exception rollback + map/bind/probe branches
+    fail_unreg: list[int] = []
+    calls = [0]
+
+    def _partial_fail(_flt: object, _ctx: int, _cb: object, out_ptr: object) -> int:
+        calls[0] += 1
+        if calls[0] == 1:
+            ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 301  # type: ignore[arg-type]
+            return 0
+        return 19
+
+    def _fail_unreg_fn(h: int) -> int:
+        fail_unreg.append(h)
+        return 0
+
+    w_fail = we.DeviceArrivalWatcher(
+        _platform="win32",
+        _cfgmgr32_loader=lambda: SimpleNamespace(
+            CM_Register_Notification=_partial_fail,
+            CM_Unregister_Notification=_fail_unreg_fn,
+        ),
+    )
+    assert w_fail.start(lambda _e: None) is False
+    assert fail_unreg == [301] and w_fail._pinned_cbs == {}
+
+    # Registration raising OSError on 2nd target rolls back 1st handle cleanly
+    exc_unreg: list[int] = []
+    exc_calls = [0]
+
+    def _exc_reg(_flt: object, _ctx: int, _cb: object, out_ptr: object) -> int:
+        exc_calls[0] += 1
+        if exc_calls[0] == 1:
+            ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 401  # type: ignore[arg-type]
+            return 0
+        raise OSError("cm failure")
+
+    def _exc_unreg_fn(h: int) -> int:
+        exc_unreg.append(h)
+        return 0
+
+    w_exc = we.DeviceArrivalWatcher(
+        _platform="win32",
+        _cfgmgr32_loader=lambda: SimpleNamespace(
+            CM_Register_Notification=_exc_reg,
+            CM_Unregister_Notification=_exc_unreg_fn,
+        ),
+    )
+    assert w_exc.start(lambda _e: None) is False
+    assert exc_unreg == [401] and w_exc._pinned_cbs == {}
+
+    w_load_err = we.DeviceArrivalWatcher(
+        _platform="win32", _cfgmgr32_loader=lambda: (_ for _ in ()).throw(OSError("no dll"))
+    )
+    assert w_load_err.start(lambda _e: None) is False
+
+    assert we._map_cm_event(99, we._CM_NOTIFY_ACTION_ARRIVAL) is None
+    assert we._map_cm_event(we._CM_TAG_HID, 99) is None
+    assert we._map_cm_event(we._CM_TAG_HID, we._CM_NOTIFY_ACTION_REMOVAL) == "hid_removal"
+
+    # _bind_cfgmgr32 missing WinDLL + _scan_usb_interface_markers / probe_ds5_dongle_status errors
+    monkeypatch.setattr(ctypes, "WinDLL", None, raising=False)
+    with pytest.raises(OSError, match="WinDLL"):
+        we._bind_cfgmgr32()
+    monkeypatch.undo()
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert we._scan_usb_interface_markers() == ()
+    assert we.probe_ds5_dongle_status(usb_markers=()).connection_kind == "none"
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        we, "_get_cached_win32_hid_libs", lambda: (_ for _ in ()).throw(OSError("no setupapi"))
+    )
+    assert we._scan_usb_interface_markers() == ()
+    assert we.probe_ds5_dongle_status(usb_markers=()).connection_kind == "none"
+    monkeypatch.undo()
+
+    # _scan_usb_interface_markers invalid handle & Pico VID match
+    bad_setup = SimpleNamespace(
+        setupapi=SimpleNamespace(SetupDiGetClassDevsW=lambda *_a: we._INVALID_HANDLE_VALUE)
+    )
+    monkeypatch.setattr(we, "_get_cached_win32_hid_libs", lambda: bad_setup)
+    assert we._scan_usb_interface_markers() == ()
+    monkeypatch.undo()
+
+    enum_step = [0]
+    destroyed = [0]
+
+    def _fake_enum(*_a: object) -> int:
+        enum_step[0] += 1
+        return 1 if enum_step[0] == 1 else 0
+
+    good_setup = SimpleNamespace(
+        setupapi=SimpleNamespace(
+            SetupDiGetClassDevsW=lambda *_a: 777,
+            SetupDiEnumDeviceInterfaces=_fake_enum,
+            SetupDiDestroyDeviceInfoList=lambda _h: destroyed.__setitem__(0, destroyed[0] + 1),
+        )
+    )
+    monkeypatch.setattr(we, "_get_cached_win32_hid_libs", lambda: good_setup)
+    monkeypatch.setattr(
+        we, "_extract_interface_path", lambda *_a: r"\\?\usb#vid_2e8a&pid_0003#pico"
+    )
+    assert we._scan_usb_interface_markers() == (r"\\?\usb#vid_2e8a&pid_0003#pico",)
+    assert destroyed == [1]
+
+
+@pytest.mark.unit
+def test_judge_fixes_live_stream_paused_reconnect_and_led_flash_wall_clock() -> None:
+    """#276-2 & #276-5: _wait_paused preserves reconnecting & label; wall-clock flash expires."""
+    from collections.abc import Sequence
+
+    from dualsense_bridge.core.led_effects import DynamicLightbarController
+
+    # #276-2: paused with reason='idle' + disconnect preserves reconnecting=True & non-Yielded label
+    class _StubCap:
+        endpoint_name = "Loopback"
+
+        def open(self) -> None:
+            return None
+
+        def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+            time.sleep(0.004)
+            return [(0.05, -0.05)] * 64
+
+        def close(self) -> None:
+            return None
+
+    class _StubRender:
+        endpoint_name = "DualSense 4-ch WASAPI"
+
+        def open(self) -> None:
+            return None
+
+        def write_frames(
+            self,
+            stereo_frames: Sequence[tuple[float, float]],
+            vcm_frames: Sequence[tuple[float, float]],
+            *,
+            speaker_gain: float = 0.0,
+        ) -> int:
+            return len(vcm_frames)
+
+        def close(self) -> None:
+            return None
+
+    worker = LiveAudioHapticsWorker(
+        capture_factory=_StubCap, usb_render_factory=_StubRender
+    )
+    try:
+        worker.start(sink_mode="usb_4ch", connection_mode="usb", connected=True)
+        assert _wait_until(lambda: worker.get_status().frames_processed > 0)
+        worker.set_paused(True, reason="idle")
+        assert _wait_until(lambda: worker.get_status().paused is True)
+        worker.reconfigure_transport(connection_mode="usb", bt_sink=None, connected=False)
+        time.sleep(0.04)
+        st_idle = worker.get_status()
+        assert st_idle.paused is True and st_idle.pause_reason == "idle"
+        assert st_idle.reconnecting is True
+        assert "(Yielded)" not in st_idle.render_endpoint
+
+        # Yield pause DOES label '(Yielded)'
+        worker.set_paused(True, reason="native_usb_yield")
+        assert _wait_until(lambda: "(Yielded)" in worker.get_status().render_endpoint)
+        assert worker.get_status().reconnecting is True
+    finally:
+        worker.stop()
+
+    # #276-5: Wall-clock trigger_mode_flash expires in has_active_flash(now=None) without tick()
+    led = DynamicLightbarController()
+    res = led.trigger_mode_flash("fps", duration_s=0.05)
+    assert res.active is True and led.has_active_flash() is True
+    time.sleep(0.08)
+    assert led.has_active_flash() is False
+
+
+@pytest.mark.unit
+def test_judge_fixes_auto_chains_p1_p2_p3_prefs_and_lifecycle(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#275-2 & #276-1/#276-3/#276-6: Prefs safety, P1 yield-resume, P2/P3 guards, lifecycle."""
+    from types import SimpleNamespace
+
+    from dualsense_bridge.audio._session_probe import ActiveAudioSession
+    from dualsense_bridge.core._runtime import _auto_chains as ac
+    from dualsense_bridge.core._runtime import _hid_async as ha
+    from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+    from dualsense_bridge.core.game_detector import GameMetadata
+    from dualsense_bridge.paths import default_catalogs_dir
+    from dualsense_bridge.telemetry.receivers import TelemetryManager
+    from dualsense_bridge.transport.base import DeviceInfo
+    from dualsense_bridge.transport.mock import MockDualSenseTransport
+
+    # #276-1: Default prefs path lives under default_catalogs_dir(), NOT repo root!
+    mock_tx = MockDualSenseTransport(wire_mode="usb")
+    mock_tx.open()
+    eng = DualSenseWorkbenchEngine(
+        mock_tx,
+        profile_dir=tmp_path / "p_judge",
+        telemetry_manager=TelemetryManager(
+            forza_port=0, f1_port=0, beamng_port=0, codemasters_port=0
+        ),
+        os_build=26100,
+    )
+    default_chains = ac.AutoAutomationChains(eng)
+    assert default_chains._prefs_file() == default_catalogs_dir() / "easy_prefs.json"
+
+    # Corrupt UTF-8, >64 KiB oversized, non-dict JSON, invalid game_id entries never crash __init__
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    assert not ac.AutoAutomationChains(eng, prefs_path=bad_utf8).get_dismissed_mod_suggestions()
+
+    oversized = tmp_path / "oversized.json"
+    oversized.write_text("x" * 70_000, encoding="utf-8")
+    assert not ac.AutoAutomationChains(eng, prefs_path=oversized).get_dismissed_mod_suggestions()
+
+    mixed_json = tmp_path / "mixed.json"
+    mixed_json.write_text(
+        '{"dismissed_mod_suggestions": ["good_id", "", "bad/id!", 123]}', encoding="utf-8"
+    )
+    mixed_res = ac.AutoAutomationChains(eng, prefs_path=mixed_json).get_dismissed_mod_suggestions()
+    assert mixed_res == frozenset({"good_id"})
+
+    nondict_json = tmp_path / "nondict.json"
+    nondict_json.write_text('["not-a-dict"]', encoding="utf-8")
+    assert not ac.AutoAutomationChains(eng, prefs_path=nondict_json).get_dismissed_mod_suggestions()
+
+    # Nested missing parent dir is auto-created by atomic_write_text without error!
+    nested_prefs = tmp_path / "nested" / "sub" / "easy_prefs.json"
+    c_nested = ac.AutoAutomationChains(eng, prefs_path=nested_prefs)
+    assert c_nested.dismiss_mod_suggestion("cyberpunk_2077") is True
+    assert nested_prefs.exists()
+    with pytest.raises(ValueError):
+        ac._sanitize_game_id(123)
+    with pytest.raises(ValueError):
+        ac._sanitize_game_id("../escape")
+
+    # Helper branches: resolve_telemetry_source & is_emulator_active
+    assert ac.resolve_telemetry_source(None, "unknown.exe") is None
+    g_exe_hint = SimpleNamespace(
+        game_id="custom_race",
+        telemetry_source="",
+        exe_names=("f1_24.exe",),
+        passthrough_mode="profile",
+    )
+    assert ac.resolve_telemetry_source(g_exe_hint, None) == "f1"
+    g_tel_hint = SimpleNamespace(
+        game_id="euro_truck_sim_2", telemetry_source="", exe_names=(), passthrough_mode="telemetry"
+    )
+    assert ac.resolve_telemetry_source(g_tel_hint, None) == "scs"
+    g_no_tel = SimpleNamespace(
+        game_id="puzzle_game", telemetry_source="", exe_names=(), passthrough_mode="profile"
+    )
+    assert ac.resolve_telemetry_source(g_no_tel, None) is None
+    assert ac.is_emulator_active(SimpleNamespace(passthrough_mode="dsu"), None) is True
+    assert ac.is_emulator_active(None, "explorer.exe", frozenset({"ryujinx.exe"})) is True
+
+    async def _run_async() -> None:
+        game_rdr2 = GameMetadata(
+            game_id="rdr2",
+            title="Red Dead Redemption 2",
+            exe_names=("rdr2.exe",),
+            profile_id="rdr2_western",
+            native_dualsense_usb=False,
+            native_dualsense_bt=False,
+            notes="",
+            passthrough_mode="profile",
+        )
+        sessions_box: list[tuple[ActiveAudioSession, ...]] = [
+            (ActiveAudioSession(pid=4242, exe_name="Teams.exe", peak=0.7, muted=False),)
+        ]
+        chains = ac.AutoAutomationChains(
+            eng,
+            prefs_path=tmp_path / "run_prefs.json",
+            session_lister=lambda **_kw: sessions_box[0],
+            hid_enumerator=lambda: [
+                DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6#1", 0x054C, 0x0CE6, "DS5", "usb")
+            ],
+            allow_mock=True,
+        )
+        # set_tray_notifier with raising callback swallows cleanly
+        chains.set_tray_notifier(lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("tray err")))
+        assert chains._notify_tray("k1", "t", "m") is False
+        assert chains.get_active_mod_suggestion() is None
+
+        try:
+            # #276-3 P1: yield pause -> yield exit MUST resume haptics ('auto_resumed')!
+            assert (
+                chains.evaluate_p1_haptics(
+                    active_game=game_rdr2, yield_active=False, connected=True,
+                    is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=False,
+                )
+                == "auto_started"
+            )
+            assert (
+                chains.evaluate_p1_haptics(
+                    active_game=game_rdr2, yield_active=True, connected=True,
+                    is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=False,
+                )
+                == "yield_paused"
+            )
+            assert eng.get_live_haptics_status().pause_reason == "native_usb_yield"
+            assert (
+                chains.evaluate_p1_haptics(
+                    active_game=game_rdr2, yield_active=False, connected=True,
+                    is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=False,
+                )
+                == "auto_resumed"
+            )
+            assert eng.get_live_haptics_status().paused is False
+            assert (
+                chains.evaluate_p1_haptics(
+                    active_game=game_rdr2, yield_active=False, connected=True,
+                    is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=False,
+                )
+                == "steady"
+            )
+            # Eco pauses, repeat eco is idle_noop
+            assert (
+                chains.evaluate_p1_haptics(
+                    active_game=game_rdr2, yield_active=False, connected=True,
+                    is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=True,
+                )
+                == "auto_paused"
+            )
+            assert (
+                chains.evaluate_p1_haptics(
+                    active_game=game_rdr2, yield_active=False, connected=True,
+                    is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=True,
+                )
+                == "idle_noop"
+            )
+            assert (
+                chains.evaluate_p1_haptics(
+                    active_game=game_rdr2, yield_active=False, connected=True,
+                    is_mock=True, idle_s=0.0, auto_adapt=True, eco_active=False,
+                )
+                == "auto_resumed"
+            )
+
+            # #275-2 P2: NEVER attach to background Teams.exe when no game context!
+            assert (
+                chains.evaluate_p2_audio_session(
+                    active_game=None, fg_pid=999, fg_exe="explorer.exe",
+                    yield_active=False, is_mock=True, now=10.0, auto_adapt=True,
+                )
+                is None
+            )
+            # auto_adapt=False returns None immediately
+            assert (
+                chains.evaluate_p2_audio_session(
+                    active_game=game_rdr2, fg_pid=4242, fg_exe="Teams.exe",
+                    yield_active=False, is_mock=True, now=20.0, auto_adapt=False,
+                )
+                is None
+            )
+            # Game exe match in active_game attaches, throttle returns cached PID, repeat skips
+            sessions_box[0] = (
+                ActiveAudioSession(pid=8888, exe_name="rdr2.exe", peak=0.8, muted=False),
+            )
+            assert (
+                chains.evaluate_p2_audio_session(
+                    active_game=game_rdr2, fg_pid=111, fg_exe="explorer.exe",
+                    yield_active=False, is_mock=True, now=30.0, auto_adapt=True,
+                )
+                == 8888
+            )
+            assert (
+                chains.evaluate_p2_audio_session(
+                    active_game=game_rdr2, fg_pid=111, fg_exe="explorer.exe",
+                    yield_active=False, is_mock=True, now=30.5, auto_adapt=True,
+                )
+                == 8888
+            )
+            assert (
+                chains.evaluate_p2_audio_session(
+                    active_game=game_rdr2, fg_pid=111, fg_exe="explorer.exe",
+                    yield_active=False, is_mock=True, now=35.0, auto_adapt=True,
+                )
+                == 8888
+            )
+            # Manual override blocks P2 even when foreground matches!
+            chains.notify_manual_haptics(running=True)
+            assert (
+                chains.evaluate_p2_audio_session(
+                    active_game=game_rdr2, fg_pid=8888, fg_exe="rdr2.exe",
+                    yield_active=False, is_mock=True, now=40.0, auto_adapt=True,
+                )
+                is None
+            )
+            chains.reset_manual_haptics_override()
+
+            # P2 maybe_scan_secondary_pads (skipped, throttled, forced, error)
+            assert not chains.maybe_scan_secondary_pads(yield_active=True, is_mock=False, now=1.0)
+            assert chains.maybe_scan_secondary_pads(yield_active=False, is_mock=False, now=10.0)
+            assert not chains.maybe_scan_secondary_pads(
+                yield_active=False, is_mock=False, now=12.0
+            )
+            monkeypatch.setattr(
+                eng, "scan_controllers", lambda: (_ for _ in ()).throw(OSError("scan fail"))
+            )
+            assert chains.maybe_scan_secondary_pads(
+                yield_active=False, is_mock=False, now=25.0, force=True
+            ) is False
+            monkeypatch.undo()
+
+            # #276-3 P3: Manual telemetry MUST NOT be clobbered or stopped on game exit!
+            await eng.start_telemetry()
+            manual_ports = set(eng._telemetry.bound_ports.keys())
+            assert len(manual_ports) >= 2
+            res_manual = await chains.evaluate_p3_telemetry_and_dsu(
+                active_game=None, fg_exe="ForzaHorizon5.exe", auto_adapt=True
+            )
+            assert res_manual["telemetry_source"] is None
+            assert set(eng._telemetry.bound_ports.keys()) == manual_ports
+            await chains.evaluate_p3_telemetry_and_dsu(
+                active_game=None, fg_exe="explorer.exe", auto_adapt=True
+            )
+            assert eng._telemetry.is_running is True
+            await eng.stop_telemetry()
+
+            # #276-3 P3: Flipping auto_adapt True -> False stops auto-owned telemetry AND DSU!
+            import socket
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as _s:
+                _s.bind(("127.0.0.1", 0))
+                free_dsu = int(_s.getsockname()[1])
+            p3_on = await chains.evaluate_p3_telemetry_and_dsu(
+                active_game=None, fg_exe="ForzaHorizon5.exe",
+                running_exes=frozenset({"cemu.exe"}), auto_adapt=True, dsu_port=free_dsu,
+            )
+            assert p3_on["telemetry_source"] == "forza" and p3_on["dsu_auto_started"] is True
+            p3_off = await chains.evaluate_p3_telemetry_and_dsu(
+                active_game=None, fg_exe="ForzaHorizon5.exe",
+                running_exes=frozenset({"cemu.exe"}), auto_adapt=False, dsu_port=free_dsu,
+            )
+            assert p3_off["telemetry_source"] is None and p3_off["dsu_auto_started"] is False
+            assert eng._telemetry.is_running is False and eng.get_dsu_status()["running"] is False
+
+            # P4 conflict debounce cache hit + mod suggestion getter
+            c1 = chains.evaluate_debounced_conflicts(now=100.0, force=True)
+            c2 = chains.evaluate_debounced_conflicts(now=103.0, force=False)
+            assert c1 == c2
+            chains.evaluate_mod_suggestion(
+                active_game=game_rdr2, mod_catalog=ModCatalog(), installed_mod_ids=frozenset()
+            )
+            assert chains.get_active_mod_suggestion() is not None
+            chains.dismiss_mod_suggestion("rdr2")
+            assert chains.get_active_mod_suggestion() is None
+
+            # Watcher start/stop + on_engine_start / on_engine_stop / on_engine_tick hotplug+hijack
+            stopped_watchers: list[str] = []
+
+            class _FakeW:
+                def __init__(self, tag: str) -> None:
+                    self._tag = tag
+
+                def start(self, _cb: object) -> bool:
+                    return True
+
+                def stop(self) -> None:
+                    stopped_watchers.append(self._tag)
+
+            monkeypatch.setattr(ac, "DeviceArrivalWatcher", lambda: _FakeW("dev"))
+            monkeypatch.setattr(ac._sp, "DefaultAudioHijackWatcher", lambda: _FakeW("hijack"))
+            chains.start_watchers()
+            chains.start_watchers()  # idempotent
+            chains.stop_watchers()
+            assert stopped_watchers == ["dev", "hijack"]
+
+            eng._auto_chains = chains
+            hotplug_called = [0]
+
+            async def _fake_reconn() -> bool:
+                hotplug_called[0] += 1
+                return True
+
+            monkeypatch.setattr(eng, "_try_hotplug_reconnect", _fake_reconn)
+            monkeypatch.setattr(eng._policy, "effective_connection_mode", lambda _tx: "bluetooth")
+            chains._hotplug_wakeup.set()
+            chains._hijack_wakeup.set()
+            await ac.on_engine_tick(eng, detect_counter=30)
+            assert hotplug_called == [1]
+            assert not chains._hotplug_wakeup.is_set() and not chains._hijack_wakeup.is_set()
+            await ac.on_engine_tick(eng, detect_counter=1)
+
+            # #276-3: start_engine_lifecycle error rollback & _stop_fallback call on_engine_stop!
+            stop_hits = [0]
+            monkeypatch.setattr(ac, "on_engine_start", lambda _h: None)
+            monkeypatch.setattr(
+                ac, "on_engine_stop", lambda _h: stop_hits.__setitem__(0, stop_hits[0] + 1)
+            )
+            def _fail_create_task(coro: object, **_k: object) -> object:
+                if callable(close_fn := getattr(coro, "close", None)):
+                    close_fn()
+                raise RuntimeError("fail")
+
+            monkeypatch.setattr(asyncio, "create_task", _fail_create_task)
+            with pytest.raises(RuntimeError, match="fail"):
+                await ha.start_engine_lifecycle(eng, 60.0)
+            assert stop_hits == [1]
+            ha._stop_fallback(eng, getattr(eng, "_fw3", None))
+            assert stop_hits == [2]
+        finally:
+            monkeypatch.undo()
+            eng.stop_live_haptics()
+            await eng.stop_telemetry()
+            await eng.stop_dsu()
+
+    asyncio.run(_run_async())
+
+
+@pytest.mark.unit
+def test_session_probe_and_easy_preset_full_branch_coverage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#276-6: Cover remaining error/edge branches in _session_probe.py and _easy_preset.py."""
+    import ctypes
+    import sys
+    from types import SimpleNamespace
+
+    from dualsense_bridge.audio import _session_probe as sp
+    from dualsense_bridge.audio import process_loopback as pl
+    from dualsense_bridge.audio import wasapi_com as wc
+    from dualsense_bridge.core._runtime import _easy_preset as ep
+    from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+    from dualsense_bridge.protocol.triggers import TriggerEffect
+    from dualsense_bridge.transport.mock import MockDualSenseTransport
+
+    # --- _session_probe.py ---
+    s0 = sp.ActiveAudioSession(pid=101, exe_name="game.exe", peak=0.12345, muted=False)
+    assert s0.to_dict() == {"pid": 101, "exe_name": "game.exe", "peak": 0.1235, "muted": False}
+
+    # Fake COM vtable covering every branch of _qi_scalar, _probe_session, _enum_sessions, list_*
+    # Session pointers:
+    # 1001: inactive (state=0)
+    # 1002: QI Control2 fails
+    # 1003: IsSystemSounds == S_OK
+    # 1004: PID == 4 (filtered)
+    # 1005: active PID 500 peak=0.4 muted=True
+    # 1006: duplicate PID 500 peak=0.9 muted=False (merges to peak=0.9 muted=False)
+    # 1007: null entry from GetSession
+    fail_mode = {"ep_dev": False, "mgr": False, "se": False, "cnt": False, "co_fail": False}
+
+    def _fake_vtable(ptr: int, slot: int, *_a: object) -> Callable[..., int]:
+        if ptr == 100 and slot == 4:  # IMMDeviceEnumerator::GetDefaultAudioEndpoint
+            def _get_dev(_p: int, _f: int, _r: int, out_p: object) -> int:
+                if fail_mode["ep_dev"]:
+                    return sp._E_FAIL
+                ctypes.cast(out_p, sp._P_VP).contents.value = 200  # type: ignore[arg-type]
+                return 0
+            return _get_dev
+        if ptr == 200 and slot == 3:  # IMMDevice::Activate -> IAudioSessionManager2
+            def _act(_p: int, _iid: object, _ctx: int, _pp: object, out_p: object) -> int:
+                if fail_mode["mgr"]:
+                    return sp._E_FAIL
+                ctypes.cast(out_p, sp._P_VP).contents.value = 300  # type: ignore[arg-type]
+                return 0
+            return _act
+        if ptr == 300 and slot == 5:  # GetSessionEnumerator
+            def _get_se(_p: int, out_p: object) -> int:
+                if fail_mode["se"]:
+                    return sp._E_FAIL
+                ctypes.cast(out_p, sp._P_VP).contents.value = 400  # type: ignore[arg-type]
+                return 0
+            return _get_se
+        if ptr == 400 and slot == 3:  # GetCount
+            def _get_cnt(_p: int, out_c: object) -> int:
+                if fail_mode["cnt"]:
+                    return sp._E_FAIL
+                ctypes.cast(out_c, ctypes.POINTER(ctypes.c_int)).contents.value = 7  # type: ignore[arg-type]
+                return 0
+            return _get_cnt
+        if ptr == 400 and slot == 4:  # GetSession
+            ptrs = [1001, 1002, 1003, 1004, 1005, 1006, 0]
+            def _get_s(_p: int, idx: int, out_p: object) -> int:
+                ctypes.cast(out_p, sp._P_VP).contents.value = ptrs[idx]  # type: ignore[arg-type]
+                return 0
+            return _get_s
+        if 1001 <= ptr <= 1006 and slot == 3:  # GetState
+            def _st(_p: int, out_s: object) -> int:
+                ctypes.cast(out_s, ctypes.POINTER(ctypes.c_int)).contents.value = (  # type: ignore[arg-type]
+                    0 if ptr == 1001 else 1
+                )
+                return 0
+            return _st
+        if 1001 <= ptr <= 1006 and slot == 0:  # QueryInterface
+            def _qi(_p: int, riid_p: object, out_p: object) -> int:
+                raw = ctypes.string_at(ctypes.addressof(riid_p._obj), 16)  # type: ignore[attr-defined]
+                if raw == sp.IID_IAUDIO_SESSION_CONTROL2.to_bytes():
+                    if ptr == 1002:
+                        return sp._E_NOINTERFACE
+                    ctypes.cast(out_p, sp._P_VP).contents.value = ptr + 1000  # type: ignore[arg-type]
+                    return 0
+                if raw == sp.IID_IAUDIO_METER_INFORMATION.to_bytes():
+                    if ptr == 1005:
+                        return sp._E_NOINTERFACE  # exercises _qi_scalar QI-None branch
+                    ctypes.cast(out_p, sp._P_VP).contents.value = ptr + 2000  # type: ignore[arg-type]
+                    return 0
+                if raw == sp.IID_ISIMPLE_AUDIO_VOLUME.to_bytes():
+                    ctypes.cast(out_p, sp._P_VP).contents.value = ptr + 3000  # type: ignore[arg-type]
+                    return 0
+                return sp._E_NOINTERFACE
+            return _qi
+        if 2001 <= ptr <= 2006 and slot == 15:  # IsSystemSoundsSession
+            return lambda _p: 0 if ptr == 2003 else 1
+        if 2001 <= ptr <= 2006 and slot == 14:  # GetProcessId
+            def _pid(_p: int, out_pid: object) -> int:
+                val = 4 if ptr == 2004 else 500
+                ctypes.cast(out_pid, ctypes.POINTER(ctypes.c_uint32)).contents.value = val  # type: ignore[arg-type]
+                return 0
+            return _pid
+        if 3001 <= ptr <= 3006 and slot == 3:  # GetPeakValue
+            def _pk(_p: int, out_pk: object) -> int:
+                ctypes.cast(out_pk, ctypes.POINTER(ctypes.c_float)).contents.value = 0.9  # type: ignore[arg-type]
+                return 0
+            return _pk
+        if 4001 <= ptr <= 4006 and slot == 6:  # GetMute
+            def _mu(_p: int, out_mu: object) -> int:
+                ctypes.cast(out_mu, ctypes.POINTER(ctypes.c_int)).contents.value = (  # type: ignore[arg-type]
+                    1 if ptr == 4005 else 0
+                )
+                return 0
+            return _mu
+        return lambda *_args: sp._E_FAIL
+
+    fake_ole = SimpleNamespace(
+        CoInitializeEx=lambda *_a: sp._E_FAIL if fail_mode["co_fail"] else 0,
+        CoUninitialize=lambda: None,
+    )
+    monkeypatch.setattr(wc, "_create_device_enumerator", lambda _o: 100)
+    monkeypatch.setattr(
+        pl,
+        "enumerate_audio_candidate_processes",
+        lambda **_kw: (SimpleNamespace(pid=500, exe_name="hero.exe"),),
+    )
+    res = sp.list_active_audio_sessions(
+        _platform="win32", _ole32_loader=lambda: fake_ole,
+        _vtable_resolver=_fake_vtable, _releaser=lambda _p: None,
+    )
+    assert len(res) == 1 and res[0].pid == 500 and res[0].muted is False and res[0].peak > 0.8
+
+    # Error branches in list_active_audio_sessions & _enum_sessions
+    for key in ("ep_dev", "mgr", "se", "cnt", "co_fail"):
+        fail_mode[key] = True
+        out = sp.list_active_audio_sessions(
+            _platform="win32", _ole32_loader=lambda: fake_ole,
+            _vtable_resolver=_fake_vtable, _releaser=lambda _p: None,
+        )
+        assert (len(out) == 1) if key == "co_fail" else (out == ())
+        fail_mode[key] = False
+
+    monkeypatch.setattr(pl, "enumerate_audio_candidate_processes", lambda **_kw: ())
+    assert sp.list_active_audio_sessions(_platform="win32") == ()
+    monkeypatch.setattr(
+        pl, "enumerate_audio_candidate_processes", lambda **_kw: (_ for _ in ()).throw(OSError("x"))
+    )
+    assert sp.list_active_audio_sessions(_platform="win32") == ()
+    monkeypatch.undo()
+
+    # _nt_qi / _ImmNotifyComObj / _NT_CBS all slots & edge cases
+    sigs: list[str] = []
+    cli = sp._ImmNotifyComObj(lambda k: sigs.append(k))
+    ppv = ctypes.c_void_p(0)
+    ppv_addr = ctypes.addressof(ppv)
+    iid_addr = ctypes.addressof(sp.IID_IMM_NOTIFICATION_CLIENT)
+    bad_guid = wc.make_guid(1, 2, 3, (0, 0, 0, 0, 0, 0, 0, 0))
+    assert sp._nt_qi(cli.com_ptr, iid_addr, 0) == sp._E_POINTER
+    assert sp._nt_qi(cli.com_ptr, 0, ppv_addr) == sp._E_POINTER
+    assert sp._nt_qi(999999, iid_addr, ppv_addr) == sp._E_FAIL
+    assert sp._nt_qi(cli.com_ptr, ctypes.addressof(bad_guid), ppv_addr) == sp._E_NOINTERFACE
+    assert sp._nt_qi(cli.com_ptr, iid_addr, ppv_addr) == sp._S_OK
+    assert ppv.value == cli.com_ptr
+    assert cli.release() == 1
+    assert sp._NT_CBS[3](cli.com_ptr, 0, 1) == sp._S_OK
+    assert sp._NT_CBS[6](cli.com_ptr, 0, 0, 0) == sp._S_OK
+    assert sigs == ["device_state_changed", "default_device_changed"]
+    assert cli.release() == 0
+    assert cli.add_ref() == 0
+    # After release to 0, signal is ignored and QI returns E_FAIL
+    assert cli.signal("late") == sp._S_OK and len(sigs) == 2
+    assert sp._nt_qi(cli.com_ptr, iid_addr, ppv_addr) == sp._E_FAIL
+    # Callback raising inside signal is swallowed
+    cli_err = sp._ImmNotifyComObj(lambda _k: (_ for _ in ()).throw(RuntimeError("cb err")))
+    assert cli_err.signal("default_device_changed") == sp._S_OK
+    cli_err.release()
+
+    # DefaultAudioHijackWatcher: duplicate start, error start, stop-in-callback, on_change=None
+    reg_cli_ptr = [0]
+
+    def _hw_vt(ptr: int, slot: int, *_a: object) -> Callable[..., int]:
+        if slot == 6:
+            def _r(_p: int, c_ptr: int) -> int:
+                reg_cli_ptr[0] = c_ptr
+                return 0
+            return _r
+        return lambda *_args: 0
+
+    monkeypatch.setattr(wc, "_create_device_enumerator", lambda _o: 100)
+    hw = sp.DefaultAudioHijackWatcher(
+        _platform="win32", _ole32_loader=lambda: fake_ole,
+        _vtable_resolver=_hw_vt, _releaser=lambda _p: None,
+    )
+    assert hw.start(None) is True
+    assert hw.start(None) is True  # already running
+    sp._sig(reg_cli_ptr[0], "default_device_changed")
+    assert hw.changed_event.is_set()
+    hw.stop()
+
+    hw_fail = sp.DefaultAudioHijackWatcher(
+        _platform="win32", _ole32_loader=lambda: (_ for _ in ()).throw(OSError("no ole")),
+        _releaser=lambda _p: None,
+    )
+    assert hw_fail.start() is False
+    hw_fail.stop()
+    monkeypatch.undo()
+
+    # --- _easy_preset.py ---
+    with pytest.raises(TypeError):
+        ep.scale_trigger_effect("not_effect", 50)  # type: ignore[arg-type]
+    assert ep.scale_trigger_effect(TriggerEffect(mode="off"), 80).mode == "off"
+    with pytest.raises(ValueError):
+        ep._require_preset("invalid")
+    with pytest.raises(ValueError):
+        ep._require_bool("auto_adapt", "yes")
+    with pytest.raises(ValueError):
+        ep._validate_now(True, lambda: 1.0)
+    with pytest.raises(ValueError):
+        ep._validate_now(float("nan"), lambda: 1.0)
+    assert ep._validate_now(None, lambda: 42.5) == 42.5
+
+    mock_tx = MockDualSenseTransport(wire_mode="usb")
+    mock_tx.open()
+    eng = DualSenseWorkbenchEngine(mock_tx, profile_dir=tmp_path / "p_ep", explicit_mock=True)
+    ctrl = ep.EasyPresetController(eng, clock=lambda: 500.0)
+    assert ctrl.cycle_preset(-1)["preset"] == "eco"
+    assert ctrl.adjust_haptics_strength(500)["haptics_strength_pct"] == 100
+    assert ctrl.adjust_haptics_strength(-500)["haptics_strength_pct"] == 0
+    assert ctrl.apply_preset(auto_adapt=False)["auto_adapt"] is False
+    # Deferred R2 when preset == 'auto' invokes clear_manual_override on release
+    eng.set_mock_input(r2=50)
+    assert ctrl.apply_preset("auto")["r2_deferred"] is True
+    eng.set_mock_input(r2=0)
+    assert ctrl.poll_pending_release() is True
+    assert ctrl.poll_pending_release() is False
+    assert ctrl.run_feel_test()["triggered"] is True
+
+    # Autostart edge & error branches
+    for bad_port in (0, 70000, True):
+        with pytest.raises(ValueError):
+            ep.build_autostart_command(port=bad_port)
+    for bad_exe in ("", 'C:\\bad"path.exe', "bad\nexe"):
+        with pytest.raises(ValueError):
+            ep.build_autostart_command(executable=bad_exe)
+    assert "-m dualsense_bridge" not in ep.build_autostart_command(
+        executable="C:\\app\\dsb.exe", frozen=True
+    )
+    assert "-m dualsense_bridge" in ep.build_autostart_command(
+        executable="C:\\py\\python.exe", frozen=False
+    )
+    assert ep.get_autostart_enabled(_platform="linux") is False
+    assert ep.set_autostart_enabled(True, _platform="linux") is False
+    with pytest.raises(ValueError):
+        ep.set_autostart_enabled("yes", _platform="win32")  # type: ignore[arg-type]
+
+    class _ErrWinreg:
+        HKEY_CURRENT_USER = 1
+        KEY_READ = 2
+        KEY_SET_VALUE = 4
+        REG_SZ = 1
+
+        def OpenKey(self, *_a: object) -> object:  # noqa: N802
+            raise OSError("denied")
+
+        def CreateKey(self, *_a: object) -> object:  # noqa: N802
+            raise OSError("denied")
+
+    assert ep.get_autostart_enabled(_platform="win32", _winreg_mod=_ErrWinreg()) is False
+    assert ep.set_autostart_enabled(True, _platform="win32", _winreg_mod=_ErrWinreg()) is False
+    if sys.platform == "win32":
+        assert ep._load_winreg(None) is not None
