@@ -442,14 +442,11 @@ function renderSnapshot(snap) {
   if (!snap) return;
   window.DSB.lastSnapshot = snap;
   if (snap.csrf_token) window.DSB.csrfToken = snap.csrf_token;
-  const dev = snap.device || {};
-  const inp = snap.input || {};
-  const out = snap.output || {};
-  const arb = snap.arbitration || {};
-  const rec = snap.recorder || {};
-  const connected = snap.connected !== false;
-  const isMock = Boolean(snap.is_mock);
+  const connected = snap.connected !== false, isMock = Boolean(snap.is_mock);
   const standbyNoHw = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(snap);
+  const viewSnap = standbyNoHw && typeof window.DSB.maskStandbySnapshot === "function" ? window.DSB.maskStandbySnapshot(snap) : (standbyNoHw ? { ...snap, connected: false, is_mock: false, input: {}, output: { ...(snap.output || {}), tx_count: 0, last_wire_hex: "" } } : snap);
+  const dev = snap.device || {}, inp = viewSnap.input || {}, out = viewSnap.output || {};
+  const arb = snap.arbitration || {}, rec = snap.recorder || {};
   const effConnected = connected && !standbyNoHw, effMock = isMock && !standbyNoHw;
   const connMode = arb.connection_mode || dev.connection_mode || "—";
   lastIsMock = effMock;
@@ -498,7 +495,7 @@ function renderSnapshot(snap) {
   const mockPanel = $("mock-panel");
   if (mockPanel) mockPanel.classList.toggle("hidden", !effMock);
   if (window.DSB_EASY && typeof window.DSB_EASY.onSnapshot === "function") window.DSB_EASY.onSnapshot(snap);
-  window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: standbyNoHw ? { ...snap, connected: false } : snap }));
+  window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: viewSnap }));
 }
 
 function computeWsBackoffMs(attempt) {
@@ -664,7 +661,7 @@ function wireConnectionAndOutputControls() {
         toggle_direct_hid_game: "rdr2",
         toggle_direct_hid_enabled: $("conn-rdr2-direct-yield").checked,
       };
-      if (window.DSB.lastSnapshot && window.DSB.lastSnapshot.is_mock) {
+      if (lastIsMock) {
         body.simulated_connection_mode = $("conn-sim-mode").value;
       }
       await apiJson("/api/connection/policy", "POST", body);
@@ -675,7 +672,7 @@ function wireConnectionAndOutputControls() {
         const snap = window.DSB.lastSnapshot;
         const arb = snap.arbitration || {};
         const cm = arb.connection_mode || (snap.device && snap.device.connection_mode) || "mock";
-        syncPolicyControlsFromSnapshot(arb, cm, Boolean(snap.is_mock), true);
+        syncPolicyControlsFromSnapshot(arb, cm, lastIsMock, true);
       }
     } finally {
       policyInFlight = Math.max(0, policyInFlight - 1);

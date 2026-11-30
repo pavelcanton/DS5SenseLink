@@ -71,8 +71,18 @@
     if (snap && snap.connected !== false && !snap.is_mock && state.proDemoActive) state.proDemoActive = false;
     return Boolean(snap && snap.is_mock && snap.explicit_mock === false && !state.proDemoActive);
   }
+  function maskStandbySnapshot(snap) {
+    if (!snap || typeof snap !== "object") return snap;
+    const mp = snap.multi_pad && typeof snap.multi_pad === "object" ? {
+      ...snap.multi_pad, connected_count: 0, bt_bandwidth_warning: false,
+      slots: Array.isArray(snap.multi_pad.slots) ? snap.multi_pad.slots.map((s) => (s && typeof s === "object" ? { ...s, connected: false, battery_percent: 0, battery_status: "unknown", connection_mode: "none" } : s)) : [],
+    } : snap.multi_pad;
+    const hl = snap.health_lab && typeof snap.health_lab === "object" ? { ...snap.health_lab, imu_calibrated: false, imu_calibration: { ...(snap.health_lab.imu_calibration || {}), available: false } } : snap.health_lab;
+    return { ...snap, connected: false, is_mock: false, input: {}, output: { ...(snap.output || {}), tx_count: 0, last_wire_hex: "" }, multi_pad: mp, health_lab: hl };
+  }
   window.DSB = window.DSB || {};
   window.DSB.isProStandbyNoHw = isProStandbyNoHw;
+  window.DSB.maskStandbySnapshot = maskStandbySnapshot;
 
   function resolveInitialMode() {
     try { const qs = new URLSearchParams(window.location.search || "").get("mode"); if (VALID_MODES.has(qs)) return qs; } catch (_e) { /* fail closed */ }
@@ -480,7 +490,10 @@
     const dPress = el("button", { id: "easy-demo-btn-press", type: "button", className: "btn btn-secondary btn-xs", textContent: "Нажать ✕ / R1" });
     dPress.addEventListener("click", () => { state.demoButtons0 = state.demoButtons0 ? 0 : 0x20; state.demoButtons1 = state.demoButtons1 ? 0 : 0x02; pushDemo(); });
     const dExit = el("button", { id: "easy-demo-exit", type: "button", className: "btn btn-secondary btn-xs", textContent: "Выйти из демо" });
-    dExit.addEventListener("click", () => { state.demoActive = false; state.demoL2 = 0; state.demoR2 = 0; state.demoButtons0 = 0; state.demoButtons1 = 0; dL2.value = "0"; dR2.value = "0"; renderHeroFromSnapshot(snapOrEmpty()); });
+    dExit.addEventListener("click", () => {
+      state.demoActive = false; state.demoL2 = 0; state.demoR2 = 0; state.demoButtons0 = 0; state.demoButtons1 = 0; dL2.value = "0"; dR2.value = "0"; renderHeroFromSnapshot(snapOrEmpty());
+      if (state.isMock) api().apiJson("/api/mock/input", "POST", { l2: 0, r2: 0, lx: 128, ly: 128 }).catch(() => {});
+    });
     const probeBtn = el("button", { id: "easy-btn-probe-dongle", type: "button", className: "btn btn-secondary btn-xs", textContent: "🔄 Проверить адаптер" });
     probeBtn.addEventListener("click", () => probeDongleNow(probeBtn));
 
