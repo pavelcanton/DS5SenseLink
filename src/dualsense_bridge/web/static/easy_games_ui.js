@@ -22,6 +22,21 @@
   const notify = (msg, kind = "info") => { const a = api(); if (a && typeof a.showAlert === "function") a.showAlert(msg, kind); };
   const isSafeHttps = (u) => { try { return typeof u === "string" && new URL(u.trim()).protocol === "https:"; } catch (_e) { return false; } };
   const safeSteamUri = (id) => (/^\d{1,10}$/.test(String(id ?? "").trim()) ? `steam://nav/games/details/${String(id).trim()}` : null);
+  function isNexusModLink(mod) {
+    const tier = String((mod && mod.tier) || ""), cat = String((mod && mod.catalog_tier) || "");
+    if (tier === "tier2_nexus" || cat === "nexusmods") return true;
+    return /^https:\/\/(?:www\.)?nexusmods\.com\//i.test(String((mod && mod.page_url) || ""));
+  }
+  function formatVersionBadge(raw) {
+    const v = String(raw || "").trim();
+    if (!v) return "v1.0";
+    const low = v.toLowerCase();
+    if (low === "latest") return "Актуальная";
+    if (low === "nexusmods") return "NexusMods";
+    if (/^\d/.test(v)) return `v${v}`;
+    if (/^[vV]\d/.test(v)) return `v${v.slice(1)}`;
+    return v;
+  }
 
   function el(tag, props = {}, kids = []) {
     const n = document.createElement(tag);
@@ -277,7 +292,8 @@
         instBtn.addEventListener("click", () => runSmartInstall(s.game_id, s.mod_id, false, instBtn));
         actEl.append(instBtn);
       } else if (isSafeHttps(s.page_url)) {
-        actEl.append(el("a", { className: "btn btn-primary btn-xs link-btn", href: s.page_url, target: "_blank", rel: "noopener noreferrer", textContent: "Открыть NexusMods ↗" }));
+        const lbl = isNexusModLink(s) ? "Открыть NexusMods ↗" : "Открыть GitHub ↗";
+        actEl.append(el("a", { className: "btn btn-primary btn-xs link-btn", href: s.page_url, target: "_blank", rel: "noopener noreferrer", textContent: lbl }));
       }
       const disBtn = el("button", { id: "easy-btn-offer-dismiss", type: "button", className: "btn btn-secondary btn-xs", textContent: "Не напоминать" });
       disBtn.addEventListener("click", async () => {
@@ -394,10 +410,10 @@
     } else if (mod.recommended_label) {
       badges.push(el("span", { className: "badge badge-info", textContent: String(mod.recommended_label) }));
     }
-    badges.push(el("span", { className: "badge badge-info", textContent: `v${mod.version || "1.0"}` }));
+    badges.push(el("span", { className: "badge badge-info", textContent: formatVersionBadge(mod.version) }));
     if (mod.pinned_sha256) badges.push(el("span", { className: "badge badge-ok", textContent: "SHA-256 ✓" }));
     if (installed) badges.push(healthy ? el("span", { className: "badge badge-ok", textContent: "✓ Файлы целы" }) : el("span", { className: "badge badge-warn", textContent: `⚠ После патча пропало: ${missing || 1}` }));
-    if (hasUpd) badges.push(el("span", { className: "badge badge-accent", textContent: `⬆ v${(u && u.latest_version) || mod.latest_version || "new"}` }));
+    if (hasUpd) badges.push(el("span", { className: "badge badge-accent", textContent: `⬆ ${formatVersionBadge((u && u.latest_version) || mod.latest_version || "Обновление")}` }));
 
     const actions = [];
     if (!installed) {
@@ -406,7 +422,8 @@
         b.addEventListener("click", () => runSmartInstall(game.game_id, mod.id, false, b));
         actions.push(b);
       } else if (isSafeHttps(mod.page_url)) {
-        actions.push(el("a", { className: "btn btn-secondary btn-xs link-btn", href: mod.page_url, target: "_blank", rel: "noopener noreferrer", textContent: "NexusMods ↗" }));
+        const lbl = isNexusModLink(mod) ? "NexusMods ↗" : "GitHub (вручную) ↗";
+        actions.push(el("a", { className: "btn btn-secondary btn-xs link-btn", href: mod.page_url, target: "_blank", rel: "noopener noreferrer", textContent: lbl }));
       }
     } else {
       if (!healthy) {

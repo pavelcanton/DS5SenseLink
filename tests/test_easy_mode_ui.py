@@ -1046,6 +1046,34 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
             ctl_sel = '#easy-games-list button[data-ctl-cmd*="ctl easy preset"]'
             assert page.locator(ctl_sel).count() >= 1
             assert "Команда для Steam" in (page.locator(ctl_sel).first.text_content() or "")
+            # 4b. Judge-2 regressions: zero horizontal overflow, clean version badges & GitHub/Nexus
+            overflow = page.evaluate(
+                """() => {
+                    const card = document.querySelector('#easy-games-list [data-game-id="rdr2"]');
+                    const doc = document.documentElement;
+                    return {
+                        doc_sw: doc.scrollWidth, doc_iw: window.innerWidth,
+                        card_sw: card ? card.scrollWidth : 0, card_cw: card ? card.clientWidth : 0,
+                    };
+                }"""
+            )
+            assert overflow["doc_sw"] <= overflow["doc_iw"], f"Doc overflow: {overflow}"
+            assert overflow["card_sw"] <= overflow["card_cw"] + 1, f"Card overflow: {overflow}"
+            nx_pre = page.locator('#easy-games-list [data-mod-id="nexus_rdr2_ps_icons"] a.link-btn')
+            assert (nx_pre.text_content() or "").strip() == "NexusMods ↗"
+            sh_lnk = page.locator(
+                '#easy-games-list [data-mod-id="scripthookrdr2dotnet_v2"] a.link-btn'
+            )
+            assert (sh_lnk.text_content() or "").strip() == "GitHub (вручную) ↗"
+            rdr2_badges = page.locator(
+                '#easy-games-list [data-game-id="rdr2"] .badge'
+            ).all_text_contents()
+            assert "v1.4.0" in rdr2_badges and "NexusMods" in rdr2_badges
+            assert "Актуальная" in rdr2_badges
+            for bad_v in ("vv", "vlatest", "vNexusMods", "vR12"):
+                assert not any(bad_v in b for b in rdr2_badges), (
+                    f"Garbled badge {bad_v} in {rdr2_badges}"
+                )
 
             # 5. NexusMods Dropzone auto-ID matching + live upload-zip + smart-install + health
             buf = io.BytesIO()

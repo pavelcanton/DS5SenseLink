@@ -83,24 +83,34 @@ _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
 )
 
 
+_DISALLOWED_FORMAT_CHARS: frozenset[int] = frozenset({0x061C, 0x200B, 0x200E, 0x200F, 0xFEFF})
+
+
 def _has_control_chars(value: str) -> bool:
-    return any(
-        ord(ch) < 0x20
-        or ord(ch) == 0x7F
-        or 0x80 <= ord(ch) <= 0x9F
-        or 0xD800 <= ord(ch) <= 0xDFFF
-        or ch in ("\u2028", "\u2029")
-        for ch in value
-    )
+    for ch in value:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or 0x80 <= cp <= 0x9F
+            or 0xD800 <= cp <= 0xDFFF
+            or 0x2028 <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+            or cp in _DISALLOWED_FORMAT_CHARS
+        ):
+            return True
+    return False
 
 
 def _validate_bounded_text(value: Any, *, field_name: str, min_len: int, max_len: int) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")
+    if len(value) > max_len:
+        raise ValueError(f"{field_name} exceeds maximum length of {max_len}, got {len(value)}")
     if _has_control_chars(value):
         raise ValueError(f"{field_name} must not contain control characters")
     cleaned = value.strip()
-    if len(cleaned) < min_len or len(cleaned) > max_len:
+    if len(cleaned) < min_len:
         raise ValueError(
             f"{field_name} length must be in [{min_len}, {max_len}], got {len(cleaned)}"
         )
@@ -124,8 +134,9 @@ def _validate_mod_id_tuple(value: Any, *, field_name: str, max_items: int) -> tu
     seen: set[str] = set()
     for item in value:
         safe = sanitize_mod_id(item)
-        if safe not in seen:
-            seen.add(safe)
+        folded = safe.casefold()
+        if folded not in seen:
+            seen.add(folded)
             validated.append(safe)
     return tuple(validated)
 
@@ -451,8 +462,11 @@ class ModCatalogEntry(BaseModel):
     def _validate_release_api_url(self) -> ModCatalogEntry:
         _validate_release_api_for_tier(self.tier, self.release_api_url)
         _validate_page_url_for_tier(self.tier, self.page_url)
-        if self.id in self.pair_with:
+        self_folded = self.id.casefold()
+        if any(mid.casefold() == self_folded for mid in self.pair_with):
             raise ValueError("pair_with must not reference the mod itself")
+        if any(mid.casefold() == self_folded for mid in self.requires):
+            raise ValueError("requires must not reference the mod itself")
         return self
 
     def to_public_dict(self) -> dict[str, object]:

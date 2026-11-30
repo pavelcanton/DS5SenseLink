@@ -737,28 +737,34 @@ class TestCurated2025To2026CatalogsAndRequires:
         pub = legacy.to_public_dict()
         assert pub["id"] == "pnp_demo_mod" and pub["what_it_adds"] == [] and pub["pair_with"] == []
 
-        # 2. Valid explicit fields, None-to-empty-tuple normalization & pair_with deduplication
+        # 2. Valid explicit fields, None-to-empty-tuple & case-insensitive pair_with deduplication
         rich = ModCatalogEntry.model_validate(
             _sample_mod_dict(
                 recommended=True, recommended_label="⭐ Рекомендуем", role="ps_icons",
                 summary_ru="Меняет иконки.", what_it_adds=None, community_review="Хорошие отзывы.",
-                connection_req="USB или Bluetooth", pair_with=["m_a", "m_b", "m_a"],
+                connection_req="USB или Bluetooth", pair_with=["m_a", "m_b", "M_A"],
             )
         )
         assert rich.what_it_adds == () and rich.pair_with == ("m_a", "m_b")
         assert ModCatalogEntry.model_validate(_sample_mod_dict(pair_with=None)).pair_with == ()
 
-        # 3. Fail-closed rejections across all v0.6.1 fields
+        # 3. Fail-closed rejections across all v0.6.1 fields (incl. BiDi/ZWSP, case self-ref, pad)
         bad_cases: tuple[dict[str, object], ...] = (
             {"recommended": 1}, {"recommended": "true"}, {"recommended": None},
             {"recommended_label": 123}, {"recommended_label": "a" * 97},
+            {"recommended_label": " " * 100 + "a"}, {"recommended_label": "ok\u2066x"},
             {"recommended_label": "bad\x00lbl"}, {"role": "unknown_role"}, {"role": 42},
-            {"summary_ru": "x" * 401}, {"summary_ru": "bad\x07sum"},
+            {"summary_ru": "x" * 401}, {"summary_ru": " " * 405 + "a"},
+            {"summary_ru": "ok\u202etext"}, {"summary_ru": "bad\x07sum"},
             {"what_it_adds": "not-a-list"}, {"what_it_adds": ["   "]},
+            {"what_it_adds": ["\u200b"]}, {"what_it_adds": ["ok\ufeff"]},
             {"what_it_adds": [f"b{i}" for i in range(13)]}, {"what_it_adds": ["z" * 181]},
-            {"community_review": "r" * 601}, {"connection_req": "c" * 241},
+            {"community_review": "r" * 601}, {"community_review": "ok\u200fy"},
+            {"connection_req": "c" * 241}, {"connection_req": "ok\u061cz"},
             {"pair_with": "not-a-list"}, {"pair_with": ["../evil"]}, {"pair_with": ["CON"]},
             {"pair_with": [f"p{i}" for i in range(17)]}, {"pair_with": ["pnp_demo_mod"]},
+            {"pair_with": ["PNP_DEMO_MOD"]}, {"requires": ["pnp_demo_mod"]},
+            {"requires": ["PNP_DEMO_MOD"]},
         )
         for overrides in bad_cases:
             with pytest.raises(ValidationError):
