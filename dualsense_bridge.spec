@@ -166,11 +166,21 @@ def _allow_aiohttp_submodule(name: str) -> bool:
     return "pytest_plugin" not in parts and "test_utils" not in parts
 
 
+def _allow_pydantic_submodule(name: str) -> bool:
+    parts = name.split(".")
+    return "v1" not in parts and "mypy" not in parts
+
+
+def _keep_bundle_data(entry: tuple[str, str, str]) -> bool:
+    dest = entry[0].replace("\\", "/")
+    return dest != "tzdata" and not dest.startswith("tzdata/") and "/tzdata/" not in dest
+
+
 HIDDEN_IMPORTS = sorted(
     {
         *collect_submodules("dualsense_bridge"),
         *collect_submodules("aiohttp", filter=_allow_aiohttp_submodule),
-        *collect_submodules("pydantic"),
+        *collect_submodules("pydantic", filter=_allow_pydantic_submodule),
         "aiohappyeyeballs",
         "aiosignal",
         "annotated_types",
@@ -188,6 +198,26 @@ HIDDEN_IMPORTS = sorted(
     }
 )
 
+# Keep stdlib `zoneinfo` (required by pydantic); strip unused tzdata/tooling/legacy submodules.
+EXCLUDES = [
+    "PIL",
+    "_pyrepl",
+    "distutils",
+    "doctest",
+    "mypy",
+    "pkg_resources",
+    "pydantic.mypy",
+    "pydantic.v1",
+    "pydoc",
+    "pytest",
+    "ruff",
+    "setuptools",
+    "test",
+    "tkinter",
+    "tzdata",
+    "unittest",
+]
+
 a = Analysis(  # noqa: F821
     [str(PKG_DIR / "__main__.py")],
     pathex=[str(SRC_DIR)],
@@ -197,10 +227,11 @@ a = Analysis(  # noqa: F821
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["PIL", "mypy", "pytest", "ruff", "test", "tkinter", "unittest"],
+    excludes=EXCLUDES,
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
+a.datas[:] = [entry for entry in a.datas if _keep_bundle_data(entry)]
 
 pyz = PYZ(a.pure)  # noqa: F821
 
