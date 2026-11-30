@@ -71,9 +71,17 @@ def _read_hid_caps(handle: int, hid: ctypes.WinDLL) -> _HidpCaps | None:
         hid.HidD_FreePreparsedData(preparsed)
 
 
+def _is_known_non_sony_hid_path(path: str) -> bool:
+    """Fast-skip real non-Sony USB/BT HID paths without skipping synthetic test paths."""
+    low = path.lower()
+    return ("vid_" in low or "vid&" in low) and "054c" not in low
+
+
 def _query_hid_device_info(
     path: str, hid: ctypes.WinDLL, kernel32: ctypes.WinDLL
 ) -> DeviceInfo | None:
+    if _is_known_non_sony_hid_path(path):
+        return None
     handle = kernel32.CreateFileW(
         path, 0, _FILE_SHARE_READ | _FILE_SHARE_WRITE, None, _OPEN_EXISTING, 0, None
     )

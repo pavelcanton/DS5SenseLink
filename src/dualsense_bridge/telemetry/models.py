@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from dualsense_bridge.protocol.reports import OutputCommand
@@ -38,30 +38,56 @@ _FRAME_BOOL_FIELDS: tuple[str, ...] = (
 )
 
 
+_ISF = math.isfinite
+_COPYSIGN = math.copysign
+
+
 def _coerce_finite(value: Any) -> float | None:
+    t = type(value)
+    if t is float:
+        return (0.0 if value == 0.0 else value) if _ISF(value) else None
+    if t is int:
+        try:
+            f = float(value)
+        except OverflowError:
+            return None
+        return 0.0 if f == 0.0 else f
     if isinstance(value, bool):
         return None
     try:
         f = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(f):
+    if not _ISF(f):
         return None
     return 0.0 if f == 0.0 else f
 
 
 def finite_float(value: Any, default: Any = 0.0) -> float:
     """Sanitize NaN/Inf/-0.0/bool/overflow telemetry values into safe finite floats."""
-    safe_default = _coerce_finite(default)
-    fallback = safe_default if safe_default is not None else 0.0
+    if type(value) is float and _ISF(value):
+        return 0.0 if value == 0.0 else value
     clean = _coerce_finite(value)
-    return clean if clean is not None else fallback
+    if clean is not None:
+        return clean
+    if type(default) is float and _ISF(default):
+        return 0.0 if default == 0.0 else default
+    safe_default = _coerce_finite(default)
+    return safe_default if safe_default is not None else 0.0
 
 
 def clamp_unit(value: Any) -> float:
     """Clamp a finite float into [0.0, 1.0] with -0.0 normalized to +0.0."""
-    val = finite_float(value, 0.0)
-    return 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else val)
+    if type(value) is float:
+        if 0.0 < value < 1.0:
+            return value
+        if _ISF(value):
+            return 0.0 if value <= 0.0 else 1.0
+        return 0.0
+    val = _coerce_finite(value)
+    if val is None or val <= 0.0:
+        return 0.0
+    return 1.0 if val >= 1.0 else val
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,24 +114,93 @@ class TelemetryFrame:
     impact_g: float = 0.0
     format_tag: str = ""
 
+    def _sanitize_non_neg_fields(self) -> None:
+        setter, isf, cs = object.__setattr__, _ISF, _COPYSIGN
+        v: Any = self.speed_kmh
+        if not (type(v) is float and ((v > 0.0 and isf(v)) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            c = max(0.0, finite_float(v, 0.0))
+            setter(self, "speed_kmh", 0.0 if c == 0.0 else c)
+        v = self.rpm
+        if not (type(v) is float and ((v > 0.0 and isf(v)) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            c = max(0.0, finite_float(v, 0.0))
+            setter(self, "rpm", 0.0 if c == 0.0 else c)
+        v = self.max_rpm
+        if not (type(v) is float and ((v > 0.0 and isf(v)) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            c = max(0.0, finite_float(v, 8000.0))
+            setter(self, "max_rpm", 0.0 if c == 0.0 else c)
+        v = self.impact_g
+        if not (type(v) is float and ((v > 0.0 and isf(v)) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            c = max(0.0, finite_float(v, 0.0))
+            setter(self, "impact_g", 0.0 if c == 0.0 else c)
+
+    def _sanitize_unit_fields(self) -> None:
+        setter, cs = object.__setattr__, _COPYSIGN
+        v: Any = self.throttle
+        if not (type(v) is float and ((0.0 < v <= 1.0) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            setter(self, "throttle", clamp_unit(v))
+        v = self.brake
+        if not (type(v) is float and ((0.0 < v <= 1.0) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            setter(self, "brake", clamp_unit(v))
+        v = self.brake_pressure
+        if not (type(v) is float and ((0.0 < v <= 1.0) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            setter(self, "brake_pressure", clamp_unit(v))
+        v = self.wheel_slip_front
+        if not (type(v) is float and ((0.0 < v <= 1.0) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            setter(self, "wheel_slip_front", clamp_unit(v))
+        v = self.wheel_slip_rear
+        if not (type(v) is float and ((0.0 < v <= 1.0) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            setter(self, "wheel_slip_rear", clamp_unit(v))
+        v = self.kerb_vibration
+        if not (type(v) is float and ((0.0 < v <= 1.0) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            setter(self, "kerb_vibration", clamp_unit(v))
+        v = self.abs_vibration
+        if not (type(v) is float and ((0.0 < v <= 1.0) or (v == 0.0 and cs(1.0, v) > 0.0))):
+            setter(self, "abs_vibration", clamp_unit(v))
+
     def __post_init__(self) -> None:
         if not isinstance(self.source, str) or self.source not in VALID_TELEMETRY_SOURCES:
             raise ValueError(f"Invalid telemetry source: {self.source!r}")
-        if not isinstance(self.format_tag, str):
+        if type(self.format_tag) is not str and not isinstance(self.format_tag, str):
             raise TypeError(f"format_tag must be str, got {type(self.format_tag).__name__}")
-        if isinstance(self.gear, bool) or not isinstance(self.gear, int):
+        if type(self.gear) is not int and (
+            isinstance(self.gear, bool) or not isinstance(self.gear, int)
+        ):
             raise TypeError(f"gear must be int (not bool), got {type(self.gear).__name__}")
-        for flag_name in _FRAME_BOOL_FIELDS:
-            if not isinstance(getattr(self, flag_name), bool):
-                raise TypeError(f"{flag_name} must be bool")
-        for field_name, default in _FRAME_NON_NEG_FLOATS:
-            val = max(0.0, finite_float(getattr(self, field_name), default))
-            object.__setattr__(self, field_name, 0.0 if val == 0.0 else val)
-        for field_name in _FRAME_UNIT_FLOATS:
-            object.__setattr__(self, field_name, clamp_unit(getattr(self, field_name)))
+        if (
+            type(self.is_race_on) is not bool
+            or type(self.abs_active) is not bool
+            or type(self.tc_active) is not bool
+            or type(self.handbrake) is not bool
+            or type(self.shift_light) is not bool
+        ):
+            for flag_name in _FRAME_BOOL_FIELDS:
+                if not isinstance(getattr(self, flag_name), bool):
+                    raise TypeError(f"{flag_name} must be bool")
+        self._sanitize_non_neg_fields()
+        self._sanitize_unit_fields()
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        return {
+            "source": self.source,
+            "is_race_on": self.is_race_on,
+            "speed_kmh": self.speed_kmh,
+            "rpm": self.rpm,
+            "max_rpm": self.max_rpm,
+            "gear": self.gear,
+            "throttle": self.throttle,
+            "brake": self.brake,
+            "brake_pressure": self.brake_pressure,
+            "abs_active": self.abs_active,
+            "tc_active": self.tc_active,
+            "handbrake": self.handbrake,
+            "shift_light": self.shift_light,
+            "wheel_slip_front": self.wheel_slip_front,
+            "wheel_slip_rear": self.wheel_slip_rear,
+            "kerb_vibration": self.kerb_vibration,
+            "abs_vibration": self.abs_vibration,
+            "impact_g": self.impact_g,
+            "format_tag": self.format_tag,
+        }
 
 
 def _compute_rpm_lightbar(frame: TelemetryFrame) -> tuple[int, int, int]:

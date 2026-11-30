@@ -58,6 +58,8 @@ _FILE_MAP_READ, _ABSENT_SHM_PROBE_INTERVAL_S = 0x0004, 0.5
 _MAX_WIN32_SHM_SIZE, _MAX_UDP_DRAIN_CAP = 16 * 1024 * 1024, 1024
 _MIN_POLL_HZ, _MAX_POLL_HZ, _DEFAULT_SHM_STALE_TIMEOUT_S = 10.0, 240.0, 2.0
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_ORIG_STRING_AT = ctypes.string_at
+_SHM_UNCHANGED: object = object()
 _WSAEMSGSIZE_ERRNOS = frozenset(
     {10040, getattr(errno, "WSAEMSGSIZE", -1), getattr(errno, "EMSGSIZE", -1)} - {-1}
 )
@@ -258,7 +260,41 @@ class _PersistentWin32ShmView:
         self._seqlock_slice, self._lock = seqlock_slice, threading.Lock()
         self._handle: int | None = None
         self._view: int | None = None
+        self._counter_addr: int = 0
+        self._c_i32: ctypes.c_int32 | None = None
+        self._c_i32_off4: ctypes.c_int32 | None = None
+        self._c_scs: tuple[ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_uint64] | None = None
         self._next_probe_at, self._last_read_reason = 0.0, ""
+
+    def _bind_counter_views_locked(self, view: int) -> None:
+        self._counter_addr = view
+        self._c_i32 = ctypes.c_int32.from_address(view) if self._seqlock_slice == (0, 4) else None
+        self._c_i32_off4 = (
+            ctypes.c_int32.from_address(view + 4)
+            if self._seqlock_slice is None and self._size >= 8
+            else None
+        )
+        self._c_scs = (
+            (
+                ctypes.c_ubyte.from_address(view),
+                ctypes.c_ubyte.from_address(view + 4),
+                ctypes.c_uint64.from_address(view + 8),
+            )
+            if self._seqlock_slice == (8, 16)
+            else None
+        )
+
+    def _is_counter_unchanged_locked(
+        self, view: int, expected_counter: int, *, scs_active_check: bool
+    ) -> bool:
+        if self._counter_addr != view:
+            self._bind_counter_views_locked(view)
+        if self._seqlock_slice == (0, 4) and self._c_i32 is not None:
+            return self._c_i32.value == expected_counter
+        if scs_active_check and self._seqlock_slice == (8, 16) and self._c_scs is not None:
+            b0, b4, u64 = self._c_scs
+            return b0.value != 0 and b4.value == 0 and u64.value == expected_counter
+        return False
 
     @property
     def is_mapped(self) -> bool:
@@ -326,12 +362,67 @@ class _PersistentWin32ShmView:
                 self._close_locked(defer_probe=True, now=ts)
                 return None
 
+    def read_if_changed(
+        self,
+        expected_counter: int,
+        *,
+        scs_active_check: bool = False,
+        now: float | None = None,
+    ) -> bytes | object | None:
+        """Zero-copy SHM counter pre-check; runs full seqlock copy when counter advances."""
+        ts_override = _validate_finite_real(now, "now") if now is not None else None
+        if sys.platform != "win32":
+            return None
+        ts = time.monotonic() if ts_override is None else ts_override
+        with self._lock:
+            self._last_read_reason = ""
+            try:
+                view = self._ensure_view_locked(ts)
+                if view is None:
+                    return None
+                if ctypes.string_at is _ORIG_STRING_AT and self._is_counter_unchanged_locked(
+                    view, expected_counter, scs_active_check=scs_active_check
+                ):
+                    return _SHM_UNCHANGED
+                return self._read_view_bytes_locked(view)
+            except (OSError, ValueError, ctypes.ArgumentError) as exc:
+                logger.debug("Persistent SHM read error for %s: %s", self._name, exc)
+                self._close_locked(defer_probe=True, now=ts)
+                return None
+
+    def read_i32_off4(self) -> int | None:
+        """Read int32 at offset 4 zero-copy when mapped (used by AC graphics status)."""
+        if sys.platform != "win32":
+            return None
+        ts = time.monotonic()
+        with self._lock:
+            self._last_read_reason = ""
+            try:
+                view = self._ensure_view_locked(ts)
+                if view is None:
+                    return None
+                if ctypes.string_at is _ORIG_STRING_AT:
+                    if self._counter_addr != view:
+                        self._bind_counter_views_locked(view)
+                    if self._c_i32_off4 is not None:
+                        return int(self._c_i32_off4.value)
+                raw = self._read_view_bytes_locked(view)
+                if raw is None or len(raw) < 8:
+                    return None
+                return int.from_bytes(raw[4:8], "little", signed=True)
+            except (OSError, ValueError, ctypes.ArgumentError) as exc:
+                logger.debug("Persistent SHM read error for %s: %s", self._name, exc)
+                self._close_locked(defer_probe=True, now=ts)
+                return None
+
     def _close_locked(self, *, defer_probe: bool = False, now: float | None = None) -> None:
         ts = (time.monotonic() if now is None else now) if defer_probe else 0.0
         self._next_probe_at = (ts + self._absent_probe_interval_s) if defer_probe else 0.0
         self._last_read_reason = ""
         view, handle = self._view, self._handle
         self._view = self._handle = None
+        self._counter_addr = 0
+        self._c_i32 = self._c_i32_off4 = self._c_scs = None
         if sys.platform != "win32" or (view is None and handle is None):
             return
         try:
@@ -357,9 +448,10 @@ def drain_udp_socket(sock: socket.socket, max_packets: int = MAX_UDP_DRAIN_PER_T
         raise ValueError("max_packets must be a positive int")
     limit = min(max_packets, _MAX_UDP_DRAIN_CAP)
     packets: list[bytes] = []
+    recv_fn = getattr(sock, "recv", None)
     for _ in range(limit):
         try:
-            data, _addr = sock.recvfrom(4096)
+            data = recv_fn(4096) if recv_fn is not None else sock.recvfrom(4096)[0]
         except BlockingIOError:
             break
         except OSError as exc:
@@ -719,6 +811,9 @@ class TelemetryManager:
     def _is_ac_graphics_paused(self, src: str) -> bool:
         if src != "ac_acc":
             return False
+        if self._use_persistent_shm:
+            status = self._shm_views["ac_acc_graphics"].read_i32_off4()
+            return status is not None and status != AC_STATUS_LIVE
         raw = self._read_sim_shm("ac_acc_graphics", AC_GRAPHICS_SHM_NAME, AC_GRAPHICS_MIN_LEN)
         if raw is None or len(raw) < AC_GRAPHICS_MIN_LEN:
             return False
@@ -732,7 +827,21 @@ class TelemetryManager:
     def _poll_ac_source(
         self, src: str, shm_name: str, parser: Callable[[bytes], TelemetryFrame | None]
     ) -> TelemetryFrame | None:
-        raw = self._read_sim_shm(src, shm_name)
+        last_pkt = self._last_ac_pkt_id[src]
+        raw_or_same: bytes | object | None = (
+            self._shm_views[src].read_if_changed(last_pkt)
+            if (self._use_persistent_shm and last_pkt > 0)
+            else self._read_sim_shm(src, shm_name)
+        )
+        if raw_or_same is _SHM_UNCHANGED:
+            if self._is_ac_graphics_paused(src):
+                return self._deactivate_ac(src)
+            active = src in self._last_shm_advance_ts
+            if active and not self._is_shm_stale(src):
+                return None
+            self._close_persistent_shm(src)
+            return self._make_ac_pause_frame(src, reset_pkt_id=False) if active else None
+        raw = raw_or_same if isinstance(raw_or_same, bytes) else None
         if raw is None and self._is_transient_shm_skip(src):
             if self._is_shm_stale(src):
                 self._close_persistent_shm(src)
@@ -743,7 +852,7 @@ class TelemetryManager:
         pkt_id = int.from_bytes(raw[:4], "little", signed=True)
         if pkt_id <= 0 or self._is_ac_graphics_paused(src):
             return self._deactivate_ac(src)
-        if pkt_id == self._last_ac_pkt_id[src]:
+        if pkt_id == last_pkt:
             active = src in self._last_shm_advance_ts
             if active and not self._is_shm_stale(src):
                 return None
@@ -777,7 +886,14 @@ class TelemetryManager:
         return None
 
     def _poll_scs_shm(self) -> TelemetryFrame | None:
-        raw = self._read_sim_shm("scs", SCS_SHM_NAME, SCS_SHM_READ_LEN)
+        raw_or_same: bytes | object | None = (
+            self._shm_views["scs"].read_if_changed(self._last_scs_time, scs_active_check=True)
+            if (self._use_persistent_shm and self._scs_active and self._last_scs_time >= 0)
+            else self._read_sim_shm("scs", SCS_SHM_NAME, SCS_SHM_READ_LEN)
+        )
+        if raw_or_same is _SHM_UNCHANGED:
+            return self._clear_scs_active(reset_time=False) if self._is_shm_stale("scs") else None
+        raw = raw_or_same if isinstance(raw_or_same, bytes) else None
         if raw is None and self._is_transient_shm_skip("scs"):
             if self._scs_active and self._is_shm_stale("scs"):
                 return self._clear_scs_active(reset_time=False)
