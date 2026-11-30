@@ -494,7 +494,7 @@ class LiveAudioHapticsWorker:
                 offset, stalls = offset + min(wrote, total - offset), 0
             else:
                 stalls += 1
-                if stalls >= _USB_WRITE_MAX_RETRIES:
+                if getattr(usb_render, "event_driven", False) or stalls >= _USB_WRITE_MAX_RETRIES:
                     break
                 time.sleep(0.002)
         if offset < total:

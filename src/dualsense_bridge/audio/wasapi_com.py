@@ -109,8 +109,9 @@ AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000
 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000
 # Loopback capture flags: AUTOCONVERTPCM | SRC_DEFAULT_QUALITY | EVENTCALLBACK | LOOPBACK
 WASAPI_LOOPBACK_CAPTURE_FLAGS = 0x88060000
-# Render MUST NOT set AUTOCONVERTPCM (would risk silent stereo downmix of 4-ch VCM!)
-WASAPI_RENDER_FLAGS = 0x00000000
+# Render uses EVENTCALLBACK (NEVER AUTOCONVERTPCM — would risk silent stereo downmix of 4-ch VCM!)
+WASAPI_RENDER_FLAGS = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+WASAPI_RENDER_LEGACY_FLAGS = 0x00000000
 AUDCLNT_BUFFERFLAGS_SILENT = 0x00000002
 
 WAVE_FORMAT_PCM = 0x0001
@@ -152,6 +153,9 @@ IID_IMMDEVICE_ENUMERATOR = make_guid(
 )
 IID_IAUDIO_CLIENT = make_guid(
     0x1CB9AD4C, 0xDBFA, 0x4C32, (0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2)
+)
+IID_IAUDIO_CLIENT3 = make_guid(
+    0x7ED4EE07, 0x8E67, 0x4CD4, (0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42)
 )
 IID_IAUDIO_CAPTURE_CLIENT = make_guid(
     0xC8ADBD64, 0xE71E, 0x48A0, (0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17)
@@ -706,6 +710,67 @@ def _init_wasapi_client(
     )
     if _hr_failed(hr):
         _raise_wasapi_hr("IAudioClient::Initialize", hr)
+
+
+def _select_ac3_period(def_p: int, fund_p: int, min_p: int, max_p: int) -> int:
+    period = min_p
+    if fund_p > 0 and period % fund_p != 0:
+        aligned = period + (fund_p - (period % fund_p))
+        if max_p == 0 or aligned <= max_p:
+            return aligned
+        return def_p if def_p > 0 else period
+    return period
+
+
+def _try_init_wasapi_client3(client_ptr: int, stream_flags: int, fmt_ptr: Any) -> int | None:
+    """Opt-in IAudioClient3 low-latency render init (slots 18/20); returns period frames or None."""
+    if stream_flags & AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM:
+        raise ValueError("IAudioClient3 render must never set AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM")
+    ac3_out = ctypes.c_void_p()
+    try:
+        qi_fn = _vtable_func(
+            client_ptr, 0, ctypes.c_long, ctypes.POINTER(ComGuid), ctypes.POINTER(ctypes.c_void_p)
+        )
+        hr_qi = int(qi_fn(client_ptr, ctypes.byref(IID_IAUDIO_CLIENT3), ctypes.byref(ac3_out)))
+    except OSError:
+        return None
+    if _hr_failed(hr_qi) or not ac3_out.value:
+        com_release(int(ac3_out.value) if ac3_out.value else None)
+        return None
+    ac3_ptr = int(ac3_out.value)
+    try:
+        u32p = ctypes.POINTER(wintypes.UINT)
+        get_per = _vtable_func(ac3_ptr, 18, ctypes.c_long, ctypes.c_void_p, u32p, u32p, u32p, u32p)
+        def_p, fund_p, min_p, max_p = (
+            wintypes.UINT(0), wintypes.UINT(0), wintypes.UINT(0), wintypes.UINT(0)
+        )
+        hr_per = int(
+            get_per(
+                ac3_ptr, fmt_ptr, ctypes.byref(def_p), ctypes.byref(fund_p),
+                ctypes.byref(min_p), ctypes.byref(max_p),
+            )
+        )
+        if _hr_failed(hr_per) or min_p.value == 0:
+            return None
+        period = _select_ac3_period(
+            int(def_p.value), int(fund_p.value), int(min_p.value), int(max_p.value)
+        )
+        init3 = _vtable_func(
+            ac3_ptr, 20, ctypes.c_long, wintypes.DWORD, wintypes.UINT,
+            ctypes.c_void_p, ctypes.c_void_p,
+        )
+        hr_init = int(init3(ac3_ptr, stream_flags, period, fmt_ptr, None))
+        if _hr_failed(hr_init):
+            if (hr_init & 0xFFFFFFFF) in _INVALIDATED_HRESULTS:
+                _raise_wasapi_hr("IAudioClient3::InitializeSharedAudioStream", hr_init)
+            return None
+        return period
+    except OSError as exc:
+        if isinstance(exc, WasapiDeviceInvalidatedError):
+            raise
+        return None
+    finally:
+        com_release(ac3_ptr)
 
 
 def enter_pro_audio_mmcss() -> int | None:

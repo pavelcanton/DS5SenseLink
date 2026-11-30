@@ -45,6 +45,7 @@ from dualsense_bridge.audio.wasapi_com import (
     E_RENDER,
     IID_IAUDIO_CAPTURE_CLIENT,
     IID_IAUDIO_CLIENT,
+    IID_IAUDIO_CLIENT3,
     IID_IAUDIO_RENDER_CLIENT,
     IID_IMMDEVICE_ENUMERATOR,
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
@@ -59,6 +60,7 @@ from dualsense_bridge.audio.wasapi_com import (
     WAIT_OBJECT_0,
     WASAPI_LOOPBACK_CAPTURE_FLAGS,
     WASAPI_RENDER_FLAGS,
+    WASAPI_RENDER_LEGACY_FLAGS,
     WAVE_FORMAT_EXTENSIBLE,
     WAVE_FORMAT_IEEE_FLOAT,
     WAVE_FORMAT_PCM,
@@ -85,6 +87,7 @@ from dualsense_bridge.audio.wasapi_com import (
     _raise_wasapi_hr,
     _read_capture_stereo_frames,
     _read_capture_stereo_planar,
+    _try_init_wasapi_client3,
     _vtable_func,
     build_capture_float32_format,
     com_release,
@@ -472,10 +475,14 @@ class Win32WasapiDualSenseRender:
 
     def __init__(self) -> None:
         self._ole32: Any = None
+        self._k32: Any = None
         self._client: int | None = None
         self._render: int | None = None
+        self._event: int | None = None
         self._fmt: WasapiRenderFormat | None = None
         self._buf_frames: int = 0
+        self._period_frames: int = 0
+        self._event_driven: bool = False
         self._endpoint_name: str = ""
         self._co_init = False
         self._co_init_tid: int | None = None
@@ -501,6 +508,16 @@ class Win32WasapiDualSenseRender:
     def buffer_frames(self) -> int:
         """Return native WASAPI render ring-buffer capacity in frames."""
         return self._buf_frames
+
+    @property
+    def period_frames(self) -> int:
+        """Return negotiated IAudioClient3 engine period in frames (0 on IAudioClient)."""
+        return self._period_frames
+
+    @property
+    def event_driven(self) -> bool:
+        """Return True when the render sink uses WASAPI EVENTCALLBACK pacing."""
+        return self._event_driven
 
     @staticmethod
     def _resolve_render_vtable(client_ptr: int, render_ptr: int) -> tuple[Any, Any, Any]:
@@ -533,15 +550,78 @@ class Win32WasapiDualSenseRender:
             _raise_wasapi_hr("IMMDeviceEnumerator::GetDevice", hr_dev)
         return int(dev_ptr.value)
 
+    def _attach_render_event(self, client_ptr: int) -> int:
+        if self._k32 is None:
+            self._k32 = _bind_kernel32_events()
+        evt = int(self._k32.CreateEventW(None, False, False, None) or 0)
+        if not evt:
+            raise OSError("Failed to create WASAPI render event handle")
+        try:
+            set_evt = _vtable_func(client_ptr, 13, ctypes.c_long, ctypes.c_void_p)
+            hr_evt = int(set_evt(client_ptr, evt))
+            if _hr_failed(hr_evt):
+                _raise_wasapi_hr("DualSense SetEventHandle", hr_evt)
+            return evt
+        except BaseException:
+            self._k32.CloseHandle(evt)
+            raise
+
+    def _init_render_client(
+        self, dev_ptr: int, client_ptr: int, mix_ptr_val: int
+    ) -> tuple[int, int | None, int, bool]:
+        cur: int = client_ptr
+        owned: int | None = client_ptr
+        try:
+            period = _try_init_wasapi_client3(cur, WASAPI_RENDER_FLAGS, mix_ptr_val)
+            if period is not None:
+                try:
+                    evt = self._attach_render_event(cur)
+                    owned = None
+                    return cur, evt, period, True
+                except OSError as exc:
+                    if isinstance(exc, WasapiDeviceInvalidatedError):
+                        raise
+                    owned = None
+                    com_release(cur)
+                    cur = _activate_audio_client(dev_ptr)
+                    owned = cur
+            try:
+                _init_wasapi_client(cur, WASAPI_RENDER_FLAGS, mix_ptr_val, duration_100ns=0)
+                evt = self._attach_render_event(cur)
+                owned = None
+                return cur, evt, 0, True
+            except OSError as exc:
+                if isinstance(exc, WasapiDeviceInvalidatedError):
+                    raise
+                logger.debug("Event-driven WASAPI render fallback to legacy: %s", exc)
+            owned = None
+            com_release(cur)
+            cur = _activate_audio_client(dev_ptr)
+            owned = cur
+            _init_wasapi_client(
+                cur, WASAPI_RENDER_LEGACY_FLAGS, mix_ptr_val, duration_100ns=200_000
+            )
+            owned = None
+            return cur, None, 0, False
+        except BaseException:
+            com_release(owned)
+            raise
+
     def _open_candidate_device(
         self, enum_ptr: int, ep: WasapiEndpointDescriptor
     ) -> WasapiRenderFormat:
-        dev_ptr = mix_ptr_val = client_ptr = render_ptr = None
+        dev_ptr = mix_ptr_val = client_ptr = render_ptr = render_evt = None
         try:
             dev_ptr = self._get_device_ptr(enum_ptr, ep.endpoint_id)
-            client_ptr = _activate_audio_client(dev_ptr)
-            mix_ptr_val, fmt = _extract_mix_format(client_ptr, self._ole32)
-            _init_wasapi_client(client_ptr, WASAPI_RENDER_FLAGS, mix_ptr_val)
+            raw_client = _activate_audio_client(dev_ptr)
+            try:
+                mix_ptr_val, fmt = _extract_mix_format(raw_client, self._ole32)
+            except BaseException:
+                com_release(raw_client)
+                raise
+            client_ptr, render_evt, period, ev_mode = self._init_render_client(
+                dev_ptr, raw_client, mix_ptr_val
+            )
             buf_sz = wintypes.UINT(0)
             hr_sz = int(
                 _vtable_func(client_ptr, 4, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
@@ -557,15 +637,20 @@ class Win32WasapiDualSenseRender:
                 _raise_wasapi_hr("DualSense render Start", hr_start)
             self._endpoint_name = ep.friendly_name or ep.endpoint_id
             self._client, self._render, self._fmt = client_ptr, render_ptr, fmt
+            self._event, self._period_frames, self._event_driven = render_evt, period, ev_mode
             self._buf_frames = int(buf_sz.value)
             self._fn_get_pad, self._fn_get_buf, self._fn_rel_buf = fns
-            client_ptr = render_ptr = None
+            client_ptr = render_ptr = render_evt = None
             return fmt
         except BaseException:
             try:
-                com_release(render_ptr)
+                try:
+                    com_release(render_ptr)
+                finally:
+                    com_release(client_ptr)
             finally:
-                com_release(client_ptr)
+                if render_evt and self._k32:
+                    self._k32.CloseHandle(render_evt)
             raise
         finally:
             try:
@@ -604,6 +689,7 @@ class Win32WasapiDualSenseRender:
     def open(self) -> WasapiRenderFormat:
         self.close()
         self._ole32 = _load_ole32()
+        self._k32 = _bind_kernel32_events()
         self._co_init = _co_init_mta(self._ole32)
         self._co_init_tid = threading.get_ident() if self._co_init else None
         enum_ptr: int | None = None
@@ -618,6 +704,28 @@ class Win32WasapiDualSenseRender:
             self.close()
             raise
 
+    def _acquire_render_avail_frames(self, requested_frames: int) -> int:
+        padding = wintypes.UINT(0)
+        hr_pad = int(self._fn_get_pad(self._client, ctypes.byref(padding)))
+        if _hr_failed(hr_pad):
+            _raise_wasapi_hr("DualSense GetCurrentPadding", hr_pad)
+        max_pad = (
+            min(self._buf_frames, max(2 * self._period_frames, 480))
+            if self._event_driven
+            else self._buf_frames
+        )
+        avail = max(0, max_pad - int(padding.value))
+        if avail <= 0 and self._event and self._k32:
+            sr = self._fmt.sample_rate if self._fmt else 48_000
+            p_ms = round((self._period_frames * 1000.0) / sr) if self._period_frames > 0 else 10
+            wait_ms = max(2, min(20, p_ms))
+            if int(self._k32.WaitForSingleObject(self._event, wait_ms)) == WAIT_OBJECT_0:
+                hr_pad = int(self._fn_get_pad(self._client, ctypes.byref(padding)))
+                if _hr_failed(hr_pad):
+                    _raise_wasapi_hr("DualSense GetCurrentPadding", hr_pad)
+                avail = max(0, max_pad - int(padding.value))
+        return min(avail, requested_frames)
+
     def write_frames_planar(self, vcm_l: list[float], vcm_r: list[float]) -> int:
         """Zero-tuple float32 VCM-only write path (speaker_gain == 0.0)."""
         if (
@@ -630,12 +738,7 @@ class Win32WasapiDualSenseRender:
             return 0
         if self._fn_get_pad is None or self._fn_get_buf is None or self._fn_rel_buf is None:
             self._bind_render_vtable()
-        padding = wintypes.UINT(0)
-        hr_pad = int(self._fn_get_pad(self._client, ctypes.byref(padding)))
-        if _hr_failed(hr_pad):
-            _raise_wasapi_hr("DualSense GetCurrentPadding", hr_pad)
-        avail = max(0, self._buf_frames - int(padding.value))
-        to_write = min(avail, len(vcm_l), len(vcm_r))
+        to_write = self._acquire_render_avail_frames(min(len(vcm_l), len(vcm_r)))
         if to_write <= 0:
             return 0
         data_ptr = ctypes.c_void_p()
@@ -666,12 +769,7 @@ class Win32WasapiDualSenseRender:
             return 0
         if self._fn_get_pad is None or self._fn_get_buf is None or self._fn_rel_buf is None:
             self._bind_render_vtable()
-        padding = wintypes.UINT(0)
-        hr_pad = int(self._fn_get_pad(self._client, ctypes.byref(padding)))
-        if _hr_failed(hr_pad):
-            _raise_wasapi_hr("DualSense GetCurrentPadding", hr_pad)
-        avail = max(0, self._buf_frames - int(padding.value))
-        to_write = min(avail, len(vcm_frames), len(stereo_frames))
+        to_write = self._acquire_render_avail_frames(min(len(vcm_frames), len(stereo_frames)))
         if to_write <= 0:
             return 0
         data_ptr = ctypes.c_void_p()
@@ -704,16 +802,22 @@ class Win32WasapiDualSenseRender:
         client, render = self._client, self._render
         self._client = self._render = None
         self._fmt = None
-        self._buf_frames = 0
+        self._buf_frames = self._period_frames = 0
+        self._event_driven = False
         self._fn_get_pad = self._fn_get_buf = self._fn_rel_buf = None
         try:
             _stop_and_release_client(client, render, "DualSense render")
         finally:
-            if self._co_init and self._ole32:
-                co_tid = self._co_init_tid
-                self._co_init = False
-                self._co_init_tid = None
-                _co_uninit_if_same_thread(self._ole32, co_tid, "DualSense render")
+            try:
+                if (evt := self._event) and self._k32:
+                    self._event = None
+                    self._k32.CloseHandle(evt)
+            finally:
+                if self._co_init and self._ole32:
+                    co_tid = self._co_init_tid
+                    self._co_init = False
+                    self._co_init_tid = None
+                    _co_uninit_if_same_thread(self._ole32, co_tid, "DualSense render")
 
 
 # Low-level wasapi_com symbols re-exported here for v0.2 backward compatibility (removal in v0.3).
@@ -740,6 +844,7 @@ __all__ = [
     "E_RENDER",
     "IID_IAUDIO_CAPTURE_CLIENT",
     "IID_IAUDIO_CLIENT",
+    "IID_IAUDIO_CLIENT3",
     "IID_IAUDIO_RENDER_CLIENT",
     "IID_IMMDEVICE_ENUMERATOR",
     "KSDATAFORMAT_SUBTYPE_IEEE_FLOAT",
@@ -754,6 +859,7 @@ __all__ = [
     "WAIT_OBJECT_0",
     "WASAPI_LOOPBACK_CAPTURE_FLAGS",
     "WASAPI_RENDER_FLAGS",
+    "WASAPI_RENDER_LEGACY_FLAGS",
     "WAVE_FORMAT_EXTENSIBLE",
     "WAVE_FORMAT_IEEE_FLOAT",
     "WAVE_FORMAT_PCM",
