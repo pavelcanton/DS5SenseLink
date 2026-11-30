@@ -1233,3 +1233,83 @@ def test_easy_status_startup_conflicts_and_mod_suggestion_freshness(
                 assert s4 is None
 
     asyncio.run(_run())
+
+
+@pytest.mark.e2e
+def test_v061_smart_games_enriched_mods_rdr2_sorting_zero_pii_and_perks(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify v0.6.1 enriched mod guide payloads, RDR2 ordering, perks & Zero-PII."""
+    bundled = ModCatalog()
+    # 1. Plain-Russian perks (0 jargon) + performance_fix fallback branch
+    for mode_perks in _easy_models._PERKS_BY_MODE.values():
+        for txt in mode_perks:
+            assert "Auto-Yield" not in txt and "DSX UDP" not in txt
+    perf_only = ModCatalogEntry(
+        id="perf_fix_demo", name="Perf Fix", tier="github_release", category="Fix",
+        games=("silent_hill_2",), repo="a/b", version="v1.0", license="MIT", stars=1,
+        trust="community", bridge_mode="companion", asset_type="exe",
+        release_api_url="https://api.github.com/repos/a/b/releases/tags/v1.0",
+        page_url="https://github.com/a/b/releases/tag/v1.0", role="performance_fix",
+    )
+    assert any("FPS" in p for p in _easy_models.mod_perks(perf_only))
+    oldkrab = bundled.get("oldkrab_rdr2_dualsense")
+    assert _easy_models.mod_perks(oldkrab) == list(oldkrab.what_it_adds[:3])
+
+    async def _run() -> None:
+        bundled_entries = tuple(bundled.list_entries())
+        async with _open_easy_app(tmp_path, mod_entries=bundled_entries) as (
+            client, _app, _engine, _mgr, _dl, _inst
+        ):
+            game_dir = tmp_path / "SecretUser" / "RDR2"
+            game_dir.mkdir(parents=True)
+            (game_dir / "RDR2.exe").write_bytes(b"MZ")
+            fake_rdr2 = [
+                InstalledGame(
+                    game_id="rdr2", title="Red Dead Redemption 2", launcher="custom",
+                    install_dir=str(game_dir), exe_found="RDR2.exe",
+                    steam_app_id=1174180, passthrough_mode="dsx_udp", profile_id="rdr2_western",
+                ),
+            ]
+            with patch.object(_easy_models, "scan_installed_games", return_value=fake_rdr2):
+                resp = await client.get("/api/easy/games/smart")
+                assert resp.status == 200
+                data = (await resp.json())["data"]
+            _assert_zero_pii_json(data, forbidden_substrings=(str(tmp_path), "SecretUser"))
+            rdr2_mods = data["games"][0]["mods"]
+            ids = [m["id"] for m in rdr2_mods]
+            # Recommended DualSense mods FIRST, alternative middle, loader_dependency LAST
+            assert ids[:2] == ["oldkrab_rdr2_dualsense", "nexus_rdr2_ps_icons"]
+            assert ids[2] == "zyancalili_rdr2_dsx"
+            assert all(m["role"] == "loader_dependency" for m in rdr2_mods[3:])
+            for m in rdr2_mods:
+                for key in (
+                    "recommended", "recommended_label", "role", "summary_ru", "what_it_adds",
+                    "community_review", "connection_req", "pair_with", "requires", "notes", "perks",
+                ):
+                    assert key in m
+            assert rdr2_mods[0]["pair_with"] == ["nexus_rdr2_ps_icons"]
+            assert rdr2_mods[0]["perks"] == rdr2_mods[0]["what_it_adds"][:3]
+
+            # format_mod_suggestion promotes recommended mod before loaders & enriches rows
+            sugg = _easy_models.format_mod_suggestion(
+                {
+                    "game_id": "rdr2", "game_title": "Red Dead Redemption 2",
+                    "mods": [
+                        {"id": "lemonui", "name": "LemonUI"},
+                        {"id": "zyancalili_rdr2_dsx", "name": "RDR2 DSX"},
+                        {"id": "oldkrab_rdr2_dualsense", "name": "OldKrab"},
+                    ],
+                },
+                bundled,
+            )
+            assert sugg is not None and sugg["mod_id"] == "oldkrab_rdr2_dualsense"
+            assert sugg["recommended"] is True and sugg["role"] == "triggers_haptics"
+            assert sugg["pair_with"] == ["nexus_rdr2_ps_icons"]
+            sugg_mods = sugg["mods"]
+            assert isinstance(sugg_mods, list)
+            assert [m["id"] for m in sugg_mods] == [
+                "oldkrab_rdr2_dualsense", "zyancalili_rdr2_dsx", "lemonui"
+            ]
+
+    asyncio.run(_run())

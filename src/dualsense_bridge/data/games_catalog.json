@@ -106,9 +106,9 @@
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["nexus_cp2077_4156", "nexus_cp2077_11463"],
+    "recommended_mods": ["nexus_cp2077_4156"],
     "steam_app_id": 1091500,
-    "notes": "Нативные триггеры и хаптика по USB (авто-Yield). По BT — профиль cyberpunk_2077 или моды NexusMods #4156 / #11463."
+    "notes": "Родные адаптивные курки и хаптика по USB (авто-уступка игре). Для ещё более глубокой настройки или игры по Bluetooth подойдёт мод NexusMods #4156 (Enhanced DualSense Support)."
   },
   {
     "id": "spiderman_remastered",

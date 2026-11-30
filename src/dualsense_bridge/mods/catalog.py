@@ -27,6 +27,23 @@ ModBridgeMode = Literal[
     "mod_loader",
     "game_asset",
 ]
+ModRole = Literal[
+    "triggers_haptics",
+    "ps_icons",
+    "performance_fix",
+    "loader_dependency",
+    "companion",
+    "hardware_firmware",
+]
+_ROLE_MAP: dict[str, ModRole] = {
+    "triggers_haptics": "triggers_haptics",
+    "ps_icons": "ps_icons",
+    "performance_fix": "performance_fix",
+    "loader_dependency": "loader_dependency",
+    "companion": "companion",
+    "hardware_firmware": "hardware_firmware",
+}
+MOD_ROLES: frozenset[str] = frozenset(_ROLE_MAP)
 
 ALLOWED_GITHUB_HOSTS: frozenset[str] = frozenset(
     {
@@ -88,6 +105,44 @@ def _validate_bounded_text(value: Any, *, field_name: str, min_len: int, max_len
             f"{field_name} length must be in [{min_len}, {max_len}], got {len(cleaned)}"
         )
     return cleaned
+
+
+def _validate_strict_bool(value: Any, *, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a bool")
+    return value
+
+
+def _validate_mod_id_tuple(value: Any, *, field_name: str, max_items: int) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list or tuple of mod identifiers")
+    if len(value) > max_items:
+        raise ValueError(f"{field_name} exceeds max length of {max_items}, got {len(value)}")
+    validated: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        safe = sanitize_mod_id(item)
+        if safe not in seen:
+            seen.add(safe)
+            validated.append(safe)
+    return tuple(validated)
+
+
+def _validate_text_tuple(
+    value: Any, *, field_name: str, max_items: int, max_item_len: int
+) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list or tuple of strings")
+    if len(value) > max_items:
+        raise ValueError(f"{field_name} exceeds max length of {max_items}, got {len(value)}")
+    return tuple(
+        _validate_bounded_text(item, field_name=field_name, min_len=1, max_len=max_item_len)
+        for item in value
+    )
 
 
 def is_windows_reserved_name(component: object) -> bool:
@@ -227,6 +282,14 @@ class ModCatalogEntry(BaseModel):
     requires_manual_exec: bool = False
     requires: tuple[str, ...] = Field(default=(), max_length=32)
     notes: str = ""
+    recommended: bool = False
+    recommended_label: str = ""
+    role: ModRole = "triggers_haptics"
+    summary_ru: str = ""
+    what_it_adds: tuple[str, ...] = Field(default=(), max_length=12)
+    community_review: str = ""
+    connection_req: str = ""
+    pair_with: tuple[str, ...] = Field(default=(), max_length=16)
 
     @field_validator("id")
     @classmethod
@@ -292,27 +355,56 @@ class ModCatalogEntry(BaseModel):
     @field_validator("requires_manual_exec", mode="before")
     @classmethod
     def _validate_requires_manual_exec(cls, value: Any) -> bool:
-        if not isinstance(value, bool):
-            raise ValueError("requires_manual_exec must be a bool")
-        return value
+        return _validate_strict_bool(value, field_name="requires_manual_exec")
+
+    @field_validator("recommended", mode="before")
+    @classmethod
+    def _validate_recommended(cls, value: Any) -> bool:
+        return _validate_strict_bool(value, field_name="recommended")
+
+    @field_validator("recommended_label", mode="before")
+    @classmethod
+    def _validate_recommended_label(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="recommended_label", min_len=0, max_len=96)
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def _validate_role(cls, value: Any) -> ModRole:
+        if not isinstance(value, str) or value not in _ROLE_MAP:
+            raise ValueError(f"role must be one of {sorted(_ROLE_MAP)}")
+        return _ROLE_MAP[value]
+
+    @field_validator("summary_ru", mode="before")
+    @classmethod
+    def _validate_summary_ru(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="summary_ru", min_len=0, max_len=400)
+
+    @field_validator("what_it_adds", mode="before")
+    @classmethod
+    def _validate_what_it_adds(cls, value: Any) -> tuple[str, ...]:
+        return _validate_text_tuple(
+            value, field_name="what_it_adds", max_items=12, max_item_len=180
+        )
+
+    @field_validator("community_review", mode="before")
+    @classmethod
+    def _validate_community_review(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="community_review", min_len=0, max_len=600)
+
+    @field_validator("connection_req", mode="before")
+    @classmethod
+    def _validate_connection_req(cls, value: Any) -> str:
+        return _validate_bounded_text(value, field_name="connection_req", min_len=0, max_len=240)
 
     @field_validator("requires", mode="before")
     @classmethod
     def _validate_requires(cls, value: Any) -> tuple[str, ...]:
-        if value is None:
-            return ()
-        if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, (list, tuple)):
-            raise ValueError("requires must be a list or tuple of mod identifiers")
-        if len(value) > 32:
-            raise ValueError(f"requires exceeds max length of 32, got {len(value)}")
-        validated: list[str] = []
-        seen: set[str] = set()
-        for item in value:
-            safe = sanitize_mod_id(item)
-            if safe not in seen:
-                seen.add(safe)
-                validated.append(safe)
-        return tuple(validated)
+        return _validate_mod_id_tuple(value, field_name="requires", max_items=32)
+
+    @field_validator("pair_with", mode="before")
+    @classmethod
+    def _validate_pair_with(cls, value: Any) -> tuple[str, ...]:
+        return _validate_mod_id_tuple(value, field_name="pair_with", max_items=16)
 
     @field_validator("sha256_asset_pattern", mode="before")
     @classmethod
@@ -359,7 +451,41 @@ class ModCatalogEntry(BaseModel):
     def _validate_release_api_url(self) -> ModCatalogEntry:
         _validate_release_api_for_tier(self.tier, self.release_api_url)
         _validate_page_url_for_tier(self.tier, self.page_url)
+        if self.id in self.pair_with:
+            raise ValueError("pair_with must not reference the mod itself")
         return self
+
+    def to_public_dict(self) -> dict[str, object]:
+        """Return a JSON-serializable, Zero-PII public dict representation of this mod."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "tier": self.tier,
+            "category": self.category,
+            "games": list(self.games),
+            "repo": self.repo,
+            "version": self.version,
+            "license": self.license,
+            "stars": self.stars,
+            "trust": self.trust,
+            "bridge_mode": self.bridge_mode,
+            "asset_type": self.asset_type,
+            "release_api_url": self.release_api_url,
+            "page_url": self.page_url,
+            "sha256_asset_pattern": self.sha256_asset_pattern,
+            "pinned_sha256": self.pinned_sha256,
+            "requires_manual_exec": self.requires_manual_exec,
+            "requires": list(self.requires),
+            "notes": self.notes,
+            "recommended": self.recommended,
+            "recommended_label": self.recommended_label,
+            "role": self.role,
+            "summary_ru": self.summary_ru,
+            "what_it_adds": list(self.what_it_adds),
+            "community_review": self.community_review,
+            "connection_req": self.connection_req,
+            "pair_with": list(self.pair_with),
+        }
 
 
 _CatalogState = tuple[tuple[ModCatalogEntry, ...], Mapping[str, ModCatalogEntry]]
