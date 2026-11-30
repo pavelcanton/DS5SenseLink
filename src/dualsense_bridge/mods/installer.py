@@ -707,6 +707,8 @@ class ModInstaller:
         self._update_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
+        self._active_update_tokens: dict[str, str] = {}
+        self._aborted_update_tokens: set[str] = set()
 
     def stage_local_zip(
         self, mod_id: str, filename: str, raw_bytes: bytes
@@ -928,10 +930,13 @@ class ModInstaller:
         version: str | None = None,
         game_id: str = "",
         expected_zip_sha256: str | None = None,
+        _update_tx_token: str | None = None,
     ) -> InstalledModRecord:
         """Extract a staged .zip into target_game_dir with full backup & atomic rollback."""
         safe_id = sanitize_mod_id(mod_id)
         with self._lock, get_mod_stage_lock(safe_id):
+            if _update_tx_token is not None and _update_tx_token in self._aborted_update_tokens:
+                raise FileNotFoundError(f"Mod {safe_id!r} was uninstalled during update")
             target_root = validate_safe_game_dir(
                 target_game_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
             )
@@ -947,24 +952,24 @@ class ModInstaller:
             clean_game_id = _clean_short_tag(game_id)
             with _open_verified_zip_handle(zip_path, expected_sha, safe_id) as (zip_fh, zip_sha):
                 backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
-                backup_files_dir = backup_dir / "files"
-                manifest_path = backup_dir / "install_manifest.json"
+                backup_files_dir, manifest_path = backup_dir / "files", (
+                    backup_dir / "install_manifest.json"
+                )
                 if _is_symlink_or_junction(manifest_path) or _is_symlink_or_junction(
                     backup_files_dir
                 ):
-                    raise ValueError(
-                        f"Refusing symlink/junction in backup directory for {safe_id!r}"
-                    )
+                    raise ValueError(f"Refusing symlink/junction in backup dir for {safe_id!r}")
                 if manifest_path.is_file():
-                    raise ValueError(
-                        f"Mod {safe_id!r} is already installed; uninstall first to reinstall."
-                    )
+                    raise ValueError(f"Mod {safe_id!r} is already installed; uninstall first.")
                 if backup_dir.exists():
                     _safe_rmtree(backup_dir)
-                return self._run_install_transaction(
+                rec = self._run_install_transaction(
                     safe_id, zip_fh, zip_sha, target_root, backup_dir, backup_files_dir,
                     manifest_path, version=resolved_ver, game_id=clean_game_id,
                 )
+                if _update_tx_token is not None:
+                    self._pop_update_token_locked(safe_id, _update_tx_token)
+                return rec
 
     def _write_install_manifest(
         self,
@@ -1044,6 +1049,10 @@ class ModInstaller:
             if _is_symlink_or_junction(manifest_path):
                 raise ValueError(f"Refusing symlink/junction install manifest for mod {safe_id!r}")
             if not manifest_path.is_file():
+                tok = self._active_update_tokens.pop(safe_id.casefold(), None)
+                if tok is not None:
+                    self._aborted_update_tokens.add(tok)
+                    return {"mod_id": safe_id, "removed_files": 0, "restored_files": 0}
                 raise FileNotFoundError(f"No install manifest found for mod {safe_id!r}")
             data = _read_manifest_dict(manifest_path, f"install manifest for mod {safe_id!r}")
             if "mod_id" in data:
@@ -1192,6 +1201,9 @@ class ModInstaller:
         statuses: list[ModHealthStatus] = []
         for sid, bdir in self._collect_health_targets(mod_id):
             with self._lock, get_mod_stage_lock(sid):
+                mf = bdir / "install_manifest.json"
+                if not _is_symlink_or_junction(mf) and not mf.exists():
+                    continue
                 statuses.append(
                     self._inspect_single_mod_health(
                         sid, bdir, catalog=catalog,
@@ -1259,8 +1271,9 @@ class ModInstaller:
         safe_id: str,
         target_game_dir: pathlib.Path | None,
         catalog: ModCatalog | None,
-    ) -> tuple[pathlib.Path, pathlib.Path, list[str], bool, str]:
+    ) -> tuple[pathlib.Path, pathlib.Path, list[str], bool, str, str]:
         self._assert_auto_updatable(safe_id, catalog)
+        tx_token = uuid.uuid4().hex
         with self._lock, get_mod_stage_lock(safe_id):
             backup_dir, target_root, created_raw, backed_up_raw, game_id = (
                 self._validate_update_manifest(safe_id, target_game_dir)
@@ -1268,11 +1281,10 @@ class ModInstaller:
             _prevalidate_rollback_entries(
                 target_root, backup_dir / "files", created_raw, backed_up_raw, require_backups=True
             )
-            tx_dir = self._backup_root / f".update_tx_{safe_id}_{uuid.uuid4().hex}"
+            tx_dir = self._backup_root / f".update_tx_{safe_id}_{tx_token}"
             tx_dir.mkdir(parents=True, exist_ok=False)
             snap_rels: list[str] = []
-            had_staging = False
-            disk_mutated = False
+            had_staging, disk_mutated = False, False
             try:
                 _copy_regular_tree_safe(backup_dir, tx_dir / "old_backup")
                 snap_rels = _snapshot_installed_mod_files(
@@ -1295,7 +1307,8 @@ class ModInstaller:
                 if can_cleanup:
                     _cleanup_backup_dir_quiet(tx_dir)
                 raise
-            return target_root, tx_dir, snap_rels, had_staging, game_id
+            self._active_update_tokens[safe_id.casefold()] = tx_token
+            return target_root, tx_dir, snap_rels, had_staging, game_id, tx_token
 
     def _restore_update_snapshot_locked(
         self,
@@ -1380,13 +1393,29 @@ class ModInstaller:
             )
             return False
 
+    def _pop_update_token_locked(self, safe_id: str, tx_token: str) -> None:
+        key = safe_id.casefold()
+        if self._active_update_tokens.get(key) == tx_token:
+            self._active_update_tokens.pop(key, None)
+
+    def _finish_update_tx_aborted(self, safe_id: str, tx_token: str) -> bool:
+        with self._lock:
+            self._pop_update_token_locked(safe_id, tx_token)
+            return tx_token in self._aborted_update_tokens
+
+    def _clear_update_tx_state(self, safe_id: str, tx_token: str) -> None:
+        with self._lock:
+            self._pop_update_token_locked(safe_id, tx_token)
+            self._aborted_update_tokens.discard(tx_token)
+
     def _get_update_lock(self, safe_id: str) -> asyncio.Lock:
         lock_key = safe_id.casefold()
-        lock = self._update_locks.get(lock_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._update_locks[lock_key] = lock
-        return lock
+        with self._lock:
+            lock = self._update_locks.get(lock_key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._update_locks[lock_key] = lock
+            return lock
 
     async def _shielded_restore_update(
         self,
@@ -1420,10 +1449,12 @@ class ModInstaller:
         if downloader.staging_root.resolve() != self._staging_root:
             raise ValueError("Downloader staging_root must match ModInstaller staging_root")
         async with self._get_update_lock(safe_id):
-            target_root, tx_dir, snap_rels, had_staging, game_id = await asyncio.to_thread(
-                self._snapshot_and_uninstall_for_update, safe_id, target_game_dir, catalog
+            target_root, tx_dir, snap_rels, had_staging, game_id, tx_token = (
+                await asyncio.to_thread(
+                    self._snapshot_and_uninstall_for_update, safe_id, target_game_dir, catalog
+                )
             )
-            tx_cleanup_ok = True
+            tx_cleanup_ok, committed = True, False
             try:
                 staged = await downloader.download_mod(safe_id, nexus_api_key=nexus_api_key)
                 if staged.requires_manual_exec or not staged.filename.lower().endswith(".zip"):
@@ -1435,17 +1466,20 @@ class ModInstaller:
                 installed = await asyncio.to_thread(
                     self.install_staged_zip,
                     safe_id, target_root, version=ver, game_id=game_id,
-                    expected_zip_sha256=staged.sha256,
+                    expected_zip_sha256=staged.sha256, _update_tx_token=tx_token,
                 )
                 if not hmac.compare_digest(installed.zip_sha256, staged.sha256.lower()):
                     raise ValueError(f"Installed ZIP SHA-256 mismatch for mod {safe_id!r}")
+                committed = True
                 return installed
             except BaseException:
-                tx_cleanup_ok = await self._shielded_restore_update(
-                    safe_id, target_root, tx_dir, snap_rels, had_staging
-                )
+                if not committed and not self._finish_update_tx_aborted(safe_id, tx_token):
+                    tx_cleanup_ok = await self._shielded_restore_update(
+                        safe_id, target_root, tx_dir, snap_rels, had_staging
+                    )
                 raise
             finally:
+                self._clear_update_tx_state(safe_id, tx_token)
                 if tx_cleanup_ok:
                     await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
 

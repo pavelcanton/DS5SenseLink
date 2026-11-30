@@ -1304,8 +1304,8 @@ def test_w6_edge_playwright_feat02_feat04_overlay_zero_csp_errors(
                     ),
                 )
 
-                # 1. Load main dashboard & open Audio tab
-                page.goto(base_url + "/", wait_until="networkidle")
+                # 1. Load main Pro dashboard & open Audio tab (v0.6.0 defaults '/' to Simple mode)
+                page.goto(base_url + "/?mode=pro", wait_until="networkidle")
                 page.locator("#tab-btn-audio").click()
                 page.wait_for_function(
                     "() => { const el = document.getElementById('fw3-pl-autofollow');"

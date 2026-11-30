@@ -80,13 +80,13 @@ def scale_trigger_effect(effect: TriggerEffect, strength_pct: int) -> TriggerEff
     if not isinstance(effect, TriggerEffect):
         raise TypeError(f"Expected TriggerEffect, got {type(effect).__name__}")
     pct = _require_pct("strength_pct", strength_pct)
+    effect.encode(allow_unofficial=False)
     if pct == 0 or effect.mode == "off":
         return TriggerEffect(mode="off")
-    effect.encode(allow_unofficial=False)
     factor = pct / 100.0
     scaled = (
         replace(effect, zones=tuple(_scale_force(z, factor) for z in effect.zones))
-        if (effect.mode == "feedback" and effect.zones is not None)
+        if (effect.mode in ("feedback", "vibration") and effect.zones is not None)
         else replace(effect, strength=_scale_force(effect.strength, factor))
     )
     scaled.encode(allow_unofficial=False)

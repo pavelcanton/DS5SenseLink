@@ -1511,7 +1511,7 @@ def test_wave5_architecture_ast_loc_and_security_hygiene() -> None:
 
     assert len(list((src_root / "core").glob("*.py"))) == 17
     static_entries = list((src_root / "web" / "static").iterdir())
-    assert len(static_entries) == 16 and all(p.is_file() for p in static_entries)
+    assert len(static_entries) == 19 and all(p.is_file() for p in static_entries)
 
     loc_caps = {
         "cli.py": 699,
