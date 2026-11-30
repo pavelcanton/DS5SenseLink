@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import threading
 from typing import Any
+
+from dualsense_bridge.core._runtime._snapshot import fast_copy_json_tree
 
 
 def _push_drop_oldest(queue: asyncio.Queue[dict[str, Any]], payload: dict[str, Any]) -> None:
@@ -61,7 +62,7 @@ class SnapshotBroadcaster:
         with self._lock:
             self._entries.clear()
 
-    def broadcast(self, snapshot: dict[str, Any]) -> None:
+    def broadcast(self, snapshot: dict[str, Any], *, owned: bool = False) -> None:
         """Deliver snapshot to all subscribers with loop-aware marshalling and isolation."""
         with self._lock:
             items = list(self._entries.items())
@@ -72,22 +73,27 @@ class SnapshotBroadcaster:
         except RuntimeError:
             current_loop = None
         dead: list[asyncio.Queue[dict[str, Any]]] = []
+        live: list[
+            tuple[asyncio.Queue[dict[str, Any]], asyncio.AbstractEventLoop | None, bool]
+        ] = []
         for queue, owner_loop in items:
             target_loop: asyncio.AbstractEventLoop | None = (
                 owner_loop if owner_loop is not None else getattr(queue, "_loop", None)
             )
-            if target_loop is not None and target_loop is not current_loop:
-                if target_loop.is_closed():
-                    dead.append(queue)
-                    continue
-                payload = copy.deepcopy(snapshot)
+            off_loop = target_loop is not None and target_loop is not current_loop
+            if off_loop and target_loop is not None and target_loop.is_closed():
+                dead.append(queue)
+                continue
+            live.append((queue, target_loop, off_loop))
+        last_idx = len(live) - 1
+        for idx, (queue, target_loop, off_loop) in enumerate(live):
+            payload = snapshot if (owned and idx == last_idx) else fast_copy_json_tree(snapshot)
+            if off_loop and target_loop is not None:
                 try:
                     target_loop.call_soon_threadsafe(_push_drop_oldest, queue, payload)
                 except RuntimeError:
                     dead.append(queue)
-                continue
-            payload = copy.deepcopy(snapshot)
-            if target_loop is None:
+            elif target_loop is None:
                 with self._lock:
                     _push_drop_oldest(queue, payload)
             else:

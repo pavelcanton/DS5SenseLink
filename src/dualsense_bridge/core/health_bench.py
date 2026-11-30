@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import bisect
 import getpass
+import itertools
 import math
+import operator
 import os
 import pathlib
 import re
@@ -192,12 +195,17 @@ class _StickTracker:
     """Tracks center drift, rest jitter, 36-sector circularity, and snapback for one stick."""
 
     def __init__(self, window_size: int) -> None:
-        self._rest_samples: deque[tuple[float, float]] = deque(maxlen=window_size)
+        self._rest_xs: deque[float] = deque(maxlen=window_size)
+        self._rest_ys: deque[float] = deque(maxlen=window_size)
         self.reset()
 
     def reset(self) -> None:
-        self._rest_samples.clear()
+        self._rest_xs.clear()
+        self._rest_ys.clear()
         self._sectors: list[float] = [0.0] * _NUM_SECTORS
+        self._sectors_rounded: list[float] = [0.0] * _NUM_SECTORS
+        self._covered_count = 0
+        self._covered_abs_sum = 0.0
         self._armed_vec: tuple[float, float] | None = None
         self._armed_at_s = self._max_snapback_overshoot = 0.0
         self._snapback_triggered = False
@@ -207,10 +215,19 @@ class _StickTracker:
         x, y = _normalize_stick_axis(raw_x), _normalize_stick_axis(raw_y)
         r = math.hypot(x, y)
         if r < _STICK_REST_THRESHOLD:
-            self._rest_samples.append((x, y))
+            self._rest_xs.append(x)
+            self._rest_ys.append(y)
         elif r >= _STICK_OUTER_THRESHOLD:
             sector = int((math.degrees(math.atan2(y, x)) % 360.0) // 10.0) % _NUM_SECTORS
-            self._sectors[sector] = max(self._sectors[sector], r)
+            prev_r = self._sectors[sector]
+            if r > prev_r:
+                if prev_r == 0.0:
+                    self._covered_count += 1
+                else:
+                    self._covered_abs_sum -= abs(prev_r - 1.0)
+                self._sectors[sector] = r
+                self._sectors_rounded[sector] = round(r, 4)
+                self._covered_abs_sum += abs(r - 1.0)
         if self._check_snapback(x, y, r, now_s):
             return
         if r > _SNAPBACK_ARM_THRESHOLD:
@@ -240,23 +257,26 @@ class _StickTracker:
         return False
 
     def snapshot(self) -> dict[str, Any]:
-        rest_n = len(self._rest_samples)
+        xs, ys = self._rest_xs, self._rest_ys
+        rest_n = len(xs)
         if rest_n > 0:
-            mean_x = sum(px for px, _ in self._rest_samples) / rest_n
-            mean_y = sum(py for _, py in self._rest_samples) / rest_n
+            mean_x, mean_y = sum(xs) / rest_n, sum(ys) / rest_n
             center_offset = math.hypot(mean_x, mean_y)
-            jitter = max(math.hypot(px - mean_x, py - mean_y) for px, py in self._rest_samples)
+            sub, mul, add, rep = operator.sub, operator.mul, operator.add, itertools.repeat
+            dxs = list(map(sub, xs, rep(mean_x)))
+            dys = list(map(sub, ys, rep(mean_y)))
+            jitter = math.sqrt(max(map(add, map(mul, dxs, dxs), map(mul, dys, dys))))
         else:
             mean_x = mean_y = center_offset = jitter = 0.0
-        covered = [val for val in self._sectors if val > 0.0]
-        circ_err = (sum(abs(v - 1.0) for v in covered) / len(covered)) * 100.0 if covered else 0.0
+        cov = self._covered_count
+        circ_err = (self._covered_abs_sum / cov) * 100.0 if cov else 0.0
         return {
             "rest_samples": rest_n, "center_x": round(mean_x, 4), "center_y": round(mean_y, 4),
             "center_offset": round(center_offset, 4), "drift_pct": round(center_offset * 100.0, 2),
-            "jitter_radius": round(jitter, 4), "sectors_covered": len(covered),
+            "jitter_radius": round(jitter, 4), "sectors_covered": cov,
             "circularity_error_pct": round(circ_err, 2), "snapback_count": self._snapback_count,
             "max_snapback_overshoot": round(self._max_snapback_overshoot, 4),
-            "sector_radii": [round(val, 4) for val in self._sectors],
+            "sector_radii": list(self._sectors_rounded),
         }
 
 
@@ -338,6 +358,20 @@ def _evaluate_health_grade_and_advice(
     return _GRADES[severity], advice
 
 
+def _copy_metrics_dict(cached: dict[str, Any]) -> dict[str, Any]:
+    sticks = cached["sticks"]
+    sl, sr = sticks["left"], sticks["right"]
+    return {
+        "sample_count": cached["sample_count"],
+        "connection_mode": cached["connection_mode"],
+        "polling": dict(cached["polling"]),
+        "sticks": {
+            "left": {**sl, "sector_radii": list(sl["sector_radii"])},
+            "right": {**sr, "sector_radii": list(sr["sector_radii"])},
+        },
+    }
+
+
 class ControllerHealthBench:
     """Thread-safe read-only DualSense polling, stick, and link health analyzer."""
 
@@ -351,6 +385,8 @@ class ControllerHealthBench:
         self._os_jitters_ms: deque[float] = deque(maxlen=window_size)
         self._left_stick, self._right_stick = _StickTracker(window_size), _StickTracker(window_size)
         self._connection_mode: ConnectionMode = "usb"
+        self._reset_gen: int = 0
+        self._metrics_cache: tuple[int, int, dict[str, Any]] | None = None
         self.reset()
 
     def reset(self) -> None:
@@ -361,6 +397,8 @@ class ControllerHealthBench:
             self._prev_sensor_ts: int | None = None
             self._prev_host_s: float | None = None
             self._sample_count = 0
+            self._reset_gen += 1
+            self._metrics_cache = None
             self._left_stick.reset()
             self._right_stick.reset()
 
@@ -418,19 +456,25 @@ class ControllerHealthBench:
     def get_metrics(self) -> dict[str, Any]:
         """Return thread-safe snapshot of polling, RF drop, OS jitter, and stick health."""
         with self._lock:
+            cache = self._metrics_cache
+            if cache is not None and cache[0] == self._sample_count and cache[1] == self._reset_gen:
+                return _copy_metrics_dict(cache[2])
             hw_dts, jitters = list(self._hw_dts_ms), list(self._os_jitters_ms)
-            sample_count, conn_mode = self._sample_count, self._connection_mode
+            sample_count, reset_gen = self._sample_count, self._reset_gen
+            conn_mode = self._connection_mode
             left_snap, right_snap = self._left_stick.snapshot(), self._right_stick.snapshot()
         sorted_hw, sorted_jit = sorted(hw_dts), sorted(jitters)
         p50_ms = _percentile(sorted_hw, 50.0)
         if sorted_hw:
             effective_hz = 1000.0 / (sum(sorted_hw) / len(sorted_hw))
             baseline_ms = min(p50_ms, _percentile(sorted_hw, 25.0))
-            rf_drops = sum(1 for dt in sorted_hw if dt > _RF_DROP_MULTIPLIER * baseline_ms)
+            rf_drops = len(sorted_hw) - bisect.bisect_right(
+                sorted_hw, _RF_DROP_MULTIPLIER * baseline_ms
+            )
             rf_drop_pct = (rf_drops / len(sorted_hw)) * 100.0
         else:
             effective_hz, rf_drops, rf_drop_pct = 0.0, 0, 0.0
-        return {
+        res: dict[str, Any] = {
             "sample_count": sample_count, "connection_mode": conn_mode,
             "polling": {
                 "intervals": len(sorted_hw), "effective_hz": round(effective_hz, 2),
@@ -441,6 +485,10 @@ class ControllerHealthBench:
             },
             "sticks": {"left": left_snap, "right": right_snap},
         }
+        with self._lock:
+            if self._sample_count == sample_count and self._reset_gen == reset_gen:
+                self._metrics_cache = (sample_count, reset_gen, res)
+        return _copy_metrics_dict(res)
 
     def export_passport(
         self, *, device_model: str, connection_mode: ConnectionMode, firmware_hex: str,

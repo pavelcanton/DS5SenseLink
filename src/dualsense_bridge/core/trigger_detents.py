@@ -7,7 +7,7 @@ import operator
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from typing import Any
 
 from dualsense_bridge.protocol.constants import USB_AUDIO_SAMPLE_RATE
@@ -113,7 +113,16 @@ class TriggerDetentConfig:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a fresh JSON-serializable dictionary representation."""
-        return asdict(self) | {"detent_positions": list(self.detent_positions)}
+        return {
+            "enabled": self.enabled,
+            "detent_positions": list(self.detent_positions),
+            "hysteresis": self.hysteresis,
+            "strength": self.strength,
+            "pulse_ms": self.pulse_ms,
+            "pulse_hz": self.pulse_hz,
+            "fire_on_release": self.fire_on_release,
+            "cooldown_ms": self.cooldown_ms,
+        }
 
     def with_patch(self, patch: Mapping[str, Any]) -> TriggerDetentConfig:
         """Return a validated copy updated with patch keys (strictly rejects unknown keys)."""
@@ -145,16 +154,28 @@ class DetentTickResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a fresh JSON-serializable dictionary representation."""
-        return {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(self).items()}
+        return {
+            "enabled": self.enabled,
+            "left_fired": list(self.left_fired),
+            "right_fired": list(self.right_fired),
+            "left_release_fired": list(self.left_release_fired),
+            "right_release_fired": list(self.right_release_fired),
+            "active_left_pulses": self.active_left_pulses,
+            "active_right_pulses": self.active_right_pulses,
+        }
 
 
 class _ActivePulse:
-    __slots__ = ("amp", "decay", "duration_s", "elapsed_s", "pulse_hz", "sample_idx", "sr")
+    __slots__ = (
+        "amp", "decay", "di", "dr", "duration_s", "elapsed_s", "im",
+        "phasor_sr", "pulse_hz", "re", "sample_idx", "sr",
+    )
 
     def __init__(self, amp: float, pulse_hz: float, duration_s: float) -> None:
         self.amp, self.pulse_hz, self.duration_s = amp, pulse_hz, duration_s
         self.decay, self.elapsed_s, self.sample_idx = _DECAY_MULT / duration_s, 0.0, 0
         self.sr: int | None = None
+        self.re, self.im, self.dr, self.di, self.phasor_sr = amp, 0.0, 0.0, 0.0, 0
 
 
 class _TriggerChannelState:
@@ -238,19 +259,27 @@ def _pulse_end_idx(
 
 
 def _phasor_pulse(
+    pulse: _ActivePulse,
     out: list[float] | None,
     num_frames: int,
     end: int,
     t0: float,
+    sample_rate: int,
     inv_sr: float,
-    amp: float,
-    decay: float,
     omega: float,
+    exact_sr: bool,
 ) -> list[float]:
-    env0, ph0 = amp * math.exp(-decay * t0), omega * t0
-    re, im = env0 * math.cos(ph0), env0 * math.sin(ph0)
-    step_env, d_phi = math.exp(-decay * inv_sr), omega * inv_sr
-    dr, di = step_env * math.cos(d_phi), step_env * math.sin(d_phi)
+    if exact_sr and pulse.phasor_sr == sample_rate:
+        re, im, dr, di = pulse.re, pulse.im, pulse.dr, pulse.di
+    else:
+        if exact_sr and pulse.sample_idx == 0:
+            re, im = pulse.amp, 0.0
+        else:
+            env0, ph0 = pulse.amp * math.exp(-pulse.decay * t0), omega * t0
+            re, im = env0 * math.cos(ph0), env0 * math.sin(ph0)
+        step_env, d_phi = math.exp(-pulse.decay * inv_sr), omega * inv_sr
+        dr, di = step_env * math.cos(d_phi), step_env * math.sin(d_phi)
+        pulse.dr, pulse.di, pulse.phasor_sr = dr, di, (sample_rate if exact_sr else -1)
     if out is None:
         res: list[float] = []
         app = res.append
@@ -259,6 +288,7 @@ def _phasor_pulse(
             nxt = re * dr - im * di
             im = re * di + im * dr
             re = nxt
+        pulse.re, pulse.im = re, im
         if end < num_frames:
             res.extend([0.0] * (num_frames - end))
         return res
@@ -267,6 +297,7 @@ def _phasor_pulse(
         nxt = re * dr - im * di
         im = re * di + im * dr
         re = nxt
+    pulse.re, pulse.im = re, im
     return out
 
 
@@ -288,7 +319,7 @@ def _accumulate_pulse(
     amp, decay, omega = pulse.amp, pulse.decay, 2.0 * math.pi * pulse.pulse_hz
     if end > 0 and sample_rate <= 96_000:
         t0 = base_idx * inv_sr if exact_sr else base_t
-        out = _phasor_pulse(out, num_frames, end, t0, inv_sr, amp, decay, omega)
+        out = _phasor_pulse(pulse, out, num_frames, end, t0, sample_rate, inv_sr, omega, exact_sr)
     else:
         if out is None:
             out = [0.0] * num_frames

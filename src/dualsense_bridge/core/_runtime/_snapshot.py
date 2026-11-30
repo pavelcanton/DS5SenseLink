@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Collection, Sequence
 from typing import Any, Protocol
@@ -19,6 +20,25 @@ from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
 
 _DEFAULT_TRIGGER = TriggerEffect()
+_SCALAR_TYPES: frozenset[type[object]] = frozenset((int, float, str, bool, type(None), bytes))
+
+
+def fast_copy_json_tree(value: Any) -> Any:
+    """Fast recursive copy of JSON-primitive trees (avoids copy.deepcopy memo overhead)."""
+    t = type(value)
+    if t is dict:
+        return {k: fast_copy_json_tree(v) for k, v in value.items()}
+    if t is list:
+        return [fast_copy_json_tree(v) for v in value]
+    if t in _SCALAR_TYPES:
+        return value
+    if isinstance(value, dict):
+        return {k: fast_copy_json_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [fast_copy_json_tree(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(fast_copy_json_tree(v) for v in value)
+    return copy.deepcopy(value)
 
 
 def _finite_float(val: object, default: float = 0.0) -> float:
@@ -217,8 +237,9 @@ class SnapshotOutputCache:
     def __init__(self) -> None:
         self._device_cache: tuple[DeviceInfo | None, dict[str, Any]] = (None, {})
         self._live_cache: tuple[LiveHapticsStatus | None, dict[str, object]] = (None, {})
-        self._left_curve: tuple[TriggerEffect | None, list[float]] = (None, [])
-        self._right_curve: tuple[TriggerEffect | None, list[float]] = (None, [])
+        self._left_curve: tuple[TriggerEffect | None, list[float], dict[str, Any]] = (None, [], {})
+        self._right_curve: tuple[TriggerEffect | None, list[float], dict[str, Any]] = (None, [], {})
+        self._wire_hex: tuple[bytes, str] = (b"", "")
 
     def invalidate_device(self) -> None:
         self._device_cache = (None, {})
@@ -249,35 +270,39 @@ class SnapshotOutputCache:
     ) -> dict[str, Any]:
         left_eff = cmd.left_trigger or _DEFAULT_TRIGGER
         right_eff = cmd.right_trigger or _DEFAULT_TRIGGER
-        left_cached, left_pts = self._left_curve
+        left_cached, left_pts, left_dict = self._left_curve
         if left_cached != left_eff:
             left_pts = [_finite_float(p) for p in left_eff.sample_force_curve()]
-            self._left_curve = (left_eff, left_pts)
-        right_cached, right_pts = self._right_curve
+            left_dict = trigger_effect_to_dict(left_eff)
+            self._left_curve = (left_eff, left_pts, left_dict)
+        right_cached, right_pts, right_dict = self._right_curve
         if right_cached != right_eff:
             right_pts = [_finite_float(p) for p in right_eff.sample_force_curve()]
-            self._right_curve = (right_eff, right_pts)
+            right_dict = trigger_effect_to_dict(right_eff)
+            self._right_curve = (right_eff, right_pts, right_dict)
+        if last_raw_tx != self._wire_hex[0]:
+            self._wire_hex = (last_raw_tx, last_raw_tx.hex())
+        ld = dict(left_dict)
+        if ld["zones"] is not None:
+            ld["zones"] = list(ld["zones"])
+        rd = dict(right_dict)
+        if rd["zones"] is not None:
+            rd["zones"] = list(rd["zones"])
         return {
-            "left_trigger": trigger_effect_to_dict(left_eff),
-            "right_trigger": trigger_effect_to_dict(right_eff),
-            "left_curve": list(left_pts),
-            "right_curve": list(right_pts),
-            "motor_left": cmd.motor_left,
-            "motor_right": cmd.motor_right,
+            "left_trigger": ld, "right_trigger": rd,
+            "left_curve": list(left_pts), "right_curve": list(right_pts),
+            "motor_left": cmd.motor_left, "motor_right": cmd.motor_right,
             "enable_rumble": cmd.enable_rumble,
             "preserve_audio_haptics": cmd.preserve_audio_haptics is not False,
             "lightbar_rgb": list(cmd.lightbar_rgb) if cmd.lightbar_rgb else [0, 112, 243],
             "player_leds": cmd.player_leds if cmd.player_leds is not None else 0x04,
             "led_brightness": int(cmd.led_brightness),
             "mute_led": int(cmd.mute_led) if cmd.mute_led is not None else 0,
-            "speaker_volume": cmd.speaker_volume,
-            "headphone_volume": cmd.headphone_volume,
-            "mic_volume": cmd.mic_volume,
-            "audio_control": cmd.audio_control,
+            "speaker_volume": cmd.speaker_volume, "headphone_volume": cmd.headphone_volume,
+            "mic_volume": cmd.mic_volume, "audio_control": cmd.audio_control,
             "audio_control2": cmd.audio_control2,
             "motor_power_reduction": cmd.motor_power_reduction,
-            "tx_count": tx_count,
-            "last_wire_hex": last_raw_tx.hex(),
+            "tx_count": tx_count, "last_wire_hex": self._wire_hex[1],
         }
 
 
@@ -297,6 +322,7 @@ def build_engine_snapshot(
     health_lab: dict[str, Any] | None = None, dsu: dict[str, Any] | None = None,
     process_loopback: dict[str, Any] | None = None, trigger_detents: dict[str, Any] | None = None,
     wiretap: dict[str, Any] | None = None, multi_pad: dict[str, Any] | None = None,
+    _trusted_blocks: bool = False,
 ) -> dict[str, Any]:
     """Assemble the complete strict-JSON-serializable workbench state snapshot."""
     snap: dict[str, Any] = {
@@ -307,11 +333,11 @@ def build_engine_snapshot(
         "input": input_state_to_dict(latest_input),
         "arbitration": arbitration_to_dict(resolved, **arbitration_meta),
         "output": cache.serialize_output(
-            resolved.command, tx_count=tx_count, last_raw_tx=last_raw_tx
-        ),
-        "audio": _sanitize_json_value(audio_snapshot),
-        "audio_trigger": audio_trigger_status_copy(audio_trigger),
-        "telemetry": _sanitize_json_value(telemetry),
+            resolved.command, tx_count=tx_count, last_raw_tx=last_raw_tx),
+        "audio": audio_snapshot if _trusted_blocks else _sanitize_json_value(audio_snapshot),
+        "audio_trigger": (
+            audio_trigger if _trusted_blocks else audio_trigger_status_copy(audio_trigger)),
+        "telemetry": telemetry if _trusted_blocks else _sanitize_json_value(telemetry),
         "recorder": recorder_to_dict(recorder),
     }
     optional_blocks = (
@@ -322,7 +348,7 @@ def build_engine_snapshot(
     )
     for key, block in optional_blocks:
         if block is not None:
-            snap[key] = _sanitize_json_value(block)
+            snap[key] = block if _trusted_blocks else _sanitize_json_value(block)
     return snap
 
 

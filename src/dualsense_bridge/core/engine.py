@@ -595,7 +595,8 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
         return updated
     def subscribe(self) -> asyncio.Queue[_Dict]: return self._broadcaster.subscribe()
     def unsubscribe(self, q: asyncio.Queue[_Dict]) -> None: self._broadcaster.unsubscribe(q)
-    def _broadcast(self, snapshot: _Dict) -> None: self._broadcaster.broadcast(snapshot)
+    def _broadcast(self, snapshot: _Dict, *, owned: bool = False) -> None:
+        self._broadcaster.broadcast(snapshot, owned=owned)
     @property
     def game_catalog(self) -> tuple[GameMetadata, ...]: return self._detector.catalog
     def reload_game_catalog(self, catalog: tuple[GameMetadata, ...]) -> None:
@@ -674,4 +675,5 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
             health_lab=self._fw2.get_health_lab_summary(), dsu=self._fw2.get_dsu_status(),
             process_loopback=self._fw3.get_process_loopback_status(),
             trigger_detents=self._fw3.get_trigger_detents_status(),
-            wiretap=self._fw3.get_wiretap_status(), multi_pad=self._fw3.get_multi_pad_status())
+            wiretap=self._fw3.get_wiretap_status(), multi_pad=self._fw3.get_multi_pad_status(),
+            _trusted_blocks=True)

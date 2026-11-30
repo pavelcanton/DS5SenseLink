@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from dualsense_bridge.protocol.constants import LedBrightness
@@ -140,7 +140,17 @@ class PowerGuardianConfig:
             raise ValueError(f"auto_bt_disconnect_minutes must be 0 or in [5, 180], got {mins}")
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "enabled": self.enabled,
+            "idle_trigger_disarm_enabled": self.idle_trigger_disarm_enabled,
+            "idle_disarm_seconds": self.idle_disarm_seconds,
+            "auto_eco_throttle_enabled": self.auto_eco_throttle_enabled,
+            "eco_battery_threshold_pct": self.eco_battery_threshold_pct,
+            "eco_hysteresis_pct": self.eco_hysteresis_pct,
+            "eco_motor_power_reduction": self.eco_motor_power_reduction,
+            "battery_fuel_bar_enabled": self.battery_fuel_bar_enabled,
+            "auto_bt_disconnect_minutes": self.auto_bt_disconnect_minutes,
+        }
 
     def with_patch(self, patch: Mapping[str, Any]) -> PowerGuardianConfig:
         if not isinstance(patch, Mapping):
@@ -167,10 +177,19 @@ class PowerGuardianDecision:
     battery_status: BatteryStatus
 
     def to_dict(self) -> dict[str, Any]:
-        data, lb = asdict(self), self.led_brightness
-        data["idle_seconds"] = round(self.idle_seconds, 3)
-        data["led_brightness"] = int(lb) if lb is not None else None
-        return data
+        lb = self.led_brightness
+        return {
+            "idle_seconds": round(self.idle_seconds, 3),
+            "user_active": self.user_active,
+            "disarm_triggers": self.disarm_triggers,
+            "eco_active": self.eco_active,
+            "motor_power_reduction": self.motor_power_reduction,
+            "led_brightness": int(lb) if lb is not None else None,
+            "player_leds_fuel_bar": self.player_leds_fuel_bar,
+            "should_disconnect_bt": self.should_disconnect_bt,
+            "battery_percent": self.battery_percent,
+            "battery_status": self.battery_status,
+        }
 
 
 _Anchor = tuple[tuple[int, ...], tuple[int, int], tuple[int, ...], TouchPoint, TouchPoint]
@@ -320,7 +339,13 @@ class BtDisconnectResult:
     message: str
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "ok": self.ok,
+            "masked_mac": self.masked_mac,
+            "radios_tried": self.radios_tried,
+            "error_code": self.error_code,
+            "message": self.message,
+        }
 
 
 class BtDisconnectOps(Protocol):

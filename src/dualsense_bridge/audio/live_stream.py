@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol, runtime_checkable
 
 from dualsense_bridge.audio import haptics as _hap
@@ -85,7 +85,15 @@ class LiveHapticsStatus:
     mmcss_active: bool = False
     last_error: str | None = None
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        return {
+            "running": self.running, "paused": self.paused, "pause_reason": self.pause_reason,
+            "reconnecting": self.reconnecting, "sink_mode": self.sink_mode,
+            "capture_endpoint": self.capture_endpoint, "render_endpoint": self.render_endpoint,
+            "rms_left": self.rms_left, "rms_right": self.rms_right, "peak_left": self.peak_left,
+            "peak_right": self.peak_right, "frames_processed": self.frames_processed,
+            "bt_packets_sent": self.bt_packets_sent, "mmcss_active": self.mmcss_active,
+            "last_error": self.last_error,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,10 +414,8 @@ class LiveAudioHapticsWorker:
         finally:
             self._close_one(cap, "Capture")
     def _can_send_bt_locked(self, bt_sink: BtHapticsSink, gen: int | None) -> bool:
-        return (
-            not self._is_stale_gen_locked(gen) and not self._paused
-            and not self._reconnecting and self._bt_sink is bt_sink and self._bt_primed
-        )
+        return (not self._is_stale_gen_locked(gen) and not self._paused
+                and not self._reconnecting and self._bt_sink is bt_sink and self._bt_primed)
     def _pop_bt_chunk(
         self, bt_sink: BtHapticsSink, gen: int | None = None
     ) -> tuple[_Stereo, float] | None:
@@ -446,8 +452,7 @@ class LiveAudioHapticsWorker:
                     break
                 nxt = self._next_bt_tick + BT_HAPTICS_CADENCE_S
                 self._next_bt_tick = (
-                    now + BT_HAPTICS_CADENCE_S if now - nxt > BT_HAPTICS_CADENCE_S * 3.0 else nxt
-                )
+                    now + BT_HAPTICS_CADENCE_S if now - nxt > BT_HAPTICS_CADENCE_S * 3.0 else nxt)
             bt_sink.send_bt_haptics(encode_bt_haptics_tlv(chunk))
             sent += 1
         return sent
@@ -459,10 +464,8 @@ class LiveAudioHapticsWorker:
                 return [], []
             st_res, vcm_res = self._usb_stereo_resampler, self._usb_vcm_resampler
             if st_res is None or vcm_res is None or st_res.dst_rate != dst_rate:
-                st_res, vcm_res = (
-                    StereoLinearResampler(48_000, dst_rate),
-                    StereoLinearResampler(48_000, dst_rate),
-                )
+                st_res = StereoLinearResampler(48_000, dst_rate)
+                vcm_res = StereoLinearResampler(48_000, dst_rate)
                 self._usb_stereo_resampler, self._usb_vcm_resampler = st_res, vcm_res
         return st_res.process(stereo), vcm_res.process(vcm)
     def _write_usb_render(
@@ -486,8 +489,7 @@ class LiveAudioHapticsWorker:
         total, offset, stalls = min(len(stereo), len(vcm)), 0, 0
         while offset < total and not (c.stop.is_set() or c.reconfig.is_set() or self._is_paused()):
             wrote = usb_render.write_frames(
-                stereo[offset:total], vcm[offset:total], speaker_gain=speaker_gain
-            )
+                stereo[offset:total], vcm[offset:total], speaker_gain=speaker_gain)
             if wrote > 0:
                 offset, stalls = offset + min(wrote, total - offset), 0
             else:
@@ -514,8 +516,7 @@ class LiveAudioHapticsWorker:
                 st.rms_left or st.rms_right or st.peak_left or st.peak_right
             ):
                 self._status = replace(
-                    st, rms_left=0.0, rms_right=0.0, peak_left=0.0, peak_right=0.0
-                )
+                    st, rms_left=0.0, rms_right=0.0, peak_left=0.0, peak_right=0.0)
     def _render_silent_post_mix(self, gen: int | None) -> tuple[_Stereo, _Stereo] | None:
         with self._lock:
             if self._is_stale_gen_locked(gen) or self._paused or self._vcm_post_mixer is None:
@@ -654,8 +655,7 @@ class LiveAudioHapticsWorker:
             with self._lock:
                 if not self._is_stale_gen_locked(ctx.gen):
                     self._status = replace(
-                        self._status, bt_packets_sent=self._status.bt_packets_sent + sent
-                    )
+                        self._status, bt_packets_sent=self._status.bt_packets_sent + sent)
     def _handle_empty_capture(
         self, t0: float, next_silent: float, mode: ResolvedSinkMode,
         usb_render: UsbRenderSink | None, ctx: _SessionCtx,
@@ -692,8 +692,7 @@ class LiveAudioHapticsWorker:
                         if ctx.stop.is_set() or ctx.reconfig.is_set():
                             break
                         next_silent = 0.0 if had_audio else self._handle_empty_capture(
-                            t0, next_silent, mode, usb_render, ctx
-                        )
+                            t0, next_silent, mode, usb_render, ctx)
                         continue
                 stereo = cap.read_stereo_frames(timeout_ms=10)
                 if ctx.stop.is_set() or ctx.reconfig.is_set():
@@ -711,11 +710,10 @@ class LiveAudioHapticsWorker:
         with self._lock:
             if self._requested_sink_mode == "mock":
                 return False
-            no_usb = mode == "usb_4ch" and not self._usb_render_factory
-            usb_wait = no_usb and self._connection_mode != "usb"
-            return not self._transport_connected or usb_wait or (
-                mode == "bt_0x32" and self._bt_sink is None
-            )
+            usb_wait = (mode == "usb_4ch" and not self._usb_render_factory
+                        and self._connection_mode != "usb")
+            return (not self._transport_connected or usb_wait
+                    or (mode == "bt_0x32" and self._bt_sink is None))
     def _run_session_cycle(
         self, mode: ResolvedSinkMode, mmcss_active: bool, backoff_s: float, ctx: _SessionCtx
     ) -> tuple[bool, float]:
@@ -734,8 +732,7 @@ class LiveAudioHapticsWorker:
                 self._status = replace(
                     self._status, running=True, paused=ep, pause_reason=er, reconnecting=False,
                     sink_mode=mode, capture_endpoint=cap.endpoint_name,
-                    render_endpoint=render_label, mmcss_active=mmcss_active, last_error=None,
-                )
+                    render_endpoint=render_label, mmcss_active=mmcss_active, last_error=None)
             active_render, usb_render = usb_render, None
             usb_render = self._stream_until_event(cap, active_render, mode, ctx)
             return True, self._reconnect_backoff_min_s

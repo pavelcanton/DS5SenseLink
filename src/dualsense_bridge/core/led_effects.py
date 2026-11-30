@@ -7,7 +7,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from dualsense_bridge.transport.base import ConnectionMode
@@ -158,7 +158,13 @@ class DynamicLightbarConfig:
         _require_int_in_range("min_channel_delta", self.min_channel_delta, 1, 32)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "mode": self.mode,
+            "brightness": self.brightness,
+            "bt_max_hz": self.bt_max_hz,
+            "usb_max_hz": self.usb_max_hz,
+            "min_channel_delta": self.min_channel_delta,
+        }
 
     def with_patch(self, patch: Mapping[str, Any]) -> DynamicLightbarConfig:
         if not isinstance(patch, Mapping):
