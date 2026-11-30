@@ -686,14 +686,17 @@ class LiveAudioHapticsWorker:
                     time.sleep(0.025)
                     continue
                 t0 = time.monotonic()
-                if mode == "usb_4ch" and usb_render is not None:
-                    handled, had_audio = self._try_usb_planar_batch(cap, usb_render, ctx)
-                    if handled:
-                        if ctx.stop.is_set() or ctx.reconfig.is_set():
-                            break
-                        next_silent = 0.0 if had_audio else self._handle_empty_capture(
-                            t0, next_silent, mode, usb_render, ctx)
-                        continue
+                handled, had_audio = (
+                    self._try_usb_planar_batch(cap, usb_render, ctx)
+                    if (mode == "usb_4ch" and usb_render is not None)
+                    else (False, False)
+                )
+                if handled:
+                    if ctx.stop.is_set() or ctx.reconfig.is_set():
+                        break
+                    next_silent = 0.0 if had_audio else self._handle_empty_capture(
+                        t0, next_silent, mode, usb_render, ctx)
+                    continue
                 stereo = cap.read_stereo_frames(timeout_ms=10)
                 if ctx.stop.is_set() or ctx.reconfig.is_set():
                     break
