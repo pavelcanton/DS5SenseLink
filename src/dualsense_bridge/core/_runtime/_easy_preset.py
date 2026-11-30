@@ -1,46 +1,39 @@
-"""Atomic Easy-mode preset controller, safe trigger scaling, and guarded Feel Test (Layer 3)."""
-
+"""Atomic Easy-mode preset controller, safe trigger scaling, P10 chords & autostart (Layer 3)."""
 from __future__ import annotations
 
 import contextlib
 import logging
 import math
+import sys
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from dualsense_bridge.protocol.reports import OutputCommand
+from dualsense_bridge.protocol.edge import EdgeTelemetryState
+from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
 
 logger = logging.getLogger(__name__)
-
 EasyPresetId = Literal["auto", "fps", "race", "story", "eco"]
 EASY_PRESET_ORDER: tuple[EasyPresetId, ...] = ("auto", "fps", "race", "story", "eco")
-_VALID_PRESETS: frozenset[str] = frozenset(EASY_PRESET_ORDER)
-_R2_MID_PULL_THRESHOLD: int = 16
-_DEFAULT_FEEL_COOLDOWN_S: float = 1.0
-
-
+_PRESET_MAP: dict[str, EasyPresetId] = {p: p for p in EASY_PRESET_ORDER}
+_R2_MID_PULL_THRESHOLD, _DEFAULT_FEEL_COOLDOWN_S = 16, 1.0
+_DPAD_LEFT, _DPAD_RIGHT, _BTN1_OPT, _BTN2_TOUCH = 6, 2, 0x20, 0x02
+_CHORD_BT_HOLD_S, _EPS_S = 1.5, 1e-9
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME, _FORBIDDEN_AUTOSTART_PORT = "DualSenseBridge", 3240
 @dataclass(frozen=True, slots=True)
 class EasyModeState:
     """Immutable Simple-mode user settings."""
-
     preset: EasyPresetId = "auto"
     trigger_strength_pct: int = 80
     haptics_strength_pct: int = 80
     auto_adapt: bool = True
-
     def to_dict(self) -> dict[str, object]:
-        return {
-            "preset": self.preset,
-            "trigger_strength_pct": self.trigger_strength_pct,
-            "haptics_strength_pct": self.haptics_strength_pct,
-            "auto_adapt": self.auto_adapt,
-        }
-
-
+        return {"preset": self.preset, "trigger_strength_pct": self.trigger_strength_pct,
+                "haptics_strength_pct": self.haptics_strength_pct, "auto_adapt": self.auto_adapt}
 @dataclass(frozen=True, slots=True)
 class _PresetSpec:
     left: TriggerEffect
@@ -51,63 +44,37 @@ class _PresetSpec:
     duck: float
     transient: float
     eco: bool
-
-
 _OFF = TriggerEffect(mode="off")
 _PRESET_SPECS: dict[EasyPresetId, _PresetSpec] = {
-    "auto": _PresetSpec(
-        left=_OFF, right=_OFF, rgb=(0, 180, 216),
-        haptics_mode="standard", crossover_hz=160.0, duck=0.0, transient=0.5, eco=False,
-    ),
+    "auto": _PresetSpec(_OFF, _OFF, (0, 180, 216), "standard", 160.0, 0.0, 0.5, False),
     "fps": _PresetSpec(
-        left=TriggerEffect(mode="feedback", position=2, strength=4),
-        right=TriggerEffect(mode="weapon", position=2, end_position=5, strength=7),
-        rgb=(230, 57, 70), haptics_mode="transient_center_duck",
-        crossover_hz=180.0, duck=0.65, transient=1.4, eco=False,
-    ),
+        TriggerEffect(mode="feedback", position=2, strength=4),
+        TriggerEffect(mode="weapon", position=2, end_position=5, strength=7),
+        (230, 57, 70), "transient_center_duck", 180.0, 0.65, 1.4, False),
     "race": _PresetSpec(
-        left=TriggerEffect(mode="feedback", zones=(0, 1, 2, 3, 4, 5, 6, 7, 8, 8)),
-        right=TriggerEffect(mode="vibration", position=4, strength=6, frequency=28),
-        rgb=(245, 158, 11), haptics_mode="standard",
-        crossover_hz=120.0, duck=0.0, transient=0.4, eco=False,
-    ),
+        TriggerEffect(mode="feedback", zones=(0, 1, 2, 3, 4, 5, 6, 7, 8, 8)),
+        TriggerEffect(mode="vibration", position=4, strength=6, frequency=28),
+        (245, 158, 11), "standard", 120.0, 0.0, 0.4, False),
     "story": _PresetSpec(
-        left=TriggerEffect(mode="feedback", position=2, strength=4),
-        right=TriggerEffect(mode="weapon", position=2, end_position=6, strength=6),
-        rgb=(147, 51, 234), haptics_mode="transient_center_duck",
-        crossover_hz=155.0, duck=0.70, transient=1.2, eco=False,
-    ),
-    "eco": _PresetSpec(
-        left=_OFF, right=_OFF, rgb=(16, 185, 129),
-        haptics_mode="standard", crossover_hz=160.0, duck=0.0, transient=0.0, eco=True,
-    ),
+        TriggerEffect(mode="feedback", position=2, strength=4),
+        TriggerEffect(mode="weapon", position=2, end_position=6, strength=6),
+        (147, 51, 234), "transient_center_duck", 155.0, 0.70, 1.2, False),
+    "eco": _PresetSpec(_OFF, _OFF, (16, 185, 129), "standard", 160.0, 0.0, 0.0, True),
 }
-
-
 def _require_pct(name: str, val: object) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= 100):
         raise ValueError(f"{name} must be an int in [0, 100], got {val!r}")
     return val
-
-
 def _require_preset(val: object) -> EasyPresetId:
-    if not isinstance(val, str) or val not in _VALID_PRESETS:
+    if not isinstance(val, str) or val not in _PRESET_MAP:
         raise ValueError(f"Unsupported easy preset: {val!r}")
-    return val  # type: ignore[return-value]
-
-
+    return _PRESET_MAP[val]
 def _require_bool(name: str, val: object) -> bool:
     if type(val) is not bool:
         raise ValueError(f"{name} must be a bool, got {type(val).__name__}")
     return val
-
-
 def _scale_force(raw: int, factor: float) -> int:
-    if raw <= 0:
-        return 0
-    return max(1, min(8, round(raw * factor)))
-
-
+    return 0 if raw <= 0 else max(1, min(8, round(raw * factor)))
 def scale_trigger_effect(effect: TriggerEffect, strength_pct: int) -> TriggerEffect:
     """Scale an official TriggerEffect by [0..100]% (0%->off; ALWAYS allow_unofficial=False)."""
     if not isinstance(effect, TriggerEffect):
@@ -115,148 +82,112 @@ def scale_trigger_effect(effect: TriggerEffect, strength_pct: int) -> TriggerEff
     pct = _require_pct("strength_pct", strength_pct)
     if pct == 0 or effect.mode == "off":
         return TriggerEffect(mode="off")
-    # Enforce Trigger Opcode Firewall BEFORE & AFTER scaling (never allows unofficial opcodes).
     effect.encode(allow_unofficial=False)
     factor = pct / 100.0
-    if effect.mode == "feedback" and effect.zones is not None:
-        scaled = replace(effect, zones=tuple(_scale_force(z, factor) for z in effect.zones))
-    else:
-        scaled = replace(effect, strength=_scale_force(effect.strength, factor))
+    scaled = (
+        replace(effect, zones=tuple(_scale_force(z, factor) for z in effect.zones))
+        if (effect.mode == "feedback" and effect.zones is not None)
+        else replace(effect, strength=_scale_force(effect.strength, factor))
+    )
     scaled.encode(allow_unofficial=False)
     return scaled
-
-
 def _validate_now(now: float | None, clock: Callable[[], float]) -> float:
     if now is None:
         return float(clock())
     if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
         raise ValueError(f"now must be finite numeric or None, got {now!r}")
     return float(now)
-
-
 class EasyPresetController:
     """Thread-safe atomic controller for Simple-mode Feel presets, sliders, and Feel Test."""
-
     def __init__(
-        self,
-        engine: Any,
-        *,
-        clock: Callable[[], float] = time.monotonic,
+        self, engine: Any, *, clock: Callable[[], float] = time.monotonic,
         feel_test_cooldown_s: float = _DEFAULT_FEEL_COOLDOWN_S,
     ) -> None:
-        self._engine = engine
-        self._clock = clock
+        self._engine, self._clock = engine, clock
         self._feel_cooldown_s = max(0.0, float(feel_test_cooldown_s))
-        self._lock = threading.Lock()
-        self._state = EasyModeState()
-        self._last_feel_ts: float = -1e9
+        self._lock, self._state, self._last_feel_ts = threading.Lock(), EasyModeState(), -1e9
         self._pending_r2: tuple[TriggerEffect, str] | None = None
-
+        if callable(bind := getattr(getattr(engine, "_fw2", None), "bind_p10_chords", None)):
+            bind(on_cycle_easy_mode=self.cycle_preset,
+                 on_adjust_haptics=self.adjust_haptics_strength)
     def get_state(self) -> EasyModeState:
         with self._lock:
             return self._state
-
     def get_status(self) -> dict[str, object]:
         with self._lock:
             data = self._state.to_dict()
             data["r2_deferred"] = self._pending_r2 is not None
             return data
-
     def _current_r2(self) -> int:
-        inp = getattr(self._engine, "_latest_input", None)
-        return int(getattr(inp, "r2", 0))
-
+        return int(getattr(getattr(self._engine, "_latest_input", None), "r2", 0))
     def _is_yield_active(self) -> bool:
         return bool(getattr(self._engine, "is_yielding_hid", False))
-
     def _apply_haptics_and_eco(self, st: EasyModeState, spec: _PresetSpec) -> None:
         gain = 0.0 if st.haptics_strength_pct == 0 else round(st.haptics_strength_pct * 0.016, 3)
-        if spec.eco:
-            gain = min(gain, 0.5)
+        gain = min(gain, 0.5) if spec.eco else gain
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             self._engine.configure_haptics(
-                crossover_hz=spec.crossover_hz,
-                haptics_gain=gain,
-                haptics_mode=spec.haptics_mode,
-                center_duck_strength=spec.duck,
-                transient_boost=spec.transient,
-            )
+                crossover_hz=spec.crossover_hz, haptics_gain=gain, haptics_mode=spec.haptics_mode,
+                center_duck_strength=spec.duck, transient_boost=spec.transient)
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            pg_patch: dict[str, object] = (
+            pg: dict[str, object] = (
                 {"enabled": True, "auto_eco_throttle_enabled": True}
-                if spec.eco
-                else {"auto_eco_throttle_enabled": False}
-            )
-            self._engine.update_power_guardian_config(pg_patch)
-
+                if spec.eco else {"auto_eco_throttle_enabled": False})
+            self._engine.update_power_guardian_config(pg)
     def _apply_triggers_and_led(
         self, st: EasyModeState, spec: _PresetSpec,
-        *, yield_active: bool, r2: int, now: float | None,
+        *, yield_active: bool, r2: int, now: float | None, flash_mode: bool = True,
     ) -> bool:
         left_eff = scale_trigger_effect(spec.left, st.trigger_strength_pct)
         right_eff = scale_trigger_effect(spec.right, st.trigger_strength_pct)
-        r2_deferred = r2 >= _R2_MID_PULL_THRESHOLD
-        label = f"easy:{st.preset}"
+        r2_def, label = r2 >= _R2_MID_PULL_THRESHOLD, f"easy:{st.preset}"
         with self._lock:
-            self._pending_r2 = (right_eff, label) if r2_deferred else None
+            self._pending_r2 = (right_eff, label) if r2_def else None
         if yield_active:
-            return r2_deferred
+            return r2_def
         if st.preset == "auto":
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 self._engine.set_auto_profile_enabled(st.auto_adapt)
-            if not r2_deferred:
+            if not r2_def:
                 with contextlib.suppress(OSError, RuntimeError):
                     self._engine.clear_manual_override(now=now)
         else:
-            cmd = (
-                OutputCommand(left_trigger=left_eff, lightbar_rgb=spec.rgb)
-                if r2_deferred
-                else OutputCommand(
-                    left_trigger=left_eff, right_trigger=right_eff, lightbar_rgb=spec.rgb
-                )
-            )
+            cmd = (OutputCommand(left_trigger=left_eff, lightbar_rgb=spec.rgb) if r2_def
+                   else OutputCommand(left_trigger=left_eff, right_trigger=right_eff,
+                                      lightbar_rgb=spec.rgb))
             with contextlib.suppress(OSError, RuntimeError):
                 self._engine.apply_manual_command(cmd, label=label, now=now)
-        self._trigger_mode_flash(st.preset, yield_active=yield_active, r2=r2)
-        return r2_deferred
-
+        if flash_mode:
+            self._trigger_mode_flash(st.preset, yield_active=yield_active, r2=r2)
+        return r2_def
     def _trigger_mode_flash(self, preset: EasyPresetId, *, yield_active: bool, r2: int) -> None:
         if yield_active or r2 >= _R2_MID_PULL_THRESHOLD:
             return
-        fw2 = getattr(self._engine, "_fw2", None)
-        led = getattr(fw2, "_led_effects", None)
-        flash = getattr(led, "trigger_mode_flash", None)
-        if callable(flash):
+        led = getattr(getattr(self._engine, "_fw2", None), "_led_effects", None)
+        if callable(flash := getattr(led, "trigger_mode_flash", None)):
             with contextlib.suppress(Exception):
-                flash(preset, yield_active=yield_active, r2=r2)
-
+                flash(preset, yield_active=yield_active, r2=r2,
+                      vcm_tap_cb=lambda: self._engine.run_channel_test(
+                          "vcm_both", duration_ms=60, gain=0.22))
     def poll_pending_release(self, *, now: float | None = None) -> bool:
         """Apply deferred R2 trigger swap once user releases R2 below 16 and not yielding."""
         if self._is_yield_active() or self._current_r2() >= _R2_MID_PULL_THRESHOLD:
             return False
         with self._lock:
-            pending = self._pending_r2
-            if pending is None:
+            if (pending := self._pending_r2) is None:
                 return False
-            self._pending_r2 = None
-            st = self._state
+            self._pending_r2, st = None, self._state
         eff, label = pending
         with contextlib.suppress(OSError, RuntimeError):
             if st.preset == "auto":
                 self._engine.clear_manual_override(now=now)
             else:
                 self._engine.apply_manual_command(
-                    OutputCommand(right_trigger=eff), label=label, now=now
-                )
+                    OutputCommand(right_trigger=eff), label=label, now=now)
         return True
-
     def apply_preset(
-        self,
-        preset: EasyPresetId | None = None,
-        *,
-        trigger_strength_pct: int | None = None,
-        haptics_strength_pct: int | None = None,
-        auto_adapt: bool | None = None,
+        self, preset: EasyPresetId | None = None, *, trigger_strength_pct: int | None = None,
+        haptics_strength_pct: int | None = None, auto_adapt: bool | None = None,
         now: float | None = None,
     ) -> dict[str, object]:
         """Atomically update Easy preset/sliders while honoring yield & mid-pull protection."""
@@ -264,22 +195,14 @@ class EasyPresetController:
             cur = self._state
             nxt = EasyModeState(
                 preset=cur.preset if preset is None else _require_preset(preset),
-                trigger_strength_pct=(
-                    cur.trigger_strength_pct
-                    if trigger_strength_pct is None
-                    else _require_pct("trigger_strength_pct", trigger_strength_pct)
-                ),
-                haptics_strength_pct=(
-                    cur.haptics_strength_pct
-                    if haptics_strength_pct is None
-                    else _require_pct("haptics_strength_pct", haptics_strength_pct)
-                ),
-                auto_adapt=(
-                    cur.auto_adapt
-                    if auto_adapt is None
-                    else _require_bool("auto_adapt", auto_adapt)
-                ),
-            )
+                trigger_strength_pct=(cur.trigger_strength_pct if trigger_strength_pct is None
+                                      else _require_pct("trigger_strength_pct",
+                                                        trigger_strength_pct)),
+                haptics_strength_pct=(cur.haptics_strength_pct if haptics_strength_pct is None
+                                      else _require_pct("haptics_strength_pct",
+                                                        haptics_strength_pct)),
+                auto_adapt=(cur.auto_adapt if auto_adapt is None
+                            else _require_bool("auto_adapt", auto_adapt)))
             self._state = nxt
         spec = _PRESET_SPECS[nxt.preset]
         if auto_adapt is not None:
@@ -287,27 +210,18 @@ class EasyPresetController:
                 self._engine.set_auto_profile_enabled(nxt.auto_adapt)
         self._apply_haptics_and_eco(nxt, spec)
         r2_def = self._apply_triggers_and_led(
-            nxt, spec, yield_active=self._is_yield_active(), r2=self._current_r2(), now=now
-        )
-        out = nxt.to_dict()
-        out["r2_deferred"] = r2_def
-        return out
-
+            nxt, spec, yield_active=self._is_yield_active(), r2=self._current_r2(), now=now,
+            flash_mode=(preset is not None))
+        return nxt.to_dict() | {"r2_deferred": r2_def}
     def cycle_preset(self, delta: int = 1, *, now: float | None = None) -> dict[str, object]:
-        """Step through the 5 Easy presets cyclically (used by opt-in P10 chords)."""
-        cur = self.get_state().preset
-        idx = EASY_PRESET_ORDER.index(cur)
+        idx = EASY_PRESET_ORDER.index(self.get_state().preset)
         nxt = EASY_PRESET_ORDER[(idx + (1 if delta >= 0 else -1)) % len(EASY_PRESET_ORDER)]
         return self.apply_preset(nxt, now=now)
-
     def adjust_haptics_strength(
         self, delta_pct: int, *, now: float | None = None
     ) -> dict[str, object]:
-        """Adjust Easy haptics strength slider by delta_pct clamped to [0, 100]."""
-        cur = self.get_state().haptics_strength_pct
-        nxt_pct = max(0, min(100, cur + int(delta_pct)))
-        return self.apply_preset(haptics_strength_pct=nxt_pct, now=now)
-
+        nxt = max(0, min(100, self.get_state().haptics_strength_pct + int(delta_pct)))
+        return self.apply_preset(haptics_strength_pct=nxt, now=now)
     def run_feel_test(self, *, now: float | None = None) -> dict[str, object]:
         """Fire a guarded short tactile preview pulse (1.0s cooldown, yield & r2>=16 blocked)."""
         ts = _validate_now(now, self._clock)
@@ -318,18 +232,107 @@ class EasyPresetController:
         with self._lock:
             if (ts - self._last_feel_ts) < self._feel_cooldown_s:
                 return {"ok": False, "triggered": False, "reason": "cooldown"}
-            self._last_feel_ts = ts
-            st = self._state
+            self._last_feel_ts, st = ts, self._state
         gain = max(0.15, min(0.85, (st.haptics_strength_pct / 100.0) * 0.7))
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             self._engine.run_channel_test("vcm_both", duration_ms=160, gain=gain)
         return {"ok": True, "triggered": True, "reason": "ok", "preset": st.preset}
-
-
+def plan_p10_chords(
+    st: Any, state: InputState, edge: EdgeTelemetryState, mute_down: bool,
+    ts: float, fn_repeat_s: float, ops: list[tuple[str, float]],
+) -> None:
+    """Plan opt-in P10 Mute-hold & Edge Fn+D-Pad chords (zero SendInput, zero mute bleed)."""
+    dpad = state.dpad
+    if not mute_down:
+        st.chord_opt_at, st.chord_opt_fired = None, False
+        st.chord_touch, st.chord_rep_ts = False, None
+        if edge.is_edge and (edge.fn_left or edge.fn_right):
+            if dpad in (_DPAD_LEFT, _DPAD_RIGHT) and st.chord_dpad != dpad:
+                ops.append(("edge_fn_mode_prev" if dpad == _DPAD_LEFT
+                            else "edge_fn_mode_next", 0.0))
+            st.chord_dpad = dpad
+        else:
+            st.chord_dpad = 8
+        return
+    hit = False
+    if dpad in (_DPAD_LEFT, _DPAD_RIGHT) and st.chord_dpad != dpad:
+        hit = True
+        ops.append(("chord_mode_prev" if dpad == _DPAD_LEFT else "chord_mode_next", 0.0))
+    elif dpad in (0, 4) and (st.chord_dpad != dpad or st.chord_rep_ts is None
+                             or (ts - st.chord_rep_ts) >= fn_repeat_s - _EPS_S):
+        hit, st.chord_rep_ts = True, ts
+        ops.append(("chord_haptics_up", 10.0) if dpad == 0 else ("chord_haptics_down", -10.0))
+    touch = bool(state.buttons_2 & _BTN2_TOUCH)
+    if touch and not st.chord_touch:
+        hit = True
+        ops.append(("chord_toggle_haptics", 0.0))
+    if state.buttons_1 & _BTN1_OPT:
+        hit = True
+        if st.chord_opt_at is None:
+            st.chord_opt_at, st.chord_opt_fired = ts, False
+        elif not st.chord_opt_fired and (ts - st.chord_opt_at) >= _CHORD_BT_HOLD_S - _EPS_S:
+            st.chord_opt_fired = True
+            ops.append(("chord_bt_disconnect", 0.0))
+    else:
+        st.chord_opt_at, st.chord_opt_fired = None, False
+    if hit:
+        st.mute_long_fired = True
+        st.mute_at = ts if st.mute_at is None else st.mute_at
+    st.chord_dpad, st.chord_touch = dpad, touch
+def build_autostart_command(
+    *, port: int = 8765, executable: str | None = None, frozen: bool | None = None
+) -> str:
+    """Build a safe HKCU\\...\\Run tray launch command (blocks reserved USB/IP port 3240)."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Autostart port must be int in [1, 65535], got {port!r}")
+    if port == _FORBIDDEN_AUTOSTART_PORT:
+        raise ValueError("Port 3240 is reserved for local USB/IP")
+    exe = (sys.executable if executable is None else str(executable)).strip()
+    if not exe or any(ch in exe for ch in ('"', "\r", "\n", "\x00")):
+        raise ValueError("Invalid executable path for autostart")
+    is_frz = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    return (f'"{exe}" serve --tray --minimized --port {port}' if is_frz
+            else f'"{exe}" -m dualsense_bridge serve --tray --minimized --port {port}')
+def _load_winreg(_winreg_mod: Any = None) -> Any:
+    if _winreg_mod is not None:
+        return _winreg_mod
+    import winreg
+    return winreg
+def get_autostart_enabled(*, _platform: str | None = None, _winreg_mod: Any = None) -> bool:
+    """Return True iff DualSenseBridge autostart entry exists in HKCU\\...\\Run."""
+    if (sys.platform if _platform is None else _platform) != "win32":
+        return False
+    wr = _load_winreg(_winreg_mod)
+    try:
+        with wr.OpenKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, wr.KEY_READ) as key:
+            val, _ = wr.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return bool(isinstance(val, str) and val.strip())
+    except OSError:
+        return False
+def set_autostart_enabled(
+    enabled: bool, *, port: int = 8765, executable: str | None = None,
+    _platform: str | None = None, _winreg_mod: Any = None,
+) -> bool:
+    """Enable or disable HKCU\\...\\Run tray autostart (fail-closed on non-Windows/errors)."""
+    if type(enabled) is not bool:
+        raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+    cmd = build_autostart_command(port=port, executable=executable) if enabled else ""
+    if (sys.platform if _platform is None else _platform) != "win32":
+        return False
+    wr = _load_winreg(_winreg_mod)
+    try:
+        if enabled:
+            with wr.CreateKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH) as key:
+                wr.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, wr.REG_SZ, cmd)
+            return True
+        with (wr.OpenKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, wr.KEY_SET_VALUE) as key,
+              contextlib.suppress(FileNotFoundError)):
+            wr.DeleteValue(key, AUTOSTART_VALUE_NAME)
+        return False
+    except OSError as exc:
+        logger.warning("Autostart registry update failed (%s)", type(exc).__name__)
+        return False
 __all__ = [
-    "EASY_PRESET_ORDER",
-    "EasyModeState",
-    "EasyPresetController",
-    "EasyPresetId",
-    "scale_trigger_effect",
-]
+    "AUTOSTART_REG_PATH", "AUTOSTART_VALUE_NAME", "EASY_PRESET_ORDER", "EasyModeState",
+    "EasyPresetController", "EasyPresetId", "build_autostart_command", "get_autostart_enabled",
+    "plan_p10_chords", "scale_trigger_effect", "set_autostart_enabled"]

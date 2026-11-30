@@ -973,3 +973,391 @@ def test_task3_cli_frozen_double_click_defaults_to_serve_tray(
     assert argv == ["serve", "--tray"] and dbl is True
 
 
+
+
+# ---------------------------------------------------------------------------
+# Task 4: P10 Collision-Free Controller Chords & Lightbar/VCM Feedback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_task4_chords_strictly_off_by_default_and_zero_sendinput() -> None:
+    """Task 4: P10 chords MUST default to OFF (chords_enabled=False) & zero SendInput."""
+    from dualsense_bridge.audio.endpoint_volume import MockAudioEndpointController
+    from dualsense_bridge.core.hardware_deck import HardwareControlDeck, HardwareDeckConfig
+    from dualsense_bridge.protocol.constants import DUALSENSE_EDGE_PID, DUALSENSE_PID
+    from dualsense_bridge.protocol.reports import InputState
+
+    cfg = HardwareDeckConfig()
+    assert cfg.chords_enabled is False
+    assert cfg.to_dict()["chords_enabled"] is False
+    with pytest.raises(ValueError):
+        cfg.with_patch({"chords_enabled": "yes"})
+
+    # Zero SendInput invariant across Task 4 files
+    src_root = pathlib.Path(__file__).resolve().parents[1] / "src" / "dualsense_bridge" / "core"
+    for rel in ("hardware_deck.py", "led_effects.py", "_runtime/_fw2_runtime.py"):
+        assert "SendInput" not in (src_root / rel).read_text(encoding="utf-8")
+
+    # Even with enabled=True (regular Mute deck on) and chords_enabled=False -> 0 chords fire!
+    events: list[str] = []
+    audio = MockAudioEndpointController()
+    deck = HardwareControlDeck(
+        audio,
+        HardwareDeckConfig(enabled=True, chords_enabled=False),
+        on_toggle_live_haptics=lambda: events.append("haptics"),
+        on_cycle_easy_mode=lambda d: events.append(f"mode:{d}"),
+        on_adjust_haptics=lambda d: events.append(f"gain:{d}"),
+        on_request_bt_disconnect=lambda: events.append("bt_disc"),
+    )
+    # Mute + D-Pad Right / Left / Up / Down / Touchpad / Options(2s) / Edge Fn+Right
+    for ts, st, pid in (
+        (1.0, InputState(buttons_2=0x04, dpad=2), DUALSENSE_PID),
+        (1.1, InputState(buttons_2=0x04, dpad=6), DUALSENSE_PID),
+        (1.2, InputState(buttons_2=0x04, dpad=0), DUALSENSE_PID),
+        (1.3, InputState(buttons_2=0x04, dpad=4), DUALSENSE_PID),
+        (1.4, InputState(buttons_2=0x06), DUALSENSE_PID),
+        (1.5, InputState(buttons_2=0x04, buttons_1=0x20), DUALSENSE_PID),
+        (3.5, InputState(buttons_2=0x04, buttons_1=0x20), DUALSENSE_PID),
+        (3.6, InputState(buttons_2=0x10, dpad=2), DUALSENSE_EDGE_PID),
+    ):
+        res = deck.process_input(st, pid=pid, now=ts)
+        assert not any(a.startswith(("chord_", "edge_fn_mode")) for a in res.actions_fired)
+    assert events == []
+
+
+@pytest.mark.unit
+def test_task4_opt_in_chords_zero_mute_bleed_edge_fn_and_yield_suppression() -> None:
+    """Task 4: Opt-in chords dispatch cleanly with zero mic-mute bleed & yield suppression."""
+    from dualsense_bridge.audio.endpoint_volume import MockAudioEndpointController
+    from dualsense_bridge.core.hardware_deck import HardwareControlDeck, HardwareDeckConfig
+    from dualsense_bridge.protocol.constants import DUALSENSE_EDGE_PID, DUALSENSE_PID
+    from dualsense_bridge.protocol.reports import InputState
+
+    events: list[str] = []
+    audio = MockAudioEndpointController(master_volume=0.5, mic_muted=False, master_muted=False)
+    deck = HardwareControlDeck(
+        audio,
+        HardwareDeckConfig(enabled=True, chords_enabled=True, mute_long_press_ms=750),
+        on_toggle_live_haptics=lambda: events.append("toggle_haptics"),
+        on_cycle_easy_mode=lambda d: events.append(f"mode:{d}"),
+        on_adjust_haptics=lambda d: events.append(f"gain:{d}"),
+        on_request_bt_disconnect=lambda: events.append("bt_disc"),
+    )
+
+    # 1. Mute + D-Pad Right -> mode:+1, then Mute release MUST NOT toggle mic/master mute!
+    r1 = deck.process_input(InputState(buttons_2=0x04, dpad=8), pid=DUALSENSE_PID, now=10.0)
+    assert r1.actions_fired == ()
+    r2 = deck.process_input(InputState(buttons_2=0x04, dpad=2), pid=DUALSENSE_PID, now=10.1)
+    assert "chord_mode_next" in r2.actions_fired
+    # Held D-Pad Right on next frame does NOT re-trigger (edge-triggered!)
+    r2b = deck.process_input(InputState(buttons_2=0x04, dpad=2), pid=DUALSENSE_PID, now=10.2)
+    assert r2b.actions_fired == ()
+    # Release Mute -> ZERO mic/master mute leak!
+    r3 = deck.process_input(InputState(buttons_2=0x00, dpad=8), pid=DUALSENSE_PID, now=10.3)
+    assert r3.actions_fired == ()
+    assert audio.get_status().mic_muted is False and audio.get_status().master_muted is False
+
+    # 2. Mute + D-Pad Left -> mode:-1; Mute + Up/Down -> gain:+10/-10; Mute + Touchpad -> haptics
+    deck.process_input(InputState(buttons_2=0x04, dpad=6), pid=DUALSENSE_PID, now=11.0)
+    deck.process_input(InputState(buttons_2=0x04, dpad=0), pid=DUALSENSE_PID, now=11.2)
+    deck.process_input(InputState(buttons_2=0x04, dpad=4), pid=DUALSENSE_PID, now=11.5)
+    deck.process_input(InputState(buttons_2=0x06, dpad=8), pid=DUALSENSE_PID, now=11.6)
+    r_rel = deck.process_input(InputState(buttons_2=0x00, dpad=8), pid=DUALSENSE_PID, now=12.5)
+    assert r_rel.actions_fired == ()
+    assert audio.get_status().mic_muted is False and audio.get_status().master_muted is False
+    assert events == ["mode:1", "mode:-1", "gain:10", "gain:-10", "toggle_haptics"]
+
+    # 3. Mute + Options held 1.5s -> BT disconnect once, zero master_mute bleed at 0.75s!
+    deck.process_input(InputState(buttons_2=0x04, buttons_1=0x20), pid=DUALSENSE_PID, now=20.0)
+    r_mid = deck.process_input(
+        InputState(buttons_2=0x04, buttons_1=0x20), pid=DUALSENSE_PID, now=21.0
+    )
+    assert r_mid.actions_fired == () and audio.get_status().master_muted is False
+    r_bt = deck.process_input(
+        InputState(buttons_2=0x04, buttons_1=0x20), pid=DUALSENSE_PID, now=21.55
+    )
+    assert "chord_bt_disconnect" in r_bt.actions_fired
+    r_bt_hold = deck.process_input(
+        InputState(buttons_2=0x04, buttons_1=0x20), pid=DUALSENSE_PID, now=22.0
+    )
+    assert r_bt_hold.actions_fired == ()
+    deck.process_input(InputState(), pid=DUALSENSE_PID, now=22.1)
+    assert events[-1] == "bt_disc"
+
+    # 4. DualSense Edge Fn + D-Pad Left / Right cycles Easy modes!
+    re1 = deck.process_input(InputState(buttons_2=0x10, dpad=6), pid=DUALSENSE_EDGE_PID, now=25.0)
+    re2 = deck.process_input(InputState(buttons_2=0x20, dpad=2), pid=DUALSENSE_EDGE_PID, now=25.1)
+    assert "edge_fn_mode_prev" in re1.actions_fired
+    assert "edge_fn_mode_next" in re2.actions_fired
+
+    # 5. yield_active=True completely suppresses ALL chords!
+    before = len(events)
+    ry = deck.process_input(
+        InputState(buttons_2=0x04, dpad=2), pid=DUALSENSE_PID, now=30.0, yield_active=True
+    )
+    assert ry.actions_fired == () and len(events) == before
+
+
+@pytest.mark.unit
+def test_task4_led_mode_flash_decay_guards_and_fw2_bt_only_wiring() -> None:
+    """Task 4: 0.4s Lightbar mode pulse + VCM tap, yield/r2>=16 guards, & FW2 BT-only wiring."""
+    from dualsense_bridge.audio.endpoint_volume import MockAudioEndpointController
+    from dualsense_bridge.core._runtime._fw2_runtime import Fw2RuntimeCoordinator
+    from dualsense_bridge.core.hardware_deck import HardwareDeckConfig
+    from dualsense_bridge.core.led_effects import (
+        MODE_FLASH_COLORS,
+        DynamicLightbarConfig,
+        DynamicLightbarController,
+    )
+    from dualsense_bridge.protocol.constants import DUALSENSE_PID
+    from dualsense_bridge.protocol.reports import InputState, OutputCommand
+
+    assert set(MODE_FLASH_COLORS) >= {"auto", "fps", "race", "story", "eco", "yield"}
+    led = DynamicLightbarController(DynamicLightbarConfig(mode="static"))
+    vcm_taps: list[str] = []
+
+    # Strictly suppressed when yield_active=True OR r2 >= 16!
+    f_yield = led.trigger_mode_flash(
+        "fps", yield_active=True, r2=0, now=10.0, vcm_tap_cb=lambda: vcm_taps.append("y")
+    )
+    assert f_yield.active is False and f_yield.suppressed_reason == "yield_active"
+    f_r2 = led.trigger_mode_flash(
+        "fps", yield_active=False, r2=16, now=10.0, vcm_tap_cb=lambda: vcm_taps.append("r2")
+    )
+    assert f_r2.active is False and f_r2.suppressed_reason == "r2_pressed"
+    assert vcm_taps == [] and led.has_active_flash(now=10.05) is False
+
+    # Valid flash fires 0.4s Lightbar pulse even in static mode + decays cleanly after 0.4s!
+    f_ok = led.trigger_mode_flash(
+        "fps", yield_active=False, r2=0, now=10.0, vcm_tap_cb=lambda: vcm_taps.append("fps")
+    )
+    assert f_ok.active is True and f_ok.vcm_tap_triggered is True and vcm_taps == ["fps"]
+    t_mid = led.tick(battery_percent=80, battery_status="discharging", now=10.1)
+    assert t_mid.should_emit is True and t_mid.rgb is not None and t_mid.rgb[0] > 120
+    t_end = led.tick(battery_percent=80, battery_status="discharging", now=10.45)
+    assert t_end.rgb is None and led.has_active_flash(now=10.45) is False
+
+    # Fw2RuntimeCoordinator: BT-only disconnect for Mute+Options 1.5s + Lightbar overlay
+    disc_calls: list[int] = []
+
+    class _FakeBtOps:
+        def find_first_radio(self) -> tuple[int | None, int | None, int]:
+            return (1, 1, 0)
+
+        def find_next_radio(self, _find_handle: int) -> tuple[int | None, int]:
+            return (None, 259)
+
+        def find_radio_close(self, _find_handle: int) -> None:
+            return None
+
+        def disconnect_acl(self, _radio_handle: int, _bth_addr: int) -> tuple[bool, int]:
+            disc_calls.append(1)
+            return (True, 0)
+
+        def close_handle(self, _handle: int) -> None:
+            return None
+
+    fw2 = Fw2RuntimeCoordinator(
+        MockAudioEndpointController(),
+        hardware_deck_config=HardwareDeckConfig(enabled=False, chords_enabled=True),
+        bt_disconnect_ops=_FakeBtOps(),
+    )
+    # USB mode: Mute+Options 1.5s MUST NOT trigger BT disconnect!
+    fw2.on_input_sample(
+        InputState(buttons_2=0x04, buttons_1=0x20),
+        pid=DUALSENSE_PID, connection_mode="usb", connected=True, mac_address="AA:BB:CC:DD:EE:FF",
+        now=50.0,
+    )
+    eff_usb = fw2.on_input_sample(
+        InputState(buttons_2=0x04, buttons_1=0x20),
+        pid=DUALSENSE_PID, connection_mode="usb", connected=True, mac_address="AA:BB:CC:DD:EE:FF",
+        now=51.6,
+    )
+    assert eff_usb.bt_disconnect_triggered is False
+    # Release & repeat on Bluetooth -> triggers clean BT ACL disconnect!
+    fw2.on_input_sample(
+        InputState(), pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True,
+        mac_address="AA:BB:CC:DD:EE:FF", now=52.0,
+    )
+    fw2.on_input_sample(
+        InputState(buttons_2=0x04, buttons_1=0x20),
+        pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True,
+        mac_address="AA:BB:CC:DD:EE:FF", now=53.0,
+    )
+    eff_bt = fw2.on_input_sample(
+        InputState(buttons_2=0x04, buttons_1=0x20),
+        pid=DUALSENSE_PID, connection_mode="bluetooth", connected=True,
+        mac_address="AA:BB:CC:DD:EE:FF", now=54.6,
+    )
+    assert eff_bt.bt_disconnect_triggered is True
+    # Flash overlay in FW2 shows on static mode and clears after 0.4s decay!
+    fw2.trigger_mode_flash("race", yield_active=False, r2=0, now=60.0)
+    fw2.on_input_sample(
+        InputState(), pid=DUALSENSE_PID, connection_mode="usb", connected=True, now=60.1
+    )
+    ov_on = fw2.apply_output_overlays(OutputCommand())
+    assert ov_on.lightbar_rgb is not None and ov_on.lightbar_rgb[0] > 120
+    fw2.on_input_sample(
+        InputState(), pid=DUALSENSE_PID, connection_mode="usb", connected=True, now=60.5
+    )
+    ov_off = fw2.apply_output_overlays(OutputCommand())
+    assert ov_off.lightbar_rgb is None
+
+
+@pytest.mark.unit
+def test_task4_end_to_end_engine_chord_flash_vcm_and_yield_clear(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 4: ensure_pnp_controllers auto-binds P10 chords, VCM tap, and yield flash clear."""
+    from dualsense_bridge.core._runtime._auto_chains import ensure_pnp_controllers
+    from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+    from dualsense_bridge.protocol.constants import DUALSENSE_PID
+    from dualsense_bridge.protocol.reports import InputState
+    from dualsense_bridge.transport.mock import MockDualSenseTransport
+
+    mock_tx = MockDualSenseTransport(wire_mode="usb")
+    mock_tx.open()
+    eng = DualSenseWorkbenchEngine(mock_tx, profile_dir=tmp_path / "p_e2e", explicit_mock=True)
+    vcm_calls: list[tuple[str, int, float]] = []
+
+    def _fake_channel_test(
+        target: str, *, duration_ms: int = 350, gain: float = 0.6, **_kw: object
+    ) -> dict[str, object]:
+        vcm_calls.append((target, duration_ms, gain))
+        return {"played": True}
+
+    monkeypatch.setattr(eng, "run_channel_test", _fake_channel_test)
+    easy, _chains = ensure_pnp_controllers(eng)
+    assert easy.get_state().preset == "auto"
+
+    # Opt in to P10 chords -> Mute + D-Pad Right cycles auto -> fps + Lightbar flash + VCM tap
+    eng.update_hardware_deck_config({"chords_enabled": True})
+    eng._fw2.on_input_sample(
+        InputState(buttons_2=0x04, dpad=2),
+        pid=DUALSENSE_PID, connection_mode="usb", connected=True, now=10.0,
+    )
+    assert easy.get_state().preset == "fps"
+    assert eng._fw2._led_effects.has_active_flash() is True
+    assert vcm_calls == [("vcm_both", 60, 0.22)]
+
+    # Entering yield immediately clears active Lightbar flash
+    eng._fw2.on_enter_yield()
+    assert eng._fw2._led_effects.has_active_flash() is False
+
+    # Deferred R2 swap applies cleanly once user releases R2 below 16
+    eng.set_mock_input(r2=45)
+    assert easy.apply_preset("race")["r2_deferred"] is True
+    assert easy.poll_pending_release() is False
+    eng.set_mock_input(r2=0)
+    assert easy.poll_pending_release() is True
+    assert easy.get_status()["r2_deferred"] is False
+
+
+@pytest.mark.unit
+def test_task3_win32_tray_quiet_balloon_flags_and_p4_hijack_dedup(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Task 3: Win32TrayBackend quiet balloon flags + click + P4 hijack alert dedup."""
+    import ctypes
+    from types import SimpleNamespace
+
+    from dualsense_bridge.audio.wasapi_com import AudioEndpointRoutingInfo, AudioRoutingSnapshot
+    from dualsense_bridge.core._runtime._auto_chains import AutoAutomationChains
+    from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+    from dualsense_bridge.core.win32_tray import (
+        NIF_INFO,
+        NIIF_NOSOUND,
+        NIIF_RESPECT_QUIET_TIME,
+        NIIF_WARNING,
+        NIM_MODIFY,
+        NIN_BALLOONUSERCLICK,
+        NOTIFYICONDATAW,
+        WM_TRAY_CALLBACK,
+        WM_TRAY_NOTIFY,
+        NullTrayBackend,
+        TrayCallbacks,
+        TrayState,
+        Win32TrayBackend,
+        Win32TrayLibs,
+        WindowsTrayController,
+    )
+    from dualsense_bridge.transport.mock import MockDualSenseTransport
+
+    posted: list[int] = []
+    notify_calls: list[tuple[int, int, int, str, str]] = []
+    clicked: list[str] = []
+
+    def _post_msg(_h: object, m: int, _w: int, _l: int) -> int:
+        posted.append(int(m))
+        return 1
+
+    def _shell_notify(msg: int, nid_ptr: object) -> int:
+        nid = ctypes.cast(nid_ptr, ctypes.POINTER(NOTIFYICONDATAW)).contents  # type: ignore[arg-type]
+        notify_calls.append(
+            (int(msg), int(nid.uFlags), int(nid.dwInfoFlags), str(nid.szInfoTitle), str(nid.szInfo))
+        )
+        return 1
+
+    fake_libs = Win32TrayLibs(
+        user32=SimpleNamespace(PostMessageW=_post_msg),
+        shell32=SimpleNamespace(Shell_NotifyIconW=_shell_notify),
+        kernel32=SimpleNamespace(),
+    )
+    be = Win32TrayBackend(libs=fake_libs)
+    be._hwnd, be._icon_added = 1234, True
+    be._callbacks = TrayCallbacks(on_balloon_click=lambda: clicked.append("balloon"))
+    assert be.show_notification(
+        "Hijack C:\\Users\\Alice\\game.exe",
+        "Switch default audio (serial: ABC123456)",
+        level="warn",
+    )
+    assert posted == [WM_TRAY_NOTIFY]
+    assert be._handle_tray_msg(fake_libs, WM_TRAY_NOTIFY, 0) is True
+    assert len(notify_calls) == 1
+    msg_id, flags, info_flags, title, body = notify_calls[0]
+    assert msg_id == NIM_MODIFY and flags == NIF_INFO
+    assert (info_flags & NIIF_RESPECT_QUIET_TIME) != 0
+    assert (info_flags & NIIF_NOSOUND) != 0 and (info_flags & NIIF_WARNING) != 0
+    assert "Alice" not in title and "ABC123456" not in body
+    assert be._handle_tray_msg(fake_libs, WM_TRAY_CALLBACK, NIN_BALLOONUSERCLICK) is True
+    assert clicked == ["balloon"]
+
+    # P4 debounced conflicts + AUDIO_DEFAULT_HIJACK tray warning deduped once per session
+    class _FakeHijackProbe:
+        def list_running_process_names(self) -> frozenset[str]:
+            return frozenset({"explorer.exe"})
+
+        def find_steam_root(self) -> pathlib.Path | None:
+            return None
+
+        def inspect_audio_routing(self) -> AudioRoutingSnapshot:
+            return AudioRoutingSnapshot(
+                probe_available=True,
+                default_render_console=AudioEndpointRoutingInfo(
+                    label="Wireless Controller", is_dualsense=True
+                ),
+            )
+
+    mock_tx = MockDualSenseTransport(wire_mode="usb")
+    mock_tx.open()
+    eng = DualSenseWorkbenchEngine(mock_tx, profile_dir=tmp_path / "p_p4", explicit_mock=True)
+    null_be = NullTrayBackend()
+    tray = WindowsTrayController(backend=null_be)
+    tray.start()
+    try:
+        chains = AutoAutomationChains(
+            eng,
+            prefs_path=tmp_path / "p4_prefs.json",
+            tray_notifier=tray.show_notification,
+            conflict_probe=_FakeHijackProbe(),
+        )
+        s1 = chains.evaluate_debounced_conflicts(now=100.0, force=True)
+        assert s1["ready"] is False and len(null_be.notifications) == 1
+        # Repeat forced evaluation in same session does NOT re-spam hijack balloon!
+        s2 = chains.evaluate_debounced_conflicts(now=200.0, force=True)
+        assert s2["ready"] is False and len(null_be.notifications) == 1
+        assert chains.get_cached_conflicts()["ready"] is False
+    finally:
+        tray.stop()
+    assert TrayState().active_label == "Default"
