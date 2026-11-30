@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import multiprocessing
 import os
 import pathlib
 import sys
@@ -10,6 +9,8 @@ import sys
 _SRC = pathlib.Path(__file__).resolve().parent / "src"
 
 if getattr(sys, "frozen", False):
+    import multiprocessing
+
     multiprocessing.freeze_support()
 elif _SRC.is_dir():
     _src_str = str(_SRC)

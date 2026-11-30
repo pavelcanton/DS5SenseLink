@@ -3,38 +3,21 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import contextlib
-import ipaddress
-import json
-import multiprocessing
 import os
-import re
 import sys
-import webbrowser
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from dualsense_bridge import __version__
-from dualsense_bridge.audio.playback import enumerate_winmm_audio_devices
-from dualsense_bridge.audio.wasapi_com import (
-    WasapiEndpointDescriptor,
-    enumerate_wasapi_render_endpoints,
-)
-from dualsense_bridge.doctor._scrub import scrub_diag_value, scrub_pii_text
-from dualsense_bridge.doctor.checks import RUDESKTOP_DEFAULT_PORT, run_diagnostics
-from dualsense_bridge.paths import is_frozen
-from dualsense_bridge.protocol._validation import mask_mac_address, strip_control_chars
-from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS
-from dualsense_bridge.transport import (
-    ConnectionMode,
-    enumerate_dualsense_hid_devices,
-    open_transport,
-)
 
 if TYPE_CHECKING:
+    import asyncio
+
     from aiohttp import web
 
+    from dualsense_bridge.audio.playback import AudioEndpointInfo
+    from dualsense_bridge.audio.wasapi_com import WasapiEndpointDescriptor
     from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
     from dualsense_bridge.core.win32_tray import (
         TrayBackend,
@@ -42,20 +25,22 @@ if TYPE_CHECKING:
         TrayState,
         WindowsTrayController,
     )
+    from dualsense_bridge.doctor.checks import DiagnosticReport
     from dualsense_bridge.mods.dsx_udp import DsxUdpServer
-    from dualsense_bridge.transport.base import ControllerTransport
+    from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS  # noqa: F401
+    from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 
     _TrayBundle = tuple[
         WindowsTrayController | None, asyncio.Task[None] | None, set[asyncio.Task[None]]
     ]
 
+RUDESKTOP_DEFAULT_PORT = 3240
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEFAULT_DSX_UDP_PORT = 6969
 _ENV_NO_BROWSER, _ENV_NO_PAUSE, _ENV_MOCK = (
     "DUALSENSE_NO_BROWSER", "DUALSENSE_NO_PAUSE", "DUALSENSE_MOCK",
 )
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-_WASAPI_VID_PID_RE = re.compile(r"VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}", re.IGNORECASE)
 
 
 class _HostValidationError(ValueError): ...
@@ -65,6 +50,79 @@ class _PortValidationError(ValueError): ...
 
 
 class _ServeStartupError(RuntimeError): ...
+
+
+def __getattr__(name: str) -> Any:
+    if name == "asyncio":
+        import asyncio as _asyncio
+
+        globals()["asyncio"] = _asyncio
+        return _asyncio
+    if name == "webbrowser":
+        import webbrowser as _webbrowser
+
+        globals()["webbrowser"] = _webbrowser
+        return _webbrowser
+    if name == "TRIGGER_PRESETS":
+        from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS as _PRESETS
+
+        globals()["TRIGGER_PRESETS"] = _PRESETS
+        return _PRESETS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _get_asyncio() -> Any:
+    mod = globals().get("asyncio")
+    return mod if mod is not None else __getattr__("asyncio")
+
+
+def _open_browser_url(url: str) -> None:
+    wb = globals().get("webbrowser")
+    if wb is None:
+        wb = __getattr__("webbrowser")
+    wb.open(url)
+
+
+def is_frozen() -> bool:
+    from dualsense_bridge.paths import is_frozen as _impl
+    return _impl()
+
+
+def run_diagnostics() -> DiagnosticReport:
+    from dualsense_bridge.doctor.checks import run_diagnostics as _impl
+    return _impl()
+
+
+def open_transport(
+    *, prefer_mock: bool = False, mock_wire_mode: ConnectionMode = "usb"
+) -> ControllerTransport:
+    from dualsense_bridge.transport import open_transport as _impl
+    return _impl(prefer_mock=prefer_mock, mock_wire_mode=mock_wire_mode)
+
+
+def enumerate_dualsense_hid_devices() -> list[DeviceInfo]:
+    from dualsense_bridge.transport import enumerate_dualsense_hid_devices as _impl
+    return _impl()
+
+
+def enumerate_wasapi_render_endpoints() -> list[WasapiEndpointDescriptor]:
+    from dualsense_bridge.audio.wasapi_com import enumerate_wasapi_render_endpoints as _impl
+    return _impl()
+
+
+def enumerate_winmm_audio_devices() -> list[AudioEndpointInfo]:
+    from dualsense_bridge.audio.playback import enumerate_winmm_audio_devices as _impl
+    return _impl()
+
+
+def _scrub_pii(text: str) -> str:
+    from dualsense_bridge.doctor._scrub import scrub_pii_text
+    return scrub_pii_text(text)
+
+
+def _scrub_diag(value: Any) -> Any:
+    from dualsense_bridge.doctor._scrub import scrub_diag_value
+    return scrub_diag_value(value)
 
 
 def _env_flag(name: str) -> bool:
@@ -141,6 +199,8 @@ def _resolve_bound_port(site: web.TCPSite, requested_port: int) -> int:
 
 def _verify_bound_sockets(site: web.TCPSite, requested_port: int) -> int:
     """Verify every bound socket is loopback-only and never lands on reserved port 3240."""
+    import ipaddress
+
     for sock in getattr(getattr(site, "_server", None), "sockets", None) or ():
         sn: object = sock.getsockname()
         if not isinstance(sn, tuple) or len(sn) < 2:
@@ -167,7 +227,7 @@ def _resolve_cli_argv(argv: Sequence[str] | None) -> tuple[Sequence[str] | None,
 
 
 def _print_missing_dependency(exc: ModuleNotFoundError) -> int:
-    pkg = scrub_pii_text(exc.name or "required dependency")
+    pkg = _scrub_pii(exc.name or "required dependency")
     _err(
         f"ERROR: Missing runtime dependency '{pkg}'.\nRun: py -m pip install -e .\n"
         "(Note: 'doctor' and 'probe-hid' work zero-install using Python stdlib only.)"
@@ -184,10 +244,12 @@ def _build_engine(
 
 
 def _cmd_doctor(as_json: bool) -> int:
+    import json
+
     try:
         report = run_diagnostics()
     except Exception as exc:
-        err = scrub_pii_text(str(exc))
+        err = _scrub_pii(str(exc))
         if as_json:
             doc = {"error": err, "has_errors": True, "error_count": 1, "warning_count": 0}
             print(json.dumps({**doc, "items": []}, indent=2, ensure_ascii=True))
@@ -203,73 +265,40 @@ def _cmd_doctor(as_json: bool) -> int:
     )
     for item in report.items:
         _safe_print(
-            f"[{item.level.upper().ljust(5)}] {scrub_pii_text(item.title)} ({item.code})\n"
-            f"        {scrub_pii_text(item.summary)}"
+            f"[{item.level.upper().ljust(5)}] {_scrub_pii(item.title)} ({item.code})\n"
+            f"        {_scrub_pii(item.summary)}"
         )
         if item.recommendation:
-            _safe_print(f"        -> {scrub_pii_text(item.recommendation)}")
+            _safe_print(f"        -> {_scrub_pii(item.recommendation)}")
     _safe_print(f"{'-' * 78}\nWarnings: {report.warning_count} | Errors: {report.error_count}")
     return 1 if report.has_errors else 0
 
 
 def _clean_cli_text(text: str) -> str:
-    return scrub_pii_text(strip_control_chars(scrub_pii_text(text)))
+    from dualsense_bridge._cli_runtime import clean_cli_text
+    return clean_cli_text(text)
 
 
 def _public_device_dict(dev: object) -> dict[str, Any]:
-    to_public = getattr(dev, "to_public_dict", None)
-    if callable(to_public):
-        raw = to_public()
-        if isinstance(raw, dict):
-            return raw
-    raw_serial = str(getattr(dev, "serial", "") or "").strip()
-    raw_mac = str(getattr(dev, "mac_address", "") or "")
-    return {
-        "vid": int(getattr(dev, "vid", 0)),
-        "pid": int(getattr(dev, "pid", 0)),
-        "product_name": strip_control_chars(str(getattr(dev, "product_name", "") or "")).strip(),
-        "connection_mode": strip_control_chars(
-            str(getattr(dev, "connection_mode", "") or "")
-        ).strip(),
-        "serial": "<redacted>" if raw_serial else "",
-        "mac_address": mask_mac_address(raw_mac),
-        "firmware_version": strip_control_chars(
-            str(getattr(dev, "firmware_version", "") or "")
-        ).strip(),
-        "update_version": strip_control_chars(
-            str(getattr(dev, "update_version", "") or "")
-        ).strip(),
-        "hardware_info": strip_control_chars(
-            str(getattr(dev, "hardware_info", "") or "")
-        ).strip(),
-        "build_date": strip_control_chars(str(getattr(dev, "build_date", "") or "")).strip(),
-    }
+    from dualsense_bridge._cli_runtime import public_device_dict
+    return public_device_dict(dev)
 
 
 def _format_safe_wasapi_instance(instance_id: str) -> str:
-    match = _WASAPI_VID_PID_RE.search(strip_control_chars(instance_id))
-    return match.group(0).upper() if match else "<redacted>"
+    from dualsense_bridge._cli_runtime import format_safe_wasapi_instance
+    return format_safe_wasapi_instance(instance_id)
 
 
 def _format_device_extras(dev: object) -> str:
-    pub = _public_device_dict(dev)
-    fields = (
-        ("MAC", "mac_address"), ("FW", "firmware_version"), ("update", "update_version"),
-        ("HW", "hardware_info"), ("build", "build_date"),
-    )
-    parts: list[str] = []
-    for lbl, key in fields:
-        val = _clean_cli_text(str(pub.get(key) or ""))
-        if val:
-            parts.append(f"{lbl}={val}")
-    return ", ".join(parts)
+    from dualsense_bridge._cli_runtime import format_device_extras
+    return format_device_extras(dev)
 
 
 def _print_probe_audio() -> None:
     try:
         wasapi_render: list[WasapiEndpointDescriptor] | None = enumerate_wasapi_render_endpoints()
     except (OSError, RuntimeError) as exc:
-        msg = scrub_pii_text(str(exc))
+        msg = _scrub_pii(str(exc))
         _err(f"WARNING: WASAPI render unavailable ({msg}); falling back to winmm.")
         wasapi_render = None
     if wasapi_render is not None:
@@ -285,7 +314,7 @@ def _print_probe_audio() -> None:
     try:
         audio = enumerate_winmm_audio_devices()
     except OSError as exc:
-        _err(f"WARNING: winmm audio enumeration unavailable ({scrub_pii_text(str(exc))}).")
+        _err(f"WARNING: winmm audio enumeration unavailable ({_scrub_pii(str(exc))}).")
         audio = []
     ds_a = [aep for aep in audio if aep.is_dualsense]
     _safe_print(f"DualSense Audio endpoints found: {len(ds_a)} (total system audio: {len(audio)})")
@@ -298,7 +327,7 @@ def _cmd_probe_hid() -> int:
     try:
         devices = enumerate_dualsense_hid_devices()
     except OSError as exc:
-        _err(f"ERROR: DualSense HID probe failed: {scrub_pii_text(str(exc))}")
+        _err(f"ERROR: DualSense HID probe failed: {_scrub_pii(str(exc))}")
         return 1
     _safe_print(f"DualSense HID devices found: {len(devices)}")
     for d in devices:
@@ -319,11 +348,12 @@ def _cmd_probe_hid() -> int:
 
 
 def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
-    if preset_name not in TRIGGER_PRESETS:
-        valid = ", ".join(sorted(TRIGGER_PRESETS))
-        _err(f"Unknown preset '{scrub_pii_text(preset_name)}'. Valid presets: {valid}")
+    presets = globals().get("TRIGGER_PRESETS") or __getattr__("TRIGGER_PRESETS")
+    if preset_name not in presets:
+        valid = ", ".join(sorted(presets))
+        _err(f"Unknown preset '{_scrub_pii(preset_name)}'. Valid presets: {valid}")
         return 2
-    effect, transport = TRIGGER_PRESETS[preset_name], None
+    effect, transport = presets[preset_name], None
     try:
         transport = open_transport(prefer_mock=prefer_mock)
         engine = _build_engine(transport, explicit_mock=prefer_mock)
@@ -342,7 +372,7 @@ def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
     except ModuleNotFoundError as exc:
         return _print_missing_dependency(exc)
     except Exception as exc:
-        _err(f"ERROR: Trigger test failed: {scrub_pii_text(str(exc))}")
+        _err(f"ERROR: Trigger test failed: {_scrub_pii(str(exc))}")
         return 1
     finally:
         if transport is not None:
@@ -359,7 +389,7 @@ async def _start_dsx_udp(engine: DualSenseWorkbenchEngine, udp_port: int) -> Dsx
     try:
         bound_udp = await dsx.start()
     except OSError as exc:
-        _err(f"WARNING: Could not bind DSX UDP port {udp_port}: {scrub_pii_text(str(exc))}")
+        _err(f"WARNING: Could not bind DSX UDP port {udp_port}: {_scrub_pii(str(exc))}")
         return None
     print(f"DSX Legacy UDP Server listening on udp://127.0.0.1:{bound_udp}", flush=True)
     return dsx
@@ -375,10 +405,11 @@ def _announce_server_ready(
         flush=True,
     )
     if open_browser and bound_port > 0:
+        wb = globals().get("webbrowser") or __getattr__("webbrowser")
         try:
-            webbrowser.open(url)
-        except (OSError, webbrowser.Error) as exc:
-            _err(f"WARNING: Could not open browser automatically: {scrub_pii_text(str(exc))}")
+            wb.open(url)
+        except (OSError, wb.Error) as exc:
+            _err(f"WARNING: Could not open browser automatically: {_scrub_pii(str(exc))}")
     return url
 
 
@@ -388,161 +419,54 @@ async def _start_dsu_udp(engine: DualSenseWorkbenchEngine, dsu_port: int) -> boo
     try:
         status = await engine.start_dsu(host="127.0.0.1", port=dsu_port)
     except (OSError, ValueError) as exc:
-        _err(f"WARNING: Could not bind DSU UDP port {dsu_port}: {scrub_pii_text(str(exc))}")
+        _err(f"WARNING: Could not bind DSU UDP port {dsu_port}: {_scrub_pii(str(exc))}")
         return False
     print(f"DSU Motion UDP Server listening on udp://127.0.0.1:{status['port']}", flush=True)
     return True
 
 
 def _build_tray_state(engine: DualSenseWorkbenchEngine) -> TrayState:
-    from dualsense_bridge.core.win32_tray import TrayState
+    from dualsense_bridge._cli_runtime import build_tray_state
 
-    snap = engine.get_snapshot()
-    arb, inp = snap["arbitration"], snap["input"]
-    return TrayState(
-        connection_mode=arb["connection_mode"], connected=bool(snap["connected"]),
-        battery_percent=int(inp["battery_percent"]), battery_status=inp["battery_status"],
-        active_label=str(arb.get("label") or "Default"),
-        live_haptics_running=bool(snap["audio"]["live_haptics"]["running"]),
-        eco_active=bool(snap.get("power_guardian", {}).get("eco_active", False)),
-    )
+    return build_tray_state(engine)
 
 
 async def _tray_refresh_loop(
     tray: WindowsTrayController, engine: DualSenseWorkbenchEngine, shutdown_event: asyncio.Event
 ) -> None:
-    while not shutdown_event.is_set() and tray.is_running:
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(shutdown_event.wait(), timeout=1.0)
-        if shutdown_event.is_set() or not tray.is_running:
-            break
-        with contextlib.suppress(Exception):
-            tray.update_state(_build_tray_state(engine))
+    from dualsense_bridge._cli_runtime import tray_refresh_loop
+
+    await tray_refresh_loop(tray, engine, shutdown_event)
 
 
 def _make_tray_callbacks(
     engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop, bg_tasks: set[asyncio.Task[None]],
 ) -> TrayCallbacks:
-    from dualsense_bridge.core.win32_tray import TrayCallbacks
+    from dualsense_bridge._cli_runtime import make_tray_callbacks
 
-    def _run_bg(fn: Callable[[], Any]) -> None:
-        if shutdown_event.is_set():
-            return
-
-        async def _worker() -> None:
-            if not shutdown_event.is_set():
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(fn)
-
-        def _spawn() -> None:
-            if not shutdown_event.is_set():
-                task = loop.create_task(_worker())
-                bg_tasks.add(task)
-                task.add_done_callback(bg_tasks.discard)
-
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(_spawn)
-
-    def _toggle_live() -> None:
-        (
-            engine.stop_live_haptics()
-            if engine.get_live_haptics_status().running
-            else engine.start_live_haptics("auto")
-        )
-
-    def _toggle_eco() -> None:
-        cur = bool(engine.get_power_guardian_status()["config"]["auto_eco_throttle_enabled"])
-        engine.update_power_guardian_config({"auto_eco_throttle_enabled": not cur})
-
-    def _quit() -> None:
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(shutdown_event.set)
-
-    return TrayCallbacks(
-        on_open_ui=lambda: _run_bg(lambda: webbrowser.open(url)),
-        on_toggle_live_haptics=lambda: _run_bg(_toggle_live),
-        on_toggle_eco=lambda: _run_bg(_toggle_eco),
-        on_disconnect_bt=lambda: _run_bg(engine.disconnect_bluetooth), on_quit=_quit,
+    return make_tray_callbacks(
+        engine, url, shutdown_event, loop, bg_tasks, open_url=_open_browser_url
     )
-
-
-async def _cleanup_aborted_tray_start(
-    tray: WindowsTrayController, start_fut: asyncio.Future[bool]
-) -> None:
-    stopped = False
-
-    def _stop_once(fut: asyncio.Future[bool]) -> None:
-        nonlocal stopped
-        if not stopped and not fut.cancelled() and fut.exception() is None and fut.result():
-            stopped = True
-            with contextlib.suppress(Exception):
-                tray.stop()
-
-    if not start_fut.done():
-        start_fut.add_done_callback(_stop_once)
-        with contextlib.suppress(BaseException):
-            await asyncio.wait_for(asyncio.shield(start_fut), timeout=2.0)
-    if start_fut.done():
-        _stop_once(start_fut)
 
 
 async def _start_tray_controller(
     engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop, *, backend: TrayBackend | None = None,
 ) -> _TrayBundle:
-    from dualsense_bridge.core.win32_tray import WindowsTrayController
+    from dualsense_bridge._cli_runtime import start_tray_controller
 
-    bg_tasks: set[asyncio.Task[None]] = set()
-    callbacks = _make_tray_callbacks(engine, url, shutdown_event, loop, bg_tasks)
-    tray = WindowsTrayController(
-        callbacks=callbacks, initial_state=_build_tray_state(engine), backend=backend
+    return await start_tray_controller(
+        engine, url, shutdown_event, loop, open_url=_open_browser_url, backend=backend
     )
-    start_fut: asyncio.Future[bool] = loop.run_in_executor(None, tray.start)
-    try:
-        started = await asyncio.shield(start_fut)
-    except BaseException:
-        await _cleanup_aborted_tray_start(tray, start_fut)
-        raise
-    if not started:
-        err = scrub_pii_text(tray.last_error or "unavailable")
-        _err(f"WARNING: System tray icon could not start ({err}).")
-        return None, None, bg_tasks
-    return tray, asyncio.create_task(_tray_refresh_loop(tray, engine, shutdown_event)), bg_tasks
 
 
 async def _cancel_tasks_deferred(
     tasks: Sequence[asyncio.Task[Any]], cancelled: asyncio.CancelledError | None
 ) -> asyncio.CancelledError | None:
-    cur = asyncio.current_task()
-    for task in tasks:
-        if task.done():
-            if not task.cancelled() and (exc := task.exception()) is not None:
-                _err(f"WARNING: Background task failed: {scrub_pii_text(str(exc))}")
-            continue
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError as exc:
-            outer = cur is not None and cur.cancelling() > 0
-            if (not task.cancelled() or outer) and cancelled is None:
-                cancelled = exc
-        except Exception as exc:
-            _err(f"WARNING: Background task failed: {scrub_pii_text(str(exc))}")
-    return cancelled
+    from dualsense_bridge._cli_runtime import cancel_tasks_deferred
 
-
-async def _run_cleanup_step(
-    label: str, step_fn: Callable[[], Awaitable[Any]], cancelled: asyncio.CancelledError | None
-) -> tuple[bool, asyncio.CancelledError | None]:
-    try:
-        await step_fn()
-        return True, cancelled
-    except asyncio.CancelledError as exc:
-        return False, exc if cancelled is None else cancelled
-    except Exception as exc:
-        _err(f"WARNING: {label} failed: {scrub_pii_text(str(exc))}")
-        return False, cancelled
+    return await cancel_tasks_deferred(tasks, cancelled)
 
 
 async def _teardown_serve(
@@ -551,36 +475,21 @@ async def _teardown_serve(
     *, tray_task: asyncio.Task[None] | None = None, tray: WindowsTrayController | None = None,
     tray_bg_tasks: set[asyncio.Task[None]] | None = None,
 ) -> None:
-    pending: list[asyncio.Task[Any]] = [t for t in (tray_task,) if t is not None]
-    if tray_bg_tasks:
-        pending.extend(list(tray_bg_tasks))
-    cancelled = await _cancel_tasks_deferred(pending, None)
-    steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
-    if tray is not None:
-        tray_ref = tray
-        steps.append(("Tray shutdown", lambda: asyncio.to_thread(tray_ref.stop)))
-    if runner is not None:
-        steps.append(("Web runner cleanup", runner.cleanup))
-    if dsx is not None:
-        steps.append(("DSX UDP shutdown", dsx.stop))
-    for label, step_fn in steps:
-        _, cancelled = await _run_cleanup_step(label, step_fn, cancelled)
-    engine_ok = False
-    if engine is not None:
-        engine_ok, cancelled = await _run_cleanup_step("Engine shutdown", engine.stop, cancelled)
-    if not engine_ok and transport is not None:
-        with contextlib.suppress(Exception):
-            transport.close()
-    if cancelled is not None:
-        raise cancelled
+    from dualsense_bridge._cli_runtime import teardown_serve
+
+    await teardown_serve(
+        runner, dsx, engine, transport, tray_task=tray_task, tray=tray, tray_bg_tasks=tray_bg_tasks
+    )
 
 
-async def _run_serve(
-    *, host: str, port: int, udp_port: int, prefer_mock: bool, wire_mode: ConnectionMode,
-    open_browser: bool, dsu_port: int = 0, enable_tray: bool = False,
-    tray_backend: TrayBackend | None = None,
-) -> None:
-    _validate_serve_endpoint(host, port, udp_port, dsu_port)
+async def _setup_serve_runtime(
+    *, prefer_mock: bool, wire_mode: ConnectionMode, udp_port: int, dsu_port: int
+) -> tuple[
+    ControllerTransport | None,
+    DualSenseWorkbenchEngine | None,
+    DsxUdpServer | None,
+    web.AppRunner | None,
+]:
     from aiohttp import web
 
     from dualsense_bridge.web.server import create_web_app
@@ -589,40 +498,67 @@ async def _run_serve(
     engine: DualSenseWorkbenchEngine | None = None
     dsx: DsxUdpServer | None = None
     runner: web.AppRunner | None = None
+    try:
+        transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
+        engine = _build_engine(transport, explicit_mock=prefer_mock)
+        await engine.start(poll_hz=25.0)
+        dsx = await _start_dsx_udp(engine, udp_port)
+        await _start_dsu_udp(engine, dsu_port)
+        runner = web.AppRunner(create_web_app(engine, dsx))
+        await runner.setup()
+    except BaseException:
+        await _teardown_serve(runner, dsx, engine, transport)
+        raise
+    return transport, engine, dsx, runner
+
+
+async def _run_serve(
+    *, host: str, port: int, udp_port: int, prefer_mock: bool, wire_mode: ConnectionMode,
+    open_browser: bool, dsu_port: int = 0, enable_tray: bool = False,
+    tray_backend: TrayBackend | None = None,
+) -> None:
+    import asyncio
+
+    from aiohttp import web
+
+    _validate_serve_endpoint(host, port, udp_port, dsu_port)
+    transport: ControllerTransport | None = None
+    engine: DualSenseWorkbenchEngine | None = None
+    dsx: DsxUdpServer | None = None
+    runner: web.AppRunner | None = None
     tray_bundle: _TrayBundle = (None, None, set())
     shutdown_event = asyncio.Event()
     try:
         try:
-            transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
-            engine = _build_engine(transport, explicit_mock=prefer_mock)
-            await engine.start(poll_hz=25.0)
-            dsx = await _start_dsx_udp(engine, udp_port)
-            await _start_dsu_udp(engine, dsu_port)
-            runner = web.AppRunner(create_web_app(engine, dsx))
-            await runner.setup()
+            transport, engine, dsx, runner = await _setup_serve_runtime(
+                prefer_mock=prefer_mock, wire_mode=wire_mode, udp_port=udp_port, dsu_port=dsu_port
+            )
         except OSError as exc:
-            raise _ServeStartupError(scrub_pii_text(str(exc))) from exc
+            raise _ServeStartupError(_scrub_pii(str(exc))) from exc
+        if runner is None or transport is None or engine is None:
+            return
         site = web.TCPSite(runner, host=host, port=port)
         await site.start()
         try:
             bound = _verify_bound_sockets(site, port)
-            pub = _public_device_dict(transport.device_info)
-            prod = _clean_cli_text(str(pub.get("product_name") or "DualSense"))
-            url = _announce_server_ready(host, bound, prod, open_browser=open_browser)
+            raw_p = _public_device_dict(transport.device_info).get("product_name") or "DualSense"
+            url = _announce_server_ready(
+                host, bound, _clean_cli_text(str(raw_p)), open_browser=open_browser
+            )
             if enable_tray:
                 tray_bundle = await _start_tray_controller(
                     engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend
                 )
         except OSError as exc:
-            raise _ServeStartupError(scrub_pii_text(str(exc))) from exc
+            raise _ServeStartupError(_scrub_pii(str(exc))) from exc
         await shutdown_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
         shutdown_event.set()
-        tray, tray_task, tray_bg = tray_bundle
         await _teardown_serve(
-            runner, dsx, engine, transport, tray_task=tray_task, tray=tray, tray_bg_tasks=tray_bg
+            runner, dsx, engine, transport,
+            tray_task=tray_bundle[1], tray=tray_bundle[0], tray_bg_tasks=tray_bundle[2],
         )
 
 
@@ -660,16 +596,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_sync_catalogs(as_json: bool) -> int:
+    import json
+
     try:
         from dualsense_bridge.core.catalog_sync import CatalogManager
 
-        status = asyncio.run(CatalogManager().sync_from_github())
+        status = _get_asyncio().run(CatalogManager().sync_from_github())
     except ModuleNotFoundError as exc:
         return _print_missing_dependency(exc)
     except Exception as exc:
-        _err(f"ERROR: Catalog sync failed: {scrub_pii_text(str(exc))}")
+        _err(f"ERROR: Catalog sync failed: {_scrub_pii(str(exc))}")
         return 1
-    safe_status: dict[str, Any] = scrub_diag_value(status)
+    safe_status: dict[str, Any] = _scrub_diag(status)
     if as_json:
         print(json.dumps(safe_status, indent=2, ensure_ascii=True))
     else:
@@ -683,7 +621,7 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
 def _report_serve_error(exc: Exception, args: argparse.Namespace) -> int:
     if isinstance(exc, ModuleNotFoundError):
         return _print_missing_dependency(exc)
-    msg = scrub_pii_text(str(exc))
+    msg = _scrub_pii(str(exc))
     if isinstance(exc, _HostValidationError):
         _err(f"ERROR: {msg}\nHint: Use --host 127.0.0.1 (loopback only).")
         return 2
@@ -713,7 +651,7 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     exit_code = 0
     try:
         _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port)
-        asyncio.run(_run_serve(
+        _get_asyncio().run(_run_serve(
             host=args.host, port=args.port, udp_port=args.udp_port, prefer_mock=prefer_mock,
             wire_mode=args.wire_mode, open_browser=open_browser, dsu_port=dsu_port,
             enable_tray=enable_tray,
@@ -729,6 +667,8 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
 
 def main(argv: Sequence[str] | None = None) -> int:
     if is_frozen():
+        import multiprocessing
+
         multiprocessing.freeze_support()
     effective_argv, double_clicked = _resolve_cli_argv(argv)
     args = build_parser().parse_args(effective_argv)

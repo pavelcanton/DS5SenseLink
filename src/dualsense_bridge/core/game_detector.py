@@ -10,7 +10,7 @@ import sys
 from collections.abc import Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -228,12 +228,22 @@ def _parse_passthrough_mode(raw: object) -> PassthroughMode:
     return "profile"
 
 
+@functools.lru_cache(maxsize=1)
 def _load_bundled_game_catalog() -> tuple[GameMetadata, ...]:
     raw_entries: list[dict[str, object]] = load_json_resource("games_catalog.json")
     return tuple(GameCatalogEntry.model_validate(row).to_metadata() for row in raw_entries)
 
 
-GAME_CATALOG: tuple[GameMetadata, ...] = _load_bundled_game_catalog()
+if TYPE_CHECKING:
+    GAME_CATALOG: tuple[GameMetadata, ...]
+
+
+def __getattr__(name: str) -> object:
+    if name == "GAME_CATALOG":
+        val = _load_bundled_game_catalog()
+        globals()["GAME_CATALOG"] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class ProcessProbe(Protocol):
@@ -313,12 +323,13 @@ class GameDetector:
     def __init__(
         self,
         probe: ProcessProbe | None = None,
-        catalog: Sequence[GameMetadata] = GAME_CATALOG,
+        catalog: Sequence[GameMetadata] | None = None,
     ) -> None:
         self._probe = probe or WindowsProcessProbe()
+        resolved = _load_bundled_game_catalog() if catalog is None else catalog
         self._state: tuple[
             tuple[GameMetadata, ...], dict[str, GameMetadata], dict[str, GameMetadata]
-        ] = self._build_state(catalog)
+        ] = self._build_state(resolved)
 
     @staticmethod
     def _build_state(
