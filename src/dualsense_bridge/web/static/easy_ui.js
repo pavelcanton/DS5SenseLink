@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.0 — Unified Simple/Pro Mode Switcher, Dark/Light Theme, Live SVG & Couch Guide (Strict CSP) */
+/* DualSense Bridge v0.6.1 — Honest No-Mock Startup, Simple/Pro Switcher, Beginner Help & Live SVG (Strict CSP) */
 "use strict";
 
 (function () {
@@ -7,26 +7,48 @@
   const LS_MODE_KEY = "dsb_ui_mode", LS_THEME_KEY = "dsb_theme";
   const VALID_MODES = new Set(["simple", "pro"]), VALID_THEMES = new Set(["dark", "light"]);
   const PRESET_LBL = { auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" };
+  const STOP_STATUS_RU = {
+    idle: "Свободен", resisting: "Упор курка", weapon_wall: "Спуск оружия",
+    weapon_fired: "Выстрел", vibrating: "Вибрация",
+  };
   const FEEL_TILES = [
-    ["auto", "🎯 Авто", "Подстраивается под игру"],
+    ["auto", "🎯 Авто", "Сам подбирает под игру"],
     ["fps", "🔫 Шутер", "Чёткий спуск R2 + прицел L2"],
     ["race", "🏎️ Гонки", "Педаль тормоза L2 + газ R2"],
-    ["story", "🎬 Сюжет", "Мягкий отклик + хаптика"],
-    ["eco", "🍃 Эко", "Тише и экономичнее"],
+    ["story", "🎬 Сюжет", "Мягкий отклик + вибрация"],
+    ["eco", "🍃 Эко", "Тише и бережёт заряд"],
   ];
   const COUCH_CHORDS = [
-    ["Mute + D-Pad ← / →", "Переключение 5 режимов (Авто / Шутер / Гонки / Сюжет / Эко)"],
-    ["Mute + D-Pad ↑ / ↓", "Регулировка силы хаптики и громкости"],
-    ["Mute + Touchpad", "Включить / поставить на паузу Live-хаптику"],
-    ["Mute + Options (1.5с)", "Чистое отключение контроллера по Bluetooth"],
-    ["Edge Fn + D-Pad ← / →", "Быстрая смена режима (DualSense Edge)"],
-    ["D-Pad / Стик · ✕ · ○ · L1/R1", "Навигация в окне DualSense Bridge (только в фокусе окна)"],
+    ["Mute + D-Pad ← / →", "Переключить один из 5 режимов (Авто / Шутер / Гонки / Сюжет / Эко)"],
+    ["Mute + D-Pad ↑ / ↓", "Усилить или ослабить вибрацию"],
+    ["Mute + Touchpad", "Включить или поставить на паузу вибрацию по звуку"],
+    ["Mute + Options (1.5с)", "Аккуратно отключить геймпад по Bluetooth"],
+    ["Edge Fn + D-Pad ← / →", "Быстрая смена режима (для DualSense Edge)"],
+    ["D-Pad / Стик · ✕ · ○ · L1/R1", "Выбор кнопок в этом окне (только когда окно открыто на экране)"],
   ];
   const DONGLE_META = {
-    pico_bootsel: ["Pico 2 W · BOOTSEL", "badge badge-warn", "Обнаружен Raspberry Pi Pico 2 W (VID_2E8A) в режиме накопителя. Перетащите проверенный DS5Dongle.uf2 вручную (Zero-Flash: автопрошивка отключена)."],
-    usb_or_dongle: ["USB-C / DS5Dongle ✓", "badge badge-ok", "Полный скоростной канал: доступны 4-канальная VCM-хаптика и нативный Auto-Yield."],
-    bluetooth: ["Bluetooth · Режим BT 0x32", "badge badge-accent", "Активны автопрофили и беспроводная хаптика BT 0x32. USB-C или DS5Dongle (Pico 2 W) откроют 4-канальный звук VCM."],
-    none: ["DS5Dongle / USB / BT", "badge badge-info", "Подключите DualSense по кабелю USB-C, через адаптер DS5Dongle (Pico 2 W) или по Bluetooth."],
+    pico_bootsel: ["Pico 2 W · режим прошивки", "badge badge-warn", "Обнаружен адаптер Pico 2 W в режиме накопителя. Скопируйте проверенный файл DS5Dongle.uf2 вручную — автопрошивка отключена для безопасности."],
+    usb_or_dongle: ["USB-C / DS5Dongle ✓", "badge badge-ok", "Полный скоростной канал: HD-вибрация по звуку и авто-уступка играм с родным DualSense."],
+    bluetooth: ["Bluetooth · Беспроводной", "badge badge-accent", "Беспроводной режим Bluetooth: работают автопрофили и вибрация. По USB-C или DS5Dongle откроется HD-вибрация по звуку."],
+    none: ["USB-C / DS5Dongle / BT", "badge badge-info", "Подключите DualSense по кабелю USB-C, через адаптер DS5Dongle или по Bluetooth."],
+  };
+  const HELP_ITEMS = [
+    ["Что такое «Авто-уступка игре» (Auto-Yield)?", "Когда у игры есть встроенная поддержка DualSense или установлен прямой мод, мост сам временно уступает ей геймпад, чтобы не было двойных нажатий и конфликтов. После выхода из игры мост автоматически возвращается к работе."],
+    ["5 режимов и 2 ползунка", "«Авто» сам подстраивает ощущения под запущенную игру; «Шутер», «Гонки», «Сюжет» и «Эко» позволяют задать характер курков вручную. Ползунки меняют силу сопротивления и отдачи, а кнопка «⚡ Тест в руках» отправляет короткий безопасный импульс."],
+    ["Кабель USB-C / DS5Dongle или Bluetooth?", "По кабелю USB-C или через адаптер DS5Dongle доступны HD-вибрация по звуку игры и родная поддержка DualSense в играх. По Bluetooth работают автопрофили и беспроводная вибрация."],
+    ["Моды, иконки и «Вспомогательные загрузчики»", "Для одной игры часто есть два дополняющих мода — например, адаптивные курки + иконки PlayStation (✕ ○ □ △); их удобно ставить вместе. «Вспомогательные загрузчики» нужны только отдельным модам. Перед входом в онлайн (GTA Online, Red Dead Online) всегда нажимайте «Откатить» в 1 клик."],
+    ["Когда нужен режим «🛠️ Pro»?", "Простой режим закрывает большинство задач автоматически. Переключайтесь в «🛠️ Pro», если хотите вручную рисовать графики курков, настраивать аудио-эквалайзер, гоночную телеметрию или глубокую диагностику ПК."],
+  ];
+  const PRO_TAB_TOOLTIPS = {
+    "tab-btn-overview": "Состояние геймпада, живая схема кнопок, подсветка, заряд и правила авто-уступки играм",
+    "tab-btn-triggers": "Ручная настройка сопротивления курков L2/R2 на графике, рисование кривых и запись",
+    "tab-btn-audio": "Преобразование звука игры в HD-вибрацию DualSense, эквалайзер и фильтр микрофона",
+    "tab-btn-telemetry": "Прямая телеметрия автосимуляторов (Forza, F1, Assetto Corsa, BeamNG): педали и тахометр",
+    "tab-btn-profiles": "Каталог игр, привязка профилей к .exe и выбор авто-уступки для каждой игры",
+    "tab-btn-mods": "Расширенный менеджер модов DualSense: скачивание, проверка SHA-256, установка и откат",
+    "tab-btn-dsx": "Локальный мост для модов формата DSX (UDP 6969) и журнал входящих пакетов",
+    "tab-btn-guide": "Советы по выбору кабеля USB-C, адаптера DS5Dongle и совместимости DualSense на ПК",
+    "tab-btn-doctor": "Диагностика ПК, проверка конфликтов Steam и звука, тест дрейфа стиков",
   };
 
   const state = {
@@ -115,7 +137,7 @@
       ["circle", { cx: 285, cy: 160, r: 25, fill: "#0b1220", stroke: "#475569", "stroke-width": 2 }],
       ["circle", { id: "easy-svg-rs-dot", cx: 285, cy: 160, r: 9.5, fill: "#38bdf8", stroke: "#bae6fd", "stroke-width": 1.4 }],
     ];
-    return svgEl("svg", { id: "easy-ds-svg", viewBox: "0 0 440 264", role: "img", "aria-label": "Интерактивная схема DualSense" },
+    return svgEl("svg", { id: "easy-ds-svg", class: "disconnected", viewBox: "0 0 440 264", role: "img", "aria-label": "Интерактивная схема DualSense" },
       shapes.map(([t, a, txt]) => svgEl(t, a, txt ? [document.createTextNode(txt)] : [])));
   }
 
@@ -128,6 +150,14 @@
     window.DSB.setAttr($("easy-mode-pro"), "aria-pressed", String(nextMode === "pro"));
     const cPill = $("easy-conflict-pill");
     if (cPill) cPill.classList.toggle("hidden", nextMode !== "simple");
+    const hBtn = $("easy-btn-help");
+    if (hBtn) {
+      hBtn.classList.toggle("hidden", nextMode !== "simple");
+      if (nextMode !== "simple") {
+        hBtn.setAttribute("aria-expanded", "false");
+        const hd = $("easy-help-drawer"); if (hd) hd.classList.add("hidden");
+      }
+    }
     if (nextMode !== "simple") { clearGpFocus(); stopStatusPoll(); }
     if (nextMode === "simple") {
       startStatusPoll();
@@ -150,14 +180,26 @@
     window.dispatchEvent(new CustomEvent("dsb:theme-change", { detail: { theme: nextTheme } }));
   }
 
+  function attachProTabTooltips() {
+    Object.entries(PRO_TAB_TOOLTIPS).forEach(([id, tip]) => {
+      const btn = $(id);
+      if (btn) btn.setAttribute("title", tip);
+    });
+  }
+
   function mountTopbarControls() {
     const topbar = document.querySelector(".topbar");
     if (!topbar || $("easy-topbar-controls")) return;
-    const btnSimple = el("button", { id: "easy-mode-simple", type: "button", className: "easy-seg-btn", "aria-pressed": String(state.mode === "simple"), textContent: "⚡ Простой" });
-    const btnPro = el("button", { id: "easy-mode-pro", type: "button", className: "easy-seg-btn", "aria-pressed": String(state.mode === "pro"), textContent: "🛠️ Pro" });
+    const btnSimple = el("button", { id: "easy-mode-simple", type: "button", className: "easy-seg-btn", "aria-pressed": String(state.mode === "simple"), title: "Простой режим: автоподстройка под игры и моды в 1 клик", textContent: "⚡ Простой" });
+    const btnPro = el("button", { id: "easy-mode-pro", type: "button", className: "easy-seg-btn", "aria-pressed": String(state.mode === "pro"), title: "Расширенный режим: графики курков, эквалайзер, телеметрия и диагностика", textContent: "🛠️ Pro" });
     const btnTheme = el("button", {
       id: "easy-theme-toggle", type: "button", className: "easy-icon-btn", "aria-pressed": String(state.theme === "light"),
       "aria-label": state.theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему", textContent: state.theme === "dark" ? "🌙" : "☀️",
+    });
+    const btnHelp = el("button", {
+      id: "easy-btn-help", type: "button", className: `easy-icon-btn${state.mode !== "simple" ? " hidden" : ""}`,
+      "aria-expanded": "false", "aria-controls": "easy-help-drawer",
+      title: "Простая справка: режимы, авто-уступка и моды", textContent: "❓ Помощь",
     });
     const conflictPill = el("button", {
       id: "easy-conflict-pill", type: "button", className: `pill pill-ok easy-conflict-btn${state.mode !== "simple" ? " hidden" : ""}`,
@@ -166,13 +208,17 @@
     btnSimple.addEventListener("click", () => setMode("simple", true));
     btnPro.addEventListener("click", () => setMode("pro", true));
     btnTheme.addEventListener("click", () => setTheme(state.theme === "dark" ? "light" : "dark", true));
+    btnHelp.addEventListener("click", () => {
+      const dr = $("easy-help-drawer");
+      if (dr) btnHelp.setAttribute("aria-expanded", String(!dr.classList.toggle("hidden")));
+    });
     conflictPill.addEventListener("click", () => {
       const dr = $("easy-conflict-drawer");
       if (dr) conflictPill.setAttribute("aria-expanded", String(!dr.classList.toggle("hidden")));
     });
     topbar.append(el("div", { id: "easy-topbar-controls", className: "easy-topbar-controls" }, [
       el("div", { className: "easy-seg-group", role: "group", "aria-label": "Режим интерфейса" }, [btnSimple, btnPro]),
-      btnTheme, conflictPill,
+      btnTheme, btnHelp, conflictPill,
     ]));
   }
 
@@ -282,8 +328,10 @@
 
   function formatStop(tf, side) {
     const s = tf && typeof tf === "object" ? tf[side] : null;
-    return s && typeof s === "object" && Number.isFinite(Number(s.stop_location))
-      ? `S${clamp(s.stop_location, 0, 9, 0)} · ${String(s.motor_status || "idle")}` : "S0 · idle";
+    if (!s || typeof s !== "object" || !Number.isFinite(Number(s.stop_location))) return "Свободен (S0)";
+    const n = clamp(s.stop_location, 0, 9, 0);
+    const st = String(s.motor_status || "idle");
+    return `${STOP_STATUS_RU[st] || st} (S${n})`;
   }
 
   function renderHeroFromSnapshot(snap) {
@@ -291,26 +339,29 @@
     const inp = snap.input || {}, out = snap.output || {}, arb = snap.arbitration || {};
     const connected = snap.connected !== false;
     state.connected = connected; state.isMock = Boolean(snap.is_mock);
-    if (connected && !state.isMock && state.demoActive) state.demoActive = false;
-    const showLive = connected || state.demoActive;
+    const realConnected = connected && !state.isMock;
+    if (realConnected && state.demoActive) state.demoActive = false;
+    const showLive = realConnected || state.demoActive;
     const wBox = $("easy-waiting-box"); if (wBox) wBox.classList.toggle("hidden", showLive);
     const dBar = $("easy-demo-bar"); if (dBar) dBar.classList.toggle("hidden", !state.demoActive);
     const svg = $("easy-ds-svg"); if (svg) svg.classList.toggle("disconnected", !showLive);
 
-    const useDemo = state.demoActive && (!connected || state.isMock);
-    const l2 = useDemo ? state.demoL2 : clamp(inp.l2, 0, 255, 0), r2 = useDemo ? state.demoR2 : clamp(inp.r2, 0, 255, 0);
-    const b0 = useDemo ? (state.demoButtons0 | (inp.buttons_0 || 0)) : (inp.buttons_0 || 0);
-    const b1 = useDemo ? (state.demoButtons1 | (inp.buttons_1 || 0)) : (inp.buttons_1 || 0);
-    const dp = inp.dpad ?? 8, hex = rgbToHex(out.lightbar_rgb);
+    const useDemo = state.demoActive && !realConnected;
+    const l2 = !showLive ? 0 : useDemo ? state.demoL2 : clamp(inp.l2, 0, 255, 0);
+    const r2 = !showLive ? 0 : useDemo ? state.demoR2 : clamp(inp.r2, 0, 255, 0);
+    const b0 = !showLive ? 0 : useDemo ? (state.demoButtons0 | (inp.buttons_0 || 0)) : (inp.buttons_0 || 0);
+    const b1 = !showLive ? 0 : useDemo ? (state.demoButtons1 | (inp.buttons_1 || 0)) : (inp.buttons_1 || 0);
+    const dp = !showLive ? 8 : (inp.dpad ?? 8);
+    const hex = !showLive ? "#0070f3" : rgbToHex(out.lightbar_rgb);
     const setA = (id, k, v) => window.DSB.setAttr($(id), k, v);
     const setBtn = (id, on, col) => { const n = $(id); if (n) { n.setAttribute("fill", on ? col : "#1e293b"); n.classList.toggle("btn-pressed", Boolean(on)); } };
 
     setA("easy-svg-l2-fill", "width", Math.round((l2 / 255) * 76));
     setA("easy-svg-r2-fill", "width", Math.round((r2 / 255) * 76));
-    setA("easy-svg-ls-dot", "cx", 155 + Math.round((clamp(inp.lx, 0, 255, 128) - 128) / 8));
-    setA("easy-svg-ls-dot", "cy", 160 + Math.round((clamp(inp.ly, 0, 255, 128) - 128) / 8));
-    setA("easy-svg-rs-dot", "cx", 285 + Math.round((clamp(inp.rx, 0, 255, 128) - 128) / 8));
-    setA("easy-svg-rs-dot", "cy", 160 + Math.round((clamp(inp.ry, 0, 255, 128) - 128) / 8));
+    setA("easy-svg-ls-dot", "cx", 155 + (showLive ? Math.round((clamp(inp.lx, 0, 255, 128) - 128) / 8) : 0));
+    setA("easy-svg-ls-dot", "cy", 160 + (showLive ? Math.round((clamp(inp.ly, 0, 255, 128) - 128) / 8) : 0));
+    setA("easy-svg-rs-dot", "cx", 285 + (showLive ? Math.round((clamp(inp.rx, 0, 255, 128) - 128) / 8) : 0));
+    setA("easy-svg-rs-dot", "cy", 160 + (showLive ? Math.round((clamp(inp.ry, 0, 255, 128) - 128) / 8) : 0));
     setA("easy-svg-lb-l", "stroke", hex); setA("easy-svg-lb-r", "stroke", hex);
     setBtn("easy-svg-btn-squ", b0 & 0x10, "#c084fc"); setBtn("easy-svg-btn-cro", b0 & 0x20, "#38bdf8");
     setBtn("easy-svg-btn-cir", b0 & 0x40, "#f43f5e"); setBtn("easy-svg-btn-tri", b0 & 0x80, "#10b981");
@@ -319,25 +370,35 @@
     setA("easy-svg-dpad-right", "fill", (dp === 1 || dp === 2 || dp === 3) ? "#38bdf8" : "#334155");
     setA("easy-svg-dpad-down", "fill", (dp === 3 || dp === 4 || dp === 5) ? "#38bdf8" : "#334155");
     setA("easy-svg-dpad-left", "fill", (dp === 5 || dp === 6 || dp === 7) ? "#38bdf8" : "#334155");
-    setA("easy-svg-mute-led", "fill", (out.mute_led || inp.mic_muted) ? "#f59e0b" : "#475569");
+    setA("easy-svg-mute-led", "fill", (showLive && (out.mute_led || inp.mic_muted)) ? "#f59e0b" : "#475569");
 
     const l2Bar = $("easy-l2-bar"), r2Bar = $("easy-r2-bar");
     if (l2Bar) l2Bar.value = l2; if (r2Bar) r2Bar.value = r2;
     window.DSB.setText($("easy-l2-pct"), `${Math.round((l2 / 255) * 100)}%`);
     window.DSB.setText($("easy-r2-pct"), `${Math.round((r2 / 255) * 100)}%`);
-    const tf = useDemo
+    const tf = !showLive ? null : useDemo
       ? { left: { stop_location: Math.round((l2 / 255) * 9), motor_status: l2 > 20 ? "resisting" : "idle" }, right: { stop_location: Math.round((r2 / 255) * 9), motor_status: r2 > 40 ? "weapon_wall" : "idle" } }
       : snap.trigger_feedback;
     window.DSB.setText($("easy-l2-stop"), formatStop(tf, "left"));
     window.DSB.setText($("easy-r2-stop"), formatStop(tf, "right"));
 
     const cm = String(arb.connection_mode || (snap.device && snap.device.connection_mode) || "none").toLowerCase();
-    const [cTxt, cCls] = state.demoActive ? ["Demo / Mock", "badge badge-accent"] : !connected ? ["Ожидание", "badge badge-warn"] : cm === "usb" ? ["USB-C / DS5Dongle", "badge badge-ok"] : cm === "bluetooth" ? ["Bluetooth", "badge badge-accent"] : [cm.toUpperCase(), "badge badge-info"];
+    const [cTxt, cCls] = !showLive
+      ? ["Ожидание геймпада", "badge badge-warn"]
+      : state.demoActive
+        ? ["Демо-режим (без геймпада)", "badge badge-accent"]
+        : cm === "usb" ? ["USB-C / DS5Dongle", "badge badge-ok"]
+          : cm === "bluetooth" ? ["Bluetooth", "badge badge-accent"] : ["Подключён", "badge badge-ok"];
     window.DSB.setText($("easy-live-conn-badge"), cTxt); window.DSB.setClass($("easy-live-conn-badge"), cCls);
     const bp = Number(inp.battery_percent);
-    window.DSB.setText($("easy-live-battery-badge"), connected && Number.isFinite(bp) ? `🔋 ${Math.round(bp)}%` : "🔋 —");
+    window.DSB.setText($("easy-live-battery-badge"), realConnected && Number.isFinite(bp) ? `🔋 ${Math.round(bp)}%` : "🔋 —");
     const gLbl = arb.active_game || arb.foreground_exe || "Рабочий стол";
-    window.DSB.setText($("easy-live-status"), arb.yield_active ? `Игра: ${gLbl} · Нативный USB Yield` : `Игра: ${gLbl} · Мост активен`);
+    const statusTxt = !showLive
+      ? "Геймпад не подключён · Подключите DualSense — мост подхватит его сам"
+      : state.demoActive
+        ? "Демо-режим · Двигайте ползунки ниже, чтобы проверить схему курков"
+        : arb.yield_active ? `Игра: ${gLbl} · Игра сама управляет DualSense (авто-уступка)` : `Игра: ${gLbl} · Мост активен`;
+    window.DSB.setText($("easy-live-status"), statusTxt);
   }
 
   // --- P11: FOCUS-GATED GAMEPAD UI NAVIGATION (STRICTLY OFF BY DEFAULT, ZERO SendInput) ---
@@ -367,13 +428,18 @@
       else if ((b1 & 0x01) && !(state.lastButtons1 & 0x01)) { moveGpFocus(-4); state.lastNavAt = now; }
     }
     if ((b0 & 0x20) && !(state.lastButtons0 & 0x20) && state.gpFocusEl) state.gpFocusEl.click();
-    if ((b0 & 0x40) && !(state.lastButtons0 & 0x40)) ["easy-couch-panel", "easy-conflict-drawer"].forEach((id) => { const n = $(id); if (n) n.classList.add("hidden"); });
+    if ((b0 & 0x40) && !(state.lastButtons0 & 0x40)) {
+      [["easy-couch-panel", "easy-btn-couch"], ["easy-conflict-drawer", "easy-conflict-pill"], ["easy-help-drawer", "easy-btn-help"]].forEach(([did, bid]) => {
+        const n = $(did); if (n) n.classList.add("hidden");
+        const b = $(bid); if (b) b.setAttribute("aria-expanded", "false");
+      });
+    }
     state.lastButtons0 = b0; state.lastButtons1 = b1;
   }
 
   function buildHeroCard() {
     const snapOrEmpty = () => (api().getLastSnapshot && api().getLastSnapshot()) || { connected: false, is_mock: state.isMock, input: {}, output: {}, arbitration: {} };
-    const demoBtn = el("button", { id: "easy-btn-demo-mock", type: "button", className: "btn btn-secondary btn-xs", textContent: "Demo / Mock" });
+    const demoBtn = el("button", { id: "easy-btn-demo-mock", type: "button", className: "btn btn-secondary btn-xs", textContent: "🧪 Попробовать без геймпада (Demo)" });
     demoBtn.addEventListener("click", () => { state.demoActive = true; renderHeroFromSnapshot(snapOrEmpty()); });
     const dL2 = el("input", { id: "easy-demo-l2", type: "range", min: "0", max: "255", value: "0", "aria-label": "Демо курок L2" });
     const dR2 = el("input", { id: "easy-demo-r2", type: "range", min: "0", max: "255", value: "0", "aria-label": "Демо курок R2" });
@@ -385,20 +451,20 @@
     dL2.addEventListener("input", pushDemo); dR2.addEventListener("input", pushDemo);
     const dPress = el("button", { id: "easy-demo-btn-press", type: "button", className: "btn btn-secondary btn-xs", textContent: "Нажать ✕ / R1" });
     dPress.addEventListener("click", () => { state.demoButtons0 = state.demoButtons0 ? 0 : 0x20; state.demoButtons1 = state.demoButtons1 ? 0 : 0x02; pushDemo(); });
-    const dExit = el("button", { id: "easy-demo-exit", type: "button", className: "btn btn-secondary btn-xs", textContent: "Выйти из Demo" });
+    const dExit = el("button", { id: "easy-demo-exit", type: "button", className: "btn btn-secondary btn-xs", textContent: "Выйти из демо" });
     dExit.addEventListener("click", () => { state.demoActive = false; state.demoL2 = 0; state.demoR2 = 0; state.demoButtons0 = 0; state.demoButtons1 = 0; dL2.value = "0"; dR2.value = "0"; renderHeroFromSnapshot(snapOrEmpty()); });
 
     return el("article", { id: "easy-hero-card", className: "easy-card" }, [
       el("div", { className: "easy-card-head" }, [
         el("h2", { textContent: "Ваш DualSense" }),
         el("div", { className: "header-actions" }, [
-          el("span", { id: "easy-live-conn-badge", className: "badge badge-warn", textContent: "Ожидание" }),
+          el("span", { id: "easy-live-conn-badge", className: "badge badge-warn", textContent: "Ожидание геймпада" }),
           el("span", { id: "easy-live-battery-badge", className: "badge badge-info", textContent: "🔋 —" }),
         ]),
       ]),
       el("div", { id: "easy-waiting-box", className: "easy-waiting-box" }, [
-        el("h3", { textContent: "Подключите DualSense (USB-C · DS5Dongle · Bluetooth)" }),
-        el("p", { className: "hint", textContent: "Как только геймпад появится, DualSense Bridge автоматически настроит курки и хаптику под игру." }),
+        el("h3", { textContent: "Подключите геймпад DualSense" }),
+        el("p", { className: "hint", textContent: "Подключите DualSense по кабелю USB-C, через адаптер DS5Dongle или по Bluetooth — мост подхватит его сам и настроит курки под игру." }),
         el("div", { className: "btn-row wrap" }, [demoBtn]),
       ]),
       el("div", { className: "easy-svg-frame" }, [buildLiveDualSenseSvg()]),
@@ -406,22 +472,22 @@
         el("div", { className: "easy-trig-box" }, [
           el("div", { className: "easy-trig-head" }, [el("span", { textContent: "L2 (Прицел / Тормоз)" }), el("strong", { id: "easy-l2-pct", textContent: "0%" })]),
           el("progress", { id: "easy-l2-bar", max: "255", value: "0", "aria-label": "Ход курка L2" }),
-          el("span", { id: "easy-l2-stop", className: "easy-stop-badge", textContent: "S0 · idle" }),
+          el("span", { id: "easy-l2-stop", className: "easy-stop-badge", textContent: "Свободен (S0)" }),
         ]),
         el("div", { className: "easy-trig-box" }, [
           el("div", { className: "easy-trig-head" }, [el("span", { textContent: "R2 (Спуск / Газ)" }), el("strong", { id: "easy-r2-pct", textContent: "0%" })]),
           el("progress", { id: "easy-r2-bar", max: "255", value: "0", "aria-label": "Ход курка R2" }),
-          el("span", { id: "easy-r2-stop", className: "easy-stop-badge", textContent: "S0 · idle" }),
+          el("span", { id: "easy-r2-stop", className: "easy-stop-badge", textContent: "Свободен (S0)" }),
         ]),
       ]),
-      el("p", { id: "easy-live-status", className: "hint mt-sm", textContent: "Игра: — · Готов к подключению" }),
+      el("p", { id: "easy-live-status", className: "hint mt-sm", textContent: "Геймпад не подключён · Подключите DualSense — мост подхватит его сам" }),
       el("div", { id: "easy-demo-bar", className: "easy-demo-bar hidden" }, [
-        el("strong", { textContent: "Demo / Mock — интерактивная проверка SVG" }),
+        el("strong", { textContent: "Демо-режим (без геймпада) — проверка схемы и курков" }),
         el("div", { className: "form-grid" }, [el("label", { for: "easy-demo-l2" }, [el("span", { textContent: "Демо L2" }), dL2]), el("label", { for: "easy-demo-r2" }, [el("span", { textContent: "Демо R2" }), dR2])]),
         el("div", { className: "btn-row wrap" }, [dPress, dExit]),
       ]),
       el("div", { id: "easy-dongle-card", className: "easy-dongle-box", "data-dongle-state": "none" }, [
-        el("div", { className: "easy-dongle-head" }, [el("strong", { textContent: "Адаптер DS5Dongle (Pico 2 W)" }), el("span", { id: "easy-dongle-badge", className: "badge badge-info", textContent: "DS5Dongle / USB / BT" })]),
+        el("div", { className: "easy-dongle-head" }, [el("strong", { textContent: "Подключение и адаптер DS5Dongle" }), el("span", { id: "easy-dongle-badge", className: "badge badge-info", textContent: DONGLE_META.none[0] })]),
         el("p", { id: "easy-dongle-desc", className: "hint", textContent: DONGLE_META.none[2] }),
         el("code", { id: "easy-dongle-sha", className: "easy-compact-code hidden", textContent: "" }),
       ]),
@@ -476,15 +542,15 @@
     couchBtn.addEventListener("click", () => { const p = $("easy-couch-panel"); if (p) couchBtn.setAttribute("aria-expanded", String(!p.classList.toggle("hidden"))); });
 
     const couchPanel = el("div", { id: "easy-couch-panel", className: "easy-couch-panel hidden", role: "region", "aria-label": "Справка управления с дивана" }, [
-      el("strong", { textContent: "🛋️ Справка: управление геймпадом с дивана (выкл по умолчанию)" }),
-      el("p", { className: "hint", textContent: "Обе функции отключены по умолчанию, чтобы кнопки контроллера никогда не мешали играм. Навигация интерфейса работает строго в фокусе окна (без SendInput)." }),
+      el("strong", { textContent: "🛋️ Управление с дивана (выключено по умолчанию)" }),
+      el("p", { className: "hint", textContent: "Обе функции выключены по умолчанию, чтобы сочетания кнопок никогда не мешали в играх. Выбор пунктов меню работает только когда открыто это окно и не имитирует клавиатуру или мышь." }),
       el("div", { className: "easy-chord-grid" }, COUCH_CHORDS.map(([k, desc]) => el("div", { className: "easy-chord-item" }, [el("kbd", { textContent: k }), el("span", { textContent: desc })]))),
-      el("label", { className: "checkbox-row" }, [chkChords, document.createTextNode("Включить аккорды контроллера (P10: Mute + … / Edge Fn)")]),
-      el("label", { className: "checkbox-row" }, [chkNav, document.createTextNode("Включить навигацию интерфейса геймпадом (P11: только в фокусе окна)")]),
+      el("label", { className: "checkbox-row" }, [chkChords, document.createTextNode("Включить сочетания на геймпаде (кнопка Mute + крестовина / Edge Fn)")]),
+      el("label", { className: "checkbox-row" }, [chkNav, document.createTextNode("Включить навигацию по окну геймпадом (только когда окно активно)")]),
     ]);
 
-    const btnCopyRec = el("button", { id: "easy-btn-recipe-copy", type: "button", className: "btn btn-secondary btn-xs", textContent: "📋 Копировать DSB1:" });
-    const btnPasteRec = el("button", { id: "easy-btn-recipe-paste", type: "button", className: "btn btn-secondary btn-xs", textContent: "📥 Вставить DSB1:" });
+    const btnCopyRec = el("button", { id: "easy-btn-recipe-copy", type: "button", className: "btn btn-secondary btn-xs", title: "Скопировать код DSB1 с текущими настройками курков", textContent: "📋 Скопировать код DSB1" });
+    const btnPasteRec = el("button", { id: "easy-btn-recipe-paste", type: "button", className: "btn btn-secondary btn-xs", title: "Вставить чужой код DSB1 для применения настроек курков", textContent: "📥 Вставить код DSB1" });
     const recInput = el("input", { id: "easy-recipe-input", type: "text", placeholder: "Вставьте код DSB1:…", "aria-label": "Код рецепта DSB1" });
     const btnApplyRec = el("button", { id: "easy-btn-recipe-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить" });
     const recBox = el("div", { id: "easy-recipe-box", className: "easy-inline-form hidden mt-sm" }, [recInput, btnApplyRec]);
@@ -504,16 +570,29 @@
     return el("article", { id: "easy-feel-card", className: "easy-card" }, [
       el("div", { className: "easy-card-head" }, [el("h2", { textContent: "Ощущения и автоматика" }), el("span", { id: "easy-active-preset-badge", className: "badge badge-accent", textContent: "Режим: Авто" })]),
       el("div", { className: "easy-toggle-row" }, [
-        el("label", { className: "checkbox-row" }, [chkAuto, document.createTextNode("Автоподстройка под игры")]),
-        el("label", { className: "checkbox-row" }, [chkStart, document.createTextNode("Запуск с Windows")]),
+        el("div", { className: "easy-toggle-item" }, [
+          el("label", { className: "checkbox-row" }, [chkAuto, document.createTextNode("Автоподстройка под игры")]),
+          el("span", { className: "easy-field-hint", textContent: "Сама включает нужный режим и вибрацию при запуске игры" }),
+        ]),
+        el("div", { className: "easy-toggle-item" }, [
+          el("label", { className: "checkbox-row" }, [chkStart, document.createTextNode("Запуск с Windows")]),
+          el("span", { className: "easy-field-hint", textContent: "Тихо запускается в трее вместе с ПК" }),
+        ]),
       ]),
       el("div", { className: "easy-feel-grid", role: "group", "aria-label": "5 режимов ощущений" }, tiles),
       el("div", { className: "easy-sliders" }, [
-        el("label", { for: "easy-slider-triggers", className: "slider-label" }, [el("span", { className: "label-head" }, [el("span", { textContent: "Сила курков" }), el("span", { id: "easy-val-triggers", className: "slider-val", textContent: "80%" })]), sTrig]),
-        el("label", { for: "easy-slider-haptics", className: "slider-label" }, [el("span", { className: "label-head" }, [el("span", { textContent: "Сила хаптики" }), el("span", { id: "easy-val-haptics", className: "slider-val", textContent: "75%" })]), sHap]),
+        el("label", { for: "easy-slider-triggers", className: "slider-label" }, [
+          el("span", { className: "label-head" }, [el("span", { textContent: "Сила курков" }), el("span", { id: "easy-val-triggers", className: "slider-val", textContent: "80%" })]),
+          sTrig, el("span", { className: "easy-field-hint", textContent: "Насколько тугими будут L2 и R2" }),
+        ]),
+        el("label", { for: "easy-slider-haptics", className: "slider-label" }, [
+          el("span", { className: "label-head" }, [el("span", { textContent: "Сила вибрации" }), el("span", { id: "easy-val-haptics", className: "slider-val", textContent: "75%" })]),
+          sHap, el("span", { className: "easy-field-hint", textContent: "Общая интенсивность отдачи в руках" }),
+        ]),
       ]),
       el("div", { className: "btn-row wrap" }, [feelBtn, couchBtn]), couchPanel,
-      el("div", { className: "easy-recipe-bar" }, [el("span", { className: "hint", textContent: "Поделиться настройками:" }), btnCopyRec, btnPasteRec]),
+      el("div", { className: "easy-recipe-bar" }, [el("span", { className: "hint", textContent: "Поделиться настройками курков:" }), btnCopyRec, btnPasteRec]),
+      el("span", { className: "easy-field-hint", textContent: "Короткий код DSB1 хранит настройки L2/R2 — отправьте другу или вставьте чужой" }),
       recBox,
     ]);
   }
@@ -537,6 +616,18 @@
     banner.classList.remove("hidden");
   }
 
+  function buildHelpDrawer() {
+    const closeBtn = el("button", { id: "easy-btn-help-close", type: "button", className: "btn btn-secondary btn-xs", textContent: "Скрыть справку" });
+    closeBtn.addEventListener("click", () => {
+      const dr = $("easy-help-drawer"); if (dr) dr.classList.add("hidden");
+      const hb = $("easy-btn-help"); if (hb) hb.setAttribute("aria-expanded", "false");
+    });
+    return el("section", { id: "easy-help-drawer", className: "easy-card hidden", "aria-label": "Справка и словарь терминов" }, [
+      el("div", { className: "easy-card-head" }, [el("h2", { textContent: "❓ Простая справка DualSense Bridge" }), closeBtn]),
+      el("div", { className: "easy-help-grid" }, HELP_ITEMS.map(([q, a]) => el("article", { className: "easy-help-item" }, [el("strong", { textContent: q }), el("p", { textContent: a })]))),
+    ]);
+  }
+
   function mountEasyRoot() {
     const main = $("main-content");
     if (!main || $("easy-root")) return;
@@ -548,6 +639,7 @@
         el("div", { className: "easy-card-head" }, [el("h2", { textContent: "Проверка ПК и конфликтов" })]),
         el("div", { id: "easy-conflict-list", className: "card-list" }),
       ]),
+      buildHelpDrawer(),
       el("div", { id: "easy-hash-recipe-banner", className: "easy-banner hidden", role: "region", "aria-label": "Рецепт из ссылки" }, [
         el("strong", { textContent: "📥 Найден рецепт DSB1 в адресной строке" }),
         el("div", { className: "btn-row wrap" }, [hashApplyBtn]),
@@ -603,7 +695,7 @@
       if (!snap || !$("easy-root")) return;
       renderHeroFromSnapshot(snap); handleCouchGamepadNav(snap);
       const arb = snap.arbitration || {};
-      const sig = `${arb.foreground_exe || ""}|${arb.active_game_id || ""}|${Boolean(snap.connected)}`;
+      const sig = `${arb.foreground_exe || ""}|${arb.active_game_id || ""}|${Boolean(snap.connected && !snap.is_mock)}`;
       if (state.lastSnapSig === null) state.lastSnapSig = sig;
       else if (sig !== state.lastSnapSig) {
         state.lastSnapSig = sig;
@@ -628,7 +720,7 @@
     else if (state.mode === "simple") refreshEasyStatus();
   });
   window.addEventListener("DOMContentLoaded", () => {
-    mountTopbarControls(); mountEasyRoot();
+    mountTopbarControls(); mountEasyRoot(); attachProTabTooltips();
     if (api() && typeof api().getLastSnapshot === "function" && api().getLastSnapshot()) renderHeroFromSnapshot(api().getLastSnapshot());
     if (state.mode === "simple") { startStatusPoll(); refreshEasyAll(); }
   });
