@@ -181,7 +181,7 @@ A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.
 - **`FEAT-04` — Decoded Trigger Feedback, Safe Release-Gated ADS `L2→R2` & Returnal 2-Stage Preset (`protocol/triggers.py`, `core/_runtime/_trigger_rules.py`):**
   - Decodes live controller trigger feedback status bytes into `/api/state` and OBS `/overlay`, adds the static 10-zone `returnal_dual_stage` (`0x21` Feedback) preset, and provides opt-in `L2→R2` ADS coupling (`/api/triggers/reactive`) with a strict R2 release gate (`r2 < 16` — zero mid-pull swaps), L2 hysteresis, and BT rate limiting.
 - **`FEAT-05` — Per-Profile `haptics_dsp` Override & Low-Battery Tactile Heartbeat (`core/profiles.py`, `core/power_guardian.py`):**
-  - Optional strict `haptics_dsp` block on profiles (`extra="forbid"`, existing `HapticsConfig` fields with automatic user baseline save/restore) plus a gentle one-shot double tactile heartbeat on **10%** and **5%** BT battery crossings (`preserve_audio_haptics=True`, zero extra audio-thread CPU).
+  - Optional strict `haptics_dsp` block on profiles (`extra="forbid"`, existing `HapticsConfig` fields with automatic user baseline save/restore) plus an opt-in gentle one-shot double tactile heartbeat on **10%** and **5%** BT battery crossings (`preserve_audio_haptics=True`, zero extra audio-thread CPU).
 
 ### Core Platform — Catalogs, Mod Hub, HID Protocol & Security
 

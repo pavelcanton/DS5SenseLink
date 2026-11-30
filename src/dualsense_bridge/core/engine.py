@@ -154,15 +154,11 @@ class DualSenseWorkbenchEngine(
     def _subscribers(self) -> set[asyncio.Queue[dict[str, Any]]]:
         return self._broadcaster.queues_snapshot()
     def _tx_context(self) -> tuple[ControllerTransport, ConnectionMode, bool]:
-        tx = self._transport
-        return (
-            tx, self._policy.effective_connection_mode(tx), isinstance(tx, MockDualSenseTransport)
-        )
+        t = self._transport
+        return t, self._policy.effective_connection_mode(t), isinstance(t, MockDualSenseTransport)
     def _needs_stop_rumble_locked(self, cmd: OutputCommand) -> bool:
-        return (
-            self._motors_active and not cmd.enable_rumble
-            and cmd.motor_left == 0 and cmd.motor_right == 0
-        )
+        return (self._motors_active and not cmd.enable_rumble
+                and cmd.motor_left == 0 and cmd.motor_right == 0)
     async def start(self, poll_hz: float = 30.0) -> None:
         """Open transport if needed and begin periodic polling + arbitration loop."""
         await _hid_async.start_engine_lifecycle(self, _yield_policy.validate_poll_hz(poll_hz))
@@ -180,14 +176,13 @@ class DualSenseWorkbenchEngine(
                 self._fw3.close_all()
             raise
     def _on_fw2_transport_reset(self, tx: ControllerTransport) -> None:
+        self._reactive_triggers.reset()
         self._fw2.on_transport_reset(
             raw_imu_calibration=getattr(tx, "raw_imu_calibration", None),
-            connection_mode=self._policy.effective_connection_mode(tx), connected=tx.is_connected,
-        )
+            connection_mode=self._policy.effective_connection_mode(tx), connected=tx.is_connected)
         self._fw3.on_transport_reset(
             device_info=tx.device_info, connected=tx.is_connected,
-            profile_id=self._default_profile_id,
-        )
+            profile_id=self._default_profile_id)
     def _notify_live_haptics_transport(self) -> None:
         tx, mode, is_mock = self._tx_context()
         self._audio.notify_live_haptics_transport(
@@ -324,7 +319,8 @@ class DualSenseWorkbenchEngine(
             now=now, is_yielding=self._policy.is_yielding, policy_lock=self._policy.lock,
         )
         resolved = self._arbiter.resolve(now=now)
-        eff_cmd = self._apply_output_overlays(resolved.command)
+        eff_cmd = self._apply_output_overlays(
+            resolved.command, active_source=resolved.active_source)
         self._step_resolved = replace(resolved, command=eff_cmd)
         if self._fw3.wiretap_enabled and changed:
             self._fw3.record_arbitration_state(
@@ -383,7 +379,8 @@ class DualSenseWorkbenchEngine(
                 self._record_yield_wiretap(now=clean_now)
                 return b""
             resolved = self._arbiter.resolve(now=clean_now)
-            eff_cmd = self._apply_output_overlays(resolved.command)
+            eff_cmd = self._apply_output_overlays(
+                resolved.command, active_source=resolved.active_source)
             wire_cmd = (
                 replace(eff_cmd, enable_rumble=True)
                 if self._needs_stop_rumble_locked(eff_cmd) else eff_cmd
@@ -478,6 +475,7 @@ class DualSenseWorkbenchEngine(
     def list_profiles(self) -> list[ProfileConfigModel]: return self._profiles.list_profiles()
     def set_auto_profile_enabled(self, enabled: bool) -> None:
         if self._policy.set_auto_profile_enabled(enabled):
+            self._restore_default_profile_haptics_dsp()
             self._flush_output_safe(note="auto_profile_disabled")
     def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig:
         self._haptics_baseline = None
@@ -507,7 +505,8 @@ class DualSenseWorkbenchEngine(
             self._arbiter.set_layer(
                 "TELEMETRY", cmd, label=label, ttl_seconds=(1.5 if frame.is_race_on else None)
             )
-            rc = self._apply_output_overlays(self._arbiter.resolve().command)
+            t_res = self._arbiter.resolve()
+            rc = self._apply_output_overlays(t_res.command, active_source=t_res.active_source)
         with self._flush_lock:
             unchanged = (
                 self._last_sent_command is not None and rc == self._last_sent_command
@@ -660,7 +659,7 @@ class DualSenseWorkbenchEngine(
             arb_meta = self._policy.snapshot_meta(connection_mode=mode)
             eff = _pre_resolved if _pre_resolved is not None else replace(
                 (res := self._arbiter.resolve(now=ts)),
-                command=self._apply_output_overlays(res.command))
+                command=self._apply_output_overlays(res.command, active_source=res.active_source))
         return _snap.build_engine_snapshot(
             timestamp=round(time.time(), 3), cache=self._snapshot_cache, device_info=info,
             connected=conn, is_mock=is_mock, latest_input=inp, resolved=eff,

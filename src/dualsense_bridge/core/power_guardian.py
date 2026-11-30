@@ -116,7 +116,7 @@ class PowerGuardianConfig:
     eco_motor_power_reduction: int = 0x44
     battery_fuel_bar_enabled: bool = False
     auto_bt_disconnect_minutes: int = 0
-    low_battery_heartbeat_enabled: bool = True
+    low_battery_heartbeat_enabled: bool = False
 
     def __post_init__(self) -> None:
         for f in ("enabled", "idle_trigger_disarm_enabled", "auto_eco_throttle_enabled",

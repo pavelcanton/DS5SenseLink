@@ -161,6 +161,7 @@ def _validate_reactive_preset_opt(value: Any) -> str | None:
     key = cleaned.strip()
     if key not in TRIGGER_PRESETS:
         raise UnsafeTriggerOpcodeError(f"Unknown or unsafe armed_r2_preset: {cleaned!r}")
+    TRIGGER_PRESETS[key].encode(allow_unofficial=False)
     return key
 
 

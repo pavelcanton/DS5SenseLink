@@ -112,6 +112,7 @@ from dualsense_bridge.web.client import (
     strip_csrf_tokens,
     validate_local_port,
     validate_loopback_host,
+    validate_request_path,
     validate_timeout,
 )
 from dualsense_bridge.web.server import create_web_app
@@ -1474,6 +1475,17 @@ def test_feat05_low_battery_tactile_heartbeat_and_validation(tmp_path: pathlib.P
             app = create_web_app(engine)
             async with TestClient(TestServer(app)) as tc:
                 csrf = (await (await tc.get("/api/state")).json())["data"]["csrf_token"]
+                assert engine.get_power_guardian_status()["config"][
+                    "low_battery_heartbeat_enabled"
+                ] is False
+                resp_on = await tc.post(
+                    "/api/power-guardian/config",
+                    json={"low_battery_heartbeat_enabled": True},
+                    headers={"X-CSRF-Token": csrf},
+                )
+                assert resp_on.status == 200
+                data_on = (await resp_on.json())["data"]["power_guardian"]
+                assert data_on["config"]["low_battery_heartbeat_enabled"] is True
                 resp = await tc.post(
                     "/api/power-guardian/config",
                     json={"low_battery_heartbeat_enabled": False},
@@ -1576,3 +1588,162 @@ def test_wave5_architecture_ast_loc_and_security_hygiene() -> None:
                 flen = (node.end_lineno or node.lineno) - node.lineno + 1
                 assert flen < 50, f"{rel}:{node.lineno} {node.name} has {flen}L >= 50L"
                 assert _max_depth(node) <= 4, f"{rel}:{node.lineno} {node.name} depth > 4"
+
+
+# =============================================================================
+# Round 2 Adversarial Audit Regressions (FIX-01..FIX-06)
+# =============================================================================
+
+
+def test_round2_fix01_to_fix06_regressions(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # FIX-01: low_battery_heartbeat_enabled is opt-in (False) by default
+    assert PowerGuardianConfig().low_battery_heartbeat_enabled is False
+
+    # FIX-02: finite non-bool now validation in _trigger_rules & _process_follow
+    rte = ReactiveTriggerEngine(ReactiveTriggerConfig(enabled=True))
+    hb = LowBatteryHeartbeatPulse()
+    follower = ProcessLoopbackAutoFollower(
+        supported=True, os_build=26300, config=AutoFollowConfig(enabled=True)
+    )
+    for bad_now in (True, "1.0", float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            rte.evaluate(InputState(), now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            hb.tick(10, now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            follower.evaluate(None, None, now=bad_now)  # type: ignore[arg-type]
+
+    # FIX-03: Unofficial presets (bow_draw, horse_gallop, smg_burst) fail closed + apply_overlay
+    for unoff in ("bow_draw", "horse_gallop", "smg_burst"):
+        if unoff in TRIGGER_PRESETS:
+            with pytest.raises(UnsafeTriggerOpcodeError):
+                ReactiveTriggerConfig(armed_r2_preset=unoff)
+    rte._active_overlay = TriggerEffect(mode="bow", position=2, end_position=6, strength=5)
+    strict_cmd = OutputCommand(allow_unofficial_triggers=False)
+    assert rte.apply_overlay(strict_cmd) == strict_cmd
+
+    # FIX-02 (priority arbitration + yield/transport reset) & FIX-03 HTTP 400 & FIX-04 & FIX-05
+    prof_dir = tmp_path / "r2_profiles"
+    store = ProfileStore(prof_dir)
+    game_dsp = ProfileConfigModel(
+        id="cp77_dsp",
+        name="CP77 DSP",
+        haptics_dsp=HapticsDspOverrideModel(
+            haptics_mode="transient_center_duck", haptics_gain=1.9
+        ),
+    )
+    store.save(game_dsp)
+    custom_game = GameMetadata(
+        exe_names=("cp77_dsp_test.exe",),
+        title="CP77 DSP Test",
+        profile_id="cp77_dsp",
+        native_dualsense_usb=False,
+        native_dualsense_bt=False,
+        notes="",
+        game_id="cp77_dsp_test",
+    )
+    fg_probe = _FakeFgProbe(ForegroundProcess(4242, "cp77_dsp_test.exe"))
+    detector = GameDetector(catalog=(custom_game,), probe=fg_probe)
+    tx1 = MockDualSenseTransport()
+    tx1.open()
+    engine = DualSenseWorkbenchEngine(
+        transport=tx1, game_detector=detector, profile_dir=prof_dir
+    )
+    try:
+        # FIX-04: auto-profile applies game haptics_dsp, then disabling auto-profile restores base!
+        orig_gain = engine._audio.haptics_config.haptics_gain
+        engine.tick(now=10.0, poll_game=True)
+        assert engine._audio.haptics_config.haptics_gain == pytest.approx(1.9)
+        engine.set_auto_profile_enabled(False)
+        assert engine._audio.haptics_config.haptics_gain == pytest.approx(orig_gain)
+
+        # FIX-02: reactive overlay applies on DEFAULT but NEVER clobbers MANUAL_LAB or MOD_UDP
+        tx1.set_simulated_input(l2=200, r2=0)
+        engine.update_reactive_triggers_config({"enabled": True, "armed_r2_preset": "heavy_rifle"})
+        engine.tick(now=20.0, poll_game=False)
+        assert engine.get_snapshot()["reactive_triggers"]["armed"] is True
+        assert engine.get_snapshot()["output"]["right_trigger"]["mode"] == "weapon"
+
+        manual_eff = TriggerEffect(mode="feedback", position=1, strength=3)
+        engine.apply_trigger("right", manual_eff, source="MANUAL_LAB", now=21.0)
+        snap_manual = engine.get_snapshot(now=21.0)
+        assert snap_manual["arbitration"]["active_source"] == "MANUAL_LAB"
+        assert snap_manual["output"]["right_trigger"]["mode"] == "feedback"
+
+        mod_eff = TriggerEffect(mode="vibration", position=2, strength=4)
+        engine.apply_mod_command(OutputCommand(right_trigger=mod_eff), ttl_seconds=5.0, now=22.0)
+        snap_mod = engine.get_snapshot(now=22.0)
+        assert snap_mod["arbitration"]["active_source"] == "MOD_UDP"
+        assert snap_mod["output"]["right_trigger"]["mode"] == "vibration"
+
+        engine.reset_mod_override(now=23.0)
+        engine.clear_manual_override(now=23.0)
+        assert engine.get_snapshot(now=23.0)["output"]["right_trigger"]["mode"] == "weapon"
+
+        # FIX-02: _on_enter_yield() & _swap_transport() reset reactive triggers cleanly
+        engine._on_enter_yield()
+        assert engine.get_reactive_triggers_status()["armed"] is False
+
+        engine.tick(now=25.0, poll_game=False)
+        assert engine.get_reactive_triggers_status()["armed"] is True
+        tx2 = MockDualSenseTransport()
+        tx2.open()
+        engine._swap_transport(tx2)
+        assert engine.get_reactive_triggers_status()["armed"] is False
+
+        # FIX-05: configure_process_loopback(None, auto_follow=False) clears manual pin override
+        engine._fw3._process_loopback_supported = True
+        engine._fw3._auto_follow.set_supported(True, 26300)
+        st_pin = engine.configure_process_loopback(4242)
+        assert st_pin["auto_follow_manual_override"] is True
+        st_clr = engine.configure_process_loopback(None, auto_follow=False)
+        assert st_clr["auto_follow_manual_override"] is False
+
+        # FIX-03 HTTP 400 on unofficial preset via /api/triggers/reactive
+        async def _check_unoff_http() -> None:
+            app = create_web_app(engine)
+            async with TestClient(TestServer(app)) as tc:
+                csrf = (await (await tc.get("/api/state")).json())["data"]["csrf_token"]
+                r_bad = await tc.post(
+                    "/api/triggers/reactive",
+                    json={"armed_r2_preset": "bow_draw"},
+                    headers={"X-CSRF-Token": csrf},
+                )
+                assert r_bad.status == 400
+
+        asyncio.run(_check_unoff_http())
+    finally:
+        asyncio.run(engine.stop())
+
+    # FIX-06: Fail-closed request path validation before opening any HTTPConnection
+    assert validate_request_path("/api/state") == "/api/state"
+    client = BridgeLocalClient("127.0.0.1", 8765)
+    opened = False
+
+    def _forbid_conn(*_a: Any, **_kw: Any) -> Any:
+        nonlocal opened
+        opened = True
+        raise AssertionError("HTTPConnection must not be opened for invalid paths")
+
+    import http.client as hc
+
+    monkeypatch.setattr(hc, "HTTPConnection", _forbid_conn)
+    for bad_path in (
+        123,
+        "",
+        "api/state",
+        "//evil.local/api",
+        "/api/state HTTP/1.1\r\nX-Injected: 1",
+        "/api/state\x00",
+        "/api/state\x7f",
+        "/api/state with space",
+    ):
+        with pytest.raises(ClientValidationError):
+            validate_request_path(bad_path)
+        if isinstance(bad_path, str):
+            with pytest.raises(ClientValidationError):
+                client.get(bad_path)
+    assert opened is False
+

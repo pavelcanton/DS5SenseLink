@@ -105,6 +105,17 @@ def _req_debounce(val: object) -> float:
     return num
 
 
+def _req_now(now: float | None) -> float:
+    if now is None:
+        return time.monotonic()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise ValueError(f"now must be a finite numeric timestamp, got {type(now).__name__}")
+    ts = float(now)
+    if not math.isfinite(ts):
+        raise ValueError(f"now must be finite, got {now!r}")
+    return ts
+
+
 def _req_match_mode(val: object) -> AutoFollowMatchMode:
     if val == "catalog_games":
         return "catalog_games"
@@ -339,7 +350,7 @@ class ProcessLoopbackAutoFollower:
         now: float | None = None,
     ) -> AutoFollowDecision:
         """Evaluate foreground process state and return a deterministic attach/fallback action."""
-        ts = time.monotonic() if now is None else float(now)
+        ts = _req_now(now)
         with self._lock:
             if not self._supported:
                 return AutoFollowDecision("noop", reason="unsupported_os")
@@ -495,6 +506,11 @@ class _ProcessFollowEngineMixin:
             restored = self._audio.update_haptics_config(self._haptics_baseline)
             self._haptics_baseline = None
             self._live_haptics.update_config(restored)
+
+    def _restore_default_profile_haptics_dsp(self: _FollowEngineHost) -> None:
+        with self._policy.lock, contextlib.suppress(KeyError, ValueError):
+            prof = self._profiles.get(self._default_profile_id)
+            _ProcessFollowEngineMixin._sync_profile_haptics_dsp(self, prof)
 
 
 def _sync_game_profile_haptics(host: _FollowEngineHost, game: GameMetadata | None) -> None:

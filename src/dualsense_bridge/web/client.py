@@ -114,6 +114,18 @@ def strip_csrf_tokens(value: Any) -> Any:
     return value
 
 
+def validate_request_path(path: object) -> str:
+    """Enforce relative, control-character-free API paths before opening local sockets."""
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or path.startswith("//")
+        or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in path)
+    ):
+        raise ClientValidationError(f"Invalid request path: {path!r}")
+    return path
+
+
 def _format_host_header(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
@@ -238,6 +250,7 @@ class BridgeLocalClient:
         *,
         csrf_token: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        clean_path = validate_request_path(path)
         headers: dict[str, str] = {
             "Host": self._host_header,
             "Origin": self._origin,
@@ -253,7 +266,7 @@ class BridgeLocalClient:
             headers["X-CSRF-Token"] = csrf_token
         conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         try:
-            conn.request(method, path, body=body_bytes, headers=headers)
+            conn.request(method, clean_path, body=body_bytes, headers=headers)
             resp = conn.getresponse()
             raw = resp.read(_MAX_RESPONSE_BYTES + 1)
             if len(raw) > _MAX_RESPONSE_BYTES:
@@ -571,4 +584,5 @@ __all__ = [
     "strip_csrf_tokens",
     "validate_local_port",
     "validate_loopback_host",
+    "validate_request_path",
 ]

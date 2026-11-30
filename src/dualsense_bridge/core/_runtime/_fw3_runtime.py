@@ -197,7 +197,7 @@ class Fw3RuntimeCoordinator:
                     with self._lock:
                         self._pgen, self._ppid, self._pexe, self._ptree, self._perr = prev
                     raise
-            if not _from_auto_follow and (pid is not None or auto_follow is not False):
+            if not _from_auto_follow:
                 self._auto_follow.on_manual_configure(pid)
             return self.get_process_loopback_status(), fac
     def get_trigger_detents_status(self) -> _Dict: return self._detents.get_status()
@@ -366,10 +366,6 @@ class _Fw3EngineMixin:
         with self._flush_lock:
             self._sync_slot0(self._transport, self._latest_input)
             return self._transport
-    def _on_enter_yield(self: _H) -> None:
-        self._audio.on_enter_yield(self._arbiter)
-        self._fw2.on_enter_yield()
-        self._fw3.on_enter_yield(primary_device_path=self._primary_path())
     def _record_yield_wiretap(self: _H, *, now: float | None = None) -> None:
         if self._fw3.wiretap_enabled:
             res = self._arbiter.resolve(now=now)

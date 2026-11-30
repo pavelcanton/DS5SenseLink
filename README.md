@@ -181,7 +181,7 @@ py run.py serve --minimized --dsu-port 26760   # --minimized автоматич�
 - **`FEAT-04` — Decoded Trigger Feedback, Safe Release-Gated ADS `L2→R2` & Returnal 2-Stage Preset (`protocol/triggers.py`, `core/_runtime/_trigger_rules.py`):**
   - Расшифровка статус-байтов обратной связи триггеров (`left/right_trigger_status`) в снимок `/api/state` и OBS `/overlay`, встроенный статический 2-ступенчатый пресет `returnal_dual_stage` (`0x21` Feedback, 10 зон) и opt-in связка `L2→R2` (`/api/triggers/reactive`) со строгим release-gate (`r2 < 16` — ноль переключений под нагрузкой), гистерезисом L2 и лимитом частоты для BT.
 - **`FEAT-05` — Per-Profile `haptics_dsp` Override & Low-Battery Tactile Heartbeat (`core/profiles.py`, `core/power_guardian.py`):**
-  - Опциональное поле `haptics_dsp` в профилях (`extra="forbid"`, параметры `HapticsConfig` с сохранением/восстановлением базовой конфигурации пользователя) и деликатный однократный двойной тактильный пульс при пересечении **10%** и **5%** заряда по BT (`preserve_audio_haptics=True`, без нагрузки на аудио-поток).
+  - Опциональное поле `haptics_dsp` в профилях (`extra="forbid"`, параметры `HapticsConfig` с сохранением/восстановлением базовой конфигурации пользователя) и opt-in однократный двойной тактильный пульс при пересечении **10%** и **5%** заряда по BT (`preserve_audio_haptics=True`, без нагрузки на аудио-поток).
 
 ### Базовое ядро — Каталоги, Mod Hub, HID-протокол и Безопасность
 

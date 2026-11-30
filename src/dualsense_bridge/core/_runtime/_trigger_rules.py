@@ -48,12 +48,23 @@ def _req_interval(val: object) -> float:
     return num
 
 
+def _req_now(now: float | None) -> float:
+    if now is None:
+        return time.monotonic()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise ValueError(f"now must be a finite numeric timestamp, got {type(now).__name__}")
+    ts = float(now)
+    if not math.isfinite(ts):
+        raise ValueError(f"now must be finite, got {now!r}")
+    return ts
+
+
 def _req_preset(val: object) -> str:
     if not isinstance(val, str) or val.strip() not in TRIGGER_PRESETS:
         valid = ", ".join(sorted(TRIGGER_PRESETS))
         raise UnsafeTriggerOpcodeError(f"Unknown or unsafe armed_r2_preset {val!r}; valid: {valid}")
     key = val.strip()
-    TRIGGER_PRESETS[key].encode()
+    TRIGGER_PRESETS[key].encode(allow_unofficial=False)
     return key
 
 
@@ -149,11 +160,11 @@ class ReactiveTriggerEngine:
     def _effect_for_state_locked(self, armed: bool) -> TriggerEffect | None:
         if armed:
             eff = TRIGGER_PRESETS[self._config.armed_r2_preset]
-            eff.encode()
+            eff.encode(allow_unofficial=False)
             return eff
         if self._config.disarmed_r2_mode == "off":
             off_eff = TriggerEffect(mode="off")
-            off_eff.encode()
+            off_eff.encode(allow_unofficial=False)
             return off_eff
         return None
 
@@ -189,7 +200,7 @@ class ReactiveTriggerEngine:
         now: float | None = None,
     ) -> ReactiveTriggerStep:
         """Evaluate L2/R2 analog positions with strict R2 release gate and hysteresis."""
-        ts = time.monotonic() if now is None else float(now)
+        ts = _req_now(now)
         with self._lock:
             if not self._config.enabled:
                 return ReactiveTriggerStep(False, False, False, False, None)
@@ -234,6 +245,11 @@ class ReactiveTriggerEngine:
             if not self._config.enabled or self._active_overlay is None:
                 return cmd
             eff = self._active_overlay
+        if not cmd.allow_unofficial_triggers:
+            try:
+                eff.encode(allow_unofficial=False)
+            except UnsafeTriggerOpcodeError:
+                return cmd
         return replace(cmd, right_trigger=eff)
 
     def get_status(self) -> dict[str, Any]:
@@ -251,10 +267,17 @@ class ReactiveTriggerEngine:
             }
 
 
+_REACTIVE_ELIGIBLE_SOURCES: frozenset[str] = frozenset({"GAME_PROFILE", "DEFAULT"})
+
+
 class _ReactiveHost(Protocol):
     _policy: Any
+    _audio: Any
+    _arbiter: Any
     _fw2: Any
+    _fw3: Any
     _reactive_triggers: ReactiveTriggerEngine
+    def _primary_path(self) -> str: ...
     def _flush_output_safe(
         self, *, now: float | None = None, note: str = "", record: bool = True
     ) -> bytes: ...
@@ -263,10 +286,17 @@ class _ReactiveHost(Protocol):
 class _TriggerRulesEngineMixin:
     """Thin engine mixin exposing FEAT-04 release-gated ADS L2->R2 reactive triggers."""
 
-    def _apply_output_overlays(self: _ReactiveHost, cmd: OutputCommand) -> OutputCommand:
-        layered = (
-            cmd if self._policy.yield_active else self._reactive_triggers.apply_overlay(cmd)
-        )
+    def _on_enter_yield(self: _ReactiveHost) -> None:
+        self._audio.on_enter_yield(self._arbiter)
+        self._fw2.on_enter_yield()
+        self._fw3.on_enter_yield(primary_device_path=self._primary_path())
+        self._reactive_triggers.reset()
+
+    def _apply_output_overlays(
+        self: _ReactiveHost, cmd: OutputCommand, *, active_source: str = "DEFAULT"
+    ) -> OutputCommand:
+        allow_rt = not self._policy.yield_active and active_source in _REACTIVE_ELIGIBLE_SOURCES
+        layered = self._reactive_triggers.apply_overlay(cmd) if allow_rt else cmd
         out: OutputCommand = self._fw2.apply_output_overlays(layered)
         return out
 
@@ -308,7 +338,7 @@ class LowBatteryHeartbeatPulse:
         yield_active: bool = False,
         enabled: bool = True,
     ) -> bool:
-        ts = time.monotonic() if now is None else float(now)
+        ts = _req_now(now)
         with self._lock:
             prev = self._pulse_active
             if yield_active or not enabled:
