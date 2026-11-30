@@ -57,8 +57,11 @@ function setAttr(el, name, value) {
 function dismissAlert() {
   const el = $("banner-alert");
   if (!el) return;
+  const hadFocus = typeof el.contains === "function" && el.contains(document.activeElement);
   el.classList.add("hidden");
   setText($("banner-alert-text"), "");
+  const tgt = hadFocus ? ((typeof document.querySelector === "function" && document.querySelector('[role="tab"][aria-selected="true"]')) || $("main-content")) : null;
+  if (tgt && typeof tgt.focus === "function") tgt.focus();
 }
 
 function showAlert(message, kind = "info") {
@@ -184,7 +187,8 @@ function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview, fo
   if (!force && trigPanel && trigPanel.hidden) return;
   const lPts = Array.isArray(leftCurve) && leftCurve.length === 10 ? leftCurve : Array(10).fill(0);
   const rPts = Array.isArray(rightCurve) && rightCurve.length === 10 ? rightCurve : Array(10).fill(0);
-  const nextKey = JSON.stringify([lPts, rPts, preview, lastLiveTriggers.l2, lastLiveTriggers.r2, window.devicePixelRatio || 1]);
+  const forcedColors = typeof window.matchMedia === "function" && !!window.matchMedia("(forced-colors: active)").matches;
+  const nextKey = JSON.stringify([lPts, rPts, preview, lastLiveTriggers.l2, lastLiveTriggers.r2, window.devicePixelRatio || 1, forcedColors]);
   if (!force && nextKey === lastCurveKey) return;
   lastCurveKey = nextKey;
 
@@ -771,6 +775,7 @@ function wireCoreControls() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && (!window.DSB.ws || window.DSB.ws.readyState === WebSocket.CLOSED)) { wsReconnectAttempt = 0; connectWebSocket(); }
   });
+  window.addEventListener("dsb:theme-change", () => { lastCurveKey = ""; drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview); });
 }
 
 window.addEventListener("DOMContentLoaded", async () => {

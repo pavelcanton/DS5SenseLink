@@ -1649,3 +1649,175 @@ def test_r2_playwright_keyboard_a11y_and_reduced_motion_e2e() -> None:
             ctx.close()
         finally:
             browser.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Wave 4 Forced-Colors Canvas, A11y Focus, ARIA & 1024px Tablist Oracles
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_w4_ui_static_contracts_and_canvas_clearance() -> None:
+    """Verify Wave 4 forced-colors palette, ARIA hooks, overlay h1, and painter clearance."""
+    vfx = (STATIC_DIR / "visual_fx.js").read_text(encoding="utf-8")
+    trig = (STATIC_DIR / "trigger_canvas.js").read_text(encoding="utf-8")
+    health = (STATIC_DIR / "health_lab.js").read_text(encoding="utf-8")
+    app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    panels = (STATIC_DIR / "panels.js").read_text(encoding="utf-8")
+    feat = (STATIC_DIR / "features_ui.js").read_text(encoding="utf-8")
+    ov_html = (STATIC_DIR / "overlay.html").read_text(encoding="utf-8")
+    ov_css = (STATIC_DIR / "overlay.css").read_text(encoding="utf-8")
+    ov_js = (STATIC_DIR / "overlay.js").read_text(encoding="utf-8")
+
+    assert "getCanvasPalette" in vfx and "dsb:theme-change" in vfx
+    assert "dpr === 1 && cssW > 0 && cssW < logicalW" in vfx
+    assert "t: 34" in trig and "ph: LOGICAL_H - 66" in trig
+    assert "Math.max(26, barY - 5)" in trig and "ctx.roundRect(px, 1, pw, 13, 4)" in trig
+    assert "■ Редактор · ┄ Применено" in trig and "getCanvasPalette" in trig
+    assert "getCanvasPalette" in health and "dsb:theme-change" in health
+    assert "el.contains(document.activeElement)" in app_js and "dsb:theme-change" in app_js
+    assert '"aria-pressed"' in panels and "(откроется в новой вкладке)" in panels
+    assert "opens in a new tab" in feat and "откроется в новой вкладке" in feat
+    assert '<h1 id="ov-game" class="hud-game">' in ov_html
+    assert 'id="ov-conn"' in ov_html and 'role="status"' in ov_html
+    assert 'aria-live="polite"' in ov_html
+    assert "aspect-ratio: 320 / 52" in ov_css and "getOverlayPalette" in ov_js
+
+
+def _assert_canvas_forced_contrast(page: Any, selector: str, expect_light: bool) -> None:
+    """Verify forced-colors canvas fills Canvas bg and paints >=3:1 foreground pixels."""
+    res: dict[str, Any] = page.evaluate(
+        """(sel) => {
+            const c = document.querySelector(sel);
+            if (!c || !c.width || !c.height) return { ok: false };
+            const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+            const lum = (r, g, b) => {
+                const f = (v) => {
+                    const s = v / 255;
+                    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+                };
+                return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+            };
+            const bgL = lum(d[0], d[1], d[2]);
+            let maxCr = 1;
+            for (let i = 0; i < d.length; i += 16) {
+                if (d[i + 3] < 200) continue;
+                const l = lum(d[i], d[i + 1], d[i + 2]);
+                const cr = (Math.max(bgL, l) + 0.05) / (Math.min(bgL, l) + 0.05);
+                if (cr > maxCr) maxCr = cr;
+            }
+            return { ok: true, bgL, maxCr, alpha0: d[3] };
+        }""",
+        selector,
+    )
+    assert res.get("ok") and res["alpha0"] >= 250, f"{selector} not opaque in forced-colors: {res}"
+    if expect_light:
+        assert res["bgL"] > 0.7, f"{selector} expected light Canvas bg, got {res}"
+    else:
+        assert res["bgL"] < 0.3, f"{selector} expected dark Canvas bg, got {res}"
+    assert res["maxCr"] >= 3.0, f"{selector} contrast < 3.0 in forced-colors: {res}"
+
+
+@pytest.mark.e2e
+def test_w4_playwright_a11y_focus_aria_and_1024_tablist_e2e() -> None:
+    """Verify 1024px single-row tabs, focus restore, ARIA labels, and recorder aria-pressed."""
+    pw_sync = pytest.importorskip("playwright.sync_api")
+    with _live_mock_server() as base_url, pw_sync.sync_playwright() as p:
+        browser = p.chromium.launch(channel="msedge", headless=True)
+        try:
+            ctx = browser.new_context(viewport={"width": 1024, "height": 720})
+            page = ctx.new_page()
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_timeout(250)
+            tabs_info: dict[str, Any] = page.evaluate("""() => {
+                const tops = [...document.querySelectorAll('.tabs [role="tab"]')].map(
+                    (b) => b.getBoundingClientRect().top,
+                );
+                return {
+                    span: Math.max(...tops) - Math.min(...tops),
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                };
+            }""")
+            assert tabs_info["span"] <= 4.0 and tabs_info["overflow"] <= 0, tabs_info
+            page.keyboard.press("Tab")
+            page.keyboard.press("Enter")
+            mc_focus: dict[str, Any] = page.evaluate("""() => {
+                const el = document.activeElement;
+                const cs = el ? getComputedStyle(el) : null;
+                return { id: el?.id || '', outline: cs ? cs.outlineStyle : 'none' };
+            }""")
+            assert mc_focus["id"] == "main-content" and mc_focus["outline"] != "none", mc_focus
+            page.evaluate("() => window.DSB.showAlert('Wave4 alert', 'info')")
+            page.focus("#btn-dismiss-alert")
+            page.keyboard.press("Escape")
+            assert page.evaluate("() => document.activeElement?.getAttribute('role') === 'tab'")
+            page.click("#tab-btn-mods")
+            page.wait_for_timeout(150)
+            mod_labels: list[str] = page.evaluate(
+                "() => [...document.querySelectorAll('#tab-mods a.mod-link')]"
+                ".map((a) => a.getAttribute('aria-label') || '')",
+            )
+            assert mod_labels and len(mod_labels) == len(set(mod_labels))
+            assert all("(откроется в новой вкладке)" in lb for lb in mod_labels)
+            page.click("#tab-btn-triggers")
+            page.wait_for_timeout(120)
+            assert page.get_attribute("#btn-rec-start", "aria-pressed") == "false"
+            page.click("#btn-rec-start")
+            page.wait_for_timeout(150)
+            assert page.get_attribute("#btn-rec-start", "aria-pressed") == "true"
+            page.click("#btn-rec-stop")
+            page.wait_for_timeout(150)
+            assert page.get_attribute("#btn-rec-start", "aria-pressed") == "false"
+            ctx.close()
+        finally:
+            browser.close()
+
+
+@pytest.mark.e2e
+def test_w4_playwright_forced_colors_all_five_canvases_e2e() -> None:
+    """Verify Light/Dark forced-colors contrast on all 5 canvases, tab focus, range, overlay h1."""
+    pw_sync = pytest.importorskip("playwright.sync_api")
+    with _live_mock_server() as base_url, pw_sync.sync_playwright() as p:
+        browser = p.chromium.launch(channel="msedge", headless=True)
+        try:
+            for scheme in ("light", "dark"):
+                is_light = scheme == "light"
+                ctx = browser.new_context(
+                    viewport={"width": 1280, "height": 720},
+                    color_scheme=scheme,
+                    forced_colors="active",
+                )
+                page = ctx.new_page()
+                page.goto(base_url, wait_until="networkidle")
+                page.wait_for_timeout(200)
+                page.focus("#tab-btn-overview")
+                page.keyboard.press("ArrowRight")
+                page.keyboard.press("ArrowLeft")
+                tab_out: dict[str, str] = page.evaluate("""() => {
+                    const cs = getComputedStyle(document.activeElement);
+                    const rng = document.querySelector('input[type="range"]');
+                    return {
+                        outline: cs.outlineStyle,
+                        width: cs.outlineWidth,
+                        appearance: rng ? getComputedStyle(rng).appearance : 'none',
+                    };
+                }""")
+                assert tab_out["outline"] != "none" and tab_out["width"] != "0px", tab_out
+                assert tab_out["appearance"] != "none", tab_out
+                page.click("#tab-btn-triggers")
+                page.wait_for_timeout(150)
+                _assert_canvas_forced_contrast(page, "#curve-canvas", is_light)
+                _assert_canvas_forced_contrast(page, "#painter-canvas", is_light)
+                page.click("#tab-btn-doctor")
+                page.wait_for_timeout(150)
+                _assert_canvas_forced_contrast(page, "#health-stick-canvas", is_light)
+                page.goto(f"{base_url}/overlay", wait_until="networkidle")
+                page.wait_for_timeout(250)
+                assert page.locator("h1#ov-game").count() == 1
+                assert page.get_attribute("#ov-conn", "role") == "status"
+                assert page.get_attribute("#ov-conn", "aria-live") == "polite"
+                _assert_canvas_forced_contrast(page, "#ov-trig-canvas", is_light)
+                _assert_canvas_forced_contrast(page, "#ov-gyro-canvas", is_light)
+                ctx.close()
+        finally:
+            browser.close()

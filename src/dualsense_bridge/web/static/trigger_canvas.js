@@ -56,7 +56,7 @@
   }
 
   function getCanvasBounds() {
-    return { w: LOGICAL_W, h: LOGICAL_H, l: 38, r: 16, t: 30, b: 32, pw: LOGICAL_W - 54, ph: LOGICAL_H - 62 };
+    return { w: LOGICAL_W, h: LOGICAL_H, l: 38, r: 16, t: 34, b: 32, pw: LOGICAL_W - 54, ph: LOGICAL_H - 66 };
   }
 
   function syncZonesToLabInput(notifyPreview) {
@@ -109,23 +109,26 @@
       ? window.DSB.syncCanvasDpr(canvas, LOGICAL_W, LOGICAL_H)
       : canvas.getContext("2d");
     if (!ctx) return;
+    const pal = window.DSB && typeof window.DSB.getCanvasPalette === "function"
+      ? window.DSB.getCanvasPalette(canvas)
+      : { forced: false, bg: "#070c18", text: "#94a3b8", accent: "#56ccf2" };
     const b = getCanvasBounds();
     const colW = b.pw / ZONE_COUNT;
     ctx.clearRect(0, 0, b.w, b.h);
-
-    // Precision oscilloscope grid & WCAG AA #94a3b8 labels (7.29:1)
+    if (pal.forced) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, b.w, b.h); }
     ctx.font = "10px ui-monospace, Consolas, monospace";
     for (let f = 0; f <= MAX_FORCE; f += 2) {
       const y = b.t + b.ph - (f / MAX_FORCE) * b.ph;
-      ctx.strokeStyle = f === 0 ? "rgba(148, 163, 184, 0.36)" : "rgba(71, 85, 105, 0.38)";
+      ctx.strokeStyle = pal.forced ? pal.text : (f === 0 ? "rgba(148, 163, 184, 0.36)" : "rgba(71, 85, 105, 0.38)");
       ctx.lineWidth = 1;
+      if (pal.forced && f > 0 && typeof ctx.setLineDash === "function") ctx.setLineDash([2, 4]);
       ctx.beginPath(); ctx.moveTo(b.l, y); ctx.lineTo(b.w - b.r, y); ctx.stroke();
-      ctx.fillStyle = "#94a3b8";
+      if (pal.forced && typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+      ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
       ctx.fillText(`F${f}`, 10, y + 3.5);
     }
-
     const isLeft = activeSide === "left";
-    const strokeBase = isLeft ? "#56ccf2" : "#fb7185";
+    const strokeBase = pal.forced ? pal.accent : (isLeft ? "#56ccf2" : "#fb7185");
     const glowStroke = isLeft ? "rgba(86, 204, 242, 0.28)" : "rgba(251, 113, 133, 0.28)";
     const activeVal = isLeft ? liveInput.l2 : liveInput.r2;
     const activeLiveZone = activeVal > 4 ? Math.min(ZONE_COUNT - 1, Math.floor((activeVal / 255) * ZONE_COUNT)) : -1;
@@ -139,120 +142,94 @@
       const barY = b.t + b.ph - barH;
       centers.push([x + colW / 2, barY]);
 
-      if (z === activeLiveZone) {
+      if (!pal.forced && z === activeLiveZone) {
         ctx.fillStyle = isLeft ? "rgba(86, 204, 242, 0.14)" : "rgba(251, 113, 133, 0.14)";
         ctx.fillRect(x + 1, b.t, colW - 2, b.ph);
       }
-      if (z === focusedZone || z === hoveredZone) {
+      if (!pal.forced && (z === focusedZone || z === hoveredZone)) {
         ctx.fillStyle = z === focusedZone ? "rgba(148, 163, 184, 0.16)" : "rgba(148, 163, 184, 0.09)";
         ctx.fillRect(x + 1, b.t, colW - 2, b.ph);
       }
       if (barH > 0.5) {
-        const grad = ctx.createLinearGradient(0, barY, 0, b.t + b.ph);
-        if (isLeft) {
-          grad.addColorStop(0, "rgba(86, 204, 242, 0.56)");
-          grad.addColorStop(0.55, "rgba(0, 96, 214, 0.34)");
-          grad.addColorStop(1, "rgba(0, 75, 181, 0.12)");
-        } else {
-          grad.addColorStop(0, "rgba(251, 113, 133, 0.56)");
-          grad.addColorStop(0.55, "rgba(225, 29, 72, 0.32)");
-          grad.addColorStop(1, "rgba(159, 18, 57, 0.12)");
-        }
         drawRoundedTopBar(ctx, x + 4, barY, colW - 8, barH, 4);
-        ctx.fillStyle = grad;
+        if (pal.forced) {
+          ctx.fillStyle = pal.accent;
+        } else {
+          const grad = ctx.createLinearGradient(0, barY, 0, b.t + b.ph);
+          grad.addColorStop(0, isLeft ? "rgba(86, 204, 242, 0.56)" : "rgba(251, 113, 133, 0.56)");
+          grad.addColorStop(0.55, isLeft ? "rgba(0, 96, 214, 0.34)" : "rgba(225, 29, 72, 0.32)");
+          grad.addColorStop(1, isLeft ? "rgba(0, 75, 181, 0.12)" : "rgba(159, 18, 57, 0.12)");
+          ctx.fillStyle = grad;
+        }
         ctx.fill();
-        ctx.strokeStyle = strokeBase;
+        ctx.strokeStyle = pal.forced ? pal.text : strokeBase;
         ctx.lineWidth = z === focusedZone ? 1.8 : 1.1;
         ctx.stroke();
       }
-      ctx.fillStyle = z === focusedZone ? "#f8fafc" : "#94a3b8";
+      ctx.fillStyle = pal.forced ? pal.text : (z === focusedZone ? "#f8fafc" : "#94a3b8");
       ctx.font = z === focusedZone ? "bold 10px ui-monospace, Consolas, monospace" : "10px ui-monospace, Consolas, monospace";
       ctx.fillText(`Z${z}`, x + colW / 2 - 7, b.h - b.b + 14);
       if (force > 0) {
-        ctx.fillStyle = "#e2e8f0";
+        ctx.fillStyle = pal.forced ? pal.text : "#e2e8f0";
         ctx.font = "bold 10px ui-monospace, Consolas, monospace";
-        ctx.fillText(String(force), x + colW / 2 - 3, Math.max(22, barY - 6));
+        ctx.fillText(String(force), x + colW / 2 - 3, Math.max(26, barY - 5));
       }
     }
 
-    // Continuous luminous force-envelope curve
     ctx.save();
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    ctx.strokeStyle = glowStroke;
-    ctx.lineWidth = 5.5;
-    ctx.beginPath();
-    centers.forEach(([cx, cy], idx) => (idx === 0 ? ctx.moveTo(cx, cy) : ctx.lineTo(cx, cy)));
-    ctx.stroke();
-    ctx.strokeStyle = strokeBase;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    centers.forEach(([cx, cy], idx) => (idx === 0 ? ctx.moveTo(cx, cy) : ctx.lineTo(cx, cy)));
-    ctx.stroke();
+    ctx.lineJoin = "round"; ctx.lineCap = "round";
+    if (!pal.forced) {
+      ctx.strokeStyle = glowStroke; ctx.lineWidth = 5.5;
+      ctx.beginPath(); centers.forEach(([cx, cy], i) => (i ? ctx.lineTo(cx, cy) : ctx.moveTo(cx, cy))); ctx.stroke();
+    }
+    ctx.strokeStyle = strokeBase; ctx.lineWidth = 2;
+    ctx.beginPath(); centers.forEach(([cx, cy], i) => (i ? ctx.lineTo(cx, cy) : ctx.moveTo(cx, cy))); ctx.stroke();
     ctx.restore();
 
-    // Tactile draggable circular control handles with focus/hover halo rings
     centers.forEach(([cx, cy], z) => {
       const active = z === focusedZone || z === hoveredZone;
       ctx.save();
-      if (active) {
-        ctx.beginPath();
-        ctx.arc(cx, cy, z === focusedZone ? 8.5 : 7, 0, Math.PI * 2);
-        ctx.fillStyle = isLeft ? "rgba(86, 204, 242, 0.24)" : "rgba(251, 113, 133, 0.24)";
-        ctx.fill();
+      if (active && !pal.forced) {
+        ctx.beginPath(); ctx.arc(cx, cy, z === focusedZone ? 8.5 : 7, 0, Math.PI * 2);
+        ctx.fillStyle = isLeft ? "rgba(86, 204, 242, 0.24)" : "rgba(251, 113, 133, 0.24)"; ctx.fill();
       }
-      ctx.beginPath();
-      ctx.arc(cx, cy, active ? 4.4 : 3.4, 0, Math.PI * 2);
-      ctx.fillStyle = active ? "#ffffff" : strokeBase;
-      ctx.fill();
-      ctx.strokeStyle = active ? strokeBase : "#070c18";
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx, cy, active ? 4.4 : 3.4, 0, Math.PI * 2);
+      ctx.fillStyle = pal.forced ? (active ? pal.text : pal.accent) : (active ? "#ffffff" : strokeBase); ctx.fill();
+      ctx.strokeStyle = pal.forced ? pal.bg : (active ? strokeBase : "#070c18"); ctx.lineWidth = 1.6; ctx.stroke();
       ctx.restore();
     });
 
-    // Active applied curve dashed reference
     const applied = isLeft ? liveCurves.left : liveCurves.right;
     if (Array.isArray(applied) && applied.length === ZONE_COUNT) {
       ctx.save();
-      ctx.strokeStyle = isLeft ? "rgba(186, 230, 253, 0.85)" : "rgba(254, 205, 211, 0.85)";
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = pal.forced ? pal.text : (isLeft ? "rgba(186, 230, 253, 0.85)" : "rgba(254, 205, 211, 0.85)");
+      ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]);
       ctx.beginPath();
       applied.forEach((v, idx) => {
         const px = b.l + (idx + 0.5) * colW;
         const py = b.t + b.ph - Math.max(0, Math.min(1, safeNum(v, 0))) * b.ph;
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
       });
-      ctx.stroke();
-      ctx.restore();
+      ctx.stroke(); ctx.restore();
     }
 
-    // Live L2 & R2 travel needles with curve intersection dots (tags live in dedicated top status strip)
-    const l2Raw = clampByte(liveInput.l2);
-    const r2Raw = clampByte(liveInput.r2);
-    const l2Ratio = l2Raw / 255;
-    const r2Ratio = r2Raw / 255;
-    const l2X = b.l + l2Ratio * b.pw;
-    const r2X = b.l + r2Ratio * b.pw;
-    const drawTravel = (raw, ratio, x, side, color) => {
+    const l2Raw = clampByte(liveInput.l2); const r2Raw = clampByte(liveInput.r2);
+    const l2Ratio = l2Raw / 255; const r2Ratio = r2Raw / 255;
+    const drawTravel = (raw, ratio, side, color) => {
       if (raw <= 0) return;
+      const x = b.l + ratio * b.pw;
       ctx.save();
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.9;
+      ctx.strokeStyle = color; ctx.lineWidth = 1.9;
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.t + b.ph); ctx.stroke();
       const iy = b.t + b.ph - sampleZoneEnvelope(ratio, side) * b.ph;
       ctx.beginPath(); ctx.arc(x, iy, 3.6, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
       ctx.restore();
     };
-    drawTravel(l2Raw, l2Ratio, l2X, "left", "#56ccf2");
-    drawTravel(r2Raw, r2Ratio, r2X, "right", "#fb7185");
-
-    // Dedicated non-colliding top status strip (left: feedback bytes, right: live L2/R2 pills)
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "10px ui-monospace, Consolas, monospace";
-    ctx.fillText(`L2 fb:${formatFeedbackByte(liveInput.l2_feedback_status)} | R2 fb:${formatFeedbackByte(liveInput.r2_feedback_status)}`, b.l, 13);
+    drawTravel(l2Raw, l2Ratio, "left", pal.forced ? pal.accent : "#56ccf2");
+    drawTravel(r2Raw, r2Ratio, "right", pal.forced ? pal.text : "#fb7185");
+    ctx.fillStyle = pal.forced ? pal.text : "#cbd5e1";
+    ctx.font = "10px system-ui, ui-monospace, Consolas, monospace";
+    ctx.fillText("■ Редактор · ┄ Применено", b.l, 11);
     let pillRight = b.w - b.r;
     const drawTopPill = (raw, ratio, tag, textCol, borderCol) => {
       if (raw <= 0) return;
@@ -260,27 +237,17 @@
       ctx.save();
       ctx.font = "bold 9px ui-monospace, Consolas, monospace";
       const tw = typeof ctx.measureText === "function" ? ctx.measureText(label).width : label.length * 5.6;
-      const pw = Math.max(40, Math.ceil(tw + 10));
-      const px = pillRight - pw;
-      pillRight = px - 5;
-      ctx.fillStyle = "rgba(7, 12, 24, 0.92)";
-      ctx.strokeStyle = borderCol;
-      ctx.lineWidth = 1;
+      const pw = Math.max(40, Math.ceil(tw + 10)); const px = pillRight - pw; pillRight = px - 5;
+      ctx.fillStyle = pal.forced ? pal.bg : "rgba(7, 12, 24, 0.92)";
+      ctx.strokeStyle = borderCol; ctx.lineWidth = 1;
       ctx.beginPath();
-      if (typeof ctx.roundRect === "function") ctx.roundRect(px, 2, pw, 14, 4);
-      else ctx.rect(px, 2, pw, 14);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = textCol;
-      ctx.fillText(label, px + 5, 13);
+      if (typeof ctx.roundRect === "function") ctx.roundRect(px, 1, pw, 13, 4); else ctx.rect(px, 1, pw, 13);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = textCol; ctx.fillText(label, px + 5, 10.5);
       ctx.restore();
     };
-    drawTopPill(r2Raw, r2Ratio, "R2", "#fda4af", "#fb7185");
-    drawTopPill(l2Raw, l2Ratio, "L2", "#7dd3fc", "#56ccf2");
-
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px system-ui";
-    ctx.fillText(`Зона ${focusedZone}: сила ${zones[focusedZone]}/8 · Drag/←→/↑↓/0–8`, b.l, b.h - 4);
+    drawTopPill(r2Raw, r2Ratio, "R2", pal.forced ? pal.text : "#fda4af", pal.forced ? pal.text : "#fb7185");
+    drawTopPill(l2Raw, l2Ratio, "L2", pal.forced ? pal.accent : "#7dd3fc", pal.forced ? pal.accent : "#56ccf2");
   }
 
   function updatePainterStatus(extra = "", immediate = true) {
@@ -723,6 +690,10 @@
   });
   window.addEventListener("dsb:tab-change", (evt) => {
     if (evt.detail && evt.detail.tab === "triggers") drawPainterCanvas();
+  });
+  window.addEventListener("dsb:theme-change", () => {
+    const p = $("tab-triggers");
+    if (!p || !p.hidden) drawPainterCanvas();
   });
 
   window.addEventListener("DOMContentLoaded", () => {

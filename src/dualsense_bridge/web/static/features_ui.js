@@ -661,12 +661,14 @@
       renderCompanionToolsCard(true);
     });
 
+    const newTabNote = companionLang === "ru" ? "откроется в новой вкладке" : "opens in a new tab";
     const overlayLink = el("a", {
       id: "link-obs-overlay",
       className: "btn btn-primary btn-xs link-btn",
       href: "/overlay",
       target: "_blank",
       rel: "noopener noreferrer",
+      "aria-label": `${copy.overlayLink.replace(/\s*↗\s*$/, "")} (${newTabNote})`,
       textContent: copy.overlayLink,
     });
     const overlayRow = el("div", { className: "list-item mb-1" }, [
@@ -680,6 +682,7 @@
         href: lk.url,
         target: "_blank",
         rel: "noopener noreferrer",
+        "aria-label": `${tool.title} — ${lk.label.replace(/\s*↗\s*$/, "")} (${newTabNote})`,
         textContent: lk.label,
       }));
       return el("div", { className: "list-item" }, [

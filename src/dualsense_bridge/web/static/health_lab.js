@@ -36,58 +36,56 @@
   }
 
   // --- F5: HIDPI CIRCULARITY & STICK CENTER CANVAS ---
-  function drawOneStickPlot(ctx, cx, cy, r, title, accent, stick, liveX, liveY) {
+  function drawOneStickPlot(ctx, cx, cy, r, title, accent, stick, liveX, liveY, pal) {
+    const fc = !!(pal && pal.forced);
+    const colAccent = fc ? pal.accent : accent;
+    const colText = fc ? pal.text : "#94a3b8";
     ctx.save();
     const ring = (rad, stroke, lw) => {
-      ctx.strokeStyle = stroke;
-      ctx.lineWidth = lw;
+      ctx.strokeStyle = fc ? pal.text : stroke; ctx.lineWidth = lw;
       ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
     };
     ring(r * 0.5, "rgba(148, 163, 184, 0.24)", 1);
     ring(r, "rgba(148, 163, 184, 0.64)", 1.4);
-
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+    ctx.strokeStyle = fc ? pal.text : "rgba(148, 163, 184, 0.28)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(cx - r - 4, cy); ctx.lineTo(cx + r + 4, cy);
     ctx.moveTo(cx, cy - r - 4); ctx.lineTo(cx, cy + r + 4);
     ctx.stroke();
-
     const sectors = Array.isArray(stick.sector_radii) && stick.sector_radii.length === 36 ? stick.sector_radii : [];
     const fillTint = accent === "#56ccf2" ? "rgba(86, 204, 242, 0.24)" : "rgba(251, 113, 133, 0.24)";
     const stepRad = (Math.PI * 2) / 36;
     for (let i = 0; i < sectors.length; i += 1) {
       const rad = Math.max(0, Math.min(1.12, finiteNum(sectors[i], 0)));
       if (rad <= 0.01) continue;
-      const a0 = i * stepRad;
-      const a1 = (i + 1) * stepRad;
-      ctx.fillStyle = fillTint;
-      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, rad * r, a0, a1); ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.8;
+      const a0 = i * stepRad; const a1 = (i + 1) * stepRad;
+      if (!fc) {
+        ctx.fillStyle = fillTint;
+        ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, rad * r, a0, a1); ctx.closePath(); ctx.fill();
+      }
+      ctx.strokeStyle = colAccent; ctx.lineWidth = fc ? 2 : 1.8;
       ctx.beginPath(); ctx.arc(cx, cy, rad * r, a0, a1); ctx.stroke();
     }
 
-    const vx = cx + liveX * r;
-    const vy = cy + liveY * r;
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 2.2;
+    const vx = cx + liveX * r; const vy = cy + liveY * r;
+    ctx.strokeStyle = colAccent; ctx.lineWidth = 2.2;
     ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(vx, vy); ctx.stroke();
-    ctx.fillStyle = accent;
+    ctx.fillStyle = colAccent;
     ctx.beginPath(); ctx.arc(vx, vy, 4.4, 0, Math.PI * 2); ctx.fill();
 
     // Draw amber rest-center reticle AFTER live stick dot so drift is never hidden at center
     const restX = cx + Math.max(-1, Math.min(1, finiteNum(stick.center_x, 0))) * r;
     const restY = cy + Math.max(-1, Math.min(1, finiteNum(stick.center_y, 0))) * r;
-    ctx.strokeStyle = "#fbbf24";
+    ctx.strokeStyle = fc ? pal.text : "#fbbf24";
     ctx.lineWidth = 1.8;
     ctx.beginPath(); ctx.arc(restX, restY, 5.2, 0, Math.PI * 2); ctx.stroke();
 
     ctx.textAlign = "center";
-    ctx.fillStyle = "#e2e8f0";
+    ctx.fillStyle = fc ? pal.text : "#e2e8f0";
     ctx.font = "600 11.5px system-ui, sans-serif";
     ctx.fillText(title, cx, 20);
-    ctx.fillStyle = "#94a3b8";
+    ctx.fillStyle = colText;
     ctx.font = "10.5px ui-monospace, Consolas, monospace";
     ctx.fillText(
       `Drift ${finiteNum(stick.drift_pct).toFixed(1)}% · Err ${finiteNum(stick.circularity_error_pct).toFixed(1)}% · ${finiteNum(stick.sectors_covered)}/36`,
@@ -109,25 +107,28 @@
     const ly = normAxis(inp.ly);
     const rx = normAxis(inp.rx);
     const ry = normAxis(inp.ry);
+    const forcedColors = typeof window.matchMedia === "function" && !!window.matchMedia("(forced-colors: active)").matches;
     const key = JSON.stringify([
       ls.sector_radii, ls.center_x, ls.center_y, ls.drift_pct, ls.circularity_error_pct, ls.sectors_covered,
       rs.sector_radii, rs.center_x, rs.center_y, rs.drift_pct, rs.circularity_error_pct, rs.sectors_covered,
-      lx.toFixed(2), ly.toFixed(2), rx.toFixed(2), ry.toFixed(2), window.devicePixelRatio || 1,
+      lx.toFixed(2), ly.toFixed(2), rx.toFixed(2), ry.toFixed(2), window.devicePixelRatio || 1, forcedColors,
     ]);
     if (!force && key === lastCanvasKey) return;
     lastCanvasKey = key;
 
-    const w = 640;
-    const h = 250;
+    const w = 640; const h = 250;
     const ctx = window.DSB && typeof window.DSB.syncCanvasDpr === "function"
       ? window.DSB.syncCanvasDpr(canvas, w, h) : canvas.getContext("2d");
     if (!ctx) return;
+    const pal = window.DSB && typeof window.DSB.getCanvasPalette === "function"
+      ? window.DSB.getCanvasPalette(canvas) : { forced: false, bg: "#070c18", text: "#94a3b8", accent: "#56ccf2" };
 
     ctx.clearRect(0, 0, w, h);
-    drawOneStickPlot(ctx, 165, 118, 78, "L-Stick (Cyan)", "#56ccf2", ls, lx, ly);
-    drawOneStickPlot(ctx, 475, 118, 78, "R-Stick (Rose)", "#fb7185", rs, rx, ry);
+    if (pal.forced) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
+    drawOneStickPlot(ctx, 165, 118, 78, "L-Stick (Cyan)", "#56ccf2", ls, lx, ly, pal);
+    drawOneStickPlot(ctx, 475, 118, 78, "R-Stick (Rose)", "#fb7185", rs, rx, ry, pal);
     ctx.textAlign = "center";
-    ctx.fillStyle = "#94a3b8";
+    ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
     ctx.font = "10.5px system-ui, sans-serif";
     ctx.fillText("Кольца 0.5 / 1.0 · 36 секторов · Amber: центр покоя · Вектор: живой стик", w / 2, 241);
   }
@@ -423,6 +424,7 @@
     }
     window.addEventListener("dsb:snapshot", handleSnapshot);
     window.addEventListener("dsb:tab-change", handleTabChange);
+    window.addEventListener("dsb:theme-change", () => { lastCanvasKey = ""; drawStickCanvas(); });
     if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   });
 })();

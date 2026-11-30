@@ -19,6 +19,8 @@
   let lastLightbarHex = "";
   let lastTrigKey = "";
   let lastGyroKey = "";
+  let lastTrigArgs = null;
+  let lastGyroArgs = null;
 
   function safeNum(val, fb = 0) {
     if (val === null || val === undefined || val === "" || typeof val === "boolean") return fb;
@@ -53,6 +55,43 @@
   function rgbToHex(rgb) {
     const arr = Array.isArray(rgb) && rgb.length >= 3 ? rgb : [0, 112, 209];
     return "#" + [arr[0], arr[1], arr[2]].map((v) => clampByte(v).toString(16).padStart(2, "0")).join("");
+  }
+
+  function validCssColor(v) {
+    if (typeof v !== "string" || !v || v === "transparent") return false;
+    const m = v.match(/rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)|\/\s*([\d.]+)\s*\)/i);
+    const a = m ? Number(m[1] ?? m[2]) : 1;
+    return Number.isFinite(a) && a > 0.05;
+  }
+
+  function getOverlayPalette(canvas) {
+    const hasMM = typeof window.matchMedia === "function";
+    const forced = hasMM && !!window.matchMedia("(forced-colors: active)").matches;
+    const light = hasMM && !!window.matchMedia("(prefers-color-scheme: light)").matches;
+    if (!forced) return { forced: false, bg: "#050811", text: "#94a3b8", accent: "#56ccf2" };
+    const gcs = typeof window.getComputedStyle === "function" ? window.getComputedStyle : null;
+    const cs = canvas && gcs ? gcs(canvas) : null;
+    const bodyCs = document.body && gcs ? gcs(document.body) : null;
+    const bg = (cs && validCssColor(cs.backgroundColor) && cs.backgroundColor)
+      || (bodyCs && validCssColor(bodyCs.backgroundColor) && bodyCs.backgroundColor)
+      || (light ? "#ffffff" : "#000000");
+    const text = cs && validCssColor(cs.color) ? cs.color : (light ? "#000000" : "#ffffff");
+    const bCol = cs ? (validCssColor(cs.borderTopColor) ? cs.borderTopColor : cs.borderColor) : "";
+    const accent = validCssColor(bCol) && bCol !== text ? bCol : (light ? "#005a9e" : "#1aebff");
+    return { forced: true, bg, text, accent };
+  }
+
+  function bindOverlayThemeMedia() {
+    if (typeof window.matchMedia !== "function") return;
+    const redraw = () => {
+      lastTrigKey = ""; lastGyroKey = "";
+      if (lastTrigArgs) drawTriggerCurves(...lastTrigArgs);
+      if (lastGyroArgs) drawGyroDot(...lastGyroArgs);
+    };
+    ["(forced-colors: active)", "(prefers-color-scheme: light)"].forEach((q) => {
+      const mq = window.matchMedia(q);
+      if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", redraw);
+    });
   }
 
   function syncCanvasDpr(canvas, logicalW, logicalH) {
@@ -125,134 +164,127 @@
   }
 
   function drawTriggerCurves(leftCurve, rightCurve, l2Val, r2Val) {
+    lastTrigArgs = [leftCurve, rightCurve, l2Val, r2Val];
     const canvas = $("ov-trig-canvas");
     if (!canvas || (typeof canvas.closest === "function" && canvas.closest(".hidden"))) return;
     const lNorm = Array.isArray(leftCurve) && leftCurve.length === 10
-      ? leftCurve.map((v) => Math.max(0, Math.min(1, safeNum(v, 0))))
-      : null;
+      ? leftCurve.map((v) => Math.max(0, Math.min(1, safeNum(v, 0)))) : null;
     const rNorm = Array.isArray(rightCurve) && rightCurve.length === 10
-      ? rightCurve.map((v) => Math.max(0, Math.min(1, safeNum(v, 0))))
-      : null;
-    const l2Safe = clampByte(l2Val);
-    const r2Safe = clampByte(r2Val);
-    const trigKey = JSON.stringify([lNorm, rNorm, l2Safe, r2Safe, window.devicePixelRatio || 1]);
+      ? rightCurve.map((v) => Math.max(0, Math.min(1, safeNum(v, 0)))) : null;
+    const l2Safe = clampByte(l2Val); const r2Safe = clampByte(r2Val);
+    const isCompact = !!(document.body && document.body.classList && typeof document.body.classList.contains === "function" && document.body.classList.contains("compact"));
+    const forcedColors = typeof window.matchMedia === "function" && !!window.matchMedia("(forced-colors: active)").matches;
+    const trigKey = JSON.stringify([lNorm, rNorm, l2Safe, r2Safe, window.devicePixelRatio || 1, isCompact, forcedColors]);
     if (trigKey === lastTrigKey) return;
     lastTrigKey = trigKey;
 
-    const ctx = syncCanvasDpr(canvas, TRIG_W, TRIG_H);
+    const logicalH = isCompact ? 52 : TRIG_H;
+    const ctx = syncCanvasDpr(canvas, TRIG_W, logicalH);
     if (!ctx) return;
-    const padX = 10;
-    const padY = 8;
-    const pw = TRIG_W - padX * 2;
-    const ph = TRIG_H - padY * 2;
-    ctx.clearRect(0, 0, TRIG_W, TRIG_H);
+    const pal = getOverlayPalette(canvas);
+    const padX = 10; const padY = isCompact ? 6 : 8;
+    const pw = TRIG_W - padX * 2; const ph = logicalH - padY * 2;
+    ctx.clearRect(0, 0, TRIG_W, logicalH);
+    if (pal.forced) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, TRIG_W, logicalH); }
 
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+    ctx.strokeStyle = pal.forced ? pal.text : "rgba(148, 163, 184, 0.25)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(padX, padY + ph);
-    ctx.lineTo(padX + pw, padY + ph);
-    ctx.moveTo(padX, padY + ph / 2);
-    ctx.lineTo(padX + pw, padY + ph / 2);
+    ctx.moveTo(padX, padY + ph); ctx.lineTo(padX + pw, padY + ph);
+    ctx.moveTo(padX, padY + ph / 2); ctx.lineTo(padX + pw, padY + ph / 2);
+    [0.25, 0.5, 0.75].forEach((f) => {
+      const tx = padX + pw * f;
+      ctx.moveTo(tx, padY + ph - 4); ctx.lineTo(tx, padY + ph);
+    });
     ctx.stroke();
 
-    const plot = (pts, stroke, fillTop, glow) => {
+    const lZero = !(lNorm && lNorm.some((v) => v > 0.005));
+    const rZero = !(rNorm && rNorm.some((v) => v > 0.005));
+    const bothZero = lZero && rZero;
+    const plot = (pts, stroke, fillTop, glow, isZero, yOff, dashed) => {
       if (!pts) return;
       ctx.save();
-      const grad = ctx.createLinearGradient(0, padY, 0, padY + ph);
-      grad.addColorStop(0, fillTop);
-      grad.addColorStop(1, "rgba(5, 8, 17, 0)");
+      if (isZero && !pal.forced) ctx.globalAlpha = 0.42;
       ctx.beginPath();
-      pts.forEach((v, idx) => {
-        const x = padX + (pw * idx) / 9;
-        const y = padY + ph - v * ph;
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      pts.forEach((v, i) => {
+        const x = padX + (pw * i) / 9; const y = padY + ph - v * ph + yOff;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
-      ctx.strokeStyle = glow;
-      ctx.lineWidth = 4.5;
       ctx.lineJoin = "round";
-      ctx.stroke();
+      if (!isZero && !pal.forced) { ctx.strokeStyle = glow; ctx.lineWidth = 4.5; ctx.stroke(); }
       ctx.strokeStyle = stroke;
-      ctx.lineWidth = 2.1;
+      ctx.lineWidth = isZero ? 1.3 : 2.1;
+      if (typeof ctx.setLineDash === "function") ctx.setLineDash(isZero ? [3, 3] : (dashed ? [5, 3] : []));
       ctx.stroke();
-      ctx.lineTo(padX + pw, padY + ph);
-      ctx.lineTo(padX, padY + ph);
-      ctx.closePath();
-      ctx.fillStyle = grad;
-      ctx.fill();
-      ctx.restore();
-    };
-    plot(lNorm, "#56ccf2", "rgba(86, 204, 242, 0.34)", "rgba(86, 204, 242, 0.24)");
-    plot(rNorm, "#fb7185", "rgba(251, 113, 133, 0.34)", "rgba(251, 113, 133, 0.24)");
-
-    const drawCursor = (raw, pts, color, glow, dotFill) => {
-      const ratio = raw / 255;
-      const x = padX + ratio * pw;
-      ctx.save();
-      ctx.strokeStyle = glow;
-      ctx.lineWidth = 4.5;
-      ctx.beginPath(); ctx.moveTo(x, padY); ctx.lineTo(x, padY + ph); ctx.stroke();
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.9;
-      ctx.beginPath(); ctx.moveTo(x, padY); ctx.lineTo(x, padY + ph); ctx.stroke();
-      if (raw > 0) {
-        const iy = padY + ph - sampleCurveAt(pts, ratio) * ph;
-        ctx.fillStyle = dotFill;
-        ctx.beginPath(); ctx.arc(x, iy, 3.2, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = "#f8fafc";
-        ctx.lineWidth = 1.1;
-        ctx.stroke();
+      if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+      if (!isZero && !pal.forced) {
+        const grad = ctx.createLinearGradient(0, padY, 0, padY + ph);
+        grad.addColorStop(0, fillTop); grad.addColorStop(1, "rgba(5, 8, 17, 0)");
+        ctx.lineTo(padX + pw, padY + ph); ctx.lineTo(padX, padY + ph); ctx.closePath();
+        ctx.fillStyle = grad; ctx.fill();
       }
       ctx.restore();
     };
-    drawCursor(l2Safe, lNorm, "#bae6fd", "rgba(86, 204, 242, 0.35)", "#56ccf2");
-    drawCursor(r2Safe, rNorm, "#fecdd3", "rgba(251, 113, 133, 0.35)", "#fb7185");
+    plot(lNorm, pal.forced ? pal.accent : "#56ccf2", "rgba(86, 204, 242, 0.34)", "rgba(86, 204, 242, 0.24)", lZero, bothZero ? -0.6 : 0, false);
+    plot(rNorm, pal.forced ? pal.text : "#fb7185", "rgba(251, 113, 133, 0.34)", "rgba(251, 113, 133, 0.24)", rZero, bothZero ? 0.6 : 0, pal.forced);
+
+    const drawCursor = (raw, pts, color, glow, dotFill) => {
+      const ratio = raw / 255; const x = padX + ratio * pw;
+      ctx.save();
+      if (!pal.forced) { ctx.strokeStyle = glow; ctx.lineWidth = 4.5; ctx.beginPath(); ctx.moveTo(x, padY); ctx.lineTo(x, padY + ph); ctx.stroke(); }
+      ctx.strokeStyle = color; ctx.lineWidth = 1.9;
+      ctx.beginPath(); ctx.moveTo(x, padY); ctx.lineTo(x, padY + ph); ctx.stroke();
+      if (raw > 0) {
+        const iy = padY + ph - sampleCurveAt(pts, ratio) * ph;
+        ctx.fillStyle = dotFill; ctx.beginPath(); ctx.arc(x, iy, 3.2, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = pal.forced ? pal.bg : "#f8fafc"; ctx.lineWidth = 1.1; ctx.stroke();
+      }
+      ctx.restore();
+    };
+    drawCursor(l2Safe, lNorm, pal.forced ? pal.accent : "#bae6fd", "rgba(86, 204, 242, 0.35)", pal.forced ? pal.accent : "#56ccf2");
+    drawCursor(r2Safe, rNorm, pal.forced ? pal.text : "#fecdd3", "rgba(251, 113, 133, 0.35)", pal.forced ? pal.text : "#fb7185");
   }
 
   function drawGyroDot(gyro, accel) {
+    lastGyroArgs = [gyro, accel];
     const canvas = $("ov-gyro-canvas");
     if (!canvas || (typeof canvas.closest === "function" && canvas.closest(".hidden"))) return;
-    const g = Array.isArray(gyro) && gyro.length >= 3
-      ? [safeNum(gyro[0]), safeNum(gyro[1]), safeNum(gyro[2])]
-      : [0, 0, 0];
-    const a = Array.isArray(accel) && accel.length >= 3
-      ? [safeNum(accel[0]), safeNum(accel[1]), safeNum(accel[2])]
-      : [0, 0, 0];
-    const gyroKey = JSON.stringify([
-      Math.round(g[0]), Math.round(g[1]), Math.round(g[2]),
-      Math.round(a[0]), Math.round(a[1]), Math.round(a[2]),
-      window.devicePixelRatio || 1,
-    ]);
+    const g = Array.isArray(gyro) && gyro.length >= 3 ? [safeNum(gyro[0]), safeNum(gyro[1]), safeNum(gyro[2])] : [0, 0, 0];
+    const a = Array.isArray(accel) && accel.length >= 3 ? [safeNum(accel[0]), safeNum(accel[1]), safeNum(accel[2])] : [0, 0, 0];
+    const forcedColors = typeof window.matchMedia === "function" && !!window.matchMedia("(forced-colors: active)").matches;
+    const gyroKey = JSON.stringify([Math.round(g[0]), Math.round(g[1]), Math.round(g[2]), Math.round(a[0]), Math.round(a[1]), Math.round(a[2]), window.devicePixelRatio || 1, forcedColors]);
     if (gyroKey === lastGyroKey) return;
     lastGyroKey = gyroKey;
 
     const ctx = syncCanvasDpr(canvas, GYRO_SIZE, GYRO_SIZE);
     if (!ctx) return;
-    const cx = GYRO_SIZE / 2;
-    const cy = GYRO_SIZE / 2;
-    const r = Math.min(cx, cy) - 8;
+    const pal = getOverlayPalette(canvas);
+    const cx = GYRO_SIZE / 2; const cy = GYRO_SIZE / 2; const r = Math.min(cx, cy) - 8;
     ctx.clearRect(0, 0, GYRO_SIZE, GYRO_SIZE);
-
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
-    ctx.lineWidth = 1.1;
-    [1, 0.66, 0.33].forEach((scale) => {
-      ctx.beginPath(); ctx.arc(cx, cy, r * scale, 0, Math.PI * 2); ctx.stroke();
-    });
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.26)";
+    if (pal.forced) {
+      ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, GYRO_SIZE, GYRO_SIZE);
+    } else if (typeof ctx.createRadialGradient === "function") {
+      const vig = ctx.createRadialGradient(cx, cy, 4, cx, cy, r);
+      vig.addColorStop(0, "rgba(56, 189, 248, 0.06)"); vig.addColorStop(1, "rgba(2, 6, 16, 0.55)");
+      ctx.fillStyle = vig; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.strokeStyle = pal.forced ? pal.text : "rgba(148, 163, 184, 0.35)"; ctx.lineWidth = 1.1;
+    [1, 0.66, 0.33].forEach((s) => { ctx.beginPath(); ctx.arc(cx, cy, r * s, 0, Math.PI * 2); ctx.stroke(); });
+    ctx.save();
+    ctx.strokeStyle = pal.forced ? pal.text : "rgba(148, 163, 184, 0.45)";
+    if (typeof ctx.setLineDash === "function") ctx.setLineDash([2, 2]);
+    ctx.beginPath(); ctx.arc(cx, cy, r * 0.15, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+    ctx.strokeStyle = pal.forced ? pal.text : "rgba(148, 163, 184, 0.26)";
+    ctx.beginPath(); ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy); ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r); ctx.stroke();
+    ctx.strokeStyle = pal.forced ? pal.text : "rgba(186, 230, 253, 0.6)"; ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy);
-    ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r);
-    ctx.stroke();
-
-    // Subtle cardinal reticle ticks (N/E/S/W)
-    ctx.strokeStyle = "rgba(186, 230, 253, 0.6)";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(cx, cy - r - 2); ctx.lineTo(cx, cy - r + 4);
-    ctx.moveTo(cx, cy + r - 4); ctx.lineTo(cx, cy + r + 2);
-    ctx.moveTo(cx - r - 2, cy); ctx.lineTo(cx - r + 4, cy);
-    ctx.moveTo(cx + r - 4, cy); ctx.lineTo(cx + r + 2, cy);
+    ctx.moveTo(cx, cy - r - 2); ctx.lineTo(cx, cy - r + 4); ctx.moveTo(cx, cy + r - 4); ctx.lineTo(cx, cy + r + 2);
+    ctx.moveTo(cx - r - 2, cy); ctx.lineTo(cx - r + 4, cy); ctx.moveTo(cx + r - 4, cy); ctx.lineTo(cx + r + 2, cy);
+    for (let k = 0; k < 4; k += 1) {
+      const ang = (Math.PI / 4) + k * (Math.PI / 2); const ca = Math.cos(ang); const sa = Math.sin(ang);
+      ctx.moveTo(cx + ca * (r - 3), cy + sa * (r - 3)); ctx.lineTo(cx + ca * (r + 1), cy + sa * (r + 1));
+    }
     ctx.stroke();
 
     const rawX = a[0] / 8192 + g[1] / 4096;
@@ -263,21 +295,20 @@
     const dx = cx + nx * (r - 7);
     const dy = cy + ny * (r - 7);
 
-    // Center-to-puck tilt vector tether
-    ctx.strokeStyle = "rgba(86, 204, 242, 0.65)";
+    ctx.strokeStyle = pal.forced ? pal.accent : "rgba(86, 204, 242, 0.65)";
     ctx.lineWidth = 1.8;
     ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(dx, dy); ctx.stroke();
 
-    // Glowing puck
-    const puckHalo = ctx.createRadialGradient(dx, dy, 2, dx, dy, 12);
-    puckHalo.addColorStop(0, "rgba(86, 204, 242, 0.5)");
-    puckHalo.addColorStop(1, "rgba(86, 204, 242, 0)");
-    ctx.fillStyle = puckHalo;
-    ctx.beginPath(); ctx.arc(dx, dy, 12, 0, Math.PI * 2); ctx.fill();
-
-    ctx.fillStyle = "#56ccf2";
+    if (!pal.forced && typeof ctx.createRadialGradient === "function") {
+      const puckHalo = ctx.createRadialGradient(dx, dy, 2, dx, dy, 12);
+      puckHalo.addColorStop(0, "rgba(86, 204, 242, 0.5)");
+      puckHalo.addColorStop(1, "rgba(86, 204, 242, 0)");
+      ctx.fillStyle = puckHalo;
+      ctx.beginPath(); ctx.arc(dx, dy, 12, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = pal.forced ? pal.accent : "#56ccf2";
     ctx.beginPath(); ctx.arc(dx, dy, 5.8, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "#f0f9ff";
+    ctx.strokeStyle = pal.forced ? pal.bg : "#f0f9ff";
     ctx.lineWidth = 1.5;
     ctx.stroke();
   }
@@ -455,6 +486,7 @@
 
   window.addEventListener("DOMContentLoaded", () => {
     applyQueryParams();
+    bindOverlayThemeMedia();
     fetchInitialState();
     connectWs();
   });

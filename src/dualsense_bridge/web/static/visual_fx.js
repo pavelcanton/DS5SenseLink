@@ -43,14 +43,56 @@
     return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
   }
 
+  function validCssColor(v) {
+    if (typeof v !== "string" || !v || v === "transparent") return false;
+    const m = v.match(/rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)|\/\s*([\d.]+)\s*\)/i);
+    const a = m ? Number(m[1] ?? m[2]) : 1;
+    return Number.isFinite(a) && a > 0.05;
+  }
+
+  function getCanvasPalette(canvas) {
+    const hasMM = typeof window.matchMedia === "function";
+    const forced = hasMM && !!window.matchMedia("(forced-colors: active)").matches;
+    const light = hasMM && !!window.matchMedia("(prefers-color-scheme: light)").matches;
+    if (!forced) {
+      return { forced: false, bg: "#070c18", text: "#94a3b8", accent: "#56ccf2" };
+    }
+    const gcs = typeof window.getComputedStyle === "function" ? window.getComputedStyle : null;
+    const cs = canvas && gcs ? gcs(canvas) : null;
+    const bodyCs = document.body && gcs ? gcs(document.body) : null;
+    const bg = (cs && validCssColor(cs.backgroundColor) && cs.backgroundColor)
+      || (bodyCs && validCssColor(bodyCs.backgroundColor) && bodyCs.backgroundColor)
+      || (light ? "#ffffff" : "#000000");
+    const text = cs && validCssColor(cs.color) ? cs.color : (light ? "#000000" : "#ffffff");
+    const bCol = cs ? (validCssColor(cs.borderTopColor) ? cs.borderTopColor : cs.borderColor) : "";
+    const accent = validCssColor(bCol) && bCol !== text ? bCol : (light ? "#005a9e" : "#1aebff");
+    return { forced: true, bg, text, accent };
+  }
+
+  function bindThemeMedia() {
+    if (window.DSB && window.DSB._themeMediaBound) return;
+    if (typeof window.matchMedia !== "function") return;
+    const notify = () => {
+      if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+        window.dispatchEvent(new CustomEvent("dsb:theme-change"));
+      }
+    };
+    ["(forced-colors: active)", "(prefers-color-scheme: light)"].forEach((q) => {
+      const mq = window.matchMedia(q);
+      if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", notify);
+    });
+    if (window.DSB) window.DSB._themeMediaBound = true;
+  }
+
   function syncCanvasDpr(canvas, logicalW, logicalH) {
     if (!canvas) return null;
     const dpr = Math.max(1, safeNum(window.devicePixelRatio, 1));
     const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
     const cssW = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : logicalW;
-    const scale = Math.min(2.5, Math.max(dpr, cssW / Math.max(1, logicalW)));
-    const targetW = Math.round(logicalW * scale);
-    const targetH = Math.round(logicalH * scale);
+    const ratio = cssW / Math.max(1, logicalW);
+    const scale = dpr === 1 && cssW > 0 && cssW < logicalW ? ratio : Math.min(2.5, Math.max(dpr, ratio));
+    const targetW = Math.max(1, Math.round(logicalW * scale));
+    const targetH = Math.max(1, Math.round(logicalH * scale));
     if (canvas.width !== targetW) canvas.width = targetW;
     if (canvas.height !== targetH) canvas.height = targetH;
     const ctx = canvas.getContext("2d");
@@ -59,136 +101,130 @@
     return ctx;
   }
 
-  function plotSeriesEnhanced(ctx, b, pts, stroke, fillTop, fillMid, dashed) {
-    const coords = pts.map((v, idx) => {
-      const clamped = Math.max(0, Math.min(1, safeNum(v, 0)));
-      return [b.l + (b.pw * idx) / 9, b.h - b.b - clamped * b.ph, clamped];
+  function plotSeriesEnhanced(ctx, b, pts, stroke, fillTop, fillMid, dashed, opts = {}) {
+    const yOff = safeNum(opts.yOffset, 0);
+    const isZero = !!opts.isZero;
+    const forced = !!opts.forced;
+    const coords = (Array.isArray(pts) ? pts : []).map((v, idx) => {
+      const c = Math.max(0, Math.min(1, safeNum(v, 0)));
+      return [b.l + (b.pw * idx) / 9, b.h - b.b - c * b.ph + yOff, c];
     });
+    if (!coords.length) return;
+    const trace = () => { ctx.beginPath(); coords.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); };
     ctx.save();
-    if (!dashed && fillTop) {
+    if (isZero && !forced) ctx.globalAlpha = 0.42;
+    if (!dashed && !isZero && !forced && fillTop) {
       const grad = ctx.createLinearGradient(0, b.t, 0, b.h - b.b);
-      grad.addColorStop(0, fillTop);
-      grad.addColorStop(0.55, fillMid);
-      grad.addColorStop(1, "rgba(7, 12, 24, 0)");
-      ctx.beginPath();
-      ctx.moveTo(coords[0][0], b.h - b.b);
+      grad.addColorStop(0, fillTop); grad.addColorStop(0.55, fillMid); grad.addColorStop(1, "rgba(7, 12, 24, 0)");
+      ctx.beginPath(); ctx.moveTo(coords[0][0], b.h - b.b);
       coords.forEach(([x, y]) => ctx.lineTo(x, y));
-      ctx.lineTo(coords[coords.length - 1][0], b.h - b.b);
-      ctx.closePath();
-      ctx.fillStyle = grad;
-      ctx.fill();
+      ctx.lineTo(coords[coords.length - 1][0], b.h - b.b); ctx.closePath();
+      ctx.fillStyle = grad; ctx.fill();
     }
-    if (!dashed) {
-      ctx.strokeStyle = fillTop || stroke;
-      ctx.lineWidth = 6;
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      coords.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
-      ctx.stroke();
+    ctx.lineJoin = "round"; ctx.lineCap = "round";
+    if (!dashed && !isZero && !forced) {
+      ctx.strokeStyle = fillTop || stroke; ctx.lineWidth = 6; trace(); ctx.stroke();
     }
     ctx.strokeStyle = stroke;
-    ctx.lineWidth = dashed ? 2 : 2.5;
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    if (dashed) ctx.setLineDash([6, 4]);
-    ctx.beginPath();
-    coords.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
-    ctx.stroke();
-    ctx.setLineDash([]);
+    ctx.lineWidth = isZero ? 1.4 : (dashed ? 2 : 2.5);
+    if (isZero) ctx.setLineDash([3, 3]);
+    else if (dashed) ctx.setLineDash(opts.dash || [6, 4]);
+    trace(); ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle = stroke;
     coords.forEach(([x, y, v]) => {
-      if (v > 0.01) {
-        ctx.beginPath();
-        ctx.arc(x, y, dashed ? 2.4 : 3.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      if (v > 0.01) { ctx.beginPath(); ctx.arc(x, y, dashed ? 2.4 : 3.2, 0, Math.PI * 2); ctx.fill(); }
     });
     ctx.restore();
   }
 
   function drawForceCurveEnhanced(canvas, lPts, rPts, preview, liveL2 = 0, liveR2 = 0) {
-    const w = 460;
-    const h = 190;
+    const w = 460; const h = 190;
     const ctx = syncCanvasDpr(canvas, w, h);
     if (!ctx) return;
-    const b = { w, h, l: 34, r: 16, t: 18, b: 36, pw: w - 50, ph: h - 54 };
+    const pal = getCanvasPalette(canvas);
+    const b = { w, h, l: 34, r: 16, t: 16, b: 42, pw: w - 50, ph: h - 58 };
     ctx.clearRect(0, 0, w, h);
-
-    // Precision grid & WCAG 2.2 AA #94a3b8 axis labels (7.29:1)
+    if (pal.forced) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
     ctx.font = "10px ui-monospace, Consolas, monospace";
     for (let i = 0; i <= 4; i += 1) {
       const y = b.t + (b.ph * i) / 4;
-      ctx.strokeStyle = i === 4 ? "rgba(148, 163, 184, 0.34)" : "rgba(71, 85, 105, 0.38)";
+      ctx.strokeStyle = pal.forced ? pal.text : (i === 4 ? "rgba(148, 163, 184, 0.34)" : "rgba(71, 85, 105, 0.38)");
       ctx.lineWidth = 1;
+      if (pal.forced && i < 4 && typeof ctx.setLineDash === "function") ctx.setLineDash([2, 4]);
       ctx.beginPath(); ctx.moveTo(b.l, y); ctx.lineTo(b.w - b.r, y); ctx.stroke();
-      ctx.fillStyle = "#94a3b8";
-      ctx.fillText(String(8 - i * 2), 12, y + 3.5);
+      if (pal.forced && typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+      ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
+      ctx.fillText(`F${8 - i * 2}`, 8, y + 3.5);
     }
     for (let z = 0; z < 10; z += 1) {
       const x = b.l + (b.pw * z) / 9;
-      ctx.strokeStyle = "rgba(51, 65, 85, 0.32)";
+      ctx.strokeStyle = pal.forced ? pal.text : "rgba(51, 65, 85, 0.32)";
       ctx.lineWidth = 1;
+      if (pal.forced && typeof ctx.setLineDash === "function") ctx.setLineDash([2, 4]);
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
-      ctx.fillStyle = "#94a3b8";
-      ctx.fillText(String(z), x - 3, b.h - b.b + 12);
+      if (pal.forced && typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+      ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
+      ctx.fillText(`Z${z}`, x - 6, b.h - b.b + 13);
     }
-
-    plotSeriesEnhanced(ctx, b, lPts, "#56ccf2", "rgba(86, 204, 242, 0.32)", "rgba(0, 96, 214, 0.12)", false);
-    plotSeriesEnhanced(ctx, b, rPts, "#fb7185", "rgba(251, 113, 133, 0.30)", "rgba(225, 29, 72, 0.11)", false);
+    const lZero = !(Array.isArray(lPts) && lPts.some((v) => safeNum(v, 0) > 0.005));
+    const rZero = !(Array.isArray(rPts) && rPts.some((v) => safeNum(v, 0) > 0.005));
+    const bothZero = lZero && rZero;
+    plotSeriesEnhanced(ctx, b, lPts, pal.forced ? pal.accent : "#56ccf2", "rgba(86, 204, 242, 0.32)", "rgba(0, 96, 214, 0.12)", false, { isZero: lZero, yOffset: bothZero ? -0.6 : 0, forced: pal.forced });
+    plotSeriesEnhanced(ctx, b, rPts, pal.forced ? pal.text : "#fb7185", "rgba(251, 113, 133, 0.30)", "rgba(225, 29, 72, 0.11)", pal.forced, { isZero: rZero, yOffset: bothZero ? 0.6 : 0, forced: pal.forced });
     if (preview && Array.isArray(preview.curve)) {
-      plotSeriesEnhanced(ctx, b, preview.curve, preview.side === "left" ? "#bae6fd" : "#fecdd3", null, null, true);
+      const pCol = pal.forced ? (preview.side === "left" ? pal.accent : pal.text) : (preview.side === "left" ? "#bae6fd" : "#fecdd3");
+      plotSeriesEnhanced(ctx, b, preview.curve, pCol, null, null, true, { forced: pal.forced });
     }
 
-    // Live L2 / R2 travel cursor needles with dark rounded pill backdrops & collision offset
     const l2Raw = Math.max(0, Math.min(255, safeNum(liveL2, 0)));
     const r2Raw = Math.max(0, Math.min(255, safeNum(liveR2, 0)));
     const l2X = b.l + (l2Raw / 255) * b.pw;
     const r2X = b.l + (r2Raw / 255) * b.pw;
     const needlesClose = l2Raw > 0 && r2Raw > 0 && Math.abs(l2X - r2X) < 52;
-    const drawNeedle = (raw, x, color, borderColor, tag, pillY) => {
+    const sampleY = (pts, raw) => {
+      const idx = (raw / 255) * 9;
+      const i0 = Math.min(8, Math.floor(idx));
+      const arr = Array.isArray(pts) ? pts : [];
+      const v0 = Math.max(0, Math.min(1, safeNum(arr[i0], 0)));
+      const v1 = Math.max(0, Math.min(1, safeNum(arr[i0 + 1], 0)));
+      return b.h - b.b - (v0 + (v1 - v0) * (idx - i0)) * b.ph;
+    };
+    const drawNeedle = (raw, x, pts, color, borderColor, tag, pillY) => {
       if (raw <= 0) return;
       const text = `${tag}:${Math.round((raw / 255) * 100)}%`;
       ctx.save();
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = color; ctx.lineWidth = 1.8;
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
+      const dy = sampleY(pts, raw);
+      ctx.fillStyle = color; ctx.strokeStyle = pal.forced ? pal.bg : "#070c18"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(x, dy, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       ctx.font = "bold 9px ui-monospace, Consolas, monospace";
       const tw = typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * 5.6;
-      const pillW = Math.max(38, Math.ceil(tw + 10));
-      const pillH = 14;
-      const px = Math.min(
-        b.w - b.r - pillW - 1,
-        Math.max(b.l + 1, x > b.w - b.r - pillW - 8 ? x - pillW - 4 : x + 4),
-      );
-      ctx.fillStyle = "rgba(7, 12, 24, 0.92)";
-      ctx.strokeStyle = borderColor;
-      ctx.lineWidth = 1;
+      const pillW = Math.max(38, Math.ceil(tw + 10)); const pillH = 14;
+      const px = Math.min(b.w - b.r - pillW - 1, Math.max(b.l + 1, x > b.w - b.r - pillW - 8 ? x - pillW - 4 : x + 4));
+      ctx.fillStyle = pal.forced ? pal.bg : "rgba(7, 12, 24, 0.92)";
+      ctx.strokeStyle = borderColor; ctx.lineWidth = 1;
       ctx.beginPath();
-      if (typeof ctx.roundRect === "function") ctx.roundRect(px, pillY, pillW, pillH, 4);
-      else ctx.rect(px, pillY, pillW, pillH);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = color;
-      ctx.fillText(text, px + 5, pillY + 10);
+      if (typeof ctx.roundRect === "function") ctx.roundRect(px, pillY, pillW, pillH, 4); else ctx.rect(px, pillY, pillW, pillH);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = color; ctx.fillText(text, px + 5, pillY + 10);
       ctx.restore();
     };
-    drawNeedle(l2Raw, l2X, "#7dd3fc", "#56ccf2", "L2", b.t + 3);
-    drawNeedle(r2Raw, r2X, "#fda4af", "#fb7185", "R2", needlesClose ? b.t + 20 : b.t + 3);
+    drawNeedle(l2Raw, l2X, lPts, pal.forced ? pal.accent : "#7dd3fc", pal.forced ? pal.accent : "#56ccf2", "L2", b.t + 3);
+    drawNeedle(r2Raw, r2X, rPts, pal.forced ? pal.text : "#fda4af", pal.forced ? pal.text : "#fb7185", "R2", needlesClose ? b.t + 20 : b.t + 3);
 
-    // Legend swatch dots + accessible #94a3b8 caption with clean clearance below X-axis
-    const legY = b.h - 6;
-    ctx.fillStyle = "#56ccf2";
+    const legY = b.h - 7;
+    ctx.fillStyle = pal.forced ? pal.accent : "#56ccf2";
     ctx.beginPath(); ctx.arc(b.l + 4, legY - 3.5, 3, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "#fb7185";
+    ctx.fillStyle = pal.forced ? pal.text : "#fb7185";
     ctx.beginPath(); ctx.arc(b.l + 30, legY - 3.5, 3, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "#94a3b8";
+    ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
     ctx.font = "10.5px system-ui";
     ctx.fillText("L2", b.l + 10, legY);
     ctx.fillText("R2", b.l + 36, legY);
     const lbl = preview
       ? `· Пунктир: превью ${String(preview.side || "").toUpperCase()}`
-      : "— Сила 0..8 по 10 зонам хода (0..9)";
+      : "— Сила F0..F8 по зонам Z0..Z9";
     ctx.fillText(lbl, b.l + 54, legY);
   }
 
@@ -378,7 +414,9 @@
 
   window.DSB = window.DSB || {};
   window.DSB.safeNum = safeNum;
+  window.DSB.getCanvasPalette = getCanvasPalette;
   window.DSB.syncCanvasDpr = syncCanvasDpr;
+  bindThemeMedia();
   window.DSB.drawForceCurveEnhanced = drawForceCurveEnhanced;
   window.DSB.syncRangeFill = syncRangeFill;
   window.DSB.syncAllRangeFills = syncAllRangeFills;

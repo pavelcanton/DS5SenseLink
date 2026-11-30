@@ -208,12 +208,15 @@
   }
 
   function wireRecorderControls() {
+    window.DSB.setAttr($("btn-rec-start"), "aria-pressed", "false");
     on("btn-rec-start", "click", safeAction("btn-rec-start", async () => {
       await window.DSB.apiJson("/api/recorder/start", "POST", { name: $("rec-name").value || "lab_session" });
+      window.DSB.setAttr($("btn-rec-start"), "aria-pressed", "true");
       window.DSB.showAlert("Запись Trigger Lab начата.");
     }));
     on("btn-rec-stop", "click", safeAction("btn-rec-stop", async () => {
       const rec = await window.DSB.apiJson("/api/recorder/stop", "POST", {});
+      window.DSB.setAttr($("btn-rec-start"), "aria-pressed", "false");
       $("rec-json-out").value = JSON.stringify(rec, null, 2);
       window.DSB.showAlert(`Запись остановлена (${rec.frames.length} кадров).`);
     }));
@@ -520,6 +523,7 @@
       link.href = m.page_url;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
+      link.setAttribute("aria-label", `${m.name} — ${m.tier === "nexusmods" ? "Открыть NexusMods" : "GitHub Release"} (откроется в новой вкладке)`);
       head.append(link);
     }
     const badges = mk("div", "badge-row", "", [
