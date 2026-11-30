@@ -8,9 +8,9 @@
 [![Status: v0.5.0-beta](https://img.shields.io/badge/Status-v0.5.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.5.0-beta)
 
 > [!NOTE]
-> **`v0.5.0-beta` Release Status (Feature Waves 1–3):** The standalone **`DualSenseBridge.exe`** (`v0.5.0-beta`) is available in [Releases](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.5.0-beta) and ships the full **Feature Waves 1–3** stack: 7-register hardware audio mixer + isolated channel tests (`F1`), interactive `<canvas>` Trigger Lab + `DSB1:` shareable recipes + A/B split comparator (`F2`), opt-in **Audio-to-Trigger Recoil (`A2T`)**, **Codemasters UDP `:20778` / SCS SHM (`F8-Sim`)** telemetry, transparent **OBS Streamer HUD (`/overlay`)**, **Hardware Mute & DualSense Edge Deck (`F3`)**, **Win32 System Tray + Power Guardian + Dynamic Lightbar (`F4`)**, read-only **Controller Health Lab & Zero-PII Passport (`F5`)**, **CemuHook/DSU UDP `:26760` (`F6`)**, **Win11 Per-Process WASAPI Loopback (`F7`)**, **Center-Duck + Transient Shaper DSP (`T2`)**, **F8-Wiretap Inspector**, **Trigger VCM Micro-Detents (`T4`)**, and **Multi-Controller Hub P1–P4 (`T3`)**.
+> **`v0.5.0-beta` Release Status (Feature Waves 1–5 + Wave 6 QA Hardening, Windows 11 26H2 Verified):** The standalone **`DualSenseBridge.exe`** (`14.80 MiB`, built and verified on **Windows 11 26H2 Build `26300`**) ships the complete **Feature Waves 1–3** stack (`F1` 7-reg hardware mixer + channel tests, `F2` `<canvas>` Trigger Lab + `DSB1:` + A/B, `A2T`, `F8-Sim` Codemasters/SCS, OBS `/overlay`, `F3` Hardware Deck/Edge, `F4` Win32 Tray + Power Guardian + Dynamic Lightbar, `F5` Health Lab, `F6` CemuHook/DSU `:26760`, `F7` Win11 Per-Process WASAPI, `T2` DSP, `F8-Wiretap`, `T4` Micro-Detents, `T3` Multi-Pad P1–P4) plus **Wave 5 (`PERF-01..09` + `FEAT-01..05`)**: pre-flight `doctor` conflict auditor, Win11 `F7` Game-Follow auto-attach, headless CLI remote `ctl`, safe release-gated ADS `L2→R2` + `returnal_dual_stage`, per-profile `haptics_dsp`, and opt-in `10%/5%` low-battery tactile heartbeat.
 >
-> **Quality & Security (`v0.5.0-beta`):** **938 tests passed** (**97.13%** combined branch+statement coverage across **18,909 statements / 5,582 branches**; **32 files at 100%**), including **77 native wall-clock / fuzz tests** (`test_dsx_udp`, `test_fw3_f7_t2_audio`, `test_fuzz_properties` with 6 property-fuzz suites) also re-run with `--no-cov`; **0** `ruff` errors, **0** `mypy --strict` errors across all **115 files** (`src`, `tests`, `run.py`, `scripts`), **10/10** `node --check` JS files OK, **0** Semgrep findings across **158 rules / 199 files**, **WCAG 2.2 AA** & strict **CSP** (`0` `.style.*` / `innerHTML`), and passive `doctor --json` exit `0` with **0 PII**. Live physical hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and PRs are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Quality & Security (`v0.5.0-beta`):** **1,183 tests passed (0 failed, 0 skipped)** (**96.64%** combined branch+statement coverage across **24,217 statements / 7,526 branches**; **23 files at 100%**), including adversarial concurrency tests, **Hypothesis** property-based fuzzing, live headless **Edge Playwright E2E**, and `DualSenseBridge.exe` packaging; **0** `ruff` errors, **0** `mypy --strict` errors across all **138 files** (`src`, `tests`, `run.py`, `scripts`), **10/10** `node --check` JS files OK, **0** Semgrep findings across **158 rules / 226 files**, **WCAG 2.2 AA** (`forced-colors` 14.37:1–21.0:1) & strict **CSP** (`0` `.style.*` / `innerHTML`), and passive `doctor --json` exit `0` (**11 checks**, **0 PII**). Live physical hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and PRs are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="DualSense Bridge — Local Web UI (Controller & Connection tab, Mock Simulator)" width="100%" />
@@ -153,7 +153,7 @@ A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.
   - **Dynamic Lightbar:** `static`, `battery`, `charging_pulse`, and `audio_reactive` modes with a **BT `<= 10 Hz`** bandwidth guard.
 - **`F5` — Controller Health Lab & Zero-PII Passport (`core/health_bench.py`, `web/static/health_lab.js`):**
   - Strictly read-only diagnostics (**0 NVS/EEPROM writes**): HID `Polling Hz`, `p50 / p95 / p99` intervals, RF/USB drop %, OS scheduling jitter, **36-sector analog stick circularity radar**, center drift, snapback detection, safe official-only Actuator Bench (`0x05` / `0x21` + Rumble), and **Zero-PII Health Passport** export in Markdown & JSON (strips MACs, serials, usernames, and host paths).
-- **`F6` — CemuHook / DSU v1001 Motion UDP Server & Fast HID Input Pump (`telemetry/dsu_server.py`, `protocol/calibration.py`, `core/_hid_async.py`):**
+- **`F6` — CemuHook / DSU v1001 Motion UDP Server & Fast HID Input Pump (`telemetry/dsu_server.py`, `protocol/calibration.py`, `core/_runtime/_hid_async.py`):**
   - Loopback-only **DSU v1001** UDP server on `127.0.0.1:26760` (`--dsu-port`; port `3240` forbidden) for **Dolphin / Cemu / Yuzu / Ryujinx / Steam**, exposing a virtual slot MAC (`00:00:00:00:00:01` — real MAC never leaked), read-only **Feature Report `0x05`** IMU factory calibration, and a decoupled `FastHidInputPump` (`>=125–250 Hz`).
 
 ### Feature Wave 3 — Win11 Per-Process Loopback, DSP T2, Wiretap, VCM Micro-Detents & Multi-Pad
@@ -182,6 +182,10 @@ A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.
   - Decodes live controller trigger feedback status bytes into `/api/state` and OBS `/overlay`, adds the static 10-zone `returnal_dual_stage` (`0x21` Feedback) preset, and provides opt-in `L2→R2` ADS coupling (`/api/triggers/reactive`) with a strict R2 release gate (`r2 < 16` — zero mid-pull swaps), L2 hysteresis, and BT rate limiting.
 - **`FEAT-05` — Per-Profile `haptics_dsp` Override & Low-Battery Tactile Heartbeat (`core/profiles.py`, `core/power_guardian.py`):**
   - Optional strict `haptics_dsp` block on profiles (`extra="forbid"`, existing `HapticsConfig` fields with automatic user baseline save/restore) plus an opt-in gentle one-shot double tactile heartbeat on **10%** and **5%** BT battery crossings (`preserve_audio_haptics=True`, zero extra audio-thread CPU).
+- **Performance & Windows 11 Optimizations (`PERF-01..09`, zero new dependencies):**
+  - **48 kHz Audio-to-Haptics E2E:** **1.92–2.60×** faster (`962 → 370 µs`) via planar DSP buffers with full `NaN`/`±Inf`/clamp safety (`audio/haptics.py`, `audio/wasapi_ctypes.py`); `trigger_detents` OFF **500×** / ACTIVE **5.90×**.
+  - **Windows 11 Scheduler & WASAPI:** Win11 EcoQoS bypass (**15×** on `asyncio.sleep(1ms)`: `15.4 → 1.03 ms`) + MMCSS `AVRT_PRIORITY_HIGH`, event-driven WASAPI `EVENTCALLBACK` (**-73.5%** latency, `5.83 ms`), and UAF-safe HID input ring buffer reuse.
+  - **Core, Web, Protocol & Packaging:** `engine.get_snapshot()` **5.35×**, `SnapshotBroadcaster` **131.5×**, `verify_bt_frame_crc32` **4.33×**, DSU 100B **3.20×**, telemetry decode **2.4–3.7×**, cold CLI (`--version`/`--help`) **2.7×** (`384 → 141.5 ms`), and `dualsense_bridge.spec` **-85%** unpacked files (`14.80 MiB`).
 
 ### Core Platform — Catalogs, Mod Hub, HID Protocol & Security
 
@@ -202,6 +206,7 @@ A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.
 > [!TIP]
 > The detailed reference guides under `docs/*.md` are currently written in **Russian**; [CONTRIBUTING.md](CONTRIBUTING.md) is in English. English translations of `docs/*.md` are welcome via PR!
 
+- [docs/WIN11_MIGRATION_AND_SETUP.md](docs/WIN11_MIGRATION_AND_SETUP.md) *(Russian)* — **Windows 11 Migration & Setup Guide** (`23H2 / 24H2 / 26H2 Build 26300`, enabling `F7` Per-Process WASAPI + `FEAT-02` Game-Follow, 11-check `doctor`, 4-ch USB audio setup, and `.exe` builds).
 - [docs/BUYERS_GUIDE.md](docs/BUYERS_GUIDE.md) *(Russian)* — **DualSense Buyer's Guide** (`BDM-060` / `CFI-ZCT2W` `AK8CFIZCT2`, complete FCC ID revision table `BDM-010..060` and Edge, dual-connection USB-C + `DS5Dongle` / Bluetooth PC setup plan, and Intel CNVi compatibility note for older chipsets).
 - [docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md) *(Russian)* — verified survey of open-source DualSense projects, hardware dongles (`DS5Dongle` ~$7), honest comparison with Steam DSX, and Windows 10 / 11 scenarios.
 - [docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md) *(Russian)* — byte-level USB/BT report layouts, CRC-32 seeds, trigger opcodes, audio-haptics format, and driver safety rules (including TCP port `3240` isolation).
@@ -241,16 +246,17 @@ DualSense Bridge enforces a strict **Zero-Driver / Zero-Flash / Anti-Cheat Hygie
 ```powershell
 py -m pip install -e ".[dev]"
 
-# Core test suite (938 tests, branch+statement coverage >= 95%)
+# Full test suite (1,183 tests, 0 skipped with EXE built, branch+statement coverage >= 95%, actual: 96.64%)
 py -m pytest -q --cov-branch --cov-fail-under=95
 
-# 77-test native wall-clock microbenchmark & property-fuzz subset (re-run with --no-cov)
-py -m pytest -q --no-cov tests/test_dsx_udp.py tests/test_fw3_f7_t2_audio.py tests/test_fuzz_properties.py
+# Native wall-clock microbenchmarks, Hypothesis property fuzzing, Wave 5 features & Wave 6 adversarial + Edge E2E
+py -m pytest -q --no-cov tests/test_dsx_udp.py tests/test_fw3_f7_t2_audio.py tests/test_fuzz_properties.py tests/test_w5_perf_regressions.py tests/test_w5_features.py tests/test_w6_adversarial.py
 
-# Linter, strict type checking (84 source files), and JS syntax check across all 10 Web UI modules
+# Linter, strict type checking (138 files), JS syntax (10/10), and Semgrep SAST (0/158 rules)
 py -m ruff check src tests run.py scripts
-py -m mypy --strict --explicit-package-bases src run.py scripts
+py -m mypy --strict --explicit-package-bases src tests run.py scripts
 Get-ChildItem src/dualsense_bridge/web/static/*.js | ForEach-Object { node --check $_.FullName }
+uvx semgrep --no-git-ignore --error --config p/security-audit --config p/secrets --config p/github-actions src run.py scripts .github
 ```
 
 All 10 checked JS modules under `src/dualsense_bridge/web/static/`: `app.js`, `catalog_ui.js`, `features_ui.js`, `health_lab.js`, `overlay.js`, `panels.js`, `power_deck_ui.js`, `pro_lab_ui.js`, `trigger_canvas.js`, `visual_fx.js`.

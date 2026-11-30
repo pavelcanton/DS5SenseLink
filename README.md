@@ -8,9 +8,9 @@
 [![Status: v0.5.0-beta](https://img.shields.io/badge/Status-v0.5.0--beta-orange.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.5.0-beta)
 
 > [!NOTE]
-> **Статус `v0.5.0-beta` (Feature Waves 1–3):** Автономный **`DualSenseBridge.exe`** версии `v0.5.0-beta` доступен в [Releases](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.5.0-beta) и включает весь стек **Feature Waves 1–3**: 7-регистровый аппаратный микшер + тест каналов (`F1`), интерактивный `<canvas>` Trigger Lab + `DSB1:` рецепты + A/B компаратор (`F2`), opt-in **Audio-to-Trigger Recoil (`A2T`)**, телеметрию **Codemasters UDP `:20778` / SCS SHM (`F8-Sim`)**, прозрачный **OBS Streamer HUD (`/overlay`)**, **Hardware Mute & DualSense Edge Deck (`F3`)**, **Win32 System Tray + Power Guardian + Dynamic Lightbar (`F4`)**, read-only **Controller Health Lab & Zero-PII Passport (`F5`)**, **CemuHook/DSU UDP `:26760` (`F6`)**, **Win11 Per-Process WASAPI Loopback (`F7`)**, **Center-Duck + Transient Shaper DSP (`T2`)**, **F8-Wiretap Inspector**, **Trigger VCM Micro-Detents (`T4`)** и **Multi-Controller Hub P1–P4 (`T3`)**.
+> **Статус `v0.5.0-beta` (Feature Waves 1–5 + Wave 6 QA Hardening, Windows 11 26H2 Verified):** Автономный **`DualSenseBridge.exe`** (`14.80 MiB`, собран и проверен на **Windows 11 26H2 Build `26300`**) включает весь стек **Feature Waves 1–3** (`F1` 7-рег. микшер + тест каналов, `F2` `<canvas>` Trigger Lab + `DSB1:` + A/B, `A2T`, `F8-Sim` Codemasters/SCS, OBS `/overlay`, `F3` Hardware Deck/Edge, `F4` Win32 Tray + Power Guardian + Dynamic Lightbar, `F5` Health Lab, `F6` CemuHook/DSU `:26760`, `F7` Win11 Per-Process WASAPI, `T2` DSP, `F8-Wiretap`, `T4` Micro-Detents, `T3` Multi-Pad P1–P4) плюс **Wave 5 (`PERF-01..09` + `FEAT-01..05`)**: pre-flight аудитор конфликтов `doctor`, Win11 `F7` Game-Follow автопривязку, headless CLI-пульт `ctl`, безопасную release-gated связку ADS `L2→R2` + `returnal_dual_stage`, per-profile `haptics_dsp` и opt-in тактильный пульс разряда `10%/5%`.
 >
-> **Качество и безопасность (`v0.5.0-beta`):** **938 тестов пройдено** (**97.13%** комбинированного покрытия строк и веток по **18 909 строкам / 5 582 веткам**; **32 файла на 100%**), из них **77 нативных wall-clock / fuzz тестов** (`test_dsx_udp`, `test_fw3_f7_t2_audio`, `test_fuzz_properties` с 6 property-fuzz сьютами) дополнительно прогнаны с `--no-cov`; **0** ошибок `ruff`, **0** ошибок `mypy --strict` по всем **115 файлам** (`src`, `tests`, `run.py`, `scripts`), **10/10** `node --check` JS-файлов OK, **0** находок Semgrep по **158 правилам / 199 файлам**, соответствие **WCAG 2.2 AA** и строгому **CSP** (`0` `.style.*` / `innerHTML`), пассивный `doctor --json` завершается с кодом `0` и **0 PII**. Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Качество и безопасность (`v0.5.0-beta`):** **1 183 теста пройдено (0 failed, 0 skipped)** (**96.64%** комбинированного покрытия строк и веток по **24 217 строкам / 7 526 веткам**; **23 файла на 100%**), включая adversarial concurrency-тесты, **Hypothesis** property-based fuzzing, живой headless **Edge Playwright E2E** и упаковку `DualSenseBridge.exe`; **0** ошибок `ruff`, **0** ошибок `mypy --strict` по всем **138 файлам** (`src`, `tests`, `run.py`, `scripts`), **10/10** `node --check` JS-файлов OK, **0** находок Semgrep по **158 правилам / 226 файлам**, соответствие **WCAG 2.2 AA** (`forced-colors` 14.37:1–21.0:1) и строгому **CSP** (`0` `.style.*` / `innerHTML`), пассивный `doctor --json` завершается с кодом `0` (**11 проверок**, **0 PII**). Физическая проверка на реальном железе **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** ещё впереди — отчёты и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="DualSense Bridge — локальная Web-панель (вкладка Контроллер и Связь, Mock-симулятор)" width="100%" />
@@ -153,7 +153,7 @@ py run.py serve --minimized --dsu-port 26760   # --minimized автоматич�
   - **Dynamic Lightbar:** режимы `static`, `battery`, `charging_pulse`, `audio_reactive` с защитой радиоканала **BT `<= 10 Гц`**.
 - **`F5` — Controller Health Lab и Zero-PII Passport (`core/health_bench.py`, `web/static/health_lab.js`):**
   - Строго read-only диагностика (**0 записей в NVS/EEPROM**): частота опроса HID (`Polling Hz`), перцентили `p50 / p95 / p99`, процент потерь RF/USB, OS scheduling jitter, **36-секторная круговая диаграмма стиков**, смещение центра (drift), детектор snapback, безопасный стенд актуаторов (только официальные `0x05` / `0x21` + Rumble) и экспорт **Zero-PII Health Passport** в Markdown/JSON (без MAC, серийника, имени пользователя и локальных путей).
-- **`F6` — CemuHook / DSU v1001 Motion UDP Server и Fast HID Input Pump (`telemetry/dsu_server.py`, `protocol/calibration.py`, `core/_hid_async.py`):**
+- **`F6` — CemuHook / DSU v1001 Motion UDP Server и Fast HID Input Pump (`telemetry/dsu_server.py`, `protocol/calibration.py`, `core/_runtime/_hid_async.py`):**
   - Loopback-сервер **DSU v1001** на `127.0.0.1:26760` (`--dsu-port`; порт `3240` запрещён) для **Dolphin / Cemu / Yuzu / Ryujinx / Steam**, использующий виртуальный MAC слота (`00:00:00:00:00:01` — реальный MAC не раскрывается), заводскую read-only калибровку IMU **Feature Report `0x05`** и отдельный фоновый поток `FastHidInputPump` (`>=125–250 Гц`).
 
 ### Feature Wave 3 — Win11 Per-Process Loopback, DSP T2, Wiretap, VCM Micro-Detents и Multi-Pad
@@ -182,6 +182,10 @@ py run.py serve --minimized --dsu-port 26760   # --minimized автоматич�
   - Расшифровка статус-байтов обратной связи триггеров (`left/right_trigger_status`) в снимок `/api/state` и OBS `/overlay`, встроенный статический 2-ступенчатый пресет `returnal_dual_stage` (`0x21` Feedback, 10 зон) и opt-in связка `L2→R2` (`/api/triggers/reactive`) со строгим release-gate (`r2 < 16` — ноль переключений под нагрузкой), гистерезисом L2 и лимитом частоты для BT.
 - **`FEAT-05` — Per-Profile `haptics_dsp` Override & Low-Battery Tactile Heartbeat (`core/profiles.py`, `core/power_guardian.py`):**
   - Опциональное поле `haptics_dsp` в профилях (`extra="forbid"`, параметры `HapticsConfig` с сохранением/восстановлением базовой конфигурации пользователя) и opt-in однократный двойной тактильный пульс при пересечении **10%** и **5%** заряда по BT (`preserve_audio_haptics=True`, без нагрузки на аудио-поток).
+- **Оптимизации производительности и Windows 11 (`PERF-01..09`, 0 новых зависимостей):**
+  - **48 кГц Audio-to-Haptics E2E:** ускорение **1.92–2.60×** (`962 → 370 µs`) на планарном буфере с `NaN`/`±Inf`/clamp защитой (`audio/haptics.py`, `audio/wasapi_ctypes.py`); `trigger_detents` OFF **500×** / ACTIVE **5.90×**.
+  - **Windows 11 Scheduler & WASAPI:** отключение Win11 EcoQoS (`15×` на `asyncio.sleep(1ms)`: `15.4 → 1.03 мс`) + MMCSS `AVRT_PRIORITY_HIGH`, событийный WASAPI render `EVENTCALLBACK` (`-73.5%` задержки, `5.83 мс`) и UAF-безопасное переиспользование буферов HID.
+  - **Ядро, Web, протокол и сборка:** `engine.get_snapshot()` **5.35×**, `SnapshotBroadcaster` **131.5×**, `verify_bt_frame_crc32` **4.33×**, DSU 100B **3.20×**, телеметрия **2.4–3.7×**, холодный CLI (`--version`/`--help`) **2.7×** (`384 → 141.5 мс`), `dualsense_bridge.spec` **-85%** распакованных файлов (`14.80 MiB`).
 
 ### Базовое ядро — Каталоги, Mod Hub, HID-протокол и Безопасность
 
@@ -199,6 +203,7 @@ py run.py serve --minimized --dsu-port 26760   # --minimized автоматич�
 
 ## Документация
 
+- [docs/WIN11_MIGRATION_AND_SETUP.md](docs/WIN11_MIGRATION_AND_SETUP.md) — **Гид по переезду и настройке на Windows 11** (`23H2 / 24H2 / 26H2 Build 26300`, активация `F7` Per-Process WASAPI + `FEAT-02` Game-Follow, 11 проверок `doctor`, настройка 4-ch USB-аудио и пересборка `.exe`).
 - [docs/BUYERS_GUIDE.md](docs/BUYERS_GUIDE.md) — **Гайд по покупке DualSense** (`BDM-060` / `CFI-ZCT2W` `AK8CFIZCT2`, точная таблица FCC ID `BDM-010..060` и Edge, план двойного подключения USB-C + `DS5Dongle` / Bluetooth для Windows PC, предупреждение о несовместимости Intel CNVi на старых чипсетах).
 - [docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md) — верифицированный обзор open-source проектов, аппаратных донглов (`DS5Dongle` ~$7), честное сравнение с DSX в Steam и сценарии для Windows 10 / 11.
 - [docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md) — байтовая спецификация USB/BT отчётов, CRC-32 сидов, опкодов триггеров, аудио-хаптики и драйверной безопасности (включая изоляцию порта `3240`).
@@ -238,16 +243,17 @@ DualSense Bridge придерживается строгой политики **
 ```powershell
 py -m pip install -e ".[dev]"
 
-# Основной набор (938 тестов, branch+statement coverage >= 95%)
+# Полный набор (1 183 теста, 0 skipped при собранном EXE, branch+statement coverage >= 95%, факт: 96.64%)
 py -m pytest -q --cov-branch --cov-fail-under=95
 
-# Из них 77 нативных wall-clock микробенчмарков и property-fuzz тестов (повторный прогон с --no-cov)
-py -m pytest -q --no-cov tests/test_dsx_udp.py tests/test_fw3_f7_t2_audio.py tests/test_fuzz_properties.py
+# Нативные wall-clock бенчмарки, Hypothesis property-fuzzing, Wave 5 фичи и Wave 6 adversarial + Edge E2E
+py -m pytest -q --no-cov tests/test_dsx_udp.py tests/test_fw3_f7_t2_audio.py tests/test_fuzz_properties.py tests/test_w5_perf_regressions.py tests/test_w5_features.py tests/test_w6_adversarial.py
 
-# Линтер, строгая типизация (84 исходных файла) и синтаксис всех 10 JS-модулей Web UI
+# Линтер, строгая типизация (138 файлов), JS-синтаксис (10/10) и SAST Semgrep (0/158 правил)
 py -m ruff check src tests run.py scripts
-py -m mypy --strict --explicit-package-bases src run.py scripts
+py -m mypy --strict --explicit-package-bases src tests run.py scripts
 Get-ChildItem src/dualsense_bridge/web/static/*.js | ForEach-Object { node --check $_.FullName }
+uvx semgrep --no-git-ignore --error --config p/security-audit --config p/secrets --config p/github-actions src run.py scripts .github
 ```
 
 Полный список проверяемых JS-модулей в `src/dualsense_bridge/web/static/`: `app.js`, `catalog_ui.js`, `features_ui.js`, `health_lab.js`, `overlay.js`, `panels.js`, `power_deck_ui.js`, `pro_lab_ui.js`, `trigger_canvas.js`, `visual_fx.js`.

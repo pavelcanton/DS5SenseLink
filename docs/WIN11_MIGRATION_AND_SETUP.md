@@ -2,7 +2,7 @@
 
 Практическое руководство для переноса данных со старой системы (Windows 10) на чистую **Windows 11 (`Build >= 20348`, 23H2 / 24H2 / 25H2 / 26H2 Build 26300)**, первичной настройки и проверки всех функций, включая эксклюзивные возможности Windows 11.
 
-> **Принципы безопасности DualSense Bridge (Waves 1–3):**
+> **Принципы безопасности DualSense Bridge (Waves 1–6):**
 > - **Zero-Driver** — никаких драйверов ядра (`ViGEmBus`/`HidHide`) по умолчанию.
 > - **Zero-Flash** — ни одной записи в NVS/EEPROM контроллера.
 > - **Zero-PII** — локальные пути, имена пользователя/хоста, BT MAC-адреса, серийные номера и сырые WASAPI/PnP ID редактируются во всех выводах CLI (`doctor`, `probe-hid`), REST/WS и логах.
@@ -14,13 +14,15 @@
 
 На Windows 10 (`Build < 20348`, например 22H2 `19045`) захват звука работает только в системном режиме (`System-Wide WASAPI Loopback`). После переезда на **Windows 11 (`Build >= 20348`, включая `26H2 Build 26300`)** автоматически разблокируются:
 
-1. **`F7` Per-Process WASAPI Loopback (`ActivateAudioInterfaceAsync`):**
+1. **`F7` Per-Process WASAPI Loopback + `FEAT-02` Zero-Touch Game-Follow (`ActivateAudioInterfaceAsync`):**
    - Живая аудио-хаптика захватывает звук **только выбранного процесса игры** (с опцией `Include Process Tree` для дочерних процессов), полностью исключая голос из Discord / Telegram / браузера и системные уведомления.
-   - Настраивается во вкладке **«Аудио-хаптика Live» → блок «Захват процесса (Win11) и режим DSP T2»** (обновите список процессов и выберите `.exe` игры).
-2. **Полная связка Pro Audio DSP (`F7` + `T2` + `T4`):**
-   - `F7` изоляция процесса игры + **`T2` M/S Center-Duck & Transient Shaper** (приглушает центральные диалоги внутри игры и подчёркивает удары/выстрелы, `< 1 мс` на 480 кадров) + **`T4` Trigger-Sync VCM Micro-Detents** (тактильные микро-щелчки на L2/R2 через VCM).
-3. **Современный стек Bluetooth, Core Audio и модульное ядро `core/_runtime/`:**
-   - Стабильная работа `F3` Hardware Control Deck через Core Audio COM (`IAudioEndpointVolume`, ноль `SendInput`), `F4` Win32 System Tray (`--tray` / `--minimized`) и чистого ACL-разрыва Bluetooth (`IOCTL_BTH_DISCONNECT_DEVICE` без удаления сопряжения `BluetoothRemoveDevice`), `F6` CemuHook/DSU v1001 UDP (`--dsu-port 26760`) с `FastHidInputPump` (`>= 125–250 Гц`), OBS `/overlay` и `T3` Multi-Controller Hub (до 4 слотов P1–P4).
+   - При включении **Game-Follow Auto-Attach (`FEAT-02`)** мост сам привязывается к активному окну игры (включая античит-совместимый PPL Toolhelp32 fallback и возврат на system-wide loopback при выходе из игры или `E_ACCESSDENIED`).
+   - Настраивается во вкладке **«Аудио-хаптика Live» → блок «Захват процесса (Win11) и режим DSP T2»** (обновите список процессов и выберите `.exe` игры либо включите автопривязку).
+2. **Оптимизации планировщика Windows 11 (`PERF-02`, `PERF-09`) и полная связка Pro Audio DSP (`F7` + `T2` + `T4`):**
+   - Автоматический обход **Windows 11 EcoQoS** (`15×` точнее таймеры сна `asyncio`) + приоритет аудио-потока **MMCSS `AVRT_PRIORITY_HIGH`** и событийный WASAPI render `EVENTCALLBACK` (`-73.5%` задержки, `5.83 мс`).
+   - `F7` изоляция процесса игры + планарный **`T2` M/S Center-Duck & Transient Shaper** (`1.92–2.60×` быстрее, `370 µs` на 48 кГц) + **`T4` Trigger-Sync VCM Micro-Detents** + **`FEAT-05` Per-Profile `haptics_dsp`**.
+3. **Pre-Flight Conflict Auditor (`FEAT-01`), Headless CLI (`FEAT-03`) и модульное ядро `core/_runtime/`:**
+   - 11 пассивных проверок `doctor` (включая `AUDIO_DEFAULT_HIJACK`, `DUALSENSE_HAPTICS_ENDPOINT_HEALTH`, `STEAM_INPUT_CONFLICT`, `COMPETING_HID_APPS`), быстрый CLI-пульт `DualSenseBridge.exe ctl status --json` для Stream Deck / хоткеев, `F3` Hardware Control Deck (`IAudioEndpointVolume`, ноль `SendInput`), `F4` Win32 System Tray (`--tray` / `--minimized`) + opt-in тактильный пульс разряда `10%/5%` + чистый ACL-разрыв Bluetooth (`IOCTL_BTH_DISCONNECT_DEVICE`), `F6` CemuHook/DSU v1001 UDP (`--dsu-port 26760`), OBS `/overlay` (с декодированным статусом моторов триггеров `FEAT-04`) и `T3` Multi-Controller Hub (P1–P4).
 
 ---
 
@@ -99,7 +101,7 @@ py run.py probe-hid
 На что обратить внимание в выводе `doctor` на Windows 11:
 - **OS Build:** `>= 20348` (например, `22631` Win11 23H2, `26100` Win11 24H2 или **`26300` Win11 26H2**) → должно показать статус `OK` для **Per-Process WASAPI Loopback (`F7`)**.
 - **Port 3240:** проверка строго пассивная (`iphlpapi.dll` из System32) — если установлен `RuDesktop` / `usbipd`, порт `3240` остаётся нетронутым, а DualSense Bridge использует только loopback-порты `8765` (Web UI), `6969` (DSX UDP) и опционально `26760` (CemuHook/DSU).
-- **USB 4-ch Audio (`VID_054C`):** при подключении DualSense по USB-C или `DS5Dongle` должен обнаружиться 4-канальный аудио-endpoint `Wireless Controller` (в выводе `probe-hid` MAC-адрес и серийный номер автоматически замаскированы по правилам Zero-PII).
+- **USB 4-ch Audio (`VID_054C`) и `FEAT-01` Conflict Auditor (всего 11 проверок):** при подключении DualSense по USB-C или `DS5Dongle` `doctor` проверяет 4-канальный endpoint `0x0033` (`DUALSENSE_HAPTICS_ENDPOINT_HEALTH`), отсутствие перехвата звука по умолчанию (`AUDIO_DEFAULT_HIJACK`), конфликты Steam Input в локальных VDF (`STEAM_INPUT_CONFLICT`) и конкурирующие HID-утилиты (`COMPETING_HID_APPS`) — строго в режиме Zero-PII.
 
 ---
 
@@ -134,11 +136,11 @@ py run.py probe-hid
 
 - [ ] **Вкладка 1 («Контроллер и Связь»):** определился реальный режим `USB` или `Bluetooth`, заряд батареи, отклик стиков и кнопок, на `Multi-Controller Hub (P1–P4)` виден слот P1.
 - [ ] **Вкладка 1 → Power Guardian & Mute Deck (`F3`/`F4`):** проверена кнопка Mute (управление громкостью/микрофоном через Core Audio COM), проверено отключение BT кнопкой **«Отключить Bluetooth (без отвязки)»** (разрывает ACL, сопряжение в Windows 11 сохраняется).
-- [ ] **Вкладка 2 («Trigger Lab» `F2`):** проверены пресеты `heavy_rifle` / `bow` и 10-зонный `<canvas>` редактор (фаервол `0xFC–0xFE` активен).
-- [ ] **Вкладка 3 («Аудио-хаптика Live» `F1`/`F7`/`T2`/`T4`):**
+- [ ] **Вкладка 2 («Trigger Lab» `F2` + `FEAT-04`):** проверены пресеты `heavy_rifle` / `returnal_dual_stage`, 10-зонный `<canvas>` редактор (фаервол `0xFC–0xFE` активен), release-gated ADS-связка `L2→R2` (`r2 < 16`) и декодированный статус упора триггера в `/overlay`.
+- [ ] **Вкладка 3 («Аудио-хаптика Live» `F1`/`F7`/`T2`/`T4`/`FEAT-02`):**
   - Тест каналов `VCM L`, `VCM R`, `VCM Both` (и `USB Speaker L/R` по проводу) ощущается физически.
-  - В блоке **«Захват процесса (Win11)»** выбран процесс запущенной игры → хаптика реагирует на игру и **не** реагирует на звук браузера/Discord.
-  - Проверен режим `T2: Транзиенты + Center-Duck` и opt-in `T4` микро-щелчки триггеров VCM.
+  - В блоке **«Захват процесса (Win11)»** выбран процесс запущенной игры или включён **Game-Follow Auto-Attach** → хаптика реагирует на игру и **не** реагирует на звук браузера/Discord.
+  - Проверен режим `T2: Транзиенты + Center-Duck`, opt-in `T4` микро-щелчки триггеров VCM и headless-управление `DualSenseBridge.exe ctl status --json`.
 - [ ] **Вкладка 9 → Controller Health Lab (`F5`):** статус `IMU 0x05: Активна`, снят 36-секторный тест круговой ошибки стиков и сохранён Zero-PII паспорт.
 - [ ] **Вкладка 4 («Racing Telemetry» / `F6` DSU):** при использовании `--dsu-port 26760` эмулятор видит гироскоп на `127.0.0.1:26760`.
 - [ ] **Вкладка 5 и 6 («Игры» / «Mod Hub»):** нажатие **«↻ Обновить с GitHub»** успешно синхронизирует каталоги, read-only сканер находит установленные игры.
