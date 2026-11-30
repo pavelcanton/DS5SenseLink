@@ -19,7 +19,7 @@ import os
 import pathlib
 import stat
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from ctypes import wintypes
 from typing import Any, Protocol
 
@@ -31,6 +31,7 @@ from dualsense_bridge.audio.wasapi_com import (
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.doctor._scrub import _scrub_pii_text
 from dualsense_bridge.doctor.checks import DiagnosticItem, DiagnosticLevel
+from dualsense_bridge.transport._win32_enum import DongleProbeStatus, probe_ds5_dongle_status
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,10 @@ COMPETING_HID_WARN_EXES: frozenset[str] = frozenset(
     }
 )
 COMPETING_HID_INFO_EXES: frozenset[str] = frozenset({"playstationaccessories.exe"})
+SPECIAL_K_EXES: frozenset[str] = frozenset(
+    {"skif.exe", "skifsvc.exe", "skifsvc64.exe", "specialk.exe"}
+)
+PADWAVE_EXES: frozenset[str] = frozenset({"padwave.exe", "padwaveservice.exe"})
 
 
 class _ProcessEntry32W(ctypes.Structure):
@@ -529,8 +534,39 @@ def _collect_steam_overrides(
     return merged
 
 
-def audit_steam_input_conflicts(steam_root: pathlib.Path | None) -> DiagnosticItem:
-    """Read-only, reparse-guarded, Zero-PII Steam Input conflict audit against bundled catalog."""
+def _build_native_steam_catalog(
+    catalog_games: Sequence[Any] | None = None,
+) -> dict[int, tuple[str, str]]:
+    if catalog_games is None:
+        return _load_native_usb_steam_games()
+    result: dict[int, tuple[str, str]] = {}
+    for entry in catalog_games:
+        if isinstance(entry, Mapping):
+            native = entry.get("native_dualsense_usb") is True
+            app_id = entry.get("steam_app_id")
+            gid = str(entry.get("id") or entry.get("game_id") or "").strip()
+            title = str(entry.get("title") or "").strip()
+        else:
+            native = getattr(entry, "native_dualsense_usb", False) is True
+            app_id = getattr(entry, "steam_app_id", None)
+            gid = str(getattr(entry, "id", "") or getattr(entry, "game_id", "")).strip()
+            title = str(getattr(entry, "title", "")).strip()
+        if (
+            native
+            and isinstance(app_id, int)
+            and not isinstance(app_id, bool)
+            and app_id > 0
+            and gid
+            and title
+        ):
+            result[app_id] = (gid, title)
+    return result
+
+
+def audit_steam_input_conflicts(
+    steam_root: pathlib.Path | None, *, catalog_games: Sequence[Any] | None = None
+) -> DiagnosticItem:
+    """Read-only, reparse-guarded, Zero-PII Steam Input conflict audit against catalog."""
     code, title = "STEAM_INPUT_CONFLICT", "Steam Input vs Native DualSense SDK Audit"
     if steam_root is None:
         return DiagnosticItem(
@@ -551,10 +587,11 @@ def audit_steam_input_conflicts(steam_root: pathlib.Path | None) -> DiagnosticIt
     global_state = _classify_global_ps_support(
         _parse_steam_config_vdf(cfg_text) if cfg_text is not None else None
     )
-    catalog = _load_native_usb_steam_games()
+    catalog = _build_native_steam_catalog(catalog_games)
     conflicts = _build_steam_conflict_rows(
         global_state, _collect_steam_overrides(steam_root, frozenset(catalog)), catalog
     )
+    det = {"steam_detected": True, "global_ps_support": global_state, "conflicts": conflicts}
     if conflicts or global_state == "enabled_all":
         return DiagnosticItem(
             code=code, title=title, level="warn",
@@ -566,16 +603,14 @@ def audit_steam_input_conflicts(steam_root: pathlib.Path | None) -> DiagnosticIt
                 "In Steam Settings -> Controller, set PlayStation Controller Support to "
                 "'Enabled in Games w/o Support' and disable Steam Input per-game for native titles."
             ),
-            details={
-                "steam_detected": True, "global_ps_support": global_state, "conflicts": conflicts
-            },
+            details=det,
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
         summary=(
             f"No Steam Input conflicts found for native DualSense games (global={global_state})."
         ),
-        details={"steam_detected": True, "global_ps_support": global_state, "conflicts": []},
+        details=det,
     )
 
 
@@ -627,8 +662,83 @@ def _safe_conflict_item(
         )
 
 
+def check_ds5_dongle_readiness(
+    probe_status: DongleProbeStatus | None = None,
+) -> DiagnosticItem:
+    """Passive Zero-PII check for USB-C / DS5Dongle (Pico 2 W VID_2E8A) readiness."""
+    code, title = "DS5_DONGLE_READINESS", "DS5Dongle / Pico 2 W Readiness"
+    st = probe_ds5_dongle_status() if probe_status is None else probe_status
+    details = st.to_public_dict()
+    if st.connection_kind == "usb_or_dongle":
+        return DiagnosticItem(
+            code=code, title=title, level="ok",
+            summary="DualSense detected via USB-C or DS5Dongle (4-ch audio haptics ready).",
+            details=details,
+        )
+    if st.pico_bootsel_detected or st.connection_kind == "pico_bootsel":
+        return DiagnosticItem(
+            code=code, title=title, level="info",
+            summary="Raspberry Pi Pico / Pico 2 W (VID_2E8A) detected in BOOTSEL / non-Sony mode.",
+            recommendation=(
+                "Download the SHA-256 verified DS5Dongle .uf2 release in Mod Hub and copy it "
+                "manually to the RPI-RP2/RP2350 drive (Zero-Flash safety)."
+            ),
+            details=details,
+        )
+    if st.connection_kind == "bluetooth":
+        return DiagnosticItem(
+            code=code, title=title, level="info",
+            summary=(
+                "DualSense connected over Bluetooth "
+                "(BT 0x32 haptics active; USB/DS5Dongle adds 4-ch audio)."
+            ),
+            details=details,
+        )
+    return DiagnosticItem(
+        code=code, title=title, level="info",
+        summary="No DualSense USB/Bluetooth controller or Pico 2 W dongle detected.",
+        details=details,
+    )
+
+
+def check_special_k_padwave_conflicts(
+    running_exes: frozenset[str] | None = None,
+    *,
+    probe: ConflictProbe | None = None,
+) -> DiagnosticItem:
+    """Passive advisory for Special K / PadWave processes that can collide with DualSense."""
+    code, title = "SPECIAL_K_PADWAVE_CONFLICT", "Special K / PadWave DualSense Advisory"
+    raw = (
+        (probe or WindowsConflictProbe()).list_running_process_names()
+        if running_exes is None
+        else running_exes
+    )
+    norm = frozenset(name.strip().lower() for name in raw if name and name.strip())
+    sk_hits = sorted(norm & SPECIAL_K_EXES)
+    pw_hits = sorted(norm & PADWAVE_EXES)
+    details: dict[str, object] = {"special_k_apps": sk_hits, "padwave_apps": pw_hits}
+    hits = sk_hits + pw_hits
+    if hits:
+        return DiagnosticItem(
+            code=code, title=title, level="warn",
+            summary=f"Passive DualSense hook/audio conflict advisory: {', '.join(hits)}.",
+            recommendation=(
+                "Disable Special K PlayStation input hook or pause PadWave while DualSense Bridge "
+                "drives adaptive triggers and 4-ch VCM haptics."
+            ),
+            details=details,
+        )
+    return DiagnosticItem(
+        code=code, title=title, level="ok",
+        summary="No Special K or PadWave conflicts detected.",
+        details=details,
+    )
+
+
 def run_conflict_checks(
     conflict_probe: ConflictProbe | None = None,
+    *,
+    catalog_games: Sequence[Any] | None = None,
 ) -> tuple[DiagnosticItem, ...]:
     """Run all four FEAT-01 conflict & Win11 audio-hijack checks with fault isolation."""
     probe = conflict_probe or WindowsConflictProbe()
@@ -659,7 +769,7 @@ def run_conflict_checks(
         )
     steam_item = _safe_conflict_item(
         "STEAM_INPUT_CONFLICT", "Steam Input Audit",
-        lambda: audit_steam_input_conflicts(probe.find_steam_root()),
+        lambda: audit_steam_input_conflicts(probe.find_steam_root(), catalog_games=catalog_games),
     )
     apps_item = _safe_conflict_item(
         "COMPETING_HID_APPS", "Competing HID Apps",
@@ -671,11 +781,15 @@ def run_conflict_checks(
 __all__ = [
     "COMPETING_HID_INFO_EXES",
     "COMPETING_HID_WARN_EXES",
+    "PADWAVE_EXES",
+    "SPECIAL_K_EXES",
     "ConflictProbe",
     "WindowsConflictProbe",
     "audit_audio_default_hijack",
     "audit_competing_hid_apps",
     "audit_dualsense_haptics_health",
     "audit_steam_input_conflicts",
+    "check_ds5_dongle_readiness",
+    "check_special_k_padwave_conflicts",
     "run_conflict_checks",
 ]

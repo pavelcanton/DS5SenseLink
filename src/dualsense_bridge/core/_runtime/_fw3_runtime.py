@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from dualsense_bridge.audio import process_loopback as _pl
 from dualsense_bridge.audio.live_stream import CaptureSource
 from dualsense_bridge.core import multi_pad as _mp
+from dualsense_bridge.core._runtime import _auto_chains as _ac
 from dualsense_bridge.core._runtime import _process_follow as _pf
 from dualsense_bridge.core.profiles import ResolvedArbitration
 from dualsense_bridge.core.trigger_detents import DetentTickResult, TriggerVcmDetentSynthesizer
@@ -411,4 +412,6 @@ class _Fw3EngineMixin:
         if self._policy.yield_active:
             self._fw3.on_enter_yield(primary_device_path=self._primary_path())
         return self._fw3.select_secondary_slot_profile(slot_id, pid)
+    def get_easy_controller(self: _H) -> Any: return _ac.ensure_pnp_controllers(self)[0]
+    def get_auto_chains(self: _H) -> Any: return _ac.ensure_pnp_controllers(self)[1]
 __all__ = ["Fw3RuntimeCoordinator", "_Fw3EngineMixin"]

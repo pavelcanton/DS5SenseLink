@@ -9,13 +9,9 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from dualsense_bridge.audio.endpoint_volume import AudioEndpointController
+from dualsense_bridge.core import led_effects as _le
 from dualsense_bridge.core import power_guardian as _pg
-from dualsense_bridge.core._runtime._trigger_rules import (
-    LowBatteryHeartbeatPulse,
-)
-from dualsense_bridge.core._runtime._trigger_rules import (
-    _validate_level_opt as _validate_level_opt,
-)
+from dualsense_bridge.core._runtime import _trigger_rules as _tr
 from dualsense_bridge.core.hardware_deck import HardwareControlDeck, HardwareDeckConfig
 from dualsense_bridge.core.health_bench import ControllerHealthBench, format_passport_markdown
 from dualsense_bridge.core.led_effects import DynamicLightbarConfig, DynamicLightbarController
@@ -27,6 +23,8 @@ from dualsense_bridge.telemetry import dsu_server as _dsu
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
 
 logger = logging.getLogger(__name__)
+LowBatteryHeartbeatPulse = _tr.LowBatteryHeartbeatPulse
+_validate_level_opt = _tr._validate_level_opt
 _Dict = dict[str, Any]
 _Rgb = tuple[int, int, int]
 _OptCb = Callable[[], Any] | None
@@ -119,6 +117,7 @@ class Fw2RuntimeCoordinator:
         self._hardware_deck.reset()
         self._power_guardian.reset()
         self._heartbeat.reset()
+        self._led_effects.clear_flash()
         with self._lock:
             ov = self._ov
             ov.disarm, ov.mute_led, ov.eco_mpr_clear = False, None, ov.eco_mpr_clear or ov.eco
@@ -188,22 +187,20 @@ class Fw2RuntimeCoordinator:
             fuel = pg.player_leds_fuel_bar if p.enabled and p.battery_fuel_bar_enabled else None
             m_led = None if not (d.enabled and d.sync_mute_led) else (
                 mute_led if dk_ok else ov.mute_led)
-            rgb = (None if (self._led_effects.config.mode == "static" or lb_mode == "static")
+            static = self._led_effects.config.mode == "static" or lb_mode == "static"
+            rgb = (None if (static and not self._led_effects.has_active_flash())
                    else (lb_rgb if lb_rgb is not None else ov.rgb))
-            if (ov.disarm == disarm and ov.eco == eco and ov.eco_mpr_clear == eco_clr
-                    and ov.eco_mpr == eco_mpr and ov.eco_lb == eco_lb and ov.fuel == fuel
-                    and ov.mute_led == m_led and ov.rgb == rgb):
+            nxt = _Overlays(disarm, eco, eco_clr, eco_mpr, eco_lb, fuel, m_led, rgb)
+            if ov == nxt:
                 return False
-            ov.disarm, ov.eco, ov.eco_mpr_clear, ov.eco_mpr = disarm, eco, eco_clr, eco_mpr
-            ov.eco_lb, ov.fuel, ov.mute_led, ov.rgb = eco_lb, fuel, m_led, rgb
+            self._ov = nxt
             return True
     def on_input_sample(
         self, state: InputState, *, raw_report: _RawBuf = None,
         raw_imu_calibration: bytes | None = None, pid: int, connection_mode: ConnectionMode,
         connected: bool, audio_rms: float = 0.0, audio_peak: float = 0.0,
         yield_active: bool = False, is_mock: bool = False, mac_address: str = "",
-        now: float | None = None, expected_gen: int | None = None,
-    ) -> Fw2TickEffect:
+        now: float | None = None, expected_gen: int | None = None) -> Fw2TickEffect:
         m = connection_mode
         with self._lock:
             if expected_gen is not None and expected_gen != self._reset_gen:
@@ -239,7 +236,8 @@ class Fw2RuntimeCoordinator:
         hb = self._heartbeat.tick(
             pg.low_battery_heartbeat_tier, now=now, yield_active=yield_active,
             enabled=pc.enabled and pc.low_battery_heartbeat_enabled)
-        bt = bool(pg.should_disconnect_bt and not is_mock and mac_address
+        chord_bt = m == "bluetooth" and bool(dk and "chord_bt_disconnect" in dk.actions_fired)
+        bt = bool((pg.should_disconnect_bt or chord_bt) and not is_mock and mac_address
                   and self._trigger_bt_disconnect_async(mac_address, expected_gen=gen))
         return Fw2TickEffect(
             (emit := bool(lb and lb.should_emit)) or changed or hb, changed or hb, emit, bt)
@@ -248,7 +246,8 @@ class Fw2RuntimeCoordinator:
             ov = self._ov
             disarm, eco, eco_clr, eco_mpr, eco_lb, fuel, mute_led = (
                 ov.disarm, ov.eco, ov.eco_mpr_clear, ov.eco_mpr, ov.eco_lb, ov.fuel, ov.mute_led)
-            rgb = ov.rgb if ov.rgb and self._led_effects.config.mode != "static" else None
+            rgb = (ov.rgb if ov.rgb and (self._led_effects.config.mode != "static"
+                                         or self._led_effects.has_active_flash()) else None)
         upd: _Dict = {}
         if disarm:
             upd["left_trigger"] = upd["right_trigger"] = _OFF_TRIGGER
@@ -277,6 +276,10 @@ class Fw2RuntimeCoordinator:
             return changed
     def get_hardware_deck_status(self) -> _Dict: return self._hardware_deck.get_status()
     def get_led_effects_status(self) -> _Dict: return self._led_effects.get_status()
+    def trigger_mode_flash(self, mode_id: str, **kw: Any) -> _le.ModeFlashResult:
+        return self._led_effects.trigger_mode_flash(mode_id, **kw)
+    def bind_p10_chords(self, **kw: Any) -> None:
+        self._hardware_deck.set_chord_callbacks(**kw)
     def get_dsu_status(self) -> _Dict:
         with self._lock:
             return self._dsu.get_status()
@@ -308,14 +311,13 @@ class Fw2RuntimeCoordinator:
         st = self._power_guardian.get_status()
         with self._lock:
             lb = self._last_bt_disconnect
-        st["last_bt_disconnect"] = dict(lb) if lb else None
-        st["heartbeat"] = self._heartbeat.get_status()
+        st["last_bt_disconnect"], st["heartbeat"] = (
+            dict(lb) if lb else None, self._heartbeat.get_status())
         return st
     def update_power_guardian_config(self, patch: Mapping[str, Any]) -> tuple[_Dict, bool]:
         st = self._power_guardian.update_config(patch)
         c, last_dec = self._power_guardian.config, st.get("last_decision")
-        hb_on = c.enabled and c.low_battery_heartbeat_enabled
-        hb_clr = False if hb_on else self._heartbeat.reset()
+        hb_clr = False if c.enabled and c.low_battery_heartbeat_enabled else self._heartbeat.reset()
         with self._lock:
             ov, before = self._ov, replace(self._ov)
             if not (c.enabled and c.idle_trigger_disarm_enabled):
@@ -328,8 +330,8 @@ class Fw2RuntimeCoordinator:
             elif isinstance(last_dec, Mapping) and isinstance(last_dec.get("battery_percent"), int):
                 ov.fuel = _pg.battery_percent_to_fuel_bar(int(last_dec["battery_percent"]))
             changed, lb = (ov != before) or hb_clr, self._last_bt_disconnect
-        st["last_bt_disconnect"] = dict(lb) if lb else None
-        st["heartbeat"] = self._heartbeat.get_status()
+        st["last_bt_disconnect"], st["heartbeat"] = (
+            dict(lb) if lb else None, self._heartbeat.get_status())
         return st, changed
     def disconnect_bluetooth(self, mac_address: str, *, connection_mode: ConnectionMode,
                              connected: bool) -> _Dict:
@@ -355,17 +357,17 @@ class Fw2RuntimeCoordinator:
         m = self._health_bench.get_metrics()
         with self._lock:
             cal, s = self._imu_calibration, self._latest_imu_sample
-        return {**m, "imu_calibrated": cal.is_valid,
-                "imu_calibration_summary": cal.to_dict(), "imu_sample": _format_imu_sample(s)}
+        return {**m, "imu_calibrated": cal.is_valid, "imu_calibration_summary": cal.to_dict(),
+                "imu_sample": _format_imu_sample(s)}
     def export_health_passport(self, info: DeviceInfo, mode: ConnectionMode,
                                latest_input: InputState) -> tuple[_Dict, str]:
         with self._lock:
             cal = self._imu_calibration
+        li = latest_input
         p = self._health_bench.export_passport(
             device_model=info.product_name, connection_mode=mode, calibration=cal,
             firmware_hex=info.firmware_version or info.update_version or "unknown",
-            battery_percent=latest_input.battery_percent,
-            battery_status=latest_input.battery_status)
+            battery_percent=li.battery_percent, battery_status=li.battery_status)
         return p, format_passport_markdown(p)
     async def start_dsu(self, host: str = _dsu.DSU_DEFAULT_HOST,
                         port: int = _dsu.DSU_DEFAULT_PORT) -> _Dict:

@@ -5,14 +5,17 @@
   const $ = (id) => document.getElementById(id);
   const DEFAULT_PROFILE_OPTIONS = [
     ["default", "Default Balanced"],
-    ["fps_tactical", "FPS Tactical Rifle"],
-    ["racing_abs", "Racing Brake & ABS"],
+    ["fps_shooter", "FPS Tactical Rifle"],
+    ["racing_sim", "Racing Brake & ABS"],
     ["bow_adventure", "Bow & Adventure"],
     ["cyberpunk_2077", "Cyberpunk 2077"],
-    ["spider_man", "Marvel's Spider-Man"],
+    ["spiderman_pc", "Marvel's Spider-Man"],
     ["tlou_stealth", "TLOU Stealth"],
+    ["rdr2_western", "RDR2 Western"],
     ["gta_action", "GTA Action"],
-    ["horror_tension", "Horror Tension"],
+    ["survival_horror", "Survival Horror"],
+    ["action_rpg", "Action RPG"],
+    ["melee_souls", "Souls & Heavy Melee"],
   ];
 
   function el(tag, props = {}, children = []) {

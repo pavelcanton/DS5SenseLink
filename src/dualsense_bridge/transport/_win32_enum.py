@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
+import sys
+import threading
+from collections.abc import Callable, Sequence
 from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from dualsense_bridge.protocol._validation import strip_control_chars
 from dualsense_bridge.protocol.constants import (
@@ -19,6 +25,8 @@ from dualsense_bridge.protocol.reports import (
     parse_feature_pairing_info,
 )
 from dualsense_bridge.transport._win32_api import (
+    _LOAD_LIBRARY_SEARCH_SYSTEM32,
+    _get_cached_win32_hid_libs,
     _Guid,
     _HiddAttributes,
     _HidpCaps,
@@ -237,3 +245,324 @@ def _decode_metadata_reports(
         except ValueError as exc:
             logger.debug("Feature 0x20 parse skipped: %s", exc)
     return updates
+
+
+DongleConnectionKind = Literal["usb_or_dongle", "bluetooth", "pico_bootsel", "none"]
+_PICO_VID_MARKER = "vid_2e8a"
+_PICO_BOOTSEL_MARKERS: tuple[str, ...] = ("vid_2e8a&pid_0003", "vid_2e8a&pid_000f")
+_GUID_USB_DEVICE = _Guid(
+    0xA5DCBF10, 0x6530, 0x11D2, (ctypes.c_ubyte * 8)(0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED)
+)
+_GUID_HID_INTERFACE = _Guid(
+    0x4D1E55B2, 0xF16F, 0x11CF, (ctypes.c_ubyte * 8)(0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30)
+)
+_GUID_AUDIO_RENDER = _Guid(
+    0xE6327CAD, 0xDCEC, 0x4949, (ctypes.c_ubyte * 8)(0xAE, 0x8A, 0x99, 0x1E, 0x97, 0x6A, 0x79, 0xD2)
+)
+_CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE = 0
+_CM_NOTIFY_ACTION_ARRIVAL = 0
+_CM_NOTIFY_ACTION_REMOVAL = 1
+_CM_TAG_HID, _CM_TAG_AUDIO = 1, 2
+_CM_CB_PROTO = ctypes.WINFUNCTYPE(
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+)
+
+
+class _CmNotifyFilterUnion(ctypes.Union):
+    _fields_ = [("ClassGuid", _Guid), ("InstanceId", wintypes.WCHAR * 200)]
+
+
+class _CmNotifyFilter(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("Flags", wintypes.DWORD),
+        ("FilterType", wintypes.DWORD),
+        ("Reserved", wintypes.DWORD),
+        ("u", _CmNotifyFilterUnion),
+    ]
+
+
+CM_NOTIFY_FILTER_BYTES: int = ctypes.sizeof(_CmNotifyFilter)
+
+
+@dataclass(frozen=True, slots=True)
+class DongleProbeStatus:
+    """Zero-PII passive 3-state probe result for DualSense USB/BT & Pico 2 W (VID_2E8A)."""
+
+    connection_kind: DongleConnectionKind
+    dualsense_usb_count: int = 0
+    dualsense_bt_count: int = 0
+    pico_bootsel_detected: bool = False
+    pico_usb_detected: bool = False
+
+    def to_public_dict(self) -> dict[str, object]:
+        return {
+            "connection_kind": self.connection_kind,
+            "dualsense_usb_count": self.dualsense_usb_count,
+            "dualsense_bt_count": self.dualsense_bt_count,
+            "pico_bootsel_detected": self.pico_bootsel_detected,
+            "pico_usb_detected": self.pico_usb_detected,
+        }
+
+
+def _scan_usb_interface_markers() -> tuple[str, ...]:
+    if sys.platform != "win32":
+        return ()
+    try:
+        setupapi = _get_cached_win32_hid_libs().setupapi
+        dev_info = setupapi.SetupDiGetClassDevsW(
+            ctypes.byref(_GUID_USB_DEVICE), None, None, _DIGCF_PRESENT | _DIGCF_DEVICEINTERFACE
+        )
+        if not dev_info or dev_info == _INVALID_HANDLE_VALUE:
+            return ()
+        cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+        markers: list[str] = []
+        try:
+            idx = 0
+            while idx < 512:
+                iface = _SpDeviceInterfaceData(cbSize=ctypes.sizeof(_SpDeviceInterfaceData))
+                if not setupapi.SetupDiEnumDeviceInterfaces(
+                    dev_info, None, ctypes.byref(_GUID_USB_DEVICE), idx, ctypes.byref(iface)
+                ):
+                    break
+                idx += 1
+                path = _extract_interface_path(setupapi, dev_info, iface, cb_detail)
+                if path and _PICO_VID_MARKER in path.lower():
+                    markers.append(path.lower())
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(dev_info)
+        return tuple(markers)
+    except OSError:
+        return ()
+
+
+def probe_ds5_dongle_status(
+    *,
+    hid_devices: Sequence[DeviceInfo] | None = None,
+    usb_markers: Sequence[str] | None = None,
+) -> DongleProbeStatus:
+    """Passively classify DualSense USB/DS5Dongle, BT, or unflashed Pico BOOTSEL (Zero-PII)."""
+    devices: Sequence[DeviceInfo]
+    if hid_devices is not None:
+        devices = hid_devices
+    elif sys.platform == "win32":
+        try:
+            devices = _enumerate_dualsense_with_libs(_get_cached_win32_hid_libs())
+        except OSError:
+            devices = ()
+    else:
+        devices = ()
+    usb_cnt = sum(1 for d in devices if d.connection_mode == "usb")
+    bt_cnt = sum(1 for d in devices if d.connection_mode == "bluetooth")
+    raw_markers = _scan_usb_interface_markers() if usb_markers is None else usb_markers
+    low_markers = tuple(str(m).lower() for m in raw_markers if m)
+    pico_usb = any(_PICO_VID_MARKER in m for m in low_markers)
+    pico_bootsel = any(
+        any(bm in m for bm in _PICO_BOOTSEL_MARKERS) or (_PICO_VID_MARKER in m and "bootsel" in m)
+        for m in low_markers
+    )
+    if usb_cnt > 0:
+        kind: DongleConnectionKind = "usb_or_dongle"
+    elif bt_cnt > 0:
+        kind = "bluetooth"
+    elif pico_bootsel or pico_usb:
+        kind = "pico_bootsel"
+    else:
+        kind = "none"
+    return DongleProbeStatus(
+        connection_kind=kind,
+        dualsense_usb_count=usb_cnt,
+        dualsense_bt_count=bt_cnt,
+        pico_bootsel_detected=pico_bootsel,
+        pico_usb_detected=pico_usb,
+    )
+
+
+def _bind_cfgmgr32() -> Any:
+    windll_cls: Any = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        raise OSError("ctypes.WinDLL unavailable")
+    cfg = windll_cls("cfgmgr32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    cfg.CM_Register_Notification.argtypes = [
+        ctypes.POINTER(_CmNotifyFilter),
+        ctypes.c_void_p,
+        _CM_CB_PROTO,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    cfg.CM_Register_Notification.restype = wintypes.DWORD
+    cfg.CM_Unregister_Notification.argtypes = [ctypes.c_void_p]
+    cfg.CM_Unregister_Notification.restype = wintypes.DWORD
+    return cfg
+
+
+def _map_cm_event(tag: int, action: int) -> str | None:
+    prefix = "hid" if tag == _CM_TAG_HID else ("audio_render" if tag == _CM_TAG_AUDIO else "")
+    if not prefix:
+        return None
+    if action == _CM_NOTIFY_ACTION_ARRIVAL:
+        return f"{prefix}_arrival"
+    if action == _CM_NOTIFY_ACTION_REMOVAL:
+        return f"{prefix}_removal"
+    return None
+
+
+class DeviceArrivalWatcher:
+    """Zero-HWND Win11 cfgmgr32 HID + audio-render hot-plug notification watcher."""
+
+    def __init__(
+        self,
+        *,
+        _platform: str | None = None,
+        _cfgmgr32_loader: Callable[[], Any] | None = None,
+    ) -> None:
+        self._platform = sys.platform if _platform is None else _platform
+        self._cfg_loader = _cfgmgr32_loader or _bind_cfgmgr32
+        self._lock = threading.Lock()
+        self._handles: list[int] = []
+        self._cfg: Any = None
+        self._cb_ref: Any = None
+        self._pinned_cbs: dict[int, Any] = {}
+        self._active_gen = 0
+        self._gen = 0
+        self._on_event: Callable[[str], None] | None = None
+        self._stopped = True
+        self._callback_tids: set[int] = set()
+
+    def _on_cm_notify(
+        self, _h: int | None, ctx: int | None, action: int, _data: int | None, _sz: int
+    ) -> int:
+        tid = threading.get_ident()
+        with self._lock:
+            if self._stopped:
+                return 0
+            self._callback_tids.add(tid)
+            cb = self._on_event
+        try:
+            kind = _map_cm_event(int(ctx or 0), int(action))
+            if kind and cb is not None:
+                cb(kind)
+        except Exception:
+            logger.debug("DeviceArrivalWatcher callback error", exc_info=True)
+        finally:
+            with self._lock:
+                self._callback_tids.discard(tid)
+        return 0
+
+    def _register_one(self, cfg: Any, guid: _Guid, tag: int, cb_ref: Any) -> int | None:
+        flt = _CmNotifyFilter(
+            cbSize=CM_NOTIFY_FILTER_BYTES,
+            Flags=0,
+            FilterType=_CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+            Reserved=0,
+            u=_CmNotifyFilterUnion(ClassGuid=guid),
+        )
+        out = ctypes.c_void_p(0)
+        rc = int(
+            cfg.CM_Register_Notification(ctypes.pointer(flt), tag, cb_ref, ctypes.pointer(out))
+        )
+        return int(out.value) if rc == 0 and out.value else None
+
+    def _drain_stale_handles(self) -> None:
+        with self._lock:
+            if not (self._stopped and self._handles):
+                return
+            stale_handles, self._handles = list(self._handles), []
+            stale_cfg, stale_gen = self._cfg, self._active_gen
+        if stale_cfg is not None and stale_handles:
+            self._unregister_handles(stale_cfg, stale_handles)
+        with self._lock:
+            self._pinned_cbs.pop(stale_gen, None)
+
+    def _abort_registration(self, cfg: Any, handles: list[int], gen: int) -> None:
+        if handles:
+            self._unregister_handles(cfg, handles)
+        with self._lock:
+            self._pinned_cbs.pop(gen, None)
+            if self._gen == gen:
+                self._stopped, self._on_event = True, None
+            if not self._handles and not self._pinned_cbs:
+                self._cb_ref = self._cfg = None
+
+    def start(self, on_event: Callable[[str], None]) -> bool:
+        """Register HID + audio-render notifications; fail closed to False on errors/non-Windows."""
+        if self._platform != "win32":
+            return False
+        tid = threading.get_ident()
+        with self._lock:
+            if tid in self._callback_tids:
+                return False
+            if not self._stopped and self._handles:
+                self._on_event = on_event
+                return True
+        self._drain_stale_handles()
+        cfg: Any = None
+        handles: list[int] = []
+        gen: int | None = None
+        try:
+            cfg = self._cfg_loader()
+            cb_ref = _CM_CB_PROTO(self._on_cm_notify)
+            with self._lock:
+                self._gen += 1
+                gen = self._gen
+                self._cfg, self._cb_ref = cfg, cb_ref
+                self._pinned_cbs[gen] = cb_ref
+                self._on_event, self._stopped = on_event, False
+            for guid, tag in ((_GUID_HID_INTERFACE, _CM_TAG_HID),
+                              (_GUID_AUDIO_RENDER, _CM_TAG_AUDIO)):
+                h = self._register_one(cfg, guid, tag, cb_ref)
+                if h is None:
+                    self._abort_registration(cfg, handles, gen)
+                    return False
+                handles.append(h)
+            with self._lock:
+                abort = self._stopped or self._gen != gen
+                if not abort:
+                    self._handles, self._active_gen = handles, gen
+            if abort:
+                self._abort_registration(cfg, handles, gen)
+                return False
+            return True
+        except Exception as exc:
+            logger.debug("DeviceArrivalWatcher unavailable: %s", exc)
+            if cfg is not None and gen is not None:
+                self._abort_registration(cfg, handles, gen)
+            else:
+                self._clear_state()
+            return False
+
+    def _clear_state(self) -> None:
+        with self._lock:
+            self._stopped = True
+            self._on_event = None
+            if not self._handles and not self._pinned_cbs:
+                self._cb_ref = None
+                self._cfg = None
+
+    @staticmethod
+    def _unregister_handles(cfg: Any, handles: list[int]) -> None:
+        for h in handles:
+            with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
+                cfg.CM_Unregister_Notification(h)
+
+    def stop(self) -> None:
+        """Unregister notifications safely (never unregisters inside CM callback)."""
+        tid = threading.get_ident()
+        with self._lock:
+            self._stopped = True
+            self._on_event = None
+            self._gen += 1
+            if tid in self._callback_tids:
+                return
+            handles, self._handles = list(self._handles), []
+            cfg, gen = self._cfg, self._active_gen
+        if cfg is not None and handles:
+            self._unregister_handles(cfg, handles)
+        with self._lock:
+            self._pinned_cbs.pop(gen, None)
+            if not self._handles and not self._pinned_cbs:
+                self._cb_ref = self._cfg = None

@@ -364,6 +364,10 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
             left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=4),
             right_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=5, strength=7),
             lightbar_rgb=(230, 57, 70), player_leds=0x0A,
+            haptics_dsp=HapticsDspOverrideModel(
+                crossover_hz=180.0, haptics_gain=1.35, haptics_mode="transient_center_duck",
+                center_duck_strength=0.65, transient_boost=1.4,
+            ),
         ),
         "racing_sim": ProfileConfigModel(
             id="racing_sim", name="Racing Brake & ABS",
@@ -373,6 +377,10 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
                 mode="vibration", position=4, strength=6, frequency=28
             ),
             lightbar_rgb=(16, 185, 129), player_leds=0x15,
+            haptics_dsp=HapticsDspOverrideModel(
+                crossover_hz=120.0, haptics_gain=1.45, haptics_mode="standard",
+                center_duck_strength=0.0, transient_boost=0.4,
+            ),
         ),
         "bow_adventure": ProfileConfigModel(
             id="bow_adventure", name="Bow & Adventure",
@@ -382,6 +390,10 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
                 mode="bow", position=1, end_position=7, strength=6, snap_force=7
             ),
             lightbar_rgb=(245, 158, 11), player_leds=0x04,
+            haptics_dsp=HapticsDspOverrideModel(
+                crossover_hz=165.0, haptics_gain=1.20, haptics_mode="transient_center_duck",
+                center_duck_strength=0.45, transient_boost=1.1,
+            ),
         ),
         "cyberpunk_2077": ProfileConfigModel(
             id="cyberpunk_2077", name="Cyberpunk 2077 (Auto-Profile)",
@@ -411,6 +423,10 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
                 mode="bow", position=2, end_position=7, strength=6, snap_force=7
             ),
             lightbar_rgb=(132, 204, 22), player_leds=0x04,
+            haptics_dsp=HapticsDspOverrideModel(
+                crossover_hz=155.0, haptics_gain=1.25, haptics_mode="transient_center_duck",
+                center_duck_strength=0.75, transient_boost=1.3,
+            ),
         ),
         "rdr2_western": ProfileConfigModel(
             id="rdr2_western",
@@ -419,6 +435,10 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
             left_trigger=TriggerConfigModel(mode="feedback", position=1, strength=5),
             right_trigger=TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=8),
             lightbar_rgb=(185, 28, 28), player_leds=0x11,
+            haptics_dsp=HapticsDspOverrideModel(
+                crossover_hz=165.0, haptics_gain=1.30, haptics_mode="transient_center_duck",
+                center_duck_strength=0.65, transient_boost=1.35,
+            ),
         ),
         "gta_action": ProfileConfigModel(
             id="gta_action",
@@ -438,6 +458,10 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
             right_trigger=TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=7),
             lightbar_rgb=(147, 51, 234),
             player_leds=0x04,
+            haptics_dsp=HapticsDspOverrideModel(
+                crossover_hz=140.0, haptics_gain=1.30, haptics_mode="transient_center_duck",
+                center_duck_strength=0.70, transient_boost=1.2,
+            ),
         ),
         "action_rpg": ProfileConfigModel(
             id="action_rpg",
@@ -447,6 +471,10 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
             right_trigger=TriggerConfigModel(mode="feedback", position=3, strength=6),
             lightbar_rgb=(59, 130, 246),
             player_leds=0x0E,
+            haptics_dsp=HapticsDspOverrideModel(
+                crossover_hz=160.0, haptics_gain=1.35, haptics_mode="transient_center_duck",
+                center_duck_strength=0.55, transient_boost=1.25,
+            ),
         ),
         "melee_souls": ProfileConfigModel(
             id="melee_souls",
@@ -458,6 +486,10 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
             ),
             lightbar_rgb=(234, 179, 8),
             player_leds=0x15,
+            haptics_dsp=HapticsDspOverrideModel(
+                crossover_hz=150.0, haptics_gain=1.50, haptics_mode="transient_center_duck",
+                center_duck_strength=0.50, transient_boost=1.5,
+            ),
         ),
     }
 )

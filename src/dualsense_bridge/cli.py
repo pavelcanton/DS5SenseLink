@@ -220,9 +220,9 @@ def _verify_bound_sockets(site: web.TCPSite, requested_port: int) -> int:
 
 
 def _resolve_cli_argv(argv: Sequence[str] | None) -> tuple[Sequence[str] | None, bool]:
-    """Default zero-arg frozen executable launches (double-click) to `serve`."""
+    """Default zero-arg frozen executable launches (double-click) to `serve --tray`."""
     if argv is None and is_frozen() and len(sys.argv) <= 1:
-        return ["serve"], True
+        return ["serve", "--tray"], True
     return argv, False
 
 

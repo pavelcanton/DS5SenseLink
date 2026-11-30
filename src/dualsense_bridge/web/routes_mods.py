@@ -43,9 +43,23 @@ _MAX_UPLOAD_FILENAME_CHARS = 256
 _MODS_CATALOG_QUERY_KEYS: frozenset[str] = frozenset({"game_id", "tier"})
 
 
+_REDACTED_MOD_PATH_KEYS: frozenset[str] = frozenset({"staged_path", "target_dir", "backup_dir"})
+_REDACTED_GAME_PATH_KEYS: frozenset[str] = frozenset({"install_dir"})
+
+
 def _public_staged_record(rec: Mapping[str, Any]) -> dict[str, Any]:
     """Return a client-safe staged mod record without host filesystem paths."""
-    return {k: v for k, v in rec.items() if k != "staged_path"}
+    return {k: v for k, v in rec.items() if k not in _REDACTED_MOD_PATH_KEYS}
+
+
+def _public_installed_record(rec: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a client-safe installed mod record without raw host target_dir paths."""
+    return {k: v for k, v in rec.items() if k not in _REDACTED_MOD_PATH_KEYS}
+
+
+def _public_installed_game(rec: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a client-safe installed game record without raw host install_dir paths."""
+    return {k: v for k, v in rec.items() if k not in _REDACTED_GAME_PATH_KEYS}
 
 
 class _MultipartSizeLimitError(ValueError):
@@ -200,7 +214,7 @@ def _build_mods_catalog_data(
     data: dict[str, Any] = {
         "mods": entries,
         "staged": [_public_staged_record(rec) for rec in downloader.list_staged()],
-        "installed": installer.list_installed(),
+        "installed": [_public_installed_record(rec) for rec in installer.list_installed()],
     }
     if manager is not None:
         data["catalog_status"] = manager.get_status()
@@ -457,7 +471,7 @@ async def _handle_mods_install(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": rec.to_dict()})
+    return web.json_response({"ok": True, "data": _public_installed_record(rec.to_dict())})
 
 
 async def _handle_mods_uninstall(request: web.Request) -> web.Response:
@@ -484,7 +498,10 @@ async def _handle_games_scan(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return web.json_response(
-        {"ok": True, "data": {"installed_games": [g.to_dict() for g in installed]}}
+        {
+            "ok": True,
+            "data": {"installed_games": [_public_installed_game(g.to_dict()) for g in installed]},
+        }
     )
 
 
