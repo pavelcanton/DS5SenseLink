@@ -4,89 +4,124 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import functools
 import json
 import logging
 import pathlib
 import secrets
 import time
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 
 from aiohttp import WSCloseCode, WSMsgType, web
-from pydantic import (
-    BaseModel,
-    BeforeValidator,
-    ConfigDict,
-    Field,
-    ValidationError,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
-from dualsense_bridge.core.catalog_sync import CatalogManager
-from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
-from dualsense_bridge.core.game_detector import GAME_CATALOG
-from dualsense_bridge.core.profiles import ProfileConfigModel, TriggerConfigModel
-from dualsense_bridge.core.recorder import TriggerRecording
+from dualsense_bridge.core import catalog_sync, game_detector, profiles, recorder
+from dualsense_bridge.core import engine as _eng
 from dualsense_bridge.doctor.checks import run_diagnostics
-from dualsense_bridge.mods.catalog import ModCatalog
-from dualsense_bridge.mods.downloader import ModDownloader
-from dualsense_bridge.mods.dsx_udp import DsxUdpServer
-from dualsense_bridge.mods.installer import ModInstaller
+from dualsense_bridge.mods import catalog, downloader, dsx_udp, installer
 from dualsense_bridge.paths import is_frozen, static_dir
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS, UnsafeTriggerOpcodeError
-from dualsense_bridge.web.http_utils import (
-    APP_CSRF_TOKEN_KEY,
-    StrictBool,
-    StrictFloat,
-    StrictOptBool,
-    StrictOptInt,
-    StrictRgb,
-    StrictTrigger,
-    _security_middleware,
-    error_json,
-    error_response_for,
-    parse_json_object,
-    require_empty_json_object,
-    safe_static_file_response,
-    sanitize_error_message,
-    strict_str,
-    validate_profile_dict_strict,
-    validate_recording_dict_strict,
-    validate_safe_text,
+from dualsense_bridge.web import http_utils as _hu
+from dualsense_bridge.web import (
+    routes_catalog,
+    routes_features,
+    routes_fw2,
+    routes_fw3,
+    routes_live,
+    routes_mods,
 )
-from dualsense_bridge.web.http_utils import (
-    _expected_server_port as _expected_server_port,
-)
-from dualsense_bridge.web.http_utils import (
-    _is_local_host as _is_local_host,
-)
-from dualsense_bridge.web.http_utils import (
-    _is_local_origin as _is_local_origin,
-)
-from dualsense_bridge.web.routes_catalog import (
-    APP_CATALOG_MANAGER_KEY,
-    register_catalog_routes,
-)
-from dualsense_bridge.web.routes_features import register_feature_routes
-from dualsense_bridge.web.routes_fw2 import register_fw2_routes
-from dualsense_bridge.web.routes_fw3 import register_fw3_routes
-from dualsense_bridge.web.routes_live import APP_ENGINE_KEY, register_live_routes
-from dualsense_bridge.web.routes_mods import register_mod_routes
 
 _LOGGER = logging.getLogger(__name__)
-
 STATIC_DIR = static_dir()
 MAX_WS_CLIENTS = 32
 _WS_SEND_TIMEOUT_S = 1.0
-_WS_CLOSE_TIMEOUT_S = 2.0
-_WS_MAX_MSG_BYTES = 4096
-_WS_PING_MIN_INTERVAL_S = 0.1
-_MAX_DSX_UDP_BYTES = 65_535
+_WS_CLOSE_TIMEOUT_S, _WS_MAX_MSG_BYTES = 2.0, 4096
+_WS_PING_MIN_INTERVAL_S, _MAX_DSX_UDP_BYTES = 0.1, 65_535
+_STRICT_CFG = ConfigDict(frozen=True, extra="forbid")
+
+_PROFILE_REQ_INTS: tuple[str, ...] = ("player_leds", "mute_led")
+_PROFILE_OPT_INTS: tuple[str, ...] = (
+    "speaker_volume", "headphone_volume", "mic_volume", "audio_control",
+    "audio_control2", "led_brightness", "motor_power_reduction",
+)
+_PROFILE_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "id", "name", "description", "left_trigger", "right_trigger",
+    "lightbar_rgb", "preserve_audio_haptics", *_PROFILE_REQ_INTS, *_PROFILE_OPT_INTS,
+})
+_RECORDING_ALLOWED_KEYS: frozenset[str] = frozenset({"name", "frames"})
+_RECORDING_FRAME_KEYS: frozenset[str] = frozenset({
+    "offset_ms", "left_trigger", "right_trigger", "motor_left", "motor_right",
+    "lightbar_rgb", "note",
+})
+_API_400_ERRORS = (
+    ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError, RecursionError,
+)
 
 
-def _serialize_telemetry_frame(snap: dict[str, Any], dsx: DsxUdpServer | None) -> str:
+def _safe_nonblank(field_name: str, max_len: int) -> Callable[[Any], str]:
+    return functools.partial(
+        _hu.validate_safe_text,
+        field_name=field_name, min_len=1, max_len=max_len, require_non_blank=True,
+    )
+
+
+def _val_non_null_triggers(data: dict[str, Any], prefix: str = "") -> None:
+    for key in ("left_trigger", "right_trigger"):
+        if key in data:
+            if data[key] is None:
+                raise ValueError(f"{prefix}{key} must not be null")
+            _hu.validate_trigger_dict_strict(data[key])
+
+
+def validate_profile_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
+    """Strictly pre-validate POST /api/profiles/save payloads before ProfileConfigModel."""
+    _hu.reject_unknown_keys(data, _PROFILE_ALLOWED_KEYS, "profile")
+    for k, lim in (("id", 48), ("name", 80)):
+        _safe_nonblank(k, lim)(data.get(k))
+    if "description" in data:
+        _hu.validate_safe_text(data["description"], field_name="description", max_len=240)
+    _val_non_null_triggers(data)
+    if "lightbar_rgb" in data:
+        if data["lightbar_rgb"] is None:
+            raise ValueError("lightbar_rgb must not be null")
+        _hu.validate_rgb_strict(data["lightbar_rgb"])
+    _hu.check_present_bools(data, ("preserve_audio_haptics",))
+    _hu.check_present_ints(data, _PROFILE_REQ_INTS, optional=False)
+    _hu.check_present_ints(data, _PROFILE_OPT_INTS, optional=True)
+    return data
+
+
+def _validate_recording_frame_dict(frame: Any, idx: int) -> None:
+    if not isinstance(frame, dict):
+        raise ValueError(f"frames[{idx}] must be a JSON object")
+    _hu.reject_unknown_keys(frame, _RECORDING_FRAME_KEYS, f"frames[{idx}]")
+    _hu.strict_int(frame.get("offset_ms"), field_name=f"frames[{idx}].offset_ms")
+    _hu.check_present_ints(frame, ("motor_left", "motor_right"), optional=False)
+    _val_non_null_triggers(frame, prefix=f"frames[{idx}].")
+    if "lightbar_rgb" in frame:
+        _hu.validate_rgb_strict(frame["lightbar_rgb"])
+    if "note" in frame:
+        _hu.validate_safe_text(frame["note"], field_name=f"frames[{idx}].note", max_len=240)
+
+
+def validate_recording_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
+    """Strictly pre-validate POST /api/recorder/import payloads before TriggerRecording."""
+    _hu.reject_unknown_keys(data, _RECORDING_ALLOWED_KEYS, "recording")
+    _safe_nonblank("name", 64)(data.get("name"))
+    if "frames" in data:
+        frames = data["frames"]
+        if not isinstance(frames, list) or len(frames) > 5000:
+            raise ValueError("frames must be a list of at most 5000 recording frames")
+        for idx, frame in enumerate(frames):
+            _validate_recording_frame_dict(frame, idx)
+    return data
+
+
+def _serialize_telemetry_frame(snap: dict[str, Any], dsx: dsx_udp.DsxUdpServer | None) -> str:
     """Serialize one telemetry broadcast frame once for fan-out across all WS clients."""
     data = dict(snap)
     data["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
@@ -100,24 +135,34 @@ async def _close_ws(
 ) -> None:
     if ws.closed or not ws.prepared:
         return
-    tx = transport or getattr(getattr(ws, "_req", None), "transport", None)
     with contextlib.suppress(Exception):
         await asyncio.wait_for(ws.close(code=code, message=message), timeout=close_timeout)
-    if not ws.closed and tx is not None:
+    if not ws.closed and transport is not None:
         with contextlib.suppress(Exception):
-            if isinstance(tx, asyncio.WriteTransport):
-                tx.abort()
-            tx.close()
+            if isinstance(transport, asyncio.WriteTransport):
+                transport.abort()
+            transport.close()
+
+
+@dataclasses.dataclass(slots=True)
+class _WsClientSlot:
+    """Per-client 1-slot coalescing writer state for non-blocking WS fan-out."""
+
+    ws: web.WebSocketResponse
+    transport: asyncio.BaseTransport | None
+    latest: str | None = None
+    wake: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    task: asyncio.Task[None] | None = None
 
 
 class _WsBroadcaster:
-    """Single-serialization fan-out broadcaster sharing one engine subscription across clients."""
+    """Single-serialization non-blocking fan-out broadcaster sharing one engine subscription."""
 
-    def __init__(self, engine: DualSenseWorkbenchEngine, dsx: DsxUdpServer | None) -> None:
-        self._engine = engine
-        self._dsx = dsx
-        self._ready_clients: set[web.WebSocketResponse] = set()
-        self._transports: dict[web.WebSocketResponse, asyncio.BaseTransport] = {}
+    def __init__(
+        self, engine: _eng.DualSenseWorkbenchEngine, dsx: dsx_udp.DsxUdpServer | None
+    ) -> None:
+        self._engine, self._dsx = engine, dsx
+        self._slots: dict[web.WebSocketResponse, _WsClientSlot] = {}
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._task: asyncio.Task[None] | None = None
         self._closing: bool = False
@@ -126,6 +171,10 @@ class _WsBroadcaster:
     @property
     def is_closing(self) -> bool:
         return self._closing
+
+    @property
+    def _ready_clients(self) -> set[web.WebSocketResponse]:
+        return set(self._slots)
 
     def _track_bg_task(self, task: asyncio.Task[None]) -> None:
         self._bg_tasks.add(task)
@@ -142,284 +191,272 @@ class _WsBroadcaster:
     ) -> bool:
         if self._closing:
             return False
-        self._ready_clients.add(ws)
-        if transport is not None:
-            self._transports[ws] = transport
+        if ws not in self._slots:
+            slot = _WsClientSlot(ws, transport)
+            slot.task = asyncio.create_task(self._client_writer(slot))
+            self._track_bg_task(slot.task)
+            self._slots[ws] = slot
         if self._queue is None:
             self._queue = self._engine.subscribe()
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._fanout_loop())
+            self._track_bg_task(self._task)
         return True
 
-    def unregister(self, ws: web.WebSocketResponse) -> None:
-        self._ready_clients.discard(ws)
-        self._transports.pop(ws, None)
-        if not self._ready_clients:
+    def _drop_slot(self, ws: web.WebSocketResponse, *, cancel_writer: bool) -> None:
+        slot = self._slots.pop(ws, None)
+        t = slot.task if slot is not None else None
+        if cancel_writer and t is not None and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+        if not self._slots:
             self._stop_background()
 
+    def unregister(self, ws: web.WebSocketResponse) -> None:
+        self._drop_slot(ws, cancel_writer=True)
+
     def _stop_background(self) -> None:
-        task = self._task
-        self._task = None
+        task, self._task = self._task, None
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
-            self._track_bg_task(task)
         if self._queue is not None:
             self._engine.unsubscribe(self._queue)
             self._queue = None
 
     async def stop(self) -> None:
         self._closing = True
-        task = self._task
-        self._ready_clients.clear()
-        self._transports.clear()
+        slots = list(self._slots.values())
+        self._slots.clear()
+        for slot in slots:
+            if slot.task is not None and not slot.task.done():
+                slot.task.cancel()
         self._stop_background()
         pending = list(self._bg_tasks)
-        if task is not None and task not in pending:
-            pending.append(task)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._bg_tasks.clear()
         self._queue = None
 
-    async def _send_one(self, ws: web.WebSocketResponse, payload: str) -> None:
-        try:
-            await asyncio.wait_for(ws.send_str(payload), timeout=_WS_SEND_TIMEOUT_S)
-        except TimeoutError:
-            self._ready_clients.discard(ws)
-            tx = self._transports.pop(ws, None)
-            coro = _close_ws(
-                ws, code=WSCloseCode.POLICY_VIOLATION, message=b"Slow consumer",
-                close_timeout=_WS_SEND_TIMEOUT_S, transport=tx,
-            )
-            self._track_bg_task(asyncio.create_task(coro))
-        except Exception:
-            self._ready_clients.discard(ws)
-            self._transports.pop(ws, None)
+    def _evict_slot(self, slot: _WsClientSlot, code: WSCloseCode, message: bytes) -> None:
+        self._drop_slot(slot.ws, cancel_writer=False)
+        coro = _close_ws(
+            slot.ws, code=code, message=message,
+            close_timeout=_WS_SEND_TIMEOUT_S, transport=slot.transport,
+        )
+        self._track_bg_task(asyncio.create_task(coro))
 
-    async def _broadcast_snapshot(self, snap: dict[str, Any]) -> None:
-        targets = [ws for ws in list(self._ready_clients) if not ws.closed and ws.prepared]
+    async def _client_writer(self, slot: _WsClientSlot) -> None:
+        ws = slot.ws
+        while not self._closing and self._slots.get(ws) is slot:
+            await slot.wake.wait()
+            slot.wake.clear()
+            payload, slot.latest = slot.latest, None
+            if payload is None or ws.closed or not ws.prepared:
+                continue
+            try:
+                await asyncio.wait_for(ws.send_str(payload), timeout=_WS_SEND_TIMEOUT_S)
+            except TimeoutError:
+                self._evict_slot(slot, WSCloseCode.POLICY_VIOLATION, b"Slow consumer")
+                return
+            except Exception:
+                self._evict_slot(slot, WSCloseCode.GOING_AWAY, b"Send failed")
+                return
+
+    def _broadcast_snapshot(self, snap: dict[str, Any]) -> None:
+        targets = [s for s in self._slots.values() if not s.ws.closed and s.ws.prepared]
         if not targets:
             return
         try:
             payload = _serialize_telemetry_frame(snap, self._dsx)
         except Exception as exc:
-            _LOGGER.warning("Skipping telemetry WS frame: %s", sanitize_error_message(exc))
+            _LOGGER.warning("Skipping telemetry WS frame: %s", _hu.sanitize_error_message(exc))
             return
-        await asyncio.gather(*(self._send_one(ws, payload) for ws in targets))
+        for slot in targets:
+            slot.latest = payload
+            slot.wake.set()
 
     async def _fanout_loop(self) -> None:
         queue = self._queue
         if queue is None:
             return
         try:
-            while not self._closing and self._ready_clients and self._queue is queue:
-                snap = await queue.get()
-                await self._broadcast_snapshot(snap)
+            while not self._closing and self._slots and self._queue is queue:
+                self._broadcast_snapshot(await queue.get())
         finally:
             is_self = self._task is asyncio.current_task()
-            if (is_self or not self._ready_clients or self._closing) and self._queue is queue:
+            if (is_self or not self._slots or self._closing) and self._queue is queue:
                 self._stop_background()
 
 
-APP_DSX_KEY: web.AppKey[DsxUdpServer] = web.AppKey("dsx", DsxUdpServer)
+APP_DSX_KEY: web.AppKey[dsx_udp.DsxUdpServer] = web.AppKey("dsx", dsx_udp.DsxUdpServer)
 APP_WS_CLIENTS_KEY: web.AppKey[set[web.WebSocketResponse]] = web.AppKey("ws_clients", set)
+APP_WS_TRANSPORTS_KEY: web.AppKey[dict[web.WebSocketResponse, asyncio.BaseTransport]] = web.AppKey(
+    "ws_transports", dict
+)
 APP_WS_BROADCASTER_KEY: web.AppKey[_WsBroadcaster] = web.AppKey("ws_broadcaster", _WsBroadcaster)
 
 
 class TriggerApplyRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    side: Annotated[Literal["left", "right"], BeforeValidator(strict_str)]
-    trigger: StrictTrigger
+    model_config = _STRICT_CFG
+    side: Annotated[Literal["left", "right"], BeforeValidator(_hu.strict_str)]
+    trigger: _hu.StrictTrigger
 
 
 class ManualOutputRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    clear_override: StrictBool = False
-    lightbar_rgb: StrictRgb = None
-    motor_left: StrictOptInt = Field(default=None, ge=0, le=255)
-    motor_right: StrictOptInt = Field(default=None, ge=0, le=255)
-    player_leds: StrictOptInt = Field(default=None, ge=0, le=31)
-    mute_led: StrictOptInt = Field(default=None, ge=0, le=2)
-    preserve_audio_haptics: StrictOptBool = None
-    speaker_volume: StrictOptInt = Field(default=None, ge=0, le=255)
-    headphone_volume: StrictOptInt = Field(default=None, ge=0, le=127)
-    mic_volume: StrictOptInt = Field(default=None, ge=0, le=64)
-    audio_control: StrictOptInt = Field(default=None, ge=0, le=255)
-    audio_control2: StrictOptInt = Field(default=None, ge=0, le=255)
-    led_brightness: StrictOptInt = Field(default=None, ge=0, le=2)
-    motor_power_reduction: StrictOptInt = Field(default=None, ge=0, le=255)
+    model_config = _STRICT_CFG
+    clear_override: _hu.StrictBool = False
+    lightbar_rgb: _hu.StrictRgb = None
+    motor_left: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    motor_right: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    player_leds: _hu.StrictOptInt = Field(default=None, ge=0, le=31)
+    mute_led: _hu.StrictOptInt = Field(default=None, ge=0, le=2)
+    preserve_audio_haptics: _hu.StrictOptBool = None
+    speaker_volume: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    headphone_volume: _hu.StrictOptInt = Field(default=None, ge=0, le=127)
+    mic_volume: _hu.StrictOptInt = Field(default=None, ge=0, le=64)
+    audio_control: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    audio_control2: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    led_brightness: _hu.StrictOptInt = Field(default=None, ge=0, le=2)
+    motor_power_reduction: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
 
     @model_validator(mode="after")
     def _val_clear_exclusive(self) -> ManualOutputRequest:
-        if self.clear_override and any(
-            getattr(self, name) is not None
-            for name in self.__class__.model_fields
-            if name != "clear_override"
-        ):
+        others = (n for n in self.__class__.model_fields if n != "clear_override")
+        if self.clear_override and any(getattr(self, n) is not None for n in others):
             raise ValueError("clear_override cannot be combined with other output fields")
         return self
 
 
 class ProfileSelectRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    profile_id: str = Field(min_length=1, max_length=48)
-
-    @field_validator("profile_id", mode="before")
-    @classmethod
-    def _val_profile_id(cls, value: Any) -> str:
-        return validate_safe_text(
-            value, field_name="profile_id", min_len=1, max_len=48, require_non_blank=True
-        )
+    model_config = _STRICT_CFG
+    profile_id: Annotated[str, BeforeValidator(_safe_nonblank("profile_id", 48))]
 
 
 class MockInputRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    lx: StrictOptInt = Field(default=None, ge=0, le=255)
-    ly: StrictOptInt = Field(default=None, ge=0, le=255)
-    rx: StrictOptInt = Field(default=None, ge=0, le=255)
-    ry: StrictOptInt = Field(default=None, ge=0, le=255)
-    l2: StrictOptInt = Field(default=None, ge=0, le=255)
-    r2: StrictOptInt = Field(default=None, ge=0, le=255)
-    buttons_0: StrictOptInt = Field(default=None, ge=0, le=255)
-    buttons_1: StrictOptInt = Field(default=None, ge=0, le=255)
-    dpad: StrictOptInt = Field(default=None, ge=0, le=8)
-    battery_percent: StrictOptInt = Field(default=None, ge=0, le=100)
+    model_config = _STRICT_CFG
+    lx: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    ly: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    rx: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    ry: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    l2: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    r2: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    buttons_0: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    buttons_1: _hu.StrictOptInt = Field(default=None, ge=0, le=255)
+    dpad: _hu.StrictOptInt = Field(default=None, ge=0, le=8)
+    battery_percent: _hu.StrictOptInt = Field(default=None, ge=0, le=100)
 
 
 class RecordingStartRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    name: str = Field(default="trigger_session", min_length=1, max_length=64)
-
-    @field_validator("name", mode="before")
-    @classmethod
-    def _val_name(cls, value: Any) -> str:
-        return validate_safe_text(
-            value, field_name="name", min_len=1, max_len=64, require_non_blank=True
-        )
+    model_config = _STRICT_CFG
+    name: Annotated[str, BeforeValidator(_safe_nonblank("name", 64))] = "trigger_session"
 
 
 class RecordingReplayRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = _STRICT_CFG
+    speed: _hu.StrictFloat = Field(default=1.0, ge=0.1, le=10.0)
 
-    speed: StrictFloat = Field(default=1.0, ge=0.1, le=10.0)
+
+_RouteHandler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+
+
+def _eng_of(request: web.Request) -> _eng.DualSenseWorkbenchEngine:
+    return request.app[routes_live.APP_ENGINE_KEY]
+
+
+def _api_route(fn: Callable[[web.Request], Awaitable[Any]]) -> _RouteHandler:
+    async def _wrapped(request: web.Request) -> web.StreamResponse:
+        try:
+            res = await fn(request)
+        except _API_400_ERRORS as exc:
+            return _hu.error_response_for(exc, status=400)
+        except (OSError, RuntimeError) as exc:
+            return _hu.error_response_for(exc, status=503)
+        if isinstance(res, web.StreamResponse):
+            return res
+        return web.json_response({"ok": True, "data": res})
+
+    return _wrapped
 
 
 def _active_static_dir() -> pathlib.Path:
     return static_dir() if is_frozen() else STATIC_DIR
 
 
-async def _handle_index(_request: web.Request) -> web.StreamResponse:
-    return safe_static_file_response(_active_static_dir(), "index.html")
+def _static_handler(filename: str | None = None) -> _RouteHandler:
+    async def _serve(request: web.Request) -> web.StreamResponse:
+        name = filename if filename is not None else request.match_info["filename"]
+        return await asyncio.to_thread(_hu.safe_static_file_response, _active_static_dir(), name)
 
-
-async def _handle_favicon(_request: web.Request) -> web.StreamResponse:
-    return safe_static_file_response(_active_static_dir(), "favicon.svg")
-
-
-async def _handle_static(request: web.Request) -> web.StreamResponse:
-    return safe_static_file_response(_active_static_dir(), request.match_info["filename"])
+    return _serve
 
 
 async def _handle_state(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
     dsx = request.app.get(APP_DSX_KEY)
-    snap = await asyncio.to_thread(engine.get_snapshot)
+    snap = await asyncio.to_thread(_eng_of(request).get_snapshot)
     snap["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
-    snap["csrf_token"] = request.app[APP_CSRF_TOKEN_KEY]
+    snap["csrf_token"] = request.app[_hu.APP_CSRF_TOKEN_KEY]
     return web.json_response({"ok": True, "data": snap}, headers={"Cache-Control": "no-store"})
 
 
-async def _handle_doctor(request: web.Request) -> web.Response:
+@_api_route
+async def _handle_doctor(request: web.Request) -> dict[str, Any]:
     dsx = request.app.get(APP_DSX_KEY)
     own_port = dsx.bound_port if (dsx is not None and dsx.is_running) else None
-    try:
-        report = await asyncio.to_thread(run_diagnostics, own_dsx_port=own_port)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": report.to_dict()})
+    return (await asyncio.to_thread(run_diagnostics, own_dsx_port=own_port)).to_dict()
 
 
 def _build_profiles_payload(
-    engine: DualSenseWorkbenchEngine, manager: CatalogManager | None
+    eng: _eng.DualSenseWorkbenchEngine, mgr: catalog_sync.CatalogManager | None
 ) -> dict[str, Any]:
-    profiles = [p.model_dump() for p in engine.list_profiles()]
-    presets = {
-        k: TriggerConfigModel.from_effect(e).model_dump() for k, e in TRIGGER_PRESETS.items()
-    }
-    games = (
-        manager.list_games_dicts() if manager is not None else [g.to_dict() for g in GAME_CATALOG]
-    )
-    data: dict[str, Any] = {"profiles": profiles, "trigger_presets": presets, "games": games}
-    if manager is not None:
-        data["catalog_status"] = manager.get_status()
+    tcm = profiles.TriggerConfigModel.from_effect
+    profs = [p.model_dump() for p in eng.list_profiles()]
+    presets = {k: tcm(e).model_dump() for k, e in TRIGGER_PRESETS.items()}
+    raw_games = game_detector.GAME_CATALOG
+    games = mgr.list_games_dicts() if mgr is not None else [g.to_dict() for g in raw_games]
+    data: dict[str, Any] = {"profiles": profs, "trigger_presets": presets, "games": games}
+    if mgr is not None:
+        data["catalog_status"] = mgr.get_status()
     return data
 
 
-async def _handle_profiles(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    manager = request.app.get(APP_CATALOG_MANAGER_KEY)
-    try:
-        data = await asyncio.to_thread(_build_profiles_payload, engine, manager)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+@_api_route
+async def _handle_profiles(request: web.Request) -> dict[str, Any]:
+    mgr = request.app.get(routes_catalog.APP_CATALOG_MANAGER_KEY)
+    return await asyncio.to_thread(_build_profiles_payload, _eng_of(request), mgr)
 
 
-async def _handle_profile_select(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
+@_api_route
+async def _handle_profile_select(request: web.Request) -> Any:
+    req = ProfileSelectRequest.model_validate(await _hu.parse_json_object(request))
     try:
-        req = ProfileSelectRequest.model_validate(await parse_json_object(request))
-        profile = await asyncio.to_thread(engine.select_profile, req.profile_id)
+        profile = await asyncio.to_thread(_eng_of(request).select_profile, req.profile_id)
     except KeyError as exc:
-        return error_response_for(exc, status=404)
-    except (ValidationError, ValueError) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": profile.model_dump()})
+        return _hu.error_response_for(exc, status=404)
+    return profile.model_dump()
 
 
-async def _handle_profile_save(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    try:
-        body = validate_profile_dict_strict(await parse_json_object(request))
-        profile = ProfileConfigModel.model_validate(body)
-        saved = await asyncio.to_thread(engine.save_custom_profile, profile)
-    except (ValidationError, UnsafeTriggerOpcodeError, ValueError) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": saved.model_dump()})
+@_api_route
+async def _handle_profile_save(request: web.Request) -> dict[str, Any]:
+    body = validate_profile_dict_strict(await _hu.parse_json_object(request))
+    prof = profiles.ProfileConfigModel.model_validate(body)
+    return (await asyncio.to_thread(_eng_of(request).save_custom_profile, prof)).model_dump()
 
 
-async def _handle_trigger_apply(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    try:
-        req = TriggerApplyRequest.model_validate(await parse_json_object(request))
-        effect = req.trigger.to_effect()
-        wire = await asyncio.to_thread(engine.apply_trigger, req.side, effect, source="MANUAL_LAB")
-    except (ValidationError, UnsafeTriggerOpcodeError, ValueError) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response(
-        {"ok": True, "data": {"wire_hex": wire.hex(), "curve": effect.sample_force_curve()}}
-    )
+@_api_route
+async def _handle_trigger_apply(request: web.Request) -> dict[str, Any]:
+    eng = _eng_of(request)
+    req = TriggerApplyRequest.model_validate(await _hu.parse_json_object(request))
+    eff = req.trigger.to_effect()
+    wire = await asyncio.to_thread(eng.apply_trigger, req.side, eff, source="MANUAL_LAB")
+    return {"wire_hex": wire.hex(), "curve": eff.sample_force_curve()}
 
 
 def _build_manual_output(req: ManualOutputRequest) -> tuple[OutputCommand, bool, bool | None]:
-    rumble_enabled = req.motor_left is not None or req.motor_right is not None
-    led_br = (
-        LedBrightness(req.led_brightness) if req.led_brightness is not None else LedBrightness.HIGH
-    )
+    rumble = req.motor_left is not None or req.motor_right is not None
+    br = req.led_brightness
+    led_br = LedBrightness(br) if br is not None else LedBrightness.HIGH
     cmd = OutputCommand(
         lightbar_rgb=req.lightbar_rgb, motor_left=req.motor_left or 0,
-        motor_right=req.motor_right or 0, enable_rumble=rumble_enabled,
+        motor_right=req.motor_right or 0, enable_rumble=rumble,
         preserve_audio_haptics=req.preserve_audio_haptics, player_leds=req.player_leds,
         led_brightness=led_br,
         mute_led=MuteLedMode(req.mute_led) if req.mute_led is not None else None,
@@ -427,136 +464,98 @@ def _build_manual_output(req: ManualOutputRequest) -> tuple[OutputCommand, bool,
         mic_volume=req.mic_volume, audio_control=req.audio_control,
         audio_control2=req.audio_control2, motor_power_reduction=req.motor_power_reduction,
     )
-    explicit_led: bool | None = (
-        True if req.led_brightness is not None else (False if req.player_leds is not None else None)
+    explicit: bool | None = (
+        True if br is not None else (False if req.player_leds is not None else None)
     )
-    return cmd, rumble_enabled, explicit_led
+    return cmd, rumble, explicit
 
 
-async def _handle_output_apply(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    try:
-        req = ManualOutputRequest.model_validate(await parse_json_object(request))
-        if req.clear_override:
-            wire = await asyncio.to_thread(engine.clear_manual_override)
-            return web.json_response({"ok": True, "data": {"wire_hex": wire.hex()}})
-        cmd, rumble_enabled, explicit_led = _build_manual_output(req)
-        wire = await asyncio.to_thread(
-            engine.apply_manual_command, cmd, explicit_led_brightness=explicit_led
+@_api_route
+async def _handle_output_apply(request: web.Request) -> dict[str, Any]:
+    eng = _eng_of(request)
+    req = ManualOutputRequest.model_validate(await _hu.parse_json_object(request))
+    if req.clear_override:
+        return {"wire_hex": (await asyncio.to_thread(eng.clear_manual_override)).hex()}
+    cmd, rumble, explicit = _build_manual_output(req)
+    wire = await asyncio.to_thread(eng.apply_manual_command, cmd, explicit_led_brightness=explicit)
+    if rumble:
+        await asyncio.to_thread(
+            eng.run_haptics_pipeline, [], rumble_left=cmd.motor_left, rumble_right=cmd.motor_right
         )
-        if rumble_enabled:
-            await asyncio.to_thread(
-                engine.run_haptics_pipeline, [],
-                rumble_left=cmd.motor_left, rumble_right=cmd.motor_right,
-            )
-    except (ValidationError, ValueError) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": {"wire_hex": wire.hex()}})
+    return {"wire_hex": wire.hex()}
 
 
-async def _handle_recorder_start(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    try:
-        req = RecordingStartRequest.model_validate(await parse_json_object(request))
-        data = await asyncio.to_thread(engine.start_recording, req.name)
-    except (ValidationError, ValueError) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+@_api_route
+async def _handle_recorder_start(request: web.Request) -> dict[str, Any]:
+    req = RecordingStartRequest.model_validate(await _hu.parse_json_object(request))
+    return await asyncio.to_thread(_eng_of(request).start_recording, req.name)
 
 
-async def _handle_recorder_stop(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    try:
-        await require_empty_json_object(request)
-    except (ValueError, UnicodeDecodeError) as exc:
-        return error_response_for(exc, status=400)
-    try:
-        rec = await asyncio.to_thread(engine.stop_recording)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": rec.model_dump()})
+@_api_route
+async def _handle_recorder_stop(request: web.Request) -> dict[str, Any]:
+    await _hu.require_empty_json_object(request)
+    return (await asyncio.to_thread(_eng_of(request).stop_recording)).model_dump()
 
 
-async def _handle_recorder_replay(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    try:
-        req = RecordingReplayRequest.model_validate(await parse_json_object(request))
-        played = await engine.replay_recording(speed=req.speed)
-    except (ValidationError, ValueError) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": {"frames_played": played}})
+@_api_route
+async def _handle_recorder_replay(request: web.Request) -> dict[str, Any]:
+    req = RecordingReplayRequest.model_validate(await _hu.parse_json_object(request))
+    return {"frames_played": await _eng_of(request).replay_recording(speed=req.speed)}
 
 
-async def _handle_recorder_export(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    rec = engine.get_last_recording()
+@_api_route
+async def _handle_recorder_export(request: web.Request) -> Any:
+    rec = _eng_of(request).get_last_recording()
     if rec is None:
-        return error_json("No recording available to export", status=404)
-    return web.json_response({"ok": True, "data": rec.model_dump()})
+        return _hu.error_json("No recording available to export", status=404)
+    return rec.model_dump()
 
 
 def _validate_and_load_recording(
-    engine: DualSenseWorkbenchEngine, body: dict[str, Any]
-) -> TriggerRecording:
-    rec = TriggerRecording.model_validate(body)
+    eng: _eng.DualSenseWorkbenchEngine, body: dict[str, Any]
+) -> dict[str, Any]:
+    rec = recorder.TriggerRecording.model_validate(body)
     for frame in rec.frames:
         frame.to_output_command()
-    return engine.load_recording(rec)
+    return eng.load_recording(rec).model_dump()
 
 
-async def _handle_recorder_import(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    try:
-        body = validate_recording_dict_strict(await parse_json_object(request))
-        loaded = await asyncio.to_thread(_validate_and_load_recording, engine, body)
-    except (
-        ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError, RecursionError
-    ) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": loaded.model_dump()})
+@_api_route
+async def _handle_recorder_import(request: web.Request) -> dict[str, Any]:
+    body = validate_recording_dict_strict(await _hu.parse_json_object(request))
+    return await asyncio.to_thread(_validate_and_load_recording, _eng_of(request), body)
 
 
-async def _handle_dsx_test(request: web.Request) -> web.Response:
+@_api_route
+async def _handle_dsx_test(request: web.Request) -> Any:
     dsx = request.app.get(APP_DSX_KEY)
     if dsx is None:
-        return error_json("DSX UDP server is disabled", status=400)
-    try:
-        payload_dict = await parse_json_object(request)
-        raw = json.dumps(payload_dict, allow_nan=False).encode("utf-8")
-        if len(raw) > _MAX_DSX_UDP_BYTES:
-            raise ValueError("DSX payload exceeds 65535-byte UDP datagram limit")
-    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
-        return error_response_for(exc, status=400)
-    try:
-        reply = await asyncio.to_thread(dsx.handle_datagram, raw, ("127.0.0.1", 0))
-        stats = dsx.get_stats()
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
+        return _hu.error_json("DSX UDP server is disabled", status=400)
+    raw = json.dumps(await _hu.parse_json_object(request), allow_nan=False).encode("utf-8")
+    if len(raw) > _MAX_DSX_UDP_BYTES:
+        raise ValueError("DSX payload exceeds 65535-byte UDP datagram limit")
+    reply = await asyncio.to_thread(dsx.handle_datagram, raw, ("127.0.0.1", 0))
+    stats = dsx.get_stats()
     try:
         decoded_reply = json.loads(reply.decode("utf-8")) if reply else None
     except (ValueError, UnicodeDecodeError, RecursionError):
-        return error_json("Malformed DSX UDP response", status=503)
-    return web.json_response({"ok": True, "data": {"stats": stats, "reply": decoded_reply}})
+        return _hu.error_json("Malformed DSX UDP response", status=503)
+    return {"stats": stats, "reply": decoded_reply}
 
 
-async def _handle_mock_input(request: web.Request) -> web.Response:
-    engine = request.app[APP_ENGINE_KEY]
-    if not engine.is_mock:
-        return error_json("Mock input controls are only active in --mock mode", status=400)
-    try:
-        req = MockInputRequest.model_validate(await parse_json_object(request))
-        engine.set_mock_input(**req.model_dump(exclude_none=True))
-    except (ValidationError, ValueError, RuntimeError) as exc:
-        return error_response_for(exc, status=400)
-    return web.json_response({"ok": True, "data": engine.get_snapshot()["input"]})
+def _apply_mock_input_and_snapshot(eng: _eng.DualSenseWorkbenchEngine, upd: dict[str, Any]) -> Any:
+    eng.set_mock_input(**upd)
+    return eng.get_snapshot()["input"]
+
+
+@_api_route
+async def _handle_mock_input(request: web.Request) -> Any:
+    eng = _eng_of(request)
+    if not eng.is_mock:
+        return _hu.error_json("Mock input controls are only active in --mock mode", status=400)
+    req = MockInputRequest.model_validate(await _hu.parse_json_object(request))
+    upd = req.model_dump(exclude_none=True)
+    return await asyncio.to_thread(_apply_mock_input_and_snapshot, eng, upd)
 
 
 async def _send_ws_text(ws: web.WebSocketResponse, payload: str) -> bool:
@@ -568,11 +567,16 @@ async def _send_ws_text(ws: web.WebSocketResponse, payload: str) -> bool:
 
 
 async def _ws_session_body(
-    ws: web.WebSocketResponse, engine: DualSenseWorkbenchEngine, dsx: DsxUdpServer | None,
+    ws: web.WebSocketResponse, eng: _eng.DualSenseWorkbenchEngine, dsx: dsx_udp.DsxUdpServer | None,
     broadcaster: _WsBroadcaster, transport: asyncio.BaseTransport | None = None,
 ) -> None:
-    snap = await asyncio.to_thread(engine.get_snapshot)
-    if not await _send_ws_text(ws, _serialize_telemetry_frame(snap, dsx)):
+    snap = await asyncio.to_thread(eng.get_snapshot)
+    try:
+        initial_payload: str | None = _serialize_telemetry_frame(snap, dsx)
+    except Exception as exc:
+        _LOGGER.warning("Skipping initial telemetry WS frame: %s", _hu.sanitize_error_message(exc))
+        initial_payload = None
+    if initial_payload is not None and not await _send_ws_text(ws, initial_payload):
         return
     if not broadcaster.register(ws, transport=transport):
         await _close_ws(ws, transport=transport)
@@ -592,13 +596,13 @@ async def _ws_session_body(
 
 
 async def _run_ws_session(
-    ws: web.WebSocketResponse, engine: DualSenseWorkbenchEngine, dsx: DsxUdpServer | None,
+    ws: web.WebSocketResponse, eng: _eng.DualSenseWorkbenchEngine, dsx: dsx_udp.DsxUdpServer | None,
     broadcaster: _WsBroadcaster, transport: asyncio.BaseTransport | None = None,
 ) -> None:
     try:
-        await _ws_session_body(ws, engine, dsx, broadcaster, transport=transport)
+        await _ws_session_body(ws, eng, dsx, broadcaster, transport=transport)
     except Exception as exc:
-        _LOGGER.warning("WebSocket session fault: %s", sanitize_error_message(exc))
+        _LOGGER.warning("WebSocket session fault: %s", _hu.sanitize_error_message(exc))
         await _close_ws(
             ws, code=WSCloseCode.INTERNAL_ERROR, message=b"Internal error",
             close_timeout=_WS_SEND_TIMEOUT_S, transport=transport,
@@ -606,103 +610,105 @@ async def _run_ws_session(
 
 
 async def _handle_ws(request: web.Request) -> web.StreamResponse:
-    ws_clients = request.app[APP_WS_CLIENTS_KEY]
+    ws_clients, ws_transports = request.app[APP_WS_CLIENTS_KEY], request.app[APP_WS_TRANSPORTS_KEY]
     broadcaster = request.app[APP_WS_BROADCASTER_KEY]
     if broadcaster.is_closing:
-        return error_json("Server is shutting down", status=503)
+        return _hu.error_json("Server is shutting down", status=503)
     if len(ws_clients) >= MAX_WS_CLIENTS:
-        return error_json("Too many concurrent WebSocket clients", status=503)
+        return _hu.error_json("Too many concurrent WebSocket clients", status=503)
     ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=_WS_MAX_MSG_BYTES, compress=False)
     ws_clients.add(ws)
+    if request.transport is not None:
+        ws_transports[ws] = request.transport
     try:
         await ws.prepare(request)
         if broadcaster.is_closing:
             await _close_ws(ws, transport=request.transport)
             return ws
         await _run_ws_session(
-            ws, request.app[APP_ENGINE_KEY], request.app.get(APP_DSX_KEY),
+            ws, _eng_of(request), request.app.get(APP_DSX_KEY),
             broadcaster, transport=request.transport,
         )
     finally:
         broadcaster.unregister(ws)
+        ws_transports.pop(ws, None)
         ws_clients.discard(ws)
     return ws
 
 
 async def _close_active_websockets(app: web.Application) -> None:
     await app[APP_WS_BROADCASTER_KEY].stop()
-    ws_clients = app[APP_WS_CLIENTS_KEY]
+    ws_clients, ws_tx = app[APP_WS_CLIENTS_KEY], app[APP_WS_TRANSPORTS_KEY]
     clients = list(ws_clients)
     if clients:
-        await asyncio.gather(*(_close_ws(ws) for ws in clients), return_exceptions=True)
+        coros = (_close_ws(ws, transport=ws_tx.get(ws)) for ws in clients)
+        await asyncio.gather(*coros, return_exceptions=True)
 
 
 def _wire_catalog_services(
-    app: web.Application,
-    engine: DualSenseWorkbenchEngine,
-    *,
-    mod_catalog: ModCatalog | None,
-    mod_downloader: ModDownloader | None,
-    mod_installer: ModInstaller | None,
-    catalog_manager: CatalogManager | None,
+    app: web.Application, eng: _eng.DualSenseWorkbenchEngine, *,
+    mod_catalog: catalog.ModCatalog | None, mod_downloader: downloader.ModDownloader | None,
+    mod_installer: installer.ModInstaller | None,
+    catalog_manager: catalog_sync.CatalogManager | None,
 ) -> None:
-    cat = mod_catalog or ModCatalog()
-    mgr = catalog_manager or CatalogManager()
+    cat, mgr = mod_catalog or catalog.ModCatalog(), catalog_manager or catalog_sync.CatalogManager()
     sync_mods = catalog_manager is not None or mod_catalog is None
     mgr.attach_listeners(
-        on_games_changed=engine.reload_game_catalog,
+        on_games_changed=eng.reload_game_catalog,
         on_mods_changed=cat.update_entries if sync_mods else None,
     )
     if sync_mods:
-        engine.reload_game_catalog(mgr.games)
+        eng.reload_game_catalog(mgr.games)
         cat.update_entries(mgr.mods)
-    register_catalog_routes(app, mgr)
-    register_mod_routes(app, catalog=cat, downloader=mod_downloader, installer=mod_installer)
+    routes_catalog.register_catalog_routes(app, mgr)
+    routes_mods.register_mod_routes(
+        app, catalog=cat, downloader=mod_downloader, installer=mod_installer
+    )
+
+
+_GET_ROUTES: tuple[tuple[str, _RouteHandler], ...] = (
+    ("/", _static_handler("index.html")), ("/favicon.ico", _static_handler("favicon.svg")),
+    ("/static/{filename:.+}", _static_handler()), ("/ws", _handle_ws),
+    ("/api/state", _handle_state), ("/api/doctor", _handle_doctor),
+    ("/api/profiles", _handle_profiles), ("/api/recorder/export", _handle_recorder_export),
+)
+_POST_ROUTES: tuple[tuple[str, _RouteHandler], ...] = (
+    ("/api/profiles/select", _handle_profile_select), ("/api/profiles/save", _handle_profile_save),
+    ("/api/triggers", _handle_trigger_apply), ("/api/output", _handle_output_apply),
+    ("/api/recorder/start", _handle_recorder_start), ("/api/recorder/stop", _handle_recorder_stop),
+    ("/api/recorder/replay", _handle_recorder_replay),
+    ("/api/recorder/import", _handle_recorder_import),
+    ("/api/dsx/test", _handle_dsx_test), ("/api/mock/input", _handle_mock_input),
+)
 
 
 def create_web_app(
-    engine: DualSenseWorkbenchEngine,
-    dsx_server: DsxUdpServer | None = None,
-    *,
-    mod_catalog: ModCatalog | None = None,
-    mod_downloader: ModDownloader | None = None,
-    mod_installer: ModInstaller | None = None,
-    catalog_manager: CatalogManager | None = None,
+    engine: _eng.DualSenseWorkbenchEngine, dsx_server: dsx_udp.DsxUdpServer | None = None, *,
+    mod_catalog: catalog.ModCatalog | None = None,
+    mod_downloader: downloader.ModDownloader | None = None,
+    mod_installer: installer.ModInstaller | None = None,
+    catalog_manager: catalog_sync.CatalogManager | None = None,
 ) -> web.Application:
     """Construct the configured local-only aiohttp Web Application."""
-    app = web.Application(middlewares=[_security_middleware])
-    app[APP_ENGINE_KEY] = engine
+    app = web.Application(middlewares=[_hu._security_middleware])
+    app[routes_live.APP_ENGINE_KEY] = engine
     if dsx_server is not None:
         app[APP_DSX_KEY] = dsx_server
         set_wt = getattr(dsx_server, "set_wiretap_callback", None)
         if callable(set_wt):
             set_wt(engine.record_dsx_wiretap_packet, is_enabled=engine.is_wiretap_enabled)
-    app[APP_CSRF_TOKEN_KEY] = secrets.token_urlsafe(32)
-    app[APP_WS_CLIENTS_KEY] = set()
+    app[_hu.APP_CSRF_TOKEN_KEY] = secrets.token_urlsafe(32)
+    app[APP_WS_CLIENTS_KEY], app[APP_WS_TRANSPORTS_KEY] = set(), {}
     app[APP_WS_BROADCASTER_KEY] = _WsBroadcaster(engine, dsx_server)
     app.on_shutdown.append(_close_active_websockets)
-    app.router.add_get("/", _handle_index)
-    app.router.add_get("/favicon.ico", _handle_favicon)
-    app.router.add_get("/static/{filename:.+}", _handle_static)
-    app.router.add_get("/ws", _handle_ws)
-    app.router.add_get("/api/state", _handle_state)
-    app.router.add_get("/api/doctor", _handle_doctor)
-    app.router.add_get("/api/profiles", _handle_profiles)
-    app.router.add_post("/api/profiles/select", _handle_profile_select)
-    app.router.add_post("/api/profiles/save", _handle_profile_save)
-    app.router.add_post("/api/triggers", _handle_trigger_apply)
-    app.router.add_post("/api/output", _handle_output_apply)
-    app.router.add_post("/api/recorder/start", _handle_recorder_start)
-    app.router.add_post("/api/recorder/stop", _handle_recorder_stop)
-    app.router.add_post("/api/recorder/replay", _handle_recorder_replay)
-    app.router.add_get("/api/recorder/export", _handle_recorder_export)
-    app.router.add_post("/api/recorder/import", _handle_recorder_import)
-    app.router.add_post("/api/dsx/test", _handle_dsx_test)
-    app.router.add_post("/api/mock/input", _handle_mock_input)
-    register_live_routes(app)
-    register_feature_routes(app, static_dir_fn=_active_static_dir)
-    register_fw2_routes(app)
-    register_fw3_routes(app)
+    for path, fn in _GET_ROUTES:
+        app.router.add_get(path, fn)
+    for path, fn in _POST_ROUTES:
+        app.router.add_post(path, fn)
+    routes_live.register_live_routes(app)
+    routes_features.register_feature_routes(app, static_dir_fn=_active_static_dir)
+    routes_fw2.register_fw2_routes(app)
+    routes_fw3.register_fw3_routes(app)
     _wire_catalog_services(
         app, engine, mod_catalog=mod_catalog, mod_downloader=mod_downloader,
         mod_installer=mod_installer, catalog_manager=catalog_manager,

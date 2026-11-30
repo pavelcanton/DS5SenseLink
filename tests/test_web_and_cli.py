@@ -49,6 +49,9 @@ from dualsense_bridge.web.http_utils import (
     CSRF_TOKEN_HEADER,
     MAX_JSON_BODY_BYTES,
     UnsupportedMediaTypeError,
+    _expected_server_port,
+    _is_local_host,
+    _is_local_origin,
     parse_json_object,
     read_json_text,
     require_json_content_type,
@@ -68,9 +71,6 @@ from dualsense_bridge.web.server import (
     APP_WS_BROADCASTER_KEY,
     APP_WS_CLIENTS_KEY,
     MAX_WS_CLIENTS,
-    _expected_server_port,
-    _is_local_host,
-    _is_local_origin,
     _WsBroadcaster,
     create_web_app,
 )
@@ -147,10 +147,7 @@ def _assert_baseline_security_headers(headers: Any) -> None:
     assert directives.get("base-uri") == ["'none'"]
     assert directives.get("object-src") == ["'none'"]
     assert directives.get("form-action") == ["'self'"]
-    connect_src = set(directives.get("connect-src", []))
-    assert "'self'" in connect_src
-    assert "ws://127.0.0.1:*" in connect_src
-    assert "ws://localhost:*" in connect_src
+    assert directives.get("connect-src") == ["'self'"]
 
 
 @contextlib.asynccontextmanager
@@ -655,13 +652,13 @@ def test_chunked_multipart_upload_torture_never_500(tmp_path: pathlib.Path) -> N
             )
             assert r_nobnd.status == 400
 
-            # 5. Non-multipart Content-Type -> clean 400
+            # 5. Non-multipart Content-Type -> clean 415
             r_json = await client.post(
                 "/api/mods/upload-zip",
                 json={"mod_id": "x"},
                 headers={CSRF_TOKEN_HEADER: token},
             )
-            assert r_json.status == 400
+            assert r_json.status == 415
 
             # 6. Unexpected field, duplicate field, missing mod_id, oversized mod_id, corrupt zip
             f_unexp = aiohttp.FormData()
@@ -1121,7 +1118,7 @@ async def _exercise_live_and_mod_routes(
     await client.post("/api/audio/live/stop", json={}, headers=auth)
     with patch.object(engine, "start_live_haptics", side_effect=OSError(r"C:\wasapi\fail")):
         r_l503 = await client.post(
-            "/api/audio/live/start", json={"sink_mode": "usb_4ch"}, headers=auth
+            "/api/audio/live/start", json={"sink_mode": "auto"}, headers=auth
         )
         assert r_l503.status == 503 and "wasapi" not in (await r_l503.text())
 
@@ -1187,9 +1184,10 @@ async def _exercise_live_and_mod_routes(
         ).status == 503
 
     # Mod Hub catalog, download (incl. secret redaction), upload -> install -> uninstall
-    for qs in ("", "?tier=github_release", "?tier=nexusmods", "?tier=unknown", "?game_id=rdr2"):
+    for qs in ("", "?tier=github_release", "?tier=nexusmods", "?tier=", "?game_id=rdr2"):
         r_cat = await client.get(f"/api/mods/catalog{qs}")
         assert r_cat.status == 200 and "mods" in (await r_cat.json())["data"]
+    assert (await client.get("/api/mods/catalog?tier=unknown")).status == 400
 
     r_sec = await client.post(
         "/api/mods/download",
@@ -1216,7 +1214,7 @@ async def _exercise_live_and_mod_routes(
             await client.post(
                 "/api/mods/download", json={"mod_ids": ["awalol_ds5dongle"]}, headers=auth
             )
-        ).status == 400
+        ).status == 502
 
     # Upload -> Install -> Uninstall -> 404 -> OSError 400
     assert (await _send_multipart_upload(client, auth)).status == 200
@@ -1256,7 +1254,7 @@ async def _exercise_live_and_mod_routes(
         r_uerr = await client.post(
             "/api/mods/uninstall", json={"mod_id": "nexus_rdr2_ps_icons"}, headers=auth
         )
-        assert r_uerr.status == 400 and "locked" not in (await r_uerr.text())
+        assert r_uerr.status == 503 and "locked" not in (await r_uerr.text())
 
     # Games scan & Buyer's guide
     fake_games = [
@@ -1477,14 +1475,22 @@ def test_host_origin_broadcaster_and_multipart_proxy_edge_cases() -> None:
 
     assert _is_local_origin(None, req_8765) is True
     assert _is_local_origin("http://127.0.0.1:8765", req_8765) is True
-    assert _is_local_origin("http://[::1]:8765", req_8765) is True
+    assert _is_local_origin("http://[::1]:8765", req_8765) is False
+    assert _is_local_origin("http://localhost:8765", req_8765) is False
     assert _is_local_origin("http://127.0.0.1", req_8765) is False
     assert _is_local_origin("https://localhost", req_8765) is False
 
+    req_v6 = make_mocked_request(
+        "POST", "/api/output", headers={"Host": "[::1]:8765"}, transport=no_sock
+    )
+    assert _is_local_origin("http://[::1]:8765", req_v6) is True
+    assert _is_local_origin("http://127.0.0.1:8765", req_v6) is False
+
     req_80 = make_mocked_request(
-        "POST", "/api/output", headers={"Host": "127.0.0.1:80"}, transport=no_sock
+        "POST", "/api/output", headers={"Host": "localhost:80"}, transport=no_sock
     )
     assert _is_local_origin("http://localhost", req_80) is True
+    assert _is_local_origin("http://127.0.0.1", req_80) is False
     assert _is_local_origin("https://localhost", req_80) is False
 
     async def _run_async_units() -> None:

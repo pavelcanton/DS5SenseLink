@@ -6,6 +6,7 @@ import asyncio
 import pathlib
 import zipfile
 import zlib
+from collections.abc import Mapping
 from typing import Any, cast
 
 import aiohttp
@@ -19,6 +20,7 @@ from dualsense_bridge.mods.catalog import ModCatalog, ModTier
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.installer import MAX_ZIP_UPLOAD_BYTES, ModInstaller
 from dualsense_bridge.web.http_utils import (
+    UnsupportedMediaTypeError,
     error_json,
     error_response_for,
     is_disallowed_text_char,
@@ -26,6 +28,7 @@ from dualsense_bridge.web.http_utils import (
     sanitize_error_message,
     validate_safe_optional_text,
     validate_safe_text,
+    validate_str_list,
 )
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 
@@ -37,6 +40,12 @@ _MAX_MULTIPART_PARTS = 8
 _MULTIPART_OVERHEAD_BYTES = 65_536
 _MAX_MULTIPART_STREAM_BYTES = MAX_ZIP_UPLOAD_BYTES + _MULTIPART_OVERHEAD_BYTES
 _MAX_UPLOAD_FILENAME_CHARS = 256
+_MODS_CATALOG_QUERY_KEYS: frozenset[str] = frozenset({"game_id", "tier"})
+
+
+def _public_staged_record(rec: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a client-safe staged mod record without host filesystem paths."""
+    return {k: v for k, v in rec.items() if k != "staged_path"}
 
 
 class _MultipartSizeLimitError(ValueError):
@@ -117,18 +126,9 @@ class ModDownloadRequest(BaseModel):
     @field_validator("mod_ids", mode="before")
     @classmethod
     def _val_mod_ids(cls, value: Any) -> list[str]:
-        if not isinstance(value, list) or not 1 <= len(value) <= 32:
-            raise ValueError("mod_ids must be a list of 1 to 32 mod IDs")
-        return [
-            validate_safe_text(
-                item,
-                field_name=f"mod_ids[{idx}]",
-                min_len=1,
-                max_len=64,
-                require_non_blank=True,
-            )
-            for idx, item in enumerate(value)
-        ]
+        return validate_str_list(
+            value, field_name="mod_ids", min_items=1, max_items=32, max_item_len=64
+        )
 
     @field_validator("nexus_api_key", mode="before")
     @classmethod
@@ -199,7 +199,7 @@ def _build_mods_catalog_data(
     ]
     data: dict[str, Any] = {
         "mods": entries,
-        "staged": downloader.list_staged(),
+        "staged": [_public_staged_record(rec) for rec in downloader.list_staged()],
         "installed": installer.list_installed(),
     }
     if manager is not None:
@@ -208,6 +208,9 @@ def _build_mods_catalog_data(
 
 
 def _parse_mods_catalog_query(request: web.Request) -> tuple[str | None, ModTier | None]:
+    unknown = sorted(set(request.query.keys()) - _MODS_CATALOG_QUERY_KEYS)
+    if unknown:
+        raise ValueError(f"Unexpected query parameter(s): {', '.join(unknown[:5])}")
     game_ids = request.query.getall("game_id", [])
     tiers = request.query.getall("tier", [])
     if len(game_ids) > 1:
@@ -220,14 +223,16 @@ def _parse_mods_catalog_query(request: web.Request) -> tuple[str | None, ModTier
         if raw_gid is not None
         else None
     )
-    tier_raw = tiers[0] if tiers else None
-    tier: ModTier | None = (
-        "github_release"
-        if tier_raw == "github_release"
-        else "nexusmods"
-        if tier_raw == "nexusmods"
-        else None
-    )
+    raw_tier = tiers[0] if tiers else None
+    tier: ModTier | None = None
+    if raw_tier:
+        cleaned_tier = validate_safe_text(raw_tier, field_name="tier", max_len=32)
+        if cleaned_tier == "github_release":
+            tier = "github_release"
+        elif cleaned_tier == "nexusmods":
+            tier = "nexusmods"
+        else:
+            raise ValueError("tier must be 'github_release' or 'nexusmods'")
     return game_id, tier
 
 
@@ -261,10 +266,20 @@ async def _handle_mods_download(request: web.Request) -> web.Response:
         req = ModDownloadRequest.model_validate(await parse_json_object(request))
         api_key = req.nexus_api_key.get_secret_value() if req.nexus_api_key is not None else None
         result = await downloader.download_batch(req.mod_ids, nexus_api_key=api_key)
-    except (ValidationError, ValueError, OSError, aiohttp.ClientError) as exc:
+    except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
-    except RuntimeError as exc:
+    except aiohttp.ClientError as exc:
+        return error_response_for(exc, status=502)
+    except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
+    staged = result.get("staged")
+    if isinstance(staged, list):
+        result = {
+            **result,
+            "staged": [
+                _public_staged_record(rec) if isinstance(rec, Mapping) else rec for rec in staged
+            ],
+        }
     return web.json_response({"ok": True, "data": result})
 
 
@@ -322,10 +337,7 @@ async def _consume_multipart_part(
         bounded.in_part_body = True
     try:
         if part.name == "mod_id":
-            mod_id = await _read_bounded_part_text(part, max_bytes=256)
-            if any(is_disallowed_text_char(ch) for ch in mod_id):
-                raise ValueError("Invalid mod_id in ZIP upload")
-            return "mod_id", mod_id, b""
+            return "mod_id", await _read_bounded_part_text(part, max_bytes=256), b""
         safe_name = _validate_upload_filename(part.filename)
         return "file", safe_name, await _read_bounded_part_bytes(part, MAX_ZIP_UPLOAD_BYTES)
     finally:
@@ -350,7 +362,7 @@ def _extract_multipart_boundary(raw_content_type: str) -> str:
 def _validate_multipart_headers(request: web.Request) -> None:
     ct_values = request.headers.getall("Content-Type", [])
     if len(ct_values) != 1 or (request.content_type or "").lower() != "multipart/form-data":
-        raise ValueError("Expected multipart/form-data Content-Type for ZIP upload")
+        raise UnsupportedMediaTypeError("Expected multipart/form-data Content-Type for ZIP upload")
     bnd = _extract_multipart_boundary(ct_values[0])
     if (
         not bnd
@@ -423,17 +435,11 @@ async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
         return error_json("Invalid multipart upload", status=400)
     except (zlib.error, NotImplementedError):
         return error_json("Invalid or corrupted ZIP archive", status=400)
-    except (
-        ValueError,
-        UnicodeDecodeError,
-        OSError,
-        zipfile.BadZipFile,
-        aiohttp.ClientError,
-    ) as exc:
+    except (ValueError, UnicodeDecodeError, zipfile.BadZipFile, aiohttp.ClientError) as exc:
         return error_json(sanitize_error_message(exc), status=400)
-    except RuntimeError as exc:
+    except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": rec.to_dict()})
+    return web.json_response({"ok": True, "data": _public_staged_record(rec.to_dict())})
 
 
 async def _handle_mods_install(request: web.Request) -> web.Response:
@@ -447,9 +453,9 @@ async def _handle_mods_install(request: web.Request) -> web.Response:
         return error_json(sanitize_error_message(exc), status=404)
     except (zlib.error, NotImplementedError):
         return error_json("Invalid or corrupted ZIP archive", status=400)
-    except (ValidationError, ValueError, OSError, zipfile.BadZipFile) as exc:
+    except (ValidationError, ValueError, zipfile.BadZipFile) as exc:
         return error_response_for(exc, status=400)
-    except RuntimeError as exc:
+    except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": rec.to_dict()})
 
@@ -461,9 +467,9 @@ async def _handle_mods_uninstall(request: web.Request) -> web.Response:
         res = await asyncio.to_thread(installer.uninstall_mod, req.mod_id)
     except FileNotFoundError as exc:
         return error_json(sanitize_error_message(exc), status=404)
-    except (ValidationError, ValueError, OSError) as exc:
+    except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
-    except RuntimeError as exc:
+    except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return web.json_response({"ok": True, "data": res})
 

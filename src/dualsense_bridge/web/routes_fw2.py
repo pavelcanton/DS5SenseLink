@@ -22,8 +22,10 @@ from dualsense_bridge.web.http_utils import (
     StrictOptBool,
     StrictOptFloat,
     StrictOptInt,
+    compat_ok_json,
     error_response_for,
     parse_json_object,
+    reject_null_fields,
     require_empty_json_object,
     strict_optional_str,
     strict_str,
@@ -34,20 +36,6 @@ from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 DeckDirectAction = Literal[
     "toggle_mic_mute", "toggle_master_mute", "volume_up", "volume_down", "set_volume"
 ]
-
-
-def _ok_fw2(**fields: Any) -> web.Response:
-    """Return FW2 JSON envelope supporting both top-level keys and window.DSB.apiJson (data)."""
-    return web.json_response({"ok": True, **fields, "data": dict(fields)})
-
-
-def _reject_null_patch_fields(data: Any) -> Any:
-    if not isinstance(data, dict):
-        raise ValueError("JSON request body must be an object")
-    for key, item in data.items():
-        if item is None:
-            raise ValueError(f"{key} must not be null")
-    return data
 
 
 def _validate_dsu_host(value: Any) -> str:
@@ -89,7 +77,7 @@ class HardwareDeckConfigPatchRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _no_nulls(cls, data: Any) -> Any:
-        return _reject_null_patch_fields(data)
+        return reject_null_fields(data)
 
 
 class HardwareDeckActionRequest(BaseModel):
@@ -133,7 +121,7 @@ class PowerGuardianConfigPatchRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _no_nulls(cls, data: Any) -> Any:
-        return _reject_null_patch_fields(data)
+        return reject_null_fields(data)
 
     @model_validator(mode="after")
     def _check_disconnect_minutes(self) -> PowerGuardianConfigPatchRequest:
@@ -157,7 +145,7 @@ class LedEffectsConfigPatchRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _no_nulls(cls, data: Any) -> Any:
-        return _reject_null_patch_fields(data)
+        return reject_null_fields(data)
 
 
 class ActuatorBenchRequest(BaseModel):
@@ -189,7 +177,7 @@ class DsuStartRequest(BaseModel):
 
 async def _handle_hardware_deck_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return _ok_fw2(hardware_deck=engine.get_hardware_deck_status())
+    return compat_ok_json(hardware_deck=engine.get_hardware_deck_status())
 
 
 async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
@@ -203,7 +191,7 @@ async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(hardware_deck=status)
+    return compat_ok_json(hardware_deck=status)
 
 
 async def _handle_hardware_deck_action(request: web.Request) -> web.Response:
@@ -217,12 +205,12 @@ async def _handle_hardware_deck_action(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(hardware_deck=status)
+    return compat_ok_json(hardware_deck=status)
 
 
 async def _handle_power_guardian_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return _ok_fw2(
+    return compat_ok_json(
         power_guardian=engine.get_power_guardian_status(),
         led_effects=engine.get_led_effects_status(),
     )
@@ -239,7 +227,7 @@ async def _handle_power_guardian_config(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(power_guardian=status)
+    return compat_ok_json(power_guardian=status)
 
 
 async def _handle_power_guardian_disconnect_bt(request: web.Request) -> web.Response:
@@ -252,7 +240,7 @@ async def _handle_power_guardian_disconnect_bt(request: web.Request) -> web.Resp
         result = await asyncio.to_thread(engine.disconnect_bluetooth)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(result=result)
+    return compat_ok_json(result=result)
 
 
 async def _handle_led_effects_config(request: web.Request) -> web.Response:
@@ -266,12 +254,12 @@ async def _handle_led_effects_config(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(led_effects=status)
+    return compat_ok_json(led_effects=status)
 
 
 async def _handle_health_lab_summary(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return _ok_fw2(health_lab=engine.get_health_lab_summary())
+    return compat_ok_json(health_lab=engine.get_health_lab_summary())
 
 
 async def _handle_health_lab_reset(request: web.Request) -> web.Response:
@@ -284,7 +272,7 @@ async def _handle_health_lab_reset(request: web.Request) -> web.Response:
         summary = await asyncio.to_thread(engine.reset_health_lab)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(health_lab=summary)
+    return compat_ok_json(health_lab=summary)
 
 
 async def _handle_health_lab_actuator_bench(request: web.Request) -> web.Response:
@@ -296,7 +284,7 @@ async def _handle_health_lab_actuator_bench(request: web.Request) -> web.Respons
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(step=req.step)
+    return compat_ok_json(step=req.step)
 
 
 async def _handle_health_lab_passport(request: web.Request) -> web.Response:
@@ -305,12 +293,12 @@ async def _handle_health_lab_passport(request: web.Request) -> web.Response:
         passport, markdown = await asyncio.to_thread(engine.export_health_passport)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(passport=passport, markdown=markdown)
+    return compat_ok_json(passport=passport, markdown=markdown)
 
 
 async def _handle_dsu_status(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return _ok_fw2(dsu=engine.get_dsu_status())
+    return compat_ok_json(dsu=engine.get_dsu_status())
 
 
 async def _handle_dsu_start(request: web.Request) -> web.Response:
@@ -322,7 +310,7 @@ async def _handle_dsu_start(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(dsu=status)
+    return compat_ok_json(dsu=status)
 
 
 async def _handle_dsu_stop(request: web.Request) -> web.Response:
@@ -335,7 +323,7 @@ async def _handle_dsu_stop(request: web.Request) -> web.Response:
         status = await engine.stop_dsu()
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw2(dsu=status)
+    return compat_ok_json(dsu=status)
 
 
 def register_fw2_routes(app: web.Application) -> None:

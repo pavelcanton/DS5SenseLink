@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 from typing import Annotated, Any, Literal
 
@@ -27,18 +28,15 @@ from dualsense_bridge.web.http_utils import (
     StrictBool,
     StrictFloat,
     StrictInt,
+    StrictOptBool,
     StrictOptFloat,
     error_response_for,
     parse_json_object,
     require_empty_json_object,
-    strict_bool,
-    strict_float,
-    strict_int,
-    strict_optional_bool,
     strict_optional_str,
     strict_str,
     validate_safe_optional_text,
-    validate_safe_text,
+    validate_str_list,
 )
 
 APP_ENGINE_KEY: web.AppKey[DualSenseWorkbenchEngine] = web.AppKey(
@@ -49,87 +47,39 @@ APP_ENGINE_KEY: web.AppKey[DualSenseWorkbenchEngine] = web.AppKey(
 class LiveHapticsStartRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    sink_mode: LiveSinkMode = "auto"
-
-    @field_validator("sink_mode", mode="before")
-    @classmethod
-    def _val_sink_mode(cls, value: Any) -> str:
-        return strict_str(value, field_name="sink_mode")
+    sink_mode: Annotated[LiveSinkMode, BeforeValidator(strict_str)] = "auto"
 
 
 class TelemetrySimulateRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    source: TelemetrySource = "forza"
-    is_race_on: bool = True
-    speed_kmh: float = Field(default=185.0, ge=0.0, le=500.0)
-    rpm: float = Field(default=6800.0, ge=0.0, le=20000.0)
-    max_rpm: float = Field(default=8000.0, ge=1000.0, le=20000.0)
-    gear: int = Field(default=4, ge=-1, le=10)
-    throttle: float = Field(default=0.75, ge=0.0, le=1.0)
-    brake: float = Field(default=0.65, ge=0.0, le=1.0)
-    abs_active: bool = False
-    tc_active: bool = False
-    handbrake: bool = False
-    wheel_slip_front: float = Field(default=0.25, ge=0.0, le=2.0)
-    wheel_slip_rear: float = Field(default=0.30, ge=0.0, le=2.0)
-    kerb_vibration: float = Field(default=0.0, ge=0.0, le=1.0)
-
-    @field_validator("source", mode="before")
-    @classmethod
-    def _val_source(cls, value: Any) -> str:
-        return strict_str(value, field_name="source")
-
-    @field_validator("is_race_on", "abs_active", "tc_active", "handbrake", mode="before")
-    @classmethod
-    def _val_bools(cls, value: Any) -> bool:
-        return strict_bool(value, field_name="boolean field")
-
-    @field_validator("gear", mode="before")
-    @classmethod
-    def _val_gear(cls, value: Any) -> int:
-        return strict_int(value, field_name="gear")
-
-    @field_validator(
-        "speed_kmh",
-        "rpm",
-        "max_rpm",
-        "throttle",
-        "brake",
-        "wheel_slip_front",
-        "wheel_slip_rear",
-        "kerb_vibration",
-        mode="before",
-    )
-    @classmethod
-    def _val_floats(cls, value: Any) -> float:
-        return strict_float(value, field_name="numeric field")
+    source: Annotated[TelemetrySource, BeforeValidator(strict_str)] = "forza"
+    is_race_on: StrictBool = True
+    speed_kmh: StrictFloat = Field(default=185.0, ge=0.0, le=500.0)
+    rpm: StrictFloat = Field(default=6800.0, ge=0.0, le=20000.0)
+    max_rpm: StrictFloat = Field(default=8000.0, ge=1000.0, le=20000.0)
+    gear: StrictInt = Field(default=4, ge=-1, le=10)
+    throttle: StrictFloat = Field(default=0.75, ge=0.0, le=1.0)
+    brake: StrictFloat = Field(default=0.65, ge=0.0, le=1.0)
+    abs_active: StrictBool = False
+    tc_active: StrictBool = False
+    handbrake: StrictBool = False
+    wheel_slip_front: StrictFloat = Field(default=0.25, ge=0.0, le=2.0)
+    wheel_slip_rear: StrictFloat = Field(default=0.30, ge=0.0, le=2.0)
+    kerb_vibration: StrictFloat = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class ConnectionPolicyRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    force_override_native: bool | None = None
-    auto_profile_enabled: bool | None = None
-    simulated_connection_mode: ConnectionMode | None = None
+    force_override_native: StrictOptBool = None
+    auto_profile_enabled: StrictOptBool = None
+    simulated_connection_mode: Annotated[
+        ConnectionMode | None, BeforeValidator(strict_optional_str)
+    ] = None
     direct_hid_yield_games: list[str] | None = Field(default=None, max_length=64)
     toggle_direct_hid_game: str | None = Field(default=None, min_length=1, max_length=64)
-    toggle_direct_hid_enabled: bool | None = None
-
-    @field_validator(
-        "force_override_native",
-        "auto_profile_enabled",
-        "toggle_direct_hid_enabled",
-        mode="before",
-    )
-    @classmethod
-    def _val_opt_bools(cls, value: Any) -> bool | None:
-        return strict_optional_bool(value, field_name="boolean field")
-
-    @field_validator("simulated_connection_mode", mode="before")
-    @classmethod
-    def _val_sim_mode(cls, value: Any) -> str | None:
-        return strict_optional_str(value, field_name="simulated_connection_mode")
+    toggle_direct_hid_enabled: StrictOptBool = None
 
     @field_validator("toggle_direct_hid_game", mode="before")
     @classmethod
@@ -143,18 +93,13 @@ class ConnectionPolicyRequest(BaseModel):
     def _val_yield_games(cls, value: Any) -> list[str] | None:
         if value is None:
             return None
-        if not isinstance(value, list) or len(value) > 64:
-            raise ValueError("direct_hid_yield_games must be a list of at most 64 game IDs")
-        return [
-            validate_safe_text(
-                item,
-                field_name=f"direct_hid_yield_games[{idx}]",
-                min_len=1,
-                max_len=64,
-                require_non_blank=True,
-            )
-            for idx, item in enumerate(value)
-        ]
+        return validate_str_list(
+            value,
+            field_name="direct_hid_yield_games",
+            min_items=0,
+            max_items=64,
+            max_item_len=64,
+        )
 
     @model_validator(mode="after")
     def _val_toggle_pair(self) -> ConnectionPolicyRequest:
@@ -168,22 +113,49 @@ class ConnectionPolicyRequest(BaseModel):
 def _apply_connection_policy(
     engine: DualSenseWorkbenchEngine, req: ConnectionPolicyRequest
 ) -> dict[str, Any]:
-    if req.auto_profile_enabled is not None:
-        engine.set_auto_profile_enabled(req.auto_profile_enabled)
+    prior_arb = engine.get_snapshot().get("arbitration", {})
+    prior_force = (
+        prior_arb.get("force_override_native")
+        if req.force_override_native is not None
+        else None
+    )
+    prior_mode: ConnectionMode | None = (
+        prior_arb.get("connection_mode")
+        if req.simulated_connection_mode is not None
+        else None
+    )
+    prior_games: list[str] | None = (
+        list(prior_arb.get("direct_hid_yield_games", ()))
+        if req.direct_hid_yield_games is not None
+        else None
+    )
     arb = engine.set_connection_policy(
         force_override_native=req.force_override_native,
         simulated_connection_mode=req.simulated_connection_mode,
         direct_hid_yield_games=req.direct_hid_yield_games,
     )
     if req.toggle_direct_hid_game is not None and req.toggle_direct_hid_enabled is not None:
-        toggled = engine.toggle_direct_hid_yield_game(
-            req.toggle_direct_hid_game, req.toggle_direct_hid_enabled
-        )
+        try:
+            toggled = engine.toggle_direct_hid_yield_game(
+                req.toggle_direct_hid_game, req.toggle_direct_hid_enabled
+            )
+        except ValueError:
+            if prior_force is not None or prior_mode is not None or prior_games is not None:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    engine.set_connection_policy(
+                        force_override_native=prior_force,
+                        simulated_connection_mode=prior_mode,
+                        direct_hid_yield_games=prior_games,
+                    )
+            raise
         arb = (
             toggled["arbitration"]
             if isinstance(toggled.get("arbitration"), dict)
             else toggled
         )
+    if req.auto_profile_enabled is not None:
+        engine.set_auto_profile_enabled(req.auto_profile_enabled)
+        arb = engine.get_snapshot()["arbitration"]
     return arb
 
 
@@ -193,8 +165,8 @@ async def _handle_live_start(request: web.Request) -> web.Response:
         req = LiveHapticsStartRequest.model_validate(
             await parse_json_object(request, allow_empty=True)
         )
-        if req.sink_mode == "usb_4ch" and getattr(engine, "_explicit_mock", False):
-            raise ValueError("usb_4ch live haptics sink is unavailable in --mock mode")
+        if req.sink_mode == "usb_4ch" and engine.is_mock:
+            raise ValueError("usb_4ch live haptics sink is unavailable in mock mode")
         status = await asyncio.to_thread(engine.start_live_haptics, sink_mode=req.sink_mode)
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
@@ -333,7 +305,8 @@ async def _handle_haptics(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = HapticsRequest.model_validate(await parse_json_object(request))
-        engine.configure_haptics(
+        await asyncio.to_thread(
+            engine.configure_haptics,
             crossover_hz=req.crossover_hz,
             haptics_gain=req.haptics_gain,
             rumble_vcm_gain=req.rumble_vcm_gain,
@@ -377,7 +350,7 @@ async def _handle_mic_dsp(request: web.Request) -> web.Response:
             closed_floor_db=req.closed_floor_db,
             boost_db=req.boost_db,
         )
-        engine.update_mic_dsp_config(cfg)
+        await asyncio.to_thread(engine.update_mic_dsp_config, cfg)
         result: dict[str, Any] = {"updated": True}
         if req.run_test_signal:
             if req.signal_mode == "speech_plus_rumble":

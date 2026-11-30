@@ -225,9 +225,14 @@ def test_w1_w2_w10_multipart_charset_chunked_boundary_and_hardening(
                 assert "SECRET_INTERNAL_ASSERT_MSG" not in txt
                 assert "Invalid multipart upload" in txt
 
-            # W10: exact multipart/form-data, empty/dup boundary, missing file, bad filename
+            # W10: exact multipart/form-data (415), bad boundary (400), missing file, bad filename
+            r_mixed = await client.post(
+                "/api/mods/upload-zip",
+                data=b"--abc--\r\n",
+                headers={**base_hdr, "Content-Type": "multipart/mixed; boundary=abc"},
+            )
+            assert r_mixed.status == 415
             for ct in (
-                "multipart/mixed; boundary=abc",
                 "multipart/form-data; boundary=",
                 'multipart/form-data; boundary=""',
                 "multipart/form-data; boundary=a; boundary=b",
@@ -493,7 +498,7 @@ def test_w5_w6_w11_w15_wire_headers_duplicate_smuggling_and_cors_guards(
                     ]
                 ),
             )
-            with pytest.raises(ValueError, match="multipart/form-data"):
+            with pytest.raises(UnsupportedMediaTypeError, match="multipart/form-data"):
                 await _read_multipart_zip(dup_ct_mp_req)
 
             # W5 & W11: Duplicate headers & Host port mismatch over raw TCP

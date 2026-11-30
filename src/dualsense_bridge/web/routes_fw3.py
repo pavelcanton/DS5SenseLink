@@ -16,8 +16,10 @@ from dualsense_bridge.web.http_utils import (
     StrictOptBool,
     StrictOptFloat,
     StrictOptInt,
+    compat_ok_json,
     error_response_for,
     parse_json_object,
+    reject_null_fields,
     require_empty_json_object,
     strict_int,
     strict_optional_float,
@@ -28,20 +30,7 @@ from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 _WIRETAP_QUERY_KEYS: frozenset[str] = frozenset({"channel", "since_seq", "limit"})
 _DETENT_MIN_POS, _DETENT_MAX_POS, _DETENT_MIN_SPACING, _DETENT_MAX_COUNT = 16, 245, 12, 8
 _strict_opt_float = strict_optional_float
-
-
-def _ok_fw3(**fields: Any) -> web.Response:
-    """Return FW3 JSON envelope supporting both top-level keys and window.DSB.apiJson (data)."""
-    return web.json_response({"ok": True, **fields, "data": dict(fields)})
-
-
-def _reject_null_patch_fields(data: Any) -> Any:
-    if not isinstance(data, dict):
-        raise ValueError("JSON request body must be an object")
-    for key, item in data.items():
-        if item is None:
-            raise ValueError(f"{key} must not be null")
-    return data
+_reject_null_patch_fields = reject_null_fields
 
 
 def _validate_detent_positions_opt(value: Any) -> list[int] | None:
@@ -131,7 +120,7 @@ class TriggerDetentsConfigPatchRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _no_nulls(cls, data: Any) -> Any:
-        return _reject_null_patch_fields(data)
+        return reject_null_fields(data)
 
 
 class WiretapConfigRequest(BaseModel):
@@ -168,7 +157,7 @@ async def _handle_audio_processes(request: web.Request) -> web.Response:
         status = engine.get_process_loopback_status()
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(process_loopback=status, processes=processes)
+    return compat_ok_json(process_loopback=status, processes=processes)
 
 
 async def _handle_process_loopback(request: web.Request) -> web.Response:
@@ -184,12 +173,12 @@ async def _handle_process_loopback(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(process_loopback=status)
+    return compat_ok_json(process_loopback=status)
 
 
 async def _handle_trigger_detents_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return _ok_fw3(trigger_detents=engine.get_trigger_detents_status())
+    return compat_ok_json(trigger_detents=engine.get_trigger_detents_status())
 
 
 async def _handle_trigger_detents_config(request: web.Request) -> web.Response:
@@ -203,7 +192,7 @@ async def _handle_trigger_detents_config(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(trigger_detents=status)
+    return compat_ok_json(trigger_detents=status)
 
 
 async def _handle_wiretap_events(request: web.Request) -> web.Response:
@@ -219,7 +208,7 @@ async def _handle_wiretap_events(request: web.Request) -> web.Response:
         status = engine.get_wiretap_status()
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(wiretap=status, events=events)
+    return compat_ok_json(wiretap=status, events=events)
 
 
 async def _handle_wiretap_config(request: web.Request) -> web.Response:
@@ -231,7 +220,7 @@ async def _handle_wiretap_config(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(wiretap=status)
+    return compat_ok_json(wiretap=status)
 
 
 async def _handle_wiretap_clear(request: web.Request) -> web.Response:
@@ -244,7 +233,7 @@ async def _handle_wiretap_clear(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(engine.clear_wiretap)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(wiretap=status)
+    return compat_ok_json(wiretap=status)
 
 
 async def _handle_controllers_get(request: web.Request) -> web.Response:
@@ -253,7 +242,7 @@ async def _handle_controllers_get(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(engine.get_multi_pad_status)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(multi_pad=status)
+    return compat_ok_json(multi_pad=status)
 
 
 async def _handle_controllers_scan(request: web.Request) -> web.Response:
@@ -266,7 +255,7 @@ async def _handle_controllers_scan(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(engine.scan_controllers)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(multi_pad=status)
+    return compat_ok_json(multi_pad=status)
 
 
 async def _handle_controllers_active_slot(request: web.Request) -> web.Response:
@@ -278,7 +267,7 @@ async def _handle_controllers_active_slot(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(multi_pad=status)
+    return compat_ok_json(multi_pad=status)
 
 
 async def _handle_controllers_slot_profile(request: web.Request) -> web.Response:
@@ -294,7 +283,7 @@ async def _handle_controllers_slot_profile(request: web.Request) -> web.Response
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return _ok_fw3(multi_pad=status, slot=slot)
+    return compat_ok_json(multi_pad=status, slot=slot)
 
 
 def register_fw3_routes(app: web.Application) -> None:

@@ -506,9 +506,13 @@ def test_recipe_endpoints_reject_invalid_bool_zipbomb_opcode_and_oserror(
                 resp = await client.post("/api/profiles/import-recipe", json=bad, headers=headers)
                 assert resp.status == 400, f"Expected 400 for import {bad!r}, got {resp.status}"
 
-            # A-2: atomic ordering — transport OSError with save_as_profile_id + apply_now=True
-            # returns 503 and leaves ZERO ghost profile on disk or in engine.list_profiles()
-            with patch.object(engine, "apply_manual_command", side_effect=OSError("hid gone")):
+            # FIX-05: save-before-apply ordering — persistence OSError with apply_now=True
+            # returns 503 and NEVER mutates MANUAL_LAB or leaves a ghost profile on disk
+            engine.clear_manual_override()
+            with (
+                patch.object(engine, "save_custom_profile", side_effect=OSError("disk full")),
+                patch.object(engine, "apply_manual_command") as mock_apply,
+            ):
                 r_503 = await client.post(
                     "/api/profiles/import-recipe",
                     json={
@@ -520,17 +524,19 @@ def test_recipe_endpoints_reject_invalid_bool_zipbomb_opcode_and_oserror(
                     headers=headers,
                 )
                 assert r_503.status == 503
+                mock_apply.assert_not_called()
             assert "ghost_should_not_exist" not in {p.id for p in engine.list_profiles()}
             assert not (tmp_path / "profiles" / "ghost_should_not_exist.json").exists()
+            assert "MANUAL_LAB" not in engine.get_snapshot()["arbitration"]["active_layers"]
 
-            # 503 on disk OSError during save_custom_profile
-            with patch.object(engine, "save_custom_profile", side_effect=OSError("disk full")):
-                r_save_err = await client.post(
+            # Transport OSError during apply_now=True (after save) returns clean 503
+            with patch.object(engine, "apply_manual_command", side_effect=OSError("hid gone")):
+                r_apply_err = await client.post(
                     "/api/profiles/import-recipe",
-                    json={"code": valid_code, "save_as_profile_id": "ok_id"},
+                    json={"code": valid_code, "apply_now": True},
                     headers=headers,
                 )
-                assert r_save_err.status == 503
+                assert r_apply_err.status == 503
 
     asyncio.run(_run())
 

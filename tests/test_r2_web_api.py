@@ -22,31 +22,36 @@ from aiohttp import WSCloseCode, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
-from dualsense_bridge.core.profiles import ArbitrationSlot, TriggerConfigModel
+from dualsense_bridge.core.profiles import TriggerConfigModel
 from dualsense_bridge.core.recipes import decode_recipe, encode_triggers_recipe
 from dualsense_bridge.mods.catalog import ModCatalog
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.installer import ModInstaller
-from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.transport.mock import MockDualSenseTransport
 from dualsense_bridge.web.http_utils import (
     CSRF_TOKEN_HEADER,
     _is_local_origin,
     _request_scheme,
+    _security_middleware,
+    compat_ok_json,
     is_disallowed_text_char,
+    reject_null_fields,
     safe_static_file_response,
     sanitize_error_message,
 )
+from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_features import (
     ImportRecipeRequest,
     _apply_and_save_recipe,
     _decoded_recipe_to_output,
-    _rollback_manual_layer,
 )
 from dualsense_bridge.web.routes_fw3 import _strict_opt_float
+from dualsense_bridge.web.routes_mods import APP_MOD_DOWNLOADER_KEY, APP_MOD_INSTALLER_KEY
 from dualsense_bridge.web.server import (
     APP_WS_BROADCASTER_KEY,
     APP_WS_CLIENTS_KEY,
+    APP_WS_TRANSPORTS_KEY,
+    _close_active_websockets,
     _serialize_telemetry_frame,
     _WsBroadcaster,
     create_web_app,
@@ -448,21 +453,15 @@ def test_r2_wapi_import_recipe_valueerror_ttl_and_cancel_rollback(tmp_path: path
             slot_after = engine._arbiter._slots.get("MANUAL_LAB")
             assert slot_after is not None
             assert slot_after.label == slot_before.label
-            assert slot_after.expires_at is not None
+            assert slot_after.expires_at == slot_before.expires_at
             remaining = slot_after.expires_at - time.monotonic()
             assert 0.0 < remaining <= 3.5
 
-            # Expired prior slot clears MANUAL_LAB instead of reviving permanently
-            expired = ArbitrationSlot(
-                source="MANUAL_LAB",
-                label="health_bench:expired",
-                command=OutputCommand(lightbar_rgb=(9, 9, 9)),
-                expires_at=time.monotonic() - 1.0,
-            )
-            _rollback_manual_layer(engine, True, expired)
+            # Clear MANUAL_LAB, then verify CancelledError mid-save NEVER applies MANUAL_LAB
+            engine.clear_manual_override()
             assert "MANUAL_LAB" not in engine.get_snapshot()["arbitration"]["active_layers"]
 
-            # C: asyncio.CancelledError mid-save rolls back MANUAL_LAB (shielded from 2nd cancel)
+            # C: Save runs BEFORE apply -> CancelledError mid-save never mutates MANUAL_LAB
             decoded = decode_recipe(recipe_code)
             cmd, explicit_led = _decoded_recipe_to_output(decoded)
             profile = decoded.to_profile("cancel_recipe_prof")
@@ -483,9 +482,7 @@ def test_r2_wapi_import_recipe_valueerror_ttl_and_cancel_rollback(tmp_path: path
                     _apply_and_save_recipe(engine, req, decoded, cmd, explicit_led, profile)
                 )
                 await asyncio.wait_for(entered_save.wait(), timeout=2.0)
-                assert "MANUAL_LAB" in engine.get_snapshot()["arbitration"]["active_layers"]
-                task.cancel()
-                await asyncio.sleep(0)
+                assert "MANUAL_LAB" not in engine.get_snapshot()["arbitration"]["active_layers"]
                 task.cancel()
                 release_save.set()
                 with pytest.raises(asyncio.CancelledError):
@@ -968,17 +965,19 @@ def test_r2_wapi_referer_force_close_dsu_host_multipart_ctrl_catalog_bidi_ws_nan
                 )
                 assert r_mp.status == 400
 
-            # F10: Catalog query validation (BiDi, oversized, duplicate) + ?tier=unknown -> 200
+            # F10/FIX-09: Catalog query checks (BiDi, oversized, dup, bad tier/param -> 400)
             for bad_qs in (
                 "?game_id=bad%E2%80%AEid",
                 "?game_id=bad%E2%80%8Bid",
                 "?game_id=" + ("a" * 65),
                 "?game_id=rdr2&game_id=cp2077",
                 "?tier=github_release&tier=nexusmods",
+                "?tier=unknown",
+                "?extra=1",
             ):
                 r_q = await client.get(f"/api/mods/catalog{bad_qs}")
                 assert r_q.status == 400, f"Expected 400 for {bad_qs}"
-            assert (await client.get("/api/mods/catalog?tier=unknown")).status == 200
+            assert (await client.get("/api/mods/catalog?tier=")).status == 200
 
     asyncio.run(_run())
 
@@ -990,3 +989,798 @@ def test_r2_wapi_referer_force_close_dsu_host_multipart_ctrl_catalog_bidi_ws_nan
     # F10: Extra BiDi & zero-width marks rejected by is_disallowed_text_char
     for cp in (0x061C, 0x200B, 0x200E, 0x200F, ord("\ufeff")):
         assert is_disallowed_text_char(chr(cp)) is True
+
+
+# ---------------------------------------------------------------------------
+# Wave 4 Regression Tests (FIX-01..FIX-11)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.e2e
+def test_wave4_fix01_fix02_fix03_fix08_fix09_security_and_pii_hardening(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify FIX-01 private-API removal, FIX-02 Zero-PII, FIX-03 CSP/Origin, FIX-08/09/10."""
+    # FIX-01: Zero private cross-layer attribute leaks across src/dualsense_bridge/web/*.py
+    web_dir = pathlib.Path(__file__).resolve().parents[1] / "src" / "dualsense_bridge" / "web"
+    forbidden_leaks = (
+        "_is_symlink_or_reparse_point",
+        "_is_windows_reserved_filename",
+        "._arbiter",
+        '"_arbiter"',
+        "_explicit_mock",
+        '"_req"',
+        "._req",
+    )
+    for py_file in sorted(web_dir.glob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        for tok in forbidden_leaks:
+            assert tok not in src, f"Forbidden private leak {tok!r} in {py_file.name}"
+
+    # FIX-10: Shared compat_ok_json & reject_null_fields contract
+    resp_compat = compat_ok_json(alpha=1, beta="ok")
+    assert resp_compat.status == 200
+    assert reject_null_fields({"a": 1}) == {"a": 1}
+    with pytest.raises(ValueError, match="object"):
+        reject_null_fields(["not-dict"])
+    with pytest.raises(ValueError, match="must not be null"):
+        reject_null_fields({"k": None})
+
+    async def _run() -> None:
+        async with _open_client(tmp_path) as (client, app, engine):
+            hdrs = await _auth_headers(client)
+            port = client.server.port
+            csrf = hdrs[CSRF_TOKEN_HEADER]
+
+            # FIX-01: usb_4ch blocked via public engine.is_mock even without _explicit_mock
+            assert engine.is_mock is True
+            r_u4 = await client.post(
+                "/api/audio/live/start", json={"sink_mode": "usb_4ch"}, headers=hdrs
+            )
+            assert r_u4.status == 400 and "usb_4ch" in (await r_u4.json())["error"]
+
+            # FIX-03: Strict connect-src 'self' only + exact loopback host match on Origin
+            r_idx = await client.get("/")
+            csp = r_idx.headers["Content-Security-Policy"]
+            assert "connect-src 'self';" in csp
+            assert "ws://127.0.0.1:*" not in csp and "ws://localhost:*" not in csp
+            for cross_origin in (f"http://localhost:{port}", f"http://[::1]:{port}"):
+                r_co = await client.get("/api/state", headers={"Origin": cross_origin})
+                assert r_co.status == 403
+                r_ws = await client.get("/ws", headers={"Origin": cross_origin})
+                assert r_ws.status == 403
+
+            # FIX-08: /api/* HTTPException -> uniform JSON envelope preserving Allow / Retry-After
+            r_404 = await client.get("/api/does-not-exist")
+            assert r_404.status == 404
+            _assert_security_headers(r_404.headers, expected_cache="no-store")
+            assert (await r_404.json())["ok"] is False
+
+            r_405 = await client.delete("/api/state", headers={CSRF_TOKEN_HEADER: csrf})
+            assert r_405.status == 405
+            assert "Allow" in r_405.headers and "GET" in r_405.headers["Allow"]
+            _assert_security_headers(r_405.headers, expected_cache="no-store")
+            assert (await r_405.json())["ok"] is False
+
+            # Retry-After preserved when API handler raises HTTPTooManyRequests
+            no_sock = MagicMock()
+            no_sock.get_extra_info.return_value = None
+            req_429 = make_mocked_request(
+                "GET", "/api/rate-probe", headers={"Host": "127.0.0.1:8765"}, transport=no_sock
+            )
+
+            async def _raise_429(_r: web.Request) -> web.StreamResponse:
+                raise web.HTTPTooManyRequests(headers={"Retry-After": "42"})
+
+            r_429 = await _security_middleware(req_429, _raise_429)
+            assert r_429.status == 429 and r_429.headers.get("Retry-After") == "42"
+
+            # Non-API 404 still raises standard aiohttp HTTPNotFound (non-JSON)
+            r_html404 = await client.get("/missing-non-api-page")
+            assert r_html404.status == 404
+            _assert_security_headers(r_html404.headers, expected_cache="no-store")
+
+            # FIX-02: Zero host staged_path leaked in upload-zip, catalog, or download responses
+            form = aiohttp.FormData()
+            form.add_field("mod_id", "nexus_rdr2_ps_icons")
+            form.add_field(
+                "file", _make_clean_zip(), filename="ok.zip", content_type="application/zip"
+            )
+            r_up = await client.post(
+                "/api/mods/upload-zip", data=form, headers={CSRF_TOKEN_HEADER: csrf}
+            )
+            assert r_up.status == 200
+            up_body = await r_up.json()
+            assert "staged_path" not in up_body["data"]
+            assert str(tmp_path) not in await r_up.text()
+
+            r_mcat = await client.get("/api/mods/catalog")
+            assert r_mcat.status == 200
+            staged_list = (await r_mcat.json())["data"]["staged"]
+            assert len(staged_list) >= 1 and all("staged_path" not in s for s in staged_list)
+
+            downloader = app[APP_MOD_DOWNLOADER_KEY]
+            installer = app[APP_MOD_INSTALLER_KEY]
+            fake_batch = {
+                "staged": [{"mod_id": "m1", "staged_path": r"C:\Users\Alice\m1.zip", "ok": True}],
+                "errors": [],
+            }
+            with patch.object(downloader, "download_batch", new=AsyncMock(return_value=fake_batch)):
+                r_dl = await client.post(
+                    "/api/mods/download", json={"mod_ids": ["m1"]}, headers=hdrs
+                )
+                assert r_dl.status == 200
+                dl_data = (await r_dl.json())["data"]
+                assert "staged_path" not in dl_data["staged"][0]
+                assert "Alice" not in str(dl_data)
+
+            # FIX-08: Mods/Catalog/Mock error status mapping (502/503/504/415)
+            with patch.object(
+                downloader, "download_batch", new=AsyncMock(side_effect=OSError("disk"))
+            ):
+                assert (
+                    await client.post("/api/mods/download", json={"mod_ids": ["m1"]}, headers=hdrs)
+                ).status == 503
+            with patch.object(installer, "stage_local_zip", side_effect=OSError("disk")):
+                f2 = aiohttp.FormData()
+                f2.add_field("mod_id", "m1")
+                f2.add_field("file", _make_clean_zip(), filename="ok.zip")
+                assert (
+                    await client.post(
+                        "/api/mods/upload-zip", data=f2, headers={CSRF_TOKEN_HEADER: csrf}
+                    )
+                ).status == 503
+            with patch.object(installer, "install_staged_zip", side_effect=OSError("perm")):
+                assert (
+                    await client.post(
+                        "/api/mods/install",
+                        json={"mod_id": "m1", "target_dir": str(tmp_path)},
+                        headers=hdrs,
+                    )
+                ).status == 503
+            with patch.object(engine, "set_mock_input", side_effect=RuntimeError("fault")):
+                assert (
+                    await client.post("/api/mock/input", json={"lx": 128}, headers=hdrs)
+                ).status == 503
+
+            mgr = app[APP_CATALOG_MANAGER_KEY]
+            for exc_obj, expected_status in (
+                (TimeoutError("slow"), 504),
+                (aiohttp.ClientError("bad gw"), 502),
+                (ValueError("bad schema"), 502),
+                (OSError("cache io"), 503),
+            ):
+                with patch.object(mgr, "sync_from_github", new=AsyncMock(side_effect=exc_obj)):
+                    r_sync = await client.post("/api/catalog/sync", json={}, headers=hdrs)
+                    assert r_sync.status == expected_status
+
+            # FIX-09: Tightened feature/catalog/mods validators
+            valid_code = encode_triggers_recipe(
+                TriggerConfigModel(mode="off"), TriggerConfigModel(mode="off"), name="Ok"
+            )
+            for route, payload in (
+                ("/api/profiles/export-recipe", {"profile_id": "   "}),
+                ("/api/profiles/export-recipe", {"profile_id": "x" * 49}),
+                ("/api/profiles/import-recipe", {"code": valid_code, "save_as_profile_id": "   "}),
+                (
+                    "/api/profiles/import-recipe",
+                    {"code": valid_code, "save_as_profile_id": "bad\x00id"},
+                ),
+                ("/api/audio/channel-test", {"target": 123}),
+                ("/api/audio-trigger", {"target": 123}),
+                ("/api/audio-trigger", {"effect_style": 123}),
+                (
+                    "/api/catalog/games",
+                    {"id": " " * 50_000, "title": "Game", "exe_names": ["game.exe"]},
+                ),
+            ):
+                r_bad = await client.post(route, json=payload, headers=hdrs)
+                assert r_bad.status == 400, f"Expected 400 for {route} {payload!r}"
+
+            # Catalog blank id ("   ") normalizes to "" (auto-slug) and padded id trims cleanly
+            r_blank_id = await client.post(
+                "/api/catalog/games",
+                json={"id": "   ", "title": "Auto Slug Game", "exe_names": ["autoslug.exe"]},
+                headers=hdrs,
+            )
+            assert r_blank_id.status == 200
+            assert (await r_blank_id.json())["data"]["game"]["id"] == "user_game_auto_slug_game"
+
+            r_ctrl_tier = await client.get("/api/mods/catalog?tier=bad%00tier")
+            assert r_ctrl_tier.status == 400
+
+    asyncio.run(_run())
+
+
+@pytest.mark.integration
+def test_wave4_fix04_fix06_fix07_ws_fanout_policy_atomicity_and_offloading(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify FIX-04 non-blocking WS fanout/eviction, FIX-06 policy rollback, FIX-07 offloading."""
+
+    async def _run() -> None:
+        # FIX-04A: Non-blocking coalescing fanout + slow-consumer eviction + send-error close
+        mock_tx = MockDualSenseTransport(wire_mode="usb")
+        mock_tx.open()
+        eng = DualSenseWorkbenchEngine(mock_tx, profile_dir=tmp_path / "p_ws", os_build=19045)
+        broadcaster = _WsBroadcaster(eng, None)
+
+        slow_started = asyncio.Event()
+        slow_release = asyncio.Event()
+
+        async def _slow_send(_payload: str) -> None:
+            slow_started.set()
+            await slow_release.wait()
+
+        slow_ws = MagicMock(closed=False, prepared=True)
+        slow_ws.send_str = AsyncMock(side_effect=_slow_send)
+        slow_ws.close = AsyncMock()
+        slow_tx = MagicMock(spec=asyncio.WriteTransport)
+
+        fast_ws = MagicMock(closed=False, prepared=True)
+        fast_ws.send_str = AsyncMock()
+        fast_ws.close = AsyncMock()
+
+        err_ws = MagicMock(closed=False, prepared=True)
+        err_ws.send_str = AsyncMock(side_effect=ConnectionResetError("reset"))
+        err_ws.close = AsyncMock()
+        err_tx = MagicMock(spec=asyncio.BaseTransport)
+
+        with patch("dualsense_bridge.web.server._WS_SEND_TIMEOUT_S", 0.12):
+            assert broadcaster.register(slow_ws, transport=slow_tx) is True
+            assert broadcaster.register(slow_ws, transport=slow_tx) is True  # idempotent
+            assert broadcaster.register(fast_ws) is True
+            assert broadcaster.register(err_ws, transport=err_tx) is True
+
+            # Tick 1 + Tick 2 rapidly: fast_ws gets updates immediately even while slow_ws blocks!
+            t0 = time.monotonic()
+            eng.tick(poll_game=False, read_transport=False)
+            await asyncio.wait_for(slow_started.wait(), timeout=1.0)
+            eng.tick(poll_game=False, read_transport=False)
+            await asyncio.sleep(0.03)
+            elapsed = time.monotonic() - t0
+            assert fast_ws.send_str.await_count >= 1
+            assert elapsed < 0.10, f"Fast client was blocked by slow consumer ({elapsed:.3f}s)"
+
+            # Send-error client was evicted AND scheduled for close (no zombie slot)
+            assert err_ws not in broadcaster._ready_clients
+            err_ws.close.assert_awaited_once_with(
+                code=WSCloseCode.GOING_AWAY, message=b"Send failed"
+            )
+
+            # After timeout, slow_ws is evicted with POLICY_VIOLATION and transport aborted
+            await asyncio.sleep(0.16)
+            assert slow_ws not in broadcaster._ready_clients
+            slow_ws.close.assert_awaited_once_with(
+                code=WSCloseCode.POLICY_VIOLATION, message=b"Slow consumer"
+            )
+            slow_tx.abort.assert_called_once()
+            slow_release.set()
+
+        await broadcaster.stop()
+        await eng.stop()
+
+        # FIX-04B + FIX-06 + FIX-07 over live TestClient
+        async with _open_client(tmp_path / "live") as (client, app, engine):
+            hdrs = await _auth_headers(client)
+
+            # FIX-04B: Initial serialize error skips bad initial frame without 1011 crash
+            with patch(
+                "dualsense_bridge.web.server._serialize_telemetry_frame",
+                side_effect=ValueError("NaN in initial snap"),
+            ):
+                async with client.ws_connect("/ws") as ws_live:
+                    assert len(app[APP_WS_TRANSPORTS_KEY]) == 1
+                    await ws_live.send_str("ping")
+                    assert await ws_live.receive_str(timeout=2.0) == "pong"
+                    # Rapid 2nd ping hits throttle branch; unknown text ignored
+                    await ws_live.send_str("ping")
+                    await ws_live.send_str("ignored_msg")
+                    await ws_live.close()
+            for _ in range(40):
+                if not app[APP_WS_CLIENTS_KEY] and not app[APP_WS_TRANSPORTS_KEY]:
+                    break
+                await asyncio.sleep(0.02)
+            assert not app[APP_WS_TRANSPORTS_KEY]
+
+            # _close_active_websockets passes recorded transport from APP_WS_TRANSPORTS_KEY
+            fake_ws = MagicMock(closed=False, prepared=True)
+            fake_ws.close = AsyncMock()
+            fake_tx = MagicMock(spec=asyncio.BaseTransport)
+            app[APP_WS_CLIENTS_KEY].add(fake_ws)
+            app[APP_WS_TRANSPORTS_KEY][fake_ws] = fake_tx
+            await _close_active_websockets(app)
+            fake_ws.close.assert_awaited_once()
+            fake_tx.close.assert_called_once()
+            app[APP_WS_CLIENTS_KEY].discard(fake_ws)
+            app[APP_WS_TRANSPORTS_KEY].pop(fake_ws, None)
+
+            # FIX-06: Connection policy atomicity & rollback on toggle ValueError
+            r_init = await client.post(
+                "/api/connection/policy",
+                json={
+                    "auto_profile_enabled": True,
+                    "force_override_native": False,
+                    "direct_hid_yield_games": ["game_keep"],
+                },
+                headers=hdrs,
+            )
+            assert r_init.status == 200
+            prior_mode = engine.get_snapshot()["arbitration"]["connection_mode"]
+            assert prior_mode == "mock"
+            with patch.object(
+                engine, "toggle_direct_hid_yield_game", side_effect=ValueError("bad toggle")
+            ):
+                r_fail = await client.post(
+                    "/api/connection/policy",
+                    json={
+                        "auto_profile_enabled": False,
+                        "force_override_native": True,
+                        "simulated_connection_mode": "bluetooth",
+                        "direct_hid_yield_games": ["game_new"],
+                        "toggle_direct_hid_game": "bad_id",
+                        "toggle_direct_hid_enabled": True,
+                    },
+                    headers=hdrs,
+                )
+                assert r_fail.status == 400
+            arb_after = engine.get_snapshot()["arbitration"]
+            assert arb_after["auto_profile_enabled"] is True
+            assert arb_after["force_override_native"] is False
+            assert arb_after["connection_mode"] == prior_mode
+            assert arb_after["direct_hid_yield_games"] == ["game_keep"]
+
+            # Happy path with auto_profile_enabled=False reflects updated value in response
+            r_ok = await client.post(
+                "/api/connection/policy", json={"auto_profile_enabled": False}, headers=hdrs
+            )
+            assert r_ok.status == 200
+            assert (await r_ok.json())["data"]["auto_profile_enabled"] is False
+
+            # FIX-07: Verify asyncio.to_thread offloading on static, overlay, mock, haptics, mic
+            offloaded: list[str] = []
+            orig_to_thread = asyncio.to_thread
+
+            async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+                offloaded.append(getattr(func, "__name__", repr(func)))
+                return await orig_to_thread(func, *args, **kwargs)
+
+            with patch("asyncio.to_thread", side_effect=_spy_to_thread):
+                assert (await client.get("/")).status == 200
+                assert (await client.get("/favicon.ico")).status == 200
+                assert (await client.get("/static/app.js")).status == 200
+                assert (await client.get("/overlay")).status == 200
+                assert (
+                    await client.post("/api/mock/input", json={"lx": 140}, headers=hdrs)
+                ).status == 200
+                assert (
+                    await client.post(
+                        "/api/audio/haptics", json={"crossover_hz": 160.0}, headers=hdrs
+                    )
+                ).status == 200
+                assert (
+                    await client.post(
+                        "/api/audio/mic-dsp", json={"enabled": True}, headers=hdrs
+                    )
+                ).status == 200
+            assert offloaded.count("safe_static_file_response") >= 4
+            assert "_apply_mock_input_and_snapshot" in offloaded
+            assert "configure_haptics" in offloaded
+            assert "update_mic_dsp_config" in offloaded
+
+    asyncio.run(_run())
+
+
+@pytest.mark.e2e
+def test_wave4_fw2_fw3_catalog_and_edge_branch_coverage(tmp_path: pathlib.Path) -> None:
+    """Comprehensive API & branch coverage across routes_fw2, routes_fw3, routes_catalog, server."""
+    from dualsense_bridge.audio.process_loopback import ProcessLoopbackUnsupportedError
+    from dualsense_bridge.web.http_utils import (
+        check_present_bools,
+        validate_safe_text,
+        validate_trigger_dict_strict,
+    )
+    from dualsense_bridge.web.routes_features import ExportRecipeRequest, _encode_inline_request
+    from dualsense_bridge.web.server import (
+        _build_profiles_payload,
+        validate_profile_dict_strict,
+        validate_recording_dict_strict,
+    )
+
+    # Direct edge-branch coverage for server/http_utils/features validators
+    with pytest.raises(ValueError, match="at least"):
+        validate_safe_text("a", field_name="f", min_len=3)
+    with pytest.raises(ValueError, match="Unknown trigger field"):
+        validate_trigger_dict_strict({"mode": "off", "unknown_field": 1})
+    check_present_bools({}, ("missing_flag",))
+    with pytest.raises(ValueError, match="must not be null"):
+        validate_profile_dict_strict({"id": "p1", "name": "P", "left_trigger": None})
+    with pytest.raises(ValueError, match="must not be null"):
+        validate_profile_dict_strict({"id": "p1", "name": "P", "lightbar_rgb": None})
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        validate_recording_dict_strict({"name": "r1", "frames": ["not-a-dict"]})
+    with pytest.raises(ValueError, match="must be a list"):
+        validate_recording_dict_strict({"name": "r1", "frames": "bad"})
+    with pytest.raises(ValueError, match="Provide either"):
+        _encode_inline_request(ExportRecipeRequest.model_construct(profile_id=None))
+
+    async def _run() -> None:
+        async with _open_client(tmp_path) as (client, app, engine):
+            hdrs = await _auth_headers(client)
+            assert "catalog_status" not in _build_profiles_payload(engine, None)
+
+            # --- FW2 routes: happy paths, validation errors, 503 error paths ---
+            for get_path in (
+                "/api/hardware-deck",
+                "/api/power-guardian",
+                "/api/health-lab/summary",
+                "/api/health-lab/passport",
+                "/api/dsu/status",
+            ):
+                r_g = await client.get(get_path)
+                assert r_g.status == 200
+                body = await r_g.json()
+                assert body["ok"] is True and isinstance(body["data"], dict)
+
+            assert (
+                await client.post("/api/hardware-deck/config", json={"enabled": True}, headers=hdrs)
+            ).status == 200
+            assert (
+                await client.post(
+                    "/api/hardware-deck/config", json={"enabled": None}, headers=hdrs
+                )
+            ).status == 400
+            for ok_act in (
+                {"action": "toggle_mic_mute"},
+                {"action": "volume_up", "level": 0.1},
+                {"action": "set_volume", "level": 0.5},
+            ):
+                assert (
+                    await client.post("/api/hardware-deck/action", json=ok_act, headers=hdrs)
+                ).status == 200
+            for bad_act in (
+                {"action": "set_volume"},
+                {"action": "toggle_mic_mute", "level": 0.5},
+                {"action": "volume_up", "level": 0.0},
+            ):
+                assert (
+                    await client.post("/api/hardware-deck/action", json=bad_act, headers=hdrs)
+                ).status == 400
+
+            assert (
+                await client.post(
+                    "/api/power-guardian/config",
+                    json={"battery_fuel_bar_enabled": True, "auto_bt_disconnect_minutes": 0},
+                    headers=hdrs,
+                )
+            ).status == 200
+            assert (
+                await client.post(
+                    "/api/power-guardian/config",
+                    json={"auto_bt_disconnect_minutes": 3},
+                    headers=hdrs,
+                )
+            ).status == 400
+            assert (
+                await client.post("/api/power-guardian/disconnect-bt", json={}, headers=hdrs)
+            ).status == 200
+            assert (
+                await client.post(
+                    "/api/power-guardian/disconnect-bt", json={"extra": 1}, headers=hdrs
+                )
+            ).status == 400
+
+            assert (
+                await client.post(
+                    "/api/led-effects/config", json={"mode": "battery", "brightness": 0.8},
+                    headers=hdrs,
+                )
+            ).status == 200
+            assert (
+                await client.post("/api/led-effects/config", json={"mode": None}, headers=hdrs)
+            ).status == 400
+
+            assert (
+                await client.post("/api/health-lab/reset", json={}, headers=hdrs)
+            ).status == 200
+            assert (
+                await client.post("/api/health-lab/reset", json={"x": 1}, headers=hdrs)
+            ).status == 400
+            assert (
+                await client.post(
+                    "/api/health-lab/actuator-bench", json={"step": "rumble_left"}, headers=hdrs
+                )
+            ).status == 200
+            assert (
+                await client.post(
+                    "/api/health-lab/actuator-bench", json={"step": "bad_step"}, headers=hdrs
+                )
+            ).status == 400
+
+            dsu_port = _find_free_port(udp=True)
+            assert (
+                await client.post(
+                    "/api/dsu/start", json={"host": "localhost", "port": dsu_port}, headers=hdrs
+                )
+            ).status == 200
+            assert (await client.post("/api/dsu/stop", json={}, headers=hdrs)).status == 200
+            assert (await client.post("/api/dsu/stop", json={"x": 1}, headers=hdrs)).status == 400
+            for bad_dsu in (
+                {"host": "::1%eth0", "port": dsu_port},
+                {"host": "not_an_ip", "port": dsu_port},
+                {"host": "8.8.8.8", "port": dsu_port},
+                {"host": "127.0.0.1", "port": 3240},
+            ):
+                assert (
+                    await client.post("/api/dsu/start", json=bad_dsu, headers=hdrs)
+                ).status == 400
+
+            # FW2 503 error paths
+            fw2_503_cases: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
+                (
+                    "POST", "/api/hardware-deck/config",
+                    "update_hardware_deck_config", {"enabled": True},
+                ),
+                (
+                    "POST", "/api/hardware-deck/action",
+                    "execute_hardware_deck_action", {"action": "toggle_mic_mute"},
+                ),
+                (
+                    "POST", "/api/power-guardian/config",
+                    "update_power_guardian_config", {"enabled": True},
+                ),
+                ("POST", "/api/power-guardian/disconnect-bt", "disconnect_bluetooth", {}),
+                (
+                    "POST", "/api/led-effects/config",
+                    "update_led_effects_config", {"mode": "battery"},
+                ),
+                ("POST", "/api/health-lab/reset", "reset_health_lab", {}),
+                (
+                    "POST", "/api/health-lab/actuator-bench",
+                    "apply_actuator_bench", {"step": "rumble_left"},
+                ),
+                ("GET", "/api/health-lab/passport", "export_health_passport", {}),
+            )
+            for method, path, attr, body in fw2_503_cases:
+                with patch.object(engine, attr, side_effect=OSError("hw err")):
+                    if method == "GET":
+                        assert (await client.get(path)).status == 503
+                    else:
+                        assert (await client.post(path, json=body, headers=hdrs)).status == 503
+            with patch.object(engine, "start_dsu", new=AsyncMock(side_effect=OSError("bind"))):
+                assert (
+                    await client.post(
+                        "/api/dsu/start", json={"host": "127.0.0.1", "port": dsu_port}, headers=hdrs
+                    )
+                ).status == 503
+            with patch.object(engine, "stop_dsu", new=AsyncMock(side_effect=RuntimeError("dsu"))):
+                assert (await client.post("/api/dsu/stop", json={}, headers=hdrs)).status == 503
+
+            # --- FW3 routes: happy paths, validation errors, 404 & 503 error paths ---
+            for get_path in (
+                "/api/audio/processes",
+                "/api/trigger-detents",
+                "/api/wiretap/events",
+                "/api/wiretap/events?channel=hid_diff&since_seq=0&limit=10",
+                "/api/controllers",
+            ):
+                r_g = await client.get(get_path)
+                assert r_g.status == 200 and (await r_g.json())["ok"] is True
+
+            for bad_wt in (
+                "?unknown=1",
+                "?channel=hid_diff&channel=hid_diff",
+                "?channel=bad_ch",
+                "?since_seq=abc",
+                "?limit=0",
+                "?limit=999",
+            ):
+                assert (await client.get(f"/api/wiretap/events{bad_wt}")).status == 400
+
+            assert (
+                await client.post(
+                    "/api/audio/process-loopback",
+                    json={"target_pid": None, "include_tree": True},
+                    headers=hdrs,
+                )
+            ).status == 200
+            with patch.object(
+                engine,
+                "configure_process_loopback",
+                side_effect=ProcessLoopbackUnsupportedError("win10"),
+            ):
+                assert (
+                    await client.post(
+                        "/api/audio/process-loopback",
+                        json={"target_pid": 1234, "include_tree": False},
+                        headers=hdrs,
+                    )
+                ).status == 400
+
+            assert (
+                await client.post(
+                    "/api/trigger-detents/config",
+                    json={"enabled": True, "detent_positions": [64, 128, 192]},
+                    headers=hdrs,
+                )
+            ).status == 200
+            bad_det_cases: tuple[dict[str, Any], ...] = (
+                {"enabled": None},
+                {"detent_positions": []},
+                {"detent_positions": [5]},
+                {"detent_positions": [64, 70]},
+            )
+            for bad_det in bad_det_cases:
+                assert (
+                    await client.post("/api/trigger-detents/config", json=bad_det, headers=hdrs)
+                ).status == 400
+
+            assert (
+                await client.post("/api/wiretap/config", json={"enabled": True}, headers=hdrs)
+            ).status == 200
+            assert (
+                await client.post("/api/wiretap/config", json={"enabled": "yes"}, headers=hdrs)
+            ).status == 400
+            assert (await client.post("/api/wiretap/clear", json={}, headers=hdrs)).status == 200
+            assert (
+                await client.post("/api/wiretap/clear", json={"x": 1}, headers=hdrs)
+            ).status == 400
+
+            assert (await client.post("/api/controllers/scan", json={}, headers=hdrs)).status == 200
+            assert (
+                await client.post("/api/controllers/scan", json={"x": 1}, headers=hdrs)
+            ).status == 400
+            assert (
+                await client.post("/api/controllers/active-slot", json={"slot_id": 0}, headers=hdrs)
+            ).status == 200
+            assert (
+                await client.post("/api/controllers/active-slot", json={"slot_id": 9}, headers=hdrs)
+            ).status == 400
+            assert (
+                await client.post(
+                    "/api/controllers/slot-profile",
+                    json={"slot_id": 0, "profile_id": "default"},
+                    headers=hdrs,
+                )
+            ).status == 200
+            assert (
+                await client.post(
+                    "/api/controllers/slot-profile",
+                    json={"slot_id": 0, "profile_id": "no_such_profile"},
+                    headers=hdrs,
+                )
+            ).status == 404
+            assert (
+                await client.post(
+                    "/api/controllers/slot-profile",
+                    json={"slot_id": 0, "profile_id": "   "},
+                    headers=hdrs,
+                )
+            ).status == 400
+
+            fw3_503_cases: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
+                ("GET", "/api/audio/processes", "list_audio_processes", {}),
+                (
+                    "POST", "/api/audio/process-loopback",
+                    "configure_process_loopback", {"target_pid": None},
+                ),
+                (
+                    "POST", "/api/trigger-detents/config",
+                    "update_trigger_detents_config", {"enabled": True},
+                ),
+                ("GET", "/api/wiretap/events", "get_wiretap_events", {}),
+                ("POST", "/api/wiretap/config", "set_wiretap_enabled", {"enabled": False}),
+                ("POST", "/api/wiretap/clear", "clear_wiretap", {}),
+                ("GET", "/api/controllers", "get_multi_pad_status", {}),
+                ("POST", "/api/controllers/scan", "scan_controllers", {}),
+                (
+                    "POST", "/api/controllers/active-slot",
+                    "set_active_controller_slot", {"slot_id": 0},
+                ),
+                (
+                    "POST", "/api/controllers/slot-profile",
+                    "select_controller_slot_profile", {"slot_id": 0, "profile_id": "default"},
+                ),
+            )
+            for method, path, attr, body in fw3_503_cases:
+                with patch.object(engine, attr, side_effect=OSError("fw3 io")):
+                    if method == "GET":
+                        assert (await client.get(path)).status == 503
+                    else:
+                        assert (await client.post(path, json=body, headers=hdrs)).status == 503
+
+            # --- Catalog routes: game & mod CRUD with all optional fields + error paths ---
+            mgr = app[APP_CATALOG_MANAGER_KEY]
+            assert (await client.get("/api/catalog/status")).status == 200
+            with patch.object(mgr, "get_status", side_effect=OSError("io")):
+                assert (await client.get("/api/catalog/status")).status == 503
+            assert (await client.post("/api/catalog/reset", json={}, headers=hdrs)).status == 200
+            assert (
+                await client.post("/api/catalog/reset", json={"bad": 1}, headers=hdrs)
+            ).status == 400
+            with patch.object(mgr, "reset_synced", side_effect=OSError("io")):
+                r_rst503 = await client.post("/api/catalog/reset", json={}, headers=hdrs)
+                assert r_rst503.status == 503
+
+            full_game = {
+                "id": "custom_game_1",
+                "title": "Custom Game One",
+                "exe_names": ["custom1.exe"],
+                "profile_id": "default",
+                "category": "action",
+                "native_dualsense_usb": True,
+                "native_dualsense_bt": False,
+                "passthrough_mode": "native_usb_yield",
+                "telemetry_source": "forza",
+                "recommended_mods": ["awalol_ds5dongle"],
+                "steam_app_id": 12345,
+                "notes": "Custom notes",
+            }
+            assert (
+                await client.post("/api/catalog/games", json=full_game, headers=hdrs)
+            ).status == 200
+            with patch.object(mgr, "upsert_user_game", side_effect=OSError("io")):
+                assert (
+                    await client.post("/api/catalog/games", json=full_game, headers=hdrs)
+                ).status == 503
+            assert (
+                await client.delete("/api/catalog/games/custom_game_1", headers=hdrs)
+            ).status == 200
+            assert (
+                await client.delete("/api/catalog/games/custom_game_1", headers=hdrs)
+            ).status == 404
+            assert (
+                await client.delete("/api/catalog/games/CON", headers=hdrs)
+            ).status == 400
+            with patch.object(mgr, "delete_user_game", side_effect=OSError("io")):
+                assert (
+                    await client.delete("/api/catalog/games/custom_game_1", headers=hdrs)
+                ).status == 503
+
+            full_mod = {
+                "id": "custom_mod_1",
+                "name": "Custom Mod One",
+                "tier": "github_release",
+                "category": "icons",
+                "repo": "owner/repo",
+                "version": "1.0.0",
+                "license": "MIT",
+                "trust": "community",
+                "bridge_mode": "direct_hid_yield",
+                "asset_type": "zip",
+                "release_api_url": "https://api.github.com/repos/owner/repo/releases/latest",
+                "page_url": "https://github.com/owner/repo",
+                "stars": 42,
+                "games": ["custom_game_1"],
+                "sha256_asset_pattern": "SHA256SUMS",
+                "pinned_sha256": "a" * 64,
+                "requires_manual_exec": False,
+                "notes": "Mod notes",
+            }
+            assert (
+                await client.post("/api/catalog/mods", json=full_mod, headers=hdrs)
+            ).status == 200
+            assert (
+                await client.post(
+                    "/api/catalog/mods", json={**full_mod, "id": "bad\x00id"}, headers=hdrs
+                )
+            ).status == 400
+            with patch.object(mgr, "upsert_user_mod", side_effect=OSError("io")):
+                assert (
+                    await client.post("/api/catalog/mods", json=full_mod, headers=hdrs)
+                ).status == 503
+            assert (
+                await client.delete("/api/catalog/mods/custom_mod_1", headers=hdrs)
+            ).status == 200
+            assert (
+                await client.delete("/api/catalog/mods/custom_mod_1", headers=hdrs)
+            ).status == 404
+            assert (
+                await client.delete("/api/catalog/mods/CON", headers=hdrs)
+            ).status == 400
+            with patch.object(mgr, "delete_user_mod", side_effect=OSError("io")):
+                assert (
+                    await client.delete("/api/catalog/mods/custom_mod_1", headers=hdrs)
+                ).status == 503
+
+    asyncio.run(_run())

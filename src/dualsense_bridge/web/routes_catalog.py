@@ -82,10 +82,11 @@ def _check_optional_catalog_id(data: dict[str, Any]) -> None:
     if "id" not in data:
         return
     raw_id = strict_str(data["id"], field_name="id")
+    if len(raw_id) > 64:
+        raise ValueError("id exceeds maximum length of 64")
     if any(is_disallowed_text_char(ch) for ch in raw_id):
         raise ValueError("id contains disallowed control, bidi, separator, or surrogate characters")
-    if raw_id.strip():
-        validate_catalog_id(raw_id, field_name="id")
+    data["id"] = validate_catalog_id(raw_id, field_name="id") if raw_id.strip() else ""
 
 
 def _check_game_optional_fields(data: dict[str, Any]) -> None:
@@ -167,12 +168,12 @@ async def _handle_catalog_sync(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     try:
         status = await manager.sync_from_github()
-    except (aiohttp.ClientError, UnicodeDecodeError):
+    except TimeoutError:
+        return error_json("Upstream catalog sync timed out", status=504)
+    except (aiohttp.ClientError, UnicodeDecodeError, ValidationError, ValueError):
         return error_json("Upstream catalog sync failed", status=502)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    except (ValidationError, ValueError) as exc:
-        return error_response_for(exc, status=400)
     return web.json_response({"ok": True, "data": status})
 
 

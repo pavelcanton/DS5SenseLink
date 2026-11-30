@@ -19,7 +19,7 @@ from aiohttp import http_exceptions, web, web_protocol
 from pydantic import BeforeValidator, ValidationError
 
 from dualsense_bridge.core.profiles import TriggerConfigModel
-from dualsense_bridge.paths import _is_symlink_or_reparse_point, _is_windows_reserved_filename
+from dualsense_bridge.paths import is_symlink_or_reparse_point, is_windows_reserved_filename
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ _DISALLOWED_TEXT_RE = re.compile(
 )
 _CSP_POLICY = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+    "connect-src 'self'; "
     "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'"
 )
 _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), hid=()"
@@ -88,20 +88,6 @@ _PAYLOAD_READ_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 _TRIGGER_ALLOWED_KEYS: frozenset[str] = frozenset(TriggerConfigModel.model_fields.keys())
-_PROFILE_REQ_INTS: tuple[str, ...] = ("player_leds", "mute_led")
-_PROFILE_OPT_INTS: tuple[str, ...] = (
-    "speaker_volume", "headphone_volume", "mic_volume", "audio_control",
-    "audio_control2", "led_brightness", "motor_power_reduction",
-)
-_PROFILE_ALLOWED_KEYS: frozenset[str] = frozenset({
-    "id", "name", "description", "left_trigger", "right_trigger",
-    "lightbar_rgb", "preserve_audio_haptics", *_PROFILE_REQ_INTS, *_PROFILE_OPT_INTS,
-})
-_RECORDING_ALLOWED_KEYS: frozenset[str] = frozenset({"name", "frames"})
-_RECORDING_FRAME_KEYS: frozenset[str] = frozenset({
-    "offset_ms", "left_trigger", "right_trigger",
-    "motor_left", "motor_right", "lightbar_rgb", "note",
-})
 
 
 class UnsupportedMediaTypeError(Exception):
@@ -110,6 +96,11 @@ class UnsupportedMediaTypeError(Exception):
 
 class PayloadTooLargeError(ValueError):
     """Raised when a JSON request body exceeds the maximum allowed byte cap (HTTP 413)."""
+
+
+def compat_ok_json(**fields: Any) -> web.Response:
+    """Return dual-envelope JSON supporting top-level keys and window.DSB.apiJson (data)."""
+    return web.json_response({"ok": True, **fields, "data": dict(fields)})
 
 
 def error_json(message: str, status: int = 400) -> web.Response:
@@ -223,6 +214,9 @@ def _is_local_origin(origin: str | None, request: web.Request) -> bool:
         or parsed.hostname not in LOOPBACK_HOSTS or not _is_local_host(parsed.netloc)
         or any((parsed.path, parsed.params, parsed.query, parsed.fragment))
     ):
+        return False
+    req_host = (request.url.host or "").lower()
+    if req_host and parsed.hostname != req_host:
         return False
     eff_port = origin_port if origin_port is not None else (443 if parsed.scheme == "https" else 80)
     server_port = _expected_server_port(request)
@@ -348,9 +342,15 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
     except (web_protocol.RequestPayloadError, aiohttp.ClientPayloadError):
         response = error_json("Invalid request body encoding", status=400)
     except web.HTTPException as exc:
-        _finalize_error_connection(request, exc)
-        _apply_security_headers(exc, is_api=is_api)
-        raise
+        if not is_api:
+            _finalize_error_connection(request, exc)
+            _apply_security_headers(exc, is_api=False)
+            raise
+        fallback = _scrub_paths(exc.reason) or "Request failed"
+        response = error_json(sanitize_error_message(exc, default=fallback), status=exc.status)
+        for hdr in ("Allow", "Retry-After"):
+            if hdr in exc.headers:
+                response.headers[hdr] = exc.headers[hdr]
     except Exception as exc:
         _LOGGER.warning(
             "Unhandled request error on %s %s: %s",
@@ -367,13 +367,13 @@ def safe_static_file_response(base_dir: pathlib.Path, filename: str) -> web.Stre
     if (
         not filename or any(tok in filename for tok in ("/", "\\", "..", "\x00", ":"))
         or any(is_disallowed_text_char(ch) for ch in filename)
-        or filename != filename.rstrip(" .") or _is_windows_reserved_filename(filename)
+        or filename != filename.rstrip(" .") or is_windows_reserved_filename(filename)
     ):
         return error_json("Requested resource not found", status=404)
     try:
         resolved_base = base_dir.resolve(strict=True)
         candidate = base_dir / filename
-        if _is_symlink_or_reparse_point(candidate):
+        if is_symlink_or_reparse_point(candidate):
             return error_json("Requested resource not found", status=404)
         resolved_target = candidate.resolve(strict=True)
         if (
@@ -644,11 +644,21 @@ def validate_catalog_id(raw_id: str, *, field_name: str = "id") -> str:
     """Validate a catalog game/mod ID against safe charset and Windows reserved device names."""
     text = validate_safe_text(raw_id, field_name=field_name, min_len=1, max_len=64)
     cleaned = text.strip()
-    if not _SAFE_CATALOG_ID_RE.match(cleaned) or _is_windows_reserved_filename(cleaned):
+    if not _SAFE_CATALOG_ID_RE.match(cleaned) or is_windows_reserved_filename(cleaned):
         raise ValueError(
             f"Invalid {field_name}: must match ^[a-zA-Z0-9_-]{{1,64}}$ and not be reserved"
         )
     return cleaned
+
+
+def reject_null_fields(data: Any) -> Any:
+    """Reject non-object payloads and explicit null field values in JSON patch models."""
+    if not isinstance(data, dict):
+        raise ValueError("JSON request body must be an object")
+    for key, item in data.items():
+        if item is None:
+            raise ValueError(f"{key} must not be null")
+    return data
 
 
 def reject_unknown_keys(data: dict[str, Any], allowed: frozenset[str], label: str) -> None:
@@ -686,59 +696,3 @@ def check_present_bools(data: dict[str, Any], keys: tuple[str, ...]) -> None:
     for key in keys:
         if key in data:
             strict_bool(data[key], field_name=key)
-
-
-def validate_profile_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
-    """Strictly pre-validate POST /api/profiles/save payloads before ProfileConfigModel."""
-    reject_unknown_keys(data, _PROFILE_ALLOWED_KEYS, "profile")
-    for key, lim in (("id", 48), ("name", 80)):
-        validate_safe_text(
-            data.get(key), field_name=key, min_len=1, max_len=lim, require_non_blank=True
-        )
-    if "description" in data:
-        validate_safe_text(data["description"], field_name="description", max_len=240)
-    for key in ("left_trigger", "right_trigger"):
-        if key in data:
-            if data[key] is None:
-                raise ValueError(f"{key} must not be null")
-            validate_trigger_dict_strict(data[key])
-    if "lightbar_rgb" in data:
-        if data["lightbar_rgb"] is None:
-            raise ValueError("lightbar_rgb must not be null")
-        validate_rgb_strict(data["lightbar_rgb"])
-    check_present_bools(data, ("preserve_audio_haptics",))
-    check_present_ints(data, _PROFILE_REQ_INTS, optional=False)
-    check_present_ints(data, _PROFILE_OPT_INTS, optional=True)
-    return data
-
-
-def _validate_recording_frame_dict(frame: Any, idx: int) -> None:
-    if not isinstance(frame, dict):
-        raise ValueError(f"frames[{idx}] must be a JSON object")
-    reject_unknown_keys(frame, _RECORDING_FRAME_KEYS, f"frames[{idx}]")
-    strict_int(frame.get("offset_ms"), field_name=f"frames[{idx}].offset_ms")
-    check_present_ints(frame, ("motor_left", "motor_right"), optional=False)
-    for key in ("left_trigger", "right_trigger"):
-        if key in frame:
-            if frame[key] is None:
-                raise ValueError(f"frames[{idx}].{key} must not be null")
-            validate_trigger_dict_strict(frame[key])
-    if "lightbar_rgb" in frame:
-        validate_rgb_strict(frame["lightbar_rgb"])
-    if "note" in frame:
-        validate_safe_text(frame["note"], field_name=f"frames[{idx}].note", max_len=240)
-
-
-def validate_recording_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
-    """Strictly pre-validate POST /api/recorder/import payloads before TriggerRecording."""
-    reject_unknown_keys(data, _RECORDING_ALLOWED_KEYS, "recording")
-    validate_safe_text(
-        data.get("name"), field_name="name", min_len=1, max_len=64, require_non_blank=True
-    )
-    if "frames" in data:
-        frames = data["frames"]
-        if not isinstance(frames, list) or len(frames) > 5000:
-            raise ValueError("frames must be a list of at most 5000 recording frames")
-        for idx, frame in enumerate(frames):
-            _validate_recording_frame_dict(frame, idx)
-    return data
