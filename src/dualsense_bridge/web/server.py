@@ -50,7 +50,7 @@ _PROFILE_OPT_INTS: tuple[str, ...] = (
 )
 _PROFILE_ALLOWED_KEYS: frozenset[str] = frozenset({
     "id", "name", "description", "left_trigger", "right_trigger",
-    "lightbar_rgb", "preserve_audio_haptics", *_PROFILE_REQ_INTS, *_PROFILE_OPT_INTS,
+    "lightbar_rgb", "preserve_audio_haptics", "haptics_dsp", *_PROFILE_REQ_INTS, *_PROFILE_OPT_INTS,
 })
 _RECORDING_ALLOWED_KEYS: frozenset[str] = frozenset({"name", "frames"})
 _RECORDING_FRAME_KEYS: frozenset[str] = frozenset({

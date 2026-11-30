@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -11,6 +10,10 @@ from typing import Any, TypeVar
 
 from dualsense_bridge.audio.endpoint_volume import AudioEndpointController
 from dualsense_bridge.core import power_guardian as _pg
+from dualsense_bridge.core._runtime._trigger_rules import (
+    LowBatteryHeartbeatPulse,
+    _validate_level_opt,
+)
 from dualsense_bridge.core.hardware_deck import HardwareControlDeck, HardwareDeckConfig
 from dualsense_bridge.core.health_bench import ControllerHealthBench, format_passport_markdown
 from dualsense_bridge.core.led_effects import DynamicLightbarConfig, DynamicLightbarController
@@ -50,20 +53,6 @@ class _Overlays:
 def _coerce_mute_led(raw: object) -> MuteLedMode | None:
     return (raw if isinstance(raw, MuteLedMode)
             else MuteLedMode(raw) if isinstance(raw, int) and not isinstance(raw, bool) else None)
-def _validate_level_opt(level: float | None, *, require: bool = False) -> float | None:
-    if level is None:
-        if require:
-            raise ValueError("level is required for set_volume")
-        return None
-    if isinstance(level, bool) or not isinstance(level, (int, float)):
-        raise ValueError(f"level must be numeric, got {type(level).__name__}")
-    try:
-        val = float(level)
-    except OverflowError as exc:
-        raise ValueError(f"level numeric value exceeds float range: {level!r}") from exc
-    if not math.isfinite(val) or not 0.0 <= val <= 1.0:
-        raise ValueError(f"level must be finite in [0.0, 1.0], got {level!r}")
-    return val
 def _parse_imu_calibration_safe(raw: bytes | None, *, mode: ConnectionMode) -> _cal.ImuCalibration:
     if raw is not None:
         try:
@@ -96,6 +85,7 @@ class Fw2RuntimeCoordinator:
             audio_endpoint, config=hardware_deck_config,
             on_cycle_profile=on_cycle_profile, on_toggle_live_haptics=on_toggle_live_haptics)
         self._power_guardian = _pg.PowerGuardian(config=power_guardian_config)
+        self._heartbeat = LowBatteryHeartbeatPulse()
         self._led_effects = DynamicLightbarController(config=led_effects_config)
         self._health_bench, self._bt_disconnect_ops = ControllerHealthBench(), bt_disconnect_ops
         self._raw_calib: tuple[bytes | None, ConnectionMode | None] = (None, None)
@@ -126,6 +116,7 @@ class Fw2RuntimeCoordinator:
     def on_enter_yield(self) -> None:
         self._hardware_deck.reset()
         self._power_guardian.reset()
+        self._heartbeat.reset()
         with self._lock:
             ov = self._ov
             ov.disarm, ov.mute_led, ov.eco_mpr_clear = False, None, ov.eco_mpr_clear or ov.eco
@@ -242,15 +233,17 @@ class Fw2RuntimeCoordinator:
             lb.rgb if lb else None, gen=gen, dk_ok=(dk is not None))
         if changed is None:
             return _NO_EFFECT
+        pc = self._power_guardian.config
+        hb = self._heartbeat.tick(
+            pg.low_battery_heartbeat_tier, now=now, yield_active=yield_active,
+            enabled=pc.enabled and pc.low_battery_heartbeat_enabled)
         bt = bool(pg.should_disconnect_bt and not is_mock and mac_address
                   and self._trigger_bt_disconnect_async(mac_address, expected_gen=gen))
-        return Fw2TickEffect((emit := bool(lb and lb.should_emit)) or changed, changed, emit, bt)
+        return Fw2TickEffect(
+            (emit := bool(lb and lb.should_emit)) or changed or hb, changed or hb, emit, bt)
     def apply_output_overlays(self, cmd: OutputCommand) -> OutputCommand:
         with self._lock:
             ov = self._ov
-            if not (ov.disarm or ov.eco or ov.eco_mpr_clear or ov.fuel is not None
-                    or ov.mute_led is not None or ov.rgb is not None):
-                return cmd
             disarm, eco, eco_clr, eco_mpr, eco_lb, fuel, mute_led = (
                 ov.disarm, ov.eco, ov.eco_mpr_clear, ov.eco_mpr, ov.eco_lb, ov.fuel, ov.mute_led)
             rgb = ov.rgb if ov.rgb and self._led_effects.config.mode != "static" else None
@@ -266,7 +259,7 @@ class Fw2RuntimeCoordinator:
         for k, v in (("player_leds", fuel), ("mute_led", mute_led), ("lightbar_rgb", rgb)):
             if v is not None:
                 upd[k] = v
-        return replace(cmd, **upd) if upd else cmd
+        return self._heartbeat.apply_overlay(replace(cmd, **upd) if upd else cmd)
     def on_output_flushed(self, sent_cmd: OutputCommand) -> bool:
         with self._lock:
             if not self._ov.eco and self._ov.eco_mpr_clear and sent_cmd.motor_power_reduction == 0:
@@ -314,10 +307,13 @@ class Fw2RuntimeCoordinator:
         with self._lock:
             lb = self._last_bt_disconnect
         st["last_bt_disconnect"] = dict(lb) if lb else None
+        st["heartbeat"] = self._heartbeat.get_status()
         return st
     def update_power_guardian_config(self, patch: Mapping[str, Any]) -> tuple[_Dict, bool]:
         st = self._power_guardian.update_config(patch)
         c, last_dec = self._power_guardian.config, st.get("last_decision")
+        hb_on = c.enabled and c.low_battery_heartbeat_enabled
+        hb_clr = False if hb_on else self._heartbeat.reset()
         with self._lock:
             ov, before = self._ov, replace(self._ov)
             if not (c.enabled and c.idle_trigger_disarm_enabled):
@@ -329,8 +325,9 @@ class Fw2RuntimeCoordinator:
                 ov.fuel = None
             elif isinstance(last_dec, Mapping) and isinstance(last_dec.get("battery_percent"), int):
                 ov.fuel = _pg.battery_percent_to_fuel_bar(int(last_dec["battery_percent"]))
-            changed, lb = ov != before, self._last_bt_disconnect
+            changed, lb = (ov != before) or hb_clr, self._last_bt_disconnect
         st["last_bt_disconnect"] = dict(lb) if lb else None
+        st["heartbeat"] = self._heartbeat.get_status()
         return st, changed
     def disconnect_bluetooth(self, mac_address: str, *, connection_mode: ConnectionMode,
                              connected: bool) -> _Dict:

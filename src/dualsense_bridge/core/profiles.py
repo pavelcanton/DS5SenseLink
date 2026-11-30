@@ -16,6 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from dualsense_bridge.audio.haptics import HapticsConfig, HapticsMode
 from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_text as _guard_atomic_write_text,
 )
@@ -197,6 +198,54 @@ class TriggerConfigModel(BaseModel):
         )
 
 
+def _validate_opt_finite_float(name: str, value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric or None, got {type(value).__name__}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return val
+
+
+class HapticsDspOverrideModel(BaseModel):
+    """Optional per-profile override of existing HapticsConfig fields (0% extra audio CPU)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    crossover_hz: float | None = Field(default=None, ge=40.0, le=500.0)
+    haptics_gain: float | None = Field(default=None, ge=0.0, le=4.0)
+    speaker_passthrough_gain: float | None = Field(default=None, ge=0.0, le=16.0)
+    rumble_vcm_gain: float | None = Field(default=None, ge=0.0, le=16.0)
+    audio_to_haptics_enabled: bool | None = None
+    rumble_to_vcm_enabled: bool | None = None
+    haptics_mode: HapticsMode | None = None
+    center_duck_strength: float | None = Field(default=None, ge=0.0, le=1.0)
+    transient_boost: float | None = Field(default=None, ge=0.0, le=2.0)
+
+    @field_validator(
+        "crossover_hz", "haptics_gain", "speaker_passthrough_gain",
+        "rumble_vcm_gain", "center_duck_strength", "transient_boost",
+        mode="before",
+    )
+    @classmethod
+    def _val_opt_float(cls, value: object) -> float | None:
+        return _validate_opt_finite_float("Haptics DSP field", value)
+
+    @field_validator("audio_to_haptics_enabled", "rumble_to_vcm_enabled", mode="before")
+    @classmethod
+    def _val_opt_bool(cls, value: object) -> bool | None:
+        if value is not None and type(value) is not bool:
+            raise ValueError(f"Boolean DSP field must be bool or None, got {type(value).__name__}")
+        return value
+
+    def apply_to(self, base: HapticsConfig) -> HapticsConfig:
+        """Return a validated HapticsConfig overlaying only non-None fields onto base."""
+        updates = self.model_dump(exclude_none=True)
+        return replace(base, **updates) if updates else base
+
+
 class ProfileConfigModel(BaseModel):
     """Immutable controller profile configuration."""
 
@@ -218,6 +267,7 @@ class ProfileConfigModel(BaseModel):
     audio_control2: int | None = Field(default=None, ge=0, le=255)
     led_brightness: int | None = Field(default=None, ge=0, le=2)
     motor_power_reduction: int | None = Field(default=None, ge=0, le=255)
+    haptics_dsp: HapticsDspOverrideModel | None = None
 
     @field_validator("id")
     @classmethod

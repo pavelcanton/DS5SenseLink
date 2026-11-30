@@ -117,6 +117,7 @@ class DualSenseWorkbenchEngine(
         self._step_resolved: _ResArb | None = None
         self._motors_active = self._running = self._stopping = False
         self._tx_count, self._default_profile_id = 0, "default"
+        self._haptics_baseline: HapticsConfig | None = None
         self._loop_task: asyncio.Task[None] | None = None
         self._lifecycle_lock, self._active_hotplug_cancels = asyncio.Lock(), set[threading.Event]()
         self._async_flusher, self._fast_hid_pump = (
@@ -469,6 +470,7 @@ class DualSenseWorkbenchEngine(
             )
             self._default_profile_id = profile.id
             self._fw3.sync_primary_slot_profile(profile.id)
+            self._sync_profile_haptics_dsp(profile)
         self.flush_output(now=ts, note=f"profile:{profile.id}")
         return profile
     def save_custom_profile(self, profile: ProfileConfigModel) -> ProfileConfigModel:
@@ -478,6 +480,7 @@ class DualSenseWorkbenchEngine(
         if self._policy.set_auto_profile_enabled(enabled):
             self._flush_output_safe(note="auto_profile_disabled")
     def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig:
+        self._haptics_baseline = None
         updated = self._audio.update_haptics_config(config)
         self._live_haptics.update_config(updated)
         return updated

@@ -282,10 +282,97 @@ class _TriggerRulesEngineMixin:
         return status
 
 
+class LowBatteryHeartbeatPulse:
+    """Gentle one-shot double tactile heartbeat pulse on 10%/5% battery crossings (0% audio CPU)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._start_ts: float | None = None
+        self._active_tier: int | None = None
+        self._pulse_active: bool = False
+        self._pulses_triggered: int = 0
+        self._last_tier: int | None = None
+
+    def reset(self) -> bool:
+        with self._lock:
+            was = self._pulse_active
+            self._start_ts = self._active_tier = None
+            self._pulse_active = False
+            return was
+
+    def tick(
+        self,
+        triggered_tier: int | None,
+        *,
+        now: float | None = None,
+        yield_active: bool = False,
+        enabled: bool = True,
+    ) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            prev = self._pulse_active
+            if yield_active or not enabled:
+                self._start_ts = self._active_tier = None
+                self._pulse_active = False
+                return prev
+            if triggered_tier in (5, 10):
+                self._start_ts, self._active_tier = ts, triggered_tier
+                self._last_tier = triggered_tier
+                self._pulses_triggered += 1
+            if self._start_ts is None:
+                self._pulse_active = False
+                return prev
+            dt = ts - self._start_ts
+            if dt < 0.0 or dt >= 0.36:
+                self._start_ts = self._active_tier = None
+                self._pulse_active = False
+            else:
+                self._pulse_active = (dt < 0.12) or (0.24 <= dt < 0.36)
+            return self._pulse_active != prev
+
+    def apply_overlay(self, cmd: OutputCommand) -> OutputCommand:
+        with self._lock:
+            if not self._pulse_active or self._active_tier is None:
+                return cmd
+            ml, mr = (96, 128) if self._active_tier == 5 else (64, 96)
+        if cmd.motor_left > 0 or cmd.motor_right > 0:
+            return cmd
+        return replace(
+            cmd, motor_left=ml, motor_right=mr, enable_rumble=True, preserve_audio_haptics=True
+        )
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active": self._pulse_active,
+                "active_tier": self._active_tier,
+                "last_tier": self._last_tier,
+                "pulses_triggered": self._pulses_triggered,
+            }
+
+
+def _validate_level_opt(level: float | None, *, require: bool = False) -> float | None:
+    if level is None:
+        if require:
+            raise ValueError("level is required for set_volume")
+        return None
+    if isinstance(level, bool) or not isinstance(level, (int, float)):
+        raise ValueError(f"level must be numeric, got {type(level).__name__}")
+    try:
+        val = float(level)
+    except OverflowError as exc:
+        raise ValueError(f"level numeric value exceeds float range: {level!r}") from exc
+    if not math.isfinite(val) or not 0.0 <= val <= 1.0:
+        raise ValueError(f"level must be finite in [0.0, 1.0], got {level!r}")
+    return val
+
+
 __all__ = [
     "DisarmedR2Mode",
+    "LowBatteryHeartbeatPulse",
     "ReactiveTriggerConfig",
     "ReactiveTriggerEngine",
     "ReactiveTriggerStep",
     "_TriggerRulesEngineMixin",
+    "_validate_level_opt",
 ]

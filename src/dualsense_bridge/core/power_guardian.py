@@ -37,6 +37,7 @@ _CONFIG_KEYS: frozenset[str] = frozenset({
     "enabled", "idle_trigger_disarm_enabled", "idle_disarm_seconds",
     "auto_eco_throttle_enabled", "eco_battery_threshold_pct", "eco_hysteresis_pct",
     "eco_motor_power_reduction", "battery_fuel_bar_enabled", "auto_bt_disconnect_minutes",
+    "low_battery_heartbeat_enabled",
 })
 
 
@@ -115,10 +116,11 @@ class PowerGuardianConfig:
     eco_motor_power_reduction: int = 0x44
     battery_fuel_bar_enabled: bool = False
     auto_bt_disconnect_minutes: int = 0
+    low_battery_heartbeat_enabled: bool = True
 
     def __post_init__(self) -> None:
         for f in ("enabled", "idle_trigger_disarm_enabled", "auto_eco_throttle_enabled",
-                  "battery_fuel_bar_enabled"):
+                  "battery_fuel_bar_enabled", "low_battery_heartbeat_enabled"):
             _require_bool(f, getattr(self, f))
         idle = _require_finite_float("idle_disarm_seconds", self.idle_disarm_seconds)
         if not 10.0 <= idle <= 7200.0:
@@ -135,15 +137,15 @@ class PowerGuardianConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "enabled": self.enabled,
+            "enabled": self.enabled, "idle_disarm_seconds": self.idle_disarm_seconds,
             "idle_trigger_disarm_enabled": self.idle_trigger_disarm_enabled,
-            "idle_disarm_seconds": self.idle_disarm_seconds,
             "auto_eco_throttle_enabled": self.auto_eco_throttle_enabled,
             "eco_battery_threshold_pct": self.eco_battery_threshold_pct,
             "eco_hysteresis_pct": self.eco_hysteresis_pct,
             "eco_motor_power_reduction": self.eco_motor_power_reduction,
             "battery_fuel_bar_enabled": self.battery_fuel_bar_enabled,
             "auto_bt_disconnect_minutes": self.auto_bt_disconnect_minutes,
+            "low_battery_heartbeat_enabled": self.low_battery_heartbeat_enabled,
         }
 
     def with_patch(self, patch: Mapping[str, Any]) -> PowerGuardianConfig:
@@ -169,6 +171,7 @@ class PowerGuardianDecision:
     should_disconnect_bt: bool
     battery_percent: int
     battery_status: BatteryStatus
+    low_battery_heartbeat_tier: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         lb = self.led_brightness
@@ -180,27 +183,22 @@ class PowerGuardianDecision:
             "player_leds_fuel_bar": self.player_leds_fuel_bar,
             "should_disconnect_bt": self.should_disconnect_bt,
             "battery_percent": self.battery_percent, "battery_status": self.battery_status,
+            "low_battery_heartbeat_tier": self.low_battery_heartbeat_tier,
         }
 
 
 _Anchor = tuple[
     tuple[int, int, int, int], tuple[int, int], tuple[int, int, int, int], TouchPoint, TouchPoint
 ]
-
-
 def _snapshot_anchor(s: InputState) -> _Anchor:
     return ((s.lx, s.ly, s.rx, s.ry), (s.l2, s.r2),
             (s.dpad, s.buttons_0, s.buttons_1, s.buttons_2), s.touch_0, s.touch_1)
-
-
 def _touch_changed(prev: TouchPoint, cur: TouchPoint) -> bool:
     if prev is cur:
         return False
     return cur.active != prev.active or (
         cur.active and (cur.contact_id != prev.contact_id or cur.x != prev.x or cur.y != prev.y)
     )
-
-
 def _detect_activity(anchor: _Anchor, s: InputState) -> bool:
     (lx, ly, rx, ry), (l2, r2), (dp, b0, b1, b2), t0, t1 = anchor
     if (abs(s.lx - lx) >= _STICK_DELTA or abs(s.ly - ly) >= _STICK_DELTA
@@ -209,8 +207,6 @@ def _detect_activity(anchor: _Anchor, s: InputState) -> bool:
             or s.dpad != dp or s.buttons_0 != b0 or s.buttons_1 != b1 or s.buttons_2 != b2):
         return True
     return _touch_changed(t0, s.touch_0) or _touch_changed(t1, s.touch_1)
-
-
 class PowerGuardian:
     """Thread-safe power guardian for idle disarm, BT eco hysteresis, fuel bar, and idle BT off."""
     def __init__(self, config: PowerGuardianConfig | None = None) -> None:
@@ -221,6 +217,7 @@ class PowerGuardian:
         self._anchor: _Anchor | None = None
         self._last_activity_ts: float | None = None
         self._eco_active, self._bt_disconnect_emitted = False, False
+        self._hb_10, self._hb_5 = False, False
         self._last_decision: PowerGuardianDecision | None = None
     @property
     def config(self) -> PowerGuardianConfig:
@@ -229,7 +226,7 @@ class PowerGuardian:
     def reset(self) -> None:
         with self._lock:
             self._anchor = self._last_activity_ts = self._last_decision = None
-            self._eco_active = self._bt_disconnect_emitted = False
+            self._eco_active = self._bt_disconnect_emitted = self._hb_10 = self._hb_5 = False
     def _status_locked(self) -> dict[str, Any]:
         last = self._last_decision.to_dict() if self._last_decision is not None else None
         return {"config": self._config.to_dict(), "eco_active": self._eco_active,
@@ -271,6 +268,26 @@ class PowerGuardian:
         elif self._eco_active and pct >= cfg.eco_battery_threshold_pct + cfg.eco_hysteresis_pct:
             self._eco_active = False
         return self._eco_active
+    def _update_heartbeat_locked(self, cfg: PowerGuardianConfig, state: InputState) -> int | None:
+        if not cfg.low_battery_heartbeat_enabled:
+            return None
+        if state.battery_status in ("charging", "full"):
+            self._hb_10 = self._hb_5 = False
+            return None
+        if state.battery_status != "discharging":
+            return None
+        pct = state.battery_percent
+        if pct >= 15:
+            self._hb_10 = False
+        if pct >= 10:
+            self._hb_5 = False
+        if pct <= 5 and not self._hb_5:
+            self._hb_5 = self._hb_10 = True
+            return 5
+        if pct <= 10 and not self._hb_10:
+            self._hb_10 = True
+            return 10
+        return None
     def _evaluate_enabled_locked(
         self, state: InputState, is_bt: bool, ts: float,
     ) -> PowerGuardianDecision:
@@ -280,6 +297,7 @@ class PowerGuardian:
             self._bt_disconnect_emitted = False
         disarm = cfg.idle_trigger_disarm_enabled and idle_s >= cfg.idle_disarm_seconds
         eco = self._update_eco_locked(cfg, is_bt, state)
+        hb_tier = self._update_heartbeat_locked(cfg, state)
         fuel = battery_percent_to_fuel_bar(pct) if cfg.battery_fuel_bar_enabled else None
         mins = cfg.auto_bt_disconnect_minutes
         disc = mins > 0 and is_bt and idle_s >= mins * 60.0 and not self._bt_disconnect_emitted
@@ -287,7 +305,7 @@ class PowerGuardian:
             self._bt_disconnect_emitted = True
         return PowerGuardianDecision(
             idle_s, user_active, disarm, eco, cfg.eco_motor_power_reduction if eco else None,
-            LedBrightness.LOW if eco else None, fuel, disc, pct, state.battery_status,
+            LedBrightness.LOW if eco else None, fuel, disc, pct, state.battery_status, hb_tier,
         )
     def evaluate(
         self, state: InputState, *, connection_mode: ConnectionMode,
@@ -303,10 +321,10 @@ class PowerGuardian:
             ts = time.monotonic() if explicit_ts is None else explicit_ts
             if not connected or not self._config.enabled:
                 self._anchor = self._last_activity_ts = None
-                self._eco_active = self._bt_disconnect_emitted = False
+                self._eco_active = self._bt_disconnect_emitted = self._hb_10 = self._hb_5 = False
                 decision = PowerGuardianDecision(
                     0.0, False, False, False, None, None, None, False,
-                    state.battery_percent, state.battery_status,
+                    state.battery_percent, state.battery_status, None,
                 )
             else:
                 decision = self._evaluate_enabled_locked(state, conn == "bluetooth", ts)
@@ -321,26 +339,19 @@ class BtDisconnectResult:
     radios_tried: int
     error_code: int
     message: str
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok, "masked_mac": self.masked_mac, "radios_tried": self.radios_tried,
             "error_code": self.error_code, "message": self.message,
         }
-
-
 class BtDisconnectOps(Protocol):
     def find_first_radio(self) -> tuple[int | None, int | None, int]: ...
     def find_next_radio(self, find_handle: int) -> tuple[int | None, int]: ...
     def find_radio_close(self, find_handle: int) -> None: ...
     def disconnect_acl(self, radio_handle: int, bth_addr: int) -> tuple[bool, int]: ...
     def close_handle(self, handle: int) -> None: ...
-
-
 class _BluetoothFindRadioParams(ctypes.Structure):
     _fields_ = [("dwSize", ctypes.c_uint32)]
-
-
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 
 
@@ -446,28 +457,23 @@ def disconnect_bluetooth_device(
     try:
         bth_addr = parse_bth_addr(mac_address)
     except ValueError:
-        return BtDisconnectResult(
-            False, masked, 0, _ERR_INVALID_PARAM, f"Invalid Bluetooth MAC address ({masked})"
-        )
+        msg = f"Invalid Bluetooth MAC address ({masked})"
+        return BtDisconnectResult(False, masked, 0, _ERR_INVALID_PARAM, msg)
     active_ops = ops
     if active_ops is None:
         if sys.platform != "win32":
-            return BtDisconnectResult(
-                False, masked, 0, _ERR_NOT_SUPPORTED, "Bluetooth ACL disconnect requires Windows"
-            )
+            msg = "Bluetooth ACL disconnect requires Windows"
+            return BtDisconnectResult(False, masked, 0, _ERR_NOT_SUPPORTED, msg)
         try:
             active_ops = Win32BtDisconnectOps.from_system()
         except (OSError, AttributeError):
-            return BtDisconnectResult(
-                False, masked, 0, _ERR_MOD_NOT_FOUND, "Windows Bluetooth radio API unavailable"
-            )
+            msg = "Windows Bluetooth radio API unavailable"
+            return BtDisconnectResult(False, masked, 0, _ERR_MOD_NOT_FOUND, msg)
     raw_find, raw_radio, first_err = active_ops.find_first_radio()
     find_h, radio_h = _valid_handle(raw_find), _valid_handle(raw_radio)
     if find_h is None:
         if radio_h is not None:
             active_ops.close_handle(radio_h)
-        return BtDisconnectResult(
-            False, masked, 0, first_err,
-            f"No Bluetooth radio found for {masked} (error {first_err})",
-        )
+        msg = f"No Bluetooth radio found for {masked} (error {first_err})"
+        return BtDisconnectResult(False, masked, 0, first_err, msg)
     return _disconnect_over_radios(active_ops, bth_addr, masked, find_h, radio_h)

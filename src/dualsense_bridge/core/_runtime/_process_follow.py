@@ -402,9 +402,12 @@ class ProcessLoopbackAutoFollower:
 class _FollowEngineHost(Protocol):
     _detector: Any
     _policy: Any
+    _profiles: Any
+    _default_profile_id: str
     _fw3: Any
     _audio: Any
     _live_haptics: Any
+    _haptics_baseline: Any
 
     @property
     def is_mock(self) -> bool: ...
@@ -474,9 +477,35 @@ class _ProcessFollowEngineMixin:
                 exe, game, connection_mode=self.effective_connection_mode,
                 now=now, defer_speaker_mute=defer_speaker_mute,
             )
+            if changed:
+                _sync_game_profile_haptics(self, game)
         if need_follow:
             _apply_auto_follow_step(self, fg, game, now=now)
         return changed, needs_mute
+
+    def _sync_profile_haptics_dsp(self: _FollowEngineHost, profile: Any) -> None:
+        override = getattr(profile, "haptics_dsp", None)
+        if override is not None:
+            if self._haptics_baseline is None:
+                self._haptics_baseline = self._audio.haptics_config
+            target = override.apply_to(self._haptics_baseline)
+            updated = self._audio.update_haptics_config(target)
+            self._live_haptics.update_config(updated)
+        elif self._haptics_baseline is not None:
+            restored = self._audio.update_haptics_config(self._haptics_baseline)
+            self._haptics_baseline = None
+            self._live_haptics.update_config(restored)
+
+
+def _sync_game_profile_haptics(host: _FollowEngineHost, game: GameMetadata | None) -> None:
+    prof_id = (
+        game.profile_id
+        if (game is not None and not host._policy.yield_active)
+        else host._default_profile_id
+    )
+    with contextlib.suppress(KeyError, ValueError):
+        prof = host._profiles.get(prof_id)
+        _ProcessFollowEngineMixin._sync_profile_haptics_dsp(host, prof)
 
 
 __all__ = [

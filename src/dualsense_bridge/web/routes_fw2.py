@@ -117,6 +117,7 @@ class PowerGuardianConfigPatchRequest(BaseModel):
     eco_motor_power_reduction: StrictOptInt = Field(default=None, ge=0, le=255)
     battery_fuel_bar_enabled: StrictOptBool = None
     auto_bt_disconnect_minutes: StrictOptInt = Field(default=None, ge=0, le=180)
+    low_battery_heartbeat_enabled: StrictOptBool = None
 
     @model_validator(mode="before")
     @classmethod
