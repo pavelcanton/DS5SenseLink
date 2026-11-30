@@ -13,6 +13,7 @@ import os
 import pathlib
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -1447,3 +1448,401 @@ def test_v06_e2e_novice_to_pro_live_edge_journey(tmp_path: pathlib.Path) -> None
             ctx.close()
         finally:
             browser.close()
+
+
+
+# =============================================================================
+# 4. Supreme Court P1 Regressions: JS Nexus Matcher & ModInstaller Update Races
+# =============================================================================
+
+
+@pytest.mark.unit
+def test_v06_regression_js_nexus_matcher_parity_and_explicit_dropdown_priority() -> None:
+    """P1-1: easy_games_ui.js Nexus matcher mirrors Python tail parser & honors explicit select."""
+    cat = ModCatalog()
+    smart_mods = [
+        {
+            "id": m.id,
+            "name": m.name,
+            "tier": "tier2_nexus" if m.tier == "nexusmods" else "tier1_auto",
+            "catalog_tier": m.tier,
+            "page_url": m.page_url,
+        }
+        for m in cat.list_entries()
+    ]
+    cases = [
+        ("RandomMod-10-1-0.zip", None),
+        ("Patch-11-2-0.zip", None),
+        ("SomeMod-66-1-0.zip", None),
+        ("OtherMod-41-1-0.zip", None),
+        ("Cyberpunk-2077-DualSense-4156-1-0-1700000000.zip", "nexus_cp2077_4156"),
+        ("RDR2-PS-Icons-660-1-0.zip", "nexus_rdr2_ps_icons"),
+        ("DualSense-660-4156-1-0.zip", None),
+        ("Evil\u202eMod-660-1-0.zip", None),
+        ("Bad\x00Mod-660-1-0.zip", None),
+        ("NotAZip-660-1-0.rar", None),
+        (("A" * 510) + "-660-1-0.zip", None),
+    ]
+    for fname, expected in cases:
+        assert match_nexus_mod_id_from_filename(fname, cat) == expected
+
+    js_path = REPO_ROOT / "src" / "dualsense_bridge" / "web" / "static" / "easy_games_ui.js"
+    payload = json.dumps({"jsPath": str(js_path), "mods": smart_mods, "cases": cases})
+    node_script = r"""
+const fs = require("fs"), vm = require("vm");
+const data = JSON.parse(fs.readFileSync(0, "utf8"));
+const byId = new Map();
+function mkNode(tag) {
+  const ls = new Map(), attrs = new Map(), cls = new Set();
+  const n = {
+    tagName: String(tag).toUpperCase(), children: [], value: "", textContent: "",
+    className: "", checked: false, disabled: false, hidden: false, files: [],
+    classList: {
+      add: (c) => cls.add(c), remove: (c) => cls.delete(c),
+      toggle: (c, f) => {
+        const on = f === undefined ? !cls.has(c) : Boolean(f);
+        if (on) cls.add(c); else cls.delete(c);
+        return on;
+      },
+      contains: (c) => cls.has(c),
+    },
+    setAttribute: (k, v) => { attrs.set(k, String(v)); if (k === "id") byId.set(String(v), n); },
+    getAttribute: (k) => attrs.get(k) ?? null,
+    append: (...ks) => {
+      ks.forEach((c) => {
+        n.children.push(c);
+        if (n.tagName === "SELECT" && !n.value && c && c.value) n.value = c.value;
+      });
+    },
+    replaceChildren: (...ks) => {
+      n.children = [];
+      if (n.tagName === "SELECT") n.value = "";
+      n.append(...ks);
+    },
+    addEventListener: (ev, fn) => { const a = ls.get(ev) || []; a.push(fn); ls.set(ev, a); },
+    _emit: (ev, e = {}) => (ls.get(ev) || []).forEach((fn) => fn(e)),
+  };
+  return n;
+}
+const uploads = [];
+class FakeFormData {
+  constructor() { this.fields = {}; }
+  append(k, v) { this.fields[k] = typeof v === "string" ? v : (v && v.name) || ""; }
+}
+const ctx = {
+  URL, FormData: FakeFormData, console, setTimeout, clearTimeout,
+  navigator: {},
+  document: { getElementById: (id) => byId.get(id) || null, createElement: mkNode },
+  window: {},
+};
+ctx.window = ctx;
+ctx.DSB = { setText: (n, t) => { if (n) n.textContent = String(t); } };
+ctx.DSB_API = {
+  showAlert: () => {},
+  apiJson: async (url) => {
+    if (url === "/api/easy/games/smart") {
+      const cp = data.mods.filter((m) => m.id === "nexus_cp2077_4156");
+      const r2 = data.mods.filter((m) => m.id === "nexus_rdr2_ps_icons");
+      return {
+        games: [
+          { game_id: "cyberpunk2077", name: "Cyberpunk 2077", mods: cp },
+          { game_id: "rdr2", name: "RDR2", mods: r2 },
+        ],
+      };
+    }
+    return { items: [], dirs: [] };
+  },
+  fetchWithCsrf: async (url, buildInit) => {
+    const init = buildInit("tok");
+    uploads.push({ url, fields: init.body.fields });
+    return { ok: true, data: { sha256: "abcdef0123456789" } };
+  },
+};
+vm.runInNewContext(fs.readFileSync(data.jsPath, "utf8"), ctx);
+const api = ctx.window.DSB_EASY_GAMES;
+const out = {
+  parity: [], dup: {}, gh: null, loneSurrogate: null, uploads: [], autoRejectStatus: "",
+};
+const mId = (fn, list) => (api.matchNexusModByFilename(fn, list) || {}).id || null;
+for (const [fname] of data.cases) {
+  out.parity.push([fname, mId(fname, data.mods)]);
+}
+const dupMods = [
+  {
+    id: "dup_cp_777", name: "Cyberpunk Adaptive Triggers", catalog_tier: "nexusmods",
+    page_url: "https://www.nexusmods.com/cyberpunk2077/mods/777",
+  },
+  {
+    id: "dup_w3_777", name: "Witcher Adaptive Triggers", catalog_tier: "nexusmods",
+    page_url: "https://www.nexusmods.com/witcher3/mods/777",
+  },
+];
+out.dup.ambiguous = mId("DualSense-777-1-0.zip", dupMods);
+out.dup.bySlug = mId("cyberpunk2077-DualSense-777-1-0.zip", dupMods);
+out.dup.byName = mId("Witcher-777-1-0.zip", dupMods);
+const ghOnly = [{
+  id: "gh_fake_660", name: "GH Mod", tier: "tier1_auto", catalog_tier: "github_release",
+  page_url: "https://www.nexusmods.com/reddeadredemption2/mods/660",
+}];
+out.gh = mId("RDR2-PS-Icons-660-1-0.zip", ghOnly);
+out.loneSurrogate = mId("RDR2-\uD800-660-1-0.zip", data.mods);
+
+(async () => {
+  api.mount(mkNode("div"));
+  await api.refresh();
+  const sel = byId.get("easy-nexus-mod-select");
+  const inp = byId.get("easy-nexus-file");
+  const st = byId.get("easy-nexus-status");
+  // 1) Explicit dropdown selection MUST override filename match
+  sel.value = "nexus_cp2077_4156";
+  inp.files = [{ name: "RDR2-PS-Icons-660-1-0.zip" }];
+  inp._emit("change");
+  await new Promise((r) => setTimeout(r, 25));
+  // 2) Auto mode uses right-to-left matcher
+  sel.value = "auto";
+  inp.files = [{ name: "Cyberpunk-2077-DualSense-4156-1-0-1700000000.zip" }];
+  inp._emit("change");
+  await new Promise((r) => setTimeout(r, 25));
+  // 3) Auto mode rejects prefix false positive without uploading
+  sel.value = "auto";
+  inp.files = [{ name: "RandomMod-10-1-0.zip" }];
+  inp._emit("change");
+  await new Promise((r) => setTimeout(r, 25));
+  out.uploads = uploads;
+  out.autoRejectStatus = st.textContent;
+  process.stdout.write(JSON.stringify(out));
+})();
+"""
+    node_exe = shutil.which("node")
+    assert node_exe is not None, "node executable is required"
+    proc = subprocess.run(  # noqa: S603
+        [node_exe, "-e", node_script],
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=True,
+    )
+    res = json.loads(proc.stdout)
+    for (fname, expected), (js_name, js_hit) in zip(cases, res["parity"], strict=True):
+        assert js_name == fname
+        assert js_hit == expected, f"JS mismatch for {fname!r}: got {js_hit!r}, want {expected!r}"
+    assert res["dup"] == {
+        "ambiguous": None,
+        "bySlug": "dup_cp_777",
+        "byName": "dup_w3_777",
+    }
+    assert res["gh"] is None
+    assert res["loneSurrogate"] is None
+    assert len(res["uploads"]) == 2
+    assert res["uploads"][0]["url"] == "/api/mods/upload-zip"
+    assert res["uploads"][0]["fields"]["mod_id"] == "nexus_cp2077_4156"
+    assert res["uploads"][1]["fields"]["mod_id"] == "nexus_cp2077_4156"
+    assert "Не удалось определить мод" in res["autoRejectStatus"]
+
+
+@pytest.mark.integration
+def test_v06_regression_atomic_update_post_commit_cancel_no_resurrection_or_clobber(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2 PoC A: post-commit CancelledError never resurrects v1 or clobbers v2."""
+    zip_v1 = _make_zip({"orig.ini": b"V1_INI", "v1_only.txt": b"V1"})
+    zip_v2 = _make_zip({"orig.ini": b"V2_INI", "v2_only.txt": b"V2"})
+    sha_v2 = hashlib.sha256(zip_v2).hexdigest()
+    mod_id = "poc_a_mod"
+    rel_url = "https://api.github.com/repos/owner/poc-a/releases/latest"
+    dl_url = "https://objects.githubusercontent.com/bucket/poc_a_v2.zip"
+    entry = ModCatalogEntry.model_validate(
+        {
+            "id": mod_id,
+            "name": "PoC A Mod",
+            "tier": "github_release",
+            "category": "Game Mod",
+            "games": ["rdr2"],
+            "repo": "owner/poc-a",
+            "version": "v2.0.0",
+            "license": "MIT",
+            "stars": 10,
+            "trust": "verified",
+            "bridge_mode": "dsx_udp",
+            "asset_type": "zip",
+            "release_api_url": rel_url,
+            "page_url": "https://github.com/owner/poc-a/releases",
+        }
+    )
+    cat = ModCatalog([entry])
+
+    class _OkV2Fetcher:
+        async def get(
+            self, url: str, *, headers: dict[str, str], max_bytes: int
+        ) -> HttpResponseData:
+            del headers, max_bytes
+            if url == rel_url:
+                body = json.dumps(
+                    {
+                        "tag_name": "v2.0.0",
+                        "assets": [
+                            {
+                                "name": "poc_a_v2.zip",
+                                "browser_download_url": dl_url,
+                                "digest": f"sha256:{sha_v2}",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                return HttpResponseData(200, {}, body)
+            return HttpResponseData(200, {}, zip_v2)
+
+    async def _run_case(label: str, *, concurrent_uninstall: bool) -> None:
+        case_dir = tmp_path / label
+        staging, backups = case_dir / "staging", case_dir / "backups"
+        game_dir = case_dir / "Games" / "PoCAGame"
+        game_dir.mkdir(parents=True)
+        (game_dir / "orig.ini").write_bytes(b"PRE_MOD_ORIGINAL")
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+        inst.stage_local_zip(mod_id, "v1.zip", zip_v1)
+        inst.install_staged_zip(mod_id, game_dir, version="v1.0.0", game_id="rdr2")
+
+        dl = ModDownloader(cat, staging_root=staging, fetcher=_OkV2Fetcher())
+        loop = asyncio.get_running_loop()
+        orig_install = inst.install_staged_zip
+        task_ref: list[asyncio.Task[Any]] = []
+        cancel_done = threading.Event()
+
+        def _wrapped_install(*args: Any, **kwargs: Any) -> Any:
+            rec = orig_install(*args, **kwargs)
+            if concurrent_uninstall:
+                inst.uninstall_mod(mod_id)
+
+            def _do_cancel() -> None:
+                task_ref[0].cancel()
+                cancel_done.set()
+
+            loop.call_soon_threadsafe(_do_cancel)
+            assert cancel_done.wait(timeout=3.0)
+            return rec
+
+        monkeypatch.setattr(inst, "install_staged_zip", _wrapped_install)
+        upd_task = asyncio.create_task(inst.atomic_update_mod(mod_id, dl, catalog=cat))
+        task_ref.append(upd_task)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await upd_task
+        finally:
+            monkeypatch.undo()
+
+        if concurrent_uninstall:
+            assert inst.list_installed() == []
+            assert (game_dir / "orig.ini").read_bytes() == b"PRE_MOD_ORIGINAL"
+            assert not (game_dir / "v1_only.txt").exists()
+            assert not (game_dir / "v2_only.txt").exists()
+        else:
+            installed = inst.list_installed()
+            assert len(installed) == 1 and installed[0]["version"] == "v2.0.0"
+            assert (game_dir / "orig.ini").read_bytes() == b"V2_INI"
+            assert (game_dir / "v2_only.txt").read_bytes() == b"V2"
+            assert not (game_dir / "v1_only.txt").exists()
+            health = inst.verify_installed_health(catalog=cat)
+            assert len(health) == 1 and health[0].healthy is True
+        assert list(backups.glob(".update_tx_*")) == []
+        assert inst._active_update_tokens == {}
+        assert inst._aborted_update_tokens == set()
+        assert inst._committed_update_tokens == set()
+
+        # Stale/inactive _update_tx_token must also fail closed
+        with pytest.raises(RuntimeError, match="no longer active"):
+            inst.install_staged_zip(
+                mod_id, game_dir, _update_tx_token="stale_tx_999"  # noqa: S106
+            )
+
+    asyncio.run(_run_case("with_uninstall", concurrent_uninstall=True))
+    asyncio.run(_run_case("without_uninstall", concurrent_uninstall=False))
+
+
+@pytest.mark.integration
+def test_v06_regression_atomic_update_blocks_concurrent_install_staged_zip(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P1-2 PoC B: concurrent install_staged_zip during active update fails closed (0 orphans)."""
+    staging, backups = tmp_path / "staging", tmp_path / "backups"
+    game_dir = tmp_path / "Games" / "PoCBGame"
+    game_dir.mkdir(parents=True)
+    (game_dir / "orig.ini").write_bytes(b"PRE_MOD_ORIGINAL")
+
+    zip_v1 = _make_zip({"orig.ini": b"V1_INI", "v1_only.txt": b"V1"})
+    zip_side = _make_zip({"orig.ini": b"SIDE_INI", "side_only.txt": b"SIDE"})
+    mod_id = "poc_b_mod"
+    rel_url = "https://api.github.com/repos/owner/poc-b/releases/latest"
+    entry = ModCatalogEntry.model_validate(
+        {
+            "id": mod_id,
+            "name": "PoC B Mod",
+            "tier": "github_release",
+            "category": "Game Mod",
+            "games": ["rdr2"],
+            "repo": "owner/poc-b",
+            "version": "v2.0.0",
+            "license": "MIT",
+            "stars": 10,
+            "trust": "verified",
+            "bridge_mode": "dsx_udp",
+            "asset_type": "zip",
+            "release_api_url": rel_url,
+            "page_url": "https://github.com/owner/poc-b/releases",
+        }
+    )
+    cat = ModCatalog([entry])
+    inst = ModInstaller(staging_root=staging, backup_root=backups)
+    inst.stage_local_zip(mod_id, "v1.zip", zip_v1)
+    inst.install_staged_zip(mod_id, game_dir, version="v1.0.0", game_id="rdr2")
+
+    class _GatedFailFetcher:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def get(
+            self, url: str, *, headers: dict[str, str], max_bytes: int
+        ) -> HttpResponseData:
+            del url, headers, max_bytes
+            self.entered.set()
+            await self.release.wait()
+            return HttpResponseData(500, {}, b"boom")
+
+    async def _run() -> None:
+        fetcher = _GatedFailFetcher()
+        dl = ModDownloader(cat, staging_root=staging, fetcher=fetcher)
+        upd_task = asyncio.create_task(inst.atomic_update_mod(mod_id, dl, catalog=cat))
+        await asyncio.wait_for(fetcher.entered.wait(), timeout=3.0)
+
+        # Concurrent manual install_staged_zip during download window MUST fail closed!
+        inst.stage_local_zip(mod_id, "side.zip", zip_side)
+        with pytest.raises(RuntimeError, match="update is currently in progress"):
+            inst.install_staged_zip(mod_id, game_dir, version="v9.9.9", game_id="rdr2")
+        assert not (game_dir / "side_only.txt").exists()
+        assert inst.list_installed() == []
+
+        # Release failing download -> atomic rollback restores v1 cleanly with 0 orphans!
+        fetcher.release.set()
+        with pytest.raises(OSError, match="HTTP 500"):
+            await upd_task
+
+    asyncio.run(_run())
+    assert (game_dir / "orig.ini").read_bytes() == b"V1_INI"
+    assert (game_dir / "v1_only.txt").read_bytes() == b"V1"
+    assert not (game_dir / "side_only.txt").exists()
+    health = inst.verify_installed_health(catalog=cat)
+    assert len(health) == 1 and health[0].healthy is True
+    assert list(backups.glob(".update_tx_*")) == []
+    assert inst._active_update_tokens == {}
+    assert inst._aborted_update_tokens == set()
+    assert inst._committed_update_tokens == set()
+
+    # Post-rollback lifecycle stays unlocked: uninstall & fresh install succeed
+    inst.uninstall_mod(mod_id)
+    assert (game_dir / "orig.ini").read_bytes() == b"PRE_MOD_ORIGINAL"
+    inst.stage_local_zip(mod_id, "v1.zip", zip_v1)
+    rec = inst.install_staged_zip(mod_id, game_dir, version="v1.0.0", game_id="rdr2")
+    assert rec.mod_id == mod_id

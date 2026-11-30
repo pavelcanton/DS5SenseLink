@@ -258,8 +258,9 @@
     const cs = $("easy-chk-autostart"); if (cs && document.activeElement !== cs) cs.checked = state.autostart;
   }
 
-  function applyEasyConfig(cfg) {
+  function applyEasyConfig(cfg, fromPoll = false) {
     if (!cfg || typeof cfg !== "object") return;
+    if (fromPoll && (state.sliderTimer || state.presetPostInFlight)) return;
     if (typeof cfg.preset === "string" && PRESET_LBL[cfg.preset]) state.preset = cfg.preset;
     if (cfg.trigger_strength !== undefined) state.triggerStrength = clamp(cfg.trigger_strength, 0, 100, state.triggerStrength);
     if (cfg.haptics_strength !== undefined) state.hapticsStrength = clamp(cfg.haptics_strength, 0, 100, state.hapticsStrength);
@@ -270,11 +271,13 @@
   }
 
   async function postEasyPreset(patch) {
+    state.presetPostInFlight = (state.presetPostInFlight || 0) + 1;
     try {
       const res = await api().apiJson("/api/easy/preset", "POST", patch);
       const next = (res && res.easy) || res;
-      if (next && typeof next === "object") applyEasyConfig(next);
+      if (next && typeof next === "object" && !state.sliderTimer) applyEasyConfig(next);
     } catch (err) { notify(err.message || String(err), "error"); }
+    finally { state.presetPostInFlight = Math.max(0, (state.presetPostInFlight || 1) - 1); }
   }
 
   function formatStop(tf, side) {
@@ -567,7 +570,7 @@
     try {
       const st = await a.apiJson("/api/easy/status");
       if (st && typeof st === "object") {
-        if (st.easy) applyEasyConfig(st.easy);
+        if (st.easy) applyEasyConfig(st.easy, true);
         if (st.dongle && typeof st.dongle === "object") state.dongle = st.dongle;
         if (st.conflicts !== undefined) state.conflicts = normalizeConflicts(st.conflicts);
         if (typeof st.autostart_enabled === "boolean") state.autostart = st.autostart_enabled;

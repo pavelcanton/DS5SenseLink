@@ -709,6 +709,7 @@ class ModInstaller:
         )
         self._active_update_tokens: dict[str, str] = {}
         self._aborted_update_tokens: set[str] = set()
+        self._committed_update_tokens: set[str] = set()
 
     def stage_local_zip(
         self, mod_id: str, filename: str, raw_bytes: bytes
@@ -935,8 +936,7 @@ class ModInstaller:
         """Extract a staged .zip into target_game_dir with full backup & atomic rollback."""
         safe_id = sanitize_mod_id(mod_id)
         with self._lock, get_mod_stage_lock(safe_id):
-            if _update_tx_token is not None and _update_tx_token in self._aborted_update_tokens:
-                raise FileNotFoundError(f"Mod {safe_id!r} was uninstalled during update")
+            self._check_install_tx_locked(safe_id, _update_tx_token)
             target_root = validate_safe_game_dir(
                 target_game_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
             )
@@ -967,8 +967,7 @@ class ModInstaller:
                     safe_id, zip_fh, zip_sha, target_root, backup_dir, backup_files_dir,
                     manifest_path, version=resolved_ver, game_id=clean_game_id,
                 )
-                if _update_tx_token is not None:
-                    self._pop_update_token_locked(safe_id, _update_tx_token)
+                self._commit_install_tx_locked(safe_id, _update_tx_token)
                 return rec
 
     def _write_install_manifest(
@@ -1347,8 +1346,17 @@ class ModInstaller:
         tx_dir: pathlib.Path,
         snap_rels: Sequence[str],
         had_staging: bool,
+        *,
+        tx_token: str | None = None,
     ) -> None:
         with self._lock, get_mod_stage_lock(safe_id):
+            if tx_token is not None:
+                self._pop_update_token_locked(safe_id, tx_token)
+                if (
+                    tx_token in self._committed_update_tokens
+                    or tx_token in self._aborted_update_tokens
+                ):
+                    return
             self._restore_update_snapshot_locked(
                 safe_id, target_root, tx_dir, snap_rels, had_staging
             )
@@ -1381,9 +1389,13 @@ class ModInstaller:
         tx_dir: pathlib.Path,
         snap_rels: Sequence[str],
         had_staging: bool,
+        *,
+        tx_token: str | None = None,
     ) -> bool:
         try:
-            self._restore_update_snapshot(safe_id, target_root, tx_dir, snap_rels, had_staging)
+            self._restore_update_snapshot(
+                safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token=tx_token
+            )
             return True
         except (OSError, ValueError) as rb_exc:
             _LOGGER.error(  # noqa: TRY400
@@ -1392,21 +1404,40 @@ class ModInstaller:
                 scrub_windows_paths(str(rb_exc)),
             )
             return False
+        finally:
+            if tx_token is not None:
+                self._clear_update_tx_state(safe_id, tx_token)
 
     def _pop_update_token_locked(self, safe_id: str, tx_token: str) -> None:
         key = safe_id.casefold()
         if self._active_update_tokens.get(key) == tx_token:
             self._active_update_tokens.pop(key, None)
 
-    def _finish_update_tx_aborted(self, safe_id: str, tx_token: str) -> bool:
-        with self._lock:
+    def _check_install_tx_locked(self, safe_id: str, tx_token: str | None) -> None:
+        key = safe_id.casefold()
+        if tx_token is None:
+            if key in self._active_update_tokens:
+                raise RuntimeError(f"Mod {safe_id!r} update is currently in progress")
+            return
+        if tx_token in self._aborted_update_tokens:
+            raise FileNotFoundError(f"Mod {safe_id!r} was uninstalled during update")
+        if self._active_update_tokens.get(key) != tx_token:
+            raise RuntimeError(f"Update transaction for mod {safe_id!r} is no longer active")
+
+    def _commit_install_tx_locked(self, safe_id: str, tx_token: str | None) -> None:
+        if tx_token is not None:
+            self._committed_update_tokens.add(tx_token)
             self._pop_update_token_locked(safe_id, tx_token)
-            return tx_token in self._aborted_update_tokens
+
+    def _uncommit_update_tx(self, tx_token: str) -> None:
+        with self._lock:
+            self._committed_update_tokens.discard(tx_token)
 
     def _clear_update_tx_state(self, safe_id: str, tx_token: str) -> None:
         with self._lock:
             self._pop_update_token_locked(safe_id, tx_token)
             self._aborted_update_tokens.discard(tx_token)
+            self._committed_update_tokens.discard(tx_token)
 
     def _get_update_lock(self, safe_id: str) -> asyncio.Lock:
         lock_key = safe_id.casefold()
@@ -1424,12 +1455,15 @@ class ModInstaller:
         tx_dir: pathlib.Path,
         snap_rels: Sequence[str],
         had_staging: bool,
+        *,
+        tx_token: str | None = None,
     ) -> bool:
         try:
             return await asyncio.shield(
                 asyncio.to_thread(
                     self._try_restore_update_snapshot,
                     safe_id, target_root, tx_dir, snap_rels, had_staging,
+                    tx_token=tx_token,
                 )
             )
         except BaseException:
@@ -1454,7 +1488,7 @@ class ModInstaller:
                     self._snapshot_and_uninstall_for_update, safe_id, target_game_dir, catalog
                 )
             )
-            tx_cleanup_ok, committed = True, False
+            tx_cleanup_ok = True
             try:
                 staged = await downloader.download_mod(safe_id, nexus_api_key=nexus_api_key)
                 if staged.requires_manual_exec or not staged.filename.lower().endswith(".zip"):
@@ -1469,18 +1503,17 @@ class ModInstaller:
                     expected_zip_sha256=staged.sha256, _update_tx_token=tx_token,
                 )
                 if not hmac.compare_digest(installed.zip_sha256, staged.sha256.lower()):
+                    self._uncommit_update_tx(tx_token)
                     raise ValueError(f"Installed ZIP SHA-256 mismatch for mod {safe_id!r}")
-                committed = True
                 return installed
             except BaseException:
-                if not committed and not self._finish_update_tx_aborted(safe_id, tx_token):
-                    tx_cleanup_ok = await self._shielded_restore_update(
-                        safe_id, target_root, tx_dir, snap_rels, had_staging
-                    )
+                tx_cleanup_ok = await self._shielded_restore_update(
+                    safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token=tx_token
+                )
                 raise
             finally:
-                self._clear_update_tx_state(safe_id, tx_token)
                 if tx_cleanup_ok:
+                    self._clear_update_tx_state(safe_id, tx_token)
                     await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
 
     update_installed_mod = atomic_update_mod
