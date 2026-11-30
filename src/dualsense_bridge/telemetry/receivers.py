@@ -17,6 +17,12 @@ from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from typing import Any, Literal
 
+from dualsense_bridge.audio.wasapi_com import (
+    LOAD_LIBRARY_SEARCH_SYSTEM32 as _LOAD_LIBRARY_SEARCH_SYSTEM32,
+)
+from dualsense_bridge.audio.wasapi_com import (
+    _high_res_timer_scope as _shared_high_res_timer_scope,
+)
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.telemetry.models import (
     VALID_TELEMETRY_SOURCES,
@@ -141,7 +147,7 @@ def _validate_sim_flags(
 @functools.lru_cache(maxsize=1)
 def _get_kernel32_shm() -> Any:
     """Return cached kernel32 WinDLL with configured shared-memory prototypes."""
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
     k32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
     k32.OpenFileMappingW.restype = ctypes.c_void_p
     k32.MapViewOfFile.argtypes = [
@@ -155,20 +161,27 @@ def _get_kernel32_shm() -> Any:
 
 @functools.lru_cache(maxsize=1)
 def _get_winmm_timer() -> Any:
-    """Return cached winmm WinDLL for scoped 1 ms timer resolution on Windows 10."""
-    winmm = ctypes.WinDLL("winmm", use_last_error=True)
+    """Return cached winmm WinDLL for scoped 1 ms timer resolution on Windows."""
+    winmm = ctypes.WinDLL("winmm", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
     winmm.timeBeginPeriod.argtypes, winmm.timeBeginPeriod.restype = [wintypes.UINT], wintypes.UINT
     winmm.timeEndPeriod.argtypes, winmm.timeEndPeriod.restype = [wintypes.UINT], wintypes.UINT
     return winmm
 
 
+_ORIG_GET_WINMM_TIMER = _get_winmm_timer
+
+
 @contextlib.contextmanager
 def _scoped_winmm_timer_period(period_ms: int = 1) -> Iterator[bool]:
-    """Request scoped Windows multimedia timer only while polling is active."""
+    """Request scoped Windows multimedia timer (unified refcounted + EcoQoS opt-out)."""
     if isinstance(period_ms, bool) or not isinstance(period_ms, int) or not 1 <= period_ms <= 1000:
         raise ValueError("period_ms must be an int in [1, 1000]")
     if sys.platform != "win32":
         yield False
+        return
+    if _get_winmm_timer is _ORIG_GET_WINMM_TIMER:
+        with _shared_high_res_timer_scope(period_ms) as active:
+            yield active
         return
     winmm: Any = None
     acquired = False

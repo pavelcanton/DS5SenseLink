@@ -11,6 +11,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from dualsense_bridge.audio import wasapi_com as _wc
 from dualsense_bridge.protocol.reports import InputState
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport as _MockTx
@@ -150,16 +151,9 @@ class EngineLifecycleHost(Protocol):
     def _swap_transport(self, new_transport: _Tx) -> _Tx: ...
     def _notify_live_haptics_transport(self) -> None: ...
     def _mute_usb_speaker_for_haptics(self) -> None: ...
-    def _sync_arbiter_step_ex(
-        self, *, now: float | None = None, poll_game: bool = True,
-        read_transport: bool = True, defer_speaker_mute: bool = False,
-    ) -> tuple[bool, bool]: ...
-    def _flush_output_safe(
-        self, *, now: _OptF = None, note: str = "", record: bool = True
-    ) -> bytes: ...
-    async def _flush_output_async_safe(
-        self, *, now: _OptF = None, note: str = "", record: bool = True
-    ) -> bytes: ...
+    def _sync_arbiter_step_ex(self, **kw: Any) -> tuple[bool, bool]: ...
+    def _flush_output_safe(self, **kw: Any) -> bytes: ...
+    async def _flush_output_async_safe(self, **kw: Any) -> bytes: ...
     def _on_fw2_input_sample(self, tx: _Tx, inp: InputState, *, now: _OptF = None) -> bool: ...
     def _on_fw2_transport_reset(self, tx: _Tx) -> None: ...
     def _broadcast(self, snapshot: dict[str, Any]) -> None: ...
@@ -280,24 +274,25 @@ class FastHidInputPump:
         t0, note, rx_tx = time.monotonic(), None, None
         with self._finalize_lock:
             if (s := self._read_sample_locked(stop_evt)) is not None and not stop_evt.is_set():
-                rx_tx = s[0]
-                note = _finalize_physical_input(
-                    host, s[0], s[1], s[2], s[3], sync_flush=False, rx_seq=s[4]
-                )
+                rx_tx, note = s[0], _finalize_physical_input(
+                    host, s[0], s[1], s[2], s[3], sync_flush=False, rx_seq=s[4])
         if note is not None and not host._stopping and host._transport is rx_tx:
             host._flush_output_safe(note=note)
         elif s is None and (time.monotonic() - t0) < 0.001:
             stop_evt.wait(0.004)
     def _run(self, stop_evt: threading.Event) -> None:
-        cur = threading.current_thread()
+        cur, host, held = threading.current_thread(), self._host, False
         try:
             while not stop_evt.is_set():
+                held = _wc.sync_high_res_timer_1ms(not _skip_phys_read(host, host._transport), held)
                 try:
                     self._step(stop_evt)
                 except Exception as exc:
                     logger.debug("Fast HID pump step error: %s", type(exc).__name__)
                     stop_evt.wait(0.02)
         finally:
+            if held:
+                _wc.release_high_res_timer_1ms()
             with self._lock:
                 if self._thread is cur:
                     self._thread = self._stop_evt = None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import atexit
 import contextlib
 import ctypes
 import functools
@@ -293,11 +294,159 @@ def sanitize_audio_error(err: BaseException | str, fallback: str = "Audio error"
     return cleaned[:180] if cleaned else fallback
 
 
+_PROCESS_POWER_THROTTLING_INFO_CLASS: int = 4
+_PROCESS_POWER_THROTTLING_CURRENT_VERSION: int = 1
+_PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: int = 0x00000004
+_AVRT_PRIORITY_HIGH: int = 1
+
+
+class _ProcessPowerThrottlingState(ctypes.Structure):
+    """Win32 PROCESS_POWER_THROTTLING_STATE for Win11 EcoQoS timer resolution opt-out."""
+
+    _fields_ = [
+        ("Version", wintypes.ULONG),
+        ("ControlMask", wintypes.ULONG),
+        ("StateMask", wintypes.ULONG),
+    ]
+
+
+_TIMER_LOCK = threading.Lock()
+_TIMER_REFCOUNT: int = 0
+_TIMER_WINMM_DLL: Any = None
+_TIMER_K32_DLL: Any = None
+_TIMER_POWER_OPTED_OUT: bool = False
+_TIMER_ATEXIT_REGISTERED: bool = False
+
+
+def _set_process_timer_throttling(k32: Any, *, opt_out: bool) -> bool:
+    """Opt out of (or restore) Win11 EcoQoS timer-resolution throttling; no-op on older OS."""
+    try:
+        get_proc = k32.GetCurrentProcess
+        set_info = k32.SetProcessInformation
+        get_proc.argtypes = []
+        get_proc.restype = ctypes.c_void_p
+        set_info.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        set_info.restype = wintypes.BOOL
+        state = _ProcessPowerThrottlingState(
+            _PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            _PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION if opt_out else 0,
+            0,
+        )
+        return bool(
+            set_info(
+                get_proc(),
+                _PROCESS_POWER_THROTTLING_INFO_CLASS,
+                ctypes.byref(state),
+                ctypes.sizeof(state),
+            )
+        )
+    except (AttributeError, OSError, ctypes.ArgumentError, TypeError, ValueError):
+        return False
+
+
+def _cleanup_high_res_timer_at_exit() -> None:
+    global _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT, _TIMER_REFCOUNT, _TIMER_WINMM_DLL
+    with _TIMER_LOCK:
+        if _TIMER_REFCOUNT <= 0:
+            return
+        winmm, k32, power_ok = _TIMER_WINMM_DLL, _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT
+        _TIMER_REFCOUNT = 0
+        _TIMER_WINMM_DLL = _TIMER_K32_DLL = None
+        _TIMER_POWER_OPTED_OUT = False
+    if power_ok and k32 is not None:
+        _set_process_timer_throttling(k32, opt_out=False)
+    if winmm is not None:
+        with contextlib.suppress(Exception):
+            winmm.timeEndPeriod(1)
+
+
+def acquire_high_res_timer_1ms() -> bool:
+    """Refcounted 1ms Win32 timer + Win11 EcoQoS timer opt-out (0->1 acquires)."""
+    global _TIMER_ATEXIT_REGISTERED, _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT
+    global _TIMER_REFCOUNT, _TIMER_WINMM_DLL
+    if sys.platform != "win32":
+        return False
+    with _TIMER_LOCK:
+        if _TIMER_REFCOUNT > 0:
+            _TIMER_REFCOUNT += 1
+            return True
+        try:
+            winmm = _load_system_dll("winmm")
+            winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
+            winmm.timeBeginPeriod.restype = ctypes.c_uint
+            winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
+            winmm.timeEndPeriod.restype = ctypes.c_uint
+            if int(winmm.timeBeginPeriod(1)) != 0:
+                return False
+        except (OSError, ValueError, ctypes.ArgumentError) as exc:
+            logger.debug("winmm.timeBeginPeriod(1) unavailable: %s", exc)
+            return False
+        k32: Any = None
+        power_ok = False
+        try:
+            k32 = _load_system_dll("kernel32")
+            power_ok = _set_process_timer_throttling(k32, opt_out=True)
+        except OSError:
+            k32 = None
+        _TIMER_REFCOUNT = 1
+        _TIMER_WINMM_DLL = winmm
+        _TIMER_K32_DLL = k32
+        _TIMER_POWER_OPTED_OUT = power_ok
+        if not _TIMER_ATEXIT_REGISTERED:
+            atexit.register(_cleanup_high_res_timer_at_exit)
+            _TIMER_ATEXIT_REGISTERED = True
+        return True
+
+
+def release_high_res_timer_1ms() -> None:
+    """Release one refcount on the 1ms Win32 timer; 1->0 restores EcoQoS + timeEndPeriod(1)."""
+    global _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT, _TIMER_REFCOUNT, _TIMER_WINMM_DLL
+    if sys.platform != "win32":
+        return
+    with _TIMER_LOCK:
+        if _TIMER_REFCOUNT <= 0:
+            return
+        _TIMER_REFCOUNT -= 1
+        if _TIMER_REFCOUNT > 0:
+            return
+        winmm, k32, power_ok = _TIMER_WINMM_DLL, _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT
+        _TIMER_WINMM_DLL = _TIMER_K32_DLL = None
+        _TIMER_POWER_OPTED_OUT = False
+    if power_ok and k32 is not None:
+        _set_process_timer_throttling(k32, opt_out=False)
+    if winmm is not None:
+        with contextlib.suppress(Exception):
+            winmm.timeEndPeriod(1)
+
+
+def sync_high_res_timer_1ms(active: bool, held: bool) -> bool:
+    """Edge-triggered helper to acquire/release the refcounted 1ms timer cleanly."""
+    if active == held:
+        return held
+    if active:
+        return acquire_high_res_timer_1ms()
+    release_high_res_timer_1ms()
+    return False
+
+
 @contextlib.contextmanager
 def _high_res_timer_scope(period_ms: int = 1) -> Iterator[bool]:
-    """Acquire Windows 1ms timer resolution ONLY while the live audio worker loop runs."""
+    """Acquire Windows high-res timer (refcounted + EcoQoS opt-out for 1ms) while active."""
     if sys.platform != "win32":
         yield False
+        return
+    if period_ms == 1:
+        acquired = acquire_high_res_timer_1ms()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                release_high_res_timer_1ms()
         return
     acquired = False
     winmm: Any = None
@@ -572,7 +721,15 @@ def enter_pro_audio_mmcss() -> int | None:
         avrt.AvSetMmThreadCharacteristicsW.restype = ctypes.c_void_p
         task_idx = wintypes.DWORD(0)
         handle = avrt.AvSetMmThreadCharacteristicsW("Pro Audio", ctypes.byref(task_idx))
-        return int(handle) if handle else None
+        if not handle:
+            return None
+        try:
+            avrt.AvSetMmThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            avrt.AvSetMmThreadPriority.restype = wintypes.BOOL
+            avrt.AvSetMmThreadPriority(handle, _AVRT_PRIORITY_HIGH)
+        except (AttributeError, OSError, ctypes.ArgumentError, TypeError):
+            pass
+        return int(handle)
     except OSError as exc:
         logger.debug("MMCSS Pro Audio entry failed: %s", exc)
         return None
