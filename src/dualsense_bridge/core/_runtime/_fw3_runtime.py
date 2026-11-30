@@ -8,8 +8,9 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 from dualsense_bridge.audio import process_loopback as _pl
-from dualsense_bridge.audio.live_stream import CaptureSource, MockLoopbackCapture
+from dualsense_bridge.audio.live_stream import CaptureSource
 from dualsense_bridge.core import multi_pad as _mp
+from dualsense_bridge.core._runtime import _process_follow as _pf
 from dualsense_bridge.core.profiles import ResolvedArbitration
 from dualsense_bridge.core.trigger_detents import DetentTickResult, TriggerVcmDetentSynthesizer
 from dualsense_bridge.core.wiretap import BridgeWiretap, WiretapChannel, WiretapEvent
@@ -42,12 +43,7 @@ def _resolve_os_build(os_build: int | None, platform: str) -> int:
         return int(getver().build)
     return 0
 def _chk_yield(flag: bool, fn: _YieldFn) -> bool: return flag or (fn is not None and fn())
-class _MockProcessLoopbackCapture(MockLoopbackCapture):
-    def __init__(self, target_pid: int) -> None:
-        super().__init__()
-        self._proc_label = f"Mock Process Loopback (PID {target_pid})"
-    @property
-    def endpoint_name(self) -> str: return self._proc_label
+_MockProcessLoopbackCapture = _pf._MockProcessLoopbackCapture
 class _TrackedProcessCapture:
     def __init__(self, inner: CaptureSource, gen: int, set_err: _ErrCb) -> None:
         self._inner, self._gen, self._set_err = inner, gen, set_err
@@ -86,23 +82,22 @@ class Fw3RuntimeCoordinator:
         self._platform = sys.platform if _platform is None else _platform
         self._os_build = _resolve_os_build(os_build, self._platform)
         self._process_loopback_supported = _pl.is_process_loopback_supported(
-            self._os_build, platform=self._platform
-        )
+            self._os_build, platform=self._platform)
         self._lock, self._pl_config_lock = threading.Lock(), threading.Lock()
-        self._scan_lock = threading.Lock()
+        self._scan_lock, self._scan_local = threading.Lock(), threading.local()
         self._pgen, self._pexe, self._ptree = 0, "", True
         self._ppid: int | None = None
         self._perr: str | None = None
         self._scan_gen, self._stop_gen, self._stopping = 0, 0, False
-        self._scan_local = threading.local()
         self._device_enumerator, self._process_enumerator = device_enumerator, _process_enumerator
         self._process_capture_factory = _process_capture_factory
         self._raw_tx_factory: _TxFac = transport_factory or Win32HidTransport
+        self._auto_follow = _pf.ProcessLoopbackAutoFollower(
+            supported=self._process_loopback_supported, os_build=self._os_build)
         self._wiretap = BridgeWiretap(max_events=100, enabled=False)
         self._detents = TriggerVcmDetentSynthesizer()
         self._multi_pad = _mp.MultiControllerHub(
-            transport_factory=self._guarded_tx_factory, profile_lookup=profile_lookup
-        )
+            transport_factory=self._guarded_tx_factory, profile_lookup=profile_lookup)
     def _guarded_tx_factory(self, dev: DeviceInfo) -> _Tx:
         lgen = getattr(self._scan_local, "gen", None)
         lsgen = getattr(self._scan_local, "sgen", None)
@@ -130,6 +125,7 @@ class Fw3RuntimeCoordinator:
             if gen == self._pgen:
                 self._perr = err
     def get_process_loopback_status(self) -> _Dict:
+        self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
         with self._lock:
             sup, pid, err = self._process_loopback_supported, self._ppid, self._perr
             return {
@@ -137,6 +133,7 @@ class Fw3RuntimeCoordinator:
                 "min_build": _pl.MIN_PROCESS_LOOPBACK_BUILD, "target_pid": pid,
                 "active": bool(sup and pid is not None and not err),
                 "target_exe": self._pexe, "include_tree": self._ptree,
+                **self._auto_follow.get_status(),
             }
     def list_audio_processes(self, limit: int = 128) -> list[_Dict]:
         lim = _require_int_range("limit", limit, 1)
@@ -158,14 +155,12 @@ class Fw3RuntimeCoordinator:
         def _make() -> CaptureSource:
             mock_now = bool(is_mock()) if callable(is_mock) else is_mock
             try:
-                if custom is not None:
-                    inner = custom(target_pid, include_tree=include_tree, os_build=os_build)
-                elif mock_now:
-                    inner = _MockProcessLoopbackCapture(target_pid)
-                else:
-                    inner = _pl.Win32ProcessLoopbackCapture(
-                        target_pid, include_tree=include_tree, os_build=os_build, _platform=plat
-                    )
+                inner: CaptureSource = (
+                    custom(target_pid, include_tree=include_tree, os_build=os_build)
+                    if custom is not None else _MockProcessLoopbackCapture(target_pid)
+                    if mock_now else _pl.Win32ProcessLoopbackCapture(
+                        target_pid, include_tree=include_tree, os_build=os_build, _platform=plat)
+                )
             except Exception as exc:
                 self._set_process_error(gen, _mp.scrub_slot_error(exc))
                 raise
@@ -174,25 +169,27 @@ class Fw3RuntimeCoordinator:
     def configure_process_loopback(
         self, target_pid: int | None, *, include_tree: bool = True, is_mock: _MockFlag = False,
         apply_factory_cb: Callable[[_CapFac | None], None] | None = None,
+        auto_follow: bool | None = None, _from_auto_follow: bool = False, _exe_override: str = "",
     ) -> tuple[_Dict, _CapFac | None]:
         tree = _require_bool("include_tree", include_tree)
         with self._pl_config_lock:
+            self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
+            if auto_follow is not None:
+                self._auto_follow.set_enabled(auto_follow)
             pid, exe = None, ""
             if target_pid is not None:
                 pid = _require_int_range("target_pid", target_pid, 1, 0xFFFFFFFF)
                 if not self._process_loopback_supported:
                     raise _pl.ProcessLoopbackUnsupportedError(
                         f"Requires Win11 build >= {_pl.MIN_PROCESS_LOOPBACK_BUILD} "
-                        f"(current: {self._os_build})"
-                    )
-                exe = self._lookup_process_exe_safe(pid)
+                        f"(current: {self._os_build})")
+                exe = _exe_override or self._lookup_process_exe_safe(pid)
             with self._lock:
                 prev = (self._pgen, self._ppid, self._pexe, self._ptree, self._perr)
                 gen = self._pgen = self._pgen + 1
                 self._ppid, self._pexe, self._ptree, self._perr = pid, exe, tree, None
             fac = None if pid is None else self._make_process_capture_factory(
-                pid, tree, gen=gen, is_mock=is_mock
-            )
+                pid, tree, gen=gen, is_mock=is_mock)
             if apply_factory_cb is not None:
                 try:
                     apply_factory_cb(fac)
@@ -200,6 +197,8 @@ class Fw3RuntimeCoordinator:
                     with self._lock:
                         self._pgen, self._ppid, self._pexe, self._ptree, self._perr = prev
                     raise
+            if not _from_auto_follow and (pid is not None or auto_follow is not False):
+                self._auto_follow.on_manual_configure(pid)
             return self.get_process_loopback_status(), fac
     def get_trigger_detents_status(self) -> _Dict: return self._detents.get_status()
     def update_trigger_detents_config(self, patch: Mapping[str, Any]) -> _Dict:
@@ -246,18 +245,17 @@ class Fw3RuntimeCoordinator:
         self, raw_report: bytes | bytearray | memoryview, *, wire_mode: str, note: str = "",
         now: float | None = None,
     ) -> WiretapEvent | None:
-        if not self._wiretap.is_enabled or not raw_report:
-            return None
-        return self._wiretap.record_hid_output(raw_report, wire_mode=wire_mode, note=note, now=now)
+        return self._wiretap.record_hid_output(
+            raw_report, wire_mode=wire_mode, note=note, now=now
+        ) if (self._wiretap.is_enabled and raw_report) else None
     def record_dsx_packet(
         self, *, instruction_count: int, instruction_types: Sequence[int], applied: int,
         errors: int, note: str = "", now: float | None = None,
     ) -> WiretapEvent | None:
-        if not self._wiretap.is_enabled:
-            return None
         return self._wiretap.record_dsx_packet(
             instruction_count=instruction_count, instruction_types=instruction_types,
-            applied=applied, errors=errors, note=note, now=now)
+            applied=applied, errors=errors, note=note, now=now
+        ) if self._wiretap.is_enabled else None
     def get_multi_pad_status(self) -> _Dict: return self._multi_pad.get_status()
     def sync_primary_slot(
         self, *, device_info: DeviceInfo | None, connected: bool,
@@ -387,10 +385,12 @@ class _Fw3EngineMixin:
                 raw, wire_mode=self._policy.effective_connection_mode(self._transport),
                 note=note or resolved.active_source, now=now)
     def configure_process_loopback(
-        self: _H, target_pid: int | None, *, include_tree: bool = True
+        self: _H, target_pid: int | None, *, include_tree: bool = True,
+        auto_follow: bool | None = None,
     ) -> _Dict:
         return self._fw3.configure_process_loopback(
             target_pid, include_tree=include_tree, is_mock=lambda: self.is_mock,
+            auto_follow=auto_follow,
             apply_factory_cb=lambda f: self._audio.apply_capture_factory(self._live_haptics, f))[0]
     def get_multi_pad_status(self: _H) -> _Dict:
         self._snap_sync_primary()

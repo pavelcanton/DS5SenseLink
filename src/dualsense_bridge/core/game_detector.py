@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import pathlib
@@ -246,6 +247,14 @@ def __getattr__(name: str) -> object:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+@dataclass(frozen=True, slots=True)
+class ForegroundProcess:
+    """Foreground Windows process identity (numeric PID + lowercase exe basename)."""
+
+    pid: int
+    exe_name: str
+
+
 class ProcessProbe(Protocol):
     """Injectable foreground process probe for deterministic tests."""
 
@@ -255,6 +264,26 @@ class ProcessProbe(Protocol):
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _IMAGE_PATH_BUFFER_CHARS = 1024
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
+_MAX_TOOLHELP_ENTRIES = 4096
+
+
+class _ProcessEntry32W(ctypes.Structure):
+    """Win32 PROCESSENTRY32W for anti-cheat PPL-resilient PID -> exe lookup."""
+
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
 
 
 @functools.lru_cache(maxsize=1)
@@ -282,16 +311,49 @@ def _get_win32_fg_libs() -> tuple[Any, Any]:
     kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    with contextlib.suppress(AttributeError):
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
     return user32, kernel32
 
 
+def _lookup_exe_via_toolhelp(kernel32: Any, target_pid: int) -> str | None:
+    """Resolve szExeFile by PID via Toolhelp32 snapshot (zero OpenProcess; PPL safe)."""
+    create_snap = getattr(kernel32, "CreateToolhelp32Snapshot", None)
+    first_fn = getattr(kernel32, "Process32FirstW", None)
+    next_fn = getattr(kernel32, "Process32NextW", None)
+    if not (callable(create_snap) and callable(first_fn) and callable(next_fn)):
+        return None
+    snap = create_snap(_TH32CS_SNAPPROCESS, 0)
+    if not snap or int(snap) in (-1, _INVALID_HANDLE_VALUE):
+        return None
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        ok = bool(first_fn(snap, ctypes.byref(entry)))
+        steps = 0
+        while ok and steps < _MAX_TOOLHELP_ENTRIES:
+            if int(entry.th32ProcessID) == target_pid:
+                return pathlib.PureWindowsPath(str(entry.szExeFile)).name.lower() or None
+            steps += 1
+            ok = bool(next_fn(snap, ctypes.byref(entry)))
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            kernel32.CloseHandle(snap)
+
+
 class WindowsProcessProbe:
-    """Lightweight Win32 foreground executable name detector (non-admin, 1024-char path safe)."""
+    """Lightweight Win32 foreground executable & PID detector (non-admin, PPL-resilient)."""
 
     def __init__(self, *, libs: tuple[Any, Any] | None = None) -> None:
         self._libs = libs
 
-    def get_foreground_exe(self) -> str | None:
+    def get_foreground_process(self) -> ForegroundProcess | None:
         if self._libs is None and sys.platform != "win32":
             return None
         user32, kernel32 = self._libs if self._libs is not None else _get_win32_fg_libs()
@@ -301,20 +363,27 @@ class WindowsProcessProbe:
             return None
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value == 0:
+        pid_val = int(pid.value)
+        if pid_val == 0:
             return None
 
-        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-        if not handle:
-            return None
-        try:
-            buf_len = wintypes.DWORD(_IMAGE_PATH_BUFFER_CHARS)
-            buf = ctypes.create_unicode_buffer(buf_len.value)
-            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
-                return None
-            return pathlib.PureWindowsPath(buf.value).name.lower() or None
-        finally:
-            kernel32.CloseHandle(handle)
+        exe: str | None = None
+        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
+        if handle:
+            try:
+                buf_len = wintypes.DWORD(_IMAGE_PATH_BUFFER_CHARS)
+                buf = ctypes.create_unicode_buffer(buf_len.value)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+                    exe = pathlib.PureWindowsPath(buf.value).name.lower() or None
+            finally:
+                kernel32.CloseHandle(handle)
+        if exe is None:
+            exe = _lookup_exe_via_toolhelp(kernel32, pid_val)
+        return ForegroundProcess(pid=pid_val, exe_name=exe) if exe else None
+
+    def get_foreground_exe(self) -> str | None:
+        proc = self.get_foreground_process()
+        return proc.exe_name if proc is not None else None
 
 
 class GameDetector:
@@ -360,3 +429,20 @@ class GameDetector:
         if not cleaned:
             return None, None
         return cleaned, self._state[1].get(cleaned)
+
+    def detect_active_game_process(self) -> tuple[ForegroundProcess | None, GameMetadata | None]:
+        """Return (ForegroundProcess or None, matched GameMetadata or None)."""
+        get_proc = getattr(self._probe, "get_foreground_process", None)
+        if callable(get_proc):
+            proc = get_proc()
+            if not isinstance(proc, ForegroundProcess):
+                return None, None
+            cleaned = proc.exe_name.strip().lower()
+            if not cleaned or proc.pid <= 0:
+                return None, None
+            norm = ForegroundProcess(pid=proc.pid, exe_name=cleaned)
+            return norm, self._state[1].get(cleaned)
+        exe, game = self.detect_active_game()
+        if exe is None:
+            return None, None
+        return ForegroundProcess(pid=0, exe_name=exe), game

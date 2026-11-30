@@ -24,6 +24,7 @@ from dualsense_bridge.audio.haptics import HapticsConfig
 from dualsense_bridge.core._runtime._engine_audio import EngineAudioCoordinator
 from dualsense_bridge.core._runtime._fw2_runtime import Fw2RuntimeCoordinator
 from dualsense_bridge.core._runtime._fw3_runtime import Fw3RuntimeCoordinator, _Fw3EngineMixin
+from dualsense_bridge.core._runtime._process_follow import _ProcessFollowEngineMixin
 from dualsense_bridge.core._runtime._subscribers import SnapshotBroadcaster
 from dualsense_bridge.core.game_detector import GameDetector, GameMetadata
 from dualsense_bridge.core.health_bench import ActuatorBenchStep, build_actuator_bench_command
@@ -45,7 +46,9 @@ _Dict: TypeAlias = dict[str, Any]
 _ResArb: TypeAlias = _profiles_mod.ResolvedArbitration
 
 
-class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
+class DualSenseWorkbenchEngine(
+    _ProcessFollowEngineMixin, _Fw3EngineMixin, _snap._EngineAuxMixin
+):
     """Single narrow-interface coordinator owning controller I/O, profiles, DSP, and recorder."""
 
     def __init__(
@@ -307,13 +310,9 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
             tx, inp = self._read_transport_for_step()
             if inp is not None:
                 fw2_flush = self._on_fw2_input_sample(tx, inp, now=now)
-        changed, needs_mute = False, False
-        if poll_game and self._policy.auto_profile_enabled:
-            exe, game = self._detector.detect_active_game()
-            changed, needs_mute = self._policy.sync_foreground_game(
-                exe, game, connection_mode=self.effective_connection_mode,
-                now=now, defer_speaker_mute=defer_speaker_mute,
-            )
+        changed, needs_mute = self._poll_game_and_auto_follow(
+            now=now, poll_game=poll_game, defer_speaker_mute=defer_speaker_mute
+        )
         a2t_fired = self._audio.feed_live_audio_trigger(
             self._arbiter, self._live_haptics.get_status(),
             connection_mode=self.effective_connection_mode, yield_active=self._policy.yield_active,

@@ -99,6 +99,7 @@ class ProcessLoopbackRequest(BaseModel):
 
     target_pid: StrictOptInt = Field(default=None, ge=1, le=0xFFFFFFFF)
     include_tree: StrictBool = True
+    auto_follow: StrictOptBool = None
 
 
 class TriggerDetentsConfigPatchRequest(BaseModel):
@@ -164,9 +165,17 @@ async def _handle_process_loopback(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = ProcessLoopbackRequest.model_validate(await parse_json_object(request))
-        status = await asyncio.to_thread(
-            engine.configure_process_loopback, req.target_pid, include_tree=req.include_tree
-        )
+        if req.auto_follow is None:
+            status = await asyncio.to_thread(
+                engine.configure_process_loopback, req.target_pid, include_tree=req.include_tree
+            )
+        else:
+            status = await asyncio.to_thread(
+                engine.configure_process_loopback,
+                req.target_pid,
+                include_tree=req.include_tree,
+                auto_follow=req.auto_follow,
+            )
     except (
         ProcessLoopbackUnsupportedError, ValidationError, ValueError, UnicodeDecodeError
     ) as exc:

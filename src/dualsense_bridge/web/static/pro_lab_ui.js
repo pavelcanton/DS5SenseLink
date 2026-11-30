@@ -225,7 +225,7 @@
       ? `Win11 Build ${osBuild || minBuild}+: можно захватить аудио одного процесса без Discord и браузера.`
       : `Per-Process Loopback требует Windows 11 Build ≥${minBuild} (обнаружен: ${osBuild || "—"}). Используйте режим DSP T2 ниже для подавления диалогов.`);
     const tip = supported ? "" : `Недоступно на Win10 (<${minBuild}): используется системный WASAPI Loopback.`;
-    ["fw3-pl-proc", "fw3-pl-tree", "btn-fw3-pl-apply"].forEach((id) => {
+    ["fw3-pl-proc", "fw3-pl-tree", "fw3-pl-autofollow", "btn-fw3-pl-apply"].forEach((id) => {
       const node = $(id);
       if (!node) return;
       node.disabled = !supported || (id === "btn-fw3-pl-apply" && plGuard.inFlight > 0);
@@ -233,13 +233,14 @@
     });
     const pid = isValidNum(st.target_pid) ? Math.round(Number(st.target_pid)) : null;
     const baseText = pid !== null
-      ? `Источник: ${st.target_exe || "Процесс"} (PID ${pid})${st.include_tree === false ? " · только PID" : " · с деревом"}`
-      : "Источник: Вся система (System Loopback)";
+      ? `Источник: ${st.target_exe || "Процесс"} (PID ${pid})${st.include_tree === false ? " · только PID" : " · с деревом"}${st.auto_follow_active ? " · Auto-Follow" : ""}`
+      : `Источник: Вся система (System Loopback)${st.auto_follow ? " · Auto-Follow ожидание" : ""}`;
     window.DSB.setText($("fw3-pl-status"), st.last_error ? `${baseText} · ${st.last_error}` : baseText);
     if (!forceSync && (plGuard.dirty || plGuard.inFlight > 0)) return;
     const activeEl = forceSync ? null : document.activeElement;
     syncFieldValue("fw3-pl-proc", pid !== null ? String(pid) : "", null, activeEl, pid !== null ? `${st.target_exe || "Процесс"} (PID ${pid})` : "Вся система (System Loopback)");
     syncCheckbox("fw3-pl-tree", st.include_tree !== false, activeEl);
+    syncCheckbox("fw3-pl-autofollow", st.auto_follow === true, activeEl);
   }
   function renderT2Config(raw, forceSync = false) {
     const hc = unwrap(raw, "haptics_config");
@@ -267,6 +268,8 @@
     selProc.addEventListener("blur", () => { if (pendingProcState) { const s = pendingProcState; pendingProcState = null; populateProcessOptions(s.procs, s.preferredPid, s.preferredExe); } });
     const chkTree = el("input", { id: "fw3-pl-tree", type: "checkbox", title: initTip, "aria-describedby": "fw3-pl-hint" });
     chkTree.checked = true; chkTree.disabled = true;
+    const chkAuto = el("input", { id: "fw3-pl-autofollow", type: "checkbox", title: initTip });
+    chkAuto.disabled = true;
     const btnRefresh = el("button", { id: "btn-fw3-pl-refresh", type: "button", className: "btn btn-secondary btn-xs", textContent: "Обновить список" });
     const btnApplyPl = el("button", { id: "btn-fw3-pl-apply", type: "button", className: "btn btn-primary btn-xs", title: initTip, "aria-describedby": "fw3-pl-hint", textContent: "Применить источник" });
     btnApplyPl.disabled = true;
@@ -277,7 +280,7 @@
       makeSlider("fw3-t2-duck", "lbl-fw3-t2-duck", "Center-Duck (подавление диалогов)", 0, 1, 0.65, "0.05"),
       makeSlider("fw3-t2-boost", "lbl-fw3-t2-boost", "Transient Boost (акцент ударов)", 0, 2, 0.5, "0.05"),
     ]);
-    wireDirty([selProc, chkTree], plGuard);
+    wireDirty([selProc, chkTree, chkAuto], plGuard);
     wireDirty([selT2, t2Grid.querySelector("#fw3-t2-duck"), t2Grid.querySelector("#fw3-t2-boost")], t2Guard);
     btnRefresh.addEventListener("click", window.DSB.safeButtonAction(btnRefresh, async () => {
       const res = await window.DSB.apiJson("/api/audio/processes"), pl = res && typeof res === "object" ? res.process_loopback : null;
@@ -289,9 +292,9 @@
       if (!plSupported) throw new Error("Per-Process Loopback недоступен на данной версии Windows (<20348).");
       const rawPid = String(selProc.value || "").trim(), parsed = rawPid ? Number(rawPid) : null;
       if (rawPid && (!/^\d+$/.test(rawPid) || !Number.isInteger(parsed) || parsed < 1 || parsed > 0xffffffff)) throw new Error("Некорректный PID целевого процесса.");
-      await guardedPost(plGuard, "/api/audio/process-loopback", { target_pid: parsed, include_tree: Boolean(chkTree.checked) },
+      await guardedPost(plGuard, "/api/audio/process-loopback", { target_pid: parsed, include_tree: Boolean(chkTree.checked), auto_follow: Boolean(chkAuto.checked) },
         renderProcessLoopback, () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.process_loopback,
-        parsed !== null ? `Per-Process Loopback переключён на PID ${parsed}.` : "Включён системный WASAPI Loopback.");
+        parsed !== null ? `Per-Process Loopback переключён на PID ${parsed}.` : (chkAuto.checked ? "Включён авто-захват игр (F7 Game-Follow)." : "Включён системный WASAPI Loopback."));
     }));
     btnT2Save.addEventListener("click", window.DSB.safeButtonAction(btnT2Save, async () => {
       const duck = isValidNum($("fw3-t2-duck").value) ? Number($("fw3-t2-duck").value) : NaN, boost = isValidNum($("fw3-t2-boost").value) ? Number($("fw3-t2-boost").value) : NaN;
@@ -308,6 +311,7 @@
       el("div", { className: "form-grid mt-sm" }, [
         el("label", { for: "fw3-pl-proc", className: "field-wide" }, [document.createTextNode("Источник захвата процесса"), selProc]),
         el("label", { for: "fw3-pl-tree", className: "checkbox-row field-wide" }, [chkTree, el("span", { textContent: "Захватывать дочерние процессы (Include Process Tree)" })]),
+        el("label", { for: "fw3-pl-autofollow", className: "checkbox-row field-wide" }, [chkAuto, el("span", { textContent: "Авто-захват активной игры (F7 Game-Follow)" })]),
       ]),
       el("div", { className: "btn-row wrap" }, [btnRefresh, btnApplyPl]),
       el("p", { id: "fw3-pl-status", className: "fw3-inline-status", role: "status", "aria-live": "polite", textContent: "Источник: Вся система (System Loopback)" }),
