@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import hashlib
 import io
 import json
@@ -12,8 +13,10 @@ import math
 import os
 import pathlib
 import shutil
+import socket
 import stat
 import struct
+import sys
 import threading
 import time
 import types
@@ -28,7 +31,10 @@ from pydantic import ValidationError
 
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.mods import _dsx_codec
+from dualsense_bridge.mods import _fs_safe as fs_safe_mod
+from dualsense_bridge.mods import _http_safe as http_safe_mod
 from dualsense_bridge.mods import downloader as downloader_mod
+from dualsense_bridge.mods import dsx_udp as dsx_udp_mod
 from dualsense_bridge.mods import installer as installer_mod
 from dualsense_bridge.mods._fs_safe import (
     _is_junction_path,
@@ -59,7 +65,6 @@ from dualsense_bridge.mods.dsx_udp import (
     DsxTriggerMode,
     DsxUdpServer,
     _DsxDatagramProtocol,
-    _summarize_dsx_instructions,
     process_dsx_packet,
 )
 from dualsense_bridge.mods.installer import ModInstaller, inspect_zip_members
@@ -509,7 +514,7 @@ def test_r2_non_finite_1e400_and_type_confusion_across_all_12_instruction_types(
     for raw in non_finite_packets:
         res = process_dsx_packet(raw, engine)
         assert res.applied_count == 0 and len(res.errors) >= 1
-        assert _summarize_dsx_instructions(raw) == (0, [])
+        assert res.instruction_count is None
 
     # Direct _normalize_dsx_json rejects programmatic non-finite floats too
     for bad_float in (float("inf"), float("-inf"), float("nan")):
@@ -665,17 +670,22 @@ def test_r2_wiretap_flood_resilience_scrubbing_and_stats_copy_isolation(
     )
 
     # Confirm valid packet with wiretap enabled reuses parsed result (zero double JSON parse)
-    sum_calls = 0
+    import dualsense_bridge.mods.dsx_udp as _dsx_udp_mod
 
-    def _spy_sum(data: bytes) -> tuple[int, list[int]]:
-        nonlocal sum_calls
-        sum_calls += 1
-        return _summarize_dsx_instructions(data)
+    assert not hasattr(_dsx_udp_mod, "_summarize_dsx_instructions")
+    loads_calls = 0
+    orig_loads = json.loads
 
-    monkeypatch.setattr("dualsense_bridge.mods.dsx_udp._summarize_dsx_instructions", _spy_sum)
+    def _spy_loads(*args: Any, **kwargs: Any) -> Any:
+        nonlocal loads_calls
+        loads_calls += 1
+        return orig_loads(*args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", _spy_loads)
     valid_pkt = _encode_dsx([{"type": 2, "parameters": [0, 5, 6, 7]}])
     srv.handle_datagram(valid_pkt, ("127.0.0.1", 53_000))
-    assert sum_calls == 0
+    assert loads_calls == 1
+    monkeypatch.undo()
 
     # Flood 500 rapid datagrams + non-loopback + forbidden port 3240 carrying sensitive tokens
     noisy_payload = (
@@ -1263,16 +1273,18 @@ def test_r2_mid_install_rollback_preserves_preexisting_empty_dirs_and_reparse_6t
         with pytest.raises(ValueError, match="Corrupt"):
             read_bounded_json_file(jf)
 
-    # _backup_existing_target rejects non-regular target file
-    orig_lstat = os.lstat
+    # _backup_existing_target rejects non-regular target file (handle-pinned os.fstat)
+    orig_fstat = os.fstat
     monkeypatch.setattr(
-        os, "lstat", lambda _p: types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
+        os, "fstat", lambda _fd: types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
     )
-    with pytest.raises(ValueError, match="non-regular"):
-        installer_mod._backup_existing_target(
-            game_dir / "orig.ini", backups.resolve(), pathlib.Path("orig.ini")
-        )
-    monkeypatch.setattr(os, "lstat", orig_lstat)
+    try:
+        with pytest.raises(ValueError, match="non-regular"):
+            installer_mod._backup_existing_target(
+                game_dir / "orig.ini", backups.resolve(), pathlib.Path("orig.ini")
+            )
+    finally:
+        monkeypatch.setattr(os, "fstat", orig_fstat)
 
     # Deprecated 6to4 SSRF & 192.88.99.0/24 relay blocked
     assert is_global_ip_address("2002:0808:0808::1") is False
@@ -1288,3 +1300,757 @@ def test_r2_mid_install_rollback_preserves_preexisting_empty_dirs_and_reparse_6t
     ):
         with pytest.raises(ValidationError):
             ModCatalogEntry.model_validate(_sample_gh_entry(release_api_url=bad_api))
+
+
+# =============================================================================
+# WAVE 2 AUDIT REGRESSION & BRANCH COVERAGE (FIX-01..FIX-11)
+# =============================================================================
+
+
+def test_w2_fs_safe_handle_reparse_and_pii_scrubbing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-04, FIX-09, FIX-11: single-lstat reparse fallback, Win32 handle check & PII scrub."""
+    f = tmp_path / "sample.json"
+    f.write_text('{"ok": true}', encoding="utf-8")
+
+    # Single-lstat S_ISLNK & is_junction fallbacks (without st_reparse_tag)
+    orig_lstat = os.lstat
+    monkeypatch.setattr(os, "lstat", lambda _p: types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777))
+    assert fs_safe_mod._is_symlink_or_junction(f) is True
+
+    monkeypatch.setattr(os, "lstat", lambda _p: types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600))
+    for fn, expected in (
+        (lambda: True, True),
+        (lambda: False, False),
+        (lambda: (_ for _ in ()).throw(FileNotFoundError()), False),
+        (lambda: (_ for _ in ()).throw(PermissionError()), True),
+    ):
+        stub = types.SimpleNamespace(is_junction=fn)
+        assert fs_safe_mod._lstat_reparse_state(cast(Any, stub), check_symlink=False) is expected
+    assert (
+        fs_safe_mod._lstat_reparse_state(cast(Any, types.SimpleNamespace()), check_symlink=False)
+        is False
+    )
+    monkeypatch.setattr(os, "lstat", orig_lstat)
+
+    # _strip_win32_extended_prefix UNC branch
+    assert (
+        fs_safe_mod._strip_win32_extended_prefix(r"\\?\UNC\srv\share\a.txt") == r"\\srv\share\a.txt"
+    )
+    assert fs_safe_mod._strip_win32_extended_prefix(r"plain\a.txt") == r"plain\a.txt"
+
+    # _get_win32_final_path_fn when WinDLL unavailable
+    monkeypatch.setattr(fs_safe_mod, "_GET_FINAL_PATH_FN", None)
+    monkeypatch.setattr(ctypes, "WinDLL", None, raising=False)
+    with pytest.raises(OSError, match="WinDLL unavailable"):
+        fs_safe_mod._get_win32_final_path_fn()
+    monkeypatch.undo()
+
+    # _verify_open_handle_path branches: non-nt, OSError, needed==0, resize/bound/mismatch
+    monkeypatch.setattr(os, "name", "posix")
+    fs_safe_mod._verify_open_handle_path(0, f)
+    monkeypatch.undo()
+
+    if os.name == "nt" and sys.platform == "win32":
+        with f.open("rb") as fh:
+            fd = fh.fileno()
+            fs_safe_mod._verify_open_handle_path(fd, f)
+            monkeypatch.setattr(
+                fs_safe_mod, "_get_win32_final_path_fn", lambda: (_ for _ in ()).throw(OSError("x"))
+            )
+            with pytest.raises(ValueError, match="Unable to verify"):
+                fs_safe_mod._verify_open_handle_path(fd, f)
+
+            monkeypatch.setattr(fs_safe_mod, "_get_win32_final_path_fn", lambda: lambda *_a: 0)
+            with pytest.raises(ValueError, match="Unable to verify"):
+                fs_safe_mod._verify_open_handle_path(fd, f)
+
+            monkeypatch.setattr(
+                fs_safe_mod,
+                "_get_win32_final_path_fn",
+                lambda: lambda *_a: fs_safe_mod._MAX_FINAL_PATH_CHARS + 5,
+            )
+            with pytest.raises(ValueError, match="exceeds safety bound"):
+                fs_safe_mod._verify_open_handle_path(fd, f)
+
+            calls = {"n": 0}
+
+            def _grow_then_fail(_h: Any, _buf: Any, _n: int, _flags: int) -> int:
+                calls["n"] += 1
+                return 600 if calls["n"] == 1 else 0
+
+            monkeypatch.setattr(fs_safe_mod, "_get_win32_final_path_fn", lambda: _grow_then_fail)
+            with pytest.raises(ValueError, match="Unable to verify"):
+                fs_safe_mod._verify_open_handle_path(fd, f)
+
+            calls["n"] = 0
+            resolved_str = str(f.resolve())
+
+            def _grow_then_match(_h: Any, buf: Any, _n: int, _flags: int) -> int:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return 600
+                buf.value = "\\\\?\\" + resolved_str
+                return len(buf.value)
+
+            monkeypatch.setattr(fs_safe_mod, "_get_win32_final_path_fn", lambda: _grow_then_match)
+            fs_safe_mod._verify_open_handle_path(fd, f)
+
+            def _wrong_path(_h: Any, buf: Any, _n: int, _flags: int) -> int:
+                buf.value = r"\\?\C:\Other\evil.json"
+                return len(buf.value)
+
+            monkeypatch.setattr(fs_safe_mod, "_get_win32_final_path_fn", lambda: _wrong_path)
+            with pytest.raises(ValueError, match="TOCTOU swap"):
+                fs_safe_mod._verify_open_handle_path(fd, f)
+            monkeypatch.undo()
+
+    # _make_writable skips symlinks; atomic_write_bytes symlink parent/dest/swap guards
+    monkeypatch.setattr(fs_safe_mod, "_is_symlink_or_junction", lambda _p: True)
+    fs_safe_mod._make_writable(f)
+    with pytest.raises(ValueError, match="symlink or junction directory"):
+        fs_safe_mod.atomic_write_bytes(f, b"hi")
+    monkeypatch.setattr(fs_safe_mod, "_is_symlink_or_junction", lambda p: p == f)
+    with pytest.raises(ValueError, match="symlink or junction"):
+        fs_safe_mod.atomic_write_bytes(f, b"hi")
+    seen = {"n": 0}
+
+    def _flip_on_second(p: pathlib.Path) -> bool:
+        if p == f:
+            seen["n"] += 1
+            return seen["n"] >= 2
+        return False
+
+    monkeypatch.setattr(fs_safe_mod, "_is_symlink_or_junction", _flip_on_second)
+    with pytest.raises(ValueError, match="symlink or junction"):
+        fs_safe_mod.atomic_write_bytes(f, b"hi")
+    monkeypatch.undo()
+
+    # read_bounded_json_file symlink, non-regular fstat, and post-read overflow
+    monkeypatch.setattr(fs_safe_mod, "_is_symlink_or_junction", lambda _p: True)
+    with pytest.raises(ValueError, match="symlink/junction"):
+        read_bounded_json_file(f)
+    monkeypatch.undo()
+
+    orig_fstat = os.fstat
+    monkeypatch.setattr(
+        os, "fstat", lambda _fd: types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_size=4)
+    )
+    with pytest.raises(ValueError, match="regular file"):
+        read_bounded_json_file(f)
+    monkeypatch.setattr(
+        os, "fstat", lambda _fd: types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=1)
+    )
+    with pytest.raises(ValueError, match="Oversized"):
+        read_bounded_json_file(f, max_bytes=4)
+    monkeypatch.setattr(os, "fstat", orig_fstat)
+
+    # FIX-09 PII path & URL secret scrubbing
+    assert "<path>" in scrub_windows_paths(r"err \Device\HarddiskVolume3\Users\O'Brien\cfg.ini")
+    assert scrub_windows_paths("bad 'C:\\Users\\Alice\\file.zip'") == "bad '<path>'"
+    assert "Smith" not in scrub_windows_paths(r"C:\Users\Smith, John;Admin\save.dat")
+    assert "alice" not in scrub_windows_paths("failed at /Users/alice/mods and /home/bob/data")
+    assert "Alice" not in scrub_windows_paths(r"see \Users\Alice\AppData and C:Users/Bob/x")
+    assert (
+        fs_safe_mod.scrub_url_secrets(
+            "https://user:pw@example.com/a?tok=1 secret=mysecret",
+            extra_secrets=cast(Any, [123, "   ", "mysecret"]),
+        )
+        == "https://example.com/a secret=<redacted>"
+    )
+    assert downloader_mod.strip_url_query_and_fragment("https://u:pw@github.com/a/b?x=1#f") == (
+        "https://github.com/a/b"
+    )
+
+
+def test_w2_http_safe_port_3240_and_defaults() -> None:
+    """FIX-08: Port 3240 hard isolation and secure-by-default block_private_ips=True."""
+    default_fetcher = AiohttpSafeFetcher()
+    assert default_fetcher._block_private_ips is True
+    with pytest.raises(ValueError, match="bool"):
+        AiohttpSafeFetcher(block_private_ips=cast(Any, "yes"))
+
+    with pytest.raises(ValueError, match="malformed"):
+        http_safe_mod._validate_request_url("https://example.com:notaport/file")
+    with pytest.raises(ValueError, match="3240"):
+        http_safe_mod._validate_request_url("http://127.0.0.1:3240/x")
+    with pytest.raises(ValueError, match="3240"):
+        default_fetcher._build_connector("http://127.0.0.1:3240/x", block_private=False)
+
+    assert http_safe_mod.get_header_ci({"X-Test": "1"}, "missing") is None
+    hdrs = http_safe_mod._prepare_request_headers({"Accept-Encoding": "gzip"})
+    assert hdrs["Accept-Encoding"] == "gzip"
+
+    class _StubResolver(aiohttp.abc.AbstractResolver):
+        def __init__(self, entries: list[Any]) -> None:
+            self._entries = entries
+            self.closed = False
+
+        async def resolve(
+            self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_UNSPEC
+        ) -> list[Any]:
+            return self._entries
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def _run() -> None:
+        own_res = http_safe_mod._SafeIpResolver()
+        with pytest.raises(ValueError, match="3240"):
+            await own_res.resolve("example.com", 3240)
+        await own_res.close()
+
+        stub = _StubResolver([{"host": "93.184.216.34", "port": 3240}])
+        wrapped = http_safe_mod._SafeIpResolver(stub)
+        with pytest.raises(ValueError, match="3240"):
+            await wrapped.resolve("example.com", 443)
+        await wrapped.close()
+        assert stub.closed is False  # external resolver is not closed
+
+    asyncio.run(_run())
+
+
+def test_w2_dsx_udp_lifecycle_teardown_and_throttling(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """FIX-05 & FIX-10: cross-loop teardown, localhost IPv4 bind, raw-sock close & log throttle."""
+    engine, _ = _make_engine(tmp_path, name="dsx_w2")
+    with pytest.raises(TypeError, match="on_packet_recorded"):
+        DsxUdpServer(engine, on_packet_recorded=cast(Any, 123))
+    with pytest.raises(TypeError, match="is_enabled"):
+        DsxUdpServer(engine, is_enabled=cast(Any, "bad"))
+
+    srv = DsxUdpServer(engine, host="localhost", port=0, max_packets_per_sec=1.0, burst_capacity=1)
+    with pytest.raises(TypeError, match="callback"):
+        srv.set_wiretap_callback(cast(Any, 999))
+    with pytest.raises(TypeError, match="is_enabled"):
+        srv.set_wiretap_callback(None, is_enabled=cast(Any, 999))
+
+    # _close_raw_socket variants
+    closed_hits: list[str] = []
+    dsx_udp_mod._close_raw_socket(None)
+
+    class _FakeRawSock:
+        def close(self) -> None:
+            closed_hits.append("raw")
+
+    class _FakeTransport:
+        def __init__(self, *, extra_raises: bool = False, has_sock: bool = True) -> None:
+            self._extra_raises = extra_raises
+            self._sock = _FakeRawSock() if has_sock else None
+            self.closed = False
+
+        def get_extra_info(self, name: str) -> Any:
+            if self._extra_raises:
+                raise RuntimeError("boom")
+            return types.SimpleNamespace(_sock=_FakeRawSock()) if self._sock else None
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+    dsx_udp_mod._close_raw_socket(cast(Any, _FakeTransport()))
+    dsx_udp_mod._close_raw_socket(cast(Any, _FakeTransport(extra_raises=True)))
+    dsx_udp_mod._close_raw_socket(cast(Any, _FakeTransport(has_sock=False)))
+    assert len(closed_hits) == 2
+
+    # Protocol closing guard & connection_lost(exc)
+    proto = _DsxDatagramProtocol(srv, active=True)
+    ft = _FakeTransport()
+    ft.closed = True
+    proto.connection_made(cast(Any, ft))
+    proto.datagram_received(b"{}", ("127.0.0.1", 55000))
+    proto.connection_lost(OSError("peer reset"))
+    assert proto.closed_evt.is_set() and proto.closed_sync_evt.is_set()
+
+    # localhost binds IPv4 127.0.0.1 while reporting host="localhost"; stale transport teardown
+    async def _start_only() -> int:
+        p = await srv.start()
+        assert srv.get_stats()["host"] == "localhost"
+        sock = srv._transport.get_extra_info("socket") if srv._transport else None
+        assert sock is not None and sock.family == socket.AF_INET
+        return p
+
+    loop1 = asyncio.new_event_loop()
+    try:
+        p1 = loop1.run_until_complete(_start_only())
+        assert p1 > 0
+    finally:
+        loop1.close()
+    assert srv.is_running is False  # owner loop closed
+
+    # Restart on a fresh loop tears down stale closed-loop transport & binds cleanly
+    async def _restart_and_teardown_edges() -> None:
+        p2 = await srv.start()
+        assert p2 > 0 and srv.is_running is True
+        monkeypatch.setattr(dsx_udp_mod, "_TRANSPORT_CLOSE_TIMEOUT_S", 0.01)
+
+        # Same-loop RuntimeError on transport.close() -> raw socket fallback
+        rt = _FakeTransport()
+        rt.close = lambda: (_ for _ in ()).throw(RuntimeError("closed"))  # type: ignore[method-assign]
+        await srv._teardown_transport(
+            cast(Any, rt), None, asyncio.get_running_loop(), asyncio.get_running_loop()
+        )
+
+        # Same-loop timeout waiting closed_evt -> raw socket fallback
+        stuck_p = _DsxDatagramProtocol(srv)
+        stuck_t = _FakeTransport()
+        stuck_p.connection_made(cast(Any, stuck_t))
+        await srv._teardown_transport(
+            cast(Any, stuck_t), stuck_p, asyncio.get_running_loop(), asyncio.get_running_loop()
+        )
+
+        # Foreign running loop: RuntimeError, timeout, and stopped-loop fallbacks
+        class _FakeLoop:
+            def __init__(self, *, running: bool, fail_call: bool = False) -> None:
+                self._running = running
+                self._fail = fail_call
+
+            def is_closed(self) -> bool:
+                return False
+
+            def is_running(self) -> bool:
+                return self._running
+
+            def call_soon_threadsafe(self, fn: Any) -> None:
+                if self._fail:
+                    raise RuntimeError("loop gone")
+
+        fl_fail = _FakeLoop(running=True, fail_call=True)
+        await srv._teardown_transport(
+            cast(Any, _FakeTransport()), None, cast(Any, fl_fail), asyncio.get_running_loop()
+        )
+        fl_timeout = _FakeLoop(running=True, fail_call=False)
+        p_to = _DsxDatagramProtocol(srv)
+        t_to = _FakeTransport()
+        p_to.connection_made(cast(Any, t_to))
+        await srv._teardown_transport(
+            cast(Any, t_to), p_to, cast(Any, fl_timeout), asyncio.get_running_loop()
+        )
+        fl_stopped = _FakeLoop(running=False)
+        await srv._teardown_transport(
+            cast(Any, _FakeTransport()), None, cast(Any, fl_stopped), asyncio.get_running_loop()
+        )
+
+        # _ensure_audio_worker_on_loop & _enqueue_base64_audio cross-loop RuntimeError fallback
+        srv._ensure_audio_worker_on_loop()
+        srv._pending_audio_b64 = "AAAA"
+        srv._loop = cast(Any, fl_stopped)
+        srv._ensure_audio_worker_on_loop()
+        srv._loop = cast(Any, fl_fail)
+        monkeypatch.setattr(engine, "process_base64_haptic_audio", lambda _b: None)
+        srv._enqueue_base64_audio("AAAA", prevalidated=True)
+        srv._loop = asyncio.get_running_loop()
+        await srv.stop()
+        assert srv._stopping is False and srv._loop is None
+
+    asyncio.run(_restart_and_teardown_edges())
+
+    # __del__ closes lingering transport without raising
+    lingering = _FakeTransport()
+    srv._transport = cast(Any, lingering)
+    srv.__del__()
+    assert srv._transport is None
+
+    # Wiretap predicate False / raising & callback raising + throttled warnings & DEBUG rate limit
+    srv.set_wiretap_callback(lambda **_kw: None, is_enabled=lambda: False)
+    assert srv._get_active_wiretap_cb() is None
+    srv.set_wiretap_callback(
+        lambda **_kw: None, is_enabled=lambda: (_ for _ in ()).throw(RuntimeError("e"))
+    )
+    assert srv._get_active_wiretap_cb() is None
+    srv.set_wiretap_callback(
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("cb")), is_enabled=lambda: True
+    )
+    srv._invoke_wiretap_cb(None, instruction_count=0, instruction_types=[], applied=0, errors=0)
+    with caplog.at_level(logging.DEBUG, logger="dualsense_bridge.mods.dsx_udp"):
+        srv.handle_datagram(b"{}", ("192.168.1.50", 5000))
+        srv.handle_datagram(b"{}", ("192.168.1.50", 5000))  # throttled
+        srv.handle_datagram(b"{}", ("127.0.0.1", FORBIDDEN_DSX_UDP_PORT))
+        srv.handle_datagram(b"{}", ("127.0.0.1", FORBIDDEN_DSX_UDP_PORT))  # throttled
+        srv.handle_datagram(b'{"instructions":[]}', ("127.0.0.1", 55001))
+        srv.handle_datagram(b'{"instructions":[]}', ("127.0.0.1", 55001))  # rate-limited DEBUG
+    warns = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warns) == 2  # 1 non_loopback + 1 forbidden_port (second of each throttled)
+
+
+def test_w2_dsx_codec_modes_coalescing_and_wav_prevalidator(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-10: Mode 8/18/zero-off, packet coalescing, HID error guard & WAV CPU-bomb validator."""
+    assert _dsx_codec._is_safe_reply_port(True, 6969) is False
+    assert _dsx_codec._transport_is_closing(None) is True
+    assert _dsx_codec._as_bool_flag([], 0, True) is True
+
+    engine, _ = _make_engine(tmp_path, name="codec_w2")
+    # Mode 8 single-arg frequency, Mode 18 float period & zero-force -> OFF
+    res = process_dsx_packet(
+        _encode_dsx(
+            [
+                {"type": 1, "parameters": [0, 1, DsxTriggerMode.VIBRATE_TRIGGER, 42]},
+                {"type": 1, "parameters": [0, 2, DsxTriggerMode.MACHINE, 1, 7, 3, 5, 10, 1.5]},
+            ]
+        ),
+        engine,
+    )
+    assert res.applied_count == 2 and not res.errors
+    assert _dsx_codec._as_machine_period([30.0], 0) == 255
+    for bad_period in (True, -0.5, float("nan"), "fast"):
+        with pytest.raises(ValueError, match="Machine period"):
+            _dsx_codec._as_machine_period([bad_period], 0)
+
+    # Zero force/frequency encodes cleanly to TriggerOpcode.OFF
+    for mode, extra in (
+        (DsxTriggerMode.VIBRATE_TRIGGER, [0]),
+        (DsxTriggerMode.BOW, [1, 4, 0, 0]),
+        (DsxTriggerMode.GALLOPING, [1, 5, 1, 2, 0]),
+        (DsxTriggerMode.SEMI_AUTOMATIC_GUN, [2, 5, 0]),
+        (DsxTriggerMode.AUTOMATIC_GUN, [1, 0, 10]),
+        (DsxTriggerMode.MACHINE, [1, 5, 0, 0, 0, 0]),
+    ):
+        eff = _dsx_codec.translate_dsx_trigger(mode, extra)
+        assert eff.encode()[0] == 0x05  # TriggerOpcode.OFF
+
+    # Coalescing: multiple LED + trigger patches flush once; RESET discards superseded pending state
+    mod_calls: list[Any] = []
+    trig_calls: list[str] = []
+    orig_mod = engine.apply_mod_command
+    orig_trig = engine.apply_trigger
+
+    def _spy_mod(cmd: OutputCommand, *, ttl_seconds: float = 5.0) -> Any:
+        mod_calls.append(cmd)
+        return orig_mod(cmd, ttl_seconds=ttl_seconds)
+
+    def _spy_trig(side: Any, eff: Any, *, source: Any = "USER", ttl_seconds: float = 5.0) -> Any:
+        trig_calls.append(str(side))
+        return orig_trig(side, eff, source=source, ttl_seconds=ttl_seconds)
+
+    monkeypatch.setattr(engine, "apply_mod_command", _spy_mod)
+    monkeypatch.setattr(engine, "apply_trigger", _spy_trig)
+    pkt = _encode_dsx(
+        [
+            {"type": 2, "parameters": [0, 10, 20, 30]},
+            {"type": 2, "parameters": [0, 40, 50, 60]},
+            {"type": 1, "parameters": [0, 1, DsxTriggerMode.RIGID]},
+            {"type": 1, "parameters": [0, 1, DsxTriggerMode.HARD]},
+            {"type": 11, "parameters": [0]},  # GET_CONTROLLER_STATUS flushes pending first
+            {"type": 2, "parameters": [0, 1, 2, 3]},
+            {
+                "type": 7,
+                "parameters": [0],
+            },  # RESET_TO_USER_SETTINGS discards superseded pending LED
+        ]
+    )
+    c_res = process_dsx_packet(pkt, engine)
+    assert c_res.status_reply is not None and not c_res.errors
+    assert len(mod_calls) == 1 and len(trig_calls) == 1
+
+    # HID OSError inside instruction loop is caught cleanly
+    monkeypatch.setattr(engine, "reset_mod_override", lambda: (_ for _ in ()).throw(OSError("hid")))
+    err_res = process_dsx_packet(_encode_dsx([{"type": 7, "parameters": [0]}]), engine)
+    assert any("HID error" in e for e in err_res.errors)
+
+    # WAV header pre-validator (FIX-10)
+    with pytest.raises(ValueError, match="base64 string"):
+        _dsx_codec._validate_base64_audio_payload(cast(Any, 123))
+    with pytest.raises(ValueError, match="char cap"):
+        _dsx_codec._validate_base64_audio_payload("A" * (_dsx_codec.MAX_BASE64_AUDIO_CHARS + 4))
+    monkeypatch.setattr(
+        base64, "b64decode", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad"))
+    )
+    with pytest.raises(ValueError, match="Invalid base64"):
+        _dsx_codec._validate_base64_audio_payload("AAAA")
+    monkeypatch.undo()
+
+    def _wav_b64(
+        fmt_body: bytes, data_len: int, *, riff_tag: bytes = b"WAVE", extra_chunk: bytes = b""
+    ) -> str:
+        body = riff_tag + extra_chunk + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body
+        body += b"data" + struct.pack("<I", data_len) + (b"\x00" * min(data_len, 16))
+        raw = b"RIFF" + struct.pack("<I", len(body)) + body
+        return base64.b64encode(raw).decode("ascii")
+
+    # Bad RIFF/WAVE header, truncated fmt, bad block_align, and 48x upsample bomb
+    with pytest.raises(ValueError, match="malformed RIFF/WAVE"):
+        _dsx_codec._prevalidate_wav_bytes(b"RIFF\x04\x00\x00\x00AVI ")
+    with pytest.raises(ValueError, match="truncated fmt"):
+        _dsx_codec._validate_base64_audio_payload(_wav_b64(b"\x01\x00\x01\x00", 8))
+    bad_align = struct.pack("<HHIIHH", 1, 2, 48000, 192000, 2, 16)
+    with pytest.raises(ValueError, match="nBlockAlign"):
+        _dsx_codec._validate_base64_audio_payload(_wav_b64(bad_align, 16))
+    # 8kHz mono 8-bit: 8001 bytes = 8001 frames -> 8001 * 6 = 48006 > 48000 resampled cap!
+    upsample_fmt = struct.pack("<HHIIHH", 1, 1, 8000, 8000, 1, 8)
+    raw_bomb = (
+        b"RIFF" + struct.pack("<I", 36 + 8001) + b"WAVEfmt " + struct.pack("<I", 16) + upsample_fmt
+    )
+    raw_bomb += b"data" + struct.pack("<I", 8001) + (b"\x00" * 8001)
+    with pytest.raises(ValueError, match="resampled 48kHz frame cap"):
+        _dsx_codec._prevalidate_wav_bytes(raw_bomb)
+
+    # WAVEFORMATEXTENSIBLE branches (valid PCM, truncated, bad cbSize, bad valid_bits)
+    pcm_guid = next(
+        k for k, v in _dsx_codec._EXTENSIBLE_SUBFORMATS.items() if v == _dsx_codec._WAV_FMT_PCM
+    )
+    flt_guid = next(
+        k
+        for k, v in _dsx_codec._EXTENSIBLE_SUBFORMATS.items()
+        if v == _dsx_codec._WAV_FMT_IEEE_FLOAT
+    )
+    good_ext = (
+        struct.pack("<HHIIHHHHHI", 0xFFFE, 2, 48000, 192000, 4, 16, 22, 16, 3, 0)[:24] + pcm_guid
+    )
+    junk = b"JUNK" + struct.pack("<I", 2) + b"\x00\x00"
+    _dsx_codec._validate_base64_audio_payload(_wav_b64(good_ext, 16, extra_chunk=junk))
+    with pytest.raises(ValueError, match="truncated WAVEFORMATEXTENSIBLE"):
+        _dsx_codec._validate_base64_audio_payload(_wav_b64(good_ext[:24], 16))
+    bad_cb = (
+        struct.pack("<HHIIHHHHHI", 0xFFFE, 2, 48000, 192000, 4, 16, 10, 16, 3, 0)[:24] + pcm_guid
+    )
+    with pytest.raises(ValueError, match="cbSize"):
+        _dsx_codec._validate_base64_audio_payload(_wav_b64(bad_cb, 16))
+    bad_flt = (
+        struct.pack("<HHIIHHHHHI", 0xFFFE, 2, 48000, 384000, 8, 32, 22, 24, 3, 0)[:24] + flt_guid
+    )
+    with pytest.raises(ValueError, match="float wValidBitsPerSample"):
+        _dsx_codec._validate_base64_audio_payload(_wav_b64(bad_flt, 16))
+    bad_vb = (
+        struct.pack("<HHIIHHHHHI", 0xFFFE, 2, 48000, 192000, 4, 16, 22, 0, 3, 0)[:24] + pcm_guid
+    )
+    with pytest.raises(ValueError, match="wValidBitsPerSample"):
+        _dsx_codec._validate_base64_audio_payload(_wav_b64(bad_vb, 16))
+
+
+def test_w2_installer_paths_zip_bombs_rollback_and_symlinks(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """FIX-01, FIX-02, FIX-03, FIX-04, FIX-06, FIX-07, FIX-09: installer & path hardening."""
+    # FIX-01: ProgramW6432 + ancestor-of-protected-root blocked, Steam game dir allowed
+    fake_pf = tmp_path / "ProgramW6432Root"
+    steam_game = fake_pf / "Steam" / "steamapps" / "common" / "TestGame"
+    steam_game.mkdir(parents=True)
+    monkeypatch.setenv("ProgramW6432", str(fake_pf))
+    with pytest.raises(ValueError, match="protected|system|Program Files"):
+        validate_safe_game_dir(fake_pf)
+    assert validate_safe_game_dir(steam_game) == steam_game.resolve()
+    protected_child = tmp_path / "workspace" / "protected"
+    protected_child.mkdir(parents=True)
+    with pytest.raises(ValueError, match="protected|ancestor|system"):
+        validate_safe_game_dir(tmp_path / "workspace", extra_blocked_roots=[protected_child])
+    monkeypatch.undo()
+
+    # FIX-07: inspect_zip_members invalid compress_size & >100:1 ratio bomb
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    buf_ratio = io.BytesIO()
+    with zipfile.ZipFile(buf_ratio, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("zeros.bin", b"\x00" * (1_100_000))
+    with (
+        zipfile.ZipFile(io.BytesIO(buf_ratio.getvalue()), "r") as zf,
+        pytest.raises(ValueError, match="compression ratio"),
+    ):
+        inspect_zip_members(zf, game_dir)
+
+    buf_small = io.BytesIO()
+    with zipfile.ZipFile(buf_small, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("ok.ini", b"hello=1\n")
+    with zipfile.ZipFile(io.BytesIO(buf_small.getvalue()), "r") as zf:
+        bad_info = zf.infolist()[0]
+        orig_comp = bad_info.compress_size
+        bad_info.compress_size = 0
+        with pytest.raises(ValueError, match="invalid compressed size"):
+            inspect_zip_members(zf, game_dir)
+        bad_info.compress_size = orig_comp
+
+        # _write_member_bounded guards: symlink parent, symlink dest, is_dir, >info.file_size, swap
+        target_file = game_dir / "ok.ini"
+        monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda p: p == game_dir)
+        with pytest.raises(ValueError, match="symlink/junction target directory"):
+            installer_mod._write_member_bounded(zf, bad_info, target_file, 1024)
+        monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda p: p == target_file)
+        with pytest.raises(ValueError, match="overwrite symlink/junction"):
+            installer_mod._write_member_bounded(zf, bad_info, target_file, 1024)
+        monkeypatch.undo()
+
+        dir_coll = game_dir / "adir"
+        dir_coll.mkdir()
+        with pytest.raises(ValueError, match="overwrite directory"):
+            installer_mod._write_member_bounded(zf, bad_info, dir_coll, 1024)
+
+        bad_info.file_size = 2  # smaller than actual 8 bytes
+        spoof_zf = types.SimpleNamespace(open=lambda _i, _m="r": io.BytesIO(b"hello=1\n"))
+        with pytest.raises(ValueError, match="declared header size"):
+            installer_mod._write_member_bounded(cast(Any, spoof_zf), bad_info, target_file, 1024)
+        bad_info.file_size = 8
+
+        seen_w = {"n": 0}
+
+        def _flip_dest(p: pathlib.Path) -> bool:
+            if p == target_file:
+                seen_w["n"] += 1
+                return seen_w["n"] >= 2
+            return False
+
+        monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", _flip_dest)
+        with pytest.raises(ValueError, match="overwrite symlink/junction"):
+            installer_mod._write_member_bounded(zf, bad_info, target_file, 1024)
+        monkeypatch.undo()
+
+    # FIX-02: _resolve_manifest_staged_zip ADS, illegal, relative, trailing, reserved, symlinks
+    stage_root = tmp_path / "stage"
+    backup_root = tmp_path / "backups"
+    installer = ModInstaller(staging_root=stage_root, backup_root=backup_root)
+    mod_dir = stage_root / "test-mod"
+    mod_dir.mkdir(parents=True)
+    mf = mod_dir / "stage_manifest.json"
+    real_zip = mod_dir / "mod.zip"
+    real_zip.write_bytes(buf_small.getvalue())
+
+    monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda p: p == mf)
+    with pytest.raises(ValueError, match="symlink/junction stage manifest"):
+        installer._resolve_manifest_staged_zip(mod_dir, "test-mod")
+    monkeypatch.undo()
+
+    atomic_write_json(mf, {"mod_id": "test-mod", "staged_path": ""})
+    assert installer._resolve_manifest_staged_zip(mod_dir, "test-mod") == (None, None)
+    atomic_write_json(mf, {"mod_id": "test-mod", "staged_path": "", "sha256": "a" * 64})
+    with pytest.raises(FileNotFoundError, match="Pinned staged ZIP path missing"):
+        installer._resolve_manifest_staged_zip(mod_dir, "test-mod")
+
+    for bad_path, pat in (
+        (f"{real_zip}:ads", "NTFS stream"),
+        (str(mod_dir / "bad*.zip"), "Unsafe staged_path characters"),
+        ("relative/mod.zip", "non-absolute"),
+        (f"{real_zip} ", "trailing dot or space"),
+        (str(mod_dir / "CON.zip"), "reserved filename"),
+    ):
+        atomic_write_json(mf, {"mod_id": "test-mod", "staged_path": bad_path})
+        with pytest.raises(ValueError, match=pat):
+            installer._resolve_manifest_staged_zip(mod_dir, "test-mod")
+
+    atomic_write_json(mf, {"mod_id": "test-mod", "staged_path": str(real_zip)})
+    monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda p: p == real_zip)
+    with pytest.raises(ValueError, match="symlink/junction staged artifact"):
+        installer._resolve_manifest_staged_zip(mod_dir, "test-mod")
+    monkeypatch.undo()
+
+    # FIX-04: _open_verified_zip_handle guards (symlink, non-regular, oversized fstat & read)
+    monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda _p: True)
+    with (
+        pytest.raises(ValueError, match="symlink/junction"),
+        installer_mod._open_verified_zip_handle(real_zip, None, "test-mod"),
+    ):
+        pass
+    monkeypatch.undo()
+
+    orig_fstat = os.fstat
+    monkeypatch.setattr(
+        os, "fstat", lambda _fd: types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_size=10)
+    )
+    with (
+        pytest.raises(ValueError, match="non-regular"),
+        installer_mod._open_verified_zip_handle(real_zip, None, "test-mod"),
+    ):
+        pass
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda _fd: types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=999_999_999),
+    )
+    with (
+        pytest.raises(ValueError, match="maximum file size cap"),
+        installer_mod._open_verified_zip_handle(real_zip, None, "test-mod"),
+    ):
+        pass
+    monkeypatch.setattr(installer_mod, "DEFAULT_MAX_DOWNLOAD_BYTES", 4)
+    monkeypatch.setattr(
+        os, "fstat", lambda _fd: types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=2)
+    )
+    with (
+        pytest.raises(ValueError, match="maximum file size cap"),
+        installer_mod._open_verified_zip_handle(real_zip, None, "test-mod"),
+    ):
+        pass
+    monkeypatch.setattr(os, "fstat", orig_fstat)
+    monkeypatch.undo()
+
+    # FIX-03, FIX-06, FIX-09: rollback prevalidation, restore/backup symlink guards & scrubbed logs
+    with pytest.raises(ValueError, match="non-string created_files"):
+        installer_mod._prevalidate_rollback_entries(game_dir, backup_root, [123], [])
+    with pytest.raises(ValueError, match="non-string backed_up_files"):
+        installer_mod._prevalidate_rollback_entries(game_dir, backup_root, [], [123])
+
+    bkp_file = backup_root / "bkp.ini"
+    bkp_file.parent.mkdir(parents=True, exist_ok=True)
+    bkp_file.write_text("orig", encoding="utf-8")
+    monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda p: p == bkp_file)
+    with pytest.raises(ValueError, match="symlink/junction backup"):
+        installer_mod._prevalidate_rollback_entries(
+            game_dir, backup_root, [], ["bkp.ini"], require_backups=True
+        )
+    with pytest.raises(ValueError, match="symlink/junction backup"):
+        installer_mod._atomic_restore_backup_file(
+            bkp_file, game_dir, pathlib.Path("bkp.ini"), game_dir / "bkp.ini"
+        )
+    monkeypatch.undo()
+
+    orig_lstat = os.lstat
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda p: (
+            types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
+            if pathlib.Path(p) == bkp_file
+            else orig_lstat(p)
+        ),
+    )
+    with pytest.raises(ValueError, match="non-regular backup"):
+        installer_mod._prevalidate_rollback_entries(
+            game_dir, backup_root, [], ["bkp.ini"], require_backups=True
+        )
+    monkeypatch.setattr(os, "lstat", orig_lstat)
+
+    monkeypatch.setattr(
+        os, "fstat", lambda _fd: types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
+    )
+    with pytest.raises(ValueError, match="non-regular backup"):
+        installer_mod._atomic_restore_backup_file(
+            bkp_file, game_dir, pathlib.Path("bkp.ini"), game_dir / "bkp.ini"
+        )
+    monkeypatch.setattr(os, "fstat", orig_fstat)
+
+    # _backup_existing_target symlink guards
+    orig_ini = game_dir / "orig.ini"
+    orig_ini.write_text("x=1", encoding="utf-8")
+    missing_bkp_root = tmp_path / "new_bkp_parent" / "bkp_root"
+    missing_bkp_root.parent.mkdir()
+    monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda p: p == backup_root)
+    with pytest.raises(ValueError, match="symlink/junction directory"):
+        installer_mod._backup_existing_target(orig_ini, backup_root, pathlib.Path("orig.ini"))
+    monkeypatch.setattr(
+        installer_mod, "_is_symlink_or_junction", lambda p: p == missing_bkp_root.parent
+    )
+    with pytest.raises(ValueError, match="symlink/junction directory"):
+        installer_mod._backup_existing_target(orig_ini, missing_bkp_root, pathlib.Path("orig.ini"))
+    monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda p: p == orig_ini)
+    with pytest.raises(ValueError, match="symlink/junction target file"):
+        installer_mod._backup_existing_target(orig_ini, backup_root, pathlib.Path("orig.ini"))
+    monkeypatch.undo()
+
+    # FIX-09: _try_rollback_changes logs scrubbed error (no raw Windows user path or traceback)
+    with caplog.at_level(logging.ERROR, logger="dualsense_bridge.mods.installer"):
+        ok = installer_mod._try_rollback_changes(
+            game_dir, backup_root, cast(Any, [123]), [], [], "rollback-test"
+        )
+    assert ok is False
+    assert caplog.records and "C:\\Users\\" not in caplog.records[-1].getMessage()
+    assert caplog.records[-1].exc_info is None
+
+    # stage_local_zip symlink dest guard
+    raw_stage_dest = stage_root / "sym-mod" / "drop.zip"
+    monkeypatch.setattr(installer_mod, "_is_symlink_or_junction", lambda p: p == raw_stage_dest)
+    with pytest.raises(ValueError, match="symlink/junction in staged ZIP"):
+        installer.stage_local_zip("sym-mod", "drop.zip", buf_small.getvalue())
+    monkeypatch.undo()

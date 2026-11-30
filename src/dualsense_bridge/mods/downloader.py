@@ -153,9 +153,12 @@ def get_mod_stage_lock(mod_id: str) -> _WeakRefLock:
 
 
 def strip_url_query_and_fragment(url: str) -> str:
-    """Strip query parameters and fragment before persisting URLs (prevents token leakage)."""
+    """Strip userinfo, query parameters, and fragment before persisting URLs."""
     parsed = urlsplit(url)
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
 @dataclass(frozen=True, slots=True)

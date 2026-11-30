@@ -18,6 +18,7 @@ _CGNAT_V4_NET = ipaddress.IPv4Network("100.64.0.0/10")
 _SIXTOFOUR_RELAY_V4_NET = ipaddress.IPv4Network("192.88.99.0/24")
 _ORCHID_V6_NET = ipaddress.IPv6Network("2001:20::/28")
 _MAX_HTTP_URL_LENGTH: int = 2048
+FORBIDDEN_HTTP_PORT: int = 3240
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,10 +113,19 @@ class _SafeIpResolver(AbstractResolver):
         port: int = 0,
         family: socket.AddressFamily = socket.AF_UNSPEC,
     ) -> list[ResolveResult]:
+        if port == FORBIDDEN_HTTP_PORT:
+            raise ValueError(
+                f"Blocked forbidden HTTP target port {FORBIDDEN_HTTP_PORT} (RuDesktop isolation)"
+            )
         results = await self._base.resolve(host, port, family)
         if not results:
             raise ValueError(f"DNS resolution returned no addresses for host {host!r}")
         for entry in results:
+            if entry.get("port") == FORBIDDEN_HTTP_PORT:
+                raise ValueError(
+                    f"Blocked forbidden HTTP target port {FORBIDDEN_HTTP_PORT} "
+                    "(RuDesktop isolation)"
+                )
             resolved_ip = str(entry.get("host", ""))
             if not is_global_ip_address(resolved_ip):
                 raise ValueError(f"Blocked non-global resolved IP address for host {host!r}")
@@ -150,6 +160,15 @@ def _validate_request_url(url: str) -> str:
         or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in url)
     ):
         raise ValueError("Blocked malformed HTTP request URL")
+    parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Blocked malformed HTTP request URL") from exc
+    if port == FORBIDDEN_HTTP_PORT:
+        raise ValueError(
+            f"Blocked forbidden HTTP target port {FORBIDDEN_HTTP_PORT} (RuDesktop isolation)"
+        )
     return url
 
 
@@ -200,27 +219,25 @@ class AiohttpSafeFetcher:
         self,
         *,
         timeout_seconds: float = 45.0,
-        block_private_ips: bool | None = None,
+        block_private_ips: bool = True,
         resolver: AbstractResolver | None = None,
     ) -> None:
         validated_timeout = _validate_positive_timeout(timeout_seconds)
-        if block_private_ips is not None and not isinstance(block_private_ips, bool):
-            raise ValueError("block_private_ips must be bool or None")
+        if not isinstance(block_private_ips, bool):
+            raise ValueError("block_private_ips must be a bool")
         self._timeout = aiohttp.ClientTimeout(total=validated_timeout)
         self._block_private_ips = block_private_ips
         self._custom_resolver = resolver
 
-    def _should_block_private(self, url: str) -> bool:
-        if self._block_private_ips is True:
-            return True
-        if self._block_private_ips is False:
-            return False
-        parsed = urlsplit(url)
-        host = (parsed.hostname or "").lower()
-        return not (parsed.scheme.lower() == "http" and host in ("127.0.0.1", "::1"))
+    def _should_block_private(self, _url: str) -> bool:
+        return self._block_private_ips
 
     def _build_connector(self, url: str, block_private: bool) -> aiohttp.TCPConnector:
         parsed = urlsplit(url)
+        if parsed.port == FORBIDDEN_HTTP_PORT:
+            raise ValueError(
+                f"Blocked forbidden HTTP target port {FORBIDDEN_HTTP_PORT} (RuDesktop isolation)"
+            )
         ssl_opt: Any = ssl.create_default_context() if parsed.scheme.lower() == "https" else False
         if block_private:
             host = parsed.hostname or ""
@@ -232,7 +249,11 @@ class AiohttpSafeFetcher:
                 force_close=True,
                 ttl_dns_cache=0,
             )
-        return aiohttp.TCPConnector(ssl=ssl_opt, force_close=True)
+        return aiohttp.TCPConnector(
+            resolver=self._custom_resolver,
+            ssl=ssl_opt,
+            force_close=True,
+        )
 
     async def get(
         self, url: str, *, headers: dict[str, str], max_bytes: int

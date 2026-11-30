@@ -426,19 +426,36 @@ class TestDownloaderW2Oracles:
                         f"http://127.0.0.1:{port}/gz", headers={}, max_bytes=1024
                     )
 
-                # block_private_ips=None blocks https/private/DNS->loopback targets
+                # Default block_private_ips=True blocks loopback, private, DNS->loopback & port 3240
                 default_fetcher = AiohttpSafeFetcher(
                     timeout_seconds=5.0, resolver=_MockResolver(["127.0.0.1"])
                 )
                 with pytest.raises(ValueError, match="Blocked non-global"):
                     await default_fetcher.get("https://127.0.0.1/a", headers={}, max_bytes=1024)
                 with pytest.raises(ValueError, match="Blocked non-global"):
+                    await default_fetcher.get(
+                        f"http://127.0.0.1:{port}/gz", headers={}, max_bytes=1024
+                    )
+                with pytest.raises(ValueError, match="Blocked non-global"):
                     await default_fetcher.get("http://169.254.169.254/", headers={}, max_bytes=1024)
                 with pytest.raises(ValueError, match="Blocked non-global"):
                     await default_fetcher.get("http://rebound.local/a", headers={}, max_bytes=1024)
+                with pytest.raises(ValueError, match="3240"):
+                    await default_fetcher.get(
+                        "http://127.0.0.1:3240/a", headers={}, max_bytes=1024
+                    )
 
-                # Literal http://127.0.0.1 with block_private_ips=None keeps raw gzip bytes
-                r_gz = await default_fetcher.get(
+                # Explicit block_private_ips=False allows local test server and keeps raw gzip bytes
+                local_fetcher = AiohttpSafeFetcher(
+                    timeout_seconds=5.0,
+                    block_private_ips=False,
+                    resolver=_MockResolver(["127.0.0.1"]),
+                )
+                with pytest.raises(ValueError, match="3240"):
+                    await local_fetcher.get(
+                        "http://127.0.0.1:3240/a", headers={}, max_bytes=1024
+                    )
+                r_gz = await local_fetcher.get(
                     f"http://127.0.0.1:{port}/gz", headers={"User-Agent": USER_AGENT}, max_bytes=512
                 )
                 assert r_gz.status == 200
@@ -446,7 +463,7 @@ class TestDownloaderW2Oracles:
                 assert r_gz.body[:2] == b"\x1f\x8b"  # NOT transparently decompressed!
 
                 # Non-2xx returns empty body immediately without reading 4096 bytes vs max_bytes=64
-                r_500 = await default_fetcher.get(
+                r_500 = await local_fetcher.get(
                     f"http://127.0.0.1:{port}/err500", headers={}, max_bytes=64
                 )
                 assert r_500.status == 500 and r_500.body == b""

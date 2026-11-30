@@ -130,7 +130,7 @@ def _parse_strict_https_host(url: str) -> str:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Blocked URL containing embedded credentials")
     netloc = parsed.netloc
-    if not netloc or "%5c" in netloc.lower():
+    if not netloc:
         raise ValueError("Blocked unsafe URL authority")
     if ":" in netloc:
         host_part, _, port_part = netloc.partition(":")

@@ -3,57 +3,62 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import math
 import os
 import pathlib
 import re
 import stat
+import sys
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import quote
 
 MAX_MANIFEST_BYTES: int = 256 * 1024
 _IO_REPARSE_TAG_MOUNT_POINT: int = 0xA0000003
 _REPARSE_TAG_NAME_SURROGATE_BIT: int = 0x20000000
+_LOAD_LIBRARY_SEARCH_SYSTEM32: int = 0x00000800
+_FILE_NAME_NORMALIZED: int = 0x0
+_MAX_FINAL_PATH_CHARS: int = 32_768
+_GET_FINAL_PATH_FN: Callable[..., int] | None = None
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _WIN_PATH_RE = re.compile(
-    r"(?:\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]+\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]+)"
+    r"(?:(?i:\\Device\\)[^\\\r\n'\",;:|<>?*\s]+"
+    r"|\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]+\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]+)"
     r"|\\\?\?\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]+\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]+)"
     r"|\\\\[^\\\r\n'\",;:|<>?*\s]+\\"
     r"|(?<![A-Za-z0-9:/])//[^/\r\n'\",;:|<>?*\s]+/"
     r"|[A-Za-z]:\\"
-    r"|(?<![A-Za-z])[A-Za-z]:/(?!/)"
-    r"|(?<![A-Za-z])[A-Za-z]:[^\\\r\n'\",;:|<>?*\s/]+\\)"
-    r"(?:(?![A-Za-z]:\\| (?:and )?https?://)[^\r\n'\",;:|<>?*])*"
+    r"|[A-Za-z]:/(?!/)"
+    r"|(?<![A-Za-z])[A-Za-z]:[^\\\r\n'\",;:|<>?*\s/]+[\\/]"
+    r"|(?<![A-Za-z0-9_\\])\\(?i:Users|Windows|Program Files(?: \(x86\))?|ProgramData)"
+    r"(?:\\|(?=$|[\s'\"()\[\],;]))"
+    r"|(?<![A-Za-z0-9_:/])/(?:Users|home)/)"
+    r"(?:(?![A-Za-z]:[\\/]| (?:and )?(?:https?://|\\\\|//|(?i:\\Device\\)|\\\?\?\\))"
+    r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
 _URL_SECRET_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s'\"<>)\]]*)")
 _BARE_QUERY_RE = re.compile(r"\?[A-Za-z0-9_.%~+-]+=[^\s'\"<>)\]]*")
 
 
-def _lstat_reparse_state(path: pathlib.Path, *, check_symlink: bool) -> bool | None:
-    """Return True if symlink/name-surrogate/error (fail-closed), None if missing, False if ok."""
+def _lstat_reparse_state(path: pathlib.Path, *, check_symlink: bool) -> bool:
+    """Single-lstat check for symlinks, junctions & name-surrogate reparse points (fail-closed)."""
     try:
         st = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
-        return None
+        return False
     except OSError:
         return True
     if check_symlink and stat.S_ISLNK(getattr(st, "st_mode", 0)):
         return True
-    tag = getattr(st, "st_reparse_tag", 0)
-    return isinstance(tag, int) and (
-        tag == _IO_REPARSE_TAG_MOUNT_POINT or (tag & _REPARSE_TAG_NAME_SURROGATE_BIT) != 0
-    )
-
-
-def _is_junction_path(path: pathlib.Path) -> bool:
-    """Return True if path is a Windows NTFS junction or name-surrogate reparse point."""
-    state = _lstat_reparse_state(path, check_symlink=False)
-    if state is not False:
-        return bool(state)
+    if hasattr(st, "st_reparse_tag"):
+        tag = st.st_reparse_tag
+        return isinstance(tag, int) and (
+            tag == _IO_REPARSE_TAG_MOUNT_POINT or (tag & _REPARSE_TAG_NAME_SURROGATE_BIT) != 0
+        )
     checker = getattr(path, "is_junction", None)
     if callable(checker):
         try:
@@ -65,21 +70,91 @@ def _is_junction_path(path: pathlib.Path) -> bool:
     return False
 
 
+def _is_junction_path(path: pathlib.Path) -> bool:
+    """Return True if path is a Windows NTFS junction or name-surrogate reparse point."""
+    return _lstat_reparse_state(path, check_symlink=False)
+
+
 def _is_symlink_or_junction(path: pathlib.Path) -> bool:
     """Return True if path itself is a symlink or name-surrogate reparse point (fail-closed)."""
-    state = _lstat_reparse_state(path, check_symlink=True)
-    if state is not False:
-        return bool(state)
-    sym_checker = getattr(path, "is_symlink", None)
-    if callable(sym_checker):
-        try:
-            if sym_checker():
-                return True
-        except (FileNotFoundError, NotADirectoryError):
-            return False
-        except OSError:
-            return True
-    return _is_junction_path(path)
+    return _lstat_reparse_state(path, check_symlink=True)
+
+
+def _strip_win32_extended_prefix(raw: str) -> str:
+    upper = raw.upper()
+    if upper.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if upper.startswith(("\\\\?\\", "\\\\.\\")):
+        return raw[4:]
+    return raw
+
+
+def _get_win32_final_path_fn() -> Callable[..., int]:
+    global _GET_FINAL_PATH_FN
+    if _GET_FINAL_PATH_FN is None:
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            raise OSError("WinDLL unavailable on this platform")
+        kernel32 = win_dll(
+            "kernel32.dll",
+            use_last_error=True,
+            winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        fn: Callable[..., int] = kernel32.GetFinalPathNameByHandleW
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]  # type: ignore[attr-defined]
+        fn.restype = ctypes.c_uint32  # type: ignore[attr-defined]
+        _GET_FINAL_PATH_FN = fn
+    return _GET_FINAL_PATH_FN
+
+
+def _verify_open_handle_path(fd: int, expected_path: pathlib.Path) -> None:
+    """Verify an open file descriptor's OS canonical path matches expected_path (TOCTOU guard)."""
+    if os.name != "nt" or sys.platform != "win32":
+        return
+    import msvcrt
+
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+        get_final_path = _get_win32_final_path_fn()
+    except OSError as exc:
+        raise ValueError(
+            f"Unable to verify open file handle path: {scrub_windows_paths(str(expected_path))}"
+        ) from exc
+
+    buf = ctypes.create_unicode_buffer(512)
+    needed = int(get_final_path(handle, buf, len(buf), _FILE_NAME_NORMALIZED))
+    if needed == 0:
+        raise ValueError(
+            f"Unable to verify open file handle path: {scrub_windows_paths(str(expected_path))}"
+        )
+    if needed >= len(buf):
+        if needed > _MAX_FINAL_PATH_CHARS:
+            raise ValueError(
+                "Open file handle canonical path exceeds safety bound: "
+                f"{scrub_windows_paths(str(expected_path))}"
+            )
+        buf = ctypes.create_unicode_buffer(needed + 1)
+        needed = int(get_final_path(handle, buf, len(buf), _FILE_NAME_NORMALIZED))
+        if needed == 0 or needed >= len(buf):
+            raise ValueError(
+                "Unable to verify open file handle path: "
+                f"{scrub_windows_paths(str(expected_path))}"
+            )
+
+    actual_norm = os.path.normcase(os.path.normpath(_strip_win32_extended_prefix(buf.value)))
+    expected_resolved = (
+        expected_path.parent.resolve() / expected_path.name
+        if expected_path.name not in ("", ".", "..")
+        else expected_path.resolve()
+    )
+    expected_norm = os.path.normcase(
+        os.path.normpath(_strip_win32_extended_prefix(str(expected_resolved)))
+    )
+    if actual_norm != expected_norm:
+        raise ValueError(
+            "Open file handle path mismatch (possible TOCTOU swap): "
+            f"{scrub_windows_paths(str(expected_path))}"
+        )
 
 
 def _make_writable(path: pathlib.Path) -> None:
@@ -92,18 +167,27 @@ def _make_writable(path: pathlib.Path) -> None:
 
 
 def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
-    """Atomically write bytes via fsync'd unique temporary sibling file (BaseException-safe)."""
+    """Atomically write bytes via fsync'd exclusive temporary sibling file (BaseException-safe)."""
+    if _is_symlink_or_junction(dest.parent):
+        raise ValueError(
+            f"Refusing atomic write into symlink or junction directory: "
+            f"{scrub_windows_paths(str(dest.parent))}"
+        )
     if _is_symlink_or_junction(dest):
-        raise ValueError(f"Refusing atomic write to symlink or junction: {dest}")
+        raise ValueError(
+            f"Refusing atomic write to symlink or junction: {scrub_windows_paths(str(dest))}"
+        )
     safe_stem = dest.stem[:64] or "file"
     tmp = dest.with_name(f".{safe_stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
-        with tmp.open("wb") as fh:
+        with tmp.open("xb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         if _is_symlink_or_junction(dest):
-            raise ValueError(f"Refusing atomic write to symlink or junction: {dest}")
+            raise ValueError(
+                f"Refusing atomic write to symlink or junction: {scrub_windows_paths(str(dest))}"
+            )
         _make_writable(dest)
         os.replace(tmp, dest)
     except BaseException:
@@ -135,15 +219,17 @@ def read_bounded_json_file(
     max_bytes: int = MAX_MANIFEST_BYTES,
     label: str = "JSON manifest",
 ) -> Any:
-    """Safely read and parse a bounded, non-symlink UTF-8 JSON file."""
+    """Safely read and parse a bounded, non-symlink UTF-8 JSON file (handle-verified)."""
     if _is_symlink_or_junction(path):
         raise ValueError(f"Refusing to read symlink/junction {label}")
-    st = os.lstat(path)
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Expected regular file for {label}")
-    if st.st_size > max_bytes:
-        raise ValueError(f"Oversized {label}: exceeds {max_bytes} bytes")
     with path.open("rb") as fh:
+        fd = fh.fileno()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file for {label}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"Oversized {label}: exceeds {max_bytes} bytes")
+        _verify_open_handle_path(fd, path)
         raw = fh.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError(f"Oversized {label}: exceeds {max_bytes} bytes")

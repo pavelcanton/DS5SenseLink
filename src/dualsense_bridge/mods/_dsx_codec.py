@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import datetime
 import ipaddress
 import json
@@ -11,13 +13,12 @@ import math
 import re
 import struct
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.mods._fs_safe import scrub_windows_paths
 from dualsense_bridge.protocol.constants import MuteLedMode, TriggerOpcode
 from dualsense_bridge.protocol.reports import OutputCommand
@@ -28,13 +29,28 @@ from dualsense_bridge.protocol.triggers import (
     validate_trigger_opcode,
 )
 
+if TYPE_CHECKING:
+    from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+
 FORBIDDEN_DSX_UDP_PORT: int = 3240  # Reserved for RuDesktop / USB-IP — NEVER bind or reply!
 MAX_UDP_PACKET_BYTES: int = 65_535
 MAX_DSX_INSTRUCTIONS: int = 64
 MAX_DSX_PARAMS: int = 32
 MAX_DSX_PARAM_STR_LEN: int = 256
 MAX_BASE64_AUDIO_CHARS: int = 65_536
+MAX_DSX_WAV_RESAMPLED_FRAMES: int = 48_000
 MAX_TTL_SECONDS: float = 86_400.0
+_MIN_DSX_WAV_SAMPLE_RATE: int = 8_000
+_MAX_DSX_WAV_SAMPLE_RATE: int = 192_000
+_DSX_WAV_TARGET_SAMPLE_RATE: int = 48_000
+_MAX_DSX_WAV_CHANNELS: int = 32
+_WAV_FMT_PCM: int = 0x0001
+_WAV_FMT_IEEE_FLOAT: int = 0x0003
+_WAV_FMT_EXTENSIBLE: int = 0xFFFE
+_EXTENSIBLE_SUBFORMATS: dict[bytes, int] = {
+    bytes.fromhex("0100000000001000800000aa00389b71"): _WAV_FMT_PCM,
+    bytes.fromhex("0300000000001000800000aa00389b71"): _WAV_FMT_IEEE_FLOAT,
+}
 _MAX_BURST_CAPACITY: int = 1_000_000
 _MAX_RECENT_EVENT_ERRORS: int = 4
 _MAX_RECENT_ERROR_CHARS: int = 200
@@ -299,6 +315,28 @@ _DSX_PRESET_TRIGGERS: dict[int, TriggerEffect] = {
 }
 
 
+def _as_machine_period(params: list[Any], idx: int, default: int = 3) -> int:
+    if idx >= len(params):
+        return default
+    val = params[idx]
+    if isinstance(val, bool):
+        raise ValueError(
+            f"Machine period at index {idx} must be int or finite non-negative float, got bool"
+        )
+    if isinstance(val, int):
+        return _clamp(val, 0, 255)
+    if isinstance(val, float):
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"Machine period at index {idx} must be a finite non-negative float, got {val!r}"
+            )
+        return 255 if val >= 25.5 else _clamp(round(val * 10.0), 0, 255)
+    raise ValueError(
+        f"Machine period at index {idx} must be int or finite non-negative float, "
+        f"got {type(val).__name__}"
+    )
+
+
 def _build_bow(extra: list[Any]) -> TriggerEffect:
     s = _clamp(_as_int(extra, 0, 1), 0, 7)
     e = _clamp(_as_int(extra, 1, s + 2), s + 1, 8)
@@ -306,8 +344,8 @@ def _build_bow(extra: list[Any]) -> TriggerEffect:
         mode="bow",
         position=s,
         end_position=e,
-        strength=_clamp(_as_int(extra, 2, 5), 1, 8),
-        snap_force=_clamp(_as_int(extra, 3, 6), 1, 8),
+        strength=_clamp(_as_int(extra, 2, 5), 0, 8),
+        snap_force=_clamp(_as_int(extra, 3, 6), 0, 8),
     )
 
 
@@ -321,7 +359,7 @@ def _build_galloping(extra: list[Any]) -> TriggerEffect:
         end_position=e,
         first_foot=f1,
         second_foot=_clamp(_as_int(extra, 3, f1 + 1), f1 + 1, 7),
-        frequency=_clamp(_as_int(extra, 4, 8), 1, 255),
+        frequency=_clamp(_as_int(extra, 4, 8), 0, 255),
     )
 
 
@@ -333,8 +371,8 @@ def _build_machine(extra: list[Any]) -> TriggerEffect:
         end_position=_clamp(_as_int(extra, 1, s + 2), s + 1, 9),
         amplitude_a=_clamp(_as_int(extra, 2, 3), 0, 7),
         amplitude_b=_clamp(_as_int(extra, 3, 7), 0, 7),
-        frequency=_clamp(_as_int(extra, 4, 24), 1, 255),
-        period=_clamp(_as_int(extra, 5, 3), 0, 255),
+        frequency=_clamp(_as_int(extra, 4, 24), 0, 255),
+        period=_as_machine_period(extra, 5, 3),
     )
 
 
@@ -344,7 +382,7 @@ def _build_weapon(extra: list[Any]) -> TriggerEffect:
         mode="weapon",
         position=s,
         end_position=_clamp(_as_int(extra, 1, s + 1), s + 1, 8),
-        strength=_clamp(_as_int(extra, 2, 6), 1, 8),
+        strength=_clamp(_as_int(extra, 2, 6), 0, 8),
     )
 
 
@@ -352,8 +390,8 @@ def _build_vibration(extra: list[Any]) -> TriggerEffect:
     return TriggerEffect(
         mode="vibration",
         position=_clamp(_as_int(extra, 0, 2), 0, 9),
-        strength=_clamp(_as_int(extra, 1, 6), 1, 8),
-        frequency=_clamp(_as_int(extra, 2, 25), 1, 255),
+        strength=_clamp(_as_int(extra, 1, 6), 0, 8),
+        frequency=_clamp(_as_int(extra, 2, 25), 0, 255),
     )
 
 
@@ -406,7 +444,16 @@ def translate_dsx_trigger(mode: int, extra: list[Any]) -> TriggerEffect:
         return _build_galloping(extra)
     if mode == DsxTriggerMode.SEMI_AUTOMATIC_GUN:
         return _build_weapon(extra)
-    if mode in (DsxTriggerMode.AUTOMATIC_GUN, DsxTriggerMode.VIBRATE_TRIGGER):
+    if mode == DsxTriggerMode.VIBRATE_TRIGGER:
+        if len(extra) == 1:
+            return TriggerEffect(
+                mode="vibration",
+                position=0,
+                strength=6,
+                frequency=_clamp(_as_int(extra, 0, 25), 0, 255),
+            )
+        return _build_vibration(extra)
+    if mode == DsxTriggerMode.AUTOMATIC_GUN:
         return _build_vibration(extra)
     if mode == DsxTriggerMode.MACHINE:
         return _build_machine(extra)
@@ -476,6 +523,88 @@ def _normalize_dsx_json(raw: Any) -> dict[str, Any]:
     return {"instructions": normalized}
 
 
+def _find_wav_chunks(raw: bytes) -> tuple[bytes, int]:
+    fmt_chunk: bytes | None = None
+    data_len: int | None = None
+    offset = 12
+    total = len(raw)
+    while offset + 8 <= total:
+        fourcc = raw[offset : offset + 4]
+        chunk_size = struct.unpack_from("<I", raw, offset + 4)[0]
+        payload_start = offset + 8
+        payload_end = payload_start + chunk_size
+        if fourcc == b"data":
+            data_len = min(total, payload_end) - payload_start
+        elif payload_end > total:
+            break
+        elif fourcc == b"fmt ":
+            fmt_chunk = raw[payload_start:payload_end]
+        if fmt_chunk is not None and data_len is not None:
+            return fmt_chunk, data_len
+        offset = payload_end + (chunk_size & 1)
+    raise ValueError("Invalid WAV audio payload: missing fmt or data chunk")
+
+
+def _validate_wav_fmt_header(fmt_chunk: bytes, data_len: int) -> None:
+    if len(fmt_chunk) < 16:
+        raise ValueError("Invalid WAV audio payload: truncated fmt chunk")
+    fmt_tag, channels, sample_rate, _byte_rate, block_align, bits = struct.unpack_from(
+        "<HHIIHH", fmt_chunk, 0
+    )
+    if fmt_tag == _WAV_FMT_EXTENSIBLE:
+        if len(fmt_chunk) < 40:
+            raise ValueError("Invalid WAV audio payload: truncated WAVEFORMATEXTENSIBLE fmt chunk")
+        cb_size, valid_bits = struct.unpack_from("<HH", fmt_chunk, 16)
+        if cb_size < 22 or 18 + cb_size > len(fmt_chunk):
+            raise ValueError(
+                f"Invalid WAV audio payload: bad WAVEFORMATEXTENSIBLE cbSize {cb_size}"
+            )
+        eff_tag = _EXTENSIBLE_SUBFORMATS.get(fmt_chunk[24:40], 0)
+    else:
+        eff_tag, valid_bits = fmt_tag, bits
+    if eff_tag not in (_WAV_FMT_PCM, _WAV_FMT_IEEE_FLOAT):
+        raise ValueError(f"Invalid WAV audio payload: unsupported format tag 0x{fmt_tag:04X}")
+    if not 1 <= channels <= _MAX_DSX_WAV_CHANNELS:
+        raise ValueError(f"Invalid WAV channel count: {channels}")
+    if not _MIN_DSX_WAV_SAMPLE_RATE <= sample_rate <= _MAX_DSX_WAV_SAMPLE_RATE:
+        raise ValueError(
+            f"Invalid WAV sample rate {sample_rate}: expected "
+            f"[{_MIN_DSX_WAV_SAMPLE_RATE}, {_MAX_DSX_WAV_SAMPLE_RATE}] Hz"
+        )
+    is_float = eff_tag == _WAV_FMT_IEEE_FLOAT
+    allowed_bits = (32,) if is_float else (8, 16, 24, 32)
+    if bits not in allowed_bits:
+        raise ValueError(f"Unsupported WAV bit depth: {bits}-bit")
+    if fmt_tag == _WAV_FMT_EXTENSIBLE:
+        if is_float and valid_bits != bits:
+            raise ValueError(
+                f"Invalid WAV audio payload: float wValidBitsPerSample {valid_bits} != {bits}"
+            )
+        if not 1 <= valid_bits <= bits:
+            raise ValueError(
+                f"Invalid WAV audio payload: wValidBitsPerSample {valid_bits} not in [1, {bits}]"
+            )
+    expected_align = channels * (bits // 8)
+    if block_align != expected_align:
+        raise ValueError(
+            f"Invalid WAV audio payload: nBlockAlign {block_align} != {expected_align}"
+        )
+    num_frames = data_len // block_align
+    if num_frames * _DSX_WAV_TARGET_SAMPLE_RATE > MAX_DSX_WAV_RESAMPLED_FRAMES * sample_rate:
+        raise ValueError(
+            f"WAV audio payload exceeds {MAX_DSX_WAV_RESAMPLED_FRAMES} resampled 48kHz frame cap"
+        )
+
+
+def _prevalidate_wav_bytes(raw: bytes) -> None:
+    if not raw.startswith(b"RIFF"):
+        return
+    if len(raw) < 12 or raw[8:12] != b"WAVE":
+        raise ValueError("Invalid WAV audio payload: malformed RIFF/WAVE header")
+    fmt_chunk, data_len = _find_wav_chunks(raw)
+    _validate_wav_fmt_header(fmt_chunk, data_len)
+
+
 def _validate_base64_audio_payload(payload: str) -> str:
     if not isinstance(payload, str):
         raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
@@ -488,6 +617,11 @@ def _validate_base64_audio_payload(payload: str) -> str:
         raise ValueError("Empty base64 audio payload")
     if len(compact) % 4 != 0 or not _BASE64_COMPACT_RE.match(compact):
         raise ValueError("Invalid base64 audio payload encoding")
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 audio payload encoding") from exc
+    _prevalidate_wav_bytes(raw)
     return compact
 
 
@@ -537,63 +671,77 @@ def _dsx_trigger_side(trig_id: int) -> TriggerSide:
     raise ValueError(f"Invalid DSX trigger id {trig_id}: expected 1 (Left) or 2 (Right)")
 
 
-def _dispatch_led_and_trigger(
-    itype: DsxInstructionType, p: list[Any], engine: DualSenseWorkbenchEngine, ttl: float
+@dataclass(slots=True)
+class _PendingPacketState:
+    triggers: dict[TriggerSide, tuple[TriggerEffect, int, int]] = field(default_factory=dict)
+    lightbar_rgb: tuple[int, int, int] | None = None
+    player_leds: int | None = None
+    mute_led: MuteLedMode | None = None
+    motor_left: int = 0
+    motor_right: int = 0
+    enable_rumble: bool = False
+    preserve_audio_haptics: bool | None = None
+    mod_count: int = 0
+    mod_last_type: int = 0
+    haptics: tuple[int, int] | None = None
+    audio_b64: str | None = None
+
+    def clear_mod(self) -> None:
+        self.lightbar_rgb = None
+        self.player_leds = None
+        self.mute_led = None
+        self.motor_left = self.motor_right = 0
+        self.enable_rumble = False
+        self.preserve_audio_haptics = None
+        self.mod_count = self.mod_last_type = 0
+
+    def reset(self) -> None:
+        self.triggers.clear()
+        self.clear_mod()
+        self.haptics = None
+        self.audio_b64 = None
+
+
+def _stage_led_trigger_or_rumble(
+    itype: DsxInstructionType, p: list[Any], state: _PendingPacketState
 ) -> None:
     if itype == DsxInstructionType.TRIGGER_UPDATE:
         side = _dsx_trigger_side(_as_int(p, 1, 2))
         effect = translate_dsx_trigger(_as_int(p, 2, 0), p[3:])
-        engine.apply_trigger(side, effect, source="MOD_UDP", ttl_seconds=ttl)
-        return
-    if itype == DsxInstructionType.RGB_UPDATE:
-        rgb = (
-            _clamp(_as_int(p, 1, 0), 0, 255),
-            _clamp(_as_int(p, 2, 0), 0, 255),
-            _clamp(_as_int(p, 3, 0), 0, 255),
-        )
-        engine.apply_mod_command(OutputCommand(lightbar_rgb=rgb), ttl_seconds=ttl)
-        return
-    if itype == DsxInstructionType.PLAYER_LED:
-        mask = sum((1 << bit) for bit in range(5) if _as_bool_flag(p, 1 + bit, False))
-        engine.apply_mod_command(OutputCommand(player_leds=mask), ttl_seconds=ttl)
+        prev = state.triggers.get(side)
+        state.triggers[side] = (effect, (prev[1] if prev else 0) + 1, int(itype))
         return
     if itype == DsxInstructionType.TRIGGER_THRESHOLD:
         side_t = _dsx_trigger_side(_as_int(p, 1, 2))
         pos = _clamp(round((_clamp(_as_int(p, 2, 128), 0, 255) / 255.0) * 9), 0, 9)
-        engine.apply_trigger(
-            side_t,
+        prev_t = state.triggers.get(side_t)
+        state.triggers[side_t] = (
             TriggerEffect(mode="feedback", position=pos, strength=3),
-            source="MOD_UDP",
-            ttl_seconds=ttl,
+            (prev_t[1] if prev_t else 0) + 1,
+            int(itype),
         )
         return
-    if itype == DsxInstructionType.MIC_LED:
-        mode = _DSX_MIC_LED_MAP.get(_as_int(p, 1, 2), MuteLedMode.OFF)
-        engine.apply_mod_command(OutputCommand(mute_led=mode), ttl_seconds=ttl)
-        return
-    mask = _NEW_REV_PLAYER_LEDS.get(_as_int(p, 1, 0), 0x04)
-    engine.apply_mod_command(OutputCommand(player_leds=mask), ttl_seconds=ttl)
-
-
-def _dispatch_rumble_or_haptics(
-    itype: DsxInstructionType, p: list[Any], engine: DualSenseWorkbenchEngine, ttl_seconds: float
-) -> tuple[int, int]:
-    if itype == DsxInstructionType.RUMBLE_UPDATE:
+    if itype == DsxInstructionType.RGB_UPDATE:
+        state.lightbar_rgb = (
+            _clamp(_as_int(p, 1, 0), 0, 255),
+            _clamp(_as_int(p, 2, 0), 0, 255),
+            _clamp(_as_int(p, 3, 0), 0, 255),
+        )
+    elif itype == DsxInstructionType.PLAYER_LED:
+        state.player_leds = sum((1 << bit) for bit in range(5) if _as_bool_flag(p, 1 + bit, False))
+    elif itype == DsxInstructionType.MIC_LED:
+        state.mute_led = _DSX_MIC_LED_MAP.get(_as_int(p, 1, 2), MuteLedMode.OFF)
+    elif itype == DsxInstructionType.PLAYER_LED_NEW_REVISION:
+        state.player_leds = _NEW_REV_PLAYER_LEDS.get(_as_int(p, 1, 0), 0x04)
+    else:
         left = _clamp(_as_int(p, 1, 0), 0, 255)
         right = _clamp(_as_int(p, 2, 0), 0, 255)
-        engine.apply_mod_command(
-            OutputCommand(
-                motor_left=left,
-                motor_right=right,
-                enable_rumble=True,
-                preserve_audio_haptics=True,
-            ),
-            ttl_seconds=ttl_seconds,
-        )
-        return left, right
-    left = _clamp(_as_int(p, 1, 128), 0, 255)
-    right = _clamp(_as_int(p, 2, 128), 0, 255)
-    return left, right
+        state.motor_left, state.motor_right = left, right
+        state.enable_rumble = True
+        state.preserve_audio_haptics = True
+        state.haptics = (left, right)
+    state.mod_count += 1
+    state.mod_last_type = int(itype)
 
 
 def _validate_controller_index(params: list[Any], *, allow_missing: bool = False) -> None:
@@ -608,39 +756,46 @@ def _validate_controller_index(params: list[Any], *, allow_missing: bool = False
         )
 
 
-def _dispatch_instruction(
-    instr: DsxInstructionModel,
+def _flush_pending_controls(
     engine: DualSenseWorkbenchEngine,
-    *,
+    state: _PendingPacketState,
     ttl_seconds: float,
-) -> tuple[bool, tuple[int, int] | None, str | None]:
-    itype = DsxInstructionType(instr.type)
-    p = instr.parameters
-    if itype == DsxInstructionType.INVALID:
-        return False, None, None
-    _validate_controller_index(
-        p, allow_missing=(itype == DsxInstructionType.GET_CONTROLLER_STATUS)
-    )
-    if itype in (
-        DsxInstructionType.TRIGGER_UPDATE,
-        DsxInstructionType.RGB_UPDATE,
-        DsxInstructionType.PLAYER_LED,
-        DsxInstructionType.TRIGGER_THRESHOLD,
-        DsxInstructionType.MIC_LED,
-        DsxInstructionType.PLAYER_LED_NEW_REVISION,
-    ):
-        _dispatch_led_and_trigger(itype, p, engine, ttl_seconds)
-        return False, None, None
-    if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
-        engine.reset_mod_override()
-        return False, None, None
-    if itype in (DsxInstructionType.RUMBLE_UPDATE, DsxInstructionType.HAPTIC_FEEDBACK):
-        return False, _dispatch_rumble_or_haptics(itype, p, engine, ttl_seconds), None
-    if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
-        if len(p) < 2 or not isinstance(p[1], str):
-            raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
-        return False, None, _validate_base64_audio_payload(p[1])
-    return True, None, None
+    errors: list[str],
+) -> int:
+    flushed = 0
+    for side in ("left", "right"):
+        trig_side: TriggerSide = side
+        entry = state.triggers.pop(trig_side, None)
+        if entry is None:
+            continue
+        effect, count, last_type = entry
+        try:
+            engine.apply_trigger(trig_side, effect, source="MOD_UDP", ttl_seconds=ttl_seconds)
+            flushed += count
+        except (OSError, RuntimeError) as exc:
+            scrubbed = scrub_windows_paths(str(exc))
+            _LOGGER.warning("HID error handling DSX instruction type %s: %s", last_type, scrubbed)
+            errors.append(scrub_windows_paths(f"Instruction type {last_type} HID error: {exc}"))
+    if state.mod_count > 0:
+        cmd = OutputCommand(
+            lightbar_rgb=state.lightbar_rgb,
+            player_leds=state.player_leds,
+            mute_led=state.mute_led,
+            motor_left=state.motor_left,
+            motor_right=state.motor_right,
+            enable_rumble=state.enable_rumble,
+            preserve_audio_haptics=state.preserve_audio_haptics,
+        )
+        count, last_type = state.mod_count, state.mod_last_type
+        state.clear_mod()
+        try:
+            engine.apply_mod_command(cmd, ttl_seconds=ttl_seconds)
+            flushed += count
+        except (OSError, RuntimeError) as exc:
+            scrubbed = scrub_windows_paths(str(exc))
+            _LOGGER.warning("HID error handling DSX instruction type %s: %s", last_type, scrubbed)
+            errors.append(scrub_windows_paths(f"Instruction type {last_type} HID error: {exc}"))
+    return flushed
 
 
 def _parse_dsx_packet(raw_bytes: bytes) -> DsxPacketModel:
@@ -714,6 +869,19 @@ def _safe_build_status_reply(
         return None
 
 
+_COALESCED_CONTROL_TYPES = frozenset(
+    {
+        DsxInstructionType.TRIGGER_UPDATE,
+        DsxInstructionType.RGB_UPDATE,
+        DsxInstructionType.PLAYER_LED,
+        DsxInstructionType.TRIGGER_THRESHOLD,
+        DsxInstructionType.MIC_LED,
+        DsxInstructionType.PLAYER_LED_NEW_REVISION,
+        DsxInstructionType.RUMBLE_UPDATE,
+    }
+)
+
+
 def _run_packet_instructions(
     packet: DsxPacketModel,
     engine: DualSenseWorkbenchEngine,
@@ -724,24 +892,40 @@ def _run_packet_instructions(
     applied = blocked = 0
     errors: list[str] = []
     need_status = False
-    pending_haptics: tuple[int, int] | None = None
-    pending_audio_b64: str | None = None
+    state = _PendingPacketState()
 
     for instr in packet.instructions:
         try:
-            wants_status, haptics_pair, audio_b64 = _dispatch_instruction(
-                instr, engine, ttl_seconds=valid_ttl
+            itype = DsxInstructionType(instr.type)
+            p = instr.parameters
+            if itype == DsxInstructionType.INVALID:
+                continue
+            _validate_controller_index(
+                p, allow_missing=(itype == DsxInstructionType.GET_CONTROLLER_STATUS)
             )
-            if audio_b64 is not None:
-                pending_audio_b64 = audio_b64
-            elif instr.type != DsxInstructionType.INVALID:
+            if itype in _COALESCED_CONTROL_TYPES:
+                _stage_led_trigger_or_rumble(itype, p, state)
+            elif itype == DsxInstructionType.HAPTIC_FEEDBACK:
+                state.haptics = (
+                    _clamp(_as_int(p, 1, 128), 0, 255),
+                    _clamp(_as_int(p, 2, 128), 0, 255),
+                )
                 applied += 1
-            if instr.type == DsxInstructionType.RESET_TO_USER_SETTINGS:
-                pending_haptics = pending_audio_b64 = None
-            if wants_status:
+            elif itype == DsxInstructionType.AUDIO_PLAY_BASE64:
+                if len(p) < 2 or not isinstance(p[1], str):
+                    raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
+                state.audio_b64 = _validate_base64_audio_payload(p[1])
+            elif itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
+                superseded = state.mod_count + sum(c for _, c, _ in state.triggers.values())
+                state.reset()
+                engine.reset_mod_override()
+                applied += superseded + 1
+            else:
+                applied += _flush_pending_controls(engine, state, valid_ttl, errors)
+                _flush_coalesced_haptics(engine, state.haptics, errors)
+                state.haptics = None
                 need_status = True
-            if haptics_pair is not None:
-                pending_haptics = haptics_pair
+                applied += 1
         except UnsafeTriggerOpcodeError as exc:
             blocked += 1
             errors.append(scrub_windows_paths(str(exc)))
@@ -752,8 +936,9 @@ def _run_packet_instructions(
             _LOGGER.warning("HID error handling DSX instruction type %s: %s", instr.type, scrubbed)
             errors.append(scrub_windows_paths(f"Instruction type {instr.type} HID error: {exc}"))
 
-    _flush_coalesced_haptics(engine, pending_haptics, errors)
-    if _flush_coalesced_audio(engine, pending_audio_b64, on_base64_audio, errors):
+    applied += _flush_pending_controls(engine, state, valid_ttl, errors)
+    _flush_coalesced_haptics(engine, state.haptics, errors)
+    if _flush_coalesced_audio(engine, state.audio_b64, on_base64_audio, errors):
         applied += 1
     status_reply = _safe_build_status_reply(engine, errors) if need_status else None
     instr_types = tuple(i.type for i in packet.instructions)

@@ -914,7 +914,18 @@ class TestDownloaderCryptographicAndNetworkOracle:
             try:
                 port = int(runner.addresses[0][1])
                 base = f"http://127.0.0.1:{port}"
-                fetcher = AiohttpSafeFetcher(timeout_seconds=10.0)
+                # Default AiohttpSafeFetcher blocks loopback & port 3240 (FIX-08)
+                with pytest.raises(ValueError, match="Blocked non-global"):
+                    await AiohttpSafeFetcher(timeout_seconds=5.0).get(
+                        f"{base}/ok", headers={"User-Agent": USER_AGENT}, max_bytes=1024
+                    )
+                with pytest.raises(ValueError, match="3240"):
+                    await AiohttpSafeFetcher(
+                        timeout_seconds=5.0, block_private_ips=False
+                    ).get(
+                        "http://127.0.0.1:3240/ok", headers={}, max_bytes=1024
+                    )
+                fetcher = AiohttpSafeFetcher(timeout_seconds=10.0, block_private_ips=False)
 
                 r_ok = await fetcher.get(
                     f"{base}/ok", headers={"User-Agent": USER_AGENT}, max_bytes=1024
@@ -936,7 +947,9 @@ class TestDownloaderCryptographicAndNetworkOracle:
                         f"{base}/big_chunked", headers={"User-Agent": USER_AGENT}, max_bytes=512
                     )
 
-                fast_timeout_fetcher = AiohttpSafeFetcher(timeout_seconds=0.15)
+                fast_timeout_fetcher = AiohttpSafeFetcher(
+                    timeout_seconds=0.15, block_private_ips=False
+                )
                 with pytest.raises(TimeoutError):
                     await fast_timeout_fetcher.get(
                         f"{base}/slow", headers={"User-Agent": USER_AGENT}, max_bytes=1024
@@ -1353,7 +1366,12 @@ class TestHostileZipAndInstallerOracle:
             "sub/bomb.dat",
             fake_size=4,
         )
-        inst_small.stage_local_zip("spoof_bomb", "spoof.zip", spoof_raw)
+        with pytest.raises((ValueError, zipfile.BadZipFile)):
+            inst_small.stage_local_zip("spoof_bomb", "spoof.zip", spoof_raw)
+        assert not (staging / "spoof_bomb").exists()
+        # Pre-placed spoofed staged ZIP still rolls back cleanly on install_staged_zip
+        (staging / "spoof_bomb").mkdir(parents=True)
+        (staging / "spoof_bomb" / "spoof.zip").write_bytes(spoof_raw)
         with pytest.raises((ValueError, zipfile.BadZipFile)):
             inst_small.install_staged_zip("spoof_bomb", game_dir)
         assert _snapshot_tree(game_dir) == (["original.ini"], {"original.ini": b"KEEP_ME"})
@@ -1657,7 +1675,11 @@ class TestHostileZipAndInstallerOracle:
         )
         corrupted_file4_zip = _corrupt_member_local_header(good_zip, "deep_orphan/sub/file4.ini")
         inst = ModInstaller(staging_root=staging, backup_root=backups)
-        inst.stage_local_zip("orphan_mod", "orphan.zip", corrupted_file4_zip)
+        with pytest.raises(zipfile.BadZipFile):
+            inst.stage_local_zip("orphan_mod", "orphan.zip", corrupted_file4_zip)
+        # Pre-place corrupted archive to verify install_staged_zip atomic rollback
+        (staging / "orphan_mod").mkdir(parents=True)
+        (staging / "orphan_mod" / "orphan.zip").write_bytes(corrupted_file4_zip)
 
         with pytest.raises(zipfile.BadZipFile):
             inst.install_staged_zip("orphan_mod", game_dir)
@@ -1773,7 +1795,10 @@ class TestHostileZipAndInstallerOracle:
         inst.stage_local_zip("miss_bkp", "b.zip", _build_real_zip({"settings.ini": b"2"}))
         inst.install_staged_zip("miss_bkp", game_dir)
         (backups / "miss_bkp" / "files" / "settings.ini").unlink()
-        assert inst.uninstall_mod("miss_bkp")["restored_files"] == 0
+        with pytest.raises(FileNotFoundError, match="Missing backup file"):
+            inst.uninstall_mod("miss_bkp")
+        assert (backups / "miss_bkp").is_dir()
+        assert (game_dir / "settings.ini").read_bytes() == b"2"
 
         with pytest.raises(FileNotFoundError, match="No staged .zip"):
             inst.install_staged_zip("missing_mod", game_dir)

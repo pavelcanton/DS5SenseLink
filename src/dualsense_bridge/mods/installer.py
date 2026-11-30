@@ -26,6 +26,9 @@ from dualsense_bridge.mods._fs_safe import (
     _is_junction_path,
     _is_symlink_or_junction,
     _make_writable,
+    _verify_open_handle_path,
+    atomic_write_bytes,
+    atomic_write_json,
     read_bounded_json_file,
     scrub_windows_paths,
 )
@@ -53,12 +56,10 @@ from dualsense_bridge.mods._installer_paths import (
     _validate_zip_member_relpath,
     validate_safe_game_dir,
 )
-from dualsense_bridge.mods.catalog import sanitize_mod_id
+from dualsense_bridge.mods.catalog import is_windows_reserved_name, sanitize_mod_id
 from dualsense_bridge.mods.downloader import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
     StagedModRecord,
-    atomic_write_bytes,
-    atomic_write_json,
     get_mod_stage_lock,
     sanitize_filename,
 )
@@ -70,6 +71,8 @@ from dualsense_bridge.paths import (
 MAX_ZIP_UPLOAD_BYTES: int = 100 * 1024 * 1024  # 100 MiB upload cap
 MAX_ZIP_FILES: int = 512
 MAX_ZIP_UNCOMPRESSED_BYTES: int = 250 * 1024 * 1024  # 250 MiB zip-bomb cap
+MAX_ZIP_COMPRESSION_RATIO: int = 100
+_ZIP_RATIO_CHECK_THRESHOLD_BYTES: int = 1024 * 1024
 
 _LOGGER = logging.getLogger(__name__)
 _SHA256_HEX_RE = re.compile(r"^[a-fA-F0-9]{64}$")
@@ -96,15 +99,25 @@ class InstalledModRecord:
 def _write_member_bounded(
     zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: pathlib.Path, remaining_bytes: int
 ) -> int:
+    if _is_symlink_or_junction(dest.parent):
+        raise ValueError(
+            "Refusing to write inside symlink/junction target directory: "
+            f"{scrub_windows_paths(str(dest.parent))}"
+        )
     if _is_symlink_or_junction(dest):
-        raise ValueError(f"Refusing to overwrite symlink/junction inside target: {dest}")
+        raise ValueError(
+            "Refusing to overwrite symlink/junction inside target: "
+            f"{scrub_windows_paths(str(dest))}"
+        )
     if dest.is_dir():
-        raise ValueError(f"Refusing to overwrite directory with file: {dest}")
+        raise ValueError(
+            f"Refusing to overwrite directory with file: {scrub_windows_paths(str(dest))}"
+        )
     written = 0
     safe_stem = dest.stem[:64] or "mod"
     tmp = dest.with_name(f".{safe_stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
-        with zf.open(info, "r") as src_stream, tmp.open("wb") as out_stream:
+        with zf.open(info, "r") as src_stream, tmp.open("xb") as out_stream:
             while True:
                 chunk = src_stream.read(65_536)
                 if not chunk:
@@ -112,11 +125,18 @@ def _write_member_bounded(
                 written += len(chunk)
                 if written > remaining_bytes:
                     raise ValueError("ZIP archive exceeded actual decompressed size cap (zip-bomb)")
+                if written > info.file_size:
+                    raise ValueError(
+                        "ZIP member decompressed bytes exceeded declared header size (zip-bomb)"
+                    )
                 out_stream.write(chunk)
             out_stream.flush()
             os.fsync(out_stream.fileno())
         if _is_symlink_or_junction(dest):
-            raise ValueError(f"Refusing to overwrite symlink/junction inside target: {dest}")
+            raise ValueError(
+                "Refusing to overwrite symlink/junction inside target: "
+                f"{scrub_windows_paths(str(dest))}"
+            )
         _make_writable(dest)
         os.replace(tmp, dest)
     except BaseException:
@@ -131,6 +151,8 @@ def _prevalidate_rollback_entries(
     backup_files_dir: pathlib.Path,
     created: Sequence[object],
     backed_up: Sequence[object],
+    *,
+    require_backups: bool = False,
 ) -> tuple[list[pathlib.Path], list[tuple[pathlib.Path, pathlib.Path, pathlib.Path]]]:
     if len(created) > MAX_ZIP_FILES or len(backed_up) > MAX_ZIP_FILES:
         raise ValueError(f"Rollback manifest exceeds max file count ({MAX_ZIP_FILES})")
@@ -157,6 +179,21 @@ def _prevalidate_rollback_entries(
             raise ValueError(
                 f"Rollback restore collision: target is a directory: {rel.as_posix()!r}"
             )
+        if require_backups:
+            if _is_symlink_or_junction(bkp):
+                raise ValueError(
+                    f"Refusing rollback restore from symlink/junction backup: {rel.as_posix()!r}"
+                )
+            try:
+                bkp_st = os.lstat(bkp)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(
+                    f"Missing backup file required for rollback restore: {rel.as_posix()!r}"
+                ) from exc
+            if not stat.S_ISREG(bkp_st.st_mode):
+                raise ValueError(
+                    f"Refusing rollback restore from non-regular backup: {rel.as_posix()!r}"
+                )
         val_backed_up.append((rel, bkp, target))
     return val_created, val_backed_up
 
@@ -171,24 +208,28 @@ def _atomic_restore_backup_file(
         raise ValueError(
             f"Refusing rollback restore from symlink/junction backup: {rel.as_posix()!r}"
         )
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlink_target(target_root, rel)
+    resolved_target = _resolve_within_root(target_root, rel, "Rollback restore")
+    _ensure_parent_dirs(resolved_target.parent, target_root, [])
     _assert_no_symlink_target(target_root, rel)
     resolved_target = _resolve_within_root(target_root, rel, "Rollback restore")
     safe_stem = resolved_target.stem[:64] or "restore"
     tmp = resolved_target.with_name(f".{safe_stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         with bkp.open("rb") as src_fh:
-            st = os.fstat(src_fh.fileno())
+            fd = src_fh.fileno()
+            st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(
                     f"Refusing rollback restore from non-regular backup: {rel.as_posix()!r}"
                 )
-            with tmp.open("wb") as out_fh:
+            _verify_open_handle_path(fd, bkp)
+            with tmp.open("xb") as out_fh:
                 shutil.copyfileobj(src_fh, out_fh, length=65_536)
                 out_fh.flush()
                 os.fsync(out_fh.fileno())
         with contextlib.suppress(OSError):
-            shutil.copystat(bkp, tmp)
+            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
         _assert_no_symlink_target(target_root, rel)
         if _is_symlink_or_junction(resolved_target):
             raise ValueError(
@@ -211,9 +252,14 @@ def _rollback_changes(
     created_dirs: Sequence[pathlib.Path] = (),
     *,
     prune_parents: bool = True,
+    require_backups: bool = False,
 ) -> tuple[int, int]:
     val_created, val_backed_up = _prevalidate_rollback_entries(
-        target_root, backup_files_dir, created, backed_up
+        target_root,
+        backup_files_dir,
+        created,
+        backed_up,
+        require_backups=require_backups,
     )
     removed_count = 0
     restored_count = 0
@@ -225,7 +271,7 @@ def _rollback_changes(
                 _prune_empty_parents(target, target_root)
             removed_count += 1
     for rel, bkp, target in val_backed_up:
-        if bkp.is_file():
+        if require_backups or bkp.is_file():
             _atomic_restore_backup_file(bkp, target_root, rel, target)
             restored_count += 1
     for created_dir in reversed(created_dirs):
@@ -249,6 +295,7 @@ def inspect_zip_members(
     seen_casefold: set[str] = set()
     seen_dirs: set[str] = set()
     total_size = 0
+    total_compressed = 0
     for info in all_infos:
         _validate_zip_info_entry(info)
         if info.is_dir():
@@ -259,6 +306,12 @@ def inspect_zip_members(
         total_size += max(0, info.file_size)
         if total_size > max_cap:
             raise ValueError("ZIP archive exceeds decompressed size cap (zip-bomb guard)")
+        if info.file_size > 0 and info.compress_size <= 0:
+            raise ValueError(
+                f"ZIP archive contains invalid compressed size entry (zip-bomb guard): "
+                f"{info.filename!r}"
+            )
+        total_compressed += max(0, info.compress_size)
         rel = _validate_zip_member_relpath(info.filename, target_root)
         if _has_blocked_zip_extension(rel):
             raise ValueError(
@@ -268,6 +321,14 @@ def inspect_zip_members(
         entries.append((info, rel))
     if not entries:
         raise ValueError("ZIP archive contains no extractable files")
+    if (
+        total_size > _ZIP_RATIO_CHECK_THRESHOLD_BYTES
+        and total_size > total_compressed * MAX_ZIP_COMPRESSION_RATIO
+    ):
+        raise ValueError(
+            f"ZIP archive exceeds max compression ratio ({MAX_ZIP_COMPRESSION_RATIO}:1, "
+            "zip-bomb guard)"
+        )
     return entries
 
 
@@ -298,8 +359,14 @@ def _try_rollback_changes(
             prune_parents=prune_parents,
         )
         return True
-    except (OSError, ValueError):
-        _LOGGER.exception("%s failed for %s", label, scrub_windows_paths(str(target_root)))
+    except (OSError, ValueError) as exc:
+        # Zero-PII: never emit raw tracebacks via _LOGGER.exception (may leak user paths).
+        _LOGGER.error(  # noqa: TRY400
+            "%s failed for %s: %s",
+            label,
+            scrub_windows_paths(str(target_root)),
+            scrub_windows_paths(str(exc)),
+        )
         return False
 
 
@@ -323,32 +390,33 @@ def _open_verified_zip_handle(
     if _is_symlink_or_junction(zip_path):
         raise ValueError("Refusing to read symlink/junction staged ZIP")
     with zip_path.open("rb") as fh:
-        st = os.fstat(fh.fileno())
+        fd = fh.fileno()
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("Refusing to read non-regular staged ZIP")
+        _verify_open_handle_path(fd, zip_path)
         if st.st_size > DEFAULT_MAX_DOWNLOAD_BYTES:
             raise ValueError(
                 f"Staged ZIP exceeds maximum file size cap ({DEFAULT_MAX_DOWNLOAD_BYTES} bytes)"
             )
         hasher = hashlib.sha256()
-        total = 0
+        buf = bytearray()
         while True:
             chunk = fh.read(65_536)
             if not chunk:
                 break
-            total += len(chunk)
-            if total > DEFAULT_MAX_DOWNLOAD_BYTES:
+            if len(buf) + len(chunk) > DEFAULT_MAX_DOWNLOAD_BYTES:
                 raise ValueError(
                     f"Staged ZIP exceeds maximum file size cap ({DEFAULT_MAX_DOWNLOAD_BYTES} bytes)"
                 )
+            buf.extend(chunk)
             hasher.update(chunk)
         zip_sha = hasher.hexdigest()
         if expected_sha is not None and not hmac.compare_digest(zip_sha, expected_sha):
             raise ValueError(
                 f"Staged ZIP SHA-256 mismatch for mod {safe_id!r}: staged file was modified"
             )
-        fh.seek(0)
-        yield fh, zip_sha
+        yield io.BytesIO(bytes(buf)), zip_sha
 
 
 def _has_unsafe_staged_path_chars(raw_staged: str) -> bool:
@@ -393,12 +461,48 @@ def _validate_stage_manifest_meta(
 def _backup_existing_target(
     dest: pathlib.Path, backup_root: pathlib.Path, rel: pathlib.Path
 ) -> None:
-    st = os.lstat(dest)
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Refusing to back up non-regular target file: {rel.as_posix()!r}")
+    if _is_symlink_or_junction(backup_root):
+        raise ValueError(f"Refusing backup into symlink/junction directory: {rel.as_posix()!r}")
+    _assert_no_symlink_target(backup_root, rel)
     bkp = _resolve_within_root(backup_root, rel, "Backup")
-    bkp.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(dest, bkp)
+    if not backup_root.exists():
+        if _is_symlink_or_junction(backup_root.parent):
+            raise ValueError(
+                f"Refusing backup into symlink/junction directory: {rel.as_posix()!r}"
+            )
+        backup_root.mkdir(parents=True, exist_ok=True)
+    _ensure_parent_dirs(bkp.parent, backup_root, [])
+    _assert_no_symlink_target(backup_root, rel)
+    bkp = _resolve_within_root(backup_root, rel, "Backup")
+    if _is_symlink_or_junction(dest):
+        raise ValueError(f"Refusing to back up symlink/junction target file: {rel.as_posix()!r}")
+    safe_stem = bkp.stem[:64] or "backup"
+    tmp = bkp.with_name(f".{safe_stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with dest.open("rb") as src_fh:
+            fd = src_fh.fileno()
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(
+                    f"Refusing to back up non-regular target file: {rel.as_posix()!r}"
+                )
+            _verify_open_handle_path(fd, dest)
+            with tmp.open("xb") as out_fh:
+                shutil.copyfileobj(src_fh, out_fh, length=65_536)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+        with contextlib.suppress(OSError):
+            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        _assert_no_symlink_target(backup_root, rel)
+        if _is_symlink_or_junction(bkp):
+            raise ValueError(f"Refusing backup overwrite of symlink/junction: {rel.as_posix()!r}")
+        _make_writable(bkp)
+        os.replace(tmp, bkp)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            _make_writable(tmp)
+            tmp.unlink()
+        raise
 
 
 class ModInstaller:
@@ -427,9 +531,28 @@ class ModInstaller:
         if not safe_name.lower().endswith(".zip"):
             raise ValueError("Only .zip archives are accepted for local Mod Hub drop-in")
         with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-            inspect_zip_members(
+            members = inspect_zip_members(
                 zf, self._staging_root, max_uncompressed_bytes=self._max_uncompressed_bytes
             )
+            actual_total = 0
+            for info, _rel in members:
+                member_bytes = 0
+                with zf.open(info, "r") as src_stream:
+                    while True:
+                        chunk = src_stream.read(65_536)
+                        if not chunk:
+                            break
+                        member_bytes += len(chunk)
+                        actual_total += len(chunk)
+                        if actual_total > self._max_uncompressed_bytes:
+                            raise ValueError(
+                                "ZIP archive exceeded actual decompressed size cap (zip-bomb)"
+                            )
+                        if member_bytes > info.file_size:
+                            raise ValueError(
+                                "ZIP member decompressed bytes exceeded declared header size "
+                                "(zip-bomb)"
+                            )
 
         with self._lock, get_mod_stage_lock(safe_id):
             mod_dir = _safe_child_dir(self._staging_root, safe_id, "staging")
@@ -484,14 +607,45 @@ class ModInstaller:
         _, had_prefix, is_unc_or_device = _strip_device_prefix(raw_staged)
         if had_prefix or is_unc_or_device:
             raise ValueError(f"Refusing UNC or device staged_path in manifest for {safe_id!r}")
+        has_drive = len(raw_staged) >= 2 and raw_staged[0].isalpha() and raw_staged[1] == ":"
+        after_drive = raw_staged[2:] if has_drive else raw_staged
+        if ":" in after_drive:
+            raise ValueError(
+                f"Refusing NTFS stream or colon staged_path in manifest for mod {safe_id!r}"
+            )
+        if any(ch in _WIN_ILLEGAL_ZIP_CHARS for ch in after_drive):
+            raise ValueError(
+                f"Unsafe staged_path characters in stage manifest for mod {safe_id!r}"
+            )
         raw_path = pathlib.Path(raw_staged)
+        if not raw_path.is_absolute():
+            raise ValueError(
+                f"Refusing non-absolute staged_path in stage manifest for mod {safe_id!r}"
+            )
+        if (
+            not raw_path.name
+            or raw_staged.endswith((".", " "))
+            or any(
+                part.endswith((".", " "))
+                for part in raw_path.parts
+                if part not in (raw_path.anchor, "\\", "/")
+            )
+        ):
+            raise ValueError(
+                f"Unsafe trailing dot or space in staged_path for mod {safe_id!r}"
+            )
+        if is_windows_reserved_name(raw_path.name):
+            raise ValueError(
+                f"Unsafe reserved filename in staged_path for mod {safe_id!r}"
+            )
         if raw_path.suffix.lower() != ".zip":
             raise ValueError(
-                f"Staged artifact {raw_path.name} is not a .zip archive; "
+                f"Staged artifact {scrub_windows_paths(raw_path.name)} is not a .zip archive; "
                 "install or flash manually after verifying SHA-256."
             )
         if _is_symlink_or_junction(raw_path):
             raise ValueError(f"Refusing symlink/junction staged artifact for mod {safe_id!r}")
+        _assert_no_symlink_target(mod_dir, pathlib.Path(raw_path.name))
         staged_path = raw_path.resolve()
         if not (staged_path.is_file() and staged_path.parent == mod_dir):
             if expected_sha is not None:
@@ -702,7 +856,11 @@ class ModInstaller:
                 extra_blocked_roots=(self._staging_root, self._backup_root),
             )
             removed_count, restored_count = _rollback_changes(
-                target_root, backup_dir / "files", created_raw, backed_up_raw
+                target_root,
+                backup_dir / "files",
+                created_raw,
+                backed_up_raw,
+                require_backups=True,
             )
             _safe_rmtree(backup_dir)
             return {
@@ -738,6 +896,7 @@ class ModInstaller:
 
 
 __all__ = [
+    "MAX_ZIP_COMPRESSION_RATIO",
     "MAX_ZIP_FILES",
     "MAX_ZIP_UNCOMPRESSED_BYTES",
     "MAX_ZIP_UPLOAD_BYTES",

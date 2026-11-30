@@ -13,7 +13,7 @@ import zipfile
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from dualsense_bridge.mods._fs_safe import _is_symlink_or_junction
+from dualsense_bridge.mods._fs_safe import _is_symlink_or_junction, scrub_windows_paths
 from dualsense_bridge.mods.catalog import is_windows_reserved_name
 
 _WIN_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -164,7 +164,7 @@ def _get_program_files_roots() -> list[pathlib.Path]:
         pathlib.Path("C:\\Program Files"),
         pathlib.Path("C:\\Program Files (x86)"),
     ]
-    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
         val = os.environ.get(env_key, "").strip()
         if val:
             roots.append(pathlib.Path(val))
@@ -230,15 +230,25 @@ def _check_protected_targets(
     resolved: pathlib.Path, extra_blocked_roots: Sequence[pathlib.Path]
 ) -> None:
     cand_norm = os.path.normcase(os.path.normpath(str(resolved))).rstrip("\\/")
+    scrubbed_target = scrub_windows_paths(str(resolved))
     for exact_blocked in _get_exact_blocked_roots():
-        if cand_norm == _normalize_for_compare(exact_blocked):
-            raise ValueError(f"Refusing to modify protected user root directory: {resolved}")
+        exact_norm = _normalize_for_compare(exact_blocked)
+        if exact_norm and (
+            cand_norm == exact_norm or exact_norm.startswith(cand_norm + os.sep)
+        ):
+            raise ValueError(
+                f"Refusing to modify protected user root directory: {scrubbed_target}"
+            )
     for blocked in _get_protected_roots(extra_blocked_roots):
         blocked_norm = _normalize_for_compare(blocked)
         if blocked_norm and (
-            cand_norm == blocked_norm or cand_norm.startswith(blocked_norm + os.sep)
+            cand_norm == blocked_norm
+            or cand_norm.startswith(blocked_norm + os.sep)
+            or blocked_norm.startswith(cand_norm + os.sep)
         ):
-            raise ValueError(f"Refusing to modify protected system directory: {resolved}")
+            raise ValueError(
+                f"Refusing to modify protected system directory: {scrubbed_target}"
+            )
     for pf_root in _get_program_files_roots():
         pf_norm = _normalize_for_compare(pf_root)
         if (
@@ -246,7 +256,9 @@ def _check_protected_targets(
             and (cand_norm == pf_norm or cand_norm.startswith(pf_norm + os.sep))
             and not _is_allowed_pf_game_subdir(cand_norm, pf_norm)
         ):
-            raise ValueError(f"Refusing to modify protected Program Files directory: {resolved}")
+            raise ValueError(
+                f"Refusing to modify protected Program Files directory: {scrubbed_target}"
+            )
 
 
 def validate_safe_game_dir(
@@ -256,32 +268,43 @@ def validate_safe_game_dir(
 ) -> pathlib.Path:
     """Verify target game directory exists and is not a protected OS, Bridge, or RuDesktop path."""
     raw = str(target_dir)
+    scrubbed_raw = scrub_windows_paths(raw)
     if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in raw):
-        raise ValueError(f"Invalid target game directory: {raw!r}")
+        raise ValueError(f"Invalid target game directory: {scrubbed_raw!r}")
     stripped, had_prefix, is_unc_or_device = _strip_device_prefix(raw)
     if had_prefix or is_unc_or_device:
-        raise ValueError(f"Refusing to install mod into UNC or Windows device path: {raw!r}")
+        raise ValueError(
+            f"Refusing to install mod into UNC or Windows device path: {scrubbed_raw!r}"
+        )
     if _is_windows_drive_relative(stripped):
-        raise ValueError(f"Refusing drive-relative target game directory: {raw!r}")
+        raise ValueError(f"Refusing drive-relative target game directory: {scrubbed_raw!r}")
     has_drive = len(stripped) >= 2 and stripped[0].isalpha() and stripped[1] == ":"
     after_drive = stripped[2:] if has_drive else stripped
     if ":" in after_drive:
-        raise ValueError(f"Refusing NTFS stream or colon path in target game directory: {raw!r}")
+        raise ValueError(
+            f"Refusing NTFS stream or colon path in target game directory: {scrubbed_raw!r}"
+        )
     raw_path = pathlib.Path(stripped)
     if not raw_path.is_absolute():
-        raise ValueError(f"Target game directory must be an absolute path: {raw!r}")
+        raise ValueError(f"Target game directory must be an absolute path: {scrubbed_raw!r}")
     resolved = raw_path.resolve()
     res_stripped, _, is_res_unc_or_device = _strip_device_prefix(str(resolved))
     if is_res_unc_or_device:
-        raise ValueError(f"Refusing to install mod into UNC or Windows device path: {resolved}")
+        raise ValueError(
+            f"Refusing to install mod into UNC or Windows device path: "
+            f"{scrub_windows_paths(str(resolved))}"
+        )
     resolved = pathlib.Path(res_stripped)
+    scrubbed_resolved = scrub_windows_paths(str(resolved))
     if not resolved.is_absolute() or (os.name == "nt" and not (resolved.drive and resolved.root)):
-        raise ValueError(f"Target game directory must resolve to an absolute path: {raw!r}")
+        raise ValueError(
+            f"Target game directory must resolve to an absolute path: {scrubbed_raw!r}"
+        )
     if resolved == resolved.parent:
-        raise ValueError(f"Refusing to install mod into filesystem root: {resolved}")
+        raise ValueError(f"Refusing to install mod into filesystem root: {scrubbed_resolved}")
     _check_protected_targets(resolved, extra_blocked_roots)
     if not resolved.is_dir():
-        raise ValueError(f"Target game directory does not exist: {resolved}")
+        raise ValueError(f"Target game directory does not exist: {scrubbed_resolved}")
     return resolved
 
 
@@ -395,7 +418,8 @@ def _assert_no_symlink_target(target_root: pathlib.Path, rel: pathlib.Path) -> N
         cursor = cursor / part
         if _is_symlink_or_junction(cursor):
             raise ValueError(
-                f"Refusing to traverse or overwrite symlink/junction inside target: {cursor}"
+                "Refusing to traverse or overwrite symlink/junction inside target: "
+                f"{scrub_windows_paths(str(cursor))}"
             )
 
 
@@ -411,12 +435,25 @@ def _ensure_parent_dirs(
     stop_root: pathlib.Path,
     created_dirs: list[pathlib.Path],
 ) -> None:
+    if not directory.is_relative_to(stop_root):
+        raise ValueError(
+            "Refusing to create directory outside containment root: "
+            f"{scrub_windows_paths(str(directory))}"
+        )
     missing: list[pathlib.Path] = []
     cur = directory
     while cur != stop_root and cur.is_relative_to(stop_root):
+        if _is_symlink_or_junction(cur):
+            raise ValueError(
+                "Refusing to traverse symlink/junction ancestor directory: "
+                f"{scrub_windows_paths(str(cur))}"
+            )
         if cur.exists():
             if not cur.is_dir():
-                raise ValueError(f"File/directory collision: ancestor path is a file: {cur}")
+                raise ValueError(
+                    "File/directory collision: ancestor path is a file: "
+                    f"{scrub_windows_paths(str(cur))}"
+                )
             break
         missing.append(cur)
         cur = cur.parent
@@ -445,7 +482,9 @@ def _handle_rmtree_readonly(func: Callable[..., Any], path: str, _exc_info: obje
 
 def _safe_rmtree(path: pathlib.Path) -> None:
     if _is_symlink_or_junction(path):
-        raise ValueError(f"Refusing to remove symlink/junction directory: {path}")
+        raise ValueError(
+            f"Refusing to remove symlink/junction directory: {scrub_windows_paths(str(path))}"
+        )
     if not path.exists():
         return
     kwargs: dict[str, Any] = {_RMTREE_ERR_ARG: _handle_rmtree_readonly}
