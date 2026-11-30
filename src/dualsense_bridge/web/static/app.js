@@ -214,6 +214,7 @@ window.DSB = {
   setText, setClass, setAttr, showAlert, dismissAlert, parseJsonResponse, ensureCsrfToken,
   fetchWithCsrf, apiJson, safeButtonAction, drawForceCurve, setLocalTriggerPreview,
   renderTelemetrySnapshot: null, renderDsxStats: null, shouldKeepDisabled: null,
+  rerenderProSnapshot: () => { if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot); },
 };
 window.DSB_API = {
   apiJson, fetchWithCsrf, ensureCsrfToken, parseJsonResponse, renderSnapshot, showAlert,
@@ -410,9 +411,9 @@ function announceConnectionTransitions(connected, connMode) {
   lastConnMode = connMode;
 }
 
-function renderConnectionAndYieldStatus(connected, connMode, arb, isMock) {
+function renderConnectionAndYieldStatus(connected, connMode, arb, isMock, standbyNoHw) {
   const devPill = $("pill-device");
-  if (!connected) { setText(devPill, "Отключён · поиск…"); setClass(devPill, "pill pill-warn"); }
+  if (!connected) { setText(devPill, standbyNoHw ? "Ожидание DualSense" : "Отключён · поиск…"); setClass(devPill, "pill pill-warn"); }
   else {
     setText(devPill, `Связь: ${connMode.toUpperCase()}`);
     setClass(devPill, connMode === "usb" || connMode === "bluetooth" ? "pill pill-ok" : "pill pill-info");
@@ -425,8 +426,8 @@ function renderConnectionAndYieldStatus(connected, connMode, arb, isMock) {
   const yieldPill = $("pill-yield");
   const yieldBadge = $("conn-yield-badge");
   if (!connected) {
-    setText(yieldPill, "Ожидание контроллера"); setClass(yieldPill, "pill pill-warn");
-    setText(yieldBadge, "Отключён"); setClass(yieldBadge, "badge badge-warn");
+    setText(yieldPill, standbyNoHw ? "Мост: Ожидание" : "Ожидание контроллера"); setClass(yieldPill, "pill pill-warn");
+    setText(yieldBadge, standbyNoHw ? "Ожидание" : "Отключён"); setClass(yieldBadge, "badge badge-warn");
   } else if (arb.yield_active) {
     const lbl = `YIELD: ${arb.yield_reason || "native"}`;
     setText(yieldPill, lbl); setClass(yieldPill, "pill pill-warn");
@@ -448,20 +449,21 @@ function renderSnapshot(snap) {
   const rec = snap.recorder || {};
   const connected = snap.connected !== false;
   const isMock = Boolean(snap.is_mock);
+  const standbyNoHw = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(snap);
+  const effConnected = connected && !standbyNoHw, effMock = isMock && !standbyNoHw;
   const connMode = arb.connection_mode || dev.connection_mode || "—";
-  lastIsMock = isMock;
-
-  announceConnectionTransitions(connected, connMode);
-  renderConnectionAndYieldStatus(connected, connMode, arb, isMock);
+  lastIsMock = effMock;
+  announceConnectionTransitions(effConnected, connMode);
+  renderConnectionAndYieldStatus(effConnected, connMode, arb, effMock, standbyNoHw);
   const srcName = String(arb.active_source || "DEFAULT").trim() || "DEFAULT";
   const srcLbl = String(arb.label || "").trim();
   setText($("pill-source"), !srcLbl || srcLbl.toLowerCase() === srcName.toLowerCase() ? `Слой: ${srcName}` : `Слой: ${srcName} (${srcLbl})`);
-  renderBatteryPill(inp, connected);
-  setText($("device-mode-badge"), dev.product_name || "DualSense");
-  renderDeviceMeta(dev);
-  syncPolicyControlsFromSnapshot(arb, connMode, isMock);
+  renderBatteryPill(inp, effConnected);
+  setText($("device-mode-badge"), standbyNoHw ? "DualSense не подключён" : (dev.product_name || "DualSense"));
+  renderDeviceMeta(standbyNoHw ? {} : dev);
+  syncPolicyControlsFromSnapshot(arb, connMode, effMock);
 
-  renderSvgController(inp, out, connected);
+  renderSvgController(inp, out, effConnected);
   setText($("m-tx"), out.tx_count ?? 0);
   const safeL2 = Math.round(Math.max(0, Math.min(255, finiteNum(inp.l2))));
   const safeR2 = Math.round(Math.max(0, Math.min(255, finiteNum(inp.r2))));
@@ -494,9 +496,9 @@ function renderSnapshot(snap) {
     window.DSB.renderTelemetrySnapshot(snap.telemetry);
   }
   const mockPanel = $("mock-panel");
-  if (mockPanel) mockPanel.classList.toggle("hidden", !isMock);
+  if (mockPanel) mockPanel.classList.toggle("hidden", !effMock);
   if (window.DSB_EASY && typeof window.DSB_EASY.onSnapshot === "function") window.DSB_EASY.onSnapshot(snap);
-  window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: snap }));
+  window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: standbyNoHw ? { ...snap, connected: false } : snap }));
 }
 
 function computeWsBackoffMs(attempt) {

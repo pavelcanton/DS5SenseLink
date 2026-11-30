@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.1 — Simple Mode Smart Game & Mod Hub, Expandable Mod Guides & Loader Separation (Strict CSP) */
+/* DualSense Bridge v0.6.2 — Simple Mode Smart Game & Mod Hub, Visible Dependencies & Tailored Profiles (Strict CSP) */
 "use strict";
 
 (function () {
@@ -9,13 +9,25 @@
     custom: "Своя папка", manual: "Вручную",
   };
   const PRESETS = { auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" };
+  const PROFILE_META = {
+    rdr2_western: ["Вестерн (RDR2)", "Авто · Вестерн (RDR2)", "Включён авто-профиль «Вестерн (RDR2)» — револьверы, лук и лассо подстраиваются сами."],
+    survival_horror: ["Хоррор", "Авто · Хоррор", ""],
+    bow_adventure: ["Лук и приключения", "Авто · Лук и приключения", ""],
+    tlou_stealth: ["Стелс и экшен", "Авто · Стелс и экшен", ""],
+    melee_souls: ["Ближний бой", "Авто · Ближний бой", ""],
+    action_rpg: ["Экшен / RPG", "Авто · Экшен / RPG", ""],
+  };
   const LEARN_CHOICES = [["fps", "🔫 Шутер"], ["race", "🏎️ Гонки"], ["story", "🎬 Сюжет"], ["native_usb", "🎮 Родной DualSense (USB)"], ["ignore", "✕ Не игра"]];
   const MODE_META = {
     native_usb_yield: ["Родной DualSense (USB)", "badge badge-ok", "У игры есть своя поддержка DualSense по USB: при запуске мост сам уступит ей геймпад (авто-уступка), чтобы не было конфликтов"],
     dsu: ["Эмулятор (гироскоп + курки)", "badge badge-accent", "Передаёт в эмулятор движения гироскопа и сопротивление курков"],
     default: ["Через наш мост", "badge badge-accent", "DualSense Bridge сам подстраивает курки и вибрацию под эту игру"],
   };
-  const isLoaderMod = (m) => Boolean(m && (m.role === "loader_dependency" || (!m.role && m.bridge_mode === "mod_loader")));
+  const isLoaderMod = (m) => Boolean(m && (
+    m.role === "loader_dependency"
+    || m.bridge_mode === "mod_loader"
+    || String(m.category || "").trim().toLowerCase() === "mod loader"
+  ));
   const st = { mounted: false, games: [], scanDirs: [], health: new Map(), updates: new Map(), allMods: [], filter: "", unknown: null, offer: null };
 
   const api = () => window.DSB_API || window.DSB;
@@ -354,6 +366,25 @@
     finally { if (btn) btn.disabled = false; }
   }
 
+  function buildModDeps(mod, modNameById, installedModIds) {
+    const reqs = Array.isArray(mod.requires) ? mod.requires.filter(Boolean) : [];
+    const prereqs = Array.isArray(mod.prerequisites_ru)
+      ? mod.prerequisites_ru.map((s) => String(s || "").trim()).filter(Boolean) : [];
+    if (!reqs.length && !prereqs.length) return null;
+    const chips = [el("span", { className: "easy-mod-deps-label", textContent: "Требует:" })];
+    reqs.forEach((rawId) => {
+      const id = String(rawId), name = modNameById.get(id) || id, h = st.health.get(id);
+      const isOk = installedModIds.has(id) && (!h || h.healthy !== false);
+      chips.push(el("span", {
+        className: `easy-dep-chip ${isOk ? "easy-dep-ok" : "easy-dep-missing"}`,
+        "data-dep-id": id,
+        textContent: isOk ? `${name} ✓` : `${name} (нужно установить)`,
+      }));
+    });
+    prereqs.forEach((note) => chips.push(el("span", { className: "easy-dep-chip easy-dep-note", textContent: note })));
+    return el("div", { className: "easy-mod-deps", role: "group", "aria-label": "Зависимости мода" }, chips);
+  }
+
   function buildModDetails(mod, modNameById) {
     const bodyKids = [];
     const bullets = Array.isArray(mod.what_it_adds) && mod.what_it_adds.length
@@ -383,13 +414,6 @@
         el("span", { textContent: pNames.join(", ") }),
       ]));
     }
-    if (Array.isArray(mod.requires) && mod.requires.length) {
-      const rNames = mod.requires.map((id) => modNameById.get(id) || String(id));
-      bodyKids.push(el("p", { className: "easy-mod-meta" }, [
-        el("strong", { textContent: "Требует: " }),
-        el("span", { textContent: rNames.join(", ") }),
-      ]));
-    }
     if (!bodyKids.length) return null;
     return el("details", { className: "easy-mod-details" }, [
       el("summary", { textContent: "Что добавляет и отзывы игроков" }),
@@ -397,7 +421,7 @@
     ]);
   }
 
-  function renderModRow(game, mod, modNameById) {
+  function renderModRow(game, mod, modNameById, installedModIds) {
     const h = st.health.get(mod.id) || null, u = st.updates.get(mod.id) || null;
     const installed = Boolean(mod.installed), healthy = h ? Boolean(h.healthy) : (mod.healthy !== false);
     const missing = h ? Number(h.missing_files_count || 0) : Number(mod.missing_files_count || 0);
@@ -446,6 +470,7 @@
       el("div", { className: "list-item-head" }, [el("strong", { textContent: mod.name || mod.id }), el("div", { className: "badge-row" }, badges)]),
       summaryTxt ? el("p", { className: "easy-mod-summary", textContent: summaryTxt }) : null,
       buildModDetails(mod, modNameById),
+      buildModDeps(mod, modNameById, installedModIds),
       el("div", { className: "btn-row wrap" }, actions),
     ]);
   }
@@ -454,9 +479,10 @@
     const mods = Array.isArray(game.mods) ? game.mods : [];
     const mainMods = mods.filter((m) => !isLoaderMod(m));
     const loaderMods = mods.filter((m) => isLoaderMod(m));
-    const modNameById = new Map();
-    st.allMods.forEach((m) => { if (m && m.id) modNameById.set(m.id, m.name || m.id); });
-    mods.forEach((m) => { if (m && m.id) modNameById.set(m.id, m.name || m.id); });
+    const modNameById = new Map(), installedModIds = new Set();
+    st.allMods.forEach((m) => { if (m && m.id) { modNameById.set(m.id, m.name || m.id); if (m.installed) installedModIds.add(m.id); } });
+    mods.forEach((m) => { if (m && m.id) { modNameById.set(m.id, m.name || m.id); if (m.installed) installedModIds.add(m.id); } });
+    st.health.forEach((h, id) => { if (h && h.installed !== false) installedModIds.add(id); });
 
     const lLbl = LAUNCHERS[String(game.launcher || "custom").toLowerCase()] || String(game.launcher || "ПК");
     const [mLbl, mCls, mTip] = MODE_META[game.passthrough_mode] || MODE_META.default;
@@ -467,17 +493,30 @@
     if (mainMods.length) badges.push(el("span", { className: "badge badge-ok", textContent: "✨ Есть DualSense-мод" }));
 
     const preset = PRESETS[game.recommended_preset] ? game.recommended_preset : "auto";
-    const applyBtn = el("button", { type: "button", className: "btn btn-primary btn-xs", textContent: `Режим: ${PRESETS[preset]}` });
+    const useTailored = game.passthrough_mode !== "native_usb_yield" && game.passthrough_mode !== "telemetry";
+    const profId = useTailored
+      ? (PROFILE_META[game.profile_id] ? game.profile_id : (game.game_id === "rdr2" ? "rdr2_western" : ""))
+      : "";
+    const profMeta = profId ? PROFILE_META[profId] : null;
+    const applyPreset = profMeta ? "auto" : preset;
+    const applyBtn = el("button", {
+      type: "button", className: "btn btn-primary btn-xs",
+      title: profMeta ? profMeta[1] : `Применить режим «${PRESETS[preset]}»`,
+      "data-profile-id": profId || undefined,
+      textContent: profMeta ? `Профиль: ${profMeta[0]}` : `Режим: ${PRESETS[preset]}`,
+    });
     applyBtn.addEventListener("click", async () => {
       applyBtn.disabled = true;
       try {
-        await api().apiJson("/api/easy/preset", "POST", { preset });
-        if (window.DSB_EASY && typeof window.DSB_EASY.setPresetLocal === "function") window.DSB_EASY.setPresetLocal(preset);
-        notify(`Применён режим «${PRESETS[preset]}» для ${game.name}.`);
+        await api().apiJson("/api/easy/preset", "POST", { preset: applyPreset });
+        if (window.DSB_EASY && typeof window.DSB_EASY.setPresetLocal === "function") window.DSB_EASY.setPresetLocal(applyPreset);
+        notify(profMeta
+          ? (profMeta[2] || `Включён авто-профиль «${profMeta[0]}» для ${game.name} — курки подстраиваются автоматически.`)
+          : `Применён режим «${PRESETS[preset]}» для ${game.name}.`);
       } catch (err) { notify(err.message || String(err), "error"); }
       finally { applyBtn.disabled = false; }
     });
-    const ctlCmd = `dualsense-bridge ctl easy preset ${preset}`;
+    const ctlCmd = `dualsense-bridge ctl easy preset ${applyPreset}`;
     const ctlBtn = el("button", {
       type: "button", className: "btn btn-secondary btn-xs", textContent: "📋 Команда для Steam",
       title: "Скопировать команду запуска для Steam или Playnite — игра сама включит нужный режим DualSense", "data-ctl-cmd": ctlCmd,
@@ -506,13 +545,13 @@
     kids.push(el("div", { className: "btn-row wrap" }, [applyBtn, ctlBtn]));
     if (mainMods.length || loaderMods.length) {
       const bad = mods.some((m) => { const h = st.health.get(m.id); return m.installed && ((h && !h.healthy) || m.healthy === false); });
-      const drawerKids = mainMods.map((m) => renderModRow(game, m, modNameById));
+      const drawerKids = mainMods.map((m) => renderModRow(game, m, modNameById, installedModIds));
       if (loaderMods.length) {
         drawerKids.push(el("details", { className: "add-drawer easy-loaders-drawer mt-sm" }, [
           el("summary", { textContent: `🔧 Вспомогательные загрузчики (${loaderMods.length}) — нужны только для отдельных модов` }),
           el("div", { className: "drawer-body card-list" }, [
-            el("p", { className: "hint", textContent: "Ставить отдельно не нужно, если выбранный DualSense-мод их не требует — смотрите строку «Требует» в карточке мода." }),
-            ...loaderMods.map((m) => renderModRow(game, m, modNameById)),
+            el("p", { className: "hint", textContent: "Ставить отдельно не нужно, если выбранный DualSense-мод их не требует — смотрите блок «Требует» на карточке мода." }),
+            ...loaderMods.map((m) => renderModRow(game, m, modNameById, installedModIds)),
           ]),
         ]));
       }

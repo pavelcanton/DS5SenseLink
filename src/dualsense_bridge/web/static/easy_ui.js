@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.1 — Honest No-Mock Startup, Simple/Pro Switcher, Beginner Help & Live SVG (Strict CSP) */
+/* DualSense Bridge v0.6.2 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
 "use strict";
 
 (function () {
@@ -27,10 +27,16 @@
     ["D-Pad / Стик · ✕ · ○ · L1/R1", "Выбор кнопок в этом окне (только когда окно открыто на экране)"],
   ];
   const DONGLE_META = {
-    pico_bootsel: ["Pico 2 W · режим прошивки", "badge badge-warn", "Обнаружен адаптер Pico 2 W в режиме накопителя. Скопируйте проверенный файл DS5Dongle.uf2 вручную — автопрошивка отключена для безопасности."],
+    pico_bootsel: ["Pico 2 W · режим прошивки (BOOTSEL)", "badge badge-warn", "Обнаружена плата Raspberry Pi Pico 2 W в режиме накопителя BOOTSEL (RPI-RP2 / RP2350). Скопируйте проверенный файл DS5Dongle.uf2 вручную — автопрошивка отключена для безопасности."],
     usb_or_dongle: ["USB-C / DS5Dongle ✓", "badge badge-ok", "Полный скоростной канал: HD-вибрация по звуку и авто-уступка играм с родным DualSense."],
     bluetooth: ["Bluetooth · Беспроводной", "badge badge-accent", "Беспроводной режим Bluetooth: работают автопрофили и вибрация. По USB-C или DS5Dongle откроется HD-вибрация по звуку."],
-    none: ["USB-C / DS5Dongle / BT", "badge badge-info", "Подключите DualSense по кабелю USB-C, через адаптер DS5Dongle или по Bluetooth."],
+    none: ["Не обнаружен", "badge badge-warn", "Сейчас не обнаружены ни DualSense, ни непрошитая плата Raspberry Pi Pico 2 W (BOOTSEL / RPI-RP2 / RP2350). Прошитый DS5Dongle виден как проводной DualSense (USB), а непрошитая Pico 2 W определяется при подключении с зажатой кнопкой BOOTSEL."],
+  };
+  const DONGLE_PROBE_TOAST = {
+    pico_bootsel: ["Найдена Raspberry Pi Pico 2 W (режим BOOTSEL / RPI-RP2 / RP2350)!", "info"],
+    usb_or_dongle: ["Обнаружен DualSense (USB-C / DS5Dongle).", "info"],
+    bluetooth: ["Обнаружен DualSense (Bluetooth).", "info"],
+    none: ["Проверка адаптера: DualSense и Raspberry Pi Pico 2 W не обнаружены.", "warn"],
   };
   const HELP_ITEMS = [
     ["Что такое «Авто-уступка игре» (Auto-Yield)?", "Когда у игры есть встроенная поддержка DualSense или установлен прямой мод, мост сам временно уступает ей геймпад, чтобы не было двойных нажатий и конфликтов. После выхода из игры мост автоматически возвращается к работе."],
@@ -54,12 +60,19 @@
   const state = {
     mode: "simple", theme: "dark", preset: "auto", triggerStrength: 80, hapticsStrength: 75,
     autoAdjust: true, autostart: false, chordsEnabled: false, couchNavEnabled: false,
-    demoActive: false, demoL2: 0, demoR2: 0, demoButtons0: 0, demoButtons1: 0,
-    connected: false, isMock: false, dongle: { connection_kind: "none" },
+    demoActive: false, proDemoActive: false, demoL2: 0, demoR2: 0, demoButtons0: 0, demoButtons1: 0,
+    connected: false, isMock: false, dongle: { connection_kind: "none" }, dongleCheckedAt: "",
     conflicts: { status: "ok", count: 0, items: [] }, loadedEasyOnce: false,
     statusInFlight: false, statusTimer: null, lastSnapSig: null,
     sliderTimer: null, lastNavAt: 0, lastButtons0: 0, lastButtons1: 0, gpFocusEl: null,
   };
+
+  function isProStandbyNoHw(snap) {
+    if (snap && snap.connected !== false && !snap.is_mock && state.proDemoActive) state.proDemoActive = false;
+    return Boolean(snap && snap.is_mock && snap.explicit_mock === false && !state.proDemoActive);
+  }
+  window.DSB = window.DSB || {};
+  window.DSB.isProStandbyNoHw = isProStandbyNoHw;
 
   function resolveInitialMode() {
     try { const qs = new URLSearchParams(window.location.search || "").get("mode"); if (VALID_MODES.has(qs)) return qs; } catch (_e) { /* fail closed */ }
@@ -181,10 +194,24 @@
   }
 
   function attachProTabTooltips() {
-    Object.entries(PRO_TAB_TOOLTIPS).forEach(([id, tip]) => {
-      const btn = $(id);
-      if (btn) btn.setAttribute("title", tip);
+    const wsPill = $("pill-ws");
+    if (wsPill) wsPill.setAttribute("title", "Локальная связь браузера с программой DualSense Bridge (не геймпад)");
+    Object.entries(PRO_TAB_TOOLTIPS).forEach(([id, tip]) => { const b = $(id); if (b) b.setAttribute("title", tip); });
+  }
+  function syncProStandbyBtn(snap) {
+    const btn = $("pro-btn-enable-mock");
+    if (btn) btn.classList.toggle("hidden", !isProStandbyNoHw(snap));
+  }
+  function mountProStandbyControl() {
+    const banner = $("hw-disconnect-banner");
+    if (!banner || $("pro-btn-enable-mock")) return;
+    const btn = el("button", { id: "pro-btn-enable-mock", type: "button", className: "btn btn-secondary btn-xs pro-standby-demo-btn hidden", textContent: "🧪 Включить Mock-симулятор" });
+    btn.addEventListener("click", () => {
+      state.proDemoActive = true; btn.classList.add("hidden");
+      if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot();
+      notify("Включён Mock-симулятор для Pro-режима (без физического DualSense).");
     });
+    banner.append(btn);
   }
 
   function mountTopbarControls() {
@@ -275,11 +302,12 @@
     window.DSB.setText($("easy-dongle-badge"), bTxt);
     window.DSB.setClass($("easy-dongle-badge"), bCls);
     window.DSB.setText($("easy-dongle-desc"), descTxt);
+    window.DSB.setText($("easy-dongle-checked"), state.dongleCheckedAt);
     const shaEl = $("easy-dongle-sha");
     if (shaEl) {
       const showSha = kind === "pico_bootsel";
       shaEl.classList.toggle("hidden", !showSha);
-      if (showSha) shaEl.textContent = d.uf2_sha256 ? `SHA-256 (${d.uf2_filename || "DS5Dongle.uf2"}): ${d.uf2_sha256}` : "Проверьте SHA-256 файла DS5Dongle.uf2 перед копированием на RPI-RP2.";
+      if (showSha) shaEl.textContent = d.uf2_sha256 ? `SHA-256 (${d.uf2_filename || "DS5Dongle.uf2"}): ${d.uf2_sha256}` : "Проверьте SHA-256 файла DS5Dongle.uf2 перед копированием на RPI-RP2 / RP2350.";
     }
   }
 
@@ -453,6 +481,8 @@
     dPress.addEventListener("click", () => { state.demoButtons0 = state.demoButtons0 ? 0 : 0x20; state.demoButtons1 = state.demoButtons1 ? 0 : 0x02; pushDemo(); });
     const dExit = el("button", { id: "easy-demo-exit", type: "button", className: "btn btn-secondary btn-xs", textContent: "Выйти из демо" });
     dExit.addEventListener("click", () => { state.demoActive = false; state.demoL2 = 0; state.demoR2 = 0; state.demoButtons0 = 0; state.demoButtons1 = 0; dL2.value = "0"; dR2.value = "0"; renderHeroFromSnapshot(snapOrEmpty()); });
+    const probeBtn = el("button", { id: "easy-btn-probe-dongle", type: "button", className: "btn btn-secondary btn-xs", textContent: "🔄 Проверить адаптер" });
+    probeBtn.addEventListener("click", () => probeDongleNow(probeBtn));
 
     return el("article", { id: "easy-hero-card", className: "easy-card" }, [
       el("div", { className: "easy-card-head" }, [
@@ -487,9 +517,10 @@
         el("div", { className: "btn-row wrap" }, [dPress, dExit]),
       ]),
       el("div", { id: "easy-dongle-card", className: "easy-dongle-box", "data-dongle-state": "none" }, [
-        el("div", { className: "easy-dongle-head" }, [el("strong", { textContent: "Подключение и адаптер DS5Dongle" }), el("span", { id: "easy-dongle-badge", className: "badge badge-info", textContent: DONGLE_META.none[0] })]),
+        el("div", { className: "easy-dongle-head" }, [el("strong", { textContent: "Подключение и адаптер DS5Dongle" }), el("span", { id: "easy-dongle-badge", className: DONGLE_META.none[1], textContent: DONGLE_META.none[0] })]),
         el("p", { id: "easy-dongle-desc", className: "hint", textContent: DONGLE_META.none[2] }),
         el("code", { id: "easy-dongle-sha", className: "easy-compact-code hidden", textContent: "" }),
+        el("div", { className: "easy-dongle-actions" }, [probeBtn, el("span", { id: "easy-dongle-checked", className: "easy-field-hint", textContent: "" })]),
       ]),
     ]);
   }
@@ -654,21 +685,39 @@
     renderConflicts(); renderDongleCard(); updatePresetUi(); updateCouchUi(); checkRecipeHash();
   }
 
+  function applyStatusPayload(st) {
+    if (!st || typeof st !== "object") return;
+    if (st.easy) applyEasyConfig(st.easy, true);
+    if (st.dongle && typeof st.dongle === "object") state.dongle = st.dongle;
+    if (st.conflicts !== undefined) state.conflicts = normalizeConflicts(st.conflicts);
+    if (typeof st.autostart_enabled === "boolean") state.autostart = st.autostart_enabled;
+    renderConflicts(); renderDongleCard(); updatePresetUi();
+    if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.onStatus === "function") window.DSB_EASY_GAMES.onStatus(st);
+  }
+
+  async function probeDongleNow(btn) {
+    const a = api();
+    if (!a || typeof a.apiJson !== "function") return;
+    if (btn) btn.disabled = true;
+    try {
+      const st = await a.apiJson("/api/easy/status");
+      const now = new Date(), pad = (n) => String(n).padStart(2, "0");
+      state.dongleCheckedAt = `Проверено в ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+      applyStatusPayload(st);
+      const kind = DONGLE_META[state.dongle.connection_kind] ? state.dongle.connection_kind : "none";
+      const [msg, level] = DONGLE_PROBE_TOAST[kind] || DONGLE_PROBE_TOAST.none;
+      notify(msg, level);
+    } catch (err) { notify(err.message || String(err), "error"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
   async function refreshEasyStatus() {
     if (state.mode !== "simple" || state.statusInFlight) return;
     const a = api();
     if (!a || typeof a.apiJson !== "function") return;
     state.statusInFlight = true;
     try {
-      const st = await a.apiJson("/api/easy/status");
-      if (st && typeof st === "object") {
-        if (st.easy) applyEasyConfig(st.easy, true);
-        if (st.dongle && typeof st.dongle === "object") state.dongle = st.dongle;
-        if (st.conflicts !== undefined) state.conflicts = normalizeConflicts(st.conflicts);
-        if (typeof st.autostart_enabled === "boolean") state.autostart = st.autostart_enabled;
-        renderConflicts(); renderDongleCard(); updatePresetUi();
-        if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.onStatus === "function") window.DSB_EASY_GAMES.onStatus(st);
-      }
+      applyStatusPayload(await a.apiJson("/api/easy/status"));
     } catch (_e) { /* tolerate unmounted /api/easy/status gracefully */ }
     finally { state.statusInFlight = false; }
   }
@@ -692,7 +741,9 @@
 
   window.DSB_EASY = {
     onSnapshot(snap) {
-      if (!snap || !$("easy-root")) return;
+      if (!snap) return;
+      syncProStandbyBtn(snap);
+      if (!$("easy-root")) return;
       renderHeroFromSnapshot(snap); handleCouchGamepadNav(snap);
       const arb = snap.arbitration || {};
       const sig = `${arb.foreground_exe || ""}|${arb.active_game_id || ""}|${Boolean(snap.connected && !snap.is_mock)}`;
@@ -709,6 +760,7 @@
       mode: state.mode, theme: state.theme, preset: state.preset, triggerStrength: state.triggerStrength,
       hapticsStrength: state.hapticsStrength, autoAdjust: state.autoAdjust, autostart: state.autostart,
       chordsEnabled: state.chordsEnabled, couchNavEnabled: state.couchNavEnabled, demoActive: state.demoActive,
+      proDemoActive: state.proDemoActive, dongleCheckedAt: state.dongleCheckedAt,
       dongleState: state.dongle.connection_kind || "none", gpFocusId: state.gpFocusEl ? state.gpFocusEl.id || state.gpFocusEl.tagName : null,
     }),
   };
@@ -720,8 +772,13 @@
     else if (state.mode === "simple") refreshEasyStatus();
   });
   window.addEventListener("DOMContentLoaded", () => {
-    mountTopbarControls(); mountEasyRoot(); attachProTabTooltips();
-    if (api() && typeof api().getLastSnapshot === "function" && api().getLastSnapshot()) renderHeroFromSnapshot(api().getLastSnapshot());
+    mountTopbarControls(); mountEasyRoot(); mountProStandbyControl(); attachProTabTooltips();
+    const lastSnap = api() && typeof api().getLastSnapshot === "function" ? api().getLastSnapshot() : null;
+    if (lastSnap) {
+      syncProStandbyBtn(lastSnap);
+      renderHeroFromSnapshot(lastSnap);
+      if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot();
+    }
     if (state.mode === "simple") { startStatusPoll(); refreshEasyAll(); }
   });
 })();
