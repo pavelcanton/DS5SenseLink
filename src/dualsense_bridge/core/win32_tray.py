@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import itertools
@@ -24,8 +25,15 @@ logger = logging.getLogger(__name__)
 
 WM_NULL, WM_DESTROY, WM_CLOSE, WM_CONTEXTMENU = 0x0000, 0x0002, 0x0010, 0x007B
 WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_APP = 0x0203, 0x0205, 0x8000
-WM_TRAY_CALLBACK, WM_TRAY_UPDATE = WM_APP + 1, WM_APP + 2
-NIM_ADD, NIM_MODIFY, NIM_DELETE, NIF_MESSAGE, NIF_ICON, NIF_TIP = 0, 1, 2, 1, 2, 4
+WM_TRAY_CALLBACK, WM_TRAY_UPDATE, WM_TRAY_NOTIFY = WM_APP + 1, WM_APP + 2, WM_APP + 3
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 1, 2, 4, 0x00000010
+NIIF_INFO, NIIF_WARNING, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME = 0x01, 0x02, 0x10, 0x80
+NIN_BALLOONUSERCLICK = 0x0405
+MAX_INFO_TITLE_UTF16_UNITS, MAX_INFO_BODY_UTF16_UNITS = 63, 255
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "DualSenseBridge"
+_FORBIDDEN_AUTOSTART_PORT = 3240
 WS_EX_TOOLWINDOW, IDI_APPLICATION, MAX_TOOLTIP_UTF16_UNITS = 0x00000080, 32512, 127
 HWND_MESSAGE: ctypes.c_void_p = ctypes.c_void_p(-3)
 MF_STRING, MF_GRAYED, MF_CHECKED, MF_SEPARATOR = 0x0000, 0x0001, 0x0008, 0x0800
@@ -82,6 +90,7 @@ class TrayCallbacks:
     on_toggle_eco: Callable[[], None] | None = None
     on_disconnect_bt: Callable[[], None] | None = None
     on_quit: Callable[[], None] | None = None
+    on_balloon_click: Callable[[], None] | None = None
 @dataclass(frozen=True, slots=True)
 class TrayState:
     connection_mode: ConnectionMode = "mock"
@@ -117,11 +126,13 @@ def _truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
         if used <= budget:
             fit.append(ch)
     return "".join(out)
+def _scrub_tray_text(raw: str, max_units: int) -> str:
+    clean = _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", raw)))
+    text = scrub_local_identity(_EXTRA_PII_RE.sub("", scrub_pii_text(clean)), "")
+    return _truncate_utf16(" ".join(text.split()), max_units)
 def format_tray_tooltip(state: TrayState) -> str:
     """Format a PII-free tray tooltip strictly bounded to <= 127 UTF-16 code units."""
-    clean = _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", state.active_label)))
-    text = scrub_local_identity(_EXTRA_PII_RE.sub("", scrub_pii_text(clean)), "")
-    label = " ".join(text.split()) or "Default"
+    label = _scrub_tray_text(state.active_label, MAX_TOOLTIP_UTF16_UNITS) or "Default"
     if not state.connected:
         return _truncate_utf16(f"DualSense Bridge | Disconnected | {label}")
     m_key = str(state.connection_mode).strip().lower()
@@ -144,6 +155,7 @@ class NullTrayBackend:
         self._stop_event = threading.Event()
         self.initialized, self.cleaned_up, self.last_tooltip = False, False, ""
         self.state_updates: list[TrayState] = []
+        self.notifications: list[tuple[str, str, str]] = []
     def initialize(
         self, state: TrayState, callbacks: TrayCallbacks, state_getter: _StateGetter) -> bool:
         self._stop_event.clear()
@@ -154,6 +166,11 @@ class NullTrayBackend:
     def update_tooltip(self, tooltip: str, state: TrayState) -> None:
         self.last_tooltip = tooltip
         self.state_updates.append(state)
+    def show_notification(self, title: str, message: str, *, level: str = "info") -> bool:
+        t = _scrub_tray_text(title, MAX_INFO_TITLE_UTF16_UNITS)
+        m = _scrub_tray_text(message, MAX_INFO_BODY_UTF16_UNITS)
+        self.notifications.append((t, m, level))
+        return True
     def request_close(self) -> None: self._stop_event.set()
     def cleanup(self) -> None:
         self._stop_event.set()
@@ -199,6 +216,7 @@ class Win32TrayBackend:
         self._hinstance = self._hwnd = self._hicon = self._wndproc_ref = cast(Any, None)
         self._class_registered, self._icon_added, self._taskbar_created_msg = False, False, 0
         self._callbacks, self._state_getter = TrayCallbacks(), cast(_StateGetter, TrayState)
+        self._pending_notify: tuple[str, str, int] | None = None
     def _build_nid(self, tooltip: str = "", *, hwnd: Any = None) -> NOTIFYICONDATAW:
         tip = _truncate_utf16(_CTRL_RE.sub("", tooltip), MAX_TOOLTIP_UTF16_UNITS)
         return NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW),
@@ -253,8 +271,26 @@ class Win32TrayBackend:
             ev = int(lparam) & 0xFFFF
             if ev == WM_LBUTTONDBLCLK:
                 _safe_call("on_open_ui", self._callbacks.on_open_ui)
+            elif ev == NIN_BALLOONUSERCLICK:
+                _safe_call(
+                    "on_balloon_click",
+                    self._callbacks.on_balloon_click or self._callbacks.on_open_ui,
+                )
             elif ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
                 self._show_context_menu()
+            return True
+        if msg == WM_TRAY_NOTIFY:
+            with self._io_lock:
+                hwnd, active, note = self._hwnd, self._icon_added, self._pending_notify
+                self._pending_notify = None
+            if hwnd and active and note is not None:
+                title_s, body_s, flags = note
+                nid = NOTIFYICONDATAW(
+                    cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=hwnd, uID=self._icon_id,
+                    uFlags=NIF_INFO, szInfoTitle=title_s, szInfo=body_s,
+                    dwInfoFlags=flags | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND,
+                )
+                libs.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
             return True
         tb = self._taskbar_created_msg
         if msg == WM_TRAY_UPDATE or (tb and msg == tb):
@@ -332,6 +368,19 @@ class Win32TrayBackend:
             libs, hwnd, active = self._libs, self._hwnd, self._icon_added
         if libs is not None and hwnd and active:
             libs.user32.PostMessageW(hwnd, WM_TRAY_UPDATE, 0, 0)
+    def show_notification(self, title: str, message: str, *, level: str = "info") -> bool:
+        """Queue a quiet, PII-scrubbed Win32 balloon toast (respects Focus Assist quiet time)."""
+        clean_t = _scrub_tray_text(title, MAX_INFO_TITLE_UTF16_UNITS) or "DualSense Bridge"
+        clean_m = _scrub_tray_text(message, MAX_INFO_BODY_UTF16_UNITS)
+        if not clean_m:
+            return False
+        flags = NIIF_WARNING if level == "warn" else NIIF_INFO
+        with self._io_lock:
+            libs, hwnd, active = self._libs, self._hwnd, self._icon_added
+            if libs is None or not hwnd or not active:
+                return False
+            self._pending_notify = (clean_t, clean_m, flags)
+        return bool(libs.user32.PostMessageW(hwnd, WM_TRAY_NOTIFY, 0, 0))
     def request_close(self) -> None:
         with self._io_lock:
             libs, hwnd = self._libs, self._hwnd
@@ -462,6 +511,20 @@ class WindowsTrayController:
             self._state, running = state, self._running
         if running:
             _safe_call("update_tooltip", self._backend.update_tooltip, tooltip, state)
+    def show_notification(self, title: str, message: str, *, level: str = "info") -> bool:
+        """Display a quiet, PII-scrubbed tray notification when tray is running."""
+        with self._lock:
+            running = self._running
+        if not running:
+            return False
+        fn = getattr(self._backend, "show_notification", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(title, message, level=level))
+        except Exception as exc:
+            logger.warning("Tray notification failed (%s)", type(exc).__name__)
+            return False
     def stop(self) -> None:
         """Post WM_CLOSE to stop the pump thread; safe when invoked from inside pump thread."""
         with self._lock:
@@ -475,3 +538,73 @@ class WindowsTrayController:
             with self._lock:
                 if self._thread is thread and thread.ident is not None and not thread.is_alive():
                     self._thread = None
+
+
+def build_autostart_command(
+    *, port: int = 8765, executable: str | None = None, frozen: bool | None = None
+) -> str:
+    """Build a safe HKCU\\...\\Run tray launch command (blocks reserved USB/IP port 3240)."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Autostart port must be int in [1, 65535], got {port!r}")
+    if port == _FORBIDDEN_AUTOSTART_PORT:
+        raise ValueError("Port 3240 is reserved for local USB/IP (e.g. RuDesktop)")
+    exe = (sys.executable if executable is None else str(executable)).strip()
+    if not exe or any(ch in exe for ch in ('"', "\r", "\n", "\x00")):
+        raise ValueError("Invalid executable path for autostart")
+    is_frz = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if is_frz:
+        return f'"{exe}" serve --tray --minimized --port {port}'
+    return f'"{exe}" -m dualsense_bridge serve --tray --minimized --port {port}'
+
+
+def _load_winreg(_winreg_mod: Any = None) -> Any:
+    if _winreg_mod is not None:
+        return _winreg_mod
+    import winreg
+    return winreg
+
+
+def get_autostart_enabled(
+    *, _platform: str | None = None, _winreg_mod: Any = None
+) -> bool:
+    """Return True iff DualSenseBridge autostart entry exists in HKCU\\...\\Run."""
+    if (sys.platform if _platform is None else _platform) != "win32":
+        return False
+    wr = _load_winreg(_winreg_mod)
+    try:
+        with wr.OpenKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, wr.KEY_READ) as key:
+            val, _ = wr.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return bool(isinstance(val, str) and val.strip())
+    except OSError:
+        return False
+
+
+def set_autostart_enabled(
+    enabled: bool,
+    *,
+    port: int = 8765,
+    executable: str | None = None,
+    _platform: str | None = None,
+    _winreg_mod: Any = None,
+) -> bool:
+    """Enable or disable HKCU\\...\\Run tray autostart (fail-closed on non-Windows/errors)."""
+    if type(enabled) is not bool:
+        raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+    cmd = build_autostart_command(port=port, executable=executable) if enabled else ""
+    if (sys.platform if _platform is None else _platform) != "win32":
+        return False
+    wr = _load_winreg(_winreg_mod)
+    try:
+        if enabled:
+            with wr.CreateKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH) as key:
+                wr.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, wr.REG_SZ, cmd)
+            return True
+        with (
+            wr.OpenKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, wr.KEY_SET_VALUE) as key,
+            contextlib.suppress(FileNotFoundError),
+        ):
+            wr.DeleteValue(key, AUTOSTART_VALUE_NAME)
+        return False
+    except OSError as exc:
+        logger.warning("Autostart registry update failed (%s)", type(exc).__name__)
+        return False

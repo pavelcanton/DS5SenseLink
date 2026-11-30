@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 from dualsense_bridge.audio import wasapi_com as _wc
+from dualsense_bridge.core._runtime import _auto_chains as _ac
 from dualsense_bridge.protocol.reports import InputState
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport as _MockTx
@@ -338,6 +339,7 @@ async def start_engine_lifecycle(host: _Host, hz: float) -> None:
             host._on_fw2_transport_reset(tx)
             host._flush_output_safe(note="start")
             host._fast_hid_pump.start()
+            _ac.on_engine_start(host)
             host._loop_task = asyncio.create_task(host._run_loop(1.0 / max(1.0, hz)))
         except BaseException:
             host._running = False
@@ -375,6 +377,7 @@ async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
         ]
         if fw3 is not None:
             steps.append(lambda: asyncio.to_thread(fw3.close_all))
+        steps.append(lambda: _ac.on_engine_stop(host))
         await run_teardown_steps(steps, on_cancelled_fallback=lambda: _stop_fallback(host, fw3))
     finally:
         host._stopping = False
@@ -486,6 +489,7 @@ async def run_engine_loop(host: _Host, interval_s: float) -> None:
                     get_pre = getattr(host, "_consume_step_resolved", None)
                     pre = None if (needs_flush or not callable(get_pre)) else get_pre()
                     host._broadcast(host.get_snapshot(_pre_resolved=pre), owned=True)
+                await _ac.on_engine_tick(host, detect_counter)
             except (OSError, RuntimeError) as exc:
                 logger.warning("HID poll/tick I/O error: %s", type(exc).__name__)
             detect_counter += 1

@@ -613,3 +613,363 @@ def test_task2_conflicts_dongle_specialk_and_live_steam_catalog(
     assert isinstance(conflicts, list) and len(conflicts) == 1
     assert conflicts[0]["game_id"] == "custom_2026_hit"
 
+
+# ---------------------------------------------------------------------------
+# Task 3: EasyPresetController, P1-P4 Auto-Chains, Tray Balloons & Autostart
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_task3_scale_trigger_effect_firewall_and_easy_presets(tmp_path: pathlib.Path) -> None:
+    """Task 3: scale_trigger_effect enforces allow_unofficial=False & 0%->off; 5 Easy presets."""
+    from dualsense_bridge.core._runtime._easy_preset import (
+        EasyPresetController,
+        scale_trigger_effect,
+    )
+    from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+    from dualsense_bridge.protocol.triggers import TriggerEffect, UnsafeTriggerOpcodeError
+    from dualsense_bridge.transport.mock import MockDualSenseTransport
+
+    # 0% always -> off; bool & OOB rejected; unofficial opcodes blocked!
+    wep = TriggerEffect(mode="weapon", position=2, end_position=6, strength=8)
+    assert scale_trigger_effect(wep, 0).mode == "off"
+    scaled_half = scale_trigger_effect(wep, 50)
+    assert scaled_half.mode == "weapon" and scaled_half.strength == 4
+    scaled_half.encode(allow_unofficial=False)
+
+    fb_z = TriggerEffect(mode="feedback", zones=(0, 2, 4, 6, 8, 8, 6, 4, 2, 0))
+    scaled_z = scale_trigger_effect(fb_z, 50)
+    assert scaled_z.zones == (0, 1, 2, 3, 4, 4, 3, 2, 1, 0)
+
+    for bad_pct in (True, False, -1, 101):
+        with pytest.raises(ValueError):
+            scale_trigger_effect(wep, bad_pct)
+
+    bow = TriggerEffect(mode="bow", position=1, end_position=7, strength=6, snap_force=7)
+    with pytest.raises(UnsafeTriggerOpcodeError):
+        scale_trigger_effect(bow, 80)
+
+    # All 5 Easy presets + feel_test guards (cooldown, yield_active, r2 >= 16)
+    mock_tx = MockDualSenseTransport(wire_mode="usb")
+    mock_tx.open()
+    eng = DualSenseWorkbenchEngine(mock_tx, profile_dir=tmp_path / "p_easy", explicit_mock=True)
+    now_box = [100.0]
+    ctrl = EasyPresetController(eng, clock=lambda: now_box[0])
+
+    for pid in ("auto", "fps", "race", "story", "eco"):
+        st = ctrl.apply_preset(pid, trigger_strength_pct=75, haptics_strength_pct=60)
+        assert st["preset"] == pid
+        assert st["trigger_strength_pct"] == 75
+        assert st["haptics_strength_pct"] == 60
+    assert eng.get_power_guardian_status()["config"]["auto_eco_throttle_enabled"] is True
+
+    # Mid-pull protection: r2 >= 16 defers R2 trigger swap & blocks feel_test
+    eng.set_mock_input(r2=40)
+    st_def = ctrl.apply_preset("fps", trigger_strength_pct=90)
+    assert st_def["r2_deferred"] is True
+    ft_r2 = ctrl.run_feel_test(now=100.0)
+    assert ft_r2["triggered"] is False and ft_r2["reason"] == "r2_pressed"
+
+    # Yield supremacy: blocks feel_test and HID writes
+    eng.set_mock_input(r2=0)
+    eng._yield_active = True
+    tx_before = len(mock_tx.sent_reports)
+    ft_y = ctrl.run_feel_test(now=100.0)
+    assert ft_y["triggered"] is False and ft_y["reason"] == "yield_active"
+    ctrl.apply_preset("story", trigger_strength_pct=80)
+    assert len(mock_tx.sent_reports) == tx_before
+
+    # Normal feel_test + 1.0s cooldown enforcement
+    eng._yield_active = False
+    ft_ok = ctrl.run_feel_test(now=105.0)
+    assert ft_ok["triggered"] is True and ft_ok["reason"] == "ok"
+    ft_cd = ctrl.run_feel_test(now=105.4)
+    assert ft_cd["triggered"] is False and ft_cd["reason"] == "cooldown"
+    ft_ok2 = ctrl.run_feel_test(now=106.2)
+    assert ft_ok2["triggered"] is True
+
+
+@pytest.mark.unit
+def test_task3_p1_paused_capture_closes_stream_for_zero_idle_cpu() -> None:
+    """Task 3 P1: Pausing LiveAudioHapticsWorker closes capture & sleeps on ctx.wake."""
+    counts = {"open": 0, "close": 0, "reads": 0}
+
+    class _CountingCapture:
+        endpoint_name = "Counting Loopback"
+
+        def open(self) -> None:
+            counts["open"] += 1
+
+        def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+            counts["reads"] += 1
+            time.sleep(0.004)
+            return [(0.1, -0.1)] * 64
+
+        def close(self) -> None:
+            counts["close"] += 1
+
+    worker = LiveAudioHapticsWorker(capture_factory=_CountingCapture)
+    try:
+        worker.start(sink_mode="mock")
+        assert _wait_until(lambda: counts["open"] >= 1 and counts["reads"] >= 1)
+        worker.set_paused(True, reason="idle")
+        assert _wait_until(lambda: counts["close"] == counts["open"])
+        reads_while_paused = counts["reads"]
+        time.sleep(0.08)
+        assert counts["reads"] == reads_while_paused  # 0% idle polling while paused!
+
+        worker.set_paused(False)
+        assert _wait_until(lambda: counts["open"] >= 2 and counts["reads"] > reads_while_paused)
+    finally:
+        worker.stop()
+    assert counts["close"] == counts["open"]
+
+
+@pytest.mark.unit
+def test_task3_telemetry_single_source_filter_and_p1_p4_auto_chains(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Task 3: Single-port telemetry, P1/P2/P3/P4 auto-chains, mod hints, tray & autostart."""
+    from dualsense_bridge.audio._session_probe import ActiveAudioSession
+    from dualsense_bridge.core._runtime._auto_chains import AutoAutomationChains
+    from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+    from dualsense_bridge.core.game_detector import GameMetadata
+    from dualsense_bridge.core.win32_tray import (
+        NullTrayBackend,
+        TrayState,
+        WindowsTrayController,
+        get_autostart_enabled,
+        set_autostart_enabled,
+    )
+    from dualsense_bridge.telemetry.receivers import TelemetryManager
+    from dualsense_bridge.transport.base import DeviceInfo
+    from dualsense_bridge.transport.mock import MockDualSenseTransport
+
+    async def _run() -> None:
+        # P3 single-port TelemetryManager filter binds ONLY Forza (0 idle sockets!)
+        tm = TelemetryManager(forza_port=0, f1_port=0, beamng_port=0, codemasters_port=0)
+        try:
+            st = await tm.start(poll_hz=30.0, sources=frozenset({"forza"}))
+            assert list(st["ports"].keys()) == ["forza"]
+            assert tm.bound_ports.keys() == {"forza"}
+        finally:
+            await tm.stop()
+
+        mock_tx = MockDualSenseTransport(wire_mode="usb")
+        mock_tx.open()
+        eng = DualSenseWorkbenchEngine(
+            mock_tx,
+            profile_dir=tmp_path / "p_auto",
+            telemetry_manager=TelemetryManager(
+                forza_port=0, f1_port=0, beamng_port=0, codemasters_port=0
+            ),
+            os_build=26100,
+        )
+        tray_be = NullTrayBackend()
+        tray = WindowsTrayController(backend=tray_be)
+        tray.start()
+        try:
+            chains = AutoAutomationChains(
+                eng,
+                prefs_path=tmp_path / "easy_prefs.json",
+                tray_notifier=tray.show_notification,
+                session_lister=lambda **_kw: (
+                    ActiveAudioSession(
+                        pid=7777, exe_name="unlisted_game.exe", peak=0.6, muted=False
+                    ),
+                ),
+                allow_mock=True,
+            )
+
+            # P1 auto-start -> idle auto-pause -> manual override wins
+            game_rdr2 = GameMetadata(
+                game_id="rdr2",
+                title="Red Dead Redemption 2",
+                exe_names=("rdr2.exe",),
+                profile_id="rdr2_western",
+                native_dualsense_usb=False,
+                native_dualsense_bt=False,
+                notes="",
+                passthrough_mode="profile",
+            )
+            act1 = chains.evaluate_p1_haptics(
+                active_game=game_rdr2,
+                yield_active=False,
+                connected=True,
+                is_mock=False,
+                idle_s=0.0,
+                auto_adapt=True,
+                eco_active=False,
+            )
+            assert act1 == "auto_started" and eng.get_live_haptics_status().running is True
+
+            act2 = chains.evaluate_p1_haptics(
+                active_game=None,
+                yield_active=False,
+                connected=True,
+                is_mock=False,
+                idle_s=20.0,
+                auto_adapt=True,
+                eco_active=False,
+            )
+            assert act2 == "auto_paused" and eng.get_live_haptics_status().paused is True
+
+            chains.notify_manual_haptics(running=False)
+            eng.stop_live_haptics()
+            act3 = chains.evaluate_p1_haptics(
+                active_game=game_rdr2,
+                yield_active=False,
+                connected=True,
+                is_mock=False,
+                idle_s=0.0,
+                auto_adapt=True,
+                eco_active=False,
+            )
+            assert act3 == "skipped" and eng.get_live_haptics_status().running is False
+
+            # P2 active audio session F7 attach + BT->USB check
+            eng.start_live_haptics("mock")
+            attached_pid = chains.evaluate_p2_audio_session(
+                active_game=None,
+                fg_pid=7777,
+                fg_exe="unlisted_game.exe",
+                yield_active=False,
+                is_mock=False,
+                now=50.0,
+            )
+            assert attached_pid == 7777
+            usb_dev = DeviceInfo(r"\\?\hid#vid_054c&pid_0ce6#1", 0x054C, 0x0CE6, "DS5", "usb")
+            assert chains.should_promote_bt_to_usb("bluetooth", [usb_dev]) is True
+            assert chains.should_promote_bt_to_usb("usb", [usb_dev]) is False
+
+            # P3 auto-telemetry (Forza single-port) + auto-DSU on emulator + auto-stop on exit
+            forza_game = GameMetadata(
+                game_id="forza_horizon_5",
+                title="Forza Horizon 5",
+                exe_names=("forzahorizon5.exe",),
+                profile_id="racing_sim",
+                native_dualsense_usb=False,
+                native_dualsense_bt=False,
+                notes="",
+                passthrough_mode="telemetry",
+                telemetry_source="forza",
+            )
+            p3_race = await chains.evaluate_p3_telemetry_and_dsu(
+                active_game=forza_game, fg_exe="forzahorizon5.exe", auto_adapt=True
+            )
+            assert p3_race["telemetry_source"] == "forza"
+            assert eng._telemetry.bound_ports.keys() == {"forza"}
+            p3_exit = await chains.evaluate_p3_telemetry_and_dsu(
+                active_game=None, fg_exe="explorer.exe", auto_adapt=True
+            )
+            assert p3_exit["telemetry_source"] is None and not eng._telemetry.is_running
+
+            import socket
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as _s:
+                _s.bind(("127.0.0.1", 0))
+                free_dsu_port = int(_s.getsockname()[1])
+            p3_emu = await chains.evaluate_p3_telemetry_and_dsu(
+                active_game=None, fg_exe="cemu.exe", auto_adapt=True, dsu_port=free_dsu_port
+            )
+            assert p3_emu["dsu_auto_started"] is True and eng.get_dsu_status()["running"] is True
+            p3_emu_end = await chains.evaluate_p3_telemetry_and_dsu(
+                active_game=None, fg_exe="explorer.exe", auto_adapt=True
+            )
+            assert p3_emu_end["dsu_auto_started"] is False
+            assert eng.get_dsu_status()["running"] is False
+
+            # P4/P5 proactive uninstalled mod suggestion + deduped tray balloon + dismiss persist
+            sugg = chains.evaluate_mod_suggestion(
+                active_game=game_rdr2, mod_catalog=ModCatalog(), installed_mod_ids=frozenset()
+            )
+            assert sugg is not None and sugg["game_id"] == "rdr2"
+            assert len(tray_be.notifications) == 1
+            # Repeat call in same session must be deduped (no second balloon spam!)
+            chains.evaluate_mod_suggestion(
+                active_game=game_rdr2, mod_catalog=ModCatalog(), installed_mod_ids=frozenset()
+            )
+            assert len(tray_be.notifications) == 1
+            assert chains.dismiss_mod_suggestion("rdr2") is True
+            # Reloaded AutoAutomationChains honors persisted dismissed_mod_suggestions!
+            chains2 = AutoAutomationChains(eng, prefs_path=tmp_path / "easy_prefs.json")
+            assert "rdr2" in chains2.get_dismissed_mod_suggestions()
+            assert (
+                chains2.evaluate_mod_suggestion(
+                    active_game=game_rdr2, mod_catalog=ModCatalog(), installed_mod_ids=frozenset()
+                )
+                is None
+            )
+        finally:
+            eng.stop_live_haptics()
+            await eng.stop_telemetry()
+            await eng.stop_dsu()
+            tray.stop()
+
+    asyncio.run(_run())
+
+    # Tray autostart blocks port 3240 + mock winreg round-trip + frozen CLI double-click
+    with pytest.raises(ValueError, match="3240"):
+        set_autostart_enabled(True, port=3240, _platform="win32")
+
+    reg_store: dict[str, str] = {}
+
+    class _FakeKey:
+        def __enter__(self) -> _FakeKey:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _FakeWinreg:
+        HKEY_CURRENT_USER = 1
+        KEY_READ = 2
+        KEY_SET_VALUE = 4
+        REG_SZ = 1
+
+        def OpenKey(self, _h: int, _p: str, _r: int = 0, _a: int = 0) -> _FakeKey:  # noqa: N802
+            return _FakeKey()
+
+        def CreateKey(self, _h: int, _p: str) -> _FakeKey:  # noqa: N802
+            return _FakeKey()
+
+        def QueryValueEx(self, _k: _FakeKey, name: str) -> tuple[str, int]:  # noqa: N802
+            if name not in reg_store:
+                raise FileNotFoundError(name)
+            return reg_store[name], 1
+
+        def SetValueEx(  # noqa: N802
+            self, _k: _FakeKey, name: str, _r: int, _t: int, val: str
+        ) -> None:
+            reg_store[name] = val
+
+        def DeleteValue(self, _k: _FakeKey, name: str) -> None:  # noqa: N802
+            if name not in reg_store:
+                raise FileNotFoundError(name)
+            del reg_store[name]
+
+    fake_wr = _FakeWinreg()
+    assert get_autostart_enabled(_platform="win32", _winreg_mod=fake_wr) is False
+    assert set_autostart_enabled(True, port=8765, _platform="win32", _winreg_mod=fake_wr) is True
+    assert get_autostart_enabled(_platform="win32", _winreg_mod=fake_wr) is True
+    assert "--tray" in reg_store["DualSenseBridge"]
+    assert set_autostart_enabled(False, _platform="win32", _winreg_mod=fake_wr) is False
+    assert get_autostart_enabled(_platform="win32", _winreg_mod=fake_wr) is False
+    assert TrayState().connected is False
+
+
+@pytest.mark.unit
+def test_task3_cli_frozen_double_click_defaults_to_serve_tray(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3: Frozen double-click (zero CLI args) launches ['serve', '--tray']."""
+    import sys
+
+    from dualsense_bridge import cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "is_frozen", lambda: True)
+    monkeypatch.setattr(sys, "argv", ["DualSenseBridge.exe"])
+    argv, dbl = cli_mod._resolve_cli_argv(None)
+    assert argv == ["serve", "--tray"] and dbl is True
+
+

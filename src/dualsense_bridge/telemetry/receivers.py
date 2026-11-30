@@ -545,6 +545,7 @@ class TelemetryManager:
         self._scs_active, self._last_scs_time = False, -1
         self._last_shm_advance_ts: dict[str, float] = {}
         self._bind_warnings: list[str] = []
+        self._active_sources: frozenset[str] | None = None
 
     def __del__(self, _suppress: Any = contextlib.suppress) -> None:
         with _suppress(Exception):
@@ -594,25 +595,46 @@ class TelemetryManager:
         with self._state_lock:
             self._task = None
             self._running = False
+            self._active_sources = None
         self._close_sockets()
         for view in self._shm_views.values():
             view.close()
         self._reset_polling_state()
 
-    async def start(self, poll_hz: float = 60.0) -> dict[str, Any]:
+    @staticmethod
+    def _validate_sources(sources: frozenset[str] | None) -> frozenset[str] | None:
+        if sources is None:
+            return None
+        if not isinstance(sources, (frozenset, set)):
+            raise ValueError("sources must be a frozenset[str] or None")
+        cleaned = frozenset(str(s).strip().lower() for s in sources)
+        invalid = cleaned - set(VALID_TELEMETRY_SOURCES)
+        if invalid:
+            raise ValueError(f"Unsupported telemetry source(s): {sorted(invalid)}")
+        return cleaned
+
+    async def start(
+        self, poll_hz: float = 60.0, *, sources: frozenset[str] | None = None
+    ) -> dict[str, Any]:
         """Bind loopback UDP telemetry sockets and begin deadline-paced polling loop."""
         effective_hz = _validate_poll_hz(poll_hz)
+        clean_sources = self._validate_sources(sources)
         async with self._get_lifecycle_lock():
             running_loop = asyncio.get_running_loop()
             with self._state_lock:
-                running, old_task = self._running, self._task
-            if running and _is_task_live(old_task, running_loop=running_loop):
+                running, old_task, cur_src = self._running, self._task, self._active_sources
+            if running and cur_src == clean_sources and _is_task_live(
+                old_task, running_loop=running_loop
+            ):
                 return self.get_status()
             if old_task is not None:
+                with self._state_lock:
+                    self._running = False
                 await _await_task_shutdown(old_task)
             self._cleanup_resources()
             with self._state_lock:
                 self._bind_warnings.clear()
+                self._active_sources = clean_sources
             try:
                 self._open_udp_sockets()
                 task = asyncio.create_task(self._poll_loop(1.0 / effective_hz))
@@ -622,6 +644,7 @@ class TelemetryManager:
                 with self._state_lock:
                     self._running = False
                     self._task = None
+                    self._active_sources = None
                 self._close_sockets()
                 raise
             return self.get_status()
@@ -639,8 +662,10 @@ class TelemetryManager:
                 self._cleanup_resources()
 
     def _open_udp_sockets(self) -> None:
+        with self._state_lock:
+            allowed = self._active_sources
         for name, port in self._ports.items():
-            if port < 0:
+            if port < 0 or (allowed is not None and name not in allowed):
                 continue
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
@@ -914,13 +939,19 @@ class TelemetryManager:
         return frame
 
     def _poll_shared_memory(self, *, udp_live: bool = False) -> TelemetryFrame | None:
-        cands = [
-            f for f in (
-                self._poll_ac_source("ac_acc", AC_SHM_NAME, parse_ac_physics),
-                self._poll_ac_source("ac_evo", AC_EVO_SHM_NAME, parse_ac_evo_physics),
-                self._poll_scs_shm(),
-            ) if f is not None
-        ]
+        with self._state_lock:
+            allowed = self._active_sources
+        cands: list[TelemetryFrame] = []
+        if (allowed is None or "ac_acc" in allowed) and (
+            f := self._poll_ac_source("ac_acc", AC_SHM_NAME, parse_ac_physics)
+        ) is not None:
+            cands.append(f)
+        if (allowed is None or "ac_evo" in allowed) and (
+            f := self._poll_ac_source("ac_evo", AC_EVO_SHM_NAME, parse_ac_evo_physics)
+        ) is not None:
+            cands.append(f)
+        if (allowed is None or "scs" in allowed) and (f := self._poll_scs_shm()) is not None:
+            cands.append(f)
         live = next((f for f in cands if f.is_race_on), None)
         suppress_pause = udp_live or self._has_active_shm()
         chosen = live or (

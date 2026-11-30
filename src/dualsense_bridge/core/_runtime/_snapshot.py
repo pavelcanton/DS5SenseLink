@@ -295,7 +295,8 @@ def build_engine_snapshot(
     health_lab: dict[str, Any] | None = None, dsu: dict[str, Any] | None = None,
     process_loopback: dict[str, Any] | None = None, trigger_detents: dict[str, Any] | None = None,
     wiretap: dict[str, Any] | None = None, multi_pad: dict[str, Any] | None = None,
-    reactive_triggers: dict[str, Any] | None = None, _trusted_blocks: bool = False,
+    reactive_triggers: dict[str, Any] | None = None, easy: dict[str, Any] | None = None,
+    _trusted_blocks: bool = False,
 ) -> dict[str, Any]:
     """Assemble the complete strict-JSON-serializable workbench state snapshot."""
     l_mode = resolved.command.left_trigger.mode if resolved.command.left_trigger else "off"
@@ -324,6 +325,7 @@ def build_engine_snapshot(
         ("led_effects", led_effects), ("health_lab", health_lab), ("dsu", dsu),
         ("process_loopback", process_loopback), ("trigger_detents", trigger_detents),
         ("wiretap", wiretap), ("multi_pad", multi_pad), ("reactive_triggers", reactive_triggers),
+        ("easy", easy),
     )
     for key, block in optional_blocks:
         if block is not None:
