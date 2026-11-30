@@ -93,7 +93,7 @@
       try {
         await api().apiJson("/api/catalog/games", "POST", {
           title, exe_names: [exe], profile_id: pSel.value,
-          passthrough_mode: pSel.value === "default" ? "native_usb_yield" : "bridge_profile",
+          passthrough_mode: pSel.value === "default" ? "native_usb_yield" : "profile",
         });
         tInp.value = ""; eInp.value = "";
         const box = $("easy-add-game-drawer"); if (box) box.classList.add("hidden");

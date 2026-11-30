@@ -42,6 +42,7 @@ _VALID_MODES: tuple[TriggerModeName, ...] = (
     "machine",
 )
 _REDACTED_KEYS: frozenset[str] = frozenset({"csrf_token", "x-csrf-token"})
+_EASY_PRESETS: tuple[str, ...] = ("auto", "fps", "race", "story", "eco")
 
 
 class ClientValidationError(ValueError):
@@ -409,6 +410,29 @@ class BridgeLocalClient:
             )
         return res
 
+    def set_easy_preset(
+        self,
+        preset: str,
+        *,
+        trigger_strength: int | None = None,
+        haptics_strength: int | None = None,
+    ) -> dict[str, Any]:
+        cleaned = preset.strip().lower()
+        if cleaned not in _EASY_PRESETS:
+            raise ClientValidationError(
+                f"Invalid easy preset {preset!r}; expected: {', '.join(_EASY_PRESETS)}"
+            )
+        payload: dict[str, Any] = {"preset": cleaned}
+        for name, val in (
+            ("trigger_strength", trigger_strength),
+            ("haptics_strength", haptics_strength),
+        ):
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, int) or not 0 <= val <= 100:
+                    raise ClientValidationError(f"{name} must be an int in 0..100, got {val!r}")
+                payload[name] = val
+        return self.post("/api/easy/preset", payload)
+
 
 def _build_common_ctl_parent() -> argparse.ArgumentParser:
     parent = argparse.ArgumentParser(add_help=False)
@@ -445,6 +469,13 @@ def _add_ctl_trigger_and_profile_parsers(
     p_ta.add_argument("--zones", default=None, help="10 comma-separated forces (0..8)")
     p_td = ts.add_parser("disarm", parents=[common], help="Disarm triggers (mode=off)")
     p_td.add_argument("--side", choices=("left", "right", "both"), default="both")
+
+    p_easy = sub.add_parser("easy", parents=[common], help="Control Simple-mode Feel presets")
+    es = p_easy.add_subparsers(dest="ctl_action", required=True)
+    p_ep = es.add_parser("preset", parents=[common], help="Switch Simple-mode Feel preset")
+    p_ep.add_argument("preset", choices=_EASY_PRESETS, help="Feel preset (auto/fps/race/story/eco)")
+    p_ep.add_argument("--triggers", type=int, default=None, help="Trigger strength 0..100")
+    p_ep.add_argument("--haptics", type=int, default=None, help="Haptics strength 0..100")
 
 
 def register_ctl_subparser(
@@ -528,6 +559,10 @@ def _dispatch_ctl(client: BridgeLocalClient, args: argparse.Namespace) -> Any:
         return client.disconnect_bt()
     if grp == "slot":
         return client.select_slot(args.slot_id, profile_id=args.profile)
+    if grp == "easy":
+        return client.set_easy_preset(
+            args.preset, trigger_strength=args.triggers, haptics_strength=args.haptics
+        )
     raise ClientValidationError(f"Unsupported ctl command: {grp}")
 
 
