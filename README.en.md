@@ -5,21 +5,25 @@
 [![CI](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
-[![Status: v0.6.1](https://img.shields.io/badge/Status-v0.6.1-0070f3.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.6.1)
+[![Status: v0.6.2](https://img.shields.io/badge/Status-v0.6.2-0070f3.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.6.2)
 
 > [!NOTE]
-> **`v0.6.1` Release Status (Honest No-Mock Startup, Beginner Glossary & Enriched Mod Guides on top of `v0.6.0` Simple/Pro UI, Windows 11 26H2 Verified):**
-> - **New in `v0.6.1`:** honest **Waiting for Controller** startup when unplugged (clean Simple topbar without the `MOCK` pill or fake battery — Demo mode activates **only via explicit click** on `🧪 Попробовать без геймпада (Demo)`), built-in **`❓ Помощь`** beginner glossary (explaining Auto-Yield, USB-C / `DS5Dongle` vs Bluetooth, 5 Feel modes, and Online safety rollback) + plain-language tooltips across all 9 Pro tabs, and enriched mod cards (`⭐ Рекомендуем` priority badges, bulleted feature lists, honest community reviews/caveats, and a separated **`🔧 Вспомогательные загрузчики`** drawer for loader dependencies; removed unrelated Cyberpunk #11463 → **27** verified Mod Hub entries).
-> - **`v0.6.0` Foundation:** calm default **Simple («Простой»)** UI (PS5 Minimal **Dark & Light**, zero-reload **`⚡ Простой | 🛠️ Pro`** switching, Adaptive Live DualSense SVG, 5 Feel Presets, 2 Sliders, Smart Game & Mod Hub, **`P1–P9`** Plug-and-Play automation, and opt-in **Couch Mode `P10–P11`**) + the complete 9-tab **Pro** engineering workbench (Feature Waves 1–5: `F1`–`F8`, `T1`–`T4`, `A2T`, `PERF-01..09`, `FEAT-01..05`). The standalone **`DualSenseBridge.exe`** (~15 MiB) is built and verified on **Windows 11 26H2**.
+> **`v0.6.2` Release Status (Zero-`cmd` Tray-Only Windows `.exe`, Honest Standby in Simple & Pro, Raspberry Pi Pico 2 W `RP2350/RPI-RP2` Probe & Visible Mod Dependencies, Windows 11 26H2 Verified):**
+> - **New in `v0.6.2`:**
+>   - **Zero-`cmd` Tray-Only Windows `.exe` (`GUI Subsystem`) + Single-Instance Double-Click Reopen:** double-clicking `DualSenseBridge.exe` no longer spawns a black `cmd` console — it launches quietly in the Windows System Tray (`serve --tray`), opens the Web UI in your browser, and **double-clicking again** while already running detects the active local instance, reopens `http://127.0.0.1:8765`, and exits cleanly without duplicates (CLI commands run from PowerShell/Terminal attach back to the parent console with zero `OpenProcess`).
+>   - **Honest No-Mock Startup in BOTH Simple (`⚡ Простой`) & Pro (`🛠️ Pro`) Modes:** when unplugged (`explicit_mock=False`), Simple Mode hides the redundant healthy `WS: подключено` pill (surfacing it only on disconnect/warning) and shows calm `Ожидание геймпада`, while **Pro Mode** and the **System Tray** enter honest **Standby** (`Ожидание DualSense`, `Мост: Ожидание`, `Батарея: —`, `0/4` Multi-Pad, `TX: 0`, zero fake `90%` / `MOCK` / `IMU 0x05` leaks) with explicit opt-in buttons (**`🧪 Включить Mock-симулятор`** in Pro; **`🧪 Попробовать без геймпада (Demo)`** in Simple with clean input reset on exit).
+>   - **Explicit Raspberry Pi Pico 2 W (`RP2350` / `RPI-RP2`) Detection + Manual `🔄 Проверить адаптер` Probe:** passive USB/volume detection recognizes both `RPI-RP2` and `RP2350` BOOTSEL drives (`VID_2E8A`, strict **Zero-Flash**), displays an explicit «Не обнаружен» explanation distinguishing BOOTSEL vs flashed `DS5Dongle`, and provides a live manual probe button with `Проверено в HH:MM:SS` timestamp.
+>   - **Visible Mod Dependency Chips, Stale Catalog Cache Protection & Tailored RDR2 Profile:** mod cards surface color-coded **`Требует:`** dependency chips (installed `✓` vs missing loaders + `prerequisites_ru` notes) **immediately before opening `<details>`**, `CatalogManager` automatically merges bundled UX metadata and prunes removed entries from stale local `%LOCALAPPDATA%\DualSenseBridge\catalogs\synced_mods.json` caches (keeping Cyberpunk #11463 pruned → **27** verified Mod Hub entries), and RDR2 shows its tailored **`Профиль: Вестерн (RDR2)`** button instead of generic Story mode.
+> - **`v0.6.1` / `v0.6.0` Foundation:** calm default **Simple («Простой»)** UI (PS5 Minimal **Dark & Light**, zero-reload **`⚡ Простой | 🛠️ Pro`** switching, built-in **`❓ Помощь`** beginner glossary + Pro tab tooltips, Adaptive Live DualSense SVG, 5 Feel Presets, 2 Sliders, Smart Game & Mod Hub with `⭐ Рекомендуем`, player reviews & separated **`🔧 Вспомогательные загрузчики`**, **`P1–P9`** Plug-and-Play automation, and opt-in **Couch Mode `P10–P11`**) + the complete 9-tab **Pro** engineering workbench (Feature Waves 1–5: `F1`–`F8`, `T1`–`T4`, `A2T`, `PERF-01..09`, `FEAT-01..05`). The standalone **`DualSenseBridge.exe`** (~15 MiB) is built and verified on **Windows 11 26H2**.
 >
-> **Quality & Security (`v0.6.1`):** full unit/fuzz/concurrency/E2E & `.exe` packaging test suite (`>= 95%` combined branch+statement coverage, including **Hypothesis** property-based fuzzing, chaos concurrency stress tests, and live headless **Edge Playwright E2E**), **0** `ruff` errors, **0** `mypy --strict` errors, **12/12** `node --check` JS modules OK, **0** Semgrep findings, **WCAG 2.2 AA** (`>= 4.5:1` across Dark & Light themes + `forced-colors`) and strict **CSP** (`0` `.style.*` / `innerHTML`), strict **Zero-Driver / Zero-Flash / Zero-PII** guarantees, and zero `OpenProcess` on anti-cheat games. Live physical hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and PRs are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Quality & Security (`v0.6.2`):** full unit/fuzz/concurrency/E2E & `.exe` packaging test suite (`>= 95%` combined branch+statement coverage, including **Hypothesis** property-based fuzzing, chaos concurrency stress tests, and live headless **Edge Playwright E2E**), **0** `ruff` errors, **0** `mypy --strict` errors, **12/12** `node --check` JS modules OK, **0** Semgrep findings, **WCAG 2.2 AA** (`>= 4.5:1` across Dark & Light themes + `forced-colors`) and strict **CSP** (`0` `.style.*` / `innerHTML`), strict **Zero-Driver / Zero-Flash / Zero-PII** guarantees, and zero `OpenProcess` on anti-cheat games. Live physical hardware smoke testing on **`BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** is still pending — hardware test reports and PRs are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | ⚡ Simple Mode — PS5 Minimal Dark (Default) | ☀️ Simple Mode — PS5 Minimal Light (WCAG 2.2 AA) |
 | :---: | :---: |
 | [![DualSense Bridge — Simple Mode (Dark Theme)](docs/screenshots/easy_mode_dark.png)](docs/screenshots/easy_mode_dark.png) | [![DualSense Bridge — Simple Mode (Light Theme)](docs/screenshots/easy_mode_light.png)](docs/screenshots/easy_mode_light.png) |
 
 <p align="center">
-  <sub><em>Unified <code>v0.6.1</code> Web UI: calm default <strong>⚡ Simple («Простой»)</strong> view (clean topbar with <code>❓ Помощь</code> and no <code>MOCK</code> pill, explicit Demo mode with Adaptive Live DualSense SVG &amp; <code>FEAT-04</code> trigger stops, 5 Feel Presets, 2 Sliders, and expanded RDR2 mod card showing <code>⭐ Рекомендуем</code>, player reviews &amp; separated loaders) with zero-reload switching to <strong>🛠️ Pro</strong> (<code>?mode=simple|pro</code>). Captured locally in the <code>Mock</code> simulator (zero PII).</em></sub>
+  <sub><em>Unified <code>v0.6.2</code> Web UI: honest unplugged <strong>⚡ Simple («Простой»)</strong> startup (clean topbar hiding healthy <code>WS: подключено</code> &amp; <code>MOCK</code>, explicit Raspberry Pi Pico 2 W «Не обнаружен» card with live <code>🔄 Проверить адаптер</code> probe, 5 Feel Presets, 2 Sliders, and expanded RDR2 card with <code>Профиль: Вестерн (RDR2)</code>, <code>⭐ Рекомендуем</code>, visible <code>Требует:</code> dependency chips, player reviews &amp; collapsed loaders drawer) with zero-reload switching to <strong>🛠️ Pro</strong> (<code>?mode=simple|pro</code>). Captured locally in honest Standby (<code>explicit_mock=False</code>, zero PII).</em></sub>
 </p>
 
 ---
@@ -72,10 +76,10 @@ dualsense-bridge ctl easy preset eco
 
 ### Standalone Windows `.exe` (`DualSenseBridge.exe`)
 
-A ready-to-run binary (no Python required) is published under [GitHub Releases (`v0.6.1`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.6.1) alongside `SHA256SUMS.txt` and ships the complete Simple/Pro UI, `v0.6.1` beginner UX & mod guides, Plug-and-Play `P1–P11` suite, and Feature Waves 1–5.
+A ready-to-run binary (no Python required) is published under [GitHub Releases (`v0.6.2`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.6.2) alongside `SHA256SUMS.txt` and ships the complete Simple/Pro UI, `v0.6.2` zero-`cmd` tray-only GUI EXE, honest Simple/Pro Standby, Pico 2 W `RP2350/RPI-RP2` probe, visible mod dependencies, Plug-and-Play `P1–P11` suite, and Feature Waves 1–5.
 
-- **Double-click `DualSenseBridge.exe`:** launches the local Web UI (`http://127.0.0.1:8765` in default **⚡ Simple Mode**) + DSX UDP `6969` and opens your browser automatically (showing the Smart Waiting screen with an optional `Demo / Mock` toggle if no physical controller is attached). User data lives under `%LOCALAPPDATA%\DualSenseBridge` (overrideable via `DUALSENSE_DATA_DIR`).
-- **CLI usage from PowerShell / Terminal:**
+- **Double-click `DualSenseBridge.exe` (zero-`cmd`, tray-only):** runs as a native Windows GUI binary (`IMAGE_SUBSYSTEM_WINDOWS_GUI`, zero black console window!), lives quietly in the Windows System Tray (`serve --tray`), starts the local Web UI (`http://127.0.0.1:8765` in default **⚡ Simple Mode**) + DSX UDP `6969`, and opens your browser automatically. **Double-clicking again** while DualSense Bridge is already running detects the healthy local instance, simply reopens the UI in your browser, and exits cleanly with zero duplicate processes. When unplugged, both Simple and Pro start in honest Standby with explicit opt-in `Demo / Mock`. User data lives under `%LOCALAPPDATA%\DualSenseBridge` (overrideable via `DUALSENSE_DATA_DIR`).
+- **CLI usage from PowerShell / Terminal** (automatically attaches output to the parent console with zero `OpenProcess`):
   ```powershell
   .\DualSenseBridge.exe --version
   .\DualSenseBridge.exe doctor --json
@@ -100,7 +104,7 @@ A ready-to-run binary (no Python required) is published under [GitHub Releases (
 
 ## UI Screenshots (`Simple` & `Pro Lab`)
 
-> All 14 screenshots are captured locally from the built-in **`Mock` simulator** (`py run.py serve --mock`, `0` console/CSP errors, `0` host PII): **Simple Mode** in Dark & Light themes above and all **Pro Lab tabs (`/?mode=pro`)** plus the transparent **OBS HUD (`/overlay`)** below. Click any image to view full resolution.
+> All 14 screenshots are captured locally (`0` console/CSP errors, `0` host PII): **Simple Mode (`v0.6.2`)** in Dark & Light themes above was captured in honest Standby (`explicit_mock=False`), while all **Pro Lab tabs (`/?mode=pro`)** plus the transparent **OBS HUD (`/overlay`)** below were captured in the built-in `Mock` simulator (`py run.py serve --mock`). Click any image to view full resolution.
 
 | Pro: Controller & Connection (`/?mode=pro`, updated Topbar) | Pro: Trigger Lab (`F2` 10-Zone `<canvas>`, A/B, `DSB1:`) |
 | :---: | :---: |
@@ -137,12 +141,17 @@ A ready-to-run binary (no Python required) is published under [GitHub Releases (
 
 ---
 
-## What's New in `v0.6.1` & `v0.6.0` — Simple («Простой») UI & Plug-and-Play Suite
+## What's New in `v0.6.2`, `v0.6.1` & `v0.6.0` — Simple («Простой») UI & Plug-and-Play Suite
 
-### 0. Beginner UX, Honest No-Mock Startup & Enriched Mod Guides (`v0.6.1`)
-- **Honest No-Mock Waiting Startup:** when no physical controller is connected, Simple Mode opens on a calm **Waiting for Controller** (`Ожидание геймпада`) screen with a clean topbar (no `MOCK` pill or fake battery); interactive Demo mode activates **only by explicit click** (`🧪 Попробовать без геймпада (Demo)`).
-- **`❓ Помощь` Beginner Glossary & Pro Tab Tooltips:** the `❓ Помощь` button in the Simple topbar opens a plain-language guide covering **Auto-Yield (`Авто-уступка игре`)**, **USB-C / `DS5Dongle` vs Bluetooth**, the 5 Feel modes & 2 sliders, **Online safety** (1-click rollback before GTA Online / Red Dead Online), and when to switch to `🛠️ Pro`, complemented by descriptive `title` tooltips on all 9 Pro tabs.
-- **Enriched Mod Cards & Separated Loader Dependencies:** recommended mods surface first with **`⭐ Рекомендуем`** badges, expandable **«Что добавляет и отзывы игроков»** cards containing bulleted features, honest community reviews/caveats, connection requirements, and `pair_with` companions, while loader dependencies (`ScriptHook`, `LemonUI`, `Ultimate ASI Loader`) are neatly tucked into a separate **`🔧 Вспомогательные загрузчики`** drawer. Removed the unrelated Cyberpunk #11463 entry (**27** curated Mod Hub entries: `23` GitHub Releases + `4` NexusMods).
+### 0. Tray-Only EXE, Honest Simple/Pro Standby, Pico 2 W `RP2350` Probe & Visible Mod Dependencies (`v0.6.2` + `v0.6.1`)
+- **Zero-`cmd` Tray-Only Windows `.exe` + Single-Instance Double-Click Reopen (`v0.6.2`):** PyInstaller builds with `console=False` (`Subsystem == 2`, `IMAGE_SUBSYSTEM_WINDOWS_GUI`), so double-clicking launches `serve --tray` straight to the Windows System Tray without any black `cmd` console; a second double-click probes local loopback `/api/state`, cleanly reopens the browser UI, and exits `0`. Explicit CLI invocations from PowerShell/CMD (`--version`, `doctor`, `probe-hid`, `ctl`) automatically attach to the parent/ancestor console via Toolhelp32 (`AttachConsole`, zero `OpenProcess`), while windowed startup failures display a Zero-PII Win32 `MessageBoxW` dialog.
+- **Honest No-Mock Startup in BOTH Simple & Pro Modes (`v0.6.2` + `v0.6.1`):** when no physical controller is connected (`explicit_mock=False`), Simple Mode hides the healthy `WS: подключено` pill (showing it only on disconnect/warning) and opens on a calm **`Ожидание геймпада`** screen (`🧪 Попробовать без геймпада (Demo)` activates only via explicit click and resets mock input on exit); **Pro Mode** and the **System Tray** enter honest **Standby** (`Ожидание DualSense`, `Мост: Ожидание`, `Батарея: —`, `0/4` Multi-Pad, `TX: 0`, zero fake `90%`/`MOCK`/`IMU 0x05` leaks) with an explicit **`🧪 Включить Mock-симулятор`** toggle.
+- **Explicit Raspberry Pi Pico 2 W (`RP2350` / `RPI-RP2`) Detection + Manual `🔄 Проверить адаптер` Probe (`v0.6.2`):** passive USB/volume probing recognizes both `RPI-RP2` and `RP2350` BOOTSEL drives alongside `VID_2E8A` (`PID 0x0003`/`0x000A`/`0x000F`, strict **Zero-Flash**), shows explicit «Не обнаружен» guidance, and adds a live manual probe button with `Проверено в HH:MM:SS` timestamp.
+- **Visible Mod Dependencies, Stale Catalog Cache Protection & Tailored RDR2 Profile (`v0.6.2` + `v0.6.1`):**
+  - Mod cards surface visible **`Требует:`** dependency chips (installed `✓` vs missing loader dependencies + `prerequisites_ru` notes) **directly on the card before opening `<details>`**, alongside **`⭐ Рекомендуем`** priority badges, expandable **«Что добавляет и отзывы игроков»** guides, and the separated **`🔧 Вспомогательные загрузчики`** drawer (`ScriptHook`, `LemonUI`, `Ultimate ASI Loader`).
+  - `CatalogManager` merges bundled UX fields and prunes removed entries when loading stale `%LOCALAPPDATA%\DualSenseBridge\catalogs\synced_mods.json` caches (ensuring the removed Cyberpunk #11463 entry stays gone → **27** curated Mod Hub entries: `23` GitHub Releases + `4` NexusMods).
+  - Curated non-native profiles display tailored action labels — e.g. Red Dead Redemption 2 surfaces **`Профиль: Вестерн (RDR2)`** instead of generic Story mode.
+- **`❓ Помощь` Beginner Glossary & Pro Tab Tooltips (`v0.6.1`):** the `❓ Помощь` button in the Simple topbar opens a plain-language guide covering **Auto-Yield (`Авто-уступка игре`)**, **USB-C / `DS5Dongle` vs Bluetooth**, the 5 Feel modes & 2 sliders, **Online safety** (1-click rollback before GTA Online / Red Dead Online), and when to switch to `🛠️ Pro`, complemented by descriptive `title` tooltips on all 9 Pro tabs.
 
 ### 1. Unified `⚡ Простой | 🛠️ Pro` Switcher & PS5 Minimal Themes (`web/static/easy_*.js`, `easy_theme.css`)
 - **Zero-Reload Mode Switching (`?mode=simple|pro`):** toggles instantly between Simple and Pro modes while preserving the live WebSocket connection and `localStorage` preference, leaving all 9 Pro tabs untouched.
@@ -256,13 +265,13 @@ DualSense Bridge enforces a strict **Zero-Driver / Zero-Flash / Anti-Cheat Hygie
 ```powershell
 py -m pip install -e ".[dev]"
 
-# Full test suite (1,249 unit/fuzz/concurrency/E2E tests, branch+statement coverage >= 95%, actual: 96.70%)
+# Full test suite (1,276 unit/fuzz/concurrency/E2E & EXE-packaging tests, branch+statement coverage >= 95%)
 py -m pytest -q --cov-branch --cov-fail-under=95
 
-# v0.6.0 Plug-and-Play, Easy API, Live Edge E2E & adversarial fuzzing suites
-py -m pytest -q --no-cov tests/test_pnp_core.py tests/test_easy_api.py tests/test_easy_mode_ui.py tests/test_v06_adversarial.py
+# v0.6.2 / v0.6.0 Plug-and-Play, Easy API, Live Edge E2E & adversarial fuzzing suites
+py -m pytest -q --no-cov tests/test_v062_backend.py tests/test_v062_frontend.py tests/test_pnp_core.py tests/test_easy_api.py tests/test_easy_mode_ui.py tests/test_v06_adversarial.py
 
-# Linter, strict type checking (148 files), JS syntax (12/12), and Semgrep SAST (0 findings)
+# Linter, strict type checking (150 files), JS syntax (12/12), and Semgrep SAST (0 findings)
 py -m ruff check src tests run.py scripts
 py -m mypy --strict --explicit-package-bases src tests run.py scripts
 Get-ChildItem src/dualsense_bridge/web/static/*.js | ForEach-Object { node --check $_.FullName }
