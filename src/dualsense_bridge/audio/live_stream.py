@@ -220,7 +220,7 @@ class LiveAudioHapticsWorker:
             if self._transport_version != ver:
                 return self._status
             prev_mode, prev_bt = self._active_mode, self._bt_sink
-            if requested == "auto" and connection_mode == "usb" and prev_mode == "usb_4ch":
+            if requested == "auto" and connection_mode == "usb":
                 new_mode = "usb_4ch" if new_mode == "mock" else new_mode
             self._connection_mode, self._bt_sink, self._transport_connected = (
                 connection_mode, bt_sink, True,
@@ -267,7 +267,8 @@ class LiveAudioHapticsWorker:
     def _resolve_start_mode(
         self, mode: LiveSinkMode, conn: str, bt: BtHapticsSink | None, ok: bool
     ) -> ResolvedSinkMode:
-        return "mock" if (mode == "auto" and not ok) else self._resolve_sink_mode(mode, conn, bt)
+        res = "mock" if (mode == "auto" and not ok) else self._resolve_sink_mode(mode, conn, bt)
+        return "usb_4ch" if (mode == "auto" and conn == "usb" and ok and res == "mock") else res
     def _commit_start_locked(self, mode: LiveSinkMode, res: ResolvedSinkMode) -> _SessionCtx:
         self._generation += 1
         self._transport_version += 1
