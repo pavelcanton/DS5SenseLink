@@ -330,6 +330,14 @@ def _poll_wait_overlapped_io(
     return None, wait_res
 
 
+def _prepare_overlapped(ol: _Overlapped | None, event: int) -> _Overlapped:
+    if ol is None:
+        return _Overlapped(hEvent=event)
+    ol.Internal = ol.InternalHigh = ol.Offset = ol.OffsetHigh = 0
+    ol.hEvent = event
+    return ol
+
+
 def _execute_overlapped_io(
     *,
     handle: int,
@@ -340,6 +348,8 @@ def _execute_overlapped_io(
     pinned_buf: Any,
     submit: Callable[[Any], Any],
     on_orphan: Callable[[], None] | None = None,
+    ol: _Overlapped | None = None,
+    transferred: wintypes.DWORD | None = None,
 ) -> tuple[bool, int, int, bool]:
     """Atomically submit, wait, and reap a Win32 overlapped I/O request."""
     if not handle or not event or k32 is None:
@@ -347,8 +357,12 @@ def _execute_overlapped_io(
     clamped_ms = _validate_timeout_ms(timeout_ms)
     if not k32.ResetEvent(event):
         return False, 0, int(get_last_error()), True
-    ol = _Overlapped(hEvent=event)
-    ol_ref, transferred, irp_pending = ctypes.byref(ol), wintypes.DWORD(0), True
+    ol = _prepare_overlapped(ol, event)
+    if transferred is None:
+        transferred = wintypes.DWORD(0)
+    else:
+        transferred.value = 0
+    ol_ref, irp_pending = ctypes.byref(ol), True
     try:
         immediate = _submit_overlapped_io(handle, k32, ol_ref, transferred, get_last_error, submit)
         if immediate is not None:

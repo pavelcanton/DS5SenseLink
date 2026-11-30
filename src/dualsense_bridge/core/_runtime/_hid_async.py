@@ -27,10 +27,8 @@ def consume_prelock_stop_cancel(task: asyncio.Task[Any] | None) -> bool:
     _PRELOCK_STOP_CANCELS.discard(task)
     return True
 def _task_dead_or_foreign(task: asyncio.Task[Any] | None, loop: asyncio.AbstractEventLoop) -> bool:
-    if task is None or task.done():
-        return True
-    tlp = task.get_loop()
-    return tlp.is_closed() or tlp is not loop
+    return (task is None or task.done()
+            or (tlp := task.get_loop()).is_closed() or tlp is not loop)
 async def cancel_task_safely(task: asyncio.Task[Any] | None) -> None:
     """Cancel and await an optional asyncio task, propagating caller cancellation."""
     if _task_dead_or_foreign(task, asyncio.get_running_loop()) or task is None:
@@ -95,8 +93,7 @@ async def discover_hid_cancellable(
     active_cancels.add(cancel_evt)
     try:
         tx = await asyncio.to_thread(
-            _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock, state
-        )
+            _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock, state)
         with handoff_lock:
             published, state["tx"] = state["tx"], None
             cancelled = bool(state["cancelled"]) or cancel_evt.is_set()
@@ -151,13 +148,16 @@ class EngineLifecycleHost(Protocol):
     def _swap_transport(self, new_transport: _Tx) -> _Tx: ...
     def _notify_live_haptics_transport(self) -> None: ...
     def _mute_usb_speaker_for_haptics(self) -> None: ...
-    def _sync_arbiter_step_ex(self, **kw: Any) -> tuple[bool, bool]: ...
-    def _flush_output_safe(self, **kw: Any) -> bytes: ...
-    async def _flush_output_async_safe(self, **kw: Any) -> bytes: ...
+    def _sync_arbiter_step_ex(
+        self, *, poll_game: bool = True, read_transport: bool = True,
+        defer_speaker_mute: bool = False,
+    ) -> tuple[bool, bool]: ...
+    def _flush_output_safe(self, *, note: str = "") -> bytes: ...
+    async def _flush_output_async_safe(self, *, note: str = "") -> bytes: ...
     def _on_fw2_input_sample(self, tx: _Tx, inp: InputState, *, now: _OptF = None) -> bool: ...
     def _on_fw2_transport_reset(self, tx: _Tx) -> None: ...
     def _broadcast(self, snapshot: dict[str, Any]) -> None: ...
-    def get_snapshot(self, *, now: _OptF = None) -> dict[str, Any]: ...
+    def get_snapshot(self, *, now: _OptF = None, _pre_resolved: Any = None) -> dict[str, Any]: ...
     async def _run_loop(self, interval_s: float) -> None: ...
     async def _try_hotplug_reconnect(self) -> bool: ...
     async def _poll_physical_input(self) -> None: ...
@@ -187,10 +187,8 @@ def _finalize_physical_input(
             if rx_seq <= pump._finalized_seq:
                 return None
             pump._finalized_seq = rx_seq
-        wake = (
-            prev_rx is not None and (now_rx - prev_rx) >= host._wake_resync_silence_s
-            and not host._policy.yield_active
-        )
+        wake = (prev_rx is not None and (now_rx - prev_rx) >= host._wake_resync_silence_s
+                and not host._policy.yield_active)
         fw2_flush = host._on_fw2_input_sample(tx, inp, now=now_rx)
         note: str | None = None
         if wake:
@@ -467,12 +465,14 @@ async def maybe_handle_hotplug(host: _Host) -> None:
         await host._try_hotplug_reconnect()
 async def run_engine_loop(host: _Host, interval_s: float) -> None:
     """Run periodic hotplug, physical HID read, arbitration sync, and snapshot broadcast loop."""
-    detect_counter = 0
+    detect_counter, next_tick = 0, time.perf_counter()
     try:
         while host._running:
             try:
                 await host._maybe_handle_hotplug()
-                if not host._policy.yield_active:
+                if not host._policy.yield_active and (
+                    not host._fast_hid_pump.is_running or "_poll_physical_input" in host.__dict__
+                ):
                     await host._poll_physical_input()
                 needs_flush, needs_mute = host._sync_arbiter_step_ex(
                     poll_game=(detect_counter % 15 == 0), read_transport=host.is_mock,
@@ -482,11 +482,17 @@ async def run_engine_loop(host: _Host, interval_s: float) -> None:
                 if needs_flush:
                     await host._flush_output_async_safe(note="arbiter_sync")
                 if host._broadcaster:
-                    host._broadcast(host.get_snapshot())
+                    get_pre = getattr(host, "_consume_step_resolved", None)
+                    pre = None if (needs_flush or not callable(get_pre)) else get_pre()
+                    host._broadcast(host.get_snapshot(_pre_resolved=pre))
             except (OSError, RuntimeError) as exc:
                 logger.warning("HID poll/tick I/O error: %s", type(exc).__name__)
             detect_counter += 1
-            await asyncio.sleep(interval_s)
+            next_tick += interval_s
+            delay = next_tick - (now_t := time.perf_counter())
+            if delay <= -3.0 * interval_s:
+                next_tick, delay = now_t, 0.0
+            await asyncio.sleep(delay if delay > 0.0 else 0.0)
     finally:
         if host._loop_task is None or host._loop_task is asyncio.current_task():
             host._running = False
@@ -535,10 +541,9 @@ def _resolve_waiters(
 class CoalescedAsyncFlusher:
     """Serialized single-slot asyncio.to_thread flusher preventing HID write-lock stalls."""
     def __init__(self, flush_fn: Callable[..., bytes]) -> None:
-        self._flush_fn = flush_fn
-        self._pending: tuple[_OptF, str, bool] | None = None
-        self._waiters: list[_Fut] = []
+        self._flush_fn, self._pending, self._waiters = flush_fn, None, list[_Fut]()
         self._task: asyncio.Task[None] | None = None
+    _pending: tuple[_OptF, str, bool] | None
     def _enqueue(
         self, loop: asyncio.AbstractEventLoop, *, now: _OptF, note: str, record: bool,
         fut: _Fut | None,
@@ -549,7 +554,7 @@ class CoalescedAsyncFlusher:
         elif task is not None and task.done():
             self._task = None
         if self._pending is not None:
-            prev_now, _prev_note, prev_rec = self._pending
+            prev_now, _, prev_rec = self._pending
             now, record = (now if now is not None else prev_now), (prev_rec and record)
         self._pending = (now, note, record)
         if fut is not None:
@@ -571,9 +576,8 @@ class CoalescedAsyncFlusher:
         self._enqueue(loop, now=None, note=note, record=record, fut=None)
         return True
     async def _invoke_flush(self, now: _OptF, note: str, record: bool) -> bytes:
-        if record:
-            return await asyncio.to_thread(self._flush_fn, now=now, note=note)
-        return await asyncio.to_thread(self._flush_fn, now=now, note=note, record=False)
+        return (await asyncio.to_thread(self._flush_fn, now=now, note=note) if record
+                else await asyncio.to_thread(self._flush_fn, now=now, note=note, record=False))
     async def _drain(self) -> None:
         current, waiters = asyncio.current_task(), list[_Fut]()
         try:
@@ -602,8 +606,7 @@ class CoalescedAsyncFlusher:
         while True:
             self._pending, waiters, self._waiters = None, self._waiters, []
             _cancel_waiters(waiters)
-            task = self._task
-            if _task_dead_or_foreign(task, loop) or task is None:
+            if (task := self._task) is None or _task_dead_or_foreign(task, loop):
                 self._task = None
                 if not self._waiters:
                     return

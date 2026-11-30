@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from dualsense_bridge.transport._win32_api import (
     _DISCONNECT_ERRORS,
     _FEATURE_DISCONNECT_ERRORS,
     _execute_overlapped_io,
+    _Overlapped,
     _validate_timeout_ms,
 )
 
@@ -49,6 +51,14 @@ class _HidSession:
     drain_timed_out: bool = False
     closed_slots: set[_HandleSlot] = field(default_factory=set)
     quarantined_slots: set[_HandleSlot] = field(default_factory=set)
+    read_buf: Any = None
+    read_buf_size: int = 0
+    read_ol: _Overlapped | None = None
+    read_xfer: wintypes.DWORD = field(default_factory=lambda: wintypes.DWORD(0))
+    write_buf: Any = None
+    write_buf_size: int = 0
+    write_ol: _Overlapped | None = None
+    write_xfer: wintypes.DWORD = field(default_factory=lambda: wintypes.DWORD(0))
 
     def slot_handle(self, slot: _HandleSlot) -> int:
         if slot == "handle":
@@ -393,9 +403,25 @@ def _session_read_raw(
     *,
     on_orphan: Callable[[], None],
 ) -> tuple[bytes | None, bool]:
-    """Execute one overlapped ReadFile on ``session``; return ``(bytes_or_None, disconnected)``."""
+    """Execute one overlapped ReadFile on ``session`` using UAF-safe reusable I/O buffers."""
     clamped_ms = _validate_timeout_ms(timeout_ms)
-    buf = (ctypes.c_ubyte * buf_size)()
+    if session.read_buf is None or session.read_buf_size != buf_size:
+        session.read_buf = (ctypes.c_ubyte * buf_size)()
+        session.read_buf_size = buf_size
+    if session.read_ol is None:
+        session.read_ol = _Overlapped(hEvent=session.read_event)
+    buf, ol, xfer = session.read_buf, session.read_ol, session.read_xfer
+
+    def _on_read_orphan() -> None:
+        if session.read_buf is buf:
+            session.read_buf = None
+            session.read_buf_size = 0
+        if session.read_ol is ol:
+            session.read_ol = None
+        if session.read_xfer is xfer:
+            session.read_xfer = wintypes.DWORD(0)
+        on_orphan()
+
     ok, n_read, err, _reset_failed = _execute_overlapped_io(
         handle=session.handle,
         k32=session.kernel32,
@@ -406,13 +432,31 @@ def _session_read_raw(
         submit=lambda ol_ref: session.kernel32.ReadFile(
             session.handle, ctypes.byref(buf), buf_size, None, ol_ref
         ),
-        on_orphan=on_orphan,
+        on_orphan=_on_read_orphan,
+        ol=ol,
+        transferred=xfer,
     )
     if not ok:
         return None, err in _DISCONNECT_ERRORS
     if n_read <= 0:
         return None, False
-    return bytes(buf[: min(n_read, buf_size)]), False
+    return ctypes.string_at(ctypes.addressof(buf), min(n_read, buf_size)), False
+
+
+def _prepare_write_buf(
+    session: _HidSession, raw: bytes, min_len: int, max_len: int
+) -> tuple[Any, _Overlapped, wintypes.DWORD]:
+    if session.write_buf is None or session.write_buf_size != max_len:
+        session.write_buf = (ctypes.c_char * max_len)()
+        session.write_buf_size = max_len
+    if session.write_ol is None:
+        session.write_ol = _Overlapped(hEvent=session.write_event)
+    tx_buf, ol, xfer = session.write_buf, session.write_ol, session.write_xfer
+    if min_len > 0:
+        ctypes.memmove(tx_buf, raw, min_len)
+    if max_len > min_len:
+        ctypes.memset(ctypes.addressof(tx_buf) + min_len, 0, max_len - min_len)
+    return tx_buf, ol, xfer
 
 
 def _session_write_raw(
@@ -422,18 +466,25 @@ def _session_write_raw(
     *,
     on_orphan: Callable[[], None],
 ) -> tuple[bool, int, str]:
-    """Transmit raw HID report via overlapped WriteFile; return ``(succeeded, err, fail_msg)``."""
+    """Transmit raw HID report via overlapped WriteFile with UAF-safe reusable I/O buffers."""
     min_len = len(raw)
     if out_len > 0 and min_len > out_len:
         raise OSError(
             f"HID output report length ({min_len}B) exceeds device "
             f"Caps.OutputReportByteLength ({out_len}B)"
         )
-    # Windows HID WriteFile requires buffer length >= Caps.OutputReportByteLength
-    # (e.g. 547 bytes on Windows BT HID even when sending 78B 0x31 or 142B 0x32).
-    tx_bytes = raw.ljust(out_len, b"\x00") if out_len > min_len else raw
-    max_len = len(tx_bytes)
-    tx_buf = ctypes.create_string_buffer(tx_bytes, max_len)
+    max_len = out_len if out_len > min_len else min_len
+    tx_buf, ol, xfer = _prepare_write_buf(session, raw, min_len, max_len)
+
+    def _on_write_orphan() -> None:
+        if session.write_buf is tx_buf:
+            session.write_buf, session.write_buf_size = None, 0
+        if session.write_ol is ol:
+            session.write_ol = None
+        if session.write_xfer is xfer:
+            session.write_xfer = wintypes.DWORD(0)
+        on_orphan()
+
     ok, n_written, err, _reset_failed = _execute_overlapped_io(
         handle=session.handle,
         k32=session.kernel32,
@@ -444,7 +495,9 @@ def _session_write_raw(
         submit=lambda ol_ref: session.kernel32.WriteFile(
             session.handle, tx_buf, max_len, None, ol_ref
         ),
-        on_orphan=on_orphan,
+        on_orphan=_on_write_orphan,
+        ol=ol,
+        transferred=xfer,
     )
     if ok and min_len <= n_written <= max_len:
         return True, 0, ""
