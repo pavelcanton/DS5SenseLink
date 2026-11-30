@@ -35,6 +35,7 @@
     demoActive: false, demoL2: 0, demoR2: 0, demoButtons0: 0, demoButtons1: 0,
     connected: false, isMock: false, dongle: { connection_kind: "none" },
     conflicts: { status: "ok", count: 0, items: [] }, loadedEasyOnce: false,
+    statusInFlight: false, statusTimer: null, lastSnapSig: null,
     sliderTimer: null, lastNavAt: 0, lastButtons0: 0, lastButtons1: 0, gpFocusEl: null,
   };
 
@@ -127,8 +128,11 @@
     window.DSB.setAttr($("easy-mode-pro"), "aria-pressed", String(nextMode === "pro"));
     const cPill = $("easy-conflict-pill");
     if (cPill) cPill.classList.toggle("hidden", nextMode !== "simple");
-    if (nextMode !== "simple") clearGpFocus();
-    if (nextMode === "simple" && !state.loadedEasyOnce) refreshEasyAll();
+    if (nextMode !== "simple") { clearGpFocus(); stopStatusPoll(); }
+    if (nextMode === "simple") {
+      startStatusPoll();
+      if (!state.loadedEasyOnce) refreshEasyAll(); else refreshEasyStatus();
+    }
     window.dispatchEvent(new CustomEvent("dsb:ui-mode-change", { detail: { mode: nextMode } }));
   }
 
@@ -318,7 +322,7 @@
     if (l2Bar) l2Bar.value = l2; if (r2Bar) r2Bar.value = r2;
     window.DSB.setText($("easy-l2-pct"), `${Math.round((l2 / 255) * 100)}%`);
     window.DSB.setText($("easy-r2-pct"), `${Math.round((r2 / 255) * 100)}%`);
-    const tf = useDemo && !snap.trigger_feedback
+    const tf = useDemo
       ? { left: { stop_location: Math.round((l2 / 255) * 9), motor_status: l2 > 20 ? "resisting" : "idle" }, right: { stop_location: Math.round((r2 / 255) * 9), motor_status: r2 > 40 ? "weapon_wall" : "idle" } }
       : snap.trigger_feedback;
     window.DSB.setText($("easy-l2-stop"), formatStop(tf, "left"));
@@ -555,31 +559,57 @@
     renderConflicts(); renderDongleCard(); updatePresetUi(); updateCouchUi(); checkRecipeHash();
   }
 
+  async function refreshEasyStatus() {
+    if (state.mode !== "simple" || state.statusInFlight) return;
+    const a = api();
+    if (!a || typeof a.apiJson !== "function") return;
+    state.statusInFlight = true;
+    try {
+      const st = await a.apiJson("/api/easy/status");
+      if (st && typeof st === "object") {
+        if (st.easy) applyEasyConfig(st.easy);
+        if (st.dongle && typeof st.dongle === "object") state.dongle = st.dongle;
+        if (st.conflicts !== undefined) state.conflicts = normalizeConflicts(st.conflicts);
+        if (typeof st.autostart_enabled === "boolean") state.autostart = st.autostart_enabled;
+        renderConflicts(); renderDongleCard(); updatePresetUi();
+        if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.onStatus === "function") window.DSB_EASY_GAMES.onStatus(st);
+      }
+    } catch (_e) { /* tolerate unmounted /api/easy/status gracefully */ }
+    finally { state.statusInFlight = false; }
+  }
+
+  function startStatusPoll() {
+    if (state.statusTimer !== null) return;
+    state.statusTimer = window.setInterval(() => {
+      if (state.mode === "simple" && !document.hidden) refreshEasyStatus();
+    }, 3000);
+  }
+  function stopStatusPoll() {
+    if (state.statusTimer !== null) { window.clearInterval(state.statusTimer); state.statusTimer = null; }
+  }
+
   async function refreshEasyAll() {
     if (state.mode !== "simple") return;
     state.loadedEasyOnce = true;
-    const a = api();
-    if (a && typeof a.apiJson === "function") {
-      try {
-        const st = await a.apiJson("/api/easy/status");
-        if (st && typeof st === "object") {
-          if (st.easy) applyEasyConfig(st.easy);
-          if (st.dongle && typeof st.dongle === "object") state.dongle = st.dongle;
-          if (st.conflicts !== undefined) state.conflicts = normalizeConflicts(st.conflicts);
-          if (typeof st.autostart_enabled === "boolean") state.autostart = st.autostart_enabled;
-          renderConflicts(); renderDongleCard(); updatePresetUi();
-          if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.onStatus === "function") window.DSB_EASY_GAMES.onStatus(st);
-        }
-      } catch (_e) { /* tolerate unmounted /api/easy/status gracefully */ }
-    }
+    await refreshEasyStatus();
     if (window.DSB_EASY_GAMES && typeof window.DSB_EASY_GAMES.refresh === "function") await window.DSB_EASY_GAMES.refresh();
   }
 
   window.DSB_EASY = {
-    onSnapshot(snap) { if (!snap || !$("easy-root")) return; renderHeroFromSnapshot(snap); handleCouchGamepadNav(snap); },
+    onSnapshot(snap) {
+      if (!snap || !$("easy-root")) return;
+      renderHeroFromSnapshot(snap); handleCouchGamepadNav(snap);
+      const arb = snap.arbitration || {};
+      const sig = `${arb.foreground_exe || ""}|${arb.active_game_id || ""}|${Boolean(snap.connected)}`;
+      if (state.lastSnapSig === null) state.lastSnapSig = sig;
+      else if (sig !== state.lastSnapSig) {
+        state.lastSnapSig = sig;
+        if (state.mode === "simple") refreshEasyStatus();
+      }
+    },
     setMode, setTheme,
     setPresetLocal(preset) { if (PRESET_LBL[preset]) { state.preset = preset; updatePresetUi(); } },
-    refresh: refreshEasyAll,
+    refresh: refreshEasyAll, refreshStatus: refreshEasyStatus,
     getState: () => ({
       mode: state.mode, theme: state.theme, preset: state.preset, triggerStrength: state.triggerStrength,
       hapticsStrength: state.hapticsStrength, autoAdjust: state.autoAdjust, autostart: state.autostart,
@@ -590,10 +620,13 @@
 
   window.addEventListener("blur", clearGpFocus);
   window.addEventListener("hashchange", checkRecipeHash);
-  document.addEventListener("visibilitychange", () => { if (document.hidden) clearGpFocus(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearGpFocus();
+    else if (state.mode === "simple") refreshEasyStatus();
+  });
   window.addEventListener("DOMContentLoaded", () => {
     mountTopbarControls(); mountEasyRoot();
     if (api() && typeof api().getLastSnapshot === "function" && api().getLastSnapshot()) renderHeroFromSnapshot(api().getLastSnapshot());
-    if (state.mode === "simple") refreshEasyAll();
+    if (state.mode === "simple") { startStatusPoll(); refreshEasyAll(); }
   });
 })();

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -167,6 +168,7 @@ async def _open_easy_app(
     *,
     fetcher: Any = None,
     with_dsx: bool = False,
+    mod_entries: tuple[ModCatalogEntry, ...] | None = None,
 ) -> AsyncIterator[
     tuple[
         TestClient[Any, Any],
@@ -183,7 +185,8 @@ async def _open_easy_app(
     # Isolate prefs file so dismiss-mod-hint never writes to host AppData
     chains = engine.get_auto_chains()
     chains._prefs_path = tmp_path / "easy_prefs.json"
-    cat = ModCatalog(_sample_mod_entries())
+    entries = list(_sample_mod_entries()) if mod_entries is None else list(mod_entries)
+    cat = ModCatalog(entries)
     dl = ModDownloader(cat, staging_root=tmp_path / "staging", fetcher=fetcher)
     inst = ModInstaller(staging_root=tmp_path / "staging", backup_root=tmp_path / "backups")
     mgr = CatalogManager(catalogs_dir=tmp_path / "catalogs")
@@ -197,7 +200,7 @@ async def _open_easy_app(
         catalog_manager=mgr,
     )
     # Keep isolated test ModCatalog entries instead of bundled 20+ mods
-    cat.update_entries(_sample_mod_entries())
+    cat.update_entries(entries)
     server = TestServer(app)
     client = TestClient(server)
     await client.start_server()
@@ -1056,3 +1059,177 @@ def test_easy_models_edge_branches_and_ast_loc_invariants(tmp_path: pathlib.Path
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 assert (node.end_lineno or node.lineno) - node.lineno + 1 < 50
                 assert _max_nest(node) <= 4
+
+
+def _judge_extra_mod_entries() -> tuple[ModCatalogEntry, ...]:
+    pinned = ModCatalogEntry(
+        id="pinned_rdr2_mod", name="Pinned RDR2 Mod", tier="github_release", category="Game Mod",
+        games=("rdr2",), repo="Test/pinned", version="v1.0.0", license="MIT", stars=1,
+        trust="verified", bridge_mode="direct_hid_yield", asset_type="zip",
+        release_api_url="https://api.github.com/repos/Test/pinned/releases/tags/v1.0.0",
+        page_url="https://github.com/Test/pinned/releases/tag/v1.0.0",
+        pinned_sha256="0" * 64, requires_manual_exec=False,
+    )
+    companion = ModCatalogEntry(
+        id="wujekfoliarz_dualsensey", name="DualSenseY Companion", tier="github_release",
+        category="Companion", games=(), repo="Test/dsy", version="v2.0.0", license="MIT", stars=1,
+        trust="community", bridge_mode="companion", asset_type="zip",
+        release_api_url="https://api.github.com/repos/Test/dsy/releases/tags/v2.0.0",
+        page_url="https://github.com/Test/dsy/releases/tag/v2.0.0", requires_manual_exec=False,
+    )
+    dongle_zip = ModCatalogEntry(
+        id="dongle_zip_fake", name="Dongle Zip", tier="github_release", category="Hardware",
+        games=("rdr2",), repo="Test/dz", version="v1.0.0", license="MIT", stars=1,
+        trust="verified", bridge_mode="hardware_dongle", asset_type="zip",
+        release_api_url="https://api.github.com/repos/Test/dz/releases/tags/v1.0.0",
+        page_url="https://github.com/Test/dz/releases/tag/v1.0.0", requires_manual_exec=False,
+    )
+    return (*_sample_mod_entries(), pinned, companion, dongle_zip)
+
+
+def _corrupt_staged_zip(
+    staged_path: str, staging_root: pathlib.Path, mod_id: str
+) -> None:
+    bad_bytes = b"NOT_A_ZIP_AT_ALL"
+    pathlib.Path(staged_path).write_bytes(bad_bytes)
+    mf = staging_root / mod_id / "stage_manifest.json"
+    mf_data = json.loads(mf.read_text(encoding="utf-8"))
+    mf_data["sha256"] = hashlib.sha256(bad_bytes).hexdigest()
+    mf.write_text(json.dumps(mf_data), encoding="utf-8")
+
+
+@pytest.mark.e2e
+def test_easy_api_judge_security_regressions(tmp_path: pathlib.Path) -> None:
+    """Regressions for Wave 2 security audit (#290 items #1-#7)."""
+    tracker = _easy_models.UnknownGameTracker()
+    for bad_fg in (r"C:\Users\Will\Secret\game.exe", "../evil.exe", "foo:bar.exe", "con.exe"):
+        assert tracker.observe(bad_fg, None, now=100.0) is None
+        assert tracker.observe(bad_fg, None, now=110.0) is None
+
+    async def _run() -> None:
+        async with _open_easy_app(
+            tmp_path, mod_entries=_judge_extra_mod_entries()
+        ) as (client, _app, _engine, mgr, dl, inst):
+            hdrs = await _auth_headers(client)
+            game_root = tmp_path / "SecGames" / "RDR2"
+            game_root.mkdir(parents=True)
+            (game_root / "RDR2.exe").write_bytes(b"MZ")
+            mgr.add_user_scan_dir(str(tmp_path / "SecGames"))
+
+            inst.stage_local_zip("pinned_rdr2_mod", "bad.zip", _make_zip_bytes({"x.txt": b"evil"}))
+            r_pin = await client.post(
+                "/api/mods/smart-install",
+                json={"game_id": "rdr2", "mod_id": "pinned_rdr2_mod"}, headers=hdrs,
+            )
+            assert r_pin.status == 400 and not (game_root / "x.txt").exists()
+
+            for mid in ("wujekfoliarz_dualsensey", "dongle_zip_fake"):
+                r_blk = await client.post(
+                    "/api/mods/smart-install",
+                    json={"game_id": "rdr2", "mod_id": mid}, headers=hdrs,
+                )
+                assert r_blk.status == 400
+
+            inst.stage_local_zip(
+                "nexus_rdr2_ps_icons", "icons.zip", _make_zip_bytes({"icons/a.txt": b"ok"})
+            )
+            r_ok = await client.post(
+                "/api/mods/smart-install",
+                json={"game_id": "rdr2", "mod_id": "nexus_rdr2_ps_icons"}, headers=hdrs,
+            )
+            assert r_ok.status == 200 and (game_root / "icons" / "a.txt").is_file()
+            for child in (dl.staging_root / "nexus_rdr2_ps_icons").iterdir():
+                child.unlink()
+            r_rep = await client.post(
+                "/api/mods/smart-install",
+                json={"game_id": "rdr2", "mod_id": "nexus_rdr2_ps_icons"}, headers=hdrs,
+            )
+            assert r_rep.status == 400
+            assert len(inst.list_installed()) == 1 and (game_root / "icons" / "a.txt").is_file()
+
+            inst.uninstall_mod("nexus_rdr2_ps_icons")
+            rec_st = inst.stage_local_zip(
+                "nexus_rdr2_ps_icons", "corrupt.zip", _make_zip_bytes({"a.txt": b"1"})
+            )
+            _corrupt_staged_zip(rec_st.staged_path, dl.staging_root, "nexus_rdr2_ps_icons")
+            r_cor = await client.post(
+                "/api/mods/smart-install",
+                json={"game_id": "rdr2", "mod_id": "nexus_rdr2_ps_icons"}, headers=hdrs,
+            )
+            assert r_cor.status == 400
+
+            r_dup = await client.get(
+                "/api/mods/health?mod_id=oldkrab_rdr2_dualsense&mod_id=../bad"
+            )
+            assert r_dup.status == 400
+
+            for bad_del in (
+                r"\\host\share", r"\\?\C:\Games", r"\??\C:\Games",
+                r"C:\Games\..\Windows", r"C:\Games\foo:ads", r"C:\Games<bad>",
+            ):
+                r_dd = await client.delete(
+                    "/api/easy/scan-dirs", json={"path": bad_del}, headers=hdrs
+                )
+                assert r_dd.status == 400
+            locallow_dir = tmp_path / "AppData" / "LocalLow" / "FakeGames"
+            locallow_dir.mkdir(parents=True)
+            r_ll = await client.post(
+                "/api/easy/scan-dirs", json={"path": str(locallow_dir)}, headers=hdrs
+            )
+            assert r_ll.status == 400
+
+    asyncio.run(_run())
+
+
+@pytest.mark.e2e
+def test_easy_status_startup_conflicts_and_mod_suggestion_freshness(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regressions for Wave 2 UX/runtime audit (#291 item #3)."""
+    async def _run() -> None:
+        async with _open_easy_app(tmp_path) as (client, _app, engine, mgr, _dl, inst):
+            chains = engine.get_auto_chains()
+            fake_conflicts: dict[str, object] = {
+                "ready": False, "ok_count": 3, "warn_count": 1,
+                "items": [{
+                    "code": "STEAM_INPUT_CONFLICT", "title": "Steam Input", "level": "warn",
+                    "summary": "Steam Input intercepts DualSense", "recommendation": "Disable it",
+                }],
+            }
+            with (
+                patch.object(
+                    type(engine), "is_mock", new_callable=lambda: property(lambda _: False)
+                ),
+                patch.object(
+                    chains, "evaluate_debounced_conflicts", return_value=fake_conflicts
+                ) as mock_eval,
+                patch.object(_easy_models, "_steam_conflict_app_ids", return_value={1174180}),
+            ):
+                r_c = await client.get("/api/easy/status")
+                assert r_c.status == 200
+                mock_eval.assert_called_once()
+                c_data = (await r_c.json())["data"]["conflicts"]
+                assert c_data["ready"] is False and c_data["ok_count"] == 3
+                assert c_data["items"][0]["steam_app_id"] == 1174180
+                assert c_data["items"][0]["action_uri"] == "steam://nav/games/details/1174180"
+
+            rdr2 = next(g for g in mgr.games if g.game_id == "rdr2")
+            control = next(g for g in mgr.games if g.game_id == "control")
+            engine._policy._active_game = rdr2
+            s1 = (await (await client.get("/api/easy/status")).json())["data"]["mod_suggestion"]
+            assert s1 is not None and s1["game_id"] == "rdr2"
+
+            engine._policy._active_game = control
+            s2 = (await (await client.get("/api/easy/status")).json())["data"]["mod_suggestion"]
+            assert s2 is not None and s2["game_id"] == "control"
+
+            engine._policy._active_game = None
+            s3 = (await (await client.get("/api/easy/status")).json())["data"]["mod_suggestion"]
+            assert s3 is not None and s3["game_id"] == "control"
+            with patch.object(
+                inst, "list_installed", return_value=[{"mod_id": "tpetsas_control"}]
+            ):
+                s4 = (await (await client.get("/api/easy/status")).json())["data"]["mod_suggestion"]
+                assert s4 is None
+
+    asyncio.run(_run())

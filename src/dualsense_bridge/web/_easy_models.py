@@ -48,14 +48,9 @@ LEARN_MODE_SPECS: dict[str, tuple[str, str, bool, str]] = {
     "native_usb": ("default", "native_usb_yield", True, "Native DualSense"),
 }
 _PRESET_BY_PROFILE: dict[str, EasyPresetId] = {
-    "fps_shooter": "fps",
-    "racing_sim": "race",
-    "survival_horror": "story",
-    "bow_adventure": "story",
-    "tlou_stealth": "story",
-    "action_rpg": "story",
-    "melee_souls": "story",
-    "rdr2_western": "story",
+    "fps_shooter": "fps", "racing_sim": "race", "survival_horror": "story",
+    "bow_adventure": "story", "tlou_stealth": "story", "action_rpg": "story",
+    "melee_souls": "story", "rdr2_western": "story",
 }
 _PERKS_BY_MODE: dict[str, tuple[str, ...]] = {
     "direct_hid_yield": ("курки оружия", "нативная хаптика USB", "Auto-Yield"),
@@ -63,6 +58,16 @@ _PERKS_BY_MODE: dict[str, tuple[str, ...]] = {
     "game_asset": ("иконки PlayStation",),
     "telemetry_companion": ("телеметрия тормоза и газа", "вибрация дороги"),
 }
+
+
+def _is_safe_exe_basename(name: str) -> bool:
+    bad_sep = "/" in name or "\\" in name or ":" in name or ".." in name
+    return (
+        5 <= len(name) <= 132
+        and not bad_sep
+        and bool(_SAFE_EXE_NAME_RE.match(name))
+        and not is_windows_reserved_name(name)
+    )
 
 
 class UnknownGameTracker:
@@ -79,14 +84,10 @@ class UnknownGameTracker:
         ts = time.monotonic() if now is None else now
         low = fg_exe.strip().lower() if isinstance(fg_exe, str) else ""
         with self._lock:
-            skip = (
-                bool(active_game_id)
-                or not low
-                or not low.endswith(".exe")
-                or low in IGNORED_NON_GAME_EXES
-                or low in self._ignored
-            )
-            if skip:
+            if (
+                active_game_id or not _is_safe_exe_basename(low)
+                or low in IGNORED_NON_GAME_EXES or low in self._ignored
+            ):
                 self._exe = None
                 return None
             if self._exe != low:
@@ -124,13 +125,7 @@ def _val_exe_name(val: Any) -> str:
     cleaned = _hu.validate_safe_text(
         val, field_name="exe_name", min_len=5, max_len=132, require_non_blank=True
     ).strip()
-    if (
-        "/" in cleaned
-        or "\\" in cleaned
-        or ".." in cleaned
-        or not _SAFE_EXE_NAME_RE.match(cleaned)
-        or is_windows_reserved_name(cleaned)
-    ):
+    if not _is_safe_exe_basename(cleaned):
         raise ValueError("exe_name must be a valid .exe basename")
     return cleaned
 
@@ -147,9 +142,17 @@ def _val_mod_id(val: Any) -> str:
 
 
 def _val_scan_path(val: Any) -> str:
-    return _hu.validate_safe_text(
+    s = _hu.validate_safe_text(
         val, field_name="path", min_len=1, max_len=512, require_non_blank=True
     ).strip()
+    norm = s.replace("\\", "/")
+    tail = s[2:] if len(s) >= 2 and s[0].isalpha() and s[1] == ":" else s
+    if (
+        norm.startswith(("//", "/??/")) or ".." in norm.split("/")
+        or ":" in tail or any(ch in '<>|?*"' for ch in s)
+    ):
+        raise ValueError("Invalid scan directory path")
+    return s
 
 
 def _val_scan_dir_id_opt(val: Any) -> str | None:
@@ -180,33 +183,28 @@ class EasyPresetRequest(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_fields(self) -> EasyPresetRequest:
-        if (
-            self.auto_profile_enabled is not None
-            and self.auto_adapt is not None
-            and self.auto_profile_enabled != self.auto_adapt
-        ):
+        ap, aa = self.auto_profile_enabled, self.auto_adapt
+        if ap is not None and aa is not None and ap != aa:
             raise ValueError("Conflicting auto_profile_enabled and auto_adapt values")
         vals = (
-            self.preset, self.trigger_strength, self.haptics_strength,
-            self.auto_profile_enabled, self.auto_adapt, self.chords_enabled,
+            self.preset, self.trigger_strength, self.haptics_strength, ap, aa, self.chords_enabled
         )
         if all(v is None for v in vals):
             raise ValueError("At least one preset field must be provided")
         return self
 
 
+def _val_title_opt(v: Any) -> str | None:
+    return _hu.validate_safe_optional_text(
+        v, field_name="title", require_non_blank=True, max_len=120
+    )
+
+
 class LearnGameRequest(_StrictModel):
     exe_name: Annotated[str, BeforeValidator(_val_exe_name)]
     mode: Annotated[LearnMode | None, BeforeValidator(_val_learn_mode_opt)] = None
     choice: Annotated[LearnMode | None, BeforeValidator(_val_learn_mode_opt)] = None
-    title: Annotated[
-        str | None,
-        BeforeValidator(
-            lambda v: _hu.validate_safe_optional_text(
-                v, field_name="title", require_non_blank=True, max_len=120
-            )
-        ),
-    ] = None
+    title: Annotated[str | None, BeforeValidator(_val_title_opt)] = None
 
     @model_validator(mode="after")
     def _validate_mode(self) -> LearnGameRequest:
@@ -315,17 +313,31 @@ def build_easy_payload(engine: Any, easy_ctrl: EasyPresetController) -> dict[str
     }
 
 
-def format_conflicts(raw: Mapping[str, object]) -> dict[str, object]:
+def _enrich_conflict_row(
+    row: dict[str, object], catalog: Sequence[GameMetadata]
+) -> dict[str, object]:
+    code = row.get("code")
+    if code == "AUDIO_DEFAULT_HIJACK":
+        row["action_uri"] = "ms-settings:sound"
+    elif code == "STEAM_INPUT_CONFLICT" and not row.get("action_uri"):
+        aid = row.get("steam_app_id")
+        if not isinstance(aid, int) or isinstance(aid, bool):
+            bad = sorted(_steam_conflict_app_ids(catalog))
+            aid = bad[0] if bad else None
+        if isinstance(aid, int) and aid > 0:
+            row["steam_app_id"], row["action_uri"] = aid, f"steam://nav/games/details/{aid}"
+    return row
+
+
+def format_conflicts(
+    raw: Mapping[str, object], catalog: Sequence[GameMetadata] = ()
+) -> dict[str, object]:
     raw_items = raw.get("items")
-    items: list[dict[str, object]] = []
-    if isinstance(raw_items, list):
-        for item in raw_items:
-            if not isinstance(item, Mapping) or item.get("level") not in ("warn", "error"):
-                continue
-            row = dict(item)
-            if row.get("code") == "AUDIO_DEFAULT_HIJACK":
-                row["action_uri"] = "ms-settings:sound"
-            items.append(row)
+    items = (
+        [_enrich_conflict_row(dict(it), catalog) for it in raw_items
+         if isinstance(it, Mapping) and it.get("level") in ("warn", "error")]
+        if isinstance(raw_items, list) else []
+    )
     ok_raw = raw.get("ok_count")
     has_err = any(i.get("level") == "error" for i in items)
     return {
@@ -336,7 +348,8 @@ def format_conflicts(raw: Mapping[str, object]) -> dict[str, object]:
 
 
 def format_mod_suggestion(
-    raw: Mapping[str, object] | None, cat: ModCatalog
+    raw: Mapping[str, object] | None, cat: ModCatalog,
+    installed_ids: frozenset[str] = frozenset(),
 ) -> dict[str, object] | None:
     raw_mods = raw.get("mods") if raw else None
     if not raw or not isinstance(raw_mods, list):
@@ -346,7 +359,10 @@ def format_mod_suggestion(
     for row in raw_mods:
         if not isinstance(row, Mapping):
             continue
-        entry = lookup_mod_safe(cat, str(row.get("id", "")))
+        mid = str(row.get("id", ""))
+        if mid in installed_ids:
+            continue
+        entry = lookup_mod_safe(cat, mid)
         if entry is not None and entry.bridge_mode == "hardware_dongle":
             continue
         primary = entry if (primary is None and entry is not None) else primary

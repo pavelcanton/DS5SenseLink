@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+import time
+import zipfile
+import zlib
 from collections.abc import Mapping
 from typing import Any
 
@@ -32,6 +35,20 @@ APP_UNKNOWN_TRACKER_KEY: web.AppKey[_em.UnknownGameTracker] = web.AppKey(
 )
 
 
+def _resolve_status_conflicts(
+    engine: Any, chains: AutoAutomationChains, mgr: CatalogManager
+) -> dict[str, object]:
+    raw = chains.get_cached_conflicts()
+    if (
+        not engine.is_mock
+        and not raw.get("items")
+        and raw.get("ok_count", 0) == 0
+        and raw.get("warn_count", 0) == 0
+    ):
+        raw = chains.evaluate_debounced_conflicts(now=time.monotonic(), catalog_games=mgr.games)
+    return _em.format_conflicts(raw, mgr.games)
+
+
 async def _handle_easy_status(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     easy_ctrl: EasyPresetController = engine.get_easy_controller()
@@ -40,16 +57,19 @@ async def _handle_easy_status(request: web.Request) -> web.Response:
     cat, inst = request.app[_rm.APP_MOD_CATALOG_KEY], request.app[_rm.APP_MOD_INSTALLER_KEY]
     snap = await asyncio.to_thread(engine.get_snapshot)
     dongle = await asyncio.to_thread(_em.build_dongle_payload, cat)
+    conflicts = await asyncio.to_thread(_resolve_status_conflicts, engine, chains, mgr)
     autostart = await asyncio.to_thread(get_autostart_enabled)
     scan_dirs = await asyncio.to_thread(mgr.list_user_scan_dirs)
     arb = snap.get("arbitration", {})
     fg_exe = arb.get("foreground_exe") if isinstance(arb, Mapping) else None
     active_gid = arb.get("active_game_id") if isinstance(arb, Mapping) else None
+    installed_rows = await asyncio.to_thread(inst.list_installed)
+    inst_ids = frozenset(str(r.get("mod_id", "")) for r in installed_rows)
     sugg_raw = chains.get_active_mod_suggestion()
-    if sugg_raw is None and isinstance(active_gid, str) and active_gid:
+    if isinstance(active_gid, str) and active_gid and (
+        sugg_raw is None or sugg_raw.get("game_id") != active_gid
+    ):
         active_game = next((g for g in mgr.games if g.game_id == active_gid), None)
-        installed_rows = await asyncio.to_thread(inst.list_installed)
-        inst_ids = frozenset(str(r.get("mod_id", "")) for r in installed_rows)
         sugg_raw = await asyncio.to_thread(
             chains.evaluate_mod_suggestion,
             active_game=active_game, mod_catalog=cat, installed_mod_ids=inst_ids,
@@ -58,10 +78,10 @@ async def _handle_easy_status(request: web.Request) -> web.Response:
     return _hu.compat_ok_json(
         easy=_em.build_easy_payload(engine, easy_ctrl), dongle=dongle,
         is_mock=bool(snap.get("is_mock", engine.is_mock)),
-        connected=bool(snap.get("connected", False)),
-        conflicts=_em.format_conflicts(chains.get_cached_conflicts()),
+        connected=bool(snap.get("connected", False)), conflicts=conflicts,
         autostart_enabled=bool(autostart), unknown_game_candidate=unknown,
-        mod_suggestion=_em.format_mod_suggestion(sugg_raw, cat), scan_dirs_count=len(scan_dirs),
+        mod_suggestion=_em.format_mod_suggestion(sugg_raw, cat, inst_ids),
+        scan_dirs_count=len(scan_dirs),
     )
 
 
@@ -170,11 +190,19 @@ async def _handle_scan_dirs_get(request: web.Request) -> web.Response:
     return _hu.compat_ok_json(dirs=[_em.public_scan_dir(d) for d in dirs])
 
 
+def _validate_easy_scan_dir(raw_path: str) -> pathlib.Path:
+    resolved = validate_safe_scan_dir(raw_path)
+    low = tuple(p.lower() for p in resolved.parts)
+    if any(a == "appdata" and b == "locallow" for a, b in zip(low, low[1:], strict=False)):
+        raise ValueError("Refusing protected AppData\\LocalLow directory")
+    return resolved
+
+
 async def _handle_scan_dirs_post(request: web.Request) -> web.Response:
     mgr = request.app[APP_CATALOG_MANAGER_KEY]
     try:
         req = _em.ScanDirAddRequest.model_validate(await _hu.parse_json_object(request))
-        await asyncio.to_thread(validate_safe_scan_dir, req.path)
+        await asyncio.to_thread(_validate_easy_scan_dir, req.path)
         dirs = await asyncio.to_thread(mgr.add_user_scan_dir, req.path)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return _hu.error_response_for(exc, status=400)
@@ -219,20 +247,22 @@ async def _run_smart_install(
     dl: ModDownloader, inst: ModInstaller, cat: ModCatalog,
 ) -> dict[str, object]:
     inst_rows = await asyncio.to_thread(inst.list_installed)
-    if any(r.get("mod_id") == entry.id for r in inst_rows):
-        if req.update or entry.tier == "github_release":
-            rec = await inst.atomic_update_mod(
-                entry.id, dl, target_game_dir=target_dir, catalog=cat
-            )
-            return rec.to_public_dict()
-        await asyncio.to_thread(inst.uninstall_mod, entry.id)
+    already_installed = any(r.get("mod_id") == entry.id for r in inst_rows)
+    if already_installed and (req.update or entry.tier == "github_release"):
+        rec = await inst.atomic_update_mod(
+            entry.id, dl, target_game_dir=target_dir, catalog=cat
+        )
+        return rec.to_public_dict()
     staged_rows = await asyncio.to_thread(dl.list_staged)
     if not any(r.get("mod_id") == entry.id for r in staged_rows):
         if entry.tier != "github_release":
             raise ValueError("NexusMods mod must be staged via .zip drop-in before installing")
         await dl.download_mod(entry.id)
+    if already_installed:
+        await asyncio.to_thread(inst.uninstall_mod, entry.id)
     rec = await asyncio.to_thread(
-        inst.install_staged_zip, entry.id, target_dir, game_id=req.game_id
+        inst.install_staged_zip,
+        entry.id, target_dir, game_id=req.game_id, expected_zip_sha256=entry.pinned_sha256,
     )
     return rec.to_public_dict()
 
@@ -245,9 +275,13 @@ async def _handle_mods_smart_install(request: web.Request) -> web.Response:
     try:
         req = _em.SmartModInstallRequest.model_validate(await _hu.parse_json_object(request))
         entry = cat.get(req.mod_id)
-        if entry.games and req.game_id not in entry.games:
+        if not entry.games or req.game_id not in entry.games:
             raise ValueError(f"Mod {entry.id} does not target game {req.game_id}")
-        if entry.requires_manual_exec or entry.asset_type.lower() != "zip":
+        if (
+            entry.bridge_mode == "hardware_dongle"
+            or entry.requires_manual_exec
+            or entry.asset_type.lower() != "zip"
+        ):
             raise ValueError(f"Mod {entry.id} requires manual installation")
         tdir = await asyncio.to_thread(_resolve_server_game_dir, mgr, req.game_id)
         pub = await _run_smart_install(entry, req, tdir, dl, inst, cat)
@@ -258,6 +292,8 @@ async def _handle_mods_smart_install(request: web.Request) -> web.Response:
         return _hu.error_response_for(exc, status=404)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return _hu.error_response_for(exc, status=400)
+    except (zipfile.BadZipFile, zlib.error, NotImplementedError):
+        return _hu.error_json("Invalid or corrupted ZIP archive", status=400)
     except ClientError as exc:
         return _hu.error_response_for(exc, status=502)
     except (OSError, RuntimeError) as exc:
@@ -270,7 +306,10 @@ async def _handle_mods_health(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     if set(request.query.keys()) - {"mod_id"}:
         return _hu.error_json("Unexpected query parameter", status=400)
-    raw_mid = request.query.get("mod_id")
+    mids = request.query.getall("mod_id", [])
+    if len(mids) > 1:
+        return _hu.error_json("Duplicate query parameter: mod_id", status=400)
+    raw_mid = mids[0] if mids else None
     try:
         mod_id = sanitize_mod_id(raw_mid) if raw_mid is not None else None
         arb = (await asyncio.to_thread(engine.get_snapshot)).get("arbitration", {})

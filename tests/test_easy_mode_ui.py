@@ -363,6 +363,62 @@ def _assert_computed_wcag_contrast(page: Any, selectors: tuple[str, ...], theme:
         )
 
 
+def _assert_light_pro_tabs_wcag(page: Any) -> None:
+    """Scan all 9 Pro tabs in Light theme and assert every visible text/control >= 4.5:1."""
+    tabs = (
+        "overview", "triggers", "audio", "telemetry",
+        "profiles", "mods", "dsx", "guide", "doctor",
+    )
+    failures: list[str] = []
+    for tab_id in tabs:
+        page.click(f"#tab-btn-{tab_id}")
+        page.wait_for_timeout(60)
+        rows: list[dict[str, str]] = page.evaluate("""() => {
+            const out = [];
+            const root = document.getElementById('main-content');
+            if (!root) return out;
+            const els = root.querySelectorAll(
+                'button, a, label, summary, h1, h2, h3, h4, p, span, strong, '
+                + 'code, pre, input, select, textarea'
+            );
+            for (const el of els) {
+                if (el.disabled || el.offsetParent === null) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 2 || r.height < 2) continue;
+                const directTxt = Array.from(el.childNodes)
+                    .filter((n) => n.nodeType === 3)
+                    .map((n) => n.textContent.trim()).join('');
+                if (!directTxt && !['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)) continue;
+                const cs = getComputedStyle(el);
+                if (cs.backgroundImage && cs.backgroundImage !== 'none') continue;
+                let bg = 'rgb(243, 246, 251)';
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                    const c = getComputedStyle(cur).backgroundColor;
+                    if (c && c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent') {
+                        const m = c.match(/rgba\\([^,]+,[^,]+,[^,]+,\\s*([0-9.]+)\\)/);
+                        if (!m || Number(m[1]) > 0.2) { bg = c; break; }
+                    }
+                    cur = cur.parentElement;
+                }
+                const label = el.id ? '#' + el.id : el.tagName.toLowerCase()
+                    + (el.className && typeof el.className === 'string'
+                        ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.') : '');
+                out.push({ label, fg: cs.color, bg });
+            }
+            return out;
+        }""")
+        for row in rows:
+            bg_rgb = _composite_over(_parse_css_rgb(row["bg"]), (243, 246, 251))
+            fg_rgb = _composite_over(_parse_css_rgb(row["fg"]), bg_rgb)
+            cr = _contrast_ratio(fg_rgb, bg_rgb)
+            if cr < 4.5:
+                failures.append(
+                    f"{tab_id}:{row['label']} fg={row['fg']} bg={row['bg']} ratio={cr:.2f}"
+                )
+    assert not failures, "Light Pro WCAG < 4.5 failures: " + "; ".join(failures[:12])
+
+
 # ---------------------------------------------------------------------------
 # 1. Static CSP, LOC Budgets, Flat Packaging, DOM-ID Uniqueness & Node Check
 # ---------------------------------------------------------------------------
@@ -546,15 +602,29 @@ def test_easy_mode_default_fail_closed_theme_wcag_and_zero_reload_pro_switch() -
                 "profiles", "mods", "dsx", "guide", "doctor",
             ):
                 assert page.is_visible(f"#tab-btn-{tab_id}")
+            _assert_light_pro_tabs_wcag(page)
             page.click("#tab-btn-triggers")
             page.wait_for_timeout(80)
             assert page.get_attribute("#tab-btn-triggers", "aria-selected") == "true"
 
+            # Pro -> Simple MUST automatically refresh /api/easy/status without reload (#291 #2)
+            status_hits: list[int] = []
+            page.on(
+                "response",
+                lambda resp: (
+                    status_hits.append(resp.status)
+                    if resp.url.endswith("/api/easy/status")
+                    else None
+                ),
+            )
             page.click("#easy-mode-simple")
-            page.wait_for_timeout(120)
+            page.wait_for_timeout(200)
             assert page.get_attribute("html", "data-ui-mode") == "simple"
             assert page.evaluate("() => window.__noReloadSentinel") == "still-alive"
             assert page.is_visible("#easy-root")
+            assert any(s == 200 for s in status_hits), (
+                "Expected live /api/easy/status on Pro->Simple"
+            )
 
             assert not page.evaluate("() => window.__csp || []")
             assert not errors, f"Runtime errors: {errors}"
@@ -665,10 +735,20 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
             })""")
             assert svg_state["l2W"] > 40 and svg_state["r2W"] > 50
             assert svg_state["l2Pct"] == "71%" and svg_state["r2Pct"] == "86%"
-            assert svg_state["l2Stop"].startswith("S") and svg_state["r2Stop"].startswith("S")
+            assert svg_state["l2Stop"] == "S6 · resisting"
+            assert svg_state["r2Stop"] == "S8 · weapon_wall"
             assert svg_state["croPressed"] is True and svg_state["r1Pressed"] is True
 
-            # Live snapshot with Lightbar RGB + FEAT-04 decoded trigger feedback (atomic read)
+            # Live snapshot with Lightbar RGB + FEAT-04 trigger feedback + auto status refresh
+            ws_status_hits: list[int] = []
+            page.on(
+                "response",
+                lambda resp: (
+                    ws_status_hits.append(resp.status)
+                    if resp.url.endswith("/api/easy/status")
+                    else None
+                ),
+            )
             page.click("#easy-demo-exit")
             assert page.is_visible("#easy-waiting-box")
             ws_flag["disconnected"] = False
@@ -681,7 +761,10 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
                         left: { stop_location: 4, motor_status: 'resisting' },
                         right: { stop_location: 7, motor_status: 'weapon_wall' },
                     },
-                    arbitration: { connection_mode: 'usb', active_game: 'DOOM' },
+                    arbitration: {
+                        connection_mode: 'usb', active_game: 'DOOM',
+                        active_game_id: 'doom_eternal', foreground_exe: 'DOOMEternalx64vk.exe',
+                    },
                 });
                 return {
                     lb: document.getElementById('easy-svg-lb-l').getAttribute('stroke'),
@@ -690,6 +773,10 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
                         .classList.contains('btn-pressed'),
                 };
             }""")
+            page.wait_for_timeout(160)
+            assert any(s == 200 for s in ws_status_hits), (
+                "Expected live /api/easy/status on WS fg change"
+            )
             assert live_check["lb"] == "#ff4010"
             assert live_check["r2Stop"] == "S7 · weapon_wall"
             assert live_check["tri"] is True

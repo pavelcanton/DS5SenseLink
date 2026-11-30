@@ -175,8 +175,86 @@ html[data-theme="light"] .danger-note,
 html[data-theme="light"] .list-item p.danger-note { color: #991b1b; }
 html[data-theme="light"] input[type="range"]::-webkit-slider-runnable-track,
 html[data-theme="light"] input[type="range"]::-moz-range-track { background: #cbd5e1; border-color: var(--border-track); }
+html[data-theme="light"] input[type="number"] { background: #ffffff; color: #0f172a; border-color: var(--border-control); }
 html[data-theme="light"] .checkbox-row input[type="checkbox"] { background: #ffffff; }
 html[data-theme="light"] :focus-visible { box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.95); }
+/* Light Theme Pro Lab Overrides (WCAG 2.2 AA >= 4.5:1 across all 9 Pro tabs) */
+html[data-theme="light"] #btn-ch-vcm_left,
+html[data-theme="light"] #btn-health-l2 { background: #e0f2fe; color: #0c4a6e; border-color: #0284c7; }
+html[data-theme="light"] #btn-ch-vcm_right,
+html[data-theme="light"] #btn-health-r2 { background: #ffe4e6; color: #881337; border-color: #e11d48; }
+html[data-theme="light"] #btn-ch-vcm_both,
+html[data-theme="light"] #btn-health-both { background: #dbeafe; color: #1e3a8a; border-color: #2563eb; }
+html[data-theme="light"] #btn-ch-usb_speaker_left,
+html[data-theme="light"] #btn-ch-usb_speaker_right,
+html[data-theme="light"] #btn-health-rl,
+html[data-theme="light"] #btn-health-rr { background: #fef3c7; color: #78350f; border-color: #d97706; }
+html[data-theme="light"] #btn-health-off { background: #dcfce7; color: #14532d; border-color: #16a34a; }
+html[data-theme="light"] #recipe-code-input {
+  background: #ffffff; color: #0f172a; border-color: var(--border-control);
+  box-shadow: inset 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+html[data-theme="light"] .param-inactive { background: #f1f5f9; border-left-color: #94a3b8; color: #334155; }
+html[data-theme="light"] .param-inactive:hover,
+html[data-theme="light"] .param-inactive:focus-within { background: #e2e8f0; border-left-color: #475569; }
+html[data-theme="light"] .fw2-telemetry-bar,
+html[data-theme="light"] .fw2-edge-strip,
+html[data-theme="light"] .fw2-led-preview,
+html[data-theme="light"] .fw2-imu-chip,
+html[data-theme="light"] .rpm-cluster { background: #f6f9fd; border-color: var(--border-control); color: #0f172a; }
+html[data-theme="light"] .fw2-edge-strip[data-edge="true"] {
+  border-color: #0056c8; box-shadow: 0 0 0 1px rgba(0, 86, 200, 0.22);
+}
+html[data-theme="light"] .fw2-edge-pill { background: #e2e8f0; border-color: #64748b; color: #0f172a; }
+html[data-theme="light"] .fw2-edge-pill[data-state="active"] {
+  background: #0056c8; border-color: #004bb5; color: #ffffff; box-shadow: none;
+}
+html[data-theme="light"] .fw2-edge-meta { background: #dbeafe; color: #0a2d66; border-color: #2563eb; }
+html[data-theme="light"] .fw2-led-hex,
+html[data-theme="light"] .fw2-imu-val { color: #074475; }
+html[data-theme="light"] .fw2-passport-out { color: #0f172a; }
+html[data-theme="light"] .fw2-inline-status,
+html[data-theme="light"] .fw2-strip-note,
+html[data-theme="light"] .fw3-inline-status,
+html[data-theme="light"] .fw3-wt-empty { color: #334155; }
+html[data-theme="light"] .rpm-led { background: #cbd5e1; border-color: #64748b; }
+html[data-theme="light"] .fw3-slot-btn { background: #f6f9fd; border-color: #64748b; color: #0f172a; }
+html[data-theme="light"] .fw3-slot-btn[data-state="empty"]:hover:not(:disabled) {
+  background: #edf3fb; border-color: #0056c8;
+}
+html[data-theme="light"] .fw3-slot-btn[data-state="connected"] {
+  background: #dcfce7; border-color: #15803d; color: #0f172a;
+}
+html[data-theme="light"] .fw3-slot-btn[data-state="connected"]:hover:not(:disabled) {
+  background: #bbf7d0; border-color: #166534;
+}
+html[data-theme="light"] .fw3-slot-btn[data-state="active"] {
+  background: #dbeafe; border-color: #0056c8; color: #0a2d66;
+  box-shadow: 0 4px 12px rgba(0, 86, 200, 0.14);
+}
+html[data-theme="light"] .fw3-slot-btn[data-state="active"]:hover:not(:disabled) {
+  background: #bfdbfe; border-color: #004bb5;
+}
+html[data-theme="light"] .fw3-slot-mode { color: #074475; }
+html[data-theme="light"] .fw3-slot-meta { color: #334155; }
+html[data-theme="light"] .fw3-slot-btn[data-state="active"] .fw3-slot-meta { color: #1e3a8a; }
+html[data-theme="light"] .fw3-slot-err { color: #991b1b; }
+html[data-theme="light"] .fw3-slot-active-tag { background: #0056c8; border-color: #004bb5; color: #ffffff; }
+html[data-theme="light"] .fw3-pled-dot { background: #cbd5e1; border-color: #475569; }
+html[data-theme="light"] .fw3-pled-dot[data-on="true"] {
+  background: #0056c8; border-color: #003d94; box-shadow: none;
+}
+html[data-theme="light"] .fw3-wt-log {
+  background: #f6f9fd; border-color: var(--border-control); scrollbar-color: #64748b #f6f9fd;
+}
+html[data-theme="light"] .fw3-wt-item { background: #ffffff; border-color: #94a3b8; }
+html[data-theme="light"] .fw3-wt-seq { color: #074475; }
+html[data-theme="light"] .fw3-wt-summary { color: #0f172a; }
+html[data-theme="light"] .fw3-wt-ch { background: #eaf0f8; border-color: #64748b; color: #0f172a; }
+html[data-theme="light"] .fw3-wt-ch[data-ch="arbitration"] { background: #dbeafe; border-color: #2563eb; color: #0a2d66; }
+html[data-theme="light"] .fw3-wt-ch[data-ch="hid_diff"] { background: #dcfce7; border-color: #15803d; color: #14532d; }
+html[data-theme="light"] .fw3-wt-ch[data-ch="dsx_packet"] { background: #ede9fe; border-color: #7c3aed; color: #4c1d95; }
+html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d97706; color: #78350f; }
 
 /* 3. Topbar Mode Switcher, Theme Toggle & Quiet Conflict Pill */
 .easy-topbar-controls {
