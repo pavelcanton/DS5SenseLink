@@ -1282,7 +1282,7 @@ class TestAstEccAndSafetyGuards:
         # Verify strict allowed internal imports (no higher layers, no circular deps)
         allowed_wiretap = {
             "dualsense_bridge.core._runtime._pii",
-            "dualsense_bridge.doctor._scrub",
+            "dualsense_bridge.doctor",
             "dualsense_bridge.protocol.constants",
         }
         allowed_detents = {

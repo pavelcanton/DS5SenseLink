@@ -1252,7 +1252,7 @@ def test_w3_fix05_hardware_deck_email_ansi_and_local_identity_scrubbing(
     cleaned = _scrub_err(raw)
     assert "RED" in cleaned
     assert "<email>" in cleaned
-    assert "<redacted>" in cleaned
+    assert "<user>" in cleaned and "<host>" in cleaned
     for leaked in (
         "Bob", "DEVBOX-RIG-99", "DEVBOX", "alice.smith@corp.example.com", "\x1b", "[31m",
     ):

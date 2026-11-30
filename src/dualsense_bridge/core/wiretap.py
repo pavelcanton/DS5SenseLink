@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 import dualsense_bridge.protocol.constants as _c
 from dualsense_bridge.core._runtime._pii import scrub_local_identity
-from dualsense_bridge.doctor._scrub import _scrub_pii_text
+from dualsense_bridge.doctor import scrub_pii_text
 
 WiretapChannel = Literal["arbitration", "hid_diff", "dsx_packet"]
 HidByteSection = Literal["report_id", "valid_flags", "rumble", "audio_mixer", "triggers_r2",
@@ -73,7 +73,7 @@ def _scrub_wiretap_text(text: str, *, max_len: int = _MAX_TEXT_LEN) -> str:
     if not text:
         return ""
     c = _SER_RE.sub("<redacted>", _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", text)))
-    cleaned = _scrub_pii_text(_FILE_URL_RE.sub("<path>", _QPATH_RE.sub(r"\g<q><path>\g<q>", c)))
+    cleaned = scrub_pii_text(_FILE_URL_RE.sub("<path>", _QPATH_RE.sub(r"\g<q><path>\g<q>", c)))
     for pat, repl in _SCRUB_PATS:
         cleaned = pat.sub(repl, cleaned)
     cleaned = scrub_local_identity(cleaned, "<redacted>")

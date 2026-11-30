@@ -12,7 +12,7 @@ from typing import Any
 
 from dualsense_bridge.core._runtime._pii import scrub_local_identity
 from dualsense_bridge.core.profiles import BUILTIN_PROFILES, sanitize_profile_id
-from dualsense_bridge.doctor._scrub import _scrub_pii_text
+from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect, validate_raw_trigger_block
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
@@ -132,7 +132,7 @@ def scrub_slot_error(exc: BaseException | str, *, sensitive_tokens: Iterable[str
     text = _SERIAL_RE.sub("[redacted]", _ANSI_CSI_RE.sub(" ", text))
     for tok in _expand_tokens(sensitive_tokens):
         text = re.sub(re.escape(tok), "[redacted]", text, flags=re.IGNORECASE)
-    text = _scrub_pii_text(_KV_PATH_SEP_RE.sub("\n", text))
+    text = scrub_pii_text(_KV_PATH_SEP_RE.sub("\n", text))
     for pat in _REDACT_PATS:
         text = pat.sub("[redacted]", text)
     text = scrub_local_identity(text, "[redacted]")

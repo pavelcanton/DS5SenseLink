@@ -18,7 +18,7 @@ from dualsense_bridge.audio.endpoint_volume import (
     _validate_finite_float,
 )
 from dualsense_bridge.core._runtime._pii import scrub_local_identity
-from dualsense_bridge.doctor._scrub import _scrub_pii_text
+from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.constants import MuteLedMode
 from dualsense_bridge.protocol.edge import (
     EdgeTelemetryState,
@@ -64,7 +64,7 @@ _ERR_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
 def _scrub_err(val: object) -> str:
     raw = val if isinstance(val, str) else str(val)
     text = _SER_RE.sub("<redacted>", _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", raw)))
-    text = _scrub_pii_text(_QPATH_RE.sub(r"\g<q><path>\g<q>", text))
+    text = scrub_pii_text(_QPATH_RE.sub(r"\g<q><path>\g<q>", text))
     for pat, repl in _ERR_PATS:
         text = pat.sub(repl, text)
     cleaned = " ".join(scrub_local_identity(text, "<redacted>").split())

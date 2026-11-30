@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol, cast
 
 from dualsense_bridge.core._runtime._pii import scrub_local_identity
-from dualsense_bridge.doctor._scrub import _scrub_pii_text
+from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.reports import BatteryStatus
 from dualsense_bridge.transport.base import ConnectionMode
 
@@ -120,7 +120,7 @@ def _truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
 def format_tray_tooltip(state: TrayState) -> str:
     """Format a PII-free tray tooltip strictly bounded to <= 127 UTF-16 code units."""
     clean = _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", state.active_label)))
-    text = scrub_local_identity(_EXTRA_PII_RE.sub("", _scrub_pii_text(clean)), "")
+    text = scrub_local_identity(_EXTRA_PII_RE.sub("", scrub_pii_text(clean)), "")
     label = " ".join(text.split()) or "Default"
     if not state.connected:
         return _truncate_utf16(f"DualSense Bridge | Disconnected | {label}")

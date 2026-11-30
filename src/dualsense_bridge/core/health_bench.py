@@ -17,7 +17,7 @@ from collections import deque
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from dualsense_bridge.doctor._scrub import _scrub_pii_text
+from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.calibration import ImuCalibration
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
@@ -181,7 +181,7 @@ def _scrub_passport_text(text: str, *, max_len: int = 160) -> str:
     cleaned = _CTRL_MD_RE.sub(" ", _ANSI_RE.sub(" ", text)).strip()
     cleaned = _SERIAL_KV_RE.sub("<redacted>", cleaned)
     cleaned = _FILE_URL_RE.sub("<path>", _QUOTED_EXTRA_PATH_RE.sub(r"\g<q><path>\g<q>", cleaned))
-    cleaned = _EXTRA_PATH_RE.sub("<path>", _scrub_pii_text(cleaned))
+    cleaned = _EXTRA_PATH_RE.sub("<path>", scrub_pii_text(cleaned))
     for pat in (_IPV6_BRACKET_RE, _IPV6_BARE_RE, _IPV4_RE, _EMAIL_RE, _COMPACT_MAC_RE, _MAC_RE):
         cleaned = pat.sub("<redacted>", cleaned)
     for token in _collect_local_identity_tokens():

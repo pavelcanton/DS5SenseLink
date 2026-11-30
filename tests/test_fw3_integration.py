@@ -1401,22 +1401,49 @@ def test_fw3_round1_dsx_o1_wiretap_yield_mutations_and_fresh_controllers_get(
     mock.open()
     eng = DualSenseWorkbenchEngine(mock, profile_dir=tmp_path / "r1_dsx", explicit_mock=True)
     dsx = DsxUdpServer(eng, port=0)
-    dsx.set_wiretap_callback(eng.record_dsx_wiretap_packet, is_enabled=eng.is_wiretap_enabled)
+    cb_calls: list[dict[str, Any]] = []
+
+    def _spy_record(**kw: Any) -> Any:
+        cb_calls.append(kw)
+        return eng.record_dsx_wiretap_packet(**kw)
+
+    dsx.set_wiretap_callback(_spy_record, is_enabled=eng.is_wiretap_enabled)
 
     pkt = json.dumps({"instructions": [{"type": 2, "parameters": [0, 10, 20, 30]}]}).encode()
-    with patch("dualsense_bridge.mods.dsx_udp._summarize_dsx_instructions") as mock_sum:
-        dsx.handle_datagram(pkt, ("127.0.0.1", 51000))
-        mock_sum.assert_not_called()
+    orig_loads = json.loads
+    loads_calls = 0
 
-    # Enabled: huge/negative instruction types filtered cleanly (0..65535 only)
-    eng.set_wiretap_enabled(True)
-    huge_pkt = (
-        f'{{"instructions": [{{"type": 2, "parameters": [0, 1, 2, 3]}}, '
-        f'{{"type": 999999}}, {{"type": -5}}, {{"type": {10**400}}}]}}'
-    ).encode()
-    dsx.handle_datagram(huge_pkt, ("127.0.0.1", 51001))
+    def _spy_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal loads_calls
+        loads_calls += 1
+        return orig_loads(s, *args, **kwargs)
+
+    with patch("json.loads", side_effect=_spy_loads):
+        dsx.handle_datagram(pkt, ("127.0.0.1", 51000))
+        assert loads_calls == 1
+        assert cb_calls == []
+        assert eng.get_wiretap_events(channel="dsx_packet") == []
+
+        # Enabled: still single json.loads (reuses DsxProcessResult) + invalid huge/neg rejected
+        loads_calls = 0
+        eng.set_wiretap_enabled(True)
+        dsx.handle_datagram(pkt, ("127.0.0.1", 51001))
+        assert loads_calls == 1
+        assert len(cb_calls) == 1
+        dsx_evs = eng.get_wiretap_events(channel="dsx_packet")
+        assert len(dsx_evs) >= 1 and dsx_evs[-1]["details"]["instruction_types"] == [2]
+        assert dsx_evs[-1]["details"]["instruction_count"] == 1
+
+        loads_calls = 0
+        huge_pkt = (
+            f'{{"instructions": [{{"type": 2, "parameters": [0, 1, 2, 3]}}, '
+            f'{{"type": 999999}}, {{"type": -5}}, {{"type": {10**400}}}]}}'
+        ).encode()
+        dsx.handle_datagram(huge_pkt, ("127.0.0.1", 51001))
+        assert loads_calls == 1
     dsx_evs = eng.get_wiretap_events(channel="dsx_packet")
-    assert len(dsx_evs) >= 1 and dsx_evs[-1]["details"]["instruction_types"] == [2]
+    assert len(dsx_evs) >= 2 and dsx_evs[-1]["details"]["instruction_types"] == []
+    assert dsx_evs[-1]["details"]["errors"] >= 1
 
     # Failing is_enabled predicate is safely suppressed
     called_cb: list[int] = []

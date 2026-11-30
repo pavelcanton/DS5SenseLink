@@ -1737,6 +1737,6 @@ def test_w3_fix05_scrub_slot_error_local_identity(monkeypatch: pytest.MonkeyPatc
     scrubbed = scrub_slot_error(
         OSError("\x1b[31mRED\x1b[0m handle busy for Bob on DEVBOX-RIG-99")
     )
-    assert "[redacted]" in scrubbed and "RED" in scrubbed
+    assert "<user>" in scrubbed and "<host>" in scrubbed and "RED" in scrubbed
     for leaked in ("Bob", "DEVBOX-RIG-99", "DEVBOX", "\x1b", "[31m"):
         assert leaked not in scrubbed, f"Leaked {leaked!r} in {scrubbed!r}"

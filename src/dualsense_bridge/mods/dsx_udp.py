@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import socket
 import threading
 import time
 from collections import deque
@@ -40,7 +39,6 @@ from dualsense_bridge.mods._dsx_codec import (
     _is_safe_reply_port,
     _normalize_dsx_json,
     _translate_custom_trigger,
-    _transport_is_closing,
     _UdpAddr,
     _validate_base64_audio_payload,
     _validate_rate_limit,
@@ -48,6 +46,14 @@ from dualsense_bridge.mods._dsx_codec import (
     _validate_udp_port,
     process_dsx_packet,
     translate_dsx_trigger,
+)
+from dualsense_bridge.mods._dsx_transport import (
+    _close_raw_socket,
+    _consume_done_task_exception,
+    _DsxDatagramProtocol,
+    _is_transport_live,
+    bind_loopback_datagram,
+    teardown_transport,
 )
 from dualsense_bridge.mods._fs_safe import scrub_windows_paths
 
@@ -59,96 +65,6 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHED_WIRETAP_INTERVAL_S: float = 1.0
 _TRANSPORT_CLOSE_TIMEOUT_S: float = 1.0
 _LOGGER = logging.getLogger(__name__)
-
-
-def _consume_done_task_exception(task: asyncio.Task[None]) -> None:
-    if not task.cancelled():
-        with contextlib.suppress(BaseException):
-            task.exception()
-
-
-def _is_transport_live(
-    transport: asyncio.DatagramTransport | None,
-    loop: asyncio.AbstractEventLoop | None,
-) -> bool:
-    return (
-        transport is not None
-        and not _transport_is_closing(transport)
-        and loop is not None
-        and not loop.is_closed()
-    )
-
-
-def _close_raw_socket(transport: asyncio.DatagramTransport | None) -> None:
-    if transport is None:
-        return
-    sock: Any = None
-    with contextlib.suppress(Exception):
-        sock = transport.get_extra_info("socket")
-    if sock is None:
-        sock = getattr(transport, "_sock", None)
-    if sock is None:
-        return
-    raw = getattr(sock, "_sock", None)
-    target = raw if raw is not None else sock
-    close_fn = getattr(target, "close", None)
-    if callable(close_fn):
-        with contextlib.suppress(Exception):
-            close_fn()
-
-
-class _DsxDatagramProtocol(asyncio.DatagramProtocol):
-    def __init__(self, server: DsxUdpServer, *, active: bool = True) -> None:
-        self._server = server
-        self._transport: asyncio.DatagramTransport | None = None
-        self._active = active
-        self.closed_evt = asyncio.Event()
-        self.closed_sync_evt = threading.Event()
-
-    def activate(self) -> None:
-        self._active = True
-
-    def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        self._transport = transport  # type: ignore[assignment]
-
-    def datagram_received(self, data: bytes, addr: _UdpAddr) -> None:
-        if not self._active:
-            return
-        transport = self._transport
-        if transport is not None and _transport_is_closing(transport):
-            return
-        reply = self._server.handle_datagram(data, addr)
-        if (
-            reply is not None
-            and transport is not None
-            and not _transport_is_closing(transport)
-            and len(addr) >= 2
-            and _is_loopback_peer(addr[0])
-            and _is_safe_reply_port(addr[1], self._server.bound_port)
-        ):
-            try:
-                transport.sendto(reply, addr)
-            except OSError as exc:
-                _LOGGER.warning(
-                    "Failed sending DSX UDP status reply to %s: %s",
-                    _format_peer(addr),
-                    scrub_windows_paths(str(exc)),
-                )
-
-    def error_received(self, exc: Exception) -> None:
-        if isinstance(exc, ConnectionResetError) or getattr(exc, "winerror", None) == 10054:
-            _LOGGER.debug("DSX UDP transient peer reset: %s", scrub_windows_paths(str(exc)))
-            return
-        _LOGGER.warning("DSX UDP socket error: %s", scrub_windows_paths(str(exc)))
-
-    def connection_lost(self, exc: Exception | None) -> None:
-        transport = self._transport
-        self._transport = None
-        self.closed_evt.set()
-        self.closed_sync_evt.set()
-        if exc is not None:
-            _LOGGER.debug("DSX UDP transport closed with error: %s", scrub_windows_paths(str(exc)))
-        self._server._on_transport_closed(transport)
 
 
 class DsxUdpServer:
@@ -242,40 +158,13 @@ class DsxUdpServer:
         owner_loop: asyncio.AbstractEventLoop | None,
         running_loop: asyncio.AbstractEventLoop,
     ) -> None:
-        if transport is None:
-            return
-        proto_attached = protocol is not None and protocol._transport is transport
-        if owner_loop is None or owner_loop is running_loop:
-            if owner_loop is not None and owner_loop.is_closed():
-                _close_raw_socket(transport)
-                return
-            try:
-                transport.close()
-            except RuntimeError:
-                _close_raw_socket(transport)
-                return
-            if proto_attached and protocol is not None and not protocol.closed_evt.is_set():
-                try:
-                    await asyncio.wait_for(
-                        protocol.closed_evt.wait(), timeout=_TRANSPORT_CLOSE_TIMEOUT_S
-                    )
-                except TimeoutError:
-                    _close_raw_socket(transport)
-            return
-        if not owner_loop.is_closed() and owner_loop.is_running():
-            try:
-                owner_loop.call_soon_threadsafe(transport.close)
-            except RuntimeError:
-                _close_raw_socket(transport)
-                return
-            if proto_attached and protocol is not None:
-                closed = await asyncio.to_thread(
-                    protocol.closed_sync_evt.wait, _TRANSPORT_CLOSE_TIMEOUT_S
-                )
-                if not closed:
-                    _close_raw_socket(transport)
-            return
-        _close_raw_socket(transport)
+        await teardown_transport(
+            transport,
+            protocol,
+            owner_loop,
+            running_loop,
+            timeout_s=_TRANSPORT_CLOSE_TIMEOUT_S,
+        )
 
     async def start(self) -> int:
         async with self._get_lifecycle_lock():
@@ -301,27 +190,9 @@ class DsxUdpServer:
                 self._stopping = False
             if stale_transport is not None:
                 await self._teardown_transport(stale_transport, stale_protocol, stale_loop, loop)
-            bind_host = "127.0.0.1" if self._host == "localhost" else self._host
-            bind_family = socket.AF_INET6 if bind_host == "::1" else socket.AF_INET
-            protocol = _DsxDatagramProtocol(self, active=False)
-            transport, _ = await loop.create_datagram_endpoint(
-                lambda: protocol,
-                local_addr=(bind_host, self._port),
-                family=bind_family,
+            transport, protocol, bound_port = await bind_loopback_datagram(
+                loop, self._host, self._port, lambda: _DsxDatagramProtocol(self, active=False)
             )
-            sockname = transport.get_extra_info("sockname")
-            bound_host = str(sockname[0]) if sockname else ""
-            if not sockname or not _is_loopback_peer(bound_host):
-                transport.close()
-                raise ValueError(
-                    f"DSX UDP server resolved to non-loopback bind address: {bound_host!r}"
-                )
-            bound_port = int(sockname[1])
-            if bound_port == FORBIDDEN_DSX_UDP_PORT:
-                transport.close()
-                raise ValueError(
-                    f"DSX UDP server bound to forbidden port {FORBIDDEN_DSX_UDP_PORT}"
-                )
             with self._state_lock:
                 self._transport = transport
                 self._protocol = protocol
@@ -367,8 +238,10 @@ class DsxUdpServer:
                 self._protocol = None
                 self._bound_port = None
             try:
-                await self._teardown_transport(transport, protocol, owner_loop, running_loop)
-                await self._cancel_audio_worker()
+                try:
+                    await self._teardown_transport(transport, protocol, owner_loop, running_loop)
+                finally:
+                    await self._cancel_audio_worker()
             finally:
                 with self._state_lock:
                     self._audio_worker_task = None
@@ -612,7 +485,8 @@ __all__ = [
     "MAX_DSX_INSTRUCTIONS", "MAX_DSX_PARAMS", "MAX_DSX_PARAM_STR_LEN", "MAX_UDP_PACKET_BYTES",
     "DsxInstructionModel", "DsxInstructionType", "DsxPacketModel", "DsxProcessResult",
     "DsxTriggerMode", "DsxUdpServer", "_DsxDatagramProtocol", "_as_bool_flag", "_as_int",
-    "_build_status_reply", "_format_peer", "_is_loopback_peer", "_is_safe_reply_port",
+    "_build_status_reply", "_close_raw_socket", "_consume_done_task_exception", "_format_peer",
+    "_is_loopback_peer", "_is_safe_reply_port", "_is_transport_live",
     "_normalize_dsx_json", "_translate_custom_trigger", "_validate_base64_audio_payload",
     "process_dsx_packet", "translate_dsx_trigger",
 ]
