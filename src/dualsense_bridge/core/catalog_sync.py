@@ -8,6 +8,7 @@ import copy
 import json
 import logging
 import math
+import os
 import pathlib
 import re
 import threading
@@ -35,6 +36,7 @@ from dualsense_bridge.core.game_detector import (
     GameMetadata,
     _has_disallowed_control_char,
 )
+from dualsense_bridge.core.game_scanner import validate_safe_scan_dir
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.mods.catalog import (
     ModCatalogEntry,
@@ -53,6 +55,7 @@ DEFAULT_CATALOG_SYNC_BASE = (
 ALLOWED_SYNC_HOST = "raw.githubusercontent.com"
 ALLOWED_SYNC_PATH_PREFIX = "/pavelcanton/dualsense-bridge/"
 MAX_CATALOG_JSON_BYTES = 512 * 1024
+MAX_USER_SCAN_DIRS = 32
 _MAX_CATALOG_JSON_DEPTH = 32
 _SYNC_TIMEOUT_SECONDS = 15.0
 _MAX_USER_ENTRIES = 256
@@ -66,6 +69,7 @@ _SYNCED_GUIDE_FILE = "synced_buyers_guide.json"
 _SYNC_META_FILE = "sync_meta.json"
 _USER_GAMES_FILE = "user_games.json"
 _USER_MODS_FILE = "user_mods.json"
+_USER_SCAN_DIRS_FILE = "user_scan_dirs.json"
 
 
 def _validate_sync_netloc(netloc: str) -> None:
@@ -659,3 +663,122 @@ class CatalogManager:
             self._rebuild_merged()
         self._notify_listeners()
         return self.get_status()
+
+    def list_user_scan_dirs(self) -> list[str]:
+        """Return validated persisted standalone custom game scan folders."""
+        with self._lock:
+            return load_user_scan_dirs(data_dir=self._dir)
+
+    def set_user_scan_dirs(self, dirs: Sequence[str | pathlib.Path]) -> list[str]:
+        """Validate fail-closed and atomically persist standalone custom scan folders."""
+        with self._lock:
+            return save_user_scan_dirs(dirs, data_dir=self._dir)
+
+    def add_user_scan_dir(self, raw_dir: str | pathlib.Path) -> list[str]:
+        """Validate fail-closed and append a standalone custom game scan folder."""
+        with self._lock:
+            return add_user_scan_dir(raw_dir, data_dir=self._dir)
+
+    def remove_user_scan_dir(self, raw_dir: str | pathlib.Path) -> list[str]:
+        """Remove a persisted standalone custom game scan folder."""
+        with self._lock:
+            return remove_user_scan_dir(raw_dir, data_dir=self._dir)
+
+
+def _scan_dir_dedup_key(path_text: str) -> str:
+    return os.path.normcase(os.path.normpath(path_text)).rstrip("\\/")
+
+
+def _resolve_scan_dirs_root(data_dir: pathlib.Path | None) -> pathlib.Path:
+    return data_dir if data_dir is not None else default_catalogs_dir()
+
+
+def load_user_scan_dirs(data_dir: pathlib.Path | None = None) -> list[str]:
+    """Load persisted standalone custom game folders, filtering invalid paths fail-closed."""
+    root = _resolve_scan_dirs_root(data_dir)
+    if is_symlink_or_reparse(root) or has_symlink_or_mount_ancestor(root):
+        return []
+    raw = _read_local_json(root / _USER_SCAN_DIRS_FILE)
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        try:
+            resolved = str(validate_safe_scan_dir(item))
+        except ValueError:
+            continue
+        key = _scan_dir_dedup_key(resolved)
+        if key not in seen:
+            seen.add(key)
+            out.append(resolved)
+            if len(out) >= MAX_USER_SCAN_DIRS:
+                break
+    return out
+
+
+def save_user_scan_dirs(
+    dirs: Sequence[str | pathlib.Path],
+    data_dir: pathlib.Path | None = None,
+) -> list[str]:
+    """Validate all custom game folders fail-closed, dedupe, bound <= 32, and persist."""
+    if isinstance(dirs, (str, bytes, bytearray)):
+        raise ValueError("user_scan_dirs must be a sequence of directory paths")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in dirs:
+        resolved = str(validate_safe_scan_dir(item))
+        key = _scan_dir_dedup_key(resolved)
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(resolved)
+    if len(cleaned) > MAX_USER_SCAN_DIRS:
+        raise ValueError(f"Maximum of {MAX_USER_SCAN_DIRS} custom scan directories allowed")
+    root = _resolve_scan_dirs_root(data_dir)
+    refuse_symlink_or_reparse(root, label="user data directory")
+    _atomic_write_json(root / _USER_SCAN_DIRS_FILE, cleaned)
+    return cleaned
+
+
+def add_user_scan_dir(
+    raw_dir: str | pathlib.Path,
+    data_dir: pathlib.Path | None = None,
+) -> list[str]:
+    """Validate fail-closed and persist one standalone custom game scan directory."""
+    resolved = str(validate_safe_scan_dir(raw_dir))
+    current = load_user_scan_dirs(data_dir=data_dir)
+    key = _scan_dir_dedup_key(resolved)
+    if any(_scan_dir_dedup_key(existing) == key for existing in current):
+        return current
+    return save_user_scan_dirs([*current, resolved], data_dir=data_dir)
+
+
+def remove_user_scan_dir(
+    raw_dir: str | pathlib.Path,
+    data_dir: pathlib.Path | None = None,
+) -> list[str]:
+    """Remove a previously persisted custom game scan directory (even if deleted/unplugged)."""
+    if not isinstance(raw_dir, (str, pathlib.Path)) or not str(raw_dir).strip():
+        raise ValueError("Custom scan directory must be a non-empty path")
+    root = _resolve_scan_dirs_root(data_dir)
+    if is_symlink_or_reparse(root) or has_symlink_or_mount_ancestor(root):
+        raise ValueError("Refusing symlink or junction user data directory")
+    raw_list = _read_local_json(root / _USER_SCAN_DIRS_FILE)
+    stored = (
+        [item for item in raw_list if isinstance(item, str)]
+        if isinstance(raw_list, list)
+        else []
+    )
+    target_keys = {_scan_dir_dedup_key(str(raw_dir).strip())}
+    with contextlib.suppress(ValueError):
+        target_keys.add(_scan_dir_dedup_key(str(validate_safe_scan_dir(raw_dir))))
+    remaining_raw = [item for item in stored if _scan_dir_dedup_key(item) not in target_keys]
+    if len(remaining_raw) == len(stored):
+        raise KeyError("Custom scan directory not found")
+    valid_remaining: list[str] = []
+    for item in remaining_raw:
+        with contextlib.suppress(ValueError):
+            valid_remaining.append(str(validate_safe_scan_dir(item)))
+    return save_user_scan_dirs(valid_remaining, data_dir=root)

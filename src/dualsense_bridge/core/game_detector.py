@@ -26,6 +26,7 @@ PassthroughMode = Literal[
     "profile",
     "telemetry",
     "dsx_udp",
+    "dsu",
 ]
 _SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _SAFE_MOD_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -226,6 +227,8 @@ def _parse_passthrough_mode(raw: object) -> PassthroughMode:
         return "telemetry"
     if val == "dsx_udp":
         return "dsx_udp"
+    if val == "dsu":
+        return "dsu"
     return "profile"
 
 

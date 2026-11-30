@@ -175,9 +175,20 @@ class StagedModRecord:
     source_url: str
     requires_manual_exec: bool
     staged_at: float
+    version: str = ""
+    release_tag: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+def _clean_version_tag(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in raw):
+        return None
+    cleaned = raw.strip()
+    return cleaned[:64] if cleaned else None
 
 
 def sanitize_filename(name: str) -> str:
@@ -423,7 +434,7 @@ def _build_nexus_download_link_url(release_api_url: str, file_id: int) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, new_path, "", ""))
 
 
-def _choose_nexus_file(files_json: Any, mod_id: str) -> tuple[int, str]:
+def _select_nexus_file_entry(files_json: Any, mod_id: str) -> dict[str, Any]:
     if not isinstance(files_json, dict):
         raise ValueError(f"Invalid NexusMods files payload for {mod_id}")
     raw_files = files_json.get("files", [])
@@ -433,10 +444,116 @@ def _choose_nexus_file(files_json: Any, mod_id: str) -> tuple[int, str]:
     if not files_list:
         raise ValueError(f"No files returned by NexusMods API for {mod_id}")
     main_files = [f for f in files_list if f.get("category_name") == "MAIN"]
-    chosen = (main_files or files_list)[-1]
+    return (main_files or files_list)[-1]
+
+
+def _choose_nexus_file(files_json: Any, mod_id: str) -> tuple[int, str]:
+    chosen = _select_nexus_file_entry(files_json, mod_id)
     file_id = _parse_nexus_file_id(chosen, mod_id)
     filename = sanitize_filename(str(chosen.get("file_name") or f"{mod_id}.zip"))
     return file_id, filename
+
+
+def _extract_catalog_nexus_num_id(entry: ModCatalogEntry) -> str | None:
+    parts = urlsplit(entry.release_api_url).path.strip("/").split("/")
+    if (
+        len(parts) >= 6
+        and parts[0] == "v1"
+        and parts[1] == "games"
+        and parts[3] == "mods"
+        and parts[4].isascii()
+        and parts[4].isdigit()
+    ):
+        return parts[4]
+    page_parts = urlsplit(entry.page_url).path.strip("/").split("/")
+    if (
+        len(page_parts) >= 3
+        and page_parts[1] == "mods"
+        and page_parts[2].isascii()
+        and page_parts[2].isdigit()
+    ):
+        return page_parts[2]
+    return None
+
+
+def _disambiguate_nexus_candidates(
+    prefix_low: str, candidates: list[ModCatalogEntry]
+) -> str | None:
+    if len(candidates) == 1:
+        return candidates[0].id
+    matched: list[ModCatalogEntry] = []
+    for entry in candidates:
+        tokens = [
+            tok
+            for tok in re.split(r"[^a-z0-9]+", entry.name.lower())
+            if len(tok) >= 4 and tok not in ("dualsense", "nexusmods", "triggers", "adaptive")
+        ]
+        game_slug = urlsplit(entry.page_url).path.strip("/").split("/")[0].lower()
+        if (game_slug and game_slug in prefix_low) or any(t in prefix_low for t in tokens):
+            matched.append(entry)
+    return matched[0].id if len(matched) == 1 else None
+
+
+def _has_unsafe_nexus_chars(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or 0x80 <= cp <= 0x9F
+            or 0xD800 <= cp <= 0xDFFF
+            or cp in (0x2028, 0x2029, 0x200E, 0x200F, 0x061C)
+            or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+        ):
+            return True
+    return False
+
+
+def _is_nexus_tail_token(tok: str) -> bool:
+    if not tok or len(tok) > 16 or not tok.isascii():
+        return False
+    if tok.isdigit():
+        return True
+    starts_ver = tok[0].isdigit() or (len(tok) >= 2 and tok[0] in ("v", "V") and tok[1].isdigit())
+    if not starts_ver:
+        return False
+    return all(ch.isalnum() or ch in (".", "_") for ch in tok)
+
+
+def match_nexus_mod_id_from_filename(filename: str, catalog: ModCatalog) -> str | None:
+    """Match a NexusMods .zip archive filename (e.g. 'Name-660-1-2.zip') to a catalog mod_id."""
+    if not isinstance(filename, str) or not filename or len(filename) > 512:
+        return None
+    if _has_unsafe_nexus_chars(filename):
+        return None
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not base.lower().endswith(".zip"):
+        return None
+    parts = [p.strip() for p in base[:-4].split("-")]
+    if len(parts) < 2:
+        return None
+    tail_start = len(parts)
+    while tail_start > 0 and _is_nexus_tail_token(parts[tail_start - 1]):
+        tail_start -= 1
+    if tail_start < 1 or tail_start >= len(parts):
+        return None
+    prefix = "-".join(parts[:tail_start]).strip()
+    if not any(ch.isalnum() for ch in prefix):
+        return None
+    mod_num = parts[tail_start]
+    if not (1 <= len(mod_num) <= 12 and mod_num.isascii() and mod_num.isdigit()):
+        return None
+    by_num: dict[str, list[ModCatalogEntry]] = {}
+    for entry in catalog.list_entries(tier="nexusmods"):
+        num_id = _extract_catalog_nexus_num_id(entry)
+        if num_id is not None:
+            by_num.setdefault(num_id, []).append(entry)
+    if mod_num not in by_num:
+        return None
+    if any(tok != mod_num and tok in by_num for tok in parts[tail_start + 1 :]):
+        return None
+    return _disambiguate_nexus_candidates(prefix.lower(), by_num[mod_num])
 
 
 class ModDownloader:
@@ -541,7 +658,7 @@ class ModDownloader:
 
     async def _resolve_github_download(
         self, entry: ModCatalogEntry
-    ) -> tuple[str, str, str | None]:
+    ) -> tuple[str, str, str | None, str | None]:
         gh_headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT}
         _, meta_bytes = await self._fetch_allowlisted(
             entry.release_api_url, headers=gh_headers, max_bytes=2 * 1024 * 1024
@@ -556,11 +673,12 @@ class ModDownloader:
         expected_sha = await self._fetch_github_expected_sha(
             entry, primary, checksum_asset, raw_name, filename
         )
-        return filename, asset_url, expected_sha
+        release_tag = _clean_version_tag(release.get("tag_name"))
+        return filename, asset_url, expected_sha, release_tag
 
     async def _resolve_nexus_download(
         self, entry: ModCatalogEntry, nexus_api_key: str | None
-    ) -> tuple[str, str, str | None]:
+    ) -> tuple[str, str, str | None, str | None]:
         clean_key = _validate_nexus_api_key(entry, nexus_api_key)
         # Never log or persist nexus_api_key anywhere!
         nx_headers = {"apikey": clean_key, "User-Agent": USER_AGENT}
@@ -572,7 +690,10 @@ class ModDownloader:
             allow_nexus_api=True,
         )
         files_json = _parse_json_bytes(files_bytes, f"NexusMods files for {entry.id}")
-        file_id, filename = _choose_nexus_file(files_json, entry.id)
+        chosen = _select_nexus_file_entry(files_json, entry.id)
+        file_id = _parse_nexus_file_id(chosen, entry.id)
+        filename = sanitize_filename(str(chosen.get("file_name") or f"{entry.id}.zip"))
+        release_tag = _clean_version_tag(chosen.get("version") or chosen.get("mod_version"))
         link_url = _build_nexus_download_link_url(entry.release_api_url, file_id)
         _, dl_bytes = await self._fetch_allowlisted(
             link_url,
@@ -589,7 +710,7 @@ class ModDownloader:
             or "URI" not in links[0]
         ):
             raise ValueError("NexusMods API did not return a Premium download URI")
-        return filename, str(links[0]["URI"]), None
+        return filename, str(links[0]["URI"]), None, release_tag
 
     async def download_mod(
         self, mod_id: str, *, nexus_api_key: str | None = None
@@ -608,10 +729,10 @@ class ModDownloader:
         self, entry: ModCatalogEntry, *, nexus_api_key: str | None = None
     ) -> StagedModRecord:
         if entry.tier == "github_release":
-            filename, dl_url, expected_sha = await self._resolve_github_download(entry)
+            filename, dl_url, expected_sha, release_tag = await self._resolve_github_download(entry)
             allow_cdn = False
         else:
-            filename, dl_url, expected_sha = await self._resolve_nexus_download(
+            filename, dl_url, expected_sha, release_tag = await self._resolve_nexus_download(
                 entry, nexus_api_key
             )
             allow_cdn = True
@@ -638,6 +759,7 @@ class ModDownloader:
             content=content,
             expected_sha=expected_sha,
             source_url=final_url,
+            release_tag=release_tag,
         )
 
     def _verify_and_stage_artifact(
@@ -648,6 +770,7 @@ class ModDownloader:
         content: bytes,
         expected_sha: str | None,
         source_url: str,
+        release_tag: str | None = None,
     ) -> StagedModRecord:
         digest = hashlib.sha256(content).hexdigest()
         sha_verified: bool | None = None
@@ -665,6 +788,7 @@ class ModDownloader:
             expected_sha=expected_sha,
             sha_verified=sha_verified,
             source_url=source_url,
+            release_tag=release_tag,
         )
 
     def _resolve_staging_paths(
@@ -695,10 +819,12 @@ class ModDownloader:
         expected_sha: str | None,
         sha_verified: bool | None,
         source_url: str,
+        release_tag: str | None = None,
     ) -> StagedModRecord:
         safe_id = sanitize_mod_id(entry.id)
         safe_filename = sanitize_filename(filename)
         clean_source_url = strip_url_query_and_fragment(source_url)
+        resolved_version = release_tag or _clean_version_tag(entry.version) or ""
         with get_mod_stage_lock(safe_id):
             mod_dir, artifact_path = self._resolve_staging_paths(safe_id, safe_filename)
             atomic_write_bytes(artifact_path, content)
@@ -717,6 +843,8 @@ class ModDownloader:
                 source_url=clean_source_url,
                 requires_manual_exec=requires_manual,
                 staged_at=round(time.time(), 3),
+                version=resolved_version,
+                release_tag=release_tag,
             )
             try:
                 atomic_write_json(mod_dir / "stage_manifest.json", record.to_dict())
@@ -782,6 +910,7 @@ __all__ = [
     "atomic_write_json",
     "get_mod_stage_lock",
     "is_global_ip_address",
+    "match_nexus_mod_id_from_filename",
     "parse_github_asset_digest",
     "parse_sha256_manifest",
     "sanitize_filename",
