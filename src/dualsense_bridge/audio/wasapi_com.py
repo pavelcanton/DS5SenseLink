@@ -8,6 +8,7 @@ import ctypes
 import functools
 import logging
 import re
+import struct
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -622,16 +623,38 @@ def build_capture_float32_format(sample_rate: int = 48_000, channels: int = 2) -
     )
 
 
-def unpack_capture_float32_stereo(raw: bytes) -> list[tuple[float, float]]:
-    """Unpack interleaved 2-ch float32 loopback PCM into stereo float tuples."""
+_UNPACK_512_F32 = struct.Struct("<1024f")
+
+
+@functools.lru_cache(maxsize=32)
+def _get_f32_unpacker(n_floats: int) -> struct.Struct:
+    return struct.Struct(f"<{n_floats}f")
+
+
+def unpack_capture_float32_planar(
+    raw: bytes,
+) -> tuple[tuple[float, ...] | list[float], tuple[float, ...] | list[float]]:
+    """Unpack interleaved 2-ch float32 loopback PCM into planar (left, right) sequences."""
     usable = (len(raw) // 8) * 8
     if usable == 0:
-        return []
+        return (), ()
+    if usable == 4096:
+        vals = _UNPACK_512_F32.unpack_from(raw, 0)
+        return vals[0::2], vals[1::2]
+    if usable <= 16384:
+        vals = _get_f32_unpacker(usable // 4).unpack_from(raw, 0)
+        return vals[0::2], vals[1::2]
     arr = array.array("f")
     arr.frombytes(memoryview(raw)[:usable])
     if sys.byteorder != "little":
         arr.byteswap()
-    return list(zip(arr[0::2], arr[1::2], strict=True))
+    return arr[0::2].tolist(), arr[1::2].tolist()
+
+
+def unpack_capture_float32_stereo(raw: bytes) -> list[tuple[float, float]]:
+    """Unpack interleaved 2-ch float32 loopback PCM into stereo float tuples."""
+    left, right = unpack_capture_float32_planar(raw)
+    return list(zip(left, right, strict=True)) if left else []
 
 
 def _validate_capture_timeout_ms(timeout_ms: object) -> int:
@@ -684,6 +707,99 @@ def _drain_capture_packet(
     if _hr_failed(hr_rel):
         _raise_wasapi_hr(f"{label} ReleaseBuffer", hr_rel)
     return True
+
+
+def _drain_capture_packet_planar(
+    cap_ptr: int | None,
+    get_buf: Any,
+    rel_buf: Any,
+    out_l: list[float],
+    out_r: list[float],
+    *,
+    label: str,
+) -> bool:
+    if not cap_ptr:
+        return False
+    data_ptr, frames, flags = ctypes.c_void_p(), wintypes.UINT(0), wintypes.DWORD(0)
+    hr = int(
+        get_buf(
+            cap_ptr,
+            ctypes.byref(data_ptr),
+            ctypes.byref(frames),
+            ctypes.byref(flags),
+            None,
+            None,
+        )
+    )
+    if _hr_failed(hr):
+        _raise_wasapi_hr(f"{label} GetBuffer", hr)
+    if (hr & 0xFFFFFFFF) == AUDCLNT_S_BUFFER_EMPTY:
+        return False
+    hr_rel = 0
+    try:
+        n = int(frames.value)
+        if n > _MAX_CAPTURE_PACKET_FRAMES:
+            raise OSError(f"{label} GetBuffer returned corrupt frame count: {n}")
+        if n > 0:
+            if (int(flags.value) & AUDCLNT_BUFFERFLAGS_SILENT) != 0 or not data_ptr.value:
+                zeros = [0.0] * n
+                out_l.extend(zeros)
+                out_r.extend(zeros)
+            else:
+                pl, pr = unpack_capture_float32_planar(ctypes.string_at(data_ptr.value, n * 8))
+                out_l.extend(pl)
+                out_r.extend(pr)
+    finally:
+        hr_rel = int(rel_buf(cap_ptr, frames.value))
+    if _hr_failed(hr_rel):
+        _raise_wasapi_hr(f"{label} ReleaseBuffer", hr_rel)
+    return True
+
+
+def _read_capture_stereo_planar(
+    cap_ptr: int | None,
+    event: int | None,
+    k32: Any,
+    get_vtable: Callable[[], tuple[Any, Any, Any]],
+    *,
+    timeout_ms: object,
+    label: str,
+    next_pkt_label: str,
+) -> tuple[list[float], list[float]]:
+    safe_timeout = _validate_capture_timeout_ms(timeout_ms)
+    if not cap_ptr or not event or not k32:
+        return [], []
+    wait_rc = k32.WaitForSingleObject(event, safe_timeout)
+    if wait_rc is not None and (int(wait_rc) & 0xFFFFFFFF) == WAIT_FAILED:
+        raise WasapiDeviceInvalidatedError(
+            "WASAPI capture WaitForSingleObject failed (WAIT_FAILED)",
+            hresult=AUDCLNT_E_DEVICE_INVALIDATED,
+        )
+    get_next, get_buf, rel_buf = get_vtable()
+    out_l: list[float] = []
+    out_r: list[float] = []
+    pkt_len, packets, zero_streak = wintypes.UINT(0), 0, 0
+    while packets < _MAX_CAPTURE_PACKETS_PER_READ and len(out_l) < _MAX_CAPTURE_FRAMES_PER_READ:
+        hr_next = int(get_next(cap_ptr, ctypes.byref(pkt_len)))
+        if _hr_failed(hr_next):
+            _raise_wasapi_hr(next_pkt_label, hr_next)
+        pkt_n = int(pkt_len.value)
+        if pkt_n == 0:
+            break
+        if (
+            out_l
+            and pkt_n <= _MAX_CAPTURE_PACKET_FRAMES
+            and len(out_l) + pkt_n > _MAX_CAPTURE_FRAMES_PER_READ
+        ):
+            break
+        before = len(out_l)
+        if not _drain_capture_packet_planar(cap_ptr, get_buf, rel_buf, out_l, out_r, label=label):
+            break
+        packets += 1
+        zero_streak = (zero_streak + 1) if len(out_l) == before else 0
+        if zero_streak >= _MAX_CONSECUTIVE_ZERO_FRAME_PACKETS:
+            break
+    return out_l, out_r
 
 
 def _read_capture_stereo_frames(

@@ -15,6 +15,7 @@ import array
 import ctypes
 import logging
 import math
+import struct
 import sys
 import threading
 from ctypes import wintypes
@@ -83,6 +84,7 @@ from dualsense_bridge.audio.wasapi_com import (
     _load_ole32,
     _raise_wasapi_hr,
     _read_capture_stereo_frames,
+    _read_capture_stereo_planar,
     _vtable_func,
     build_capture_float32_format,
     com_release,
@@ -98,6 +100,10 @@ from dualsense_bridge.audio.wasapi_com import (
 logger = logging.getLogger(__name__)
 
 
+_PACK_512X4_F32 = struct.Struct("<2048f")
+_PACK_512X4_I16 = struct.Struct("<2048h")
+
+
 def _clamp_f32(value: float) -> float:
     if not math.isfinite(value):
         return 0.0
@@ -111,28 +117,19 @@ def _clamp_i16(value: float) -> int:
     return max(-32768, min(32767, round(clamped * 32767.0)))
 
 
-def _pack_f32_slice(
-    frames: list[tuple[float, float]], idx: int, gain: float
-) -> array.array[float]:
-    isfinite = math.isfinite
-    if gain == 1.0:
-        return array.array(
-            "f",
-            (
-                (1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) if isfinite(s) else 0.0
-                for s in (f[idx] for f in frames)
-            ),
-        )
-    return array.array(
-        "f",
-        (
-            1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)
-            for v in (
-                (s * gain) if isfinite(s) else 0.0
-                for s in (f[idx] for f in frames)
-            )
-        ),
-    )
+def pack_render_planar_f32_vcm_only(
+    vcm_l: list[float], vcm_r: list[float], ch: int
+) -> bytes:
+    """Fast zero-tuple 4+ch float32 render packer for speaker_gain == 0.0."""
+    n_frames = min(len(vcm_l), len(vcm_r))
+    if n_frames == 0:
+        return b""
+    out_f = array.array("f", bytes(n_frames * ch * 4))
+    out_f[2::ch] = array.array("f", vcm_l if len(vcm_l) == n_frames else vcm_l[:n_frames])
+    out_f[3::ch] = array.array("f", vcm_r if len(vcm_r) == n_frames else vcm_r[:n_frames])
+    if sys.byteorder != "little":
+        out_f.byteswap()
+    return out_f.tobytes()
 
 
 def _pack_render_float32(
@@ -142,45 +139,51 @@ def _pack_render_float32(
     ch: int,
     gain: float,
 ) -> bytes:
-    out_f = array.array("f")
-    out_f.frombytes(b"\x00" * (n_frames * ch * 4))
+    total = n_frames * ch
+    isf = math.isfinite
     vcm_slice = vcm_frames if len(vcm_frames) == n_frames else vcm_frames[:n_frames]
-    if gain != 0.0:
-        st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
-        out_f[0::ch] = _pack_f32_slice(st_slice, 0, gain)
-        out_f[1::ch] = _pack_f32_slice(st_slice, 1, gain)
-    out_f[2::ch] = _pack_f32_slice(vcm_slice, 0, 1.0)
-    out_f[3::ch] = _pack_f32_slice(vcm_slice, 1, 1.0)
+    if gain == 0.0:
+        out_f = array.array("f")
+        out_f.frombytes(bytes(total * 4))
+        vcm_l: list[float] = []
+        vcm_r: list[float] = []
+        app_l, app_r = vcm_l.append, vcm_r.append
+        for vl, vr in vcm_slice:
+            if not (-1.0 <= vl <= 1.0):
+                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            if not (-1.0 <= vr <= 1.0):
+                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            app_l(vl)
+            app_r(vr)
+        out_f[2::ch] = array.array("f", vcm_l)
+        out_f[3::ch] = array.array("f", vcm_r)
+        if sys.byteorder != "little":
+            out_f.byteswap()
+        return out_f.tobytes()
+    buf = [0.0] * total
+    st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
+    idx = 0
+    for (sl, sr), (vl, vr) in zip(st_slice, vcm_slice, strict=True):
+        ul, ur = sl * gain, sr * gain
+        if not (-1.0 <= ul <= 1.0):
+            ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
+        if not (-1.0 <= ur <= 1.0):
+            ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
+        if not (-1.0 <= vl <= 1.0):
+            vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+        if not (-1.0 <= vr <= 1.0):
+            vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+        buf[idx] = ul
+        buf[idx + 1] = ur
+        buf[idx + 2] = vl
+        buf[idx + 3] = vr
+        idx += ch
+    if total == 2048:
+        return _PACK_512X4_F32.pack(*buf)
+    out_f = array.array("f", buf)
     if sys.byteorder != "little":
         out_f.byteswap()
     return out_f.tobytes()
-
-
-def _pack_i16_slice(
-    frames: list[tuple[float, float]], idx: int, gain: float
-) -> array.array[int]:
-    isfinite = math.isfinite
-    rnd = round
-    if gain == 1.0:
-        return array.array(
-            "h",
-            (
-                rnd((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * 32767.0)
-                if isfinite(s)
-                else 0
-                for s in (f[idx] for f in frames)
-            ),
-        )
-    return array.array(
-        "h",
-        (
-            rnd((1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)) * 32767.0)
-            for v in (
-                (s * gain) if isfinite(s) else 0.0
-                for s in (f[idx] for f in frames)
-            )
-        ),
-    )
 
 
 def _pack_render_pcm16(
@@ -190,15 +193,38 @@ def _pack_render_pcm16(
     ch: int,
     gain: float,
 ) -> bytes:
-    out_h = array.array("h")
-    out_h.frombytes(b"\x00" * (n_frames * ch * 2))
+    total = n_frames * ch
+    buf = [0] * total
+    isf, rnd = math.isfinite, round
     vcm_slice = vcm_frames if len(vcm_frames) == n_frames else vcm_frames[:n_frames]
-    if gain != 0.0:
+    if gain == 0.0:
+        idx = 2
+        for vl, vr in vcm_slice:
+            if not (-1.0 <= vl <= 1.0):
+                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            if not (-1.0 <= vr <= 1.0):
+                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            buf[idx], buf[idx + 1] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+            idx += ch
+    else:
         st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
-        out_h[0::ch] = _pack_i16_slice(st_slice, 0, gain)
-        out_h[1::ch] = _pack_i16_slice(st_slice, 1, gain)
-    out_h[2::ch] = _pack_i16_slice(vcm_slice, 0, 1.0)
-    out_h[3::ch] = _pack_i16_slice(vcm_slice, 1, 1.0)
+        idx = 0
+        for (sl, sr), (vl, vr) in zip(st_slice, vcm_slice, strict=True):
+            ul, ur = sl * gain, sr * gain
+            if not (-1.0 <= ul <= 1.0):
+                ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
+            if not (-1.0 <= ur <= 1.0):
+                ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
+            if not (-1.0 <= vl <= 1.0):
+                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            if not (-1.0 <= vr <= 1.0):
+                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            buf[idx], buf[idx + 1] = rnd(ul * 32767.0), rnd(ur * 32767.0)
+            buf[idx + 2], buf[idx + 3] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+            idx += ch
+    if total == 2048:
+        return _PACK_512X4_I16.pack(*buf)
+    out_h = array.array("h", buf)
     if sys.byteorder != "little":
         out_h.byteswap()
     return out_h.tobytes()
@@ -396,6 +422,19 @@ class Win32WasapiLoopbackCapture:
             self._bind_capture_vtable()
         return self._fn_get_next, self._fn_get_buf, self._fn_rel_buf
 
+    def read_stereo_planar(
+        self, timeout_ms: int = CAPTURE_WAIT_TIMEOUT_MS
+    ) -> tuple[list[float], list[float]]:
+        return _read_capture_stereo_planar(
+            self._capture,
+            self._event,
+            self._k32,
+            self._ensure_capture_vtable,
+            timeout_ms=timeout_ms,
+            label="WASAPI loopback",
+            next_pkt_label="WASAPI GetNextPacketSize",
+        )
+
     def read_stereo_frames(
         self, timeout_ms: int = CAPTURE_WAIT_TIMEOUT_MS
     ) -> list[tuple[float, float]]:
@@ -578,6 +617,43 @@ class Win32WasapiDualSenseRender:
         except BaseException:
             self.close()
             raise
+
+    def write_frames_planar(self, vcm_l: list[float], vcm_r: list[float]) -> int:
+        """Zero-tuple float32 VCM-only write path (speaker_gain == 0.0)."""
+        if (
+            not self._client
+            or not self._render
+            or self._fmt is None
+            or self._fmt.sample_format != "float32"
+            or not vcm_l
+        ):
+            return 0
+        if self._fn_get_pad is None or self._fn_get_buf is None or self._fn_rel_buf is None:
+            self._bind_render_vtable()
+        padding = wintypes.UINT(0)
+        hr_pad = int(self._fn_get_pad(self._client, ctypes.byref(padding)))
+        if _hr_failed(hr_pad):
+            _raise_wasapi_hr("DualSense GetCurrentPadding", hr_pad)
+        avail = max(0, self._buf_frames - int(padding.value))
+        to_write = min(avail, len(vcm_l), len(vcm_r))
+        if to_write <= 0:
+            return 0
+        data_ptr = ctypes.c_void_p()
+        hr_buf = int(self._fn_get_buf(self._render, to_write, ctypes.byref(data_ptr)))
+        if _hr_failed(hr_buf) or not data_ptr.value:
+            _raise_wasapi_hr("DualSense render GetBuffer", hr_buf)
+        written, hr_rel = 0, 0
+        try:
+            payload = pack_render_planar_f32_vcm_only(
+                vcm_l[:to_write], vcm_r[:to_write], self._fmt.channels
+            )
+            ctypes.memmove(data_ptr.value, payload, len(payload))
+            written = to_write
+        finally:
+            hr_rel = int(self._fn_rel_buf(self._render, written, 0))
+        if _hr_failed(hr_rel):
+            _raise_wasapi_hr("DualSense render ReleaseBuffer", hr_rel)
+        return to_write
 
     def write_frames(
         self,

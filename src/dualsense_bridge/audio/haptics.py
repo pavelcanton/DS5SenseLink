@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import array
+import logging
 import math
+import operator
 import struct
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -14,6 +17,10 @@ from dualsense_bridge.audio.dsp import BiquadFilter
 from dualsense_bridge.protocol.constants import (
     USB_AUDIO_SAMPLE_RATE,
 )
+
+logger = logging.getLogger(__name__)
+_Stereo = list[tuple[float, float]]
+_VcmPostMixer = Callable[[_Stereo], _Stereo]
 
 HapticsMode = Literal["standard", "transient_center_duck"]
 _VALID_HAPTICS_MODES: frozenset[str] = frozenset({"standard", "transient_center_duck"})
@@ -32,6 +39,8 @@ _MAX_HAPTICS_SAMPLE_RATE: int = 768_000
 _MAX_HAPTICS_AUX_GAIN: float = 16.0
 _MAX_RUMBLE_GAIN: float = 1e100
 _BT_TLV_STRUCT = struct.Struct("<64b")
+_PACK_512X4_I16 = struct.Struct("<2048h")
+_RumbleOsc = tuple[float, float, float, float, float, float, float, float, float, float]
 
 
 def _build_resample_16_to_15_table() -> tuple[tuple[int, int, float], ...]:
@@ -176,6 +185,33 @@ class RumbleToVcmSynthesizer:
         self._phase_heavy = 0.0
         self._phase_light = 0.0
 
+    def _prepare_osc(
+        self, num_frames: int, left_motor: int, right_motor: int, gain: float
+    ) -> _RumbleOsc | None:
+        safe_gain = _sanitize_rumble_gain(gain)
+        amp_heavy = (_sanitize_motor("left_motor", left_motor) / 255.0) * safe_gain
+        amp_light = (_sanitize_motor("right_motor", right_motor) / 255.0) * safe_gain
+        two_pi = 2.0 * math.pi
+        inc_h = two_pi * HEAVY_RUMBLE_HZ / self._sample_rate
+        inc_l = two_pi * LIGHT_RUMBLE_HZ / self._sample_rate
+        ph_h, ph_l = self._phase_heavy, self._phase_light
+        self._phase_heavy = (ph_h + num_frames * inc_h) % two_pi
+        self._phase_light = (ph_l + num_frames * inc_l) % two_pi
+        if amp_heavy == 0.0 and amp_light == 0.0:
+            return None
+        return (
+            amp_heavy,
+            amp_light,
+            math.sin(ph_h),
+            math.cos(ph_h),
+            math.sin(inc_h),
+            math.cos(inc_h),
+            math.sin(ph_l),
+            math.cos(ph_l),
+            math.sin(inc_l),
+            math.cos(inc_l),
+        )
+
     def synthesize(
         self,
         num_frames: int,
@@ -190,37 +226,34 @@ class RumbleToVcmSynthesizer:
             raise ValueError(f"num_frames must be an int, got {type(num_frames).__name__}")
         if num_frames <= 0:
             return []
-        safe_gain = _sanitize_rumble_gain(gain)
-        amp_heavy = (_sanitize_motor("left_motor", left_motor) / 255.0) * safe_gain
-        amp_light = (_sanitize_motor("right_motor", right_motor) / 255.0) * safe_gain
-        two_pi = 2.0 * math.pi
-        inc_h = two_pi * HEAVY_RUMBLE_HZ / self._sample_rate
-        inc_l = two_pi * LIGHT_RUMBLE_HZ / self._sample_rate
-        ph_h, ph_l = self._phase_heavy, self._phase_light
-        self._phase_heavy = (ph_h + num_frames * inc_h) % two_pi
-        self._phase_light = (ph_l + num_frames * inc_l) % two_pi
-        if amp_heavy == 0.0 and amp_light == 0.0:
+        osc = self._prepare_osc(num_frames, left_motor, right_motor, gain)
+        if osc is None:
             return [(0.0, 0.0)] * num_frames
-
-        sh, ch = math.sin(ph_h), math.cos(ph_h)
-        sl, cl = math.sin(ph_l), math.cos(ph_l)
-        dsh, dch = math.sin(inc_h), math.cos(inc_h)
-        dsl, dcl = math.sin(inc_l), math.cos(inc_l)
+        amp_heavy, amp_light, sh, ch, dsh, dch, sl, cl, dsl, dcl = osc
         tanh, df = math.tanh, _DENORMAL_FLUSH
-
         frames: list[tuple[float, float]] = []
         append_f = frames.append
         for _ in range(num_frames):
-            heavy = sh * amp_heavy
-            light = sl * amp_light
-            lv = heavy * 0.90 + light * 0.25
-            rv = heavy * 0.35 + light * 0.90
+            heavy, light = sh * amp_heavy, sl * amp_light
+            lv, rv = heavy * 0.90 + light * 0.25, heavy * 0.35 + light * 0.90
             if soft_clip:
                 lv, rv = tanh(lv), tanh(rv)
             append_f((0.0 if -df < lv < df else lv, 0.0 if -df < rv < df else rv))
             sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
             sl, cl = sl * dcl + cl * dsl, cl * dcl - sl * dsl
         return frames
+
+
+def _guard_biquad_ovf(
+    yl: float, lz1: float, lz2: float, yr: float, rz1: float, rz2: float, sb: float
+) -> tuple[float, float, float, float, float, float, bool]:
+    if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
+        yl = lz1 = lz2 = 0.0
+    if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
+        yr = rz1 = rz2 = 0.0
+    still = not (-1e50 < lz1 < 1e50 and -1e50 < lz2 < 1e50
+                 and -1e50 < rz1 < 1e50 and -1e50 < rz2 < 1e50)
+    return yl, lz1, lz2, yr, rz1, rz2, still
 
 
 class AudioToHapticsProcessor:
@@ -254,78 +287,97 @@ class AudioToHapticsProcessor:
         self._env_fast = 0.0
         self._env_slow = 0.0
 
-    def _duck_and_envelope(
-        self, stereo_frames: Sequence[tuple[float, float]]
-    ) -> tuple[list[tuple[float, float]], list[float]]:
+    def _run_fused_planar(
+        self, in_l: Sequence[float], in_r: Sequence[float], osc: _RumbleOsc | None
+    ) -> tuple[list[float], list[float]]:
+        cfg = self._config
+        is_duck, has_osc = cfg.haptics_mode == "transient_center_duck", osc is not None
+        dk, boost, gain = 1.0 - cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain
         ef, es, af, as_ = self._env_fast, self._env_slow, self._alpha_fast, self._alpha_slow
-        dk = 1.0 - self._config.center_duck_strength
-        boost, gain = self._config.transient_boost, self._config.haptics_gain
-        isf, sb, df = math.isfinite, _STATE_SAFE_BOUND, _DENORMAL_FLUSH
-        ducked: list[tuple[float, float]] = []
-        gains: list[float] = []
-        append_d, append_g = ducked.append, gains.append
-        for rl, rr in stereo_frames:
-            il = (1.0 if rl > 1.0 else -1.0 if rl < -1.0 else rl) if isf(rl) else 0.0
-            ir = (1.0 if rr > 1.0 else -1.0 if rr < -1.0 else rr) if isf(rr) else 0.0
-            dm, side = 0.5 * (il + ir) * dk, 0.5 * (il - ir)
-            dl, dr = dm + side, dm - side
-            al, ar = (-dl if dl < 0.0 else dl), (-dr if dr < 0.0 else dr)
-            energy = al if al >= ar else ar
-            ef, es = ef + af * (energy - ef), es + as_ * (energy - es)
-            if not (-sb < ef < sb and -sb < es < sb):
-                ef = es = 0.0
-            ef, es = (0.0 if -df < ef < df else ef), (0.0 if -df < es < df else es)
-            tr = ef - es
-            t4 = tr * 4.0
-            append_d((dl, dr))
-            append_g(gain * (1.0 + boost * (2.0 if t4 > 2.0 else t4)) if tr > 0.0 else gain)
-        self._env_fast, self._env_slow = ef, es
-        return ducked, gains
+        lb0, lb1, lb2, la1, la2 = self._lpf_left.coefficients
+        rb0, rb1, rb2, ra1, ra2 = self._lpf_right.coefficients
+        lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
+        chk_ovf = not (-1e50 < lz1 < 1e50 and -1e50 < lz2 < 1e50
+                       and -1e50 < rz1 < 1e50 and -1e50 < rz2 < 1e50)
+        amp_h, amp_l, sh, ch, dsh, dch, sl, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
+        isf, sb, df, eg = math.isfinite, _STATE_SAFE_BOUND, _DENORMAL_FLUSH, gain
+        pre_l, pre_r = list[float](), list[float]()
+        app_l, app_r = pre_l.append, pre_r.append
+        for rl, rr in zip(in_l, in_r, strict=False):
+            if not (-1.0 <= rl <= 1.0):
+                rl = (1.0 if rl > 1.0 else -1.0) if isf(rl) else 0.0
+            if not (-1.0 <= rr <= 1.0):
+                rr = (1.0 if rr > 1.0 else -1.0) if isf(rr) else 0.0
+            if is_duck:
+                dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
+                rl, rr = dm + side, dm - side
+                al, ar = (-rl if rl < 0.0 else rl), (-rr if rr < 0.0 else rr)
+                en = al if al >= ar else ar
+                ef, es = ef + af * (en - ef), es + as_ * (en - es)
+                if not (-sb < ef < sb and -sb < es < sb):
+                    ef = es = 0.0
+                tr = (ef - es) * 4.0
+                eg = gain * (1.0 + boost * (2.0 if tr > 2.0 else tr)) if tr > 0.0 else gain
+            yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
+            lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
+            rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
+            if chk_ovf:
+                yl, lz1, lz2, yr, rz1, rz2, chk_ovf = _guard_biquad_ovf(
+                    yl, lz1, lz2, yr, rz1, rz2, sb
+                )
+            if has_osc:
+                hv, lt = sh * amp_h, sl * amp_l
+                vl, vr = yl * eg + hv * 0.9 + lt * 0.25, yr * eg + hv * 0.35 + lt * 0.9
+                sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
+                sl, cl = sl * dcl + cl * dsl, cl * dcl - sl * dsl
+            else:
+                vl, vr = yl * eg, yr * eg
+            app_l(0.0 if -df < vl < df else vl)
+            app_r(0.0 if -df < vr < df else vr)
+        self._commit_fused_state(lz1, lz2, rz1, rz2, ef, es)
+        return list(map(math.tanh, pre_l)), list(map(math.tanh, pre_r))
 
-    def _saturate_const_gain(
+    def _commit_fused_state(
+        self, lz1: float, lz2: float, rz1: float, rz2: float, ef: float, es: float
+    ) -> None:
+        df = _DENORMAL_FLUSH
+        self._lpf_left.set_state(0.0 if -df < lz1 < df else lz1, 0.0 if -df < lz2 < df else lz2)
+        self._lpf_right.set_state(0.0 if -df < rz1 < df else rz1, 0.0 if -df < rz2 < df else rz2)
+        self._env_fast = 0.0 if -df < ef < df else ef
+        self._env_slow = 0.0 if -df < es < df else es
+
+    def process_to_vcm_planar(
         self,
-        filtered: list[tuple[float, float]],
-        rumble_frames: list[tuple[float, float]] | None,
-    ) -> list[tuple[float, float]]:
-        gain, tanh, df = self._config.haptics_gain, math.tanh, _DENORMAL_FLUSH
-        if rumble_frames is None:
-            return [
-                (
-                    0.0 if -df < (vl := tanh(yl * gain)) < df else vl,
-                    0.0 if -df < (vr := tanh(yr * gain)) < df else vr,
-                )
-                for yl, yr in filtered
-            ]
-        return [
-            (
-                0.0 if -df < (vl := tanh(yl * gain + rl)) < df else vl,
-                0.0 if -df < (vr := tanh(yr * gain + rr)) < df else vr,
+        in_l: Sequence[float],
+        in_r: Sequence[float],
+        *,
+        rumble_left: int = 0,
+        rumble_right: int = 0,
+    ) -> tuple[list[float], list[float]]:
+        """Extract planar VCM (left, right) float lists from planar stereo audio + rumble."""
+        n = len(in_l)
+        if n != len(in_r):
+            raise ValueError(f"in_l ({n}) and in_r ({len(in_r)}) must have equal length")
+        if n == 0:
+            return [], []
+        l_mot = _sanitize_motor("rumble_left", rumble_left)
+        r_mot = _sanitize_motor("rumble_right", rumble_right)
+        has_rumble = self._config.rumble_to_vcm_enabled and (l_mot > 0.0 or r_mot > 0.0)
+        if not self._config.audio_to_haptics_enabled:
+            if not has_rumble:
+                return [0.0] * n, [0.0] * n
+            pairs = self._rumble_synth.synthesize(
+                n, rumble_left, rumble_right, self._config.rumble_vcm_gain
             )
-            for (yl, yr), (rl, rr) in zip(filtered, rumble_frames, strict=True)
-        ]
-
-    @staticmethod
-    def _saturate_var_gain(
-        filtered: list[tuple[float, float]],
-        gains: list[float],
-        rumble_frames: list[tuple[float, float]] | None,
-    ) -> list[tuple[float, float]]:
-        tanh, df = math.tanh, _DENORMAL_FLUSH
-        if rumble_frames is None:
-            return [
-                (
-                    0.0 if -df < (vl := tanh(yl * eg)) < df else vl,
-                    0.0 if -df < (vr := tanh(yr * eg)) < df else vr,
-                )
-                for (yl, yr), eg in zip(filtered, gains, strict=True)
-            ]
-        return [
-            (
-                0.0 if -df < (vl := tanh(yl * eg + rl)) < df else vl,
-                0.0 if -df < (vr := tanh(yr * eg + rr)) < df else vr,
+            return [p[0] for p in pairs], [p[1] for p in pairs]
+        osc = (
+            self._rumble_synth._prepare_osc(
+                n, rumble_left, rumble_right, self._config.rumble_vcm_gain
             )
-            for (yl, yr), eg, (rl, rr) in zip(filtered, gains, rumble_frames, strict=True)
-        ]
+            if has_rumble
+            else None
+        )
+        return self._run_fused_planar(in_l, in_r, osc)
 
     def process_to_vcm_stereo(
         self,
@@ -335,31 +387,13 @@ class AudioToHapticsProcessor:
         rumble_right: int = 0,
     ) -> list[tuple[float, float]]:
         """Extract VCM L/R float frames from stereo audio plus optional Rumble-to-VCM mix."""
-        n = len(stereo_frames)
-        if n == 0:
+        if not stereo_frames:
             return []
-        l_mot = _sanitize_motor("rumble_left", rumble_left)
-        r_mot = _sanitize_motor("rumble_right", rumble_right)
-        has_rumble = self._config.rumble_to_vcm_enabled and (l_mot > 0.0 or r_mot > 0.0)
-        if not self._config.audio_to_haptics_enabled:
-            if not has_rumble:
-                return [(0.0, 0.0)] * n
-            return self._rumble_synth.synthesize(
-                n, rumble_left, rumble_right, self._config.rumble_vcm_gain
-            )
-        rumble_frames = (
-            self._rumble_synth.synthesize(
-                n, rumble_left, rumble_right, self._config.rumble_vcm_gain, soft_clip=False
-            )
-            if has_rumble
-            else None
+        in_l, in_r = zip(*stereo_frames, strict=True)
+        out_l, out_r = self.process_to_vcm_planar(
+            in_l, in_r, rumble_left=rumble_left, rumble_right=rumble_right
         )
-        if self._config.haptics_mode == "transient_center_duck":
-            ducked, gains = self._duck_and_envelope(stereo_frames)
-            filtered = BiquadFilter.filter_stereo_pair(self._lpf_left, self._lpf_right, ducked)
-            return self._saturate_var_gain(filtered, gains, rumble_frames)
-        filtered = BiquadFilter.filter_stereo_pair(self._lpf_left, self._lpf_right, stereo_frames)
-        return self._saturate_const_gain(filtered, rumble_frames)
+        return list(zip(out_l, out_r, strict=True))
 
     def process_to_vcm_and_4ch_pcm16(
         self,
@@ -389,33 +423,6 @@ class AudioToHapticsProcessor:
         return pcm
 
 
-def _pack_i16_channel(
-    frames: Sequence[tuple[float, float]], idx: int, gain: float
-) -> array.array[int]:
-    isfinite = math.isfinite
-    rnd = round
-    if gain == 1.0:
-        return array.array(
-            "h",
-            (
-                rnd((1.0 if s > 1.0 else (-1.0 if s < -1.0 else s)) * 32767.0)
-                if isfinite(s)
-                else 0
-                for s in (f[idx] for f in frames)
-            ),
-        )
-    return array.array(
-        "h",
-        (
-            rnd((1.0 if v > 1.0 else (-1.0 if v < -1.0 else v)) * 32767.0)
-            for v in (
-                (s * gain) if isfinite(s) else 0.0
-                for s in (f[idx] for f in frames)
-            )
-        ),
-    )
-
-
 def pack_4ch_pcm16(
     stereo_frames: Sequence[tuple[float, float]],
     vcm_frames: Sequence[tuple[float, float]],
@@ -441,13 +448,35 @@ def pack_4ch_pcm16(
     if n == 0:
         return b""
     gain = gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
-    out_h = array.array("h")
-    out_h.frombytes(b"\x00" * (n * 8))
-    if gain != 0.0:
-        out_h[0::4] = _pack_i16_channel(stereo_frames, 0, gain)
-        out_h[1::4] = _pack_i16_channel(stereo_frames, 1, gain)
-    out_h[2::4] = _pack_i16_channel(vcm_frames, 0, 1.0)
-    out_h[3::4] = _pack_i16_channel(vcm_frames, 1, 1.0)
+    buf = [0] * (n * 4)
+    isf, rnd = math.isfinite, round
+    if gain == 0.0:
+        idx = 2
+        for vl, vr in vcm_frames:
+            if not (-1.0 <= vl <= 1.0):
+                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            if not (-1.0 <= vr <= 1.0):
+                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            buf[idx], buf[idx + 1] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+            idx += 4
+    else:
+        idx = 0
+        for (sl, sr), (vl, vr) in zip(stereo_frames, vcm_frames, strict=True):
+            ul, ur = sl * gain, sr * gain
+            if not (-1.0 <= ul <= 1.0):
+                ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
+            if not (-1.0 <= ur <= 1.0):
+                ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
+            if not (-1.0 <= vl <= 1.0):
+                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            if not (-1.0 <= vr <= 1.0):
+                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            buf[idx], buf[idx + 1] = rnd(ul * 32767.0), rnd(ur * 32767.0)
+            buf[idx + 2], buf[idx + 3] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+            idx += 4
+    if n == 512:
+        return _PACK_512X4_I16.pack(*buf)
+    out_h = array.array("h", buf)
     if sys.byteorder != "little":
         out_h.byteswap()
     return out_h.tobytes()
@@ -463,17 +492,20 @@ def encode_bt_haptics_tlv(vcm_stereo_48k: Sequence[tuple[float, float]]) -> byte
         )
     vals: list[int] = []
     append_v = vals.append
-    isfinite = math.isfinite
-    rnd = round
-    inv_dec = 1.0 / BT_HAPTICS_DECIMATION
+    isf, rnd = math.isfinite, round
+    scale = 127.0 / BT_HAPTICS_DECIMATION
     for start in range(0, expected_frames, BT_HAPTICS_DECIMATION):
         sum_l = 0.0
         sum_r = 0.0
         for lv, rv in vcm_stereo_48k[start : start + BT_HAPTICS_DECIMATION]:
-            sum_l += (1.0 if lv > 1.0 else (-1.0 if lv < -1.0 else lv)) if isfinite(lv) else 0.0
-            sum_r += (1.0 if rv > 1.0 else (-1.0 if rv < -1.0 else rv)) if isfinite(rv) else 0.0
-        append_v(rnd(sum_l * inv_dec * 127.0))
-        append_v(rnd(sum_r * inv_dec * 127.0))
+            if not (-1.0 <= lv <= 1.0):
+                lv = (1.0 if lv > 1.0 else -1.0) if isf(lv) else 0.0
+            if not (-1.0 <= rv <= 1.0):
+                rv = (1.0 if rv > 1.0 else -1.0) if isf(rv) else 0.0
+            sum_l += lv
+            sum_r += rv
+        append_v(rnd(sum_l * scale))
+        append_v(rnd(sum_r * scale))
     return _BT_TLV_STRUCT.pack(*vals)
 
 
@@ -481,25 +513,52 @@ def _compute_rms_peak(frames: Sequence[tuple[float, float]]) -> tuple[float, flo
     n = len(frames)
     if n == 0:
         return 0.0, 0.0, 0.0, 0.0
-    sum_l = sum_r = peak_l = peak_r = 0.0
-    isfinite = math.isfinite
-    for raw_l, raw_r in frames:
-        lv = (1.0 if raw_l > 1.0 else (-1.0 if raw_l < -1.0 else raw_l)) if isfinite(raw_l) else 0.0
-        rv = (1.0 if raw_r > 1.0 else (-1.0 if raw_r < -1.0 else raw_r)) if isfinite(raw_r) else 0.0
-        al = -lv if lv < 0.0 else lv
-        ar = -rv if rv < 0.0 else rv
-        sum_l += lv * lv
-        sum_r += rv * rv
-        if al > peak_l:
-            peak_l = al
-        if ar > peak_r:
-            peak_r = ar
+    sum_l = sum_r = max_l2 = max_r2 = 0.0
+    isf = math.isfinite
+    for lv, rv in frames:
+        if not (-1.0 <= lv <= 1.0):
+            lv = (1.0 if lv > 1.0 else -1.0) if isf(lv) else 0.0
+        if not (-1.0 <= rv <= 1.0):
+            rv = (1.0 if rv > 1.0 else -1.0) if isf(rv) else 0.0
+        l2 = lv * lv
+        r2 = rv * rv
+        sum_l += l2
+        sum_r += r2
+        if l2 > max_l2:
+            max_l2 = l2
+        if r2 > max_r2:
+            max_r2 = r2
+    sqrt = math.sqrt
     return (
-        round(math.sqrt(sum_l / n), 4),
-        round(math.sqrt(sum_r / n), 4),
-        round(peak_l, 4),
-        round(peak_r, 4),
+        round(sqrt(sum_l / n), 4),
+        round(sqrt(sum_r / n), 4),
+        round(sqrt(max_l2), 4),
+        round(sqrt(max_r2), 4),
     )
+
+
+def _compute_rms_peak_planar(
+    left: Sequence[float], right: Sequence[float]
+) -> tuple[float, float, float, float]:
+    n = len(left)
+    if n == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    mul = operator.mul
+    lo_l, hi_l = min(left), max(left)
+    lo_r, hi_r = min(right), max(right)
+    if lo_l >= -1.0 and hi_l <= 1.0 and lo_r >= -1.0 and hi_r <= 1.0:
+        sum_l = sum(map(mul, left, left))
+        sum_r = sum(map(mul, right, right))
+        peak_l = hi_l if hi_l >= -lo_l else -lo_l
+        peak_r = hi_r if hi_r >= -lo_r else -lo_r
+        if math.isfinite(sum_l) and math.isfinite(sum_r):
+            return (
+                round(math.sqrt(sum_l / n), 4),
+                round(math.sqrt(sum_r / n), 4),
+                round(peak_l, 4),
+                round(peak_r, 4),
+            )
+    return _compute_rms_peak(list(zip(left, right, strict=True)))
 
 
 def _clamp_unit_sample(value: float) -> float:
@@ -514,15 +573,17 @@ def resample_16_to_15(
     """Linearly resample 512 stereo frames to 480 stereo frames (exact 16:15 = 512/480 grid)."""
     if len(stereo_512) != 512:
         raise ValueError(f"resample_16_to_15 expects exactly 512 frames, got {len(stereo_512)}")
-    isfinite = math.isfinite
-    clean_l = [
-        (1.0 if lv > 1.0 else (-1.0 if lv < -1.0 else lv)) if isfinite(lv) else 0.0
-        for lv, _ in stereo_512
-    ]
-    clean_r = [
-        (1.0 if rv > 1.0 else (-1.0 if rv < -1.0 else rv)) if isfinite(rv) else 0.0
-        for _, rv in stereo_512
-    ]
+    isf = math.isfinite
+    clean_l: list[float] = []
+    clean_r: list[float] = []
+    app_l, app_r = clean_l.append, clean_r.append
+    for lv, rv in stereo_512:
+        if not (-1.0 <= lv <= 1.0):
+            lv = (1.0 if lv > 1.0 else -1.0) if isf(lv) else 0.0
+        if not (-1.0 <= rv <= 1.0):
+            rv = (1.0 if rv > 1.0 else -1.0) if isf(rv) else 0.0
+        app_l(lv)
+        app_r(rv)
     return [
         (
             clean_l[lo] + (clean_l[hi] - clean_l[lo]) * frac,
@@ -530,3 +591,97 @@ def resample_16_to_15(
         )
         for lo, hi, frac in _RESAMPLE_16_TO_15_TABLE
     ]
+
+
+class MockLoopbackCapture:
+    """Deterministic synthetic low-frequency game audio generator for hardware-free testing."""
+
+    def __init__(self, *, frame_count: int = 512) -> None:
+        self._frame_count, self._phase, self._open = frame_count, 0.0, False
+
+    @property
+    def endpoint_name(self) -> str:
+        return "Mock System Loopback (48 kHz Stereo)"
+
+    def open(self) -> None:
+        self._open = True
+
+    def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+        if not self._open:
+            return []
+        time.sleep(max(0.002, min(0.012, timeout_ms / 1000.0)))
+        out: list[tuple[float, float]] = []
+        inc_l, ratio, sin = 2.0 * math.pi * 68.0 / 48_000.0, 104.0 / 68.0, math.sin
+        ph, wrap, append_f = self._phase, 2.0 * math.pi * 1000.0, out.append
+        for _ in range(self._frame_count):
+            env = 0.35 + 0.25 * sin(ph * 0.05)
+            append_f((env * sin(ph), env * sin(ph * ratio)))
+            ph = (ph + inc_l) % wrap
+        self._phase = ph
+        return out
+
+    def close(self) -> None:
+        self._open = False
+
+
+_PlanarRead = Callable[..., tuple[list[float], list[float]]]
+_PlanarWrite = Callable[[list[float], list[float]], int]
+
+
+def _resolve_planar_usb_io(
+    cap: object, usb_render: object
+) -> tuple[_PlanarRead, _PlanarWrite] | None:
+    read_pl = getattr(cap, "read_stereo_planar", None)
+    write_pl = getattr(usb_render, "write_frames_planar", None)
+    fmt = getattr(usb_render, "render_format", None)
+    if (
+        callable(read_pl)
+        and callable(write_pl)
+        and fmt is not None
+        and getattr(fmt, "sample_format", None) == "float32"
+        and getattr(fmt, "sample_rate", 0) == 48_000
+    ):
+        return read_pl, write_pl
+    return None
+
+
+def _run_planar_dsp_and_meters(
+    proc: AudioToHapticsProcessor,
+    in_l: Sequence[float],
+    in_r: Sequence[float],
+    pl_mix: Callable[[list[float], list[float]], tuple[list[float], list[float]]] | None,
+) -> tuple[list[float], list[float], float, float, float, float]:
+    vl, vr = proc.process_to_vcm_planar(in_l, in_r)
+    if pl_mix is not None:
+        vl, vr = pl_mix(vl, vr)
+    rms_l, rms_r, peak_l, peak_r = _compute_rms_peak_planar(vl, vr)
+    return vl, vr, rms_l, rms_r, peak_l, peak_r
+
+
+def _apply_vcm_post_mixer(
+    post_mix: _VcmPostMixer | None, vcm: _Stereo, *, trusted: bool = False
+) -> _Stereo:
+    if post_mix is None:
+        return vcm
+    try:
+        mixed = post_mix(vcm if trusted else list(vcm))
+    except Exception as exc:
+        logger.debug("VCM post-mixer failed: %s", type(exc).__name__)
+        return vcm
+    if trusted and mixed is vcm:
+        return vcm
+    if not isinstance(mixed, list) or len(mixed) != len(vcm):
+        return vcm
+    for x in mixed:
+        if type(x) is tuple and len(x) == 2 and type(x[0]) is float and type(x[1]) is float:
+            continue
+        if not (
+            isinstance(x, tuple)
+            and len(x) == 2
+            and not isinstance(x[0], bool)
+            and not isinstance(x[1], bool)
+            and isinstance(x[0], (int, float))
+            and isinstance(x[1], (int, float))
+        ):
+            return vcm
+    return mixed

@@ -213,6 +213,10 @@ class Fw3RuntimeCoordinator:
             return None
         return self._detents.ingest_input(state, now=now)
     def mix_detents_into_vcm(self, vcm: _Vcm) -> _Vcm: return self._detents.mix_into_vcm(vcm)
+    def mix_detents_planar(
+        self, vl: list[float], vr: list[float]
+    ) -> tuple[list[float], list[float]]:
+        return self._detents.mix_into_vcm_planar(vl, vr)
     def reset_trigger_detents(self) -> None: self._detents.reset()
     @property
     def wiretap_enabled(self) -> bool: return self._wiretap.is_enabled
@@ -396,22 +400,19 @@ class _Fw3EngineMixin:
         st = self._fw3.scan_controllers(
             None, primary_device_path=tx.device_info.path if tx.is_connected else "",
             yield_active=self._policy.yield_active, is_mock=self.is_mock,
-            is_yielding=self._policy.is_yielding,
-        )
+            is_yielding=self._policy.is_yielding)
         if self._policy.yield_active:
             self._fw3.on_enter_yield(primary_device_path=self._primary_path())
             return self._fw3.get_multi_pad_status()
         return st
-    def select_controller_slot_profile(
-        self: _H, slot_id: int, profile_id: str
-    ) -> tuple[_Dict, _Dict]:
+    def select_controller_slot_profile(self: _H, slot_id: int, pid: str) -> tuple[_Dict, _Dict]:
         if isinstance(slot_id, bool) or not isinstance(slot_id, int):
             raise ValueError(f"slot_id invalid: {slot_id!r}")
         if slot_id == 0:
-            self.select_profile(profile_id)
+            self.select_profile(pid)
             st = self._fw3.get_multi_pad_status()
             return st, dict(st["slots"][0])
         if self._policy.yield_active:
             self._fw3.on_enter_yield(primary_device_path=self._primary_path())
-        return self._fw3.select_secondary_slot_profile(slot_id, profile_id)
+        return self._fw3.select_secondary_slot_profile(slot_id, pid)
 __all__ = ["Fw3RuntimeCoordinator", "_Fw3EngineMixin"]

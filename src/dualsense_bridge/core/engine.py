@@ -70,13 +70,17 @@ class DualSenseWorkbenchEngine(_Fw3EngineMixin, _snap._EngineAuxMixin):
             profile_lookup=lambda pid: self._profiles.get(pid).to_output_command(),
             device_enumerator=multi_pad_enumerator,
         )
+        mv, mp = self._fw3.mix_detents_into_vcm, self._fw3.mix_detents_planar
         self._live_haptics = live_haptics or _live_stream.LiveAudioHapticsWorker(
-            config=self._audio.haptics_config, vcm_post_mixer=self._fw3.mix_detents_into_vcm
+            config=self._audio.haptics_config, vcm_post_mixer=mv,
+            trusted_vcm_post_mixer=True, vcm_planar_mixer=mp,
         )
-        if live_haptics is not None and callable(
+        if isinstance(live_haptics, _live_stream.LiveAudioHapticsWorker):
+            live_haptics.set_vcm_post_mixer(mv, trusted=True, planar_mixer=mp)
+        elif live_haptics is not None and callable(
             set_mixer := getattr(live_haptics, "set_vcm_post_mixer", None)
         ):
-            set_mixer(self._fw3.mix_detents_into_vcm)
+            set_mixer(mv)
         self._telemetry = telemetry_manager or TelemetryManager(
             on_frame=self._handle_telemetry_frame
         )

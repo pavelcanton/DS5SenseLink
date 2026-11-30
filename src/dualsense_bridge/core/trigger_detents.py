@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -180,9 +181,102 @@ class _TriggerChannelState:
         self.pulses.clear()
 
 
+def _validate_vcm_planar(
+    vcm_frames: Sequence[tuple[float, float]],
+) -> tuple[list[float], list[float], bool]:
+    isf = math.isfinite
+    out_l: list[float] = []
+    out_r: list[float] = []
+    app_l, app_r = out_l.append, out_r.append
+    all_bounded = True
+    for frame in vcm_frames:
+        if type(frame) is tuple and len(frame) == 2:
+            a, b = frame
+            if type(a) is float and type(b) is float:
+                if -1e300 <= a <= 1e300 and -1e300 <= b <= 1e300:
+                    app_l(a)
+                    app_r(b)
+                    continue
+                fa, fb = (a if isf(a) else 0.0), (b if isf(b) else 0.0)
+                if not (-1e300 <= fa <= 1e300 and -1e300 <= fb <= 1e300):
+                    all_bounded = False
+                app_l(fa)
+                app_r(fb)
+                continue
+        pa, pb = _parse_stereo_frame(frame)
+        if not (-1e300 <= pa <= 1e300 and -1e300 <= pb <= 1e300):
+            all_bounded = False
+        app_l(pa)
+        app_r(pb)
+    return out_l, out_r, all_bounded
+
+
+def _pulse_end_idx(
+    base_idx: int,
+    base_t: float,
+    num_frames: int,
+    sample_rate: int,
+    inv_sr: float,
+    dur_limit: float,
+    exact_sr: bool,
+) -> int:
+    if exact_sr:
+        est = int(dur_limit * sample_rate) - base_idx
+        end = 0 if est < 0 else (num_frames if est > num_frames else est)
+        while end < num_frames and (base_idx + end) * inv_sr < dur_limit:
+            end += 1
+        while end > 0 and (base_idx + end - 1) * inv_sr >= dur_limit:
+            end -= 1
+        return end
+    est = int((dur_limit - base_t) * sample_rate)
+    end = 0 if est < 0 else (num_frames if est > num_frames else est)
+    while end < num_frames and (base_t + end * inv_sr) < dur_limit:
+        end += 1
+    while end > 0 and (base_t + (end - 1) * inv_sr) >= dur_limit:
+        end -= 1
+    return end
+
+
+def _phasor_pulse(
+    out: list[float] | None,
+    num_frames: int,
+    end: int,
+    t0: float,
+    inv_sr: float,
+    amp: float,
+    decay: float,
+    omega: float,
+) -> list[float]:
+    env0, ph0 = amp * math.exp(-decay * t0), omega * t0
+    re, im = env0 * math.cos(ph0), env0 * math.sin(ph0)
+    step_env, d_phi = math.exp(-decay * inv_sr), omega * inv_sr
+    dr, di = step_env * math.cos(d_phi), step_env * math.sin(d_phi)
+    if out is None:
+        res: list[float] = []
+        app = res.append
+        for _ in range(end):
+            app(im)
+            nxt = re * dr - im * di
+            im = re * di + im * dr
+            re = nxt
+        if end < num_frames:
+            res.extend([0.0] * (num_frames - end))
+        return res
+    for idx in range(end):
+        out[idx] += im
+        nxt = re * dr - im * di
+        im = re * di + im * dr
+        re = nxt
+    return out
+
+
 def _accumulate_pulse(
-    pulse: _ActivePulse, out: list[float], num_frames: int, sample_rate: int, inv_sr: float
-) -> bool:
+    pulse: _ActivePulse,
+    out: list[float] | None,
+    num_frames: int,
+    sample_rate: int,
+    inv_sr: float,
+) -> tuple[bool, list[float]]:
     if pulse.sr is None:
         pulse.sr = sample_rate
     exact_sr = pulse.sr == sample_rate
@@ -190,26 +284,69 @@ def _accumulate_pulse(
         pulse.sr = 0
     base_idx, base_t = pulse.sample_idx, pulse.elapsed_s
     dur_limit = pulse.duration_s - _PULSE_END_EPS_S
+    end = _pulse_end_idx(base_idx, base_t, num_frames, sample_rate, inv_sr, dur_limit, exact_sr)
     amp, decay, omega = pulse.amp, pulse.decay, 2.0 * math.pi * pulse.pulse_hz
-    for idx in range(num_frames):
-        t = (base_idx + idx) * inv_sr if exact_sr else (base_t + idx * inv_sr)
-        if t >= dur_limit:
-            pulse.elapsed_s = pulse.duration_s
-            return False
-        out[idx] += amp * math.exp(-decay * t) * math.sin(omega * t)
+    if end > 0 and sample_rate <= 96_000:
+        t0 = base_idx * inv_sr if exact_sr else base_t
+        out = _phasor_pulse(out, num_frames, end, t0, inv_sr, amp, decay, omega)
+    else:
+        if out is None:
+            out = [0.0] * num_frames
+        if end > 0:
+            exp_fn, sin_fn = math.exp, math.sin
+            for idx in range(end):
+                t = (base_idx + idx) * inv_sr if exact_sr else (base_t + idx * inv_sr)
+                out[idx] += amp * exp_fn(-decay * t) * sin_fn(omega * t)
+    if end < num_frames:
+        pulse.elapsed_s = pulse.duration_s
+        return False, out
     pulse.sample_idx = base_idx + num_frames if exact_sr else pulse.sample_idx
     pulse.elapsed_s = pulse.sample_idx * inv_sr if exact_sr else base_t + num_frames * inv_sr
-    return pulse.elapsed_s < dur_limit
+    return pulse.elapsed_s < dur_limit, out
+
+
+def _mix_planar_tanh(
+    base_l: Sequence[float],
+    base_r: Sequence[float],
+    left_raw: list[float] | None,
+    right_raw: list[float] | None,
+    all_bounded: bool,
+) -> tuple[list[float], list[float]]:
+    tanh, add = math.tanh, operator.add
+    if all_bounded:
+        out_l = list(
+            map(tanh, map(add, base_l, left_raw)) if left_raw is not None else map(tanh, base_l)
+        )
+        out_r = list(
+            map(tanh, map(add, base_r, right_raw)) if right_raw is not None else map(tanh, base_r)
+        )
+        return out_l, out_r
+    out_l = (
+        [_soft_clip(bl + dl) for bl, dl in zip(base_l, left_raw, strict=True)]
+        if left_raw is not None
+        else [_soft_clip(bl) for bl in base_l]
+    )
+    out_r = (
+        [_soft_clip(br + dr) for br, dr in zip(base_r, right_raw, strict=True)]
+        if right_raw is not None
+        else [_soft_clip(br) for br in base_r]
+    )
+    return out_l, out_r
 
 
 def _render_channel_pulses(
     pulses: list[_ActivePulse], num_frames: int, sample_rate: int
-) -> list[float]:
-    out = [0.0] * num_frames
+) -> list[float] | None:
     if not pulses:
-        return out
+        return None
     inv_sr = 1.0 / sample_rate
-    pulses[:] = [p for p in pulses if _accumulate_pulse(p, out, num_frames, sample_rate, inv_sr)]
+    out: list[float] | None = None
+    kept: list[_ActivePulse] = []
+    for p in pulses:
+        alive, out = _accumulate_pulse(p, out, num_frames, sample_rate, inv_sr)
+        if alive:
+            kept.append(p)
+    pulses[:] = kept
     return out
 
 
@@ -335,9 +472,35 @@ class TriggerVcmDetentSynthesizer:
                 return [(0.0, 0.0)] * count
             left_raw = _render_channel_pulses(self._left.pulses, count, sr)
             right_raw = _render_channel_pulses(self._right.pulses, count, sr)
+        tanh = math.tanh
+        if left_raw is None and right_raw is None:
+            return [(0.0, 0.0)] * count
+        if left_raw is None and right_raw is not None:
+            return [(0.0, tanh(rv)) for rv in right_raw]
+        if right_raw is None and left_raw is not None:
+            return [(tanh(lv), 0.0) for lv in left_raw]
         return [
-            (_soft_clip(lv), _soft_clip(rv)) for lv, rv in zip(left_raw, right_raw, strict=True)
+            (tanh(lv), tanh(rv))
+            for lv, rv in zip(left_raw or (), right_raw or (), strict=True)
         ]
+
+    def mix_into_vcm_planar(
+        self,
+        vcm_l: list[float],
+        vcm_r: list[float],
+        *,
+        sample_rate: int = USB_AUDIO_SAMPLE_RATE,
+    ) -> tuple[list[float], list[float]]:
+        """Trusted internal planar detent mixer returning inputs unchanged when idle."""
+        count = len(vcm_l)
+        if count == 0:
+            return vcm_l, vcm_r
+        with self._lock:
+            if not self._config.enabled or (not self._left.pulses and not self._right.pulses):
+                return vcm_l, vcm_r
+            left_raw = _render_channel_pulses(self._left.pulses, count, sample_rate)
+            right_raw = _render_channel_pulses(self._right.pulses, count, sample_rate)
+        return _mix_planar_tanh(vcm_l, vcm_r, left_raw, right_raw, True)
 
     def mix_into_vcm(
         self, vcm_frames: Sequence[tuple[float, float]], *, sample_rate: int = USB_AUDIO_SAMPLE_RATE
@@ -353,13 +516,11 @@ class TriggerVcmDetentSynthesizer:
         with self._lock:
             if not self._config.enabled or (not self._left.pulses and not self._right.pulses):
                 return vcm_frames if isinstance(vcm_frames, list) else list(vcm_frames)
-            base_pairs = [_parse_stereo_frame(frame) for frame in vcm_frames]
+            base_l, base_r, all_bounded = _validate_vcm_planar(vcm_frames)
             left_raw = _render_channel_pulses(self._left.pulses, count, sr)
             right_raw = _render_channel_pulses(self._right.pulses, count, sr)
-        return [
-            (_soft_clip(bl + dl), _soft_clip(br + dr))
-            for (bl, br), dl, dr in zip(base_pairs, left_raw, right_raw, strict=True)
-        ]
+        out_l, out_r = _mix_planar_tanh(base_l, base_r, left_raw, right_raw, all_bounded)
+        return list(zip(out_l, out_r, strict=True))
 
     def get_status(self) -> dict[str, Any]:
         """Return a fresh JSON-serializable status snapshot."""

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import math
 import threading
 import time
 from collections.abc import Callable
@@ -16,10 +15,12 @@ from dualsense_bridge.audio import resampler as _res
 from dualsense_bridge.audio import wasapi_com as _wc
 from dualsense_bridge.audio import wasapi_ctypes as _wct
 from dualsense_bridge.audio.haptics import AudioToHapticsProcessor, HapticsConfig
+from dualsense_bridge.audio.haptics import MockLoopbackCapture as MockLoopbackCapture
 
 Win32WasapiDualSenseRender = _wct.Win32WasapiDualSenseRender
 Win32WasapiLoopbackCapture = _wct.Win32WasapiLoopbackCapture
 encode_bt_haptics_tlv, _compute_rms_peak = _hap.encode_bt_haptics_tlv, _hap._compute_rms_peak
+_apply_vcm_post_mixer = _hap._apply_vcm_post_mixer
 StereoLinearResampler = _res.StereoLinearResampler
 resample_stereo_linear = _res.resample_stereo_linear
 _RECOVERABLE_ERROR_MARKERS = _wc._RECOVERABLE_ERROR_MARKERS
@@ -32,24 +33,7 @@ sanitize_audio_error = _wc.sanitize_audio_error
 logger = logging.getLogger(__name__)
 _Stereo = list[tuple[float, float]]
 _VcmPostMixer = Callable[[_Stereo], _Stereo]
-
-
-def _apply_vcm_post_mixer(post_mix: _VcmPostMixer | None, vcm: _Stereo) -> _Stereo:
-    if post_mix is None:
-        return vcm
-    try:
-        mixed = post_mix(list(vcm))
-    except Exception as exc:
-        logger.debug("VCM post-mixer failed: %s", type(exc).__name__)
-        return vcm
-    if not isinstance(mixed, list) or len(mixed) != len(vcm) or not all(
-        isinstance(x, tuple) and len(x) == 2 and not isinstance(x[0], bool)
-        and not isinstance(x[1], bool) and isinstance(x[0], (int, float))
-        and isinstance(x[1], (int, float))
-        for x in mixed
-    ):
-        return vcm
-    return mixed
+_VcmPlanarMixer = Callable[[list[float], list[float]], tuple[list[float], list[float]]]
 
 
 LiveSinkMode = Literal["auto", "usb_4ch", "bt_0x32", "mock"]
@@ -68,8 +52,6 @@ class CaptureSource(Protocol):
     def open(self) -> None: ...
     def read_stereo_frames(self, timeout_ms: int = 10) -> _Stereo: ...
     def close(self) -> None: ...
-
-
 class UsbRenderSink(Protocol):
     """Abstract 4-ch DualSense render sink."""
     @property
@@ -79,15 +61,11 @@ class UsbRenderSink(Protocol):
         self, stereo_frames: _Stereo, vcm_frames: _Stereo, *, speaker_gain: float = 0.0
     ) -> int: ...
     def close(self) -> None: ...
-
-
 @runtime_checkable
 class BtHapticsSink(Protocol):
     """Structural protocol for Bluetooth 0x32 prime + haptics TLV delivery (no transport import)."""
     def prime_bt_audio(self) -> bytes: ...
     def send_bt_haptics(self, tlv_64b: bytes) -> bytes: ...
-
-
 @dataclass(frozen=True, slots=True)
 class LiveHapticsStatus:
     """Immutable status snapshot of the live Audio-to-Haptics worker."""
@@ -110,32 +88,6 @@ class LiveHapticsStatus:
         return asdict(self)
 
 
-class MockLoopbackCapture:
-    """Deterministic synthetic low-frequency game audio generator for hardware-free testing."""
-    def __init__(self, *, frame_count: int = BT_HAPTICS_CHUNK_FRAMES) -> None:
-        self._frame_count, self._phase, self._open = frame_count, 0.0, False
-    @property
-    def endpoint_name(self) -> str:
-        return "Mock System Loopback (48 kHz Stereo)"
-    def open(self) -> None:
-        self._open = True
-    def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
-        if not self._open:
-            return []
-        time.sleep(max(0.002, min(0.012, timeout_ms / 1000.0)))
-        out: list[tuple[float, float]] = []
-        inc_l, ratio, sin = 2.0 * math.pi * 68.0 / 48_000.0, 104.0 / 68.0, math.sin
-        ph, wrap, append_f = self._phase, 2.0 * math.pi * 1000.0, out.append
-        for _ in range(self._frame_count):
-            env = 0.35 + 0.25 * sin(ph * 0.05)
-            append_f((env * sin(ph), env * sin(ph * ratio)))
-            ph = (ph + inc_l) % wrap
-        self._phase = ph
-        return out
-    def close(self) -> None:
-        self._open = False
-
-
 @dataclass(frozen=True, slots=True)
 class _SessionCtx:
     gen: int | None
@@ -153,7 +105,8 @@ class LiveAudioHapticsWorker:
         self, *, config: HapticsConfig | None = None,
         capture_factory: Callable[[], CaptureSource] | None = None,
         usb_render_factory: Callable[[], UsbRenderSink] | None = None,
-        vcm_post_mixer: _VcmPostMixer | None = None,
+        vcm_post_mixer: _VcmPostMixer | None = None, trusted_vcm_post_mixer: bool = False,
+        vcm_planar_mixer: _VcmPlanarMixer | None = None,
     ) -> None:
         if vcm_post_mixer is not None and not callable(vcm_post_mixer):
             raise TypeError("vcm_post_mixer must be callable or None")
@@ -162,6 +115,10 @@ class LiveAudioHapticsWorker:
         self._processor = AudioToHapticsProcessor(self._config)
         self._capture_factory = self._default_capture_factory = capture_factory
         self._usb_render_factory, self._vcm_post_mixer = usb_render_factory, vcm_post_mixer
+        self._vcm_post_mixer_trusted = bool(trusted_vcm_post_mixer and vcm_post_mixer is not None)
+        self._vcm_planar_mixer: _VcmPlanarMixer | None = (
+            vcm_planar_mixer if self._vcm_post_mixer_trusted else None
+        )
         ev = threading.Event
         self._stop_event, self._reconfig_event, self._wake_event = ev(), ev(), ev()
         self._thread: threading.Thread | None = None
@@ -172,8 +129,7 @@ class LiveAudioHapticsWorker:
         self._connection_mode, self._transport_connected = "mock", True
         self._paused, self._pause_reason = False, ""
         self._reconnecting = self._bt_primed = False
-        self._bt_pending: _Stereo = []
-        self._usb_pending_stereo: _Stereo = []
+        self._bt_pending, self._usb_pending_stereo = _Stereo(), _Stereo()
         self._usb_pending_vcm: _Stereo = []
         self._usb_stereo_resampler: StereoLinearResampler | None = None
         self._usb_vcm_resampler: StereoLinearResampler | None = None
@@ -184,12 +140,17 @@ class LiveAudioHapticsWorker:
     def update_config(self, config: HapticsConfig) -> None:
         with self._lock:
             self._config, self._processor = config, AudioToHapticsProcessor(config)
-    def set_vcm_post_mixer(self, mixer: _VcmPostMixer | None) -> None:
+    def set_vcm_post_mixer(
+        self, mixer: _VcmPostMixer | None, *, trusted: bool = False,
+        planar_mixer: _VcmPlanarMixer | None = None,
+    ) -> None:
         """Install or clear a thread-safe VCM post-mix callback (e.g., trigger detents)."""
         if mixer is not None and not callable(mixer):
             raise TypeError("vcm_post_mixer must be callable or None")
         with self._lock:
             self._vcm_post_mixer = mixer
+            self._vcm_post_mixer_trusted = bool(trusted and mixer is not None)
+            self._vcm_planar_mixer = planar_mixer if self._vcm_post_mixer_trusted else None
     def set_capture_factory(self, factory: Callable[[], CaptureSource] | None) -> None:
         """Replace capture_factory (None restores default) and hot-reconfigure if running."""
         if factory is not None and not callable(factory):
@@ -559,33 +520,18 @@ class LiveAudioHapticsWorker:
         with self._lock:
             if self._is_stale_gen_locked(gen) or self._paused or self._vcm_post_mixer is None:
                 return None
-            post_mix = self._vcm_post_mixer
-        silent_stereo = [(0.0, 0.0)] * BT_HAPTICS_CHUNK_FRAMES
-        mixed = _apply_vcm_post_mixer(post_mix, [(0.0, 0.0)] * BT_HAPTICS_CHUNK_FRAMES)
-        return (silent_stereo, mixed) if any(a or b for a, b in mixed) else None
-    def _process_batch(
-        self, stereo: _Stereo, mode: ResolvedSinkMode, usb_render: UsbRenderSink | None,
-        ctx: _SessionCtx | None = None, *, premixed_vcm: _Stereo | None = None,
+            post_mix, trusted = self._vcm_post_mixer, self._vcm_post_mixer_trusted
+        silent = [(0.0, 0.0)] * BT_HAPTICS_CHUNK_FRAMES
+        mixed = _apply_vcm_post_mixer(post_mix, silent, trusted=trusted)
+        if (trusted and mixed is silent) or not any(a or b for a, b in mixed):
+            return None
+        return (silent, mixed)
+    def _commit_batch_status(
+        self, mode: ResolvedSinkMode, rms_l: float, rms_r: float, peak_l: float, peak_r: float,
+        frames_delta: int, bt_sent_delta: int, gen: int | None,
     ) -> None:
-        c = ctx or self._default_ctx()
-        if mode == "usb_4ch" and usb_render is None:
-            return
         with self._lock:
-            if self._is_stale_gen_locked(c.gen) or self._paused:
-                return
-            proc, post_mix = self._processor, self._vcm_post_mixer
-        vcm = (
-            premixed_vcm if premixed_vcm is not None
-            else _apply_vcm_post_mixer(post_mix, proc.process_to_vcm_stereo(stereo))
-        )
-        rms_l, rms_r, peak_l, peak_r = _compute_rms_peak(vcm)
-        bt_sent_delta, frames_delta = 0, len(vcm)
-        if mode == "usb_4ch" and usb_render is not None:
-            frames_delta = self._write_usb_render(usb_render, stereo, vcm, 0.0, c)
-        elif mode == "bt_0x32":
-            bt_sent_delta = self._emit_bt_chunks(vcm, c)
-        with self._lock:
-            if self._is_stale_gen_locked(c.gen):
+            if self._is_stale_gen_locked(gen):
                 return
             ep, er = self._effective_pause_locked()
             st = self._status
@@ -597,6 +543,51 @@ class LiveAudioHapticsWorker:
                 bt_packets_sent=st.bt_packets_sent + bt_sent_delta,
                 last_error=st.last_error if self._reconnecting else None,
             )
+    def _try_usb_planar_batch(
+        self, cap: CaptureSource, usb_render: UsbRenderSink, ctx: _SessionCtx
+    ) -> tuple[bool, bool]:
+        if (io_pair := _hap._resolve_planar_usb_io(cap, usb_render)) is None:
+            return False, False
+        read_pl, write_pl = io_pair
+        with self._lock:
+            if (self._is_stale_gen_locked(ctx.gen) or self._paused or self._usb_pending_vcm
+                    or (self._vcm_post_mixer is not None and self._vcm_planar_mixer is None)):
+                return False, False
+            proc, pl_mix = self._processor, self._vcm_planar_mixer
+        in_l, in_r = read_pl(timeout_ms=10)
+        if ctx.stop.is_set() or ctx.reconfig.is_set() or not in_l:
+            return True, False
+        vl, vr, rl, rr, pl, pr = _hap._run_planar_dsp_and_meters(proc, in_l, in_r, pl_mix)
+        total, offset = len(vl), int(write_pl(vl, vr))
+        if offset < total:
+            offset += self._write_usb_render(
+                usb_render, list(zip(in_l[offset:total], in_r[offset:total], strict=True)),
+                list(zip(vl[offset:total], vr[offset:total], strict=True)), 0.0, ctx,
+            )
+        self._commit_batch_status("usb_4ch", rl, rr, pl, pr, offset, 0, ctx.gen)
+        return True, True
+    def _process_batch(
+        self, stereo: _Stereo, mode: ResolvedSinkMode, usb_render: UsbRenderSink | None,
+        ctx: _SessionCtx | None = None, *, premixed_vcm: _Stereo | None = None,
+    ) -> None:
+        c = ctx or self._default_ctx()
+        if mode == "usb_4ch" and usb_render is None:
+            return
+        with self._lock:
+            if self._is_stale_gen_locked(c.gen) or self._paused:
+                return
+            proc, pm, tr = self._processor, self._vcm_post_mixer, self._vcm_post_mixer_trusted
+        vcm = (
+            premixed_vcm if premixed_vcm is not None
+            else _apply_vcm_post_mixer(pm, proc.process_to_vcm_stereo(stereo), trusted=tr)
+        )
+        rms_l, rms_r, peak_l, peak_r = _compute_rms_peak(vcm)
+        bt_d, fr_d = 0, len(vcm)
+        if mode == "usb_4ch" and usb_render is not None:
+            fr_d = self._write_usb_render(usb_render, stereo, vcm, 0.0, c)
+        elif mode == "bt_0x32":
+            bt_d = self._emit_bt_chunks(vcm, c)
+        self._commit_batch_status(mode, rms_l, rms_r, peak_l, peak_r, fr_d, bt_d, c.gen)
     def _record_worker_error(
         self, mode: ResolvedSinkMode, error_msg: str, gen: int | None = None
     ) -> None:
@@ -694,7 +685,17 @@ class LiveAudioHapticsWorker:
                 if paused:
                     time.sleep(0.025)
                     continue
-                t0, stereo = time.monotonic(), cap.read_stereo_frames(timeout_ms=10)
+                t0 = time.monotonic()
+                if mode == "usb_4ch" and usb_render is not None:
+                    handled, had_audio = self._try_usb_planar_batch(cap, usb_render, ctx)
+                    if handled:
+                        if ctx.stop.is_set() or ctx.reconfig.is_set():
+                            break
+                        next_silent = 0.0 if had_audio else self._handle_empty_capture(
+                            t0, next_silent, mode, usb_render, ctx
+                        )
+                        continue
+                stereo = cap.read_stereo_frames(timeout_ms=10)
                 if ctx.stop.is_set() or ctx.reconfig.is_set():
                     break
                 if stereo:

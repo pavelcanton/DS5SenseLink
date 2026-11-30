@@ -250,20 +250,30 @@ class BiquadFilter:
         out: list[tuple[float, float]] = []
         append_f = out.append
         for rl, rr in frames:
-            il = (1.0 if rl > 1.0 else (-1.0 if rl < -1.0 else rl)) if isf(rl) else 0.0
-            ir = (1.0 if rr > 1.0 else (-1.0 if rr < -1.0 else rr)) if isf(rr) else 0.0
-            yl = lb0 * il + lz1
-            lz1, lz2 = lb1 * il - la1 * yl + lz2, lb2 * il - la2 * yl
+            if not (-1.0 <= rl <= 1.0):
+                rl = (1.0 if rl > 1.0 else -1.0) if isf(rl) else 0.0
+            if not (-1.0 <= rr <= 1.0):
+                rr = (1.0 if rr > 1.0 else -1.0) if isf(rr) else 0.0
+            yl = lb0 * rl + lz1
+            lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
             if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
                 yl = lz1 = lz2 = 0.0
-            yl = 0.0 if -df < yl < df else yl
-            lz1, lz2 = (0.0 if -df < lz1 < df else lz1), (0.0 if -df < lz2 < df else lz2)
-            yr = rb0 * ir + rz1
-            rz1, rz2 = rb1 * ir - ra1 * yr + rz2, rb2 * ir - ra2 * yr
+            if -df < yl < df:
+                yl = 0.0
+            if -df < lz1 < df:
+                lz1 = 0.0
+            if -df < lz2 < df:
+                lz2 = 0.0
+            yr = rb0 * rr + rz1
+            rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
             if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
                 yr = rz1 = rz2 = 0.0
-            yr = 0.0 if -df < yr < df else yr
-            rz1, rz2 = (0.0 if -df < rz1 < df else rz1), (0.0 if -df < rz2 < df else rz2)
+            if -df < yr < df:
+                yr = 0.0
+            if -df < rz1 < df:
+                rz1 = 0.0
+            if -df < rz2 < df:
+                rz2 = 0.0
             append_f((yl, yr))
         left._z1, left._z2, right._z1, right._z2 = lz1, lz2, rz1, rz2
         return out
