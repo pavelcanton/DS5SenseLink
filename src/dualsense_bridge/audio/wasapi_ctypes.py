@@ -120,6 +120,15 @@ def _clamp_i16(value: float) -> int:
     return max(-32768, min(32767, round(clamped * 32767.0)))
 
 
+def _sanitize_planar_f32(vals: list[float], n_frames: int) -> list[float]:
+    sl = vals if len(vals) == n_frames else vals[:n_frames]
+    isf = math.isfinite
+    return [
+        v if -1.0 <= v <= 1.0 else ((1.0 if v > 1.0 else -1.0) if isf(v) else 0.0)
+        for v in sl
+    ]
+
+
 def pack_render_planar_f32_vcm_only(
     vcm_l: list[float], vcm_r: list[float], ch: int
 ) -> bytes:
@@ -128,8 +137,8 @@ def pack_render_planar_f32_vcm_only(
     if n_frames == 0:
         return b""
     out_f = array.array("f", bytes(n_frames * ch * 4))
-    out_f[2::ch] = array.array("f", vcm_l if len(vcm_l) == n_frames else vcm_l[:n_frames])
-    out_f[3::ch] = array.array("f", vcm_r if len(vcm_r) == n_frames else vcm_r[:n_frames])
+    out_f[2::ch] = array.array("f", _sanitize_planar_f32(vcm_l, n_frames))
+    out_f[3::ch] = array.array("f", _sanitize_planar_f32(vcm_r, n_frames))
     if sys.byteorder != "little":
         out_f.byteswap()
     return out_f.tobytes()

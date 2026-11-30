@@ -255,8 +255,7 @@ class FastHidInputPump:
     def _read_sample_locked(
         self, stop_evt: threading.Event
     ) -> tuple[_Tx, InputState, float, _OptF, int] | None:
-        host = self._host
-        with host._hid_read_lock:
+        with (host := self._host)._hid_read_lock:
             if stop_evt.is_set() or _skip_phys_read(host, cur_tx := host._transport):
                 return None
             if (inp := cur_tx.read_input(timeout_ms=4)) is None:
@@ -384,8 +383,7 @@ async def stop_engine_lifecycle(host: EngineLifecycleHost) -> None:
             fw3.clear_stop()
         host._lifecycle_lock.release()
 def _commit_hotplug_swap(host: _Host, new_tx: _Tx) -> tuple[_Tx, ConnectionMode, bool]:
-    pol = host._policy
-    with pol.lock:
+    with (pol := host._policy).lock:
         mode: ConnectionMode = pol.effective_connection_mode(new_tx)
         will_yield, _ = pol.compute_yield_decision(pol.active_game, connection_mode=mode)
         if will_yield:
@@ -396,13 +394,17 @@ def _commit_hotplug_swap(host: _Host, new_tx: _Tx) -> tuple[_Tx, ConnectionMode,
                 host._was_connected = new_tx.is_connected
                 host._last_input_rx_monotonic = time.monotonic()
     return old_tx, mode, will_yield
-async def try_hotplug_reconnect(
-    host: _Host, enumerate_fn: Callable[[], list[DeviceInfo]],
-    transport_cls: Callable[[DeviceInfo], Any],
-) -> bool:
+async def try_hotplug_reconnect(host: _Host, enumerate_fn: Callable[[], list[DeviceInfo]],
+                                transport_cls: Callable[[DeviceInfo], Any]) -> bool:
     """Discover, open, swap, and resync a hot-plugged physical DualSense transport."""
+    mp = getattr(getattr(host, "_fw3", None), "_multi_pad", None)
+    evict = getattr(mp, "evict_secondary_path", None)
+    def _open(dev: DeviceInfo) -> Any:
+        if callable(evict) and dev.path:
+            evict(dev.path)
+        return transport_cls(dev)
     new_tx, cancel_evt = await discover_hid_cancellable(
-        enumerate_fn, transport_cls, host._active_hotplug_cancels)
+        enumerate_fn, _open, host._active_hotplug_cancels)
     if new_tx is None:
         return False
     if not host._running or cancel_evt.is_set():
@@ -414,8 +416,7 @@ async def try_hotplug_reconnect(
         return False
     host._notify_live_haptics_transport()
     if not will_yield:
-        pol = host._policy
-        with pol.lock:
+        with (pol := host._policy).lock:
             if not host._running or host._transport is not new_tx:
                 return False
             pol.reapply_active_game(connection_mode=mode, now=None, defer_speaker_mute=True)
@@ -528,9 +529,8 @@ def _cancel_waiters(waiters: list[_Fut]) -> None:
     for fut in waiters:
         if not fut.get_loop().is_closed() and not fut.done():
             fut.cancel()
-def _resolve_waiters(
-    waiters: list[_Fut], *, raw: bytes | None = None, exc: Exception | None = None
-) -> None:
+def _resolve_waiters(waiters: list[_Fut], *, raw: bytes | None = None,
+                     exc: Exception | None = None) -> None:
     for fut in waiters:
         if fut.get_loop().is_closed() or fut.done():
             continue
@@ -544,10 +544,8 @@ class CoalescedAsyncFlusher:
         self._flush_fn, self._pending, self._waiters = flush_fn, None, list[_Fut]()
         self._task: asyncio.Task[None] | None = None
     _pending: tuple[_OptF, str, bool] | None
-    def _enqueue(
-        self, loop: asyncio.AbstractEventLoop, *, now: _OptF, note: str, record: bool,
-        fut: _Fut | None,
-    ) -> None:
+    def _enqueue(self, loop: asyncio.AbstractEventLoop, *, now: _OptF, note: str,
+                 record: bool, fut: _Fut | None) -> None:
         task = self._task
         if task is not None and (task.get_loop().is_closed() or task.get_loop() is not loop):
             self._task, self._pending, self._waiters = None, None, []

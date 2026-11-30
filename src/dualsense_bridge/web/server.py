@@ -230,14 +230,16 @@ class _WsBroadcaster:
             if slot.task is not None and not slot.task.done():
                 slot.task.cancel()
         self._stop_background()
-        pending = list(self._bg_tasks)
-        if pending:
+        while self._bg_tasks:
+            pending = list(self._bg_tasks)
+            self._bg_tasks.clear()
             await asyncio.gather(*pending, return_exceptions=True)
-        self._bg_tasks.clear()
         self._queue = None
 
     def _evict_slot(self, slot: _WsClientSlot, code: WSCloseCode, message: bytes) -> None:
         self._drop_slot(slot.ws, cancel_writer=False)
+        if self._closing:
+            return
         coro = _close_ws(
             slot.ws, code=code, message=message,
             close_timeout=_WS_SEND_TIMEOUT_S, transport=slot.transport,

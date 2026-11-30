@@ -120,7 +120,7 @@ def validate_request_path(path: object) -> str:
         not isinstance(path, str)
         or not path.startswith("/")
         or path.startswith("//")
-        or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in path)
+        or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in path)
     ):
         raise ClientValidationError(f"Invalid request path: {path!r}")
     return path
@@ -286,7 +286,11 @@ class BridgeLocalClient:
             raise ClientTransportError(f"Bridge CSRF handshake failed: {err}")
         data = doc.get("data")
         token = data.get("csrf_token") if isinstance(data, dict) else None
-        if not isinstance(token, str) or not token.strip():
+        if (
+            not isinstance(token, str)
+            or not token.strip()
+            or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in token)
+        ):
             raise ClientTransportError("Bridge /api/state did not return a valid CSRF token")
         self._csrf_token = token
         return token

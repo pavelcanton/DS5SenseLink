@@ -427,7 +427,9 @@ class MultiControllerHub:
         with self._lock:
             s0 = self._slots[0]
             s0_path = s0.device_info.path if (s0.connected and s0.device_info) else ""
-            primary_key = _path_key(primary_device_path or s0_path)
+            primary_key = _path_key(
+                (primary_device_path or s0_path) if is_yield else (s0_path or primary_device_path)
+            )
             if is_yield:
                 to_close = self._yield_slots_locked(primary_key)
             else:

@@ -34,8 +34,6 @@ logger = logging.getLogger(__name__)
 _Stereo = list[tuple[float, float]]
 _VcmPostMixer = Callable[[_Stereo], _Stereo]
 _VcmPlanarMixer = Callable[[list[float], list[float]], tuple[list[float], list[float]]]
-
-
 LiveSinkMode = Literal["auto", "usb_4ch", "bt_0x32", "mock"]
 ResolvedSinkMode = Literal["usb_4ch", "bt_0x32", "mock"]
 _VALID_LIVE_SINK_MODES: frozenset[str] = frozenset({"auto", "usb_4ch", "bt_0x32", "mock"})
@@ -43,8 +41,6 @@ BT_HAPTICS_CHUNK_FRAMES: int = 512
 BT_HAPTICS_CADENCE_S: float = BT_HAPTICS_CHUNK_FRAMES / 48_000.0  # 10.667 ms
 _BT_MAX_PENDING_FRAMES, _USB_WRITE_MAX_RETRIES, _USB_MAX_PENDING_FRAMES = 2048, 5, 4800
 _RECONNECT_BACKOFF_MIN_S, _RECONNECT_BACKOFF_MAX_S = 0.5, 2.0
-
-
 class CaptureSource(Protocol):
     """Abstract stereo 48 kHz capture source for live WASAPI or mock testing."""
     @property
@@ -94,16 +90,12 @@ class LiveHapticsStatus:
             "bt_packets_sent": self.bt_packets_sent, "mmcss_active": self.mmcss_active,
             "last_error": self.last_error,
         }
-
-
 @dataclass(frozen=True, slots=True)
 class _SessionCtx:
     gen: int | None
     stop: threading.Event
     reconfig: threading.Event
     wake: threading.Event
-
-
 class LiveAudioHapticsWorker:
     """Thread-safe live Audio-to-Haptics controller with USB 4-ch, BT 0x32, and Mock sinks."""
     _reconnect_backoff_min_s, _reconnect_backoff_max_s = (
@@ -744,10 +736,17 @@ class LiveAudioHapticsWorker:
                 return False, backoff_s
             if ctx.reconfig.is_set():
                 return True, self._reconnect_backoff_min_s
+            safe_err = sanitize_audio_error(exc)
             with self._lock:
+                ppl_fb = (self._capture_factory is not self._default_capture_factory
+                          and _wc._is_access_denied_error(exc))
+                if ppl_fb:
+                    self._capture_factory = self._default_capture_factory
                 hw_disc = self._requested_sink_mode != "mock" and not self._transport_connected
                 should_recover = _is_recoverable_device_error(exc) or self._reconnecting or hw_disc
-            safe_err = sanitize_audio_error(exc)
+            if ppl_fb:
+                logger.warning("Process loopback denied, falling back to system: %s", safe_err)
+                return True, self._reconnect_backoff_min_s
             if not should_recover:
                 self._record_worker_error(mode, safe_err, ctx.gen)
                 return False, backoff_s

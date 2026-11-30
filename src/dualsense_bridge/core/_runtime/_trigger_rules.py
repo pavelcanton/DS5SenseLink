@@ -133,6 +133,8 @@ class ReactiveTriggerEngine:
         self._desired_armed: bool = False
         self._applied_armed: bool = False
         self._active_overlay: TriggerEffect | None = None
+        self._pending_config_sync: bool = False
+        self._last_r2: int = 0
         self._last_emit_ts: float | None = None
         self._transitions_applied: int = 0
         self._deferred_mid_pull_count: int = 0
@@ -155,6 +157,8 @@ class ReactiveTriggerEngine:
             self._desired_armed = False
             self._applied_armed = False
             self._active_overlay = None
+            self._pending_config_sync = False
+            self._last_r2 = 0
             return had_overlay
 
     def _effect_for_state_locked(self, armed: bool) -> TriggerEffect | None:
@@ -168,7 +172,9 @@ class ReactiveTriggerEngine:
             return off_eff
         return None
 
-    def update_config(self, patch: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    def update_config(
+        self, patch: Mapping[str, Any], *, current_r2: int | None = None
+    ) -> tuple[dict[str, Any], bool]:
         """Validate partial config patch and return (status_dict, needs_flush)."""
         fields = (
             "enabled", "ads_l2_threshold", "ads_l2_release_threshold", "r2_release_gate",
@@ -183,14 +189,52 @@ class ReactiveTriggerEngine:
             nxt = ReactiveTriggerConfig(**merged)
             self._config = nxt
             prev_overlay = self._active_overlay
-            if not nxt.enabled:
-                self._desired_armed = False
-                self._applied_armed = False
-                self._active_overlay = None
+            r2_now = self._last_r2 if current_r2 is None else current_r2
+            target = None if not nxt.enabled else self._effect_for_state_locked(self._applied_armed)
+            if r2_now >= nxt.r2_release_gate and target != prev_overlay:
+                self._pending_config_sync = True
+                self._deferred_mid_pull_count += 1
+                changed = False
             else:
-                self._active_overlay = self._effect_for_state_locked(self._applied_armed)
-            changed = self._active_overlay != prev_overlay
+                self._pending_config_sync = False
+                if not nxt.enabled:
+                    self._desired_armed = False
+                    self._applied_armed = False
+                    self._active_overlay = None
+                else:
+                    self._active_overlay = target
+                changed = self._active_overlay != prev_overlay
         return self.get_status(), changed
+
+    def _sync_disabled_locked(self, r2: int) -> ReactiveTriggerStep:
+        if not self._pending_config_sync:
+            return ReactiveTriggerStep(False, False, False, False, None)
+        if r2 >= self._config.r2_release_gate:
+            self._deferred_mid_pull_count += 1
+            return ReactiveTriggerStep(
+                False, self._applied_armed, True, False, self._active_overlay
+            )
+        had = self._active_overlay is not None
+        self._desired_armed = self._applied_armed = False
+        self._active_overlay = None
+        self._pending_config_sync = False
+        return ReactiveTriggerStep(had, False, False, False, None)
+
+    def _sync_steady_overlay_locked(self, r2: int) -> ReactiveTriggerStep:
+        want = self._effect_for_state_locked(self._applied_armed)
+        if want == self._active_overlay:
+            self._pending_config_sync = False
+            return ReactiveTriggerStep(
+                False, self._applied_armed, False, False, self._active_overlay
+            )
+        if r2 >= self._config.r2_release_gate:
+            self._deferred_mid_pull_count += 1
+            return ReactiveTriggerStep(
+                False, self._applied_armed, True, False, self._active_overlay
+            )
+        self._active_overlay = want
+        self._pending_config_sync = False
+        return ReactiveTriggerStep(True, self._applied_armed, False, False, self._active_overlay)
 
     def evaluate(
         self,
@@ -202,13 +246,14 @@ class ReactiveTriggerEngine:
         """Evaluate L2/R2 analog positions with strict R2 release gate and hysteresis."""
         ts = _req_now(now)
         with self._lock:
+            self._last_r2 = inp.r2
             if not self._config.enabled:
-                return ReactiveTriggerStep(False, False, False, False, None)
+                return self._sync_disabled_locked(inp.r2)
             if yield_active:
                 had = self._active_overlay is not None
-                self._desired_armed = False
-                self._applied_armed = False
+                self._desired_armed = self._applied_armed = False
                 self._active_overlay = None
+                self._pending_config_sync = False
                 return ReactiveTriggerStep(had, False, False, False, None)
             cfg = self._config
             if not self._desired_armed and inp.l2 >= cfg.ads_l2_threshold:
@@ -216,11 +261,7 @@ class ReactiveTriggerEngine:
             elif self._desired_armed and inp.l2 <= cfg.ads_l2_release_threshold:
                 self._desired_armed = False
             if self._desired_armed == self._applied_armed:
-                if self._active_overlay is None and cfg.disarmed_r2_mode == "off":
-                    self._active_overlay = self._effect_for_state_locked(False)
-                return ReactiveTriggerStep(
-                    False, self._applied_armed, False, False, self._active_overlay
-                )
+                return self._sync_steady_overlay_locked(inp.r2)
             if inp.r2 >= cfg.r2_release_gate:
                 self._deferred_mid_pull_count += 1
                 return ReactiveTriggerStep(
@@ -234,6 +275,7 @@ class ReactiveTriggerEngine:
             self._applied_armed = self._desired_armed
             self._last_emit_ts = ts
             self._transitions_applied += 1
+            self._pending_config_sync = False
             self._active_overlay = self._effect_for_state_locked(self._applied_armed)
             return ReactiveTriggerStep(
                 True, self._applied_armed, False, False, self._active_overlay
@@ -242,7 +284,9 @@ class ReactiveTriggerEngine:
     def apply_overlay(self, cmd: OutputCommand) -> OutputCommand:
         """Apply current release-gated R2 trigger effect onto resolved OutputCommand."""
         with self._lock:
-            if not self._config.enabled or self._active_overlay is None:
+            if (not self._config.enabled and not self._pending_config_sync) or (
+                self._active_overlay is None
+            ):
                 return cmd
             eff = self._active_overlay
         if not cmd.allow_unofficial_triggers:
@@ -259,7 +303,9 @@ class ReactiveTriggerEngine:
                 "rule": "ads_weapon_couple",
                 "armed": self._applied_armed,
                 "desired_armed": self._desired_armed,
-                "pending_release_gate": self._desired_armed != self._applied_armed,
+                "pending_release_gate": (
+                    self._desired_armed != self._applied_armed or self._pending_config_sync
+                ),
                 "transitions_applied": self._transitions_applied,
                 "deferred_mid_pull_count": self._deferred_mid_pull_count,
                 "rate_limited_count": self._rate_limited_count,
@@ -277,6 +323,7 @@ class _ReactiveHost(Protocol):
     _fw2: Any
     _fw3: Any
     _reactive_triggers: ReactiveTriggerEngine
+    _latest_input: InputState
     def _primary_path(self) -> str: ...
     def _flush_output_safe(
         self, *, now: float | None = None, note: str = "", record: bool = True
@@ -306,7 +353,8 @@ class _TriggerRulesEngineMixin:
     def update_reactive_triggers_config(
         self: _ReactiveHost, patch: Mapping[str, Any]
     ) -> dict[str, Any]:
-        status, needs_flush = self._reactive_triggers.update_config(patch)
+        cur_r2 = getattr(getattr(self, "_latest_input", None), "r2", 0)
+        status, needs_flush = self._reactive_triggers.update_config(patch, current_r2=cur_r2)
         if needs_flush and not self._policy.yield_active:
             self._flush_output_safe(note="reactive_triggers")
         return status

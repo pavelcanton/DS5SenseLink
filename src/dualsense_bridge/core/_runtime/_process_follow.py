@@ -308,6 +308,10 @@ class ProcessLoopbackAutoFollower:
                 )
             self._config = nxt
             self._clear_pending_locked()
+            if not nxt.enabled:
+                self._attached_pid = None
+                self._attached_exe = ""
+                self._last_reason = "disabled"
             return self._config
 
     def on_manual_configure(self, target_pid: int | None) -> None:
@@ -331,15 +335,45 @@ class ProcessLoopbackAutoFollower:
             return None
         return fg.pid, exe
 
-    def _handle_ineligible_locked(self) -> AutoFollowDecision:
+    def _handle_ineligible_locked(self, *, commit: bool = True) -> AutoFollowDecision:
         self._clear_pending_locked()
         if self._attached_pid is not None and not self._config.sticky_on_alt_tab:
-            self._attached_pid = None
-            self._attached_exe = ""
-            self._last_reason = "alt_tab_fallback"
+            if commit:
+                self._attached_pid = None
+                self._attached_exe = ""
+                self._last_reason = "alt_tab_fallback"
             return AutoFollowDecision("fallback_system", None, "", "alt_tab_fallback")
         self._last_reason = "sticky" if self._attached_pid is not None else "ignored"
         return AutoFollowDecision("noop", reason=self._last_reason)
+
+    def _check_exited_locked(self, *, commit: bool) -> AutoFollowDecision | None:
+        if self._attached_pid is None or self._pid_alive_fn(self._attached_pid):
+            return None
+        self._clear_pending_locked()
+        if self._config.fallback_to_system_on_exit:
+            if commit:
+                self._attached_pid, self._attached_exe = None, ""
+                self._last_reason = "process_exited"
+            return AutoFollowDecision("fallback_system", None, "", "process_exited")
+        self._attached_pid, self._attached_exe = None, ""
+        return None
+
+    def commit_decision(self, dec: AutoFollowDecision) -> None:
+        """Commit an attach or fallback_system decision after backend apply succeeds."""
+        with self._lock:
+            self._clear_pending_locked()
+            if dec.action == "attach":
+                self._attached_pid, self._attached_exe = dec.target_pid, dec.target_exe
+                self._last_reason = dec.reason
+            elif dec.action == "fallback_system":
+                self._attached_pid, self._attached_exe = None, ""
+                self._last_reason = dec.reason
+
+    def rollback_pending(self, reason: str = "apply_failed") -> None:
+        """Clear pending debounce state after a failed backend configure without mutating attach."""
+        with self._lock:
+            self._clear_pending_locked()
+            self._last_reason = reason
 
     def evaluate(
         self,
@@ -348,6 +382,7 @@ class ProcessLoopbackAutoFollower:
         *,
         yield_active: bool = False,
         now: float | None = None,
+        commit: bool = True,
     ) -> AutoFollowDecision:
         """Evaluate foreground process state and return a deterministic attach/fallback action."""
         ts = _req_now(now)
@@ -364,15 +399,11 @@ class ProcessLoopbackAutoFollower:
                 self._clear_pending_locked()
                 self._last_reason = "yield_active"
                 return AutoFollowDecision("noop", reason="yield_active")
-            if self._attached_pid is not None and not self._pid_alive_fn(self._attached_pid):
-                self._attached_pid, self._attached_exe = None, ""
-                self._clear_pending_locked()
-                if self._config.fallback_to_system_on_exit:
-                    self._last_reason = "process_exited"
-                    return AutoFollowDecision("fallback_system", None, "", "process_exited")
+            if (exited := self._check_exited_locked(commit=commit)) is not None:
+                return exited
             cand = self._is_candidate_eligible_locked(fg, matched_game)
             if cand is None:
-                return self._handle_ineligible_locked()
+                return self._handle_ineligible_locked(commit=commit)
             pid, exe = cand
             if (pid, exe) == (self._attached_pid, self._attached_exe):
                 self._clear_pending_locked()
@@ -383,9 +414,10 @@ class ProcessLoopbackAutoFollower:
             if elapsed < self._config.focus_debounce_s:
                 self._last_reason = "debouncing"
                 return AutoFollowDecision("noop", reason="debouncing")
-            self._attached_pid, self._attached_exe = pid, exe
-            self._clear_pending_locked()
-            self._last_reason = "auto_attached"
+            if commit:
+                self._attached_pid, self._attached_exe = pid, exe
+                self._clear_pending_locked()
+                self._last_reason = "auto_attached"
             return AutoFollowDecision(
                 "attach", target_pid=pid, target_exe=exe, reason="auto_attached"
             )
@@ -445,17 +477,20 @@ def _apply_auto_follow_step(
 ) -> None:
     af = host._fw3._auto_follow
     af.set_supported(host._fw3._process_loopback_supported, host._fw3._os_build)
-    dec = af.evaluate(fg, game, yield_active=host._policy.yield_active, now=now)
+    dec = af.evaluate(fg, game, yield_active=host._policy.yield_active, now=now, commit=False)
     if dec.action == "noop":
         return
     target_pid = dec.target_pid if dec.action == "attach" else None
-    suppress_errs = (ProcessLoopbackUnsupportedError, OSError, RuntimeError, ValueError)
-    with contextlib.suppress(*suppress_errs):
+    try:
         host._fw3.configure_process_loopback(
             target_pid, include_tree=True, is_mock=lambda: host.is_mock,
             apply_factory_cb=lambda f: host._audio.apply_capture_factory(host._live_haptics, f),
             _from_auto_follow=True, _exe_override=dec.target_exe,
         )
+    except (ProcessLoopbackUnsupportedError, OSError, RuntimeError, ValueError):
+        af.rollback_pending("apply_failed")
+        return
+    af.commit_decision(dec)
 
 
 class _ProcessFollowEngineMixin:

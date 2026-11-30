@@ -16,10 +16,7 @@ _MIN_POS, _MAX_POS, _MIN_SPACING, _MAX_DETENTS = 16, 245, 12, 8
 _MIN_HYST, _MAX_HYST, _MIN_SR, _MAX_SR, _MAX_PULSES = 2, 32, 1_000, 768_000, 4
 _RELEASE_SCALE, _DECAY_MULT, _TIME_EPS_S, _PULSE_END_EPS_S = 0.7, 5.0, 1e-9, 1e-12
 _FLOAT_BOUNDS: tuple[tuple[str, float, float], ...] = (
-    ("strength", 0.05, 1.0), ("pulse_ms", 4.0, 30.0),
-    ("pulse_hz", 60.0, 320.0), ("cooldown_ms", 10.0, 250.0),
-)
-
+    ("strength", 0.05, 1.0), ("pulse_ms", 4.0, 30.0), ("pulse_hz", 60.0, 320.0), ("cooldown_ms", 10.0, 250.0))  # noqa: E501
 def _require_bool(name: str, value: object) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be a bool, got {type(value).__name__}")
@@ -211,6 +208,14 @@ def _accumulate_pulse(p: _ActivePulse, out: list[float] | None, n: int, sr: int,
     p.sample_idx = b_idx + n if ex else p.sample_idx
     p.elapsed_s = p.sample_idx * inv_sr if ex else b_t + n * inv_sr
     return p.elapsed_s < lim, out
+def _sanitize_planar_chan(vals: list[float], n: int) -> tuple[list[float], bool]:
+    isf, ok, out = math.isfinite, True, list[float]()
+    for v in (vals if len(vals) == n else vals[:n]):
+        if not (-1e300 <= v <= 1e300):
+            v = v if isf(v) else 0.0
+            ok = ok and (-1e300 <= v <= 1e300)
+        out.append(v)
+    return out, ok
 def _mix_planar_tanh(
     bl: Sequence[float], br: Sequence[float], lr: list[float] | None, rr: list[float] | None, ok: bool,  # noqa: E501
 ) -> tuple[list[float], list[float]]:
@@ -339,15 +344,15 @@ class TriggerVcmDetentSynthesizer:
         ol, or_ = _mix_planar_tanh(z, z, lr, rr, True)
         return list(zip(ol, or_, strict=True))
     def mix_into_vcm_planar(self, vcm_l: list[float], vcm_r: list[float], *, sample_rate: int = USB_AUDIO_SAMPLE_RATE) -> tuple[list[float], list[float]]:  # noqa: E501
-        count = len(vcm_l)
+        sr, count = _require_int("sample_rate", sample_rate, _MIN_SR, _MAX_SR), min(len(vcm_l), len(vcm_r))  # noqa: E501
         if count == 0:
             return vcm_l, vcm_r
         with self._lock:
             if not self._config.enabled or (not self._left.pulses and not self._right.pulses):
                 return vcm_l, vcm_r
-            lr = _render_channel_pulses(self._left.pulses, count, sample_rate)
-            rr = _render_channel_pulses(self._right.pulses, count, sample_rate)
-        return _mix_planar_tanh(vcm_l, vcm_r, lr, rr, True)
+            (bl, ok_l), (br, ok_r) = _sanitize_planar_chan(vcm_l, count), _sanitize_planar_chan(vcm_r, count)  # noqa: E501
+            lr, rr = _render_channel_pulses(self._left.pulses, count, sr), _render_channel_pulses(self._right.pulses, count, sr)  # noqa: E501
+        return _mix_planar_tanh(bl, br, lr, rr, ok_l and ok_r)
     def mix_into_vcm(self, vcm_frames: Sequence[tuple[float, float]], *, sample_rate: int = USB_AUDIO_SAMPLE_RATE) -> list[tuple[float, float]]:  # noqa: E501
         if (not isinstance(vcm_frames, Sequence)
                 or isinstance(vcm_frames, (str, bytes, bytearray, memoryview))):

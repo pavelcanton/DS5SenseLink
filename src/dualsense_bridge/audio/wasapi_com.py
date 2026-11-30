@@ -514,6 +514,19 @@ def _is_recoverable_device_error(exc: BaseException) -> bool:
     return any(marker in msg for marker in _RECOVERABLE_ERROR_MARKERS)
 
 
+def _is_access_denied_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    hr = getattr(exc, "hresult", None)
+    if isinstance(hr, int) and not isinstance(hr, bool) and (hr & 0xFFFFFFFF) == 0x80070005:
+        return True
+    if getattr(exc, "winerror", None) == 5:
+        return True
+    msg = str(exc).lower()
+    markers = ("80070005", "e_accessdenied", "access denied", "access is denied")
+    return any(m in msg for m in markers)
+
+
 def _hr_failed(hr: int) -> bool:
     return (hr & 0x80000000) != 0
 

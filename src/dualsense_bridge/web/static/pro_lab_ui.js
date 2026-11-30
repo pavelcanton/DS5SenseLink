@@ -15,7 +15,7 @@
   const WT_EMPTY_ON = "Событий по выбранному фильтру пока нет.";
 
   const makeGuard = () => ({ dirty: false, editGen: 0, inFlight: 0, last: null });
-  const mpGuard = makeGuard(), plGuard = makeGuard(), t2Guard = makeGuard(), detGuard = makeGuard(), wtToggleGuard = makeGuard();
+  const mpGuard = makeGuard(), plGuard = makeGuard(), t2Guard = makeGuard(), detGuard = makeGuard(), wtToggleGuard = makeGuard(), adsGuard = makeGuard();
   let mpActiveSlot = 0, mpSlotNodes = [], lastProfilesKey = "", pendingProfiles = null;
   let plSupported = false, plLastProcesses = [], pendingProcState = null;
   let wtEnabled = false, wtBufferedCount = 0, wtLatestSeq = 0, wtLastFetchedSeq = -1, wtLastFetchedChannel = "all";
@@ -340,8 +340,9 @@
     const chkRelease = el("input", { id: "fw3-det-release", type: "checkbox" });
     const chkAds = el("input", { id: "fw3-ads-enabled", type: "checkbox" });
     chkAds.addEventListener("change", async () => {
-      try { await window.DSB.apiJson("/api/triggers/reactive", "POST", { enabled: Boolean(chkAds.checked) }); }
-      catch (err) { chkAds.checked = !chkAds.checked; window.DSB.showAlert(err.message || String(err), "error"); }
+      const desired = Boolean(chkAds.checked); adsGuard.inFlight += 1;
+      try { const res = await window.DSB.apiJson("/api/triggers/reactive", "POST", { enabled: desired }); const rt = unwrap(res, "reactive_triggers"); if (rt && typeof rt.enabled === "boolean") chkAds.checked = rt.enabled; }
+      catch (err) { chkAds.checked = !desired; window.DSB.showAlert(err.message || String(err), "error"); } finally { adsGuard.inFlight = Math.max(0, adsGuard.inFlight - 1); }
     });
     const btnSave = el("button", { id: "btn-fw3-det-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить Detents" });
     const grid = el("div", { className: "form-grid" }, [
@@ -524,7 +525,7 @@
     if (snap.process_loopback) renderProcessLoopback(snap.process_loopback);
     if (snap.audio && snap.audio.haptics_config) renderT2Config(snap.audio.haptics_config);
     if (snap.trigger_detents) renderDetents(snap.trigger_detents);
-    if (snap.reactive_triggers) syncCheckbox("fw3-ads-enabled", snap.reactive_triggers.enabled === true, document.activeElement);
+    if (snap.reactive_triggers && adsGuard.inFlight === 0) syncCheckbox("fw3-ads-enabled", snap.reactive_triggers.enabled === true, document.activeElement);
     if (snap.wiretap) renderWiretapStatus(snap.wiretap);
   }
   const mountCard = (hostId, cardId, card) => { const h = $(hostId); if (!h) return; const ex = $(cardId); if (ex) ex.replaceWith(card); else h.append(card); };

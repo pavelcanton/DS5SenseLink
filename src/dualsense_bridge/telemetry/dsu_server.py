@@ -265,6 +265,9 @@ def _wait_foreign_close(
         sync_evt.wait(min(0.02, remaining))
 
 
+_TRANSPORT_CLOSE_TIMEOUT_S: float = 1.0
+
+
 async def _close_and_wait_transport(
     transport: asyncio.DatagramTransport,
     old_loop: asyncio.AbstractEventLoop | None,
@@ -274,13 +277,26 @@ async def _close_and_wait_transport(
 ) -> None:
     scheduled_foreign = _close_transport_safely(transport, old_loop)
     if closed_evt is not None and old_loop is running_loop and not old_loop.is_closed():
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(closed_evt.wait(), timeout=1.0)
+        try:
+            await asyncio.wait_for(closed_evt.wait(), timeout=_TRANSPORT_CLOSE_TIMEOUT_S)
+        except TimeoutError:
+            _close_raw_socket(transport)
+        except asyncio.CancelledError:
+            _close_raw_socket(transport)
+            raise
     elif scheduled_foreign and old_loop is not None:
         if closed_sync_evt is not None:
-            await asyncio.to_thread(
-                _wait_foreign_close, transport, old_loop, closed_sync_evt, 1.0
-            )
+            try:
+                await asyncio.to_thread(
+                    _wait_foreign_close,
+                    transport,
+                    old_loop,
+                    closed_sync_evt,
+                    _TRANSPORT_CLOSE_TIMEOUT_S,
+                )
+            except asyncio.CancelledError:
+                _close_raw_socket(transport)
+                raise
         else:
             _close_raw_socket(transport)
 
