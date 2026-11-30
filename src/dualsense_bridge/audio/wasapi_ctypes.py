@@ -135,6 +135,29 @@ def pack_render_planar_f32_vcm_only(
     return out_f.tobytes()
 
 
+def _pack_render_f32_vcm_only(
+    vcm_slice: list[tuple[float, float]], ch: int, total: int
+) -> bytes:
+    isf = math.isfinite
+    out_f = array.array("f")
+    out_f.frombytes(bytes(total * 4))
+    vcm_l: list[float] = []
+    vcm_r: list[float] = []
+    app_l, app_r = vcm_l.append, vcm_r.append
+    for vl, vr in vcm_slice:
+        if not (-1.0 <= vl <= 1.0):
+            vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+        if not (-1.0 <= vr <= 1.0):
+            vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+        app_l(vl)
+        app_r(vr)
+    out_f[2::ch] = array.array("f", vcm_l)
+    out_f[3::ch] = array.array("f", vcm_r)
+    if sys.byteorder != "little":
+        out_f.byteswap()
+    return out_f.tobytes()
+
+
 def _pack_render_float32(
     stereo_frames: list[tuple[float, float]],
     vcm_frames: list[tuple[float, float]],
@@ -143,26 +166,10 @@ def _pack_render_float32(
     gain: float,
 ) -> bytes:
     total = n_frames * ch
-    isf = math.isfinite
     vcm_slice = vcm_frames if len(vcm_frames) == n_frames else vcm_frames[:n_frames]
     if gain == 0.0:
-        out_f = array.array("f")
-        out_f.frombytes(bytes(total * 4))
-        vcm_l: list[float] = []
-        vcm_r: list[float] = []
-        app_l, app_r = vcm_l.append, vcm_r.append
-        for vl, vr in vcm_slice:
-            if not (-1.0 <= vl <= 1.0):
-                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
-            if not (-1.0 <= vr <= 1.0):
-                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
-            app_l(vl)
-            app_r(vr)
-        out_f[2::ch] = array.array("f", vcm_l)
-        out_f[3::ch] = array.array("f", vcm_r)
-        if sys.byteorder != "little":
-            out_f.byteswap()
-        return out_f.tobytes()
+        return _pack_render_f32_vcm_only(vcm_slice, ch, total)
+    isf = math.isfinite
     buf = [0.0] * total
     st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
     idx = 0
@@ -176,10 +183,7 @@ def _pack_render_float32(
             vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
         if not (-1.0 <= vr <= 1.0):
             vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
-        buf[idx] = ul
-        buf[idx + 1] = ur
-        buf[idx + 2] = vl
-        buf[idx + 3] = vr
+        buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = ul, ur, vl, vr
         idx += ch
     if total == 2048:
         return _PACK_512X4_F32.pack(*buf)
@@ -607,6 +611,18 @@ class Win32WasapiDualSenseRender:
             com_release(owned)
             raise
 
+    @staticmethod
+    def _read_render_buffer_size(client_ptr: int) -> int:
+        buf_sz = wintypes.UINT(0)
+        hr_sz = int(
+            _vtable_func(client_ptr, 4, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
+                client_ptr, ctypes.byref(buf_sz)
+            )
+        )
+        if _hr_failed(hr_sz) or buf_sz.value == 0:
+            _raise_wasapi_hr("DualSense GetBufferSize", hr_sz)
+        return int(buf_sz.value)
+
     def _open_candidate_device(
         self, enum_ptr: int, ep: WasapiEndpointDescriptor
     ) -> WasapiRenderFormat:
@@ -622,14 +638,7 @@ class Win32WasapiDualSenseRender:
             client_ptr, render_evt, period, ev_mode = self._init_render_client(
                 dev_ptr, raw_client, mix_ptr_val
             )
-            buf_sz = wintypes.UINT(0)
-            hr_sz = int(
-                _vtable_func(client_ptr, 4, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
-                    client_ptr, ctypes.byref(buf_sz)
-                )
-            )
-            if _hr_failed(hr_sz) or buf_sz.value == 0:
-                _raise_wasapi_hr("DualSense GetBufferSize", hr_sz)
+            buf_frames = self._read_render_buffer_size(client_ptr)
             render_ptr = _get_audio_service(client_ptr, IID_IAUDIO_RENDER_CLIENT)
             fns = self._resolve_render_vtable(client_ptr, render_ptr)
             hr_start = int(_vtable_func(client_ptr, 10, ctypes.c_long)(client_ptr))
@@ -638,7 +647,7 @@ class Win32WasapiDualSenseRender:
             self._endpoint_name = ep.friendly_name or ep.endpoint_id
             self._client, self._render, self._fmt = client_ptr, render_ptr, fmt
             self._event, self._period_frames, self._event_driven = render_evt, period, ev_mode
-            self._buf_frames = int(buf_sz.value)
+            self._buf_frames = buf_frames
             self._fn_get_pad, self._fn_get_buf, self._fn_rel_buf = fns
             client_ptr = render_ptr = render_evt = None
             return fmt
@@ -719,7 +728,10 @@ class Win32WasapiDualSenseRender:
             sr = self._fmt.sample_rate if self._fmt else 48_000
             p_ms = round((self._period_frames * 1000.0) / sr) if self._period_frames > 0 else 10
             wait_ms = max(2, min(20, p_ms))
-            if int(self._k32.WaitForSingleObject(self._event, wait_ms)) == WAIT_OBJECT_0:
+            wait_res = int(self._k32.WaitForSingleObject(self._event, wait_ms))
+            if wait_res == WAIT_FAILED:
+                raise OSError("WASAPI render WaitForSingleObject failed")
+            if wait_res == WAIT_OBJECT_0:
                 hr_pad = int(self._fn_get_pad(self._client, ctypes.byref(padding)))
                 if _hr_failed(hr_pad):
                     _raise_wasapi_hr("DualSense GetCurrentPadding", hr_pad)

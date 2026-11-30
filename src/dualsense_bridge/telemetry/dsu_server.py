@@ -747,12 +747,12 @@ class DsuMotionServer:
         self._last_raw_sensor_ts = raw_ts
         return (self._unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
 
-    def push_input_state(
-        self, state: InputState, *, calibration: ImuCalibration | None = None,
-        calibrated_sample: CalibratedImuSample | None = None,
-        connection_mode: ConnectionMode = "usb", connected: bool = True,
-    ) -> int:
-        """Encode latest calibrated DualSense state and broadcast to active DSU subscribers."""
+    @staticmethod
+    def _validate_push_inputs(
+        state: InputState, calibration: ImuCalibration | None,
+        calibrated_sample: CalibratedImuSample | None,
+        connection_mode: ConnectionMode, connected: bool,
+    ) -> None:
         if not isinstance(state, InputState) or not isinstance(connected, bool):
             raise TypeError("state must be InputState and connected must be bool")
         if calibration is not None and not isinstance(calibration, ImuCalibration):
@@ -761,6 +761,16 @@ class DsuMotionServer:
             raise TypeError("calibrated_sample must be CalibratedImuSample or None")
         if connection_mode not in _VALID_CONN_MODES:
             raise ValueError(f"Invalid connection_mode: {connection_mode!r}")
+
+    def push_input_state(
+        self, state: InputState, *, calibration: ImuCalibration | None = None,
+        calibrated_sample: CalibratedImuSample | None = None,
+        connection_mode: ConnectionMode = "usb", connected: bool = True,
+    ) -> int:
+        """Encode latest calibrated DualSense state and broadcast to active DSU subscribers."""
+        self._validate_push_inputs(
+            state, calibration, calibrated_sample, connection_mode, connected,
+        )
         raw_ts = int(state.sensor_timestamp) & 0xFFFFFFFF
         with self._state_lock:
             ts_us = self._advance_sensor_ticks_locked(raw_ts, connected)

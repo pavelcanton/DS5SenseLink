@@ -304,6 +304,22 @@ def test_w5_perf07_lazy_cli_imports_monkeypatches_and_lazy_catalog() -> None:
         cli._announce_server_ready("127.0.0.1", 8765, "DS5", open_browser=True)
         mock_open.assert_called_once_with("http://127.0.0.1:8765")
 
+    # Fresh subprocess verifies core/__init__ + game_detector keep GAME_CATALOG truly lazy
+    lazy_cat_code = (
+        "import dualsense_bridge.core.game_detector as gd\n"
+        "assert 'GAME_CATALOG' not in gd.__dict__\n"
+        "assert gd._load_bundled_game_catalog.cache_info().currsize == 0\n"
+        "cat = gd.GAME_CATALOG\n"
+        "assert len(cat) >= 50 and gd._load_bundled_game_catalog.cache_info().currsize == 1\n"
+        "from dualsense_bridge.core import GAME_CATALOG as CORE_CAT\n"
+        "assert CORE_CAT == cat\n"
+    )
+    res_cat = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", lazy_cat_code],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    assert res_cat.returncode == 0, res_cat.stderr
+
     # Verify GameDetector accepts explicit empty catalog without forcing bundled load
     class _NullProbe:
         def get_foreground_exe(self) -> str | None:

@@ -423,6 +423,39 @@ class AudioToHapticsProcessor:
         return pcm
 
 
+def _fill_4ch_pcm16_samples(
+    stereo_frames: Sequence[tuple[float, float]],
+    vcm_frames: Sequence[tuple[float, float]],
+    buf: list[int],
+    gain: float,
+) -> None:
+    isf, rnd = math.isfinite, round
+    if gain == 0.0:
+        idx = 2
+        for vl, vr in vcm_frames:
+            if not (-1.0 <= vl <= 1.0):
+                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            if not (-1.0 <= vr <= 1.0):
+                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            buf[idx], buf[idx + 1] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+            idx += 4
+        return
+    idx = 0
+    for (sl, sr), (vl, vr) in zip(stereo_frames, vcm_frames, strict=True):
+        ul, ur = sl * gain, sr * gain
+        if not (-1.0 <= ul <= 1.0):
+            ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
+        if not (-1.0 <= ur <= 1.0):
+            ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
+        if not (-1.0 <= vl <= 1.0):
+            vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+        if not (-1.0 <= vr <= 1.0):
+            vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+        buf[idx], buf[idx + 1] = rnd(ul * 32767.0), rnd(ur * 32767.0)
+        buf[idx + 2], buf[idx + 3] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+        idx += 4
+
+
 def pack_4ch_pcm16(
     stereo_frames: Sequence[tuple[float, float]],
     vcm_frames: Sequence[tuple[float, float]],
@@ -449,31 +482,7 @@ def pack_4ch_pcm16(
         return b""
     gain = gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
     buf = [0] * (n * 4)
-    isf, rnd = math.isfinite, round
-    if gain == 0.0:
-        idx = 2
-        for vl, vr in vcm_frames:
-            if not (-1.0 <= vl <= 1.0):
-                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
-            if not (-1.0 <= vr <= 1.0):
-                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
-            buf[idx], buf[idx + 1] = rnd(vl * 32767.0), rnd(vr * 32767.0)
-            idx += 4
-    else:
-        idx = 0
-        for (sl, sr), (vl, vr) in zip(stereo_frames, vcm_frames, strict=True):
-            ul, ur = sl * gain, sr * gain
-            if not (-1.0 <= ul <= 1.0):
-                ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
-            if not (-1.0 <= ur <= 1.0):
-                ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
-            if not (-1.0 <= vl <= 1.0):
-                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
-            if not (-1.0 <= vr <= 1.0):
-                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
-            buf[idx], buf[idx + 1] = rnd(ul * 32767.0), rnd(ur * 32767.0)
-            buf[idx + 2], buf[idx + 3] = rnd(vl * 32767.0), rnd(vr * 32767.0)
-            idx += 4
+    _fill_4ch_pcm16_samples(stereo_frames, vcm_frames, buf, gain)
     if n == 512:
         return _PACK_512X4_I16.pack(*buf)
     out_h = array.array("h", buf)
