@@ -667,6 +667,29 @@ def _snapshot_installed_mod_files(
     return saved
 
 
+def _parse_health_manifest_fields(
+    data: dict[str, object], safe_id: str
+) -> tuple[str, list[str], list[str]] | None:
+    mf_id = data.get("mod_id", safe_id)
+    target_raw = data.get("target_dir")
+    created_raw = data.get("created_files", [])
+    backed_up_raw = data.get("backed_up_files", [])
+    if (
+        not isinstance(mf_id, str)
+        or mf_id != safe_id
+        or not isinstance(target_raw, str)
+        or not isinstance(created_raw, list)
+        or not isinstance(backed_up_raw, list)
+        or len(created_raw) > MAX_ZIP_FILES
+        or len(backed_up_raw) > MAX_ZIP_FILES
+        or not all(isinstance(x, str) for x in created_raw)
+        or not all(isinstance(x, str) for x in backed_up_raw)
+        or not (created_raw or backed_up_raw)
+    ):
+        return None
+    return target_raw, created_raw, backed_up_raw
+
+
 class ModInstaller:
     """Stages local .zip drop-ins and installs/rolls back mods with automatic file backups."""
 
@@ -904,6 +927,7 @@ class ModInstaller:
         *,
         version: str | None = None,
         game_id: str = "",
+        expected_zip_sha256: str | None = None,
     ) -> InstalledModRecord:
         """Extract a staged .zip into target_game_dir with full backup & atomic rollback."""
         safe_id = sanitize_mod_id(mod_id)
@@ -912,6 +936,11 @@ class ModInstaller:
                 target_game_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
             )
             zip_path, expected_sha = self._resolve_staged_zip_and_sha(safe_id)
+            if expected_zip_sha256 is not None:
+                pinned = expected_zip_sha256.strip().lower()
+                if expected_sha is not None and not hmac.compare_digest(expected_sha, pinned):
+                    raise ValueError(f"Staged ZIP SHA-256 mismatch for mod {safe_id!r}")
+                expected_sha = pinned
             resolved_ver = (
                 self._read_staged_version(safe_id) if version is None else _clean_short_tag(version)
             )
@@ -933,15 +962,8 @@ class ModInstaller:
                 if backup_dir.exists():
                     _safe_rmtree(backup_dir)
                 return self._run_install_transaction(
-                    safe_id,
-                    zip_fh,
-                    zip_sha,
-                    target_root,
-                    backup_dir,
-                    backup_files_dir,
-                    manifest_path,
-                    version=resolved_ver,
-                    game_id=clean_game_id,
+                    safe_id, zip_fh, zip_sha, target_root, backup_dir, backup_files_dir,
+                    manifest_path, version=resolved_ver, game_id=clean_game_id,
                 )
 
     def _write_install_manifest(
@@ -1092,26 +1114,30 @@ class ModInstaller:
         direct_hid_games: frozenset[str],
         dsx_udp_running: bool,
     ) -> ModHealthStatus:
-        data = _read_manifest_dict(backup_dir / "install_manifest.json", f"manifest {safe_id!r}")
-        target_raw = data.get("target_dir")
-        created_raw = data.get("created_files", [])
-        backed_up_raw = data.get("backed_up_files", [])
+        try:
+            data = _read_manifest_dict(
+                backup_dir / "install_manifest.json", f"manifest {safe_id!r}"
+            )
+        except (OSError, ValueError, RecursionError):
+            game_id, ready = _resolve_health_readiness(
+                safe_id, "", catalog, direct_hid_games, dsx_udp_running
+            )
+            return ModHealthStatus(
+                mod_id=safe_id, game_id=game_id, healthy=False, missing_files_count=0,
+                backup_intact=False, yield_or_dsx_ready=ready,
+            )
         version = _clean_short_tag(data.get("version"))
         game_id, ready = _resolve_health_readiness(
             safe_id, _clean_short_tag(data.get("game_id")),
             catalog, direct_hid_games, dsx_udp_running,
         )
-        if (
-            not isinstance(target_raw, str)
-            or not isinstance(created_raw, list)
-            or not isinstance(backed_up_raw, list)
-            or not all(isinstance(x, str) for x in created_raw)
-            or not all(isinstance(x, str) for x in backed_up_raw)
-        ):
+        parsed = _parse_health_manifest_fields(data, safe_id)
+        if parsed is None:
             return ModHealthStatus(
                 mod_id=safe_id, game_id=game_id, healthy=False, missing_files_count=0,
                 backup_intact=False, yield_or_dsx_ready=ready, installed_version=version,
             )
+        target_raw, created_raw, backed_up_raw = parsed
         all_files = [*created_raw, *backed_up_raw]
         backup_ok = _check_backup_files_intact(backup_dir / "files", backed_up_raw)
         try:
@@ -1128,6 +1154,31 @@ class ModInstaller:
             installed_version=version, total_files_count=len(all_files),
         )
 
+    def _collect_health_targets(self, mod_id: str | None) -> list[tuple[str, pathlib.Path]]:
+        if mod_id is not None:
+            safe_id = sanitize_mod_id(mod_id)
+            try:
+                bkp_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
+                mf = bkp_dir / "install_manifest.json"
+                if not _is_symlink_or_junction(mf) and mf.is_file():
+                    return [(safe_id, bkp_dir)]
+            except (OSError, ValueError):
+                return []
+            return []
+        if not self._backup_root.is_dir():
+            return []
+        targets: list[tuple[str, pathlib.Path]] = []
+        for mf in sorted(self._backup_root.glob("*/install_manifest.json")):
+            try:
+                if _is_symlink_or_junction(mf.parent) or _is_symlink_or_junction(mf):
+                    continue
+                if mf.resolve().parent.parent != self._backup_root:
+                    continue
+                targets.append((sanitize_mod_id(mf.parent.name), mf.parent.resolve()))
+            except (OSError, ValueError):
+                continue
+        return targets
+
     def verify_installed_health(
         self,
         mod_id: str | None = None,
@@ -1138,26 +1189,8 @@ class ModInstaller:
     ) -> list[ModHealthStatus]:
         """Verify installed mod files & backups against game-patch wipes (Zero-PII)."""
         hid_set = frozenset(direct_hid_yield_games)
-        targets: list[tuple[str, pathlib.Path]] = []
-        if mod_id is not None:
-            safe_id = sanitize_mod_id(mod_id)
-            bkp_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
-            if not _is_symlink_or_junction(bkp_dir / "install_manifest.json") and (
-                bkp_dir / "install_manifest.json"
-            ).is_file():
-                targets.append((safe_id, bkp_dir))
-        elif self._backup_root.is_dir():
-            for mf in sorted(self._backup_root.glob("*/install_manifest.json")):
-                if _is_symlink_or_junction(mf.parent) or _is_symlink_or_junction(mf):
-                    continue
-                if mf.resolve().parent.parent != self._backup_root:
-                    continue
-                try:
-                    targets.append((sanitize_mod_id(mf.parent.name), mf.parent.resolve()))
-                except ValueError:
-                    continue
         statuses: list[ModHealthStatus] = []
-        for sid, bdir in targets:
+        for sid, bdir in self._collect_health_targets(mod_id):
             with self._lock, get_mod_stage_lock(sid):
                 statuses.append(
                     self._inspect_single_mod_health(
@@ -1169,7 +1202,7 @@ class ModInstaller:
 
     def _validate_update_manifest(
         self, safe_id: str, target_game_dir: pathlib.Path | None
-    ) -> tuple[pathlib.Path, pathlib.Path, list[str], str]:
+    ) -> tuple[pathlib.Path, pathlib.Path, list[str], list[str], str]:
         backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
         manifest_path = backup_dir / "install_manifest.json"
         if _is_symlink_or_junction(manifest_path):
@@ -1177,13 +1210,16 @@ class ModInstaller:
         if not manifest_path.is_file():
             raise FileNotFoundError(f"No install manifest found for mod {safe_id!r}")
         data = _read_manifest_dict(manifest_path, f"install manifest for mod {safe_id!r}")
+        mf_id = data.get("mod_id", safe_id)
+        if not isinstance(mf_id, str) or mf_id != safe_id:
+            raise ValueError(f"Install manifest mod_id mismatch for mod {safe_id!r}")
         target_raw = data.get("target_dir")
         created_raw = data.get("created_files", [])
         backed_up_raw = data.get("backed_up_files", [])
         if (
             not isinstance(target_raw, str)
-            or not isinstance(created_raw, list)
-            or not isinstance(backed_up_raw, list)
+            or not isinstance(created_raw, list) or not isinstance(backed_up_raw, list)
+            or len(created_raw) > MAX_ZIP_FILES or len(backed_up_raw) > MAX_ZIP_FILES
             or not all(isinstance(x, str) for x in created_raw)
             or not all(isinstance(x, str) for x in backed_up_raw)
         ):
@@ -1197,46 +1233,99 @@ class ModInstaller:
             )
             if req_root != target_root:
                 raise ValueError("Target game directory does not match installed mod target")
-        return backup_dir, target_root, [*created_raw, *backed_up_raw], _clean_short_tag(
-            data.get("game_id")
+        return (
+            backup_dir,
+            target_root,
+            created_raw,
+            backed_up_raw,
+            _clean_short_tag(data.get("game_id")),
         )
 
-    def _prepare_update_snapshot(
+    @staticmethod
+    def _assert_auto_updatable(safe_id: str, catalog: ModCatalog | None) -> None:
+        if catalog is None:
+            return
+        try:
+            entry = catalog.get(safe_id)
+        except (KeyError, ValueError):
+            return
+        if entry.requires_manual_exec or entry.asset_type.lower() != "zip":
+            raise ValueError(
+                f"Mod {safe_id!r} requires manual installation; automatic update disabled."
+            )
+
+    def _snapshot_and_uninstall_for_update(
         self,
         safe_id: str,
         target_game_dir: pathlib.Path | None,
         catalog: ModCatalog | None,
     ) -> tuple[pathlib.Path, pathlib.Path, list[str], bool, str]:
-        if catalog is not None:
-            try:
-                entry = catalog.get(safe_id)
-            except (KeyError, ValueError):
-                entry = None
-            if entry is not None and (
-                entry.requires_manual_exec or entry.asset_type.lower() != "zip"
-            ):
-                raise ValueError(
-                    f"Mod {safe_id!r} requires manual installation; automatic update disabled."
-                )
+        self._assert_auto_updatable(safe_id, catalog)
         with self._lock, get_mod_stage_lock(safe_id):
-            backup_dir, target_root, all_files, game_id = self._validate_update_manifest(
-                safe_id, target_game_dir
+            backup_dir, target_root, created_raw, backed_up_raw, game_id = (
+                self._validate_update_manifest(safe_id, target_game_dir)
+            )
+            _prevalidate_rollback_entries(
+                target_root, backup_dir / "files", created_raw, backed_up_raw, require_backups=True
             )
             tx_dir = self._backup_root / f".update_tx_{safe_id}_{uuid.uuid4().hex}"
             tx_dir.mkdir(parents=True, exist_ok=False)
+            snap_rels: list[str] = []
+            had_staging = False
+            disk_mutated = False
             try:
                 _copy_regular_tree_safe(backup_dir, tx_dir / "old_backup")
                 snap_rels = _snapshot_installed_mod_files(
-                    target_root, all_files, tx_dir / "old_installed"
+                    target_root, [*created_raw, *backed_up_raw], tx_dir / "old_installed"
                 )
                 stage_dir = _safe_child_dir(self._staging_root, safe_id, "staging")
                 had_staging = stage_dir.is_dir()
                 if had_staging:
                     _copy_regular_tree_safe(stage_dir, tx_dir / "old_staging")
+                disk_mutated = True
+                _rollback_changes(
+                    target_root, backup_dir / "files", created_raw, backed_up_raw,
+                    require_backups=True,
+                )
+                _safe_rmtree(backup_dir)
             except BaseException:
-                _cleanup_backup_dir_quiet(tx_dir)
+                can_cleanup = not disk_mutated or self._try_restore_locked(
+                    safe_id, target_root, tx_dir, snap_rels, had_staging
+                )
+                if can_cleanup:
+                    _cleanup_backup_dir_quiet(tx_dir)
                 raise
             return target_root, tx_dir, snap_rels, had_staging, game_id
+
+    def _restore_update_snapshot_locked(
+        self,
+        safe_id: str,
+        target_root: pathlib.Path,
+        tx_dir: pathlib.Path,
+        snap_rels: Sequence[str],
+        had_staging: bool,
+    ) -> None:
+        if _is_symlink_or_junction(target_root):
+            raise ValueError("Refusing rollback restore into symlink or junction target")
+        safe_target = validate_safe_game_dir(
+            target_root, extra_blocked_roots=(self._staging_root, self._backup_root)
+        )
+        backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
+        if backup_dir.exists():
+            _safe_rmtree(backup_dir)
+        _copy_regular_tree_safe(tx_dir / "old_backup", backup_dir)
+        stage_dir = _safe_child_dir(self._staging_root, safe_id, "staging")
+        if stage_dir.exists():
+            _safe_rmtree(stage_dir)
+        if had_staging and (tx_dir / "old_staging").is_dir():
+            _copy_regular_tree_safe(tx_dir / "old_staging", stage_dir)
+        snap_root = (tx_dir / "old_installed").resolve()
+        for raw_rel in snap_rels:
+            rel = _validate_zip_member_relpath(raw_rel, safe_target)
+            src = _resolve_within_root(snap_root, rel, "Rollback snapshot")
+            dest = _resolve_within_root(safe_target, rel, "Rollback restore")
+            if src.is_file():
+                _atomic_restore_backup_file(src, safe_target, rel, dest)
 
     def _restore_update_snapshot(
         self,
@@ -1247,22 +1336,75 @@ class ModInstaller:
         had_staging: bool,
     ) -> None:
         with self._lock, get_mod_stage_lock(safe_id):
-            backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
-            if backup_dir.exists():
-                _safe_rmtree(backup_dir)
-            _copy_regular_tree_safe(tx_dir / "old_backup", backup_dir)
-            stage_dir = _safe_child_dir(self._staging_root, safe_id, "staging")
-            if stage_dir.exists():
-                _safe_rmtree(stage_dir)
-            if had_staging and (tx_dir / "old_staging").is_dir():
-                _copy_regular_tree_safe(tx_dir / "old_staging", stage_dir)
-            snap_root = (tx_dir / "old_installed").resolve()
-            for raw_rel in snap_rels:
-                rel = _validate_zip_member_relpath(raw_rel, target_root)
-                src = _resolve_within_root(snap_root, rel, "Rollback snapshot")
-                dest = _resolve_within_root(target_root, rel, "Rollback restore")
-                if src.is_file():
-                    _atomic_restore_backup_file(src, target_root, rel, dest)
+            self._restore_update_snapshot_locked(
+                safe_id, target_root, tx_dir, snap_rels, had_staging
+            )
+
+    def _try_restore_locked(
+        self,
+        safe_id: str,
+        target_root: pathlib.Path,
+        tx_dir: pathlib.Path,
+        snap_rels: Sequence[str],
+        had_staging: bool,
+    ) -> bool:
+        try:
+            self._restore_update_snapshot_locked(
+                safe_id, target_root, tx_dir, snap_rels, had_staging
+            )
+            return True
+        except (OSError, ValueError) as rb_exc:
+            _LOGGER.error(  # noqa: TRY400
+                "Update rollback failed for %s: %s",
+                safe_id,
+                scrub_windows_paths(str(rb_exc)),
+            )
+            return False
+
+    def _try_restore_update_snapshot(
+        self,
+        safe_id: str,
+        target_root: pathlib.Path,
+        tx_dir: pathlib.Path,
+        snap_rels: Sequence[str],
+        had_staging: bool,
+    ) -> bool:
+        try:
+            self._restore_update_snapshot(safe_id, target_root, tx_dir, snap_rels, had_staging)
+            return True
+        except (OSError, ValueError) as rb_exc:
+            _LOGGER.error(  # noqa: TRY400
+                "Update rollback failed for %s: %s",
+                safe_id,
+                scrub_windows_paths(str(rb_exc)),
+            )
+            return False
+
+    def _get_update_lock(self, safe_id: str) -> asyncio.Lock:
+        lock_key = safe_id.casefold()
+        lock = self._update_locks.get(lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._update_locks[lock_key] = lock
+        return lock
+
+    async def _shielded_restore_update(
+        self,
+        safe_id: str,
+        target_root: pathlib.Path,
+        tx_dir: pathlib.Path,
+        snap_rels: Sequence[str],
+        had_staging: bool,
+    ) -> bool:
+        try:
+            return await asyncio.shield(
+                asyncio.to_thread(
+                    self._try_restore_update_snapshot,
+                    safe_id, target_root, tx_dir, snap_rels, had_staging,
+                )
+            )
+        except BaseException:
+            return False
 
     async def atomic_update_mod(
         self,
@@ -1275,17 +1417,14 @@ class ModInstaller:
     ) -> InstalledModRecord:
         """Atomically update an installed .zip mod (uninstall->download->install) with rollback."""
         safe_id = sanitize_mod_id(mod_id)
-        lock_key = safe_id.casefold()
-        lock = self._update_locks.get(lock_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._update_locks[lock_key] = lock
-        async with lock:
+        if downloader.staging_root.resolve() != self._staging_root:
+            raise ValueError("Downloader staging_root must match ModInstaller staging_root")
+        async with self._get_update_lock(safe_id):
             target_root, tx_dir, snap_rels, had_staging, game_id = await asyncio.to_thread(
-                self._prepare_update_snapshot, safe_id, target_game_dir, catalog
+                self._snapshot_and_uninstall_for_update, safe_id, target_game_dir, catalog
             )
+            tx_cleanup_ok = True
             try:
-                await asyncio.to_thread(self.uninstall_mod, safe_id)
                 staged = await downloader.download_mod(safe_id, nexus_api_key=nexus_api_key)
                 if staged.requires_manual_exec or not staged.filename.lower().endswith(".zip"):
                     raise ValueError(
@@ -1293,17 +1432,22 @@ class ModInstaller:
                         "automatic extraction is disabled."
                     )
                 ver = staged.version or staged.release_tag or ""
-                return await asyncio.to_thread(
-                    self.install_staged_zip, safe_id, target_root, version=ver, game_id=game_id
+                installed = await asyncio.to_thread(
+                    self.install_staged_zip,
+                    safe_id, target_root, version=ver, game_id=game_id,
+                    expected_zip_sha256=staged.sha256,
                 )
+                if not hmac.compare_digest(installed.zip_sha256, staged.sha256.lower()):
+                    raise ValueError(f"Installed ZIP SHA-256 mismatch for mod {safe_id!r}")
+                return installed
             except BaseException:
-                await asyncio.to_thread(
-                    self._restore_update_snapshot,
-                    safe_id, target_root, tx_dir, snap_rels, had_staging,
+                tx_cleanup_ok = await self._shielded_restore_update(
+                    safe_id, target_root, tx_dir, snap_rels, had_staging
                 )
                 raise
             finally:
-                await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
+                if tx_cleanup_ok:
+                    await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
 
     update_installed_mod = atomic_update_mod
 

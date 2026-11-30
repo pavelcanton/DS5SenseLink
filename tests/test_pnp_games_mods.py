@@ -33,6 +33,7 @@ from dualsense_bridge.core.game_detector import (
     _parse_passthrough_mode,
 )
 from dualsense_bridge.core.game_scanner import (
+    MAX_CUSTOM_SCAN_DIRS,
     InstalledGame,
     _parse_xbox_game_config_exes,
     scan_battlenet_games,
@@ -1181,5 +1182,671 @@ class TestModVersionPatchHealthAndAtomicUpdate:
         game_dir.rmdir()
         h_gone = inst.verify_installed_health("nx_ver_mod", catalog=nx_cat)[0]
         assert h_gone.healthy is False and h_gone.missing_files_count == 1
+
+
+@pytest.mark.unit
+class TestJudgeSecurityAndRuntimeRegressions:
+    """Regression oracles for all wave1-judge-1 (#267) and wave1-judge-2 (#268) findings."""
+
+    def test_scan_dir_blocks_ancestors_appdata_special_dirs_and_caps_32_roots(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_home = tmp_path / "FakeUsers" / "PlayerOne"
+        fake_appdata = fake_home / "AppData"
+        fake_roaming = fake_appdata / "Roaming"
+        fake_local = fake_appdata / "Local"
+        fake_programs = fake_local / "Programs"
+        fake_ms = fake_local / "Microsoft"
+        fake_pkgs = fake_local / "Packages"
+        fake_games = fake_home / "Games"
+        for d in (
+            fake_roaming, fake_local, fake_programs, fake_ms, fake_pkgs, fake_games
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.setenv("APPDATA", str(fake_roaming))
+        monkeypatch.setenv("LOCALAPPDATA", str(fake_local))
+
+        for blocked in (
+            fake_home.parent,  # Users ancestor
+            fake_home,  # USERPROFILE exact
+            fake_appdata,  # AppData ancestor of APPDATA/LOCALAPPDATA
+            fake_roaming,
+            fake_local,
+            fake_programs,
+            fake_ms,
+            fake_pkgs,
+            r"C:\Users",
+            r"C:\$Recycle.Bin",
+            r"C:\System Volume Information",
+            r"C:\Recovery",
+            r"C:\Boot",
+            str(fake_games) + "\u2028",
+            str(fake_games) + "\u2029",
+            str(fake_games) + "\u202e",
+        ):
+            with pytest.raises(ValueError):
+                validate_safe_scan_dir(blocked)
+
+        # USERPROFILE\Games stays allowed!
+        assert validate_safe_scan_dir(fake_games) == fake_games.resolve()
+
+        # Bare string/Path rejected; >32 roots capped at MAX_CUSTOM_SCAN_DIRS
+        with pytest.raises(ValueError, match="sequence"):
+            scan_custom_dirs(str(fake_games))
+        with pytest.raises(ValueError, match="sequence"):
+            scan_custom_dirs(fake_games)  # type: ignore[arg-type]
+
+        dirs33: list[pathlib.Path] = []
+        for idx in range(MAX_CUSTOM_SCAN_DIRS + 1):
+            d = tmp_path / f"Root_{idx:02d}"
+            d.mkdir()
+            dirs33.append(d)
+        (dirs33[-1] / "RDR2.exe").write_bytes(b"MZ")
+        assert scan_custom_dirs(dirs33) == []
+
+    def test_scan_custom_dirs_direntry_oserror_and_launcher_dedup(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        custom_root = tmp_path / "CustomRoot"
+        good_dir = custom_root / "z_game"
+        bad_dir = custom_root / "a_locked"
+        good_dir.mkdir(parents=True)
+        bad_dir.mkdir(parents=True)
+        (good_dir / "RDR2.exe").write_bytes(b"MZ")
+
+        orig_scandir = os.scandir
+
+        class _FlakyEntry:
+            def __init__(self, real: os.DirEntry[str], fail: bool) -> None:
+                self._real = real
+                self._fail = fail
+                self.name = real.name
+                self.path = real.path
+
+            def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                if self._fail:
+                    raise PermissionError("entry denied")
+                return self._real.is_file(follow_symlinks=follow_symlinks)
+
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                if self._fail:
+                    raise PermissionError("entry denied")
+                return self._real.is_dir(follow_symlinks=follow_symlinks)
+
+        class _WrapScandir:
+            def __init__(self, path: Any) -> None:
+                self._cm = orig_scandir(path)
+
+            def __enter__(self) -> list[Any]:
+                raw = list(self._cm.__enter__())
+                return [_FlakyEntry(e, e.name == "a_locked") for e in raw]
+
+            def __exit__(self, *a: Any) -> None:
+                self._cm.__exit__(*a)
+
+        monkeypatch.setattr(os, "scandir", lambda p: _WrapScandir(p))
+        found = scan_custom_dirs([custom_root])
+        monkeypatch.undo()
+        assert [g.game_id for g in found] == ["rdr2"]
+
+        # Same game in GOG and Custom -> deduplicated with GOG priority
+        gog_dir = tmp_path / "GogRdr2"
+        gog_dir.mkdir()
+        (gog_dir / "RDR2.exe").write_bytes(b"MZ")
+        merged = scan_installed_games(
+            steam_roots=[], epic_manifests_dir=tmp_path / "no_epic", rockstar_folders={},
+            xbox_roots=[], gog_dirs=[gog_dir], ubisoft_dirs=[], ea_dirs=[],
+            heroic_files=[], battlenet_dirs=[], user_scan_dirs=[custom_root],
+        )
+        assert [(g.game_id, g.launcher) for g in merged] == [("rdr2", "gog")]
+
+    def test_user_scan_dirs_default_parity_and_deleted_folder_removal(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge import paths as paths_mod
+
+        monkeypatch.setenv(paths_mod.ENV_DATA_DIR, str(tmp_path / "appdata"))
+        usb_dir = tmp_path / "USB_Games"
+        keep_dir = tmp_path / "Keep_Games"
+        usb_dir.mkdir()
+        keep_dir.mkdir()
+
+        # Standalone helpers and CatalogManager share the exact same default catalogs dir!
+        add_user_scan_dir(usb_dir)
+        add_user_scan_dir(keep_dir)
+        mgr = CatalogManager()
+        assert mgr.list_user_scan_dirs() == load_user_scan_dirs() == [
+            str(usb_dir.resolve()), str(keep_dir.resolve())
+        ]
+
+        # Delete/unplug USB_Games -> remove_user_scan_dir cleanly unsticks it from JSON on disk!
+        usb_dir.rmdir()
+        assert load_user_scan_dirs() == [str(keep_dir.resolve())]
+        updated = remove_user_scan_dir(usb_dir)
+        assert updated == [str(keep_dir.resolve())]
+        raw_on_disk = json.loads(
+            (paths_mod.default_catalogs_dir() / "user_scan_dirs.json").read_text(encoding="utf-8")
+        )
+        assert raw_on_disk == [str(keep_dir.resolve())]
+
+    def test_nexus_matcher_rejects_version_false_positives_ambiguity_and_bidi(self) -> None:
+        cat = ModCatalog()
+        for false_pos in (
+            "OtherMod-99999-1-104-1700000000.zip",
+            "SkyUI-12604-5-2-660.zip",
+            "DualSense-660-4156-1-0.zip",
+            "-660-1-0.zip",
+            "   -660-1-0.zip",
+            "RDR2\ud800Icons-660-1-0.zip",
+            "RDR2\u202eIcons-660-1-0.zip",
+            "RDR2\u2028Icons-660-1-0.zip",
+            "RDR2\u2029Icons-660-1-0.zip",
+        ):
+            assert match_nexus_mod_id_from_filename(false_pos, cat) is None, false_pos
+
+        assert match_nexus_mod_id_from_filename("RDR2-660-1-2.zip", cat) == "nexus_rdr2_ps_icons"
+        assert match_nexus_mod_id_from_filename(
+            "Spider-Man Icons-660-1-0a-1700000000.zip", cat
+        ) == "nexus_rdr2_ps_icons"
+
+    def test_verify_health_per_mod_resilience_and_atomic_update_hardening(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: Any
+    ) -> None:
+        staging = tmp_path / "staging"
+        backups = tmp_path / "backups"
+        game_dir = tmp_path / "Games" / "Resilient"
+        game_dir.mkdir(parents=True)
+        (game_dir / "orig.ini").write_bytes(b"ORIG")
+
+        zip_v1 = _make_zip_bytes({"orig.ini": b"MOD_V1", "mod.asi": b"ASI"})
+        sha_v1 = hashlib.sha256(zip_v1).hexdigest()
+        entry = ModCatalogEntry.model_validate(
+            _sample_mod_dict(
+                id="good_mod",
+                release_api_url="https://api.github.com/repos/owner/pnp-demo/releases/latest",
+                page_url="https://github.com/owner/pnp-demo/releases",
+            )
+        )
+        cat = ModCatalog([entry])
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+        inst.stage_local_zip("good_mod", "v1.zip", zip_v1)
+        inst.install_staged_zip("good_mod", game_dir, version="v1.0.0", game_id="rdr2")
+
+        # Sibling corrupt manifest, tampered mod_id, and empty file-list never crash batch!
+        (backups / "corrupt_mod").mkdir()
+        (backups / "corrupt_mod" / "install_manifest.json").write_text("{broken", encoding="utf-8")
+        (backups / "tampered_mod").mkdir()
+        (backups / "tampered_mod" / "install_manifest.json").write_text(
+            json.dumps(
+                {
+                    "mod_id": "OTHER_MOD", "target_dir": str(game_dir),
+                    "created_files": ["mod.asi"], "backed_up_files": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (backups / "empty_mod").mkdir()
+        (backups / "empty_mod" / "install_manifest.json").write_text(
+            json.dumps(
+                {
+                    "mod_id": "empty_mod", "target_dir": str(game_dir),
+                    "created_files": [], "backed_up_files": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        batch = {h.mod_id: h for h in inst.verify_installed_health(catalog=cat)}
+        assert batch["good_mod"].healthy is True
+        assert batch["corrupt_mod"].healthy is False and batch["corrupt_mod"].backup_intact is False
+        assert batch["tampered_mod"].healthy is False
+        assert batch["empty_mod"].healthy is False
+
+        # Mismatched downloader staging_root fails closed BEFORE touching disk
+        dl_wrong = ModDownloader(
+            cat, staging_root=tmp_path / "other_stage", fetcher=_ScriptedModFetcher({})
+        )
+        with pytest.raises(ValueError, match="staging_root"):
+            asyncio.run(inst.atomic_update_mod("good_mod", dl_wrong))
+        assert (game_dir / "orig.ini").read_bytes() == b"MOD_V1"
+
+        # Tampered mod_id rejected by atomic_update_mod
+        dl_ok = ModDownloader(
+            cat, staging_root=staging,
+            fetcher=_ScriptedModFetcher({entry.release_api_url: HttpResponseData(500, {}, b"err")}),
+        )
+        with pytest.raises(ValueError, match="mod_id mismatch"):
+            asyncio.run(inst.atomic_update_mod("tampered_mod", dl_ok))
+
+        # Rollback PermissionError preserves tx_dir, propagates original OSError & scrubs host path!
+        def _boom_restore(*_a: Any, **_kw: Any) -> None:
+            raise PermissionError(rf"denied {tmp_path}\SecretPath\locked")
+
+        monkeypatch.setattr(inst, "_restore_update_snapshot", _boom_restore)
+        with caplog.at_level("ERROR"), pytest.raises(OSError, match="HTTP 500"):
+            asyncio.run(inst.atomic_update_mod("good_mod", dl_ok))
+        monkeypatch.undo()
+        tx_dirs = list(backups.glob(".update_tx_good_mod_*"))
+        assert len(tx_dirs) == 1, "Failed rollback MUST preserve tx_dir backup!"
+        assert "SecretPath" not in caplog.text
+        assert sha_v1  # sanity check
+
+    def test_concurrent_uninstall_no_resurrection_and_symlink_guards(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.mods.installer import (
+            _check_backup_files_intact,
+            _copy_regular_tree_safe,
+            _count_missing_installed_files,
+        )
+
+        staging = tmp_path / "st"
+        backups = tmp_path / "bkp"
+        game_dir = tmp_path / "Games" / "RaceGame"
+        game_dir.mkdir(parents=True)
+        (game_dir / "orig.ini").write_bytes(b"ORIG")
+        entry = ModCatalogEntry.model_validate(_sample_mod_dict(id="race_mod"))
+        cat = ModCatalog([entry])
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+        inst.stage_local_zip("race_mod", "v1.zip", _make_zip_bytes({"orig.ini": b"MOD_V1"}))
+        inst.install_staged_zip("race_mod", game_dir, version="v1.0.0")
+
+        # Concurrent uninstall before update -> FileNotFoundError, NO resurrection
+        inst.uninstall_mod("race_mod")
+        dl = ModDownloader(cat, staging_root=staging, fetcher=_ScriptedModFetcher({}))
+        with pytest.raises(FileNotFoundError):
+            asyncio.run(inst.atomic_update_mod("race_mod", dl))
+        assert (game_dir / "orig.ini").read_bytes() == b"ORIG"
+        assert not (backups / "race_mod" / "install_manifest.json").exists()
+
+        # Re-install; missing backup file fails prevalidation BEFORE mutating disk
+        inst.install_staged_zip("race_mod", game_dir, version="v1.0.0")
+        (backups / "race_mod" / "files" / "orig.ini").unlink()
+        with pytest.raises(FileNotFoundError):
+            asyncio.run(inst.atomic_update_mod("race_mod", dl))
+        assert list(backups.glob(".update_tx_*")) == []
+        assert (game_dir / "orig.ini").read_bytes() == b"MOD_V1"
+
+        # Symlink/junction guards on copy/backup/missing helpers
+        outside = tmp_path / "outside_dir"
+        outside.mkdir()
+        (outside / "secret.txt").write_bytes(b"SECRET")
+        junc = tmp_path / "junc_dir"
+        if _create_link_or_junction(junc, outside):
+            with pytest.raises(ValueError, match="symlink or junction"):
+                _copy_regular_tree_safe(junc, tmp_path / "dst1")
+            src_with_junc = tmp_path / "src_junc"
+            src_with_junc.mkdir()
+            _create_link_or_junction(src_with_junc / "sub", outside)
+            with pytest.raises(ValueError, match="symlink or junction"):
+                _copy_regular_tree_safe(src_with_junc, tmp_path / "dst2")
+            assert _check_backup_files_intact(junc, ["secret.txt"]) is False
+            # Target file replaced by directory -> counted as missing
+            (game_dir / "orig.ini").unlink()
+            (game_dir / "orig.ini").mkdir()
+            assert _count_missing_installed_files(game_dir.resolve(), ["orig.ini"]) == 1
+
+        # verify_installed_health skips backup entries whose resolve() raises OSError
+        orig_resolve = pathlib.Path.resolve
+
+        def _flaky_resolve(self: pathlib.Path, strict: bool = False) -> pathlib.Path:
+            if "race_mod" in str(self):
+                raise OSError("resolve failed")
+            return orig_resolve(self, strict=strict)
+
+        monkeypatch.setattr(pathlib.Path, "resolve", _flaky_resolve)
+        assert inst.verify_installed_health() == []
+        assert inst.verify_installed_health("race_mod") == []
+
+    def test_catalog_sync_scan_dir_and_validation_edges(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        from dualsense_bridge.core.catalog_sync import (
+            _parse_buyers_guide,
+            _parse_games_list,
+            _parse_mods_list,
+            _validate_sync_netloc,
+        )
+
+        # Duplicate valid dirs in persisted JSON deduped on load
+        d1 = tmp_path / "GamesA"
+        d1.mkdir()
+        data_dir = tmp_path / "cat_data"
+        data_dir.mkdir()
+        (data_dir / "user_scan_dirs.json").write_text(
+            json.dumps([str(d1), str(d1).upper()]), encoding="utf-8"
+        )
+        assert load_user_scan_dirs(data_dir=data_dir) == [str(d1.resolve())]
+
+        # remove_user_scan_dir refuses symlink/junction data_dir
+        junc_data = tmp_path / "junc_cat_data"
+        if _create_link_or_junction(junc_data, data_dir):
+            with pytest.raises(ValueError, match="symlink or junction"):
+                remove_user_scan_dir(d1, data_dir=junc_data)
+
+        # CatalogManager.upsert_user_mod updates existing user mod in place
+        mgr = CatalogManager(catalogs_dir=data_dir)
+        payload = _sample_mod_dict(id="user_mod_upd", version="1.0.0", requires=["dep_a"])
+        mgr.upsert_user_mod(payload)
+        updated = mgr.upsert_user_mod({**payload, "version": "1.1.0"})
+        assert updated["version"] == "1.1.0"
+
+        # Validation fail-closed edges in catalog_sync
+        _validate_sync_netloc("raw.githubusercontent.com:443")
+        with pytest.raises(ValueError, match="empty host"):
+            _validate_sync_netloc("")
+        with pytest.raises(ValueError, match="JSON array"):
+            _parse_games_list({}, require_non_empty=False)
+        with pytest.raises(ValueError, match="not be empty"):
+            _parse_games_list([], require_non_empty=True)
+        with pytest.raises(ValueError, match="not be empty"):
+            _parse_mods_list([], require_non_empty=True)
+        with pytest.raises(ValueError, match="JSON object"):
+            _parse_buyers_guide([])
+        with pytest.raises(ValueError, match="connection_plans"):
+            _parse_buyers_guide({"revisions": [{"id": "r1"}], "connection_plans": []})
+
+    def test_game_scanner_path_xml_and_registry_defensive_edges(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.core import game_scanner as gs
+
+        # Env resolution control char, OSError, missing exact env, USERPROFILE/.ssh, POSIX root
+        monkeypatch.setenv("DSB_TEST_CTRL", "C:\\bad\ndir")
+        assert gs._resolve_env_path("DSB_TEST_CTRL") is None
+        orig_resolve = pathlib.Path.resolve
+        monkeypatch.setattr(
+            pathlib.Path, "resolve", lambda self, strict=False: (_ for _ in ()).throw(OSError("e"))
+        )
+        assert gs._resolve_env_path("WINDIR") is None
+        monkeypatch.setattr(pathlib.Path, "resolve", orig_resolve)
+
+        fake_home = tmp_path / "home"
+        ssh_dir = fake_home / ".ssh"
+        ssh_dir.mkdir(parents=True)
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+        monkeypatch.delenv("APPDATA", raising=False)
+        assert gs._is_protected_env_root(ssh_dir.resolve()) is True
+        assert gs._is_protected_scan_root(pathlib.PurePosixPath("/etc/passwd")) is True  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="path string"):
+            validate_safe_scan_dir(123)  # type: ignore[arg-type]
+        monkeypatch.setattr(
+            pathlib.Path, "exists", lambda self: (_ for _ in ()).throw(OSError("stat"))
+        )
+        with pytest.raises(ValueError, match="not accessible"):
+            validate_safe_scan_dir(tmp_path / "probe")
+        monkeypatch.undo()
+
+        # Exe basename, XML attrs/comments, non-win32 registry guards
+        assert gs._extract_safe_exe_basename("a\nb.exe") is None
+        assert gs._extract_safe_exe_basename("../evil.exe") is None
+        assert gs._parse_xml_tag_attrs('Executable Name = "a.exe" bad=unq tail="unterm') == {
+            "name": "a.exe"
+        }
+        assert gs._parse_xbox_game_config_exes("<!-- open") == []
+        assert gs._parse_xbox_game_config_exes("<Executable Name='a.exe'") == []
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert gs._iter_hklm_subkey_names(r"SOFTWARE\Missing") == []
+        assert gs._query_hklm_values(r"SOFTWARE\Missing", ("x",)) == {}
+        monkeypatch.undo()
+        assert gs._query_hklm_values(r"SOFTWARE\__NonExistent_DSB_Key__", ("x",)) == {}
+
+    def test_game_scanner_launcher_fallback_edges(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.core import game_detector as gd
+        from dualsense_bridge.core import game_scanner as gs
+
+        cat = (
+            gd.GameMetadata(
+                game_id="alpha_game",
+                title="Alpha Game",
+                exe_names=("alpha.exe",),
+                category="Action",
+                native_dualsense_usb=True,
+                native_dualsense_bt=False,
+                notes="test",
+                passthrough_mode="native_usb_yield",
+                profile_id="default",
+            ),
+        )
+        empty_dir = tmp_path / "EmptyGame"
+        empty_dir.mkdir()
+        game_dir = tmp_path / "XboxGame"
+        content_dir = game_dir / "Content"
+        content_dir.mkdir(parents=True)
+        (content_dir / "alpha.exe").write_bytes(b"MZ")
+        (content_dir / "MicrosoftGame.config").write_bytes(b"\xff\xfe" * 20)
+
+        # Xbox nonexistent root, unreadable config fallback, content.resolve OSError
+        assert len(scan_xbox_games(cat, xbox_roots=[tmp_path / "nope", game_dir])) == 1
+        orig_resolve = pathlib.Path.resolve
+        monkeypatch.setattr(
+            pathlib.Path, "resolve", lambda self, strict=False: (_ for _ in ()).throw(OSError("r"))
+        )
+        assert gs._resolve_xbox_content_dir(game_dir) == game_dir
+        monkeypatch.setattr(pathlib.Path, "resolve", orig_resolve)
+
+        # GOG invalid/non-list/non-dict playTasks, nonexistent & unmatched dirs
+        gog_dir = tmp_path / "GogOdd"
+        gog_dir.mkdir()
+        (gog_dir / "goggame-1.info").write_text('{"playTasks": "bad"}', encoding="utf-8")
+        (gog_dir / "goggame-2.info").write_text(
+            '{"playTasks": [123, {"path": "readme.txt"}, {"path": "alpha.exe"}]}',
+            encoding="utf-8",
+        )
+        assert len(scan_gog_games(cat, gog_dirs=[tmp_path / "missing", empty_dir, gog_dir])) == 1
+
+        # Generic launcher scanner & Heroic invalid paths/types/env
+        assert scan_ubisoft_games(cat, ubisoft_dirs=[tmp_path / "missing", empty_dir]) == []
+        monkeypatch.delenv("APPDATA", raising=False)
+        monkeypatch.delenv("USERPROFILE", raising=False)
+        assert gs._default_heroic_installed_files() == []
+        assert gs._iter_heroic_records(123) == []
+        h_file = tmp_path / "installed.json"
+        h_file.write_text(
+            json.dumps([
+                {"install_path": str(tmp_path / "missing"), "executable": "alpha.exe"},
+                {"install_path": str(empty_dir), "executable": "unknown.exe"},
+            ]),
+            encoding="utf-8",
+        )
+        assert scan_heroic_games(cat, heroic_files=[h_file]) == []
+
+        # _step_custom_scan_dir scandir OSError & duplicate exe across dirs
+        c_root = tmp_path / "CustomDup"
+        (c_root / "A").mkdir(parents=True)
+        (c_root / "B").mkdir(parents=True)
+        (c_root / "A" / "alpha.exe").write_bytes(b"MZ")
+        (c_root / "B" / "alpha.exe").write_bytes(b"MZ")
+        assert len(scan_custom_dirs([c_root], cat)) == 1
+        monkeypatch.setattr(os, "scandir", lambda _p: (_ for _ in ()).throw(OSError("perm")))
+        assert scan_custom_dirs([c_root], cat) == []
+
+    def test_installer_health_and_update_manifest_edges(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dualsense_bridge.mods import installer as mod_inst
+
+        staging = tmp_path / "st"
+        backups = tmp_path / "bkp"
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+        # Missing backup_root returns empty health list
+        assert inst.verify_installed_health() == []
+
+        game_dir = tmp_path / "Games" / "HealthEdge"
+        game_dir.mkdir(parents=True)
+        (game_dir / "orig.ini").write_bytes(b"ORIG")
+        entry = ModCatalogEntry.model_validate(_sample_mod_dict(id="edge_mod"))
+        cat = ModCatalog([entry])
+        z1 = _make_zip_bytes({"orig.ini": b"V1"})
+        z2 = _make_zip_bytes({"orig.ini": b"V2"})
+        z2_sha = hashlib.sha256(z2).hexdigest()
+        inst.stage_local_zip("edge_mod", "v1.zip", z1)
+        inst.install_staged_zip("edge_mod", game_dir, version="v1.0")
+
+        # Junction backup subdir skipped by verify_installed_health
+        outside_bkp = tmp_path / "out_bkp"
+        outside_bkp.mkdir()
+        (outside_bkp / "install_manifest.json").write_text("{}", encoding="utf-8")
+        junc_mod = backups / "junc_mod"
+        if _create_link_or_junction(junc_mod, outside_bkp):
+            ids = [s.mod_id for s in inst.verify_installed_health()]
+            assert "junc_mod" not in ids and "edge_mod" in ids
+
+        # Corrupt target_dir / symlink manifest rejected by uninstall & update
+        bad_dir = backups / "bad_mf"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "install_manifest.json").write_text(
+            json.dumps({"mod_id": "bad_mf", "target_dir": 123, "created_files": []}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Corrupt install manifest"):
+            inst.uninstall_mod("bad_mf")
+        dl = ModDownloader(cat, staging_root=staging, fetcher=_ScriptedModFetcher({}))
+        with pytest.raises(ValueError, match="Corrupt install manifest"):
+            asyncio.run(inst.atomic_update_mod("bad_mf", dl))
+
+        # Symlink manifest guard in uninstall_mod & _validate_update_manifest
+        monkeypatch.setattr(mod_inst, "_is_symlink_or_junction", lambda _p: True)
+        with pytest.raises(ValueError, match="symlink/junction"):
+            inst.uninstall_mod("edge_mod")
+        with pytest.raises(ValueError, match="symlink/junction"):
+            inst._validate_update_manifest("edge_mod", None)
+        monkeypatch.undo()
+
+        # _assert_auto_updatable unknown mod_id -> allowed; valid zip -> allowed
+        ModInstaller._assert_auto_updatable("not_in_cat", cat)
+        ModInstaller._assert_auto_updatable("edge_mod", cat)
+
+        # Explicit matching target_game_dir + second update reuses cached asyncio.Lock
+        rel_url = entry.release_api_url
+        dl_url = "https://github.com/tester/repo/releases/download/v2.0/mod.zip"
+        fetcher = _ScriptedModFetcher({
+            rel_url: HttpResponseData(
+                200, {}, json.dumps({
+                    "tag_name": "v2.0",
+                    "assets": [{"name": "mod.zip", "browser_download_url": dl_url}],
+                }).encode("utf-8"),
+            ),
+            dl_url: HttpResponseData(200, {}, z2),
+        })
+        dl_ok = ModDownloader(cat, staging_root=staging, fetcher=fetcher)
+        # Also remove old staging dir so had_staging=False branch is exercised
+        import shutil
+
+        shutil.rmtree(staging / "edge_mod")
+        rec1 = asyncio.run(
+            inst.atomic_update_mod("edge_mod", dl_ok, target_game_dir=game_dir, catalog=cat)
+        )
+        assert rec1.zip_sha256 == z2_sha
+        rec2 = asyncio.run(inst.atomic_update_mod("edge_mod", dl_ok, target_game_dir=game_dir))
+        assert rec2.zip_sha256 == z2_sha
+
+    def test_installer_update_mid_uninstall_rollback_edges(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import dataclasses
+        import shutil
+
+        from dualsense_bridge.mods import installer as mod_inst
+
+        staging = tmp_path / "st"
+        backups = tmp_path / "bkp"
+        game_dir = tmp_path / "Games" / "MidFail"
+        game_dir.mkdir(parents=True)
+        (game_dir / "orig.ini").write_bytes(b"ORIG")
+        entry = ModCatalogEntry.model_validate(_sample_mod_dict(id="mid_mod"))
+        cat = ModCatalog([entry])
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+        z1 = _make_zip_bytes({"orig.ini": b"V1", "new.txt": b"NEW"})
+        inst.stage_local_zip("mid_mod", "v1.zip", z1)
+        inst.install_staged_zip("mid_mod", game_dir, version="v1.0")
+        shutil.rmtree(staging / "mid_mod")  # test had_staging=False + missing stage_dir restore
+
+        # 1) _rollback_changes fails mid-uninstall -> _try_restore_locked restores cleanly
+        def _fail_rollback(*_a: Any, **_kw: Any) -> tuple[int, int]:
+            (game_dir / "new.txt").unlink()
+            raise OSError("disk busy during uninstall")
+
+        monkeypatch.setattr(mod_inst, "_rollback_changes", _fail_rollback)
+        with pytest.raises(OSError, match="disk busy"):
+            inst._snapshot_and_uninstall_for_update("mid_mod", None, cat)
+        assert (game_dir / "new.txt").read_bytes() == b"NEW"
+        assert list(backups.glob(".update_tx_*")) == []
+
+        # 2) _rollback_changes fails AND _restore_update_snapshot_locked fails -> preserves tx_dir
+        monkeypatch.setattr(
+            inst,
+            "_restore_update_snapshot_locked",
+            lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked")),
+        )
+        with caplog.at_level("ERROR"), pytest.raises(OSError, match="disk busy"):
+            inst._snapshot_and_uninstall_for_update("mid_mod", None, cat)
+        tx_left = list(backups.glob(".update_tx_mid_mod_*"))
+        assert len(tx_left) == 1
+        monkeypatch.undo()
+
+        # 3) _restore_update_snapshot_locked symlink guard + absent snap file + existing backup
+        tx_dir = tx_left[0]
+        inst._restore_update_snapshot_locked(
+            "mid_mod", game_dir, tx_dir, ["orig.ini", "missing_in_snap.txt"], False
+        )
+        assert (game_dir / "orig.ini").read_bytes() == b"V1"
+        junc_tgt = tmp_path / "junc_tgt"
+        if _create_link_or_junction(junc_tgt, game_dir):
+            with pytest.raises(ValueError, match="symlink or junction"):
+                inst._restore_update_snapshot_locked("mid_mod", junc_tgt, tx_dir, [], False)
+        shutil.rmtree(tx_dir)
+
+        # 4) _shielded_restore_update returns False on BaseException
+        def _boom_shield(coro: Any) -> Any:
+            if hasattr(coro, "close"):
+                coro.close()
+            raise RuntimeError("shield fail")
+
+        monkeypatch.setattr(asyncio, "shield", _boom_shield)
+        assert (
+            asyncio.run(inst._shielded_restore_update("mid_mod", game_dir, tmp_path, [], False))
+            is False
+        )
+        monkeypatch.undo()
+
+        # 5) Defensive post-install zip_sha256 mismatch triggers rollback
+        z2 = _make_zip_bytes({"orig.ini": b"V2"})
+        rel_url = entry.release_api_url
+        dl_url = "https://github.com/tester/repo/releases/download/v2.0/mod.zip"
+        fetcher = _ScriptedModFetcher({
+            rel_url: HttpResponseData(
+                200, {}, json.dumps({
+                    "tag_name": "v2.0",
+                    "assets": [{"name": "mod.zip", "browser_download_url": dl_url}],
+                }).encode("utf-8"),
+            ),
+            dl_url: HttpResponseData(200, {}, z2),
+        })
+        dl_ok = ModDownloader(cat, staging_root=staging, fetcher=fetcher)
+        orig_install = inst.install_staged_zip
+
+        def _bad_sha_install(*a: Any, **kw: Any) -> mod_inst.InstalledModRecord:
+            rec = orig_install(*a, **kw)
+            return dataclasses.replace(rec, zip_sha256="0" * 64)
+
+        monkeypatch.setattr(inst, "install_staged_zip", _bad_sha_install)
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            asyncio.run(inst.atomic_update_mod("mid_mod", dl_ok))
+        assert (game_dir / "orig.ini").read_bytes() == b"V1"
+
+
+
+
+
+
+
 
 

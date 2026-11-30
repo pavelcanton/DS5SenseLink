@@ -42,7 +42,7 @@ from dualsense_bridge.mods.catalog import (
     ModCatalogEntry,
     sanitize_mod_id,
 )
-from dualsense_bridge.paths import default_catalogs_dir, user_data_dir
+from dualsense_bridge.paths import default_catalogs_dir
 
 logger = logging.getLogger(__name__)
 
@@ -690,7 +690,7 @@ def _scan_dir_dedup_key(path_text: str) -> str:
 
 
 def _resolve_scan_dirs_root(data_dir: pathlib.Path | None) -> pathlib.Path:
-    return data_dir if data_dir is not None else user_data_dir(create=False)
+    return data_dir if data_dir is not None else default_catalogs_dir()
 
 
 def load_user_scan_dirs(data_dir: pathlib.Path | None = None) -> list[str]:
@@ -759,14 +759,26 @@ def remove_user_scan_dir(
     raw_dir: str | pathlib.Path,
     data_dir: pathlib.Path | None = None,
 ) -> list[str]:
-    """Remove a previously persisted custom game scan directory (raises KeyError if absent)."""
+    """Remove a previously persisted custom game scan directory (even if deleted/unplugged)."""
     if not isinstance(raw_dir, (str, pathlib.Path)) or not str(raw_dir).strip():
         raise ValueError("Custom scan directory must be a non-empty path")
-    current = load_user_scan_dirs(data_dir=data_dir)
+    root = _resolve_scan_dirs_root(data_dir)
+    if is_symlink_or_reparse(root) or has_symlink_or_mount_ancestor(root):
+        raise ValueError("Refusing symlink or junction user data directory")
+    raw_list = _read_local_json(root / _USER_SCAN_DIRS_FILE)
+    stored = (
+        [item for item in raw_list if isinstance(item, str)]
+        if isinstance(raw_list, list)
+        else []
+    )
     target_keys = {_scan_dir_dedup_key(str(raw_dir).strip())}
     with contextlib.suppress(ValueError):
         target_keys.add(_scan_dir_dedup_key(str(validate_safe_scan_dir(raw_dir))))
-    updated = [item for item in current if _scan_dir_dedup_key(item) not in target_keys]
-    if len(updated) == len(current):
+    remaining_raw = [item for item in stored if _scan_dir_dedup_key(item) not in target_keys]
+    if len(remaining_raw) == len(stored):
         raise KeyError("Custom scan directory not found")
-    return save_user_scan_dirs(updated, data_dir=data_dir)
+    valid_remaining: list[str] = []
+    for item in remaining_raw:
+        with contextlib.suppress(ValueError):
+            valid_remaining.append(str(validate_safe_scan_dir(item)))
+    return save_user_scan_dirs(valid_remaining, data_dir=root)

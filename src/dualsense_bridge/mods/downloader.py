@@ -434,7 +434,7 @@ def _build_nexus_download_link_url(release_api_url: str, file_id: int) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, new_path, "", ""))
 
 
-def _choose_nexus_file(files_json: Any, mod_id: str) -> tuple[int, str]:
+def _select_nexus_file_entry(files_json: Any, mod_id: str) -> dict[str, Any]:
     if not isinstance(files_json, dict):
         raise ValueError(f"Invalid NexusMods files payload for {mod_id}")
     raw_files = files_json.get("files", [])
@@ -444,24 +444,14 @@ def _choose_nexus_file(files_json: Any, mod_id: str) -> tuple[int, str]:
     if not files_list:
         raise ValueError(f"No files returned by NexusMods API for {mod_id}")
     main_files = [f for f in files_list if f.get("category_name") == "MAIN"]
-    chosen = (main_files or files_list)[-1]
+    return (main_files or files_list)[-1]
+
+
+def _choose_nexus_file(files_json: Any, mod_id: str) -> tuple[int, str]:
+    chosen = _select_nexus_file_entry(files_json, mod_id)
     file_id = _parse_nexus_file_id(chosen, mod_id)
     filename = sanitize_filename(str(chosen.get("file_name") or f"{mod_id}.zip"))
     return file_id, filename
-
-
-def _extract_nexus_chosen_version(files_json: Any) -> str | None:
-    if not isinstance(files_json, dict):
-        return None
-    raw_files = files_json.get("files", [])
-    if not isinstance(raw_files, list):
-        return None
-    files_list = [f for f in raw_files if isinstance(f, dict)]
-    if not files_list:
-        return None
-    main_files = [f for f in files_list if f.get("category_name") == "MAIN"]
-    chosen = (main_files or files_list)[-1]
-    return _clean_version_tag(chosen.get("version") or chosen.get("mod_version"))
 
 
 def _extract_catalog_nexus_num_id(entry: ModCatalogEntry) -> str | None:
@@ -504,30 +494,66 @@ def _disambiguate_nexus_candidates(
     return matched[0].id if len(matched) == 1 else None
 
 
+def _has_unsafe_nexus_chars(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or 0x80 <= cp <= 0x9F
+            or 0xD800 <= cp <= 0xDFFF
+            or cp in (0x2028, 0x2029, 0x200E, 0x200F, 0x061C)
+            or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+        ):
+            return True
+    return False
+
+
+def _is_nexus_tail_token(tok: str) -> bool:
+    if not tok or len(tok) > 16 or not tok.isascii():
+        return False
+    if tok.isdigit():
+        return True
+    starts_ver = tok[0].isdigit() or (len(tok) >= 2 and tok[0] in ("v", "V") and tok[1].isdigit())
+    if not starts_ver:
+        return False
+    return all(ch.isalnum() or ch in (".", "_") for ch in tok)
+
+
 def match_nexus_mod_id_from_filename(filename: str, catalog: ModCatalog) -> str | None:
     """Match a NexusMods .zip archive filename (e.g. 'Name-660-1-2.zip') to a catalog mod_id."""
     if not isinstance(filename, str) or not filename or len(filename) > 512:
         return None
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in filename):
+    if _has_unsafe_nexus_chars(filename):
         return None
     base = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
     if not base.lower().endswith(".zip"):
         return None
-    stem = base[:-4]
-    parts = stem.split("-")
+    parts = [p.strip() for p in base[:-4].split("-")]
     if len(parts) < 2:
+        return None
+    tail_start = len(parts)
+    while tail_start > 0 and _is_nexus_tail_token(parts[tail_start - 1]):
+        tail_start -= 1
+    if tail_start < 1 or tail_start >= len(parts):
+        return None
+    prefix = "-".join(parts[:tail_start]).strip()
+    if not any(ch.isalnum() for ch in prefix):
+        return None
+    mod_num = parts[tail_start]
+    if not (1 <= len(mod_num) <= 12 and mod_num.isascii() and mod_num.isdigit()):
         return None
     by_num: dict[str, list[ModCatalogEntry]] = {}
     for entry in catalog.list_entries(tier="nexusmods"):
         num_id = _extract_catalog_nexus_num_id(entry)
         if num_id is not None:
             by_num.setdefault(num_id, []).append(entry)
-    for idx in range(1, len(parts)):
-        tok = parts[idx].strip()
-        if 1 <= len(tok) <= 12 and tok.isascii() and tok.isdigit() and tok in by_num:
-            prefix_low = "-".join(parts[:idx]).lower()
-            return _disambiguate_nexus_candidates(prefix_low, by_num[tok])
-    return None
+    if mod_num not in by_num:
+        return None
+    if any(tok != mod_num and tok in by_num for tok in parts[tail_start + 1 :]):
+        return None
+    return _disambiguate_nexus_candidates(prefix.lower(), by_num[mod_num])
 
 
 class ModDownloader:
@@ -664,8 +690,10 @@ class ModDownloader:
             allow_nexus_api=True,
         )
         files_json = _parse_json_bytes(files_bytes, f"NexusMods files for {entry.id}")
-        file_id, filename = _choose_nexus_file(files_json, entry.id)
-        release_tag = _extract_nexus_chosen_version(files_json)
+        chosen = _select_nexus_file_entry(files_json, entry.id)
+        file_id = _parse_nexus_file_id(chosen, entry.id)
+        filename = sanitize_filename(str(chosen.get("file_name") or f"{entry.id}.zip"))
+        release_tag = _clean_version_tag(chosen.get("version") or chosen.get("mod_version"))
         link_url = _build_nexus_download_link_url(entry.release_api_url, file_id)
         _, dl_bytes = await self._fetch_allowlisted(
             link_url,

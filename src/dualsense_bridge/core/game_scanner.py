@@ -45,6 +45,7 @@ LauncherKind = Literal[
 ]
 
 MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024  # 4 MiB read cap for VDF/ACF/Epic/XML manifests
+MAX_CUSTOM_SCAN_DIRS: int = 32
 _MAX_LAYOUT_SCAN_DIRS: int = 512
 _MAX_CUSTOM_SCAN_DEPTH: int = 3
 _MAX_CUSTOM_SCAN_DIRS: int = 512
@@ -53,6 +54,10 @@ _ILLEGAL_WIN_PATH_CHARS: frozenset[str] = frozenset('<>|?*"')
 _GENERIC_GAME_SUBDIRS: frozenset[str] = frozenset(
     {"bin", "binaries", "win64", "x64", "game", "content", "retail", "engine"}
 )
+_WIN_BLOCKED_TOP_DIRS: frozenset[str] = frozenset(
+    {"windows", "programdata", "$recycle.bin", "system volume information", "recovery", "boot"}
+)
+_LOCALAPPDATA_BLOCKED_SUBDIRS: tuple[str, ...] = ("Programs", "Microsoft", "Packages")
 _POSIX_PROTECTED_ROOTS: frozenset[str] = frozenset(
     {"etc", "usr", "bin", "sbin", "proc", "sys", "dev", "system"}
 )
@@ -674,41 +679,64 @@ def scan_rockstar_installs(
 
 
 def _has_control_chars(text: str) -> bool:
-    return any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF
-        for ch in text
-    )
+    for ch in text:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or 0x80 <= cp <= 0x9F
+            or 0xD800 <= cp <= 0xDFFF
+            or cp in (0x2028, 0x2029, 0x200E, 0x200F, 0x061C)
+            or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+        ):
+            return True
+    return False
+
+
+def _resolve_env_path(var: str) -> pathlib.Path | None:
+    env_val = os.environ.get(var, "").strip()
+    if not env_val or _has_control_chars(env_val):
+        return None
+    try:
+        return pathlib.Path(env_val).resolve()
+    except OSError:
+        return None
+
+
+def _is_protected_env_root(resolved: pathlib.Path) -> bool:
+    for var in _WIN_PROTECTED_ENV_VARS:
+        prot = _resolve_env_path(var)
+        if prot is not None and (
+            resolved == prot or resolved.is_relative_to(prot) or prot.is_relative_to(resolved)
+        ):
+            return True
+    for var in _WIN_EXACT_BLOCKED_ENV_VARS:
+        exact = _resolve_env_path(var)
+        if exact is None:
+            continue
+        if resolved == exact or exact.is_relative_to(resolved):
+            return True
+        if var == "USERPROFILE" and resolved.is_relative_to(exact / ".ssh"):
+            return True
+        if var == "LOCALAPPDATA" and any(
+            resolved.is_relative_to(exact / sub) for sub in _LOCALAPPDATA_BLOCKED_SUBDIRS
+        ):
+            return True
+    return False
 
 
 def _is_protected_scan_root(resolved: pathlib.Path) -> bool:
     parts = resolved.parts
     if len(parts) >= 2 and len(parts[0]) >= 2 and parts[0][1] == ":":
         top = parts[1].lower()
-        if top in ("windows", "programdata") or top.startswith("program files"):
+        if top in _WIN_BLOCKED_TOP_DIRS or top.startswith("program files"):
+            return True
+        if len(parts) == 2 and top == "users":
             return True
     elif len(parts) >= 2 and parts[0] == "/" and parts[1].lower() in _POSIX_PROTECTED_ROOTS:
         return True
-    for var in _WIN_PROTECTED_ENV_VARS:
-        env_val = os.environ.get(var, "").strip()
-        if not env_val or _has_control_chars(env_val):
-            continue
-        try:
-            prot = pathlib.Path(env_val).resolve()
-        except OSError:
-            continue
-        if resolved == prot or resolved.is_relative_to(prot):
-            return True
-    for var in _WIN_EXACT_BLOCKED_ENV_VARS:
-        env_val = os.environ.get(var, "").strip()
-        if not env_val or _has_control_chars(env_val):
-            continue
-        try:
-            exact = pathlib.Path(env_val).resolve()
-        except OSError:
-            continue
-        if resolved == exact or (var == "USERPROFILE" and resolved.is_relative_to(exact / ".ssh")):
-            return True
-    return False
+    return _is_protected_env_root(resolved)
 
 
 def validate_safe_scan_dir(raw: str | pathlib.Path) -> pathlib.Path:
@@ -1195,12 +1223,17 @@ def _step_custom_scan_dir(
     children: list[pathlib.Path] = []
     try:
         with os.scandir(cur) as it:
-            entries = list(it)
+            entries = sorted(it, key=lambda e: e.name.lower())
     except OSError:
         return hits, children
     for entry in entries:
         child = pathlib.Path(entry.path)
-        if entry.is_file(follow_symlinks=False) and not is_symlink_or_reparse(child):
+        try:
+            is_file = entry.is_file(follow_symlinks=False)
+            is_dir = not is_file and entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        if is_file and not is_symlink_or_reparse(child):
             game = by_exe.get(entry.name.lower())
             if game is not None and game.game_id not in seen_ids:
                 seen_ids.add(game.game_id)
@@ -1212,11 +1245,7 @@ def _step_custom_scan_dir(
                         game, launcher="custom", install_dir=inst_root, exe_found=canonical
                     )
                 )
-        elif (
-            depth < max_depth
-            and entry.is_dir(follow_symlinks=False)
-            and not is_symlink_or_reparse(child)
-        ):
+        elif depth < max_depth and is_dir and not is_symlink_or_reparse(child):
             children.append(child)
     return hits, children
 
@@ -1228,12 +1257,14 @@ def scan_custom_dirs(
     max_depth: int = _MAX_CUSTOM_SCAN_DEPTH,
 ) -> list[InstalledGame]:
     """Scan validated standalone/custom game folders with strict depth <= 3 and Zero-PII."""
+    if isinstance(user_scan_dirs, (str, bytes, bytearray, pathlib.Path)):
+        raise ValueError("user_scan_dirs must be a sequence of directory paths")
     active = _resolve_catalog(catalog)
     by_exe = {exe.lower(): g for g in active for exe in g.exe_names}
     clamped_depth = max(0, min(int(max_depth), _MAX_CUSTOM_SCAN_DEPTH))
     found: list[InstalledGame] = []
     seen_ids: set[str] = set()
-    for raw_dir in user_scan_dirs:
+    for raw_dir in list(user_scan_dirs)[:MAX_CUSTOM_SCAN_DIRS]:
         try:
             safe_root = validate_safe_scan_dir(raw_dir)
         except ValueError:
