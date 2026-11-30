@@ -1,14 +1,18 @@
-/* DualSense Bridge v0.6.0 — PS5 Minimal Dark/Light Themes, Zero-Reload Simple/Pro Switch & Couch Focus (Strict CSP) */
+/* DualSense Bridge v0.6.1 — PS5 Minimal Dark/Light Themes, Zero-Reload Simple/Pro Switch & Beginner UX (Strict CSP) */
 
 /* 1. Zero-Reload Simple <-> Pro Mode Visibility Switching */
 html[data-ui-mode="simple"] .tabs,
 html[data-ui-mode="simple"] #main-content > .tab-panel,
 html[data-ui-mode="simple"] .brand .subtitle,
+html[data-ui-mode="simple"] #pill-device,
+html[data-ui-mode="simple"] #pill-connection,
 html[data-ui-mode="simple"] #pill-yield,
-html[data-ui-mode="simple"] #pill-source { display: none; }
+html[data-ui-mode="simple"] #pill-source,
+html[data-ui-mode="simple"] #pill-battery { display: none; }
 html[data-ui-mode="simple"] #easy-root { display: block; }
 html[data-ui-mode="pro"] #easy-root,
-html[data-ui-mode="pro"] #easy-conflict-drawer { display: none; }
+html[data-ui-mode="pro"] #easy-conflict-drawer,
+html[data-ui-mode="pro"] #easy-help-drawer { display: none; }
 #easy-root { display: none; }
 
 /* 2. Theme Tokens: Dark Default & Light PS5 Minimal (WCAG 2.2 AA >= 4.5:1 text, >= 3.0:1 UI) */
@@ -386,6 +390,74 @@ html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d977
 .easy-compact-code { font-family: ui-monospace, Consolas, monospace; font-size: 0.74rem; overflow-wrap: anywhere; color: var(--muted); }
 .easy-inline-form { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
 .easy-inline-form input[type="text"] { flex: 1 1 220px; }
+.easy-toggle-item { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; flex: 1 1 210px; }
+.easy-field-hint { display: block; font-size: 0.74rem; color: var(--muted); line-height: 1.38; margin-top: 0.15rem; }
+
+/* 4b. Beginner Help Drawer, Recommended Mod Highlight, Expandable Mod Details & Loader Separation */
+#easy-help-drawer { border-color: var(--easy-pill-accent-bd, #38bdf8); }
+.easy-help-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 0.7rem;
+}
+.easy-help-item {
+  background: var(--easy-surface-2, #162138); border: 1px solid var(--border);
+  border-radius: 10px; padding: 0.75rem 0.9rem; display: flex; flex-direction: column; gap: 0.35rem; min-width: 0;
+}
+.easy-help-item strong { font-size: 0.85rem; color: var(--text); line-height: 1.35; }
+.easy-help-item p { margin: 0; font-size: 0.79rem; color: var(--muted); line-height: 1.48; }
+.list-item.easy-mod-recommended {
+  border-color: var(--easy-pill-ok-bd, #10b981); border-left: 4px solid var(--easy-pill-ok-bd, #10b981);
+  background: #10242d;
+}
+.list-item.easy-mod-recommended:hover { background: #142c36; border-color: #34d399; }
+.list-item p.easy-mod-summary { margin: 0.32rem 0 0; font-size: 0.81rem; color: var(--text); line-height: 1.44; }
+.easy-mod-details {
+  margin-top: 0.5rem; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--easy-surface-deep, #070c18);
+}
+.easy-mod-details summary {
+  display: flex; align-items: center; gap: 0.42rem; min-height: 32px;
+  padding: 0.38rem 0.68rem; cursor: pointer; font-size: 0.78rem; font-weight: 600;
+  color: var(--accent); list-style: none; user-select: none; border-radius: 7px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.easy-mod-details summary:hover { background: rgba(22, 33, 56, 0.72); color: #bae6fd; }
+.easy-mod-details summary::-webkit-details-marker { display: none; }
+.easy-mod-details summary::before {
+  content: ""; width: 0.4rem; height: 0.4rem; flex-shrink: 0;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg); transition: transform 0.15s ease;
+}
+.easy-mod-details[open] summary::before { transform: rotate(45deg); }
+.easy-mod-details-body {
+  padding: 0.58rem 0.75rem 0.7rem; border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 0.48rem; font-size: 0.79rem; color: var(--text);
+}
+.easy-mod-bullets {
+  margin: 0.2rem 0 0; padding-left: 1.15rem; display: flex; flex-direction: column; gap: 0.22rem;
+  font-size: 0.79rem; color: var(--text); line-height: 1.44;
+}
+.easy-mod-review {
+  background: var(--easy-surface-2, #162138); border: 1px solid var(--border);
+  border-left: 3px solid var(--accent); border-radius: 7px;
+  padding: 0.5rem 0.7rem; font-size: 0.79rem; color: var(--text); line-height: 1.46;
+}
+.list-item p.easy-mod-meta { margin: 0; font-size: 0.78rem; color: var(--muted); line-height: 1.42; }
+.easy-mod-meta strong { color: var(--text); }
+.easy-loaders-drawer {
+  border-style: dashed; border-color: var(--border-control);
+  background: var(--easy-surface-deep, #070c18);
+}
+html[data-theme="light"] .list-item.easy-mod-recommended {
+  background: #f0fdf7; border-color: #059669; border-left-color: #059669;
+}
+html[data-theme="light"] .list-item.easy-mod-recommended:hover { background: #e3faef; border-color: #047857; }
+html[data-theme="light"] .easy-mod-details { background: #ffffff; border-color: var(--border); }
+html[data-theme="light"] .easy-mod-details summary { color: #004bb5; }
+html[data-theme="light"] .easy-mod-details summary:hover { background: #eaf0f8; color: #003d94; }
+html[data-theme="light"] .easy-mod-review {
+  background: #eff6ff; border-color: #93c5fd; border-left-color: #0054b8; color: #0f172a;
+}
+html[data-theme="light"] .easy-loaders-drawer { background: #f8fafd; border-color: var(--border-control); }
 #easy-root .hidden, #easy-topbar-controls .hidden { display: none; }
 
 /* 5. Couch Mode (P11) Gamepad Focus Ring, Responsive, Forced Colors & Reduced Motion */
@@ -402,7 +474,9 @@ html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d977
 @media (forced-colors: active) {
   .easy-card, .easy-tile, .easy-seg-group, .easy-icon-btn, .easy-trig-box, .easy-waiting-box,
   .easy-dongle-box, .easy-toggle-row, .easy-couch-panel, .easy-chord-item, .easy-banner,
-  .easy-dropzone, .easy-demo-bar { border-color: CanvasText; box-shadow: none; }
+  .easy-dropzone, .easy-demo-bar, .easy-help-item, .easy-mod-details, .easy-mod-review,
+  .easy-loaders-drawer { border-color: CanvasText; box-shadow: none; }
+  .list-item.easy-mod-recommended { border-color: Highlight; border-left: 4px solid Highlight; box-shadow: none; }
   .easy-seg-btn[aria-pressed="true"],
   .easy-tile[aria-pressed="true"] {
     background-color: Highlight; color: HighlightText; border: 2px solid Highlight; forced-color-adjust: none;
@@ -419,7 +493,7 @@ html[data-theme="light"] .fw3-wt-diff { background: #fef3c7; border-color: #d977
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .easy-seg-btn, .easy-tile, .easy-dropzone {
+  .easy-seg-btn, .easy-tile, .easy-dropzone, .easy-mod-details summary, .easy-mod-details summary::before {
     animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important;
   }
 }
