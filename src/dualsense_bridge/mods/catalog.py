@@ -225,6 +225,7 @@ class ModCatalogEntry(BaseModel):
     sha256_asset_pattern: str | None = None
     pinned_sha256: str | None = None
     requires_manual_exec: bool = False
+    requires: tuple[str, ...] = Field(default=(), max_length=32)
     notes: str = ""
 
     @field_validator("id")
@@ -294,6 +295,24 @@ class ModCatalogEntry(BaseModel):
         if not isinstance(value, bool):
             raise ValueError("requires_manual_exec must be a bool")
         return value
+
+    @field_validator("requires", mode="before")
+    @classmethod
+    def _validate_requires(cls, value: Any) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, (list, tuple)):
+            raise ValueError("requires must be a list or tuple of mod identifiers")
+        if len(value) > 32:
+            raise ValueError(f"requires exceeds max length of 32, got {len(value)}")
+        validated: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            safe = sanitize_mod_id(item)
+            if safe not in seen:
+                seen.add(safe)
+                validated.append(safe)
+        return tuple(validated)
 
     @field_validator("sha256_asset_pattern", mode="before")
     @classmethod

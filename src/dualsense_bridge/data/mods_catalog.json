@@ -35,6 +35,7 @@
     "page_url": "https://github.com/Zyancalili/RDR2-DSX-Rumble/releases/tag/v1.8.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "requires": ["scripthookrdr2dotnet_v2", "lemonui", "ultimate_asi_loader"],
     "notes": "Работает напрямую через встроенный в DualSense Bridge сервер DSX UDP 6969! Не конфликтует с мостом."
   },
   {
@@ -54,6 +55,7 @@
     "page_url": "https://github.com/zelmer69/dualsense4GTA5/releases/tag/1.4.5.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": true,
+    "requires": ["scripthookvdotnet", "lemonui", "ultimate_asi_loader"],
     "notes": "Архив .rar (сохраняется в downloads/mods/ для ручной распаковки через 7-Zip/WinRAR). Работает с DSX UDP 6969 и ScriptHookVDotNet."
   },
   {
@@ -73,6 +75,7 @@
     "page_url": "https://github.com/vrtn096/DualSenseV/releases/tag/v1.1.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": true,
+    "requires": ["scripthookvdotnet", "lemonui", "ultimate_asi_loader"],
     "notes": "Архив .rar для GTA V Legacy (оружие + транспорт через DSX UDP 6969). Распакуйте из downloads/mods/."
   },
   {
@@ -187,6 +190,7 @@
     "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/skyrim-se/v0.1.0",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "requires": ["osyka_inputnext"],
     "notes": "Адаптер адаптивных триггеров, USB HD-хаптики и Lightbar для Skyrim SE (x64, требует InputNext; релиз подписан Sigstore provenance)."
   },
   {
@@ -206,6 +210,7 @@
     "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/fallout4/v0.2.0",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "requires": ["osyka_inputnext"],
     "notes": "Адаптер адаптивных триггеров, USB HD-хаптики и Lightbar для Fallout 4 (x64, требует InputNext; релиз подписан Sigstore provenance)."
   },
   {
@@ -302,7 +307,17 @@
       "cod_hq",
       "kingdom_come_2",
       "doom_dark_ages",
-      "mgs_delta"
+      "mgs_delta",
+      "silent_hill_f",
+      "lost_soul_aside",
+      "until_dawn_remake",
+      "borderlands_4",
+      "resident_evil_requiem",
+      "indiana_jones_great_circle",
+      "deathloop",
+      "plague_tale_requiem",
+      "the_finals",
+      "battlefield_6"
     ],
     "repo": "awalol/DS5Dongle",
     "version": "v0.8.0",
@@ -506,5 +521,62 @@
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "notes": "Луки, магия и щиты Skyrim SE через встроенный сервер DSX UDP 6969. Безопасный локальный импорт .zip."
+  },
+  {
+    "id": "nexus_fh5_dsx_104",
+    "name": "Forza Horizon 5 DualSense Adaptive Triggers (NexusMods #104)",
+    "tier": "nexusmods",
+    "category": "NexusMods (Compliant)",
+    "games": ["forza_horizon_5"],
+    "repo": "nexusmods:forzahorizon5/104",
+    "version": "NexusMods",
+    "license": "NexusMods ToS",
+    "stars": 0,
+    "trust": "nexus_compliant",
+    "bridge_mode": "dsx_udp",
+    "asset_type": "zip",
+    "release_api_url": "https://api.nexusmods.com/v1/games/forzahorizon5/mods/104/files.json",
+    "page_url": "https://www.nexusmods.com/forzahorizon5/mods/104",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "notes": "Альтернативный мод адаптивных триггеров Forza Horizon 5 через DSX UDP 6969. Безопасный локальный импорт .zip с откатом."
+  },
+  {
+    "id": "tpetsas_dualsensitive",
+    "name": "DualSensitive C++ Trigger Agent & Library (MIT)",
+    "tier": "github_release",
+    "category": "Companion",
+    "games": [],
+    "repo": "tpetsas/dualsensitive",
+    "version": "latest",
+    "license": "MIT",
+    "stars": 10,
+    "trust": "community",
+    "bridge_mode": "companion",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/tpetsas/dualsensitive/releases/latest",
+    "page_url": "https://github.com/tpetsas/dualsensitive/releases",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": false,
+    "notes": "Базовая C++ библиотека и агент адаптивных триггеров DualSense (MIT) для серии модов tpetsas."
+  },
+  {
+    "id": "josealissonbr_dualsenseat",
+    "name": "DualSenseAT (DSX Adaptive Trigger Profiles)",
+    "tier": "github_release",
+    "category": "Companion",
+    "games": [],
+    "repo": "josealissonbr/DualSenseAT",
+    "version": "latest",
+    "license": "MIT",
+    "stars": 50,
+    "trust": "community",
+    "bridge_mode": "dsx_udp",
+    "asset_type": "zip",
+    "release_api_url": "https://api.github.com/repos/josealissonbr/DualSenseAT/releases/latest",
+    "page_url": "https://github.com/josealissonbr/DualSenseAT/releases",
+    "sha256_asset_pattern": null,
+    "requires_manual_exec": true,
+    "notes": "Коллекция профилей адаптивных триггеров DualSense через DSX UDP 6969 (требует ручной проверки SHA-256)."
   }
 ]
