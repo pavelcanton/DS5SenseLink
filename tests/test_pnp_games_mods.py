@@ -4,11 +4,16 @@ Folders, 2025-2026 Catalogs (Task 5) and Mod Health, Atomic Updates & Nexus Auto
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import io
 import json
 import os
 import pathlib
 import sys
+import time
 import types
+import zipfile
 from typing import Any
 
 import pytest
@@ -42,6 +47,12 @@ from dualsense_bridge.core.game_scanner import (
 )
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry
+from dualsense_bridge.mods.downloader import (
+    HttpResponseData,
+    ModDownloader,
+    match_nexus_mod_id_from_filename,
+)
+from dualsense_bridge.mods.installer import ModHealthStatus, ModInstaller
 
 
 def _create_link_or_junction(link: pathlib.Path, target: pathlib.Path) -> bool:
@@ -704,3 +715,471 @@ class TestCurated2025To2026CatalogsAndRequires:
         assert "nexus_fh5_dsx_104" in all_ids
         assert "tpetsas_dualsensitive" in all_ids
         assert "osyka_inputnext" in cat.get("osyka_inputnext_skyrim_se").requires
+
+
+# =============================================================================
+# TASK 6: MOD PATCH-HEALTH, ATOMIC UPDATES & NEXUS AUTO-ID MATCHER
+# =============================================================================
+
+
+def _make_zip_bytes(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel, body in files.items():
+            zf.writestr(rel, body)
+    return buf.getvalue()
+
+
+class _ScriptedModFetcher:
+    def __init__(self, responses: dict[str, HttpResponseData | Exception]) -> None:
+        self._responses = responses
+
+    async def get(
+        self, url: str, *, headers: dict[str, str], max_bytes: int
+    ) -> HttpResponseData:
+        del headers
+        item = self._responses.get(url)
+        if isinstance(item, Exception):
+            raise item
+        if item is None:
+            return HttpResponseData(status=404, headers={}, body=b"")
+        if len(item.body) > max_bytes:
+            raise ValueError("size cap exceeded")
+        return item
+
+
+@pytest.mark.unit
+class TestNexusFilenameAutoMatcher:
+    """Linear O(N), ReDoS-safe NexusMods archive filename -> catalog mod_id matching."""
+
+    def test_matches_bundled_nexus_archives_and_handles_adversarial_inputs(self) -> None:
+        cat = ModCatalog()
+        assert match_nexus_mod_id_from_filename("RDR2 PS Icons-660-1-2.zip", cat) == (
+            "nexus_rdr2_ps_icons"
+        )
+        assert match_nexus_mod_id_from_filename(
+            r"C:\Users\Player\Downloads\RDR2 PS Icons-660-1-2.ZIP", cat
+        ) == "nexus_rdr2_ps_icons"
+        assert match_nexus_mod_id_from_filename(
+            "Cyberpunk DualSense-4156-2-0-1-1700000000.zip", cat
+        ) == "nexus_cp2077_4156"
+        assert match_nexus_mod_id_from_filename("Enhanced_DualSense-11463-1-0.zip", cat) == (
+            "nexus_cp2077_11463"
+        )
+        assert match_nexus_mod_id_from_filename("Skyrim SE Triggers-66165-1-3.zip", cat) == (
+            "nexus_skyrim_dsx"
+        )
+        assert match_nexus_mod_id_from_filename("FH5 Adaptive Triggers-104-1-0.zip", cat) == (
+            "nexus_fh5_dsx_104"
+        )
+
+        # Unknown IDs, non-zip, control chars, empty -> None
+        for bad in (
+            "",
+            "   ",
+            "no-numeric-id.zip",
+            "UnknownMod-999999-1-0.zip",
+            "RDR2 PS Icons-660-1-2.exe",
+            "RDR2\x00Icons-660-1-0.zip",
+        ):
+            assert match_nexus_mod_id_from_filename(bad, cat) is None
+
+        # ReDoS resistance: 100k-char adversarial filename fails fast (< 50ms)
+        t0 = time.perf_counter()
+        assert match_nexus_mod_id_from_filename("a-" * 50_000 + "660.zip", cat) is None
+        assert (time.perf_counter() - t0) < 0.05
+
+        # Ambiguous numeric ID across two different games disambiguated by game token or fail-closed
+        dup_a = ModCatalogEntry.model_validate(
+            _sample_mod_dict(
+                id="nx_game_a",
+                name="Alpha Icons",
+                tier="nexusmods",
+                trust="nexus_compliant",
+                games=["rdr2"],
+                release_api_url="https://api.nexusmods.com/v1/games/reddeadredemption2/mods/777/files.json",
+                page_url="https://www.nexusmods.com/reddeadredemption2/mods/777",
+            )
+        )
+        dup_b = ModCatalogEntry.model_validate(
+            _sample_mod_dict(
+                id="nx_game_b",
+                name="Beta Triggers",
+                tier="nexusmods",
+                trust="nexus_compliant",
+                games=["skyrim_se"],
+                release_api_url="https://api.nexusmods.com/v1/games/skyrimspecialedition/mods/777/files.json",
+                page_url="https://www.nexusmods.com/skyrimspecialedition/mods/777",
+            )
+        )
+        dup_cat = ModCatalog([dup_a, dup_b])
+        assert match_nexus_mod_id_from_filename("Generic-777-1-0.zip", dup_cat) is None
+        assert match_nexus_mod_id_from_filename("Alpha Icons-777-1-0.zip", dup_cat) == "nx_game_a"
+
+
+@pytest.mark.unit
+class TestModVersionPatchHealthAndAtomicUpdate:
+    """Version tracking, post-patch health verification (Zero-PII), and atomic update rollback."""
+
+    def test_version_recording_and_patch_wipe_health_verification(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        staging = tmp_path / "staging"
+        backups = tmp_path / "backups"
+        game_dir = tmp_path / "Games" / "RDR2"
+        game_dir.mkdir(parents=True)
+        (game_dir / "orig.ini").write_bytes(b"ORIGINAL_GAME_INI")
+
+        zip_v1 = _make_zip_bytes(
+            {"orig.ini": b"MOD_V1_INI", "scripts/ds_mod.asi": b"MOD_V1_ASI"}
+        )
+        sha_v1 = hashlib.sha256(zip_v1).hexdigest()
+        entry = ModCatalogEntry.model_validate(
+            _sample_mod_dict(
+                id="oldkrab_test",
+                games=["rdr2"],
+                bridge_mode="direct_hid_yield",
+                version="v1.4.0",
+                release_api_url="https://api.github.com/repos/owner/pnp-demo/releases/latest",
+                page_url="https://github.com/owner/pnp-demo/releases",
+            )
+        )
+        dl_url = "https://objects.githubusercontent.com/bucket/mod_v1.zip"
+        fetcher = _ScriptedModFetcher(
+            {
+                entry.release_api_url: HttpResponseData(
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "tag_name": "v1.4.0",
+                            "assets": [
+                                {
+                                    "name": "mod_v1.zip",
+                                    "browser_download_url": dl_url,
+                                    "digest": f"sha256:{sha_v1}",
+                                }
+                            ],
+                        }
+                    ).encode("utf-8"),
+                ),
+                dl_url: HttpResponseData(200, {}, zip_v1),
+            }
+        )
+        cat = ModCatalog([entry])
+        dl = ModDownloader(cat, staging_root=staging, fetcher=fetcher)
+        staged = asyncio.run(dl.download_mod("oldkrab_test"))
+        assert staged.version == "v1.4.0"
+        assert staged.release_tag == "v1.4.0"
+
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+        installed = inst.install_staged_zip("oldkrab_test", game_dir, game_id="rdr2")
+        assert installed.version == "v1.4.0"
+        assert "target_dir" not in installed.to_public_dict()
+        assert str(tmp_path) not in json.dumps(installed.to_public_dict())
+
+        # Healthy immediately after install; direct_hid_yield readiness reflected accurately
+        h_not_ready = inst.verify_installed_health(
+            "oldkrab_test", catalog=cat, direct_hid_yield_games=()
+        )
+        assert len(h_not_ready) == 1
+        st0 = h_not_ready[0]
+        assert isinstance(st0, ModHealthStatus)
+        assert st0.healthy is True
+        assert st0.missing_files_count == 0
+        assert st0.backup_intact is True
+        assert st0.yield_or_dsx_ready is False
+        assert st0.installed_version == "v1.4.0"
+        pub = st0.to_public_dict()
+        assert str(tmp_path) not in json.dumps(pub)
+        assert "target_dir" not in pub and "install_dir" not in pub
+
+        st_ready = inst.verify_installed_health(
+            catalog=cat, direct_hid_yield_games=("rdr2",)
+        )[0]
+        assert st_ready.yield_or_dsx_ready is True
+
+        # Simulate Steam game patch wiping 1 installed mod file -> unhealthy, missing==1!
+        (game_dir / "scripts" / "ds_mod.asi").unlink()
+        wiped = inst.verify_installed_health("oldkrab_test", catalog=cat)[0]
+        assert wiped.healthy is False
+        assert wiped.missing_files_count == 1
+        assert wiped.backup_intact is True
+
+        # Simulate corrupted/missing backup -> backup_intact == False
+        (backups / "oldkrab_test" / "files" / "orig.ini").unlink()
+        bkp_bad = inst.verify_installed_health("oldkrab_test", catalog=cat)[0]
+        assert bkp_bad.backup_intact is False
+        assert bkp_bad.healthy is False
+
+    def test_atomic_update_mod_upgrade_and_full_rollback_on_failure(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        staging = tmp_path / "staging"
+        backups = tmp_path / "backups"
+        game_dir = tmp_path / "Games" / "UpdateGame"
+        game_dir.mkdir(parents=True)
+        (game_dir / "orig.ini").write_bytes(b"PRE_MOD_ORIGINAL")
+
+        zip_v1 = _make_zip_bytes({"orig.ini": b"V1_INI", "v1_only.txt": b"V1_EXTRA"})
+        zip_v2 = _make_zip_bytes({"orig.ini": b"V2_INI", "v2_new.txt": b"V2_EXTRA"})
+        zip_evil = _make_zip_bytes({"orig.ini": b"EVIL", "trojan.exe": b"MZ"})
+        sha_v1 = hashlib.sha256(zip_v1).hexdigest()
+        sha_v2 = hashlib.sha256(zip_v2).hexdigest()
+        sha_evil = hashlib.sha256(zip_evil).hexdigest()
+
+        entry = ModCatalogEntry.model_validate(
+            _sample_mod_dict(
+                id="upd_mod",
+                version="v1.0.0",
+                release_api_url="https://api.github.com/repos/owner/pnp-demo/releases/latest",
+                page_url="https://github.com/owner/pnp-demo/releases",
+            )
+        )
+        cat = ModCatalog([entry])
+        inst = ModInstaller(staging_root=staging, backup_root=backups)
+
+        # Install v1 first
+        url_v1 = "https://objects.githubusercontent.com/bucket/v1.zip"
+        dl_v1 = ModDownloader(
+            cat,
+            staging_root=staging,
+            fetcher=_ScriptedModFetcher(
+                {
+                    entry.release_api_url: HttpResponseData(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "tag_name": "v1.0.0",
+                                "assets": [
+                                    {
+                                        "name": "v1.zip",
+                                        "browser_download_url": url_v1,
+                                        "digest": f"sha256:{sha_v1}",
+                                    }
+                                ],
+                            }
+                        ).encode(),
+                    ),
+                    url_v1: HttpResponseData(200, {}, zip_v1),
+                }
+            ),
+        )
+        asyncio.run(dl_v1.download_mod("upd_mod"))
+        inst.install_staged_zip("upd_mod", game_dir, game_id="rdr2")
+        assert (game_dir / "orig.ini").read_bytes() == b"V1_INI"
+        assert (game_dir / "v1_only.txt").read_bytes() == b"V1_EXTRA"
+
+        # 1. Rollback on download HTTP 500 failure -> v1 completely intact!
+        dl_fail = ModDownloader(
+            cat,
+            staging_root=staging,
+            fetcher=_ScriptedModFetcher(
+                {entry.release_api_url: HttpResponseData(500, {}, b"err")}
+            ),
+        )
+        with pytest.raises(OSError, match="HTTP 500"):
+            asyncio.run(inst.atomic_update_mod("upd_mod", dl_fail))
+        assert (game_dir / "orig.ini").read_bytes() == b"V1_INI"
+        assert (game_dir / "v1_only.txt").read_bytes() == b"V1_EXTRA"
+        assert inst.verify_installed_health("upd_mod")[0].healthy is True
+        assert inst.verify_installed_health("upd_mod")[0].installed_version == "v1.0.0"
+
+        # 2. Rollback on hostile v2 ZIP containing blocked .exe member -> v1 intact!
+        url_evil = "https://objects.githubusercontent.com/bucket/evil.zip"
+        dl_evil = ModDownloader(
+            cat,
+            staging_root=staging,
+            fetcher=_ScriptedModFetcher(
+                {
+                    entry.release_api_url: HttpResponseData(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "tag_name": "v2.0.0-evil",
+                                "assets": [
+                                    {
+                                        "name": "evil.zip",
+                                        "browser_download_url": url_evil,
+                                        "digest": f"sha256:{sha_evil}",
+                                    }
+                                ],
+                            }
+                        ).encode(),
+                    ),
+                    url_evil: HttpResponseData(200, {}, zip_evil),
+                }
+            ),
+        )
+        with pytest.raises(ValueError, match="blocked"):
+            asyncio.run(inst.atomic_update_mod("upd_mod", dl_evil))
+        assert (game_dir / "orig.ini").read_bytes() == b"V1_INI"
+        assert (game_dir / "v1_only.txt").read_bytes() == b"V1_EXTRA"
+        assert not (game_dir / "trojan.exe").exists()
+        assert inst.verify_installed_health("upd_mod")[0].healthy is True
+
+        # 3. Rollback on manual-exec .exe/.rar/.uf2 release -> NEVER auto-executes, v1 intact!
+        url_exe = "https://objects.githubusercontent.com/bucket/Setup.exe"
+        exe_bytes = b"MZ_SETUP_BINARY"
+        sha_exe = hashlib.sha256(exe_bytes).hexdigest()
+        dl_exe = ModDownloader(
+            cat,
+            staging_root=staging,
+            fetcher=_ScriptedModFetcher(
+                {
+                    entry.release_api_url: HttpResponseData(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "tag_name": "v2.0.0-exe",
+                                "assets": [
+                                    {
+                                        "name": "Setup.exe",
+                                        "browser_download_url": url_exe,
+                                        "digest": f"sha256:{sha_exe}",
+                                    }
+                                ],
+                            }
+                        ).encode(),
+                    ),
+                    url_exe: HttpResponseData(200, {}, exe_bytes),
+                }
+            ),
+        )
+        with pytest.raises(ValueError, match="manual"):
+            asyncio.run(inst.atomic_update_mod("upd_mod", dl_exe))
+        assert (game_dir / "orig.ini").read_bytes() == b"V1_INI"
+        assert (game_dir / "v1_only.txt").read_bytes() == b"V1_EXTRA"
+
+        # 4. Clean upgrade v1 -> v2 preserves original pre-v1 backup!
+        url_v2 = "https://objects.githubusercontent.com/bucket/v2.zip"
+        dl_v2 = ModDownloader(
+            cat,
+            staging_root=staging,
+            fetcher=_ScriptedModFetcher(
+                {
+                    entry.release_api_url: HttpResponseData(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "tag_name": "v2.0.0",
+                                "assets": [
+                                    {
+                                        "name": "v2.zip",
+                                        "browser_download_url": url_v2,
+                                        "digest": f"sha256:{sha_v2}",
+                                    }
+                                ],
+                            }
+                        ).encode(),
+                    ),
+                    url_v2: HttpResponseData(200, {}, zip_v2),
+                }
+            ),
+        )
+        rec_v2 = asyncio.run(inst.atomic_update_mod("upd_mod", dl_v2))
+        assert rec_v2.version == "v2.0.0"
+        assert (game_dir / "orig.ini").read_bytes() == b"V2_INI"
+        assert (game_dir / "v2_new.txt").read_bytes() == b"V2_EXTRA"
+        assert not (game_dir / "v1_only.txt").exists()
+
+        # Final uninstall restores PRE_MOD_ORIGINAL (not V1_INI!)
+        inst.uninstall_mod("upd_mod")
+        assert (game_dir / "orig.ini").read_bytes() == b"PRE_MOD_ORIGINAL"
+        assert not (game_dir / "v2_new.txt").exists()
+
+        # Updating a non-installed mod raises FileNotFoundError
+        with pytest.raises(FileNotFoundError):
+            asyncio.run(inst.atomic_update_mod("upd_mod", dl_v2))
+
+    def test_nexus_version_and_health_update_edge_branches(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Nexus download records chosen file version & release_tag
+        nx_entry = ModCatalogEntry.model_validate(
+            _sample_mod_dict(
+                id="nx_ver_mod",
+                tier="nexusmods",
+                trust="nexus_compliant",
+                games=["rdr2"],
+                bridge_mode="dsx_udp",
+                release_api_url="https://api.nexusmods.com/v1/games/reddeadredemption2/mods/660/files.json",
+                page_url="https://www.nexusmods.com/reddeadredemption2/mods/660",
+            )
+        )
+        nx_zip = _make_zip_bytes({"ps_icons.ini": b"PS5=1"})
+        files_url = nx_entry.release_api_url
+        link_url = "https://api.nexusmods.com/v1/games/reddeadredemption2/mods/660/files/7/download_link.json"
+        cdn_url = "https://cf-files.nexus-cdn.com/660/icons.zip"
+        nx_cat = ModCatalog([nx_entry])
+        dl_nx = ModDownloader(
+            nx_cat,
+            staging_root=tmp_path / "nx_stage",
+            fetcher=_ScriptedModFetcher(
+                {
+                    files_url: HttpResponseData(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "files": [
+                                    {
+                                        "file_id": 7,
+                                        "file_name": "RDR2 PS Icons-660-2-1.zip",
+                                        "category_name": "MAIN",
+                                        "version": "2.1",
+                                    }
+                                ]
+                            }
+                        ).encode(),
+                    ),
+                    link_url: HttpResponseData(200, {}, json.dumps([{"URI": cdn_url}]).encode()),
+                    cdn_url: HttpResponseData(200, {}, nx_zip),
+                }
+            ),
+        )
+        staged_nx = asyncio.run(dl_nx.download_mod("nx_ver_mod", nexus_api_key="test-key-123"))
+        assert staged_nx.version == "2.1" and staged_nx.release_tag == "2.1"
+
+        # Install into game_dir -> verify dsx_udp readiness (False -> True), unknown mod_id -> []
+        game_dir = tmp_path / "NxGame"
+        game_dir.mkdir()
+        inst = ModInstaller(
+            staging_root=tmp_path / "nx_stage", backup_root=tmp_path / "nx_bkp"
+        )
+        inst.install_staged_zip("nx_ver_mod", game_dir)
+        assert inst.verify_installed_health("missing_mod") == []
+        h_off = inst.verify_installed_health("nx_ver_mod", catalog=nx_cat, dsx_udp_running=False)[0]
+        h_on = inst.verify_installed_health("nx_ver_mod", catalog=nx_cat, dsx_udp_running=True)[0]
+        assert h_off.yield_or_dsx_ready is False and h_on.yield_or_dsx_ready is True
+        assert h_on.backup_intact is True and h_on.game_id == "rdr2"
+
+        # Mismatched target_game_dir and manual-exec catalog entry fail closed before touching disk
+        other_dir = tmp_path / "OtherGame"
+        other_dir.mkdir()
+        with pytest.raises(ValueError, match="does not match"):
+            asyncio.run(inst.atomic_update_mod("nx_ver_mod", dl_nx, target_game_dir=other_dir))
+
+        manual_entry = ModCatalogEntry.model_validate(
+            _sample_mod_dict(
+                id="nx_ver_mod",
+                requires_manual_exec=True,
+                asset_type="exe",
+            )
+        )
+        with pytest.raises(ValueError, match="manual"):
+            asyncio.run(
+                inst.atomic_update_mod("nx_ver_mod", dl_nx, catalog=ModCatalog([manual_entry]))
+            )
+
+        # Missing target directory marks all installed files missing without crashing
+        (game_dir / "ps_icons.ini").unlink()
+        game_dir.rmdir()
+        h_gone = inst.verify_installed_health("nx_ver_mod", catalog=nx_cat)[0]
+        assert h_gone.healthy is False and h_gone.missing_files_count == 1
+
+
