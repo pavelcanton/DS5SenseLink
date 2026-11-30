@@ -259,9 +259,14 @@ class MultiControllerHub:
         if (device_info is not None and not isinstance(device_info, DeviceInfo)) or (
             input_state is not None and not isinstance(input_state, InputState)):
             raise TypeError("device_info/input_state type mismatch")
-        conn, safe_pid = _req_bool("connected", connected), sanitize_profile_id(profile_id)
+        conn = _req_bool("connected", connected)
         with self._lock:
             s0 = self._slots[0]
+            safe_pid = (
+                s0.profile_id
+                if type(profile_id) is str and profile_id == s0.profile_id
+                else sanitize_profile_id(profile_id)
+            )
             s0.device_info, s0.connected = device_info, conn
             s0.latest_input, s0.profile_id, s0.last_error = input_state, safe_pid, None
     def _yield_slots_locked(self, primary_key: str) -> list[_CloseTarget]:

@@ -130,9 +130,8 @@ class Fw2RuntimeCoordinator:
             ov = self._ov
             ov.disarm, ov.mute_led, ov.eco_mpr_clear = False, None, ov.eco_mpr_clear or ov.eco
             ov.eco, ov.eco_mpr, ov.eco_lb = False, None, None
-    def on_transport_reset(
-        self, *, raw_imu_calibration: bytes | None, connection_mode: ConnectionMode, connected: bool
-    ) -> None:
+    def on_transport_reset(self, *, raw_imu_calibration: bytes | None,
+                           connection_mode: ConnectionMode, connected: bool) -> None:
         self.on_enter_yield()
         self._led_effects.reset()
         cal = _parse_imu_calibration_safe(raw_imu_calibration, mode=(m := connection_mode))
@@ -143,12 +142,8 @@ class Fw2RuntimeCoordinator:
             dsu = self._dsu if self._dsu_running else None
         if dsu is not None and not connected:
             dsu.push_input_state(InputState(), calibration=cal, connection_mode=m, connected=False)
-    def _refresh_imu_calib(
-        self, raw: bytes | None, mode: ConnectionMode, gen: int
-    ) -> _cal.ImuCalibration | None:
-        with self._lock:
-            if gen != self._reset_gen or (raw, mode) == self._raw_calib:
-                return None if gen != self._reset_gen else self._imu_calibration
+    def _refresh_imu_calib(self, raw: bytes | None, mode: ConnectionMode,
+                           gen: int) -> _cal.ImuCalibration | None:
         parsed = _parse_imu_calibration_safe(raw, mode=mode)
         with self._lock:
             if gen != self._reset_gen:
@@ -193,18 +188,22 @@ class Fw2RuntimeCoordinator:
             if gen is not None and gen != self._reset_gen:
                 return None
             ov, p, d = self._ov, self._power_guardian.config, self._hardware_deck.config
-            before, was_eco = replace(ov), ov.eco
-            ov.disarm = pg.disarm_triggers and p.enabled and p.idle_trigger_disarm_enabled
-            ov.eco = pg.eco_active and p.enabled and p.auto_eco_throttle_enabled
-            ov.eco_mpr_clear = False if ov.eco else (ov.eco_mpr_clear or was_eco)
-            ov.eco_mpr, ov.eco_lb = (
-                (pg.motor_power_reduction, pg.led_brightness) if ov.eco else (None, None))
-            ov.fuel = pg.player_leds_fuel_bar if p.enabled and p.battery_fuel_bar_enabled else None
-            ov.mute_led = None if not (d.enabled and d.sync_mute_led) else (
+            disarm = pg.disarm_triggers and p.enabled and p.idle_trigger_disarm_enabled
+            eco = pg.eco_active and p.enabled and p.auto_eco_throttle_enabled
+            eco_clr = False if eco else (ov.eco_mpr_clear or ov.eco)
+            eco_mpr, eco_lb = (pg.motor_power_reduction, pg.led_brightness) if eco else (None, None)
+            fuel = pg.player_leds_fuel_bar if p.enabled and p.battery_fuel_bar_enabled else None
+            m_led = None if not (d.enabled and d.sync_mute_led) else (
                 mute_led if dk_ok else ov.mute_led)
-            static = self._led_effects.config.mode == "static" or lb_mode == "static"
-            ov.rgb = None if static else (lb_rgb if lb_rgb is not None else ov.rgb)
-            return ov != before
+            rgb = (None if (self._led_effects.config.mode == "static" or lb_mode == "static")
+                   else (lb_rgb if lb_rgb is not None else ov.rgb))
+            if (ov.disarm == disarm and ov.eco == eco and ov.eco_mpr_clear == eco_clr
+                    and ov.eco_mpr == eco_mpr and ov.eco_lb == eco_lb and ov.fuel == fuel
+                    and ov.mute_led == m_led and ov.rgb == rgb):
+                return False
+            ov.disarm, ov.eco, ov.eco_mpr_clear, ov.eco_mpr = disarm, eco, eco_clr, eco_mpr
+            ov.eco_lb, ov.fuel, ov.mute_led, ov.rgb = eco_lb, fuel, m_led, rgb
+            return True
     def on_input_sample(
         self, state: InputState, *, raw_report: _RawBuf = None,
         raw_imu_calibration: bytes | None = None, pid: int, connection_mode: ConnectionMode,
@@ -212,12 +211,13 @@ class Fw2RuntimeCoordinator:
         yield_active: bool = False, is_mock: bool = False, mac_address: str = "",
         now: float | None = None, expected_gen: int | None = None,
     ) -> Fw2TickEffect:
+        m = connection_mode
         with self._lock:
             if expected_gen is not None and expected_gen != self._reset_gen:
                 return _NO_EFFECT
             gen = self._reset_gen
-        m = connection_mode
-        if (cal := self._refresh_imu_calib(raw_imu_calibration, m, gen)) is None:
+            cal = self._imu_calibration if (raw_imu_calibration, m) == self._raw_calib else None
+        if cal is None and (cal := self._refresh_imu_calib(raw_imu_calibration, m, gen)) is None:
             return _NO_EFFECT
         sample = _cal.calibrate_input_state(state, cal)
         _safe_call("health", self._health_bench.record_sample, None, state,
@@ -228,7 +228,7 @@ class Fw2RuntimeCoordinator:
             self._latest_imu_sample, dsu = sample, (self._dsu if self._dsu_running else None)
         if dsu is not None:
             _safe_call("DSU", dsu.push_input_state, None, state, calibration=cal,
-                       connection_mode=m, connected=connected)
+                       calibrated_sample=sample, connection_mode=m, connected=connected)
         if yield_active:
             return _NO_EFFECT
         dk = _safe_call("deck", self._hardware_deck.process_input, None, state,
@@ -247,20 +247,25 @@ class Fw2RuntimeCoordinator:
         return Fw2TickEffect((emit := bool(lb and lb.should_emit)) or changed, changed, emit, bt)
     def apply_output_overlays(self, cmd: OutputCommand) -> OutputCommand:
         with self._lock:
-            ov = replace(self._ov)
-            rgb = ov.rgb if self._led_effects.config.mode != "static" else None
+            ov = self._ov
+            if not (ov.disarm or ov.eco or ov.eco_mpr_clear or ov.fuel is not None
+                    or ov.mute_led is not None or ov.rgb is not None):
+                return cmd
+            disarm, eco, eco_clr, eco_mpr, eco_lb, fuel, mute_led = (
+                ov.disarm, ov.eco, ov.eco_mpr_clear, ov.eco_mpr, ov.eco_lb, ov.fuel, ov.mute_led)
+            rgb = ov.rgb if ov.rgb and self._led_effects.config.mode != "static" else None
         upd: _Dict = {}
-        if ov.disarm:
+        if disarm:
             upd["left_trigger"] = upd["right_trigger"] = _OFF_TRIGGER
-        if ov.eco:
-            if cmd.motor_power_reduction is None and ov.eco_mpr is not None:
-                upd["motor_power_reduction"] = ov.eco_mpr
-            upd["led_brightness"] = LedBrightness.LOW if ov.eco_lb is None else ov.eco_lb
-        elif ov.eco_mpr_clear and cmd.motor_power_reduction is None:
+        if eco:
+            if cmd.motor_power_reduction is None and eco_mpr is not None:
+                upd["motor_power_reduction"] = eco_mpr
+            upd["led_brightness"] = LedBrightness.LOW if eco_lb is None else eco_lb
+        elif eco_clr and cmd.motor_power_reduction is None:
             upd["motor_power_reduction"] = 0
-        upd.update({k: v for k, v in (
-            ("player_leds", ov.fuel), ("mute_led", ov.mute_led), ("lightbar_rgb", rgb)
-        ) if v is not None})
+        for k, v in (("player_leds", fuel), ("mute_led", mute_led), ("lightbar_rgb", rgb)):
+            if v is not None:
+                upd[k] = v
         return replace(cmd, **upd) if upd else cmd
     def on_output_flushed(self, sent_cmd: OutputCommand) -> bool:
         with self._lock:
@@ -288,9 +293,8 @@ class Fw2RuntimeCoordinator:
         if dk.update_config(patch).enabled and (not was_on or "sync_mute_led" in patch):
             dk.sync_audio_state()
         return (st := dk.get_status()), self._sync_mute_led_cache(st)
-    def execute_hardware_deck_action(
-        self, action: str, *, level: float | None = None
-    ) -> tuple[_Dict, bool]:
+    def execute_hardware_deck_action(self, action: str,
+                                     *, level: float | None = None) -> tuple[_Dict, bool]:
         if not isinstance(action, str) or action not in _DECK_ACTIONS:
             raise ValueError(f"Unknown hardware deck action {action!r}")
         ep = self._audio_endpoint
@@ -319,8 +323,8 @@ class Fw2RuntimeCoordinator:
             if not (c.enabled and c.idle_trigger_disarm_enabled):
                 ov.disarm = False
             if not (c.enabled and c.auto_eco_throttle_enabled):
-                ov.eco_mpr_clear, ov.eco = ov.eco_mpr_clear or ov.eco, False
-                ov.eco_mpr = ov.eco_lb = None
+                ov.eco_mpr_clear, ov.eco, ov.eco_mpr, ov.eco_lb = (
+                    ov.eco_mpr_clear or ov.eco, False, None, None)
             if not (c.enabled and c.battery_fuel_bar_enabled):
                 ov.fuel = None
             elif isinstance(last_dec, Mapping) and isinstance(last_dec.get("battery_percent"), int):
@@ -328,18 +332,16 @@ class Fw2RuntimeCoordinator:
             changed, lb = ov != before, self._last_bt_disconnect
         st["last_bt_disconnect"] = dict(lb) if lb else None
         return st, changed
-    def disconnect_bluetooth(
-        self, mac_address: str, *, connection_mode: ConnectionMode, connected: bool
-    ) -> _Dict:
+    def disconnect_bluetooth(self, mac_address: str, *, connection_mode: ConnectionMode,
+                             connected: bool) -> _Dict:
         err: tuple[int, str] | None = (
             (50, "Requires an active Bluetooth link") if connection_mode != "bluetooth"
             else (1167, "No active Bluetooth connection") if not connected
             else (87, "Bluetooth MAC unavailable (0x09)") if not mac_address.strip() else None)
-        res = (
-            _pg.BtDisconnectResult(False, _pg.mask_mac_address(mac_address), 0, err[0], err[1])
-            if err is not None
-            else _pg.disconnect_bluetooth_device(mac_address, ops=self._bt_disconnect_ops)
-        ).to_dict()
+        res = (_pg.BtDisconnectResult(False, _pg.mask_mac_address(mac_address), 0, err[0], err[1])
+               if err is not None
+               else _pg.disconnect_bluetooth_device(mac_address, ops=self._bt_disconnect_ops)
+               ).to_dict()
         with self._lock:
             self._last_bt_disconnect = dict(res)
         return res
@@ -356,9 +358,8 @@ class Fw2RuntimeCoordinator:
             cal, s = self._imu_calibration, self._latest_imu_sample
         return {**m, "imu_calibrated": cal.is_valid,
                 "imu_calibration_summary": cal.to_dict(), "imu_sample": _format_imu_sample(s)}
-    def export_health_passport(
-        self, info: DeviceInfo, mode: ConnectionMode, latest_input: InputState
-    ) -> tuple[_Dict, str]:
+    def export_health_passport(self, info: DeviceInfo, mode: ConnectionMode,
+                               latest_input: InputState) -> tuple[_Dict, str]:
         with self._lock:
             cal = self._imu_calibration
         p = self._health_bench.export_passport(
@@ -367,9 +368,8 @@ class Fw2RuntimeCoordinator:
             battery_percent=latest_input.battery_percent,
             battery_status=latest_input.battery_status)
         return p, format_passport_markdown(p)
-    async def start_dsu(
-        self, host: str = _dsu.DSU_DEFAULT_HOST, port: int = _dsu.DSU_DEFAULT_PORT
-    ) -> _Dict:
+    async def start_dsu(self, host: str = _dsu.DSU_DEFAULT_HOST,
+                        port: int = _dsu.DSU_DEFAULT_PORT) -> _Dict:
         if port == _dsu.DSU_FORBIDDEN_PORT:
             raise ValueError(f"Port {_dsu.DSU_FORBIDDEN_PORT} is forbidden (reserved)")
         cand = (cand_srv := _dsu.DsuMotionServer(host=host, port=port)).get_status()

@@ -16,11 +16,12 @@ _U32_LE = struct.Struct("<I")
 
 
 def _crc32_prefix(buf: bytes | memoryview, length: int, seed: int) -> int:
+    if type(buf) is bytes:
+        return zlib.crc32(buf[:length], seed) & 0xFFFFFFFF
     if isinstance(buf, memoryview):
         with buf[:length] as body:
             return zlib.crc32(body, seed) & 0xFFFFFFFF
-    with memoryview(buf) as view, view[:length] as body:
-        return zlib.crc32(body, seed) & 0xFFFFFFFF
+    return zlib.crc32(buf[:length], seed) & 0xFFFFFFFF
 
 
 def _validate_seed(seed: int) -> int:
@@ -39,8 +40,10 @@ def _validate_frame_size(name: str, size: int) -> int:
 
 def compute_bt_crc32(payload: bytes | bytearray | memoryview, seed: int) -> int:
     """Compute IEEE 802.3 CRC-32 starting from a DualSense HIDP header pre-seed."""
-    buf = snapshot_byte_buffer(payload, "payload")
-    seed_val = _validate_seed(seed)
+    buf = payload if type(payload) is bytes else snapshot_byte_buffer(payload, "payload")
+    seed_val = (
+        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
+    )
     return zlib.crc32(buf, seed_val) & 0xFFFFFFFF
 
 
@@ -63,7 +66,18 @@ def write_bt_crc32_into(buf: bytearray, seed: int = BT_CRC_SEED_OUTPUT) -> bytes
     """Write trailing 4-byte little-endian CRC-32 in-place into buf and return immutable bytes."""
     if not isinstance(buf, bytearray):
         raise TypeError(f"buf must be bytearray, got {type(buf).__name__}")
-    seed_val = _validate_seed(seed)
+    seed_val = (
+        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
+    )
+    if type(buf) is bytearray:
+        buf_len = len(buf)
+        body_len = buf_len - 4
+        if body_len < 1:
+            raise ValueError(
+                f"BT report buffer must be >= 5 bytes for in-place CRC, got {buf_len}"
+            )
+        _U32_LE.pack_into(buf, body_len, zlib.crc32(buf[:body_len], seed_val) & 0xFFFFFFFF)
+        return bytes(buf)
     with memoryview(buf) as mv:
         buf_len = len(mv)
         body_len = buf_len - 4
@@ -81,8 +95,14 @@ def append_bt_crc32(
     seed: int = BT_CRC_SEED_OUTPUT,
 ) -> bytes:
     """Return a new immutable bytes buffer with the 4-byte little-endian CRC-32 appended."""
-    buf = snapshot_byte_buffer(report_without_crc, "report_without_crc")
-    seed_val = _validate_seed(seed)
+    buf = (
+        report_without_crc
+        if type(report_without_crc) is bytes
+        else snapshot_byte_buffer(report_without_crc, "report_without_crc")
+    )
+    seed_val = (
+        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
+    )
     if len(buf) < 1:
         raise ValueError("BT report body must be >= 1 byte before appending CRC-32")
     crc = zlib.crc32(buf, seed_val) & 0xFFFFFFFF
@@ -94,13 +114,19 @@ def verify_bt_crc32(
     seed: int = BT_CRC_SEED_INPUT,
 ) -> bool:
     """Verify the trailing 4-byte little-endian CRC-32 on a complete BT HID report."""
-    buf = snapshot_byte_buffer(full_report, "full_report")
-    seed_val = _validate_seed(seed)
+    buf = (
+        full_report
+        if type(full_report) is bytes
+        else snapshot_byte_buffer(full_report, "full_report")
+    )
+    seed_val = (
+        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
+    )
     n = len(buf)
     if n < 5:
         return False
     body_len = n - 4
-    expected = _crc32_prefix(buf, body_len, seed_val)
+    expected = zlib.crc32(buf[:body_len], seed_val) & 0xFFFFFFFF
     actual: int = _U32_LE.unpack_from(buf, body_len)[0]
     return expected == actual
 
@@ -111,13 +137,19 @@ def verify_bt_frame_crc32(
     seed: int = BT_CRC_SEED_INPUT,
 ) -> bool:
     """Verify the trailing 4-byte CRC-32 of a fixed-size BT frame prefix (zero TOCTOU)."""
-    buf = snapshot_byte_buffer(data, "data")
-    size = _validate_frame_size("frame_size", frame_size)
-    seed_val = _validate_seed(seed)
+    buf = data if type(data) is bytes else snapshot_byte_buffer(data, "data")
+    size = (
+        frame_size
+        if type(frame_size) is int and frame_size >= 5
+        else _validate_frame_size("frame_size", frame_size)
+    )
+    seed_val = (
+        seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
+    )
     if len(buf) < size:
         return False
     body_len = size - 4
-    expected = _crc32_prefix(buf, body_len, seed_val)
+    expected = zlib.crc32(buf[:body_len], seed_val) & 0xFFFFFFFF
     actual: int = _U32_LE.unpack_from(buf, body_len)[0]
     return expected == actual
 

@@ -204,31 +204,45 @@ def calibrate_input_state(
     calibration: ImuCalibration | None = None,
 ) -> CalibratedImuSample:
     """Convert raw InputState gyro/accel integers into calibrated deg/s and g units."""
-    if not isinstance(state, InputState):
+    if type(state) is not InputState and not isinstance(state, InputState):
         raise TypeError(f"state must be InputState, got {type(state).__name__}")
-    if calibration is not None and not isinstance(calibration, ImuCalibration):
-        raise TypeError(
-            f"calibration must be ImuCalibration or None, got {type(calibration).__name__}"
-        )
+    if calibration is None:
+        cal, is_cal = DEFAULT_IMU_CALIBRATION, False
+    else:
+        if type(calibration) is not ImuCalibration and not isinstance(calibration, ImuCalibration):
+            raise TypeError(
+                f"calibration must be ImuCalibration or None, got {type(calibration).__name__}"
+            )
+        cal, is_cal = calibration, bool(calibration.is_valid)
 
-    cal = calibration if calibration is not None else DEFAULT_IMU_CALIBRATION
-    gyro_dps = (
-        _apply_axis(state.gyro[0], cal.gyro_bias[0], cal.gyro_scale[0]),
-        _apply_axis(state.gyro[1], cal.gyro_bias[1], cal.gyro_scale[1]),
-        _apply_axis(state.gyro[2], cal.gyro_bias[2], cal.gyro_scale[2]),
-    )
-    accel_g = (
-        _apply_axis(state.accel[0], cal.accel_bias[0], cal.accel_scale[0]),
-        _apply_axis(state.accel[1], cal.accel_bias[1], cal.accel_scale[1]),
-        _apply_axis(state.accel[2], cal.accel_bias[2], cal.accel_scale[2]),
-    )
+    gx, gy, gz = state.gyro
+    ax, ay, az = state.accel
+    gb0, gb1, gb2 = cal.gyro_bias
+    gs0, gs1, gs2 = cal.gyro_scale
+    ab0, ab1, ab2 = cal.accel_bias
+    as0, as1, as2 = cal.accel_scale
+    rg0, rg1, rg2 = (gx - gb0) * gs0, (gy - gb1) * gs1, (gz - gb2) * gs2
+    ra0, ra1, ra2 = (ax - ab0) * as0, (ay - ab1) * as1, (az - ab2) * as2
+    if math.isfinite(rg0 + rg1 + rg2 + ra0 + ra1 + ra2):
+        gyro_dps = (
+            0.0 if rg0 == 0.0 else rg0,
+            0.0 if rg1 == 0.0 else rg1,
+            0.0 if rg2 == 0.0 else rg2,
+        )
+        accel_g = (
+            0.0 if ra0 == 0.0 else ra0,
+            0.0 if ra1 == 0.0 else ra1,
+            0.0 if ra2 == 0.0 else ra2,
+        )
+    else:
+        gyro_dps = (
+            _apply_axis(gx, gb0, gs0), _apply_axis(gy, gb1, gs1), _apply_axis(gz, gb2, gs2)
+        )
+        accel_g = (
+            _apply_axis(ax, ab0, as0), _apply_axis(ay, ab1, as1), _apply_axis(az, ab2, as2)
+        )
     sensor_ts_us = (int(state.sensor_timestamp) & 0xFFFFFFFF) // SENSOR_TIMESTAMP_TICKS_PER_US
-    return CalibratedImuSample(
-        gyro_dps=gyro_dps,
-        accel_g=accel_g,
-        sensor_timestamp_us=sensor_ts_us,
-        calibrated=bool(calibration is not None and calibration.is_valid),
-    )
+    return CalibratedImuSample(gyro_dps, accel_g, sensor_ts_us, is_cal)
 
 
 __all__ = [

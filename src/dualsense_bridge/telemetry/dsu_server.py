@@ -18,6 +18,7 @@ from typing import Any
 
 from dualsense_bridge.protocol.calibration import (
     SENSOR_TIMESTAMP_TICKS_PER_US,
+    CalibratedImuSample,
     ImuCalibration,
     calibrate_input_state,
 )
@@ -40,6 +41,17 @@ _IPV6_ZONE_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,32}\Z")
 _IPV4_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 _VALID_CONN_MODES: frozenset[str] = frozenset({"usb", "bluetooth", "mock"})
 _BAT_STEPS = ((10, 0x01), (30, 0x02), (60, 0x03), (90, 0x04))
+_DPAD_LUT: tuple[tuple[int, int, int, int, int], ...] = (
+    (0x10, 0, 0, 0, 255),
+    (0x30, 0, 0, 255, 255),
+    (0x20, 0, 0, 255, 0),
+    (0x60, 0, 255, 255, 0),
+    (0x40, 0, 255, 0, 0),
+    (0xC0, 255, 255, 0, 0),
+    (0x80, 255, 0, 0, 0),
+    (0x90, 255, 0, 0, 255),
+    (0x00, 0, 0, 0, 0),
+)
 _F32_CLAMP, _F32_MIN_NORMAL = 1.0e6, 1.17549435e-38
 _NEUTRAL_INPUT = InputState()
 _UdpAddr = tuple[str, int] | tuple[str, int, int, int]
@@ -296,24 +308,26 @@ def _encode_dsu_battery(state: InputState | None, connected: bool) -> int:
 
 def _encode_dsu_buttons(state: InputState) -> tuple[int, int, int, int, tuple[int, ...]]:
     d, b0, b1, b2 = state.dpad, state.buttons_0, state.buttons_1, state.buttons_2
-    du, dr, dd, dl = d in (0, 1, 7), d in (1, 2, 3), d in (3, 4, 5), d in (5, 6, 7)
-    sqr, cro, cir, tri = bool(b0 & 0x10), bool(b0 & 0x20), bool(b0 & 0x40), bool(b0 & 0x80)
-    l1, r1, l2_d, r2_d = bool(b1 & 0x01), bool(b1 & 0x02), bool(b1 & 0x04), bool(b1 & 0x08)
+    d_bits, dl_a, dd_a, dr_a, du_a = _DPAD_LUT[d if 0 <= d <= 7 else 8]
+    sqr, cro, cir, tri = b0 & 0x10, b0 & 0x20, b0 & 0x40, b0 & 0x80
+    l1, r1, l2_d, r2_d = b1 & 0x01, b1 & 0x02, b1 & 0x04, b1 & 0x08
     dsu_b1 = (
-        (0x01 if (b1 & 0x10) else 0) | (0x02 if (b1 & 0x40) else 0) | (0x04 if (b1 & 0x80) else 0)
-        | (0x08 if (b1 & 0x20) else 0) | (0x10 if du else 0) | (0x20 if dr else 0)
-        | (0x40 if dd else 0) | (0x80 if dl else 0)
+        d_bits
+        | (0x01 if (b1 & 0x10) else 0)
+        | (0x02 if (b1 & 0x40) else 0)
+        | (0x04 if (b1 & 0x80) else 0)
+        | (0x08 if (b1 & 0x20) else 0)
     )
     dsu_b2 = (
         (0x01 if l2_d else 0) | (0x02 if r2_d else 0) | (0x04 if l1 else 0) | (0x08 if r1 else 0)
         | (0x10 if tri else 0) | (0x20 if cir else 0) | (0x40 if cro else 0) | (0x80 if sqr else 0)
     )
     analog = (
-        255 if dl else 0, 255 if dd else 0, 255 if dr else 0, 255 if du else 0,
+        dl_a, dd_a, dr_a, du_a,
         255 if sqr else 0, 255 if cro else 0, 255 if cir else 0, 255 if tri else 0,
         255 if r1 else 0, 255 if l1 else 0, state.r2 & 0xFF, state.l2 & 0xFF,
     )
-    return dsu_b1, dsu_b2, int(bool(b2 & 0x01)), int(bool(b2 & 0x02)), analog
+    return dsu_b1, dsu_b2, 1 if (b2 & 0x01) else 0, 1 if (b2 & 0x02) else 0, analog
 
 
 def build_dsu_packet(
@@ -336,24 +350,30 @@ def build_dsu_packet(
 
 def parse_dsu_client_packet(datagram: bytes | bytearray | memoryview) -> DsuClientPacket:
     """Validate and decode an incoming CemuHook DSU client packet (`DSUC`)."""
-    if not isinstance(datagram, (bytes, bytearray, memoryview)):
-        raise TypeError(f"datagram must be bytes-like, got {type(datagram).__name__}")
-    byte_len = datagram.nbytes if isinstance(datagram, memoryview) else len(datagram)
-    if byte_len < 20 or byte_len > DSU_MAX_DATAGRAM_BYTES:
-        raise ValueError(f"DSU datagram length out of bounds [20, {DSU_MAX_DATAGRAM_BYTES}]")
-    if isinstance(datagram, memoryview):
-        view = datagram if datagram.c_contiguous else memoryview(datagram.tobytes())
-        raw = bytes(view if view.format == "B" and view.ndim == 1 else view.cast("B"))
+    if type(datagram) is bytes:
+        byte_len = len(datagram)
+        if byte_len < 20 or byte_len > DSU_MAX_DATAGRAM_BYTES:
+            raise ValueError(f"DSU datagram length out of bounds [20, {DSU_MAX_DATAGRAM_BYTES}]")
+        raw = datagram
     else:
-        raw = bytes(datagram)
+        if not isinstance(datagram, (bytes, bytearray, memoryview)):
+            raise TypeError(f"datagram must be bytes-like, got {type(datagram).__name__}")
+        byte_len = datagram.nbytes if isinstance(datagram, memoryview) else len(datagram)
+        if byte_len < 20 or byte_len > DSU_MAX_DATAGRAM_BYTES:
+            raise ValueError(f"DSU datagram length out of bounds [20, {DSU_MAX_DATAGRAM_BYTES}]")
+        if isinstance(datagram, memoryview):
+            view = datagram if datagram.c_contiguous else memoryview(datagram.tobytes())
+            raw = bytes(view if view.format == "B" and view.ndim == 1 else view.cast("B"))
+        else:
+            raw = bytes(datagram)
     magic, version, payload_len, actual_crc, client_id, msg_type = _DSU_HEADER.unpack_from(raw, 0)
     if magic != b"DSUC" or version != DSU_PROTOCOL_VERSION:
         raise ValueError(f"Invalid DSU header magic={magic!r} version={version}")
     if payload_len < 4 or 16 + payload_len != len(raw):
         raise ValueError(f"DSU length mismatch: declared {payload_len}, total {len(raw)}")
-    check_buf = bytearray(raw)
-    check_buf[8:12] = b"\x00\x00\x00\x00"
-    if (zlib.crc32(check_buf) & 0xFFFFFFFF) != actual_crc:
+    crc = zlib.crc32(raw[:8])
+    crc = zlib.crc32(b"\x00\x00\x00\x00", crc)
+    if (zlib.crc32(raw[12:], crc) & 0xFFFFFFFF) != actual_crc:
         raise ValueError("DSU client packet CRC-32 verification failed")
     return DsuClientPacket(version, client_id, msg_type, raw[20:])
 
@@ -458,8 +478,14 @@ class DsuMotionServer:
         self._last_raw_sensor_ts: int | None = None
         self._latest_state: InputState | None = None
         self._latest_calibration: ImuCalibration | None = None
+        self._latest_calibrated_sample: CalibratedImuSample | None = None
         self._connection_mode: ConnectionMode = "usb"
         self._connected = False
+        self._pad_pkt_buf = bytearray(DSU_PAD_DATA_PACKET_SIZE)
+        _DSU_HEADER.pack_into(
+            self._pad_pkt_buf, 0, b"DSUS", DSU_PROTOCOL_VERSION,
+            DSU_PAD_DATA_PACKET_SIZE - 16, 0, self._server_id, DSU_MSG_PAD_DATA,
+        )
 
     def __del__(
         self,
@@ -490,10 +516,6 @@ class DsuMotionServer:
         """Bind UDP socket and begin serving CemuHook/DSU requests."""
         async with self._get_lifecycle_lock():
             loop = asyncio.get_running_loop()
-            stale_tx: asyncio.DatagramTransport | None = None
-            stale_loop: asyncio.AbstractEventLoop | None = None
-            stale_evt: asyncio.Event | None = None
-            stale_sync_evt: threading.Event | None = None
             with self._state_lock:
                 if (
                     _is_transport_live(self._transport, self._loop)
@@ -515,14 +537,10 @@ class DsuMotionServer:
             def _make_proto() -> _DsuDatagramProtocol:
                 return _DsuDatagramProtocol(self, closed_evt, closed_sync_evt, ready=False)
 
+            ep_kw: dict[str, Any] = {"local_addr": (bind_host, self._port)}
             if family is not None:
-                transport, proto = await loop.create_datagram_endpoint(
-                    _make_proto, local_addr=(bind_host, self._port), family=family
-                )
-            else:
-                transport, proto = await loop.create_datagram_endpoint(
-                    _make_proto, local_addr=(bind_host, self._port)
-                )
+                ep_kw["family"] = family
+            transport, proto = await loop.create_datagram_endpoint(_make_proto, **ep_kw)
             sock = transport.get_extra_info("sockname")
             b_host, b_port = (str(sock[0]), int(sock[1])) if sock else ("", 0)
             if not sock or (not self._allow_non_loopback and not _is_loopback_peer(b_host)):
@@ -568,17 +586,13 @@ class DsuMotionServer:
         return build_dsu_packet(DSU_MSG_PORTS_INFO, pay, server_id=self._server_id)
 
     def _build_pad_data_packet_locked(
-        self,
-        state: InputState,
-        *,
-        calibration: ImuCalibration | None = None,
-        connection_mode: ConnectionMode | None = None,
-        connected: bool | None = None,
+        self, state: InputState, *, calibration: ImuCalibration | None = None,
+        calibrated_sample: CalibratedImuSample | None = None,
+        connection_mode: ConnectionMode | None = None, connected: bool | None = None,
         ts_us: int | None = None,
     ) -> bytes:
         is_conn = self._connected if connected is None else connected
         mode = self._connection_mode if connection_mode is None else connection_mode
-        cal_cfg = self._latest_calibration if connected is None else calibration
         eff = state if is_conn else _NEUTRAL_INPUT
         conn = (2 if mode == "bluetooth" else 1) if is_conn else 0
         st, bat = (2 if is_conn else 0), _encode_dsu_battery(eff, is_conn)
@@ -587,26 +601,36 @@ class DsuMotionServer:
         self._packet_counter = (cnt + 1) & 0xFFFFFFFF
         b1, b2, home, touch_btn, analog = _encode_dsu_buttons(eff)
         if is_conn:
-            cal = calibrate_input_state(eff, cal_cfg)
-            imu: tuple[float, ...] = (*cal.accel_g, *cal.gyro_dps)
-            sticks = (
-                eff.lx & 0xFF, (255 - eff.ly) & 0xFF, eff.rx & 0xFF, (255 - eff.ry) & 0xFF
+            cal = (
+                calibrated_sample if calibrated_sample is not None
+                else calibrate_input_state(
+                    eff, self._latest_calibration if connected is None else calibration
+                )
             )
+            ax, ay, az = cal.accel_g
+            gx, gy, gz = cal.gyro_dps
+            f0, f1, f2 = _safe_f32(ax), _safe_f32(ay), _safe_f32(az)
+            f3, f4, f5 = _safe_f32(gx), _safe_f32(gy), _safe_f32(gz)
+            s0, s1 = eff.lx & 0xFF, (255 - eff.ly) & 0xFF
+            s2, s3 = eff.rx & 0xFF, (255 - eff.ry) & 0xFF
         else:
-            imu, sticks = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), (128, 128, 128, 128)
+            f0 = f1 = f2 = f3 = f4 = f5 = 0.0
+            s0 = s1 = s2 = s3 = 128
         eff_ts = (
             (self._unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
-            if ts_us is None
-            else ts_us
+            if ts_us is None else ts_us
         )
-        t0, t1 = eff.touch_0, eff.touch_1
-        pay = _DSU_PAD_BODY.pack(
-            0, st, st, conn, mac, bat, int(is_conn), cnt, b1, b2, home, touch_btn, *sticks,
-            *analog, int(t0.active), t0.contact_id & 0x7F, t0.x & 0xFFFF, t0.y & 0xFFFF,
-            int(t1.active), t1.contact_id & 0x7F, t1.x & 0xFFFF, t1.y & 0xFFFF,
-            eff_ts, *(_safe_f32(v) for v in imu),
+        t0, t1, buf = eff.touch_0, eff.touch_1, self._pad_pkt_buf
+        _DSU_PAD_BODY.pack_into(
+            buf, 20, 0, st, st, conn, mac, bat, 1 if is_conn else 0, cnt, b1, b2, home, touch_btn,
+            s0, s1, s2, s3, *analog,
+            1 if t0.active else 0, t0.contact_id & 0x7F, t0.x & 0xFFFF, t0.y & 0xFFFF,
+            1 if t1.active else 0, t1.contact_id & 0x7F, t1.x & 0xFFFF, t1.y & 0xFFFF,
+            eff_ts, f0, f1, f2, f3, f4, f5,
         )
-        return build_dsu_packet(DSU_MSG_PAD_DATA, pay, server_id=self._server_id)
+        buf[8:12] = b"\x00\x00\x00\x00"
+        _DSU_U32.pack_into(buf, 8, zlib.crc32(buf) & 0xFFFFFFFF)
+        return bytes(buf)
 
     def _drop_bad_packet(self) -> list[bytes]:
         with self._state_lock:
@@ -658,7 +682,11 @@ class DsuMotionServer:
             _update_subscriber(sub, flags, slot, mac, now)
             if self._connected and self._latest_state and _request_matches_slot0(flags, slot, mac):
                 self._last_emitted_seq = max(self._last_emitted_seq, self._state_seq)
-                return [self._build_pad_data_packet_locked(self._latest_state)]
+                return [
+                    self._build_pad_data_packet_locked(
+                        self._latest_state, calibrated_sample=self._latest_calibrated_sample
+                    )
+                ]
         return []
 
     def _send_to_peer(
@@ -690,6 +718,7 @@ class DsuMotionServer:
         connected: bool,
         ts_us: int,
         state_seq: int,
+        calibrated_sample: CalibratedImuSample | None = None,
     ) -> int:
         if _transport_is_closing(transport):
             return 0
@@ -702,8 +731,8 @@ class DsuMotionServer:
                 return 0
             self._last_emitted_seq = state_seq
             packet = self._build_pad_data_packet_locked(
-                state, calibration=calibration, connection_mode=connection_mode,
-                connected=connected, ts_us=ts_us,
+                state, calibration=calibration, calibrated_sample=calibrated_sample,
+                connection_mode=connection_mode, connected=connected, ts_us=ts_us,
             )
         return self._broadcast_on_loop(transport, packet, targets)
 
@@ -720,6 +749,7 @@ class DsuMotionServer:
 
     def push_input_state(
         self, state: InputState, *, calibration: ImuCalibration | None = None,
+        calibrated_sample: CalibratedImuSample | None = None,
         connection_mode: ConnectionMode = "usb", connected: bool = True,
     ) -> int:
         """Encode latest calibrated DualSense state and broadcast to active DSU subscribers."""
@@ -727,15 +757,21 @@ class DsuMotionServer:
             raise TypeError("state must be InputState and connected must be bool")
         if calibration is not None and not isinstance(calibration, ImuCalibration):
             raise TypeError("calibration must be ImuCalibration or None")
+        if calibrated_sample is not None and not isinstance(calibrated_sample, CalibratedImuSample):
+            raise TypeError("calibrated_sample must be CalibratedImuSample or None")
         if connection_mode not in _VALID_CONN_MODES:
             raise ValueError(f"Invalid connection_mode: {connection_mode!r}")
-        now, raw_ts = time.monotonic(), int(state.sensor_timestamp) & 0xFFFFFFFF
+        raw_ts = int(state.sensor_timestamp) & 0xFFFFFFFF
         with self._state_lock:
             ts_us = self._advance_sensor_ticks_locked(raw_ts, connected)
             self._latest_state, self._latest_calibration = state, calibration
+            self._latest_calibrated_sample = calibrated_sample
             self._connection_mode, self._connected = connection_mode, connected
-            self._state_seq += 1
-            state_seq = self._state_seq
+            state_seq = self._state_seq = self._state_seq + 1
+            if not self._clients:
+                self._last_emitted_seq = state_seq
+                return 0
+            now = time.monotonic()
             self._evict_expired_locked(now)
             transport, loop = self._transport, self._loop
             targets = [
@@ -748,8 +784,8 @@ class DsuMotionServer:
             if loop is not None and not _is_on_loop(loop):
                 try:
                     loop.call_soon_threadsafe(
-                        self._send_pad_snapshot_on_loop, transport, targets,
-                        state, calibration, connection_mode, connected, ts_us, state_seq,
+                        self._send_pad_snapshot_on_loop, transport, targets, state, calibration,
+                        connection_mode, connected, ts_us, state_seq, calibrated_sample,
                     )
                     return len(targets)
                 except RuntimeError:
@@ -757,8 +793,8 @@ class DsuMotionServer:
                     return 0
             self._last_emitted_seq = state_seq
             packet = self._build_pad_data_packet_locked(
-                state, calibration=calibration, connection_mode=connection_mode,
-                connected=connected, ts_us=ts_us,
+                state, calibration=calibration, calibrated_sample=calibrated_sample,
+                connection_mode=connection_mode, connected=connected, ts_us=ts_us,
             )
         return self._broadcast_on_loop(transport, packet, targets)
 

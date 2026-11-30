@@ -165,6 +165,9 @@ class DetentTickResult:
         }
 
 
+_DISABLED_DETENT_RESULT: DetentTickResult = DetentTickResult(False, (), (), (), (), 0, 0)
+
+
 class _ActivePulse:
     __slots__ = (
         "amp", "decay", "di", "dr", "duration_s", "elapsed_s", "im",
@@ -391,6 +394,7 @@ class TriggerVcmDetentSynthesizer:
         self._config: TriggerDetentConfig = TriggerDetentConfig() if config is None else config
         n = len(self._config.detent_positions)
         self._left, self._right = _TriggerChannelState(n), _TriggerChannelState(n)
+        self._disabled_synced = False
 
     @property
     def config(self) -> TriggerDetentConfig:
@@ -411,6 +415,7 @@ class TriggerVcmDetentSynthesizer:
                 else old_cfg.with_patch(patch_or_config)
             )
             self._config = new_cfg
+            self._disabled_synced = False
             if not new_cfg.enabled:
                 self._left.pulses.clear()
                 self._right.pulses.clear()
@@ -428,6 +433,7 @@ class TriggerVcmDetentSynthesizer:
             n = len(self._config.detent_positions)
             self._left.reset(n)
             self._right.reset(n)
+            self._disabled_synced = False
 
     def _try_fire_locked(
         self, ch: _TriggerChannelState, amplitude: float, cfg: TriggerDetentConfig, ts: float
@@ -464,21 +470,33 @@ class TriggerVcmDetentSynthesizer:
 
     def ingest_input(self, state: InputState, *, now: float | None = None) -> DetentTickResult:
         """Process L2/R2 trigger positions via independent Schmitt detent detectors."""
-        if not isinstance(state, InputState):
+        if type(state) is not InputState and not isinstance(state, InputState):
             raise ValueError(f"state must be InputState, got {type(state).__name__}")
         explicit_ts = None if now is None else _require_finite_float("now", now)
         if explicit_ts is not None and (
             not math.isfinite(explicit_ts + 0.001) or (explicit_ts + 0.001) <= explicit_ts
         ):
             raise ValueError(f"now must have ms precision, got {now!r}")
-        l2_val = max(0, min(255, int(_require_finite_float("l2", state.l2))))
-        r2_val = max(0, min(255, int(_require_finite_float("r2", state.r2))))
+        l2_raw, r2_raw = state.l2, state.r2
+        l2_val = (
+            l2_raw if type(l2_raw) is int and 0 <= l2_raw <= 255
+            else max(0, min(255, int(_require_finite_float("l2", l2_raw))))
+        )
+        r2_val = (
+            r2_raw if type(r2_raw) is int and 0 <= r2_raw <= 255
+            else max(0, min(255, int(_require_finite_float("r2", r2_raw))))
+        )
         with self._lock:
             cfg = self._config
             if not cfg.enabled:
-                self._left.last_pos, self._right.last_pos = l2_val, r2_val
-                self._left.sync_armed(cfg.detent_positions)
-                self._right.sync_armed(cfg.detent_positions)
+                if (not self._disabled_synced or self._left.last_pos != l2_val
+                        or self._right.last_pos != r2_val):
+                    self._left.last_pos, self._right.last_pos = l2_val, r2_val
+                    self._left.sync_armed(cfg.detent_positions)
+                    self._right.sync_armed(cfg.detent_positions)
+                    self._disabled_synced = True
+                if not self._left.pulses and not self._right.pulses:
+                    return _DISABLED_DETENT_RESULT
                 return DetentTickResult(
                     False, (), (), (), (), len(self._left.pulses), len(self._right.pulses)
                 )

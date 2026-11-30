@@ -55,7 +55,9 @@ def _require_float_in_range(name: str, value: object, low: float, high: float) -
 def _normalize_connection_mode(mode: object) -> ConnectionMode:
     if not isinstance(mode, str):
         raise ValueError(f"connection_mode must be a str, got {type(mode).__name__}")
-    resolved = _MODE_ALIASES.get(mode.strip().lower())
+    resolved = _MODE_ALIASES.get(mode)
+    if resolved is None:
+        resolved = _MODE_ALIASES.get(mode.strip().lower())
     if resolved is None:
         raise ValueError(f"Unsupported connection_mode: {mode!r}")
     return resolved
@@ -74,6 +76,10 @@ def _validate_explicit_timestamp(now: object) -> float:
 
 
 def _sanitize_audio_level(name: str, value: object) -> float:
+    if type(value) is float:
+        if value <= 0.0 or not math.isfinite(value):
+            return 0.0
+        return 1.0 if value >= 1.0 else value
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be numeric, got {type(value).__name__}")
     try:
@@ -159,11 +165,8 @@ class DynamicLightbarConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "mode": self.mode,
-            "brightness": self.brightness,
-            "bt_max_hz": self.bt_max_hz,
-            "usb_max_hz": self.usb_max_hz,
-            "min_channel_delta": self.min_channel_delta,
+            "mode": self.mode, "brightness": self.brightness, "bt_max_hz": self.bt_max_hz,
+            "usb_max_hz": self.usb_max_hz, "min_channel_delta": self.min_channel_delta,
         }
 
     def with_patch(self, patch: Mapping[str, Any]) -> DynamicLightbarConfig:
@@ -189,10 +192,11 @@ class LightbarTickResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "rgb": list(self.rgb) if self.rgb is not None else None,
-            "should_emit": self.should_emit,
-            "mode": self.mode,
-            "rate_limited": self.rate_limited,
+            "should_emit": self.should_emit, "mode": self.mode, "rate_limited": self.rate_limited,
         }
+
+
+_STATIC_TICK_RESULT: LightbarTickResult = LightbarTickResult(None, False, "static", False)
 
 
 class DynamicLightbarController:
@@ -232,10 +236,8 @@ class DynamicLightbarController:
     def _status_locked(self) -> dict[str, Any]:
         last = list(self._last_emitted_rgb) if self._last_emitted_rgb is not None else None
         return {
-            "config": self._config.to_dict(),
-            "last_rgb": last,
-            "audio_ema": round(self._audio_ema, 4),
-            "emit_count": self._emit_count,
+            "config": self._config.to_dict(), "last_rgb": last,
+            "audio_ema": round(self._audio_ema, 4), "emit_count": self._emit_count,
             "rate_limited_count": self._rate_limited_count,
             "delta_suppressed_count": self._delta_suppressed_count,
         }
@@ -318,10 +320,10 @@ class DynamicLightbarController:
         )
         explicit_ts = None if now is None else _validate_explicit_timestamp(now)
         with self._lock:
-            ts = time.monotonic() if explicit_ts is None else explicit_ts
             cfg = self._config
             if cfg.mode == "static":
-                return LightbarTickResult(None, False, "static", False)
+                return _STATIC_TICK_RESULT
+            ts = time.monotonic() if explicit_ts is None else explicit_ts
             target = self._compute_rgb_locked(
                 cfg, battery_percent, battery_status, c_rms, c_peak, ts
             )

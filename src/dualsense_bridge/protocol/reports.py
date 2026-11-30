@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal
 
 from dualsense_bridge.protocol._validation import (
@@ -140,6 +140,9 @@ class TouchPoint:
     y: int = 0
 
 
+_INACTIVE_TP: TouchPoint = TouchPoint(False, 0, 0, 0)
+
+
 @dataclass(frozen=True, slots=True)
 class InputState:
     """Parsed DualSense gameplay input state (shared between USB 0x01 and BT 0x31)."""
@@ -159,8 +162,8 @@ class InputState:
     accel: tuple[int, int, int] = (0, 0, 0)
     sensor_timestamp: int = 0
     temperature: int = 25
-    touch_0: TouchPoint = field(default_factory=TouchPoint)
-    touch_1: TouchPoint = field(default_factory=TouchPoint)
+    touch_0: TouchPoint = _INACTIVE_TP
+    touch_1: TouchPoint = _INACTIVE_TP
     r2_feedback_status: int = 0
     l2_feedback_status: int = 0
     battery_raw: int = 10
@@ -334,40 +337,40 @@ def _parse_common_input(payload: bytes | bytearray | memoryview, offset: int = 0
         bat_byte, plug_byte,
     ) = _COMMON_INPUT_STRUCT.unpack_from(payload, offset)
     bat_raw, bat_pct, bat_status = _BAT_LUT[bat_byte]
-    t0 = TouchPoint(
-        (t0_0 & 0x80) == 0, t0_0 & 0x7F, t0_1 | ((t0_2 & 0x0F) << 8), (t0_2 >> 4) | (t0_3 << 4)
+    t0 = (
+        _INACTIVE_TP
+        if t0_0 == 0x80 and not (t0_1 | t0_2 | t0_3)
+        else TouchPoint(
+            (t0_0 & 0x80) == 0,
+            t0_0 & 0x7F,
+            t0_1 | ((t0_2 & 0x0F) << 8),
+            (t0_2 >> 4) | (t0_3 << 4),
+        )
     )
-    t1 = TouchPoint(
-        (t1_0 & 0x80) == 0, t1_0 & 0x7F, t1_1 | ((t1_2 & 0x0F) << 8), (t1_2 >> 4) | (t1_3 << 4)
+    t1 = (
+        _INACTIVE_TP
+        if t1_0 == 0x80 and not (t1_1 | t1_2 | t1_3)
+        else TouchPoint(
+            (t1_0 & 0x80) == 0,
+            t1_0 & 0x7F,
+            t1_1 | ((t1_2 & 0x0F) << 8),
+            (t1_2 >> 4) | (t1_3 << 4),
+        )
     )
     return InputState(
-        lx=lx, ly=ly, rx=rx, ry=ry, l2=l2, r2=r2, seq=seq,
-        dpad=b0 & 0x0F,
-        buttons_0=b0 & 0xF0,
-        buttons_1=b1,
-        buttons_2=b2,  # Preserves PS/Touch/Mute (0..2) + DualSense Edge FnL/FnR/BLP/BRP (4..7)
-        gyro=(gx, gy, gz),
-        accel=(ax, ay, az),
-        sensor_timestamp=sensor_ts,
-        temperature=temp,
-        touch_0=t0,
-        touch_1=t1,
-        r2_feedback_status=r2_fb,
-        l2_feedback_status=l2_fb,
-        battery_raw=bat_raw,
-        battery_percent=bat_pct,
-        battery_status=bat_status,
-        headphones_connected=bool(plug_byte & 0x01),
-        mic_connected=bool(plug_byte & 0x02),
-        mic_muted=bool(plug_byte & 0x04),
-        usb_data=bool(plug_byte & 0x08),
-        usb_power=bool(plug_byte & 0x10),
+        lx, ly, rx, ry, l2, r2, seq,
+        b0 & 0x0F, b0 & 0xF0, b1, b2,
+        (gx, gy, gz), (ax, ay, az),
+        sensor_ts, temp, t0, t1, r2_fb, l2_fb,
+        bat_raw, bat_pct, bat_status,
+        bool(plug_byte & 0x01), bool(plug_byte & 0x02), bool(plug_byte & 0x04),
+        bool(plug_byte & 0x08), bool(plug_byte & 0x10),
     )
 
 
 def parse_usb_input_report(report: bytes | bytearray | memoryview) -> InputState:
     """Parse a 64-byte USB Input Report (0x01)."""
-    buf = snapshot_byte_buffer(report, "report")
+    buf = report if type(report) is bytes else snapshot_byte_buffer(report, "report")
     if len(buf) < USB_INPUT_REPORT_SIZE:
         raise ValueError(
             f"USB input report requires {USB_INPUT_REPORT_SIZE} bytes, got {len(buf)}"
@@ -415,8 +418,9 @@ def parse_bt_input_report(
     validation, subtype 0x02 yields BtMicPacket and all other low-nibble flag values
     parse the 63-byte common gameplay payload at buf[2:65].
     """
-    require_bool("verify_crc", verify_crc)
-    buf = snapshot_byte_buffer(report, "report")
+    if type(verify_crc) is not bool:
+        require_bool("verify_crc", verify_crc)
+    buf = report if type(report) is bytes else snapshot_byte_buffer(report, "report")
     if len(buf) < BT_INPUT_REPORT_SIZE:
         raise ValueError(
             f"BT input report requires {BT_INPUT_REPORT_SIZE} bytes, got {len(buf)}"

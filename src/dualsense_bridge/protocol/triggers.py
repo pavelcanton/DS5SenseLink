@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -44,8 +45,9 @@ class UnsafeTriggerOpcodeError(ValueError):
 
 def validate_trigger_opcode(opcode: int, *, allow_unofficial: bool = True) -> None:
     """Enforce the strict DualSense adaptive trigger opcode firewall."""
-    require_bool("allow_unofficial", allow_unofficial)
-    if isinstance(opcode, bool) or not isinstance(opcode, int):
+    if type(allow_unofficial) is not bool:
+        require_bool("allow_unofficial", allow_unofficial)
+    if type(opcode) is not int and (isinstance(opcode, bool) or not isinstance(opcode, int)):
         raise UnsafeTriggerOpcodeError(
             f"Trigger opcode must be an int (not bool), got {type(opcode).__name__}: {opcode!r}"
         )
@@ -74,7 +76,7 @@ def validate_raw_trigger_block(
     allow_unofficial: bool = True,
 ) -> bytes:
     """Validate an 11-byte raw trigger block against the opcode firewall."""
-    raw = snapshot_byte_buffer(block, "block")
+    raw = block if type(block) is bytes else snapshot_byte_buffer(block, "block")
     if len(raw) != TRIGGER_BLOCK_SIZE:
         raise ValueError(
             f"Trigger block must be exactly {TRIGGER_BLOCK_SIZE} bytes, got {len(raw)}"
@@ -179,9 +181,9 @@ class TriggerEffect:
 
     def encode(self, *, allow_unofficial: bool = True) -> bytes:
         """Encode this trigger effect into a validated 11-byte DualSense trigger block."""
-        return validate_raw_trigger_block(
-            self._encode_unchecked(), allow_unofficial=allow_unofficial
-        )
+        if type(allow_unofficial) is not bool:
+            require_bool("allow_unofficial", allow_unofficial)
+        return _encode_trigger_cached(self, allow_unofficial)
 
     def _encode_unchecked(self) -> bytes:
         if self.mode == "off":
@@ -349,6 +351,13 @@ class TriggerEffect:
                 for i in range(10)
             ]
         raise UnsafeTriggerOpcodeError(f"Unsupported trigger mode: {self.mode}")
+
+
+@functools.lru_cache(maxsize=256)
+def _encode_trigger_cached(effect: TriggerEffect, allow_unofficial: bool) -> bytes:
+    return validate_raw_trigger_block(
+        effect._encode_unchecked(), allow_unofficial=allow_unofficial
+    )
 
 
 TRIGGER_PRESETS: Mapping[str, TriggerEffect] = MappingProxyType(
