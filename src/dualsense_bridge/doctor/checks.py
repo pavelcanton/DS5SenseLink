@@ -21,7 +21,10 @@ import sys
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+if TYPE_CHECKING:
+    from dualsense_bridge.doctor.conflicts import ConflictProbe
 
 from dualsense_bridge.audio.playback import (
     AudioEndpointInfo,
@@ -754,6 +757,7 @@ def run_diagnostics(
     *,
     dsx_udp_port: int = DSX_DEFAULT_UDP_PORT,
     own_dsx_port: int | None = None,
+    conflict_probe: ConflictProbe | None = None,
 ) -> DiagnosticReport:
     """Run all non-destructive read-only environment checks and return a DiagnosticReport."""
     p = probe or WindowsSystemProbe()
@@ -773,7 +777,7 @@ def run_diagnostics(
             details={"probe_error": err_msg, "recommended_port": RECOMMENDED_USBIP_PORT},
         )
     safe = _run_check_safe
-    items = (
+    items: list[DiagnosticItem] = [
         safe("OS_AUDIO_LOOPBACK", "WASAPI Loopback", lambda: _check_os_loopback(os_build)),
         port_item,
         safe("USBIP_WIN2_DRIVER", "usbip-win2", lambda: _check_usbip_driver(p)),
@@ -784,5 +788,9 @@ def run_diagnostics(
             "DSX_UDP_PORT", "DSX UDP",
             lambda: _check_dsx_udp_port(p, dsx_udp_port, own_dsx_port=own_dsx_port),
         ),
-    )
-    return DiagnosticReport(os_build=os_build, recommended_usbip_port=rec_port, items=items)
+    ]
+    if conflict_probe is not None or probe is None:
+        from dualsense_bridge.doctor.conflicts import run_conflict_checks
+
+        items.extend(run_conflict_checks(conflict_probe))
+    return DiagnosticReport(os_build=os_build, recommended_usbip_port=rec_port, items=tuple(items))

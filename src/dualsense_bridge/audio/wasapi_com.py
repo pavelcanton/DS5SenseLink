@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import functools
 import logging
+import math
 import re
 import struct
 import sys
@@ -94,11 +95,17 @@ _AUDIO_MAC_RE = re.compile(
     r"|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})(?![0-9A-Fa-f])"
     r"|(?<![0-9A-Fa-f-])[0-9A-Fa-f]{12}(?![0-9A-Fa-f-])"
 )
+_AUDIO_WASAPI_GUID_RE = re.compile(
+    r"\{[0-9.]+\}\.\{[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}",
+    re.IGNORECASE,
+)
 
 COINIT_MULTITHREADED = 0x0
 CLSCTX_ALL = 0x17
 E_RENDER = 0
+E_CAPTURE = 1
 E_CONSOLE = 0
+E_COMMUNICATIONS = 2
 DEVICE_STATE_ACTIVE = 0x00000001
 STGM_READ = 0x00000000
 
@@ -162,6 +169,9 @@ IID_IAUDIO_CAPTURE_CLIENT = make_guid(
 )
 IID_IAUDIO_RENDER_CLIENT = make_guid(
     0xF294ACFC, 0x3146, 0x4483, (0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2)
+)
+IID_IAUDIO_ENDPOINT_VOLUME = make_guid(
+    0x5CDF2C82, 0x841E, 0x4546, (0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A)
 )
 KSDATAFORMAT_SUBTYPE_PCM = make_guid(
     0x00000001, 0x0000, 0x0010, (0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71)
@@ -255,6 +265,30 @@ class WasapiRenderFormat:
     sample_rate: int
     bits_per_sample: int
     sample_format: RenderSampleFormat
+
+
+@dataclass(frozen=True, slots=True)
+class AudioEndpointRoutingInfo:
+    """Zero-PII Windows audio endpoint routing & DualSense haptics health info."""
+
+    label: str
+    is_dualsense: bool
+    channels: int = 0
+    channel_mask: int = 0
+    muted: bool | None = None
+    volume_scalar: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AudioRoutingSnapshot:
+    """Read-only snapshot of Windows default audio routing & DualSense render health."""
+
+    default_render_console: AudioEndpointRoutingInfo | None = None
+    default_render_comms: AudioEndpointRoutingInfo | None = None
+    default_capture_console: AudioEndpointRoutingInfo | None = None
+    default_capture_comms: AudioEndpointRoutingInfo | None = None
+    dualsense_render_endpoints: tuple[AudioEndpointRoutingInfo, ...] = ()
+    probe_available: bool = True
 
 
 def is_dualsense_instance_id(instance_id: str) -> bool:
@@ -1169,5 +1203,191 @@ def enumerate_wasapi_render_endpoints() -> list[WasapiEndpointDescriptor]:
             finally:
                 com_release(enum_ptr)
     finally:
+        if should_uninit:
+            ole32.CoUninitialize()
+
+
+def _scrub_endpoint_label(name: str) -> str:
+    cleaned = _AUDIO_WASAPI_GUID_RE.sub("<endpoint-id>", name)
+    return sanitize_audio_error(cleaned, fallback="Unnamed Audio Endpoint")
+
+
+def _clamp_finite_scalar(raw_val: float) -> float | None:
+    if not math.isfinite(raw_val):
+        return None
+    return max(0.0, min(1.0, raw_val))
+
+
+def _read_mix_channels_and_mask(ole32: Any, dev_ptr: int) -> tuple[int, int]:
+    client_ptr: int | None = None
+    fmt_out = ctypes.c_void_p()
+    try:
+        client_ptr = _activate_audio_client(dev_ptr)
+        get_mix = _vtable_func(client_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
+        if _hr_failed(int(get_mix(client_ptr, ctypes.byref(fmt_out)))) or not fmt_out.value:
+            return 0, 0
+        wfx = ctypes.cast(fmt_out.value, ctypes.POINTER(WaveFormatEx)).contents
+        channels = int(wfx.nChannels)
+        mask = 0
+        if int(wfx.wFormatTag) == WAVE_FORMAT_EXTENSIBLE and int(wfx.cbSize) >= 22:
+            ext = ctypes.cast(fmt_out.value, ctypes.POINTER(WaveFormatExtensible)).contents
+            mask = int(ext.dwChannelMask)
+        return channels, mask
+    except OSError:
+        return 0, 0
+    finally:
+        if fmt_out.value:
+            ole32.CoTaskMemFree(fmt_out)
+        com_release(client_ptr)
+
+
+def _read_endpoint_mute_volume(dev_ptr: int) -> tuple[bool | None, float | None]:
+    vol_out = ctypes.c_void_p()
+    vol_ptr: int | None = None
+    try:
+        activate = _vtable_func(
+            dev_ptr, 3, ctypes.c_long, ctypes.POINTER(ComGuid), wintypes.DWORD,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = int(
+            activate(
+                dev_ptr, ctypes.byref(IID_IAUDIO_ENDPOINT_VOLUME), CLSCTX_ALL,
+                None, ctypes.byref(vol_out),
+            )
+        )
+        if _hr_failed(hr) or not vol_out.value:
+            return None, None
+        vol_ptr = int(vol_out.value)
+        get_vol = _vtable_func(vol_ptr, 9, ctypes.c_long, ctypes.POINTER(ctypes.c_float))
+        get_mute = _vtable_func(vol_ptr, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))
+        lvl, muted_val = ctypes.c_float(0.0), wintypes.BOOL(0)
+        vol_s = (
+            _clamp_finite_scalar(float(lvl.value))
+            if not _hr_failed(int(get_vol(vol_ptr, ctypes.byref(lvl))))
+            else None
+        )
+        muted = (
+            bool(muted_val.value)
+            if not _hr_failed(int(get_mute(vol_ptr, ctypes.byref(muted_val))))
+            else None
+        )
+        return muted, vol_s
+    except OSError:
+        return None, None
+    finally:
+        com_release(vol_ptr or (int(vol_out.value) if vol_out.value else None))
+
+
+def _get_default_routing_endpoint(
+    ole32: Any, enum_ptr: int, data_flow: int, role: int
+) -> AudioEndpointRoutingInfo | None:
+    dev_out = ctypes.c_void_p()
+    try:
+        get_def = _vtable_func(
+            enum_ptr, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = int(get_def(enum_ptr, data_flow, role, ctypes.byref(dev_out)))
+        if _hr_failed(hr) or not dev_out.value:
+            return None
+        desc = _describe_imm_device(ole32, int(dev_out.value))
+        return AudioEndpointRoutingInfo(
+            label=_scrub_endpoint_label(desc.friendly_name), is_dualsense=desc.is_dualsense
+        )
+    except OSError:
+        return None
+    finally:
+        com_release(int(dev_out.value) if dev_out.value else None)
+
+
+def _inspect_dualsense_device(ole32: Any, dev_ptr: int) -> AudioEndpointRoutingInfo | None:
+    desc = _describe_imm_device(ole32, dev_ptr)
+    if not desc.is_dualsense:
+        return None
+    channels, mask = _read_mix_channels_and_mask(ole32, dev_ptr)
+    muted, volume = _read_endpoint_mute_volume(dev_ptr)
+    return AudioEndpointRoutingInfo(
+        label=_scrub_endpoint_label(desc.friendly_name), is_dualsense=True,
+        channels=channels, channel_mask=mask, muted=muted, volume_scalar=volume,
+    )
+
+
+def _inspect_collection_item(
+    ole32: Any, get_item: Any, coll_val: int, idx: int
+) -> AudioEndpointRoutingInfo | None:
+    dev_ptr = ctypes.c_void_p()
+    hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
+    if not dev_ptr.value:
+        return None
+    try:
+        if _hr_failed(hr_item):
+            return None
+        return _inspect_dualsense_device(ole32, int(dev_ptr.value))
+    finally:
+        com_release(int(dev_ptr.value))
+
+
+def _collect_dualsense_render_health(
+    ole32: Any, enum_ptr: int
+) -> tuple[AudioEndpointRoutingInfo, ...]:
+    coll_ptr = ctypes.c_void_p()
+    try:
+        enum_fn = _vtable_func(
+            enum_ptr, 3, ctypes.c_long, ctypes.c_int, wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = int(enum_fn(enum_ptr, E_RENDER, DEVICE_STATE_ACTIVE, ctypes.byref(coll_ptr)))
+        if _hr_failed(hr) or not coll_ptr.value:
+            return ()
+        coll_val = int(coll_ptr.value)
+        count = wintypes.UINT(0)
+        get_count = _vtable_func(coll_val, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))
+        get_item = _vtable_func(
+            coll_val, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+        )
+        if _hr_failed(int(get_count(coll_val, ctypes.byref(count)))):
+            return ()
+        items = [
+            info
+            for idx in range(int(count.value))
+            if (info := _inspect_collection_item(ole32, get_item, coll_val, idx)) is not None
+        ]
+        return tuple(items)
+    except OSError:
+        return ()
+    finally:
+        com_release(int(coll_ptr.value) if coll_ptr.value else None)
+
+
+def inspect_audio_routing() -> AudioRoutingSnapshot:
+    """Read-only Windows Core Audio default routing & DualSense render health snapshot."""
+    if sys.platform != "win32":
+        return AudioRoutingSnapshot(probe_available=False)
+    ole32 = _load_ole32()
+    should_uninit = False
+    enum_ptr: int | None = None
+    try:
+        should_uninit = _co_init_mta(ole32)
+        enum_ptr = _create_device_enumerator(ole32)
+        return AudioRoutingSnapshot(
+            default_render_console=_get_default_routing_endpoint(
+                ole32, enum_ptr, E_RENDER, E_CONSOLE
+            ),
+            default_render_comms=_get_default_routing_endpoint(
+                ole32, enum_ptr, E_RENDER, E_COMMUNICATIONS
+            ),
+            default_capture_console=_get_default_routing_endpoint(
+                ole32, enum_ptr, E_CAPTURE, E_CONSOLE
+            ),
+            default_capture_comms=_get_default_routing_endpoint(
+                ole32, enum_ptr, E_CAPTURE, E_COMMUNICATIONS
+            ),
+            dualsense_render_endpoints=_collect_dualsense_render_health(ole32, enum_ptr),
+            probe_available=True,
+        )
+    except (OSError, RuntimeError):
+        return AudioRoutingSnapshot(probe_available=False)
+    finally:
+        com_release(enum_ptr)
         if should_uninit:
             ole32.CoUninitialize()
