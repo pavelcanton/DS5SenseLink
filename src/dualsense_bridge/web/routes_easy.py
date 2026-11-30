@@ -1,0 +1,355 @@
+"""Web REST routes for Simple («Простой») Mode & Plug-and-Play automation (Layer 4)."""
+
+from __future__ import annotations
+
+import asyncio
+import pathlib
+import time
+import zipfile
+import zlib
+from collections.abc import Mapping
+from typing import Any
+
+from aiohttp import ClientError, web
+from pydantic import ValidationError
+
+from dualsense_bridge.core._runtime._auto_chains import AutoAutomationChains
+from dualsense_bridge.core._runtime._easy_preset import (
+    EasyPresetController,
+    get_autostart_enabled,
+    set_autostart_enabled,
+)
+from dualsense_bridge.core.catalog_sync import CatalogManager
+from dualsense_bridge.core.game_scanner import scan_installed_games, validate_safe_scan_dir
+from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry, sanitize_mod_id
+from dualsense_bridge.mods.downloader import ModDownloader
+from dualsense_bridge.mods.installer import ModInstaller
+from dualsense_bridge.web import _easy_models as _em
+from dualsense_bridge.web import http_utils as _hu
+from dualsense_bridge.web import routes_mods as _rm
+from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
+from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+
+APP_UNKNOWN_TRACKER_KEY: web.AppKey[_em.UnknownGameTracker] = web.AppKey(
+    "easy_unknown_tracker", _em.UnknownGameTracker
+)
+
+
+def _resolve_status_conflicts(
+    engine: Any, chains: AutoAutomationChains, mgr: CatalogManager
+) -> dict[str, object]:
+    raw = chains.get_cached_conflicts()
+    if (
+        not engine.is_mock
+        and not raw.get("items")
+        and raw.get("ok_count", 0) == 0
+        and raw.get("warn_count", 0) == 0
+    ):
+        raw = chains.evaluate_debounced_conflicts(now=time.monotonic(), catalog_games=mgr.games)
+    return _em.format_conflicts(raw, mgr.games)
+
+
+async def _handle_easy_status(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    easy_ctrl: EasyPresetController = engine.get_easy_controller()
+    chains: AutoAutomationChains = engine.get_auto_chains()
+    mgr = request.app[APP_CATALOG_MANAGER_KEY]
+    cat, inst = request.app[_rm.APP_MOD_CATALOG_KEY], request.app[_rm.APP_MOD_INSTALLER_KEY]
+    snap = await asyncio.to_thread(engine.get_snapshot)
+    dongle = await asyncio.to_thread(_em.build_dongle_payload, cat)
+    conflicts = await asyncio.to_thread(_resolve_status_conflicts, engine, chains, mgr)
+    autostart = await asyncio.to_thread(get_autostart_enabled)
+    scan_dirs = await asyncio.to_thread(mgr.list_user_scan_dirs)
+    arb = snap.get("arbitration", {})
+    fg_exe = arb.get("foreground_exe") if isinstance(arb, Mapping) else None
+    active_gid = arb.get("active_game_id") if isinstance(arb, Mapping) else None
+    installed_rows = await asyncio.to_thread(inst.list_installed)
+    inst_ids = frozenset(str(r.get("mod_id", "")) for r in installed_rows)
+    sugg_raw = chains.get_active_mod_suggestion()
+    if isinstance(active_gid, str) and active_gid and (
+        sugg_raw is None or sugg_raw.get("game_id") != active_gid
+    ):
+        active_game = next((g for g in mgr.games if g.game_id == active_gid), None)
+        sugg_raw = await asyncio.to_thread(
+            chains.evaluate_mod_suggestion,
+            active_game=active_game, mod_catalog=cat, installed_mod_ids=inst_ids,
+        )
+    unknown = request.app[APP_UNKNOWN_TRACKER_KEY].observe(fg_exe, active_gid)
+    return _hu.compat_ok_json(
+        easy=_em.build_easy_payload(engine, easy_ctrl), dongle=dongle,
+        is_mock=bool(snap.get("is_mock", engine.is_mock)),
+        connected=bool(snap.get("connected", False)), conflicts=conflicts,
+        autostart_enabled=bool(autostart), unknown_game_candidate=unknown,
+        mod_suggestion=_em.format_mod_suggestion(sugg_raw, cat, inst_ids),
+        scan_dirs_count=len(scan_dirs),
+    )
+
+
+async def _handle_easy_preset(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    easy_ctrl: EasyPresetController = engine.get_easy_controller()
+    try:
+        req = _em.EasyPresetRequest.model_validate(await _hu.parse_json_object(request))
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    auto_v = req.auto_profile_enabled if req.auto_profile_enabled is not None else req.auto_adapt
+    preset_fields = (req.preset, req.trigger_strength, req.haptics_strength, auto_v)
+    try:
+        if any(v is not None for v in preset_fields):
+            await asyncio.to_thread(
+                easy_ctrl.apply_preset, req.preset, trigger_strength_pct=req.trigger_strength,
+                haptics_strength_pct=req.haptics_strength, auto_adapt=auto_v,
+            )
+        if req.chords_enabled is not None:
+            await asyncio.to_thread(
+                engine.update_hardware_deck_config, {"chords_enabled": req.chords_enabled}
+            )
+    except (ValueError, OSError, RuntimeError) as exc:
+        return _hu.error_response_for(exc, status=400 if isinstance(exc, ValueError) else 503)
+    return _hu.compat_ok_json(easy=_em.build_easy_payload(engine, easy_ctrl))
+
+
+async def _handle_easy_feel_test(request: web.Request) -> web.Response:
+    easy_ctrl: EasyPresetController = request.app[APP_ENGINE_KEY].get_easy_controller()
+    try:
+        await _hu.require_empty_json_object(request)
+    except (ValueError, UnicodeDecodeError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    res = await asyncio.to_thread(easy_ctrl.run_feel_test)
+    fired = bool(res.get("triggered", False))
+    return _hu.compat_ok_json(
+        fired=fired, triggered=fired, reason=str(res.get("reason", "ok")),
+        preset=str(res.get("preset", easy_ctrl.get_state().preset)),
+    )
+
+
+async def _handle_easy_games_smart(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        games, count = await asyncio.to_thread(_em.collect_smart_games, request.app, engine)
+    except (OSError, RuntimeError) as exc:
+        return _hu.error_response_for(exc, status=503)
+    return _hu.compat_ok_json(games=games, scan_dirs_count=count)
+
+
+async def _handle_easy_learn_game(request: web.Request) -> web.Response:
+    mgr = request.app[APP_CATALOG_MANAGER_KEY]
+    tracker = request.app[APP_UNKNOWN_TRACKER_KEY]
+    try:
+        req = _em.LearnGameRequest.model_validate(await _hu.parse_json_object(request))
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    mode = req.resolved_mode
+    if mode == "ignore":
+        tracker.mark_learned(req.exe_name, ignored=True)
+        return _hu.compat_ok_json(learned=True, ignored=True, exe_name=req.exe_name, mode=mode)
+    prof, pt_mode, native_usb, cat_name = _em.LEARN_MODE_SPECS[mode]
+    payload: dict[str, Any] = {
+        "title": req.title or pathlib.Path(req.exe_name).stem,
+        "exe_names": [req.exe_name], "profile_id": prof, "passthrough_mode": pt_mode,
+        "native_dualsense_usb": native_usb, "category": cat_name,
+    }
+    try:
+        saved = await asyncio.to_thread(mgr.upsert_user_game, payload)
+    except (ValidationError, ValueError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return _hu.error_response_for(exc, status=503)
+    tracker.mark_learned(req.exe_name, ignored=False)
+    return _hu.compat_ok_json(learned=True, ignored=False, mode=mode, game=saved)
+
+
+async def _handle_easy_dismiss_mod_hint(request: web.Request) -> web.Response:
+    chains: AutoAutomationChains = request.app[APP_ENGINE_KEY].get_auto_chains()
+    try:
+        req = _em.DismissModHintRequest.model_validate(await _hu.parse_json_object(request))
+        await asyncio.to_thread(chains.dismiss_mod_suggestion, req.game_id)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    return _hu.compat_ok_json(dismissed=True, game_id=req.game_id)
+
+
+async def _handle_easy_autostart_get(request: web.Request) -> web.Response:
+    del request
+    return _hu.compat_ok_json(enabled=bool(await asyncio.to_thread(get_autostart_enabled)))
+
+
+async def _handle_easy_autostart_post(request: web.Request) -> web.Response:
+    try:
+        req = _em.AutostartRequest.model_validate(await _hu.parse_json_object(request))
+        enabled = await asyncio.to_thread(
+            set_autostart_enabled, req.enabled, port=8765 if req.port is None else req.port
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    return _hu.compat_ok_json(enabled=bool(enabled))
+
+
+async def _handle_scan_dirs_get(request: web.Request) -> web.Response:
+    dirs = await asyncio.to_thread(request.app[APP_CATALOG_MANAGER_KEY].list_user_scan_dirs)
+    return _hu.compat_ok_json(dirs=[_em.public_scan_dir(d) for d in dirs])
+
+
+def _validate_easy_scan_dir(raw_path: str) -> pathlib.Path:
+    resolved = validate_safe_scan_dir(raw_path)
+    low = tuple(p.lower() for p in resolved.parts)
+    if any(a == "appdata" and b == "locallow" for a, b in zip(low, low[1:], strict=False)):
+        raise ValueError("Refusing protected AppData\\LocalLow directory")
+    return resolved
+
+
+async def _handle_scan_dirs_post(request: web.Request) -> web.Response:
+    mgr = request.app[APP_CATALOG_MANAGER_KEY]
+    try:
+        req = _em.ScanDirAddRequest.model_validate(await _hu.parse_json_object(request))
+        await asyncio.to_thread(_validate_easy_scan_dir, req.path)
+        dirs = await asyncio.to_thread(mgr.add_user_scan_dir, req.path)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return _hu.error_response_for(exc, status=503)
+    return _hu.compat_ok_json(dirs=[_em.public_scan_dir(d) for d in dirs])
+
+
+def _delete_scan_dir_sync(mgr: CatalogManager, req: _em.ScanDirDeleteRequest) -> list[str]:
+    if req.id is not None:
+        match = next((d for d in mgr.list_user_scan_dirs() if _em.scan_dir_id(d) == req.id), None)
+        if match is None:
+            raise KeyError("Scan directory not found")
+        return mgr.remove_user_scan_dir(match)
+    return mgr.remove_user_scan_dir(req.path or "")
+
+
+async def _handle_scan_dirs_delete(request: web.Request) -> web.Response:
+    mgr = request.app[APP_CATALOG_MANAGER_KEY]
+    try:
+        req = _em.ScanDirDeleteRequest.model_validate(await _hu.parse_json_object(request))
+        dirs = await asyncio.to_thread(_delete_scan_dir_sync, mgr, req)
+    except KeyError as exc:
+        return _hu.error_response_for(exc, status=404)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return _hu.error_response_for(exc, status=503)
+    return _hu.compat_ok_json(dirs=[_em.public_scan_dir(d) for d in dirs])
+
+
+def _resolve_server_game_dir(mgr: CatalogManager, game_id: str) -> pathlib.Path:
+    installed = scan_installed_games(catalog=mgr.games, user_scan_dirs=mgr.list_user_scan_dirs())
+    matched = next((g for g in installed if g.game_id == game_id), None)
+    if matched is None:
+        raise FileNotFoundError(f"Installed game not found: {game_id}")
+    return pathlib.Path(matched.install_dir)
+
+
+async def _run_smart_install(
+    entry: ModCatalogEntry, req: _em.SmartModInstallRequest, target_dir: pathlib.Path,
+    dl: ModDownloader, inst: ModInstaller, cat: ModCatalog,
+) -> dict[str, object]:
+    inst_rows = await asyncio.to_thread(inst.list_installed)
+    already_installed = any(r.get("mod_id") == entry.id for r in inst_rows)
+    if already_installed and (req.update or entry.tier == "github_release"):
+        rec = await inst.atomic_update_mod(
+            entry.id, dl, target_game_dir=target_dir, catalog=cat
+        )
+        return rec.to_public_dict()
+    staged_rows = await asyncio.to_thread(dl.list_staged)
+    if not any(r.get("mod_id") == entry.id for r in staged_rows):
+        if entry.tier != "github_release":
+            raise ValueError("NexusMods mod must be staged via .zip drop-in before installing")
+        await dl.download_mod(entry.id)
+    if already_installed:
+        await asyncio.to_thread(inst.uninstall_mod, entry.id)
+    rec = await asyncio.to_thread(
+        inst.install_staged_zip,
+        entry.id, target_dir, game_id=req.game_id, expected_zip_sha256=entry.pinned_sha256,
+    )
+    return rec.to_public_dict()
+
+
+async def _handle_mods_smart_install(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    mgr = request.app[APP_CATALOG_MANAGER_KEY]
+    cat, dl = request.app[_rm.APP_MOD_CATALOG_KEY], request.app[_rm.APP_MOD_DOWNLOADER_KEY]
+    inst = request.app[_rm.APP_MOD_INSTALLER_KEY]
+    try:
+        req = _em.SmartModInstallRequest.model_validate(await _hu.parse_json_object(request))
+        entry = cat.get(req.mod_id)
+        if not entry.games or req.game_id not in entry.games:
+            raise ValueError(f"Mod {entry.id} does not target game {req.game_id}")
+        if (
+            entry.bridge_mode == "hardware_dongle"
+            or entry.requires_manual_exec
+            or entry.asset_type.lower() != "zip"
+        ):
+            raise ValueError(f"Mod {entry.id} requires manual installation")
+        tdir = await asyncio.to_thread(_resolve_server_game_dir, mgr, req.game_id)
+        pub = await _run_smart_install(entry, req, tdir, dl, inst, cat)
+        yield_on = entry.bridge_mode == "direct_hid_yield"
+        if yield_on:
+            await asyncio.to_thread(engine.toggle_direct_hid_yield_game, req.game_id, True)
+    except (KeyError, FileNotFoundError) as exc:
+        return _hu.error_response_for(exc, status=404)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return _hu.error_response_for(exc, status=400)
+    except (zipfile.BadZipFile, zlib.error, NotImplementedError):
+        return _hu.error_json("Invalid or corrupted ZIP archive", status=400)
+    except ClientError as exc:
+        return _hu.error_response_for(exc, status=502)
+    except (OSError, RuntimeError) as exc:
+        return _hu.error_response_for(exc, status=503)
+    st = "updated" if req.update else "installed"
+    return _hu.compat_ok_json(**pub, status=st, direct_hid_yield_enabled=yield_on)
+
+
+async def _handle_mods_health(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    if set(request.query.keys()) - {"mod_id"}:
+        return _hu.error_json("Unexpected query parameter", status=400)
+    mids = request.query.getall("mod_id", [])
+    if len(mids) > 1:
+        return _hu.error_json("Duplicate query parameter: mod_id", status=400)
+    raw_mid = mids[0] if mids else None
+    try:
+        mod_id = sanitize_mod_id(raw_mid) if raw_mid is not None else None
+        arb = (await asyncio.to_thread(engine.get_snapshot)).get("arbitration", {})
+        yield_games = arb.get("direct_hid_yield_games", []) if isinstance(arb, Mapping) else []
+        statuses = await asyncio.to_thread(
+            request.app[_rm.APP_MOD_INSTALLER_KEY].verify_installed_health,
+            mod_id, catalog=request.app[_rm.APP_MOD_CATALOG_KEY],
+            direct_hid_yield_games=yield_games, dsx_udp_running=_em.dsx_is_running(request.app),
+        )
+    except ValueError as exc:
+        return _hu.error_response_for(exc, status=400)
+    return _hu.compat_ok_json(items=[s.to_public_dict() for s in statuses])
+
+
+async def _handle_mods_updates(request: web.Request) -> web.Response:
+    items = await asyncio.to_thread(
+        _em.collect_mod_updates,
+        request.app[_rm.APP_MOD_CATALOG_KEY],
+        request.app[_rm.APP_MOD_INSTALLER_KEY],
+    )
+    return _hu.compat_ok_json(items=items)
+
+
+def register_easy_routes(app: web.Application) -> None:
+    """Attach Simple-mode Plug-and-Play & smart Mod Hub routes to the local aiohttp app."""
+    app[APP_UNKNOWN_TRACKER_KEY] = _em.UnknownGameTracker()
+    app.router.add_get("/api/easy/status", _handle_easy_status)
+    app.router.add_post("/api/easy/preset", _handle_easy_preset)
+    app.router.add_post("/api/easy/feel-test", _handle_easy_feel_test)
+    app.router.add_get("/api/easy/games/smart", _handle_easy_games_smart)
+    app.router.add_post("/api/easy/learn-game", _handle_easy_learn_game)
+    app.router.add_post("/api/easy/dismiss-mod-hint", _handle_easy_dismiss_mod_hint)
+    app.router.add_get("/api/easy/autostart", _handle_easy_autostart_get)
+    app.router.add_post("/api/easy/autostart", _handle_easy_autostart_post)
+    app.router.add_get("/api/easy/scan-dirs", _handle_scan_dirs_get)
+    app.router.add_post("/api/easy/scan-dirs", _handle_scan_dirs_post)
+    app.router.add_delete("/api/easy/scan-dirs", _handle_scan_dirs_delete)
+    app.router.add_post("/api/mods/smart-install", _handle_mods_smart_install)
+    app.router.add_get("/api/mods/health", _handle_mods_health)
+    app.router.add_get("/api/mods/updates", _handle_mods_updates)
+
+
+__all__ = ["APP_UNKNOWN_TRACKER_KEY", "register_easy_routes"]

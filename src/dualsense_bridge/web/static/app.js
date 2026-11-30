@@ -215,6 +215,9 @@ window.DSB = {
   fetchWithCsrf, apiJson, safeButtonAction, drawForceCurve, setLocalTriggerPreview,
   renderTelemetrySnapshot: null, renderDsxStats: null, shouldKeepDisabled: null,
 };
+window.DSB_API = {
+  apiJson, fetchWithCsrf, ensureCsrfToken, parseJsonResponse, renderSnapshot, showAlert,
+  isWsOpen: () => Boolean(window.DSB.ws && window.DSB.ws.readyState === WebSocket.OPEN), getLastSnapshot: () => window.DSB.lastSnapshot };
 
 function renderSvgController(inp, out, connected) {
   const svg = $("ds-svg");
@@ -492,6 +495,7 @@ function renderSnapshot(snap) {
   }
   const mockPanel = $("mock-panel");
   if (mockPanel) mockPanel.classList.toggle("hidden", !isMock);
+  if (window.DSB_EASY && typeof window.DSB_EASY.onSnapshot === "function") window.DSB_EASY.onSnapshot(snap);
   window.dispatchEvent(new CustomEvent("dsb:snapshot", { detail: snap }));
 }
 

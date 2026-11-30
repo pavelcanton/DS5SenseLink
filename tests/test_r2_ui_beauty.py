@@ -24,6 +24,9 @@ EXPECTED_STATIC_FILES: frozenset[str] = frozenset(
     {
         "app.js",
         "catalog_ui.js",
+        "easy_games_ui.js",
+        "easy_theme.css",
+        "easy_ui.js",
         "favicon.svg",
         "features_ui.js",
         "health_lab.js",
@@ -1449,7 +1452,7 @@ def test_r2_playwright_live_multi_viewport_beauty_and_layout_e2e() -> None:
                     "document.addEventListener('securitypolicyviolation',"
                     "(e) => window.__csp.push(e.violatedDirective));"
                 )
-                page.goto(base_url, wait_until="networkidle")
+                page.goto(f"{base_url}/?mode=pro", wait_until="networkidle")
                 page.wait_for_timeout(350)
 
                 chrome = page.evaluate("""() => {
@@ -1588,7 +1591,7 @@ def test_r2_playwright_keyboard_a11y_and_reduced_motion_e2e() -> None:
             errors: list[str] = []
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
             page.on("pageerror", lambda e: errors.append(str(e)))
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(f"{base_url}/?mode=pro", wait_until="networkidle")
             page.wait_for_timeout(300)
 
             page.keyboard.press("Tab")
@@ -1727,7 +1730,7 @@ def test_w4_playwright_a11y_focus_aria_and_1024_tablist_e2e() -> None:
         try:
             ctx = browser.new_context(viewport={"width": 1024, "height": 720})
             page = ctx.new_page()
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(f"{base_url}/?mode=pro", wait_until="networkidle")
             page.wait_for_timeout(250)
             tabs_info: dict[str, Any] = page.evaluate("""() => {
                 const tops = [...document.querySelectorAll('.tabs [role="tab"]')].map(
@@ -1788,7 +1791,7 @@ def test_w4_playwright_forced_colors_all_five_canvases_e2e() -> None:
                     forced_colors="active",
                 )
                 page = ctx.new_page()
-                page.goto(base_url, wait_until="networkidle")
+                page.goto(f"{base_url}/?mode=pro", wait_until="networkidle")
                 page.wait_for_timeout(200)
                 page.focus("#tab-btn-overview")
                 page.keyboard.press("ArrowRight")
