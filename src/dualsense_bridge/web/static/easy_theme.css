@@ -107,8 +107,13 @@ html[data-theme="light"] .btn-secondary {
 }
 html[data-theme="light"] .btn:hover:not(:disabled) { background: #dce6f4; border-color: #0056c8; filter: none; }
 html[data-theme="light"] .btn-primary {
-  background: linear-gradient(180deg, var(--primary-hi) 0%, var(--primary) 100%);
+  background-color: var(--primary);
+  background-image: linear-gradient(180deg, var(--primary-hi) 0%, var(--primary) 100%);
   color: #ffffff; border-color: var(--primary-hover);
+}
+html[data-theme="dark"] .btn-primary {
+  background-color: var(--primary);
+  background-image: linear-gradient(180deg, var(--primary-hi) 0%, var(--primary) 100%);
 }
 html[data-theme="light"] .btn-danger {
   background: linear-gradient(180deg, #b91c1c 0%, #991b1b 100%); color: #ffffff;
@@ -303,6 +308,7 @@ html[data-theme="light"] :focus-visible { box-shadow: 0 0 0 4px rgba(255, 255, 2
 .easy-compact-code { font-family: ui-monospace, Consolas, monospace; font-size: 0.74rem; overflow-wrap: anywhere; color: var(--muted); }
 .easy-inline-form { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
 .easy-inline-form input[type="text"] { flex: 1 1 220px; }
+#easy-root .hidden, #easy-topbar-controls .hidden { display: none; }
 
 /* 5. Couch Mode (P11) Gamepad Focus Ring, Responsive, Forced Colors & Reduced Motion */
 .gp-focus {
