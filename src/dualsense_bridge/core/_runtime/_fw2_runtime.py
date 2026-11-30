@@ -12,7 +12,9 @@ from dualsense_bridge.audio.endpoint_volume import AudioEndpointController
 from dualsense_bridge.core import power_guardian as _pg
 from dualsense_bridge.core._runtime._trigger_rules import (
     LowBatteryHeartbeatPulse,
-    _validate_level_opt,
+)
+from dualsense_bridge.core._runtime._trigger_rules import (
+    _validate_level_opt as _validate_level_opt,
 )
 from dualsense_bridge.core.hardware_deck import HardwareControlDeck, HardwareDeckConfig
 from dualsense_bridge.core.health_bench import ControllerHealthBench, format_passport_markdown

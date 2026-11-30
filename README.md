@@ -72,6 +72,8 @@ py run.py serve --minimized --dsu-port 26760   # --minimized автоматич�
   .\DualSenseBridge.exe sync-catalogs
   .\DualSenseBridge.exe serve --mock --port 8765 --no-browser
   .\DualSenseBridge.exe serve --tray --minimized --dsu-port 26760
+  .\DualSenseBridge.exe ctl status --json
+  .\DualSenseBridge.exe ctl trigger apply --side right --preset returnal_dual_stage
   ```
   *(Дополнительные переменные окружения: `DUALSENSE_MOCK=1` включает mock-транспорт, `DUALSENSE_NO_BROWSER=1` отключает автооткрытие браузера, `DUALSENSE_NO_PAUSE=1` отключает паузу консоли при фатальной ошибке, `DUALSENSE_DATA_DIR` переопределяет каталог данных.)*
 - **Сборка и живой smoke-тест из исходников:**
@@ -167,6 +169,19 @@ py run.py serve --minimized --dsu-port 26760   # --minimized автоматич�
   - Opt-in тактильные VCM-щелчки по порогам хода L2/R2 с гистерезисом Шмитта (одиночный/двойной/тройной пресет, опция `Fire-on-Release`), подмешиваемые в USB 4-ch WASAPI и Bluetooth `0x32` TLV без вмешательства в HID-опкоды адаптивных триггеров.
 - **`T3` — Multi-Controller Hub (`core/multi_pad.py`):**
   - Поддержка до **4 одновременных DualSense / DualSense Edge** на слотах **P1–P4** с нативными PS5 LED-масками (`0x04`, `0x0A`, `0x15`, `0x1B`), переключением активного слота, раздельным назначением профилей и честным предупреждением о разделяемой полосе радиоканала Bluetooth `0x32` (3 кГц) при подключении 2+ геймпадов по BT.
+
+### Feature Wave 5 — Pre-Flight Conflict Auditor, F7 Auto-Follow, Headless `ctl`, Reactive ADS Triggers & Profile DSP
+
+- **`FEAT-01` — Pre-Flight PC Conflict & Win11 Audio-Hijack Auditor (`doctor/conflicts.py`, `audio/wasapi_com.py`):**
+  - Read-only проверки `AUDIO_DEFAULT_HIJACK` (захват default render/capture/comms на DualSense), `DUALSENSE_HAPTICS_ENDPOINT_HEALTH` (4-ch mix format `0x0033`, mute, громкость >= 50%), `STEAM_INPUT_CONFLICT` (репарс-защищённый аудит Steam VDF против каталога нативных USB-игр со строгим Zero-PII) и `COMPETING_HID_APPS` (точный lowercase allowlist: `ds4windows.exe`, `dsx.exe`, `dualsensex.exe`, `dualsensey.exe`, `rewasd.exe`). Автоматически отображаются в `doctor`, `doctor --json` и `GET /api/doctor`.
+- **`FEAT-02` — Win11 Zero-Touch `F7` Game-Follow Auto-Attach (`core/_runtime/_process_follow.py`, `core/game_detector.py`):**
+  - Opt-in автопривязка Win11 per-process WASAPI loopback к активному окну игры с античит-совместимым Toolhelp32 PPL fallback, дебаунсом фокуса, sticky Alt-Tab, возвратом на system-wide loopback при выходе игры и приоритетом ручного пина PID. На Windows 10 (`< Build 20348`) действует fail-closed запрет.
+- **`FEAT-03` — Headless Local CLI Remote (`web/client.py`, `dualsense-bridge ctl`):**
+  - 100% stdlib + Layer 0 клиент для горячих клавиш, Stream Deck и Steam/Playnite скриптов без загрузки `aiohttp`/`pydantic`. Поддерживает `status`, `battery`, `profile list|select`, `trigger apply|disarm`, `recipe apply`, `haptics start|stop`, `yield on|off`, `dsu start|stop`, `bt-disconnect`, `slot select` с автоматическим CSRF-рукопожатием, удалением `csrf_token` из вывода, Trigger Opcode Firewall, блокировкой порта `3240` и кодами возврата `0`/`2`/`3`.
+- **`FEAT-04` — Decoded Trigger Feedback, Safe Release-Gated ADS `L2→R2` & Returnal 2-Stage Preset (`protocol/triggers.py`, `core/_runtime/_trigger_rules.py`):**
+  - Расшифровка статус-байтов обратной связи триггеров (`left/right_trigger_status`) в снимок `/api/state` и OBS `/overlay`, встроенный статический 2-ступенчатый пресет `returnal_dual_stage` (`0x21` Feedback, 10 зон) и opt-in связка `L2→R2` (`/api/triggers/reactive`) со строгим release-gate (`r2 < 16` — ноль переключений под нагрузкой), гистерезисом L2 и лимитом частоты для BT.
+- **`FEAT-05` — Per-Profile `haptics_dsp` Override & Low-Battery Tactile Heartbeat (`core/profiles.py`, `core/power_guardian.py`):**
+  - Опциональное поле `haptics_dsp` в профилях (`extra="forbid"`, параметры `HapticsConfig` с сохранением/восстановлением базовой конфигурации пользователя) и деликатный однократный двойной тактильный пульс при пересечении **10%** и **5%** заряда по BT (`preserve_audio_haptics=True`, без нагрузки на аудио-поток).
 
 ### Базовое ядро — Каталоги, Mod Hub, HID-протокол и Безопасность
 

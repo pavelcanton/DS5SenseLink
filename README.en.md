@@ -72,6 +72,8 @@ A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.
   .\DualSenseBridge.exe sync-catalogs
   .\DualSenseBridge.exe serve --mock --port 8765 --no-browser
   .\DualSenseBridge.exe serve --tray --minimized --dsu-port 26760
+  .\DualSenseBridge.exe ctl status --json
+  .\DualSenseBridge.exe ctl trigger apply --side right --preset returnal_dual_stage
   ```
   *(Environment flags: `DUALSENSE_MOCK=1` enables mock transport; `DUALSENSE_NO_BROWSER=1` disables auto-opening a browser tab; `DUALSENSE_NO_PAUSE=1` skips the interactive console pause on fatal startup errors; `DUALSENSE_DATA_DIR` overrides the user data directory.)*
 - **Build and live smoke-test from source:**
@@ -167,6 +169,19 @@ A ready-to-run binary (no Python required) is attached to [GitHub Releases (`v0.
   - Opt-in L2/R2 Schmitt-hysteresis tactile VCM click pulses (single/double/triple presets plus optional `Fire-on-Release`), mixed cleanly into USB 4-ch WASAPI and Bluetooth `0x32` TLV without altering adaptive trigger HID opcodes.
 - **`T3` — Multi-Controller Hub (`core/multi_pad.py`):**
   - Supports up to **4 simultaneous DualSense / DualSense Edge** controllers across slots **P1–P4** with native PS5 player LED masks (`0x04`, `0x0A`, `0x15`, `0x1B`), active slot switching, per-slot profile assignment, and an honest Bluetooth radio bandwidth advisory when 2+ Bluetooth pads share `0x32` (3 kHz) audio haptics.
+
+### Feature Wave 5 — Pre-Flight Conflict Auditor, F7 Auto-Follow, Headless `ctl`, Reactive ADS Triggers & Profile DSP
+
+- **`FEAT-01` — Pre-Flight PC Conflict & Win11 Audio-Hijack Auditor (`doctor/conflicts.py`, `audio/wasapi_com.py`):**
+  - Read-only checks for `AUDIO_DEFAULT_HIJACK` (Windows default render/capture/comms stolen by DualSense), `DUALSENSE_HAPTICS_ENDPOINT_HEALTH` (4-ch `0x0033` mix format, mute, volume >= 50%), `STEAM_INPUT_CONFLICT` (reparse-guarded Zero-PII VDF audit against bundled native-USB titles), and `COMPETING_HID_APPS` (exact lowercase allowlist: `ds4windows.exe`, `dsx.exe`, `dualsensex.exe`, `dualsensey.exe`, `rewasd.exe`). Surfaced automatically in `doctor`, `doctor --json`, and `GET /api/doctor`.
+- **`FEAT-02` — Win11 Zero-Touch `F7` Game-Follow Auto-Attach (`core/_runtime/_process_follow.py`, `core/game_detector.py`):**
+  - Opt-in automatic Win11 per-process WASAPI loopback attachment following the foreground game with anti-cheat PPL-safe Toolhelp32 fallback, focus debounce, sticky Alt-Tab, system-loopback exit fallback, and manual PID pin precedence (fail-closed on Windows 10 `< Build 20348`).
+- **`FEAT-03` — Headless Local CLI Remote (`web/client.py`, `dualsense-bridge ctl`):**
+  - 100% stdlib + Layer 0 local REST controller for hotkeys, Stream Deck, and Steam/Playnite launch scripts with zero `aiohttp`/`pydantic` cold-import overhead. Supports `status`, `battery`, `profile list|select`, `trigger apply|disarm`, `recipe apply`, `haptics start|stop`, `yield on|off`, `dsu start|stop`, `bt-disconnect`, and `slot select` with automatic CSRF handshake, `csrf_token` stripping, Trigger Opcode Firewall, port `3240` hard-block, and clean `0`/`2`/`3` exit codes.
+- **`FEAT-04` — Decoded Trigger Feedback, Safe Release-Gated ADS `L2→R2` & Returnal 2-Stage Preset (`protocol/triggers.py`, `core/_runtime/_trigger_rules.py`):**
+  - Decodes live controller trigger feedback status bytes into `/api/state` and OBS `/overlay`, adds the static 10-zone `returnal_dual_stage` (`0x21` Feedback) preset, and provides opt-in `L2→R2` ADS coupling (`/api/triggers/reactive`) with a strict R2 release gate (`r2 < 16` — zero mid-pull swaps), L2 hysteresis, and BT rate limiting.
+- **`FEAT-05` — Per-Profile `haptics_dsp` Override & Low-Battery Tactile Heartbeat (`core/profiles.py`, `core/power_guardian.py`):**
+  - Optional strict `haptics_dsp` block on profiles (`extra="forbid"`, existing `HapticsConfig` fields with automatic user baseline save/restore) plus a gentle one-shot double tactile heartbeat on **10%** and **5%** BT battery crossings (`preserve_audio_haptics=True`, zero extra audio-thread CPU).
 
 ### Core Platform — Catalogs, Mod Hub, HID Protocol & Security
 

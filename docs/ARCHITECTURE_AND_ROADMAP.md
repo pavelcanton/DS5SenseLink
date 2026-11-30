@@ -9,20 +9,22 @@
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 4: Presentation & CLI                                                  │
-│   cli.py  ──▶  web/{server,http_utils,routes_live,routes_mods,               │
+│   cli.py  ──▶  web/{client,server,http_utils,routes_live,routes_mods,        │
 │                     routes_catalog,routes_features,routes_fw2,routes_fw3}.py │
-│                (127.0.0.1 aiohttp REST + WS + 9-tab Web UI + OBS /overlay)   │
+│                (127.0.0.1 aiohttp REST + WS + stdlib ctl + 9-tab UI + HUD)   │
 └───────────────────────────────┬─────────────────────────────┬────────────────┘
                                 │                             │
                                 ▼                             ▼
 ┌──────────────────────────────────────────────┐  ┌────────────────────────────┐
 │ Layer 3: Application Core & Mods             │  │ Layer 2b: System Doctor    │
 │   core/engine.py (Facade Coordinator)        │  │   doctor/checks.py         │
-│   core/_runtime/{_engine_audio,_fs_guard,    │  │   doctor/_scrub.py         │
-│     _fw2_runtime,_fw3_runtime,_hid_async,    │  │   doctor/_win32_net.py     │
-│     _pii,_snapshot,_subscribers,             │  │   (read-only OS/TCP/UDP/   │
-│     _yield_policy}.py                        │  │    driver/BT/HID/WASAPI)   │
-│   core/{profiles,recorder,game_detector,     │  └─────────────┬──────────────┘
+│   core/_runtime/{_engine_audio,_fs_guard,    │  │   doctor/conflicts.py      │
+│     _fw2_runtime,_fw3_runtime,_hid_async,    │  │   doctor/_scrub.py         │
+│     _pii,_process_follow,_snapshot,          │  │   doctor/_win32_net.py     │
+│     _subscribers,_trigger_rules,             │  │   (read-only OS/TCP/UDP/   │
+│     _yield_policy}.py                        │  │    driver/BT/HID/WASAPI/   │
+│   core/{profiles,recorder,game_detector,     │  │    Steam VDF/conflict)     │
+│     game_scanner,catalog_sync,hardware_deck, │  └─────────────┬──────────────┘
 │     game_scanner,catalog_sync,hardware_deck, │                │
 │     health_bench,power_guardian,win32_tray,  │                │
 │     audio_trigger,led_effects,multi_pad,     │                │

@@ -56,8 +56,10 @@ def validate_loopback_host(host: object, *, label: str = "host") -> str:
     """Enforce strict loopback-only host allowlist (127.0.0.1, localhost, ::1)."""
     if not isinstance(host, str):
         raise ClientValidationError(f"{label} must be a string, got {type(host).__name__}")
+    if any(ord(c) < 0x20 or c in "\r\n\t" for c in host):
+        raise ClientValidationError(f"Invalid {label}: {host!r}")
     cleaned = host.strip().lower()
-    if not cleaned or "%" in cleaned or any(ord(c) < 0x20 or c.isspace() for c in cleaned):
+    if not cleaned or "%" in cleaned or any(c.isspace() for c in cleaned):
         raise ClientValidationError(f"Invalid {label}: {host!r}")
     if cleaned in LOOPBACK_HOSTS:
         return cleaned
