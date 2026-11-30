@@ -338,6 +338,11 @@
   function buildDetentsCard() {
     const chkEnabled = el("input", { id: "fw3-det-enabled", type: "checkbox" }), selPreset = makeSelect("fw3-det-preset", DETENT_PRESETS);
     const chkRelease = el("input", { id: "fw3-det-release", type: "checkbox" });
+    const chkAds = el("input", { id: "fw3-ads-enabled", type: "checkbox" });
+    chkAds.addEventListener("change", async () => {
+      try { await window.DSB.apiJson("/api/triggers/reactive", "POST", { enabled: Boolean(chkAds.checked) }); }
+      catch (err) { chkAds.checked = !chkAds.checked; window.DSB.showAlert(err.message || String(err), "error"); }
+    });
     const btnSave = el("button", { id: "btn-fw3-det-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить Detents" });
     const grid = el("div", { className: "form-grid" }, [
       el("label", { for: "fw3-det-enabled", className: "checkbox-row field-wide" }, [chkEnabled, el("span", { textContent: "Включить VCM микро-щелчки триггеров (Opt-in)" })]),
@@ -345,6 +350,7 @@
       makeSlider("fw3-det-str", "lbl-fw3-det-str", "Сила импульса (Strength)", 0.05, 1.0, 0.65, "0.05"),
       makeSlider("fw3-det-hz", "lbl-fw3-det-hz", "Частота импульса (Pulse Hz)", 60, 320, 180, "5"),
       el("label", { for: "fw3-det-release", className: "checkbox-row field-wide" }, [chkRelease, el("span", { textContent: "Щелчок при отпускании (Fire-on-Release)" })]),
+      el("label", { for: "fw3-ads-enabled", className: "checkbox-row field-wide" }, [chkAds, el("span", { textContent: "ADS L2→R2 (release-gated при R2 < 16)" })]),
     ]);
     wireDirty([chkEnabled, selPreset, grid.querySelector("#fw3-det-str"), grid.querySelector("#fw3-det-hz"), chkRelease], detGuard);
     btnSave.addEventListener("click", window.DSB.safeButtonAction(btnSave, async () => {
@@ -518,6 +524,7 @@
     if (snap.process_loopback) renderProcessLoopback(snap.process_loopback);
     if (snap.audio && snap.audio.haptics_config) renderT2Config(snap.audio.haptics_config);
     if (snap.trigger_detents) renderDetents(snap.trigger_detents);
+    if (snap.reactive_triggers) syncCheckbox("fw3-ads-enabled", snap.reactive_triggers.enabled === true, document.activeElement);
     if (snap.wiretap) renderWiretapStatus(snap.wiretap);
   }
   const mountCard = (hostId, cardId, card) => { const h = $(hostId); if (!h) return; const ex = $(cardId); if (ex) ex.replaceWith(card); else h.append(card); };

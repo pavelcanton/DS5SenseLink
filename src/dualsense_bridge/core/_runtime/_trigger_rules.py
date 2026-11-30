@@ -1,0 +1,291 @@
+"""Safe release-gated ADS L2->R2 reactive trigger rules engine (Layer 3 runtime).
+
+HARDWARE SAFETY INVARIANT:
+- Strictly release-gated: arms/disarms R2 ONLY while `r2 < r2_release_gate` (default < 16).
+  Zero mid-pull opcode swaps -> prevents DualSense adaptive trigger gear-tooth fatigue.
+- L2 hysteresis (`ads_l2_release_threshold < ads_l2_threshold`) prevents chatter.
+- Rate-limited (`min_bt_interval_s >= 0.10`, default `0.12s` <= 8.3 Hz) for BT stability.
+- Respects `yield_active` and validates every emitted effect through Trigger Opcode Firewall.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Any, Literal, Protocol
+
+from dualsense_bridge.protocol.reports import InputState, OutputCommand
+from dualsense_bridge.protocol.triggers import (
+    TRIGGER_PRESETS,
+    TriggerEffect,
+    UnsafeTriggerOpcodeError,
+)
+
+DisarmedR2Mode = Literal["off", "inherit"]
+
+
+def _req_bool(name: str, val: object) -> bool:
+    if type(val) is not bool:
+        raise ValueError(f"{name} must be a bool, got {type(val).__name__}")
+    return val
+
+
+def _req_int(name: str, val: object, lo: int, hi: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not lo <= val <= hi:
+        raise ValueError(f"{name} must be an int in [{lo}, {hi}], got {val!r}")
+    return val
+
+
+def _req_interval(val: object) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"min_bt_interval_s must be numeric, got {type(val).__name__}")
+    num = float(val)
+    if not math.isfinite(num) or not 0.10 <= num <= 2.0:
+        raise ValueError(f"min_bt_interval_s must be in [0.10, 2.0], got {val!r}")
+    return num
+
+
+def _req_preset(val: object) -> str:
+    if not isinstance(val, str) or val.strip() not in TRIGGER_PRESETS:
+        valid = ", ".join(sorted(TRIGGER_PRESETS))
+        raise UnsafeTriggerOpcodeError(f"Unknown or unsafe armed_r2_preset {val!r}; valid: {valid}")
+    key = val.strip()
+    TRIGGER_PRESETS[key].encode()
+    return key
+
+
+def _req_disarmed_mode(val: object) -> DisarmedR2Mode:
+    if val == "off":
+        return "off"
+    if val == "inherit":
+        return "inherit"
+    raise ValueError(f"disarmed_r2_mode must be 'off' or 'inherit', got {val!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class ReactiveTriggerConfig:
+    """Immutable configuration for release-gated ADS L2->R2 trigger coupling."""
+
+    enabled: bool = False
+    ads_l2_threshold: int = 96
+    ads_l2_release_threshold: int = 64
+    r2_release_gate: int = 16
+    armed_r2_preset: str = "heavy_rifle"
+    disarmed_r2_mode: DisarmedR2Mode = "off"
+    min_bt_interval_s: float = 0.12
+
+    def __post_init__(self) -> None:
+        _req_bool("enabled", self.enabled)
+        hi = _req_int("ads_l2_threshold", self.ads_l2_threshold, 20, 250)
+        lo = _req_int("ads_l2_release_threshold", self.ads_l2_release_threshold, 0, 249)
+        if lo >= hi:
+            raise ValueError(
+                f"ads_l2_release_threshold ({lo}) must be < ads_l2_threshold ({hi})"
+            )
+        _req_int("r2_release_gate", self.r2_release_gate, 1, 64)
+        _req_preset(self.armed_r2_preset)
+        _req_disarmed_mode(self.disarmed_r2_mode)
+        _req_interval(self.min_bt_interval_s)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "ads_l2_threshold": self.ads_l2_threshold,
+            "ads_l2_release_threshold": self.ads_l2_release_threshold,
+            "r2_release_gate": self.r2_release_gate,
+            "armed_r2_preset": self.armed_r2_preset,
+            "disarmed_r2_mode": self.disarmed_r2_mode,
+            "min_bt_interval_s": self.min_bt_interval_s,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ReactiveTriggerStep:
+    """Result of evaluating one input sample in ReactiveTriggerEngine."""
+
+    changed: bool = False
+    armed: bool = False
+    deferred_mid_pull: bool = False
+    rate_limited: bool = False
+    right_effect: TriggerEffect | None = None
+
+
+class ReactiveTriggerEngine:
+    """Thread-safe release-gated ADS L2->R2 state machine with BT rate limiting."""
+
+    def __init__(self, config: ReactiveTriggerConfig | None = None) -> None:
+        self._lock = threading.Lock()
+        self._config: ReactiveTriggerConfig = config or ReactiveTriggerConfig()
+        self._desired_armed: bool = False
+        self._applied_armed: bool = False
+        self._active_overlay: TriggerEffect | None = None
+        self._last_emit_ts: float | None = None
+        self._transitions_applied: int = 0
+        self._deferred_mid_pull_count: int = 0
+        self._rate_limited_count: int = 0
+
+    @property
+    def config(self) -> ReactiveTriggerConfig:
+        with self._lock:
+            return self._config
+
+    @property
+    def enabled(self) -> bool:
+        with self._lock:
+            return self._config.enabled
+
+    def reset(self) -> bool:
+        """Reset reactive state cleanly; returns True if an active overlay was cleared."""
+        with self._lock:
+            had_overlay = self._active_overlay is not None
+            self._desired_armed = False
+            self._applied_armed = False
+            self._active_overlay = None
+            return had_overlay
+
+    def _effect_for_state_locked(self, armed: bool) -> TriggerEffect | None:
+        if armed:
+            eff = TRIGGER_PRESETS[self._config.armed_r2_preset]
+            eff.encode()
+            return eff
+        if self._config.disarmed_r2_mode == "off":
+            off_eff = TriggerEffect(mode="off")
+            off_eff.encode()
+            return off_eff
+        return None
+
+    def update_config(self, patch: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Validate partial config patch and return (status_dict, needs_flush)."""
+        fields = (
+            "enabled", "ads_l2_threshold", "ads_l2_release_threshold", "r2_release_gate",
+            "armed_r2_preset", "disarmed_r2_mode", "min_bt_interval_s",
+        )
+        unknown = set(patch) - set(fields)
+        if unknown:
+            raise ValueError(f"Unknown ReactiveTriggerConfig fields: {sorted(unknown)}")
+        with self._lock:
+            cur = self._config
+            merged = {k: (patch[k] if k in patch else getattr(cur, k)) for k in fields}
+            nxt = ReactiveTriggerConfig(**merged)
+            self._config = nxt
+            prev_overlay = self._active_overlay
+            if not nxt.enabled:
+                self._desired_armed = False
+                self._applied_armed = False
+                self._active_overlay = None
+            else:
+                self._active_overlay = self._effect_for_state_locked(self._applied_armed)
+            changed = self._active_overlay != prev_overlay
+        return self.get_status(), changed
+
+    def evaluate(
+        self,
+        inp: InputState,
+        *,
+        yield_active: bool = False,
+        now: float | None = None,
+    ) -> ReactiveTriggerStep:
+        """Evaluate L2/R2 analog positions with strict R2 release gate and hysteresis."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if not self._config.enabled:
+                return ReactiveTriggerStep(False, False, False, False, None)
+            if yield_active:
+                had = self._active_overlay is not None
+                self._desired_armed = False
+                self._applied_armed = False
+                self._active_overlay = None
+                return ReactiveTriggerStep(had, False, False, False, None)
+            cfg = self._config
+            if not self._desired_armed and inp.l2 >= cfg.ads_l2_threshold:
+                self._desired_armed = True
+            elif self._desired_armed and inp.l2 <= cfg.ads_l2_release_threshold:
+                self._desired_armed = False
+            if self._desired_armed == self._applied_armed:
+                if self._active_overlay is None and cfg.disarmed_r2_mode == "off":
+                    self._active_overlay = self._effect_for_state_locked(False)
+                return ReactiveTriggerStep(
+                    False, self._applied_armed, False, False, self._active_overlay
+                )
+            if inp.r2 >= cfg.r2_release_gate:
+                self._deferred_mid_pull_count += 1
+                return ReactiveTriggerStep(
+                    False, self._applied_armed, True, False, self._active_overlay
+                )
+            if self._last_emit_ts is not None and (ts - self._last_emit_ts) < cfg.min_bt_interval_s:
+                self._rate_limited_count += 1
+                return ReactiveTriggerStep(
+                    False, self._applied_armed, False, True, self._active_overlay
+                )
+            self._applied_armed = self._desired_armed
+            self._last_emit_ts = ts
+            self._transitions_applied += 1
+            self._active_overlay = self._effect_for_state_locked(self._applied_armed)
+            return ReactiveTriggerStep(
+                True, self._applied_armed, False, False, self._active_overlay
+            )
+
+    def apply_overlay(self, cmd: OutputCommand) -> OutputCommand:
+        """Apply current release-gated R2 trigger effect onto resolved OutputCommand."""
+        with self._lock:
+            if not self._config.enabled or self._active_overlay is None:
+                return cmd
+            eff = self._active_overlay
+        return replace(cmd, right_trigger=eff)
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self._config.enabled,
+                "rule": "ads_weapon_couple",
+                "armed": self._applied_armed,
+                "desired_armed": self._desired_armed,
+                "pending_release_gate": self._desired_armed != self._applied_armed,
+                "transitions_applied": self._transitions_applied,
+                "deferred_mid_pull_count": self._deferred_mid_pull_count,
+                "rate_limited_count": self._rate_limited_count,
+                "config": self._config.to_dict(),
+            }
+
+
+class _ReactiveHost(Protocol):
+    _policy: Any
+    _fw2: Any
+    _reactive_triggers: ReactiveTriggerEngine
+    def _flush_output_safe(
+        self, *, now: float | None = None, note: str = "", record: bool = True
+    ) -> bytes: ...
+
+
+class _TriggerRulesEngineMixin:
+    """Thin engine mixin exposing FEAT-04 release-gated ADS L2->R2 reactive triggers."""
+
+    def _apply_output_overlays(self: _ReactiveHost, cmd: OutputCommand) -> OutputCommand:
+        layered = (
+            cmd if self._policy.yield_active else self._reactive_triggers.apply_overlay(cmd)
+        )
+        out: OutputCommand = self._fw2.apply_output_overlays(layered)
+        return out
+
+    def get_reactive_triggers_status(self: _ReactiveHost) -> dict[str, Any]:
+        return self._reactive_triggers.get_status()
+
+    def update_reactive_triggers_config(
+        self: _ReactiveHost, patch: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        status, needs_flush = self._reactive_triggers.update_config(patch)
+        if needs_flush and not self._policy.yield_active:
+            self._flush_output_safe(note="reactive_triggers")
+        return status
+
+
+__all__ = [
+    "DisarmedR2Mode",
+    "ReactiveTriggerConfig",
+    "ReactiveTriggerEngine",
+    "ReactiveTriggerStep",
+    "_TriggerRulesEngineMixin",
+]

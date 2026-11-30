@@ -16,7 +16,7 @@ from dualsense_bridge.core.profiles import ResolvedArbitration
 from dualsense_bridge.core.recorder import SessionRecorder
 from dualsense_bridge.core.wiretap import WiretapChannel
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
-from dualsense_bridge.protocol.triggers import TriggerEffect
+from dualsense_bridge.protocol.triggers import TriggerEffect, decode_trigger_feedback_pair
 from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
 
 _DEFAULT_TRIGGER = TriggerEffect()
@@ -75,46 +75,19 @@ def device_info_to_dict(info: DeviceInfo) -> dict[str, Any]:
 
 def input_state_to_dict(inp: InputState) -> dict[str, Any]:
     """Serialize InputState directly without recursive dataclasses.asdict()."""
-    t0 = inp.touch_0
-    t1 = inp.touch_1
+    t0, t1 = inp.touch_0, inp.touch_1
     return {
-        "lx": inp.lx,
-        "ly": inp.ly,
-        "rx": inp.rx,
-        "ry": inp.ry,
-        "l2": inp.l2,
-        "r2": inp.r2,
-        "seq": inp.seq,
-        "dpad": inp.dpad,
-        "buttons_0": inp.buttons_0,
-        "buttons_1": inp.buttons_1,
-        "buttons_2": inp.buttons_2,
-        "gyro": inp.gyro,
-        "accel": inp.accel,
-        "sensor_timestamp": inp.sensor_timestamp,
-        "temperature": inp.temperature,
-        "touch_0": {
-            "active": t0.active,
-            "contact_id": t0.contact_id,
-            "x": t0.x,
-            "y": t0.y,
-        },
-        "touch_1": {
-            "active": t1.active,
-            "contact_id": t1.contact_id,
-            "x": t1.x,
-            "y": t1.y,
-        },
-        "r2_feedback_status": inp.r2_feedback_status,
-        "l2_feedback_status": inp.l2_feedback_status,
-        "battery_raw": inp.battery_raw,
-        "battery_percent": inp.battery_percent,
-        "battery_status": inp.battery_status,
-        "headphones_connected": inp.headphones_connected,
-        "mic_connected": inp.mic_connected,
-        "mic_muted": inp.mic_muted,
-        "usb_data": inp.usb_data,
-        "usb_power": inp.usb_power,
+        "lx": inp.lx, "ly": inp.ly, "rx": inp.rx, "ry": inp.ry, "l2": inp.l2, "r2": inp.r2,
+        "seq": inp.seq, "dpad": inp.dpad, "buttons_0": inp.buttons_0, "buttons_1": inp.buttons_1,
+        "buttons_2": inp.buttons_2, "gyro": inp.gyro, "accel": inp.accel,
+        "sensor_timestamp": inp.sensor_timestamp, "temperature": inp.temperature,
+        "touch_0": {"active": t0.active, "contact_id": t0.contact_id, "x": t0.x, "y": t0.y},
+        "touch_1": {"active": t1.active, "contact_id": t1.contact_id, "x": t1.x, "y": t1.y},
+        "r2_feedback_status": inp.r2_feedback_status, "l2_feedback_status": inp.l2_feedback_status,
+        "battery_raw": inp.battery_raw, "battery_percent": inp.battery_percent,
+        "battery_status": inp.battery_status, "headphones_connected": inp.headphones_connected,
+        "mic_connected": inp.mic_connected, "mic_muted": inp.mic_muted,
+        "usb_data": inp.usb_data, "usb_power": inp.usb_power,
     }
 
 
@@ -322,15 +295,21 @@ def build_engine_snapshot(
     health_lab: dict[str, Any] | None = None, dsu: dict[str, Any] | None = None,
     process_loopback: dict[str, Any] | None = None, trigger_detents: dict[str, Any] | None = None,
     wiretap: dict[str, Any] | None = None, multi_pad: dict[str, Any] | None = None,
-    _trusted_blocks: bool = False,
+    reactive_triggers: dict[str, Any] | None = None, _trusted_blocks: bool = False,
 ) -> dict[str, Any]:
     """Assemble the complete strict-JSON-serializable workbench state snapshot."""
+    l_mode = resolved.command.left_trigger.mode if resolved.command.left_trigger else "off"
+    r_mode = resolved.command.right_trigger.mode if resolved.command.right_trigger else "off"
     snap: dict[str, Any] = {
         "timestamp": _finite_float(timestamp),
         "device": cache.serialize_device(device_info),
         "connected": connected,
         "is_mock": is_mock,
         "input": input_state_to_dict(latest_input),
+        "trigger_feedback": decode_trigger_feedback_pair(
+            latest_input.l2_feedback_status, latest_input.r2_feedback_status,
+            l2_mode=l_mode, r2_mode=r_mode,
+        ),
         "arbitration": arbitration_to_dict(resolved, **arbitration_meta),
         "output": cache.serialize_output(
             resolved.command, tx_count=tx_count, last_raw_tx=last_raw_tx),
@@ -344,7 +323,7 @@ def build_engine_snapshot(
         ("hardware_deck", hardware_deck), ("power_guardian", power_guardian),
         ("led_effects", led_effects), ("health_lab", health_lab), ("dsu", dsu),
         ("process_loopback", process_loopback), ("trigger_detents", trigger_detents),
-        ("wiretap", wiretap), ("multi_pad", multi_pad),
+        ("wiretap", wiretap), ("multi_pad", multi_pad), ("reactive_triggers", reactive_triggers),
     )
     for key, block in optional_blocks:
         if block is not None:
@@ -354,6 +333,7 @@ def build_engine_snapshot(
 
 class _AuxHost(Protocol):
     _audio: Any
+    _fw2: Any
     _fw3: Any
     def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig: ...
 
@@ -416,4 +396,22 @@ class _EngineAuxMixin:
         )
     def set_active_controller_slot(self: _AuxHost, slot_id: int) -> dict[str, Any]:
         res: dict[str, Any] = self._fw3.set_active_slot(slot_id)
+        return res
+    def get_hardware_deck_status(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw2.get_hardware_deck_status()
+        return res
+    def get_power_guardian_status(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw2.get_power_guardian_status()
+        return res
+    def get_led_effects_status(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw2.get_led_effects_status()
+        return res
+    def get_health_lab_summary(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw2.get_health_lab_summary()
+        return res
+    def reset_health_lab(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw2.reset_health_lab()
+        return res
+    def get_dsu_status(self: _AuxHost) -> dict[str, Any]:
+        res: dict[str, Any] = self._fw2.get_dsu_status()
         return res

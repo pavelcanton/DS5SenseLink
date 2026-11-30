@@ -390,7 +390,15 @@
     if (r2Bar && r2Bar.value !== r2) r2Bar.value = r2;
     setText($("ov-l2-val"), `${Math.round((l2 / 255) * 100)}%`);
     setText($("ov-r2-val"), `${Math.round((r2 / 255) * 100)}%`);
-    setText($("ov-trig-fb"), `L2 ${fmtByte(inp.l2_feedback_status)} · R2 ${fmtByte(inp.r2_feedback_status)}`);
+    const tf = snap.trigger_feedback;
+    const fmtFb = (side, raw) => {
+      const s = tf && typeof tf === "object" ? tf[side] : null;
+      if (s && typeof s === "object" && Number.isFinite(Number(s.stop_location))) {
+        return `S${Math.max(0, Math.min(9, Math.round(Number(s.stop_location))))} ${String(s.motor_status || "idle")}`;
+      }
+      return fmtByte(raw);
+    };
+    setText($("ov-trig-fb"), `L2 ${fmtFb("left", inp.l2_feedback_status)} · R2 ${fmtFb("right", inp.r2_feedback_status)}`);
     drawTriggerCurves(out.left_curve, out.right_curve, l2, r2);
 
     const liveActive = Boolean(live.running && !live.paused);

@@ -9,7 +9,9 @@ from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
 from dualsense_bridge.audio.process_loopback import ProcessLoopbackUnsupportedError
+from dualsense_bridge.core._runtime._trigger_rules import DisarmedR2Mode
 from dualsense_bridge.core.wiretap import VALID_WIRETAP_CHANNELS, WiretapChannel
+from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS, UnsafeTriggerOpcodeError
 from dualsense_bridge.web.http_utils import (
     StrictBool,
     StrictInt,
@@ -23,6 +25,7 @@ from dualsense_bridge.web.http_utils import (
     require_empty_json_object,
     strict_int,
     strict_optional_float,
+    strict_optional_str,
     validate_safe_text,
 )
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
@@ -149,6 +152,37 @@ class SlotProfileRequest(BaseModel):
     profile_id: Annotated[str, BeforeValidator(_validate_profile_id)] = Field(
         min_length=1, max_length=48
     )
+
+
+def _validate_reactive_preset_opt(value: Any) -> str | None:
+    cleaned = strict_optional_str(value)
+    if cleaned is None:
+        return None
+    key = cleaned.strip()
+    if key not in TRIGGER_PRESETS:
+        raise UnsafeTriggerOpcodeError(f"Unknown or unsafe armed_r2_preset: {cleaned!r}")
+    return key
+
+
+class ReactiveTriggersPatchRequest(BaseModel):
+    """Strict partial-patch request for release-gated ADS L2->R2 reactive trigger rules."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictOptBool = None
+    ads_l2_threshold: StrictOptInt = Field(default=None, ge=20, le=250)
+    ads_l2_release_threshold: StrictOptInt = Field(default=None, ge=0, le=249)
+    r2_release_gate: StrictOptInt = Field(default=None, ge=1, le=64)
+    armed_r2_preset: Annotated[str | None, BeforeValidator(_validate_reactive_preset_opt)] = None
+    disarmed_r2_mode: Annotated[
+        DisarmedR2Mode | None, BeforeValidator(strict_optional_str)
+    ] = None
+    min_bt_interval_s: StrictOptFloat = Field(default=None, ge=0.10, le=2.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return reject_null_fields(data)
 
 
 async def _handle_audio_processes(request: web.Request) -> web.Response:
@@ -295,8 +329,27 @@ async def _handle_controllers_slot_profile(request: web.Request) -> web.Response
     return compat_ok_json(multi_pad=status, slot=slot)
 
 
+async def _handle_reactive_triggers_get(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    return compat_ok_json(reactive_triggers=engine.get_reactive_triggers_status())
+
+
+async def _handle_reactive_triggers_post(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = ReactiveTriggersPatchRequest.model_validate(await parse_json_object(request))
+        status = await asyncio.to_thread(
+            engine.update_reactive_triggers_config, req.model_dump(exclude_none=True)
+        )
+    except (ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(reactive_triggers=status)
+
+
 def register_fw3_routes(app: web.Application) -> None:
-    """Attach all 11 Feature Wave 3 REST routes onto the local aiohttp application."""
+    """Attach Feature Wave 3 + reactive trigger REST routes onto the local aiohttp application."""
     app.router.add_get("/api/audio/processes", _handle_audio_processes)
     app.router.add_post("/api/audio/process-loopback", _handle_process_loopback)
     app.router.add_get("/api/trigger-detents", _handle_trigger_detents_get)
@@ -308,6 +361,8 @@ def register_fw3_routes(app: web.Application) -> None:
     app.router.add_post("/api/controllers/scan", _handle_controllers_scan)
     app.router.add_post("/api/controllers/active-slot", _handle_controllers_active_slot)
     app.router.add_post("/api/controllers/slot-profile", _handle_controllers_slot_profile)
+    app.router.add_get("/api/triggers/reactive", _handle_reactive_triggers_get)
+    app.router.add_post("/api/triggers/reactive", _handle_reactive_triggers_post)
 
 
 __all__ = ["register_fw3_routes"]

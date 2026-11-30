@@ -393,5 +393,69 @@ TRIGGER_PRESETS: Mapping[str, TriggerEffect] = MappingProxyType(
             second_foot=5,
             frequency=6,
         ),
+        "returnal_dual_stage": TriggerEffect(
+            mode="feedback",
+            zones=(0, 0, 2, 5, 8, 1, 1, 5, 7, 8),
+        ),
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerFeedbackState:
+    """Decoded DualSense hardware trigger motor & stop-location feedback (input bytes 42/43)."""
+
+    raw_byte: int
+    active_mode: str
+    stop_location: int
+    motor_active: bool
+    motor_status: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "raw_byte": self.raw_byte,
+            "active_mode": self.active_mode,
+            "stop_location": self.stop_location,
+            "motor_active": self.motor_active,
+            "motor_status": self.motor_status,
+        }
+
+
+def decode_trigger_feedback(raw_byte: int, active_mode: str = "off") -> TriggerFeedbackState:
+    """Decode DualSense 8-bit trigger feedback status (low nibble stop 0..9 + high nibble state)."""
+    check_range("raw_byte", raw_byte, 0, 255)
+    mode = active_mode if isinstance(active_mode, str) and active_mode else "off"
+    if raw_byte == 0:
+        return TriggerFeedbackState(0, mode, 0, False, "idle")
+    hi, lo = (raw_byte >> 4) & 0x0F, raw_byte & 0x0F
+    stop_loc, active = (lo if lo <= 9 else 9), lo > 0
+    if hi == 0x0:
+        return TriggerFeedbackState(
+            raw_byte, mode, stop_loc, active, "resisting" if active else "idle"
+        )
+    if hi == 0x1:
+        return TriggerFeedbackState(
+            raw_byte, mode, stop_loc, active, "resisting" if active else "standby"
+        )
+    if hi == 0x2:
+        st = "weapon_ready" if lo == 0 else ("weapon_wall" if lo == 1 else "weapon_fired")
+        return TriggerFeedbackState(raw_byte, mode, stop_loc, active, st)
+    if hi == 0x4:
+        return TriggerFeedbackState(
+            raw_byte, mode, stop_loc, active, "vibrating" if active else "standby"
+        )
+    if hi in (0x5, 0x6):
+        return TriggerFeedbackState(
+            raw_byte, mode, stop_loc, active, "active" if active else "standby"
+        )
+    return TriggerFeedbackState(raw_byte, mode, stop_loc, active, f"state_0x{hi:X}")
+
+
+def decode_trigger_feedback_pair(
+    l2_raw: int, r2_raw: int, *, l2_mode: str = "off", r2_mode: str = "off"
+) -> dict[str, dict[str, object]]:
+    """Decode both L2 and R2 hardware feedback bytes into JSON-serializable dicts."""
+    return {
+        "left": decode_trigger_feedback(l2_raw, l2_mode).to_dict(),
+        "right": decode_trigger_feedback(r2_raw, r2_mode).to_dict(),
+    }
