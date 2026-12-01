@@ -373,7 +373,7 @@ input[type="color"] {
 
 #curve-canvas {
   display: block; width: 100%; height: auto;
-  background: linear-gradient(180deg, #0b1222 0%, var(--panel-deep) 100%);
+  background: linear-gradient(180deg, #0b1222 0%, #070c18 100%);
   border: 1px solid var(--border); border-radius: 10px;
   box-shadow: inset 0 1px 0 rgba(226, 240, 255, 0.08);
 }
@@ -417,7 +417,7 @@ input[type="color"] {
 .painter-canvas {
   display: block; width: 100%; height: auto;
   touch-action: none; cursor: crosshair;
-  background: linear-gradient(180deg, #0b1222 0%, var(--panel-deep) 100%);
+  background: linear-gradient(180deg, #0b1222 0%, #070c18 100%);
   border: 1px solid var(--border); border-radius: 10px;
   box-shadow: inset 0 1px 0 rgba(226, 240, 255, 0.08);
 }

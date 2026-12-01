@@ -7,15 +7,11 @@
   const LS_MODE_KEY = "dsb_ui_mode", LS_THEME_KEY = "dsb_theme";
   const VALID_MODES = new Set(["simple", "pro"]), VALID_THEMES = new Set(["dark", "light"]);
   const PRESET_LBL = { auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко" };
-  const STOP_STATUS_RU = {
-    idle: "Свободен", resisting: "Упор курка", weapon_wall: "Спуск оружия",
-    weapon_fired: "Выстрел", vibrating: "Вибрация",
-  };
+  const UF2_DEFAULT_URL = "https://github.com/awalol/DS5Dongle/releases/tag/v0.8.0";
+  const STOP_STATUS_RU = { idle: "Свободен", resisting: "Упор курка", weapon_wall: "Спуск оружия", weapon_fired: "Выстрел", vibrating: "Вибрация" };
   const FEEL_TILES = [
-    ["auto", "🎯 Авто", "Сам подбирает под игру"],
-    ["fps", "🔫 Шутер", "Чёткий спуск R2 + прицел L2"],
-    ["race", "🏎️ Гонки", "Педаль тормоза L2 + газ R2"],
-    ["story", "🎬 Сюжет", "Мягкий отклик + вибрация"],
+    ["auto", "🎯 Авто", "Сам подбирает под игру"], ["fps", "🔫 Шутер", "Чёткий спуск R2 + прицел L2"],
+    ["race", "🏎️ Гонки", "Педаль тормоза L2 + газ R2"], ["story", "🎬 Сюжет", "Мягкий отклик + вибрация"],
     ["eco", "🍃 Эко", "Тише и бережёт заряд"],
   ];
   const COUCH_CHORDS = [
@@ -27,7 +23,7 @@
     ["D-Pad / Стик · ✕ · ○ · L1/R1", "Выбор кнопок в этом окне (только когда окно открыто на экране)"],
   ];
   const DONGLE_META = {
-    pico_bootsel: ["Pico 2 W · режим прошивки (BOOTSEL)", "badge badge-warn", "Обнаружена плата Raspberry Pi Pico 2 W в режиме накопителя BOOTSEL (RPI-RP2 / RP2350). Скопируйте проверенный файл DS5Dongle.uf2 вручную — автопрошивка отключена для безопасности."],
+    pico_bootsel: ["Pico 2 W · режим прошивки (BOOTSEL)", "badge badge-warn", "Обнаружена плата Raspberry Pi Pico 2 W в режиме накопителя BOOTSEL (RPI-RP2 / RP2350). Скопируйте проверенный файл ds5-bridge-v0.8.0.uf2 вручную — автопрошивка отключена для безопасности."],
     usb_or_dongle: ["USB-C / DS5Dongle ✓", "badge badge-ok", "Полный скоростной канал: HD-вибрация по звуку и авто-уступка играм с родным DualSense."],
     bluetooth: ["Bluetooth · Беспроводной", "badge badge-accent", "Беспроводной режим Bluetooth: работают автопрофили и вибрация. По USB-C или DS5Dongle откроется HD-вибрация по звуку."],
     none: ["Не обнаружен", "badge badge-warn", "Сейчас не обнаружены ни DualSense, ни непрошитая плата Raspberry Pi Pico 2 W (BOOTSEL / RPI-RP2 / RP2350). Прошитый DS5Dongle виден как проводной DualSense (USB), а непрошитая Pico 2 W определяется при подключении с зажатой кнопкой BOOTSEL."],
@@ -105,6 +101,7 @@
   const notify = (msg, kind = "info") => { const a = api(); if (a && typeof a.showAlert === "function") a.showAlert(msg, kind); };
   const clamp = (v, lo, hi, fb = 0) => (v === null || v === undefined || v === "" || typeof v === "boolean" || !Number.isFinite(Number(v)) ? fb : Math.max(lo, Math.min(hi, Math.round(Number(v)))));
   const rgbToHex = (rgb) => "#" + (Array.isArray(rgb) && rgb.length >= 3 ? rgb : [0, 112, 243]).slice(0, 3).map((c) => clamp(c, 0, 255, 0).toString(16).padStart(2, "0")).join("");
+  const isSafeHttps = (u) => { try { return typeof u === "string" && new URL(u.trim()).protocol === "https:"; } catch (_e) { return false; } };
 
   function el(tag, props = {}, kids = []) {
     const n = document.createElement(tag);
@@ -131,33 +128,21 @@
 
   function buildLiveDualSenseSvg() {
     const shapes = [
-      ["rect", { x: 36, y: 10, width: 28, height: 17, rx: 5, fill: "#0f172a", stroke: "#475569" }],
-      ["text", { x: 50, y: 22, "text-anchor": "middle", fill: "#e2e8f0", "font-size": 10, "font-weight": 700 }, "L2"],
-      ["rect", { x: 70, y: 11, width: 76, height: 15, rx: 5, fill: "#0d1526", stroke: "#475569" }],
-      ["rect", { id: "easy-svg-l2-fill", x: 70, y: 11, width: 0, height: 15, rx: 5, fill: "#38bdf8" }],
-      ["rect", { id: "easy-svg-btn-l1", x: 80, y: 32, width: 56, height: 10, rx: 5, fill: "#1e293b", stroke: "#64748b" }],
-      ["rect", { x: 294, y: 11, width: 76, height: 15, rx: 5, fill: "#0d1526", stroke: "#475569" }],
-      ["rect", { id: "easy-svg-r2-fill", x: 294, y: 11, width: 0, height: 15, rx: 5, fill: "#fb7185" }],
-      ["rect", { x: 376, y: 10, width: 28, height: 17, rx: 5, fill: "#0f172a", stroke: "#475569" }],
-      ["text", { x: 390, y: 22, "text-anchor": "middle", fill: "#e2e8f0", "font-size": 10, "font-weight": 700 }, "R2"],
-      ["rect", { id: "easy-svg-btn-r1", x: 304, y: 32, width: 56, height: 10, rx: 5, fill: "#1e293b", stroke: "#64748b" }],
+      ["rect", { x: 36, y: 10, width: 28, height: 17, rx: 5, fill: "#0f172a", stroke: "#475569" }], ["text", { x: 50, y: 22, "text-anchor": "middle", fill: "#e2e8f0", "font-size": 10, "font-weight": 700 }, "L2"],
+      ["rect", { x: 70, y: 11, width: 76, height: 15, rx: 5, fill: "#0d1526", stroke: "#475569" }], ["rect", { id: "easy-svg-l2-fill", x: 70, y: 11, width: 0, height: 15, rx: 5, fill: "#38bdf8" }],
+      ["rect", { id: "easy-svg-btn-l1", x: 80, y: 32, width: 56, height: 10, rx: 5, fill: "#1e293b", stroke: "#64748b" }], ["rect", { x: 294, y: 11, width: 76, height: 15, rx: 5, fill: "#0d1526", stroke: "#475569" }],
+      ["rect", { id: "easy-svg-r2-fill", x: 294, y: 11, width: 0, height: 15, rx: 5, fill: "#fb7185" }], ["rect", { x: 376, y: 10, width: 28, height: 17, rx: 5, fill: "#0f172a", stroke: "#475569" }],
+      ["text", { x: 390, y: 22, "text-anchor": "middle", fill: "#e2e8f0", "font-size": 10, "font-weight": 700 }, "R2"], ["rect", { id: "easy-svg-btn-r1", x: 304, y: 32, width: 56, height: 10, rx: 5, fill: "#1e293b", stroke: "#64748b" }],
       ["path", { d: "M90,46 C62,46 40,76 34,122 L24,206 C20,235 45,250 68,240 L114,191 L326,191 L372,240 C395,250 420,235 416,206 L406,122 C400,76 378,46 350,46 Z", fill: "#182338", stroke: "#64748b", "stroke-width": 2.2 }],
       ["path", { d: "M114,191 L126,144 C132,132 146,129 162,129 L278,129 C294,129 308,132 314,144 L326,191 Z", fill: "#0f172a", stroke: "#334155", "stroke-width": 1.3 }],
       ["path", { d: "M148,53 L292,53 L285,126 C284,129 281,130 278,130 L162,130 C159,130 156,129 155,126 Z", fill: "#1e293b", stroke: "#475569", "stroke-width": 1.8 }],
-      ["path", { id: "easy-svg-lb-l", d: "M148,57 L154,123", stroke: "#0070f3", "stroke-width": 4.4, "stroke-linecap": "round" }],
-      ["path", { id: "easy-svg-lb-r", d: "M292,57 L286,123", stroke: "#0070f3", "stroke-width": 4.4, "stroke-linecap": "round" }],
-      ["rect", { id: "easy-svg-mute-led", x: 210, y: 156, width: 20, height: 5.5, rx: 2.75, fill: "#475569" }],
-      ["rect", { id: "easy-svg-dpad-up", x: 93, y: 85, width: 14, height: 13, rx: 2.5, fill: "#334155" }],
-      ["rect", { id: "easy-svg-dpad-down", x: 93, y: 114, width: 14, height: 13, rx: 2.5, fill: "#334155" }],
-      ["rect", { id: "easy-svg-dpad-left", x: 79, y: 99, width: 13, height: 14, rx: 2.5, fill: "#334155" }],
-      ["rect", { id: "easy-svg-dpad-right", x: 108, y: 99, width: 13, height: 14, rx: 2.5, fill: "#334155" }],
-      ["circle", { id: "easy-svg-btn-tri", cx: 340, cy: 84, r: 10, fill: "#1e293b", stroke: "#10b981", "stroke-width": 1.8 }],
-      ["circle", { id: "easy-svg-btn-cir", cx: 361, cy: 105, r: 10, fill: "#1e293b", stroke: "#f43f5e", "stroke-width": 1.8 }],
-      ["circle", { id: "easy-svg-btn-cro", cx: 340, cy: 126, r: 10, fill: "#1e293b", stroke: "#38bdf8", "stroke-width": 1.8 }],
-      ["circle", { id: "easy-svg-btn-squ", cx: 319, cy: 105, r: 10, fill: "#1e293b", stroke: "#c084fc", "stroke-width": 1.8 }],
-      ["circle", { cx: 155, cy: 160, r: 25, fill: "#0b1220", stroke: "#475569", "stroke-width": 2 }],
-      ["circle", { id: "easy-svg-ls-dot", cx: 155, cy: 160, r: 9.5, fill: "#38bdf8", stroke: "#bae6fd", "stroke-width": 1.4 }],
-      ["circle", { cx: 285, cy: 160, r: 25, fill: "#0b1220", stroke: "#475569", "stroke-width": 2 }],
+      ["path", { id: "easy-svg-lb-l", d: "M148,57 L154,123", stroke: "#0070f3", "stroke-width": 4.4, "stroke-linecap": "round" }], ["path", { id: "easy-svg-lb-r", d: "M292,57 L286,123", stroke: "#0070f3", "stroke-width": 4.4, "stroke-linecap": "round" }],
+      ["rect", { id: "easy-svg-mute-led", x: 210, y: 156, width: 20, height: 5.5, rx: 2.75, fill: "#475569" }], ["rect", { id: "easy-svg-dpad-up", x: 93, y: 85, width: 14, height: 13, rx: 2.5, fill: "#334155" }],
+      ["rect", { id: "easy-svg-dpad-down", x: 93, y: 114, width: 14, height: 13, rx: 2.5, fill: "#334155" }], ["rect", { id: "easy-svg-dpad-left", x: 79, y: 99, width: 13, height: 14, rx: 2.5, fill: "#334155" }],
+      ["rect", { id: "easy-svg-dpad-right", x: 108, y: 99, width: 13, height: 14, rx: 2.5, fill: "#334155" }], ["circle", { id: "easy-svg-btn-tri", cx: 340, cy: 84, r: 10, fill: "#1e293b", stroke: "#10b981", "stroke-width": 1.8 }],
+      ["circle", { id: "easy-svg-btn-cir", cx: 361, cy: 105, r: 10, fill: "#1e293b", stroke: "#f43f5e", "stroke-width": 1.8 }], ["circle", { id: "easy-svg-btn-cro", cx: 340, cy: 126, r: 10, fill: "#1e293b", stroke: "#38bdf8", "stroke-width": 1.8 }],
+      ["circle", { id: "easy-svg-btn-squ", cx: 319, cy: 105, r: 10, fill: "#1e293b", stroke: "#c084fc", "stroke-width": 1.8 }], ["circle", { cx: 155, cy: 160, r: 25, fill: "#0b1220", stroke: "#475569", "stroke-width": 2 }],
+      ["circle", { id: "easy-svg-ls-dot", cx: 155, cy: 160, r: 9.5, fill: "#38bdf8", stroke: "#bae6fd", "stroke-width": 1.4 }], ["circle", { cx: 285, cy: 160, r: 25, fill: "#0b1220", stroke: "#475569", "stroke-width": 2 }],
       ["circle", { id: "easy-svg-rs-dot", cx: 285, cy: 160, r: 9.5, fill: "#38bdf8", stroke: "#bae6fd", "stroke-width": 1.4 }],
     ];
     return svgEl("svg", { id: "easy-ds-svg", class: "disconnected", viewBox: "0 0 440 264", role: "img", "aria-label": "Интерактивная схема DualSense" },
@@ -307,17 +292,24 @@
   function renderDongleCard() {
     const d = state.dongle || { connection_kind: "none" };
     const kind = DONGLE_META[d.connection_kind] ? d.connection_kind : "none";
-    const [bTxt, bCls, descTxt] = DONGLE_META[kind];
-    window.DSB.setAttr($("easy-dongle-card"), "data-dongle-state", kind);
-    window.DSB.setText($("easy-dongle-badge"), bTxt);
-    window.DSB.setClass($("easy-dongle-badge"), bCls);
-    window.DSB.setText($("easy-dongle-desc"), descTxt);
-    window.DSB.setText($("easy-dongle-checked"), state.dongleCheckedAt);
+    const nonBootsel = kind === "none" && Boolean(d.pico_usb_detected) && !d.pico_bootsel_detected;
+    const showUf2 = kind === "pico_bootsel" || Boolean(d.pico_bootsel_detected);
+    const uf2Name = d.uf2_filename || "ds5-bridge-v0.8.0.uf2";
+    const [bTxt, bCls, baseDesc] = nonBootsel
+      ? ["Pico 2 W (не BOOTSEL)", "badge badge-warn", "Обнаружена Raspberry Pi Pico 2 W по USB, но не в режиме прошивки BOOTSEL. Отключите плату, зажмите кнопку BOOTSEL и подключите снова до появления диска RP2350 / RPI-RP2."]
+      : DONGLE_META[kind];
+    const descTxt = showUf2 && kind !== "pico_bootsel"
+      ? `${baseDesc} Также обнаружена Raspberry Pi Pico 2 W в режиме BOOTSEL (RPI-RP2 / RP2350) — скопируйте ${uf2Name} вручную.`
+      : baseDesc;
+    window.DSB.setAttr($("easy-dongle-card"), "data-dongle-state", nonBootsel ? "pico_non_bootsel" : kind);
+    window.DSB.setText($("easy-dongle-badge"), bTxt); window.DSB.setClass($("easy-dongle-badge"), bCls);
+    window.DSB.setText($("easy-dongle-desc"), descTxt); window.DSB.setText($("easy-dongle-checked"), state.dongleCheckedAt);
+    const linkEl = $("easy-dongle-link");
+    if (linkEl) window.DSB.setAttr(linkEl, "href", isSafeHttps(d.uf2_url) ? d.uf2_url.trim() : UF2_DEFAULT_URL);
     const shaEl = $("easy-dongle-sha");
     if (shaEl) {
-      const showSha = kind === "pico_bootsel";
-      shaEl.classList.toggle("hidden", !showSha);
-      if (showSha) shaEl.textContent = d.uf2_sha256 ? `SHA-256 (${d.uf2_filename || "DS5Dongle.uf2"}): ${d.uf2_sha256}` : "Проверьте SHA-256 файла DS5Dongle.uf2 перед копированием на RPI-RP2 / RP2350.";
+      shaEl.classList.toggle("hidden", !showUf2);
+      if (showUf2) shaEl.textContent = d.uf2_sha256 ? `${uf2Name} · SHA-256: ${d.uf2_sha256}` : `Проверьте SHA-256 файла ${uf2Name} перед копированием на RPI-RP2 / RP2350.`;
     }
   }
 
@@ -394,8 +386,7 @@
     const setA = (id, k, v) => window.DSB.setAttr($(id), k, v);
     const setBtn = (id, on, col) => { const n = $(id); if (n) { n.setAttribute("fill", on ? col : "#1e293b"); n.classList.toggle("btn-pressed", Boolean(on)); } };
 
-    setA("easy-svg-l2-fill", "width", Math.round((l2 / 255) * 76));
-    setA("easy-svg-r2-fill", "width", Math.round((r2 / 255) * 76));
+    setA("easy-svg-l2-fill", "width", Math.round((l2 / 255) * 76)); setA("easy-svg-r2-fill", "width", Math.round((r2 / 255) * 76));
     setA("easy-svg-ls-dot", "cx", 155 + (showLive ? Math.round((clamp(inp.lx, 0, 255, 128) - 128) / 8) : 0));
     setA("easy-svg-ls-dot", "cy", 160 + (showLive ? Math.round((clamp(inp.ly, 0, 255, 128) - 128) / 8) : 0));
     setA("easy-svg-rs-dot", "cx", 285 + (showLive ? Math.round((clamp(inp.rx, 0, 255, 128) - 128) / 8) : 0));
@@ -404,10 +395,8 @@
     setBtn("easy-svg-btn-squ", b0 & 0x10, "#c084fc"); setBtn("easy-svg-btn-cro", b0 & 0x20, "#38bdf8");
     setBtn("easy-svg-btn-cir", b0 & 0x40, "#f43f5e"); setBtn("easy-svg-btn-tri", b0 & 0x80, "#10b981");
     setBtn("easy-svg-btn-l1", b1 & 0x01, "#38bdf8"); setBtn("easy-svg-btn-r1", b1 & 0x02, "#f43f5e");
-    setA("easy-svg-dpad-up", "fill", (dp === 0 || dp === 1 || dp === 7) ? "#38bdf8" : "#334155");
-    setA("easy-svg-dpad-right", "fill", (dp === 1 || dp === 2 || dp === 3) ? "#38bdf8" : "#334155");
-    setA("easy-svg-dpad-down", "fill", (dp === 3 || dp === 4 || dp === 5) ? "#38bdf8" : "#334155");
-    setA("easy-svg-dpad-left", "fill", (dp === 5 || dp === 6 || dp === 7) ? "#38bdf8" : "#334155");
+    setA("easy-svg-dpad-up", "fill", (dp === 0 || dp === 1 || dp === 7) ? "#38bdf8" : "#334155"); setA("easy-svg-dpad-right", "fill", (dp === 1 || dp === 2 || dp === 3) ? "#38bdf8" : "#334155");
+    setA("easy-svg-dpad-down", "fill", (dp === 3 || dp === 4 || dp === 5) ? "#38bdf8" : "#334155"); setA("easy-svg-dpad-left", "fill", (dp === 5 || dp === 6 || dp === 7) ? "#38bdf8" : "#334155");
     setA("easy-svg-mute-led", "fill", (showLive && (out.mute_led || inp.mic_muted)) ? "#f59e0b" : "#475569");
 
     const l2Bar = $("easy-l2-bar"), r2Bar = $("easy-r2-bar");
@@ -437,6 +426,7 @@
         ? "Демо-режим · Двигайте ползунки ниже, чтобы проверить схему курков"
         : arb.yield_active ? `Игра: ${gLbl} · Игра сама управляет DualSense (авто-уступка)` : `Игра: ${gLbl} · Мост активен`;
     window.DSB.setText($("easy-live-status"), statusTxt);
+    window.DSB.setAttr($("easy-btn-feel-test"), "title", realConnected ? "Отправить короткий безопасный импульс на DualSense" : "Подключите DualSense для теста отдачи в руках");
   }
 
   // --- P11: FOCUS-GATED GAMEPAD UI NAVIGATION (STRICTLY OFF BY DEFAULT, ZERO SendInput) ---
@@ -533,7 +523,8 @@
         el("div", { className: "easy-dongle-head" }, [el("strong", { textContent: "Подключение и адаптер DS5Dongle" }), el("span", { id: "easy-dongle-badge", className: DONGLE_META.none[1], textContent: DONGLE_META.none[0] })]),
         el("p", { id: "easy-dongle-desc", className: "hint", textContent: DONGLE_META.none[2] }),
         el("code", { id: "easy-dongle-sha", className: "easy-compact-code hidden", textContent: "" }),
-        el("div", { className: "easy-dongle-actions" }, [probeBtn, el("span", { id: "easy-dongle-checked", className: "easy-field-hint", textContent: "" })]),
+        el("p", { id: "easy-dongle-pair", className: "easy-field-hint", textContent: "После прошивки ds5-bridge-v0.8.0.uf2: зажмите PS + Create/Share на DualSense, затем клик BOOTSEL на Pico 2 W (сканирование 30с); веб-настройка: ds5-0.8.awalol.eu.org." }),
+        el("div", { className: "easy-dongle-actions" }, [probeBtn, el("a", { id: "easy-dongle-link", className: "btn btn-secondary btn-xs link-btn", href: UF2_DEFAULT_URL, target: "_blank", rel: "noopener noreferrer", textContent: "DS5Dongle v0.8.0 (GitHub) ↗" }), el("span", { id: "easy-dongle-checked", className: "easy-field-hint", textContent: "" })]),
       ]),
     ]);
   }
@@ -568,12 +559,15 @@
     };
     sTrig.addEventListener("input", onSlide); sHap.addEventListener("input", onSlide);
 
-    const feelBtn = el("button", { id: "easy-btn-feel-test", type: "button", className: "btn btn-primary", textContent: "⚡ Тест в руках" });
+    const feelBtn = el("button", { id: "easy-btn-feel-test", type: "button", className: "btn btn-primary", title: "Подключите DualSense для теста отдачи в руках", textContent: "⚡ Тест в руках" });
     feelBtn.addEventListener("click", async () => {
       feelBtn.disabled = true;
       try {
         const res = await api().apiJson("/api/easy/feel-test", "POST", {});
-        notify(res && res.fired === false ? `Тест пропущен (${res.reason || "безопасный режим"}).` : "Короткий безопасный импульс отправлен на DualSense!");
+        const fired = Boolean(res && (res.fired || res.triggered));
+        if (res && res.reason === "no_controller") notify("Подключите DualSense, чтобы проверить отдачу в руках.", "warn");
+        else if (!fired) notify(res && res.reason ? `Тест пропущен (${res.reason}).` : "Подключите DualSense, чтобы проверить отдачу в руках.", "warn");
+        else notify("Короткий безопасный импульс отправлен на DualSense!");
       } catch (err) { notify(err.message || String(err), "error"); }
       finally { feelBtn.disabled = false; }
     });
@@ -718,32 +712,26 @@
       state.dongleCheckedAt = `Проверено в ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
       applyStatusPayload(st);
       const kind = DONGLE_META[state.dongle.connection_kind] ? state.dongle.connection_kind : "none";
-      const [msg, level] = DONGLE_PROBE_TOAST[kind] || DONGLE_PROBE_TOAST.none;
+      const nonBootsel = kind === "none" && Boolean(state.dongle.pico_usb_detected) && !state.dongle.pico_bootsel_detected;
+      const [msg, level] = nonBootsel
+        ? ["Найдена Raspberry Pi Pico 2 W по USB (не BOOTSEL) — переподключите с зажатой кнопкой BOOTSEL.", "warn"]
+        : (DONGLE_PROBE_TOAST[kind] || DONGLE_PROBE_TOAST.none);
       notify(msg, level);
     } catch (err) { notify(err.message || String(err), "error"); }
     finally { if (btn) btn.disabled = false; }
   }
 
   async function refreshEasyStatus() {
-    if (state.mode !== "simple" || state.statusInFlight) return;
     const a = api();
-    if (!a || typeof a.apiJson !== "function") return;
+    if (state.mode !== "simple" || state.statusInFlight || !a || typeof a.apiJson !== "function") return;
     state.statusInFlight = true;
-    try {
-      applyStatusPayload(await a.apiJson("/api/easy/status"));
-    } catch (_e) { /* tolerate unmounted /api/easy/status gracefully */ }
+    try { applyStatusPayload(await a.apiJson("/api/easy/status")); } catch (_e) { /* tolerate unmounted /api/easy/status */ }
     finally { state.statusInFlight = false; }
   }
-
   function startStatusPoll() {
-    if (state.statusTimer !== null) return;
-    state.statusTimer = window.setInterval(() => {
-      if (state.mode === "simple" && !document.hidden) refreshEasyStatus();
-    }, 3000);
+    if (state.statusTimer === null) state.statusTimer = window.setInterval(() => { if (state.mode === "simple" && !document.hidden) refreshEasyStatus(); }, 3000);
   }
-  function stopStatusPoll() {
-    if (state.statusTimer !== null) { window.clearInterval(state.statusTimer); state.statusTimer = null; }
-  }
+  function stopStatusPoll() { if (state.statusTimer !== null) { window.clearInterval(state.statusTimer); state.statusTimer = null; } }
 
   async function refreshEasyAll() {
     if (state.mode !== "simple") return;

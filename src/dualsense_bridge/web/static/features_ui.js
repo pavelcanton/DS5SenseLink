@@ -293,9 +293,12 @@
       const btn = el("button", { id: `btn-ch-${target}`, type: "button", className: "btn btn-secondary btn-xs", textContent: label });
       btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
         const res = await window.DSB.apiJson("/api/audio/channel-test", "POST", { target, duration_ms: 350, gain: 0.6 });
+        const standby = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot);
         const summary = res.played
           ? `OK [${res.target}] · ${res.backend} · frames=${res.frames_played}${res.bt_packets_sent ? ` · bt_pkt=${res.bt_packets_sent}` : ""} · ${res.endpoint || ""}`
-          : `${res.target} → ${res.backend}: ${res.reason || "unavailable"}`;
+          : standby && String(res.backend || "").toLowerCase() === "mock"
+            ? "DualSense не подключён — тест канала недоступен в режиме ожидания."
+            : `${res.target} → ${res.backend}: ${res.reason || "unavailable"}`;
         window.DSB.setText(testResult, summary);
         window.DSB.showAlert(summary, res.played ? "info" : "warn");
       }));
