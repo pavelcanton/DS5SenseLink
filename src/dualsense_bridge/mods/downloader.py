@@ -881,9 +881,10 @@ class ModDownloader:
                     continue
                 if manifest.resolve().parent.parent != self._root:
                     continue
-                data = read_bounded_json_file(
-                    manifest, max_bytes=MAX_MANIFEST_BYTES, label="stage manifest"
-                )
+                with get_mod_stage_lock(manifest.parent.name):
+                    data = read_bounded_json_file(
+                        manifest, max_bytes=MAX_MANIFEST_BYTES, label="stage manifest"
+                    )
                 if isinstance(data, dict):
                     records.append(data)
             except (OSError, ValueError, RecursionError) as exc:
