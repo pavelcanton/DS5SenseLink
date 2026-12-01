@@ -260,11 +260,19 @@ class EasyPresetController:
         adapt_def = (
             self._apply_auto_adapt(nxt.auto_adapt, r2=r2) if auto_adapt is not None else False
         )
-        self._apply_haptics_and_eco(nxt, spec)
-        r2_def = self._apply_triggers_and_led(
-            nxt, spec, yield_active=self._is_yield_active(), r2=r2, now=now,
-            flash_mode=(preset is not None), sync_adapt=(auto_adapt is None))
-        return nxt.to_dict() | {"r2_deferred": bool(r2_def or adapt_def)}
+        if preset is not None or haptics_strength_pct is not None:
+            self._apply_haptics_and_eco(nxt, spec)
+        r2_def = (
+            self._apply_triggers_and_led(
+                nxt, spec, yield_active=self._is_yield_active(), r2=r2, now=now,
+                flash_mode=(preset is not None), sync_adapt=(auto_adapt is None),
+            )
+            if (preset is not None or trigger_strength_pct is not None)
+            else False
+        )
+        with self._lock:
+            has_pending = self._pending_r2 is not None or self._pending_auto_adapt is not None
+        return nxt.to_dict() | {"r2_deferred": bool(r2_def or adapt_def or has_pending)}
     def cycle_preset(self, delta: int = 1, *, now: float | None = None) -> dict[str, object]:
         idx = EASY_PRESET_ORDER.index(self.get_state().preset)
         nxt = EASY_PRESET_ORDER[(idx + (1 if delta >= 0 else -1)) % len(EASY_PRESET_ORDER)]

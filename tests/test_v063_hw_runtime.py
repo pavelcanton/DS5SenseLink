@@ -547,6 +547,24 @@ def test_spec10_r2_mid_pull_defers_auto_adapt_false(tmp_path: pathlib.Path) -> N
     easy.poll_pending_release()
     assert eng._policy.auto_profile_enabled is True
 
+    # Wave-2 Court #406: auto_adapt=False with r2>=16 emits ZERO HID writes in EVERY active preset
+    for active_preset in _ep.EASY_PRESET_ORDER:
+        eng.set_mock_input(r2=0)
+        easy.apply_preset(active_preset, auto_adapt=True)
+        assert eng._policy.auto_profile_enabled is True
+        eng.set_mock_input(r2=200)
+        tx_before = len(tx.sent_reports)
+        res = easy.apply_preset(auto_adapt=False)
+        assert len(tx.sent_reports) - tx_before == 0, f"{active_preset} flushed HID mid-pull!"
+        assert res["r2_deferred"] is True
+        assert easy.get_status()["r2_deferred"] is True
+        assert eng._policy.auto_profile_enabled is True
+        assert easy.poll_pending_release() is False
+        eng.set_mock_input(r2=0)
+        assert easy.poll_pending_release() is True
+        assert easy.get_status()["r2_deferred"] is False
+        assert eng._policy.auto_profile_enabled is False
+
 
 @pytest.mark.unit
 def test_spec12_run_feel_test_standby_guard_and_real_hw_played_propagation(
