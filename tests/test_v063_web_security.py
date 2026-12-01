@@ -891,3 +891,97 @@ def test_v063_edge_branches_routes_mods_and_installer(tmp_path: pathlib.Path) ->
             [(spoof_info, pathlib.Path("spoof.txt"))],
         )
 
+
+@pytest.mark.e2e
+def test_v063_judge_case_collision_catalog_bypass_blocked_and_uninstall_yield(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Wave-2 Court #405: block uppercase/mixed-case catalog bypasses & fold uninstall yield."""
+    pinned_entry = ModCatalogEntry(
+        id="pinned_test_mod",
+        name="Pinned Test Mod",
+        tier="github_release",
+        category="Game Mod",
+        games=("rdr2",),
+        repo="Test/pinned-case",
+        version="v1.0.0",
+        license="MIT",
+        stars=1,
+        trust="verified",
+        bridge_mode="dsx_udp",
+        asset_type="zip",
+        release_api_url="https://api.github.com/repos/Test/pinned-case/releases/tags/v1.0.0",
+        page_url="https://github.com/Test/pinned-case/releases/tag/v1.0.0",
+        pinned_sha256="0" * 64,
+        requires_manual_exec=False,
+    )
+    bundled = ModCatalog()
+    # Direct ModInstaller._assert_auto_updatable blocks uppercase dongle, manual .exe & case clash
+    for bad_mid in ("AWALOL_DS5DONGLE", "TPETSAS_CONTROL", "OLDKRAB_RDR2_DUALSENSE"):
+        with pytest.raises(ValueError):
+            ModInstaller._assert_auto_updatable(bad_mid, bundled)
+    # Unlisted ID stays allowed in _assert_auto_updatable
+    ModInstaller._assert_auto_updatable("truly_unlisted_id", bundled)
+    # Invalid mod_id syntax returns cleanly without crashing
+    ModInstaller._assert_auto_updatable("../bad", bundled)
+
+    persisted_calls: list[frozenset[str]] = []
+
+    async def _run() -> None:
+        async with _open_app(tmp_path, persist_sink=persisted_calls) as (
+            client, app, engine, _mgr, _dl, inst
+        ):
+            hdrs = await _auth_headers(client)
+            csrf_only = {CSRF_TOKEN_HEADER: hdrs[CSRF_TOKEN_HEADER], "Origin": hdrs["Origin"]}
+            cat = app[routes_mods.APP_MOD_CATALOG_KEY]
+            cat.update_entries([*cat.list_entries(), pinned_entry])
+            game_dir = tmp_path / "CaseGame"
+            game_dir.mkdir()
+            clean_zip = _make_zip_bytes({"mod.txt": b"payload"})
+
+            # Every uppercase / mixed-case catalog alias MUST be rejected with HTTP 400!
+            for spoof_id in (
+                "AWALOL_DS5DONGLE",
+                "Awalol_DS5Dongle",
+                "TPETSAS_CONTROL",
+                "ZELMER69_DUALSENSE4GTA5",
+                "PINNED_TEST_MOD",
+                "NEXUS_RDR2_PS_ICONS",
+            ):
+                fd = aiohttp.FormData()
+                fd.add_field("mod_id", spoof_id)
+                fd.add_field("file", clean_zip, filename="mod.zip")
+                r_up = await client.post("/api/mods/upload-zip", data=fd, headers=csrf_only)
+                assert r_up.status == 400, f"upload-zip bypassed for {spoof_id}"
+
+                # Even if a zip was pre-staged directly under uppercase ID, /api/mods/install -> 400
+                inst.stage_local_zip(spoof_id, "mod.zip", clean_zip)
+                r_in = await client.post(
+                    "/api/mods/install",
+                    json={"mod_id": spoof_id, "target_dir": str(game_dir)},
+                    headers=hdrs,
+                )
+                assert r_in.status == 400, f"install bypassed for {spoof_id}"
+            assert not (game_dir / "mod.txt").exists()
+
+            # Case-folded uninstall yield cleanup: mixed-case installed direct_hid_yield mod
+            inst.stage_local_zip(
+                "OldKrab_RDR2_DualSense", "ok.zip", _make_zip_bytes({"k.asi": b"1"})
+            )
+            inst.install_staged_zip("OldKrab_RDR2_DualSense", game_dir, game_id="rdr2")
+            engine.toggle_direct_hid_yield_game("rdr2", True)
+            assert "rdr2" in engine.get_snapshot()["arbitration"]["direct_hid_yield_games"]
+            assert routes_mods._capture_uninstall_yield_games(
+                inst, cat, "OLDKRAB_RDR2_DUALSENSE"
+            ) == {"rdr2"}
+            r_un = await client.post(
+                "/api/mods/uninstall",
+                json={"mod_id": "OldKrab_RDR2_DualSense"},
+                headers=hdrs,
+            )
+            assert r_un.status == 200
+            assert "rdr2" not in engine.get_snapshot()["arbitration"]["direct_hid_yield_games"]
+            assert persisted_calls and "rdr2" not in persisted_calls[-1]
+
+    asyncio.run(_run())
+

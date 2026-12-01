@@ -1256,9 +1256,18 @@ class ModInstaller:
     def _assert_auto_updatable(safe_id: str, catalog: ModCatalog | None) -> None:
         if catalog is None:
             return
+        entry = None
         try:
             entry = catalog.get(safe_id)
-        except (KeyError, ValueError):
+        except ValueError:
+            return
+        except KeyError:
+            folded = safe_id.casefold()
+            entry = next(
+                (item for item in catalog.list_entries() if item.id.casefold() == folded),
+                None,
+            )
+        if entry is None:
             return
         if (
             entry.bridge_mode == "hardware_dongle"
@@ -1266,7 +1275,11 @@ class ModInstaller:
             or entry.asset_type.lower() != "zip"
         ):
             raise ValueError(
-                f"Mod {safe_id!r} requires manual installation; automatic update disabled."
+                f"Mod {entry.id!r} requires manual installation; automatic update disabled."
+            )
+        if entry.id != safe_id:
+            raise ValueError(
+                f"Case-colliding mod_id {safe_id!r} conflicts with catalog entry {entry.id!r}"
             )
 
     def _snapshot_and_uninstall_for_update(

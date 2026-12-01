@@ -447,8 +447,16 @@ def _lookup_catalog_entry(
         return None
     try:
         return catalog.get(mod_id)
-    except (KeyError, ValueError):
+    except ValueError:
         return None
+    except KeyError:
+        folded = mod_id.strip().casefold()
+        if not folded:
+            return None
+        return next(
+            (entry for entry in catalog.list_entries() if entry.id.casefold() == folded),
+            None,
+        )
 
 
 def _validate_catalog_zip_entry(
@@ -463,6 +471,8 @@ def _validate_catalog_zip_entry(
         or entry.asset_type.lower() != "zip"
     ):
         raise ValueError(f"Mod {entry.id} requires manual installation")
+    if entry.id != mod_id.strip():
+        raise ValueError(f"Case-colliding mod_id; use canonical catalog id {entry.id!r}")
     return entry
 
 
@@ -532,12 +542,12 @@ def _capture_uninstall_yield_games(
     entry = _lookup_catalog_entry(catalog, mod_id)
     if entry is None or entry.bridge_mode != "direct_hid_yield":
         return set()
-    clean_id = mod_id.strip()
+    clean_fold = mod_id.strip().casefold()
     rows: Sequence[Mapping[str, object]] = ()
     with contextlib.suppress(OSError, ValueError):
         rows = installer.list_installed()
     for rec in rows:
-        if str(rec.get("mod_id", "")).strip() == clean_id:
+        if str(rec.get("mod_id", "")).strip().casefold() == clean_fold:
             gid = str(rec.get("game_id", "")).strip()
             if gid:
                 return {gid}
