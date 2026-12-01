@@ -352,8 +352,9 @@ class AutoAutomationChains:
     def get_persisted_direct_hid_yield_games(self) -> frozenset[str]:
         """Read persisted Direct-HID yield game IDs from easy_prefs.json (read-only)."""
         with self._lock:
-            path = self._prefs_file()
-        return frozenset(_extract_game_ids(_load_prefs_doc(path), "direct_hid_yield_games"))
+            return frozenset(
+                _extract_game_ids(_load_prefs_doc(self._prefs_file()), "direct_hid_yield_games")
+            )
     def persist_direct_hid_yield_games(self, games: Collection[str]) -> None:
         """Atomically persist direct_hid_yield_games into easy_prefs.json preserving other keys."""
         cleaned: set[str] = set()

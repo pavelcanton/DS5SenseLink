@@ -110,7 +110,9 @@ class EasyPresetController:
         feel_test_cooldown_s: float = _DEFAULT_FEEL_COOLDOWN_S,
     ) -> None:
         self._engine, self._clock = engine, clock
-        self._feel_cooldown_s = max(0.0, float(feel_test_cooldown_s))
+        if feel_test_cooldown_s is None:
+            raise ValueError("feel_test_cooldown_s must be finite numeric")
+        self._feel_cooldown_s = max(0.0, _validate_now(feel_test_cooldown_s, lambda: 0.0))
         self._lock, self._state, self._last_feel_ts = threading.Lock(), EasyModeState(), -1e9
         self._pending_r2: tuple[TriggerEffect, str] | None = None
         self._pending_auto_adapt: bool | None = None
@@ -217,6 +219,7 @@ class EasyPresetController:
                       vcm_tap_cb=self._schedule_vcm_tap)
     def poll_pending_release(self, *, now: float | None = None) -> bool:
         """Apply deferred R2 trigger swap & auto_adapt disable once R2 < 16 and not yielding."""
+        clean_now = None if now is None else _validate_now(now, self._clock)
         if self._is_yield_active() or self._current_r2() >= _R2_MID_PULL_THRESHOLD:
             return False
         with self._lock:
@@ -232,10 +235,10 @@ class EasyPresetController:
             eff, label = pending
             with contextlib.suppress(OSError, RuntimeError):
                 if st.preset == "auto":
-                    self._engine.clear_manual_override(now=now)
+                    self._engine.clear_manual_override(now=clean_now)
                 else:
                     self._engine.apply_manual_command(
-                        OutputCommand(right_trigger=eff), label=label, now=now)
+                        OutputCommand(right_trigger=eff), label=label, now=clean_now)
         return True
     def apply_preset(
         self, preset: EasyPresetId | None = None, *, trigger_strength_pct: int | None = None,
@@ -243,6 +246,7 @@ class EasyPresetController:
         now: float | None = None,
     ) -> dict[str, object]:
         """Atomically update Easy preset/sliders while honoring yield & mid-pull protection."""
+        clean_now = None if now is None else _validate_now(now, self._clock)
         with self._lock:
             cur = self._state
             nxt = EasyModeState(
@@ -264,7 +268,7 @@ class EasyPresetController:
             self._apply_haptics_and_eco(nxt, spec)
         r2_def = (
             self._apply_triggers_and_led(
-                nxt, spec, yield_active=self._is_yield_active(), r2=r2, now=now,
+                nxt, spec, yield_active=self._is_yield_active(), r2=r2, now=clean_now,
                 flash_mode=(preset is not None), sync_adapt=(auto_adapt is None),
             )
             if (preset is not None or trigger_strength_pct is not None)
@@ -274,13 +278,17 @@ class EasyPresetController:
             has_pending = self._pending_r2 is not None or self._pending_auto_adapt is not None
         return nxt.to_dict() | {"r2_deferred": bool(r2_def or adapt_def or has_pending)}
     def cycle_preset(self, delta: int = 1, *, now: float | None = None) -> dict[str, object]:
+        if isinstance(delta, bool) or not isinstance(delta, int):
+            raise ValueError(f"delta must be an int, got {type(delta).__name__}")
         idx = EASY_PRESET_ORDER.index(self.get_state().preset)
         nxt = EASY_PRESET_ORDER[(idx + (1 if delta >= 0 else -1)) % len(EASY_PRESET_ORDER)]
         return self.apply_preset(nxt, now=now)
     def adjust_haptics_strength(
         self, delta_pct: int, *, now: float | None = None
     ) -> dict[str, object]:
-        nxt = max(0, min(100, self.get_state().haptics_strength_pct + int(delta_pct)))
+        if isinstance(delta_pct, bool) or not isinstance(delta_pct, int):
+            raise ValueError(f"delta_pct must be an int, got {type(delta_pct).__name__}")
+        nxt = max(0, min(100, self.get_state().haptics_strength_pct + delta_pct))
         return self.apply_preset(haptics_strength_pct=nxt, now=now)
     def _transport_hw_state(self) -> tuple[bool, bool, bool]:
         tx = getattr(self._engine, "_transport", None)

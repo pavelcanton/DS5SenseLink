@@ -1256,13 +1256,16 @@ class ModInstaller:
     def _assert_auto_updatable(safe_id: str, catalog: ModCatalog | None) -> None:
         if catalog is None:
             return
+        cleaned = safe_id.strip()
         entry = None
         try:
             entry = catalog.get(safe_id)
         except ValueError:
             return
         except KeyError:
-            folded = safe_id.casefold()
+            folded = cleaned.casefold()
+            if not folded:
+                return
             entry = next(
                 (item for item in catalog.list_entries() if item.id.casefold() == folded),
                 None,
@@ -1277,9 +1280,9 @@ class ModInstaller:
             raise ValueError(
                 f"Mod {entry.id!r} requires manual installation; automatic update disabled."
             )
-        if entry.id != safe_id:
+        if entry.id != cleaned:
             raise ValueError(
-                f"Case-colliding mod_id {safe_id!r} conflicts with catalog entry {entry.id!r}"
+                f"Case-colliding mod_id {cleaned!r} conflicts with catalog entry {entry.id!r}"
             )
 
     def _snapshot_and_uninstall_for_update(
