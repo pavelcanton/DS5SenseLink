@@ -383,11 +383,11 @@ class _Fw3EngineMixin:
                 note=note or resolved.active_source, now=now)
     def configure_process_loopback(
         self: _H, target_pid: int | None, *, include_tree: bool = True,
-        auto_follow: bool | None = None,
+        auto_follow: bool | None = None, _from_auto_follow: bool = False,
     ) -> _Dict:
         return self._fw3.configure_process_loopback(
             target_pid, include_tree=include_tree, is_mock=lambda: self.is_mock,
-            auto_follow=auto_follow,
+            auto_follow=auto_follow, _from_auto_follow=_from_auto_follow,
             apply_factory_cb=lambda f: self._audio.apply_capture_factory(self._live_haptics, f))[0]
     def get_multi_pad_status(self: _H) -> _Dict:
         self._snap_sync_primary()

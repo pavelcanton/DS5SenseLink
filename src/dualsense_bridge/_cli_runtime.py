@@ -495,6 +495,8 @@ async def start_tray_controller(
         msg = scrub_pii_text(tray.last_error or "unavailable")
         err(f"WARNING: System tray icon could not start ({msg}).")
         return None, None, bg_tasks
+    with contextlib.suppress(Exception):
+        engine.get_auto_chains().set_tray_notifier(tray.show_notification)
     return tray, asyncio.create_task(tray_refresh_loop(tray, engine, shutdown_event)), bg_tasks
 
 
@@ -546,6 +548,9 @@ async def teardown_serve(
     if tray_bg_tasks:
         pending.extend(list(tray_bg_tasks))
     cancelled = await cancel_tasks_deferred(pending, None)
+    if engine is not None and tray is not None:
+        with contextlib.suppress(Exception):
+            engine.get_auto_chains().set_tray_notifier(None)
     steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
     if tray is not None:
         tray_ref = tray

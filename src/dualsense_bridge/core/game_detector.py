@@ -398,10 +398,15 @@ class GameDetector:
         catalog: Sequence[GameMetadata] | None = None,
     ) -> None:
         self._probe = probe or WindowsProcessProbe()
+        self._last_foreground: ForegroundProcess | None = None
         resolved = _load_bundled_game_catalog() if catalog is None else catalog
         self._state: tuple[
             tuple[GameMetadata, ...], dict[str, GameMetadata], dict[str, GameMetadata]
         ] = self._build_state(resolved)
+
+    @property
+    def last_foreground(self) -> ForegroundProcess | None:
+        return self._last_foreground
 
     @staticmethod
     def _build_state(
@@ -427,10 +432,13 @@ class GameDetector:
         """Return (foreground_exe, matched GameMetadata or None)."""
         exe = self._probe.get_foreground_exe()
         if not isinstance(exe, str):
+            self._last_foreground = None
             return None, None
         cleaned = exe.strip().lower()
         if not cleaned:
+            self._last_foreground = None
             return None, None
+        self._last_foreground = ForegroundProcess(pid=0, exe_name=cleaned)
         return cleaned, self._state[1].get(cleaned)
 
     def detect_active_game_process(self) -> tuple[ForegroundProcess | None, GameMetadata | None]:
@@ -439,13 +447,19 @@ class GameDetector:
         if callable(get_proc):
             proc = get_proc()
             if not isinstance(proc, ForegroundProcess):
+                self._last_foreground = None
                 return None, None
             cleaned = proc.exe_name.strip().lower()
             if not cleaned or proc.pid <= 0:
+                self._last_foreground = None
                 return None, None
             norm = ForegroundProcess(pid=proc.pid, exe_name=cleaned)
+            self._last_foreground = norm
             return norm, self._state[1].get(cleaned)
         exe, game = self.detect_active_game()
         if exe is None:
+            self._last_foreground = None
             return None, None
-        return ForegroundProcess(pid=0, exe_name=exe), game
+        fg = ForegroundProcess(pid=0, exe_name=exe)
+        self._last_foreground = fg
+        return fg, game

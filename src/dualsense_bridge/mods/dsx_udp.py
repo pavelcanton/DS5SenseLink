@@ -18,7 +18,6 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from dualsense_bridge.mods._dsx_codec import (
-    _MAX_RECENT_ERROR_CHARS,
     FORBIDDEN_DSX_UDP_PORT,
     MAX_BASE64_AUDIO_CHARS,
     MAX_DSX_INSTRUCTIONS,
@@ -379,11 +378,8 @@ class DsxUdpServer:
             self._last_packet_ts = now_ts
             if not _is_loopback_peer(addr[0]):
                 self._packets_rejected += 1
-                peer_label = _format_peer(addr)
-                err_msg = scrub_windows_paths(
-                    f"Rejected non-loopback DSX UDP peer: {addr[0]}",
-                    max_len=_MAX_RECENT_ERROR_CHARS,
-                )
+                peer_label = "<non-loopback>"
+                err_msg = "Rejected non-loopback DSX UDP peer: <non-loopback>"
                 self._recent_events.appendleft({
                     "ts": now_ts, "peer": peer_label, "bytes": len(data),
                     "applied": 0, "blocked_opcodes": 0, "errors": [err_msg],

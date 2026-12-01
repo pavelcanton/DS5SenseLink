@@ -99,7 +99,10 @@ def _req_bool(name: str, val: object) -> bool:
 def _req_debounce(val: object) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"focus_debounce_s must be numeric, got {type(val).__name__}")
-    num = float(val)
+    try:
+        num = float(val)
+    except OverflowError as exc:
+        raise ValueError("focus_debounce_s numeric value exceeds float range") from exc
     if not math.isfinite(num) or not 0.0 <= num <= 10.0:
         raise ValueError(f"focus_debounce_s must be in [0.0, 10.0], got {val!r}")
     return num
@@ -110,7 +113,10 @@ def _req_now(now: float | None) -> float:
         return time.monotonic()
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise ValueError(f"now must be a finite numeric timestamp, got {type(now).__name__}")
-    ts = float(now)
+    try:
+        ts = float(now)
+    except OverflowError as exc:
+        raise ValueError("now numeric value exceeds float range") from exc
     if not math.isfinite(ts):
         raise ValueError(f"now must be finite, got {now!r}")
     return ts
@@ -512,8 +518,9 @@ class _ProcessFollowEngineMixin:
         if not need_profile and not need_follow:
             return False, False
         fg: ForegroundProcess | None = None
-        if need_follow:
-            fg, game = self._detector.detect_active_game_process()
+        detect_proc = getattr(self._detector, "detect_active_game_process", None)
+        if callable(detect_proc):
+            fg, game = detect_proc()
             exe: str | None = fg.exe_name if fg is not None else None
         else:
             exe, game = self._detector.detect_active_game()

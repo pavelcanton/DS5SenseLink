@@ -447,7 +447,7 @@ def probe_ds5_dongle_status(
         kind: DongleConnectionKind = "usb_or_dongle"
     elif bt_cnt > 0:
         kind = "bluetooth"
-    elif pico_bootsel or pico_usb:
+    elif pico_bootsel:
         kind = "pico_bootsel"
     else:
         kind = "none"
