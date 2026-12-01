@@ -21,6 +21,7 @@ import aiohttp
 import yarl
 from pydantic import ValidationError
 
+from dualsense_bridge import __version__
 from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_bytes,
     atomic_write_text,
@@ -38,10 +39,7 @@ from dualsense_bridge.core.game_detector import (
 )
 from dualsense_bridge.core.game_scanner import validate_safe_scan_dir
 from dualsense_bridge.data import load_json_resource
-from dualsense_bridge.mods.catalog import (
-    ModCatalogEntry,
-    sanitize_mod_id,
-)
+from dualsense_bridge.mods.catalog import ModCatalogEntry, sanitize_mod_id
 from dualsense_bridge.paths import default_catalogs_dir
 
 logger = logging.getLogger(__name__)
@@ -225,11 +223,11 @@ async def _default_https_fetcher(url: str, max_bytes: int) -> bytes:
     headers = {
         "Accept": "application/json",
         "Accept-Encoding": "identity",
-        "User-Agent": "DualSenseBridge-CatalogSync/0.5",
+        "User-Agent": f"DualSenseBridge-CatalogSync/{__version__}",
     }
     async with (
         aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session,
-        session.get(safe_url, allow_redirects=False) as resp,
+        session.get(safe_url, allow_redirects=False, auto_decompress=False) as resp,
     ):
         if resp.status != 200:
             name = pathlib.PurePosixPath(urlparse(safe_url).path).name

@@ -24,6 +24,7 @@ import aiohttp
 import pytest
 from pydantic import ValidationError
 
+from dualsense_bridge import __version__
 from dualsense_bridge import data as data_mod
 from dualsense_bridge.core import game_scanner as gs
 from dualsense_bridge.core._runtime import _fs_guard as fg
@@ -390,10 +391,11 @@ def test_r2_catalog_chunked_stream_cap_surrogate_guide_and_delete_game_hardening
     body, captured = _run_fetcher_with_chunks(monkeypatch, [b"a" * half, b"b" * half])
     assert len(body) == MAX_CATALOG_JSON_BYTES
     assert captured["get_kwargs"]["allow_redirects"] is False
+    assert captured["get_kwargs"]["auto_decompress"] is False
     assert captured["session_kwargs"]["trust_env"] is False
     hdrs = captured["session_kwargs"]["headers"]
     assert hdrs["Accept-Encoding"] == "identity"
-    assert hdrs["User-Agent"] == "DualSenseBridge-CatalogSync/0.5"
+    assert hdrs["User-Agent"] == f"DualSenseBridge-CatalogSync/{__version__}"
 
     with pytest.raises(ValueError, match="512 KiB"):
         _run_fetcher_with_chunks(

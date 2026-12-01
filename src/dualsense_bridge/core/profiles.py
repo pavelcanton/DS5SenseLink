@@ -203,7 +203,10 @@ def _validate_opt_finite_float(name: str, value: object) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be numeric or None, got {type(value).__name__}")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError("Numeric override value out of range") from exc
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite, got {value!r}")
     return val

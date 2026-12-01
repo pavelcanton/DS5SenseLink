@@ -473,7 +473,11 @@ def test_easy_status_zero_pii_dongle_conflicts_unknown_and_mod_suggestion(
 
             _assert_zero_pii_json(data)
             assert data["dongle"]["connection_kind"] == "pico_bootsel"
-            assert data["dongle"]["uf2_filename"] == "DS5Dongle.uf2"
+            assert data["dongle"]["uf2_filename"] == "ds5-bridge-v0.8.0.uf2"
+            assert (
+                data["dongle"]["uf2_url"]
+                == "https://github.com/awalol/DS5Dongle/releases/tag/v0.8.0"
+            )
             assert data["dongle"]["uf2_sha256"] == "a" * 64
             assert data["autostart_enabled"] is True
             assert data["conflicts"]["ready"] is False
