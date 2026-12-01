@@ -93,6 +93,12 @@ def _merge_synced_mod_with_bundled(
     for fld in _MERGED_MOD_OPTIONAL_FIELDS:
         if not getattr(synced, fld) and getattr(bundled, fld):
             updates[fld] = getattr(bundled, fld)
+    if (
+        not synced.pinned_sha256 and bundled.pinned_sha256
+        and synced.version == bundled.version and synced.asset_type == bundled.asset_type
+        and synced.release_api_url == bundled.release_api_url
+    ):
+        updates["pinned_sha256"] = bundled.pinned_sha256
     return synced.model_copy(update=updates) if updates else synced
 
 

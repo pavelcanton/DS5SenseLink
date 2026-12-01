@@ -985,3 +985,67 @@ def test_v063_judge_case_collision_catalog_bypass_blocked_and_uninstall_yield(
 
     asyncio.run(_run())
 
+
+@pytest.mark.unit
+def test_v063_synced_mod_inherits_bundled_pinned_sha256_on_same_release(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Pre-v0.6.3 synced_mods.json with pinned_sha256=None inherits bundled hash on exact match."""
+    bundled_dongle = ModCatalog().get("awalol_ds5dongle")
+    stale_synced = bundled_dongle.model_copy(update={"pinned_sha256": None}).model_dump(mode="json")
+    assert stale_synced["version"] == "v0.8.0"
+    assert stale_synced["pinned_sha256"] is None
+    (tmp_path / "synced_mods.json").write_text(json.dumps([stale_synced]), encoding="utf-8")
+
+    mgr = CatalogManager(catalogs_dir=tmp_path)
+    merged_cat = ModCatalog(mgr.mods)
+    merged_dongle = merged_cat.get("awalol_ds5dongle")
+    assert merged_dongle.pinned_sha256 == DONGLE_REAL_SHA256
+
+    with patch.object(
+        _easy_models,
+        "probe_ds5_dongle_status",
+        return_value=DongleProbeStatus(
+            connection_kind="pico_bootsel",
+            pico_bootsel_detected=True,
+            pico_usb_detected=True,
+        ),
+    ):
+        payload = _easy_models.build_dongle_payload(merged_cat)
+    assert payload["uf2_filename"] == DONGLE_REAL_UF2
+    assert payload["uf2_sha256"] == DONGLE_REAL_SHA256
+    assert payload["uf2_url"] == DONGLE_REAL_URL
+
+
+@pytest.mark.unit
+def test_v063_synced_mod_never_misapplies_or_overwrites_pinned_sha256(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Different version/URL/asset_type stays unpinned; explicit synced hash is never clobbered."""
+    bundled_dongle = ModCatalog().get("awalol_ds5dongle")
+    v090_api_url = "https://api.github.com/repos/awalol/DS5Dongle/releases/tags/v0.9.0"
+    cases: list[tuple[str, dict[str, Any], str | None]] = [
+        ("diff_version", {"version": "v0.9.0", "pinned_sha256": None}, None),
+        ("diff_url", {"release_api_url": v090_api_url, "pinned_sha256": None}, None),
+        ("diff_asset", {"asset_type": "zip", "pinned_sha256": None}, None),
+        ("explicit_sha", {"pinned_sha256": "a" * 64}, "a" * 64),
+    ]
+    for subdir, updates, expected_sha in cases:
+        cat_dir = tmp_path / subdir
+        cat_dir.mkdir()
+        synced_entry = bundled_dongle.model_copy(update=updates).model_dump(mode="json")
+        (cat_dir / "synced_mods.json").write_text(json.dumps([synced_entry]), encoding="utf-8")
+        mgr = CatalogManager(catalogs_dir=cat_dir)
+        merged_cat = ModCatalog(mgr.mods)
+        assert merged_cat.get("awalol_ds5dongle").pinned_sha256 == expected_sha
+        if expected_sha is None:
+            with patch.object(
+                _easy_models,
+                "probe_ds5_dongle_status",
+                return_value=DongleProbeStatus(
+                    connection_kind="pico_bootsel",
+                    pico_bootsel_detected=True,
+                    pico_usb_detected=True,
+                ),
+            ):
+                assert "uf2_sha256" not in _easy_models.build_dongle_payload(merged_cat)
