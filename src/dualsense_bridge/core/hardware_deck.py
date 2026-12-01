@@ -192,6 +192,11 @@ class HardwareControlDeck:
             raise TypeError("Chord callbacks must be callable or None")
         with self._lock:
             self._on_easy_mode, self._on_haptics_gain, self._on_bt_disc = cbs
+    def set_audio_controller(self, controller: AudioEndpointController) -> None:
+        if not isinstance(controller, AudioEndpointController):
+            raise TypeError(f"audio_controller invalid: {type(controller).__name__}")
+        with self._lock:
+            self._audio, self._st.sync_ts, self._st.audio_status = controller, None, None
     @property
     def config(self) -> HardwareDeckConfig:
         with self._lock:
@@ -207,10 +212,9 @@ class HardwareControlDeck:
         self, patch_or_config: HardwareDeckConfig | Mapping[str, Any]
     ) -> HardwareDeckConfig:
         with self._lock:
-            new_cfg = (
-                patch_or_config if isinstance(patch_or_config, HardwareDeckConfig)
-                else self._config.with_patch(patch_or_config)
-                if isinstance(patch_or_config, Mapping) else None)
+            p = patch_or_config
+            new_cfg = (p if isinstance(p, HardwareDeckConfig) else
+                       self._config.with_patch(p) if isinstance(p, Mapping) else None)
             if new_cfg is None:
                 raise ValueError(f"Invalid config update type: {type(patch_or_config).__name__}")
             was_on, self._config = self._config.enabled, new_cfg
@@ -406,11 +410,9 @@ class HardwareControlDeck:
             return DeckTickResult(
                 tuple(acc.fired), self._mute_led_locked(), edge, st.master_volume,
                 st.master_muted, st.mic_muted, acc.errors[-1] if acc.errors else None)
-    def process_input(
-        self, state: InputState, *, pid: int,
-        raw_report: bytes | bytearray | memoryview | None = None, now: float | None = None,
-        yield_active: bool = False,
-    ) -> DeckTickResult:
+    def process_input(self, state: InputState, *, pid: int,
+                      raw_report: bytes | bytearray | memoryview | None = None,
+                      now: float | None = None, yield_active: bool = False) -> DeckTickResult:
         if not isinstance(state, InputState):
             raise TypeError(f"state must be InputState, got {type(state).__name__}")
         exp_ts = _validate_explicit_ts(now)
@@ -420,11 +422,9 @@ class HardwareControlDeck:
             if yield_active:
                 self._clear_chords_locked()
                 self._st.mute_at, self._st.mute_long_fired = None, False
-                enabled, ops, sync, epoch, gen = (
-                    False, list[tuple[str, float]](), False, self._epoch, 0)
-            else:
-                enabled, ops, sync, epoch, gen = self._plan_tick_locked(
-                    state, edge, mute_down, exp_ts)
+                s = self._st
+                return DeckTickResult((), None, edge, s.master_volume, s.master_muted, s.mic_muted)
+            enabled, ops, sync, epoch, gen = self._plan_tick_locked(state, edge, mute_down, exp_ts)
             if not enabled:
                 s = self._st
                 return DeckTickResult((), None, edge, s.master_volume, s.master_muted, s.mic_muted)

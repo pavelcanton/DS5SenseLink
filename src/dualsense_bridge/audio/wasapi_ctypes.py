@@ -373,7 +373,7 @@ class Win32WasapiLoopbackCapture:
                     com_release(dev_addr)
                     raise
                 if desc.instance_id and not desc.is_dualsense:
-                    self._endpoint_name = desc.friendly_name or desc.endpoint_id
+                    self._endpoint_name = desc.friendly_name.strip() or "System Loopback Endpoint"
                     return dev_addr
                 com_release(dev_addr)
         for ep in enumerate_wasapi_render_endpoints():
@@ -384,7 +384,7 @@ class Win32WasapiLoopbackCapture:
                 alt_ptr = ctypes.c_void_p()
                 hr_alt = int(get_dev(enum_ptr, ep.endpoint_id, ctypes.byref(alt_ptr)))
                 if not _hr_failed(hr_alt) and alt_ptr.value:
-                    self._endpoint_name = ep.friendly_name or ep.endpoint_id
+                    self._endpoint_name = ep.friendly_name.strip() or "System Loopback Endpoint"
                     return int(alt_ptr.value)
                 com_release(int(alt_ptr.value) if alt_ptr.value else None)
         raise OSError("No non-DualSense render endpoint available for loopback (loop guard)")
@@ -653,7 +653,7 @@ class Win32WasapiDualSenseRender:
             hr_start = int(_vtable_func(client_ptr, 10, ctypes.c_long)(client_ptr))
             if _hr_failed(hr_start):
                 _raise_wasapi_hr("DualSense render Start", hr_start)
-            self._endpoint_name = ep.friendly_name or ep.endpoint_id
+            self._endpoint_name = ep.friendly_name.strip() or "DualSense 4-ch WASAPI"
             self._client, self._render, self._fmt = client_ptr, render_ptr, fmt
             self._event, self._period_frames, self._event_driven = render_evt, period, ev_mode
             self._buf_frames = buf_frames

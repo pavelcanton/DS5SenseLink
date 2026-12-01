@@ -243,21 +243,19 @@ class Fw2RuntimeCoordinator:
             (emit := bool(lb and lb.should_emit)) or changed or hb, changed or hb, emit, bt)
     def apply_output_overlays(self, cmd: OutputCommand) -> OutputCommand:
         with self._lock:
-            ov = self._ov
-            disarm, eco, eco_clr, eco_mpr, eco_lb, fuel, mute_led = (
-                ov.disarm, ov.eco, ov.eco_mpr_clear, ov.eco_mpr, ov.eco_lb, ov.fuel, ov.mute_led)
+            ov = replace(self._ov)
             rgb = (ov.rgb if ov.rgb and (self._led_effects.config.mode != "static"
                                          or self._led_effects.has_active_flash()) else None)
         upd: _Dict = {}
-        if disarm:
+        if ov.disarm:
             upd["left_trigger"] = upd["right_trigger"] = _OFF_TRIGGER
-        if eco:
-            if cmd.motor_power_reduction is None and eco_mpr is not None:
-                upd["motor_power_reduction"] = eco_mpr
-            upd["led_brightness"] = LedBrightness.LOW if eco_lb is None else eco_lb
-        elif eco_clr and cmd.motor_power_reduction is None:
+        if ov.eco:
+            if cmd.motor_power_reduction is None and ov.eco_mpr is not None:
+                upd["motor_power_reduction"] = ov.eco_mpr
+            upd["led_brightness"] = LedBrightness.LOW if ov.eco_lb is None else ov.eco_lb
+        elif ov.eco_mpr_clear and cmd.motor_power_reduction is None:
             upd["motor_power_reduction"] = 0
-        for k, v in (("player_leds", fuel), ("mute_led", mute_led), ("lightbar_rgb", rgb)):
+        for k, v in (("player_leds", ov.fuel), ("mute_led", ov.mute_led), ("lightbar_rgb", rgb)):
             if v is not None:
                 upd[k] = v
         return self._heartbeat.apply_overlay(replace(cmd, **upd) if upd else cmd)
@@ -278,8 +276,11 @@ class Fw2RuntimeCoordinator:
     def get_led_effects_status(self) -> _Dict: return self._led_effects.get_status()
     def trigger_mode_flash(self, mode_id: str, **kw: Any) -> _le.ModeFlashResult:
         return self._led_effects.trigger_mode_flash(mode_id, **kw)
-    def bind_p10_chords(self, **kw: Any) -> None:
-        self._hardware_deck.set_chord_callbacks(**kw)
+    def bind_p10_chords(self, **kw: Any) -> None: self._hardware_deck.set_chord_callbacks(**kw)
+    def set_audio_endpoint(self, controller: AudioEndpointController) -> None:
+        self._hardware_deck.set_audio_controller(controller)
+        with self._lock:
+            self._audio_endpoint = controller
     def get_dsu_status(self) -> _Dict:
         with self._lock:
             return self._dsu.get_status()
@@ -349,9 +350,8 @@ class Fw2RuntimeCoordinator:
     def update_led_effects_config(self, patch: Mapping[str, Any]) -> tuple[_Dict, bool]:
         st = self._led_effects.update_config(patch)
         with self._lock:
-            before = self._ov.rgb
-            if self._led_effects.config.mode == "static":
-                self._ov.rgb = None
+            before, self._ov.rgb = self._ov.rgb, (
+                None if self._led_effects.config.mode == "static" else self._ov.rgb)
             return st, self._ov.rgb != before
     def get_health_lab_summary(self) -> _Dict:
         m = self._health_bench.get_metrics()

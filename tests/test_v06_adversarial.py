@@ -624,7 +624,11 @@ def test_v06_chaos_easy_preset_feel_test_yield_r2_auto_chains_and_device_watcher
     tx.open()
     tm = TelemetryManager(forza_port=0, f1_port=0, beamng_port=0, codemasters_port=0)
     eng = DualSenseWorkbenchEngine(
-        tx, profile_dir=tmp_path / "chaos_prof", telemetry_manager=tm, os_build=26100
+        tx,
+        profile_dir=tmp_path / "chaos_prof",
+        telemetry_manager=tm,
+        os_build=26100,
+        explicit_mock=True,
     )
     tx.yield_checker = lambda: eng.is_yielding_hid
     easy = EasyPresetController(eng, feel_test_cooldown_s=0.005)

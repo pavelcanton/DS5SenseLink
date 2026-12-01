@@ -42,7 +42,10 @@ def _req_int(name: str, val: object, lo: int, hi: int) -> int:
 def _req_interval(val: object) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"min_bt_interval_s must be numeric, got {type(val).__name__}")
-    num = float(val)
+    try:
+        num = float(val)
+    except OverflowError as exc:
+        raise ValueError("min_bt_interval_s numeric value exceeds float range") from exc
     if not math.isfinite(num) or not 0.10 <= num <= 2.0:
         raise ValueError(f"min_bt_interval_s must be in [0.10, 2.0], got {val!r}")
     return num
@@ -53,7 +56,10 @@ def _req_now(now: float | None) -> float:
         return time.monotonic()
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise ValueError(f"now must be a finite numeric timestamp, got {type(now).__name__}")
-    ts = float(now)
+    try:
+        ts = float(now)
+    except OverflowError as exc:
+        raise ValueError("now numeric value exceeds float range") from exc
     if not math.isfinite(ts):
         raise ValueError(f"now must be finite, got {now!r}")
     return ts

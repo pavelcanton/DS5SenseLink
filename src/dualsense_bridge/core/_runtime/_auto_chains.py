@@ -8,11 +8,13 @@ import logging
 import pathlib
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 from dualsense_bridge.audio import _session_probe as _sp
+from dualsense_bridge.audio import endpoint_volume as _ep_vol
 from dualsense_bridge.core._runtime import _fs_guard as _fg
+from dualsense_bridge.core._runtime import _process_follow as _pf
 from dualsense_bridge.core._runtime._easy_preset import EasyPresetController
 from dualsense_bridge.core.win32_tray import get_autostart_enabled, set_autostart_enabled
 from dualsense_bridge.doctor import conflicts as _dc
@@ -75,25 +77,28 @@ def _sanitize_game_id(raw: object) -> str:
     if not cleaned or len(cleaned) > 64 or not all(c.isalnum() or c in "_-" for c in cleaned):
         raise ValueError(f"Invalid game_id: {raw!r}")
     return cleaned
-def _load_dismissed_file(path: pathlib.Path) -> set[str]:
-    out: set[str] = set()
+def _load_prefs_doc(path: pathlib.Path) -> dict[str, Any]:
     try:
         if (not path.exists() or _fg.has_symlink_or_mount_ancestor(path)
                 or _fg.is_symlink_or_reparse(path)):
-            return out
+            return {}
         raw = _fg.read_bounded_regular_text(path, max_bytes=_MAX_PREFS_BYTES)
         doc = _fg.loads_strict_json(raw)
+        return dict(doc) if isinstance(doc, dict) else {}
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        return out
-    items = doc.get("dismissed_mod_suggestions") if isinstance(doc, dict) else None
+        return {}
+def _extract_game_ids(doc: dict[str, Any], key: str) -> set[str]:
+    out: set[str] = set()
+    items = doc.get(key)
     for item in (items[:_MAX_DISMISSED_IDS] if isinstance(items, list) else ()):
         with contextlib.suppress(ValueError):
             out.add(_sanitize_game_id(item))
     return out
-def _save_dismissed_file(path: pathlib.Path, dismissed: set[str]) -> None:
-    body = json.dumps({"dismissed_mod_suggestions": sorted(dismissed)[:_MAX_DISMISSED_IDS]})
+def _save_prefs_field(path: pathlib.Path, key: str, values: list[str]) -> None:
+    doc = _load_prefs_doc(path)
+    doc[key] = values[:_MAX_DISMISSED_IDS]
     with contextlib.suppress(OSError, ValueError):
-        _fg.atomic_write_text(path, body)
+        _fg.atomic_write_text(path, json.dumps(doc))
 class AutoAutomationChains:
     """Zero-touch Plug-and-Play coordinator for P1-P4 & proactive P5 mod suggestions."""
     def __init__(
@@ -102,12 +107,14 @@ class AutoAutomationChains:
         session_lister: Callable[..., tuple[_sp.ActiveAudioSession, ...]] | None = None,
         conflict_probe: _dc.ConflictProbe | None = None,
         hid_enumerator: Callable[[], Sequence[DeviceInfo]] | None = None,
+        pid_alive_fn: Callable[[int], bool] | None = None,
         idle_pause_s: float = _IDLE_PAUSE_S, allow_mock: bool = False,
     ) -> None:
         self._engine, self._prefs_path, self._tray_notifier = engine, prefs_path, tray_notifier
         self._session_lister = session_lister or _sp.list_active_audio_sessions
         self._conflict_probe, self._hid_enumerator = (
             conflict_probe, hid_enumerator or enumerate_dualsense_hid_devices)
+        self._pid_alive_fn = pid_alive_fn
         self._idle_pause_s, self.allow_mock = max(1.0, float(idle_pause_s)), bool(allow_mock)
         self._lock = threading.Lock()
         self._haptics_auto_owned = self._manual_haptics_override = self._dsu_auto_started = False
@@ -115,9 +122,11 @@ class AutoAutomationChains:
         self._telemetry_auto_source: str | None = None
         self._last_sess_ts = self._last_t3_ts = self._last_conflict_ts = 0.0
         self._hotplug_wakeup, self._hijack_wakeup = threading.Event(), threading.Event()
+        self._hid_removal_pending = threading.Event()
         self._watchers: list[Any] = []
         self._notified_keys: set[str] = set()
-        self._dismissed_mod_suggestions = _load_dismissed_file(self._prefs_file())
+        self._dismissed_mod_suggestions = _extract_game_ids(
+            _load_prefs_doc(self._prefs_file()), "dismissed_mod_suggestions")
         self._cached_conflicts: _Dict = {"ready": True, "ok_count": 0, "warn_count": 0, "items": []}
         self._active_mod_suggestion: _Dict | None = None
     def _prefs_file(self) -> pathlib.Path:
@@ -181,15 +190,42 @@ class AutoAutomationChains:
             active_game, "executables", ())
         g_exes = frozenset(_low(e) for e in exes)
         return (
-            next((s for s in un if fg_pid is not None and s.pid == fg_pid), None)
+            next((s for s in un if fg_pid is not None and fg_pid > 0 and s.pid == fg_pid), None)
             or next((s for s in un if low and s.exe_name.lower() == low), None)
             or next((s for s in un if g_exes and s.exe_name.lower() in g_exes), None))
+    def _is_manual_loopback_pinned(self) -> bool:
+        get_pl = getattr(self._engine, "get_process_loopback_status", None)
+        if callable(get_pl):
+            with contextlib.suppress(Exception):
+                st = get_pl()
+                if isinstance(st, dict):
+                    return bool(st.get("auto_follow_manual_override", False))
+        return False
+    def _maybe_clear_stale_f7(self, active_game: Any) -> int | None:
+        with self._lock:
+            prev_pid = self._last_f7_pid
+        if prev_pid is None:
+            return None
+        alive_fn = self._pid_alive_fn or _pf.is_win32_pid_alive
+        if alive_fn(prev_pid) and (
+            active_game is not None
+            or any(s.pid == prev_pid for s in self._session_lister(min_peak=0.0))
+        ):
+            return prev_pid
+        with self._lock:
+            if self._last_f7_pid != prev_pid:
+                return self._last_f7_pid
+            self._last_f7_pid = None
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            self._engine.configure_process_loopback(None, _from_auto_follow=True)
+        return None
     def evaluate_p2_audio_session(
         self, *, active_game: Any, fg_pid: int | None, fg_exe: str | None,
         yield_active: bool, is_mock: bool, now: float, auto_adapt: bool = True,
     ) -> int | None:
         if (not auto_adapt or yield_active or self._skip_mock(is_mock)
-                or not self._engine._live_haptics.get_status().running):
+                or not self._engine._live_haptics.get_status().running
+                or self._is_manual_loopback_pinned()):
             return None
         with self._lock:
             if self._manual_haptics_override:
@@ -200,13 +236,14 @@ class AutoAutomationChains:
         chosen = self._pick_session(self._session_lister(min_peak=0.005),
                                     fg_pid=fg_pid, fg_exe=fg_exe, active_game=active_game)
         if chosen is None:
-            return None
+            return self._maybe_clear_stale_f7(active_game)
         with self._lock:
             if chosen.pid == self._last_f7_pid:
                 return chosen.pid
             self._last_f7_pid = chosen.pid
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            self._engine.configure_process_loopback(chosen.pid, include_tree=True)
+            self._engine.configure_process_loopback(
+                chosen.pid, include_tree=True, _from_auto_follow=True)
         return chosen.pid
     @staticmethod
     def should_promote_bt_to_usb(current_mode: str, hid_devices: Sequence[DeviceInfo]) -> bool:
@@ -305,16 +342,37 @@ class AutoAutomationChains:
             self._dismissed_mod_suggestions.add(gid)
             if self._active_mod_suggestion and self._active_mod_suggestion.get("game_id") == gid:
                 self._active_mod_suggestion = None
-            _save_dismissed_file(self._prefs_file(), self._dismissed_mod_suggestions)
+            _save_prefs_field(
+                self._prefs_file(), "dismissed_mod_suggestions",
+                sorted(self._dismissed_mod_suggestions))
         return True
     def get_dismissed_mod_suggestions(self) -> frozenset[str]:
         with self._lock:
             return frozenset(self._dismissed_mod_suggestions)
+    def get_persisted_direct_hid_yield_games(self) -> frozenset[str]:
+        """Read persisted Direct-HID yield game IDs from easy_prefs.json (read-only)."""
+        with self._lock:
+            path = self._prefs_file()
+        return frozenset(_extract_game_ids(_load_prefs_doc(path), "direct_hid_yield_games"))
+    def persist_direct_hid_yield_games(self, games: Collection[str]) -> None:
+        """Atomically persist direct_hid_yield_games into easy_prefs.json preserving other keys."""
+        cleaned: set[str] = set()
+        for raw in games:
+            text = str(raw).strip().lower()
+            if text:
+                with contextlib.suppress(ValueError):
+                    cleaned.add(_sanitize_game_id(text))
+        with self._lock:
+            _save_prefs_field(self._prefs_file(), "direct_hid_yield_games", sorted(cleaned))
+    def _on_device_event(self, event: str) -> None:
+        if event == "hid_removal":
+            self._hid_removal_pending.set()
+        self._hotplug_wakeup.set()
     def start_watchers(self) -> None:
         with self._lock:
             if not self._watchers:
                 dw, hw = DeviceArrivalWatcher(), _sp.DefaultAudioHijackWatcher()
-                dw.start(lambda _ev: self._hotplug_wakeup.set())
+                dw.start(self._on_device_event)
                 hw.start(lambda _k: self._hijack_wakeup.set())
                 self._watchers = [dw, hw]
     def stop_watchers(self) -> None:
@@ -331,12 +389,46 @@ def ensure_pnp_controllers(host: Any) -> tuple[EasyPresetController, AutoAutomat
 def on_engine_start(host: Any) -> None:
     if not getattr(host, "_explicit_mock", False) and not getattr(host, "is_mock", False):
         ensure_pnp_controllers(host)[1].start_watchers()
+def on_hotplug_connected(host: Any) -> None:
+    """Start watchers, trigger hijack re-check, and upgrade mock audio endpoint on HW arrival."""
+    if (getattr(host, "_stopping", False) or getattr(host, "_explicit_mock", False)
+            or getattr(host, "is_mock", False)):
+        return
+    chains = ensure_pnp_controllers(host)[1]
+    chains.start_watchers()
+    chains._hijack_wakeup.set()
+    fw2 = getattr(host, "_fw2", None)
+    ep = getattr(fw2, "_audio_endpoint", None) if fw2 is not None else None
+    if (fw2 is not None and not getattr(host, "_custom_ep", False)
+            and isinstance(ep, _ep_vol.MockAudioEndpointController)):
+        with contextlib.suppress(OSError, RuntimeError):
+            fw2.set_audio_endpoint(_ep_vol.create_default_audio_endpoint_controller())
 def on_engine_stop(host: Any) -> None:
     if (chains := getattr(host, "_auto_chains", None)) is not None:
         chains.stop_watchers()
+def _check_yield_unplug_sync(host: Any, chains: AutoAutomationChains) -> None:
+    tx = host._transport
+    cur_path = (getattr(getattr(tx, "device_info", None), "path", "") or "").lower()
+    if not cur_path or not tx.is_connected:
+        return
+    try:
+        devs = chains._hid_enumerator()
+    except (OSError, RuntimeError):
+        return
+    if any((d.path or "").lower() == cur_path for d in devs):
+        return
+    with host._flush_lock:
+        if host._transport is tx and tx.is_connected:
+            with contextlib.suppress(OSError, RuntimeError):
+                tx.close()
 async def _handle_hotplug_signal(host: Any, chains: AutoAutomationChains, now: float) -> None:
     chains._hotplug_wakeup.clear()
+    hid_removed = chains._hid_removal_pending.is_set()
+    chains._hid_removal_pending.clear()
     host._last_discovery_monotonic = 0.0
+    if (hid_removed and host._policy.yield_active and not host.is_mock
+            and host._transport.is_connected):
+        await asyncio.to_thread(_check_yield_unplug_sync, host, chains)
     mode = host._policy.effective_connection_mode(host._transport)
     if (host._transport.is_connected and mode == "bluetooth"
             and chains.should_promote_bt_to_usb(
@@ -361,6 +453,12 @@ async def on_engine_tick(host: Any, detect_counter: int) -> None:
         return
     st, pol, fg = easy.get_state(), host._policy, getattr(host._detector, "last_foreground", None)
     fg_exe, last_rx = getattr(fg, "exe_name", None), host._last_input_rx_monotonic
+    raw_pid = getattr(fg, "pid", None)
+    fg_pid = (
+        raw_pid
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+        else None
+    )
     await asyncio.to_thread(
         chains.evaluate_p1_haptics, active_game=pol.active_game, yield_active=pol.yield_active,
         is_mock=is_mock, connected=host._transport.is_connected,
@@ -368,11 +466,11 @@ async def on_engine_tick(host: Any, detect_counter: int) -> None:
         eco_active=(st.preset == "eco"))
     await asyncio.to_thread(
         chains.evaluate_p2_audio_session, active_game=pol.active_game, fg_exe=fg_exe,
-        fg_pid=getattr(fg, "pid", None), yield_active=pol.yield_active, is_mock=is_mock,
+        fg_pid=fg_pid, yield_active=pol.yield_active, is_mock=is_mock,
         now=now, auto_adapt=st.auto_adapt)
     await chains.evaluate_p3_telemetry_and_dsu(
         active_game=pol.active_game, fg_exe=fg_exe, auto_adapt=st.auto_adapt)
 __all__ = [
     "EMULATOR_EXES", "AutoAutomationChains", "ensure_pnp_controllers", "get_autostart_enabled",
     "is_emulator_active", "on_engine_start", "on_engine_stop", "on_engine_tick",
-    "resolve_telemetry_source", "set_autostart_enabled"]
+    "on_hotplug_connected", "resolve_telemetry_source", "set_autostart_enabled"]

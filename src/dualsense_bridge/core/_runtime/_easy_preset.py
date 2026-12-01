@@ -94,9 +94,15 @@ def scale_trigger_effect(effect: TriggerEffect, strength_pct: int) -> TriggerEff
 def _validate_now(now: float | None, clock: Callable[[], float]) -> float:
     if now is None:
         return float(clock())
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise ValueError(f"now must be finite numeric or None, got {now!r}")
-    return float(now)
+    try:
+        ts = float(now)
+    except OverflowError as exc:
+        raise ValueError("now numeric value exceeds float range") from exc
+    if not math.isfinite(ts):
+        raise ValueError(f"now must be finite numeric or None, got {now!r}")
+    return ts
 class EasyPresetController:
     """Thread-safe atomic controller for Simple-mode Feel presets, sliders, and Feel Test."""
     def __init__(
@@ -107,6 +113,8 @@ class EasyPresetController:
         self._feel_cooldown_s = max(0.0, float(feel_test_cooldown_s))
         self._lock, self._state, self._last_feel_ts = threading.Lock(), EasyModeState(), -1e9
         self._pending_r2: tuple[TriggerEffect, str] | None = None
+        self._pending_auto_adapt: bool | None = None
+        self._vcm_tap_busy: bool = False
         if callable(bind := getattr(getattr(engine, "_fw2", None), "bind_p10_chords", None)):
             bind(on_cycle_easy_mode=self.cycle_preset,
                  on_adjust_haptics=self.adjust_haptics_strength)
@@ -116,7 +124,9 @@ class EasyPresetController:
     def get_status(self) -> dict[str, object]:
         with self._lock:
             data = self._state.to_dict()
-            data["r2_deferred"] = self._pending_r2 is not None
+            data["r2_deferred"] = (
+                self._pending_r2 is not None or self._pending_auto_adapt is not None
+            )
             return data
     def _current_r2(self) -> int:
         return int(getattr(getattr(self._engine, "_latest_input", None), "r2", 0))
@@ -134,9 +144,20 @@ class EasyPresetController:
                 {"enabled": True, "auto_eco_throttle_enabled": True}
                 if spec.eco else {"auto_eco_throttle_enabled": False})
             self._engine.update_power_guardian_config(pg)
+    def _apply_auto_adapt(self, enabled: bool, *, r2: int) -> bool:
+        if not enabled and r2 >= _R2_MID_PULL_THRESHOLD:
+            with self._lock:
+                self._pending_auto_adapt = False
+            return True
+        with self._lock:
+            self._pending_auto_adapt = None
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            self._engine.set_auto_profile_enabled(enabled)
+        return False
     def _apply_triggers_and_led(
         self, st: EasyModeState, spec: _PresetSpec,
         *, yield_active: bool, r2: int, now: float | None, flash_mode: bool = True,
+        sync_adapt: bool = True,
     ) -> bool:
         left_eff = scale_trigger_effect(spec.left, st.trigger_strength_pct)
         right_eff = scale_trigger_effect(spec.right, st.trigger_strength_pct)
@@ -145,9 +166,10 @@ class EasyPresetController:
             self._pending_r2 = (right_eff, label) if r2_def else None
         if yield_active:
             return r2_def
+        adapt_def = False
         if st.preset == "auto":
-            with contextlib.suppress(OSError, RuntimeError, ValueError):
-                self._engine.set_auto_profile_enabled(st.auto_adapt)
+            if sync_adapt:
+                adapt_def = self._apply_auto_adapt(st.auto_adapt, r2=r2)
             if not r2_def:
                 with contextlib.suppress(OSError, RuntimeError):
                     self._engine.clear_manual_override(now=now)
@@ -159,7 +181,32 @@ class EasyPresetController:
                 self._engine.apply_manual_command(cmd, label=label, now=now)
         if flash_mode:
             self._trigger_mode_flash(st.preset, yield_active=yield_active, r2=r2)
-        return r2_def
+        return bool(r2_def or adapt_def)
+    def _schedule_vcm_tap(self) -> None:
+        if getattr(self._engine, "is_mock", False):
+            if getattr(self._engine, "_explicit_mock", False):
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    self._engine.run_channel_test("vcm_both", duration_ms=60, gain=0.22)
+            return
+        with self._lock:
+            if self._vcm_tap_busy:
+                return
+            self._vcm_tap_busy = True
+
+        def _worker() -> None:
+            try:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    self._engine.run_channel_test("vcm_both", duration_ms=60, gain=0.22)
+            finally:
+                with self._lock:
+                    self._vcm_tap_busy = False
+
+        try:
+            threading.Thread(target=_worker, name="dualsense-vcm-tap", daemon=True).start()
+        except BaseException:
+            with self._lock:
+                self._vcm_tap_busy = False
+            raise
     def _trigger_mode_flash(self, preset: EasyPresetId, *, yield_active: bool, r2: int) -> None:
         if yield_active or r2 >= _R2_MID_PULL_THRESHOLD:
             return
@@ -167,23 +214,28 @@ class EasyPresetController:
         if callable(flash := getattr(led, "trigger_mode_flash", None)):
             with contextlib.suppress(Exception):
                 flash(preset, yield_active=yield_active, r2=r2,
-                      vcm_tap_cb=lambda: self._engine.run_channel_test(
-                          "vcm_both", duration_ms=60, gain=0.22))
+                      vcm_tap_cb=self._schedule_vcm_tap)
     def poll_pending_release(self, *, now: float | None = None) -> bool:
-        """Apply deferred R2 trigger swap once user releases R2 below 16 and not yielding."""
+        """Apply deferred R2 trigger swap & auto_adapt disable once R2 < 16 and not yielding."""
         if self._is_yield_active() or self._current_r2() >= _R2_MID_PULL_THRESHOLD:
             return False
         with self._lock:
-            if (pending := self._pending_r2) is None:
+            pending, pend_adapt = self._pending_r2, self._pending_auto_adapt
+            if pending is None and pend_adapt is None:
                 return False
-            self._pending_r2, st = None, self._state
-        eff, label = pending
-        with contextlib.suppress(OSError, RuntimeError):
-            if st.preset == "auto":
-                self._engine.clear_manual_override(now=now)
-            else:
-                self._engine.apply_manual_command(
-                    OutputCommand(right_trigger=eff), label=label, now=now)
+            self._pending_r2 = self._pending_auto_adapt = None
+            st = self._state
+        if pend_adapt is not None:
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                self._engine.set_auto_profile_enabled(pend_adapt)
+        if pending is not None:
+            eff, label = pending
+            with contextlib.suppress(OSError, RuntimeError):
+                if st.preset == "auto":
+                    self._engine.clear_manual_override(now=now)
+                else:
+                    self._engine.apply_manual_command(
+                        OutputCommand(right_trigger=eff), label=label, now=now)
         return True
     def apply_preset(
         self, preset: EasyPresetId | None = None, *, trigger_strength_pct: int | None = None,
@@ -204,15 +256,15 @@ class EasyPresetController:
                 auto_adapt=(cur.auto_adapt if auto_adapt is None
                             else _require_bool("auto_adapt", auto_adapt)))
             self._state = nxt
-        spec = _PRESET_SPECS[nxt.preset]
-        if auto_adapt is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                self._engine.set_auto_profile_enabled(nxt.auto_adapt)
+        spec, r2 = _PRESET_SPECS[nxt.preset], self._current_r2()
+        adapt_def = (
+            self._apply_auto_adapt(nxt.auto_adapt, r2=r2) if auto_adapt is not None else False
+        )
         self._apply_haptics_and_eco(nxt, spec)
         r2_def = self._apply_triggers_and_led(
-            nxt, spec, yield_active=self._is_yield_active(), r2=self._current_r2(), now=now,
-            flash_mode=(preset is not None))
-        return nxt.to_dict() | {"r2_deferred": r2_def}
+            nxt, spec, yield_active=self._is_yield_active(), r2=r2, now=now,
+            flash_mode=(preset is not None), sync_adapt=(auto_adapt is None))
+        return nxt.to_dict() | {"r2_deferred": bool(r2_def or adapt_def)}
     def cycle_preset(self, delta: int = 1, *, now: float | None = None) -> dict[str, object]:
         idx = EASY_PRESET_ORDER.index(self.get_state().preset)
         nxt = EASY_PRESET_ORDER[(idx + (1 if delta >= 0 else -1)) % len(EASY_PRESET_ORDER)]
@@ -222,11 +274,22 @@ class EasyPresetController:
     ) -> dict[str, object]:
         nxt = max(0, min(100, self.get_state().haptics_strength_pct + int(delta_pct)))
         return self.apply_preset(haptics_strength_pct=nxt, now=now)
+    def _transport_hw_state(self) -> tuple[bool, bool, bool]:
+        tx = getattr(self._engine, "_transport", None)
+        return (
+            bool(getattr(tx, "is_connected", False)),
+            bool(getattr(self._engine, "is_mock", False)),
+            bool(getattr(self._engine, "_explicit_mock", False)),
+        )
     def run_feel_test(self, *, now: float | None = None) -> dict[str, object]:
-        """Fire a guarded short tactile preview pulse (1.0s cooldown, yield & r2>=16 blocked)."""
+        """Fire a guarded short tactile preview pulse (1.0s cooldown, Standby, yield & r2>=16)."""
         ts = _validate_now(now, self._clock)
         if self._is_yield_active():
             return {"ok": False, "triggered": False, "reason": "yield_active"}
+        connected, is_mock, explicit_mock = self._transport_hw_state()
+        if not connected or (is_mock and not explicit_mock):
+            return {"ok": False, "triggered": False, "reason": "no_controller",
+                    "preset": self.get_state().preset}
         if self._current_r2() >= _R2_MID_PULL_THRESHOLD:
             return {"ok": False, "triggered": False, "reason": "r2_pressed"}
         with self._lock:
@@ -234,8 +297,16 @@ class EasyPresetController:
                 return {"ok": False, "triggered": False, "reason": "cooldown"}
             self._last_feel_ts, st = ts, self._state
         gain = max(0.15, min(0.85, (st.haptics_strength_pct / 100.0) * 0.7))
-        with contextlib.suppress(OSError, RuntimeError, ValueError):
-            self._engine.run_channel_test("vcm_both", duration_ms=160, gain=gain)
+        res: Any = None
+        try:
+            res = self._engine.run_channel_test("vcm_both", duration_ms=160, gain=gain)
+        except (OSError, RuntimeError, ValueError):
+            if not is_mock:
+                return {"ok": False, "triggered": False, "reason": "unavailable",
+                        "preset": st.preset}
+        if not is_mock and isinstance(res, dict) and res.get("played") is False:
+            reason = str(res.get("reason") or "unavailable")
+            return {"ok": False, "triggered": False, "reason": reason, "preset": st.preset}
         return {"ok": True, "triggered": True, "reason": "ok", "preset": st.preset}
 def plan_p10_chords(
     st: Any, state: InputState, edge: EdgeTelemetryState, mute_down: bool,

@@ -89,11 +89,9 @@ class DualSenseWorkbenchEngine(
         self._telemetry = telemetry_manager or TelemetryManager(
             on_frame=self._handle_telemetry_frame
         )
-        ep_ctrl = audio_endpoint_controller or (
-            _ep_vol.MockAudioEndpointController()
-            if (explicit_mock or isinstance(transport, MockDualSenseTransport))
-            else _ep_vol.create_default_audio_endpoint_controller()
-        )
+        self._custom_ep = (ep := audio_endpoint_controller) is not None
+        ep_ctrl = ep or (_ep_vol.MockAudioEndpointController() if (explicit_mock or self.is_mock)
+                         else _ep_vol.create_default_audio_endpoint_controller())
         self._fw2 = Fw2RuntimeCoordinator(
             ep_ctrl, on_cycle_profile=self._cycle_profile_cb,
             on_toggle_live_haptics=self._toggle_live_haptics_cb,
