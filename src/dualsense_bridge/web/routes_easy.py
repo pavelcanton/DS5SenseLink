@@ -38,14 +38,11 @@ APP_UNKNOWN_TRACKER_KEY: web.AppKey[_em.UnknownGameTracker] = web.AppKey(
 def _resolve_status_conflicts(
     engine: Any, chains: AutoAutomationChains, mgr: CatalogManager
 ) -> dict[str, object]:
-    raw = chains.get_cached_conflicts()
-    if (
-        not engine.is_mock
-        and not raw.get("items")
-        and raw.get("ok_count", 0) == 0
-        and raw.get("warn_count", 0) == 0
-    ):
-        raw = chains.evaluate_debounced_conflicts(now=time.monotonic(), catalog_games=mgr.games)
+    raw = (
+        chains.evaluate_debounced_conflicts(now=time.monotonic(), catalog_games=mgr.games)
+        if not engine.is_mock
+        else chains.get_cached_conflicts()
+    )
     return _em.format_conflicts(raw, mgr.games)
 
 
@@ -249,7 +246,7 @@ async def _run_smart_install(
 ) -> dict[str, object]:
     inst_rows = await asyncio.to_thread(inst.list_installed)
     already_installed = any(r.get("mod_id") == entry.id for r in inst_rows)
-    if already_installed and (req.update or entry.tier == "github_release"):
+    if already_installed and req.update and entry.tier == "github_release":
         rec = await inst.atomic_update_mod(
             entry.id, dl, target_game_dir=target_dir, catalog=cat
         )
@@ -260,7 +257,11 @@ async def _run_smart_install(
             raise ValueError("NexusMods mod must be staged via .zip drop-in before installing")
         await dl.download_mod(entry.id)
     if already_installed:
-        await asyncio.to_thread(inst.uninstall_mod, entry.id)
+        rec = await inst.atomic_reinstall_staged_zip(
+            entry.id, target_dir,
+            game_id=req.game_id, expected_zip_sha256=entry.pinned_sha256, catalog=cat,
+        )
+        return rec.to_public_dict()
     rec = await asyncio.to_thread(
         inst.install_staged_zip,
         entry.id, target_dir, game_id=req.game_id, expected_zip_sha256=entry.pinned_sha256,
@@ -288,7 +289,8 @@ async def _handle_mods_smart_install(request: web.Request) -> web.Response:
         pub = await _run_smart_install(entry, req, tdir, dl, inst, cat)
         yield_on = entry.bridge_mode == "direct_hid_yield"
         if yield_on:
-            await asyncio.to_thread(engine.toggle_direct_hid_yield_game, req.game_id, True)
+            snap = await asyncio.to_thread(engine.toggle_direct_hid_yield_game, req.game_id, True)
+            await asyncio.to_thread(_rm.persist_direct_hid_yield_games, engine, snap)
     except (KeyError, FileNotFoundError) as exc:
         return _hu.error_response_for(exc, status=404)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
@@ -351,6 +353,7 @@ def register_easy_routes(app: web.Application) -> None:
     app.router.add_post("/api/mods/smart-install", _handle_mods_smart_install)
     app.router.add_get("/api/mods/health", _handle_mods_health)
     app.router.add_get("/api/mods/updates", _handle_mods_updates)
+    _rm.seed_direct_hid_yield_games(app)
 
 
 __all__ = ["APP_UNKNOWN_TRACKER_KEY", "register_easy_routes"]

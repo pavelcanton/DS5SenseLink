@@ -15,6 +15,7 @@ from typing import Any
 
 from dualsense_bridge.mods._fs_safe import _is_symlink_or_junction, scrub_windows_paths
 from dualsense_bridge.mods.catalog import is_windows_reserved_name
+from dualsense_bridge.paths import APP_DATA_DIR_NAME, user_data_dir
 
 _WIN_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
 _MAX_ZIP_PATH_DEPTH: int = 32
@@ -215,13 +216,16 @@ def _get_protected_roots(extra_blocked_roots: Sequence[pathlib.Path] = ()) -> li
     local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
     if local_appdata:
         la_path = pathlib.Path(local_appdata)
-        for sub in ("Programs", "Microsoft", "Packages"):
+        for sub in ("Programs", "Microsoft", "Packages", APP_DATA_DIR_NAME):
             roots.append(la_path / sub)
     userprofile = os.environ.get("USERPROFILE", "").strip()
     if userprofile:
         up_path = pathlib.Path(userprofile)
         for sub in (".ssh", "Desktop", "Documents", "Downloads"):
             roots.append(up_path / sub)
+        roots.append(up_path / "AppData" / "LocalLow")
+    with contextlib.suppress(ValueError, OSError):
+        roots.append(user_data_dir(create=False))
     roots.extend(extra_blocked_roots)
     return roots
 

@@ -1260,7 +1260,11 @@ class ModInstaller:
             entry = catalog.get(safe_id)
         except (KeyError, ValueError):
             return
-        if entry.requires_manual_exec or entry.asset_type.lower() != "zip":
+        if (
+            entry.bridge_mode == "hardware_dongle"
+            or entry.requires_manual_exec
+            or entry.asset_type.lower() != "zip"
+        ):
             raise ValueError(
                 f"Mod {safe_id!r} requires manual installation; automatic update disabled."
             )
@@ -1503,6 +1507,96 @@ class ModInstaller:
                     expected_zip_sha256=staged.sha256, _update_tx_token=tx_token,
                 )
                 if not hmac.compare_digest(installed.zip_sha256, staged.sha256.lower()):
+                    self._uncommit_update_tx(tx_token)
+                    raise ValueError(f"Installed ZIP SHA-256 mismatch for mod {safe_id!r}")
+                return installed
+            except BaseException:
+                tx_cleanup_ok = await self._shielded_restore_update(
+                    safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token=tx_token
+                )
+                raise
+            finally:
+                if tx_cleanup_ok:
+                    self._clear_update_tx_state(safe_id, tx_token)
+                    await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
+
+    def _verify_zip_stream_bounds(
+        self, zf: zipfile.ZipFile, members: Sequence[tuple[zipfile.ZipInfo, pathlib.Path]]
+    ) -> None:
+        actual_total = 0
+        for info, _rel in members:
+            member_bytes = 0
+            with zf.open(info, "r") as src_stream:
+                while chunk := src_stream.read(65_536):
+                    member_bytes += len(chunk)
+                    actual_total += len(chunk)
+                    if actual_total > self._max_uncompressed_bytes:
+                        raise ValueError(
+                            "ZIP archive exceeded actual decompressed size cap (zip-bomb)"
+                        )
+                    if member_bytes > info.file_size:
+                        raise ValueError(
+                            "ZIP member decompressed bytes exceeded declared header size (zip-bomb)"
+                        )
+
+    def _prevalidate_staged_zip_for_reinstall(
+        self,
+        safe_id: str,
+        game_dir: pathlib.Path,
+        expected_zip_sha256: str | None,
+        catalog: ModCatalog | None,
+    ) -> str:
+        self._assert_auto_updatable(safe_id, catalog)
+        with self._lock, get_mod_stage_lock(safe_id):
+            target_root = validate_safe_game_dir(
+                game_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
+            )
+            zip_path, expected_sha = self._resolve_staged_zip_and_sha(safe_id)
+            if expected_zip_sha256 is not None:
+                pinned = expected_zip_sha256.strip().lower()
+                if expected_sha is not None and not hmac.compare_digest(expected_sha, pinned):
+                    raise ValueError(f"Staged ZIP SHA-256 mismatch for mod {safe_id!r}")
+                expected_sha = pinned
+            with (
+                _open_verified_zip_handle(zip_path, expected_sha, safe_id) as (zip_fh, zip_sha),
+                zipfile.ZipFile(zip_fh, "r") as zf,
+            ):
+                members = inspect_zip_members(
+                    zf, target_root, max_uncompressed_bytes=self._max_uncompressed_bytes
+                )
+                self._verify_zip_stream_bounds(zf, members)
+                return zip_sha
+
+    async def atomic_reinstall_staged_zip(
+        self,
+        mod_id: str,
+        game_dir: pathlib.Path,
+        *,
+        version: str | None = None,
+        game_id: str = "",
+        expected_zip_sha256: str | None = None,
+        catalog: ModCatalog | None = None,
+    ) -> InstalledModRecord:
+        """Atomically reinstall or update an installed mod from a staged .zip with rollback."""
+        safe_id = sanitize_mod_id(mod_id)
+        async with self._get_update_lock(safe_id):
+            validated_sha = await asyncio.to_thread(
+                self._prevalidate_staged_zip_for_reinstall,
+                safe_id, game_dir, expected_zip_sha256, catalog,
+            )
+            target_root, tx_dir, snap_rels, had_staging, old_gid, tx_token = (
+                await asyncio.to_thread(
+                    self._snapshot_and_uninstall_for_update, safe_id, game_dir, catalog
+                )
+            )
+            tx_cleanup_ok = True
+            try:
+                installed = await asyncio.to_thread(
+                    self.install_staged_zip,
+                    safe_id, target_root, version=version, game_id=game_id or old_gid,
+                    expected_zip_sha256=validated_sha, _update_tx_token=tx_token,
+                )
+                if not hmac.compare_digest(installed.zip_sha256, validated_sha):
                     self._uncommit_update_tx(tx_token)
                     raise ValueError(f"Installed ZIP SHA-256 mismatch for mod {safe_id!r}")
                 return installed
