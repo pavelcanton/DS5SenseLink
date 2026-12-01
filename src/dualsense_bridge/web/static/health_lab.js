@@ -3,16 +3,15 @@
 
 (function () {
   const $ = (id) => document.getElementById(id);
-  const DSU_DEFAULT_PORT = 26760;
-  const DSU_FORBIDDEN_PORT = 3240;
+  const DSU_DEFAULT_PORT = 26760, DSU_FORBIDDEN_PORT = 3240;
+  const BENCH_BTN_IDS = new Set(["btn-health-off", "btn-health-l2", "btn-health-r2", "btn-health-both", "btn-health-rl", "btn-health-rr"]);
+  const BENCH_DEFAULT_MSG = "Выберите тест триггера или вибромотора; Off (0x05) немедленно снимает нагрузку.";
+  const BENCH_STANDBY_MSG = "Режим ожидания DualSense: подключите контроллер (или включите Mock-симулятор) для теста актуаторов.";
 
-  let lastHealth = null;
-  let lastInput = null;
-  let lastDsuStatus = null;
-  let dsuPortDirty = false;
-  let dsuEditGen = 0;
-  let dsuInFlight = 0;
-  let lastCanvasKey = "";
+  let lastHealth = null, lastInput = null, lastDsuStatus = null, lastCanvasKey = "";
+  let dsuPortDirty = false, dsuEditGen = 0, dsuInFlight = 0, benchWasLocked = false;
+  const isStandbyMode = () => Boolean(window.DSB && typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot));
+  const isBenchLocked = () => Boolean(isStandbyMode() || (window.DSB && window.DSB.lastSnapshot && window.DSB.lastSnapshot.connected === false && !window.DSB.lastSnapshot.is_mock));
 
   const unwrap = (res, key) => (res && typeof res === "object" && key in res ? res[key] : res);
   const finiteNum = (val, fallback = 0) => {
@@ -141,9 +140,28 @@
     if (a) window.DSB.setText($("dsu-m-accel"), `X ${finiteNum(a[0]).toFixed(2)} · Y ${finiteNum(a[1]).toFixed(2)} · Z ${finiteNum(a[2]).toFixed(2)} g`);
   }
 
+  function syncBenchStandbyUi() {
+    const locked = isBenchLocked();
+    if (!locked && !benchWasLocked) return;
+    BENCH_BTN_IDS.forEach((id) => {
+      const btn = $(id);
+      if (!btn) return;
+      if (locked) { btn.disabled = true; window.DSB.setAttr(btn, "title", "Недоступно в режиме ожидания: подключите DualSense"); }
+      else if (benchWasLocked) { btn.disabled = false; btn.removeAttribute("title"); }
+    });
+    const stEl = $("health-bench-status");
+    if (stEl) {
+      if (locked) window.DSB.setText(stEl, BENCH_STANDBY_MSG);
+      else if (benchWasLocked && stEl.textContent === BENCH_STANDBY_MSG) window.DSB.setText(stEl, BENCH_DEFAULT_MSG);
+    }
+    benchWasLocked = locked;
+  }
+
   function renderHealthLab(raw) {
-    const hl = unwrap(raw, "health_lab");
-    if (!hl || typeof hl !== "object") return;
+    const rawHl = unwrap(raw, "health_lab");
+    if (!rawHl || typeof rawHl !== "object") return;
+    const hl = (isStandbyMode() && typeof window.DSB.maskStandbySnapshot === "function")
+      ? window.DSB.maskStandbySnapshot({ health_lab: rawHl }).health_lab : rawHl;
     lastHealth = hl;
     const polling = hl.polling || (hl.metrics && hl.metrics.polling) || {};
     const sticks = hl.sticks || (hl.metrics && hl.metrics.sticks) || {};
@@ -187,6 +205,11 @@
     const benchBtns = benchSteps.map((item) => {
       const btn = el("button", { id: item.id, type: "button", className: "btn btn-secondary btn-xs", textContent: item.label });
       btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
+        if (isBenchLocked()) {
+          window.DSB.setText($("health-bench-status"), BENCH_STANDBY_MSG);
+          window.DSB.showAlert(BENCH_STANDBY_MSG, "warn");
+          return;
+        }
         await window.DSB.apiJson("/api/health-lab/actuator-bench", "POST", { step: item.step });
         const msg = `Actuator Bench: отправлен безопасный шаг ${item.label} (${item.step}).`;
         window.DSB.setText($("health-bench-status"), msg);
@@ -199,7 +222,7 @@
     btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, async () => {
       renderHealthLab(await window.DSB.apiJson("/api/health-lab/reset", "POST", {}));
       drawStickCanvas(true);
-      window.DSB.setText($("health-bench-status"), "Счётчики Health Lab и сектора круговой диаграммы сброшены.");
+      window.DSB.setText($("health-bench-status"), isBenchLocked() ? BENCH_STANDBY_MSG : "Счётчики Health Lab и сектора круговой диаграммы сброшены.");
       window.DSB.showAlert("Health Lab сброшен.");
     }));
 
@@ -393,6 +416,7 @@
   function handleSnapshot(evt) {
     const snap = evt && evt.detail;
     if (!snap) return;
+    syncBenchStandbyUi();
     if (snap.input) lastInput = snap.input;
     if (snap.health_lab) renderHealthLab(snap.health_lab);
     else if (snap.input) drawStickCanvas();
@@ -405,6 +429,11 @@
 
   window.addEventListener("DOMContentLoaded", () => {
     if (!window.DSB) return;
+    const prevKeepDisabled = window.DSB.shouldKeepDisabled;
+    window.DSB.shouldKeepDisabled = (btn) => Boolean(
+      (typeof prevKeepDisabled === "function" && prevKeepDisabled(btn))
+      || (btn && BENCH_BTN_IDS.has(btn.id) && isBenchLocked()),
+    );
     const doctorTab = $("tab-doctor");
     if (doctorTab) {
       const existingHealth = $("fw2-health-card");
@@ -412,7 +441,7 @@
       if (existingHealth) existingHealth.replaceWith(healthCard);
       else doctorTab.append(healthCard);
       drawStickCanvas();
-      window.DSB.apiJson("/api/health-lab/summary").then((res) => { if (!lastHealth) renderHealthLab(res); }).catch(() => {});
+      window.DSB.apiJson("/api/health-lab/summary").then((res) => { if (window.DSB.lastSnapshot && !lastHealth) renderHealthLab(res); }).catch(() => {});
     }
     const telemetryTab = $("tab-telemetry");
     if (telemetryTab) {

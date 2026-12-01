@@ -345,7 +345,8 @@
     const arb = snap.arbitration || {};
     const audio = snap.audio || {};
     const live = audio.live_haptics || {};
-    const connected = snap.connected !== false;
+    const standbyMock = Boolean(snap.is_mock && snap.explicit_mock === false);
+    const connected = snap.connected !== false && !standbyMock;
     const rawMode = String(arb.connection_mode || (snap.device && snap.device.connection_mode) || "offline").toLowerCase();
     const mode = rawMode.toUpperCase();
     const connTag = !connected
@@ -382,15 +383,15 @@
     );
     renderBattery(inp, connected);
 
-    const l2 = clampByte(inp.l2);
-    const r2 = clampByte(inp.r2);
+    const l2 = connected ? clampByte(inp.l2) : 0;
+    const r2 = connected ? clampByte(inp.r2) : 0;
     const l2Bar = $("ov-l2-bar");
     const r2Bar = $("ov-r2-bar");
     if (l2Bar && l2Bar.value !== l2) l2Bar.value = l2;
     if (r2Bar && r2Bar.value !== r2) r2Bar.value = r2;
     setText($("ov-l2-val"), `${Math.round((l2 / 255) * 100)}%`);
     setText($("ov-r2-val"), `${Math.round((r2 / 255) * 100)}%`);
-    const tf = snap.trigger_feedback;
+    const tf = connected ? snap.trigger_feedback : null;
     const fmtFb = (side, raw) => {
       const s = tf && typeof tf === "object" ? tf[side] : null;
       if (s && typeof s === "object" && Number.isFinite(Number(s.stop_location))) {
@@ -398,10 +399,10 @@
       }
       return fmtByte(raw);
     };
-    setText($("ov-trig-fb"), `L2 ${fmtFb("left", inp.l2_feedback_status)} · R2 ${fmtFb("right", inp.r2_feedback_status)}`);
-    drawTriggerCurves(out.left_curve, out.right_curve, l2, r2);
+    setText($("ov-trig-fb"), `L2 ${fmtFb("left", connected ? inp.l2_feedback_status : 0)} · R2 ${fmtFb("right", connected ? inp.r2_feedback_status : 0)}`);
+    drawTriggerCurves(connected ? out.left_curve : null, connected ? out.right_curve : null, l2, r2);
 
-    const liveActive = Boolean(live.running && !live.paused);
+    const liveActive = Boolean(connected && live.running && !live.paused);
     const vcmL = liveActive ? Math.max(0, Math.min(1, safeNum(live.rms_left, 0))) : 0;
     const vcmR = liveActive ? Math.max(0, Math.min(1, safeNum(live.rms_right, 0))) : 0;
     const mL = $("ov-vcm-l");
@@ -410,13 +411,13 @@
     if (mR && mR.value !== vcmR) mR.value = vcmR;
     setText($("ov-vcm-l-val"), vcmL.toFixed(2));
     setText($("ov-vcm-r-val"), vcmR.toFixed(2));
-    setText($("ov-hap-mode"), live.running ? (live.paused ? "PAUSED" : String(live.sink_mode || "LIVE").toUpperCase()) : "IDLE");
+    setText($("ov-hap-mode"), !connected ? "IDLE" : (live.running ? (live.paused ? "PAUSED" : String(live.sink_mode || "LIVE").toUpperCase()) : "IDLE"));
 
-    const gyro = Array.isArray(inp.gyro)
+    const gyro = connected && Array.isArray(inp.gyro)
       ? inp.gyro.slice(0, 3).map((n) => Math.round(safeNum(n, 0)))
       : [0, 0, 0];
     setText($("ov-gyro-val"), gyro.join(", "));
-    drawGyroDot(gyro, inp.accel);
+    drawGyroDot(gyro, connected ? inp.accel : [0, 0, 0]);
   }
 
   function fetchInitialState() {

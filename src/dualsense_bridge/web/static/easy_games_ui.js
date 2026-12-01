@@ -28,7 +28,7 @@
     || m.bridge_mode === "mod_loader"
     || String(m.category || "").trim().toLowerCase() === "mod loader"
   ));
-  const st = { mounted: false, games: [], scanDirs: [], health: new Map(), updates: new Map(), allMods: [], filter: "", unknown: null, offer: null };
+  const st = { mounted: false, games: [], scanDirs: [], health: new Map(), updates: new Map(), allMods: [], catalogNexusMods: [], filter: "", unknown: null, offer: null };
 
   const api = () => window.DSB_API || window.DSB;
   const notify = (msg, kind = "info") => { const a = api(); if (a && typeof a.showAlert === "function") a.showAlert(msg, kind); };
@@ -252,7 +252,11 @@
         await refresh();
       } catch (err) { statusEl.textContent = `Ошибка загрузки ZIP: ${err.message || String(err)}`; notify(err.message || String(err), "error"); }
     };
-    fileInp.addEventListener("change", () => { if (fileInp.files && fileInp.files[0]) handleFile(fileInp.files[0]); });
+    fileInp.addEventListener("change", () => {
+      const f = fileInp.files && fileInp.files[0];
+      fileInp.value = "";
+      if (f) handleFile(f);
+    });
     ["dragenter", "dragover"].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add("drop-active"); }));
     ["dragleave", "drop"].forEach((ev) => zone.addEventListener(ev, () => zone.classList.remove("drop-active")));
     zone.addEventListener("drop", (e) => { e.preventDefault(); const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]; if (f) handleFile(f); });
@@ -516,7 +520,7 @@
       } catch (err) { notify(err.message || String(err), "error"); }
       finally { applyBtn.disabled = false; }
     });
-    const ctlCmd = `dualsense-bridge ctl easy preset ${applyPreset}`;
+    const ctlCmd = `DualSenseBridge.exe ctl easy preset ${applyPreset}`;
     const ctlBtn = el("button", {
       type: "button", className: "btn btn-secondary btn-xs", textContent: "📋 Команда для Steam",
       title: "Скопировать команду запуска для Steam или Playnite — игра сама включит нужный режим DualSense", "data-ctl-cmd": ctlCmd,
@@ -542,7 +546,20 @@
       }
       kids.push(el("div", { className: "btn-row wrap" }, row));
     }
-    kids.push(el("div", { className: "btn-row wrap" }, [applyBtn, ctlBtn]));
+    const cardBtns = [applyBtn, ctlBtn];
+    if (game.game_id && (game.source === "user" || String(game.launcher || "").toLowerCase() === "manual")) {
+      const delBtn = el("button", { type: "button", className: "btn btn-danger btn-xs", "data-delete-game": String(game.game_id), textContent: "Удалить" });
+      delBtn.addEventListener("click", async () => {
+        delBtn.disabled = true;
+        try {
+          await api().apiJson(`/api/catalog/games/${encodeURIComponent(game.game_id)}`, "DELETE");
+          notify(`Игра «${game.name || game.game_id}» удалена из библиотеки.`);
+          await refresh();
+        } catch (err) { notify(err.message || String(err), "error"); delBtn.disabled = false; }
+      });
+      cardBtns.push(delBtn);
+    }
+    kids.push(el("div", { className: "btn-row wrap" }, cardBtns));
     if (mainMods.length || loaderMods.length) {
       const bad = mods.some((m) => { const h = st.health.get(m.id); return m.installed && ((h && !h.healthy) || m.healthy === false); });
       const drawerKids = mainMods.map((m) => renderModRow(game, m, modNameById, installedModIds));
@@ -580,6 +597,14 @@
     vis.forEach((g) => list.append(renderGameCard(g)));
   }
 
+  function isCatalogNexusZip(m) {
+    return Boolean(
+      m && m.id && (m.tier === "nexusmods" || m.catalog_tier === "nexusmods" || m.tier === "tier2_nexus")
+      && String(m.asset_type || "zip").toLowerCase() === "zip"
+      && !m.requires_manual_exec && m.bridge_mode !== "hardware_dongle",
+    );
+  }
+
   function rebuildNexusSelect() {
     const sel = $("easy-nexus-mod-select");
     if (!sel) return;
@@ -591,15 +616,22 @@
       seen.add(m.id); st.allMods.push(m);
       sel.append(el("option", { value: m.id, textContent: `${m.name || m.id} (${g.name || g.game_id})` }));
     }));
+    st.catalogNexusMods.forEach((m) => {
+      if (!m || !m.id || seen.has(m.id)) return;
+      seen.add(m.id); st.allMods.push(m);
+      const gTag = Array.isArray(m.games) && m.games.length ? m.games[0] : "каталог";
+      sel.append(el("option", { value: m.id, textContent: `${m.name || m.id} (${gTag})` }));
+    });
     sel.value = seen.has(prev) ? prev : "auto";
   }
 
   async function refresh() {
     if (!st.mounted || !api() || typeof api().apiJson !== "function") return;
     const a = api();
-    const [gRes, hRes, uRes, dRes] = await Promise.allSettled([
+    const [gRes, hRes, uRes, dRes, cRes] = await Promise.allSettled([
       a.apiJson("/api/easy/games/smart"), a.apiJson("/api/mods/health"),
       a.apiJson("/api/mods/updates"), a.apiJson("/api/easy/scan-dirs"),
+      a.apiJson("/api/mods/catalog"),
     ]);
     if (gRes.status === "fulfilled" && gRes.value) st.games = Array.isArray(gRes.value.games) ? gRes.value.games : [];
     st.health.clear();
@@ -607,6 +639,10 @@
     st.updates.clear();
     if (uRes.status === "fulfilled" && uRes.value) (Array.isArray(uRes.value.items) ? uRes.value.items : Array.isArray(uRes.value) ? uRes.value : []).forEach((x) => { if (x && x.mod_id) st.updates.set(x.mod_id, x); });
     if (dRes.status === "fulfilled" && dRes.value) renderScanDirs(Array.isArray(dRes.value.dirs) ? dRes.value.dirs : []);
+    if (cRes.status === "fulfilled" && cRes.value) {
+      const mods = Array.isArray(cRes.value.mods) ? cRes.value.mods : Array.isArray(cRes.value) ? cRes.value : [];
+      st.catalogNexusMods = mods.filter(isCatalogNexusZip);
+    }
     rebuildNexusSelect();
     renderGamesList();
   }

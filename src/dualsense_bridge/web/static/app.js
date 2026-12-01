@@ -275,7 +275,7 @@ function renderSvgController(inp, out, connected) {
   }
 }
 
-function renderLiveHapticsStatus(live) {
+function renderLiveHapticsStatus(live, standbyNoHw = false) {
   const badge = $("live-hap-badge");
   const errEl = $("live-hap-error");
   if (live.pause_reason === "device_reconnecting" || live.reconnecting) {
@@ -283,7 +283,8 @@ function renderLiveHapticsStatus(live) {
   } else if (live.paused) {
     setText(badge, `Пауза (${live.pause_reason || "yield"})`); setClass(badge, "badge badge-warn");
   } else if (live.running) {
-    setText(badge, `LIVE: ${live.sink_mode || "active"}`); setClass(badge, "badge badge-ok");
+    const sm = standbyNoHw && String(live.sink_mode || "").toLowerCase() === "mock" ? "ожидание DualSense" : (live.sink_mode || "active");
+    setText(badge, `LIVE: ${sm}`); setClass(badge, standbyNoHw ? "badge badge-warn" : "badge badge-ok");
   } else if (live.last_error) {
     setText(badge, "Ошибка"); setClass(badge, "badge badge-error");
   } else {
@@ -294,7 +295,7 @@ function renderLiveHapticsStatus(live) {
   else if (!errEl.classList.contains("hidden")) { setText(errEl, ""); errEl.classList.add("hidden"); }
 }
 
-function renderAudioSnapshot(audio) {
+function renderAudioSnapshot(audio, standbyNoHw = false) {
   const lb = audio.loopback || {};
   const lbMode = lb.mode || "unknown";
   const lbEl = $("loopback-badge");
@@ -317,7 +318,7 @@ function renderAudioSnapshot(audio) {
   if (audio.last_bt_tlv_0x12_hex) setText($("bt-tlv-hex"), audio.last_bt_tlv_0x12_hex);
 
   const live = audio.live_haptics || {};
-  renderLiveHapticsStatus(live);
+  renderLiveHapticsStatus(live, standbyNoHw);
   const rmsL = Math.max(0, finiteNum(live.rms_left));
   const rmsR = Math.max(0, finiteNum(live.rms_right));
   setText($("m-live-l"), rmsL.toFixed(3));
@@ -476,7 +477,7 @@ function renderSnapshot(snap) {
     right: out.right_curve || Array(10).fill(0),
   };
   drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview);
-  renderAudioSnapshot(snap.audio || {});
+  renderAudioSnapshot(snap.audio || {}, standbyNoHw);
 
   setText(
     $("rec-status-badge"),
@@ -710,7 +711,8 @@ function wireConnectionAndOutputControls() {
 function wireAudioControls() {
   on("btn-live-start", "click", safeButtonAction("btn-live-start", async () => {
     const st = await apiJson("/api/audio/live/start", "POST", { sink_mode: $("live-sink-mode").value });
-    showAlert(`Live Audio-to-Haptics запущен (режим: ${st.sink_mode}).`);
+    const sb = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot) && String(st.sink_mode || "").toLowerCase() === "mock";
+    showAlert(`Live Audio-to-Haptics запущен (режим: ${sb ? "ожидание DualSense" : st.sink_mode}).`, sb ? "warn" : "info");
   }));
   on("btn-live-stop", "click", safeButtonAction("btn-live-stop", async () => {
     await apiJson("/api/audio/live/stop", "POST", {});

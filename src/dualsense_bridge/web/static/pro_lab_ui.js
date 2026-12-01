@@ -108,8 +108,10 @@
     sel.value = targetVal;
   }
   function renderMultiPad(raw, forceSync = false) {
-    const st = unwrap(raw, "multi_pad");
-    if (!st || typeof st !== "object") return;
+    const rawSt = unwrap(raw, "multi_pad");
+    if (!rawSt || typeof rawSt !== "object") return;
+    const isStandby = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot);
+    const st = (isStandby && typeof window.DSB.maskStandbySnapshot === "function") ? window.DSB.maskStandbySnapshot({ multi_pad: rawSt }).multi_pad : rawSt;
     mpGuard.last = st;
     const maxSlots = Math.max(1, Math.min(4, intOr(st.max_slots, 4))), freezeActive = !forceSync && mpGuard.inFlight > 0;
     const activeSlot = freezeActive ? mpActiveSlot : Math.max(0, Math.min(maxSlots - 1, intOr(st.active_slot, 0)));
@@ -119,11 +121,7 @@
     setBadge("fw3-mp-conn-badge", `Подключено: ${connCount}/${maxSlots}`, connCount > 0 ? "badge badge-ok" : "badge badge-info");
     if (!freezeActive) window.DSB.setText($("fw3-mp-active-lbl"), `P${activeSlot + 1}`);
     const warnEl = $("fw3-mp-bt-warn");
-    if (warnEl) {
-      const showWarn = st.bt_bandwidth_warning === true;
-      warnEl.classList.toggle("hidden", !showWarn);
-      window.DSB.setText(warnEl, showWarn ? (st.bt_bandwidth_advisory || BT_WARN_FALLBACK) : "");
-    }
+    if (warnEl) { const sw = st.bt_bandwidth_warning === true; warnEl.classList.toggle("hidden", !sw); window.DSB.setText(warnEl, sw ? (st.bt_bandwidth_advisory || BT_WARN_FALLBACK) : ""); }
     mpSlotNodes.forEach((ui, idx) => {
       const slot = slotObj(slots, idx), connected = Boolean(slot && slot.connected), isActive = idx === activeSlot;
       if (!freezeActive) {
@@ -544,7 +542,7 @@
     mountCard("tab-dsx", "fw3-wiretap-card", buildWiretapCard());
     if (Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) populateProfileOptions(window.DSB.profiles);
     else window.DSB.apiJson("/api/profiles").then((d) => populateProfileOptions(d)).catch(() => {});
-    window.DSB.apiJson("/api/controllers").then((res) => { if (!mpGuard.last && mpGuard.editGen === 0 && mpGuard.inFlight === 0) renderMultiPad(res, true); }).catch(() => {});
+    window.DSB.apiJson("/api/controllers").then((res) => { if (window.DSB.lastSnapshot && !mpGuard.last && mpGuard.editGen === 0 && mpGuard.inFlight === 0) renderMultiPad(res, true); }).catch(() => {});
     window.DSB.apiJson("/api/audio/processes").then((res) => {
       const pl = res && typeof res === "object" ? res.process_loopback : null;
       populateProcessOptions(res, pl && typeof pl === "object" && "target_pid" in pl ? pl.target_pid : undefined, (pl && pl.target_exe) || "");
