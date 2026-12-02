@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import ctypes
 import math
+import pathlib
 import sys
 import threading
 import time
@@ -762,6 +763,22 @@ class _ProcessFollowEngineMixin:
             if chains is not None and hasattr(chains, "start_watchers"):
                 chains.start_watchers()
         return {"is_mock": self.is_mock, "explicit_mock": self._explicit_mock}
+
+    def get_easy_prefs_store(self: _FollowEngineHost) -> Any:
+        """Return the canonical EasyPrefsStore bound to this engine (shared path & lock)."""
+        from dualsense_bridge.core._runtime._easy_prefs import EasyPrefsStore
+        from dualsense_bridge.paths import default_profiles_dir
+
+        chains = getattr(self, "_auto_chains", None)
+        if chains is not None and hasattr(chains, "_prefs_store"):
+            return chains._prefs_store()
+        prof_store = getattr(self, "_profiles", None)
+        pdir = getattr(prof_store, "_dir", None)
+        if isinstance(pdir, pathlib.Path):
+            with contextlib.suppress(OSError):
+                if pdir.resolve() != default_profiles_dir().resolve():
+                    return EasyPrefsStore(pdir.parent / "easy_prefs.json")
+        return EasyPrefsStore()
 
     def _sync_profile_haptics_dsp(self: _FollowEngineHost, profile: Any) -> None:
         override = getattr(profile, "haptics_dsp", None)

@@ -927,6 +927,8 @@ class ProfileStore:
         """Clone an existing profile under a brand-new custom ID (raises FileExistsError on dup)."""
         src_id = sanitize_profile_id(source_id)
         dst_id = sanitize_profile_id(new_id)
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"name must be a string, got {type(name).__name__}")
         with self._lock:
             if src_id not in self._profiles:
                 raise KeyError(f"Source profile not found: {src_id}")
@@ -934,8 +936,7 @@ class ProfileStore:
             if dst_id in self._profiles or any(k.casefold() == folded for k in self._profiles):
                 raise FileExistsError(f"Profile already exists: {dst_id}")
             src = self._profiles[src_id]
-        raw_name = (
-            name.strip() if isinstance(name, str) and name.strip() else f"{src.name} (Copy)"
-        )
-        cloned = src.model_copy(update={"id": dst_id, "name": raw_name[:64]})
+        raw_name = name.strip() if (name is not None and name.strip()) else f"{src.name} (Copy)"
+        payload = src.model_dump(mode="python") | {"id": dst_id, "name": raw_name[:64]}
+        cloned = ProfileConfigModel.model_validate(payload)
         return self.save(cloned)

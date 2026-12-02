@@ -312,3 +312,14 @@ def test_cj24_cj55_open_locked_decomposed_and_dead_metadata_removed() -> None:
     assert "_open_locked" in spans and spans["_open_locked"] < 50
     assert "_query_device_metadata" not in spans
     assert all(span < 50 for span in spans.values())
+
+
+def test_j1b_poll_ds5_dongle_telemetry_rejects_overflow_bool_and_nan() -> None:
+    dev = DeviceInfo(
+        path=r"\\?\hid#vid_054c&pid_0ce6#guard",
+        vid=SONY_VID, pid=DUALSENSE_PID, product_name="DualSense", connection_mode="usb",
+    )
+    tx = whid.Win32HidTransport(dev)
+    for bad in (10**400, -10**400, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            tx.poll_ds5_dongle_telemetry(now=bad)

@@ -297,3 +297,45 @@ def test_chaos_profile_store_concurrent_clone_reset_delete(tmp_path: pathlib.Pat
         assert not th.is_alive()
     assert errors == []
     assert store.profile_origin("default") == "builtin"
+
+
+def test_j1b_easy_prefs_distinct_instances_shared_lock_zero_lost_updates(
+    tmp_path: pathlib.Path,
+) -> None:
+    prefs_file = tmp_path / "shared_easy_prefs.json"
+    s1 = EasyPrefsStore(prefs_file)
+    s2 = EasyPrefsStore(prefs_file)
+    assert s1 is not s2
+    assert s1._lock is s2._lock
+
+    errors: list[BaseException] = []
+    for round_idx in range(25):
+        barrier = threading.Barrier(2)
+
+        def _write_easy(r: int = round_idx, b: threading.Barrier = barrier) -> None:
+            try:
+                b.wait(timeout=2.0)
+                s1.save_easy_mode(
+                    preset="fps", trigger_strength_pct=70 + (r % 20),
+                    haptics_strength_pct=80, auto_adapt=True,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _write_dismissed(r: int = round_idx, b: threading.Barrier = barrier) -> None:
+            try:
+                b.wait(timeout=2.0)
+                s2.save_dismissed_mod_suggestions([f"game_{r}", "rdr2"])
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_write_easy)
+        t2 = threading.Thread(target=_write_dismissed)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert errors == []
+        snap = EasyPrefsStore(prefs_file).load()
+        assert snap["easy_mode"] is not None and snap["easy_mode"]["preset"] == "fps"
+        assert "rdr2" in snap["dismissed_mod_suggestions"]

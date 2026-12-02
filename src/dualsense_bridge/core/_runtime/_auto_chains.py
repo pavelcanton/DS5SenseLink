@@ -153,6 +153,7 @@ class AutoAutomationChains:
         self._hid_removal_pending = threading.Event()
         self._watchers: list[Any] = []
         self._notified_keys: set[str] = set()
+        self._store: EasyPrefsStore | None = None
         self._dismissed_mod_suggestions: set[str] = set(
             self._prefs_store().get_dismissed_mod_suggestions()
         )
@@ -165,7 +166,12 @@ class AutoAutomationChains:
         return self._prefs_path or (default_catalogs_dir() / "easy_prefs.json")
 
     def _prefs_store(self) -> EasyPrefsStore:
-        return EasyPrefsStore(self._prefs_file())
+        target = self._prefs_file()
+        store = self._store
+        if store is None or store.path != target:
+            store = EasyPrefsStore(target)
+            self._store = store
+        return store
 
     def sync_f7_pid(self, pid: int | None) -> None:
         self._set_flag(_last_f7_pid=pid)

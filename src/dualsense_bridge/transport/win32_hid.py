@@ -440,9 +440,23 @@ class Win32HidTransport:
             mic_active=mic_act, speaker_active=spk_act, warnings=warns,
         )
 
+    @staticmethod
+    def _coerce_poll_now(now: float | None) -> float:
+        if now is None:
+            return time.monotonic()
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise ValueError(f"now must be numeric, got {type(now).__name__}")
+        try:
+            ts = float(now)
+        except OverflowError as exc:
+            raise ValueError("now exceeds float range") from exc
+        if not math.isfinite(ts):
+            raise ValueError("now must be finite")
+        return ts
+
     def poll_ds5_dongle_telemetry(self, *, now: float | None = None) -> Any:
         """Rate-limited 1Hz read-only 0xF9 RSSI/audio poll (0 transfers on Sony DualSense)."""
-        ts = time.monotonic() if now is None else float(now)
+        ts = self._coerce_poll_now(now)
         with self._state_lock:
             cur = self._ds5_dongle
             if not cur.feature_0xf8_supported or not self._is_session_usable_locked(self._session):

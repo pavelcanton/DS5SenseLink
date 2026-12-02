@@ -465,3 +465,42 @@ def test_b3_block05_bind_serve_site_partial_failure_cleans_up_runtime_and_watche
     asyncio.run(_run())
     assert stopped == [True]
     assert not rt_path.exists()
+
+
+def test_j1b_discover_runtime_endpoint_rejects_junction_oversize_and_overflow(
+    tmp_path: pathlib.Path,
+) -> None:
+    import sys
+
+    # 1. Oversized runtime.json (>4096 bytes) rejected via bounded read
+    big_dir = tmp_path / "big"
+    big_dir.mkdir()
+    (big_dir / "runtime.json").write_bytes(b"{" + b" " * 5000 + b"}")
+    assert wc.discover_runtime_endpoint(data_dir=big_dir) is None
+
+    # 2. Live Windows NTFS junction refusal (non-admin _winapi.CreateJunction)
+    if sys.platform == "win32":
+        import _winapi
+
+        ext_dir = tmp_path / "external_runtime"
+        ext_dir.mkdir()
+        (ext_dir / "runtime.json").write_text(
+            json.dumps({"host": "127.0.0.1", "port": 9999}), encoding="utf-8"
+        )
+        junc_dir = tmp_path / "junc_data_dir"
+        _winapi.CreateJunction(str(ext_dir), str(junc_dir))
+        try:
+            assert wc.discover_runtime_endpoint(data_dir=junc_dir) is None
+        finally:
+            junc_dir.rmdir()
+
+    # 3. OverflowError & invalid poll_interval_s converted cleanly to ClientValidationError
+    with pytest.raises(wc.ClientValidationError):
+        wc.validate_timeout(10**400)
+    cli = wc.BridgeLocalClient(host="127.0.0.1", port=8765)
+    with pytest.raises(wc.ClientValidationError):
+        cli.wait_ready(wait_timeout=10**400)
+    with pytest.raises(wc.ClientValidationError):
+        cli.wait_ready(wait_timeout=1.0, poll_interval_s=10**400)
+    with pytest.raises(wc.ClientValidationError):
+        cli.wait_ready(wait_timeout=1.0, poll_interval_s=True)

@@ -17,7 +17,9 @@ import http.client
 import ipaddress
 import json
 import math
+import os
 import pathlib
+import stat
 import sys
 import time
 import urllib.parse
@@ -68,16 +70,48 @@ _OVERLAY_DEFAULTS: dict[str, str] = {
 }
 
 
+def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
+    """Stdlib-only check for POSIX symlinks and Windows NTFS junctions / reparse points."""
+    try:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and bool(is_junc(path)):
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if int(getattr(st, "st_reparse_tag", 0) or 0) != 0:
+        return True
+    return bool(int(getattr(st, "st_file_attributes", 0) or 0) & 0x0400)
+
+
+def _has_unsafe_path_component(path: pathlib.Path) -> bool:
+    if _is_reparse_or_symlink(path):
+        return True
+    for anc in path.parents:
+        if anc == anc.parent:
+            break
+        if _is_reparse_or_symlink(anc):
+            return True
+    return False
+
+
 def discover_runtime_endpoint(
     *, data_dir: pathlib.Path | None = None
 ) -> tuple[str, int] | None:
-    """Read Zero-PII runtime.json (stdlib-only) to auto-discover running Bridge host & port."""
+    """Read Zero-PII runtime.json (stdlib-only, junction/reparse-safe, bounded read)."""
     base = data_dir if data_dir is not None else user_data_dir(create=False)
     path = base / "runtime.json"
     try:
-        if not path.exists() or path.is_symlink():
+        if not path.exists() or _has_unsafe_path_component(path):
             return None
-        raw = path.read_bytes()
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(4097)
         if len(raw) > 4096:
             return None
         doc = json.loads(raw.decode("utf-8"))
@@ -178,13 +212,22 @@ def validate_local_port(port: object, *, label: str = "port") -> int:
     return port
 
 
-def validate_timeout(timeout: object) -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise ClientValidationError(f"Invalid timeout: {timeout!r}")
-    val = float(timeout)
-    if not math.isfinite(val) or not 0.1 <= val <= 30.0:
-        raise ClientValidationError(f"timeout must be in [0.1, 30.0], got {timeout!r}")
+def _validate_finite_range(
+    value: object, *, label: str, lo: float, hi: float
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ClientValidationError(f"Invalid {label}: {value!r}")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ClientValidationError(f"{label} numeric value exceeds float range") from exc
+    if not math.isfinite(val) or not lo <= val <= hi:
+        raise ClientValidationError(f"{label} must be in [{lo}, {hi}], got {value!r}")
     return val
+
+
+def validate_timeout(timeout: object) -> float:
+    return _validate_finite_range(timeout, label="timeout", lo=0.1, hi=30.0)
 
 
 def strip_csrf_tokens(value: Any) -> Any:
@@ -488,11 +531,10 @@ class BridgeLocalClient:
     def wait_ready(
         self, *, wait_timeout: float = 10.0, poll_interval_s: float = 0.2
     ) -> dict[str, Any]:
-        if isinstance(wait_timeout, bool) or not isinstance(wait_timeout, (int, float)):
-            raise ClientValidationError(f"Invalid wait_timeout: {wait_timeout!r}")
-        limit = float(wait_timeout)
-        if not math.isfinite(limit) or not 0.1 <= limit <= 120.0:
-            raise ClientValidationError("wait_timeout must be in [0.1, 120.0]")
+        limit = _validate_finite_range(wait_timeout, label="wait_timeout", lo=0.1, hi=120.0)
+        interval = _validate_finite_range(
+            poll_interval_s, label="poll_interval_s", lo=0.02, hi=5.0
+        )
         deadline = time.monotonic() + limit
         last_err: ClientTransportError | None = None
         while True:
@@ -502,7 +544,7 @@ class BridgeLocalClient:
                 last_err = exc
                 if time.monotonic() >= deadline:
                     raise last_err from exc
-                time.sleep(min(poll_interval_s, max(0.02, deadline - time.monotonic())))
+                time.sleep(min(interval, max(0.02, deadline - time.monotonic())))
 
     def get_doctor(self, *, markdown: bool = False) -> dict[str, Any]:
         fmt = "markdown" if markdown else "json"

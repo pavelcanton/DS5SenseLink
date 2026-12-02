@@ -641,3 +641,31 @@ def test_b3_block04_headphones_startup_and_start_live_haptics_routing(
             eng.start_live_haptics("auto")
         assert hp_calls == [True, True]
         assert mute_hp_args == [True]
+
+
+def test_j1b_profile_clone_validates_name_and_shared_easy_prefs_path_and_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    store = ProfileStore(tmp_path / "profiles_j1b")
+    # 1. ProfileStore.clone MUST reject NUL/BiDi/CRLF and non-str names via Pydantic validation
+    for bad_name in ("Bad\x00Name", "Bad\u202eName", "Bad\r\nName"):
+        with pytest.raises(ValueError):
+            store.clone("default", "evil_clone", name=bad_name)
+    with pytest.raises(ValueError):
+        store.clone("default", "evil_clone_type", name=123)  # type: ignore[arg-type]
+    # Reload from disk must not have any corrupt evil_clone.json
+    assert not (tmp_path / "profiles_j1b" / "evil_clone.json").exists()
+
+    # 2. EasyPrefsStore default path == AutoAutomationChains._prefs_file() (no split-brain)
+    eng_default = DualSenseWorkbenchEngine(MockDualSenseTransport())
+    chains_default = AutoAutomationChains(eng_default, allow_mock=True)
+    assert EasyPrefsStore().path == chains_default._prefs_file()
+    assert chains_default._prefs_store() is chains_default._prefs_store()
+
+    # 3. engine.get_easy_prefs_store() shares exact path & process-wide lock with chains
+    eng = _make_engine(tmp_path)
+    s_before = eng.get_easy_prefs_store()
+    chains = AutoAutomationChains(eng, prefs_path=s_before.path, allow_mock=True)
+    s_chains = chains._prefs_store()
+    assert s_before.path == s_chains.path
+    assert s_before._lock is s_chains._lock

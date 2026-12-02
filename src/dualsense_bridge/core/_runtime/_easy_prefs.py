@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import pathlib
 import re
 import threading
@@ -10,7 +11,7 @@ from collections.abc import Collection
 from typing import Any
 
 from dualsense_bridge.core._runtime import _fs_guard as _fg
-from dualsense_bridge.paths import user_data_dir
+from dualsense_bridge.paths import default_catalogs_dir
 
 _MAX_PREFS_BYTES = 65_536
 _MAX_ID_ITEMS = 256
@@ -18,6 +19,19 @@ _MAX_IGNORED_EXES = 128
 _VALID_PRESETS: frozenset[str] = frozenset({"auto", "fps", "race", "story", "eco"})
 _SAFE_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 _SAFE_EXE_RE = re.compile(r"^[a-z0-9_][a-z0-9._ -]{0,127}\.exe$")
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _lock_for_path(path: pathlib.Path) -> threading.Lock:
+    """Return a process-wide shared lock per normalized path (prevents split-lock lost updates)."""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
 
 
 def _sanitize_id(raw: object) -> str:
@@ -87,17 +101,20 @@ def _extract_valid_exes(doc: dict[str, Any]) -> tuple[str, ...]:
 
 
 class EasyPrefsStore:
-    """Thread-safe atomic JSON preference store at user_data_dir() / 'easy_prefs.json'."""
+    """Thread-safe atomic JSON preference store at default_catalogs_dir() / 'easy_prefs.json'."""
 
     def __init__(self, path: pathlib.Path | None = None) -> None:
         self._path = path
-        self._lock = threading.Lock()
 
     @property
     def path(self) -> pathlib.Path:
         if self._path is not None:
             return self._path
-        return user_data_dir(create=False) / "easy_prefs.json"
+        return default_catalogs_dir() / "easy_prefs.json"
+
+    @property
+    def _lock(self) -> threading.Lock:
+        return _lock_for_path(self.path)
 
     def _read_doc_locked(self) -> dict[str, Any]:
         target = self.path
