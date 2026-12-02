@@ -1,0 +1,251 @@
+"""Stdlib-only runtime discovery, validation & overlay URL helpers for web.client (Layer 4)."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import math
+import os
+import pathlib
+import stat
+import urllib.parse
+from typing import Any
+
+from dualsense_bridge.paths import user_data_dir
+
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+FORBIDDEN_PORT: int = 3240
+DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
+DEFAULT_BRIDGE_PORT: int = 8765
+DEFAULT_TIMEOUT_S: float = 3.0
+_REDACTED_KEYS: frozenset[str] = frozenset({"csrf_token", "x-csrf-token"})
+_OVERLAY_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    "layout": ("full", "compact", "minimal", "bar"),
+    "theme": ("dark", "light", "esports", "chroma"),
+    "blur": ("1", "0"),
+    "opacity": ("0", "50", "75", "90", "100"),
+    "scale": ("75", "100", "125", "150"),
+    "hide_offline": ("0", "1"),
+    "lang": ("en", "ru"),
+}
+_OVERLAY_DEFAULTS: dict[str, str] = {
+    "layout": "full",
+    "theme": "dark",
+    "blur": "1",
+    "opacity": "90",
+    "scale": "100",
+    "hide_offline": "0",
+    "lang": "en",
+}
+
+
+class ClientValidationError(ValueError):
+    """Raised on invalid host, port 3240, or Trigger Opcode Firewall violation (exit 2)."""
+
+
+class ClientTransportError(RuntimeError):
+    """Raised when local Bridge server is unreachable or returns an HTTP/API error (exit 3)."""
+
+
+def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
+    """Stdlib-only check for POSIX symlinks and Windows NTFS junctions / reparse points."""
+    try:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and bool(is_junc(path)):
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if int(getattr(st, "st_reparse_tag", 0) or 0) != 0:
+        return True
+    return bool(int(getattr(st, "st_file_attributes", 0) or 0) & 0x0400)
+
+
+def _has_unsafe_path_component(path: pathlib.Path) -> bool:
+    if _is_reparse_or_symlink(path):
+        return True
+    for anc in path.parents:
+        if anc == anc.parent:
+            break
+        if _is_reparse_or_symlink(anc):
+            return True
+    return False
+
+
+def validate_loopback_host(host: object, *, label: str = "host") -> str:
+    """Enforce strict loopback-only host allowlist (127.0.0.1, localhost, ::1)."""
+    if not isinstance(host, str):
+        raise ClientValidationError(f"{label} must be a string, got {type(host).__name__}")
+    if any(ord(c) < 0x20 or c in "\r\n\t" for c in host):
+        raise ClientValidationError(f"Invalid {label}: {host!r}")
+    cleaned = host.strip().lower()
+    if not cleaned or "%" in cleaned or any(c.isspace() for c in cleaned):
+        raise ClientValidationError(f"Invalid {label}: {host!r}")
+    if cleaned in LOOPBACK_HOSTS:
+        return cleaned
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError as exc:
+        raise ClientValidationError(
+            f"Refusing non-loopback {label} {host!r}; allowed: 127.0.0.1, localhost, ::1"
+        ) from exc
+    if not ip.is_loopback or getattr(ip, "ipv4_mapped", None) is not None:
+        raise ClientValidationError(
+            f"Refusing non-loopback {label} {host!r}; allowed: 127.0.0.1, localhost, ::1"
+        )
+    normalized = str(ip)
+    if normalized not in LOOPBACK_HOSTS:
+        raise ClientValidationError(
+            f"Refusing {label} {host!r}; allowed: 127.0.0.1, localhost, ::1"
+        )
+    return normalized
+
+
+def validate_local_port(port: object, *, label: str = "port") -> int:
+    """Validate TCP/UDP port in 1..65535 and hard-block reserved USB/IP port 3240."""
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ClientValidationError(f"Invalid {label} {port!r}: expected 1..65535 (not 3240)")
+    if port == FORBIDDEN_PORT:
+        raise ClientValidationError(
+            f"{label} {FORBIDDEN_PORT} is hard-blocked (reserved for local USB/IP / RuDesktop)"
+        )
+    return port
+
+
+def _validate_finite_range(value: object, *, label: str, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ClientValidationError(f"Invalid {label}: {value!r}")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ClientValidationError(f"{label} numeric value exceeds float range") from exc
+    if not math.isfinite(val) or not lo <= val <= hi:
+        raise ClientValidationError(f"{label} must be in [{lo}, {hi}], got {value!r}")
+    return val
+
+
+def validate_timeout(timeout: object) -> float:
+    return _validate_finite_range(timeout, label="timeout", lo=0.1, hi=30.0)
+
+
+def strip_csrf_tokens(value: Any) -> Any:
+    """Recursively strip csrf_token keys from any returned or printed structure."""
+    if isinstance(value, dict):
+        return {
+            k: strip_csrf_tokens(v)
+            for k, v in value.items()
+            if str(k).lower() not in _REDACTED_KEYS
+        }
+    if isinstance(value, list):
+        return [strip_csrf_tokens(item) for item in value]
+    return value
+
+
+def validate_request_path(path: object) -> str:
+    """Enforce relative, control-character-free API paths before opening local sockets."""
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or path.startswith("//")
+        or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in path)
+    ):
+        raise ClientValidationError(f"Invalid request path: {path!r}")
+    return path
+
+
+def _format_host_header(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def discover_runtime_endpoint(
+    *, data_dir: pathlib.Path | None = None
+) -> tuple[str, int] | None:
+    """Read Zero-PII runtime.json (stdlib-only, junction/reparse-safe, bounded read)."""
+    base = data_dir if data_dir is not None else user_data_dir(create=False)
+    path = base / "runtime.json"
+    try:
+        if not path.exists() or _has_unsafe_path_component(path):
+            return None
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(4097)
+        if len(raw) > 4096:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    try:
+        host = validate_loopback_host(doc.get("host"))
+        port = validate_local_port(doc.get("port"))
+    except ClientValidationError:
+        return None
+    return host, port
+
+
+def build_overlay_url(
+    host: str = DEFAULT_BRIDGE_HOST,
+    port: int = DEFAULT_BRIDGE_PORT,
+    *,
+    layout: str = "full",
+    theme: str = "dark",
+    blur: str = "1",
+    opacity: str = "90",
+    scale: str = "100",
+    hide_offline: str = "0",
+    lang: str = "en",
+) -> str:
+    """Build a strictly allowlisted OBS `/overlay` URL matching Frozen Contract Section 4.3."""
+    clean_host = validate_loopback_host(host)
+    clean_port = validate_local_port(port)
+    raw_params = {
+        "layout": str(layout).strip().lower(),
+        "theme": str(theme).strip().lower(),
+        "blur": str(blur).strip(),
+        "opacity": str(opacity).strip(),
+        "scale": str(scale).strip(),
+        "hide_offline": str(hide_offline).strip(),
+        "lang": str(lang).strip().lower(),
+    }
+    query: list[tuple[str, str]] = []
+    for key, val in raw_params.items():
+        allowed = _OVERLAY_ALLOWLIST[key]
+        if val not in allowed:
+            raise ClientValidationError(
+                f"Invalid overlay {key} {val!r}; allowed: {', '.join(allowed)}"
+            )
+        if val != _OVERLAY_DEFAULTS[key]:
+            query.append((key, val))
+    base = f"http://{_format_host_header(clean_host, clean_port)}/overlay"
+    return f"{base}?{urllib.parse.urlencode(query)}" if query else base
+
+
+__all__ = [
+    "DEFAULT_BRIDGE_HOST",
+    "DEFAULT_BRIDGE_PORT",
+    "DEFAULT_TIMEOUT_S",
+    "FORBIDDEN_PORT",
+    "LOOPBACK_HOSTS",
+    "_OVERLAY_ALLOWLIST",
+    "_OVERLAY_DEFAULTS",
+    "_REDACTED_KEYS",
+    "ClientTransportError",
+    "ClientValidationError",
+    "_format_host_header",
+    "_has_unsafe_path_component",
+    "_is_reparse_or_symlink",
+    "_validate_finite_range",
+    "build_overlay_url",
+    "discover_runtime_endpoint",
+    "strip_csrf_tokens",
+    "validate_local_port",
+    "validate_loopback_host",
+    "validate_request_path",
+    "validate_timeout",
+]
