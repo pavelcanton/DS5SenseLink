@@ -33,6 +33,7 @@ from dualsense_bridge.protocol.calibration import (
 from dualsense_bridge.protocol.constants import (
     ALLOWED_TRIGGER_OPCODES,
     AUDIO_CONTROL2_DEFAULT,
+    AUDIO_CONTROL_NOISE_CANCEL_ENABLE,
     AUDIO_CONTROL_SPEAKER_AND_HP,
     AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
     AUDIO_CONTROL_SPEAKER_ONLY,
@@ -54,6 +55,9 @@ from dualsense_bridge.protocol.constants import (
     DUALSENSE_PID,
     FEATURE_REPORT_CALIBRATION_ID,
     FEATURE_REPORT_CALIBRATION_SIZE,
+    FEATURE_REPORT_DS5_DONGLE_CONFIG_ID,
+    FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID,
+    FEATURE_REPORT_DS5_DONGLE_VERSION_ID,
     FEATURE_REPORT_FIRMWARE_ID,
     FEATURE_REPORT_FIRMWARE_SIZE,
     FEATURE_REPORT_PAIRING_ID,
@@ -75,6 +79,7 @@ from dualsense_bridge.protocol.constants import (
     USB_OUTPUT_REPORT_SIZE,
     BtTlvTag,
     LedBrightness,
+    MuteControl,
     MuteLedMode,
     TriggerOpcode,
     ValidFlag0,
@@ -101,7 +106,9 @@ from dualsense_bridge.protocol.edge import (
     decode_edge_telemetry,
 )
 from dualsense_bridge.protocol.reports import (
+    BoardRevisionInfo,
     BtMicPacket,
+    DS5DongleSnapshot,
     FirmwareInfo,
     InputState,
     OutputCommand,
@@ -113,8 +120,13 @@ from dualsense_bridge.protocol.reports import (
     build_bt_output_report,
     build_common_output_payload,
     build_usb_output_report,
+    compute_ds5_dongle_warnings,
+    decode_board_revision,
     parse_bt_compat_input_report,
     parse_bt_input_report,
+    parse_ds5_dongle_config,
+    parse_ds5_dongle_telemetry,
+    parse_ds5_dongle_version,
     parse_feature_firmware_info,
     parse_feature_pairing_info,
     parse_usb_input_report,
@@ -663,11 +675,23 @@ class TestSonyHardwareSpecConstants:
         assert int(LedBrightness.HIGH) == 0x00
         assert int(LedBrightness.MEDIUM) == 0x01
         assert int(LedBrightness.LOW) == 0x02
-        assert AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS == 0x00
-        assert AUDIO_CONTROL_SPEAKER_AND_HP == 0x20
-        assert AUDIO_CONTROL_SPEAKER_ONLY == 0x30
+        assert AUDIO_CONTROL_NOISE_CANCEL_ENABLE == 0x08
+        assert AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS == 0x08
+        assert AUDIO_CONTROL_SPEAKER_AND_HP == 0x28
+        assert AUDIO_CONTROL_SPEAKER_ONLY == 0x38
         assert AUDIO_CONTROL2_DEFAULT == 0x00
         assert BT_TLV_DUAL_FRAME_FLAG == 0x40
+        assert FEATURE_REPORT_DS5_DONGLE_CONFIG_ID == 0xF7
+        assert FEATURE_REPORT_DS5_DONGLE_VERSION_ID == 0xF8
+        assert FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID == 0xF9
+        assert int(MuteControl.NONE) == 0x00
+        assert int(MuteControl.TOUCH_MUTE) == 0x01
+        assert int(MuteControl.MOTION_MUTE) == 0x02
+        assert int(MuteControl.HAPTIC_MUTE) == 0x04
+        assert int(MuteControl.AUDIO_MUTE) == 0x08
+        assert int(MuteControl.MIC_MUTE) == 0x10
+        assert int(MuteControl.SPEAKER_MUTE) == 0x20
+        assert int(MuteControl.HEADPHONE_MUTE) == 0x40
 
         # Immutable module-level maps (MappingProxyType) and inlined battery map
         with pytest.raises(TypeError):
@@ -737,7 +761,7 @@ class TestOutputReportsIndependentSpec:
         assert usb[5] == 0x7F and bt[7] == 0x7F  # headphone_volume
         assert usb[6] == 0xC0 and bt[8] == 0xC0  # speaker_volume
         assert usb[7] == 0x30 and bt[9] == 0x30  # mic_volume
-        assert usb[8] == 0x20 and bt[10] == 0x20  # audio_control
+        assert usb[8] == 0x28 and bt[10] == 0x28  # audio_control (NoiseCancelEnable 0x08 | 0x20)
         # Mute LED at USB[9] / BT[11]
         assert usb[9] == 0x02 and bt[11] == 0x02
         # Power save control untouched at USB[10] / BT[12]
@@ -2622,10 +2646,15 @@ class TestWave1ProtocolHardeningRegressions:
         usb = build_usb_output_report(cmd)
         assert usb[2] & int(ValidFlag1.HAPTIC_LPF)
         assert usb[2] & int(ValidFlag1.MOTOR_POWER_REDUCTION)
+        assert usb[40] == 0x01  # W2-BUG-01: common[39] = 0x01 enables HW LPF
         bt31 = build_bt_output_report(cmd, seq=2, report_id=0x31)
         assert bt31[4] & int(ValidFlag1.HAPTIC_LPF)
+        assert bt31[42] == 0x01
         bt32 = build_bt_output_report(cmd, seq=3, report_id=0x32, include_state=True)
         assert bt32[5] & int(ValidFlag1.HAPTIC_LPF)
+        assert bt32[43] == 0x01
+        off_usb = build_usb_output_report(OutputCommand(haptic_lpf=False))
+        assert (off_usb[2] & int(ValidFlag1.HAPTIC_LPF)) == 0 and off_usb[40] == 0x00
         with pytest.raises(TypeError, match="haptic_lpf"):
             OutputCommand(haptic_lpf=cast(Any, 1))
 
@@ -2692,3 +2721,162 @@ class TestWave1ProtocolHardeningRegressions:
         finally:
             stop2.set()
             t2.join(2.0)
+
+
+@pytest.mark.unit
+class TestV064ProtocolAdditions:
+    """Wave 4A protocol regressions & decoders: W2-BUG-01..02, T1-HW-01..04."""
+
+    def test_mute_control_wire_offsets_and_validation(self) -> None:
+        cmd = OutputCommand(
+            mute_control=MuteControl.SPEAKER_MUTE | MuteControl.MIC_MUTE,
+            audio_control=AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
+        )
+        usb = build_usb_output_report(cmd)
+        bt = build_bt_output_report(cmd, seq=4, report_id=0x31)
+        assert usb[1] & int(ValidFlag0.AUDIO_CONTROL)
+        assert usb[8] == 0x08 and bt[10] == 0x08
+        assert usb[2] & int(ValidFlag1.POWER_SAVE_MUTE)
+        assert bt[4] & int(ValidFlag1.POWER_SAVE_MUTE)
+        assert usb[10] == 0x30 and bt[12] == 0x30
+        with pytest.raises(TypeError):
+            OutputCommand(mute_control=cast(Any, True))
+        with pytest.raises(ValueError):
+            OutputCommand(mute_control=256)
+
+    def test_input_state_plug_byte_dock_usb_power_on_bt_and_common54_bits(self) -> None:
+        common = bytearray(63)
+        common[52] = 0x15
+        common[53] = 0x20 | 0x40 | 0x01  # headphones + usb_power_on_bt + dock_detected
+        common[54] = 0x01 | 0x02  # external_mic_active + haptic_lpf_active
+        usb_st = parse_usb_input_report(bytes([0x01]) + bytes(common))
+        bt_body = bytes([0x31, 0x01]) + bytes(common) + bytes(9)
+        bt_st = parse_bt_input_report(_oracle_sign_bt_report(0xA1, bt_body))
+        assert isinstance(bt_st, InputState)
+        for st in (usb_st, bt_st):
+            assert st.headphones_connected is True
+            assert st.usb_power_on_bt is True
+            assert st.dock_detected is True
+            assert st.external_mic_active is True
+            assert st.haptic_lpf_active is True
+
+        # Clear bits individually to kill mask mutants
+        for bit_idx, attr in ((53, "usb_power_on_bt"), (53, "dock_detected")):
+            c2 = bytearray(63)
+            c2[bit_idx] = 0x20 if attr == "usb_power_on_bt" else 0x40
+            s2 = parse_usb_input_report(bytes([0x01]) + bytes(c2))
+            assert getattr(s2, attr) is True
+            other = "dock_detected" if attr == "usb_power_on_bt" else "usb_power_on_bt"
+            assert getattr(s2, other) is False
+        for mask, attr in ((0x01, "external_mic_active"), (0x02, "haptic_lpf_active")):
+            c3 = bytearray(63)
+            c3[54] = mask
+            s3 = parse_usb_input_report(bytes([0x01]) + bytes(c3))
+            assert getattr(s3, attr) is True
+            other = "haptic_lpf_active" if attr == "external_mic_active" else "external_mic_active"
+            assert getattr(s3, other) is False
+
+    def test_ds5_dongle_read_only_parsers_and_warnings(self) -> None:
+        # 0xF8 firmware version sanitization
+        raw_f8 = bytes([0xF8]) + b"0.8.0\x01\x02\x00trailing"
+        assert parse_ds5_dongle_version(raw_f8) == "0.8.0"
+        with pytest.raises(ValueError):
+            parse_ds5_dongle_version(b"\x200.8.0")
+        with pytest.raises(ValueError):
+            parse_ds5_dongle_version(b"\xf8")
+
+        # 0xF7 strict Config_body v5 >= 31B + fallback on v4/v6/short
+        body = bytearray(31)
+        body[0] = 5  # config_version
+        body[15] = 2  # mic_select = headphone
+        body[16] = 3  # speaker_select = disable
+        body[18] = 4  # trigger_reduce = 4
+        body[19] = 1  # lock_volume = HID
+        cfg = parse_ds5_dongle_config(bytes([0xF7]) + bytes(body))
+        assert cfg == {
+            "config_version": 5,
+            "mic_select": 2,
+            "speaker_select": 3,
+            "trigger_reduce": 4,
+            "lock_volume": 1,
+        }
+        # Future v6 or truncated body degrades gracefully to config_version only
+        body_v6 = bytearray(body)
+        body_v6[0] = 6
+        assert parse_ds5_dongle_config(bytes([0xF7]) + bytes(body_v6))["lock_volume"] is None
+        assert parse_ds5_dongle_config(bytes([0xF7]) + bytes(body[:20]))["trigger_reduce"] is None
+        with pytest.raises(ValueError):
+            parse_ds5_dongle_config(bytes([0xF6]) + bytes(body))
+
+        # 0xF9 live telemetry (signed int8 RSSI + valid marker 0x80 for mic/spk flags)
+        assert parse_ds5_dongle_telemetry(bytes([0xF9, 0xCA, 0x83])) == (-54, True, True)
+        assert parse_ds5_dongle_telemetry(bytes([0xF9, 0xAA, 0x03])) == (-86, False, False)
+        assert parse_ds5_dongle_telemetry(bytes([0xF9, 0xD0])) == (-48, False, False)
+        with pytest.raises(ValueError):
+            parse_ds5_dongle_telemetry(b"\xf8\xca\x80")
+
+        warns = compute_ds5_dongle_warnings(
+            firmware_version="0.7.9",
+            rssi_dbm=-82,
+            lock_volume=2,
+            trigger_reduce=3,
+            mic_select=3,
+            speaker_select=1,
+        )
+        assert set(warns) == {
+            "DONGLE_LOCK_VOLUME",
+            "DONGLE_TRIGGER_REDUCE",
+            "DONGLE_FORCED_MIC",
+            "DONGLE_FORCED_SPEAKER",
+            "DONGLE_OUTDATED_FW",
+            "DONGLE_WEAK_RSSI",
+        }
+        snap = DS5DongleSnapshot(
+            detected=True,
+            feature_0xf8_supported=True,
+            firmware_version="0.8.0",
+            config_version=5,
+            rssi_dbm=-54,
+            warnings=(),
+        )
+        pub = snap.to_public_dict()
+        assert pub["detected"] is True and pub["firmware_version"] == "0.8.0"
+        assert pub["rssi_dbm"] == -54 and pub["warnings"] == []
+
+    def test_decode_board_revision_bdm_edge_unknown_and_advisory(self) -> None:
+        expected = [
+            (0x03, "BDM-010", "full"),
+            (0x04, "BDM-020", "full"),
+            (0x05, "BDM-030", "full"),
+            (0x06, "BDM-040", "mirrored"),
+            (0x07, "BDM-050", "mirrored"),
+            (0x08, "BDM-050", "mirrored"),
+            (0x09, "BDM-060R", "mirrored"),
+            (0x11, "BDM-060M", "mirrored"),
+            (0x13, "BDM-060X", "mirrored"),
+            (0x2A, "Unknown (0x2A)", "full"),
+        ]
+        for code, label, layout in expected:
+            info = decode_board_revision(code << 8, DUALSENSE_PID, update_version=0x0402)
+            assert isinstance(info, BoardRevisionInfo)
+            assert info.bdm_revision == label
+            assert info.hw_rev_code == code
+            assert info.is_edge is False
+            assert info.player_led_layout == layout
+            assert info.supports_improved_rumble is True
+            assert info.firmware_advisory is None
+
+        edge = decode_board_revision(0x00000900, DUALSENSE_EDGE_PID, update_version=0x0200)
+        assert edge.bdm_revision == "DualSense Edge"
+        assert edge.is_edge is True
+        assert edge.player_led_layout == "full"
+        assert edge.supports_improved_rumble is False
+        assert edge.firmware_advisory is not None
+        assert "PlayStation Accessories" in edge.firmware_advisory
+        assert decode_board_revision(0x0300, DUALSENSE_PID, 0x0224).supports_improved_rumble is True
+        assert (
+            decode_board_revision(0x0300, DUALSENSE_PID, 0x0223).supports_improved_rumble is False
+        )
+        assert edge.to_public_dict()["bdm_revision"] == "DualSense Edge"
+        with pytest.raises(TypeError):
+            decode_board_revision(cast(Any, True), DUALSENSE_PID)
