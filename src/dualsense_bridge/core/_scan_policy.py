@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import pathlib
 import sys
-from collections.abc import Mapping
-from typing import TypeVar, cast
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, TypeVar, cast
 
 from dualsense_bridge.core._runtime._fs_guard import (
+    atomic_write_text,
     has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,
     is_windows_reserved_name,
+    loads_strict_json,
+    read_bounded_regular_bytes,
     read_bounded_regular_text,
+    refuse_symlink_or_reparse,
 )
-from dualsense_bridge.paths import user_data_dir
+from dualsense_bridge.paths import default_catalogs_dir, user_data_dir
 
 MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024  # 4 MiB read cap for VDF/ACF/Epic/XML manifests
 MAX_CUSTOM_SCAN_DIRS: int = 32
@@ -464,3 +470,132 @@ def _query_hklm_values(subkey: str, value_names: tuple[str, ...]) -> dict[str, s
     except OSError:
         return {}
     return found
+
+
+_USER_SCAN_DIRS_FILE = "user_scan_dirs.json"
+_MAX_SCAN_DIRS_JSON_BYTES = 512 * 1024
+MAX_USER_SCAN_DIRS = MAX_CUSTOM_SCAN_DIRS
+
+
+def _scan_dir_dedup_key(path_text: str) -> str:
+    return os.path.normcase(os.path.normpath(path_text)).rstrip("\\/")
+
+
+def _resolve_scan_dirs_root(data_dir: pathlib.Path | None) -> pathlib.Path:
+    return data_dir if data_dir is not None else default_catalogs_dir()
+
+
+def _read_scan_dirs_raw(root: pathlib.Path) -> list[str]:
+    path = root / _USER_SCAN_DIRS_FILE
+    if not is_symlink_or_reparse(path) and not path.exists():
+        return []
+    try:
+        raw_bytes = read_bounded_regular_bytes(path, max_bytes=_MAX_SCAN_DIRS_JSON_BYTES)
+        parsed: Any = loads_strict_json(raw_bytes.decode("utf-8"), max_depth=8)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return []
+    return [item for item in parsed if isinstance(item, str)] if isinstance(parsed, list) else []
+
+
+def _dedupe_scan_dirs(
+    items: Sequence[str | pathlib.Path],
+    validator: Callable[[str | pathlib.Path], pathlib.Path],
+    *,
+    strict: bool,
+    cap: int | None = None,
+) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        try:
+            resolved = str(validator(item))
+        except ValueError:
+            if strict:
+                raise
+            continue
+        key = _scan_dir_dedup_key(resolved)
+        if key not in seen:
+            seen.add(key)
+            out.append(resolved)
+            if cap is not None and len(out) >= cap:
+                break
+    return out
+
+
+def _write_scan_dirs_validated(
+    dirs: Sequence[str | pathlib.Path],
+    data_dir: pathlib.Path | None,
+    *,
+    validator: Callable[[str | pathlib.Path], pathlib.Path],
+) -> list[str]:
+    if isinstance(dirs, (str, bytes, bytearray)):
+        raise ValueError("user_scan_dirs must be a sequence of directory paths")
+    cleaned = _dedupe_scan_dirs(dirs, validator, strict=True)
+    if len(cleaned) > MAX_USER_SCAN_DIRS:
+        raise ValueError(f"Maximum of {MAX_USER_SCAN_DIRS} custom scan directories allowed")
+    root = _resolve_scan_dirs_root(data_dir)
+    refuse_symlink_or_reparse(root, label="user data directory")
+    encoded = json.dumps(cleaned, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    atomic_write_text(root / _USER_SCAN_DIRS_FILE, encoded)
+    return cleaned
+
+
+def load_user_scan_dirs(
+    data_dir: pathlib.Path | None = None,
+    *,
+    include_offline: bool = False,
+) -> list[str]:
+    """Load persisted custom scan dirs (mounted-only by default; offline-safe if requested)."""
+    root = _resolve_scan_dirs_root(data_dir)
+    if is_symlink_or_reparse(root) or has_symlink_or_mount_ancestor(root):
+        return []
+    validator = validate_scan_dir_policy if include_offline else validate_safe_scan_dir
+    return _dedupe_scan_dirs(
+        _read_scan_dirs_raw(root), validator, strict=False, cap=MAX_USER_SCAN_DIRS
+    )
+
+
+def save_user_scan_dirs(
+    dirs: Sequence[str | pathlib.Path],
+    data_dir: pathlib.Path | None = None,
+) -> list[str]:
+    """Validate all custom game folders fail-closed, dedupe, bound <= 32, and persist."""
+    return _write_scan_dirs_validated(dirs, data_dir, validator=validate_safe_scan_dir)
+
+
+def add_user_scan_dir(
+    raw_dir: str | pathlib.Path,
+    data_dir: pathlib.Path | None = None,
+) -> list[str]:
+    """Validate new dir strictly while preserving policy-valid offline persisted drives."""
+    resolved = str(validate_safe_scan_dir(raw_dir))
+    current = load_user_scan_dirs(data_dir=data_dir, include_offline=True)
+    key = _scan_dir_dedup_key(resolved)
+    if any(_scan_dir_dedup_key(existing) == key for existing in current):
+        return current
+    return _write_scan_dirs_validated(
+        [*current, resolved], data_dir, validator=validate_scan_dir_policy
+    )
+
+
+def remove_user_scan_dir(
+    raw_dir: str | pathlib.Path,
+    data_dir: pathlib.Path | None = None,
+) -> list[str]:
+    """Remove a persisted custom scan dir while preserving other policy-valid offline drives."""
+    if not isinstance(raw_dir, (str, pathlib.Path)) or not str(raw_dir).strip():
+        raise ValueError("Custom scan directory must be a non-empty path")
+    root = _resolve_scan_dirs_root(data_dir)
+    if is_symlink_or_reparse(root) or has_symlink_or_mount_ancestor(root):
+        raise ValueError("Refusing symlink or junction user data directory")
+    stored = _read_scan_dirs_raw(root)
+    target_keys = {_scan_dir_dedup_key(str(raw_dir).strip())}
+    with contextlib.suppress(ValueError):
+        target_keys.add(_scan_dir_dedup_key(str(validate_scan_dir_policy(raw_dir))))
+    remaining_raw = [item for item in stored if _scan_dir_dedup_key(item) not in target_keys]
+    if len(remaining_raw) == len(stored):
+        raise KeyError("Custom scan directory not found")
+    valid_remaining = _dedupe_scan_dirs(
+        remaining_raw, validate_scan_dir_policy, strict=False, cap=MAX_USER_SCAN_DIRS
+    )
+    return _write_scan_dirs_validated(valid_remaining, root, validator=validate_scan_dir_policy)
