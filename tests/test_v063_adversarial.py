@@ -107,7 +107,7 @@ def test_v063_version_bump_and_static_architecture_invariants() -> None:
     )
     assert "v0.6.3" in bug_tpl and "v0.5.0" not in bug_tpl
     core_py = list((REPO_ROOT / "src" / "dualsense_bridge" / "core").glob("*.py"))
-    assert len(core_py) == 17
+    assert len(core_py) == 19
     static_entries = list(STATIC_DIR.iterdir())
     assert len(static_entries) == 19 and all(p.is_file() for p in static_entries)
     for py_path in (REPO_ROOT / "src" / "dualsense_bridge").rglob("*.py"):
