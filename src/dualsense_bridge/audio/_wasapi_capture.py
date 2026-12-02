@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import array
+import contextlib
 import ctypes
 import functools
+import logging
+import math
 import struct
 import sys
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
 from ctypes import wintypes
-from typing import Any
+from dataclasses import asdict, dataclass, replace
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from dualsense_bridge.audio._com_primitives import (
     _INVALIDATED_HRESULTS,
@@ -22,10 +28,16 @@ from dualsense_bridge.audio._com_primitives import (
     AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     CLSCTX_ALL,
+    COINIT_MULTITHREADED,
+    DEVICE_STATE_ACTIVE,
+    E_CAPTURE,
+    E_RENDER,
     IID_IAUDIO_CLIENT,
     IID_IAUDIO_CLIENT3,
+    IID_IAUDIO_ENDPOINT_VOLUME,
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
     KSDATAFORMAT_SUBTYPE_PCM,
+    RPC_E_CHANGED_MODE,
     WAIT_FAILED,
     WAVE_FORMAT_EXTENSIBLE,
     WAVE_FORMAT_IEEE_FLOAT,
@@ -39,7 +51,10 @@ from dualsense_bridge.audio._com_primitives import (
     _raise_wasapi_hr,
     _vtable_func,
     com_release,
+    sanitize_audio_error,
 )
+
+_logger = logging.getLogger(__name__)
 
 _MAX_CAPTURE_WAIT_TIMEOUT_MS: int = 60_000
 _MAX_CAPTURE_PACKETS_PER_READ: int = 64
@@ -485,3 +500,483 @@ def inspect_render_mix_format(
         bits_per_sample=bits,
         sample_format=sample_fmt,
     )
+
+
+class _DeniedPidCache:
+    """Bounded per-PID E_ACCESSDENIED (PPL) deny cache preventing loopback retry storms."""
+
+    def __init__(self, *, ttl_s: float = 60.0, max_entries: int = 256) -> None:
+        self._lock = threading.Lock()
+        self._ttl_s = max(1.0, float(ttl_s))
+        self._max_entries = max(1, int(max_entries))
+        self._entries: dict[int, float] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [pid for pid, exp in self._entries.items() if exp <= now]
+        for pid in expired:
+            self._entries.pop(pid, None)
+
+    def record(self, pid: int | None, *, now: float | None = None) -> None:
+        if pid is None or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            if len(self._entries) >= self._max_entries and pid not in self._entries:
+                oldest = min(self._entries, key=self._entries.__getitem__)
+                self._entries.pop(oldest, None)
+            self._entries[pid] = ts + self._ttl_s
+
+    def is_denied(self, pid: int | None, *, now: float | None = None) -> bool:
+        if pid is None or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            exp = self._entries.get(pid)
+            if exp is None:
+                return False
+            if exp <= ts:
+                self._entries.pop(pid, None)
+                return False
+            return True
+
+    def snapshot(self, *, now: float | None = None) -> frozenset[int]:
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            return frozenset(self._entries)
+
+    def clear(self, pid: int | None = None) -> None:
+        with self._lock:
+            if pid is None:
+                self._entries.clear()
+            else:
+                self._entries.pop(pid, None)
+
+
+def _extract_capture_pid(obj: object) -> int | None:
+    raw = getattr(obj, "target_pid", None)
+    if raw is None:
+        raw = getattr(obj, "_target_pid", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
+
+
+def _open_capture_with_deny_guard(
+    cap_factory: Callable[[], Any] | None,
+    default_factory: Callable[[], Any] | None,
+    denied_pids: _DeniedPidCache,
+    fallback_cls: Callable[[], Any],
+    on_attempt_pid: Callable[[int | None], None],
+) -> tuple[Any, bool]:
+    """Open capture source, falling back immediately if target PID is in deny cache."""
+    is_custom = cap_factory is not default_factory
+    fac_pid = _extract_capture_pid(cap_factory) if is_custom else None
+    if is_custom and denied_pids.is_denied(fac_pid):
+        on_attempt_pid(None)
+        cap = default_factory() if default_factory else fallback_cls()
+        cap.open()
+        return cap, True
+    cap = cap_factory() if cap_factory else fallback_cls()
+    cap_pid = _extract_capture_pid(cap) if is_custom else None
+    if is_custom and denied_pids.is_denied(cap_pid):
+        on_attempt_pid(None)
+        cap = default_factory() if default_factory else fallback_cls()
+        cap.open()
+        return cap, True
+    on_attempt_pid(cap_pid)
+    cap.open()
+    return cap, False
+
+
+_StereoFrames = list[tuple[float, float]]
+LiveSinkMode = Literal["auto", "usb_4ch", "bt_0x32", "mock"]
+ResolvedSinkMode = Literal["usb_4ch", "bt_0x32", "mock"]
+
+
+class CaptureSource(Protocol):
+    """Abstract stereo 48 kHz capture source for live WASAPI or mock testing."""
+
+    @property
+    def endpoint_name(self) -> str: ...
+    def open(self) -> None: ...
+    def read_stereo_frames(self, timeout_ms: int = 10) -> _StereoFrames: ...
+    def close(self) -> None: ...
+
+
+class UsbRenderSink(Protocol):
+    """Abstract 4-ch DualSense render sink."""
+
+    @property
+    def endpoint_name(self) -> str: ...
+    def open(self) -> object: ...
+    def write_frames(
+        self, stereo_frames: _StereoFrames, vcm_frames: _StereoFrames, *, speaker_gain: float = 0.0
+    ) -> int: ...
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class BtHapticsSink(Protocol):
+    """Structural protocol for Bluetooth 0x32 prime + haptics TLV delivery."""
+
+    def prime_bt_audio(self) -> bytes: ...
+    def send_bt_haptics(self, tlv_64b: bytes) -> bytes: ...
+
+
+@dataclass(frozen=True, slots=True)
+class LiveHapticsStatus:
+    """Immutable status snapshot of the live Audio-to-Haptics worker."""
+
+    running: bool = False
+    paused: bool = False
+    pause_reason: str = ""
+    reconnecting: bool = False
+    sink_mode: ResolvedSinkMode = "mock"
+    capture_endpoint: str = ""
+    render_endpoint: str = ""
+    rms_left: float = 0.0
+    rms_right: float = 0.0
+    peak_left: float = 0.0
+    peak_right: float = 0.0
+    frames_processed: int = 0
+    bt_packets_sent: int = 0
+    mmcss_active: bool = False
+    last_error: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionCtx:
+    gen: int | None
+    stop: threading.Event
+    reconfig: threading.Event
+    wake: threading.Event
+
+
+_VALID_LIVE_SINK_MODES: frozenset[str] = frozenset({"auto", "usb_4ch", "bt_0x32", "mock"})
+
+
+def _validate_live_start_args(sink_mode: object, connected: object, bt_sink: object) -> None:
+    if not isinstance(sink_mode, str) or sink_mode not in _VALID_LIVE_SINK_MODES:
+        raise ValueError(f"Unsupported sink_mode: {sink_mode!r}")
+    if not isinstance(connected, bool):
+        raise ValueError(f"connected must be a bool, got {type(connected).__name__}")
+    if sink_mode == "bt_0x32" and bt_sink is None:
+        raise ValueError("bt_0x32 mode requires a connected Bluetooth DualSense transport")
+
+
+def _resolve_render_sample_rate(usb_render: object) -> int:
+    raw = getattr(getattr(usb_render, "render_format", None), "sample_rate", 48_000)
+    ok = (
+        isinstance(raw, int)
+        and not isinstance(raw, bool)
+        and _MIN_RENDER_SAMPLE_RATE <= raw <= _MAX_RENDER_SAMPLE_RATE
+    )
+    return raw if ok else 48_000
+
+
+def _close_live_one(obj: CaptureSource | UsbRenderSink | None, label: str, log: Any) -> None:
+    if obj is not None:
+        try:
+            obj.close()
+        except (OSError, RuntimeError) as exc:
+            log.debug("%s close failed: %s", label, exc)
+
+
+def _close_live_backends(
+    cap: CaptureSource | None, usb_render: UsbRenderSink | None, log: Any
+) -> None:
+    try:
+        _close_live_one(usb_render, "USB render", log)
+    finally:
+        _close_live_one(cap, "Capture", log)
+
+
+def _write_planar_usb(
+    usb_render: UsbRenderSink,
+    write_pl: Callable[..., int],
+    vl: list[float],
+    vr: list[float],
+    in_l: Any,
+    in_r: Any,
+    spk_gain: float,
+    render_cls: type[Any],
+) -> int:
+    if spk_gain > 0.0 and isinstance(usb_render, render_cls):
+        return int(
+            usb_render.write_frames_planar(
+                vl, vr, stereo_l=in_l, stereo_r=in_r, speaker_gain=spk_gain
+            )
+        )
+    return int(write_pl(vl, vr))
+
+
+def _zero_meters(st: LiveHapticsStatus) -> LiveHapticsStatus:
+    return replace(st, rms_left=0.0, rms_right=0.0, peak_left=0.0, peak_right=0.0)
+
+
+def _emit_access_denied(
+    denied_pids: _DeniedPidCache,
+    denied_pid: int | None,
+    denied_cb: Callable[[int | None, str], None] | None,
+    safe_err: str,
+    log: Any,
+) -> None:
+    denied_pids.record(denied_pid)
+    if denied_cb is not None:
+        with contextlib.suppress(Exception):
+            denied_cb(denied_pid, safe_err)
+    log.warning("Process loopback denied (PID=%s), fallback: %s", denied_pid, safe_err)
+
+
+def _open_usb_render_sink(
+    usb_render_factory: Callable[[], UsbRenderSink] | None,
+    render_cls: Callable[[], UsbRenderSink],
+    is_paused: Callable[[], bool],
+    ctx: _SessionCtx,
+    log: Any,
+) -> tuple[UsbRenderSink | None, str]:
+    render: UsbRenderSink = usb_render_factory() if usb_render_factory else render_cls()
+    try:
+        render.open()
+        if is_paused() or ctx.stop.is_set() or ctx.reconfig.is_set():
+            _close_live_backends(None, render, log)
+            return None, "DualSense 4-ch WASAPI (Yielded)"
+        return render, render.endpoint_name or "DualSense 4-ch WASAPI"
+    except BaseException:
+        _close_live_backends(None, render, log)
+        raise
+
+
+
+@dataclass(frozen=True, slots=True)
+class DualSenseEndpointVolumeInfo:
+    """Zero-PII snapshot of a single active DualSense audio endpoint volume state."""
+
+    label: str
+    direction: Literal["render", "capture"]
+    volume_scalar: float | None
+    muted: bool | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "label": self.label,
+            "direction": self.direction,
+            "volume_scalar": self.volume_scalar,
+            "muted": self.muted,
+        }
+
+
+def _activate_dev_volume(
+    dev_ptr: int, resolver: Callable[..., Any], releaser: Callable[[int | None], None]
+) -> int | None:
+    vol_out = ctypes.c_void_p()
+    act = resolver(
+        dev_ptr, 3, ctypes.c_long, ctypes.POINTER(ComGuid),
+        wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    )
+    hr = int(
+        act(
+            dev_ptr, ctypes.byref(IID_IAUDIO_ENDPOINT_VOLUME), CLSCTX_ALL,
+            None, ctypes.byref(vol_out),
+        )
+    )
+    if _hr_failed(hr) or not vol_out.value:
+        if vol_out.value:
+            releaser(int(vol_out.value))
+        return None
+    return int(vol_out.value)
+
+
+def _read_vol_pair(vol_ptr: int, resolver: Callable[..., Any]) -> tuple[float | None, bool | None]:
+    lvl, muted_val = ctypes.c_float(0.0), wintypes.BOOL(0)
+    get_vol = resolver(vol_ptr, 9, ctypes.c_long, ctypes.POINTER(ctypes.c_float))
+    get_mute = resolver(vol_ptr, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))
+    vol_s: float | None = None
+    if not _hr_failed(int(get_vol(vol_ptr, ctypes.byref(lvl)))):
+        raw = float(lvl.value)
+        vol_s = max(0.0, min(1.0, raw)) if math.isfinite(raw) else None
+    hr_m = int(get_mute(vol_ptr, ctypes.byref(muted_val)))
+    muted: bool | None = bool(muted_val.value) if not _hr_failed(hr_m) else None
+    return vol_s, muted
+
+
+def _iter_dualsense_flow_devices(
+    ole32: Any,
+    flow: int,
+    resolver: Callable[..., Any],
+    releaser: Callable[[int | None], None],
+    enum_creator: Callable[[Any], int],
+    describe_fn: Callable[[Any, int], Any],
+    scrub_label_fn: Callable[[str], str],
+) -> Iterator[tuple[int, str]]:
+    enum_ptr: int | None = None
+    coll_ptr = ctypes.c_void_p()
+    try:
+        enum_ptr = enum_creator(ole32)
+        enum_fn = resolver(
+            enum_ptr, 3, ctypes.c_long, ctypes.c_int, wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = int(enum_fn(enum_ptr, flow, DEVICE_STATE_ACTIVE, ctypes.byref(coll_ptr)))
+        if _hr_failed(hr) or not coll_ptr.value:
+            return
+        coll_val, count = int(coll_ptr.value), wintypes.UINT(0)
+        get_count = resolver(coll_val, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))
+        get_item = resolver(
+            coll_val, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+        )
+        if _hr_failed(int(get_count(coll_val, ctypes.byref(count)))):
+            return
+        for idx in range(int(count.value)):
+            dev_ptr = ctypes.c_void_p()
+            hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
+            if not dev_ptr.value:
+                continue
+            dev_addr = int(dev_ptr.value)
+            try:
+                if not _hr_failed(hr_item):
+                    desc = describe_fn(ole32, dev_addr)
+                    if getattr(desc, "is_dualsense", False):
+                        yield dev_addr, scrub_label_fn(str(getattr(desc, "friendly_name", "")))
+            finally:
+                releaser(dev_addr)
+    finally:
+        releaser(int(coll_ptr.value) if coll_ptr.value else None)
+        releaser(enum_ptr)
+
+
+def _inspect_dualsense_capture_impl(
+    *,
+    platform_name: str,
+    ole32_loader: Callable[[], Any],
+    enum_creator: Callable[[Any], int],
+    describe_fn: Callable[[Any, int], Any],
+    scrub_label_fn: Callable[[str], str],
+    resolver: Callable[..., Any] = _vtable_func,
+    releaser: Callable[[int | None], None] = com_release,
+) -> tuple[DualSenseEndpointVolumeInfo, ...]:
+    if platform_name != "win32":
+        return ()
+    ole32 = ole32_loader()
+    init_hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
+    should_uninit = not _hr_failed(init_hr)
+    if not should_uninit and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
+        return ()
+    results: list[DualSenseEndpointVolumeInfo] = []
+    try:
+        for dev_addr, label in _iter_dualsense_flow_devices(
+            ole32, E_CAPTURE, resolver, releaser, enum_creator, describe_fn, scrub_label_fn
+        ):
+            vol_ptr = _activate_dev_volume(dev_addr, resolver, releaser)
+            if vol_ptr is None:
+                results.append(DualSenseEndpointVolumeInfo(label, "capture", None, None))
+                continue
+            try:
+                vol_s, muted = _read_vol_pair(vol_ptr, resolver)
+                results.append(DualSenseEndpointVolumeInfo(label, "capture", vol_s, muted))
+            finally:
+                releaser(vol_ptr)
+    except OSError as exc:
+        _logger.debug("DualSense capture endpoint probe degraded: %s", sanitize_audio_error(exc))
+    finally:
+        if should_uninit:
+            ole32.CoUninitialize()
+    return tuple(results)
+
+
+def _apply_endpoint_fix(
+    vol_ptr: int, target_scalar: float, unmute: bool, resolver: Callable[..., Any]
+) -> bool:
+    vol_s, muted = _read_vol_pair(vol_ptr, resolver)
+    changed = False
+    if unmute and muted is True:
+        set_mute = resolver(vol_ptr, 14, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p)
+        if not _hr_failed(int(set_mute(vol_ptr, wintypes.BOOL(0), None))):
+            changed = True
+    if vol_s is None or vol_s < target_scalar:
+        set_vol = resolver(vol_ptr, 7, ctypes.c_long, ctypes.c_float, ctypes.c_void_p)
+        if not _hr_failed(int(set_vol(vol_ptr, ctypes.c_float(target_scalar), None))):
+            changed = True
+    return changed
+
+
+def _apply_flow_volume_fix(
+    ole32: Any,
+    flow: int,
+    clamped: float,
+    do_unmute: bool,
+    resolver: Callable[..., Any],
+    releaser: Callable[[int | None], None],
+    enum_creator: Callable[[Any], int],
+    describe_fn: Callable[[Any, int], Any],
+    scrub_label_fn: Callable[[str], str],
+) -> tuple[int, int]:
+    found = updated = 0
+    for dev_addr, _label in _iter_dualsense_flow_devices(
+        ole32, flow, resolver, releaser, enum_creator, describe_fn, scrub_label_fn
+    ):
+        found += 1
+        vol_ptr = _activate_dev_volume(dev_addr, resolver, releaser)
+        if vol_ptr is None:
+            continue
+        try:
+            if _apply_endpoint_fix(vol_ptr, clamped, do_unmute, resolver):
+                updated += 1
+        finally:
+            releaser(vol_ptr)
+    return found, updated
+
+
+def _set_dualsense_volume_impl(
+    direction: Literal["render", "capture"],
+    *,
+    target_scalar: float,
+    unmute: bool,
+    platform_name: str,
+    ole32_loader: Callable[[], Any],
+    enum_creator: Callable[[Any], int],
+    describe_fn: Callable[[Any, int], Any],
+    scrub_label_fn: Callable[[str], str],
+    resolver: Callable[..., Any] = _vtable_func,
+    releaser: Callable[[int | None], None] = com_release,
+) -> dict[str, object]:
+    if direction not in ("render", "capture"):
+        raise ValueError(f"direction must be 'render' or 'capture', got {direction!r}")
+    if isinstance(target_scalar, bool) or not isinstance(target_scalar, (int, float)):
+        raise ValueError(f"target_scalar must be finite float, got {type(target_scalar).__name__}")
+    raw_f = float(target_scalar)
+    if not math.isfinite(raw_f):
+        raise ValueError(f"target_scalar must be finite float, got {target_scalar!r}")
+    if not isinstance(unmute, bool):
+        raise ValueError(f"unmute must be a bool, got {type(unmute).__name__}")
+    clamped = max(0.0, min(1.0, raw_f))
+    if platform_name != "win32":
+        return {"ok": False, "found": 0, "updated": 0, "changed": False, "error": "Windows only"}
+    ole32 = ole32_loader()
+    init_hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
+    should_uninit = not _hr_failed(init_hr)
+    if not should_uninit and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
+        return {"ok": False, "found": 0, "updated": 0, "changed": False, "error": "COM init failed"}
+    flow = E_RENDER if direction == "render" else E_CAPTURE
+    try:
+        found, updated = _apply_flow_volume_fix(
+            ole32, flow, clamped, unmute, resolver, releaser,
+            enum_creator, describe_fn, scrub_label_fn,
+        )
+        return {
+            "ok": found > 0, "found": found, "updated": updated,
+            "changed": updated > 0, "error": None,
+        }
+    except OSError as exc:
+        return {
+            "ok": False, "found": 0, "updated": 0,
+            "changed": False, "error": sanitize_audio_error(exc),
+        }
+    finally:
+        if should_uninit:
+            ole32.CoUninitialize()

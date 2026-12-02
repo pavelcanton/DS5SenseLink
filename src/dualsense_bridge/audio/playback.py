@@ -105,7 +105,7 @@ def detect_loopback_capability(os_build: int | None = None) -> LoopbackCapabilit
             os_build=build,
             mode="unavailable",
             process_loopback_supported=False,
-            warning="Non-Windows platform detected; WASAPI loopback unavailable.",
+            warning="Захват звука WASAPI недоступен на этой платформе (требуется Windows).",
         )
     if build >= WIN11_PROCESS_LOOPBACK_MIN_BUILD:
         return LoopbackCapability(
@@ -119,9 +119,9 @@ def detect_loopback_capability(os_build: int | None = None) -> LoopbackCapabilit
         mode="system_loopback_fallback",
         process_loopback_supported=False,
         warning=(
-            f"Windows build {build} (< {WIN11_PROCESS_LOOPBACK_MIN_BUILD}) does not support "
-            "AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK. Using system-wide WASAPI loopback "
-            "fallback (Discord/browser audio may also trigger Audio-to-Haptics)."
+            f"Windows сборки {build} (< {WIN11_PROCESS_LOOPBACK_MIN_BUILD}) не поддерживает "
+            "изолированный захват процесса WASAPI. Используется системный захват звука "
+            "(звуки Discord и браузера тоже могут передаваться в виброотдачу)."
         ),
     )
 

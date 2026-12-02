@@ -7,9 +7,9 @@ import ctypes
 import logging
 import math
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from ctypes import wintypes
-from typing import Any
+from typing import Any, Literal
 
 from dualsense_bridge.audio import _win32_timer as _wt
 from dualsense_bridge.audio._com_primitives import (
@@ -103,15 +103,18 @@ from dualsense_bridge.audio._wasapi_capture import (
     _MAX_CAPTURE_WAIT_TIMEOUT_MS,
     _MAX_CONSECUTIVE_ZERO_FRAME_PACKETS,
     _UNPACK_512_F32,
+    DualSenseEndpointVolumeInfo,
     _activate_audio_client,
     _drain_capture_packet,
     _drain_capture_packet_planar,
     _get_audio_service,
     _get_f32_unpacker,
     _init_wasapi_client,
+    _inspect_dualsense_capture_impl,
     _read_capture_stereo_frames,
     _read_capture_stereo_planar,
     _select_ac3_period,
+    _set_dualsense_volume_impl,
     _try_init_wasapi_client3,
     _validate_capture_timeout_ms,
     build_capture_float32_format,
@@ -262,6 +265,14 @@ def _create_device_enumerator(ole32: Any) -> int:
     return int(enum_ptr.value)
 
 
+def _describe_enum_device(ole32: Any, dev_ptr: int) -> WasapiEndpointDescriptor:
+    desc = _describe_imm_device(ole32, dev_ptr)
+    ch, _mask = _read_mix_channels_and_mask(ole32, dev_ptr)
+    return desc if ch <= 0 else WasapiEndpointDescriptor(
+        desc.endpoint_id, desc.friendly_name, desc.instance_id, desc.is_dualsense, ch
+    )
+
+
 def _enum_collection_devices(ole32: Any, coll_val: int) -> list[WasapiEndpointDescriptor]:
     count = wintypes.UINT(0)
     get_count = _vtable_func(coll_val, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))
@@ -277,7 +288,7 @@ def _enum_collection_devices(ole32: Any, coll_val: int) -> list[WasapiEndpointDe
         if dev_ptr.value:
             try:
                 if not _hr_failed(hr_item):
-                    results.append(_describe_imm_device(ole32, int(dev_ptr.value)))
+                    results.append(_describe_enum_device(ole32, int(dev_ptr.value)))
             finally:
                 com_release(int(dev_ptr.value))
     return results
@@ -498,6 +509,35 @@ def inspect_audio_routing() -> AudioRoutingSnapshot:
             ole32.CoUninitialize()
 
 
+def inspect_dualsense_capture_endpoints(
+    *, _platform: str | None = None, _ole32_loader: Callable[[], Any] | None = None,
+    _vtable_resolver: Callable[..., Any] | None = None,
+    _releaser: Callable[[int | None], None] | None = None,
+    _describe_fn: Callable[[Any, int], Any] | None = None,
+) -> tuple[DualSenseEndpointVolumeInfo, ...]:
+    """Read-only probe of active DualSense capture endpoints & volumes (T1-HW-06)."""
+    return _inspect_dualsense_capture_impl(
+        platform_name=sys.platform if _platform is None else _platform,
+        ole32_loader=_ole32_loader or _load_ole32, enum_creator=_create_device_enumerator,
+        describe_fn=_describe_fn or _describe_imm_device, scrub_label_fn=_scrub_endpoint_label,
+        resolver=_vtable_resolver or _vtable_func, releaser=_releaser or com_release)
+
+def set_dualsense_endpoint_volume(
+    direction: Literal["render", "capture"], *, target_scalar: float = 0.85, unmute: bool = True,
+    _platform: str | None = None, _ole32_loader: Callable[[], Any] | None = None,
+    _vtable_resolver: Callable[..., Any] | None = None,
+    _releaser: Callable[[int | None], None] | None = None,
+    _describe_fn: Callable[[Any, int], Any] | None = None,
+) -> dict[str, object]:
+    """Safely unmute and raise active DualSense render/capture endpoint volume via COM."""
+    return _set_dualsense_volume_impl(
+        direction, target_scalar=target_scalar, unmute=unmute,
+        platform_name=sys.platform if _platform is None else _platform,
+        ole32_loader=_ole32_loader or _load_ole32, enum_creator=_create_device_enumerator,
+        describe_fn=_describe_fn or _describe_imm_device, scrub_label_fn=_scrub_endpoint_label,
+        resolver=_vtable_resolver or _vtable_func, releaser=_releaser or com_release)
+
+
 __all__ = [
     "AUDCLNT_BUFFERFLAGS_SILENT", "AUDCLNT_E_DEVICE_INVALIDATED",
     "AUDCLNT_E_ENDPOINT_CREATE_FAILED", "AUDCLNT_E_RESOURCES_INVALIDATED",
@@ -528,7 +568,7 @@ __all__ = [
     "_TIMER_ATEXIT_REGISTERED", "_TIMER_K32_DLL", "_TIMER_LOCK",
     "_TIMER_POWER_OPTED_OUT", "_TIMER_REFCOUNT", "_TIMER_WINMM_DLL",
     "_UNPACK_512_F32", "AudioEndpointRoutingInfo", "AudioRoutingSnapshot", "ComGuid",
-    "PropVariant", "PropertyKey", "RenderSampleFormat",
+    "DualSenseEndpointVolumeInfo", "PropVariant", "PropertyKey", "RenderSampleFormat",
     "WasapiDeviceInvalidatedError", "WasapiEndpointDescriptor", "WasapiRenderFormat",
     "WaveFormatEx", "WaveFormatExtensible", "_ProcessPowerThrottlingState",
     "_activate_audio_client", "_bind_kernel32_events", "_clamp_finite_scalar",
@@ -547,8 +587,9 @@ __all__ = [
     "_validate_capture_timeout_ms", "_vtable_func", "acquire_high_res_timer_1ms",
     "build_capture_float32_format", "com_release", "enter_pro_audio_mmcss",
     "enumerate_wasapi_render_endpoints", "high_res_timer_scope",
-    "inspect_audio_routing", "inspect_render_mix_format", "is_dualsense_instance_id",
-    "leave_pro_audio_mmcss", "make_guid", "release_high_res_timer_1ms",
-    "sanitize_audio_error", "sync_high_res_timer_1ms",
+    "inspect_audio_routing", "inspect_dualsense_capture_endpoints",
+    "inspect_render_mix_format", "is_dualsense_instance_id", "leave_pro_audio_mmcss",
+    "make_guid", "release_high_res_timer_1ms", "sanitize_audio_error",
+    "set_dualsense_endpoint_volume", "sync_high_res_timer_1ms",
     "unpack_capture_float32_planar", "unpack_capture_float32_stereo",
 ]
