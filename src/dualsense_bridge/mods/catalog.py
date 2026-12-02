@@ -291,6 +291,7 @@ class ModCatalogEntry(BaseModel):
     sha256_asset_pattern: str | None = None
     pinned_sha256: str | None = None
     requires_manual_exec: bool = False
+    story_only: bool = False
     requires: tuple[str, ...] = Field(default=(), max_length=32)
     notes: str = ""
     recommended: bool = False
@@ -368,6 +369,11 @@ class ModCatalogEntry(BaseModel):
     @classmethod
     def _validate_requires_manual_exec(cls, value: Any) -> bool:
         return _validate_strict_bool(value, field_name="requires_manual_exec")
+
+    @field_validator("story_only", mode="before")
+    @classmethod
+    def _validate_story_only(cls, value: Any) -> bool:
+        return _validate_strict_bool(value, field_name="story_only")
 
     @field_validator("recommended", mode="before")
     @classmethod
@@ -497,6 +503,7 @@ class ModCatalogEntry(BaseModel):
             "sha256_asset_pattern": self.sha256_asset_pattern,
             "pinned_sha256": self.pinned_sha256,
             "requires_manual_exec": self.requires_manual_exec,
+            "story_only": self.story_only,
             "requires": list(self.requires),
             "notes": self.notes,
             "recommended": self.recommended,

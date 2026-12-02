@@ -447,13 +447,6 @@ def _select_nexus_file_entry(files_json: Any, mod_id: str) -> dict[str, Any]:
     return (main_files or files_list)[-1]
 
 
-def _choose_nexus_file(files_json: Any, mod_id: str) -> tuple[int, str]:
-    chosen = _select_nexus_file_entry(files_json, mod_id)
-    file_id = _parse_nexus_file_id(chosen, mod_id)
-    filename = sanitize_filename(str(chosen.get("file_name") or f"{mod_id}.zip"))
-    return file_id, filename
-
-
 def _extract_catalog_nexus_num_id(entry: ModCatalogEntry) -> str | None:
     parts = urlsplit(entry.release_api_url).path.strip("/").split("/")
     if (

@@ -241,7 +241,7 @@ def test_v062_mods_catalog_27_mods_dependencies_and_prerequisites_ru_audit() -> 
     assert any("Steam Input" in p for p in oldkrab.prerequisites_ru)
 
     zyan = cat.get("zyancalili_rdr2_dsx")
-    assert zyan.requires == ("scripthookrdr2dotnet_v2", "lemonui", "ultimate_asi_loader")
+    assert zyan.requires == ("ultimate_asi_loader",)
     assert any("ScriptHookRDR2" in p for p in zyan.prerequisites_ru)
 
     ps_icons = cat.get("nexus_rdr2_ps_icons")
@@ -249,7 +249,7 @@ def test_v062_mods_catalog_27_mods_dependencies_and_prerequisites_ru_audit() -> 
 
     for gta_id in ("zelmer69_dualsense4gta5", "vrtn096_dualsensev"):
         gta_mod = cat.get(gta_id)
-        assert gta_mod.requires == ("scripthookvdotnet", "lemonui", "ultimate_asi_loader")
+        assert gta_mod.requires == ("scripthookvdotnet", "ultimate_asi_loader")
         assert any("ScriptHookV" in p for p in gta_mod.prerequisites_ru)
         assert any(".rar" in p or "7-Zip" in p for p in gta_mod.prerequisites_ru)
 

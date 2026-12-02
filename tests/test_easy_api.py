@@ -1106,7 +1106,7 @@ def _corrupt_staged_zip(
 def test_easy_api_judge_security_regressions(tmp_path: pathlib.Path) -> None:
     """Regressions for Wave 2 security audit (#290 items #1-#7)."""
     tracker = _easy_models.UnknownGameTracker()
-    for bad_fg in (r"C:\Users\Will\Secret\game.exe", "../evil.exe", "foo:bar.exe", "con.exe"):
+    for bad_fg in (r"C:\Users\Alice\Secret\game.exe", "../evil.exe", "foo:bar.exe", "con.exe"):
         assert tracker.observe(bad_fg, None, now=100.0) is None
         assert tracker.observe(bad_fg, None, now=110.0) is None
 

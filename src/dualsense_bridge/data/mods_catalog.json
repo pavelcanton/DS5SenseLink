@@ -18,6 +18,7 @@
     "page_url": "https://github.com/OldKrab/rdr2-dualsense/releases/tag/v1.4.0",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": true,
     "recommended_label": "⭐ Рекомендуем · курки и вибрация",
     "role": "triggers_haptics",
@@ -61,9 +62,8 @@
     "page_url": "https://github.com/Zyancalili/RDR2-DSX-Rumble/releases/tag/v1.8.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "requires": [
-      "scripthookrdr2dotnet_v2",
-      "lemonui",
       "ultimate_asi_loader"
     ],
     "recommended": false,
@@ -74,18 +74,18 @@
       "Адаптивные курки для огнестрельного оружия, лука и прицеливания",
       "Усиленная вибрация при стрельбе, скачке на коне и столкновениях",
       "Работает через встроенный мост программы — проще переживает патчи игры",
-      "Настройка силы эффектов прямо в игре через меню LemonUI"
+      "Настройка силы эффектов прямо в игре через встроенное меню по клавише F11"
     ],
-    "community_review": "Хороший запасной вариант, если прямой мод OldKrab перестал работать после свежего патча или хочется крутить ползунки в меню. Ощущения менее детальные, чем у OldKrab, и потребуются ScriptHookRDR2 + 3 загрузчика (ScriptHookRDR2DotNet-V2, LemonUI, Ultimate ASI Loader). Только для сюжетного режима!",
+    "community_review": "Хороший запасной вариант, если прямой мод OldKrab перестал работать после свежего патча или хочется крутить ползунки в меню по F11. Версия v1.8.2 — чистый C++ .asi-мод: потребуются только ScriptHookRDR2 и Ultimate ASI Loader (без .NET и LemonUI). Только для сюжетного режима!",
     "connection_req": "USB или Bluetooth — эффекты передаются через встроенный мост DualSense Bridge.",
     "pair_with": [
       "nexus_rdr2_ps_icons"
     ],
     "prerequisites_ru": [
-      "ScriptHookRDR2 (dev-c.com) + 3 загрузчика: ScriptHookRDR2DotNet-V2, LemonUI и Ultimate ASI Loader",
+      "ScriptHookRDR2 (dev-c.com) и Ultimate ASI Loader (v1.8.2 — чистый C++ .asi, без .NET и LemonUI)",
       "Только для сюжетного режима RDR2 (перед Red Dead Online удалите файлы модов)"
     ],
-    "notes": "Работает через встроенный мост DualSense Bridge без конфликтов. Требует ScriptHookRDR2 и 3 загрузчика (ScriptHookRDR2DotNet-V2, LemonUI, Ultimate ASI Loader)."
+    "notes": "Работает через встроенный мост DualSense Bridge (чистый C++ .asi + меню F11). Требует только ScriptHookRDR2 и Ultimate ASI Loader."
   },
   {
     "id": "zelmer69_dualsense4gta5",
@@ -106,9 +106,9 @@
     "page_url": "https://github.com/zelmer69/dualsense4GTA5/releases/tag/1.4.5.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": true,
+    "story_only": true,
     "requires": [
       "scripthookvdotnet",
-      "lemonui",
       "ultimate_asi_loader"
     ],
     "recommended": true,
@@ -119,16 +119,16 @@
       "Отдельные профили нажатия курков для пистолетов, автоматов, снайперских винтовок и дробовиков",
       "Упругое сопротивление педалей газа и тормоза при вождении",
       "Работает через встроенный мост программы без платных приложений",
-      "Гибкая настройка эффектов в игре через меню LemonUI"
+      "Гибкая настройка эффектов в игре через меню NativeUI"
     ],
-    "community_review": "Один из самых проверенных и популярных DualSense-модов для классической GTA V (Legacy), на его основе сделали многие форки сообщества. Нюансы: архив .rar нужно распаковать вручную, понадобятся 3 загрузчика, и мод строго для сюжетки — перед GTA Online файлы нужно удалить. Для GTA V Enhanced мод не нужен: там есть родная поддержка по USB.",
+    "community_review": "Один из самых проверенных и популярных DualSense-модов для классической GTA V (Legacy), на его основе сделали многие форки сообщества. Нюансы: архив .rar нужно распаковать вручную, понадобятся 2 загрузчика (ScriptHookVDotNet и Ultimate ASI Loader; меню работает на NativeUI без LemonUI), и мод строго для сюжетки — перед GTA Online файлы нужно удалить. Для GTA V Enhanced мод не нужен: там есть родная поддержка по USB.",
     "connection_req": "USB или Bluetooth через встроенный мост DualSense Bridge (требуется ручная распаковка .rar).",
     "pair_with": [],
     "prerequisites_ru": [
-      "ScriptHookV (dev-c.com) + ScriptHookVDotNet, LemonUI и Ultimate ASI Loader",
+      "ScriptHookV (dev-c.com), ScriptHookVDotNet и Ultimate ASI Loader (меню на NativeUI, LemonUI не нужен)",
       "Архиватор 7-Zip или WinRAR для ручной распаковки .rar в папку GTA V Legacy (только сюжетка)"
     ],
-    "notes": "Архив .rar сохраняется в downloads/mods/ для ручной распаковки через 7-Zip/WinRAR. Работает через встроенный мост с ScriptHookVDotNet."
+    "notes": "Архив .rar сохраняется в downloads/mods/ для ручной распаковки через 7-Zip/WinRAR. Работает через встроенный мост с ScriptHookVDotNet и NativeUI."
   },
   {
     "id": "vrtn096_dualsensev",
@@ -149,9 +149,9 @@
     "page_url": "https://github.com/vrtn096/DualSenseV/releases/tag/v1.1.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": true,
+    "story_only": true,
     "requires": [
       "scripthookvdotnet",
-      "lemonui",
       "ultimate_asi_loader"
     ],
     "recommended": false,
@@ -164,14 +164,14 @@
       "Встроенное меню настроек внутри игры по клавише F10",
       "Работает через встроенный мост DualSense Bridge"
     ],
-    "community_review": "Игрокам нравятся смена цвета подсветки под активного героя, полицейские мигалки и простое меню по F10. Обновляется реже, чем dualsense4GTA5, и также требует ручной распаковки .rar и трёх загрузчиков. Строго для одиночного режима — в GTA Online с ним заходить нельзя.",
+    "community_review": "Игрокам нравятся смена цвета подсветки под активного героя, полицейские мигалки и простое меню по F10. Обновляется реже, чем dualsense4GTA5, требует ручной распаковки .rar и двух загрузчиков (ScriptHookVDotNet и Ultimate ASI Loader; LemonUI.SHVDN3.dll уже встроен через Costura). Строго для одиночного режима — в GTA Online с ним заходить нельзя.",
     "connection_req": "USB или Bluetooth через встроенный мост DualSense Bridge (ручная распаковка .rar).",
     "pair_with": [],
     "prerequisites_ru": [
-      "ScriptHookV (dev-c.com) + ScriptHookVDotNet, LemonUI и Ultimate ASI Loader",
+      "ScriptHookV (dev-c.com), ScriptHookVDotNet и Ultimate ASI Loader (LemonUI уже встроен через Costura)",
       "Архиватор 7-Zip или WinRAR для ручной распаковки .rar в папку GTA V Legacy (только сюжетка)"
     ],
-    "notes": "Архив .rar для GTA V Legacy (оружие и подсветка через встроенный мост). Распакуйте из downloads/mods/."
+    "notes": "Архив .rar для GTA V Legacy (оружие и подсветка через встроенный мост; LemonUI встроен). Распакуйте из downloads/mods/."
   },
   {
     "id": "tpetsas_control",
@@ -202,7 +202,7 @@
       "Работает автономно без сторонних программ-посредников",
       "Открытый исходный код (MIT) и понятный мастер установки"
     ],
-    "community_review": "Один из самых высоко оценённых DualSense-модов на ПК: игроки отмечают, что каждая форма Табельного оружия чувствуется по-разному и возвращаться к обычным куркам уже не хочется. Установщик .exe скачивается для ручного запуска ради безопасности; после ручной установки включите уступку геймпада моду для игры в Pro-режиме (Вкладка 1 «Обзор»), чтобы мост не конфликтовал с модом.",
+    "community_review": "Один из самых высоко оценённых DualSense-модов на ПК: игроки отмечают, что каждая форма Табельного оружия чувствуется по-разному и возвращаться к обычным куркам уже не хочется. Установщик .exe скачивается для ручного запуска ради безопасности; после установки включите уступку геймпада моду для Control в карточке игры или в Pro-режиме (Вкладка 1 «Обзор»), чтобы мост не конфликтовал с модом.",
     "connection_req": "Рекомендуется кабель USB (или DS5Dongle); отключите Steam Input в свойствах игры.",
     "pair_with": [],
     "prerequisites_ru": [
@@ -240,7 +240,7 @@
       "Прямая работа с геймпадом без сторонних платных приложений",
       "Открытый исходный код (MIT) от автора популярного мода для Control"
     ],
-    "community_review": "Фанаты ремейка хвалят мод за то, что он закрывает главный пробел ПК-порта, где адаптивные курки с PS5 так и не появились официально. Скачивается в виде .exe-установщика для ручного запуска после проверки; после ручной установки включите уступку геймпада моду для игры в Pro-режиме (Вкладка 1 «Обзор»), чтобы избежать конфликтов с мостом.",
+    "community_review": "Фанаты ремейка хвалят мод за то, что он закрывает главный пробел ПК-порта, где адаптивные курки с PS5 так и не появились официально. Скачивается в виде .exe-установщика для ручного запуска после проверки; после установки включите уступку геймпада моду для Dead Space в карточке игры или в Pro-режиме (Вкладка 1 «Обзор»), чтобы избежать конфликтов с мостом.",
     "connection_req": "Кабель USB (или DS5Dongle); Steam Input для игры лучше отключить.",
     "pair_with": [],
     "prerequisites_ru": [
@@ -278,7 +278,7 @@
       "Прямое управление геймпадом без лишних программ в фоне",
       "Открытый исходный код (MIT) и простой мастер установки"
     ],
-    "community_review": "Игроки отмечают, что адаптивные курки отлично ложатся на динамику DOOM (2016) и делают переключение между оружием ощутимее. Установщик .exe никогда не запускается сам — проверьте файл и запустите вручную; после ручной установки включите уступку геймпада моду для игры в Pro-режиме (Вкладка 1 «Обзор»), чтобы мост уступал ему управление.",
+    "community_review": "Игроки отмечают, что адаптивные курки отлично ложатся на динамику DOOM (2016) и делают переключение между оружием ощутимее. Установщик .exe никогда не запускается сам — проверьте файл и запустите вручную; после установки включите уступку геймпада моду для DOOM (2016) в карточке игры или в Pro-режиме (Вкладка 1 «Обзор»), чтобы мост уступал ему управление.",
     "connection_req": "Кабель USB (или DS5Dongle); отключите Steam Input в настройках игры.",
     "pair_with": [],
     "prerequisites_ru": [
@@ -373,14 +373,14 @@
       "skyrim_se"
     ],
     "repo": "osyka-yuri/InputNextAdapters",
-    "version": "skyrim-se/v0.1.0",
+    "version": "skyrim-se/v0.2.0",
     "license": "MIT",
     "stars": 0,
     "trust": "community",
     "bridge_mode": "companion",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNextAdapters/releases/tags/skyrim-se/v0.1.0",
-    "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/skyrim-se/v0.1.0",
+    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNextAdapters/releases/tags/skyrim-se/v0.2.0",
+    "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/skyrim-se/v0.2.0",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "requires": [
@@ -396,7 +396,7 @@
       "Работает напрямую с InputNext без платных приложений",
       "Открытый код (MIT) и установка из .zip с откатом в 1 клик"
     ],
-    "community_review": "Перспективная современная альтернатива моду с NexusMods, особенно если нужна HD-вибрация по USB. Проект ещё на ранней версии (v0.1.0), поэтому отзывов пока мало — для проверенной классики проще начать с NexusMods #66165. Требует базовый модуль InputNext.",
+    "community_review": "Перспективная современная альтернатива моду с NexusMods, особенно если нужна HD-вибрация по USB. Проект ещё на ранней версии (v0.2.0), поэтому отзывов пока мало — для проверенной классики проще начать с NexusMods #66165. Требует базовый модуль InputNext.",
     "connection_req": "Кабель USB для HD-вибрации и полных эффектов (требуется InputNext).",
     "pair_with": [
       "osyka_inputnext"
@@ -416,14 +416,14 @@
       "fallout_4"
     ],
     "repo": "osyka-yuri/InputNextAdapters",
-    "version": "fallout4/v0.2.0",
+    "version": "fallout4/v0.3.0",
     "license": "MIT",
     "stars": 0,
     "trust": "community",
     "bridge_mode": "companion",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNextAdapters/releases/tags/fallout4/v0.2.0",
-    "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/fallout4/v0.2.0",
+    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNextAdapters/releases/tags/fallout4/v0.3.0",
+    "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/fallout4/v0.3.0",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "requires": [
@@ -439,7 +439,7 @@
       "Динамическая подсветка геймпада под игровые события",
       "Открытый код (MIT) и безопасная установка из .zip с откатом"
     ],
-    "community_review": "Единственное готовое открытое решение с прямым адаптером под Fallout 4 в нашем каталоге. Версия ещё молодая (v0.2.0), поэтому проверьте совместимость после свежих патчей Fallout 4 — при необходимости мод откатывается в 1 клик. Требует базовый модуль InputNext.",
+    "community_review": "Единственное готовое открытое решение с прямым адаптером под Fallout 4 в нашем каталоге. Версия ещё молодая (v0.3.0), поэтому проверьте совместимость после свежих патчей Fallout 4 — при необходимости мод откатывается в 1 клик. Требует базовый модуль InputNext.",
     "connection_req": "Кабель USB для HD-вибрации и полных эффектов (требуется InputNext).",
     "pair_with": [
       "osyka_inputnext"
@@ -731,6 +731,7 @@
     "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet/releases",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": false,
     "recommended_label": "Загрузчик · для модов GTA V Legacy",
     "role": "loader_dependency",
@@ -740,13 +741,14 @@
       "Необходим для работы dualsense4GTA5 и DualSenseV",
       "Проверенная временем открытая библиотека сообщества (Zlib)"
     ],
-    "community_review": "Обязательный фундамент для скриптовых модов GTA V Legacy. Перед входом в GTA Online его вместе с модами нужно временно убрать из папки игры. Для новой GTA V Enhanced не подходит и не нужен.",
+    "community_review": "Обязательный фундамент для скриптовых модов GTA V Legacy. Важно: релиз v3.6.0 вылетает по клавише F4 в GTA V версии 1.0.3258 и выше — для актуальной игры ставьте сборку scripthookvdotnet-nightly. Перед GTA Online уберите файлы из папки игры; для GTA V Enhanced не нужен.",
     "connection_req": "Распаковывается в папку игры рядом с GTA5.exe; нужен только для сюжетного режима.",
     "pair_with": [],
     "prerequisites_ru": [
-      "ScriptHookV (dev-c.com) и .NET Framework 4.8 в папке GTA V Legacy (только сюжетный режим)"
+      "ScriptHookV (dev-c.com) и .NET Framework 4.8 в папке GTA V Legacy (только сюжетный режим)",
+      "Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4)"
     ],
-    "notes": "Обязательный .NET загрузчик скриптов для модов dualsense4GTA5 и DualSenseV в GTA V Legacy."
+    "notes": "Обязательный .NET загрузчик для dualsense4GTA5 и DualSenseV в GTA V Legacy. Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4)."
   },
   {
     "id": "scripthookrdr2dotnet_v2",
@@ -767,22 +769,23 @@
     "page_url": "https://github.com/Halen84/ScriptHookRDR2DotNet-V2/releases",
     "sha256_asset_pattern": null,
     "requires_manual_exec": true,
+    "story_only": true,
     "recommended": false,
-    "recommended_label": "Загрузчик · для RDR2 DSX Rumble",
+    "recommended_label": "Дополнительный загрузчик · C# в RDR2",
     "role": "loader_dependency",
-    "summary_ru": "Служебный загрузчик C#-скриптов для RDR2: нужен только для альтернативного мода RDR2 DSX Rumble (для рекомендуемого OldKrab он не требуется).",
+    "summary_ru": "Дополнительный загрузчик C#-скриптов для RDR2: для OldKrab и RDR2 DSX Rumble v1.8.2 он не требуется, нужен только сторонним C#-модам.",
     "what_it_adds": [
-      "Позволяет запускать C#-моды внутри Red Dead Redemption 2",
-      "Необходим для работы Zyancalili RDR2 DSX Rumble",
+      "Позволяет запускать сторонние C#-моды внутри Red Dead Redemption 2",
+      "Для OldKrab и RDR2 DSX Rumble v1.8.2 (чистый C++ .asi) не требуется",
       "Поддерживает современные версии скриптовых модов RDR2"
     ],
-    "community_review": "Стандартная библиотека сообщества для C#-модов RDR2. Распространяется в архиве .rar (потребуется ручная распаковка). Если вы ставите рекомендуемый мод OldKrab, этот загрузчик вам не нужен. Перед Red Dead Online обязательно удалить!",
+    "community_review": "Стандартная библиотека сообщества для сторонних C#-модов RDR2. Распространяется в архиве .rar (потребуется ручная распаковка). Для OldKrab и RDR2 DSX Rumble v1.8.2 этот загрузчик не нужен. Перед Red Dead Online обязательно удалить!",
     "connection_req": "Ручная распаковка .rar в папку с RDR2.exe; строго для сюжетного режима.",
     "pair_with": [],
     "prerequisites_ru": [
       "ScriptHookRDR2 (dev-c.com) и архиватор 7-Zip/WinRAR для ручной распаковки .rar в папку RDR2 (только сюжетка)"
     ],
-    "notes": "Обязательный .NET загрузчик для RDR2-DSX-Rumble (не нужен для OldKrab). Архив .rar для ручной распаковки через 7-Zip/WinRAR."
+    "notes": "Дополнительный .NET загрузчик для сторонних C#-модов RDR2 (не нужен для OldKrab и RDR2-DSX-Rumble v1.8.2). Архив .rar для ручной распаковки через 7-Zip/WinRAR."
   },
   {
     "id": "lemonui",
@@ -804,22 +807,23 @@
     "page_url": "https://github.com/LemonUIbyLemon/LemonUI/releases",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": false,
-    "recommended_label": "Загрузчик · меню для RDR2 и GTA V",
+    "recommended_label": "Дополнительный загрузчик · меню скриптов",
     "role": "loader_dependency",
-    "summary_ru": "Служебная библиотека внутриигровых меню: нужна для RDR2 DSX Rumble, dualsense4GTA5 и DualSenseV (для OldKrab в RDR2 не требуется).",
+    "summary_ru": "Дополнительная библиотека внутриигровых меню для сторонних C#-модов Rockstar (для OldKrab, RDR2 DSX v1.8.2, dualsense4GTA5 и DualSenseV отдельно не нужна).",
     "what_it_adds": [
-      "Отображает удобные меню настроек модов прямо поверх игры",
-      "Требуется для RDR2 DSX Rumble, dualsense4GTA5 и DualSenseV",
+      "Отображает удобные меню настроек сторонних C#-модов прямо поверх игры",
+      "Для DualSense-модов каталога отдельно не требуется (DualSenseV вшивает её сам)",
       "Открытая и лёгкая библиотека (MIT)"
     ],
-    "community_review": "Надёжная и популярная библиотека меню для модов Rockstar. Самостоятельно в игре ничего не меняет — ставьте её только вместе с модами, которым она требуется. Перед сетевой игрой убирайте вместе с загрузчиками.",
+    "community_review": "Надёжная и популярная библиотека меню для сторонних C#-модов Rockstar. Самостоятельно ничего не меняет и не требуется ни для RDR2 DSX Rumble v1.8.2 (C++), ни для dualsense4GTA5 (NativeUI), ни для DualSenseV (вшита через Costura). Перед сетевой игрой убирайте вместе с загрузчиками.",
     "connection_req": "Ставится в папку scripts внутри каталога игры; строго для одиночного режима.",
     "pair_with": [],
     "prerequisites_ru": [
       "ScriptHookVDotNet (для GTA V Legacy) или ScriptHookRDR2DotNet-V2 (для RDR2)"
     ],
-    "notes": "Библиотека UI-меню, необходимая для RDR2 DSX Rumble, dualsense4GTA5 и DualSenseV."
+    "notes": "Дополнительная библиотека UI-меню для сторонних C#-модов GTA V / RDR2 (для основных DualSense-модов каталога не требуется)."
   },
   {
     "id": "ultimate_asi_loader",
@@ -841,6 +845,7 @@
     "page_url": "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": false,
     "recommended_label": "Загрузчик · базовый ASI-загрузчик",
     "role": "loader_dependency",
@@ -875,6 +880,7 @@
     "page_url": "https://www.nexusmods.com/reddeadredemption2/mods/660",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": true,
     "recommended_label": "⭐ В пару · иконки PlayStation",
     "role": "ps_icons",

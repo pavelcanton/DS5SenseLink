@@ -882,6 +882,43 @@ _COALESCED_CONTROL_TYPES = frozenset(
 )
 
 
+def _apply_single_dsx_instruction(
+    instr: DsxInstructionModel,
+    engine: DualSenseWorkbenchEngine,
+    state: _PendingPacketState,
+    valid_ttl: float,
+    errors: list[str],
+) -> tuple[int, bool]:
+    """Apply or stage one validated DSX instruction; return (applied_delta, need_status)."""
+    itype = DsxInstructionType(instr.type)
+    p = instr.parameters
+    if itype == DsxInstructionType.INVALID:
+        return 0, False
+    _validate_controller_index(
+        p, allow_missing=(itype == DsxInstructionType.GET_CONTROLLER_STATUS)
+    )
+    if itype in _COALESCED_CONTROL_TYPES:
+        _stage_led_trigger_or_rumble(itype, p, state)
+        return 0, False
+    if itype == DsxInstructionType.HAPTIC_FEEDBACK:
+        state.haptics = (_clamp(_as_int(p, 1, 128), 0, 255), _clamp(_as_int(p, 2, 128), 0, 255))
+        return 1, False
+    if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
+        if len(p) < 2 or not isinstance(p[1], str):
+            raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
+        state.audio_b64 = _validate_base64_audio_payload(p[1])
+        return 0, False
+    if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
+        superseded = state.mod_count + sum(c for _, c, _ in state.triggers.values())
+        state.reset()
+        engine.reset_mod_override()
+        return superseded + 1, False
+    flushed = _flush_pending_controls(engine, state, valid_ttl, errors)
+    _flush_coalesced_haptics(engine, state.haptics, errors)
+    state.haptics = None
+    return flushed + 1, True
+
+
 def _run_packet_instructions(
     packet: DsxPacketModel,
     engine: DualSenseWorkbenchEngine,
@@ -896,36 +933,11 @@ def _run_packet_instructions(
 
     for instr in packet.instructions:
         try:
-            itype = DsxInstructionType(instr.type)
-            p = instr.parameters
-            if itype == DsxInstructionType.INVALID:
-                continue
-            _validate_controller_index(
-                p, allow_missing=(itype == DsxInstructionType.GET_CONTROLLER_STATUS)
+            delta, wants_status = _apply_single_dsx_instruction(
+                instr, engine, state, valid_ttl, errors
             )
-            if itype in _COALESCED_CONTROL_TYPES:
-                _stage_led_trigger_or_rumble(itype, p, state)
-            elif itype == DsxInstructionType.HAPTIC_FEEDBACK:
-                state.haptics = (
-                    _clamp(_as_int(p, 1, 128), 0, 255),
-                    _clamp(_as_int(p, 2, 128), 0, 255),
-                )
-                applied += 1
-            elif itype == DsxInstructionType.AUDIO_PLAY_BASE64:
-                if len(p) < 2 or not isinstance(p[1], str):
-                    raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
-                state.audio_b64 = _validate_base64_audio_payload(p[1])
-            elif itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
-                superseded = state.mod_count + sum(c for _, c, _ in state.triggers.values())
-                state.reset()
-                engine.reset_mod_override()
-                applied += superseded + 1
-            else:
-                applied += _flush_pending_controls(engine, state, valid_ttl, errors)
-                _flush_coalesced_haptics(engine, state.haptics, errors)
-                state.haptics = None
-                need_status = True
-                applied += 1
+            applied += delta
+            need_status = need_status or wants_status
         except UnsafeTriggerOpcodeError as exc:
             blocked += 1
             errors.append(scrub_windows_paths(str(exc)))
