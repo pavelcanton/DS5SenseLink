@@ -576,11 +576,8 @@ def _verify_failover_and_metadata_guard(err_code: int, monkeypatch: pytest.Monke
     assert chosen.device_info.path == d_good.path and chosen.is_connected
     chosen.close()
     tx_s, _ = _open_usb()
-    def _stale_meta() -> dict[str, str]:
-        tx_s.close()
-        return {"mac_address": "AA:BB:CC:DD:EE:FF"}
-    monkeypatch.setattr(tx_s, "_parse_metadata_updates", _stale_meta)
-    tx_s._query_device_metadata()
+    assert not hasattr(tx_s, "_query_device_metadata")
+    tx_s.close()
     assert tx_s.device_info.mac_address == ""
 @pytest.mark.unit
 @pytest.mark.parametrize("err_code", [6, 55, 433, 1167, 31, 5])

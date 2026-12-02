@@ -28,10 +28,17 @@ _WAIT_OBJECT_0 = 0
 _WAIT_TIMEOUT = 258
 _WAIT_FAILED = 0xFFFFFFFF
 _MAX_WAIT_TIMEOUT_MS = 0xFFFFFFFE
-# INVALID_HANDLE(6), GEN_FAILURE(31), DEV_NOT_EXIST(55), NO_SUCH_DEVICE(433), NOT_CONNECTED(1167)
-_DISCONNECT_ERRORS: frozenset[int] = frozenset({6, 31, 55, 433, 1167})
+# INVALID_HANDLE(6), NOT_READY(21), BAD_COMMAND(22), GEN_FAILURE(31),
+# DEV_NOT_EXIST(55), NO_SUCH_DEVICE(433), IO_DEVICE(1117), NOT_CONNECTED(1167)
+_DISCONNECT_ERRORS: frozenset[int] = frozenset({6, 21, 22, 31, 55, 433, 1117, 1167})
 # Feature IOCTL hard device-removal errors (excludes 31/ERROR_GEN_FAILURE for unsupported reports)
-_FEATURE_DISCONNECT_ERRORS: frozenset[int] = frozenset({6, 55, 433, 1167})
+_FEATURE_DISCONNECT_ERRORS: frozenset[int] = frozenset({6, 21, 22, 55, 433, 1117, 1167})
+# Transient semaphore timeout (121 = ERROR_SEM_TIMEOUT): disconnect only after >= 5 consecutive hits
+_TRANSIENT_TIMEOUT_ERROR = 121
+_TRANSIENT_TIMEOUT_THRESHOLD = 5
+_HIDP_FEATURE_REPORT = 2
+_HIDP_STATUS_SUCCESS = 0x00110000
+_MAX_HID_FEATURE_VALUE_CAPS = 1024
 
 # Quarantine pin list for kernel-referenced (OVERLAPPED, buffer) pairs whose blocking
 # GetOverlappedResult(..., True) reap was interrupted by a nested BaseException.
@@ -84,6 +91,43 @@ class _HidpCaps(ctypes.Structure):
         ("NumberFeatureButtonCaps", wintypes.USHORT),
         ("NumberFeatureValueCaps", wintypes.USHORT),
         ("NumberFeatureDataIndices", wintypes.USHORT),
+    ]
+
+
+class _HidpValueCaps(ctypes.Structure):
+    """Windows hidpi.h HIDP_VALUE_CAPS (72-byte ABI) for zero-transfer Feature Report checks."""
+
+    _fields_ = [
+        ("UsagePage", wintypes.USHORT),
+        ("ReportID", ctypes.c_ubyte),
+        ("IsAlias", wintypes.BOOLEAN),
+        ("BitField", wintypes.USHORT),
+        ("LinkCollection", wintypes.USHORT),
+        ("LinkUsage", wintypes.USHORT),
+        ("LinkUsagePage", wintypes.USHORT),
+        ("IsRange", wintypes.BOOLEAN),
+        ("IsStringRange", wintypes.BOOLEAN),
+        ("IsDesignatorRange", wintypes.BOOLEAN),
+        ("IsAbsolute", wintypes.BOOLEAN),
+        ("HasNull", wintypes.BOOLEAN),
+        ("Reserved", ctypes.c_ubyte),
+        ("BitSize", wintypes.USHORT),
+        ("ReportCount", wintypes.USHORT),
+        ("Reserved2", wintypes.USHORT * 5),
+        ("UnitsExp", wintypes.ULONG),
+        ("Units", wintypes.ULONG),
+        ("LogicalMin", wintypes.LONG),
+        ("LogicalMax", wintypes.LONG),
+        ("PhysicalMin", wintypes.LONG),
+        ("PhysicalMax", wintypes.LONG),
+        ("UsageMin", wintypes.USHORT),
+        ("UsageMax", wintypes.USHORT),
+        ("StringMin", wintypes.USHORT),
+        ("StringMax", wintypes.USHORT),
+        ("DesignatorMin", wintypes.USHORT),
+        ("DesignatorMax", wintypes.USHORT),
+        ("DataIndexMin", wintypes.USHORT),
+        ("DataIndexMax", wintypes.USHORT),
     ]
 
 
@@ -225,7 +269,51 @@ def _bind_hid() -> ctypes.WinDLL:
     hid.HidD_FreePreparsedData.restype = wintypes.BOOLEAN
     hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(_HidpCaps)]
     hid.HidP_GetCaps.restype = ctypes.c_long
+    with contextlib.suppress(AttributeError):
+        hid.HidP_GetValueCaps.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(_HidpValueCaps),
+            ctypes.POINTER(wintypes.USHORT),
+            ctypes.c_void_p,
+        ]
+        hid.HidP_GetValueCaps.restype = ctypes.c_long
     return hid
+
+
+def supports_feature_report_id(handle: int, hid: Any, report_id: int) -> bool:
+    """Zero-transfer HID descriptor check via HidP_GetValueCaps(HidP_Feature)."""
+    get_pd = getattr(hid, "HidD_GetPreparsedData", None)
+    free_pd = getattr(hid, "HidD_FreePreparsedData", None)
+    get_caps = getattr(hid, "HidP_GetCaps", None)
+    get_vc = getattr(hid, "HidP_GetValueCaps", None)
+    if not (callable(get_pd) and callable(free_pd) and callable(get_caps) and callable(get_vc)):
+        return False
+    preparsed = ctypes.c_void_p()
+    try:
+        if not get_pd(handle, ctypes.byref(preparsed)) or not preparsed.value:
+            return False
+    except (OSError, ctypes.ArgumentError):
+        return False
+    try:
+        caps = _HidpCaps()
+        if int(get_caps(preparsed, ctypes.byref(caps))) != _HIDP_STATUS_SUCCESS:
+            return False
+        n_caps = int(caps.NumberFeatureValueCaps)
+        if not (1 <= n_caps <= _MAX_HID_FEATURE_VALUE_CAPS):
+            return False
+        arr = (_HidpValueCaps * n_caps)()
+        length = wintypes.USHORT(n_caps)
+        if int(get_vc(_HIDP_FEATURE_REPORT, arr, ctypes.byref(length), preparsed)) != (
+            _HIDP_STATUS_SUCCESS
+        ):
+            return False
+        count = min(int(length.value), n_caps)
+        return any(int(arr[i].ReportID) == report_id for i in range(count))
+    except (OSError, ctypes.ArgumentError, ValueError):
+        return False
+    finally:
+        with contextlib.suppress(OSError, ctypes.ArgumentError):
+            free_pd(preparsed)
 
 
 @functools.lru_cache(maxsize=1)

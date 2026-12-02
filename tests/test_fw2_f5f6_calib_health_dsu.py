@@ -391,22 +391,10 @@ class TestTransportRawImuCalibration:
         assert [row[1] for row in k32_u.feature_ioctls] == [0x09, 0x20, 0x05]
         assert tx_u.raw_imu_calibration == usb_05
         k32_u.feature_responses[0x05] = bytes([0x77] * 41)
-        tx_u._raw_imu_calibration = None
-        tx_u._query_device_metadata()
+        tx_u.open()
         assert tx_u.raw_imu_calibration is None
-        orig_get_feat = tx_u._get_feature_report_overlapped
-
-        def _get_feat_then_close(rid: int, min_len: int) -> bytes | None:
-            if rid == 0x05:
-                tx_u.close()
-                return usb_05
-            return orig_get_feat(rid, min_len)
-
-        monkeypatch.setattr(tx_u, "_get_feature_report_overlapped", _get_feat_then_close)
-        tx_u._query_device_metadata()
-        assert tx_u.raw_imu_calibration is None
-        # Calling _query_device_metadata on already-closed USB transport returns early cleanly
-        tx_u._query_device_metadata()
+        assert not hasattr(tx_u, "_query_device_metadata")
+        tx_u.close()
         assert tx_u.raw_imu_calibration is None
 
 

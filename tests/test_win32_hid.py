@@ -1396,14 +1396,14 @@ class TestWin32CapsBtFeatureAndDisconnects:
         assert tx_bt.device_info.mac_address == ""
         assert tx_bt.device_info.firmware_version == ""
 
-        # Wrong report ID inside valid CRC triggers ValueError skip paths in _query_device_metadata
+        # Wrong report ID inside valid CRC triggers ValueError skip paths in _collect_open_metadata
         wrong_09 = bytearray(16)
         wrong_09[0] = 0x77
         k32_bt.feature_responses[0x09] = _oracle_sign_bt(0xA3, wrong_09)
         wrong_20 = bytearray(60)
         wrong_20[0] = 0x77
         k32_bt.feature_responses[0x20] = _oracle_sign_bt(0xA3, wrong_20)
-        tx_bt._query_device_metadata()
+        tx_bt.open()
         assert tx_bt.device_info.mac_address == "" and tx_bt.device_info.firmware_version == ""
         tx_bt.close()
 
