@@ -144,6 +144,53 @@ def pack_render_planar_f32_vcm_only(
     return out_f.tobytes()
 
 
+def pack_render_planar_f32(
+    stereo_l: list[float] | None,
+    stereo_r: list[float] | None,
+    vcm_l: list[float],
+    vcm_r: list[float],
+    ch: int,
+    *,
+    speaker_gain: float = 0.0,
+) -> bytes:
+    """Zero-tuple 4+ch float32 render packer with optional 3.5mm stereo ch1-2 passthrough."""
+    if isinstance(ch, bool) or not isinstance(ch, int) or not 4 <= ch <= _MAX_RENDER_CHANNELS:
+        raise ValueError(f"DualSense render requires ch in [4, {_MAX_RENDER_CHANNELS}], got {ch!r}")
+    if isinstance(speaker_gain, bool) or not isinstance(speaker_gain, (int, float)):
+        raise ValueError(f"speaker_gain must be numeric, got {type(speaker_gain).__name__}")
+    try:
+        gain_f = float(speaker_gain)
+    except OverflowError as exc:
+        raise ValueError("speaker_gain numeric value exceeds float range") from exc
+    gain = gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
+    if gain == 0.0 or stereo_l is None or stereo_r is None:
+        return pack_render_planar_f32_vcm_only(vcm_l, vcm_r, ch)
+    n_frames = min(len(stereo_l), len(stereo_r), len(vcm_l), len(vcm_r))
+    if n_frames == 0:
+        return b""
+    out_f = array.array("f", bytes(n_frames * ch * 4))
+    isf = math.isfinite
+    out_f[0::ch] = array.array(
+        "f",
+        [
+            (1.0 if (u := s * gain) > 1.0 else (-1.0 if u < -1.0 else u)) if isf(s) else 0.0
+            for s in stereo_l[:n_frames]
+        ],
+    )
+    out_f[1::ch] = array.array(
+        "f",
+        [
+            (1.0 if (u := s * gain) > 1.0 else (-1.0 if u < -1.0 else u)) if isf(s) else 0.0
+            for s in stereo_r[:n_frames]
+        ],
+    )
+    out_f[2::ch] = array.array("f", _sanitize_planar_f32(vcm_l, n_frames))
+    out_f[3::ch] = array.array("f", _sanitize_planar_f32(vcm_r, n_frames))
+    if sys.byteorder != "little":
+        out_f.byteswap()
+    return out_f.tobytes()
+
+
 def _pack_render_f32_vcm_only(
     vcm_slice: list[tuple[float, float]], ch: int, total: int
 ) -> bytes:
@@ -738,8 +785,11 @@ class Win32WasapiDualSenseRender:
             p_ms = round((self._period_frames * 1000.0) / sr) if self._period_frames > 0 else 10
             wait_ms = max(2, min(20, p_ms))
             wait_res = int(self._k32.WaitForSingleObject(self._event, wait_ms))
-            if wait_res == WAIT_FAILED:
-                raise OSError("WASAPI render WaitForSingleObject failed")
+            if (wait_res & 0xFFFFFFFF) == WAIT_FAILED:
+                raise WasapiDeviceInvalidatedError(
+                    "WASAPI render WaitForSingleObject failed (WAIT_FAILED)",
+                    hresult=AUDCLNT_E_DEVICE_INVALIDATED,
+                )
             if wait_res == WAIT_OBJECT_0:
                 hr_pad = int(self._fn_get_pad(self._client, ctypes.byref(padding)))
                 if _hr_failed(hr_pad):
@@ -747,8 +797,16 @@ class Win32WasapiDualSenseRender:
                 avail = max(0, max_pad - int(padding.value))
         return min(avail, requested_frames)
 
-    def write_frames_planar(self, vcm_l: list[float], vcm_r: list[float]) -> int:
-        """Zero-tuple float32 VCM-only write path (speaker_gain == 0.0)."""
+    def write_frames_planar(
+        self,
+        vcm_l: list[float],
+        vcm_r: list[float],
+        *,
+        stereo_l: list[float] | None = None,
+        stereo_r: list[float] | None = None,
+        speaker_gain: float = 0.0,
+    ) -> int:
+        """Zero-tuple float32 write path (VCM-only at gain 0.0, or 3.5mm headset passthrough)."""
         if (
             not self._client
             or not self._render
@@ -759,7 +817,10 @@ class Win32WasapiDualSenseRender:
             return 0
         if self._fn_get_pad is None or self._fn_get_buf is None or self._fn_rel_buf is None:
             self._bind_render_vtable()
-        to_write = self._acquire_render_avail_frames(min(len(vcm_l), len(vcm_r)))
+        req = min(len(vcm_l), len(vcm_r))
+        if stereo_l is not None and stereo_r is not None and speaker_gain > 0.0:
+            req = min(req, len(stereo_l), len(stereo_r))
+        to_write = self._acquire_render_avail_frames(req)
         if to_write <= 0:
             return 0
         data_ptr = ctypes.c_void_p()
@@ -768,8 +829,13 @@ class Win32WasapiDualSenseRender:
             _raise_wasapi_hr("DualSense render GetBuffer", hr_buf)
         written, hr_rel = 0, 0
         try:
-            payload = pack_render_planar_f32_vcm_only(
-                vcm_l[:to_write], vcm_r[:to_write], self._fmt.channels
+            payload = pack_render_planar_f32(
+                stereo_l[:to_write] if stereo_l is not None else None,
+                stereo_r[:to_write] if stereo_r is not None else None,
+                vcm_l[:to_write],
+                vcm_r[:to_write],
+                self._fmt.channels,
+                speaker_gain=speaker_gain,
             )
             ctypes.memmove(data_ptr.value, payload, len(payload))
             written = to_write
@@ -904,5 +970,7 @@ __all__ = [
     "leave_pro_audio_mmcss",
     "make_guid",
     "pack_render_frames",
+    "pack_render_planar_f32",
+    "pack_render_planar_f32_vcm_only",
     "unpack_capture_float32_stereo",
 ]

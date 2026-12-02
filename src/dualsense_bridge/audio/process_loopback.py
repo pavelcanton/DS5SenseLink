@@ -13,11 +13,14 @@ import threading
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from dualsense_bridge.audio import wasapi_com as _wc
 
 logger = logging.getLogger(__name__)
+
+ProcessLoopbackModeName = Literal["include_tree", "exclude_tree"]
+_VALID_LOOPBACK_MODES: frozenset[str] = frozenset({"include_tree", "exclude_tree"})
 
 MIN_PROCESS_LOOPBACK_BUILD: int = 20348
 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK: str = "VAD\\Process_Loopback"
@@ -371,26 +374,54 @@ class ComActivationCompletionHandler:
         return _S_OK
 
 
+class _UnsetIncludeTree:
+    pass
+
+
+_UNSET_INCLUDE_TREE = _UnsetIncludeTree()
+
+
+def _resolve_loopback_mode(
+    mode: ProcessLoopbackModeName | None, include_tree: bool | _UnsetIncludeTree
+) -> tuple[ProcessLoopbackModeName, bool]:
+    has_inc = not isinstance(include_tree, _UnsetIncludeTree)
+    if has_inc and not isinstance(include_tree, bool):
+        raise ValueError(f"include_tree must be a bool, got {type(include_tree).__name__}")
+    if mode is not None:
+        if not isinstance(mode, str) or mode not in _VALID_LOOPBACK_MODES:
+            raise ValueError(f"mode must be 'include_tree' or 'exclude_tree', got {mode!r}")
+        inc = mode == "include_tree"
+        if has_inc and include_tree != inc:
+            raise ValueError(
+                f"Conflicting process loopback options: mode={mode!r}, "
+                f"include_tree={include_tree!r}"
+            )
+        return mode, inc
+    eff_inc = bool(include_tree) if has_inc else True
+    return ("include_tree" if eff_inc else "exclude_tree"), eff_inc
+
+
 class Win32ProcessLoopbackCapture:
     """Win11 per-process WASAPI 2-ch 48kHz float32 loopback implementing CaptureSource."""
 
     def __init__(
-        self, target_pid: int, *, include_tree: bool = True, os_build: int | None = None,
+        self, target_pid: int, *, include_tree: bool | _UnsetIncludeTree = _UNSET_INCLUDE_TREE,
+        mode: ProcessLoopbackModeName | None = None, os_build: int | None = None,
         activation_timeout_s: float = 3.0, _platform: str | None = None,
         _ole32_loader: _LD = None, _k32_loader: _LD = None, _mmdevapi_loader: _LD = None,
         _vtable_resolver: _VR = None, _releaser: _RL = None,
     ) -> None:
         """Initialize Win11 per-process WASAPI loopback capture for ``target_pid``.
 
-        WARNING: ``include_tree=False`` selects
-        ``PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`` — Windows captures
-        all OTHER system audio processes while excluding ``target_pid`` and its
-        child process tree.
+        Explicit ``mode="include_tree"`` captures ``target_pid`` and its child tree
+        (``PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0``);
+        ``mode="exclude_tree"`` (or legacy ``include_tree=False``) captures all OTHER
+        system audio while excluding ``target_pid`` and its child tree (mode = 1).
         """
-        if not isinstance(include_tree, bool):
-            raise ValueError(f"include_tree must be a bool, got {type(include_tree).__name__}")
+        resolved_mode, resolved_inc = _resolve_loopback_mode(mode, include_tree)
         self._target_pid = _req_int("target_pid", target_pid, 1, 0xFFFFFFFF)
-        self._include_tree = include_tree
+        self._loopback_mode: ProcessLoopbackModeName = resolved_mode
+        self._include_tree = resolved_inc
         self._os_build = None if os_build is None else _req_int("os_build", os_build, 0)
         self._activation_timeout_s = _pos_float("activation_timeout_s", activation_timeout_s)
         self._platform = sys.platform if _platform is None else _platform
@@ -415,6 +446,18 @@ class Win32ProcessLoopbackCapture:
     @property
     def endpoint_name(self) -> str:
         return self._endpoint_name
+
+    @property
+    def target_pid(self) -> int:
+        return self._target_pid
+
+    @property
+    def include_tree(self) -> bool:
+        return self._include_tree
+
+    @property
+    def loopback_mode(self) -> ProcessLoopbackModeName:
+        return self._loopback_mode
 
     def _release_ptr(self, ptr: int | None) -> None:
         _release_com_ptr(ptr, self._releaser, self._custom_vtable, self._vtable_resolver)
@@ -445,7 +488,12 @@ class Win32ProcessLoopbackCapture:
                     handler.release()
 
     def _activate_loopback_client(self, mmdevapi: Any) -> int:
-        p = AudioClientProcessLoopbackParams(self._target_pid, 0 if self._include_tree else 1)
+        p = AudioClientProcessLoopbackParams(
+        self._target_pid,
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+        if self._include_tree
+        else PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    )
         act = AudioClientActivationParams(AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, p)
         pv = BlobPropVariant(VT_BLOB, 0, 0, 0, ctypes.sizeof(act), ctypes.addressof(act))
         vr = self._vtable_resolver if self._custom_vtable else None
@@ -607,6 +655,6 @@ __all__ = [
     "TH32CS_SNAPPROCESS", "VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK", "VT_BLOB",
     "AudioClientActivationParams", "AudioClientProcessLoopbackParams", "BlobPropVariant",
     "ComActivationCompletionHandler", "ProcessCandidate", "ProcessEntry32W",
-    "ProcessLoopbackUnsupportedError", "Win32ProcessLoopbackCapture",
+    "ProcessLoopbackModeName", "ProcessLoopbackUnsupportedError", "Win32ProcessLoopbackCapture",
     "enumerate_audio_candidate_processes", "is_process_loopback_supported",
 ]

@@ -31,6 +31,10 @@ FEATURE_REPORT_PAIRING_ID: int = 0x09
 FEATURE_REPORT_PAIRING_SIZE: int = 20
 FEATURE_REPORT_FIRMWARE_ID: int = 0x20
 FEATURE_REPORT_FIRMWARE_SIZE: int = 64
+# Read-only awalol/DS5Dongle vendor feature report IDs (ZERO flash write IDs 0xF6/0xFA/0xFB!)
+FEATURE_REPORT_DS5_DONGLE_CONFIG_ID: int = 0xF7
+FEATURE_REPORT_DS5_DONGLE_VERSION_ID: int = 0xF8
+FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID: int = 0xF9
 
 BT_OUTPUT_REPORT_SIZES: Mapping[int, int] = MappingProxyType(
     {
@@ -65,9 +69,11 @@ LIGHTBAR_SETUP_LIGHT_ON: int = 0x01
 LIGHTBAR_SETUP_LIGHT_OUT: int = 0x02
 
 # Audio control routing flags (common[7], gated by ValidFlag0.AUDIO_CONTROL)
-AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS: int = 0x00  # Route ch1-2 to headphones; mono speaker off
-AUDIO_CONTROL_SPEAKER_AND_HP: int = 0x20
-AUDIO_CONTROL_SPEAKER_ONLY: int = 0x30
+# Bit 3 (0x08) enables mic noise cancellation and prevents ~50% Sony FW speaker/headset attenuation.
+AUDIO_CONTROL_NOISE_CANCEL_ENABLE: int = 0x08
+AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS: int = 0x08  # Route ch1-2 to headphones; mono speaker off
+AUDIO_CONTROL_SPEAKER_AND_HP: int = 0x28
+AUDIO_CONTROL_SPEAKER_ONLY: int = 0x38
 AUDIO_CONTROL2_DEFAULT: int = 0x00
 
 # USB Audio interface specification
@@ -123,6 +129,19 @@ class ValidFlag2(IntFlag):
     LED_BRIGHTNESS_CONTROL = 0x01
     LIGHTBAR_SETUP_CONTROL = 0x02
     COMPATIBLE_VIBRATION2 = 0x04
+
+
+class MuteControl(IntFlag):
+    """Power-save / audio mute control bitmask for output common[9] (ValidFlag1.POWER_SAVE_MUTE)."""
+
+    NONE = 0x00
+    TOUCH_MUTE = 0x01
+    MOTION_MUTE = 0x02
+    HAPTIC_MUTE = 0x04
+    AUDIO_MUTE = 0x08
+    MIC_MUTE = 0x10
+    SPEAKER_MUTE = 0x20
+    HEADPHONE_MUTE = 0x40
 
 
 class MuteLedMode(IntEnum):

@@ -23,6 +23,10 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from ctypes import wintypes
 from typing import Any, Protocol
 
+from dualsense_bridge.audio.endpoint_volume import (
+    DualSenseEndpointVolumeInfo,
+    inspect_dualsense_capture_endpoints,
+)
 from dualsense_bridge.audio.wasapi_com import (
     AudioEndpointRoutingInfo,
     AudioRoutingSnapshot,
@@ -30,7 +34,8 @@ from dualsense_bridge.audio.wasapi_com import (
 )
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.doctor._scrub import _scrub_pii_text
-from dualsense_bridge.doctor.checks import DiagnosticItem, DiagnosticLevel
+from dualsense_bridge.doctor.models import DiagnosticItem, DiagnosticLevel
+from dualsense_bridge.protocol.reports import DS5DongleSnapshot
 from dualsense_bridge.transport._win32_enum import DongleProbeStatus, probe_ds5_dongle_status
 
 logger = logging.getLogger(__name__)
@@ -187,6 +192,12 @@ class WindowsConflictProbe:
 
     def find_steam_root(self) -> pathlib.Path | None:
         return _read_steam_registry_path()
+
+    def probe_ds5_dongle(self) -> DongleProbeStatus:
+        return probe_ds5_dongle_status()
+
+    def inspect_dualsense_mic(self) -> tuple[DualSenseEndpointVolumeInfo, ...]:
+        return inspect_dualsense_capture_endpoints()
 
 
 @functools.lru_cache(maxsize=1)
@@ -415,11 +426,11 @@ def _build_steam_conflict_rows(
 
 def audit_audio_default_hijack(snapshot: AudioRoutingSnapshot) -> DiagnosticItem:
     """Warn if Windows default render/capture/communications device is DualSense."""
-    code, title = "AUDIO_DEFAULT_HIJACK", "Windows Default Audio Routing (Hijack Check)"
+    code, title = "AUDIO_DEFAULT_HIJACK", "Маршрутизация звука Windows по умолчанию"
     if not snapshot.probe_available:
         return DiagnosticItem(
             code=code, title=title, level="info",
-            summary="Windows Core Audio default routing probe is unavailable on this host.",
+            summary="Проверка аудиоустройств Windows по умолчанию недоступна на этой платформе.",
             details={"probe_available": False, "hijacked_roles": []},
         )
     role_map: tuple[tuple[str, AudioEndpointRoutingInfo | None], ...] = (
@@ -437,20 +448,18 @@ def audit_audio_default_hijack(snapshot: AudioRoutingSnapshot) -> DiagnosticItem
         return DiagnosticItem(
             code=code, title=title, level="warn",
             summary=(
-                f"DualSense is set as Windows default audio for: {', '.join(hijacked)}. "
-                "Desktop/game audio may be hijacked away from your main speakers/headset."
+                f"DualSense выбран в Windows по умолчанию для: {', '.join(hijacked)}. "
+                "Звук игр и системы может перехватываться с основных колонок/наушников."
             ),
             recommendation=(
-                "Set your main speakers or headset as Windows Default Device and Default "
-                "Communication Device so DualSense 4-ch USB stays dedicated to Bridge haptics."
+                "Установите основные колонки или наушники по умолчанию для звука и связи "
+                "в «Параметрах звука» Windows, чтобы 4-кан. DualSense остался для Bridge."
             ),
             details={"probe_available": True, "hijacked_roles": hijacked, "roles": roles_detail},
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
-        summary=(
-            "Windows default render/capture/communications devices are not hijacked by DualSense."
-        ),
+        summary="Устройства звука Windows по умолчанию не перехвачены контроллером DualSense.",
         details={"probe_available": True, "hijacked_roles": [], "roles": roles_detail},
     )
 
@@ -481,17 +490,20 @@ def _endpoint_health_row(ep: AudioEndpointRoutingInfo) -> tuple[dict[str, object
 
 def audit_dualsense_haptics_health(snapshot: AudioRoutingSnapshot) -> DiagnosticItem:
     """Audit active DualSense USB WASAPI render endpoints for 4-ch VCM readiness."""
-    code, title = "DUALSENSE_HAPTICS_ENDPOINT_HEALTH", "DualSense 4-Ch Haptics Endpoint Health"
+    code, title = "DUALSENSE_HAPTICS_ENDPOINT_HEALTH", "Состояние 4-кан. аудиовыхода DualSense"
     if not snapshot.probe_available:
         return DiagnosticItem(
             code=code, title=title, level="info",
-            summary="DualSense WASAPI haptics endpoint health probe unavailable on this host.",
+            summary="Проверка 4-канального аудиовыхода DualSense недоступна на этой платформе.",
             details={"probe_available": False, "endpoints": []},
         )
     if not snapshot.dualsense_render_endpoints:
         return DiagnosticItem(
             code=code, title=title, level="info",
-            summary="No active DualSense USB render endpoint found (expected if BT or unplugged).",
+            summary=(
+                "Активный USB-аудиовыход DualSense не найден "
+                "(норма при Bluetooth или без геймпада)."
+            ),
             details={"probe_available": True, "endpoints": []},
         )
     rows: list[dict[str, object]] = []
@@ -504,18 +516,18 @@ def audit_dualsense_haptics_health(snapshot: AudioRoutingSnapshot) -> Diagnostic
         uniq = sorted(set(all_issues))
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary=f"DualSense USB haptics endpoint issue(s) detected: {', '.join(uniq)}.",
+            summary=f"Найдены проблемы USB-хаптики DualSense: {', '.join(uniq)}.",
             recommendation=(
-                "Open Windows Sound (mmsys.cpl), ensure DualSense is unmuted with volume >= 80%, "
-                "and configure Speakers as Quadraphonic (4-ch, mask 0x0033)."
+                "Нажмите «Починить громкость хаптики» или откройте «Параметры звука» Windows: "
+                "включите звук DualSense (≥ 80%) и выберите Quadraphonic (4-кан., 0x0033)."
             ),
             details={"probe_available": True, "endpoints": rows},
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
         summary=(
-            f"Verified {len(rows)} healthy DualSense 4-ch USB haptics endpoint(s) "
-            "(unmuted, volume >= 50%, valid channel layout)."
+            f"Проверено 4-кан. аудиовыходов DualSense: {len(rows)} "
+            "(звук включён, громкость ≥ 50%, корректная схема каналов)."
         ),
         details={"probe_available": True, "endpoints": rows},
     )
@@ -567,18 +579,18 @@ def audit_steam_input_conflicts(
     steam_root: pathlib.Path | None, *, catalog_games: Sequence[Any] | None = None
 ) -> DiagnosticItem:
     """Read-only, reparse-guarded, Zero-PII Steam Input conflict audit against catalog."""
-    code, title = "STEAM_INPUT_CONFLICT", "Steam Input vs Native DualSense SDK Audit"
+    code, title = "STEAM_INPUT_CONFLICT", "Steam Input и нативный DualSense SDK"
     if steam_root is None:
         return DiagnosticItem(
             code=code, title=title, level="info",
-            summary="Steam installation not detected; Steam Input conflict check skipped.",
+            summary="Установка Steam не обнаружена; проверка конфликтов Steam Input пропущена.",
             details={"steam_detected": False, "global_ps_support": "unknown", "conflicts": []},
         )
     if _is_unsafe_reparse_or_symlink(steam_root):
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary="Steam directory failed symlink/reparse safety check; skipping VDF inspection.",
-            recommendation="Verify Steam is installed on a regular local directory (no symlink).",
+            summary="Папка Steam не прошла проверку symlink/reparse; чтение VDF пропущено.",
+            recommendation="Убедитесь, что Steam установлен в обычную локальную папку.",
             details={
                 "steam_detected": False, "global_ps_support": "blocked_reparse", "conflicts": []
             },
@@ -596,27 +608,25 @@ def audit_steam_input_conflicts(
         return DiagnosticItem(
             code=code, title=title, level="warn",
             summary=(
-                f"Steam Input may override native DualSense SDK "
-                f"(global={global_state}, conflicting_games={len(conflicts)})."
+                "Steam Input может перехватывать нативный DualSense SDK "
+                f"(глобально={global_state}, конфликтующих игр={len(conflicts)})."
             ),
             recommendation=(
-                "In Steam Settings -> Controller, set PlayStation Controller Support to "
-                "'Enabled in Games w/o Support' and disable Steam Input per-game for native titles."
+                "В Steam → Настройки → Контроллер выберите «Включить для игр без поддержки» "
+                "и отключите систему ввода Steam в свойствах нативных игр."
             ),
             details=det,
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
-        summary=(
-            f"No Steam Input conflicts found for native DualSense games (global={global_state})."
-        ),
+        summary=f"Конфликтов Steam Input для нативных игр не найдено (глобально={global_state}).",
         details=det,
     )
 
 
 def audit_competing_hid_apps(running_exes: frozenset[str]) -> DiagnosticItem:
     """Audit running processes against exact lowercase DualSense HID remapper allowlist."""
-    code, title = "COMPETING_HID_APPS", "Competing DualSense HID Controller Apps"
+    code, title = "COMPETING_HID_APPS", "Конфликтующие HID-программы для DualSense"
     normalized = frozenset(name.strip().lower() for name in running_exes if name and name.strip())
     warn_apps = sorted(normalized & COMPETING_HID_WARN_EXES)
     info_apps = sorted(normalized & COMPETING_HID_INFO_EXES)
@@ -624,10 +634,10 @@ def audit_competing_hid_apps(running_exes: frozenset[str]) -> DiagnosticItem:
     if warn_apps:
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary=f"Competing DualSense HID remapper(s) running: {', '.join(warn_apps)}.",
+            summary=f"Запущены конфликтующие HID-ремапперы: {', '.join(warn_apps)}.",
             recommendation=(
-                "Close competing controller remappers before running DualSense Bridge so output "
-                "reports (triggers, lightbar, haptics) do not collide."
+                "Закройте сторонние ремапперы на время работы DualSense Bridge, чтобы не было "
+                "конфликтов адаптивных курков, подсветки и хаптики."
             ),
             details=details,
         )
@@ -635,15 +645,15 @@ def audit_competing_hid_apps(running_exes: frozenset[str]) -> DiagnosticItem:
         level: DiagnosticLevel = "info"
         return DiagnosticItem(
             code=code, title=title, level=level,
-            summary=f"Official Sony utility detected: {', '.join(info_apps)}.",
+            summary=f"Запущена официальная утилита Sony: {', '.join(info_apps)}.",
             recommendation=(
-                "Close PlayStation Accessories before running live trigger/haptics tests."
+                "Закройте PlayStation Accessories перед запуском живых тестов курков и хаптики."
             ),
             details=details,
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
-        summary="No competing DualSense HID controller remappers detected.",
+        summary="Конфликтующие HID-ремапперы DualSense не обнаружены.",
         details=details,
     )
 
@@ -657,31 +667,69 @@ def _safe_conflict_item(
         err_msg = _scrub_pii_text(str(exc))
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary=f"Conflict check degraded: {err_msg}",
+            summary=f"Проверка конфликта временно недоступна: {err_msg}",
             details={"probe_error": err_msg},
         )
 
 
+_DONGLE_WARNING_RU: Mapping[str, str] = {
+    "DONGLE_LOCK_VOLUME": "блокировка громкости (lock_volume)",
+    "DONGLE_TRIGGER_REDUCE": "ослабление адаптивных курков (trigger_reduce > 0)",
+    "DONGLE_FORCED_MIC": "принудительный выбор микрофона",
+    "DONGLE_FORCED_SPEAKER": "принудительный выбор динамика",
+    "DONGLE_OUTDATED_FW": "устаревшая прошивка DS5Dongle (< 0.8.0)",
+    "DONGLE_WEAK_RSSI": "слабый радиосигнал (< -78 dBm)",
+}
+
+
+def _check_dongle_telemetry_item(
+    code: str, title: str, details: dict[str, object], snap: DS5DongleSnapshot
+) -> DiagnosticItem:
+    details["dongle_telemetry"] = snap.to_public_dict()
+    if snap.warnings:
+        notes = [_DONGLE_WARNING_RU.get(w, w) for w in snap.warnings]
+        return DiagnosticItem(
+            code=code, title=title, level="warn",
+            summary=f"Обнаружены предупреждения DS5Dongle: {'; '.join(notes)}.",
+            recommendation=(
+                "Проверьте настройки донгла (без автоматической перепрошивки): отключите "
+                "lock_volume и trigger_reduce, держите донгл ближе или обновите .uf2 вручную."
+            ),
+            details=details,
+        )
+    fw = snap.firmware_version or "unknown"
+    rssi_part = f" · {snap.rssi_dbm} dBm" if snap.rssi_dbm is not None else ""
+    return DiagnosticItem(
+        code=code, title=title, level="ok",
+        summary=f"DS5Dongle v{fw}{rssi_part} активен; конфликтующих настроек не найдено.",
+        details=details,
+    )
+
+
 def check_ds5_dongle_readiness(
     probe_status: DongleProbeStatus | None = None,
+    *,
+    dongle_telemetry: DS5DongleSnapshot | None = None,
 ) -> DiagnosticItem:
     """Passive Zero-PII check for USB-C / DS5Dongle (Pico 2 W VID_2E8A) readiness."""
-    code, title = "DS5_DONGLE_READINESS", "DS5Dongle / Pico 2 W Readiness"
+    code, title = "DS5_DONGLE_READINESS", "Готовность DS5Dongle / Pico 2 W"
     st = probe_ds5_dongle_status() if probe_status is None else probe_status
     details = st.to_public_dict()
+    if dongle_telemetry is not None and dongle_telemetry.detected:
+        return _check_dongle_telemetry_item(code, title, details, dongle_telemetry)
     if st.connection_kind == "usb_or_dongle":
         return DiagnosticItem(
             code=code, title=title, level="ok",
-            summary="DualSense detected via USB-C or DS5Dongle (4-ch audio haptics ready).",
+            summary="DualSense подключён по USB-C или DS5Dongle (4-кан. аудио-хаптика готова).",
             details=details,
         )
     if st.pico_bootsel_detected or st.connection_kind == "pico_bootsel":
         return DiagnosticItem(
             code=code, title=title, level="info",
-            summary="Raspberry Pi Pico / Pico 2 W (VID_2E8A) detected in BOOTSEL / non-Sony mode.",
+            summary="Обнаружен Raspberry Pi Pico / Pico 2 W (VID_2E8A) в режиме BOOTSEL.",
             recommendation=(
-                "Download the SHA-256 verified DS5Dongle .uf2 release in Mod Hub and copy it "
-                "manually to the RPI-RP2/RP2350 drive (Zero-Flash safety)."
+                "Скачайте проверенный по SHA-256 файл DS5Dongle .uf2 в центре модов и "
+                "скопируйте его вручную на диск RPI-RP2/RP2350 (защита Zero-Flash)."
             ),
             details=details,
         )
@@ -689,14 +737,14 @@ def check_ds5_dongle_readiness(
         return DiagnosticItem(
             code=code, title=title, level="info",
             summary=(
-                "DualSense connected over Bluetooth "
-                "(BT 0x32 haptics active; USB/DS5Dongle adds 4-ch audio)."
+                "DualSense подключён по Bluetooth "
+                "(активна хаптика BT 0x32; USB/DS5Dongle добавляет 4-кан. аудио)."
             ),
             details=details,
         )
     return DiagnosticItem(
         code=code, title=title, level="info",
-        summary="No DualSense USB/Bluetooth controller or Pico 2 W dongle detected.",
+        summary="Контроллер DualSense (USB/BT) и донгл Pico 2 W сейчас не обнаружены.",
         details=details,
     )
 
@@ -707,7 +755,7 @@ def check_special_k_padwave_conflicts(
     probe: ConflictProbe | None = None,
 ) -> DiagnosticItem:
     """Passive advisory for Special K / PadWave processes that can collide with DualSense."""
-    code, title = "SPECIAL_K_PADWAVE_CONFLICT", "Special K / PadWave DualSense Advisory"
+    code, title = "SPECIAL_K_PADWAVE_CONFLICT", "Совместимость со Special K и PadWave"
     raw = (
         (probe or WindowsConflictProbe()).list_running_process_names()
         if running_exes is None
@@ -721,61 +769,168 @@ def check_special_k_padwave_conflicts(
     if hits:
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary=f"Passive DualSense hook/audio conflict advisory: {', '.join(hits)}.",
+            summary=f"Обнаружен потенциальный конфликт перехвата DualSense: {', '.join(hits)}.",
             recommendation=(
-                "Disable Special K PlayStation input hook or pause PadWave while DualSense Bridge "
-                "drives adaptive triggers and 4-ch VCM haptics."
+                "Отключите PlayStation-хук в Special K или поставьте PadWave на паузу, пока "
+                "DualSense Bridge управляет курками и 4-канальной хаптикой."
             ),
             details=details,
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
-        summary="No Special K or PadWave conflicts detected.",
+        summary="Конфликтов со Special K и PadWave не обнаружено.",
         details=details,
     )
+
+
+_MIC_SILENT_THRESHOLD: float = 0.05
+
+
+def audit_dualsense_mic_zero_volume(
+    endpoints: Sequence[DualSenseEndpointVolumeInfo] | None = None,
+) -> DiagnosticItem:
+    """Read-only check for Windows '0% silent DualSense microphone' bug (T1-HW-06)."""
+    code, title = "DUALSENSE_MIC_ZERO_VOLUME", "Уровень микрофона DualSense (Windows 0%)"
+    eps = inspect_dualsense_capture_endpoints() if endpoints is None else tuple(endpoints)
+    if not eps:
+        return DiagnosticItem(
+            code=code, title=title, level="info",
+            summary="Активный микрофон DualSense не найден (норма при Bluetooth или без геймпада).",
+            details={"endpoints": [], "zero_or_muted": []},
+        )
+    rows: list[dict[str, object]] = []
+    bad_labels: list[str] = []
+    for ep in eps:
+        vol_pct = round(ep.volume_scalar * 100.0, 1) if ep.volume_scalar is not None else None
+        is_silent = ep.muted is True or (
+            ep.volume_scalar is not None and ep.volume_scalar <= _MIC_SILENT_THRESHOLD
+        )
+        rows.append({"label": ep.label, "volume_pct": vol_pct, "muted": ep.muted})
+        if is_silent:
+            bad_labels.append(ep.label)
+    if bad_labels:
+        return DiagnosticItem(
+            code=code, title=title, level="warn",
+            summary=(
+                "Микрофон DualSense заглушён или установлен на 0% в Windows — "
+                f"собеседники вас не услышат ({', '.join(bad_labels)})."
+            ),
+            recommendation=(
+                "Нажмите «Исправить громкость микрофона» (выставит 80% и снимет mute) "
+                "или проверьте микрофон в «Параметрах звука» Windows."
+            ),
+            details={
+                "endpoints": rows, "zero_or_muted": bad_labels,
+                "recommended_action": "fix_dualsense_mic_gain",
+            },
+        )
+    return DiagnosticItem(
+        code=code, title=title, level="ok",
+        summary="Микрофон DualSense активен и не заглушён в Windows.",
+        details={"endpoints": rows, "zero_or_muted": []},
+    )
+
+
+def _run_process_conflict_pair(probe: ConflictProbe) -> tuple[DiagnosticItem, DiagnosticItem]:
+    try:
+        exes = probe.list_running_process_names()
+    except Exception as exc:
+        err = _scrub_pii_text(str(exc))
+        msg = f"Проверка запущенных процессов временно недоступна: {err}"
+        return (
+            DiagnosticItem(
+                code="COMPETING_HID_APPS", title="Конфликтующие HID-программы",
+                level="warn", summary=msg, details={"probe_error": err},
+            ),
+            DiagnosticItem(
+                code="SPECIAL_K_PADWAVE_CONFLICT", title="Special K и PadWave",
+                level="warn", summary=msg, details={"probe_error": err},
+            ),
+        )
+    apps_item = _safe_conflict_item(
+        "COMPETING_HID_APPS", "Конфликтующие HID-программы",
+        lambda: audit_competing_hid_apps(exes),
+    )
+    sk_item = _safe_conflict_item(
+        "SPECIAL_K_PADWAVE_CONFLICT", "Special K и PadWave",
+        lambda: check_special_k_padwave_conflicts(exes),
+    )
+    return apps_item, sk_item
+
+
+def _run_audio_conflict_pair(probe: ConflictProbe) -> tuple[DiagnosticItem, DiagnosticItem]:
+    try:
+        audio_snap = probe.inspect_audio_routing()
+    except Exception as exc:
+        err = _scrub_pii_text(str(exc))
+        msg = f"Проверка маршрутизации звука временно недоступна: {err}"
+        return (
+            DiagnosticItem(
+                code="AUDIO_DEFAULT_HIJACK", title="Маршрутизация звука",
+                level="warn", summary=msg, details={"probe_error": err},
+            ),
+            DiagnosticItem(
+                code="DUALSENSE_HAPTICS_ENDPOINT_HEALTH", title="Аудиовыход хаптики DualSense",
+                level="warn", summary=msg, details={"probe_error": err},
+            ),
+        )
+    hijack = _safe_conflict_item(
+        "AUDIO_DEFAULT_HIJACK", "Маршрутизация звука",
+        lambda: audit_audio_default_hijack(audio_snap),
+    )
+    health = _safe_conflict_item(
+        "DUALSENSE_HAPTICS_ENDPOINT_HEALTH", "Аудиовыход хаптики DualSense",
+        lambda: audit_dualsense_haptics_health(audio_snap),
+    )
+    return hijack, health
+
+
+def _invoke_dongle_probe(
+    probe: ConflictProbe, dongle_telemetry: DS5DongleSnapshot | None
+) -> DiagnosticItem:
+    dongle_fn = getattr(probe, "probe_ds5_dongle", None)
+    if not callable(dongle_fn):
+        raise RuntimeError("ConflictProbe does not implement probe_ds5_dongle")
+    return check_ds5_dongle_readiness(dongle_fn(), dongle_telemetry=dongle_telemetry)
+
+
+def _invoke_mic_probe(probe: ConflictProbe) -> DiagnosticItem:
+    mic_fn = getattr(probe, "inspect_dualsense_mic", None)
+    if not callable(mic_fn):
+        raise RuntimeError("ConflictProbe does not implement inspect_dualsense_mic")
+    return audit_dualsense_mic_zero_volume(mic_fn())
+
+
+def _run_dongle_and_mic_checks(
+    probe: ConflictProbe, dongle_telemetry: DS5DongleSnapshot | None
+) -> tuple[DiagnosticItem, DiagnosticItem]:
+    dongle_item = _safe_conflict_item(
+        "DS5_DONGLE_READINESS", "Готовность DS5Dongle",
+        lambda: _invoke_dongle_probe(probe, dongle_telemetry),
+    )
+    mic_item = _safe_conflict_item(
+        "DUALSENSE_MIC_ZERO_VOLUME", "Микрофон DualSense (0%)",
+        lambda: _invoke_mic_probe(probe),
+    )
+    return dongle_item, mic_item
 
 
 def run_conflict_checks(
     conflict_probe: ConflictProbe | None = None,
     *,
     catalog_games: Sequence[Any] | None = None,
+    dongle_telemetry: DS5DongleSnapshot | None = None,
 ) -> tuple[DiagnosticItem, ...]:
-    """Run all four FEAT-01 conflict & Win11 audio-hijack checks with fault isolation."""
+    """Run all seven read-only conflict, dongle & audio-routing checks with fault isolation."""
     probe = conflict_probe or WindowsConflictProbe()
-    audio_snap: AudioRoutingSnapshot | None = None
-    audio_err: str | None = None
-    try:
-        audio_snap = probe.inspect_audio_routing()
-    except Exception as exc:
-        audio_err = _scrub_pii_text(str(exc))
-    if audio_snap is not None:
-        hijack_item = _safe_conflict_item(
-            "AUDIO_DEFAULT_HIJACK", "Audio Routing",
-            lambda: audit_audio_default_hijack(audio_snap),
-        )
-        health_item = _safe_conflict_item(
-            "DUALSENSE_HAPTICS_ENDPOINT_HEALTH", "DualSense Haptics Endpoint",
-            lambda: audit_dualsense_haptics_health(audio_snap),
-        )
-    else:
-        err_summary = f"Audio routing probe degraded: {audio_err}"
-        hijack_item = DiagnosticItem(
-            code="AUDIO_DEFAULT_HIJACK", title="Audio Routing", level="warn",
-            summary=err_summary, details={"probe_error": audio_err},
-        )
-        health_item = DiagnosticItem(
-            code="DUALSENSE_HAPTICS_ENDPOINT_HEALTH", title="DualSense Haptics Endpoint",
-            level="warn", summary=err_summary, details={"probe_error": audio_err},
-        )
+    hijack_item, health_item = _run_audio_conflict_pair(probe)
     steam_item = _safe_conflict_item(
-        "STEAM_INPUT_CONFLICT", "Steam Input Audit",
+        "STEAM_INPUT_CONFLICT", "Steam Input",
         lambda: audit_steam_input_conflicts(probe.find_steam_root(), catalog_games=catalog_games),
     )
-    apps_item = _safe_conflict_item(
-        "COMPETING_HID_APPS", "Competing HID Apps",
-        lambda: audit_competing_hid_apps(probe.list_running_process_names()),
-    )
-    return (hijack_item, health_item, steam_item, apps_item)
+    apps_item, sk_item = _run_process_conflict_pair(probe)
+    dongle_item, mic_item = _run_dongle_and_mic_checks(probe, dongle_telemetry)
+    return (hijack_item, health_item, steam_item, apps_item, dongle_item, sk_item, mic_item)
 
 
 __all__ = [
@@ -788,6 +943,7 @@ __all__ = [
     "audit_audio_default_hijack",
     "audit_competing_hid_apps",
     "audit_dualsense_haptics_health",
+    "audit_dualsense_mic_zero_volume",
     "audit_steam_input_conflicts",
     "check_ds5_dongle_readiness",
     "check_special_k_padwave_conflicts",

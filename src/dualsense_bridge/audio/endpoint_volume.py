@@ -17,28 +17,27 @@ from dualsense_bridge.audio.wasapi_com import (
     CLSCTX_ALL,
     CLSID_MMDEVICE_ENUMERATOR,
     COINIT_MULTITHREADED,
+    E_CAPTURE,
     E_CONSOLE,
     E_NOTFOUND,
     E_RENDER,
+    IID_IAUDIO_ENDPOINT_VOLUME,
     IID_IMMDEVICE_ENUMERATOR,
     RPC_E_CHANGED_MODE,
     ComGuid,
+    DualSenseEndpointVolumeInfo,
     _create_device_enumerator,
     _hr_failed,
     _load_ole32,
     _vtable_func,
     com_release,
-    make_guid,
+    inspect_dualsense_capture_endpoints,
     sanitize_audio_error,
+    set_dualsense_endpoint_volume,
 )
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
-
-E_CAPTURE: int = 1
-IID_IAUDIO_ENDPOINT_VOLUME: ComGuid = make_guid(
-    0x5CDF2C82, 0x841E, 0x4546, (0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A)
-)
 
 # Exact Windows SDK COM vtable slots (mmdeviceapi.h / endpointvolume.h)
 IMMDEVICE_ENUMERATOR_GET_DEFAULT_AUDIO_ENDPOINT_SLOT, IMMDEVICE_ACTIVATE_SLOT = 4, 3
@@ -410,7 +409,9 @@ __all__ = [
     "IAEV_UNREGISTER_CONTROL_CHANGE_NOTIFY_SLOT", "IAEV_VOLUME_STEP_DOWN_SLOT",
     "IAEV_VOLUME_STEP_UP_SLOT", "IID_IAUDIO_ENDPOINT_VOLUME", "IID_IMMDEVICE_ENUMERATOR",
     "IMMDEVICE_ACTIVATE_SLOT", "IMMDEVICE_ENUMERATOR_GET_DEFAULT_AUDIO_ENDPOINT_SLOT",
-    "RPC_E_CHANGED_MODE", "AudioEndpointController", "EndpointBackend", "EndpointVolumeStatus",
-    "MockAudioEndpointController", "WindowsEndpointVolumeController",
-    "create_default_audio_endpoint_controller", "validate_bool", "validate_finite_float",
+    "RPC_E_CHANGED_MODE", "AudioEndpointController", "DualSenseEndpointVolumeInfo",
+    "EndpointBackend", "EndpointVolumeStatus", "MockAudioEndpointController",
+    "WindowsEndpointVolumeController", "create_default_audio_endpoint_controller",
+    "inspect_dualsense_capture_endpoints", "set_dualsense_endpoint_volume",
+    "validate_bool", "validate_finite_float",
 ]

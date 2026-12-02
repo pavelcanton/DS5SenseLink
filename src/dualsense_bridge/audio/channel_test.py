@@ -469,7 +469,7 @@ def _dispatch_usb_channel_test(
             played=False,
             backend="usb_4ch_unavailable",
             endpoint=endpoint,
-            reason="USB 4-ch WASAPI render accepted 0 frames (buffer stalled or cancelled).",
+            reason="4-канальный USB-выход WASAPI не принял кадры (буфер остановлен или отменён).",
         )
     return _burst_result(
         params, played=True, backend="usb_4ch", frames_played=written, endpoint=endpoint
@@ -489,7 +489,7 @@ def _dispatch_bt_channel_test(
             params,
             played=False,
             backend="bt_0x32_unavailable",
-            reason="Bluetooth 0x32 haptic sink is unavailable.",
+            reason="Канал Bluetooth-виброотдачи (0x32) сейчас недоступен.",
         )
     try:
         sent = play_bt_0x32_burst(
@@ -507,7 +507,7 @@ def _dispatch_bt_channel_test(
         frames_played=frames_played,
         bt_packets_sent=sent,
         endpoint="DualSense BT 0x32 (3 kHz TLV)" if sent > 0 else "",
-        reason="" if sent > 0 else "No Bluetooth 0x32 haptic packets were transmitted.",
+        reason="" if sent > 0 else "Не удалось отправить пакеты Bluetooth-виброотдачи (0x32).",
     )
 
 
@@ -519,7 +519,7 @@ def _check_channel_test_availability(
             params,
             played=False,
             backend="yielded",
-            reason="HID and 4-ch WASAPI audio are yielded to the active game or mod.",
+            reason="Управление HID и 4-канальный звук временно уступлены активной игре или моду.",
         )
     if params.usb_only and (not connected or connection_mode != "usb"):
         return _burst_result(
@@ -527,8 +527,8 @@ def _check_channel_test_availability(
             played=False,
             backend="usb_only_unavailable",
             reason=(
-                "USB controller speaker L/R test requires a connected USB DualSense 4-ch "
-                "WASAPI endpoint (unavailable over Bluetooth, Mock, or while disconnected)."
+                "Тест динамика контроллера (L/R) работает только при подключении DualSense по "
+                "USB-C (недоступно по Bluetooth, в демо-режиме или при отключённом контроллере)."
             ),
         )
     if not connected:
@@ -536,7 +536,7 @@ def _check_channel_test_availability(
             params,
             played=False,
             backend="disconnected",
-            reason="DualSense controller is disconnected.",
+            reason="Контроллер DualSense не подключён.",
         )
     return None
 
@@ -570,7 +570,7 @@ def run_channel_test_burst(
             params,
             played=False,
             backend="mock",
-            reason="Mock mode active; connect a physical DualSense for tactile playback.",
+            reason="Активен демо-режим; подключите DualSense для тактильной проверки.",
         )
     if connection_mode == "bluetooth" and bt_sink is None:
         return _dispatch_bt_channel_test(
