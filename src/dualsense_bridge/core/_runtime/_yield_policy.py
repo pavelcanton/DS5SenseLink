@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
+import sys
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -152,10 +154,15 @@ class YieldPolicyController:
         self._foreground_exe: str | None = None
         self._yield_active = False
         self._yield_reason = ""
+        self._manual_pause = False
 
     @property
     def lock(self) -> threading.RLock:
         return self._policy_lock
+
+    @property
+    def manual_pause(self) -> bool:
+        return self._manual_pause
 
     @property
     def auto_profile_enabled(self) -> bool:
@@ -197,6 +204,8 @@ class YieldPolicyController:
     ) -> tuple[bool, str]:
         """Compute (should_yield, reason) for a foreground game and connection mode."""
         with self._policy_lock:
+            if self._manual_pause:
+                return True, "manual_pause"
             if game is None or self._force_override_native:
                 return False, ""
             if (
@@ -397,6 +406,26 @@ class YieldPolicyController:
                 now=None,
             )
 
+    def set_manual_pause(
+        self,
+        paused: bool,
+        *,
+        connection_mode: ConnectionMode,
+        now: float | None = None,
+        disarm_cb: Callable[[], object] | None = None,
+    ) -> bool:
+        """Toggle manual bridge pause (yields HID, disarms 0x05, pauses Live Haptics)."""
+        flag = validate_bool("paused", paused)
+        with self._policy_lock:
+            changed = flag != self._manual_pause
+            if flag and not self._manual_pause and disarm_cb is not None:
+                disarm_cb()
+            self._manual_pause = flag
+            self.apply_yield_and_game_layer(
+                self._active_game, connection_mode=connection_mode, now=now,
+            )
+            return changed
+
     def set_auto_profile_enabled(self, enabled: bool) -> bool:
         """Enable or disable automatic foreground profile & yield handling."""
         flag = validate_bool("enabled", enabled)
@@ -406,7 +435,7 @@ class YieldPolicyController:
                 return False
             self._arbiter.clear_layer("GAME_PROFILE")
             self._active_game = None
-            if self._yield_active:
+            if self._yield_active and not self._manual_pause:
                 with self._flush_lock:
                     self._yield_active = False
                     self._yield_reason = ""
@@ -425,6 +454,133 @@ class YieldPolicyController:
                 "connection_mode": connection_mode,
                 "yield_active": self._yield_active,
                 "yield_reason": self._yield_reason,
+                "manual_pause": self._manual_pause,
                 "force_override_native": self._force_override_native,
                 "direct_hid_yield_games": self._direct_hid_yield_games,
             }
+
+
+_Fut = asyncio.Future[bytes]
+_OptF = float | None
+
+
+def _task_dead_or_foreign(task: asyncio.Task[Any] | None, loop: asyncio.AbstractEventLoop) -> bool:
+    return (
+        task is None or task.done()
+        or (tlp := task.get_loop()).is_closed() or tlp is not loop
+    )
+
+
+async def _cancel_task_safely(task: asyncio.Task[Any] | None) -> None:
+    if _task_dead_or_foreign(task, asyncio.get_running_loop()) or task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        cur = asyncio.current_task()
+        if not task.cancelled() or (cur is not None and cur.cancelling() > 0):
+            raise
+
+
+def _cancel_waiters(waiters: list[_Fut]) -> None:
+    for fut in waiters:
+        if not fut.get_loop().is_closed() and not fut.done():
+            fut.cancel()
+
+
+def _resolve_waiters(
+    waiters: list[_Fut], *, raw: bytes | None = None, exc: Exception | None = None
+) -> None:
+    for fut in waiters:
+        if fut.get_loop().is_closed() or fut.done():
+            continue
+        if exc is not None:
+            fut.set_exception(exc)
+        elif raw is not None:
+            fut.set_result(raw)
+
+
+class CoalescedAsyncFlusher:
+    def __init__(self, flush_fn: Callable[..., bytes]) -> None:
+        self._flush_fn, self._pending, self._waiters = flush_fn, None, list[_Fut]()
+        self._task: asyncio.Task[None] | None = None
+
+    _pending: tuple[_OptF, str, bool] | None
+
+    def _enqueue(
+        self, loop: asyncio.AbstractEventLoop, *, now: _OptF, note: str,
+        record: bool, fut: _Fut | None,
+    ) -> None:
+        task = self._task
+        if task is not None and (task.get_loop().is_closed() or task.get_loop() is not loop):
+            self._task, self._pending, self._waiters = None, None, []
+        elif task is not None and task.done():
+            self._task = None
+        if self._pending is not None:
+            prev_now, _, prev_rec = self._pending
+            now, record = (now if now is not None else prev_now), (prev_rec and record)
+        self._pending = (now, note, record)
+        if fut is not None:
+            self._waiters.append(fut)
+        if self._task is None:
+            self._task = loop.create_task(self._drain())
+
+    async def flush(self, *, now: _OptF = None, note: str = "", record: bool = True) -> bytes:
+        loop = asyncio.get_running_loop()
+        fut: _Fut = loop.create_future()
+        self._enqueue(loop, now=now, note=note, record=record, fut=fut)
+        return await fut
+
+    def schedule_background(self, *, note: str, record: bool = True) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        self._enqueue(loop, now=None, note=note, record=record, fut=None)
+        return True
+
+    async def _invoke_flush(self, now: _OptF, note: str, record: bool) -> bytes:
+        return (
+            await asyncio.to_thread(self._flush_fn, now=now, note=note) if record
+            else await asyncio.to_thread(self._flush_fn, now=now, note=note, record=False)
+        )
+
+    async def _drain(self) -> None:
+        current, waiters = asyncio.current_task(), list[_Fut]()
+        try:
+            while self._pending is not None:
+                next_now, next_note, next_record = self._pending
+                waiters, self._pending, self._waiters = self._waiters, None, []
+                try:
+                    raw = await self._invoke_flush(next_now, next_note, next_record)
+                except Exception as exc:
+                    if not waiters:
+                        logger.debug("Bg HID flush (%s) skipped: %s", next_note, type(exc).__name__)
+                    _resolve_waiters(waiters, exc=exc)
+                else:
+                    _resolve_waiters(waiters, raw=raw)
+                waiters = []
+        except BaseException:
+            self._pending, pending_waiters, self._waiters = None, self._waiters, []
+            _cancel_waiters(waiters + pending_waiters)
+            raise
+        finally:
+            if self._task is current:
+                self._task = None
+
+    async def cancel_all(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            self._pending, waiters, self._waiters = None, self._waiters, []
+            _cancel_waiters(waiters)
+            if (task := self._task) is None or _task_dead_or_foreign(task, loop):
+                self._task = None
+                if not self._waiters:
+                    return
+                continue
+            hid_mod = sys.modules.get("dualsense_bridge.core._runtime._hid_async")
+            cancel_fn = getattr(hid_mod, "cancel_task_safely", _cancel_task_safely)
+            await cancel_fn(task)
+            if self._task is task:
+                self._task = None

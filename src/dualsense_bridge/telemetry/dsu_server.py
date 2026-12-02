@@ -13,7 +13,7 @@ import struct
 import threading
 import time
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from dualsense_bridge.protocol.calibration import (
@@ -28,7 +28,15 @@ from dualsense_bridge.transport.base import ConnectionMode
 DSU_DEFAULT_HOST, DSU_DEFAULT_PORT, DSU_FORBIDDEN_PORT = "127.0.0.1", 26760, 3240
 DSU_PROTOCOL_VERSION, DSU_DEFAULT_SERVER_ID = 1001, 0x44533501
 DSU_MSG_VERSION, DSU_MSG_PORTS_INFO, DSU_MSG_PAD_DATA = 0x100000, 0x100001, 0x100002
-DSU_VIRTUAL_SLOT_MAC = b"\x00\x00\x00\x00\x00\x01"
+DSU_MAX_SLOTS = 4
+DSU_VIRTUAL_SLOT_MACS: tuple[bytes, ...] = (
+    b"\x00\x00\x00\x00\x00\x01",
+    b"\x00\x00\x00\x00\x00\x02",
+    b"\x00\x00\x00\x00\x00\x03",
+    b"\x00\x00\x00\x00\x00\x04",
+)
+DSU_VIRTUAL_SLOT_MAC = DSU_VIRTUAL_SLOT_MACS[0]
+_MAC_TO_SLOT: dict[bytes, int] = {mac: idx for idx, mac in enumerate(DSU_VIRTUAL_SLOT_MACS)}
 DSU_MAX_DATAGRAM_BYTES, DSU_PAD_DATA_PACKET_SIZE = 1024, 100
 DSU_MAX_CLIENTS_CAP, DSU_MAX_CLIENT_TTL_S = 256, 3600.0
 
@@ -72,9 +80,32 @@ class DsuClientPacket:
 @dataclass(slots=True)
 class _DsuSubscriber:
     all_seen: float = -math.inf
-    slot0_seen: float = -math.inf
-    mac0_seen: float = -math.inf
+    slot_seen: list[float] = field(default_factory=lambda: [-math.inf] * DSU_MAX_SLOTS)
+    mac_seen: list[float] = field(default_factory=lambda: [-math.inf] * DSU_MAX_SLOTS)
     last_seen: float = -math.inf
+
+    @property
+    def slot0_seen(self) -> float:
+        return self.slot_seen[0]
+
+    @property
+    def mac0_seen(self) -> float:
+        return self.mac_seen[0]
+
+
+@dataclass(slots=True)
+class _DsuSlotState:
+    slot_id: int
+    connected: bool = False
+    connection_mode: ConnectionMode = "usb"
+    latest_state: InputState | None = None
+    latest_calibration: ImuCalibration | None = None
+    latest_calibrated_sample: CalibratedImuSample | None = None
+    packet_counter: int = 0
+    unwrapped_sensor_ticks: int = 0
+    last_raw_sensor_ts: int | None = None
+    state_seq: int = 0
+    last_emitted_seq: int = 0
 
 
 def _parse_ip_addr(host: str) -> _IpAddr | None:
@@ -394,12 +425,15 @@ def parse_dsu_client_packet(datagram: bytes | bytearray | memoryview) -> DsuClie
     return DsuClientPacket(version, client_id, msg_type, raw[20:])
 
 
-def _request_matches_slot0(flags: int, slot: int, mac: bytes) -> bool:
-    return (
-        flags == 0
-        or bool((flags & 0x01) and slot == 0)
-        or bool((flags & 0x02) and mac == DSU_VIRTUAL_SLOT_MAC)
-    )
+def _request_matching_slots(flags: int, slot: int, mac: bytes) -> list[int]:
+    if flags == 0:
+        return list(range(DSU_MAX_SLOTS))
+    out: list[int] = []
+    if (flags & 0x01) and 0 <= slot < DSU_MAX_SLOTS:
+        out.append(slot)
+    if (flags & 0x02) and (mac_slot := _MAC_TO_SLOT.get(mac)) is not None and mac_slot not in out:
+        out.append(mac_slot)
+    return out
 
 
 def _update_subscriber(
@@ -408,14 +442,41 @@ def _update_subscriber(
     sub.last_seen = now
     if flags == 0:
         sub.all_seen = now
-    if (flags & 0x01) and slot == 0:
-        sub.slot0_seen = now
-    if (flags & 0x02) and mac == DSU_VIRTUAL_SLOT_MAC:
-        sub.mac0_seen = now
+    if (flags & 0x01) and 0 <= slot < DSU_MAX_SLOTS:
+        sub.slot_seen[slot] = now
+    if (flags & 0x02) and (mac_slot := _MAC_TO_SLOT.get(mac)) is not None:
+        sub.mac_seen[mac_slot] = now
 
 
-def _subscriber_matches_slot0(sub: _DsuSubscriber, now: float, ttl: float) -> bool:
-    return any((now - ts) <= ttl for ts in (sub.all_seen, sub.slot0_seen, sub.mac0_seen))
+def _subscriber_matches_slot(sub: _DsuSubscriber, slot_id: int, now: float, ttl: float) -> bool:
+    return any(
+        (now - ts) <= ttl
+        for ts in (sub.all_seen, sub.slot_seen[slot_id], sub.mac_seen[slot_id])
+    )
+
+
+def _extract_imu_sticks(
+    eff: InputState,
+    *,
+    is_conn: bool,
+    calibrated_sample: CalibratedImuSample | None,
+    calibration: ImuCalibration | None,
+) -> tuple[float, float, float, float, float, float, int, int, int, int]:
+    if not is_conn:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 128, 128, 128, 128
+    cal = (
+        calibrated_sample
+        if calibrated_sample is not None
+        else calibrate_input_state(eff, calibration)
+    )
+    ax, ay, az = cal.accel_g
+    gx, gy, gz = cal.gyro_dps
+    return (
+        _safe_f32(ax), _safe_f32(ay), _safe_f32(az),
+        _safe_f32(gx), _safe_f32(gy), _safe_f32(gz),
+        eff.lx & 0xFF, (255 - eff.ly) & 0xFF,
+        eff.rx & 0xFF, (255 - eff.ry) & 0xFF,
+    )
 
 
 class _DsuDatagramProtocol(asyncio.DatagramProtocol):
@@ -489,19 +550,46 @@ class DsuMotionServer:
         self._clients: dict[_UdpAddr, _DsuSubscriber] = {}
         self._packets_sent = self._packets_received = self._bad_crc_dropped = 0
         self._clients_rejected = 0
-        self._packet_counter = self._unwrapped_sensor_ticks = 0
-        self._state_seq = self._last_emitted_seq = 0
-        self._last_raw_sensor_ts: int | None = None
-        self._latest_state: InputState | None = None
-        self._latest_calibration: ImuCalibration | None = None
-        self._latest_calibrated_sample: CalibratedImuSample | None = None
-        self._connection_mode: ConnectionMode = "usb"
-        self._connected = False
+        self._slots: tuple[_DsuSlotState, ...] = tuple(
+            _DsuSlotState(slot_id=i) for i in range(DSU_MAX_SLOTS)
+        )
         self._pad_pkt_buf = bytearray(DSU_PAD_DATA_PACKET_SIZE)
         _DSU_HEADER.pack_into(
             self._pad_pkt_buf, 0, b"DSUS", DSU_PROTOCOL_VERSION,
             DSU_PAD_DATA_PACKET_SIZE - 16, 0, self._server_id, DSU_MSG_PAD_DATA,
         )
+
+    @property
+    def _connected(self) -> bool:
+        return self._slots[0].connected
+
+    @_connected.setter
+    def _connected(self, value: bool) -> None:
+        self._slots[0].connected = bool(value)
+
+    @property
+    def _packet_counter(self) -> int:
+        return self._slots[0].packet_counter
+
+    @_packet_counter.setter
+    def _packet_counter(self, value: int) -> None:
+        self._slots[0].packet_counter = int(value)
+
+    @property
+    def _state_seq(self) -> int:
+        return self._slots[0].state_seq
+
+    @_state_seq.setter
+    def _state_seq(self, value: int) -> None:
+        self._slots[0].state_seq = int(value)
+
+    @property
+    def _last_emitted_seq(self) -> int:
+        return self._slots[0].last_emitted_seq
+
+    @_last_emitted_seq.setter
+    def _last_emitted_seq(self, value: int) -> None:
+        self._slots[0].last_emitted_seq = int(value)
 
     def __del__(
         self,
@@ -593,53 +681,44 @@ class DsuMotionServer:
             del self._clients[addr]
 
     def _build_port_info_packet_locked(self, slot: int) -> bytes:
-        active = slot == 0 and self._connected
+        s = self._slots[slot] if 0 <= slot < DSU_MAX_SLOTS else None
+        active = bool(s is not None and s.connected)
         st = 2 if active else 0
-        conn = (2 if self._connection_mode == "bluetooth" else 1) if active else 0
-        mac = DSU_VIRTUAL_SLOT_MAC if active else _ZERO_MAC
-        bat = _encode_dsu_battery(self._latest_state, active)
+        conn = (2 if s is not None and s.connection_mode == "bluetooth" else 1) if active else 0
+        mac = DSU_VIRTUAL_SLOT_MACS[slot] if active else _ZERO_MAC
+        bat = _encode_dsu_battery(s.latest_state if s is not None else None, active)
         pay = _DSU_PORT_INFO.pack(slot, st, st, conn, mac, bat, 0)
         return build_dsu_packet(DSU_MSG_PORTS_INFO, pay, server_id=self._server_id)
 
     def _build_pad_data_packet_locked(
-        self, state: InputState, *, calibration: ImuCalibration | None = None,
+        self, state: InputState, *, slot_id: int = 0,
+        calibration: ImuCalibration | None = None,
         calibrated_sample: CalibratedImuSample | None = None,
         connection_mode: ConnectionMode | None = None, connected: bool | None = None,
         ts_us: int | None = None,
     ) -> bytes:
-        is_conn = self._connected if connected is None else connected
-        mode = self._connection_mode if connection_mode is None else connection_mode
+        s = self._slots[slot_id]
+        is_conn = s.connected if connected is None else connected
+        mode = s.connection_mode if connection_mode is None else connection_mode
         eff = state if is_conn else _NEUTRAL_INPUT
         conn = (2 if mode == "bluetooth" else 1) if is_conn else 0
         st, bat = (2 if is_conn else 0), _encode_dsu_battery(eff, is_conn)
-        mac = DSU_VIRTUAL_SLOT_MAC if is_conn else _ZERO_MAC
-        cnt = self._packet_counter
-        self._packet_counter = (cnt + 1) & 0xFFFFFFFF
+        mac = DSU_VIRTUAL_SLOT_MACS[slot_id] if is_conn else _ZERO_MAC
+        cnt = s.packet_counter
+        s.packet_counter = (cnt + 1) & 0xFFFFFFFF
         b1, b2, home, touch_btn, analog = _encode_dsu_buttons(eff)
-        if is_conn:
-            cal = (
-                calibrated_sample if calibrated_sample is not None
-                else calibrate_input_state(
-                    eff, self._latest_calibration if connected is None else calibration
-                )
-            )
-            ax, ay, az = cal.accel_g
-            gx, gy, gz = cal.gyro_dps
-            f0, f1, f2 = _safe_f32(ax), _safe_f32(ay), _safe_f32(az)
-            f3, f4, f5 = _safe_f32(gx), _safe_f32(gy), _safe_f32(gz)
-            s0, s1 = eff.lx & 0xFF, (255 - eff.ly) & 0xFF
-            s2, s3 = eff.rx & 0xFF, (255 - eff.ry) & 0xFF
-        else:
-            f0 = f1 = f2 = f3 = f4 = f5 = 0.0
-            s0 = s1 = s2 = s3 = 128
+        cal_cfg = s.latest_calibration if connected is None else calibration
+        f0, f1, f2, f3, f4, f5, s0, s1, s2, s3 = _extract_imu_sticks(
+            eff, is_conn=is_conn, calibrated_sample=calibrated_sample, calibration=cal_cfg,
+        )
         eff_ts = (
-            (self._unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
+            (s.unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
             if ts_us is None else ts_us
         )
         t0, t1, buf = eff.touch_0, eff.touch_1, self._pad_pkt_buf
         _DSU_PAD_BODY.pack_into(
-            buf, 20, 0, st, st, conn, mac, bat, 1 if is_conn else 0, cnt, b1, b2, home, touch_btn,
-            s0, s1, s2, s3, *analog,
+            buf, 20, slot_id, st, st, conn, mac, bat, 1 if is_conn else 0, cnt,
+            b1, b2, home, touch_btn, s0, s1, s2, s3, *analog,
             1 if t0.active else 0, t0.contact_id & 0x7F, t0.x & 0xFFFF, t0.y & 0xFFFF,
             1 if t1.active else 0, t1.contact_id & 0x7F, t1.x & 0xFFFF, t1.y & 0xFFFF,
             eff_ts, f0, f1, f2, f3, f4, f5,
@@ -696,13 +775,19 @@ class DsuMotionServer:
                 sub = _DsuSubscriber()
                 self._clients[addr] = sub
             _update_subscriber(sub, flags, slot, mac, now)
-            if self._connected and self._latest_state and _request_matches_slot0(flags, slot, mac):
-                self._last_emitted_seq = max(self._last_emitted_seq, self._state_seq)
-                return [
-                    self._build_pad_data_packet_locked(
-                        self._latest_state, calibrated_sample=self._latest_calibrated_sample
+            replies: list[bytes] = []
+            for sid in _request_matching_slots(flags, slot, mac):
+                s = self._slots[sid]
+                if s.connected and s.latest_state is not None:
+                    s.last_emitted_seq = max(s.last_emitted_seq, s.state_seq)
+                    replies.append(
+                        self._build_pad_data_packet_locked(
+                            s.latest_state,
+                            slot_id=sid,
+                            calibrated_sample=s.latest_calibrated_sample,
+                        )
                     )
-                ]
+            return replies
         return []
 
     def _send_to_peer(
@@ -735,40 +820,48 @@ class DsuMotionServer:
         ts_us: int,
         state_seq: int,
         calibrated_sample: CalibratedImuSample | None = None,
+        slot_id: int = 0,
     ) -> int:
         if _transport_is_closing(transport):
             return 0
         with self._state_lock:
+            s = self._slots[slot_id]
             if (
                 self._transport is not transport
                 or _transport_is_closing(transport)
-                or state_seq < self._last_emitted_seq
+                or state_seq < s.last_emitted_seq
             ):
                 return 0
-            self._last_emitted_seq = state_seq
+            s.last_emitted_seq = state_seq
             packet = self._build_pad_data_packet_locked(
-                state, calibration=calibration, calibrated_sample=calibrated_sample,
+                state, slot_id=slot_id, calibration=calibration,
+                calibrated_sample=calibrated_sample,
                 connection_mode=connection_mode, connected=connected, ts_us=ts_us,
             )
         return self._broadcast_on_loop(transport, packet, targets)
 
-    def _advance_sensor_ticks_locked(self, raw_ts: int, connected: bool) -> int:
-        prev_ts, was_connected = self._last_raw_sensor_ts, self._connected
+    def _advance_sensor_ticks_locked(
+        self, slot: _DsuSlotState, raw_ts: int, connected: bool
+    ) -> int:
+        prev_ts, was_connected = slot.last_raw_sensor_ts, slot.connected
         if prev_ts is None:
-            self._unwrapped_sensor_ticks = raw_ts
+            slot.unwrapped_sensor_ticks = raw_ts
         elif connected and was_connected:
             delta = (raw_ts - prev_ts) & 0xFFFFFFFF
             if delta < 0x80000000:
-                self._unwrapped_sensor_ticks += delta
-        self._last_raw_sensor_ts = raw_ts
-        return (self._unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
+                slot.unwrapped_sensor_ticks += delta
+        slot.last_raw_sensor_ts = raw_ts
+        return (slot.unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
 
     @staticmethod
     def _validate_push_inputs(
         state: InputState, calibration: ImuCalibration | None,
         calibrated_sample: CalibratedImuSample | None,
         connection_mode: ConnectionMode, connected: bool,
+        slot_id: int = 0,
     ) -> None:
+        if isinstance(slot_id, bool) or not isinstance(slot_id, int) or not 0 <= slot_id < 4:
+            raise ValueError(f"slot_id must be in [0, 3], got {slot_id!r}")
         if not isinstance(state, InputState) or not isinstance(connected, bool):
             raise TypeError("state must be InputState and connected must be bool")
         if calibration is not None and not isinstance(calibration, ImuCalibration):
@@ -782,44 +875,47 @@ class DsuMotionServer:
         self, state: InputState, *, calibration: ImuCalibration | None = None,
         calibrated_sample: CalibratedImuSample | None = None,
         connection_mode: ConnectionMode = "usb", connected: bool = True,
+        slot_id: int = 0,
     ) -> int:
-        """Encode latest calibrated DualSense state and broadcast to active DSU subscribers."""
+        """Encode latest calibrated DualSense state for slot 0..3 and broadcast to subscribers."""
         self._validate_push_inputs(
-            state, calibration, calibrated_sample, connection_mode, connected,
+            state, calibration, calibrated_sample, connection_mode, connected, slot_id=slot_id,
         )
         raw_ts = int(state.sensor_timestamp) & 0xFFFFFFFF
         with self._state_lock:
-            ts_us = self._advance_sensor_ticks_locked(raw_ts, connected)
-            self._latest_state, self._latest_calibration = state, calibration
-            self._latest_calibrated_sample = calibrated_sample
-            self._connection_mode, self._connected = connection_mode, connected
-            state_seq = self._state_seq = self._state_seq + 1
+            slot = self._slots[slot_id]
+            ts_us = self._advance_sensor_ticks_locked(slot, raw_ts, connected)
+            slot.latest_state, slot.latest_calibration = state, calibration
+            slot.latest_calibrated_sample = calibrated_sample
+            slot.connection_mode, slot.connected = connection_mode, connected
+            state_seq = slot.state_seq = slot.state_seq + 1
             if not self._clients:
-                self._last_emitted_seq = state_seq
+                slot.last_emitted_seq = state_seq
                 return 0
             now = time.monotonic()
             self._evict_expired_locked(now)
             transport, loop = self._transport, self._loop
             targets = [
-                a for a, s in self._clients.items()
-                if _subscriber_matches_slot0(s, now, self._client_ttl_s)
+                a for a, sub in self._clients.items()
+                if _subscriber_matches_slot(sub, slot_id, now, self._client_ttl_s)
             ]
             if not targets or transport is None or not _is_transport_live(transport, loop):
-                self._last_emitted_seq = state_seq
+                slot.last_emitted_seq = state_seq
                 return 0
             if loop is not None and not _is_on_loop(loop):
                 try:
                     loop.call_soon_threadsafe(
                         self._send_pad_snapshot_on_loop, transport, targets, state, calibration,
-                        connection_mode, connected, ts_us, state_seq, calibrated_sample,
+                        connection_mode, connected, ts_us, state_seq, calibrated_sample, slot_id,
                     )
                     return len(targets)
                 except RuntimeError:
-                    self._last_emitted_seq = state_seq
+                    slot.last_emitted_seq = state_seq
                     return 0
-            self._last_emitted_seq = state_seq
+            slot.last_emitted_seq = state_seq
             packet = self._build_pad_data_packet_locked(
-                state, calibration=calibration, calibrated_sample=calibrated_sample,
+                state, slot_id=slot_id, calibration=calibration,
+                calibrated_sample=calibrated_sample,
                 connection_mode=connection_mode, connected=connected, ts_us=ts_us,
             )
         return self._broadcast_on_loop(transport, packet, targets)
@@ -836,13 +932,15 @@ class DsuMotionServer:
                 "packets_received": self._packets_received,
                 "bad_crc_dropped": self._bad_crc_dropped,
                 "clients_rejected": self._clients_rejected,
+                "connected_slots": [s.slot_id for s in self._slots if s.connected],
             }
 
 
 __all__ = [
     "DSU_DEFAULT_HOST", "DSU_DEFAULT_PORT", "DSU_DEFAULT_SERVER_ID", "DSU_FORBIDDEN_PORT",
-    "DSU_MAX_CLIENTS_CAP", "DSU_MAX_CLIENT_TTL_S", "DSU_MAX_DATAGRAM_BYTES",
+    "DSU_MAX_CLIENTS_CAP", "DSU_MAX_CLIENT_TTL_S", "DSU_MAX_DATAGRAM_BYTES", "DSU_MAX_SLOTS",
     "DSU_MSG_PAD_DATA", "DSU_MSG_PORTS_INFO", "DSU_MSG_VERSION",
     "DSU_PAD_DATA_PACKET_SIZE", "DSU_PROTOCOL_VERSION", "DSU_VIRTUAL_SLOT_MAC",
-    "DsuClientPacket", "DsuMotionServer", "build_dsu_packet", "parse_dsu_client_packet",
+    "DSU_VIRTUAL_SLOT_MACS", "DsuClientPacket", "DsuMotionServer",
+    "build_dsu_packet", "parse_dsu_client_packet",
 ]

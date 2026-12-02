@@ -9,10 +9,17 @@ import logging
 import threading
 import time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any, Protocol
 
 from dualsense_bridge.core._runtime import _auto_chains as _ac
+from dualsense_bridge.core._runtime._yield_policy import (
+    CoalescedAsyncFlusher,
+    _task_dead_or_foreign,
+)
+from dualsense_bridge.core._runtime._yield_policy import (
+    _cancel_task_safely as cancel_task_safely,
+)
 from dualsense_bridge.protocol.reports import InputState
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport as _MockTx
@@ -24,7 +31,6 @@ def _timer_mod() -> Any:
     except ImportError:
         return importlib.import_module("dualsense_bridge.audio.wasapi_com")
 _Tx = ControllerTransport
-_Fut = asyncio.Future[bytes]
 _OptF = float | None
 _PRELOCK_STOP_CANCELS: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
 def consume_prelock_stop_cancel(task: asyncio.Task[Any] | None) -> bool:
@@ -32,19 +38,6 @@ def consume_prelock_stop_cancel(task: asyncio.Task[Any] | None) -> bool:
         return False
     _PRELOCK_STOP_CANCELS.discard(task)
     return True
-def _task_dead_or_foreign(task: asyncio.Task[Any] | None, loop: asyncio.AbstractEventLoop) -> bool:
-    return (task is None or task.done()
-            or (tlp := task.get_loop()).is_closed() or tlp is not loop)
-async def cancel_task_safely(task: asyncio.Task[Any] | None) -> None:
-    if _task_dead_or_foreign(task, asyncio.get_running_loop()) or task is None:
-        return
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        cur = asyncio.current_task()
-        if not task.cancelled() or (cur is not None and cur.cancelling() > 0):
-            raise
 async def run_teardown_steps(
     steps: Sequence[Callable[[], Any]], *, on_cancelled_fallback: Callable[[], None] | None = None
 ) -> None:
@@ -74,8 +67,13 @@ async def _close_async_safe(tx: _Tx) -> None:
 def _discover_with_handoff(
     enum_fn: Callable[[], list[DeviceInfo]], tx_cls: Callable[[DeviceInfo], Any],
     cancel_evt: threading.Event, lock: threading.Lock, state: dict[str, Any],
+    *, require_mode: ConnectionMode | None = None, exclude_paths: Collection[str] = (),
+    preferred_serial: str = "", preferred_mac: str = "",
 ) -> _Tx | None:
-    if (cand := discover_and_open_hid_transport(enum_fn, tx_cls, cancel_event=cancel_evt)) is None:
+    cand = discover_and_open_hid_transport(
+        enum_fn, tx_cls, cancel_event=cancel_evt, require_mode=require_mode,
+        exclude_paths=exclude_paths, preferred_serial=preferred_serial, preferred_mac=preferred_mac)
+    if cand is None:
         return None
     with lock:
         to_close: _Tx | None = cand if (state["cancelled"] or cancel_evt.is_set()) else None
@@ -88,6 +86,8 @@ def _discover_with_handoff(
 async def discover_hid_cancellable(
     enumerate_fn: Callable[[], list[DeviceInfo]], transport_cls: Callable[[DeviceInfo], Any],
     active_cancels: set[threading.Event],
+    *, require_mode: ConnectionMode | None = None, exclude_paths: Collection[str] = (),
+    preferred_serial: str = "", preferred_mac: str = "",
 ) -> tuple[_Tx | None, threading.Event]:
     """Run hot-plug HID discovery on a worker thread with cancellation-safe handle handoff."""
     cancel_evt, handoff_lock = threading.Event(), threading.Lock()
@@ -95,8 +95,20 @@ async def discover_hid_cancellable(
     pending_close: _Tx | None = None
     active_cancels.add(cancel_evt)
     try:
-        tx = await asyncio.to_thread(
-            _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock, state)
+        if (
+            require_mode is None
+            and not exclude_paths
+            and not preferred_serial
+            and not preferred_mac
+        ):
+            tx = await asyncio.to_thread(
+                _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock, state
+            )
+        else:
+            tx = await asyncio.to_thread(
+                _discover_with_handoff, enumerate_fn, transport_cls, cancel_evt, handoff_lock,
+                state, require_mode=require_mode, exclude_paths=exclude_paths,
+                preferred_serial=preferred_serial, preferred_mac=preferred_mac)
         with handoff_lock:
             published, state["tx"] = state["tx"], None
             cancelled = bool(state["cancelled"]) or cancel_evt.is_set()
@@ -208,7 +220,7 @@ class FastHidInputPump:
     """Dedicated daemon reader pumping physical HID input at >=125-250 Hz without CPU spin."""
     def __init__(self, host: EngineLifecycleHost) -> None:
         self._host, self._lock, self._finalize_lock = host, threading.Lock(), threading.RLock()
-        self._rx_seq, self._finalized_seq = 0, 0
+        self._rx_seq, self._finalized_seq, self._last_sec_poll = 0, 0, 0.0
         self._thread: threading.Thread | None = None
         self._stop_evt: threading.Event | None = None
     @property
@@ -276,6 +288,10 @@ class FastHidInputPump:
             host._flush_output_safe(note=note)
         elif s is None and (time.monotonic() - t0) < 0.001:
             stop_evt.wait(0.004)
+        if (now_sec := time.monotonic()) - self._last_sec_poll >= 0.008:
+            self._last_sec_poll = now_sec
+            if callable(poll_sec := getattr(host, "_poll_secondary_slots_for_dsu", None)):
+                poll_sec()
     def _run(self, stop_evt: threading.Event) -> None:
         cur, host, held, tm = threading.current_thread(), self._host, False, _timer_mod()
         try:
@@ -399,8 +415,12 @@ def _commit_hotplug_swap(host: _Host, new_tx: _Tx) -> tuple[_Tx, ConnectionMode,
                 host._was_connected = new_tx.is_connected
                 host._last_input_rx_monotonic = time.monotonic()
     return old_tx, mode, will_yield
-async def try_hotplug_reconnect(host: _Host, enumerate_fn: Callable[[], list[DeviceInfo]],
-                                transport_cls: Callable[[DeviceInfo], Any]) -> bool:
+async def try_hotplug_reconnect(
+    host: _Host, enumerate_fn: Callable[[], list[DeviceInfo]],
+    transport_cls: Callable[[DeviceInfo], Any],
+    *, require_mode: ConnectionMode | None = None, exclude_paths: Collection[str] = (),
+    preferred_serial: str = "", preferred_mac: str = "",
+) -> bool:
     """Discover, open, swap, and resync a hot-plugged physical DualSense transport."""
     mp = getattr(getattr(host, "_fw3", None), "_multi_pad", None)
     evict = getattr(mp, "evict_secondary_path", None)
@@ -409,7 +429,8 @@ async def try_hotplug_reconnect(host: _Host, enumerate_fn: Callable[[], list[Dev
             evict(dev.path)
         return transport_cls(dev)
     new_tx, cancel_evt = await discover_hid_cancellable(
-        enumerate_fn, _open, host._active_hotplug_cancels)
+        enumerate_fn, _open, host._active_hotplug_cancels, require_mode=require_mode,
+        exclude_paths=exclude_paths, preferred_serial=preferred_serial, preferred_mac=preferred_mac)
     if new_tx is None:
         return False
     if not host._running or cancel_evt.is_set():
@@ -481,9 +502,16 @@ async def run_engine_loop(host: _Host, interval_s: float) -> None:
                     not host._fast_hid_pump.is_running or "_poll_physical_input" in host.__dict__
                 ):
                     await host._poll_physical_input()
+                g_chg, g_mute = False, False
+                if detect_counter % 15 == 0 and callable(
+                    pg_async := getattr(host, "_poll_game_step_async", None)
+                ):
+                    g_chg, g_mute = await pg_async(defer_speaker_mute=True)
                 needs_flush, needs_mute = host._sync_arbiter_step_ex(
-                    poll_game=(detect_counter % 15 == 0), read_transport=host.is_mock,
-                    defer_speaker_mute=True)
+                    poll_game=(detect_counter % 15 == 0 and not callable(
+                        getattr(host, "_poll_game_step_async", None))),
+                    read_transport=host.is_mock, defer_speaker_mute=True)
+                needs_flush, needs_mute = needs_flush or g_chg, needs_mute or g_mute
                 if needs_mute:
                     await asyncio.to_thread(host._mute_usb_speaker_for_haptics)
                 if needs_flush:
@@ -512,12 +540,16 @@ def read_transport_latest(transport: _Tx, timeout_ms: int = 4) -> InputState | N
     return transport.read_input(timeout_ms=timeout_ms)
 def discover_and_open_hid_transport(
     enumerate_fn: Callable[[], list[DeviceInfo]], transport_cls: Callable[[DeviceInfo], Any],
-    *, cancel_event: threading.Event | None = None,
+    *, cancel_event: threading.Event | None = None, require_mode: ConnectionMode | None = None,
+    exclude_paths: Collection[str] = (), preferred_serial: str = "", preferred_mac: str = "",
 ) -> _Tx | None:
     """Enumerate DualSense HID devices and open the first available physical interface."""
     if cancel_event is not None and cancel_event.is_set():
         return None
-    for dev in enumerate_fn():
+    devs = _ac.filter_hotplug_candidates(
+        enumerate_fn(), require_mode=require_mode, exclude_paths=exclude_paths,
+        preferred_serial=preferred_serial, preferred_mac=preferred_mac)
+    for dev in devs:
         if cancel_event is not None and cancel_event.is_set():
             return None
         cand: _Tx = transport_cls(dev)
@@ -532,86 +564,12 @@ def discover_and_open_hid_transport(
             return None
         return cand
     return None
-def _cancel_waiters(waiters: list[_Fut]) -> None:
-    for fut in waiters:
-        if not fut.get_loop().is_closed() and not fut.done():
-            fut.cancel()
-def _resolve_waiters(waiters: list[_Fut], *, raw: bytes | None = None,
-                     exc: Exception | None = None) -> None:
-    for fut in waiters:
-        if fut.get_loop().is_closed() or fut.done():
-            continue
-        if exc is not None:
-            fut.set_exception(exc)
-        elif raw is not None:
-            fut.set_result(raw)
-class CoalescedAsyncFlusher:
-    def __init__(self, flush_fn: Callable[..., bytes]) -> None:
-        self._flush_fn, self._pending, self._waiters = flush_fn, None, list[_Fut]()
-        self._task: asyncio.Task[None] | None = None
-    _pending: tuple[_OptF, str, bool] | None
-    def _enqueue(self, loop: asyncio.AbstractEventLoop, *, now: _OptF, note: str,
-                 record: bool, fut: _Fut | None) -> None:
-        task = self._task
-        if task is not None and (task.get_loop().is_closed() or task.get_loop() is not loop):
-            self._task, self._pending, self._waiters = None, None, []
-        elif task is not None and task.done():
-            self._task = None
-        if self._pending is not None:
-            prev_now, _, prev_rec = self._pending
-            now, record = (now if now is not None else prev_now), (prev_rec and record)
-        self._pending = (now, note, record)
-        if fut is not None:
-            self._waiters.append(fut)
-        if self._task is None:
-            self._task = loop.create_task(self._drain())
-    async def flush(self, *, now: _OptF = None, note: str = "", record: bool = True) -> bytes:
-        loop = asyncio.get_running_loop()
-        fut: _Fut = loop.create_future()
-        self._enqueue(loop, now=now, note=note, record=record, fut=fut)
-        return await fut
-    def schedule_background(self, *, note: str, record: bool = True) -> bool:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return False
-        self._enqueue(loop, now=None, note=note, record=record, fut=None)
-        return True
-    async def _invoke_flush(self, now: _OptF, note: str, record: bool) -> bytes:
-        return (await asyncio.to_thread(self._flush_fn, now=now, note=note) if record
-                else await asyncio.to_thread(self._flush_fn, now=now, note=note, record=False))
-    async def _drain(self) -> None:
-        current, waiters = asyncio.current_task(), list[_Fut]()
-        try:
-            while self._pending is not None:
-                next_now, next_note, next_record = self._pending
-                waiters, self._pending, self._waiters = self._waiters, None, []
-                try:
-                    raw = await self._invoke_flush(next_now, next_note, next_record)
-                except Exception as exc:
-                    if not waiters:
-                        logger.debug("Bg HID flush (%s) skipped: %s", next_note, type(exc).__name__)
-                    _resolve_waiters(waiters, exc=exc)
-                else:
-                    _resolve_waiters(waiters, raw=raw)
-                waiters = []
-        except BaseException:
-            self._pending, pending_waiters, self._waiters = None, self._waiters, []
-            _cancel_waiters(waiters + pending_waiters)
-            raise
-        finally:
-            if self._task is current:
-                self._task = None
-    async def cancel_all(self) -> None:
-        loop = asyncio.get_running_loop()
-        while True:
-            self._pending, waiters, self._waiters = None, self._waiters, []
-            _cancel_waiters(waiters)
-            if (task := self._task) is None or _task_dead_or_foreign(task, loop):
-                self._task = None
-                if not self._waiters:
-                    return
-                continue
-            await cancel_task_safely(task)
-            if self._task is task:
-                self._task = None
+
+
+__all__ = [
+    "CoalescedAsyncFlusher", "EngineLifecycleHost", "FastHidInputPump", "cancel_task_safely",
+    "consume_prelock_stop_cancel", "discover_and_open_hid_transport", "discover_hid_cancellable",
+    "maybe_handle_hotplug", "poll_physical_input", "read_transport_latest", "run_engine_loop",
+    "run_teardown_steps", "start_engine_lifecycle", "stop_engine_lifecycle",
+    "try_hotplug_reconnect",
+]

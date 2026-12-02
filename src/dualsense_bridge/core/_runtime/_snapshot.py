@@ -17,10 +17,20 @@ from dualsense_bridge.core.recorder import SessionRecorder
 from dualsense_bridge.core.wiretap import WiretapChannel
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect, decode_trigger_feedback_pair
-from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
+from dualsense_bridge.transport.base import (
+    ConnectionMode,
+    DeviceInfo,
+    decode_device_board_revision,
+)
 
 _DEFAULT_TRIGGER = TriggerEffect()
 _SCALAR_TYPES: frozenset[type[object]] = frozenset((int, float, str, bool, type(None), bytes))
+_DEFAULT_DONGLE_PUBLIC: dict[str, object] = {
+    "detected": False, "feature_0xf8_supported": False, "firmware_version": "",
+    "config_version": None, "rssi_dbm": None, "lock_volume": None, "trigger_reduce": None,
+    "mic_select": None, "speaker_select": None, "mic_active": False, "speaker_active": False,
+    "warnings": [],
+}
 
 
 def fast_copy_json_tree(value: Any) -> Any:
@@ -88,23 +98,20 @@ def input_state_to_dict(inp: InputState) -> dict[str, Any]:
         "battery_status": inp.battery_status, "headphones_connected": inp.headphones_connected,
         "mic_connected": inp.mic_connected, "mic_muted": inp.mic_muted,
         "usb_data": inp.usb_data, "usb_power": inp.usb_power,
+        "usb_power_on_bt": bool(getattr(inp, "usb_power_on_bt", False)),
+        "dock_detected": bool(getattr(inp, "dock_detected", False)),
+        "external_mic_active": bool(getattr(inp, "external_mic_active", False)),
+        "haptic_lpf_active": bool(getattr(inp, "haptic_lpf_active", False)),
     }
 
 
 def trigger_effect_to_dict(eff: TriggerEffect) -> dict[str, Any]:
     """Serialize TriggerEffect directly (matches TriggerConfigModel.model_dump() schema)."""
     return {
-        "mode": eff.mode,
-        "position": eff.position,
-        "end_position": eff.end_position,
-        "strength": eff.strength,
-        "snap_force": eff.snap_force,
-        "frequency": eff.frequency,
-        "first_foot": eff.first_foot,
-        "second_foot": eff.second_foot,
-        "amplitude_a": eff.amplitude_a,
-        "amplitude_b": eff.amplitude_b,
-        "period": eff.period,
+        "mode": eff.mode, "position": eff.position, "end_position": eff.end_position,
+        "strength": eff.strength, "snap_force": eff.snap_force, "frequency": eff.frequency,
+        "first_foot": eff.first_foot, "second_foot": eff.second_foot,
+        "amplitude_a": eff.amplitude_a, "amplitude_b": eff.amplitude_b, "period": eff.period,
         "zones": list(eff.zones) if eff.zones is not None else None,
     }
 
@@ -112,18 +119,15 @@ def trigger_effect_to_dict(eff: TriggerEffect) -> dict[str, Any]:
 def loopback_to_dict(cap: LoopbackCapability) -> dict[str, Any]:
     """Serialize LoopbackCapability directly."""
     return {
-        "os_build": cap.os_build,
-        "mode": cap.mode,
-        "process_loopback_supported": cap.process_loopback_supported,
-        "warning": cap.warning,
+        "os_build": cap.os_build, "mode": cap.mode,
+        "process_loopback_supported": cap.process_loopback_supported, "warning": cap.warning,
     }
 
 
 def haptics_config_to_dict(cfg: HapticsConfig) -> dict[str, Any]:
     """Serialize HapticsConfig directly with strict finite-float normalization."""
     return {
-        "sample_rate": cfg.sample_rate,
-        "crossover_hz": _finite_float(cfg.crossover_hz, 160.0),
+        "sample_rate": cfg.sample_rate, "crossover_hz": _finite_float(cfg.crossover_hz, 160.0),
         "haptics_gain": _finite_float(cfg.haptics_gain, 1.0),
         "speaker_passthrough_gain": _finite_float(cfg.speaker_passthrough_gain, 0.0),
         "rumble_vcm_gain": _finite_float(cfg.rumble_vcm_gain, 0.7),
@@ -138,8 +142,7 @@ def haptics_config_to_dict(cfg: HapticsConfig) -> dict[str, Any]:
 def mic_config_to_dict(cfg: MicDspConfig) -> dict[str, Any]:
     """Serialize MicDspConfig directly with strict finite-float normalization."""
     return {
-        "sample_rate": cfg.sample_rate,
-        "hpf_cutoff_hz": _finite_float(cfg.hpf_cutoff_hz, 85.0),
+        "sample_rate": cfg.sample_rate, "hpf_cutoff_hz": _finite_float(cfg.hpf_cutoff_hz, 85.0),
         "hop_ms": _finite_float(cfg.hop_ms, 5.0),
         "lookahead_ms": _finite_float(cfg.lookahead_ms, 10.0),
         "attack_open_ms": _finite_float(cfg.attack_open_ms, 8.0),
@@ -147,8 +150,7 @@ def mic_config_to_dict(cfg: MicDspConfig) -> dict[str, Any]:
         "open_threshold_db": _finite_float(cfg.open_threshold_db, -42.0),
         "close_threshold_db": _finite_float(cfg.close_threshold_db, -48.0),
         "closed_floor_db": _finite_float(cfg.closed_floor_db, -30.0),
-        "boost_db": _finite_float(cfg.boost_db, 6.0),
-        "enabled": bool(cfg.enabled),
+        "boost_db": _finite_float(cfg.boost_db, 6.0), "enabled": bool(cfg.enabled),
     }
 
 
@@ -158,36 +160,26 @@ def mic_telemetry_to_dict(tel: MicDspTelemetry) -> dict[str, Any]:
         "input_rms_db": _finite_float(tel.input_rms_db, -120.0),
         "output_rms_db": _finite_float(tel.output_rms_db, -120.0),
         "gate_gain_db": _finite_float(tel.gate_gain_db, -30.0),
-        "gate_open": bool(tel.gate_open),
-        "peak_level": _finite_float(tel.peak_level, 0.0),
+        "gate_open": bool(tel.gate_open), "peak_level": _finite_float(tel.peak_level, 0.0),
     }
 
 
 def arbitration_to_dict(
-    resolved: ResolvedArbitration,
-    *,
-    auto_profile_enabled: bool,
-    foreground_exe: str | None,
-    active_game: GameMetadata | None,
-    connection_mode: ConnectionMode,
-    yield_active: bool,
-    yield_reason: str,
-    force_override_native: bool,
-    direct_hid_yield_games: Collection[str],
+    resolved: ResolvedArbitration, *, auto_profile_enabled: bool, foreground_exe: str | None,
+    active_game: GameMetadata | None, connection_mode: ConnectionMode, yield_active: bool,
+    yield_reason: str, force_override_native: bool, direct_hid_yield_games: Collection[str],
+    manual_pause: bool = False,
 ) -> dict[str, Any]:
     """Serialize arbitration & yield policy state directly."""
     return {
-        "active_source": resolved.active_source,
-        "label": resolved.label,
+        "active_source": resolved.active_source, "label": resolved.label,
         "active_layers": list(resolved.active_layers),
-        "auto_profile_enabled": auto_profile_enabled,
-        "foreground_exe": foreground_exe,
+        "auto_profile_enabled": auto_profile_enabled, "foreground_exe": foreground_exe,
         "active_game": active_game.title if active_game else None,
         "active_game_id": active_game.game_id if active_game else None,
         "active_game_mode": active_game.passthrough_mode if active_game else None,
-        "connection_mode": connection_mode,
-        "yield_active": yield_active,
-        "yield_reason": yield_reason,
+        "connection_mode": connection_mode, "yield_active": yield_active,
+        "yield_reason": yield_reason, "manual_pause": bool(manual_pause),
         "force_override_native": force_override_native,
         "direct_hid_yield_games": sorted(direct_hid_yield_games),
     }
@@ -197,8 +189,7 @@ def recorder_to_dict(recorder: SessionRecorder) -> dict[str, Any]:
     """Serialize session recorder status directly."""
     rec = recorder.last_recording
     return {
-        "is_recording": recorder.is_recording,
-        "frame_count": recorder.frame_count,
+        "is_recording": recorder.is_recording, "frame_count": recorder.frame_count,
         "last_recording_name": rec.name if rec else None,
         "last_recording_frames": len(rec.frames) if rec else 0,
     }
@@ -206,31 +197,25 @@ def recorder_to_dict(recorder: SessionRecorder) -> dict[str, Any]:
 
 class SnapshotOutputCache:
     """Memoizes immutable TriggerEffect curves, DeviceInfo, and LiveHapticsStatus dicts."""
-
     def __init__(self) -> None:
         self._device_cache: tuple[DeviceInfo | None, dict[str, Any]] = (None, {})
         self._live_cache: tuple[LiveHapticsStatus | None, dict[str, object]] = (None, {})
         self._left_curve: tuple[TriggerEffect | None, list[float], dict[str, Any]] = (None, [], {})
         self._right_curve: tuple[TriggerEffect | None, list[float], dict[str, Any]] = (None, [], {})
         self._wire_hex: tuple[bytes, str] = (b"", "")
-
-    def invalidate_device(self) -> None:
-        self._device_cache = (None, {})
-
+    def invalidate_device(self) -> None: self._device_cache = (None, {})
     def serialize_device(self, info: DeviceInfo) -> dict[str, Any]:
         cached_info, cached_dict = self._device_cache
         if info != cached_info:
             cached_dict = device_info_to_dict(info)
             self._device_cache = (info, cached_dict)
         return dict(cached_dict)
-
     def serialize_live_haptics(self, status: LiveHapticsStatus) -> dict[str, object]:
         cached_status, cached_dict = self._live_cache
         if status != cached_status:
             raw = status.to_dict()
             cached_dict = {
-                **raw,
-                "rms_left": _finite_float(raw.get("rms_left")),
+                **raw, "rms_left": _finite_float(raw.get("rms_left")),
                 "rms_right": _finite_float(raw.get("rms_right")),
                 "peak_left": _finite_float(raw.get("peak_left")),
                 "peak_right": _finite_float(raw.get("peak_right")),
@@ -285,6 +270,15 @@ def audio_trigger_status_copy(status: dict[str, Any]) -> dict[str, Any]:
     return copied
 
 
+def _attach_optional_blocks(
+    snap: dict[str, Any], blocks: Sequence[tuple[str, dict[str, Any] | None]], trusted: bool
+) -> dict[str, Any]:
+    for key, block in blocks:
+        if block is not None:
+            snap[key] = block if trusted else _sanitize_json_value(block)
+    return snap
+
+
 def build_engine_snapshot(
     *, timestamp: float, cache: SnapshotOutputCache, device_info: DeviceInfo, connected: bool,
     is_mock: bool, latest_input: InputState, resolved: ResolvedArbitration,
@@ -296,20 +290,26 @@ def build_engine_snapshot(
     process_loopback: dict[str, Any] | None = None, trigger_detents: dict[str, Any] | None = None,
     wiretap: dict[str, Any] | None = None, multi_pad: dict[str, Any] | None = None,
     reactive_triggers: dict[str, Any] | None = None, easy: dict[str, Any] | None = None,
-    explicit_mock: bool = True, _trusted_blocks: bool = False,
+    ds5_dongle: dict[str, Any] | None = None, board_revision: dict[str, Any] | None = None,
+    dock_sleep_active: bool = False, explicit_mock: bool = True, _trusted_blocks: bool = False,
 ) -> dict[str, Any]:
     """Assemble the complete strict-JSON-serializable workbench state snapshot."""
     l_mode = resolved.command.left_trigger.mode if resolved.command.left_trigger else "off"
     r_mode = resolved.command.right_trigger.mode if resolved.command.right_trigger else "off"
+    brev = board_revision if board_revision is not None else decode_device_board_revision(
+        device_info)
+    dongle = ds5_dongle if ds5_dongle is not None else dict(_DEFAULT_DONGLE_PUBLIC)
     snap: dict[str, Any] = {
-        "timestamp": _finite_float(timestamp),
-        "device": cache.serialize_device(device_info),
+        "timestamp": _finite_float(timestamp), "device": cache.serialize_device(device_info),
         "connected": connected, "is_mock": is_mock, "explicit_mock": bool(explicit_mock),
+        "manual_pause": bool(arbitration_meta.get("manual_pause", False)),
+        "dock_sleep_active": bool(dock_sleep_active),
+        "ds5_dongle": dongle if _trusted_blocks else _sanitize_json_value(dongle),
+        "board_revision": brev if (_trusted_blocks or brev is None) else _sanitize_json_value(brev),
         "input": input_state_to_dict(latest_input),
         "trigger_feedback": decode_trigger_feedback_pair(
             latest_input.l2_feedback_status, latest_input.r2_feedback_status,
-            l2_mode=l_mode, r2_mode=r_mode,
-        ),
+            l2_mode=l_mode, r2_mode=r_mode),
         "arbitration": arbitration_to_dict(resolved, **arbitration_meta),
         "output": cache.serialize_output(
             resolved.command, tx_count=tx_count, last_raw_tx=last_raw_tx),
@@ -319,17 +319,12 @@ def build_engine_snapshot(
         "telemetry": telemetry if _trusted_blocks else _sanitize_json_value(telemetry),
         "recorder": recorder_to_dict(recorder),
     }
-    optional_blocks = (
+    return _attach_optional_blocks(snap, (
         ("hardware_deck", hardware_deck), ("power_guardian", power_guardian),
         ("led_effects", led_effects), ("health_lab", health_lab), ("dsu", dsu),
         ("process_loopback", process_loopback), ("trigger_detents", trigger_detents),
         ("wiretap", wiretap), ("multi_pad", multi_pad), ("reactive_triggers", reactive_triggers),
-        ("easy", easy),
-    )
-    for key, block in optional_blocks:
-        if block is not None:
-            snap[key] = block if _trusted_blocks else _sanitize_json_value(block)
-    return snap
+        ("easy", easy)), _trusted_blocks)
 
 
 class _AuxHost(Protocol):
