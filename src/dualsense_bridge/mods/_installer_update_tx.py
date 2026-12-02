@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import math
 import pathlib
 import uuid
 import zipfile
@@ -29,6 +30,7 @@ from dualsense_bridge.mods._installer_archive import (
     inspect_zip_members,
 )
 from dualsense_bridge.mods._installer_paths import (
+    _assert_no_symlink_target,
     _resolve_within_root,
     _safe_child_dir,
     _safe_rmtree,
@@ -110,6 +112,30 @@ def _abort_download_phase_locked(
         installer._clear_update_tx_state(safe_id, tx_token)
 
 
+def _assert_tx_subdirs_safe(tx_dir: pathlib.Path) -> pathlib.Path:
+    is_sym = _facade_hook("_is_symlink_or_junction", _is_symlink_or_junction)
+    if is_sym(tx_dir) or not tx_dir.is_dir():
+        raise ValueError("Refusing symlink/junction or missing update transaction dir")
+    tx_resolved = tx_dir.resolve()
+    for sub_name in ("old_backup", "old_installed", "old_staging"):
+        sub = tx_dir / sub_name
+        if is_sym(sub):
+            raise ValueError(f"Refusing symlink/junction in update transaction: {sub_name}")
+        if sub.exists() and sub.resolve().parent != tx_resolved:
+            raise ValueError(f"Update transaction {sub_name} resolves outside transaction dir")
+    return tx_resolved
+
+
+def _safe_manifest_ts(raw_ts: object) -> float:
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+        return 0.0
+    try:
+        val = float(raw_ts)
+    except OverflowError:
+        return 0.0
+    return val if math.isfinite(val) else 0.0
+
+
 def _swap_uninstall_prepared_tx_locked(
     installer: ModInstaller,
     safe_id: str,
@@ -117,6 +143,7 @@ def _swap_uninstall_prepared_tx_locked(
     tx_dir: pathlib.Path,
     had_staging: bool,
     tx_token: str,
+    swap_state: dict[str, bool],
 ) -> tuple[pathlib.Path, list[str], str]:
     """Snapshot installed v1 files & uninstall v1 right before committing verified v2."""
     rollback_fn = _facade_hook("_rollback_changes", _rollback_changes)
@@ -140,6 +167,7 @@ def _swap_uninstall_prepared_tx_locked(
                 target_root, [*created_raw, *backed_up_raw], tx_dir / "old_installed"
             )
             disk_mutated = True
+            swap_state["swapped"] = True
             rollback_fn(
                 target_root, backup_dir / "files", created_raw, backed_up_raw,
                 require_backups=True,
@@ -147,7 +175,11 @@ def _swap_uninstall_prepared_tx_locked(
             rmtree_fn(backup_dir)
         except BaseException:
             if disk_mutated:
-                installer._try_restore_locked(safe_id, target_root, tx_dir, snap_rels, had_staging)
+                restored = installer._try_restore_locked(
+                    safe_id, target_root, tx_dir, snap_rels, had_staging
+                )
+                swap_state["restored"] = restored
+                swap_state["preserve_tx"] = not restored
             raise
         return target_root, snap_rels, game_id
 
@@ -215,6 +247,27 @@ async def _commit_swapped_update(
     return installed
 
 
+async def _recover_failed_update_tx(
+    installer: ModInstaller,
+    safe_id: str,
+    target_root: pathlib.Path,
+    tx_dir: pathlib.Path,
+    snap_rels: Sequence[str],
+    had_staging: bool,
+    tx_token: str,
+    swap_state: dict[str, bool],
+) -> bool:
+    if swap_state["preserve_tx"]:
+        return False
+    if swap_state["restored"]:
+        return True
+    if swap_state["swapped"]:
+        return await installer._shielded_restore_update(
+            safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token=tx_token
+        )
+    return await _shielded_abort_download(installer, safe_id, tx_dir, had_staging, tx_token)
+
+
 async def execute_atomic_update_mod(
     installer: ModInstaller,
     mod_id: str,
@@ -233,7 +286,7 @@ async def execute_atomic_update_mod(
             _prepare_download_phase_locked, installer, safe_id, target_game_dir, catalog
         )
         tx_cleanup_ok = True
-        swapped = False
+        swap_state = {"swapped": False, "restored": False, "preserve_tx": False}
         snap_rels: list[str] = []
         try:
             validated_sha, ver = await _download_and_verify_update(
@@ -242,47 +295,46 @@ async def execute_atomic_update_mod(
             )
             target_root, snap_rels, game_id = await asyncio.to_thread(
                 _swap_uninstall_prepared_tx_locked,
-                installer, safe_id, target_game_dir, tx_dir, had_staging, tx_token,
+                installer, safe_id, target_game_dir, tx_dir, had_staging, tx_token, swap_state,
             )
-            swapped = True
             return await _commit_swapped_update(
                 installer, safe_id, target_root, ver, game_id, validated_sha, tx_token
             )
         except BaseException:
-            tx_cleanup_ok = await (
-                installer._shielded_restore_update(
-                    safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token=tx_token
-                )
-                if swapped
-                else _shielded_abort_download(installer, safe_id, tx_dir, had_staging, tx_token)
+            tx_cleanup_ok = await _recover_failed_update_tx(
+                installer, safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token,
+                swap_state,
             )
             raise
         finally:
             if tx_cleanup_ok:
                 installer._clear_update_tx_state(safe_id, tx_token)
                 await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
+            elif swap_state["preserve_tx"]:
+                installer._clear_update_tx_state(safe_id, tx_token)
 
 
 def _recover_single_orphan_tx(installer: ModInstaller, tx_dir: pathlib.Path) -> str | None:
     is_sym = _facade_hook("_is_symlink_or_junction", _is_symlink_or_junction)
-    if is_sym(tx_dir) or not tx_dir.is_dir():
-        return None
-    if tx_dir.resolve().parent != installer._backup_root:
+    tx_resolved = _assert_tx_subdirs_safe(tx_dir)
+    if tx_resolved.parent != installer._backup_root:
         return None
     old_mf = tx_dir / "old_backup" / "install_manifest.json"
     if is_sym(old_mf) or not old_mf.is_file():
         _cleanup_backup_dir_quiet(tx_dir)
         return None
     data = _read_manifest_dict(old_mf, "orphan update manifest")
-    raw_id = data.get("mod_id")
-    raw_target = data.get("target_dir")
-    created_raw = data.get("created_files", [])
-    backed_raw = data.get("backed_up_files", [])
+    raw_id, raw_target = data.get("mod_id"), data.get("target_dir")
+    created_raw, backed_raw = data.get("created_files", []), data.get("backed_up_files", [])
     if (
         not isinstance(raw_id, str)
         or not isinstance(raw_target, str)
         or not isinstance(created_raw, list)
         or not isinstance(backed_raw, list)
+        or len(created_raw) > MAX_ZIP_FILES
+        or len(backed_raw) > MAX_ZIP_FILES
+        or not all(isinstance(x, str) for x in created_raw)
+        or not all(isinstance(x, str) for x in backed_raw)
     ):
         return None
     safe_id = sanitize_mod_id(raw_id)
@@ -297,7 +349,7 @@ def _recover_single_orphan_tx(installer: ModInstaller, tx_dir: pathlib.Path) -> 
             pathlib.Path(raw_target),
             extra_blocked_roots=(installer._staging_root, installer._backup_root),
         )
-        snap_rels = [x for x in (*created_raw, *backed_raw) if isinstance(x, str)]
+        snap_rels = [*created_raw, *backed_raw]
         had_staging = (tx_dir / "old_staging").is_dir()
         installer._restore_update_snapshot_locked(
             safe_id, target_root, tx_dir, snap_rels, had_staging
@@ -337,11 +389,7 @@ def rollback_game_mods(installer: ModInstaller, game_id: str) -> dict[str, Any]:
         mf_mid = mf.get("mod_id")
         if not isinstance(mf_mid, str) or mf_gid.casefold() != gid_fold:
             continue
-        raw_ts = mf.get("installed_at", 0.0)
-        ts = 0.0
-        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
-            ts = float(raw_ts)
-        targets.append((ts, mf_mid))
+        targets.append((_safe_manifest_ts(mf.get("installed_at", 0.0)), mf_mid))
     targets.sort(key=lambda item: (-item[0], item[1]))
     rolled_back: list[str] = []
     failed: list[dict[str, str]] = []
@@ -528,6 +576,7 @@ def restore_update_snapshot_locked(
 ) -> None:
     is_sym = _facade_hook("_is_symlink_or_junction", _is_symlink_or_junction)
     rmtree_fn = _facade_hook("_safe_rmtree", _safe_rmtree)
+    tx_resolved = _assert_tx_subdirs_safe(tx_dir)
     if is_sym(target_root):
         raise ValueError("Refusing rollback restore into symlink or junction target")
     safe_target = validate_safe_game_dir(
@@ -538,9 +587,16 @@ def restore_update_snapshot_locked(
         rmtree_fn(backup_dir)
     _copy_regular_tree_safe(tx_dir / "old_backup", backup_dir)
     _restore_staging_only_locked(installer, safe_id, tx_dir, had_staging)
-    snap_root = (tx_dir / "old_installed").resolve()
+    old_installed = tx_dir / "old_installed"
+    if not old_installed.is_dir():
+        return
+    snap_root = old_installed.resolve()
+    if snap_root.parent != tx_resolved:
+        raise ValueError("Rollback snapshot directory resolves outside transaction dir")
     for raw_rel in snap_rels:
         rel = _validate_zip_member_relpath(raw_rel, safe_target)
+        _assert_no_symlink_target(snap_root, rel)
+        _assert_no_symlink_target(safe_target, rel)
         src = _resolve_within_root(snap_root, rel, "Rollback snapshot")
         dest = _resolve_within_root(safe_target, rel, "Rollback restore")
         if src.is_file():

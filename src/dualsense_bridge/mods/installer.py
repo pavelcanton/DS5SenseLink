@@ -358,11 +358,17 @@ class ModInstaller:
         return statuses
 
     def build_install_plan(
-        self, mod_id: str, catalog: ModCatalog, *, installed_ids: Collection[str] = ()
+        self, mod_id: str, catalog: ModCatalog, *, installed_ids: Collection[str] | None = None
     ) -> dict[str, Any]:
         """Compute topological dependency install plan for mod_id (Frozen Contract)."""
-        effective_installed = installed_ids or tuple(
-            str(m["mod_id"]) for m in self.list_installed() if isinstance(m.get("mod_id"), str)
+        effective_installed: Collection[str] = (
+            tuple(
+                str(m["mod_id"])
+                for m in self.list_installed()
+                if isinstance(m.get("mod_id"), str)
+            )
+            if installed_ids is None
+            else installed_ids
         )
         return _build_install_plan(mod_id, catalog, installed_ids=effective_installed)
 

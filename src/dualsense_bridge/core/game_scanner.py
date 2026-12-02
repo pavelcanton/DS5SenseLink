@@ -107,6 +107,7 @@ _CUSTOM_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
     ("Content", "*", "Binaries", "Win64"),
     ("*", "*", "Win64"),
 )
+_DIRECT_GAME_LAYOUTS: tuple[tuple[str, ...], ...] = ((), *_CUSTOM_BINARY_LAYOUTS)
 
 
 def _resolve_custom_install_root(
@@ -182,7 +183,7 @@ def _probe_custom_root_subpaths(
             continue
         budget -= 1
         d1_hits = _probe_known_binary_layouts(
-            d1, safe_root, by_exe, seen_ids, _SAFE_SUBPATH_LAYOUTS
+            d1, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS
         )
         if d1_hits:
             hits.extend(d1_hits)
@@ -196,7 +197,7 @@ def _probe_custom_root_subpaths(
             budget -= 1
             hits.extend(
                 _probe_known_binary_layouts(
-                    d2, safe_root, by_exe, seen_ids, _CUSTOM_BINARY_LAYOUTS
+                    d2, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS
                 )
             )
     return hits

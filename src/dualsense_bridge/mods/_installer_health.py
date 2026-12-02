@@ -382,6 +382,7 @@ def preview_install_overlap_from_zip(
     overwrites_vanilla: list[str] = []
     for _info, rel in members:
         rel_str = rel.as_posix()
+        _assert_no_symlink_target(target_root, rel)
         dest = _resolve_within_root(target_root, rel, "Preview")
         if dest.exists() and rel_str.casefold() not in other_created_folds:
             overwrites_vanilla.append(rel_str)

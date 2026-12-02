@@ -685,3 +685,207 @@ class TestCatalogSyncAndUpdaterV064HardOracles:
                     assert node.end_lineno is not None
                     fn_len = node.end_lineno - node.lineno + 1
                     assert fn_len < 50, f"{mod_path.name}:{node.name} is {fn_len}L (>= 50L)"
+
+
+def _make_dir_junction(link_path: pathlib.Path, target_dir: pathlib.Path) -> None:
+    import sys
+
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target_dir), str(link_path))
+    else:
+        link_path.symlink_to(target_dir, target_is_directory=True)
+
+
+@pytest.mark.unit
+class TestCourt4ARegressions:
+    """Hard regression tests for every Court 4A Judge 1 & Judge 2 finding (#487/#488)."""
+
+    def test_cj14_mixed_shallow_and_ue_siblings_in_category_folder(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        vault = tmp_path / "Games"
+        rdr2_dir = vault / "Action" / "Red Dead Redemption 2"
+        ret_exe_dir = vault / "Action" / "Returnal" / "Returnal" / "Binaries" / "Win64"
+        rdr2_dir.mkdir(parents=True)
+        ret_exe_dir.mkdir(parents=True)
+        (rdr2_dir / "RDR2.exe").write_bytes(b"MZ")
+        (ret_exe_dir / "Returnal-Win64-Shipping.exe").write_bytes(b"MZ")
+
+        found = {g.game_id: pathlib.Path(g.install_dir).name for g in scan_custom_dirs([vault])}
+        assert found == {"rdr2": "Red Dead Redemption 2", "returnal": "Returnal"}
+
+    def test_build_install_plan_respects_explicit_empty_installed_ids(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        game_dir = tmp_path / "RDR2"
+        game_dir.mkdir()
+        dep_a = _sample_mod("dep_a")
+        main_m = _sample_mod("main_m", requires=("dep_a",))
+        cat = ModCatalog([dep_a, main_m])
+        inst = ModInstaller(staging_root=tmp_path / "staging", backup_root=tmp_path / "backups")
+        inst.stage_local_zip("dep_a", "a.zip", _zip_bytes({"dinput8.dll": b"A"}))
+        inst.install_staged_zip("dep_a", game_dir, version="v1.0", game_id="rdr2")
+
+        # Default (None) inspects installed manifests on disk -> dep_a already installed
+        plan_auto = inst.build_install_plan("main_m", cat)
+        assert plan_auto["missing_dependencies"] == []
+        assert plan_auto["ordered_steps"][0]["already_installed"] is True
+
+        # Explicit installed_ids=() MUST NOT fall back to self.list_installed()
+        plan_empty = inst.build_install_plan("main_m", cat, installed_ids=())
+        assert plan_empty["missing_dependencies"] == ["dep_a"]
+        assert plan_empty["ordered_steps"][0]["already_installed"] is False
+
+    def test_cj32_failed_mid_swap_restore_preserves_tx_dir_for_recovery(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        game_dir = tmp_path / "Game"
+        game_dir.mkdir()
+        inst = ModInstaller(staging_root=tmp_path / "staging", backup_root=tmp_path / "backups")
+        inst.stage_local_zip("mod_r", "v1.zip", _zip_bytes({"mod.asi": b"v1-orig"}))
+        inst.install_staged_zip("mod_r", game_dir, version="v1.0", game_id="rdr2")
+
+        class _OkDl(ModDownloader):
+            def __init__(self) -> None:
+                super().__init__(
+                    catalog=ModCatalog([_sample_mod("mod_r", version="v2.0")]),
+                    staging_root=tmp_path / "staging",
+                )
+
+            async def download_mod(
+                self, mod_id: str, *, nexus_api_key: str | None = None
+            ) -> StagedModRecord:
+                _ = nexus_api_key
+                data = _zip_bytes({"mod.asi": b"v2-new"})
+                inst.stage_local_zip(mod_id, "v2.zip", data)
+                sha_val = hashlib.sha256(data).hexdigest()
+                return StagedModRecord(
+                    mod_id=mod_id, version="v2.0", filename="v2.zip",
+                    staged_path=str(tmp_path / "staging" / mod_id / "v2.zip"),
+                    size_bytes=len(data), sha256=sha_val, expected_sha256=sha_val,
+                    sha256_verified=True, requires_manual_exec=False,
+                    source_url="https://github.com/owner/mod_r/releases/tag/v2.0",
+                    staged_at=1_700_000_000.0,
+                )
+
+        orig_rmtree = installer_mod._safe_rmtree
+
+        def _fail_live_backup_rmtree(path: pathlib.Path) -> None:
+            if path.name == "mod_r":
+                raise OSError("simulated mid-swap lock failure")
+            orig_rmtree(path)
+
+        monkeypatch.setattr(installer_mod, "_safe_rmtree", _fail_live_backup_rmtree)
+        monkeypatch.setattr(inst, "_try_restore_locked", lambda *_a, **_kw: False)
+
+        with pytest.raises(OSError, match="simulated mid-swap lock failure"):
+            asyncio.run(inst.atomic_update_mod("mod_r", _OkDl()))
+
+        # Recovery snapshot .update_tx_* MUST be preserved on disk!
+        tx_dirs = list((tmp_path / "backups").glob(".update_tx_mod_r_*"))
+        assert len(tx_dirs) == 1
+        assert (tx_dirs[0] / "old_installed" / "mod.asi").read_bytes() == b"v1-orig"
+
+        # Restore normal rmtree and prove startup orphan recovery restores v1-orig cleanly
+        monkeypatch.undo()
+        (tmp_path / "backups" / "mod_r" / "install_manifest.json").unlink(missing_ok=True)
+        recovered = inst.recover_orphaned_updates()
+        assert recovered == ["mod_r"]
+        assert (game_dir / "mod.asi").read_bytes() == b"v1-orig"
+
+    def test_orphan_tx_refuses_ntfs_junction_escape_and_excessive_entries(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        game_dir = tmp_path / "Game"
+        game_dir.mkdir()
+        secret_dir = tmp_path / "ExternalSecret"
+        secret_dir.mkdir()
+        (secret_dir / "stolen.txt").write_bytes(b"TOP_SECRET")
+
+        bkp_root = tmp_path / "backups"
+        tx_dir = bkp_root / ".update_tx_evil_1234"
+        (tx_dir / "old_backup").mkdir(parents=True)
+        (tx_dir / "old_backup" / "install_manifest.json").write_text(
+            json.dumps(
+                {
+                    "mod_id": "evil",
+                    "target_dir": str(game_dir),
+                    "created_files": ["stolen.txt"],
+                    "backed_up_files": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _make_dir_junction(tx_dir / "old_installed", secret_dir)
+
+        inst = ModInstaller(staging_root=tmp_path / "staging", backup_root=bkp_root)
+        assert not (game_dir / "stolen.txt").exists()
+        assert "evil" not in _installed_ids(inst)
+
+        # Excessive created_files (> MAX_ZIP_FILES) in orphan manifest rejected fail-closed
+        tx_big = bkp_root / ".update_tx_big_5678"
+        (tx_big / "old_backup").mkdir(parents=True)
+        (tx_big / "old_backup" / "install_manifest.json").write_text(
+            json.dumps(
+                {
+                    "mod_id": "big",
+                    "target_dir": str(game_dir),
+                    "created_files": [f"f{i}.txt" for i in range(installer_mod.MAX_ZIP_FILES + 5)],
+                    "backed_up_files": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert inst.recover_orphaned_updates() == []
+        assert "big" not in _installed_ids(inst)
+
+    def test_rollback_game_overflow_ts_codemasters_port_stale_disk_bidi_and_preview_symlink(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # 1. rollback_game_mods handles huge integer installed_at (10**400) without OverflowError
+        game_dir = tmp_path / "RDR2"
+        game_dir.mkdir()
+        inst = ModInstaller(staging_root=tmp_path / "staging", backup_root=tmp_path / "backups")
+        inst.stage_local_zip("mod_ovf", "o.zip", _zip_bytes({"x.asi": b"X"}))
+        inst.install_staged_zip("mod_ovf", game_dir, version="v1.0", game_id="rdr2")
+        mf_path = tmp_path / "backups" / "mod_ovf" / "install_manifest.json"
+        mf_raw = json.loads(mf_path.read_text(encoding="utf-8"))
+        mf_raw["installed_at"] = 10**400
+        mf_path.write_text(json.dumps(mf_raw), encoding="utf-8")
+        rb = inst.rollback_game_mods("rdr2")
+        assert rb["rolled_back"] == ["mod_ovf"] and rb["failed"] == []
+
+        # 2. Codemasters sims document port 20778 (not F1 port 20777)
+        by_gid = {g["id"]: g for g in load_json_resource("games_catalog.json")}
+        for gid in ("dirt_rally_2", "ea_wrc"):
+            assert "20778" in by_gid[gid]["notes"] and "20777" not in by_gid[gid]["notes"]
+
+        # 3. Pre-0.6.4 stale unversioned synced_games.json (< 87 games) ignored on startup
+        stale_dir = tmp_path / "stale_cat"
+        stale_dir.mkdir()
+        (stale_dir / "synced_games.json").write_text(
+            json.dumps(list(load_json_resource("games_catalog.json"))[:57]), encoding="utf-8"
+        )
+        mgr = CatalogManager(catalogs_dir=stale_dir)
+        assert mgr.get_status()["games_synced"] == 0
+        assert mgr.get_status()["games_total"] == 87
+
+        # 4. _extract_leaf_label rejects BiDi override & zero-width format characters
+        for bad in (
+            "C:\\Games\\Foo\u202eBar",
+            "C:\\Games\\Foo\u200bBar",
+            "C:\\Games\\Foo\u2066Bar",
+            "C:\\Games\\Foo\ufeffBar",
+        ):
+            assert archive_mod._extract_leaf_label(bad) == ""
+
+        # 5. preview_install_overlap rejects BOTH external AND in-tree junction inside game_dir
+        real_sub = game_dir / "real_scripts"
+        real_sub.mkdir()
+        (real_sub / "secret.dll").write_bytes(b"SECRET")
+        _make_dir_junction(game_dir / "scripts", real_sub)
+        inst.stage_local_zip("mod_sym", "s.zip", _zip_bytes({"scripts/secret.dll": b"MOD"}))
+        with pytest.raises(ValueError, match="symlink|junction"):
+            inst.preview_install_overlap("mod_sym", game_dir)

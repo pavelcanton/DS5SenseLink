@@ -69,12 +69,9 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _FORBIDDEN_URL_CHARS = frozenset("?#;%\\")
 
-_SYNCED_GAMES_FILE = "synced_games.json"
-_SYNCED_MODS_FILE = "synced_mods.json"
-_SYNCED_GUIDE_FILE = "synced_buyers_guide.json"
-_SYNC_META_FILE = "sync_meta.json"
-_USER_GAMES_FILE = "user_games.json"
-_USER_MODS_FILE = "user_mods.json"
+_SYNCED_GAMES_FILE, _SYNCED_MODS_FILE = "synced_games.json", "synced_mods.json"
+_SYNCED_GUIDE_FILE, _SYNC_META_FILE = "synced_buyers_guide.json", "sync_meta.json"
+_USER_GAMES_FILE, _USER_MODS_FILE = "user_games.json", "user_mods.json"
 _DEPRECATED_SYNCED_MOD_IDS: frozenset[str] = frozenset({"nexus_cp2077_11463"})
 _MERGED_MOD_OPTIONAL_FIELDS: tuple[str, ...] = (
     "summary_ru", "what_it_adds", "community_review", "connection_req",
@@ -87,13 +84,12 @@ def _filter_deprecated_synced_mods(entries: Sequence[ModCatalogEntry]) -> list[M
 
 
 def _scrub_deprecated_game_mods(entries: Sequence[GameCatalogEntry]) -> list[GameCatalogEntry]:
+    ban = _DEPRECATED_SYNCED_MOD_IDS
     out: list[GameCatalogEntry] = []
     for g in entries:
-        cleaned = tuple(
-            m for m in g.recommended_mods if m.casefold() not in _DEPRECATED_SYNCED_MOD_IDS
-        )
-        updated = g.model_copy(update={"recommended_mods": cleaned})
-        out.append(updated if cleaned != g.recommended_mods else g)
+        recs = tuple(m for m in g.recommended_mods if m.casefold() not in ban)
+        upd = g if recs == g.recommended_mods else g.model_copy(update={"recommended_mods": recs})
+        out.append(upd)
     return out
 
 
@@ -416,6 +412,10 @@ class CatalogManager:
             return
         self._synced_revision = meta_rev
         synced_g = self._load_optional_list(_SYNCED_GAMES_FILE, _parse_games_list)
+        if meta_rev is None and synced_g and len(synced_g) < len(self._bundled_games):
+            logger.warning("Ignoring stale unversioned synced overlay (%d games)", len(synced_g))
+            self._last_sync_ts = None
+            return
         synced_m = self._load_optional_list(_SYNCED_MODS_FILE, _parse_mods_list)
         self._synced_games = tuple(_scrub_deprecated_game_mods(synced_g))
         self._synced_mods = tuple(_filter_deprecated_synced_mods(synced_m))

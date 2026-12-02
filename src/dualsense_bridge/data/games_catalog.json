@@ -1214,7 +1214,7 @@
     "telemetry_source": "codemasters",
     "recommended_mods": [],
     "steam_app_id": 690790,
-    "notes": "Живая UDP-телеметрия Codemasters (порт 20777): гравий, пробуксовка колёс, торможение и работа подвески."
+    "notes": "Живая UDP-телеметрия Codemasters (порт 20778): гравий, пробуксовка колёс, торможение и работа подвески."
   },
   {
     "id": "ea_wrc",
@@ -1228,6 +1228,6 @@
     "telemetry_source": "codemasters",
     "recommended_mods": [],
     "steam_app_id": 1849250,
-    "notes": "Живая UDP-телеметрия Codemasters/EA WRC (порт 20777): обратная связь тормоза, сцепление с трассой и обороты двигателя."
+    "notes": "Живая UDP-телеметрия Codemasters/EA WRC (порт 20778): обратная связь тормоза, сцепление с трассой и обороты двигателя."
   }
 ]

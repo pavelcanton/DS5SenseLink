@@ -83,8 +83,18 @@ def _extract_leaf_label(raw_dir: str) -> str:
     leaf = parts[-1].strip()
     if not leaf or ":" in leaf or leaf == "..":
         return ""
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in leaf):
-        return ""
+    for ch in leaf:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or 0x80 <= cp <= 0x9F
+            or 0xD800 <= cp <= 0xDFFF
+            or 0x2028 <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+            or cp in (0x061C, 0x200B, 0x200E, 0x200F, 0xFEFF)
+        ):
+            return ""
     return leaf[:128]
 
 
