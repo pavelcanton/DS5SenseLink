@@ -8,7 +8,9 @@ import functools
 import pathlib
 import re
 import sys
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -264,16 +266,28 @@ class ProcessProbe(Protocol):
     def get_foreground_exe(self) -> str | None: ...
 
 
-_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_IMAGE_PATH_BUFFER_CHARS = 1024
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 _TH32CS_SNAPPROCESS = 0x00000002
 _INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
 _MAX_TOOLHELP_ENTRIES = 4096
+_DEFAULT_FG_CACHE_TTL_S = 1.5
+_SYSTEM_EXES_FILTER: frozenset[str] = frozenset({
+    "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "services.exe", "lsass.exe",
+    "svchost.exe", "dwm.exe", "explorer.exe", "conhost.exe", "fontdrvhost.exe", "sihost.exe",
+    "taskhostw.exe", "ctfmon.exe", "runtimebroker.exe", "searchhost.exe", "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe", "applicationframehost.exe", "lockapp.exe", "taskmgr.exe",
+    "audiodg.exe", "spoolsv.exe", "wmiprvse.exe", "dllhost.exe", "msedgewebview2.exe",
+    "textinputhost.exe", "widgetservice.exe", "widgets.exe", "securityhealthservice.exe",
+    "msmpeng.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe",
+    "python.exe", "pythonw.exe", "dualsense-bridge.exe", "dualsensebridge.exe",
+    "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "galaxyclient.exe",
+    "eadesktop.exe", "upc.exe", "ubisoftconnect.exe", "battle.net.exe", "discord.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "code.exe",
+})
 
 
 class _ProcessEntry32W(ctypes.Structure):
-    """Win32 PROCESSENTRY32W for anti-cheat PPL-resilient PID -> exe lookup."""
+    """Win32 PROCESSENTRY32W for pure Toolhelp32 PPL-safe PID -> exe lookup."""
 
     _fields_ = [
         ("dwSize", wintypes.DWORD),
@@ -291,27 +305,17 @@ class _ProcessEntry32W(ctypes.Structure):
 
 @functools.lru_cache(maxsize=1)
 def _get_win32_fg_libs() -> tuple[Any, Any]:
-    """Return cached (user32, kernel32) WinDLLs with configured foreground-process prototypes."""
+    """Return cached (user32, kernel32) WinDLLs with pure Toolhelp32 prototypes."""
     user32 = ctypes.WinDLL(
         "user32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
     )
     kernel32 = ctypes.WinDLL(
         "kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32
     )
-
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     with contextlib.suppress(AttributeError):
@@ -324,64 +328,116 @@ def _get_win32_fg_libs() -> tuple[Any, Any]:
     return user32, kernel32
 
 
-def _lookup_exe_via_toolhelp(kernel32: Any, target_pid: int) -> str | None:
-    """Resolve szExeFile by PID via Toolhelp32 snapshot (zero OpenProcess; PPL safe)."""
+def _iter_toolhelp_processes(kernel32: Any) -> list[tuple[int, str]]:
+    """Enumerate (pid, exe_basename) pairs via pure Toolhelp32 snapshot (PPL-safe)."""
     create_snap = getattr(kernel32, "CreateToolhelp32Snapshot", None)
     first_fn = getattr(kernel32, "Process32FirstW", None)
     next_fn = getattr(kernel32, "Process32NextW", None)
     if not (callable(create_snap) and callable(first_fn) and callable(next_fn)):
-        return None
+        return []
     snap = create_snap(_TH32CS_SNAPPROCESS, 0)
     if not snap or int(snap) in (-1, _INVALID_HANDLE_VALUE):
-        return None
+        return []
+    out: list[tuple[int, str]] = []
     try:
         entry = _ProcessEntry32W()
         entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
         ok = bool(first_fn(snap, ctypes.byref(entry)))
         steps = 0
         while ok and steps < _MAX_TOOLHELP_ENTRIES:
-            if int(entry.th32ProcessID) == target_pid:
-                return pathlib.PureWindowsPath(str(entry.szExeFile)).name.lower() or None
+            name = pathlib.PureWindowsPath(str(entry.szExeFile)).name.strip()
+            if name:
+                out.append((int(entry.th32ProcessID), name))
             steps += 1
             ok = bool(next_fn(snap, ctypes.byref(entry)))
-        return None
+        return out
     finally:
         with contextlib.suppress(OSError):
             kernel32.CloseHandle(snap)
 
 
-class WindowsProcessProbe:
-    """Lightweight Win32 foreground executable & PID detector (non-admin, PPL-resilient)."""
+def _lookup_exe_via_toolhelp(kernel32: Any, target_pid: int) -> str | None:
+    """Resolve lowercase szExeFile by PID via pure Toolhelp32 snapshot."""
+    for pid, name in _iter_toolhelp_processes(kernel32):
+        if pid == target_pid:
+            return name.lower() or None
+    return None
 
-    def __init__(self, *, libs: tuple[Any, Any] | None = None) -> None:
+
+def _title_hint_from_exe(exe_name: str) -> str:
+    stem = exe_name[:-4] if exe_name.lower().endswith(".exe") else exe_name
+    cleaned = re.sub(r"[-_]+", " ", stem).strip()
+    return cleaned[:80] or exe_name
+
+
+def list_running_process_candidates(
+    *, limit: int = 128, libs: tuple[Any, Any] | None = None, _platform: str | None = None,
+) -> list[dict[str, str]]:
+    """Return Zero-PII sorted running .exe candidates via pure Toolhelp32 snapshot."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit must be int >= 1, got {limit!r}")
+    if libs is None and (sys.platform if _platform is None else _platform) != "win32":
+        return []
+    _u32, kernel32 = libs if libs is not None else _get_win32_fg_libs()
+    seen: dict[str, str] = {}
+    for _pid, raw_name in _iter_toolhelp_processes(kernel32):
+        low = raw_name.lower()
+        if not low.endswith(".exe") or low in _SYSTEM_EXES_FILTER or low in seen:
+            continue
+        if _SAFE_EXE_NAME_RE.match(raw_name) and not is_windows_reserved_name(raw_name):
+            seen[low] = _title_hint_from_exe(raw_name)
+    return [{"exe_name": k, "title_hint": seen[k]} for k in sorted(seen)[:limit]]
+
+
+class WindowsProcessProbe:
+    """Pure Toolhelp32 Win32 foreground executable & PID detector with 1.5s TTL cache."""
+
+    def __init__(
+        self,
+        *,
+        libs: tuple[Any, Any] | None = None,
+        cache_ttl_s: float = _DEFAULT_FG_CACHE_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._libs = libs
+        self._cache_ttl_s = max(0.0, float(cache_ttl_s))
+        self._clock = clock
+        self._cache_lock = threading.Lock()
+        self._cached_key: tuple[int, int] | None = None
+        self._cached_exe: str | None = None
+        self._cached_ts: float = -1e9
+
+    def clear_cache(self) -> None:
+        with self._cache_lock:
+            self._cached_key = None
+            self._cached_exe = None
+            self._cached_ts = -1e9
 
     def get_foreground_process(self) -> ForegroundProcess | None:
         if self._libs is None and sys.platform != "win32":
             return None
         user32, kernel32 = self._libs if self._libs is not None else _get_win32_fg_libs()
-
-        hwnd = user32.GetForegroundWindow()
+        hwnd = int(user32.GetForegroundWindow() or 0)
         if not hwnd:
             return None
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         pid_val = int(pid.value)
-        if pid_val == 0:
+        if pid_val <= 0:
             return None
-
-        exe: str | None = None
-        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
-        if handle:
-            try:
-                buf_len = wintypes.DWORD(_IMAGE_PATH_BUFFER_CHARS)
-                buf = ctypes.create_unicode_buffer(buf_len.value)
-                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
-                    exe = pathlib.PureWindowsPath(buf.value).name.lower() or None
-            finally:
-                kernel32.CloseHandle(handle)
-        if exe is None:
-            exe = _lookup_exe_via_toolhelp(kernel32, pid_val)
+        key = (pid_val, hwnd)
+        now = self._clock()
+        with self._cache_lock:
+            if (
+                self._cache_ttl_s > 0.0
+                and self._cached_key == key
+                and (now - self._cached_ts) < self._cache_ttl_s
+            ):
+                exe_cached = self._cached_exe
+                return ForegroundProcess(pid=pid_val, exe_name=exe_cached) if exe_cached else None
+        exe = _lookup_exe_via_toolhelp(kernel32, pid_val)
+        with self._cache_lock:
+            self._cached_key, self._cached_exe, self._cached_ts = key, exe, now
         return ForegroundProcess(pid=pid_val, exe_name=exe) if exe else None
 
     def get_foreground_exe(self) -> str | None:

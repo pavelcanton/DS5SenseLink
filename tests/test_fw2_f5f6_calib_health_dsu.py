@@ -620,13 +620,27 @@ class TestControllerHealthBench:
                 calibration=cast(Any, {}), battery_percent=80, battery_status="discharging",
             )
 
-        # Grade matrix: excellent -> good (minor drift & minor drop & minor jitter & no cal) -> warn
+        # Grade matrix: insufficient_data (<50 intervals) -> excellent -> good -> warn
+        p_ins = bench.export_passport(
+            device_model="DualSense Wireless Controller", connection_mode="usb",
+            firmware_hex="0x00010203", calibration=valid_cal, battery_percent=95,
+            battery_status="full",
+        )
+        assert p_ins["grade"] == "insufficient_data" and p_ins["read_only"] is True
+        ts_e, ht_e = 0, 1.0
+        for _ in range(60):
+            bench.record_sample(
+                InputState(lx=128, ly=128, sensor_timestamp=ts_e), host_monotonic_s=ht_e
+            )
+            ts_e += int(4.0 * 3000)
+            ht_e += 0.004
         p_exc = bench.export_passport(
             device_model="DualSense Wireless Controller", connection_mode="usb",
             firmware_hex="0x00010203", calibration=valid_cal, battery_percent=95,
             battery_status="full",
         )
         assert p_exc["grade"] == "excellent" and p_exc["read_only"] is True
+        bench.reset()
 
         # Minor drop (1/200 = 0.5%) + minor jitter (4ms) + minor drift (0.04) -> good
         ts, ht = 0, 1.0
@@ -646,10 +660,10 @@ class TestControllerHealthBench:
         assert p_good["controller"]["model"].endswith("...")
         assert any("Feature 0x05" in tip for tip in p_good["advice"])
 
-        # Moderate RF drops (2.5%) + OS jitter >= 8ms + 1 snapback -> warn
+        # Moderate RF drops (~2%) + OS jitter >= 8ms + 1 snapback -> warn
         bench.reset()
         ts, ht = 0, 1.0
-        for i in range(42):
+        for i in range(52):
             step_ms = 12.0 if i == 20 else 4.0
             bench.record_sample(InputState(sensor_timestamp=ts), host_monotonic_s=ht)
             ts += int(step_ms * 3000)
@@ -667,11 +681,14 @@ class TestControllerHealthBench:
 
         # Circularity error >= 12% across >= 18 sectors -> warn grade
         bench.reset()
-        for deg in range(0, 360, 5):
+        for idx, deg in enumerate(range(0, 360, 5)):
             rad = math.radians(deg)
             rx = max(0, min(255, round(128 + 90 * math.cos(rad))))
             ry = max(0, min(255, round(128 + 90 * math.sin(rad))))
-            bench.record_sample(InputState(rx=rx, ry=ry), host_monotonic_s=1.0 + deg * 0.001)
+            bench.record_sample(
+                InputState(rx=rx, ry=ry, sensor_timestamp=idx * 12000),
+                host_monotonic_s=1.0 + idx * 0.004,
+            )
         p_circ = bench.export_passport(
             device_model="DualSense", connection_mode="usb", firmware_hex="0x00010203",
             calibration=valid_cal, battery_percent=90, battery_status="full",
@@ -682,8 +699,8 @@ class TestControllerHealthBench:
         # Degraded grade + ZERO-PII torture test (underscores, spaced paths, MD injection, dict)
         bench.reset()
         ts, ht = 0, 1.0
-        for i in range(10):
-            step_ms = 12.0 if i == 4 else 4.0
+        for i in range(60):
+            step_ms = 12.0 if i in (4, 14, 24, 34) else 4.0
             bench.record_sample(
                 InputState(lx=150, ly=128, sensor_timestamp=ts),
                 host_monotonic_s=ht,

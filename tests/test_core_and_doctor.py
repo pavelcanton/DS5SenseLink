@@ -46,7 +46,6 @@ from dualsense_bridge.core._runtime._hid_async import (
 from dualsense_bridge.core._runtime._snapshot import SnapshotOutputCache
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.game_detector import (
-    _IMAGE_PATH_BUFFER_CHARS,
     GAME_CATALOG,
     GameDetector,
     GameMetadata,
@@ -1385,7 +1384,6 @@ class TestGameDetectorOracle:
     def test_game_detector_all_games_and_win32_process_probe_failure_modes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert _IMAGE_PATH_BUFFER_CHARS == 1024
         for raw, exp in (
             ("native_usb_yield", "native_usb_yield"),
             ("direct_hid_mod_yield", "direct_hid_mod_yield"),
@@ -1427,20 +1425,26 @@ class TestGameDetectorOracle:
                 return 1
 
         class _Kernel32:
-            def __init__(self, handle: int, image: str | None) -> None:
-                self._handle = handle
-                self._image = image
+            def __init__(self, snap_handle: int, entries: list[tuple[int, str]]) -> None:
+                self._snap = snap_handle
+                self._entries = entries
+                self._idx = 0
                 self.closed: list[int] = []
 
-            def OpenProcess(self, _acc: int, _inh: bool, _pid: int) -> int:
-                return self._handle
+            def CreateToolhelp32Snapshot(self, _flags: int, _pid: int) -> int:
+                return self._snap
 
-            def QueryFullProcessImageNameW(
-                self, _h: int, _flags: int, buf: ctypes.Array[ctypes.c_wchar], _len_ptr: object
-            ) -> bool:
-                if self._image is None:
+            def Process32FirstW(self, _snap: int, entry_ptr: Any) -> bool:
+                self._idx = 0
+                return self.Process32NextW(_snap, entry_ptr)
+
+            def Process32NextW(self, _snap: int, entry_ptr: Any) -> bool:
+                if self._idx >= len(self._entries):
                     return False
-                buf.value = self._image
+                pid_v, name = self._entries[self._idx]
+                self._idx += 1
+                entry_ptr._obj.th32ProcessID = pid_v
+                entry_ptr._obj.szExeFile = name
                 return True
 
             def CloseHandle(self, h: int) -> bool:
@@ -1451,25 +1455,24 @@ class TestGameDetectorOracle:
         assert WindowsProcessProbe().get_foreground_exe() is None
         monkeypatch.undo()
 
-        no_hwnd = WindowsProcessProbe(libs=(_User32(0, 0), _Kernel32(0x1, "a.exe")))
+        no_hwnd = WindowsProcessProbe(libs=(_User32(0, 0), _Kernel32(0x1, [(9, "a.exe")])))
         assert no_hwnd.get_foreground_exe() is None
-        k_pid0 = _Kernel32(0x1, "a.exe")
+        k_pid0 = _Kernel32(0x1, [(9, "a.exe")])
         assert WindowsProcessProbe(libs=(_User32(0x10, 0), k_pid0)).get_foreground_exe() is None
         assert k_pid0.closed == []
-        k_noopen = _Kernel32(0, "a.exe")
-        assert WindowsProcessProbe(libs=(_User32(0x10, 9), k_noopen)).get_foreground_exe() is None
-        assert k_noopen.closed == []
-        k_qfail = _Kernel32(0x55, None)
-        assert WindowsProcessProbe(libs=(_User32(0x10, 9), k_qfail)).get_foreground_exe() is None
-        assert k_qfail.closed == [0x55]
+        k_nosnap = _Kernel32(0, [(9, "a.exe")])
+        assert WindowsProcessProbe(libs=(_User32(0x10, 9), k_nosnap)).get_foreground_exe() is None
+        assert k_nosnap.closed == []
+        k_miss = _Kernel32(0x55, [(77, "other.exe")])
+        assert WindowsProcessProbe(libs=(_User32(0x10, 9), k_miss)).get_foreground_exe() is None
+        assert k_miss.closed == [0x55]
 
-        long_path = "C:\\" + ("DeepFolder\\" * 30) + "Returnal-Win64-Shipping.EXE"
-        k_long = _Kernel32(0x77, long_path)
+        k_hit = _Kernel32(0x77, [(9, "Returnal-Win64-Shipping.EXE")])
         assert (
-            WindowsProcessProbe(libs=(_User32(0x10, 9), k_long)).get_foreground_exe()
+            WindowsProcessProbe(libs=(_User32(0x10, 9), k_hit)).get_foreground_exe()
             == "returnal-win64-shipping.exe"
         )
-        assert k_long.closed == [0x77]
+        assert k_hit.closed == [0x77]
         if sys.platform == "win32":
             assert _get_win32_fg_libs() is _get_win32_fg_libs()
             live = WindowsProcessProbe().get_foreground_exe()
