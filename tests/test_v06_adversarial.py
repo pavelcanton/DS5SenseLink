@@ -1826,7 +1826,9 @@ def test_v06_regression_atomic_update_blocks_concurrent_install_staged_zip(
         with pytest.raises(RuntimeError, match="update is currently in progress"):
             inst.install_staged_zip(mod_id, game_dir, version="v9.9.9", game_id="rdr2")
         assert not (game_dir / "side_only.txt").exists()
-        assert inst.list_installed() == []
+        # CJ-32 download-first: working v1 mod stays installed & untouched until download succeeds!
+        assert [m["mod_id"] for m in inst.list_installed()] == [mod_id]
+        assert (game_dir / "orig.ini").read_bytes() == b"V1_INI"
 
         # Release failing download -> atomic rollback restores v1 cleanly with 0 orphans!
         fetcher.release.set()

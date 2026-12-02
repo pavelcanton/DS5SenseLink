@@ -1538,13 +1538,45 @@ class TestJudgeSecurityAndRuntimeRegressions:
         with pytest.raises(ValueError, match="mod_id mismatch"):
             asyncio.run(inst.atomic_update_mod("tampered_mod", dl_ok))
 
-        # Rollback PermissionError preserves tx_dir, propagates original OSError & scrubs host path!
+        # CJ-32 download-first: HTTP 500 aborts BEFORE touching working v1 mod (no rollback needed)
+        with pytest.raises(OSError, match="HTTP 500"):
+            asyncio.run(inst.atomic_update_mod("good_mod", dl_ok))
+        assert (game_dir / "orig.ini").read_bytes() == b"MOD_V1"
+        assert list(backups.glob(".update_tx_good_mod_*")) == []
+
+        # Post-download swap failure + Rollback PermissionError preserves tx_dir & scrubs host path!
+        zip_v2 = _make_zip_bytes({"orig.ini": b"MOD_V2", "mod.asi": b"ASI2"})
+        dl_url = "https://github.com/owner/pnp-demo/releases/download/v2.0/mod.zip"
+        dl_swap = ModDownloader(
+            cat,
+            staging_root=staging,
+            fetcher=_ScriptedModFetcher(
+                {
+                    entry.release_api_url: HttpResponseData(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "tag_name": "v2.0.0",
+                                "assets": [{"name": "mod.zip", "browser_download_url": dl_url}],
+                            }
+                        ).encode("utf-8"),
+                    ),
+                    dl_url: HttpResponseData(200, {}, zip_v2),
+                }
+            ),
+        )
+
         def _boom_restore(*_a: Any, **_kw: Any) -> None:
             raise PermissionError(rf"denied {tmp_path}\SecretPath\locked")
 
+        def _boom_install(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("swap disk full")
+
         monkeypatch.setattr(inst, "_restore_update_snapshot", _boom_restore)
-        with caplog.at_level("ERROR"), pytest.raises(OSError, match="HTTP 500"):
-            asyncio.run(inst.atomic_update_mod("good_mod", dl_ok))
+        monkeypatch.setattr(inst, "install_staged_zip", _boom_install)
+        with caplog.at_level("ERROR"), pytest.raises(OSError, match="swap disk full"):
+            asyncio.run(inst.atomic_update_mod("good_mod", dl_swap))
         monkeypatch.undo()
         tx_dirs = list(backups.glob(".update_tx_good_mod_*"))
         assert len(tx_dirs) == 1, "Failed rollback MUST preserve tx_dir backup!"
