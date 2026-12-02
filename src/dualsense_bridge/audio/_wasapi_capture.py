@@ -805,6 +805,21 @@ def _read_vol_pair(vol_ptr: int, resolver: Callable[..., Any]) -> tuple[float | 
     return vol_s, muted
 
 
+def _describe_dualsense_item(
+    ole32: Any,
+    dev_addr: int,
+    hr_item: int,
+    describe_fn: Callable[[Any, int], Any],
+    scrub_label_fn: Callable[[str], str],
+) -> str | None:
+    if _hr_failed(hr_item):
+        return None
+    desc = describe_fn(ole32, dev_addr)
+    if not getattr(desc, "is_dualsense", False):
+        return None
+    return scrub_label_fn(str(getattr(desc, "friendly_name", "")))
+
+
 def _iter_dualsense_flow_devices(
     ole32: Any,
     flow: int,
@@ -839,10 +854,11 @@ def _iter_dualsense_flow_devices(
                 continue
             dev_addr = int(dev_ptr.value)
             try:
-                if not _hr_failed(hr_item):
-                    desc = describe_fn(ole32, dev_addr)
-                    if getattr(desc, "is_dualsense", False):
-                        yield dev_addr, scrub_label_fn(str(getattr(desc, "friendly_name", "")))
+                label = _describe_dualsense_item(
+                    ole32, dev_addr, hr_item, describe_fn, scrub_label_fn
+                )
+                if label is not None:
+                    yield dev_addr, label
             finally:
                 releaser(dev_addr)
     finally:
@@ -932,6 +948,24 @@ def _apply_flow_volume_fix(
     return found, updated
 
 
+def _validate_volume_fix_args(
+    direction: Literal["render", "capture"], target_scalar: float, unmute: bool
+) -> tuple[int, float]:
+    if direction not in ("render", "capture"):
+        raise ValueError(f"direction must be 'render' or 'capture', got {direction!r}")
+    if isinstance(target_scalar, bool) or not isinstance(target_scalar, (int, float)):
+        raise ValueError(f"target_scalar must be finite float, got {type(target_scalar).__name__}")
+    try:
+        raw_f = float(target_scalar)
+    except OverflowError as exc:
+        raise ValueError("target_scalar numeric value exceeds float range") from exc
+    if not math.isfinite(raw_f):
+        raise ValueError(f"target_scalar must be finite float, got {target_scalar!r}")
+    if not isinstance(unmute, bool):
+        raise ValueError(f"unmute must be a bool, got {type(unmute).__name__}")
+    return (E_RENDER if direction == "render" else E_CAPTURE), max(0.0, min(1.0, raw_f))
+
+
 def _set_dualsense_volume_impl(
     direction: Literal["render", "capture"],
     *,
@@ -945,16 +979,7 @@ def _set_dualsense_volume_impl(
     resolver: Callable[..., Any] = _vtable_func,
     releaser: Callable[[int | None], None] = com_release,
 ) -> dict[str, object]:
-    if direction not in ("render", "capture"):
-        raise ValueError(f"direction must be 'render' or 'capture', got {direction!r}")
-    if isinstance(target_scalar, bool) or not isinstance(target_scalar, (int, float)):
-        raise ValueError(f"target_scalar must be finite float, got {type(target_scalar).__name__}")
-    raw_f = float(target_scalar)
-    if not math.isfinite(raw_f):
-        raise ValueError(f"target_scalar must be finite float, got {target_scalar!r}")
-    if not isinstance(unmute, bool):
-        raise ValueError(f"unmute must be a bool, got {type(unmute).__name__}")
-    clamped = max(0.0, min(1.0, raw_f))
+    flow, clamped = _validate_volume_fix_args(direction, target_scalar, unmute)
     if platform_name != "win32":
         return {"ok": False, "found": 0, "updated": 0, "changed": False, "error": "Windows only"}
     ole32 = ole32_loader()
@@ -962,7 +987,6 @@ def _set_dualsense_volume_impl(
     should_uninit = not _hr_failed(init_hr)
     if not should_uninit and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
         return {"ok": False, "found": 0, "updated": 0, "changed": False, "error": "COM init failed"}
-    flow = E_RENDER if direction == "render" else E_CAPTURE
     try:
         found, updated = _apply_flow_volume_fix(
             ole32, flow, clamped, unmute, resolver, releaser,

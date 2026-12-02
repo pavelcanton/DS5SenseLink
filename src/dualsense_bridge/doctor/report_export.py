@@ -12,15 +12,22 @@ from dualsense_bridge.doctor.models import DiagnosticReport
 _SENSITIVE_META_KEYS: frozenset[str] = frozenset(
     {
         "api_key",
+        "apikey",
         "access_token",
         "auth_token",
+        "authorization",
+        "backup_dir",
+        "bt_mac",
         "client_secret",
         "cookie",
+        "device_mac",
         "device_path",
+        "dir",
         "endpoint_id",
         "hid_path",
         "host",
         "hostname",
+        "install_dir",
         "instance_id",
         "mac",
         "mac_address",
@@ -32,11 +39,40 @@ _SENSITIVE_META_KEYS: frozenset[str] = frozenset(
         "secret",
         "serial",
         "serial_number",
+        "staged_path",
+        "target_dir",
         "token",
         "user",
         "username",
     }
 )
+_SENSITIVE_META_TOKENS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "serial",
+    "apikey",
+    "api_key",
+    "authorization",
+    "credential",
+    "cookie",
+    "mac_addr",
+    "_mac",
+    "mac_",
+    "install_dir",
+    "target_dir",
+    "staged_path",
+    "backup_dir",
+    "device_path",
+    "hid_path",
+)
+
+
+def _is_sensitive_meta_key(norm_key: str) -> bool:
+    return norm_key in _SENSITIVE_META_KEYS or any(
+        tok in norm_key for tok in _SENSITIVE_META_TOKENS
+    )
 
 
 def _is_secret_holder(value: object) -> bool:
@@ -44,14 +80,14 @@ def _is_secret_holder(value: object) -> bool:
     return "secret" in cls_name or callable(getattr(value, "get_secret_value", None))
 
 
-def _sanitize_meta_value(value: object) -> object:
+def _sanitize_meta_value(value: object, *, key: str | None = None) -> object:
     if _is_secret_holder(value):
         return "<redacted>"
     if isinstance(value, Mapping):
         return _sanitize_device_meta(value)
     if isinstance(value, (list, tuple)):
-        return [_sanitize_meta_value(item) for item in value]
-    return _scrub_diag_value(value)
+        return [_sanitize_meta_value(item, key=key) for item in value]
+    return _scrub_diag_value(value, key=key)
 
 
 def _sanitize_device_meta(device_meta: Mapping[str, object] | None) -> dict[str, object]:
@@ -63,17 +99,16 @@ def _sanitize_device_meta(device_meta: Mapping[str, object] | None) -> dict[str,
         if not key:
             continue
         norm = key.lower().replace("-", "_")
-        if norm in _SENSITIVE_META_KEYS or any(
-            tok in norm for tok in ("password", "secret", "token", "serial", "mac_addr")
-        ):
+        if _is_sensitive_meta_key(norm):
             cleaned[key] = "<redacted>"
         else:
-            cleaned[key] = _sanitize_meta_value(raw_val)
+            cleaned[key] = _sanitize_meta_value(raw_val, key=key)
     return cleaned
 
 
 def _md_cell(value: object) -> str:
-    text = _scrub_pii_text(str(value or ""))
+    raw = "" if value is None else str(value)
+    text = _scrub_pii_text(raw)
     return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
 
 
@@ -129,11 +164,10 @@ def build_doctor_export_bundle(
     generated_at = round(time.time(), 3)
     safe_meta = _sanitize_device_meta(device_meta)
     report_dict = report.to_dict()
-    counts = report_dict.get("summary_counts", {})
-    ok_n = counts.get("ok", 0) if isinstance(counts, Mapping) else 0
-    info_n = counts.get("info", 0) if isinstance(counts, Mapping) else 0
-    warn_n = counts.get("warn", 0) if isinstance(counts, Mapping) else 0
-    err_n = counts.get("error", 0) if isinstance(counts, Mapping) else 0
+    ok_n = sum(1 for item in report.items if item.level == "ok")
+    info_n = sum(1 for item in report.items if item.level == "info")
+    warn_n = sum(1 for item in report.items if item.level == "warn")
+    err_n = sum(1 for item in report.items if item.level == "error")
     rec_port = report_dict.get("recommended_usbip_port", 3241)
 
     md_lines: list[str] = [

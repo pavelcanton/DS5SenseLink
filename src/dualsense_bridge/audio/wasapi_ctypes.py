@@ -154,7 +154,14 @@ def pack_render_planar_f32(
     speaker_gain: float = 0.0,
 ) -> bytes:
     """Zero-tuple 4+ch float32 render packer with optional 3.5mm stereo ch1-2 passthrough."""
-    gain_f = float(speaker_gain)
+    if isinstance(ch, bool) or not isinstance(ch, int) or not 4 <= ch <= _MAX_RENDER_CHANNELS:
+        raise ValueError(f"DualSense render requires ch in [4, {_MAX_RENDER_CHANNELS}], got {ch!r}")
+    if isinstance(speaker_gain, bool) or not isinstance(speaker_gain, (int, float)):
+        raise ValueError(f"speaker_gain must be numeric, got {type(speaker_gain).__name__}")
+    try:
+        gain_f = float(speaker_gain)
+    except OverflowError as exc:
+        raise ValueError("speaker_gain numeric value exceeds float range") from exc
     gain = gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
     if gain == 0.0 or stereo_l is None or stereo_r is None:
         return pack_render_planar_f32_vcm_only(vcm_l, vcm_r, ch)

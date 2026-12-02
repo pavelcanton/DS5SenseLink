@@ -350,7 +350,8 @@ class LiveAudioHapticsWorker:
         )
         if reverted:
             with self._lock:
-                self._capture_factory = def_f
+                if self._capture_factory is cap_f:
+                    self._capture_factory = def_f
         return cap
     def _open_backends(
         self, mode: ResolvedSinkMode, ctx: _SessionCtx | None = None

@@ -193,6 +193,12 @@ class WindowsConflictProbe:
     def find_steam_root(self) -> pathlib.Path | None:
         return _read_steam_registry_path()
 
+    def probe_ds5_dongle(self) -> DongleProbeStatus:
+        return probe_ds5_dongle_status()
+
+    def inspect_dualsense_mic(self) -> tuple[DualSenseEndpointVolumeInfo, ...]:
+        return inspect_dualsense_capture_endpoints()
+
 
 @functools.lru_cache(maxsize=1)
 def _load_native_usb_steam_games() -> dict[int, tuple[str, str]]:
@@ -879,20 +885,32 @@ def _run_audio_conflict_pair(probe: ConflictProbe) -> tuple[DiagnosticItem, Diag
     return hijack, health
 
 
+def _invoke_dongle_probe(
+    probe: ConflictProbe, dongle_telemetry: DS5DongleSnapshot | None
+) -> DiagnosticItem:
+    dongle_fn = getattr(probe, "probe_ds5_dongle", None)
+    if not callable(dongle_fn):
+        raise RuntimeError("ConflictProbe does not implement probe_ds5_dongle")
+    return check_ds5_dongle_readiness(dongle_fn(), dongle_telemetry=dongle_telemetry)
+
+
+def _invoke_mic_probe(probe: ConflictProbe) -> DiagnosticItem:
+    mic_fn = getattr(probe, "inspect_dualsense_mic", None)
+    if not callable(mic_fn):
+        raise RuntimeError("ConflictProbe does not implement inspect_dualsense_mic")
+    return audit_dualsense_mic_zero_volume(mic_fn())
+
+
 def _run_dongle_and_mic_checks(
     probe: ConflictProbe, dongle_telemetry: DS5DongleSnapshot | None
 ) -> tuple[DiagnosticItem, DiagnosticItem]:
-    dongle_fn = getattr(probe, "probe_ds5_dongle", None)
-    mic_fn = getattr(probe, "inspect_dualsense_mic", None)
     dongle_item = _safe_conflict_item(
         "DS5_DONGLE_READINESS", "Готовность DS5Dongle",
-        lambda: check_ds5_dongle_readiness(
-            dongle_fn() if callable(dongle_fn) else None, dongle_telemetry=dongle_telemetry
-        ),
+        lambda: _invoke_dongle_probe(probe, dongle_telemetry),
     )
     mic_item = _safe_conflict_item(
         "DUALSENSE_MIC_ZERO_VOLUME", "Микрофон DualSense (0%)",
-        lambda: audit_dualsense_mic_zero_volume(mic_fn() if callable(mic_fn) else None),
+        lambda: _invoke_mic_probe(probe),
     )
     return dongle_item, mic_item
 

@@ -271,6 +271,18 @@ class TestCJ24ArchitectureAndCycles:
         assert len((src / "audio" / "live_stream.py").read_text("utf-8").splitlines()) < 791
         assert len((src / "audio" / "endpoint_volume.py").read_text("utf-8").splitlines()) < 420
 
+        branch_nodes = (
+            ast.If, ast.For, ast.AsyncFor, ast.While,
+            ast.With, ast.AsyncWith, ast.Try, ast.Match,
+        )
+
+        def _max_depth(node: ast.AST, depth: int = 0) -> int:
+            best = depth
+            for child in ast.iter_child_nodes(node):
+                inc = 1 if isinstance(child, branch_nodes) else 0
+                best = max(best, _max_depth(child, depth + inc))
+            return best
+
         for sub in ("protocol", "audio", "doctor"):
             for py in sorted((src / sub).glob("*.py")):
                 tree = ast.parse(py.read_text(encoding="utf-8"))
@@ -279,6 +291,7 @@ class TestCJ24ArchitectureAndCycles:
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         span = (node.end_lineno or node.lineno) - node.lineno + 1
                         assert span < 50, f"{py.name}:{node.name} is {span}L >= 50L"
+                        assert _max_depth(node) <= 4, f"{py.name}:{node.name} depth > 4"
 
         for doc_mod in ("models.py", "conflicts.py", "report_export.py", "actions.py"):
             tree = ast.parse((src / "doctor" / doc_mod).read_text(encoding="utf-8"))
@@ -802,6 +815,8 @@ class TestT1Win05ExportAndActions:
             os_build=22631,
             recommended_usbip_port=3241,
             items=(
+                DiagnosticItem(code="CHECK_OK", title="OK Check", level="ok", summary="All good"),
+                DiagnosticItem(code="CHECK_INFO", title="Info", level="info", summary="Info note"),
                 DiagnosticItem(
                     code="DUALSENSE_MIC_ZERO_VOLUME",
                     title="DualSense Mic | Check",
@@ -809,6 +824,10 @@ class TestT1Win05ExportAndActions:
                     summary=r"Issue at C:\Users\Alice\audio.dll token=ghp_supersecret12345",
                     recommendation="Raise gain to 80% for MAC AA:BB:CC:DD:EE:FF",
                     details={"raw_path": r"\\SERVER\Share\file.txt"},
+                ),
+                DiagnosticItem(
+                    code="CHECK_ERR", title="Err", level="error", summary="Failed",
+                    recommendation="Fix error",
                 ),
             ),
         )
@@ -819,11 +838,25 @@ class TestT1Win05ExportAndActions:
             device_meta={
                 "bdm_revision": "BDM-050",
                 "firmware_version": "0520",
+                "detected": False,
+                "is_edge": False,
+                "lock_volume": 0,
                 "mac_address": "11:22:33:44:55:66",
+                "bt_mac": "AABBCCDDEEFF",
+                "device_mac": "112233445566",
                 "serial_number": "SN999888777",
                 "api_key": _FakeSecretStr("sk-topsecret9999"),
+                "my_apikey": "SUPER_SECRET_KEY_1234",
+                "authorization": "RAW_AUTH_CRED_5678",
+                "install_dir": r"D:\Games\SecretGame",
+                "target_dir": r"D:\TargetDir",
+                "staged_path": r"C:\Temp\mod.zip",
+                "backup_dir": r"C:\Backups\mod",
                 "device_path": r"\\?\hid#vid_054c&pid_0ce6#abc",
-                "nested": {"secret_token": _FakeSecretStr("Bearer xyz987")},
+                "nested": {
+                    "secret_token": _FakeSecretStr("Bearer xyz987"),
+                    "bt_mac": "FFEEDDCCBBAA",
+                },
             },
         )
         assert set(bundle.keys()) == {"markdown", "json", "generated_at"}
@@ -832,9 +865,15 @@ class TestT1Win05ExportAndActions:
 
         assert "## DualSense Bridge System Doctor Report" in md
         assert "`0.6.4`" in md and "`22631`" in md and "BDM-050" in md
+        assert "`ok=1, info=1, warn=1, error=1`" in md
+        assert "- **detected:** `False`" in md
+        assert "- **is_edge:** `False`" in md
+        assert "- **lock_volume:** `0`" in md
         assert "### Diagnostic Checks" in md and "### Recommended Actions" in md
         for leak in (
             "Alice", "ghp_supersecret12345", "AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66",
+            "AABBCCDDEEFF", "112233445566", "FFEEDDCCBBAA", "SUPER_SECRET_KEY_1234",
+            "RAW_AUTH_CRED_5678", "SecretGame", "TargetDir", "mod.zip", "Backups",
             "SN999888777", "sk-topsecret9999", "xyz987", r"\\SERVER\Share",
         ):
             assert leak not in md, f"PII leak {leak!r} in markdown"
@@ -891,3 +930,77 @@ class TestT1Win05ExportAndActions:
         assert r_hap["ok"] is True and r_hap["changed"] is True
         assert r_mic["ok"] is True and r_mic["changed"] is True
         assert calls == [("render", 0.85, True), ("capture", 0.80, True)]
+
+
+
+# =============================================================================
+# Court 4A Hardening Regressions (#487, #488, #489)
+# =============================================================================
+
+
+class TestCourt4AHardeningRegressions:
+    def test_overflow_and_bool_guards_on_volume_and_planar_packer(self) -> None:
+        with pytest.raises(ValueError, match="float range"):
+            ev.set_dualsense_endpoint_volume("capture", target_scalar=10**400)
+        with pytest.raises(ValueError):
+            ev.set_dualsense_endpoint_volume("capture", target_scalar=True)
+
+        with pytest.raises(ValueError, match="float range"):
+            wct.pack_render_planar_f32([0.1], [0.1], [0.2], [0.2], 4, speaker_gain=10**400)
+        with pytest.raises(ValueError, match="numeric"):
+            wct.pack_render_planar_f32([0.1], [0.1], [0.2], [0.2], 4, speaker_gain=True)
+        with pytest.raises(ValueError):
+            wct.pack_render_planar_f32([0.1], [0.1], [0.2], [0.2], True)
+
+    def test_isolated_3method_stub_probe_never_hits_live_hardware(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _forbid() -> Any:
+            raise AssertionError("Live Windows HID/COM probe must NOT run on isolated stub!")
+
+        monkeypatch.setattr(doc_conflicts, "probe_ds5_dongle_status", _forbid)
+        monkeypatch.setattr(doc_conflicts, "inspect_dualsense_capture_endpoints", _forbid)
+
+        class _Minimal3MethodProbe:
+            def inspect_audio_routing(self) -> wc.AudioRoutingSnapshot:
+                return wc.AudioRoutingSnapshot(probe_available=True)
+
+            def list_running_process_names(self) -> frozenset[str]:
+                return frozenset({"explorer.exe"})
+
+            def find_steam_root(self) -> pathlib.Path | None:
+                return None
+
+        items = run_conflict_checks(_Minimal3MethodProbe())
+        assert len(items) == 7
+        by_code = {i.code: i for i in items}
+        assert by_code["DS5_DONGLE_READINESS"].level == "warn"
+        assert by_code["DUALSENSE_MIC_ZERO_VOLUME"].level == "warn"
+
+        # Real WindowsConflictProbe implements both methods cleanly
+        real_probe = doc_conflicts.WindowsConflictProbe()
+        assert callable(real_probe.probe_ds5_dongle)
+        assert callable(real_probe.inspect_dualsense_mic)
+
+    def test_open_capture_source_does_not_clobber_concurrent_set_capture_factory(self) -> None:
+        default_cap = _StubOkCapture()
+        replacement_cap = _StubOkCapture()
+
+        def _def_factory() -> _StubOkCapture:
+            return default_cap
+
+        def _new_factory() -> _StubOkCapture:
+            return replacement_cap
+
+        worker = ls.LiveAudioHapticsWorker(capture_factory=_def_factory)
+        worker._denied_pids.record(7777)
+
+        def _racy_denied_factory() -> _DeniedPidCapture:
+            # Simulate concurrent set_capture_factory() arriving before revert lock
+            worker.set_capture_factory(_new_factory)
+            return _DeniedPidCapture(7777, [])
+
+        worker.set_capture_factory(_racy_denied_factory)
+        cap = worker._open_capture_source("usb_4ch")
+        assert cap is default_cap
+        assert worker._capture_factory is _new_factory
