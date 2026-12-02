@@ -8,9 +8,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
+import dualsense_bridge.core.led_effects as _le
+import dualsense_bridge.core.power_guardian as _pg
 from dualsense_bridge.audio.endpoint_volume import AudioEndpointController
-from dualsense_bridge.core import led_effects as _le
-from dualsense_bridge.core import power_guardian as _pg
 from dualsense_bridge.core._runtime import _trigger_rules as _tr
 from dualsense_bridge.core.hardware_deck import HardwareControlDeck, HardwareDeckConfig
 from dualsense_bridge.core.health_bench import ControllerHealthBench, format_passport_markdown

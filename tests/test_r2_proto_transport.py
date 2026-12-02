@@ -1320,14 +1320,14 @@ def test_v4_zero_pii_error_sanitizer_and_device_info_control_char_hardening() ->
             ("BTHLE", "001122334455", "ffeeddccbbaa"),
         ),
         (
-            OSError(r"Cannot load C:\Users\Will\Downloads\hid.dll"),
+            OSError(r"Cannot load C:\Users\Alice\Downloads\hid.dll"),
             None,
-            (r"C:\Users", "Will", "hid.dll"),
+            (r"C:\Users", "Alice", "hid.dll"),
         ),
         (
-            OSError(r"Cannot open \\fileserver\share\Will\hid.dll"),
+            OSError(r"Cannot open \\fileserver\share\Alice\hid.dll"),
             None,
-            ("fileserver", "Will"),
+            ("fileserver", "Alice"),
         ),
         (
             OSError(r"NT open failed on \??\HID#VID_054C&PID_0CE6#1234"),

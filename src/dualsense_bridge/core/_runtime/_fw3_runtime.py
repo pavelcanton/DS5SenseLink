@@ -7,9 +7,9 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+import dualsense_bridge.core.multi_pad as _mp
 from dualsense_bridge.audio import process_loopback as _pl
 from dualsense_bridge.audio.live_stream import CaptureSource
-from dualsense_bridge.core import multi_pad as _mp
 from dualsense_bridge.core._runtime import _auto_chains as _ac
 from dualsense_bridge.core._runtime import _process_follow as _pf
 from dualsense_bridge.core.profiles import ResolvedArbitration

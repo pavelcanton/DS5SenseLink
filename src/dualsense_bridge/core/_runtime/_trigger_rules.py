@@ -65,9 +65,23 @@ def _req_now(now: float | None) -> float:
     return ts
 
 
+def _official_preset_names() -> tuple[str, ...]:
+    names: list[str] = []
+    for name, effect in sorted(TRIGGER_PRESETS.items()):
+        try:
+            effect.encode(allow_unofficial=False)
+        except UnsafeTriggerOpcodeError:
+            continue
+        names.append(name)
+    return tuple(names)
+
+
+_OFFICIAL_PRESET_NAMES: tuple[str, ...] = _official_preset_names()
+
+
 def _req_preset(val: object) -> str:
     if not isinstance(val, str) or val.strip() not in TRIGGER_PRESETS:
-        valid = ", ".join(sorted(TRIGGER_PRESETS))
+        valid = ", ".join(_OFFICIAL_PRESET_NAMES)
         raise UnsafeTriggerOpcodeError(f"Unknown or unsafe armed_r2_preset {val!r}; valid: {valid}")
     key = val.strip()
     TRIGGER_PRESETS[key].encode(allow_unofficial=False)

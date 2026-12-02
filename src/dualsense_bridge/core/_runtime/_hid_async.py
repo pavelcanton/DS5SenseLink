@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import inspect
 import logging
 import threading
@@ -11,13 +12,17 @@ import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
-from dualsense_bridge.audio import wasapi_com as _wc
 from dualsense_bridge.core._runtime import _auto_chains as _ac
 from dualsense_bridge.protocol.reports import InputState
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 from dualsense_bridge.transport.mock import MockDualSenseTransport as _MockTx
 
 logger = logging.getLogger(__name__)
+def _timer_mod() -> Any:
+    try:
+        return importlib.import_module("dualsense_bridge.audio._win32_timer")
+    except ImportError:
+        return importlib.import_module("dualsense_bridge.audio.wasapi_com")
 _Tx = ControllerTransport
 _Fut = asyncio.Future[bytes]
 _OptF = float | None
@@ -31,7 +36,6 @@ def _task_dead_or_foreign(task: asyncio.Task[Any] | None, loop: asyncio.Abstract
     return (task is None or task.done()
             or (tlp := task.get_loop()).is_closed() or tlp is not loop)
 async def cancel_task_safely(task: asyncio.Task[Any] | None) -> None:
-    """Cancel and await an optional asyncio task, propagating caller cancellation."""
     if _task_dead_or_foreign(task, asyncio.get_running_loop()) or task is None:
         return
     task.cancel()
@@ -44,12 +48,10 @@ async def cancel_task_safely(task: asyncio.Task[Any] | None) -> None:
 async def run_teardown_steps(
     steps: Sequence[Callable[[], Any]], *, on_cancelled_fallback: Callable[[], None] | None = None
 ) -> None:
-    """Execute teardown steps in isolation so errors/BaseException never skip later cleanup."""
     fatal: BaseException | None = None
     for step in steps:
         try:
-            res = step()
-            if inspect.isawaitable(res):
+            if inspect.isawaitable(res := step()):
                 await res
         except Exception as exc:
             logger.debug("Teardown step suppressed %s", type(exc).__name__)
@@ -215,7 +217,6 @@ class FastHidInputPump:
             th, evt = self._thread, self._stop_evt
             return bool(th and th.is_alive() and evt and not evt.is_set())
     def start(self, *, join_timeout_s: float = 1.5) -> None:
-        """Start the background HID input pump thread idempotently (per-thread stop event)."""
         while True:
             with self._lock:
                 th, evt = self._thread, self._stop_evt
@@ -241,7 +242,6 @@ class FastHidInputPump:
             if self._stop_evt is not None:
                 self._stop_evt.set()
     def stop(self, timeout_s: float = 1.5) -> None:
-        """Stop and join the background HID input pump thread cleanly."""
         with self._lock:
             th, evt = self._thread, self._stop_evt
             if evt is not None:
@@ -277,10 +277,13 @@ class FastHidInputPump:
         elif s is None and (time.monotonic() - t0) < 0.001:
             stop_evt.wait(0.004)
     def _run(self, stop_evt: threading.Event) -> None:
-        cur, host, held = threading.current_thread(), self._host, False
+        cur, host, held, tm = threading.current_thread(), self._host, False, _timer_mod()
         try:
             while not stop_evt.is_set():
-                held = _wc.sync_high_res_timer_1ms(not _skip_phys_read(host, host._transport), held)
+                want = not _skip_phys_read(host, host._transport)
+                if want != held:
+                    held = bool(tm.acquire_high_res_timer_1ms()) if want else (
+                        tm.release_high_res_timer_1ms() or False)
                 try:
                     self._step(stop_evt)
                 except Exception as exc:
@@ -288,7 +291,7 @@ class FastHidInputPump:
                     stop_evt.wait(0.02)
         finally:
             if held:
-                _wc.release_high_res_timer_1ms()
+                tm.release_high_res_timer_1ms()
             with self._lock:
                 if self._thread is cur:
                     self._thread = self._stop_evt = None
@@ -543,7 +546,6 @@ def _resolve_waiters(waiters: list[_Fut], *, raw: bytes | None = None,
         elif raw is not None:
             fut.set_result(raw)
 class CoalescedAsyncFlusher:
-    """Serialized single-slot asyncio.to_thread flusher preventing HID write-lock stalls."""
     def __init__(self, flush_fn: Callable[..., bytes]) -> None:
         self._flush_fn, self._pending, self._waiters = flush_fn, None, list[_Fut]()
         self._task: asyncio.Task[None] | None = None
@@ -564,13 +566,11 @@ class CoalescedAsyncFlusher:
         if self._task is None:
             self._task = loop.create_task(self._drain())
     async def flush(self, *, now: _OptF = None, note: str = "", record: bool = True) -> bytes:
-        """Enqueue a single-slot coalesced HID flush and await its wire bytes."""
         loop = asyncio.get_running_loop()
         fut: _Fut = loop.create_future()
         self._enqueue(loop, now=now, note=note, record=record, fut=fut)
         return await fut
     def schedule_background(self, *, note: str, record: bool = True) -> bool:
-        """Schedule a fire-and-forget coalesced flush if an event loop is running."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -603,7 +603,6 @@ class CoalescedAsyncFlusher:
             if self._task is current:
                 self._task = None
     async def cancel_all(self) -> None:
-        """Cancel any active flush task and waiting futures cleanly on shutdown."""
         loop = asyncio.get_running_loop()
         while True:
             self._pending, waiters, self._waiters = None, self._waiters, []

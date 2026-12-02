@@ -3107,7 +3107,7 @@ class TestWave1Win32AndMockHardening:
             def open(self) -> None:
                 raise OSError(
                     f"denied on {raw_path} BTHENUM\\Dev_A1B2C3D4E5F6\\7 "
-                    r"C:\Users\Will\hid.dll \\srv\share\a.dll \??\USB#1 "
+                    r"C:\Users\Alice\hid.dll \\srv\share\a.dll \??\USB#1 "
                     "link_11:22:33:44:55:66_x secret-ser-999 \x1b[31m"
                 )
 
