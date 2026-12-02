@@ -14,6 +14,8 @@ from typing import Annotated, Any, Literal
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
+import dualsense_bridge.web.http_utils as _hu
+import dualsense_bridge.web.routes_mods as _rm
 from dualsense_bridge.core._runtime import _easy_preset as _ep
 from dualsense_bridge.core._runtime._process_follow import IGNORED_NON_GAME_EXES
 from dualsense_bridge.core.game_detector import _SAFE_EXE_NAME_RE, GameMetadata
@@ -23,8 +25,6 @@ from dualsense_bridge.mods import catalog as _mc
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.mods.installer import ModHealthStatus
 from dualsense_bridge.transport._win32_enum import probe_ds5_dongle_status
-from dualsense_bridge.web import http_utils as _hu
-from dualsense_bridge.web import routes_mods as _rm
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 
 LearnMode = Literal["fps", "race", "story", "native_usb", "ignore"]

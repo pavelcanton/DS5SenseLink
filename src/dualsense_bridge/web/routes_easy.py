@@ -13,6 +13,9 @@ from typing import Any
 from aiohttp import ClientError, web
 from pydantic import ValidationError
 
+import dualsense_bridge.web._easy_models as _em
+import dualsense_bridge.web.http_utils as _hu
+import dualsense_bridge.web.routes_mods as _rm
 from dualsense_bridge.core._runtime._auto_chains import AutoAutomationChains
 from dualsense_bridge.core._runtime._easy_preset import (
     EasyPresetController,
@@ -24,9 +27,6 @@ from dualsense_bridge.core.game_scanner import scan_installed_games, validate_sa
 from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry, sanitize_mod_id
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.installer import ModInstaller
-from dualsense_bridge.web import _easy_models as _em
-from dualsense_bridge.web import http_utils as _hu
-from dualsense_bridge.web import routes_mods as _rm
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 
@@ -353,7 +353,6 @@ def register_easy_routes(app: web.Application) -> None:
     app.router.add_post("/api/mods/smart-install", _handle_mods_smart_install)
     app.router.add_get("/api/mods/health", _handle_mods_health)
     app.router.add_get("/api/mods/updates", _handle_mods_updates)
-    _rm.seed_direct_hid_yield_games(app)
 
 
 __all__ = ["APP_UNKNOWN_TRACKER_KEY", "register_easy_routes"]

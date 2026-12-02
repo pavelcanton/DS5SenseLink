@@ -17,6 +17,14 @@ from typing import Annotated, Any, Literal
 from aiohttp import WSCloseCode, WSMsgType, web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
+import dualsense_bridge.web.http_utils as _hu
+import dualsense_bridge.web.routes_catalog as routes_catalog
+import dualsense_bridge.web.routes_easy as routes_easy
+import dualsense_bridge.web.routes_features as routes_features
+import dualsense_bridge.web.routes_fw2 as routes_fw2
+import dualsense_bridge.web.routes_fw3 as routes_fw3
+import dualsense_bridge.web.routes_live as routes_live
+import dualsense_bridge.web.routes_mods as routes_mods
 from dualsense_bridge.core import catalog_sync, game_detector, profiles, recorder
 from dualsense_bridge.core import engine as _eng
 from dualsense_bridge.doctor.checks import run_diagnostics
@@ -25,15 +33,6 @@ from dualsense_bridge.paths import is_frozen, static_dir
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS, UnsafeTriggerOpcodeError
-from dualsense_bridge.web import http_utils as _hu
-from dualsense_bridge.web import (
-    routes_catalog,
-    routes_features,
-    routes_fw2,
-    routes_fw3,
-    routes_live,
-    routes_mods,
-)
 
 _LOGGER = logging.getLogger(__name__)
 STATIC_DIR = static_dir()
@@ -715,4 +714,5 @@ def create_web_app(
         app, engine, mod_catalog=mod_catalog, mod_downloader=mod_downloader,
         mod_installer=mod_installer, catalog_manager=catalog_manager,
     )
+    routes_easy.register_easy_routes(app)
     return app

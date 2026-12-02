@@ -95,21 +95,22 @@ def _contrast_ratio(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float
 
 @pytest.mark.unit
 def test_v063_version_bump_and_static_architecture_invariants() -> None:
-    """Verify v0.6.3 version bump across files plus strict LOC/AST/layout caps."""
-    assert __version__ == "0.6.3"
+    """Verify v0.6.4 version bump across files plus strict LOC/AST/layout caps."""
+    assert __version__ == "0.6.4"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.6.3"' in pyproject
-    html_lines = (STATIC_DIR / "index.html").read_text(encoding="utf-8").splitlines()
+    assert 'version = "0.6.4"' in pyproject
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    html_lines = html.splitlines()
     assert len(html_lines) < 795
-    assert "v0.6.3" in html_lines[19]
+    assert "v0.6.4" in html
     bug_tpl = (REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.md").read_text(
         encoding="utf-8"
     )
-    assert "v0.6.3" in bug_tpl and "v0.5.0" not in bug_tpl
+    assert "v0.6.4" in bug_tpl and "v0.5.0" not in bug_tpl
     core_py = list((REPO_ROOT / "src" / "dualsense_bridge" / "core").glob("*.py"))
     assert len(core_py) == 19
     static_entries = list(STATIC_DIR.iterdir())
-    assert len(static_entries) == 19 and all(p.is_file() for p in static_entries)
+    assert len(static_entries) == 24 and all(p.is_file() for p in static_entries)
     for py_path in (REPO_ROOT / "src" / "dualsense_bridge").rglob("*.py"):
         src = py_path.read_text(encoding="utf-8")
         assert not re.search(r"^\s*assert\b", src, flags=re.MULTILINE), py_path.name

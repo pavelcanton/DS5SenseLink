@@ -28,7 +28,6 @@ from dualsense_bridge.web.http_utils import (
     strict_optional_str,
     validate_safe_text,
 )
-from dualsense_bridge.web.routes_easy import register_easy_routes
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 
 _WIRETAP_QUERY_KEYS: frozenset[str] = frozenset({"channel", "since_seq", "limit"})
@@ -365,7 +364,6 @@ def register_fw3_routes(app: web.Application) -> None:
     app.router.add_post("/api/controllers/slot-profile", _handle_controllers_slot_profile)
     app.router.add_get("/api/triggers/reactive", _handle_reactive_triggers_get)
     app.router.add_post("/api/triggers/reactive", _handle_reactive_triggers_post)
-    register_easy_routes(app)
 
 
 __all__ = ["register_fw3_routes"]
