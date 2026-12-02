@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import logging
+import math
 import re
 import sys
 import threading
@@ -473,3 +474,40 @@ def leave_pro_audio_mmcss(handle: int | None) -> None:
         avrt.AvRevertMmThreadCharacteristics(handle)
     except OSError as exc:
         logger.debug("MMCSS Pro Audio revert failed: %s", exc)
+
+
+
+@dataclass(frozen=True, slots=True)
+class DualSenseEndpointVolumeInfo:
+    """Zero-PII snapshot of a single active DualSense audio endpoint volume state."""
+
+    label: str
+    direction: Literal["render", "capture"]
+    volume_scalar: float | None
+    muted: bool | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "label": self.label,
+            "direction": self.direction,
+            "volume_scalar": self.volume_scalar,
+            "muted": self.muted,
+        }
+
+
+def _validate_volume_fix_args(
+    direction: Literal["render", "capture"], target_scalar: float, unmute: bool
+) -> tuple[int, float]:
+    if direction not in ("render", "capture"):
+        raise ValueError(f"direction must be 'render' or 'capture', got {direction!r}")
+    if isinstance(target_scalar, bool) or not isinstance(target_scalar, (int, float)):
+        raise ValueError(f"target_scalar must be finite float, got {type(target_scalar).__name__}")
+    try:
+        raw_f = float(target_scalar)
+    except OverflowError as exc:
+        raise ValueError("target_scalar numeric value exceeds float range") from exc
+    if not math.isfinite(raw_f):
+        raise ValueError(f"target_scalar must be finite float, got {target_scalar!r}")
+    if not isinstance(unmute, bool):
+        raise ValueError(f"unmute must be a bool, got {type(unmute).__name__}")
+    return (E_RENDER if direction == "render" else E_CAPTURE), max(0.0, min(1.0, raw_f))

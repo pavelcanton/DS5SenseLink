@@ -285,7 +285,10 @@ class TestCJ24ArchitectureAndCycles:
 
         for sub in ("protocol", "audio", "doctor"):
             for py in sorted((src / sub).glob("*.py")):
-                tree = ast.parse(py.read_text(encoding="utf-8"))
+                text = py.read_text(encoding="utf-8")
+                loc = len(text.splitlines())
+                assert loc <= 1000, f"{py.name} is {loc}L > 1000L"
+                tree = ast.parse(text)
                 for node in ast.walk(tree):
                     assert not isinstance(node, ast.Assert), f"assert in {py}:{node.lineno}"
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
