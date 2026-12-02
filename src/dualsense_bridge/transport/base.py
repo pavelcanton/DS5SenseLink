@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from dualsense_bridge.protocol import reports as _reports_mod
 from dualsense_bridge.protocol._validation import mask_mac_address, strip_control_chars
 from dualsense_bridge.protocol.constants import DUALSENSE_EDGE_PID
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
@@ -12,6 +13,64 @@ from dualsense_bridge.protocol.reports import InputState, OutputCommand
 ConnectionMode = Literal["usb", "bluetooth", "mock"]
 
 _VALID_WIRE_MODES: frozenset[str] = frozenset({"usb", "bluetooth"})
+_BDM_REV_MAP: dict[int, str] = {
+    0x03: "BDM-010",
+    0x04: "BDM-020",
+    0x05: "BDM-030",
+    0x06: "BDM-040",
+    0x07: "BDM-050",
+    0x08: "BDM-050",
+    0x09: "BDM-060R",
+    0x11: "BDM-060M",
+    0x13: "BDM-060X",
+}
+_MIRRORED_LED_HW_CODES: frozenset[int] = frozenset({0x06, 0x07, 0x08, 0x09, 0x11, 0x13})
+
+
+def _parse_hex_u32(raw: str) -> int | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned, 16) if cleaned.lower().startswith("0x") else int(cleaned, 16)
+    except ValueError:
+        return None
+
+
+def decode_device_board_revision(info: DeviceInfo) -> dict[str, Any] | None:
+    """Pure zero-I/O board revision decoder from Feature 0x20 hardware_info/update_version."""
+    hw_int = _parse_hex_u32(info.hardware_info)
+    if hw_int is None and not info.is_edge:
+        return None
+    hw_val = 0 if hw_int is None else hw_int
+    upd_val = _parse_hex_u32(info.update_version) or 0
+    proto_fn = getattr(_reports_mod, "decode_board_revision", None)
+    if callable(proto_fn):
+        decoded = proto_fn(hw_val, info.pid, upd_val)
+        to_pub = getattr(decoded, "to_public_dict", None)
+        if callable(to_pub):
+            res: dict[str, Any] = to_pub()
+            return res
+    hw_rev_code = (hw_val >> 8) & 0xFF
+    bdm = (
+        "DualSense Edge"
+        if info.is_edge
+        else _BDM_REV_MAP.get(hw_rev_code, f"Unknown (0x{hw_rev_code:02X})")
+    )
+    advisory = (
+        "Доступна более новая прошивка DualSense — обновите через официальное приложение "
+        "PlayStation Accessories."
+        if (0 < upd_val < 0x0224)
+        else None
+    )
+    return {
+        "bdm_revision": bdm,
+        "hw_rev_code": hw_rev_code,
+        "is_edge": info.is_edge,
+        "player_led_layout": "mirrored" if hw_rev_code in _MIRRORED_LED_HW_CODES else "full",
+        "supports_improved_rumble": upd_val >= 0x0224,
+        "firmware_advisory": advisory,
+    }
 
 
 def validate_wire_mode(wire_mode: ConnectionMode) -> ConnectionMode:
@@ -75,6 +134,7 @@ class DeviceInfo:
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return a Zero-PII public dictionary safe for API, WebSocket, and CLI output."""
+        board = decode_device_board_revision(self)
         return {
             "path": _redact_path(self.path),
             "vid": self.vid,
@@ -87,6 +147,7 @@ class DeviceInfo:
             "update_version": _clean_public_str(self.update_version),
             "hardware_info": _clean_public_str(self.hardware_info),
             "build_date": _clean_public_str(self.build_date),
+            "bdm_revision": str(board["bdm_revision"]) if board is not None else "",
             "is_edge": self.is_edge,
         }
 
@@ -137,5 +198,6 @@ __all__ = [
     "ConnectionMode",
     "ControllerTransport",
     "DeviceInfo",
+    "decode_device_board_revision",
     "validate_wire_mode",
 ]

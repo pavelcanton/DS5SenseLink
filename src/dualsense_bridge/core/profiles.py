@@ -38,6 +38,7 @@ PrioritySource = Literal[
     "GAME_PROFILE",
     "DEFAULT",
 ]
+ProfileOrigin = Literal["builtin", "builtin_override", "custom"]
 _PRIORITY_ORDER: tuple[PrioritySource, ...] = (
     "MOD_UDP",
     "MANUAL_LAB",
@@ -815,6 +816,7 @@ class ProfileStore:
             raise ValueError(f"Profile directory path is not a directory: {self._dir.name!r}")
         self._lock = threading.Lock()
         self._profiles: dict[str, ProfileConfigModel] = dict(BUILTIN_PROFILES)
+        self._disk_ids: set[str] = set()
         self._load_disk_profiles()
 
     def _load_disk_profiles(self) -> None:
@@ -835,11 +837,23 @@ class ProfileStore:
                     raise ValueError(f"Case-colliding disk profile id: {profile.id!r}")
                 profile.to_output_command()
                 self._profiles[profile.id] = profile
+                self._disk_ids.add(profile.id)
             except (OSError, ValueError, TypeError, RecursionError) as exc:
                 logger.warning(
                     "Skipping invalid disk profile %s: %s", path.name, type(exc).__name__
                 )
                 continue
+
+    def _safe_profile_path_locked(self, safe_id: str) -> pathlib.Path:
+        refuse_symlink_or_reparse(self._dir, label="profile directory")
+        candidate = self._dir / f"{safe_id}.json"
+        if candidate.parent != self._dir or candidate.name != f"{safe_id}.json":
+            raise ValueError("Path traversal detected for profile path")
+        refuse_symlink_or_reparse(candidate, label="profile file")
+        target = candidate.resolve()
+        if target.parent != self._dir:
+            raise ValueError("Path traversal detected for profile path")
+        return target
 
     def list_profiles(self) -> list[ProfileConfigModel]:
         with self._lock:
@@ -852,6 +866,16 @@ class ProfileStore:
                 raise KeyError(f"Profile not found: {safe_id}")
             return self._profiles[safe_id]
 
+    def profile_origin(self, profile_id: str) -> ProfileOrigin:
+        """Return 'builtin', 'builtin_override', or 'custom' for an existing profile."""
+        safe_id = sanitize_profile_id(profile_id)
+        with self._lock:
+            if safe_id not in self._profiles:
+                raise KeyError(f"Profile not found: {safe_id}")
+            if safe_id not in BUILTIN_PROFILES:
+                return "custom"
+            return "builtin_override" if safe_id in self._disk_ids else "builtin"
+
     def save(self, profile: ProfileConfigModel) -> ProfileConfigModel:
         safe_id = sanitize_profile_id(profile.id)
         profile.to_output_command()
@@ -861,13 +885,58 @@ class ProfileStore:
                 raise ValueError(f"Case-colliding profile id: {safe_id!r}")
             refuse_symlink_or_reparse(self._dir, label="profile directory")
             self._dir.mkdir(parents=True, exist_ok=True)
-            candidate = self._dir / f"{safe_id}.json"
-            if candidate.parent != self._dir or candidate.name != f"{safe_id}.json":
-                raise ValueError("Path traversal detected while saving profile")
-            refuse_symlink_or_reparse(candidate, label="profile file")
-            target = candidate.resolve()
-            if target.parent != self._dir:
-                raise ValueError("Path traversal detected while saving profile")
+            target = self._safe_profile_path_locked(safe_id)
             _atomic_write_text(target, profile.model_dump_json(indent=2))
             self._profiles[safe_id] = profile
+            self._disk_ids.add(safe_id)
             return profile
+
+    def delete_custom(self, profile_id: str) -> bool:
+        """Delete a custom profile from disk & memory; raises PermissionError on built-in."""
+        safe_id = sanitize_profile_id(profile_id)
+        with self._lock:
+            if safe_id not in self._profiles:
+                raise KeyError(f"Profile not found: {safe_id}")
+            if safe_id in BUILTIN_PROFILES:
+                raise PermissionError(f"Built-in profile cannot be deleted: {safe_id}")
+            target = self._safe_profile_path_locked(safe_id)
+            if target.exists():
+                target.unlink()
+            self._profiles.pop(safe_id, None)
+            self._disk_ids.discard(safe_id)
+            return True
+
+    def reset_builtin(self, profile_id: str) -> ProfileConfigModel:
+        """Reset a built-in profile override back to bundled defaults."""
+        safe_id = sanitize_profile_id(profile_id)
+        if safe_id not in BUILTIN_PROFILES:
+            raise KeyError(f"Built-in profile not found: {safe_id}")
+        with self._lock:
+            if self._dir.exists():
+                target = self._safe_profile_path_locked(safe_id)
+                if target.exists():
+                    target.unlink()
+            builtin = BUILTIN_PROFILES[safe_id]
+            self._profiles[safe_id] = builtin
+            self._disk_ids.discard(safe_id)
+            return builtin
+
+    def clone(
+        self, source_id: str, new_id: str, *, name: str | None = None
+    ) -> ProfileConfigModel:
+        """Clone an existing profile under a brand-new custom ID (raises FileExistsError on dup)."""
+        src_id = sanitize_profile_id(source_id)
+        dst_id = sanitize_profile_id(new_id)
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"name must be a string, got {type(name).__name__}")
+        with self._lock:
+            if src_id not in self._profiles:
+                raise KeyError(f"Source profile not found: {src_id}")
+            folded = dst_id.casefold()
+            if dst_id in self._profiles or any(k.casefold() == folded for k in self._profiles):
+                raise FileExistsError(f"Profile already exists: {dst_id}")
+            src = self._profiles[src_id]
+        raw_name = name.strip() if (name is not None and name.strip()) else f"{src.name} (Copy)"
+        payload = src.model_dump(mode="python") | {"id": dst_id, "name": raw_name[:64]}
+        cloned = ProfileConfigModel.model_validate(payload)
+        return self.save(cloned)

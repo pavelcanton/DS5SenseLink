@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import ctypes
 import math
+import pathlib
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from ctypes import wintypes
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
 
-from dualsense_bridge.audio.live_stream import MockLoopbackCapture
+from dualsense_bridge.audio.live_stream import CaptureSource, MockLoopbackCapture
 from dualsense_bridge.audio.process_loopback import (
     MIN_PROCESS_LOOPBACK_BUILD,
     ProcessLoopbackUnsupportedError,
 )
 from dualsense_bridge.core.game_detector import ForegroundProcess, GameMetadata
+from dualsense_bridge.protocol.reports import OutputCommand
+from dualsense_bridge.protocol.triggers import TriggerEffect
 
 AutoFollowMatchMode = Literal["catalog_games", "all_non_ignored"]
 AutoFollowAction = Literal["noop", "attach", "fallback_system"]
@@ -74,7 +78,7 @@ IGNORED_NON_GAME_EXES: frozenset[str] = frozenset(
 
 
 class _SnapProcEntry32W(ctypes.Structure):
-    """Win32 PROCESSENTRY32W for zero-OpenProcess PPL-safe PID liveness verification."""
+    """Win32 PROCESSENTRY32W for pure Toolhelp32 PPL-safe PID liveness verification."""
 
     _fields_ = [
         ("dwSize", wintypes.DWORD),
@@ -168,7 +172,7 @@ class AutoFollowDecision:
 
 
 def is_win32_pid_alive(pid: int) -> bool:
-    """Return True if numeric PID exists in Win32 Toolhelp32 snapshot (PPL-safe, no OpenProcess)."""
+    """Return True if numeric PID exists in Win32 Toolhelp32 snapshot (PPL-safe, handle-free)."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if sys.platform != "win32":
@@ -236,6 +240,49 @@ class ProcessLoopbackAutoFollower:
         self._pending_exe: str = ""
         self._pending_since: float | None = None
         self._last_reason: str = "idle"
+        self._denied_pids: dict[int, float] = {}
+        self._extra_ignored_fn: Callable[[], Collection[str]] | None = None
+
+    def set_ignored_exes_provider(self, fn: Callable[[], Collection[str]] | None) -> None:
+        with self._lock:
+            self._extra_ignored_fn = fn
+
+    def mark_pid_access_denied(self, pid: int | None, *, now: float | None = None) -> None:
+        """Record a PPL/E_ACCESSDENIED PID so Auto-Follow never storms retries against it."""
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return
+        ts = _req_now(now)
+        with self._lock:
+            if len(self._denied_pids) >= 256:
+                oldest = min(self._denied_pids, key=lambda k: self._denied_pids[k])
+                del self._denied_pids[oldest]
+            self._denied_pids[pid] = ts
+            if self._attached_pid == pid:
+                self._attached_pid = None
+                self._attached_exe = ""
+            if self._pending_pid == pid:
+                self._clear_pending_locked()
+            self._last_reason = "ppl_access_denied"
+
+    def is_pid_denied(self, pid: int, *, now: float | None = None) -> bool:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return False
+        ts = _req_now(now)
+        with self._lock:
+            recorded = self._denied_pids.get(pid)
+            if recorded is None:
+                return False
+            if (ts - recorded) > 300.0:
+                del self._denied_pids[pid]
+                return False
+            return True
+
+    def sync_external_attach(self, pid: int | None, exe: str = "") -> None:
+        """Sync attached PID state when coordinated externally (single F7 arbiter)."""
+        with self._lock:
+            self._attached_pid = pid
+            self._attached_exe = exe.strip().lower() if pid is not None else ""
+            self._clear_pending_locked()
 
     @property
     def enabled(self) -> bool:
@@ -330,13 +377,22 @@ class ProcessLoopbackAutoFollower:
             self._last_reason = "manual_pin" if target_pid is not None else "manual_cleared"
 
     def _is_candidate_eligible_locked(
-        self, fg: ForegroundProcess | None, matched_game: GameMetadata | None
+        self, fg: ForegroundProcess | None, matched_game: GameMetadata | None, *, now: float
     ) -> tuple[int, str] | None:
         if fg is None or fg.pid <= 0:
             return None
+        denied_ts = self._denied_pids.get(fg.pid)
+        if denied_ts is not None:
+            if (now - denied_ts) <= 300.0:
+                return None
+            del self._denied_pids[fg.pid]
         exe = fg.exe_name.strip().lower()
         if not exe or exe in IGNORED_NON_GAME_EXES:
             return None
+        if self._extra_ignored_fn is not None:
+            with contextlib.suppress(Exception):
+                if exe in {str(x).strip().lower() for x in self._extra_ignored_fn()}:
+                    return None
         if self._config.match_mode == "catalog_games" and matched_game is None:
             return None
         return fg.pid, exe
@@ -407,7 +463,7 @@ class ProcessLoopbackAutoFollower:
                 return AutoFollowDecision("noop", reason="yield_active")
             if (exited := self._check_exited_locked(commit=commit)) is not None:
                 return exited
-            cand = self._is_candidate_eligible_locked(fg, matched_game)
+            cand = self._is_candidate_eligible_locked(fg, matched_game, now=ts)
             if cand is None:
                 return self._handle_ineligible_locked(commit=commit)
             pid, exe = cand
@@ -444,6 +500,7 @@ class ProcessLoopbackAutoFollower:
                 "auto_follow_attached_pid": self._attached_pid,
                 "auto_follow_attached_exe": self._attached_exe,
                 "auto_follow_reason": self._last_reason,
+                "auto_follow_denied_pids": sorted(self._denied_pids),
                 "auto_follow_config": self._config.to_dict(),
             }
 
@@ -457,11 +514,18 @@ class _FollowEngineHost(Protocol):
     _audio: Any
     _live_haptics: Any
     _haptics_baseline: Any
+    _transport: Any
+    _explicit_mock: bool
+    _flush_lock: threading.Lock
+    _probe_in_flight: bool
+    _last_discovery_monotonic: float
 
     @property
     def is_mock(self) -> bool: ...
     @property
     def effective_connection_mode(self) -> Any: ...
+    def _flush_output_safe(self, *, now: float | None = None, note: str = "") -> bytes: ...
+    def _record_yield_wiretap(self, *, now: float | None = None) -> None: ...
 
 
 class _MockProcessLoopbackCapture(MockLoopbackCapture):
@@ -472,6 +536,84 @@ class _MockProcessLoopbackCapture(MockLoopbackCapture):
     @property
     def endpoint_name(self) -> str:
         return self._proc_label
+
+
+def require_int_range(name: str, val: object, lo: int, hi: int | None = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+        raise ValueError(f"{name} must be an int >= {lo}, got {val!r}")
+    if hi is not None and val > hi:
+        raise ValueError(f"{name} must be <= {hi}, got {val!r}")
+    return val
+
+
+def resolve_os_build(os_build: int | None, platform: str) -> int:
+    if os_build is not None:
+        return require_int_range("os_build", os_build, 0)
+    if platform == "win32" and callable(getver := getattr(sys, "getwindowsversion", None)):
+        return int(getver().build)
+    return 0
+
+
+class TrackedProcessCapture:
+    """Wrapper tracking process loopback errors & PPL E_ACCESSDENIED fallback."""
+
+    def __init__(
+        self,
+        inner: CaptureSource,
+        gen: int,
+        set_err: Callable[[int, str | None], None],
+        scrub_fn: Callable[[BaseException], str],
+        on_denied: Callable[[int], None] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._gen = gen
+        self._set_err = set_err
+        self._scrub = scrub_fn
+        self._on_denied = on_denied
+
+    @property
+    def endpoint_name(self) -> str:
+        return self._inner.endpoint_name
+
+    def _call(self, fn: Callable[[], Any]) -> Any:
+        try:
+            return fn()
+        except Exception as exc:
+            self._set_err(self._gen, self._scrub(exc))
+            if self._on_denied is not None and is_access_denied_error(exc):
+                self._on_denied(self._gen)
+            raise
+
+    def open(self) -> None:
+        self._call(self._inner.open)
+        self._set_err(self._gen, None)
+
+    def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = self._call(
+            lambda: self._inner.read_stereo_frames(timeout_ms)
+        )
+        return out
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def is_access_denied_error(exc: BaseException) -> bool:
+    """Return True if an exception indicates Win32/COM E_ACCESSDENIED (0x80070005 / PPL)."""
+    if isinstance(exc, PermissionError):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if winerr in (5, -2147024891, 0x80070005):
+        return True
+    msg = str(exc).lower()
+    return "0x80070005" in msg or "e_accessdenied" in msg or "access denied" in msg
+
+
+def _sync_chains_f7_pid(host: Any, pid: int | None) -> None:
+    chains = getattr(host, "_auto_chains", None)
+    if chains is not None and hasattr(chains, "sync_f7_pid"):
+        with contextlib.suppress(Exception):
+            chains.sync_f7_pid(pid)
 
 
 def _apply_auto_follow_step(
@@ -497,10 +639,53 @@ def _apply_auto_follow_step(
         af.rollback_pending("apply_failed")
         return
     af.commit_decision(dec)
+    _sync_chains_f7_pid(host, target_pid)
+
+
+def _probe_foreground_snapshot(
+    detector: Any,
+) -> tuple[ForegroundProcess | None, str | None, GameMetadata | None]:
+    detect_proc = getattr(detector, "detect_active_game_process", None)
+    if callable(detect_proc):
+        fg, game = detect_proc()
+        return fg, (fg.exe_name if fg is not None else None), game
+    exe, game = detector.detect_active_game()
+    return None, exe, game
+
+
+def _apply_foreground_snapshot(
+    host: _FollowEngineHost,
+    fg: ForegroundProcess | None,
+    exe: str | None,
+    game: GameMetadata | None,
+    *,
+    need_profile: bool,
+    need_follow: bool,
+    now: float | None,
+    defer_speaker_mute: bool,
+) -> tuple[bool, bool]:
+    changed, needs_mute = False, False
+    if need_profile:
+        changed, needs_mute = host._policy.sync_foreground_game(
+            exe, game, connection_mode=host.effective_connection_mode,
+            now=now, defer_speaker_mute=defer_speaker_mute,
+        )
+        if changed:
+            _sync_game_profile_haptics(host, game)
+    if need_follow:
+        _apply_auto_follow_step(host, fg, game, now=now)
+    return changed, needs_mute
 
 
 class _ProcessFollowEngineMixin:
     """Engine mixin connecting GameDetector foreground PID polling to F7 Auto-Follow."""
+
+    def _need_game_poll(self: _FollowEngineHost) -> tuple[bool, bool]:
+        need_profile = bool(self._policy.auto_profile_enabled)
+        need_follow = bool(
+            self._fw3._process_loopback_supported and self._fw3._auto_follow.enabled
+        )
+        return need_profile, need_follow
 
     def _poll_game_and_auto_follow(
         self: _FollowEngineHost,
@@ -511,30 +696,89 @@ class _ProcessFollowEngineMixin:
     ) -> tuple[bool, bool]:
         if not poll_game:
             return False, False
-        need_profile = bool(self._policy.auto_profile_enabled)
-        need_follow = bool(
-            self._fw3._process_loopback_supported and self._fw3._auto_follow.enabled
-        )
+        need_profile, need_follow = _ProcessFollowEngineMixin._need_game_poll(self)
         if not need_profile and not need_follow:
             return False, False
-        fg: ForegroundProcess | None = None
-        detect_proc = getattr(self._detector, "detect_active_game_process", None)
-        if callable(detect_proc):
-            fg, game = detect_proc()
-            exe: str | None = fg.exe_name if fg is not None else None
+        fg, exe, game = _probe_foreground_snapshot(self._detector)
+        return _apply_foreground_snapshot(
+            self, fg, exe, game, need_profile=need_profile, need_follow=need_follow,
+            now=now, defer_speaker_mute=defer_speaker_mute,
+        )
+
+    async def _poll_game_step_async(
+        self: _FollowEngineHost, *, now: float | None = None, defer_speaker_mute: bool = True
+    ) -> tuple[bool, bool]:
+        """Single-flight coalesced asyncio.to_thread foreground probe (zero loop stall)."""
+        need_profile, need_follow = _ProcessFollowEngineMixin._need_game_poll(self)
+        if not need_profile and not need_follow:
+            return False, False
+        if getattr(self, "_probe_in_flight", False):
+            return False, False
+        self._probe_in_flight = True
+        try:
+            fg, exe, game = await asyncio.to_thread(_probe_foreground_snapshot, self._detector)
+        finally:
+            self._probe_in_flight = False
+        return _apply_foreground_snapshot(
+            self, fg, exe, game, need_profile=need_profile, need_follow=need_follow,
+            now=now, defer_speaker_mute=defer_speaker_mute,
+        )
+
+    def set_manual_pause(
+        self: _FollowEngineHost, paused: bool, *, now: float | None = None
+    ) -> dict[str, Any]:
+        """Toggle manual bridge pause (disarms 0x05, yields HID, pauses Live Haptics)."""
+        def _disarm() -> None:
+            tx = self._transport
+            if getattr(tx, "is_connected", False) and not self._policy.yield_active:
+                off = TriggerEffect(mode="off")
+                with self._flush_lock, contextlib.suppress(OSError, RuntimeError):
+                    tx.send_output(OutputCommand(left_trigger=off, right_trigger=off))
+
+        self._policy.set_manual_pause(
+            paused, connection_mode=self.effective_connection_mode, now=now, disarm_cb=_disarm,
+        )
+        if self._policy.yield_active:
+            self._record_yield_wiretap(now=now)
         else:
-            exe, game = self._detector.detect_active_game()
-        changed, needs_mute = False, False
-        if need_profile:
-            changed, needs_mute = self._policy.sync_foreground_game(
-                exe, game, connection_mode=self.effective_connection_mode,
-                now=now, defer_speaker_mute=defer_speaker_mute,
-            )
-            if changed:
-                _sync_game_profile_haptics(self, game)
-        if need_follow:
-            _apply_auto_follow_step(self, fg, game, now=now)
-        return changed, needs_mute
+            self._flush_output_safe(now=now, note="manual_resume")
+        return {
+            "manual_pause": self._policy.manual_pause,
+            "yield_active": self._policy.yield_active,
+            "yield_reason": self._policy.yield_reason,
+        }
+
+    def set_explicit_mock(self: _FollowEngineHost, enabled: bool) -> dict[str, Any]:
+        """Toggle unified Demo-Mock mode cleanly when running on Mock transport."""
+        flag = _req_bool("enabled", enabled)
+        if not self.is_mock:
+            raise RuntimeError("Mock mode toggle requires Mock transport (hardware connected)")
+        self._explicit_mock = flag
+        chains = getattr(self, "_auto_chains", None)
+        if flag:
+            if chains is not None and hasattr(chains, "stop_watchers"):
+                chains.stop_watchers()
+        else:
+            self._last_discovery_monotonic = 0.0
+            if chains is not None and hasattr(chains, "start_watchers"):
+                chains.start_watchers()
+        return {"is_mock": self.is_mock, "explicit_mock": self._explicit_mock}
+
+    def get_easy_prefs_store(self: _FollowEngineHost) -> Any:
+        """Return the canonical EasyPrefsStore bound to this engine (shared path & lock)."""
+        from dualsense_bridge.core._runtime._easy_prefs import EasyPrefsStore
+        from dualsense_bridge.paths import default_profiles_dir
+
+        chains = getattr(self, "_auto_chains", None)
+        if chains is not None and hasattr(chains, "_prefs_store"):
+            return chains._prefs_store()
+        prof_store = getattr(self, "_profiles", None)
+        pdir = getattr(prof_store, "_dir", None)
+        if isinstance(pdir, pathlib.Path):
+            with contextlib.suppress(OSError):
+                if pdir.resolve() != default_profiles_dir().resolve():
+                    return EasyPrefsStore(pdir.parent / "easy_prefs.json")
+        return EasyPrefsStore()
 
     def _sync_profile_haptics_dsp(self: _FollowEngineHost, profile: Any) -> None:
         override = getattr(profile, "haptics_dsp", None)

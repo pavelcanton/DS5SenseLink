@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import ctypes
 import json
 import os
 import pathlib
@@ -726,16 +725,20 @@ def _make_fake_win32_libs(image_path: str) -> tuple[Any, Any]:
         pid_ptr._obj.value = 1234
         return 1
 
-    def _query_name(_h: int, _f: int, buf: ctypes.Array[ctypes.c_wchar], _sz: Any) -> int:
-        buf.value = image_path
+    exe_name = pathlib.PureWindowsPath(image_path).name
+
+    def _first(_snap: int, entry_ptr: Any) -> int:
+        entry_ptr._obj.th32ProcessID = 1234
+        entry_ptr._obj.szExeFile = exe_name
         return 1
 
     user32 = types.SimpleNamespace(
         GetForegroundWindow=lambda: 42, GetWindowThreadProcessId=_get_pid
     )
     kernel32 = types.SimpleNamespace(
-        OpenProcess=lambda _a, _i, _p: 99,
-        QueryFullProcessImageNameW=_query_name,
+        CreateToolhelp32Snapshot=lambda _f, _p: 99,
+        Process32FirstW=_first,
+        Process32NextW=lambda _s, _e: 0,
         CloseHandle=lambda _h: 1,
     )
     return user32, kernel32

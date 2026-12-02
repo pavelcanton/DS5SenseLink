@@ -576,11 +576,8 @@ def _verify_failover_and_metadata_guard(err_code: int, monkeypatch: pytest.Monke
     assert chosen.device_info.path == d_good.path and chosen.is_connected
     chosen.close()
     tx_s, _ = _open_usb()
-    def _stale_meta() -> dict[str, str]:
-        tx_s.close()
-        return {"mac_address": "AA:BB:CC:DD:EE:FF"}
-    monkeypatch.setattr(tx_s, "_parse_metadata_updates", _stale_meta)
-    tx_s._query_device_metadata()
+    assert not hasattr(tx_s, "_query_device_metadata")
+    tx_s.close()
     assert tx_s.device_info.mac_address == ""
 @pytest.mark.unit
 @pytest.mark.parametrize("err_code", [6, 55, 433, 1167, 31, 5])
@@ -1320,14 +1317,14 @@ def test_v4_zero_pii_error_sanitizer_and_device_info_control_char_hardening() ->
             ("BTHLE", "001122334455", "ffeeddccbbaa"),
         ),
         (
-            OSError(r"Cannot load C:\Users\Will\Downloads\hid.dll"),
+            OSError(r"Cannot load C:\Users\Alice\Downloads\hid.dll"),
             None,
-            (r"C:\Users", "Will", "hid.dll"),
+            (r"C:\Users", "Alice", "hid.dll"),
         ),
         (
-            OSError(r"Cannot open \\fileserver\share\Will\hid.dll"),
+            OSError(r"Cannot open \\fileserver\share\Alice\hid.dll"),
             None,
-            ("fileserver", "Will"),
+            ("fileserver", "Alice"),
         ),
         (
             OSError(r"NT open failed on \??\HID#VID_054C&PID_0CE6#1234"),

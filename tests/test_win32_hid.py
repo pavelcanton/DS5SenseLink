@@ -1396,14 +1396,14 @@ class TestWin32CapsBtFeatureAndDisconnects:
         assert tx_bt.device_info.mac_address == ""
         assert tx_bt.device_info.firmware_version == ""
 
-        # Wrong report ID inside valid CRC triggers ValueError skip paths in _query_device_metadata
+        # Wrong report ID inside valid CRC triggers ValueError skip paths in _collect_open_metadata
         wrong_09 = bytearray(16)
         wrong_09[0] = 0x77
         k32_bt.feature_responses[0x09] = _oracle_sign_bt(0xA3, wrong_09)
         wrong_20 = bytearray(60)
         wrong_20[0] = 0x77
         k32_bt.feature_responses[0x20] = _oracle_sign_bt(0xA3, wrong_20)
-        tx_bt._query_device_metadata()
+        tx_bt.open()
         assert tx_bt.device_info.mac_address == "" and tx_bt.device_info.firmware_version == ""
         tx_bt.close()
 
@@ -1601,11 +1601,14 @@ class TestWin32CapsBtFeatureAndDisconnects:
             assert tx_b.read_input() is None
 
         # prime_bt_audio -> 142B 0x32 padded to 547B, seq=1, sized state 0x90 0x3F
+        from dualsense_bridge.protocol.constants import AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS
+
         primed = tx_b.prime_bt_audio()
         assert len(primed) == 142 and primed[0] == 0x32 and primed[1] == 0x10
         assert len(k32_b.written_buffers[-1]) == 547
         assert _oracle_verify_bt(0xA2, primed) is True
-        assert primed[2:4] == bytes([0x90, 0x3F]) and primed[11] == 0x00
+        assert primed[2:4] == bytes([0x90, 0x3F])
+        assert primed[11] == AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS
 
         # 20 consecutive BT haptics frames verify seq nibble wrap and pkt counter 0..19
         with pytest.raises(ValueError, match="64 bytes"):
@@ -3107,7 +3110,7 @@ class TestWave1Win32AndMockHardening:
             def open(self) -> None:
                 raise OSError(
                     f"denied on {raw_path} BTHENUM\\Dev_A1B2C3D4E5F6\\7 "
-                    r"C:\Users\Will\hid.dll \\srv\share\a.dll \??\USB#1 "
+                    r"C:\Users\Alice\hid.dll \\srv\share\a.dll \??\USB#1 "
                     "link_11:22:33:44:55:66_x secret-ser-999 \x1b[31m"
                 )
 

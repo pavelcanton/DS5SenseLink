@@ -7,7 +7,6 @@ import functools
 import itertools
 import logging
 import math
-import re
 import sys
 import threading
 import time
@@ -16,8 +15,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol, cast
 
 from dualsense_bridge.core._runtime import _easy_preset as _ep
-from dualsense_bridge.core._runtime._pii import scrub_local_identity
-from dualsense_bridge.doctor import scrub_pii_text
+from dualsense_bridge.core._runtime import _tray_icon as _ti
 from dualsense_bridge.protocol.reports import BatteryStatus
 from dualsense_bridge.transport.base import ConnectionMode
 
@@ -26,37 +24,28 @@ AUTOSTART_REG_PATH, AUTOSTART_VALUE_NAME = _ep.AUTOSTART_REG_PATH, _ep.AUTOSTART
 build_autostart_command, get_autostart_enabled, set_autostart_enabled = (
     _ep.build_autostart_command, _ep.get_autostart_enabled, _ep.set_autostart_enabled)
 WM_NULL, WM_DESTROY, WM_CLOSE, WM_CONTEXTMENU = 0x0000, 0x0002, 0x0010, 0x007B
-WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_APP = 0x0203, 0x0205, 0x8000
+WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_APP = 0x0202, 0x0203, 0x0205, 0x8000
 WM_TRAY_CALLBACK, WM_TRAY_UPDATE, WM_TRAY_NOTIFY = WM_APP + 1, WM_APP + 2, WM_APP + 3
-NIM_ADD, NIM_MODIFY, NIM_DELETE, NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0, 1, 2, 1, 2, 4, 0x10
+NIM_ADD, NIM_MODIFY, NIM_DELETE, NIM_SETVERSION = 0, 1, 2, 4
+NOTIFYICON_VERSION_4 = 4
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 1, 2, 4, 0x10
 NIIF_INFO, NIIF_WARNING, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME = 0x01, 0x02, 0x10, 0x80
 NIN_BALLOONUSERCLICK, MAX_INFO_TITLE_UTF16_UNITS, MAX_INFO_BODY_UTF16_UNITS = 0x0405, 63, 255
 WS_EX_TOOLWINDOW, IDI_APPLICATION, MAX_TOOLTIP_UTF16_UNITS = 0x00000080, 32512, 127
 HWND_MESSAGE: ctypes.c_void_p = ctypes.c_void_p(-3)
-MF_STRING, MF_GRAYED, MF_CHECKED, MF_SEPARATOR = 0x0000, 0x0001, 0x0008, 0x0800
-TPM_RIGHTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, _TPM_FLAGS = 0x0002, 0x0080, 0x0100, 0x0182
-MENU_OPEN_UI, MENU_TOGGLE_LIVE_HAPTICS, MENU_TOGGLE_ECO, MENU_DISCONNECT_BT, MENU_QUIT = (
-    1001, 1002, 1003, 1004, 1005)
-_MENU_ATTRS = {1001: "on_open_ui", 1002: "on_toggle_live_haptics", 1003: "on_toggle_eco",
-               1004: "on_disconnect_bt", 1005: "on_quit"}
-_CLASS_SEQ, _SEG = itertools.count(1), r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
-_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_CTRL_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]")
+MF_STRING, MF_GRAYED, MF_CHECKED, MF_POPUP, MF_SEPARATOR = 0x0000, 0x0001, 0x0008, 0x0010, 0x0800
+TPM_RIGHTBUTTON, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD = 0x0002, 0x0020, 0x0080, 0x0100
+_TPM_FLAGS = _ti.TPM_TRAY_FLAGS
+MENU_OPEN_UI, MENU_TOGGLE_LIVE_HAPTICS, MENU_TOGGLE_ECO = (
+    _ti.MENU_OPEN_UI, _ti.MENU_TOGGLE_LIVE_HAPTICS, _ti.MENU_TOGGLE_ECO)
+MENU_DISCONNECT_BT, MENU_QUIT = _ti.MENU_DISCONNECT_BT, _ti.MENU_QUIT
+MENU_OPEN_PRO, MENU_TOGGLE_PAUSE = _ti.MENU_OPEN_PRO, _ti.MENU_TOGGLE_PAUSE
+MENU_COPY_DOCTOR_MD = _ti.MENU_COPY_DOCTOR_MD
+_LCLICK_DEBOUNCE_S = 0.30
+_CLASS_SEQ = itertools.count(1)
+_CTRL_RE = _ti._CTRL_RE
+_truncate_utf16, _scrub_tray_text = _ti.truncate_utf16, _ti.scrub_tray_text
 _VALID_BAT = frozenset({"discharging", "charging", "full", "error", "unknown"})
-_OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_SER_RE = re.compile(
-    r"(?i)(?:file://[^\s\"'<>|,;)]+|(?<![a-z0-9])(?:serial(?:[_ -]?(?:no|num|number))?|s/n|sn)"
-    r"\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?)")
-_EXTRA_PII_RE = re.compile("|".join((
-    r"(?<![a-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s\"'<>|,;)]+",
-    rf'["\']?<path>["\']?|(?:(?<![a-z0-9_])~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]{_SEG}*[^\s]*',
-    rf"(?<![a-z0-9_\\])\\{{1,2}}{_SEG}+[^\s]*|(?<![a-z0-9_])/{_SEG}+[^\s]*",
-    rf"(?<![a-z0-9])[a-z]:(?:[\\/]|(?=\S)){_SEG}*[^\s]*",
-    rf"(?<![0-9])(?<![0-9]\.)(?:{_OCT}\.){{3}}{_OCT}(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])",
-    r"(?<![0-9a-f])(?:(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}|"
-    r"[0-9a-f]{12})(?![0-9a-f])",
-    r"(?<![a-z0-9])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}(?![a-z0-9])")), re.I)
 _U32, _U16, _I32, _VP = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_int32, ctypes.c_void_p
 _WS, _WP, _LP = ctypes.c_wchar_p, ctypes.c_size_t, ctypes.c_ssize_t
 WNDPROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(_LP, _VP, _U32, _WP, _LP)
@@ -82,9 +71,16 @@ class NOTIFYICONDATAW(ctypes.Structure):
 @dataclass(frozen=True, slots=True)
 class TrayCallbacks:
     on_open_ui: Callable[[], None] | None = None
+    on_open_pro: Callable[[], None] | None = None
+    on_select_easy_preset: Callable[[str], None] | None = None
+    on_toggle_pause: Callable[[], None] | None = None
     on_toggle_live_haptics: Callable[[], None] | None = None
     on_toggle_eco: Callable[[], None] | None = None
     on_disconnect_bt: Callable[[], None] | None = None
+    on_copy_doctor_md: Callable[[], None] | None = None
+    on_open_windows_sound: Callable[[], None] | None = None
+    on_open_windows_bt: Callable[[], None] | None = None
+    on_open_windows_startup: Callable[[], None] | None = None
     on_quit: Callable[[], None] | None = None
     on_balloon_click: Callable[[], None] | None = None
 @dataclass(frozen=True, slots=True)
@@ -96,6 +92,12 @@ class TrayState:
     active_label: str = "Default"
     live_haptics_running: bool = False
     eco_active: bool = False
+    auto_eco_enabled: bool = True
+    manual_pause: bool = False
+    easy_preset: str = "auto"
+    yield_active: bool = False
+    dock_sleep_active: bool = False
+    low_battery: bool = False
 def _req_timeout(name: str, val: object) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{name} must be finite numeric, got {type(val).__name__}")
@@ -111,29 +113,18 @@ def _safe_call(label: str, fn: Callable[..., Any] | None, *args: Any) -> None:
             fn(*args)
         except Exception as exc:
             logger.warning("Tray operation %s failed (%s)", label, type(exc).__name__)
-def _truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
-    budget, used, out, fit = max(0, max_units - 3), 0, list[str](), list[str]()
-    for ch in text:
-        used += 2 if ord(ch) > 0xFFFF else 1
-        if used > max_units:
-            return "".join(fit) + ("..." if max_units >= 3 else "")
-        out.append(ch)
-        if used <= budget:
-            fit.append(ch)
-    return "".join(out)
-def _scrub_tray_text(raw: str, max_units: int) -> str:
-    clean = _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", raw)))
-    return _truncate_utf16(" ".join(
-        scrub_local_identity(_EXTRA_PII_RE.sub("", scrub_pii_text(clean)), "").split()), max_units)
 def format_tray_tooltip(state: TrayState) -> str:
     label = _scrub_tray_text(state.active_label, MAX_TOOLTIP_UTF16_UNITS) or "Default"
     if not state.connected:
-        return _truncate_utf16(f"DualSense Bridge | Disconnected | {label}")
+        return _truncate_utf16(f"DualSense Bridge | Не подключён | {label}")
     mode = {"usb": "USB", "bluetooth": "BT", "bt": "BT", "mock": "Mock"}.get(
         str(state.connection_mode).strip().lower(), "Mock")
-    bstat = state.battery_status if state.battery_status in _VALID_BAT else "unknown"
-    tags = [f"DualSense Bridge | {mode} {max(0, min(100, int(state.battery_percent)))}% ({bstat})",
-            label] + ["Haptics"] * state.live_haptics_running + ["Eco"] * state.eco_active
+    bstat = _ti.format_battery_status_ru(
+        state.battery_status if state.battery_status in _VALID_BAT else "unknown")
+    tags = (
+        [f"DualSense Bridge | {mode} {max(0, min(100, int(state.battery_percent)))}% ({bstat})",
+         label] + ["Хаптика"] * state.live_haptics_running + ["Эко"] * state.eco_active
+        + ["Пауза"] * state.manual_pause)
     return _truncate_utf16(" | ".join(tags))
 class TrayBackend(Protocol):
     def initialize(
@@ -188,26 +179,31 @@ def _get_win32_tray_libs() -> Win32TrayLibs:
         ("PostMessageW", [_VP, _U32, _WP, _LP], i32), ("LoadIconW", [_VP, _VP], _VP),
         ("RegisterWindowMessageW", [_WS], _U32), ("CreatePopupMenu", [], _VP),
         ("AppendMenuW", [_VP, _U32, _WP, _WS], i32), ("SetForegroundWindow", [_VP], i32),
+        ("SetMenuDefaultItem", [_VP, _U32, _U32], i32), ("DestroyIcon", [_VP], i32),
+        ("CreateIconFromResourceEx", [_VP, _U32, i32, _U32, i32, i32, _U32], _VP),
         ("TrackPopupMenuEx", [_VP, _U32, i32, i32, _VP, _VP], i32)):
         fn = getattr(u32, name)
         fn.argtypes, fn.restype = args, res
     s32.Shell_NotifyIconW.argtypes, s32.Shell_NotifyIconW.restype = [_U32, pnid], i32
+    s32.ExtractIconExW.argtypes = [_WS, i32, ptr(_VP), ptr(_VP), _U32]
+    s32.ExtractIconExW.restype = _U32
     k32.GetModuleHandleW.argtypes, k32.GetModuleHandleW.restype = [_WS], _VP
     return Win32TrayLibs(u32, s32, k32)
 class Win32TrayBackend:
     def __init__(self, *, libs: Win32TrayLibs | None = None, icon_id: int = 1) -> None:
         self._injected_libs, self._libs, self._icon_id = libs, libs, icon_id
-        self._io_lock = threading.Lock()
+        self._io_lock, self._icon_cache = threading.Lock(), _ti.TrayIconCache()
         self._class_name = f"DualSenseBridgeTray_{next(_CLASS_SEQ)}"
         self._hinstance = self._hwnd = self._hicon = self._wndproc_ref = cast(Any, None)
         self._class_registered, self._icon_added, self._taskbar_created_msg = False, False, 0
         self._callbacks, self._state_getter = TrayCallbacks(), cast(_StateGetter, TrayState)
         self._pending_notify: tuple[str, str, int] | None = None
+        self._last_lclick_ts = 0.0
     def _build_nid(self, tooltip: str = "", *, hwnd: Any = None) -> NOTIFYICONDATAW:
         return NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW),
             hWnd=self._hwnd if hwnd is None else hwnd, uID=self._icon_id,
             uFlags=NIF_MESSAGE | NIF_ICON | NIF_TIP, uCallbackMessage=WM_TRAY_CALLBACK,
-            hIcon=self._hicon,
+            hIcon=self._hicon, uVersion=NOTIFYICON_VERSION_4,
             szTip=_truncate_utf16(_CTRL_RE.sub("", tooltip), MAX_TOOLTIP_UTF16_UNITS))
     def _init_win32(self, libs: Win32TrayLibs, state: TrayState) -> bool:
         u32, byref = libs.user32, ctypes.byref
@@ -225,9 +221,11 @@ class Win32TrayBackend:
             return False
         with self._io_lock:
             self._hwnd = hwnd
-        self._hicon = u32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
-        added = bool(libs.shell32.Shell_NotifyIconW(
-            NIM_ADD, byref(self._build_nid(format_tray_tooltip(state), hwnd=hwnd))))
+        self._hicon = self._icon_cache.get_icon(libs, _ti.resolve_tray_visual_status(state))
+        nid = self._build_nid(format_tray_tooltip(state), hwnd=hwnd)
+        added = bool(libs.shell32.Shell_NotifyIconW(NIM_ADD, byref(nid)))
+        if added:
+            libs.shell32.Shell_NotifyIconW(NIM_SETVERSION, byref(nid))
         with self._io_lock:
             self._icon_added = added
         return added
@@ -247,13 +245,19 @@ class Win32TrayBackend:
         finally:
             if libs is not None and not ok:
                 self.cleanup()
+    def _on_tray_left_click(self) -> None:
+        now = time.monotonic()
+        if (now - self._last_lclick_ts) >= _LCLICK_DEBOUNCE_S:
+            self._last_lclick_ts = now
+            _safe_call("on_open_ui", self._callbacks.on_open_ui)
     def _handle_tray_msg(self, libs: Win32TrayLibs, msg: int, lparam: int) -> bool:
         if msg == WM_TRAY_CALLBACK:
             ev = int(lparam) & 0xFFFF
-            if ev in (WM_LBUTTONDBLCLK, NIN_BALLOONUSERCLICK):
-                cb = (self._callbacks.on_open_ui if ev == WM_LBUTTONDBLCLK
-                      else (self._callbacks.on_balloon_click or self._callbacks.on_open_ui))
-                _safe_call("on_open_ui" if ev == WM_LBUTTONDBLCLK else "on_balloon_click", cb)
+            if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                self._on_tray_left_click()
+            elif ev == NIN_BALLOONUSERCLICK:
+                _safe_call("on_balloon_click",
+                           self._callbacks.on_balloon_click or self._callbacks.on_open_ui)
             elif ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
                 self._show_context_menu()
             return True
@@ -273,10 +277,14 @@ class Win32TrayBackend:
             with self._io_lock:
                 hwnd, active = self._hwnd, self._icon_added
             if hwnd and (readd or active):
-                nid = self._build_nid(format_tray_tooltip(self._state_getter()), hwnd=hwnd)
+                cur = self._state_getter()
+                self._hicon = self._icon_cache.get_icon(libs, _ti.resolve_tray_visual_status(cur))
+                nid = self._build_nid(format_tray_tooltip(cur), hwnd=hwnd)
                 ok = bool(libs.shell32.Shell_NotifyIconW(
                     NIM_ADD if readd else NIM_MODIFY, ctypes.byref(nid)))
                 if readd:
+                    if ok:
+                        libs.shell32.Shell_NotifyIconW(NIM_SETVERSION, ctypes.byref(nid))
                     with self._io_lock:
                         self._icon_added = ok
             return True
@@ -300,30 +308,10 @@ class Win32TrayBackend:
     def _show_context_menu(self) -> None:
         with self._io_lock:
             libs, hwnd = self._libs, self._hwnd
-        if libs is None or not hwnd:
-            return
-        st, cmd, pt, u32 = self._state_getter(), 0, POINT(), libs.user32
-        can_bt = st.connected and str(st.connection_mode).strip().lower() in ("bluetooth", "bt")
-        if not (hmenu := u32.CreatePopupMenu()):
-            return
-        try:
-            for fl, cid, lbl in (
-                (MF_STRING, MENU_OPEN_UI, "Open Workbench UI"),
-                (MF_CHECKED * st.live_haptics_running, MENU_TOGGLE_LIVE_HAPTICS,
-                 "Toggle Live Haptics"),
-                (MF_CHECKED * st.eco_active, MENU_TOGGLE_ECO, "Toggle Eco Mode"),
-                (MF_STRING if can_bt else MF_GRAYED, MENU_DISCONNECT_BT, "Disconnect Bluetooth"),
-                (MF_SEPARATOR, 0, None), (MF_STRING, MENU_QUIT, "Quit")):
-                u32.AppendMenuW(hmenu, fl, cid, lbl)
-            u32.GetCursorPos(ctypes.byref(pt))
-            u32.SetForegroundWindow(hwnd)
-            cmd = int(u32.TrackPopupMenuEx(hmenu, _TPM_FLAGS, pt.x, pt.y, hwnd, None))
-            u32.PostMessageW(hwnd, WM_NULL, 0, 0)
-        finally:
-            u32.DestroyMenu(hmenu)
-        if attr := _MENU_ATTRS.get(cmd):
-            _safe_call(attr, getattr(self._callbacks, attr)
-                       if can_bt or cmd != MENU_DISCONNECT_BT else None)
+        if libs is not None and hwnd:
+            _ti.show_tray_context_menu(
+                libs.user32, hwnd, POINT(), self._state_getter(), self._callbacks,
+                safe_call=_safe_call)
     def run_message_loop(self) -> None:
         with self._io_lock:
             libs = self._libs
@@ -359,12 +347,14 @@ class Win32TrayBackend:
                 if icon_added and hwnd:
                     _safe_call("NIM_DELETE", libs.shell32.Shell_NotifyIconW, NIM_DELETE,
                                ctypes.byref(self._build_nid("", hwnd=hwnd)))
+                _safe_call("DestroyIcon", self._icon_cache.destroy_all, libs.user32)
                 if hwnd:
                     _safe_call("DestroyWindow", libs.user32.DestroyWindow, hwnd)
                 if cls_reg:
                     _safe_call("UnregisterClassW", libs.user32.UnregisterClassW,
                                self._class_name, hinst)
         finally:
+            self._hicon = None
             self._wndproc_ref = None
 class WindowsTrayController:
     def __init__(

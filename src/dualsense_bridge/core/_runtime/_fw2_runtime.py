@@ -5,12 +5,13 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
-from typing import Any, TypeVar
+from dataclasses import replace
+from typing import Any
 
+import dualsense_bridge.core.led_effects as _le
+import dualsense_bridge.core.power_guardian as _pg
 from dualsense_bridge.audio.endpoint_volume import AudioEndpointController
-from dualsense_bridge.core import led_effects as _le
-from dualsense_bridge.core import power_guardian as _pg
+from dualsense_bridge.core._runtime import _power_events as _pe
 from dualsense_bridge.core._runtime import _trigger_rules as _tr
 from dualsense_bridge.core.hardware_deck import HardwareControlDeck, HardwareDeckConfig
 from dualsense_bridge.core.health_bench import ControllerHealthBench, format_passport_markdown
@@ -20,56 +21,29 @@ from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.telemetry import dsu_server as _dsu
-from dualsense_bridge.transport.base import ConnectionMode, DeviceInfo
+from dualsense_bridge.transport.base import (
+    ConnectionMode,
+    DeviceInfo,
+    decode_device_board_revision,
+)
 
 logger = logging.getLogger(__name__)
 LowBatteryHeartbeatPulse = _tr.LowBatteryHeartbeatPulse
 _validate_level_opt = _tr._validate_level_opt
+_coerce_mute_led = _pe.coerce_mute_led
+_parse_imu_calibration_safe = _pe.parse_imu_calibration_safe
+_format_imu_sample = _pe.format_imu_sample
+_safe_call = _pe.safe_fw2_call
 _Dict = dict[str, Any]
 _Rgb = tuple[int, int, int]
 _OptCb = Callable[[], Any] | None
 _RawBuf = bytes | bytearray | memoryview | None
-_T = TypeVar("_T")
 _OFF_TRIGGER = TriggerEffect(mode="off")
 _DECK_ACTIONS = frozenset(
     {"toggle_mic_mute", "toggle_master_mute", "volume_up", "volume_down", "set_volume"})
-@dataclass(frozen=True, slots=True)
-class Fw2TickEffect:
-    needs_flush: bool
-    overlay_changed: bool
-    lightbar_emitted: bool
-    bt_disconnect_triggered: bool
+Fw2TickEffect = _pe.Fw2TickEffect
+_Overlays = _pe.Fw2Overlays
 _NO_EFFECT = Fw2TickEffect(False, False, False, False)
-@dataclass(slots=True)
-class _Overlays:
-    disarm: bool = False
-    eco: bool = False
-    eco_mpr_clear: bool = False
-    eco_mpr: int | None = None
-    eco_lb: LedBrightness | None = None
-    fuel: int | None = None
-    mute_led: MuteLedMode | None = None
-    rgb: _Rgb | None = None
-def _coerce_mute_led(raw: object) -> MuteLedMode | None:
-    return (raw if isinstance(raw, MuteLedMode)
-            else MuteLedMode(raw) if isinstance(raw, int) and not isinstance(raw, bool) else None)
-def _parse_imu_calibration_safe(raw: bytes | None, *, mode: ConnectionMode) -> _cal.ImuCalibration:
-    if raw is not None:
-        try:
-            return _cal.parse_feature_calibration(raw, verify_bt_crc=(mode == "bluetooth"))
-        except (TypeError, ValueError) as exc:
-            logger.debug("Feature 0x05 IMU calibration fallback (%s)", type(exc).__name__)
-    return _cal.DEFAULT_IMU_CALIBRATION
-def _format_imu_sample(s: _cal.CalibratedImuSample) -> _Dict:
-    return {"gyro_dps": [round(float(v), 3) for v in s.gyro_dps],
-            "accel_g": [round(float(v), 4) for v in s.accel_g],
-            "sensor_timestamp_us": int(s.sensor_timestamp_us), "calibrated": bool(s.calibrated)}
-def _safe_call(name: str, fn: Callable[..., _T], default: _T, *args: Any, **kw: Any) -> _T:
-    try:
-        return fn(*args, **kw)
-    except Exception as exc:
-        logger.debug("FW2 %s tick failed (%s)", name, type(exc).__name__)
-        return default
 class Fw2RuntimeCoordinator:
     """Thread-safe Layer 3 coordinator for FW2 runtime subsystems and output overlays."""
     def __init__(
@@ -85,6 +59,7 @@ class Fw2RuntimeCoordinator:
             audio_endpoint, config=hardware_deck_config,
             on_cycle_profile=on_cycle_profile, on_toggle_live_haptics=on_toggle_live_haptics)
         self._power_guardian = _pg.PowerGuardian(config=power_guardian_config)
+        self._dock_sleep, self._battery_alerts = _pe.DockSleepTracker(), _pe.BatteryAlertTracker()
         self._heartbeat = LowBatteryHeartbeatPulse()
         self._led_effects = DynamicLightbarController(config=led_effects_config)
         self._health_bench, self._bt_disconnect_ops = ControllerHealthBench(), bt_disconnect_ops
@@ -113,18 +88,22 @@ class Fw2RuntimeCoordinator:
     def clear_stop(self) -> None:
         with self._lock:
             self._stopping = False
+    @property
+    def dock_sleep_active(self) -> bool: return self._dock_sleep.is_active
     def on_enter_yield(self) -> None:
         self._hardware_deck.reset()
         self._power_guardian.reset()
+        self._dock_sleep.reset()
         self._heartbeat.reset()
         self._led_effects.clear_flash()
         with self._lock:
             ov = self._ov
             ov.disarm, ov.mute_led, ov.eco_mpr_clear = False, None, ov.eco_mpr_clear or ov.eco
-            ov.eco, ov.eco_mpr, ov.eco_lb = False, None, None
+            ov.eco, ov.eco_mpr, ov.eco_lb, ov.dock_sleep = False, None, None, False
     def on_transport_reset(self, *, raw_imu_calibration: bytes | None,
                            connection_mode: ConnectionMode, connected: bool) -> None:
         self.on_enter_yield()
+        self._battery_alerts.reset()
         self._led_effects.reset()
         cal = _parse_imu_calibration_safe(raw_imu_calibration, mode=(m := connection_mode))
         with self._lock:
@@ -174,13 +153,13 @@ class Fw2RuntimeCoordinator:
         return True
     def _commit_tick_overlays(
         self, pg: _pg.PowerGuardianDecision, mute_led: MuteLedMode | None, lb_mode: str | None,
-        lb_rgb: _Rgb | None, *, gen: int | None = None, dk_ok: bool = True,
+        lb_rgb: _Rgb | None, *, gen: int | None = None, dk_ok: bool = True, dock: bool = False,
     ) -> bool | None:
         with self._lock:
             if gen is not None and gen != self._reset_gen:
                 return None
             ov, p, d = self._ov, self._power_guardian.config, self._hardware_deck.config
-            disarm = pg.disarm_triggers and p.enabled and p.idle_trigger_disarm_enabled
+            disarm = dock or (pg.disarm_triggers and p.enabled and p.idle_trigger_disarm_enabled)
             eco = pg.eco_active and p.enabled and p.auto_eco_throttle_enabled
             eco_clr = False if eco else (ov.eco_mpr_clear or ov.eco)
             eco_mpr, eco_lb = (pg.motor_power_reduction, pg.led_brightness) if eco else (None, None)
@@ -190,11 +169,40 @@ class Fw2RuntimeCoordinator:
             static = self._led_effects.config.mode == "static" or lb_mode == "static"
             rgb = (None if (static and not self._led_effects.has_active_flash())
                    else (lb_rgb if lb_rgb is not None else ov.rgb))
-            nxt = _Overlays(disarm, eco, eco_clr, eco_mpr, eco_lb, fuel, m_led, rgb)
+            nxt = _Overlays(disarm, eco, eco_clr, eco_mpr, eco_lb, fuel, m_led, rgb, dock)
             if ov == nxt:
                 return False
             self._ov = nxt
             return True
+    def _finish_input_overlays(
+        self, state: InputState, pid: int, raw_report: _RawBuf, m: ConnectionMode,
+        connected: bool, audio_rms: float, audio_peak: float, is_mock: bool,
+        mac_address: str, now: float | None, gen: int,
+    ) -> Fw2TickEffect:
+        dk = _safe_call("deck", self._hardware_deck.process_input, None, state,
+                        pid=pid, raw_report=raw_report, now=now)
+        pg = self._power_guardian.evaluate(state, connection_mode=m, connected=connected, now=now)
+        dock = self._dock_sleep.evaluate(state, connected=connected, connection_mode=m, now=now)
+        balert = self._battery_alerts.evaluate(state, connected=connected, is_mock=is_mock)
+        lb = _safe_call("LED", self._led_effects.tick, None, battery_percent=state.battery_percent,
+                        battery_status=state.battery_status, audio_rms=audio_rms,
+                        audio_peak=audio_peak, connection_mode=m, now=now)
+        changed = self._commit_tick_overlays(
+            pg, dk.desired_mute_led if dk else None, lb.mode if lb else None,
+            lb.rgb if lb else None, gen=gen, dk_ok=(dk is not None), dock=dock.active)
+        if changed is None:
+            return _NO_EFFECT
+        pc = self._power_guardian.config
+        hb = self._heartbeat.tick(
+            pg.low_battery_heartbeat_tier, now=now, yield_active=False,
+            enabled=pc.enabled and pc.low_battery_heartbeat_enabled)
+        chord_bt = m == "bluetooth" and bool(dk and "chord_bt_disconnect" in dk.actions_fired)
+        bt = bool((pg.should_disconnect_bt or dock.should_disconnect_bt or chord_bt)
+                  and not is_mock and mac_address
+                  and self._trigger_bt_disconnect_async(mac_address, expected_gen=gen))
+        return Fw2TickEffect(
+            (emit := bool(lb and lb.should_emit)) or changed or hb, changed or hb, emit, bt,
+            dock.active, dock.changed, balert)
     def on_input_sample(
         self, state: InputState, *, raw_report: _RawBuf = None,
         raw_imu_calibration: bytes | None = None, pid: int, connection_mode: ConnectionMode,
@@ -221,26 +229,9 @@ class Fw2RuntimeCoordinator:
                        calibrated_sample=sample, connection_mode=m, connected=connected)
         if yield_active:
             return _NO_EFFECT
-        dk = _safe_call("deck", self._hardware_deck.process_input, None, state,
-                        pid=pid, raw_report=raw_report, now=now)
-        pg = self._power_guardian.evaluate(state, connection_mode=m, connected=connected, now=now)
-        lb = _safe_call("LED", self._led_effects.tick, None, battery_percent=state.battery_percent,
-                        battery_status=state.battery_status, audio_rms=audio_rms,
-                        audio_peak=audio_peak, connection_mode=m, now=now)
-        changed = self._commit_tick_overlays(
-            pg, dk.desired_mute_led if dk else None, lb.mode if lb else None,
-            lb.rgb if lb else None, gen=gen, dk_ok=(dk is not None))
-        if changed is None:
-            return _NO_EFFECT
-        pc = self._power_guardian.config
-        hb = self._heartbeat.tick(
-            pg.low_battery_heartbeat_tier, now=now, yield_active=yield_active,
-            enabled=pc.enabled and pc.low_battery_heartbeat_enabled)
-        chord_bt = m == "bluetooth" and bool(dk and "chord_bt_disconnect" in dk.actions_fired)
-        bt = bool((pg.should_disconnect_bt or chord_bt) and not is_mock and mac_address
-                  and self._trigger_bt_disconnect_async(mac_address, expected_gen=gen))
-        return Fw2TickEffect(
-            (emit := bool(lb and lb.should_emit)) or changed or hb, changed or hb, emit, bt)
+        return self._finish_input_overlays(
+            state, pid, raw_report, m, connected, audio_rms, audio_peak, is_mock,
+            mac_address, now, gen)
     def apply_output_overlays(self, cmd: OutputCommand) -> OutputCommand:
         with self._lock:
             ov = replace(self._ov)
@@ -255,6 +246,8 @@ class Fw2RuntimeCoordinator:
             upd["led_brightness"] = LedBrightness.LOW if ov.eco_lb is None else ov.eco_lb
         elif ov.eco_mpr_clear and cmd.motor_power_reduction is None:
             upd["motor_power_reduction"] = 0
+        if ov.dock_sleep:
+            upd["led_brightness"] = LedBrightness.LOW
         for k, v in (("player_leds", ov.fuel), ("mute_led", ov.mute_led), ("lightbar_rgb", rgb)):
             if v is not None:
                 upd[k] = v
@@ -316,16 +309,15 @@ class Fw2RuntimeCoordinator:
             dict(lb) if lb else None, self._heartbeat.get_status())
         return st
     def update_power_guardian_config(self, patch: Mapping[str, Any]) -> tuple[_Dict, bool]:
-        st = self._power_guardian.update_config(patch)
-        c, last_dec = self._power_guardian.config, st.get("last_decision")
+        st, c = self._power_guardian.update_config(patch), self._power_guardian.config
         hb_clr = False if c.enabled and c.low_battery_heartbeat_enabled else self._heartbeat.reset()
         with self._lock:
             ov, before = self._ov, replace(self._ov)
-            if not (c.enabled and c.idle_trigger_disarm_enabled):
-                ov.disarm = False
+            ov.disarm = ov.disarm and c.enabled and c.idle_trigger_disarm_enabled
             if not (c.enabled and c.auto_eco_throttle_enabled):
                 ov.eco_mpr_clear, ov.eco, ov.eco_mpr, ov.eco_lb = (
                     ov.eco_mpr_clear or ov.eco, False, None, None)
+            last_dec = st.get("last_decision")
             if not (c.enabled and c.battery_fuel_bar_enabled):
                 ov.fuel = None
             elif isinstance(last_dec, Mapping) and isinstance(last_dec.get("battery_percent"), int):
@@ -359,15 +351,23 @@ class Fw2RuntimeCoordinator:
             cal, s = self._imu_calibration, self._latest_imu_sample
         return {**m, "imu_calibrated": cal.is_valid, "imu_calibration_summary": cal.to_dict(),
                 "imu_sample": _format_imu_sample(s)}
+    def push_dsu_slot_states(
+        self, slot_states: Mapping[int, tuple[InputState, ConnectionMode, bool]]
+    ) -> None:
+        with self._lock:
+            dsu = self._dsu if self._dsu_running else None
+        if dsu is not None:
+            _pe.push_secondary_dsu_slots(dsu, slot_states)
     def export_health_passport(self, info: DeviceInfo, mode: ConnectionMode,
                                latest_input: InputState) -> tuple[_Dict, str]:
         with self._lock:
             cal = self._imu_calibration
-        li = latest_input
         p = self._health_bench.export_passport(
             device_model=info.product_name, connection_mode=mode, calibration=cal,
             firmware_hex=info.firmware_version or info.update_version or "unknown",
-            battery_percent=li.battery_percent, battery_status=li.battery_status)
+            battery_percent=latest_input.battery_percent,
+            battery_status=latest_input.battery_status,
+            board_revision=decode_device_board_revision(info))
         return p, format_passport_markdown(p)
     async def start_dsu(self, host: str = _dsu.DSU_DEFAULT_HOST,
                         port: int = _dsu.DSU_DEFAULT_PORT) -> _Dict:
@@ -408,11 +408,7 @@ class Fw2RuntimeCoordinator:
                 th = self._bt_disconnect_thread
             try:
                 if th is not None and th is not threading.current_thread() and th.is_alive():
-                    try:
-                        await asyncio.to_thread(th.join, 1.5)
-                    except asyncio.CancelledError:
-                        th.join(1.5)
-                        raise
+                    await _pe.join_thread_async(th, 1.5)
             finally:
                 if not was:
                     self.clear_stop()

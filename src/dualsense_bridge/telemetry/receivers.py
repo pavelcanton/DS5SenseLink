@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import errno
 import functools
+import importlib
 import logging
 import math
 import socket
@@ -17,49 +18,32 @@ from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from typing import Any, Literal
 
-from dualsense_bridge.audio.wasapi_com import (
-    LOAD_LIBRARY_SEARCH_SYSTEM32 as _LOAD_LIBRARY_SEARCH_SYSTEM32,
-)
-from dualsense_bridge.audio.wasapi_com import (
-    _high_res_timer_scope as _shared_high_res_timer_scope,
-)
+import dualsense_bridge.telemetry.models as _tm
+import dualsense_bridge.telemetry.parsers as _tp
 from dualsense_bridge.protocol.reports import OutputCommand
-from dualsense_bridge.telemetry.models import (
-    VALID_TELEMETRY_SOURCES,
-    TelemetryFrame,
-    TelemetrySource,
-    clamp_unit,
-    finite_float,
-    map_telemetry_to_output,
-)
-from dualsense_bridge.telemetry.parsers import (
-    AC_PHYSICS_FULL_LEN,
-    AC_PHYSICS_MIN_LEN,
-    SCS_SHM_MIN_LEN,
-    SCS_SHM_READ_LEN,
-    F1TelemetryAssembler,
-    parse_ac_evo_physics,
-    parse_ac_physics,
-    parse_beamng_outgauge,
-    parse_codemasters_udp,
-    parse_forza_packet,
-    parse_scs_telemetry,
-)
+from dualsense_bridge.telemetry.models import TelemetryFrame, TelemetrySource
 
-DEFAULT_FORZA_PORT, DEFAULT_F1_PORT = 5300, 20777
-DEFAULT_BEAMNG_PORT, DEFAULT_CODEMASTERS_PORT = 4444, 20778
-FORBIDDEN_TELEMETRY_PORT = 3240
-MAX_UDP_DRAIN_PER_TICK = 64
+VALID_TELEMETRY_SOURCES = _tm.VALID_TELEMETRY_SOURCES
+clamp_unit, finite_float, map_telemetry_to_output = (
+    _tm.clamp_unit, _tm.finite_float, _tm.map_telemetry_to_output
+)
+AC_PHYSICS_FULL_LEN, AC_PHYSICS_MIN_LEN = _tp.AC_PHYSICS_FULL_LEN, _tp.AC_PHYSICS_MIN_LEN
+SCS_SHM_MIN_LEN, SCS_SHM_READ_LEN = _tp.SCS_SHM_MIN_LEN, _tp.SCS_SHM_READ_LEN
+F1TelemetryAssembler = _tp.F1TelemetryAssembler
+parse_ac_evo_physics, parse_ac_physics = _tp.parse_ac_evo_physics, _tp.parse_ac_physics
+parse_beamng_outgauge, parse_codemasters_udp = _tp.parse_beamng_outgauge, _tp.parse_codemasters_udp
+parse_forza_packet, parse_scs_telemetry = _tp.parse_forza_packet, _tp.parse_scs_telemetry
 
+DEFAULT_FORZA_PORT, DEFAULT_F1_PORT, FORBIDDEN_TELEMETRY_PORT = 5300, 20777, 3240
+DEFAULT_BEAMNG_PORT, DEFAULT_CODEMASTERS_PORT, MAX_UDP_DRAIN_PER_TICK = 4444, 20778, 64
 AC_SHM_NAME, AC_GRAPHICS_SHM_NAME = r"Local\acpmf_physics", r"Local\acpmf_graphics"
 AC_EVO_SHM_NAME, SCS_SHM_NAME = r"Local\acevo_pmf_physics", r"Local\SCSTelemetry"
 AC_GRAPHICS_MIN_LEN, AC_STATUS_LIVE = 8, 2
 _FILE_MAP_READ, _ABSENT_SHM_PROBE_INTERVAL_S = 0x0004, 0.5
 _MAX_WIN32_SHM_SIZE, _MAX_UDP_DRAIN_CAP = 16 * 1024 * 1024, 1024
 _MIN_POLL_HZ, _MAX_POLL_HZ, _DEFAULT_SHM_STALE_TIMEOUT_S = 10.0, 240.0, 2.0
-_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-_ORIG_STRING_AT = ctypes.string_at
-_SHM_UNCHANGED: object = object()
+_INVALID_HANDLE_VALUE, _LOAD_LIBRARY_SEARCH_SYSTEM32 = ctypes.c_void_p(-1).value, 0x00000800
+_ORIG_STRING_AT, _SHM_UNCHANGED = ctypes.string_at, object()
 _WSAEMSGSIZE_ERRNOS = frozenset(
     {10040, getattr(errno, "WSAEMSGSIZE", -1), getattr(errno, "EMSGSIZE", -1)} - {-1}
 )
@@ -173,6 +157,13 @@ def _get_winmm_timer() -> Any:
 _ORIG_GET_WINMM_TIMER = _get_winmm_timer
 
 
+def _resolve_win32_timer_mod() -> Any:
+    try:
+        return importlib.import_module("dualsense_bridge.audio._win32_timer")
+    except ImportError:
+        return importlib.import_module("dualsense_bridge.audio.wasapi_com")
+
+
 @contextlib.contextmanager
 def _scoped_winmm_timer_period(period_ms: int = 1) -> Iterator[bool]:
     """Request scoped Windows multimedia timer (unified refcounted + EcoQoS opt-out)."""
@@ -181,9 +172,14 @@ def _scoped_winmm_timer_period(period_ms: int = 1) -> Iterator[bool]:
     if sys.platform != "win32":
         yield False
         return
-    if _get_winmm_timer is _ORIG_GET_WINMM_TIMER:
-        with _shared_high_res_timer_scope(period_ms) as active:
-            yield active
+    if _get_winmm_timer is _ORIG_GET_WINMM_TIMER and period_ms == 1:
+        tmod = _resolve_win32_timer_mod()
+        acquired_1ms = bool(tmod.acquire_high_res_timer_1ms())
+        try:
+            yield acquired_1ms
+        finally:
+            if acquired_1ms:
+                tmod.release_high_res_timer_1ms()
         return
     winmm: Any = None
     acquired = False

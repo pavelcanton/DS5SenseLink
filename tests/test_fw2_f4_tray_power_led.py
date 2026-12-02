@@ -47,6 +47,7 @@ from dualsense_bridge.core.win32_tray import (
     MENU_TOGGLE_LIVE_HAPTICS,
     MF_CHECKED,
     MF_GRAYED,
+    MF_POPUP,
     MF_SEPARATOR,
     MSG,
     NIM_ADD,
@@ -54,6 +55,7 @@ from dualsense_bridge.core.win32_tray import (
     NIM_MODIFY,
     NOTIFYICONDATAW,
     POINT,
+    TPM_BOTTOMALIGN,
     TPM_NONOTIFY,
     TPM_RETURNCMD,
     TPM_RIGHTBUTTON,
@@ -104,6 +106,7 @@ class _FakeUser32:
         self.raise_on_track_menu: bool = False
         self.raise_on_destroy_window: bool = False
         self.open_menus: set[int] = set()
+        self.child_menus: dict[int, list[int]] = {}
         self.next_hmenu: int = 500
         self.taskbar_msg_id: int = 0xC123
         self.hwnd_handle: int = 0x1001
@@ -204,15 +207,17 @@ class _FakeUser32:
         self.calls.append(("CreatePopupMenu", ()))
         if self.fail_create_menu:
             return 0
+        if not self.open_menus:
+            self.menu_items.clear()
         self.next_hmenu += 1
         self.open_menus.add(self.next_hmenu)
-        self.menu_items.clear()
         return self.next_hmenu
 
     def AppendMenuW(  # noqa: N802
         self, hmenu: int, flags: int, item_id: int, text: str | None
     ) -> int:
-        _ = hmenu
+        if flags & MF_POPUP:
+            self.child_menus.setdefault(hmenu, []).append(item_id)
         self.menu_items.append((flags, item_id, text))
         return 1
 
@@ -236,6 +241,8 @@ class _FakeUser32:
     def DestroyMenu(self, hmenu: int) -> int:  # noqa: N802
         self.calls.append(("DestroyMenu", (hmenu,)))
         self.open_menus.discard(hmenu)
+        for child in self.child_menus.pop(hmenu, ()):
+            self.open_menus.discard(child)
         return 1
 
 
@@ -345,8 +352,8 @@ def test_tooltip_formatting_comprehensive_pii_scrubbing_and_utf16_truncation() -
         live_haptics_running=True, eco_active=True,
     )
     tip = format_tray_tooltip(s_usb)
-    assert "USB 85% (charging)" in tip and "Horizon Zero Dawn" in tip
-    assert "Haptics" in tip and "Eco" in tip
+    assert "USB 85% (зарядка)" in tip and "Horizon Zero Dawn" in tip
+    assert "Хаптика" in tip and "Эко" in tip
 
     # Legacy "bt" alias + invalid battery_status allowlist fallback
     s_bt_alias = TrayState(
@@ -354,7 +361,7 @@ def test_tooltip_formatting_comprehensive_pii_scrubbing_and_utf16_truncation() -
         battery_status=bad_status, active_label="Racing",
     )
     bt_tip = format_tray_tooltip(s_bt_alias)
-    assert "BT 55% (unknown)" in bt_tip and "Leaked" not in bt_tip and "\x00" not in bt_tip
+    assert "BT 55% (неизв.)" in bt_tip and "Leaked" not in bt_tip and "\x00" not in bt_tip
 
     # Comprehensive PII bypass regressions (#391 #2 / #392 #3)
     pii_cases = [
@@ -518,7 +525,7 @@ def test_win32_tray_backend_tool_window_pump_marshaling_menu_and_cleanup() -> No
         < call_names.index("DestroyMenu")
     )
     track_args = next(args for name, args in u32.calls if name == "TrackPopupMenuEx")
-    assert track_args[1] == (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY)
+    assert track_args[1] == (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN)
     assert any(name == "PostMessageW" and args[1] == WM_NULL for name, args in u32.calls)
     assert any(name == "DefWindowProcW" and args[1] == 0x0499 for name, args in u32.calls)
     assert len(u32.open_menus) == 0 and u32.post_null_hwnd_calls == 0

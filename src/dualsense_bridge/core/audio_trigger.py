@@ -37,8 +37,12 @@ _CONFIG_KEYS: frozenset[str] = frozenset(
         "cooldown_ms",
         "pulse_ms",
         "bt_max_hz",
+        "release_safe_gate",
+        "require_ads_l2",
     }
 )
+_TRIGGER_PULL_GATE: int = 16
+_ADS_L2_THRESHOLD: int = 96
 _MODE_ALIASES: dict[str, str] = {
     "usb": "usb",
     "bluetooth": "bluetooth",
@@ -94,9 +98,13 @@ class AudioTriggerConfig:
     cooldown_ms: int = 160
     pulse_ms: int = 220
     bt_max_hz: float = 10.0
+    release_safe_gate: bool = True
+    require_ads_l2: bool = False
 
     def __post_init__(self) -> None:
         _require_bool("enabled", self.enabled)
+        _require_bool("release_safe_gate", self.release_safe_gate)
+        _require_bool("require_ads_l2", self.require_ads_l2)
         if not isinstance(self.target, str) or self.target not in VALID_AUDIO_TRIGGER_TARGETS:
             raise ValueError(f"target must be one of {sorted(VALID_AUDIO_TRIGGER_TARGETS)}")
         if (
@@ -131,6 +139,8 @@ class AudioTriggerConfig:
             "cooldown_ms": self.cooldown_ms,
             "pulse_ms": self.pulse_ms,
             "bt_max_hz": self.bt_max_hz,
+            "release_safe_gate": self.release_safe_gate,
+            "require_ads_l2": self.require_ads_l2,
         }
 
     def with_patch(self, patch: Mapping[str, Any]) -> AudioTriggerConfig:
@@ -225,6 +235,7 @@ class AudioToTriggerEngine:
         self._active_until: float | None = None
         self._pulse_count: int = 0
         self._rate_limited_count: int = 0
+        self._gear_gated_count: int = 0
         self._pulse_timestamps: deque[float] = deque()
 
     @property
@@ -242,6 +253,7 @@ class AudioToTriggerEngine:
             self._active_until = None
             self._pulse_count = 0
             self._rate_limited_count = 0
+            self._gear_gated_count = 0
             self._pulse_timestamps.clear()
 
     def clear_active(self) -> None:
@@ -308,6 +320,7 @@ class AudioToTriggerEngine:
             "last_rms": round(self._last_rms, 4),
             "ema_floor": round(self._ema_floor, 4),
             "rate_limited_count": self._rate_limited_count,
+            "gear_gated_count": self._gear_gated_count,
             "max_hz": _transport_max_hz(cfg, connection_mode),
             "badges": list(AUDIO_TRIGGER_BADGES),
             "notes": _NOTES_TEXT,
@@ -362,6 +375,16 @@ class AudioToTriggerEngine:
             return False
         return True
 
+    @staticmethod
+    def _is_gear_gated(cfg: AudioTriggerConfig, l2: int, r2: int) -> bool:
+        if not cfg.release_safe_gate:
+            return False
+        if cfg.target == "r2":
+            return r2 >= _TRIGGER_PULL_GATE
+        if cfg.target == "l2":
+            return l2 >= _TRIGGER_PULL_GATE
+        return l2 >= _TRIGGER_PULL_GATE or r2 >= _TRIGGER_PULL_GATE
+
     def evaluate_sample(
         self,
         rms: float,
@@ -369,11 +392,15 @@ class AudioToTriggerEngine:
         *,
         connection_mode: str = "mock",
         now: float | None = None,
+        l2: int = 0,
+        r2: int = 0,
     ) -> tuple[OutputCommand | None, float, dict[str, Any]]:
         """Evaluate an audio RMS/peak sample; return (OutputCommand | None, ttl_s, status)."""
         conn = _normalize_connection_mode(connection_mode)
         clean_rms = _sanitize_audio_level("rms", rms)
         clean_peak = _sanitize_audio_level("peak", peak)
+        clean_l2 = max(0, min(255, int(l2))) if not isinstance(l2, bool) else 0
+        clean_r2 = max(0, min(255, int(r2))) if not isinstance(r2, bool) else 0
         exp_ts = _validate_explicit_timestamp(now)
         with self._lock:
             ts = time.monotonic() if exp_ts is None else exp_ts
@@ -389,7 +416,12 @@ class AudioToTriggerEngine:
                 and clean_peak >= cfg.threshold
                 and (clean_peak - ema_before) >= cfg.transient_delta - _TIME_EPSILON_S
             )
-            if not is_transient or not self._check_fire_allowed_locked(cfg, conn, ts):
+            if not is_transient or (cfg.require_ads_l2 and clean_l2 < _ADS_L2_THRESHOLD):
+                return None, 0.0, self._status_locked(connection_mode=conn, ts=ts)
+            if self._is_gear_gated(cfg, clean_l2, clean_r2):
+                self._gear_gated_count += 1
+                return None, 0.0, self._status_locked(connection_mode=conn, ts=ts)
+            if not self._check_fire_allowed_locked(cfg, conn, ts):
                 return None, 0.0, self._status_locked(connection_mode=conn, ts=ts)
             cmd = _build_official_trigger_command(cfg)
             self._last_pulse_ts = ts

@@ -132,9 +132,9 @@ def test_spec1_and_spec5_standby_hotplug_brings_up_watchers_and_upgrades_audio_e
         chains = eng.get_auto_chains()
         monkeypatch.setattr(chains, "start_watchers", lambda: watcher_starts.append(1))
 
-        # Standby engine start MUST NOT start live Win32 watchers
+        # CJ-12: Cold Standby (explicit_mock=False) MUST start watchers on engine start
         _ac.on_engine_start(eng)
-        assert watcher_starts == []
+        assert watcher_starts == [1]
 
         # Hot-plug physical DualSense arrival via try_hotplug_reconnect
         usb_dev = _make_usb_dev()
@@ -146,7 +146,7 @@ def test_spec1_and_spec5_standby_hotplug_brings_up_watchers_and_upgrades_audio_e
         )
         assert ok is True
         assert eng.is_mock is False
-        assert watcher_starts == [1]
+        assert watcher_starts == [1, 1]
         assert chains._hijack_wakeup.is_set() is True
         assert eng._fw2._audio_endpoint is upgraded_ep
         assert eng._fw2._hardware_deck._audio is upgraded_ep

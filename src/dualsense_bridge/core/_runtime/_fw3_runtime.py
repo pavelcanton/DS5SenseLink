@@ -7,9 +7,9 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+import dualsense_bridge.core.multi_pad as _mp
 from dualsense_bridge.audio import process_loopback as _pl
 from dualsense_bridge.audio.live_stream import CaptureSource
-from dualsense_bridge.core import multi_pad as _mp
 from dualsense_bridge.core._runtime import _auto_chains as _ac
 from dualsense_bridge.core._runtime import _process_follow as _pf
 from dualsense_bridge.core.profiles import ResolvedArbitration
@@ -27,16 +27,8 @@ _CapFac = Callable[[], CaptureSource]
 _MockFlag = bool | Callable[[], bool]
 _ErrCb = Callable[[int, str | None], None]
 _YieldFn = Callable[[], bool] | None
-def _require_bool(name: str, val: object) -> bool:
-    if type(val) is not bool:
-        raise ValueError(f"{name} must be a bool, got {type(val).__name__}")
-    return val
-def _require_int_range(name: str, val: object, lo: int, hi: int | None = None) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val < lo:
-        raise ValueError(f"{name} must be an int >= {lo}, got {val!r}")
-    if hi is not None and val > hi:
-        raise ValueError(f"{name} must be <= {hi}, got {val!r}")
-    return val
+_require_bool = _pf._req_bool
+_require_int_range = _pf.require_int_range
 def _resolve_os_build(os_build: int | None, platform: str) -> int:
     if os_build is not None:
         return _require_int_range("os_build", os_build, 0)
@@ -45,24 +37,7 @@ def _resolve_os_build(os_build: int | None, platform: str) -> int:
     return 0
 def _chk_yield(flag: bool, fn: _YieldFn) -> bool: return flag or (fn is not None and fn())
 _MockProcessLoopbackCapture = _pf._MockProcessLoopbackCapture
-class _TrackedProcessCapture:
-    def __init__(self, inner: CaptureSource, gen: int, set_err: _ErrCb) -> None:
-        self._inner, self._gen, self._set_err = inner, gen, set_err
-    @property
-    def endpoint_name(self) -> str: return self._inner.endpoint_name
-    def _call(self, fn: Callable[[], Any]) -> Any:
-        try:
-            return fn()
-        except Exception as exc:
-            self._set_err(self._gen, _mp.scrub_slot_error(exc))
-            raise
-    def open(self) -> None:
-        self._call(self._inner.open)
-        self._set_err(self._gen, None)
-    def read_stereo_frames(self, timeout_ms: int = 10) -> _Vcm:
-        out: _Vcm = self._call(lambda: self._inner.read_stereo_frames(timeout_ms))
-        return out
-    def close(self) -> None: self._inner.close()
+_TrackedProcessCapture = _pf.TrackedProcessCapture
 class Fw3RuntimeCoordinator:
     """Thread-safe Layer 3 coordinator owning F7, F8 Wiretap, T4 Detents, and T3 Multi-Pad."""
     def __init__(
@@ -125,6 +100,17 @@ class Fw3RuntimeCoordinator:
         with self._lock:
             if gen == self._pgen:
                 self._perr = err
+    def _on_process_access_denied(
+        self, gen: int, target_pid: int, fallback_cb: Callable[[_CapFac | None], None] | None
+    ) -> None:
+        with self._lock:
+            if gen != self._pgen:
+                return
+            self._ppid, self._pexe = None, ""
+        self._auto_follow.mark_pid_access_denied(target_pid)
+        if fallback_cb is not None:
+            with contextlib.suppress(Exception):
+                fallback_cb(None)
     def get_process_loopback_status(self) -> _Dict:
         self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
         with self._lock:
@@ -150,9 +136,12 @@ class Fw3RuntimeCoordinator:
                     return str(entry.get("exe_name", ""))
         return ""
     def _make_process_capture_factory(
-        self, target_pid: int, include_tree: bool, *, gen: int, is_mock: _MockFlag
+        self, target_pid: int, include_tree: bool, *, gen: int, is_mock: _MockFlag,
+        fallback_cb: Callable[[_CapFac | None], None] | None = None,
     ) -> _CapFac:
         custom, os_build, plat = self._process_capture_factory, self._os_build, self._platform
+        def _on_denied(g: int) -> None:
+            self._on_process_access_denied(g, target_pid, fallback_cb)
         def _make() -> CaptureSource:
             mock_now = bool(is_mock()) if callable(is_mock) else is_mock
             try:
@@ -164,8 +153,11 @@ class Fw3RuntimeCoordinator:
                 )
             except Exception as exc:
                 self._set_process_error(gen, _mp.scrub_slot_error(exc))
+                if _pf.is_access_denied_error(exc):
+                    _on_denied(gen)
                 raise
-            return _TrackedProcessCapture(inner, gen, self._set_process_error)
+            return _TrackedProcessCapture(
+                inner, gen, self._set_process_error, _mp.scrub_slot_error, _on_denied)
         return _make
     def configure_process_loopback(
         self, target_pid: int | None, *, include_tree: bool = True, is_mock: _MockFlag = False,
@@ -190,7 +182,7 @@ class Fw3RuntimeCoordinator:
                 gen = self._pgen = self._pgen + 1
                 self._ppid, self._pexe, self._ptree, self._perr = pid, exe, tree, None
             fac = None if pid is None else self._make_process_capture_factory(
-                pid, tree, gen=gen, is_mock=is_mock)
+                pid, tree, gen=gen, is_mock=is_mock, fallback_cb=apply_factory_cb)
             if apply_factory_cb is not None:
                 try:
                     apply_factory_cb(fac)
@@ -258,6 +250,9 @@ class Fw3RuntimeCoordinator:
             applied=applied, errors=errors, note=note, now=now
         ) if self._wiretap.is_enabled else None
     def get_multi_pad_status(self) -> _Dict: return self._multi_pad.get_status()
+    def poll_secondary_for_dsu(self) -> dict[int, tuple[InputState, Any, bool]]:
+        self._multi_pad.poll_secondary_inputs(timeout_ms=0)
+        return self._multi_pad.get_dsu_slot_states()
     def sync_primary_slot(
         self, *, device_info: DeviceInfo | None, connected: bool,
         input_state: InputState | None, profile_id: str,
@@ -412,6 +407,9 @@ class _Fw3EngineMixin:
         if self._policy.yield_active:
             self._fw3.on_enter_yield(primary_device_path=self._primary_path())
         return self._fw3.select_secondary_slot_profile(slot_id, pid)
+    def _poll_secondary_slots_for_dsu(self: _H) -> None:
+        if not self._policy.yield_active:
+            self._fw2.push_dsu_slot_states(self._fw3.poll_secondary_for_dsu())
     def get_easy_controller(self: _H) -> Any: return _ac.ensure_pnp_controllers(self)[0]
     def get_auto_chains(self: _H) -> Any: return _ac.ensure_pnp_controllers(self)[1]
 __all__ = ["Fw3RuntimeCoordinator", "_Fw3EngineMixin"]

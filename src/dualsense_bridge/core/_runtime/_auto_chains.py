@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import pathlib
+import re
 import threading
 import time
 from collections.abc import Callable, Collection, Sequence
@@ -13,19 +13,21 @@ from typing import Any
 
 from dualsense_bridge.audio import _session_probe as _sp
 from dualsense_bridge.audio import endpoint_volume as _ep_vol
-from dualsense_bridge.core._runtime import _fs_guard as _fg
+from dualsense_bridge.audio import wasapi_com as _wcom
 from dualsense_bridge.core._runtime import _process_follow as _pf
+from dualsense_bridge.core._runtime._easy_prefs import EasyPrefsStore
 from dualsense_bridge.core._runtime._easy_preset import EasyPresetController
 from dualsense_bridge.core.win32_tray import get_autostart_enabled, set_autostart_enabled
 from dualsense_bridge.doctor import conflicts as _dc
-from dualsense_bridge.paths import default_catalogs_dir
+from dualsense_bridge.paths import default_catalogs_dir, default_profiles_dir
 from dualsense_bridge.transport._win32_enum import DeviceArrivalWatcher
 from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.win32_hid import enumerate_dualsense_hid_devices
 
 logger = logging.getLogger(__name__)
 _IDLE_PAUSE_S, _CONFLICT_DEBOUNCE_S, _SESS_INTERVAL_S, _T3_INTERVAL_S = 15.0, 10.0, 2.0, 8.0
-_MAX_DISMISSED_IDS, _MAX_PREFS_BYTES = 256, 65_536
+_USB_AFTER_BT_DELAY_S, _USB_AFTER_BT_WINDOW_S = 8.0, 60.0
+_HEX_STRIP_RE = re.compile(r"[^0-9A-Fa-f]")
 _Dict = dict[str, object]
 EMULATOR_EXES: frozenset[str] = frozenset({
     "cemu.exe", "dolphin.exe", "ryujinx.exe", "yuzu.exe", "eden.exe", "citron.exe", "rpcs3.exe"})
@@ -77,28 +79,54 @@ def _sanitize_game_id(raw: object) -> str:
     if not cleaned or len(cleaned) > 64 or not all(c.isalnum() or c in "_-" for c in cleaned):
         raise ValueError(f"Invalid game_id: {raw!r}")
     return cleaned
-def _load_prefs_doc(path: pathlib.Path) -> dict[str, Any]:
-    try:
-        if (not path.exists() or _fg.has_symlink_or_mount_ancestor(path)
-                or _fg.is_symlink_or_reparse(path)):
-            return {}
-        raw = _fg.read_bounded_regular_text(path, max_bytes=_MAX_PREFS_BYTES)
-        doc = _fg.loads_strict_json(raw)
-        return dict(doc) if isinstance(doc, dict) else {}
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        return {}
-def _extract_game_ids(doc: dict[str, Any], key: str) -> set[str]:
-    out: set[str] = set()
-    items = doc.get(key)
-    for item in (items[:_MAX_DISMISSED_IDS] if isinstance(items, list) else ()):
-        with contextlib.suppress(ValueError):
-            out.add(_sanitize_game_id(item))
+
+
+def _norm_id_hex(val: str) -> str:
+    return _HEX_STRIP_RE.sub("", val or "").upper()
+
+
+def _device_matches_identity(dev: DeviceInfo, *, cur_mac: str, cur_ser: str) -> bool:
+    d_mac = _norm_id_hex(dev.mac_address)
+    d_ser_raw = (dev.serial or "").strip().upper()
+    d_ser_hex = _norm_id_hex(dev.serial)
+    if cur_mac and (d_mac == cur_mac or d_ser_hex == cur_mac):
+        return True
+    return bool(cur_ser and (d_ser_raw == cur_ser or (len(cur_ser) == 12 and d_mac == cur_ser)))
+
+
+def filter_hotplug_candidates(
+    devices: Sequence[DeviceInfo],
+    *,
+    require_mode: str | None = None,
+    exclude_paths: Collection[str] = (),
+    preferred_serial: str = "",
+    preferred_mac: str = "",
+) -> list[DeviceInfo]:
+    """Filter enumerated HID devices by mode, excluded paths, and optional MAC/serial match."""
+    excl = {(p or "").lower() for p in exclude_paths if p}
+    cands = [
+        d for d in devices
+        if (require_mode is None or d.connection_mode == require_mode)
+        and (d.path or "").lower() not in excl
+    ]
+    cur_mac = _norm_id_hex(preferred_mac)
+    cur_ser = (preferred_serial or "").strip().upper()
+    if cur_mac or cur_ser:
+        return [d for d in cands if _device_matches_identity(d, cur_mac=cur_mac, cur_ser=cur_ser)]
+    return cands
+
+
+def _dedupe_conflict_items(items: Sequence[Any]) -> list[Any]:
+    seen: set[str] = set()
+    out: list[Any] = []
+    for item in items:
+        code = str(getattr(item, "code", ""))
+        if code and code in seen:
+            continue
+        if code:
+            seen.add(code)
+        out.append(item)
     return out
-def _save_prefs_field(path: pathlib.Path, key: str, values: list[str]) -> None:
-    doc = _load_prefs_doc(path)
-    doc[key] = values[:_MAX_DISMISSED_IDS]
-    with contextlib.suppress(OSError, ValueError):
-        _fg.atomic_write_text(path, json.dumps(doc))
 class AutoAutomationChains:
     """Zero-touch Plug-and-Play coordinator for P1-P4 & proactive P5 mod suggestions."""
     def __init__(
@@ -125,12 +153,39 @@ class AutoAutomationChains:
         self._hid_removal_pending = threading.Event()
         self._watchers: list[Any] = []
         self._notified_keys: set[str] = set()
-        self._dismissed_mod_suggestions = _extract_game_ids(
-            _load_prefs_doc(self._prefs_file()), "dismissed_mod_suggestions")
+        self._store: EasyPrefsStore | None = None
+        self._dismissed_mod_suggestions: set[str] = set(
+            self._prefs_store().get_dismissed_mod_suggestions()
+        )
         self._cached_conflicts: _Dict = {"ready": True, "ok_count": 0, "warn_count": 0, "items": []}
         self._active_mod_suggestion: _Dict | None = None
+        self._bt_promoted_ts: float | None = None
+        self._usb_after_bt_locked: bool = False
+
     def _prefs_file(self) -> pathlib.Path:
         return self._prefs_path or (default_catalogs_dir() / "easy_prefs.json")
+
+    def _prefs_store(self) -> EasyPrefsStore:
+        target = self._prefs_file()
+        store = self._store
+        if store is None or store.path != target:
+            store = EasyPrefsStore(target)
+            self._store = store
+        return store
+
+    def sync_f7_pid(self, pid: int | None) -> None:
+        self._set_flag(_last_f7_pid=pid)
+
+    def mark_bt_promoted_to_usb(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        self._set_flag(_bt_promoted_ts=ts, _usb_after_bt_locked=False)
+
+    def _start_live_haptics_auto(self, is_mock: bool) -> Any:
+        mode = "mock" if is_mock else "auto"
+        try:
+            return self._engine.start_live_haptics(mode, _auto=True)
+        except TypeError:
+            return self._engine.start_live_haptics(mode)
     def _set_flag(self, **kw: Any) -> None:
         with self._lock:
             for k, v in kw.items():
@@ -172,9 +227,11 @@ class AutoAutomationChains:
             return "idle_noop"
         if active_game is not None and not st.running:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                self._engine.start_live_haptics("mock" if is_mock else "auto")
-                self._set_flag(_haptics_auto_owned=True)
-                return "auto_started"
+                res = self._start_live_haptics_auto(is_mock)
+                if bool(getattr(res, "running", False)):
+                    self._set_flag(_haptics_auto_owned=True)
+                    return "auto_started"
+                return "start_failed"
         if (active_game is not None and owned and st.paused
                 and st.pause_reason in ("idle", "auto", "native_usb_yield")):
             lh.set_paused(False)
@@ -201,6 +258,9 @@ class AutoAutomationChains:
                 if isinstance(st, dict):
                     return bool(st.get("auto_follow_manual_override", False))
         return False
+    def _get_auto_follower(self) -> Any:
+        fw3 = getattr(self._engine, "_fw3", None)
+        return getattr(fw3, "_auto_follow", None) if fw3 is not None else None
     def _maybe_clear_stale_f7(self, active_game: Any) -> int | None:
         with self._lock:
             prev_pid = self._last_f7_pid
@@ -218,11 +278,19 @@ class AutoAutomationChains:
             self._last_f7_pid = None
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             self._engine.configure_process_loopback(None, _from_auto_follow=True)
+        if (af := self._get_auto_follower()) is not None and hasattr(af, "sync_external_attach"):
+            af.sync_external_attach(None)
         return None
     def evaluate_p2_audio_session(
         self, *, active_game: Any, fg_pid: int | None, fg_exe: str | None,
         yield_active: bool, is_mock: bool, now: float, auto_adapt: bool = True,
     ) -> int | None:
+        af = self._get_auto_follower()
+        if af is not None and getattr(af, "enabled", False):
+            st_af = af.get_status() if hasattr(af, "get_status") else {}
+            att = st_af.get("auto_follow_attached_pid")
+            self._set_flag(_last_f7_pid=att if isinstance(att, int) else None)
+            return att if isinstance(att, int) else None
         if (not auto_adapt or yield_active or self._skip_mock(is_mock)
                 or not self._engine._live_haptics.get_status().running
                 or self._is_manual_loopback_pinned()):
@@ -235,7 +303,10 @@ class AutoAutomationChains:
             self._last_sess_ts = now
         chosen = self._pick_session(self._session_lister(min_peak=0.005),
                                     fg_pid=fg_pid, fg_exe=fg_exe, active_game=active_game)
-        if chosen is None:
+        denied = chosen is not None and af is not None and bool(
+            getattr(af, "is_pid_denied", lambda _p: False)(chosen.pid)
+        )
+        if chosen is None or denied:
             return self._maybe_clear_stale_f7(active_game)
         with self._lock:
             if chosen.pid == self._last_f7_pid:
@@ -244,10 +315,31 @@ class AutoAutomationChains:
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             self._engine.configure_process_loopback(
                 chosen.pid, include_tree=True, _from_auto_follow=True)
+            if af is not None and hasattr(af, "sync_external_attach"):
+                af.sync_external_attach(chosen.pid, chosen.exe_name)
         return chosen.pid
     @staticmethod
-    def should_promote_bt_to_usb(current_mode: str, hid_devices: Sequence[DeviceInfo]) -> bool:
-        return current_mode == "bluetooth" and any(d.connection_mode == "usb" for d in hid_devices)
+    def should_promote_bt_to_usb(
+        current_mode: str,
+        hid_devices: Sequence[DeviceInfo],
+        *,
+        current_serial: str = "",
+        current_mac: str = "",
+        secondary_paths: Collection[str] = (),
+    ) -> bool:
+        if current_mode != "bluetooth":
+            return False
+        sec_low = {(p or "").lower() for p in secondary_paths if p}
+        usb_cands = [
+            d for d in hid_devices
+            if d.connection_mode == "usb" and (d.path or "").lower() not in sec_low
+        ]
+        if not usb_cands:
+            return False
+        cur_mac, cur_ser = _norm_id_hex(current_mac), (current_serial or "").strip().upper()
+        if not cur_mac and not cur_ser:
+            return True
+        return any(_device_matches_identity(d, cur_mac=cur_mac, cur_ser=cur_ser) for d in usb_cands)
     def maybe_scan_secondary_pads(
         self, *, yield_active: bool, is_mock: bool, now: float, force: bool = False
     ) -> bool:
@@ -287,6 +379,46 @@ class AutoAutomationChains:
                 self._dsu_auto_started = False
         return {"telemetry_source": self._telemetry_auto_source,
                 "dsu_auto_started": self._dsu_auto_started}
+    def evaluate_usb_after_bt_audio(
+        self, *, connection_mode: str, connected: bool, is_mock: bool, now: float
+    ) -> bool:
+        """T1-HW-06: detect missing 4ch USB audio 8s after BT->USB swap (quiet tray alert)."""
+        with self._lock:
+            promoted_ts = self._bt_promoted_ts
+        if promoted_ts is None or is_mock or not connected or connection_mode != "usb":
+            if not connected or connection_mode != "usb":
+                self._set_flag(_bt_promoted_ts=None, _usb_after_bt_locked=False)
+            return False
+        elapsed = now - promoted_ts
+        if elapsed < _USB_AFTER_BT_DELAY_S:
+            return False
+        if elapsed > _USB_AFTER_BT_WINDOW_S:
+            self._set_flag(_bt_promoted_ts=None)
+            return self._usb_after_bt_locked
+        has_4ch = False
+        with contextlib.suppress(OSError, RuntimeError):
+            snap = _wcom.inspect_audio_routing()
+            eps = (
+                snap.dualsense_render_endpoints
+                if getattr(snap, "probe_available", False)
+                else _wcom.enumerate_wasapi_render_endpoints()
+            )
+            has_4ch = any(
+                getattr(ep, "is_dualsense", False) and int(getattr(ep, "channels", 0) or 0) >= 4
+                for ep in eps
+            )
+        if has_4ch:
+            self._set_flag(_bt_promoted_ts=None, _usb_after_bt_locked=False)
+            return False
+        self._set_flag(_bt_promoted_ts=None, _usb_after_bt_locked=True)
+        self._notify_tray(
+            "usb_after_bt:audio_locked",
+            "4-канальный звук DualSense не появился после Bluetooth",
+            "Удерживайте кнопку PS 10 секунд для сброса радио и переподключите кабель USB-C.",
+            level="warn",
+        )
+        return True
+
     def evaluate_debounced_conflicts(
         self, *, now: float, force: bool = False, catalog_games: Sequence[Any] | None = None
     ) -> _Dict:
@@ -295,15 +427,37 @@ class AutoAutomationChains:
             if not force and (now - self._last_conflict_ts) < _CONFLICT_DEBOUNCE_S:
                 return dict(self._cached_conflicts)
             self._last_conflict_ts = now
-        items = [*_dc.run_conflict_checks(self._conflict_probe, catalog_games=catalog_games),
-                 _dc.check_special_k_padwave_conflicts(probe=self._conflict_probe)]
-        warn_cnt = sum(1 for i in items if i.level in ("warn", "error"))
+            usb_bt_locked = self._usb_after_bt_locked
+        raw_items = [
+            *_dc.run_conflict_checks(self._conflict_probe, catalog_games=catalog_games),
+            _dc.check_special_k_padwave_conflicts(probe=self._conflict_probe),
+        ]
+        items = _dedupe_conflict_items(raw_items)
+        out_items = [
+            {"code": i.code, "title": i.title, "level": i.level,
+             "summary": i.summary, "recommendation": i.recommendation}
+            for i in items
+        ]
+        if usb_bt_locked and not any(x["code"] == "USB_AFTER_BT_AUDIO_LOCKED" for x in out_items):
+            out_items.append({
+                "code": "USB_AFTER_BT_AUDIO_LOCKED",
+                "title": "USB-аудио заблокировано после Bluetooth",
+                "level": "warn",
+                "summary": (
+                    "После переключения с Bluetooth на USB-C не обнаружен 4-канальный звук."
+                ),
+                "recommendation": (
+                    "Удерживайте PS 10 секунд до выключения и подключите USB-C снова."
+                ),
+            })
+        warn_cnt = sum(1 for i in out_items if i["level"] in ("warn", "error"))
         summary: _Dict = {
-            "ready": warn_cnt == 0, "ok_count": sum(1 for i in items if i.level == "ok"),
-            "warn_count": warn_cnt, "items": [
-                {"code": i.code, "title": i.title, "level": i.level,
-                 "summary": i.summary, "recommendation": i.recommendation} for i in items]}
-        if any(i.code == "AUDIO_DEFAULT_HIJACK" and i.level == "warn" for i in items):
+            "ready": warn_cnt == 0,
+            "ok_count": sum(1 for i in out_items if i["level"] == "ok"),
+            "warn_count": warn_cnt,
+            "items": out_items,
+        }
+        if any(i["code"] == "AUDIO_DEFAULT_HIJACK" and i["level"] == "warn" for i in out_items):
             self._notify_tray(
                 "hijack:default_audio", "DualSense перехватил звук Windows",
                 "Выберите основные наушники/колонки в настройках звука Windows.", level="warn")
@@ -342,9 +496,7 @@ class AutoAutomationChains:
             self._dismissed_mod_suggestions.add(gid)
             if self._active_mod_suggestion and self._active_mod_suggestion.get("game_id") == gid:
                 self._active_mod_suggestion = None
-            _save_prefs_field(
-                self._prefs_file(), "dismissed_mod_suggestions",
-                sorted(self._dismissed_mod_suggestions))
+            self._prefs_store().save_dismissed_mod_suggestions(self._dismissed_mod_suggestions)
         return True
     def get_dismissed_mod_suggestions(self) -> frozenset[str]:
         with self._lock:
@@ -352,19 +504,11 @@ class AutoAutomationChains:
     def get_persisted_direct_hid_yield_games(self) -> frozenset[str]:
         """Read persisted Direct-HID yield game IDs from easy_prefs.json (read-only)."""
         with self._lock:
-            return frozenset(
-                _extract_game_ids(_load_prefs_doc(self._prefs_file()), "direct_hid_yield_games")
-            )
+            return self._prefs_store().get_direct_hid_yield_games()
     def persist_direct_hid_yield_games(self, games: Collection[str]) -> None:
         """Atomically persist direct_hid_yield_games into easy_prefs.json preserving other keys."""
-        cleaned: set[str] = set()
-        for raw in games:
-            text = str(raw).strip().lower()
-            if text:
-                with contextlib.suppress(ValueError):
-                    cleaned.add(_sanitize_game_id(text))
         with self._lock:
-            _save_prefs_field(self._prefs_file(), "direct_hid_yield_games", sorted(cleaned))
+            self._prefs_store().save_direct_hid_yield_games(games)
     def _on_device_event(self, event: str) -> None:
         if event == "hid_removal":
             self._hid_removal_pending.set()
@@ -382,13 +526,44 @@ class AutoAutomationChains:
         for w in ws:
             with contextlib.suppress(Exception):
                 w.stop()
+def _secondary_slot_paths(host: Any) -> set[str]:
+    mp = getattr(getattr(host, "_fw3", None), "_multi_pad", None)
+    if mp is None:
+        return set()
+    with contextlib.suppress(Exception), mp._lock:
+        return {
+            s.device_info.path.lower()
+            for s in mp._slots[1:]
+            if s.device_info is not None and s.device_info.path
+        }
+    return set()
+def _resolve_host_prefs_path(host: Any) -> pathlib.Path | None:
+    prof_store = getattr(host, "_profiles", None)
+    pdir = (
+        getattr(prof_store, "_dir", None)
+        or getattr(prof_store, "_directory", None)
+        or getattr(prof_store, "directory", None)
+    )
+    if isinstance(pdir, pathlib.Path):
+        with contextlib.suppress(OSError):
+            if pdir.resolve() != default_profiles_dir().resolve():
+                return pdir.parent / "easy_prefs.json"
+    return None
 def ensure_pnp_controllers(host: Any) -> tuple[EasyPresetController, AutoAutomationChains]:
     """Lazily attach EasyPresetController and AutoAutomationChains onto engine host."""
-    easy = host._easy_ctrl = getattr(host, "_easy_ctrl", None) or EasyPresetController(host)
-    chains = host._auto_chains = getattr(host, "_auto_chains", None) or AutoAutomationChains(host)
+    chains = getattr(host, "_auto_chains", None)
+    if chains is None:
+        chains = host._auto_chains = AutoAutomationChains(
+            host, prefs_path=_resolve_host_prefs_path(host)
+        )
+    if (easy := getattr(host, "_easy_ctrl", None)) is None:
+        easy = host._easy_ctrl = EasyPresetController(host, prefs_store=chains._prefs_store())
+        af = getattr(getattr(host, "_fw3", None), "_auto_follow", None)
+        if af is not None and hasattr(af, "set_ignored_exes_provider"):
+            af.set_ignored_exes_provider(lambda: chains._prefs_store().get_ignored_exes())
     return easy, chains
 def on_engine_start(host: Any) -> None:
-    if not getattr(host, "_explicit_mock", False) and not getattr(host, "is_mock", False):
+    if not getattr(host, "_explicit_mock", False):
         ensure_pnp_controllers(host)[1].start_watchers()
 def on_hotplug_connected(host: Any) -> None:
     """Start watchers, trigger hijack re-check, and upgrade mock audio endpoint on HW arrival."""
@@ -422,6 +597,32 @@ def _check_yield_unplug_sync(host: Any, chains: AutoAutomationChains) -> None:
         if host._transport is tx and tx.is_connected:
             with contextlib.suppress(OSError, RuntimeError):
                 tx.close()
+async def _try_promote_bt_to_usb(
+    host: Any, chains: AutoAutomationChains, now: float
+) -> None:
+    info = getattr(host._transport, "device_info", None)
+    cur_path = (getattr(info, "path", "") or "")
+    cur_ser = (getattr(info, "serial", "") or "")
+    cur_mac = (getattr(info, "mac_address", "") or "")
+    if cur_ser.startswith("MOCK-"):
+        cur_ser, cur_mac = "", ""
+    devs = await asyncio.to_thread(chains._hid_enumerator)
+    sec_paths = _secondary_slot_paths(host)
+    if not chains.should_promote_bt_to_usb(
+        "bluetooth", devs,
+        current_serial=cur_ser, current_mac=cur_mac, secondary_paths=sec_paths,
+    ):
+        return
+    exclude = ({cur_path} if cur_path else set()) | sec_paths
+    try:
+        ok = await host._try_hotplug_reconnect(
+            require_mode="usb", exclude_paths=exclude,
+            preferred_serial=cur_ser, preferred_mac=cur_mac,
+        )
+    except TypeError:
+        ok = await host._try_hotplug_reconnect()
+    if ok:
+        chains.mark_bt_promoted_to_usb(now)
 async def _handle_hotplug_signal(host: Any, chains: AutoAutomationChains, now: float) -> None:
     chains._hotplug_wakeup.clear()
     hid_removed = chains._hid_removal_pending.is_set()
@@ -431,10 +632,8 @@ async def _handle_hotplug_signal(host: Any, chains: AutoAutomationChains, now: f
             and host._transport.is_connected):
         await asyncio.to_thread(_check_yield_unplug_sync, host, chains)
     mode = host._policy.effective_connection_mode(host._transport)
-    if (host._transport.is_connected and mode == "bluetooth"
-            and chains.should_promote_bt_to_usb(
-                mode, await asyncio.to_thread(chains._hid_enumerator))):
-        await host._try_hotplug_reconnect()
+    if host._transport.is_connected and mode == "bluetooth":
+        await _try_promote_bt_to_usb(host, chains, now)
     await asyncio.to_thread(chains.maybe_scan_secondary_pads,
                             yield_active=host._policy.yield_active, is_mock=host.is_mock, now=now,
                             force=True)
@@ -442,7 +641,7 @@ async def on_engine_tick(host: Any, detect_counter: int) -> None:
     easy, chains = ensure_pnp_controllers(host)
     easy.poll_pending_release()
     is_mock = bool(getattr(host, "is_mock", False))
-    if getattr(host, "_explicit_mock", False) or (is_mock and not chains.allow_mock):
+    if getattr(host, "_explicit_mock", False):
         return
     now = time.monotonic()
     if chains._hotplug_wakeup.is_set():
@@ -450,7 +649,14 @@ async def on_engine_tick(host: Any, detect_counter: int) -> None:
     if chains._hijack_wakeup.is_set():
         chains._hijack_wakeup.clear()
         await asyncio.to_thread(chains.evaluate_debounced_conflicts, now=now, force=True)
+    if not is_mock and host._transport.is_connected:
+        poll_dongle = getattr(host._transport, "poll_ds5_dongle_telemetry", None)
+        if callable(poll_dongle):
+            await asyncio.to_thread(poll_dongle, now=now)
     if detect_counter % 30 != 0:
+        return
+    if is_mock and not chains.allow_mock:
+        await asyncio.to_thread(chains.evaluate_debounced_conflicts, now=now)
         return
     st, pol, fg = easy.get_state(), host._policy, getattr(host._detector, "last_foreground", None)
     fg_exe, last_rx = getattr(fg, "exe_name", None), host._last_input_rx_monotonic
@@ -459,6 +665,11 @@ async def on_engine_tick(host: Any, detect_counter: int) -> None:
         raw_pid
         if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
         else None
+    )
+    mode = pol.effective_connection_mode(host._transport)
+    await asyncio.to_thread(
+        chains.evaluate_usb_after_bt_audio,
+        connection_mode=mode, connected=host._transport.is_connected, is_mock=is_mock, now=now,
     )
     await asyncio.to_thread(
         chains.evaluate_p1_haptics, active_game=pol.active_game, yield_active=pol.yield_active,

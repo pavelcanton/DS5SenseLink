@@ -15,6 +15,8 @@ from typing import Any, Literal
 from dualsense_bridge.transport._win32_api import (
     _DISCONNECT_ERRORS,
     _FEATURE_DISCONNECT_ERRORS,
+    _TRANSIENT_TIMEOUT_ERROR,
+    _TRANSIENT_TIMEOUT_THRESHOLD,
     _execute_overlapped_io,
     _Overlapped,
     _validate_timeout_ms,
@@ -59,6 +61,7 @@ class _HidSession:
     write_buf_size: int = 0
     write_ol: _Overlapped | None = None
     write_xfer: wintypes.DWORD = field(default_factory=lambda: wintypes.DWORD(0))
+    sem_timeout_streak: int = 0
 
     def slot_handle(self, slot: _HandleSlot) -> int:
         if slot == "handle":
@@ -396,6 +399,21 @@ def _session_get_feature_raw(
     return bytes(buf[: min(n_ret, feat_len)]), 0, feat_len, False
 
 
+def _record_io_outcome(session: _HidSession, *, ok: bool, err: int) -> bool:
+    """Track ERROR_SEM_TIMEOUT(121) streak; return True iff hard disconnect occurred."""
+    if ok:
+        session.sem_timeout_streak = 0
+        return False
+    if err in _DISCONNECT_ERRORS:
+        session.sem_timeout_streak = 0
+        return True
+    if err == _TRANSIENT_TIMEOUT_ERROR:
+        session.sem_timeout_streak += 1
+        return session.sem_timeout_streak >= _TRANSIENT_TIMEOUT_THRESHOLD
+    session.sem_timeout_streak = 0
+    return False
+
+
 def _session_read_raw(
     session: _HidSession,
     buf_size: int,
@@ -414,8 +432,7 @@ def _session_read_raw(
 
     def _on_read_orphan() -> None:
         if session.read_buf is buf:
-            session.read_buf = None
-            session.read_buf_size = 0
+            session.read_buf, session.read_buf_size = None, 0
         if session.read_ol is ol:
             session.read_ol = None
         if session.read_xfer is xfer:
@@ -423,21 +440,16 @@ def _session_read_raw(
         on_orphan()
 
     ok, n_read, err, _reset_failed = _execute_overlapped_io(
-        handle=session.handle,
-        k32=session.kernel32,
-        event=session.read_event,
-        timeout_ms=clamped_ms,
-        get_last_error=session.get_last_error,
-        pinned_buf=buf,
+        handle=session.handle, k32=session.kernel32, event=session.read_event,
+        timeout_ms=clamped_ms, get_last_error=session.get_last_error, pinned_buf=buf,
         submit=lambda ol_ref: session.kernel32.ReadFile(
             session.handle, ctypes.byref(buf), buf_size, None, ol_ref
         ),
-        on_orphan=_on_read_orphan,
-        ol=ol,
-        transferred=xfer,
+        on_orphan=_on_read_orphan, ol=ol, transferred=xfer,
     )
     if not ok:
-        return None, err in _DISCONNECT_ERRORS
+        return None, _record_io_outcome(session, ok=False, err=err)
+    _record_io_outcome(session, ok=True, err=0)
     if n_read <= 0:
         return None, False
     return ctypes.string_at(ctypes.addressof(buf), min(n_read, buf_size)), False

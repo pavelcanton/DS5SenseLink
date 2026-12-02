@@ -23,7 +23,7 @@ from dualsense_bridge.protocol.reports import InputState, OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
 from dualsense_bridge.transport.base import ConnectionMode
 
-HealthGrade = Literal["excellent", "good", "warn", "degraded"]
+HealthGrade = Literal["insufficient_data", "excellent", "good", "warn", "degraded"]
 ActuatorBenchStep = Literal[
     "off", "l2_soft", "r2_soft", "both_medium", "rumble_left", "rumble_right"
 ]
@@ -33,6 +33,7 @@ _TICKS_PER_MS, _IDLE_GAP_MS, _RF_DROP_MULTIPLIER = 3000.0, 500.0, 1.75
 _STICK_REST_THRESHOLD, _STICK_OUTER_THRESHOLD = 0.25, 0.50
 _SNAPBACK_ARM_THRESHOLD, _SNAPBACK_WINDOW_S, _SNAPBACK_OVERSHOOT_THRESHOLD = 0.85, 0.120, 0.12
 _NUM_SECTORS = 36
+_MIN_GRADE_INTERVALS = 50
 _GRADES: tuple[HealthGrade, ...] = ("excellent", "good", "warn", "degraded")
 
 _SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
@@ -327,6 +328,16 @@ def _evaluate_health_grade_and_advice(
 ) -> tuple[HealthGrade, list[str]]:
     severity, advice = 0, []
     polling = metrics["polling"]
+    intervals = int(polling.get("intervals", 0))
+    if intervals < _MIN_GRADE_INTERVALS:
+        advice.append(
+            f"Insufficient telemetry samples ({intervals}/{_MIN_GRADE_INTERVALS} intervals) for a "
+            "reliable grade; keep the controller connected briefly and re-run."
+        )
+        advice.append(
+            "Read-only Health Lab: zero NVS/EEPROM calibration writes were sent to the controller."
+        )
+        return "insufficient_data", advice
     rf_drop_pct, os_jitter_p95 = float(polling["rf_drop_pct"]), float(polling["os_jitter_p95_ms"])
     if rf_drop_pct >= 5.0:
         severity = max(severity, 3)
@@ -493,6 +504,7 @@ class ControllerHealthBench:
     def export_passport(
         self, *, device_model: str, connection_mode: ConnectionMode, firmware_hex: str,
         calibration: ImuCalibration | None, battery_percent: int, battery_status: str,
+        board_revision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Export a strictly Zero-PII, read-only Controller Health Lab Passport dictionary."""
         if connection_mode not in _VALID_CONNECTION_MODES:
@@ -507,12 +519,20 @@ class ControllerHealthBench:
         model = _scrub_passport_text(str(device_model), max_len=96) or "DualSense Controller"
         fw = _scrub_passport_text(str(firmware_hex), max_len=48) or "unknown"
         bat_st = _scrub_passport_text(str(battery_status), max_len=32) or "unknown"
+        bdm = (
+            _scrub_passport_text(str(board_revision.get("bdm_revision", "")), max_len=32)
+            if isinstance(board_revision, Mapping)
+            else ""
+        )
+        ctrl: dict[str, Any] = {
+            "model": model, "connection_mode": connection_mode, "firmware_hex": fw,
+            "battery_percent": max(0, min(100, battery_percent)), "battery_status": bat_st,
+        }
+        if bdm:
+            ctrl["bdm_revision"] = bdm
         return {
             "schema_version": 1, "read_only": True, "grade": grade,
-            "controller": {
-                "model": model, "connection_mode": connection_mode, "firmware_hex": fw,
-                "battery_percent": max(0, min(100, battery_percent)), "battery_status": bat_st,
-            },
+            "controller": ctrl,
             "imu_calibration": {
                 "available": cal_ok, "source": "feature_0x05" if cal_ok else "fallback",
                 "speed_2x": calibration.speed_2x if calibration is not None else 0,
@@ -568,10 +588,12 @@ def format_passport_markdown(passport: Mapping[str, Any]) -> str:
     bat = f"{_safe_num(ctrl, 'battery_percent', as_int=True)}% ({bat_st})"
     raw_adv = passport.get("advice")
     advice_items = raw_adv if isinstance(raw_adv, (list, tuple)) else ()
+    bdm_rev = _scrub_field(ctrl, "bdm_revision", "", 32)
     lines = [
         "# DualSense Health Lab Passport (Read-Only)", "",
         f"- **Overall Grade**: `{_scrub_field(passport, 'grade', 'unknown', 32)}`",
         f"- **Model**: {_scrub_field(ctrl, 'model', 'DualSense Controller', 96)}",
+        *([f"- **Board Revision**: `{bdm_rev}`"] if bdm_rev else []),
         f"- **Connection**: `{_scrub_field(ctrl, 'connection_mode', 'unknown', 32)}`",
         f"- **Firmware**: `{_scrub_field(ctrl, 'firmware_hex', 'unknown', 48)}`",
         f"- **Battery**: {bat}",
