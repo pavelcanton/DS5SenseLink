@@ -1,0 +1,440 @@
+"""Pure-Python HiDPI dynamic tray icon renderer & Russian rich popup menu builder (Layer 3)."""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import re
+import struct
+import sys
+import zlib
+from collections.abc import Callable
+from typing import Any, Literal
+
+from dualsense_bridge.core._runtime._pii import scrub_local_identity
+from dualsense_bridge.doctor import scrub_pii_text
+
+TrayVisualStatus = Literal["standby", "usb", "bt", "haptics", "paused", "low_battery"]
+MAX_TOOLTIP_UTF16_UNITS: int = 127
+_SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CTRL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]"
+)
+_OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_SER_RE = re.compile(
+    r"(?i)(?:file://[^\s\"'<>|,;)]+|(?<![a-z0-9])(?:serial(?:[_ -]?(?:no|num|number))?|s/n|sn)"
+    r"\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?)"
+)
+_EXTRA_PII_RE = re.compile(
+    "|".join(
+        (
+            r"(?<![a-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s\"'<>|,;)]+",
+            rf'["\']?<path>["\']?|(?:(?<![a-z0-9_])~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]{_SEG}*[^\s]*',
+            rf"(?<![a-z0-9_\\])\\{{1,2}}{_SEG}+[^\s]*|(?<![a-z0-9_])/{_SEG}+[^\s]*",
+            rf"(?<![a-z0-9])[a-z]:(?:[\\/]|(?=\S)){_SEG}*[^\s]*",
+            rf"(?<![0-9])(?<![0-9]\.)(?:{_OCT}\.){{3}}{_OCT}(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])",
+            r"(?<![0-9a-f])(?:(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}|"
+            r"[0-9a-f]{12})(?![0-9a-f])",
+            r"(?<![a-z0-9])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}(?![a-z0-9])",
+        )
+    ),
+    re.I,
+)
+
+
+def truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
+    budget, used, out, fit = max(0, max_units - 3), 0, list[str](), list[str]()
+    for ch in text:
+        used += 2 if ord(ch) > 0xFFFF else 1
+        if used > max_units:
+            return "".join(fit) + ("..." if max_units >= 3 else "")
+        out.append(ch)
+        if used <= budget:
+            fit.append(ch)
+    return "".join(out)
+
+
+def scrub_tray_text(raw: str, max_units: int) -> str:
+    clean = _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", raw)))
+    scrubbed = scrub_local_identity(_EXTRA_PII_RE.sub("", scrub_pii_text(clean)), "")
+    return truncate_utf16(" ".join(scrubbed.split()), max_units)
+
+MF_STRING: int = 0x0000
+MF_GRAYED: int = 0x0001
+MF_CHECKED: int = 0x0008
+MF_POPUP: int = 0x0010
+MF_SEPARATOR: int = 0x0800
+TPM_RIGHTBUTTON: int = 0x0002
+TPM_BOTTOMALIGN: int = 0x0020
+TPM_NONOTIFY: int = 0x0080
+TPM_RETURNCMD: int = 0x0100
+TPM_TRAY_FLAGS: int = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN
+WM_NULL: int = 0x0000
+IDI_APPLICATION: int = 32512
+
+MENU_OPEN_UI: int = 1001
+MENU_TOGGLE_LIVE_HAPTICS: int = 1002
+MENU_TOGGLE_ECO: int = 1003
+MENU_DISCONNECT_BT: int = 1004
+MENU_QUIT: int = 1005
+MENU_OPEN_PRO: int = 1010
+MENU_TOGGLE_PAUSE: int = 1011
+MENU_EASY_AUTO: int = 1020
+MENU_EASY_FPS: int = 1021
+MENU_EASY_RACE: int = 1022
+MENU_EASY_STORY: int = 1023
+MENU_EASY_ECO: int = 1024
+MENU_COPY_DOCTOR_MD: int = 1030
+MENU_OPEN_SOUND: int = 1031
+MENU_OPEN_BT_SETTINGS: int = 1032
+MENU_OPEN_STARTUP: int = 1033
+
+_EASY_MENU_ITEMS: tuple[tuple[int, str, str], ...] = (
+    (MENU_EASY_AUTO, "auto", "Авто"),
+    (MENU_EASY_FPS, "fps", "Шутер (FPS)"),
+    (MENU_EASY_RACE, "race", "Гонки"),
+    (MENU_EASY_STORY, "story", "Сюжет"),
+    (MENU_EASY_ECO, "eco", "Эко"),
+)
+_EASY_ID_TO_PRESET: dict[int, str] = {cid: preset for cid, preset, _ in _EASY_MENU_ITEMS}
+_TOOL_MENU_ITEMS: tuple[tuple[int, str, str], ...] = (
+    (MENU_COPY_DOCTOR_MD, "on_copy_doctor_md", "Скопировать отчёт Doctor (Markdown)"),
+    (MENU_OPEN_SOUND, "on_open_windows_sound", "Настройки звука Windows"),
+    (MENU_OPEN_BT_SETTINGS, "on_open_windows_bt", "Настройки Bluetooth Windows"),
+    (MENU_OPEN_STARTUP, "on_open_windows_startup", "Автозапуск Windows"),
+)
+_DIRECT_MENU_ATTRS: dict[int, str] = {
+    MENU_OPEN_UI: "on_open_ui",
+    MENU_OPEN_PRO: "on_open_pro",
+    MENU_TOGGLE_PAUSE: "on_toggle_pause",
+    MENU_TOGGLE_LIVE_HAPTICS: "on_toggle_live_haptics",
+    MENU_TOGGLE_ECO: "on_toggle_eco",
+    MENU_DISCONNECT_BT: "on_disconnect_bt",
+    MENU_QUIT: "on_quit",
+    **{cid: attr for cid, attr, _ in _TOOL_MENU_ITEMS},
+}
+
+_DOT_RGBA: dict[TrayVisualStatus, tuple[int, int, int, int]] = {
+    "standby": (148, 163, 184, 255),
+    "usb": (16, 185, 129, 255),
+    "bt": (59, 130, 246, 255),
+    "haptics": (6, 182, 212, 255),
+    "paused": (245, 158, 11, 255),
+    "low_battery": (239, 68, 68, 255),
+}
+_BAT_STATUS_RU: dict[str, str] = {
+    "discharging": "разряд",
+    "charging": "зарядка",
+    "full": "полная",
+    "error": "ошибка",
+    "unknown": "неизв.",
+}
+
+
+def resolve_tray_visual_status(state: Any) -> TrayVisualStatus:
+    """Map current TrayState to one of the 6 high-contrast HiDPI status dot states."""
+    if not bool(getattr(state, "connected", False)):
+        return "standby"
+    if (
+        bool(getattr(state, "manual_pause", False))
+        or bool(getattr(state, "yield_active", False))
+        or bool(getattr(state, "dock_sleep_active", False))
+    ):
+        return "paused"
+    bat_pct = int(getattr(state, "battery_percent", 0))
+    bat_stat = str(getattr(state, "battery_status", "unknown"))
+    if bool(getattr(state, "low_battery", False)) or (bat_stat == "discharging" and bat_pct <= 15):
+        return "low_battery"
+    if bool(getattr(state, "live_haptics_running", False)):
+        return "haptics"
+    mode = str(getattr(state, "connection_mode", "usb")).strip().lower()
+    if mode in ("bluetooth", "bt"):
+        return "bt"
+    return "usb"
+
+
+def detect_taskbar_light_theme() -> bool:
+    """Read HKCU Personalize\\SystemUsesLightTheme (True = Light taskbar, False = Dark)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "SystemUsesLightTheme")
+            return int(val) == 1
+    except OSError:
+        return False
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def _paint_disc(
+    buf: bytearray, size: int, cx: float, cy: float, radius: float,
+    rgba: tuple[int, int, int, int],
+) -> None:
+    r2 = radius * radius
+    x0, x1 = max(0, int(cx - radius - 1)), min(size - 1, int(cx + radius + 1))
+    y0, y1 = max(0, int(cy - radius - 1)), min(size - 1, int(cy + radius + 1))
+    for y in range(y0, y1 + 1):
+        dy = y + 0.5 - cy
+        row = y * size * 4
+        for x in range(x0, x1 + 1):
+            dx = x + 0.5 - cx
+            if (dx * dx + dy * dy) <= r2:
+                off = row + x * 4
+                buf[off : off + 4] = bytes(rgba)
+
+
+def _paint_rect(
+    buf: bytearray, size: int, x0: int, y0: int, x1: int, y1: int,
+    rgba: tuple[int, int, int, int],
+) -> None:
+    px = bytes(rgba)
+    for y in range(max(0, y0), min(size, y1)):
+        row = y * size * 4
+        for x in range(max(0, x0), min(size, x1)):
+            off = row + x * 4
+            buf[off : off + 4] = px
+
+
+def render_tray_icon_png(
+    status: TrayVisualStatus, *, light_theme: bool = False, size: int = 32
+) -> bytes:
+    """Render a crisp 32-bit RGBA PNG DualSense silhouette + status dot in pure Python."""
+    dim = max(16, min(64, int(size)))
+    buf = bytearray(dim * dim * 4)
+    body = (24, 34, 52, 255) if light_theme else (241, 245, 249, 255)
+    accent = (100, 116, 139, 255) if light_theme else (56, 189, 248, 255)
+    ring = (255, 255, 255, 255) if light_theme else (15, 23, 42, 255)
+    s = dim / 32.0
+    # DualSense silhouette: center touchpad bridge + left/right sculpted grips
+    _paint_rect(buf, dim, int(7 * s), int(8 * s), int(25 * s), int(19 * s), body)
+    _paint_disc(buf, dim, 9.0 * s, 15.0 * s, 6.2 * s, body)
+    _paint_disc(buf, dim, 23.0 * s, 15.0 * s, 6.2 * s, body)
+    _paint_disc(buf, dim, 7.2 * s, 21.5 * s, 4.4 * s, body)
+    _paint_disc(buf, dim, 24.8 * s, 21.5 * s, 4.4 * s, body)
+    # Subtle center touchpad highlight bar
+    _paint_rect(buf, dim, int(11 * s), int(10 * s), int(21 * s), int(14 * s), accent)
+    # High-contrast bottom-right status badge with dark/light halo ring
+    dot_rgba = _DOT_RGBA.get(status, _DOT_RGBA["standby"])
+    _paint_disc(buf, dim, 24.5 * s, 24.5 * s, 6.8 * s, ring)
+    _paint_disc(buf, dim, 24.5 * s, 24.5 * s, 5.2 * s, dot_rgba)
+    raw = bytearray()
+    stride = dim * 4
+    for y in range(dim):
+        raw.append(0)
+        raw.extend(buf[y * stride : (y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+class TrayIconCache:
+    """Zero-leak HICON cache keyed by (status, light_theme) with ExtractIconExW/IDI fallback."""
+
+    def __init__(self, *, icon_size: int = 32) -> None:
+        self._size = max(16, min(64, int(icon_size)))
+        self._handles: dict[tuple[TrayVisualStatus, bool], tuple[Any, bool]] = {}
+
+    def _create_from_png(self, u32: Any, png_bytes: bytes) -> Any | None:
+        fn = getattr(u32, "CreateIconFromResourceEx", None)
+        if not callable(fn):
+            return None
+        try:
+            buf = (ctypes.c_ubyte * len(png_bytes)).from_buffer_copy(png_bytes)
+            hicon = fn(
+                ctypes.byref(buf), len(png_bytes), 1, 0x00030000, self._size, self._size, 0
+            )
+            return hicon or None
+        except (OSError, ctypes.ArgumentError, TypeError):
+            return None
+
+    def _extract_exe_icon(self, shell32: Any) -> Any | None:
+        if not getattr(sys, "frozen", False):
+            return None
+        fn = getattr(shell32, "ExtractIconExW", None)
+        if not callable(fn):
+            return None
+        try:
+            small = ctypes.c_void_p(0)
+            count = int(fn(sys.executable, 0, None, ctypes.byref(small), 1))
+            return small.value if count > 0 and small.value else None
+        except (OSError, ctypes.ArgumentError, TypeError):
+            return None
+
+    def get_icon(
+        self, libs: Any, status: TrayVisualStatus, *, light_theme: bool | None = None
+    ) -> Any:
+        is_light = detect_taskbar_light_theme() if light_theme is None else bool(light_theme)
+        key = (status, is_light)
+        if key in self._handles:
+            return self._handles[key][0]
+        u32 = libs.user32
+        png_bytes = render_tray_icon_png(status, light_theme=is_light, size=self._size)
+        if (hicon := self._create_from_png(u32, png_bytes)) is not None:
+            self._handles[key] = (hicon, True)
+            return hicon
+        if (exe_icon := self._extract_exe_icon(libs.shell32)) is not None:
+            self._handles[key] = (exe_icon, True)
+            return exe_icon
+        fallback = u32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
+        self._handles[key] = (fallback, False)
+        return fallback
+
+    def destroy_all(self, u32: Any) -> None:
+        destroy_fn = getattr(u32, "DestroyIcon", None)
+        handles = list(self._handles.values())
+        self._handles.clear()
+        if not callable(destroy_fn):
+            return
+        for hicon, owned in handles:
+            if owned and hicon:
+                with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
+                    destroy_fn(hicon)
+
+
+def _append_submenu(
+    u32: Any, parent: Any, title: str, items: list[tuple[int, int, str]]
+) -> None:
+    sub = u32.CreatePopupMenu()
+    if not sub:
+        return
+    attached = False
+    try:
+        for fl, cid, lbl in items:
+            u32.AppendMenuW(sub, fl, cid, lbl)
+        if u32.AppendMenuW(parent, MF_POPUP, int(sub), title):
+            attached = True
+    finally:
+        if not attached:
+            with contextlib.suppress(Exception):
+                u32.DestroyMenu(sub)
+
+
+def _populate_tray_menu(u32: Any, hmenu: Any, st: Any) -> tuple[bool, bool]:
+    can_bt = bool(st.connected and str(st.connection_mode).strip().lower() in ("bluetooth", "bt"))
+    can_live = bool(st.connected or st.live_haptics_running)
+    cur_preset = str(getattr(st, "easy_preset", "auto") or "auto").lower()
+    auto_eco = bool(getattr(st, "auto_eco_enabled", st.eco_active))
+    paused = bool(getattr(st, "manual_pause", False))
+    u32.AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, "Открыть панель (Простой)")
+    if callable(set_def := getattr(u32, "SetMenuDefaultItem", None)):
+        with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
+            set_def(hmenu, MENU_OPEN_UI, 0)
+    u32.AppendMenuW(hmenu, MF_STRING, MENU_OPEN_PRO, "Открыть Pro Lab")
+    u32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+    easy_items = [
+        (MF_CHECKED if preset == cur_preset else MF_STRING, cid, lbl)
+        for cid, preset, lbl in _EASY_MENU_ITEMS
+    ]
+    _append_submenu(u32, hmenu, "Режим ощущений", easy_items)
+    u32.AppendMenuW(
+        hmenu, MF_CHECKED if paused else MF_STRING, MENU_TOGGLE_PAUSE, "Пауза моста (Yield)"
+    )
+    live_flags = (MF_CHECKED if st.live_haptics_running else MF_STRING) | (
+        0 if can_live else MF_GRAYED
+    )
+    u32.AppendMenuW(hmenu, live_flags, MENU_TOGGLE_LIVE_HAPTICS, "Живая аудио-хаптика")
+    u32.AppendMenuW(hmenu, MF_CHECKED if auto_eco else MF_STRING, MENU_TOGGLE_ECO, "Эко-режим")
+    u32.AppendMenuW(
+        hmenu, MF_STRING if can_bt else MF_GRAYED, MENU_DISCONNECT_BT, "Отключить Bluetooth"
+    )
+    tool_items = [(MF_STRING, cid, lbl) for cid, _, lbl in _TOOL_MENU_ITEMS]
+    _append_submenu(u32, hmenu, "Инструменты", tool_items)
+    u32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+    u32.AppendMenuW(hmenu, MF_STRING, MENU_QUIT, "Выход")
+    return can_bt, can_live
+
+
+def dispatch_tray_command(
+    cmd: int,
+    callbacks: Any,
+    *,
+    can_bt: bool,
+    can_live: bool,
+    safe_call: Callable[..., None],
+) -> None:
+    """Dispatch selected Win32 popup menu command honoring Standby & BT guards."""
+    if cmd == MENU_DISCONNECT_BT and not can_bt:
+        return
+    if cmd == MENU_TOGGLE_LIVE_HAPTICS and not can_live:
+        return
+    if (preset := _EASY_ID_TO_PRESET.get(cmd)) is not None:
+        cb = getattr(callbacks, "on_select_easy_preset", None)
+        safe_call("on_select_easy_preset", cb, preset)
+        return
+    if (attr := _DIRECT_MENU_ATTRS.get(cmd)) is not None:
+        safe_call(attr, getattr(callbacks, attr, None))
+
+
+def show_tray_context_menu(
+    u32: Any,
+    hwnd: Any,
+    pt: Any,
+    st: Any,
+    callbacks: Any,
+    *,
+    safe_call: Callable[..., None],
+) -> None:
+    """Build, display (TPM_BOTTOMALIGN), destroy, and dispatch the Russian rich tray menu."""
+    if not (hmenu := u32.CreatePopupMenu()):
+        return
+    cmd = 0
+    can_bt = can_live = False
+    try:
+        can_bt, can_live = _populate_tray_menu(u32, hmenu, st)
+        u32.GetCursorPos(ctypes.byref(pt))
+        u32.SetForegroundWindow(hwnd)
+        cmd = int(u32.TrackPopupMenuEx(hmenu, TPM_TRAY_FLAGS, pt.x, pt.y, hwnd, None))
+        u32.PostMessageW(hwnd, WM_NULL, 0, 0)
+    finally:
+        u32.DestroyMenu(hmenu)
+    dispatch_tray_command(cmd, callbacks, can_bt=can_bt, can_live=can_live, safe_call=safe_call)
+
+
+def format_battery_status_ru(status: str) -> str:
+    return _BAT_STATUS_RU.get(status, "неизв.")
+
+
+__all__ = [
+    "MENU_COPY_DOCTOR_MD",
+    "MENU_DISCONNECT_BT",
+    "MENU_EASY_AUTO",
+    "MENU_EASY_ECO",
+    "MENU_EASY_FPS",
+    "MENU_EASY_RACE",
+    "MENU_EASY_STORY",
+    "MENU_OPEN_BT_SETTINGS",
+    "MENU_OPEN_PRO",
+    "MENU_OPEN_SOUND",
+    "MENU_OPEN_STARTUP",
+    "MENU_OPEN_UI",
+    "MENU_QUIT",
+    "MENU_TOGGLE_ECO",
+    "MENU_TOGGLE_LIVE_HAPTICS",
+    "MENU_TOGGLE_PAUSE",
+    "MF_POPUP",
+    "TPM_BOTTOMALIGN",
+    "TPM_TRAY_FLAGS",
+    "TrayIconCache",
+    "TrayVisualStatus",
+    "detect_taskbar_light_theme",
+    "dispatch_tray_command",
+    "format_battery_status_ru",
+    "render_tray_icon_png",
+    "resolve_tray_visual_status",
+    "show_tray_context_menu",
+]

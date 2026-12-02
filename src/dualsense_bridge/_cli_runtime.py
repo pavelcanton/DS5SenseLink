@@ -5,15 +5,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import hashlib
 import http.client
+import importlib
 import json
 import os
+import pathlib
 import re
 import sys
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from dualsense_bridge.doctor._scrub import scrub_pii_text
+from dualsense_bridge.paths import user_data_dir
 from dualsense_bridge.protocol._validation import mask_mac_address, strip_control_chars
 
 if TYPE_CHECKING:
@@ -45,7 +50,7 @@ _MB_ICONERROR = 0x00000010
 
 
 class _ProcessEntry32W(ctypes.Structure):
-    """Exact Win32 tlhelp32.h PROCESSENTRY32W struct (zero OpenProcess)."""
+    """Exact Win32 tlhelp32.h PROCESSENTRY32W struct (pure Toolhelp32)."""
 
     _fields_ = [
         ("dwSize", ctypes.c_uint32),
@@ -103,7 +108,7 @@ def _bind_console_kernel32() -> Any:
 
 
 def _list_ancestor_pids_win32(k32: Any, pid: int, *, max_depth: int = 3) -> tuple[int, ...]:
-    """Walk parent PIDs via Toolhelp32 snapshot (zero OpenProcess) for --onefile GUI child."""
+    """Walk parent PIDs via handle-free Toolhelp32 snapshot for --onefile GUI child."""
     create_snap = getattr(k32, "CreateToolhelp32Snapshot", None)
     first_fn, next_fn = getattr(k32, "Process32FirstW", None), getattr(k32, "Process32NextW", None)
     close_fn = getattr(k32, "CloseHandle", None)
@@ -371,20 +376,253 @@ def format_device_extras(dev: object) -> str:
     return ", ".join(parts)
 
 
+_ERROR_ALREADY_EXISTS = 183
+_RUNTIME_MAX_BYTES = 4096
+_MS_SETTINGS_URIS: dict[str, str] = {
+    "open_windows_sound": "ms-settings:sound",
+    "open_windows_bluetooth": "ms-settings:bluetooth",
+    "open_windows_startup": "ms-settings:startupapps",
+}
+
+
+def compute_instance_mutex_name(data_dir: pathlib.Path | None = None) -> str:
+    """Compute deterministic per-user Win32 named mutex (`Local\\DualSenseBridge_v1_<hash>`)."""
+    base = data_dir if data_dir is not None else user_data_dir(create=False)
+    try:
+        resolved = str(base.resolve()).lower()
+    except OSError:
+        resolved = str(base).lower()
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+    return f"Local\\DualSenseBridge_v1_{digest}"
+
+
+class SingleInstanceMutex:
+    """Proactive Win32 named mutex acquired BEFORE HID/UDP/HTTP binds (CJ-50, T1-WIN-02)."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: pathlib.Path | None = None,
+        _kernel32: Any = None,
+        _get_last_error: Callable[[], int] | None = None,
+        _platform: str | None = None,
+    ) -> None:
+        self.name = compute_instance_mutex_name(data_dir)
+        self._k32_override = _kernel32
+        self._get_last_error = _get_last_error or ctypes.get_last_error
+        self._platform = sys.platform if _platform is None else _platform
+        self._k32: Any = None
+        self._handle: Any = None
+        self.already_running = False
+
+    def _load_k32(self) -> Any:
+        if self._k32_override is not None:
+            return self._k32_override
+        if self._platform != "win32":
+            return None
+        windll_cls: Any = getattr(ctypes, "WinDLL", None)
+        if windll_cls is None:
+            return None
+        from ctypes import wintypes
+
+        k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = wintypes.BOOL
+        return k32
+
+    def acquire(self) -> bool:
+        if self._handle is not None:
+            return True
+        try:
+            k32 = self._load_k32()
+        except (OSError, AttributeError):
+            return True
+        if k32 is None:
+            return True
+        try:
+            handle = k32.CreateMutexW(None, False, self.name)
+            last_err = int(self._get_last_error())
+        except (OSError, AttributeError, ctypes.ArgumentError):
+            return True
+        if not handle:
+            return True
+        if last_err == _ERROR_ALREADY_EXISTS:
+            self.already_running = True
+            with contextlib.suppress(OSError, AttributeError):
+                k32.CloseHandle(handle)
+            return False
+        self._k32, self._handle = k32, handle
+        return True
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        k32, self._k32 = self._k32, None
+        if handle and k32 is not None:
+            with contextlib.suppress(OSError, AttributeError):
+                k32.CloseHandle(handle)
+
+
+def runtime_state_path(data_dir: pathlib.Path | None = None) -> pathlib.Path:
+    base = data_dir if data_dir is not None else user_data_dir(create=False)
+    return base / "runtime.json"
+
+
+def write_runtime_state(
+    host: str,
+    port: int,
+    *,
+    pid: int | None = None,
+    data_dir: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    """Atomically write Zero-PII, zero-token runtime.json with bound loopback host/port."""
+    if host not in _LOOPBACK_HOSTS or isinstance(port, bool) or not isinstance(port, int):
+        return None
+    if not (1 <= port <= 65535) or port == 3240:
+        return None
+    from dualsense_bridge.core._runtime import _fs_guard as _fg
+
+    path = runtime_state_path(data_dir)
+    payload = {
+        "schema": 1,
+        "host": host,
+        "port": port,
+        "pid": int(os.getpid() if pid is None else pid),
+        "started_at": round(time.time(), 3),
+    }
+    try:
+        _fg.atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True))
+        return path
+    except (OSError, ValueError):
+        return None
+
+
+def read_runtime_state(*, data_dir: pathlib.Path | None = None) -> dict[str, Any] | None:
+    """Safely read Zero-PII runtime.json (symlink/reparse-guarded)."""
+    from dualsense_bridge.core._runtime import _fs_guard as _fg
+
+    path = runtime_state_path(data_dir)
+    try:
+        if (
+            not path.exists()
+            or _fg.has_symlink_or_mount_ancestor(path)
+            or _fg.is_symlink_or_reparse(path)
+        ):
+            return None
+        raw = _fg.read_bounded_regular_text(path, max_bytes=_RUNTIME_MAX_BYTES)
+        doc = _fg.loads_strict_json(raw)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    host, port = doc.get("host"), doc.get("port")
+    if (
+        host not in _LOOPBACK_HOSTS
+        or isinstance(port, bool)
+        or not isinstance(port, int)
+        or not (1 <= port <= 65535)
+        or port == 3240
+    ):
+        return None
+    return {"host": str(host), "port": port, "pid": int(doc.get("pid", 0) or 0)}
+
+
+def remove_runtime_state(*, data_dir: pathlib.Path | None = None) -> None:
+    path = runtime_state_path(data_dir)
+    with contextlib.suppress(OSError):
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+
+
+def handoff_to_running_instance(
+    fallback_host: str,
+    fallback_port: int,
+    *,
+    open_browser: bool,
+    open_url: Callable[[str], Any],
+    data_dir: pathlib.Path | None = None,
+) -> bool:
+    """Open existing Bridge UI in <50ms using runtime.json or fallback loopback port."""
+    info = read_runtime_state(data_dir=data_dir)
+    host = str(info["host"]) if info is not None else fallback_host
+    port = int(info["port"]) if info is not None else fallback_port
+    if not probe_existing_bridge_instance(host, port, timeout_s=0.35):
+        if info is None or (host, port) == (fallback_host, fallback_port):
+            return False
+        host, port = fallback_host, fallback_port
+        if not probe_existing_bridge_instance(host, port, timeout_s=0.35):
+            return False
+    if open_browser:
+        host_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        with contextlib.suppress(Exception):
+            open_url(f"http://{host_url}:{port}")
+    return True
+
+
+def acquire_serve_mutex(
+    host: str,
+    port: int,
+    *,
+    open_browser: bool,
+    open_url: Callable[[str], Any],
+    data_dir: pathlib.Path | None = None,
+) -> tuple[SingleInstanceMutex | None, bool]:
+    """Acquire proactive single-instance mutex before HID/UDP bind (skipped on ephemeral port 0)."""
+    if port == 0:
+        return None, False
+    mutex = SingleInstanceMutex(data_dir=data_dir)
+    if mutex.acquire():
+        return mutex, False
+    if handoff_to_running_instance(
+        host, port, open_browser=open_browser, open_url=open_url, data_dir=data_dir
+    ):
+        return mutex, True
+    return mutex, False
+
+
 def build_tray_state(engine: DualSenseWorkbenchEngine) -> TrayState:
     from dualsense_bridge.core.win32_tray import TrayState
 
     snap = engine.get_snapshot()
     arb, inp = snap["arbitration"], snap["input"]
     standby_no_hw = bool(snap.get("is_mock")) and snap.get("explicit_mock") is False
+    raw_pg = snap.get("power_guardian")
+    pg: dict[str, Any] = raw_pg if isinstance(raw_pg, dict) else {}
+    raw_cfg = pg.get("config")
+    pg_cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+    if "auto_eco_throttle_enabled" in pg_cfg:
+        auto_eco = bool(pg_cfg["auto_eco_throttle_enabled"])
+    else:
+        with contextlib.suppress(Exception):
+            st_pg = engine.get_power_guardian_status()
+            if isinstance(st_pg, dict) and isinstance(st_pg.get("config"), dict):
+                pg_cfg = st_pg["config"]
+        auto_eco = bool(pg_cfg.get("auto_eco_throttle_enabled", True))
+    easy_preset = "auto"
+    if isinstance(easy := snap.get("easy"), dict):
+        easy_preset = str(easy.get("preset") or "auto")
+    elif hasattr(engine, "_easy_ctrl") and engine._easy_ctrl is not None:
+        with contextlib.suppress(Exception):
+            easy_preset = str(engine._easy_ctrl.get_state().preset)
+    connected = False if standby_no_hw else bool(snap["connected"])
+    bat_pct = 0 if standby_no_hw else int(inp["battery_percent"])
     return TrayState(
         connection_mode=arb["connection_mode"],
-        connected=False if standby_no_hw else bool(snap["connected"]),
-        battery_percent=0 if standby_no_hw else int(inp["battery_percent"]),
+        connected=connected,
+        battery_percent=bat_pct,
         battery_status="unknown" if standby_no_hw else inp["battery_status"],
         active_label=str(arb.get("label") or "Default"),
         live_haptics_running=bool(snap["audio"]["live_haptics"]["running"]),
-        eco_active=bool(snap.get("power_guardian", {}).get("eco_active", False)),
+        eco_active=bool(pg.get("eco_active", False)),
+        auto_eco_enabled=auto_eco,
+        manual_pause=bool(snap.get("manual_pause", arb.get("manual_pause", False))),
+        easy_preset=easy_preset,
+        yield_active=bool(arb.get("yield_active", False)),
+        dock_sleep_active=bool(snap.get("dock_sleep_active", False)),
+        low_battery=bool(
+            connected and str(inp["battery_status"]) == "discharging" and bat_pct <= 15
+        ),
     )
 
 
@@ -400,6 +638,147 @@ async def tray_refresh_loop(
             tray.update_state(build_tray_state(engine))
 
 
+def format_doctor_markdown_bundle(report: Any, *, app_version: str = "0.6.4") -> dict[str, object]:
+    """Return Zero-PII Doctor Markdown/JSON export bundle (uses doctor.report_export if present)."""
+    with contextlib.suppress(ImportError, AttributeError):
+        mod = importlib.import_module("dualsense_bridge.doctor.report_export")
+        fn = getattr(mod, "build_doctor_export_bundle", None)
+        if callable(fn):
+            res: dict[str, object] = fn(
+                report, app_version=app_version, os_build=int(getattr(report, "os_build", 0))
+            )
+            return res
+    lines = [
+        f"# DualSense Bridge System Doctor (v{app_version})",
+        "",
+        f"- **Windows Build:** `{getattr(report, 'os_build', 0)}`",
+        f"- **Warnings:** `{getattr(report, 'warning_count', 0)}` | "
+        f"**Errors:** `{getattr(report, 'error_count', 0)}`",
+        "",
+        "| Level | Check | Summary |",
+        "|---|---|---|",
+    ]
+    for item in getattr(report, "items", ()):
+        lvl = str(getattr(item, "level", "info")).upper()
+        code = scrub_pii_text(str(getattr(item, "code", "")))
+        summ = scrub_pii_text(str(getattr(item, "summary", ""))).replace("|", "/")
+        lines.append(f"| `{lvl}` | `{code}` | {summ} |")
+    md = "\n".join(lines) + "\n"
+    return {
+        "markdown": md,
+        "json": report.to_dict() if hasattr(report, "to_dict") else {},
+        "generated_at": round(time.time(), 3),
+    }
+
+
+def _trigger_guided_settings_action(action: str, open_url: Callable[[str], Any]) -> None:
+    with contextlib.suppress(ImportError, AttributeError):
+        mod = importlib.import_module("dualsense_bridge.doctor.actions")
+        fn = getattr(mod, "execute_doctor_action", None)
+        if callable(fn):
+            fn(action)
+            return
+    if (uri := _MS_SETTINGS_URIS.get(action)) is not None:
+        with contextlib.suppress(Exception):
+            open_url(uri)
+
+
+def _copy_doctor_markdown_to_clipboard() -> bool:
+    from dualsense_bridge import __version__
+    from dualsense_bridge.core._runtime._win32_clipboard import copy_text_to_clipboard
+    from dualsense_bridge.doctor import run_diagnostics
+
+    bundle = format_doctor_markdown_bundle(run_diagnostics(), app_version=__version__)
+    return copy_text_to_clipboard(str(bundle.get("markdown", "")))
+
+
+def run_autostart_cli(action: str, *, port: int = 8765, as_json: bool = False) -> int:
+    """Execute `dualsense-bridge autostart status|on|off` (T1-WIN-04, read-only audit)."""
+    from dualsense_bridge.core._runtime._easy_preset import (
+        get_autostart_audit,
+        set_autostart_enabled,
+    )
+
+    if action == "on":
+        set_autostart_enabled(True, port=port)
+    elif action == "off":
+        set_autostart_enabled(False, port=port)
+    elif action != "status":
+        err(f"ERROR: Unsupported autostart action: {action!r}")
+        return 2
+    audit = get_autostart_audit()
+    if as_json:
+        safe_print(json.dumps(audit, indent=2, ensure_ascii=True))
+    else:
+        state = "ON" if audit.get("enabled") else "OFF"
+        tm_flag = " (disabled in Task Manager)" if audit.get("disabled_in_task_manager") else ""
+        stale = " (stale path)" if audit.get("stale_path") else ""
+        safe_print(f"Autostart: {state}{tm_flag}{stale} | port={audit.get('port')}")
+    return 0
+
+
+def start_power_events_watcher(engine: DualSenseWorkbenchEngine) -> Any:
+    """Start zero-HWND Win32 Sleep/Resume watcher for the running engine (T1-WIN-03)."""
+    from dualsense_bridge.core._runtime._power_events import (
+        Win32PowerEventsWatcher,
+        apply_engine_resume,
+        apply_engine_suspend,
+    )
+
+    watcher = Win32PowerEventsWatcher(
+        on_suspend=lambda: apply_engine_suspend(engine),
+        on_resume=lambda: apply_engine_resume(engine),
+    )
+    watcher.start()
+    return watcher
+
+
+def _spawn_tray_bg(
+    fn: Callable[[], Any],
+    shutdown_event: asyncio.Event,
+    loop: asyncio.AbstractEventLoop,
+    bg_tasks: set[asyncio.Task[None]],
+) -> None:
+    if shutdown_event.is_set():
+        return
+
+    async def _worker() -> None:
+        if not shutdown_event.is_set():
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(fn)
+
+    def _spawn() -> None:
+        if not shutdown_event.is_set():
+            task = loop.create_task(_worker())
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
+
+    with contextlib.suppress(RuntimeError):
+        loop.call_soon_threadsafe(_spawn)
+
+
+def _toggle_tray_live_haptics(engine: DualSenseWorkbenchEngine) -> None:
+    if engine.get_live_haptics_status().running:
+        engine.stop_live_haptics()
+        return
+    snap = engine.get_snapshot()
+    standby = bool(snap.get("is_mock")) and snap.get("explicit_mock") is False
+    if standby or not snap.get("connected", True):
+        return
+    engine.start_live_haptics("auto")
+
+
+def _toggle_tray_eco(engine: DualSenseWorkbenchEngine) -> None:
+    cur = bool(engine.get_power_guardian_status()["config"]["auto_eco_throttle_enabled"])
+    engine.update_power_guardian_config({"auto_eco_throttle_enabled": not cur})
+
+
+def _toggle_tray_pause(engine: DualSenseWorkbenchEngine) -> None:
+    snap = engine.get_snapshot()
+    cur = bool(snap.get("manual_pause", snap.get("arbitration", {}).get("manual_pause", False)))
+    engine.set_manual_pause(not cur)
+
+
 def make_tray_callbacks(
     engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop, bg_tasks: set[asyncio.Task[None]], *,
@@ -408,32 +787,7 @@ def make_tray_callbacks(
     from dualsense_bridge.core.win32_tray import TrayCallbacks
 
     def _run_bg(fn: Callable[[], Any]) -> None:
-        if shutdown_event.is_set():
-            return
-
-        async def _worker() -> None:
-            if not shutdown_event.is_set():
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(fn)
-
-        def _spawn() -> None:
-            if not shutdown_event.is_set():
-                task = loop.create_task(_worker())
-                bg_tasks.add(task)
-                task.add_done_callback(bg_tasks.discard)
-
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(_spawn)
-
-    def _toggle_live() -> None:
-        if engine.get_live_haptics_status().running:
-            engine.stop_live_haptics()
-        else:
-            engine.start_live_haptics("auto")
-
-    def _toggle_eco() -> None:
-        cur = bool(engine.get_power_guardian_status()["config"]["auto_eco_throttle_enabled"])
-        engine.update_power_guardian_config({"auto_eco_throttle_enabled": not cur})
+        _spawn_tray_bg(fn, shutdown_event, loop, bg_tasks)
 
     def _quit() -> None:
         with contextlib.suppress(RuntimeError):
@@ -441,9 +795,25 @@ def make_tray_callbacks(
 
     return TrayCallbacks(
         on_open_ui=lambda: _run_bg(lambda: open_url(url)),
-        on_toggle_live_haptics=lambda: _run_bg(_toggle_live),
-        on_toggle_eco=lambda: _run_bg(_toggle_eco),
-        on_disconnect_bt=lambda: _run_bg(engine.disconnect_bluetooth), on_quit=_quit,
+        on_open_pro=lambda: _run_bg(lambda: open_url(f"{url}#pro")),
+        on_select_easy_preset=lambda p: _run_bg(
+            lambda: engine.get_easy_controller().apply_preset(p)
+        ),
+        on_toggle_pause=lambda: _run_bg(lambda: _toggle_tray_pause(engine)),
+        on_toggle_live_haptics=lambda: _run_bg(lambda: _toggle_tray_live_haptics(engine)),
+        on_toggle_eco=lambda: _run_bg(lambda: _toggle_tray_eco(engine)),
+        on_disconnect_bt=lambda: _run_bg(engine.disconnect_bluetooth),
+        on_copy_doctor_md=lambda: _run_bg(_copy_doctor_markdown_to_clipboard),
+        on_open_windows_sound=lambda: _run_bg(
+            lambda: _trigger_guided_settings_action("open_windows_sound", open_url)
+        ),
+        on_open_windows_bt=lambda: _run_bg(
+            lambda: _trigger_guided_settings_action("open_windows_bluetooth", open_url)
+        ),
+        on_open_windows_startup=lambda: _run_bg(
+            lambda: _trigger_guided_settings_action("open_windows_startup", open_url)
+        ),
+        on_quit=_quit,
     )
 
 
@@ -543,7 +913,11 @@ async def teardown_serve(
     tray_task: asyncio.Task[None] | None = None,
     tray: WindowsTrayController | None = None,
     tray_bg_tasks: set[asyncio.Task[None]] | None = None,
+    power_watcher: Any = None,
 ) -> None:
+    if power_watcher is not None:
+        with contextlib.suppress(Exception):
+            power_watcher.stop()
     pending: list[asyncio.Task[Any]] = [t for t in (tray_task,) if t is not None]
     if tray_bg_tasks:
         pending.extend(list(tray_bg_tasks))

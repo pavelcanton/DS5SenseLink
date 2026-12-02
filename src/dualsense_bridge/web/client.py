@@ -17,9 +17,13 @@ import http.client
 import ipaddress
 import json
 import math
+import pathlib
 import sys
+import time
+import urllib.parse
 from typing import Any
 
+from dualsense_bridge.paths import user_data_dir
 from dualsense_bridge.protocol.triggers import (
     TRIGGER_PRESETS,
     TriggerEffect,
@@ -44,6 +48,86 @@ _VALID_MODES: tuple[TriggerModeName, ...] = (
 )
 _REDACTED_KEYS: frozenset[str] = frozenset({"csrf_token", "x-csrf-token"})
 _EASY_PRESETS: tuple[str, ...] = ("auto", "fps", "race", "story", "eco")
+_OVERLAY_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    "layout": ("full", "compact", "minimal", "bar"),
+    "theme": ("dark", "light", "esports", "chroma"),
+    "blur": ("1", "0"),
+    "opacity": ("0", "50", "75", "90", "100"),
+    "scale": ("75", "100", "125", "150"),
+    "hide_offline": ("0", "1"),
+    "lang": ("en", "ru"),
+}
+_OVERLAY_DEFAULTS: dict[str, str] = {
+    "layout": "full",
+    "theme": "dark",
+    "blur": "1",
+    "opacity": "90",
+    "scale": "100",
+    "hide_offline": "0",
+    "lang": "en",
+}
+
+
+def discover_runtime_endpoint(
+    *, data_dir: pathlib.Path | None = None
+) -> tuple[str, int] | None:
+    """Read Zero-PII runtime.json (stdlib-only) to auto-discover running Bridge host & port."""
+    base = data_dir if data_dir is not None else user_data_dir(create=False)
+    path = base / "runtime.json"
+    try:
+        if not path.exists() or path.is_symlink():
+            return None
+        raw = path.read_bytes()
+        if len(raw) > 4096:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    try:
+        host = validate_loopback_host(doc.get("host"))
+        port = validate_local_port(doc.get("port"))
+    except ClientValidationError:
+        return None
+    return host, port
+
+
+def build_overlay_url(
+    host: str = DEFAULT_BRIDGE_HOST,
+    port: int = DEFAULT_BRIDGE_PORT,
+    *,
+    layout: str = "full",
+    theme: str = "dark",
+    blur: str = "1",
+    opacity: str = "90",
+    scale: str = "100",
+    hide_offline: str = "0",
+    lang: str = "en",
+) -> str:
+    """Build a strictly allowlisted OBS `/overlay` URL matching Frozen Contract Section 4.3."""
+    clean_host = validate_loopback_host(host)
+    clean_port = validate_local_port(port)
+    raw_params = {
+        "layout": str(layout).strip().lower(),
+        "theme": str(theme).strip().lower(),
+        "blur": str(blur).strip(),
+        "opacity": str(opacity).strip(),
+        "scale": str(scale).strip(),
+        "hide_offline": str(hide_offline).strip(),
+        "lang": str(lang).strip().lower(),
+    }
+    query: list[tuple[str, str]] = []
+    for key, val in raw_params.items():
+        allowed = _OVERLAY_ALLOWLIST[key]
+        if val not in allowed:
+            raise ClientValidationError(
+                f"Invalid overlay {key} {val!r}; allowed: {', '.join(allowed)}"
+            )
+        if val != _OVERLAY_DEFAULTS[key]:
+            query.append((key, val))
+    base = f"http://{_format_host_header(clean_host, clean_port)}/overlay"
+    return f"{base}?{urllib.parse.urlencode(query)}" if query else base
 
 
 class ClientValidationError(ValueError):
@@ -378,6 +462,59 @@ class BridgeLocalClient:
     def stop_haptics(self) -> dict[str, Any]:
         return self.post("/api/audio/live/stop", {})
 
+    def toggle_haptics(self, sink_mode: str = "auto") -> dict[str, Any]:
+        st = self.get_status()
+        running = bool(_as_dict(_as_dict(st.get("audio")).get("live_haptics")).get("running"))
+        return self.stop_haptics() if running else self.start_haptics(sink_mode)
+
+    def set_bridge_pause(self, paused: bool) -> dict[str, Any]:
+        return self.post("/api/bridge/pause", {"paused": bool(paused)})
+
+    def toggle_bridge_pause(self) -> dict[str, Any]:
+        st = self.get_status()
+        cur = bool(st.get("manual_pause", _as_dict(st.get("arbitration")).get("manual_pause")))
+        return self.set_bridge_pause(not cur)
+
+    def cycle_easy_preset(self, *, prev: bool = False) -> dict[str, Any]:
+        cur = "auto"
+        with contextlib.suppress(ClientTransportError):
+            doc = self.get("/api/easy/status")
+            easy = _as_dict(_as_dict(doc.get("data")).get("easy"))
+            cur = str(easy.get("preset") or "auto").strip().lower()
+        idx = _EASY_PRESETS.index(cur) if cur in _EASY_PRESETS else 0
+        nxt = _EASY_PRESETS[(idx - 1 if prev else idx + 1) % len(_EASY_PRESETS)]
+        return self.set_easy_preset(nxt)
+
+    def wait_ready(
+        self, *, wait_timeout: float = 10.0, poll_interval_s: float = 0.2
+    ) -> dict[str, Any]:
+        if isinstance(wait_timeout, bool) or not isinstance(wait_timeout, (int, float)):
+            raise ClientValidationError(f"Invalid wait_timeout: {wait_timeout!r}")
+        limit = float(wait_timeout)
+        if not math.isfinite(limit) or not 0.1 <= limit <= 120.0:
+            raise ClientValidationError("wait_timeout must be in [0.1, 120.0]")
+        deadline = time.monotonic() + limit
+        last_err: ClientTransportError | None = None
+        while True:
+            try:
+                return self.get_status()
+            except ClientTransportError as exc:
+                last_err = exc
+                if time.monotonic() >= deadline:
+                    raise last_err from exc
+                time.sleep(min(poll_interval_s, max(0.02, deadline - time.monotonic())))
+
+    def get_doctor(self, *, markdown: bool = False) -> dict[str, Any]:
+        fmt = "markdown" if markdown else "json"
+        try:
+            doc = self.get(f"/api/doctor/export?format={fmt}")
+            data = doc.get("data")
+            return data if isinstance(data, dict) else doc
+        except ClientTransportError:
+            doc = self.get("/api/doctor")
+            data = doc.get("data")
+            return data if isinstance(data, dict) else doc
+
     def set_yield(self, enabled: bool, *, game_id: str | None = None) -> dict[str, Any]:
         if game_id is not None and game_id.strip():
             return self.post(
@@ -443,6 +580,10 @@ def _build_common_ctl_parent() -> argparse.ArgumentParser:
     parent.add_argument(
         "--json", action="store_true", default=argparse.SUPPRESS, help="JSON output"
     )
+    parent.add_argument(
+        "--soft-fail", action="store_true", default=argparse.SUPPRESS,
+        help="Exit 0 instead of 3 when DualSense Bridge is not running",
+    )
     return parent
 
 
@@ -477,23 +618,35 @@ def _add_ctl_trigger_and_profile_parsers(
     p_ep.add_argument("preset", choices=_EASY_PRESETS, help="Feel preset (auto/fps/race/story/eco)")
     p_ep.add_argument("--triggers", type=int, default=None, help="Trigger strength 0..100")
     p_ep.add_argument("--haptics", type=int, default=None, help="Haptics strength 0..100")
+    p_ec = es.add_parser("cycle", parents=[common], help="Cycle Simple-mode Feel preset")
+    p_ec.add_argument("--prev", action="store_true", help="Cycle backwards")
 
 
-def register_ctl_subparser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+def _add_ctl_power_user_parsers(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    common: argparse.ArgumentParser,
 ) -> None:
-    """Register `dualsense-bridge ctl` and all headless remote subcommands."""
-    common = _build_common_ctl_parent()
-    p_ctl = subparsers.add_parser("ctl", help="Headless local CLI remote for a running Bridge")
-    p_ctl.add_argument("--host", default=DEFAULT_BRIDGE_HOST, help="Loopback host (127.0.0.1)")
-    p_ctl.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help="Bridge HTTP port")
-    p_ctl.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Timeout seconds")
-    p_ctl.add_argument("--json", action="store_true", help="Print strict JSON output")
-    sub = p_ctl.add_subparsers(dest="ctl_group", required=True)
-    sub.add_parser("status", parents=[common], help="Show Bridge controller & runtime status")
-    sub.add_parser("battery", parents=[common], help="Show controller battery level & status")
-    _add_ctl_trigger_and_profile_parsers(sub, common)
+    sub.add_parser("pause", parents=[common], help="Pause Bridge HID output & disarm triggers")
+    sub.add_parser("resume", parents=[common], help="Resume Bridge HID output")
+    sub.add_parser("toggle-pause", parents=[common], help="Toggle manual Bridge pause")
+    p_wr = sub.add_parser("wait-ready", parents=[common], help="Wait until local Bridge responds")
+    p_wr.add_argument("--wait-timeout", type=float, default=10.0, help="Max wait seconds")
+    p_ov = sub.add_parser("overlay-url", parents=[common], help="Build OBS /overlay URL")
+    p_ov.add_argument("--layout", default="full", choices=_OVERLAY_ALLOWLIST["layout"])
+    p_ov.add_argument("--theme", default="dark", choices=_OVERLAY_ALLOWLIST["theme"])
+    p_ov.add_argument("--blur", default="1", choices=_OVERLAY_ALLOWLIST["blur"])
+    p_ov.add_argument("--opacity", default="90", choices=_OVERLAY_ALLOWLIST["opacity"])
+    p_ov.add_argument("--scale", default="100", choices=_OVERLAY_ALLOWLIST["scale"])
+    p_ov.add_argument("--hide-offline", default="0", choices=_OVERLAY_ALLOWLIST["hide_offline"])
+    p_ov.add_argument("--lang", default="en", choices=_OVERLAY_ALLOWLIST["lang"])
+    p_doc = sub.add_parser("doctor", parents=[common], help="Fetch System Doctor export")
+    p_doc.add_argument("--markdown", action="store_true", help="Print Zero-PII Markdown report")
 
+
+def _add_ctl_runtime_parsers(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    common: argparse.ArgumentParser,
+) -> None:
     p_rec = sub.add_parser("recipe", parents=[common], help="Apply DSB1: trigger recipe")
     rs = p_rec.add_subparsers(dest="ctl_action", required=True)
     p_ra = rs.add_parser("apply", parents=[common], help="Apply DSB1: recipe code now")
@@ -505,6 +658,8 @@ def register_ctl_subparser(
     p_hs = hs.add_parser("start", parents=[common], help="Start live Audio-to-Haptics")
     p_hs.add_argument("--sink", choices=("auto", "usb_4ch", "bt_0x32", "mock"), default="auto")
     hs.add_parser("stop", parents=[common], help="Stop live Audio-to-Haptics")
+    p_ht = hs.add_parser("toggle", parents=[common], help="Toggle live Audio-to-Haptics")
+    p_ht.add_argument("--sink", choices=("auto", "usb_4ch", "bt_0x32", "mock"), default="auto")
 
     p_yld = sub.add_parser("yield", parents=[common], help="Toggle native USB / Direct-HID yield")
     ys = p_yld.add_subparsers(dest="ctl_action", required=True)
@@ -519,12 +674,62 @@ def register_ctl_subparser(
     p_ds.add_argument("--dsu-port", type=int, default=26760, help="DSU UDP port (not 3240)")
     ds.add_parser("stop", parents=[common], help="Stop DSU motion UDP server")
 
+
+def register_ctl_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    """Register `dualsense-bridge ctl` and all headless remote subcommands."""
+    common = _build_common_ctl_parent()
+    p_ctl = subparsers.add_parser("ctl", help="Headless local CLI remote for a running Bridge")
+    p_ctl.add_argument("--host", default=None, help="Loopback host (default auto/127.0.0.1)")
+    p_ctl.add_argument("--port", type=int, default=None, help="Bridge HTTP port (default auto)")
+    p_ctl.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Timeout seconds")
+    p_ctl.add_argument("--json", action="store_true", help="Print strict JSON output")
+    p_ctl.add_argument(
+        "--soft-fail", action="store_true", help="Exit 0 when Bridge is unreachable"
+    )
+    sub = p_ctl.add_subparsers(dest="ctl_group", required=True)
+    sub.add_parser("status", parents=[common], help="Show Bridge controller & runtime status")
+    sub.add_parser("battery", parents=[common], help="Show controller battery level & status")
+    _add_ctl_trigger_and_profile_parsers(sub, common)
+    _add_ctl_runtime_parsers(sub, common)
     sub.add_parser("bt-disconnect", parents=[common], help="Request Bluetooth controller sleep")
     p_slot = sub.add_parser("slot", parents=[common], help="Select active controller slot (0..3)")
     ss = p_slot.add_subparsers(dest="ctl_action", required=True)
     p_ss = ss.add_parser("select", parents=[common], help="Select active controller slot")
     p_ss.add_argument("slot_id", type=int, help="Controller slot index (0..3)")
     p_ss.add_argument("--profile", default=None, help="Optional profile ID for this slot")
+    _add_ctl_power_user_parsers(sub, common)
+
+
+def _dispatch_power_ctl(client: BridgeLocalClient, grp: str, act: str, args: Any) -> Any:
+    if grp == "haptics":
+        if act == "toggle":
+            return client.toggle_haptics(getattr(args, "sink", "auto"))
+        return client.start_haptics(args.sink) if act == "start" else client.stop_haptics()
+    if grp == "easy":
+        if act == "cycle":
+            return client.cycle_easy_preset(prev=bool(getattr(args, "prev", False)))
+        return client.set_easy_preset(
+            args.preset, trigger_strength=args.triggers, haptics_strength=args.haptics
+        )
+    if grp == "pause":
+        return client.set_bridge_pause(True)
+    if grp == "resume":
+        return client.set_bridge_pause(False)
+    if grp == "toggle-pause":
+        return client.toggle_bridge_pause()
+    if grp == "wait-ready":
+        return client.wait_ready(wait_timeout=float(getattr(args, "wait_timeout", 10.0)))
+    if grp == "overlay-url":
+        url = build_overlay_url(
+            client.host, client.port, layout=args.layout, theme=args.theme, blur=args.blur,
+            opacity=args.opacity, scale=args.scale, hide_offline=args.hide_offline, lang=args.lang,
+        )
+        return {"url": url}
+    if grp == "doctor":
+        return client.get_doctor(markdown=bool(getattr(args, "markdown", False)))
+    raise ClientValidationError(f"Unsupported ctl command: {grp}")
 
 
 def _dispatch_ctl(client: BridgeLocalClient, args: argparse.Namespace) -> Any:
@@ -546,8 +751,6 @@ def _dispatch_ctl(client: BridgeLocalClient, args: argparse.Namespace) -> Any:
         return client.apply_trigger(args.side, trig)
     if grp == "recipe":
         return client.apply_recipe(args.code, save_as=args.save_as)
-    if grp == "haptics":
-        return client.start_haptics(args.sink) if act == "start" else client.stop_haptics()
     if grp == "yield":
         return client.set_yield(act == "on", game_id=args.game)
     if grp == "dsu":
@@ -560,14 +763,19 @@ def _dispatch_ctl(client: BridgeLocalClient, args: argparse.Namespace) -> Any:
         return client.disconnect_bt()
     if grp == "slot":
         return client.select_slot(args.slot_id, profile_id=args.profile)
-    if grp == "easy":
-        return client.set_easy_preset(
-            args.preset, trigger_strength=args.triggers, haptics_strength=args.haptics
-        )
-    raise ClientValidationError(f"Unsupported ctl command: {grp}")
+    return _dispatch_power_ctl(client, grp, act, args)
 
 
-def _format_human_output(group: str, result: Any) -> str:
+def _format_human_output(group: str, result: Any, *, args: Any = None) -> str:
+    if group == "overlay-url" and isinstance(result, dict) and isinstance(result.get("url"), str):
+        return str(result["url"])
+    if (
+        group == "doctor"
+        and bool(getattr(args, "markdown", False))
+        and isinstance(result, dict)
+        and isinstance(result.get("markdown"), str)
+    ):
+        return str(result["markdown"]).rstrip("\n")
     if group == "status" and isinstance(result, dict):
         dev = _as_dict(result.get("device"))
         arb = _as_dict(result.get("arbitration"))
@@ -600,21 +808,50 @@ def _safe_write(text: str, *, file: Any = None, flush: bool = False) -> None:
         print(text, file=stream, flush=flush)
 
 
+def _resolve_ctl_host_port(args: argparse.Namespace) -> tuple[str, int]:
+    raw_host = getattr(args, "host", None)
+    raw_port = getattr(args, "port", None)
+    if raw_host is None or raw_port is None:
+        discovered = discover_runtime_endpoint()
+        if discovered is not None:
+            return (
+                discovered[0] if raw_host is None else str(raw_host),
+                discovered[1] if raw_port is None else int(raw_port),
+            )
+    return (
+        DEFAULT_BRIDGE_HOST if raw_host is None else str(raw_host),
+        DEFAULT_BRIDGE_PORT if raw_port is None else int(raw_port),
+    )
+
+
 def run_ctl_command(args: argparse.Namespace) -> int:
     """Execute a parsed `dualsense-bridge ctl` command with clean exit codes (0/2/3)."""
+    as_json = bool(getattr(args, "json", False))
+    soft_fail = bool(getattr(args, "soft_fail", False))
     try:
-        client = BridgeLocalClient(host=args.host, port=args.port, timeout=args.timeout)
+        host, port = _resolve_ctl_host_port(args)
+        client = BridgeLocalClient(host=host, port=port, timeout=args.timeout)
         result = strip_csrf_tokens(_dispatch_ctl(client, args))
     except ClientValidationError as exc:
         _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
     except ClientTransportError as exc:
+        if soft_fail:
+            if as_json:
+                _safe_write(
+                    json.dumps(
+                        {"ok": False, "soft_failed": True, "error": str(exc)},
+                        indent=2,
+                        ensure_ascii=True,
+                    )
+                )
+            return 0
         _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 3
-    if bool(getattr(args, "json", False)):
+    if as_json:
         _safe_write(json.dumps(result, indent=2, ensure_ascii=True))
     else:
-        _safe_write(_format_human_output(str(args.ctl_group), result))
+        _safe_write(_format_human_output(str(args.ctl_group), result, args=args))
     return 0
 
 
@@ -626,7 +863,9 @@ __all__ = [
     "BridgeLocalClient",
     "ClientTransportError",
     "ClientValidationError",
+    "build_overlay_url",
     "build_validated_trigger_payload",
+    "discover_runtime_endpoint",
     "register_ctl_subparser",
     "run_ctl_command",
     "strip_csrf_tokens",
