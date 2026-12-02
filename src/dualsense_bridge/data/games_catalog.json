@@ -1173,5 +1173,61 @@
     "recommended_mods": [],
     "steam_app_id": 3321460,
     "notes": "Автопрофиль action_rpg с тактильной отдачей ударов + живая Audio-to-Haptics."
+  },
+  {
+    "id": "ets2",
+    "title": "Euro Truck Simulator 2",
+    "exe_names": ["eurotrucks2.exe"],
+    "profile_id": "racing_sim",
+    "category": "Racing Telemetry",
+    "native_dualsense_usb": false,
+    "native_dualsense_bt": false,
+    "passthrough_mode": "telemetry",
+    "telemetry_source": "scs",
+    "recommended_mods": [],
+    "steam_app_id": 227300,
+    "notes": "Живая телеметрия SCS SDK (shared memory): сопротивление педалей газа и тормоза, обороты двигателя и дорожные неровности."
+  },
+  {
+    "id": "ats",
+    "title": "American Truck Simulator",
+    "exe_names": ["amtrucks.exe"],
+    "profile_id": "racing_sim",
+    "category": "Racing Telemetry",
+    "native_dualsense_usb": false,
+    "native_dualsense_bt": false,
+    "passthrough_mode": "telemetry",
+    "telemetry_source": "scs",
+    "recommended_mods": [],
+    "steam_app_id": 270880,
+    "notes": "Живая телеметрия SCS SDK (shared memory): сопротивление педалей, переключение передач и вибрация тягача."
+  },
+  {
+    "id": "dirt_rally_2",
+    "title": "DiRT Rally 2.0",
+    "exe_names": ["dirtrally2.exe"],
+    "profile_id": "racing_sim",
+    "category": "Racing Telemetry",
+    "native_dualsense_usb": false,
+    "native_dualsense_bt": false,
+    "passthrough_mode": "telemetry",
+    "telemetry_source": "codemasters",
+    "recommended_mods": [],
+    "steam_app_id": 690790,
+    "notes": "Живая UDP-телеметрия Codemasters (порт 20777): гравий, пробуксовка колёс, торможение и работа подвески."
+  },
+  {
+    "id": "ea_wrc",
+    "title": "EA SPORTS WRC",
+    "exe_names": ["WRC.exe"],
+    "profile_id": "racing_sim",
+    "category": "Racing Telemetry",
+    "native_dualsense_usb": false,
+    "native_dualsense_bt": false,
+    "passthrough_mode": "telemetry",
+    "telemetry_source": "codemasters",
+    "recommended_mods": [],
+    "steam_app_id": 1849250,
+    "notes": "Живая UDP-телеметрия Codemasters/EA WRC (порт 20777): обратная связь тормоза, сцепление с трассой и обороты двигателя."
   }
 ]

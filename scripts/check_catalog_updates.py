@@ -44,6 +44,9 @@ _TAG_URL_RE = re.compile(
 _LATEST_API_PATH_RE = re.compile(
     r"^/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/releases/latest$"
 )
+_RELEASES_LIST_API_PATH_RE = re.compile(
+    r"^/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/releases$"
+)
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._/+-]{1,128}$")
 _SHA256_RE = re.compile(r"^sha256:([a-fA-F0-9]{64})$")
 
@@ -56,7 +59,8 @@ _CN_RE = re.compile(r"(?:^|[-_.])(?:cn|zh|chs)(?:[-_.]|$)")
 _MD_ESCAPE_RE = re.compile(r"([\\`|\[\]()*_~])")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 
-ReleaseFetcher = Callable[[str], dict[str, Any] | None]
+ReleasePayload = dict[str, Any] | list[dict[str, Any]] | None
+ReleaseFetcher = Callable[[str], ReleasePayload]
 
 
 class GitHubApiError(RuntimeError):
@@ -134,8 +138,8 @@ def _has_control_or_backslash(text: str) -> bool:
 
 
 def _validate_github_api_url(url: str) -> str:
-    """Strictly allowlist HTTPS GitHub Releases latest API URLs with zero traversal/SSRF."""
-    if not url or _has_control_or_backslash(url) or any(ch in url for ch in (";", "?", "#")):
+    """Strictly allowlist HTTPS GitHub Releases API URLs (latest or monorepo per_page=30)."""
+    if not url or _has_control_or_backslash(url) or any(ch in url for ch in (";", "#")):
         raise ValueError(f"Blocked malformed GitHub API URL: {url!r}")
     parsed = urlsplit(url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() != "api.github.com":
@@ -146,10 +150,19 @@ def _validate_github_api_url(url: str) -> str:
         raise ValueError(f"Blocked non-standard HTTPS port: {parsed.port}")
     if parsed.netloc.lower() not in ("api.github.com", "api.github.com:443"):
         raise ValueError(f"Blocked malformed GitHub API authority: {parsed.netloc!r}")
-    if parsed.query or parsed.fragment or ".." in parsed.path.split("/"):
+    if parsed.fragment or ".." in parsed.path.split("/"):
         raise ValueError(f"Blocked unsafe GitHub API path/query: {parsed.path!r}")
-    match = _LATEST_API_PATH_RE.match(parsed.path)
-    if not match or match.group("owner") in (".", "..") or match.group("repo") in (".", ".."):
+    match_latest = _LATEST_API_PATH_RE.match(parsed.path)
+    match_list = _RELEASES_LIST_API_PATH_RE.match(parsed.path)
+    if match_latest is not None:
+        if "?" in url or parsed.query:
+            raise ValueError(f"Blocked query on GitHub latest release URL: {url!r}")
+        match = match_latest
+    elif match_list is not None and url.count("?") == 1 and parsed.query == "per_page=30":
+        match = match_list
+    else:
+        raise ValueError(f"Blocked unexpected GitHub API path/query: {parsed.path!r}")
+    if match.group("owner") in (".", "..") or match.group("repo") in (".", ".."):
         raise ValueError(f"Blocked unexpected GitHub API path: {parsed.path!r}")
     return url
 
@@ -241,9 +254,7 @@ async def _read_bounded_response(content: Any, max_bytes: int) -> bytes | None:
     return None if len(raw) > max_bytes else raw
 
 
-async def _fetch_with_session(
-    session: aiohttp.ClientSession, url: str
-) -> dict[str, Any] | None:
+async def _fetch_with_session(session: aiohttp.ClientSession, url: str) -> ReleasePayload:
     safe_url = _validate_github_api_url(url)
     api_path = urlsplit(safe_url).path
     try:
@@ -266,7 +277,11 @@ async def _fetch_with_session(
                 print(f"[warn] GitHub API stream exceeded 512 KiB for {api_path}", file=sys.stderr)
                 return None
             payload = _strict_json_loads(raw.decode("utf-8"))
-            return payload if isinstance(payload, dict) else None
+            if isinstance(payload, dict):
+                return payload
+            if isinstance(payload, list):
+                return [item for item in payload[:30] if isinstance(item, dict)]
+            return None
     except (
         aiohttp.ClientError,
         OSError,
@@ -278,20 +293,20 @@ async def _fetch_with_session(
         return None
 
 
-async def _fetch_releases_batch_async(urls: Sequence[str]) -> dict[str, dict[str, Any] | None]:
+async def _fetch_releases_batch_async(urls: Sequence[str]) -> dict[str, ReleasePayload]:
     headers = _build_github_headers()
     timeout = aiohttp.ClientTimeout(total=15.0)
-    results: dict[str, dict[str, Any] | None] = {}
+    results: dict[str, ReleasePayload] = {}
     async with aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session:
         for url in urls:
             results[url] = await _fetch_with_session(session, url)
     return results
 
 
-def _default_github_fetch(url: str) -> dict[str, Any] | None:
+def _default_github_fetch(url: str) -> ReleasePayload:
     safe_url = _validate_github_api_url(url)
 
-    async def _single() -> dict[str, Any] | None:
+    async def _single() -> ReleasePayload:
         headers = _build_github_headers()
         timeout = aiohttp.ClientTimeout(total=15.0)
         async with aiohttp.ClientSession(
@@ -403,6 +418,57 @@ def _resolve_updated_release_tag(
     return new_tag, quoted_tag
 
 
+def _build_release_query_url(owner: str, repo: str, current_tag: str) -> str:
+    if "/" in unquote(current_tag):
+        return f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=30"
+    return f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+
+
+def _select_matching_release(
+    payload: ReleasePayload, current_tag: str
+) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+    if isinstance(payload, dict):
+        releases: list[dict[str, Any]] = [payload]
+    elif isinstance(payload, list):
+        releases = [r for r in payload if isinstance(r, dict)]
+    else:
+        return None, None
+    decoded_cur = unquote(current_tag)
+    for rel in releases:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        raw_tag_obj = rel.get("tag_name")
+        if not isinstance(raw_tag_obj, str) or not raw_tag_obj.strip():
+            continue
+        new_tag = _validate_release_tag(raw_tag_obj.strip())
+        if not _is_matching_tag_namespace(decoded_cur, new_tag):
+            continue
+        quoted_tag = _quote_tag_path(new_tag)
+        if new_tag in (current_tag, decoded_cur) or quoted_tag == current_tag:
+            return rel, None
+        return rel, (new_tag, quoted_tag)
+    return None, None
+
+
+def _apply_sha256_backfill(
+    row: dict[str, Any], matched: dict[str, Any], current_tag: str
+) -> tuple[dict[str, Any], ModUpdateChange | None]:
+    if row.get("pinned_sha256"):
+        return row, None
+    sha = _extract_asset_sha256(matched, str(row.get("asset_type", "zip")))
+    if sha is None:
+        return row, None
+    candidate = {**row, "pinned_sha256": sha}
+    ModCatalogEntry.model_validate(candidate)
+    cur_ver = str(row.get("version", current_tag))
+    change = ModUpdateChange(
+        mod_id=str(row["id"]), name=str(row["name"]),
+        old_version=cur_ver, new_version=cur_ver,
+        new_page_url=str(row.get("page_url", "")), new_sha256=sha,
+    )
+    return candidate, change
+
+
 def _check_single_mod(
     row: dict[str, Any], fetcher: ReleaseFetcher, *, verify_repo: bool = False
 ) -> tuple[dict[str, Any], ModUpdateChange | None]:
@@ -414,14 +480,14 @@ def _check_single_mod(
         raw_repo = row.get("repo")
         if raw_repo is not None and f"{owner}/{repo}".lower() != str(raw_repo).strip().lower():
             raise ValueError(f"Mismatched repo {raw_repo!r} vs release_api_url {owner}/{repo}")
-    latest = fetcher(f"https://api.github.com/repos/{owner}/{repo}/releases/latest")
-    if not latest or latest.get("draft") or latest.get("prerelease"):
+    payload = fetcher(_build_release_query_url(owner, repo, current_tag))
+    matched, resolved_tag = _select_matching_release(payload, current_tag)
+    if matched is None:
         return row, None
-    resolved_tag = _resolve_updated_release_tag(latest, current_tag)
     if resolved_tag is None:
-        return row, None
+        return _apply_sha256_backfill(row, matched, current_tag)
     new_tag, quoted_tag = resolved_tag
-    raw_html_obj = latest.get("html_url")
+    raw_html_obj = matched.get("html_url")
     if raw_html_obj is not None and not isinstance(raw_html_obj, str):
         raise ValueError(f"Non-string release html_url rejected: {type(raw_html_obj).__name__}")
     new_page = _validate_release_page_url(raw_html_obj or "", owner, repo, new_tag, quoted_tag)
@@ -432,20 +498,16 @@ def _check_single_mod(
     )
     candidate["page_url"] = new_page
     had_sha = bool(row.get("pinned_sha256"))
-    sha = _extract_asset_sha256(latest, str(row.get("asset_type", "zip")))
+    sha = _extract_asset_sha256(matched, str(row.get("asset_type", "zip")))
     if sha is not None:
         candidate["pinned_sha256"] = sha
     elif "pinned_sha256" in candidate:
         candidate["pinned_sha256"] = None
     ModCatalogEntry.model_validate(candidate)
     change = ModUpdateChange(
-        mod_id=str(row["id"]),
-        name=str(row["name"]),
-        old_version=str(row.get("version", current_tag)),
-        new_version=new_tag,
-        new_page_url=new_page,
-        new_sha256=sha,
-        sha256_cleared=had_sha and sha is None,
+        mod_id=str(row["id"]), name=str(row["name"]),
+        old_version=str(row.get("version", current_tag)), new_version=new_tag,
+        new_page_url=new_page, new_sha256=sha, sha256_cleared=had_sha and sha is None,
     )
     return candidate, change
 
@@ -562,8 +624,8 @@ def _build_batch_fetcher(raw_rows: Sequence[Any]) -> ReleaseFetcher:
         parsed_ref = _parse_pinned_tag_url(row)
         if parsed_ref is None:
             continue
-        owner, repo, _tag = parsed_ref
-        url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+        owner, repo, tag = parsed_ref
+        url = _build_release_query_url(owner, repo, tag)
         if url not in seen:
             seen.add(url)
             unique_urls.append(url)

@@ -737,31 +737,39 @@ def test_v062_e2e_simple_and_pro_standby_live_edge(tmp_path: pathlib.Path) -> No
             deps_box = dsx_mod.locator(".easy-mod-deps")
             assert deps_box.is_visible(), ".easy-mod-deps must be visible BEFORE opening <details>"
             deps_txt = deps_box.text_content() or ""
-            assert "ScriptHookRDR2DotNet-V2" in deps_txt
-            assert "LemonUI" in deps_txt and "(нужно установить)" in deps_txt
-            assert "Ultimate ASI Loader" in deps_txt
+            assert dsx_mod.locator('[data-dep-id="scripthookrdr2dotnet_v2"]').count() == 0
+            assert dsx_mod.locator('[data-dep-id="lemonui"]').count() == 0
+            assert dsx_mod.locator('[data-dep-id="ultimate_asi_loader"]').count() == 1
+            assert "Ultimate ASI Loader" in deps_txt and "(нужно установить)" in deps_txt
 
             loaders = rdr2_card.locator("details.easy-loaders-drawer")
             assert loaders.count() == 1 and loaders.get_attribute("open") is None
-            assert loaders.locator('[data-mod-id="lemonui"]').count() == 1
-            assert not loaders.locator('[data-mod-id="lemonui"]').is_visible()
+            assert loaders.locator('[data-mod-id="ultimate_asi_loader"]').count() == 1
+            assert not loaders.locator('[data-mod-id="ultimate_asi_loader"]').is_visible()
 
-            # Stage & install LemonUI -> chip switches to installed ✓ (.easy-dep-ok)!
+            # Check missing-dep chip WCAG contrast in Dark before installing Ultimate ASI Loader
+            _assert_wcag_contrast(
+                page, ('[data-mod-id="zyancalili_rdr2_dsx"] .easy-dep-missing',), "dark"
+            )
+
+            # Stage & install Ultimate ASI Loader -> chip switches to installed ✓ (.easy-dep-ok)!
             zbuf = io.BytesIO()
             with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr("scripts/LemonUI.dll", "stub")
-            srv.installer.stage_local_zip("lemonui", "lemonui.zip", zbuf.getvalue())
-            srv.installer.install_staged_zip("lemonui", rdr2_dir, version="latest", game_id="rdr2")
+                zf.writestr("dinput8.dll", "stub")
+            srv.installer.stage_local_zip("ultimate_asi_loader", "asi.zip", zbuf.getvalue())
+            srv.installer.install_staged_zip(
+                "ultimate_asi_loader", rdr2_dir, version="latest", game_id="rdr2"
+            )
             page.click("#easy-btn-scan-games")
             page.wait_for_function(
                 "() => (document.querySelector('[data-mod-id=\"zyancalili_rdr2_dsx\"] "
-                "[data-dep-id=\"lemonui\"]')?.textContent || '').includes('✓')",
+                "[data-dep-id=\"ultimate_asi_loader\"]')?.textContent || '').includes('✓')",
                 timeout=5000,
             )
             rdr2_card.locator("> details > summary").click()
-            lemon_chip = dsx_mod.locator('[data-dep-id="lemonui"]')
-            assert "easy-dep-ok" in (lemon_chip.get_attribute("class") or "")
-            assert "✓" in (lemon_chip.text_content() or "")
+            asi_chip = dsx_mod.locator('[data-dep-id="ultimate_asi_loader"]')
+            assert "easy-dep-ok" in (asi_chip.get_attribute("class") or "")
+            assert "✓" in (asi_chip.text_content() or "")
 
             # Check Dark & Light WCAG >= 4.5:1 + zero overflow in Simple Mode
             simple_wcag = (
@@ -771,7 +779,6 @@ def test_v062_e2e_simple_and_pro_standby_live_edge(tmp_path: pathlib.Path) -> No
                 "#easy-dongle-checked",
                 '[data-mod-id="zyancalili_rdr2_dsx"] .easy-mod-deps-label',
                 '[data-mod-id="zyancalili_rdr2_dsx"] .easy-dep-ok',
-                '[data-mod-id="zyancalili_rdr2_dsx"] .easy-dep-missing',
             )
             assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
             _assert_wcag_contrast(page, simple_wcag, "dark")
@@ -781,8 +788,18 @@ def test_v062_e2e_simple_and_pro_standby_live_edge(tmp_path: pathlib.Path) -> No
             assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
             _assert_wcag_contrast(page, simple_wcag, "light")
 
-            # Clean up installed lemonui stub
-            srv.installer.uninstall_mod("lemonui")
+            # Clean up installed ultimate_asi_loader stub & verify Light missing-dep chip contrast
+            srv.installer.uninstall_mod("ultimate_asi_loader")
+            page.click("#easy-btn-scan-games")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-mod-id=\"zyancalili_rdr2_dsx\"] "
+                "[data-dep-id=\"ultimate_asi_loader\"]')?.textContent || '').includes('нужно')",
+                timeout=5000,
+            )
+            rdr2_card.locator("> details > summary").click()
+            _assert_wcag_contrast(
+                page, ('[data-mod-id="zyancalili_rdr2_dsx"] .easy-dep-missing',), "light"
+            )
 
             # 3b. Exercise Simple Demo sliders & exit -> MUST reset backend /api/mock/input!
             page.click("#easy-btn-demo-mock")
