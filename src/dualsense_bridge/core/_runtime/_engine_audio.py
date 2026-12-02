@@ -52,6 +52,7 @@ from dualsense_bridge.core.audio_trigger import (
     _sanitize_audio_level,
 )
 from dualsense_bridge.core.profiles import CommandArbiter
+from dualsense_bridge.protocol import constants as _proto_const
 from dualsense_bridge.protocol.constants import (
     AUDIO_CONTROL2_DEFAULT,
     AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
@@ -272,16 +273,22 @@ class EngineAudioCoordinator:
     def mute_usb_speaker_for_haptics(
         self, transport: ControllerTransport, *, connection_mode: ConnectionMode,
         yield_active: bool, is_yielding: Callable[[], bool] | None = None,
-        flush_lock: threading.Lock | None = None,
+        flush_lock: threading.Lock | None = None, headphones_connected: bool = False,
     ) -> None:
         if connection_mode != "usb" or yield_active:
             return
-        mute_cmd = OutputCommand(
-            speaker_volume=0,
-            audio_control=AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
-            audio_control2=AUDIO_CONTROL2_DEFAULT,
-            preserve_audio_haptics=True,
-        )
+        cmd_kw: dict[str, Any] = {
+            "speaker_volume": 0,
+            "audio_control": AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
+            "audio_control2": AUDIO_CONTROL2_DEFAULT,
+            "preserve_audio_haptics": True,
+        }
+        if headphones_connected:
+            cmd_kw["headphone_volume"] = 0x7F
+            mute_cls = getattr(_proto_const, "MuteControl", None)
+            if mute_cls is not None and hasattr(OutputCommand, "mute_control"):
+                cmd_kw["mute_control"] = mute_cls.SPEAKER_MUTE
+        mute_cmd = OutputCommand(**cmd_kw)
         lock_ctx = flush_lock if flush_lock is not None else contextlib.nullcontext()
         with lock_ctx:
             if yield_active or (is_yielding is not None and is_yielding()):
@@ -290,6 +297,23 @@ class EngineAudioCoordinator:
                 transport.send_output(mute_cmd)
             except (OSError, RuntimeError) as exc:
                 logger.debug("USB speaker mute command skipped: %s", type(exc).__name__)
+
+    def sync_headphones_routing(
+        self, live_haptics: LiveAudioHapticsWorker, transport: ControllerTransport, *,
+        headphones_connected: bool, connection_mode: ConnectionMode, yield_active: bool,
+        is_yielding: Callable[[], bool] | None = None, flush_lock: threading.Lock | None = None,
+    ) -> None:
+        """Route 3.5mm stereo headset cleanly while keeping mono speaker muted (W2-BUG-03)."""
+        setter = getattr(live_haptics, "set_headphones_connected", None)
+        if callable(setter):
+            with contextlib.suppress(Exception):
+                setter(bool(headphones_connected))
+        if connection_mode == "usb" and not yield_active and live_haptics.get_status().running:
+            self.mute_usb_speaker_for_haptics(
+                transport, connection_mode=connection_mode, yield_active=yield_active,
+                is_yielding=is_yielding, flush_lock=flush_lock,
+                headphones_connected=headphones_connected,
+            )
 
     def notify_live_haptics_transport(
         self, live_haptics: LiveAudioHapticsWorker, transport: ControllerTransport,
@@ -609,7 +633,7 @@ class EngineAudioCoordinator:
 
     def evaluate_audio_trigger_sample(
         self, rms: float, peak: float, *, connection_mode: str, yield_active: bool,
-        now: float | None = None,
+        now: float | None = None, l2: int = 0, r2: int = 0,
     ) -> tuple[OutputCommand | None, float, dict[str, Any]]:
         if yield_active:
             _sanitize_audio_level("rms", rms)
@@ -618,7 +642,7 @@ class EngineAudioCoordinator:
                 connection_mode=connection_mode, now=now
             )
         return self._audio_trigger.evaluate_sample(
-            rms, peak, connection_mode=connection_mode, now=now
+            rms, peak, connection_mode=connection_mode, now=now, l2=l2, r2=r2
         )
 
     def evaluate_live_status_for_a2t(
@@ -628,6 +652,8 @@ class EngineAudioCoordinator:
         connection_mode: str,
         yield_active: bool,
         now: float | None = None,
+        l2: int = 0,
+        r2: int = 0,
     ) -> tuple[OutputCommand | None, float, dict[str, Any] | None]:
         """Feed live loopback RMS/peak into A2T once per newly processed batch."""
         if yield_active or not self._audio_trigger.config.enabled:
@@ -641,7 +667,7 @@ class EngineAudioCoordinator:
         rms = max(_finite_float(live_status.rms_left), _finite_float(live_status.rms_right))
         peak = max(_finite_float(live_status.peak_left), _finite_float(live_status.peak_right))
         return self._audio_trigger.evaluate_sample(
-            rms, peak, connection_mode=connection_mode, now=now
+            rms, peak, connection_mode=connection_mode, now=now, l2=l2, r2=r2
         )
 
     def process_type10_for_transport(
@@ -703,6 +729,8 @@ class EngineAudioCoordinator:
         now: float | None = None,
         is_yielding: Callable[[], bool] | None = None,
         policy_lock: threading.RLock | None = None,
+        l2: int = 0,
+        r2: int = 0,
     ) -> dict[str, Any]:
         ts = _resolve_timestamp(now)
         _sanitize_audio_level("rms", rms)
@@ -715,7 +743,8 @@ class EngineAudioCoordinator:
                 status = self.get_audio_trigger_status(connection_mode=connection_mode, now=ts)
                 return {**status, "triggered": False}
             cmd, ttl_s, status = self.evaluate_audio_trigger_sample(
-                rms, peak, connection_mode=connection_mode, yield_active=False, now=ts
+                rms, peak, connection_mode=connection_mode, yield_active=False, now=ts,
+                l2=l2, r2=r2,
             )
             if cmd is not None:
                 style = str(status["config"]["effect_style"])
@@ -739,12 +768,15 @@ class EngineAudioCoordinator:
         now: float | None = None,
         is_yielding: Callable[[], bool] | None = None,
         policy_lock: threading.RLock | None = None,
+        l2: int = 0,
+        r2: int = 0,
     ) -> bool:
         lock_ctx = policy_lock if policy_lock is not None else contextlib.nullcontext()
         with lock_ctx:
             live_yield = yield_active or (is_yielding is not None and is_yielding())
             cmd, ttl_s, status = self.evaluate_live_status_for_a2t(
-                live_status, connection_mode=connection_mode, yield_active=live_yield, now=now
+                live_status, connection_mode=connection_mode, yield_active=live_yield, now=now,
+                l2=l2, r2=r2,
             )
             if cmd is None or status is None:
                 return False
