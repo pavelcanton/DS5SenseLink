@@ -30,7 +30,7 @@ from dualsense_bridge.audio.wasapi_com import (
 )
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.doctor._scrub import _scrub_pii_text
-from dualsense_bridge.doctor.checks import DiagnosticItem, DiagnosticLevel
+from dualsense_bridge.doctor.models import DiagnosticItem, DiagnosticLevel
 from dualsense_bridge.transport._win32_enum import DongleProbeStatus, probe_ds5_dongle_status
 
 logger = logging.getLogger(__name__)

@@ -7,9 +7,6 @@ from dualsense_bridge.doctor._scrub import (
     scrub_pii_text,
 )
 from dualsense_bridge.doctor.checks import (
-    DiagnosticItem,
-    DiagnosticLevel,
-    DiagnosticReport,
     SystemProbe,
     WindowsSystemProbe,
     run_diagnostics,
@@ -19,12 +16,19 @@ from dualsense_bridge.doctor.conflicts import (
     WindowsConflictProbe,
     run_conflict_checks,
 )
+from dualsense_bridge.doctor.models import (
+    DiagnosticItem,
+    DiagnosticLevel,
+    DiagnosticReport,
+    ServiceRecord,
+)
 
 __all__ = [
     "ConflictProbe",
     "DiagnosticItem",
     "DiagnosticLevel",
     "DiagnosticReport",
+    "ServiceRecord",
     "SystemProbe",
     "WindowsConflictProbe",
     "WindowsSystemProbe",

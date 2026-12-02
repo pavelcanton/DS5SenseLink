@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from typing import Literal, Protocol, runtime_checkable
 
+from dualsense_bridge.audio import _win32_timer as _wt
 from dualsense_bridge.audio import haptics as _hap
 from dualsense_bridge.audio import resampler as _res
 from dualsense_bridge.audio import wasapi_com as _wc
@@ -24,7 +25,7 @@ _apply_vcm_post_mixer = _hap._apply_vcm_post_mixer
 StereoLinearResampler = _res.StereoLinearResampler
 resample_stereo_linear = _res.resample_stereo_linear
 _RECOVERABLE_ERROR_MARKERS = _wc._RECOVERABLE_ERROR_MARKERS
-_high_res_timer_scope = _wc._high_res_timer_scope
+_high_res_timer_scope = _wt._high_res_timer_scope
 _is_recoverable_device_error = _wc._is_recoverable_device_error
 enter_pro_audio_mmcss, leave_pro_audio_mmcss = _wc.enter_pro_audio_mmcss, _wc.leave_pro_audio_mmcss
 enumerate_wasapi_render_endpoints = _wc.enumerate_wasapi_render_endpoints

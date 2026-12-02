@@ -20,11 +20,7 @@ import socket
 import sys
 from collections.abc import Callable
 from ctypes import wintypes
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol
-
-if TYPE_CHECKING:
-    from dualsense_bridge.doctor.conflicts import ConflictProbe
+from typing import Any, Protocol
 
 from dualsense_bridge.audio.playback import (
     AudioEndpointInfo,
@@ -72,10 +68,21 @@ from dualsense_bridge.doctor._win32_net import (
 from dualsense_bridge.doctor._win32_net import (
     _try_query_windows_tcp_listener_ports as _try_query_windows_tcp_listener_ports,
 )
+from dualsense_bridge.doctor.conflicts import ConflictProbe, run_conflict_checks
+from dualsense_bridge.doctor.models import (
+    DiagnosticItem as DiagnosticItem,
+)
+from dualsense_bridge.doctor.models import (
+    DiagnosticLevel as DiagnosticLevel,
+)
+from dualsense_bridge.doctor.models import (
+    DiagnosticReport as DiagnosticReport,
+)
+from dualsense_bridge.doctor.models import (
+    ServiceRecord as ServiceRecord,
+)
 from dualsense_bridge.transport.base import DeviceInfo
 from dualsense_bridge.transport.win32_hid import enumerate_dualsense_hid_devices
-
-DiagnosticLevel = Literal["ok", "warn", "error", "info"]
 
 LATEST_USBIP_WIN2_VERSION: str = "0.9.8.1"
 LATEST_USBIP_WIN2_DATE: str = "2026-09-27"
@@ -97,70 +104,6 @@ _ORIG_QUERY_TCP_PORTS: Any = _query_windows_tcp_listener_ports
 _INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class ServiceRecord:
-    """Read-only Windows service registry snapshot."""
-
-    name: str
-    installed: bool
-    display_name: str = ""
-    image_path: str = ""
-    start_type: int | None = None
-    driver_date: str | None = None
-    driver_version: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class DiagnosticItem:
-    """Single structured diagnostic finding."""
-
-    code: str
-    title: str
-    level: DiagnosticLevel
-    summary: str
-    recommendation: str | None = None
-    details: dict[str, object] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class DiagnosticReport:
-    """Complete immutable environment diagnostic report."""
-
-    os_build: int
-    recommended_usbip_port: int
-    items: tuple[DiagnosticItem, ...]
-
-    @property
-    def has_errors(self) -> bool:
-        return any(item.level == "error" for item in self.items)
-
-    @property
-    def error_count(self) -> int:
-        return sum(1 for item in self.items if item.level == "error")
-
-    @property
-    def warning_count(self) -> int:
-        return sum(1 for item in self.items if item.level == "warn")
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "os_build": self.os_build, "recommended_usbip_port": self.recommended_usbip_port,
-            "has_errors": self.has_errors, "error_count": self.error_count,
-            "warning_count": self.warning_count,
-            "items": [
-                {
-                    "code": i.code, "title": _scrub_pii_text(i.title), "level": i.level,
-                    "summary": _scrub_pii_text(i.summary),
-                    "recommendation": (
-                        _scrub_pii_text(i.recommendation) if i.recommendation is not None else None
-                    ),
-                    "details": _scrub_diag_value(i.details) if i.details else {},
-                }
-                for i in self.items
-            ],
-        }
 
 
 class SystemProbe(Protocol):
@@ -790,7 +733,5 @@ def run_diagnostics(
         ),
     ]
     if conflict_probe is not None or probe is None:
-        from dualsense_bridge.doctor.conflicts import run_conflict_checks
-
         items.extend(run_conflict_checks(conflict_probe))
     return DiagnosticReport(os_build=os_build, recommended_usbip_port=rec_port, items=tuple(items))
