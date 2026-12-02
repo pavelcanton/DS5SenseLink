@@ -45,7 +45,7 @@ enumerate_wasapi_render_endpoints = _wc.enumerate_wasapi_render_endpoints
 __all__ = [
     "BT_HAPTICS_CADENCE_S", "BT_HAPTICS_CHUNK_FRAMES", "BtHapticsSink", "CaptureSource",
     "LiveAudioHapticsWorker", "LiveHapticsStatus", "LiveSinkMode",
-    "ResolvedSinkMode", "UsbRenderSink",
+    "ResolvedSinkMode", "UsbRenderSink", "_SessionCtx",
 ]
 
 logger = logging.getLogger(__name__)

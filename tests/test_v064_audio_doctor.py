@@ -105,7 +105,7 @@ class TestCJ08ProcessLoopbackMode:
             pl.Win32ProcessLoopbackCapture(42, mode="only_pid")  # type: ignore[arg-type]
         for bad in (None, 1, 0, "false"):
             with pytest.raises(ValueError):
-                pl.Win32ProcessLoopbackCapture(42, include_tree=bad)
+                pl.Win32ProcessLoopbackCapture(42, include_tree=bad)  # type: ignore[arg-type]
 
 
 # =============================================================================

@@ -374,13 +374,17 @@ class ComActivationCompletionHandler:
         return _S_OK
 
 
-_UNSET_INCLUDE_TREE: object = object()
+class _UnsetIncludeTree:
+    pass
+
+
+_UNSET_INCLUDE_TREE = _UnsetIncludeTree()
 
 
 def _resolve_loopback_mode(
-    mode: ProcessLoopbackModeName | None, include_tree: bool | object
+    mode: ProcessLoopbackModeName | None, include_tree: bool | _UnsetIncludeTree
 ) -> tuple[ProcessLoopbackModeName, bool]:
-    has_inc = include_tree is not _UNSET_INCLUDE_TREE
+    has_inc = not isinstance(include_tree, _UnsetIncludeTree)
     if has_inc and not isinstance(include_tree, bool):
         raise ValueError(f"include_tree must be a bool, got {type(include_tree).__name__}")
     if mode is not None:
@@ -401,7 +405,7 @@ class Win32ProcessLoopbackCapture:
     """Win11 per-process WASAPI 2-ch 48kHz float32 loopback implementing CaptureSource."""
 
     def __init__(
-        self, target_pid: int, *, include_tree: bool | object = _UNSET_INCLUDE_TREE,
+        self, target_pid: int, *, include_tree: bool | _UnsetIncludeTree = _UNSET_INCLUDE_TREE,
         mode: ProcessLoopbackModeName | None = None, os_build: int | None = None,
         activation_timeout_s: float = 3.0, _platform: str | None = None,
         _ole32_loader: _LD = None, _k32_loader: _LD = None, _mmdevapi_loader: _LD = None,
