@@ -1,0 +1,440 @@
+/* DualSense Bridge v0.6.4 — Design Tokens, 4-Tier CTAs, Dialog, AAA Contrast & Widgets (Strict CSP) */
+
+@layer tokens {
+  :root {
+    --fs-xs: 0.72rem;
+    --fs-sm: 0.78rem;
+    --fs-base: 0.84rem;
+    --fs-md: 0.94rem;
+    --fs-lg: 1.06rem;
+    --fs-kpi: 1.18rem;
+    --sp-1: 0.25rem;
+    --sp-2: 0.5rem;
+    --sp-3: 0.75rem;
+    --sp-4: 1rem;
+    --sp-5: 1.25rem;
+    --sp-6: 1.5rem;
+    --rad-sm: 7px;
+    --rad-md: 10px;
+    --rad-lg: 14px;
+    --focus-halo: rgba(5, 8, 17, 0.94);
+  }
+}
+
+@layer polish {
+  /* 4-Tier CTA Hierarchy: Primary / Secondary / Ghost / Danger-Outline / Danger */
+  .btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--accent);
+    box-shadow: none;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: rgba(86, 204, 242, 0.12);
+    border-color: rgba(86, 204, 242, 0.42);
+    filter: none;
+  }
+  .btn-danger-outline {
+    background: rgba(153, 27, 27, 0.16);
+    color: #fecaca;
+    border-color: rgba(248, 113, 113, 0.72);
+    box-shadow: none;
+  }
+  .btn-danger-outline:hover:not(:disabled) {
+    background: rgba(185, 28, 28, 0.32);
+    border-color: #fca5a5;
+    filter: none;
+  }
+
+  /* Tactile press detent & safeButtonAction aria-busy / done micro-states */
+  .btn:active:not(:disabled) {
+    scale: 0.98;
+  }
+  @keyframes dsb-spin {
+    to { transform: rotate(360deg); }
+  }
+  .btn[aria-busy="true"] {
+    cursor: progress;
+    pointer-events: none;
+  }
+  .btn[aria-busy="true"]::before {
+    content: "";
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    animation: dsb-spin 0.75s linear infinite;
+  }
+  .btn[data-state="done"] {
+    border-color: #34d399;
+    background: linear-gradient(180deg, #065f46 0%, #064e3b 100%);
+    color: #ffffff;
+  }
+
+  /* Native form validation feedback (:user-invalid) */
+  input:user-invalid,
+  select:user-invalid,
+  textarea:user-invalid {
+    border-color: #f87171;
+    box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.28);
+  }
+}
+
+@layer components {
+  /* Native Confirm Dialog (U1-12) */
+  .dsb-dialog {
+    width: min(460px, calc(100vw - 2rem));
+    padding: 1.15rem 1.25rem;
+    border: 1px solid var(--border-control);
+    border-radius: var(--rad-lg);
+    background: var(--panel);
+    color: var(--text);
+    box-shadow: 0 22px 54px rgba(2, 6, 23, 0.78);
+  }
+  .dsb-dialog::backdrop {
+    background: rgba(2, 6, 23, 0.72);
+    backdrop-filter: blur(4px);
+  }
+  .dsb-dialog-title {
+    margin: 0 0 0.55rem;
+    font-size: var(--fs-md);
+    color: var(--text);
+    border-left: none;
+    padding-left: 0;
+    text-transform: none;
+    letter-spacing: -0.01em;
+  }
+  .dsb-dialog-body {
+    margin: 0 0 1rem;
+    font-size: var(--fs-base);
+    color: var(--muted);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .dsb-dialog-actions {
+    justify-content: flex-end;
+    margin-top: 0.75rem;
+  }
+
+  /* Calm Empty States, Dirty Pills & Status Strips */
+  .empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.45rem;
+    padding: 0.95rem 1.05rem;
+    border-radius: var(--rad-md);
+    border: 1px dashed var(--border-control);
+    background: rgba(15, 23, 42, 0.56);
+    color: var(--muted);
+    font-size: var(--fs-base);
+    line-height: 1.48;
+  }
+  .empty-state strong { color: var(--text); font-size: var(--fs-md); }
+  .dirty-pill,
+  .restored-preset-pill,
+  .story-only-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.22rem 0.62rem;
+    border-radius: 999px;
+    font-size: var(--fs-xs);
+    font-weight: 700;
+    background: rgba(245, 158, 11, 0.16);
+    color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.68);
+  }
+  .yield-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+    gap: 0.45rem 0.75rem;
+    padding: 0.55rem 0.72rem;
+    border-radius: var(--rad-md);
+    border: 1px solid var(--border);
+    background: rgba(7, 12, 24, 0.52);
+  }
+  #pro-mock-exit-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    margin-bottom: 0.85rem;
+    padding: 0.6rem 0.9rem;
+    border-radius: var(--rad-md);
+    border: 1px solid rgba(196, 181, 253, 0.65);
+    background: rgba(76, 29, 149, 0.24);
+    color: #ede9fe;
+    font-size: var(--fs-sm);
+  }
+}
+
+@layer components {
+  /* Faceted Filter Chips (Simple Games & Pro Mod Hub) */
+  .facet-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0.55rem 0 0.7rem;
+  }
+  .facet-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    min-height: 30px;
+    padding: 0.22rem 0.68rem;
+    border-radius: 999px;
+    border: 1px solid var(--border-control);
+    background: var(--panel-alt);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .facet-chip:hover { border-color: var(--accent); }
+  .facet-chip[aria-pressed="true"] {
+    background: var(--primary);
+    border-color: var(--focus-ring);
+    color: #ffffff;
+  }
+
+  /* Simple Feel Tile 68x20 Mini-Sparklines & Tactile Playground (U1-14 / T1-UX-02) */
+  .feel-sparkline {
+    display: block;
+    width: 68px;
+    height: 20px;
+    margin-top: auto;
+    overflow: visible;
+  }
+  .playground-drawer {
+    margin-top: 0.72rem;
+    border: 1px solid var(--border-control);
+    border-radius: var(--rad-md);
+    background: var(--easy-surface-deep, #070c18);
+  }
+  .playground-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 126px), 1fr));
+    gap: 0.48rem;
+    margin-top: 0.55rem;
+  }
+
+  /* Tab 3 Live VCM & A2T Scopes, OBS URL Builder & Overview Strips (U1-06/13/15/16) */
+  .scope-canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    margin-top: 0.55rem;
+    border-radius: var(--rad-md);
+    border: 1px solid var(--border);
+    background: linear-gradient(180deg, #0b1222 0%, #070c18 100%);
+  }
+  .obs-builder {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    padding: 0.85rem 0.95rem;
+    border-radius: var(--rad-md);
+    border: 1px solid var(--border-control);
+    background: var(--panel-deep);
+  }
+  .obs-url-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .obs-url-row input[type="text"] {
+    flex: 1 1 260px;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: var(--fs-xs);
+  }
+  .trigger-summary-strip {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.45rem;
+    margin-top: 0.55rem;
+    padding: 0.45rem 0.7rem;
+    border-radius: var(--rad-sm);
+    border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.78);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+  .connect-hint-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-top: 0.35rem;
+  }
+  .doctor-ok-group {
+    grid-column: 1 / -1;
+    margin-top: 0.35rem;
+  }
+  @keyframes dsb-grip-pulse {
+    0% { opacity: 0.72; transform: scale(0.88); }
+    100% { opacity: 0; transform: scale(1.25); }
+  }
+  .ds-grip-ripple {
+    transform-box: fill-box;
+    transform-origin: center;
+    opacity: 0;
+  }
+  .rumble-active .ds-grip-ripple {
+    animation: dsb-grip-pulse 0.65s ease-out infinite;
+  }
+}
+
+@layer theme {
+  /* Light Theme Overrides for v0.6.4 Components & 4-Tier CTAs */
+  html[data-theme="light"] {
+    --focus-halo: rgba(255, 255, 255, 0.96);
+  }
+  html[data-theme="light"] .btn-ghost {
+    background: transparent;
+    color: #004bb5;
+    border-color: transparent;
+  }
+  html[data-theme="light"] .btn-ghost:hover:not(:disabled) {
+    background: #dceafe;
+    border-color: #2563eb;
+  }
+  html[data-theme="light"] .btn-danger-outline {
+    background: #fef2f2;
+    color: #991b1b;
+    border-color: #dc2626;
+  }
+  html[data-theme="light"] .btn-danger-outline:hover:not(:disabled) {
+    background: #fee2e2;
+    border-color: #991b1b;
+  }
+  html[data-theme="light"] .btn[data-state="done"] {
+    background: linear-gradient(180deg, #047857 0%, #065f46 100%);
+    border-color: #065f46;
+    color: #ffffff;
+  }
+  html[data-theme="light"] .dsb-dialog {
+    background: #ffffff;
+    color: #0f172a;
+    border-color: var(--border-control);
+    box-shadow: 0 20px 48px rgba(15, 23, 42, 0.22);
+  }
+  html[data-theme="light"] .dsb-dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
+  html[data-theme="light"] .empty-state {
+    background: #f6f9fd;
+    color: #3b4d66;
+    border-color: var(--border-control);
+  }
+  html[data-theme="light"] .dirty-pill,
+  html[data-theme="light"] .restored-preset-pill,
+  html[data-theme="light"] .story-only-badge {
+    background: #fef3c7;
+    color: #78350f;
+    border-color: #d97706;
+  }
+  html[data-theme="light"] .yield-list,
+  html[data-theme="light"] .obs-builder,
+  html[data-theme="light"] .playground-drawer,
+  html[data-theme="light"] .trigger-summary-strip {
+    background: #f6f9fd;
+    border-color: var(--border-control);
+    color: #334155;
+  }
+  html[data-theme="light"] #pro-mock-exit-bar {
+    background: #f3e8ff;
+    border-color: #7c3aed;
+    color: #4c1d95;
+  }
+  html[data-theme="light"] .facet-chip {
+    background: #eaf0f8;
+    border-color: var(--border-control);
+    color: #0f172a;
+  }
+  html[data-theme="light"] .facet-chip[aria-pressed="true"] {
+    background: var(--primary);
+    border-color: var(--primary-hover);
+    color: #ffffff;
+  }
+  html[data-theme="light"] .scope-canvas {
+    background: linear-gradient(180deg, #f8fafd 0%, #eff4fb 100%);
+    border-color: var(--border-control);
+  }
+
+  /* OS High-Contrast AAA Boost (U1-09: prefers-contrast: more) */
+  @media (prefers-contrast: more) {
+    :root {
+      --text: #ffffff;
+      --muted: #dbe7f5;
+      --border: #647b9e;
+      --border-control: #93b0d8;
+      --border-track: #88a4cc;
+      --focus-ring: #bae6fd;
+    }
+    html[data-theme="light"] {
+      --text: #020617;
+      --muted: #1e293b;
+      --border: #475569;
+      --border-control: #334155;
+      --border-track: #334155;
+      --focus-ring: #003380;
+    }
+    .card, .easy-card, .list-item, .btn, input, select, textarea, .pill, .badge {
+      border-width: 1.5px;
+    }
+    :focus-visible { outline-width: 3px; }
+  }
+}
+
+@layer utilities {
+  /* Fluid QHD >= 1600px Canvas Scaling (U1-07) */
+  @media (min-width: 1600px) {
+    .container, .tablist { max-width: min(1680px, 94vw); }
+    .easy-shell { max-width: 1320px; }
+  }
+
+  @media (forced-colors: active) {
+    .dsb-dialog, .empty-state, .dirty-pill, .restored-preset-pill, .story-only-badge,
+    .yield-list, #pro-mock-exit-bar, .facet-chip, .playground-drawer, .obs-builder,
+    .trigger-summary-strip, .scope-canvas {
+      border-color: CanvasText;
+      box-shadow: none;
+    }
+    .facet-chip[aria-pressed="true"] {
+      background-color: Highlight;
+      color: HighlightText;
+      border: 2px solid Highlight;
+      outline: 2px solid CanvasText;
+      forced-color-adjust: none;
+    }
+    .scope-canvas {
+      color: CanvasText;
+      background-color: Canvas;
+      background-image: none;
+      border-color: Highlight;
+    }
+    input:user-invalid, select:user-invalid, textarea:user-invalid {
+      border-color: Mark;
+      outline: 2px solid Mark;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .btn[aria-busy="true"]::before {
+      animation: none !important;
+      border-right-color: currentColor;
+      border-style: dotted;
+    }
+    .rumble-active .ds-grip-ripple {
+      animation: none !important;
+      opacity: 0.35;
+    }
+    .btn:active:not(:disabled) { scale: 1; }
+  }
+}
