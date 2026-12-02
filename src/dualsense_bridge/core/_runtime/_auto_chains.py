@@ -528,7 +528,11 @@ def _secondary_slot_paths(host: Any) -> set[str]:
     return set()
 def _resolve_host_prefs_path(host: Any) -> pathlib.Path | None:
     prof_store = getattr(host, "_profiles", None)
-    pdir = getattr(prof_store, "_directory", None) or getattr(prof_store, "directory", None)
+    pdir = (
+        getattr(prof_store, "_dir", None)
+        or getattr(prof_store, "_directory", None)
+        or getattr(prof_store, "directory", None)
+    )
     if isinstance(pdir, pathlib.Path):
         with contextlib.suppress(OSError):
             if pdir.resolve() != default_profiles_dir().resolve():
