@@ -303,6 +303,19 @@ class EasyPresetController:
             with contextlib.suppress(Exception):
                 flash(preset, yield_active=yield_active, r2=r2,
                       vcm_tap_cb=self._schedule_vcm_tap)
+    def _flush_pending_r2(
+        self, eff: TriggerEffect | None, label: str, *, preset: EasyPresetId,
+        clean_now: float | None,
+    ) -> None:
+        with contextlib.suppress(OSError, RuntimeError):
+            if eff is None or preset == "auto":
+                self._engine.clear_manual_override(now=clean_now)
+                if label.startswith("easy:playground"):
+                    with self._lock:
+                        self._playground_active = None
+            else:
+                self._engine.apply_manual_command(
+                    OutputCommand(right_trigger=eff), label=label, now=clean_now)
     def poll_pending_release(self, *, now: float | None = None) -> bool:
         """Apply deferred R2 trigger swap & auto_adapt disable once R2 < 16 and not yielding."""
         clean_now = None if now is None else _validate_now(now, self._clock)
@@ -318,16 +331,7 @@ class EasyPresetController:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 self._engine.set_auto_profile_enabled(pend_adapt)
         if pending is not None:
-            eff, label = pending
-            with contextlib.suppress(OSError, RuntimeError):
-                if eff is None or st.preset == "auto":
-                    self._engine.clear_manual_override(now=clean_now)
-                    with self._lock:
-                        if label.startswith("easy:playground"):
-                            self._playground_active = None
-                else:
-                    self._engine.apply_manual_command(
-                        OutputCommand(right_trigger=eff), label=label, now=clean_now)
+            self._flush_pending_r2(pending[0], pending[1], preset=st.preset, clean_now=clean_now)
         return True
     def apply_preset(
         self, preset: EasyPresetId | None = None, *, trigger_strength_pct: int | None = None,

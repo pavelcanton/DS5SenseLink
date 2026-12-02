@@ -127,30 +127,43 @@ def _make_dongle_snapshot(**kwargs: Any) -> Any:
 def _parse_dongle_version_bytes(raw: bytes) -> str:
     fn = getattr(_reports_mod, "parse_ds5_dongle_version", None)
     if callable(fn):
-        return str(fn(raw))
+        try:
+            return str(fn(raw))
+        except ValueError:
+            return ""
     if len(raw) < 2 or raw[0] != _DS5_DONGLE_VERSION_ID:
         return ""
     body = raw[1:].split(b"\x00", 1)[0]
     cleaned = "".join(chr(b) for b in body if 0x20 <= b <= 0x7E).strip()
-    return cleaned.lstrip("vV")[:32]
+    return cleaned[:32]
 
 
 def _parse_dongle_config_bytes(raw: bytes) -> dict[str, int | None]:
     fn = getattr(_reports_mod, "parse_ds5_dongle_config", None)
     if callable(fn):
-        res: dict[str, int | None] = fn(raw)
-        return res
+        try:
+            res: dict[str, int | None] = fn(raw)
+            return res
+        except ValueError:
+            return {"config_version": None}
     if len(raw) < 2 or raw[0] != _DS5_DONGLE_CONFIG_ID:
         return {"config_version": None}
-    cfg_ver = int(raw[1])
-    if cfg_ver != _DS5_DONGLE_CONFIG_V5 or len(raw) < _DS5_DONGLE_MIN_CONFIG_LEN:
-        return {"config_version": cfg_ver}
+    body = raw[1:]
+    cfg_ver = int(body[0])
+    if cfg_ver != _DS5_DONGLE_CONFIG_V5 or len(body) < _DS5_DONGLE_MIN_CONFIG_LEN:
+        return {
+            "config_version": cfg_ver,
+            "lock_volume": None,
+            "trigger_reduce": None,
+            "mic_select": None,
+            "speaker_select": None,
+        }
     return {
         "config_version": cfg_ver,
-        "lock_volume": int(raw[2]),
-        "trigger_reduce": int(raw[3]),
-        "mic_select": int(raw[4]),
-        "speaker_select": int(raw[5]),
+        "mic_select": int(body[15]),
+        "speaker_select": int(body[16]),
+        "trigger_reduce": int(body[18]),
+        "lock_volume": int(body[19]),
     }
 
 
@@ -162,30 +175,44 @@ def _parse_dongle_telemetry_bytes(raw: bytes) -> tuple[int, bool, bool] | None:
             return parsed
         except ValueError:
             return None
-    if len(raw) < 3 or raw[0] != _DS5_DONGLE_TELEMETRY_ID:
+    if len(raw) < 2 or raw[0] != _DS5_DONGLE_TELEMETRY_ID:
         return None
     rssi = int(struct.unpack_from("<b", raw, 1)[0])
-    flags = int(raw[2])
-    return rssi, bool(flags & 0x01), bool(flags & 0x02)
+    flags = int(raw[2]) if len(raw) >= 3 else 0
+    valid_flags = (flags & 0x80) != 0
+    return rssi, (bool(flags & 0x01) if valid_flags else False), (
+        bool(flags & 0x02) if valid_flags else False
+    )
 
 
 def _compute_dongle_warnings(
     *, fw: str, rssi: int | None, lock_vol: int | None, trig_red: int | None,
     mic_sel: int | None, spk_sel: int | None,
 ) -> tuple[str, ...]:
+    fn = getattr(_reports_mod, "compute_ds5_dongle_warnings", None)
+    if callable(fn):
+        res: tuple[str, ...] = tuple(
+            fn(
+                firmware_version=fw, rssi_dbm=rssi, lock_volume=lock_vol,
+                trigger_reduce=trig_red, mic_select=mic_sel, speaker_select=spk_sel,
+            )
+        )
+        return res
     warns: list[str] = []
-    if lock_vol in (1, 2):
+    if lock_vol is not None and lock_vol > 0:
         warns.append("DONGLE_LOCK_VOLUME")
     if trig_red is not None and trig_red > 0:
         warns.append("DONGLE_TRIGGER_REDUCE")
-    if (mic_sel is not None and mic_sel > 0) or (spk_sel is not None and spk_sel > 0):
-        warns.append("DONGLE_FORCED_AUDIO")
-    if rssi is not None and rssi < _DS5_DONGLE_WEAK_RSSI_DBM:
-        warns.append("DONGLE_WEAK_RSSI")
+    if mic_sel is not None and mic_sel != 0:
+        warns.append("DONGLE_FORCED_MIC")
+    if spk_sel is not None and spk_sel != 0:
+        warns.append("DONGLE_FORCED_SPEAKER")
     if (m := _SEMVER_RE.search(fw)) is not None and (
         (int(m[1]), int(m[2]), int(m[3])) < _DS5_DONGLE_MIN_FW
     ):
         warns.append("DONGLE_OUTDATED_FW")
+    if rssi is not None and -127 <= rssi < _DS5_DONGLE_WEAK_RSSI_DBM:
+        warns.append("DONGLE_WEAK_RSSI")
     return tuple(warns)
 
 
@@ -702,6 +729,15 @@ class Win32HidTransport:
             return None
         return None
 
+    def _run_write_success_locked(
+        self, session: _HidSession, on_success: Callable[[], None] | None
+    ) -> None:
+        if on_success is None:
+            return
+        with self._state_lock:
+            if self._session is session:
+                on_success()
+
     def _execute_write(
         self,
         build_raw: Callable[[int, int], bytes],
@@ -727,10 +763,8 @@ class Win32HidTransport:
                     out_len,
                     on_orphan=lambda: self._quarantine_orphaned_session(session, "write_event"),
                 )
-                if on_success is not None and ok:
-                    with self._state_lock:
-                        if self._session is session:
-                            on_success()
+                if ok:
+                    self._run_write_success_locked(session, on_success)
             finally:
                 _finish_session_io(
                     session,

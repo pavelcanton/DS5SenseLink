@@ -106,18 +106,21 @@ def test_synthetic_usb_64b_and_bt_78b_crc32_frames_and_edge_pid() -> None:
 
 
 @pytest.mark.parametrize(
-    ("hw_hex", "expected_prefix"),
+    ("hw_hex", "expected_bdm", "expected_layout"),
     [
-        ("0x00000300", "BDM-010"),
-        ("0x00000400", "BDM-020"),
-        ("0x00000500", "BDM-030"),
-        ("0x00000600", "BDM-040"),
-        ("0x00000700", "BDM-050"),
-        ("0x00000800", "BDM-060"),
+        ("0x00000300", "BDM-010", "full"),
+        ("0x00000400", "BDM-020", "full"),
+        ("0x00000500", "BDM-030", "full"),
+        ("0x00000600", "BDM-040", "mirrored"),
+        ("0x00000700", "BDM-050", "mirrored"),
+        ("0x00000800", "BDM-050", "mirrored"),
+        ("0x00000900", "BDM-060R", "mirrored"),
+        ("0x00001100", "BDM-060M", "mirrored"),
+        ("0x00001300", "BDM-060X", "mirrored"),
     ],
 )
 def test_t1_hw03_bdm_010_to_060_board_revision_decoder(
-    hw_hex: str, expected_prefix: str
+    hw_hex: str, expected_bdm: str, expected_layout: str
 ) -> None:
     info = DeviceInfo(
         path=r"\\?\hid#vid_054c&pid_0ce6#pad",
@@ -127,7 +130,8 @@ def test_t1_hw03_bdm_010_to_060_board_revision_decoder(
     )
     rev = decode_device_board_revision(info)
     assert rev is not None
-    assert str(rev["bdm_revision"]).startswith(expected_prefix)
+    assert rev["bdm_revision"] == expected_bdm
+    assert rev["player_led_layout"] == expected_layout
     assert rev["supports_improved_rumble"] is True
     assert rev["is_edge"] is False
 
@@ -248,13 +252,14 @@ def test_t1_hw01_zero_transfer_sony_vs_rp2350_ds5dongle_probe_and_1hz_poll() -> 
     f8_buf = bytes([0xF8]) + b"v0.7.5\x00" + b"\x00" * 56
     f7_buf = bytearray(64)
     f7_buf[0] = 0xF7
-    f7_buf[1] = 5
-    f7_buf[2] = 1
-    f7_buf[3] = 2
-    f7_buf[4] = 1
-    f7_buf[5] = 0
-    f9_buf_weak = bytes([0xF9, (-84) & 0xFF, 0x03]) + b"\x00" * 61
-    f9_buf_strong = bytes([0xF9, (-52) & 0xFF, 0x02]) + b"\x00" * 61
+    f7_buf[1] = 5  # Config_body v5 (authentic offsets: body[15]=mic, [16]=spk, [18]=trig, [19]=vol)
+    f7_buf[16] = 1
+    f7_buf[17] = 1
+    f7_buf[19] = 2
+    f7_buf[20] = 1
+    f9_buf_weak = bytes([0xF9, (-84) & 0xFF, 0x83]) + b"\x00" * 61
+    f9_buf_strong = bytes([0xF9, (-52) & 0xFF, 0x82]) + b"\x00" * 61
+    f9_buf_invalid_flags = bytes([0xF9, (-52) & 0xFF, 0x03]) + b"\x00" * 61
     read_ids: list[int] = []
 
     def _fake_open_feat(_s: Any, rid: int, *_a: Any, **_kw: Any) -> bytes | None:
@@ -266,13 +271,16 @@ def test_t1_hw01_zero_transfer_sony_vs_rp2350_ds5dongle_probe_and_1hz_poll() -> 
     assert read_ids == [0xF8, 0xF7, 0xF9]
     assert set(read_ids).isdisjoint({0xF6, 0xFA, 0xFB})
     assert snap_d.detected is True and snap_d.feature_0xf8_supported is True
-    assert snap_d.firmware_version == "0.7.5"
+    assert snap_d.firmware_version == "v0.7.5"
     assert snap_d.rssi_dbm == -84
     assert snap_d.mic_active is True and snap_d.speaker_active is True
     assert set(snap_d.warnings) >= {
         "DONGLE_LOCK_VOLUME", "DONGLE_TRIGGER_REDUCE",
-        "DONGLE_FORCED_AUDIO", "DONGLE_WEAK_RSSI", "DONGLE_OUTDATED_FW",
+        "DONGLE_FORCED_MIC", "DONGLE_FORCED_SPEAKER",
+        "DONGLE_WEAK_RSSI", "DONGLE_OUTDATED_FW",
     }
+    # Verify flags without 0x80 valid-bit yield mic_active=False, speaker_active=False
+    assert whid._parse_dongle_telemetry_bytes(f9_buf_invalid_flags) == (-52, False, False)
 
     tx_dongle._session = sess_dongle
     tx_dongle._ds5_dongle = snap_d

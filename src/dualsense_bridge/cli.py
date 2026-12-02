@@ -497,6 +497,7 @@ async def _bind_serve_site(
 
     site = web.TCPSite(runner, host=host, port=port)
     await site.start()
+    wrote_rt, pw = False, None
     try:
         bound = _verify_bound_sockets(site, port)
         wrote_rt = port != 0 and _rt.write_runtime_state(host, bound) is not None
@@ -509,8 +510,11 @@ async def _bind_serve_site(
             tb = await _start_tray_controller(
                 engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend)
         return wrote_rt, pw, tb
-    except OSError as exc:
-        raise _ServeStartupError(_scrub_pii(str(exc))) from exc
+    except BaseException as exc:
+        _rt.cleanup_partial_bind_state(pw, wrote_rt)
+        if isinstance(exc, OSError):
+            raise _ServeStartupError(_scrub_pii(str(exc))) from exc
+        raise
 async def _run_serve(
     *, host: str, port: int, udp_port: int, prefer_mock: bool, wire_mode: ConnectionMode,
     open_browser: bool, dsu_port: int = 0, enable_tray: bool = False,

@@ -391,9 +391,14 @@ class AutoAutomationChains:
             return self._usb_after_bt_locked
         has_4ch = False
         with contextlib.suppress(OSError, RuntimeError):
-            eps = _wcom.enumerate_wasapi_render_endpoints()
+            snap = _wcom.inspect_audio_routing()
+            eps = (
+                snap.dualsense_render_endpoints
+                if getattr(snap, "probe_available", False)
+                else _wcom.enumerate_wasapi_render_endpoints()
+            )
             has_4ch = any(
-                getattr(ep, "is_dualsense", False) and int(getattr(ep, "channels", 4) or 4) >= 4
+                getattr(ep, "is_dualsense", False) and int(getattr(ep, "channels", 0) or 0) >= 4
                 for ep in eps
             )
         if has_4ch:

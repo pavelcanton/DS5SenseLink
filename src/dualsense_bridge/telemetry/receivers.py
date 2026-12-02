@@ -18,9 +18,9 @@ from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from typing import Any, Literal
 
+import dualsense_bridge.telemetry.models as _tm
+import dualsense_bridge.telemetry.parsers as _tp
 from dualsense_bridge.protocol.reports import OutputCommand
-from dualsense_bridge.telemetry import models as _tm
-from dualsense_bridge.telemetry import parsers as _tp
 from dualsense_bridge.telemetry.models import TelemetryFrame, TelemetrySource
 
 VALID_TELEMETRY_SOURCES = _tm.VALID_TELEMETRY_SOURCES

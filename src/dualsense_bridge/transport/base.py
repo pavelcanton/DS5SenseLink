@@ -19,11 +19,12 @@ _BDM_REV_MAP: dict[int, str] = {
     0x05: "BDM-030",
     0x06: "BDM-040",
     0x07: "BDM-050",
-    0x08: "BDM-060",
+    0x08: "BDM-050",
     0x09: "BDM-060R",
-    0x0A: "BDM-060M",
-    0x0B: "BDM-060X",
+    0x11: "BDM-060M",
+    0x13: "BDM-060X",
 }
+_MIRRORED_LED_HW_CODES: frozenset[int] = frozenset({0x06, 0x07, 0x08, 0x09, 0x11, 0x13})
 
 
 def _parse_hex_u32(raw: str) -> int | None:
@@ -66,7 +67,7 @@ def decode_device_board_revision(info: DeviceInfo) -> dict[str, Any] | None:
         "bdm_revision": bdm,
         "hw_rev_code": hw_rev_code,
         "is_edge": info.is_edge,
-        "player_led_layout": "mirrored" if hw_rev_code in (0x03, 0x04) else "full",
+        "player_led_layout": "mirrored" if hw_rev_code in _MIRRORED_LED_HW_CODES else "full",
         "supports_improved_rumble": upd_val >= 0x0224,
         "firmware_advisory": advisory,
     }

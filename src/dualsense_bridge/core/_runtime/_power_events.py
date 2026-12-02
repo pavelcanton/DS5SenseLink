@@ -399,6 +399,21 @@ class BatteryAlertTracker:
             self._fired_low.clear()
             self._fired_full = False
 
+    def _mark_low_tiers_locked(self, tier: int) -> None:
+        self._fired_low.update(t for t, _, _, _ in self._LOW_TIERS if t >= tier)
+
+    def _eval_discharging_locked(self, pct: int) -> tuple[str, str, str, str] | None:
+        if pct <= 95:
+            self._fired_full = False
+        for tier, _, _, _ in self._LOW_TIERS:
+            if pct >= tier + 5:
+                self._fired_low.discard(tier)
+        for tier, title, msg, level in self._LOW_TIERS:
+            if pct <= tier and tier not in self._fired_low:
+                self._mark_low_tiers_locked(tier)
+                return (f"battery:{tier}", title, msg, level)
+        return None
+
     def evaluate(
         self, state: InputState, *, connected: bool, is_mock: bool = False
     ) -> tuple[str, str, str, str] | None:
@@ -420,18 +435,7 @@ class BatteryAlertTracker:
                 return None
             if status != "discharging":
                 return None
-            if pct <= 95:
-                self._fired_full = False
-            for tier, _, _, _ in self._LOW_TIERS:
-                if pct >= tier + 5:
-                    self._fired_low.discard(tier)
-            for tier, title, msg, level in self._LOW_TIERS:
-                if pct <= tier and tier not in self._fired_low:
-                    for higher, _, _, _ in self._LOW_TIERS:
-                        if higher >= tier:
-                            self._fired_low.add(higher)
-                    return (f"battery:{tier}", title, msg, level)
-            return None
+            return self._eval_discharging_locked(pct)
 
 
 def coerce_mute_led(raw: object) -> MuteLedMode | None:
@@ -499,7 +503,8 @@ def handle_engine_fw2_side_effects(
     """Apply headset audio routing, dock-sleep haptics pause, and battery tray notifications."""
     hp = bool(inp.headphones_connected)
     prev_hp = getattr(engine, "_last_headphones_connected", None)
-    if prev_hp is not None and hp != prev_hp and not engine._policy.yield_active:
+    should_sync_hp = (prev_hp is None and hp) or (prev_hp is not None and hp != prev_hp)
+    if should_sync_hp and not engine._policy.yield_active:
         mode = engine._policy.effective_connection_mode(tx)
         is_mock = engine.is_mock
         engine._audio.sync_headphones_routing(

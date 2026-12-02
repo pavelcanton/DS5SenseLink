@@ -423,3 +423,45 @@ def test_t1_win06_ctl_cli_pack_overlay_url_soft_fail_and_stdlib_only(
     assert ("POST", "/api/easy/preset") in calls
     assert ("POST", "/api/audio/live/start") in calls
     assert any(p.startswith("/api/doctor/export") for _, p in calls)
+
+
+def test_b3_block05_bind_serve_site_partial_failure_cleans_up_runtime_and_watcher(
+    tmp_path: pathlib.Path,
+) -> None:
+    import asyncio
+
+    from dualsense_bridge import cli as cli_mod
+
+    rt_path = tmp_path / "runtime.json"
+    stopped: list[bool] = []
+    fake_pw = SimpleNamespace(stop=lambda: stopped.append(True))
+
+    async def _boom_tray(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("tray failed")
+
+    fake_site = SimpleNamespace(
+        start=lambda: asyncio.sleep(0),
+        _server=SimpleNamespace(sockets=[]),
+    )
+
+    async def _run() -> None:
+        with (
+            patch("aiohttp.web.TCPSite", return_value=fake_site),
+            patch.object(cli_mod, "_verify_bound_sockets", return_value=8765),
+            patch.object(cli_mod, "_announce_server_ready", return_value="http://127.0.0.1:8765"),
+            patch.object(cli_mod, "_start_tray_controller", side_effect=_boom_tray),
+            patch.object(cr, "user_data_dir", return_value=tmp_path),
+            patch.object(cr, "start_power_events_watcher", return_value=fake_pw),
+        ):
+            tx = MockDualSenseTransport()
+            eng = DualSenseWorkbenchEngine(tx, profile_dir=tmp_path / "p")
+            with pytest.raises(RuntimeError, match="tray failed"):
+                await cli_mod._bind_serve_site(
+                    SimpleNamespace(),  # type: ignore[arg-type]
+                    tx, eng, host="127.0.0.1", port=8765, open_browser=False,
+                    enable_tray=True, shutdown_event=asyncio.Event(), tray_backend=None,
+                )
+
+    asyncio.run(_run())
+    assert stopped == [True]
+    assert not rt_path.exists()

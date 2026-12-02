@@ -1601,11 +1601,14 @@ class TestWin32CapsBtFeatureAndDisconnects:
             assert tx_b.read_input() is None
 
         # prime_bt_audio -> 142B 0x32 padded to 547B, seq=1, sized state 0x90 0x3F
+        from dualsense_bridge.protocol.constants import AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS
+
         primed = tx_b.prime_bt_audio()
         assert len(primed) == 142 and primed[0] == 0x32 and primed[1] == 0x10
         assert len(k32_b.written_buffers[-1]) == 547
         assert _oracle_verify_bt(0xA2, primed) is True
-        assert primed[2:4] == bytes([0x90, 0x3F]) and primed[11] == 0x00
+        assert primed[2:4] == bytes([0x90, 0x3F])
+        assert primed[11] == AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS
 
         # 20 consecutive BT haptics frames verify seq nibble wrap and pkt counter 0..19
         with pytest.raises(ValueError, match="64 bytes"):

@@ -525,14 +525,33 @@ def read_runtime_state(*, data_dir: pathlib.Path | None = None) -> dict[str, Any
         or port == 3240
     ):
         return None
-    return {"host": str(host), "port": port, "pid": int(doc.get("pid", 0) or 0)}
+    raw_pid = doc.get("pid")
+    valid_pid = isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid >= 0
+    pid_val = raw_pid if valid_pid else 0
+    return {"host": str(host), "port": port, "pid": pid_val}
 
 
 def remove_runtime_state(*, data_dir: pathlib.Path | None = None) -> None:
+    from dualsense_bridge.core._runtime import _fs_guard as _fg
+
     path = runtime_state_path(data_dir)
     with contextlib.suppress(OSError):
-        if path.exists() and not path.is_symlink():
+        if (
+            path.exists()
+            and not _fg.has_symlink_or_mount_ancestor(path)
+            and not _fg.is_symlink_or_reparse(path)
+        ):
             path.unlink()
+
+
+def cleanup_partial_bind_state(power_watcher: Any, wrote_runtime: bool) -> None:
+    """Release power watcher and remove runtime.json if _bind_serve_site fails mid-startup."""
+    if power_watcher is not None:
+        with contextlib.suppress(Exception):
+            power_watcher.stop()
+    if wrote_runtime:
+        with contextlib.suppress(Exception):
+            remove_runtime_state()
 
 
 def handoff_to_running_instance(

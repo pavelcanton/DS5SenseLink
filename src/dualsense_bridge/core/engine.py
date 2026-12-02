@@ -482,7 +482,8 @@ class DualSenseWorkbenchEngine(
             st = self._audio.start_live_haptics(
                 self._live_haptics, tx, sink_mode=sink_mode, connection_mode=mode,
                 yield_active=self._policy.yield_active, yield_reason=self._policy.yield_reason,
-                is_mock=is_mock, is_yielding=self._policy.is_yielding, flush_lock=self._flush_lock)
+                is_mock=is_mock, is_yielding=self._policy.is_yielding, flush_lock=self._flush_lock,
+                headphones_connected=bool(self._latest_input.headphones_connected))
         if not _auto and (chains := getattr(self, "_auto_chains", None)) is not None:
             chains.notify_manual_haptics(running=bool(st.running))
         return st

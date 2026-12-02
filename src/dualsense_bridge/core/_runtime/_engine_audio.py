@@ -336,10 +336,14 @@ class EngineAudioCoordinator:
         *, sink_mode: LiveSinkMode, connection_mode: ConnectionMode,
         yield_active: bool, yield_reason: str, is_mock: bool = False,
         is_yielding: Callable[[], bool] | None = None, flush_lock: threading.Lock | None = None,
+        headphones_connected: bool = False,
     ) -> LiveHapticsStatus:
         if is_mock and sink_mode == "usb_4ch":
             raise ValueError("usb_4ch mode requires a connected USB DualSense transport")
         self.reset_live_a2t_cursor()
+        set_hp = getattr(live_haptics, "set_headphones_connected", None)
+        if callable(set_hp):
+            set_hp(bool(headphones_connected))
         connected = transport.is_connected
         eff_mode: ConnectionMode = "mock" if (is_mock and sink_mode == "auto") else connection_mode
         live_yield = yield_active or (is_yielding is not None and is_yielding())
@@ -347,6 +351,7 @@ class EngineAudioCoordinator:
             self.mute_usb_speaker_for_haptics(
                 transport, connection_mode=eff_mode, yield_active=live_yield,
                 is_yielding=is_yielding, flush_lock=flush_lock,
+                headphones_connected=bool(headphones_connected),
             )
         bt_sink: BtHapticsSink | None = (
             transport

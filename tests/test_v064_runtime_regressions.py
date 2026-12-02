@@ -537,8 +537,13 @@ def test_t1_hw04_hw06_dock_sleep_battery_alerts_and_usb_after_bt(
         connection_mode="usb", connected=True, is_mock=False, now=105.0,
     ) is False
     with patch(
-        "dualsense_bridge.audio.wasapi_com.enumerate_wasapi_render_endpoints",
-        return_value=(),
+        "dualsense_bridge.audio.wasapi_com.inspect_audio_routing",
+        return_value=SimpleNamespace(
+            probe_available=True,
+            dualsense_render_endpoints=(
+                SimpleNamespace(is_dualsense=True, channels=2),
+            ),
+        ),
     ):
         assert chains.evaluate_usb_after_bt_audio(
             connection_mode="usb", connected=True, is_mock=False, now=109.0,
@@ -563,11 +568,76 @@ def test_easy_prefs_rejects_corrupt_json_safely(tmp_path: pathlib.Path) -> None:
 
 
 def test_cj36_async_foreground_probe_offload_single_flight(tmp_path: pathlib.Path) -> None:
+    import threading
+    import time
+
     eng = _make_engine(tmp_path)
     eng.set_auto_profile_enabled(True)
+    main_tid = threading.get_ident()
+    worker_tids: list[int] = []
+    release = threading.Event()
 
     async def _run() -> None:
-        res = await eng._poll_game_step_async()
-        assert isinstance(res, tuple) and len(res) == 2
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
 
+        def _slow_probe(_detector: Any) -> tuple[None, None, None]:
+            worker_tids.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=2.0)
+            return (None, None, None)
+
+        with patch(
+            "dualsense_bridge.core._runtime._process_follow._probe_foreground_snapshot",
+            side_effect=_slow_probe,
+        ):
+            t1 = asyncio.create_task(eng._poll_game_step_async())
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            t2 = asyncio.create_task(eng._poll_game_step_async())
+            await asyncio.sleep(0.02)
+            release.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert r1 == (False, False) and r2 == (False, False)
+
+    t0 = time.monotonic()
     asyncio.run(_run())
+    assert (time.monotonic() - t0) < 3.0
+    assert len(worker_tids) == 1
+    assert worker_tids[0] != main_tid
+
+
+def test_b3_block04_headphones_startup_and_start_live_haptics_routing(
+    tmp_path: pathlib.Path,
+) -> None:
+    from dualsense_bridge.core._runtime._power_events import handle_engine_fw2_side_effects
+
+    hw_tx = MagicMock()
+    hw_tx.is_connected = True
+    hw_tx.device_info = DeviceInfo(
+        path=r"\\?\hid#vid_054c&pid_0ce6#hp_usb",
+        vid=0x054C, pid=0x0CE6, product_name="DualSense", connection_mode="usb",
+    )
+    eng = DualSenseWorkbenchEngine(hw_tx, profile_dir=tmp_path / "profiles_hp")
+    hp_calls: list[bool] = []
+    mute_hp_args: list[bool] = []
+    eng_any: Any = eng
+    eng_any._live_haptics.set_headphones_connected = lambda v: hp_calls.append(bool(v))
+    orig_mute = eng._audio.mute_usb_speaker_for_haptics
+
+    def _spy_mute(*a: Any, **kw: Any) -> Any:
+        mute_hp_args.append(bool(kw.get("headphones_connected", False)))
+        return orig_mute(*a, **kw)
+
+    with patch.object(eng._audio, "mute_usb_speaker_for_haptics", side_effect=_spy_mute):
+        # 1. First frame with headphones ALREADY connected (prev_hp is None -> hp=True)
+        first_inp = InputState(headphones_connected=True)
+        eng._latest_input = first_inp
+        handle_engine_fw2_side_effects(eng, hw_tx, first_inp, SimpleNamespace())
+        assert hp_calls == [True]
+        # 2. start_live_haptics forwards headphones_connected=True to mute + live worker
+        with patch.object(
+            eng._live_haptics, "start", return_value=eng._live_haptics.get_status()
+        ):
+            eng.start_live_haptics("auto")
+        assert hp_calls == [True, True]
+        assert mute_hp_args == [True]
