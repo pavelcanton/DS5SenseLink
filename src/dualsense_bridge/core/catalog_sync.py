@@ -78,7 +78,7 @@ _USER_MODS_FILE = "user_mods.json"
 _DEPRECATED_SYNCED_MOD_IDS: frozenset[str] = frozenset({"nexus_cp2077_11463"})
 _MERGED_MOD_OPTIONAL_FIELDS: tuple[str, ...] = (
     "summary_ru", "what_it_adds", "community_review", "connection_req",
-    "pair_with", "requires", "prerequisites_ru",
+    "pair_with", "requires", "prerequisites_ru", "story_only",
 )
 
 

@@ -245,7 +245,7 @@ def collect_health_targets(
 
 
 def _is_story_only_entry(entry: ModCatalogEntry) -> bool:
-    if any(g in _STORY_ONLY_GAMES for g in entry.games):
+    if entry.story_only or any(g in _STORY_ONLY_GAMES for g in entry.games):
         return True
     blob = " ".join((entry.notes, entry.community_review, *entry.prerequisites_ru)).lower()
     return any(marker in blob for marker in _STORY_ONLY_MARKERS)

@@ -18,6 +18,7 @@
     "page_url": "https://github.com/OldKrab/rdr2-dualsense/releases/tag/v1.4.0",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": true,
     "recommended_label": "⭐ Рекомендуем · курки и вибрация",
     "role": "triggers_haptics",
@@ -61,6 +62,7 @@
     "page_url": "https://github.com/Zyancalili/RDR2-DSX-Rumble/releases/tag/v1.8.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "requires": [
       "ultimate_asi_loader"
     ],
@@ -104,6 +106,7 @@
     "page_url": "https://github.com/zelmer69/dualsense4GTA5/releases/tag/1.4.5.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": true,
+    "story_only": true,
     "requires": [
       "scripthookvdotnet",
       "ultimate_asi_loader"
@@ -146,6 +149,7 @@
     "page_url": "https://github.com/vrtn096/DualSenseV/releases/tag/v1.1.2",
     "sha256_asset_pattern": null,
     "requires_manual_exec": true,
+    "story_only": true,
     "requires": [
       "scripthookvdotnet",
       "ultimate_asi_loader"
@@ -727,6 +731,7 @@
     "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet/releases",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": false,
     "recommended_label": "Загрузчик · для модов GTA V Legacy",
     "role": "loader_dependency",
@@ -764,6 +769,7 @@
     "page_url": "https://github.com/Halen84/ScriptHookRDR2DotNet-V2/releases",
     "sha256_asset_pattern": null,
     "requires_manual_exec": true,
+    "story_only": true,
     "recommended": false,
     "recommended_label": "Дополнительный загрузчик · C# в RDR2",
     "role": "loader_dependency",
@@ -801,6 +807,7 @@
     "page_url": "https://github.com/LemonUIbyLemon/LemonUI/releases",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": false,
     "recommended_label": "Дополнительный загрузчик · меню скриптов",
     "role": "loader_dependency",
@@ -838,6 +845,7 @@
     "page_url": "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": false,
     "recommended_label": "Загрузчик · базовый ASI-загрузчик",
     "role": "loader_dependency",
@@ -872,6 +880,7 @@
     "page_url": "https://www.nexusmods.com/reddeadredemption2/mods/660",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
+    "story_only": true,
     "recommended": true,
     "recommended_label": "⭐ В пару · иконки PlayStation",
     "role": "ps_icons",
