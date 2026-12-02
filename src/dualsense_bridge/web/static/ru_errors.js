@@ -1,0 +1,191 @@
+/* DualSense Bridge v0.6.4 — Russian Microcopy, Error/Reason Translator & Pluralizer (Strict CSP) */
+"use strict";
+
+(function () {
+  function plRu(count, one, few, many) {
+    const n = Math.abs(Math.trunc(Number(count) || 0));
+    const mod100 = n % 100;
+    const mod10 = n % 10;
+    if (mod100 >= 11 && mod100 <= 19) return `${n} ${many}`;
+    if (mod10 === 1) return `${n} ${one}`;
+    if (mod10 >= 2 && mod10 <= 4) return `${n} ${few}`;
+    return `${n} ${many}`;
+  }
+
+  const ERROR_CODE_RU = {
+    CSRF_FAILED: "Сессия безопасности устарела — обновите страницу и повторите действие.",
+    INVALID_JSON: "Сервер получил некорректные данные JSON.",
+    DUPLICATE_JSON_KEY: "Отклонён запрос с дублирующимися полями JSON.",
+    VALIDATION_ERROR: "Проверьте введённые параметры — часть значений вне допустимого диапазона.",
+    PROFILE_BUILTIN_PROTECTED: "Встроенный профиль нельзя удалить — используйте «Сбросить» или «Клонировать».",
+    PROFILE_EXISTS: "Профиль с таким ID уже существует. Выберите другое имя.",
+    PROFILE_NOT_FOUND: "Указанный профиль не найден.",
+    GAME_NOT_FOUND: "Игра не обнаружена на диске — выполните сканирование или добавьте папку игры.",
+    MOD_NOT_FOUND: "Указанный мод не найден в каталоге.",
+    MOD_NOT_STAGED: "Сначала скачайте или загрузите .zip архив мода.",
+    SCAN_DIR_PROTECTED: "Системные папки Windows и Program Files уже проверяются лаунчерами автоматически; выберите отдельную папку с играми (например, D:\\Games).",
+    SCAN_DIR_NOT_FOUND: "Папка не найдена на диске. Проверьте путь или подключите внешний накопитель.",
+    HARDWARE_CONNECTED: "Подключён реальный DualSense — режим Mock-симулятора недоступен при активном контроллере.",
+    MOCK_ONLY: "Действие доступно только в режиме Mock-симулятора.",
+    UNSUPPORTED_ACTION: "Запрошенное действие не входит в безопасный список System Doctor.",
+    BACKUP_CORRUPT: "Резервная копия файлов повреждена — проверьте целостность файлов игры в Steam или Epic.",
+    PORT_FORBIDDEN: "Порт 3240 зарезервирован политикой безопасности (RuDesktop). Выберите другой порт.",
+    RATE_LIMITED: "Слишком частые запросы — подождите секунду и повторите.",
+    ZIP_INVALID: "Архив .zip повреждён или отклонён проверкой безопасности (Zip-Slip / symlink).",
+    SHA256_MISMATCH: "Контрольная сумма SHA-256 файла не совпала — загрузка отклонена для безопасности.",
+    UNSAFE_URL: "Ссылка не входит в доверенный список HTTPS (GitHub / NexusMods).",
+  };
+
+  const REASON_RU = {
+    no_controller: "Подключите DualSense, чтобы проверить отдачу в руках.",
+    cooldown: "Подождите секунду перед повторным импульсом.",
+    yield_active: "Сейчас контроллером управляет запущенная игра (авто-уступка).",
+    manual_pause: "Мост поставлен на паузу вручную — снимите паузу для проверки.",
+    dock_sleep: "DualSense находится на зарядной станции (режим сна).",
+    r2_pulled: "Отпустите курок R2 — режим применится сразу после отпускания.",
+    native: "уступка игре с родным DualSense (USB)",
+    native_usb: "уступка игре с родным DualSense (USB)",
+    direct_hid_mod: "уступка прямому DualSense-моду (Direct-HID)",
+    direct_hid_yield: "уступка прямому DualSense-моду (Direct-HID)",
+    device_reconnecting: "переподключение контроллера",
+    discarded_by_reset: "Обновление каталога отменено из-за сброса кэша — файлы не перезаписаны.",
+    skipped_stale: "Встроенный каталог уже новее или актуален — обновление с GitHub не требуется.",
+    rumble_fallback: "USB 4-ch аудио недоступно (Bluetooth/тишина) — отправлен безопасный виброимпульс.",
+    usb_4ch_ready: "Отправлен полный тактильный импульс (курки + HD-вибрация).",
+    stopped: "Тактильный полигон остановлен, курки возвращены в рабочий режим.",
+  };
+
+  const DONGLE_WARN_RU = {
+    DONGLE_LOCK_VOLUME: "В DS5Dongle включена блокировка громкости (lock_volume) — отключите на веб-странице адаптера для чистой HD-вибрации.",
+    DONGLE_TRIGGER_REDUCE: "В DS5Dongle включено ослабление триггеров (trigger_reduce > 0) — курки могут казаться мягче обычного.",
+    DONGLE_FORCED_MIC: "DS5Dongle принудительно перенаправляет микрофон — проверьте настройки адаптера.",
+    DONGLE_FORCED_SPEAKER: "DS5Dongle принудительно перенаправляет динамик — проверьте настройки адаптера.",
+    DONGLE_WEAK_RSSI: "Слабый радиосигнал DS5Dongle (< -78 дБм) — перенесите адаптер ближе или используйте USB-удлинитель.",
+    DONGLE_OUTDATED_FW: "Доступна более новая прошивка DS5Dongle v0.8.0 на GitHub.",
+  };
+
+  const CONFLICT_RU = {
+    AUDIO_DEFAULT_HIJACK: {
+      title: "Windows переключила звук на DualSense",
+      summary: "Геймпад перехватил роль основного устройства вывода — верните колонки/наушники в параметрах звука Windows.",
+      recommendation: "Откройте «Параметры звука» Windows и выберите ваши основные колонки или наушники по умолчанию.",
+    },
+    STEAM_INPUT_CONFLICT: {
+      title: "Конфликт системы ввода Steam (Steam Input)",
+      summary: "Steam Input перехватывает DualSense и отключает нативные адаптивные курки и HD-вибрацию.",
+      recommendation: "Откройте свойства игры в Steam → Контроллер → выберите «Отключить систему ввода Steam».",
+    },
+    DUALSENSE_MIC_ZERO_VOLUME: {
+      title: "Микрофон DualSense на 0% или отключён",
+      summary: "В Windows уровень микрофона контроллера равен 0% или включён Mute.",
+      recommendation: "Нажмите «Исправить микрофон» или поднимите уровень записи в параметрах звука Windows.",
+    },
+    USB_AFTER_BT_AUDIO_LOCKED: {
+      title: "USB-аудио DualSense заблокировано после Bluetooth",
+      summary: "После перехода с Bluetooth на кабель USB-C 4-канальное аудиоустройство DualSense не активировалось.",
+      recommendation: "Отключите и заново подключите кабель USB-C или проверьте устройство Wireless Controller в звуке Windows.",
+    },
+    HID_OPEN_BLOCKED: {
+      title: "Доступ к DualSense занят другой программой",
+      summary: "Другое приложение (например, DS4Windows, Steam или HidHide) удерживает монопольный доступ к контроллеру.",
+      recommendation: "Закройте сторонние менеджеры геймпада, затем переподключите DualSense.",
+    },
+  };
+
+  const PATTERN_RU = [
+    [/csrf/i, ERROR_CODE_RU.CSRF_FAILED],
+    [/builtin.*protect|cannot delete.*builtin/i, ERROR_CODE_RU.PROFILE_BUILTIN_PROTECTED],
+    [/already exists|duplicate.*profile/i, ERROR_CODE_RU.PROFILE_EXISTS],
+    [/program files|protected.*dir|system.*dir|appdata/i, ERROR_CODE_RU.SCAN_DIR_PROTECTED],
+    [/port\s*3240|rudesktop/i, ERROR_CODE_RU.PORT_FORBIDDEN],
+    [/sha-?256|checksum|digest/i, ERROR_CODE_RU.SHA256_MISMATCH],
+    [/zip-?slip|symlink|invalid zip|bad zip/i, ERROR_CODE_RU.ZIP_INVALID],
+    [/not staged|no staged/i, ERROR_CODE_RU.MOD_NOT_STAGED],
+    [/mock.*only|real hardware|hardware.*connected/i, ERROR_CODE_RU.HARDWARE_CONNECTED],
+    [/failed to fetch|networkerror|load failed/i, "Нет связи с локальным сервером DualSense Bridge — проверьте, что программа запущена."],
+    [/unexpected non-json|invalid json/i, "Сервер вернул неожиданный ответ. Обновите страницу."],
+    [/rate.?limit|too many requests/i, ERROR_CODE_RU.RATE_LIMITED],
+  ];
+
+  const GRADE_RU = {
+    insufficient_data: "Недостаточно данных (< 50 кадров)",
+    excellent: "Отлично",
+    good: "Хорошо",
+    fair: "Удовлетворительно",
+    poor: "Требует внимания",
+  };
+
+  function hasCyrillic(str) {
+    return /[А-Яа-яЁё]/.test(String(str || ""));
+  }
+
+  function translateReason(code, fallback = "") {
+    const key = String(code || "").trim();
+    if (!key) return fallback;
+    if (REASON_RU[key]) return REASON_RU[key];
+    const low = key.toLowerCase();
+    if (REASON_RU[low]) return REASON_RU[low];
+    if (DONGLE_WARN_RU[key]) return DONGLE_WARN_RU[key];
+    if (hasCyrillic(key)) return key;
+    return fallback || "Операция временно недоступна.";
+  }
+
+  function translateDongleWarning(code) {
+    const key = String(code || "").trim();
+    return DONGLE_WARN_RU[key] || (hasCyrillic(key) ? key : "Предупреждение адаптера DS5Dongle.");
+  }
+
+  function translateError(errOrMsg, errorCode = "") {
+    const code = String(errorCode || (errOrMsg && errOrMsg.errorCode) || "").trim();
+    if (code && ERROR_CODE_RU[code]) return ERROR_CODE_RU[code];
+    const raw = typeof errOrMsg === "string"
+      ? errOrMsg.trim()
+      : String((errOrMsg && errOrMsg.message) || errOrMsg || "").trim();
+    if (!raw) return "Произошла неизвестная ошибка. Повторите попытку.";
+    if (ERROR_CODE_RU[raw]) return ERROR_CODE_RU[raw];
+    if (REASON_RU[raw]) return REASON_RU[raw];
+    if (hasCyrillic(raw)) return raw;
+    for (let i = 0; i < PATTERN_RU.length; i += 1) {
+      if (PATTERN_RU[i][0].test(raw)) return PATTERN_RU[i][1];
+    }
+    const httpMatch = raw.match(/^HTTP\s+(\d{3})\b/i);
+    if (httpMatch) {
+      const st = Number(httpMatch[1]);
+      if (st === 400) return "Некорректный запрос (HTTP 400). Проверьте введённые данные.";
+      if (st === 403) return ERROR_CODE_RU.CSRF_FAILED;
+      if (st === 404) return "Запрошенный объект или маршрут не найден (HTTP 404).";
+      if (st === 409) return "Конфликт состояния (HTTP 409). Обновите данные и попробуйте снова.";
+      if (st >= 500) return `Внутренняя ошибка локального сервера (HTTP ${st}).`;
+    }
+    return `Ошибка выполнения запроса: ${raw.slice(0, 140)}`;
+  }
+
+  function translateConflict(item) {
+    if (!item || typeof item !== "object") return { title: "Предупреждение", summary: "", recommendation: "" };
+    const code = String(item.code || "").trim();
+    const mapped = CONFLICT_RU[code] || null;
+    const title = item.title && hasCyrillic(item.title) ? String(item.title) : ((mapped && mapped.title) || String(item.title || code || "Предупреждение"));
+    const summary = item.summary && hasCyrillic(item.summary) ? String(item.summary) : ((mapped && mapped.summary) || String(item.summary || ""));
+    const recommendation = item.recommendation && hasCyrillic(item.recommendation)
+      ? String(item.recommendation)
+      : ((mapped && mapped.recommendation) || String(item.recommendation || ""));
+    return { ...item, title, summary, recommendation };
+  }
+
+  function formatGrade(grade) {
+    const g = String(grade || "").trim().toLowerCase();
+    return GRADE_RU[g] || "Недостаточно данных";
+  }
+
+  window.DSB_RU = {
+    plRu,
+    translateError,
+    translateReason,
+    translateDongleWarning,
+    translateConflict,
+    formatGrade,
+    ERROR_CODE_RU,
+    REASON_RU,
+    DONGLE_WARN_RU,
+  };
+})();

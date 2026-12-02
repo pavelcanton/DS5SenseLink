@@ -1,0 +1,555 @@
+/* DualSense Bridge v0.6.4 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack & OBS Builder (Strict CSP) */
+"use strict";
+
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function el(tag, props = {}, kids = []) {
+    const n = document.createElement(tag);
+    Object.entries(props).forEach(([k, v]) => {
+      if (k === "className") n.className = v;
+      else if (k === "textContent") n.textContent = v;
+      else if (k === "checked" || k === "disabled" || k === "hidden" || k === "readOnly") n[k] = Boolean(v);
+      else if (k === "value") n.value = String(v);
+      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
+        n.setAttribute(k, String(v));
+      }
+    });
+    kids.forEach((c) => { if (c !== null && c !== undefined) n.append(c); });
+    return n;
+  }
+
+  function svgEl(tag, attrs = {}, kids = []) {
+    const n = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
+        n.setAttribute(k, String(v));
+      }
+    });
+    kids.forEach((c) => { if (c !== null && c !== undefined) n.append(c); });
+    return n;
+  }
+
+  function finiteNum(v, fb = 0) {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") return fb;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fb;
+  }
+
+  // --- 1. UNIVERSAL ESCAPE LAYER STACK WITH FOCUS RESTORE (CJ-52, U1-08) ---
+  const escapeLayers = [];
+
+  function registerEscapeLayer(layer) {
+    if (!layer || !layer.id || typeof layer.isOpen !== "function" || typeof layer.close !== "function") return;
+    const idx = escapeLayers.findIndex((x) => x.id === layer.id);
+    if (idx >= 0) escapeLayers[idx] = layer;
+    else escapeLayers.push(layer);
+  }
+
+  function restoreVisibleFocus(triggerEl) {
+    if (triggerEl && triggerEl.offsetParent !== null && typeof triggerEl.focus === "function") {
+      triggerEl.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function handleGlobalEscape(evt) {
+    const dlg = $("dsb-confirm-dialog");
+    if (dlg && dlg.open) return false;
+    for (let i = escapeLayers.length - 1; i >= 0; i -= 1) {
+      const layer = escapeLayers[i];
+      if (!layer.isOpen()) continue;
+      if (evt && typeof evt.preventDefault === "function") evt.preventDefault();
+      layer.close();
+      const trig = typeof layer.getTrigger === "function" ? layer.getTrigger() : null;
+      restoreVisibleFocus(trig);
+      return true;
+    }
+    const alertEl = $("banner-alert");
+    if (alertEl && !alertEl.classList.contains("hidden") && window.DSB && typeof window.DSB.dismissAlert === "function") {
+      window.DSB.dismissAlert();
+      return true;
+    }
+    return false;
+  }
+
+  // --- 2. NATIVE <dialog> CONFIRMATION HELPER (U1-12) ---
+  let activeConfirmResolve = null;
+
+  function confirmDialog(opts = {}) {
+    const title = String(opts.title || "Подтвердите действие");
+    const body = String(opts.body || "Вы уверены?");
+    const okLabel = String(opts.okLabel || "Подтвердить");
+    const cancelLabel = String(opts.cancelLabel || "Отмена");
+    const danger = Boolean(opts.danger);
+    const dlg = $("dsb-confirm-dialog");
+    if (!dlg || typeof dlg.showModal !== "function") {
+      return Promise.resolve(true);
+    }
+    if (activeConfirmResolve) {
+      const prev = activeConfirmResolve;
+      activeConfirmResolve = null;
+      prev(false);
+    }
+    const returnTo = document.activeElement;
+    const tEl = $("dsb-confirm-title");
+    const bEl = $("dsb-confirm-body");
+    const okBtn = $("dsb-confirm-ok");
+    const cancelBtn = $("dsb-confirm-cancel");
+    if (tEl) tEl.textContent = title;
+    if (bEl) bEl.textContent = body;
+    if (okBtn) {
+      okBtn.textContent = okLabel;
+      okBtn.className = danger ? "btn btn-danger btn-xs" : "btn btn-primary btn-xs";
+    }
+    if (cancelBtn) cancelBtn.textContent = cancelLabel;
+
+    return new Promise((resolve) => {
+      activeConfirmResolve = resolve;
+      let settled = false;
+      const finish = (accepted) => {
+        if (settled) return;
+        settled = true;
+        activeConfirmResolve = null;
+        if (dlg.open && typeof dlg.close === "function") dlg.close();
+        cleanup();
+        restoreVisibleFocus(returnTo);
+        resolve(accepted);
+      };
+      const onOk = () => finish(true);
+      const onCancel = () => finish(false);
+      const onNativeClose = () => finish(false);
+      const onPointerDown = (e) => {
+        if (e.target !== dlg || typeof dlg.getBoundingClientRect !== "function") return;
+        const r = dlg.getBoundingClientRect();
+        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+          finish(false);
+        }
+      };
+      const cleanup = () => {
+        if (okBtn) okBtn.removeEventListener("click", onOk);
+        if (cancelBtn) cancelBtn.removeEventListener("click", onCancel);
+        dlg.removeEventListener("close", onNativeClose);
+        dlg.removeEventListener("cancel", onNativeClose);
+        dlg.removeEventListener("pointerdown", onPointerDown);
+      };
+      if (okBtn) okBtn.addEventListener("click", onOk);
+      if (cancelBtn) cancelBtn.addEventListener("click", onCancel);
+      dlg.addEventListener("close", onNativeClose);
+      dlg.addEventListener("cancel", onNativeClose);
+      dlg.addEventListener("pointerdown", onPointerDown);
+      dlg.showModal();
+    });
+  }
+
+  function armInlineConfirm(btn, opts = {}) {
+    if (!btn) return;
+    const baseText = opts.baseText || btn.textContent;
+    const confirmText = opts.confirmText || "Подтвердить?";
+    const timeoutMs = Number(opts.timeoutMs) || 4000;
+    let timer = null;
+    const disarm = () => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      btn.removeAttribute("data-confirm-armed");
+      btn.textContent = baseText;
+    };
+    btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      if (btn.getAttribute("data-confirm-armed") !== "true") {
+        btn.setAttribute("data-confirm-armed", "true");
+        btn.textContent = confirmText;
+        timer = setTimeout(disarm, timeoutMs);
+        return;
+      }
+      disarm();
+      if (typeof opts.onConfirm === "function") await opts.onConfirm();
+    });
+  }
+
+  // --- 3. FEEL TILE 68x20 SPARKLINES & TRIGGER WALL METADATA (U1-14) ---
+  const PRESET_CURVES = {
+    auto: { l: [0, 0.15, 0.25, 0.35, 0.45, 0.5, 0.55, 0.6, 0.65, 0.65], r: [0, 0.2, 0.35, 0.45, 0.55, 0.6, 0.6, 0.65, 0.7, 0.7] },
+    fps: { l: [0, 0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], r: [0, 0, 0.88, 0.88, 0.88, 0.15, 0.1, 0.1, 0.1, 0.1] },
+    race: { l: [0, 0.12, 0.25, 0.38, 0.5, 0.62, 0.75, 0.88, 1.0, 1.0], r: [0, 0, 0, 0, 0.72, 0.55, 0.75, 0.58, 0.78, 0.62] },
+    story: { l: [0, 0, 0.45, 0.45, 0.45, 0.5, 0.5, 0.5, 0.5, 0.5], r: [0, 0, 0.72, 0.72, 0.72, 0.72, 0.15, 0.12, 0.12, 0.12] },
+    eco: { l: [0, 0.05, 0.08, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1], r: [0, 0.05, 0.08, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1] },
+  };
+  const sparklineRefs = [];
+
+  function curveToPoints(arr, scale) {
+    return arr.map((v, i) => {
+      const x = (2 + (64 * i) / 9).toFixed(1);
+      const y = (18 - Math.max(0, Math.min(1, v * scale)) * 15).toFixed(1);
+      return `${x},${y}`;
+    }).join(" ");
+  }
+
+  function buildFeelSparkline(presetId, strengthPct = 80) {
+    const spec = PRESET_CURVES[presetId] || PRESET_CURVES.auto;
+    const scale = Math.max(0, Math.min(1, finiteNum(strengthPct, 80) / 100));
+    const lLine = svgEl("polyline", {
+      class: "feel-spark-l2", fill: "none", stroke: "#38bdf8", "stroke-width": "1.6",
+      "stroke-linecap": "round", "stroke-linejoin": "round", points: curveToPoints(spec.l, scale),
+    });
+    const rLine = svgEl("polyline", {
+      class: "feel-spark-r2", fill: "none", stroke: "#fb7185", "stroke-width": "1.6",
+      "stroke-linecap": "round", "stroke-linejoin": "round", points: curveToPoints(spec.r, scale),
+    });
+    const svg = svgEl("svg", {
+      class: "feel-sparkline", viewBox: "0 0 68 20", width: "68", height: "20", "aria-hidden": "true",
+    }, [
+      svgEl("line", { class: "feel-spark-axis", x1: "2", y1: "18", x2: "66", y2: "18", stroke: "currentColor", "stroke-width": "0.7", opacity: "0.35" }),
+      lLine, rLine,
+    ]);
+    sparklineRefs.push({ presetId, lLine, rLine });
+    return svg;
+  }
+
+  function updateFeelSparklines(strengthPct) {
+    const scale = Math.max(0, Math.min(1, finiteNum(strengthPct, 80) / 100));
+    for (let i = 0; i < sparklineRefs.length; i += 1) {
+      const item = sparklineRefs[i];
+      const spec = PRESET_CURVES[item.presetId] || PRESET_CURVES.auto;
+      item.lLine.setAttribute("points", curveToPoints(spec.l, scale));
+      item.rLine.setAttribute("points", curveToPoints(spec.r, scale));
+    }
+  }
+
+  function updateTriggerWallMeta(boxEl, eff, fb) {
+    if (!boxEl) return;
+    const mode = (eff && eff.mode) || "off";
+    const loc = fb && Number.isFinite(Number(fb.stop_location)) ? Math.max(0, Math.min(9, Math.round(Number(fb.stop_location)))) : 0;
+    const st = (fb && fb.motor_status) || "idle";
+    if (boxEl.getAttribute("data-trig-mode") !== mode) boxEl.setAttribute("data-trig-mode", mode);
+    if (boxEl.getAttribute("data-stop-loc") !== String(loc)) boxEl.setAttribute("data-stop-loc", String(loc));
+    if (boxEl.getAttribute("data-motor-status") !== st) boxEl.setAttribute("data-motor-status", st);
+  }
+
+  // --- 4. TAB 3 VISIBILITY-GATED HIDPI VCM & A2T SCOPES (U1-15) ---
+  const VCM_LEN = 96;
+  const A2T_LEN = 96;
+  const vcmL = new Float32Array(VCM_LEN);
+  const vcmR = new Float32Array(VCM_LEN);
+  let vcmHead = 0;
+  let lastBtHex = "";
+  let decodedBtWave = null;
+  const a2tPeak = new Float32Array(A2T_LEN);
+  const a2tEma = new Float32Array(A2T_LEN);
+  const a2tPulse = new Uint8Array(A2T_LEN);
+  let a2tHead = 0;
+  let a2tThr = 0.35;
+
+  function decodeBtHexSamples(hexStr) {
+    if (!hexStr || hexStr === lastBtHex) return decodedBtWave;
+    lastBtHex = hexStr;
+    const clean = String(hexStr).replace(/[^0-9a-fA-F]/g, "");
+    if (clean.length < 8) { decodedBtWave = null; return null; }
+    const count = Math.min(64, Math.floor(clean.length / 2));
+    const out = new Float32Array(count);
+    for (let i = 0; i < count; i += 1) {
+      let b = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+      if (b > 127) b -= 256;
+      out[i] = b / 128;
+    }
+    decodedBtWave = out;
+    return out;
+  }
+
+  function isAudioTabVisible() {
+    if (document.hidden) return false;
+    const tab = $("tab-audio");
+    return Boolean(tab && !tab.hidden);
+  }
+
+  function getScopePalette(canvas) {
+    if (window.DSB && typeof window.DSB.getCanvasPalette === "function") return window.DSB.getCanvasPalette(canvas);
+    return { forced: false, isLight: false, bg: "#070c18", text: "#94a3b8", l2: "#38bdf8", r2: "#fb7185", accent: "#56ccf2" };
+  }
+
+  function syncScopeCtx(canvas, w, h) {
+    if (window.DSB && typeof window.DSB.syncCanvasDpr === "function") return window.DSB.syncCanvasDpr(canvas, w, h);
+    return canvas ? canvas.getContext("2d") : null;
+  }
+
+  function drawVcmScope() {
+    const canvas = $("vcm-scope-canvas");
+    if (!canvas || !isAudioTabVisible()) return;
+    const w = 460; const h = 96;
+    const ctx = syncScopeCtx(canvas, w, h);
+    if (!ctx) return;
+    const pal = getScopePalette(canvas);
+    const midY = h * 0.5;
+    const padL = 8; const padR = 8; const pw = w - padL - padR;
+    ctx.clearRect(0, 0, w, h);
+    if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
+    ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "rgba(51, 65, 85, 0.35)" : "rgba(148, 163, 184, 0.3)");
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, midY + 0.5); ctx.lineTo(w - padR, midY + 0.5); ctx.stroke();
+
+    const colL = pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#38bdf8");
+    const colR = pal.forced ? pal.text : (pal.isLight ? "#be123c" : "#fb7185");
+    const drawHalf = (buf, sign, col) => {
+      ctx.beginPath();
+      ctx.moveTo(padL, midY);
+      for (let i = 0; i < VCM_LEN; i += 1) {
+        const idx = (vcmHead + i) % VCM_LEN;
+        const x = padL + (pw * i) / (VCM_LEN - 1);
+        const y = midY + sign * Math.min(1, buf[idx]) * (midY - 12);
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(padL + pw, midY);
+      ctx.closePath();
+      ctx.save();
+      ctx.globalAlpha = pal.forced ? 0.25 : 0.22;
+      ctx.fillStyle = col; ctx.fill();
+      ctx.restore();
+      ctx.strokeStyle = col; ctx.lineWidth = 1.6; ctx.stroke();
+    };
+    drawHalf(vcmL, -1, colL);
+    drawHalf(vcmR, 1, colR);
+
+    if (decodedBtWave && decodedBtWave.length > 2) {
+      ctx.save();
+      ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#0f766e" : "#34d399");
+      ctx.lineWidth = 1.1; ctx.globalAlpha = 0.72;
+      ctx.beginPath();
+      for (let i = 0; i < decodedBtWave.length; i += 1) {
+        const x = padL + (pw * i) / (decodedBtWave.length - 1);
+        const y = midY - decodedBtWave[i] * (midY - 16);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke(); ctx.restore();
+    }
+    ctx.font = "10px ui-monospace, Consolas, monospace";
+    ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
+    ctx.fillText("VCM L ↑ · VCM R ↓ (4с) · BT 0x32", padL + 2, 12);
+  }
+
+  function drawA2tScope() {
+    const canvas = $("a2t-scope-canvas");
+    if (!canvas || !isAudioTabVisible()) return;
+    const w = 460; const h = 78;
+    const ctx = syncScopeCtx(canvas, w, h);
+    if (!ctx) return;
+    const pal = getScopePalette(canvas);
+    const padL = 8; const padR = 8; const padT = 14; const padB = 8;
+    const pw = w - padL - padR; const ph = h - padT - padB;
+    ctx.clearRect(0, 0, w, h);
+    if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
+
+    ctx.beginPath();
+    ctx.moveTo(padL, padT + ph);
+    for (let i = 0; i < A2T_LEN; i += 1) {
+      const idx = (a2tHead + i) % A2T_LEN;
+      ctx.lineTo(padL + (pw * i) / (A2T_LEN - 1), padT + ph - a2tEma[idx] * ph);
+    }
+    ctx.lineTo(padL + pw, padT + ph); ctx.closePath();
+    ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "rgba(51, 65, 85, 0.16)" : "rgba(148, 163, 184, 0.18)");
+    ctx.fill();
+
+    const thrY = Math.round(padT + ph - Math.max(0, Math.min(1, a2tThr)) * ph) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#b45309" : "#f59e0b");
+    ctx.lineWidth = 1.3; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(padL, thrY); ctx.lineTo(w - padR, thrY); ctx.stroke();
+    ctx.restore();
+
+    ctx.strokeStyle = pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#38bdf8");
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    for (let i = 0; i < A2T_LEN; i += 1) {
+      const idx = (a2tHead + i) % A2T_LEN;
+      const x = padL + (pw * i) / (A2T_LEN - 1);
+      const y = padT + ph - a2tPeak[idx] * ph;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      if (a2tPulse[idx]) {
+        ctx.save();
+        ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#047857" : "#10b981");
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
+        ctx.restore();
+      }
+    }
+    ctx.stroke();
+    ctx.font = "10px ui-monospace, Consolas, monospace";
+    ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
+    ctx.fillText("A2T Peak · EMA · Порог · PULSE", padL + 2, 11);
+  }
+
+  function mountAudioScopes() {
+    const btHex = $("bt-tlv-hex");
+    if (btHex && !$("vcm-scope-canvas")) {
+      const hexBox = btHex.closest ? btHex.closest(".hex-box") : btHex.parentElement;
+      const scope = el("canvas", {
+        id: "vcm-scope-canvas", className: "dsb-scope-canvas mt-sm",
+        width: "460", height: "96", role: "img",
+        "aria-label": "Осциллограф стерео VCM и BT 0x32",
+      });
+      if (hexBox && hexBox.parentNode) {
+        hexBox.parentNode.insertBefore(scope, hexBox);
+        if (hexBox.tagName !== "DETAILS") {
+          const det = el("details", { className: "add-drawer mt-sm" }, [
+            el("summary", { textContent: "BT 3kHz TLV 0x12 (сырой HEX 64B int8)" }),
+            el("div", { className: "drawer-body" }, [btHex]),
+          ]);
+          hexBox.replaceWith(det);
+        }
+      }
+    }
+    const a2tCard = $("a2t-card");
+    if (a2tCard && !$("a2t-scope-canvas")) {
+      const a2tScope = el("canvas", {
+        id: "a2t-scope-canvas", className: "dsb-scope-canvas mt-sm",
+        width: "460", height: "78", role: "img",
+        "aria-label": "График Audio-to-Trigger Peak vs EMA и порога",
+      });
+      a2tCard.append(a2tScope);
+    }
+  }
+
+  function pushVcmSample(rmsL, rmsR, btHex) {
+    vcmL[vcmHead] = Math.max(0, Math.min(1, finiteNum(rmsL, 0)));
+    vcmR[vcmHead] = Math.max(0, Math.min(1, finiteNum(rmsR, 0)));
+    vcmHead = (vcmHead + 1) % VCM_LEN;
+    if (btHex) decodeBtHexSamples(btHex);
+    drawVcmScope();
+  }
+
+  function pushA2tSample(st) {
+    if (!st || typeof st !== "object") return;
+    a2tPeak[a2tHead] = Math.max(0, Math.min(1, finiteNum(st.last_peak, 0)));
+    a2tEma[a2tHead] = Math.max(0, Math.min(1, finiteNum(st.ema_floor, 0)));
+    a2tPulse[a2tHead] = st.active ? 1 : 0;
+    a2tHead = (a2tHead + 1) % A2T_LEN;
+    if (st.config && Number.isFinite(Number(st.config.threshold))) {
+      a2tThr = Number(st.config.threshold);
+    }
+    drawA2tScope();
+  }
+
+  function redrawAudioScopes() {
+    drawVcmScope();
+    drawA2tScope();
+  }
+
+  // --- 5. OBS /overlay 1-CLICK URL BUILDER (ZERO <iframe>!) (U1-06, T1-UX-01) ---
+  function makeOptSelect(id, label, opts, defVal) {
+    const sel = el("select", { id });
+    opts.forEach(([v, t]) => {
+      const o = el("option", { value: v, textContent: t });
+      sel.append(o);
+    });
+    sel.value = defVal;
+    return { wrap: el("label", { for: id }, [document.createTextNode(label), sel]), sel };
+  }
+
+  function buildObsUrlBuilder() {
+    const layout = makeOptSelect("obs-b-layout", "Макет (layout)", [
+      ["full", "Полный (full)"], ["compact", "Компактный (compact)"],
+      ["minimal", "Минимальный (minimal)"], ["bar", "Полоса (bar)"],
+    ], "compact");
+    const theme = makeOptSelect("obs-b-theme", "Тема (theme)", [
+      ["dark", "Тёмная (dark)"], ["light", "Светлая (light)"],
+      ["esports", "Киберспорт (esports)"], ["chroma", "Хромакей #00B140 (chroma)"],
+    ], "dark");
+    const blur = makeOptSelect("obs-b-blur", "Размытие (blur)", [
+      ["1", "Вкл (blur=1)"], ["0", "Выкл — 0 GPU-лагов (blur=0)"],
+    ], "0");
+    const opacity = makeOptSelect("obs-b-opacity", "Прозрачность", [
+      ["0", "0%"], ["50", "50%"], ["75", "75%"], ["90", "90% (по умолч.)"], ["100", "100%"],
+    ], "90");
+    const scale = makeOptSelect("obs-b-scale", "Масштаб (scale)", [
+      ["75", "75%"], ["100", "100%"], ["125", "125%"], ["150", "150%"],
+    ], "100");
+    const hideOff = makeOptSelect("obs-b-hideoff", "Скрывать оффлайн", [
+      ["0", "Показывать OFFLINE"], ["1", "Скрывать при отключении"],
+    ], "1");
+    const lang = makeOptSelect("obs-b-lang", "Язык HUD", [
+      ["ru", "Русский (ru)"], ["en", "English (en)"],
+    ], "ru");
+
+    const urlOut = el("input", {
+      id: "obs-url-output", type: "text", readOnly: true,
+      "aria-label": "Готовый URL для OBS Browser Source", value: "",
+    });
+    const openLink = el("a", {
+      id: "obs-url-open-link", className: "btn btn-secondary btn-xs link-btn",
+      href: "/overlay", target: "_blank", rel: "noopener noreferrer",
+      "aria-label": "Открыть настроенный OBS HUD (откроется в новой вкладке)",
+      textContent: "Открыть HUD ↗",
+    });
+    const copyBtn = el("button", {
+      id: "btn-obs-url-copy", type: "button", className: "btn btn-primary btn-xs",
+      textContent: "📋 Копировать URL для OBS",
+    });
+
+    const computeUrl = () => {
+      const origin = `${window.location.protocol}//${window.location.host}`;
+      const params = new URLSearchParams();
+      if (layout.sel.value !== "full") params.set("layout", layout.sel.value);
+      if (theme.sel.value !== "dark") params.set("theme", theme.sel.value);
+      if (blur.sel.value === "0") params.set("blur", "0");
+      if (opacity.sel.value !== "90") params.set("opacity", opacity.sel.value);
+      if (scale.sel.value !== "100") params.set("scale", scale.sel.value);
+      if (hideOff.sel.value === "1") params.set("hide_offline", "1");
+      if (lang.sel.value !== "en") params.set("lang", lang.sel.value);
+      const qs = params.toString();
+      const relPath = qs ? `/overlay?${qs}` : "/overlay";
+      const fullUrl = `${origin}${relPath}`;
+      urlOut.value = fullUrl;
+      openLink.setAttribute("href", relPath);
+      return fullUrl;
+    };
+
+    [layout.sel, theme.sel, blur.sel, opacity.sel, scale.sel, hideOff.sel, lang.sel]
+      .forEach((s) => s.addEventListener("change", computeUrl));
+
+    copyBtn.addEventListener("click", async () => {
+      const url = computeUrl();
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try { await navigator.clipboard.writeText(url); copied = true; } catch (_e) { copied = false; }
+      }
+      if (!copied) {
+        urlOut.focus(); urlOut.select();
+        try { copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); } catch (_e) { copied = false; }
+      }
+      if (window.DSB && typeof window.DSB.showAlert === "function") {
+        window.DSB.showAlert(
+          copied ? "URL для OBS Browser Source скопирован в буфер обмена." : "URL выделен — нажмите Ctrl+C.",
+          copied ? "info" : "warn",
+        );
+      }
+    });
+
+    computeUrl();
+    return el("div", { id: "obs-url-builder", className: "obs-url-builder mt-sm", role: "region", "aria-label": "Конструктор URL для OBS Overlay" }, [
+      el("div", { className: "form-grid" }, [
+        layout.wrap, theme.wrap, blur.wrap, opacity.wrap, scale.wrap, hideOff.wrap, lang.wrap,
+      ]),
+      el("div", { className: "easy-inline-form mt-sm" }, [urlOut, copyBtn, openLink]),
+    ]);
+  }
+
+  window.addEventListener("dsb:tab-change", (evt) => {
+    if (evt && evt.detail && evt.detail.tab === "audio") redrawAudioScopes();
+  });
+  window.addEventListener("dsb:theme-change", redrawAudioScopes);
+
+  window.DSB_WIDGETS = {
+    registerEscapeLayer,
+    handleGlobalEscape,
+    confirmDialog,
+    armInlineConfirm,
+    buildFeelSparkline,
+    updateFeelSparklines,
+    updateTriggerWallMeta,
+    mountAudioScopes,
+    pushVcmSample,
+    pushA2tSample,
+    redrawAudioScopes,
+    buildObsUrlBuilder,
+  };
+})();
