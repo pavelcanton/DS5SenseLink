@@ -520,7 +520,7 @@ def plan_p10_chords(
     st: Any, state: InputState, edge: EdgeTelemetryState, mute_down: bool,
     ts: float, fn_repeat_s: float, ops: list[tuple[str, float]],
 ) -> None:
-    """Plan opt-in P10 Mute-hold & Edge Fn+D-Pad chords (zero SendInput, zero mute bleed)."""
+    """Plan opt-in P10 Mute-hold & Edge Fn+D-Pad chords (zero OS input, zero mute bleed)."""
     dpad = state.dpad
     if not mute_down:
         st.chord_opt_at, st.chord_opt_fired = None, False
