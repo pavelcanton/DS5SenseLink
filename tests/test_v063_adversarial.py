@@ -1189,10 +1189,10 @@ def _verify_pro_standby_mock_and_simple_demo(page: Any) -> None:
             painter: getComputedStyle(document.querySelector('.painter-canvas')).backgroundImage,
         })"""
     )
-    axis_rgb = _hex_to_rgb("#94a3b8")
+    axis_rgb = _hex_to_rgb("#334155")
     for key, bg_img in bg_imgs.items():
         stops = re.findall(r"rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)", bg_img)
-        assert len(stops) >= 2, f"Expected dark gradient stops on {key}: {bg_img!r}"
+        assert len(stops) >= 2, f"Expected Light gradient stops on {key}: {bg_img!r}"
         for r_s, g_s, b_s in stops:
             ratio = _contrast_ratio(axis_rgb, (int(r_s), int(g_s), int(b_s)))
             assert ratio >= 4.5, f"Light {key} contrast {ratio:.2f} < 4.5"
@@ -1214,7 +1214,11 @@ def _verify_pro_standby_mock_and_simple_demo(page: Any) -> None:
     for bid in HEALTH_BENCH_IDS:
         assert not page.is_disabled(f"#{bid}"), f"#{bid} must be enabled in Pro Mock"
 
-    # 5. Switch back to Simple -> Simple Demo activates and cleanly exits
+    # 5. Exit Pro Mock on Tab 1 (CJ-02 unified mode) -> Simple Demo activates and cleanly exits
+    page.click("#tab-btn-overview")
+    page.wait_for_selector("#btn-pro-mock-exit", state="visible", timeout=5000)
+    page.click("#btn-pro-mock-exit")
+    page.wait_for_selector("#pro-btn-enable-mock", state="visible", timeout=5000)
     page.click("#easy-mode-simple")
     page.wait_for_selector("#easy-btn-demo-mock", state="visible", timeout=5000)
     page.click("#easy-btn-demo-mock")
