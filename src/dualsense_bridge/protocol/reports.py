@@ -26,6 +26,7 @@ from dualsense_bridge.protocol.constants import (
     BT_MIC_OPUS_LENGTH,
     BT_MIC_OPUS_OFFSET,
     BT_OUTPUT_REPORT_SIZES,
+    BT_OUTPUT_STATE_ONLY_REPORT_ID,
     BT_SPEAKER_OPUS_PAYLOAD_SIZE,
     BT_STATE_TLV_PAYLOAD_SIZE,
     BT_TLV_SIZED_FLAG,
@@ -95,7 +96,8 @@ _COMMON_INPUT_STRUCT = struct.Struct("<10B5x6hIb8Bx2B9x3B")
 _FIRMWARE_NUMS_STRUCT = struct.Struct("<HHII12xH")
 
 # Plain int ValidFlag bitmasks (avoids Python enum.IntFlag.__or__ overhead on hot path)
-_F0_RUMBLE_BOTH: int = int(ValidFlag0.COMPATIBLE_VIBRATION | ValidFlag0.HAPTICS_SELECT)
+_F0_RUMBLE_V1: int = int(ValidFlag0.COMPATIBLE_VIBRATION | ValidFlag0.HAPTICS_SELECT)
+_F0_HAPTICS_SELECT: int = int(ValidFlag0.HAPTICS_SELECT)
 _F0_RIGHT_TRIGGER: int = int(ValidFlag0.RIGHT_TRIGGER)
 _F0_LEFT_TRIGGER: int = int(ValidFlag0.LEFT_TRIGGER)
 _F0_HEADPHONE_VOL: int = int(ValidFlag0.HEADPHONE_VOLUME)
@@ -258,8 +260,9 @@ class OutputCommand:
     motor_left: int = 0
     motor_right: int = 0
     enable_rumble: bool = False
-    # CRITICAL: When True or None (default), sets valid_flag0 = 0x01|0x02 + valid_flag2 = 0x04
-    # so rumble NEVER silences USB/BT audio haptics; None inherits lower layers during arbitration.
+    # CRITICAL: When True or None (default), active motors use v2 rumble (flag0=0x02 + flag2=0x04)
+    # and idle motors (0, 0) clear emulated rumble bits to restore USB/BT audio haptics;
+    # None inherits lower layers during arbitration. False selects legacy v1 (flag0=0x03).
     preserve_audio_haptics: bool | None = None
     lightbar_rgb: tuple[int, int, int] | None = None
     lightbar_fade_out: bool = False  # One-shot BT boot animation clear (LIGHT_OUT = 0x02)
@@ -275,7 +278,7 @@ class OutputCommand:
     audio_control: int | None = None
     audio_control2: int | None = None
     motor_power_reduction: int | None = None
-    haptic_lpf: bool = False
+    haptic_lpf: bool | None = None
     allow_unofficial_triggers: bool = True
 
     def __post_init__(self) -> None:
@@ -293,7 +296,8 @@ class OutputCommand:
         require_bool("lightbar_fade_out", self.lightbar_fade_out)
         require_bool("player_leds_instant", self.player_leds_instant)
         require_bool("explicit_led_brightness", self.explicit_led_brightness)
-        require_bool("haptic_lpf", self.haptic_lpf)
+        if self.haptic_lpf is not None:
+            require_bool("haptic_lpf", self.haptic_lpf)
         require_bool("allow_unofficial_triggers", self.allow_unofficial_triggers)
         if self.preserve_audio_haptics is not None:
             require_bool("preserve_audio_haptics", self.preserve_audio_haptics)
@@ -403,23 +407,11 @@ def parse_bt_compat_input_report(report: bytes | bytearray | memoryview) -> Inpu
         raise ValueError(f"Expected BT compat report ID 0x01, got 0x{buf[0]:02X}")
     b0 = buf[5]
     return InputState(
-        lx=buf[1],
-        ly=buf[2],
-        rx=buf[3],
-        ry=buf[4],
-        l2=buf[8],
-        r2=buf[9],
-        seq=buf[7] >> 2,
-        dpad=b0 & 0x0F,
-        buttons_0=b0 & 0xF0,
-        buttons_1=buf[6],
-        buttons_2=buf[7] & 0x03,
-        temperature=0,
-        battery_raw=0,
-        battery_percent=0,
-        battery_status="unknown",
-        usb_data=False,
-        usb_power=False,
+        lx=buf[1], ly=buf[2], rx=buf[3], ry=buf[4], l2=buf[8], r2=buf[9],
+        seq=buf[7] >> 2, dpad=b0 & 0x0F, buttons_0=b0 & 0xF0,
+        buttons_1=buf[6], buttons_2=buf[7] & 0x03, temperature=0,
+        battery_raw=0, battery_percent=0, battery_status="unknown",
+        usb_data=False, usb_power=False,
     )
 
 
@@ -537,9 +529,9 @@ def _apply_audio_and_led_fields(
     if cmd.mute_control is not None:
         flag1 |= _F1_POWER_SAVE_MUTE
         buf[offset + 9] = int(cmd.mute_control)
-    if cmd.haptic_lpf:
+    if cmd.haptic_lpf is not None:
         flag1 |= _F1_HAPTIC_LPF
-        buf[offset + 39] = 0x01
+        buf[offset + 39] = 0x01 if cmd.haptic_lpf else 0x00
     if cmd.motor_power_reduction is not None:
         flag1 |= _F1_MOTOR_POWER_RED
         buf[offset + 36] = cmd.motor_power_reduction
@@ -571,12 +563,19 @@ def _write_common_output_payload(buf: bytearray, offset: int, cmd: OutputCommand
     flag1 = 0
     flag2 = 0
 
-    if cmd.enable_rumble or cmd.motor_left > 0 or cmd.motor_right > 0:
-        # Guard against firmware pitfall: NEVER set HAPTICS_SELECT (0x02) without
-        # COMPATIBLE_VIBRATION (0x01), which would silence USB/BT audio haptics.
-        flag0 |= _F0_RUMBLE_BOTH
-        if cmd.preserve_audio_haptics is not False:
+    has_motors = cmd.motor_left > 0 or cmd.motor_right > 0
+    if cmd.preserve_audio_haptics is not False:
+        if has_motors:
+            # DualSense v2 rumble (Linux hid-playstation / SDL3): HAPTICS_SELECT (0x02) paired
+            # exclusively with ValidFlag2.COMPATIBLE_VIBRATION2 (0x04), never legacy 0x01.
+            # When idle (0, 0), leave rumble bits cleared to restore USB/BT audio haptics.
+            flag0 |= _F0_HAPTICS_SELECT
             flag2 |= _F2_COMPAT_VIB2
+            buf[offset + 2] = cmd.motor_right
+            buf[offset + 3] = cmd.motor_left
+    elif cmd.enable_rumble or has_motors:
+        # Legacy v1 rumble: HAPTICS_SELECT (0x02) paired exclusively with COMPATIBLE_VIBRATION.
+        flag0 |= _F0_RUMBLE_V1
         buf[offset + 2] = cmd.motor_right
         buf[offset + 3] = cmd.motor_left
 
@@ -637,41 +636,25 @@ def build_bt_haptics_report(
     return write_bt_crc32_into(buf, BT_CRC_SEED_OUTPUT)
 
 
+def _opt_tlv(
+    payload: bytes | bytearray | memoryview | None, label: str, expected_size: int
+) -> bytes | None:
+    return _require_tlv_buffer(payload, label, expected_size) if payload is not None else None
+
+
 def _validate_bt_tlv_payloads(
     audio_sync: bytes | bytearray | memoryview | None,
     haptics_tlv_64b: bytes | bytearray | memoryview | None,
     speaker_opus_200b: bytes | bytearray | memoryview | None,
     headset_opus_200b: bytes | bytearray | memoryview | None,
 ) -> tuple[bytes | None, bytes | None, bytes | None, bytes | None]:
-    sync_buf = (
-        _require_tlv_buffer(
-            audio_sync, "BT audio sync TLV 0x11 payload", BT_AUDIO_SYNC_TLV_PAYLOAD_SIZE
-        )
-        if audio_sync is not None
-        else None
+    opus_sz = BT_SPEAKER_OPUS_PAYLOAD_SIZE
+    return (
+        _opt_tlv(audio_sync, "BT audio sync TLV 0x11 payload", BT_AUDIO_SYNC_TLV_PAYLOAD_SIZE),
+        _opt_tlv(haptics_tlv_64b, "BT haptics TLV 0x12 payload", BT_HAPTICS_TLV_PAYLOAD_SIZE),
+        _opt_tlv(speaker_opus_200b, "BT speaker Opus TLV 0x13 payload", opus_sz),
+        _opt_tlv(headset_opus_200b, "BT headset Opus TLV 0x16 payload", opus_sz),
     )
-    hap_buf = (
-        _require_tlv_buffer(
-            haptics_tlv_64b, "BT haptics TLV 0x12 payload", BT_HAPTICS_TLV_PAYLOAD_SIZE
-        )
-        if haptics_tlv_64b is not None
-        else None
-    )
-    spk_buf = (
-        _require_tlv_buffer(
-            speaker_opus_200b, "BT speaker Opus TLV 0x13 payload", BT_SPEAKER_OPUS_PAYLOAD_SIZE
-        )
-        if speaker_opus_200b is not None
-        else None
-    )
-    hs_buf = (
-        _require_tlv_buffer(
-            headset_opus_200b, "BT headset Opus TLV 0x16 payload", BT_SPEAKER_OPUS_PAYLOAD_SIZE
-        )
-        if headset_opus_200b is not None
-        else None
-    )
-    return sync_buf, hap_buf, spk_buf, hs_buf
 
 
 def _append_bt_report_tlvs(
@@ -740,7 +723,12 @@ def build_bt_output_report(
     has_extra_tlv = (
         sync_v is not None or hap_v is not None or spk_v is not None or hs_v is not None
     )
-    if rid_val == 0x31 and not has_extra_tlv:
+    if rid_val == BT_OUTPUT_STATE_ONLY_REPORT_ID:
+        if has_extra_tlv:
+            raise ValueError(
+                "BT output report 0x31 is state-only and does not support sized "
+                "audio/haptics/sync TLVs; use report_id 0x32, 0x36, or 0x39."
+            )
         if include_state:
             buf[2] = _BT_TAG_STATE
             _write_common_output_payload(buf, 3, cmd)
@@ -793,7 +781,7 @@ def _append_sized_tlv(
 
 
 _DS5_DONGLE_CONFIG_VERSION: int = 5
-_DS5_DONGLE_CONFIG_MIN_BODY: int = 31
+_DS5_DONGLE_CONFIG_MIN_BODY: int = 24
 _DS5_DONGLE_MIN_FW_TUPLE: tuple[int, int, int] = (0, 8, 0)
 _DS5_DONGLE_WEAK_RSSI_DBM: int = -78
 
@@ -817,6 +805,8 @@ class DS5DongleSnapshot:
 
     detected: bool = False
     feature_0xf8_supported: bool = False
+    feature_0xf7_supported: bool = False
+    feature_0xf9_supported: bool = False
     firmware_version: str = ""
     config_version: int | None = None
     rssi_dbm: int | None = None
@@ -830,18 +820,14 @@ class DS5DongleSnapshot:
 
     def to_public_dict(self) -> dict[str, object]:
         return {
-            "detected": self.detected,
-            "feature_0xf8_supported": self.feature_0xf8_supported,
-            "firmware_version": self.firmware_version,
-            "config_version": self.config_version,
-            "rssi_dbm": self.rssi_dbm,
-            "lock_volume": self.lock_volume,
-            "trigger_reduce": self.trigger_reduce,
-            "mic_select": self.mic_select,
-            "speaker_select": self.speaker_select,
-            "mic_active": self.mic_active,
-            "speaker_active": self.speaker_active,
-            "warnings": list(self.warnings),
+            "detected": self.detected, "feature_0xf8_supported": self.feature_0xf8_supported,
+            "feature_0xf7_supported": self.feature_0xf7_supported,
+            "feature_0xf9_supported": self.feature_0xf9_supported,
+            "firmware_version": self.firmware_version, "config_version": self.config_version,
+            "rssi_dbm": self.rssi_dbm, "lock_volume": self.lock_volume,
+            "trigger_reduce": self.trigger_reduce, "mic_select": self.mic_select,
+            "speaker_select": self.speaker_select, "mic_active": self.mic_active,
+            "speaker_active": self.speaker_active, "warnings": list(self.warnings),
         }
 
 
@@ -858,20 +844,22 @@ class BoardRevisionInfo:
 
     def to_public_dict(self) -> dict[str, object]:
         return {
-            "bdm_revision": self.bdm_revision,
-            "hw_rev_code": self.hw_rev_code,
-            "is_edge": self.is_edge,
-            "player_led_layout": self.player_led_layout,
+            "bdm_revision": self.bdm_revision, "hw_rev_code": self.hw_rev_code,
+            "is_edge": self.is_edge, "player_led_layout": self.player_led_layout,
             "supports_improved_rumble": self.supports_improved_rumble,
             "firmware_advisory": self.firmware_advisory,
         }
 
 
-def _parse_semver_prefix(version: str) -> tuple[int, int, int] | None:
+def _parse_semver_prefix(version: str) -> tuple[int, int, int, int] | None:
     cleaned = version.strip().lstrip("vV")
     if not cleaned:
         return None
-    parts = cleaned.split("-", 1)[0].split(".")
+    without_build = cleaned.split("+", 1)[0]
+    core, dash, prerelease = without_build.partition("-")
+    if dash and not prerelease.strip():
+        return None
+    parts = core.split(".")
     nums: list[int] = []
     for part in parts[:3]:
         if not part.isascii() or not part.isdigit():
@@ -879,7 +867,11 @@ def _parse_semver_prefix(version: str) -> tuple[int, int, int] | None:
         nums.append(int(part))
     while len(nums) < 3:
         nums.append(0)
-    return (nums[0], nums[1], nums[2])
+    return (nums[0], nums[1], nums[2], 0 if dash else 1)
+
+
+def _opt_int(name: str, value: int | None) -> int | None:
+    return None if value is None else require_int(name, value)
 
 
 def compute_ds5_dongle_warnings(
@@ -892,19 +884,26 @@ def compute_ds5_dongle_warnings(
     speaker_select: int | None = None,
 ) -> tuple[str, ...]:
     """Compute allowlisted conflict warning codes for DS5Dongle read-only telemetry."""
+    if not isinstance(firmware_version, str):
+        raise TypeError(f"firmware_version must be str, got {type(firmware_version).__name__}")
+    rssi_val = _opt_int("rssi_dbm", rssi_dbm)
+    lock_val = _opt_int("lock_volume", lock_volume)
+    trig_val = _opt_int("trigger_reduce", trigger_reduce)
+    mic_val = _opt_int("mic_select", mic_select)
+    spk_val = _opt_int("speaker_select", speaker_select)
     warns: list[str] = []
-    if lock_volume is not None and lock_volume > 0:
+    if lock_val is not None and lock_val > 0:
         warns.append("DONGLE_LOCK_VOLUME")
-    if trigger_reduce is not None and trigger_reduce > 0:
+    if trig_val is not None and trig_val > 0:
         warns.append("DONGLE_TRIGGER_REDUCE")
-    if mic_select is not None and mic_select != 0:
+    if mic_val is not None and mic_val != 0:
         warns.append("DONGLE_FORCED_MIC")
-    if speaker_select is not None and speaker_select != 0:
+    if spk_val is not None and spk_val != 0:
         warns.append("DONGLE_FORCED_SPEAKER")
     parsed_fw = _parse_semver_prefix(firmware_version)
-    if parsed_fw is not None and parsed_fw < _DS5_DONGLE_MIN_FW_TUPLE:
+    if parsed_fw is not None and parsed_fw < (*_DS5_DONGLE_MIN_FW_TUPLE, 1):
         warns.append("DONGLE_OUTDATED_FW")
-    if rssi_dbm is not None and -127 <= rssi_dbm < _DS5_DONGLE_WEAK_RSSI_DBM:
+    if rssi_val is not None and -127 <= rssi_val < _DS5_DONGLE_WEAK_RSSI_DBM:
         warns.append("DONGLE_WEAK_RSSI")
     return tuple(warns)
 
@@ -922,7 +921,7 @@ def parse_ds5_dongle_version(raw: bytes | bytearray | memoryview) -> str:
 
 
 def parse_ds5_dongle_config(raw: bytes | bytearray | memoryview) -> dict[str, int | None]:
-    """Parse read-only DS5Dongle Feature 0xF7 Config_body (strict v5 & >= 31B body)."""
+    """Parse read-only DS5Dongle Feature 0xF7 Config_body (strict v5 & >= 24B body)."""
     buf = snapshot_byte_buffer(raw, "raw")
     if len(buf) < 2:
         raise ValueError(f"DS5Dongle Feature 0xF7 requires >= 2 bytes, got {len(buf)}")
@@ -932,18 +931,12 @@ def parse_ds5_dongle_config(raw: bytes | bytearray | memoryview) -> dict[str, in
     cfg_ver = int(body[0])
     if cfg_ver != _DS5_DONGLE_CONFIG_VERSION or len(body) < _DS5_DONGLE_CONFIG_MIN_BODY:
         return {
-            "config_version": cfg_ver,
-            "lock_volume": None,
-            "trigger_reduce": None,
-            "mic_select": None,
-            "speaker_select": None,
+            "config_version": cfg_ver, "lock_volume": None, "trigger_reduce": None,
+            "mic_select": None, "speaker_select": None,
         }
     return {
-        "config_version": cfg_ver,
-        "mic_select": int(body[15]),
-        "speaker_select": int(body[16]),
-        "trigger_reduce": int(body[18]),
-        "lock_volume": int(body[19]),
+        "config_version": cfg_ver, "mic_select": int(body[15]), "speaker_select": int(body[16]),
+        "trigger_reduce": int(body[18]), "lock_volume": int(body[19]),
     }
 
 
@@ -981,18 +974,15 @@ def decode_board_revision(
     led_layout: Literal["full", "mirrored"] = (
         "mirrored" if (not is_edge and hw_rev_code in _MIRRORED_LED_HW_CODES) else "full"
     )
-    improved_rumble = upd_val >= 0x0224
+    improved_rumble = True if is_edge else (upd_val >= 0x0224)
     advisory = (
         f"Доступна более новая прошивка контроллера (текущая 0x{upd_val:04X}). "
         "Обновление через официальное приложение PlayStation Accessories улучшает вибрацию."
-        if 0 < upd_val < 0x0224
+        if (not is_edge and 0 < upd_val < 0x0224)
         else None
     )
     return BoardRevisionInfo(
-        bdm_revision=bdm,
-        hw_rev_code=hw_rev_code,
-        is_edge=is_edge,
-        player_led_layout=led_layout,
-        supports_improved_rumble=improved_rumble,
+        bdm_revision=bdm, hw_rev_code=hw_rev_code, is_edge=is_edge,
+        player_led_layout=led_layout, supports_improved_rumble=improved_rumble,
         firmware_advisory=advisory,
     )

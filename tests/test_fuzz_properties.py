@@ -276,9 +276,12 @@ def test_protocol_500_random_reports_crc_bitflip_and_1000_triggers() -> None:
             wire = build_usb_output_report(cmd)
             assert len(wire) == 48 and wire[0] == 0x02
             flag0 = wire[1]
-            # Hardware coexistence invariant: HAPTICS_SELECT (0x02) NEVER set without 0x01
+            flag2 = wire[39]
+            # Hardware coexistence invariant: never set both v1 (0x01) and v2 (flag2:0x04);
+            # whenever HAPTICS_SELECT (0x02) is set, pair with exactly one of 0x01 or flag2:0x04.
+            assert not ((flag0 & 0x01) and (flag2 & 0x04))
             if flag0 & 0x02:
-                assert flag0 & 0x01
+                assert bool(flag0 & 0x01) ^ bool(flag2 & 0x04)
             # Trigger opcodes at USB offsets 11 (R2) and 22 (L2) must never be dangerous
             if flag0 & 0x04:
                 assert wire[11] not in DANGEROUS_TRIGGER_OPCODES

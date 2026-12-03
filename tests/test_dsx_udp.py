@@ -184,10 +184,11 @@ class TestDsxWireProtocolOracle:
                 eff_clamped = translate_dsx_trigger(int(mode), extreme)
                 assert len(eff_clamped.encode(allow_unofficial=True)) == 11
 
-        # CustomTriggerValue (Mode 12) for all 7 allowed DualSense opcodes
+        # CustomTriggerValue (Mode 12) for Paliverse enum + all allowed raw DualSense opcodes
         custom_expected = [
             ([], "off", TriggerOpcode.OFF),
-            ([0x05], "off", TriggerOpcode.OFF),
+            ([0], "off", TriggerOpcode.OFF),
+            ([5, 2, 7, 4], "weapon", TriggerOpcode.WEAPON),
             ([0x21, 3, 7], "feedback", TriggerOpcode.FEEDBACK),
             ([0x22, 1, 5, 4, 6], "bow", TriggerOpcode.BOW),
             ([0x23, 1, 8, 2, 6, 12], "galloping", TriggerOpcode.GALLOPING),
@@ -200,11 +201,10 @@ class TestDsxWireProtocolOracle:
             assert eff.mode == exp_mode
             assert eff.encode(allow_unofficial=True)[0] == exp_opcode
 
-        # Strict Opcode Firewall: EVERY dangerous (0xFC-0xFE), deprecated, unknown, out-of-range
+        # Strict Opcode Firewall: EVERY dangerous (0xFC-0xFE), deprecated (>16), unknown, OOB
         forbidden = (
             set(DANGEROUS_TRIGGER_OPCODES)
-            | set(DEPRECATED_TRIGGER_OPCODES)
-            | {0x00, 0x03, 0x20, 0x24, 0x28, 0x7F, 0xFF, -1, 256, 10**20}
+            | {0x11, 0x12, 0x20, 0x24, 0x28, 0x7F, 0xF6, 0xFA, 0xFB, 0xFF, -1, 256, 10**20}
         )
         for bad_op in sorted(forbidden):
             with pytest.raises(UnsafeTriggerOpcodeError):
@@ -254,7 +254,7 @@ class TestDsxWireProtocolOracle:
         assert snap["output"]["right_trigger"]["mode"] == "weapon"
         last_wire = mock.sent_reports[-1].raw_bytes
         assert last_wire[11] == TriggerOpcode.WEAPON
-        assert (last_wire[1] & 0x03) == 0x03 and (last_wire[39] & 0x04) == 0x04
+        assert (last_wire[1] & 0x03) == 0x02 and (last_wire[39] & 0x04) == 0x04
 
         # C# PascalCase + RumbleUpdate(0, 0) stops spinning motors + blocked 0xFE in mixed batch
         pascal_raw = encode_dsx_wire(
@@ -272,7 +272,12 @@ class TestDsxWireProtocolOracle:
         assert "0xFE" in res2.errors[0]
         assert engine.get_snapshot()["output"]["motor_left"] == 0
         stop_wire = mock.sent_reports[-1].raw_bytes
-        assert (stop_wire[1] & 0x03) == 0x03 and stop_wire[3] == 0 and stop_wire[4] == 0
+        assert (
+            (stop_wire[1] & 0x03) == 0x00
+            and (stop_wire[39] & 0x04) == 0x00
+            and stop_wire[3] == 0
+            and stop_wire[4] == 0
+        )
 
         # Type 7 ResetToUserSettings clears MOD_UDP immediately
         res_rst = process_dsx_packet(

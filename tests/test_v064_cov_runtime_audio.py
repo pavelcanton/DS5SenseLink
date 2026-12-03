@@ -632,8 +632,12 @@ def test_power_events_watcher_lifecycle_races_and_debounce(
 
     assert w.handle_power_event(_pe.PBT_APMRESUMEAUTOMATIC) == "resume_scheduled"
     w.stop()
-    assert w.is_registered is False
+    # HW-008: failed unregister keeps native trampoline pinned until OS unregister succeeds
+    assert w.is_registered is True
     assert len(pp_ok.unregistered) == 1
+    pp_ok._unreg_err = None
+    w.stop()
+    assert w.is_registered is False
     assert w.handle_power_event(_pe.PBT_APMRESUMEAUTOMATIC) == "ignored"
     w._fire_resume()
 
@@ -1424,7 +1428,13 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
         resolver=_mock_resolver,
         releaser=rel_log.append,
     )
-    assert fix_res == {"ok": True, "found": 2, "updated": 1, "changed": True, "error": None}
+    assert fix_res == {
+        "ok": False,
+        "found": 2,
+        "updated": 1,
+        "changed": True,
+        "error": "IMMDevice::Activate(IAudioEndpointVolume) failed: 0x80004005",
+    }
     assert set_mute_calls == [0]
     assert set_vol_calls == [pytest.approx(0.8)]
     assert ole_changed.uninit_count == 0
@@ -1445,7 +1455,7 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
             return _gm
         return lambda *_a: -2147467259
 
-    assert _wc._apply_endpoint_fix(130, 0.8, True, _res_already_ok) is False
+    assert _wc._apply_endpoint_fix(130, 0.8, True, _res_already_ok) == (False, [])
 
     def _res_set_fail(_p: int, slot: int, *_t: Any) -> Callable[..., int]:
         if slot == 9:
@@ -1462,10 +1472,11 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
             return _gm
         return lambda *_a: -2147467259
 
-    assert _wc._apply_endpoint_fix(130, 0.8, True, _res_set_fail) is False
+    changed_fail, errs_fail = _wc._apply_endpoint_fix(130, 0.8, True, _res_set_fail)
+    assert changed_fail is False and len(errs_fail) == 2
 
     # _apply_flow_volume_fix with unchanged endpoint (updated stays 0)
-    found_nc, upd_nc = _wc._apply_flow_volume_fix(
+    found_nc, upd_nc, errs_nc = _wc._apply_flow_volume_fix(
         ole_ok,
         _cp.E_RENDER,
         0.1,
@@ -1476,7 +1487,7 @@ def test_wasapi_capture_endpoint_volume_inspect_and_fix_impl() -> None:
         _mock_desc,
         str,
     )
-    assert found_nc == 2 and upd_nc == 0
+    assert found_nc == 2 and upd_nc == 0 and len(errs_nc) == 1
 
     def _boom_enum(_o: Any) -> int:
         raise OSError("enum boom")

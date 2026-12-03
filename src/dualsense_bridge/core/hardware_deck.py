@@ -59,9 +59,8 @@ def _req_int(name: str, val: object, low: int, high: int) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or not low <= val <= high:
         raise ValueError(f"{name} must be an int in [{low}, {high}], got {val!r}")
     return val
-def _req_float(
-    name: str, val: object, *, low: float | None = None, high: float | None = None
-) -> float:
+def _req_float(name: str, val: object, *, low: float | None = None,
+               high: float | None = None) -> float:
     out = _ev._validate_finite_float(name, val)
     if (low is not None and out < low) or (high is not None and out > high):
         raise ValueError(f"{name} out of range, got {val!r}")
@@ -115,11 +114,13 @@ class DeckTickResult:
     mic_muted: bool | None = None
     error: str | None = None
     def to_dict(self) -> dict[str, Any]:
-        return {"actions_fired": list(self.actions_fired),
-                "desired_mute_led": (None if self.desired_mute_led is None
-                                     else int(self.desired_mute_led)),
+        led = None if self.desired_mute_led is None else int(self.desired_mute_led)
+        return {"actions_fired": list(self.actions_fired), "desired_mute_led": led,
                 "edge": self.edge.to_dict(), "master_volume": self.master_volume,
                 "master_muted": self.master_muted, "mic_muted": self.mic_muted, "error": self.error}
+_Cb0 = Callable[[], Any] | None
+_Cb1 = Callable[[int], Any] | None
+_ExecSnap = tuple[AudioEndpointController, float, _Cb0, _Cb0, _Cb1, _Cb1, _Cb0]
 @dataclass(slots=True)
 class _TickExec:
     fired: list[str] = field(default_factory=list)
@@ -157,16 +158,12 @@ class _DeckState:
     error_count: int = 0
     last_error: str | None = None
 class HardwareControlDeck:
-    def __init__(
-        self, audio_controller: AudioEndpointController, config: HardwareDeckConfig | None = None,
-        on_cycle_profile: Callable[[], Any] | None = None,
-        on_toggle_live_haptics: Callable[[], Any] | None = None, *,
-        on_cycle_easy_mode: Callable[[int], Any] | None = None,
-        on_adjust_haptics: Callable[[int], Any] | None = None,
-        on_request_bt_disconnect: Callable[[], Any] | None = None,
-        audio_poll_interval_s: float = 0.25, paddle_debounce_s: float = 0.08,
-        fn_volume_repeat_s: float = 0.18,
-    ) -> None:
+    def __init__(self, audio_controller: AudioEndpointController,
+                 config: HardwareDeckConfig | None = None, on_cycle_profile: _Cb0 = None,
+                 on_toggle_live_haptics: _Cb0 = None, *, on_cycle_easy_mode: _Cb1 = None,
+                 on_adjust_haptics: _Cb1 = None, on_request_bt_disconnect: _Cb0 = None,
+                 audio_poll_interval_s: float = 0.25, paddle_debounce_s: float = 0.08,
+                 fn_volume_repeat_s: float = 0.18) -> None:
         if not isinstance(audio_controller, AudioEndpointController):
             raise TypeError(f"audio_controller invalid: {type(audio_controller).__name__}")
         if config is not None and not isinstance(config, HardwareDeckConfig):
@@ -183,10 +180,8 @@ class HardwareControlDeck:
         self._lock, self._config, self._st, self._epoch = (
             threading.Lock(), config or HardwareDeckConfig(), _DeckState(), 0)
     def set_chord_callbacks(
-        self, *, on_cycle_easy_mode: Callable[[int], Any] | None = None,
-        on_adjust_haptics: Callable[[int], Any] | None = None,
-        on_request_bt_disconnect: Callable[[], Any] | None = None,
-    ) -> None:
+        self, *, on_cycle_easy_mode: _Cb1 = None, on_adjust_haptics: _Cb1 = None,
+        on_request_bt_disconnect: _Cb0 = None) -> None:
         cbs = (on_cycle_easy_mode, on_adjust_haptics, on_request_bt_disconnect)
         if any(cb is not None and not callable(cb) for cb in cbs):
             raise TypeError("Chord callbacks must be callable or None")
@@ -196,7 +191,9 @@ class HardwareControlDeck:
         if not isinstance(controller, AudioEndpointController):
             raise TypeError(f"audio_controller invalid: {type(controller).__name__}")
         with self._lock:
-            self._audio, self._st.sync_ts, self._st.audio_status = controller, None, None
+            self._epoch, self._audio, st = self._epoch + 1, controller, self._st
+            st.sync_ts = st.audio_status = st.master_volume = st.master_muted = st.mic_muted = None
+            st.last_error, st.audio_gen, st.committed_gen = None, 0, 0
     @property
     def config(self) -> HardwareDeckConfig:
         with self._lock:
@@ -208,9 +205,8 @@ class HardwareControlDeck:
         st = self._st
         st.chord_dpad, st.chord_touch = 8, False
         st.chord_opt_at, st.chord_opt_fired, st.chord_rep_ts = None, False, None
-    def update_config(
-        self, patch_or_config: HardwareDeckConfig | Mapping[str, Any]
-    ) -> HardwareDeckConfig:
+    def update_config(self, patch_or_config: HardwareDeckConfig | Mapping[str, Any]
+                      ) -> HardwareDeckConfig:
         with self._lock:
             p = patch_or_config
             new_cfg = (p if isinstance(p, HardwareDeckConfig) else
@@ -225,9 +221,8 @@ class HardwareControlDeck:
             if not new_cfg.chords_enabled:
                 self._clear_chords_locked()
             return new_cfg
-    def _plan_mute_locked(
-        self, cfg: HardwareDeckConfig, mute_down: bool, ts: float, ops: list[tuple[str, float]]
-    ) -> None:
+    def _plan_mute_locked(self, cfg: HardwareDeckConfig, mute_down: bool, ts: float,
+                          ops: list[tuple[str, float]]) -> None:
         st, long_s, was_down = self._st, cfg.mute_long_press_ms / 1000.0, self._st.prev_mute
         st.prev_mute = mute_down
         if mute_down and st.mute_at is None:
@@ -268,51 +263,51 @@ class HardwareControlDeck:
                 ops.append((act, 0.0))
                 setattr(st, tk, ts)
             setattr(st, pk, down)
-    def _dispatch_op(self, name: str, delta: float, acc: _TickExec) -> None:
+    def _dispatch_op(self, name: str, delta: float, acc: _TickExec, snap: _ExecSnap) -> None:
+        audio, vol_step, on_cycle, on_hap, on_easy, on_gain, on_bt = snap
         if name in ("volume_up", "volume_down"):
-            acc.obs_vol = self._audio.step_master_volume(delta)
+            acc.obs_vol = audio.step_master_volume(delta)
             return
         if name == "toggle_mic_mute":
-            acc.obs_mic = self._audio.toggle_mic_mute()
+            acc.obs_mic = audio.toggle_mic_mute()
             return
         if name == "toggle_master_mute":
-            acc.obs_m = self._audio.toggle_master_mute()
+            acc.obs_m = audio.toggle_master_mute()
             return
         if name in ("chord_haptics_up", "chord_haptics_down"):
-            if self._on_haptics_gain is not None:
-                self._on_haptics_gain(int(delta))
+            if on_gain is not None:
+                on_gain(int(delta))
             else:
-                step = self._config.edge_fn_vol_step
-                acc.obs_vol = self._audio.step_master_volume(step if delta > 0 else -step)
+                acc.obs_vol = audio.step_master_volume(vol_step if delta > 0 else -vol_step)
             return
-        if name in ("chord_mode_prev", "edge_fn_mode_prev", "chord_mode_next",
-                    "edge_fn_mode_next"):
-            if self._on_easy_mode is not None:
-                self._on_easy_mode(-1 if name.endswith("prev") else 1)
+        if name.endswith(("_mode_prev", "_mode_next")):
+            if on_easy is not None:
+                on_easy(-1 if name.endswith("prev") else 1)
             return
-        cb = (self._on_cycle if name == "cycle_profile" else self._on_bt_disc
-              if name == "chord_bt_disconnect" else self._on_haptics)
-        if cb is not None:
+        if (cb := (on_cycle if name == "cycle_profile" else on_bt
+                   if name == "chord_bt_disconnect" else on_hap)) is not None:
             cb()
-    def _poll_status_unlocked(self) -> tuple[EndpointVolumeStatus | None, str | None]:
+    def _poll_status_unlocked(
+        self, audio: AudioEndpointController
+    ) -> tuple[EndpointVolumeStatus | None, str | None]:
         try:
-            st = self._audio.get_status()
+            st = audio.get_status()
             err = _scrub_err(st.last_error) if st.last_error else None
             return (replace(st, last_error=err) if st.last_error else st), None
         except Exception as exc:
             logger.warning("Hardware deck audio status sync failed: %s", msg := _scrub_err(exc))
             return None, msg
-    def _exec_unlocked(self, ops: list[tuple[str, float]], sync: bool) -> _TickExec:
+    def _exec_unlocked(self, ops: list[tuple[str, float]], sync: bool, s: _ExecSnap) -> _TickExec:
         acc = _TickExec()
         for name, delta in ops:
             try:
-                self._dispatch_op(name, delta, acc)
+                self._dispatch_op(name, delta, acc, s)
                 acc.fired.append(name)
             except Exception as exc:
                 logger.warning("Hardware deck action %s failed: %s", name, msg := _scrub_err(exc))
                 acc.errors.append(msg)
         if sync:
-            acc.synced, err = self._poll_status_unlocked()
+            acc.synced, err = self._poll_status_unlocked(s[0])
             if err is not None:
                 acc.errors.append(err)
         return acc
@@ -323,25 +318,24 @@ class HardwareControlDeck:
                 else (MuteLedMode.PULSE if self._st.master_muted else MuteLedMode.OFF))
     def _apply_obs_locked(self, acc: _TickExec) -> None:
         st = self._st
-        if acc.synced is not None:
-            s = acc.synced
-            st.audio_status, st.master_volume = s, s.master_volume
-            st.master_muted, st.mic_muted = s.master_muted, s.mic_muted
+        if (s := acc.synced) is not None:
+            st.audio_status, st.master_volume, st.master_muted, st.mic_muted = (
+                s, s.master_volume, s.master_muted, s.mic_muted)
             return
         st.master_volume = st.master_volume if acc.obs_vol is None else acc.obs_vol
         st.master_muted = st.master_muted if acc.obs_m is None else acc.obs_m
         st.mic_muted = st.mic_muted if acc.obs_mic is None else acc.obs_mic
         if st.audio_status is not None:
             err = acc.errors[-1] if acc.errors else st.audio_status.last_error
-            st.audio_status = replace(
-                st.audio_status, master_volume=st.master_volume or 0.0,
+            st.audio_status = replace(st.audio_status, master_volume=st.master_volume or 0.0,
                 master_muted=bool(st.master_muted), mic_muted=bool(st.mic_muted), last_error=err)
     def sync_audio_state(self, *, now: float | None = None) -> EndpointVolumeStatus | None:
         exp_ts = _validate_explicit_ts(now)
         with self._lock:
-            ts, epoch = time.monotonic() if exp_ts is None else exp_ts, self._epoch
-            gen = self._st.audio_gen = self._st.audio_gen + 1
-        status, err = self._poll_status_unlocked()
+            ts = time.monotonic() if exp_ts is None else exp_ts
+            epoch, audio, gen = self._epoch, self._audio, self._st.audio_gen + 1
+            self._st.audio_gen = gen
+        status, err = self._poll_status_unlocked(audio)
         with self._lock:
             if epoch != self._epoch:
                 return status
@@ -379,6 +373,10 @@ class HardwareControlDeck:
         if cfg.enabled:
             self._plan_mute_locked(cfg, mute_down, ts, ops)
             self._plan_edge_locked(cfg, state, edge, ts, ops)
+        else:
+            st.prev_mute, st.prev_p_l, st.prev_p_r = mute_down, edge.paddle_left, edge.paddle_right
+            if not mute_down:
+                st.mute_at, st.mute_long_fired = None, False
         audio_op = any(
             n in ("volume_up", "volume_down", "toggle_mic_mute", "toggle_master_mute")
             or (n in ("chord_haptics_up", "chord_haptics_down") and self._on_haptics_gain is None)
@@ -390,9 +388,8 @@ class HardwareControlDeck:
         if sync:
             st.sync_ts, st.audio_gen = ts, gen
         return True, ops, sync, self._epoch, gen
-    def _commit_tick(
-        self, edge: EdgeTelemetryState, acc: _TickExec, epoch: int, gen: int
-    ) -> DeckTickResult:
+    def _commit_tick(self, edge: EdgeTelemetryState, acc: _TickExec, epoch: int,
+                     gen: int) -> DeckTickResult:
         with self._lock:
             st = self._st
             if epoch == self._epoch:
@@ -415,20 +412,23 @@ class HardwareControlDeck:
                       now: float | None = None, yield_active: bool = False) -> DeckTickResult:
         if not isinstance(state, InputState):
             raise TypeError(f"state must be InputState, got {type(state).__name__}")
-        exp_ts = _validate_explicit_ts(now)
-        edge = _edge.decode_edge_telemetry(state, pid=pid, raw_report=raw_report)
+        exp_ts, edge = _validate_explicit_ts(now), _edge.decode_edge_telemetry(
+            state, pid=pid, raw_report=raw_report)
         mute_down = _edge.is_mute_button_pressed(state)
         with self._lock:
+            s = self._st
             if yield_active:
+                s.edge, s.prev_mute, s.prev_p_l, s.prev_p_r = (
+                    edge, mute_down, edge.paddle_left, edge.paddle_right)
+                s.mute_at, s.mute_long_fired, s.fn_vol_ts = None, False, None
                 self._clear_chords_locked()
-                self._st.mute_at, self._st.mute_long_fired = None, False
-                s = self._st
                 return DeckTickResult((), None, edge, s.master_volume, s.master_muted, s.mic_muted)
             enabled, ops, sync, epoch, gen = self._plan_tick_locked(state, edge, mute_down, exp_ts)
             if not enabled:
-                s = self._st
                 return DeckTickResult((), None, edge, s.master_volume, s.master_muted, s.mic_muted)
-        return self._commit_tick(edge, self._exec_unlocked(ops, sync), epoch, gen)
+            snap: _ExecSnap = (self._audio, self._config.edge_fn_vol_step, self._on_cycle,
+                self._on_haptics, self._on_easy_mode, self._on_haptics_gain, self._on_bt_disc)
+        return self._commit_tick(edge, self._exec_unlocked(ops, sync, snap), epoch, gen)
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             st, led = self._st, self._mute_led_locked()

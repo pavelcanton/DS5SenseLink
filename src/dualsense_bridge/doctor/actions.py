@@ -142,7 +142,17 @@ def _run_volume_fix_action(action: str) -> dict[str, object]:
     direction: Literal["render", "capture"] = "capture" if is_mic else "render"
     target = 0.80 if is_mic else 0.85
     pct = 80 if is_mic else 85
-    res = set_dualsense_endpoint_volume(direction, target_scalar=target, unmute=True)
+    kind = "микрофон" if is_mic else "4-канальный USB-аудиовыход"
+    try:
+        res = set_dualsense_endpoint_volume(direction, target_scalar=target, unmute=True)
+    except (OSError, RuntimeError) as exc:
+        err_note = _scrub_pii_text(str(exc))
+        return {
+            "ok": False,
+            "action": action,
+            "message_ru": f"Не удалось настроить {kind} DualSense: {err_note}",
+            "changed": False,
+        }
     ok = bool(res.get("ok"))
     changed = bool(res.get("changed"))
     if ok:
@@ -161,7 +171,6 @@ def _run_volume_fix_action(action: str) -> dict[str, object]:
         return {"ok": True, "action": action, "message_ru": msg, "changed": changed}
     err_raw = res.get("error")
     err_note = f" ({_scrub_pii_text(str(err_raw))})" if err_raw else ""
-    kind = "микрофон" if is_mic else "4-канальный USB-аудиовыход"
     return {
         "ok": False,
         "action": action,

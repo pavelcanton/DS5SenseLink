@@ -422,33 +422,44 @@ class TriggerFeedbackState:
 
 
 def decode_trigger_feedback(raw_byte: int, active_mode: str = "off") -> TriggerFeedbackState:
-    """Decode DualSense 8-bit trigger feedback status (low nibble stop 0..9 + high nibble state)."""
+    """Decode DualSense 8-bit trigger feedback (low nibble stop 0..9 + mode-dependent hi status)."""
     check_range("raw_byte", raw_byte, 0, 255)
     mode = active_mode if isinstance(active_mode, str) and active_mode else "off"
-    if raw_byte == 0:
-        return TriggerFeedbackState(0, mode, 0, False, "idle")
     hi, lo = (raw_byte >> 4) & 0x0F, raw_byte & 0x0F
-    stop_loc, active = (lo if lo <= 9 else 9), lo > 0
-    if hi == 0x0:
+    stop_loc = lo if lo <= 9 else 9
+    if mode == "feedback":
+        if hi == 0:
+            return TriggerFeedbackState(
+                raw_byte, mode, stop_loc, False, "idle" if raw_byte == 0 else "standby"
+            )
+        if hi == 1:
+            return TriggerFeedbackState(raw_byte, mode, stop_loc, True, "resisting")
+        return TriggerFeedbackState(raw_byte, mode, stop_loc, False, f"state_0x{hi:X}")
+    if mode == "weapon":
+        if hi == 0:
+            return TriggerFeedbackState(raw_byte, mode, stop_loc, False, "weapon_ready")
+        if hi == 1:
+            return TriggerFeedbackState(raw_byte, mode, stop_loc, True, "weapon_wall")
+        if hi == 2:
+            return TriggerFeedbackState(raw_byte, mode, stop_loc, False, "weapon_fired")
+        return TriggerFeedbackState(raw_byte, mode, stop_loc, False, f"state_0x{hi:X}")
+    if mode == "vibration":
+        if hi == 0:
+            return TriggerFeedbackState(raw_byte, mode, stop_loc, False, "standby")
+        if hi == 1:
+            return TriggerFeedbackState(raw_byte, mode, stop_loc, True, "vibrating")
+        return TriggerFeedbackState(raw_byte, mode, stop_loc, False, f"state_0x{hi:X}")
+    if mode == "off":
+        if hi == 0:
+            return TriggerFeedbackState(raw_byte, mode, stop_loc, False, "idle")
+        return TriggerFeedbackState(raw_byte, mode, stop_loc, False, f"state_0x{hi:X}")
+    if hi == 0:
         return TriggerFeedbackState(
-            raw_byte, mode, stop_loc, active, "resisting" if active else "idle"
+            raw_byte, mode, stop_loc, False, "idle" if raw_byte == 0 else "standby"
         )
-    if hi == 0x1:
-        return TriggerFeedbackState(
-            raw_byte, mode, stop_loc, active, "resisting" if active else "standby"
-        )
-    if hi == 0x2:
-        st = "weapon_ready" if lo == 0 else ("weapon_wall" if lo == 1 else "weapon_fired")
-        return TriggerFeedbackState(raw_byte, mode, stop_loc, active, st)
-    if hi == 0x4:
-        return TriggerFeedbackState(
-            raw_byte, mode, stop_loc, active, "vibrating" if active else "standby"
-        )
-    if hi in (0x5, 0x6):
-        return TriggerFeedbackState(
-            raw_byte, mode, stop_loc, active, "active" if active else "standby"
-        )
-    return TriggerFeedbackState(raw_byte, mode, stop_loc, active, f"state_0x{hi:X}")
+    if hi == 1:
+        return TriggerFeedbackState(raw_byte, mode, stop_loc, True, "active")
+    return TriggerFeedbackState(raw_byte, mode, stop_loc, False, f"state_0x{hi:X}")
 
 
 def decode_trigger_feedback_pair(

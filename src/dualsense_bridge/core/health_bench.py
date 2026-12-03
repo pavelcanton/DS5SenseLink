@@ -397,6 +397,10 @@ class ControllerHealthBench:
                 raise ValueError("host_monotonic_s numeric value exceeds float range") from exc
             if not math.isfinite(exp_host_s):
                 raise ValueError("host_monotonic_s must be finite")
+            if not math.isfinite(exp_host_s + 0.001) or (exp_host_s + 0.001) <= exp_host_s:
+                raise ValueError(
+                    f"host_monotonic_s must have ms precision, got {host_monotonic_s!r}"
+                )
         cur_ts = _require_sensor_ts(state.sensor_timestamp)
         lx = _require_stick_axis("lx", state.lx)
         ly = _require_stick_axis("ly", state.ly)
@@ -481,14 +485,21 @@ class ControllerHealthBench:
         metrics = self.get_metrics()
         grade, advice = _evaluate_health_grade_and_advice(metrics, connection_mode, calibration)
         cal_ok = bool(calibration is not None and calibration.is_valid)
-        model = _scrub_passport_text(str(device_model), max_len=96) or "DualSense Controller"
-        fw = _scrub_passport_text(str(firmware_hex), max_len=48) or "unknown"
-        bat_st = _scrub_passport_text(str(battery_status), max_len=32) or "unknown"
-        bdm = (
-            _scrub_passport_text(str(board_revision.get("bdm_revision", "")), max_len=32)
-            if isinstance(board_revision, Mapping)
+        model = (
+            _scrub_passport_text(str(device_model), max_len=96) if device_model is not None else ""
+        ) or "DualSense Controller"
+        fw = (
+            _scrub_passport_text(str(firmware_hex), max_len=48) if firmware_hex is not None else ""
+        ) or "unknown"
+        bat_st = (
+            _scrub_passport_text(str(battery_status), max_len=32)
+            if battery_status is not None
             else ""
+        ) or "unknown"
+        raw_bdm = (
+            board_revision.get("bdm_revision") if isinstance(board_revision, Mapping) else None
         )
+        bdm = _scrub_passport_text(str(raw_bdm), max_len=32) if raw_bdm is not None else ""
         ctrl: dict[str, Any] = {
             "model": model, "connection_mode": connection_mode, "firmware_hex": fw,
             "battery_percent": max(0, min(100, battery_percent)), "battery_status": bat_st,
@@ -525,7 +536,9 @@ def _safe_num(src: Mapping[str, Any], key: str, *, as_int: bool = False) -> int 
 
 
 def _scrub_field(src: Mapping[str, Any], key: str, default: str, max_len: int = 48) -> str:
-    return _scrub_passport_text(str(src.get(key, default)), max_len=max_len)
+    raw = src.get(key)
+    text = default if raw is None else str(raw)
+    return _scrub_passport_text(text, max_len=max_len) or default
 
 
 def _format_stick_md_row(label: str, stick: Mapping[str, Any]) -> str:
@@ -574,7 +587,7 @@ def format_passport_markdown(passport: Mapping[str, Any]) -> str:
         _format_stick_md_row("Left", _as_map(sticks.get("left"))),
         _format_stick_md_row("Right", _as_map(sticks.get("right"))),
         "", "## Recommendations", "",
-        *[f"- {_scrub_passport_text(str(a), max_len=240)}" for a in advice_items],
+        *[f"- {_scrub_passport_text(str(a), max_len=240)}" for a in advice_items if a is not None],
         "", "_Zero-PII export: hardware MAC, serial, user, host, and local paths are omitted._",
     ]
     return "\n".join(lines)

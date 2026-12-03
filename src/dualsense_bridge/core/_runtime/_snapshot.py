@@ -26,10 +26,10 @@ from dualsense_bridge.transport.base import (
 _DEFAULT_TRIGGER = TriggerEffect()
 _SCALAR_TYPES: frozenset[type[object]] = frozenset((int, float, str, bool, type(None), bytes))
 _DEFAULT_DONGLE_PUBLIC: dict[str, object] = {
-    "detected": False, "feature_0xf8_supported": False, "firmware_version": "",
-    "config_version": None, "rssi_dbm": None, "lock_volume": None, "trigger_reduce": None,
-    "mic_select": None, "speaker_select": None, "mic_active": False, "speaker_active": False,
-    "warnings": [],
+    "detected": False, "feature_0xf7_supported": False, "feature_0xf8_supported": False,
+    "feature_0xf9_supported": False, "firmware_version": "", "config_version": None,
+    "rssi_dbm": None, "lock_volume": None, "trigger_reduce": None, "mic_select": None,
+    "speaker_select": None, "mic_active": False, "speaker_active": False, "warnings": [],
 }
 
 
@@ -238,8 +238,10 @@ class SnapshotOutputCache:
             right_pts = [_finite_float(p) for p in right_eff.sample_force_curve()]
             right_dict = trigger_effect_to_dict(right_eff)
             self._right_curve = (right_eff, right_pts, right_dict)
-        if last_raw_tx != self._wire_hex[0]:
-            self._wire_hex = (last_raw_tx, last_raw_tx.hex())
+        cached_raw, wire_hex = self._wire_hex
+        if last_raw_tx != cached_raw:
+            wire_hex = last_raw_tx.hex()
+            self._wire_hex = (last_raw_tx, wire_hex)
         ld = dict(left_dict)
         if ld["zones"] is not None:
             ld["zones"] = list(ld["zones"])
@@ -260,7 +262,7 @@ class SnapshotOutputCache:
             "mic_volume": cmd.mic_volume, "audio_control": cmd.audio_control,
             "audio_control2": cmd.audio_control2,
             "motor_power_reduction": cmd.motor_power_reduction,
-            "tx_count": tx_count, "last_wire_hex": self._wire_hex[1],
+            "tx_count": tx_count, "last_wire_hex": wire_hex,
         }
 
 
@@ -298,7 +300,9 @@ def build_engine_snapshot(
     r_mode = resolved.command.right_trigger.mode if resolved.command.right_trigger else "off"
     brev = board_revision if board_revision is not None else decode_device_board_revision(
         device_info)
-    dongle = ds5_dongle if ds5_dongle is not None else dict(_DEFAULT_DONGLE_PUBLIC)
+    dongle = (
+        ds5_dongle if ds5_dongle is not None else {**_DEFAULT_DONGLE_PUBLIC, "warnings": []}
+    )
     snap: dict[str, Any] = {
         "timestamp": _finite_float(timestamp), "device": cache.serialize_device(device_info),
         "connected": connected, "is_mock": is_mock, "explicit_mock": bool(explicit_mock),

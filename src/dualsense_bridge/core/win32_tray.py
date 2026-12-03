@@ -39,12 +39,11 @@ TPM_RIGHTBUTTON, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD = 0x0002, 0x0020, 
 _TPM_FLAGS = _ti.TPM_TRAY_FLAGS
 MENU_OPEN_UI, MENU_TOGGLE_LIVE_HAPTICS, MENU_TOGGLE_ECO = (
     _ti.MENU_OPEN_UI, _ti.MENU_TOGGLE_LIVE_HAPTICS, _ti.MENU_TOGGLE_ECO)
-MENU_DISCONNECT_BT, MENU_QUIT = _ti.MENU_DISCONNECT_BT, _ti.MENU_QUIT
-MENU_OPEN_PRO, MENU_TOGGLE_PAUSE = _ti.MENU_OPEN_PRO, _ti.MENU_TOGGLE_PAUSE
-MENU_COPY_DOCTOR_MD = _ti.MENU_COPY_DOCTOR_MD
-_LCLICK_DEBOUNCE_S = 0.30
-_CLASS_SEQ = itertools.count(1)
-_CTRL_RE = _ti._CTRL_RE
+MENU_DISCONNECT_BT, MENU_QUIT, MENU_OPEN_PRO, MENU_TOGGLE_PAUSE, MENU_COPY_DOCTOR_MD = (
+    _ti.MENU_DISCONNECT_BT, _ti.MENU_QUIT, _ti.MENU_OPEN_PRO,
+    _ti.MENU_TOGGLE_PAUSE, _ti.MENU_COPY_DOCTOR_MD)
+_LCLICK_DEBOUNCE_S, _RCLICK_DEBOUNCE_S = 0.30, 0.25
+_CLASS_SEQ, _CTRL_RE = itertools.count(1), _ti._CTRL_RE
 _truncate_utf16, _scrub_tray_text = _ti.truncate_utf16, _ti.scrub_tray_text
 _VALID_BAT = frozenset({"discharging", "charging", "full", "error", "unknown"})
 _U32, _U16, _I32, _VP = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_int32, ctypes.c_void_p
@@ -122,14 +121,13 @@ def format_tray_tooltip(state: TrayState) -> str:
         str(state.connection_mode).strip().lower(), "Mock")
     bstat = _ti.format_battery_status_ru(
         state.battery_status if state.battery_status in _VALID_BAT else "unknown")
-    tags = (
-        [f"DualSense Bridge | {mode} {max(0, min(100, int(state.battery_percent)))}% ({bstat})",
-         label] + ["Хаптика"] * state.live_haptics_running + ["Эко"] * state.eco_active
-        + ["Пауза"] * state.manual_pause)
+    pct = max(0, min(100, int(state.battery_percent)))
+    tags = ([f"DualSense Bridge | {mode} {pct}% ({bstat})", label]
+            + ["Хаптика"] * state.live_haptics_running + ["Эко"] * state.eco_active
+            + ["Пауза"] * state.manual_pause)
     return _truncate_utf16(" | ".join(tags))
 class TrayBackend(Protocol):
-    def initialize(
-        self, state: TrayState, callbacks: TrayCallbacks, state_getter: _StateGetter) -> bool: ...
+    def initialize(self, st: TrayState, cb: TrayCallbacks, getter: _StateGetter) -> bool: ...
     def run_message_loop(self) -> None: ...
     def update_tooltip(self, tooltip: str, state: TrayState) -> None: ...
     def request_close(self) -> None: ...
@@ -139,8 +137,7 @@ class NullTrayBackend:
         self._stop_event, self.initialized, self.cleaned_up = threading.Event(), False, False
         self.last_tooltip, self.state_updates = "", list[TrayState]()
         self.notifications: list[tuple[str, str, str]] = []
-    def initialize(
-        self, state: TrayState, callbacks: TrayCallbacks, state_getter: _StateGetter) -> bool:
+    def initialize(self, state: TrayState, cb: TrayCallbacks, getter: _StateGetter) -> bool:
         self._stop_event.clear()
         self.initialized, self.cleaned_up = True, False
         self.update_tooltip(format_tray_tooltip(state), state)
@@ -181,13 +178,14 @@ def _get_win32_tray_libs() -> Win32TrayLibs:
         ("RegisterWindowMessageW", [_WS], _U32), ("CreatePopupMenu", [], _VP),
         ("AppendMenuW", [_VP, _U32, _WP, _WS], i32), ("SetForegroundWindow", [_VP], i32),
         ("SetMenuDefaultItem", [_VP, _U32, _U32], i32), ("DestroyIcon", [_VP], i32),
-        ("CreateIconFromResourceEx", [_VP, _U32, i32, _U32, i32, i32, _U32], _VP),
-        ("TrackPopupMenuEx", [_VP, _U32, i32, i32, _VP, _VP], i32)):
+        ("FindWindowW", [_WS, _WS], _VP),
+        ("TrackPopupMenuEx", [_VP, _U32, i32, i32, _VP, _VP], i32),
+        ("CreateIconFromResourceEx", [_VP, _U32, i32, _U32, i32, i32, _U32], _VP)):
         fn = getattr(u32, name)
         fn.argtypes, fn.restype = args, res
     s32.Shell_NotifyIconW.argtypes, s32.Shell_NotifyIconW.restype = [_U32, pnid], i32
-    s32.ExtractIconExW.argtypes = [_WS, i32, ptr(_VP), ptr(_VP), _U32]
-    s32.ExtractIconExW.restype = _U32
+    ex = s32.ExtractIconExW
+    ex.argtypes, ex.restype = [_WS, i32, ptr(_VP), ptr(_VP), _U32], _U32
     k32.GetModuleHandleW.argtypes, k32.GetModuleHandleW.restype = [_WS], _VP
     return Win32TrayLibs(u32, s32, k32)
 class Win32TrayBackend:
@@ -199,38 +197,45 @@ class Win32TrayBackend:
         self._class_registered, self._icon_added, self._taskbar_created_msg = False, False, 0
         self._callbacks, self._state_getter = TrayCallbacks(), cast(_StateGetter, TrayState)
         self._pending_notify: tuple[str, str, int] | None = None
-        self._last_lclick_ts = 0.0
-    def _build_nid(self, tooltip: str = "", *, hwnd: Any = None) -> NOTIFYICONDATAW:
-        flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
-        return NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW),
-            hWnd=self._hwnd if hwnd is None else hwnd, uID=self._icon_id,
-            uFlags=flags, uCallbackMessage=WM_TRAY_CALLBACK,
-            hIcon=self._hicon, uVersion=NOTIFYICON_VERSION_4,
+        self._last_lclick_ts, self._menu_open = 0.0, False
+        self._last_rbuttonup_ts: float | None = None
+        self._last_init_error: str | None = None
+    @property
+    def last_init_error(self) -> str | None: return self._last_init_error
+    def _build_nid(self, tooltip: str = "", *, hwnd: Any = None, flags: int | None = None,
+                   uversion: int = NOTIFYICON_VERSION_4, hicon: Any = None) -> NOTIFYICONDATAW:
+        return NOTIFYICONDATAW(
+            cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self._hwnd if hwnd is None else hwnd,
+            uID=self._icon_id, uCallbackMessage=WM_TRAY_CALLBACK, uVersion=uversion,
+            uFlags=(NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP) if flags is None else flags,
+            hIcon=self._hicon if hicon is None else hicon,
             szTip=_truncate_utf16(_CTRL_RE.sub("", tooltip), MAX_TOOLTIP_UTF16_UNITS))
     def _init_win32(self, libs: Win32TrayLibs, state: TrayState) -> bool:
-        u32, byref = libs.user32, ctypes.byref
+        u32, byref, self._last_init_error = libs.user32, ctypes.byref, None
         self._hinstance = libs.kernel32.GetModuleHandleW(None)
         self._taskbar_created_msg = int(u32.RegisterWindowMessageW("TaskbarCreated"))
         self._wndproc_ref = WNDPROC(self._wndproc)
         wc = WNDCLASSEXW(cbSize=ctypes.sizeof(WNDCLASSEXW), lpfnWndProc=self._wndproc_ref,
                          hInstance=self._hinstance, lpszClassName=self._class_name)
         if not u32.RegisterClassExW(byref(wc)):
-            return False
+            return self._set_init_err("RegisterClassExW")
         with self._io_lock:
             self._class_registered = True
         if not (hwnd := u32.CreateWindowExW(WS_EX_TOOLWINDOW, self._class_name,
                 "DualSenseBridgeTray", 0, 0, 0, 0, 0, None, None, self._hinstance, None)):
-            return False
+            return self._set_init_err("CreateWindowExW")
         with self._io_lock:
             self._hwnd = hwnd
-        self._hicon = self._icon_cache.get_icon(libs, _ti.resolve_tray_visual_status(state))
-        nid = self._build_nid(format_tray_tooltip(state), hwnd=hwnd)
-        added = bool(libs.shell32.Shell_NotifyIconW(NIM_ADD, byref(nid)))
-        if added:
-            libs.shell32.Shell_NotifyIconW(NIM_SETVERSION, byref(nid))
+        hicon = self._icon_cache.get_icon(libs, _ti.resolve_tray_visual_status(state))
+        added, self._hicon, self._last_init_error = _ti.add_tray_icon_with_fallback(
+            libs, self._build_nid, tooltip=format_tray_tooltip(state), hwnd=hwnd,
+            hicon=hicon, allow_retry_sleep=self._injected_libs is None)
         with self._io_lock:
             self._icon_added = added
         return added
+    def _set_init_err(self, step: str) -> bool:
+        self._last_init_error = _ti.format_win32_init_error(step)
+        return False
     def initialize(
         self, state: TrayState, callbacks: TrayCallbacks, state_getter: _StateGetter) -> bool:
         self._callbacks, self._state_getter, libs = callbacks, state_getter, self._injected_libs
@@ -261,17 +266,17 @@ class Win32TrayBackend:
                 _safe_call("on_balloon_click",
                            self._callbacks.on_balloon_click or self._callbacks.on_open_ui)
             elif ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
-                self._show_context_menu()
+                self._show_context_menu(ev=ev)
             return True
         if msg == WM_TRAY_NOTIFY:
             with self._io_lock:
-                hwnd, active, note = self._hwnd, self._icon_added, self._pending_notify
-                self._pending_notify = None
+                hwnd, active, note, self._pending_notify = (
+                    self._hwnd, self._icon_added, self._pending_notify, None)
             if hwnd and active and note is not None:
-                nid = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=hwnd,
-                    uID=self._icon_id, uFlags=NIF_INFO, szInfoTitle=note[0], szInfo=note[1],
-                    dwInfoFlags=note[2] | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND)
-                libs.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+                _ti.send_tray_balloon(libs, NOTIFYICONDATAW(
+                    cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=hwnd, uID=self._icon_id,
+                    uFlags=NIF_INFO, szInfoTitle=note[0], szInfo=note[1],
+                    dwInfoFlags=note[2] | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND))
             return True
         tb = self._taskbar_created_msg
         if msg in (WM_TRAY_UPDATE, WM_SETTINGCHANGE) or (tb and msg == tb):
@@ -280,13 +285,10 @@ class Win32TrayBackend:
                 hwnd, active = self._hwnd, self._icon_added
             if hwnd and (readd or active):
                 cur = self._state_getter()
-                self._hicon = self._icon_cache.get_icon(libs, _ti.resolve_tray_visual_status(cur))
-                nid = self._build_nid(format_tray_tooltip(cur), hwnd=hwnd)
-                ok = bool(libs.shell32.Shell_NotifyIconW(
-                    NIM_ADD if readd else NIM_MODIFY, ctypes.byref(nid)))
+                self._hicon, ok = _ti.update_tray_icon(
+                    libs, self._icon_cache, self._build_nid, hwnd=hwnd, state=cur,
+                    tooltip=format_tray_tooltip(cur), readd=readd)
                 if readd:
-                    if ok:
-                        libs.shell32.Shell_NotifyIconW(NIM_SETVERSION, ctypes.byref(nid))
                     with self._io_lock:
                         self._icon_added = ok
             return True
@@ -307,13 +309,24 @@ class Win32TrayBackend:
                 with contextlib.suppress(BaseException):
                     libs.user32.PostQuitMessage(0)
             return 0
-    def _show_context_menu(self) -> None:
+    def _show_context_menu(self, *, ev: int = WM_RBUTTONUP) -> None:
+        now = time.monotonic()
+        if self._menu_open or (ev == WM_CONTEXTMENU and self._last_rbuttonup_ts is not None
+                               and (now - self._last_rbuttonup_ts) < _RCLICK_DEBOUNCE_S):
+            return
         with self._io_lock:
             libs, hwnd = self._libs, self._hwnd
-        if libs is not None and hwnd:
-            _ti.show_tray_context_menu(
-                libs.user32, hwnd, POINT(), self._state_getter(), self._callbacks,
-                safe_call=_safe_call)
+        if libs is None or not hwnd:
+            return
+        self._menu_open = True
+        self._last_rbuttonup_ts = now if ev == WM_RBUTTONUP else self._last_rbuttonup_ts
+        try:
+            _ti.show_tray_context_menu(libs.user32, hwnd, POINT(), self._state_getter(),
+                                       self._callbacks, safe_call=_safe_call)
+        finally:
+            self._menu_open = False
+            if ev == WM_RBUTTONUP:
+                self._last_rbuttonup_ts = time.monotonic()
     def run_message_loop(self) -> None:
         with self._io_lock:
             libs = self._libs
@@ -328,8 +341,7 @@ class Win32TrayBackend:
             libs, hwnd, active = self._libs, self._hwnd, self._icon_added
             if libs is None or not hwnd or (need_active and not active):
                 return False
-            if note is not None:
-                self._pending_notify = note
+            self._pending_notify = note if note is not None else self._pending_notify
         return bool(libs.user32.PostMessageW(hwnd, msg, 0, 0))
     def update_tooltip(self, tooltip: str, state: TrayState) -> None:
         self._post_msg(WM_TRAY_UPDATE, need_active=True)
@@ -346,18 +358,11 @@ class Win32TrayBackend:
             self._hwnd, self._icon_added, self._class_registered = None, False, False
         try:
             if libs is not None:
-                if icon_added and hwnd:
-                    _safe_call("NIM_DELETE", libs.shell32.Shell_NotifyIconW, NIM_DELETE,
-                               ctypes.byref(self._build_nid("", hwnd=hwnd)))
-                _safe_call("DestroyIcon", self._icon_cache.destroy_all, libs.user32)
-                if hwnd:
-                    _safe_call("DestroyWindow", libs.user32.DestroyWindow, hwnd)
-                if cls_reg:
-                    _safe_call("UnregisterClassW", libs.user32.UnregisterClassW,
-                               self._class_name, hinst)
+                _ti.cleanup_win32_tray(
+                    libs, self._icon_cache, self._build_nid, hwnd=hwnd, icon_added=icon_added,
+                    cls_reg=cls_reg, class_name=self._class_name, hinst=hinst, safe_call=_safe_call)
         finally:
-            self._hicon = None
-            self._wndproc_ref = None
+            self._hicon = self._wndproc_ref = None
 class WindowsTrayController:
     def __init__(
         self, callbacks: TrayCallbacks | None = None, initial_state: TrayState | None = None, *,
@@ -449,8 +454,7 @@ class WindowsTrayController:
             self._state, running = state, self._running
         if running:
             _safe_call(
-                "update_tooltip", self._backend.update_tooltip, format_tray_tooltip(state), state
-            )
+                "update_tooltip", self._backend.update_tooltip, format_tray_tooltip(state), state)
     def show_notification(self, title: str, message: str, *, level: str = "info") -> bool:
         fn = getattr(self._backend, "show_notification", None) if self.is_running else None
         try:
@@ -460,8 +464,7 @@ class WindowsTrayController:
             return False
     def stop(self) -> None:
         with self._lock:
-            self._stop_requested = True
-            th, active = self._thread, self._running or self._starting
+            self._stop_requested, th, active = True, self._thread, self._running or self._starting
         if active:
             _safe_call("request_close", self._backend.request_close)
         if th is not None and threading.current_thread() is not th:

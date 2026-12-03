@@ -34,6 +34,9 @@ _INVALIDATED_HRESULTS: frozenset[int] = frozenset(
         E_NOTFOUND,
     }
 )
+_RECOVERABLE_WIN32_ERRORS: frozenset[int] = frozenset(
+    {6, 21, 22, 31, 55, 121, 433, 995, 1117, 1167}
+)
 _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
     "88890004",
     "8889000f",
@@ -42,11 +45,24 @@ _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
     "80070490",
     "no active dualsense wasapi render endpoint",
     "win32 error 6",
+    "win32 error 21",
+    "win32 error 22",
     "win32 error 31",
     "win32 error 55",
+    "win32 error 121",
     "win32 error 433",
+    "win32 error 995",
+    "win32 error 1117",
     "win32 error 1167",
     "hid device is not open",
+)
+_RECOVERABLE_ERROR_RE = re.compile(
+    r"(?<![0-9a-f])(?:0x)?(?:88890004|8889000f|88890010|88890026|80070490)(?![0-9a-f])"
+    r"|(?<![a-z0-9_])win32 error (?:6|21|22|31|55|121|433|995|1117|1167)(?![0-9])"
+    r"|\[winerror (?:6|21|22|31|55|121|433|995|1117|1167)\]"
+    r"|no active dualsense wasapi render endpoint"
+    r"|hid device is not open",
+    re.IGNORECASE,
 )
 _MAX_COM_VTABLE_SLOT: int = 64
 RPC_E_CHANGED_MODE: int = 0x80010106
@@ -59,18 +75,19 @@ _AVRT_PRIORITY_HIGH: int = 1
 _AUDIO_CTRL_RE = re.compile(
     r"[\x00-\x1F\x7F-\x9F\u061C\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]+"
 )
-_AUDIO_PATH_PREFIX = r"(?:[A-Za-z]:[\\/]|\\\\|/(?:Users|home)/)"
+_AUDIO_EXT_DEV_PREFIX = r"\\\\[?.][\\/](?:(?:UNC|GlobalRoot)[\\/]|[A-Za-z]:[\\/])?"
+_AUDIO_PATH_PREFIX = rf"(?:{_AUDIO_EXT_DEV_PREFIX}|[A-Za-z]:[\\/]|\\\\|/(?:Users|home)/)"
 _AUDIO_QUOTED_DQ_RE = re.compile(rf'"{_AUDIO_PATH_PREFIX}[^\r\n"]+"', re.IGNORECASE)
 _AUDIO_QUOTED_SQ_RE = re.compile(rf"'{_AUDIO_PATH_PREFIX}[^\r\n']+'", re.IGNORECASE)
 _AUDIO_SEG_CH = r"[^\s\\/\"',;:|<>?*()]"
 _AUDIO_PAR_TOK = r"\([^()\\/\r\n]{1,24}\)"
 _AUDIO_DIR_SEG = (
     rf"(?:{_AUDIO_SEG_CH}+|{_AUDIO_PAR_TOK})"
-    rf"(?:[ \t]+{_AUDIO_SEG_CH}+|[ \t]*{_AUDIO_PAR_TOK}){{0,3}}[\\/]"
+    rf"(?:[ \t]+{_AUDIO_SEG_CH}+|[ \t]*{_AUDIO_PAR_TOK}){{0,5}}[\\/]"
 )
 _AUDIO_NO_DOT = r"[^\s\\/\"',;:|<>?*().]+"
 _AUDIO_EXT_LEAF = (
-    rf"(?:{_AUDIO_NO_DOT}[ \t]+){{0,2}}(?:{_AUDIO_SEG_CH}+|{_AUDIO_PAR_TOK})"
+    rf"(?:{_AUDIO_NO_DOT}[ \t]+){{0,5}}(?:{_AUDIO_SEG_CH}+|{_AUDIO_PAR_TOK})"
     rf"(?:[ \t]*{_AUDIO_PAR_TOK})?\.[A-Za-z0-9]{{1,8}}"
 )
 _AUDIO_PATH_RE = re.compile(
@@ -309,13 +326,14 @@ def _load_system_dll(name: str) -> Any:
 
 
 def sanitize_audio_error(err: BaseException | str, fallback: str = "Audio error") -> str:
-    """Scrub local paths, PnP paths, MACs, and C0/C1/BiDi controls from audio errors."""
+    """Scrub local/device paths, PnP paths, MMDevice GUIDs, MACs, and control chars."""
     raw = err if isinstance(err, str) else str(err)
     text = _AUDIO_CTRL_RE.sub(" ", raw)
     text = _AUDIO_QUOTED_DQ_RE.sub('"<path>"', text)
     text = _AUDIO_QUOTED_SQ_RE.sub("'<path>'", text)
     text = _AUDIO_PATH_RE.sub("<path>", text)
     text = _AUDIO_PNP_RE.sub("<path>", text)
+    text = _AUDIO_WASAPI_GUID_RE.sub("<endpoint-id>", text)
     cleaned = _AUDIO_MAC_RE.sub("<mac>", text).strip()
     return cleaned[:180] if cleaned else fallback
 
@@ -325,8 +343,21 @@ def _is_recoverable_device_error(exc: BaseException) -> bool:
         return True
     if not isinstance(exc, OSError):
         return False
-    msg = str(exc).lower()
-    return any(marker in msg for marker in _RECOVERABLE_ERROR_MARKERS)
+    hr = getattr(exc, "hresult", None)
+    if (
+        isinstance(hr, int)
+        and not isinstance(hr, bool)
+        and (hr & 0xFFFFFFFF) in _INVALIDATED_HRESULTS
+    ):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if (
+        isinstance(winerr, int)
+        and not isinstance(winerr, bool)
+        and winerr in _RECOVERABLE_WIN32_ERRORS
+    ):
+        return True
+    return _RECOVERABLE_ERROR_RE.search(str(exc)) is not None
 
 
 def _is_access_denied_error(exc: BaseException) -> bool:
@@ -431,6 +462,9 @@ def _bind_kernel32_events() -> Any:
     k32.CreateEventW.restype = ctypes.c_void_p
     k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
     k32.WaitForSingleObject.restype = wintypes.DWORD
+    if hasattr(k32, "SetEvent"):
+        k32.SetEvent.argtypes = [ctypes.c_void_p]
+        k32.SetEvent.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
     k32.CloseHandle.restype = wintypes.BOOL
     return k32

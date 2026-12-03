@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import datetime
+import errno
 import functools
 import itertools
 import logging
@@ -17,8 +18,10 @@ import os
 import pathlib
 import re
 import socket
+import stat
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from typing import Any, Protocol
 
@@ -68,7 +71,13 @@ from dualsense_bridge.doctor._win32_net import (
 from dualsense_bridge.doctor._win32_net import (
     _try_query_windows_tcp_listener_ports as _try_query_windows_tcp_listener_ports,
 )
-from dualsense_bridge.doctor.conflicts import ConflictProbe, run_conflict_checks
+from dualsense_bridge.doctor.conflicts import (
+    BaseConflictProbe,
+    run_conflict_checks,
+)
+from dualsense_bridge.doctor.conflicts import (
+    ConflictProbe as ConflictProbe,
+)
 from dualsense_bridge.doctor.models import (
     DiagnosticItem as DiagnosticItem,
 )
@@ -97,6 +106,8 @@ _DRIVER_VER_RE = re.compile(
 )
 _MAX_INF_BYTES = 256 * 1024
 _MAX_INF_FILES = 64
+_IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 _ORIG_WINDLL: Any = getattr(ctypes, "WinDLL", None)
 _ORIG_PATH_READ_TEXT: Any = pathlib.Path.read_text
@@ -122,11 +133,133 @@ class _BluetoothFindRadioParams(ctypes.Structure):
     _fields_ = [("dwSize", ctypes.c_uint32)]
 
 
-def _is_inf_symlink(inf_file: pathlib.Path) -> bool:
-    if inf_file.is_symlink():
+def _stat_is_reparse_or_symlink(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
         return True
-    isjunction = getattr(os.path, "isjunction", None)
-    return bool(callable(isjunction) and isjunction(inf_file))
+    reparse_tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    if reparse_tag != 0:
+        return (reparse_tag & _IO_REPARSE_TAG_NAME_SURROGATE) != 0
+    file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    return (file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT) != 0
+
+
+def _is_inf_symlink(inf_file: pathlib.Path) -> bool:
+    try:
+        if inf_file.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if callable(isjunction) and isjunction(inf_file):
+            return True
+        return _stat_is_reparse_or_symlink(os.lstat(inf_file))
+    except OSError:
+        return True
+
+
+def _has_unsafe_inf_ancestor(path: pathlib.Path) -> bool:
+    raw = str(path)
+    norm = raw.replace("\\", "/")
+    if (
+        not raw.strip()
+        or norm.startswith(("//", "/??/"))
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
+        or ".." in norm.split("/")
+    ):
+        return True
+    target = path if path.is_absolute() else pathlib.Path(os.path.abspath(path))
+    parts = target.parts
+    if not parts:
+        return True
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        if _is_inf_symlink(cursor):
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=1)
+def _bind_inf_path_kernel32() -> Any:
+    windll_cls: Any = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        return None
+    k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    k32.GetFinalPathNameByHandleW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k32.GetLongPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, wintypes.DWORD]
+    k32.GetLongPathNameW.restype = wintypes.DWORD
+    return k32
+
+
+def _win32_final_handle_matches(fd: int, inf_file: pathlib.Path) -> bool:
+    if sys.platform != "win32":
+        return True
+    import msvcrt
+
+    k32 = _bind_inf_path_kernel32()
+    if k32 is None:
+        return False
+    handle = msvcrt.get_osfhandle(fd)
+    size = 1024
+    for _ in range(2):
+        buf = ctypes.create_unicode_buffer(size)
+        n = int(k32.GetFinalPathNameByHandleW(handle, buf, size, 0))
+        if n == 0:
+            return False
+        if n < size:
+            final_raw = buf.value[:n]
+            break
+        size = n + 1
+    else:
+        return False
+    if final_raw.upper().startswith("\\\\?\\UNC\\"):
+        return False
+    final_norm = final_raw[4:] if final_raw.startswith("\\\\?\\") else final_raw
+    expected_abs = os.path.abspath(str(inf_file))
+    long_buf = ctypes.create_unicode_buffer(max(1024, len(expected_abs) + 256))
+    n_long = int(k32.GetLongPathNameW(expected_abs, long_buf, len(long_buf)))
+    expected_norm = long_buf.value[:n_long] if 0 < n_long < len(long_buf) else expected_abs
+    return os.path.normcase(final_norm) == os.path.normcase(expected_norm)
+
+
+def _open_and_read_verified_inf(inf_file: pathlib.Path) -> bytes | None:
+    lstat_res = os.lstat(inf_file)
+    if (
+        _stat_is_reparse_or_symlink(lstat_res)
+        or not stat.S_ISREG(lstat_res.st_mode)
+        or lstat_res.st_size > _MAX_INF_BYTES
+    ):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(inf_file, flags)
+    fh: Any = None
+    try:
+        fst = os.fstat(fd)
+        same_dev = lstat_res.st_dev == 0 or fst.st_dev == 0 or fst.st_dev == lstat_res.st_dev
+        same_ino = lstat_res.st_ino == 0 or fst.st_ino == 0 or fst.st_ino == lstat_res.st_ino
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_size > _MAX_INF_BYTES
+            or not (same_dev and same_ino)
+            or not _win32_final_handle_matches(fd, inf_file)
+        ):
+            os.close(fd)
+            return None
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        if fh is None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        else:
+            fh.close()
+        raise
+    with fh:
+        raw: bytes = fh.read(_MAX_INF_BYTES + 1)
+    return None if len(raw) > _MAX_INF_BYTES else raw
 
 
 def _decode_inf_bytes(raw: bytes) -> str:
@@ -138,14 +271,14 @@ def _decode_inf_bytes(raw: bytes) -> str:
 
 
 def _read_inf_text(inf_file: pathlib.Path) -> str | None:
-    if _is_inf_symlink(inf_file):
+    if _has_unsafe_inf_ancestor(inf_file) or _is_inf_symlink(inf_file):
         return None
     try:
         if pathlib.Path.read_text is _ORIG_PATH_READ_TEXT:
-            with inf_file.open("rb") as fh:
-                raw = fh.read(_MAX_INF_BYTES + 1)
-            return None if len(raw) > _MAX_INF_BYTES else _decode_inf_bytes(raw)
-        if inf_file.stat().st_size > _MAX_INF_BYTES:
+            raw = _open_and_read_verified_inf(inf_file)
+            return None if raw is None else _decode_inf_bytes(raw)
+        lstat_res = os.lstat(inf_file)
+        if not stat.S_ISREG(lstat_res.st_mode) or lstat_res.st_size > _MAX_INF_BYTES:
             return None
         text = inf_file.read_text(encoding="utf-8", errors="ignore")
         if "\x00" in text:
@@ -161,6 +294,13 @@ def _read_inf_text(inf_file: pathlib.Path) -> str | None:
         return None
 
 
+def _extract_inf_driver_ver(inf_file: pathlib.Path) -> tuple[str, str] | None:
+    text = _read_inf_text(inf_file)
+    if text is not None and (match := _DRIVER_VER_RE.search(text)):
+        return match.group(1), match.group(2)
+    return None
+
+
 def _parse_driver_inf_version(image_path: str) -> tuple[str | None, str | None]:
     """Read DriverVer date & version from DriverStore .inf next to a .sys image path."""
     cleaned = _extract_service_executable(image_path)
@@ -170,15 +310,18 @@ def _parse_driver_inf_version(image_path: str) -> tuple[str | None, str | None]:
     ):
         return None, None
     sys_path = pathlib.Path(cleaned)
-    if sys_path.suffix.lower() != ".sys":
+    if sys_path.suffix.lower() != ".sys" or _has_unsafe_inf_ancestor(sys_path.parent):
         return None, None
     try:
-        if not sys_path.parent.exists():
+        if not stat.S_ISDIR(os.lstat(sys_path.parent).st_mode):
             return None, None
-        preferred = f"{sys_path.stem.lower()}.inf"
+        direct_inf = sys_path.with_suffix(".inf")
+        if (direct_ver := _extract_inf_driver_ver(direct_inf)) is not None:
+            return direct_ver
+        direct_name = direct_inf.name.lower()
         inf_files = sorted(
             itertools.islice(sys_path.parent.glob("*.inf"), _MAX_INF_FILES),
-            key=lambda p: (0 if p.name.lower() == preferred else 1, p.name.lower()),
+            key=lambda p: p.name.lower(),
         )
     except OSError as exc:
         logger.debug(
@@ -187,9 +330,10 @@ def _parse_driver_inf_version(image_path: str) -> tuple[str | None, str | None]:
         )
         return None, None
     for inf_file in inf_files:
-        text = _read_inf_text(inf_file)
-        if text is not None and (match := _DRIVER_VER_RE.search(text)):
-            return match.group(1), match.group(2)
+        if inf_file.name.lower() == direct_name:
+            continue
+        if (ver := _extract_inf_driver_ver(inf_file)) is not None:
+            return ver
     return None, None
 
 
@@ -238,19 +382,53 @@ def _is_valid_win_handle(handle: Any) -> bool:
     return int(handle) not in (-1, _INVALID_HANDLE_VALUE)
 
 
+def _udp_fallback_bind_available(port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    if not getattr(socket, "has_ipv6", False):
+        return True
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock6:
+            if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock6.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock6.bind(("::1", port))
+    except OSError as exc:
+        unsupported = {errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT}
+        return exc.errno in unsupported
+    return True
+
+
 class WindowsSystemProbe:
     """Real read-only Windows system probe (no elevation, no driver/service changes)."""
 
     def __init__(self) -> None:
-        self._last_tcp_probe_failed: bool = False
+        self._tls = threading.local()
+
+    @property
+    def _last_tcp_probe_failed(self) -> bool:
+        return bool(getattr(self._tls, "last_tcp_probe_failed", False))
+
+    @_last_tcp_probe_failed.setter
+    def _last_tcp_probe_failed(self, value: bool) -> None:
+        self._tls.last_tcp_probe_failed = bool(value)
 
     def get_os_build(self) -> int:
         return get_windows_build_number()
 
-    def is_tcp_port_listening(self, port: int) -> bool:
+    def probe_tcp_port_listening(self, port: int) -> bool | None:
         """Passively check Windows TCP listener table via GetExtendedTcpTable (zero connect)."""
         self._last_tcp_probe_failed = False
-        if isinstance(port, bool) or not (1 <= port <= 65535) or sys.platform != "win32":
+        if (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not (1 <= port <= 65535)
+            or sys.platform != "win32"
+        ):
             return False
         any_failed = False
         use_try = _query_windows_tcp_listener_ports is _ORIG_QUERY_TCP_PORTS
@@ -268,13 +446,22 @@ class WindowsSystemProbe:
         except (OSError, AttributeError) as exc:
             self._last_tcp_probe_failed = True
             logger.debug("GetExtendedTcpTable lookup failed: %s", _scrub_pii_text(str(exc)))
-            return False
+            return None
         self._last_tcp_probe_failed = any_failed
-        return False
+        return None if any_failed else False
+
+    def is_tcp_port_listening(self, port: int) -> bool:
+        """Passively check Windows TCP listener table via GetExtendedTcpTable (zero connect)."""
+        return bool(self.probe_tcp_port_listening(port))
 
     def is_udp_port_available(self, port: int) -> bool:
-        """Passively check 127.0.0.1/0.0.0.0 UDP occupancy via GetExtendedUdpTable on Win32."""
-        if isinstance(port, bool) or not (1 <= port <= 65535) or port == RUDESKTOP_DEFAULT_PORT:
+        """Passively check IPv4+IPv6 loopback UDP occupancy via GetExtendedUdpTable on Win32."""
+        if (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not (1 <= port <= 65535)
+            or port == RUDESKTOP_DEFAULT_PORT
+        ):
             return False
         if sys.platform == "win32":
             try:
@@ -284,14 +471,7 @@ class WindowsSystemProbe:
                 bound_ports = None
             if bound_ports is not None:
                 return port not in bound_ports
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                sock.bind(("127.0.0.1", port))
-                return True
-        except OSError:
-            return False
+        return _udp_fallback_bind_available(port)
 
     def query_service(self, name: str) -> ServiceRecord:
         if (
@@ -676,7 +856,12 @@ def _check_dsx_udp_port(
             summary="Локальный DSX UDP-сервер отключён (--udp-port 0).",
             details={"udp_port": 0, "available": False, "owned_by_self": False},
         )
-    if own_dsx_port is not None and own_dsx_port == udp_port:
+    valid_own_port = (
+        own_dsx_port is not None
+        and not isinstance(own_dsx_port, bool)
+        and isinstance(own_dsx_port, int)
+    )
+    if valid_own_port and own_dsx_port == udp_port:
         return DiagnosticItem(
             code="DSX_UDP_PORT", title=f"Порт DSX UDP {udp_port}", level="ok",
             summary=f"Локальный UDP 127.0.0.1:{udp_port} активен и занят этим экземпляром Bridge.",
@@ -714,7 +899,8 @@ def run_diagnostics(
     *,
     dsx_udp_port: int = DSX_DEFAULT_UDP_PORT,
     own_dsx_port: int | None = None,
-    conflict_probe: ConflictProbe | None = None,
+    conflict_probe: BaseConflictProbe | None = None,
+    catalog_games: Sequence[Any] | None = None,
     dongle_telemetry: Any | None = None,
 ) -> DiagnosticReport:
     """Run all non-destructive read-only environment checks and return a DiagnosticReport."""
@@ -748,5 +934,11 @@ def run_diagnostics(
         ),
     ]
     if conflict_probe is not None or probe is None:
-        items.extend(run_conflict_checks(conflict_probe, dongle_telemetry=dongle_telemetry))
+        items.extend(
+            run_conflict_checks(
+                conflict_probe,
+                catalog_games=catalog_games,
+                dongle_telemetry=dongle_telemetry,
+            )
+        )
     return DiagnosticReport(os_build=os_build, recommended_usbip_port=rec_port, items=tuple(items))

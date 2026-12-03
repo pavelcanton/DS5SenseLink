@@ -120,7 +120,8 @@ def parse_forza_packet(data: _BytesLike) -> TelemetryFrame | None:
             view, dash_base
         )
         speed_kmh = max(0.0, finite_float(speed_ms) * 3.6)
-        throttle, brake, handbrake, gear = accel_b / 255.0, brake_b / 255.0, hb_b > 20, int(gear_b)
+        throttle, brake, handbrake = accel_b / 255.0, brake_b / 255.0, hb_b > 20
+        gear = -1 if gear_b == 0 else (0 if gear_b == 11 else int(gear_b))
     rpm = max(0.0, finite_float(cur_rpm))
     raw_max = finite_float(max_rpm, 8000.0)
     safe_max_rpm = raw_max if raw_max > 100.0 else 8000.0

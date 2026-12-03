@@ -9,7 +9,7 @@ import os
 import pathlib
 import re
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 _QUOTED_PATH_PREFIX = (
@@ -105,8 +105,8 @@ _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
 )
 _COMPACT_MAC_RE = re.compile(
-    r"(?<![A-Za-z0-9])mac(?:[\s_-]?address)?\s*[:=#]\s*"
-    r"['\"]?(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})['\"]?(?![0-9A-Fa-f])",
+    r"""(?<![A-Za-z0-9_])(?:[A-Za-z0-9_-]+[_-])?mac(?:[\s_-]?address)?["']?\s*[:=#]\s*"""
+    r"""['"]?(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})['"]?(?![0-9A-Fa-f])""",
     re.IGNORECASE,
 )
 _INLINE_MAC_RE = re.compile(
@@ -117,13 +117,16 @@ _DOT_MAC_RE = re.compile(
     r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
 _URL_CREDS_RE = re.compile(
-    r"(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/@:]+:[^\s/@]+)@"
+    r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#"'>)}\],;]+)@"""
 )
 _AUTH_HEADER_RE = re.compile(
-    r"""(?P<prefix>\bAuthorization(?P<kq>["']?)\s*:\s*)"""
-    r"""(?:(?P<dq>")(?:Basic|Bearer|Token)[ \t]+[^"\r\n]+"|"""
-    r"""(?P<sq>')(?:Basic|Bearer|Token)[ \t]+[^'\r\n]+'|"""
-    r"""(?:Basic|Bearer|Token)[ \t]+[^\s,;)"'}]+)""",
+    r"""(?P<prefix>\b(?:Proxy-)?Authorization(?P<kq>["']?)\s*[:=]\s*)"""
+    r"""(?:(?P<dq>")(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"""
+    r"""(?P<sq>')(?P<sqval>(?:\\.|[^'\\\r\n])+)'|"""
+    r"""(?P<uqval>(?:Digest|AWS4-HMAC-SHA256|OAuth|HOBA|Mutual|Negotiate|NTLM"""
+    r"""|SCRAM-[A-Za-z0-9-]+|VAPID)[ \t]+[^\r\n}]+"""
+    r"""|[A-Za-z0-9_.-]+[ \t]+[^\s,;)"'}]+"""
+    r"""|[^\s,;)"'}]+))""",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"'\}]+", re.IGNORECASE)
@@ -132,17 +135,23 @@ _KNOWN_TOKEN_RE = re.compile(
     r"(?![A-Za-z0-9_-])"
 )
 _KV_SECRET_RE = re.compile(
-    r"""(?P<prefix>\b(?:serial|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"""
-    r"""|client[_-]?secret|private[_-]?key|token|password|passwd|secret)"""
-    r"""(?P<kq>["']?)\s*[:=]\s*)"""
-    r"""(?:"(?P<dqval>[^"\r\n]+)"|'(?P<sqval>[^'\r\n]+)'|(?P<uqval>[^\s,;)"'&}]+))""",
+    r"""(?P<prefix>(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:"""
+    r"""serial|api[_-]?key|token|password|passwd|secret|private[_-]?key|cookie|credential"""
+    r""")[A-Za-z0-9_-]*(?P<kq>["']?)\s*[:=]\s*)"""
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'|(?P<uqval>[^\s,;)"'&}]+))""",
     re.IGNORECASE,
 )
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
     {"n/a", "none", "<redacted>", "[redacted]", "redacted"}
 )
 _BTH_HWID_RE = re.compile(
-    r"\bBTH(?:ENUM|LE(?:DEVICE)?)(?:\\\\|[\\#])[^\s,;)\"']+",
+    r"\bBTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?(?:\\\\|[\\#])[^\s,;)\"']+",
+    re.IGNORECASE,
+)
+_BT_HID_HWID_RE = re.compile(
+    r"(?:\{\d{1,6}\}\.)?\bHID(?:\\\\|[\\#])"
+    r"(?:\{[0-9A-Fa-f-]{36}\}|BTH[^\s\\/#,;)\"']*|VID&[0-9A-Fa-f]{4,8}_PID&[0-9A-Fa-f]{4})"
+    r"[^\s,;)\"']*",
     re.IGNORECASE,
 )
 _USB_HWID_RE = re.compile(
@@ -167,6 +176,9 @@ _PRIVATE_IPV4_RE = re.compile(
     r"(?<![0-9.])((?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}"
     r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}))"
     r"(?::\d{1,5}(?![0-9]))?(?![0-9]|\.\d)"
+)
+_CLI_ARG_START_RE = re.compile(
+    r"\s+(?:--?[A-Za-z0-9?]|/[A-Za-z0-9?]|[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\/]|\\\\)"
 )
 _UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re.IGNORECASE)
 
@@ -335,6 +347,8 @@ _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "private_key",
     "private-key",
     "authorization",
+    "cookie",
+    "credential",
 )
 _MAX_SCRUB_DEPTH = 32
 
@@ -387,10 +401,19 @@ def _scrub_home_dir(text: str) -> str:
 
 def _scrub_auth_header_repl(match: re.Match[str]) -> str:
     prefix = match.group("prefix")
-    if match.group("dq") is not None:
+    dqval = match.group("dqval")
+    if dqval is not None:
+        if dqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+            return match.group(0)
         return f'{prefix}"[REDACTED]"'
-    if match.group("sq") is not None:
+    sqval = match.group("sqval")
+    if sqval is not None:
+        if sqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+            return match.group(0)
         return f"{prefix}'[REDACTED]'"
+    uqval = match.group("uqval")
+    if uqval is not None and uqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+        return match.group(0)
     return f"{prefix}[REDACTED]"
 
 
@@ -467,6 +490,7 @@ def _scrub_pii_text(text: str) -> str:
     cleaned = _scrub_home_dir(cleaned)
     cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
     cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
+    cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
     cleaned = _USB_HWID_RE.sub(r"\1\\\2\\<redacted>", cleaned)
     cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
     cleaned = _IPV6_CANDIDATE_RE.sub(_scrub_ipv6_repl, cleaned)
@@ -513,7 +537,7 @@ def _scrub_container(
     if obj_id in seen:
         return "[REDACTED]"
     next_seen = seen | {obj_id}
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {
             _scrub_pii_text(str(k)): _scrub_diag_value(
                 v, key=str(k), _depth=depth + 1, _seen=next_seen
@@ -540,11 +564,11 @@ def _scrub_diag_value(
             else str(raw_path)
         )
         return _scrub_scalar_text(text_path, key=key)
-    if isinstance(value, (bytes, bytearray)):
+    if isinstance(value, (bytes, bytearray, memoryview)):
         return _scrub_scalar_text(bytes(value).decode("utf-8", errors="replace"), key=key)
     if isinstance(value, str):
         return _scrub_scalar_text(value, key=key)
-    if isinstance(value, (dict, list, tuple, set, frozenset)):
+    if isinstance(value, (Mapping, list, tuple, set, frozenset)):
         return _scrub_container(value, key=key, depth=_depth, seen=_seen)
     return value
 
@@ -553,8 +577,19 @@ def _extract_unquoted_exe(text: str) -> str:
     stripped = text.strip()
     if not stripped:
         return ""
-    ext_match = _UNQUOTED_EXE_RE.match(stripped)
-    return ext_match.group(1).strip() if ext_match else stripped.split(None, 1)[0]
+    arg_match = _CLI_ARG_START_RE.search(stripped)
+    head = stripped[: arg_match.start()].strip() if arg_match is not None else stripped
+    if not head:
+        return ""
+    ext_match = _UNQUOTED_EXE_RE.match(head)
+    if ext_match is not None:
+        return ext_match.group(1).strip()
+    sep_idx = max(head.rfind("\\"), head.rfind("/"))
+    if sep_idx >= 0:
+        tail = head[sep_idx + 1 :].strip()
+        first_tok = tail.split(None, 1)[0] if tail else ""
+        return (head[: sep_idx + 1] + first_tok).strip()
+    return head.split(None, 1)[0]
 
 
 def _normalize_service_exe_prefix(exe: str) -> str:

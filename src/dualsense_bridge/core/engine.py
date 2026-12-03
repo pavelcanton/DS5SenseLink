@@ -176,25 +176,17 @@ class DualSenseWorkbenchEngine(
         tx, mode, is_mock = self._tx_context()
         self._audio.notify_live_haptics_transport(
             self._live_haptics, tx, connection_mode=mode, is_mock=is_mock)
-    def disarm_for_suspend(self) -> bool:
-        """Thread-safely disarm adaptive triggers (0x05) under _flush_lock on PC suspend."""
-        with self._flush_lock:
-            tx = self._transport
-            if not getattr(tx, "is_connected", False) or self._policy.yield_active:
-                return False
-            off = TriggerEffect(mode="off")
-            with contextlib.suppress(OSError, RuntimeError):
-                tx.send_output(OutputCommand(left_trigger=off, right_trigger=off))
-                return True
-        return False
+    def disarm_for_suspend(self) -> bool: return _power_events.disarm_engine_for_suspend(self)
     def _swap_transport(self, new_transport: ControllerTransport) -> ControllerTransport:
         self._audio.cancel_active_burst()
         with self._flush_lock:
             old_transport, self._transport = self._transport, new_transport
             self._last_sent_command, self._motors_active = None, False
+            self._last_headphones_connected = None
             self._last_raw_tx, self._latest_input = b"", InputState()
             self._last_input_rx_monotonic = None
             self._snapshot_cache.invalidate_device()
+        _power_events.reset_live_headphones(self._live_haptics)
         self._on_fw2_transport_reset(new_transport)
         return old_transport
     async def _try_hotplug_reconnect(self, **kw: Any) -> bool:
@@ -279,7 +271,14 @@ class DualSenseWorkbenchEngine(
             yield_active=yield_active, is_mock=isinstance(tx, MockDualSenseTransport),
             mac_address=tx.device_info.mac_address, now=now, expected_gen=expected_gen)
         _power_events.handle_engine_fw2_side_effects(self, tx, inp, eff)
-        return rt_hit or eff.needs_flush
+        a2t_rel = not yield_active and self._audio.a2t_hold.should_flush_release(inp.l2, inp.r2)
+        return rt_hit or eff.needs_flush or a2t_rel
+    def _apply_output_overlays(
+        self, cmd: OutputCommand, *, active_source: str = "DEFAULT"
+    ) -> OutputCommand:
+        base = super()._apply_output_overlays(cmd, active_source=active_source)
+        return self._audio.a2t_hold.apply_hold(
+            base, active_source=active_source, yield_active=self._policy.yield_active)
     def _read_transport_for_step(self) -> tuple[ControllerTransport, InputState | None]:
         tx = self._transport
         is_mock = isinstance(tx, MockDualSenseTransport)
@@ -309,12 +308,15 @@ class DualSenseWorkbenchEngine(
         changed, needs_mute = self._poll_game_and_auto_follow(
             now=now, poll_game=poll_game, defer_speaker_mute=defer_speaker_mute)
         li = self._latest_input
+        self._poll_easy_pending_no_flush(now=now)
         a2t_fired = self._audio.feed_live_audio_trigger(
             self._arbiter, self._live_haptics.get_status(),
             connection_mode=self.effective_connection_mode, yield_active=self._policy.yield_active,
             now=now, is_yielding=self._policy.is_yielding, policy_lock=self._policy.lock,
             l2=li.l2, r2=li.r2)
         resolved = self._arbiter.resolve(now=now)
+        a2t_rel = self._audio.a2t_hold.sync_gate(
+            resolved.active_layers, l2=li.l2, r2=li.r2, yield_active=self._policy.yield_active)
         eff_cmd = self._apply_output_overlays(
             resolved.command, active_source=resolved.active_source)
         self._step_resolved = replace(resolved, command=eff_cmd)
@@ -323,7 +325,7 @@ class DualSenseWorkbenchEngine(
                 resolved, eff_cmd, yield_active=self._policy.yield_active, now=now)
         with self._flush_lock:
             last_cmd = self._last_sent_command
-        return (changed or a2t_fired or fw2_flush
+        return (changed or a2t_fired or a2t_rel or fw2_flush
                 or (last_cmd is not None and eff_cmd != last_cmd), needs_mute)
     def _consume_step_resolved(self) -> _ResArb | None:
         res, self._step_resolved = self._step_resolved, None
@@ -367,11 +369,15 @@ class DualSenseWorkbenchEngine(
         if self._policy.yield_active:
             self._record_yield_wiretap(now=clean_now)
             return b""
+        self._poll_easy_pending_no_flush(now=clean_now)
         with self._flush_lock:
             if self._policy.yield_active:
                 self._record_yield_wiretap(now=clean_now)
                 return b""
             resolved = self._arbiter.resolve(now=clean_now)
+            self._audio.a2t_hold.sync_gate(
+                resolved.active_layers, l2=self._latest_input.l2, r2=self._latest_input.r2,
+                yield_active=self._policy.yield_active)
             eff_cmd = self._apply_output_overlays(
                 resolved.command, active_source=resolved.active_source)
             wire_cmd = (
@@ -430,9 +436,8 @@ class DualSenseWorkbenchEngine(
     ) -> bytes:
         ts = _yield_policy.validate_now(now)
         self._arbiter.update_layer(
-            "MANUAL_LAB", command, label=label, explicit_led_brightness=explicit_led_brightness,
-            now=ts,
-        )
+            "MANUAL_LAB", command, label=label,
+            explicit_led_brightness=explicit_led_brightness, now=ts)
         return self.flush_output(now=ts, note=label)
     def clear_manual_override(self, *, now: float | None = None) -> bytes:
         ts = _yield_policy.validate_now(now)
@@ -445,8 +450,7 @@ class DualSenseWorkbenchEngine(
         ttl, ts = _yield_policy.validate_ttl(ttl_seconds), _yield_policy.validate_now(now)
         self._arbiter.update_layer(
             "MOD_UDP", command, label=label, ttl_seconds=ttl,
-            explicit_led_brightness=explicit_led_brightness, now=ts,
-        )
+            explicit_led_brightness=explicit_led_brightness, now=ts)
         return self.flush_output(now=ts, note=label)
     def reset_mod_override(self, *, now: float | None = None) -> bytes:
         ts = _yield_policy.validate_now(now)
@@ -456,8 +460,7 @@ class DualSenseWorkbenchEngine(
         ts, profile = _yield_policy.validate_now(now), self._profiles.get(profile_id)
         with self._policy.lock:
             self._arbiter.select_default_profile(
-                profile.to_output_command(), label=profile.id, now=ts
-            )
+                profile.to_output_command(), label=profile.id, now=ts)
             self._default_profile_id = profile.id
             self._fw3.sync_primary_slot_profile(profile.id)
             self._sync_profile_haptics_dsp(profile)
@@ -470,11 +473,6 @@ class DualSenseWorkbenchEngine(
         if self._policy.set_auto_profile_enabled(enabled):
             self._restore_default_profile_haptics_dsp()
             self._flush_output_safe(note="auto_profile_disabled")
-    def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig:
-        self._haptics_baseline = None
-        updated = self._audio.update_haptics_config(config)
-        self._live_haptics.update_config(updated)
-        return updated
     def start_live_haptics(
         self, sink_mode: _live_stream.LiveSinkMode = "auto", *, _auto: bool = False
     ) -> _live_stream.LiveHapticsStatus:
@@ -553,9 +551,11 @@ class DualSenseWorkbenchEngine(
         return self._audio.get_audio_trigger_status(
             connection_mode=self.effective_connection_mode, now=now)
     def update_audio_trigger_config(self, patch: _Dict, *, now: float | None = None) -> _Dict:
+        li = self._latest_input
         return self._audio.update_audio_trigger_layer(
             self._arbiter, patch, connection_mode=self.effective_connection_mode,
-            flush_cb=lambda note: self._flush_output_safe(now=now, note=note), now=now)
+            flush_cb=lambda note: self._flush_output_safe(now=now, note=note), now=now,
+            policy_lock=self._policy.lock, l2=li.l2, r2=li.r2)
     def evaluate_audio_trigger_sample(
         self, rms: float, peak: float, *, now: float | None = None,
         l2: int | None = None, r2: int | None = None,
@@ -673,7 +673,6 @@ class DualSenseWorkbenchEngine(
             trigger_detents=self._fw3.get_trigger_detents_status(),
             wiretap=self._fw3.get_wiretap_status(), multi_pad=self._fw3.get_multi_pad_status(),
             reactive_triggers=self._reactive_triggers.get_status(),
-            ds5_dongle=(
-                ds.to_public_dict()
-                if (ds := getattr(tx, "ds5_dongle_snapshot", None)) is not None else None),
+            ds5_dongle=(ds.to_public_dict()
+                        if (ds := getattr(tx, "ds5_dongle_snapshot", None)) is not None else None),
             dock_sleep_active=self._fw2.dock_sleep_active, _trusted_blocks=True)

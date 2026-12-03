@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from dualsense_bridge.protocol.constants import LedBrightness
@@ -145,9 +145,7 @@ class PowerGuardianConfig:
             "eco_motor_power_reduction": self.eco_motor_power_reduction,
             "battery_fuel_bar_enabled": self.battery_fuel_bar_enabled,
             "auto_bt_disconnect_minutes": self.auto_bt_disconnect_minutes,
-            "low_battery_heartbeat_enabled": self.low_battery_heartbeat_enabled,
-        }
-
+            "low_battery_heartbeat_enabled": self.low_battery_heartbeat_enabled}
     def with_patch(self, patch: Mapping[str, Any]) -> PowerGuardianConfig:
         if not isinstance(patch, Mapping):
             raise ValueError("patch must be a mapping")
@@ -155,12 +153,9 @@ class PowerGuardianConfig:
         if unknown:
             raise ValueError(f"Unknown power_guardian config field(s): {', '.join(unknown)}")
         return PowerGuardianConfig(**{**self.to_dict(), **patch})
-
-
 @dataclass(frozen=True, slots=True)
 class PowerGuardianDecision:
     """Single evaluation output from PowerGuardian."""
-
     idle_seconds: float
     user_active: bool
     disarm_triggers: bool
@@ -172,7 +167,6 @@ class PowerGuardianDecision:
     battery_percent: int
     battery_status: BatteryStatus
     low_battery_heartbeat_tier: int | None = None
-
     def to_dict(self) -> dict[str, Any]:
         lb = self.led_brightness
         return {
@@ -183,8 +177,7 @@ class PowerGuardianDecision:
             "player_leds_fuel_bar": self.player_leds_fuel_bar,
             "should_disconnect_bt": self.should_disconnect_bt,
             "battery_percent": self.battery_percent, "battery_status": self.battery_status,
-            "low_battery_heartbeat_tier": self.low_battery_heartbeat_tier,
-        }
+            "low_battery_heartbeat_tier": self.low_battery_heartbeat_tier}
 
 
 _Anchor = tuple[
@@ -241,9 +234,13 @@ class PowerGuardian:
             if not new.enabled or new.auto_bt_disconnect_minutes != old.auto_bt_disconnect_minutes:
                 self._bt_disconnect_emitted = False
             if not new.enabled:
-                self._anchor = self._last_activity_ts = None
+                self._anchor = self._last_activity_ts = self._last_decision = None
+                self._hb_10 = self._hb_5 = False
             if not new.enabled or not new.auto_eco_throttle_enabled:
                 self._eco_active = False
+                if (d := self._last_decision) is not None and d.eco_active:
+                    self._last_decision = replace(
+                        d, eco_active=False, motor_power_reduction=None, led_brightness=None)
             return self._status_locked()
     def _update_idle_locked(self, state: InputState, ts: float) -> tuple[bool, float]:
         if self._anchor is None or self._last_activity_ts is None:

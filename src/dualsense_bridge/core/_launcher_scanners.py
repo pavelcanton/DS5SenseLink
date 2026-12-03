@@ -22,6 +22,7 @@ from dualsense_bridge.core._scan_policy import (
     _MAX_LAYOUT_SCAN_DIRS,
     _extract_leaf_label,
     _extract_safe_exe_basename,
+    _find_all_safe_exes_in_dir,
     _find_safe_exe_in_dir,
     _has_control_chars,
     _iter_hklm_subkey_names,
@@ -162,23 +163,40 @@ def _find_matching_exe(install_dir: pathlib.Path, exe_names: tuple[str, ...]) ->
     return None
 
 
+def _scan_dir_for_catalog_exes(
+    install_dir: pathlib.Path,
+    by_exe: dict[str, GameMetadata],
+    seen_ids: set[str] | None = None,
+) -> list[tuple[GameMetadata, str]]:
+    """Scan bounded install_dir layouts via os.scandir, returning all unseen catalog matches."""
+    is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
+    if is_sym(install_dir):
+        return []
+    matches: list[tuple[GameMetadata, str]] = []
+    local_seen: set[str] = set()
+    for layout in _SAFE_SUBPATH_LAYOUTS:
+        for leaf_dir in _resolve_safe_layout_dirs(install_dir, layout):
+            for hit in _find_all_safe_exes_in_dir(leaf_dir, by_exe):
+                low = hit.name.lower()
+                game = by_exe[low]
+                if game.game_id in local_seen or (
+                    seen_ids is not None and game.game_id in seen_ids
+                ):
+                    continue
+                local_seen.add(game.game_id)
+                canonical = next((e for e in game.exe_names if e.lower() == low), hit.name)
+                matches.append((game, canonical))
+    return matches
+
+
 def _scan_dir_for_catalog_exe(
     install_dir: pathlib.Path,
     by_exe: dict[str, GameMetadata],
+    seen_ids: set[str] | None = None,
 ) -> tuple[GameMetadata, str] | None:
-    """Scan bounded install_dir layouts via os.scandir, skipping reparse dirs before descent."""
-    is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
-    if is_sym(install_dir):
-        return None
-    for layout in _SAFE_SUBPATH_LAYOUTS:
-        for leaf_dir in _resolve_safe_layout_dirs(install_dir, layout):
-            hit = _find_safe_exe_in_dir(leaf_dir, by_exe)
-            if hit is not None:
-                low = hit.name.lower()
-                game = by_exe[low]
-                canonical = next((e for e in game.exe_names if e.lower() == low), hit.name)
-                return game, canonical
-    return None
+    """Scan bounded install_dir layouts via os.scandir, returning first unseen catalog match."""
+    matches = _scan_dir_for_catalog_exes(install_dir, by_exe, seen_ids=seen_ids)
+    return matches[0] if matches else None
 
 
 def _discover_steam_roots() -> list[pathlib.Path]:
@@ -394,16 +412,15 @@ def _scan_steam_common_fallback(
         return []
     found: list[InstalledGame] = []
     for child in sorted(_list_safe_child_dirs(common_root, "*", limit=_MAX_LAYOUT_SCAN_DIRS)):
-        hit = _scan_dir_for_catalog_exe(child, by_exe)
-        if hit is None:
-            continue
-        game, exe_found = hit
-        if game.game_id in seen_ids:
-            continue
-        seen_ids.add(game.game_id)
-        found.append(
-            _make_installed_game(game, launcher="steam", install_dir=child, exe_found=exe_found)
-        )
+        for game, exe_found in _scan_dir_for_catalog_exes(child, by_exe, seen_ids=seen_ids):
+            if game.game_id in seen_ids:
+                continue
+            seen_ids.add(game.game_id)
+            found.append(
+                _make_installed_game(
+                    game, launcher="steam", install_dir=child, exe_found=exe_found
+                )
+            )
     return found
 
 
@@ -473,10 +490,12 @@ def _parse_epic_item(
         return None
     game = by_exe.get(launch_exe)
     exe_found: str | None = None
-    if game is None:
-        hit = _scan_dir_for_catalog_exe(loc_path, by_exe)
+    if game is None or game.game_id in seen_ids:
+        hit = _scan_dir_for_catalog_exe(loc_path, by_exe, seen_ids=seen_ids)
         if hit is not None:
             game, exe_found = hit
+        else:
+            game = None
     else:
         canonical = next((e for e in game.exe_names if e.lower() == launch_exe), None)
         exe_found = _find_matching_exe(loc_path, game.exe_names) or canonical
@@ -619,6 +638,38 @@ def _parse_xbox_game_config_exes(xml_text: str) -> list[str]:
     return exes
 
 
+def _match_dir_all_catalog(
+    install_dir: pathlib.Path,
+    exe_hints: Sequence[str],
+    by_exe: dict[str, GameMetadata],
+    launcher: LauncherKind,
+    seen_ids: set[str],
+) -> list[InstalledGame]:
+    found: list[InstalledGame] = []
+    for hint in exe_hints:
+        matched = by_exe.get(hint.lower())
+        if matched is None or matched.game_id in seen_ids:
+            continue
+        seen_ids.add(matched.game_id)
+        canonical = next((e for e in matched.exe_names if e.lower() == hint.lower()), None)
+        exe_found = _find_matching_exe(install_dir, matched.exe_names) or canonical
+        found.append(
+            _make_installed_game(
+                matched, launcher=launcher, install_dir=install_dir, exe_found=exe_found
+            )
+        )
+    for game, exe_found in _scan_dir_for_catalog_exes(install_dir, by_exe, seen_ids=seen_ids):
+        if game.game_id in seen_ids:
+            continue
+        seen_ids.add(game.game_id)
+        found.append(
+            _make_installed_game(
+                game, launcher=launcher, install_dir=install_dir, exe_found=exe_found
+            )
+        )
+    return found
+
+
 def _match_dir_to_catalog(
     install_dir: pathlib.Path,
     exe_hints: Sequence[str],
@@ -630,13 +681,13 @@ def _match_dir_to_catalog(
     exe_found: str | None = None
     for hint in exe_hints:
         matched = by_exe.get(hint.lower())
-        if matched is not None:
+        if matched is not None and matched.game_id not in seen_ids:
             game = matched
             canonical = next((e for e in matched.exe_names if e.lower() == hint.lower()), None)
             exe_found = _find_matching_exe(install_dir, matched.exe_names) or canonical
             break
     if game is None:
-        hit = _scan_dir_for_catalog_exe(install_dir, by_exe)
+        hit = _scan_dir_for_catalog_exe(install_dir, by_exe, seen_ids=seen_ids)
         if hit is not None:
             game, exe_found = hit
     if game is None or game.game_id in seen_ids:
@@ -697,9 +748,7 @@ def scan_xbox_games(
                 cfg_exes = _parse_xbox_game_config_exes(_read_manifest_text(cfg_file))
         except (OSError, ValueError):
             cfg_exes = []
-        item = _match_dir_to_catalog(target_dir, cfg_exes, by_exe, "xbox", seen_ids)
-        if item is not None:
-            found.append(item)
+        found.extend(_match_dir_all_catalog(target_dir, cfg_exes, by_exe, "xbox", seen_ids))
     return found
 
 
@@ -753,9 +802,7 @@ def scan_gog_games(
         hints = _parse_gog_info_exes(safe_dir)
         if reg_exe is not None and reg_exe not in hints:
             hints.append(reg_exe)
-        item = _match_dir_to_catalog(safe_dir, hints, by_exe, "gog", seen_ids)
-        if item is not None:
-            found.append(item)
+        found.extend(_match_dir_all_catalog(safe_dir, hints, by_exe, "gog", seen_ids))
     return found
 
 
@@ -795,9 +842,7 @@ def _scan_dirs_as_launcher(
         safe_dir = _resolve_local_dir(str(raw_dir))
         if safe_dir is None:
             continue
-        item = _match_dir_to_catalog(safe_dir, (), by_exe, launcher, seen_ids)
-        if item is not None:
-            found.append(item)
+        found.extend(_match_dir_all_catalog(safe_dir, (), by_exe, launcher, seen_ids))
     return found
 
 
@@ -921,7 +966,5 @@ def scan_heroic_games(
                 continue
             exe_hint = _extract_safe_exe_basename(rec.get("executable"))
             hints = (exe_hint,) if exe_hint is not None else ()
-            item = _match_dir_to_catalog(safe_dir, hints, by_exe, "heroic", seen_ids)
-            if item is not None:
-                found.append(item)
+            found.extend(_match_dir_all_catalog(safe_dir, hints, by_exe, "heroic", seen_ids))
     return found

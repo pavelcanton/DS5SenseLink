@@ -446,7 +446,7 @@ class TestForzaTelemetryOracle:
         assert f_low.rpm == 0.0
         assert f_low.max_rpm >= 1000.0  # Safe non-zero floor
         assert f_low.speed_kmh == 0.0
-        assert f_low.gear == 0
+        assert f_low.gear == -1
 
         # RPM > maxRPM (over-revving) and throttle wheelspin TC detection
         f_overrev = parse_forza_packet(
@@ -1712,9 +1712,9 @@ class TestWave2ModelsAndParsersHardOracles:
         assert smooth_cmd.motor_left == 0 and smooth_cmd.motor_right == 0
 
         usb = build_usb_output_report(smooth_cmd)
-        assert (usb[1] & 0x03) == 0x03  # valid_flag0 explicitly sends motor-stop
+        assert (usb[1] & 0x03) == 0x00  # idle motors clear emulated rumble to restore audio
         assert usb[3] == 0 and usb[4] == 0
-        assert (usb[39] & 0x04) == 0x04  # valid_flag2 preserves audio haptics
+        assert (usb[39] & 0x04) == 0x00  # valid_flag2 cleared on idle motors
 
         base_rumble = OutputCommand(motor_left=150, motor_right=120, enable_rumble=True)
         merged = merge_output_commands(base_rumble, smooth_cmd)
