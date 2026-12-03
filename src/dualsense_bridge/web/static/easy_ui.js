@@ -36,7 +36,7 @@
     mode: "simple", theme: "dark", themePref: "dark", preset: "auto", triggerStrength: 80, hapticsStrength: 80,
     autoAdjust: true, autostart: false, autostartMeta: null, chordsEnabled: false, couchNavEnabled: false,
     customProOverride: false, restoredPreset: "", prevDongleKind: "", postFlashReassure: false,
-    demoActive: false, proDemoActive: false, demoL2: 0, demoR2: 0, demoButtons0: 0, demoButtons1: 0,
+    demoActive: false, proDemoActive: false, mockModeInFlight: 0, demoL2: 0, demoR2: 0, demoButtons0: 0, demoButtons1: 0,
     connected: false, isMock: false, dongle: { connection_kind: "none" }, dongleCheckedAt: "",
     conflicts: { status: "ok", count: 0, items: [] }, loadedEasyOnce: false,
     statusInFlight: false, statusTimer: null, lastSnapSig: null,
@@ -47,7 +47,7 @@
 
   function isProStandbyNoHw(snap) {
     if (snap && snap.connected !== false && !snap.is_mock && state.proDemoActive) state.proDemoActive = false;
-    return Boolean(snap && snap.is_mock && snap.explicit_mock === false && !state.proDemoActive);
+    return Boolean(snap && snap.is_mock && !state.proDemoActive && (state.mockModeInFlight > 0 || snap.explicit_mock === false));
   }
   function maskStandbySnapshot(snap) {
     if (!snap || typeof snap !== "object") return snap;
@@ -166,13 +166,25 @@
     const btn = $("pro-btn-enable-mock"), exitBar = $("pro-mock-exit-bar");
     const standby = isProStandbyNoHw(snap);
     if (btn) btn.classList.toggle("hidden", !standby);
-    if (exitBar) exitBar.classList.toggle("hidden", !(snap && snap.is_mock && (snap.explicit_mock === true || state.proDemoActive)));
+    if (exitBar) exitBar.classList.toggle("hidden", !(snap && snap.is_mock && !standby));
   }
   function setMockModeUnified(enabled, source) {
-    state.demoActive = enabled && source === "simple";
-    state.proDemoActive = enabled;
-    if (state.isMock && api() && typeof api().apiJson === "function") {
-      api().apiJson("/api/mock/mode", "POST", { enabled: Boolean(enabled) }).catch(() => {});
+    const on = Boolean(enabled), a = api();
+    const getSnap = () => (a && typeof a.getLastSnapshot === "function" ? a.getLastSnapshot() : null);
+    state.demoActive = on && source === "simple";
+    state.proDemoActive = on;
+    const cur = getSnap();
+    if (cur && cur.is_mock) cur.explicit_mock = on;
+    if (state.isMock && a && typeof a.apiJson === "function") {
+      state.mockModeInFlight += 1;
+      a.apiJson("/api/mock/mode", "POST", { enabled: on })
+        .then((res) => { const s = getSnap(); if (s && s.is_mock) s.explicit_mock = res && typeof res.explicit_mock === "boolean" ? res.explicit_mock : on; })
+        .catch(() => {})
+        .finally(() => {
+          state.mockModeInFlight = Math.max(0, state.mockModeInFlight - 1);
+          const s = getSnap(); if (s) renderHeroFromSnapshot(s);
+          if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot();
+        });
     }
     if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot();
   }
@@ -372,8 +384,8 @@
     const connected = snap.connected !== false;
     state.connected = connected; state.isMock = Boolean(snap.is_mock);
     const realConnected = connected && !state.isMock;
-    if (realConnected && state.demoActive) state.demoActive = false;
-    else if (state.isMock && snap.explicit_mock === true) state.demoActive = true;
+    if (realConnected) state.demoActive = false;
+    else if (state.isMock && !state.mockModeInFlight && typeof snap.explicit_mock === "boolean") state.demoActive = snap.explicit_mock;
     if (state.mode !== "simple") return;
     const showLive = realConnected || state.demoActive;
     const wBox = $("easy-waiting-box"); if (wBox) wBox.classList.toggle("hidden", showLive);

@@ -818,6 +818,7 @@ def test_v064_court4b_regressions_vm() -> None:
     body = r"""
 const alerts = [], apiCalls = [], copied = [];
 let reloadHubCalls = 0, catalogCachedCalls = 0;
+let lastSnap = null, holdMockResolve = null;
 const docEl = mkNode("html");
 docEl.setAttribute("data-theme", "light");
 const doc = {
@@ -849,6 +850,11 @@ doc.body.append(tabAudio, btnDocMd, docList, proWrap);
 
 const apiJson = async (url, method = "GET", b = null) => {
   apiCalls.push({ url, method, body: b });
+  if (url === "/api/mock/mode") {
+    return await new Promise((resolve) => {
+      holdMockResolve = () => resolve({ ok: true, explicit_mock: Boolean(b && b.enabled) });
+    });
+  }
   if (url === "/api/doctor/export") {
     return { markdown: "# Doctor Zero-PII\n- OK", json: { ok: true } };
   }
@@ -908,7 +914,7 @@ const win = {
     }),
     syncCanvasDpr: (c) => c.getContext("2d"),
   },
-  DSB_API: { apiJson, showAlert, getLastSnapshot: () => null },
+  DSB_API: { apiJson, showAlert, getLastSnapshot: () => lastSnap },
 };
 const ctx = {
   window: win, document: doc,
@@ -1058,6 +1064,37 @@ const ctx = {
   byId.get("easy-btn-conflict-recheck").dispatch("click");
   await tick(); await tick();
   assert.ok(apiCalls.some((c) => c.url === "/api/easy/status?force_conflicts=1"));
+
+  // Judge 2 #540: #easy-demo-exit must exit Demo cleanly even if stale WS frames arrive in flight
+  const sendSnap = (explicitMock) => {
+    lastSnap = {
+      connected: true, is_mock: true, explicit_mock: explicitMock,
+      input: {}, output: {}, arbitration: {},
+    };
+    win.dispatchEvent({ type: "dsb:snapshot", detail: lastSnap });
+  };
+  sendSnap(false);
+  assert.ok(!byId.get("easy-waiting-box").classList.contains("hidden"));
+  byId.get("easy-btn-demo-mock").dispatch("click");
+  assert.ok(byId.get("easy-waiting-box").classList.contains("hidden"));
+  assert.ok(!byId.get("easy-demo-bar").classList.contains("hidden"));
+  if (holdMockResolve) { const r = holdMockResolve; holdMockResolve = null; r(); }
+  await tick(); await tick();
+  sendSnap(true);
+  assert.ok(byId.get("easy-waiting-box").classList.contains("hidden"));
+  byId.get("easy-demo-exit").dispatch("click");
+  assert.ok(!byId.get("easy-waiting-box").classList.contains("hidden"));
+  assert.ok(byId.get("easy-demo-bar").classList.contains("hidden"));
+  // Stale WS frame with explicit_mock: true arrives while POST /api/mock/mode is still in flight
+  sendSnap(true);
+  assert.ok(!byId.get("easy-waiting-box").classList.contains("hidden"));
+  assert.ok(byId.get("easy-demo-bar").classList.contains("hidden"));
+  if (holdMockResolve) { const r = holdMockResolve; holdMockResolve = null; r(); }
+  await tick(); await tick();
+  assert.ok(!byId.get("easy-waiting-box").classList.contains("hidden"));
+  sendSnap(false);
+  assert.ok(!byId.get("easy-waiting-box").classList.contains("hidden"));
+  assert.ok(byId.get("easy-demo-bar").classList.contains("hidden"));
 
   console.log(JSON.stringify({ ok: true }));
 })();
