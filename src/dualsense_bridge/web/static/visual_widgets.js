@@ -533,6 +533,48 @@
     ]);
   }
 
+  const DEFAULT_YIELD_GAMES = [
+    ["rdr2", "Red Dead Redemption 2 (OldKrab / Direct-HID)"],
+    ["control", "Control (Direct-HID мод)"],
+    ["dead_space_remake", "Dead Space Remake (Direct-HID)"],
+    ["doom_2016", "DOOM (2016) (Direct-HID)"],
+  ];
+  let lastYieldListKey = "";
+
+  function renderYieldGamesList(arb, resetKey = false) {
+    const host = $("conn-yield-list");
+    if (!host || !arb) return;
+    const enabledList = Array.isArray(arb.direct_hid_yield_games) ? arb.direct_hid_yield_games : [];
+    const enabledSet = new Set(enabledList);
+    const items = new Map(DEFAULT_YIELD_GAMES);
+    ((window.DSB && window.DSB.games) || []).forEach((g) => {
+      const gid = g && (g.game_id || g.id);
+      if (gid && (g.passthrough_mode === "direct_hid_mod_yield" || enabledSet.has(gid))) items.set(gid, g.title || gid);
+    });
+    enabledList.forEach((gid) => { if (!items.has(gid)) items.set(gid, gid); });
+    const key = Array.from(items.keys()).map((id) => `${id}:${enabledSet.has(id) ? 1 : 0}`).join("|");
+    if (!resetKey && key === lastYieldListKey) return;
+    lastYieldListKey = key;
+    const rdr2Chk = $("conn-rdr2-direct-yield");
+    const rdr2Label = rdr2Chk && rdr2Chk.closest ? rdr2Chk.closest("label") : null;
+    Array.from(host.querySelectorAll("[data-dynamic-yield]")).forEach((n) => n.remove());
+    items.forEach((title, gid) => {
+      if (gid === "rdr2" && rdr2Label) return;
+      const chk = el("input", { type: "checkbox", checked: enabledSet.has(gid) });
+      chk.addEventListener("change", async () => {
+        chk.disabled = true;
+        try {
+          await window.DSB.apiJson(`/api/easy/games/${encodeURIComponent(gid)}/yield`, "POST", { enabled: chk.checked });
+          window.DSB.showAlert(`Direct-HID Yield для «${title}» ${chk.checked ? "включён" : "выключен"}.`);
+        } catch (err) {
+          chk.checked = !chk.checked;
+          window.DSB.showAlert(err.message || String(err), "error");
+        } finally { chk.disabled = false; }
+      });
+      host.append(el("label", { className: "checkbox-row", "data-dynamic-yield": gid }, [chk, document.createTextNode(` ${title}`)]));
+    });
+  }
+
   window.addEventListener("dsb:tab-change", (evt) => {
     if (evt && evt.detail && evt.detail.tab === "audio") redrawAudioScopes();
   });
@@ -551,5 +593,6 @@
     pushA2tSample,
     redrawAudioScopes,
     buildObsUrlBuilder,
+    renderYieldGamesList,
   };
 })();

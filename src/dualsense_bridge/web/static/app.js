@@ -10,8 +10,14 @@ const LOOPBACK_MODE_LABELS = {
 const MOCK_THROTTLE_MS = 45;
 const WS_BASE_BACKOFF_MS = 500;
 const WS_MAX_BACKOFF_MS = 15000;
+const ALERT_INFO_TTL_MS = 4500;
 
 let csrfTokenPromise = null;
+let alertAutoTimer = null;
+let alertPaused = false;
+let alertCurrentKind = "info";
+let profilesReqCache = null;
+let modCatalogReqCache = null;
 let wsReconnectTimer = null;
 let wsReconnectAttempt = 0;
 let wsHasConnectedOnce = false;
@@ -54,22 +60,41 @@ function setAttr(el, name, value) {
   if (el.getAttribute(name) !== next) el.setAttribute(name, next);
 }
 
+function clearAlertTimer() {
+  if (alertAutoTimer !== null) { clearTimeout(alertAutoTimer); alertAutoTimer = null; }
+}
+
+function scheduleAlertAutoDismiss() {
+  clearAlertTimer();
+  if (alertCurrentKind !== "info" || alertPaused) return;
+  alertAutoTimer = setTimeout(() => { alertAutoTimer = null; dismissAlert(); }, ALERT_INFO_TTL_MS);
+}
+
 function dismissAlert() {
+  clearAlertTimer();
   const el = $("banner-alert");
   if (!el) return;
   const hadFocus = typeof el.contains === "function" && el.contains(document.activeElement);
   el.classList.add("hidden");
   setText($("banner-alert-text"), "");
-  const tgt = hadFocus ? ((typeof document.querySelector === "function" && document.querySelector('[role="tab"][aria-selected="true"]')) || $("main-content")) : null;
+  if (!hadFocus) return;
+  const tabEl = typeof document.querySelector === "function" ? document.querySelector('[role="tab"][aria-selected="true"]') : null;
+  const tgt = (tabEl && tabEl.offsetParent !== null) ? tabEl : ($("easy-mode-simple") && $("easy-mode-simple").offsetParent !== null ? $("easy-mode-simple") : $("main-content"));
   if (tgt && typeof tgt.focus === "function") tgt.focus();
 }
 
 function showAlert(message, kind = "info") {
   const el = $("banner-alert");
   if (!el) return;
+  const txt = kind === "error" && window.DSB_RU && typeof window.DSB_RU.translateError === "function"
+    ? window.DSB_RU.translateError(message) : String(message || "");
+  alertCurrentKind = kind;
   const cls = `alert ${kind === "error" ? "alert-error" : kind === "warn" ? "alert-warn" : ""}`.trim();
   setClass(el, cls);
-  setText($("banner-alert-text") || el, message);
+  setAttr(el, "role", kind === "error" ? "alert" : "status");
+  setAttr(el, "aria-live", kind === "error" ? "assertive" : "polite");
+  setText($("banner-alert-text") || el, txt);
+  if (kind === "info") scheduleAlertAutoDismiss(); else clearAlertTimer();
 }
 
 async function parseJsonResponse(resp) {
@@ -88,7 +113,14 @@ async function parseJsonResponse(resp) {
     throw new Error(`Invalid JSON response (HTTP ${resp.status})`);
   }
   if (!resp.ok || !payload || !payload.ok) {
-    throw new Error((payload && payload.error) || `HTTP ${resp.status}`);
+    const rawErr = (payload && payload.error) || `HTTP ${resp.status}`;
+    const errCode = (payload && payload.error_code) || "";
+    const msg = window.DSB_RU && typeof window.DSB_RU.translateError === "function"
+      ? window.DSB_RU.translateError(rawErr, errCode) : rawErr;
+    const err = new Error(msg);
+    err.errorCode = errCode;
+    err.status = resp.status;
+    throw err;
   }
   return payload;
 }
@@ -145,21 +177,49 @@ async function apiJson(url, method = "GET", body = null) {
   return payload.data;
 }
 
+function getProfilesCached(force = false) {
+  if (force || !profilesReqCache) {
+    profilesReqCache = apiJson("/api/profiles").finally(() => { profilesReqCache = null; });
+  }
+  return profilesReqCache;
+}
+
+function getModCatalogCached(force = false) {
+  if (force || !modCatalogReqCache) {
+    modCatalogReqCache = apiJson("/api/mods/catalog").finally(() => { modCatalogReqCache = null; });
+  }
+  return modCatalogReqCache;
+}
+
 function safeButtonAction(btnOrId, fn) {
   const btn = typeof btnOrId === "string" ? $(btnOrId) : btnOrId;
   return async () => {
     if (btn && btn.disabled) return;
-    if (btn) btn.disabled = true;
+    if (btn) {
+      btn.disabled = true;
+      setAttr(btn, "aria-busy", "true");
+      setAttr(btn, "data-busy", "true");
+    }
+    let ok = false;
     try {
       await fn();
+      ok = true;
     } catch (err) {
-      showAlert(err.message || String(err), "error");
+      const msg = window.DSB_RU && typeof window.DSB_RU.translateError === "function"
+        ? window.DSB_RU.translateError(err) : (err.message || String(err));
+      showAlert(msg, "error");
     } finally {
       if (btn) {
+        btn.removeAttribute("aria-busy");
+        btn.removeAttribute("data-busy");
         const keepOff =
           (btn.id === "btn-apply-output" && lastConnected === false && !lastIsMock) ||
           (typeof window.DSB.shouldKeepDisabled === "function" && Boolean(window.DSB.shouldKeepDisabled(btn)));
         btn.disabled = keepOff;
+        if (ok && !keepOff) {
+          setAttr(btn, "data-state", "done");
+          setTimeout(() => { if (btn.getAttribute("data-state") === "done") btn.removeAttribute("data-state"); }, 900);
+        }
       }
     }
   };
@@ -187,8 +247,10 @@ function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview, fo
   if (!force && trigPanel && trigPanel.hidden) return;
   const lPts = Array.isArray(leftCurve) && leftCurve.length === 10 ? leftCurve : Array(10).fill(0);
   const rPts = Array.isArray(rightCurve) && rightCurve.length === 10 ? rightCurve : Array(10).fill(0);
-  const forcedColors = typeof window.matchMedia === "function" && !!window.matchMedia("(forced-colors: active)").matches;
-  const nextKey = JSON.stringify([lPts, rPts, preview, lastLiveTriggers.l2, lastLiveTriggers.r2, window.devicePixelRatio || 1, forcedColors]);
+  const fc = typeof window.DSB.isForcedColors === "function" ? window.DSB.isForcedColors() : false;
+  const theme = (document.documentElement && document.documentElement.getAttribute("data-theme")) || "dark";
+  const pKey = preview && Array.isArray(preview.curve) ? `${preview.side || ""}:${preview.curve.join(",")}` : "";
+  const nextKey = `${lPts.join(",")}|${rPts.join(",")}|${pKey}|${lastLiveTriggers.l2}|${lastLiveTriggers.r2}|${window.devicePixelRatio || 1}|${fc}|${theme}`;
   if (!force && nextKey === lastCurveKey) return;
   lastCurveKey = nextKey;
 
@@ -213,6 +275,7 @@ window.DSB = {
   presets: {}, profiles: [], games: [], mods: [], csrfToken: null, lastSnapshot: null, ws: null,
   setText, setClass, setAttr, showAlert, dismissAlert, parseJsonResponse, ensureCsrfToken,
   fetchWithCsrf, apiJson, safeButtonAction, drawForceCurve, setLocalTriggerPreview,
+  getProfilesCached, getModCatalogCached,
   renderTelemetrySnapshot: null, renderDsxStats: null, shouldKeepDisabled: null,
   rerenderProSnapshot: () => { if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot); },
 };
@@ -220,7 +283,11 @@ window.DSB_API = {
   apiJson, fetchWithCsrf, ensureCsrfToken, parseJsonResponse, renderSnapshot, showAlert,
   isWsOpen: () => Boolean(window.DSB.ws && window.DSB.ws.readyState === WebSocket.OPEN), getLastSnapshot: () => window.DSB.lastSnapshot };
 
-function renderSvgController(inp, out, connected) {
+function renderSvgController(inp, out, connected, triggerFeedback) {
+  if (window.DSB_SVG && typeof window.DSB_SVG.updateDualSenseSvg === "function") {
+    window.DSB_SVG.updateDualSenseSvg("svg", inp, out, connected, { triggerFeedback });
+    return;
+  }
   const svg = $("ds-svg");
   if (svg) svg.classList.toggle("disconnected", !connected);
   setAttr($("svg-l2-fill"), "width", Math.round((Math.max(0, Math.min(255, finiteNum(inp.l2))) / 255) * 76));
@@ -230,49 +297,16 @@ function renderSvgController(inp, out, connected) {
   setAttr($("svg-ls-dot"), "cy", 160 + Math.round((stick(inp.ly) - 128) / 8));
   setAttr($("svg-rs-dot"), "cx", 285 + Math.round((stick(inp.rx) - 128) / 8));
   setAttr($("svg-rs-dot"), "cy", 160 + Math.round((stick(inp.ry) - 128) / 8));
-
   const rgb = Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3 ? out.lightbar_rgb : [0, 112, 243];
   const hexColor = rgbToHex(rgb[0], rgb[1], rgb[2]);
   setAttr($("svg-lightbar-l"), "stroke", hexColor);
   setAttr($("svg-lightbar-r"), "stroke", hexColor);
-  const pled = out.player_leds ?? 4;
-  for (let i = 0; i < 5; i += 1) {
-    const led = $(`svg-pled-${i}`);
-    const on = Boolean(pled & (1 << i));
-    setAttr(led, "fill", on ? "#e2e8f0" : "#334155");
-    if (led) led.classList.toggle("led-on", on);
-  }
-  const effectiveMute = out.mute_led ? out.mute_led : (inp.mic_muted ? 1 : 0);
-  const muteEl = $("svg-mute-led");
-  setAttr(muteEl, "fill", effectiveMute > 0 ? "#f59e0b" : "#475569");
-  if (muteEl) {
-    muteEl.classList.toggle("mute-on", effectiveMute > 0);
-    muteEl.classList.toggle("mute-pulse", effectiveMute === 2);
-  }
-
-  const b0 = inp.buttons_0 || 0;
-  setAttr($("svg-btn-squ"), "fill", (b0 & 0x10) ? "#c084fc" : "#1e293b");
-  setAttr($("svg-btn-cro"), "fill", (b0 & 0x20) ? "#38bdf8" : "#1e293b");
-  setAttr($("svg-btn-cir"), "fill", (b0 & 0x40) ? "#f43f5e" : "#1e293b");
-  setAttr($("svg-btn-tri"), "fill", (b0 & 0x80) ? "#10b981" : "#1e293b");
-  const b1 = inp.buttons_1 || 0;
-  setAttr($("svg-btn-l1"), "fill", (b1 & 0x01) ? "#38bdf8" : "#1e293b");
-  setAttr($("svg-btn-r1"), "fill", (b1 & 0x02) ? "#f43f5e" : "#1e293b");
-
-  const dp = inp.dpad ?? 8;
-  setAttr($("svg-dpad-up"), "fill", (dp === 0 || dp === 1 || dp === 7) ? "#38bdf8" : "#334155");
-  setAttr($("svg-dpad-right"), "fill", (dp === 1 || dp === 2 || dp === 3) ? "#38bdf8" : "#334155");
-  setAttr($("svg-dpad-down"), "fill", (dp === 3 || dp === 4 || dp === 5) ? "#38bdf8" : "#334155");
-  setAttr($("svg-dpad-left"), "fill", (dp === 5 || dp === 6 || dp === 7) ? "#38bdf8" : "#334155");
-
   const t0 = inp.touch_0;
   if (t0 && t0.active) {
     setAttr($("svg-touch-0"), "cx", 156 + Math.round((Math.min(1919, Math.max(0, finiteNum(t0.x))) / 1919) * 128));
     setAttr($("svg-touch-0"), "cy", 60 + Math.round((Math.min(1079, Math.max(0, finiteNum(t0.y))) / 1079) * 58));
     setAttr($("svg-touch-0"), "opacity", "1");
-  } else {
-    setAttr($("svg-touch-0"), "opacity", "0");
-  }
+  } else setAttr($("svg-touch-0"), "opacity", "0");
 }
 
 function renderLiveHapticsStatus(live, standbyNoHw = false) {
@@ -325,17 +359,18 @@ function renderAudioSnapshot(audio, standbyNoHw = false) {
   setText($("m-live-r"), rmsR.toFixed(3));
   const cL = Math.min(1, rmsL);
   const cR = Math.min(1, rmsR);
-  const mL = $("meter-vcm-l");
-  const mR = $("meter-vcm-r");
+  const mL = $("meter-vcm-l"), mR = $("meter-vcm-r");
   if (mL && mL.value !== cL) mL.value = cL;
   if (mR && mR.value !== cR) mR.value = cR;
   setText($("m-live-frames"), live.frames_processed || 0);
   setText($("m-live-bt"), live.bt_packets_sent || 0);
+  if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.pushVcmSample === "function") {
+    window.DSB_WIDGETS.pushVcmSample(rmsL, rmsR, audio.last_bt_tlv_0x12_hex || "");
+  }
 
   const mic = audio.mic_telemetry || {};
   const fmtDb = (v) => { const n = finiteNum(v, NaN); return Number.isFinite(n) ? `${n} dB` : "—"; };
-  setText($("m-mic-in"), fmtDb(mic.input_rms_db));
-  setText($("m-mic-out"), fmtDb(mic.output_rms_db));
+  setText($("m-mic-in"), fmtDb(mic.input_rms_db)); setText($("m-mic-out"), fmtDb(mic.output_rms_db));
   setText($("m-mic-gain"), fmtDb(mic.gate_gain_db));
   const micPeak = finiteNum(mic.peak_level, NaN);
   setText($("m-mic-peak"), Number.isFinite(micPeak) ? micPeak : "—");
@@ -345,8 +380,7 @@ function renderAudioSnapshot(audio, standbyNoHw = false) {
 function renderBatteryPill(inp, connected) {
   const pill = $("pill-battery");
   if (!connected) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); return; }
-  const pct = finiteNum(inp.battery_percent, NaN);
-  const st = inp.battery_status || "discharging";
+  const pct = finiteNum(inp.battery_percent, NaN), st = inp.battery_status || "discharging";
   if (st === "error") { setText(pill, "Батарея: ошибка"); setClass(pill, "pill pill-error"); }
   else if (st === "unknown" || !Number.isFinite(pct)) { setText(pill, "Батарея: —"); setClass(pill, "pill pill-info"); }
   else if (st === "charging") { setText(pill, `Батарея: ${Math.round(pct)}% ⚡`); setClass(pill, "pill pill-accent"); }
@@ -354,81 +388,72 @@ function renderBatteryPill(inp, connected) {
   else { setText(pill, `Батарея: ${Math.round(pct)}%`); setClass(pill, pct <= 15 ? "pill pill-warn" : "pill pill-ok"); }
 }
 
-function renderDeviceMeta(dev) {
+function renderDeviceMeta(dev, snap = null) {
   const box = $("device-hw-meta");
   if (!box) return;
   const parts = [];
+  const brev = snap && snap.board_revision;
+  const dongle = snap && snap.ds5_dongle;
+  if (brev && brev.bdm_revision) parts.push(`Ревизия: ${brev.bdm_revision}`);
+  if (dongle && dongle.detected) {
+    const fw = dongle.firmware_version ? ` v${dongle.firmware_version}` : "";
+    const rssi = Number.isFinite(Number(dongle.rssi_dbm)) ? ` · ${dongle.rssi_dbm} dBm` : "";
+    parts.push(`DS5Dongle${fw}${rssi}`);
+  }
   if (dev.mac_address) parts.push(`MAC: ${dev.mac_address}`);
   if (dev.firmware_version) parts.push(`FW: ${dev.firmware_version}`);
   if (dev.update_version) parts.push(`Update: ${dev.update_version}`);
   if (dev.hardware_info) parts.push(`HW: ${dev.hardware_info}`);
   if (dev.build_date) parts.push(`Build: ${dev.build_date}`);
   if (dev.serial) parts.push(`S/N: ${dev.serial}`);
-  if (parts.length) {
-    setText($("m-hw-meta"), parts.join(" · "));
-    box.classList.remove("hidden");
-  } else {
-    box.classList.add("hidden");
-  }
+  if (brev && brev.firmware_advisory) parts.push(`Совет: ${brev.firmware_advisory}`);
+  if (parts.length) { setText($("m-hw-meta"), parts.join(" · ")); box.classList.remove("hidden"); }
+  else box.classList.add("hidden");
 }
 
 function syncPolicyControlsFromSnapshot(arb, connMode, isMock, force = false) {
   if (!force && policyInFlight > 0) return;
   const active = force ? null : document.activeElement;
-  const setChk = (id, val) => {
-    const el = $(id);
-    if (el && active !== el && el.checked !== val) el.checked = val;
-  };
+  const setChk = (id, val) => { const el = $(id); if (el && active !== el && el.checked !== val) el.checked = val; };
   setChk("conn-auto-profile", arb.auto_profile_enabled !== false);
   setChk("conn-force-override", Boolean(arb.force_override_native));
   setChk("conn-rdr2-direct-yield", (arb.direct_hid_yield_games || []).includes("rdr2"));
+  if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.renderYieldGamesList === "function") {
+    window.DSB_WIDGETS.renderYieldGamesList(arb, force);
+  }
   const simSel = $("conn-sim-mode");
   if (simSel) {
     simSel.disabled = !isMock;
-    if (isMock && active !== simSel && ["mock", "usb", "bluetooth"].includes(connMode)) {
-      if (simSel.value !== connMode) simSel.value = connMode;
+    if (isMock && active !== simSel && ["mock", "usb", "bluetooth"].includes(connMode) && simSel.value !== connMode) {
+      simSel.value = connMode;
     }
   }
 }
 
 function announceConnectionTransitions(connected, connMode) {
   if (lastConnected !== null && lastConnected !== connected) {
-    showAlert(
-      connected
-        ? `Контроллер DualSense подключён (${connMode.toUpperCase()}).`
-        : "Контроллер DualSense отключён — автоматический поиск подключения…",
-      connected ? "info" : "warn",
-    );
-  } else if (
-    connected &&
-    lastConnMode !== null &&
-    lastConnMode !== connMode &&
-    (lastConnMode === "usb" || lastConnMode === "bluetooth") &&
-    (connMode === "usb" || connMode === "bluetooth")
-  ) {
+    showAlert(connected ? `Контроллер DualSense подключён (${connMode.toUpperCase()}).` : "Контроллер DualSense отключён — автоматический поиск подключения…", connected ? "info" : "warn");
+  } else if (connected && lastConnMode !== null && lastConnMode !== connMode && (lastConnMode === "usb" || lastConnMode === "bluetooth") && (connMode === "usb" || connMode === "bluetooth")) {
     showAlert(`Режим связи переключён: ${lastConnMode.toUpperCase()} → ${connMode.toUpperCase()}.`, "info");
   }
-  lastConnected = connected;
-  lastConnMode = connMode;
+  lastConnected = connected; lastConnMode = connMode;
 }
 
-function renderConnectionAndYieldStatus(connected, connMode, arb, isMock, standbyNoHw) {
+function renderConnectionAndYieldStatus(connected, connMode, arb, isMock, standbyNoHw, manualPause = false) {
   const devPill = $("pill-device");
   if (!connected) { setText(devPill, standbyNoHw ? "Ожидание DualSense" : "Отключён · поиск…"); setClass(devPill, "pill pill-warn"); }
-  else {
-    setText(devPill, `Связь: ${connMode.toUpperCase()}`);
-    setClass(devPill, connMode === "usb" || connMode === "bluetooth" ? "pill pill-ok" : "pill pill-info");
-  }
+  else { setText(devPill, `Связь: ${connMode.toUpperCase()}`); setClass(devPill, connMode === "usb" || connMode === "bluetooth" ? "pill pill-ok" : "pill pill-info"); }
   const discBanner = $("hw-disconnect-banner");
   if (discBanner) discBanner.classList.toggle("hidden", connected);
   const applyOutBtn = $("btn-apply-output");
   if (applyOutBtn) applyOutBtn.disabled = !connected && !isMock;
-
-  const yieldPill = $("pill-yield");
-  const yieldBadge = $("conn-yield-badge");
+  const yieldPill = $("pill-yield"), yieldBadge = $("conn-yield-badge");
   if (!connected) {
     setText(yieldPill, standbyNoHw ? "Мост: Ожидание" : "Ожидание контроллера"); setClass(yieldPill, "pill pill-warn");
     setText(yieldBadge, standbyNoHw ? "Ожидание" : "Отключён"); setClass(yieldBadge, "badge badge-warn");
+  } else if (manualPause || arb.manual_pause) {
+    setText(yieldPill, "Мост: Пауза"); setClass(yieldPill, "pill pill-warn");
+    setText(yieldBadge, "Пауза (вручную)"); setClass(yieldBadge, "badge badge-warn");
   } else if (arb.yield_active) {
     const lbl = `YIELD: ${arb.yield_reason || "native"}`;
     setText(yieldPill, lbl); setClass(yieldPill, "pill pill-warn");
@@ -443,6 +468,9 @@ function renderSnapshot(snap) {
   if (!snap) return;
   window.DSB.lastSnapshot = snap;
   if (snap.csrf_token) window.DSB.csrfToken = snap.csrf_token;
+  const verChip = $("app-version-chip");
+  const verStr = snap.app_version || snap.version;
+  if (verChip && verStr) setText(verChip, String(verStr).startsWith("v") ? String(verStr) : `v${verStr}`);
   const connected = snap.connected !== false, isMock = Boolean(snap.is_mock);
   const standbyNoHw = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(snap);
   const viewSnap = standbyNoHw && typeof window.DSB.maskStandbySnapshot === "function" ? window.DSB.maskStandbySnapshot(snap) : (standbyNoHw ? { ...snap, connected: false, is_mock: false, input: {}, output: { ...(snap.output || {}), tx_count: 0, last_wire_hex: "" } } : snap);
@@ -452,16 +480,18 @@ function renderSnapshot(snap) {
   const connMode = arb.connection_mode || dev.connection_mode || "—";
   lastIsMock = effMock;
   announceConnectionTransitions(effConnected, connMode);
-  renderConnectionAndYieldStatus(effConnected, connMode, arb, effMock, standbyNoHw);
+  renderConnectionAndYieldStatus(effConnected, connMode, arb, effMock, standbyNoHw, Boolean(snap.manual_pause));
   const srcName = String(arb.active_source || "DEFAULT").trim() || "DEFAULT";
   const srcLbl = String(arb.label || "").trim();
-  setText($("pill-source"), !srcLbl || srcLbl.toLowerCase() === srcName.toLowerCase() ? `Слой: ${srcName}` : `Слой: ${srcName} (${srcLbl})`);
+  const srcTxt = !srcLbl || srcLbl.toLowerCase() === srcName.toLowerCase() ? `Слой: ${srcName}` : `Слой: ${srcName} (${srcLbl})`;
+  setText($("pill-source"), srcTxt);
+  setAttr($("pill-source"), "title", srcTxt);
   renderBatteryPill(inp, effConnected);
   setText($("device-mode-badge"), standbyNoHw ? "DualSense не подключён" : (dev.product_name || "DualSense"));
-  renderDeviceMeta(standbyNoHw ? {} : dev);
+  renderDeviceMeta(standbyNoHw ? {} : dev, standbyNoHw ? null : snap);
   syncPolicyControlsFromSnapshot(arb, connMode, effMock);
 
-  renderSvgController(inp, out, effConnected);
+  renderSvgController(inp, out, effConnected, viewSnap.trigger_feedback);
   setText($("m-tx"), out.tx_count ?? 0);
   const safeL2 = Math.round(Math.max(0, Math.min(255, finiteNum(inp.l2))));
   const safeR2 = Math.round(Math.max(0, Math.min(255, finiteNum(inp.r2))));
@@ -472,27 +502,13 @@ function renderSnapshot(snap) {
   setText($("wire-hex"), out.last_wire_hex || "—");
 
   lastLiveTriggers = { l2: safeL2, r2: safeR2 };
-  lastAppliedCurves = {
-    left: out.left_curve || Array(10).fill(0),
-    right: out.right_curve || Array(10).fill(0),
-  };
+  lastAppliedCurves = { left: out.left_curve || Array(10).fill(0), right: out.right_curve || Array(10).fill(0) };
   drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview);
   renderAudioSnapshot(snap.audio || {}, standbyNoHw);
-
-  setText(
-    $("rec-status-badge"),
-    rec.is_recording
-      ? `REC (${rec.frame_count} кадров)`
-      : rec.last_recording_name
-        ? `${rec.last_recording_name} (${rec.last_recording_frames})`
-        : "Готов",
-  );
-  if (snap.dsx_udp && typeof window.DSB.renderDsxStats === "function") {
-    window.DSB.renderDsxStats(snap.dsx_udp);
-  }
-  if (snap.telemetry && typeof window.DSB.renderTelemetrySnapshot === "function") {
-    window.DSB.renderTelemetrySnapshot(snap.telemetry);
-  }
+  const plFrames = window.DSB_RU ? window.DSB_RU.plRu(rec.frame_count || 0, "кадр", "кадра", "кадров") : `${rec.frame_count} кадров`;
+  setText($("rec-status-badge"), rec.is_recording ? `REC (${plFrames})` : rec.last_recording_name ? `${rec.last_recording_name} (${rec.last_recording_frames})` : "Готов");
+  if (snap.dsx_udp && typeof window.DSB.renderDsxStats === "function") window.DSB.renderDsxStats(snap.dsx_udp);
+  if (snap.telemetry && typeof window.DSB.renderTelemetrySnapshot === "function") window.DSB.renderTelemetrySnapshot(snap.telemetry);
   const mockPanel = $("mock-panel");
   if (mockPanel) mockPanel.classList.toggle("hidden", !effMock);
   if (window.DSB_EASY && typeof window.DSB_EASY.onSnapshot === "function") window.DSB_EASY.onSnapshot(snap);
@@ -507,46 +523,27 @@ function computeWsBackoffMs(attempt) {
 
 function scheduleWsReconnect() {
   if (wsReconnectTimer !== null) return;
-  if (document.hidden) {
-    setText($("pill-ws"), "WS: пауза (фон)");
-    setClass($("pill-ws"), "pill pill-warn");
-    return;
-  }
+  if (document.hidden) { setText($("pill-ws"), "WS: пауза (фон)"); setClass($("pill-ws"), "pill pill-warn"); return; }
   const delayMs = computeWsBackoffMs(wsReconnectAttempt);
   wsReconnectAttempt += 1;
   setText($("pill-ws"), `WS: повтор #${wsReconnectAttempt} (${(delayMs / 1000).toFixed(1)}с)…`);
   setClass($("pill-ws"), "pill pill-warn");
-  wsReconnectTimer = setTimeout(() => {
-    wsReconnectTimer = null;
-    connectWebSocket();
-  }, delayMs);
+  wsReconnectTimer = setTimeout(() => { wsReconnectTimer = null; connectWebSocket(); }, delayMs);
 }
 
 function connectWebSocket() {
-  if (wsReconnectTimer !== null) {
-    clearTimeout(wsReconnectTimer);
-    wsReconnectTimer = null;
-  }
+  if (wsReconnectTimer !== null) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
   const prev = window.DSB.ws;
-  if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
-    return;
-  }
+  if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   let ws;
-  try {
-    ws = new WebSocket(`${proto}://${location.host}/ws`);
-  } catch (_err) {
-    scheduleWsReconnect();
-    return;
-  }
+  try { ws = new WebSocket(`${proto}://${location.host}/ws`); } catch (_err) { scheduleWsReconnect(); return; }
   window.DSB.ws = ws;
   ws.addEventListener("open", () => {
     if (window.DSB.ws !== ws) return;
     const isReconnect = wsHasConnectedOnce;
-    wsHasConnectedOnce = true;
-    wsReconnectAttempt = 0;
-    setText($("pill-ws"), "WS: подключено");
-    setClass($("pill-ws"), "pill pill-ok");
+    wsHasConnectedOnce = true; wsReconnectAttempt = 0;
+    setText($("pill-ws"), "WS: подключено"); setClass($("pill-ws"), "pill pill-ok");
     if (isReconnect) {
       window.DSB.csrfToken = null;
       const reqEpoch = wsTelemetryEpoch;
@@ -555,60 +552,35 @@ function connectWebSocket() {
   });
   ws.addEventListener("message", (evt) => {
     if (window.DSB.ws !== ws) return;
-    try {
-      const msg = JSON.parse(evt.data);
-      if (msg.type === "telemetry" && msg.data) { wsTelemetryEpoch += 1; renderSnapshot(msg.data); }
-    } catch (_err) {
-      // ignore non-JSON pong
-    }
+    try { const msg = JSON.parse(evt.data); if (msg.type === "telemetry" && msg.data) { wsTelemetryEpoch += 1; renderSnapshot(msg.data); } }
+    catch (_err) { /* ignore non-JSON pong */ }
   });
-  ws.addEventListener("close", () => {
-    if (window.DSB.ws !== ws) return;
-    window.DSB.ws = null;
-    scheduleWsReconnect();
-  });
+  ws.addEventListener("close", () => { if (window.DSB.ws !== ws) return; window.DSB.ws = null; scheduleWsReconnect(); });
 }
 
 async function flushMockInput() {
-  if (mockInFlight) {
-    mockPending = true;
-    return;
-  }
-  mockInFlight = true;
-  mockPending = false;
-  lastMockSentAt = performance.now();
+  if (mockInFlight) { mockPending = true; return; }
+  mockInFlight = true; mockPending = false; lastMockSentAt = performance.now();
   try {
     await apiJson("/api/mock/input", "POST", {
       l2: Number($("mock-l2").value), r2: Number($("mock-r2").value),
       lx: Number($("mock-lx").value), ly: Number($("mock-ly").value),
     });
-  } catch (_err) {
-    /* ignore on real hardware */
-  } finally {
+  } catch (_err) { /* ignore on real hardware */ } finally {
     mockInFlight = false;
-    if (mockPending) {
-      mockPending = false;
-      scheduleMockSend();
-    }
+    if (mockPending) { mockPending = false; scheduleMockSend(); }
   }
 }
 
 function scheduleMockSend() {
   const elapsed = performance.now() - lastMockSentAt;
   if (!mockInFlight && elapsed >= MOCK_THROTTLE_MS) {
-    if (mockThrottleTimer !== null) {
-      clearTimeout(mockThrottleTimer);
-      mockThrottleTimer = null;
-    }
-    flushMockInput();
-    return;
+    if (mockThrottleTimer !== null) { clearTimeout(mockThrottleTimer); mockThrottleTimer = null; }
+    flushMockInput(); return;
   }
   mockPending = true;
   if (mockThrottleTimer === null) {
-    mockThrottleTimer = setTimeout(() => {
-      mockThrottleTimer = null;
-      flushMockInput();
-    }, Math.max(0, MOCK_THROTTLE_MS - elapsed));
+    mockThrottleTimer = setTimeout(() => { mockThrottleTimer = null; flushMockInput(); }, Math.max(0, MOCK_THROTTLE_MS - elapsed));
   }
 }
 
@@ -761,8 +733,24 @@ function wireAudioControls() {
 function wireCoreControls() {
   wireTabNavigation();
   on("btn-dismiss-alert", "click", dismissAlert);
+  const alertEl = $("banner-alert");
+  if (alertEl) {
+    ["mouseenter", "focusin"].forEach((ev) => alertEl.addEventListener(ev, () => { alertPaused = true; clearAlertTimer(); }));
+    ["mouseleave", "focusout"].forEach((ev) => alertEl.addEventListener(ev, () => { alertPaused = false; if (!alertEl.classList.contains("hidden")) scheduleAlertAutoDismiss(); }));
+  }
   document.addEventListener("keydown", (evt) => {
-    if (evt.key === "Escape") { const a = $("banner-alert"); if (a && !a.classList.contains("hidden")) dismissAlert(); }
+    if (evt.key !== "Escape") return;
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.handleGlobalEscape === "function" && window.DSB_WIDGETS.handleGlobalEscape(evt)) return;
+    const a = $("banner-alert");
+    if (a && !a.classList.contains("hidden")) dismissAlert();
+  });
+  on("btn-obs-hud-quick", "click", () => {
+    const t = $("tab-btn-guide"); if (t) t.click();
+    setTimeout(() => { const b = $("obs-url-builder"); if (b && typeof b.scrollIntoView === "function") b.scrollIntoView({ block: "nearest" }); }, 60);
+  });
+  on("btn-health-lab-quick", "click", () => {
+    const t = $("tab-btn-doctor"); if (t) t.click();
+    setTimeout(() => { const c = $("fw2-health-card"); if (c && typeof c.scrollIntoView === "function") c.scrollIntoView({ block: "nearest" }); }, 60);
   });
   [
     ["inp-rumble-l", "lbl-rumble-l"], ["inp-rumble-r", "lbl-rumble-r"], ["inp-pled", "lbl-pled"],
@@ -781,10 +769,12 @@ function wireCoreControls() {
     if (!document.hidden && (!window.DSB.ws || window.DSB.ws.readyState === WebSocket.CLOSED)) { wsReconnectAttempt = 0; connectWebSocket(); }
   });
   window.addEventListener("dsb:theme-change", () => { lastCurveKey = ""; drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview); });
+  window.addEventListener("dsb:profiles-loaded", () => { if (window.DSB_WIDGETS && window.DSB.lastSnapshot && window.DSB.lastSnapshot.arbitration) window.DSB_WIDGETS.renderYieldGamesList(window.DSB.lastSnapshot.arbitration, true); });
 }
 
 window.addEventListener("DOMContentLoaded", async () => {
   try {
+    if (window.DSB_SVG && typeof window.DSB_SVG.enhanceProDualSenseSvg === "function") window.DSB_SVG.enhanceProDualSenseSvg();
     wireCoreControls();
     const initial = await apiJson("/api/state");
     renderSnapshot(initial);
