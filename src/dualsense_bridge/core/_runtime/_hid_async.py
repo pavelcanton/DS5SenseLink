@@ -140,6 +140,7 @@ class EngineLifecycleHost(Protocol):
     _stopping: bool
     _was_connected: bool
     _last_sent_command: Any
+    _last_headphones_connected: bool | None
     _latest_input: InputState
     _loop_task: asyncio.Task[None] | None
     _lifecycle_lock: asyncio.Lock
@@ -274,10 +275,30 @@ class FastHidInputPump:
             now_rx = time.monotonic()
             rec = _record_rx_locked(host, cur_tx, inp, now_rx)
             return None if rec is None else (cur_tx, inp, now_rx, rec[0], rec[1])
+    def _maybe_poll_secondary_slots(self) -> None:
+        host = self._host
+        if host._stopping or host._policy.yield_active:
+            return
+        if (now_sec := time.monotonic()) - self._last_sec_poll >= 0.008:
+            self._last_sec_poll = now_sec
+            if callable(poll_sec := getattr(host, "_poll_secondary_slots_for_dsu", None)):
+                poll_sec()
+    def _has_secondary_dsu_activity(self) -> bool:
+        fw2 = getattr(self._host, "_fw2", None)
+        return bool(fw2 is not None and getattr(fw2, "_dsu_running", False))
     def _step(self, stop_evt: threading.Event) -> None:
         host = self._host
-        if stop_evt.is_set() or _skip_phys_read(host, host._transport):
-            stop_evt.wait(0.02)
+        if stop_evt.is_set():
+            return
+        if _skip_phys_read(host, host._transport):
+            self._maybe_poll_secondary_slots()
+            wait_s = (
+                0.008
+                if (not host._stopping and not host._policy.yield_active
+                    and self._has_secondary_dsu_activity())
+                else 0.02
+            )
+            stop_evt.wait(wait_s)
             return
         t0, note, rx_tx = time.monotonic(), None, None
         with self._finalize_lock:
@@ -288,10 +309,7 @@ class FastHidInputPump:
             host._flush_output_safe(note=note)
         elif s is None and (time.monotonic() - t0) < 0.001:
             stop_evt.wait(0.004)
-        if (now_sec := time.monotonic()) - self._last_sec_poll >= 0.008:
-            self._last_sec_poll = now_sec
-            if callable(poll_sec := getattr(host, "_poll_secondary_slots_for_dsu", None)):
-                poll_sec()
+        self._maybe_poll_secondary_slots()
     def _run(self, stop_evt: threading.Event) -> None:
         cur, host, held, tm = threading.current_thread(), self._host, False, _timer_mod()
         try:
@@ -483,6 +501,12 @@ async def maybe_handle_hotplug(host: _Host) -> None:
         host._was_connected = False
         with host._flush_lock:
             host._last_sent_command = None
+            with contextlib.suppress(AttributeError):
+                host._last_headphones_connected = None
+        set_hp = getattr(host._live_haptics, "set_headphones_connected", None)
+        if callable(set_hp):
+            with contextlib.suppress(Exception):
+                set_hp(False)
         host._audio.cancel_active_burst()
         host._on_fw2_transport_reset(tx)
         host._notify_live_haptics_transport()

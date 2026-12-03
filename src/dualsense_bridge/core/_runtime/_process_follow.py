@@ -172,27 +172,44 @@ class AutoFollowDecision:
     reason: str = ""
 
 
+_K32_CACHE_LOCK = threading.Lock()
+_K32_CACHE: tuple[Any, Any] | None = None
+
+
+def _get_cached_kernel32() -> Any | None:
+    global _K32_CACHE
+    windll_cls: Any = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        return None
+    with _K32_CACHE_LOCK:
+        if _K32_CACHE is not None and _K32_CACHE[0] is windll_cls:
+            return _K32_CACHE[1]
+    k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SnapProcEntry32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SnapProcEntry32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = wintypes.BOOL
+    with _K32_CACHE_LOCK:
+        _K32_CACHE = (windll_cls, k32)
+    return k32
+
+
 def is_win32_pid_alive(pid: int) -> bool:
     """Return True if numeric PID exists in Win32 Toolhelp32 snapshot (PPL-safe, handle-free)."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if sys.platform != "win32":
         return True
-    windll_cls: Any = getattr(ctypes, "WinDLL", None)
-    if windll_cls is None:
-        return True
     k32: Any = None
     snap: Any = None
     try:
-        k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
-        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SnapProcEntry32W)]
-        k32.Process32FirstW.restype = wintypes.BOOL
-        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SnapProcEntry32W)]
-        k32.Process32NextW.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        k32.CloseHandle.restype = wintypes.BOOL
+        k32 = _get_cached_kernel32()
+        if k32 is None:
+            return True
         snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
         if not snap or int(snap) in (-1, _INVALID_HANDLE_VALUE):
             return True
@@ -243,10 +260,21 @@ class ProcessLoopbackAutoFollower:
         self._last_reason: str = "idle"
         self._denied_pids: dict[int, float] = {}
         self._extra_ignored_fn: Callable[[], Collection[str]] | None = None
+        self._on_pid_denied_cb: Callable[[int], None] | None = None
+        self._state_gen: int = 0
+
+    @property
+    def state_gen(self) -> int:
+        with self._lock:
+            return self._state_gen
 
     def set_ignored_exes_provider(self, fn: Callable[[], Collection[str]] | None) -> None:
         with self._lock:
             self._extra_ignored_fn = fn
+
+    def set_on_pid_denied_callback(self, fn: Callable[[int], None] | None) -> None:
+        with self._lock:
+            self._on_pid_denied_cb = fn
 
     def mark_pid_access_denied(self, pid: int | None, *, now: float | None = None) -> None:
         """Record a PPL/E_ACCESSDENIED PID so Auto-Follow never storms retries against it."""
@@ -254,6 +282,7 @@ class ProcessLoopbackAutoFollower:
             return
         ts = _req_now(now)
         with self._lock:
+            self._state_gen += 1
             if len(self._denied_pids) >= 256:
                 oldest = min(self._denied_pids, key=lambda k: self._denied_pids[k])
                 del self._denied_pids[oldest]
@@ -264,6 +293,10 @@ class ProcessLoopbackAutoFollower:
             if self._pending_pid == pid:
                 self._clear_pending_locked()
             self._last_reason = "ppl_access_denied"
+            cb = self._on_pid_denied_cb
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb(pid)
 
     def is_pid_denied(self, pid: int, *, now: float | None = None) -> bool:
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -281,6 +314,7 @@ class ProcessLoopbackAutoFollower:
     def sync_external_attach(self, pid: int | None, exe: str = "") -> None:
         """Sync attached PID state when coordinated externally (single F7 arbiter)."""
         with self._lock:
+            self._state_gen += 1
             self._attached_pid = pid
             self._attached_exe = exe.strip().lower() if pid is not None else ""
             self._clear_pending_locked()
@@ -317,6 +351,7 @@ class ProcessLoopbackAutoFollower:
                     f"Auto-Follow requires Win11 build >= {MIN_PROCESS_LOOPBACK_BUILD} "
                     f"(current: {self._os_build})"
                 )
+            self._state_gen += 1
             self._config = replace(self._config, enabled=flag)
             self._clear_pending_locked()
             if flag:
@@ -360,6 +395,7 @@ class ProcessLoopbackAutoFollower:
                     f"Auto-Follow requires Win11 build >= {MIN_PROCESS_LOOPBACK_BUILD} "
                     f"(current: {self._os_build})"
                 )
+            self._state_gen += 1
             self._config = nxt
             self._clear_pending_locked()
             if not nxt.enabled:
@@ -371,6 +407,7 @@ class ProcessLoopbackAutoFollower:
     def on_manual_configure(self, target_pid: int | None) -> None:
         """Record manual PID pin (overrides auto-follow) or clear pin when target_pid is None."""
         with self._lock:
+            self._state_gen += 1
             self._manual_pin_pid = target_pid
             self._attached_pid = None
             self._attached_exe = ""
@@ -421,16 +458,41 @@ class ProcessLoopbackAutoFollower:
         self._attached_pid, self._attached_exe = None, ""
         return None
 
-    def commit_decision(self, dec: AutoFollowDecision) -> None:
-        """Commit an attach or fallback_system decision after backend apply succeeds."""
+    def commit_decision(
+        self,
+        dec: AutoFollowDecision,
+        *,
+        expected_gen: int | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Commit an attach or fallback_system decision iff state/generation still valid."""
+        ts = _req_now(now) if now is not None else None
         with self._lock:
-            self._clear_pending_locked()
+            if expected_gen is not None and expected_gen != self._state_gen:
+                self._clear_pending_locked()
+                return False
+            if not self._supported or not self._config.enabled or self._manual_pin_pid is not None:
+                self._clear_pending_locked()
+                return False
             if dec.action == "attach":
+                if dec.target_pid is None:
+                    return False
+                denied_ts = self._denied_pids.get(dec.target_pid)
+                if denied_ts is not None:
+                    if ts is None or (ts - denied_ts) <= 300.0:
+                        self._clear_pending_locked()
+                        return False
+                    del self._denied_pids[dec.target_pid]
+                self._clear_pending_locked()
                 self._attached_pid, self._attached_exe = dec.target_pid, dec.target_exe
                 self._last_reason = dec.reason
-            elif dec.action == "fallback_system":
+                return True
+            if dec.action == "fallback_system":
+                self._clear_pending_locked()
                 self._attached_pid, self._attached_exe = None, ""
                 self._last_reason = dec.reason
+                return True
+            return False
 
     def rollback_pending(self, reason: str = "apply_failed") -> None:
         """Clear pending debounce state after a failed backend configure without mutating attach."""
@@ -626,6 +688,7 @@ def _apply_auto_follow_step(
 ) -> None:
     af = host._fw3._auto_follow
     af.set_supported(host._fw3._process_loopback_supported, host._fw3._os_build)
+    gen = af.state_gen
     dec = af.evaluate(fg, game, yield_active=host._policy.yield_active, now=now, commit=False)
     if dec.action == "noop":
         return
@@ -639,8 +702,8 @@ def _apply_auto_follow_step(
     except (ProcessLoopbackUnsupportedError, OSError, RuntimeError, ValueError):
         af.rollback_pending("apply_failed")
         return
-    af.commit_decision(dec)
-    _sync_chains_f7_pid(host, target_pid)
+    if af.commit_decision(dec, expected_gen=gen, now=now):
+        _sync_chains_f7_pid(host, target_pid)
 
 
 def _probe_foreground_snapshot(
@@ -709,7 +772,7 @@ class _ProcessFollowEngineMixin:
     async def _poll_game_step_async(
         self: _FollowEngineHost, *, now: float | None = None, defer_speaker_mute: bool = True
     ) -> tuple[bool, bool]:
-        """Single-flight coalesced asyncio.to_thread foreground probe (zero loop stall)."""
+        """Single-flight coalesced asyncio.to_thread foreground probe & F7 step (zero stall)."""
         need_profile, need_follow = _ProcessFollowEngineMixin._need_game_poll(self)
         if not need_profile and not need_follow:
             return False, False
@@ -718,12 +781,15 @@ class _ProcessFollowEngineMixin:
         self._probe_in_flight = True
         try:
             fg, exe, game = await asyncio.to_thread(_probe_foreground_snapshot, self._detector)
+            changed, needs_mute = _apply_foreground_snapshot(
+                self, fg, exe, game, need_profile=need_profile, need_follow=False,
+                now=now, defer_speaker_mute=defer_speaker_mute,
+            )
+            if need_follow:
+                await asyncio.to_thread(_apply_auto_follow_step, self, fg, game, now=now)
+            return changed, needs_mute
         finally:
             self._probe_in_flight = False
-        return _apply_foreground_snapshot(
-            self, fg, exe, game, need_profile=need_profile, need_follow=need_follow,
-            now=now, defer_speaker_mute=defer_speaker_mute,
-        )
 
     def set_manual_pause(
         self: _FollowEngineHost, paused: bool, *, now: float | None = None
@@ -783,30 +849,57 @@ class _ProcessFollowEngineMixin:
 
     def _sync_profile_haptics_dsp(self: _FollowEngineHost, profile: Any) -> None:
         override = getattr(profile, "haptics_dsp", None)
-        if override is not None:
-            if self._haptics_baseline is None:
-                self._haptics_baseline = self._audio.haptics_config
-            target = override.apply_to(self._haptics_baseline)
-            updated = self._audio.update_haptics_config(target)
-            self._live_haptics.update_config(updated)
-        elif self._haptics_baseline is not None:
-            restored = self._audio.update_haptics_config(self._haptics_baseline)
-            self._haptics_baseline = None
-            self._live_haptics.update_config(restored)
+        dsp_lock = getattr(self._audio, "_haptics_dsp_lock", None)
+        lock_ctx = dsp_lock if dsp_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            if override is not None:
+                base = self._haptics_baseline
+                if base is None:
+                    base = self._audio.haptics_config
+                    self._haptics_baseline = base
+                target = override.apply_to(base)
+                updated = self._audio.update_haptics_config(target)
+                self._live_haptics.update_config(updated)
+            else:
+                base = self._haptics_baseline
+                if base is not None:
+                    self._haptics_baseline = None
+                    restored = self._audio.update_haptics_config(base)
+                    self._live_haptics.update_config(restored)
 
     def _restore_default_profile_haptics_dsp(self: _FollowEngineHost) -> None:
         with self._policy.lock, contextlib.suppress(KeyError, ValueError):
             prof = self._profiles.get(self._default_profile_id)
             _ProcessFollowEngineMixin._sync_profile_haptics_dsp(self, prof)
 
+    def update_haptics_config(self: _FollowEngineHost, config: Any) -> Any:
+        dsp_lock = getattr(self._audio, "_haptics_dsp_lock", None)
+        lock_ctx = dsp_lock if dsp_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            updated = self._audio.update_haptics_config(config)
+            self._haptics_baseline = None
+            self._live_haptics.update_config(updated)
+        return updated
+
+    def _poll_easy_pending_no_flush(self: _FollowEngineHost, *, now: float | None = None) -> bool:
+        easy_ctrl = getattr(self, "_easy_ctrl", None)
+        if easy_ctrl is not None and callable(
+            poll_rel := getattr(easy_ctrl, "poll_pending_release", None)
+        ):
+            try:
+                return bool(poll_rel(now=now, flush=False))
+            except TypeError:
+                return bool(poll_rel(now=now))
+        return False
+
 
 def _sync_game_profile_haptics(host: _FollowEngineHost, game: GameMetadata | None) -> None:
-    prof_id = (
-        game.profile_id
-        if (game is not None and not host._policy.yield_active)
-        else host._default_profile_id
-    )
-    with contextlib.suppress(KeyError, ValueError):
+    with host._policy.lock, contextlib.suppress(KeyError, ValueError):
+        prof_id = (
+            game.profile_id
+            if (game is not None and not host._policy.yield_active)
+            else host._default_profile_id
+        )
         prof = host._profiles.get(prof_id)
         _ProcessFollowEngineMixin._sync_profile_haptics_dsp(host, prof)
 

@@ -140,11 +140,14 @@ class EasyPresetController:
             raise ValueError("feel_test_cooldown_s must be finite numeric")
         self._feel_cooldown_s = max(0.0, _validate_now(feel_test_cooldown_s, lambda: 0.0))
         self._lock, self._state, self._last_feel_ts = threading.Lock(), EasyModeState(), -1e9
+        self._pending_l2: tuple[TriggerEffect | None, str] | None = None
         self._pending_r2: tuple[TriggerEffect | None, str] | None = None
         self._pending_auto_adapt: bool | None = None
         self._prev_eco_throttle: bool | None = None
         self._restored_preset: str | None = None
         self._playground_active: str | None = None
+        self._playground_expires_at: float | None = None
+        self._rumble_expires_at: float | None = None
         self._vcm_tap_busy: bool = False
         self._hydrate_from_prefs()
         if callable(bind := getattr(getattr(engine, "_fw2", None), "bind_p10_chords", None)):
@@ -184,11 +187,60 @@ class EasyPresetController:
             data["r2_deferred"] = (
                 self._pending_r2 is not None or self._pending_auto_adapt is not None
             )
+            data["l2_deferred"] = self._pending_l2 is not None
             data["restored_preset"] = self._restored_preset
             data["playground_active"] = self._playground_active
             return data
+    def _current_l2(self) -> int:
+        return int(getattr(getattr(self._engine, "_latest_input", None), "l2", 0))
     def _current_r2(self) -> int:
         return int(getattr(getattr(self._engine, "_latest_input", None), "r2", 0))
+    def _current_wire_triggers(
+        self, *, now: float | None = None
+    ) -> tuple[TriggerEffect, TriggerEffect, tuple[int, int, int] | None]:
+        last_cmd = getattr(self._engine, "_last_sent_command", None)
+        if isinstance(last_cmd, OutputCommand):
+            return (
+                last_cmd.left_trigger or _OFF,
+                last_cmd.right_trigger or _OFF,
+                last_cmd.lightbar_rgb,
+            )
+        arb = getattr(self._engine, "_arbiter", None)
+        if arb is not None:
+            with contextlib.suppress(Exception):
+                cmd = arb.resolve(now=now).command
+                return (cmd.left_trigger or _OFF, cmd.right_trigger or _OFF, cmd.lightbar_rgb)
+        return _OFF, _OFF, None
+    def _write_manual_layer(
+        self,
+        cmd: OutputCommand,
+        *,
+        label: str,
+        ttl_seconds: float | None,
+        now: float | None,
+        flush: bool = True,
+    ) -> None:
+        arb = getattr(self._engine, "_arbiter", None)
+        flush_fn = getattr(self._engine, "_flush_output_safe", None)
+        if arb is not None and callable(flush_fn):
+            with contextlib.suppress(OSError, RuntimeError):
+                arb.set_layer("MANUAL_LAB", cmd, label=label, ttl_seconds=ttl_seconds, now=now)
+                if flush:
+                    flush_fn(now=now, note=label)
+        else:
+            with contextlib.suppress(OSError, RuntimeError):
+                self._engine.apply_manual_command(cmd, label=label, now=now)
+    def _clear_manual_layer(self, *, now: float | None, flush: bool = True) -> None:
+        arb = getattr(self._engine, "_arbiter", None)
+        flush_fn = getattr(self._engine, "_flush_output_safe", None)
+        if arb is not None and callable(flush_fn):
+            with contextlib.suppress(OSError, RuntimeError):
+                arb.clear_layer("MANUAL_LAB")
+                if flush:
+                    flush_fn(now=now, note="clear_manual")
+        else:
+            with contextlib.suppress(OSError, RuntimeError):
+                self._engine.clear_manual_override(now=now)
     def _is_yield_active(self) -> bool:
         return bool(getattr(self._engine, "is_yielding_hid", False))
     def _read_current_eco_throttle(self) -> bool:
@@ -244,29 +296,50 @@ class EasyPresetController:
         return False
     def _apply_triggers_and_led(
         self, st: EasyModeState, spec: _PresetSpec,
-        *, yield_active: bool, r2: int, now: float | None, flash_mode: bool = True,
-        sync_adapt: bool = True,
+        *, yield_active: bool, l2: int, r2: int, now: float | None, flash_mode: bool = True,
+        sync_adapt: bool = True, flush: bool = True,
     ) -> bool:
         left_eff = scale_trigger_effect(spec.left, st.trigger_strength_pct)
         right_eff = scale_trigger_effect(spec.right, st.trigger_strength_pct)
-        r2_def, label = r2 >= _R2_MID_PULL_THRESHOLD, f"easy:{st.preset}"
+        l2_def = l2 >= _R2_MID_PULL_THRESHOLD
+        r2_def = r2 >= _R2_MID_PULL_THRESHOLD
+        label = f"easy:{st.preset}"
         with self._lock:
-            self._pending_r2 = (right_eff, label) if r2_def else None
+            self._pending_l2 = (
+                (None if st.preset == "auto" else left_eff, label) if l2_def else None
+            )
+            self._pending_r2 = (
+                (None if st.preset == "auto" else right_eff, label) if r2_def else None
+            )
+            self._playground_expires_at = None
+            self._rumble_expires_at = None
         if yield_active:
             return r2_def
         adapt_def = False
+        cur_l, cur_r, _cur_rgb = self._current_wire_triggers(now=now)
         if st.preset == "auto":
             if sync_adapt:
                 adapt_def = self._apply_auto_adapt(st.auto_adapt, r2=r2)
-            if not r2_def:
-                with contextlib.suppress(OSError, RuntimeError):
-                    self._engine.clear_manual_override(now=now)
+            if not l2_def and not r2_def:
+                self._clear_manual_layer(now=now, flush=flush)
+            else:
+                hold_cmd = OutputCommand(
+                    left_trigger=cur_l if l2_def else None,
+                    right_trigger=cur_r if r2_def else None,
+                    allow_unofficial_triggers=False,
+                )
+                self._write_manual_layer(
+                    hold_cmd, label=label, ttl_seconds=None, now=now,
+                    flush=flush and not (l2_def and r2_def),
+                )
         else:
-            cmd = (OutputCommand(left_trigger=left_eff, lightbar_rgb=spec.rgb) if r2_def
-                   else OutputCommand(left_trigger=left_eff, right_trigger=right_eff,
-                                      lightbar_rgb=spec.rgb))
-            with contextlib.suppress(OSError, RuntimeError):
-                self._engine.apply_manual_command(cmd, label=label, now=now)
+            cmd = OutputCommand(
+                left_trigger=cur_l if l2_def else left_eff,
+                right_trigger=cur_r if r2_def else right_eff,
+                lightbar_rgb=spec.rgb,
+                allow_unofficial_triggers=False,
+            )
+            self._write_manual_layer(cmd, label=label, ttl_seconds=None, now=now, flush=flush)
         if flash_mode:
             self._trigger_mode_flash(st.preset, yield_active=yield_active, r2=r2)
         return bool(r2_def or adapt_def)
@@ -303,35 +376,74 @@ class EasyPresetController:
             with contextlib.suppress(Exception):
                 flash(preset, yield_active=yield_active, r2=r2,
                       vcm_tap_cb=self._schedule_vcm_tap)
-    def _flush_pending_r2(
-        self, eff: TriggerEffect | None, label: str, *, preset: EasyPresetId,
-        clean_now: float | None,
-    ) -> None:
-        with contextlib.suppress(OSError, RuntimeError):
-            if eff is None or preset == "auto":
-                self._engine.clear_manual_override(now=clean_now)
-                if label.startswith("easy:playground"):
-                    with self._lock:
-                        self._playground_active = None
-            else:
-                self._engine.apply_manual_command(
-                    OutputCommand(right_trigger=eff), label=label, now=clean_now)
-    def poll_pending_release(self, *, now: float | None = None) -> bool:
-        """Apply deferred R2 trigger swap & auto_adapt disable once R2 < 16 and not yielding."""
+    def poll_pending_release(
+        self, *, now: float | None = None, flush: bool = True
+    ) -> bool:
+        """Apply deferred L2/R2 trigger swaps, TTL restores, and auto_adapt once < 16."""
         clean_now = None if now is None else _validate_now(now, self._clock)
-        if self._is_yield_active() or self._current_r2() >= _R2_MID_PULL_THRESHOLD:
+        if self._is_yield_active():
             return False
+        ts = float(self._clock()) if clean_now is None else clean_now
+        l2, r2 = self._current_l2(), self._current_r2()
+        l2_down, r2_down = l2 >= _R2_MID_PULL_THRESHOLD, r2 >= _R2_MID_PULL_THRESHOLD
         with self._lock:
-            pending, pend_adapt = self._pending_r2, self._pending_auto_adapt
-            if pending is None and pend_adapt is None:
+            pg_exp = (
+                self._playground_expires_at is not None and ts >= self._playground_expires_at
+            )
+            rb_exp = self._rumble_expires_at is not None and ts >= self._rumble_expires_at
+            if pg_exp:
+                self._playground_expires_at = None
+                self._playground_active = None
+            if rb_exp:
+                self._rumble_expires_at = None
+            st = self._state
+        if pg_exp or rb_exp:
+            self._apply_triggers_and_led(
+                st, _PRESET_SPECS[st.preset], yield_active=False, l2=l2, r2=r2,
+                now=clean_now, flash_mode=False, sync_adapt=False, flush=flush,
+            )
+            return True
+        with self._lock:
+            pend_l = self._pending_l2 if not l2_down else None
+            pend_r = self._pending_r2 if not r2_down else None
+            pend_adapt = self._pending_auto_adapt if not r2_down else None
+            if pend_l is None and pend_r is None and pend_adapt is None:
                 return False
-            self._pending_r2 = self._pending_auto_adapt = None
+            if pend_l is not None:
+                self._pending_l2 = None
+            if pend_r is not None:
+                self._pending_r2 = None
+            if pend_adapt is not None:
+                self._pending_auto_adapt = None
+            rem_l, rem_r = self._pending_l2, self._pending_r2
+            pg_active = self._playground_active
+            pg_exp_ts = self._playground_expires_at
             st = self._state
         if pend_adapt is not None:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 self._engine.set_auto_profile_enabled(pend_adapt)
-        if pending is not None:
-            self._flush_pending_r2(pending[0], pending[1], preset=st.preset, clean_now=clean_now)
+        if pend_l is None and pend_r is None:
+            return True
+        if pg_active is not None and pg_active in _PLAYGROUND_EFFECTS:
+            pg_l, pg_r = _PLAYGROUND_EFFECTS[pg_active]
+            cur_l, cur_r, _ = self._current_wire_triggers(now=clean_now)
+            cmd = OutputCommand(
+                left_trigger=cur_l if rem_l is not None else pg_l,
+                right_trigger=cur_r if rem_r is not None else pg_r,
+                allow_unofficial_triggers=False,
+            )
+            rem_ttl = (
+                max(0.05, pg_exp_ts - ts) if pg_exp_ts is not None else _PLAYGROUND_TTL_S
+            )
+            self._write_manual_layer(
+                cmd, label=f"easy:playground:{pg_active}", ttl_seconds=rem_ttl,
+                now=clean_now, flush=flush,
+            )
+            return True
+        self._apply_triggers_and_led(
+            st, _PRESET_SPECS[st.preset], yield_active=False, l2=l2, r2=r2,
+            now=clean_now, flash_mode=False, sync_adapt=False, flush=flush,
+        )
         return True
     def apply_preset(
         self, preset: EasyPresetId | None = None, *, trigger_strength_pct: int | None = None,
@@ -356,7 +468,9 @@ class EasyPresetController:
             if preset is not None:
                 self._restored_preset = None
                 self._playground_active = None
-        spec, r2 = _PRESET_SPECS[nxt.preset], self._current_r2()
+                self._playground_expires_at = None
+                self._rumble_expires_at = None
+        spec, l2, r2 = _PRESET_SPECS[nxt.preset], self._current_l2(), self._current_r2()
         adapt_def = (
             self._apply_auto_adapt(nxt.auto_adapt, r2=r2) if auto_adapt is not None else False
         )
@@ -366,7 +480,7 @@ class EasyPresetController:
             )
         r2_def = (
             self._apply_triggers_and_led(
-                nxt, spec, yield_active=self._is_yield_active(), r2=r2, now=clean_now,
+                nxt, spec, yield_active=self._is_yield_active(), l2=l2, r2=r2, now=clean_now,
                 flash_mode=(preset is not None), sync_adapt=(auto_adapt is None),
             )
             if (preset is not None or trigger_strength_pct is not None)
@@ -398,17 +512,27 @@ class EasyPresetController:
             bool(getattr(self._engine, "_explicit_mock", False)),
         )
     def _fire_hid_rumble_fallback(self, gain: float, *, now: float) -> bool:
-        """Bounded 160ms HID rumble pulse fallback when 4ch WASAPI is unavailable (CJ-39)."""
+        """Bounded 160ms HID rumble pulse fallback preserving active triggers & lightbar."""
         arb = getattr(self._engine, "_arbiter", None)
         flush_fn = getattr(self._engine, "_flush_output_safe", None)
         if arb is None or not callable(flush_fn):
             return False
         lvl = max(32, min(140, round(gain * 180)))
+        cur_l, cur_r, cur_rgb = self._current_wire_triggers(now=now)
         cmd = OutputCommand(
-            motor_left=lvl, motor_right=lvl, enable_rumble=True, preserve_audio_haptics=True,
+            left_trigger=cur_l,
+            right_trigger=cur_r,
+            lightbar_rgb=cur_rgb,
+            motor_left=lvl,
+            motor_right=lvl,
+            enable_rumble=True,
+            preserve_audio_haptics=True,
+            allow_unofficial_triggers=False,
         )
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             arb.set_layer("MANUAL_LAB", cmd, label="easy:feel_rumble", ttl_seconds=0.16, now=now)
+            with self._lock:
+                self._rumble_expires_at = now + 0.16
             flush_fn(now=now, note="easy:feel_rumble")
             return True
         return False
@@ -462,12 +586,15 @@ class EasyPresetController:
         if not connected or (is_mock and not explicit_mock):
             return {"sensation": sensation, "active": False, "ttl_s": _PLAYGROUND_TTL_S,
                     "reason": "no_controller", "r2_deferred": False}
-        r2_down = self._current_r2() >= _R2_MID_PULL_THRESHOLD
+        l2, r2 = self._current_l2(), self._current_r2()
+        l2_down = l2 >= _R2_MID_PULL_THRESHOLD
+        r2_down = r2 >= _R2_MID_PULL_THRESHOLD
         if sensation == "stop":
-            return self._stop_feel_playground(r2_down=r2_down, now=ts)
+            return self._stop_feel_playground(l2=l2, r2=r2, now=ts)
         if sensation == "rain_vcm":
             with self._lock:
                 self._playground_active = "rain_vcm"
+                self._playground_expires_at = ts + _PLAYGROUND_TTL_S
             if not is_mock and str(getattr(self._engine, "effective_connection_mode", "")) == "usb":
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
                     self._engine.run_channel_test("vcm_both", duration_ms=240, gain=0.45)
@@ -479,47 +606,47 @@ class EasyPresetController:
         left_eff.encode(allow_unofficial=False)
         right_eff.encode(allow_unofficial=False)
         return self._apply_playground_triggers(
-            sensation, left_eff, right_eff, r2_down=r2_down, now=ts,
+            sensation, left_eff, right_eff, l2_down=l2_down, r2_down=r2_down, now=ts,
         )
 
-    def _stop_feel_playground(self, *, r2_down: bool, now: float) -> dict[str, object]:
-        if r2_down:
-            with self._lock:
-                self._pending_r2 = (None, "easy:playground:stop")
-            return {"sensation": "stop", "active": False, "ttl_s": _PLAYGROUND_TTL_S,
-                    "reason": "r2_deferred", "r2_deferred": True}
+    def _stop_feel_playground(self, *, l2: int, r2: int, now: float) -> dict[str, object]:
+        l2_down = l2 >= _R2_MID_PULL_THRESHOLD
+        r2_down = r2 >= _R2_MID_PULL_THRESHOLD
         with self._lock:
-            self._pending_r2 = None
             self._playground_active = None
-        with contextlib.suppress(OSError, RuntimeError):
-            self._engine.clear_manual_override(now=now)
+            self._playground_expires_at = None
+            self._rumble_expires_at = None
+            st = self._state
+        self._apply_triggers_and_led(
+            st, _PRESET_SPECS[st.preset], yield_active=False, l2=l2, r2=r2,
+            now=now, flash_mode=False, sync_adapt=False, flush=True,
+        )
+        deferred = l2_down or r2_down
         return {"sensation": "stop", "active": False, "ttl_s": _PLAYGROUND_TTL_S,
-                "reason": "stopped", "r2_deferred": False}
+                "reason": "r2_deferred" if deferred else "stopped", "r2_deferred": r2_down}
     def _apply_playground_triggers(
         self, sensation: str, left_eff: TriggerEffect, right_eff: TriggerEffect,
-        *, r2_down: bool, now: float,
+        *, l2_down: bool, r2_down: bool, now: float,
     ) -> dict[str, object]:
         label = f"easy:playground:{sensation}"
+        cur_l, cur_r, _cur_rgb = self._current_wire_triggers(now=now)
         with self._lock:
             self._playground_active = sensation
+            self._playground_expires_at = now + _PLAYGROUND_TTL_S
+            self._rumble_expires_at = None
+            self._pending_l2 = (left_eff, label) if l2_down else None
             self._pending_r2 = (right_eff, label) if r2_down else None
         cmd = OutputCommand(
-            left_trigger=left_eff, right_trigger=None if r2_down else right_eff,
+            left_trigger=cur_l if l2_down else left_eff,
+            right_trigger=cur_r if r2_down else right_eff,
             allow_unofficial_triggers=False,
         )
-        arb = getattr(self._engine, "_arbiter", None)
-        flush_fn = getattr(self._engine, "_flush_output_safe", None)
-        if arb is not None and callable(flush_fn):
-            with contextlib.suppress(OSError, RuntimeError):
-                arb.set_layer(
-                    "MANUAL_LAB", cmd, label=label, ttl_seconds=_PLAYGROUND_TTL_S, now=now,
-                )
-                flush_fn(now=now, note=label)
-        else:
-            with contextlib.suppress(OSError, RuntimeError):
-                self._engine.apply_manual_command(cmd, label=label, now=now)
+        self._write_manual_layer(
+            cmd, label=label, ttl_seconds=_PLAYGROUND_TTL_S, now=now, flush=True
+        )
         return {"sensation": sensation, "active": True, "ttl_s": _PLAYGROUND_TTL_S,
-                "reason": "r2_deferred" if r2_down else "ok", "r2_deferred": r2_down}
+                "reason": "r2_deferred" if (l2_down or r2_down) else "ok",
+                "r2_deferred": r2_down}
 def plan_p10_chords(
     st: Any, state: InputState, edge: EdgeTelemetryState, mute_down: bool,
     ts: float, fn_repeat_s: float, ops: list[tuple[str, float]],

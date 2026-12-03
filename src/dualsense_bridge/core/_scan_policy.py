@@ -382,10 +382,11 @@ def _resolve_safe_layout_dirs(
     return dirs[:_MAX_LAYOUT_SCAN_DIRS]
 
 
-def _find_safe_exe_in_dir(
+def _find_all_safe_exes_in_dir(
     leaf_dir: pathlib.Path, wanted_lower: frozenset[str] | Mapping[str, object]
-) -> pathlib.Path | None:
+) -> list[pathlib.Path]:
     is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
+    hits: list[pathlib.Path] = []
     try:
         with os.scandir(leaf_dir) as entries:
             for entry in entries:
@@ -393,10 +394,18 @@ def _find_safe_exe_in_dir(
                     continue
                 child = pathlib.Path(entry.path)
                 if entry.is_file(follow_symlinks=False) and not is_sym(child):
-                    return child
+                    hits.append(child)
     except OSError:
-        return None
-    return None
+        return []
+    hits.sort(key=lambda p: p.name.lower())
+    return hits
+
+
+def _find_safe_exe_in_dir(
+    leaf_dir: pathlib.Path, wanted_lower: frozenset[str] | Mapping[str, object]
+) -> pathlib.Path | None:
+    hits = _find_all_safe_exes_in_dir(leaf_dir, wanted_lower)
+    return hits[0] if hits else None
 
 
 def _list_safe_dir_files(
@@ -599,3 +608,82 @@ def remove_user_scan_dir(
         remaining_raw, validate_scan_dir_policy, strict=False, cap=MAX_USER_SCAN_DIRS
     )
     return _write_scan_dirs_validated(valid_remaining, root, validator=validate_scan_dir_policy)
+
+
+class _DirScanCache:
+    """Single-pass bounded os.scandir cache shared across custom layout probing and BFS."""
+
+    def __init__(self, budget: int) -> None:
+        self.remaining = max(0, budget)
+        self._cache: dict[pathlib.Path, tuple[list[pathlib.Path], list[pathlib.Path]]] = {}
+
+    def scan(self, cur: pathlib.Path) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
+        cached = self._cache.get(cur)
+        if cached is not None:
+            return cached
+        if self.remaining <= 0 or is_symlink_or_reparse(cur):
+            return [], []
+        self.remaining -= 1
+        files: list[pathlib.Path] = []
+        dirs: list[pathlib.Path] = []
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name.lower())
+        except OSError:
+            self._cache[cur] = (files, dirs)
+            return files, dirs
+        for entry in entries:
+            child = pathlib.Path(entry.path)
+            try:
+                is_file = entry.is_file(follow_symlinks=False)
+                is_dir = not is_file and entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_file and not is_symlink_or_reparse(child):
+                files.append(child)
+            elif is_dir and not is_symlink_or_reparse(child):
+                dirs.append(child)
+        self._cache[cur] = (files, dirs)
+        return files, dirs
+
+    def list_child_dirs(
+        self,
+        cur: pathlib.Path,
+        segment: str,
+        *,
+        skip_assets: bool = False,
+        limit: int | None = None,
+    ) -> list[pathlib.Path]:
+        _, dirs = self.scan(cur)
+        seg_low = segment.lower()
+        out: list[pathlib.Path] = []
+        for child in dirs:
+            low = child.name.lower()
+            if segment != "*" and low != seg_low:
+                continue
+            if skip_assets and segment == "*" and low in _SKIP_CUSTOM_ASSET_DIRS:
+                continue
+            out.append(child)
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def resolve_layout_dirs(
+        self, root: pathlib.Path, segments: tuple[str, ...]
+    ) -> list[pathlib.Path]:
+        dirs = [root]
+        for seg in segments:
+            nxt: list[pathlib.Path] = []
+            for cur in dirs:
+                remaining = _MAX_LAYOUT_SCAN_DIRS - len(nxt)
+                if remaining <= 0 or self.remaining <= 0:
+                    break
+                nxt.extend(
+                    self.list_child_dirs(
+                        cur, seg, skip_assets=(seg == "*"), limit=remaining
+                    )
+                )
+            if not nxt:
+                return []
+            dirs = nxt
+        return dirs[:_MAX_LAYOUT_SCAN_DIRS]
