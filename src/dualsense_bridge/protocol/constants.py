@@ -135,13 +135,18 @@ class MuteControl(IntFlag):
     """Power-save / audio mute control bitmask for output common[9] (ValidFlag1.POWER_SAVE_MUTE)."""
 
     NONE = 0x00
+    TOUCH_POWER_SAVE = 0x01
+    MOTION_POWER_SAVE = 0x02
+    HAPTIC_POWER_SAVE = 0x04
+    AUDIO_POWER_SAVE = 0x08
+    # Non-conflicting legacy aliases for power-save bits 0, 1, 3
     TOUCH_MUTE = 0x01
     MOTION_MUTE = 0x02
-    HAPTIC_MUTE = 0x04
     AUDIO_MUTE = 0x08
     MIC_MUTE = 0x10
     SPEAKER_MUTE = 0x20
     HEADPHONE_MUTE = 0x40
+    HAPTIC_MUTE = 0x80
 
 
 class MuteLedMode(IntEnum):

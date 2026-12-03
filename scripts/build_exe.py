@@ -140,19 +140,51 @@ def _scrub_home_dir(text: str) -> str:
 
 
 def _scrub_excerpt(text: str, *, limit: int = 300) -> str:
-    cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', text)
-    cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
-    cleaned = _PATH_SCRUB_RE.sub("<path>", cleaned)
-    cleaned = _ENV_SCRUB_RE.sub("<path>", cleaned)
-    cleaned = _scrub_home_dir(cleaned)
-    cleaned = _MAC_SCRUB_RE.sub("<mac>", cleaned)
-    cleaned = _DOT_MAC_SCRUB_RE.sub("<mac>", cleaned)
-    cleaned = _BEARER_SCRUB_RE.sub("Bearer <redacted>", cleaned)
-    cleaned = _SERIAL_SCRUB_RE.sub(r"\1=<redacted>", cleaned)
+    src_dir = str(REPO_ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from dualsense_bridge.doctor._scrub import scrub_pii_text
+
+        cleaned = scrub_pii_text(text)
+    except Exception:
+        cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', text)
+        cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
+        cleaned = _PATH_SCRUB_RE.sub("<path>", cleaned)
+        cleaned = _ENV_SCRUB_RE.sub("<path>", cleaned)
+        cleaned = _scrub_home_dir(cleaned)
+        cleaned = _MAC_SCRUB_RE.sub("<mac>", cleaned)
+        cleaned = _DOT_MAC_SCRUB_RE.sub("<mac>", cleaned)
+        cleaned = _BEARER_SCRUB_RE.sub("Bearer <redacted>", cleaned)
+        cleaned = _SERIAL_SCRUB_RE.sub(r"\1=<redacted>", cleaned)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
     if len(cleaned) > limit:
         return cleaned[:limit] + "..."
     return cleaned
+
+
+_LOCK_PIN_RE = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)", re.MULTILINE)
+
+
+def _verify_locked_runtime_versions(
+    lock_path: pathlib.Path = REPO_ROOT / "requirements.lock",
+) -> list[str]:
+    """Verify installed runtime package versions match pinned versions in requirements.lock."""
+    import importlib.metadata
+
+    if not lock_path.is_file():
+        return [f"Missing lockfile: {_display_path(lock_path)}"]
+    text = lock_path.read_text(encoding="utf-8")
+    mismatches: list[str] = []
+    for pkg_name, pinned_ver in _LOCK_PIN_RE.findall(text):
+        try:
+            installed = importlib.metadata.version(pkg_name)
+        except importlib.metadata.PackageNotFoundError:
+            mismatches.append(f"{pkg_name}: missing (expected {pinned_ver})")
+            continue
+        if installed != pinned_ver:
+            mismatches.append(f"{pkg_name}: installed {installed} != locked {pinned_ver}")
+    return mismatches
 
 
 def _is_symlink_or_junction(path: pathlib.Path) -> bool:
@@ -305,6 +337,11 @@ def _ensure_pyinstaller_available() -> str:
 
 def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathlib.Path:
     """Run PyInstaller against dualsense_bridge.spec and return built .exe path."""
+    mismatches = _verify_locked_runtime_versions()
+    if mismatches:
+        raise RuntimeError(
+            "Installed runtime packages diverge from requirements.lock: " + "; ".join(mismatches)
+        )
     spec_path = _validate_repo_artifact(SPEC_FILE, expected_suffix=".spec", require_repo_root=True)
     if not spec_path.is_file():
         raise FileNotFoundError(f"PyInstaller spec not found: {_display_path(spec_path)}")

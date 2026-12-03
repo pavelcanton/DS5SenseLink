@@ -31,9 +31,12 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install package and dev dependencies
+      - name: Install hash-verified runtime dependencies and package
         shell: bash
-        run: python -m pip install -e ".[dev]"
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install --no-deps -e .
+          python -m pip install "pytest>=8.0.0" "pytest-cov>=5.0.0"
 
       - name: Check upstream releases and validate catalogs
         id: check

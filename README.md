@@ -92,7 +92,7 @@ dualsense-bridge ctl doctor --markdown
   .\DualSenseBridge.exe serve --mock --port 8765 --no-browser
   .\DualSenseBridge.exe serve --tray --minimized --dsu-port 26760
   .\DualSenseBridge.exe ctl status --json
-  .\DualSenseBridge.exe ctl profile select fps_tactical
+  .\DualSenseBridge.exe ctl profile select fps_shooter
   .\DualSenseBridge.exe ctl easy preset fps --triggers 85 --haptics 75
   .\DualSenseBridge.exe ctl overlay-url --layout strip --theme glass
   .\DualSenseBridge.exe ctl doctor --markdown
