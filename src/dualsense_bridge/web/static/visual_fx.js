@@ -19,7 +19,21 @@
   ];
 
   let lastHaloKey = "";
-  let hydratedInitial = false;
+  let showAllTriggerParams = false;
+  const dirtyControls = new Set();
+  const hasMatchMedia = typeof window.matchMedia === "function";
+  const mqForced = hasMatchMedia ? window.matchMedia("(forced-colors: active)") : null;
+  const mqPrefersLight = hasMatchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+  const isForcedColors = () => Boolean(mqForced && mqForced.matches);
+  const isLightTheme = () => Boolean(document.documentElement && document.documentElement.getAttribute("data-theme") === "light");
+  const watchedCanvases = new WeakSet();
+  const canvasResizeObs = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => {
+      if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+        window.dispatchEvent(new CustomEvent("dsb:theme-change"));
+      }
+    })
+    : null;
 
   function safeNum(v, fb = 0) {
     if (v === null || v === undefined || v === "" || typeof v === "boolean") return fb;
@@ -51,34 +65,50 @@
   }
 
   function getCanvasPalette(canvas) {
-    const hasMM = typeof window.matchMedia === "function";
-    const forced = hasMM && !!window.matchMedia("(forced-colors: active)").matches;
-    const light = hasMM && !!window.matchMedia("(prefers-color-scheme: light)").matches;
+    const forced = isForcedColors();
+    const osLight = Boolean(mqPrefersLight && mqPrefersLight.matches);
     if (!forced) {
-      return { forced: false, bg: "#070c18", text: "#94a3b8", accent: "#56ccf2" };
+      if (isLightTheme()) {
+        return {
+          forced: false, isLight: true, bg: "#f8fafd", text: "#334155",
+          grid: "rgba(51, 65, 85, 0.22)", gridZero: "rgba(51, 65, 85, 0.45)",
+          l2: "#0369a1", r2: "#be123c",
+          l2Fill: "rgba(3, 105, 161, 0.24)", l2FillMid: "rgba(3, 105, 161, 0.08)",
+          r2Fill: "rgba(190, 18, 60, 0.22)", r2FillMid: "rgba(190, 18, 60, 0.08)",
+          l2Prev: "#0284c7", r2Prev: "#e11d48", l2Tag: "#0369a1", r2Tag: "#be123c",
+          pillBg: "rgba(248, 250, 253, 0.94)", accent: "#0369a1",
+        };
+      }
+      return {
+        forced: false, isLight: false, bg: "#070c18", text: "#94a3b8",
+        grid: "rgba(71, 85, 105, 0.38)", gridZero: "rgba(148, 163, 184, 0.34)",
+        l2: "#56ccf2", r2: "#fb7185",
+        l2Fill: "rgba(86, 204, 242, 0.32)", l2FillMid: "rgba(0, 96, 214, 0.12)",
+        r2Fill: "rgba(251, 113, 133, 0.30)", r2FillMid: "rgba(225, 29, 72, 0.11)",
+        l2Prev: "#bae6fd", r2Prev: "#fecdd3", l2Tag: "#7dd3fc", r2Tag: "#fda4af",
+        pillBg: "rgba(7, 12, 24, 0.92)", accent: "#56ccf2",
+      };
     }
     const gcs = typeof window.getComputedStyle === "function" ? window.getComputedStyle : null;
     const cs = canvas && gcs ? gcs(canvas) : null;
     const bodyCs = document.body && gcs ? gcs(document.body) : null;
     const bg = (cs && validCssColor(cs.backgroundColor) && cs.backgroundColor)
       || (bodyCs && validCssColor(bodyCs.backgroundColor) && bodyCs.backgroundColor)
-      || (light ? "#ffffff" : "#000000");
-    const text = cs && validCssColor(cs.color) ? cs.color : (light ? "#000000" : "#ffffff");
+      || (osLight ? "#ffffff" : "#000000");
+    const text = cs && validCssColor(cs.color) ? cs.color : (osLight ? "#000000" : "#ffffff");
     const bCol = cs ? (validCssColor(cs.borderTopColor) ? cs.borderTopColor : cs.borderColor) : "";
-    const accent = validCssColor(bCol) && bCol !== text ? bCol : (light ? "#005a9e" : "#1aebff");
-    return { forced: true, bg, text, accent };
+    const accent = validCssColor(bCol) && bCol !== text ? bCol : (osLight ? "#005a9e" : "#1aebff");
+    return { forced: true, isLight: osLight, bg, text, accent, l2: accent, r2: text, l2Tag: accent, r2Tag: text, pillBg: bg };
   }
 
   function bindThemeMedia() {
     if (window.DSB && window.DSB._themeMediaBound) return;
-    if (typeof window.matchMedia !== "function") return;
     const notify = () => {
       if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
         window.dispatchEvent(new CustomEvent("dsb:theme-change"));
       }
     };
-    ["(forced-colors: active)", "(prefers-color-scheme: light)"].forEach((q) => {
-      const mq = window.matchMedia(q);
+    [mqForced, mqPrefersLight].forEach((mq) => {
       if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", notify);
     });
     if (window.DSB) window.DSB._themeMediaBound = true;
@@ -86,11 +116,17 @@
 
   function syncCanvasDpr(canvas, logicalW, logicalH) {
     if (!canvas) return null;
+    if (canvasResizeObs && !watchedCanvases.has(canvas)) {
+      watchedCanvases.add(canvas);
+      try { canvasResizeObs.observe(canvas); } catch (_e) { /* ignore non-Element mocks */ }
+    }
     const dpr = Math.max(1, safeNum(window.devicePixelRatio, 1));
     const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
     const cssW = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : logicalW;
     const ratio = cssW / Math.max(1, logicalW);
-    const scale = dpr === 1 && cssW > 0 && cssW < logicalW ? ratio : Math.min(2.5, Math.max(dpr, ratio));
+    const scale = dpr === 1 && cssW > 0 && cssW < logicalW
+      ? ratio
+      : (dpr > 1 && dpr < 2 ? Math.min(2.5, Math.max(dpr, dpr * ratio)) : Math.min(2.5, Math.max(dpr, ratio)));
     const targetW = Math.max(1, Math.round(logicalW * scale));
     const targetH = Math.max(1, Math.round(logicalH * scale));
     if (canvas.width !== targetW) canvas.width = targetW;
@@ -112,7 +148,7 @@
     if (!coords.length) return;
     const trace = () => { ctx.beginPath(); coords.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); };
     ctx.save();
-    if (isZero && !forced) ctx.globalAlpha = 0.42;
+    if (isZero && !forced) ctx.globalAlpha = 0.68;
     if (!dashed && !isZero && !forced && fillTop) {
       const grad = ctx.createLinearGradient(0, b.t, 0, b.h - b.b);
       grad.addColorStop(0, fillTop); grad.addColorStop(0.55, fillMid); grad.addColorStop(1, "rgba(7, 12, 24, 0)");
@@ -126,7 +162,7 @@
       ctx.strokeStyle = fillTop || stroke; ctx.lineWidth = 6; trace(); ctx.stroke();
     }
     ctx.strokeStyle = stroke;
-    ctx.lineWidth = isZero ? 1.4 : (dashed ? 2 : 2.5);
+    ctx.lineWidth = isZero ? 1.5 : (dashed ? 2 : 2.5);
     if (isZero) ctx.setLineDash([3, 3]);
     else if (dashed) ctx.setLineDash(opts.dash || [6, 4]);
     trace(); ctx.stroke(); ctx.setLineDash([]);
@@ -144,36 +180,46 @@
     const pal = getCanvasPalette(canvas);
     const b = { w, h, l: 34, r: 16, t: 16, b: 42, pw: w - 50, ph: h - 58 };
     ctx.clearRect(0, 0, w, h);
-    if (pal.forced) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
+    if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
     ctx.font = "10px ui-monospace, Consolas, monospace";
     for (let i = 0; i <= 4; i += 1) {
-      const y = b.t + (b.ph * i) / 4;
-      ctx.strokeStyle = pal.forced ? pal.text : (i === 4 ? "rgba(148, 163, 184, 0.34)" : "rgba(71, 85, 105, 0.38)");
+      const y = Math.round(b.t + (b.ph * i) / 4) + 0.5;
+      ctx.strokeStyle = pal.forced ? pal.text : (i === 4 ? pal.gridZero : pal.grid);
       ctx.lineWidth = 1;
       if (pal.forced && i < 4 && typeof ctx.setLineDash === "function") ctx.setLineDash([2, 4]);
       ctx.beginPath(); ctx.moveTo(b.l, y); ctx.lineTo(b.w - b.r, y); ctx.stroke();
       if (pal.forced && typeof ctx.setLineDash === "function") ctx.setLineDash([]);
-      ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
-      ctx.fillText(`F${8 - i * 2}`, 8, y + 3.5);
+      ctx.fillStyle = pal.text;
+      ctx.fillText(`F${8 - i * 2}`, 8, y + 3);
     }
     for (let z = 0; z < 10; z += 1) {
-      const x = b.l + (b.pw * z) / 9;
-      ctx.strokeStyle = pal.forced ? pal.text : "rgba(51, 65, 85, 0.32)";
+      const x = Math.round(b.l + (b.pw * z) / 9) + 0.5;
+      ctx.strokeStyle = pal.forced ? pal.text : pal.grid;
       ctx.lineWidth = 1;
       if (pal.forced && typeof ctx.setLineDash === "function") ctx.setLineDash([2, 4]);
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
       if (pal.forced && typeof ctx.setLineDash === "function") ctx.setLineDash([]);
-      ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
+      ctx.fillStyle = pal.text;
       ctx.fillText(`Z${z}`, x - 6, b.h - b.b + 13);
     }
     const lZero = !(Array.isArray(lPts) && lPts.some((v) => safeNum(v, 0) > 0.005));
     const rZero = !(Array.isArray(rPts) && rPts.some((v) => safeNum(v, 0) > 0.005));
     const bothZero = lZero && rZero;
-    plotSeriesEnhanced(ctx, b, lPts, pal.forced ? pal.accent : "#56ccf2", "rgba(86, 204, 242, 0.32)", "rgba(0, 96, 214, 0.12)", false, { isZero: lZero, yOffset: bothZero ? -0.6 : 0, forced: pal.forced });
-    plotSeriesEnhanced(ctx, b, rPts, pal.forced ? pal.text : "#fb7185", "rgba(251, 113, 133, 0.30)", "rgba(225, 29, 72, 0.11)", pal.forced, { isZero: rZero, yOffset: bothZero ? 0.6 : 0, forced: pal.forced });
+    plotSeriesEnhanced(ctx, b, lPts, pal.l2, pal.l2Fill, pal.l2FillMid, false, { isZero: lZero, yOffset: bothZero ? -0.6 : 0, forced: pal.forced });
+    plotSeriesEnhanced(ctx, b, rPts, pal.r2, pal.r2Fill, pal.r2FillMid, pal.forced, { isZero: rZero, yOffset: bothZero ? 0.6 : 0, forced: pal.forced });
     if (preview && Array.isArray(preview.curve)) {
-      const pCol = pal.forced ? (preview.side === "left" ? pal.accent : pal.text) : (preview.side === "left" ? "#bae6fd" : "#fecdd3");
+      const pCol = pal.forced ? (preview.side === "left" ? pal.accent : pal.text) : (preview.side === "left" ? pal.l2Prev : pal.r2Prev);
       plotSeriesEnhanced(ctx, b, preview.curve, pCol, null, null, true, { forced: pal.forced });
+      if (Number.isFinite(Number(preview.wallStart)) && Number.isFinite(Number(preview.wallEnd))) {
+        const ws = Math.max(0, Math.min(9, Number(preview.wallStart)));
+        const we = Math.max(ws, Math.min(9, Number(preview.wallEnd)));
+        const wx1 = b.l + (b.pw * ws) / 9;
+        const wx2 = b.l + (b.pw * we) / 9;
+        ctx.save();
+        ctx.fillStyle = pal.isLight ? "rgba(3, 105, 161, 0.12)" : "rgba(125, 211, 252, 0.10)";
+        ctx.fillRect(wx1, b.t, Math.max(2, wx2 - wx1), b.ph);
+        ctx.restore();
+      }
     }
 
     const l2Raw = Math.max(0, Math.min(255, safeNum(liveL2, 0)));
@@ -196,13 +242,13 @@
       ctx.strokeStyle = color; ctx.lineWidth = 1.8;
       ctx.beginPath(); ctx.moveTo(x, b.t); ctx.lineTo(x, b.h - b.b); ctx.stroke();
       const dy = sampleY(pts, raw);
-      ctx.fillStyle = color; ctx.strokeStyle = pal.forced ? pal.bg : "#070c18"; ctx.lineWidth = 1.5;
+      ctx.fillStyle = color; ctx.strokeStyle = pal.bg; ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.arc(x, dy, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       ctx.font = "bold 9px ui-monospace, Consolas, monospace";
       const tw = typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * 5.6;
       const pillW = Math.max(38, Math.ceil(tw + 10)); const pillH = 14;
       const px = Math.min(b.w - b.r - pillW - 1, Math.max(b.l + 1, x > b.w - b.r - pillW - 8 ? x - pillW - 4 : x + 4));
-      ctx.fillStyle = pal.forced ? pal.bg : "rgba(7, 12, 24, 0.92)";
+      ctx.fillStyle = pal.pillBg;
       ctx.strokeStyle = borderColor; ctx.lineWidth = 1;
       ctx.beginPath();
       if (typeof ctx.roundRect === "function") ctx.roundRect(px, pillY, pillW, pillH, 4); else ctx.rect(px, pillY, pillW, pillH);
@@ -210,15 +256,15 @@
       ctx.fillStyle = color; ctx.fillText(text, px + 5, pillY + 10);
       ctx.restore();
     };
-    drawNeedle(l2Raw, l2X, lPts, pal.forced ? pal.accent : "#7dd3fc", pal.forced ? pal.accent : "#56ccf2", "L2", b.t + 3);
-    drawNeedle(r2Raw, r2X, rPts, pal.forced ? pal.text : "#fda4af", pal.forced ? pal.text : "#fb7185", "R2", needlesClose ? b.t + 20 : b.t + 3);
+    drawNeedle(l2Raw, l2X, lPts, pal.l2Tag, pal.l2, "L2", b.t + 3);
+    drawNeedle(r2Raw, r2X, rPts, pal.r2Tag, pal.r2, "R2", needlesClose ? b.t + 20 : b.t + 3);
 
     const legY = b.h - 7;
-    ctx.fillStyle = pal.forced ? pal.accent : "#56ccf2";
+    ctx.fillStyle = pal.l2;
     ctx.beginPath(); ctx.arc(b.l + 4, legY - 3.5, 3, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = pal.forced ? pal.text : "#fb7185";
+    ctx.fillStyle = pal.r2;
     ctx.beginPath(); ctx.arc(b.l + 30, legY - 3.5, 3, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
+    ctx.fillStyle = pal.text;
     ctx.font = "10.5px system-ui";
     ctx.fillText("L2", b.l + 10, legY);
     ctx.fillText("R2", b.l + 36, legY);
@@ -253,17 +299,34 @@
     if (marker.getAttribute("x2") !== x) marker.setAttribute("x2", x);
   }
 
+  function mountTriggerShowAllToggle() {
+    const modeEl = $("trig-mode");
+    const grid = modeEl && modeEl.closest ? modeEl.closest(".form-grid") : null;
+    if (!grid || $("trig-show-all-params")) return;
+    const props = { id: "trig-show-all-params", type: "checkbox" };
+    const chk = document.createElement("input");
+    Object.entries(props).forEach(([k, v]) => chk.setAttribute(k, v));
+    chk.checked = showAllTriggerParams;
+    chk.addEventListener("change", () => { showAllTriggerParams = chk.checked; syncTriggerLabModeUi(); });
+    const lbl = document.createElement("label");
+    lbl.className = "checkbox-row field-wide";
+    lbl.setAttribute("for", "trig-show-all-params");
+    lbl.append(chk, document.createTextNode("Показать все параметры опкодов"));
+    grid.append(lbl);
+  }
+
   function syncTriggerLabModeUi() {
     const modeEl = $("trig-mode");
     if (!modeEl) return;
     const activeSet = new Set(MODE_ACTIVE_PARAMS[modeEl.value] || []);
     ALL_TRIG_PARAMS.forEach((id) => {
       const inp = $(id);
-      const wrap = inp ? inp.closest("label") : null;
+      const wrap = inp && inp.closest ? inp.closest("label") : null;
       if (!wrap) return;
       const isActive = activeSet.has(id);
       wrap.classList.toggle("param-active", isActive);
       wrap.classList.toggle("param-inactive", !isActive);
+      wrap.hidden = !isActive && !showAllTriggerParams;
     });
   }
 
@@ -334,20 +397,27 @@
     svg.classList.toggle("rumble-active", rumbling);
   }
 
-  function syncOutputControls(out) {
+  const SYNCED_CONTROL_IDS = new Set([
+    "inp-rgb", "inp-rumble-l", "inp-rumble-r", "inp-mute-led", "inp-pled", "inp-preserve-haptics",
+    "hap-hz", "hap-gain", "hap-rumble", "hap-a2h", "hap-r2v",
+    "mic-hpf", "mic-open", "mic-close", "mic-boost",
+  ]);
+
+  function syncOutputControls(out, force = false) {
     if (!out || typeof out !== "object") return;
-    const active = document.activeElement;
+    const active = force ? null : document.activeElement;
     const setVal = (id, val, lblId = null) => {
       const el = $(id);
-      if (!el || active === el || val === undefined || val === null) return;
-      el.value = String(val);
+      if (!el || (!force && (active === el || dirtyControls.has(id))) || val === undefined || val === null) return;
+      const next = String(val);
+      if (el.value !== next) el.value = next;
       if (lblId && window.DSB) window.DSB.setText($(lblId), el.value);
       syncRangeFill(el);
     };
     const setChk = (id, val) => {
       const el = $(id);
-      if (!el || active === el || typeof val !== "boolean") return;
-      el.checked = val;
+      if (!el || (!force && (active === el || dirtyControls.has(id))) || typeof val !== "boolean") return;
+      if (el.checked !== val) el.checked = val;
     };
     if (Array.isArray(out.lightbar_rgb) && out.lightbar_rgb.length >= 3) {
       setVal("inp-rgb", rgbToHexClamped(out.lightbar_rgb[0], out.lightbar_rgb[1], out.lightbar_rgb[2]));
@@ -359,23 +429,24 @@
     setChk("inp-preserve-haptics", out.preserve_audio_haptics);
   }
 
-  function hydrateInitialControls(snap) {
-    if (hydratedInitial || !snap) return;
-    hydratedInitial = true;
-    const active = document.activeElement;
+  function hydrateControlsFromSnapshot(snap, force = false) {
+    if (!snap) return;
+    if (force) dirtyControls.clear();
+    const active = force ? null : document.activeElement;
     const setVal = (id, val, lblId = null) => {
       const el = $(id);
-      if (!el || active === el || val === undefined || val === null) return;
-      el.value = String(val);
+      if (!el || (!force && (active === el || dirtyControls.has(id))) || val === undefined || val === null) return;
+      const next = String(val);
+      if (el.value !== next) el.value = next;
       if (lblId && window.DSB) window.DSB.setText($(lblId), el.value);
       syncRangeFill(el);
     };
     const setChk = (id, val) => {
       const el = $(id);
-      if (!el || active === el || typeof val !== "boolean") return;
-      el.checked = val;
+      if (!el || (!force && (active === el || dirtyControls.has(id))) || typeof val !== "boolean") return;
+      if (el.checked !== val) el.checked = val;
     };
-    syncOutputControls(snap.output || {});
+    syncOutputControls(snap.output || {}, force);
 
     const audio = snap.audio || {};
     const hc = audio.haptics_config || {};
@@ -406,14 +477,18 @@
     if (devPill && devPill.getAttribute("data-conn") !== connTag) {
       devPill.setAttribute("data-conn", connTag);
     }
-    updateAmbientHalo(out, connected);
-    updateSvgHardwareStates(inp, out, connected);
-    hydrateInitialControls(snap);
+    const ovTab = $("tab-overview");
+    if (!ovTab || !ovTab.hidden) {
+      updateAmbientHalo(out, connected);
+      updateSvgHardwareStates(inp, out, connected);
+    }
+    hydrateControlsFromSnapshot(snap, false);
     syncA2tThresholdMarker();
   }
 
   window.DSB = window.DSB || {};
   window.DSB.safeNum = safeNum;
+  window.DSB.isForcedColors = isForcedColors;
   window.DSB.getCanvasPalette = getCanvasPalette;
   window.DSB.syncCanvasDpr = syncCanvasDpr;
   bindThemeMedia();
@@ -422,11 +497,13 @@
   window.DSB.syncAllRangeFills = syncAllRangeFills;
   window.DSB.syncA2tThresholdMarker = syncA2tThresholdMarker;
   window.DSB.syncTriggerLabModeUi = syncTriggerLabModeUi;
-  window.DSB.syncOutputControls = syncOutputControls;
+  window.DSB.syncOutputControls = (out) => { ["inp-rgb", "inp-rumble-l", "inp-rumble-r", "inp-mute-led", "inp-pled", "inp-preserve-haptics"].forEach((id) => dirtyControls.delete(id)); syncOutputControls(out, true); };
 
   document.addEventListener("input", (evt) => {
     const target = evt.target;
-    if (target && target.tagName === "INPUT" && target.type === "range") {
+    if (!target) return;
+    if (target.id && SYNCED_CONTROL_IDS.has(target.id)) dirtyControls.add(target.id);
+    if (target.tagName === "INPUT" && target.type === "range") {
       syncRangeFill(target);
       if (target.id === "a2t-threshold") syncA2tThresholdMarker();
     }
@@ -434,6 +511,7 @@
   document.addEventListener("change", (evt) => {
     const target = evt.target;
     if (!target) return;
+    if (target.id && SYNCED_CONTROL_IDS.has(target.id)) dirtyControls.add(target.id);
     if (target.tagName === "INPUT" && target.type === "range") {
       syncRangeFill(target);
       if (target.id === "a2t-threshold") syncA2tThresholdMarker();
@@ -442,8 +520,20 @@
       syncAllRangeFills($("tab-triggers") || document);
     }
   });
+  document.addEventListener("click", (evt) => {
+    const t = evt.target;
+    if (!t || !t.id) return;
+    if (t.id === "btn-apply-output" || t.id === "btn-clear-manual" || t.id === "btn-hap-save" || t.id === "btn-hap-burst") {
+      dirtyControls.clear();
+    }
+  });
+  window.addEventListener("dsb:ui-mode-change", () => {
+    dirtyControls.clear();
+    if (window.DSB.lastSnapshot) hydrateControlsFromSnapshot(window.DSB.lastSnapshot, true);
+  });
   window.addEventListener("dsb:snapshot", handleSnapshot);
   window.addEventListener("DOMContentLoaded", () => {
+    mountTriggerShowAllToggle();
     syncAllRangeFills();
     syncTriggerLabModeUi();
     syncA2tThresholdMarker();

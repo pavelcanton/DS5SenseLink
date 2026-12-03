@@ -10,8 +10,16 @@
 
   let lastHealth = null, lastInput = null, lastDsuStatus = null, lastCanvasKey = "";
   let dsuPortDirty = false, dsuEditGen = 0, dsuInFlight = 0, benchWasLocked = false;
+  const lTrail = [], rTrail = [];
+  const fcMq = typeof window.matchMedia === "function" ? window.matchMedia("(forced-colors: active)") : null;
   const isStandbyMode = () => Boolean(window.DSB && typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot));
   const isBenchLocked = () => Boolean(isStandbyMode() || (window.DSB && window.DSB.lastSnapshot && window.DSB.lastSnapshot.connected === false && !window.DSB.lastSnapshot.is_mock));
+  const pushTrail = (arr, x, y) => {
+    const prev = arr.length ? arr[arr.length - 1] : null;
+    if (prev && Math.abs(prev[0] - x) < 0.015 && Math.abs(prev[1] - y) < 0.015) return;
+    arr.push([x, y]);
+    if (arr.length > 16) arr.shift();
+  };
 
   const unwrap = (res, key) => (res && typeof res === "object" && key in res ? res[key] : res);
   const finiteNum = (val, fallback = 0) => {
@@ -35,39 +43,53 @@
   }
 
   // --- F5: HIDPI CIRCULARITY & STICK CENTER CANVAS ---
-  function drawOneStickPlot(ctx, cx, cy, r, title, accent, stick, liveX, liveY, pal) {
-    const fc = !!(pal && pal.forced);
+  function drawOneStickPlot(ctx, cx, cy, r, title, accent, stick, liveX, liveY, trail, pal) {
+    const fc = !!(pal && pal.forced), isLight = !!(pal && pal.isLight);
     const colAccent = fc ? pal.accent : accent;
-    const colText = fc ? pal.text : "#94a3b8";
+    const colText = fc ? pal.text : (isLight ? "#334155" : "#94a3b8");
     ctx.save();
-    const ring = (rad, stroke, lw) => {
-      ctx.strokeStyle = fc ? pal.text : stroke; ctx.lineWidth = lw;
+    const ring = (rad, stroke, lw, lightStroke) => {
+      ctx.strokeStyle = fc ? pal.text : (isLight && lightStroke ? lightStroke : stroke);
+      ctx.lineWidth = lw;
       ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
     };
-    ring(r * 0.5, "rgba(148, 163, 184, 0.24)", 1);
-    ring(r, "rgba(148, 163, 184, 0.64)", 1.4);
-    ctx.strokeStyle = fc ? pal.text : "rgba(148, 163, 184, 0.28)";
+    ring(r * 0.05, "rgba(251, 191, 36, 0.50)", 1, "rgba(180, 83, 9, 0.55)");
+    ring(r * 0.5, "rgba(148, 163, 184, 0.24)", 1, "rgba(51, 65, 85, 0.24)");
+    ring(r, "rgba(148, 163, 184, 0.64)", 1.4, "rgba(51, 65, 85, 0.56)");
+    ctx.strokeStyle = fc ? pal.text : (isLight ? "rgba(51, 65, 85, 0.24)" : "rgba(148, 163, 184, 0.28)");
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(cx - r - 4, cy); ctx.lineTo(cx + r + 4, cy);
     ctx.moveTo(cx, cy - r - 4); ctx.lineTo(cx, cy + r + 4);
     ctx.stroke();
     const sectors = Array.isArray(stick.sector_radii) && stick.sector_radii.length === 36 ? stick.sector_radii : [];
-    const fillTint = accent === "#56ccf2" ? "rgba(86, 204, 242, 0.24)" : "rgba(251, 113, 133, 0.24)";
     const stepRad = (Math.PI * 2) / 36;
     for (let i = 0; i < sectors.length; i += 1) {
-      const rad = Math.max(0, Math.min(1.12, finiteNum(sectors[i], 0)));
+      const rad = Math.max(0, Math.min(1.16, finiteNum(sectors[i], 0)));
       if (rad <= 0.01) continue;
-      const a0 = i * stepRad; const a1 = (i + 1) * stepRad;
+      const err = Math.abs(rad - 1.0);
+      const a0 = i * stepRad, a1 = (i + 1) * stepRad;
+      const secStroke = fc ? pal.accent : err <= 0.08 ? (isLight ? "#059669" : "#10b981") : err <= 0.16 ? (isLight ? "#b45309" : "#f59e0b") : (isLight ? "#be123c" : "#f43f5e");
       if (!fc) {
-        ctx.fillStyle = fillTint;
+        ctx.fillStyle = err <= 0.08 ? "rgba(16, 185, 129, 0.22)" : err <= 0.16 ? "rgba(245, 158, 11, 0.24)" : "rgba(244, 63, 94, 0.26)";
         ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, rad * r, a0, a1); ctx.closePath(); ctx.fill();
       }
-      ctx.strokeStyle = colAccent; ctx.lineWidth = fc ? 2 : 1.8;
+      ctx.strokeStyle = secStroke; ctx.lineWidth = fc ? 2 : 1.8;
       ctx.beginPath(); ctx.arc(cx, cy, rad * r, a0, a1); ctx.stroke();
     }
-
-    const vx = cx + liveX * r; const vy = cy + liveY * r;
+    if (trail && trail.length > 1) {
+      ctx.strokeStyle = fc ? pal.text : (isLight ? "rgba(51, 65, 85, 0.34)" : "rgba(148, 163, 184, 0.38)");
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      trail.forEach((pt, idx) => {
+        const m = Math.hypot(pt[0], pt[1]), s = m > 1.2 ? 1.2 / m : 1;
+        const tx = cx + pt[0] * s * r, ty = cy + pt[1] * s * r;
+        if (idx === 0) ctx.moveTo(tx, ty); else ctx.lineTo(tx, ty);
+      });
+      ctx.stroke();
+    }
+    const rawMag = Math.hypot(liveX, liveY), vScale = rawMag > 1.2 ? 1.2 / rawMag : 1;
+    const vx = cx + liveX * vScale * r, vy = cy + liveY * vScale * r;
     ctx.strokeStyle = colAccent; ctx.lineWidth = 2.2;
     ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(vx, vy); ctx.stroke();
     ctx.fillStyle = colAccent;
@@ -76,12 +98,12 @@
     // Draw amber rest-center reticle AFTER live stick dot so drift is never hidden at center
     const restX = cx + Math.max(-1, Math.min(1, finiteNum(stick.center_x, 0))) * r;
     const restY = cy + Math.max(-1, Math.min(1, finiteNum(stick.center_y, 0))) * r;
-    ctx.strokeStyle = fc ? pal.text : "#fbbf24";
+    ctx.strokeStyle = fc ? pal.text : (isLight ? "#b45309" : "#fbbf24");
     ctx.lineWidth = 1.8;
     ctx.beginPath(); ctx.arc(restX, restY, 5.2, 0, Math.PI * 2); ctx.stroke();
 
     ctx.textAlign = "center";
-    ctx.fillStyle = fc ? pal.text : "#e2e8f0";
+    ctx.fillStyle = fc ? pal.text : (isLight ? "#0f172a" : "#e2e8f0");
     ctx.font = "600 11.5px system-ui, sans-serif";
     ctx.fillText(title, cx, 20);
     ctx.fillStyle = colText;
@@ -99,37 +121,32 @@
     const doctorTab = $("tab-doctor");
     if (!force && doctorTab && doctorTab.hidden) return;
     const sticks = (lastHealth && (lastHealth.sticks || (lastHealth.metrics && lastHealth.metrics.sticks))) || {};
-    const ls = sticks.left || {};
-    const rs = sticks.right || {};
-    const inp = lastInput || {};
-    const lx = normAxis(inp.lx);
-    const ly = normAxis(inp.ly);
-    const rx = normAxis(inp.rx);
-    const ry = normAxis(inp.ry);
-    const forcedColors = typeof window.matchMedia === "function" && !!window.matchMedia("(forced-colors: active)").matches;
-    const key = JSON.stringify([
-      ls.sector_radii, ls.center_x, ls.center_y, ls.drift_pct, ls.circularity_error_pct, ls.sectors_covered,
-      rs.sector_radii, rs.center_x, rs.center_y, rs.drift_pct, rs.circularity_error_pct, rs.sectors_covered,
-      lx.toFixed(2), ly.toFixed(2), rx.toFixed(2), ry.toFixed(2), window.devicePixelRatio || 1, forcedColors,
-    ]);
+    const ls = sticks.left || {}, rs = sticks.right || {}, inp = lastInput || {};
+    const lx = normAxis(inp.lx), ly = normAxis(inp.ly), rx = normAxis(inp.rx), ry = normAxis(inp.ry);
+    const forcedColors = Boolean(fcMq && fcMq.matches);
+    const theme = (document.documentElement && typeof document.documentElement.getAttribute === "function" && document.documentElement.getAttribute("data-theme")) || "dark";
+    const key = `${theme}|${forcedColors}|${window.devicePixelRatio || 1}|${lx.toFixed(2)},${ly.toFixed(2)},${rx.toFixed(2)},${ry.toFixed(2)}|`
+      + `${ls.sectors_covered || 0},${ls.drift_pct || 0},${ls.circularity_error_pct || 0},${ls.center_x || 0},${ls.center_y || 0}|`
+      + `${rs.sectors_covered || 0},${rs.drift_pct || 0},${rs.circularity_error_pct || 0},${rs.center_x || 0},${rs.center_y || 0}|${lTrail.length},${rTrail.length}`;
     if (!force && key === lastCanvasKey) return;
     lastCanvasKey = key;
 
-    const w = 640; const h = 250;
+    const w = 640, h = 250;
     const ctx = window.DSB && typeof window.DSB.syncCanvasDpr === "function"
       ? window.DSB.syncCanvasDpr(canvas, w, h) : canvas.getContext("2d");
     if (!ctx) return;
     const pal = window.DSB && typeof window.DSB.getCanvasPalette === "function"
-      ? window.DSB.getCanvasPalette(canvas) : { forced: false, bg: "#070c18", text: "#94a3b8", accent: "#56ccf2" };
+      ? window.DSB.getCanvasPalette(canvas)
+      : { forced: forcedColors, isLight: theme === "light", bg: theme === "light" ? "#f8fafd" : "#070c18", text: theme === "light" ? "#334155" : "#94a3b8", accent: "#56ccf2" };
 
     ctx.clearRect(0, 0, w, h);
-    if (pal.forced) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
-    drawOneStickPlot(ctx, 165, 118, 78, "L-Stick (Cyan)", "#56ccf2", ls, lx, ly, pal);
-    drawOneStickPlot(ctx, 475, 118, 78, "R-Stick (Rose)", "#fb7185", rs, rx, ry, pal);
+    if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
+    drawOneStickPlot(ctx, 165, 114, 64, "L-Stick (Cyan)", pal.isLight ? "#0369a1" : "#56ccf2", ls, lx, ly, lTrail, pal);
+    drawOneStickPlot(ctx, 475, 114, 64, "R-Stick (Rose)", pal.isLight ? "#be123c" : "#fb7185", rs, rx, ry, rTrail, pal);
     ctx.textAlign = "center";
-    ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
+    ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
     ctx.font = "10.5px system-ui, sans-serif";
-    ctx.fillText("Кольца 0.5 / 1.0 · 36 секторов · Amber: центр покоя · Вектор: живой стик", w / 2, 241);
+    ctx.fillText("Кольца 5% / 0.5 / 1.0 · 36 секторов (≤8% / ≤16% / >16%) · Amber: центр покоя", w / 2, 241);
   }
 
   function renderImuSample(sample) {
@@ -178,6 +195,15 @@
     const imuBadge = $("health-imu-badge");
     window.DSB.setText(imuBadge, imuCal ? "IMU 0x05: Активна" : "IMU 0x05: Fallback");
     window.DSB.setClass(imuBadge, imuCal ? "badge badge-ok" : "badge badge-warn");
+    const gradeBadge = $("health-grade-badge");
+    if (gradeBadge) {
+      const rawGrade = hl.grade || (polling.samples < 50 ? "insufficient_data" : "");
+      const gInfo = window.DSB_RU && typeof window.DSB_RU.formatGradeBadge === "function"
+        ? window.DSB_RU.formatGradeBadge(rawGrade) : { text: rawGrade || "Сбор данных", cls: "badge-info" };
+      const bdm = window.DSB.lastSnapshot && window.DSB.lastSnapshot.board_revision && window.DSB.lastSnapshot.board_revision.bdm_revision;
+      window.DSB.setText(gradeBadge, bdm ? `${gInfo.text} · ${bdm}` : gInfo.text);
+      window.DSB.setClass(gradeBadge, `badge ${gInfo.cls}`);
+    }
     window.DSB.setText($("health-m-ls"), `Drift ${finiteNum(ls.drift_pct).toFixed(1)}% · Err ${finiteNum(ls.circularity_error_pct).toFixed(1)}% · Snap ${finiteNum(ls.snapback_count)}`);
     window.DSB.setText($("health-m-rs"), `Drift ${finiteNum(rs.drift_pct).toFixed(1)}% · Err ${finiteNum(rs.circularity_error_pct).toFixed(1)}% · Snap ${finiteNum(rs.snapback_count)}`);
 
@@ -195,23 +221,16 @@
 
   function buildHealthLabCard() {
     const benchSteps = [
-      { id: "btn-health-off", step: "off", label: "Off (0x05)" },
-      { id: "btn-health-l2", step: "l2_soft", label: "L2 Soft (0x21)" },
-      { id: "btn-health-r2", step: "r2_soft", label: "R2 Soft (0x21)" },
-      { id: "btn-health-both", step: "both_medium", label: "Both Med" },
-      { id: "btn-health-rl", step: "rumble_left", label: "Rumble L" },
-      { id: "btn-health-rr", step: "rumble_right", label: "Rumble R" },
+      ["btn-health-off", "off", "Off (0x05)"], ["btn-health-l2", "l2_soft", "L2 Soft (0x21)"],
+      ["btn-health-r2", "r2_soft", "R2 Soft (0x21)"], ["btn-health-both", "both_medium", "Both Med"],
+      ["btn-health-rl", "rumble_left", "Rumble L"], ["btn-health-rr", "rumble_right", "Rumble R"],
     ];
-    const benchBtns = benchSteps.map((item) => {
-      const btn = el("button", { id: item.id, type: "button", className: "btn btn-secondary btn-xs", textContent: item.label });
+    const benchBtns = benchSteps.map(([id, step, label]) => {
+      const btn = el("button", { id, type: "button", className: "btn btn-secondary btn-xs", textContent: label });
       btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
-        if (isBenchLocked()) {
-          window.DSB.setText($("health-bench-status"), BENCH_STANDBY_MSG);
-          window.DSB.showAlert(BENCH_STANDBY_MSG, "warn");
-          return;
-        }
-        await window.DSB.apiJson("/api/health-lab/actuator-bench", "POST", { step: item.step });
-        const msg = `Actuator Bench: отправлен безопасный шаг ${item.label} (${item.step}).`;
+        if (isBenchLocked()) { window.DSB.setText($("health-bench-status"), BENCH_STANDBY_MSG); window.DSB.showAlert(BENCH_STANDBY_MSG, "warn"); return; }
+        await window.DSB.apiJson("/api/health-lab/actuator-bench", "POST", { step });
+        const msg = `Actuator Bench: отправлен безопасный шаг ${label} (${step}).`;
         window.DSB.setText($("health-bench-status"), msg);
         window.DSB.showAlert(msg);
       }));
@@ -220,6 +239,7 @@
 
     const btnReset = el("button", { id: "btn-health-reset", type: "button", className: "btn btn-danger btn-xs", textContent: "Сброс Lab" });
     btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, async () => {
+      lTrail.length = 0; rTrail.length = 0;
       renderHealthLab(await window.DSB.apiJson("/api/health-lab/reset", "POST", {}));
       drawStickCanvas(true);
       window.DSB.setText($("health-bench-status"), isBenchLocked() ? BENCH_STANDBY_MSG : "Счётчики Health Lab и сектора круговой диаграммы сброшены.");
@@ -242,26 +262,18 @@
       }
       if (!copied) {
         const ta = el("textarea", { className: "sr-only", "aria-hidden": "true", readonly: "" });
-        ta.value = data.markdown;
-        document.body.append(ta);
-        ta.focus();
-        ta.select();
+        ta.value = data.markdown; document.body.append(ta); ta.focus(); ta.select();
         try { copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); } catch (_err) { copied = false; }
         ta.remove();
       }
-      if (copied) window.DSB.showAlert("Zero-PII Markdown паспорт скопирован в буфер обмена.");
-      else window.DSB.showAlert("Буфер обмена недоступен — скопируйте текст из поля ниже.", "warn");
+      window.DSB.showAlert(copied ? "Zero-PII Markdown паспорт скопирован в буфер обмена." : "Буфер обмена недоступен — скопируйте текст из поля ниже.", copied ? "info" : "warn");
     }));
     btnDlJson.addEventListener("click", window.DSB.safeButtonAction(btnDlJson, async () => {
       const data = await fetchPassport();
-      const blob = new Blob([JSON.stringify(data.passport, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data.passport, null, 2)], { type: "application/json" }));
       const link = el("a", { href: url, download: "dualsense-health-passport.json", className: "hidden" });
       document.body.append(link);
-      try { link.click(); } finally {
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      }
+      try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
       window.DSB.showAlert("Файл dualsense-health-passport.json (Zero-PII) сохранён.");
     }));
 
@@ -270,6 +282,7 @@
         el("h2", { textContent: "Controller Health Lab & Zero-PII Passport" }),
         el("div", { className: "header-actions" }, [
           el("span", { className: "badge badge-ok", textContent: "Read-Only · 0 записей NVS · Zero-PII" }),
+          el("span", { id: "health-grade-badge", className: "badge badge-info", textContent: "Сбор данных" }),
           el("span", { id: "health-imu-badge", className: "badge badge-warn", textContent: "IMU 0x05: Fallback" }),
         ]),
       ]),
@@ -417,7 +430,11 @@
     const snap = evt && evt.detail;
     if (!snap) return;
     syncBenchStandbyUi();
-    if (snap.input) lastInput = snap.input;
+    if (snap.input) {
+      lastInput = snap.input;
+      pushTrail(lTrail, normAxis(snap.input.lx), normAxis(snap.input.ly));
+      pushTrail(rTrail, normAxis(snap.input.rx), normAxis(snap.input.ry));
+    }
     if (snap.health_lab) renderHealthLab(snap.health_lab);
     else if (snap.input) drawStickCanvas();
     if (snap.dsu) renderDsuStatus(snap.dsu);
@@ -436,19 +453,15 @@
     );
     const doctorTab = $("tab-doctor");
     if (doctorTab) {
-      const existingHealth = $("fw2-health-card");
-      const healthCard = buildHealthLabCard();
-      if (existingHealth) existingHealth.replaceWith(healthCard);
-      else doctorTab.append(healthCard);
+      const existingHealth = $("fw2-health-card"), healthCard = buildHealthLabCard();
+      if (existingHealth) existingHealth.replaceWith(healthCard); else doctorTab.append(healthCard);
       drawStickCanvas();
       window.DSB.apiJson("/api/health-lab/summary").then((res) => { if (window.DSB.lastSnapshot && !lastHealth) renderHealthLab(res); }).catch(() => {});
     }
     const telemetryTab = $("tab-telemetry");
     if (telemetryTab) {
-      const existingDsu = $("fw2-dsu-card");
-      const dsuCard = buildDsuCard();
-      if (existingDsu) existingDsu.replaceWith(dsuCard);
-      else telemetryTab.append(dsuCard);
+      const existingDsu = $("fw2-dsu-card"), dsuCard = buildDsuCard();
+      if (existingDsu) existingDsu.replaceWith(dsuCard); else telemetryTab.append(dsuCard);
       window.DSB.apiJson("/api/dsu/status").then((res) => { if (!lastDsuStatus && dsuEditGen === 0) renderDsuStatus(res); }).catch(() => {});
     }
     window.addEventListener("dsb:snapshot", handleSnapshot);

@@ -230,14 +230,15 @@
       if (tip) window.DSB.setAttr(node, "title", tip); else node.removeAttribute("title");
     });
     const pid = isValidNum(st.target_pid) ? Math.round(Number(st.target_pid)) : null;
+    const isExclude = st.mode === "exclude_tree" || st.include_tree === false;
     const baseText = pid !== null
-      ? `Источник: ${st.target_exe || "Процесс"} (PID ${pid})${st.include_tree === false ? " · только PID" : " · с деревом"}${st.auto_follow_active ? " · Auto-Follow" : ""}`
+      ? `Источник: ${st.target_exe || "Процесс"} (PID ${pid})${isExclude ? " · исключая дерево процесса" : " · только дерево процесса"}${st.auto_follow_active ? " · Auto-Follow" : ""}`
       : `Источник: Вся система (System Loopback)${st.auto_follow ? " · Auto-Follow ожидание" : ""}`;
     window.DSB.setText($("fw3-pl-status"), st.last_error ? `${baseText} · ${st.last_error}` : baseText);
     if (!forceSync && (plGuard.dirty || plGuard.inFlight > 0)) return;
     const activeEl = forceSync ? null : document.activeElement;
     syncFieldValue("fw3-pl-proc", pid !== null ? String(pid) : "", null, activeEl, pid !== null ? `${st.target_exe || "Процесс"} (PID ${pid})` : "Вся система (System Loopback)");
-    syncCheckbox("fw3-pl-tree", st.include_tree !== false, activeEl);
+    syncCheckbox("fw3-pl-tree", !isExclude, activeEl);
     syncCheckbox("fw3-pl-autofollow", st.auto_follow === true, activeEl);
   }
   function renderT2Config(raw, forceSync = false) {
@@ -290,9 +291,10 @@
       if (!plSupported) throw new Error("Per-Process Loopback недоступен на данной версии Windows (<20348).");
       const rawPid = String(selProc.value || "").trim(), parsed = rawPid ? Number(rawPid) : null;
       if (rawPid && (!/^\d+$/.test(rawPid) || !Number.isInteger(parsed) || parsed < 1 || parsed > 0xffffffff)) throw new Error("Некорректный PID целевого процесса.");
-      await guardedPost(plGuard, "/api/audio/process-loopback", { target_pid: parsed, include_tree: Boolean(chkTree.checked), auto_follow: Boolean(chkAuto.checked) },
+      const mode = chkTree.checked ? "include_tree" : "exclude_tree";
+      await guardedPost(plGuard, "/api/audio/process-loopback", { target_pid: parsed, include_tree: Boolean(chkTree.checked), mode, auto_follow: Boolean(chkAuto.checked) },
         renderProcessLoopback, () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.process_loopback,
-        parsed !== null ? `Per-Process Loopback переключён на PID ${parsed}.` : (chkAuto.checked ? "Включён авто-захват игр (F7 Game-Follow)." : "Включён системный WASAPI Loopback."));
+        parsed !== null ? `Per-Process Loopback (${mode === "include_tree" ? "только процесс" : "исключить процесс"}) → PID ${parsed}.` : (chkAuto.checked ? "Включён авто-захват игр (F7 Game-Follow)." : "Включён системный WASAPI Loopback."));
     }));
     btnT2Save.addEventListener("click", window.DSB.safeButtonAction(btnT2Save, async () => {
       const duck = isValidNum($("fw3-t2-duck").value) ? Number($("fw3-t2-duck").value) : NaN, boost = isValidNum($("fw3-t2-boost").value) ? Number($("fw3-t2-boost").value) : NaN;
@@ -308,7 +310,7 @@
       el("p", { id: "fw3-pl-hint", className: "fw3-inline-status", textContent: "Определение поддержки WASAPI Per-Process Loopback…" }),
       el("div", { className: "form-grid mt-sm" }, [
         el("label", { for: "fw3-pl-proc", className: "field-wide" }, [document.createTextNode("Источник захвата процесса"), selProc]),
-        el("label", { for: "fw3-pl-tree", className: "checkbox-row field-wide" }, [chkTree, el("span", { textContent: "Захватывать дочерние процессы (Include Process Tree)" })]),
+        el("label", { for: "fw3-pl-tree", className: "checkbox-row field-wide" }, [chkTree, el("span", { textContent: "Только этот процесс и его дерево (снять — исключить процесс из системного звука)" })]),
         el("label", { for: "fw3-pl-autofollow", className: "checkbox-row field-wide" }, [chkAuto, el("span", { textContent: "Авто-захват активной игры (F7 Game-Follow)" })]),
       ]),
       el("div", { className: "btn-row wrap" }, [btnRefresh, btnApplyPl]),
@@ -339,7 +341,7 @@
     const chkAds = el("input", { id: "fw3-ads-enabled", type: "checkbox" });
     chkAds.addEventListener("change", async () => {
       const desired = Boolean(chkAds.checked); adsGuard.inFlight += 1;
-      try { const res = await window.DSB.apiJson("/api/triggers/reactive", "POST", { enabled: desired }); const rt = unwrap(res, "reactive_triggers"); if (rt && typeof rt.enabled === "boolean") chkAds.checked = rt.enabled; }
+      try { const res = await window.DSB.apiJson("/api/triggers/reactive", "POST", { enabled: desired }); const rt = unwrap(res, "reactive_triggers"); if (rt && typeof rt.enabled === "boolean") chkAds.checked = rt.enabled; window.DSB.showAlert(`ADS L2→R2 ${chkAds.checked ? "включён" : "выключен"}.`); }
       catch (err) { chkAds.checked = !desired; window.DSB.showAlert(err.message || String(err), "error"); } finally { adsGuard.inFlight = Math.max(0, adsGuard.inFlight - 1); }
     });
     const btnSave = el("button", { id: "btn-fw3-det-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить Detents" });
@@ -541,7 +543,7 @@
     }
     mountCard("tab-dsx", "fw3-wiretap-card", buildWiretapCard());
     if (Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) populateProfileOptions(window.DSB.profiles);
-    else window.DSB.apiJson("/api/profiles").then((d) => populateProfileOptions(d)).catch(() => {});
+    else (typeof window.DSB.getProfilesCached === "function" ? window.DSB.getProfilesCached() : window.DSB.apiJson("/api/profiles")).then((d) => populateProfileOptions(d)).catch(() => {});
     window.DSB.apiJson("/api/controllers").then((res) => { if (window.DSB.lastSnapshot && !mpGuard.last && mpGuard.editGen === 0 && mpGuard.inFlight === 0) renderMultiPad(res, true); }).catch(() => {});
     window.DSB.apiJson("/api/audio/processes").then((res) => {
       const pl = res && typeof res === "object" ? res.process_loopback : null;

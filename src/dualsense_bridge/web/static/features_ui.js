@@ -280,25 +280,30 @@
 
     const applyBtn = el("button", { id: "btn-hw-mixer-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить микшер" });
     applyBtn.addEventListener("click", window.DSB.safeButtonAction(applyBtn, () => applyHardwareMixer(false)));
+    const routePresets = [["0x08", 0x08, "Наушники (0x08)"], ["0x28", 0x28, "Динамик+Наушники (0x28)"], ["0x38", 0x38, "Динамик (0x38)"]].map(([, val, lbl]) => {
+      const b = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: lbl });
+      b.addEventListener("click", window.DSB.safeButtonAction(b, async () => {
+        const ac = $("hw-audio-control");
+        if (ac) { ac.value = String(val); window.DSB.setText($("lbl-hw-ac1"), String(val)); if (typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(ac); }
+        dirtyMixerFields.add("audio_control"); mixerFieldGen.set("audio_control", (mixerFieldGen.get("audio_control") || 0) + 1);
+        await applyHardwareMixer(false, new Set(["audio_control"]));
+      }));
+      return b;
+    });
 
-    const chTargets = [
-      ["vcm_left", "VCM L"],
-      ["vcm_right", "VCM R"],
-      ["vcm_both", "VCM Both"],
-      ["usb_speaker_left", "USB Speaker L [USB-only]"],
-      ["usb_speaker_right", "USB Speaker R [USB-only]"],
-    ];
+    const chTargets = [["vcm_left", "VCM L"], ["vcm_right", "VCM R"], ["vcm_both", "VCM Both"], ["usb_speaker_left", "USB Speaker L [USB-only]"], ["usb_speaker_right", "USB Speaker R [USB-only]"]];
     const testResult = el("div", { id: "channel-test-result", className: "hint painter-status", role: "status", "aria-live": "polite", textContent: "Нажмите кнопку теста для проверки изолированного канала VCM или USB-динамика." });
     const chButtons = chTargets.map(([target, label]) => {
       const btn = el("button", { id: `btn-ch-${target}`, type: "button", className: "btn btn-secondary btn-xs", textContent: label });
       btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
         const res = await window.DSB.apiJson("/api/audio/channel-test", "POST", { target, duration_ms: 350, gain: 0.6 });
         const standby = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot);
+        const reasonRu = window.DSB_RU && typeof window.DSB_RU.translateReason === "function" ? window.DSB_RU.translateReason(res.reason || "") : (res.reason || "unavailable");
         const summary = res.played
           ? `OK [${res.target}] · ${res.backend} · frames=${res.frames_played}${res.bt_packets_sent ? ` · bt_pkt=${res.bt_packets_sent}` : ""} · ${res.endpoint || ""}`
           : standby && String(res.backend || "").toLowerCase() === "mock"
             ? "DualSense не подключён — тест канала недоступен в режиме ожидания."
-            : `${res.target} → ${res.backend}: ${res.reason || "unavailable"}`;
+            : `${res.target} → ${res.backend}: ${reasonRu}`;
         window.DSB.setText(testResult, summary);
         window.DSB.showAlert(summary, res.played ? "info" : "warn");
       }));
@@ -308,11 +313,11 @@
     const card = el("article", { className: "card" }, [
       el("div", { className: "card-header" }, [
         el("h2", { textContent: "Аппаратный микшер DualSense и Тест каналов" }),
-        el("span", { className: "badge badge-accent", textContent: "USB / BT HID" }),
+        el("span", { id: "hw-headset-badge", className: "badge badge-accent", textContent: "USB / BT HID" }),
       ]),
-      el("p", { className: "hint", textContent: "Прямое управление регистрами громкости, маршрутизации аудио (0x00 HP / 0x20 Spk+HP / 0x30 Spk), яркости LED и ослабления моторов." }),
+      el("p", { className: "hint", textContent: "Управление громкостью, маршрутизацией аудио (0x08 Наушники · 0x28 Динамик+Наушники · 0x38 Динамик), LED и моторами." }),
       grid,
-      el("div", { className: "btn-row wrap" }, [applyBtn]),
+      el("div", { className: "btn-row wrap" }, [applyBtn, ...routePresets]),
       el("hr", { className: "divider" }),
       el("h3", { textContent: "Изолированный тест каналов (VCM & USB Speaker)" }),
       el("div", { className: "btn-row wrap" }, chButtons),
@@ -405,13 +410,19 @@
     window.DSB.setText($("a2t-pulses"), Math.max(0, Math.round(safeNum(st.pulse_count, 0))));
     window.DSB.setText($("a2t-limited"), Math.max(0, Math.round(safeNum(st.rate_limited_count, 0))));
     window.DSB.setText($("a2t-max-hz"), `${safeNum(st.max_hz, 10)} Hz`);
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.pushA2tSample === "function") {
+      window.DSB_WIDGETS.pushA2tSample({
+        last_peak: peak, ema_floor: ema, active: Boolean(st.active),
+        config: { threshold: safeNum(cfg.threshold, 0.35) },
+      });
+    }
 
     if (!forceSync && (a2tDirty || a2tInFlight > 0)) return;
     const active = forceSync ? null : document.activeElement;
-    const chk = $("a2t-enabled");
-    if (chk && active !== chk && typeof cfg.enabled === "boolean" && chk.checked !== cfg.enabled) {
-      chk.checked = cfg.enabled;
-    }
+    const syncChk = (id, v) => { const n = $(id); if (n && active !== n && typeof v === "boolean" && n.checked !== v) n.checked = v; };
+    syncChk("a2t-enabled", cfg.enabled);
+    syncChk("a2t-release-gate", cfg.release_safe_gate);
+    syncChk("a2t-require-ads", cfg.require_ads_l2);
     const syncField = (id, val, lblId) => {
       const node = $(id);
       if (node && active !== node && val !== undefined && val !== null && String(node.value) !== String(val)) {
@@ -432,6 +443,7 @@
   }
 
   function readA2tPatch() {
+    const rel = $("a2t-release-gate"), ads = $("a2t-require-ads");
     return {
       enabled: Boolean($("a2t-enabled").checked),
       target: $("a2t-target").value,
@@ -442,29 +454,25 @@
       cooldown_ms: Number($("a2t-cooldown").value),
       pulse_ms: Number($("a2t-pulse").value),
       bt_max_hz: Number($("a2t-bthz").value),
+      release_safe_gate: rel ? Boolean(rel.checked) : true,
+      require_ads_l2: ads ? Boolean(ads.checked) : false,
     };
   }
 
   function buildA2tCard() {
-    const langBtn = el("button", {
-      id: "btn-a2t-lang",
-      type: "button",
-      className: "btn btn-secondary btn-xs",
-      "aria-label": A2T_COPY.ru.langAria,
-      textContent: A2T_COPY.ru.langBtn,
-    });
+    const langBtn = el("button", { id: "btn-a2t-lang", type: "button", className: "btn btn-secondary btn-xs", "aria-label": A2T_COPY.ru.langAria, textContent: A2T_COPY.ru.langBtn });
     const chk = el("input", { id: "a2t-enabled", type: "checkbox" });
+    const chkRel = el("input", { id: "a2t-release-gate", type: "checkbox" }); chkRel.checked = true;
+    const chkAds = el("input", { id: "a2t-require-ads", type: "checkbox" });
     const targetSel = makeSelect("a2t-target", [["r2", "R2 (Right)"], ["l2", "L2 (Left)"], ["both", "Both (L2 + R2)"]]);
-    const styleSel = makeSelect("a2t-style", [
-      ["recoil_kick", "Recoil Kick (0x25 Weapon)"],
-      ["vibration_burst", "Vibration Burst (0x26)"],
-      ["heavy_wall", "Heavy Wall (0x21 Feedback)"],
-    ]);
+    const styleSel = makeSelect("a2t-style", [["recoil_kick", "Recoil Kick (0x25 Weapon)"], ["vibration_burst", "Vibration Burst (0x26)"], ["heavy_wall", "Heavy Wall (0x21 Feedback)"]]);
     const saveBtn = el("button", { id: "btn-a2t-save", type: "button", className: "btn btn-primary btn-xs", textContent: A2T_COPY.ru.saveBtn });
     const testBtn = el("button", { id: "btn-a2t-test", type: "button", className: "btn btn-secondary btn-xs", textContent: A2T_COPY.ru.testBtn });
 
     const grid = el("div", { className: "form-grid" }, [
       el("label", { className: "checkbox-row field-wide" }, [chk, el("span", { id: "a2t-toggle-label", textContent: A2T_COPY.ru.toggle })]),
+      el("label", { className: "checkbox-row" }, [chkRel, el("span", { textContent: "Защита шестерён (не менять на нажатом курке)" })]),
+      el("label", { className: "checkbox-row" }, [chkAds, el("span", { textContent: "Только при прицеливании L2 (ADS)" })]),
       el("label", {}, [el("span", { id: "a2t-lbl-target", textContent: A2T_COPY.ru.targetLbl }), targetSel]),
       el("label", {}, [el("span", { id: "a2t-lbl-style", textContent: A2T_COPY.ru.styleLbl }), styleSel]),
       makeSlider("a2t-threshold", "lbl-a2t-thr", "Threshold (0.05..0.95)", 0.05, 0.95, 0.35, "0.01"),
@@ -548,7 +556,7 @@
         chk.disabled = false;
       }
     });
-    ["a2t-target", "a2t-style", "a2t-threshold", "a2t-delta", "a2t-strength", "a2t-cooldown", "a2t-pulse", "a2t-bthz"]
+    ["a2t-target", "a2t-style", "a2t-threshold", "a2t-delta", "a2t-strength", "a2t-cooldown", "a2t-pulse", "a2t-bthz", "a2t-release-gate", "a2t-require-ads"]
       .forEach((id) => {
         const node = grid.querySelector(`#${id}`);
         if (!node) return;
@@ -698,38 +706,29 @@
       ]);
     });
 
+    const obsBuilder = window.DSB_WIDGETS && typeof window.DSB_WIDGETS.buildObsUrlBuilder === "function"
+      ? window.DSB_WIDGETS.buildObsUrlBuilder() : null;
     const card = el("article", { id: "companion-card", className: "card", lang: companionLang }, [
       el("div", { className: "card-header" }, [
         el("h2", { textContent: copy.title }),
-        el("div", { className: "header-actions" }, [
-          el("span", { className: "badge badge-ok", textContent: copy.badge }),
-          langBtn,
-        ]),
+        el("div", { className: "header-actions" }, [el("span", { className: "badge badge-ok", textContent: copy.badge }), langBtn]),
       ]),
       el("p", { className: "hint", textContent: copy.policy }),
       overlayRow,
+      ...(obsBuilder ? [obsBuilder] : []),
       el("div", { className: "card-list" }, items),
     ]);
     host.replaceChildren(card);
-    if (restoreFocus) {
-      const rebuilt = $("btn-companion-lang");
-      if (rebuilt) rebuilt.focus();
-    }
+    if (restoreFocus) { const rebuilt = $("btn-companion-lang"); if (rebuilt) rebuilt.focus(); }
   }
 
   function syncHardwareMixerFromSnapshot(out, forceSync = false, onlyKeys = null) {
     if (!out || (!onlyKeys && !forceSync && (mixerDragging || mixerSendTimer !== null || mixerInFlight > 0))) return;
     const active = document.activeElement;
     MIXER_FIELDS.forEach(([key, id, lblId]) => {
-      if (onlyKeys && !onlyKeys.has(key)) return;
-      if (dirtyMixerFields.has(key)) return;
+      if ((onlyKeys && !onlyKeys.has(key)) || dirtyMixerFields.has(key)) return;
       const node = $(id);
-      if (!node) return;
-      if (onlyKeys) {
-        if (mixerDragging && active === node) return;
-      } else if (!forceSync && active === node) {
-        return;
-      }
+      if (!node || (onlyKeys ? mixerDragging && active === node : !forceSync && active === node)) return;
       const val = out[key];
       if (val !== null && val !== undefined && String(node.value) !== String(val)) {
         node.value = String(val);
@@ -743,6 +742,16 @@
     const snap = evt.detail;
     if (!snap) return;
     if (snap.output) syncHardwareMixerFromSnapshot(snap.output);
+    if (snap.input) {
+      const hb = $("hw-headset-badge");
+      if (hb) {
+        const parts = [];
+        if (snap.input.headphones_connected) parts.push("🎧 3.5mm гарнитура");
+        if (snap.input.external_mic_active) parts.push("🎙 Внешн. микр.");
+        if (snap.input.haptic_lpf_active) parts.push("LPF ВКЛ");
+        window.DSB.setText(hb, parts.length ? parts.join(" · ") : "USB / BT HID");
+      }
+    }
     if (snap.audio_trigger) renderA2tStatus(snap.audio_trigger);
     if (snap.telemetry) renderSimExtCounts(snap.telemetry);
   }
@@ -752,6 +761,7 @@
     if (audioHost) {
       audioHost.replaceChildren(buildHardwareMixerCard(), buildA2tCard());
       renderA2tCopy();
+      if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.mountAudioScopes === "function") window.DSB_WIDGETS.mountAudioScopes();
       if (typeof window.DSB.syncAllRangeFills === "function") window.DSB.syncAllRangeFills(audioHost);
       if (typeof window.DSB.syncA2tThresholdMarker === "function") window.DSB.syncA2tThresholdMarker();
       window.DSB.apiJson("/api/audio-trigger").then(renderA2tStatus).catch(() => {});
@@ -759,8 +769,6 @@
     mountTelemetryExtensions();
     renderCompanionToolsCard();
     window.addEventListener("dsb:snapshot", handleSnapshot);
-    if (window.DSB && window.DSB.lastSnapshot) {
-      handleSnapshot({ detail: window.DSB.lastSnapshot });
-    }
+    if (window.DSB && window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   });
 })();

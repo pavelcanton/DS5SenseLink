@@ -180,44 +180,36 @@
     syncFieldValue("deck-paddle-r", cfg.edge_paddle_right_action, null, active);
     syncCheckbox("deck-sync-led", cfg.sync_mute_led, active);
     syncCheckbox("deck-edge-fn-vol", cfg.edge_fn_volume_enabled, active);
+    syncCheckbox("deck-chords-enabled", cfg.chords_enabled, active);
   }
 
   function buildHardwareDeckCard() {
     const chkEnabled = el("input", { id: "deck-enabled", type: "checkbox" });
-    const chkSyncLed = el("input", { id: "deck-sync-led", type: "checkbox" });
-    chkSyncLed.checked = true;
-    const chkFnVol = el("input", { id: "deck-edge-fn-vol", type: "checkbox" });
-    chkFnVol.checked = true;
-
-    const selShort = makeSelect("deck-short-action", DECK_ACTIONS);
-    selShort.value = "toggle_mic_mute";
-    const selLong = makeSelect("deck-long-action", DECK_ACTIONS);
-    selLong.value = "toggle_master_mute";
+    const chkSyncLed = el("input", { id: "deck-sync-led", type: "checkbox" }); chkSyncLed.checked = true;
+    const chkFnVol = el("input", { id: "deck-edge-fn-vol", type: "checkbox" }); chkFnVol.checked = true;
+    const chkChords = el("input", { id: "deck-chords-enabled", type: "checkbox" });
+    const selShort = makeSelect("deck-short-action", DECK_ACTIONS); selShort.value = "toggle_mic_mute";
+    const selLong = makeSelect("deck-long-action", DECK_ACTIONS); selLong.value = "toggle_master_mute";
     const selPaddleL = makeSelect("deck-paddle-l", DECK_ACTIONS);
     const selPaddleR = makeSelect("deck-paddle-r", DECK_ACTIONS);
-
     const btnMic = el("button", { id: "btn-deck-mic", type: "button", className: "btn btn-secondary btn-xs", textContent: "Mic Mute" });
     const btnMaster = el("button", { id: "btn-deck-master", type: "button", className: "btn btn-secondary btn-xs", textContent: "Master Mute" });
     const btnVDown = el("button", { id: "btn-deck-vdown", type: "button", className: "btn btn-secondary btn-xs", textContent: "Vol -5%" });
     const btnVUp = el("button", { id: "btn-deck-vup", type: "button", className: "btn btn-secondary btn-xs", textContent: "Vol +5%" });
     const btnSave = el("button", { id: "btn-deck-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить пульт" });
-
     const wireQuick = (btn, action, label) => btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
       renderHardwareDeck(await window.DSB.apiJson("/api/hardware-deck/action", "POST", { action }));
       window.DSB.showAlert(`Команда Core Audio выполнена: ${label}.`);
     }));
-    wireQuick(btnMic, "toggle_mic_mute", "Mic Mute");
-    wireQuick(btnMaster, "toggle_master_mute", "Master Mute");
-    wireQuick(btnVDown, "volume_down", "Vol -5%");
-    wireQuick(btnVUp, "volume_up", "Vol +5%");
-    wireDirty([chkEnabled, selShort, selLong, selPaddleL, selPaddleR, chkSyncLed, chkFnVol], deckGuard);
-
+    wireQuick(btnMic, "toggle_mic_mute", "Mic Mute"); wireQuick(btnMaster, "toggle_master_mute", "Master Mute");
+    wireQuick(btnVDown, "volume_down", "Vol -5%"); wireQuick(btnVUp, "volume_up", "Vol +5%");
+    wireDirty([chkEnabled, selShort, selLong, selPaddleL, selPaddleR, chkSyncLed, chkFnVol, chkChords], deckGuard);
     btnSave.addEventListener("click", window.DSB.safeButtonAction(btnSave, async () => {
       const payload = {
-        enabled: Boolean(chkEnabled.checked), mute_short_action: selShort.value,
-        mute_long_action: selLong.value, edge_paddle_left_action: selPaddleL.value,
-        edge_paddle_right_action: selPaddleR.value, sync_mute_led: Boolean(chkSyncLed.checked),
-        edge_fn_volume_enabled: Boolean(chkFnVol.checked),
+        enabled: Boolean(chkEnabled.checked), mute_short_action: selShort.value, mute_long_action: selLong.value,
+        edge_paddle_left_action: selPaddleL.value, edge_paddle_right_action: selPaddleR.value,
+        sync_mute_led: Boolean(chkSyncLed.checked), edge_fn_volume_enabled: Boolean(chkFnVol.checked),
+        chords_enabled: Boolean(chkChords.checked),
       };
       await guardedPost(
         deckGuard, "/api/hardware-deck/config", payload, renderHardwareDeck,
@@ -271,6 +263,7 @@
         el("label", { for: "deck-paddle-r" }, [document.createTextNode("Edge Правый лепесток (Paddle R)"), selPaddleR]),
         el("label", { for: "deck-sync-led", className: "checkbox-row" }, [chkSyncLed, el("span", { textContent: "Синхронизация Mute LED" })]),
         el("label", { for: "deck-edge-fn-vol", className: "checkbox-row" }, [chkFnVol, el("span", { textContent: "Edge: Fn + D-Pad ↑/↓ громкость" })]),
+        el("label", { for: "deck-chords-enabled", className: "checkbox-row field-wide" }, [chkChords, el("span", { textContent: "Аккорды с дивана (Create + D-Pad / L1 / R1)" })]),
       ]),
       el("div", { className: "btn-row wrap" }, [
         btnSave,
@@ -284,17 +277,15 @@
     const st = unwrap(raw, "power_guardian");
     if (!st || typeof st !== "object") return;
     ecoGuard.last = st;
-    const cfg = st.config || {};
-    const dec = st.last_decision || {};
-
+    const cfg = st.config || {}, dec = st.last_decision || {};
+    const dockSleep = Boolean(st.dock_sleep_active || (window.DSB.lastSnapshot && window.DSB.lastSnapshot.dock_sleep_active));
     window.DSB.setText($("eco-pill-idle"), `Idle: ${formatIdleSeconds(dec.idle_seconds)}`);
-    setBadge("eco-pill-coils", dec.disarm_triggers ? "Trigger Coils: Охлаждение / Disarm" : "Trigger Coils: Активны",
-      dec.disarm_triggers ? "badge badge-warn" : "badge badge-ok");
+    setBadge("eco-pill-coils", dockSleep ? "Trigger Coils: Док-сон" : (dec.disarm_triggers ? "Trigger Coils: Охлаждение / Disarm" : "Trigger Coils: Активны"),
+      dockSleep || dec.disarm_triggers ? "badge badge-warn" : "badge badge-ok");
     const ecoOn = Boolean(st.eco_active || dec.eco_active);
     setBadge("eco-pill-throttle", ecoOn ? "Eco-Throttle: Активен" : "Eco-Throttle: Обычный", ecoOn ? "badge badge-accent" : "badge badge-info");
     const btMins = Number(cfg.auto_bt_disconnect_minutes) || 0;
     setBadge("eco-pill-btoff", btMins > 0 ? `BT Auto-Off: ${btMins} мин` : "BT Auto-Off: Выкл", btMins > 0 ? "badge badge-accent" : "badge badge-info");
-
     if (!forceSync && (ecoGuard.dirty || ecoGuard.inFlight > 0)) return;
     const active = forceSync ? null : document.activeElement;
     syncCheckbox("eco-idle-disarm", cfg.idle_trigger_disarm_enabled, active);
@@ -303,6 +294,7 @@
     syncCheckbox("eco-auto-throttle", cfg.auto_eco_throttle_enabled, active);
     syncFieldValue("eco-bat-thr", cfg.eco_battery_threshold_pct, "lbl-eco-bat-thr", active);
     syncCheckbox("eco-fuel-bar", cfg.battery_fuel_bar_enabled, active);
+    syncCheckbox("eco-lowbat-hb", cfg.low_battery_heartbeat_enabled, active);
     syncFieldValue("eco-bt-mins", cfg.auto_bt_disconnect_minutes, null, active);
   }
 
@@ -325,12 +317,11 @@
   }
 
   function buildEcoLightbarCard() {
-    const chkDisarm = el("input", { id: "eco-idle-disarm", type: "checkbox" });
-    chkDisarm.checked = true;
+    const chkDisarm = el("input", { id: "eco-idle-disarm", type: "checkbox" }); chkDisarm.checked = true;
     const inpIdleSec = el("input", { id: "eco-idle-sec", type: "number", min: "10", max: "7200", step: "10", value: "300", "aria-invalid": "false" });
-    const chkThrottle = el("input", { id: "eco-auto-throttle", type: "checkbox" });
-    chkThrottle.checked = true;
+    const chkThrottle = el("input", { id: "eco-auto-throttle", type: "checkbox" }); chkThrottle.checked = true;
     const chkFuelBar = el("input", { id: "eco-fuel-bar", type: "checkbox" });
+    const chkLowBatHb = el("input", { id: "eco-lowbat-hb", type: "checkbox" });
     const selBtMins = makeSelect("eco-bt-mins", BT_DISCONNECT_OPTIONS);
     const btnEcoSave = el("button", { id: "btn-eco-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить Eco" });
     const btnBtDisc = el("button", {
@@ -338,19 +329,18 @@
       title: "Чистый разрыв ACL-соединения через IOCTL_BTH_DISCONNECT_DEVICE (0x0041000C) без удаления сопряжения (BluetoothRemoveDevice не вызывается).",
       textContent: "Отключить Bluetooth (без отвязки)",
     });
-
     const selLedMode = makeSelect("led-mode", LED_MODES);
     const btnLedSave = el("button", { id: "btn-led-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить Lightbar" });
     const ledSvg = svgEl("svg", { id: "led-preview-svg", class: "fw2-led-svg", viewBox: "0 0 64 24", role: "img", "aria-label": "Превью текущего цвета Lightbar" }, [
       svgEl("rect", { id: "led-preview-chip", x: "2", y: "2", width: "60", height: "20", rx: "6", fill: "#0070f3", stroke: "#7dd3fc", "stroke-width": "1.5" }),
     ]);
-
     const ecoGrid = el("div", { className: "form-grid" }, [
       el("label", { for: "eco-idle-disarm", className: "checkbox-row" }, [chkDisarm, el("span", { textContent: "Idle Disarm триггеров" })]),
       el("label", { for: "eco-idle-sec" }, [document.createTextNode("Таймаут Idle Disarm (10..7200 с)"), inpIdleSec]),
       el("label", { for: "eco-auto-throttle", className: "checkbox-row" }, [chkThrottle, el("span", { textContent: "Auto Eco-Throttle (BT)" })]),
       makeSlider("eco-bat-thr", "lbl-eco-bat-thr", "Порог батареи Eco (%)", 5, 50, 20, "1"),
       el("label", { for: "eco-fuel-bar", className: "checkbox-row" }, [chkFuelBar, el("span", { textContent: "5-LED Battery Fuel Bar (Opt-in)" })]),
+      el("label", { for: "eco-lowbat-hb", className: "checkbox-row" }, [chkLowBatHb, el("span", { textContent: "Вибро-пульс при разряде ≤15%" })]),
       el("label", { for: "eco-bt-mins" }, [document.createTextNode("Auto BT Disconnect (0 = Выкл, 5..180 мин)"), selBtMins]),
     ]);
     const ledGrid = el("div", { className: "form-grid" }, [
@@ -358,37 +348,29 @@
       makeSlider("led-brightness", "lbl-led-brightness", "Яркость (0.1..1.0)", 0.1, 1.0, 1.0, "0.05"),
       makeSlider("led-bt-hz", "lbl-led-bt-hz", "BT Max Hz (1..10 Гц)", 1.0, 10.0, 10.0, "0.5"),
     ]);
-
-    wireDirty([chkDisarm, inpIdleSec, chkThrottle, ecoGrid.querySelector("#eco-bat-thr"), chkFuelBar, selBtMins], ecoGuard);
+    wireDirty([chkDisarm, inpIdleSec, chkThrottle, ecoGrid.querySelector("#eco-bat-thr"), chkFuelBar, chkLowBatHb, selBtMins], ecoGuard);
     inpIdleSec.addEventListener("input", () => {
-      const raw = String(inpIdleSec.value || "").trim();
-      const val = Number(raw);
+      const raw = String(inpIdleSec.value || "").trim(), val = Number(raw);
       setIdleInvalid(inpIdleSec, !/^\d+$/.test(raw) || val < 10 || val > 7200);
     });
     wireDirty([selLedMode, ledGrid.querySelector("#led-brightness"), ledGrid.querySelector("#led-bt-hz")], ledGuard);
-
     btnEcoSave.addEventListener("click", window.DSB.safeButtonAction(btnEcoSave, async () => {
-      const rawIdle = String(inpIdleSec.value || "").trim();
-      const idleSec = Number(rawIdle);
+      const rawIdle = String(inpIdleSec.value || "").trim(), idleSec = Number(rawIdle);
       if (!/^\d+$/.test(rawIdle) || !Number.isFinite(idleSec) || idleSec < 10 || idleSec > 7200) {
-        setIdleInvalid(inpIdleSec, true);
-        throw new Error("Таймаут Idle Disarm должен быть целым числом в диапазоне 10..7200 сек.");
+        setIdleInvalid(inpIdleSec, true); throw new Error("Таймаут Idle Disarm должен быть целым числом в диапазоне 10..7200 сек.");
       }
       setIdleInvalid(inpIdleSec, false);
       const btMins = Number(selBtMins.value);
-      if (!Number.isInteger(btMins) || (btMins !== 0 && (btMins < 5 || btMins > 180))) {
-        throw new Error("Auto BT Disconnect должен быть 0 (Выкл) или в диапазоне 5..180 мин.");
-      }
+      if (!Number.isInteger(btMins) || (btMins !== 0 && (btMins < 5 || btMins > 180))) throw new Error("Auto BT Disconnect должен быть 0 (Выкл) или в диапазоне 5..180 мин.");
       const payload = {
         idle_trigger_disarm_enabled: Boolean(chkDisarm.checked), idle_disarm_seconds: idleSec,
-        auto_eco_throttle_enabled: Boolean(chkThrottle.checked),
-        eco_battery_threshold_pct: Math.round(Number($("eco-bat-thr").value)),
-        battery_fuel_bar_enabled: Boolean(chkFuelBar.checked), auto_bt_disconnect_minutes: btMins,
+        auto_eco_throttle_enabled: Boolean(chkThrottle.checked), eco_battery_threshold_pct: Math.round(Number($("eco-bat-thr").value)),
+        battery_fuel_bar_enabled: Boolean(chkFuelBar.checked), low_battery_heartbeat_enabled: Boolean(chkLowBatHb.checked),
+        auto_bt_disconnect_minutes: btMins,
       };
       await guardedPost(
         ecoGuard, "/api/power-guardian/config", payload, renderPowerGuardian,
-        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.power_guardian,
-        "Параметры Eco-Battery Guardian сохранены.",
+        () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.power_guardian, "Параметры Eco-Battery Guardian сохранены.",
       );
     }));
 

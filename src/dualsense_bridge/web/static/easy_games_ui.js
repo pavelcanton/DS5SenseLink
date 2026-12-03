@@ -28,7 +28,17 @@
     || m.bridge_mode === "mod_loader"
     || String(m.category || "").trim().toLowerCase() === "mod loader"
   ));
-  const st = { mounted: false, games: [], scanDirs: [], health: new Map(), updates: new Map(), allMods: [], catalogNexusMods: [], filter: "", unknown: null, offer: null };
+  const st = {
+    mounted: false, games: [], scanDirs: [], health: new Map(), updates: new Map(),
+    allMods: [], catalogNexusMods: [], filter: "", facet: "all", openDrawers: new Set(), unknown: null, offer: null,
+  };
+  const errMsg = (err) => (window.DSB_RU && typeof window.DSB_RU.translateError === "function" ? window.DSB_RU.translateError(err) : ((err && err.message) || String(err)));
+  const isStoryMod = (m) => Boolean(m && (m.story_only || m.anti_cheat_warning || m.bridge_mode === "direct_hid_yield" || m.bridge_mode === "dsx_udp" || isLoaderMod(m)));
+  const emitModsUpdated = () => {
+    window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "easy" } }));
+    const dsb = window.DSB || api();
+    if (dsb && typeof dsb.reloadModHub === "function") dsb.reloadModHub(true).catch(() => {});
+  };
 
   const api = () => window.DSB_API || window.DSB;
   const notify = (msg, kind = "info") => { const a = api(); if (a && typeof a.showAlert === "function") a.showAlert(msg, kind); };
@@ -40,14 +50,11 @@
     return /^https:\/\/(?:www\.)?nexusmods\.com\//i.test(String((mod && mod.page_url) || ""));
   }
   function formatVersionBadge(raw) {
-    const v = String(raw || "").trim();
+    const v = String(raw || "").trim(), low = v.toLowerCase();
     if (!v) return "v1.0";
-    const low = v.toLowerCase();
     if (low === "latest") return "Актуальная";
     if (low === "nexusmods") return "NexusMods";
-    if (/^\d/.test(v)) return `v${v}`;
-    if (/^[vV]\d/.test(v)) return `v${v.slice(1)}`;
-    return v;
+    return /^\d/.test(v) ? `v${v}` : /^[vV]\d/.test(v) ? `v${v.slice(1)}` : v;
   }
 
   function el(tag, props = {}, kids = []) {
@@ -64,13 +71,7 @@
   }
 
   async function copyText(text, label) {
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(text);
-        notify(`${label}: скопировано в буфер обмена.`);
-        return;
-      }
-    } catch (_e) { /* fallback */ }
+    try { if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") { await navigator.clipboard.writeText(text); notify(`${label}: скопировано в буфер обмена.`); return; } } catch (_e) { /* fallback */ }
     notify(`${label}: ${text}`);
   }
 
@@ -167,7 +168,24 @@
       el("option", { value: "action_rpg", textContent: "Сюжет / Экшен" }),
       el("option", { value: "default", textContent: "Родной DualSense (авто-уступка)" }),
     ]);
+    const pickBtn = el("button", { id: "easy-cg-pick-running", type: "button", className: "btn btn-secondary btn-xs", textContent: "🎯 Выбрать из запущенных" });
+    const candBox = el("div", { id: "easy-cg-running-list", className: "btn-row wrap mt-xs hidden" });
     const saveBtn = el("button", { id: "easy-cg-submit", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить игру" });
+    pickBtn.addEventListener("click", async () => {
+      pickBtn.disabled = true;
+      try {
+        const res = await api().apiJson("/api/games/running-candidates");
+        const list = (res && res.candidates) || [];
+        candBox.replaceChildren(); candBox.classList.remove("hidden");
+        if (!list.length) { candBox.append(el("span", { className: "hint", textContent: "Запущенных игр не найдено." })); return; }
+        list.slice(0, 10).forEach((c) => {
+          const exe = String(c.exe_name || "").trim(); if (!exe) return;
+          const b = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: c.title_hint ? `${c.title_hint} (${exe})` : exe });
+          b.addEventListener("click", () => { eInp.value = exe; if (!tInp.value.trim()) tInp.value = c.title_hint || exe.replace(/\.exe$/i, ""); candBox.classList.add("hidden"); });
+          candBox.append(b);
+        });
+      } catch (err) { notify(errMsg(err), "error"); } finally { pickBtn.disabled = false; }
+    });
     saveBtn.addEventListener("click", async () => {
       const title = tInp.value.trim(), exe = eInp.value.trim();
       if (!title || !exe) { notify("Укажите название игры и имя .exe файла.", "warn"); return; }
@@ -177,11 +195,11 @@
           title, exe_names: [exe], profile_id: pSel.value,
           passthrough_mode: pSel.value === "default" ? "native_usb_yield" : "profile",
         });
-        tInp.value = ""; eInp.value = "";
+        tInp.value = ""; eInp.value = ""; candBox.classList.add("hidden");
         const box = $("easy-add-game-drawer"); if (box) box.classList.add("hidden");
         notify(`Игра «${title}» добавлена в библиотеку.`);
         await refresh();
-      } catch (err) { notify(err.message || String(err), "error"); }
+      } catch (err) { notify(errMsg(err), "error"); }
       finally { saveBtn.disabled = false; }
     });
     return el("div", { id: "easy-add-game-drawer", className: "easy-couch-panel hidden" }, [
@@ -191,7 +209,8 @@
         el("label", { for: "easy-cg-exe" }, [el("span", { textContent: "Имя .exe" }), eInp]),
         el("label", { for: "easy-cg-preset" }, [el("span", { textContent: "Режим" }), pSel]),
       ]),
-      el("div", { className: "btn-row wrap" }, [saveBtn]),
+      el("div", { className: "btn-row wrap" }, [saveBtn, pickBtn]),
+      candBox,
     ]);
   }
 
@@ -208,12 +227,12 @@
         renderScanDirs(Array.isArray(res && res.dirs) ? res.dirs : st.scanDirs);
         notify("Локальная папка игр добавлена.");
         await refresh();
-      } catch (err) { notify(err.message || String(err), "error"); }
+      } catch (err) { notify(errMsg(err), "error"); }
       finally { addBtn.disabled = false; }
     });
     return el("div", { id: "easy-scan-dirs-drawer", className: "easy-couch-panel hidden" }, [
       el("strong", { textContent: "📁 Свои папки с играми (если игра не в Steam / Epic)" }),
-      el("p", { className: "hint", textContent: "Мост только ищет .exe игр для чтения (глубина до 3 папок, без системных и сетевых папок)." }),
+      el("p", { className: "hint", textContent: "Мост только ищет .exe игр для чтения (глубина до 4–5 папок, включая Unreal Engine, без системных и сетевых папок)." }),
       el("div", { className: "easy-inline-form" }, [dirInp, addBtn]),
       el("div", { id: "easy-scan-dirs-list", className: "card-list" }),
     ]);
@@ -247,10 +266,11 @@
         const fd = new FormData(); fd.append("mod_id", chosenId); fd.append("file", file, file.name);
         const res = await api().fetchWithCsrf("/api/mods/upload-zip", (tk) => ({ method: "POST", headers: tk ? { "X-CSRF-Token": tk } : {}, body: fd }));
         const sha = res && res.data && res.data.sha256 ? String(res.data.sha256).slice(0, 12) : "OK";
-        statusEl.textContent = `✓ Архив принят (${chosenId}, SHA-256: ${sha}…). Откройте карточку игры для установки.`;
+        statusEl.textContent = `✓ Архив принят (${chosenId}, SHA-256: ${sha}…). Нажмите «Установить (SHA-256)» в карточке игры.`;
         notify(`NexusMods ZIP проверен и принят (${chosenId}).`);
+        emitModsUpdated();
         await refresh();
-      } catch (err) { statusEl.textContent = `Ошибка загрузки ZIP: ${err.message || String(err)}`; notify(err.message || String(err), "error"); }
+      } catch (err) { statusEl.textContent = `Ошибка загрузки ZIP: ${errMsg(err)}`; notify(errMsg(err), "error"); }
     };
     fileInp.addEventListener("change", () => {
       const f = fileInp.files && fileInp.files[0];
@@ -269,18 +289,19 @@
     if (!list) return;
     list.replaceChildren();
     if (!st.scanDirs.length) { list.append(el("p", { className: "hint", textContent: "Дополнительные папки пока не добавлены." })); return; }
-    st.scanDirs.forEach((d) => {
-      const lbl = typeof d === "string" ? d : String(d.label || d.path || d.id || "Папка");
+    st.scanDirs.forEach((d, idx) => {
+      const rawLbl = typeof d === "string" ? d : String(d.label || d.path || d.id || "Папка");
+      const lbl = `#${idx + 1} · ${rawLbl}`;
       const del = el("button", { type: "button", className: "btn btn-danger btn-xs", textContent: "Удалить" });
       del.addEventListener("click", async () => {
         del.disabled = true;
         try {
-          const body = typeof d === "object" && d && d.id ? { id: String(d.id) } : { path: lbl };
+          const body = typeof d === "object" && d && d.id ? { id: String(d.id) } : { path: rawLbl };
           const res = await api().apiJson("/api/easy/scan-dirs", "DELETE", body);
           renderScanDirs(Array.isArray(res && res.dirs) ? res.dirs : st.scanDirs.filter((x) => x !== d));
           notify("Папка удалена из сканирования.");
           await refresh();
-        } catch (err) { notify(err.message || String(err), "error"); del.disabled = false; }
+        } catch (err) { notify(errMsg(err), "error"); del.disabled = false; }
       });
       list.append(el("div", { className: "list-item" }, [el("div", { className: "list-item-head" }, [el("strong", { textContent: lbl }), del])]));
     });
@@ -348,15 +369,20 @@
     finally { btn.disabled = false; }
   }
 
-  async function runSmartInstall(gameId, modId, isUpdate, btn) {
+  async function runSmartInstall(gameId, modId, isUpdate, btn, includeDeps = false) {
     if (btn) btn.disabled = true;
     try {
-      const body = isUpdate ? { game_id: String(gameId), mod_id: String(modId), update: true } : { game_id: String(gameId), mod_id: String(modId) };
-      const res = await api().apiJson("/api/mods/smart-install", "POST", body);
+      const useBundle = Boolean(includeDeps && !isUpdate);
+      const url = useBundle ? "/api/mods/install" : "/api/mods/smart-install";
+      const body = { game_id: String(gameId), mod_id: String(modId) };
+      if (useBundle) body.include_dependencies = true;
+      else if (isUpdate) body.update = true;
+      const res = await api().apiJson(url, "POST", body);
       notify(`${isUpdate ? "Обновлено" : "Установлено"}: ${modId}${res && res.direct_hid_yield_enabled ? " (Авто-уступка игре включена)" : ""}.`);
       if (st.offer && st.offer.mod_id === modId) { st.offer = null; renderOfferBanner(); }
+      emitModsUpdated();
       await refresh();
-    } catch (err) { notify(err.message || String(err), "error"); }
+    } catch (err) { notify(errMsg(err), "error"); }
     finally { if (btn) btn.disabled = false; }
   }
 
@@ -365,8 +391,9 @@
     try {
       await api().apiJson("/api/mods/uninstall", "POST", { mod_id: String(modId) });
       notify(`Мод ${modId} откачен из резервной копии.`);
+      emitModsUpdated();
       await refresh();
-    } catch (err) { notify(err.message || String(err), "error"); }
+    } catch (err) { notify(errMsg(err), "error"); }
     finally { if (btn) btn.disabled = false; }
   }
 
@@ -379,11 +406,20 @@
     reqs.forEach((rawId) => {
       const id = String(rawId), name = modNameById.get(id) || id, h = st.health.get(id);
       const isOk = installedModIds.has(id) && (!h || h.healthy !== false);
-      chips.push(el("span", {
-        className: `easy-dep-chip ${isOk ? "easy-dep-ok" : "easy-dep-missing"}`,
-        "data-dep-id": id,
-        textContent: isOk ? `${name} ✓` : `${name} (нужно установить)`,
-      }));
+      if (isOk) {
+        chips.push(el("span", { className: "easy-dep-chip easy-dep-ok", "data-dep-id": id, textContent: `${name} ✓` }));
+      } else {
+        const chipBtn = el("button", { type: "button", className: "easy-dep-chip easy-dep-missing", "data-dep-id": id, textContent: `${name} (нужно установить)` });
+        chipBtn.addEventListener("click", () => {
+          const card = chipBtn.closest("article[data-game-id]");
+          if (!card) return;
+          const ld = card.querySelector(".easy-loaders-drawer");
+          if (ld) ld.open = true;
+          const target = card.querySelector(`[data-mod-id="${id}"]`);
+          if (target && typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "nearest" });
+        });
+        chips.push(chipBtn);
+      }
     });
     prereqs.forEach((note) => chips.push(el("span", { className: "easy-dep-chip easy-dep-note", textContent: note })));
     return el("div", { className: "easy-mod-deps", role: "group", "aria-label": "Зависимости мода" }, chips);
@@ -393,84 +429,88 @@
     const bodyKids = [];
     const bullets = Array.isArray(mod.what_it_adds) && mod.what_it_adds.length
       ? mod.what_it_adds : (Array.isArray(mod.perks) ? mod.perks : []);
-    if (bullets.length) {
-      bodyKids.push(el("div", {}, [
-        el("strong", { textContent: "Что добавляет:" }),
-        el("ul", { className: "easy-mod-bullets" }, bullets.map((b) => el("li", { textContent: String(b) }))),
-      ]));
-    }
-    if (mod.community_review) {
-      bodyKids.push(el("div", { className: "easy-mod-review" }, [
-        el("strong", { textContent: "Сводка отзывов и нюансы: " }),
-        el("span", { textContent: String(mod.community_review) }),
-      ]));
-    }
-    if (mod.connection_req) {
-      bodyKids.push(el("p", { className: "easy-mod-meta" }, [
-        el("strong", { textContent: "Подключение: " }),
-        el("span", { textContent: String(mod.connection_req) }),
-      ]));
-    }
-    if (Array.isArray(mod.pair_with) && mod.pair_with.length) {
-      const pNames = mod.pair_with.map((id) => modNameById.get(id) || String(id));
-      bodyKids.push(el("p", { className: "easy-mod-meta" }, [
-        el("strong", { textContent: "В паре с: " }),
-        el("span", { textContent: pNames.join(", ") }),
-      ]));
-    }
+    if (bullets.length) bodyKids.push(el("div", {}, [el("strong", { textContent: "Что добавляет:" }), el("ul", { className: "easy-mod-bullets" }, bullets.map((b) => el("li", { textContent: String(b) })))]));
+    if (mod.community_review) bodyKids.push(el("div", { className: "easy-mod-review" }, [el("strong", { textContent: "Сводка отзывов и нюансы: " }), el("span", { textContent: String(mod.community_review) })]));
+    if (mod.connection_req) bodyKids.push(el("p", { className: "easy-mod-meta" }, [el("strong", { textContent: "Подключение: " }), el("span", { textContent: String(mod.connection_req) })]));
+    if (Array.isArray(mod.pair_with) && mod.pair_with.length) bodyKids.push(el("p", { className: "easy-mod-meta" }, [el("strong", { textContent: "В паре с: " }), el("span", { textContent: mod.pair_with.map((id) => modNameById.get(id) || String(id)).join(", ") })]));
     if (!bodyKids.length) return null;
-    return el("details", { className: "easy-mod-details" }, [
+    const key = `mod:${mod.id}`;
+    const det = el("details", { className: "easy-mod-details" }, [
       el("summary", { textContent: "Что добавляет и отзывы игроков" }),
       el("div", { className: "easy-mod-details-body" }, bodyKids),
     ]);
+    if (st.openDrawers.has(key)) det.open = true;
+    det.addEventListener("toggle", () => { if (det.open) st.openDrawers.add(key); else st.openDrawers.delete(key); });
+    return det;
   }
 
   function renderModRow(game, mod, modNameById, installedModIds) {
     const h = st.health.get(mod.id) || null, u = st.updates.get(mod.id) || null;
     const installed = Boolean(mod.installed), healthy = h ? Boolean(h.healthy) : (mod.healthy !== false);
     const missing = h ? Number(h.missing_files_count || 0) : Number(mod.missing_files_count || 0);
+    const backupIntact = h && h.backup_intact !== undefined ? Boolean(h.backup_intact) : (mod.backup_intact !== false);
     const hasUpd = Boolean((u && u.update_available) || mod.update_available);
+    const missingDeps = (Array.isArray(mod.requires) ? mod.requires : []).filter((id) => id && !installedModIds.has(String(id)));
     const badges = [];
     if (mod.recommended) {
       const rawLbl = String(mod.recommended_label || "").trim();
-      const recLbl = rawLbl ? (rawLbl.includes("⭐") ? rawLbl : `⭐ ${rawLbl}`) : "⭐ Рекомендуем";
-      badges.push(el("span", { className: "badge badge-ok", textContent: recLbl }));
-    } else if (mod.recommended_label) {
-      badges.push(el("span", { className: "badge badge-info", textContent: String(mod.recommended_label) }));
-    }
+      badges.push(el("span", { className: "badge badge-ok", textContent: rawLbl ? (rawLbl.includes("⭐") ? rawLbl : `⭐ ${rawLbl}`) : "⭐ Рекомендуем" }));
+    } else if (mod.recommended_label) badges.push(el("span", { className: "badge badge-info", textContent: String(mod.recommended_label) }));
     badges.push(el("span", { className: "badge badge-info", textContent: formatVersionBadge(mod.version) }));
     if (mod.pinned_sha256) badges.push(el("span", { className: "badge badge-ok", textContent: "SHA-256 ✓" }));
-    if (installed) badges.push(healthy ? el("span", { className: "badge badge-ok", textContent: "✓ Файлы целы" }) : el("span", { className: "badge badge-warn", textContent: `⚠ После патча пропало: ${missing || 1}` }));
+    if (isStoryMod(mod)) badges.push(el("span", { className: "badge badge-warn", textContent: "⚠ Только сюжет" }));
+    if (installed) {
+      if (healthy && backupIntact) badges.push(el("span", { className: "badge badge-ok", textContent: "✓ Файлы целы" }));
+      else if (missing > 0) badges.push(el("span", { className: "badge badge-warn", textContent: `⚠ После патча пропало: ${missing}` }));
+      else if (!backupIntact) badges.push(el("span", { className: "badge badge-warn", textContent: "⚠ Бэкап повреждён — проверьте файлы игры в Steam/Epic" }));
+      else badges.push(el("span", { className: "badge badge-warn", textContent: "⚠ Требуется проверка файлов" }));
+    }
     if (hasUpd) badges.push(el("span", { className: "badge badge-accent", textContent: `⬆ ${formatVersionBadge((u && u.latest_version) || mod.latest_version || "Обновление")}` }));
 
     const actions = [];
     if (!installed) {
       if (String(mod.tier || "tier1_auto").startsWith("tier1") || mod.staged) {
-        const b = el("button", { type: "button", className: "btn btn-primary btn-xs", textContent: "Установить (SHA-256)" });
-        b.addEventListener("click", () => runSmartInstall(game.game_id, mod.id, false, b));
+        const b = el("button", {
+          type: "button", className: "btn btn-primary btn-xs",
+          title: missingDeps.length ? `Установит вместе с зависимостями: ${missingDeps.join(", ")}` : undefined,
+          textContent: "Установить (SHA-256)",
+        });
+        b.addEventListener("click", () => runSmartInstall(game.game_id, mod.id, false, b, missingDeps.length > 0));
         actions.push(b);
-      } else if (isSafeHttps(mod.page_url)) {
-        const lbl = isNexusModLink(mod) ? "NexusMods ↗" : "GitHub (вручную) ↗";
-        actions.push(el("a", { className: "btn btn-secondary btn-xs link-btn", href: mod.page_url, target: "_blank", rel: "noopener noreferrer", textContent: lbl }));
+      } else {
+        if (isSafeHttps(mod.page_url)) {
+          const lbl = isNexusModLink(mod) ? "NexusMods ↗" : "GitHub (вручную) ↗";
+          actions.push(el("a", { className: "btn btn-secondary btn-xs link-btn", href: mod.page_url, target: "_blank", rel: "noopener noreferrer", textContent: lbl }));
+        }
+        if (isNexusModLink(mod) || String(mod.asset_type || "zip").toLowerCase() === "zip") {
+          const pickZip = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "📁 Выбрать .zip" });
+          pickZip.addEventListener("click", () => {
+            const sel = $("easy-nexus-mod-select"), fi = $("easy-nexus-file");
+            if (sel && Array.from(sel.options).some((o) => o.value === mod.id)) sel.value = mod.id;
+            if (fi && typeof fi.click === "function") fi.click();
+          });
+          actions.push(pickZip);
+        }
       }
     } else {
-      if (!healthy) {
+      if (!healthy && missing > 0) {
         const f = el("button", { type: "button", className: "btn btn-primary btn-xs", textContent: "Восстановить" });
-        f.addEventListener("click", () => runSmartInstall(game.game_id, mod.id, false, f));
+        f.addEventListener("click", () => runSmartInstall(game.game_id, mod.id, false, f, false));
         actions.push(f);
       }
       if (hasUpd) {
         const up = el("button", { type: "button", className: "btn btn-primary btn-xs", textContent: "Обновить" });
-        up.addEventListener("click", () => runSmartInstall(game.game_id, mod.id, true, up));
+        up.addEventListener("click", () => runSmartInstall(game.game_id, mod.id, true, up, false));
         actions.push(up);
       }
-      const rb = el("button", { type: "button", className: "btn btn-danger btn-xs", textContent: "Откатить" });
-      rb.addEventListener("click", () => runModRollback(mod.id, rb));
-      actions.push(rb);
+      if (backupIntact) {
+        const rb = el("button", { type: "button", className: "btn btn-danger btn-xs", textContent: "Откатить" });
+        rb.addEventListener("click", () => runModRollback(mod.id, rb));
+        actions.push(rb);
+      }
     }
     const summaryTxt = String(mod.summary_ru || mod.notes || "").trim();
-    const rowCls = mod.recommended ? "list-item easy-mod-recommended" : "list-item";
-    return el("div", { className: rowCls, "data-mod-id": mod.id }, [
+    return el("div", { className: mod.recommended ? "list-item easy-mod-recommended" : "list-item", "data-mod-id": mod.id }, [
       el("div", { className: "list-item-head" }, [el("strong", { textContent: mod.name || mod.id }), el("div", { className: "badge-row" }, badges)]),
       summaryTxt ? el("p", { className: "easy-mod-summary", textContent: summaryTxt }) : null,
       buildModDetails(mod, modNameById),
@@ -522,10 +562,10 @@
     });
     const ctlCmd = `DualSenseBridge.exe ctl easy preset ${applyPreset}`;
     const ctlBtn = el("button", {
-      type: "button", className: "btn btn-secondary btn-xs", textContent: "📋 Команда для Steam",
-      title: "Скопировать команду запуска для Steam или Playnite — игра сама включит нужный режим DualSense", "data-ctl-cmd": ctlCmd,
+      type: "button", className: "btn btn-secondary btn-xs", textContent: "📋 Команда для Playnite / скрипта",
+      title: "Встроенная автоподстройка уже работает сама. Скопируйте команду, если хотите переключать режим из Playnite или bat-скрипта.", "data-ctl-cmd": ctlCmd,
     });
-    ctlBtn.addEventListener("click", () => copyText(ctlCmd, "Команда для Steam / Playnite"));
+    ctlBtn.addEventListener("click", () => copyText(ctlCmd, "Команда для Playnite / скрипта"));
 
     const kids = [
       el("div", { className: "list-item-head" }, [el("strong", { textContent: game.name || game.game_id }), el("div", { className: "badge-row" }, badges)]),
@@ -533,9 +573,7 @@
     ];
     const leadMod = mainMods.find((m) => m.recommended) || mainMods[0];
     const leadPerks = leadMod ? (Array.isArray(leadMod.perks) && leadMod.perks.length ? leadMod.perks : (Array.isArray(leadMod.what_it_adds) ? leadMod.what_it_adds.slice(0, 3) : [])) : [];
-    if (leadPerks.length) {
-      kids.push(el("div", { className: "easy-perk-list" }, leadPerks.slice(0, 3).map((p) => el("span", { className: "badge badge-info", textContent: String(p) }))));
-    }
+    if (leadPerks.length) kids.push(el("div", { className: "easy-perk-list" }, leadPerks.slice(0, 3).map((p) => el("span", { className: "badge badge-info", textContent: String(p) }))));
     if (game.steam_input_conflict) {
       const sUri = safeSteamUri(game.steam_app_id);
       const row = [el("span", { className: "warn-note", textContent: "⚠ Включён Steam Input — отключите в свойствах игры, чтобы заработали родные курки." })];
@@ -546,7 +584,42 @@
       }
       kids.push(el("div", { className: "btn-row wrap" }, row));
     }
+    const showYieldToggle = Boolean(
+      game.game_id && (game.passthrough_mode === "direct_hid_mod_yield" || game.recommends_direct_hid_yield
+        || game.direct_hid_yield_enabled || mods.some((m) => m.bridge_mode === "direct_hid_yield")),
+    );
+    if (showYieldToggle) {
+      const yChk = el("input", { type: "checkbox", checked: Boolean(game.direct_hid_yield_enabled) });
+      yChk.addEventListener("change", async () => {
+        yChk.disabled = true;
+        try {
+          await api().apiJson(`/api/easy/games/${encodeURIComponent(game.game_id)}/yield`, "POST", { enabled: yChk.checked });
+          game.direct_hid_yield_enabled = yChk.checked;
+          notify(`Авто-уступка Direct-HID для «${game.name || game.game_id}» ${yChk.checked ? "включена" : "отключена"}.`);
+        } catch (err) { yChk.checked = !yChk.checked; notify(errMsg(err), "error"); } finally { yChk.disabled = false; }
+      });
+      kids.push(el("label", { className: "checkbox-row mt-xs" }, [yChk, document.createTextNode("Авто-уступка Direct-HID (для прямого мода)")]));
+    }
     const cardBtns = [applyBtn, ctlBtn];
+    const hasInstalledStoryMods = mods.some((m) => m.installed && isStoryMod(m));
+    if (game.game_id && hasInstalledStoryMods) {
+      const onlineBtn = el("button", { type: "button", className: "btn btn-danger-outline btn-xs", "data-rollback-game": String(game.game_id), textContent: "🛡 Подготовить к онлайну" });
+      const execRollback = async () => {
+        onlineBtn.disabled = true;
+        try {
+          const res = await api().apiJson("/api/mods/rollback-game", "POST", { game_id: String(game.game_id) });
+          notify(`Откачено модов: ${(res && res.rolled_back && res.rolled_back.length) || 0}, восстановлено файлов: ${(res && res.restored_files) || 0}.`);
+          emitModsUpdated();
+          await refresh();
+        } catch (err) { notify(errMsg(err), "error"); } finally { onlineBtn.disabled = false; }
+      };
+      if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.armInlineConfirm === "function") {
+        window.DSB_WIDGETS.armInlineConfirm(onlineBtn, { confirmText: "Точно откатить все моды?", onConfirm: execRollback });
+      } else {
+        onlineBtn.addEventListener("click", execRollback);
+      }
+      cardBtns.push(onlineBtn);
+    }
     if (game.game_id && (game.source === "user" || String(game.launcher || "").toLowerCase() === "manual")) {
       const delBtn = el("button", { type: "button", className: "btn btn-danger btn-xs", "data-delete-game": String(game.game_id), textContent: "Удалить" });
       delBtn.addEventListener("click", async () => {
@@ -555,7 +628,7 @@
           await api().apiJson(`/api/catalog/games/${encodeURIComponent(game.game_id)}`, "DELETE");
           notify(`Игра «${game.name || game.game_id}» удалена из библиотеки.`);
           await refresh();
-        } catch (err) { notify(err.message || String(err), "error"); delBtn.disabled = false; }
+        } catch (err) { notify(errMsg(err), "error"); delBtn.disabled = false; }
       });
       cardBtns.push(delBtn);
     }
@@ -564,21 +637,27 @@
       const bad = mods.some((m) => { const h = st.health.get(m.id); return m.installed && ((h && !h.healthy) || m.healthy === false); });
       const drawerKids = mainMods.map((m) => renderModRow(game, m, modNameById, installedModIds));
       if (loaderMods.length) {
-        drawerKids.push(el("details", { className: "add-drawer easy-loaders-drawer mt-sm" }, [
+        const lKey = `loaders:${game.game_id}`;
+        const lDet = el("details", { className: "add-drawer easy-loaders-drawer mt-sm" }, [
           el("summary", { textContent: `🔧 Вспомогательные загрузчики (${loaderMods.length}) — нужны только для отдельных модов` }),
           el("div", { className: "drawer-body card-list" }, [
             el("p", { className: "hint", textContent: "Ставить отдельно не нужно, если выбранный DualSense-мод их не требует — смотрите блок «Требует» на карточке мода." }),
             ...loaderMods.map((m) => renderModRow(game, m, modNameById, installedModIds)),
           ]),
-        ]));
+        ]);
+        if (st.openDrawers.has(lKey)) lDet.open = true;
+        lDet.addEventListener("toggle", () => { if (lDet.open) st.openDrawers.add(lKey); else st.openDrawers.delete(lKey); });
+        drawerKids.push(lDet);
       }
-      const sumTitle = mainMods.length
-        ? `DualSense-моды (${mainMods.length})${bad ? " · ⚠ проверьте файлы" : ""}`
-        : `Вспомогательные загрузчики (${loaderMods.length})`;
-      kids.push(el("details", { className: "add-drawer mt-sm" }, [
+      const sumTitle = mainMods.length ? `DualSense-моды (${mainMods.length})${bad ? " · ⚠ проверьте файлы" : ""}` : `Вспомогательные загрузчики (${loaderMods.length})`;
+      const gKey = `game:${game.game_id}`;
+      const gDet = el("details", { className: "add-drawer mt-sm" }, [
         el("summary", { textContent: sumTitle }),
         el("div", { className: "drawer-body card-list" }, drawerKids),
-      ]));
+      ]);
+      if (st.openDrawers.has(gKey)) gDet.open = true;
+      gDet.addEventListener("toggle", () => { if (gDet.open) st.openDrawers.add(gKey); else st.openDrawers.delete(gKey); });
+      kids.push(gDet);
     }
     return el("article", { className: "list-item", "data-game-id": game.game_id || "" }, kids);
   }
@@ -587,7 +666,14 @@
     const list = $("easy-games-list");
     if (!list) return;
     const q = st.filter.trim().toLowerCase();
-    const vis = st.games.filter((g) => !q || `${g.name || ""} ${g.exe_name || ""} ${g.launcher || ""}`.toLowerCase().includes(q));
+    const vis = st.games.filter((g) => {
+      const mods = Array.isArray(g.mods) ? g.mods : [];
+      if (st.facet === "mods" && !mods.some((m) => !isLoaderMod(m))) return false;
+      if (st.facet === "installed" && !mods.some((m) => m.installed)) return false;
+      if (st.facet === "native" && g.passthrough_mode !== "native_usb_yield") return false;
+      if (st.facet === "user" && g.source !== "user" && String(g.launcher || "").toLowerCase() !== "manual") return false;
+      return !q || `${g.name || ""} ${g.exe_name || ""} ${g.launcher || ""}`.toLowerCase().includes(q);
+    });
     window.DSB.setText($("easy-games-count"), `Игр: ${vis.length}`);
     list.replaceChildren();
     if (!vis.length) {
@@ -598,11 +684,7 @@
   }
 
   function isCatalogNexusZip(m) {
-    return Boolean(
-      m && m.id && (m.tier === "nexusmods" || m.catalog_tier === "nexusmods" || m.tier === "tier2_nexus")
-      && String(m.asset_type || "zip").toLowerCase() === "zip"
-      && !m.requires_manual_exec && m.bridge_mode !== "hardware_dongle",
-    );
+    return Boolean(m && m.id && (m.tier === "nexusmods" || m.catalog_tier === "nexusmods" || m.tier === "tier2_nexus") && String(m.asset_type || "zip").toLowerCase() === "zip" && !m.requires_manual_exec && m.bridge_mode !== "hardware_dongle");
   }
 
   function rebuildNexusSelect() {
@@ -613,14 +695,12 @@
     st.allMods = [];
     st.games.forEach((g) => (Array.isArray(g.mods) ? g.mods : []).forEach((m) => {
       if (!m || !m.id || seen.has(m.id)) return;
-      seen.add(m.id); st.allMods.push(m);
-      sel.append(el("option", { value: m.id, textContent: `${m.name || m.id} (${g.name || g.game_id})` }));
+      seen.add(m.id); st.allMods.push(m); sel.append(el("option", { value: m.id, textContent: `${m.name || m.id} (${g.name || g.game_id})` }));
     }));
     st.catalogNexusMods.forEach((m) => {
       if (!m || !m.id || seen.has(m.id)) return;
       seen.add(m.id); st.allMods.push(m);
-      const gTag = Array.isArray(m.games) && m.games.length ? m.games[0] : "каталог";
-      sel.append(el("option", { value: m.id, textContent: `${m.name || m.id} (${gTag})` }));
+      sel.append(el("option", { value: m.id, textContent: `${m.name || m.id} (${Array.isArray(m.games) && m.games.length ? m.games[0] : "каталог"})` }));
     });
     sel.value = seen.has(prev) ? prev : "auto";
   }
@@ -628,10 +708,13 @@
   async function refresh() {
     if (!st.mounted || !api() || typeof api().apiJson !== "function") return;
     const a = api();
+    const catFn = (window.DSB && typeof window.DSB.getModCatalogCached === "function")
+      ? window.DSB.getModCatalogCached
+      : (typeof a.getModCatalogCached === "function" ? a.getModCatalogCached : null);
     const [gRes, hRes, uRes, dRes, cRes] = await Promise.allSettled([
       a.apiJson("/api/easy/games/smart"), a.apiJson("/api/mods/health"),
       a.apiJson("/api/mods/updates"), a.apiJson("/api/easy/scan-dirs"),
-      a.apiJson("/api/mods/catalog"),
+      catFn ? catFn() : a.apiJson("/api/mods/catalog"),
     ]);
     if (gRes.status === "fulfilled" && gRes.value) st.games = Array.isArray(gRes.value.games) ? gRes.value.games : [];
     st.health.clear();
@@ -658,6 +741,25 @@
     addBtn.addEventListener("click", () => { const d = $("easy-add-game-drawer"); if (d) d.classList.toggle("hidden"); });
     dirsBtn.addEventListener("click", () => { const d = $("easy-scan-dirs-drawer"); if (d) d.classList.toggle("hidden"); });
     searchInp.addEventListener("input", () => { st.filter = searchInp.value; renderGamesList(); });
+    const facetDefs = [["all", "Все"], ["mods", "Есть моды"], ["installed", "Установлены"], ["native", "Родной USB"], ["user", "Свои"]];
+    const facetBar = el("div", { id: "easy-games-facet-bar", className: "facet-bar btn-row wrap mt-sm", role: "group", "aria-label": "Фильтр библиотеки игр" });
+    facetDefs.forEach(([key, lbl]) => {
+      const b = el("button", { type: "button", className: key === st.facet ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs", "aria-pressed": String(key === st.facet), "data-facet": key, textContent: lbl });
+      b.addEventListener("click", () => {
+        st.facet = key;
+        Array.from(facetBar.children).forEach((c) => {
+          const onF = c.getAttribute("data-facet") === st.facet;
+          c.className = onF ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs";
+          c.setAttribute("aria-pressed", String(onF));
+        });
+        renderGamesList();
+      });
+      facetBar.append(b);
+    });
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.registerEscapeLayer === "function") {
+      window.DSB_WIDGETS.registerEscapeLayer("easy-add-game", () => { const d = $("easy-add-game-drawer"); return Boolean(d && !d.classList.contains("hidden")); }, () => { const d = $("easy-add-game-drawer"); if (d) d.classList.add("hidden"); }, () => $("easy-btn-add-game"));
+      window.DSB_WIDGETS.registerEscapeLayer("easy-scan-dirs", () => { const d = $("easy-scan-dirs-drawer"); return Boolean(d && !d.classList.contains("hidden")); }, () => { const d = $("easy-scan-dirs-drawer"); if (d) d.classList.add("hidden"); }, () => $("easy-btn-scan-dirs"));
+    }
 
     const card = el("section", { id: "easy-games-card", className: "easy-card", "aria-label": "Игры и DualSense-моды" }, [
       el("div", { className: "easy-card-head" }, [
@@ -667,6 +769,7 @@
       el("p", { className: "hint", textContent: "Мост сам находит установленные игры, подбирает режим курков и показывает проверенные моды с подробным описанием и откатом в 1 клик." }),
       buildAddGameDrawer(), buildScanDirsDrawer(),
       el("div", { className: "easy-inline-form mt-sm" }, [searchInp]),
+      facetBar,
       el("div", { id: "easy-games-list", className: "easy-game-grid" }),
       buildNexusDropzone(),
     ]);
