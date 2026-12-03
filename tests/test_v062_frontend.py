@@ -183,7 +183,7 @@ def test_v062_static_csp_loc_caps_and_tokens() -> None:
             assert not re.search(pat, src), f"Forbidden {label} in {js_path.name}"
 
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    assert "v0.6.3" in html and "v0.5.0-beta" not in html
+    assert "v0.6.4" in html and "v0.5.0-beta" not in html
     assert not re.search(r"<style\b|\bstyle\s*=|\bon[a-z]+\s*=", html, flags=re.IGNORECASE)
     assert not re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", html, flags=re.IGNORECASE)
 
@@ -198,7 +198,6 @@ def test_v062_static_csp_loc_caps_and_tokens() -> None:
         ".easy-dep-note",
         ".easy-dongle-actions",
         "#pro-btn-enable-mock",
-        "#pro-standby-demo-btn",
     ):
         assert token in css, f"Missing CSS rule token {token!r}"
 

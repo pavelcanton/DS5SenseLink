@@ -110,14 +110,20 @@ def _maybe_save_screenshot(page: Any, name: str) -> None:
 
 @pytest.mark.unit
 def test_v063_static_csp_loc_caps_and_canvas_contrast() -> None:
-    """Enforce exact 19 flat static files, strict LOC caps, zero CSP sinks & AAA canvas stops."""
+    """Enforce exact flat static manifest, strict LOC caps, zero CSP sinks & AAA canvas stops."""
     entries = list(STATIC_DIR.iterdir())
     assert not [p for p in entries if p.is_dir()], "Subdirs inside web/static/ break PyInstaller"
     files = [p for p in entries if p.is_file()]
-    assert len(files) == 19, f"Expected exact 19 flat files in web/static/, got {len(files)}"
+    w4b_js_bundle = ("ru_errors.js", "dualsense_svg.js", "visual_widgets.js")
+    present_w4b = sum((STATIC_DIR / name).is_file() for name in w4b_js_bundle)
+    assert present_w4b in (0, 3), f"Partial Wave-4B JS bundle: {present_w4b}/3"
+    expected_flat = 24 if present_w4b == 3 else 21
+    assert len(files) == expected_flat, (
+        f"Expected exact {expected_flat} flat files in web/static/, got {len(files)}"
+    )
 
     strict_caps = {
-        "overlay.js": 800,
+        "overlay.js": 799,
         "easy_ui.js": 796,
         "easy_games_ui.js": 800,
         "pro_lab_ui.js": 560,
@@ -125,6 +131,7 @@ def test_v063_static_csp_loc_caps_and_canvas_contrast() -> None:
         "app.js": 798,
         "features_ui.js": 800,
         "styles.css": 800,
+        "theme_polish.css": 680,
         "index.html": 795,
     }
     for name, cap in strict_caps.items():
@@ -135,7 +142,8 @@ def test_v063_static_csp_loc_caps_and_canvas_contrast() -> None:
     node_exe = shutil.which("node")
     assert node_exe is not None, "node executable is required"
     js_files = sorted(STATIC_DIR.glob("*.js"))
-    assert len(js_files) == 12, f"Expected 12 JS files, got {len(js_files)}"
+    expected_js = 16 if present_w4b == 3 else 13
+    assert len(js_files) == expected_js, f"Expected {expected_js} JS files, got {len(js_files)}"
     for js_path in js_files:
         proc = subprocess.run(  # noqa: S603
             [node_exe, "--check", str(js_path)],
@@ -748,17 +756,20 @@ def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canva
         try:
             ctx = browser.new_context(viewport={"width": 1366, "height": 900})
 
-            # 1. Spec #11: Real /overlay in Standby -> OFFLINE, BAT —, #334155, L2/R2=0
+            # 1. Spec #11 + v0.6.4 U1-06: Real /overlay in Standby -> OFFLINE, dot-offline, BAT —
             ov_page = ctx.new_page()
             ov_errors = _attach_error_collectors(ov_page)
             ov_page.goto(f"{srv.base_url}/overlay", wait_until="networkidle")
             ov_page.wait_for_function(
-                "() => document.getElementById('ov-ws-dot')?.classList.contains('dot-ok')",
+                "() => document.getElementById('ov-ws-dot')?.classList.contains('dot-offline')",
                 timeout=5000,
             )
             ov_page.wait_for_timeout(180)
             assert ov_page.text_content("#ov-conn") == "OFFLINE"
             assert ov_page.get_attribute("#ov-conn", "data-conn") == "offline"
+            assert not ov_page.evaluate(
+                "() => document.getElementById('ov-ws-dot').classList.contains('dot-ok')"
+            )
             assert ov_page.text_content("#ov-battery") == "BAT —"
             assert ov_page.get_attribute("#ov-lb-fill", "fill") == "#334155"
             assert ov_page.text_content("#ov-l2-val") == "0%"
@@ -1036,7 +1047,7 @@ def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canva
             page.click("#btn-live-stop")
             page.wait_for_timeout(120)
 
-            # 8. Spec #24a: Light Theme Tab 2 canvases (#curve-canvas & .painter-canvas) >= 4.5:1
+            # 8. Spec #24a + v0.6.4 U1-04: Light Theme Tab 2 canvases >= 7.0:1 vs #334155 axis text
             page.click("#easy-theme-toggle")
             page.click("#tab-btn-triggers")
             page.wait_for_timeout(180)
@@ -1051,13 +1062,13 @@ def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canva
                     };
                 }"""
             )
-            axis_rgb = _hex_to_rgb("#94a3b8")
+            axis_rgb = _hex_to_rgb("#334155")
             for key, bg_img in bg_imgs.items():
                 rgb_stops = re.findall(r"rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)", bg_img)
-                assert len(rgb_stops) >= 2, f"Expected dark gradient stops on {key}: {bg_img!r}"
+                assert len(rgb_stops) >= 2, f"Expected light gradient stops on {key}: {bg_img!r}"
                 for r_s, g_s, b_s in rgb_stops:
                     ratio = _contrast_ratio(axis_rgb, (int(r_s), int(g_s), int(b_s)))
-                    assert ratio >= 4.5, f"Light {key} stop ({r_s},{g_s},{b_s}) cr={ratio:.2f}"
+                    assert ratio >= 7.0, f"Light {key} stop ({r_s},{g_s},{b_s}) cr={ratio:.2f}"
             _maybe_save_screenshot(page, "v063_pro_light_tab2_canvases.png")
 
             assert not page.evaluate("() => window.__csp || []")

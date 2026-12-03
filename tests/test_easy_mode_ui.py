@@ -416,6 +416,33 @@ def _assert_light_pro_tabs_wcag(page: Any) -> None:
                 failures.append(
                     f"{tab_id}:{row['label']} fg={row['fg']} bg={row['bg']} ratio={cr:.2f}"
                 )
+        ctrl_checks: dict[str, Any] = page.evaluate("""() => {
+            const root = document.getElementById('main-content');
+            if (!root) return { checked: [], selectsNoChevron: [] };
+            const checked = [];
+            for (const cb of root.querySelectorAll('input[type="checkbox"]:checked')) {
+                if (cb.offsetParent === null) continue;
+                const cs = getComputedStyle(cb);
+                checked.push({ id: cb.id || 'cb', bg: cs.backgroundColor });
+            }
+            const selectsNoChevron = [];
+            for (const sel of root.querySelectorAll('select')) {
+                if (sel.offsetParent === null) continue;
+                if (getComputedStyle(sel).backgroundImage === 'none') {
+                    selectsNoChevron.push(sel.id || 'select');
+                }
+            }
+            return { checked, selectsNoChevron };
+        }""")
+        for cb_row in ctrl_checks["checked"]:
+            cb_bg = _composite_over(_parse_css_rgb(cb_row["bg"]), (243, 246, 251))
+            cb_cr = _contrast_ratio((255, 255, 255), cb_bg)
+            if cb_cr < 4.5:
+                failures.append(
+                    f"{tab_id}:#{cb_row['id']}:checked bg={cb_row['bg']} cr={cb_cr:.2f}"
+                )
+        for sel_id in ctrl_checks["selectsNoChevron"]:
+            failures.append(f"{tab_id}:#{sel_id} missing CSS select chevron")
     assert not failures, "Light Pro WCAG < 4.5 failures: " + "; ".join(failures[:12])
 
 
@@ -516,7 +543,6 @@ def test_easy_theme_wcag_forced_colors_and_reduced_motion() -> None:
         'html[data-theme="dark"]',
         'html[data-theme="light"]',
         "#pill-device",
-        "#pill-connection",
         "#pill-battery",
         "#easy-help-drawer",
         ".easy-mod-recommended",
@@ -1045,7 +1071,7 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
             assert "DualSense-моды (3)" in game_txt
             ctl_sel = '#easy-games-list button[data-ctl-cmd*="ctl easy preset"]'
             assert page.locator(ctl_sel).count() >= 1
-            assert "Команда для Steam" in (page.locator(ctl_sel).first.text_content() or "")
+            assert "Playnite" in (page.locator(ctl_sel).first.text_content() or "")
             # 4b. Judge-2 regressions: zero horizontal overflow, clean version badges & GitHub/Nexus
             overflow = page.evaluate(
                 """() => {
