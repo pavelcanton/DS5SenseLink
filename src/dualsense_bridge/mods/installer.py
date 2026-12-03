@@ -30,11 +30,14 @@ from dualsense_bridge.mods._installer_archive import (
     _backup_existing_target,
     _clean_short_tag,
     _cleanup_backup_dir_quiet,
+    _collect_preserved_backup_rels,
     _copy_regular_tree_safe,
     _copy_staged_zip_atomic_impl,
     _extract_leaf_label,
     _extract_members_atomic_impl,
+    _handoff_overlapping_uninstall_locked,
     _list_installed_manifests_impl,
+    _manifest_order_key,
     _open_verified_zip_handle,
     _parse_uninstall_manifest_impl,
     _prevalidate_rollback_entries,
@@ -120,9 +123,9 @@ class ModInstaller:
         self._backup_root = (backup_root or default_mods_backup_dir()).resolve()
         self._max_uncompressed_bytes = _validate_max_uncompressed_bytes(max_uncompressed_bytes)
         self._lock = threading.Lock()
-        self._update_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
-            weakref.WeakValueDictionary()
-        )
+        self._update_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
+        ] = weakref.WeakKeyDictionary()
         self._active_update_tokens: dict[str, str] = {}
         self._aborted_update_tokens: set[str] = set()
         self._committed_update_tokens: set[str] = set()
@@ -173,7 +176,12 @@ class ModInstaller:
         ]
         if not zips:
             raise FileNotFoundError(f"No staged .zip found for mod {safe_id!r}")
-        return zips[-1].resolve(), None
+        if len(zips) > 1:
+            raise ValueError(
+                f"Ambiguous staged .zip archives for mod {safe_id!r} without stage_manifest.json; "
+                "re-download or re-stage the mod."
+            )
+        return zips[0].resolve(), None
 
     def _find_staged_zip(self, safe_id: str) -> pathlib.Path:
         return self._resolve_staged_zip_and_sha(safe_id)[0]
@@ -247,11 +255,17 @@ class ModInstaller:
                     raise ValueError(f"Refusing symlink/junction in backup dir for {safe_id!r}")
                 if manifest_path.is_file():
                     raise ValueError(f"Mod {safe_id!r} is already installed; uninstall first.")
+                preserved_backups: dict[str, pathlib.Path] = {}
                 if backup_dir.exists():
-                    _safe_rmtree(backup_dir)
+                    preserved_backups = _collect_preserved_backup_rels(
+                        backup_files_dir, target_root
+                    )
+                    if not preserved_backups:
+                        _safe_rmtree(backup_dir)
                 rec = self._run_install_transaction(
                     safe_id, zip_fh, zip_sha, target_root, backup_dir, backup_files_dir,
                     manifest_path, version=resolved_ver, game_id=clean_game_id,
+                    preserved_backups=preserved_backups,
                 )
                 self._commit_install_tx_locked(safe_id, _update_tx_token)
                 return rec
@@ -271,10 +285,12 @@ class ModInstaller:
         self, safe_id: str, zip_source: BinaryIO | pathlib.Path, zip_sha: str,
         target_root: pathlib.Path, backup_dir: pathlib.Path, backup_files_dir: pathlib.Path,
         manifest_path: pathlib.Path, *, version: str = "", game_id: str = "",
+        preserved_backups: dict[str, pathlib.Path] | None = None,
     ) -> InstalledModRecord:
         return _run_install_transaction_impl(
             safe_id, zip_source, zip_sha, target_root, backup_dir, backup_files_dir,
             manifest_path, self._max_uncompressed_bytes, version=version, game_id=game_id,
+            preserved_backups=preserved_backups,
         )
 
     def _parse_uninstall_manifest(
@@ -298,11 +314,17 @@ class ModInstaller:
                     self._aborted_update_tokens.add(tok)
                     return {"mod_id": safe_id, "removed_files": 0, "restored_files": 0}
                 raise FileNotFoundError(f"No install manifest found for mod {safe_id!r}")
+            mf_data = _read_manifest_dict(manifest_path, f"install manifest for mod {safe_id!r}")
             target_root, created_raw, backed_up_raw = self._parse_uninstall_manifest(
                 manifest_path, safe_id
             )
+            direct_created, direct_backed_up = _handoff_overlapping_uninstall_locked(
+                self._backup_root, safe_id, backup_dir, target_root,
+                created_raw, backed_up_raw, _manifest_order_key(mf_data, safe_id),
+            )
             removed_count, restored_count = _rollback_changes(
-                target_root, backup_dir / "files", created_raw, backed_up_raw, require_backups=True
+                target_root, backup_dir / "files", direct_created, direct_backed_up,
+                require_backups=True,
             )
             _safe_rmtree(backup_dir)
             tok = self._active_update_tokens.pop(safe_id.casefold(), None)
@@ -320,11 +342,7 @@ class ModInstaller:
         return _rollback_game_mods(self, game_id)
 
     def install_bundle(
-        self,
-        mod_ids: Sequence[str],
-        target_game_dir: pathlib.Path,
-        *,
-        game_id: str = "",
+        self, mod_ids: Sequence[str], target_game_dir: pathlib.Path, *, game_id: str = ""
     ) -> list[InstalledModRecord]:
         """Install an ordered bundle of staged mods atomically with full rollback on error."""
         return install_bundle_atomic(self, mod_ids, target_game_dir, game_id=game_id)
@@ -334,12 +352,8 @@ class ModInstaller:
         return _list_installed_manifests_impl(self._backup_root)
 
     def verify_installed_health(
-        self,
-        mod_id: str | None = None,
-        *,
-        catalog: ModCatalog | None = None,
-        direct_hid_yield_games: Sequence[str] = (),
-        dsx_udp_running: bool = False,
+        self, mod_id: str | None = None, *, catalog: ModCatalog | None = None,
+        direct_hid_yield_games: Sequence[str] = (), dsx_udp_running: bool = False,
     ) -> list[ModHealthStatus]:
         """Verify installed mod files & backups against game-patch wipes (Zero-PII)."""
         hid_set = frozenset(direct_hid_yield_games)
@@ -398,9 +412,13 @@ class ModInstaller:
         assert_auto_updatable(safe_id, catalog)
 
     def _snapshot_and_uninstall_for_update(
-        self, safe_id: str, target_game_dir: pathlib.Path | None, catalog: ModCatalog | None
+        self,
+        safe_id: str,
+        target_game_dir: pathlib.Path | None,
+        catalog: ModCatalog | None,
+        tx_ctx: Any = None,
     ) -> tuple[pathlib.Path, pathlib.Path, list[str], bool, str, str]:
-        return snapshot_and_uninstall_for_update(self, safe_id, target_game_dir, catalog)
+        return snapshot_and_uninstall_for_update(self, safe_id, target_game_dir, catalog, tx_ctx)
 
     def _restore_update_snapshot_locked(
         self, safe_id: str, target_root: pathlib.Path, tx_dir: pathlib.Path,
@@ -440,18 +458,23 @@ class ModInstaller:
     def _try_restore_update_snapshot(
         self, safe_id: str, target_root: pathlib.Path, tx_dir: pathlib.Path,
         snap_rels: Sequence[str], had_staging: bool, *, tx_token: str | None = None,
+        cleanup_tx_dir: bool = False,
     ) -> bool:
+        restored_ok = False
         try:
             self._restore_update_snapshot(
                 safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token=tx_token
             )
+            restored_ok = True
             return True
         except (OSError, ValueError) as rb_exc:
-            _LOGGER.error(  # noqa: TRY400
+            _LOGGER.warning(
                 "Update rollback failed for %s: %s", safe_id, scrub_windows_paths(str(rb_exc))
             )
             return False
         finally:
+            if cleanup_tx_dir and restored_ok:
+                _cleanup_backup_dir_quiet(tx_dir)
             if tx_token is not None:
                 self._clear_update_tx_state(safe_id, tx_token)
 
@@ -487,23 +510,28 @@ class ModInstaller:
             self._committed_update_tokens.discard(tx_token)
 
     def _get_update_lock(self, safe_id: str) -> asyncio.Lock:
-        lock_key = safe_id.casefold()
+        loop = asyncio.get_running_loop()
+        key = safe_id.casefold()
         with self._lock:
-            lock = self._update_locks.get(lock_key)
+            locks = self._update_locks.setdefault(loop, weakref.WeakValueDictionary())
+            lock = locks.get(key)
             if lock is None:
                 lock = asyncio.Lock()
-                self._update_locks[lock_key] = lock
+                locks[key] = lock
             return lock
 
     async def _shielded_restore_update(
         self, safe_id: str, target_root: pathlib.Path, tx_dir: pathlib.Path,
         snap_rels: Sequence[str], had_staging: bool, *, tx_token: str | None = None,
+        cleanup_tx_dir: bool = False, tx_ctx: Any = None,
     ) -> bool:
+        if tx_ctx is not None:
+            tx_ctx.cleanup_delegated = True
         try:
             return await asyncio.shield(
                 asyncio.to_thread(
                     self._try_restore_update_snapshot, safe_id, target_root, tx_dir,
-                    snap_rels, had_staging, tx_token=tx_token,
+                    snap_rels, had_staging, tx_token=tx_token, cleanup_tx_dir=cleanup_tx_dir,
                 )
             )
         except BaseException:
@@ -548,47 +576,18 @@ class ModInstaller:
 
 
 __all__ = [
-    "DEFAULT_MAX_DOWNLOAD_BYTES",
-    "MAX_ZIP_COMPRESSION_RATIO",
-    "MAX_ZIP_FILES",
-    "MAX_ZIP_UNCOMPRESSED_BYTES",
-    "MAX_ZIP_UPLOAD_BYTES",
-    "_ALLOWED_PF_GAME_LIBRARY_SUBPATHS",
-    "_BLOCKED_ZIP_EXTENSIONS",
-    "_IO_REPARSE_TAG_MOUNT_POINT",
-    "_WIN_ILLEGAL_ZIP_CHARS",
-    "InstalledModRecord",
-    "ModHealthStatus",
-    "ModInstaller",
-    "_atomic_restore_backup_file",
-    "_backup_existing_target",
-    "_check_backup_files_intact",
-    "_clean_short_tag",
-    "_cleanup_backup_dir_quiet",
-    "_copy_regular_tree_safe",
-    "_count_missing_installed_files",
-    "_extract_leaf_label",
-    "_get_exact_blocked_roots",
-    "_get_program_files_roots",
-    "_get_protected_roots",
-    "_is_allowed_pf_game_subdir",
-    "_is_junction_path",
-    "_is_symlink_or_junction",
-    "_normalize_for_compare",
-    "_open_verified_zip_handle",
-    "_parse_health_manifest_fields",
-    "_prevalidate_rollback_entries",
-    "_prune_empty_parents",
-    "_read_manifest_dict",
-    "_resolve_health_readiness",
-    "_resolve_within_root",
-    "_rollback_changes",
-    "_safe_rmtree",
-    "_snapshot_installed_mod_files",
-    "_try_rollback_changes",
-    "_validate_zip_member_relpath",
-    "_write_member_bounded",
-    "atomic_write_json",
-    "inspect_zip_members",
-    "validate_safe_game_dir",
+    "DEFAULT_MAX_DOWNLOAD_BYTES", "MAX_ZIP_COMPRESSION_RATIO", "MAX_ZIP_FILES",
+    "MAX_ZIP_UNCOMPRESSED_BYTES", "MAX_ZIP_UPLOAD_BYTES", "_ALLOWED_PF_GAME_LIBRARY_SUBPATHS",
+    "_BLOCKED_ZIP_EXTENSIONS", "_IO_REPARSE_TAG_MOUNT_POINT", "_WIN_ILLEGAL_ZIP_CHARS",
+    "InstalledModRecord", "ModHealthStatus", "ModInstaller", "_atomic_restore_backup_file",
+    "_backup_existing_target", "_check_backup_files_intact", "_clean_short_tag",
+    "_cleanup_backup_dir_quiet", "_copy_regular_tree_safe", "_count_missing_installed_files",
+    "_extract_leaf_label", "_get_exact_blocked_roots", "_get_program_files_roots",
+    "_get_protected_roots", "_is_allowed_pf_game_subdir", "_is_junction_path",
+    "_is_symlink_or_junction", "_normalize_for_compare", "_open_verified_zip_handle",
+    "_parse_health_manifest_fields", "_prevalidate_rollback_entries", "_prune_empty_parents",
+    "_read_manifest_dict", "_resolve_health_readiness", "_resolve_within_root",
+    "_rollback_changes", "_safe_rmtree", "_snapshot_installed_mod_files",
+    "_try_rollback_changes", "_validate_zip_member_relpath", "_write_member_bounded",
+    "atomic_write_json", "inspect_zip_members", "validate_safe_game_dir",
 ]

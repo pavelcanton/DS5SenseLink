@@ -50,6 +50,7 @@ from dualsense_bridge.mods._http_safe import (
     is_global_ip_address,
     validate_redirect_location,
 )
+from dualsense_bridge.mods._installer_overlap import stage_artifact_commit_atomic
 from dualsense_bridge.mods.catalog import (
     ModCatalog,
     ModCatalogEntry,
@@ -64,9 +65,9 @@ MAX_REDIRECT_HOPS: int = 5
 USER_AGENT: str = f"DualSense-Bridge/{__version__}"
 _LOGGER = logging.getLogger(__name__)
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
-_GNU_SHA_RE = re.compile(r"^([a-fA-F0-9]{64})(?:[ \t]+\*?(.+))?$")
-_OPENSSL_SHA_RE = re.compile(r"^SHA256\s*\((.+?)\)\s*=\s*([a-fA-F0-9]{64})$", re.IGNORECASE)
-_GITHUB_SHA256_DIGEST_RE = re.compile(r"^sha256:([a-f0-9]{64})$")
+_GNU_SHA_RE = re.compile(r"\A([a-fA-F0-9]{64})(?:[ \t]+\*?(.+))?\Z")
+_OPENSSL_SHA_RE = re.compile(r"\ASHA256\s*\((.+?)\)\s*=\s*([a-fA-F0-9]{64})\Z", re.IGNORECASE)
+_GITHUB_SHA256_DIGEST_RE = re.compile(r"\Asha256:([a-f0-9]{64})\Z")
 _MANUAL_EXEC_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".exe",
@@ -101,7 +102,19 @@ _X64_RE = re.compile(r"(?:^|[-_.])(x64|amd64|win64)(?:[-_.]|$)")
 _X86_RE = re.compile(r"(?:^|[-_.])(x86|win32)(?:[-_.]|$)")
 _EN_RE = re.compile(r"(?:^|[-_.])en(?:[-_.]|$)")
 _CN_RE = re.compile(r"(?:^|[-_.])(?:cn|zh|chs)(?:[-_.]|$)")
-_HTTP_STATUS_ERR_RE = re.compile(r"^Download failed with HTTP \d{3}$")
+_HTTP_STATUS_ERR_RE = re.compile(r"\ADownload failed with HTTP \d{3}\Z")
+_ARCHIVE_BINARY_EXTS: tuple[str, ...] = (
+    ".zip",
+    ".exe",
+    ".7z",
+    ".rar",
+    ".msi",
+    ".tar",
+    ".gz",
+    ".bz2",
+    ".xz",
+    ".dll",
+)
 _RESERVED_MANIFEST_NAMES: frozenset[str] = frozenset(
     {"stage_manifest.json", "install_manifest.json"}
 )
@@ -300,13 +313,16 @@ def _is_primary_sidecar_checksum(asset_name_lower: str, primary_lower: str) -> b
 
 
 def _is_multifile_checksum_manifest(asset_name_lower: str, pat: str) -> bool:
-    if pat.startswith(".") or asset_name_lower.endswith(_METADATA_ASSET_SUFFIXES):
+    if pat.startswith(".") or asset_name_lower.endswith(_NON_CHECKSUM_METADATA_SUFFIXES):
         return False
-    return (
-        asset_name_lower == pat
-        or "sha256sums" in asset_name_lower
-        or "checksums" in asset_name_lower
-    )
+    if asset_name_lower == pat:
+        return True
+    if asset_name_lower.endswith(".sha256"):
+        stem = asset_name_lower[: -len(".sha256")]
+        if stem.endswith(_ARCHIVE_BINARY_EXTS):
+            return False
+        return "sha256sums" in stem or "checksums" in stem
+    return "sha256sums" in asset_name_lower or "checksums" in asset_name_lower
 
 
 def _select_github_checksum_asset(
@@ -565,13 +581,32 @@ class ModDownloader:
         self._root = (staging_root or default_mods_staging_dir()).resolve()
         self._max_bytes = max_bytes
         self._fetcher = fetcher or AiohttpSafeFetcher(block_private_ips=True)
-        self._mod_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
-            weakref.WeakValueDictionary()
-        )
+        self._mod_locks_guard = threading.Lock()
+        self._mod_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
+        ] = weakref.WeakKeyDictionary()
+
+    @property
+    def catalog(self) -> ModCatalog:
+        return self._catalog
 
     @property
     def staging_root(self) -> pathlib.Path:
         return self._root
+
+    def _get_mod_lock(self, mod_id: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock_key = mod_id.casefold()
+        with self._mod_locks_guard:
+            loop_locks = self._mod_locks.get(loop)
+            if loop_locks is None:
+                loop_locks = weakref.WeakValueDictionary()
+                self._mod_locks[loop] = loop_locks
+            lock = loop_locks.get(lock_key)
+            if lock is None:
+                lock = asyncio.Lock()
+                loop_locks[lock_key] = lock
+            return lock
 
     async def _fetch_allowlisted(
         self,
@@ -710,12 +745,7 @@ class ModDownloader:
     ) -> StagedModRecord:
         """Download, SHA-256 verify, and stage a single curated catalog mod (serialized)."""
         entry = self._catalog.get(mod_id)
-        lock_key = entry.id.casefold()
-        lock = self._mod_locks.get(lock_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._mod_locks[lock_key] = lock
-        async with lock:
+        async with self._get_mod_lock(entry.id):
             return await self._download_mod_locked(entry, nexus_api_key=nexus_api_key)
 
     async def _download_mod_locked(
@@ -802,6 +832,20 @@ class ModDownloader:
             raise ValueError("Path traversal detected in staged artifact path")
         return mod_dir, artifact_path
 
+    def _prune_superseded_staged_files(
+        self, mod_dir: pathlib.Path, active_name: str
+    ) -> None:
+        keep = {active_name.casefold(), "stage_manifest.json"}
+        with contextlib.suppress(OSError):
+            for child in mod_dir.iterdir():
+                if child.name.startswith(".") or child.name.casefold() in keep:
+                    continue
+                if _is_symlink_or_junction(child) or not child.is_file():
+                    continue
+                with contextlib.suppress(OSError):
+                    _make_writable(child)
+                    child.unlink()
+
     def _write_staged_artifact(
         self,
         *,
@@ -820,7 +864,6 @@ class ModDownloader:
         resolved_version = release_tag or _clean_version_tag(entry.version) or ""
         with get_mod_stage_lock(safe_id):
             mod_dir, artifact_path = self._resolve_staging_paths(safe_id, safe_filename)
-            atomic_write_bytes(artifact_path, content)
             ext = artifact_path.suffix.lower()
             requires_manual = (
                 entry.requires_manual_exec or ext in _MANUAL_EXEC_EXTENSIONS or ext != ".zip"
@@ -839,13 +882,15 @@ class ModDownloader:
                 version=resolved_version,
                 release_tag=release_tag,
             )
-            try:
-                atomic_write_json(mod_dir / "stage_manifest.json", record.to_dict())
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    _make_writable(artifact_path)
-                    artifact_path.unlink()
-                raise
+            stage_artifact_commit_atomic(
+                mod_dir,
+                artifact_path,
+                content,
+                record.to_dict(),
+                is_sym=_is_symlink_or_junction,
+                write_json=atomic_write_json,
+            )
+            self._prune_superseded_staged_files(mod_dir, artifact_path.name)
             return record
 
     async def download_batch(

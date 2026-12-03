@@ -401,6 +401,14 @@ class DsxUdpServer:
             if not self._consume_rate_limit_locked():
                 self._packets_rejected += 1
                 return "rate_limited", None
+            if len(data) > MAX_UDP_PACKET_BYTES:
+                self._packets_rejected += 1
+                err_msg = "Packet exceeds 64 KiB safety cap"
+                self._recent_events.appendleft({
+                    "ts": now_ts, "peer": _format_peer(addr), "bytes": len(data),
+                    "applied": 0, "blocked_opcodes": 0, "errors": [err_msg],
+                })
+                return "oversized", None
             return None, None
 
     def _handle_rejected_datagram(
@@ -410,6 +418,8 @@ class DsxUdpServer:
             note = "non_loopback_rejected"
         elif reject_reason == "forbidden_port":
             note = "forbidden_port_3240"
+        elif reject_reason == "oversized":
+            note = "oversized_packet"
         else:
             note = "rate_limited"
         if not self._should_emit_shed_wiretap(note):
@@ -420,6 +430,8 @@ class DsxUdpServer:
             _LOGGER.warning(
                 "Rejected forbidden DSX UDP port %d from %s", FORBIDDEN_DSX_UDP_PORT, peer_label
             )
+        elif reject_reason == "oversized":
+            _LOGGER.debug("Rejected oversized DSX UDP datagram from %s", _format_peer(addr))
         elif _LOGGER.isEnabledFor(logging.DEBUG):
             _LOGGER.debug("Rate-limited DSX UDP datagram from %s", _format_peer(addr))
         if (cb := self._get_active_wiretap_cb()) is not None:

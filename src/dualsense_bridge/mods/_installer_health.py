@@ -200,18 +200,26 @@ def inspect_single_mod_health(
     target_raw, created_raw, backed_up_raw = parsed
     all_files = [*created_raw, *backed_up_raw]
     backup_ok = _check_backup_files_intact(backup_dir / "files", backed_up_raw)
+    target_valid = False
     try:
         target_root = validate_safe_game_dir(
             pathlib.Path(target_raw), extra_blocked_roots=(staging_root, backup_root)
         )
+        target_valid = True
         missing = _count_missing_installed_files(target_root, all_files)
     except (OSError, ValueError):
         missing = len(all_files)
     return ModHealthStatus(
-        mod_id=safe_id, game_id=game_id, healthy=(missing == 0 and backup_ok),
-        missing_files_count=missing, backup_intact=backup_ok, yield_or_dsx_ready=ready,
-        installed_version=version, total_files_count=len(all_files),
-        needs_game_verify=(not backup_ok), can_auto_repair=(missing > 0 and backup_ok),
+        mod_id=safe_id,
+        game_id=game_id,
+        healthy=(target_valid and missing == 0 and backup_ok),
+        missing_files_count=missing,
+        backup_intact=backup_ok,
+        yield_or_dsx_ready=ready,
+        installed_version=version,
+        total_files_count=len(all_files),
+        needs_game_verify=(not backup_ok or not target_valid),
+        can_auto_repair=(target_valid and missing > 0 and backup_ok),
     )
 
 
@@ -225,7 +233,8 @@ def collect_health_targets(
             bkp_dir = _safe_child_dir(backup_root, safe_id, "backup")
             mf = bkp_dir / "install_manifest.json"
             if not is_sym(mf) and mf.is_file():
-                return [(safe_id, bkp_dir)]
+                canonical_id = sanitize_mod_id(bkp_dir.name)
+                return [(canonical_id, bkp_dir)]
         except (OSError, ValueError):
             return []
         return []
@@ -332,14 +341,12 @@ def _collect_mod_overlaps(
     installed_manifests: Sequence[dict[str, object]],
 ) -> tuple[list[dict[str, Any]], set[str]]:
     overlaps: list[dict[str, Any]] = []
-    other_created_folds: set[str] = set()
+    created_by_mods_folds: set[str] = set()
     self_fold = safe_id.casefold()
     for mf in installed_manifests:
         other_raw = mf.get("mod_id")
         other_target = mf.get("target_dir")
         if not isinstance(other_raw, str) or not isinstance(other_target, str):
-            continue
-        if other_raw.casefold() == self_fold:
             continue
         try:
             if pathlib.Path(other_target).resolve() != target_root:
@@ -354,12 +361,25 @@ def _collect_mod_overlaps(
         backed_list = (
             [x for x in backed_raw if isinstance(x, str)] if isinstance(backed_raw, list) else []
         )
-        other_created_folds.update(p.casefold() for p in created_list)
+        created_by_mods_folds.update(p.casefold() for p in created_list)
+        if other_raw.casefold() == self_fold:
+            continue
         other_all_folds = {p.casefold() for p in (*created_list, *backed_list)}
         shared = sorted(rel_by_fold[f] for f in other_all_folds if f in rel_by_fold)
         if shared:
             overlaps.append({"mod_id": other_raw, "files": shared})
-    return overlaps, other_created_folds
+    return overlaps, created_by_mods_folds
+
+
+def _has_directory_collision(target_root: pathlib.Path, dest: pathlib.Path) -> bool:
+    if dest.is_dir():
+        return True
+    cur = dest.parent
+    while cur != target_root and cur.is_relative_to(target_root):
+        if cur.exists() and not cur.is_dir():
+            return True
+        cur = cur.parent
+    return False
 
 
 def preview_install_overlap_from_zip(
@@ -376,19 +396,24 @@ def preview_install_overlap_from_zip(
         members = inspect_fn(zf, target_root, max_uncompressed_bytes=max_uncompressed_bytes)
     rel_files = [rel.as_posix() for _info, rel in members]
     rel_by_fold = {rel_str.casefold(): rel_str for rel_str in rel_files}
-    overlaps, other_created_folds = _collect_mod_overlaps(
+    overlaps, created_by_mods_folds = _collect_mod_overlaps(
         safe_id, target_root, rel_by_fold, installed_manifests
     )
     overwrites_vanilla: list[str] = []
+    directory_collisions: list[str] = []
     for _info, rel in members:
         rel_str = rel.as_posix()
         _assert_no_symlink_target(target_root, rel)
         dest = _resolve_within_root(target_root, rel, "Preview")
-        if dest.exists() and rel_str.casefold() not in other_created_folds:
+        if _has_directory_collision(target_root, dest):
+            directory_collisions.append(rel_str)
+            continue
+        if dest.exists() and rel_str.casefold() not in created_by_mods_folds:
             overwrites_vanilla.append(rel_str)
     return {
         "mod_id": safe_id,
         "relative_files": rel_files,
         "overwrites_vanilla": overwrites_vanilla,
         "overlaps_mods": overlaps,
+        "directory_collisions": directory_collisions,
     }

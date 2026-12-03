@@ -59,21 +59,21 @@ ALLOWED_NEXUS_PAGE_HOSTS: frozenset[str] = frozenset({"nexusmods.com", "www.nexu
 
 _MAX_URL_LENGTH = 2048
 _MAX_STARS = 10_000_000
-_SAFE_MOD_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-_SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-_SAFE_ASSET_TYPE_RE = re.compile(r"^[a-zA-Z0-9]{1,16}$")
-_SHA256_HEX_EXACT_RE = re.compile(r"^[a-fA-F0-9]{64}$")
+_SAFE_MOD_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,64}\Z")
+_SAFE_GAME_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,64}\Z")
+_SAFE_ASSET_TYPE_RE = re.compile(r"\A[a-zA-Z0-9]{1,16}\Z")
+_SHA256_HEX_EXACT_RE = re.compile(r"\A[a-fA-F0-9]{64}\Z")
 _NEXUS_FILES_API_PATH_RE = re.compile(
-    r"^/v1/games/[a-zA-Z0-9_-]{1,64}/mods/[0-9]{1,12}/files\.json$"
+    r"\A/v1/games/[a-zA-Z0-9_-]{1,64}/mods/[0-9]{1,12}/files\.json\Z"
 )
 _GITHUB_RELEASE_API_PATH_RE = re.compile(
-    r"^/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases/(?:latest|tags/[A-Za-z0-9._/%+-]+)$"
+    r"\A/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases/(?:latest|tags/[A-Za-z0-9._/%+-]+)\Z"
 )
 _RFC1123_HOST_RE = re.compile(
-    r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+    r"\A(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z"
 )
-_VALID_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$")
+_VALID_TLD_RE = re.compile(r"\A(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})\Z")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}
     | {f"COM{i}" for i in range(10)}

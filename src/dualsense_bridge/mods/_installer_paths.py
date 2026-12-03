@@ -13,7 +13,11 @@ import zipfile
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from dualsense_bridge.mods._fs_safe import _is_symlink_or_junction, scrub_windows_paths
+from dualsense_bridge.mods._fs_safe import (
+    _has_symlink_or_junction_ancestor,
+    _is_symlink_or_junction,
+    scrub_windows_paths,
+)
 from dualsense_bridge.mods.catalog import is_windows_reserved_name
 from dualsense_bridge.paths import APP_DATA_DIR_NAME, user_data_dir
 
@@ -386,14 +390,27 @@ def _has_blocked_zip_extension(rel: pathlib.Path) -> bool:
     name_lower = rel.name.lower()
     if name_lower in _BLOCKED_ZIP_FILENAMES or name_lower in _BLOCKED_ZIP_EXTENSIONS:
         return True
-    suffixes = [s.lower() for s in rel.suffixes]
-    if not suffixes:
+    if "." not in name_lower:
         return False
-    final_ext = suffixes[-1]
+    had_leading_dot = name_lower.startswith(".")
+    stripped = name_lower.lstrip(".")
+    if not stripped:
+        return False
+    raw_tokens = [tok for tok in stripped.split(".") if tok]
+    if not raw_tokens:
+        return False
+    ext_tokens = (
+        [f".{tok}" for tok in raw_tokens]
+        if had_leading_dot
+        else [f".{tok}" for tok in raw_tokens[1:]]
+    )
+    if not ext_tokens:
+        return False
+    final_ext = ext_tokens[-1]
     if final_ext in _BLOCKED_ZIP_EXTENSIONS:
         return True
-    inner_exts = set(suffixes[:-1])
-    if final_ext in _BENIGN_DOC_CONFIG_EXTENSIONS:
+    inner_exts = set(ext_tokens[:-1])
+    if final_ext in _BENIGN_DOC_CONFIG_EXTENSIONS and not had_leading_dot:
         inner_exts.discard(".com")
     return not inner_exts.isdisjoint(_BLOCKED_ZIP_EXTENSIONS)
 
@@ -491,16 +508,19 @@ def _prune_empty_parents(path: pathlib.Path, stop_root: pathlib.Path) -> None:
         parent = parent.parent
 
 
-def _handle_rmtree_readonly(func: Callable[..., Any], path: str, _exc_info: object) -> None:
+def _handle_rmtree_readonly(func: Callable[..., Any], path: str, exc_info: object) -> None:
     if _is_symlink_or_junction(pathlib.Path(path)):
-        return
+        msg = f"Refusing to modify or force-remove symlink/junction: {scrub_windows_paths(path)}"
+        if isinstance(exc_info, BaseException):
+            raise ValueError(msg) from exc_info
+        raise ValueError(msg)
     with contextlib.suppress(OSError):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        func(path)
+    func(path)
 
 
 def _safe_rmtree(path: pathlib.Path) -> None:
-    if _is_symlink_or_junction(path):
+    if _is_symlink_or_junction(path) or _has_symlink_or_junction_ancestor(path):
         raise ValueError(
             f"Refusing to remove symlink/junction directory: {scrub_windows_paths(str(path))}"
         )

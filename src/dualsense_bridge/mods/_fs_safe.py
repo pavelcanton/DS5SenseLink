@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import quote
 
 MAX_MANIFEST_BYTES: int = 256 * 1024
+_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
 _IO_REPARSE_TAG_MOUNT_POINT: int = 0xA0000003
 _REPARSE_TAG_NAME_SURROGATE_BIT: int = 0x20000000
 _LOAD_LIBRARY_SEARCH_SYSTEM32: int = 0x00000800
@@ -56,9 +57,16 @@ def _lstat_reparse_state(path: pathlib.Path, *, check_symlink: bool) -> bool:
         return True
     if hasattr(st, "st_reparse_tag"):
         tag = st.st_reparse_tag
-        return isinstance(tag, int) and (
-            tag == _IO_REPARSE_TAG_MOUNT_POINT or (tag & _REPARSE_TAG_NAME_SURROGATE_BIT) != 0
-        )
+        if isinstance(tag, int) and tag != 0:
+            return (
+                tag == _IO_REPARSE_TAG_MOUNT_POINT
+                or (tag & _REPARSE_TAG_NAME_SURROGATE_BIT) != 0
+            )
+        attrs = getattr(st, "st_file_attributes", 0)
+        return isinstance(attrs, int) and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    attrs = getattr(st, "st_file_attributes", 0)
+    if isinstance(attrs, int) and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+        return True
     checker = getattr(path, "is_junction", None)
     if callable(checker):
         try:
@@ -78,6 +86,31 @@ def _is_junction_path(path: pathlib.Path) -> bool:
 def _is_symlink_or_junction(path: pathlib.Path) -> bool:
     """Return True if path itself is a symlink or name-surrogate reparse point (fail-closed)."""
     return _lstat_reparse_state(path, check_symlink=True)
+
+
+def _has_symlink_or_junction_ancestor(path: pathlib.Path) -> bool:
+    """Return True if path or any ancestor component is a symlink/junction/reparse point."""
+    if ".." in path.parts:
+        raw = path if path.is_absolute() else pathlib.Path(os.getcwd()) / path
+        raw_parts = raw.parts
+        if not raw_parts:
+            return False
+        cursor = pathlib.Path(raw_parts[0])
+        for part in raw_parts[1:]:
+            cursor = cursor / part
+            if part != ".." and _is_symlink_or_junction(cursor):
+                return True
+        return False
+    target = path if path.is_absolute() else pathlib.Path(os.path.abspath(path))
+    parts = target.parts
+    if not parts:
+        return False
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        if _is_symlink_or_junction(cursor):
+            return True
+    return False
 
 
 def _strip_win32_extended_prefix(raw: str) -> str:
@@ -142,13 +175,9 @@ def _verify_open_handle_path(fd: int, expected_path: pathlib.Path) -> None:
             )
 
     actual_norm = os.path.normcase(os.path.normpath(_strip_win32_extended_prefix(buf.value)))
-    expected_resolved = (
-        expected_path.parent.resolve() / expected_path.name
-        if expected_path.name not in ("", ".", "..")
-        else expected_path.resolve()
-    )
+    expected_abs = os.path.abspath(str(expected_path))
     expected_norm = os.path.normcase(
-        os.path.normpath(_strip_win32_extended_prefix(str(expected_resolved)))
+        os.path.normpath(_strip_win32_extended_prefix(expected_abs))
     )
     if actual_norm != expected_norm:
         raise ValueError(
@@ -168,7 +197,7 @@ def _make_writable(path: pathlib.Path) -> None:
 
 def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
     """Atomically write bytes via fsync'd exclusive temporary sibling file (BaseException-safe)."""
-    if _is_symlink_or_junction(dest.parent):
+    if _is_symlink_or_junction(dest.parent) or _has_symlink_or_junction_ancestor(dest.parent):
         raise ValueError(
             f"Refusing atomic write into symlink or junction directory: "
             f"{scrub_windows_paths(str(dest.parent))}"
@@ -184,6 +213,11 @@ def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        if _is_symlink_or_junction(dest.parent) or _has_symlink_or_junction_ancestor(dest.parent):
+            raise ValueError(
+                f"Refusing atomic write into symlink or junction directory: "
+                f"{scrub_windows_paths(str(dest.parent))}"
+            )
         if _is_symlink_or_junction(dest):
             raise ValueError(
                 f"Refusing atomic write to symlink or junction: {scrub_windows_paths(str(dest))}"
@@ -220,7 +254,7 @@ def read_bounded_json_file(
     label: str = "JSON manifest",
 ) -> Any:
     """Safely read and parse a bounded, non-symlink UTF-8 JSON file (handle-verified)."""
-    if _is_symlink_or_junction(path):
+    if _is_symlink_or_junction(path) or _has_symlink_or_junction_ancestor(path):
         raise ValueError(f"Refusing to read symlink/junction {label}")
     with path.open("rb") as fh:
         fd = fh.fileno()
