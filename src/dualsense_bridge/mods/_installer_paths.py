@@ -120,6 +120,9 @@ _BLOCKED_ZIP_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 _BLOCKED_ZIP_FILENAMES: frozenset[str] = frozenset({"desktop.ini"})
+_BENIGN_DOC_CONFIG_EXTENSIONS: frozenset[str] = frozenset(
+    {".txt", ".md", ".json", ".ini", ".cfg", ".toml", ".yaml", ".yml", ".log", ".rst"}
+)
 _RMTREE_ERR_ARG = "onexc" if sys.version_info >= (3, 12) else "onerror"
 
 
@@ -270,7 +273,11 @@ def validate_safe_game_dir(
     *,
     extra_blocked_roots: Sequence[pathlib.Path] = (),
 ) -> pathlib.Path:
-    """Verify target game directory exists and is not a protected OS, Bridge, or RuDesktop path."""
+    """Verify target game directory exists and is not a protected OS, Bridge, or RuDesktop path.
+
+    Policy: top-level Steam-library junctions to benign non-protected drives are intentionally
+    canonicalized here; nested junctions inside target_root are strictly fail-closed.
+    """
     raw = str(target_dir)
     scrubbed_raw = scrub_windows_paths(raw)
     if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in raw):
@@ -377,10 +384,18 @@ def _validate_zip_member_relpath(raw_name: str, target_root: pathlib.Path) -> pa
 
 def _has_blocked_zip_extension(rel: pathlib.Path) -> bool:
     name_lower = rel.name.lower()
-    if name_lower in _BLOCKED_ZIP_FILENAMES:
+    if name_lower in _BLOCKED_ZIP_FILENAMES or name_lower in _BLOCKED_ZIP_EXTENSIONS:
         return True
-    candidates = {name_lower, rel.suffix.lower(), *(s.lower() for s in rel.suffixes)}
-    return not candidates.isdisjoint(_BLOCKED_ZIP_EXTENSIONS)
+    suffixes = [s.lower() for s in rel.suffixes]
+    if not suffixes:
+        return False
+    final_ext = suffixes[-1]
+    if final_ext in _BLOCKED_ZIP_EXTENSIONS:
+        return True
+    inner_exts = set(suffixes[:-1])
+    if final_ext in _BENIGN_DOC_CONFIG_EXTENSIONS:
+        inner_exts.discard(".com")
+    return not inner_exts.isdisjoint(_BLOCKED_ZIP_EXTENSIONS)
 
 
 def _register_zip_path(

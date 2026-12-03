@@ -20,11 +20,11 @@ DEFAULT_BRIDGE_PORT: int = 8765
 DEFAULT_TIMEOUT_S: float = 3.0
 _REDACTED_KEYS: frozenset[str] = frozenset({"csrf_token", "x-csrf-token"})
 _OVERLAY_ALLOWLIST: dict[str, tuple[str, ...]] = {
-    "layout": ("full", "compact", "minimal", "bar"),
-    "theme": ("dark", "light", "esports", "chroma"),
+    "layout": ("full", "compact", "minimal", "bar", "strip"),
+    "theme": ("dark", "light", "glass", "minimal", "esports", "chroma"),
     "blur": ("1", "0"),
-    "opacity": ("0", "50", "75", "90", "100"),
-    "scale": ("75", "100", "125", "150"),
+    "opacity": ("0", "25", "50", "75", "90", "100"),
+    "scale": ("75", "85", "100", "115", "125", "150"),
     "hide_offline": ("0", "1"),
     "lang": ("en", "ru"),
 }
@@ -45,6 +45,14 @@ class ClientValidationError(ValueError):
 
 class ClientTransportError(RuntimeError):
     """Raised when local Bridge server is unreachable or returns an HTTP/API error (exit 3)."""
+
+
+class ClientHttpError(ClientTransportError):
+    """Raised when local Bridge responds with an HTTP/API error status (exit 3)."""
+
+    def __init__(self, message: str, *, status: int) -> None:
+        super().__init__(message)
+        self.status: int = status
 
 
 def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
@@ -235,6 +243,7 @@ __all__ = [
     "_OVERLAY_ALLOWLIST",
     "_OVERLAY_DEFAULTS",
     "_REDACTED_KEYS",
+    "ClientHttpError",
     "ClientTransportError",
     "ClientValidationError",
     "_format_host_header",

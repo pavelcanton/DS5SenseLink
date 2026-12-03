@@ -50,6 +50,9 @@ from dualsense_bridge.web._client_discovery import (
     LOOPBACK_HOSTS as LOOPBACK_HOSTS,
 )
 from dualsense_bridge.web._client_discovery import (
+    ClientHttpError as ClientHttpError,
+)
+from dualsense_bridge.web._client_discovery import (
     ClientTransportError as ClientTransportError,
 )
 from dualsense_bridge.web._client_discovery import (
@@ -255,7 +258,7 @@ class BridgeLocalClient:
         status, doc = self._raw_request("GET", "/api/state")
         if status >= 400 or doc.get("ok") is False:
             err = str(doc.get("error") or f"HTTP {status}")
-            raise ClientTransportError(f"Bridge CSRF handshake failed: {err}")
+            raise ClientHttpError(f"Bridge CSRF handshake failed: {err}", status=status)
         data = doc.get("data")
         token = data.get("csrf_token") if isinstance(data, dict) else None
         if (
@@ -272,7 +275,7 @@ class BridgeLocalClient:
         status, doc = self._raw_request("GET", path)
         if status >= 400 or doc.get("ok") is False:
             err = str(doc.get("error") or f"HTTP {status}")
-            raise ClientTransportError(f"GET {path} failed ({status}): {err}")
+            raise ClientHttpError(f"GET {path} failed ({status}): {err}", status=status)
         cleaned: dict[str, Any] = strip_csrf_tokens(doc)
         return cleaned
 
@@ -287,7 +290,7 @@ class BridgeLocalClient:
             status, doc = self._raw_request("POST", path, body, csrf_token=token)
         if status >= 400 or doc.get("ok") is False:
             err = str(doc.get("error") or f"HTTP {status}")
-            raise ClientTransportError(f"POST {path} failed ({status}): {err}")
+            raise ClientHttpError(f"POST {path} failed ({status}): {err}", status=status)
         cleaned: dict[str, Any] = strip_csrf_tokens(doc)
         return cleaned
 
@@ -395,7 +398,9 @@ class BridgeLocalClient:
             doc = self.get(f"/api/doctor/export?format={fmt}")
             data = doc.get("data")
             return data if isinstance(data, dict) else doc
-        except ClientTransportError:
+        except ClientHttpError as exc:
+            if exc.status != 404:
+                raise
             doc = self.get("/api/doctor")
             data = doc.get("data")
             return data if isinstance(data, dict) else doc
@@ -689,8 +694,15 @@ def _safe_write(text: str, *, file: Any = None, flush: bool = False) -> None:
     stream = sys.stdout if file is None else file
     if stream is None or getattr(stream, "closed", False):
         return
-    with contextlib.suppress(OSError):
+    try:
         print(text, file=stream, flush=flush)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        with contextlib.suppress(OSError):
+            print(safe, file=stream, flush=flush)
+    except OSError:
+        return
 
 
 def _resolve_ctl_host_port(args: argparse.Namespace) -> tuple[str, int]:
@@ -746,6 +758,7 @@ __all__ = [
     "FORBIDDEN_PORT",
     "LOOPBACK_HOSTS",
     "BridgeLocalClient",
+    "ClientHttpError",
     "ClientTransportError",
     "ClientValidationError",
     "build_overlay_url",

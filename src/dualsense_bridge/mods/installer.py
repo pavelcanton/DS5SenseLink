@@ -524,12 +524,13 @@ class ModInstaller:
 
     async def atomic_update_mod(
         self, mod_id: str, downloader: ModDownloader, *, nexus_api_key: str | None = None,
-        target_game_dir: pathlib.Path | None = None, catalog: ModCatalog | None = None,
+        target_game_dir: pathlib.Path | None = None, game_id: str = "",
+        catalog: ModCatalog | None = None,
     ) -> InstalledModRecord:
         """Atomically update an installed .zip mod (download-first + verify -> swap)."""
         return await execute_atomic_update_mod(
             self, mod_id, downloader, nexus_api_key=nexus_api_key,
-            target_game_dir=target_game_dir, catalog=catalog,
+            target_game_dir=target_game_dir, game_id=game_id, catalog=catalog,
         )
 
     async def atomic_reinstall_staged_zip(
