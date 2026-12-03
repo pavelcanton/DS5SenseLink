@@ -87,6 +87,7 @@ html, body {
 }
 .dot-ok { background: var(--ov-ok); box-shadow: 0 0 8px rgba(16, 185, 129, 0.9); }
 .dot-warn { background: var(--ov-warn); box-shadow: 0 0 8px rgba(245, 158, 11, 0.85); }
+.dot-offline { background: #94a3b8; border: 1px solid #cbd5e1; box-shadow: none; }
 
 .hud-pill {
   padding: 0.16rem 0.52rem;
@@ -239,21 +240,150 @@ progress.bar-vcm::-moz-progress-bar {
 
 .hidden, [hidden] { display: none; }
 
-body.compact .hud-shell {
+body.compact .hud-shell,
+html[data-ov-layout="compact"] .hud-shell {
   min-width: 260px;
   padding: 0.45rem 0.58rem;
   gap: 0.35rem;
 }
-body.compact .hud-head { gap: 0.35rem; }
-body.compact .hud-pill { padding: 0.12rem 0.42rem; font-size: 0.64rem; }
-body.compact .ov-canvas {
+body.compact .hud-head,
+html[data-ov-layout="compact"] .hud-head { gap: 0.35rem; }
+body.compact .hud-pill,
+html[data-ov-layout="compact"] .hud-pill { padding: 0.12rem 0.42rem; font-size: 0.64rem; }
+body.compact .ov-canvas,
+html[data-ov-layout="compact"] .ov-canvas {
   width: 100%;
   max-width: none;
   height: 52px;
   aspect-ratio: 320 / 52;
 }
-body.compact .ov-gyro-canvas { width: 78px; height: 78px; }
-body.compact .hud-game { font-size: 0.78rem; max-width: 145px; }
+body.compact .ov-gyro-canvas,
+html[data-ov-layout="compact"] .ov-gyro-canvas { width: 78px; height: 78px; }
+body.compact .hud-game,
+html[data-ov-layout="compact"] .hud-game { font-size: 0.78rem; max-width: 145px; }
+
+/* OBS /overlay v2 CSP-Pure Layouts (minimal, bar/strip) */
+html[data-ov-layout="minimal"] .hud-shell { min-width: 260px; max-width: 380px; padding: 0.4rem 0.62rem 0.5rem; gap: 0.32rem; }
+html[data-ov-layout="minimal"] #ov-trig-canvas,
+html[data-ov-layout="minimal"] #ov-sec-haptics,
+html[data-ov-layout="minimal"] #ov-sec-gyro,
+html[data-ov-layout="minimal"] #ov-trig-fb { display: none; }
+html[data-ov-layout="minimal"] .hud-section { padding: 0.32rem 0.48rem; }
+
+html[data-ov-layout="bar"] .hud-shell,
+html[data-ov-layout="strip"] .hud-shell {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  min-width: 520px;
+  max-width: 960px;
+  gap: 0.65rem;
+  padding: 0.42rem 0.75rem;
+}
+html[data-ov-layout="bar"] .ov-lb-bar,
+html[data-ov-layout="strip"] .ov-lb-bar { width: 8px; height: 34px; flex-shrink: 0; }
+html[data-ov-layout="bar"] .hud-head,
+html[data-ov-layout="strip"] .hud-head { flex-wrap: nowrap; flex-shrink: 0; }
+html[data-ov-layout="bar"] .hud-body,
+html[data-ov-layout="strip"] .hud-body { align-items: center; gap: 0.5rem; }
+html[data-ov-layout="bar"] .hud-col,
+html[data-ov-layout="strip"] .hud-col { flex-direction: row; align-items: center; gap: 0.5rem; }
+html[data-ov-layout="bar"] #ov-trig-canvas,
+html[data-ov-layout="strip"] #ov-trig-canvas,
+html[data-ov-layout="bar"] #ov-sec-gyro,
+html[data-ov-layout="strip"] #ov-sec-gyro { display: none; }
+html[data-ov-layout="bar"] .hud-section,
+html[data-ov-layout="strip"] .hud-section { min-width: 165px; padding: 0.3rem 0.5rem; }
+
+/* OBS /overlay v2 CSP-Pure Themes (light, glass, minimal, esports, chroma) */
+html[data-ov-theme="light"] {
+  color-scheme: light;
+  --ov-bg: rgba(248, 250, 253, 0.94);
+  --ov-panel: rgba(255, 255, 255, 0.94);
+  --ov-border: rgba(0, 75, 181, 0.58);
+  --ov-text: #0f172a;
+  --ov-muted: #334155;
+  --ov-cyan: #0369a1;
+  --ov-rose: #be123c;
+  --ov-ok: #059669;
+  --ov-warn: #b45309;
+}
+html[data-ov-theme="light"] .hud-shell {
+  text-shadow: none;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+html[data-ov-theme="light"] .hud-section { border-color: #94a3b8; box-shadow: none; }
+html[data-ov-theme="light"] .sec-mono { color: #0f172a; }
+html[data-ov-theme="light"] .hud-pill { background: #eaf0f8; color: #0f172a; border-color: #64748b; }
+html[data-ov-theme="light"] .pill-ok,
+html[data-ov-theme="light"] #ov-conn[data-conn="usb"] { background: #d1fae5; color: #065f46; border-color: #059669; }
+html[data-ov-theme="light"] .pill-warn,
+html[data-ov-theme="light"] #ov-conn[data-conn="yield"] { background: #fef3c7; color: #78350f; border-color: #d97706; }
+html[data-ov-theme="light"] .pill-accent,
+html[data-ov-theme="light"] #ov-conn[data-conn="bluetooth"] { background: #dbeafe; color: #074475; border-color: #2563eb; }
+html[data-ov-theme="light"] #ov-conn[data-conn="mock"] { background: #ede9fe; color: #4c1d95; border-color: #7c3aed; }
+html[data-ov-theme="light"] #ov-conn[data-conn="offline"] { background: #fee2e2; color: #991b1b; border-color: #dc2626; }
+html[data-ov-theme="light"] .ov-canvas,
+html[data-ov-theme="light"] .ov-gyro-canvas { background: #f8fafd; border-color: #94a3b8; }
+html[data-ov-theme="light"] progress,
+html[data-ov-theme="light"] progress::-webkit-progress-bar { background: #dce5f2; border-color: #64748b; }
+html[data-ov-theme="light"] .dot-offline { background: #64748b; border-color: #334155; }
+
+html[data-ov-theme="glass"] {
+  --ov-bg: rgba(8, 14, 28, 0.62);
+  --ov-panel: rgba(15, 23, 42, 0.58);
+  --ov-border: rgba(186, 230, 253, 0.48);
+}
+html[data-ov-theme="minimal"] .hud-shell {
+  background: rgba(6, 10, 20, 0.78);
+  border-color: rgba(148, 163, 184, 0.38);
+  box-shadow: none;
+  backdrop-filter: none;
+}
+html[data-ov-theme="minimal"] .hud-section { background: rgba(12, 19, 34, 0.62); border-color: rgba(148, 163, 184, 0.3); }
+html[data-ov-theme="esports"] .hud-shell {
+  background: rgba(5, 8, 17, 0.96);
+  border: 2px solid #56ccf2;
+  border-radius: 8px;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+html[data-ov-theme="esports"] .hud-section { background: #0c1322; border-color: #38bdf8; border-radius: 6px; }
+html[data-ov-theme="chroma"],
+html[data-ov-theme="chroma"] body { background: #00b140; }
+html[data-ov-theme="chroma"] .hud-shell {
+  background: #091020;
+  border: 2px solid #56ccf2;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+html[data-ov-theme="chroma"] .hud-section { background: #0f172a; }
+
+/* CSP-Pure Blur, Opacity, Scale & Hide-Offline Buckets (OBS CEF 103+ Baseline) */
+html[data-ov-blur="0"] .hud-shell { backdrop-filter: none; }
+html[data-ov-opacity="0"] .hud-shell { background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; }
+html[data-ov-opacity="0"] .hud-section { background: rgba(6, 10, 20, 0.45); border-color: rgba(125, 211, 252, 0.35); }
+html[data-ov-opacity="25"] { --ov-bg: rgba(6, 10, 20, 0.28); --ov-panel: rgba(12, 19, 34, 0.38); }
+html[data-ov-opacity="50"] { --ov-bg: rgba(6, 10, 20, 0.52); --ov-panel: rgba(12, 19, 34, 0.58); }
+html[data-ov-opacity="75"] { --ov-bg: rgba(6, 10, 20, 0.76); --ov-panel: rgba(12, 19, 34, 0.78); }
+html[data-ov-opacity="90"] { --ov-bg: rgba(6, 10, 20, 0.9); --ov-panel: rgba(12, 19, 34, 0.9); }
+html[data-ov-opacity="100"] { --ov-bg: #060a14; --ov-panel: #0c1322; }
+html[data-ov-theme="light"][data-ov-opacity="100"] { --ov-bg: #f8fafd; --ov-panel: #ffffff; }
+html[data-ov-theme="light"][data-ov-opacity="75"] { --ov-bg: rgba(248, 250, 253, 0.78); --ov-panel: rgba(255, 255, 255, 0.8); }
+html[data-ov-theme="light"][data-ov-opacity="50"] { --ov-bg: rgba(248, 250, 253, 0.55); --ov-panel: rgba(255, 255, 255, 0.62); }
+
+html[data-ov-scale="75"] .hud-shell { transform: scale(0.75); transform-origin: top left; }
+html[data-ov-scale="85"] .hud-shell { transform: scale(0.85); transform-origin: top left; }
+html[data-ov-scale="100"] .hud-shell { transform: none; }
+html[data-ov-scale="115"] .hud-shell { transform: scale(1.15); transform-origin: top left; }
+html[data-ov-scale="125"] .hud-shell { transform: scale(1.25); transform-origin: top left; }
+html[data-ov-scale="150"] .hud-shell { transform: scale(1.5); transform-origin: top left; }
+
+html[data-ov-hide-offline="1"][data-ov-offline="1"] #hud-root {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
 
 @media (prefers-reduced-motion: no-preference) {
   .dot-ok { animation: ovDotPulse 2.4s ease-in-out infinite; }
@@ -289,7 +419,8 @@ body.compact .hud-game { font-size: 0.78rem; max-width: 145px; }
     background-color: Highlight;
     box-shadow: none;
   }
-  .hud-head .ws-dot.dot-warn {
+  .hud-head .ws-dot.dot-warn,
+  .hud-head .ws-dot.dot-offline {
     border-color: CanvasText;
     background-image: none;
     background-color: CanvasText;
