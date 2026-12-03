@@ -323,9 +323,9 @@ def enumerate_wasapi_render_endpoints() -> list[WasapiEndpointDescriptor]:
             ole32.CoUninitialize()
 
 
-def _scrub_endpoint_label(name: str) -> str:
+def _scrub_endpoint_label(name: str, *, fallback: str = "Unnamed Audio Endpoint") -> str:
     cleaned = _AUDIO_WASAPI_GUID_RE.sub("<endpoint-id>", name)
-    return sanitize_audio_error(cleaned, fallback="Unnamed Audio Endpoint")
+    return sanitize_audio_error(cleaned, fallback=fallback)
 
 
 def _clamp_finite_scalar(raw_val: float) -> float | None:

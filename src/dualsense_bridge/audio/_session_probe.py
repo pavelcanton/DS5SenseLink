@@ -43,12 +43,18 @@ class ActiveAudioSession:
     def to_dict(self) -> dict[str, object]:
         return {"pid": self.pid, "exe_name": self.exe_name, "peak": round(self.peak, 4),
                 "muted": self.muted}
-def _out_ptr(res: _Res, ptr: int, slot: int, at: tuple[Any, ...], *a: Any) -> int | None:
+def _out_ptr(
+    res: _Res, ptr: int, slot: int, at: tuple[Any, ...], *a: Any, rel: _Rel = _wc.com_release
+) -> int | None:
     out = _VP(0)
     hr = int(res(ptr, slot, _L, *at, _P_VP)(ptr, *a, _ref(out)))
-    return int(out.value) if (not _wc._hr_failed(hr) and out.value) else None
+    if _wc._hr_failed(hr):
+        if out.value:
+            rel(int(out.value))
+        return None
+    return int(out.value) if out.value else None
 def _qi_scalar(ptr: int, iid: _wc.ComGuid, slot: int, ct: Any, res: _Res, rel: _Rel) -> Any | None:
-    if not (sub := _out_ptr(res, ptr, 0, (_P_G,), _ref(iid))):
+    if not (sub := _out_ptr(res, ptr, 0, (_P_G,), _ref(iid), rel=rel)):
         return None
     try:
         v = ct(0)
@@ -61,7 +67,7 @@ def _probe_session(
     st_v, pv = _INT(0), _DW(0)
     if _wc._hr_failed(int(res(c_ptr, 3, _L, _P(_INT))(c_ptr, _ref(st_v)))) or st_v.value != 1:
         return None
-    if not (c2 := _out_ptr(res, c_ptr, 0, (_P_G,), _ref(IID_IAUDIO_SESSION_CONTROL2))):
+    if not (c2 := _out_ptr(res, c_ptr, 0, (_P_G,), _ref(IID_IAUDIO_SESSION_CONTROL2), rel=rel)):
         return None
     try:
         is_sys = int(res(c2, 15, _L)(c2)) == _S_OK
@@ -78,7 +84,7 @@ def _probe_session(
 def _enum_sessions(
     mgr: int, pid_map: dict[int, str], min_peak: float, res: _Res, rel: _Rel
 ) -> tuple[ActiveAudioSession, ...]:
-    if not (se := _out_ptr(res, mgr, 5, ())):
+    if not (se := _out_ptr(res, mgr, 5, (), rel=rel)):
         return ()
     cnt, by_pid = _INT(0), dict[int, ActiveAudioSession]()
     with contextlib.ExitStack() as st:
@@ -86,7 +92,7 @@ def _enum_sessions(
         if _wc._hr_failed(int(res(se, 3, _L, _P(_INT))(se, _ref(cnt)))):
             return ()
         for idx in range(min(max(0, int(cnt.value)), 256)):
-            if not (cp := _out_ptr(res, se, 4, (_INT,), idx)):
+            if not (cp := _out_ptr(res, se, 4, (_INT,), idx, rel=rel)):
                 continue
             try:
                 s = _probe_session(cp, pid_map, res, rel)
@@ -114,14 +120,21 @@ def list_active_audio_sessions(
             if not (pid_map := {c.pid: c.exe_name for c in cands}):
                 return ()
             ole32 = (_ole32_loader or _wc._load_ole32)()
-            if not _wc._hr_failed(int(ole32.CoInitializeEx(None, _wc.COINIT_MULTITHREADED))):
+            co_hr = int(ole32.CoInitializeEx(None, _wc.COINIT_MULTITHREADED))
+            if not _wc._hr_failed(co_hr):
                 st.callback(_wc._co_uninit_if_same_thread, ole32, None, "SessionProbe")
+            elif (co_hr & 0xFFFFFFFF) != _wc.RPC_E_CHANGED_MODE:
+                return ()
             st.callback(rel, ep := _wc._create_device_enumerator(ole32))
-            if not (dev := _out_ptr(res, ep, 4, (_INT, _INT), _wc.E_RENDER, _wc.E_CONSOLE)):
+            if not (
+                dev := _out_ptr(res, ep, 4, (_INT, _INT), _wc.E_RENDER, _wc.E_CONSOLE, rel=rel)
+            ):
                 return ()
             st.callback(rel, dev)
-            mgr = _out_ptr(res, dev, 3, (_P_G, _DW, _VP), _ref(IID_IAUDIO_SESSION_MANAGER2),
-                           _wc.CLSCTX_ALL, None)
+            mgr = _out_ptr(
+                res, dev, 3, (_P_G, _DW, _VP), _ref(IID_IAUDIO_SESSION_MANAGER2),
+                _wc.CLSCTX_ALL, None, rel=rel,
+            )
             if not mgr:
                 return ()
             st.callback(rel, mgr)
@@ -179,6 +192,9 @@ class _ImmNotifyComObj:
                 self._active = False
                 _PINNED.pop(self.com_ptr, None)
             return self._refcount
+    def deactivate(self) -> None:
+        with _PIN_LOCK:
+            self._active = False
     def signal(self, kind: str) -> int:
         with _PIN_LOCK:
             cb = self._on_signal if self._active else None
@@ -186,94 +202,193 @@ class _ImmNotifyComObj:
             with contextlib.suppress(BaseException):
                 cb(kind)
         return _S_OK
+
+
+@dataclass(slots=True)
+class _WatcherSession:
+    stop_evt: threading.Event
+    ready_evt: threading.Event
+    on_change: Callable[[str], None] | None
+    result: bool = False
+    abandoned: bool = False
+    cli: _ImmNotifyComObj | None = None
+    thread: threading.Thread | None = None
+
+
 class DefaultAudioHijackWatcher:
     """Zero-polling Win11 IMMNotificationClient watcher (async signal only, zero COM in cb)."""
     def __init__(
         self, *, _platform: str | None = None, _ole32_loader: Callable[[], Any] | None = None,
         _vtable_resolver: _Res | None = None, _releaser: _Rel | None = None,
+        _start_timeout_s: float = 2.0,
     ) -> None:
         self._platform = sys.platform if _platform is None else _platform
         self._ole32 = _ole32_loader or _wc._load_ole32
         self._res, self._rel = _vtable_resolver or _wc._vtable_func, _releaser or _wc.com_release
-        self._lock, self._cb_tids = threading.Lock(), set[int]()
+        self._start_timeout_s = max(0.01, float(_start_timeout_s))
+        self._lock = threading.Lock()
+        self._cb_depth: dict[int, int] = {}
         self._started_ok = self._stop_requested = False
         self._stop_evt: threading.Event | None = None
+        self._session: _WatcherSession | None = None
         self.changed_event = threading.Event()
         self._thread: threading.Thread | None = None
-    def _dispatch(self, kind: str, on_change: Callable[[str], None] | None) -> None:
+    def _dispatch(self, sess: _WatcherSession, kind: str) -> None:
+        tid = threading.get_ident()
         with self._lock:
-            self._cb_tids.add(tid := threading.get_ident())
-        try:
+            if (
+                self._session is not sess
+                or self._stop_requested
+                or sess.abandoned
+                or sess.stop_evt.is_set()
+            ):
+                return
+            self._cb_depth[tid] = self._cb_depth.get(tid, 0) + 1
             self.changed_event.set()
-            if on_change is not None:
-                on_change(kind)
+            cb = sess.on_change
+        try:
+            if cb is not None:
+                cb(kind)
         finally:
             with self._lock:
-                self._cb_tids.discard(tid)
-    def _set_session_started(self, stop_evt: threading.Event, ok: bool) -> None:
+                rem = self._cb_depth.get(tid, 1) - 1
+                if rem <= 0:
+                    self._cb_depth.pop(tid, None)
+                else:
+                    self._cb_depth[tid] = rem
+    def _register_session(
+        self, sess: _WatcherSession, cli: _ImmNotifyComObj, st: contextlib.ExitStack
+    ) -> tuple[int, bool]:
+        if sess.stop_evt.is_set() or sess.abandoned:
+            return 0, False
+        ole32 = self._ole32()
+        co_hr = int(ole32.CoInitializeEx(None, _wc.COINIT_MULTITHREADED))
+        if not _wc._hr_failed(co_hr):
+            st.callback(_wc._co_uninit_if_same_thread, ole32, None, "HijackWatcher")
+        elif (co_hr & 0xFFFFFFFF) != _wc.RPC_E_CHANGED_MODE:
+            return 0, False
+        enum_ptr = _wc._create_device_enumerator(ole32)
+        st.callback(self._rel, enum_ptr)
+        hr = int(self._res(enum_ptr, 6, _L, _VP)(enum_ptr, cli.com_ptr))
+        registered = not _wc._hr_failed(hr)
         with self._lock:
-            if self._stop_evt is stop_evt:
+            ok = (
+                registered
+                and not sess.stop_evt.is_set()
+                and not sess.abandoned
+                and self._session is sess
+            )
+            sess.result = ok
+            if self._session is sess:
                 self._started_ok = ok
-    def _run_thread(
-        self,
-        on_change: Callable[[str], None] | None,
-        stop_evt: threading.Event,
-        ready_evt: threading.Event,
-        result: list[bool],
-    ) -> None:
-        cli = _ImmNotifyComObj(lambda k: self._dispatch(k, on_change))
+            if not ok:
+                cli.deactivate()
+        return enum_ptr, registered
+    def _run_thread(self, sess: _WatcherSession) -> None:
+        cli = _ImmNotifyComObj(lambda k: self._dispatch(sess, k))
+        with self._lock:
+            sess.cli = cli
+            if sess.abandoned or sess.stop_evt.is_set() or self._session is not sess:
+                cli.deactivate()
         with contextlib.ExitStack() as st:
             st.callback(cli.release)
-            st.callback(setattr, cli, "_active", False)
+            st.callback(cli.deactivate)
             enum_ptr, registered = 0, False
             try:
-                if not stop_evt.is_set():
-                    ole32 = self._ole32()
-                    co_hr = int(ole32.CoInitializeEx(None, _wc.COINIT_MULTITHREADED))
-                    if not _wc._hr_failed(co_hr):
-                        st.callback(_wc._co_uninit_if_same_thread, ole32, None, "HijackWatcher")
-                    st.callback(self._rel, enum_ptr := _wc._create_device_enumerator(ole32))
-                    hr = int(self._res(enum_ptr, 6, _L, _VP)(enum_ptr, cli.com_ptr))
-                    registered = not _wc._hr_failed(hr)
-                    result[0] = registered and not stop_evt.is_set()
-                    self._set_session_started(stop_evt, result[0])
+                enum_ptr, registered = self._register_session(sess, cli, st)
             except Exception as exc:
                 logger.debug("HijackWatcher failed: %s", _wc.sanitize_audio_error(exc))
             finally:
-                ready_evt.set()
+                sess.ready_evt.set()
             if registered:
-                stop_evt.wait()
-                cli._active = False
+                if not sess.abandoned and not sess.stop_evt.is_set():
+                    sess.stop_evt.wait()
+                cli.deactivate()
                 with contextlib.suppress(Exception):
                     self._res(enum_ptr, 7, _L, _VP)(enum_ptr, cli.com_ptr)
+    def _session_ok_locked(self, sess: _WatcherSession) -> bool:
+        return bool(
+            sess.result
+            and not sess.abandoned
+            and not sess.stop_evt.is_set()
+            and not self._stop_requested
+            and self._session is sess
+        )
+    def _create_or_get_session(
+        self, on_change: Callable[[str], None] | None
+    ) -> tuple[_WatcherSession | None, _WatcherSession | None]:
+        with self._lock:
+            cur = self._session
+            alive = (
+                cur is not None
+                and not self._stop_requested
+                and not cur.abandoned
+                and not cur.stop_evt.is_set()
+                and cur.thread is not None
+                and cur.thread.is_alive()
+            )
+            if alive:
+                return cur, None
+            if cur is not None:
+                cur.abandoned = True
+                cur.stop_evt.set()
+            if self._stop_evt is not None:
+                self._stop_evt.set()
+            sess = _WatcherSession(threading.Event(), threading.Event(), on_change)
+            th = threading.Thread(
+                target=self._run_thread, args=(sess,), name="dsb-audio-hijack", daemon=True
+            )
+            sess.thread = th
+            self._session, self._stop_evt = sess, sess.stop_evt
+            self._stop_requested = self._started_ok = False
+            self._thread = th
+            return None, sess
     def start(self, on_change: Callable[[str], None] | None = None) -> bool:
         if self._platform != "win32":
             return False
+        existing, new_sess = self._create_or_get_session(on_change)
+        if existing is not None:
+            ready = existing.ready_evt.wait(timeout=self._start_timeout_s)
+            with self._lock:
+                return ready and self._session_ok_locked(existing)
+        if new_sess is None or new_sess.thread is None:
+            return False
+        new_sess.thread.start()
+        ready = new_sess.ready_evt.wait(timeout=self._start_timeout_s)
+        cli_to_deact: _ImmNotifyComObj | None = None
         with self._lock:
-            if self._thread is not None and self._thread.is_alive() and not self._stop_requested:
-                return self._started_ok
-            if self._stop_evt is not None:
-                self._stop_evt.set()
-            stop_evt, ready_evt = threading.Event(), threading.Event()
-            result = [False]
-            self._stop_evt, self._stop_requested, self._started_ok = stop_evt, False, False
-            self._thread = th = threading.Thread(
-                target=self._run_thread, args=(on_change, stop_evt, ready_evt, result),
-                name="dsb-audio-hijack", daemon=True)
-        th.start()
-        ready_evt.wait(timeout=2.0)
-        with self._lock:
-            return bool(result[0] and not self._stop_requested and self._stop_evt is stop_evt)
+            if not ready:
+                new_sess.abandoned = True
+                new_sess.stop_evt.set()
+                cli_to_deact = new_sess.cli
+                if self._session is new_sess:
+                    self._session = self._stop_evt = self._thread = None
+                    self._started_ok = False
+                ok = False
+            else:
+                ok = self._session_ok_locked(new_sess)
+        if cli_to_deact is not None:
+            cli_to_deact.deactivate()
+        return ok
     def stop(self) -> None:
+        cli_to_deact: _ImmNotifyComObj | None = None
         with self._lock:
             self._stop_requested = True
             self._started_ok = False
+            sess, self._session = self._session, None
             stop_evt, self._stop_evt = self._stop_evt, None
-            th, in_cb = self._thread, (threading.get_ident() in self._cb_tids)
+            th = sess.thread if sess is not None else self._thread
+            in_cb = self._cb_depth.get(threading.get_ident(), 0) > 0
+            if sess is not None:
+                sess.abandoned = True
+                sess.stop_evt.set()
+                cli_to_deact = sess.cli
             if stop_evt is not None:
                 stop_evt.set()
-            self._thread = self._thread if in_cb else None
-        if th is not None and not in_cb and th.is_alive():
+            self._thread = None
+        if cli_to_deact is not None:
+            cli_to_deact.deactivate()
+        if th is not None and not in_cb and th is not threading.current_thread() and th.is_alive():
             th.join(timeout=2.0)
 __all__ = ["IID_IAUDIO_METER_INFORMATION", "IID_IAUDIO_SESSION_CONTROL2",
            "IID_IAUDIO_SESSION_MANAGER2", "IID_IMM_NOTIFICATION_CLIENT", "IID_ISIMPLE_AUDIO_VOLUME",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import contextlib
 import logging
 import math
 import operator
@@ -10,8 +11,8 @@ import struct
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, replace
+from typing import Any, Literal, TypeVar, cast
 
 from dualsense_bridge.audio.dsp import BiquadFilter
 from dualsense_bridge.protocol.constants import (
@@ -550,6 +551,8 @@ def _compute_rms_peak_planar(
     left: Sequence[float], right: Sequence[float]
 ) -> tuple[float, float, float, float]:
     n = len(left)
+    if n != len(right):
+        raise ValueError(f"left ({n}) and right ({len(right)}) must have equal length")
     if n == 0:
         return 0.0, 0.0, 0.0, 0.0
     mul = operator.mul
@@ -654,6 +657,68 @@ def _resolve_planar_usb_io(
     return None
 
 
+def _validate_live_haptics_config(config: HapticsConfig) -> HapticsConfig:
+    if not isinstance(config, HapticsConfig):
+        raise TypeError(f"config must be HapticsConfig, got {type(config).__name__}")
+    if config.sample_rate != USB_AUDIO_SAMPLE_RATE:
+        raise ValueError(
+            f"LiveAudioHapticsWorker requires HapticsConfig.sample_rate == "
+            f"{USB_AUDIO_SAMPLE_RATE} Hz, got {config.sample_rate}"
+        )
+    return config
+
+
+def _validate_vcm_mixers(post_mixer: object, planar_mixer: object) -> None:
+    if post_mixer is not None and not callable(post_mixer):
+        raise TypeError("vcm_post_mixer must be callable or None")
+    if planar_mixer is not None and not callable(planar_mixer):
+        raise TypeError("vcm_planar_mixer must be callable or None")
+
+
+def _should_wait_hw(
+    req_mode: str, active_mode: str, has_usb_factory: bool,
+    conn_mode: str, transport_connected: bool, has_bt_sink: bool,
+) -> bool:
+    if req_mode == "mock":
+        return False
+    usb_wait = active_mode == "usb_4ch" and not has_usb_factory and conn_mode != "usb"
+    return not transport_connected or usb_wait or (active_mode == "bt_0x32" and not has_bt_sink)
+
+
+def _is_valid_planar_channel(ch: object, expected_len: int) -> bool:
+    if not isinstance(ch, list) or len(ch) != expected_len:
+        return False
+    for v in ch:
+        if type(v) is float:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+    return True
+
+
+def _apply_vcm_planar_mixer(
+    pl_mix: Callable[[list[float], list[float]], tuple[list[float], list[float]]] | None,
+    vl: list[float],
+    vr: list[float],
+) -> tuple[list[float], list[float]]:
+    if pl_mix is None:
+        return vl, vr
+    expected_len = len(vl)
+    try:
+        mixed = pl_mix(list(vl), list(vr))
+    except Exception as exc:
+        logger.debug("VCM planar mixer failed: %s", type(exc).__name__)
+        return vl, vr
+    if (
+        not isinstance(mixed, tuple)
+        or len(mixed) != 2
+        or not _is_valid_planar_channel(mixed[0], expected_len)
+        or not _is_valid_planar_channel(mixed[1], expected_len)
+    ):
+        return vl, vr
+    return mixed[0], mixed[1]
+
+
 def _run_planar_dsp_and_meters(
     proc: AudioToHapticsProcessor,
     in_l: Sequence[float],
@@ -662,7 +727,7 @@ def _run_planar_dsp_and_meters(
 ) -> tuple[list[float], list[float], float, float, float, float]:
     vl, vr = proc.process_to_vcm_planar(in_l, in_r)
     if pl_mix is not None:
-        vl, vr = pl_mix(vl, vr)
+        vl, vr = _apply_vcm_planar_mixer(pl_mix, vl, vr)
     rms_l, rms_r, peak_l, peak_r = _compute_rms_peak_planar(vl, vr)
     return vl, vr, rms_l, rms_r, peak_l, peak_r
 
@@ -694,3 +759,176 @@ def _apply_vcm_post_mixer(
         ):
             return vcm
     return mixed
+
+
+def _extend_bounded(buf: _Stereo, items: _Stereo, max_len: int) -> None:
+    buf.extend(items)
+    if len(buf) > max_len:
+        del buf[: len(buf) - max_len]
+
+
+def _next_bt_pacing_tick(prev_tick: float, now: float, cadence_s: float) -> float:
+    nxt = prev_tick + cadence_s
+    return now + cadence_s if now - nxt > cadence_s * 3.0 else nxt
+
+
+def _drive_usb_write_loop(
+    usb_render: Any, stereo: _Stereo, vcm: _Stereo, speaker_gain: float,
+    should_abort: Callable[[], bool], max_retries: int, sleep_fn: Callable[[float], None],
+) -> int:
+    total, offset, stalls = min(len(stereo), len(vcm)), 0, 0
+    while offset < total and not should_abort():
+        wrote = int(usb_render.write_frames(
+            stereo[offset:total], vcm[offset:total], speaker_gain=speaker_gain
+        ))
+        if wrote > 0:
+            offset, stalls = offset + min(wrote, total - offset), 0
+        else:
+            stalls += 1
+            if getattr(usb_render, "event_driven", False) or stalls >= max_retries:
+                break
+            sleep_fn(0.002)
+    return offset
+
+
+def _zip_planar_tail(
+    in_l: list[float], in_r: list[float], vl: list[float], vr: list[float], offset: int, total: int
+) -> tuple[_Stereo, _Stereo]:
+    return (
+        list(zip(in_l[offset:total], in_r[offset:total], strict=True)),
+        list(zip(vl[offset:total], vr[offset:total], strict=True)),
+    )
+
+
+_StatusT = TypeVar("_StatusT")
+
+
+def _set_stage(stage: list[str] | None, value: str) -> None:
+    if stage is not None:
+        stage[0] = value
+
+
+def _resolve_live_sink_mode(
+    requested: str, connection_mode: str, has_usb_factory: bool, has_bt_sink: bool,
+    enum_endpoints: Callable[[], Sequence[Any]],
+) -> Literal["usb_4ch", "bt_0x32", "mock"]:
+    if requested == "usb_4ch":
+        return "usb_4ch"
+    if requested == "bt_0x32":
+        return "bt_0x32"
+    if requested == "mock":
+        return "mock"
+    if connection_mode == "usb":
+        if has_usb_factory:
+            return "usb_4ch"
+        with contextlib.suppress(OSError):
+            if any(ep.is_dualsense for ep in enum_endpoints()):
+                return "usb_4ch"
+    return "bt_0x32" if (connection_mode == "bluetooth" and has_bt_sink) else "mock"
+
+
+def _status_wait_paused(
+    st: _StatusT, *, paused: bool, pause_reason: str, reconnecting: bool,
+    mode: str, mmcss_active: bool,
+) -> _StatusT:
+    cur: Any = st
+    yld = mode == "usb_4ch" and pause_reason == "native_usb_yield"
+    lbl = "DualSense 4-ch WASAPI (Yielded)" if yld else cur.render_endpoint
+    return _status_zeroed(
+        st, running=True, paused=paused, pause_reason=pause_reason,
+        reconnecting=reconnecting, mode=mode, mmcss_active=mmcss_active,
+        last_error=cur.last_error, render_endpoint=lbl,
+    )
+
+
+def _classify_live_error(
+    exc: BaseException, custom_src: bool, from_capture: bool,
+    is_access_denied: Callable[[BaseException], bool],
+    is_recoverable: Callable[[BaseException], bool],
+    reconnecting: bool, hw_disc: bool,
+) -> Literal["ppl", "custom", "recover", "fatal"]:
+    is_custom = from_capture and custom_src
+    if is_custom and is_access_denied(exc):
+        return "ppl"
+    if is_recoverable(exc) or reconnecting or hw_disc:
+        return "recover"
+    return "custom" if is_custom else "fatal"
+
+
+def _status_batch(
+    st: _StatusT, *, paused: bool, pause_reason: str, reconnecting: bool, mode: str,
+    rms_l: float, rms_r: float, peak_l: float, peak_r: float, frames_delta: int, bt_delta: int,
+) -> _StatusT:
+    cur: Any = st
+    return cast(
+        _StatusT,
+        replace(
+            cur, paused=paused, pause_reason=pause_reason, reconnecting=reconnecting,
+            sink_mode=mode, rms_left=0.0 if paused else rms_l, rms_right=0.0 if paused else rms_r,
+            peak_left=0.0 if paused else peak_l, peak_right=0.0 if paused else peak_r,
+            frames_processed=cur.frames_processed + frames_delta,
+            bt_packets_sent=cur.bt_packets_sent + bt_delta,
+            last_error=cur.last_error if reconnecting else None,
+        ),
+    )
+
+
+def _status_zeroed(
+    st: _StatusT, *, running: bool, paused: bool, pause_reason: str, reconnecting: bool,
+    mode: str, mmcss_active: bool, last_error: str | None, render_endpoint: str | None = None,
+) -> _StatusT:
+    cur: Any = st
+    lbl = cur.render_endpoint if render_endpoint is None else render_endpoint
+    return cast(
+        _StatusT,
+        replace(
+            cur, running=running, paused=paused, pause_reason=pause_reason,
+            reconnecting=reconnecting, sink_mode=mode, render_endpoint=lbl,
+            mmcss_active=mmcss_active, last_error=last_error,
+            rms_left=0.0, rms_right=0.0, peak_left=0.0, peak_right=0.0,
+        ),
+    )
+
+
+def _status_session_active(
+    st: _StatusT, *, paused: bool, pause_reason: str, mode: str,
+    capture_ep: str, render_ep: str, mmcss_active: bool,
+) -> _StatusT:
+    cur: Any = st
+    return cast(
+        _StatusT,
+        replace(
+            cur, running=True, paused=paused, pause_reason=pause_reason, reconnecting=False,
+            sink_mode=mode, capture_endpoint=capture_ep, render_endpoint=render_ep,
+            mmcss_active=mmcss_active, last_error=None,
+        ),
+    )
+
+
+def _status_stopped(
+    cls: Callable[..., _StatusT], st: Any, paused: bool, pause_reason: str
+) -> _StatusT:
+    return cls(
+        running=False, paused=paused, pause_reason=pause_reason, sink_mode=st.sink_mode,
+        frames_processed=st.frames_processed, bt_packets_sent=st.bt_packets_sent,
+        last_error=st.last_error,
+    )
+
+
+def _status_started(
+    cls: Callable[..., _StatusT], paused: bool, pause_reason: str,
+    reconnecting: bool, mode: str,
+) -> _StatusT:
+    return cls(
+        running=True, paused=paused, pause_reason=pause_reason,
+        reconnecting=reconnecting, sink_mode=mode,
+    )
+
+
+def _compute_planar_offset(
+    total: int, spk_gain: float, usb_render: Any, win32_cls: type[Any],
+    write_fn: Callable[[], int],
+) -> int:
+    if spk_gain > 0.0 and not isinstance(usb_render, win32_cls):
+        return 0
+    return max(0, min(total, int(write_fn())))

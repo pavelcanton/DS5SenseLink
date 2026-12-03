@@ -472,7 +472,26 @@ def _is_task_live(
     return running_loop is None or task_loop is running_loop
 
 
-async def _await_task_shutdown(task: asyncio.Task[None]) -> None:
+_FOREIGN_TASK_STOP_TIMEOUT_S: float = 1.0
+
+
+def _wait_foreign_task_done(
+    task: asyncio.Task[None],
+    task_loop: asyncio.AbstractEventLoop,
+    done_evt: threading.Event,
+    timeout_s: float,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not done_evt.is_set() and not task.done():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0 or task_loop.is_closed() or not task_loop.is_running():
+            return
+        done_evt.wait(min(0.02, remaining))
+
+
+async def _await_task_shutdown(
+    task: asyncio.Task[None], done_evt: threading.Event | None = None
+) -> None:
     task_loop = task.get_loop()
     if task_loop.is_closed():
         return
@@ -480,6 +499,15 @@ async def _await_task_shutdown(task: asyncio.Task[None]) -> None:
         if not task.done():
             with contextlib.suppress(RuntimeError):
                 task_loop.call_soon_threadsafe(task.cancel)
+        if (
+            done_evt is not None
+            and not done_evt.is_set()
+            and not task.done()
+            and task_loop.is_running()
+        ):
+            await asyncio.to_thread(
+                _wait_foreign_task_done, task, task_loop, done_evt, _FOREIGN_TASK_STOP_TIMEOUT_S
+            )
         return
     if not task.done():
         task.cancel()
@@ -532,8 +560,10 @@ class TelemetryManager:
         self._shm_views, self._f1_assembler = _make_shm_views(), F1TelemetryAssembler()
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_loop: asyncio.AbstractEventLoop | None = None
+        self._lifecycle_gen: int = 0
         self._state_lock, self._running = threading.Lock(), False
         self._task: asyncio.Task[None] | None = None
+        self._task_done_event: threading.Event | None = None
         self._last_frame: TelemetryFrame | None = None
         self._last_frame_ts: float | None = None
         self._packets_by_source = dict.fromkeys(_ORDERED_SOURCES, 0)
@@ -542,6 +572,7 @@ class TelemetryManager:
         self._last_shm_advance_ts: dict[str, float] = {}
         self._bind_warnings: list[str] = []
         self._active_sources: frozenset[str] | None = None
+        self._active_poll_hz: float | None = None
 
     def __del__(self, _suppress: Any = contextlib.suppress) -> None:
         with _suppress(Exception):
@@ -559,9 +590,10 @@ class TelemetryManager:
 
     def _get_lifecycle_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
-        if self._lifecycle_lock is None or self._lifecycle_loop is not loop:
-            self._lifecycle_lock, self._lifecycle_loop = asyncio.Lock(), loop
-        return self._lifecycle_lock
+        with self._state_lock:
+            if self._lifecycle_lock is None or self._lifecycle_loop is not loop:
+                self._lifecycle_lock, self._lifecycle_loop = asyncio.Lock(), loop
+            return self._lifecycle_lock
 
     @property
     def is_running(self) -> bool:
@@ -590,8 +622,10 @@ class TelemetryManager:
     def _cleanup_resources(self) -> None:
         with self._state_lock:
             self._task = None
+            self._task_done_event = None
             self._running = False
             self._active_sources = None
+            self._active_poll_hz = None
         self._close_sockets()
         for view in self._shm_views.values():
             view.close()
@@ -618,30 +652,55 @@ class TelemetryManager:
         async with self._get_lifecycle_lock():
             running_loop = asyncio.get_running_loop()
             with self._state_lock:
-                running, old_task, cur_src = self._running, self._task, self._active_sources
-            if running and cur_src == clean_sources and _is_task_live(
-                old_task, running_loop=running_loop
+                running, old_task = self._running, self._task
+                old_done_evt = self._task_done_event
+                cur_src, cur_hz = self._active_sources, self._active_poll_hz
+            if (
+                running
+                and cur_src == clean_sources
+                and cur_hz == effective_hz
+                and _is_task_live(old_task, running_loop=running_loop)
             ):
                 return self.get_status()
-            if old_task is not None:
-                with self._state_lock:
-                    self._running = False
-                await _await_task_shutdown(old_task)
-            self._cleanup_resources()
             with self._state_lock:
+                self._lifecycle_gen += 1
+                my_gen = self._lifecycle_gen
+                self._running = False
+            if old_task is not None:
+                try:
+                    await _await_task_shutdown(old_task, old_done_evt)
+                finally:
+                    self._cleanup_resources()
+            else:
+                self._cleanup_resources()
+            with self._state_lock:
+                if self._lifecycle_gen != my_gen:
+                    return self.get_status()
                 self._bind_warnings.clear()
                 self._active_sources = clean_sources
+            done_evt = threading.Event()
             try:
                 self._open_udp_sockets()
+                with self._state_lock:
+                    if self._lifecycle_gen != my_gen:
+                        self._close_sockets()
+                        return self.get_status()
+                    self._running = True
+                    self._active_poll_hz = effective_hz
+                    self._task_done_event = done_evt
                 task = asyncio.create_task(self._poll_loop(1.0 / effective_hz))
+
+                def _mark_done(_t: asyncio.Task[None]) -> None:
+                    done_evt.set()
+
+                task.add_done_callback(_mark_done)
                 with self._state_lock:
-                    self._task, self._running = task, True
+                    if self._lifecycle_gen == my_gen:
+                        self._task = task
+                    else:
+                        task.cancel()
             except BaseException:
-                with self._state_lock:
-                    self._running = False
-                    self._task = None
-                    self._active_sources = None
-                self._close_sockets()
+                self._cleanup_resources()
                 raise
             return self.get_status()
 
@@ -649,11 +708,12 @@ class TelemetryManager:
         """Stop telemetry polling and close all UDP sockets & persistent SHM views."""
         async with self._get_lifecycle_lock():
             with self._state_lock:
-                task = self._task
+                self._lifecycle_gen += 1
+                task, done_evt = self._task, self._task_done_event
                 self._running = False
             try:
                 if task is not None:
-                    await _await_task_shutdown(task)
+                    await _await_task_shutdown(task, done_evt)
             finally:
                 self._cleanup_resources()
 
@@ -690,11 +750,19 @@ class TelemetryManager:
         except Exception as exc:
             logger.warning("Telemetry poll_once failed: %s", exc)
 
-    async def _run_poll_ticks(self, interval_s: float) -> None:
+    def _is_run_active(self, run_gen: int | None) -> bool:
+        if run_gen is None:
+            return self.is_running
+        with self._state_lock:
+            return self._running and self._lifecycle_gen == run_gen
+
+    async def _run_poll_ticks(
+        self, interval_s: float, run_gen: int | None = None
+    ) -> None:
         next_tick = time.perf_counter()
-        while self.is_running:
+        while self._is_run_active(run_gen):
             self._safe_poll_once()
-            if not self.is_running:
+            if not self._is_run_active(run_gen):
                 break
             next_tick += interval_s
             delay = next_tick - (now := time.perf_counter())
@@ -703,15 +771,23 @@ class TelemetryManager:
             await asyncio.sleep(delay if delay > 0.0 else 0.0)
 
     async def _poll_loop(self, interval_s: float) -> None:
+        current: asyncio.Task[Any] | None = None
+        with contextlib.suppress(RuntimeError):
+            current = asyncio.current_task()
+        with self._state_lock:
+            run_gen = self._lifecycle_gen
+            done_evt = self._task_done_event
+            if self._task is None and current is not None:
+                self._task = current
         try:
             with _scoped_winmm_timer_period(1):
-                await self._run_poll_ticks(interval_s)
+                await self._run_poll_ticks(interval_s, run_gen)
         finally:
-            with contextlib.suppress(RuntimeError):
-                current = asyncio.current_task()
-                with self._state_lock:
-                    if self._task is current:
-                        self._running = False
+            with self._state_lock:
+                if current is not None and self._task is current:
+                    self._running = False
+            if done_evt is not None:
+                done_evt.set()
 
     def _dispatch_frame(self, frame: TelemetryFrame) -> OutputCommand:
         now_ts = round(time.time(), 3)
