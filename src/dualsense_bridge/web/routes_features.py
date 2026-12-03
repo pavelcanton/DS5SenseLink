@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import pathlib
+import sys
 import zipfile
 import zlib
 from collections.abc import Callable
 from typing import Annotated, Any
 
-import aiohttp
 from aiohttp import web
 from pydantic import (
     BaseModel,
@@ -23,6 +22,7 @@ from pydantic import (
 )
 
 import dualsense_bridge.web.routes_mods as _rm
+from dualsense_bridge import __version__
 from dualsense_bridge.audio.channel_test import ChannelTestTarget
 from dualsense_bridge.core.audio_trigger import AudioTriggerStyle, AudioTriggerTarget
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -38,7 +38,11 @@ from dualsense_bridge.core.recipes import (
     encode_profile_recipe,
     encode_triggers_recipe,
 )
-from dualsense_bridge.mods.catalog import ModCatalogEntry, sanitize_mod_id
+from dualsense_bridge.doctor.actions import DoctorActionId, execute_doctor_action
+from dualsense_bridge.doctor.checks import run_diagnostics
+from dualsense_bridge.doctor.report_export import build_doctor_export_bundle
+from dualsense_bridge.mods.catalog import sanitize_mod_id
+from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.mods.installer import _extract_leaf_label
 from dualsense_bridge.paths import static_dir
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
@@ -68,6 +72,7 @@ from dualsense_bridge.web.http_utils import (
     validate_safe_text,
     validate_trigger_dict_strict,
 )
+from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 
 
@@ -406,42 +411,6 @@ async def _handle_audio_trigger_test(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "data": status})
 
 
-class ModInstallRequest(BaseModel):
-    """Strict request for POST /api/mods/install and /api/mods/install-bundle."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    mod_id: str = Field(min_length=1, max_length=64)
-    game_id: str | None = Field(default=None, min_length=1, max_length=64)
-    target_dir: str | None = Field(default=None, min_length=1, max_length=512)
-    include_dependencies: StrictBool = False
-
-    @field_validator("mod_id", mode="before")
-    @classmethod
-    def _val_mod_id(cls, value: Any) -> str:
-        return validate_safe_text(
-            value, field_name="mod_id", min_len=1, max_len=64, require_non_blank=True
-        )
-
-    @field_validator("game_id", mode="before")
-    @classmethod
-    def _val_game_id(cls, value: Any) -> str | None:
-        return None if value is None else validate_catalog_id(value, field_name="game_id")
-
-    @field_validator("target_dir", mode="before")
-    @classmethod
-    def _val_target_dir(cls, value: Any) -> str | None:
-        return validate_safe_optional_text(
-            value, field_name="target_dir", require_non_blank=True, max_len=512
-        )
-
-    @model_validator(mode="after")
-    def _require_target_or_game(self) -> ModInstallRequest:
-        if self.game_id is None and self.target_dir is None:
-            raise ValueError("Provide either game_id or target_dir")
-        return self
-
-
 class ModPreviewRequest(BaseModel):
     """Strict request for POST /api/mods/preview (Zero-PII relative overlap dry-run)."""
 
@@ -485,101 +454,144 @@ class ModRollbackGameRequest(BaseModel):
     game_id: Annotated[str, BeforeValidator(lambda v: validate_catalog_id(v, field_name="game_id"))]
 
 
-async def _prepare_bundle_entries(
-    app: web.Application, mod_id: str
-) -> list[ModCatalogEntry]:
-    inst, cat = app[_rm.APP_MOD_INSTALLER_KEY], app.get(_rm.APP_MOD_CATALOG_KEY)
-    dl = app.get(_rm.APP_MOD_DOWNLOADER_KEY)
-    if cat is None:
-        raise ValueError("Mod catalog unavailable for dependency planning")
-    plan = await asyncio.to_thread(inst.build_install_plan, mod_id, cat)
-    staged_rows = await asyncio.to_thread(dl.list_staged) if dl is not None else []
-    staged_ids = {str(r.get("mod_id", "")) for r in staged_rows}
-    todo: list[ModCatalogEntry] = []
-    for step in plan["ordered_steps"]:
-        if step.get("already_installed"):
-            continue
-        ent = _rm._validate_catalog_zip_entry(cat, str(step["mod_id"]))
-        if ent is None:
-            continue
-        if ent.id not in staged_ids:
-            if dl is None or ent.tier != "github_release":
-                raise ValueError(f"Mod {ent.id} must be staged via .zip before installing")
-            await dl.download_mod(ent.id)
-        todo.append(ent)
-    return todo
+class DoctorActionRequest(BaseModel):
+    """Strict allowlisted request for guided System Doctor repair actions."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    action: Annotated[DoctorActionId, BeforeValidator(strict_str)]
+    steam_app_id: StrictOptInt = Field(default=None, ge=1, le=999_999_999)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return reject_null_fields(data)
+
+    @model_validator(mode="after")
+    def _check_steam_app_id(self) -> DoctorActionRequest:
+        if self.action == "open_steam_game_properties" and self.steam_app_id is None:
+            raise ValueError("steam_app_id is required for open_steam_game_properties")
+        if self.action != "open_steam_game_properties" and self.steam_app_id is not None:
+            raise ValueError("steam_app_id is only allowed for open_steam_game_properties")
+        return self
 
 
-async def _install_bundle_steps(
-    app: web.Application, mod_id: str, target_path: pathlib.Path, *, game_id: str
-) -> tuple[list[dict[str, Any]], bool]:
-    inst = app[_rm.APP_MOD_INSTALLER_KEY]
-    todo = await _prepare_bundle_entries(app, mod_id)
-    installed_recs: list[Any] = []
+class GameYieldRequest(BaseModel):
+    """Strict request for POST /api/easy/games/{game_id}/yield."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictBool
+
+
+def _host_os_build() -> int:
+    getver = getattr(sys, "getwindowsversion", None)
+    if sys.platform == "win32" and callable(getver):
+        return int(getver().build)
+    return 0
+
+
+def _running_dsx_port(app: web.Application) -> int | None:
+    for val in app.values():
+        if isinstance(val, DsxUdpServer) and val.is_running:
+            return val.bound_port
+    return None
+
+
+def _parse_doctor_export_format(request: web.Request) -> str:
+    if set(request.query.keys()) - {"format"}:
+        raise ValueError("Unexpected query parameter for /api/doctor/export")
+    vals = request.query.getall("format", [])
+    if len(vals) > 1:
+        raise ValueError("Duplicate query parameter: format")
+    fmt = vals[0].strip().lower() if vals else "json"
+    if fmt not in ("json", "markdown"):
+        raise ValueError("format must be 'json' or 'markdown'")
+    return fmt
+
+
+def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, object]:
+    snap = engine.get_snapshot()
+    arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
+    inp = snap.get("input", {}) if isinstance(snap, dict) else {}
+    device_meta: dict[str, object] = {
+        "connected": bool(snap.get("connected", False)),
+        "is_mock": bool(snap.get("is_mock", False)),
+        "connection_mode": arb.get("connection_mode", "unknown") if isinstance(arb, dict) else "",
+        "battery_percent": inp.get("battery_percent") if isinstance(inp, dict) else None,
+        "board_revision": snap.get("board_revision"),
+        "ds5_dongle": snap.get("ds5_dongle"),
+    }
+    report = run_diagnostics(own_dsx_port=own_port)
+    bundle = build_doctor_export_bundle(
+        report, app_version=__version__, os_build=_host_os_build(), device_meta=device_meta
+    )
+    bundle["app_version"] = __version__
+    return bundle
+
+
+async def _handle_doctor_export(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
     try:
-        for ent in todo:
-            rec = await asyncio.to_thread(
-                inst.install_staged_zip, ent.id, target_path,
-                game_id=game_id, expected_zip_sha256=ent.pinned_sha256,
-            )
-            installed_recs.append(rec)
-    except BaseException:
-        for rec in reversed(installed_recs):
-            with contextlib.suppress(OSError, ValueError):
-                await asyncio.to_thread(inst.uninstall_mod, rec.mod_id)
-        raise
-    yield_on = await asyncio.to_thread(_rm.enable_yield_for_installed_mods, app, todo, game_id)
-    return [_rm._public_installed_record(r.to_dict()) for r in installed_recs], yield_on
-
-
-async def _exec_mods_install(request: web.Request, *, force_bundle: bool = False) -> web.Response:
-    inst, cat = request.app[_rm.APP_MOD_INSTALLER_KEY], request.app.get(_rm.APP_MOD_CATALOG_KEY)
-    try:
-        req = ModInstallRequest.model_validate(await parse_json_object(request))
-        entry = _rm._validate_catalog_zip_entry(cat, req.mod_id)
-        tpath = await asyncio.to_thread(
-            _rm.resolve_mod_target_dir, request.app, game_id=req.game_id, target_dir=req.target_dir
-        )
-        gid = req.game_id or (entry.games[0] if entry is not None and len(entry.games) == 1 else "")
-        if (force_bundle or req.include_dependencies) and entry is not None:
-            steps, y_on = await _install_bundle_steps(request.app, entry.id, tpath, game_id=gid)
-            primary = next(
-                (s for s in steps if s.get("mod_id") == entry.id),
-                steps[-1] if steps else {
-                    "mod_id": entry.id, "game_id": gid,
-                    "target_label": _extract_leaf_label(str(tpath)), "version": entry.version,
-                    "file_count": 0,
-                },
-            )
-            data = {**primary, "installed_steps": steps, "direct_hid_yield_enabled": y_on}
-            return web.json_response({"ok": True, "data": data})
-        sha = entry.pinned_sha256 if entry is not None else None
-        rec = await asyncio.to_thread(
-            inst.install_staged_zip, req.mod_id, tpath, game_id=gid, expected_zip_sha256=sha
-        )
-        y_on = await asyncio.to_thread(
-            _rm.enable_yield_for_installed_mods, request.app, [entry], gid
-        )
-    except (FileNotFoundError, KeyError) as exc:
-        return error_json(sanitize_error_message(exc), status=404)
-    except (zlib.error, NotImplementedError):
-        return error_json("Invalid or corrupted ZIP archive", status=400)
-    except (ValidationError, ValueError, zipfile.BadZipFile) as exc:
+        _parse_doctor_export_format(request)
+    except ValueError as exc:
         return error_response_for(exc, status=400)
-    except aiohttp.ClientError as exc:
-        return error_response_for(exc, status=502)
+    try:
+        bundle = await asyncio.to_thread(
+            _build_doctor_export_sync, engine, _running_dsx_port(request.app)
+        )
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    pub = _rm._public_installed_record(rec.to_dict())
-    return web.json_response({"ok": True, "data": {**pub, "direct_hid_yield_enabled": y_on}})
+    return compat_ok_json(**bundle)
 
 
-async def _handle_mods_install(request: web.Request) -> web.Response:
-    return await _exec_mods_install(request, force_bundle=False)
+async def _handle_doctor_action(request: web.Request) -> web.Response:
+    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
+    try:
+        req = DoctorActionRequest.model_validate(await parse_json_object(request))
+        catalog_games = mgr.games if mgr is not None else ()
+        res = await asyncio.to_thread(
+            execute_doctor_action,
+            req.action,
+            steam_app_id=req.steam_app_id,
+            catalog_games=catalog_games,
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    if req.action == "open_steam_game_properties" and not bool(res.get("ok")):
+        return error_json(
+            str(res.get("message_ru") or "Steam App ID not found in catalog"),
+            status=400,
+            error_code="UNKNOWN_STEAM_APP_ID",
+        )
+    return compat_ok_json(
+        action=str(res.get("action", req.action)),
+        changed=bool(res.get("changed", False)),
+        message_ru=str(res.get("message_ru", "")),
+        succeeded=bool(res.get("ok", True)),
+    )
+
+
+async def _handle_easy_game_yield(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        gid = validate_catalog_id(request.match_info.get("game_id", ""), field_name="game_id")
+        req = GameYieldRequest.model_validate(await parse_json_object(request))
+        snap = await asyncio.to_thread(engine.toggle_direct_hid_yield_game, gid, req.enabled)
+        await asyncio.to_thread(_rm.persist_direct_hid_yield_games, engine, snap)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
+    y_games = list(arb.get("direct_hid_yield_games", ())) if isinstance(arb, dict) else []
+    return compat_ok_json(game_id=gid, enabled=req.enabled, direct_hid_yield_games=y_games)
 
 
 async def _handle_mods_install_bundle(request: web.Request) -> web.Response:
-    return await _exec_mods_install(request, force_bundle=True)
+    return await _rm.exec_mods_install(request, force_bundle=True)
 
 
 async def _handle_mods_plan(request: web.Request) -> web.Response:
@@ -665,8 +677,10 @@ def register_feature_routes(
     app.router.add_get("/api/audio-trigger", _handle_audio_trigger_get)
     app.router.add_post("/api/audio-trigger", _handle_audio_trigger_update)
     app.router.add_post("/api/audio-trigger/test", _handle_audio_trigger_test)
-    app.router.add_post("/api/mods/install", _handle_mods_install)
     app.router.add_post("/api/mods/install-bundle", _handle_mods_install_bundle)
     app.router.add_get("/api/mods/plan", _handle_mods_plan)
     app.router.add_post("/api/mods/preview", _handle_mods_preview)
     app.router.add_post("/api/mods/rollback-game", _handle_mods_rollback_game)
+    app.router.add_get("/api/doctor/export", _handle_doctor_export)
+    app.router.add_post("/api/doctor/action", _handle_doctor_action)
+    app.router.add_post("/api/easy/games/{game_id}/yield", _handle_easy_game_yield)

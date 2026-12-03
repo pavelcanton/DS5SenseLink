@@ -432,6 +432,10 @@ async def _handle_trigger_apply(request: web.Request) -> dict[str, Any]:
     req = TriggerApplyRequest.model_validate(await _hu.parse_json_object(request))
     eff = req.trigger.to_effect()
     wire = await asyncio.to_thread(eng.apply_trigger, req.side, eff, source="MANUAL_LAB")
+    snap = eng.get_snapshot()
+    arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
+    if isinstance(arb, dict) and str(arb.get("label", "")).startswith("easy:"):
+        await asyncio.to_thread(eng.apply_manual_command, OutputCommand(), label="manual_lab")
     return {"wire_hex": wire.hex(), "curve": eff.sample_force_curve()}
 
 

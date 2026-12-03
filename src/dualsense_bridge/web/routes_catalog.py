@@ -9,11 +9,13 @@ import aiohttp
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError, model_validator
 
+from dualsense_bridge.core._runtime._easy_preset import PlaygroundSensation
 from dualsense_bridge.core.catalog_sync import CatalogManager
 from dualsense_bridge.core.game_detector import list_running_process_candidates
 from dualsense_bridge.core.profiles import ProfileConfigModel, sanitize_profile_id
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
 from dualsense_bridge.web.http_utils import (
+    StrictBool,
     check_present_bools,
     check_present_ints,
     compat_ok_json,
@@ -432,8 +434,104 @@ async def _handle_running_candidates(request: web.Request) -> web.Response:
     return compat_ok_json(candidates=cands)
 
 
+class MockModeRequest(BaseModel):
+    """Strict request for unified Simple/Pro/Overlay Demo-Mock mode toggle."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictBool
+
+
+class BridgePauseRequest(BaseModel):
+    """Strict request for manual Bridge HID pause (disarms triggers & pauses haptics)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    paused: StrictBool
+
+
+class FeelPlaygroundRequest(BaseModel):
+    """Strict request for POST /api/easy/feel-playground (official opcodes only, 6s TTL)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sensation: Annotated[PlaygroundSensation, BeforeValidator(strict_str)]
+
+
+async def _handle_mock_mode(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = MockModeRequest.model_validate(await parse_json_object(request))
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    if not engine.is_mock:
+        return error_json(
+            "Mock mode toggle is unavailable while physical hardware is connected",
+            status=409,
+            error_code="MOCK_MODE_CONFLICT",
+        )
+    try:
+        res = await asyncio.to_thread(engine.set_explicit_mock, req.enabled)
+    except RuntimeError as exc:
+        return error_response_for(exc, status=409, error_code="MOCK_MODE_CONFLICT")
+    except OSError as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(
+        is_mock=bool(res.get("is_mock", True)),
+        explicit_mock=bool(res.get("explicit_mock", req.enabled)),
+    )
+
+
+async def _handle_bridge_pause(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = BridgePauseRequest.model_validate(await parse_json_object(request))
+        res = await asyncio.to_thread(engine.set_manual_pause, req.paused)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(
+        manual_pause=bool(res.get("manual_pause", req.paused)),
+        yield_active=bool(res.get("yield_active", False)),
+        yield_reason=str(res.get("yield_reason", "")),
+    )
+
+
+async def _handle_easy_feel_playground(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = FeelPlaygroundRequest.model_validate(await parse_json_object(request))
+        res = await asyncio.to_thread(
+            engine.get_easy_controller().run_feel_playground, req.sensation
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(**res)
+
+
+async def _handle_easy_ignored_app_delete(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    raw_exe = request.match_info.get("exe", "").strip()
+    try:
+        remaining = await asyncio.to_thread(
+            engine.get_easy_prefs_store().remove_ignored_exe, raw_exe
+        )
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    for val in request.app.values():
+        unignore = getattr(val, "unignore", None)
+        if callable(unignore):
+            unignore(raw_exe)
+    return compat_ok_json(ignored_exes=list(remaining))
+
+
 def register_catalog_routes(app: web.Application, manager: CatalogManager) -> None:
-    """Attach catalog sync, user game/mod CRUD, profile lifecycle & running-process routes."""
+    """Attach catalog sync, user CRUD, profile lifecycle, running procs & Mock/Pause/Easy routes."""
     app[APP_CATALOG_MANAGER_KEY] = manager
     app.router.add_get("/api/catalog/status", _handle_catalog_status)
     app.router.add_post("/api/catalog/sync", _handle_catalog_sync)
@@ -448,3 +546,9 @@ def register_catalog_routes(app: web.Application, manager: CatalogManager) -> No
     app.router.add_post("/api/profiles/{id}/clone", _handle_profile_clone)
     app.router.add_post("/api/profiles/{id}", _handle_profile_save_by_id)
     app.router.add_delete("/api/profiles/{id}", _handle_profile_delete)
+    app.router.add_post("/api/mock/mode", _handle_mock_mode)
+    app.router.add_post("/api/easy/mode", _handle_mock_mode)
+    app.router.add_post("/api/bridge/pause", _handle_bridge_pause)
+    app.router.add_post("/api/easy/pause", _handle_bridge_pause)
+    app.router.add_post("/api/easy/feel-playground", _handle_easy_feel_playground)
+    app.router.add_delete("/api/easy/ignored-apps/{exe}", _handle_easy_ignored_app_delete)

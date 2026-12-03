@@ -28,7 +28,7 @@ from dualsense_bridge.web import (
     _easy_models,
     routes_catalog,
     routes_easy,
-    routes_fw2,
+    routes_features,
     routes_mods,
 )
 from dualsense_bridge.web.server import create_web_app
@@ -80,8 +80,10 @@ def _make_isolated_app(
     cat_dir = tmp_path / "catalogs"
     cat_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(_easy_prefs, "default_catalogs_dir", lambda: cat_dir)
+    tx = MockDualSenseTransport()
+    tx.open()
     engine = DualSenseWorkbenchEngine(
-        MockDualSenseTransport(),
+        tx,
         profile_dir=tmp_path / "profiles",
         explicit_mock=explicit_mock,
     )
@@ -255,7 +257,7 @@ async def test_doctor_export_zero_pii_and_action_allowlist(
             "changed": True,
             "message_ru": "Громкость DualSense восстановлена",
         }
-        with patch.object(routes_fw2, "execute_doctor_action", return_value=fake_res):
+        with patch.object(routes_features, "execute_doctor_action", return_value=fake_res):
             r_ok = await client.post(
                 "/api/doctor/action",
                 json={"action": "fix_dualsense_haptics_volume"},
@@ -703,3 +705,133 @@ async def test_easy_status_cold_standby_playground_ignored_exes_smart_and_semver
                     "backup_intact" in m and "needs_game_verify" in m and "story_only" in m
                     for m in g0["mods"]
                 )
+
+
+@pytest.mark.integration
+@_run_async
+async def test_court4b_regressions_bundle_target_validation_trigger_override_and_error_codes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    game_dir = tmp_path / "GameRoot"
+    game_dir.mkdir()
+    mod_zip = _make_zip_bytes({"mod.ini": b"ok=1\n"})
+    mod_sha = hashlib.sha256(mod_zip).hexdigest()
+
+    _, app = _make_isolated_app(tmp_path, monkeypatch, explicit_mock=True)
+    base_cat = app[routes_mods.APP_MOD_CATALOG_KEY]
+    base_entry = base_cat.get("oldkrab_rdr2_dualsense")
+    gh_entry = base_entry.model_copy(
+        update={
+            "id": "test_gh_mod",
+            "tier": "github_release",
+            "requires": (),
+            "pinned_sha256": mod_sha,
+        }
+    )
+    nx_api = "https://api.nexusmods.com/v1/games/reddeadredemption2/mods/1/files.json"
+    nx_entry = base_entry.model_copy(
+        update={
+            "id": "test_nx_mod",
+            "tier": "nexusmods",
+            "requires": (),
+            "pinned_sha256": None,
+            "release_api_url": nx_api,
+            "page_url": "https://www.nexusmods.com/reddeadredemption2/mods/1",
+        }
+    )
+    app[routes_mods.APP_MOD_CATALOG_KEY] = ModCatalog([gh_entry, nx_entry])
+    dl = app[routes_mods.APP_MOD_DOWNLOADER_KEY]
+    inst = app[routes_mods.APP_MOD_INSTALLER_KEY]
+
+    async with TestClient(TestServer(app)) as client:
+        hdrs = await _csrf_headers(client)
+
+        # B1-1 PoC (a): Protected OS dir rejected BEFORE dl.download_mod() is ever called
+        with patch.object(dl, "download_mod", new=AsyncMock()) as spy_dl:
+            r_sys = await client.post(
+                "/api/mods/install-bundle",
+                json={"mod_id": "test_gh_mod", "target_dir": "C:\\Windows\\System32"},
+                headers=hdrs,
+            )
+            assert r_sys.status == 400
+            assert spy_dl.call_count == 0
+            assert (await r_sys.json())["error_code"] == "PROTECTED_PATH"
+
+            r_dep = await client.post(
+                "/api/mods/install",
+                json={
+                    "mod_id": "test_gh_mod",
+                    "target_dir": "C:\\Windows\\System32",
+                    "include_dependencies": True,
+                },
+                headers=hdrs,
+            )
+            assert r_dep.status == 400
+            assert spy_dl.call_count == 0
+
+        # B1-1 PoC (b): Protected OS dir STILL rejected with 400 even when mod is already installed
+        inst.stage_local_zip("test_gh_mod", "mod.zip", mod_zip)
+        r_ok = await client.post(
+            "/api/mods/install",
+            json={"mod_id": "test_gh_mod", "target_dir": str(game_dir)},
+            headers=hdrs,
+        )
+        assert r_ok.status == 200
+        r_sys_after = await client.post(
+            "/api/mods/install-bundle",
+            json={"mod_id": "test_gh_mod", "target_dir": "C:\\Windows\\System32"},
+            headers=hdrs,
+        )
+        assert r_sys_after.status == 400
+        assert (await r_sys_after.json())["error_code"] == "PROTECTED_PATH"
+
+        # Judge 2 #3 (W2-BUG-06): POST /api/triggers after Easy preset -> custom_pro_override=True
+        r_ez = await client.post("/api/easy/preset", json={"preset": "fps"}, headers=hdrs)
+        assert r_ez.status == 200
+        assert (await r_ez.json())["data"]["easy"]["custom_pro_override"] is False
+        r_tr = await client.post(
+            "/api/triggers",
+            json={
+                "side": "right",
+                "trigger": {"mode": "feedback", "position": 2, "strength": 6},
+            },
+            headers=hdrs,
+        )
+        assert r_tr.status == 200
+        r_st = await client.get("/api/easy/status")
+        assert r_st.status == 200
+        assert (await r_st.json())["data"]["easy"]["custom_pro_override"] is True
+
+        # Judge 2 #4 (CJ-29): 415/413/MOD_NOT_STAGED not clobbered by INVALID_ZIP
+        r_up415 = await client.post(
+            "/api/mods/upload-zip",
+            data=b"raw",
+            headers={
+                "X-CSRF-Token": hdrs["X-CSRF-Token"],
+                "Origin": hdrs["Origin"],
+                "Content-Type": "application/json",
+            },
+        )
+        assert r_up415.status == 415
+        assert (await r_up415.json())["error_code"] == "UNSUPPORTED_MEDIA_TYPE"
+
+        r_up413 = await client.post(
+            "/api/mods/upload-zip",
+            data=b"x",
+            headers={
+                "X-CSRF-Token": hdrs["X-CSRF-Token"],
+                "Origin": hdrs["Origin"],
+                "Content-Type": "multipart/form-data; boundary=abc",
+                "Content-Length": str(routes_mods._MAX_MULTIPART_STREAM_BYTES + 100),
+            },
+        )
+        assert r_up413.status == 413
+        assert (await r_up413.json())["error_code"] == "PAYLOAD_TOO_LARGE"
+
+        r_unstaged = await client.post(
+            "/api/mods/install-bundle",
+            json={"mod_id": "test_nx_mod", "target_dir": str(game_dir)},
+            headers=hdrs,
+        )
+        assert r_unstaged.status == 400
+        assert (await r_unstaged.json())["error_code"] == "MOD_NOT_STAGED"

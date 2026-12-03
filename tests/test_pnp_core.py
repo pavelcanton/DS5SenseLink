@@ -190,8 +190,8 @@ def test_bug2_catalog_ui_default_profile_ids_exist_in_builtin_profiles() -> None
 @pytest.mark.unit
 def test_bug3_routes_mods_public_payloads_strip_raw_host_paths(tmp_path: pathlib.Path) -> None:
     """BUG-3: Mod Hub & game scan REST responses must NEVER leak raw target_dir or install_dir."""
-    secret_game_dir = tmp_path / "SecretHostUser_GameDir"
-    secret_game_dir.mkdir()
+    secret_game_dir = tmp_path / "SecretHostUser" / "GameDir"
+    secret_game_dir.mkdir(parents=True)
 
     async def _run() -> None:
         async with _open_mods_client(tmp_path) as (client, app):
@@ -206,7 +206,8 @@ def test_bug3_routes_mods_public_payloads_strip_raw_host_paths(tmp_path: pathlib
             inst_body = await r_inst.text()
             inst_json = await r_inst.json()
             assert "target_dir" not in inst_json["data"]
-            assert "SecretHostUser_GameDir" not in inst_body
+            assert inst_json["data"]["target_label"] == "GameDir"
+            assert "SecretHostUser" not in inst_body
 
             r_cat = await client.get("/api/mods/catalog")
             assert r_cat.status == 200
@@ -214,7 +215,7 @@ def test_bug3_routes_mods_public_payloads_strip_raw_host_paths(tmp_path: pathlib
             cat_json = await r_cat.json()
             assert len(cat_json["data"]["installed"]) == 1
             assert "target_dir" not in cat_json["data"]["installed"][0]
-            assert "SecretHostUser_GameDir" not in cat_body
+            assert "SecretHostUser" not in cat_body
 
             fake_games = [
                 InstalledGame(
@@ -234,7 +235,7 @@ def test_bug3_routes_mods_public_payloads_strip_raw_host_paths(tmp_path: pathlib
                 scan_json = await r_scan.json()
                 assert len(scan_json["data"]["installed_games"]) == 1
                 assert "install_dir" not in scan_json["data"]["installed_games"][0]
-                assert "SecretHostUser_GameDir" not in scan_body
+                assert "SecretHostUser" not in scan_body
 
     asyncio.run(_run())
 

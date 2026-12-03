@@ -113,7 +113,9 @@ _MSG_ERROR_CODES: tuple[tuple[str, str], ...] = (
     ("cross-site", "ORIGIN_FORBIDDEN"), ("host header", "HOST_FORBIDDEN"),
     ("duplicate json", "DUPLICATE_JSON_KEY"), ("validation error", "VALIDATION_ERROR"),
     ("program files", "PROTECTED_PROGRAM_FILES"), ("protected", "PROTECTED_PATH"),
-    ("sha-256", "SHA256_MISMATCH"), ("zip", "INVALID_ZIP"),
+    ("sha-256", "SHA256_MISMATCH"), ("must be staged", "MOD_NOT_STAGED"),
+    ("corrupted zip", "INVALID_ZIP"), ("invalid zip", "INVALID_ZIP"),
+    ("zip-slip", "INVALID_ZIP"), ("zip archive", "INVALID_ZIP"), ("not a zip", "INVALID_ZIP"),
     ("manual installation", "MANUAL_INSTALL_REQUIRED"),
     ("already installed", "MOD_ALREADY_INSTALLED"),
     ("built-in profile", "PROFILE_BUILTIN_PROTECTED"),
@@ -122,6 +124,8 @@ _MSG_ERROR_CODES: tuple[tuple[str, str], ...] = (
 
 
 def _infer_error_code(message: str, status: int) -> str:
+    if status in (413, 415):
+        return _STATUS_ERROR_CODES[status]
     low = message.lower()
     for token, code in _MSG_ERROR_CODES:
         if token in low:

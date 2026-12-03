@@ -1018,7 +1018,7 @@ def _verify_overlay_standby(ctx: Any, base_url: str) -> None:
     ov_errs = _attach_e2e_collectors(ov)
     ov.goto(f"{base_url}/overlay", wait_until="networkidle")
     ov.wait_for_function(
-        "() => document.getElementById('ov-ws-dot')?.classList.contains('dot-ok')",
+        "() => document.getElementById('ov-ws-dot')?.classList.contains('dot-offline')",
         timeout=5000,
     )
     ov.wait_for_timeout(180)
