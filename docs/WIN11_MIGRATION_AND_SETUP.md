@@ -1,31 +1,32 @@
-# Подготовка и переезд DualSense Bridge (`v0.6.3`) на Windows 11
+# Подготовка и переезд DualSense Bridge (`v0.6.4`) на Windows 11
 
-Практическое руководство для переноса данных со старой системы (Windows 10) на чистую **Windows 11 (`Build >= 20348`, 23H2 / 24H2 / 25H2 / 26H2)**, первичной настройки и проверки всех функций `v0.6.3`, включая **Tray-Only GUI `.exe` без окна `cmd`**, полную готовность к прибытию железа (hot-plug Win32 watchers & Hardware Control Deck, фикс dead-PID Process Loopback, `DS5Dongle v0.8.0` SHA-256 и сопряжение, атомарный smart-install & persistent `direct_hid_yield_games`, честный Standby в Simple/Pro/Tray/`/overlay`, Light Theme AAA), режим **⚡ Простой** и полуавтоматику Plug-and-Play (`P1–P11`).
+Практическое руководство для переноса данных со старой системы (Windows 10) на чистую **Windows 11 (`Build >= 20348`, 23H2 / 24H2 / 25H2 / 26H2)**, первичной настройки и проверки всех функций `v0.6.4`, включая **Tray-Only HiDPI GUI `.exe` с `SingleInstanceMutex`**, поддержку ревизий **`BDM-010..BDM-060` (`CFI-ZCT2W`)** и read-only телеметрии **`DS5Dongle` (`0xF7`/`0xF8`/`0xF9` через `HidP_GetValueCaps`)**, Win11 Per-Process Loopback (`include_tree`/`exclude_tree` + deny-кэш `E_ACCESSDENIED`), маршрутизацию 3.5 мм наушников, gear-safe `A2T`, **Feel Playground** + 68×20 sparklines + VCM/A2T scopes + `theme_boot.js` + `<dialog>` + **OBS `/overlay` v2**, Cold Standby & **`Win32PowerEventsWatcher`**, **4-слотовый DSU**, **14-проверочный System Doctor** с 6 безопасными действиями и атомарные download-first обновления модов.
 
-> **Принципы безопасности DualSense Bridge (`v0.6.3`):**
+> **Принципы безопасности DualSense Bridge (`v0.6.4`):**
 > - **Zero-Driver** — никаких драйверов ядра (`ViGEmBus`/`HidHide`) по умолчанию.
-> - **Zero-Flash** — ни одной записи в NVS/EEPROM контроллера и никакой автопрошивки `DS5Dongle` (Pico 2 W `ds5-bridge-v0.8.0.uf2` копируется вручную после проверки закреплённого SHA-256 `f28bce8b8e900641bd648113cbe2058474d00844849623a2e607d542b7420441`).
-> - **Anti-Cheat Hygiene** — ноль `SendInput`, ноль инъекций DX/VK и **ноль `OpenProcess`** на процессах с античитами (**EAC, Riot Vanguard, BattlEye**) благодаря чистым Win11 COM-сенсорам (`IAudioSessionManager2` + `IAudioMeterInformation`).
-> - **Zero-PII** — локальные пути (`install_dir`, `target_dir`), имена пользователя/хоста, BT MAC-адреса, серийники, `csrf_token` и сырые WASAPI/PnP ID редактируются во всех выводах CLI (`doctor`, `probe-hid`, `ctl`), REST/WS и логах.
-> - **Win32 Hardening** — системные DLL загружаются строго из System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800`), fail-closed проверки symlink/junction/reparse-точек (`IO_REPARSE_TAG_NAME_SURROGATE`), и строгая изоляция порта `3240` (не конфликтует с `RuDesktop` / сторонним `usbipd.exe`).
+> - **Zero-Flash** — ни одной записи в NVS/EEPROM контроллера и никакой автопрошивки `DS5Dongle` (`0xF7`/`0xF8`/`0xF9` строго read-only через `HidP_GetValueCaps`, `0xF6`/`0xFA`/`0xFB` никогда не отправляются; Pico 2 W `ds5-bridge-v0.8.0.uf2` копируется вручную после проверки закреплённого SHA-256 `f28bce8b8e900641bd648113cbe2058474d00844849623a2e607d542b7420441`).
+> - **Anti-Cheat Hygiene** — ноль `SendInput`, ноль инъекций DX/VK и **ноль `OpenProcess`** на процессах с античитами (**EAC, Riot Vanguard, BattlEye**) благодаря чистым Win11 COM-сенсорам (`IAudioSessionManager2` + `IAudioMeterInformation`), а при `E_ACCESSDENIED` (PPL) включается deny-кэш с безопасным автооткатом на System Loopback.
+> - **Zero-PII** — локальные пути (`install_dir`, `target_dir`), имена пользователя/хоста, BT MAC-адреса, серийники, `csrf_token` и сырые WASAPI/PnP ID редактируются во всех выводах CLI (`doctor`, `probe-hid`, `ctl`), экспорте отчётов JSON/Markdown, REST/WS и логах.
+> - **Win32 & Supply-Chain Hardening** — системные DLL загружаются строго из System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800`), fail-closed проверки symlink/NTFS junction/reparse-точек (`IO_REPARSE_TAG_NAME_SURROGATE`), строгий CSP (`style-src 'self'`), правила `.semgrep/dualsense_invariants.yml`, хэш-закреплённый `requirements.lock` и строгая изоляция порта `3240` (не конфликтует с `RuDesktop` / сторонним `usbipd.exe`).
 
 ---
 
-## 1. Что дополнительно открывается на Windows 11 (`v0.6.3`)
+## 1. Что дополнительно открывается на Windows 11 (`v0.6.4`)
 
 На Windows 10 (`Build < 20348`, например 22H2 `19045`) захват звука работает только в системном режиме (`System-Wide WASAPI Loopback`). После переезда на **Windows 11 (`Build >= 20348`, включая `26H2`)** автоматически разблокируются:
 
 1. **Единый режим `⚡ Простой` + Plug-and-Play автоматика (`P1–P9`) на сенсорах Windows 11:**
-   - **Zero-Reload переключение `⚡ Простой | 🛠️ Pro`** (`?mode=simple|pro`), **PS5 Minimal Dark / Light** (`🌙 / ☀️`, WCAG 2.2 AA `>= 4.5:1` + **AAA `>= 7.29:1`** для графиков Trigger Lab `#curve-canvas` / `.painter-canvas` + `forced-colors`) и честный **Standby** без фейкового Mock в Simple, Pro, системном трее и `/overlay` (`OFFLINE`, `BAT —`, `#334155`).
-   - **Готовность к подключению железа (`v0.6.3`):** при старте в Standby и последующем подключении DualSense автоматически запускаются Win32 hot-plug watchers (`DeviceArrivalWatcher`, `DefaultAudioHijackWatcher`), обновляется Core Audio пульт **Hardware Control Deck**, снимается заморозка проверки конфликтов, очищается устаревший статус подключения при извлечении USB во время `yield_active`, а уведомления трея подключены через `set_tray_notifier()`.
-   - **`P1` + `P2` + `F7` Per-Process WASAPI Loopback (`ActivateAudioInterfaceAsync` + чистый COM `IAudioSessionManager2`):** при запуске не-нативной игры мост сам включает Live-хаптику и изолирует звук **конкретной игры** (отсекая Discord/браузер) **без `OpenProcess`** на античит-играх, автоматически восстанавливается после завершения (dead PID) процесса-игры с соблюдением ручного пина, а при выходе на рабочий стол или при `native_usb_yield` ставит захват на паузу (`0%` CPU в простое). Событийный hot-plug через `cfgmgr32.dll!CM_Register_Notification` (без HWND) сам переключает BT→USB/`DS5Dongle` при подключении кабеля и находит дополнительные геймпады P2–P4 (`T3`).
-   - **`P3` Однопортовая телеметрия и авто-DSU:** открывается только порт активного гоночного симулятора (`0` лишних сокетов), а при запуске любого из **7 эмуляторов** (**Cemu, Dolphin, Ryujinx, yuzu, Eden, Citron, RPCS3**) автоматически стартует и останавливается локальный CemuHook/DSU (`127.0.0.1:26760`).
-   - **`P4` Живой наблюдатель конфликтов (`IMMNotificationClient`) и тихие тосты:** отслеживает перехват звука Windows и баг «USB после Bluetooth», выводя тихие шарики трея (`NIF_INFO | NIIF_RESPECT_QUIET_TIME`) и спокойный индикатор `ПК готов ✓` / `⚠ Внимание` в топбаре; встроенный чекбокс «Запуск с Windows» управляет записью `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-2. **Умная библиотека игр, 9 лаунчеров, Свои папки, `+ Своя игра` и атомарный Mod Hub (`P5–P8`, `v0.6.3`):**
-   - **9 read-only Zero-PII лаунчеров:** **Steam, Epic Games, Rockstar Games, Xbox / Game Pass, GOG Galaxy, Ubisoft Connect, EA App, Heroic, Battle.net** + **Standalone / Свои локальные папки игр** (`📁 Папки игр`, глубина `<= 3`, защита от системных каталогов, `AppData\LocalLow`, UNC, симлинков и NTFS junction) + **`+ Своя игра`** (сразу отображается с бейджем `Вручную`, `DualSenseBridge.exe ctl easy preset` и удалением в 1 клик).
-   - **Обучение неизвестных игр (`P6`)**, проактивные предложения DualSense-модов с кнопкой **«Не напоминать»**, видимые чипы зависимостей **`Требует:`**, проверка целостности файлов после патчей (`verify_installed_health()`), **атомарная установка/переустановка/восстановление** с предварительной проверкой SHA-256 и откатом, сохранение **`direct_hid_yield_games`** в `easy_prefs.json` с авто-очисткой при откате и **NexusMods Drag-and-Drop Dropzone** (`*-<ID>-*.zip`, заполняется из `/api/mods/catalog` даже при 0 найденных игр и поддерживает повторный выбор того же `.zip`).
-3. **Оптимизации планировщика Windows 11 (`PERF-02`, `PERF-09`), Pro Audio Lab и Couch Mode (`P10–P11`):**
-   - Автоматический обход **Windows 11 EcoQoS** (`15×` точнее таймеры `asyncio`) + приоритет **MMCSS `AVRT_PRIORITY_HIGH`** + событийный WASAPI render `EVENTCALLBACK` (`-73.5%` задержки) + планарный **`T2` M/S Center-Duck & Transient Shaper** + **`T4` Trigger-Sync VCM Micro-Detents** + **`FEAT-05` Per-Profile `haptics_dsp`**.
+   - **Zero-Reload `⚡ Простой | 🛠️ Pro` + zero-FOUC `theme_boot.js`:** переключение режимов (`?mode=simple|pro`), темы **`auto` / `dark` / `light`** (PS5 Minimal Dark & Light, WCAG 2.2 AA `>= 4.5:1` + **AAA `>= 7.29:1`** для графиков Trigger Lab `#curve-canvas` / `.painter-canvas` + `forced-colors`), доступные `<dialog>` подтверждения, **Feel Playground** (`🔫 Курок`, `🏹 Лук`, `🏎️ ABS`, `🌧️ Дождь`, `⏹ Стоп`), 68×20 sparklines на карточках режимов, живые **VCM/A2T scopes**, **OBS `/overlay` v2** (`strip`/`glass`/`minimal`, GPU-композитный пульс) и честный Cold Standby.
+   - **Cold Standby Watchers, Sleep/Resume и `BDM-010..BDM-060` + `DS5Dongle` (`v0.6.4`):** наблюдатели `DeviceArrivalWatcher`, `DefaultAudioHijackWatcher` и конфликт-аудитор работают уже в Cold Standby; zero-HWND **`Win32PowerEventsWatcher`** (`PowerRegisterSuspendResumeNotification` + `WTSRegisterSessionNotification`) чисто переживает сон/пробуждение и блокировку сеанса Windows (плюс Dock Auto-Sleep); Feature `0x20` декодирует ревизию `BDM-010..BDM-060R/M/X` / Edge, а read-only `DS5Dongle` (`0xF7`/`0xF8`/`0xF9` через `HidP_GetValueCaps`) показывает прошивку, RSSI и конфликты настроек адаптера без единой записи во flash.
+   - **`P1` + `P2` + `F7` Per-Process WASAPI Loopback (`include_tree` / `exclude_tree`, `E_ACCESSDENIED` deny-кэш и 3.5 мм наушники):** при запуске не-нативной игры мост изолирует звук **конкретной игры** (режим `include_tree` или `exclude_tree` — отсекая Discord/браузер) **без `OpenProcess`** на античит-играх; процессы с `E_ACCESSDENIED` (PPL) попадают в deny-кэш с мгновенным автооткатом на System Loopback (и восстановлением при выходе из игры); при подключении 3.5 мм гарнитуры включается passthrough по ch1–2 USB 4-ch (без гарнитуры ch1–2 обнуляются для чистой VCM-хаптики); при выходе на рабочий стол или `native_usb_yield` захват ставится на паузу (`0%` CPU).
+   - **`P3` Однопортовая телеметрия и 4-слотовый авто-DSU:** открывается только порт активного гоночного симулятора (`0` лишних сокетов, каталог расширен до 13 симуляторов — включая ETS2, ATS, DiRT Rally 2.0 и EA SPORTS WRC), а при запуске любого из **7 эмуляторов** (**Cemu, Dolphin, Ryujinx, yuzu, Eden, Citron, RPCS3**) автоматически стартует **4-слотовый** локальный CemuHook/DSU (`127.0.0.1:26760`, `DSU_MAX_SLOTS = 4`).
+   - **`P4` HiDPI Русский трей, живой наблюдатель конфликтов (`IMMNotificationClient`) и автозапуск:** HiDPI-рендерер трея под Windows 11 (6 визуальных статусов, светлая/тёмная панель задач, русское меню), тихие шарики (`NIF_INFO | NIIF_RESPECT_QUIET_TIME`), компактный бейдж `ПК готов ✓` / `⚠ Внимание` и безопасный автозапуск `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (порт `3240` заблокирован).
+2. **Умная библиотека игр (`87` игр / `27` модов), 9 лаунчеров, Свои папки и атомарные download-first обновления (`P5–P8`, `v0.6.4`):**
+   - **9 read-only Zero-PII лаунчеров:** **Steam, Epic Games, Rockstar Games, Xbox / Game Pass, GOG Galaxy, Ubisoft Connect, EA App, Heroic, Battle.net** + **Standalone / Свои локальные папки игр** (`📁 Папки игр`, глубина `<= 3`, защита от системных каталогов, `AppData\LocalLow`, UNC, симлинков и NTFS junction) + **`+ Своя игра`**.
+   - **Обучение неизвестных игр (`P6`)**, проактивные предложения DualSense-модов с кнопкой **«Не напоминать»**, видимые чипы зависимостей **`Требует:`**, проверка целостности файлов после патчей (`verify_installed_health()`), **атомарные download-first обновления (`mods/_installer_update_tx.py`)** с проверкой архива и SHA-256 *до* удаления старой версии, защитой от краша, пакетной установкой, откатом и fail-closed проверкой NTFS junction, сохранение **`direct_hid_yield_games`** в `easy_prefs.json` и **NexusMods Dropzone** (`*-<ID>-*.zip`).
+3. **Оптимизации планировщика Windows 11 (`PERF-02`, `PERF-09`), Gear-Safe A2T, System Doctor (14 проверок) и Couch Mode (`P10–P11`):**
+   - Автоматический обход **Windows 11 EcoQoS** (`15×` точнее таймеры `asyncio`) + приоритет **MMCSS `AVRT_PRIORITY_HIGH`** + событийный WASAPI render `EVENTCALLBACK` (`-73.5%` задержки) + планарный **`T2` M/S Center-Duck & Transient Shaper** + **`T4` Trigger-Sync VCM Micro-Detents** + **gear-safe `A2T`** (`release_safe_gate=True`, `require_ads_l2`) + **`FEAT-05` Per-Profile `haptics_dsp`**.
+   - **Zero-PII System Doctor (14 проверок + 6 allowlisted действий + JSON/Markdown экспорт)** для быстрой проверки и диагностики окружения Windows 11 без утечки персональных данных.
    - **Режим «Управление с дивана» (`P10` Mute-hold аккорды + `P11` навигация UI геймпадом) принудительно ВЫКЛЮЧЕН по умолчанию** — включается исключительно вручную через интерактивную кнопку-справку `🛋️ Управление с дивана` (ноль `SendInput`, блокируется при `yield_active`, а `P11` дополнительно защищена `!document.hasFocus()`).
 
 ---
@@ -102,10 +103,10 @@ py run.py doctor --json
 py run.py probe-hid
 ```
 
-На что обратить внимание в выводе `doctor` на Windows 11:
-- **OS Build:** `>= 20348` (например, `22631` Win11 23H2, `26100` Win11 24H2 или **`26300` Win11 26H2**) → должно показать статус `OK` для **Per-Process WASAPI Loopback (`F7`)**.
-- **Port 3240:** проверка строго пассивная (`iphlpapi.dll` из System32) — если установлен `RuDesktop` / `usbipd`, порт `3240` остаётся нетронутым, а DualSense Bridge использует только loopback-порты `8765` (Web UI), `6969` (DSX UDP) и опционально `26760` (CemuHook/DSU).
-- **USB 4-ch Audio (`VID_054C`) и `FEAT-01` Conflict Auditor:** при подключении DualSense по USB-C или `DS5Dongle` проверяются 4-канальный endpoint `0x0033` (`DUALSENSE_HAPTICS_ENDPOINT_HEALTH`), отсутствие перехвата звука по умолчанию (`AUDIO_DEFAULT_HIJACK`), конфликты Steam Input в локальных VDF (`STEAM_INPUT_CONFLICT`), конкурирующие HID-утилиты (`COMPETING_HID_APPS`) и пассивные подсказки про `Special K` / `PadWave` — строго в режиме Zero-PII.
+На что обратить внимание в выводе `doctor` (**14 read-only проверок**) на Windows 11:
+- **OS Build:** `>= 20348` (например, `22631` Win11 23H2, `26100` Win11 24H2 или **`26300` Win11 26H2**) → должно показать статус `OK` для **Per-Process WASAPI Loopback (`F7`, режимы `include_tree` / `exclude_tree`)**.
+- **Port 3240:** проверка строго пассивная (`iphlpapi.dll` из System32) — если установлен `RuDesktop` / `usbipd`, порт `3240` остаётся нетронутым, а DualSense Bridge использует только loopback-порты `8765` (Web UI), `6969` (DSX UDP) и опционально `26760` (4-слотовый CemuHook/DSU).
+- **USB 4-ch Audio (`VID_054C`), Микрофон, `DS5Dongle` и `FEAT-01` Conflict Auditor:** при подключении DualSense по USB-C или `DS5Dongle` проверяются 4-канальный endpoint `0x0033` (`DUALSENSE_HAPTICS_ENDPOINT_HEALTH`), уровень микрофона DualSense (`DUALSENSE_MIC_ZERO_VOLUME`), готовность и read-only телеметрия адаптера (`DS5_DONGLE_READINESS`), отсутствие перехвата звука по умолчанию (`AUDIO_DEFAULT_HIJACK`), конфликты Steam Input в локальных VDF (`STEAM_INPUT_CONFLICT`), конкурирующие HID-утилиты (`COMPETING_HID_APPS`) и `SPECIAL_K_PADWAVE_CONFLICT` — строго в режиме Zero-PII, с 6 безопасными действиями в UI и экспортом отчёта (`ctl doctor --markdown` / JSON).
 
 ---
 
@@ -125,30 +126,30 @@ py run.py probe-hid
    - Оставьте включённой **«Автоподстройку под игры»**: по USB-C / `DS5Dongle` мост автоматически уступает HID и 4-ch WASAPI играм с нативным Sony PC SDK (`native_usb_yield`), а по Bluetooth включает профиль + BT `0x32` хаптику.
 5. **Брандмауэр Windows:**
    - Web UI (`127.0.0.1:8765`), DSX UDP (`127.0.0.1:6969`), CemuHook/DSU (`127.0.0.1:26760`) и гоночная телеметрия (`5300`, `20777`, `20778`, `4444`) слушают **строго `127.0.0.1` (loopback)**, причём `P3` открывает сокет только на время запущенного симулятора или эмулятора.
-6. **Автозапуск в системный трей Windows 11 (`v0.6.3`, Tray-Only GUI без окна `cmd`):**
-   - **Рекомендуемый способ (в 1 клик):** включите чекбокс **«Запуск с Windows»** прямо в режиме **⚡ Простой** — DualSense Bridge безопасно зарегистрирует запуск в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (без прав администратора, с блокировкой порта `3240`). Двойной клик по `DualSenseBridge.exe` тихо запускает мост в трее без чёрного окна консоли, а повторный двойной клик просто открывает панель `http://127.0.0.1:8765`.
+6. **Автозапуск в HiDPI системный трей Windows 11 (`v0.6.4`, Tray-Only GUI + `SingleInstanceMutex`):**
+   - **Рекомендуемый способ (в 1 клик):** включите чекбокс **«Запуск с Windows»** прямо в режиме **⚡ Простой** — DualSense Bridge безопасно зарегистрирует запуск в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (без прав администратора, с блокировкой порта `3240`). Двойной клик по `DualSenseBridge.exe` тихо запускает мост в HiDPI трее без чёрного окна консоли, а повторный двойной клик перехватывается через `SingleInstanceMutex` и просто открывает панель `http://127.0.0.1:8765`.
    - **Альтернатива вручную (`Win + R` → `shell:startup`):** ярлык на `DualSenseBridge.exe`:
      ```text
      "C:\Tools\DualSenseBridge\DualSenseBridge.exe" serve --minimized
      ```
-     *(Эмуляторы Cemu / Ryujinx / Dolphin / yuzu / Eden / Citron / RPCS3 подхватывают DSU `:26760` автоматически через `P3`, либо можно явно добавить `--dsu-port 26760`.)*
+     *(Эмуляторы Cemu / Ryujinx / Dolphin / yuzu / Eden / Citron / RPCS3 подхватывают 4-слотовый DSU `:26760` автоматически через `P3`, либо можно явно добавить `--dsu-port 26760`.)*
 
 ---
 
-## 5. Шаг 4 — Чек-лист первого теста на реальном железе (`BDM-060` + `DS5Dongle`)
+## 5. Шаг 4 — Чек-лист первого теста на реальном железе (`BDM-010..BDM-060` + `DS5Dongle`)
 
 После запуска `DualSenseBridge.exe` (или `py run.py serve` без `--mock`, когда физический геймпад подключён):
 
 - [ ] **Режим `⚡ Простой` (открывается по умолчанию на `/`):**
-  - В карточке «Ваш DualSense» отобразилось подключение (`USB-C / DS5Dongle` или `Bluetooth`), заряд батареи, живой адаптивный SVG, проценты хода L2/R2 и декодированные упоры `FEAT-04` (`S0..S9`), а карточка **DS5Dongle (Pico 2 W)** показала корректный статус.
-  - Переключатель тем **`🌙 / ☀️`** и переключатель **`⚡ Простой | 🛠️ Pro`** работают мгновенно без перезагрузки страницы и разрыва WebSocket.
-  - Проверены 5 режимов ощущений (`Авто / Шутер / Гонки / Сюжет / Эко`), 2 слайдера силы, кнопка **`⚡ Тест в руках`** и CLI-команда `DualSenseBridge.exe ctl easy preset fps --triggers 85 --haptics 75`.
+  - В карточке «Ваш DualSense» отобразилось подключение (`USB-C / DS5Dongle` или `Bluetooth`), ревизия платы (`BDM-010..BDM-060` / Edge из Feature `0x20`), заряд батареи, живой адаптивный SVG, проценты хода L2/R2 и декодированные упоры `FEAT-04` (`S0..S9`), а карточка **DS5Dongle (Pico 2 W)** показала корректный статус и read-only телеметрию (`0xF7`/`0xF8`/`0xF9` при подключённом донгле).
+  - Переключатель тем **`🌙 / ☀️`** (`theme_boot.js`, `auto`/`dark`/`light`) и переключатель **`⚡ Простой | 🛠️ Pro`** работают мгновенно без перезагрузки страницы, без FOUC и без разрыва WebSocket.
+  - Проверены 5 режимов ощущений с 68×20 sparklines (`Авто / Шутер / Гонки / Сюжет / Эко`), **Feel Playground** (`🔫 Курок`, `🏹 Лук`, `🏎️ ABS`, `🌧️ Дождь`, `⏹ Стоп`), 2 слайдера силы, кнопка **`⚡ Тест в руках`** и CLI-команды `DualSenseBridge.exe ctl easy preset fps --triggers 85 --haptics 75`, `ctl overlay-url --layout strip --theme glass`, `ctl doctor --markdown`.
   - В блоке **«Мои игры и DualSense-моды»** найдены игры из установленных лаунчеров (или добавлена локальная папка через `📁 Папки игр`); кнопка **`🛋️ Управление с дивана`** по умолчанию находится в состоянии `(выкл)` и открывает шпаргалку комбинаций до включения `P10`/`P11`.
-- [ ] **Режим `🛠️ Pro` (`/?mode=pro`) → Вкладка 1 («Контроллер и Связь»):** проверен `Multi-Controller Hub (P1–P4)`, `Power Guardian & Mute Deck (F3/F4)` и чистый ACL-разрыв Bluetooth (`IOCTL_BTH_DISCONNECT_DEVICE`, без удаления сопряжения).
-- [ ] **Pro → Вкладка 2 («Trigger Lab» `F2` + `FEAT-04`):** проверены пресеты `heavy_rifle` / `returnal_dual_stage`, 10-зонный `<canvas>`, рецепты `DSB1:`, release-gated ADS `L2→R2` (`r2 < 16`) и `/overlay`.
-- [ ] **Pro → Вкладка 3 («Аудио-хаптика Live» `F1`/`F7`/`T2`/`T4`/`P1`/`P2`):** тест каналов `VCM L / R / Both` и `USB Speaker L / R` ощущается физически; при запуске не-нативной игры `P1`/`P2` автоматически запускает `F7` Per-Process Loopback (без реакции на звук Discord/браузера) и ставит на паузу при выходе на рабочий стол.
-- [ ] **Pro → Вкладка 9 → Controller Health Lab (`F5`):** статус `IMU 0x05: Активна`, снят 36-секторный тест круговой ошибки стиков и сохранён Zero-PII паспорт.
-- [ ] **Pro → Вкладка 4 («Racing Telemetry» / `F6` DSU) и Вкладки 5–6 («Игры» / «Mod Hub»):** при запуске гоночного симулятора / эмулятора `P3` открывает нужный порт, а Mod Hub синхронизируется с GitHub, проверяет здоровье установленных модов после патчей и поддерживает NexusMods Drag-and-Drop `.zip`.
+- [ ] **Режим `🛠️ Pro` (`/?mode=pro`) → Вкладка 1 («Контроллер и Связь»):** проверен `Multi-Controller Hub (P1–P4)`, `Power Guardian & Mute Deck (F3/F4)`, реакция на сон/пробуждение (`Win32PowerEventsWatcher`) и чистый ACL-разрыв Bluetooth (`IOCTL_BTH_DISCONNECT_DEVICE`, без удаления сопряжения).
+- [ ] **Pro → Вкладка 2 («Trigger Lab» `F2` + `FEAT-04`):** проверены пресеты `heavy_rifle` / `returnal_dual_stage`, 10-зонный `<canvas>` (с undo/шаблонами), рецепты `DSB1:`, release-gated ADS `L2→R2` (`r2 < 16`) и **OBS `/overlay` v2** (`strip`/`glass`/`minimal`).
+- [ ] **Pro → Вкладка 3 («Аудио-хаптика Live» `F1`/`F7`/`T2`/`T4`/`P1`/`P2`):** тест каналов `VCM L / R / Both` и `USB Speaker L / R` ощущается физически; проверены маршрутизация 3.5 мм наушников, живые осциллографы **VCM / A2T**, gear-safe `A2T` (`release_safe_gate=True`) и Win11 `F7` Per-Process Loopback (`include_tree` / `exclude_tree` с автооткатом при `E_ACCESSDENIED`).
+- [ ] **Pro → Вкладка 9 → System Doctor (14 проверок) и Controller Health Lab (`F5`):** проверен Zero-PII экспорт отчёта Doctor (JSON/Markdown) и безопасные действия; в Health Lab статус `IMU 0x05: Активна`, снят 36-секторный тест круговой ошибки стиков и сохранён Zero-PII паспорт.
+- [ ] **Pro → Вкладка 4 («Racing Telemetry» / 4-Slot `F6` DSU) и Вкладки 5–6 («Игры» / «Mod Hub»):** при запуске гоночного симулятора / эмулятора `P3` открывает нужный порт, а Mod Hub синхронизируется с GitHub, проверяет здоровье установленных модов после патчей, обновляет атомарно (download-first с защитой NTFS junction) и поддерживает NexusMods Dropzone `.zip`.
 
 ---
 
@@ -164,7 +165,7 @@ py run.py probe-hid
    python -m pip install --upgrade pip
    python -m pip install -e ".[dev,build]"
    ```
-3. Полная проверка качества (совпадает с CI — **1 317 тестов**, `>= 95%` branch+stmt coverage, **154** Python-файла, **12/12** JS-модулей, **0** находок Semgrep):
+3. Полная проверка качества (совпадает с CI — **1 508 тестов**, `>= 95%` branch+stmt coverage, **184** Python-файла, **16/16** JS-модулей, **0** находок Semgrep + `.semgrep/dualsense_invariants.yml`, `pip-audit` по `requirements.lock` и **0** runtime-циклов импорта):
    ```powershell
    python run.py --version
    python run.py doctor --json
