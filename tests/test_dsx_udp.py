@@ -254,7 +254,7 @@ class TestDsxWireProtocolOracle:
         assert snap["output"]["right_trigger"]["mode"] == "weapon"
         last_wire = mock.sent_reports[-1].raw_bytes
         assert last_wire[11] == TriggerOpcode.WEAPON
-        assert (last_wire[1] & 0x03) == 0x03 and (last_wire[39] & 0x04) == 0x04
+        assert (last_wire[1] & 0x03) == 0x02 and (last_wire[39] & 0x04) == 0x04
 
         # C# PascalCase + RumbleUpdate(0, 0) stops spinning motors + blocked 0xFE in mixed batch
         pascal_raw = encode_dsx_wire(
@@ -272,7 +272,12 @@ class TestDsxWireProtocolOracle:
         assert "0xFE" in res2.errors[0]
         assert engine.get_snapshot()["output"]["motor_left"] == 0
         stop_wire = mock.sent_reports[-1].raw_bytes
-        assert (stop_wire[1] & 0x03) == 0x03 and stop_wire[3] == 0 and stop_wire[4] == 0
+        assert (
+            (stop_wire[1] & 0x03) == 0x00
+            and (stop_wire[39] & 0x04) == 0x00
+            and stop_wire[3] == 0
+            and stop_wire[4] == 0
+        )
 
         # Type 7 ResetToUserSettings clears MOD_UDP immediately
         res_rst = process_dsx_packet(

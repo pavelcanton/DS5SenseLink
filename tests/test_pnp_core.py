@@ -363,10 +363,13 @@ def test_task2_device_arrival_watcher_fail_closed_and_no_callback_unregister() -
     events: list[str] = []
     watcher = DeviceArrivalWatcher(_platform="win32", _cfgmgr32_loader=_FakeCfgMgr)
 
+    in_cb_unreg: list[int] = []
+
     def _on_ev(kind: str) -> None:
         events.append(kind)
         # Re-entrant stop() inside callback MUST NOT call CM_Unregister_Notification!
         watcher.stop()
+        in_cb_unreg.extend(unregistered)
 
     assert watcher.start(_on_ev) is True
     assert cb_sizes == [416, 416]
@@ -376,7 +379,7 @@ def test_task2_device_arrival_watcher_fail_closed_and_no_callback_unregister() -
     assert callable(cb_fn)
     cb_fn(101, ctx_tag, 0, 0, 0)  # CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL
     assert events == ["hid_arrival"]
-    assert unregistered == []  # Deadlock guard: never unregistered inside callback!
+    assert in_cb_unreg == []  # Deadlock guard: never unregistered inside callback!
 
     watcher.stop()
     assert sorted(unregistered) == [101, 102]
@@ -1420,10 +1423,15 @@ def test_judge_fixes_device_arrival_watcher_races_and_win32_enum_branches(
     seen: list[str] = []
     in_cb_start_result: list[bool] = []
 
+    in_cb_live: list[int] = []
+    in_cb_pinned: list[bool] = []
+
     def _cb1(ev: str) -> None:
         seen.append(ev)
         w.stop()
         in_cb_start_result.append(w.start(lambda _e: None))
+        in_cb_live.extend(live_handles)
+        in_cb_pinned.append(first_cb_ref in w._pinned_cbs.values())
 
     assert w.start(_cb1) is True
     assert live_handles == [101, 102]
@@ -1431,11 +1439,11 @@ def test_judge_fixes_device_arrival_watcher_races_and_win32_enum_branches(
     # Simulate CM notification firing on callback thread
     w._on_cm_notify(101, we._CM_TAG_HID, we._CM_NOTIFY_ACTION_ARRIVAL, None, 0)
     assert seen == ["hid_arrival"] and in_cb_start_result == [False]
-    # Deferred stop kept handles registered AND old cb_ref still pinned!
-    assert live_handles == [101, 102] and first_cb_ref in w._pinned_cbs.values()
+    # Inside callback, deferred stop kept handles registered AND old cb_ref still pinned!
+    assert in_cb_live == [101, 102] and in_cb_pinned == [True]
     # Callback while stopped returns 0 immediately
     assert w._on_cm_notify(101, we._CM_TAG_HID, we._CM_NOTIFY_ACTION_REMOVAL, None, 0) == 0
-    # Restart off-callback unregisters stale [101, 102], drops old cb_ref, registers [103, 104]
+    # Restart off-callback completes deferred unregister [101, 102], drops old cb_ref, registers
     seen2: list[str] = []
     assert w.start(seen2.append) is True
     assert unregistered == [101, 102] and live_handles == [103, 104]
@@ -1546,10 +1554,12 @@ def test_judge_fixes_device_arrival_watcher_races_and_win32_enum_branches(
     assert we._map_cm_event(we._CM_TAG_HID, we._CM_NOTIFY_ACTION_REMOVAL) == "hid_removal"
 
     # _bind_cfgmgr32 missing WinDLL + _scan_usb_interface_markers / probe_ds5_dongle_status errors
+    we._bind_cfgmgr32.cache_clear()
     monkeypatch.setattr(ctypes, "WinDLL", None, raising=False)
     with pytest.raises(OSError, match="WinDLL"):
         we._bind_cfgmgr32()
     monkeypatch.undo()
+    we._bind_cfgmgr32.cache_clear()
 
     monkeypatch.setattr(sys, "platform", "linux")
     assert we._scan_usb_interface_markers() == ()

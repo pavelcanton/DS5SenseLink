@@ -19,6 +19,9 @@ from dualsense_bridge.protocol.constants import (
     BT_OUTPUT_REPORT_SIZES,
     FEATURE_REPORT_CALIBRATION_ID,
     FEATURE_REPORT_CALIBRATION_SIZE,
+    FEATURE_REPORT_DS5_DONGLE_CONFIG_ID,
+    FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID,
+    FEATURE_REPORT_DS5_DONGLE_VERSION_ID,
     FEATURE_REPORT_FIRMWARE_ID,
     FEATURE_REPORT_FIRMWARE_SIZE,
     FEATURE_REPORT_PAIRING_ID,
@@ -75,9 +78,6 @@ from dualsense_bridge.transport._win32_session import (
 from dualsense_bridge.transport.base import DeviceInfo
 
 _HID_INPUT_RING_BUFFERS = 2
-_DS5_DONGLE_CONFIG_ID = 0xF7
-_DS5_DONGLE_VERSION_ID = 0xF8
-_DS5_DONGLE_TELEMETRY_ID = 0xF9
 _DS5_DONGLE_POLL_INTERVAL_S = 1.0
 
 logger = logging.getLogger(__name__)
@@ -207,6 +207,7 @@ class Win32HidTransport:
             if self._session is session:
                 self._session = None
                 self._raw_imu_calibration = None
+                self._ds5_dongle = DS5DongleSnapshot()
             if self._opening_session is session:
                 self._opening_session = None
             if not session.is_fully_reaped() and session not in self._retiring_sessions:
@@ -304,34 +305,50 @@ class Win32HidTransport:
             raise OSError("DualSense HID device disconnected during open")
         return _verify_feature_bytes(data, report_id, min_len, is_bt=is_bt)
 
+    def _read_dongle_feature_if_supported(
+        self, session: _HidSession, report_id: int, *, feat_cap: int
+    ) -> tuple[bool, bytes | None]:
+        if not supports_feature_report_id(session.handle, session.hid, report_id):
+            return False, None
+        raw = self._get_open_feature_report(
+            session, report_id, 2, feat_cap=feat_cap, is_bt=False
+        )
+        return True, raw
+
     def _probe_open_ds5_dongle(
         self, session: _HidSession, *, feat_cap: int, is_bt: bool
     ) -> DS5DongleSnapshot:
-        """Read-only DS5Dongle 0xF8/0xF7/0xF9 probe gated strictly by HidP_GetValueCaps(0xF8)."""
-        if is_bt or not supports_feature_report_id(
-            session.handle, session.hid, _DS5_DONGLE_VERSION_ID
-        ):
-            return DS5DongleSnapshot(detected=False, feature_0xf8_supported=False)
-        raw_f8 = self._get_open_feature_report(
-            session, _DS5_DONGLE_VERSION_ID, 2, feat_cap=feat_cap, is_bt=False
+        """Read-only DS5Dongle 0xF8/0xF7/0xF9 probe gated per-ID via HidP_GetValueCaps."""
+        if is_bt:
+            return DS5DongleSnapshot()
+        sup_f8, raw_f8 = self._read_dongle_feature_if_supported(
+            session, FEATURE_REPORT_DS5_DONGLE_VERSION_ID, feat_cap=feat_cap
         )
+        sup_f7, raw_f7 = self._read_dongle_feature_if_supported(
+            session, FEATURE_REPORT_DS5_DONGLE_CONFIG_ID, feat_cap=feat_cap
+        )
+        sup_f9, raw_f9 = self._read_dongle_feature_if_supported(
+            session, FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID, feat_cap=feat_cap
+        )
+        if not (sup_f8 or sup_f7 or sup_f9):
+            return DS5DongleSnapshot()
         fw = _parse_dongle_version_bytes(raw_f8) if raw_f8 is not None else ""
-        raw_f7 = self._get_open_feature_report(
-            session, _DS5_DONGLE_CONFIG_ID, 2, feat_cap=feat_cap, is_bt=False
-        )
         cfg = _parse_dongle_config_bytes(raw_f7) if raw_f7 is not None else {}
-        raw_f9 = self._get_open_feature_report(
-            session, _DS5_DONGLE_TELEMETRY_ID, 3, feat_cap=feat_cap, is_bt=False
-        )
         tel = _parse_dongle_telemetry_bytes(raw_f9) if raw_f9 is not None else None
+        detected = bool(fw) or (cfg.get("config_version") is not None) or (tel is not None)
         rssi, mic_act, spk_act = tel if tel is not None else (None, False, False)
-        warns = _compute_dongle_warnings(
-            fw=fw, rssi=rssi, lock_vol=cfg.get("lock_volume"),
-            trig_red=cfg.get("trigger_reduce"), mic_sel=cfg.get("mic_select"),
-            spk_sel=cfg.get("speaker_select"),
+        warns = (
+            _compute_dongle_warnings(
+                fw=fw, rssi=rssi, lock_vol=cfg.get("lock_volume"),
+                trig_red=cfg.get("trigger_reduce"), mic_sel=cfg.get("mic_select"),
+                spk_sel=cfg.get("speaker_select"),
+            )
+            if detected
+            else ()
         )
         return DS5DongleSnapshot(
-            detected=True, feature_0xf8_supported=True, firmware_version=fw,
+            detected=detected, feature_0xf8_supported=sup_f8, feature_0xf7_supported=sup_f7,
+            feature_0xf9_supported=sup_f9, firmware_version=fw,
             config_version=cfg.get("config_version"), rssi_dbm=rssi,
             lock_volume=cfg.get("lock_volume"), trigger_reduce=cfg.get("trigger_reduce"),
             mic_select=cfg.get("mic_select"), speaker_select=cfg.get("speaker_select"),
@@ -357,30 +374,37 @@ class Win32HidTransport:
         ts = self._coerce_poll_now(now)
         with self._state_lock:
             cur = self._ds5_dongle
-            if not cur.feature_0xf8_supported or not self._is_session_usable_locked(self._session):
+            session = self._session
+            if (
+                not cur.detected
+                or not cur.feature_0xf9_supported
+                or not self._is_session_usable_locked(session)
+                or session is None
+            ):
                 return cur
             if (ts - self._last_dongle_poll_ts) < _DS5_DONGLE_POLL_INTERVAL_S:
                 return cur
             self._last_dongle_poll_ts = ts
-        raw_f9 = self._get_feature_report_overlapped(_DS5_DONGLE_TELEMETRY_ID, 3)
+        raw_f9 = self._get_feature_report_overlapped(FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID, 2)
         tel = _parse_dongle_telemetry_bytes(raw_f9) if raw_f9 is not None else None
         if tel is None:
             return self.ds5_dongle_snapshot
         rssi, mic_act, spk_act = tel
         with self._state_lock:
             cur = self._ds5_dongle
-            if not cur.feature_0xf8_supported:
+            if (
+                self._session is not session
+                or not self._is_session_usable_locked(session)
+                or not cur.detected
+                or not cur.feature_0xf9_supported
+            ):
                 return cur
             warns = _compute_dongle_warnings(
                 fw=cur.firmware_version, rssi=rssi, lock_vol=cur.lock_volume,
                 trig_red=cur.trigger_reduce, mic_sel=cur.mic_select, spk_sel=cur.speaker_select,
             )
-            self._ds5_dongle = DS5DongleSnapshot(
-                detected=True, feature_0xf8_supported=True,
-                firmware_version=cur.firmware_version, config_version=cur.config_version,
-                rssi_dbm=rssi, lock_volume=cur.lock_volume, trigger_reduce=cur.trigger_reduce,
-                mic_select=cur.mic_select, speaker_select=cur.speaker_select,
-                mic_active=mic_act, speaker_active=spk_act, warnings=warns,
+            self._ds5_dongle = replace(
+                cur, rssi_dbm=rssi, mic_active=mic_act, speaker_active=spk_act, warnings=warns
             )
             return self._ds5_dongle
 

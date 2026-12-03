@@ -750,8 +750,8 @@ class TestOutputReportsIndependentSpec:
         assert bt[74:78] == _oracle_u32_le(_oracle_bt_hidp_crc32(0xA2, bt[:74]))
 
         # Verify EVERY byte offset against Linux hid-playstation.c dualsense_output_report_common
-        # valid_flag0 at USB[1] / BT[3]: all 8 bits active in this command
-        assert usb[1] == 0xFF and bt[3] == 0xFF
+        # valid_flag0 at USB[1] / BT[3]: v2 rumble sets HAPTICS_SELECT(0x02) without legacy 0x01
+        assert usb[1] == 0xFE and bt[3] == 0xFE
         # valid_flag1 at USB[2] / BT[4]: MUTE(0x01)|LIGHTBAR(0x04)|PLAYER(0x10)|MPR(0x40)|AC2(0x80)
         expected_f1 = 0x01 | 0x04 | 0x10 | 0x40 | 0x80
         assert usb[2] == expected_f1 and bt[4] == expected_f1
@@ -797,7 +797,8 @@ class TestOutputReportsIndependentSpec:
         empty = build_usb_output_report(OutputCommand())
         assert empty[0] == 0x02 and empty[1:] == bytes(47)
 
-        # Rumble guard: HAPTICS_SELECT (0x02) NEVER set without COMPATIBLE_VIBRATION (0x01)
+        # Rumble guard: v2 (0x02 + flag2:0x04) vs legacy v1 (0x03) are mutually exclusive;
+        # idle motors (0, 0) with preserve_audio_haptics != False clear rumble to restore audio.
         for preserve, expect_v2 in ((None, True), (True, True), (False, False)):
             for m_l, m_r, en in ((100, 0, False), (0, 50, False), (0, 0, True)):
                 raw = build_usb_output_report(
@@ -808,8 +809,15 @@ class TestOutputReportsIndependentSpec:
                         preserve_audio_haptics=preserve,
                     )
                 )
-                assert (raw[1] & 0x03) == 0x03
-                assert bool(raw[39] & 0x04) is expect_v2
+                if expect_v2 and m_l == 0 and m_r == 0:
+                    assert (raw[1] & 0x03) == 0x00
+                    assert (raw[39] & 0x04) == 0x00
+                elif expect_v2:
+                    assert (raw[1] & 0x03) == 0x02
+                    assert (raw[39] & 0x04) == 0x04
+                else:
+                    assert (raw[1] & 0x03) == 0x03
+                    assert (raw[39] & 0x04) == 0x00
                 assert raw[3] == m_r and raw[4] == m_l
 
         # Smooth player LED transition (instant=False) clears bit 0x20; sets valid_flag2 |= 0x01
@@ -970,7 +978,7 @@ class TestOutputReportsIndependentSpec:
             build_bt_output_report(cmd, report_id=0x36, speaker_opus_200b=bytes(199))
         with pytest.raises(ValueError, match="200 bytes"):
             build_bt_output_report(cmd, report_id=0x36, headset_opus_200b=bytes(201))
-        with pytest.raises(ValueError, match="capacity"):
+        with pytest.raises(ValueError, match="0x32"):
             build_bt_output_report(cmd, report_id=0x31, haptics_tlv_64b=hap)
         with pytest.raises(ValueError, match="capacity"):
             build_bt_output_report(
@@ -1115,33 +1123,21 @@ class TestOutputReportsIndependentSpec:
         opus_hs = bytes([0x3C] * 200)
         assert type(sync) is bytes
 
-        # M8 & §4.7: 0x31 with audio_sync alone (include_state=False -> sized 0x91 0x07)
-        r31_sync = build_bt_output_report(
-            cmd, seq=5, report_id=0x31, audio_sync=sync, include_state=False
-        )
-        assert type(r31_sync) is bytes and len(r31_sync) == 78
-        assert r31_sync[0] == 0x31 and r31_sync[1] == 0x50
-        assert r31_sync[2:4] == bytes([0x91, 0x07]) and r31_sync[4:11] == sync
-        assert r31_sync[11:74] == bytes(63)
-        assert r31_sync[74:78] == _oracle_u32_le(_oracle_bt_hidp_crc32(0xA2, r31_sync[:74]))
-
-        # §4.7: 0x31 haptics-only (include_state=False -> 2+66=68B <= 74B)
-        r31_hap = build_bt_output_report(
-            cmd, seq=6, report_id=0x31, haptics_tlv_64b=hap, include_state=False
-        )
-        assert len(r31_hap) == 78 and r31_hap[2:4] == bytes([0x92, 0x40])
-        assert r31_hap[4:68] == hap and r31_hap[68:74] == bytes(6)
-        assert r31_hap[74:78] == _oracle_u32_le(_oracle_bt_hidp_crc32(0xA2, r31_hap[:74]))
-
-        # M8 & §4.7: 0x31 overflows for audio_sync+state (76B>74B) and opus alone (204B>74B)
-        with pytest.raises(ValueError, match="capacity"):
-            build_bt_output_report(cmd, report_id=0x31, audio_sync=sync, include_state=True)
+        # PROTO-010: BT 0x31 is state-only and rejects all sized audio/haptics/sync TLVs
         for inc in (False, True):
-            with pytest.raises(ValueError, match="capacity"):
+            with pytest.raises(ValueError, match="0x32"):
+                build_bt_output_report(
+                    cmd, seq=5, report_id=0x31, audio_sync=sync, include_state=inc
+                )
+            with pytest.raises(ValueError, match="0x32"):
+                build_bt_output_report(
+                    cmd, seq=6, report_id=0x31, haptics_tlv_64b=hap, include_state=inc
+                )
+            with pytest.raises(ValueError, match="0x32"):
                 build_bt_output_report(
                     cmd, report_id=0x31, speaker_opus_200b=opus_spk, include_state=inc
                 )
-            with pytest.raises(ValueError, match="capacity"):
+            with pytest.raises(ValueError, match="0x32"):
                 build_bt_output_report(
                     cmd, report_id=0x31, headset_opus_200b=opus_hs, include_state=inc
                 )
@@ -2654,8 +2650,11 @@ class TestWave1ProtocolHardeningRegressions:
         bt32 = build_bt_output_report(cmd, seq=3, report_id=0x32, include_state=True)
         assert bt32[5] & int(ValidFlag1.HAPTIC_LPF)
         assert bt32[43] == 0x01
+        default_usb = build_usb_output_report(OutputCommand())
+        assert (default_usb[2] & int(ValidFlag1.HAPTIC_LPF)) == 0 and default_usb[40] == 0x00
         off_usb = build_usb_output_report(OutputCommand(haptic_lpf=False))
-        assert (off_usb[2] & int(ValidFlag1.HAPTIC_LPF)) == 0 and off_usb[40] == 0x00
+        assert (off_usb[2] & int(ValidFlag1.HAPTIC_LPF)) == int(ValidFlag1.HAPTIC_LPF)
+        assert off_usb[40] == 0x00
         with pytest.raises(TypeError, match="haptic_lpf"):
             OutputCommand(haptic_lpf=cast(Any, 1))
 
@@ -2871,13 +2870,13 @@ class TestV064ProtocolAdditions:
         assert edge.bdm_revision == "DualSense Edge"
         assert edge.is_edge is True
         assert edge.player_led_layout == "full"
-        assert edge.supports_improved_rumble is False
-        assert edge.firmware_advisory is not None
-        assert "PlayStation Accessories" in edge.firmware_advisory
+        assert edge.supports_improved_rumble is True
+        assert edge.firmware_advisory is None
         assert decode_board_revision(0x0300, DUALSENSE_PID, 0x0224).supports_improved_rumble is True
-        assert (
-            decode_board_revision(0x0300, DUALSENSE_PID, 0x0223).supports_improved_rumble is False
-        )
+        old_std = decode_board_revision(0x0300, DUALSENSE_PID, 0x0223)
+        assert old_std.supports_improved_rumble is False
+        assert old_std.firmware_advisory is not None
+        assert "PlayStation Accessories" in old_std.firmware_advisory
         assert edge.to_public_dict()["bdm_revision"] == "DualSense Edge"
         with pytest.raises(TypeError):
             decode_board_revision(cast(Any, True), DUALSENSE_PID)
