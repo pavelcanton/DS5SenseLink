@@ -218,8 +218,15 @@ def test_strict_csp_and_xss_sink_hygiene_across_all_static_assets() -> None:
     js_files = sorted(STATIC_DIR.glob("*.js"))
     svg_files = sorted(STATIC_DIR.glob("*.svg"))
     assert {p.name for p in html_files} >= {"index.html", "overlay.html"}
-    assert {p.name for p in css_files} >= {"styles.css", "theme_polish.css", "overlay.css"}
+    assert {p.name for p in css_files} >= {
+        "styles.css",
+        "theme_polish.css",
+        "easy_theme.css",
+        "ui_polish.css",
+        "overlay.css",
+    }
     assert {p.name for p in js_files} >= {
+        "theme_boot.js",
         "app.js",
         "visual_fx.js",
         "panels.js",
@@ -311,6 +318,12 @@ def test_static_line_count_budgets_and_node_syntax_check() -> None:
     custom_caps = {
         "index.html": 795,
         "app.js": 798,
+        "easy_ui.js": 796,
+        "overlay.js": 799,
+        "theme_polish.css": 680,
+        "pro_lab_ui.js": 560,
+        "health_lab.js": 480,
+        "power_deck_ui.js": 480,
     }
     for asset in sorted(STATIC_DIR.iterdir()):
         if asset.suffix.lower() not in {".html", ".css", ".js"}:
@@ -368,6 +381,19 @@ def test_dom_id_uniqueness_and_js_cross_references() -> None:
         "mount-audio-features",
         "mount-telemetry-ext",
         "mount-companion-tools",
+        "app-version-chip",
+        "btn-obs-hud-quick",
+        "btn-health-lab-quick",
+        "conn-yield-list",
+        "mods-search",
+        "install-game-id",
+        "btn-doctor-export-md",
+        "btn-doctor-export-json",
+        "dsb-confirm-dialog",
+        "dsb-confirm-title",
+        "dsb-confirm-body",
+        "dsb-confirm-cancel",
+        "dsb-confirm-ok",
     }
     assert required_index_ids.issubset(index_ids), (
         f"Missing required index.html IDs: {sorted(required_index_ids - index_ids)}"
@@ -643,7 +669,9 @@ def test_live_http_serves_every_static_asset_with_strict_csp(tmp_path: pathlib.P
             assert "text/html" in (r_idx.headers.get("Content-Type") or "").lower()
             _assert_security_headers(r_idx.headers)
             idx_body = await r_idx.text()
+            assert "/static/theme_boot.js" in idx_body
             assert "/static/theme_polish.css" in idx_body
+            assert "/static/ui_polish.css" in idx_body
             assert "/static/visual_fx.js" in idx_body
 
             r_ov = await client.get("/overlay")

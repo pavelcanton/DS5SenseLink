@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
   <title>DualSense Bridge — OBS Streamer HUD Overlay</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/overlay.css">
@@ -37,7 +38,7 @@
       <div id="ov-col-main" class="hud-col">
         <section id="ov-sec-triggers" class="hud-section" aria-label="Adaptive Triggers">
           <div class="sec-head">
-            <span class="sec-label">TRIGGERS L2 / R2</span>
+            <span id="ov-lbl-triggers" class="sec-label">TRIGGERS L2 / R2</span>
             <span id="ov-trig-fb" class="sec-mono">L2 0x00 · R2 0x00</span>
           </div>
           <div class="trig-bars">
@@ -57,7 +58,7 @@
 
         <section id="ov-sec-haptics" class="hud-section" aria-label="VCM Haptics">
           <div class="sec-head">
-            <span class="sec-label">VCM HAPTICS</span>
+            <span id="ov-lbl-haptics" class="sec-label">VCM HAPTICS</span>
             <span id="ov-hap-mode" class="sec-mono">IDLE</span>
           </div>
           <div class="trig-bars">
@@ -77,7 +78,7 @@
 
       <section id="ov-sec-gyro" class="hud-section hud-gyro-sec" aria-label="Gyroscope Tilt">
         <div class="sec-head">
-          <span class="sec-label">GYRO / TILT</span>
+          <span id="ov-lbl-gyro" class="sec-label">GYRO / TILT</span>
           <span id="ov-gyro-val" class="sec-mono">0, 0, 0</span>
         </div>
         <canvas id="ov-gyro-canvas" class="ov-gyro-canvas" width="110" height="110" role="img" aria-label="Gyroscope tilt indicator"></canvas>

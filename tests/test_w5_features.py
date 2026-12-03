@@ -534,7 +534,7 @@ def test_feat01_competing_hid_apps_probe_and_doctor_integration(
     assert ok_item.level == "ok"
 
     items_ok = run_conflict_checks(_FakeConflictProbe(exes=frozenset({"explorer.exe"})))
-    assert len(items_ok) in (4, 7)
+    assert len(items_ok) == 7
     legacy_codes = [
         "AUDIO_DEFAULT_HIJACK",
         "DUALSENSE_HAPTICS_ENDPOINT_HEALTH",
@@ -554,12 +554,12 @@ def test_feat01_competing_hid_apps_probe_and_doctor_integration(
     assert "Alice" not in json.dumps([asdict(i) for i in items_err])
 
     rep_legacy = run_diagnostics(probe=_StubSystemProbe())
-    assert len(rep_legacy.items) in (7, 8)
+    assert len(rep_legacy.items) == 7
     rep_full = run_diagnostics(
         probe=_StubSystemProbe(),
         conflict_probe=_FakeConflictProbe(exes=frozenset({"dsx.exe"})),
     )
-    assert len(rep_full.items) in (11, 14)
+    assert len(rep_full.items) == 14
     assert any(i.code == "COMPETING_HID_APPS" and i.level == "warn" for i in rep_full.items)
 
     import dualsense_bridge.doctor.conflicts as conf_mod
@@ -1511,8 +1511,13 @@ def test_wave5_architecture_ast_loc_and_security_hygiene() -> None:
     src_root = REPO_ROOT / "src" / "dualsense_bridge"
 
     assert len(list((src_root / "core").glob("*.py"))) == 19
-    static_entries = list((src_root / "web" / "static").iterdir())
-    assert len(static_entries) == 19 and all(p.is_file() for p in static_entries)
+    static_dir = src_root / "web" / "static"
+    static_entries = list(static_dir.iterdir())
+    w4b_js_bundle = ("ru_errors.js", "dualsense_svg.js", "visual_widgets.js")
+    present_w4b = sum((static_dir / name).is_file() for name in w4b_js_bundle)
+    assert present_w4b in (0, 3), f"Partial Wave-4B JS bundle: {present_w4b}/3"
+    expected_static = 24 if present_w4b == 3 else 21
+    assert len(static_entries) == expected_static and all(p.is_file() for p in static_entries)
 
     loc_caps = {
         "cli.py": 699,

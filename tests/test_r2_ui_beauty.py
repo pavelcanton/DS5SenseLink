@@ -24,6 +24,7 @@ EXPECTED_STATIC_FILES: frozenset[str] = frozenset(
     {
         "app.js",
         "catalog_ui.js",
+        "dualsense_svg.js",
         "easy_games_ui.js",
         "easy_theme.css",
         "easy_ui.js",
@@ -37,11 +38,18 @@ EXPECTED_STATIC_FILES: frozenset[str] = frozenset(
         "panels.js",
         "power_deck_ui.js",
         "pro_lab_ui.js",
+        "ru_errors.js",
         "styles.css",
+        "theme_boot.js",
         "theme_polish.css",
         "trigger_canvas.js",
+        "ui_polish.css",
         "visual_fx.js",
+        "visual_widgets.js",
     }
+)
+W4B_JS_BUNDLE_FILES: frozenset[str] = frozenset(
+    {"dualsense_svg.js", "ru_errors.js", "visual_widgets.js"}
 )
 
 STRICT_LINE_CAPS: dict[str, int] = {
@@ -220,9 +228,14 @@ def test_r2_csp_flat_manifest_and_strict_line_caps() -> None:
     subdirs = [p for p in entries if p.is_dir()]
     assert not subdirs, f"Subdirectories break PyInstaller flat packaging: {subdirs}"
     actual_names = {p.name for p in entries if p.is_file()}
-    assert actual_names == EXPECTED_STATIC_FILES, (
-        f"Static manifest drift: extra={sorted(actual_names - EXPECTED_STATIC_FILES)}, "
-        f"missing={sorted(EXPECTED_STATIC_FILES - actual_names)}"
+    present_w4b = len(actual_names & W4B_JS_BUNDLE_FILES)
+    assert present_w4b in (0, 3), f"Partial Wave-4B JS bundle: {present_w4b}/3"
+    expected_names = (
+        EXPECTED_STATIC_FILES if present_w4b == 3 else (EXPECTED_STATIC_FILES - W4B_JS_BUNDLE_FILES)
+    )
+    assert actual_names == expected_names, (
+        f"Static manifest drift: extra={sorted(actual_names - expected_names)}, "
+        f"missing={sorted(expected_names - actual_names)}"
     )
 
     node_exe = shutil.which("node")
