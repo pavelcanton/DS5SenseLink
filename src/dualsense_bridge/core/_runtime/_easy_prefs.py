@@ -100,6 +100,19 @@ def _extract_valid_exes(doc: dict[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(out))
 
 
+def _backup_corrupt_prefs_file(target: pathlib.Path) -> None:
+    """Snapshot a corrupt easy_prefs.json to easy_prefs.json.corrupt.bak before overwrite."""
+    if _fg.has_symlink_or_mount_ancestor(target) or _fg.is_symlink_or_reparse(target):
+        return
+    if not target.exists():
+        return
+    bak = target.with_name(f"{target.name}.corrupt.bak")
+    with contextlib.suppress(OSError, ValueError):
+        _fg.refuse_symlink_or_reparse(bak, label="corrupt backup file")
+        raw = _fg.read_bounded_regular_bytes(target, max_bytes=_MAX_PREFS_BYTES * 2)
+        _fg.atomic_write_bytes(bak, raw)
+
+
 class EasyPrefsStore:
     """Thread-safe atomic JSON preference store at default_catalogs_dir() / 'easy_prefs.json'."""
 
@@ -116,7 +129,7 @@ class EasyPrefsStore:
     def _lock(self) -> threading.Lock:
         return _lock_for_path(self.path)
 
-    def _read_doc_locked(self) -> dict[str, Any]:
+    def _read_doc_with_corrupt_locked(self) -> tuple[dict[str, Any], bool]:
         target = self.path
         try:
             if (
@@ -124,17 +137,24 @@ class EasyPrefsStore:
                 or _fg.has_symlink_or_mount_ancestor(target)
                 or _fg.is_symlink_or_reparse(target)
             ):
-                return {}
+                return {}, False
             raw = _fg.read_bounded_regular_text(target, max_bytes=_MAX_PREFS_BYTES)
             parsed = _fg.loads_strict_json(raw, max_depth=8)
-            return dict(parsed) if isinstance(parsed, dict) else {}
+            if isinstance(parsed, dict):
+                return dict(parsed), False
+            return {}, True
         except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-            return {}
+            return {}, True
 
-    def _write_doc_locked(self, doc: dict[str, Any]) -> None:
+    def _read_doc_locked(self) -> dict[str, Any]:
+        return self._read_doc_with_corrupt_locked()[0]
+
+    def _write_doc_locked(self, doc: dict[str, Any], *, is_corrupt: bool = False) -> None:
         target = self.path
         if _fg.has_symlink_or_mount_ancestor(target) or _fg.is_symlink_or_reparse(target):
             raise OSError("Refusing to write easy_prefs.json through symlink or mount point")
+        if is_corrupt:
+            _backup_corrupt_prefs_file(target)
         _fg.atomic_write_text(target, json.dumps(doc, indent=2, sort_keys=True))
 
     def load(self) -> dict[str, Any]:
@@ -190,7 +210,7 @@ class EasyPrefsStore:
         if prev_eco_throttle is not None:
             _require_bool("prev_eco_throttle", prev_eco_throttle)
         with self._lock:
-            doc = self._read_doc_locked()
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
             doc["easy_mode"] = {
                 "preset": clean_preset,
                 "trigger_strength_pct": trig,
@@ -198,14 +218,14 @@ class EasyPrefsStore:
                 "auto_adapt": adapt,
                 "prev_eco_throttle": prev_eco_throttle,
             }
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
     def save_chords_enabled(self, enabled: bool) -> None:
         flag = _require_bool("enabled", enabled)
         with self._lock:
-            doc = self._read_doc_locked()
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
             doc["chords_enabled"] = flag
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
     def get_ignored_exes(self) -> tuple[str, ...]:
         with self._lock:
@@ -214,14 +234,14 @@ class EasyPrefsStore:
     def add_ignored_exe(self, exe: str) -> tuple[str, ...]:
         clean = _sanitize_exe_name(exe)
         with self._lock:
-            doc = self._read_doc_locked()
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
             cur = set(_extract_valid_exes(doc))
             if clean not in cur and len(cur) >= _MAX_IGNORED_EXES:
                 raise ValueError(f"ignored_exes cap reached ({_MAX_IGNORED_EXES})")
             cur.add(clean)
             ordered = tuple(sorted(cur))
             doc["ignored_exes"] = list(ordered)
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
             return ordered
 
     def remove_ignored_exe(self, exe: str) -> tuple[str, ...]:
@@ -230,19 +250,19 @@ class EasyPrefsStore:
             return ()
         clean = _sanitize_exe_name(exe)
         with self._lock:
-            doc = self._read_doc_locked()
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
             cur = set(_extract_valid_exes(doc))
             cur.discard(clean)
             ordered = tuple(sorted(cur))
             doc["ignored_exes"] = list(ordered)
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
             return ordered
 
     def clear_ignored_exes(self) -> None:
         with self._lock:
-            doc = self._read_doc_locked()
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
             doc["ignored_exes"] = []
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
     def get_direct_hid_yield_games(self) -> frozenset[str]:
         with self._lock:
@@ -256,9 +276,9 @@ class EasyPrefsStore:
                 with contextlib.suppress(ValueError):
                     cleaned.add(_sanitize_id(text))
         with self._lock:
-            doc = self._read_doc_locked()
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
             doc["direct_hid_yield_games"] = sorted(cleaned)[:_MAX_ID_ITEMS]
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
     def get_dismissed_mod_suggestions(self) -> frozenset[str]:
         with self._lock:
@@ -274,9 +294,9 @@ class EasyPrefsStore:
                 with contextlib.suppress(ValueError):
                     cleaned.add(_sanitize_id(text))
         with self._lock:
-            doc = self._read_doc_locked()
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
             doc["dismissed_mod_suggestions"] = sorted(cleaned)[:_MAX_ID_ITEMS]
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
 
 __all__ = ["EasyPrefsStore"]

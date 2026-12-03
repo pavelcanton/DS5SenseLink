@@ -126,6 +126,11 @@ class AudioTriggerConfig:
         object.__setattr__(
             self, "bt_max_hz", _require_float_in_range("bt_max_hz", self.bt_max_hz, 1.0, 10.0)
         )
+        if self.target == "l2" and self.require_ads_l2 and self.release_safe_gate:
+            raise ValueError(
+                "target='l2' cannot combine require_ads_l2=True with release_safe_gate=True "
+                "(use target='r2' or 'both', or disable release_safe_gate)"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -195,7 +200,9 @@ def _resolve_timestamp(now: float | None) -> float:
     return time.monotonic() if ts is None else ts
 
 
-def _build_official_trigger_command(cfg: AudioTriggerConfig) -> OutputCommand:
+def _build_official_trigger_command(
+    cfg: AudioTriggerConfig, *, skip_left: bool = False
+) -> OutputCommand:
     if cfg.effect_style == "recoil_kick":
         effect = TriggerEffect(mode="weapon", position=2, end_position=6, strength=cfg.strength)
     elif cfg.effect_style == "vibration_burst":
@@ -206,7 +213,7 @@ def _build_official_trigger_command(cfg: AudioTriggerConfig) -> OutputCommand:
         effect = TriggerEffect(mode="feedback", position=3, strength=cfg.strength)
     effect.encode(allow_unofficial=False)
     return OutputCommand(
-        left_trigger=effect if cfg.target in ("l2", "both") else None,
+        left_trigger=effect if (cfg.target in ("l2", "both") and not skip_left) else None,
         right_trigger=effect if cfg.target in ("r2", "both") else None,
         allow_unofficial_triggers=False,
     )
@@ -379,7 +386,7 @@ class AudioToTriggerEngine:
     def _is_gear_gated(cfg: AudioTriggerConfig, l2: int, r2: int) -> bool:
         if not cfg.release_safe_gate:
             return False
-        if cfg.target == "r2":
+        if cfg.target == "r2" or (cfg.target == "both" and cfg.require_ads_l2):
             return r2 >= _TRIGGER_PULL_GATE
         if cfg.target == "l2":
             return l2 >= _TRIGGER_PULL_GATE
@@ -423,7 +430,10 @@ class AudioToTriggerEngine:
                 return None, 0.0, self._status_locked(connection_mode=conn, ts=ts)
             if not self._check_fire_allowed_locked(cfg, conn, ts):
                 return None, 0.0, self._status_locked(connection_mode=conn, ts=ts)
-            cmd = _build_official_trigger_command(cfg)
+            skip_l2 = (
+                cfg.target == "both" and cfg.release_safe_gate and clean_l2 >= _TRIGGER_PULL_GATE
+            )
+            cmd = _build_official_trigger_command(cfg, skip_left=skip_l2)
             self._last_pulse_ts = ts
             self._active_until = ts + pulse_s
             self._pulse_timestamps.append(ts)

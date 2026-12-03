@@ -195,9 +195,10 @@ class DefaultAudioHijackWatcher:
         self._platform = sys.platform if _platform is None else _platform
         self._ole32 = _ole32_loader or _wc._load_ole32
         self._res, self._rel = _vtable_resolver or _wc._vtable_func, _releaser or _wc.com_release
-        ev = threading.Event
-        self._lock, self._cb_tids, self._started_ok = threading.Lock(), set[int](), False
-        self._stop_evt, self._ready_evt, self.changed_event = ev(), ev(), ev()
+        self._lock, self._cb_tids = threading.Lock(), set[int]()
+        self._started_ok = self._stop_requested = False
+        self._stop_evt: threading.Event | None = None
+        self.changed_event = threading.Event()
         self._thread: threading.Thread | None = None
     def _dispatch(self, kind: str, on_change: Callable[[str], None] | None) -> None:
         with self._lock:
@@ -209,25 +210,39 @@ class DefaultAudioHijackWatcher:
         finally:
             with self._lock:
                 self._cb_tids.discard(tid)
-    def _run_thread(self, on_change: Callable[[str], None] | None) -> None:
+    def _set_session_started(self, stop_evt: threading.Event, ok: bool) -> None:
+        with self._lock:
+            if self._stop_evt is stop_evt:
+                self._started_ok = ok
+    def _run_thread(
+        self,
+        on_change: Callable[[str], None] | None,
+        stop_evt: threading.Event,
+        ready_evt: threading.Event,
+        result: list[bool],
+    ) -> None:
         cli = _ImmNotifyComObj(lambda k: self._dispatch(k, on_change))
         with contextlib.ExitStack() as st:
             st.callback(cli.release)
             st.callback(setattr, cli, "_active", False)
             enum_ptr, registered = 0, False
             try:
-                ole32 = self._ole32()
-                if not _wc._hr_failed(int(ole32.CoInitializeEx(None, _wc.COINIT_MULTITHREADED))):
-                    st.callback(_wc._co_uninit_if_same_thread, ole32, None, "HijackWatcher")
-                st.callback(self._rel, enum_ptr := _wc._create_device_enumerator(ole32))
-                hr = int(self._res(enum_ptr, 6, _L, _VP)(enum_ptr, cli.com_ptr))
-                registered = self._started_ok = not _wc._hr_failed(hr)
+                if not stop_evt.is_set():
+                    ole32 = self._ole32()
+                    co_hr = int(ole32.CoInitializeEx(None, _wc.COINIT_MULTITHREADED))
+                    if not _wc._hr_failed(co_hr):
+                        st.callback(_wc._co_uninit_if_same_thread, ole32, None, "HijackWatcher")
+                    st.callback(self._rel, enum_ptr := _wc._create_device_enumerator(ole32))
+                    hr = int(self._res(enum_ptr, 6, _L, _VP)(enum_ptr, cli.com_ptr))
+                    registered = not _wc._hr_failed(hr)
+                    result[0] = registered and not stop_evt.is_set()
+                    self._set_session_started(stop_evt, result[0])
             except Exception as exc:
                 logger.debug("HijackWatcher failed: %s", _wc.sanitize_audio_error(exc))
             finally:
-                self._ready_evt.set()
+                ready_evt.set()
             if registered:
-                self._stop_evt.wait()
+                stop_evt.wait()
                 cli._active = False
                 with contextlib.suppress(Exception):
                     self._res(enum_ptr, 7, _L, _VP)(enum_ptr, cli.com_ptr)
@@ -235,20 +250,28 @@ class DefaultAudioHijackWatcher:
         if self._platform != "win32":
             return False
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._thread is not None and self._thread.is_alive() and not self._stop_requested:
                 return self._started_ok
-            self._stop_evt.clear()
-            self._ready_evt.clear()
-            self._started_ok = False
+            if self._stop_evt is not None:
+                self._stop_evt.set()
+            stop_evt, ready_evt = threading.Event(), threading.Event()
+            result = [False]
+            self._stop_evt, self._stop_requested, self._started_ok = stop_evt, False, False
             self._thread = th = threading.Thread(
-                target=self._run_thread, args=(on_change,), name="dsb-audio-hijack", daemon=True)
+                target=self._run_thread, args=(on_change, stop_evt, ready_evt, result),
+                name="dsb-audio-hijack", daemon=True)
         th.start()
-        self._ready_evt.wait(timeout=2.0)
-        return self._started_ok
+        ready_evt.wait(timeout=2.0)
+        with self._lock:
+            return bool(result[0] and not self._stop_requested and self._stop_evt is stop_evt)
     def stop(self) -> None:
         with self._lock:
+            self._stop_requested = True
+            self._started_ok = False
+            stop_evt, self._stop_evt = self._stop_evt, None
             th, in_cb = self._thread, (threading.get_ident() in self._cb_tids)
-            self._stop_evt.set()
+            if stop_evt is not None:
+                stop_evt.set()
             self._thread = self._thread if in_cb else None
         if th is not None and not in_cb and th.is_alive():
             th.join(timeout=2.0)
