@@ -575,6 +575,182 @@
     });
   }
 
+  // --- 7. SYSTEM DOCTOR COLLAPSIBLE OK, GUIDED ACTIONS & ZERO-PII EXPORT (T1-WIN-05, U1-16) ---
+  const DOCTOR_LEVELS = new Set(["ok", "warn", "error", "info"]);
+  const DOCTOR_CODE_ACTIONS = {
+    DUALSENSE_HAPTICS_MUTED: { action: "fix_dualsense_haptics_volume", label: "🔊 Поднять громкость DualSense" },
+    DUALSENSE_MIC_ZERO_VOLUME: { action: "fix_dualsense_mic_gain", label: "🎙 Включить микрофон DualSense" },
+    AUDIO_DEFAULT_HIJACK: { action: "open_windows_sound", label: "⚙ Открыть звук Windows" },
+    BT_POWER_SAVING: { action: "open_windows_bluetooth", label: "📶 Открыть Bluetooth Windows" },
+    AUTOSTART_DISABLED_IN_TASK_MANAGER: { action: "open_windows_startup", label: "🚀 Открыть автозагрузку Windows" },
+    STEAM_INPUT_CONFLICT: { action: "open_steam_game_properties", label: "🎮 Настройки контроллера Steam" },
+  };
+
+  function buildDoctorItemNode(item, reloadDoctorFn) {
+    const rawLevel = String(item.level || "info").toLowerCase();
+    const safeLevel = DOCTOR_LEVELS.has(rawLevel) ? rawLevel : "info";
+    const head = el("div", { className: "list-item-head" }, [
+      el("strong", { textContent: `${item.title} (${item.code})` }),
+      el("span", { className: `badge badge-${safeLevel}`, textContent: safeLevel.toUpperCase() }),
+    ]);
+    const kids = [head, el("p", { textContent: item.summary || "" })];
+    if (item.recommendation) kids.push(el("p", { textContent: `Рекомендация: ${item.recommendation}` }));
+    const mapped = item.action_id
+      ? { action: item.action_id, label: item.action_label || "Исправить" }
+      : (safeLevel !== "ok" ? DOCTOR_CODE_ACTIONS[item.code] : null);
+    if (mapped && mapped.action) {
+      const btnAct = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: mapped.label });
+      const btnRecheck = el("button", { type: "button", className: "btn btn-ghost btn-xs hidden", textContent: "↻ Проверить снова" });
+      btnAct.addEventListener("click", window.DSB.safeButtonAction(btnAct, async () => {
+        const body = { action: mapped.action };
+        if (item.steam_app_id) body.steam_app_id = Number(item.steam_app_id);
+        const res = await window.DSB.apiJson("/api/doctor/action", "POST", body);
+        window.DSB.showAlert((res && res.message_ru) || "Действие выполнено.");
+        btnRecheck.classList.remove("hidden");
+        if (res && res.changed && typeof reloadDoctorFn === "function") await reloadDoctorFn();
+      }));
+      btnRecheck.addEventListener("click", window.DSB.safeButtonAction(btnRecheck, async () => {
+        if (typeof reloadDoctorFn === "function") await reloadDoctorFn();
+      }));
+      kids.push(el("div", { className: "btn-row wrap mt-xs" }, [btnAct, btnRecheck]));
+    }
+    return el("div", { className: "list-item" }, kids);
+  }
+
+  function renderDoctorReport(list, report, reloadDoctorFn) {
+    if (!list) return;
+    list.replaceChildren();
+    const items = (report && report.items) || [];
+    const attention = [];
+    const okItems = [];
+    items.forEach((it) => {
+      if (String(it.level || "").toLowerCase() === "ok") okItems.push(it);
+      else attention.push(it);
+    });
+    attention.forEach((it) => list.append(buildDoctorItemNode(it, reloadDoctorFn)));
+    if (okItems.length) {
+      if (!attention.length) {
+        list.append(el("p", { className: "hint", textContent: "Все диагностические проверки пройдены без замечаний." }));
+      }
+      const body = el("div", { className: "drawer-body" }, okItems.map((it) => buildDoctorItemNode(it, reloadDoctorFn)));
+      list.append(el("details", { className: "add-drawer doctor-ok-group" }, [
+        el("summary", { textContent: `✓ Пройденные проверки (${okItems.length})` }),
+        body,
+      ]));
+    }
+  }
+
+  function wireDoctorExportButtons() {
+    const btnMd = $("btn-doctor-export-md");
+    const btnJson = $("btn-doctor-export-json");
+    if (btnMd && !btnMd.dataset.wired) {
+      btnMd.dataset.wired = "1";
+      btnMd.addEventListener("click", window.DSB.safeButtonAction(btnMd, async () => {
+        const res = await window.DSB.apiJson("/api/doctor/export");
+        const md = (res && res.markdown) || JSON.stringify(res, null, 2);
+        const copied = await copyTextSafe(md);
+        window.DSB.showAlert(
+          copied ? "Zero-PII отчёт Doctor (Markdown) скопирован в буфер обмена." : "Буфер обмена недоступен.",
+          copied ? "info" : "warn",
+        );
+      }));
+    }
+    if (btnJson && !btnJson.dataset.wired) {
+      btnJson.dataset.wired = "1";
+      btnJson.addEventListener("click", window.DSB.safeButtonAction(btnJson, async () => {
+        const res = await window.DSB.apiJson("/api/doctor/export");
+        const payload = (res && res.json) || res || {};
+        const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
+        const link = el("a", { href: url, download: "dualsense-doctor-report.json", className: "hidden" });
+        document.body.append(link);
+        try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+        window.DSB.showAlert("Файл dualsense-doctor-report.json (Zero-PII) сохранён.");
+      }));
+    }
+  }
+
+  // --- 8. PROFILE LIFECYCLE & BUYER'S GUIDE RENDERERS (T1-LIB-03) ---
+  function renderProfileList(pList, profiles, activeProfileId, onSelect, onReload) {
+    if (!pList) return;
+    pList.replaceChildren();
+    const originMap = { builtin: ["Встроенный", "badge-info"], builtin_override: ["Изменён", "badge-warn"], custom: ["Свой", "badge-accent"] };
+    (profiles || []).forEach((prof) => {
+      const isAct = prof.id === activeProfileId;
+      const orig = String(prof.origin || "builtin");
+      const [origLbl, origCls] = originMap[orig] || originMap.builtin;
+      const activeBadge = el("span", { className: isAct ? "badge badge-ok profile-active-badge" : "badge badge-ok profile-active-badge hidden", textContent: "Активен" });
+      const btnAct = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "Активировать" });
+      btnAct.addEventListener("click", window.DSB.safeButtonAction(btnAct, async () => {
+        await window.DSB.apiJson("/api/profiles/select", "POST", { profile_id: prof.id });
+        if (typeof onSelect === "function") onSelect(prof.id);
+        window.DSB.showAlert(`Профиль «${prof.name}» активирован.`);
+      }));
+      const btnClone = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "Клонировать" });
+      btnClone.addEventListener("click", window.DSB.safeButtonAction(btnClone, async () => {
+        const newId = `${prof.id}_copy_${Date.now().toString(36).slice(-4)}`;
+        const res = await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/clone`, "POST", { new_id: newId, name: `${prof.name} (копия)` });
+        if (typeof onReload === "function") await onReload(true);
+        window.DSB.showAlert(`Создана копия профиля «${(res.profile && res.profile.name) || newId}».`);
+      }));
+      const acts = [el("span", { className: `badge ${origCls}`, textContent: origLbl }), activeBadge, btnAct, btnClone];
+      if (orig === "builtin_override") {
+        const btnReset = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "Сбросить" });
+        btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, async () => {
+          if (!(await confirmDialog({ title: "Сбросить профиль?", body: `Восстановить заводские параметры для «${prof.name}»?`, okLabel: "Сбросить", danger: true }))) return;
+          await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/reset`, "POST", {});
+          if (typeof onReload === "function") await onReload(true);
+          window.DSB.showAlert(`Профиль «${prof.name}» восстановлен по умолчанию.`);
+        }));
+        acts.push(btnReset);
+      } else if (orig === "custom") {
+        const btnDel = el("button", { type: "button", className: "btn btn-danger btn-xs", textContent: "Удалить" });
+        btnDel.addEventListener("click", window.DSB.safeButtonAction(btnDel, async () => {
+          if (!(await confirmDialog({ title: "Удалить профиль?", body: `Удалить пользовательский профиль «${prof.name}»?`, okLabel: "Удалить", danger: true }))) return;
+          await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}`, "DELETE");
+          if (typeof onReload === "function") await onReload(true);
+          window.DSB.showAlert(`Профиль «${prof.name}» удалён.`);
+        }));
+        acts.push(btnDel);
+      }
+      const item = el("div", { className: "list-item", "data-profile-id": prof.id, "data-active": isAct ? "true" : "false" }, [
+        el("div", { className: "list-item-head" }, [el("strong", { textContent: prof.name }), el("div", { className: "header-actions" }, acts)]),
+        el("p", { textContent: `${prof.description} (L2: ${prof.left_trigger.mode}, R2: ${prof.right_trigger.mode})` }),
+      ]);
+      pList.append(item);
+    });
+  }
+
+  function renderBuyersGuide(g) {
+    const rec = (g && g.recommended_controller) || {};
+    const sumEl = $("guide-summary");
+    if (sumEl) {
+      sumEl.textContent = `Цель: ${g.target_pc}. Рекомендуем ${rec.revision} (${rec.model}, FCC ${rec.fcc_id}): ${rec.summary} ${rec.sticks_note}`;
+      sumEl.classList.remove("hidden");
+    }
+    const revBox = $("guide-revisions");
+    if (revBox) {
+      revBox.replaceChildren();
+      (g.revisions || []).forEach((r) => {
+        const cls = r.verdict === "recommended" ? "badge-ok" : r.verdict === "avoid" ? "badge-error" : "badge-warn";
+        revBox.append(el("div", { className: "list-item" }, [
+          el("div", { className: "list-item-head" }, [el("strong", { textContent: `${r.revision} · ${r.model} (${r.fcc_id})` }), el("span", { className: `badge ${cls}`, textContent: `${r.battery_hours} · ${r.verdict.toUpperCase()}` })]),
+          el("p", { textContent: `Признак: ${r.serial_hint} | Триггеры: ${r.triggers}` }),
+          el("p", { textContent: `Стики: ${r.sticks} | DS5Dongle: ${r.ds5dongle}` }),
+        ]));
+      });
+    }
+    const connBox = $("guide-connections");
+    if (connBox) {
+      connBox.replaceChildren();
+      (g.connection_plans || []).forEach((c) => {
+        const kids = [el("div", { className: "list-item-head" }, [el("strong", { textContent: `${c.priority}: ${c.title}` }), el("span", { className: "badge badge-accent", textContent: c.price_hint })])];
+        (c.pros || []).forEach((pr) => kids.push(el("p", { textContent: `✓ ${pr}` })));
+        (c.warnings || []).forEach((w) => kids.push(el("p", { className: w.includes("НИКОГДА") ? "danger-note" : "warn-note", textContent: `⚠ ${w}` })));
+        connBox.append(el("div", { className: "list-item" }, kids));
+      });
+    }
+  }
+
   window.addEventListener("dsb:tab-change", (evt) => {
     if (evt && evt.detail && evt.detail.tab === "audio") redrawAudioScopes();
   });
@@ -594,5 +770,9 @@
     redrawAudioScopes,
     buildObsUrlBuilder,
     renderYieldGamesList,
+    renderDoctorReport,
+    wireDoctorExportButtons,
+    renderProfileList,
+    renderBuyersGuide,
   };
 })();

@@ -198,8 +198,8 @@
     const gradeBadge = $("health-grade-badge");
     if (gradeBadge) {
       const rawGrade = hl.grade || (polling.samples < 50 ? "insufficient_data" : "");
-      const gInfo = window.DSB_RU && typeof window.DSB_RU.formatGrade === "function"
-        ? window.DSB_RU.formatGrade(rawGrade) : { text: rawGrade || "Сбор данных", cls: "badge-info" };
+      const gInfo = window.DSB_RU && typeof window.DSB_RU.formatGradeBadge === "function"
+        ? window.DSB_RU.formatGradeBadge(rawGrade) : { text: rawGrade || "Сбор данных", cls: "badge-info" };
       const bdm = window.DSB.lastSnapshot && window.DSB.lastSnapshot.board_revision && window.DSB.lastSnapshot.board_revision.bdm_revision;
       window.DSB.setText(gradeBadge, bdm ? `${gInfo.text} · ${bdm}` : gInfo.text);
       window.DSB.setClass(gradeBadge, `badge ${gInfo.cls}`);

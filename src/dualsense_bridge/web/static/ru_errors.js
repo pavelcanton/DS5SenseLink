@@ -172,9 +172,42 @@
     return { ...item, title, summary, recommendation };
   }
 
+  const BDM_VERDICT = {
+    6: "✓ BDM-060 (CFI-ZCT2W, AK8CFIZCT2) — Рекомендуемая ревизия #1 (12–15 ч, DS5Dongle v0.8.0 OK)",
+    5: "✓ BDM-050 (CFI-ZCT1W, AK8CFIZCT1B) — Отличный запасной вариант (8–12 ч)",
+    4: "○ BDM-040 (CFI-ZCT1W, AK8CFIZCT1B) — Допустимо, усиленные триггеры (7–10 ч)",
+    3: "○ BDM-030 (CFI-ZCT1W, AK8CFIZCT1A) — Допустимо, усиленные триггеры (7–10 ч)",
+    2: "✕ BDM-020 (CFI-ZCT1W, AK8CFIZCT1A) — Избегать (слабые пружины, ранний дрифт)",
+    1: "✕ BDM-010 (CFI-ZCT1W, AK8CFIZCT1) — Избегать (первая ревизия, слабые пружины, ранний дрифт)",
+  };
+
+  function decodeDualSenseSerial(raw) {
+    const s = String(raw || "").trim().toUpperCase();
+    if (!s) return "Введите модель или серийник";
+    if (/\b(?:CFI-?)?ZCT2W?\b/.test(s) || /\bAK8-?CFIZCT2(?![A-Z0-9])/.test(s) || /\bBDM[- ]?060\b/.test(s)) return BDM_VERDICT[6];
+    if (s.includes("ZCP1") || /\bEDGE\b/.test(s)) {
+      return "⚠ DualSense Edge (CFI-ZCP1, AK8CFIZCP1) — 5–6 ч батарея, открытые баги DS5Dongle (#269/#285/#292)";
+    }
+    const bdmMatch = s.match(/\bBDM[- ]?0([1-5])0\b/);
+    if (bdmMatch) return BDM_VERDICT[Number(bdmMatch[1])];
+    if (/\bAK8-?CFIZCT1B(?![A-Z0-9])/.test(s)) return "✓ FCC AK8CFIZCT1B = BDM-040 / BDM-050 (CFI-ZCT1W) — уточните по 2-му символу серийника ('4' или '5')";
+    if (/\bAK8-?CFIZCT1A(?![A-Z0-9])/.test(s)) return "○ FCC AK8CFIZCT1A = BDM-020 / BDM-030 (CFI-ZCT1W) — уточните по 2-му символу серийника ('2' — избегать, '3' — допустимо)";
+    if (/\bAK8-?CFIZCT1(?![A-Z0-9])/.test(s)) return "✕ FCC AK8CFIZCT1 (без суффикса A/B) = BDM-010 (CFI-ZCT1W) — Избегать (ранняя ревизия)";
+    if (/\b(?:CFI-?)?ZCT1W?\b/.test(s)) return "○ Модель CFI-ZCT1W (BDM-010..050) — введите FCC ID (AK8CFIZCT1/1A/1B) или серийный номер (2-й символ 1–5)";
+    const compact = s.replace(/[-\s]+/g, "");
+    if (compact.length >= 2 && /^[A-Z][1-6][A-Z0-9]*$/.test(compact)) return BDM_VERDICT[Number(compact[1])];
+    return "Укажите модель (CFI-ZCT2W / BDM-050), FCC ID (AK8CFIZCT1B/2) или серийный номер (напр. G523…)";
+  }
+
   function formatGrade(grade) {
     const g = String(grade || "").trim().toLowerCase();
     return GRADE_RU[g] || "Недостаточно данных";
+  }
+
+  function formatGradeBadge(grade) {
+    const g = String(grade || "").trim().toLowerCase();
+    const cls = g === "excellent" || g === "good" ? "badge-ok" : g === "fair" ? "badge-warn" : g === "poor" ? "badge-error" : "badge-info";
+    return { text: formatGrade(g), cls };
   }
 
   window.DSB_RU = {
@@ -184,6 +217,8 @@
     translateDongleWarning,
     translateConflict,
     formatGrade,
+    formatGradeBadge,
+    decodeDualSenseSerial,
     ERROR_CODE_RU,
     REASON_RU,
     DONGLE_WARN_RU,
