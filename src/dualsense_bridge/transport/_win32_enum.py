@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
+import itertools
 import logging
 import sys
 import threading
@@ -460,6 +461,12 @@ def probe_ds5_dongle_status(
     )
 
 
+_CM_REGISTRY_LOCK = threading.Lock()
+_CM_ACTIVE_TRAMPOLINES: dict[int, Any] = {}
+_CM_TRAMPOLINE_SEQ = itertools.count(1)
+
+
+@functools.lru_cache(maxsize=1)
 def _bind_cfgmgr32() -> Any:
     windll_cls: Any = getattr(ctypes, "WinDLL", None)
     if windll_cls is None:
@@ -502,13 +509,61 @@ class DeviceArrivalWatcher:
         self._lock = threading.Lock()
         self._handles: list[int] = []
         self._cfg: Any = None
+        self._active_cfg: Any = None
         self._cb_ref: Any = None
         self._pinned_cbs: dict[int, Any] = {}
+        self._pinned_tokens: dict[int, int] = {}
         self._active_gen = 0
         self._gen = 0
         self._on_event: Callable[[str], None] | None = None
         self._stopped = True
         self._callback_tids: set[int] = set()
+        self._deferred_threads: set[threading.Thread] = set()
+
+    def _claim_handles_locked(self, expected_gen: int | None = None) -> tuple[Any, list[int], int]:
+        if not self._handles:
+            return None, [], 0
+        if expected_gen is not None and self._active_gen != expected_gen:
+            return None, [], 0
+        handles = list(self._handles)
+        self._handles = []
+        cfg = self._active_cfg if self._active_cfg is not None else self._cfg
+        gen = self._active_gen
+        self._active_gen = 0
+        self._active_cfg = None
+        return cfg, handles, gen
+
+    def _unpin_gen(self, gen: int) -> None:
+        if gen == 0:
+            return
+        with self._lock:
+            self._pinned_cbs.pop(gen, None)
+            token = self._pinned_tokens.pop(gen, None)
+            if not self._handles and not self._pinned_cbs:
+                self._cb_ref = None
+                self._cfg = None
+        if token is not None:
+            with _CM_REGISTRY_LOCK:
+                _CM_ACTIVE_TRAMPOLINES.pop(token, None)
+
+    def _run_deferred_drain(self, expected_gen: int) -> None:
+        me = threading.current_thread()
+        try:
+            self._drain_stale_handles(expected_gen=expected_gen)
+        finally:
+            with self._lock:
+                self._deferred_threads.discard(me)
+
+    def _schedule_deferred_drain(self, expected_gen: int) -> None:
+        th = threading.Thread(
+            target=self._run_deferred_drain,
+            args=(expected_gen,),
+            name="dualsense-cm-unreg",
+            daemon=True,
+        )
+        with self._lock:
+            self._deferred_threads.add(th)
+        th.start()
 
     def _on_cm_notify(
         self, _h: int | None, ctx: int | None, action: int, _data: int | None, _sz: int
@@ -526,8 +581,13 @@ class DeviceArrivalWatcher:
         except Exception:
             logger.debug("DeviceArrivalWatcher callback error", exc_info=True)
         finally:
+            defer_gen = 0
             with self._lock:
                 self._callback_tids.discard(tid)
+                if self._stopped and self._handles and not self._callback_tids:
+                    defer_gen = self._active_gen
+            if defer_gen:
+                self._schedule_deferred_drain(defer_gen)
         return 0
 
     def _register_one(self, cfg: Any, guid: _Guid, tag: int, cb_ref: Any) -> int | None:
@@ -544,26 +604,30 @@ class DeviceArrivalWatcher:
         )
         return int(out.value) if rc == 0 and out.value else None
 
-    def _drain_stale_handles(self) -> None:
+    def _drain_stale_handles(self, expected_gen: int | None = None) -> None:
         with self._lock:
-            if not (self._stopped and self._handles):
-                return
-            stale_handles, self._handles = list(self._handles), []
-            stale_cfg, stale_gen = self._cfg, self._active_gen
+            if self._stopped and self._handles:
+                stale_cfg, stale_handles, stale_gen = self._claim_handles_locked(expected_gen)
+            else:
+                stale_cfg, stale_handles, stale_gen = None, [], 0
+            deferred = (
+                [t for t in self._deferred_threads if t is not threading.current_thread()]
+                if expected_gen is None
+                else []
+            )
         if stale_cfg is not None and stale_handles:
             self._unregister_handles(stale_cfg, stale_handles)
-        with self._lock:
-            self._pinned_cbs.pop(stale_gen, None)
+        self._unpin_gen(stale_gen)
+        for th in deferred:
+            th.join(timeout=2.0)
 
     def _abort_registration(self, cfg: Any, handles: list[int], gen: int) -> None:
         if handles:
             self._unregister_handles(cfg, handles)
         with self._lock:
-            self._pinned_cbs.pop(gen, None)
-            if self._gen == gen:
+            if self._gen == gen and not self._handles:
                 self._stopped, self._on_event = True, None
-            if not self._handles and not self._pinned_cbs:
-                self._cb_ref = self._cfg = None
+        self._unpin_gen(gen)
 
     def start(self, on_event: Callable[[str], None]) -> bool:
         """Register HID + audio-render notifications; fail closed to False on errors/non-Windows."""
@@ -577,18 +641,32 @@ class DeviceArrivalWatcher:
                 self._on_event = on_event
                 return True
         self._drain_stale_handles()
-        cfg: Any = None
-        handles: list[int] = []
-        gen: int | None = None
         try:
             cfg = self._cfg_loader()
-            cb_ref = _CM_CB_PROTO(self._on_cm_notify)
+        except Exception as exc:
+            logger.debug("DeviceArrivalWatcher unavailable: %s", exc)
+            return False
+        cb_ref = _CM_CB_PROTO(self._on_cm_notify)
+        token = next(_CM_TRAMPOLINE_SEQ)
+        with _CM_REGISTRY_LOCK:
+            _CM_ACTIVE_TRAMPOLINES[token] = cb_ref
+        handles: list[int] = []
+        gen = 0
+        try:
             with self._lock:
-                self._gen += 1
-                gen = self._gen
-                self._cfg, self._cb_ref = cfg, cb_ref
-                self._pinned_cbs[gen] = cb_ref
-                self._on_event, self._stopped = on_event, False
+                if not self._stopped and self._handles:
+                    self._on_event = on_event
+                else:
+                    self._gen += 1
+                    gen = self._gen
+                    self._cfg, self._cb_ref = cfg, cb_ref
+                    self._pinned_cbs[gen] = cb_ref
+                    self._pinned_tokens[gen] = token
+                    self._on_event, self._stopped = on_event, False
+            if gen == 0:
+                with _CM_REGISTRY_LOCK:
+                    _CM_ACTIVE_TRAMPOLINES.pop(token, None)
+                return True
             for guid, tag in ((_GUID_HID_INTERFACE, _CM_TAG_HID),
                               (_GUID_AUDIO_RENDER, _CM_TAG_AUDIO)):
                 h = self._register_one(cfg, guid, tag, cb_ref)
@@ -597,28 +675,30 @@ class DeviceArrivalWatcher:
                     return False
                 handles.append(h)
             with self._lock:
-                abort = self._stopped or self._gen != gen
+                abort = self._stopped or self._gen != gen or bool(self._handles)
                 if not abort:
-                    self._handles, self._active_gen = handles, gen
+                    self._handles = handles
+                    self._active_gen = gen
+                    self._active_cfg = cfg
             if abort:
                 self._abort_registration(cfg, handles, gen)
                 return False
             return True
         except Exception as exc:
             logger.debug("DeviceArrivalWatcher unavailable: %s", exc)
-            if cfg is not None and gen is not None:
+            if gen > 0:
                 self._abort_registration(cfg, handles, gen)
             else:
-                self._clear_state()
+                with _CM_REGISTRY_LOCK:
+                    _CM_ACTIVE_TRAMPOLINES.pop(token, None)
             return False
-
-    def _clear_state(self) -> None:
-        with self._lock:
-            self._stopped = True
-            self._on_event = None
-            if not self._handles and not self._pinned_cbs:
-                self._cb_ref = None
-                self._cfg = None
+        except BaseException:
+            if gen > 0:
+                self._abort_registration(cfg, handles, gen)
+            else:
+                with _CM_REGISTRY_LOCK:
+                    _CM_ACTIVE_TRAMPOLINES.pop(token, None)
+            raise
 
     @staticmethod
     def _unregister_handles(cfg: Any, handles: list[int]) -> None:
@@ -635,11 +715,10 @@ class DeviceArrivalWatcher:
             self._gen += 1
             if tid in self._callback_tids:
                 return
-            handles, self._handles = list(self._handles), []
-            cfg, gen = self._cfg, self._active_gen
+            cfg, handles, gen = self._claim_handles_locked()
+            deferred = [t for t in self._deferred_threads if t is not threading.current_thread()]
         if cfg is not None and handles:
             self._unregister_handles(cfg, handles)
-        with self._lock:
-            self._pinned_cbs.pop(gen, None)
-            if not self._handles and not self._pinned_cbs:
-                self._cb_ref = self._cfg = None
+        self._unpin_gen(gen)
+        for th in deferred:
+            th.join(timeout=2.0)

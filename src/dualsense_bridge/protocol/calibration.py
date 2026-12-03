@@ -193,7 +193,10 @@ def parse_feature_calibration(
 def _apply_axis(raw_val: int, bias: float, scale: float) -> float:
     if not (math.isfinite(bias) and math.isfinite(scale)):
         return 0.0
-    result = (raw_val - bias) * scale
+    try:
+        result = (raw_val - bias) * scale
+    except OverflowError:
+        return 0.0
     if not math.isfinite(result):
         return 0.0
     return 0.0 if result == 0.0 else result
@@ -214,6 +217,7 @@ def calibrate_input_state(
                 f"calibration must be ImuCalibration or None, got {type(calibration).__name__}"
             )
         cal, is_cal = calibration, bool(calibration.is_valid)
+    sensor_ts = require_int("state.sensor_timestamp", state.sensor_timestamp)
 
     gx, gy, gz = state.gyro
     ax, ay, az = state.accel
@@ -221,9 +225,13 @@ def calibrate_input_state(
     gs0, gs1, gs2 = cal.gyro_scale
     ab0, ab1, ab2 = cal.accel_bias
     as0, as1, as2 = cal.accel_scale
-    rg0, rg1, rg2 = (gx - gb0) * gs0, (gy - gb1) * gs1, (gz - gb2) * gs2
-    ra0, ra1, ra2 = (ax - ab0) * as0, (ay - ab1) * as1, (az - ab2) * as2
-    if math.isfinite(rg0 + rg1 + rg2 + ra0 + ra1 + ra2):
+    try:
+        rg0, rg1, rg2 = (gx - gb0) * gs0, (gy - gb1) * gs1, (gz - gb2) * gs2
+        ra0, ra1, ra2 = (ax - ab0) * as0, (ay - ab1) * as1, (az - ab2) * as2
+        all_finite = math.isfinite(rg0 + rg1 + rg2 + ra0 + ra1 + ra2)
+    except OverflowError:
+        all_finite = False
+    if all_finite:
         gyro_dps = (
             0.0 if rg0 == 0.0 else rg0,
             0.0 if rg1 == 0.0 else rg1,
@@ -241,7 +249,7 @@ def calibrate_input_state(
         accel_g = (
             _apply_axis(ax, ab0, as0), _apply_axis(ay, ab1, as1), _apply_axis(az, ab2, as2)
         )
-    sensor_ts_us = (int(state.sensor_timestamp) & 0xFFFFFFFF) // SENSOR_TIMESTAMP_TICKS_PER_US
+    sensor_ts_us = (sensor_ts & 0xFFFFFFFF) // SENSOR_TIMESTAMP_TICKS_PER_US
     return CalibratedImuSample(gyro_dps, accel_g, sensor_ts_us, is_cal)
 
 

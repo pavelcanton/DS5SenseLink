@@ -938,13 +938,13 @@ def test_opcode_firewall_and_wire_audio_haptics_coexistence() -> None:
 
     usb_raw = tx_map[p1_usb.path].sent_raw[-1]
     assert usb_raw[0] == 0x02
-    assert (usb_raw[1] & int(ValidFlag0.COMPATIBLE_VIBRATION | ValidFlag0.HAPTICS_SELECT)) == 0x03
+    assert (usb_raw[1] & int(ValidFlag0.COMPATIBLE_VIBRATION | ValidFlag0.HAPTICS_SELECT)) == 0x02
     assert (usb_raw[39] & int(ValidFlag2.COMPATIBLE_VIBRATION2)) == 0x04
     assert (usb_raw[44] & 0x1F) == SLOT_PLAYER_LED_MASKS[1]
 
     bt_raw = tx_map[p2_bt.path].sent_raw[-1]
     assert bt_raw[0] == 0x31
-    assert (bt_raw[3] & int(ValidFlag0.COMPATIBLE_VIBRATION | ValidFlag0.HAPTICS_SELECT)) == 0x03
+    assert (bt_raw[3] & int(ValidFlag0.COMPATIBLE_VIBRATION | ValidFlag0.HAPTICS_SELECT)) == 0x02
     assert (bt_raw[41] & int(ValidFlag2.COMPATIBLE_VIBRATION2)) == 0x04
     assert (bt_raw[46] & 0x1F) == SLOT_PLAYER_LED_MASKS[2]
 

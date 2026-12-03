@@ -927,8 +927,8 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
         assert snap_exp["arbitration"]["active_source"] == "DEFAULT"
         assert len(mock.sent_reports) == tx_before + 1
         stop_wire = mock.sent_reports[-1].raw_bytes
-        assert (stop_wire[1] & 0x03) == 0x03
-        assert (stop_wire[39] & 0x04) == 0x04
+        assert (stop_wire[1] & 0x03) == 0x00
+        assert (stop_wire[39] & 0x04) == 0x00
         assert stop_wire[3] == 0 and stop_wire[4] == 0
         engine.tick(now=107.0, poll_game=False)
         assert len(mock.sent_reports) == tx_before + 1

@@ -15,15 +15,6 @@ from dualsense_bridge.protocol.constants import (
 _U32_LE = struct.Struct("<I")
 
 
-def _crc32_prefix(buf: bytes | memoryview, length: int, seed: int) -> int:
-    if type(buf) is bytes:
-        return zlib.crc32(buf[:length], seed) & 0xFFFFFFFF
-    if isinstance(buf, memoryview):
-        with buf[:length] as body:
-            return zlib.crc32(body, seed) & 0xFFFFFFFF
-    return zlib.crc32(buf[:length], seed) & 0xFFFFFFFF
-
-
 def _validate_seed(seed: int) -> int:
     val = require_int("CRC-32 seed", seed)
     if not 0 <= val <= 0xFFFFFFFF:
@@ -69,15 +60,6 @@ def write_bt_crc32_into(buf: bytearray, seed: int = BT_CRC_SEED_OUTPUT) -> bytes
     seed_val = (
         seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else _validate_seed(seed)
     )
-    if type(buf) is bytearray:
-        buf_len = len(buf)
-        body_len = buf_len - 4
-        if body_len < 1:
-            raise ValueError(
-                f"BT report buffer must be >= 5 bytes for in-place CRC, got {buf_len}"
-            )
-        _U32_LE.pack_into(buf, body_len, zlib.crc32(buf[:body_len], seed_val) & 0xFFFFFFFF)
-        return bytes(buf)
     with memoryview(buf) as mv:
         buf_len = len(mv)
         body_len = buf_len - 4
@@ -85,9 +67,11 @@ def write_bt_crc32_into(buf: bytearray, seed: int = BT_CRC_SEED_OUTPUT) -> bytes
             raise ValueError(
                 f"BT report buffer must be >= 5 bytes for in-place CRC, got {buf_len}"
             )
-        crc = _crc32_prefix(mv, body_len, seed_val)
-        _U32_LE.pack_into(mv, body_len, crc)
-        return mv.tobytes()
+        with mv[:body_len] as body_mv:
+            body = body_mv.tobytes()
+        crc_bytes = _U32_LE.pack(zlib.crc32(body, seed_val) & 0xFFFFFFFF)
+        mv[body_len:] = crc_bytes
+        return body + crc_bytes
 
 
 def append_bt_crc32(
