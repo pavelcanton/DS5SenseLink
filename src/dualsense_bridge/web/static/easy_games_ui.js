@@ -601,20 +601,20 @@
     const hasInstalledStoryMods = mods.some((m) => m.installed && isStoryMod(m));
     if (game.game_id && hasInstalledStoryMods) {
       const onlineBtn = el("button", { type: "button", className: "btn btn-danger-outline btn-xs", "data-rollback-game": String(game.game_id), textContent: "🛡 Подготовить к онлайну" });
-      onlineBtn.addEventListener("click", () => {
-        const execRollback = async () => {
-          onlineBtn.disabled = true;
-          try {
-            const res = await api().apiJson("/api/mods/rollback-game", "POST", { game_id: String(game.game_id) });
-            notify(`Откачено модов: ${(res && res.rolled_back && res.rolled_back.length) || 0}, восстановлено файлов: ${(res && res.restored_files) || 0}.`);
-            emitModsUpdated();
-            await refresh();
-          } catch (err) { notify(errMsg(err), "error"); } finally { onlineBtn.disabled = false; }
-        };
-        if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.armInlineConfirm === "function") {
-          window.DSB_WIDGETS.armInlineConfirm(onlineBtn, "Точно откатить все моды?", execRollback);
-        } else execRollback();
-      });
+      const execRollback = async () => {
+        onlineBtn.disabled = true;
+        try {
+          const res = await api().apiJson("/api/mods/rollback-game", "POST", { game_id: String(game.game_id) });
+          notify(`Откачено модов: ${(res && res.rolled_back && res.rolled_back.length) || 0}, восстановлено файлов: ${(res && res.restored_files) || 0}.`);
+          emitModsUpdated();
+          await refresh();
+        } catch (err) { notify(errMsg(err), "error"); } finally { onlineBtn.disabled = false; }
+      };
+      if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.armInlineConfirm === "function") {
+        window.DSB_WIDGETS.armInlineConfirm(onlineBtn, { confirmText: "Точно откатить все моды?", onConfirm: execRollback });
+      } else {
+        onlineBtn.addEventListener("click", execRollback);
+      }
       cardBtns.push(onlineBtn);
     }
     if (game.game_id && (game.source === "user" || String(game.launcher || "").toLowerCase() === "manual")) {

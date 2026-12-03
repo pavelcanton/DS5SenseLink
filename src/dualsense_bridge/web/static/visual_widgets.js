@@ -40,7 +40,9 @@
   // --- 1. UNIVERSAL ESCAPE LAYER STACK WITH FOCUS RESTORE (CJ-52, U1-08) ---
   const escapeLayers = [];
 
-  function registerEscapeLayer(layer) {
+  function registerEscapeLayer(layerOrId, isOpen, close, getTrigger) {
+    const layer = typeof layerOrId === "string"
+      ? { id: layerOrId, isOpen, close, getTrigger } : layerOrId;
     if (!layer || !layer.id || typeof layer.isOpen !== "function" || typeof layer.close !== "function") return;
     const idx = escapeLayers.findIndex((x) => x.id === layer.id);
     if (idx >= 0) escapeLayers[idx] = layer;

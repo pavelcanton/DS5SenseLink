@@ -385,7 +385,7 @@
     const r2 = !showLive ? 0 : useDemo ? state.demoR2 : clamp(inp.r2, 0, 255, 0);
     const effInp = !showLive ? {} : useDemo ? { ...inp, l2, r2, buttons_0: state.demoButtons0 | (inp.buttons_0 || 0), buttons_1: state.demoButtons1 | (inp.buttons_1 || 0) } : inp;
     if (window.DSB_SVG && typeof window.DSB_SVG.updateDualSenseSvg === "function") {
-      window.DSB_SVG.updateDualSenseSvg("easy-ds-svg", effInp, showLive ? out : {}, !showLive);
+      window.DSB_SVG.updateDualSenseSvg("easy-svg", effInp, showLive ? out : {}, showLive);
     } else {
       window.DSB.setAttr($("easy-svg-l2-fill"), "width", Math.round((l2 / 255) * 76));
       window.DSB.setAttr($("easy-svg-r2-fill"), "width", Math.round((r2 / 255) * 76));
