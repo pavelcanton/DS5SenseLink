@@ -26,10 +26,10 @@ from dualsense_bridge.transport.base import (
 _DEFAULT_TRIGGER = TriggerEffect()
 _SCALAR_TYPES: frozenset[type[object]] = frozenset((int, float, str, bool, type(None), bytes))
 _DEFAULT_DONGLE_PUBLIC: dict[str, object] = {
-    "detected": False, "feature_0xf8_supported": False, "firmware_version": "",
-    "config_version": None, "rssi_dbm": None, "lock_volume": None, "trigger_reduce": None,
-    "mic_select": None, "speaker_select": None, "mic_active": False, "speaker_active": False,
-    "warnings": [],
+    "detected": False, "feature_0xf7_supported": False, "feature_0xf8_supported": False,
+    "feature_0xf9_supported": False, "firmware_version": "", "config_version": None,
+    "rssi_dbm": None, "lock_volume": None, "trigger_reduce": None, "mic_select": None,
+    "speaker_select": None, "mic_active": False, "speaker_active": False, "warnings": [],
 }
 
 

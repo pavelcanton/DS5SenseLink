@@ -230,11 +230,29 @@ class Win32PowerEventsWatcher:
             self.handle_power_event(int(event_type))
         return 0
 
+    def _register_with_powrprof(self, dll: Any) -> _ActivePowerReg | None:
+        cb = _make_power_native_callback(weakref.ref(self))
+        params = _DeviceNotifySubscribeParameters(Callback=cb, Context=None)
+        handle = ctypes.c_void_p(0)
+        try:
+            rc = int(
+                dll.PowerRegisterSuspendResumeNotification(
+                    DEVICE_NOTIFY_CALLBACK, ctypes.byref(params), ctypes.byref(handle)
+                )
+            )
+        except (OSError, AttributeError) as exc:
+            logger.debug(
+                "PowerRegisterSuspendResumeNotification unavailable (%s)",
+                type(exc).__name__,
+            )
+            return None
+        return _ActivePowerReg(dll, handle, cb, params) if (rc == 0 and handle.value) else None
+
     def start(self) -> bool:
         """Register suspend/resume notification without requiring a Win32 HWND."""
         with self._lifecycle_lock:
             with self._lock:
-                if self._active_reg is not None:
+                if self._active_reg is not None or self._reg_handle is not None:
                     self._stopped = False
                     return True
                 self._stopped = False
@@ -244,40 +262,22 @@ class Win32PowerEventsWatcher:
                 if self._powrprof_override is not None
                 else _load_powrprof()
             )
-            if dll is None:
+            if dll is None or (reg := self._register_with_powrprof(dll)) is None:
                 return False
-            cb = _make_power_native_callback(weakref.ref(self))
-            params = _DeviceNotifySubscribeParameters(Callback=cb, Context=None)
-            handle = ctypes.c_void_p(0)
-            try:
-                rc = int(
-                    dll.PowerRegisterSuspendResumeNotification(
-                        DEVICE_NOTIFY_CALLBACK, ctypes.byref(params), ctypes.byref(handle)
-                    )
-                )
-            except (OSError, AttributeError) as exc:
-                logger.debug(
-                    "PowerRegisterSuspendResumeNotification unavailable (%s)",
-                    type(exc).__name__,
-                )
-                return False
-            if rc != 0 or not handle.value:
-                return False
-            reg = _ActivePowerReg(dll, handle, cb, params)
             aborted = False
+            already_active = False
             with self._lock:
-                if self._stopped or self._gen != start_gen or self._active_reg is not None:
+                if self._stopped or self._gen != start_gen:
                     aborted = True
+                elif self._active_reg is not None or self._reg_handle is not None:
+                    already_active = True
                 else:
-                    self._powrprof = dll
-                    self._cb_ref = cb
-                    self._params_ref = params
-                    self._reg_handle = handle
-                    self._active_reg = reg
+                    self._powrprof, self._cb_ref, self._params_ref = dll, reg.cb, reg.params
+                    self._reg_handle, self._active_reg = reg.handle, reg
                     self._finalizer = weakref.finalize(self, _finalize_power_reg, reg)
-            if aborted:
+            if aborted or already_active:
                 reg.unregister()
-                return False
+                return already_active
             return True
 
     def _fire_resume(self) -> None:

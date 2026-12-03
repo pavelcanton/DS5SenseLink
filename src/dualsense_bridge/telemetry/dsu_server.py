@@ -234,8 +234,7 @@ def _transport_is_closing(transport: asyncio.DatagramTransport | None) -> bool:
 
 
 def _is_transport_live(
-    transport: asyncio.DatagramTransport | None,
-    loop: asyncio.AbstractEventLoop | None,
+    transport: asyncio.DatagramTransport | None, loop: asyncio.AbstractEventLoop | None
 ) -> bool:
     return (
         transport is not None
@@ -246,22 +245,16 @@ def _is_transport_live(
 
 def _close_raw_socket(transport: asyncio.DatagramTransport) -> None:
     get_extra = getattr(transport, "get_extra_info", None)
-    extra_sock = get_extra("socket") if callable(get_extra) else None
-    for candidate in (
-        extra_sock,
-        getattr(extra_sock, "_sock", None),
-        getattr(transport, "_sock", None),
-    ):
-        close_fn = getattr(candidate, "close", None)
-        if callable(close_fn):
+    extra = get_extra("socket") if callable(get_extra) else None
+    for cand in (extra, getattr(extra, "_sock", None), getattr(transport, "_sock", None)):
+        if callable(close_fn := getattr(cand, "close", None)):
             with contextlib.suppress(OSError):
                 close_fn()
             return
 
 
 def _close_transport_safely(
-    transport: asyncio.DatagramTransport,
-    loop: asyncio.AbstractEventLoop | None,
+    transport: asyncio.DatagramTransport, loop: asyncio.AbstractEventLoop | None
 ) -> bool:
     if loop is not None and loop.is_closed():
         _close_raw_socket(transport)
@@ -282,10 +275,8 @@ def _close_transport_safely(
 
 
 def _wait_foreign_close(
-    transport: asyncio.DatagramTransport,
-    old_loop: asyncio.AbstractEventLoop,
-    sync_evt: threading.Event,
-    timeout_s: float,
+    transport: asyncio.DatagramTransport, old_loop: asyncio.AbstractEventLoop,
+    sync_evt: threading.Event, timeout_s: float,
 ) -> None:
     deadline = time.monotonic() + timeout_s
     while not sync_evt.is_set():
@@ -300,10 +291,8 @@ _TRANSPORT_CLOSE_TIMEOUT_S: float = 1.0
 
 
 async def _close_and_wait_transport(
-    transport: asyncio.DatagramTransport,
-    old_loop: asyncio.AbstractEventLoop | None,
-    running_loop: asyncio.AbstractEventLoop,
-    closed_evt: asyncio.Event | None,
+    transport: asyncio.DatagramTransport, old_loop: asyncio.AbstractEventLoop | None,
+    running_loop: asyncio.AbstractEventLoop, closed_evt: asyncio.Event | None,
     closed_sync_evt: threading.Event | None,
 ) -> None:
     scheduled_foreign = _close_transport_safely(transport, old_loop)
@@ -629,16 +618,39 @@ class DsuMotionServer:
                 self._transport = self._protocol = self._bound_host = self._bound_port = None
                 self._loop = self._closed_event = self._closed_sync_event = None
 
+    async def _bind_and_validate_socket(
+        self, loop: asyncio.AbstractEventLoop
+    ) -> tuple[
+        asyncio.DatagramTransport, _DsuDatagramProtocol, str, int, asyncio.Event, threading.Event
+    ]:
+        closed_evt, closed_sync_evt = asyncio.Event(), threading.Event()
+        bind_host, family = _resolve_bind_target(self._host)
+        ep_kw: dict[str, Any] = {"local_addr": (bind_host, self._port)}
+        if family is not None:
+            ep_kw["family"] = family
+        transport, proto = await loop.create_datagram_endpoint(
+            lambda: _DsuDatagramProtocol(self, closed_evt, closed_sync_evt, ready=False), **ep_kw
+        )
+        sock = transport.get_extra_info("sockname")
+        b_host, b_port = (str(sock[0]), int(sock[1])) if sock else ("", 0)
+        if not sock or (not self._allow_non_loopback and not _is_loopback_peer(b_host)):
+            proto.mark_unready()
+            _close_transport_safely(transport, loop)
+            raise ValueError(f"DSU server resolved to non-loopback address: {b_host!r}")
+        if b_port == DSU_FORBIDDEN_PORT:
+            proto.mark_unready()
+            _close_transport_safely(transport, loop)
+            raise ValueError(f"DSU server bound to forbidden port {DSU_FORBIDDEN_PORT}")
+        return transport, proto, b_host, b_port, closed_evt, closed_sync_evt
+
     async def start(self) -> int:
         """Bind UDP socket and begin serving CemuHook/DSU requests."""
         async with self._get_lifecycle_lock():
             loop = asyncio.get_running_loop()
             with self._state_lock:
-                if (
-                    _is_transport_live(self._transport, self._loop)
-                    and self._bound_port is not None
-                    and (self._loop is None or self._loop is loop)
-                ):
+                if (_is_transport_live(self._transport, self._loop)
+                        and self._bound_port is not None
+                        and (self._loop is None or self._loop is loop)):
                     return self._bound_port
                 self._lifecycle_gen += 1
                 my_gen = self._lifecycle_gen
@@ -646,8 +658,8 @@ class DsuMotionServer:
                 stale_evt, stale_sync_evt = self._closed_event, self._closed_sync_event
                 if stale_proto is not None:
                     stale_proto.mark_unready()
-                self._transport = self._protocol = None
-                self._loop = self._closed_event = self._closed_sync_event = None
+                self._transport = self._protocol = self._loop = None
+                self._closed_event = self._closed_sync_event = None
             if stale_tx is not None:
                 try:
                     await _close_and_wait_transport(
@@ -660,41 +672,19 @@ class DsuMotionServer:
             with self._state_lock:
                 if self._lifecycle_gen != my_gen:
                     return 0
-            closed_evt, closed_sync_evt = asyncio.Event(), threading.Event()
-            bind_host, family = _resolve_bind_target(self._host)
-
-            def _make_proto() -> _DsuDatagramProtocol:
-                return _DsuDatagramProtocol(self, closed_evt, closed_sync_evt, ready=False)
-
-            ep_kw: dict[str, Any] = {"local_addr": (bind_host, self._port)}
-            if family is not None:
-                ep_kw["family"] = family
-            transport, proto = await loop.create_datagram_endpoint(_make_proto, **ep_kw)
-            sock = transport.get_extra_info("sockname")
-            b_host, b_port = (str(sock[0]), int(sock[1])) if sock else ("", 0)
-            if not sock or (not self._allow_non_loopback and not _is_loopback_peer(b_host)):
-                proto.mark_unready()
-                _close_transport_safely(transport, loop)
-                raise ValueError(f"DSU server resolved to non-loopback address: {b_host!r}")
-            if b_port == DSU_FORBIDDEN_PORT:
-                proto.mark_unready()
-                _close_transport_safely(transport, loop)
-                raise ValueError(f"DSU server bound to forbidden port {DSU_FORBIDDEN_PORT}")
+            tx, proto, b_host, b_port, c_evt, c_sync = await self._bind_and_validate_socket(loop)
             with self._state_lock:
                 if self._lifecycle_gen != my_gen:
                     proto.mark_unready()
                     invalidated = True
                 else:
-                    self._transport, self._protocol = transport, proto
+                    self._transport, self._protocol, self._loop = tx, proto, loop
                     self._bound_host, self._bound_port = b_host, b_port
-                    self._loop = loop
-                    self._closed_event, self._closed_sync_event = closed_evt, closed_sync_evt
+                    self._closed_event, self._closed_sync_event = c_evt, c_sync
                     proto.mark_ready()
                     invalidated = False
             if invalidated:
-                await _close_and_wait_transport(
-                    transport, loop, loop, closed_evt, closed_sync_evt
-                )
+                await _close_and_wait_transport(tx, loop, loop, c_evt, c_sync)
                 return 0
             return b_port
 

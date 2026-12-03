@@ -632,8 +632,12 @@ def test_power_events_watcher_lifecycle_races_and_debounce(
 
     assert w.handle_power_event(_pe.PBT_APMRESUMEAUTOMATIC) == "resume_scheduled"
     w.stop()
-    assert w.is_registered is False
+    # HW-008: failed unregister keeps native trampoline pinned until OS unregister succeeds
+    assert w.is_registered is True
     assert len(pp_ok.unregistered) == 1
+    pp_ok._unreg_err = None
+    w.stop()
+    assert w.is_registered is False
     assert w.handle_power_event(_pe.PBT_APMRESUMEAUTOMATIC) == "ignored"
     w._fire_resume()
 

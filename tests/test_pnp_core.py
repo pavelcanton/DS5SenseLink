@@ -2138,15 +2138,25 @@ def test_session_probe_and_easy_preset_full_branch_coverage(
     )
     assert len(res) == 1 and res[0].pid == 500 and res[0].muted is False and res[0].peak > 0.8
 
-    # Error branches in list_active_audio_sessions & _enum_sessions
+    # Error branches in list_active_audio_sessions & _enum_sessions (HW-013: fatal CoInit aborts)
     for key in ("ep_dev", "mgr", "se", "cnt", "co_fail"):
         fail_mode[key] = True
         out = sp.list_active_audio_sessions(
             _platform="win32", _ole32_loader=lambda: fake_ole,
             _vtable_resolver=_fake_vtable, _releaser=lambda _p: None,
         )
-        assert (len(out) == 1) if key == "co_fail" else (out == ())
+        assert out == ()
         fail_mode[key] = False
+    # RPC_E_CHANGED_MODE is non-fatal (COM already initialized on thread) and must still proceed
+    changed_ole = SimpleNamespace(
+        CoInitializeEx=lambda *_a: wc.RPC_E_CHANGED_MODE,
+        CoUninitialize=lambda: None,
+    )
+    out_changed = sp.list_active_audio_sessions(
+        _platform="win32", _ole32_loader=lambda: changed_ole,
+        _vtable_resolver=_fake_vtable, _releaser=lambda _p: None,
+    )
+    assert len(out_changed) == 1 and out_changed[0].pid == 500
 
     monkeypatch.setattr(pl, "enumerate_audio_candidate_processes", lambda **_kw: ())
     assert sp.list_active_audio_sessions(_platform="win32") == ()

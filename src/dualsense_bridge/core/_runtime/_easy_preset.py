@@ -16,7 +16,7 @@ from typing import Any, Literal
 from dualsense_bridge.core._runtime._easy_prefs import EasyPrefsStore
 from dualsense_bridge.protocol.edge import EdgeTelemetryState
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
-from dualsense_bridge.protocol.triggers import TriggerEffect
+from dualsense_bridge.protocol.triggers import TriggerEffect, UnsafeTriggerOpcodeError
 
 logger = logging.getLogger(__name__)
 EasyPresetId = Literal["auto", "fps", "race", "story", "eco"]
@@ -150,6 +150,9 @@ class EasyPresetController:
         self._rumble_expires_at: float | None = None
         self._vcm_tap_busy: bool = False
         self._hydrate_from_prefs()
+        if getattr(engine, "_easy_ctrl", None) is None:
+            with contextlib.suppress(AttributeError, TypeError):
+                engine._easy_ctrl = self
         if callable(bind := getattr(getattr(engine, "_fw2", None), "bind_p10_chords", None)):
             bind(on_cycle_easy_mode=self.cycle_preset,
                  on_adjust_haptics=self.adjust_haptics_strength)
@@ -211,6 +214,44 @@ class EasyPresetController:
                 cmd = arb.resolve(now=now).command
                 return (cmd.left_trigger or _OFF, cmd.right_trigger or _OFF, cmd.lightbar_rgb)
         return _OFF, _OFF, None
+    @staticmethod
+    def _needs_unofficial(trigger: TriggerEffect | None) -> bool:
+        if trigger is None:
+            return False
+        try:
+            trigger.encode(allow_unofficial=False)
+        except UnsafeTriggerOpcodeError:
+            return True
+        return False
+
+    @classmethod
+    def _build_trigger_command(
+        cls,
+        *,
+        left_trigger: TriggerEffect | None,
+        right_trigger: TriggerEffect | None,
+        left_held: bool,
+        right_held: bool,
+        lightbar_rgb: tuple[int, int, int] | None = None,
+        motor_left: int = 0,
+        motor_right: int = 0,
+        enable_rumble: bool = False,
+        preserve_audio_haptics: bool | None = None,
+    ) -> OutputCommand:
+        if not left_held and left_trigger is not None:
+            left_trigger.encode(allow_unofficial=False)
+        if not right_held and right_trigger is not None:
+            right_trigger.encode(allow_unofficial=False)
+        allow_unoff = (left_held and cls._needs_unofficial(left_trigger)) or (
+            right_held and cls._needs_unofficial(right_trigger)
+        )
+        return OutputCommand(
+            left_trigger=left_trigger, right_trigger=right_trigger,
+            lightbar_rgb=lightbar_rgb, motor_left=motor_left, motor_right=motor_right,
+            enable_rumble=enable_rumble, preserve_audio_haptics=preserve_audio_haptics,
+            allow_unofficial_triggers=allow_unoff,
+        )
+
     def _write_manual_layer(
         self,
         cmd: OutputCommand,
@@ -323,21 +364,20 @@ class EasyPresetController:
             if not l2_def and not r2_def:
                 self._clear_manual_layer(now=now, flush=flush)
             else:
-                hold_cmd = OutputCommand(
+                hold_cmd = self._build_trigger_command(
                     left_trigger=cur_l if l2_def else None,
                     right_trigger=cur_r if r2_def else None,
-                    allow_unofficial_triggers=False,
+                    left_held=l2_def, right_held=r2_def,
                 )
                 self._write_manual_layer(
                     hold_cmd, label=label, ttl_seconds=None, now=now,
                     flush=flush and not (l2_def and r2_def),
                 )
         else:
-            cmd = OutputCommand(
+            cmd = self._build_trigger_command(
                 left_trigger=cur_l if l2_def else left_eff,
                 right_trigger=cur_r if r2_def else right_eff,
-                lightbar_rgb=spec.rgb,
-                allow_unofficial_triggers=False,
+                left_held=l2_def, right_held=r2_def, lightbar_rgb=spec.rgb,
             )
             self._write_manual_layer(cmd, label=label, ttl_seconds=None, now=now, flush=flush)
         if flash_mode:
@@ -376,16 +416,7 @@ class EasyPresetController:
             with contextlib.suppress(Exception):
                 flash(preset, yield_active=yield_active, r2=r2,
                       vcm_tap_cb=self._schedule_vcm_tap)
-    def poll_pending_release(
-        self, *, now: float | None = None, flush: bool = True
-    ) -> bool:
-        """Apply deferred L2/R2 trigger swaps, TTL restores, and auto_adapt once < 16."""
-        clean_now = None if now is None else _validate_now(now, self._clock)
-        if self._is_yield_active():
-            return False
-        ts = float(self._clock()) if clean_now is None else clean_now
-        l2, r2 = self._current_l2(), self._current_r2()
-        l2_down, r2_down = l2 >= _R2_MID_PULL_THRESHOLD, r2 >= _R2_MID_PULL_THRESHOLD
+    def _consume_expired_previews(self, ts: float) -> EasyModeState | None:
         with self._lock:
             pg_exp = (
                 self._playground_expires_at is not None and ts >= self._playground_expires_at
@@ -396,29 +427,58 @@ class EasyPresetController:
                 self._playground_active = None
             if rb_exp:
                 self._rumble_expires_at = None
-            st = self._state
-        if pg_exp or rb_exp:
-            self._apply_triggers_and_led(
-                st, _PRESET_SPECS[st.preset], yield_active=False, l2=l2, r2=r2,
-                now=clean_now, flash_mode=False, sync_adapt=False, flush=flush,
-            )
-            return True
+            return self._state if (pg_exp or rb_exp) else None
+
+    def _pop_released_pending(
+        self, l2_down: bool, r2_down: bool
+    ) -> tuple[
+        tuple[TriggerEffect | None, str] | None,
+        tuple[TriggerEffect | None, str] | None,
+        bool | None,
+        tuple[TriggerEffect | None, str] | None,
+        tuple[TriggerEffect | None, str] | None,
+        str | None,
+        float | None,
+        EasyModeState,
+    ] | None:
         with self._lock:
             pend_l = self._pending_l2 if not l2_down else None
             pend_r = self._pending_r2 if not r2_down else None
             pend_adapt = self._pending_auto_adapt if not r2_down else None
             if pend_l is None and pend_r is None and pend_adapt is None:
-                return False
+                return None
             if pend_l is not None:
                 self._pending_l2 = None
             if pend_r is not None:
                 self._pending_r2 = None
             if pend_adapt is not None:
                 self._pending_auto_adapt = None
-            rem_l, rem_r = self._pending_l2, self._pending_r2
-            pg_active = self._playground_active
-            pg_exp_ts = self._playground_expires_at
-            st = self._state
+            return (
+                pend_l, pend_r, pend_adapt, self._pending_l2, self._pending_r2,
+                self._playground_active, self._playground_expires_at, self._state,
+            )
+
+    def poll_pending_release(
+        self, *, now: float | None = None, flush: bool = True
+    ) -> bool:
+        """Apply deferred L2/R2 trigger swaps, TTL restores, and auto_adapt once < 16."""
+        clean_now = None if now is None else _validate_now(now, self._clock)
+        if self._is_yield_active():
+            return False
+        ts = float(self._clock()) if clean_now is None else clean_now
+        l2, r2 = self._current_l2(), self._current_r2()
+        if (exp_st := self._consume_expired_previews(ts)) is not None:
+            self._apply_triggers_and_led(
+                exp_st, _PRESET_SPECS[exp_st.preset], yield_active=False, l2=l2, r2=r2,
+                now=clean_now, flash_mode=False, sync_adapt=False, flush=flush,
+            )
+            return True
+        popped = self._pop_released_pending(
+            l2 >= _R2_MID_PULL_THRESHOLD, r2 >= _R2_MID_PULL_THRESHOLD
+        )
+        if popped is None:
+            return False
+        pend_l, pend_r, pend_adapt, rem_l, rem_r, pg_active, pg_exp_ts, st = popped
         if pend_adapt is not None:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 self._engine.set_auto_profile_enabled(pend_adapt)
@@ -427,10 +487,10 @@ class EasyPresetController:
         if pg_active is not None and pg_active in _PLAYGROUND_EFFECTS:
             pg_l, pg_r = _PLAYGROUND_EFFECTS[pg_active]
             cur_l, cur_r, _ = self._current_wire_triggers(now=clean_now)
-            cmd = OutputCommand(
+            cmd = self._build_trigger_command(
                 left_trigger=cur_l if rem_l is not None else pg_l,
                 right_trigger=cur_r if rem_r is not None else pg_r,
-                allow_unofficial_triggers=False,
+                left_held=rem_l is not None, right_held=rem_r is not None,
             )
             rem_ttl = (
                 max(0.05, pg_exp_ts - ts) if pg_exp_ts is not None else _PLAYGROUND_TTL_S
@@ -519,15 +579,10 @@ class EasyPresetController:
             return False
         lvl = max(32, min(140, round(gain * 180)))
         cur_l, cur_r, cur_rgb = self._current_wire_triggers(now=now)
-        cmd = OutputCommand(
-            left_trigger=cur_l,
-            right_trigger=cur_r,
-            lightbar_rgb=cur_rgb,
-            motor_left=lvl,
-            motor_right=lvl,
-            enable_rumble=True,
-            preserve_audio_haptics=True,
-            allow_unofficial_triggers=False,
+        cmd = self._build_trigger_command(
+            left_trigger=cur_l, right_trigger=cur_r, left_held=True, right_held=True,
+            lightbar_rgb=cur_rgb, motor_left=lvl, motor_right=lvl,
+            enable_rumble=True, preserve_audio_haptics=True,
         )
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             arb.set_layer("MANUAL_LAB", cmd, label="easy:feel_rumble", ttl_seconds=0.16, now=now)
@@ -636,10 +691,10 @@ class EasyPresetController:
             self._rumble_expires_at = None
             self._pending_l2 = (left_eff, label) if l2_down else None
             self._pending_r2 = (right_eff, label) if r2_down else None
-        cmd = OutputCommand(
+        cmd = self._build_trigger_command(
             left_trigger=cur_l if l2_down else left_eff,
             right_trigger=cur_r if r2_down else right_eff,
-            allow_unofficial_triggers=False,
+            left_held=l2_down, right_held=r2_down,
         )
         self._write_manual_layer(
             cmd, label=label, ttl_seconds=_PLAYGROUND_TTL_S, now=now, flush=True

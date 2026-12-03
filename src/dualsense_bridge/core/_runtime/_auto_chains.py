@@ -133,7 +133,7 @@ class AutoAutomationChains:
         self, engine: Any, *, prefs_path: pathlib.Path | None = None,
         tray_notifier: Callable[..., bool] | None = None,
         session_lister: Callable[..., tuple[_sp.ActiveAudioSession, ...]] | None = None,
-        conflict_probe: _dc.ConflictProbe | None = None,
+        conflict_probe: _dc.BaseConflictProbe | None = None,
         hid_enumerator: Callable[[], Sequence[DeviceInfo]] | None = None,
         pid_alive_fn: Callable[[int], bool] | None = None,
         idle_pause_s: float = _IDLE_PAUSE_S, allow_mock: bool = False,

@@ -568,7 +568,7 @@ def _merge_led_and_audio_fields(
             if o.motor_power_reduction is not None
             else b.motor_power_reduction
         ),
-        "haptic_lpf": o.haptic_lpf or b.haptic_lpf,
+        "haptic_lpf": o.haptic_lpf if o.haptic_lpf is not None else b.haptic_lpf,
     }
 
 
@@ -580,6 +580,33 @@ def _trigger_requires_unofficial(trigger: TriggerEffect | None) -> bool:
     except UnsafeTriggerOpcodeError:
         return True
     return False
+
+
+def _resolve_merged_allow_unofficial(
+    base: OutputCommand,
+    override: OutputCommand,
+    eff_left: TriggerEffect | None,
+    eff_right: TriggerEffect | None,
+) -> bool:
+    left_owner_allow = (
+        override.allow_unofficial_triggers
+        if override.left_trigger is not None
+        else base.allow_unofficial_triggers
+    )
+    right_owner_allow = (
+        override.allow_unofficial_triggers
+        if override.right_trigger is not None
+        else base.allow_unofficial_triggers
+    )
+    left_req = _trigger_requires_unofficial(eff_left)
+    right_req = _trigger_requires_unofficial(eff_right)
+    if (not left_owner_allow and left_req) or (not right_owner_allow and right_req):
+        return False
+    return (
+        (base.allow_unofficial_triggers and override.allow_unofficial_triggers)
+        or (left_owner_allow and left_req)
+        or (right_owner_allow and right_req)
+    )
 
 
 def merge_output_commands(
@@ -595,21 +622,7 @@ def merge_output_commands(
     )
     eff_left = override.left_trigger if override.left_trigger is not None else base.left_trigger
     eff_right = override.right_trigger if override.right_trigger is not None else base.right_trigger
-    left_owner_allow = (
-        override.allow_unofficial_triggers
-        if override.left_trigger is not None
-        else base.allow_unofficial_triggers
-    )
-    right_owner_allow = (
-        override.allow_unofficial_triggers
-        if override.right_trigger is not None
-        else base.allow_unofficial_triggers
-    )
-    eff_allow = (
-        (base.allow_unofficial_triggers and override.allow_unofficial_triggers)
-        or (left_owner_allow and _trigger_requires_unofficial(eff_left))
-        or (right_owner_allow and _trigger_requires_unofficial(eff_right))
-    )
+    eff_allow = _resolve_merged_allow_unofficial(base, override, eff_left, eff_right)
     return replace(
         base,
         left_trigger=eff_left,

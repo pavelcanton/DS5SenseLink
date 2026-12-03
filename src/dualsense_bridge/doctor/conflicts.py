@@ -78,12 +78,17 @@ class _ProcessEntry32W(ctypes.Structure):
     ]
 
 
-class ConflictProbe(Protocol):
-    """Injectable read-only probe for deterministic conflict & audio-routing audits."""
+class BaseConflictProbe(Protocol):
+    """Minimal 3-method read-only probe accepted by conflict & audio-routing audits."""
 
     def inspect_audio_routing(self) -> AudioRoutingSnapshot: ...
     def list_running_process_names(self) -> frozenset[str]: ...
     def find_steam_root(self) -> pathlib.Path | None: ...
+
+
+class ConflictProbe(BaseConflictProbe, Protocol):
+    """Full injectable read-only probe for deterministic conflict & audio-routing audits."""
+
     def probe_ds5_dongle(self) -> DongleProbeStatus: ...
     def inspect_dualsense_mic(self) -> tuple[DualSenseEndpointVolumeInfo, ...]: ...
 
@@ -808,7 +813,7 @@ def check_ds5_dongle_readiness(
 def check_special_k_padwave_conflicts(
     running_exes: frozenset[str] | None = None,
     *,
-    probe: ConflictProbe | None = None,
+    probe: BaseConflictProbe | None = None,
 ) -> DiagnosticItem:
     """Passive advisory for Special K / PadWave processes that can collide with DualSense."""
     code, title = "SPECIAL_K_PADWAVE_CONFLICT", "Совместимость со Special K и PadWave"
@@ -886,62 +891,54 @@ def audit_dualsense_mic_zero_volume(
     )
 
 
-def _run_process_conflict_pair(probe: ConflictProbe) -> tuple[DiagnosticItem, DiagnosticItem]:
+def _run_process_conflict_pair(
+    probe: BaseConflictProbe,
+) -> tuple[DiagnosticItem, DiagnosticItem]:
     try:
         exes = probe.list_running_process_names()
     except Exception as exc:
         err = _scrub_pii_text(str(exc))
         msg = f"Проверка запущенных процессов временно недоступна: {err}"
         return (
-            DiagnosticItem(
-                code="COMPETING_HID_APPS", title="Конфликтующие HID-программы",
-                level="warn", summary=msg, details={"probe_error": err},
-            ),
-            DiagnosticItem(
-                code="SPECIAL_K_PADWAVE_CONFLICT", title="Special K и PadWave",
-                level="warn", summary=msg, details={"probe_error": err},
-            ),
+            DiagnosticItem(code="COMPETING_HID_APPS", title="Конфликтующие HID-программы",
+                           level="warn", summary=msg, details={"probe_error": err}),
+            DiagnosticItem(code="SPECIAL_K_PADWAVE_CONFLICT", title="Special K и PadWave",
+                           level="warn", summary=msg, details={"probe_error": err}),
         )
-    apps_item = _safe_conflict_item(
-        "COMPETING_HID_APPS", "Конфликтующие HID-программы",
-        lambda: audit_competing_hid_apps(exes),
+    return (
+        _safe_conflict_item("COMPETING_HID_APPS", "Конфликтующие HID-программы",
+                            lambda: audit_competing_hid_apps(exes)),
+        _safe_conflict_item("SPECIAL_K_PADWAVE_CONFLICT", "Special K и PadWave",
+                            lambda: check_special_k_padwave_conflicts(exes)),
     )
-    sk_item = _safe_conflict_item(
-        "SPECIAL_K_PADWAVE_CONFLICT", "Special K и PadWave",
-        lambda: check_special_k_padwave_conflicts(exes),
-    )
-    return apps_item, sk_item
 
 
-def _run_audio_conflict_pair(probe: ConflictProbe) -> tuple[DiagnosticItem, DiagnosticItem]:
+def _run_audio_conflict_pair(
+    probe: BaseConflictProbe,
+) -> tuple[DiagnosticItem, DiagnosticItem]:
     try:
         audio_snap = probe.inspect_audio_routing()
     except Exception as exc:
         err = _scrub_pii_text(str(exc))
         msg = f"Проверка маршрутизации звука временно недоступна: {err}"
         return (
-            DiagnosticItem(
-                code="AUDIO_DEFAULT_HIJACK", title="Маршрутизация звука",
-                level="warn", summary=msg, details={"probe_error": err},
-            ),
-            DiagnosticItem(
-                code="DUALSENSE_HAPTICS_ENDPOINT_HEALTH", title="Аудиовыход хаптики DualSense",
-                level="warn", summary=msg, details={"probe_error": err},
-            ),
+            DiagnosticItem(code="AUDIO_DEFAULT_HIJACK", title="Маршрутизация звука",
+                           level="warn", summary=msg, details={"probe_error": err}),
+            DiagnosticItem(code="DUALSENSE_HAPTICS_ENDPOINT_HEALTH",
+                           title="Аудиовыход хаптики DualSense",
+                           level="warn", summary=msg, details={"probe_error": err}),
         )
-    hijack = _safe_conflict_item(
-        "AUDIO_DEFAULT_HIJACK", "Маршрутизация звука",
-        lambda: audit_audio_default_hijack(audio_snap),
+    return (
+        _safe_conflict_item("AUDIO_DEFAULT_HIJACK", "Маршрутизация звука",
+                            lambda: audit_audio_default_hijack(audio_snap)),
+        _safe_conflict_item("DUALSENSE_HAPTICS_ENDPOINT_HEALTH",
+                            "Аудиовыход хаптики DualSense",
+                            lambda: audit_dualsense_haptics_health(audio_snap)),
     )
-    health = _safe_conflict_item(
-        "DUALSENSE_HAPTICS_ENDPOINT_HEALTH", "Аудиовыход хаптики DualSense",
-        lambda: audit_dualsense_haptics_health(audio_snap),
-    )
-    return hijack, health
 
 
 def _invoke_dongle_probe(
-    probe: ConflictProbe, dongle_telemetry: DS5DongleSnapshot | None
+    probe: BaseConflictProbe, dongle_telemetry: DS5DongleSnapshot | None
 ) -> DiagnosticItem:
     dongle_fn = getattr(probe, "probe_ds5_dongle", None)
     if not callable(dongle_fn):
@@ -949,7 +946,7 @@ def _invoke_dongle_probe(
     return check_ds5_dongle_readiness(dongle_fn(), dongle_telemetry=dongle_telemetry)
 
 
-def _invoke_mic_probe(probe: ConflictProbe) -> DiagnosticItem:
+def _invoke_mic_probe(probe: BaseConflictProbe) -> DiagnosticItem:
     mic_fn = getattr(probe, "inspect_dualsense_mic", None)
     if not callable(mic_fn):
         raise RuntimeError("ConflictProbe does not implement inspect_dualsense_mic")
@@ -957,7 +954,7 @@ def _invoke_mic_probe(probe: ConflictProbe) -> DiagnosticItem:
 
 
 def _run_dongle_and_mic_checks(
-    probe: ConflictProbe, dongle_telemetry: DS5DongleSnapshot | None
+    probe: BaseConflictProbe, dongle_telemetry: DS5DongleSnapshot | None
 ) -> tuple[DiagnosticItem, DiagnosticItem]:
     dongle_item = _safe_conflict_item(
         "DS5_DONGLE_READINESS", "Готовность DS5Dongle",
@@ -971,13 +968,13 @@ def _run_dongle_and_mic_checks(
 
 
 def run_conflict_checks(
-    conflict_probe: ConflictProbe | None = None,
+    conflict_probe: BaseConflictProbe | None = None,
     *,
     catalog_games: Sequence[Any] | None = None,
     dongle_telemetry: DS5DongleSnapshot | None = None,
 ) -> tuple[DiagnosticItem, ...]:
     """Run all seven read-only conflict, dongle & audio-routing checks with fault isolation."""
-    probe = conflict_probe or WindowsConflictProbe()
+    probe: BaseConflictProbe = conflict_probe or WindowsConflictProbe()
     hijack_item, health_item = _run_audio_conflict_pair(probe)
     steam_item = _safe_conflict_item(
         "STEAM_INPUT_CONFLICT", "Steam Input",
@@ -990,7 +987,7 @@ def run_conflict_checks(
 
 __all__ = [
     "COMPETING_HID_INFO_EXES", "COMPETING_HID_WARN_EXES", "PADWAVE_EXES", "SPECIAL_K_EXES",
-    "ConflictProbe", "WindowsConflictProbe", "audit_audio_default_hijack",
+    "BaseConflictProbe", "ConflictProbe", "WindowsConflictProbe", "audit_audio_default_hijack",
     "audit_competing_hid_apps", "audit_dualsense_haptics_health",
     "audit_dualsense_mic_zero_volume", "audit_steam_input_conflicts",
     "check_ds5_dongle_readiness", "check_special_k_padwave_conflicts", "run_conflict_checks",

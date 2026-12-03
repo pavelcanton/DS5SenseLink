@@ -947,17 +947,9 @@ def _write_install_manifest_impl(
 
 
 def _run_install_transaction_impl(
-    safe_id: str,
-    zip_source: BinaryIO | pathlib.Path,
-    zip_sha: str,
-    target_root: pathlib.Path,
-    backup_dir: pathlib.Path,
-    backup_files_dir: pathlib.Path,
-    manifest_path: pathlib.Path,
-    max_uncompressed_bytes: int,
-    *,
-    version: str = "",
-    game_id: str = "",
+    safe_id: str, zip_source: BinaryIO | pathlib.Path, zip_sha: str, target_root: pathlib.Path,
+    backup_dir: pathlib.Path, backup_files_dir: pathlib.Path, manifest_path: pathlib.Path,
+    max_uncompressed_bytes: int, *, version: str = "", game_id: str = "",
     preserved_backups: dict[str, pathlib.Path] | None = None,
 ) -> InstalledModRecord:
     inspect_fn = _facade_hook("inspect_zip_members", inspect_zip_members)
@@ -967,6 +959,7 @@ def _run_install_transaction_impl(
     rollback_ok = [True]
     extracted = False
     preserved = preserved_backups or {}
+    preserved_restored = not preserved
     try:
         with zipfile.ZipFile(zip_source, "r") as zf:
             members = inspect_fn(zf, target_root, max_uncompressed_bytes=max_uncompressed_bytes)
@@ -981,6 +974,7 @@ def _run_install_transaction_impl(
                 preserved, backed_up, backup_files_dir, target_root,
                 restore_fn=_atomic_restore_backup_file,
             )
+            preserved_restored = True
         return _write_install_manifest_impl(
             safe_id, target_root, zip_sha, created, backed_up, backup_dir, manifest_path,
             version=version, game_id=game_id,
@@ -991,6 +985,6 @@ def _run_install_transaction_impl(
                 target_root, backup_files_dir, created, backed_up, created_dirs,
                 "Post-extract rollback", prune_parents=False,
             )
-        if rollback_ok[0] and (extracted or not preserved):
+        if rollback_ok[0] and preserved_restored:
             _cleanup_backup_dir_quiet(backup_dir)
         raise

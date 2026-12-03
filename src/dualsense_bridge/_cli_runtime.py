@@ -41,30 +41,21 @@ if TYPE_CHECKING:
 
 _WASAPI_VID_PID_RE = re.compile(r"VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}", re.IGNORECASE)
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
-_RESERVED_USBIP_PORT = 3240
-_ATTACH_PARENT_PROCESS = -1
-_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
-_TH32CS_SNAPPROCESS = 0x00000002
+_RESERVED_USBIP_PORT, _ATTACH_PARENT_PROCESS = 3240, -1
+_LOAD_LIBRARY_SEARCH_SYSTEM32, _TH32CS_SNAPPROCESS = 0x00000800, 0x00000002
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-_MAX_PROBE_BYTES = 256 * 1024
-_MB_OK = 0x00000000
-_MB_ICONERROR = 0x00000010
+_MAX_PROBE_BYTES, _MB_OK, _MB_ICONERROR = 256 * 1024, 0x00000000, 0x00000010
 
 
 class _ProcessEntry32W(ctypes.Structure):
     """Exact Win32 tlhelp32.h PROCESSENTRY32W struct (pure Toolhelp32)."""
 
     _fields_ = [
-        ("dwSize", ctypes.c_uint32),
-        ("cntUsage", ctypes.c_uint32),
-        ("th32ProcessID", ctypes.c_uint32),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", ctypes.c_uint32),
-        ("cntThreads", ctypes.c_uint32),
-        ("th32ParentProcessID", ctypes.c_uint32),
-        ("pcPriClassBase", ctypes.c_long),
-        ("dwFlags", ctypes.c_uint32),
-        ("szExeFile", ctypes.c_wchar * 260),
+        ("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32), ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", ctypes.c_uint32), ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32), ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint32), ("szExeFile", ctypes.c_wchar * 260),
     ]
 
 
@@ -260,11 +251,8 @@ def _scrub_multiline_dialog_text(text: str) -> str:
 
 
 def show_windows_error_dialog(
-    message: str,
-    *,
-    title: str = "DualSense Bridge",
-    _user32: Any = None,
-    _platform: str | None = None,
+    message: str, *, title: str = "DualSense Bridge",
+    _user32: Any = None, _platform: str | None = None,
 ) -> bool:
     """Display a scrubbed Zero-PII Win32 MessageBoxW error dialog in windowed mode."""
     if (sys.platform if _platform is None else _platform) != "win32":
@@ -299,11 +287,7 @@ def _is_interactive_tty(stream: Any) -> bool:
 
 
 def notify_double_click_failure(
-    message: str,
-    *,
-    no_pause: bool,
-    frozen: bool,
-    err_fn: Callable[[str], None],
+    message: str, *, no_pause: bool, frozen: bool, err_fn: Callable[[str], None]
 ) -> None:
     """Pause on interactive TTY or show Win32 MessageBoxW when frozen without console."""
     if no_pause:
@@ -328,31 +312,22 @@ def clean_cli_text(text: str) -> str:
 
 def public_device_dict(dev: object) -> dict[str, Any]:
     to_public = getattr(dev, "to_public_dict", None)
-    if callable(to_public):
-        raw = to_public()
-        if isinstance(raw, dict):
-            return raw
+    if callable(to_public) and isinstance(raw := to_public(), dict):
+        return raw
     raw_serial = str(getattr(dev, "serial", "") or "").strip()
-    raw_mac = str(getattr(dev, "mac_address", "") or "")
+    def _clean(attr: str) -> str:
+        return strip_control_chars(str(getattr(dev, attr, "") or "")).strip()
     return {
         "vid": int(getattr(dev, "vid", 0)),
         "pid": int(getattr(dev, "pid", 0)),
-        "product_name": strip_control_chars(str(getattr(dev, "product_name", "") or "")).strip(),
-        "connection_mode": strip_control_chars(
-            str(getattr(dev, "connection_mode", "") or "")
-        ).strip(),
+        "product_name": _clean("product_name"),
+        "connection_mode": _clean("connection_mode"),
         "serial": "<redacted>" if raw_serial else "",
-        "mac_address": mask_mac_address(raw_mac),
-        "firmware_version": strip_control_chars(
-            str(getattr(dev, "firmware_version", "") or "")
-        ).strip(),
-        "update_version": strip_control_chars(
-            str(getattr(dev, "update_version", "") or "")
-        ).strip(),
-        "hardware_info": strip_control_chars(
-            str(getattr(dev, "hardware_info", "") or "")
-        ).strip(),
-        "build_date": strip_control_chars(str(getattr(dev, "build_date", "") or "")).strip(),
+        "mac_address": mask_mac_address(str(getattr(dev, "mac_address", "") or "")),
+        "firmware_version": _clean("firmware_version"),
+        "update_version": _clean("update_version"),
+        "hardware_info": _clean("hardware_info"),
+        "build_date": _clean("build_date"),
     }
 
 
@@ -364,23 +339,18 @@ def format_safe_wasapi_instance(instance_id: str) -> str:
 def format_device_extras(dev: object) -> str:
     pub = public_device_dict(dev)
     fields = (
-        ("MAC", "mac_address"),
-        ("FW", "firmware_version"),
-        ("update", "update_version"),
-        ("HW", "hardware_info"),
-        ("build", "build_date"),
+        ("MAC", "mac_address"), ("FW", "firmware_version"), ("update", "update_version"),
+        ("HW", "hardware_info"), ("build", "build_date"),
     )
-    parts: list[str] = []
-    for lbl, key in fields:
-        val = clean_cli_text(str(pub.get(key) or ""))
-        if val:
-            parts.append(f"{lbl}={val}")
+    parts = [
+        f"{lbl}={val}"
+        for lbl, key in fields
+        if (val := clean_cli_text(str(pub.get(key) or "")))
+    ]
     return ", ".join(parts)
 
 
-_ERROR_ACCESS_DENIED = 5
-_ERROR_ALREADY_EXISTS = 183
-_RUNTIME_MAX_BYTES = 4096
+_ERROR_ACCESS_DENIED, _ERROR_ALREADY_EXISTS, _RUNTIME_MAX_BYTES = 5, 183, 4096
 _MS_SETTINGS_URIS: dict[str, str] = {
     "open_windows_sound": "ms-settings:sound",
     "open_windows_bluetooth": "ms-settings:bluetooth",
@@ -403,12 +373,8 @@ class SingleInstanceMutex:
     """Proactive Win32 named mutex acquired BEFORE HID/UDP/HTTP binds (CJ-50, T1-WIN-02)."""
 
     def __init__(
-        self,
-        *,
-        data_dir: pathlib.Path | None = None,
-        _kernel32: Any = None,
-        _get_last_error: Callable[[], int] | None = None,
-        _platform: str | None = None,
+        self, *, data_dir: pathlib.Path | None = None, _kernel32: Any = None,
+        _get_last_error: Callable[[], int] | None = None, _platform: str | None = None,
     ) -> None:
         self.name = compute_instance_mutex_name(data_dir)
         self._k32_override = _kernel32
@@ -476,11 +442,7 @@ def runtime_state_path(data_dir: pathlib.Path | None = None) -> pathlib.Path:
 
 
 def write_runtime_state(
-    host: str,
-    port: int,
-    *,
-    pid: int | None = None,
-    data_dir: pathlib.Path | None = None,
+    host: str, port: int, *, pid: int | None = None, data_dir: pathlib.Path | None = None
 ) -> pathlib.Path | None:
     """Atomically write Zero-PII, zero-token runtime.json with bound loopback host/port."""
     if host not in _LOOPBACK_HOSTS or isinstance(port, bool) or not isinstance(port, int):
@@ -491,11 +453,8 @@ def write_runtime_state(
 
     path = runtime_state_path(data_dir)
     payload = {
-        "schema": 1,
-        "host": host,
-        "port": port,
-        "pid": int(os.getpid() if pid is None else pid),
-        "started_at": round(time.time(), 3),
+        "schema": 1, "host": host, "port": port,
+        "pid": int(os.getpid() if pid is None else pid), "started_at": round(time.time(), 3),
     }
     try:
         _fg.atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True))
@@ -510,11 +469,8 @@ def read_runtime_state(*, data_dir: pathlib.Path | None = None) -> dict[str, Any
 
     path = runtime_state_path(data_dir)
     try:
-        if (
-            not path.exists()
-            or _fg.has_symlink_or_mount_ancestor(path)
-            or _fg.is_symlink_or_reparse(path)
-        ):
+        if (not path.exists() or _fg.has_symlink_or_mount_ancestor(path)
+                or _fg.is_symlink_or_reparse(path)):
             return None
         raw = _fg.read_bounded_regular_text(path, max_bytes=_RUNTIME_MAX_BYTES)
         doc = _fg.loads_strict_json(raw)
@@ -523,18 +479,12 @@ def read_runtime_state(*, data_dir: pathlib.Path | None = None) -> dict[str, Any
     if not isinstance(doc, dict):
         return None
     host, port = doc.get("host"), doc.get("port")
-    if (
-        host not in _LOOPBACK_HOSTS
-        or isinstance(port, bool)
-        or not isinstance(port, int)
-        or not (1 <= port <= 65535)
-        or port == 3240
-    ):
+    if (host not in _LOOPBACK_HOSTS or isinstance(port, bool) or not isinstance(port, int)
+            or not (1 <= port <= 65535) or port == 3240):
         return None
     raw_pid = doc.get("pid")
-    valid_pid = isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid >= 0
-    pid_val = raw_pid if valid_pid else 0
-    return {"host": str(host), "port": port, "pid": pid_val}
+    is_pid = isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid >= 0
+    return {"host": str(host), "port": port, "pid": raw_pid if is_pid else 0}
 
 
 def remove_runtime_state(*, data_dir: pathlib.Path | None = None) -> None:
@@ -542,11 +492,8 @@ def remove_runtime_state(*, data_dir: pathlib.Path | None = None) -> None:
 
     path = runtime_state_path(data_dir)
     with contextlib.suppress(OSError):
-        if (
-            path.exists()
-            and not _fg.has_symlink_or_mount_ancestor(path)
-            and not _fg.is_symlink_or_reparse(path)
-        ):
+        if (path.exists() and not _fg.has_symlink_or_mount_ancestor(path)
+                and not _fg.is_symlink_or_reparse(path)):
             path.unlink()
 
 
@@ -661,17 +608,13 @@ def build_tray_state(engine: DualSenseWorkbenchEngine) -> TrayState:
     connected = False if standby_no_hw else bool(snap["connected"])
     bat_pct = 0 if standby_no_hw else int(inp["battery_percent"])
     return TrayState(
-        connection_mode=arb["connection_mode"],
-        connected=connected,
-        battery_percent=bat_pct,
+        connection_mode=arb["connection_mode"], connected=connected, battery_percent=bat_pct,
         battery_status="unknown" if standby_no_hw else inp["battery_status"],
         active_label=str(arb.get("label") or "Default"),
         live_haptics_running=bool(snap["audio"]["live_haptics"]["running"]),
-        eco_active=bool(pg.get("eco_active", False)),
-        auto_eco_enabled=auto_eco,
+        eco_active=bool(pg.get("eco_active", False)), auto_eco_enabled=auto_eco,
         manual_pause=bool(snap.get("manual_pause", arb.get("manual_pause", False))),
-        easy_preset=easy_preset,
-        yield_active=bool(arb.get("yield_active", False)),
+        easy_preset=easy_preset, yield_active=bool(arb.get("yield_active", False)),
         dock_sleep_active=bool(snap.get("dock_sleep_active", False)),
         low_battery=bool(
             connected and str(inp["battery_status"]) == "discharging" and bat_pct <= 15
@@ -921,11 +864,7 @@ async def cleanup_aborted_tray_start(
     def _on_late_start(fut: asyncio.Future[bool]) -> None:
         if fut.cancelled() or fut.exception() is not None or not fut.result():
             return
-        if (
-            hasattr(tray, "_stop_requested")
-            and not bool(getattr(tray, "_stop_requested", False))
-            and bool(getattr(tray, "is_running", False))
-        ):
+        if hasattr(tray, "_stop_requested") and bool(getattr(tray, "is_running", False)):
             _spawn_tray_stop_thread(tray, None)
 
     if not start_fut.done():

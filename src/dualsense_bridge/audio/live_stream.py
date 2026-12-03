@@ -24,7 +24,7 @@ from dualsense_bridge.audio._wasapi_capture import (
 )
 from dualsense_bridge.audio.haptics import AudioToHapticsProcessor, HapticsConfig
 from dualsense_bridge.audio.haptics import MockLoopbackCapture as MockLoopbackCapture
-from dualsense_bridge.audio.resampler import StereoLinearResampler
+from dualsense_bridge.audio.resampler import StereoLinearResampler as StereoLinearResampler
 from dualsense_bridge.audio.resampler import resample_stereo_linear as resample_stereo_linear
 
 Win32WasapiDualSenseRender = _wct.Win32WasapiDualSenseRender
@@ -40,7 +40,7 @@ enumerate_wasapi_render_endpoints = _wc.enumerate_wasapi_render_endpoints
 __all__ = [
     "BT_HAPTICS_CADENCE_S", "BT_HAPTICS_CHUNK_FRAMES", "BtHapticsSink", "CaptureSource",
     "LiveAudioHapticsWorker", "LiveHapticsStatus", "LiveSinkMode", "ResolvedSinkMode",
-    "UsbRenderSink", "_SessionCtx"]
+    "StereoLinearResampler", "UsbRenderSink", "_SessionCtx"]
 
 logger = logging.getLogger(__name__)
 _Stereo = list[tuple[float, float]]

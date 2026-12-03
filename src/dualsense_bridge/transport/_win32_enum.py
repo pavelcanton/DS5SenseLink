@@ -605,7 +605,10 @@ class DeviceArrivalWatcher:
         return int(out.value) if rc == 0 and out.value else None
 
     def _drain_stale_handles(self, expected_gen: int | None = None) -> None:
+        tid = threading.get_ident()
         with self._lock:
+            if tid in self._callback_tids:
+                return
             if self._stopped and self._handles:
                 stale_cfg, stale_handles, stale_gen = self._claim_handles_locked(expected_gen)
             else:
@@ -629,6 +632,56 @@ class DeviceArrivalWatcher:
                 self._stopped, self._on_event = True, None
         self._unpin_gen(gen)
 
+    def _register_and_commit(
+        self, cfg: Any, cb_ref: Any, token: int, on_event: Callable[[str], None]
+    ) -> bool:
+        handles: list[int] = []
+        gen = 0
+        try:
+            with self._lock:
+                if not self._stopped and self._handles:
+                    self._on_event = on_event
+                else:
+                    self._gen += 1
+                    gen = self._gen
+                    self._cfg, self._cb_ref = cfg, cb_ref
+                    self._pinned_cbs[gen], self._pinned_tokens[gen] = cb_ref, token
+                    self._on_event, self._stopped = on_event, False
+            if gen == 0:
+                with _CM_REGISTRY_LOCK:
+                    _CM_ACTIVE_TRAMPOLINES.pop(token, None)
+                return True
+            for guid, tag in ((_GUID_HID_INTERFACE, _CM_TAG_HID),
+                              (_GUID_AUDIO_RENDER, _CM_TAG_AUDIO)):
+                if (h := self._register_one(cfg, guid, tag, cb_ref)) is None:
+                    self._abort_registration(cfg, handles, gen)
+                    return False
+                handles.append(h)
+            with self._lock:
+                abort = self._stopped or self._gen != gen or bool(self._handles)
+                if not abort:
+                    self._handles, self._active_gen, self._active_cfg = handles, gen, cfg
+            if abort:
+                self._abort_registration(cfg, handles, gen)
+                return False
+            return True
+        except Exception as exc:
+            logger.debug("DeviceArrivalWatcher unavailable: %s", exc)
+            self._cleanup_failed_start(cfg, handles, gen, token)
+            return False
+        except BaseException:
+            self._cleanup_failed_start(cfg, handles, gen, token)
+            raise
+
+    def _cleanup_failed_start(
+        self, cfg: Any, handles: list[int], gen: int, token: int
+    ) -> None:
+        if gen > 0:
+            self._abort_registration(cfg, handles, gen)
+        else:
+            with _CM_REGISTRY_LOCK:
+                _CM_ACTIVE_TRAMPOLINES.pop(token, None)
+
     def start(self, on_event: Callable[[str], None]) -> bool:
         """Register HID + audio-render notifications; fail closed to False on errors/non-Windows."""
         if self._platform != "win32":
@@ -650,55 +703,7 @@ class DeviceArrivalWatcher:
         token = next(_CM_TRAMPOLINE_SEQ)
         with _CM_REGISTRY_LOCK:
             _CM_ACTIVE_TRAMPOLINES[token] = cb_ref
-        handles: list[int] = []
-        gen = 0
-        try:
-            with self._lock:
-                if not self._stopped and self._handles:
-                    self._on_event = on_event
-                else:
-                    self._gen += 1
-                    gen = self._gen
-                    self._cfg, self._cb_ref = cfg, cb_ref
-                    self._pinned_cbs[gen] = cb_ref
-                    self._pinned_tokens[gen] = token
-                    self._on_event, self._stopped = on_event, False
-            if gen == 0:
-                with _CM_REGISTRY_LOCK:
-                    _CM_ACTIVE_TRAMPOLINES.pop(token, None)
-                return True
-            for guid, tag in ((_GUID_HID_INTERFACE, _CM_TAG_HID),
-                              (_GUID_AUDIO_RENDER, _CM_TAG_AUDIO)):
-                h = self._register_one(cfg, guid, tag, cb_ref)
-                if h is None:
-                    self._abort_registration(cfg, handles, gen)
-                    return False
-                handles.append(h)
-            with self._lock:
-                abort = self._stopped or self._gen != gen or bool(self._handles)
-                if not abort:
-                    self._handles = handles
-                    self._active_gen = gen
-                    self._active_cfg = cfg
-            if abort:
-                self._abort_registration(cfg, handles, gen)
-                return False
-            return True
-        except Exception as exc:
-            logger.debug("DeviceArrivalWatcher unavailable: %s", exc)
-            if gen > 0:
-                self._abort_registration(cfg, handles, gen)
-            else:
-                with _CM_REGISTRY_LOCK:
-                    _CM_ACTIVE_TRAMPOLINES.pop(token, None)
-            return False
-        except BaseException:
-            if gen > 0:
-                self._abort_registration(cfg, handles, gen)
-            else:
-                with _CM_REGISTRY_LOCK:
-                    _CM_ACTIVE_TRAMPOLINES.pop(token, None)
-            raise
+        return self._register_and_commit(cfg, cb_ref, token, on_event)
 
     @staticmethod
     def _unregister_handles(cfg: Any, handles: list[int]) -> None:

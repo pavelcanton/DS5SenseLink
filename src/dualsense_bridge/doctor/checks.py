@@ -71,7 +71,13 @@ from dualsense_bridge.doctor._win32_net import (
 from dualsense_bridge.doctor._win32_net import (
     _try_query_windows_tcp_listener_ports as _try_query_windows_tcp_listener_ports,
 )
-from dualsense_bridge.doctor.conflicts import ConflictProbe, run_conflict_checks
+from dualsense_bridge.doctor.conflicts import (
+    BaseConflictProbe,
+    run_conflict_checks,
+)
+from dualsense_bridge.doctor.conflicts import (
+    ConflictProbe as ConflictProbe,
+)
 from dualsense_bridge.doctor.models import (
     DiagnosticItem as DiagnosticItem,
 )
@@ -893,7 +899,7 @@ def run_diagnostics(
     *,
     dsx_udp_port: int = DSX_DEFAULT_UDP_PORT,
     own_dsx_port: int | None = None,
-    conflict_probe: ConflictProbe | None = None,
+    conflict_probe: BaseConflictProbe | None = None,
     catalog_games: Sequence[Any] | None = None,
     dongle_telemetry: Any | None = None,
 ) -> DiagnosticReport:

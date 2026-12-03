@@ -59,6 +59,7 @@ _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
 _RECOVERABLE_ERROR_RE = re.compile(
     r"(?<![0-9a-f])(?:0x)?(?:88890004|8889000f|88890010|88890026|80070490)(?![0-9a-f])"
     r"|(?<![a-z0-9_])win32 error (?:6|21|22|31|55|121|433|995|1117|1167)(?![0-9])"
+    r"|\[winerror (?:6|21|22|31|55|121|433|995|1117|1167)\]"
     r"|no active dualsense wasapi render endpoint"
     r"|hid device is not open",
     re.IGNORECASE,
