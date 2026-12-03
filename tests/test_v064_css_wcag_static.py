@@ -156,6 +156,18 @@ def test_v064_light_and_dark_wcag_contrast_math() -> None:
     assert _contrast_ratio(_hex_to_rgb("#be123c"), (255, 255, 255)) >= 4.5
     assert 'html[data-ov-theme="light"]' in overlay_css
     assert 'html[data-ov-theme="chroma"]' in overlay_css
+    # Court 4B Judge 2 regressions: Light overlay opacity 90/25/0, Light data-fill & done pulse
+    for op_bucket in ("100", "90", "75", "50", "25", "0"):
+        assert f'html[data-ov-theme="light"][data-ov-opacity="{op_bucket}"]' in overlay_css
+    light_unfilled_slider = (
+        'html[data-theme="light"] input[type="range"]:not([data-fill])'
+        "::-webkit-slider-runnable-track"
+    )
+    assert light_unfilled_slider in easy_css
+    assert 'html[data-theme="dark"] .btn-primary:not([data-state="done"])' in easy_css
+    assert 'html[data-theme="light"] .btn-primary:not([data-state="done"])' in easy_css
+    assert ".mt-xs" in ui_polish_css and ".mb-sm" in ui_polish_css
+    assert ".spark-l2" in ui_polish_css and ".spark-r2" in ui_polish_css
 
     # 8. WHCM guards
     assert "#easy-ds-svg text { fill: CanvasText; stroke: none; }" in easy_css
@@ -206,6 +218,7 @@ def test_v064_frozen_html_dom_contract_and_script_order() -> None:
     assert "87 Игр" in index_html and "27 Модов" in index_html
     assert ":20778" in index_html
     assert '<option value="dsu">DSU Motion</option>' in index_html
+    assert '<label class="field-wide">Поиск модов' in index_html
     assert '<dialog id="dsb-confirm-dialog"' in index_html and 'closedby="any"' in index_html
     assert '<details id="mock-panel"' in index_html
     yield_block = re.search(

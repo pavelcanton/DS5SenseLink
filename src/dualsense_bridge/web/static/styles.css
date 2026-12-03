@@ -595,12 +595,19 @@ label.mod-check-head {
   .container, .tablist { max-width: 1380px; }
 }
 
+@media (min-width: 901px) and (max-width: 1400px) {
+  .subtitle { max-width: 56ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
 @media (max-width: 1366px) {
   .topbar { padding: 0.48rem 1rem; gap: 0.45rem; }
   .brand h1 { font-size: 1.04rem; }
   .subtitle { max-width: 42ch; font-size: 0.72rem; }
   .pill { padding: 0.22rem 0.52rem; font-size: 0.72rem; }
   #pill-source { max-width: 140px; }
+}
+
+@media (max-width: 1360px) {
   .tablist { gap: 0.28rem; }
   .tab { padding: 0.42rem 0.66rem; font-size: 0.81rem; white-space: nowrap; }
 }

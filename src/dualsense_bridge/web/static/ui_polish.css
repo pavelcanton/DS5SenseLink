@@ -211,6 +211,10 @@
     margin-top: auto;
     overflow: visible;
   }
+  .spark-l2 { stroke: var(--accent); fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .spark-r2 { stroke: var(--rose); fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .mt-xs { margin-top: 0.35rem; }
+  .mb-sm { margin-bottom: 0.65rem; }
   .playground-drawer {
     margin-top: 0.72rem;
     border: 1px solid var(--border-control);
@@ -366,6 +370,8 @@
     background: linear-gradient(180deg, #f8fafd 0%, #eff4fb 100%);
     border-color: var(--border-control);
   }
+  html[data-theme="light"] .spark-l2 { stroke: #0369a1; }
+  html[data-theme="light"] .spark-r2 { stroke: #be123c; }
 
   /* OS High-Contrast AAA Boost (U1-09: prefers-contrast: more) */
   @media (prefers-contrast: more) {

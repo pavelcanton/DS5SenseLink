@@ -197,7 +197,10 @@ class _FixedFgProbe:
 
 @contextlib.contextmanager
 def _live_isolated_easy_server(
-    tmp_path: pathlib.Path, *, fg_exe: str | None = None
+    tmp_path: pathlib.Path,
+    *,
+    fg_exe: str | None = None,
+    explicit_mock: bool = True,
 ) -> Iterator[_LiveEasyServer]:
     """Run real create_web_app + routes_easy on a loopback port with isolated temp storage."""
     ready = threading.Event()
@@ -219,7 +222,10 @@ def _live_isolated_easy_server(
             mock.open()
             det = GameDetector(probe=_FixedFgProbe(fg_exe)) if fg_exe is not None else None
             engine = DualSenseWorkbenchEngine(
-                mock, profile_dir=tmp_path / "profiles", game_detector=det, explicit_mock=True
+                mock,
+                profile_dir=tmp_path / "profiles",
+                game_detector=det,
+                explicit_mock=explicit_mock,
             )
             engine.get_auto_chains()._prefs_path = tmp_path / "easy_prefs.json"
             cat = ModCatalog()
@@ -582,10 +588,22 @@ def test_easy_theme_wcag_forced_colors_and_reduced_motion() -> None:
 
 
 @pytest.mark.e2e
-def test_easy_mode_default_fail_closed_theme_wcag_and_zero_reload_pro_switch() -> None:
+def test_easy_mode_default_fail_closed_theme_wcag_and_zero_reload_pro_switch(
+    tmp_path: pathlib.Path,
+) -> None:
     """Verify default Simple mode, corrupted storage/?mode fail-closed, WCAG themes, Pro switch."""
     pw_sync = pytest.importorskip("playwright.sync_api")
-    with _live_mock_server() as base_url, pw_sync.sync_playwright() as p:
+    with (
+        _live_isolated_easy_server(tmp_path, explicit_mock=False) as srv,
+        pw_sync.sync_playwright() as p,
+    ):
+        srv.engine.get_auto_chains()._cached_conflicts = {
+            "ready": True,
+            "ok_count": 7,
+            "warn_count": 0,
+            "items": [],
+        }
+        base_url = srv.base_url
         browser = p.chromium.launch(channel="msedge", headless=True)
         try:
             ctx = browser.new_context(viewport={"width": 1280, "height": 800})
@@ -730,7 +748,7 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
 
     with (
         patch.object(_easy_models, "probe_ds5_dongle_status", side_effect=_fake_probe),
-        _live_isolated_easy_server(tmp_path) as srv,
+        _live_isolated_easy_server(tmp_path, explicit_mock=False) as srv,
         pw_sync.sync_playwright() as p,
     ):
         srv.engine.get_auto_chains()._cached_conflicts = {
@@ -887,6 +905,7 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
             assert est.trigger_strength_pct == 65
             assert est.haptics_strength_pct == 55
 
+            srv.engine.set_explicit_mock(True)
             page.click("#easy-btn-feel-test")
             page.wait_for_timeout(160)
             assert srv.engine.get_easy_controller()._last_feel_ts > 0.0
@@ -1150,8 +1169,10 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
                 ".includes('После патча пропало: 1')",
                 timeout=5000,
             )
-            page.click(rdr2_summary)
-            drawer_txt = page.text_content('#easy-games-list [data-game-id="rdr2"] > details') or ""
+            rdr2_details = page.locator('#easy-games-list [data-game-id="rdr2"] > details')
+            if rdr2_details.get_attribute("open") is None:
+                page.click(rdr2_summary)
+            drawer_txt = rdr2_details.text_content() or ""
             assert "После патча пропало: 1" in drawer_txt
 
             # Live 1-click Rollback via REAL /api/mods/uninstall
