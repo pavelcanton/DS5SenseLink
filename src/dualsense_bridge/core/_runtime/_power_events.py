@@ -145,10 +145,11 @@ _PINNED_POWER_REGS: list[tuple[Any, Any, Any, Any]] = []
 class _ActivePowerReg:
     """Non-cyclic owner of a native PowerRegisterSuspendResumeNotification handle."""
 
-    __slots__ = ("active", "cb", "dll", "handle", "lock", "params", "pinned")
+    __slots__ = ("_unreg_lock", "active", "cb", "dll", "handle", "lock", "params", "pinned")
 
     def __init__(self, dll: Any, handle: ctypes.c_void_p, cb: Any, params: Any) -> None:
         self.lock = threading.Lock()
+        self._unreg_lock = threading.Lock()
         self.dll: Any = dll
         self.handle: ctypes.c_void_p | None = handle
         self.cb: Any = cb
@@ -157,40 +158,34 @@ class _ActivePowerReg:
         self.pinned = False
 
     def unregister(self) -> bool:
-        with self.lock:
-            if not self.active or self.dll is None or self.handle is None:
-                return True
-            dll, handle, cb, params = self.dll, self.handle, self.cb, self.params
-        rc = -1
-        try:
-            rc = int(dll.PowerUnregisterSuspendResumeNotification(handle))
-        except (OSError, AttributeError):
-            rc = -1
-        if rc == 0:
-            was_pinned = False
+        with self._unreg_lock:
             with self.lock:
-                was_pinned = self.pinned
-                self.active = False
-                self.pinned = False
-                self.dll = None
-                self.handle = None
-                self.cb = None
-                self.params = None
-            if was_pinned:
-                with _PIN_LOCK:
-                    _PINNED_POWER_REGS[:] = [
-                        item for item in _PINNED_POWER_REGS if item != (dll, handle, cb, params)
-                    ]
-            return True
-        should_pin = False
-        with self.lock:
-            if self.active and not self.pinned:
-                self.pinned = True
-                should_pin = True
-        if should_pin:
-            with _PIN_LOCK:
-                _PINNED_POWER_REGS.append((dll, handle, cb, params))
-        return False
+                if not self.active or self.dll is None or self.handle is None:
+                    return True
+                dll, handle, cb, params = self.dll, self.handle, self.cb, self.params
+            rc = -1
+            try:
+                rc = int(dll.PowerUnregisterSuspendResumeNotification(handle))
+            except (OSError, AttributeError):
+                rc = -1
+            with self.lock:
+                if rc == 0:
+                    was_pinned = self.pinned
+                    self.active = False
+                    self.pinned = False
+                    self.dll = self.handle = self.cb = self.params = None
+                    if was_pinned:
+                        with _PIN_LOCK:
+                            _PINNED_POWER_REGS[:] = [
+                                it for it in _PINNED_POWER_REGS
+                                if it != (dll, handle, cb, params)
+                            ]
+                    return True
+                if self.active and not self.pinned:
+                    self.pinned = True
+                    with _PIN_LOCK:
+                        _PINNED_POWER_REGS.append((dll, handle, cb, params))
+                return False
 
 
 def _finalize_power_reg(reg: _ActivePowerReg) -> None:

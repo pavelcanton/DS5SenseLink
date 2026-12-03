@@ -56,22 +56,18 @@ _UDP_PARSERS: dict[str, Callable[[bytes], TelemetryFrame | None]] = {
 }
 logger = logging.getLogger(__name__)
 
-
 def _is_valid_win32_ptr(val: int) -> bool:
     return val > 0 and val != _INVALID_HANDLE_VALUE
-
 
 def _coerce_win32_ptr(raw: Any) -> int:
     ptr = int(raw or 0)
     return ptr if _is_valid_win32_ptr(ptr) else 0
-
 
 def _validate_shm_name_and_size(name: Any, size: Any) -> None:
     if not isinstance(name, str) or not name or "\x00" in name:
         raise ValueError("SHM name must be a non-empty string without NUL bytes")
     if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= _MAX_WIN32_SHM_SIZE:
         raise ValueError(f"SHM size must be an int in [1, {_MAX_WIN32_SHM_SIZE}]")
-
 
 def _validate_finite_real(value: Any, label: str, *, non_negative: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -84,12 +80,10 @@ def _validate_finite_real(value: Any, label: str, *, non_negative: bool = False)
         raise ValueError(f"{label} must be finite{' and >= 0.0' if non_negative else ''}")
     return 0.0 if fval == 0.0 else fval
 
-
 def _validate_poll_hz(poll_hz: Any) -> float:
     if (hz := _validate_finite_real(poll_hz, "poll_hz")) <= 0.0:
         raise ValueError("poll_hz must be > 0.0")
     return max(_MIN_POLL_HZ, min(_MAX_POLL_HZ, hz))
-
 
 def _validate_udp_ports(ports: dict[str, int]) -> dict[str, int]:
     seen: set[int] = set()
@@ -104,12 +98,10 @@ def _validate_udp_ports(ports: dict[str, int]) -> dict[str, int]:
             seen.add(port)
     return ports
 
-
 def _coerce_udp_bytes(data: Any) -> bytes:
     if isinstance(data, (bytes, bytearray, memoryview)):
         return data if isinstance(data, bytes) else bytes(data)
     raise TypeError(f"UDP payload must be bytes-like, got {type(data).__name__}")
-
 
 def _validate_sim_flags(
     source: Any, is_race_on: Any, abs_active: Any, tc_active: Any, handbrake: Any, gear: Any
@@ -123,7 +115,6 @@ def _validate_sim_flags(
     if isinstance(gear, bool) or not isinstance(gear, int):
         raise ValueError("gear must be an int")
     return source, is_race_on, abs_active, tc_active, handbrake, max(-1, min(18, gear))  # type: ignore[return-value]
-
 
 @functools.lru_cache(maxsize=1)
 def _get_kernel32_shm() -> Any:
@@ -139,7 +130,6 @@ def _get_kernel32_shm() -> Any:
     k32.CloseHandle.argtypes, k32.CloseHandle.restype = [ctypes.c_void_p], wintypes.BOOL
     return k32
 
-
 @functools.lru_cache(maxsize=1)
 def _get_winmm_timer() -> Any:
     """Return cached winmm WinDLL for scoped 1 ms timer resolution on Windows."""
@@ -151,13 +141,11 @@ def _get_winmm_timer() -> Any:
 
 _ORIG_GET_WINMM_TIMER = _get_winmm_timer
 
-
 def _resolve_win32_timer_mod() -> Any:
     try:
         return importlib.import_module("dualsense_bridge.audio._win32_timer")
     except ImportError:
         return importlib.import_module("dualsense_bridge.audio.wasapi_com")
-
 
 @contextlib.contextmanager
 def _scoped_winmm_timer_period(period_ms: int = 1) -> Iterator[bool]:
@@ -190,7 +178,6 @@ def _scoped_winmm_timer_period(period_ms: int = 1) -> Iterator[bool]:
             with contextlib.suppress(Exception):
                 winmm.timeEndPeriod(period_ms)
 
-
 def _release_win32_mapping(k32: Any, view: int | None, handle: int | None) -> None:
     try:
         if view is not None:
@@ -200,7 +187,6 @@ def _release_win32_mapping(k32: Any, view: int | None, handle: int | None) -> No
         if handle is not None:
             with contextlib.suppress(Exception):
                 k32.CloseHandle(handle)
-
 
 def _read_mapped_handle(k32: Any, handle: int, size: int) -> bytes | None:
     view = 0
@@ -213,7 +199,6 @@ def _read_mapped_handle(k32: Any, handle: int, size: int) -> bytes | None:
                 k32.UnmapViewOfFile(view)
         finally:
             k32.CloseHandle(handle)
-
 
 def read_win32_shared_memory(name: str, size: int) -> bytes | None:
     """Strictly read-only Win32 OpenFileMappingW reader (never creates a phantom mapping)."""
@@ -393,7 +378,6 @@ class _PersistentWin32ShmView:
             if self._view is not None or self._handle is not None:
                 self.close()
 
-
 def drain_udp_socket(sock: socket.socket, max_packets: int = MAX_UDP_DRAIN_PER_TICK) -> list[bytes]:
     """Drain up to max_packets pending datagrams from a non-blocking UDP socket."""
     if isinstance(max_packets, bool) or not isinstance(max_packets, int) or max_packets <= 0:
@@ -415,7 +399,6 @@ def drain_udp_socket(sock: socket.socket, max_packets: int = MAX_UDP_DRAIN_PER_T
         packets.append(data)
     return packets
 
-
 def _is_task_live(
     task: asyncio.Task[None] | None, running_loop: asyncio.AbstractEventLoop | None = None
 ) -> bool:
@@ -427,7 +410,6 @@ def _is_task_live(
 
 _FOREIGN_TASK_STOP_TIMEOUT_S: float = 1.0
 
-
 def _wait_foreign_task_done(
     task: asyncio.Task[None], task_loop: asyncio.AbstractEventLoop,
     done_evt: threading.Event, timeout_s: float,
@@ -438,7 +420,6 @@ def _wait_foreign_task_done(
         if remaining <= 0.0 or task_loop.is_closed() or not task_loop.is_running():
             return
         done_evt.wait(min(0.02, remaining))
-
 
 async def _await_task_shutdown(
     task: asyncio.Task[None], done_evt: threading.Event | None = None
@@ -466,7 +447,6 @@ async def _await_task_shutdown(
             raise
     except Exception as exc:
         logger.warning("Telemetry poll task ended with error during stop: %s", exc)
-
 
 def _make_shm_views() -> dict[str, _PersistentWin32ShmView]:
     mk = _PersistentWin32ShmView
@@ -506,7 +486,8 @@ class TelemetryManager:
         self._shm_views, self._f1_assembler = _make_shm_views(), F1TelemetryAssembler()
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_loop: asyncio.AbstractEventLoop | None = None
-        self._lifecycle_gen, self._state_lock, self._running = 0, threading.Lock(), False
+        self._lifecycle_gen, self._running = 0, False
+        self._state_lock, self._socket_op_lock = threading.Lock(), threading.Lock()
         self._task: asyncio.Task[None] | None = None
         self._task_done_event: threading.Event | None = None
         self._last_frame: TelemetryFrame | None = None
@@ -548,30 +529,32 @@ class TelemetryManager:
             with contextlib.suppress(OSError):
                 sock.close()
     def _close_sockets(self) -> None:
-        with self._state_lock:
-            socks, self._sockets = self._sockets, {}
-            self._bound_ports.clear()
-        self._close_sock_map(socks)
+        with self._socket_op_lock:
+            with self._state_lock:
+                socks, self._sockets = self._sockets, {}
+                self._bound_ports.clear()
+            self._close_sock_map(socks)
     def _reset_polling_state(self) -> None:
         self._last_ac_pkt_id = {"ac_acc": -1, "ac_evo": -1}
         self._scs_active, self._last_scs_time = False, -1
         self._last_shm_advance_ts.clear()
         self._f1_assembler.reset()
     def _cleanup_resources(self, *, expected_gen: int | None = None) -> None:
-        with self._state_lock:
-            if expected_gen is not None and self._lifecycle_gen != expected_gen:
-                return
-            self._task = self._task_done_event = self._active_sources = self._active_poll_hz = None
-            self._running = False
-            socks, self._sockets = self._sockets, {}
-            self._bound_ports.clear()
-            self._reset_polling_state()
-        self._close_sock_map(socks)
-        with self._state_lock:
-            close_shm = expected_gen is None or self._lifecycle_gen == expected_gen
-        if close_shm:
-            for view in self._shm_views.values():
-                view.close()
+        with self._socket_op_lock:
+            with self._state_lock:
+                if expected_gen is not None and self._lifecycle_gen != expected_gen:
+                    return
+                self._task = self._task_done_event = self._active_sources = None
+                self._active_poll_hz, self._running = None, False
+                socks, self._sockets = self._sockets, {}
+                self._bound_ports.clear()
+                self._reset_polling_state()
+            self._close_sock_map(socks)
+            with self._state_lock:
+                close_shm = expected_gen is None or self._lifecycle_gen == expected_gen
+            if close_shm:
+                for view in self._shm_views.values():
+                    view.close()
     @staticmethod
     def _validate_sources(sources: frozenset[str] | None) -> frozenset[str] | None:
         if sources is None:
@@ -582,25 +565,36 @@ class TelemetryManager:
         if invalid := cleaned - set(VALID_TELEMETRY_SOURCES):
             raise ValueError(f"Unsupported telemetry source(s): {sorted(invalid)}")
         return cleaned
-    def _spawn_poll_task(
-        self, my_gen: int, effective_hz: float, allowed: frozenset[str] | None
-    ) -> None:
-        done_evt = threading.Event()
-        opened: dict[str, socket.socket] = {}
-        try:
-            opened, bound, warnings = self._open_udp_sockets(allowed)
-            stale_socks: dict[str, socket.socket] = {}
+    def _install_sockets_for_gen(
+        self, my_gen: int, effective_hz: float, allowed: frozenset[str] | None,
+        done_evt: threading.Event,
+    ) -> bool:
+        with self._socket_op_lock:
             with self._state_lock:
                 if self._lifecycle_gen != my_gen:
-                    stale_socks, opened = opened, {}
+                    return False
+            opened, bound, warnings = self._open_udp_sockets(allowed)
+            stale_socks: dict[str, socket.socket] = {}
+            installed = False
+            with self._state_lock:
+                if self._lifecycle_gen != my_gen:
+                    stale_socks = opened
                 else:
                     stale_socks, self._sockets = self._sockets, opened
                     self._bound_ports, self._bind_warnings = bound, warnings
                     self._running, self._active_poll_hz = True, effective_hz
                     self._task_done_event = done_evt
-                    opened = {}
+                    installed = True
             if stale_socks:
                 self._close_sock_map(stale_socks)
+            return installed
+    def _spawn_poll_task(
+        self, my_gen: int, effective_hz: float, allowed: frozenset[str] | None
+    ) -> None:
+        done_evt = threading.Event()
+        try:
+            if not self._install_sockets_for_gen(my_gen, effective_hz, allowed, done_evt):
+                return
             if not self._is_run_active(my_gen):
                 return
             coro = (
@@ -616,7 +610,6 @@ class TelemetryManager:
                 else:
                     task.cancel()
         except BaseException:
-            self._close_sock_map(opened)
             self._cleanup_resources(expected_gen=my_gen)
             raise
     async def start(
@@ -626,16 +619,19 @@ class TelemetryManager:
         effective_hz, clean_sources = _validate_poll_hz(poll_hz), self._validate_sources(sources)
         async with self._get_lifecycle_lock():
             running_loop = asyncio.get_running_loop()
+            already_live, my_gen = False, 0
             with self._state_lock:
                 running, old_task, old_done_evt = self._running, self._task, self._task_done_event
                 cur_src, cur_hz = self._active_sources, self._active_poll_hz
-            if (running and cur_src == clean_sources and cur_hz == effective_hz
-                    and _is_task_live(old_task, running_loop=running_loop)):
+                if (running and cur_src == clean_sources and cur_hz == effective_hz
+                        and _is_task_live(old_task, running_loop=running_loop)):
+                    already_live = True
+                else:
+                    self._lifecycle_gen += 1
+                    my_gen = self._lifecycle_gen
+                    self._running = False
+            if already_live:
                 return self.get_status()
-            with self._state_lock:
-                self._lifecycle_gen += 1
-                my_gen = self._lifecycle_gen
-                self._running = False
             try:
                 if old_task is not None:
                     await _await_task_shutdown(old_task, old_done_evt)

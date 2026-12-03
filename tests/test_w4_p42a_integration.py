@@ -281,11 +281,28 @@ def test_p42a_bug057_telemetry_cross_loop_open_sockets_invalidation_no_deadlock(
     assert entered_open.wait(timeout=3.0)
 
     # Cross-loop stop() advances _lifecycle_gen while start() is paused in _open_udp_sockets()
-    asyncio.run(mgr.stop())
+    stop_errors: list[BaseException] = []
+
+    def _run_stop() -> None:
+        try:
+            asyncio.run(mgr.stop())
+        except BaseException as exc:
+            stop_errors.append(exc)
+
+    th_stop = threading.Thread(target=_run_stop, name="t-telemetry-stop-race", daemon=True)
+    th_stop.start()
+    deadline = threading.Event()
+    for _ in range(100):
+        with mgr._state_lock:
+            if mgr._lifecycle_gen >= 2:
+                break
+        deadline.wait(0.01)
     resume_open.set()
     th.join(timeout=3.0)
+    th_stop.join(timeout=3.0)
     assert not th.is_alive(), "TelemetryManager._spawn_poll_task deadlocked on _state_lock!"
-    assert start_errors == []
+    assert not th_stop.is_alive(), "TelemetryManager.stop() deadlocked!"
+    assert start_errors == [] and stop_errors == []
     # _state_lock must remain free and manager stopped with 0 leaked sockets
     assert mgr._state_lock.acquire(timeout=1.0)
     mgr._state_lock.release()
@@ -396,5 +413,77 @@ def test_p42a_bug057_cross_loop_start_invalidation_and_stale_stop_no_deadlock_or
     assert live_state["after_running"] is True
     assert live_state["after_ports"] == live_state["before"]
     assert all(fd >= 0 for fd in live_state["sock_filenos"])
+
+
+@pytest.mark.unit
+def test_p42a_bug057_fixed_port_cross_loop_no_deaf_bind_and_power_pin_prune_atomic() -> None:
+    """Verify fixed-port cross-loop start() never ends deaf and _ActivePowerReg never leaks pins."""
+    import ctypes
+    import socket
+
+    from dualsense_bridge.core._runtime import _power_events as _pe
+
+    # (1) Find an ephemeral free loopback port, release it, then stress fixed-port cross-loop start
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        fixed_port = int(probe.getsockname()[1])
+
+    mgr = TelemetryManager(forza_port=fixed_port, f1_port=-1, beamng_port=-1, codemasters_port=-1)
+    bar = threading.Barrier(3)
+    deaf_hits: list[dict[str, Any]] = []
+    errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        async def _run() -> None:
+            bar.wait(timeout=3.0)
+            for step in range(4):
+                st = await mgr.start(poll_hz=30.0 + idx * 10.0 + step)
+                if st["running"] and not st["ports"]:
+                    deaf_hits.append(st)
+                await asyncio.sleep(0.002)
+
+        try:
+            asyncio.run(_run())
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    asyncio.run(mgr.stop())
+    assert errors == []
+    assert deaf_hits == [], f"Fixed-port cross-loop start left manager deaf: {deaf_hits}"
+
+    # (2) Concurrent failing + succeeding _ActivePowerReg.unregister() must never leak a pin
+    calls = [0]
+
+    def _unreg(_h: Any) -> int:
+        calls[0] += 1
+        return 5 if calls[0] == 1 else 0
+
+    dll = types.SimpleNamespace(PowerUnregisterSuspendResumeNotification=_unreg)
+    handle = ctypes.c_void_p(0xCAFEBABE)
+    reg = _pe._ActivePowerReg(dll, handle, object(), object())
+    b2 = threading.Barrier(2)
+    results: list[bool] = []
+
+    def _call_unreg() -> None:
+        b2.wait(timeout=3.0)
+        results.append(reg.unregister())
+
+    u1 = threading.Thread(target=_call_unreg, daemon=True)
+    u2 = threading.Thread(target=_call_unreg, daemon=True)
+    u1.start()
+    u2.start()
+    u1.join(timeout=3.0)
+    u2.join(timeout=3.0)
+    assert reg.active is False
+    assert sorted(results) == [False, True]
+    with _pe._PIN_LOCK:
+        leaked = [it for it in _pe._PINNED_POWER_REGS if it[1] is handle]
+    assert leaked == []
+
 
 
