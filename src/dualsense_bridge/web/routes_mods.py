@@ -19,7 +19,11 @@ from dualsense_bridge.core.game_scanner import scan_installed_games
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.mods.catalog import ModCatalog, ModCatalogEntry, ModTier
 from dualsense_bridge.mods.downloader import ModDownloader
-from dualsense_bridge.mods.installer import MAX_ZIP_UPLOAD_BYTES, ModInstaller
+from dualsense_bridge.mods.installer import (
+    MAX_ZIP_UPLOAD_BYTES,
+    ModInstaller,
+    _extract_leaf_label,
+)
 from dualsense_bridge.web.http_utils import (
     UnsupportedMediaTypeError,
     error_json,
@@ -55,13 +59,30 @@ def _public_staged_record(rec: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _public_installed_record(rec: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a client-safe installed mod record without raw host target_dir paths."""
-    return {k: v for k, v in rec.items() if k not in _REDACTED_MOD_PATH_KEYS}
+    """Return a client-safe installed mod record with target_label and file_count (Zero-PII)."""
+    label = str(rec.get("target_label") or _extract_leaf_label(str(rec.get("target_dir", ""))))
+    created, backed = rec.get("created_files"), rec.get("backed_up_files")
+    raw_fc = rec.get("file_count")
+    fc = (
+        int(raw_fc)
+        if isinstance(raw_fc, int) and not isinstance(raw_fc, bool)
+        else (len(created) if isinstance(created, (list, tuple)) else 0)
+        + (len(backed) if isinstance(backed, (list, tuple)) else 0)
+    )
+    out = {k: v for k, v in rec.items() if k not in _REDACTED_MOD_PATH_KEYS}
+    out["target_label"] = label
+    out["file_count"] = fc
+    out.setdefault("game_id", "")
+    out.setdefault("version", "")
+    return out
 
 
 def _public_installed_game(rec: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a client-safe installed game record without raw host install_dir paths."""
-    return {k: v for k, v in rec.items() if k not in _REDACTED_GAME_PATH_KEYS}
+    """Return a client-safe installed game record with leaf install_label (Zero-PII)."""
+    label = str(rec.get("install_label") or _extract_leaf_label(str(rec.get("install_dir", ""))))
+    out = {k: v for k, v in rec.items() if k not in _REDACTED_GAME_PATH_KEYS}
+    out["install_label"] = label
+    return out
 
 
 class _MultipartSizeLimitError(ValueError):
@@ -159,27 +180,6 @@ class ModDownloadRequest(BaseModel):
         if len(raw) > 256:
             raise ValueError("nexus_api_key exceeds maximum length")
         return raw
-
-
-class ModInstallRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    mod_id: str = Field(min_length=1, max_length=64)
-    target_dir: str = Field(min_length=1, max_length=512)
-
-    @field_validator("mod_id", mode="before")
-    @classmethod
-    def _val_mod_id(cls, value: Any) -> str:
-        return validate_safe_text(
-            value, field_name="mod_id", min_len=1, max_len=64, require_non_blank=True
-        )
-
-    @field_validator("target_dir", mode="before")
-    @classmethod
-    def _val_target_dir(cls, value: Any) -> str:
-        return validate_safe_text(
-            value, field_name="target_dir", min_len=1, max_len=512, require_non_blank=True
-        )
 
 
 class ModUninstallRequest(BaseModel):
@@ -594,28 +594,44 @@ async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "data": _public_staged_record(rec.to_dict())})
 
 
-async def _handle_mods_install(request: web.Request) -> web.Response:
-    installer = request.app[APP_MOD_INSTALLER_KEY]
-    catalog = request.app.get(APP_MOD_CATALOG_KEY)
-    try:
-        req = ModInstallRequest.model_validate(await parse_json_object(request))
-        entry = _validate_catalog_zip_entry(catalog, req.mod_id)
-        expected_sha = entry.pinned_sha256 if entry is not None else None
-        rec = await asyncio.to_thread(
-            installer.install_staged_zip,
-            req.mod_id,
-            pathlib.Path(req.target_dir),
-            expected_zip_sha256=expected_sha,
-        )
-    except FileNotFoundError as exc:
-        return error_json(sanitize_error_message(exc), status=404)
-    except (zlib.error, NotImplementedError):
-        return error_json("Invalid or corrupted ZIP archive", status=400)
-    except (ValidationError, ValueError, zipfile.BadZipFile) as exc:
-        return error_response_for(exc, status=400)
-    except (OSError, RuntimeError) as exc:
-        return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": _public_installed_record(rec.to_dict())})
+def resolve_mod_target_dir(
+    app: web.Application, *, game_id: str | None, target_dir: str | None
+) -> pathlib.Path:
+    """Resolve install target_dir from explicit path or server-side game_id scan (Zero-PII)."""
+    if target_dir is not None:
+        return pathlib.Path(target_dir)
+    if not game_id:
+        raise ValueError("Provide either game_id or target_dir")
+    mgr = app.get(APP_CATALOG_MANAGER_KEY)
+    installed = (
+        scan_installed_games(catalog=mgr.games, user_scan_dirs=mgr.list_user_scan_dirs())
+        if mgr is not None
+        else scan_installed_games()
+    )
+    matched = next((g for g in installed if g.game_id == game_id), None)
+    if matched is None:
+        raise FileNotFoundError(f"Installed game not found: {game_id}")
+    return pathlib.Path(matched.install_dir)
+
+
+def enable_yield_for_installed_mods(
+    app: web.Application, entries: Sequence[ModCatalogEntry | None], game_id: str
+) -> bool:
+    """Enable & persist Direct-HID Yield for any installed direct_hid_yield mod entry (CJ-04)."""
+    engine = app.get(APP_ENGINE_KEY)
+    if engine is None:
+        return False
+    y_games: set[str] = set()
+    for ent in entries:
+        if ent is not None and ent.bridge_mode == "direct_hid_yield":
+            y_games.update({game_id} if game_id else ent.games)
+    if not y_games:
+        return False
+    snap: Any = None
+    for gid in sorted(y_games):
+        snap = engine.toggle_direct_hid_yield_game(gid, True)
+    persist_direct_hid_yield_games(engine, snap)
+    return True
 
 
 async def _handle_mods_uninstall(request: web.Request) -> web.Response:
@@ -693,7 +709,6 @@ def register_mod_routes(
     app.router.add_get("/api/mods/catalog", _handle_mods_catalog)
     app.router.add_post("/api/mods/download", _handle_mods_download)
     app.router.add_post("/api/mods/upload-zip", _handle_mods_upload_zip)
-    app.router.add_post("/api/mods/install", _handle_mods_install)
     app.router.add_post("/api/mods/uninstall", _handle_mods_uninstall)
     app.router.add_get("/api/games/scan", _handle_games_scan)
     app.router.add_get("/api/buyers-guide", _handle_buyers_guide)
