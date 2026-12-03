@@ -395,6 +395,10 @@ def build_dsu_packet(
     return bytes(buf)
 
 
+class _DsuCrcError(ValueError):
+    """Internal ValueError subclass for IEEE CRC-32 verification mismatches."""
+
+
 def parse_dsu_client_packet(datagram: bytes | bytearray | memoryview) -> DsuClientPacket:
     """Validate and decode an incoming CemuHook DSU client packet (`DSUC`)."""
     if type(datagram) is bytes:
@@ -421,7 +425,7 @@ def parse_dsu_client_packet(datagram: bytes | bytearray | memoryview) -> DsuClie
     crc = zlib.crc32(raw[:8])
     crc = zlib.crc32(b"\x00\x00\x00\x00", crc)
     if (zlib.crc32(raw[12:], crc) & 0xFFFFFFFF) != actual_crc:
-        raise ValueError("DSU client packet CRC-32 verification failed")
+        raise _DsuCrcError("DSU client packet CRC-32 verification failed")
     return DsuClientPacket(version, client_id, msg_type, raw[20:])
 
 
@@ -497,6 +501,9 @@ class _DsuDatagramProtocol(asyncio.DatagramProtocol):
     def mark_ready(self) -> None:
         self._ready = True
 
+    def mark_unready(self) -> None:
+        self._ready = False
+
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = transport  # type: ignore[assignment]
 
@@ -508,6 +515,8 @@ class _DsuDatagramProtocol(asyncio.DatagramProtocol):
         ):
             return
         for reply in self._server._handle_datagram(data, addr):
+            if not self._ready:
+                break
             self._server._send_to_peer(transport, reply, addr)
 
     def error_received(self, exc: Exception) -> None:
@@ -515,6 +524,7 @@ class _DsuDatagramProtocol(asyncio.DatagramProtocol):
         (logger.debug if is_reset else logger.warning)("DSU UDP socket error: %s", exc)
 
     def connection_lost(self, exc: Exception | None) -> None:
+        self._ready = False
         transport, self._transport = self._transport, None
         if exc is not None:
             logger.debug("DSU UDP transport closed with error: %s", exc)
@@ -541,7 +551,9 @@ class DsuMotionServer:
         self._state_lock = threading.Lock()
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_loop: asyncio.AbstractEventLoop | None = None
+        self._lifecycle_gen: int = 0
         self._transport: asyncio.DatagramTransport | None = None
+        self._protocol: _DsuDatagramProtocol | None = None
         self._bound_host: str | None = None
         self._bound_port: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -549,7 +561,7 @@ class DsuMotionServer:
         self._closed_sync_event: threading.Event | None = None
         self._clients: dict[_UdpAddr, _DsuSubscriber] = {}
         self._packets_sent = self._packets_received = self._bad_crc_dropped = 0
-        self._clients_rejected = 0
+        self._malformed_dropped = self._clients_rejected = 0
         self._slots: tuple[_DsuSlotState, ...] = tuple(
             _DsuSlotState(slot_id=i) for i in range(DSU_MAX_SLOTS)
         )
@@ -606,14 +618,15 @@ class DsuMotionServer:
 
     def _get_lifecycle_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
-        if self._lifecycle_lock is None or self._lifecycle_loop is not loop:
-            self._lifecycle_lock, self._lifecycle_loop = asyncio.Lock(), loop
-        return self._lifecycle_lock
+        with self._state_lock:
+            if self._lifecycle_lock is None or self._lifecycle_loop is not loop:
+                self._lifecycle_lock, self._lifecycle_loop = asyncio.Lock(), loop
+            return self._lifecycle_lock
 
     def _on_transport_closed(self, transport: asyncio.DatagramTransport | None) -> None:
         with self._state_lock:
             if transport is not None and self._transport is transport:
-                self._transport = self._bound_host = self._bound_port = None
+                self._transport = self._protocol = self._bound_host = self._bound_port = None
                 self._loop = self._closed_event = self._closed_sync_event = None
 
     async def start(self) -> int:
@@ -627,14 +640,26 @@ class DsuMotionServer:
                     and (self._loop is None or self._loop is loop)
                 ):
                     return self._bound_port
-                stale_tx, stale_loop = self._transport, self._loop
+                self._lifecycle_gen += 1
+                my_gen = self._lifecycle_gen
+                stale_tx, stale_proto, stale_loop = self._transport, self._protocol, self._loop
                 stale_evt, stale_sync_evt = self._closed_event, self._closed_sync_event
-                self._transport = self._bound_host = self._bound_port = None
+                if stale_proto is not None:
+                    stale_proto.mark_unready()
+                self._transport = self._protocol = None
                 self._loop = self._closed_event = self._closed_sync_event = None
             if stale_tx is not None:
-                await _close_and_wait_transport(
-                    stale_tx, stale_loop, loop, stale_evt, stale_sync_evt
-                )
+                try:
+                    await _close_and_wait_transport(
+                        stale_tx, stale_loop, loop, stale_evt, stale_sync_evt
+                    )
+                finally:
+                    with self._state_lock:
+                        if self._lifecycle_gen == my_gen:
+                            self._bound_host = self._bound_port = None
+            with self._state_lock:
+                if self._lifecycle_gen != my_gen:
+                    return 0
             closed_evt, closed_sync_evt = asyncio.Event(), threading.Event()
             bind_host, family = _resolve_bind_target(self._host)
 
@@ -648,16 +673,29 @@ class DsuMotionServer:
             sock = transport.get_extra_info("sockname")
             b_host, b_port = (str(sock[0]), int(sock[1])) if sock else ("", 0)
             if not sock or (not self._allow_non_loopback and not _is_loopback_peer(b_host)):
+                proto.mark_unready()
                 _close_transport_safely(transport, loop)
                 raise ValueError(f"DSU server resolved to non-loopback address: {b_host!r}")
             if b_port == DSU_FORBIDDEN_PORT:
+                proto.mark_unready()
                 _close_transport_safely(transport, loop)
                 raise ValueError(f"DSU server bound to forbidden port {DSU_FORBIDDEN_PORT}")
             with self._state_lock:
-                self._transport, self._bound_host, self._bound_port = transport, b_host, b_port
-                self._loop = loop
-                self._closed_event, self._closed_sync_event = closed_evt, closed_sync_evt
-            proto.mark_ready()
+                if self._lifecycle_gen != my_gen:
+                    proto.mark_unready()
+                    invalidated = True
+                else:
+                    self._transport, self._protocol = transport, proto
+                    self._bound_host, self._bound_port = b_host, b_port
+                    self._loop = loop
+                    self._closed_event, self._closed_sync_event = closed_evt, closed_sync_evt
+                    proto.mark_ready()
+                    invalidated = False
+            if invalidated:
+                await _close_and_wait_transport(
+                    transport, loop, loop, closed_evt, closed_sync_evt
+                )
+                return 0
             return b_port
 
     async def stop(self) -> None:
@@ -665,15 +703,24 @@ class DsuMotionServer:
         async with self._get_lifecycle_lock():
             running_loop = asyncio.get_running_loop()
             with self._state_lock:
-                transport, old_loop = self._transport, self._loop
+                self._lifecycle_gen += 1
+                stop_gen = self._lifecycle_gen
+                transport, proto, old_loop = self._transport, self._protocol, self._loop
                 closed_evt, closed_sync_evt = self._closed_event, self._closed_sync_event
-                self._transport = self._bound_host = self._bound_port = None
+                if proto is not None:
+                    proto.mark_unready()
+                self._transport = self._protocol = None
                 self._loop = self._closed_event = self._closed_sync_event = None
-                self._clients.clear()
-            if transport is not None:
-                await _close_and_wait_transport(
-                    transport, old_loop, running_loop, closed_evt, closed_sync_evt
-                )
+            try:
+                if transport is not None:
+                    await _close_and_wait_transport(
+                        transport, old_loop, running_loop, closed_evt, closed_sync_evt
+                    )
+            finally:
+                with self._state_lock:
+                    if self._lifecycle_gen == stop_gen:
+                        self._clients.clear()
+                        self._bound_host = self._bound_port = None
 
     def _evict_expired_locked(self, now: float) -> None:
         ttl = self._client_ttl_s
@@ -727,9 +774,14 @@ class DsuMotionServer:
         _DSU_U32.pack_into(buf, 8, zlib.crc32(buf) & 0xFFFFFFFF)
         return bytes(buf)
 
-    def _drop_bad_packet(self) -> list[bytes]:
+    def _drop_bad_crc(self) -> list[bytes]:
         with self._state_lock:
             self._bad_crc_dropped += 1
+        return []
+
+    def _drop_malformed_packet(self) -> list[bytes]:
+        with self._state_lock:
+            self._malformed_dropped += 1
         return []
 
     def _handle_datagram(self, data: bytes, addr: _UdpAddr) -> list[bytes]:
@@ -741,17 +793,19 @@ class DsuMotionServer:
             self._packets_received += 1
         try:
             pkt = parse_dsu_client_packet(data)
+        except _DsuCrcError:
+            return self._drop_bad_crc()
         except ValueError:
-            return self._drop_bad_packet()
+            return self._drop_malformed_packet()
         if pkt.msg_type == DSU_MSG_VERSION:
             if len(pkt.payload) != 0:
-                return self._drop_bad_packet()
+                return self._drop_malformed_packet()
             ver = _DSU_U16.pack(DSU_PROTOCOL_VERSION)
             return [build_dsu_packet(DSU_MSG_VERSION, ver, self._server_id)]
         if pkt.msg_type == DSU_MSG_PORTS_INFO:
             count = int(_DSU_I32.unpack_from(pkt.payload, 0)[0]) if len(pkt.payload) >= 4 else -1
             if count < 0 or count > 4 or not (4 + count <= len(pkt.payload) <= 8):
-                return self._drop_bad_packet()
+                return self._drop_malformed_packet()
             slots = list(dict.fromkeys(s for s in pkt.payload[4 : 4 + count] if s <= 3))
             with self._state_lock:
                 return [self._build_port_info_packet_locked(s) for s in slots]
@@ -761,10 +815,10 @@ class DsuMotionServer:
 
     def _handle_pad_subscribe(self, payload: bytes, addr: _UdpAddr) -> list[bytes]:
         if len(payload) != 8:
-            return self._drop_bad_packet()
+            return self._drop_malformed_packet()
         flags, slot, mac = _DSU_CLIENT_PAD_REQ.unpack_from(payload, 0)
         if (flags & ~0x03) != 0 or ((flags & 0x01) and slot > 3):
-            return self._drop_bad_packet()
+            return self._drop_malformed_packet()
         matched = _request_matching_slots(flags, slot, mac)
         if not matched:
             return []
@@ -848,11 +902,14 @@ class DsuMotionServer:
         prev_ts, was_connected = slot.last_raw_sensor_ts, slot.connected
         if prev_ts is None:
             slot.unwrapped_sensor_ticks = raw_ts
+            slot.last_raw_sensor_ts = raw_ts
         elif connected and was_connected:
             delta = (raw_ts - prev_ts) & 0xFFFFFFFF
             if delta < 0x80000000:
                 slot.unwrapped_sensor_ticks += delta
-        slot.last_raw_sensor_ts = raw_ts
+                slot.last_raw_sensor_ts = raw_ts
+        else:
+            slot.last_raw_sensor_ts = raw_ts
         return (slot.unwrapped_sensor_ticks // SENSOR_TIMESTAMP_TICKS_PER_US) & 0xFFFFFFFFFFFFFFFF
 
     @staticmethod
@@ -933,6 +990,7 @@ class DsuMotionServer:
                 "active_clients": len(self._clients), "packets_sent": self._packets_sent,
                 "packets_received": self._packets_received,
                 "bad_crc_dropped": self._bad_crc_dropped,
+                "malformed_dropped": self._malformed_dropped,
                 "clients_rejected": self._clients_rejected,
                 "connected_slots": [s.slot_id for s in self._slots if s.connected],
             }

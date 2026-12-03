@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 _PROCESS_POWER_THROTTLING_INFO_CLASS: int = 4
 _PROCESS_POWER_THROTTLING_CURRENT_VERSION: int = 1
+_PROCESS_POWER_THROTTLING_EXECUTION_SPEED: int = 0x00000001
 _PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: int = 0x00000004
 
 
@@ -36,27 +37,80 @@ _TIMER_REFCOUNT: int = 0
 _TIMER_WINMM_DLL: Any = None
 _TIMER_K32_DLL: Any = None
 _TIMER_POWER_OPTED_OUT: bool = False
+_TIMER_SAVED_POWER_STATE: tuple[int, int] | None = None
 _TIMER_ATEXIT_REGISTERED: bool = False
 
 
-def _set_process_timer_throttling(k32: Any, *, opt_out: bool) -> bool:
-    """Opt out of (or restore) Win11 EcoQoS timer-resolution throttling; no-op on older OS."""
+def _query_process_power_throttling(k32: Any) -> tuple[int, int] | None:
+    """Query live PROCESS_POWER_THROTTLING_STATE (ControlMask, StateMask) if available."""
     try:
         get_proc = k32.GetCurrentProcess
-        set_info = k32.SetProcessInformation
+        get_info = getattr(k32, "GetProcessInformation", None)
+        if get_info is None:
+            return None
         get_proc.argtypes = []
         get_proc.restype = ctypes.c_void_p
-        set_info.argtypes = [
+        get_info.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int,
             ctypes.c_void_p,
             wintypes.DWORD,
         ]
+        get_info.restype = wintypes.BOOL
+        cur = _ProcessPowerThrottlingState(_PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0, 0)
+        ok = bool(
+            get_info(
+                get_proc(),
+                _PROCESS_POWER_THROTTLING_INFO_CLASS,
+                ctypes.byref(cur),
+                ctypes.sizeof(cur),
+            )
+        )
+        if not ok:
+            return None
+        return int(cur.ControlMask), int(cur.StateMask)
+    except (AttributeError, OSError, ctypes.ArgumentError, TypeError, ValueError):
+        return None
+
+
+def _compute_throttling_masks(
+    base_ctrl: int,
+    base_state: int,
+    *,
+    opt_out: bool,
+    prior_state: tuple[int, int] | None,
+) -> tuple[int, int]:
+    bit = _PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    other_ctrl, other_state = base_ctrl & ~bit, base_state & ~bit
+    if opt_out:
+        return other_ctrl | bit, other_state
+    saved_ctrl = (prior_state[0] & bit) if prior_state is not None else 0
+    saved_state = (prior_state[1] & bit) if prior_state is not None else 0
+    return other_ctrl | saved_ctrl, other_state | saved_state
+
+
+def _set_process_timer_throttling(
+    k32: Any,
+    *,
+    opt_out: bool,
+    prior_state: tuple[int, int] | None = None,
+) -> bool:
+    """Opt out of (or restore) Win11 EcoQoS timer throttling while preserving other bits."""
+    try:
+        get_proc = k32.GetCurrentProcess
+        set_info = k32.SetProcessInformation
+        get_proc.argtypes, get_proc.restype = [], ctypes.c_void_p
+        set_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         set_info.restype = wintypes.BOOL
+        queried = _query_process_power_throttling(k32)
+        base_ctrl, base_state = (
+            queried if queried is not None else (prior_state or (0, 0))
+        )
+        new_ctrl, new_state = _compute_throttling_masks(
+            base_ctrl, base_state, opt_out=opt_out, prior_state=prior_state
+        )
         state = _ProcessPowerThrottlingState(
-            _PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            _PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION if opt_out else 0,
-            0,
+            _PROCESS_POWER_THROTTLING_CURRENT_VERSION, new_ctrl, new_state
         )
         return bool(
             set_info(
@@ -72,12 +126,14 @@ def _set_process_timer_throttling(k32: Any, *, opt_out: bool) -> bool:
 
 def _teardown_timer_locked() -> None:
     """Restore EcoQoS and end 1ms period while holding _TIMER_LOCK (CJ-18 race-free)."""
-    global _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT, _TIMER_WINMM_DLL
-    winmm, k32, power_ok = _TIMER_WINMM_DLL, _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT
+    global _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT, _TIMER_SAVED_POWER_STATE, _TIMER_WINMM_DLL
+    winmm, k32 = _TIMER_WINMM_DLL, _TIMER_K32_DLL
+    power_ok, saved_state = _TIMER_POWER_OPTED_OUT, _TIMER_SAVED_POWER_STATE
     _TIMER_WINMM_DLL = _TIMER_K32_DLL = None
     _TIMER_POWER_OPTED_OUT = False
+    _TIMER_SAVED_POWER_STATE = None
     if power_ok and k32 is not None:
-        _set_process_timer_throttling(k32, opt_out=False)
+        _set_process_timer_throttling(k32, opt_out=False, prior_state=saved_state)
     if winmm is not None:
         with contextlib.suppress(Exception):
             winmm.timeEndPeriod(1)
@@ -92,12 +148,25 @@ def _cleanup_high_res_timer_at_exit() -> None:
         _teardown_timer_locked()
 
 
+def _begin_winmm_1ms(loader: Callable[[str], Any]) -> Any | None:
+    try:
+        winmm = loader("winmm")
+        winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
+        winmm.timeBeginPeriod.restype = ctypes.c_uint
+        winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
+        winmm.timeEndPeriod.restype = ctypes.c_uint
+        return winmm if int(winmm.timeBeginPeriod(1)) == 0 else None
+    except (OSError, ValueError, ctypes.ArgumentError) as exc:
+        logger.debug("winmm.timeBeginPeriod(1) unavailable: %s", exc)
+        return None
+
+
 def acquire_high_res_timer_1ms(
     *, _dll_loader: Callable[[str], Any] | None = None
 ) -> bool:
     """Refcounted 1ms Win32 timer + Win11 EcoQoS timer opt-out (0->1 acquires)."""
     global _TIMER_ATEXIT_REGISTERED, _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT
-    global _TIMER_REFCOUNT, _TIMER_WINMM_DLL
+    global _TIMER_REFCOUNT, _TIMER_SAVED_POWER_STATE, _TIMER_WINMM_DLL
     if sys.platform != "win32":
         return False
     loader = _load_system_dll if _dll_loader is None else _dll_loader
@@ -105,32 +174,33 @@ def acquire_high_res_timer_1ms(
         if _TIMER_REFCOUNT > 0:
             _TIMER_REFCOUNT += 1
             return True
-        try:
-            winmm = loader("winmm")
-            winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
-            winmm.timeBeginPeriod.restype = ctypes.c_uint
-            winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
-            winmm.timeEndPeriod.restype = ctypes.c_uint
-            if int(winmm.timeBeginPeriod(1)) != 0:
-                return False
-        except (OSError, ValueError, ctypes.ArgumentError) as exc:
-            logger.debug("winmm.timeBeginPeriod(1) unavailable: %s", exc)
+        if (winmm := _begin_winmm_1ms(loader)) is None:
             return False
         k32: Any = None
         power_ok = False
+        saved_state: tuple[int, int] | None = None
         try:
-            k32 = loader("kernel32")
-            power_ok = _set_process_timer_throttling(k32, opt_out=True)
-        except OSError:
-            k32 = None
-        _TIMER_REFCOUNT = 1
-        _TIMER_WINMM_DLL = winmm
-        _TIMER_K32_DLL = k32
-        _TIMER_POWER_OPTED_OUT = power_ok
-        if not _TIMER_ATEXIT_REGISTERED:
-            atexit.register(_cleanup_high_res_timer_at_exit)
-            _TIMER_ATEXIT_REGISTERED = True
-        return True
+            try:
+                k32 = loader("kernel32")
+                saved_state = _query_process_power_throttling(k32)
+                power_ok = _set_process_timer_throttling(k32, opt_out=True, prior_state=saved_state)
+            except OSError:
+                k32 = None
+            _TIMER_REFCOUNT, _TIMER_WINMM_DLL, _TIMER_K32_DLL = 1, winmm, k32
+            _TIMER_POWER_OPTED_OUT, _TIMER_SAVED_POWER_STATE = power_ok, saved_state
+            if not _TIMER_ATEXIT_REGISTERED:
+                atexit.register(_cleanup_high_res_timer_at_exit)
+                _TIMER_ATEXIT_REGISTERED = True
+            return True
+        except BaseException:
+            _TIMER_REFCOUNT = 0
+            _TIMER_WINMM_DLL = _TIMER_K32_DLL = _TIMER_SAVED_POWER_STATE = None
+            _TIMER_POWER_OPTED_OUT = False
+            if power_ok and k32 is not None:
+                _set_process_timer_throttling(k32, opt_out=False, prior_state=saved_state)
+            with contextlib.suppress(Exception):
+                winmm.timeEndPeriod(1)
+            raise
 
 
 def release_high_res_timer_1ms() -> None:

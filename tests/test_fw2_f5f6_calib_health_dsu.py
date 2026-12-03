@@ -1085,7 +1085,7 @@ class TestDsuMotionServerLiveUdp:
         assert server._handle_datagram(sub_all, ("::ffff:192.168.1.5", 40000)) == []
         assert server.get_status()["packets_received"] == 0
 
-        # Malformed payloads & invalid 0x100002 flags/slot increment bad_crc_dropped, not clients
+        # Malformed valid-CRC payloads increment malformed_dropped (not bad_crc_dropped or clients)
         for malformed in (
             _oracle_build_dsuc(DSU_MSG_PORTS_INFO, b"\x01\x02"),
             _oracle_build_dsuc(DSU_MSG_PORTS_INFO, struct.pack("<i", 9)),
@@ -1096,7 +1096,8 @@ class TestDsuMotionServerLiveUdp:
             _oracle_build_dsuc(DSU_MSG_PAD_DATA, struct.pack("<BB6s", 0x03, 99, b"\x00" * 6)),
         ):
             assert server._handle_datagram(malformed, ("127.0.0.1", 40001)) == []
-        assert server.get_status()["bad_crc_dropped"] == 7
+        assert server.get_status()["malformed_dropped"] == 7
+        assert server.get_status()["bad_crc_dropped"] == 0
         assert server.get_status()["active_clients"] == 0
         assert server._handle_datagram(
             _oracle_build_dsuc(0x100099, b""), ("127.0.0.1", 40001)
