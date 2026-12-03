@@ -61,7 +61,17 @@ class _HidSession:
     write_buf_size: int = 0
     write_ol: _Overlapped | None = None
     write_xfer: wintypes.DWORD = field(default_factory=lambda: wintypes.DWORD(0))
-    sem_timeout_streak: int = 0
+    read_sem_timeout_streak: int = 0
+    write_sem_timeout_streak: int = 0
+
+    @property
+    def sem_timeout_streak(self) -> int:
+        return max(self.read_sem_timeout_streak, self.write_sem_timeout_streak)
+
+    @sem_timeout_streak.setter
+    def sem_timeout_streak(self, value: int) -> None:
+        self.read_sem_timeout_streak = value
+        self.write_sem_timeout_streak = value
 
     def slot_handle(self, slot: _HandleSlot) -> int:
         if slot == "handle":
@@ -399,18 +409,32 @@ def _session_get_feature_raw(
     return bytes(buf[: min(n_ret, feat_len)]), 0, feat_len, False
 
 
-def _record_io_outcome(session: _HidSession, *, ok: bool, err: int) -> bool:
-    """Track ERROR_SEM_TIMEOUT(121) streak; return True iff hard disconnect occurred."""
+def _record_io_outcome(
+    session: _HidSession, *, ok: bool, err: int, is_read: bool = True
+) -> bool:
+    """Track per-direction ERROR_SEM_TIMEOUT(121) streak; return True iff hard disconnect."""
     if ok:
-        session.sem_timeout_streak = 0
+        if is_read:
+            session.read_sem_timeout_streak = 0
+        else:
+            session.write_sem_timeout_streak = 0
         return False
     if err in _DISCONNECT_ERRORS:
-        session.sem_timeout_streak = 0
+        if is_read:
+            session.read_sem_timeout_streak = 0
+        else:
+            session.write_sem_timeout_streak = 0
         return True
     if err == _TRANSIENT_TIMEOUT_ERROR:
-        session.sem_timeout_streak += 1
-        return session.sem_timeout_streak >= _TRANSIENT_TIMEOUT_THRESHOLD
-    session.sem_timeout_streak = 0
+        if is_read:
+            session.read_sem_timeout_streak += 1
+            return session.read_sem_timeout_streak >= _TRANSIENT_TIMEOUT_THRESHOLD
+        session.write_sem_timeout_streak += 1
+        return session.write_sem_timeout_streak >= _TRANSIENT_TIMEOUT_THRESHOLD
+    if is_read:
+        session.read_sem_timeout_streak = 0
+    else:
+        session.write_sem_timeout_streak = 0
     return False
 
 
@@ -448,8 +472,8 @@ def _session_read_raw(
         on_orphan=_on_read_orphan, ol=ol, transferred=xfer,
     )
     if not ok:
-        return None, _record_io_outcome(session, ok=False, err=err)
-    _record_io_outcome(session, ok=True, err=0)
+        return None, _record_io_outcome(session, ok=False, err=err, is_read=True)
+    _record_io_outcome(session, ok=True, err=0, is_read=True)
     if n_read <= 0:
         return None, False
     return ctypes.string_at(ctypes.addressof(buf), min(n_read, buf_size)), False

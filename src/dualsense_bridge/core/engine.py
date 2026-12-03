@@ -160,11 +160,8 @@ class DualSenseWorkbenchEngine(
         try:
             await _hid_async.stop_engine_lifecycle(self)
         except BaseException:
-            prelock = _hid_async.consume_prelock_stop_cancel(cur)
-            if (
-                not prelock and self._fw3.stop_gen == sgen_before
-                and not self._lifecycle_lock.locked()
-            ):
+            pre = _hid_async.consume_prelock_stop_cancel(cur)
+            if not pre and self._fw3.stop_gen == sgen_before and not self._lifecycle_lock.locked():
                 self._fw3.close_all()
             raise
     def _on_fw2_transport_reset(self, tx: ControllerTransport) -> None:
@@ -178,8 +175,18 @@ class DualSenseWorkbenchEngine(
     def _notify_live_haptics_transport(self) -> None:
         tx, mode, is_mock = self._tx_context()
         self._audio.notify_live_haptics_transport(
-            self._live_haptics, tx, connection_mode=mode, is_mock=is_mock
-        )
+            self._live_haptics, tx, connection_mode=mode, is_mock=is_mock)
+    def disarm_for_suspend(self) -> bool:
+        """Thread-safely disarm adaptive triggers (0x05) under _flush_lock on PC suspend."""
+        with self._flush_lock:
+            tx = self._transport
+            if not getattr(tx, "is_connected", False) or self._policy.yield_active:
+                return False
+            off = TriggerEffect(mode="off")
+            with contextlib.suppress(OSError, RuntimeError):
+                tx.send_output(OutputCommand(left_trigger=off, right_trigger=off))
+                return True
+        return False
     def _swap_transport(self, new_transport: ControllerTransport) -> ControllerTransport:
         self._audio.cancel_active_burst()
         with self._flush_lock:
@@ -209,8 +216,7 @@ class DualSenseWorkbenchEngine(
     ) -> bool:
         return self._policy.apply_yield_and_game_layer(
             game, connection_mode=self.effective_connection_mode,
-            now=now, defer_speaker_mute=defer_speaker_mute,
-        )[0]
+            now=now, defer_speaker_mute=defer_speaker_mute)[0]
     def set_connection_policy(
         self, *, force_override_native: bool | None = None,
         simulated_connection_mode: ConnectionMode | None = None,
@@ -221,8 +227,7 @@ class DualSenseWorkbenchEngine(
         if self._policy.apply_connection_policy(
             self._transport, force_override_native=force_override_native,
             simulated_connection_mode=simulated_connection_mode,
-            direct_hid_yield_games=direct_hid_yield_games, now=clean_now,
-        ):
+            direct_hid_yield_games=direct_hid_yield_games, now=clean_now):
             self._notify_live_haptics_transport()
         if self._policy.yield_active:
             self._record_yield_wiretap(now=clean_now)
@@ -302,8 +307,7 @@ class DualSenseWorkbenchEngine(
             if inp is not None:
                 fw2_flush = self._on_fw2_input_sample(tx, inp, now=now)
         changed, needs_mute = self._poll_game_and_auto_follow(
-            now=now, poll_game=poll_game, defer_speaker_mute=defer_speaker_mute
-        )
+            now=now, poll_game=poll_game, defer_speaker_mute=defer_speaker_mute)
         li = self._latest_input
         a2t_fired = self._audio.feed_live_audio_trigger(
             self._arbiter, self._live_haptics.get_status(),
@@ -316,14 +320,11 @@ class DualSenseWorkbenchEngine(
         self._step_resolved = replace(resolved, command=eff_cmd)
         if self._fw3.wiretap_enabled and changed:
             self._fw3.record_arbitration_state(
-                resolved, eff_cmd, yield_active=self._policy.yield_active, now=now
-            )
+                resolved, eff_cmd, yield_active=self._policy.yield_active, now=now)
         with self._flush_lock:
             last_cmd = self._last_sent_command
-        return (
-            changed or a2t_fired or fw2_flush or (last_cmd is not None and eff_cmd != last_cmd),
-            needs_mute,
-        )
+        return (changed or a2t_fired or fw2_flush
+                or (last_cmd is not None and eff_cmd != last_cmd), needs_mute)
     def _consume_step_resolved(self) -> _ResArb | None:
         res, self._step_resolved = self._step_resolved, None
         return res
@@ -640,7 +641,6 @@ class DualSenseWorkbenchEngine(
     async def start_dsu(self, host: str = "127.0.0.1", port: int = 26760) -> _Dict:
         return await self._fw2.start_dsu(host=host, port=port)
     async def stop_dsu(self) -> _Dict: return await self._fw2.stop_dsu()
-
     def get_snapshot(
         self, *, now: float | None = None, _pre_resolved: _ResArb | None = None
     ) -> _Dict:

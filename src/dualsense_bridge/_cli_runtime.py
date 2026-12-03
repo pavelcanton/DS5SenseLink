@@ -718,14 +718,21 @@ def run_autostart_cli(action: str, *, port: int = 8765, as_json: bool = False) -
         set_autostart_enabled,
     )
 
-    if action == "on":
-        set_autostart_enabled(True, port=port)
-    elif action == "off":
-        set_autostart_enabled(False, port=port)
-    elif action != "status":
-        err(f"ERROR: Unsupported autostart action: {action!r}")
+    try:
+        if action == "on":
+            set_autostart_enabled(True, port=port)
+        elif action == "off":
+            set_autostart_enabled(False, port=port)
+        elif action != "status":
+            err(f"ERROR: Unsupported autostart action: {clean_cli_text(str(action))!r}")
+            return 2
+        audit = get_autostart_audit()
+    except ValueError as exc:
+        err(f"ERROR: {clean_cli_text(str(exc))}")
         return 2
-    audit = get_autostart_audit()
+    except (OSError, RuntimeError) as exc:
+        err(f"ERROR: Autostart command failed: {clean_cli_text(str(exc))}")
+        return 1
     if as_json:
         safe_print(json.dumps(audit, indent=2, ensure_ascii=True))
     else:

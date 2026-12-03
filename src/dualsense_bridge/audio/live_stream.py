@@ -691,16 +691,20 @@ class LiveAudioHapticsWorker:
         denied_pid: int | None = None
         denied_cb: Callable[[int | None, str], None] | None = None
         with self._lock:
-            ppl_fb = (self._capture_factory is not self._default_capture_factory
-                      and _wc._is_access_denied_error(exc))
-            if ppl_fb:
-                denied_pid, denied_cb = self._last_capture_pid, self._on_capture_access_denied
-                self._capture_factory = self._default_capture_factory
-                self._last_capture_pid = None
+            is_custom = self._capture_factory is not self._default_capture_factory
+            ppl_fb = is_custom and _wc._is_access_denied_error(exc)
             hw_disc = self._requested_sink_mode != "mock" and not self._transport_connected
             should_recover = _is_recoverable_device_error(exc) or self._reconnecting or hw_disc
+            custom_fb = is_custom and not ppl_fb and not should_recover
+            if ppl_fb or custom_fb:
+                if ppl_fb:
+                    denied_pid, denied_cb = self._last_capture_pid, self._on_capture_access_denied
+                self._capture_factory, self._last_capture_pid = self._default_capture_factory, None
         if ppl_fb:
             _wcap._emit_access_denied(self._denied_pids, denied_pid, denied_cb, safe_err, logger)
+            return True, self._reconnect_backoff_min_s
+        if custom_fb:
+            logger.warning("Live A2H (%s) custom capture failed, reverting: %s", mode, safe_err)
             return True, self._reconnect_backoff_min_s
         if not should_recover:
             self._record_worker_error(mode, safe_err, ctx.gen)

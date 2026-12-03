@@ -23,14 +23,15 @@ logger = logging.getLogger(__name__)
 AUTOSTART_REG_PATH, AUTOSTART_VALUE_NAME = _ep.AUTOSTART_REG_PATH, _ep.AUTOSTART_VALUE_NAME
 build_autostart_command, get_autostart_enabled, set_autostart_enabled = (
     _ep.build_autostart_command, _ep.get_autostart_enabled, _ep.set_autostart_enabled)
-WM_NULL, WM_DESTROY, WM_CLOSE, WM_CONTEXTMENU = 0x0000, 0x0002, 0x0010, 0x007B
+WM_NULL, WM_DESTROY, WM_CLOSE, WM_SETTINGCHANGE, WM_CONTEXTMENU = 0, 2, 0x10, 0x1A, 0x7B
 WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_APP = 0x0202, 0x0203, 0x0205, 0x8000
 WM_TRAY_CALLBACK, WM_TRAY_UPDATE, WM_TRAY_NOTIFY = WM_APP + 1, WM_APP + 2, WM_APP + 3
 NIM_ADD, NIM_MODIFY, NIM_DELETE, NIM_SETVERSION = 0, 1, 2, 4
 NOTIFYICON_VERSION_4 = 4
-NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 1, 2, 4, 0x10
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO, NIF_SHOWTIP = 1, 2, 4, 0x10, 0x00000080
 NIIF_INFO, NIIF_WARNING, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME = 0x01, 0x02, 0x10, 0x80
-NIN_BALLOONUSERCLICK, MAX_INFO_TITLE_UTF16_UNITS, MAX_INFO_BODY_UTF16_UNITS = 0x0405, 63, 255
+NIN_SELECT, NIN_KEYSELECT, NIN_BALLOONUSERCLICK = 0x0400, 0x0401, 0x0405
+MAX_INFO_TITLE_UTF16_UNITS, MAX_INFO_BODY_UTF16_UNITS = 63, 255
 WS_EX_TOOLWINDOW, IDI_APPLICATION, MAX_TOOLTIP_UTF16_UNITS = 0x00000080, 32512, 127
 HWND_MESSAGE: ctypes.c_void_p = ctypes.c_void_p(-3)
 MF_STRING, MF_GRAYED, MF_CHECKED, MF_POPUP, MF_SEPARATOR = 0x0000, 0x0001, 0x0008, 0x0010, 0x0800
@@ -200,9 +201,10 @@ class Win32TrayBackend:
         self._pending_notify: tuple[str, str, int] | None = None
         self._last_lclick_ts = 0.0
     def _build_nid(self, tooltip: str = "", *, hwnd: Any = None) -> NOTIFYICONDATAW:
+        flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
         return NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW),
             hWnd=self._hwnd if hwnd is None else hwnd, uID=self._icon_id,
-            uFlags=NIF_MESSAGE | NIF_ICON | NIF_TIP, uCallbackMessage=WM_TRAY_CALLBACK,
+            uFlags=flags, uCallbackMessage=WM_TRAY_CALLBACK,
             hIcon=self._hicon, uVersion=NOTIFYICON_VERSION_4,
             szTip=_truncate_utf16(_CTRL_RE.sub("", tooltip), MAX_TOOLTIP_UTF16_UNITS))
     def _init_win32(self, libs: Win32TrayLibs, state: TrayState) -> bool:
@@ -253,7 +255,7 @@ class Win32TrayBackend:
     def _handle_tray_msg(self, libs: Win32TrayLibs, msg: int, lparam: int) -> bool:
         if msg == WM_TRAY_CALLBACK:
             ev = int(lparam) & 0xFFFF
-            if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+            if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK, NIN_SELECT, NIN_KEYSELECT):
                 self._on_tray_left_click()
             elif ev == NIN_BALLOONUSERCLICK:
                 _safe_call("on_balloon_click",
@@ -272,8 +274,8 @@ class Win32TrayBackend:
                 libs.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
             return True
         tb = self._taskbar_created_msg
-        if msg == WM_TRAY_UPDATE or (tb and msg == tb):
-            readd = msg != WM_TRAY_UPDATE
+        if msg in (WM_TRAY_UPDATE, WM_SETTINGCHANGE) or (tb and msg == tb):
+            readd = bool(tb and msg == tb)
             with self._io_lock:
                 hwnd, active = self._hwnd, self._icon_added
             if hwnd and (readd or active):
@@ -441,11 +443,14 @@ class WindowsTrayController:
     def update_state(self, state: TrayState) -> None:
         if not isinstance(state, TrayState):
             raise ValueError(f"state must be TrayState, got {type(state).__name__}")
-        tip = format_tray_tooltip(state)
         with self._lock:
+            if state == self._state:
+                return
             self._state, running = state, self._running
         if running:
-            _safe_call("update_tooltip", self._backend.update_tooltip, tip, state)
+            _safe_call(
+                "update_tooltip", self._backend.update_tooltip, format_tray_tooltip(state), state
+            )
     def show_notification(self, title: str, message: str, *, level: str = "info") -> bool:
         fn = getattr(self._backend, "show_notification", None) if self.is_running else None
         try:

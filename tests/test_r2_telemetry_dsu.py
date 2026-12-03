@@ -586,7 +586,7 @@ def test_r2_dsu_client_flood_ttl_eviction_mac_slot_spoofing_and_counter_u32_wrap
         srv._handle_datagram(req, ("127.0.0.1", 41000 + i))
 
     st = srv.get_status()
-    assert st["active_clients"] == 16 and st["clients_rejected"] == 185
+    assert st["active_clients"] == 16 and st["clients_rejected"] == 145
     assert legit_addr in srv._clients
 
     srv._packet_counter = 0xFFFFFFFE

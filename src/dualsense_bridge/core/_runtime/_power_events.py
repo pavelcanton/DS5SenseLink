@@ -195,11 +195,25 @@ class Win32PowerEventsWatcher:
             return False
         if rc != 0 or not handle.value:
             return False
+        aborted_stopped = False
+        aborted_dup = False
         with self._lock:
-            self._powrprof = dll
-            self._cb_ref = cb
-            self._params_ref = params
-            self._reg_handle = handle
+            if self._stopped:
+                aborted_stopped = True
+            elif self._reg_handle is not None:
+                aborted_dup = True
+            else:
+                self._powrprof = dll
+                self._cb_ref = cb
+                self._params_ref = params
+                self._reg_handle = handle
+        if aborted_stopped or aborted_dup:
+            try:
+                with contextlib.suppress(OSError, AttributeError):
+                    dll.PowerUnregisterSuspendResumeNotification(handle)
+            finally:
+                _ = (cb, params)
+            return not aborted_stopped
         return True
 
     def _fire_resume(self) -> None:
@@ -255,13 +269,16 @@ class Win32PowerEventsWatcher:
             timer, self._resume_timer = self._resume_timer, None
             handle, self._reg_handle = self._reg_handle, None
             dll, self._powrprof = self._powrprof, None
-            self._cb_ref = None
-            self._params_ref = None
-        if timer is not None:
-            timer.cancel()
-        if dll is not None and handle is not None:
-            with contextlib.suppress(OSError, AttributeError):
-                dll.PowerUnregisterSuspendResumeNotification(handle)
+            cb_ref, self._cb_ref = self._cb_ref, None
+            params_ref, self._params_ref = self._params_ref, None
+        try:
+            if timer is not None:
+                timer.cancel()
+            if dll is not None and handle is not None:
+                with contextlib.suppress(OSError, AttributeError):
+                    dll.PowerUnregisterSuspendResumeNotification(handle)
+        finally:
+            _ = (cb_ref, params_ref)
 
 
 def apply_engine_suspend(engine: Any) -> None:
@@ -271,13 +288,20 @@ def apply_engine_suspend(engine: Any) -> None:
         with contextlib.suppress(Exception):
             if lh.get_status().running:
                 lh.set_paused(True, reason="system_suspend")
+    disarm_fn = getattr(engine, "disarm_for_suspend", None)
+    if callable(disarm_fn):
+        with contextlib.suppress(OSError, RuntimeError):
+            disarm_fn()
+        return
     pol = getattr(engine, "_policy", None)
     tx = getattr(engine, "_transport", None)
     if tx is None or not getattr(tx, "is_connected", False):
         return
     if pol is not None and getattr(pol, "yield_active", False):
         return
-    with contextlib.suppress(OSError, RuntimeError):
+    flush_lock = getattr(engine, "_flush_lock", None)
+    lock_ctx = flush_lock if flush_lock is not None else contextlib.nullcontext()
+    with lock_ctx, contextlib.suppress(OSError, RuntimeError):
         tx.send_output(OutputCommand(left_trigger=_OFF_TRIGGER, right_trigger=_OFF_TRIGGER))
 
 

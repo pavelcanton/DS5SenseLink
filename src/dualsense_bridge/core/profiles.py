@@ -876,20 +876,23 @@ class ProfileStore:
                 return "custom"
             return "builtin_override" if safe_id in self._disk_ids else "builtin"
 
+    def _save_locked(self, safe_id: str, profile: ProfileConfigModel) -> ProfileConfigModel:
+        folded = safe_id.casefold()
+        if any(k != safe_id and k.casefold() == folded for k in self._profiles):
+            raise ValueError(f"Case-colliding profile id: {safe_id!r}")
+        refuse_symlink_or_reparse(self._dir, label="profile directory")
+        self._dir.mkdir(parents=True, exist_ok=True)
+        target = self._safe_profile_path_locked(safe_id)
+        _atomic_write_text(target, profile.model_dump_json(indent=2))
+        self._profiles[safe_id] = profile
+        self._disk_ids.add(safe_id)
+        return profile
+
     def save(self, profile: ProfileConfigModel) -> ProfileConfigModel:
         safe_id = sanitize_profile_id(profile.id)
         profile.to_output_command()
         with self._lock:
-            folded = safe_id.casefold()
-            if any(k != safe_id and k.casefold() == folded for k in self._profiles):
-                raise ValueError(f"Case-colliding profile id: {safe_id!r}")
-            refuse_symlink_or_reparse(self._dir, label="profile directory")
-            self._dir.mkdir(parents=True, exist_ok=True)
-            target = self._safe_profile_path_locked(safe_id)
-            _atomic_write_text(target, profile.model_dump_json(indent=2))
-            self._profiles[safe_id] = profile
-            self._disk_ids.add(safe_id)
-            return profile
+            return self._save_locked(safe_id, profile)
 
     def delete_custom(self, profile_id: str) -> bool:
         """Delete a custom profile from disk & memory; raises PermissionError on built-in."""
@@ -936,7 +939,8 @@ class ProfileStore:
             if dst_id in self._profiles or any(k.casefold() == folded for k in self._profiles):
                 raise FileExistsError(f"Profile already exists: {dst_id}")
             src = self._profiles[src_id]
-        raw_name = name.strip() if (name is not None and name.strip()) else f"{src.name} (Copy)"
-        payload = src.model_dump(mode="python") | {"id": dst_id, "name": raw_name[:64]}
-        cloned = ProfileConfigModel.model_validate(payload)
-        return self.save(cloned)
+            raw_name = name.strip() if (name is not None and name.strip()) else f"{src.name} (Copy)"
+            payload = src.model_dump(mode="python") | {"id": dst_id, "name": raw_name[:64]}
+            cloned = ProfileConfigModel.model_validate(payload)
+            cloned.to_output_command()
+            return self._save_locked(dst_id, cloned)

@@ -5,16 +5,12 @@ from __future__ import annotations
 import ctypes
 import logging
 import math
-import re
-import struct
 import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from typing import Any
+from dataclasses import replace
 
-from dualsense_bridge.protocol import reports as _reports_mod
 from dualsense_bridge.protocol.constants import (
     AUDIO_CONTROL2_DEFAULT,
     AUDIO_CONTROL_SPEAKER_MUTE_HAPTICS,
@@ -33,13 +29,18 @@ from dualsense_bridge.protocol.constants import (
 )
 from dualsense_bridge.protocol.crc32 import extract_bt_feature_report
 from dualsense_bridge.protocol.reports import (
+    DS5DongleSnapshot,
     InputState,
     OutputCommand,
     build_bt_haptics_report,
     build_bt_output_report,
     build_usb_output_report,
+    compute_ds5_dongle_warnings,
     parse_bt_compat_input_report,
     parse_bt_input_report,
+    parse_ds5_dongle_config,
+    parse_ds5_dongle_telemetry,
+    parse_ds5_dongle_version,
     parse_usb_input_report,
 )
 from dualsense_bridge.transport._win32_api import (
@@ -77,143 +78,40 @@ _HID_INPUT_RING_BUFFERS = 2
 _DS5_DONGLE_CONFIG_ID = 0xF7
 _DS5_DONGLE_VERSION_ID = 0xF8
 _DS5_DONGLE_TELEMETRY_ID = 0xF9
-_DS5_DONGLE_MIN_CONFIG_LEN = 31
-_DS5_DONGLE_CONFIG_V5 = 5
 _DS5_DONGLE_POLL_INTERVAL_S = 1.0
-_DS5_DONGLE_WEAK_RSSI_DBM = -78
-_DS5_DONGLE_MIN_FW = (0, 8, 0)
-_SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True, slots=True)
-class _FallbackDS5DongleSnapshot:
-    detected: bool = False
-    feature_0xf8_supported: bool = False
-    firmware_version: str = ""
-    config_version: int | None = None
-    rssi_dbm: int | None = None
-    lock_volume: int | None = None
-    trigger_reduce: int | None = None
-    mic_select: int | None = None
-    speaker_select: int | None = None
-    mic_active: bool = False
-    speaker_active: bool = False
-    warnings: tuple[str, ...] = ()
-
-    def to_public_dict(self) -> dict[str, object]:
-        return {
-            "detected": self.detected,
-            "feature_0xf8_supported": self.feature_0xf8_supported,
-            "firmware_version": self.firmware_version,
-            "config_version": self.config_version,
-            "rssi_dbm": self.rssi_dbm,
-            "lock_volume": self.lock_volume,
-            "trigger_reduce": self.trigger_reduce,
-            "mic_select": self.mic_select,
-            "speaker_select": self.speaker_select,
-            "mic_active": self.mic_active,
-            "speaker_active": self.speaker_active,
-            "warnings": list(self.warnings),
-        }
-
-
-def _make_dongle_snapshot(**kwargs: Any) -> Any:
-    cls = getattr(_reports_mod, "DS5DongleSnapshot", _FallbackDS5DongleSnapshot)
-    return cls(**kwargs)
-
-
 def _parse_dongle_version_bytes(raw: bytes) -> str:
-    fn = getattr(_reports_mod, "parse_ds5_dongle_version", None)
-    if callable(fn):
-        try:
-            return str(fn(raw))
-        except ValueError:
-            return ""
-    if len(raw) < 2 or raw[0] != _DS5_DONGLE_VERSION_ID:
+    try:
+        return parse_ds5_dongle_version(raw)
+    except ValueError:
         return ""
-    body = raw[1:].split(b"\x00", 1)[0]
-    cleaned = "".join(chr(b) for b in body if 0x20 <= b <= 0x7E).strip()
-    return cleaned[:32]
 
 
 def _parse_dongle_config_bytes(raw: bytes) -> dict[str, int | None]:
-    fn = getattr(_reports_mod, "parse_ds5_dongle_config", None)
-    if callable(fn):
-        try:
-            res: dict[str, int | None] = fn(raw)
-            return res
-        except ValueError:
-            return {"config_version": None}
-    if len(raw) < 2 or raw[0] != _DS5_DONGLE_CONFIG_ID:
+    try:
+        return parse_ds5_dongle_config(raw)
+    except ValueError:
         return {"config_version": None}
-    body = raw[1:]
-    cfg_ver = int(body[0])
-    if cfg_ver != _DS5_DONGLE_CONFIG_V5 or len(body) < _DS5_DONGLE_MIN_CONFIG_LEN:
-        return {
-            "config_version": cfg_ver,
-            "lock_volume": None,
-            "trigger_reduce": None,
-            "mic_select": None,
-            "speaker_select": None,
-        }
-    return {
-        "config_version": cfg_ver,
-        "mic_select": int(body[15]),
-        "speaker_select": int(body[16]),
-        "trigger_reduce": int(body[18]),
-        "lock_volume": int(body[19]),
-    }
 
 
 def _parse_dongle_telemetry_bytes(raw: bytes) -> tuple[int, bool, bool] | None:
-    fn = getattr(_reports_mod, "parse_ds5_dongle_telemetry", None)
-    if callable(fn):
-        try:
-            parsed: tuple[int, bool, bool] = fn(raw)
-            return parsed
-        except ValueError:
-            return None
-    if len(raw) < 2 or raw[0] != _DS5_DONGLE_TELEMETRY_ID:
+    try:
+        return parse_ds5_dongle_telemetry(raw)
+    except ValueError:
         return None
-    rssi = int(struct.unpack_from("<b", raw, 1)[0])
-    flags = int(raw[2]) if len(raw) >= 3 else 0
-    valid_flags = (flags & 0x80) != 0
-    return rssi, (bool(flags & 0x01) if valid_flags else False), (
-        bool(flags & 0x02) if valid_flags else False
-    )
 
 
 def _compute_dongle_warnings(
     *, fw: str, rssi: int | None, lock_vol: int | None, trig_red: int | None,
     mic_sel: int | None, spk_sel: int | None,
 ) -> tuple[str, ...]:
-    fn = getattr(_reports_mod, "compute_ds5_dongle_warnings", None)
-    if callable(fn):
-        res: tuple[str, ...] = tuple(
-            fn(
-                firmware_version=fw, rssi_dbm=rssi, lock_volume=lock_vol,
-                trigger_reduce=trig_red, mic_select=mic_sel, speaker_select=spk_sel,
-            )
-        )
-        return res
-    warns: list[str] = []
-    if lock_vol is not None and lock_vol > 0:
-        warns.append("DONGLE_LOCK_VOLUME")
-    if trig_red is not None and trig_red > 0:
-        warns.append("DONGLE_TRIGGER_REDUCE")
-    if mic_sel is not None and mic_sel != 0:
-        warns.append("DONGLE_FORCED_MIC")
-    if spk_sel is not None and spk_sel != 0:
-        warns.append("DONGLE_FORCED_SPEAKER")
-    if (m := _SEMVER_RE.search(fw)) is not None and (
-        (int(m[1]), int(m[2]), int(m[3])) < _DS5_DONGLE_MIN_FW
-    ):
-        warns.append("DONGLE_OUTDATED_FW")
-    if rssi is not None and -127 <= rssi < _DS5_DONGLE_WEAK_RSSI_DBM:
-        warns.append("DONGLE_WEAK_RSSI")
-    return tuple(warns)
+    return compute_ds5_dongle_warnings(
+        firmware_version=fw, rssi_dbm=rssi, lock_volume=lock_vol,
+        trigger_reduce=trig_red, mic_select=mic_sel, speaker_select=spk_sel,
+    )
 
 
 def enumerate_dualsense_hid_devices() -> list[DeviceInfo]:
@@ -249,7 +147,7 @@ class Win32HidTransport:
             self._default_report_lengths(device_info.connection_mode == "bluetooth")
         )
         self._raw_imu_calibration: bytes | None = None
-        self._ds5_dongle: Any = _make_dongle_snapshot()
+        self._ds5_dongle: DS5DongleSnapshot = DS5DongleSnapshot()
         self._last_dongle_poll_ts: float = -1e9
 
     @staticmethod
@@ -284,7 +182,7 @@ class Win32HidTransport:
             return self._raw_imu_calibration
 
     @property
-    def ds5_dongle_snapshot(self) -> Any:
+    def ds5_dongle_snapshot(self) -> DS5DongleSnapshot:
         with self._state_lock:
             return self._ds5_dongle
 
@@ -408,12 +306,12 @@ class Win32HidTransport:
 
     def _probe_open_ds5_dongle(
         self, session: _HidSession, *, feat_cap: int, is_bt: bool
-    ) -> Any:
+    ) -> DS5DongleSnapshot:
         """Read-only DS5Dongle 0xF8/0xF7/0xF9 probe gated strictly by HidP_GetValueCaps(0xF8)."""
         if is_bt or not supports_feature_report_id(
             session.handle, session.hid, _DS5_DONGLE_VERSION_ID
         ):
-            return _make_dongle_snapshot(detected=False, feature_0xf8_supported=False)
+            return DS5DongleSnapshot(detected=False, feature_0xf8_supported=False)
         raw_f8 = self._get_open_feature_report(
             session, _DS5_DONGLE_VERSION_ID, 2, feat_cap=feat_cap, is_bt=False
         )
@@ -432,7 +330,7 @@ class Win32HidTransport:
             trig_red=cfg.get("trigger_reduce"), mic_sel=cfg.get("mic_select"),
             spk_sel=cfg.get("speaker_select"),
         )
-        return _make_dongle_snapshot(
+        return DS5DongleSnapshot(
             detected=True, feature_0xf8_supported=True, firmware_version=fw,
             config_version=cfg.get("config_version"), rssi_dbm=rssi,
             lock_volume=cfg.get("lock_volume"), trigger_reduce=cfg.get("trigger_reduce"),
@@ -454,7 +352,7 @@ class Win32HidTransport:
             raise ValueError("now must be finite")
         return ts
 
-    def poll_ds5_dongle_telemetry(self, *, now: float | None = None) -> Any:
+    def poll_ds5_dongle_telemetry(self, *, now: float | None = None) -> DS5DongleSnapshot:
         """Rate-limited 1Hz read-only 0xF9 RSSI/audio poll (0 transfers on Sony DualSense)."""
         ts = self._coerce_poll_now(now)
         with self._state_lock:
@@ -477,7 +375,7 @@ class Win32HidTransport:
                 fw=cur.firmware_version, rssi=rssi, lock_vol=cur.lock_volume,
                 trig_red=cur.trigger_reduce, mic_sel=cur.mic_select, spk_sel=cur.speaker_select,
             )
-            self._ds5_dongle = _make_dongle_snapshot(
+            self._ds5_dongle = DS5DongleSnapshot(
                 detected=True, feature_0xf8_supported=True,
                 firmware_version=cur.firmware_version, config_version=cur.config_version,
                 rssi_dbm=rssi, lock_volume=cur.lock_volume, trigger_reduce=cur.trigger_reduce,
@@ -546,7 +444,16 @@ class Win32HidTransport:
         )
         updates = _decode_metadata_reports(raw_09, raw_20)
         fresh_info = (
-            replace(self._base_info, **updates)  # type: ignore[arg-type]
+            replace(
+                self._base_info,
+                mac_address=updates.get("mac_address", self._base_info.mac_address),
+                firmware_version=updates.get(
+                    "firmware_version", self._base_info.firmware_version
+                ),
+                update_version=updates.get("update_version", self._base_info.update_version),
+                hardware_info=updates.get("hardware_info", self._base_info.hardware_info),
+                build_date=updates.get("build_date", self._base_info.build_date),
+            )
             if updates
             else self._base_info
         )
@@ -571,7 +478,7 @@ class Win32HidTransport:
 
     def _publish_opened_session_locked(
         self, session: _HidSession, *, lengths: tuple[int, int, int], fresh_info: DeviceInfo,
-        fresh_calib: bytes | None, bt_seq: int, dongle_snap: Any,
+        fresh_calib: bytes | None, bt_seq: int, dongle_snap: DS5DongleSnapshot,
     ) -> None:
         with self._io_cond:
             if session.retiring or self._opening_session is not session:
@@ -643,7 +550,7 @@ class Win32HidTransport:
                 active.retiring = True
                 self._session = None
                 self._raw_imu_calibration = None
-                self._ds5_dongle = _make_dongle_snapshot()
+                self._ds5_dongle = DS5DongleSnapshot()
                 if not active.is_fully_reaped() and active not in self._retiring_sessions:
                     self._retiring_sessions.append(active)
                 self._io_cond.notify_all()
@@ -762,6 +669,7 @@ class Win32HidTransport:
             session = self._session
             if not self._is_session_usable_locked(session) or session is None:
                 raise OSError("HID device is not open")
+        disconnected = False
         with session.write_lock:
             with self._state_lock:
                 if self._session is not session or not self._is_session_usable_locked(session):
@@ -778,7 +686,10 @@ class Win32HidTransport:
                     on_orphan=lambda: self._quarantine_orphaned_session(session, "write_event"),
                 )
                 if ok:
+                    _record_io_outcome(session, ok=True, err=0, is_read=False)
                     self._run_write_success_locked(session, on_success)
+                else:
+                    disconnected = _record_io_outcome(session, ok=False, err=err, is_read=False)
             finally:
                 _finish_session_io(
                     session,
@@ -787,10 +698,9 @@ class Win32HidTransport:
                     retiring_sessions=self._retiring_sessions,
                 )
         if not ok:
-            if _record_io_outcome(session, ok=False, err=err):
+            if disconnected:
                 self._close_session(session)
             raise OSError(fail_msg)
-        _record_io_outcome(session, ok=True, err=0)
         return raw
 
     def send_output(self, command: OutputCommand) -> bytes:

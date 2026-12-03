@@ -765,6 +765,9 @@ class DsuMotionServer:
         flags, slot, mac = _DSU_CLIENT_PAD_REQ.unpack_from(payload, 0)
         if (flags & ~0x03) != 0 or ((flags & 0x01) and slot > 3):
             return self._drop_bad_packet()
+        matched = _request_matching_slots(flags, slot, mac)
+        if not matched:
+            return []
         now = time.monotonic()
         with self._state_lock:
             self._evict_expired_locked(now)
@@ -776,7 +779,7 @@ class DsuMotionServer:
                 self._clients[addr] = sub
             _update_subscriber(sub, flags, slot, mac, now)
             replies: list[bytes] = []
-            for sid in _request_matching_slots(flags, slot, mac):
+            for sid in matched:
                 s = self._slots[sid]
                 if s.connected and s.latest_state is not None:
                     s.last_emitted_seq = max(s.last_emitted_seq, s.state_seq)
@@ -788,7 +791,6 @@ class DsuMotionServer:
                         )
                     )
             return replies
-        return []
 
     def _send_to_peer(
         self, transport: asyncio.DatagramTransport, packet: bytes, addr: _UdpAddr

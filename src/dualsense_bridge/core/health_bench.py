@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import bisect
-import getpass
 import itertools
 import math
 import operator
-import os
-import pathlib
 import re
-import socket
 import threading
 import time
 from collections import deque
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from dualsense_bridge.core._runtime._pii import scrub_local_identity
 from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.calibration import ImuCalibration
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
@@ -82,7 +79,6 @@ _SERIAL_KV_RE = re.compile(
 _CTRL_MD_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff`|]+"
 )
-_SEP_SPLIT_RE = re.compile(r"([\s._-]+)")
 
 
 def _safe_bench_cmd(
@@ -148,35 +144,6 @@ def _normalize_stick_axis(raw_val: int | float) -> float:
     return -1.0 if norm <= -1.0 else (1.0 if norm >= 1.0 else norm)
 
 
-def _expand_identity_tokens(raw_val: str, tokens: set[str]) -> None:
-    cleaned = raw_val.strip()
-    if len(cleaned) >= 2:
-        tokens.add(cleaned)
-    chunks = _SEP_SPLIT_RE.split(cleaned)
-    for w in chunks[::2]:
-        alnum_mix = any(c.isalpha() for c in w) and any(c.isdigit() for c in w)
-        if len(w) >= 4 or (len(w) >= 3 and alnum_mix):
-            tokens.add(w)
-    for idx in range(0, len(chunks) - 2, 2):
-        if len(pair := "".join(chunks[idx : idx + 3]).strip()) >= 4:
-            tokens.add(pair)
-
-
-def _collect_local_identity_tokens() -> tuple[str, ...]:
-    env_keys = ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN")
-    raw = [v for k in env_keys if (v := os.environ.get(k))]
-    for fn in (getpass.getuser, socket.gethostname, lambda: pathlib.Path.home().name):
-        try:
-            if val := fn():
-                raw.append(val)
-        except (OSError, RuntimeError):
-            pass
-    tokens: set[str] = set()
-    for item in raw:
-        _expand_identity_tokens(item, tokens)
-    return tuple(sorted(tokens, key=len, reverse=True))
-
-
 def _scrub_passport_text(text: str, *, max_len: int = 160) -> str:
     """Strip paths, IPs, emails, MACs, serials, env/home vars, user/host tokens, ANSI & bidi."""
     cleaned = _CTRL_MD_RE.sub(" ", _ANSI_RE.sub(" ", text)).strip()
@@ -185,9 +152,7 @@ def _scrub_passport_text(text: str, *, max_len: int = 160) -> str:
     cleaned = _EXTRA_PATH_RE.sub("<path>", scrub_pii_text(cleaned))
     for pat in (_IPV6_BRACKET_RE, _IPV6_BARE_RE, _IPV4_RE, _EMAIL_RE, _COMPACT_MAC_RE, _MAC_RE):
         cleaned = pat.sub("<redacted>", cleaned)
-    for token in _collect_local_identity_tokens():
-        pat = re.compile(rf"(?i)(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])")
-        cleaned = pat.sub("<redacted>", cleaned)
+    cleaned = scrub_local_identity(cleaned, "<redacted>")
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     return (cleaned[: max_len - 3].rstrip() + "...") if len(cleaned) > max_len else cleaned
 

@@ -17,6 +17,19 @@ _ENV_ID_KEYS: tuple[str, ...] = (
     "USERDOMAIN",
 )
 _SEP_RE = re.compile(r"([\s._-]+)")
+_AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset(
+    {
+        "will", "may", "can", "mark", "bill", "pat", "art", "max", "grant", "grace",
+        "hope", "joy", "rob", "ray", "don", "kit", "van", "wade", "ward", "chase",
+        "clay", "dale", "dean", "drew", "ford", "gene", "gray", "grey", "jack",
+        "jade", "june", "lane", "link", "long", "miles", "nick", "page", "reed",
+        "rich", "rose", "ruby", "rush", "sage", "shaw", "west", "wood", "amber",
+        "angel", "april", "august", "brook", "cliff", "dawn", "faith", "frank",
+        "hazel", "holly", "iris", "ivory", "lance", "lily", "mason", "mercy",
+        "olive", "pearl", "penny", "robin", "roman", "sandy", "stone", "storm",
+        "sunny", "victor", "violet", "winter",
+    }
+)
 
 
 @functools.lru_cache(maxsize=16)
@@ -61,4 +74,11 @@ def scrub_local_identity(text: str, replacement: str = "<redacted>") -> str:
     if not text:
         return text
     id_re = get_local_identity_re()
-    return id_re.sub(replacement, text) if id_re is not None else text
+    if id_re is None:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        return tok if (tok.islower() and tok in _AMBIGUOUS_ENGLISH_WORDS) else replacement
+
+    return id_re.sub(_repl, text)

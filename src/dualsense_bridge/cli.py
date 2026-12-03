@@ -31,24 +31,18 @@ if TYPE_CHECKING:
     from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 
     _TrayBundle = tuple[
-        WindowsTrayController | None, asyncio.Task[None] | None, set[asyncio.Task[None]]
-    ]
+        WindowsTrayController | None, asyncio.Task[None] | None, set[asyncio.Task[None]]]
 
 RUDESKTOP_DEFAULT_PORT = 3240
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEFAULT_DSX_UDP_PORT = 6969
 _ENV_NO_BROWSER, _ENV_NO_PAUSE, _ENV_MOCK = (
-    "DUALSENSE_NO_BROWSER", "DUALSENSE_NO_PAUSE", "DUALSENSE_MOCK",
-)
+    "DUALSENSE_NO_BROWSER", "DUALSENSE_NO_PAUSE", "DUALSENSE_MOCK")
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 
 class _HostValidationError(ValueError): ...
-
-
 class _PortValidationError(ValueError): ...
-
-
 class _ServeStartupError(RuntimeError): ...
 
 
@@ -160,17 +154,13 @@ def _suggest_alt_port(port: int) -> int:
 def _validate_port(flag: str, label: str, value: Any, zero_desc: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 65535):
         raise _PortValidationError(
-            f"Invalid {flag} {value}: use 0 ({zero_desc}) or 1..65535 (not 3240)."
-        )
+            f"Invalid {flag} {value}: use 0 ({zero_desc}) or 1..65535 (not 3240).")
     if value == RUDESKTOP_DEFAULT_PORT:
         raise _PortValidationError(f"{label} 3240 is reserved for local USB/IP (e.g. RuDesktop).")
-
-
 def _validate_serve_endpoint(host: str, port: int, udp_port: int, dsu_port: int = 0) -> None:
     if host not in _LOOPBACK_HOSTS:
         raise _HostValidationError(
-            f"Web UI must bind to a loopback host ({sorted(_LOOPBACK_HOSTS)}), got {host!r}"
-        )
+            f"Web UI must bind to a loopback host ({sorted(_LOOPBACK_HOSTS)}), got {host!r}")
     _validate_port("--port", "Port", port, "ephemeral")
     _validate_port("--udp-port", "UDP port", udp_port, "disabled")
     _validate_port("--dsu-port", "DSU port", dsu_port, "disabled")
@@ -549,14 +539,16 @@ async def _run_serve(
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
-        shutdown_event.set()
-        if wrote_rt:
-            _rt.remove_runtime_state()
-        await _teardown_serve(
-            runner, dsx, engine, transport, tray_task=tb[1], tray=tb[0],
-            tray_bg_tasks=tb[2], power_watcher=pw)
-        if mutex is not None:
-            mutex.release()
+        try:
+            shutdown_event.set()
+            if wrote_rt:
+                _rt.remove_runtime_state()
+            await _teardown_serve(
+                runner, dsx, engine, transport, tray_task=tb[1], tray=tb[0],
+                tray_bg_tasks=tb[2], power_watcher=pw)
+        finally:
+            if mutex is not None:
+                mutex.release()
 
 
 def _add_serve_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -658,8 +650,7 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
         if pause_on_error and isinstance(exc, OSError):
             from dualsense_bridge._cli_runtime import handle_double_click_serve_error
             if handle_double_click_serve_error(
-                exc, args.host, args.port, open_browser=open_browser, open_url=_open_browser_url
-            ):
+                exc, args.host, args.port, open_browser=open_browser, open_url=_open_browser_url):
                 return 0
         exit_code, err_msg = _report_serve_error(exc, args)
     if exit_code != 0 and pause_on_error:
@@ -671,14 +662,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if is_frozen():
         import multiprocessing
         multiprocessing.freeze_support()
-    effective_argv, double_clicked = _resolve_cli_argv(argv)
-    if is_frozen() and not double_clicked:
-        from dualsense_bridge._cli_runtime import attach_parent_console_if_cli
-        attach_parent_console_if_cli(argv, double_clicked=double_clicked, _frozen=True)
-    args = build_parser().parse_args(effective_argv)
-    if args.command == "serve":
-        return _run_serve_cli(args, pause_on_error=double_clicked)
     try:
+        effective_argv, double_clicked = _resolve_cli_argv(argv)
+        if is_frozen() and not double_clicked:
+            from dualsense_bridge._cli_runtime import attach_parent_console_if_cli
+            attach_parent_console_if_cli(argv, double_clicked=double_clicked, _frozen=True)
+        args = build_parser().parse_args(effective_argv)
+        if args.command == "serve":
+            return _run_serve_cli(args, pause_on_error=double_clicked)
         if args.command == "doctor":
             return _cmd_doctor(as_json=bool(args.json), as_markdown=bool(args.markdown))
         if args.command == "probe-hid":
@@ -696,4 +687,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         _err("Interrupted.")
         return 130
+    except ValueError as exc:
+        _err(f"ERROR: {_scrub_pii(str(exc))}")
+        return 2
+    except Exception as exc:
+        _err(f"ERROR: {_scrub_pii(str(exc)) or type(exc).__name__}")
+        return 1
     return 0
