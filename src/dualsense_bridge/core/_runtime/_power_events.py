@@ -167,16 +167,24 @@ class _ActivePowerReg:
         except (OSError, AttributeError):
             rc = -1
         if rc == 0:
+            was_pinned = False
             with self.lock:
+                was_pinned = self.pinned
                 self.active = False
+                self.pinned = False
                 self.dll = None
                 self.handle = None
                 self.cb = None
                 self.params = None
+            if was_pinned:
+                with _PIN_LOCK:
+                    _PINNED_POWER_REGS[:] = [
+                        item for item in _PINNED_POWER_REGS if item != (dll, handle, cb, params)
+                    ]
             return True
         should_pin = False
         with self.lock:
-            if not self.pinned:
+            if self.active and not self.pinned:
                 self.pinned = True
                 should_pin = True
         if should_pin:

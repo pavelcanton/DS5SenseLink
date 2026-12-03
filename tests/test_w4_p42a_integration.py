@@ -261,8 +261,8 @@ def test_p42a_bug057_telemetry_cross_loop_open_sockets_invalidation_no_deadlock(
     resume_open = threading.Event()
     orig_open = mgr._open_udp_sockets
 
-    def _paused_open(allowed: frozenset[str] | None = None) -> Any:
-        res = orig_open(allowed)
+    def _paused_open(*args: Any, **kwargs: Any) -> Any:
+        res = orig_open(*args, **kwargs)
         entered_open.set()
         assert resume_open.wait(timeout=3.0)
         return res
@@ -291,4 +291,110 @@ def test_p42a_bug057_telemetry_cross_loop_open_sockets_invalidation_no_deadlock(
     mgr._state_lock.release()
     assert mgr.is_running is False
     assert mgr.bound_ports == {}
+
+
+@pytest.mark.unit
+def test_p42a_bug057_cross_loop_start_invalidation_and_stale_stop_no_deadlock_or_clobber(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-057: cross-loop invalidation during shutdown must neither deadlock nor clobber."""
+    from dualsense_bridge.telemetry import receivers as _rx
+
+    # (1) Cross-loop start() invalidated while awaiting shutdown must NOT self-deadlock _state_lock
+    mgr1 = TelemetryManager(forza_port=0, f1_port=-1, beamng_port=-1, codemasters_port=-1)
+    gate_in, gate_out = threading.Event(), threading.Event()
+    orig_await = _rx._await_task_shutdown
+
+    async def _paused_await(task: Any, done_evt: Any = None) -> None:
+        gate_in.set()
+        await asyncio.to_thread(gate_out.wait, 3.0)
+        await orig_await(task, done_evt)
+
+    async def _loop_hold(
+        mgr: TelemetryManager, started: threading.Event, stop_evt: threading.Event
+    ) -> None:
+        await mgr.start(poll_hz=30.0)
+        started.set()
+        await asyncio.to_thread(stop_evt.wait, 3.0)
+
+    started1, hold1 = threading.Event(), threading.Event()
+    t_hold1 = threading.Thread(
+        target=lambda: asyncio.run(_loop_hold(mgr1, started1, hold1)), daemon=True
+    )
+    t_hold1.start()
+    assert started1.wait(timeout=3.0)
+    monkeypatch.setattr(_rx, "_await_task_shutdown", _paused_await)
+
+    errs1: list[BaseException] = []
+
+    def _start2() -> None:
+        try:
+            asyncio.run(mgr1.start(poll_hz=60.0))
+        except BaseException as exc:
+            errs1.append(exc)
+
+    t_start2 = threading.Thread(target=_start2, daemon=True)
+    t_start2.start()
+    assert gate_in.wait(timeout=3.0)
+    # Restore normal shutdown and trigger cross-loop stop() to advance _lifecycle_gen
+    monkeypatch.setattr(_rx, "_await_task_shutdown", orig_await)
+    asyncio.run(mgr1.stop())
+    gate_out.set()
+    hold1.set()
+    t_start2.join(timeout=3.0)
+    t_hold1.join(timeout=3.0)
+    assert not t_start2.is_alive(), "start() self-deadlocked on _state_lock during invalidation!"
+    assert errs1 == []
+    assert mgr1._state_lock.acquire(timeout=1.0)
+    mgr1._state_lock.release()
+
+    # (2) Stale cross-loop stop() finishing AFTER newer start() MUST NOT clobber newer live sockets
+    mgr2 = TelemetryManager(forza_port=0, f1_port=-1, beamng_port=-1, codemasters_port=-1)
+    started2, hold2 = threading.Event(), threading.Event()
+    t_hold2 = threading.Thread(
+        target=lambda: asyncio.run(_loop_hold(mgr2, started2, hold2)), daemon=True
+    )
+    t_hold2.start()
+    assert started2.wait(timeout=3.0)
+
+    stop_in, stop_out = threading.Event(), threading.Event()
+
+    async def _paused_stop_await(task: Any, done_evt: Any = None) -> None:
+        stop_in.set()
+        await asyncio.to_thread(stop_out.wait, 3.0)
+        await orig_await(task, done_evt)
+
+    monkeypatch.setattr(_rx, "_await_task_shutdown", _paused_stop_await)
+    t_stale_stop = threading.Thread(target=lambda: asyncio.run(mgr2.stop()), daemon=True)
+    t_stale_stop.start()
+    assert stop_in.wait(timeout=3.0)
+
+    monkeypatch.setattr(_rx, "_await_task_shutdown", orig_await)
+    live_ready, live_done = threading.Event(), threading.Event()
+    live_state: dict[str, Any] = {}
+
+    async def _newer_start() -> None:
+        st = await mgr2.start(poll_hz=45.0)
+        live_state["before"] = dict(st["ports"])
+        live_ready.set()
+        await asyncio.to_thread(live_done.wait, 3.0)
+        live_state["after_running"] = mgr2.is_running
+        live_state["after_ports"] = dict(mgr2.bound_ports)
+        live_state["sock_filenos"] = [s.fileno() for s in mgr2._sockets.values()]
+        await mgr2.stop()
+
+    t_newer = threading.Thread(target=lambda: asyncio.run(_newer_start()), daemon=True)
+    t_newer.start()
+    assert live_ready.wait(timeout=3.0)
+    stop_out.set()
+    t_stale_stop.join(timeout=3.0)
+    hold2.set()
+    live_done.set()
+    t_newer.join(timeout=3.0)
+    t_hold2.join(timeout=3.0)
+    assert live_state["before"]
+    assert live_state["after_running"] is True
+    assert live_state["after_ports"] == live_state["before"]
+    assert all(fd >= 0 for fd in live_state["sock_filenos"])
+
 
