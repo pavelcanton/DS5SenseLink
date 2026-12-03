@@ -609,7 +609,11 @@ def test_w6_w7_middleware_500_413_and_route_503_502_mapping(tmp_path: pathlib.Pa
                 r_500 = await client.get("/api/state")
                 assert r_500.status == 500
                 _assert_full_security_headers(r_500.headers, expect_no_store=True)
-                assert (await r_500.json()) == {"ok": False, "error": "Internal server error"}
+                assert (await r_500.json()) == {
+                    "ok": False,
+                    "error": "Internal server error",
+                    "error_code": "INTERNAL_ERROR",
+                }
 
             # W6: web.HTTPRequestEntityTooLarge caught by middleware -> JSON 413 + headers
             with patch.object(

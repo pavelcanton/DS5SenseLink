@@ -17,6 +17,14 @@ from typing import Annotated, Any, Literal
 from aiohttp import WSCloseCode, WSMsgType, web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
+import dualsense_bridge.web.http_utils as _hu
+import dualsense_bridge.web.routes_catalog as routes_catalog
+import dualsense_bridge.web.routes_easy as routes_easy
+import dualsense_bridge.web.routes_features as routes_features
+import dualsense_bridge.web.routes_fw2 as routes_fw2
+import dualsense_bridge.web.routes_fw3 as routes_fw3
+import dualsense_bridge.web.routes_live as routes_live
+import dualsense_bridge.web.routes_mods as routes_mods
 from dualsense_bridge.core import catalog_sync, game_detector, profiles, recorder
 from dualsense_bridge.core import engine as _eng
 from dualsense_bridge.doctor.checks import run_diagnostics
@@ -25,15 +33,6 @@ from dualsense_bridge.paths import is_frozen, static_dir
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS, UnsafeTriggerOpcodeError
-from dualsense_bridge.web import http_utils as _hu
-from dualsense_bridge.web import (
-    routes_catalog,
-    routes_features,
-    routes_fw2,
-    routes_fw3,
-    routes_live,
-    routes_mods,
-)
 
 _LOGGER = logging.getLogger(__name__)
 STATIC_DIR = static_dir()
@@ -43,15 +42,6 @@ _WS_CLOSE_TIMEOUT_S, _WS_MAX_MSG_BYTES = 2.0, 4096
 _WS_PING_MIN_INTERVAL_S, _MAX_DSX_UDP_BYTES = 0.1, 65_535
 _STRICT_CFG = ConfigDict(frozen=True, extra="forbid")
 
-_PROFILE_REQ_INTS: tuple[str, ...] = ("player_leds", "mute_led")
-_PROFILE_OPT_INTS: tuple[str, ...] = (
-    "speaker_volume", "headphone_volume", "mic_volume", "audio_control",
-    "audio_control2", "led_brightness", "motor_power_reduction",
-)
-_PROFILE_ALLOWED_KEYS: frozenset[str] = frozenset({
-    "id", "name", "description", "left_trigger", "right_trigger",
-    "lightbar_rgb", "preserve_audio_haptics", "haptics_dsp", *_PROFILE_REQ_INTS, *_PROFILE_OPT_INTS,
-})
 _RECORDING_ALLOWED_KEYS: frozenset[str] = frozenset({"name", "frames"})
 _RECORDING_FRAME_KEYS: frozenset[str] = frozenset({
     "offset_ms", "left_trigger", "right_trigger", "motor_left", "motor_right",
@@ -60,6 +50,7 @@ _RECORDING_FRAME_KEYS: frozenset[str] = frozenset({
 _API_400_ERRORS = (
     ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError, RecursionError,
 )
+validate_profile_dict_strict = routes_catalog.validate_profile_dict_strict
 
 
 def _safe_nonblank(field_name: str, max_len: int) -> Callable[[Any], str]:
@@ -75,24 +66,6 @@ def _val_non_null_triggers(data: dict[str, Any], prefix: str = "") -> None:
             if data[key] is None:
                 raise ValueError(f"{prefix}{key} must not be null")
             _hu.validate_trigger_dict_strict(data[key])
-
-
-def validate_profile_dict_strict(data: dict[str, Any]) -> dict[str, Any]:
-    """Strictly pre-validate POST /api/profiles/save payloads before ProfileConfigModel."""
-    _hu.reject_unknown_keys(data, _PROFILE_ALLOWED_KEYS, "profile")
-    for k, lim in (("id", 48), ("name", 80)):
-        _safe_nonblank(k, lim)(data.get(k))
-    if "description" in data:
-        _hu.validate_safe_text(data["description"], field_name="description", max_len=240)
-    _val_non_null_triggers(data)
-    if "lightbar_rgb" in data:
-        if data["lightbar_rgb"] is None:
-            raise ValueError("lightbar_rgb must not be null")
-        _hu.validate_rgb_strict(data["lightbar_rgb"])
-    _hu.check_present_bools(data, ("preserve_audio_haptics",))
-    _hu.check_present_ints(data, _PROFILE_REQ_INTS, optional=False)
-    _hu.check_present_ints(data, _PROFILE_OPT_INTS, optional=True)
-    return data
 
 
 def _validate_recording_frame_dict(frame: Any, idx: int) -> None:
@@ -406,11 +379,19 @@ async def _handle_doctor(request: web.Request) -> dict[str, Any]:
     return (await asyncio.to_thread(run_diagnostics, own_dsx_port=own_port)).to_dict()
 
 
+def _profile_origin_safe(eng: _eng.DualSenseWorkbenchEngine, profile_id: str) -> str:
+    store = getattr(eng, "_profiles", None)
+    fn = getattr(store, "profile_origin", None)
+    return str(fn(profile_id)) if callable(fn) else "custom"
+
+
 def _build_profiles_payload(
     eng: _eng.DualSenseWorkbenchEngine, mgr: catalog_sync.CatalogManager | None
 ) -> dict[str, Any]:
     tcm = profiles.TriggerConfigModel.from_effect
-    profs = [p.model_dump() for p in eng.list_profiles()]
+    profs = [
+        {**p.model_dump(), "origin": _profile_origin_safe(eng, p.id)} for p in eng.list_profiles()
+    ]
     presets = {k: tcm(e).model_dump() for k, e in TRIGGER_PRESETS.items()}
     raw_games = game_detector.GAME_CATALOG
     games = mgr.list_games_dicts() if mgr is not None else [g.to_dict() for g in raw_games]
@@ -438,9 +419,11 @@ async def _handle_profile_select(request: web.Request) -> Any:
 
 @_api_route
 async def _handle_profile_save(request: web.Request) -> dict[str, Any]:
+    eng = _eng_of(request)
     body = validate_profile_dict_strict(await _hu.parse_json_object(request))
     prof = profiles.ProfileConfigModel.model_validate(body)
-    return (await asyncio.to_thread(_eng_of(request).save_custom_profile, prof)).model_dump()
+    saved = await asyncio.to_thread(eng.save_custom_profile, prof)
+    return {**saved.model_dump(), "origin": _profile_origin_safe(eng, saved.id)}
 
 
 @_api_route
@@ -449,6 +432,10 @@ async def _handle_trigger_apply(request: web.Request) -> dict[str, Any]:
     req = TriggerApplyRequest.model_validate(await _hu.parse_json_object(request))
     eff = req.trigger.to_effect()
     wire = await asyncio.to_thread(eng.apply_trigger, req.side, eff, source="MANUAL_LAB")
+    snap = eng.get_snapshot()
+    arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
+    if isinstance(arb, dict) and str(arb.get("label", "")).startswith("easy:"):
+        await asyncio.to_thread(eng.apply_manual_command, OutputCommand(), label="manual_lab")
     return {"wire_hex": wire.hex(), "curve": eff.sample_force_curve()}
 
 
@@ -715,4 +702,5 @@ def create_web_app(
         app, engine, mod_catalog=mod_catalog, mod_downloader=mod_downloader,
         mod_installer=mod_installer, catalog_manager=catalog_manager,
     )
+    routes_easy.register_easy_routes(app)
     return app

@@ -94,10 +94,13 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install Semgrep
+      - name: Install Semgrep and pip-audit
         run: |
           python -m pip install --upgrade pip
-          python -m pip install semgrep
+          python -m pip install semgrep pip-audit
 
       - name: Run Semgrep SAST
-        run: semgrep --error --config p/security-audit --config p/secrets --config p/github-actions src run.py scripts .github
+        run: semgrep --error --config p/security-audit --config p/secrets --config p/github-actions --config .semgrep/dualsense_invariants.yml src run.py scripts .github
+
+      - name: Run pip-audit on requirements.lock
+        run: pip-audit --strict --require-hashes --disable-pip -r requirements.lock

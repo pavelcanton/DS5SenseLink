@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 from typing import Annotated, Any, Literal
 
@@ -73,6 +74,7 @@ class HardwareDeckConfigPatchRequest(BaseModel):
     edge_paddle_right_action: Annotated[
         DeckAction | None, BeforeValidator(strict_optional_str)
     ] = None
+    chords_enabled: StrictOptBool = None
 
     @model_validator(mode="before")
     @classmethod
@@ -188,6 +190,11 @@ async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
             engine.update_hardware_deck_config, req.model_dump(exclude_none=True)
         )
+        if req.chords_enabled is not None:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                await asyncio.to_thread(
+                    engine.get_easy_prefs_store().save_chords_enabled, req.chords_enabled
+                )
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -328,7 +335,7 @@ async def _handle_dsu_stop(request: web.Request) -> web.Response:
 
 
 def register_fw2_routes(app: web.Application) -> None:
-    """Attach all 14 Feature Wave 2 REST routes onto the local aiohttp application."""
+    """Attach Feature Wave 2 routes (Hardware Deck, Power Guardian, LED, Health Lab, DSU)."""
     app.router.add_get("/api/hardware-deck", _handle_hardware_deck_get)
     app.router.add_post("/api/hardware-deck/config", _handle_hardware_deck_config)
     app.router.add_post("/api/hardware-deck/action", _handle_hardware_deck_action)

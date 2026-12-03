@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+import sys
+import zipfile
+import zlib
 from collections.abc import Callable
 from typing import Annotated, Any
 
@@ -18,6 +21,8 @@ from pydantic import (
     model_validator,
 )
 
+import dualsense_bridge.web.routes_mods as _rm
+from dualsense_bridge import __version__
 from dualsense_bridge.audio.channel_test import ChannelTestTarget
 from dualsense_bridge.core.audio_trigger import AudioTriggerStyle, AudioTriggerTarget
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -33,6 +38,12 @@ from dualsense_bridge.core.recipes import (
     encode_profile_recipe,
     encode_triggers_recipe,
 )
+from dualsense_bridge.doctor.actions import DoctorActionId, execute_doctor_action
+from dualsense_bridge.doctor.checks import run_diagnostics
+from dualsense_bridge.doctor.report_export import build_doctor_export_bundle
+from dualsense_bridge.mods.catalog import sanitize_mod_id
+from dualsense_bridge.mods.dsx_udp import DsxUdpServer
+from dualsense_bridge.mods.installer import _extract_leaf_label
 from dualsense_bridge.paths import static_dir
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
@@ -46,6 +57,7 @@ from dualsense_bridge.web.http_utils import (
     StrictOptInt,
     StrictRgb,
     StrictStr,
+    compat_ok_json,
     error_json,
     error_response_for,
     parse_json_object,
@@ -54,10 +66,13 @@ from dualsense_bridge.web.http_utils import (
     sanitize_error_message,
     strict_optional_str,
     strict_str,
+    validate_catalog_id,
     validate_extras_strict,
     validate_safe_optional_text,
+    validate_safe_text,
     validate_trigger_dict_strict,
 )
+from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 
 
@@ -183,6 +198,8 @@ class AudioTriggerPatchRequest(BaseModel):
     cooldown_ms: StrictOptInt = Field(default=None, ge=50, le=2000)
     pulse_ms: StrictOptInt = Field(default=None, ge=60, le=1000)
     bt_max_hz: StrictOptFloat = Field(default=None, ge=1.0, le=10.0)
+    release_safe_gate: StrictOptBool = None
+    require_ads_l2: StrictOptBool = None
 
     @model_validator(mode="before")
     @classmethod
@@ -197,6 +214,8 @@ class AudioTriggerTestRequest(BaseModel):
 
     rms: StrictFloat = Field(default=0.55, ge=0.0, le=1.0)
     peak: StrictFloat = Field(default=0.85, ge=0.0, le=1.0)
+    l2: StrictOptInt = Field(default=None, ge=0, le=255)
+    r2: StrictOptInt = Field(default=None, ge=0, le=255)
 
     @model_validator(mode="after")
     def _val_rms_le_peak(self) -> AudioTriggerTestRequest:
@@ -377,7 +396,14 @@ async def _handle_audio_trigger_test(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = AudioTriggerTestRequest.model_validate(await parse_json_object(request))
-        status = await asyncio.to_thread(engine.evaluate_audio_trigger_sample, req.rms, req.peak)
+        if req.l2 is None and req.r2 is None:
+            status = await asyncio.to_thread(
+                engine.evaluate_audio_trigger_sample, req.rms, req.peak
+            )
+        else:
+            status = await asyncio.to_thread(
+                engine.evaluate_audio_trigger_sample, req.rms, req.peak, l2=req.l2, r2=req.r2
+            )
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -385,12 +411,261 @@ async def _handle_audio_trigger_test(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "data": status})
 
 
+class ModPreviewRequest(BaseModel):
+    """Strict request for POST /api/mods/preview (Zero-PII relative overlap dry-run)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mod_id: str = Field(min_length=1, max_length=64)
+    game_id: str | None = Field(default=None, min_length=1, max_length=64)
+    target_dir: str | None = Field(default=None, min_length=1, max_length=512)
+
+    @field_validator("mod_id", mode="before")
+    @classmethod
+    def _val_mod_id(cls, value: Any) -> str:
+        return validate_safe_text(
+            value, field_name="mod_id", min_len=1, max_len=64, require_non_blank=True
+        )
+
+    @field_validator("game_id", mode="before")
+    @classmethod
+    def _val_game_id(cls, value: Any) -> str | None:
+        return None if value is None else validate_catalog_id(value, field_name="game_id")
+
+    @field_validator("target_dir", mode="before")
+    @classmethod
+    def _val_target_dir(cls, value: Any) -> str | None:
+        return validate_safe_optional_text(
+            value, field_name="target_dir", require_non_blank=True, max_len=512
+        )
+
+    @model_validator(mode="after")
+    def _require_target_or_game(self) -> ModPreviewRequest:
+        if self.game_id is None and self.target_dir is None:
+            raise ValueError("Provide either game_id or target_dir")
+        return self
+
+
+class ModRollbackGameRequest(BaseModel):
+    """Strict request for POST /api/mods/rollback-game (Prepare for Online)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    game_id: Annotated[str, BeforeValidator(lambda v: validate_catalog_id(v, field_name="game_id"))]
+
+
+class DoctorActionRequest(BaseModel):
+    """Strict allowlisted request for guided System Doctor repair actions."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    action: Annotated[DoctorActionId, BeforeValidator(strict_str)]
+    steam_app_id: StrictOptInt = Field(default=None, ge=1, le=999_999_999)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return reject_null_fields(data)
+
+    @model_validator(mode="after")
+    def _check_steam_app_id(self) -> DoctorActionRequest:
+        if self.action == "open_steam_game_properties" and self.steam_app_id is None:
+            raise ValueError("steam_app_id is required for open_steam_game_properties")
+        if self.action != "open_steam_game_properties" and self.steam_app_id is not None:
+            raise ValueError("steam_app_id is only allowed for open_steam_game_properties")
+        return self
+
+
+class GameYieldRequest(BaseModel):
+    """Strict request for POST /api/easy/games/{game_id}/yield."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictBool
+
+
+def _host_os_build() -> int:
+    getver = getattr(sys, "getwindowsversion", None)
+    if sys.platform == "win32" and callable(getver):
+        return int(getver().build)
+    return 0
+
+
+def _running_dsx_port(app: web.Application) -> int | None:
+    for val in app.values():
+        if isinstance(val, DsxUdpServer) and val.is_running:
+            return val.bound_port
+    return None
+
+
+def _parse_doctor_export_format(request: web.Request) -> str:
+    if set(request.query.keys()) - {"format"}:
+        raise ValueError("Unexpected query parameter for /api/doctor/export")
+    vals = request.query.getall("format", [])
+    if len(vals) > 1:
+        raise ValueError("Duplicate query parameter: format")
+    fmt = vals[0].strip().lower() if vals else "json"
+    if fmt not in ("json", "markdown"):
+        raise ValueError("format must be 'json' or 'markdown'")
+    return fmt
+
+
+def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, object]:
+    snap = engine.get_snapshot()
+    arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
+    inp = snap.get("input", {}) if isinstance(snap, dict) else {}
+    device_meta: dict[str, object] = {
+        "connected": bool(snap.get("connected", False)),
+        "is_mock": bool(snap.get("is_mock", False)),
+        "connection_mode": arb.get("connection_mode", "unknown") if isinstance(arb, dict) else "",
+        "battery_percent": inp.get("battery_percent") if isinstance(inp, dict) else None,
+        "board_revision": snap.get("board_revision"),
+        "ds5_dongle": snap.get("ds5_dongle"),
+    }
+    report = run_diagnostics(own_dsx_port=own_port)
+    bundle = build_doctor_export_bundle(
+        report, app_version=__version__, os_build=_host_os_build(), device_meta=device_meta
+    )
+    bundle["app_version"] = __version__
+    return bundle
+
+
+async def _handle_doctor_export(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        _parse_doctor_export_format(request)
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
+    try:
+        bundle = await asyncio.to_thread(
+            _build_doctor_export_sync, engine, _running_dsx_port(request.app)
+        )
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(**bundle)
+
+
+async def _handle_doctor_action(request: web.Request) -> web.Response:
+    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
+    try:
+        req = DoctorActionRequest.model_validate(await parse_json_object(request))
+        catalog_games = mgr.games if mgr is not None else ()
+        res = await asyncio.to_thread(
+            execute_doctor_action,
+            req.action,
+            steam_app_id=req.steam_app_id,
+            catalog_games=catalog_games,
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    if req.action == "open_steam_game_properties" and not bool(res.get("ok")):
+        return error_json(
+            str(res.get("message_ru") or "Steam App ID not found in catalog"),
+            status=400,
+            error_code="UNKNOWN_STEAM_APP_ID",
+        )
+    return compat_ok_json(
+        action=str(res.get("action", req.action)),
+        changed=bool(res.get("changed", False)),
+        message_ru=str(res.get("message_ru", "")),
+        succeeded=bool(res.get("ok", True)),
+    )
+
+
+async def _handle_easy_game_yield(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        gid = validate_catalog_id(request.match_info.get("game_id", ""), field_name="game_id")
+        req = GameYieldRequest.model_validate(await parse_json_object(request))
+        snap = await asyncio.to_thread(engine.toggle_direct_hid_yield_game, gid, req.enabled)
+        await asyncio.to_thread(_rm.persist_direct_hid_yield_games, engine, snap)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
+    y_games = list(arb.get("direct_hid_yield_games", ())) if isinstance(arb, dict) else []
+    return compat_ok_json(game_id=gid, enabled=req.enabled, direct_hid_yield_games=y_games)
+
+
+async def _handle_mods_install_bundle(request: web.Request) -> web.Response:
+    return await _rm.exec_mods_install(request, force_bundle=True)
+
+
+async def _handle_mods_plan(request: web.Request) -> web.Response:
+    inst, cat = request.app[_rm.APP_MOD_INSTALLER_KEY], request.app[_rm.APP_MOD_CATALOG_KEY]
+    if set(request.query.keys()) - {"mod_id"}:
+        return error_json("Unexpected query parameter", status=400)
+    mids = request.query.getall("mod_id", [])
+    if len(mids) != 1:
+        return error_json("Provide a single mod_id query parameter", status=400)
+    try:
+        mod_id = sanitize_mod_id(mids[0])
+        plan = await asyncio.to_thread(inst.build_install_plan, mod_id, cat)
+    except KeyError as exc:
+        return error_response_for(exc, status=404, error_code="MOD_NOT_FOUND")
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return web.json_response({"ok": True, "data": plan})
+
+
+async def _handle_mods_preview(request: web.Request) -> web.Response:
+    inst = request.app[_rm.APP_MOD_INSTALLER_KEY]
+    try:
+        req = ModPreviewRequest.model_validate(await parse_json_object(request))
+        tpath = await asyncio.to_thread(
+            _rm.resolve_mod_target_dir, request.app, game_id=req.game_id, target_dir=req.target_dir
+        )
+        preview = await asyncio.to_thread(inst.preview_install_overlap, req.mod_id, tpath)
+    except (FileNotFoundError, KeyError) as exc:
+        return error_json(sanitize_error_message(exc), status=404)
+    except (zlib.error, NotImplementedError):
+        return error_json("Invalid or corrupted ZIP archive", status=400)
+    except (ValidationError, ValueError, zipfile.BadZipFile) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    out = {**preview, "target_label": _extract_leaf_label(str(tpath))}
+    return web.json_response({"ok": True, "data": out})
+
+
+def _rollback_game_and_clear_yield(app: web.Application, game_id: str) -> dict[str, Any]:
+    inst, cat = app[_rm.APP_MOD_INSTALLER_KEY], app.get(_rm.APP_MOD_CATALOG_KEY)
+    engine = app.get(APP_ENGINE_KEY)
+    res = inst.rollback_game_mods(game_id)
+    yield_cleared = False
+    if engine is not None:
+        arb = engine.get_snapshot().get("arbitration", {})
+        cur_y = set(arb.get("direct_hid_yield_games", ())) if isinstance(arb, dict) else set()
+        remaining = _rm._collect_installed_yield_games(inst, cat)
+        if game_id in cur_y and game_id not in remaining:
+            snap = engine.toggle_direct_hid_yield_game(game_id, False)
+            _rm.persist_direct_hid_yield_games(engine, snap)
+            yield_cleared = True
+    return {**res, "yield_cleared": yield_cleared}
+
+
+async def _handle_mods_rollback_game(request: web.Request) -> web.Response:
+    try:
+        req = ModRollbackGameRequest.model_validate(await parse_json_object(request))
+        res = await asyncio.to_thread(_rollback_game_and_clear_yield, request.app, req.game_id)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(**res)
+
+
 def register_feature_routes(
     app: web.Application,
     *,
     static_dir_fn: Callable[[], pathlib.Path] = static_dir,
 ) -> None:
-    """Attach Feature Wave 1 REST routes (DSB1 recipes, channel tests, A2T) and /overlay HUD."""
+    """Attach Feature Wave 1 routes, /overlay HUD & Mod Hub install/plan/preview/rollback."""
 
     async def _handle_overlay(_request: web.Request) -> web.StreamResponse:
         return await asyncio.to_thread(safe_static_file_response, static_dir_fn(), "overlay.html")
@@ -402,3 +677,10 @@ def register_feature_routes(
     app.router.add_get("/api/audio-trigger", _handle_audio_trigger_get)
     app.router.add_post("/api/audio-trigger", _handle_audio_trigger_update)
     app.router.add_post("/api/audio-trigger/test", _handle_audio_trigger_test)
+    app.router.add_post("/api/mods/install-bundle", _handle_mods_install_bundle)
+    app.router.add_get("/api/mods/plan", _handle_mods_plan)
+    app.router.add_post("/api/mods/preview", _handle_mods_preview)
+    app.router.add_post("/api/mods/rollback-game", _handle_mods_rollback_game)
+    app.router.add_get("/api/doctor/export", _handle_doctor_export)
+    app.router.add_post("/api/doctor/action", _handle_doctor_action)
+    app.router.add_post("/api/easy/games/{game_id}/yield", _handle_easy_game_yield)

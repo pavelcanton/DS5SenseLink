@@ -103,17 +103,54 @@ def compat_ok_json(**fields: Any) -> web.Response:
     return web.json_response({"ok": True, **fields, "data": dict(fields)})
 
 
-def error_json(message: str, status: int = 400) -> web.Response:
-    """Build a uniform JSON error envelope with no-store caching."""
+_STATUS_ERROR_CODES: dict[int, str] = {
+    400: "BAD_REQUEST", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT",
+    413: "PAYLOAD_TOO_LARGE", 415: "UNSUPPORTED_MEDIA_TYPE", 500: "INTERNAL_ERROR",
+    502: "UPSTREAM_ERROR", 503: "SERVICE_UNAVAILABLE", 504: "UPSTREAM_TIMEOUT",
+}
+_MSG_ERROR_CODES: tuple[tuple[str, str], ...] = (
+    ("csrf", "CSRF_INVALID"), ("cross-origin", "ORIGIN_FORBIDDEN"),
+    ("cross-site", "ORIGIN_FORBIDDEN"), ("host header", "HOST_FORBIDDEN"),
+    ("duplicate json", "DUPLICATE_JSON_KEY"), ("validation error", "VALIDATION_ERROR"),
+    ("program files", "PROTECTED_PROGRAM_FILES"), ("protected", "PROTECTED_PATH"),
+    ("sha-256", "SHA256_MISMATCH"), ("must be staged", "MOD_NOT_STAGED"),
+    ("corrupted zip", "INVALID_ZIP"), ("invalid zip", "INVALID_ZIP"),
+    ("zip-slip", "INVALID_ZIP"), ("zip archive", "INVALID_ZIP"), ("not a zip", "INVALID_ZIP"),
+    ("manual installation", "MANUAL_INSTALL_REQUIRED"),
+    ("already installed", "MOD_ALREADY_INSTALLED"),
+    ("built-in profile", "PROFILE_BUILTIN_PROTECTED"),
+    ("profile already exists", "PROFILE_ALREADY_EXISTS"), ("mock", "MOCK_MODE_CONFLICT"),
+)
+
+
+def _infer_error_code(message: str, status: int) -> str:
+    if status in (413, 415):
+        return _STATUS_ERROR_CODES[status]
+    low = message.lower()
+    for token, code in _MSG_ERROR_CODES:
+        if token in low:
+            return code
+    return _STATUS_ERROR_CODES.get(status, f"HTTP_{status}")
+
+
+def error_json(
+    message: str, status: int = 400, *, error_code: str | None = None
+) -> web.Response:
+    """Build a uniform JSON error envelope with error_code and no-store caching."""
+    code = error_code or _infer_error_code(message, status)
     return web.json_response(
-        {"ok": False, "error": message}, status=status, headers={"Cache-Control": "no-store"}
+        {"ok": False, "error": message, "error_code": code},
+        status=status,
+        headers={"Cache-Control": "no-store"},
     )
 
 
-def error_response_for(exc: BaseException, *, status: int = 400) -> web.Response:
+def error_response_for(
+    exc: BaseException, *, status: int = 400, error_code: str | None = None
+) -> web.Response:
     """Build a sanitized JSON error response, preserving HTTP 413 for oversized bodies."""
     http_status = 413 if isinstance(exc, PayloadTooLargeError) else status
-    return error_json(sanitize_error_message(exc), status=http_status)
+    return error_json(sanitize_error_message(exc), status=http_status, error_code=error_code)
 
 
 def _replace_path_match(match: re.Match[str]) -> str:
@@ -468,6 +505,15 @@ def _validate_json_tree(root: Any, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
         _push_json_children(node, depth, stack)
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError("Duplicate JSON object key is not allowed")
+        out[key] = val
+    return out
+
+
 async def parse_json_object(request: web.Request, *, allow_empty: bool = False) -> dict[str, Any]:
     """Parse a bounded, strict finite-JSON object body after verifying Content-Type."""
     text = await read_json_text(request)
@@ -475,9 +521,14 @@ async def parse_json_object(request: web.Request, *, allow_empty: bool = False) 
         return {}
     try:
         data: Any = json.loads(
-            text, parse_constant=_reject_json_constant, parse_float=_parse_finite_float
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+            object_pairs_hook=_reject_duplicate_json_keys,
         )
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        if "Duplicate JSON" in str(exc):
+            raise ValueError("Duplicate JSON object key is not allowed") from exc
         raise ValueError("Invalid JSON payload") from exc
     if not isinstance(data, dict):
         raise ValueError("JSON request body must be an object")

@@ -3,30 +3,40 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Annotated, Any
 
 import aiohttp
 from aiohttp import web
-from pydantic import ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError, model_validator
 
+from dualsense_bridge.core._runtime._easy_preset import PlaygroundSensation
 from dualsense_bridge.core.catalog_sync import CatalogManager
+from dualsense_bridge.core.game_detector import list_running_process_candidates
+from dualsense_bridge.core.profiles import ProfileConfigModel, sanitize_profile_id
+from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
 from dualsense_bridge.web.http_utils import (
+    StrictBool,
     check_present_bools,
     check_present_ints,
+    compat_ok_json,
     error_json,
     error_response_for,
     is_disallowed_text_char,
     parse_json_object,
+    reject_null_fields,
     reject_unknown_keys,
     require_empty_json_object,
     sanitize_error_message,
     strict_int,
     strict_str,
     validate_catalog_id,
+    validate_rgb_strict,
     validate_safe_optional_text,
     validate_safe_text,
     validate_str_list,
+    validate_trigger_dict_strict,
 )
+from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 
 APP_CATALOG_MANAGER_KEY: web.AppKey[CatalogManager] = web.AppKey("catalog_manager", CatalogManager)
 
@@ -174,7 +184,12 @@ async def _handle_catalog_sync(request: web.Request) -> web.Response:
         return error_json("Upstream catalog sync failed", status=502)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    out = dict(status)
+    out.setdefault("persisted", True)
+    out.setdefault("discarded_by_reset", False)
+    out.setdefault("skipped_stale", False)
+    out.setdefault("reason", "ok")
+    return web.json_response({"ok": True, "data": out})
 
 
 async def _handle_catalog_reset(request: web.Request) -> web.Response:
@@ -258,8 +273,265 @@ async def _handle_user_mod_delete(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "data": status})
 
 
+_PROFILE_OPT_INTS: tuple[str, ...] = (
+    "speaker_volume", "headphone_volume", "mic_volume", "audio_control",
+    "audio_control2", "led_brightness", "motor_power_reduction",
+)
+_PROFILE_KEYS: frozenset[str] = frozenset({
+    "id", "name", "description", "left_trigger", "right_trigger", "lightbar_rgb",
+    "preserve_audio_haptics", "haptics_dsp", "player_leds", "mute_led", *_PROFILE_OPT_INTS,
+})
+
+
+def _val_clone_id(value: Any) -> str:
+    return sanitize_profile_id(
+        validate_safe_text(
+            value, field_name="new_id", min_len=1, max_len=48, require_non_blank=True
+        )
+    )
+
+
+def _val_clone_name(value: Any) -> str | None:
+    return validate_safe_optional_text(
+        value, field_name="name", require_non_blank=True, max_len=80
+    )
+
+
+class ProfileCloneRequest(BaseModel):
+    """Strict request schema for POST /api/profiles/{id}/clone."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    new_id: Annotated[str, BeforeValidator(_val_clone_id)]
+    name: Annotated[str | None, BeforeValidator(_val_clone_name)] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return reject_null_fields(data)
+
+
+def validate_profile_dict_strict(body: dict[str, Any]) -> dict[str, Any]:
+    """Strictly pre-validate profile save payloads before ProfileConfigModel."""
+    reject_unknown_keys(body, _PROFILE_KEYS, "profile")
+    validate_safe_text(
+        body.get("id"), field_name="id", min_len=1, max_len=48, require_non_blank=True
+    )
+    validate_safe_text(
+        body.get("name"), field_name="name", min_len=1, max_len=80, require_non_blank=True
+    )
+    if "description" in body:
+        validate_safe_text(body["description"], field_name="description", max_len=240)
+    for k in ("left_trigger", "right_trigger"):
+        if k in body:
+            if body[k] is None:
+                raise ValueError(f"{k} must not be null")
+            validate_trigger_dict_strict(body[k])
+    if "lightbar_rgb" in body:
+        if body["lightbar_rgb"] is None:
+            raise ValueError("lightbar_rgb must not be null")
+        validate_rgb_strict(body["lightbar_rgb"])
+    check_present_bools(body, ("preserve_audio_haptics",))
+    check_present_ints(body, ("player_leds", "mute_led"), optional=False)
+    check_present_ints(body, _PROFILE_OPT_INTS, optional=True)
+    return body
+
+
+async def _handle_profile_save_by_id(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        path_id = sanitize_profile_id(request.match_info.get("id", ""))
+        raw = await parse_json_object(request)
+        if "id" in raw and raw["id"] != path_id:
+            raise ValueError("Profile id in body does not match URL path")
+        body = validate_profile_dict_strict({**raw, "id": path_id})
+        prof = ProfileConfigModel.model_validate(body)
+        saved = await asyncio.to_thread(engine.save_custom_profile, prof)
+        origin = await asyncio.to_thread(engine._profiles.profile_origin, saved.id)
+    except (ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return web.json_response({"ok": True, "data": {**saved.model_dump(), "origin": origin}})
+
+
+def _delete_custom_profile_sync(engine: Any, profile_id: str) -> str:
+    engine._profiles.delete_custom(profile_id)
+    if getattr(engine, "_default_profile_id", None) == profile_id:
+        engine.select_profile("default")
+    return profile_id
+
+
+async def _handle_profile_delete(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        pid = sanitize_profile_id(request.match_info.get("id", ""))
+        deleted = await asyncio.to_thread(_delete_custom_profile_sync, engine, pid)
+    except KeyError as exc:
+        return error_response_for(exc, status=404, error_code="PROFILE_NOT_FOUND")
+    except PermissionError as exc:
+        return error_json(
+            sanitize_error_message(exc), status=409, error_code="PROFILE_BUILTIN_PROTECTED"
+        )
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(deleted=deleted)
+
+
+def _reset_builtin_profile_sync(engine: Any, profile_id: str) -> dict[str, Any]:
+    prof = engine._profiles.reset_builtin(profile_id)
+    if getattr(engine, "_default_profile_id", None) == profile_id:
+        engine.select_profile(profile_id)
+    dumped: dict[str, Any] = prof.model_dump()
+    return dumped
+
+
+async def _handle_profile_reset(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        pid = sanitize_profile_id(request.match_info.get("id", ""))
+        await require_empty_json_object(request)
+        dumped = await asyncio.to_thread(_reset_builtin_profile_sync, engine, pid)
+    except KeyError as exc:
+        return error_response_for(exc, status=404, error_code="PROFILE_NOT_FOUND")
+    except (ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(profile=dumped, origin="builtin")
+
+
+async def _handle_profile_clone(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        src_id = sanitize_profile_id(request.match_info.get("id", ""))
+        req = ProfileCloneRequest.model_validate(await parse_json_object(request))
+        cloned = await asyncio.to_thread(
+            engine._profiles.clone, src_id, req.new_id, name=req.name
+        )
+    except KeyError as exc:
+        return error_response_for(exc, status=404, error_code="PROFILE_NOT_FOUND")
+    except FileExistsError as exc:
+        return error_json(
+            sanitize_error_message(exc), status=409, error_code="PROFILE_ALREADY_EXISTS"
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(profile=cloned.model_dump(), origin="custom")
+
+
+async def _handle_running_candidates(request: web.Request) -> web.Response:
+    if request.query:
+        return error_json("Unexpected query parameter", status=400)
+    try:
+        cands = await asyncio.to_thread(list_running_process_candidates)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(candidates=cands)
+
+
+class MockModeRequest(BaseModel):
+    """Strict request for unified Simple/Pro/Overlay Demo-Mock mode toggle."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictBool
+
+
+class BridgePauseRequest(BaseModel):
+    """Strict request for manual Bridge HID pause (disarms triggers & pauses haptics)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    paused: StrictBool
+
+
+class FeelPlaygroundRequest(BaseModel):
+    """Strict request for POST /api/easy/feel-playground (official opcodes only, 6s TTL)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sensation: Annotated[PlaygroundSensation, BeforeValidator(strict_str)]
+
+
+async def _handle_mock_mode(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = MockModeRequest.model_validate(await parse_json_object(request))
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    if not engine.is_mock:
+        return error_json(
+            "Mock mode toggle is unavailable while physical hardware is connected",
+            status=409,
+            error_code="MOCK_MODE_CONFLICT",
+        )
+    try:
+        res = await asyncio.to_thread(engine.set_explicit_mock, req.enabled)
+    except RuntimeError as exc:
+        return error_response_for(exc, status=409, error_code="MOCK_MODE_CONFLICT")
+    except OSError as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(
+        is_mock=bool(res.get("is_mock", True)),
+        explicit_mock=bool(res.get("explicit_mock", req.enabled)),
+    )
+
+
+async def _handle_bridge_pause(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = BridgePauseRequest.model_validate(await parse_json_object(request))
+        res = await asyncio.to_thread(engine.set_manual_pause, req.paused)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(
+        manual_pause=bool(res.get("manual_pause", req.paused)),
+        yield_active=bool(res.get("yield_active", False)),
+        yield_reason=str(res.get("yield_reason", "")),
+    )
+
+
+async def _handle_easy_feel_playground(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = FeelPlaygroundRequest.model_validate(await parse_json_object(request))
+        res = await asyncio.to_thread(
+            engine.get_easy_controller().run_feel_playground, req.sensation
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(**res)
+
+
+async def _handle_easy_ignored_app_delete(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    raw_exe = request.match_info.get("exe", "").strip()
+    try:
+        remaining = await asyncio.to_thread(
+            engine.get_easy_prefs_store().remove_ignored_exe, raw_exe
+        )
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    for val in request.app.values():
+        unignore = getattr(val, "unignore", None)
+        if callable(unignore):
+            unignore(raw_exe)
+    return compat_ok_json(ignored_exes=list(remaining))
+
+
 def register_catalog_routes(app: web.Application, manager: CatalogManager) -> None:
-    """Attach catalog sync and custom user game/mod CRUD routes to the aiohttp app."""
+    """Attach catalog sync, user CRUD, profile lifecycle, running procs & Mock/Pause/Easy routes."""
     app[APP_CATALOG_MANAGER_KEY] = manager
     app.router.add_get("/api/catalog/status", _handle_catalog_status)
     app.router.add_post("/api/catalog/sync", _handle_catalog_sync)
@@ -268,3 +540,15 @@ def register_catalog_routes(app: web.Application, manager: CatalogManager) -> No
     app.router.add_delete("/api/catalog/games/{game_id}", _handle_user_game_delete)
     app.router.add_post("/api/catalog/mods", _handle_user_mod_upsert)
     app.router.add_delete("/api/catalog/mods/{mod_id}", _handle_user_mod_delete)
+    app.router.add_get("/api/games/running-candidates", _handle_running_candidates)
+    app.router.add_get("/api/games/running-processes", _handle_running_candidates)
+    app.router.add_post("/api/profiles/{id}/reset", _handle_profile_reset)
+    app.router.add_post("/api/profiles/{id}/clone", _handle_profile_clone)
+    app.router.add_post("/api/profiles/{id}", _handle_profile_save_by_id)
+    app.router.add_delete("/api/profiles/{id}", _handle_profile_delete)
+    app.router.add_post("/api/mock/mode", _handle_mock_mode)
+    app.router.add_post("/api/easy/mode", _handle_mock_mode)
+    app.router.add_post("/api/bridge/pause", _handle_bridge_pause)
+    app.router.add_post("/api/easy/pause", _handle_bridge_pause)
+    app.router.add_post("/api/easy/feel-playground", _handle_easy_feel_playground)
+    app.router.add_delete("/api/easy/ignored-apps/{exe}", _handle_easy_ignored_app_delete)
