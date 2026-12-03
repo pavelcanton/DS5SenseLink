@@ -102,7 +102,9 @@ logger = logging.getLogger(__name__)
 
 _CUSTOM_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
     ("bin", "*"),
+    ("Content",),
     ("Binaries", "Win64"),
+    ("Content", "Binaries", "Win64"),
     ("*", "Binaries", "Win64"),
     ("Content", "*", "Binaries", "Win64"),
     ("*", "*", "Win64"),
@@ -182,12 +184,11 @@ def _probe_custom_root_subpaths(
         if d1.name.lower() in _SKIP_CUSTOM_ASSET_DIRS:
             continue
         budget -= 1
-        d1_hits = _probe_known_binary_layouts(
-            d1, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS
+        hits.extend(
+            _probe_known_binary_layouts(
+                d1, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS
+            )
         )
-        if d1_hits:
-            hits.extend(d1_hits)
-            continue
         d2_dirs = sorted(_list_safe_child_dirs(d1, "*", limit=min(64, budget)))
         for d2 in d2_dirs:
             if budget <= 0:

@@ -43,7 +43,7 @@ from dualsense_bridge.doctor.checks import run_diagnostics
 from dualsense_bridge.doctor.report_export import build_doctor_export_bundle
 from dualsense_bridge.mods.catalog import sanitize_mod_id
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
-from dualsense_bridge.mods.installer import _extract_leaf_label
+from dualsense_bridge.mods.installer import _extract_leaf_label, validate_safe_game_dir
 from dualsense_bridge.paths import static_dir
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
@@ -533,7 +533,7 @@ def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, ob
 async def _handle_doctor_export(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
-        _parse_doctor_export_format(request)
+        export_fmt = _parse_doctor_export_format(request)
     except ValueError as exc:
         return error_response_for(exc, status=400)
     try:
@@ -542,7 +542,14 @@ async def _handle_doctor_export(request: web.Request) -> web.Response:
         )
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return compat_ok_json(**bundle)
+    if export_fmt == "markdown":
+        return compat_ok_json(
+            format="markdown",
+            markdown=bundle["markdown"],
+            generated_at=bundle["generated_at"],
+            app_version=bundle["app_version"],
+        )
+    return compat_ok_json(format=export_fmt, **bundle)
 
 
 async def _handle_doctor_action(request: web.Request) -> web.Response:
@@ -620,7 +627,12 @@ async def _handle_mods_preview(request: web.Request) -> web.Response:
         tpath = await asyncio.to_thread(
             _rm.resolve_mod_target_dir, request.app, game_id=req.game_id, target_dir=req.target_dir
         )
-        preview = await asyncio.to_thread(inst.preview_install_overlap, req.mod_id, tpath)
+        resolved = await asyncio.to_thread(
+            validate_safe_game_dir,
+            tpath,
+            extra_blocked_roots=(inst._staging_root, inst._backup_root),
+        )
+        preview = await asyncio.to_thread(inst.preview_install_overlap, req.mod_id, resolved)
     except (FileNotFoundError, KeyError) as exc:
         return error_json(sanitize_error_message(exc), status=404)
     except (zlib.error, NotImplementedError):
@@ -629,7 +641,7 @@ async def _handle_mods_preview(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    out = {**preview, "target_label": _extract_leaf_label(str(tpath))}
+    out = {**preview, "target_label": _extract_leaf_label(str(resolved))}
     return web.json_response({"ok": True, "data": out})
 
 

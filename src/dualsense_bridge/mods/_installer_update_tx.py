@@ -275,6 +275,7 @@ async def execute_atomic_update_mod(
     *,
     nexus_api_key: str | None = None,
     target_game_dir: pathlib.Path | None = None,
+    game_id: str = "",
     catalog: ModCatalog | None = None,
 ) -> InstalledModRecord:
     """Download & verify new ZIP BEFORE uninstalling working mod; rollback cleanly on error."""
@@ -282,7 +283,7 @@ async def execute_atomic_update_mod(
     if downloader.staging_root.resolve() != installer._staging_root:
         raise ValueError("Downloader staging_root must match ModInstaller staging_root")
     async with installer._get_update_lock(safe_id):
-        target_root, tx_dir, had_staging, game_id, tx_token = await asyncio.to_thread(
+        target_root, tx_dir, had_staging, _old_gid, tx_token = await asyncio.to_thread(
             _prepare_download_phase_locked, installer, safe_id, target_game_dir, catalog
         )
         tx_cleanup_ok = True
@@ -293,12 +294,12 @@ async def execute_atomic_update_mod(
                 installer, safe_id, downloader, target_root,
                 nexus_api_key=nexus_api_key, catalog=catalog,
             )
-            target_root, snap_rels, game_id = await asyncio.to_thread(
+            target_root, snap_rels, old_gid = await asyncio.to_thread(
                 _swap_uninstall_prepared_tx_locked,
                 installer, safe_id, target_game_dir, tx_dir, had_staging, tx_token, swap_state,
             )
             return await _commit_swapped_update(
-                installer, safe_id, target_root, ver, game_id, validated_sha, tx_token
+                installer, safe_id, target_root, ver, game_id or old_gid, validated_sha, tx_token
             )
         except BaseException:
             tx_cleanup_ok = await _recover_failed_update_tx(
@@ -307,11 +308,9 @@ async def execute_atomic_update_mod(
             )
             raise
         finally:
+            installer._clear_update_tx_state(safe_id, tx_token)
             if tx_cleanup_ok:
-                installer._clear_update_tx_state(safe_id, tx_token)
                 await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
-            elif swap_state["preserve_tx"]:
-                installer._clear_update_tx_state(safe_id, tx_token)
 
 
 def _recover_single_orphan_tx(installer: ModInstaller, tx_dir: pathlib.Path) -> str | None:
@@ -668,6 +667,6 @@ async def execute_atomic_reinstall_staged_zip(
             )
             raise
         finally:
+            installer._clear_update_tx_state(safe_id, tx_token)
             if tx_cleanup_ok:
-                installer._clear_update_tx_state(safe_id, tx_token)
                 await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)

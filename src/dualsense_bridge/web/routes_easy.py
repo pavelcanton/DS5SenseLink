@@ -140,7 +140,6 @@ async def _handle_easy_preset(request: web.Request) -> web.Response:
         return _hu.error_response_for(exc, status=400 if isinstance(exc, ValueError) else 503)
     return _hu.compat_ok_json(easy=_em.build_easy_payload(engine, easy_ctrl))
 
-
 async def _handle_easy_feel_test(request: web.Request) -> web.Response:
     easy_ctrl: EasyPresetController = request.app[APP_ENGINE_KEY].get_easy_controller()
     try:
@@ -154,7 +153,6 @@ async def _handle_easy_feel_test(request: web.Request) -> web.Response:
         preset=str(res.get("preset", easy_ctrl.get_state().preset)),
     )
 
-
 async def _handle_easy_games_smart(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
@@ -162,7 +160,6 @@ async def _handle_easy_games_smart(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return _hu.error_response_for(exc, status=503)
     return _hu.compat_ok_json(games=games, scan_dirs_count=count)
-
 
 async def _handle_easy_learn_game(request: web.Request) -> web.Response:
     mgr = request.app[APP_CATALOG_MANAGER_KEY]
@@ -198,7 +195,6 @@ async def _handle_easy_learn_game(request: web.Request) -> web.Response:
     tracker.mark_learned(req.exe_name, ignored=False)
     return _hu.compat_ok_json(learned=True, ignored=False, mode=mode, game=saved)
 
-
 async def _handle_easy_dismiss_mod_hint(request: web.Request) -> web.Response:
     chains: AutoAutomationChains = request.app[APP_ENGINE_KEY].get_auto_chains()
     try:
@@ -207,7 +203,6 @@ async def _handle_easy_dismiss_mod_hint(request: web.Request) -> web.Response:
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return _hu.error_response_for(exc, status=400)
     return _hu.compat_ok_json(dismissed=True, game_id=req.game_id)
-
 
 async def _handle_easy_autostart_get(request: web.Request) -> web.Response:
     del request
@@ -223,6 +218,8 @@ async def _handle_easy_autostart_post(request: web.Request) -> web.Response:
         )
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return _hu.error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return _hu.error_response_for(exc, status=503)
     return _hu.compat_ok_json(enabled=bool(enabled))
 
 async def _handle_scan_dirs_get(request: web.Request) -> web.Response:
@@ -273,11 +270,13 @@ def _resolve_server_game_dir(mgr: CatalogManager, game_id: str) -> pathlib.Path:
 async def _run_smart_install(
     entry: ModCatalogEntry, req: _em.SmartModInstallRequest, target_dir: pathlib.Path,
     dl: ModDownloader, inst: ModInstaller, cat: ModCatalog,
-) -> dict[str, object]:
+) -> tuple[dict[str, object], str]:
     already = any(r.get("mod_id") == entry.id for r in await asyncio.to_thread(inst.list_installed))
     if already and req.update and entry.tier == "github_release":
-        rec = await inst.atomic_update_mod(entry.id, dl, target_game_dir=target_dir, catalog=cat)
-        return rec.to_public_dict()
+        rec = await inst.atomic_update_mod(
+            entry.id, dl, target_game_dir=target_dir, game_id=req.game_id, catalog=cat
+        )
+        return rec.to_public_dict(), "updated"
     if not any(r.get("mod_id") == entry.id for r in await asyncio.to_thread(dl.list_staged)):
         if entry.tier != "github_release":
             raise ValueError("NexusMods mod must be staged via .zip drop-in before installing")
@@ -287,12 +286,12 @@ async def _run_smart_install(
             entry.id, target_dir, game_id=req.game_id,
             expected_zip_sha256=entry.pinned_sha256, catalog=cat,
         )
-        return rec.to_public_dict()
+        return rec.to_public_dict(), ("updated" if req.update else "installed")
     rec = await asyncio.to_thread(
         inst.install_staged_zip, entry.id, target_dir,
         game_id=req.game_id, expected_zip_sha256=entry.pinned_sha256,
     )
-    return rec.to_public_dict()
+    return rec.to_public_dict(), "installed"
 
 async def _handle_mods_smart_install(request: web.Request) -> web.Response:
     engine, mgr = request.app[APP_ENGINE_KEY], request.app[APP_CATALOG_MANAGER_KEY]
@@ -307,7 +306,7 @@ async def _handle_mods_smart_install(request: web.Request) -> web.Response:
                 or entry.asset_type.lower() != "zip"):
             raise ValueError(f"Mod {entry.id} requires manual installation")
         tdir = await asyncio.to_thread(_resolve_server_game_dir, mgr, req.game_id)
-        pub = await _run_smart_install(entry, req, tdir, dl, inst, cat)
+        pub, status = await _run_smart_install(entry, req, tdir, dl, inst, cat)
         yield_on = entry.bridge_mode == "direct_hid_yield"
         if yield_on:
             snap = await asyncio.to_thread(engine.toggle_direct_hid_yield_game, req.game_id, True)
@@ -322,9 +321,7 @@ async def _handle_mods_smart_install(request: web.Request) -> web.Response:
         return _hu.error_response_for(exc, status=502)
     except (OSError, RuntimeError) as exc:
         return _hu.error_response_for(exc, status=503)
-    return _hu.compat_ok_json(
-        **pub, status="updated" if req.update else "installed", direct_hid_yield_enabled=yield_on
-    )
+    return _hu.compat_ok_json(**pub, status=status, direct_hid_yield_enabled=yield_on)
 
 async def _handle_mods_health(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
