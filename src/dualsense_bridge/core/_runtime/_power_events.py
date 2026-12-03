@@ -145,7 +145,7 @@ _PINNED_POWER_REGS: list[tuple[Any, Any, Any, Any]] = []
 class _ActivePowerReg:
     """Non-cyclic owner of a native PowerRegisterSuspendResumeNotification handle."""
 
-    __slots__ = ("active", "cb", "dll", "handle", "lock", "params")
+    __slots__ = ("active", "cb", "dll", "handle", "lock", "params", "pinned")
 
     def __init__(self, dll: Any, handle: ctypes.c_void_p, cb: Any, params: Any) -> None:
         self.lock = threading.Lock()
@@ -154,6 +154,7 @@ class _ActivePowerReg:
         self.cb: Any = cb
         self.params: Any = params
         self.active = True
+        self.pinned = False
 
     def unregister(self) -> bool:
         with self.lock:
@@ -173,8 +174,14 @@ class _ActivePowerReg:
                 self.cb = None
                 self.params = None
             return True
-        with _PIN_LOCK:
-            _PINNED_POWER_REGS.append((dll, handle, cb, params))
+        should_pin = False
+        with self.lock:
+            if not self.pinned:
+                self.pinned = True
+                should_pin = True
+        if should_pin:
+            with _PIN_LOCK:
+                _PINNED_POWER_REGS.append((dll, handle, cb, params))
         return False
 
 

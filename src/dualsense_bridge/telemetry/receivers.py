@@ -231,7 +231,6 @@ def read_win32_shared_memory(name: str, size: int) -> bytes | None:
 
 class _PersistentWin32ShmView:
     """Persistent read-only Win32 SHM view cache with lock, seqlock, and 2 Hz probe throttle."""
-
     def __init__(
         self, name: str, size: int, *,
         absent_probe_interval_s: float = _ABSENT_SHM_PROBE_INTERVAL_S,
@@ -255,7 +254,6 @@ class _PersistentWin32ShmView:
         self._c_i32: ctypes.c_int32 | None = None
         self._c_i32_off4: ctypes.c_int32 | None = None
         self._c_scs: tuple[ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_uint64] | None = None
-
     def _bind_counter_views_locked(self, view: int) -> None:
         self._counter_addr = view
         self._c_i32 = ctypes.c_int32.from_address(view) if self._seqlock_slice == (0, 4) else None
@@ -268,7 +266,6 @@ class _PersistentWin32ShmView:
              ctypes.c_uint64.from_address(view + 8))
             if self._seqlock_slice == (8, 16) else None
         )
-
     def _is_counter_unchanged_locked(
         self, view: int, expected_counter: int, *, scs_active_check: bool
     ) -> bool:
@@ -280,17 +277,14 @@ class _PersistentWin32ShmView:
             b0, b4, u64 = self._c_scs
             return b0.value != 0 and b4.value == 0 and u64.value == expected_counter
         return False
-
     @property
     def is_mapped(self) -> bool:
         with self._lock:
             return self._view is not None
-
     def consume_torn_flag(self, *, include_throttled: bool = False) -> bool:
         with self._lock:
             reason, self._last_read_reason = self._last_read_reason, ""
             return reason == "torn" or (include_throttled and reason == "throttled")
-
     def _open_view(self, k32: Any) -> bool:
         if not (handle := _coerce_win32_ptr(
             k32.OpenFileMappingW(_FILE_MAP_READ, False, self._name)
@@ -307,7 +301,6 @@ class _PersistentWin32ShmView:
             return False
         self._handle, self._view = handle, view
         return True
-
     def _ensure_view_locked(self, ts: float) -> int | None:
         if self._view is not None:
             return self._view
@@ -318,7 +311,6 @@ class _PersistentWin32ShmView:
             self._next_probe_at = ts + self._absent_probe_interval_s
             return None
         return self._view
-
     def _read_view_bytes_locked(self, view: int) -> bytes | None:
         if self._seqlock_slice is None:
             return ctypes.string_at(view, self._size)
@@ -331,7 +323,6 @@ class _PersistentWin32ShmView:
                 return buf
         self._last_read_reason = "torn"
         return None
-
     def _with_view_locked(
         self, now: float | None, reader: Callable[[int], Any]
     ) -> Any:
@@ -348,12 +339,10 @@ class _PersistentWin32ShmView:
                 logger.debug("Persistent SHM read error for %s: %s", self._name, exc)
                 self._close_locked(defer_probe=True, now=ts)
                 return None
-
     def read(self, *, now: float | None = None) -> bytes | None:
         """Read bytes from cached mapping or probe at ~2 Hz when sim mapping is absent."""
         res: bytes | None = self._with_view_locked(now, self._read_view_bytes_locked)
         return res
-
     def read_if_changed(
         self, expected_counter: int, *, scs_active_check: bool = False, now: float | None = None
     ) -> bytes | object | None:
@@ -366,7 +355,6 @@ class _PersistentWin32ShmView:
             return self._read_view_bytes_locked(view)
         res: bytes | object | None = self._with_view_locked(now, _do)
         return res
-
     def read_i32_off4(self) -> int | None:
         """Read int32 at offset 4 zero-copy when mapped (used by AC graphics status)."""
         def _do(view: int) -> int | None:
@@ -381,7 +369,6 @@ class _PersistentWin32ShmView:
             return int.from_bytes(raw[4:8], "little", signed=True)
         res: int | None = self._with_view_locked(None, _do)
         return res
-
     def _close_locked(self, *, defer_probe: bool = False, now: float | None = None) -> None:
         ts = (time.monotonic() if now is None else now) if defer_probe else 0.0
         self._next_probe_at = (ts + self._absent_probe_interval_s) if defer_probe else 0.0
@@ -396,13 +383,11 @@ class _PersistentWin32ShmView:
             _release_win32_mapping(_get_kernel32_shm(), view, handle)
         except Exception as exc:
             logger.debug("Persistent SHM close skipped (kernel32 unavailable): %s", exc)
-
     def close(self, *, defer_probe: bool = False, now: float | None = None) -> None:
         """Unmap view and close handle cleanly, optionally throttling the next probe."""
         ts_override = _validate_finite_real(now, "now") if now is not None else None
         with self._lock:
             self._close_locked(defer_probe=defer_probe, now=ts_override)
-
     def __del__(self, _suppress: Any = contextlib.suppress) -> None:
         with _suppress(Exception):
             if self._view is not None or self._handle is not None:
@@ -495,7 +480,6 @@ def _make_shm_views() -> dict[str, _PersistentWin32ShmView]:
 
 class TelemetryManager:
     """Manages live Forza/F1/BeamNG/Codemasters UDP + AC/ACC/EVO/SCS SHM telemetry feeds."""
-
     def __init__(
         self, on_frame: Callable[[TelemetryFrame, OutputCommand], None] | None = None, *,
         forza_port: int = DEFAULT_FORZA_PORT, f1_port: int = DEFAULT_F1_PORT,
@@ -534,7 +518,6 @@ class TelemetryManager:
         self._bind_warnings: list[str] = []
         self._active_sources: frozenset[str] | None = None
         self._active_poll_hz: float | None = None
-
     def __del__(self, _suppress: Any = contextlib.suppress) -> None:
         with _suppress(Exception):
             for sock in list((getattr(self, "_sockets", None) or {}).values()):
@@ -545,38 +528,35 @@ class TelemetryManager:
             for view in list((getattr(self, "_shm_views", None) or {}).values()):
                 with _suppress(Exception):
                     view.close()
-
     def _get_lifecycle_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
         with self._state_lock:
             if self._lifecycle_lock is None or self._lifecycle_loop is not loop:
                 self._lifecycle_lock, self._lifecycle_loop = asyncio.Lock(), loop
             return self._lifecycle_lock
-
     @property
     def is_running(self) -> bool:
         with self._state_lock:
             return self._running and _is_task_live(self._task)
-
     @property
     def bound_ports(self) -> dict[str, int]:
         with self._state_lock:
             return dict(self._bound_ports)
-
-    def _close_sockets(self) -> None:
-        for sock in self._sockets.values():
+    @staticmethod
+    def _close_sock_map(socks: dict[str, socket.socket]) -> None:
+        for sock in socks.values():
             with contextlib.suppress(OSError):
                 sock.close()
-        self._sockets.clear()
+    def _close_sockets(self) -> None:
         with self._state_lock:
+            socks, self._sockets = self._sockets, {}
             self._bound_ports.clear()
-
+        self._close_sock_map(socks)
     def _reset_polling_state(self) -> None:
         self._last_ac_pkt_id = {"ac_acc": -1, "ac_evo": -1}
         self._scs_active, self._last_scs_time = False, -1
         self._last_shm_advance_ts.clear()
         self._f1_assembler.reset()
-
     def _cleanup_resources(self) -> None:
         with self._state_lock:
             self._task = self._task_done_event = self._active_sources = self._active_poll_hz = None
@@ -585,7 +565,6 @@ class TelemetryManager:
         for view in self._shm_views.values():
             view.close()
         self._reset_polling_state()
-
     @staticmethod
     def _validate_sources(sources: frozenset[str] | None) -> frozenset[str] | None:
         if sources is None:
@@ -596,17 +575,27 @@ class TelemetryManager:
         if invalid := cleaned - set(VALID_TELEMETRY_SOURCES):
             raise ValueError(f"Unsupported telemetry source(s): {sorted(invalid)}")
         return cleaned
-
-    def _spawn_poll_task(self, my_gen: int, effective_hz: float) -> None:
+    def _spawn_poll_task(
+        self, my_gen: int, effective_hz: float, allowed: frozenset[str] | None
+    ) -> None:
         done_evt = threading.Event()
+        opened: dict[str, socket.socket] = {}
         try:
-            self._open_udp_sockets()
+            opened, bound, warnings = self._open_udp_sockets(allowed)
+            stale_socks: dict[str, socket.socket] = {}
             with self._state_lock:
                 if self._lifecycle_gen != my_gen:
-                    self._close_sockets()
-                    return
-                self._running, self._active_poll_hz = True, effective_hz
-                self._task_done_event = done_evt
+                    stale_socks, opened = opened, {}
+                else:
+                    stale_socks, self._sockets = self._sockets, opened
+                    self._bound_ports, self._bind_warnings = bound, warnings
+                    self._running, self._active_poll_hz = True, effective_hz
+                    self._task_done_event = done_evt
+                    opened = {}
+            if stale_socks:
+                self._close_sock_map(stale_socks)
+            if not self._is_run_active(my_gen):
+                return
             task = asyncio.create_task(self._poll_loop(1.0 / effective_hz))
             task.add_done_callback(lambda _t: done_evt.set())
             with self._state_lock:
@@ -615,9 +604,12 @@ class TelemetryManager:
                 else:
                     task.cancel()
         except BaseException:
-            self._cleanup_resources()
+            self._close_sock_map(opened)
+            with self._state_lock:
+                still_mine = self._lifecycle_gen == my_gen
+            if still_mine:
+                self._cleanup_resources()
             raise
-
     async def start(
         self, poll_hz: float = 60.0, *, sources: frozenset[str] | None = None
     ) -> dict[str, Any]:
@@ -639,15 +631,17 @@ class TelemetryManager:
                 if old_task is not None:
                     await _await_task_shutdown(old_task, old_done_evt)
             finally:
-                self._cleanup_resources()
+                with self._state_lock:
+                    still_mine = self._lifecycle_gen == my_gen
+                if still_mine:
+                    self._cleanup_resources()
             with self._state_lock:
                 if self._lifecycle_gen != my_gen:
                     return self.get_status()
                 self._bind_warnings.clear()
                 self._active_sources = clean_sources
-            self._spawn_poll_task(my_gen, effective_hz)
+            self._spawn_poll_task(my_gen, effective_hz, clean_sources)
             return self.get_status()
-
     async def stop(self) -> None:
         """Stop telemetry polling and close all UDP sockets & persistent SHM views."""
         async with self._get_lifecycle_lock():
@@ -660,45 +654,49 @@ class TelemetryManager:
                     await _await_task_shutdown(task, done_evt)
             finally:
                 self._cleanup_resources()
-
-    def _open_udp_sockets(self) -> None:
-        with self._state_lock:
-            allowed = self._active_sources
-        for name, port in self._ports.items():
-            if port < 0 or (allowed is not None and name not in allowed):
-                continue
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                sock.setblocking(False)
-                sock.bind(("127.0.0.1", port))
-                if (bound_port := int(sock.getsockname()[1])) == FORBIDDEN_TELEMETRY_PORT:
-                    raise ValueError(f"UDP bound to forbidden port {FORBIDDEN_TELEMETRY_PORT}")
-            except OSError as exc:
-                with contextlib.suppress(OSError):
-                    sock.close()
-                with self._state_lock:
-                    self._bind_warnings.append(f"{name}:{port} ({exc})")
-                continue
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    sock.close()
-                raise
-            self._sockets[name] = sock
+    def _open_udp_sockets(
+        self, allowed: frozenset[str] | None = None
+    ) -> tuple[dict[str, socket.socket], dict[str, int], list[str]]:
+        if allowed is None:
             with self._state_lock:
-                self._bound_ports[name] = bound_port
-
+                allowed = self._active_sources
+        opened: dict[str, socket.socket] = {}
+        bound: dict[str, int] = {}
+        warnings: list[str] = []
+        try:
+            for name, port in self._ports.items():
+                if port < 0 or (allowed is not None and name not in allowed):
+                    continue
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock.setblocking(False)
+                    sock.bind(("127.0.0.1", port))
+                    if (bound_port := int(sock.getsockname()[1])) == FORBIDDEN_TELEMETRY_PORT:
+                        raise ValueError(f"UDP bound to forbidden port {FORBIDDEN_TELEMETRY_PORT}")
+                except OSError as exc:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                    warnings.append(f"{name}:{port} ({exc})")
+                    continue
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                    raise
+                opened[name], bound[name] = sock, bound_port
+        except BaseException:
+            self._close_sock_map(opened)
+            raise
+        return opened, bound, warnings
     def _safe_poll_once(self) -> None:
         try:
             self.poll_once()
         except Exception as exc:
             logger.warning("Telemetry poll_once failed: %s", exc)
-
     def _is_run_active(self, run_gen: int | None) -> bool:
         if run_gen is None:
             return self.is_running
         with self._state_lock:
             return self._running and self._lifecycle_gen == run_gen
-
     async def _run_poll_ticks(self, interval_s: float, run_gen: int | None = None) -> None:
         next_tick = time.perf_counter()
         while self._is_run_active(run_gen):
@@ -710,7 +708,6 @@ class TelemetryManager:
             if delay <= -3.0 * interval_s:
                 next_tick, delay = now, 0.0
             await asyncio.sleep(delay if delay > 0.0 else 0.0)
-
     async def _poll_loop(self, interval_s: float) -> None:
         current: asyncio.Task[Any] | None = None
         with contextlib.suppress(RuntimeError):
@@ -728,7 +725,6 @@ class TelemetryManager:
                     self._running = False
             if done_evt is not None:
                 done_evt.set()
-
     def _dispatch_frame(self, frame: TelemetryFrame) -> OutputCommand:
         now_ts = round(time.time(), 3)
         with self._state_lock:
@@ -741,7 +737,6 @@ class TelemetryManager:
             except Exception as exc:
                 logger.warning("Telemetry on_frame callback failed: %s", exc)
         return cmd
-
     def ingest_raw_udp(
         self, source: Literal["forza", "f1", "beamng", "codemasters"], data: bytes
     ) -> TelemetryFrame | None:
@@ -752,7 +747,6 @@ class TelemetryManager:
         if (frame := parser(_coerce_udp_bytes(data))) is not None:
             self._dispatch_frame(frame)
         return frame
-
     def _parse_udp_batch(self, name: str, packets: list[bytes]) -> TelemetryFrame | None:
         if name == "f1":
             f1_latest: TelemetryFrame | None = None
@@ -763,24 +757,22 @@ class TelemetryManager:
         if (parser := _UDP_PARSERS.get(name)) is None:
             raise ValueError(f"Unknown UDP telemetry source: {name!r}")
         return next((f for pkt in reversed(packets) if (f := parser(_coerce_udp_bytes(pkt)))), None)
-
     def _ingest_udp_batch(self, name: str, packets: list[bytes]) -> TelemetryFrame | None:
         if (frame := self._parse_udp_batch(name, packets)) is not None:
             self._dispatch_frame(frame)
         return frame
-
     def _has_active_shm(self) -> bool:
         return bool(self._last_shm_advance_ts)
-
     def _is_shm_stale(self, src: str) -> bool:
         last_ts = self._last_shm_advance_ts.get(src)
         return last_ts is not None and (time.monotonic() - last_ts) >= self._shm_stale_timeout_s
-
     def poll_once(self) -> TelemetryFrame | None:
         """Drain UDP queues (up to 64 packets each) and poll AC/ACC/AC EVO/SCS shared memory."""
         live_udp: list[TelemetryFrame] = []
         paused_udp: TelemetryFrame | None = None
-        for name, sock in list(self._sockets.items()):
+        with self._state_lock:
+            sock_items = list(self._sockets.items())
+        for name, sock in sock_items:
             if not (packets := drain_udp_socket(sock, MAX_UDP_DRAIN_PER_TICK)):
                 continue
             if (frame := self._parse_udp_batch(name, packets)) is None:
@@ -800,7 +792,6 @@ class TelemetryManager:
             self._dispatch_frame(paused_udp)
             return paused_udp
         return None
-
     def _make_ac_pause_frame(self, src: str, *, reset_pkt_id: bool = True) -> TelemetryFrame:
         if reset_pkt_id:
             self._last_ac_pkt_id[src] = 0
@@ -835,7 +826,6 @@ class TelemetryManager:
         self._shm_views[src].close(defer_probe=True, now=now)
         if src == "ac_acc":
             self._shm_views["ac_acc_graphics"].close(defer_probe=True, now=now)
-
     def _is_ac_graphics_paused(self, src: str) -> bool:
         if src != "ac_acc":
             return False
@@ -886,7 +876,6 @@ class TelemetryManager:
         if (frame := parser(raw)) is not None:
             self._last_ac_pkt_id[src], self._last_shm_advance_ts[src] = pkt_id, time.monotonic()
         return frame
-
     def _clear_scs_active(
         self, raw: bytes | None = None, *, reset_time: bool = True
     ) -> TelemetryFrame:
@@ -899,7 +888,6 @@ class TelemetryManager:
         if parsed is not None and not parsed.is_race_on:
             return parsed
         return TelemetryFrame(source="scs", is_race_on=False, format_tag="scs_shm")
-
     def _deactivate_scs(
         self, raw: bytes | None = None, *, force_close: bool = True
     ) -> TelemetryFrame | None:
@@ -909,7 +897,6 @@ class TelemetryManager:
         if force_close or raw is not None or self._is_shm_mapped("scs"):
             self._close_persistent_shm("scs")
         return None
-
     def _poll_scs_shm(self) -> TelemetryFrame | None:
         raw_or_same: bytes | object | None = (
             self._shm_views["scs"].read_if_changed(self._last_scs_time, scs_active_check=True)
@@ -937,7 +924,6 @@ class TelemetryManager:
             self._scs_active, self._last_scs_time = True, scs_time
             self._last_shm_advance_ts["scs"] = time.monotonic()
         return frame
-
     def _poll_shared_memory(self, *, udp_live: bool = False) -> TelemetryFrame | None:
         with self._state_lock:
             allowed = self._active_sources
@@ -959,7 +945,6 @@ class TelemetryManager:
         if chosen is not None:
             self._dispatch_frame(chosen)
         return chosen
-
     def simulate_frame(
         self, source: TelemetrySource = "forza", *, is_race_on: bool = True,
         speed_kmh: float = 185.0, rpm: float = 6800.0, max_rpm: float = 8000.0,
@@ -985,7 +970,6 @@ class TelemetryManager:
             kerb_vibration=clamp_unit(kerb_vibration), format_tag=f"{src}_simulated",
         )
         return frame, self._dispatch_frame(frame)
-
     def get_status(self) -> dict[str, Any]:
         with self._state_lock:
             live = self._running and _is_task_live(self._task)

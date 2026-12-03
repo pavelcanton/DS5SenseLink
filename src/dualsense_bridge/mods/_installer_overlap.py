@@ -219,7 +219,7 @@ def restore_unreferenced_preserved(
             continue
         bkp = _resolve_within_root(files_root, rel, "Orphan backup restore")
         dest = _resolve_within_root(target_root, rel, "Orphan target restore")
-        if bkp.is_file() and dest.exists():
+        if bkp.is_file():
             restore_fn(bkp, target_root, rel, dest)
         if bkp.is_file():
             with contextlib.suppress(OSError):

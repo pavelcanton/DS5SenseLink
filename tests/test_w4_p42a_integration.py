@@ -26,6 +26,7 @@ from dualsense_bridge.protocol.reports import (
     build_usb_output_report,
 )
 from dualsense_bridge.protocol.triggers import TriggerEffect, UnsafeTriggerOpcodeError
+from dualsense_bridge.telemetry.receivers import TelemetryManager
 from dualsense_bridge.transport._win32_enum import DeviceArrivalWatcher
 from dualsense_bridge.transport.mock import MockDualSenseTransport
 
@@ -248,3 +249,46 @@ def test_p42a_nits_tray_late_start_mac_scrub_winerror_regex_cm_guard() -> None:
     watcher._callback_tids.discard(threading.get_ident())
     watcher._drain_stale_handles()
     assert unreg_calls == [1234]
+
+
+@pytest.mark.unit
+def test_p42a_bug057_telemetry_cross_loop_open_sockets_invalidation_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-057: cross-loop stop() during _open_udp_sockets() must not self-deadlock _state_lock."""
+    mgr = TelemetryManager(forza_port=0, f1_port=-1, beamng_port=-1, codemasters_port=-1)
+    entered_open = threading.Event()
+    resume_open = threading.Event()
+    orig_open = mgr._open_udp_sockets
+
+    def _paused_open(allowed: frozenset[str] | None = None) -> Any:
+        res = orig_open(allowed)
+        entered_open.set()
+        assert resume_open.wait(timeout=3.0)
+        return res
+
+    monkeypatch.setattr(mgr, "_open_udp_sockets", _paused_open)
+    start_errors: list[BaseException] = []
+
+    def _run_start() -> None:
+        try:
+            asyncio.run(mgr.start(poll_hz=30.0))
+        except BaseException as exc:
+            start_errors.append(exc)
+
+    th = threading.Thread(target=_run_start, name="t-telemetry-start-race", daemon=True)
+    th.start()
+    assert entered_open.wait(timeout=3.0)
+
+    # Cross-loop stop() advances _lifecycle_gen while start() is paused in _open_udp_sockets()
+    asyncio.run(mgr.stop())
+    resume_open.set()
+    th.join(timeout=3.0)
+    assert not th.is_alive(), "TelemetryManager._spawn_poll_task deadlocked on _state_lock!"
+    assert start_errors == []
+    # _state_lock must remain free and manager stopped with 0 leaked sockets
+    assert mgr._state_lock.acquire(timeout=1.0)
+    mgr._state_lock.release()
+    assert mgr.is_running is False
+    assert mgr.bound_ports == {}
+
