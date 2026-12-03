@@ -229,7 +229,7 @@ html[data-theme="light"] .checkbox-row input[type="checkbox"]:not(:checked),
 html[data-theme="light"] .mod-check-head input[type="checkbox"]:not(:checked) { background: #ffffff; border-color: var(--border-control); }
 html[data-theme="light"] .checkbox-row input[type="checkbox"]:checked,
 html[data-theme="light"] .mod-check-head input[type="checkbox"]:checked {
-  background: var(--primary-hi); border-color: var(--primary-hover); box-shadow: 0 0 0 2px rgba(0, 86, 200, 0.16);
+  background: var(--primary-hi); color: #ffffff; border-color: var(--primary-hover); box-shadow: 0 0 0 2px rgba(0, 86, 200, 0.16);
 }
 html[data-theme="light"] :focus-visible { box-shadow: 0 0 0 4px var(--focus-halo); }
 /* Light Theme Pro Lab Overrides (WCAG 2.2 AA >= 4.5:1 across all 9 Pro tabs) */
