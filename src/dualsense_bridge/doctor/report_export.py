@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping
 from typing import Any
 
-from dualsense_bridge.doctor._scrub import _scrub_diag_value, _scrub_pii_text
+from dualsense_bridge.doctor._scrub import _MAX_SCRUB_DEPTH, _scrub_diag_value, _scrub_pii_text
 from dualsense_bridge.doctor.models import DiagnosticReport
 
 _SENSITIVE_META_KEYS: frozenset[str] = frozenset(
@@ -70,8 +71,11 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
 
 
 def _is_sensitive_meta_key(norm_key: str) -> bool:
-    return norm_key in _SENSITIVE_META_KEYS or any(
-        tok in norm_key for tok in _SENSITIVE_META_TOKENS
+    leaf = norm_key.replace("\\", "/").rsplit("/", 1)[-1]
+    return (
+        norm_key in _SENSITIVE_META_KEYS
+        or leaf in _SENSITIVE_META_KEYS
+        or any(tok in norm_key for tok in _SENSITIVE_META_TOKENS)
     )
 
 
@@ -80,36 +84,77 @@ def _is_secret_holder(value: object) -> bool:
     return "secret" in cls_name or callable(getattr(value, "get_secret_value", None))
 
 
-def _sanitize_meta_value(value: object, *, key: str | None = None) -> object:
-    if _is_secret_holder(value):
+def _sanitize_scalar_meta_value(value: object, *, key: str | None) -> object:
+    scrubbed = _scrub_diag_value(value, key=key)
+    if scrubbed is None or isinstance(scrubbed, (str, bool, int)):
+        return scrubbed
+    if isinstance(scrubbed, float):
+        return scrubbed if math.isfinite(scrubbed) else None
+    if _is_secret_holder(scrubbed):
         return "<redacted>"
-    if isinstance(value, Mapping):
-        return _sanitize_device_meta(value)
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_meta_value(item, key=key) for item in value]
-    return _scrub_diag_value(value, key=key)
+    return _scrub_pii_text(str(scrubbed))
 
 
-def _sanitize_device_meta(device_meta: Mapping[str, object] | None) -> dict[str, object]:
-    if not device_meta:
+def _sanitize_meta_value(
+    value: object,
+    *,
+    key: str | None = None,
+    _depth: int = 0,
+    _seen: frozenset[int] = frozenset(),
+) -> object:
+    if _depth >= _MAX_SCRUB_DEPTH or _is_secret_holder(value):
+        return "<redacted>"
+    if isinstance(value, (Mapping, list, tuple, set, frozenset)):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return "<redacted>"
+        next_seen = _seen | {obj_id}
+        if isinstance(value, Mapping):
+            return _sanitize_device_meta(value, _depth=_depth + 1, _seen=next_seen)
+        items = [
+            _sanitize_meta_value(item, key=key, _depth=_depth + 1, _seen=next_seen)
+            for item in value
+        ]
+        return sorted(items, key=str) if isinstance(value, (set, frozenset)) else items
+    return _sanitize_scalar_meta_value(value, key=key)
+
+
+def _sanitize_device_meta(
+    device_meta: Mapping[str, object] | None,
+    *,
+    _depth: int = 0,
+    _seen: frozenset[int] = frozenset(),
+) -> dict[str, object]:
+    if not device_meta or _depth >= _MAX_SCRUB_DEPTH:
         return {}
+    next_seen = _seen | {id(device_meta)}
     cleaned: dict[str, object] = {}
     for raw_key, raw_val in device_meta.items():
-        key = _scrub_pii_text(str(raw_key)).strip()
+        raw_str = str(raw_key)
+        raw_norm = raw_str.strip().lower().replace("-", "_")
+        key = _scrub_pii_text(raw_str).strip()
         if not key:
             continue
         norm = key.lower().replace("-", "_")
-        if _is_sensitive_meta_key(norm):
+        if _is_sensitive_meta_key(raw_norm) or _is_sensitive_meta_key(norm):
             cleaned[key] = "<redacted>"
         else:
-            cleaned[key] = _sanitize_meta_value(raw_val, key=key)
+            cleaned[key] = _sanitize_meta_value(
+                raw_val, key=raw_str, _depth=_depth + 1, _seen=next_seen
+            )
     return cleaned
 
 
 def _md_cell(value: object) -> str:
     raw = "" if value is None else str(value)
     text = _scrub_pii_text(raw)
-    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+    return (
+        text.replace("|", "\\|")
+        .replace("`", "'")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+    )
 
 
 def _render_meta_section(safe_meta: Mapping[str, object]) -> list[str]:
@@ -117,7 +162,8 @@ def _render_meta_section(safe_meta: Mapping[str, object]) -> list[str]:
         return []
     lines = ["", "### Device & Telemetry Metadata", ""]
     for key in sorted(safe_meta):
-        lines.append(f"- **{key}:** `{_md_cell(safe_meta[key])}`")
+        safe_key = _md_cell(key).replace("*", "\\*").replace("#", "\\#")
+        lines.append(f"- **{safe_key}:** `{_md_cell(safe_meta[key])}`")
     return lines
 
 

@@ -15,6 +15,7 @@ import contextlib
 import ctypes
 import functools
 import logging
+import math
 import os
 import pathlib
 import stat
@@ -54,16 +55,10 @@ _MAX_VDF_TOKENS: int = 500_000
 _DUALSENSE_MIN_HEALTHY_VOLUME: float = 0.50
 _DUALSENSE_VALID_4CH_MASKS: frozenset[int] = frozenset({0x0033, 0x0000})
 
-COMPETING_HID_WARN_EXES: frozenset[str] = frozenset(
-    {
-        "ds4windows.exe",
-        "dsx.exe",
-        "dualsensex.exe",
-        "dualsensey.exe",
-        "rewasd.exe",
-        "rewasdengine.exe",
-    }
-)
+COMPETING_HID_WARN_EXES: frozenset[str] = frozenset({
+    "ds4windows.exe", "dsx.exe", "dualsensex.exe", "dualsensey.exe",
+    "rewasd.exe", "rewasdengine.exe",
+})
 COMPETING_HID_INFO_EXES: frozenset[str] = frozenset({"playstationaccessories.exe"})
 SPECIAL_K_EXES: frozenset[str] = frozenset(
     {"skif.exe", "skifsvc.exe", "skifsvc64.exe", "specialk.exe"}
@@ -75,16 +70,11 @@ class _ProcessEntry32W(ctypes.Structure):
     """Win32 PROCESSENTRY32W struct for read-only Toolhelp32 process enumeration."""
 
     _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", wintypes.WCHAR * 260),
+        ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
     ]
 
 
@@ -94,10 +84,27 @@ class ConflictProbe(Protocol):
     def inspect_audio_routing(self) -> AudioRoutingSnapshot: ...
     def list_running_process_names(self) -> frozenset[str]: ...
     def find_steam_root(self) -> pathlib.Path | None: ...
+    def probe_ds5_dongle(self) -> DongleProbeStatus: ...
+    def inspect_dualsense_mic(self) -> tuple[DualSenseEndpointVolumeInfo, ...]: ...
+
+
+def _is_unsafe_path_syntax(path_or_text: str | pathlib.Path) -> bool:
+    raw = str(path_or_text)
+    if not raw.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return True
+    norm = raw.replace("\\", "/")
+    if norm.startswith(("//", "/??/")) or ".." in norm.split("/"):
+        return True
+    if ":" not in raw:
+        return False
+    valid_drive = len(raw) >= 3 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ":"
+    return not (valid_drive and raw[2] in ("\\", "/") and ":" not in raw[3:])
 
 
 def _is_unsafe_reparse_or_symlink(path: pathlib.Path) -> bool:
-    """Fail-closed symlink, junction, and Win32 name-surrogate reparse guard."""
+    """Fail-closed UNC/device, symlink, junction, and Win32 name-surrogate reparse guard."""
+    if _is_unsafe_path_syntax(path):
+        return True
     try:
         st = os.lstat(path)
     except OSError:
@@ -112,6 +119,21 @@ def _is_unsafe_reparse_or_symlink(path: pathlib.Path) -> bool:
         return True
     file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
     return (file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT) != 0 and reparse_tag == 0
+
+
+def _has_unsafe_ancestor_reparse(path: pathlib.Path) -> bool:
+    if _is_unsafe_path_syntax(path):
+        return True
+    target = path if path.is_absolute() else pathlib.Path(os.path.abspath(path))
+    parts = target.parts
+    if not parts:
+        return True
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        if _is_unsafe_reparse_or_symlink(cursor):
+            return True
+    return False
 
 
 def _bind_toolhelp_kernel32() -> Any:
@@ -130,6 +152,15 @@ def _bind_toolhelp_kernel32() -> Any:
     return k32
 
 
+def _is_valid_local_steam_dir(candidate: pathlib.Path) -> bool:
+    if _has_unsafe_ancestor_reparse(candidate):
+        return False
+    try:
+        return stat.S_ISDIR(os.lstat(candidate).st_mode)
+    except OSError:
+        return False
+
+
 def _read_steam_registry_path() -> pathlib.Path | None:
     if sys.platform != "win32":
         return None
@@ -146,11 +177,12 @@ def _read_steam_registry_path() -> pathlib.Path | None:
                 raw_val, _ = winreg.QueryValueEx(key, value_name)
         except OSError:
             continue
-        text = str(raw_val).strip()
-        if text:
-            candidate = pathlib.Path(text)
-            if candidate.exists():
-                return candidate
+        text = raw_val.strip() if isinstance(raw_val, str) else ""
+        if not text or _is_unsafe_path_syntax(text):
+            continue
+        candidate = pathlib.Path(text)
+        if _is_valid_local_steam_dir(candidate):
+            return candidate
     return None
 
 
@@ -223,6 +255,7 @@ def _read_quoted_vdf_token(text: str, pos: int) -> tuple[str, int]:
     pos += 1
     out: list[str] = []
     n = len(text)
+    first_nl: tuple[int, int] | None = None
     while pos < n:
         ch = text[pos]
         if ch == "\\" and pos + 1 < n:
@@ -231,10 +264,12 @@ def _read_quoted_vdf_token(text: str, pos: int) -> tuple[str, int]:
             continue
         if ch == '"':
             return "".join(out), pos + 1
-        if ch in "\r\n":
-            return "".join(out), pos
+        if ch in "\r\n" and first_nl is None:
+            first_nl = (len(out), pos)
         out.append(ch)
         pos += 1
+    if first_nl is not None:
+        return "".join(out[: first_nl[0]]), first_nl[1]
     return "".join(out), pos
 
 
@@ -278,23 +313,36 @@ def _iter_vdf_tokens(text: str) -> Iterator[tuple[str, str]]:
             emitted += 1
 
 
+def _apply_vdf_brace(
+    tok: str, pending_key: str | None, stack: list[str], overflow_depth: int
+) -> int:
+    if tok == "{":
+        if overflow_depth > 0 or len(stack) >= _MAX_VDF_DEPTH:
+            return overflow_depth + 1
+        stack.append((pending_key or "").lower())
+        return 0
+    if overflow_depth > 0:
+        return overflow_depth - 1
+    if stack:
+        stack.pop()
+    return 0
+
+
 def _parse_steam_config_vdf(text: str) -> str | None:
     """Extract only SteamController_PSSupport from config.vdf (discards all PII keys)."""
     stack: list[str] = []
+    overflow_depth = 0
     pending_key: str | None = None
     ps_support: str | None = None
     for kind, tok in _iter_vdf_tokens(text):
         if kind == "brace":
-            if tok == "{" and len(stack) < _MAX_VDF_DEPTH:
-                stack.append((pending_key or "").lower())
-            elif tok == "}" and stack:
-                stack.pop()
+            overflow_depth = _apply_vdf_brace(tok, pending_key, stack, overflow_depth)
             pending_key = None
             continue
         if pending_key is None:
             pending_key = tok
             continue
-        if pending_key.lower() == "steamcontroller_pssupport":
+        if overflow_depth == 0 and pending_key.lower() == "steamcontroller_pssupport":
             ps_support = tok.strip()
         pending_key = None
     return ps_support
@@ -305,21 +353,20 @@ def _parse_steam_localconfig_vdf(
 ) -> dict[int, str]:
     """Extract only UseSteamControllerConfig for target native-USB Steam app IDs."""
     stack: list[str] = []
+    overflow_depth = 0
     pending_key: str | None = None
     overrides: dict[int, str] = {}
     for kind, tok in _iter_vdf_tokens(text):
         if kind == "brace":
-            if tok == "{" and len(stack) < _MAX_VDF_DEPTH:
-                stack.append((pending_key or "").lower())
-            elif tok == "}" and stack:
-                stack.pop()
+            overflow_depth = _apply_vdf_brace(tok, pending_key, stack, overflow_depth)
             pending_key = None
             continue
         if pending_key is None:
             pending_key = tok
             continue
         if (
-            pending_key.lower() == "usesteamcontrollerconfig"
+            overflow_depth == 0
+            and pending_key.lower() == "usesteamcontrollerconfig"
             and len(stack) >= 2
             and stack[-2] == "apps"
             and stack[-1].isascii()
@@ -334,9 +381,9 @@ def _parse_steam_localconfig_vdf(
 
 def _safe_read_vdf_text(root: pathlib.Path, rel_parts: tuple[str, ...]) -> str | None:
     """Fail-closed, reparse-guarded, <= 4 MiB read-only VDF loader."""
-    cur = root
-    if _is_unsafe_reparse_or_symlink(cur):
+    if _has_unsafe_ancestor_reparse(root):
         return None
+    cur = root
     for part in rel_parts:
         cur = cur / part
         if _is_unsafe_reparse_or_symlink(cur):
@@ -464,6 +511,13 @@ def audit_audio_default_hijack(snapshot: AudioRoutingSnapshot) -> DiagnosticItem
     )
 
 
+def _finite_volume_scalar(raw: float | None) -> float | None:
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) else None
+
+
 def _endpoint_health_issues(ep: AudioEndpointRoutingInfo) -> list[str]:
     issues: list[str] = []
     if ep.channels < 4:
@@ -472,14 +526,16 @@ def _endpoint_health_issues(ep: AudioEndpointRoutingInfo) -> list[str]:
         issues.append("unexpected_channel_mask")
     if ep.muted is True:
         issues.append("muted")
-    if ep.volume_scalar is not None and ep.volume_scalar < _DUALSENSE_MIN_HEALTHY_VOLUME:
+    vol = _finite_volume_scalar(ep.volume_scalar)
+    if vol is not None and vol < _DUALSENSE_MIN_HEALTHY_VOLUME:
         issues.append("low_volume")
     return issues
 
 
 def _endpoint_health_row(ep: AudioEndpointRoutingInfo) -> tuple[dict[str, object], list[str]]:
     issues = _endpoint_health_issues(ep)
-    vol_pct = round(ep.volume_scalar * 100.0, 1) if ep.volume_scalar is not None else None
+    vol = _finite_volume_scalar(ep.volume_scalar)
+    vol_pct = round(vol * 100.0, 1) if vol is not None else None
     row: dict[str, object] = {
         "label": ep.label, "channels": ep.channels,
         "channel_mask": f"0x{ep.channel_mask:04X}",
@@ -586,7 +642,7 @@ def audit_steam_input_conflicts(
             summary="Установка Steam не обнаружена; проверка конфликтов Steam Input пропущена.",
             details={"steam_detected": False, "global_ps_support": "unknown", "conflicts": []},
         )
-    if _is_unsafe_reparse_or_symlink(steam_root):
+    if _has_unsafe_ancestor_reparse(steam_root):
         return DiagnosticItem(
             code=code, title=title, level="warn",
             summary="Папка Steam не прошла проверку symlink/reparse; чтение VDF пропущено.",
@@ -801,10 +857,9 @@ def audit_dualsense_mic_zero_volume(
     rows: list[dict[str, object]] = []
     bad_labels: list[str] = []
     for ep in eps:
-        vol_pct = round(ep.volume_scalar * 100.0, 1) if ep.volume_scalar is not None else None
-        is_silent = ep.muted is True or (
-            ep.volume_scalar is not None and ep.volume_scalar <= _MIC_SILENT_THRESHOLD
-        )
+        vol = _finite_volume_scalar(ep.volume_scalar)
+        vol_pct = round(vol * 100.0, 1) if vol is not None else None
+        is_silent = ep.muted is True or (vol is not None and vol <= _MIC_SILENT_THRESHOLD)
         rows.append({"label": ep.label, "volume_pct": vol_pct, "muted": ep.muted})
         if is_silent:
             bad_labels.append(ep.label)
@@ -934,18 +989,9 @@ def run_conflict_checks(
 
 
 __all__ = [
-    "COMPETING_HID_INFO_EXES",
-    "COMPETING_HID_WARN_EXES",
-    "PADWAVE_EXES",
-    "SPECIAL_K_EXES",
-    "ConflictProbe",
-    "WindowsConflictProbe",
-    "audit_audio_default_hijack",
-    "audit_competing_hid_apps",
-    "audit_dualsense_haptics_health",
-    "audit_dualsense_mic_zero_volume",
-    "audit_steam_input_conflicts",
-    "check_ds5_dongle_readiness",
-    "check_special_k_padwave_conflicts",
-    "run_conflict_checks",
+    "COMPETING_HID_INFO_EXES", "COMPETING_HID_WARN_EXES", "PADWAVE_EXES", "SPECIAL_K_EXES",
+    "ConflictProbe", "WindowsConflictProbe", "audit_audio_default_hijack",
+    "audit_competing_hid_apps", "audit_dualsense_haptics_health",
+    "audit_dualsense_mic_zero_volume", "audit_steam_input_conflicts",
+    "check_ds5_dongle_readiness", "check_special_k_padwave_conflicts", "run_conflict_checks",
 ]

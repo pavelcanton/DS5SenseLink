@@ -603,14 +603,19 @@ def test_cli_runtime_state_file_handoff_autostart_and_doctor_helpers(
     assert copied
 
     calls_as: list[tuple[bool, int]] = []
-    monkeypatch.setattr(
-        _ep, "set_autostart_enabled", lambda en, port=8765: calls_as.append((en, port))
-    )
+    as_enabled = [False]
+
+    def _fake_set_autostart(en: bool, port: int = 8765) -> bool:
+        calls_as.append((en, port))
+        as_enabled[0] = en
+        return en
+
+    monkeypatch.setattr(_ep, "set_autostart_enabled", _fake_set_autostart)
     monkeypatch.setattr(
         _ep,
         "get_autostart_audit",
         lambda: {
-            "enabled": True,
+            "enabled": as_enabled[0],
             "disabled_in_task_manager": True,
             "stale_path": True,
             "port": 8765,
