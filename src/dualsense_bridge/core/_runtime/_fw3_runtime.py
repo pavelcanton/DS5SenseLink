@@ -61,7 +61,7 @@ class Fw3RuntimeCoordinator:
             self._os_build, platform=self._platform)
         self._lock, self._pl_config_lock = threading.Lock(), threading.Lock()
         self._scan_lock, self._scan_local = threading.Lock(), threading.local()
-        self._pgen, self._pexe, self._ptree = 0, "", True
+        self._pgen, self._active_pgen, self._pexe, self._ptree = 0, 0, "", True
         self._ppid: int | None = None
         self._perr: str | None = None
         self._scan_gen, self._stop_gen, self._stopping = 0, 0, False
@@ -98,19 +98,22 @@ class Fw3RuntimeCoordinator:
             self._stopping = False
     def _set_process_error(self, gen: int, err: str | None) -> None:
         with self._lock:
-            if gen == self._pgen:
+            if gen == self._active_pgen:
                 self._perr = err
     def _on_process_access_denied(
         self, gen: int, target_pid: int, fallback_cb: Callable[[_CapFac | None], None] | None
     ) -> None:
-        with self._lock:
-            if gen != self._pgen:
-                return
-            self._ppid, self._pexe = None, ""
-        self._auto_follow.mark_pid_access_denied(target_pid)
-        if fallback_cb is not None:
-            with contextlib.suppress(Exception):
-                fallback_cb(None)
+        with self._pl_config_lock:
+            with self._lock:
+                if gen != self._active_pgen:
+                    return
+                self._ppid, self._pexe = None, ""
+            if getattr(self._auto_follow, "_manual_pin_pid", None) == target_pid:
+                self._auto_follow.on_manual_configure(None)
+            self._auto_follow.mark_pid_access_denied(target_pid)
+            if fallback_cb is not None:
+                with contextlib.suppress(Exception):
+                    fallback_cb(None)
     def get_process_loopback_status(self) -> _Dict:
         self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
         with self._lock:
@@ -165,22 +168,23 @@ class Fw3RuntimeCoordinator:
         auto_follow: bool | None = None, _from_auto_follow: bool = False, _exe_override: str = "",
     ) -> tuple[_Dict, _CapFac | None]:
         tree = _require_bool("include_tree", include_tree)
+        af = None if auto_follow is None else _require_bool("auto_follow", auto_follow)
+        if target_pid is None:
+            pid = None
+        else:
+            pid = _require_int_range("target_pid", target_pid, 1, 0xFFFFFFFF)
         with self._pl_config_lock:
             self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
-            if auto_follow is not None:
-                self._auto_follow.set_enabled(auto_follow)
-            pid, exe = None, ""
-            if target_pid is not None:
-                pid = _require_int_range("target_pid", target_pid, 1, 0xFFFFFFFF)
-                if not self._process_loopback_supported:
-                    raise _pl.ProcessLoopbackUnsupportedError(
-                        f"Requires Win11 build >= {_pl.MIN_PROCESS_LOOPBACK_BUILD} "
-                        f"(current: {self._os_build})")
-                exe = _exe_override or self._lookup_process_exe_safe(pid)
+            if (pid is not None or af is True) and not self._process_loopback_supported:
+                raise _pl.ProcessLoopbackUnsupportedError(
+                    f"Requires Win11 build >= {_pl.MIN_PROCESS_LOOPBACK_BUILD} "
+                    f"(current: {self._os_build})")
+            exe = "" if pid is None else (_exe_override or self._lookup_process_exe_safe(pid))
             with self._lock:
-                prev = (self._pgen, self._ppid, self._pexe, self._ptree, self._perr)
+                prev = (self._active_pgen, self._ppid, self._pexe, self._ptree, self._perr)
                 gen = self._pgen = self._pgen + 1
-                self._ppid, self._pexe, self._ptree, self._perr = pid, exe, tree, None
+                self._active_pgen, self._ppid, self._pexe, self._ptree, self._perr = (
+                    gen, pid, exe, tree, None)
             fac = None if pid is None else self._make_process_capture_factory(
                 pid, tree, gen=gen, is_mock=is_mock, fallback_cb=apply_factory_cb)
             if apply_factory_cb is not None:
@@ -188,8 +192,10 @@ class Fw3RuntimeCoordinator:
                     apply_factory_cb(fac)
                 except BaseException:
                     with self._lock:
-                        self._pgen, self._ppid, self._pexe, self._ptree, self._perr = prev
+                        self._active_pgen, self._ppid, self._pexe, self._ptree, self._perr = prev
                     raise
+            if af is not None:
+                self._auto_follow.set_enabled(af)
             if not _from_auto_follow:
                 self._auto_follow.on_manual_configure(pid)
             return self.get_process_loopback_status(), fac
@@ -207,8 +213,7 @@ class Fw3RuntimeCoordinator:
     def mix_detents_into_vcm(self, vcm: _Vcm) -> _Vcm: return self._detents.mix_into_vcm(vcm)
     def mix_detents_planar(
         self, vl: list[float], vr: list[float]
-    ) -> tuple[list[float], list[float]]:
-        return self._detents.mix_into_vcm_planar(vl, vr)
+    ) -> tuple[list[float], list[float]]: return self._detents.mix_into_vcm_planar(vl, vr)
     def reset_trigger_detents(self) -> None: self._detents.reset()
     @property
     def wiretap_enabled(self) -> bool: return self._wiretap.is_enabled
@@ -238,17 +243,17 @@ class Fw3RuntimeCoordinator:
         self, raw_report: bytes | bytearray | memoryview, *, wire_mode: str, note: str = "",
         now: float | None = None,
     ) -> WiretapEvent | None:
-        return self._wiretap.record_hid_output(
-            raw_report, wire_mode=wire_mode, note=note, now=now
-        ) if (self._wiretap.is_enabled and raw_report) else None
+        return (self._wiretap.record_hid_output(raw_report, wire_mode=wire_mode, note=note, now=now)
+                if (self._wiretap.is_enabled and raw_report) else None)
     def record_dsx_packet(
         self, *, instruction_count: int, instruction_types: Sequence[int], applied: int,
         errors: int, note: str = "", now: float | None = None,
     ) -> WiretapEvent | None:
+        if not self._wiretap.is_enabled:
+            return None
         return self._wiretap.record_dsx_packet(
             instruction_count=instruction_count, instruction_types=instruction_types,
-            applied=applied, errors=errors, note=note, now=now
-        ) if self._wiretap.is_enabled else None
+            applied=applied, errors=errors, note=note, now=now)
     def get_multi_pad_status(self) -> _Dict: return self._multi_pad.get_status()
     def poll_secondary_for_dsu(self) -> dict[int, tuple[InputState, Any, bool]]:
         self._multi_pad.poll_secondary_inputs(timeout_ms=0)
@@ -402,8 +407,7 @@ class _Fw3EngineMixin:
             raise ValueError(f"slot_id invalid: {slot_id!r}")
         if slot_id == 0:
             self.select_profile(pid)
-            st = self._fw3.get_multi_pad_status()
-            return st, dict(st["slots"][0])
+            return (st := self._fw3.get_multi_pad_status()), dict(st["slots"][0])
         if self._policy.yield_active:
             self._fw3.on_enter_yield(primary_device_path=self._primary_path())
         return self._fw3.select_secondary_slot_profile(slot_id, pid)

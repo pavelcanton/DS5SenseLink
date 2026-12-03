@@ -28,7 +28,11 @@ from dualsense_bridge.core._runtime._fs_guard import (
 )
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
-from dualsense_bridge.protocol.triggers import TriggerEffect, TriggerModeName
+from dualsense_bridge.protocol.triggers import (
+    TriggerEffect,
+    TriggerModeName,
+    UnsafeTriggerOpcodeError,
+)
 
 PrioritySource = Literal[
     "MOD_UDP",
@@ -53,6 +57,9 @@ MAX_PROFILE_JSON_BYTES: int = 64 * 1024
 logger = logging.getLogger(__name__)
 
 
+_EXTRA_DISALLOWED_PROFILE_CPS: frozenset[int] = frozenset({0x061C, 0x200B, 0x200E, 0x200F, 0xFEFF})
+
+
 def _is_disallowed_profile_char(ch: str) -> bool:
     cp = ord(ch)
     return (
@@ -62,6 +69,7 @@ def _is_disallowed_profile_char(ch: str) -> bool:
         or 0xD800 <= cp <= 0xDFFF
         or 0x2028 <= cp <= 0x202E
         or 0x2066 <= cp <= 0x2069
+        or cp in _EXTRA_DISALLOWED_PROFILE_CPS
     )
 
 
@@ -547,6 +555,7 @@ def _merge_led_and_audio_fields(
         "led_brightness": o.led_brightness if use_bright else b.led_brightness,
         "explicit_led_brightness": eff_explicit,
         "mute_led": o.mute_led if o.mute_led is not None else b.mute_led,
+        "mute_control": o.mute_control if o.mute_control is not None else b.mute_control,
         "speaker_volume": o.speaker_volume if o.speaker_volume is not None else b.speaker_volume,
         "headphone_volume": (
             o.headphone_volume if o.headphone_volume is not None else b.headphone_volume
@@ -559,7 +568,18 @@ def _merge_led_and_audio_fields(
             if o.motor_power_reduction is not None
             else b.motor_power_reduction
         ),
+        "haptic_lpf": o.haptic_lpf or b.haptic_lpf,
     }
+
+
+def _trigger_requires_unofficial(trigger: TriggerEffect | None) -> bool:
+    if trigger is None:
+        return False
+    try:
+        trigger.encode(allow_unofficial=False)
+    except UnsafeTriggerOpcodeError:
+        return True
+    return False
 
 
 def merge_output_commands(
@@ -573,14 +593,27 @@ def merge_output_commands(
     extras = _merge_led_and_audio_fields(
         base, override, explicit_led_brightness=explicit_led_brightness
     )
+    eff_left = override.left_trigger if override.left_trigger is not None else base.left_trigger
+    eff_right = override.right_trigger if override.right_trigger is not None else base.right_trigger
+    left_owner_allow = (
+        override.allow_unofficial_triggers
+        if override.left_trigger is not None
+        else base.allow_unofficial_triggers
+    )
+    right_owner_allow = (
+        override.allow_unofficial_triggers
+        if override.right_trigger is not None
+        else base.allow_unofficial_triggers
+    )
+    eff_allow = (
+        (base.allow_unofficial_triggers and override.allow_unofficial_triggers)
+        or (left_owner_allow and _trigger_requires_unofficial(eff_left))
+        or (right_owner_allow and _trigger_requires_unofficial(eff_right))
+    )
     return replace(
         base,
-        left_trigger=(
-            override.left_trigger if override.left_trigger is not None else base.left_trigger
-        ),
-        right_trigger=(
-            override.right_trigger if override.right_trigger is not None else base.right_trigger
-        ),
+        left_trigger=eff_left,
+        right_trigger=eff_right,
         motor_left=override.motor_left if rumble_set else base.motor_left,
         motor_right=override.motor_right if rumble_set else base.motor_right,
         enable_rumble=override.enable_rumble or base.enable_rumble,
@@ -589,9 +622,7 @@ def merge_output_commands(
             if override.preserve_audio_haptics is not None
             else base.preserve_audio_haptics
         ),
-        allow_unofficial_triggers=(
-            base.allow_unofficial_triggers and override.allow_unofficial_triggers
-        ),
+        allow_unofficial_triggers=eff_allow,
         **extras,  # type: ignore[arg-type]
     )
 
@@ -780,18 +811,11 @@ class CommandArbiter:
         if active[0].explicit_led_brightness and not merged.explicit_led_brightness:
             merged = replace(merged, explicit_led_brightness=True)
         for slot in active[1:]:
-            prev_allow = merged.allow_unofficial_triggers
             merged = merge_output_commands(
                 merged,
                 slot.command,
                 explicit_led_brightness=slot.explicit_led_brightness,
             )
-            if (
-                slot.source == "AUDIO_TRIGGER"
-                and prev_allow
-                and not merged.allow_unofficial_triggers
-            ):
-                merged = replace(merged, allow_unofficial_triggers=True)
         top = active[-1]
         return ResolvedArbitration(
             active_source=top.source,

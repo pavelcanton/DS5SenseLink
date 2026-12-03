@@ -357,7 +357,8 @@ class RecordingReplayer:
             await flush_async(label)
 
         async def _cleanup(label: str) -> None:
-            if not clear_manual_if_label(label) or is_yielding() or not are_motors_active():
+            _ = are_motors_active
+            if not clear_manual_if_label(label) or is_yielding():
                 return
             try:
                 await flush_async_safe(f"{label}:stop")

@@ -115,7 +115,7 @@ def validate_direct_hid_yield_games(games: object) -> frozenset[str]:
             raise ValueError(
                 f"direct_hid_yield_games items must be strings, got {type(item).__name__}"
             )
-        stripped = item.strip()
+        stripped = item.strip().casefold()
         if stripped:
             cleaned.add(stripped)
     return frozenset(cleaned)
@@ -210,7 +210,7 @@ class YieldPolicyController:
                 return False, ""
             if (
                 game.passthrough_mode == "direct_hid_mod_yield"
-                or game.game_id in self._direct_hid_yield_games
+                or game.game_id.strip().casefold() in self._direct_hid_yield_games
             ):
                 return True, "direct_hid_mod_yield"
             if (
@@ -385,7 +385,7 @@ class YieldPolicyController:
         if not isinstance(game_id, str):
             raise ValueError(f"game_id must be a string, got {type(game_id).__name__}")
         flag = validate_bool("enabled", enabled)
-        cleaned = game_id.strip()
+        cleaned = game_id.strip().casefold()
         if not cleaned:
             return
         with self._policy_lock:

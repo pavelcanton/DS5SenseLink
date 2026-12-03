@@ -97,6 +97,7 @@ class Fw2RuntimeCoordinator:
         self._heartbeat.reset()
         self._led_effects.clear_flash()
         with self._lock:
+            self._reset_gen += 1
             ov = self._ov
             ov.disarm, ov.mute_led, ov.eco_mpr_clear = False, None, ov.eco_mpr_clear or ov.eco
             ov.eco, ov.eco_mpr, ov.eco_lb, ov.dock_sleep = False, None, None, False
@@ -313,7 +314,7 @@ class Fw2RuntimeCoordinator:
         hb_clr = False if c.enabled and c.low_battery_heartbeat_enabled else self._heartbeat.reset()
         with self._lock:
             ov, before = self._ov, replace(self._ov)
-            ov.disarm = ov.disarm and c.enabled and c.idle_trigger_disarm_enabled
+            ov.disarm = ov.dock_sleep or (ov.disarm and c.enabled and c.idle_trigger_disarm_enabled)
             if not (c.enabled and c.auto_eco_throttle_enabled):
                 ov.eco_mpr_clear, ov.eco, ov.eco_mpr, ov.eco_lb = (
                     ov.eco_mpr_clear or ov.eco, False, None, None)
