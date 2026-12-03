@@ -124,7 +124,7 @@
     const ls = sticks.left || {}, rs = sticks.right || {}, inp = lastInput || {};
     const lx = normAxis(inp.lx), ly = normAxis(inp.ly), rx = normAxis(inp.rx), ry = normAxis(inp.ry);
     const forcedColors = Boolean(fcMq && fcMq.matches);
-    const theme = document.documentElement.getAttribute("data-theme") || "dark";
+    const theme = (document.documentElement && typeof document.documentElement.getAttribute === "function" && document.documentElement.getAttribute("data-theme")) || "dark";
     const key = `${theme}|${forcedColors}|${window.devicePixelRatio || 1}|${lx.toFixed(2)},${ly.toFixed(2)},${rx.toFixed(2)},${ry.toFixed(2)}|`
       + `${ls.sectors_covered || 0},${ls.drift_pct || 0},${ls.circularity_error_pct || 0},${ls.center_x || 0},${ls.center_y || 0}|`
       + `${rs.sectors_covered || 0},${rs.drift_pct || 0},${rs.circularity_error_pct || 0},${rs.center_x || 0},${rs.center_y || 0}|${lTrail.length},${rTrail.length}`;

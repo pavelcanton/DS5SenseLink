@@ -179,14 +179,14 @@ async function apiJson(url, method = "GET", body = null) {
 
 function getProfilesCached(force = false) {
   if (force || !profilesReqCache) {
-    profilesReqCache = apiJson("/api/profiles").finally(() => { profilesReqCache = null; });
+    profilesReqCache = window.DSB.apiJson("/api/profiles").finally(() => { profilesReqCache = null; });
   }
   return profilesReqCache;
 }
 
 function getModCatalogCached(force = false) {
   if (force || !modCatalogReqCache) {
-    modCatalogReqCache = apiJson("/api/mods/catalog").finally(() => { modCatalogReqCache = null; });
+    modCatalogReqCache = window.DSB.apiJson("/api/mods/catalog").finally(() => { modCatalogReqCache = null; });
   }
   return modCatalogReqCache;
 }
