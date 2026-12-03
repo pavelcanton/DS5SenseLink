@@ -229,6 +229,7 @@ async def _handle_scan_dirs_get(request: web.Request) -> web.Response:
     dirs = await asyncio.to_thread(request.app[APP_CATALOG_MANAGER_KEY].list_user_scan_dirs)
     return _hu.compat_ok_json(dirs=[_em.public_scan_dir(d) for d in dirs])
 
+_validate_easy_scan_dir = validate_safe_scan_dir
 async def _handle_scan_dirs_post(request: web.Request) -> web.Response:
     mgr = request.app[APP_CATALOG_MANAGER_KEY]
     try:

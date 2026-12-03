@@ -26,23 +26,7 @@ from dualsense_bridge.protocol.triggers import (
     UnsafeTriggerOpcodeError,
 )
 from dualsense_bridge.web._client_discovery import (
-    _OVERLAY_ALLOWLIST,
-    DEFAULT_BRIDGE_HOST,
-    DEFAULT_BRIDGE_PORT,
-    DEFAULT_TIMEOUT_S,
-    FORBIDDEN_PORT,
-    LOOPBACK_HOSTS,
-    ClientTransportError,
-    ClientValidationError,
-    _format_host_header,
-    _validate_finite_range,
-    build_overlay_url,
-    discover_runtime_endpoint,
-    strip_csrf_tokens,
-    validate_local_port,
-    validate_loopback_host,
-    validate_request_path,
-    validate_timeout,
+    _OVERLAY_ALLOWLIST as _OVERLAY_ALLOWLIST,
 )
 from dualsense_bridge.web._client_discovery import (
     _OVERLAY_DEFAULTS as _OVERLAY_DEFAULTS,
@@ -51,10 +35,58 @@ from dualsense_bridge.web._client_discovery import (
     _REDACTED_KEYS as _REDACTED_KEYS,
 )
 from dualsense_bridge.web._client_discovery import (
+    DEFAULT_BRIDGE_HOST as DEFAULT_BRIDGE_HOST,
+)
+from dualsense_bridge.web._client_discovery import (
+    DEFAULT_BRIDGE_PORT as DEFAULT_BRIDGE_PORT,
+)
+from dualsense_bridge.web._client_discovery import (
+    DEFAULT_TIMEOUT_S as DEFAULT_TIMEOUT_S,
+)
+from dualsense_bridge.web._client_discovery import (
+    FORBIDDEN_PORT as FORBIDDEN_PORT,
+)
+from dualsense_bridge.web._client_discovery import (
+    LOOPBACK_HOSTS as LOOPBACK_HOSTS,
+)
+from dualsense_bridge.web._client_discovery import (
+    ClientTransportError as ClientTransportError,
+)
+from dualsense_bridge.web._client_discovery import (
+    ClientValidationError as ClientValidationError,
+)
+from dualsense_bridge.web._client_discovery import (
+    _format_host_header as _format_host_header,
+)
+from dualsense_bridge.web._client_discovery import (
     _has_unsafe_path_component as _has_unsafe_path_component,
 )
 from dualsense_bridge.web._client_discovery import (
     _is_reparse_or_symlink as _is_reparse_or_symlink,
+)
+from dualsense_bridge.web._client_discovery import (
+    _validate_finite_range as _validate_finite_range,
+)
+from dualsense_bridge.web._client_discovery import (
+    build_overlay_url as build_overlay_url,
+)
+from dualsense_bridge.web._client_discovery import (
+    discover_runtime_endpoint as discover_runtime_endpoint,
+)
+from dualsense_bridge.web._client_discovery import (
+    strip_csrf_tokens as strip_csrf_tokens,
+)
+from dualsense_bridge.web._client_discovery import (
+    validate_local_port as validate_local_port,
+)
+from dualsense_bridge.web._client_discovery import (
+    validate_loopback_host as validate_loopback_host,
+)
+from dualsense_bridge.web._client_discovery import (
+    validate_request_path as validate_request_path,
+)
+from dualsense_bridge.web._client_discovery import (
+    validate_timeout as validate_timeout,
 )
 
 _MAX_RESPONSE_BYTES: int = 2 * 1024 * 1024
