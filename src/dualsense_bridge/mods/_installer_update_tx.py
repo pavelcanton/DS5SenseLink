@@ -10,10 +10,15 @@ import math
 import pathlib
 import uuid
 import zipfile
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from dualsense_bridge.mods._fs_safe import _is_symlink_or_junction, scrub_windows_paths
+from dualsense_bridge.mods._fs_safe import (
+    _is_symlink_or_junction,
+    _make_writable,
+    scrub_windows_paths,
+)
 from dualsense_bridge.mods._installer_archive import (
     MAX_ZIP_FILES,
     InstalledModRecord,
@@ -44,6 +49,50 @@ if TYPE_CHECKING:
     from dualsense_bridge.mods.installer import ModInstaller
 
 _LOGGER = logging.getLogger("dualsense_bridge.mods.installer")
+_R = TypeVar("_R")
+
+
+@dataclass
+class _UpdateTxContext:
+    """Lock-protected shared state for cancellation-safe atomic mod update/reinstall."""
+
+    tx_token: str
+    tx_dir: pathlib.Path | None = None
+    target_root: pathlib.Path | None = None
+    had_staging: bool = False
+    game_id: str = ""
+    prepared: bool = False
+    swapped: bool = False
+    restored: bool = False
+    preserve_tx: bool = False
+    snap_rels: list[str] = field(default_factory=list)
+    cleanup_delegated: bool = False
+
+
+async def _await_worker_or_drain(fn: Callable[..., _R], *args: Any) -> _R:
+    """Run worker fn in a thread; on BaseException/CancelledError drain completion first."""
+    fut = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(fut)
+    except BaseException:
+        while not fut.done():
+            try:
+                await asyncio.shield(fut)
+            except BaseException:
+                if fut.done():
+                    break
+        if fut.done() and not fut.cancelled():
+            with contextlib.suppress(BaseException):
+                fut.exception()
+        raise
+
+
+def _remove_live_commit_marker(backup_dir: pathlib.Path) -> None:
+    """Remove live install_manifest.json atomically before mutating target_root."""
+    live_mf = backup_dir / "install_manifest.json"
+    if live_mf.exists() and not _is_symlink_or_junction(live_mf):
+        _make_writable(live_mf)
+        live_mf.unlink()
 
 
 def _restore_staging_only_locked(
@@ -62,10 +111,11 @@ def _prepare_download_phase_locked(
     safe_id: str,
     target_game_dir: pathlib.Path | None,
     catalog: ModCatalog | None,
+    tx_ctx: _UpdateTxContext | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path, bool, str, str]:
     """Validate installed manifest, snapshot staging & reserve tx token WITHOUT uninstalling."""
     installer._assert_auto_updatable(safe_id, catalog)
-    tx_token = uuid.uuid4().hex
+    tx_token = tx_ctx.tx_token if tx_ctx is not None else uuid.uuid4().hex
     with installer._lock, get_mod_stage_lock(safe_id):
         backup_dir, target_root, created_raw, backed_up_raw, game_id = (
             installer._validate_update_manifest(safe_id, target_game_dir)
@@ -84,7 +134,17 @@ def _prepare_download_phase_locked(
             _cleanup_backup_dir_quiet(tx_dir)
             raise
         installer._active_update_tokens[safe_id.casefold()] = tx_token
+        if tx_ctx is not None:
+            tx_ctx.target_root = target_root
+            tx_ctx.tx_dir = tx_dir
+            tx_ctx.had_staging = had_staging
+            tx_ctx.game_id = game_id
+            tx_ctx.prepared = True
         return target_root, tx_dir, had_staging, game_id, tx_token
+
+
+def _log_tx_error(msg: str, *args: object) -> None:
+    _LOGGER.error(msg, *args)
 
 
 def _abort_download_phase_locked(
@@ -93,22 +153,28 @@ def _abort_download_phase_locked(
     tx_dir: pathlib.Path,
     had_staging: bool,
     tx_token: str,
+    *,
+    cleanup_tx_dir: bool = False,
 ) -> bool:
     """Restore pre-update staging when download/prevalidation fails before uninstall."""
+    restored_ok = False
     try:
         with installer._lock, get_mod_stage_lock(safe_id):
             installer._pop_update_token_locked(safe_id, tx_token)
             if tx_token not in installer._committed_update_tokens:
                 _restore_staging_only_locked(installer, safe_id, tx_dir, had_staging)
+        restored_ok = True
         return True
     except (OSError, ValueError) as exc:
-        _LOGGER.error(  # noqa: TRY400
+        _log_tx_error(
             "Staging restore failed for %s: %s",
             safe_id,
             scrub_windows_paths(str(exc)),
         )
         return False
     finally:
+        if cleanup_tx_dir and restored_ok:
+            _cleanup_backup_dir_quiet(tx_dir)
         installer._clear_update_tx_state(safe_id, tx_token)
 
 
@@ -136,6 +202,25 @@ def _safe_manifest_ts(raw_ts: object) -> float:
     return val if math.isfinite(val) else 0.0
 
 
+def _record_swap_ctx(
+    tx_ctx: _UpdateTxContext | None,
+    target_root: pathlib.Path,
+    tx_dir: pathlib.Path,
+    had_staging: bool,
+    game_id: str,
+    snap_rels: Sequence[str],
+) -> None:
+    if tx_ctx is None:
+        return
+    tx_ctx.target_root = target_root
+    tx_ctx.tx_dir = tx_dir
+    tx_ctx.had_staging = had_staging
+    tx_ctx.game_id = game_id
+    tx_ctx.snap_rels = list(snap_rels)
+    tx_ctx.prepared = True
+    tx_ctx.swapped = True
+
+
 def _swap_uninstall_prepared_tx_locked(
     installer: ModInstaller,
     safe_id: str,
@@ -143,7 +228,7 @@ def _swap_uninstall_prepared_tx_locked(
     tx_dir: pathlib.Path,
     had_staging: bool,
     tx_token: str,
-    swap_state: dict[str, bool],
+    tx_ctx: _UpdateTxContext,
 ) -> tuple[pathlib.Path, list[str], str]:
     """Snapshot installed v1 files & uninstall v1 right before committing verified v2."""
     rollback_fn = _facade_hook("_rollback_changes", _rollback_changes)
@@ -166,8 +251,9 @@ def _swap_uninstall_prepared_tx_locked(
             snap_rels = _snapshot_installed_mod_files(
                 target_root, [*created_raw, *backed_up_raw], tx_dir / "old_installed"
             )
+            _record_swap_ctx(tx_ctx, target_root, tx_dir, had_staging, game_id, snap_rels)
             disk_mutated = True
-            swap_state["swapped"] = True
+            _remove_live_commit_marker(backup_dir)
             rollback_fn(
                 target_root, backup_dir / "files", created_raw, backed_up_raw,
                 require_backups=True,
@@ -178,8 +264,7 @@ def _swap_uninstall_prepared_tx_locked(
                 restored = installer._try_restore_locked(
                     safe_id, target_root, tx_dir, snap_rels, had_staging
                 )
-                swap_state["restored"] = restored
-                swap_state["preserve_tx"] = not restored
+                tx_ctx.restored, tx_ctx.preserve_tx = restored, not restored
             raise
         return target_root, snap_rels, game_id
 
@@ -190,11 +275,19 @@ async def _shielded_abort_download(
     tx_dir: pathlib.Path,
     had_staging: bool,
     tx_token: str,
+    *,
+    cleanup_tx_dir: bool = False,
 ) -> bool:
     try:
         return await asyncio.shield(
             asyncio.to_thread(
-                _abort_download_phase_locked, installer, safe_id, tx_dir, had_staging, tx_token
+                _abort_download_phase_locked,
+                installer,
+                safe_id,
+                tx_dir,
+                had_staging,
+                tx_token,
+                cleanup_tx_dir=cleanup_tx_dir,
             )
         )
     except BaseException:
@@ -250,22 +343,48 @@ async def _commit_swapped_update(
 async def _recover_failed_update_tx(
     installer: ModInstaller,
     safe_id: str,
-    target_root: pathlib.Path,
-    tx_dir: pathlib.Path,
-    snap_rels: Sequence[str],
-    had_staging: bool,
-    tx_token: str,
-    swap_state: dict[str, bool],
+    tx_ctx: _UpdateTxContext,
 ) -> bool:
-    if swap_state["preserve_tx"]:
+    if tx_ctx.preserve_tx:
         return False
-    if swap_state["restored"]:
+    if tx_ctx.restored:
         return True
-    if swap_state["swapped"]:
+    if tx_ctx.tx_dir is None or tx_ctx.target_root is None:
+        return False
+    if tx_ctx.swapped:
         return await installer._shielded_restore_update(
-            safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token=tx_token
+            safe_id,
+            tx_ctx.target_root,
+            tx_ctx.tx_dir,
+            list(tx_ctx.snap_rels),
+            tx_ctx.had_staging,
+            tx_token=tx_ctx.tx_token,
+            cleanup_tx_dir=True,
+            tx_ctx=tx_ctx,
         )
-    return await _shielded_abort_download(installer, safe_id, tx_dir, had_staging, tx_token)
+    tx_ctx.cleanup_delegated = True
+    return await _shielded_abort_download(
+        installer, safe_id, tx_ctx.tx_dir, tx_ctx.had_staging, tx_ctx.tx_token, cleanup_tx_dir=True
+    )
+
+
+async def _finalize_update_tx(
+    installer: ModInstaller, safe_id: str, tx_ctx: _UpdateTxContext, tx_cleanup_ok: bool
+) -> None:
+    if tx_ctx.cleanup_delegated:
+        return
+    installer._clear_update_tx_state(safe_id, tx_ctx.tx_token)
+    if tx_cleanup_ok and tx_ctx.tx_dir is not None:
+        await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_ctx.tx_dir)
+
+
+def _resolve_effective_catalog(
+    catalog: ModCatalog | None, downloader: ModDownloader
+) -> ModCatalog | None:
+    if catalog is not None:
+        return catalog
+    raw_cat = getattr(downloader, "catalog", getattr(downloader, "_catalog", None))
+    return raw_cat if isinstance(raw_cat, ModCatalog) else None
 
 
 async def execute_atomic_update_mod(
@@ -282,79 +401,101 @@ async def execute_atomic_update_mod(
     safe_id = sanitize_mod_id(mod_id)
     if downloader.staging_root.resolve() != installer._staging_root:
         raise ValueError("Downloader staging_root must match ModInstaller staging_root")
+    effective_catalog = _resolve_effective_catalog(catalog, downloader)
     async with installer._get_update_lock(safe_id):
-        target_root, tx_dir, had_staging, _old_gid, tx_token = await asyncio.to_thread(
-            _prepare_download_phase_locked, installer, safe_id, target_game_dir, catalog
-        )
+        tx_ctx = _UpdateTxContext(tx_token=uuid.uuid4().hex)
         tx_cleanup_ok = True
-        swap_state = {"swapped": False, "restored": False, "preserve_tx": False}
-        snap_rels: list[str] = []
         try:
+            target_root, tx_dir, had_staging, _old_gid, tx_token = await _await_worker_or_drain(
+                _prepare_download_phase_locked,
+                installer, safe_id, target_game_dir, effective_catalog, tx_ctx,
+            )
             validated_sha, ver = await _download_and_verify_update(
                 installer, safe_id, downloader, target_root,
-                nexus_api_key=nexus_api_key, catalog=catalog,
+                nexus_api_key=nexus_api_key, catalog=effective_catalog,
             )
-            target_root, snap_rels, old_gid = await asyncio.to_thread(
+            target_root, _snap_rels, old_gid = await _await_worker_or_drain(
                 _swap_uninstall_prepared_tx_locked,
-                installer, safe_id, target_game_dir, tx_dir, had_staging, tx_token, swap_state,
+                installer, safe_id, target_game_dir, tx_dir, had_staging, tx_token, tx_ctx,
             )
             return await _commit_swapped_update(
                 installer, safe_id, target_root, ver, game_id or old_gid, validated_sha, tx_token
             )
         except BaseException:
-            tx_cleanup_ok = await _recover_failed_update_tx(
-                installer, safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token,
-                swap_state,
-            )
+            if tx_ctx.prepared:
+                tx_cleanup_ok = await _recover_failed_update_tx(installer, safe_id, tx_ctx)
             raise
         finally:
-            installer._clear_update_tx_state(safe_id, tx_token)
-            if tx_cleanup_ok:
-                await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
+            await _finalize_update_tx(installer, safe_id, tx_ctx, tx_cleanup_ok)
+
+
+def _parse_tx_dir_hint(name: str) -> tuple[str, str]:
+    prefix = ".update_tx_"
+    if not name.startswith(prefix):
+        return "", ""
+    rest = name[len(prefix) :]
+    mod_hint, sep, token_hint = rest.rpartition("_")
+    return (mod_hint, token_hint) if sep else ("", "")
+
+
+def _is_tx_active_locked(installer: ModInstaller, mod_hint: str, token_hint: str) -> bool:
+    if token_hint and (
+        token_hint in installer._active_update_tokens.values()
+        or token_hint in installer._committed_update_tokens
+        or token_hint in installer._aborted_update_tokens
+    ):
+        return True
+    return bool(mod_hint and mod_hint.casefold() in installer._active_update_tokens)
 
 
 def _recover_single_orphan_tx(installer: ModInstaller, tx_dir: pathlib.Path) -> str | None:
     is_sym = _facade_hook("_is_symlink_or_junction", _is_symlink_or_junction)
-    tx_resolved = _assert_tx_subdirs_safe(tx_dir)
-    if tx_resolved.parent != installer._backup_root:
-        return None
-    old_mf = tx_dir / "old_backup" / "install_manifest.json"
-    if is_sym(old_mf) or not old_mf.is_file():
-        _cleanup_backup_dir_quiet(tx_dir)
-        return None
-    data = _read_manifest_dict(old_mf, "orphan update manifest")
-    raw_id, raw_target = data.get("mod_id"), data.get("target_dir")
-    created_raw, backed_raw = data.get("created_files", []), data.get("backed_up_files", [])
-    if (
-        not isinstance(raw_id, str)
-        or not isinstance(raw_target, str)
-        or not isinstance(created_raw, list)
-        or not isinstance(backed_raw, list)
-        or len(created_raw) > MAX_ZIP_FILES
-        or len(backed_raw) > MAX_ZIP_FILES
-        or not all(isinstance(x, str) for x in created_raw)
-        or not all(isinstance(x, str) for x in backed_raw)
-    ):
-        return None
-    safe_id = sanitize_mod_id(raw_id)
-    with installer._lock, get_mod_stage_lock(safe_id):
-        if safe_id.casefold() in installer._active_update_tokens:
+    mod_hint, token_hint = _parse_tx_dir_hint(tx_dir.name)
+    with installer._lock:
+        if _is_tx_active_locked(installer, mod_hint, token_hint):
             return None
-        live_dir = _safe_child_dir(installer._backup_root, safe_id, "backup")
-        if (live_dir / "install_manifest.json").is_file():
+        if not tx_dir.exists():
+            return None
+        tx_resolved = _assert_tx_subdirs_safe(tx_dir)
+        if tx_resolved.parent != installer._backup_root:
+            return None
+        old_mf = tx_dir / "old_backup" / "install_manifest.json"
+        if is_sym(old_mf) or not old_mf.is_file():
             _cleanup_backup_dir_quiet(tx_dir)
             return None
-        target_root = validate_safe_game_dir(
-            pathlib.Path(raw_target),
-            extra_blocked_roots=(installer._staging_root, installer._backup_root),
-        )
-        snap_rels = [*created_raw, *backed_raw]
-        had_staging = (tx_dir / "old_staging").is_dir()
-        installer._restore_update_snapshot_locked(
-            safe_id, target_root, tx_dir, snap_rels, had_staging
-        )
-        _cleanup_backup_dir_quiet(tx_dir)
-        return safe_id
+        data = _read_manifest_dict(old_mf, "orphan update manifest")
+        raw_id, raw_target = data.get("mod_id"), data.get("target_dir")
+        created_raw, backed_raw = data.get("created_files", []), data.get("backed_up_files", [])
+        if (
+            not isinstance(raw_id, str)
+            or not isinstance(raw_target, str)
+            or not isinstance(created_raw, list)
+            or not isinstance(backed_raw, list)
+            or len(created_raw) > MAX_ZIP_FILES
+            or len(backed_raw) > MAX_ZIP_FILES
+            or not all(isinstance(x, str) for x in created_raw)
+            or not all(isinstance(x, str) for x in backed_raw)
+        ):
+            return None
+        safe_id = sanitize_mod_id(raw_id)
+        if safe_id.casefold() in installer._active_update_tokens:
+            return None
+        with get_mod_stage_lock(safe_id):
+            live_dir = _safe_child_dir(installer._backup_root, safe_id, "backup")
+            if (live_dir / "install_manifest.json").is_file():
+                _cleanup_backup_dir_quiet(tx_dir)
+                return None
+            target_root = validate_safe_game_dir(
+                pathlib.Path(raw_target),
+                extra_blocked_roots=(installer._staging_root, installer._backup_root),
+            )
+            snap_rels = [*created_raw, *backed_raw]
+            had_staging = (tx_dir / "old_staging").is_dir()
+            installer._restore_update_snapshot_locked(
+                safe_id, target_root, tx_dir, snap_rels, had_staging
+            )
+            _cleanup_backup_dir_quiet(tx_dir)
+            return safe_id
 
 
 def recover_orphaned_update_transactions(installer: ModInstaller) -> list[str]:
@@ -382,18 +523,20 @@ def rollback_game_mods(installer: ModInstaller, game_id: str) -> dict[str, Any]:
     if not clean_gid:
         raise ValueError("game_id must be a non-empty identifier")
     gid_fold = clean_gid.casefold()
-    targets: list[tuple[float, str]] = []
+    targets: list[tuple[int, float, str]] = []
     for mf in installer.list_installed():
         mf_gid = _clean_short_tag(mf.get("game_id"))
         mf_mid = mf.get("mod_id")
         if not isinstance(mf_mid, str) or mf_gid.casefold() != gid_fold:
             continue
-        targets.append((_safe_manifest_ts(mf.get("installed_at", 0.0)), mf_mid))
-    targets.sort(key=lambda item: (-item[0], item[1]))
+        raw_seq = mf.get("install_seq", 0)
+        seq = raw_seq if (isinstance(raw_seq, int) and not isinstance(raw_seq, bool)) else 0
+        targets.append((seq, _safe_manifest_ts(mf.get("installed_at", 0.0)), mf_mid))
+    targets.sort(key=lambda item: (-item[0], -item[1], item[2]))
     rolled_back: list[str] = []
     failed: list[dict[str, str]] = []
     restored_files = 0
-    for _ts, mid in targets:
+    for _seq, _ts, mid in targets:
         try:
             res = installer.uninstall_mod(mid)
             rolled_back.append(mid)
@@ -524,11 +667,12 @@ def snapshot_and_uninstall_for_update(
     safe_id: str,
     target_game_dir: pathlib.Path | None,
     catalog: ModCatalog | None,
+    tx_ctx: _UpdateTxContext | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path, list[str], bool, str, str]:
     rollback_fn = _facade_hook("_rollback_changes", _rollback_changes)
     rmtree_fn = _facade_hook("_safe_rmtree", _safe_rmtree)
     assert_auto_updatable(safe_id, catalog)
-    tx_token = uuid.uuid4().hex
+    tx_token = tx_ctx.tx_token if tx_ctx is not None else uuid.uuid4().hex
     with installer._lock, get_mod_stage_lock(safe_id):
         backup_dir, target_root, created_raw, backed_up_raw, game_id = (
             installer._validate_update_manifest(safe_id, target_game_dir)
@@ -549,7 +693,9 @@ def snapshot_and_uninstall_for_update(
             had_staging = stage_dir.is_dir()
             if had_staging:
                 _copy_regular_tree_safe(stage_dir, tx_dir / "old_staging")
+            _record_swap_ctx(tx_ctx, target_root, tx_dir, had_staging, game_id, snap_rels)
             disk_mutated = True
+            _remove_live_commit_marker(backup_dir)
             rollback_fn(
                 target_root, backup_dir / "files", created_raw, backed_up_raw, require_backups=True
             )
@@ -558,6 +704,8 @@ def snapshot_and_uninstall_for_update(
             can_cleanup = not disk_mutated or installer._try_restore_locked(
                 safe_id, target_root, tx_dir, snap_rels, had_staging
             )
+            if tx_ctx is not None and disk_mutated:
+                tx_ctx.restored, tx_ctx.preserve_tx = can_cleanup, not can_cleanup
             if can_cleanup:
                 _cleanup_backup_dir_quiet(tx_dir)
             raise
@@ -584,22 +732,30 @@ def restore_update_snapshot_locked(
     backup_dir = _safe_child_dir(installer._backup_root, safe_id, "backup")
     if backup_dir.exists():
         rmtree_fn(backup_dir)
-    _copy_regular_tree_safe(tx_dir / "old_backup", backup_dir)
+    # Strictly restore backup files, staging & old_installed BEFORE writing install_manifest.json!
+    _copy_regular_tree_safe(
+        tx_dir / "old_backup", backup_dir, exclude_root_names=("install_manifest.json",)
+    )
     _restore_staging_only_locked(installer, safe_id, tx_dir, had_staging)
     old_installed = tx_dir / "old_installed"
-    if not old_installed.is_dir():
-        return
-    snap_root = old_installed.resolve()
-    if snap_root.parent != tx_resolved:
-        raise ValueError("Rollback snapshot directory resolves outside transaction dir")
-    for raw_rel in snap_rels:
-        rel = _validate_zip_member_relpath(raw_rel, safe_target)
-        _assert_no_symlink_target(snap_root, rel)
-        _assert_no_symlink_target(safe_target, rel)
-        src = _resolve_within_root(snap_root, rel, "Rollback snapshot")
-        dest = _resolve_within_root(safe_target, rel, "Rollback restore")
-        if src.is_file():
-            _atomic_restore_backup_file(src, safe_target, rel, dest)
+    if old_installed.is_dir():
+        snap_root = old_installed.resolve()
+        if snap_root.parent != tx_resolved:
+            raise ValueError("Rollback snapshot directory resolves outside transaction dir")
+        for raw_rel in snap_rels:
+            rel = _validate_zip_member_relpath(raw_rel, safe_target)
+            _assert_no_symlink_target(snap_root, rel)
+            _assert_no_symlink_target(safe_target, rel)
+            src = _resolve_within_root(snap_root, rel, "Rollback snapshot")
+            dest = _resolve_within_root(safe_target, rel, "Rollback restore")
+            if src.is_file():
+                _atomic_restore_backup_file(src, safe_target, rel, dest)
+    # Write backup_dir/install_manifest.json STRICTLY LAST as the atomic commit marker!
+    old_mf = tx_dir / "old_backup" / "install_manifest.json"
+    if is_sym(old_mf) or not old_mf.is_file():
+        raise ValueError("Missing or unsafe install_manifest.json in update snapshot")
+    mf_rel = pathlib.Path("install_manifest.json")
+    _atomic_restore_backup_file(old_mf, backup_dir, mf_rel, backup_dir / mf_rel)
 
 
 def prevalidate_staged_zip_for_reinstall(
@@ -647,11 +803,18 @@ async def execute_atomic_reinstall_staged_zip(
             installer._prevalidate_staged_zip_for_reinstall,
             safe_id, game_dir, expected_zip_sha256, catalog,
         )
-        target_root, tx_dir, snap_rels, had_staging, old_gid, tx_token = await asyncio.to_thread(
-            installer._snapshot_and_uninstall_for_update, safe_id, game_dir, catalog
-        )
+        tx_ctx = _UpdateTxContext(tx_token=uuid.uuid4().hex)
         tx_cleanup_ok = True
         try:
+            target_root, _tx_dir, _snap_rels, _had_staging, old_gid, tx_token = (
+                await _await_worker_or_drain(
+                    installer._snapshot_and_uninstall_for_update,
+                    safe_id,
+                    game_dir,
+                    catalog,
+                    tx_ctx,
+                )
+            )
             installed = await asyncio.to_thread(
                 installer.install_staged_zip,
                 safe_id, target_root, version=version, game_id=game_id or old_gid,
@@ -662,11 +825,8 @@ async def execute_atomic_reinstall_staged_zip(
                 raise ValueError(f"Installed ZIP SHA-256 mismatch for mod {safe_id!r}")
             return installed
         except BaseException:
-            tx_cleanup_ok = await installer._shielded_restore_update(
-                safe_id, target_root, tx_dir, snap_rels, had_staging, tx_token=tx_token
-            )
+            if tx_ctx.prepared:
+                tx_cleanup_ok = await _recover_failed_update_tx(installer, safe_id, tx_ctx)
             raise
         finally:
-            installer._clear_update_tx_state(safe_id, tx_token)
-            if tx_cleanup_ok:
-                await asyncio.to_thread(_cleanup_backup_dir_quiet, tx_dir)
+            await _finalize_update_tx(installer, safe_id, tx_ctx, tx_cleanup_ok)

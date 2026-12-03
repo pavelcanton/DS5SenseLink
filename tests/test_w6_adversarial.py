@@ -811,8 +811,11 @@ def test_w6_fuzz_trigger_opcode_firewall_and_cache_isolation(
         with pytest.raises(UnsafeTriggerOpcodeError):
             validate_trigger_opcode(op, allow_unofficial=False)
 
-    # DSX Custom Mode 12 firewall
-    if 0 <= op <= 0xFF and op not in ALLOWED_TRIGGER_OPCODES:
+    # DSX Custom Mode 12 firewall (0..16 Paliverse enum map to safe official 10-zone effects)
+    if 0 <= op <= 16:
+        eff = _translate_custom_trigger([op, 1, 2, 3])
+        assert eff.encode(allow_unofficial=True)[0] in OFFICIAL_TRIGGER_OPCODES
+    elif 0 <= op <= 0xFF and op not in ALLOWED_TRIGGER_OPCODES:
         with pytest.raises(UnsafeTriggerOpcodeError):
             _translate_custom_trigger([op, 1, 2, 3])
         with pytest.raises(UnsafeTriggerOpcodeError):

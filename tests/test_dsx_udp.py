@@ -184,10 +184,11 @@ class TestDsxWireProtocolOracle:
                 eff_clamped = translate_dsx_trigger(int(mode), extreme)
                 assert len(eff_clamped.encode(allow_unofficial=True)) == 11
 
-        # CustomTriggerValue (Mode 12) for all 7 allowed DualSense opcodes
+        # CustomTriggerValue (Mode 12) for Paliverse enum + all allowed raw DualSense opcodes
         custom_expected = [
             ([], "off", TriggerOpcode.OFF),
-            ([0x05], "off", TriggerOpcode.OFF),
+            ([0], "off", TriggerOpcode.OFF),
+            ([5, 2, 7, 4], "weapon", TriggerOpcode.WEAPON),
             ([0x21, 3, 7], "feedback", TriggerOpcode.FEEDBACK),
             ([0x22, 1, 5, 4, 6], "bow", TriggerOpcode.BOW),
             ([0x23, 1, 8, 2, 6, 12], "galloping", TriggerOpcode.GALLOPING),
@@ -200,11 +201,10 @@ class TestDsxWireProtocolOracle:
             assert eff.mode == exp_mode
             assert eff.encode(allow_unofficial=True)[0] == exp_opcode
 
-        # Strict Opcode Firewall: EVERY dangerous (0xFC-0xFE), deprecated, unknown, out-of-range
+        # Strict Opcode Firewall: EVERY dangerous (0xFC-0xFE), deprecated (>16), unknown, OOB
         forbidden = (
             set(DANGEROUS_TRIGGER_OPCODES)
-            | set(DEPRECATED_TRIGGER_OPCODES)
-            | {0x00, 0x03, 0x20, 0x24, 0x28, 0x7F, 0xFF, -1, 256, 10**20}
+            | {0x11, 0x12, 0x20, 0x24, 0x28, 0x7F, 0xF6, 0xFA, 0xFB, 0xFF, -1, 256, 10**20}
         )
         for bad_op in sorted(forbidden):
             with pytest.raises(UnsafeTriggerOpcodeError):
