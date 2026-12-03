@@ -10,20 +10,14 @@
       title: "Audio-to-Trigger Recoil (Опционально)",
       badges: ["Экспериментально", "Opt-in (Выкл по умолч.)", "Для шутеров / экшена", "BT ≤10 Гц"],
       hint: "Реактивный импульс на адаптивные триггеры от пиков игрового звука (только официальные опкоды 0x21/0x25/0x26, EMA-подавление шума и лимит частоты BT). Выключено по умолчанию.",
-      toggle: "Включить Audio-to-Trigger (Opt-in)",
-      targetLbl: "Триггер",
-      styleLbl: "Стиль эффекта",
-      saveBtn: "Сохранить A2T",
-      testBtn: "Тест импульса",
-      peakLbl: "Пик сигнала A2T",
-      emaLbl: "EMA уровень шума",
-      pulsesLbl: "Импульсы",
-      limitedLbl: "Rate-Limited",
-      maxHzLbl: "Лимит Hz",
-      langBtn: "EN",
-      langAria: "Переключить язык карточки Audio-to-Trigger на английский",
-      stateOn: "ВКЛ",
-      stateOff: "ВЫКЛ",
+      toggle: "Включить Audio-to-Trigger (Opt-in)", relGate: "Защита шестерён (не менять на нажатом курке)", adsOnly: "Только при прицеливании L2 (ADS)",
+      targetLbl: "Триггер", styleLbl: "Стиль эффекта", saveBtn: "Сохранить A2T", testBtn: "Тест импульса",
+      peakLbl: "Пик сигнала A2T", emaLbl: "EMA уровень шума", pulsesLbl: "Импульсы", limitedLbl: "Лимит срабатыв.", maxHzLbl: "Лимит Гц", hzUnit: "Гц",
+      badgeOff: "Выкл", badgeArmed: "Готов (Opt-in)", badgePulse: "ИМПУЛЬС",
+      targets: { r2: "R2 (Правый)", l2: "L2 (Левый)", both: "Оба (L2 + R2)" },
+      styles: { recoil_kick: "Отдача (0x25 Weapon)", vibration_burst: "Вибро-импульс (0x26)", heavy_wall: "Тяжёлая стена (0x21 Feedback)" },
+      sliders: { thr: "Порог (0.05..0.95)", delta: "Скачок пика (0..0.8)", str: "Сила (1..8)", cool: "Пауза, мс (50..2000)", pulse: "Импульс, мс (60..1000)", bthz: "Лимит BT, Гц (1..10)" },
+      langBtn: "EN", langAria: "Переключить язык карточки Audio-to-Trigger на английский", stateOn: "ВКЛ", stateOff: "ВЫКЛ",
       kickFired: (style, tgt, cnt) => `A2T Test Kick сработал (${style} → ${tgt}, импульсов: ${cnt}).`,
       kickSuppressed: "A2T Test Kick подавлен порогом / cooldown / rate-limit.",
       kickDisabled: "A2T выключен (Opt-in). Включите переключатель для теста импульса.",
@@ -32,20 +26,14 @@
       title: "Audio-to-Trigger Recoil (Opt-in)",
       badges: ["Experimental", "Opt-in", "Best for Shooters/Action", "BT ≤10 Hz"],
       hint: "Transient audio-driven adaptive trigger pulses (official opcodes 0x21/0x25/0x26 only, adaptive EMA floor, BT Hz guard). Strictly OFF by default.",
-      toggle: "Enable Audio-to-Trigger (Opt-in)",
-      targetLbl: "Target Trigger",
-      styleLbl: "Effect Style",
-      saveBtn: "Save A2T Settings",
-      testBtn: "Test Kick",
-      peakLbl: "A2T Last Peak",
-      emaLbl: "EMA Noise Floor",
-      pulsesLbl: "Pulses",
-      limitedLbl: "Rate-Limited",
-      maxHzLbl: "Max Hz",
-      langBtn: "RU",
-      langAria: "Switch Audio-to-Trigger card language to Russian",
-      stateOn: "ON",
-      stateOff: "OFF",
+      toggle: "Enable Audio-to-Trigger (Opt-in)", relGate: "Gear Protection (release-safe gate)", adsOnly: "Only while aiming L2 (ADS)",
+      targetLbl: "Target Trigger", styleLbl: "Effect Style", saveBtn: "Save A2T Settings", testBtn: "Test Kick",
+      peakLbl: "A2T Last Peak", emaLbl: "EMA Noise Floor", pulsesLbl: "Pulses", limitedLbl: "Rate-Limited", maxHzLbl: "Max Hz", hzUnit: "Hz",
+      badgeOff: "OFF", badgeArmed: "Armed", badgePulse: "PULSE",
+      targets: { r2: "R2 (Right)", l2: "L2 (Left)", both: "Both (L2 + R2)" },
+      styles: { recoil_kick: "Recoil Kick (0x25 Weapon)", vibration_burst: "Vibration Burst (0x26)", heavy_wall: "Heavy Wall (0x21 Feedback)" },
+      sliders: { thr: "Threshold (0.05..0.95)", delta: "Transient Delta (0..0.8)", str: "Strength (1..8)", cool: "Cooldown ms (50..2000)", pulse: "Pulse ms (60..1000)", bthz: "BT Max Hz (1..10)" },
+      langBtn: "RU", langAria: "Switch Audio-to-Trigger card language to Russian", stateOn: "ON", stateOff: "OFF",
       kickFired: (style, tgt, cnt) => `A2T Test Kick fired (${style} → ${tgt}, pulses: ${cnt}).`,
       kickSuppressed: "A2T Test Kick suppressed by threshold / cooldown / rate-limit.",
       kickDisabled: "A2T is OFF (Opt-in). Enable the toggle to test a recoil pulse.",
@@ -158,9 +146,8 @@
   let mixerInFlight = 0;
   const dirtyMixerFields = new Set();
   const mixerFieldGen = new Map();
-  let a2tDirty = false;
-  let a2tInFlight = 0;
-  let a2tEditGen = 0;
+  let a2tDirty = false, a2tInFlight = 0, a2tEditGen = 0, lastA2tState = null;
+  const a2tUi = { relLbl: null, adsLbl: null, sliders: {} };
 
   const MIXER_FIELDS = [
     ["speaker_volume", "hw-speaker-volume", "lbl-hw-spk"],
@@ -360,13 +347,21 @@
   }
 
   // --- A2T: AUDIO-TO-TRIGGER RECOIL CARD ---
-  function renderA2tCopy() {
-    const copy = A2T_COPY[a2tLang];
-    const card = $("a2t-card");
+  function renderA2tBadge(st) {
+    const copy = A2T_COPY[a2tLang], badge = $("a2t-active-badge"), cfg = (st && st.config) || {};
+    if (st && st.active) { window.DSB.setText(badge, copy.badgePulse); window.DSB.setClass(badge, "badge badge-ok"); }
+    else if (cfg.enabled) { window.DSB.setText(badge, copy.badgeArmed); window.DSB.setClass(badge, "badge badge-accent"); }
+    else { window.DSB.setText(badge, copy.badgeOff); window.DSB.setClass(badge, "badge badge-info"); }
+  }
+
+  function applyA2tLang() {
+    const copy = A2T_COPY[a2tLang], card = $("a2t-card");
     if (card) card.setAttribute("lang", a2tLang);
     window.DSB.setText($("a2t-title"), copy.title);
     window.DSB.setText($("a2t-hint"), copy.hint);
     window.DSB.setText($("a2t-toggle-label"), copy.toggle);
+    window.DSB.setText(a2tUi.relLbl, copy.relGate);
+    window.DSB.setText(a2tUi.adsLbl, copy.adsOnly);
     window.DSB.setText($("a2t-lbl-target"), copy.targetLbl);
     window.DSB.setText($("a2t-lbl-style"), copy.styleLbl);
     window.DSB.setText($("btn-a2t-save"), copy.saveBtn);
@@ -376,6 +371,13 @@
     window.DSB.setText($("a2t-lbl-pulses"), copy.pulsesLbl);
     window.DSB.setText($("a2t-lbl-limited"), copy.limitedLbl);
     window.DSB.setText($("a2t-lbl-maxhz"), copy.maxHzLbl);
+    [["a2t-target", copy.targets], ["a2t-style", copy.styles]].forEach(([id, map]) => {
+      const sel = $(id);
+      if (sel && sel.options) Array.from(sel.options).forEach((o) => { if (map[o.value]) window.DSB.setText(o, map[o.value]); });
+    });
+    Object.entries(copy.sliders).forEach(([k, txt]) => { if (a2tUi.sliders[k]) window.DSB.setText(a2tUi.sliders[k], txt); });
+    renderA2tBadge(lastA2tState);
+    window.DSB.setText($("a2t-max-hz"), `${safeNum(lastA2tState && lastA2tState.max_hz, 10)} ${copy.hzUnit}`);
     const langBtn = $("btn-a2t-lang");
     window.DSB.setText(langBtn, copy.langBtn);
     window.DSB.setAttr(langBtn, "aria-label", copy.langAria);
@@ -387,18 +389,9 @@
 
   function renderA2tStatus(st, forceSync = false) {
     if (!st) return;
+    lastA2tState = st;
     const cfg = st.config || {};
-    const badge = $("a2t-active-badge");
-    if (st.active) {
-      window.DSB.setText(badge, "PULSE ACTIVE");
-      window.DSB.setClass(badge, "badge badge-ok");
-    } else if (cfg.enabled) {
-      window.DSB.setText(badge, "Armed (Opt-in)");
-      window.DSB.setClass(badge, "badge badge-accent");
-    } else {
-      window.DSB.setText(badge, "OFF (Opt-in)");
-      window.DSB.setClass(badge, "badge badge-info");
-    }
+    renderA2tBadge(st);
     const peak = Math.max(0, Math.min(1, safeNum(st.last_peak, 0)));
     const ema = Math.max(0, Math.min(1, safeNum(st.ema_floor, 0)));
     const mPeak = $("a2t-meter-peak");
@@ -409,7 +402,7 @@
     window.DSB.setText($("a2t-val-ema"), ema.toFixed(3));
     window.DSB.setText($("a2t-pulses"), Math.max(0, Math.round(safeNum(st.pulse_count, 0))));
     window.DSB.setText($("a2t-limited"), Math.max(0, Math.round(safeNum(st.rate_limited_count, 0))));
-    window.DSB.setText($("a2t-max-hz"), `${safeNum(st.max_hz, 10)} Hz`);
+    window.DSB.setText($("a2t-max-hz"), `${safeNum(st.max_hz, 10)} ${A2T_COPY[a2tLang].hzUnit}`);
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.pushA2tSample === "function") {
       window.DSB_WIDGETS.pushA2tSample({
         last_peak: peak, ema_floor: ema, active: Boolean(st.active),
@@ -460,27 +453,35 @@
   }
 
   function buildA2tCard() {
-    const langBtn = el("button", { id: "btn-a2t-lang", type: "button", className: "btn btn-secondary btn-xs", "aria-label": A2T_COPY.ru.langAria, textContent: A2T_COPY.ru.langBtn });
+    const copy = A2T_COPY[a2tLang];
+    const langBtn = el("button", { id: "btn-a2t-lang", type: "button", className: "btn btn-secondary btn-xs", "aria-label": copy.langAria, textContent: copy.langBtn });
     const chk = el("input", { id: "a2t-enabled", type: "checkbox" });
     const chkRel = el("input", { id: "a2t-release-gate", type: "checkbox" }); chkRel.checked = true;
     const chkAds = el("input", { id: "a2t-require-ads", type: "checkbox" });
-    const targetSel = makeSelect("a2t-target", [["r2", "R2 (Right)"], ["l2", "L2 (Left)"], ["both", "Both (L2 + R2)"]]);
-    const styleSel = makeSelect("a2t-style", [["recoil_kick", "Recoil Kick (0x25 Weapon)"], ["vibration_burst", "Vibration Burst (0x26)"], ["heavy_wall", "Heavy Wall (0x21 Feedback)"]]);
-    const saveBtn = el("button", { id: "btn-a2t-save", type: "button", className: "btn btn-primary btn-xs", textContent: A2T_COPY.ru.saveBtn });
-    const testBtn = el("button", { id: "btn-a2t-test", type: "button", className: "btn btn-secondary btn-xs", textContent: A2T_COPY.ru.testBtn });
+    const targetSel = makeSelect("a2t-target", [["r2", copy.targets.r2], ["l2", copy.targets.l2], ["both", copy.targets.both]]);
+    const styleSel = makeSelect("a2t-style", [["recoil_kick", copy.styles.recoil_kick], ["vibration_burst", copy.styles.vibration_burst], ["heavy_wall", copy.styles.heavy_wall]]);
+    const saveBtn = el("button", { id: "btn-a2t-save", type: "button", className: "btn btn-primary btn-xs", textContent: copy.saveBtn });
+    const testBtn = el("button", { id: "btn-a2t-test", type: "button", className: "btn btn-secondary btn-xs", textContent: copy.testBtn });
+    a2tUi.relLbl = el("span", { textContent: copy.relGate });
+    a2tUi.adsLbl = el("span", { textContent: copy.adsOnly });
+    const sThr = makeSlider("a2t-threshold", "lbl-a2t-thr", copy.sliders.thr, 0.05, 0.95, 0.35, "0.01");
+    const sDelta = makeSlider("a2t-delta", "lbl-a2t-delta", copy.sliders.delta, 0.0, 0.8, 0.12, "0.01");
+    const sStr = makeSlider("a2t-strength", "lbl-a2t-str", copy.sliders.str, 1, 8, 6, "1");
+    const sCool = makeSlider("a2t-cooldown", "lbl-a2t-cool", copy.sliders.cool, 50, 2000, 160, "10");
+    const sPulse = makeSlider("a2t-pulse", "lbl-a2t-pulse", copy.sliders.pulse, 60, 1000, 220, "10");
+    const sBtHz = makeSlider("a2t-bthz", "lbl-a2t-bthz", copy.sliders.bthz, 1.0, 10.0, 10.0, "0.5");
+    a2tUi.sliders = {
+      thr: sThr.firstChild.firstChild, delta: sDelta.firstChild.firstChild, str: sStr.firstChild.firstChild,
+      cool: sCool.firstChild.firstChild, pulse: sPulse.firstChild.firstChild, bthz: sBtHz.firstChild.firstChild,
+    };
 
     const grid = el("div", { className: "form-grid" }, [
-      el("label", { className: "checkbox-row field-wide" }, [chk, el("span", { id: "a2t-toggle-label", textContent: A2T_COPY.ru.toggle })]),
-      el("label", { className: "checkbox-row" }, [chkRel, el("span", { textContent: "Защита шестерён (не менять на нажатом курке)" })]),
-      el("label", { className: "checkbox-row" }, [chkAds, el("span", { textContent: "Только при прицеливании L2 (ADS)" })]),
-      el("label", {}, [el("span", { id: "a2t-lbl-target", textContent: A2T_COPY.ru.targetLbl }), targetSel]),
-      el("label", {}, [el("span", { id: "a2t-lbl-style", textContent: A2T_COPY.ru.styleLbl }), styleSel]),
-      makeSlider("a2t-threshold", "lbl-a2t-thr", "Threshold (0.05..0.95)", 0.05, 0.95, 0.35, "0.01"),
-      makeSlider("a2t-delta", "lbl-a2t-delta", "Transient Delta (0..0.8)", 0.0, 0.8, 0.12, "0.01"),
-      makeSlider("a2t-strength", "lbl-a2t-str", "Strength (1..8)", 1, 8, 6, "1"),
-      makeSlider("a2t-cooldown", "lbl-a2t-cool", "Cooldown ms (50..2000)", 50, 2000, 160, "10"),
-      makeSlider("a2t-pulse", "lbl-a2t-pulse", "Pulse ms (60..1000)", 60, 1000, 220, "10"),
-      makeSlider("a2t-bthz", "lbl-a2t-bthz", "BT Max Hz (1..10)", 1.0, 10.0, 10.0, "0.5"),
+      el("label", { className: "checkbox-row field-wide" }, [chk, el("span", { id: "a2t-toggle-label", textContent: copy.toggle })]),
+      el("label", { className: "checkbox-row" }, [chkRel, a2tUi.relLbl]),
+      el("label", { className: "checkbox-row" }, [chkAds, a2tUi.adsLbl]),
+      el("label", {}, [el("span", { id: "a2t-lbl-target", textContent: copy.targetLbl }), targetSel]),
+      el("label", {}, [el("span", { id: "a2t-lbl-style", textContent: copy.styleLbl }), styleSel]),
+      sThr, sDelta, sStr, sCool, sPulse, sBtHz,
     ]);
 
     const thrScaleSvg = svgEl("svg", {
@@ -542,7 +543,7 @@
 
     langBtn.addEventListener("click", () => {
       a2tLang = a2tLang === "ru" ? "en" : "ru";
-      renderA2tCopy();
+      applyA2tLang();
     });
     chk.addEventListener("change", async () => {
       if (chk.disabled) return;
@@ -582,7 +583,7 @@
       el("div", { className: "card-header" }, [
         el("h2", { id: "a2t-title", textContent: A2T_COPY.ru.title }),
         el("div", { className: "header-actions" }, [
-          el("span", { id: "a2t-active-badge", className: "badge badge-info", textContent: "OFF (Opt-in)" }),
+          el("span", { id: "a2t-active-badge", className: "badge badge-info", textContent: copy.badgeOff }),
           langBtn,
         ]),
       ]),
@@ -760,7 +761,7 @@
     const audioHost = $("mount-audio-features");
     if (audioHost) {
       audioHost.replaceChildren(buildHardwareMixerCard(), buildA2tCard());
-      renderA2tCopy();
+      applyA2tLang();
       if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.mountAudioScopes === "function") window.DSB_WIDGETS.mountAudioScopes();
       if (typeof window.DSB.syncAllRangeFills === "function") window.DSB.syncAllRangeFills(audioHost);
       if (typeof window.DSB.syncA2tThresholdMarker === "function") window.DSB.syncA2tThresholdMarker();

@@ -263,7 +263,7 @@
         el("label", { for: "deck-paddle-r" }, [document.createTextNode("Edge Правый лепесток (Paddle R)"), selPaddleR]),
         el("label", { for: "deck-sync-led", className: "checkbox-row" }, [chkSyncLed, el("span", { textContent: "Синхронизация Mute LED" })]),
         el("label", { for: "deck-edge-fn-vol", className: "checkbox-row" }, [chkFnVol, el("span", { textContent: "Edge: Fn + D-Pad ↑/↓ громкость" })]),
-        el("label", { for: "deck-chords-enabled", className: "checkbox-row field-wide" }, [chkChords, el("span", { textContent: "Аккорды с дивана (Create + D-Pad / L1 / R1)" })]),
+        el("label", { for: "deck-chords-enabled", className: "checkbox-row field-wide" }, [chkChords, el("span", { textContent: "Аккорды с дивана (Mute + D-Pad / Touchpad / Options, Edge Fn)" })]),
       ]),
       el("div", { className: "btn-row wrap" }, [
         btnSave,

@@ -151,7 +151,7 @@
     if (isZero && !forced) ctx.globalAlpha = 0.68;
     if (!dashed && !isZero && !forced && fillTop) {
       const grad = ctx.createLinearGradient(0, b.t, 0, b.h - b.b);
-      grad.addColorStop(0, fillTop); grad.addColorStop(0.55, fillMid); grad.addColorStop(1, "rgba(7, 12, 24, 0)");
+      grad.addColorStop(0, fillTop); grad.addColorStop(0.55, fillMid); grad.addColorStop(1, opts.isLight ? "rgba(248, 250, 253, 0)" : "rgba(7, 12, 24, 0)");
       ctx.beginPath(); ctx.moveTo(coords[0][0], b.h - b.b);
       coords.forEach(([x, y]) => ctx.lineTo(x, y));
       ctx.lineTo(coords[coords.length - 1][0], b.h - b.b); ctx.closePath();
@@ -174,6 +174,8 @@
   }
 
   function drawForceCurveEnhanced(canvas, lPts, rPts, preview, liveL2 = 0, liveR2 = 0) {
+    if (!canvas || canvas.offsetParent === null) return;
+    if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple") return;
     const w = 460; const h = 190;
     const ctx = syncCanvasDpr(canvas, w, h);
     if (!ctx) return;
@@ -205,8 +207,8 @@
     const lZero = !(Array.isArray(lPts) && lPts.some((v) => safeNum(v, 0) > 0.005));
     const rZero = !(Array.isArray(rPts) && rPts.some((v) => safeNum(v, 0) > 0.005));
     const bothZero = lZero && rZero;
-    plotSeriesEnhanced(ctx, b, lPts, pal.l2, pal.l2Fill, pal.l2FillMid, false, { isZero: lZero, yOffset: bothZero ? -0.6 : 0, forced: pal.forced });
-    plotSeriesEnhanced(ctx, b, rPts, pal.r2, pal.r2Fill, pal.r2FillMid, pal.forced, { isZero: rZero, yOffset: bothZero ? 0.6 : 0, forced: pal.forced });
+    plotSeriesEnhanced(ctx, b, lPts, pal.l2, pal.l2Fill, pal.l2FillMid, false, { isZero: lZero, yOffset: bothZero ? -0.6 : 0, forced: pal.forced, isLight: pal.isLight });
+    plotSeriesEnhanced(ctx, b, rPts, pal.r2, pal.r2Fill, pal.r2FillMid, pal.forced, { isZero: rZero, yOffset: bothZero ? 0.6 : 0, forced: pal.forced, isLight: pal.isLight });
     if (preview && Array.isArray(preview.curve)) {
       const pCol = pal.forced ? (preview.side === "left" ? pal.accent : pal.text) : (preview.side === "left" ? pal.l2Prev : pal.r2Prev);
       plotSeriesEnhanced(ctx, b, preview.curve, pCol, null, null, true, { forced: pal.forced });
@@ -477,8 +479,9 @@
     if (devPill && devPill.getAttribute("data-conn") !== connTag) {
       devPill.setAttribute("data-conn", connTag);
     }
+    const simpleUi = Boolean(document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple");
     const ovTab = $("tab-overview");
-    if (!ovTab || !ovTab.hidden) {
+    if (!simpleUi && (!ovTab || (!ovTab.hidden && ovTab.offsetParent !== null))) {
       updateAmbientHalo(out, connected);
       updateSvgHardwareStates(inp, out, connected);
     }

@@ -43,6 +43,7 @@ function finiteNum(val, fallback = 0) {
 }
 
 const on = (id, ev, fn) => { const n = $(id); if (n) n.addEventListener(ev, fn); };
+const isSimpleUiMode = () => Boolean(document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple");
 
 function setText(el, value) {
   if (!el) return;
@@ -195,7 +196,9 @@ function safeButtonAction(btnOrId, fn) {
   const btn = typeof btnOrId === "string" ? $(btnOrId) : btnOrId;
   return async () => {
     if (btn && btn.disabled) return;
+    const prevBtn = window.DSB._lastActionBtn || null;
     if (btn) {
+      window.DSB._lastActionBtn = btn;
       btn.disabled = true;
       setAttr(btn, "aria-busy", "true");
       setAttr(btn, "data-busy", "true");
@@ -216,11 +219,16 @@ function safeButtonAction(btnOrId, fn) {
           (btn.id === "btn-apply-output" && lastConnected === false && !lastIsMock) ||
           (typeof window.DSB.shouldKeepDisabled === "function" && Boolean(window.DSB.shouldKeepDisabled(btn)));
         btn.disabled = keepOff;
+        const pendingFocus = window.DSB._pendingFocusReturn === btn;
+        if (pendingFocus) window.DSB._pendingFocusReturn = null;
+        const wantFocus = pendingFocus || !document.activeElement || document.activeElement === document.body;
+        if (!keepOff && wantFocus && btn.isConnected !== false && btn.offsetParent !== null && typeof btn.focus === "function") btn.focus();
         if (ok && !keepOff) {
           setAttr(btn, "data-state", "done");
           setTimeout(() => { if (btn.getAttribute("data-state") === "done") btn.removeAttribute("data-state"); }, 900);
         }
       }
+      if (window.DSB._lastActionBtn === btn) window.DSB._lastActionBtn = prevBtn;
     }
   };
 }
@@ -242,7 +250,7 @@ function hexToRgb(hex) {
 
 function drawForceCurve(leftCurve, rightCurve, preview = localTriggerPreview, force = false) {
   const canvas = $("curve-canvas");
-  if (!canvas) return;
+  if (!canvas || canvas.offsetParent === null || isSimpleUiMode()) return;
   const trigPanel = $("tab-triggers");
   if (!force && trigPanel && trigPanel.hidden) return;
   const lPts = Array.isArray(leftCurve) && leftCurve.length === 10 ? leftCurve : Array(10).fill(0);
@@ -364,7 +372,7 @@ function renderAudioSnapshot(audio, standbyNoHw = false) {
   if (mR && mR.value !== cR) mR.value = cR;
   setText($("m-live-frames"), live.frames_processed || 0);
   setText($("m-live-bt"), live.bt_packets_sent || 0);
-  if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.pushVcmSample === "function") {
+  if (!isSimpleUiMode() && window.DSB_WIDGETS && typeof window.DSB_WIDGETS.pushVcmSample === "function") {
     window.DSB_WIDGETS.pushVcmSample(rmsL, rmsR, audio.last_bt_tlv_0x12_hex || "");
   }
 
@@ -491,7 +499,8 @@ function renderSnapshot(snap) {
   renderDeviceMeta(standbyNoHw ? {} : dev, standbyNoHw ? null : snap);
   syncPolicyControlsFromSnapshot(arb, connMode, effMock);
 
-  renderSvgController(inp, out, effConnected, viewSnap.trigger_feedback);
+  const simpleUi = isSimpleUiMode();
+  if (!simpleUi) renderSvgController(inp, out, effConnected, viewSnap.trigger_feedback);
   setText($("m-tx"), out.tx_count ?? 0);
   const safeL2 = Math.round(Math.max(0, Math.min(255, finiteNum(inp.l2))));
   const safeR2 = Math.round(Math.max(0, Math.min(255, finiteNum(inp.r2))));
@@ -503,7 +512,7 @@ function renderSnapshot(snap) {
 
   lastLiveTriggers = { l2: safeL2, r2: safeR2 };
   lastAppliedCurves = { left: out.left_curve || Array(10).fill(0), right: out.right_curve || Array(10).fill(0) };
-  drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview);
+  if (!simpleUi) drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview);
   renderAudioSnapshot(snap.audio || {}, standbyNoHw);
   const plFrames = window.DSB_RU ? window.DSB_RU.plRu(rec.frame_count || 0, "кадр", "кадра", "кадров") : `${rec.frame_count} кадров`;
   setText($("rec-status-badge"), rec.is_recording ? `REC (${plFrames})` : rec.last_recording_name ? `${rec.last_recording_name} (${rec.last_recording_frames})` : "Готов");
@@ -769,6 +778,7 @@ function wireCoreControls() {
     if (!document.hidden && (!window.DSB.ws || window.DSB.ws.readyState === WebSocket.CLOSED)) { wsReconnectAttempt = 0; connectWebSocket(); }
   });
   window.addEventListener("dsb:theme-change", () => { lastCurveKey = ""; drawForceCurve(lastAppliedCurves.left, lastAppliedCurves.right, localTriggerPreview); });
+  window.addEventListener("dsb:ui-mode-change", (e) => { if (e && e.detail && e.detail.mode === "pro" && window.DSB.lastSnapshot) { lastCurveKey = ""; renderSnapshot(window.DSB.lastSnapshot); } });
   window.addEventListener("dsb:profiles-loaded", () => { if (window.DSB_WIDGETS && window.DSB.lastSnapshot && window.DSB.lastSnapshot.arbitration) window.DSB_WIDGETS.renderYieldGamesList(window.DSB.lastSnapshot.arbitration, true); });
 }
 
