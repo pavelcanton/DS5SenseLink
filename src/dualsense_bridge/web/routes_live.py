@@ -110,25 +110,40 @@ class ConnectionPolicyRequest(BaseModel):
         return self
 
 
-def _apply_connection_policy(
+def _persist_yield_games(engine: DualSenseWorkbenchEngine, arb: dict[str, Any]) -> None:
+    games = arb.get("direct_hid_yield_games", ())
+    if not isinstance(games, (list, tuple, set, frozenset)):
+        return
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        chains = engine.get_auto_chains()
+        if hasattr(chains, "persist_direct_hid_yield_games"):
+            chains.persist_direct_hid_yield_games(games)
+            return
+        engine.get_easy_prefs_store().save_direct_hid_yield_games(games)
+
+
+def _snapshot_policy_prior(
     engine: DualSenseWorkbenchEngine, req: ConnectionPolicyRequest
-) -> dict[str, Any]:
+) -> tuple[bool | None, ConnectionMode | None, list[str] | None]:
     prior_arb = engine.get_snapshot().get("arbitration", {})
-    prior_force = (
-        prior_arb.get("force_override_native")
-        if req.force_override_native is not None
-        else None
+    p_force = (
+        prior_arb.get("force_override_native") if req.force_override_native is not None else None
     )
-    prior_mode: ConnectionMode | None = (
-        prior_arb.get("connection_mode")
-        if req.simulated_connection_mode is not None
-        else None
+    p_mode: ConnectionMode | None = (
+        prior_arb.get("connection_mode") if req.simulated_connection_mode is not None else None
     )
-    prior_games: list[str] | None = (
+    p_games: list[str] | None = (
         list(prior_arb.get("direct_hid_yield_games", ()))
         if req.direct_hid_yield_games is not None
         else None
     )
+    return p_force, p_mode, p_games
+
+
+def _apply_connection_policy(
+    engine: DualSenseWorkbenchEngine, req: ConnectionPolicyRequest
+) -> dict[str, Any]:
+    prior_force, prior_mode, prior_games = _snapshot_policy_prior(engine, req)
     arb = engine.set_connection_policy(
         force_override_native=req.force_override_native,
         simulated_connection_mode=req.simulated_connection_mode,
@@ -148,14 +163,12 @@ def _apply_connection_policy(
                         direct_hid_yield_games=prior_games,
                     )
             raise
-        arb = (
-            toggled["arbitration"]
-            if isinstance(toggled.get("arbitration"), dict)
-            else toggled
-        )
+        arb = toggled["arbitration"] if isinstance(toggled.get("arbitration"), dict) else toggled
     if req.auto_profile_enabled is not None:
         engine.set_auto_profile_enabled(req.auto_profile_enabled)
         arb = engine.get_snapshot()["arbitration"]
+    if req.direct_hid_yield_games is not None or req.toggle_direct_hid_game is not None:
+        _persist_yield_games(engine, arb)
     return arb
 
 
@@ -167,6 +180,8 @@ async def _handle_live_start(request: web.Request) -> web.Response:
         )
         if req.sink_mode == "usb_4ch" and engine.is_mock:
             raise ValueError("usb_4ch live haptics sink is unavailable in mock mode")
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            engine.get_auto_chains()
         status = await asyncio.to_thread(engine.start_live_haptics, sink_mode=req.sink_mode)
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
@@ -182,6 +197,8 @@ async def _handle_live_stop(request: web.Request) -> web.Response:
     except (ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     try:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            engine.get_auto_chains()
         status = await asyncio.to_thread(engine.stop_live_haptics)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)

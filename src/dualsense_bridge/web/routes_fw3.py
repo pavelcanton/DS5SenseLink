@@ -8,7 +8,10 @@ from typing import Annotated, Any
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
-from dualsense_bridge.audio.process_loopback import ProcessLoopbackUnsupportedError
+from dualsense_bridge.audio.process_loopback import (
+    ProcessLoopbackModeName,
+    ProcessLoopbackUnsupportedError,
+)
 from dualsense_bridge.core._runtime._trigger_rules import DisarmedR2Mode
 from dualsense_bridge.core.wiretap import VALID_WIRETAP_CHANNELS, WiretapChannel
 from dualsense_bridge.protocol.triggers import TRIGGER_PRESETS, UnsafeTriggerOpcodeError
@@ -101,8 +104,34 @@ class ProcessLoopbackRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     target_pid: StrictOptInt = Field(default=None, ge=1, le=0xFFFFFFFF)
-    include_tree: StrictBool = True
+    include_tree: StrictOptBool = None
+    mode: Annotated[
+        ProcessLoopbackModeName | None, BeforeValidator(strict_optional_str)
+    ] = None
     auto_follow: StrictOptBool = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_null_flags(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for key in ("include_tree", "mode", "auto_follow"):
+                if key in data and data[key] is None:
+                    raise ValueError(f"{key} must not be null")
+        return data
+
+    @model_validator(mode="after")
+    def _check_mode_consistency(self) -> ProcessLoopbackRequest:
+        if self.mode is not None and self.include_tree is not None:
+            want_tree = self.mode == "include_tree"
+            if self.include_tree != want_tree:
+                raise ValueError("Conflicting mode and include_tree values")
+        return self
+
+    @property
+    def effective_include_tree(self) -> bool:
+        if self.mode is not None:
+            return self.mode == "include_tree"
+        return True if self.include_tree is None else self.include_tree
 
 
 class TriggerDetentsConfigPatchRequest(BaseModel):
@@ -186,11 +215,17 @@ class ReactiveTriggersPatchRequest(BaseModel):
         return reject_null_fields(data)
 
 
+def _with_loopback_mode(status: dict[str, Any]) -> dict[str, Any]:
+    out = dict(status)
+    out.setdefault("mode", "include_tree" if out.get("include_tree", True) else "exclude_tree")
+    return out
+
+
 async def _handle_audio_processes(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         processes = await asyncio.to_thread(engine.list_audio_processes)
-        status = engine.get_process_loopback_status()
+        status = _with_loopback_mode(engine.get_process_loopback_status())
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(process_loopback=status, processes=processes)
@@ -200,15 +235,16 @@ async def _handle_process_loopback(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = ProcessLoopbackRequest.model_validate(await parse_json_object(request))
+        inc_tree = req.effective_include_tree
         if req.auto_follow is None:
             status = await asyncio.to_thread(
-                engine.configure_process_loopback, req.target_pid, include_tree=req.include_tree
+                engine.configure_process_loopback, req.target_pid, include_tree=inc_tree
             )
         else:
             status = await asyncio.to_thread(
                 engine.configure_process_loopback,
                 req.target_pid,
-                include_tree=req.include_tree,
+                include_tree=inc_tree,
                 auto_follow=req.auto_follow,
             )
     except (
@@ -217,7 +253,7 @@ async def _handle_process_loopback(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return compat_ok_json(process_loopback=status)
+    return compat_ok_json(process_loopback=_with_loopback_mode(status))
 
 
 async def _handle_trigger_detents_get(request: web.Request) -> web.Response:

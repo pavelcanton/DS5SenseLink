@@ -11,7 +11,9 @@ from typing import Annotated, Any, Literal
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
+import dualsense_bridge.web.routes_mods as _rm
 from dualsense_bridge import __version__
+from dualsense_bridge.core._runtime._easy_preset import PlaygroundSensation
 from dualsense_bridge.core.hardware_deck import DeckAction
 from dualsense_bridge.core.health_bench import ActuatorBenchStep
 from dualsense_bridge.core.led_effects import DynamicLightbarMode
@@ -38,6 +40,7 @@ from dualsense_bridge.web.http_utils import (
     require_empty_json_object,
     strict_optional_str,
     strict_str,
+    validate_catalog_id,
     validate_safe_text,
 )
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
@@ -513,8 +516,72 @@ async def _handle_bridge_pause(request: web.Request) -> web.Response:
     )
 
 
+class FeelPlaygroundRequest(BaseModel):
+    """Strict request for POST /api/easy/feel-playground (official opcodes only, 6s TTL)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sensation: Annotated[PlaygroundSensation, BeforeValidator(strict_str)]
+
+
+class GameYieldRequest(BaseModel):
+    """Strict request for POST /api/easy/games/{game_id}/yield."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictBool
+
+
+async def _handle_easy_feel_playground(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = FeelPlaygroundRequest.model_validate(await parse_json_object(request))
+        res = await asyncio.to_thread(
+            engine.get_easy_controller().run_feel_playground, req.sensation
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(**res)
+
+
+async def _handle_easy_game_yield(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        gid = validate_catalog_id(request.match_info.get("game_id", ""), field_name="game_id")
+        req = GameYieldRequest.model_validate(await parse_json_object(request))
+        snap = await asyncio.to_thread(engine.toggle_direct_hid_yield_game, gid, req.enabled)
+        await asyncio.to_thread(_rm.persist_direct_hid_yield_games, engine, snap)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
+    y_games = list(arb.get("direct_hid_yield_games", ())) if isinstance(arb, dict) else []
+    return compat_ok_json(game_id=gid, enabled=req.enabled, direct_hid_yield_games=y_games)
+
+
+async def _handle_easy_ignored_app_delete(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    raw_exe = request.match_info.get("exe", "").strip()
+    try:
+        remaining = await asyncio.to_thread(
+            engine.get_easy_prefs_store().remove_ignored_exe, raw_exe
+        )
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    for val in request.app.values():
+        unignore = getattr(val, "unignore", None)
+        if callable(unignore):
+            unignore(raw_exe)
+    return compat_ok_json(ignored_exes=list(remaining))
+
+
 def register_fw2_routes(app: web.Application) -> None:
-    """Attach Feature Wave 2 + Doctor export/action + Mock/Pause routes onto the aiohttp app."""
+    """Attach Feature Wave 2 + Doctor export/action + Mock/Pause + Easy sub-routes."""
     app.router.add_get("/api/hardware-deck", _handle_hardware_deck_get)
     app.router.add_post("/api/hardware-deck/config", _handle_hardware_deck_config)
     app.router.add_post("/api/hardware-deck/action", _handle_hardware_deck_action)
@@ -535,6 +602,9 @@ def register_fw2_routes(app: web.Application) -> None:
     app.router.add_post("/api/easy/mode", _handle_mock_mode)
     app.router.add_post("/api/bridge/pause", _handle_bridge_pause)
     app.router.add_post("/api/easy/pause", _handle_bridge_pause)
+    app.router.add_post("/api/easy/feel-playground", _handle_easy_feel_playground)
+    app.router.add_post("/api/easy/games/{game_id}/yield", _handle_easy_game_yield)
+    app.router.add_delete("/api/easy/ignored-apps/{exe}", _handle_easy_ignored_app_delete)
 
 
 __all__ = ["register_fw2_routes"]

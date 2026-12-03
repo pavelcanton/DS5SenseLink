@@ -8,7 +8,7 @@ import pathlib
 import re
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Annotated, Any, Literal
 
 from aiohttp import web
@@ -34,6 +34,7 @@ _DONGLE_UF2_FILENAME = "ds5-bridge-v0.8.0.uf2"
 _DONGLE_UF2_URL = "https://github.com/awalol/DS5Dongle/releases/tag/v0.8.0"
 _SCAN_DIR_ID_RE = re.compile(r"^dir_[0-9a-f]{16}\Z", re.ASCII)
 _SEMVER_RE = re.compile(r"^(\d+(?:\.\d+){0,3})$", re.ASCII)
+_REV_R_RE = re.compile(r"^r(\d+)$", re.ASCII | re.IGNORECASE)
 _VALID_LEARN_MODES: frozenset[str] = frozenset({"fps", "race", "story", "native_usb", "ignore"})
 LEARN_MODE_SPECS: dict[str, tuple[str, str, bool, str]] = {
     "fps": ("fps_shooter", "profile", False, "Shooter"),
@@ -59,11 +60,10 @@ _PERKS_BY_MODE: dict[str, tuple[str, ...]] = {
 
 
 def _is_safe_exe_basename(name: str) -> bool:
-    bad = "/" in name or "\\" in name or ":" in name or ".." in name
-    return (
-        5 <= len(name) <= 132 and not bad and bool(_SAFE_EXE_NAME_RE.match(name))
-        and not _mc.is_windows_reserved_name(name)
-    )
+    bad = any(c in name for c in ("/", "\\", ":", ".."))
+    return 5 <= len(name) <= 132 and not bad and bool(
+        _SAFE_EXE_NAME_RE.match(name)
+    ) and not _mc.is_windows_reserved_name(name)
 
 class UnknownGameTracker:
     """Thread-safe Zero-PII tracker for foreground unlisted executables (> 5s)."""
@@ -72,13 +72,15 @@ class UnknownGameTracker:
         self._exe: str | None = None
         self._since: float = 0.0
     def observe(
-        self, fg_exe: str | None, active_game_id: str | None, *, now: float | None = None
+        self, fg_exe: str | None, active_game_id: str | None, *, now: float | None = None,
+        extra_ignored: Collection[str] = (),
     ) -> _ObjDict | None:
         ts = time.monotonic() if now is None else now
         low = fg_exe.strip().lower() if isinstance(fg_exe, str) else ""
+        ext = {str(e).strip().lower() for e in extra_ignored} if extra_ignored else frozenset()
         with self._lock:
             if active_game_id or not _is_safe_exe_basename(low) or low in (
-                IGNORED_NON_GAME_EXES | self._ignored
+                IGNORED_NON_GAME_EXES | self._ignored | ext
             ):
                 self._exe = None
                 return None
@@ -96,33 +98,34 @@ class UnknownGameTracker:
                 self._ignored.add(low)
             if self._exe == low:
                 self._exe = None
+    def unignore(self, exe_name: str) -> None:
+        low = exe_name.strip().lower()
+        with self._lock:
+            self._ignored.clear() if low == "*" else self._ignored.discard(low)
 
 def _val_preset_opt(val: Any) -> str | None:
     cleaned = _hu.strict_optional_str(val, field_name="preset")
     if cleaned is not None and cleaned not in _ep.EASY_PRESET_ORDER:
         raise ValueError(f"preset must be one of {', '.join(_ep.EASY_PRESET_ORDER)}")
     return cleaned
-
 def _val_learn_mode_opt(val: Any) -> str | None:
     cleaned = _hu.strict_optional_str(val, field_name="mode")
     if cleaned is not None and cleaned not in _VALID_LEARN_MODES:
         raise ValueError(f"mode must be one of {', '.join(sorted(_VALID_LEARN_MODES))}")
     return cleaned
-
 def _val_exe_name(val: Any) -> str:
     cleaned = _hu.validate_safe_text(val, field_name="exe_name", min_len=5, max_len=132,
                                      require_non_blank=True).strip()
     if not _is_safe_exe_basename(cleaned):
         raise ValueError("exe_name must be a valid .exe basename")
     return cleaned
-
 def _val_game_id(val: Any) -> str:
     return _hu.validate_catalog_id(val, field_name="game_id")
-
 def _val_mod_id(val: Any) -> str:
-    return _mc.sanitize_mod_id(_hu.validate_safe_text(val, field_name="mod_id", min_len=1,
-                                                      max_len=64, require_non_blank=True))
-
+    return _mc.sanitize_mod_id(
+        _hu.validate_safe_text(val, field_name="mod_id", min_len=1, max_len=64,
+                               require_non_blank=True)
+    )
 def _val_scan_path(val: Any) -> str:
     s = _hu.validate_safe_text(val, field_name="path", min_len=1, max_len=512,
                                require_non_blank=True).strip()
@@ -133,21 +136,21 @@ def _val_scan_path(val: Any) -> str:
     ):
         raise ValueError("Invalid scan directory path")
     return s
-
 def _val_scan_dir_id_opt(val: Any) -> str | None:
-    cleaned = _hu.validate_safe_optional_text(val, field_name="id", require_non_blank=True,
-                                              max_len=32)
-    if cleaned is not None and not _SCAN_DIR_ID_RE.match(cleaned):
+    s = _hu.validate_safe_optional_text(val, field_name="id", require_non_blank=True, max_len=32)
+    if s is not None and not _SCAN_DIR_ID_RE.match(s):
         raise ValueError("Invalid scan directory id")
-    return cleaned
-
+    return s
+def _val_title_opt(v: Any) -> str | None:
+    return _hu.validate_safe_optional_text(
+        v, field_name="title", require_non_blank=True, max_len=120
+    )
 class _StrictModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     @model_validator(mode="before")
     @classmethod
     def _no_nulls(cls, data: Any) -> Any:
         return _hu.reject_null_fields(data)
-
 class EasyPresetRequest(_StrictModel):
     preset: Annotated[_ep.EasyPresetId | None, BeforeValidator(_val_preset_opt)] = None
     trigger_strength: _hu.StrictOptInt = Field(default=None, ge=0, le=100)
@@ -165,11 +168,6 @@ class EasyPresetRequest(_StrictModel):
         if all(v is None for v in vals):
             raise ValueError("At least one preset field must be provided")
         return self
-
-def _val_title_opt(v: Any) -> str | None:
-    return _hu.validate_safe_optional_text(v, field_name="title", require_non_blank=True,
-                                           max_len=120)
-
 class LearnGameRequest(_StrictModel):
     exe_name: Annotated[str, BeforeValidator(_val_exe_name)]
     mode: Annotated[LearnMode | None, BeforeValidator(_val_learn_mode_opt)] = None
@@ -185,11 +183,8 @@ class LearnGameRequest(_StrictModel):
     @property
     def resolved_mode(self) -> LearnMode:
         return self.mode if self.mode is not None else (self.choice or "ignore")
-
-
 class DismissModHintRequest(_StrictModel):
     game_id: Annotated[str, BeforeValidator(_val_game_id)]
-
 class AutostartRequest(_StrictModel):
     enabled: _hu.StrictBool
     port: _hu.StrictOptInt = Field(default=None, ge=1, le=65535)
@@ -198,10 +193,8 @@ class AutostartRequest(_StrictModel):
         if self.port == _FORBIDDEN_PORT:
             raise ValueError("Port 3240 is reserved for local USB/IP")
         return self
-
 class ScanDirAddRequest(_StrictModel):
     path: Annotated[str, BeforeValidator(_val_scan_path)]
-
 class ScanDirDeleteRequest(_StrictModel):
     id: Annotated[str | None, BeforeValidator(_val_scan_dir_id_opt)] = None
     path: Annotated[
@@ -212,7 +205,6 @@ class ScanDirDeleteRequest(_StrictModel):
         if (self.id is None) == (self.path is None):
             raise ValueError("Provide exactly one of 'id' or 'path'")
         return self
-
 class SmartModInstallRequest(_StrictModel):
     game_id: Annotated[str, BeforeValidator(_val_game_id)]
     mod_id: Annotated[str, BeforeValidator(_val_mod_id)]
@@ -221,41 +213,31 @@ class SmartModInstallRequest(_StrictModel):
 def scan_dir_id(raw_dir: str) -> str:
     norm = os.path.normcase(os.path.normpath(raw_dir)).rstrip("\\/")
     return "dir_" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
-
 def public_scan_dir(raw_dir: str) -> dict[str, str]:
     return {"id": scan_dir_id(raw_dir), "label": pathlib.Path(raw_dir).name.strip() or "Games"}
-
 def dsx_is_running(app: web.Application) -> bool:
     return any(isinstance(v, DsxUdpServer) and v.is_running for v in app.values())
-
 _GUIDE_KEYS: tuple[str, ...] = (
     "recommended", "recommended_label", "role", "summary_ru", "what_it_adds",
     "community_review", "connection_req", "pair_with", "requires", "prerequisites_ru", "notes",
 )
-
 def lookup_mod_safe(cat: _mc.ModCatalog, mid: str) -> _mc.ModCatalogEntry | None:
     try:
         return cat.get(mid)
     except (KeyError, ValueError):
         return None
-
-def mod_ui_tier(entry: _mc.ModCatalogEntry) -> str:
-    auto = entry.tier == "github_release" and not entry.requires_manual_exec
-    if auto and entry.asset_type.lower() == "zip":
+def mod_ui_tier(e: _mc.ModCatalogEntry) -> str:
+    if e.tier == "github_release" and not e.requires_manual_exec and e.asset_type.lower() == "zip":
         return "tier1_auto"
-    return "tier2_nexus" if entry.tier == "nexusmods" else "tier2_manual"
-
+    return "tier2_nexus" if e.tier == "nexusmods" else "tier2_manual"
 def mod_perks(entry: _mc.ModCatalogEntry) -> list[str]:
     if entry.what_it_adds:
         return list(entry.what_it_adds[:3])
     if entry.role == "performance_fix":
         return ["снижает просадки FPS", "стабильная вибрация без отвалов"]
     return list(_PERKS_BY_MODE.get(entry.bridge_mode, ("адаптивные курки", "вибрация DualSense")))
-
 def _smart_mod_sort_key(m: _mc.ModCatalogEntry) -> tuple[bool, bool, str]:
     return (m.role == "loader_dependency", not m.recommended, m.name.lower())
-
-
 def _mod_guide_fields(m: _mc.ModCatalogEntry | None) -> dict[str, object]:
     if m is None:
         lists = ("what_it_adds", "pair_with", "requires", "prerequisites_ru")
@@ -264,28 +246,43 @@ def _mod_guide_fields(m: _mc.ModCatalogEntry | None) -> dict[str, object]:
         )) for k in _GUIDE_KEYS}
     pub = m.to_public_dict()
     return {k: pub[k] for k in _GUIDE_KEYS}
-
+def _norm_ver_token(raw: str) -> str:
+    tok = raw.strip().rsplit("/", 1)[-1].strip() if "/" in raw else raw.strip()
+    return tok.lstrip("vV")
 def is_update_available(current_ver: str, latest_ver: str) -> bool:
-    cur, lat = current_ver.strip().lstrip("vV"), latest_ver.strip().lstrip("vV")
+    cur, lat = _norm_ver_token(current_ver), _norm_ver_token(latest_ver)
     if not cur or not lat or lat.lower() in ("latest", "nexusmods") or cur.lower() == lat.lower():
         return False
+    cr, lr = _REV_R_RE.match(cur), _REV_R_RE.match(lat)
+    if cr and lr:
+        return int(lr.group(1)) > int(cr.group(1))
     cm, lm = _SEMVER_RE.match(cur), _SEMVER_RE.match(lat)
     if cm and lm:
-        return tuple(int(x) for x in lm.group(1).split(".")) > tuple(
-            int(x) for x in cm.group(1).split(".")
-        )
+        ct, lt = [int(x) for x in cm.group(1).split(".")], [int(x) for x in lm.group(1).split(".")]
+        w = max(len(ct), len(lt))
+        return tuple(lt + [0] * (w - len(lt))) > tuple(ct + [0] * (w - len(ct)))
     return True
-
 def build_easy_payload(engine: Any, easy_ctrl: _ep.EasyPresetController) -> dict[str, object]:
     st = easy_ctrl.get_status()
     deck_cfg = engine.get_hardware_deck_status().get("config", {})
     chords = bool(deck_cfg.get("chords_enabled", False)) if isinstance(deck_cfg, Mapping) else False
+    snap = engine.get_snapshot() if callable(getattr(engine, "get_snapshot", None)) else {}
+    arb = snap.get("arbitration", {}) if isinstance(snap, Mapping) else {}
+    live_auto = (
+        bool(arb["auto_profile_enabled"])
+        if isinstance(arb, Mapping) and "auto_profile_enabled" in arb else bool(st["auto_adapt"])
+    )
+    src = str(arb.get("active_source", "")) if isinstance(arb, Mapping) else ""
+    lbl = str(arb.get("label", "") or "") if isinstance(arb, Mapping) else ""
     return {
         "preset": st["preset"], "trigger_strength": st["trigger_strength_pct"],
-        "haptics_strength": st["haptics_strength_pct"], "auto_profile_enabled": st["auto_adapt"],
-        "trigger_strength_pct": st["trigger_strength_pct"], "auto_adapt": st["auto_adapt"],
+        "haptics_strength": st["haptics_strength_pct"], "auto_profile_enabled": live_auto,
+        "trigger_strength_pct": st["trigger_strength_pct"], "auto_adapt": live_auto,
         "haptics_strength_pct": st["haptics_strength_pct"], "chords_enabled": chords,
         "r2_deferred": st["r2_deferred"],
+        "custom_pro_override": src == "MANUAL_LAB" and not lbl.startswith("easy:"),
+        "restored_preset": st.get("restored_preset"),
+        "playground_active": st.get("playground_active"),
     }
 
 def _enrich_conflict_row(row: _ObjDict, catalog: Sequence[GameMetadata]) -> _ObjDict:
@@ -352,22 +349,24 @@ def format_mod_suggestion(
         **_mod_guide_fields(primary), "mods": [item for _, item in rows],
     }
 
-def build_dongle_payload(cat: _mc.ModCatalog) -> dict[str, object]:
+def build_dongle_payload(
+    cat: _mc.ModCatalog, *, telemetry: Mapping[str, object] | None = None
+) -> dict[str, object]:
     out = probe_ds5_dongle_status().to_public_dict()
     out["uf2_filename"], out["checked_at"] = _DONGLE_UF2_FILENAME, round(time.time(), 3)
-    dongle_entry = lookup_mod_safe(cat, "awalol_ds5dongle")
-    out["uf2_url"] = dongle_entry.page_url if dongle_entry is not None else _DONGLE_UF2_URL
-    if dongle_entry is not None and dongle_entry.pinned_sha256:
-        out["uf2_sha256"] = dongle_entry.pinned_sha256
+    de = lookup_mod_safe(cat, "awalol_ds5dongle")
+    out["uf2_url"] = de.page_url if de is not None else _DONGLE_UF2_URL
+    if de is not None and de.pinned_sha256:
+        out["uf2_sha256"] = de.pinned_sha256
+    if telemetry is not None:
+        out["telemetry"] = dict(telemetry)
     return out
-
-def _recommended_preset(passthrough_mode: str, profile_id: str) -> _ep.EasyPresetId:
-    if passthrough_mode == "telemetry":
+def _recommended_preset(pt_mode: str, profile_id: str) -> _ep.EasyPresetId:
+    if pt_mode == "telemetry":
         return "race"
-    if passthrough_mode in ("native_usb_yield", "direct_hid_mod_yield", "dsu"):
+    if pt_mode in ("native_usb_yield", "direct_hid_mod_yield", "dsu"):
         return "auto"
     return _PRESET_BY_PROFILE.get(profile_id, "auto")
-
 def _steam_conflict_app_ids(catalog: Sequence[GameMetadata]) -> set[int]:
     item = audit_steam_input_conflicts(
         WindowsConflictProbe().find_steam_root(), catalog_games=catalog
@@ -377,7 +376,6 @@ def _steam_conflict_app_ids(catalog: Sequence[GameMetadata]) -> set[int]:
         r["steam_app_id"] for r in rows
         if isinstance(r, Mapping) and isinstance(r.get("steam_app_id"), int)
     } if isinstance(rows, list) else set()
-
 def _format_smart_mod(
     m: _mc.ModCatalogEntry, rec: Mapping[str, object] | None, hs: ModHealthStatus | None,
     staged_ids: set[str],
@@ -391,10 +389,12 @@ def _format_smart_mod(
         "page_url": m.page_url, "perks": mod_perks(m), "installed": rec is not None,
         "staged": m.id in staged_ids, "healthy": hs.healthy if hs else True,
         "missing_files_count": hs.missing_files_count if hs else 0,
+        "backup_intact": hs.backup_intact if hs else True,
+        "needs_game_verify": hs.needs_game_verify if hs else False,
+        "can_auto_repair": hs.can_auto_repair if hs else False, "story_only": m.story_only,
         "update_available": is_update_available(cur_v, m.version) if rec else False,
         **_mod_guide_fields(m),
     }
-
 def _smart_mods_for(
     game_id: str, cat: _mc.ModCatalog, inst_map: Mapping[str, Mapping[str, object]],
     hmap: Mapping[str, ModHealthStatus], staged_ids: set[str],
@@ -404,8 +404,14 @@ def _smart_mods_for(
         key=_smart_mod_sort_key,
     )
     return [_format_smart_mod(m, inst_map.get(m.id), hmap.get(m.id), staged_ids) for m in entries]
-
-def _manual_user_game_row(row: Mapping[str, object], mods: list[_ObjDict]) -> _ObjDict:
+def _game_yield_flags(gid: str, pt_mode: str, mods: list[_ObjDict], y_set: set[str]) -> _ObjDict:
+    rec = pt_mode == "direct_hid_mod_yield" or any(
+        m.get("bridge_mode") == "direct_hid_yield" for m in mods
+    )
+    return {"direct_hid_yield_enabled": gid in y_set, "recommends_direct_hid_yield": rec}
+def _manual_user_game_row(
+    row: Mapping[str, object], mods: list[_ObjDict], y_set: set[str]
+) -> _ObjDict:
     gid, title = str(row.get("id", "")), str(row.get("title", row.get("id", "")))
     exes, rec_mods = row.get("exe_names"), row.get("recommended_mods")
     exe_name = str(exes[0]) if isinstance(exes, list) and exes else None
@@ -418,9 +424,8 @@ def _manual_user_game_row(row: Mapping[str, object], mods: list[_ObjDict]) -> _O
         "category": str(row.get("category", "Custom")),
         "recommended_mods": list(rec_mods) if isinstance(rec_mods, list) else [],
         "recommended_preset": _recommended_preset(pt_mode, prof_id),
-        "steam_input_conflict": False, "mods": mods,
+        "steam_input_conflict": False, "mods": mods, **_game_yield_flags(gid, pt_mode, mods, y_set),
     }
-
 def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDict], int]:
     mgr, inst = app[APP_CATALOG_MANAGER_KEY], app[_rm.APP_MOD_INSTALLER_KEY]
     cat, dl = app[_rm.APP_MOD_CATALOG_KEY], app[_rm.APP_MOD_DOWNLOADER_KEY]
@@ -431,20 +436,21 @@ def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDic
     staged_ids = {str(r["mod_id"]) for r in dl.list_staged() if r.get("mod_id")}
     arb = engine.get_snapshot().get("arbitration", {})
     y_games = arb.get("direct_hid_yield_games", []) if isinstance(arb, Mapping) else []
+    y_set = {str(x) for x in y_games}
     hmap = {s.mod_id: s for s in inst.verify_installed_health(
         catalog=cat, direct_hid_yield_games=y_games, dsx_udp_running=dsx_is_running(app)
     )}
     user_rows = [r for r in mgr.list_games_dicts() if r.get("source") == "user" and r.get("id")]
     user_ids = {str(r["id"]) for r in user_rows}
-    out: list[_ObjDict] = []
-    seen_ids: set[str] = set()
+    out, seen_ids = [], set[str]()
     for g in installed:
         seen_ids.add(g.game_id)
+        mods = _smart_mods_for(g.game_id, cat, inst_map, hmap, staged_ids)
         item: _ObjDict = {
             **g.to_public_dict(), "profile_id": g.profile_id,
             "recommended_preset": _recommended_preset(g.passthrough_mode, g.profile_id),
             "steam_input_conflict": bool(g.steam_app_id and g.steam_app_id in steam_bad),
-            "mods": _smart_mods_for(g.game_id, cat, inst_map, hmap, staged_ids),
+            "mods": mods, **_game_yield_flags(g.game_id, g.passthrough_mode, mods, y_set),
         }
         if g.game_id in user_ids:
             item["source"] = "user"
@@ -453,7 +459,7 @@ def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDic
         gid = str(row["id"])
         if gid not in seen_ids:
             out.append(_manual_user_game_row(
-                row, _smart_mods_for(gid, cat, inst_map, hmap, staged_ids)
+                row, _smart_mods_for(gid, cat, inst_map, hmap, staged_ids), y_set
             ))
     return out, len(scan_dirs)
 
