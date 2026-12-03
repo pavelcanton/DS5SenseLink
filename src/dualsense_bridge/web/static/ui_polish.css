@@ -301,23 +301,27 @@
   html[data-theme="light"] {
     --focus-halo: rgba(255, 255, 255, 0.96);
   }
-  html[data-theme="light"] .btn-ghost {
+  html[data-theme="light"] .btn-ghost:not([data-state="done"]):not(:disabled) {
     background: transparent;
     color: #004bb5;
     border-color: transparent;
+    box-shadow: none;
   }
-  html[data-theme="light"] .btn-ghost:hover:not(:disabled) {
+  html[data-theme="light"] .btn-ghost:hover:not(:disabled):not([data-state="done"]) {
     background: #dceafe;
     border-color: #2563eb;
+    filter: none;
   }
-  html[data-theme="light"] .btn-danger-outline {
+  html[data-theme="light"] .btn-danger-outline:not([data-state="done"]):not(:disabled) {
     background: #fef2f2;
     color: #991b1b;
     border-color: #dc2626;
+    box-shadow: none;
   }
-  html[data-theme="light"] .btn-danger-outline:hover:not(:disabled) {
+  html[data-theme="light"] .btn-danger-outline:hover:not(:disabled):not([data-state="done"]) {
     background: #fee2e2;
     border-color: #991b1b;
+    filter: none;
   }
   html[data-theme="light"] .btn[data-state="done"] {
     background: linear-gradient(180deg, #047857 0%, #065f46 100%);

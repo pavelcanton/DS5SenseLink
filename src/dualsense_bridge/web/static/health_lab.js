@@ -117,7 +117,7 @@
 
   function drawStickCanvas(force = false) {
     const canvas = $("health-stick-canvas");
-    if (!canvas) return;
+    if (!canvas || canvas.offsetParent === null || (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple")) return;
     const doctorTab = $("tab-doctor");
     if (!force && doctorTab && doctorTab.hidden) return;
     const sticks = (lastHealth && (lastHealth.sticks || (lastHealth.metrics && lastHealth.metrics.sticks))) || {};
@@ -467,6 +467,7 @@
     window.addEventListener("dsb:snapshot", handleSnapshot);
     window.addEventListener("dsb:tab-change", handleTabChange);
     window.addEventListener("dsb:theme-change", () => { lastCanvasKey = ""; drawStickCanvas(); });
+    window.addEventListener("dsb:ui-mode-change", (e) => { if (e && e.detail && e.detail.mode === "pro") { lastCanvasKey = ""; drawStickCanvas(); } });
     if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   });
 })();

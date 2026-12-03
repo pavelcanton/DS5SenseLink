@@ -128,7 +128,8 @@
 
   function drawPainterCanvas(force = false) {
     const canvas = $("painter-canvas");
-    if (!canvas) return;
+    if (!canvas || canvas.offsetParent === null) return;
+    if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple") return;
     const fc = window.DSB && typeof window.DSB.isForcedColors === "function" ? window.DSB.isForcedColors() : false;
     const theme = (document.documentElement && document.documentElement.getAttribute("data-theme")) || "dark";
     const applied = activeSide === "left" ? liveCurves.left : liveCurves.right;
@@ -746,6 +747,10 @@
   window.addEventListener("dsb:theme-change", () => {
     const p = $("tab-triggers");
     if (!p || !p.hidden) drawPainterCanvas(true);
+  });
+  window.addEventListener("dsb:ui-mode-change", (evt) => {
+    const p = $("tab-triggers");
+    if (evt && evt.detail && evt.detail.mode === "pro" && (!p || !p.hidden)) drawPainterCanvas(true);
   });
 
   window.addEventListener("DOMContentLoaded", () => {

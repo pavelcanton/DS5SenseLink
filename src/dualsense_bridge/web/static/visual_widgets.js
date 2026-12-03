@@ -113,7 +113,11 @@
       activeConfirmResolve = null;
       prev(false);
     }
-    const returnTo = document.activeElement;
+    const activeEl = document.activeElement;
+    const returnTo = opts.triggerEl
+      || (activeEl && activeEl !== document.body && activeEl !== document.documentElement ? activeEl : null)
+      || (window.DSB && window.DSB._lastActionBtn)
+      || null;
     const tEl = $("dsb-confirm-title");
     const bEl = $("dsb-confirm-body");
     const okBtn = $("dsb-confirm-ok");
@@ -133,14 +137,28 @@
         if (settled) return;
         settled = true;
         activeConfirmResolve = null;
+        if (returnTo && window.DSB) window.DSB._pendingFocusReturn = returnTo;
         if (dlg.open && typeof dlg.close === "function") dlg.close();
         cleanup();
-        restoreVisibleFocus(returnTo);
+        if (returnTo && !returnTo.disabled) {
+          restoreVisibleFocus(returnTo);
+          if (window.DSB && window.DSB._pendingFocusReturn === returnTo) window.DSB._pendingFocusReturn = null;
+        } else if (returnTo && !accepted) {
+          setTimeout(() => {
+            if (!returnTo.disabled && returnTo.isConnected !== false && (!document.activeElement || document.activeElement === document.body || dlg.contains(document.activeElement))) {
+              restoreVisibleFocus(returnTo);
+            }
+            if (window.DSB && window.DSB._pendingFocusReturn === returnTo) window.DSB._pendingFocusReturn = null;
+          }, 0);
+        }
         resolve(accepted);
       };
       const onOk = () => finish(true);
       const onCancel = () => finish(false);
-      const onNativeClose = () => finish(false);
+      const onNativeClose = (e) => {
+        if (e && e.type === "cancel" && typeof e.preventDefault === "function") e.preventDefault();
+        finish(false);
+      };
       const onPointerDown = (e) => {
         if (e.target !== dlg || typeof dlg.getBoundingClientRect !== "function") return;
         const r = dlg.getBoundingClientRect();
@@ -229,8 +247,9 @@
 
   function updateFeelSparklines(strengthPct) {
     const scale = Math.max(0, Math.min(1, finiteNum(strengthPct, 80) / 100));
-    for (let i = 0; i < sparklineRefs.length; i += 1) {
+    for (let i = sparklineRefs.length - 1; i >= 0; i -= 1) {
       const item = sparklineRefs[i];
+      if (!item.lLine || item.lLine.isConnected === false) { sparklineRefs.splice(i, 1); continue; }
       const spec = PRESET_CURVES[item.presetId] || PRESET_CURVES.auto;
       item.lLine.setAttribute("points", curveToPoints(spec.l, scale));
       item.rLine.setAttribute("points", curveToPoints(spec.r, scale));
@@ -279,8 +298,9 @@
 
   function isAudioTabVisible() {
     if (document.hidden) return false;
+    if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple") return false;
     const tab = $("tab-audio");
-    return Boolean(tab && !tab.hidden);
+    return Boolean(tab && !tab.hidden && tab.offsetParent !== null);
   }
 
   function getScopePalette(canvas) {
@@ -295,7 +315,7 @@
 
   function drawVcmScope() {
     const canvas = $("vcm-scope-canvas");
-    if (!canvas || !isAudioTabVisible()) return;
+    if (!canvas || canvas.offsetParent === null || !isAudioTabVisible()) return;
     const w = 460; const h = 96;
     const ctx = syncScopeCtx(canvas, w, h);
     if (!ctx) return;
@@ -349,7 +369,7 @@
 
   function drawA2tScope() {
     const canvas = $("a2t-scope-canvas");
-    if (!canvas || !isAudioTabVisible()) return;
+    if (!canvas || canvas.offsetParent === null || !isAudioTabVisible()) return;
     const w = 460; const h = 78;
     const ctx = syncScopeCtx(canvas, w, h);
     if (!ctx) return;
@@ -473,11 +493,11 @@
   }
 
   function buildObsUrlBuilder() {
-    const layout = makeOptSelect("obs-b-layout", "Макет (layout)", [["full", "Полный (full)"], ["compact", "Компактный (compact)"], ["minimal", "Минимальный (minimal)"], ["bar", "Полоса (bar)"]], "compact");
-    const theme = makeOptSelect("obs-b-theme", "Тема (theme)", [["dark", "Тёмная (dark)"], ["light", "Светлая (light)"], ["esports", "Киберспорт (esports)"], ["chroma", "Хромакей #00B140 (chroma)"]], "dark");
+    const layout = makeOptSelect("obs-b-layout", "Макет (layout)", [["full", "Полный (full)"], ["compact", "Компактный (compact)"], ["minimal", "Минимальный (minimal)"], ["bar", "Полоса (bar)"], ["strip", "Лента (strip)"]], "compact");
+    const theme = makeOptSelect("obs-b-theme", "Тема (theme)", [["dark", "Тёмная (dark)"], ["light", "Светлая (light)"], ["glass", "Стекло (glass)"], ["minimal", "Минимал (minimal)"], ["esports", "Киберспорт (esports)"], ["chroma", "Хромакей #00B140 (chroma)"]], "dark");
     const blur = makeOptSelect("obs-b-blur", "Размытие (blur)", [["1", "Вкл (blur=1)"], ["0", "Выкл — 0 GPU-лагов (blur=0)"]], "0");
-    const opacity = makeOptSelect("obs-b-opacity", "Прозрачность", [["0", "0%"], ["50", "50%"], ["75", "75%"], ["90", "90% (по умолч.)"], ["100", "100%"]], "90");
-    const scale = makeOptSelect("obs-b-scale", "Масштаб (scale)", [["75", "75%"], ["100", "100%"], ["125", "125%"], ["150", "150%"]], "100");
+    const opacity = makeOptSelect("obs-b-opacity", "Прозрачность", [["0", "0%"], ["25", "25%"], ["50", "50%"], ["75", "75%"], ["90", "90% (по умолч.)"], ["100", "100%"]], "90");
+    const scale = makeOptSelect("obs-b-scale", "Масштаб (scale)", [["75", "75%"], ["85", "85%"], ["100", "100%"], ["115", "115%"], ["125", "125%"], ["150", "150%"]], "100");
     const hideOff = makeOptSelect("obs-b-hideoff", "Скрывать оффлайн", [["0", "Показывать OFFLINE"], ["1", "Скрывать при отключении"]], "1");
     const lang = makeOptSelect("obs-b-lang", "Язык HUD", [["ru", "Русский (ru)"], ["en", "English (en)"]], "ru");
     const urlOut = el("input", { id: "obs-url-output", type: "text", readOnly: true, "aria-label": "Готовый URL для OBS Browser Source", value: "" });
@@ -592,9 +612,10 @@
     ]);
     const kids = [head, el("p", { textContent: item.summary || "" })];
     if (item.recommendation) kids.push(el("p", { textContent: `Рекомендация: ${item.recommendation}` }));
-    const mapped = item.action_id
-      ? { action: item.action_id, label: item.action_label || "Исправить" }
-      : (safeLevel !== "ok" ? DOCTOR_CODE_ACTIONS[item.code] : null);
+    const actionableLevel = safeLevel === "warn" || safeLevel === "error";
+    const mapped = actionableLevel
+      ? (item.action_id ? { action: item.action_id, label: item.action_label || "Исправить" } : DOCTOR_CODE_ACTIONS[item.code])
+      : null;
     const steamAppId = resolveDoctorSteamAppId(item);
     const canRun = Boolean(mapped && mapped.action && (mapped.action !== "open_steam_game_properties" || steamAppId));
     if (canRun) {
@@ -695,7 +716,7 @@
       if (orig === "builtin_override") {
         const btnReset = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "Сбросить" });
         btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, async () => {
-          if (!(await confirmDialog({ title: "Сбросить профиль?", body: `Восстановить заводские параметры для «${prof.name}»?`, okLabel: "Сбросить", danger: true }))) return;
+          if (!(await confirmDialog({ title: "Сбросить профиль?", body: `Восстановить заводские параметры для «${prof.name}»?`, okLabel: "Сбросить", danger: true, triggerEl: btnReset }))) return;
           await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/reset`, "POST", {});
           if (typeof onReload === "function") await onReload(true);
           window.DSB.showAlert(`Профиль «${prof.name}» восстановлен по умолчанию.`);
@@ -704,7 +725,7 @@
       } else if (orig === "custom") {
         const btnDel = el("button", { type: "button", className: "btn btn-danger btn-xs", textContent: "Удалить" });
         btnDel.addEventListener("click", window.DSB.safeButtonAction(btnDel, async () => {
-          if (!(await confirmDialog({ title: "Удалить профиль?", body: `Удалить пользовательский профиль «${prof.name}»?`, okLabel: "Удалить", danger: true }))) return;
+          if (!(await confirmDialog({ title: "Удалить профиль?", body: `Удалить пользовательский профиль «${prof.name}»?`, okLabel: "Удалить", danger: true, triggerEl: btnDel }))) return;
           await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}`, "DELETE");
           if (typeof onReload === "function") await onReload(true);
           window.DSB.showAlert(`Профиль «${prof.name}» удалён.`);
@@ -754,6 +775,9 @@
     if (evt && evt.detail && evt.detail.tab === "audio") redrawAudioScopes();
   });
   window.addEventListener("dsb:theme-change", redrawAudioScopes);
+  window.addEventListener("dsb:ui-mode-change", (evt) => {
+    if (evt && evt.detail && evt.detail.mode === "pro") redrawAudioScopes();
+  });
 
   window.DSB_WIDGETS = {
     registerEscapeLayer, handleGlobalEscape, confirmDialog, armInlineConfirm,

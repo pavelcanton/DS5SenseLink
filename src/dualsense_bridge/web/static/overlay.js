@@ -10,15 +10,19 @@
   const SCALE_BUCKETS = [75, 85, 100, 115, 125, 150];
   const LABELS = {
     en: {
-      offline: "OFFLINE", reconnecting: "RECONNECTING", bat: "BAT",
+      offline: "OFFLINE", reconnecting: "RECONNECTING", bat: "BAT", batErr: "BAT ERR",
       paused: "PAUSED", idle: "IDLE", yield: "YIELD",
       triggers: "TRIGGERS L2 / R2", haptics: "VCM HAPTICS", gyro: "GYRO / TILT",
     },
     ru: {
-      offline: "ОЖИДАНИЕ", reconnecting: "ПОДКЛЮЧЕНИЕ", bat: "ЗАРЯД",
+      offline: "ОЖИДАНИЕ", reconnecting: "ПОДКЛЮЧЕНИЕ", bat: "ЗАРЯД", batErr: "ЗАРЯД ОШ.",
       paused: "ПАУЗА", idle: "ПОКОЙ", yield: "УСТУПКА",
       triggers: "КУРКИ L2 / R2", haptics: "VCM ХАПТИКА", gyro: "ГИРОСКОП",
     },
+  };
+  const MOTOR_STATUS_RU = {
+    idle: "ожидание", standby: "готов", resisting: "упор", vibrating: "вибрация",
+    weapon_ready: "взвод", weapon_wall: "барьер", weapon_fired: "выстрел", active: "активен",
   };
   const WS_BASE_BACKOFF_MS = 500;
   const WS_MAX_BACKOFF_MS = 15000;
@@ -301,10 +305,18 @@
     return a * (1 - t) + b * t;
   }
 
+  function isCanvasHidden(canvas) {
+    if (!canvas) return true;
+    if (typeof canvas.closest === "function" && canvas.closest(".hidden")) return true;
+    if (canvas.offsetParent === null) return true;
+    if (typeof canvas.getClientRects === "function" && canvas.getClientRects().length === 0) return true;
+    return false;
+  }
+
   function drawTriggerCurves(leftCurve, rightCurve, l2Val, r2Val) {
     lastTrigArgs = [leftCurve, rightCurve, l2Val, r2Val];
     const canvas = $("ov-trig-canvas");
-    if (!canvas || (typeof canvas.closest === "function" && canvas.closest(".hidden"))) return;
+    if (isCanvasHidden(canvas)) return;
     const lNorm = Array.isArray(leftCurve) && leftCurve.length === 10
       ? leftCurve.map((v) => Math.max(0, Math.min(1, safeNum(v, 0)))) : null;
     const rNorm = Array.isArray(rightCurve) && rightCurve.length === 10
@@ -389,7 +401,7 @@
   function drawGyroDot(gyro, accel) {
     lastGyroArgs = [gyro, accel];
     const canvas = $("ov-gyro-canvas");
-    if (!canvas || (typeof canvas.closest === "function" && canvas.closest(".hidden"))) return;
+    if (isCanvasHidden(canvas)) return;
     const g = Array.isArray(gyro) && gyro.length >= 3 ? [safeNum(gyro[0]), safeNum(gyro[1]), safeNum(gyro[2])] : [0, 0, 0];
     const a = Array.isArray(accel) && accel.length >= 3 ? [safeNum(accel[0]), safeNum(accel[1]), safeNum(accel[2])] : [0, 0, 0];
     const forcedColors = Boolean(mqForced && mqForced.matches);
@@ -469,7 +481,7 @@
       setText(el, Number.isFinite(pct) ? `${batLbl} ${Math.round(pct)}% ⚡` : `${batLbl} ⚡`);
       setClass(el, "hud-pill pill-accent");
     } else if (st === "error") {
-      setText(el, `${batLbl} ERR`);
+      setText(el, txt("batErr"));
       setClass(el, "hud-pill pill-warn");
     } else if (st === "unknown" || !Number.isFinite(pct)) {
       setText(el, `${batLbl} —`);
@@ -547,7 +559,9 @@
     const fmtFb = (side, raw) => {
       const s = tf && typeof tf === "object" ? tf[side] : null;
       if (s && typeof s === "object" && Number.isFinite(Number(s.stop_location))) {
-        return `S${Math.max(0, Math.min(9, Math.round(Number(s.stop_location))))} ${String(s.motor_status || "idle")}`;
+        const rawSt = String(s.motor_status || "idle");
+        const dispSt = activeLang === "ru" ? (MOTOR_STATUS_RU[rawSt] || rawSt) : rawSt;
+        return `S${Math.max(0, Math.min(9, Math.round(Number(s.stop_location))))} ${dispSt}`;
       }
       return fmtByte(raw);
     };

@@ -96,7 +96,7 @@ code, pre, .painter-status, .sec-mono, .metric strong {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 58ch;
 }
 .status-pills { display: flex; flex-wrap: nowrap; align-items: center; gap: 0.38rem; min-width: 0; flex-shrink: 0; }
-#pill-source { max-width: 185px; overflow: hidden; text-overflow: ellipsis; }
+#pill-source { display: inline-block; vertical-align: middle; max-width: 185px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .pill, .badge {
   display: inline-flex; align-items: center; gap: 0.35rem;
@@ -381,7 +381,7 @@ input[type="color"] {
   background: rgba(10, 24, 48, 0.94); color: var(--text);
 }
 #banner-alert {
-  position: fixed; top: 4.55rem; right: 1rem; bottom: auto; z-index: 45;
+  position: fixed; top: auto; bottom: 1rem; right: 1rem; z-index: 45;
   max-width: min(560px, calc(100vw - 2rem)); margin-bottom: 0;
   box-shadow: 0 12px 32px rgba(2, 6, 23, 0.72);
 }
@@ -625,7 +625,7 @@ label.mod-check-head {
   100% { --tab-fade-start: 28px; --tab-fade-end: 0px; }
 }
 @keyframes toast-in {
-  from { opacity: 0; transform: translateY(-6px); }
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
 @keyframes drawer-reveal {
@@ -682,7 +682,7 @@ label.mod-check-head {
   html { scroll-padding-top: 24px; }
   .topbar { position: static; flex-wrap: wrap; }
   .status-pills { flex-wrap: wrap; }
-  #banner-alert { top: 0.75rem; right: 0.75rem; }
+  #banner-alert { top: auto; bottom: 0.75rem; right: 0.75rem; }
   .metrics-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
