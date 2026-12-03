@@ -3,26 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
+import sys
 from typing import Annotated, Any, Literal
 
 from aiohttp import web
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
+from dualsense_bridge import __version__
 from dualsense_bridge.core.hardware_deck import DeckAction
 from dualsense_bridge.core.health_bench import ActuatorBenchStep
 from dualsense_bridge.core.led_effects import DynamicLightbarMode
+from dualsense_bridge.doctor.actions import DoctorActionId, execute_doctor_action
+from dualsense_bridge.doctor.checks import run_diagnostics
+from dualsense_bridge.doctor.report_export import build_doctor_export_bundle
+from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.telemetry.dsu_server import (
     DSU_DEFAULT_HOST,
     DSU_DEFAULT_PORT,
     DSU_FORBIDDEN_PORT,
 )
 from dualsense_bridge.web.http_utils import (
+    StrictBool,
     StrictInt,
     StrictOptBool,
     StrictOptFloat,
     StrictOptInt,
     compat_ok_json,
+    error_json,
     error_response_for,
     parse_json_object,
     reject_null_fields,
@@ -31,6 +40,7 @@ from dualsense_bridge.web.http_utils import (
     strict_str,
     validate_safe_text,
 )
+from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
 
 DeckDirectAction = Literal[
@@ -73,6 +83,7 @@ class HardwareDeckConfigPatchRequest(BaseModel):
     edge_paddle_right_action: Annotated[
         DeckAction | None, BeforeValidator(strict_optional_str)
     ] = None
+    chords_enabled: StrictOptBool = None
 
     @model_validator(mode="before")
     @classmethod
@@ -188,6 +199,11 @@ async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
             engine.update_hardware_deck_config, req.model_dump(exclude_none=True)
         )
+        if req.chords_enabled is not None:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                await asyncio.to_thread(
+                    engine.get_easy_prefs_store().save_chords_enabled, req.chords_enabled
+                )
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -327,8 +343,178 @@ async def _handle_dsu_stop(request: web.Request) -> web.Response:
     return compat_ok_json(dsu=status)
 
 
+class DoctorActionRequest(BaseModel):
+    """Strict allowlisted request for guided System Doctor repair actions."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    action: Annotated[DoctorActionId, BeforeValidator(strict_str)]
+    steam_app_id: StrictOptInt = Field(default=None, ge=1, le=999_999_999)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nulls(cls, data: Any) -> Any:
+        return reject_null_fields(data)
+
+    @model_validator(mode="after")
+    def _check_steam_app_id(self) -> DoctorActionRequest:
+        if self.action == "open_steam_game_properties" and self.steam_app_id is None:
+            raise ValueError("steam_app_id is required for open_steam_game_properties")
+        if self.action != "open_steam_game_properties" and self.steam_app_id is not None:
+            raise ValueError("steam_app_id is only allowed for open_steam_game_properties")
+        return self
+
+
+class MockModeRequest(BaseModel):
+    """Strict request for unified Simple/Pro/Overlay Demo-Mock mode toggle."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: StrictBool
+
+
+class BridgePauseRequest(BaseModel):
+    """Strict request for manual Bridge HID pause (disarms triggers & pauses haptics)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    paused: StrictBool
+
+
+def _host_os_build() -> int:
+    getver = getattr(sys, "getwindowsversion", None)
+    if sys.platform == "win32" and callable(getver):
+        return int(getver().build)
+    return 0
+
+
+def _running_dsx_port(app: web.Application) -> int | None:
+    for val in app.values():
+        if isinstance(val, DsxUdpServer) and val.is_running:
+            return val.bound_port
+    return None
+
+
+def _parse_doctor_export_format(request: web.Request) -> str:
+    if set(request.query.keys()) - {"format"}:
+        raise ValueError("Unexpected query parameter for /api/doctor/export")
+    vals = request.query.getall("format", [])
+    if len(vals) > 1:
+        raise ValueError("Duplicate query parameter: format")
+    fmt = vals[0].strip().lower() if vals else "json"
+    if fmt not in ("json", "markdown"):
+        raise ValueError("format must be 'json' or 'markdown'")
+    return fmt
+
+
+def _build_doctor_export_sync(
+    engine: Any, own_port: int | None
+) -> dict[str, object]:
+    snap = engine.get_snapshot()
+    arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
+    inp = snap.get("input", {}) if isinstance(snap, dict) else {}
+    device_meta: dict[str, object] = {
+        "connected": bool(snap.get("connected", False)),
+        "is_mock": bool(snap.get("is_mock", False)),
+        "connection_mode": arb.get("connection_mode", "unknown") if isinstance(arb, dict) else "",
+        "battery_percent": inp.get("battery_percent") if isinstance(inp, dict) else None,
+        "board_revision": snap.get("board_revision"),
+        "ds5_dongle": snap.get("ds5_dongle"),
+    }
+    report = run_diagnostics(own_dsx_port=own_port)
+    bundle = build_doctor_export_bundle(
+        report, app_version=__version__, os_build=_host_os_build(), device_meta=device_meta
+    )
+    bundle["app_version"] = __version__
+    return bundle
+
+
+async def _handle_doctor_export(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        _parse_doctor_export_format(request)
+    except ValueError as exc:
+        return error_response_for(exc, status=400)
+    try:
+        bundle = await asyncio.to_thread(
+            _build_doctor_export_sync, engine, _running_dsx_port(request.app)
+        )
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(**bundle)
+
+
+async def _handle_doctor_action(request: web.Request) -> web.Response:
+    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
+    try:
+        req = DoctorActionRequest.model_validate(await parse_json_object(request))
+        catalog_games = mgr.games if mgr is not None else ()
+        res = await asyncio.to_thread(
+            execute_doctor_action,
+            req.action,
+            steam_app_id=req.steam_app_id,
+            catalog_games=catalog_games,
+        )
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    if req.action == "open_steam_game_properties" and not bool(res.get("ok")):
+        return error_json(
+            str(res.get("message_ru") or "Steam App ID not found in catalog"),
+            status=400,
+            error_code="UNKNOWN_STEAM_APP_ID",
+        )
+    return compat_ok_json(
+        action=str(res.get("action", req.action)),
+        changed=bool(res.get("changed", False)),
+        message_ru=str(res.get("message_ru", "")),
+        succeeded=bool(res.get("ok", True)),
+    )
+
+
+async def _handle_mock_mode(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = MockModeRequest.model_validate(await parse_json_object(request))
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    if not engine.is_mock:
+        return error_json(
+            "Mock mode toggle is unavailable while physical hardware is connected",
+            status=409,
+            error_code="MOCK_MODE_CONFLICT",
+        )
+    try:
+        res = await asyncio.to_thread(engine.set_explicit_mock, req.enabled)
+    except RuntimeError as exc:
+        return error_response_for(exc, status=409, error_code="MOCK_MODE_CONFLICT")
+    except OSError as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(
+        is_mock=bool(res.get("is_mock", True)),
+        explicit_mock=bool(res.get("explicit_mock", req.enabled)),
+    )
+
+
+async def _handle_bridge_pause(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = BridgePauseRequest.model_validate(await parse_json_object(request))
+        res = await asyncio.to_thread(engine.set_manual_pause, req.paused)
+    except (ValidationError, ValueError, UnicodeDecodeError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(
+        manual_pause=bool(res.get("manual_pause", req.paused)),
+        yield_active=bool(res.get("yield_active", False)),
+        yield_reason=str(res.get("yield_reason", "")),
+    )
+
+
 def register_fw2_routes(app: web.Application) -> None:
-    """Attach all 14 Feature Wave 2 REST routes onto the local aiohttp application."""
+    """Attach Feature Wave 2 + Doctor export/action + Mock/Pause routes onto the aiohttp app."""
     app.router.add_get("/api/hardware-deck", _handle_hardware_deck_get)
     app.router.add_post("/api/hardware-deck/config", _handle_hardware_deck_config)
     app.router.add_post("/api/hardware-deck/action", _handle_hardware_deck_action)
@@ -343,6 +529,12 @@ def register_fw2_routes(app: web.Application) -> None:
     app.router.add_get("/api/dsu/status", _handle_dsu_status)
     app.router.add_post("/api/dsu/start", _handle_dsu_start)
     app.router.add_post("/api/dsu/stop", _handle_dsu_stop)
+    app.router.add_get("/api/doctor/export", _handle_doctor_export)
+    app.router.add_post("/api/doctor/action", _handle_doctor_action)
+    app.router.add_post("/api/mock/mode", _handle_mock_mode)
+    app.router.add_post("/api/easy/mode", _handle_mock_mode)
+    app.router.add_post("/api/bridge/pause", _handle_bridge_pause)
+    app.router.add_post("/api/easy/pause", _handle_bridge_pause)
 
 
 __all__ = ["register_fw2_routes"]
