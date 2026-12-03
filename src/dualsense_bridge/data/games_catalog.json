@@ -41,8 +41,6 @@
       "oldkrab_rdr2_dualsense",
       "zyancalili_rdr2_dsx",
       "nexus_rdr2_ps_icons",
-      "scripthookrdr2dotnet_v2",
-      "lemonui",
       "ultimate_asi_loader"
     ],
     "steam_app_id": 1174180,
@@ -76,11 +74,10 @@
       "zelmer69_dualsense4gta5",
       "vrtn096_dualsensev",
       "scripthookvdotnet",
-      "lemonui",
       "ultimate_asi_loader"
     ],
     "steam_app_id": 271590,
-    "notes": "Legacy-версия поддерживает моды dualsense4GTA5 и DualSenseV через DSX UDP 6969 + ScriptHookVDotNet + LemonUI."
+    "notes": "Legacy-версия поддерживает моды dualsense4GTA5 и DualSenseV через DSX UDP 6969 + ScriptHookVDotNet + Ultimate ASI Loader."
   },
   {
     "id": "gta6_preload",

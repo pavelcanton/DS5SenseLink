@@ -945,7 +945,7 @@ def test_wave3_catalog_script_ci_workflows_and_docs_hardening(
     assert "python run.py probe-hid" in ci
     assert "tests/test_fuzz_properties.py" not in ci
     assert "semgrep --error --config p/security-audit --config p/secrets --config p/github-actions" in ci  # noqa: E501
-    assert 'pip install -e ".[dev]"' in upd
+    assert "--require-hashes -r requirements.lock" in upd and "--no-deps -e ." in upd
     assert "python -m pytest -q --no-cov tests/test_catalog_sync.py" in upd
 
     # 3. Repository docs updated and synced

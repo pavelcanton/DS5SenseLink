@@ -23,10 +23,17 @@ rules:
       attributes instead.
     pattern-either:
       - pattern: $EL.style.$PROP = $VAL
+      - pattern: $EL.style.$PROP += $VAL
       - pattern: $EL.style[$KEY] = $VAL
+      - pattern: $EL.style[$KEY] += $VAL
+      - pattern: $EL.style.cssText = $VAL
+      - pattern: $EL.style.cssText += $VAL
       - pattern: $EL.style.setProperty(...)
-      - pattern: $EL.setAttribute("style", ...)
-      - pattern: $EL.setAttribute('style', ...)
+      - patterns:
+          - pattern: $EL.setAttribute($ATTR, ...)
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: "(?i)^['\"`]style['\"`]$"
 
   - id: dsb-no-dangerous-exec
     languages: [python]
@@ -63,13 +70,20 @@ rules:
     languages: [python]
     severity: ERROR
     message: >-
-      Network allowlist invariant: TLS verification bypass (verify=False) and
-      automatic redirect following (allow_redirects=True / follow_redirects=True)
-      are forbidden. Validate every redirect hop manually against the HTTPS allowlist.
+      Network allowlist invariant: TLS verification bypass (verify=False,
+      ssl=False, verify_ssl=False, CERT_NONE, check_hostname=False,
+      _create_unverified_context) and automatic redirect following
+      (allow_redirects=True / follow_redirects=True) are forbidden. Validate
+      every redirect hop manually against the HTTPS allowlist.
     pattern-either:
       - pattern: $FN(..., verify=False, ...)
+      - pattern: $FN(..., ssl=False, ...)
+      - pattern: $FN(..., verify_ssl=False, ...)
       - pattern: $FN(..., allow_redirects=True, ...)
       - pattern: $FN(..., follow_redirects=True, ...)
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: $CTX.verify_mode = ssl.CERT_NONE
+      - pattern: $CTX.check_hostname = False
 
   - id: dsb-no-anticheat-forbidden-win32
     languages: [python]
@@ -97,7 +111,8 @@ rules:
     paths:
       exclude:
         - .semgrep/**
+        - tests/**
     message: >-
       Zero-PII invariant: developer home directory path leaked into tracked
       source, static asset, or catalog file.
-    pattern-regex: "(?i)(?:C:[\\\\/]Users[\\\\/]Will|/Users/Will)"
+    pattern-regex: "(?i)(?:[A-Z]:[\\\\/]Users[\\\\/](?!<|Public\\b|Default\\b|user\\b|username\\b|example\\b)[A-Za-z0-9._-]+|/Users/(?!<|Shared\\b|user\\b|username\\b|example\\b)[A-Za-z0-9._-]+)"

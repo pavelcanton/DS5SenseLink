@@ -685,13 +685,14 @@ class TestSonyHardwareSpecConstants:
         assert FEATURE_REPORT_DS5_DONGLE_VERSION_ID == 0xF8
         assert FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID == 0xF9
         assert int(MuteControl.NONE) == 0x00
-        assert int(MuteControl.TOUCH_MUTE) == 0x01
-        assert int(MuteControl.MOTION_MUTE) == 0x02
-        assert int(MuteControl.HAPTIC_MUTE) == 0x04
-        assert int(MuteControl.AUDIO_MUTE) == 0x08
+        assert int(MuteControl.TOUCH_POWER_SAVE) == 0x01
+        assert int(MuteControl.MOTION_POWER_SAVE) == 0x02
+        assert int(MuteControl.HAPTIC_POWER_SAVE) == 0x04
+        assert int(MuteControl.AUDIO_POWER_SAVE) == 0x08
         assert int(MuteControl.MIC_MUTE) == 0x10
         assert int(MuteControl.SPEAKER_MUTE) == 0x20
         assert int(MuteControl.HEADPHONE_MUTE) == 0x40
+        assert int(MuteControl.HAPTIC_MUTE) == 0x80
 
         # Immutable module-level maps (MappingProxyType) and inlined battery map
         with pytest.raises(TypeError):

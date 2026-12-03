@@ -1,4 +1,3 @@
-# -*- mode: python ; coding: utf-8 -*-
 """PyInstaller specification for standalone Windows DualSenseBridge.exe."""
 
 from __future__ import annotations
@@ -185,7 +184,6 @@ HIDDEN_IMPORTS = sorted(
         "aiosignal",
         "annotated_types",
         "attrs",
-        "charset_normalizer",
         "frozenlist",
         "idna",
         "multidict",
@@ -193,6 +191,7 @@ HIDDEN_IMPORTS = sorted(
         "pydantic_core",
         "pydantic_core._pydantic_core",
         "typing_extensions",
+        "typing_inspection",
         "winreg",
         "yarl",
     }
