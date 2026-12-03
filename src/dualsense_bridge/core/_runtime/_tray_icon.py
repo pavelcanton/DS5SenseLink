@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import logging
 import re
 import struct
 import sys
+import time
 import zlib
 from collections.abc import Callable
 from typing import Any, Literal
@@ -407,6 +409,134 @@ def show_tray_context_menu(
 
 def format_battery_status_ru(status: str) -> str:
     return _BAT_STATUS_RU.get(status, "неизв.")
+
+
+_TRAY_LOGGER = logging.getLogger("dualsense_bridge.core.win32_tray")
+_NIM_ADD, _NIM_MODIFY, _NIM_SETVERSION = 0, 1, 4
+_NIF_MESSAGE, _NIF_ICON, _NIF_TIP, _NIF_SHOWTIP = 1, 2, 4, 0x00000080
+_NOTIFYICON_VERSION_4 = 4
+
+
+def _winerr_hex() -> str:
+    return f"0x{ctypes.get_last_error() & 0xFFFFFFFF:08X}"
+
+
+def _has_shell_taskbar(u32: Any) -> bool | None:
+    find_w = getattr(u32, "FindWindowW", None)
+    if not callable(find_w):
+        return None
+    try:
+        return bool(find_w("Shell_TrayWnd", None))
+    except (OSError, ctypes.ArgumentError, TypeError):
+        return None
+
+
+def format_win32_init_error(step: str) -> str:
+    diag = f"{step} failed (winerr={_winerr_hex()})"
+    _TRAY_LOGGER.warning("Win32 tray init failed: %s", diag)
+    return diag
+
+
+def cleanup_win32_tray(
+    libs: Any,
+    icon_cache: TrayIconCache,
+    build_nid: Callable[..., Any],
+    *,
+    hwnd: Any,
+    icon_added: bool,
+    cls_reg: bool,
+    class_name: str,
+    hinst: Any,
+    safe_call: Callable[..., None],
+) -> None:
+    """Release Win32 tray icon, cached HICONs, hidden HWND, and registered window class."""
+    if icon_added and hwnd:
+        safe_call(
+            "NIM_DELETE",
+            libs.shell32.Shell_NotifyIconW,
+            2,
+            ctypes.byref(build_nid("", hwnd=hwnd)),
+        )
+    safe_call("DestroyIcon", icon_cache.destroy_all, libs.user32)
+    if hwnd:
+        safe_call("DestroyWindow", libs.user32.DestroyWindow, hwnd)
+    if cls_reg:
+        safe_call("UnregisterClassW", libs.user32.UnregisterClassW, class_name, hinst)
+
+
+def send_tray_balloon(libs: Any, nid: Any) -> None:
+    libs.shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+
+
+def update_tray_icon(
+    libs: Any,
+    icon_cache: TrayIconCache,
+    build_nid: Callable[..., Any],
+    *,
+    hwnd: Any,
+    state: Any,
+    tooltip: str,
+    readd: bool,
+) -> tuple[Any, bool]:
+    """Refresh tray icon & tooltip (or re-add on TaskbarCreated) on the pump thread."""
+    hicon = icon_cache.get_icon(libs, resolve_tray_visual_status(state))
+    nid = build_nid(tooltip, hwnd=hwnd, hicon=hicon)
+    ok = bool(libs.shell32.Shell_NotifyIconW(_NIM_ADD if readd else _NIM_MODIFY, ctypes.byref(nid)))
+    if readd and ok:
+        libs.shell32.Shell_NotifyIconW(_NIM_SETVERSION, ctypes.byref(nid))
+    return hicon, ok
+
+
+def _try_legacy_tray_add(
+    s32: Any, build_nid: Callable[..., Any], tooltip: str, hwnd: Any, icon: Any, flags: int
+) -> bool:
+    nid_legacy = build_nid(tooltip, hwnd=hwnd, flags=flags, uversion=0, hicon=icon)
+    if not bool(s32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid_legacy))):
+        return False
+    nid_v4 = build_nid(tooltip, hwnd=hwnd, hicon=icon)
+    s32.Shell_NotifyIconW(_NIM_SETVERSION, ctypes.byref(nid_v4))
+    s32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid_v4))
+    return True
+
+
+def add_tray_icon_with_fallback(
+    libs: Any,
+    build_nid: Callable[..., Any],
+    *,
+    tooltip: str,
+    hwnd: Any,
+    hicon: Any,
+    allow_retry_sleep: bool,
+) -> tuple[bool, Any, str | None]:
+    """Add Win32 tray icon with NIF_SHOWTIP/IDI fallback, retry & scrubbed Win32 error log."""
+    s32, u32 = libs.shell32, libs.user32
+    nid_primary = build_nid(tooltip, hwnd=hwnd, hicon=hicon)
+    if bool(s32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid_primary))):
+        s32.Shell_NotifyIconW(_NIM_SETVERSION, ctypes.byref(nid_primary))
+        return True, hicon, None
+
+    last_err, taskbar = _winerr_hex(), _has_shell_taskbar(u32)
+    legacy_flags = _NIF_MESSAGE | (_NIF_ICON if hicon else 0) | _NIF_TIP
+    attempts = 3 if (allow_retry_sleep and taskbar is not False) else 1
+    for attempt in range(attempts):
+        if attempt > 0:
+            time.sleep(0.05)
+        if _try_legacy_tray_add(s32, build_nid, tooltip, hwnd, hicon, legacy_flags):
+            return True, hicon, None
+        last_err = _winerr_hex()
+        if attempt == 0 and taskbar is not False:
+            with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
+                idi = u32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
+                if idi and idi != hicon and _try_legacy_tray_add(
+                    s32, build_nid, tooltip, hwnd, idi, _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
+                ):
+                    return True, idi, None
+                last_err = _winerr_hex()
+
+    tb_tag = "absent" if taskbar is False else ("present" if taskbar is True else "unknown")
+    diag = f"Shell_NotifyIconW(NIM_ADD) failed (winerr={last_err}, taskbar={tb_tag})"
+    _TRAY_LOGGER.warning("Win32 tray init failed: %s", diag)
+    return False, hicon, diag
 
 
 __all__ = [

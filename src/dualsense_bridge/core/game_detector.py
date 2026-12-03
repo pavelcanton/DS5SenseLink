@@ -470,7 +470,7 @@ class GameDetector:
     ) -> tuple[tuple[GameMetadata, ...], dict[str, GameMetadata], dict[str, GameMetadata]]:
         frozen = tuple(catalog)
         index = {exe.lower(): entry for entry in frozen for exe in entry.exe_names}
-        by_id = {entry.game_id: entry for entry in frozen if entry.game_id}
+        by_id = {entry.game_id.casefold(): entry for entry in frozen if entry.game_id}
         return (frozen, index, by_id)
 
     def update_catalog(self, catalog: Sequence[GameMetadata]) -> None:
@@ -482,7 +482,7 @@ class GameDetector:
         return self._state[0]
 
     def get_by_id(self, game_id: str) -> GameMetadata | None:
-        return self._state[2].get(game_id)
+        return self._state[2].get(game_id.strip().casefold())
 
     def detect_active_game(self) -> tuple[str | None, GameMetadata | None]:
         """Return (foreground_exe, matched GameMetadata or None)."""

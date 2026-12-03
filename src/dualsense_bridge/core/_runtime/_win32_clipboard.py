@@ -47,11 +47,16 @@ def _alloc_utf16_handle(k32: Any, raw: bytes) -> Any | None:
         with contextlib.suppress(OSError, AttributeError):
             k32.GlobalFree(hmem)
         return None
+    copied = False
     try:
         ctypes.memmove(ptr, raw, len(raw))
+        copied = True
     finally:
         with contextlib.suppress(OSError, AttributeError):
             k32.GlobalUnlock(hmem)
+        if not copied:
+            with contextlib.suppress(OSError, AttributeError):
+                k32.GlobalFree(hmem)
     return hmem
 
 
@@ -72,7 +77,7 @@ def copy_text_to_clipboard(
         if pair is None:
             return False
         u32, k32 = pair
-    raw = (bounded + "\x00").encode("utf-16-le")
+    raw = (bounded + "\x00").encode("utf-16-le", errors="replace")
     hmem = _alloc_utf16_handle(k32, raw)
     if not hmem:
         return False

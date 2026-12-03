@@ -216,18 +216,19 @@ def _sanitize_planar_chan(vals: list[float], n: int) -> tuple[list[float], bool]
             ok = ok and (-1e300 <= v <= 1e300)
         out.append(v)
     return out, ok
+def _pass_or_clip(vals: Sequence[float]) -> list[float]:
+    return [v if -1.0 <= v <= 1.0 else _soft_clip(v) for v in vals]
 def _mix_planar_tanh(
     bl: Sequence[float], br: Sequence[float], lr: list[float] | None, rr: list[float] | None, ok: bool,  # noqa: E501
 ) -> tuple[list[float], list[float]]:
     if ok:
         th, add = math.tanh, operator.add
-        return (list(map(th, map(add, bl, lr) if lr is not None else bl)),
-                list(map(th, map(add, br, rr) if rr is not None else br)))
-    ol = ([_soft_clip(a + d) for a, d in zip(bl, lr, strict=True)]
-          if lr is not None else [_soft_clip(a) for a in bl])
-    or_ = ([_soft_clip(a + d) for a, d in zip(br, rr, strict=True)]
-           if rr is not None else [_soft_clip(a) for a in br])
-    return ol, or_
+        return (list(map(th, map(add, bl, lr))) if lr is not None else _pass_or_clip(bl),
+                list(map(th, map(add, br, rr))) if rr is not None else _pass_or_clip(br))
+    return ([_soft_clip(a + d) for a, d in zip(bl, lr, strict=True)]
+            if lr is not None else _pass_or_clip(bl),
+            [_soft_clip(a + d) for a, d in zip(br, rr, strict=True)]
+            if rr is not None else _pass_or_clip(br))
 def _render_channel_pulses(pulses: list[_ActivePulse], n: int, sr: int) -> list[float] | None:
     if not pulses:
         return None

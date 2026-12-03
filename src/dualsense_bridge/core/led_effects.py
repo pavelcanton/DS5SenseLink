@@ -55,7 +55,10 @@ def _normalize_connection_mode(mode: object) -> ConnectionMode:
         raise ValueError(f"Unsupported connection_mode: {mode!r}")
     return resolved
 def _validate_explicit_timestamp(now: object) -> float:
-    return _to_finite_float("now", now)
+    ts = _to_finite_float("now", now)
+    if not math.isfinite(ts + 0.001) or (ts + 0.001) <= ts:
+        raise ValueError(f"now must have ms precision, got {now!r}")
+    return ts
 def _sanitize_audio_level(name: str, value: object) -> float:
     if type(value) is float:
         return 0.0 if (value <= 0.0 or not math.isfinite(value)) else min(1.0, value)
@@ -109,12 +112,10 @@ class DynamicLightbarConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.mode, str) or self.mode not in VALID_DYNAMIC_LIGHTBAR_MODES:
             raise ValueError(f"mode must be one of {sorted(VALID_DYNAMIC_LIGHTBAR_MODES)}")
-        object.__setattr__(self, "brightness", _require_float_in_range(
-            "brightness", self.brightness, 0.1, 1.0))
-        object.__setattr__(self, "bt_max_hz", _require_float_in_range(
-            "bt_max_hz", self.bt_max_hz, 1.0, 10.0))
-        object.__setattr__(self, "usb_max_hz", _require_float_in_range(
-            "usb_max_hz", self.usb_max_hz, 1.0, 60.0))
+        set_a, rng = object.__setattr__, _require_float_in_range
+        set_a(self, "brightness", rng("brightness", self.brightness, 0.1, 1.0))
+        set_a(self, "bt_max_hz", rng("bt_max_hz", self.bt_max_hz, 1.0, 10.0))
+        set_a(self, "usb_max_hz", rng("usb_max_hz", self.usb_max_hz, 1.0, 60.0))
         _require_int_in_range("min_channel_delta", self.min_channel_delta, 1, 32)
     def to_dict(self) -> dict[str, Any]:
         return {"mode": self.mode, "brightness": self.brightness, "bt_max_hz": self.bt_max_hz,
@@ -134,9 +135,8 @@ class LightbarTickResult:
     mode: DynamicLightbarMode
     rate_limited: bool
     def to_dict(self) -> dict[str, Any]:
-        return {"rgb": list(self.rgb) if self.rgb is not None else None,
-                "should_emit": self.should_emit, "mode": self.mode,
-                "rate_limited": self.rate_limited}
+        return {"rgb": list(self.rgb) if self.rgb is not None else None, "mode": self.mode,
+                "should_emit": self.should_emit, "rate_limited": self.rate_limited}
 @dataclass(frozen=True, slots=True)
 class ModeFlashResult:
     """Result of a 0.4s hardware-native mode-switch Lightbar pulse + optional VCM tap."""
@@ -163,7 +163,7 @@ class DynamicLightbarController:
         self._last_emitted_rgb: _Rgb | None = None
         self._audio_ema, self._flash_start = 0.0, 0.0
         self._emit_count = self._rate_limited_count = self._delta_suppressed_count = 0
-        self._flash_active = self._flash_wall_clock = False
+        self._flash_active = self._flash_wall_clock = self._flash_onset_emitted = False
         self._flash_mode: str | None = None
         self._flash_rgb: _Rgb | None = None
         self._flash_until: float | None = None
@@ -178,12 +178,12 @@ class DynamicLightbarController:
             self._emit_timestamps.clear()
             self._audio_ema, self._flash_start = 0.0, 0.0
             self._emit_count = self._rate_limited_count = self._delta_suppressed_count = 0
-            self._flash_active = self._flash_wall_clock = False
+            self._flash_active = self._flash_wall_clock = self._flash_onset_emitted = False
             self._flash_mode = self._flash_rgb = self._flash_until = None
     def clear_flash(self) -> None:
         """Immediately expire any active mode-change Lightbar flash pulse."""
         with self._lock:
-            self._flash_active = self._flash_wall_clock = False
+            self._flash_active = self._flash_wall_clock = self._flash_onset_emitted = False
             self._flash_mode = self._flash_rgb = self._flash_until = None
     def has_active_flash(self, *, now: float | None = None) -> bool:
         """Return True while a temporary mode-change Lightbar pulse is active."""
@@ -224,14 +224,21 @@ class DynamicLightbarController:
             ts = time.monotonic() if exp_ts is None else exp_ts
             rgb = _scale_rgb(MODE_FLASH_COLORS[key], self._config.brightness)
             self._flash_active, self._flash_wall_clock = True, (exp_ts is None)
+            self._flash_onset_emitted = False
             self._flash_mode, self._flash_rgb = key, rgb
             self._flash_start, self._flash_until = ts, ts + dur
             self._last_emit_ts = self._last_emitted_rgb = None
         if vcm_tap_cb is not None:
             vcm_tap_cb()
         return ModeFlashResult(True, key, rgb, vcm_tap_cb is not None, "")
+    def _prune_emit_window_locked(self, ts: float) -> None:
+        while self._emit_timestamps and self._emit_timestamps[-1] > ts:
+            self._emit_timestamps.pop()
+        while (self._emit_timestamps
+               and (ts - self._emit_timestamps[0]) >= _RATE_WINDOW_S - _TIME_EPSILON_S):
+            self._emit_timestamps.popleft()
     def _eval_flash_locked(
-        self, cfg: DynamicLightbarConfig, ts: float
+        self, cfg: DynamicLightbarConfig, conn: ConnectionMode, ts: float
     ) -> LightbarTickResult | None:
         if not self._flash_active or self._flash_until is None or self._flash_rgb is None:
             return None
@@ -239,24 +246,30 @@ class DynamicLightbarController:
         if self._flash_wall_clock and ts < self._flash_start - _TIME_EPSILON_S:
             self._flash_start, self._flash_until, self._flash_wall_clock = ts, ts + span, False
         if ts >= self._flash_until - _TIME_EPSILON_S or ts < self._flash_start - _TIME_EPSILON_S:
-            self._flash_active = self._flash_wall_clock = False
-            self._flash_mode = self._flash_rgb = self._flash_until = None
-            self._last_emitted_rgb = self._last_emit_ts = None
+            self._flash_active = self._flash_wall_clock = self._flash_onset_emitted = False
+            self._flash_mode = self._flash_rgb = self._flash_until = self._last_emitted_rgb = None
             return None
         prog = min(1.0, max(0.0, (ts - self._flash_start) / span))
         rgb = _scale_rgb(self._flash_rgb, max(0.3, 1.0 - 0.65 * prog))
-        changed = self._last_emitted_rgb != rgb
-        if changed:
-            self._last_emitted_rgb, self._last_emit_ts = rgb, ts
-            self._emit_count += 1
-        return LightbarTickResult(rgb, changed, cfg.mode, False)
+        if self._flash_onset_emitted:
+            if self._check_rate_limit_locked(cfg, conn, ts):
+                return LightbarTickResult(self._last_emitted_rgb, False, cfg.mode, True)
+            if self._is_delta_suppressed(rgb, cfg.min_channel_delta):
+                self._delta_suppressed_count += 1
+                return LightbarTickResult(self._last_emitted_rgb, False, cfg.mode, False)
+        else:
+            self._prune_emit_window_locked(ts)
+            self._flash_onset_emitted = True
+        self._last_emitted_rgb, self._last_emit_ts = rgb, ts
+        self._emit_timestamps.append(ts)
+        self._emit_count += 1
+        return LightbarTickResult(rgb, True, cfg.mode, False)
     def _status_locked(self) -> dict[str, Any]:
-        last = list(self._last_emitted_rgb) if self._last_emitted_rgb is not None else None
-        return {
-            "config": self._config.to_dict(), "last_rgb": last,
-            "audio_ema": round(self._audio_ema, 4), "emit_count": self._emit_count,
-            "rate_limited_count": self._rate_limited_count,
-            "delta_suppressed_count": self._delta_suppressed_count}
+        return {"config": self._config.to_dict(),
+                "last_rgb": list(self._last_emitted_rgb) if self._last_emitted_rgb else None,
+                "audio_ema": round(self._audio_ema, 4), "emit_count": self._emit_count,
+                "rate_limited_count": self._rate_limited_count,
+                "delta_suppressed_count": self._delta_suppressed_count}
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             return self._status_locked()
@@ -287,11 +300,7 @@ class DynamicLightbarController:
     def _check_rate_limit_locked(
         self, cfg: DynamicLightbarConfig, mode: ConnectionMode, ts: float
     ) -> bool:
-        while self._emit_timestamps and self._emit_timestamps[-1] > ts:
-            self._emit_timestamps.pop()
-        while (self._emit_timestamps
-               and (ts - self._emit_timestamps[0]) >= _RATE_WINDOW_S - _TIME_EPSILON_S):
-            self._emit_timestamps.popleft()
+        self._prune_emit_window_locked(ts)
         if self._last_emit_ts is None:
             return False
         if (dt := ts - self._last_emit_ts) < 0.0:
@@ -324,13 +333,11 @@ class DynamicLightbarController:
         explicit_ts = None if now is None else _validate_explicit_timestamp(now)
         with self._lock:
             cfg = self._config
-            if self._flash_active:
-                ts_f = time.monotonic() if explicit_ts is None else explicit_ts
-                if (f_res := self._eval_flash_locked(cfg, ts_f)) is not None:
-                    return f_res
+            ts = time.monotonic() if explicit_ts is None else explicit_ts
+            if self._flash_active and (f_res := self._eval_flash_locked(cfg, conn, ts)) is not None:
+                return f_res
             if cfg.mode == "static":
                 return _STATIC_TICK_RESULT
-            ts = time.monotonic() if explicit_ts is None else explicit_ts
             target = self._compute_rgb_locked(
                 cfg, battery_percent, battery_status, c_rms, c_peak, ts)
             if self._check_rate_limit_locked(cfg, conn, ts):
@@ -346,8 +353,7 @@ class DynamicLightbarController:
         self, *, battery_percent: int, battery_status: str, audio_rms: float = 0.0,
         audio_peak: float = 0.0, connection_mode: ConnectionMode = "usb", now: float | None = None,
     ) -> _Rgb | None:
-        """Return an RGB tuple when emission is warranted, otherwise None."""
         res = self.tick(
-            battery_percent=battery_percent, battery_status=battery_status,
-            audio_rms=audio_rms, audio_peak=audio_peak, connection_mode=connection_mode, now=now)
+            battery_percent=battery_percent, battery_status=battery_status, audio_rms=audio_rms,
+            audio_peak=audio_peak, connection_mode=connection_mode, now=now)
         return res.rgb if res.should_emit else None
