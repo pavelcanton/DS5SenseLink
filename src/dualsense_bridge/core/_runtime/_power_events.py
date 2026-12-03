@@ -9,6 +9,7 @@ import logging
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -137,6 +138,61 @@ def unregister_wts_session_notifications(hwnd: int, *, _wtsapi32: Any = None) ->
         return False
 
 
+_PIN_LOCK = threading.Lock()
+_PINNED_POWER_REGS: list[tuple[Any, Any, Any, Any]] = []
+
+
+class _ActivePowerReg:
+    """Non-cyclic owner of a native PowerRegisterSuspendResumeNotification handle."""
+
+    __slots__ = ("active", "cb", "dll", "handle", "lock", "params")
+
+    def __init__(self, dll: Any, handle: ctypes.c_void_p, cb: Any, params: Any) -> None:
+        self.lock = threading.Lock()
+        self.dll: Any = dll
+        self.handle: ctypes.c_void_p | None = handle
+        self.cb: Any = cb
+        self.params: Any = params
+        self.active = True
+
+    def unregister(self) -> bool:
+        with self.lock:
+            if not self.active or self.dll is None or self.handle is None:
+                return True
+            dll, handle, cb, params = self.dll, self.handle, self.cb, self.params
+        rc = -1
+        try:
+            rc = int(dll.PowerUnregisterSuspendResumeNotification(handle))
+        except (OSError, AttributeError):
+            rc = -1
+        if rc == 0:
+            with self.lock:
+                self.active = False
+                self.dll = None
+                self.handle = None
+                self.cb = None
+                self.params = None
+            return True
+        with _PIN_LOCK:
+            _PINNED_POWER_REGS.append((dll, handle, cb, params))
+        return False
+
+
+def _finalize_power_reg(reg: _ActivePowerReg) -> None:
+    reg.unregister()
+
+
+def _make_power_native_callback(watcher_ref: weakref.ref[Win32PowerEventsWatcher]) -> Any:
+    def _cb(_ctx: Any, event_type: int, _setting: Any) -> int:
+        watcher = watcher_ref()
+        if watcher is not None:
+            with contextlib.suppress(Exception):
+                watcher.handle_power_event(int(event_type))
+        return 0
+
+    return _POWER_CB_TYPE(_cb)
+
+
 class Win32PowerEventsWatcher:
     """Zero-HWND Win32 PowerRegisterSuspendResumeNotification watcher with debounced resume."""
 
@@ -154,9 +210,13 @@ class Win32PowerEventsWatcher:
         self._powrprof_override = _powrprof
         self._powrprof: Any = None
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._gen = 0
         self._reg_handle: ctypes.c_void_p | None = None
         self._cb_ref: Any = None
         self._params_ref: _DeviceNotifySubscribeParameters | None = None
+        self._active_reg: _ActivePowerReg | None = None
+        self._finalizer: weakref.finalize[Any, Any] | None = None
         self._resume_timer: threading.Timer | None = None
         self._stopped = False
 
@@ -172,52 +232,59 @@ class Win32PowerEventsWatcher:
 
     def start(self) -> bool:
         """Register suspend/resume notification without requiring a Win32 HWND."""
-        with self._lock:
-            if self._reg_handle is not None:
-                return True
-            self._stopped = False
-        dll = self._powrprof_override if self._powrprof_override is not None else _load_powrprof()
-        if dll is None:
-            return False
-        cb = _POWER_CB_TYPE(self._on_native_callback)
-        params = _DeviceNotifySubscribeParameters(Callback=cb, Context=None)
-        handle = ctypes.c_void_p(0)
-        try:
-            rc = int(
-                dll.PowerRegisterSuspendResumeNotification(
-                    DEVICE_NOTIFY_CALLBACK, ctypes.byref(params), ctypes.byref(handle)
-                )
+        with self._lifecycle_lock:
+            with self._lock:
+                if self._active_reg is not None:
+                    self._stopped = False
+                    return True
+                self._stopped = False
+                start_gen = self._gen
+            dll = (
+                self._powrprof_override
+                if self._powrprof_override is not None
+                else _load_powrprof()
             )
-        except (OSError, AttributeError) as exc:
-            logger.debug(
-                "PowerRegisterSuspendResumeNotification unavailable (%s)", type(exc).__name__
-            )
-            return False
-        if rc != 0 or not handle.value:
-            return False
-        aborted_stopped = False
-        aborted_dup = False
-        with self._lock:
-            if self._stopped:
-                aborted_stopped = True
-            elif self._reg_handle is not None:
-                aborted_dup = True
-            else:
-                self._powrprof = dll
-                self._cb_ref = cb
-                self._params_ref = params
-                self._reg_handle = handle
-        if aborted_stopped or aborted_dup:
+            if dll is None:
+                return False
+            cb = _make_power_native_callback(weakref.ref(self))
+            params = _DeviceNotifySubscribeParameters(Callback=cb, Context=None)
+            handle = ctypes.c_void_p(0)
             try:
-                with contextlib.suppress(OSError, AttributeError):
-                    dll.PowerUnregisterSuspendResumeNotification(handle)
-            finally:
-                _ = (cb, params)
-            return not aborted_stopped
-        return True
+                rc = int(
+                    dll.PowerRegisterSuspendResumeNotification(
+                        DEVICE_NOTIFY_CALLBACK, ctypes.byref(params), ctypes.byref(handle)
+                    )
+                )
+            except (OSError, AttributeError) as exc:
+                logger.debug(
+                    "PowerRegisterSuspendResumeNotification unavailable (%s)",
+                    type(exc).__name__,
+                )
+                return False
+            if rc != 0 or not handle.value:
+                return False
+            reg = _ActivePowerReg(dll, handle, cb, params)
+            aborted = False
+            with self._lock:
+                if self._stopped or self._gen != start_gen or self._active_reg is not None:
+                    aborted = True
+                else:
+                    self._powrprof = dll
+                    self._cb_ref = cb
+                    self._params_ref = params
+                    self._reg_handle = handle
+                    self._active_reg = reg
+                    self._finalizer = weakref.finalize(self, _finalize_power_reg, reg)
+            if aborted:
+                reg.unregister()
+                return False
+            return True
 
     def _fire_resume(self) -> None:
+        cur = threading.current_thread()
         with self._lock:
+            if self._resume_timer is not cur:
+                return
             self._resume_timer = None
             if self._stopped:
                 return
@@ -266,34 +333,85 @@ class Win32PowerEventsWatcher:
         """Cancel pending resume debounce timer and unregister Win32 power callback."""
         with self._lock:
             self._stopped = True
+            self._gen += 1
             timer, self._resume_timer = self._resume_timer, None
-            handle, self._reg_handle = self._reg_handle, None
-            dll, self._powrprof = self._powrprof, None
-            cb_ref, self._cb_ref = self._cb_ref, None
-            params_ref, self._params_ref = self._params_ref, None
-        try:
-            if timer is not None:
-                timer.cancel()
-            if dll is not None and handle is not None:
-                with contextlib.suppress(OSError, AttributeError):
-                    dll.PowerUnregisterSuspendResumeNotification(handle)
-        finally:
-            _ = (cb_ref, params_ref)
+        if timer is not None:
+            timer.cancel()
+        with self._lifecycle_lock:
+            with self._lock:
+                reg, self._active_reg = self._active_reg, None
+                fin, self._finalizer = self._finalizer, None
+                self._reg_handle = None
+                self._powrprof = None
+                self._cb_ref = None
+                self._params_ref = None
+            if reg is None:
+                return
+            if reg.unregister():
+                if fin is not None:
+                    fin.detach()
+            else:
+                with self._lock:
+                    if self._active_reg is None:
+                        self._active_reg = reg
+                        self._finalizer = fin
+                        self._reg_handle = reg.handle
+                        self._powrprof = reg.dll
+                        self._cb_ref = reg.cb
+                        self._params_ref = reg.params
+
+
+def reset_live_headphones(live_haptics: Any) -> None:
+    """Clear live haptics headset routing state safely on transport swap or unplug."""
+    if callable(set_hp := getattr(live_haptics, "set_headphones_connected", None)):
+        with contextlib.suppress(Exception):
+            set_hp(False)
+
+
+def disarm_engine_for_suspend(engine: Any) -> bool:
+    """Thread-safely disarm adaptive triggers (0x05) under _flush_lock on PC suspend."""
+    with engine._flush_lock:
+        tx = engine._transport
+        if not getattr(tx, "is_connected", False) or engine._policy.yield_active:
+            return False
+        off = TriggerEffect(mode="off")
+        disarm_cmd = OutputCommand(
+            left_trigger=off, right_trigger=off, enable_rumble=bool(engine._motors_active)
+        )
+        with contextlib.suppress(OSError, RuntimeError):
+            tx.send_output(disarm_cmd)
+            engine._motors_active = False
+            engine._last_sent_command = disarm_cmd
+            return True
+    return False
 
 
 def apply_engine_suspend(engine: Any) -> None:
     """Disarm DualSense triggers (0x05) and pause Live Audio Haptics on PC Sleep/Suspend."""
     lh = getattr(engine, "_live_haptics", None)
+    pol = getattr(engine, "_policy", None)
+    fw2 = getattr(engine, "_fw2", None)
     if lh is not None:
         with contextlib.suppress(Exception):
-            if lh.get_status().running:
-                lh.set_paused(True, reason="system_suspend")
+            st = lh.get_status()
+            if st.running and not st.paused:
+                is_yield = bool(pol is not None and getattr(pol, "yield_active", False))
+                is_manual = bool(pol is not None and getattr(pol, "manual_pause", False))
+                is_dock = bool(fw2 is not None and getattr(fw2, "dock_sleep_active", False))
+                if is_manual:
+                    lh.set_paused(True, reason="manual_pause")
+                elif is_yield:
+                    reason = str(getattr(pol, "yield_reason", "") or "native_usb_yield")
+                    lh.set_paused(True, reason=reason)
+                elif is_dock:
+                    lh.set_paused(True, reason="dock_sleep")
+                else:
+                    lh.set_paused(True, reason="system_suspend")
     disarm_fn = getattr(engine, "disarm_for_suspend", None)
     if callable(disarm_fn):
         with contextlib.suppress(OSError, RuntimeError):
             disarm_fn()
         return
-    pol = getattr(engine, "_policy", None)
     tx = getattr(engine, "_transport", None)
     if tx is None or not getattr(tx, "is_connected", False):
         return
@@ -302,7 +420,15 @@ def apply_engine_suspend(engine: Any) -> None:
     flush_lock = getattr(engine, "_flush_lock", None)
     lock_ctx = flush_lock if flush_lock is not None else contextlib.nullcontext()
     with lock_ctx, contextlib.suppress(OSError, RuntimeError):
-        tx.send_output(OutputCommand(left_trigger=_OFF_TRIGGER, right_trigger=_OFF_TRIGGER))
+        motors_active = bool(getattr(engine, "_motors_active", False))
+        disarm_cmd = OutputCommand(
+            left_trigger=_OFF_TRIGGER, right_trigger=_OFF_TRIGGER, enable_rumble=motors_active
+        )
+        tx.send_output(disarm_cmd)
+        if hasattr(engine, "_motors_active"):
+            engine._motors_active = False
+        if hasattr(engine, "_last_sent_command"):
+            engine._last_sent_command = disarm_cmd
 
 
 def apply_engine_resume(engine: Any) -> None:
@@ -317,8 +443,20 @@ def apply_engine_resume(engine: Any) -> None:
     lh = getattr(engine, "_live_haptics", None)
     if lh is not None:
         with contextlib.suppress(Exception):
+            pol = getattr(engine, "_policy", None)
+            fw2 = getattr(engine, "_fw2", None)
+            is_yield = bool(pol is not None and getattr(pol, "yield_active", False))
+            is_manual = bool(pol is not None and getattr(pol, "manual_pause", False))
+            is_dock = bool(fw2 is not None and getattr(fw2, "dock_sleep_active", False))
             st = lh.get_status()
-            if st.running and st.paused and st.pause_reason == "system_suspend":
+            if (
+                st.running
+                and st.paused
+                and st.pause_reason == "system_suspend"
+                and not is_yield
+                and not is_manual
+                and not is_dock
+            ):
                 lh.set_paused(False)
     notify_fn = getattr(engine, "_notify_live_haptics_transport", None)
     if callable(notify_fn):
@@ -526,18 +664,20 @@ def handle_engine_fw2_side_effects(
 ) -> None:
     """Apply headset audio routing, dock-sleep haptics pause, and battery tray notifications."""
     hp = bool(inp.headphones_connected)
-    prev_hp = getattr(engine, "_last_headphones_connected", None)
-    should_sync_hp = (prev_hp is None and hp) or (prev_hp is not None and hp != prev_hp)
-    if should_sync_hp and not engine._policy.yield_active:
-        mode = engine._policy.effective_connection_mode(tx)
-        is_mock = engine.is_mock
-        engine._audio.sync_headphones_routing(
-            engine._live_haptics, tx,
-            headphones_connected=hp, connection_mode=("mock" if is_mock else mode),
-            yield_active=engine._policy.yield_active, is_yielding=engine._policy.is_yielding,
-            flush_lock=engine._flush_lock,
-        )
-    engine._last_headphones_connected = hp
+    if not engine._policy.yield_active:
+        prev_hp = getattr(engine, "_last_headphones_connected", None)
+        should_sync_hp = (prev_hp is None and hp) or (prev_hp is not None and hp != prev_hp)
+        if should_sync_hp:
+            mode = engine._policy.effective_connection_mode(tx)
+            is_mock = engine.is_mock
+            engine._audio.sync_headphones_routing(
+                engine._live_haptics, tx,
+                headphones_connected=hp, connection_mode=("mock" if is_mock else mode),
+                yield_active=engine._policy.yield_active, is_yielding=engine._policy.is_yielding,
+                flush_lock=engine._flush_lock,
+            )
+        if not engine._policy.yield_active:
+            engine._last_headphones_connected = hp
     dock_chg = getattr(effect, "dock_sleep_changed", False)
     if dock_chg:
         dock_act = bool(getattr(effect, "dock_sleep_active", False))
@@ -549,7 +689,10 @@ def handle_engine_fw2_side_effects(
     alert = getattr(effect, "battery_alert", None)
     if alert is not None and (chains := getattr(engine, "_auto_chains", None)) is not None:
         key, title, msg, level = alert
-        chains._notify_tray(key, title, msg, level=level)
+        try:
+            chains._notify_tray(key, title, msg, level=level, dedupe=False)
+        except TypeError:
+            chains._notify_tray(key, title, msg, level=level)
 
 
 __all__ = [

@@ -6,8 +6,8 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from dualsense_bridge.protocol.reports import OutputCommand
@@ -170,6 +170,22 @@ def _sanitize_audio_level(name: str, value: object) -> float:
     if not math.isfinite(val):
         return 0.0
     return 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else val)
+
+
+def _sanitize_trigger_axis(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be finite numeric (not {type(value).__name__})")
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if num <= 0.0:
+        return 0
+    if num >= 255.0:
+        return 255
+    return int(num)
 
 
 def _normalize_connection_mode(mode: object) -> str:
@@ -399,15 +415,15 @@ class AudioToTriggerEngine:
         *,
         connection_mode: str = "mock",
         now: float | None = None,
-        l2: int = 0,
-        r2: int = 0,
+        l2: int | float = 0,
+        r2: int | float = 0,
     ) -> tuple[OutputCommand | None, float, dict[str, Any]]:
         """Evaluate an audio RMS/peak sample; return (OutputCommand | None, ttl_s, status)."""
         conn = _normalize_connection_mode(connection_mode)
         clean_rms = _sanitize_audio_level("rms", rms)
         clean_peak = _sanitize_audio_level("peak", peak)
-        clean_l2 = max(0, min(255, int(l2))) if not isinstance(l2, bool) else 0
-        clean_r2 = max(0, min(255, int(r2))) if not isinstance(r2, bool) else 0
+        clean_l2 = _sanitize_trigger_axis("l2", l2)
+        clean_r2 = _sanitize_trigger_axis("r2", r2)
         exp_ts = _validate_explicit_timestamp(now)
         with self._lock:
             ts = time.monotonic() if exp_ts is None else exp_ts
@@ -439,3 +455,97 @@ class AudioToTriggerEngine:
             self._pulse_timestamps.append(ts)
             self._pulse_count += 1
             return cmd, pulse_s, self._status_locked(connection_mode=conn, ts=ts)
+
+
+class A2TReleaseHoldGate:
+    """Defer A2T TTL expiry and disable teardown while L2/R2 remains pulled (>= 16)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_cmd: OutputCommand | None = None
+        self._held_left: TriggerEffect | None = None
+        self._held_right: TriggerEffect | None = None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._last_cmd = None
+            self._held_left = None
+            self._held_right = None
+
+    def record_fire(self, cmd: OutputCommand, *, release_safe_gate: bool) -> None:
+        with self._lock:
+            if release_safe_gate:
+                self._last_cmd = cmd
+                if cmd.left_trigger is not None:
+                    self._held_left = None
+                if cmd.right_trigger is not None:
+                    self._held_right = None
+            else:
+                self._last_cmd = None
+                self._held_left = None
+                self._held_right = None
+
+    def has_hold(self) -> bool:
+        with self._lock:
+            return self._held_left is not None or self._held_right is not None
+
+    def should_flush_release(self, l2: int, r2: int) -> bool:
+        with self._lock:
+            return (self._held_left is not None and l2 < _TRIGGER_PULL_GATE) or (
+                self._held_right is not None and r2 < _TRIGGER_PULL_GATE
+            )
+
+    def sync_gate(
+        self, active_layers: Sequence[str], *, l2: int, r2: int, yield_active: bool
+    ) -> bool:
+        with self._lock:
+            if yield_active:
+                had = self._held_left is not None or self._held_right is not None
+                self._last_cmd = self._held_left = self._held_right = None
+                return had
+            if "AUDIO_TRIGGER" not in active_layers and self._last_cmd is not None:
+                last_cmd, self._last_cmd = self._last_cmd, None
+                if last_cmd.left_trigger is not None and l2 >= _TRIGGER_PULL_GATE:
+                    self._held_left = last_cmd.left_trigger
+                if last_cmd.right_trigger is not None and r2 >= _TRIGGER_PULL_GATE:
+                    self._held_right = last_cmd.right_trigger
+            released = False
+            if self._held_left is not None and l2 < _TRIGGER_PULL_GATE:
+                self._held_left, released = None, True
+            if self._held_right is not None and r2 < _TRIGGER_PULL_GATE:
+                self._held_right, released = None, True
+            return released
+
+    def apply_hold(
+        self, cmd: OutputCommand, *, active_source: str, yield_active: bool
+    ) -> OutputCommand:
+        if yield_active or active_source in ("MOD_UDP", "MANUAL_LAB", "TELEMETRY"):
+            return cmd
+        with self._lock:
+            hl, hr = self._held_left, self._held_right
+        if hl is None and hr is None:
+            return cmd
+        return replace(
+            cmd,
+            left_trigger=hl if hl is not None else cmd.left_trigger,
+            right_trigger=hr if hr is not None else cmd.right_trigger,
+        )
+
+    def defer_on_disable(
+        self, *, had_layer: bool, eff_gate: bool, l2: int, r2: int
+    ) -> bool:
+        with self._lock:
+            last_cmd, self._last_cmd = self._last_cmd, None
+            if had_layer and eff_gate and last_cmd is not None:
+                l_act = last_cmd.left_trigger is not None
+                r_act = last_cmd.right_trigger is not None
+                l_held = l_act and l2 >= _TRIGGER_PULL_GATE
+                r_held = r_act and r2 >= _TRIGGER_PULL_GATE
+                if l_held:
+                    self._held_left = last_cmd.left_trigger
+                if r_held:
+                    self._held_right = last_cmd.right_trigger
+                return (l_act or r_act) and ((not l_act or l_held) and (not r_act or r_held))
+            if not eff_gate:
+                self._held_left = self._held_right = None
+            return False
