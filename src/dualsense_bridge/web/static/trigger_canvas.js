@@ -3,22 +3,46 @@
 
 (function () {
   const $ = (id) => document.getElementById(id);
-  const ZONE_COUNT = 10;
-  const MAX_FORCE = 8;
-  const LOGICAL_W = 540;
-  const LOGICAL_H = 210;
+  const ZONE_COUNT = 10, MAX_FORCE = 8, LOGICAL_W = 540, LOGICAL_H = 210, MAX_HISTORY = 25;
   const RAMP_ZONES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8];
+  const TEMPLATES = {
+    wall: [0, 0, 0, 7, 7, 7, 7, 7, 7, 7],
+    fps: [0, 0, 6, 7, 2, 0, 0, 0, 0, 0],
+    scurve: [0, 1, 2, 4, 6, 7, 7, 8, 8, 8],
+  };
 
   let zones = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8];
-  let activeSide = "right";
-  let activeMode = "feedback";
-  let focusedZone = 0;
-  let hoveredZone = -1;
-  let painting = false;
-  let statusDebounceTimer = null;
+  let undoStack = [], redoStack = [];
+  let activeSide = "right", activeMode = "feedback", focusedZone = 0, hoveredZone = -1;
+  let painting = false, lastPaintZ = -1, lastPaintF = 0, statusDebounceTimer = null, lastPainterKey = "";
   let liveInput = { l2: 0, r2: 0, l2_feedback_status: 0, r2_feedback_status: 0 };
   let liveCurves = { left: Array(10).fill(0), right: Array(10).fill(0) };
   let cachedProfiles = [];
+
+  function syncHistoryButtons() {
+    const u = $("btn-painter-undo"), r = $("btn-painter-redo");
+    if (u) u.disabled = undoStack.length === 0;
+    if (r) r.disabled = redoStack.length === 0;
+  }
+  function pushHistory() {
+    const snap = zones.slice();
+    const prev = undoStack[undoStack.length - 1];
+    if (prev && prev.every((v, i) => v === snap[i])) return;
+    undoStack.push(snap);
+    if (undoStack.length > MAX_HISTORY) undoStack.shift();
+    redoStack = [];
+    syncHistoryButtons();
+  }
+  function applyHistoryStep(fromStack, toStack, label) {
+    if (!fromStack.length) return false;
+    toStack.push(zones.slice());
+    zones = fromStack.pop();
+    syncHistoryButtons();
+    syncZonesToLabInput(true);
+    drawPainterCanvas(true);
+    updatePainterStatus(label, true);
+    return true;
+  }
 
   function el(tag, props = {}, children = []) {
     const node = document.createElement(tag);
@@ -102,38 +126,43 @@
     return Math.max(0, Math.min(1, safeNum(series[lo], 0) * (1 - t) + safeNum(series[hi], 0) * t));
   }
 
-  function drawPainterCanvas() {
+  function drawPainterCanvas(force = false) {
     const canvas = $("painter-canvas");
     if (!canvas) return;
+    const fc = window.DSB && typeof window.DSB.isForcedColors === "function" ? window.DSB.isForcedColors() : false;
+    const theme = (document.documentElement && document.documentElement.getAttribute("data-theme")) || "dark";
+    const applied = activeSide === "left" ? liveCurves.left : liveCurves.right;
+    const nextKey = `${zones.join(",")}|${activeSide}|${focusedZone}|${hoveredZone}|${liveInput.l2}|${liveInput.r2}|${(applied || []).join(",")}|${fc}|${theme}|${window.devicePixelRatio || 1}`;
+    if (!force && nextKey === lastPainterKey) return;
+    lastPainterKey = nextKey;
     const ctx = window.DSB && typeof window.DSB.syncCanvasDpr === "function"
       ? window.DSB.syncCanvasDpr(canvas, LOGICAL_W, LOGICAL_H)
       : canvas.getContext("2d");
     if (!ctx) return;
     const pal = window.DSB && typeof window.DSB.getCanvasPalette === "function"
       ? window.DSB.getCanvasPalette(canvas)
-      : { forced: false, bg: "#070c18", text: "#94a3b8", accent: "#56ccf2" };
+      : { forced: false, isLight: false, bg: "#070c18", text: "#94a3b8", accent: "#56ccf2" };
     const b = getCanvasBounds();
     const colW = b.pw / ZONE_COUNT;
     ctx.clearRect(0, 0, b.w, b.h);
-    if (pal.forced) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, b.w, b.h); }
+    if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, b.w, b.h); }
     ctx.font = "10px ui-monospace, Consolas, monospace";
     for (let f = 0; f <= MAX_FORCE; f += 2) {
-      const y = b.t + b.ph - (f / MAX_FORCE) * b.ph;
-      ctx.strokeStyle = pal.forced ? pal.text : (f === 0 ? "rgba(148, 163, 184, 0.36)" : "rgba(71, 85, 105, 0.38)");
+      const y = Math.round(b.t + b.ph - (f / MAX_FORCE) * b.ph) + 0.5;
+      ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? (f === 0 ? "rgba(51, 65, 85, 0.45)" : "rgba(51, 65, 85, 0.22)") : (f === 0 ? "rgba(148, 163, 184, 0.36)" : "rgba(71, 85, 105, 0.38)"));
       ctx.lineWidth = 1;
       if (pal.forced && f > 0 && typeof ctx.setLineDash === "function") ctx.setLineDash([2, 4]);
       ctx.beginPath(); ctx.moveTo(b.l, y); ctx.lineTo(b.w - b.r, y); ctx.stroke();
       if (pal.forced && typeof ctx.setLineDash === "function") ctx.setLineDash([]);
-      ctx.fillStyle = pal.forced ? pal.text : "#94a3b8";
-      ctx.fillText(`F${f}`, 10, y + 3.5);
+      ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
+      ctx.fillText(`F${f}`, 10, y + 3);
     }
     const isLeft = activeSide === "left";
-    const strokeBase = pal.forced ? pal.accent : (isLeft ? "#56ccf2" : "#fb7185");
+    const strokeBase = pal.forced ? pal.accent : (pal.isLight ? (isLeft ? "#0369a1" : "#be123c") : (isLeft ? "#56ccf2" : "#fb7185"));
     const glowStroke = isLeft ? "rgba(86, 204, 242, 0.28)" : "rgba(251, 113, 133, 0.28)";
     const activeVal = isLeft ? liveInput.l2 : liveInput.r2;
     const activeLiveZone = activeVal > 4 ? Math.min(ZONE_COUNT - 1, Math.floor((activeVal / 255) * ZONE_COUNT)) : -1;
 
-    // 10 interactive rounded-top gradient zone bars
     const centers = [];
     for (let z = 0; z < ZONE_COUNT; z += 1) {
       const x = b.l + z * colW;
@@ -166,11 +195,11 @@
         ctx.lineWidth = z === focusedZone ? 1.8 : 1.1;
         ctx.stroke();
       }
-      ctx.fillStyle = pal.forced ? pal.text : (z === focusedZone ? "#f8fafc" : "#94a3b8");
+      ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? (z === focusedZone ? "#0f172a" : "#334155") : (z === focusedZone ? "#f8fafc" : "#94a3b8"));
       ctx.font = z === focusedZone ? "bold 10px ui-monospace, Consolas, monospace" : "10px ui-monospace, Consolas, monospace";
       ctx.fillText(`Z${z}`, x + colW / 2 - 7, b.h - b.b + 14);
       if (force > 0) {
-        ctx.fillStyle = pal.forced ? pal.text : "#e2e8f0";
+        ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#0f172a" : "#e2e8f0");
         ctx.font = "bold 10px ui-monospace, Consolas, monospace";
         ctx.fillText(String(force), x + colW / 2 - 3, Math.max(26, barY - 5));
       }
@@ -178,7 +207,7 @@
 
     ctx.save();
     ctx.lineJoin = "round"; ctx.lineCap = "round";
-    if (!pal.forced) {
+    if (!pal.forced && !pal.isLight) {
       ctx.strokeStyle = glowStroke; ctx.lineWidth = 5.5;
       ctx.beginPath(); centers.forEach(([cx, cy], i) => (i ? ctx.lineTo(cx, cy) : ctx.moveTo(cx, cy))); ctx.stroke();
     }
@@ -194,15 +223,14 @@
         ctx.fillStyle = isLeft ? "rgba(86, 204, 242, 0.24)" : "rgba(251, 113, 133, 0.24)"; ctx.fill();
       }
       ctx.beginPath(); ctx.arc(cx, cy, active ? 4.4 : 3.4, 0, Math.PI * 2);
-      ctx.fillStyle = pal.forced ? (active ? pal.text : pal.accent) : (active ? "#ffffff" : strokeBase); ctx.fill();
-      ctx.strokeStyle = pal.forced ? pal.bg : (active ? strokeBase : "#070c18"); ctx.lineWidth = 1.6; ctx.stroke();
+      ctx.fillStyle = pal.forced ? (active ? pal.text : pal.accent) : (active ? (pal.isLight ? "#0f172a" : "#ffffff") : strokeBase); ctx.fill();
+      ctx.strokeStyle = pal.forced ? pal.bg : (active ? strokeBase : pal.bg); ctx.lineWidth = 1.6; ctx.stroke();
       ctx.restore();
     });
 
-    const applied = isLeft ? liveCurves.left : liveCurves.right;
     if (Array.isArray(applied) && applied.length === ZONE_COUNT) {
       ctx.save();
-      ctx.strokeStyle = pal.forced ? pal.text : (isLeft ? "rgba(186, 230, 253, 0.85)" : "rgba(254, 205, 211, 0.85)");
+      ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? (isLeft ? "rgba(3, 105, 161, 0.72)" : "rgba(190, 18, 60, 0.72)") : (isLeft ? "rgba(186, 230, 253, 0.85)" : "rgba(254, 205, 211, 0.85)"));
       ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]);
       ctx.beginPath();
       applied.forEach((v, idx) => {
@@ -213,8 +241,8 @@
       ctx.stroke(); ctx.restore();
     }
 
-    const l2Raw = clampByte(liveInput.l2); const r2Raw = clampByte(liveInput.r2);
-    const l2Ratio = l2Raw / 255; const r2Ratio = r2Raw / 255;
+    const l2Raw = clampByte(liveInput.l2), r2Raw = clampByte(liveInput.r2);
+    const l2Ratio = l2Raw / 255, r2Ratio = r2Raw / 255;
     const drawTravel = (raw, ratio, side, color) => {
       if (raw <= 0) return;
       const x = b.l + ratio * b.pw;
@@ -225,11 +253,12 @@
       ctx.beginPath(); ctx.arc(x, iy, 3.6, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
       ctx.restore();
     };
-    drawTravel(l2Raw, l2Ratio, "left", pal.forced ? pal.accent : "#56ccf2");
-    drawTravel(r2Raw, r2Ratio, "right", pal.forced ? pal.text : "#fb7185");
-    ctx.fillStyle = pal.forced ? pal.text : "#cbd5e1";
+    drawTravel(l2Raw, l2Ratio, "left", pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#56ccf2"));
+    drawTravel(r2Raw, r2Ratio, "right", pal.forced ? pal.text : (pal.isLight ? "#be123c" : "#fb7185"));
+    ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#cbd5e1");
     ctx.font = "10px system-ui, ui-monospace, Consolas, monospace";
-    ctx.fillText("■ Редактор · ┄ Применено", b.l, 11);
+    const hoverTip = hoveredZone >= 0 ? ` · Z${hoveredZone}=F${zones[hoveredZone]}/8` : "";
+    ctx.fillText(`■ Редактор · ┄ Применено${hoverTip}`, b.l, 11);
     let pillRight = b.w - b.r;
     const drawTopPill = (raw, ratio, tag, textCol, borderCol) => {
       if (raw <= 0) return;
@@ -238,7 +267,7 @@
       ctx.font = "bold 9px ui-monospace, Consolas, monospace";
       const tw = typeof ctx.measureText === "function" ? ctx.measureText(label).width : label.length * 5.6;
       const pw = Math.max(40, Math.ceil(tw + 10)); const px = pillRight - pw; pillRight = px - 5;
-      ctx.fillStyle = pal.forced ? pal.bg : "rgba(7, 12, 24, 0.92)";
+      ctx.fillStyle = pal.forced ? pal.bg : (pal.isLight ? "rgba(248, 250, 253, 0.94)" : "rgba(7, 12, 24, 0.92)");
       ctx.strokeStyle = borderCol; ctx.lineWidth = 1;
       ctx.beginPath();
       if (typeof ctx.roundRect === "function") ctx.roundRect(px, 1, pw, 13, 4); else ctx.rect(px, 1, pw, 13);
@@ -246,8 +275,8 @@
       ctx.fillStyle = textCol; ctx.fillText(label, px + 5, 10.5);
       ctx.restore();
     };
-    drawTopPill(r2Raw, r2Ratio, "R2", pal.forced ? pal.text : "#fda4af", pal.forced ? pal.text : "#fb7185");
-    drawTopPill(l2Raw, l2Ratio, "L2", pal.forced ? pal.accent : "#7dd3fc", pal.forced ? pal.accent : "#56ccf2");
+    drawTopPill(r2Raw, r2Ratio, "R2", pal.forced ? pal.text : (pal.isLight ? "#be123c" : "#fda4af"), pal.forced ? pal.text : (pal.isLight ? "#be123c" : "#fb7185"));
+    drawTopPill(l2Raw, l2Ratio, "L2", pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#7dd3fc"), pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#56ccf2"));
   }
 
   function updatePainterStatus(extra = "", immediate = true) {
@@ -277,20 +306,30 @@
     return { z, force };
   }
 
-  function paintFromPointer(evt, immediateStatus = false) {
+  function paintFromPointer(evt, immediateStatus = false, interpolate = false) {
     const canvas = $("painter-canvas");
     if (!canvas) return;
     const { z, force } = zoneFromPointer(canvas, evt);
+    let changedForce = false;
+    if (interpolate && lastPaintZ >= 0 && lastPaintZ !== z) {
+      const steps = Math.abs(z - lastPaintZ);
+      for (let i = 1; i <= steps; i += 1) {
+        const iz = Math.round(lastPaintZ + ((z - lastPaintZ) * i) / steps);
+        const iForce = Math.max(0, Math.min(MAX_FORCE, Math.round(lastPaintF + ((force - lastPaintF) * i) / steps)));
+        if (zones[iz] !== iForce) { zones[iz] = iForce; changedForce = true; }
+      }
+    } else if (zones[z] !== force) {
+      zones[z] = force;
+      changedForce = true;
+    }
     const changedZone = focusedZone !== z;
-    const changedForce = zones[z] !== force;
+    lastPaintZ = z;
+    lastPaintF = force;
     if (!changedZone && !changedForce && hoveredZone === z) return;
     focusedZone = z;
     hoveredZone = z;
-    if (changedForce) {
-      zones[z] = force;
-      syncZonesToLabInput(true);
-    }
-    drawPainterCanvas();
+    if (changedForce) syncZonesToLabInput(true);
+    drawPainterCanvas(true);
     updatePainterStatus("", immediateStatus);
   }
 
@@ -298,16 +337,17 @@
     const sideSel = makeSelect("painter-side", [["right", "Right (R2)"], ["left", "Left (L2)"]], "Сторона редактора кривой");
     const modeSel = makeSelect("painter-mode", [["feedback", "0x21 Feedback (Zones)"], ["vibration", "0x26 Vibration (Zones)"]], "Режим зон");
     const canvas = el("canvas", {
-      id: "painter-canvas",
-      className: "painter-canvas",
-      width: String(LOGICAL_W),
-      height: String(LOGICAL_H),
-      tabindex: "0",
-      role: "application",
-      "aria-describedby": "painter-status",
-      "aria-label": "Интерактивный редактор сопротивления триггера по 10 зонам (0..8). Стрелки влево/вправо выбирают зону, вверх/вниз или цифры 0–8 задают силу.",
+      id: "painter-canvas", className: "painter-canvas", width: String(LOGICAL_W), height: String(LOGICAL_H),
+      tabindex: "0", role: "application", "aria-describedby": "painter-status",
+      "aria-label": "Интерактивный редактор сопротивления триггера по 10 зонам (0..8). Стрелки ←/→ выбирают зону, ↑/↓ или 0–8 задают силу, Ctrl+Z/Y отмена.",
     });
-    const status = el("div", { id: "painter-status", className: "hint painter-status", role: "status", "aria-live": "polite", textContent: "Перетаскивайте по зонам 0..9 или используйте клавиши ←/→, ↑/↓, 0–8." });
+    const status = el("div", { id: "painter-status", className: "hint painter-status", role: "status", "aria-live": "polite", textContent: "Перетаскивайте по зонам 0..9 или используйте ←/→, ↑/↓, 0–8, Ctrl+Z/Y." });
+    const btnUndo = el("button", { id: "btn-painter-undo", type: "button", className: "btn btn-secondary btn-xs", disabled: "true", title: "Отменить (Ctrl+Z)", textContent: "↶ Отмена" });
+    const btnRedo = el("button", { id: "btn-painter-redo", type: "button", className: "btn btn-secondary btn-xs", disabled: "true", title: "Повторить (Ctrl+Y)", textContent: "↷ Повтор" });
+    const btnWall = el("button", { id: "btn-painter-wall", type: "button", className: "btn btn-secondary btn-xs", textContent: "Стена" });
+    const btnFps = el("button", { id: "btn-painter-fps", type: "button", className: "btn btn-secondary btn-xs", textContent: "Курок FPS" });
+    const btnScurve = el("button", { id: "btn-painter-scurve", type: "button", className: "btn btn-secondary btn-xs", textContent: "S-кривая" });
+    const btnMirror = el("button", { id: "btn-painter-mirror", type: "button", className: "btn btn-secondary btn-xs", textContent: "L2↔R2" });
     const btnRamp = el("button", { id: "btn-painter-ramp", type: "button", className: "btn btn-secondary btn-xs", textContent: "Рампа (0..8)" });
     const btnClear = el("button", { id: "btn-painter-clear", type: "button", className: "btn btn-secondary btn-xs", textContent: "Очистить (0)" });
     const btnApply = el("button", { id: "btn-painter-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить 10 зон" });
@@ -316,98 +356,84 @@
       el("label", {}, [document.createTextNode("Сторона"), sideSel]),
       el("label", {}, [document.createTextNode("Режим зон"), modeSel]),
     ]);
-
     const card = el("article", { className: "card" }, [
       el("div", { className: "card-header" }, [
         el("h2", { textContent: "Интерактивный 10-зонный редактор триггера" }),
         el("span", { id: "painter-fb-badge", className: "badge badge-accent", textContent: "L2 0x00 · R2 0x00" }),
       ]),
-      controls,
-      canvas,
-      status,
-      el("div", { className: "btn-row wrap" }, [btnRamp, btnClear, btnApply]),
+      controls, canvas, status,
+      el("div", { className: "btn-row wrap" }, [btnUndo, btnRedo, btnWall, btnFps, btnScurve, btnRamp, btnMirror, btnClear, btnApply]),
     ]);
 
-    sideSel.addEventListener("change", () => {
-      activeSide = sideSel.value;
+    const applyTemplate = (arr, label) => {
+      pushHistory();
+      zones = arr.slice();
       syncZonesToLabInput(true);
-      drawPainterCanvas();
-      updatePainterStatus();
+      drawPainterCanvas(true);
+      updatePainterStatus(label, true);
+    };
+    btnUndo.addEventListener("click", () => applyHistoryStep(undoStack, redoStack, "Отменено"));
+    btnRedo.addEventListener("click", () => applyHistoryStep(redoStack, undoStack, "Повторено"));
+    btnWall.addEventListener("click", () => applyTemplate(TEMPLATES.wall, "Шаблон «Стена»"));
+    btnFps.addEventListener("click", () => applyTemplate(TEMPLATES.fps, "Шаблон «Курок FPS»"));
+    btnScurve.addEventListener("click", () => applyTemplate(TEMPLATES.scurve, "Шаблон «S-кривая»"));
+    btnMirror.addEventListener("click", () => {
+      const other = activeSide === "left" ? liveCurves.right : liveCurves.left;
+      const mapped = Array.isArray(other) && other.length === ZONE_COUNT ? other.map((v) => Math.max(0, Math.min(MAX_FORCE, Math.round(safeNum(v, 0) * MAX_FORCE)))) : zones.slice();
+      applyTemplate(mapped, "Скопировано с противоположного триггера");
     });
-    modeSel.addEventListener("change", () => {
-      activeMode = modeSel.value;
-      syncZonesToLabInput(true);
-    });
+
+    sideSel.addEventListener("change", () => { activeSide = sideSel.value; syncZonesToLabInput(true); drawPainterCanvas(true); updatePainterStatus(); });
+    modeSel.addEventListener("change", () => { activeMode = modeSel.value; syncZonesToLabInput(true); });
     canvas.addEventListener("pointerdown", (evt) => {
       if (evt.pointerType === "mouse" && evt.button !== 0) return;
-      painting = true;
+      pushHistory();
+      painting = true; lastPaintZ = -1;
       canvas.focus();
       if (typeof canvas.setPointerCapture === "function") {
         try { canvas.setPointerCapture(evt.pointerId); } catch (_err) { /* ignore synthetic events */ }
       }
-      paintFromPointer(evt, true);
+      paintFromPointer(evt, true, false);
     });
     canvas.addEventListener("pointermove", (evt) => {
       if (painting) {
-        if (evt.pointerType === "mouse" && (evt.buttons & 1) === 0) {
-          painting = false;
-          updatePainterStatus("", true);
-          return;
-        }
-        paintFromPointer(evt, false);
+        if (evt.pointerType === "mouse" && (evt.buttons & 1) === 0) { painting = false; lastPaintZ = -1; updatePainterStatus("", true); return; }
+        paintFromPointer(evt, false, true);
         return;
       }
       const { z } = zoneFromPointer(canvas, evt);
-      if (hoveredZone !== z) {
-        hoveredZone = z;
-        drawPainterCanvas();
-      }
+      if (hoveredZone !== z) { hoveredZone = z; drawPainterCanvas(true); }
     });
-    canvas.addEventListener("pointerleave", () => {
-      if (hoveredZone !== -1) {
-        hoveredZone = -1;
-        drawPainterCanvas();
-      }
-    });
-    const stopPaint = () => {
-      if (painting) {
-        painting = false;
-        updatePainterStatus("", true);
-      }
-    };
+    canvas.addEventListener("pointerleave", () => { if (hoveredZone !== -1) { hoveredZone = -1; drawPainterCanvas(true); } });
+    const stopPaint = () => { if (painting) { painting = false; lastPaintZ = -1; updatePainterStatus("", true); } };
     canvas.addEventListener("pointerup", stopPaint);
     canvas.addEventListener("pointercancel", stopPaint);
     canvas.addEventListener("lostpointercapture", stopPaint);
     window.addEventListener("blur", stopPaint);
     canvas.addEventListener("keydown", (evt) => {
+      if ((evt.ctrlKey || evt.metaKey) && !evt.altKey) {
+        const k = String(evt.key || "").toLowerCase();
+        if (k === "z" && !evt.shiftKey) { evt.preventDefault(); applyHistoryStep(undoStack, redoStack, "Отменено"); return; }
+        if (k === "y" || (k === "z" && evt.shiftKey)) { evt.preventDefault(); applyHistoryStep(redoStack, undoStack, "Повторено"); return; }
+      }
       let handled = true;
       if (evt.key === "ArrowLeft") focusedZone = Math.max(0, focusedZone - 1);
       else if (evt.key === "ArrowRight") focusedZone = Math.min(ZONE_COUNT - 1, focusedZone + 1);
       else if (evt.key === "Home") focusedZone = 0;
       else if (evt.key === "End") focusedZone = ZONE_COUNT - 1;
-      else if (evt.key === "ArrowUp") zones[focusedZone] = Math.min(MAX_FORCE, zones[focusedZone] + 1);
-      else if (evt.key === "ArrowDown") zones[focusedZone] = Math.max(0, zones[focusedZone] - 1);
-      else if (/^[0-8]$/.test(evt.key)) zones[focusedZone] = Number(evt.key);
+      else if (evt.key === "ArrowUp") { pushHistory(); zones[focusedZone] = Math.min(MAX_FORCE, zones[focusedZone] + 1); }
+      else if (evt.key === "ArrowDown") { pushHistory(); zones[focusedZone] = Math.max(0, zones[focusedZone] - 1); }
+      else if (/^[0-8]$/.test(evt.key)) { pushHistory(); zones[focusedZone] = Number(evt.key); }
       else handled = false;
       if (!handled) return;
       evt.preventDefault();
       syncZonesToLabInput(true);
-      drawPainterCanvas();
+      drawPainterCanvas(true);
       updatePainterStatus("", true);
     });
 
-    btnRamp.addEventListener("click", () => {
-      zones = RAMP_ZONES.slice();
-      syncZonesToLabInput(true);
-      drawPainterCanvas();
-      updatePainterStatus("Рампа применена", true);
-    });
-    btnClear.addEventListener("click", () => {
-      zones = Array(ZONE_COUNT).fill(0);
-      syncZonesToLabInput(true);
-      drawPainterCanvas();
-      updatePainterStatus("Зоны очищены", true);
-    });
+    btnRamp.addEventListener("click", () => applyTemplate(RAMP_ZONES, "Рампа применена"));
+    btnClear.addEventListener("click", () => applyTemplate(Array(ZONE_COUNT).fill(0), "Зоны очищены"));
     btnApply.addEventListener("click", window.DSB.safeButtonAction(btnApply, async () => {
       syncZonesToLabInput(false);
       const freq = activeMode === "vibration" ? Math.max(1, Number(($("trig-freq") && $("trig-freq").value) || 28)) : 0;
@@ -496,7 +522,9 @@
       return;
     }
     try {
-      const data = await window.DSB.apiJson("/api/profiles");
+      const data = typeof window.DSB.getProfilesCached === "function"
+        ? await window.DSB.getProfilesCached(forceFetch)
+        : await window.DSB.apiJson("/api/profiles");
       if (data.trigger_presets && (!window.DSB.presets || !Object.keys(window.DSB.presets).length)) {
         window.DSB.presets = data.trigger_presets;
       }
@@ -561,6 +589,7 @@
     const btnDecode = el("button", { id: "btn-recipe-decode", type: "button", className: "btn btn-secondary btn-xs", textContent: "Проверить код" });
     const btnApplyRec = el("button", { id: "btn-recipe-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить DSB1:" });
     const btnSaveRec = el("button", { id: "btn-recipe-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить профиль" });
+    const btnLabSave = el("button", { id: "btn-lab-save-profile", type: "button", className: "btn btn-secondary btn-xs", textContent: "Сохранить как профиль" });
 
     btnExport.addEventListener("click", window.DSB.safeButtonAction(btnExport, async () => {
       const choice = srcSel.value;
@@ -633,6 +662,29 @@
     btnDecode.addEventListener("click", window.DSB.safeButtonAction(btnDecode, () => runImport({ applyNow: false, saveProfile: false })));
     btnApplyRec.addEventListener("click", window.DSB.safeButtonAction(btnApplyRec, () => runImport({ applyNow: true, saveProfile: false })));
     btnSaveRec.addEventListener("click", window.DSB.safeButtonAction(btnSaveRec, () => runImport({ applyNow: true, saveProfile: true })));
+    btnLabSave.addEventListener("click", window.DSB.safeButtonAction(btnLabSave, async () => {
+      const pid = saveIdInp.value.trim();
+      if (!/^[a-zA-Z0-9_-]{2,48}$/.test(pid)) {
+        throw new Error("Укажите ID профиля (2–48 символов: латиница, цифры, _ или -).");
+      }
+      const out = (window.DSB.lastSnapshot && window.DSB.lastSnapshot.output) || {};
+      const customName = saveNameInp.value.trim() || pid;
+      await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(pid)}`, "POST", {
+        id: pid,
+        name: customName,
+        description: "Пользовательский профиль из Trigger Lab",
+        left_trigger: out.left_trigger || { mode: "off" },
+        right_trigger: out.right_trigger || { mode: "off" },
+        lightbar_rgb: out.lightbar_rgb || [0, 112, 243],
+        player_leds: out.player_leds ?? 4,
+        mute_led: out.mute_led ?? 0,
+        preserve_audio_haptics: out.preserve_audio_haptics !== false,
+      });
+      if (typeof window.DSB.reloadProfilesAndGames === "function") await window.DSB.reloadProfilesAndGames(true);
+      else await refreshRecipeProfileSelect(true);
+      window.DSB.setText(statusOut, `Текущие настройки Trigger Lab сохранены как профиль «${customName}» (${pid}).`);
+      window.DSB.showAlert(`Профиль «${customName}» сохранён.`);
+    }));
 
     return el("article", { className: "card" }, [
       el("div", { className: "card-header" }, [
@@ -655,7 +707,7 @@
         el("label", {}, [document.createTextNode("Сохранить как ID (опц.)"), saveIdInp]),
         el("label", {}, [document.createTextNode("Имя при сохранении (опц.)"), saveNameInp]),
       ]),
-      el("div", { className: "btn-row wrap" }, [btnExport, btnCopy, btnDecode, btnApplyRec, btnSaveRec]),
+      el("div", { className: "btn-row wrap" }, [btnExport, btnCopy, btnDecode, btnApplyRec, btnSaveRec, btnLabSave]),
       statusOut,
     ]);
   }
@@ -689,11 +741,11 @@
     populatePresetSelectors();
   });
   window.addEventListener("dsb:tab-change", (evt) => {
-    if (evt.detail && evt.detail.tab === "triggers") drawPainterCanvas();
+    if (evt.detail && evt.detail.tab === "triggers") drawPainterCanvas(true);
   });
   window.addEventListener("dsb:theme-change", () => {
     const p = $("tab-triggers");
-    if (!p || !p.hidden) drawPainterCanvas();
+    if (!p || !p.hidden) drawPainterCanvas(true);
   });
 
   window.addEventListener("DOMContentLoaded", () => {
@@ -701,7 +753,7 @@
     if (!host) return;
     const grid = el("div", { className: "grid-2" }, [buildPainterCard(), buildAbAndRecipeCard()]);
     host.replaceChildren(grid);
-    drawPainterCanvas();
+    drawPainterCanvas(true);
     populatePresetSelectors();
     if (Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) {
       renderRecipeProfileSelect(window.DSB.profiles);
