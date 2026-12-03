@@ -1,0 +1,103 @@
+rules:
+  - id: dsb-no-innerhtml-xss
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Strict CSP/XSS invariant: innerHTML, outerHTML, insertAdjacentHTML, and
+      document.write are forbidden in DualSense Bridge Web UI. Use DOM nodes and
+      textContent instead.
+    pattern-either:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern: $EL.innerHTML += $VAL
+      - pattern: $EL.outerHTML = $VAL
+      - pattern: $EL.insertAdjacentHTML(...)
+      - pattern: document.write(...)
+      - pattern: document.writeln(...)
+
+  - id: dsb-no-inline-style-csp
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Strict CSP invariant (style-src 'self'): direct .style mutations, cssText,
+      and setAttribute("style", ...) are forbidden. Use CSS classes or data-*
+      attributes instead.
+    pattern-either:
+      - pattern: $EL.style.$PROP = $VAL
+      - pattern: $EL.style[$KEY] = $VAL
+      - pattern: $EL.style.setProperty(...)
+      - pattern: $EL.setAttribute("style", ...)
+      - pattern: $EL.setAttribute('style', ...)
+
+  - id: dsb-no-dangerous-exec
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Zero-exec security invariant: shell=True, eval(), exec(), pickle.loads(),
+      and unsafe yaml.load() without SafeLoader are forbidden.
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: subprocess.check_call(..., shell=True, ...)
+      - pattern: subprocess.check_output(..., shell=True, ...)
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader)
+
+  - id: dsb-no-raw-zip-extractall
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Zip-Slip defense invariant: ZipFile.extractall() and ZipFile.extract() are
+      forbidden. Stream validated members with bounded byte/ratio caps instead.
+    pattern-either:
+      - pattern: $ZF.extractall(...)
+      - pattern: $ZF.extract(...)
+
+  - id: dsb-no-insecure-tls-or-redirects
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Network allowlist invariant: TLS verification bypass (verify=False) and
+      automatic redirect following (allow_redirects=True / follow_redirects=True)
+      are forbidden. Validate every redirect hop manually against the HTTPS allowlist.
+    pattern-either:
+      - pattern: $FN(..., verify=False, ...)
+      - pattern: $FN(..., allow_redirects=True, ...)
+      - pattern: $FN(..., follow_redirects=True, ...)
+
+  - id: dsb-no-anticheat-forbidden-win32
+    languages: [python]
+    severity: ERROR
+    paths:
+      include:
+        - src/**
+    message: >-
+      Zero-Hook / Anti-Cheat safety invariant: SendInput, BluetoothRemoveDevice,
+      and OpenProcess are strictly forbidden in DualSense Bridge runtime code.
+    pattern-either:
+      - pattern: $OBJ.SendInput(...)
+      - pattern: SendInput(...)
+      - pattern: $OBJ.BluetoothRemoveDevice(...)
+      - pattern: BluetoothRemoveDevice(...)
+      - pattern: $OBJ.OpenProcess(...)
+      - pattern: OpenProcess(...)
+      - pattern: $OBJ.SendInput
+      - pattern: $OBJ.BluetoothRemoveDevice
+      - pattern: $OBJ.OpenProcess
+
+  - id: dsb-no-dev-home-path-leak
+    languages: [generic]
+    severity: ERROR
+    paths:
+      exclude:
+        - .semgrep/**
+    message: >-
+      Zero-PII invariant: developer home directory path leaked into tracked
+      source, static asset, or catalog file.
+    pattern-regex: "(?i)(?:C:[\\\\/]Users[\\\\/]Will|/Users/Will)"

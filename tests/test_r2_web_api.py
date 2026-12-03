@@ -1008,7 +1008,9 @@ def test_wave4_fix01_fix02_fix03_fix08_fix09_security_and_pii_hardening(
         "_is_windows_reserved_filename",
         "._arbiter",
         '"_arbiter"',
-        "_explicit_mock",
+        "._explicit_mock",
+        '"_explicit_mock"',
+        "'_explicit_mock'",
         '"_req"',
         "._req",
     )
