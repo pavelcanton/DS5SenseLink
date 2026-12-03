@@ -46,6 +46,23 @@
 
   function buildSimpleDualSenseSvg() {
     const defs = svgEl("defs", {}, [
+      svgEl("linearGradient", { id: "easy-ds-shell", x1: "0%", y1: "0%", x2: "0%", y2: "100%" }, [
+        svgEl("stop", { class: "ds-shell-s0", offset: "0%", "stop-color": "#1e293b" }),
+        svgEl("stop", { class: "ds-shell-s1", offset: "55%", "stop-color": "#11192c" }),
+        svgEl("stop", { class: "ds-shell-s2", offset: "100%", "stop-color": "#0b1120" }),
+      ]),
+      svgEl("linearGradient", { id: "easy-ds-trim", x1: "0%", y1: "0%", x2: "0%", y2: "100%" }, [
+        svgEl("stop", { class: "ds-trim-s0", offset: "0%", "stop-color": "#0a0f1d" }),
+        svgEl("stop", { class: "ds-trim-s1", offset: "100%", "stop-color": "#151f33" }),
+      ]),
+      svgEl("linearGradient", { id: "easy-ds-pad", x1: "0%", y1: "0%", x2: "0%", y2: "100%" }, [
+        svgEl("stop", { class: "ds-pad-s0", offset: "0%", "stop-color": "#1c273d" }),
+        svgEl("stop", { class: "ds-pad-s1", offset: "100%", "stop-color": "#0f172a" }),
+      ]),
+      svgEl("radialGradient", { id: "easy-ds-well", cx: "50%", cy: "45%", r: "55%" }, [
+        svgEl("stop", { class: "ds-well-s0", offset: "0%", "stop-color": "#162136" }),
+        svgEl("stop", { class: "ds-well-s1", offset: "100%", "stop-color": "#070c17" }),
+      ]),
       svgEl("radialGradient", { id: "easy-ds-lb-ambient", cx: "50%", cy: "50%", r: "50%" }, [
         svgEl("stop", { id: "easy-svg-lb-stop-0", offset: "0%", "stop-color": "#0070f3", "stop-opacity": "0.18" }),
         svgEl("stop", { id: "easy-svg-lb-stop-1", offset: "58%", "stop-color": "#0070f3", "stop-opacity": "0.06" }),
@@ -78,11 +95,11 @@
       svgEl("rect", { class: "ds-trig-pill", x: "376", y: "10", width: "28", height: "17", rx: "5", fill: "#0f172a", stroke: "#475569" }),
       svgEl("text", { class: "ds-trig-lbl", x: "390", y: "22", "text-anchor": "middle", fill: "#e2e8f0", "font-size": "10", "font-weight": "700" }, [document.createTextNode("R2")]),
       svgEl("rect", { id: "easy-svg-btn-r1", class: "ds-bumper", x: "304", y: "32", width: "56", height: "10", rx: "5", fill: "#1e293b", stroke: "#475569" }),
-      svgEl("path", { class: "ds-shell", d: "M90,46 C62,46 40,76 34,122 L24,206 C20,235 45,250 68,240 L114,191 L326,191 L372,240 C395,250 420,235 416,206 L406,122 C400,76 378,46 350,46 Z", fill: "#182338", stroke: "#475569", "stroke-width": "2.2" }),
-      svgEl("path", { class: "ds-trim", d: "M114,191 L126,144 C132,132 146,129 162,129 L278,129 C294,129 308,132 314,144 L326,191 Z", fill: "#0f172a", stroke: "#334155", "stroke-width": "1.3" }),
+      svgEl("path", { class: "ds-shell-body", d: "M90,46 C62,46 40,76 34,122 L24,206 C20,235 45,250 68,240 L114,191 L326,191 L372,240 C395,250 420,235 416,206 L406,122 C400,76 378,46 350,46 Z", fill: "url(#easy-ds-shell)", stroke: "#475569", "stroke-width": "2.2" }),
+      svgEl("path", { class: "ds-trim-body", d: "M114,191 L126,144 C132,132 146,129 162,129 L278,129 C294,129 308,132 314,144 L326,191 Z", fill: "url(#easy-ds-trim)", stroke: "#273549", "stroke-width": "1.3" }),
       svgEl("rect", { id: "easy-svg-btn-create", x: "134", y: "61", width: "5", height: "13", rx: "2.5", fill: "#334155" }),
       svgEl("rect", { id: "easy-svg-btn-options", x: "301", y: "61", width: "5", height: "13", rx: "2.5", fill: "#334155" }),
-      svgEl("path", { class: "ds-pad", d: "M148,53 L292,53 L285,126 C284,129 281,130 278,130 L162,130 C159,130 156,129 155,126 Z", fill: "#1e293b", stroke: "#475569", "stroke-width": "1.8" }),
+      svgEl("path", { class: "ds-pad-body", d: "M148,53 L292,53 L285,126 C284,129 281,130 278,130 L162,130 C159,130 156,129 155,126 Z", fill: "url(#easy-ds-pad)", stroke: "#334155", "stroke-width": "1.8" }),
       svgEl("circle", { id: "easy-svg-touch-0", cx: "220", cy: "86", r: "5.2", fill: "#38bdf8", opacity: "0" }),
       svgEl("circle", { id: "easy-svg-touch-1", cx: "238", cy: "86", r: "5.2", fill: "#fb7185", opacity: "0" }),
       svgEl("path", { id: "easy-svg-lb-l", d: "M148,57 L154,123", stroke: "#0070f3", "stroke-width": "4.4", "stroke-linecap": "round" }),
@@ -109,9 +126,9 @@
       svgEl("path", { class: "ds-face-glyph", d: "M336.2,122.2 L343.8,129.8 M343.8,122.2 L336.2,129.8", stroke: "#7dd3fc", "stroke-width": "1.5", "stroke-linecap": "round", "pointer-events": "none" }),
       svgEl("circle", { id: "easy-svg-btn-squ", class: "ds-face-btn", cx: "319", cy: "105", r: "10", fill: "#1e293b", stroke: "#c084fc", "stroke-width": "1.8" }),
       svgEl("rect", { class: "ds-face-glyph", x: "314.8", y: "100.8", width: "8.4", height: "8.4", rx: "1", fill: "none", stroke: "#e9d5ff", "stroke-width": "1.4", "pointer-events": "none" }),
-      svgEl("circle", { class: "ds-well", cx: "155", cy: "160", r: "25", fill: "#0b1220", stroke: "#475569", "stroke-width": "2" }),
+      svgEl("circle", { class: "ds-well-body", cx: "155", cy: "160", r: "25", fill: "url(#easy-ds-well)", stroke: "#475569", "stroke-width": "2" }),
       svgEl("circle", { id: "easy-svg-ls-dot", cx: "155", cy: "160", r: "9.5", fill: "#38bdf8", stroke: "#bae6fd", "stroke-width": "1.4" }),
-      svgEl("circle", { class: "ds-well", cx: "285", cy: "160", r: "25", fill: "#0b1220", stroke: "#475569", "stroke-width": "2" }),
+      svgEl("circle", { class: "ds-well-body", cx: "285", cy: "160", r: "25", fill: "url(#easy-ds-well)", stroke: "#475569", "stroke-width": "2" }),
       svgEl("circle", { id: "easy-svg-rs-dot", cx: "285", cy: "160", r: "9.5", fill: "#38bdf8", stroke: "#bae6fd", "stroke-width": "1.4" }),
     ];
     return svgEl("svg", { id: "easy-ds-svg", class: "ds-svg-shared disconnected", viewBox: "0 0 440 264", role: "img", "aria-label": "Интерактивная схема DualSense" }, kids);
@@ -149,7 +166,7 @@
     };
     const wrap = svg.parentElement;
     if (wrap && !$("ds-trig-summary")) {
-      const strip = mkEl("div", { id: "ds-trig-summary", className: "badge-row ds-trig-summary" }, [
+      const strip = mkEl("div", { id: "ds-trig-summary", className: "badge-row trigger-summary-strip" }, [
         mkEl("span", { id: "ds-trig-sum-l2", className: "badge badge-info", textContent: "L2: Выкл · S0" }),
         mkEl("span", { id: "ds-trig-sum-r2", className: "badge badge-info", textContent: "R2: Выкл · S0" }),
       ]);

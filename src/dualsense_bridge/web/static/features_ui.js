@@ -411,7 +411,10 @@
     window.DSB.setText($("a2t-limited"), Math.max(0, Math.round(safeNum(st.rate_limited_count, 0))));
     window.DSB.setText($("a2t-max-hz"), `${safeNum(st.max_hz, 10)} Hz`);
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.pushA2tSample === "function") {
-      window.DSB_WIDGETS.pushA2tSample(peak, ema, safeNum(cfg.threshold, 0.35), Boolean(st.active));
+      window.DSB_WIDGETS.pushA2tSample({
+        last_peak: peak, ema_floor: ema, active: Boolean(st.active),
+        config: { threshold: safeNum(cfg.threshold, 0.35) },
+      });
     }
 
     if (!forceSync && (a2tDirty || a2tInFlight > 0)) return;

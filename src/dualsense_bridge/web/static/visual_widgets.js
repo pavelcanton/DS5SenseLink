@@ -37,6 +37,24 @@
     return Number.isFinite(n) ? n : fb;
   }
 
+  async function copyTextSafe(text, selectEl = null) {
+    const str = String(text || "");
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try { await navigator.clipboard.writeText(str); return true; } catch (_e) { /* fallback */ }
+    }
+    if (selectEl && typeof selectEl.select === "function") {
+      selectEl.focus(); selectEl.select();
+      try { return typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); } catch (_e) { return false; }
+    }
+    if (document.body) {
+      const ta = el("textarea", { className: "sr-only", value: str, readOnly: true });
+      document.body.append(ta);
+      try { ta.focus(); ta.select(); return typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); }
+      catch (_e) { return false; } finally { ta.remove(); }
+    }
+    return false;
+  }
+
   // --- 1. UNIVERSAL ESCAPE LAYER STACK WITH FOCUS RESTORE (CJ-52, U1-08) ---
   const escapeLayers = [];
 
@@ -192,11 +210,11 @@
     const spec = PRESET_CURVES[presetId] || PRESET_CURVES.auto;
     const scale = Math.max(0, Math.min(1, finiteNum(strengthPct, 80) / 100));
     const lLine = svgEl("polyline", {
-      class: "feel-spark-l2", fill: "none", stroke: "#38bdf8", "stroke-width": "1.6",
+      class: "feel-spark-l2 spark-l2", fill: "none", stroke: "#38bdf8", "stroke-width": "1.6",
       "stroke-linecap": "round", "stroke-linejoin": "round", points: curveToPoints(spec.l, scale),
     });
     const rLine = svgEl("polyline", {
-      class: "feel-spark-r2", fill: "none", stroke: "#fb7185", "stroke-width": "1.6",
+      class: "feel-spark-r2 spark-r2", fill: "none", stroke: "#fb7185", "stroke-width": "1.6",
       "stroke-linecap": "round", "stroke-linejoin": "round", points: curveToPoints(spec.r, scale),
     });
     const svg = svgEl("svg", {
@@ -366,15 +384,18 @@
       const x = padL + (pw * i) / (A2T_LEN - 1);
       const y = padT + ph - a2tPeak[idx] * ph;
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      if (a2tPulse[idx]) {
-        ctx.save();
-        ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#047857" : "#10b981");
-        ctx.lineWidth = 1.6;
-        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
-        ctx.restore();
-      }
     }
     ctx.stroke();
+    ctx.save();
+    ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#047857" : "#10b981");
+    ctx.lineWidth = 1.6;
+    for (let i = 0; i < A2T_LEN; i += 1) {
+      const idx = (a2tHead + i) % A2T_LEN;
+      if (!a2tPulse[idx]) continue;
+      const x = padL + (pw * i) / (A2T_LEN - 1);
+      ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
+    }
+    ctx.restore();
     ctx.font = "10px ui-monospace, Consolas, monospace";
     ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
     ctx.fillText("A2T Peak · EMA · Порог · PULSE", padL + 2, 11);
@@ -383,31 +404,34 @@
   function mountAudioScopes() {
     const btHex = $("bt-tlv-hex");
     if (btHex && !$("vcm-scope-canvas")) {
-      const hexBox = btHex.closest ? btHex.closest(".hex-box") : btHex.parentElement;
       const scope = el("canvas", {
-        id: "vcm-scope-canvas", className: "dsb-scope-canvas mt-sm",
+        id: "vcm-scope-canvas", className: "scope-canvas mt-sm",
         width: "460", height: "96", role: "img",
         "aria-label": "Осциллограф стерео VCM и BT 0x32",
       });
-      if (hexBox && hexBox.parentNode) {
-        hexBox.parentNode.insertBefore(scope, hexBox);
-        if (hexBox.tagName !== "DETAILS") {
-          const det = el("details", { className: "add-drawer mt-sm" }, [
-            el("summary", { textContent: "BT 3kHz TLV 0x12 (сырой HEX 64B int8)" }),
-            el("div", { className: "drawer-body" }, [btHex]),
-          ]);
-          hexBox.replaceWith(det);
+      const existingDet = btHex.closest ? btHex.closest("details") : null;
+      if (existingDet && existingDet.parentNode) {
+        existingDet.parentNode.insertBefore(scope, existingDet);
+      } else {
+        const hexBox = btHex.closest ? btHex.closest(".hex-box") : btHex.parentElement;
+        if (hexBox && hexBox.parentNode) {
+          hexBox.parentNode.insertBefore(scope, hexBox);
+          if (hexBox.tagName !== "DETAILS") {
+            hexBox.replaceWith(el("details", { className: "add-drawer mt-sm" }, [
+              el("summary", { textContent: "BT 3kHz TLV 0x12 (сырой HEX 64B int8)" }),
+              el("div", { className: "drawer-body" }, [btHex]),
+            ]));
+          }
         }
       }
     }
     const a2tCard = $("a2t-card");
     if (a2tCard && !$("a2t-scope-canvas")) {
-      const a2tScope = el("canvas", {
-        id: "a2t-scope-canvas", className: "dsb-scope-canvas mt-sm",
+      a2tCard.append(el("canvas", {
+        id: "a2t-scope-canvas", className: "scope-canvas mt-sm",
         width: "460", height: "78", role: "img",
         "aria-label": "График Audio-to-Trigger Peak vs EMA и порога",
-      });
-      a2tCard.append(a2tScope);
+      }));
     }
   }
 
@@ -419,14 +443,19 @@
     drawVcmScope();
   }
 
-  function pushA2tSample(st) {
-    if (!st || typeof st !== "object") return;
-    a2tPeak[a2tHead] = Math.max(0, Math.min(1, finiteNum(st.last_peak, 0)));
-    a2tEma[a2tHead] = Math.max(0, Math.min(1, finiteNum(st.ema_floor, 0)));
-    a2tPulse[a2tHead] = st.active ? 1 : 0;
+  function pushA2tSample(stOrPeak, ema, thr, active) {
+    const isObj = Boolean(stOrPeak && typeof stOrPeak === "object");
+    if (!isObj && stOrPeak === undefined) return;
+    const pk = isObj ? stOrPeak.last_peak : stOrPeak;
+    const em = isObj ? stOrPeak.ema_floor : ema;
+    const act = isObj ? stOrPeak.active : active;
+    const nextThr = isObj ? (stOrPeak.config && stOrPeak.config.threshold) : thr;
+    a2tPeak[a2tHead] = Math.max(0, Math.min(1, finiteNum(pk, 0)));
+    a2tEma[a2tHead] = Math.max(0, Math.min(1, finiteNum(em, 0)));
+    a2tPulse[a2tHead] = act ? 1 : 0;
     a2tHead = (a2tHead + 1) % A2T_LEN;
-    if (st.config && Number.isFinite(Number(st.config.threshold))) {
-      a2tThr = Number(st.config.threshold);
+    if (nextThr !== undefined && nextThr !== null && Number.isFinite(Number(nextThr))) {
+      a2tThr = Number(nextThr);
     }
     drawA2tScope();
   }
@@ -438,54 +467,22 @@
 
   // --- 5. OBS /overlay 1-CLICK URL BUILDER (ZERO <iframe>!) (U1-06, T1-UX-01) ---
   function makeOptSelect(id, label, opts, defVal) {
-    const sel = el("select", { id });
-    opts.forEach(([v, t]) => {
-      const o = el("option", { value: v, textContent: t });
-      sel.append(o);
-    });
+    const sel = el("select", { id }, opts.map(([v, t]) => el("option", { value: v, textContent: t })));
     sel.value = defVal;
     return { wrap: el("label", { for: id }, [document.createTextNode(label), sel]), sel };
   }
 
   function buildObsUrlBuilder() {
-    const layout = makeOptSelect("obs-b-layout", "Макет (layout)", [
-      ["full", "Полный (full)"], ["compact", "Компактный (compact)"],
-      ["minimal", "Минимальный (minimal)"], ["bar", "Полоса (bar)"],
-    ], "compact");
-    const theme = makeOptSelect("obs-b-theme", "Тема (theme)", [
-      ["dark", "Тёмная (dark)"], ["light", "Светлая (light)"],
-      ["esports", "Киберспорт (esports)"], ["chroma", "Хромакей #00B140 (chroma)"],
-    ], "dark");
-    const blur = makeOptSelect("obs-b-blur", "Размытие (blur)", [
-      ["1", "Вкл (blur=1)"], ["0", "Выкл — 0 GPU-лагов (blur=0)"],
-    ], "0");
-    const opacity = makeOptSelect("obs-b-opacity", "Прозрачность", [
-      ["0", "0%"], ["50", "50%"], ["75", "75%"], ["90", "90% (по умолч.)"], ["100", "100%"],
-    ], "90");
-    const scale = makeOptSelect("obs-b-scale", "Масштаб (scale)", [
-      ["75", "75%"], ["100", "100%"], ["125", "125%"], ["150", "150%"],
-    ], "100");
-    const hideOff = makeOptSelect("obs-b-hideoff", "Скрывать оффлайн", [
-      ["0", "Показывать OFFLINE"], ["1", "Скрывать при отключении"],
-    ], "1");
-    const lang = makeOptSelect("obs-b-lang", "Язык HUD", [
-      ["ru", "Русский (ru)"], ["en", "English (en)"],
-    ], "ru");
-
-    const urlOut = el("input", {
-      id: "obs-url-output", type: "text", readOnly: true,
-      "aria-label": "Готовый URL для OBS Browser Source", value: "",
-    });
-    const openLink = el("a", {
-      id: "obs-url-open-link", className: "btn btn-secondary btn-xs link-btn",
-      href: "/overlay", target: "_blank", rel: "noopener noreferrer",
-      "aria-label": "Открыть настроенный OBS HUD (откроется в новой вкладке)",
-      textContent: "Открыть HUD ↗",
-    });
-    const copyBtn = el("button", {
-      id: "btn-obs-url-copy", type: "button", className: "btn btn-primary btn-xs",
-      textContent: "📋 Копировать URL для OBS",
-    });
+    const layout = makeOptSelect("obs-b-layout", "Макет (layout)", [["full", "Полный (full)"], ["compact", "Компактный (compact)"], ["minimal", "Минимальный (minimal)"], ["bar", "Полоса (bar)"]], "compact");
+    const theme = makeOptSelect("obs-b-theme", "Тема (theme)", [["dark", "Тёмная (dark)"], ["light", "Светлая (light)"], ["esports", "Киберспорт (esports)"], ["chroma", "Хромакей #00B140 (chroma)"]], "dark");
+    const blur = makeOptSelect("obs-b-blur", "Размытие (blur)", [["1", "Вкл (blur=1)"], ["0", "Выкл — 0 GPU-лагов (blur=0)"]], "0");
+    const opacity = makeOptSelect("obs-b-opacity", "Прозрачность", [["0", "0%"], ["50", "50%"], ["75", "75%"], ["90", "90% (по умолч.)"], ["100", "100%"]], "90");
+    const scale = makeOptSelect("obs-b-scale", "Масштаб (scale)", [["75", "75%"], ["100", "100%"], ["125", "125%"], ["150", "150%"]], "100");
+    const hideOff = makeOptSelect("obs-b-hideoff", "Скрывать оффлайн", [["0", "Показывать OFFLINE"], ["1", "Скрывать при отключении"]], "1");
+    const lang = makeOptSelect("obs-b-lang", "Язык HUD", [["ru", "Русский (ru)"], ["en", "English (en)"]], "ru");
+    const urlOut = el("input", { id: "obs-url-output", type: "text", readOnly: true, "aria-label": "Готовый URL для OBS Browser Source", value: "" });
+    const openLink = el("a", { id: "obs-url-open-link", className: "btn btn-secondary btn-xs link-btn", href: "/overlay", target: "_blank", rel: "noopener noreferrer", "aria-label": "Открыть настроенный OBS HUD (откроется в новой вкладке)", textContent: "Открыть HUD ↗" });
+    const copyBtn = el("button", { id: "btn-obs-url-copy", type: "button", className: "btn btn-primary btn-xs", textContent: "📋 Копировать URL для OBS" });
 
     const computeUrl = () => {
       const origin = `${window.location.protocol}//${window.location.host}`;
@@ -509,15 +506,7 @@
       .forEach((s) => s.addEventListener("change", computeUrl));
 
     copyBtn.addEventListener("click", async () => {
-      const url = computeUrl();
-      let copied = false;
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        try { await navigator.clipboard.writeText(url); copied = true; } catch (_e) { copied = false; }
-      }
-      if (!copied) {
-        urlOut.focus(); urlOut.select();
-        try { copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); } catch (_e) { copied = false; }
-      }
+      const copied = await copyTextSafe(computeUrl(), urlOut);
       if (window.DSB && typeof window.DSB.showAlert === "function") {
         window.DSB.showAlert(
           copied ? "URL для OBS Browser Source скопирован в буфер обмена." : "URL выделен — нажмите Ctrl+C.",
@@ -527,11 +516,9 @@
     });
 
     computeUrl();
-    return el("div", { id: "obs-url-builder", className: "obs-url-builder mt-sm", role: "region", "aria-label": "Конструктор URL для OBS Overlay" }, [
-      el("div", { className: "form-grid" }, [
-        layout.wrap, theme.wrap, blur.wrap, opacity.wrap, scale.wrap, hideOff.wrap, lang.wrap,
-      ]),
-      el("div", { className: "easy-inline-form mt-sm" }, [urlOut, copyBtn, openLink]),
+    return el("div", { id: "obs-url-builder", className: "obs-builder mt-sm", role: "region", "aria-label": "Конструктор URL для OBS Overlay" }, [
+      el("div", { className: "form-grid" }, [layout.wrap, theme.wrap, blur.wrap, opacity.wrap, scale.wrap, hideOff.wrap, lang.wrap]),
+      el("div", { className: "obs-url-row mt-sm" }, [urlOut, copyBtn, openLink]),
     ]);
   }
 
@@ -580,6 +567,7 @@
   // --- 7. SYSTEM DOCTOR COLLAPSIBLE OK, GUIDED ACTIONS & ZERO-PII EXPORT (T1-WIN-05, U1-16) ---
   const DOCTOR_LEVELS = new Set(["ok", "warn", "error", "info"]);
   const DOCTOR_CODE_ACTIONS = {
+    DUALSENSE_HAPTICS_ENDPOINT_HEALTH: { action: "fix_dualsense_haptics_volume", label: "🔊 Поднять громкость DualSense" },
     DUALSENSE_HAPTICS_MUTED: { action: "fix_dualsense_haptics_volume", label: "🔊 Поднять громкость DualSense" },
     DUALSENSE_MIC_ZERO_VOLUME: { action: "fix_dualsense_mic_gain", label: "🎙 Включить микрофон DualSense" },
     AUDIO_DEFAULT_HIJACK: { action: "open_windows_sound", label: "⚙ Открыть звук Windows" },
@@ -587,6 +575,13 @@
     AUTOSTART_DISABLED_IN_TASK_MANAGER: { action: "open_windows_startup", label: "🚀 Открыть автозагрузку Windows" },
     STEAM_INPUT_CONFLICT: { action: "open_steam_game_properties", label: "🎮 Настройки контроллера Steam" },
   };
+
+  function resolveDoctorSteamAppId(item) {
+    if (item && Number(item.steam_app_id) > 0) return Number(item.steam_app_id);
+    const list = item && item.details && Array.isArray(item.details.conflicts) ? item.details.conflicts : [];
+    const hit = list.find((c) => c && Number(c.steam_app_id) > 0);
+    return hit ? Number(hit.steam_app_id) : null;
+  }
 
   function buildDoctorItemNode(item, reloadDoctorFn) {
     const rawLevel = String(item.level || "info").toLowerCase();
@@ -600,12 +595,14 @@
     const mapped = item.action_id
       ? { action: item.action_id, label: item.action_label || "Исправить" }
       : (safeLevel !== "ok" ? DOCTOR_CODE_ACTIONS[item.code] : null);
-    if (mapped && mapped.action) {
+    const steamAppId = resolveDoctorSteamAppId(item);
+    const canRun = Boolean(mapped && mapped.action && (mapped.action !== "open_steam_game_properties" || steamAppId));
+    if (canRun) {
       const btnAct = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: mapped.label });
       const btnRecheck = el("button", { type: "button", className: "btn btn-ghost btn-xs hidden", textContent: "↻ Проверить снова" });
       btnAct.addEventListener("click", window.DSB.safeButtonAction(btnAct, async () => {
         const body = { action: mapped.action };
-        if (item.steam_app_id) body.steam_app_id = Number(item.steam_app_id);
+        if (steamAppId) body.steam_app_id = steamAppId;
         const res = await window.DSB.apiJson("/api/doctor/action", "POST", body);
         window.DSB.showAlert((res && res.message_ru) || "Действие выполнено.");
         btnRecheck.classList.remove("hidden");
@@ -759,22 +756,10 @@
   window.addEventListener("dsb:theme-change", redrawAudioScopes);
 
   window.DSB_WIDGETS = {
-    registerEscapeLayer,
-    handleGlobalEscape,
-    confirmDialog,
-    armInlineConfirm,
-    buildFeelSparkline,
-    updateFeelSparklines,
-    updateTriggerWallMeta,
-    mountAudioScopes,
-    pushVcmSample,
-    pushA2tSample,
-    redrawAudioScopes,
-    buildObsUrlBuilder,
-    renderYieldGamesList,
-    renderDoctorReport,
-    wireDoctorExportButtons,
-    renderProfileList,
-    renderBuyersGuide,
+    registerEscapeLayer, handleGlobalEscape, confirmDialog, armInlineConfirm,
+    buildFeelSparkline, updateFeelSparklines, updateTriggerWallMeta,
+    mountAudioScopes, pushVcmSample, pushA2tSample, redrawAudioScopes,
+    buildObsUrlBuilder, renderYieldGamesList, renderDoctorReport,
+    wireDoctorExportButtons, renderProfileList, renderBuyersGuide, copyTextSafe,
   };
 })();

@@ -78,7 +78,9 @@ function makeRecorderCtx() {
     get strokeStyle() { return strokeStyle; },
     set strokeStyle(v) { strokeStyle = String(v); },
     lineWidth: 1, font: "", textAlign: "left", lineJoin: "miter", lineCap: "butt",
-    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+    setTransform() {}, clearRect() {},
+    beginPath() { ops.push({ op: "beginPath" }); },
+    moveTo(x, y) { ops.push({ op: "moveTo", x, y }); },
     lineTo(x, y) { ops.push({ op: "lineTo", x, y }); },
     quadraticCurveTo() {}, closePath() {}, save() {}, restore() {}, setLineDash() {},
     fillRect(x, y, w, h) { ops.push({ op: "fillRect", fillStyle, w, h }); },
@@ -130,6 +132,7 @@ function mkNode(tag, id = "") {
     setAttribute(k, v) {
       this.attrs[k] = String(v);
       if (k === "id") this.id = String(v);
+      else if (k === "class") this.className = String(v);
       else if (k === "value") this.value = String(v);
     },
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
@@ -193,7 +196,17 @@ function mkNode(tag, id = "") {
       }
       return out;
     },
-    closest: () => null,
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (sel.startsWith(".") && cur.classList && cur.classList.contains(sel.slice(1))) {
+          return cur;
+        }
+        if (cur.tagName && cur.tagName.toLowerCase() === sel.toLowerCase()) return cur;
+        cur = cur.parentNode || null;
+      }
+      return null;
+    },
     focus() { this._focused = true; },
     scrollIntoView() {},
     remove() {},
@@ -799,6 +812,260 @@ const ctx = {
     assert res["ok"] is True
 
 
+@pytest.mark.unit
+def test_v064_court4b_regressions_vm() -> None:
+    """Verify all 9 Court 4B Judge 1 & Judge 2 JS fixes deterministically in Node VM."""
+    body = r"""
+const alerts = [], apiCalls = [], copied = [];
+let reloadHubCalls = 0, catalogCachedCalls = 0;
+const docEl = mkNode("html");
+docEl.setAttribute("data-theme", "light");
+const doc = {
+  documentElement: docEl, body: mkNode("body"), activeElement: null, hidden: false,
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: (sel) => doc.body.querySelector(sel),
+  querySelectorAll: (sel) => doc.body.querySelectorAll(sel),
+  createElement: (t) => mkNode(t),
+  createElementNS: (_ns, t) => mkNode(t),
+  createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+  addEventListener() {},
+};
+const main = mkNode("main", "main-content");
+doc.body.append(main);
+const tabAudio = mkNode("section", "tab-audio");
+const audioCard = mkNode("article");
+const btDet = mkNode("details"); btDet.className = "add-drawer mt-sm";
+const btBody = mkNode("div"); btBody.className = "drawer-body";
+const btBox = mkNode("div"); btBox.className = "hex-box";
+const btHex = mkNode("code", "bt-tlv-hex");
+btBox.append(btHex); btBody.append(btBox); btDet.append(btBody); audioCard.append(btDet);
+const a2tCard = mkNode("article", "a2t-card");
+tabAudio.append(audioCard, a2tCard);
+const btnDocMd = mkNode("button", "btn-doctor-export-md");
+const docList = mkNode("div", "doctor-list");
+const proWrap = mkNode("div"); const proSvg = mkNode("svg", "ds-svg");
+proWrap.append(proSvg);
+doc.body.append(tabAudio, btnDocMd, docList, proWrap);
+
+const apiJson = async (url, method = "GET", b = null) => {
+  apiCalls.push({ url, method, body: b });
+  if (url === "/api/doctor/export") {
+    return { markdown: "# Doctor Zero-PII\n- OK", json: { ok: true } };
+  }
+  if (url === "/api/doctor/action") {
+    return { ok: true, message_ru: "Исправлено", changed: false };
+  }
+  if (url.startsWith("/api/easy/status")) {
+    return {
+      easy: { preset: "auto", trigger_strength: 80, haptics_strength: 80 },
+      dongle: { connection_kind: "none" },
+      conflicts: [],
+    };
+  }
+  if (url === "/api/easy/games/smart") {
+    return {
+      games: [{
+        game_id: "rdr2", name: "Red Dead Redemption 2", launcher: "steam",
+        passthrough_mode: "direct_hid_mod_yield",
+        mods: [
+          {
+            id: "rdr2_main", name: "RDR2 Main", installed: false,
+            tier: "tier1_auto", requires: ["asi_loader"],
+          },
+          {
+            id: "rdr2_solo", name: "RDR2 Solo", installed: false,
+            tier: "tier1_auto", requires: [],
+          },
+        ],
+      }],
+    };
+  }
+  if (url === "/api/mods/health") return { items: [] };
+  if (url === "/api/mods/updates") return { items: [] };
+  if (url === "/api/easy/scan-dirs") return { dirs: [] };
+  return { ok: true, direct_hid_yield_enabled: true };
+};
+const showAlert = (msg, kind = "info") => alerts.push({ msg, kind });
+const win = {
+  location: {
+    origin: "http://127.0.0.1:8765", protocol: "http:", host: "127.0.0.1:8765", hash: "",
+  },
+  localStorage: { getItem: () => null, setItem() {} },
+  addEventListener: (t, fn) => { if (!winLs.has(t)) winLs.set(t, []); winLs.get(t).push(fn); },
+  dispatchEvent: (e) => { (winLs.get(e.type) || []).forEach((fn) => fn(e)); },
+  setInterval: () => 1, clearInterval() {},
+  DSB: {
+    showAlert, apiJson,
+    setText: (n, v) => { if (n) n.textContent = String(v); },
+    setClass: (n, c) => { if (n) n.className = c; },
+    setAttr: (n, k, v) => { if (n) n.setAttribute(k, v); },
+    syncAllRangeFills() {}, syncRangeFill() {},
+    safeButtonAction: (_b, fn) => async () => { await fn(); },
+    reloadModHub: async () => { reloadHubCalls += 1; },
+    getModCatalogCached: async () => { catalogCachedCalls += 1; return { mods: [] }; },
+    getCanvasPalette: () => ({
+      forced: false, isLight: true, bg: "#f8fafd", text: "#334155", accent: "#0056c8",
+    }),
+    syncCanvasDpr: (c) => c.getContext("2d"),
+  },
+  DSB_API: { apiJson, showAlert, getLastSnapshot: () => null },
+};
+const ctx = {
+  window: win, document: doc,
+  navigator: { clipboard: { writeText: async (s) => { copied.push(String(s)); } } },
+  CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o && o.detail; } },
+  setTimeout: (fn) => { fn(); return 1; }, clearTimeout() {},
+  URL, URLSearchParams, performance: { now: () => 1000 },
+  Float32Array, Uint8Array,
+  Map, Set, Array, Object, Number, String, Boolean, Math, JSON, RegExp, Date, Promise,
+};
+["ru_errors.js", "dualsense_svg.js", "visual_widgets.js", "easy_games_ui.js", "easy_ui.js"]
+  .forEach((f) => vm.runInNewContext(fs.readFileSync(staticDir + "/" + f, "utf8"), ctx));
+
+(async () => {
+  const W = win.DSB_WIDGETS, RU = win.DSB_RU;
+
+  // B3-1: Doctor Export MD copies Markdown without ReferenceError
+  W.wireDoctorExportButtons();
+  btnDocMd.dispatch("click");
+  await tick(); await tick();
+  assert.strictEqual(copied[0], "# Doctor Zero-PII\n- OK");
+  assert.ok(alerts.some((a) => a.msg.includes("Markdown")));
+
+  // J2-#1/#3 + J2-#4: #vcm-scope-canvas mounts BEFORE pre-wrapped <details> with .scope-canvas
+  W.mountAudioScopes();
+  const vcm = byId.get("vcm-scope-canvas"), a2t = byId.get("a2t-scope-canvas");
+  assert.ok(vcm && a2t);
+  assert.strictEqual(vcm.parentNode, audioCard);
+  assert.strictEqual(audioCard.childNodes.indexOf(vcm), 0);
+  assert.strictEqual(audioCard.childNodes.indexOf(btDet), 1);
+  assert.strictEqual(audioCard.querySelectorAll("details").length, 1);
+  assert.ok(vcm.classList.contains("scope-canvas") && a2t.classList.contains("scope-canvas"));
+
+  // B3-3: pushA2tSample handles object & 4-arg forms; Peak polyline unbroken by pulse markers
+  a2t._rec.ops.length = 0;
+  W.pushA2tSample({ last_peak: 0.72, ema_floor: 0.25, active: true, config: { threshold: 0.4 } });
+  const ops = a2t._rec.ops;
+  const peakIdx = ops.findIndex((o) => o.op === "stroke" && o.strokeStyle === "#0369a1");
+  assert.ok(peakIdx > 0, "Expected Peak polyline stroke");
+  const prevBegin = ops.slice(0, peakIdx).map((o) => o.op).lastIndexOf("beginPath");
+  const peakLines = ops.slice(prevBegin + 1, peakIdx).filter((o) => o.op === "lineTo");
+  assert.strictEqual(peakLines.length, 95, "Peak polyline must keep all 95 lineTo segments");
+  const pulseStrokes = ops
+    .slice(peakIdx + 1)
+    .filter((o) => o.op === "stroke" && o.strokeStyle === "#047857");
+  assert.strictEqual(pulseStrokes.length, 1, "Pulse marker must stroke AFTER Peak polyline");
+  W.pushA2tSample(0.61, 0.22, 0.42, false);
+
+  // B3-4: DUALSENSE_HAPTICS_ENDPOINT_HEALTH + nested conflicts[0].steam_app_id + suppression
+  W.renderDoctorReport(docList, {
+    items: [
+      {
+        code: "DUALSENSE_HAPTICS_ENDPOINT_HEALTH", level: "warn",
+        title: "Haptics", summary: "Muted",
+      },
+      {
+        code: "STEAM_INPUT_CONFLICT", level: "warn", title: "Steam", summary: "Conflict",
+        details: { conflicts: [{ steam_app_id: 1174180 }] },
+      },
+      {
+        code: "STEAM_INPUT_CONFLICT", level: "warn", title: "Steam No ID", summary: "Conflict",
+        details: { conflicts: [] },
+      },
+    ],
+  }, async () => {});
+  const items = docList.children;
+  assert.strictEqual(items.length, 3);
+  const hapBtn = items[0].querySelector("button");
+  const steamBtn = items[1].querySelector("button");
+  const steamNoIdBtn = items[2].querySelector("button");
+  assert.ok(hapBtn && steamBtn && !steamNoIdBtn);
+  hapBtn.dispatch("click");
+  steamBtn.dispatch("click");
+  await tick(); await tick();
+  assert.ok(apiCalls.some(
+    (c) => c.url === "/api/doctor/action" && c.body.action === "fix_dualsense_haptics_volume",
+  ));
+  assert.ok(apiCalls.some(
+    (c) => c.url === "/api/doctor/action"
+      && c.body.action === "open_steam_game_properties"
+      && c.body.steam_app_id === 1174180,
+  ));
+
+  // B3-5 / J2-#7: All exact B1 error_code strings map to Russian without raw English fallback
+  const b1Codes = [
+    "CSRF_INVALID", "ORIGIN_FORBIDDEN", "HOST_FORBIDDEN", "DUPLICATE_JSON_KEY",
+    "VALIDATION_ERROR", "PROFILE_BUILTIN_PROTECTED", "PROFILE_ALREADY_EXISTS",
+    "PROFILE_NOT_FOUND", "MOD_NOT_FOUND", "MOD_NOT_STAGED", "MOD_ALREADY_INSTALLED",
+    "MANUAL_INSTALL_REQUIRED", "PROTECTED_PROGRAM_FILES", "PROTECTED_PATH",
+    "MOCK_MODE_CONFLICT", "UNKNOWN_STEAM_APP_ID", "INVALID_ZIP", "SHA256_MISMATCH",
+    "PAYLOAD_TOO_LARGE", "UNSUPPORTED_MEDIA_TYPE",
+  ];
+  b1Codes.forEach((code) => {
+    const msg = RU.translateError("Raw English error", code);
+    assert.ok(
+      /[А-Яа-яЁё]/.test(msg) && !msg.startsWith("Ошибка выполнения запроса"),
+      `Missing RU for ${code}: ${msg}`,
+    );
+  });
+
+  // J2-#4: DualSense Light SVG classes/gradients + Pro trigger-summary-strip + OBS .obs-builder
+  const easySvg = win.DSB_SVG.buildSimpleDualSenseSvg();
+  const shellPath = easySvg.querySelector(".ds-shell-body");
+  const padPath = easySvg.querySelector(".ds-pad-body");
+  assert.ok(shellPath && shellPath.getAttribute("fill") === "url(#easy-ds-shell)");
+  assert.ok(padPath && padPath.getAttribute("fill") === "url(#easy-ds-pad)");
+  assert.ok(easySvg.querySelector(".ds-shell-s0") && easySvg.querySelector(".ds-shell-s1"));
+  assert.ok(easySvg.querySelector(".ds-shell-s2"));
+  const svgSer = JSON.stringify(easySvg, (k, v) => (k.startsWith("parent") ? undefined : v));
+  assert.ok(!svgSer.includes("#182338"));
+  win.DSB_SVG.enhanceProDualSenseSvg();
+  assert.ok(byId.get("ds-trig-summary").classList.contains("trigger-summary-strip"));
+  const obsNode = W.buildObsUrlBuilder();
+  assert.ok(obsNode.classList.contains("obs-builder") && obsNode.querySelector(".obs-url-row"));
+
+  // B3-2 + J2-#6 + J2-#7b: Simple Mode bundle vs smart-install, dongle probe, and DSB refs
+  win.dispatchEvent({ type: "DOMContentLoaded" });
+  await tick(); await tick();
+  assert.ok(catalogCachedCalls >= 1, "Expected window.DSB.getModCatalogCached to be called");
+  const installBtns = byId
+    .get("easy-games-list")
+    .querySelectorAll("button")
+    .filter((b) => b.textContent.includes("Установить"));
+  assert.strictEqual(installBtns.length, 2);
+  installBtns[0].dispatch("click");
+  await tick(); await tick();
+  assert.ok(apiCalls.some(
+    (c) => c.url === "/api/mods/install"
+      && c.body.mod_id === "rdr2_main"
+      && c.body.include_dependencies === true,
+  ));
+  assert.ok(reloadHubCalls >= 1, "Expected window.DSB.reloadModHub to be called");
+  installBtns[1].dispatch("click");
+  await tick(); await tick();
+  const soloCall = apiCalls.find(
+    (c) => c.url === "/api/mods/smart-install" && c.body && c.body.mod_id === "rdr2_solo",
+  );
+  assert.ok(soloCall && !("include_dependencies" in soloCall.body));
+
+  apiCalls.length = 0;
+  byId.get("easy-btn-probe-dongle").dispatch("click");
+  await tick(); await tick();
+  assert.ok(
+    apiCalls.some((c) => c.url === "/api/easy/status")
+      && !apiCalls.some((c) => c.url.includes("force_conflicts=1")),
+  );
+  byId.get("easy-btn-conflict-recheck").dispatch("click");
+  await tick(); await tick();
+  assert.ok(apiCalls.some((c) => c.url === "/api/easy/status?force_conflicts=1"));
+
+  console.log(JSON.stringify({ ok: true }));
+})();
+"""
+    res = _run_node(_JS_DOM_SHIM + body, str(STATIC_DIR.resolve()))
+    assert res["ok"] is True
+
+
 def _attach_playwright_error_collectors(page: Any) -> list[str]:
     errors: list[str] = []
     page.on(
@@ -909,7 +1176,7 @@ def test_v064_playwright_deep_light_dark_dpi_and_ux_flows(tmp_path: pathlib.Path
             page.click("#easy-btn-help")
             page.wait_for_selector("#easy-help-drawer:not(.hidden)", timeout=5000)
             page.keyboard.press("Escape")
-            page.wait_for_selector("#easy-help-drawer.hidden", timeout=5000)
+            page.wait_for_selector("#easy-help-drawer.hidden", state="hidden", timeout=5000)
 
             page.click("#easy-playground-drawer > summary")
             page.click('#easy-playground-drawer button[data-sensation="weapon"]')
@@ -917,6 +1184,9 @@ def test_v064_playwright_deep_light_dark_dpi_and_ux_flows(tmp_path: pathlib.Path
 
             page.click("#easy-theme-toggle")
             assert page.get_attribute("html", "data-theme") == "light"
+            assert page.locator("#easy-ds-svg .ds-shell-body").count() == 1
+            shell_fill = page.get_attribute("#easy-ds-svg .ds-shell-body", "fill")
+            assert shell_fill == "url(#easy-ds-shell)"
             page.click("#easy-mode-pro")
             assert page.get_attribute("html", "data-ui-mode") == "pro"
 
@@ -932,8 +1202,14 @@ def test_v064_playwright_deep_light_dark_dpi_and_ux_flows(tmp_path: pathlib.Path
             page.click("#btn-painter-undo")
 
             page.click("#tab-btn-audio")
-            page.wait_for_selector("#vcm-scope-canvas", timeout=5000)
-            page.wait_for_selector("#a2t-scope-canvas", timeout=5000)
+            page.wait_for_selector("#vcm-scope-canvas", state="visible", timeout=5000)
+            page.wait_for_selector("#a2t-scope-canvas", state="visible", timeout=5000)
+            assert page.locator("#vcm-scope-canvas").is_visible()
+            assert not bool(
+                page.evaluate(
+                    "Boolean(document.getElementById('vcm-scope-canvas')?.closest('details'))"
+                )
+            ), "#vcm-scope-canvas must be mounted outside collapsed <details>"
 
             page.click("#tab-btn-telemetry")
             assert page.locator("#tel-rpm-leds .rpm-led").count() >= 10
@@ -951,6 +1227,7 @@ def test_v064_playwright_deep_light_dark_dpi_and_ux_flows(tmp_path: pathlib.Path
 
             page.click("#tab-btn-doctor")
             page.wait_for_selector("#btn-doctor-export-md", timeout=5000)
+            page.click("#btn-doctor-export-md")
             page.wait_for_selector("#health-stick-canvas", timeout=5000)
 
             csp_hits = page.evaluate("window.__v064_csp || []")

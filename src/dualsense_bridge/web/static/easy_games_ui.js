@@ -36,7 +36,8 @@
   const isStoryMod = (m) => Boolean(m && (m.story_only || m.anti_cheat_warning || m.bridge_mode === "direct_hid_yield" || m.bridge_mode === "dsx_udp" || isLoaderMod(m)));
   const emitModsUpdated = () => {
     window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "easy" } }));
-    const a = api(); if (a && typeof a.reloadModHub === "function") a.reloadModHub(true).catch(() => {});
+    const dsb = window.DSB || api();
+    if (dsb && typeof dsb.reloadModHub === "function") dsb.reloadModHub(true).catch(() => {});
   };
 
   const api = () => window.DSB_API || window.DSB;
@@ -371,10 +372,12 @@
   async function runSmartInstall(gameId, modId, isUpdate, btn, includeDeps = false) {
     if (btn) btn.disabled = true;
     try {
+      const useBundle = Boolean(includeDeps && !isUpdate);
+      const url = useBundle ? "/api/mods/install" : "/api/mods/smart-install";
       const body = { game_id: String(gameId), mod_id: String(modId) };
-      if (isUpdate) body.update = true;
-      if (includeDeps) body.include_dependencies = true;
-      const res = await api().apiJson("/api/mods/smart-install", "POST", body);
+      if (useBundle) body.include_dependencies = true;
+      else if (isUpdate) body.update = true;
+      const res = await api().apiJson(url, "POST", body);
       notify(`${isUpdate ? "Обновлено" : "Установлено"}: ${modId}${res && res.direct_hid_yield_enabled ? " (Авто-уступка игре включена)" : ""}.`);
       if (st.offer && st.offer.mod_id === modId) { st.offer = null; renderOfferBanner(); }
       emitModsUpdated();
@@ -705,10 +708,13 @@
   async function refresh() {
     if (!st.mounted || !api() || typeof api().apiJson !== "function") return;
     const a = api();
+    const catFn = (window.DSB && typeof window.DSB.getModCatalogCached === "function")
+      ? window.DSB.getModCatalogCached
+      : (typeof a.getModCatalogCached === "function" ? a.getModCatalogCached : null);
     const [gRes, hRes, uRes, dRes, cRes] = await Promise.allSettled([
       a.apiJson("/api/easy/games/smart"), a.apiJson("/api/mods/health"),
       a.apiJson("/api/mods/updates"), a.apiJson("/api/easy/scan-dirs"),
-      typeof a.getModCatalogCached === "function" ? a.getModCatalogCached() : a.apiJson("/api/mods/catalog"),
+      catFn ? catFn() : a.apiJson("/api/mods/catalog"),
     ]);
     if (gRes.status === "fulfilled" && gRes.value) st.games = Array.isArray(gRes.value.games) ? gRes.value.games : [];
     st.health.clear();

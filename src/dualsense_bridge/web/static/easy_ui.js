@@ -717,7 +717,7 @@
     if (!a || typeof a.apiJson !== "function") return;
     if (btn) btn.disabled = true;
     try {
-      const st = await a.apiJson("/api/easy/status?force_conflicts=1"), now = new Date(), pad = (n) => String(n).padStart(2, "0");
+      const st = await a.apiJson("/api/easy/status"), now = new Date(), pad = (n) => String(n).padStart(2, "0");
       state.dongleCheckedAt = `Проверено в ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
       applyStatusPayload(st);
       const kind = DONGLE_META[state.dongle.connection_kind] ? state.dongle.connection_kind : "none";
