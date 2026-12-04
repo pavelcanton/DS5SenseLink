@@ -1,4 +1,4 @@
-"""PyInstaller specification for standalone Windows DualSenseBridge.exe."""
+"""PyInstaller specification for standalone Windows DS5SenseLink.exe."""
 
 from __future__ import annotations
 
@@ -140,16 +140,16 @@ def _build_version_info(version_str: str) -> object | None:
                     StringTable(
                         "040904B0",
                         [
-                            StringStruct("CompanyName", "DualSense Bridge Contributors"),
+                            StringStruct("CompanyName", "DS5SenseLink Contributors"),
                             StringStruct(
                                 "FileDescription",
-                                "DualSense Bridge — PC Software Adapter & Workbench",
+                                "DS5SenseLink — DualSense PC Adapter, Trigger Lab & Haptics Studio",
                             ),
                             StringStruct("FileVersion", version_str),
-                            StringStruct("InternalName", "DualSenseBridge"),
+                            StringStruct("InternalName", "DS5SenseLink"),
                             StringStruct("LegalCopyright", "MIT License"),
-                            StringStruct("OriginalFilename", "DualSenseBridge.exe"),
-                            StringStruct("ProductName", "DualSense Bridge"),
+                            StringStruct("OriginalFilename", "DS5SenseLink.exe"),
+                            StringStruct("ProductName", "DS5SenseLink"),
                             StringStruct("ProductVersion", version_str),
                         ],
                     )
@@ -250,7 +250,7 @@ if BUILD_MODE == "onedir":
         a.scripts,
         [],
         exclude_binaries=True,
-        name="DualSenseBridge",
+        name="DS5SenseLink",
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
@@ -271,7 +271,7 @@ if BUILD_MODE == "onedir":
         strip=False,
         upx=False,
         upx_exclude=[],
-        name="DualSenseBridge",
+        name="DS5SenseLink",
     )
 else:
     exe = EXE(  # noqa: F821
@@ -280,7 +280,7 @@ else:
         a.binaries,
         a.datas,
         [],
-        name="DualSenseBridge",
+        name="DS5SenseLink",
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,

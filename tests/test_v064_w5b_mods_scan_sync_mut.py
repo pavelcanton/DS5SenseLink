@@ -472,7 +472,7 @@ def test_f2_08_doctor_export_format_honored(
             assert r_md.status == 200
             d_md = (await r_md.json())["data"]
             assert d_md["format"] == "markdown"
-            assert isinstance(d_md["markdown"], str) and "# DualSense Bridge" in d_md["markdown"]
+            assert isinstance(d_md["markdown"], str) and "# DS5SenseLink" in d_md["markdown"]
             assert "json" not in d_md
             assert isinstance(d_md["generated_at"], float)
             assert isinstance(d_md["app_version"], str)

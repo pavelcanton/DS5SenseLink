@@ -815,7 +815,7 @@ def test_v063_spec21_catalog_sync_auto_decompress_false_and_version_ua(
     assert captured["get"]["allow_redirects"] is False
     assert captured["get"]["auto_decompress"] is False
     assert captured["session"]["headers"]["User-Agent"] == (
-        f"DualSenseBridge-CatalogSync/{__version__}"
+        f"DS5SenseLink-CatalogSync/{__version__}"
     )
 
 

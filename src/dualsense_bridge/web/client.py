@@ -1,4 +1,4 @@
-"""Stdlib-only headless local CLI remote for DualSense Bridge (Layer 4, `dualsense-bridge ctl`).
+"""Stdlib-only headless local CLI remote for DS5SenseLink (Layer 4, `ds5-senselink ctl`).
 
 STRICT SECURITY & PERFORMANCE INVARIANTS:
 - 100% Python stdlib + Layer 0 `protocol.triggers` ONLY (zero `aiohttp`/`pydantic` import).
@@ -218,7 +218,7 @@ class BridgeLocalClient:
             return int(resp.status), _decode_json_body(raw, int(resp.status))
         except (OSError, http.client.HTTPException) as exc:
             raise ClientTransportError(
-                f"Cannot reach DualSense Bridge at {self._origin}: {type(exc).__name__}"
+                f"Cannot reach DS5SenseLink at {self._origin}: {type(exc).__name__}"
             ) from exc
         finally:
             conn.close()
@@ -486,7 +486,7 @@ def _build_common_ctl_parent() -> argparse.ArgumentParser:
     )
     parent.add_argument(
         "--soft-fail", action="store_true", default=argparse.SUPPRESS,
-        help="Exit 0 instead of 3 when DualSense Bridge is not running",
+        help="Exit 0 instead of 3 when DS5SenseLink is not running",
     )
     return parent
 

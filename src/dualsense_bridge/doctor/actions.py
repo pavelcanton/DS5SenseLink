@@ -122,7 +122,7 @@ def _run_steam_properties_guide(
             "ok": False,
             "action": "open_steam_game_properties",
             "message_ru": (
-                f"Steam App ID {steam_app_id} не найден в проверенном каталоге DualSense Bridge."
+                f"Steam App ID {steam_app_id} не найден в проверенном каталоге DS5SenseLink."
             ),
             "changed": False,
         }

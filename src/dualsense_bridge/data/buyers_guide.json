@@ -124,7 +124,7 @@
       "title": "PCIe Intel AX200 / AX210 (НЕ CNVi!) или USB TP-Link UB500 Plus / ASUS USB-BT500",
       "price_hint": "$10–30",
       "pros": [
-        "Работает со встроенным BT Audio-to-Haptics (отчёт 0x32 TLV) и автопрофилями в DualSense Bridge",
+        "Работает со встроенным BT Audio-to-Haptics (отчёт 0x32 TLV) и автопрофилями в DS5SenseLink",
         "TP-Link UB500 Plus (BT 5.4) и ASUS USB-BT500 построены на проверенном Realtek RTL8761B/BU",
         "Intel AX200 / AX210 через PCIe работают на любых десктопных чипсетах (включая старые платформы вроде Intel X99) без ограничений Intel CNVi"
       ],

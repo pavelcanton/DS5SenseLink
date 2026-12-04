@@ -225,7 +225,7 @@ def build_doctor_export_bundle(
     rec_port = report_dict.get("recommended_usbip_port", 3241)
 
     md_lines: list[str] = [
-        "## DualSense Bridge System Doctor Report",
+        "## DS5SenseLink System Doctor Report",
         "",
         f"- **App Version:** `{_md_cell(safe_version)}`",
         f"- **Windows Build:** `{safe_build}`",

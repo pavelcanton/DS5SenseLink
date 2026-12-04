@@ -42,6 +42,8 @@ IGNORED_NON_GAME_EXES: frozenset[str] = frozenset(
         "cmd.exe",
         "code.exe",
         "discord.exe",
+        "ds5-senselink.exe",
+        "ds5senselink.exe",
         "dualsense-bridge.exe",
         "dualsensebridge.exe",
         "dwm.exe",

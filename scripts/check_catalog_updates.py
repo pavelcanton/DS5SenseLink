@@ -234,7 +234,7 @@ def _build_github_headers() -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
         "Accept-Encoding": "identity",
-        "User-Agent": f"DualSenseBridge-CatalogUpdater/{__version__}",
+        "User-Agent": f"DS5SenseLink-CatalogUpdater/{__version__}",
     }
     raw_token = os.environ.get("GITHUB_TOKEN", "")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token):

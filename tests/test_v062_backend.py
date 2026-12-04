@@ -77,13 +77,13 @@ def _stale_pre_v061_mod(raw: dict[str, Any], **overrides: Any) -> dict[str, Any]
 def test_v062_version_bump_package_pyproject_and_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert __version__ == "0.6.4"
+    assert __version__ == "0.7.0"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.6.4"' in pyproject
+    assert 'version = "0.7.0"' in pyproject
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert "0.6.4" in capsys.readouterr().out
+    assert "0.7.0" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

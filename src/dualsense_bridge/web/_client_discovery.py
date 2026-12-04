@@ -256,7 +256,7 @@ def _format_ctl_doctor(result: dict[str, Any]) -> str:
     d_items: list[Any] = raw_d if isinstance(raw_d, list) else []
     c_items: list[Any] = raw_c if isinstance(raw_c, list) else []
     lines = [
-        f"DualSense Bridge Doctor v{ver} | "
+        f"DS5SenseLink Doctor v{ver} | "
         f"checks={doc.get('overall', 'unknown')} ({len(d_items)}) | "
         f"conflicts={con.get('overall', 'unknown')} ({len(c_items)})"
     ]

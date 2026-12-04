@@ -139,7 +139,7 @@
     window.dispatchEvent(new CustomEvent("dsb:theme-change", { detail: { theme: state.theme, pref: state.themePref } }));
   }
   function attachProTabTooltips() {
-    const wsPill = $("pill-ws"); if (wsPill) wsPill.setAttribute("title", "Локальная связь браузера с программой DualSense Bridge (не геймпад)");
+    const wsPill = $("pill-ws"); if (wsPill) wsPill.setAttribute("title", "Локальная связь браузера с программой DS5SenseLink (не геймпад)");
     Object.entries(PRO_TAB_TOOLTIPS).forEach(([id, tip]) => { const b = $(id); if (b) b.setAttribute("title", tip); });
   }
   function syncProStandbyBtn(snap) {
@@ -668,7 +668,7 @@
     const closeBtn = el("button", { id: "easy-btn-help-close", type: "button", className: "btn btn-secondary btn-xs", textContent: "Скрыть справку" });
     closeBtn.addEventListener("click", () => closeEasyDrawer("easy-help-drawer", "easy-btn-help", true));
     return el("section", { id: "easy-help-drawer", className: "easy-card hidden", "aria-label": "Справка и словарь терминов" }, [
-      el("div", { className: "easy-card-head" }, [el("h2", { textContent: "❓ Простая справка DualSense Bridge" }), el("div", { className: "header-actions" }, [bundleBtn, autoThemeBtn, closeBtn])]),
+      el("div", { className: "easy-card-head" }, [el("h2", { textContent: "❓ Простая справка DS5SenseLink" }), el("div", { className: "header-actions" }, [bundleBtn, autoThemeBtn, closeBtn])]),
       el("div", { className: "easy-help-grid" }, HELP_ITEMS.map(([q, a]) => el("article", { className: "easy-help-item" }, [el("strong", { textContent: q }), el("p", { textContent: a })]))),
     ]);
   }
@@ -686,7 +686,7 @@
     recheckBtn.addEventListener("click", safeBtn(recheckBtn, () => refreshEasyStatus(true)));
     const closeConfBtn = el("button", { id: "easy-btn-conflict-close", type: "button", className: "btn btn-secondary btn-xs", textContent: "Скрыть" });
     closeConfBtn.addEventListener("click", () => closeEasyDrawer("easy-conflict-drawer", "easy-conflict-pill", true));
-    const root = el("section", { id: "easy-root", className: "easy-shell", "aria-label": "Простой режим DualSense Bridge" }, [
+    const root = el("section", { id: "easy-root", className: "easy-shell", "aria-label": "Простой режим DS5SenseLink" }, [
       el("section", { id: "easy-conflict-drawer", className: "easy-card hidden", "aria-label": "Диагностика конфликтов ПК" }, [
         el("div", { className: "easy-card-head" }, [el("h2", { textContent: "Проверка ПК и конфликтов" }), el("div", { className: "header-actions" }, [recheckBtn, closeConfBtn])]),
         el("div", { id: "easy-conflict-list", className: "card-list" }), ]),

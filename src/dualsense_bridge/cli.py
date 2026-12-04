@@ -1,4 +1,4 @@
-"""Command-line interface for DualSense Bridge (Layer 4, zero-install stdlib top-level)."""
+"""Command-line interface for DS5SenseLink (Layer 4, zero-install stdlib top-level)."""
 
 from __future__ import annotations
 
@@ -149,7 +149,7 @@ def _validate_serve_endpoint(host: str, port: int, udp_port: int, dsu_port: int 
 def _maybe_pause_before_exit(error_message: str = "") -> None:
     from dualsense_bridge._cli_runtime import notify_double_click_failure
     notify_double_click_failure(
-        error_message or "DualSense Bridge failed to start.",
+        error_message or "DS5SenseLink failed to start.",
         no_pause=_env_flag(_ENV_NO_PAUSE), frozen=is_frozen(), err_fn=_err,
     )
 
@@ -242,7 +242,7 @@ def _cmd_doctor(as_json: bool, *, as_markdown: bool = False, as_bundle: bool = F
     if as_json:
         _safe_print(json.dumps(report.to_dict(), indent=2, ensure_ascii=True))
         return 1 if report.has_errors else 0
-    _safe_print(f"DualSense Bridge Doctor | Windows Build {report.os_build} | "
+    _safe_print(f"DS5SenseLink Doctor | Windows Build {report.os_build} | "
                 f"Recommended USB/IP port: {report.recommended_usbip_port}\n{'-' * 78}")
     for item in report.items:
         _safe_print(f"[{item.level.upper().ljust(5)}] {_scrub_pii(item.title)} ({item.code})\n"
@@ -367,7 +367,7 @@ def _announce_server_ready(
     url = _format_http_url(host, bound_port)
     safe_prod = _clean_cli_text(product_name)
     _safe_print(
-        f"DualSense Bridge Workbench running at {url} ({safe_prod})\nPress Ctrl+C to stop.",
+        f"DS5SenseLink Workbench running at {url} ({safe_prod})\nPress Ctrl+C to stop.",
         flush=True,
     )
     if open_browser and bound_port > 0:
@@ -518,7 +518,7 @@ async def _run_serve(
     if handed_off:
         return
     if mutex is not None and mutex.already_running:
-        raise _ServeStartupError(f"Another DualSense Bridge instance is already running ({port})")
+        raise _ServeStartupError(f"Another DS5SenseLink instance is already running ({port})")
     transport = engine = dsx = runner = pw = None
     tb: _TrayBundle = (None, None, set())
     shutdown_event, wrote_rt, loop = asyncio.Event(), False, asyncio.get_running_loop()
@@ -569,8 +569,8 @@ def _add_serve_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser
                    help="Write DEBUG diagnostic logs to user_data_dir()/logs/bridge.log")
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="dualsense-bridge",
-        description="MIT DualSense PC Software Adapter, Trigger Lab, Audio/Haptics & DSX Workbench")
+        prog="ds5-senselink",
+        description="DS5SenseLink — MIT DualSense PC Adapter, Trigger Lab, Haptics & DSX Workbench")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--debug-log", action="store_true",
                         help="Enable DEBUG diagnostic logging into user_data_dir()/logs/bridge.log")
@@ -628,7 +628,7 @@ def _report_serve_error(exc: Exception, args: argparse.Namespace) -> tuple[int, 
         code, text = 1, (f"ERROR: Could not bind Web UI on {url}: {msg}\n"
                          f"Hint: Port {args.port} may already be in use. Retry with --port {alt}.")
     else:
-        code, text = 1, f"ERROR: DualSense Bridge failed to start: {msg}"
+        code, text = 1, f"ERROR: DS5SenseLink failed to start: {msg}"
     _err(text)
     return code, text
 def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) -> int:

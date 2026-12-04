@@ -258,14 +258,14 @@ def _scrub_multiline_dialog_text(text: str) -> str:
 
 
 def show_windows_error_dialog(
-    message: str, *, title: str = "DualSense Bridge",
+    message: str, *, title: str = "DS5SenseLink",
     _user32: Any = None, _platform: str | None = None,
 ) -> bool:
     """Display a scrubbed Zero-PII Win32 MessageBoxW error dialog in windowed mode."""
     if (sys.platform if _platform is None else _platform) != "win32":
         return False
-    safe_msg = _scrub_multiline_dialog_text(message)[:800] or "DualSense Bridge failed to start."
-    safe_title = clean_cli_text(title)[:120] or "DualSense Bridge"
+    safe_msg = _scrub_multiline_dialog_text(message)[:800] or "DS5SenseLink failed to start."
+    safe_title = clean_cli_text(title)[:120] or "DS5SenseLink"
     try:
         u32 = _user32
         if u32 is None:
@@ -645,7 +645,7 @@ async def tray_refresh_loop(
             break
         with contextlib.suppress(Exception):
             tray.update_state(build_tray_state(engine))
-def format_doctor_markdown_bundle(report: Any, *, app_version: str = "0.6.4") -> dict[str, object]:
+def format_doctor_markdown_bundle(report: Any, *, app_version: str = "0.7.0") -> dict[str, object]:
     """Return Zero-PII Doctor Markdown/JSON export bundle (uses doctor.report_export if present)."""
     with contextlib.suppress(ImportError, AttributeError):
         fn = getattr(
@@ -657,7 +657,7 @@ def format_doctor_markdown_bundle(report: Any, *, app_version: str = "0.6.4") ->
                 report, app_version=app_version, os_build=int(getattr(report, "os_build", 0)))
             return res
     lines = [
-        f"# DualSense Bridge System Doctor (v{app_version})", "",
+        f"# DS5SenseLink System Doctor (v{app_version})", "",
         f"- **Windows Build:** `{getattr(report, 'os_build', 0)}`",
         f"- **Warnings:** `{getattr(report, 'warning_count', 0)}` | "
         f"**Errors:** `{getattr(report, 'error_count', 0)}`",

@@ -32,8 +32,8 @@ if TYPE_CHECKING:
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC_FILE = REPO_ROOT / "dualsense_bridge.spec"
 ICON_FILE = REPO_ROOT / "build" / "dualsense_bridge.ico"
-DIST_ONEFILE = REPO_ROOT / "dist" / "DualSenseBridge.exe"
-DIST_ONEDIR = REPO_ROOT / "dist" / "DualSenseBridge" / "DualSenseBridge.exe"
+DIST_ONEFILE = REPO_ROOT / "dist" / "DS5SenseLink.exe"
+DIST_ONEDIR = REPO_ROOT / "dist" / "DS5SenseLink" / "DS5SenseLink.exe"
 
 _ICON_SIZES: tuple[tuple[int, int], ...] = (
     (16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256),
@@ -881,10 +881,10 @@ def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Build and smoke-test DualSenseBridge.exe")
+    parser = argparse.ArgumentParser(description="Build and smoke-test DS5SenseLink.exe")
     parser.add_argument(
         "--onedir", action="store_true",
-        help="Build onedir bundle (dist/DualSenseBridge/DualSenseBridge.exe) instead of onefile",
+        help="Build onedir bundle (dist/DS5SenseLink/DS5SenseLink.exe) instead of onefile",
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--skip-smoke", action="store_true", help="Skip smoke tests")

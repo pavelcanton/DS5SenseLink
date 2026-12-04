@@ -577,7 +577,7 @@ def test_cli_runtime_state_file_handoff_autostart_and_doctor_helpers(
         ),
     )
     norm_bundle = _cli_runtime.format_doctor_markdown_bundle(rep)
-    assert "DualSense Bridge" in str(norm_bundle["markdown"])
+    assert "DS5SenseLink" in str(norm_bundle["markdown"])
 
     orig_imp = importlib.import_module
     monkeypatch.setattr(

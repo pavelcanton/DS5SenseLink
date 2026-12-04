@@ -580,7 +580,7 @@ class AutoAutomationChains:
         if sugg is not None:
             self._notify_tray(
                 f"mod:{gid}", f"DualSense-мод для {title}",
-                f"Доступен мод ({mods[0].name}). Откройте DualSense Bridge для установки.")
+                f"Доступен мод ({mods[0].name}). Откройте DS5SenseLink для установки.")
         return sugg
     def get_active_mod_suggestion(self) -> _Dict | None:
         with self._lock:

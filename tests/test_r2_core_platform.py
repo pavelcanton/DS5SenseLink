@@ -394,7 +394,7 @@ def test_r2_catalog_chunked_stream_cap_surrogate_guide_and_delete_game_hardening
     assert captured["session_kwargs"]["trust_env"] is False
     hdrs = captured["session_kwargs"]["headers"]
     assert hdrs["Accept-Encoding"] == "identity"
-    assert hdrs["User-Agent"] == f"DualSenseBridge-CatalogSync/{__version__}"
+    assert hdrs["User-Agent"] == f"DS5SenseLink-CatalogSync/{__version__}"
 
     with pytest.raises(ValueError, match="512 KiB"):
         _run_fetcher_with_chunks(

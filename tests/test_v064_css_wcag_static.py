@@ -212,7 +212,7 @@ def test_v064_frozen_html_dom_contract_and_script_order() -> None:
     ]
 
     # v0.6.4 copy & frozen static DOM hooks
-    assert '<span id="app-version-chip" class="badge badge-info">v0.6.4</span>' in index_html
+    assert '<span id="app-version-chip" class="badge badge-info">v0.7.0</span>' in index_html
     assert "v0.6.3" not in index_html
     assert "57+ Игр" not in index_html
     assert "USB-C &amp; BT · Auto-Yield · Haptics &amp; Mod Hub" in index_html

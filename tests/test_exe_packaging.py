@@ -31,7 +31,7 @@ from dualsense_bridge.web.server import create_web_app
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC_PATH = REPO_ROOT / "dualsense_bridge.spec"
 BUILD_SCRIPT_PATH = REPO_ROOT / "scripts" / "build_exe.py"
-BUILT_EXE_PATH = REPO_ROOT / "dist" / "DualSenseBridge.exe"
+BUILT_EXE_PATH = REPO_ROOT / "dist" / "DS5SenseLink.exe"
 
 
 def _load_build_script_module() -> Any:
@@ -356,7 +356,7 @@ def test_pyinstaller_spec_syntax_and_required_metadata() -> None:
     for required_token in (
         "dualsense_bridge/web/static",
         "dualsense_bridge/data",
-        "DualSenseBridge",
+        "DS5SenseLink",
         "pydantic",
         "aiohttp",
         "VSVersionInfo",
@@ -388,7 +388,7 @@ def test_build_script_generates_multiresolution_ico(tmp_path: pathlib.Path) -> N
 @pytest.mark.e2e
 def test_built_standalone_exe_live_smoke() -> None:
     if not BUILT_EXE_PATH.is_file():
-        pytest.skip("dist/DualSenseBridge.exe not built yet; run `py scripts/build_exe.py`")
+        pytest.skip("dist/DS5SenseLink.exe not built yet; run `py scripts/build_exe.py`")
     build_mod = _load_build_script_module()
     build_mod.run_smoke_tests(BUILT_EXE_PATH)
 

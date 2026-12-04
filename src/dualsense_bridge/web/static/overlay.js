@@ -560,7 +560,7 @@
       if (lbFill) lbFill.setAttribute("fill", lbHex);
     }
 
-    setText($("ov-game"), arb.active_game || arb.active_game_title || arb.foreground_exe || "DualSense Bridge");
+    setText($("ov-game"), arb.active_game || arb.active_game_title || arb.foreground_exe || "DS5SenseLink");
     const src = String(arb.active_source || "DEFAULT").trim() || "DEFAULT";
     const lbl = String(arb.label || "").trim();
     const profText = localizeOverlaySource(src, lbl);

@@ -159,7 +159,7 @@ def test_cj17_cj49_w2bug09_ru_menu_checked_eco_standby_grayed_and_tpm_bottomalig
     assert pause_rows and (pause_rows[0][0] & ti.MF_CHECKED) == ti.MF_CHECKED
 
     tip = format_tray_tooltip(st)
-    assert "DualSense" in tip and len(tip) <= 127
+    assert "DS5SenseLink" in tip and len(tip) <= 127
 
 
 def test_t1_win03_power_events_suspend_resume_debounce_and_wts(tmp_path: pathlib.Path) -> None:

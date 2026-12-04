@@ -402,7 +402,7 @@ def test_cli_tray_cancel_during_start_non_bind_oserror_and_teardown_cancel_prese
     ):
         assert cli.main(argv) == 1
     err = capsys.readouterr().err
-    assert "DualSense Bridge failed to start:" in err
+    assert "DS5SenseLink failed to start:" in err
     assert "Could not bind Web UI" not in err and "TestUser" not in err
     asyncio.run(_run_teardown_cancel_and_lazy_oracle())
     assert "TestUser" not in capsys.readouterr().err

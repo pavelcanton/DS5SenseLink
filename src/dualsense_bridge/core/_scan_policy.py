@@ -109,6 +109,7 @@ _LOCALAPPDATA_BLOCKED_SUBDIRS: tuple[str, ...] = (
     "Microsoft",
     "Packages",
     "DualSenseBridge",
+    "DS5SenseLink",
 )
 _POSIX_PROTECTED_ROOTS: frozenset[str] = frozenset(
     {"etc", "usr", "bin", "sbin", "proc", "sys", "dev", "system"}

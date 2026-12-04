@@ -49,11 +49,11 @@ _check_literal_ip_target, _SafeIpResolver = _hs._check_literal_ip_target, _hs._S
 logger = logging.getLogger(__name__)
 CatalogSource = Literal["bundled", "synced", "user"]
 CatalogFetcher = Callable[[str, int], Awaitable[bytes]]
-BUNDLED_CATALOG_REVISION = 640
+BUNDLED_CATALOG_REVISION = 700
 DEFAULT_CATALOG_SYNC_BASE = (
-    "https://raw.githubusercontent.com/pavelcanton/dualsense-bridge/main/src/dualsense_bridge/data")
+    "https://raw.githubusercontent.com/pavelcanton/DS5SenseLink/main/src/dualsense_bridge/data")
 ALLOWED_SYNC_HOST, ALLOWED_SYNC_PATH_PREFIX = (
-    "raw.githubusercontent.com", "/pavelcanton/dualsense-bridge/")
+    "raw.githubusercontent.com", "/pavelcanton/DS5SenseLink/")
 MAX_CATALOG_JSON_BYTES, _MAX_CATALOG_JSON_DEPTH = 512 * 1024, 32
 _SYNC_TIMEOUT_SECONDS, _MAX_USER_ENTRIES = 15.0, 256
 _SLUG_RE, _SAFE_GAME_ID_RE = re.compile(r"[^a-z0-9]+"), re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -138,8 +138,8 @@ def validate_catalog_sync_url(url: str) -> str:
     if not segments or any(seg in ("", ".", "..") for seg in segments):
         raise ValueError("Blocked traversal or empty path segment in catalog sync URL")
     canon_path = yarl.URL(url).raw_path
-    if not (parsed.path.startswith(ALLOWED_SYNC_PATH_PREFIX)
-            and canon_path.startswith(ALLOWED_SYNC_PATH_PREFIX)):
+    prefixes = (ALLOWED_SYNC_PATH_PREFIX, "/pavelcanton/dualsense-bridge/")
+    if not (parsed.path.startswith(prefixes) and canon_path.startswith(prefixes)):
         raise ValueError("Catalog sync path outside official repository prefix")
     if not parsed.path.endswith(".json") or not canon_path.endswith(".json"):
         raise ValueError("Catalog sync URL must target a .json file")
@@ -238,7 +238,7 @@ async def _default_https_fetcher(
     timeout = aiohttp.ClientTimeout(total=_SYNC_TIMEOUT_SECONDS)
     headers = {
         "Accept": "application/json", "Accept-Encoding": "identity",
-        "User-Agent": f"DualSenseBridge-CatalogSync/{__version__}"}
+        "User-Agent": f"DS5SenseLink-CatalogSync/{__version__}"}
     safe_resolver = _SafeIpResolver(resolver)
     connector = aiohttp.TCPConnector(
         resolver=safe_resolver, ssl=ssl.create_default_context(), force_close=True, ttl_dns_cache=0)

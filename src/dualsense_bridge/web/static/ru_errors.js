@@ -144,7 +144,7 @@
     [/unsupported media/i, ERROR_CODE_RU.UNSUPPORTED_MEDIA_TYPE],
     [/too large|exceeds maximum/i, ERROR_CODE_RU.PAYLOAD_TOO_LARGE],
     [/steam_app_id/i, ERROR_CODE_RU.UNKNOWN_STEAM_APP_ID],
-    [/failed to fetch|networkerror|load failed/i, "Нет связи с локальным сервером DualSense Bridge — проверьте, что программа запущена."],
+    [/failed to fetch|networkerror|load failed/i, "Нет связи с локальным сервером DS5SenseLink — проверьте, что программа запущена."],
     [/unexpected non-json|invalid json/i, "Сервер вернул неожиданный ответ. Обновите страницу."],
     [/rate.?limit|too many requests/i, ERROR_CODE_RU.RATE_LIMITED],
   ];
@@ -293,12 +293,32 @@
     "tab-btn-doctor": "Диагностика ПК, проверка конфликтов Steam и звука, тест дрейфа стиков",
   };
 
+  const HEALTH_ADVICE_RU = [
+    ["High RF/USB packet drop rate", "Замечены высокие потери пакетов RF/USB; перейдите на USB-C или расположите контроллер ближе к Bluetooth-адаптеру / DS5Dongle в прямой видимости."],
+    ["Moderate packet drops detected", "Замечены умеренные потери пакетов; предпочтительнее USB-C или уменьшение помех 2.4 ГГц."],
+    ["Elevated OS scheduling jitter", "Повышенный джиттер планировщика Windows; проверьте фоновую нагрузку CPU, схему электропитания и выборочное отключение USB."],
+    ["Significant stick drift or snapback", "Замечен заметный дрейф или отскок (snapback) стика; при необходимости проверьте калибровку через внешний WebHID-инструмент во вкладке «Гайд покупки» (Health Lab работает строго только на чтение)."],
+    ["Minor stick drift, circularity deviation", "Небольшой дрейф, отклонение круговой ошибки или отскок стика; можно чуть увеличить мёртвую зону в игре или проверить калибровку через WebHID во вкладке «Гайд покупки»."],
+    ["Factory Feature 0x05 IMU calibration unavailable", "Заводская калибровка IMU (Feature 0x05) недоступна; активны безопасные стандартные коэффициенты гироскопа и акселерометра."],
+    ["Insufficient telemetry samples", "Недостаточно телеметрии для точной оценки; подержите контроллер подключённым пару секунд."],
+    ["Read-only Health Lab: zero NVS/EEPROM", "Режим только чтения (Read-Only): ни одной записи в память NVS/EEPROM контроллера не отправлялось."],
+  ];
+
+  function translateHealthAdvice(msg) {
+    const raw = String(msg || "");
+    for (let i = 0; i < HEALTH_ADVICE_RU.length; i += 1) {
+      if (raw.startsWith(HEALTH_ADVICE_RU[i][0])) return HEALTH_ADVICE_RU[i][1];
+    }
+    return raw;
+  }
+
   window.DSB_RU = {
     plRu,
     translateError,
     translateReason,
     translateDongleWarning,
     translateConflict,
+    translateHealthAdvice,
     formatGrade,
     formatGradeBadge,
     decodeDualSenseSerial,

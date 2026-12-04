@@ -622,7 +622,7 @@ def _check_os_loopback(build: int) -> DiagnosticItem:
             code="OS_AUDIO_LOOPBACK", title="WASAPI Audio Loopback (Unavailable)", level="warn",
             summary=cap.warning or "Захват WASAPI loopback недоступен на этой платформе.",
             recommendation=(
-                "Запустите DualSense Bridge на Windows 11 (сборка 20348+) для попроцессного "
+                "Запустите DS5SenseLink на Windows 11 (сборка 20348+) для попроцессного "
                 "WASAPI loopback или на Windows 10 (19045) для системного loopback."
             ),
             details={"os_build": build, "mode": cap.mode},
@@ -906,7 +906,7 @@ def _run_check_safe(
     except Exception as exc:
         err_msg = _scrub_pii_text(str(exc))
         rec = _DEGRADED_CHECK_RECS.get(
-            code, "Повторите диагностику после перезапуска DualSense Bridge."
+            code, "Повторите диагностику после перезапуска DS5SenseLink."
         )
         return DiagnosticItem(
             code=code, title=title, level="warn",

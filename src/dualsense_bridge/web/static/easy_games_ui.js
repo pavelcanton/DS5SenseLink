@@ -15,7 +15,7 @@
   const MODE_META = {
     native_usb_yield: ["Родной DualSense (USB)", "badge badge-ok", "У игры есть своя поддержка DualSense по USB: при запуске мост сам уступит ей геймпад (авто-уступка), чтобы не было конфликтов"],
     dsu: ["Эмулятор (гироскоп + курки)", "badge badge-accent", "Передаёт в эмулятор движения гироскопа и сопротивление курков"],
-    default: ["Через наш мост", "badge badge-accent", "DualSense Bridge сам подстраивает курки и вибрацию под эту игру"], };
+    default: ["Через наш мост", "badge badge-accent", "DS5SenseLink сам подстраивает курки и вибрацию под эту игру"], };
   const isLoaderMod = (m) => Boolean(m && (m.role === "loader_dependency"
     || m.bridge_mode === "mod_loader"
     || String(m.category || "").trim().toLowerCase() === "mod loader"
@@ -123,7 +123,7 @@
         el("strong", { textContent: "🆕 Обнаружена новая игра" }),
         el("span", { id: "easy-unknown-exe", className: "badge badge-info", textContent: "" }),
       ]),
-      el("p", { id: "easy-unknown-desc", className: "hint", textContent: "Выберите тип игры в 1 клик — DualSense Bridge запомнит её для автонастройки." }),
+      el("p", { id: "easy-unknown-desc", className: "hint", textContent: "Выберите тип игры в 1 клик — DS5SenseLink запомнит её для автонастройки." }),
       el("div", { className: "btn-row wrap" }, btns),
     ]);
   }
@@ -520,7 +520,7 @@
         ? (profMeta[2] || `Включён авто-профиль «${profMeta[0]}» для ${game.name} — курки подстраиваются автоматически.`)
         : `Применён режим «${PRESETS[preset]}» для ${game.name}.`);
     }));
-    const ctlCmd = `DualSenseBridge.exe ctl easy preset ${applyPreset}`;
+    const ctlCmd = `DS5SenseLink.exe ctl easy preset ${applyPreset}`;
     const ctlBtn = el("button", {
       type: "button", className: "btn btn-secondary btn-xs", textContent: "📋 Команда для Playnite / скрипта",
       title: "Встроенная автоподстройка уже работает сама. Скопируйте команду, если хотите переключать режим из Playnite или bat-скрипта.", "data-ctl-cmd": ctlCmd,

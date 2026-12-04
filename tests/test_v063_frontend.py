@@ -187,7 +187,7 @@ def test_v063_static_csp_loc_caps_and_canvas_contrast() -> None:
 
     # Spec #24b: DualSenseBridge.exe ctl copy string in easy_games_ui.js
     games_js = (STATIC_DIR / "easy_games_ui.js").read_text(encoding="utf-8")
-    assert "DualSenseBridge.exe ctl easy preset" in games_js
+    assert "DS5SenseLink.exe ctl easy preset" in games_js
     assert "dualsense-bridge ctl easy preset" not in games_js
 
     # Zero-PII check across owned static assets + this test
@@ -884,7 +884,7 @@ def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canva
                 )
                 or ""
             )
-            assert ctl_cmd.startswith("DualSenseBridge.exe ctl easy preset "), ctl_cmd
+            assert ctl_cmd.startswith("DS5SenseLink.exe ctl easy preset "), ctl_cmd
 
             del_btn = page.locator(
                 f'#easy-games-list [data-game-id="{user_gid}"] button[data-delete-game]'

@@ -3,9 +3,9 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dualsense-bridge"
-version = "0.6.4"
-description = "Open-source MIT DualSense PC software adapter, Trigger Lab, Audio/Haptics DSP & DSX UDP workbench"
+name = "ds5-senselink"
+version = "0.7.0"
+description = "DS5SenseLink — open-source MIT DualSense PC software adapter, Trigger Lab, Audio/Haptics DSP & DSX UDP workbench"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -60,12 +60,13 @@ build = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/pavelcanton/dualsense-bridge"
-Documentation = "https://github.com/pavelcanton/dualsense-bridge/tree/main/docs"
-Repository = "https://github.com/pavelcanton/dualsense-bridge"
-Issues = "https://github.com/pavelcanton/dualsense-bridge/issues"
+Homepage = "https://github.com/pavelcanton/DS5SenseLink"
+Documentation = "https://github.com/pavelcanton/DS5SenseLink/tree/main/docs"
+Repository = "https://github.com/pavelcanton/DS5SenseLink"
+Issues = "https://github.com/pavelcanton/DS5SenseLink/issues"
 
 [project.scripts]
+ds5-senselink = "dualsense_bridge.cli:main"
 dualsense-bridge = "dualsense_bridge.cli:main"
 
 [tool.setuptools.packages.find]

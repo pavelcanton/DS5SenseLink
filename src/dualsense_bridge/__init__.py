@@ -1,5 +1,5 @@
-"""DualSense Bridge — open-source MIT DualSense PC software adapter and workbench."""
+"""DS5SenseLink — open-source MIT DualSense PC software adapter and workbench."""
 
-__version__ = "0.6.4"
+__version__ = "0.7.0"
 
 __all__ = ["__version__"]

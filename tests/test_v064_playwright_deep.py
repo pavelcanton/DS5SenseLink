@@ -785,7 +785,7 @@ const ctx = {
   const ctlBtns = byId.get("easy-games-list").querySelectorAll("[data-ctl-cmd]");
   assert.ok(ctlBtns.length === 1 && ctlBtns[0].textContent.includes("Playnite"));
   const cmd = ctlBtns[0].getAttribute("data-ctl-cmd");
-  assert.ok(cmd.startsWith("DualSenseBridge.exe ctl easy preset "));
+  assert.ok(cmd.startsWith("DS5SenseLink.exe ctl easy preset "));
 
   const ser = JSON.stringify(
     byId.get("easy-games-list"), (k, v) => (k.startsWith("parent") ? undefined : v),

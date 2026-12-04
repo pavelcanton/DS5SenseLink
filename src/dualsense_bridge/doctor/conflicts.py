@@ -682,7 +682,7 @@ def audit_competing_hid_apps(running_exes: frozenset[str]) -> DiagnosticItem:
             code=code, title=title, level="warn",
             summary=f"Запущены конфликтующие HID-ремапперы: {', '.join(warn_apps)}.",
             recommendation=(
-                "Закройте сторонние ремапперы на время работы DualSense Bridge, чтобы не было "
+                "Закройте сторонние ремапперы на время работы DS5SenseLink, чтобы не было "
                 "конфликтов адаптивных курков, подсветки и хаптики."
             ),
             details=details,
@@ -824,7 +824,7 @@ def check_special_k_padwave_conflicts(
             summary=f"Обнаружен потенциальный конфликт перехвата DualSense: {', '.join(hits)}.",
             recommendation=(
                 "Отключите PlayStation-хук в Special K или поставьте PadWave на паузу, пока "
-                "DualSense Bridge управляет курками и 4-канальной хаптикой."
+                "DS5SenseLink управляет курками и 4-канальной хаптикой."
             ),
             details=details,
         )

@@ -119,13 +119,13 @@ def _safe_call(label: str, fn: Callable[..., Any] | None, *args: Any) -> None:
 def format_tray_tooltip(state: TrayState) -> str:
     label = _scrub_tray_text(state.active_label, MAX_TOOLTIP_UTF16_UNITS) or "Default"
     if not state.connected:
-        return _truncate_utf16(f"DualSense Bridge | Не подключён | {label}")
+        return _truncate_utf16(f"DS5SenseLink | Не подключён | {label}")
     mode = {"usb": "USB", "bluetooth": "BT", "bt": "BT", "mock": "Mock"}.get(
         str(state.connection_mode).strip().lower(), "Mock")
     bstat = _ti.format_battery_status_ru(
         state.battery_status if state.battery_status in _VALID_BAT else "unknown")
     pct = max(0, min(100, int(state.battery_percent)))
-    tags = ([f"DualSense Bridge | {mode} {pct}% ({bstat})", label]
+    tags = ([f"DS5SenseLink | {mode} {pct}% ({bstat})", label]
             + ["Хаптика"] * state.live_haptics_running + ["Эко"] * state.eco_active
             + ["Пауза"] * state.manual_pause)
     return _truncate_utf16(" | ".join(tags))
@@ -344,7 +344,7 @@ class Win32TrayBackend:
     def update_tooltip(self, tooltip: str, state: TrayState) -> None:
         self._post_msg(WM_TRAY_UPDATE, need_active=True)
     def show_notification(self, title: str, message: str, *, level: str = "info") -> bool:
-        t = _scrub_tray_text(title, MAX_INFO_TITLE_UTF16_UNITS) or "DualSense Bridge"
+        t = _scrub_tray_text(title, MAX_INFO_TITLE_UTF16_UNITS) or "DS5SenseLink"
         m = _scrub_tray_text(message, MAX_INFO_BODY_UTF16_UNITS)
         fl = NIIF_WARNING if level == "warn" else NIIF_INFO
         return bool(m) and self._post_msg(WM_TRAY_NOTIFY, need_active=True, note=(t, m, fl))
