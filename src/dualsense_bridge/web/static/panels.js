@@ -15,11 +15,15 @@
 
   const plFrames = (n) => (window.DSB_RU && typeof window.DSB_RU.plRu === "function"
     ? window.DSB_RU.plRu(n, "кадр", "кадра", "кадров") : `${n} кадров`);
-  const askConfirm = (title, body, okLabel = "Подтвердить") => (
-    window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmDialog === "function"
-      ? window.DSB_WIDGETS.confirmDialog({ title, body, okLabel, danger: true })
-      : Promise.resolve(true)
-  );
+  const askConfirm = (title, body, okLabel = "Подтвердить") => {
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmDialog === "function") {
+      return window.DSB_WIDGETS.confirmDialog({ title, body, okLabel, danger: true });
+    }
+    if (window.DSB && typeof window.DSB.showAlert === "function") {
+      window.DSB.showAlert("Окно подтверждения недоступно — действие отменено для безопасности.", "error");
+    }
+    return Promise.resolve(false);
+  };
 
   const on = (id, ev, fn) => { const n = $(id); if (n) n.addEventListener(ev, fn); };
   const safeNum = (val, fb = 0) => (window.DSB && typeof window.DSB.safeNum === "function" ? window.DSB.safeNum(val, fb) : (val === null || val === undefined || val === "" || typeof val === "boolean" ? fb : (Number.isFinite(Number(val)) ? Number(val) : fb)));
@@ -187,7 +191,10 @@
     window.DSB.setText($("m-dsx-rx"), stats.packets_received ?? 0);
     window.DSB.setText($("m-dsx-rej"), stats.packets_rejected ?? 0);
     window.DSB.setText($("m-dsx-blk"), stats.blocked_opcodes ?? 0);
-    DSX_BTN_IDS.forEach((id) => { const btn = $(id); if (btn) btn.disabled = !dsxRunning; });
+    DSX_BTN_IDS.forEach((id) => {
+      const btn = $(id);
+      if (btn && btn.getAttribute("aria-busy") !== "true") btn.disabled = !dsxRunning;
+    });
     const events = stats.recent_events || [];
     const nextKey = events.map((e) => `${e.peer}:${e.bytes}:${e.applied}:${e.blocked_opcodes}`).join("|");
     if (nextKey === lastDsxEventsKey) return;
@@ -720,7 +727,9 @@
       const gameId = (($("install-game-id") && $("install-game-id").value) || "").trim();
       const targetDir = (($("install-target-dir") && $("install-target-dir").value) || "").trim();
       if (!modId || (!gameId && !targetDir)) throw new Error("Выберите подготовленный .zip мод и игру (или укажите папку вручную).");
-      const body = gameId ? { mod_id: modId, game_id: gameId } : { mod_id: modId, target_dir: targetDir };
+      const body = { mod_id: modId };
+      if (gameId) body.game_id = gameId;
+      if (targetDir) body.target_dir = targetDir;
       const res = await window.DSB.apiJson("/api/mods/install", "POST", body);
       const cnt = res.file_count !== undefined ? res.file_count : (res.created_files || []).length;
       const tgt = res.target_label || res.game_id || "игру";

@@ -377,7 +377,11 @@ async def _handle_channel_test(request: web.Request) -> web.Response:
 
 async def _handle_audio_trigger_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return strict_json_response({"ok": True, "data": engine.get_audio_trigger_status()})
+    try:
+        data = await asyncio.to_thread(engine.get_audio_trigger_status)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_audio_trigger_update(request: web.Request) -> web.Response:
@@ -386,6 +390,8 @@ async def _handle_audio_trigger_update(request: web.Request) -> web.Response:
         req = AudioTriggerPatchRequest.model_validate(await parse_json_object(request))
         patch = req.model_dump(exclude_none=True)
         status = await asyncio.to_thread(engine.update_audio_trigger_config, patch)
+        if isinstance(cfg := status.get("config"), dict):
+            await asyncio.to_thread(engine.persist_pro_feature_config, "audio_trigger", cfg)
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -493,10 +499,10 @@ def _host_os_build() -> int:
 
 
 def _running_dsx_port(app: web.Application) -> int | None:
-    for val in app.values():
-        if isinstance(val, DsxUdpServer) and val.is_running:
-            return val.bound_port
-    return None
+    from dualsense_bridge.web.routes_live import APP_DSX_KEY
+
+    dsx = app.get(APP_DSX_KEY)
+    return dsx.bound_port if isinstance(dsx, DsxUdpServer) and dsx.is_running else None
 
 
 def _parse_doctor_export_format(request: web.Request) -> str:
@@ -515,11 +521,18 @@ def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, ob
     snap = engine.get_snapshot()
     arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
     inp = snap.get("input", {}) if isinstance(snap, dict) else {}
+    standby = bool(snap.get("is_mock", False)) and snap.get("explicit_mock") is False
+    conn_mode = (
+        "none" if standby
+        else (arb.get("connection_mode", "unknown") if isinstance(arb, dict) else "")
+    )
     device_meta: dict[str, object] = {
-        "connected": bool(snap.get("connected", False)),
+        "connected": False if standby else bool(snap.get("connected", False)),
         "is_mock": bool(snap.get("is_mock", False)),
-        "connection_mode": arb.get("connection_mode", "unknown") if isinstance(arb, dict) else "",
-        "battery_percent": inp.get("battery_percent") if isinstance(inp, dict) else None,
+        "connection_mode": conn_mode,
+        "battery_percent": (
+            None if standby else (inp.get("battery_percent") if isinstance(inp, dict) else None)
+        ),
         "board_revision": snap.get("board_revision"),
         "ds5_dongle": snap.get("ds5_dongle"),
     }
@@ -631,7 +644,7 @@ async def _handle_mods_preview(request: web.Request) -> web.Response:
         resolved = await asyncio.to_thread(
             validate_safe_game_dir,
             tpath,
-            extra_blocked_roots=(inst._staging_root, inst._backup_root),
+            extra_blocked_roots=(inst.staging_root, inst.backup_root),
         )
         preview = await asyncio.to_thread(inst.preview_install_overlap, req.mod_id, resolved)
     except (FileNotFoundError, KeyError) as exc:

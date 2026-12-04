@@ -160,32 +160,60 @@ class EasyPresetController:
     def _hydrate_from_prefs(self) -> None:
         if self._prefs is None:
             return
-        doc = self._prefs.load()
+        try:
+            doc = self._prefs.load()
+        except OSError:
+            return
+        chords = doc.get("chords_enabled")
+        if type(chords) is bool and callable(
+            upd_deck := getattr(self._engine, "update_hardware_deck_config", None)
+        ):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                upd_deck({"chords_enabled": chords})
+        yield_games = doc.get("direct_hid_yield_games")
+        if isinstance(yield_games, list) and yield_games and callable(
+            set_pol := getattr(self._engine, "set_connection_policy", None)
+        ):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                set_pol(direct_hid_yield_games=frozenset(str(g) for g in yield_games))
         em = doc.get("easy_mode")
-        if isinstance(em, dict):
-            preset = _PRESET_MAP.get(str(em.get("preset", "auto")), "auto")
-            self._state = EasyModeState(
-                preset=preset,
-                trigger_strength_pct=int(em.get("trigger_strength_pct", 80)),
-                haptics_strength_pct=int(em.get("haptics_strength_pct", 80)),
-                auto_adapt=bool(em.get("auto_adapt", True)),
-            )
-            prev_eco = em.get("prev_eco_throttle")
-            prev_pg = em.get("prev_pg_enabled")
+        if not isinstance(em, dict):
+            return
+        preset = _PRESET_MAP.get(str(em.get("preset", "auto")), "auto")
+        st = EasyModeState(
+            preset=preset,
+            trigger_strength_pct=int(em.get("trigger_strength_pct", 80)),
+            haptics_strength_pct=int(em.get("haptics_strength_pct", 80)),
+            auto_adapt=bool(em.get("auto_adapt", True)),
+        )
+        prev_eco = em.get("prev_eco_throttle")
+        prev_pg = em.get("prev_pg_enabled")
+        with self._lock:
+            self._state = st
             self._prev_eco_throttle = prev_eco if type(prev_eco) is bool else None
             self._prev_pg_enabled = prev_pg if type(prev_pg) is bool else None
             self._restored_preset = preset if preset != "auto" else None
+        spec = _PRESET_SPECS[st.preset]
+        l2, r2 = self._current_l2(), self._current_r2()
+        self._apply_auto_adapt(st.auto_adapt, r2=r2)
+        self._apply_haptics_and_eco(
+            st, spec, prev_preset="auto", preset_changed=(st.preset != "auto")
+        )
+        if st.preset != "auto":
+            self._apply_triggers_and_led(
+                st, spec, yield_active=self._is_yield_active(), l2=l2, r2=r2,
+                now=None, flash_mode=False, sync_adapt=False, flush=False,
+            )
     def _persist_state(
         self, st: EasyModeState, prev_eco: bool | None, prev_pg: bool | None = None
     ) -> None:
         if self._prefs is None:
             return
-        with contextlib.suppress(OSError, ValueError):
-            self._prefs.save_easy_mode(
-                preset=st.preset, trigger_strength_pct=st.trigger_strength_pct,
-                haptics_strength_pct=st.haptics_strength_pct, auto_adapt=st.auto_adapt,
-                prev_eco_throttle=prev_eco, prev_pg_enabled=prev_pg,
-            )
+        self._prefs.save_easy_mode(
+            preset=st.preset, trigger_strength_pct=st.trigger_strength_pct,
+            haptics_strength_pct=st.haptics_strength_pct, auto_adapt=st.auto_adapt,
+            prev_eco_throttle=prev_eco, prev_pg_enabled=prev_pg,
+        )
     def get_state(self) -> EasyModeState:
         with self._lock:
             return self._state
@@ -794,6 +822,23 @@ def plan_p10_chords(
         st.mute_long_fired = True
         st.mute_at = ts if st.mute_at is None else st.mute_at
     st.chord_dpad, st.chord_touch = dpad, touch
+def _validate_autostart_executable(raw: str) -> str:
+    if not raw or '"' in raw or any(
+        (cp := ord(ch)) < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF
+        or cp in (0x061C, 0x200B, 0x200E, 0x200F, 0xFEFF)
+        or 0x2028 <= cp <= 0x202E or 0x2066 <= cp <= 0x2069
+        for ch in raw
+    ):
+        raise ValueError("Invalid executable path for autostart")
+    exe = raw.strip()
+    norm = exe.replace("\\", "/")
+    if (
+        not exe or norm.startswith(("//", "/??/")) or exe.endswith(("\\", "/"))
+        or len(exe) < 4 or not (exe[0].isascii() and exe[0].isalpha() and exe[1] == ":")
+        or exe[2] not in ("\\", "/") or ":" in exe[2:] or ".." in norm.split("/")
+    ):
+        raise ValueError("Autostart executable must be an absolute local drive file path")
+    return exe
 def build_autostart_command(
     *, port: int = 8765, executable: str | None = None, frozen: bool | None = None
 ) -> str:
@@ -802,9 +847,7 @@ def build_autostart_command(
         raise ValueError(f"Autostart port must be int in [1, 65535], got {port!r}")
     if port == _FORBIDDEN_AUTOSTART_PORT:
         raise ValueError("Port 3240 is reserved for local USB/IP")
-    exe = (sys.executable if executable is None else str(executable)).strip()
-    if not exe or any(ch in exe for ch in ('"', "\r", "\n", "\x00")):
-        raise ValueError("Invalid executable path for autostart")
+    exe = _validate_autostart_executable(sys.executable if executable is None else str(executable))
     is_frz = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
     return (f'"{exe}" serve --tray --minimized --port {port}' if is_frz
             else f'"{exe}" -m dualsense_bridge serve --tray --minimized --port {port}')
@@ -828,7 +871,7 @@ def set_autostart_enabled(
     enabled: bool, *, port: int = 8765, executable: str | None = None,
     _platform: str | None = None, _winreg_mod: Any = None,
 ) -> bool:
-    """Enable or disable HKCU\\...\\Run tray autostart (fail-closed on non-Windows/errors)."""
+    """Enable or disable HKCU\\...\\Run tray autostart (propagates registry OSError)."""
     if type(enabled) is not bool:
         raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
     cmd = build_autostart_command(port=port, executable=executable) if enabled else ""
@@ -840,13 +883,16 @@ def set_autostart_enabled(
             with wr.CreateKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH) as key:
                 wr.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, wr.REG_SZ, cmd)
             return True
-        with (wr.OpenKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, wr.KEY_SET_VALUE) as key,
-              contextlib.suppress(FileNotFoundError)):
-            wr.DeleteValue(key, AUTOSTART_VALUE_NAME)
+        try:
+            with (wr.OpenKey(wr.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, wr.KEY_SET_VALUE) as key,
+                  contextlib.suppress(FileNotFoundError)):
+                wr.DeleteValue(key, AUTOSTART_VALUE_NAME)
+        except FileNotFoundError:
+            return False
         return False
     except OSError as exc:
         logger.warning("Autostart registry update failed (%s)", type(exc).__name__)
-        return False
+        raise
 def _extract_autostart_exe_and_port(cmd: str) -> tuple[str, int | None]:
     stripped = cmd.strip()
     exe = ""

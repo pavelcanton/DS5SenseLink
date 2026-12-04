@@ -210,6 +210,25 @@ def _make_writable(path: pathlib.Path) -> None:
             os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
 
 
+_REPLACE_RETRY_DELAYS: tuple[float, ...] = (0.01, 0.02, 0.04, 0.06, 0.08, 0.10)
+_RETRYABLE_WINERRORS: frozenset[int] = frozenset({5, 32})
+
+
+def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path) -> None:
+    import time
+
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if not (isinstance(exc, PermissionError) or winerr in _RETRYABLE_WINERRORS):
+                raise
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
 def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
     """Atomically write bytes via fsync'd exclusive temporary sibling file (BaseException-safe)."""
     if _check_symlink_or_junction(dest.parent) or _has_symlink_or_junction_ancestor(dest.parent):
@@ -241,7 +260,7 @@ def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
                 f"Refusing atomic write to symlink or junction: {scrub_windows_paths(str(dest))}"
             )
         _make_writable(dest)
-        os.replace(tmp, dest)
+        _replace_with_retry(tmp, dest)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -287,7 +306,7 @@ def read_bounded_json_file(
         raise ValueError(f"Oversized {label}: exceeds {max_bytes} bytes")
     try:
         return json.loads(
-            raw.decode("utf-8", errors="strict"),
+            raw.decode("utf-8-sig", errors="strict"),
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_json_float,
         )
@@ -376,7 +395,7 @@ def stage_artifact_commit_atomic(
         if is_sym(dest):
             raise ValueError("Refusing symlink/junction in staged artifact destination")
         _make_writable(dest)
-        os.replace(tmp_dest, dest)
+        _replace_with_retry(tmp_dest, dest)
     except BaseException:
         with contextlib.suppress(OSError):
             if tmp_dest.exists():

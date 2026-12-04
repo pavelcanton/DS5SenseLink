@@ -35,6 +35,7 @@
     SCAN_DIR_NOT_FOUND: "Папка не найдена на диске. Проверьте путь или подключите внешний накопитель.",
     HARDWARE_CONNECTED: "Подключён реальный DualSense — режим Mock-симулятора недоступен при активном контроллере.",
     MOCK_MODE_CONFLICT: "Подключён реальный DualSense — действие Mock-симулятора недоступно при активном контроллере.",
+    SINK_UNAVAILABLE_IN_MOCK: "Выбранный аппаратный аудиовыход (USB 4-ch) недоступен в демо-режиме Mock — подключите DualSense по USB-C или выберите режим Mock/Auto.",
     MOCK_ONLY: "Действие доступно только в режиме Mock-симулятора.",
     UNSUPPORTED_ACTION: "Запрошенное действие не входит в безопасный список System Doctor.",
     UNKNOWN_STEAM_APP_ID: "Указанный Steam App ID не найден среди поддерживаемых игр.",
@@ -129,7 +130,12 @@
     [/sha-?256|checksum|digest/i, ERROR_CODE_RU.SHA256_MISMATCH],
     [/zip-?slip|symlink|invalid zip|bad zip/i, ERROR_CODE_RU.INVALID_ZIP],
     [/not staged|no staged/i, ERROR_CODE_RU.MOD_NOT_STAGED],
-    [/mock.*only|real hardware|hardware.*connected/i, ERROR_CODE_RU.MOCK_MODE_CONFLICT],
+    [/unavailable in mock/i, ERROR_CODE_RU.SINK_UNAVAILABLE_IN_MOCK],
+    [/only active in --mock|only available in mock|mock.*only/i, ERROR_CODE_RU.MOCK_ONLY],
+    [/real hardware|hardware.*connected|mock transport/i, ERROR_CODE_RU.MOCK_MODE_CONFLICT],
+    [/unsafe url|non-allowlisted|must target api\.github\.com/i, ERROR_CODE_RU.UNSAFE_URL],
+    [/scan directory not found/i, ERROR_CODE_RU.SCAN_DIR_NOT_FOUND],
+    [/game not found/i, ERROR_CODE_RU.GAME_NOT_FOUND],
     [/unsupported media/i, ERROR_CODE_RU.UNSUPPORTED_MEDIA_TYPE],
     [/too large|exceeds maximum/i, ERROR_CODE_RU.PAYLOAD_TOO_LARGE],
     [/steam_app_id/i, ERROR_CODE_RU.UNKNOWN_STEAM_APP_ID],
@@ -166,19 +172,26 @@
     return DONGLE_WARN_RU[key] || (hasCyrillic(key) ? key : "Предупреждение адаптера DS5Dongle.");
   }
 
+  const GENERIC_ERROR_CODES = new Set([
+    "VALIDATION_ERROR", "BAD_REQUEST", "NOT_FOUND", "CONFLICT", "FORBIDDEN",
+  ]);
+
   function translateError(errOrMsg, errorCode = "") {
     const code = String(errorCode || (errOrMsg && errOrMsg.errorCode) || "").trim();
-    if (code && ERROR_CODE_RU[code]) return ERROR_CODE_RU[code];
+    if (code && ERROR_CODE_RU[code] && !GENERIC_ERROR_CODES.has(code)) return ERROR_CODE_RU[code];
     const raw = typeof errOrMsg === "string"
       ? errOrMsg.trim()
       : String((errOrMsg && errOrMsg.message) || errOrMsg || "").trim();
-    if (!raw) return "Произошла неизвестная ошибка. Повторите попытку.";
+    if (!raw) {
+      return (code && ERROR_CODE_RU[code]) || "Произошла неизвестная ошибка. Повторите попытку.";
+    }
     if (ERROR_CODE_RU[raw]) return ERROR_CODE_RU[raw];
     if (REASON_RU[raw]) return REASON_RU[raw];
     if (hasCyrillic(raw)) return raw;
     for (let i = 0; i < PATTERN_RU.length; i += 1) {
       if (PATTERN_RU[i][0].test(raw)) return PATTERN_RU[i][1];
     }
+    if (code && ERROR_CODE_RU[code]) return ERROR_CODE_RU[code];
     const httpMatch = raw.match(/^HTTP\s+(\d{3})\b/i);
     if (httpMatch) {
       const st = Number(httpMatch[1]);

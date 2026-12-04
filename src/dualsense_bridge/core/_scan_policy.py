@@ -579,6 +579,27 @@ def _dedupe_scan_dirs(
     return out
 
 
+def _backup_corrupt_scan_dirs_if_needed(target: pathlib.Path) -> None:
+    from dualsense_bridge.core._runtime._fs_guard import (
+        backup_corrupt_file,
+        loads_strict_json,
+    )
+
+    if not target.exists() or is_symlink_or_reparse(target):
+        return
+    try:
+        raw = read_bounded_regular_text(target, max_bytes=65_536)
+        parsed = loads_strict_json(raw)
+        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+            return
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        backup_corrupt_file(target, max_bytes=65_536)
+        return
+    except OSError:
+        return
+    backup_corrupt_file(target, max_bytes=65_536)
+
+
 def _write_scan_dirs_validated(
     dirs: Sequence[str | pathlib.Path],
     data_dir: pathlib.Path | None,
@@ -592,8 +613,10 @@ def _write_scan_dirs_validated(
         raise ValueError(f"Maximum of {MAX_USER_SCAN_DIRS} custom scan directories allowed")
     root = _resolve_scan_dirs_root(data_dir)
     refuse_symlink_or_reparse(root, label="user data directory")
+    target = root / _USER_SCAN_DIRS_FILE
+    _backup_corrupt_scan_dirs_if_needed(target)
     encoded = json.dumps(cleaned, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    atomic_write_text(root / _USER_SCAN_DIRS_FILE, encoded)
+    atomic_write_text(target, encoded)
     return cleaned
 
 

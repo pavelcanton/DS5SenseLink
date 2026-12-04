@@ -588,13 +588,18 @@
 
   function fetchInitialState() {
     const reqEpoch = wsTelemetryEpoch;
-    fetch("/api/state")
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
+    fetch("/api/state", ctrl ? { signal: ctrl.signal } : undefined)
       .then((r) => (r.ok ? r.json() : null))
       .then((payload) => {
         if (wsTelemetryEpoch !== reqEpoch) return;
         if (payload && payload.ok && payload.data) renderSnapshot(payload.data);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (timer !== null) clearTimeout(timer);
+      });
   }
 
   function computeBackoffMs(attempt) {

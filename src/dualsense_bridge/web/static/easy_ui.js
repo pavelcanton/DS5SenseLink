@@ -507,6 +507,7 @@
       try {
         const res = await api().apiJson("/api/mods/download", "POST", { mod_ids: ["awalol_ds5dongle"] });
         const ok = (res && res.staged && res.staged.length) > 0;
+        if (ok) window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "easy" } }));
         notify(ok ? "Прошивка DS5Dongle (.uf2) скачана и проверена по SHA-256 в downloads/mods/." : "Не удалось скачать .uf2 — используйте ссылку GitHub.", ok ? "info" : "warn");
       } catch (err) { notify(errMsg(err), "error"); } finally { dlUf2Btn.disabled = false; }
     });
@@ -740,10 +741,20 @@
   }
   async function refreshEasyStatus(forceConflicts = false) {
     const a = api();
-    if (state.mode !== "simple" || state.statusInFlight || !a || typeof a.apiJson !== "function") return;
+    if (state.mode !== "simple" || !a || typeof a.apiJson !== "function") return;
+    if (state.statusInFlight) {
+      if (forceConflicts) state.pendingForceConflicts = true;
+      return;
+    }
     state.statusInFlight = true;
     try { applyStatusPayload(await a.apiJson(forceConflicts ? "/api/easy/status?force_conflicts=1" : "/api/easy/status")); } catch (_e) { /* tolerate unmounted /api/easy/status */ }
-    finally { state.statusInFlight = false; }
+    finally {
+      state.statusInFlight = false;
+      if (state.pendingForceConflicts) {
+        state.pendingForceConflicts = false;
+        refreshEasyStatus(true);
+      }
+    }
   }
   const startStatusPoll = () => { if (state.statusTimer === null) state.statusTimer = window.setInterval(() => { if (state.mode === "simple" && !document.hidden) refreshEasyStatus(); }, 3000); };
   const stopStatusPoll = () => { if (state.statusTimer !== null) { window.clearInterval(state.statusTimer); state.statusTimer = null; } };

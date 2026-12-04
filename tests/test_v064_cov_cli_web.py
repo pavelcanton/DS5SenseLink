@@ -1078,8 +1078,9 @@ async def _open_test_server(
         engine, None, mod_catalog=cat, mod_downloader=dl, mod_installer=inst, catalog_manager=mgr
     )
     if extra_app_obj is not None:
-        dummy_key: web.AppKey[object] = web.AppKey("dummy_watcher", object)
-        app[dummy_key] = extra_app_obj
+        from dualsense_bridge.web.routes_live import APP_UNKNOWN_TRACKER_KEY
+
+        app[APP_UNKNOWN_TRACKER_KEY] = extra_app_obj
     async with TestClient(TestServer(app)) as client:
         try:
             yield client, engine, mgr, inst, app
@@ -1360,9 +1361,10 @@ def test_routes_features_error_and_edge_handlers(
         def bound_port(self) -> int:
             return 6969
 
+    from dualsense_bridge.web.routes_live import APP_DSX_KEY
+
     dummy_app = web.Application()
-    dsx_key: web.AppKey[DsxUdpServer] = web.AppKey("dsx_stub", DsxUdpServer)
-    dummy_app[dsx_key] = _RunningDsx.__new__(_RunningDsx)
+    dummy_app[APP_DSX_KEY] = _RunningDsx.__new__(_RunningDsx)
     assert _rf._running_dsx_port(dummy_app) == 6969
 
     async def _run() -> None:

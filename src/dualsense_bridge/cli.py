@@ -477,6 +477,11 @@ async def _start_serve_sites(runner: web.AppRunner, host: str, port: int) -> int
     site = web.TCPSite(runner, host=host, port=port)
     await site.start()
     return _verify_bound_sockets(site, port)
+def _format_controller_banner_label(engine: DualSenseWorkbenchEngine) -> str:
+    if engine.is_mock and not getattr(engine, "_explicit_mock", False):
+        return "Standby - waiting for DualSense"
+    raw = _public_device_dict(engine._transport.device_info).get("product_name") or "DualSense"
+    return _clean_cli_text(str(raw))
 async def _bind_serve_site(
     runner: web.AppRunner, transport: ControllerTransport, engine: DualSenseWorkbenchEngine,
     *, host: str, port: int, open_browser: bool, enable_tray: bool,
@@ -485,15 +490,14 @@ async def _bind_serve_site(
     import asyncio
 
     from dualsense_bridge import _cli_runtime as _rt
-
+    _ = transport
     bound = await _start_serve_sites(runner, host, port)
     wrote_rt, pw = False, None
     try:
         wrote_rt = port != 0 and _rt.write_runtime_state(host, bound) is not None
         pw = _rt.start_power_events_watcher(engine)
-        raw_p = _public_device_dict(transport.device_info).get("product_name") or "DualSense"
         url = _announce_server_ready(
-            host, bound, _clean_cli_text(str(raw_p)), open_browser=open_browser)
+            host, bound, _format_controller_banner_label(engine), open_browser=open_browser)
         tb: _TrayBundle = (None, None, set())
         if enable_tray:
             tb = await _start_tray_controller(
@@ -617,16 +621,14 @@ def _report_serve_error(exc: Exception, args: argparse.Namespace) -> tuple[int, 
     if isinstance(exc, _HostValidationError):
         code, text = 2, f"ERROR: {msg}\nHint: Use --host 127.0.0.1 (loopback only)."
     elif isinstance(exc, _PortValidationError):
-        code = 2
-        text = f"ERROR: {msg}\nHint: Use port 0 or 1..65535 (not reserved USB/IP port 3240)."
+        code, text = 2, f"ERROR: {msg}\nHint: Use port 0 or 1..65535 (not reserved USB/IP 3240)."
     elif isinstance(exc, ValueError):
         code, text = 2, f"ERROR: {msg}"
     elif isinstance(exc, OSError):
         alt, url = _suggest_alt_port(args.port), _format_http_url(args.host, args.port)
         code, text = 1, (
             f"ERROR: Could not bind Web UI on {url}: {msg}\n"
-            f"Hint: Port {args.port} may already be in use. Retry with --port {alt}."
-        )
+            f"Hint: Port {args.port} may already be in use. Retry with --port {alt}.")
     else:
         code, text = 1, f"ERROR: DualSense Bridge failed to start: {msg}"
     _err(text)
@@ -636,8 +638,7 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     enable_tray = bool(getattr(args, "tray", False)) or minimized
     open_browser = not minimized and not bool(args.no_browser) and not _env_flag(_ENV_NO_BROWSER)
     prefer_mock = bool(args.mock) or _env_flag(_ENV_MOCK)
-    dsu_port = getattr(args, "dsu_port", 0)
-    exit_code, err_msg = 0, ""
+    dsu_port, exit_code, err_msg = getattr(args, "dsu_port", 0), 0, ""
     try:
         _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port)
         _get_asyncio().run(_run_serve(
@@ -676,8 +677,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_probe_hid()
         if args.command == "trigger-test":
             return _cmd_trigger_test(
-                args.preset, args.side, prefer_mock=bool(args.mock) or _env_flag(_ENV_MOCK)
-            )
+                args.preset, args.side, prefer_mock=bool(args.mock) or _env_flag(_ENV_MOCK))
         if args.command == "sync-catalogs":
             return _cmd_sync_catalogs(as_json=bool(args.json))
         if args.command == "autostart":

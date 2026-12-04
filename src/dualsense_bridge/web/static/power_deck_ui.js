@@ -163,8 +163,12 @@
     const setPill = (id, on) => window.DSB.setAttr($(id), "data-state", isEdge && on ? "active" : "idle");
     [["edge-pill-fnl", edge.fn_left], ["edge-pill-fnr", edge.fn_right], ["edge-pill-pl", edge.paddle_left], ["edge-pill-pr", edge.paddle_right]]
       .forEach(([id, on]) => setPill(id, Boolean(on)));
-    const slotNum = Math.max(1, Math.min(4, (Number(edge.active_profile_slot) || 0) + 1));
-    window.DSB.setText($("edge-pill-slot"), isEdge ? `Slot ${slotNum}` : "Slot —");
+    const rawSlot = edge.active_profile_slot;
+    const hasSlot = rawSlot !== null && rawSlot !== undefined && Number.isFinite(Number(rawSlot));
+    const slotLabel = isEdge && hasSlot
+      ? `Slot ${Math.max(1, Math.min(4, Math.trunc(Number(rawSlot)) + 1))}`
+      : "Slot —";
+    window.DSB.setText($("edge-pill-slot"), slotLabel);
     window.DSB.setText($("edge-pill-l2stop"), `L2 Stop: ${isEdge ? (edge.left_trigger_stop || "unknown") : "—"}`);
     window.DSB.setText($("edge-pill-r2stop"), `R2 Stop: ${isEdge ? (edge.right_trigger_stop || "unknown") : "—"}`);
     window.DSB.setText($("deck-status-note"), st.last_error
@@ -427,6 +431,8 @@
     if (snap.power_guardian) renderPowerGuardian(snap.power_guardian);
     if (snap.led_effects || snap.output) renderLedEffects(snap.led_effects, snap.output);
   }
+
+  window.DSB_POWER_DECK = { renderHardwareDeck };
 
   window.addEventListener("DOMContentLoaded", () => {
     if (!window.DSB) return;

@@ -36,8 +36,6 @@
   const isStoryMod = (m) => Boolean(m && (m.story_only || m.anti_cheat_warning || m.bridge_mode === "direct_hid_yield" || m.bridge_mode === "dsx_udp" || isLoaderMod(m)));
   const emitModsUpdated = () => {
     window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "easy" } }));
-    const dsb = window.DSB || api();
-    if (dsb && typeof dsb.reloadModHub === "function") dsb.reloadModHub(true).catch(() => {});
   };
 
   const api = () => window.DSB_API || window.DSB;
@@ -193,11 +191,14 @@
       try {
         await api().apiJson("/api/catalog/games", "POST", {
           title, exe_names: [exe], profile_id: pSel.value,
+          native_dualsense_usb: pSel.value === "default",
           passthrough_mode: pSel.value === "default" ? "native_usb_yield" : "profile",
         });
         tInp.value = ""; eInp.value = ""; candBox.classList.add("hidden");
         const box = $("easy-add-game-drawer"); if (box) box.classList.add("hidden");
         notify(`Игра «${title}» добавлена в библиотеку.`);
+        const dsb = window.DSB || api();
+        if (dsb && typeof dsb.reloadProfilesAndGames === "function") dsb.reloadProfilesAndGames(true).catch(() => {});
         await refresh();
       } catch (err) { notify(errMsg(err), "error"); }
       finally { saveBtn.disabled = false; }
@@ -326,7 +327,8 @@
       actEl.replaceChildren();
       if (String(s.tier || "tier1_auto").startsWith("tier1")) {
         const instBtn = el("button", { id: "easy-btn-offer-install", type: "button", className: "btn btn-primary btn-xs", textContent: "Установить в 1 клик (SHA-256)" });
-        instBtn.addEventListener("click", () => runSmartInstall(s.game_id, s.mod_id, false, instBtn));
+        const hasDeps = Array.isArray(s.requires) && s.requires.length > 0;
+        instBtn.addEventListener("click", () => runSmartInstall(s.game_id, s.mod_id, false, instBtn, hasDeps));
         actEl.append(instBtn);
       } else if (isSafeHttps(s.page_url)) {
         const lbl = isNexusModLink(s) ? "Открыть NexusMods ↗" : "Открыть GitHub ↗";
@@ -623,10 +625,24 @@
     if (game.game_id && (game.source === "user" || String(game.launcher || "").toLowerCase() === "manual")) {
       const delBtn = el("button", { type: "button", className: "btn btn-danger btn-xs", "data-delete-game": String(game.game_id), textContent: "Удалить" });
       delBtn.addEventListener("click", async () => {
+        if (!window.DSB_WIDGETS || typeof window.DSB_WIDGETS.confirmDialog !== "function") {
+          notify("Окно подтверждения недоступно — удаление отменено для безопасности.", "error");
+          return;
+        }
+        const ok = await window.DSB_WIDGETS.confirmDialog({
+          title: "Удалить свою игру?",
+          body: `Игра «${game.name || game.game_id}» будет удалена из пользовательской библиотеки.`,
+          okLabel: "Удалить",
+          danger: true,
+          triggerEl: delBtn,
+        });
+        if (!ok) return;
         delBtn.disabled = true;
         try {
           await api().apiJson(`/api/catalog/games/${encodeURIComponent(game.game_id)}`, "DELETE");
           notify(`Игра «${game.name || game.game_id}» удалена из библиотеки.`);
+          const dsb = window.DSB || api();
+          if (dsb && typeof dsb.reloadProfilesAndGames === "function") dsb.reloadProfilesAndGames(true).catch(() => {});
           await refresh();
         } catch (err) { notify(errMsg(err), "error"); delBtn.disabled = false; }
       });
@@ -717,10 +733,14 @@
       catFn ? catFn() : a.apiJson("/api/mods/catalog"),
     ]);
     if (gRes.status === "fulfilled" && gRes.value) st.games = Array.isArray(gRes.value.games) ? gRes.value.games : [];
-    st.health.clear();
-    if (hRes.status === "fulfilled" && hRes.value) (Array.isArray(hRes.value.items) ? hRes.value.items : Array.isArray(hRes.value) ? hRes.value : []).forEach((x) => { if (x && x.mod_id) st.health.set(x.mod_id, x); });
-    st.updates.clear();
-    if (uRes.status === "fulfilled" && uRes.value) (Array.isArray(uRes.value.items) ? uRes.value.items : Array.isArray(uRes.value) ? uRes.value : []).forEach((x) => { if (x && x.mod_id) st.updates.set(x.mod_id, x); });
+    if (hRes.status === "fulfilled" && hRes.value) {
+      st.health.clear();
+      (Array.isArray(hRes.value.items) ? hRes.value.items : Array.isArray(hRes.value) ? hRes.value : []).forEach((x) => { if (x && x.mod_id) st.health.set(x.mod_id, x); });
+    }
+    if (uRes.status === "fulfilled" && uRes.value) {
+      st.updates.clear();
+      (Array.isArray(uRes.value.items) ? uRes.value.items : Array.isArray(uRes.value) ? uRes.value : []).forEach((x) => { if (x && x.mod_id) st.updates.set(x.mod_id, x); });
+    }
     if (dRes.status === "fulfilled" && dRes.value) renderScanDirs(Array.isArray(dRes.value.dirs) ? dRes.value.dirs : []);
     if (cRes.status === "fulfilled" && cRes.value) {
       const mods = Array.isArray(cRes.value.mods) ? cRes.value.mods : Array.isArray(cRes.value) ? cRes.value : [];
@@ -783,6 +803,10 @@
     st.offer = status.mod_suggestion || null;
     renderUnknownBanner(); renderOfferBanner();
   }
+
+  window.addEventListener("dsb:mods-updated", (evt) => {
+    if (!evt || !evt.detail || evt.detail.source !== "easy") refresh().catch(() => {});
+  });
 
   window.DSB_EASY_GAMES = {
     mount, refresh, onStatus, matchNexusModByFilename,

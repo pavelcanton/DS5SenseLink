@@ -27,8 +27,7 @@ _CapFac = Callable[[], CaptureSource]
 _MockFlag = bool | Callable[[], bool]
 _ErrCb = Callable[[int, str | None], None]
 _YieldFn = Callable[[], bool] | None
-_require_bool = _pf._req_bool
-_require_int_range = _pf.require_int_range
+_require_bool, _require_int_range = _pf._req_bool, _pf.require_int_range
 def _resolve_os_build(os_build: int | None, platform: str) -> int:
     if os_build is not None:
         return _require_int_range("os_build", os_build, 0)
@@ -356,9 +355,10 @@ class _Fw3EngineMixin:
         with self._flush_lock:
             return self._transport.device_info.path if self._transport.is_connected else ""
     def _sync_slot0(self: _H, tx: _Tx, inp: InputState | None) -> None:
+        sb = bool(self.is_mock and not getattr(self, "_explicit_mock", True))
         self._fw3.sync_primary_slot(
-            device_info=tx.device_info, connected=tx.is_connected,
-            input_state=inp, profile_id=self._default_profile_id)
+            device_info=tx.device_info, connected=(False if sb else tx.is_connected),
+            input_state=(None if sb else inp), profile_id=self._default_profile_id)
     def _sync_fw3_primary_slot(self: _H, tx: _Tx, inp: InputState | None) -> None:
         with self._flush_lock:
             if self._transport is tx:
@@ -398,10 +398,10 @@ class _Fw3EngineMixin:
             None, primary_device_path=tx.device_info.path if tx.is_connected else "",
             yield_active=self._policy.yield_active, is_mock=self.is_mock,
             is_yielding=self._policy.is_yielding)
-        if self._policy.yield_active:
-            self._fw3.on_enter_yield(primary_device_path=self._primary_path())
-            return self._fw3.get_multi_pad_status()
-        return st
+        if not self._policy.yield_active:
+            return st
+        self._fw3.on_enter_yield(primary_device_path=self._primary_path())
+        return self._fw3.get_multi_pad_status()
     def select_controller_slot_profile(self: _H, slot_id: int, pid: str) -> tuple[_Dict, _Dict]:
         if isinstance(slot_id, bool) or not isinstance(slot_id, int):
             raise ValueError(f"slot_id invalid: {slot_id!r}")

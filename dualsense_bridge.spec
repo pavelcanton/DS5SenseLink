@@ -92,6 +92,16 @@ def _collect_bundle_datas() -> list[tuple[str, str]]:
             raise ValueError(f"Refusing symlink or junction static asset: {asset.name}")
         if asset.is_file():
             static_items.append((str(asset), "dualsense_bridge/web/static"))
+        elif asset.is_dir():
+            for child in sorted(asset.iterdir()):
+                if _is_symlink_or_junction(child):
+                    raise ValueError(
+                        f"Refusing symlink or junction static asset: {asset.name}/{child.name}"
+                    )
+                if child.is_file():
+                    static_items.append(
+                        (str(child), f"dualsense_bridge/web/static/{asset.name}")
+                    )
     if not static_items:
         raise RuntimeError("No Web UI static assets found to bundle")
 

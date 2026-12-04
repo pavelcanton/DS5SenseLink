@@ -11,14 +11,17 @@ from collections.abc import Collection
 from typing import Any
 
 from dualsense_bridge.core._runtime import _fs_guard as _fg
+from dualsense_bridge.core._runtime._fs_guard import read_bounded_regular_text
 from dualsense_bridge.paths import default_catalogs_dir
 
 _MAX_PREFS_BYTES = 65_536
 _MAX_ID_ITEMS = 256
 _MAX_IGNORED_EXES = 128
 _VALID_PRESETS: frozenset[str] = frozenset({"auto", "fps", "race", "story", "eco"})
+_PRO_FEATURE_SECTIONS: frozenset[str] = frozenset(
+    {"power_guardian", "hardware_deck", "trigger_detents", "led_effects", "audio_trigger"}
+)
 _SAFE_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
-_SAFE_EXE_RE = re.compile(r"^[a-z0-9_][a-z0-9._ -]{0,127}\.exe$")
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.Lock] = {}
 
@@ -47,15 +50,7 @@ def _sanitize_exe_name(raw: object) -> str:
     if not isinstance(raw, str):
         raise ValueError("exe must be a string")
     cleaned = raw.strip().lower()
-    if (
-        not cleaned
-        or "/" in cleaned
-        or "\\" in cleaned
-        or ".." in cleaned
-        or "\x00" in cleaned
-        or not _SAFE_EXE_RE.match(cleaned)
-        or _fg.is_windows_reserved_name(cleaned)
-    ):
+    if not _fg.is_safe_exe_basename(cleaned):
         raise ValueError(f"Invalid executable basename: {raw!r}")
     return cleaned
 
@@ -101,16 +96,20 @@ def _extract_valid_exes(doc: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _backup_corrupt_prefs_file(target: pathlib.Path) -> None:
-    """Snapshot a corrupt easy_prefs.json to easy_prefs.json.corrupt.bak before overwrite."""
-    if _fg.has_symlink_or_mount_ancestor(target) or _fg.is_symlink_or_reparse(target):
-        return
-    if not target.exists():
-        return
-    bak = target.with_name(f"{target.name}.corrupt.bak")
-    with contextlib.suppress(OSError, ValueError):
-        _fg.refuse_symlink_or_reparse(bak, label="corrupt backup file")
-        raw = _fg.read_bounded_regular_bytes(target, max_bytes=_MAX_PREFS_BYTES * 2)
-        _fg.atomic_write_bytes(bak, raw)
+    """Snapshot a corrupt easy_prefs.json to a non-clobbering .corrupt.bak before overwrite."""
+    _fg.backup_corrupt_file(target, max_bytes=_MAX_PREFS_BYTES * 2)
+
+
+def _extract_pro_features(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = doc.get("pro_features")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for sec in _PRO_FEATURE_SECTIONS:
+        val = raw.get(sec)
+        if isinstance(val, dict):
+            out[sec] = dict(val)
+    return out
 
 
 class EasyPrefsStore:
@@ -118,6 +117,7 @@ class EasyPrefsStore:
 
     def __init__(self, path: pathlib.Path | None = None) -> None:
         self._path = path
+        self._swept = False
 
     @property
     def path(self) -> pathlib.Path:
@@ -129,21 +129,51 @@ class EasyPrefsStore:
     def _lock(self) -> threading.Lock:
         return _lock_for_path(self.path)
 
+    def _maybe_migrate_legacy_locked(self, target: pathlib.Path) -> dict[str, Any] | None:
+        if self._path is not None or target.parent.name.lower() != "catalogs":
+            return None
+        legacy = target.parent.parent / "easy_prefs.json"
+        if (
+            not legacy.exists()
+            or _fg.has_symlink_or_mount_ancestor(legacy)
+            or _fg.is_symlink_or_reparse(legacy)
+        ):
+            return None
+        try:
+            raw = read_bounded_regular_text(legacy, max_bytes=_MAX_PREFS_BYTES)
+            parsed = _fg.loads_strict_json(raw, max_depth=8)
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        doc = dict(parsed)
+        with contextlib.suppress(OSError, ValueError):
+            if not (
+                _fg.has_symlink_or_mount_ancestor(target) or _fg.is_symlink_or_reparse(target)
+            ):
+                _fg.atomic_write_text(target, json.dumps(doc, indent=2, sort_keys=True))
+        return doc
+
     def _read_doc_with_corrupt_locked(self) -> tuple[dict[str, Any], bool]:
         target = self.path
+        if not self._swept:
+            self._swept = True
+            _fg.sweep_orphan_tmp_files(target.parent)
+        if (
+            _fg.has_symlink_or_mount_ancestor(target)
+            or _fg.is_symlink_or_reparse(target)
+        ):
+            return {}, False
+        if not target.exists():
+            migrated = self._maybe_migrate_legacy_locked(target)
+            return (migrated, False) if migrated is not None else ({}, False)
         try:
-            if (
-                not target.exists()
-                or _fg.has_symlink_or_mount_ancestor(target)
-                or _fg.is_symlink_or_reparse(target)
-            ):
-                return {}, False
-            raw = _fg.read_bounded_regular_text(target, max_bytes=_MAX_PREFS_BYTES)
+            raw = read_bounded_regular_text(target, max_bytes=_MAX_PREFS_BYTES)
             parsed = _fg.loads_strict_json(raw, max_depth=8)
             if isinstance(parsed, dict):
                 return dict(parsed), False
             return {}, True
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             return {}, True
 
     def _read_doc_locked(self) -> dict[str, Any]:
@@ -193,7 +223,20 @@ class EasyPrefsStore:
             "ignored_exes": list(_extract_valid_exes(doc)),
             "direct_hid_yield_games": _extract_valid_ids(doc, "direct_hid_yield_games"),
             "dismissed_mod_suggestions": _extract_valid_ids(doc, "dismissed_mod_suggestions"),
+            "pro_features": _extract_pro_features(doc),
         }
+
+    def save_pro_feature_config(self, section: str, config: dict[str, Any]) -> None:
+        if section not in _PRO_FEATURE_SECTIONS:
+            raise ValueError(f"Unsupported pro feature section: {section!r}")
+        if not isinstance(config, dict):
+            raise ValueError("Pro feature config must be a dict")
+        with self._lock:
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
+            cur = _extract_pro_features(doc)
+            cur[section] = dict(config)
+            doc["pro_features"] = cur
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
     def save_easy_mode(
         self,
@@ -306,4 +349,26 @@ class EasyPrefsStore:
             self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
 
-__all__ = ["EasyPrefsStore"]
+def hydrate_engine_prefs(engine: Any) -> None:
+    """Hydrate persisted Pro-mode feature configs and Easy prefs into a newly initialized engine."""
+    try:
+        doc = engine.get_easy_prefs_store().load()
+    except (OSError, ValueError, RuntimeError):
+        doc = {}
+    pro = doc.get("pro_features") if isinstance(doc, dict) else None
+    if isinstance(pro, dict):
+        for key, fn in (
+            ("power_guardian", engine._fw2.update_power_guardian_config),
+            ("hardware_deck", engine._fw2.update_hardware_deck_config),
+            ("trigger_detents", engine._fw3.update_trigger_detents_config),
+            ("led_effects", engine._fw2.update_led_effects_config),
+            ("audio_trigger", engine.update_audio_trigger_config),
+        ):
+            if isinstance(cfg := pro.get(key), dict):
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    fn(cfg)
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        engine.get_easy_controller()
+
+
+__all__ = ["EasyPrefsStore", "hydrate_engine_prefs"]

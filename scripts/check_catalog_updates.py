@@ -747,14 +747,64 @@ def _validate_buyers_guide(guide_raw: Any) -> None:
         raise ValueError("Invalid buyers_guide.json structure")
 
 
+def _check_requires_acyclic(req_map: dict[str, list[str]]) -> None:
+    state: dict[str, int] = {}
+
+    def _dfs(node: str) -> None:
+        state[node] = 1
+        for dep in req_map.get(node, ()):
+            dep_st = state.get(dep, 0)
+            if dep_st == 1:
+                raise ValueError(f"Cyclic mod requires dependency detected: {node!r} -> {dep!r}")
+            if dep_st == 0:
+                _dfs(dep)
+        state[node] = 2
+
+    for mid in sorted(req_map):
+        if state.get(mid, 0) == 0:
+            _dfs(mid)
+
+
+def _validate_catalog_cross_refs(games_raw: Any, mods_raw: Any) -> None:
+    from dualsense_bridge.core.profiles import BUILTIN_PROFILES
+
+    builtin_profiles = frozenset(BUILTIN_PROFILES.keys())
+    game_ids = {str(g["id"]) for g in games_raw if isinstance(g, dict) and "id" in g}
+    mod_ids = {str(m["id"]) for m in mods_raw if isinstance(m, dict) and "id" in m}
+    for g in games_raw:
+        gid = str(g["id"])
+        pid = str(g.get("profile_id", "default"))
+        if pid not in builtin_profiles:
+            raise ValueError(f"Game {gid!r} references unknown built-in profile_id {pid!r}")
+        for rmid in g.get("recommended_mods") or ():
+            if str(rmid) not in mod_ids:
+                raise ValueError(f"Game {gid!r} references unknown recommended_mod {rmid!r}")
+    req_map: dict[str, list[str]] = {}
+    for m in mods_raw:
+        mid = str(m["id"])
+        for gid in m.get("games") or ():
+            if str(gid) not in game_ids:
+                raise ValueError(f"Mod {mid!r} references unknown game_id {gid!r}")
+        reqs = [str(r) for r in (m.get("requires") or ())]
+        for dep in reqs:
+            if dep not in mod_ids:
+                raise ValueError(f"Mod {mid!r} requires unknown mod_id {dep!r}")
+        for pw in m.get("pair_with") or ():
+            if str(pw) not in mod_ids:
+                raise ValueError(f"Mod {mid!r} pair_with unknown mod_id {pw!r}")
+        req_map[mid] = reqs
+    _check_requires_acyclic(req_map)
+
+
 def validate_all_bundled_catalogs(data_dir: pathlib.Path = DATA_DIR) -> None:
-    """Validate games_catalog.json, mods_catalog.json, and buyers_guide.json schemas."""
+    """Validate games_catalog.json, mods_catalog.json, buyers_guide.json, and cross-refs."""
     games_raw = _strict_json_loads((data_dir / "games_catalog.json").read_text(encoding="utf-8"))
     mods_raw = _strict_json_loads((data_dir / "mods_catalog.json").read_text(encoding="utf-8"))
     guide_raw = _strict_json_loads((data_dir / "buyers_guide.json").read_text(encoding="utf-8"))
     _validate_games_catalog(games_raw)
     _validate_mods_catalog(mods_raw)
     _validate_buyers_guide(guide_raw)
+    _validate_catalog_cross_refs(games_raw, mods_raw)
 
 
 def _build_batch_fetcher(

@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dualsense_bridge.core._runtime._fs_guard import is_windows_reserved_name
+from dualsense_bridge.core._runtime._fs_guard import (
+    is_safe_exe_basename,
+    is_windows_reserved_name,
+)
 from dualsense_bridge.core.profiles import sanitize_profile_id
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.doctor._win32_toolhelp import (
@@ -134,9 +137,7 @@ class GameCatalogEntry(BaseModel):
             if _has_disallowed_control_char(raw):
                 raise ValueError(f"Invalid executable filename: {raw!r}")
             item = raw.strip()
-            if not item or "/" in item or "\\" in item or ".." in item or "\x00" in item:
-                raise ValueError(f"Invalid executable filename: {raw!r}")
-            if not _SAFE_EXE_NAME_RE.match(item) or is_windows_reserved_name(item):
+            if not is_safe_exe_basename(item):
                 raise ValueError(f"Executable must be a valid .exe basename: {raw!r}")
             low = item.lower()
             if low not in seen:

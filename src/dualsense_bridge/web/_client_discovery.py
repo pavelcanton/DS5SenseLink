@@ -55,8 +55,11 @@ class ClientHttpError(ClientTransportError):
         self.status: int = status
 
 
+_IO_REPARSE_TAG_NAME_SURROGATE: int = 0x20000000
+
+
 def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
-    """Stdlib-only check for POSIX symlinks and Windows NTFS junctions / reparse points."""
+    """Stdlib-only check for POSIX symlinks and Windows name-surrogate reparse points."""
     try:
         if path.is_symlink():
             return True
@@ -68,8 +71,9 @@ def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
         return True
     if stat.S_ISLNK(st.st_mode):
         return True
-    if int(getattr(st, "st_reparse_tag", 0) or 0) != 0:
-        return True
+    tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    if tag != 0:
+        return bool(tag & _IO_REPARSE_TAG_NAME_SURROGATE)
     return bool(int(getattr(st, "st_file_attributes", 0) or 0) & 0x0400)
 
 
@@ -237,6 +241,82 @@ def build_overlay_url(
     return f"{base}?{urllib.parse.urlencode(query)}" if query else base
 
 
+def is_cold_standby_state(state: dict[str, Any]) -> bool:
+    return bool(state.get("is_mock")) and state.get("explicit_mock") is False
+
+
+def _format_ctl_doctor(result: dict[str, Any]) -> str:
+    ver = result.get("app_version", "?")
+    raw_doc, raw_con = result.get("doctor"), result.get("conflicts")
+    doc: dict[str, Any] = raw_doc if isinstance(raw_doc, dict) else {}
+    con: dict[str, Any] = raw_con if isinstance(raw_con, dict) else {}
+    raw_d, raw_c = doc.get("items"), con.get("items")
+    d_items: list[Any] = raw_d if isinstance(raw_d, list) else []
+    c_items: list[Any] = raw_c if isinstance(raw_c, list) else []
+    lines = [
+        f"DualSense Bridge Doctor v{ver} | "
+        f"checks={doc.get('overall', 'unknown')} ({len(d_items)}) | "
+        f"conflicts={con.get('overall', 'unknown')} ({len(c_items)})"
+    ]
+    for row in (*d_items, *c_items):
+        if isinstance(row, dict) and row.get("level") in ("warn", "error"):
+            lines.append(f"  [{row.get('level')}] {row.get('code')}: {row.get('summary', '')}")
+    return "\n".join(lines)
+
+
+def _format_ctl_status(result: dict[str, Any]) -> str:
+    if is_cold_standby_state(result):
+        return "Standby (disconnected) | Battery: n/a"
+    raw_dev, raw_arb, raw_inp = result.get("device"), result.get("arbitration"), result.get("input")
+    dev: dict[str, Any] = raw_dev if isinstance(raw_dev, dict) else {}
+    arb: dict[str, Any] = raw_arb if isinstance(raw_arb, dict) else {}
+    inp: dict[str, Any] = raw_inp if isinstance(raw_inp, dict) else {}
+    name = dev.get("product_name", "DualSense")
+    mode = arb.get("connection_mode", dev.get("connection_mode", "unknown"))
+    bat = inp.get("battery_percent", "?")
+    src, lbl = arb.get("active_source", "DEFAULT"), arb.get("label", "default")
+    yld = "YIELD" if arb.get("yield_active") else "ACTIVE"
+    return f"{name} ({mode}) | Battery: {bat}% | Source: {src}:{lbl} | {yld}"
+
+
+def format_ctl_human_output(group: str, result: Any, *, args: Any = None) -> str:
+    """Format concise human-readable text for plain `ctl` subcommands."""
+    if group == "overlay-url" and isinstance(result, dict) and isinstance(result.get("url"), str):
+        return str(result["url"])
+    if (
+        group == "doctor"
+        and bool(getattr(args, "markdown", False))
+        and isinstance(result, dict)
+        and isinstance(result.get("markdown"), str)
+    ):
+        return str(result["markdown"]).rstrip("\n")
+    if group == "doctor" and isinstance(result, dict):
+        return _format_ctl_doctor(result)
+    if group == "bt-disconnect" and isinstance(result, dict):
+        data_d = result.get("data")
+        nested = data_d.get("result") if isinstance(data_d, dict) else None
+        raw_in = result.get("result") if isinstance(result.get("result"), dict) else nested
+        inner: dict[str, Any] = raw_in if isinstance(raw_in, dict) else result
+        ok = bool(inner.get("ok", False))
+        msg = str(inner.get("message") or ("Disconnected" if ok else "Failed"))
+        return f"BT disconnect {'OK' if ok else 'FAILED'}: {msg}"
+    if group == "status" and isinstance(result, dict):
+        return _format_ctl_status(result)
+    if group == "battery" and isinstance(result, dict):
+        if not result.get("connected") and result.get("battery_percent") is None:
+            return "Battery: n/a (standby / disconnected)"
+        pct = result.get("battery_percent")
+        pct_s = f"{pct}%" if pct is not None else "n/a"
+        return (
+            f"Battery: {pct_s} ({result.get('battery_status', 'unknown')}, "
+            f"mode={result.get('connection_mode', 'unknown')})"
+        )
+    if group == "profile" and isinstance(result, list):
+        lines = [f"{p.get('id', '?')}: {p.get('name', '')}" for p in result if isinstance(p, dict)]
+        return "\n".join(lines) if lines else "No profiles found."
+    return json.dumps(result, indent=2, ensure_ascii=True)
+
+
 __all__ = [
     "DEFAULT_BRIDGE_HOST",
     "DEFAULT_BRIDGE_PORT",
@@ -255,6 +335,8 @@ __all__ = [
     "_validate_finite_range",
     "build_overlay_url",
     "discover_runtime_endpoint",
+    "format_ctl_human_output",
+    "is_cold_standby_state",
     "strip_csrf_tokens",
     "validate_local_port",
     "validate_loopback_host",

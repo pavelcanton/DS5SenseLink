@@ -225,7 +225,8 @@ async def _handle_audio_processes(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         processes = await asyncio.to_thread(engine.list_audio_processes)
-        status = _with_loopback_mode(engine.get_process_loopback_status())
+        raw_st = await asyncio.to_thread(engine.get_process_loopback_status)
+        status = _with_loopback_mode(raw_st)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(process_loopback=status, processes=processes)
@@ -258,7 +259,11 @@ async def _handle_process_loopback(request: web.Request) -> web.Response:
 
 async def _handle_trigger_detents_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return compat_ok_json(trigger_detents=engine.get_trigger_detents_status())
+    try:
+        td = await asyncio.to_thread(engine.get_trigger_detents_status)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(trigger_detents=td)
 
 
 async def _handle_trigger_detents_config(request: web.Request) -> web.Response:
@@ -268,6 +273,8 @@ async def _handle_trigger_detents_config(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
             engine.update_trigger_detents_config, req.model_dump(exclude_none=True)
         )
+        if isinstance(cfg := status.get("config"), dict):
+            await asyncio.to_thread(engine.persist_pro_feature_config, "trigger_detents", cfg)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -285,7 +292,7 @@ async def _handle_wiretap_events(request: web.Request) -> web.Response:
         events = await asyncio.to_thread(
             engine.get_wiretap_events, channel=channel, since_seq=since_seq, limit=limit
         )
-        status = engine.get_wiretap_status()
+        status = await asyncio.to_thread(engine.get_wiretap_status)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     return compat_ok_json(wiretap=status, events=events)
@@ -368,7 +375,11 @@ async def _handle_controllers_slot_profile(request: web.Request) -> web.Response
 
 async def _handle_reactive_triggers_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return compat_ok_json(reactive_triggers=engine.get_reactive_triggers_status())
+    try:
+        rt = await asyncio.to_thread(engine.get_reactive_triggers_status)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(reactive_triggers=rt)
 
 
 async def _handle_reactive_triggers_post(request: web.Request) -> web.Response:

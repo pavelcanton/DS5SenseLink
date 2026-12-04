@@ -510,7 +510,16 @@ def _wait_for_server_url(
 
 async def _verify_static_assets(session: aiohttp.ClientSession, base_url: str) -> None:
     static_root = REPO_ROOT / "src" / "dualsense_bridge" / "web" / "static"
-    discovered = sorted(p.name for p in static_root.iterdir() if p.is_file())
+    discovered: list[str] = []
+    for entry in sorted(static_root.iterdir()):
+        if entry.is_file():
+            discovered.append(entry.name)
+        elif entry.is_dir():
+            discovered.extend(
+                f"{entry.name}/{child.name}"
+                for child in sorted(entry.iterdir())
+                if child.is_file()
+            )
     if not discovered:
         raise AssertionError("No static assets found in src/dualsense_bridge/web/static")
     text_static = ("/", "/overlay", *(f"/static/{name}" for name in discovered))

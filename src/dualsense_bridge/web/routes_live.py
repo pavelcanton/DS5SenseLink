@@ -22,6 +22,7 @@ from dualsense_bridge.audio.dsp import MicDspConfig
 from dualsense_bridge.audio.haptics import HapticsMode
 from dualsense_bridge.audio.live_stream import LiveSinkMode
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
+from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.telemetry.models import TelemetrySource
 from dualsense_bridge.transport.base import ConnectionMode
 from dualsense_bridge.web.http_utils import (
@@ -32,17 +33,20 @@ from dualsense_bridge.web.http_utils import (
     StrictOptFloat,
     error_response_for,
     parse_json_object,
+    reject_null_fields,
     require_empty_json_object,
     strict_json_response,
     strict_optional_str,
     strict_str,
-    validate_safe_optional_text,
+    validate_catalog_id,
     validate_str_list,
 )
 
 APP_ENGINE_KEY: web.AppKey[DualSenseWorkbenchEngine] = web.AppKey(
     "engine", DualSenseWorkbenchEngine
 )
+APP_DSX_KEY: web.AppKey[DsxUdpServer] = web.AppKey("dsx", DsxUdpServer)
+APP_UNKNOWN_TRACKER_KEY: web.AppKey[Any] = web.AppKey("easy_unknown_tracker", object)
 
 
 class LiveHapticsStartRequest(BaseModel):
@@ -82,25 +86,31 @@ class ConnectionPolicyRequest(BaseModel):
     toggle_direct_hid_game: str | None = Field(default=None, min_length=1, max_length=64)
     toggle_direct_hid_enabled: StrictOptBool = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_nulls(cls, data: Any) -> Any:
+        return reject_null_fields(data)
+
     @field_validator("toggle_direct_hid_game", mode="before")
     @classmethod
     def _val_toggle_game(cls, value: Any) -> str | None:
-        return validate_safe_optional_text(
-            value, field_name="toggle_direct_hid_game", require_non_blank=True, max_len=64
-        )
+        if value is None:
+            return None
+        return validate_catalog_id(value, field_name="toggle_direct_hid_game")
 
     @field_validator("direct_hid_yield_games", mode="before")
     @classmethod
     def _val_yield_games(cls, value: Any) -> list[str] | None:
         if value is None:
             return None
-        return validate_str_list(
+        items = validate_str_list(
             value,
             field_name="direct_hid_yield_games",
             min_items=0,
             max_items=64,
             max_item_len=64,
         )
+        return [validate_catalog_id(item, field_name="direct_hid_yield_games") for item in items]
 
     @model_validator(mode="after")
     def _val_toggle_pair(self) -> ConnectionPolicyRequest:
@@ -182,7 +192,7 @@ async def _handle_live_start(request: web.Request) -> web.Response:
         if req.sink_mode == "usb_4ch" and engine.is_mock:
             raise ValueError("usb_4ch live haptics sink is unavailable in mock mode")
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            engine.get_auto_chains()
+            await asyncio.to_thread(engine.get_auto_chains)
         status = await asyncio.to_thread(engine.start_live_haptics, sink_mode=req.sink_mode)
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)

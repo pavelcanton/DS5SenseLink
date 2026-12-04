@@ -72,7 +72,7 @@ dualsense-bridge = "dualsense_bridge.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-dualsense_bridge = ["py.typed", "web/static/*", "data/*.json"]
+dualsense_bridge = ["py.typed", "web/static/*", "web/static/*/*", "data/*.json"]
 
 [tool.ruff]
 line-length = 100

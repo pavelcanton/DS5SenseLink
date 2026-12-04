@@ -126,10 +126,40 @@ async function parseJsonResponse(resp) {
   return payload;
 }
 
+const LOCAL_FETCH_TIMEOUT_MS = 12000;
+const EXTERNAL_FETCH_TIMEOUT_MS = 55000;
+
+function fetchTimeoutForUrl(url) {
+  const s = String(url || "");
+  if (/\/api\/(catalog\/sync|mods\/(download|smart-install|install|install-bundle|upload-zip))/.test(s)) {
+    return EXTERNAL_FETCH_TIMEOUT_MS;
+  }
+  return LOCAL_FETCH_TIMEOUT_MS;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = null) {
+  const limit = timeoutMs || fetchTimeoutForUrl(url);
+  if (typeof AbortController !== "function") return fetch(url, options);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), limit);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      const te = new Error("Превышено время ожидания ответа сервера.");
+      te.errorCode = "UPSTREAM_TIMEOUT";
+      throw te;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function ensureCsrfToken() {
   if (window.DSB.csrfToken) return window.DSB.csrfToken;
   if (!csrfTokenPromise) {
-    csrfTokenPromise = fetch("/api/state")
+    const p = fetchWithTimeout("/api/state", {}, LOCAL_FETCH_TIMEOUT_MS)
       .then((resp) => parseJsonResponse(resp))
       .then((payload) => {
         if (payload.data && payload.data.csrf_token) {
@@ -138,8 +168,9 @@ async function ensureCsrfToken() {
         return window.DSB.csrfToken || "";
       })
       .finally(() => {
-        csrfTokenPromise = null;
+        if (csrfTokenPromise === p) csrfTokenPromise = null;
       });
+    csrfTokenPromise = p;
   }
   return csrfTokenPromise;
 }
@@ -147,7 +178,7 @@ async function ensureCsrfToken() {
 async function fetchWithCsrf(url, buildOptions) {
   const attempt = async () => {
     const token = await ensureCsrfToken();
-    return fetch(url, buildOptions(token));
+    return fetchWithTimeout(url, buildOptions(token));
   };
   let resp = await attempt();
   if (resp.status === 403) {
@@ -162,7 +193,7 @@ async function fetchWithCsrf(url, buildOptions) {
 
 async function apiJson(url, method = "GET", body = null) {
   if (method === "GET") {
-    const resp = await fetch(url, { method });
+    const resp = await fetchWithTimeout(url, { method });
     const payload = await parseJsonResponse(resp);
     if (url === "/api/state" && payload.data && payload.data.csrf_token) {
       window.DSB.csrfToken = payload.data.csrf_token;
@@ -180,14 +211,20 @@ async function apiJson(url, method = "GET", body = null) {
 
 function getProfilesCached(force = false) {
   if (force || !profilesReqCache) {
-    profilesReqCache = window.DSB.apiJson("/api/profiles").finally(() => { profilesReqCache = null; });
+    const p = window.DSB.apiJson("/api/profiles").finally(() => {
+      if (profilesReqCache === p) profilesReqCache = null;
+    });
+    profilesReqCache = p;
   }
   return profilesReqCache;
 }
 
 function getModCatalogCached(force = false) {
   if (force || !modCatalogReqCache) {
-    modCatalogReqCache = window.DSB.apiJson("/api/mods/catalog").finally(() => { modCatalogReqCache = null; });
+    const p = window.DSB.apiJson("/api/mods/catalog").finally(() => {
+      if (modCatalogReqCache === p) modCatalogReqCache = null;
+    });
+    modCatalogReqCache = p;
   }
   return modCatalogReqCache;
 }
@@ -454,7 +491,9 @@ function renderConnectionAndYieldStatus(connected, connMode, arb, isMock, standb
   const discBanner = $("hw-disconnect-banner");
   if (discBanner) discBanner.classList.toggle("hidden", connected);
   const applyOutBtn = $("btn-apply-output");
-  if (applyOutBtn) applyOutBtn.disabled = !connected && !isMock;
+  if (applyOutBtn && applyOutBtn.getAttribute("aria-busy") !== "true") {
+    applyOutBtn.disabled = !connected && !isMock;
+  }
   const yieldPill = $("pill-yield"), yieldBadge = $("conn-yield-badge");
   if (!connected) {
     setText(yieldPill, standbyNoHw ? "Мост: Ожидание" : "Ожидание контроллера"); setClass(yieldPill, "pill pill-warn");

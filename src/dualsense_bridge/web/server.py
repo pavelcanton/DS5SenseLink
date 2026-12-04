@@ -267,7 +267,7 @@ class _ShutdownHook:
     callback: Callable[[], Any]
 
 
-APP_DSX_KEY: web.AppKey[dsx_udp.DsxUdpServer] = web.AppKey("dsx", dsx_udp.DsxUdpServer)
+APP_DSX_KEY = routes_live.APP_DSX_KEY
 APP_WS_CLIENTS_KEY: web.AppKey[set[web.WebSocketResponse]] = web.AppKey("ws_clients", set)
 APP_WS_TRANSPORTS_KEY: web.AppKey[dict[web.WebSocketResponse, asyncio.BaseTransport]] = web.AppKey(
     "ws_transports", dict
@@ -374,7 +374,10 @@ def _static_handler(filename: str | None = None) -> _RouteHandler:
 
 async def _handle_state(request: web.Request) -> web.Response:
     dsx = request.app.get(APP_DSX_KEY)
-    snap = await asyncio.to_thread(_eng_of(request).get_snapshot)
+    try:
+        snap = await asyncio.to_thread(_eng_of(request).get_snapshot)
+    except (OSError, RuntimeError) as exc:
+        return _hu.error_response_for(exc, status=503)
     snap["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
     snap["csrf_token"] = request.app[_hu.APP_CSRF_TOKEN_KEY]
     return _hu.strict_json_response(
@@ -400,8 +403,7 @@ async def _handle_doctor(request: web.Request) -> dict[str, Any]:
 
 
 def _profile_origin_safe(eng: _eng.DualSenseWorkbenchEngine, profile_id: str) -> str:
-    store = getattr(eng, "_profiles", None)
-    fn = getattr(store, "profile_origin", None)
+    fn = getattr(eng, "profile_origin", None)
     return str(fn(profile_id)) if callable(fn) else "custom"
 
 
@@ -452,7 +454,7 @@ async def _handle_trigger_apply(request: web.Request) -> dict[str, Any]:
     req = TriggerApplyRequest.model_validate(await _hu.parse_json_object(request))
     eff = req.trigger.to_effect()
     wire = await asyncio.to_thread(eng.apply_trigger, req.side, eff, source="MANUAL_LAB")
-    snap = eng.get_snapshot()
+    snap = await asyncio.to_thread(eng.get_snapshot)
     arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
     if isinstance(arb, dict) and str(arb.get("label", "")).startswith("easy:"):
         await asyncio.to_thread(eng.apply_manual_command, OutputCommand(), label="manual_lab")
@@ -508,7 +510,7 @@ async def _handle_recorder_replay(request: web.Request) -> dict[str, Any]:
     return {"frames_played": await _eng_of(request).replay_recording(speed=req.speed)}
 @_api_route
 async def _handle_recorder_export(request: web.Request) -> Any:
-    rec = _eng_of(request).get_last_recording()
+    rec = await asyncio.to_thread(_eng_of(request).get_last_recording)
     if rec is None:
         return _hu.error_json("No recording available to export", status=404)
     return rec.model_dump()

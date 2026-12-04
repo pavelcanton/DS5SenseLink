@@ -77,6 +77,10 @@ from dualsense_bridge.web._client_discovery import (
     discover_runtime_endpoint as discover_runtime_endpoint,
 )
 from dualsense_bridge.web._client_discovery import (
+    format_ctl_human_output,
+    is_cold_standby_state,
+)
+from dualsense_bridge.web._client_discovery import (
     strip_csrf_tokens as strip_csrf_tokens,
 )
 from dualsense_bridge.web._client_discovery import (
@@ -224,6 +228,7 @@ class BridgeLocalClient:
         payload: dict[str, Any] | None = None,
         *,
         csrf_token: str | None = None,
+        timeout: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         clean_path = validate_request_path(path)
         headers: dict[str, str] = {
@@ -239,7 +244,8 @@ class BridgeLocalClient:
             headers["Content-Length"] = str(len(body_bytes))
         if csrf_token is not None:
             headers["X-CSRF-Token"] = csrf_token
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        eff_timeout = self.timeout if timeout is None else max(0.05, float(timeout))
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
         try:
             conn.request(method, clean_path, body=body_bytes, headers=headers)
             resp = conn.getresponse()
@@ -270,9 +276,13 @@ class BridgeLocalClient:
         self._csrf_token = token
         return token
 
-    def get(self, path: str) -> dict[str, Any]:
+    def get(self, path: str, *, timeout: float | None = None) -> dict[str, Any]:
         """Perform GET against local Bridge and return response with csrf_token stripped."""
-        status, doc = self._raw_request("GET", path)
+        status, doc = (
+            self._raw_request("GET", path)
+            if timeout is None
+            else self._raw_request("GET", path, timeout=timeout)
+        )
         if status >= 400 or doc.get("ok") is False:
             err = str(doc.get("error") or f"HTTP {status}")
             raise ClientHttpError(f"GET {path} failed ({status}): {err}", status=status)
@@ -294,13 +304,21 @@ class BridgeLocalClient:
         cleaned: dict[str, Any] = strip_csrf_tokens(doc)
         return cleaned
 
-    def get_status(self) -> dict[str, Any]:
-        doc = self.get("/api/state")
+    def get_status(self, *, timeout: float | None = None) -> dict[str, Any]:
+        doc = self.get("/api/state") if timeout is None else self.get("/api/state", timeout=timeout)
         data = doc.get("data")
         return data if isinstance(data, dict) else doc
 
     def get_battery(self) -> dict[str, Any]:
         state = self.get_status()
+        if is_cold_standby_state(state):
+            return {
+                "connected": False,
+                "connection_mode": "none",
+                "battery_percent": None,
+                "battery_status": "unknown",
+                "usb_power": False,
+            }
         inp, dev = _as_dict(state.get("input")), _as_dict(state.get("device"))
         return {
             "connected": bool(state.get("connected", False)),
@@ -382,14 +400,17 @@ class BridgeLocalClient:
             poll_interval_s, label="poll_interval_s", lo=0.02, hi=5.0
         )
         deadline = time.monotonic() + limit
-        last_err: ClientTransportError | None = None
         while True:
+            rem = max(0.05, deadline - time.monotonic())
             try:
-                return self.get_status()
-            except ClientTransportError as exc:
-                last_err = exc
+                return self.get_status(timeout=min(self.timeout, rem))
+            except ClientHttpError as exc:
+                if 400 <= exc.status < 500 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(interval, max(0.02, deadline - time.monotonic())))
+            except ClientTransportError:
                 if time.monotonic() >= deadline:
-                    raise last_err from exc
+                    raise
                 time.sleep(min(interval, max(0.02, deadline - time.monotonic())))
 
     def get_doctor(self, *, markdown: bool = False) -> dict[str, Any]:
@@ -406,11 +427,14 @@ class BridgeLocalClient:
             return data if isinstance(data, dict) else doc
 
     def set_yield(self, enabled: bool, *, game_id: str | None = None) -> dict[str, Any]:
-        if game_id is not None and game_id.strip():
+        if game_id is not None:
+            cleaned = game_id.strip()
+            if not cleaned:
+                raise ClientValidationError("game_id must not be blank")
             return self.post(
                 "/api/connection/policy",
                 {
-                    "toggle_direct_hid_game": game_id.strip(),
+                    "toggle_direct_hid_game": cleaned,
                     "toggle_direct_hid_enabled": bool(enabled),
                 },
             )
@@ -665,37 +689,7 @@ def _dispatch_ctl(client: BridgeLocalClient, args: argparse.Namespace) -> Any:
 
 
 def _format_human_output(group: str, result: Any, *, args: Any = None) -> str:
-    if group == "overlay-url" and isinstance(result, dict) and isinstance(result.get("url"), str):
-        return str(result["url"])
-    if (
-        group == "doctor"
-        and bool(getattr(args, "markdown", False))
-        and isinstance(result, dict)
-        and isinstance(result.get("markdown"), str)
-    ):
-        return str(result["markdown"]).rstrip("\n")
-    if group == "status" and isinstance(result, dict):
-        dev = _as_dict(result.get("device"))
-        arb = _as_dict(result.get("arbitration"))
-        inp = _as_dict(result.get("input"))
-        name = dev.get("product_name", "DualSense")
-        mode = arb.get("connection_mode", dev.get("connection_mode", "unknown"))
-        bat = inp.get("battery_percent", "?")
-        src = arb.get("active_source", "DEFAULT")
-        lbl = arb.get("label", "default")
-        yld = "YIELD" if arb.get("yield_active") else "ACTIVE"
-        return f"{name} ({mode}) | Battery: {bat}% | Source: {src}:{lbl} | {yld}"
-    if group == "battery" and isinstance(result, dict):
-        pct = result.get("battery_percent")
-        pct_s = f"{pct}%" if pct is not None else "n/a"
-        return (
-            f"Battery: {pct_s} ({result.get('battery_status', 'unknown')}, "
-            f"mode={result.get('connection_mode', 'unknown')})"
-        )
-    if group == "profile" and isinstance(result, list):
-        lines = [f"{p.get('id', '?')}: {p.get('name', '')}" for p in result if isinstance(p, dict)]
-        return "\n".join(lines) if lines else "No profiles found."
-    return json.dumps(result, indent=2, ensure_ascii=True)
+    return format_ctl_human_output(group, result, args=args)
 
 
 def _safe_write(text: str, *, file: Any = None, flush: bool = False) -> None:
@@ -736,6 +730,16 @@ def _emit_ctl_error(exc: BaseException, *, as_json: bool) -> None:
         _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
 
 
+def _ctl_bt_disconnect_failed(group: str, result: Any) -> bool:
+    if group != "bt-disconnect" or not isinstance(result, dict):
+        return False
+    inner = result.get("result") if isinstance(result.get("result"), dict) else None
+    data_d = result.get("data")
+    if inner is None and isinstance(data_d, dict) and isinstance(data_d.get("result"), dict):
+        inner = data_d["result"]
+    return isinstance(inner, dict) and inner.get("ok") is False
+
+
 def run_ctl_command(args: argparse.Namespace) -> int:
     """Execute a parsed `dualsense-bridge ctl` command with clean exit codes (0/2/3)."""
     as_json = bool(getattr(args, "json", False))
@@ -747,6 +751,9 @@ def run_ctl_command(args: argparse.Namespace) -> int:
     except ClientValidationError as exc:
         _emit_ctl_error(exc, as_json=as_json)
         return 2
+    except ClientHttpError as exc:
+        _emit_ctl_error(exc, as_json=as_json)
+        return 3
     except ClientTransportError as exc:
         if soft_fail:
             if as_json:
@@ -760,11 +767,12 @@ def run_ctl_command(args: argparse.Namespace) -> int:
             return 0
         _emit_ctl_error(exc, as_json=as_json)
         return 3
+    grp = str(args.ctl_group)
     if as_json:
         _safe_write(json.dumps(result, indent=2, ensure_ascii=True))
     else:
-        _safe_write(_format_human_output(str(args.ctl_group), result, args=args))
-    return 0
+        _safe_write(_format_human_output(grp, result, args=args))
+    return 1 if _ctl_bt_disconnect_failed(grp, result) else 0
 
 
 __all__ = [

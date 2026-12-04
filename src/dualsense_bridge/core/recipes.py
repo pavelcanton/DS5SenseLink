@@ -362,7 +362,7 @@ def _decode_and_decompress(code: Any) -> bytes:
         raise RecipeValidationError(f"Recipe code must be a string, got {type(code).__name__}")
     if len(code) > MAX_RECIPE_CHARS * 2:
         raise RecipeValidationError("Recipe code exceeds maximum input length")
-    stripped = code.strip()
+    stripped = code.lstrip("\ufeff").strip()
     if not stripped.startswith(RECIPE_PREFIX) or len(stripped) > MAX_RECIPE_CHARS:
         raise RecipeValidationError(
             f"Recipe code must start with {RECIPE_PREFIX!r} and be <= {MAX_RECIPE_CHARS} chars"
@@ -435,7 +435,7 @@ def _check_json_depth(value: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
 
 def _parse_strict_json(raw_json: bytes) -> dict[str, Any]:
     try:
-        text = raw_json.decode("utf-8")
+        text = raw_json.decode("utf-8-sig")
         parsed = json.loads(
             text,
             parse_constant=_reject_json_constant,

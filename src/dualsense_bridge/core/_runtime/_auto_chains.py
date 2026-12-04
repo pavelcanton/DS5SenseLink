@@ -116,6 +116,29 @@ def filter_hotplug_candidates(
     return cands
 
 
+def _serialize_conflict_item(item: Any) -> _Dict:
+    row: _Dict = {
+        "code": item.code,
+        "title": item.title,
+        "level": item.level,
+        "summary": item.summary,
+        "recommendation": item.recommendation,
+    }
+    if item.code == "STEAM_INPUT_CONFLICT" and item.level == "warn":
+        det = getattr(item, "details", None)
+        confs = det.get("conflicts") if isinstance(det, dict) else None
+        if isinstance(confs, list):
+            for entry in confs:
+                aid = entry.get("steam_app_id") if isinstance(entry, dict) else None
+                if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
+                    row["steam_app_id"] = aid
+                    row["action_uri"] = f"steam://nav/games/details/{aid}"
+                    break
+    elif item.code == "AUDIO_DEFAULT_HIJACK" and item.level == "warn":
+        row["action_uri"] = "ms-settings:sound"
+    return row
+
+
 def _dedupe_conflict_items(items: Sequence[Any]) -> list[Any]:
     seen: set[str] = set()
     out: list[Any] = []
@@ -493,11 +516,7 @@ class AutoAutomationChains:
             _dc.check_special_k_padwave_conflicts(probe=self._conflict_probe),
         ]
         items = _dedupe_conflict_items(raw_items)
-        out_items = [
-            {"code": i.code, "title": i.title, "level": i.level,
-             "summary": i.summary, "recommendation": i.recommendation}
-            for i in items
-        ]
+        out_items = [_serialize_conflict_item(i) for i in items]
         if usb_bt_locked and not any(x["code"] == "USB_AFTER_BT_AUDIO_LOCKED" for x in out_items):
             out_items.append({
                 "code": "USB_AFTER_BT_AUDIO_LOCKED",

@@ -96,7 +96,7 @@
   }
 
   // --- 2. NATIVE <dialog> CONFIRMATION HELPER (U1-12) ---
-  let activeConfirmResolve = null;
+  let activeConfirmCancel = null;
 
   function confirmDialog(opts = {}) {
     const title = String(opts.title || "Подтвердите действие");
@@ -106,12 +106,15 @@
     const danger = Boolean(opts.danger);
     const dlg = $("dsb-confirm-dialog");
     if (!dlg || typeof dlg.showModal !== "function") {
-      return Promise.resolve(true);
+      if (window.DSB && typeof window.DSB.showAlert === "function") {
+        window.DSB.showAlert("Окно подтверждения недоступно — действие отменено для безопасности.", "error");
+      }
+      return Promise.resolve(false);
     }
-    if (activeConfirmResolve) {
-      const prev = activeConfirmResolve;
-      activeConfirmResolve = null;
-      prev(false);
+    if (activeConfirmCancel) {
+      const prevCancel = activeConfirmCancel;
+      activeConfirmCancel = null;
+      prevCancel();
     }
     const activeEl = document.activeElement;
     const returnTo = opts.triggerEl
@@ -131,12 +134,11 @@
     if (cancelBtn) cancelBtn.textContent = cancelLabel;
 
     return new Promise((resolve) => {
-      activeConfirmResolve = resolve;
       let settled = false;
       const finish = (accepted) => {
         if (settled) return;
         settled = true;
-        activeConfirmResolve = null;
+        if (activeConfirmCancel === cancelSelf) activeConfirmCancel = null;
         if (returnTo && window.DSB) window.DSB._pendingFocusReturn = returnTo;
         if (dlg.open && typeof dlg.close === "function") dlg.close();
         cleanup();
@@ -153,6 +155,8 @@
         }
         resolve(accepted);
       };
+      const cancelSelf = () => finish(false);
+      activeConfirmCancel = cancelSelf;
       const onOk = () => finish(true);
       const onCancel = () => finish(false);
       const onNativeClose = (e) => {
@@ -690,6 +694,22 @@
   }
 
   // --- 8. PROFILE LIFECYCLE & BUYER'S GUIDE RENDERERS (T1-LIB-03) ---
+  let cloneSeq = 0;
+
+  function buildCloneIdentity(sourceId, sourceName) {
+    cloneSeq = (cloneSeq + 1) % 1296;
+    const stamp = `${Date.now().toString(36).slice(-4)}${cloneSeq.toString(36).padStart(2, "0")}`;
+    const suffix = `_copy_${stamp}`;
+    const strippedId = String(sourceId || "profile").replace(/(?:_copy_[a-z0-9]+)+$/i, "") || "profile";
+    const maxBase = Math.max(1, 48 - suffix.length);
+    const baseId = strippedId.slice(0, maxBase).replace(/_+$/, "") || "p";
+    const newId = `${baseId}${suffix}`.slice(0, 48);
+    const nameSuffix = " (копия)";
+    const strippedName = String(sourceName || newId).replace(/(?:\s*\(копия\))+$/i, "").trim() || newId;
+    const newName = `${strippedName.slice(0, Math.max(1, 80 - nameSuffix.length)).trim()}${nameSuffix}`.slice(0, 80);
+    return { newId, newName };
+  }
+
   function renderProfileList(pList, profiles, activeProfileId, onSelect, onReload) {
     if (!pList) return;
     pList.replaceChildren();
@@ -707,8 +727,8 @@
       }));
       const btnClone = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "Клонировать" });
       btnClone.addEventListener("click", window.DSB.safeButtonAction(btnClone, async () => {
-        const newId = `${prof.id}_copy_${Date.now().toString(36).slice(-4)}`;
-        const res = await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/clone`, "POST", { new_id: newId, name: `${prof.name} (копия)` });
+        const { newId, newName } = buildCloneIdentity(prof.id, prof.name);
+        const res = await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/clone`, "POST", { new_id: newId, name: newName });
         if (typeof onReload === "function") await onReload(true);
         window.DSB.showAlert(`Создана копия профиля «${(res.profile && res.profile.name) || newId}».`);
       }));
@@ -781,7 +801,7 @@
 
   window.DSB_WIDGETS = {
     registerEscapeLayer, handleGlobalEscape, confirmDialog, armInlineConfirm,
-    buildFeelSparkline, updateFeelSparklines, updateTriggerWallMeta,
+    buildCloneIdentity, buildFeelSparkline, updateFeelSparklines, updateTriggerWallMeta,
     mountAudioScopes, pushVcmSample, pushA2tSample, redrawAudioScopes,
     buildObsUrlBuilder, renderYieldGamesList, renderDoctorReport,
     wireDoctorExportButtons, renderProfileList, renderBuyersGuide, copyTextSafe,
