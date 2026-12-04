@@ -769,9 +769,11 @@ def _prevalidate_dsx_json_text(raw_bytes: bytes) -> str:
         if in_string:
             if escaped:
                 escaped = False
-            elif ch == "\\":
+                continue
+            if ch == "\\":
                 escaped = True
-            elif ch == '"':
+                continue
+            if ch == '"':
                 in_string = False
             continue
         if ch == '"':

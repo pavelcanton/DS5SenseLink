@@ -8,9 +8,10 @@ import ctypes
 import logging
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from ctypes import wintypes
-from typing import Any
+from dataclasses import replace
+from typing import Any, Literal, TypeVar, cast
 
 from dualsense_bridge.audio._com_primitives import _load_system_dll
 
@@ -328,6 +329,131 @@ def high_res_timer_scope(
         return
     with _high_res_timer_scope(eff_period, _dll_loader=_dll_loader) as active:
         yield active
+
+
+_StatusT = TypeVar("_StatusT")
+
+
+def _resolve_live_sink_mode(
+    requested: str, connection_mode: str, has_usb_factory: bool, has_bt_sink: bool,
+    enum_endpoints: Callable[[], Sequence[Any]],
+) -> Literal["usb_4ch", "bt_0x32", "mock"]:
+    if requested == "usb_4ch":
+        return "usb_4ch"
+    if requested == "bt_0x32":
+        return "bt_0x32"
+    if requested == "mock":
+        return "mock"
+    if connection_mode == "usb":
+        return "usb_4ch"
+    return "bt_0x32" if (connection_mode == "bluetooth" and has_bt_sink) else "mock"
+
+
+def _status_zeroed(
+    st: _StatusT, *, running: bool, paused: bool, pause_reason: str, reconnecting: bool,
+    mode: str, mmcss_active: bool, last_error: str | None, render_endpoint: str | None = None,
+) -> _StatusT:
+    cur: Any = st
+    lbl = cur.render_endpoint if render_endpoint is None else render_endpoint
+    return cast(
+        _StatusT,
+        replace(
+            cur, running=running, paused=paused, pause_reason=pause_reason,
+            reconnecting=reconnecting, sink_mode=mode, render_endpoint=lbl,
+            mmcss_active=mmcss_active, last_error=last_error,
+            rms_left=0.0, rms_right=0.0, peak_left=0.0, peak_right=0.0,
+        ),
+    )
+
+
+def _status_wait_paused(
+    st: _StatusT, *, paused: bool, pause_reason: str, reconnecting: bool,
+    mode: str, mmcss_active: bool,
+) -> _StatusT:
+    cur: Any = st
+    yld = mode == "usb_4ch" and pause_reason == "native_usb_yield"
+    lbl = "DualSense 4-ch WASAPI (Yielded)" if yld else cur.render_endpoint
+    return _status_zeroed(
+        st, running=True, paused=paused, pause_reason=pause_reason,
+        reconnecting=reconnecting, mode=mode, mmcss_active=mmcss_active,
+        last_error=cur.last_error, render_endpoint=lbl,
+    )
+
+
+def _classify_live_error(
+    exc: BaseException, custom_src: bool, from_capture: bool,
+    is_access_denied: Callable[[BaseException], bool],
+    is_recoverable: Callable[[BaseException], bool],
+    reconnecting: bool, hw_disc: bool,
+) -> Literal["ppl", "custom", "recover", "fatal"]:
+    is_custom = from_capture and custom_src
+    if is_custom and is_access_denied(exc):
+        return "ppl"
+    if is_recoverable(exc) or reconnecting or hw_disc:
+        return "recover"
+    return "custom" if is_custom else "fatal"
+
+
+def _status_batch(
+    st: _StatusT, *, paused: bool, pause_reason: str, reconnecting: bool, mode: str,
+    rms_l: float, rms_r: float, peak_l: float, peak_r: float, frames_delta: int, bt_delta: int,
+) -> _StatusT:
+    cur: Any = st
+    return cast(
+        _StatusT,
+        replace(
+            cur, paused=paused, pause_reason=pause_reason, reconnecting=reconnecting,
+            sink_mode=mode, rms_left=0.0 if paused else rms_l, rms_right=0.0 if paused else rms_r,
+            peak_left=0.0 if paused else peak_l, peak_right=0.0 if paused else peak_r,
+            frames_processed=cur.frames_processed + frames_delta,
+            bt_packets_sent=cur.bt_packets_sent + bt_delta,
+            last_error=cur.last_error if reconnecting else None,
+        ),
+    )
+
+
+def _status_session_active(
+    st: _StatusT, *, paused: bool, pause_reason: str, mode: str,
+    capture_ep: str, render_ep: str, mmcss_active: bool,
+) -> _StatusT:
+    cur: Any = st
+    return cast(
+        _StatusT,
+        replace(
+            cur, running=True, paused=paused, pause_reason=pause_reason, reconnecting=False,
+            sink_mode=mode, capture_endpoint=capture_ep, render_endpoint=render_ep,
+            mmcss_active=mmcss_active, last_error=None,
+        ),
+    )
+
+
+def _status_stopped(
+    cls: Callable[..., _StatusT], st: Any, paused: bool, pause_reason: str
+) -> _StatusT:
+    return cls(
+        running=False, paused=paused, pause_reason=pause_reason, sink_mode=st.sink_mode,
+        frames_processed=st.frames_processed, bt_packets_sent=st.bt_packets_sent,
+        last_error=st.last_error,
+    )
+
+
+def _status_started(
+    cls: Callable[..., _StatusT], paused: bool, pause_reason: str,
+    reconnecting: bool, mode: str,
+) -> _StatusT:
+    return cls(
+        running=True, paused=paused, pause_reason=pause_reason,
+        reconnecting=reconnecting, sink_mode=mode,
+    )
+
+
+def _compute_planar_offset(
+    total: int, spk_gain: float, usb_render: Any, win32_cls: type[Any],
+    write_fn: Callable[[], int],
+) -> int:
+    if spk_gain > 0.0 and not isinstance(usb_render, win32_cls):
+        return 0
+    return max(0, min(total, int(write_fn())))
 
 
 __all__ = [

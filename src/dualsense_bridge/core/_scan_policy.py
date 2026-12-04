@@ -396,12 +396,13 @@ def _entry_is_symlink_or_reparse(
     child: pathlib.Path,
     is_sym: Callable[[pathlib.Path], bool],
 ) -> bool:
-    if is_sym is not is_symlink_or_reparse:
+    stat_fn = getattr(entry, "stat", None)
+    if is_sym is not is_symlink_or_reparse or stat_fn is None:
         return is_sym(child)
     if _is_unc_or_device_path(child):
         return True
     try:
-        st = entry.stat(follow_symlinks=False)
+        st = stat_fn(follow_symlinks=False)
     except OSError:
         return True
     return _stat_is_symlink_or_reparse(st)
@@ -732,18 +733,27 @@ class _DirScanCache:
         use_fast_stat = is_sym is is_symlink_or_reparse
         for entry in entries:
             child = pathlib.Path(entry.path)
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if use_fast_stat:
+            stat_fn = getattr(entry, "stat", None) if use_fast_stat else None
+            if stat_fn is not None:
+                try:
+                    st = stat_fn(follow_symlinks=False)
+                except OSError:
+                    continue
                 if _is_unc_or_device_path(child) or _stat_is_symlink_or_reparse(st):
                     continue
-            elif is_sym(child):
+                if stat.S_ISREG(st.st_mode):
+                    files.append(child)
+                elif stat.S_ISDIR(st.st_mode):
+                    dirs.append(child)
                 continue
-            if stat.S_ISREG(st.st_mode):
+            try:
+                is_f = entry.is_file(follow_symlinks=False)
+                is_d = not is_f and entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_f and not is_sym(child):
                 files.append(child)
-            elif stat.S_ISDIR(st.st_mode):
+            elif is_d and not is_sym(child):
                 dirs.append(child)
         self._cache[cur] = (files, dirs)
         return files, dirs
