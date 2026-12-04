@@ -263,29 +263,35 @@ class AiohttpSafeFetcher:
         req_headers = _prepare_request_headers(headers)
         block_private = self._should_block_private(url)
         connector = self._build_connector(url, block_private)
-        async with (
-            aiohttp.ClientSession(
-                connector=connector,
-                timeout=self._timeout,
-                trust_env=False,
-                auto_decompress=False,
-            ) as session,
-            session.get(url, headers=req_headers, allow_redirects=False) as resp,
-        ):
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            if resp.status < 200 or resp.status >= 300:
-                return HttpResponseData(status=resp.status, headers=resp_headers, body=b"")
-            content_len = resp_headers.get("content-length")
-            if (
-                content_len
-                and content_len.isascii()
-                and content_len.isdigit()
-                and int(content_len) > max_bytes
+        raw_resolver = getattr(connector, "_resolver", None)
+        safe_resolver = raw_resolver if isinstance(raw_resolver, _SafeIpResolver) else None
+        try:
+            async with (
+                aiohttp.ClientSession(
+                    connector=connector,
+                    timeout=self._timeout,
+                    trust_env=False,
+                    auto_decompress=False,
+                ) as session,
+                session.get(url, headers=req_headers, allow_redirects=False) as resp,
             ):
-                raise ValueError(f"Download exceeded safety limit of {max_bytes} bytes")
-            buf = bytearray()
-            async for chunk in resp.content.iter_chunked(65_536):
-                if len(buf) + len(chunk) > max_bytes:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                if resp.status < 200 or resp.status >= 300:
+                    return HttpResponseData(status=resp.status, headers=resp_headers, body=b"")
+                content_len = resp_headers.get("content-length")
+                if (
+                    content_len
+                    and content_len.isascii()
+                    and content_len.isdigit()
+                    and int(content_len) > max_bytes
+                ):
                     raise ValueError(f"Download exceeded safety limit of {max_bytes} bytes")
-                buf.extend(chunk)
-            return HttpResponseData(status=resp.status, headers=resp_headers, body=bytes(buf))
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(65_536):
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise ValueError(f"Download exceeded safety limit of {max_bytes} bytes")
+                    buf.extend(chunk)
+                return HttpResponseData(status=resp.status, headers=resp_headers, body=bytes(buf))
+        finally:
+            if safe_resolver is not None:
+                await safe_resolver.close()

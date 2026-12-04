@@ -632,8 +632,8 @@ def test_easy_mode_default_fail_closed_theme_wcag_and_zero_reload_pro_switch(
                 assert not page.is_visible(hidden_pill), f"{hidden_pill} must be hidden in Simple"
             assert page.text_content("#easy-live-conn-badge") == "Ожидание геймпада"
             assert page.text_content("#easy-live-battery-badge") == "🔋 —"
-            assert page.text_content("#easy-l2-stop") == "Свободен (S0)"
-            assert page.text_content("#easy-r2-stop") == "Свободен (S0)"
+            assert page.text_content("#easy-l2-stop") == "Свободен"
+            assert page.text_content("#easy-r2-stop") == "Свободен"
             assert "Геймпад не подключён" in (page.text_content("#easy-live-status") or "")
             assert "Попробовать без геймпада" in (page.text_content("#easy-btn-demo-mock") or "")
             assert page.evaluate(
@@ -781,14 +781,14 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
             page.goto(srv.base_url, wait_until="networkidle")
             page.wait_for_timeout(300)
 
-            # 1. Live /api/easy/status conflicts pill & expandable details (ms-settings + steam://)
+            # 1. Live /api/easy/status conflicts pill & expandable details (1-click guided actions)
             assert "Внимание (2)" in (page.text_content("#easy-conflict-pill") or "")
             assert not page.is_visible("#easy-conflict-drawer")
             page.click("#easy-conflict-pill")
             assert page.is_visible("#easy-conflict-drawer")
             drawer_text = page.text_content("#easy-conflict-list") or ""
-            assert "ms-settings:sound" in drawer_text
-            assert "steam://" in drawer_text
+            assert "ВНИМАНИЕ" in drawer_text
+            assert page.locator("#easy-conflict-list button").count() >= 2
 
             # 2. Live Pico 2 W 3-state card transitions via real /api/easy/status
             assert page.get_attribute("#easy-dongle-card", "data-dongle-state") == "pico_bootsel"
@@ -834,8 +834,8 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
             })""")
             assert svg_state["l2W"] > 40 and svg_state["r2W"] > 50
             assert svg_state["l2Pct"] == "71%" and svg_state["r2Pct"] == "86%"
-            assert svg_state["l2Stop"] == "Упор курка (S6)"
-            assert svg_state["r2Stop"] == "Спуск оружия (S8)"
+            assert svg_state["l2Stop"] == "Упор курка"
+            assert svg_state["r2Stop"] == "Спуск оружия"
             assert svg_state["croPressed"] is True and svg_state["r1Pressed"] is True
 
             # Live real controller snapshot auto-exits Demo, hides Waiting Box, shows real battery
@@ -883,7 +883,7 @@ def test_easy_mode_waiting_pico_3state_demo_svg_presets_and_recipe(
                 "Expected live /api/easy/status on WS fg change"
             )
             assert live_check["lb"] == "#ff4010"
-            assert live_check["r2Stop"] == "Спуск оружия (S7)"
+            assert live_check["r2Stop"] == "Спуск оружия"
             assert live_check["battery"] == "🔋 82%"
             assert "авто-уступка" in live_check["status"]
             assert live_check["waitingHidden"] is True
@@ -1106,10 +1106,9 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
             assert overflow["card_sw"] <= overflow["card_cw"] + 1, f"Card overflow: {overflow}"
             nx_pre = page.locator('#easy-games-list [data-mod-id="nexus_rdr2_ps_icons"] a.link-btn')
             assert (nx_pre.text_content() or "").strip() == "NexusMods ↗"
-            sh_lnk = page.locator(
-                '#easy-games-list [data-mod-id="scripthookrdr2dotnet_v2"] a.link-btn'
-            )
-            assert (sh_lnk.text_content() or "").strip() == "GitHub (вручную) ↗"
+            assert page.locator(
+                '#easy-games-list [data-mod-id="scripthookrdr2dotnet_v2"]'
+            ).count() == 0
             rdr2_badges = page.locator(
                 '#easy-games-list [data-game-id="rdr2"] .badge'
             ).all_text_contents()
@@ -1151,8 +1150,10 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
                 '#easy-games-list [data-game-id="rdr2"] details.easy-loaders-drawer'
             )
             assert loaders_drawer.count() == 1
-            assert "Вспомогательные загрузчики (3)" in (loaders_drawer.text_content() or "")
+            assert "Вспомогательные загрузчики (1)" in (loaders_drawer.text_content() or "")
             install_btn.click()
+            page.wait_for_selector("#dsb-confirm-dialog[open]", timeout=5000)
+            page.click("#dsb-confirm-ok")
             page.wait_for_function(
                 "() => (document.getElementById('easy-games-list')?.textContent || '')"
                 ".includes('Файлы целы')",
@@ -1175,8 +1176,10 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
             drawer_txt = rdr2_details.text_content() or ""
             assert "После патча пропало: 1" in drawer_txt
 
-            # Live 1-click Rollback via REAL /api/mods/uninstall
+            # Live 1-click Rollback via REAL /api/mods/uninstall (with UX-003 confirm dialog)
             nx_row.locator('button:has-text("Откатить")').click()
+            page.wait_for_selector("#dsb-confirm-dialog[open]", timeout=5000)
+            page.click("#dsb-confirm-ok")
             page.wait_for_function(
                 "() => !(document.getElementById('easy-games-list')?.textContent || '')"
                 ".includes('После патча пропало: 1')",
@@ -1184,8 +1187,10 @@ def test_easy_mode_games_hub_unknown_mod_offer_folders_and_nexus_drop(
             )
             assert not srv.installer.list_installed()
 
-            # Live DELETE /api/easy/scan-dirs by opaque id
+            # Live DELETE /api/easy/scan-dirs by opaque id (with UX-003 confirm dialog)
             page.click("#easy-scan-dirs-list button")
+            page.wait_for_selector("#dsb-confirm-dialog[open]", timeout=5000)
+            page.click("#dsb-confirm-ok")
             page.wait_for_function(
                 "() => !(document.getElementById('easy-scan-dirs-list')?.textContent || '')"
                 ".includes('PortableGames')",

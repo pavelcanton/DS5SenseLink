@@ -731,7 +731,7 @@ class TestExhaustiveConnectionYieldMatrix:
         assert not worker.get_status().running
         assert not _live_worker_threads()
 
-        # 2. _resolve_sink_mode auto discovery via enumerate_wasapi_render_endpoints (no factory)
+        # 2. _resolve_sink_mode auto discovery (ARCH-001: USB skips dead-outcome COM enum)
         monkeypatch.setattr(
             live_stream,
             "enumerate_wasapi_render_endpoints",
@@ -740,7 +740,7 @@ class TestExhaustiveConnectionYieldMatrix:
         w_auto = LiveAudioHapticsWorker()
         assert w_auto._resolve_sink_mode("auto", "usb", None) == "usb_4ch"
         monkeypatch.setattr(live_stream, "enumerate_wasapi_render_endpoints", lambda: [])
-        assert w_auto._resolve_sink_mode("auto", "usb", None) == "mock"
+        assert w_auto._resolve_sink_mode("auto", "usb", None) == "usb_4ch"
         assert w_auto._resolve_sink_mode("auto", "bluetooth", bt_tx) == "bt_0x32"
         assert w_auto._resolve_sink_mode("auto", "mock", None) == "mock"
 
@@ -1188,14 +1188,18 @@ class TestArbitratedLiveConcurrencyOracles:
         enum_entered = threading.Event()
         enum_release = threading.Event()
 
-        def _blocking_enum() -> list[WasapiEndpointDescriptor]:
-            enum_entered.set()
-            enum_release.wait(timeout=3.0)
-            return [WasapiEndpointDescriptor("{ep}", "DS5", "VID_054C&PID_0CE6", True)]
-
-        monkeypatch.setattr(live_stream, "enumerate_wasapi_render_endpoints", _blocking_enum)
-
         worker = LiveAudioHapticsWorker(capture_factory=_ScriptedCapture)
+        orig_resolve = worker._resolve_sink_mode
+
+        def _blocking_resolve(
+            requested: Any, conn: str, bt: Any
+        ) -> Any:
+            if conn == "usb":
+                enum_entered.set()
+                enum_release.wait(timeout=3.0)
+            return orig_resolve(requested, conn, bt)
+
+        monkeypatch.setattr(worker, "_resolve_sink_mode", _blocking_resolve)
         worker.start(sink_mode="auto", connection_mode="mock")
         assert _wait_until(lambda: worker.get_status().frames_processed > 0)
 

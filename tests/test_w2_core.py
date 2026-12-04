@@ -292,11 +292,14 @@ class TestA1ReplayRumbleAndLifecycle:
         played = asyncio.run(eng.replay_recording(speed=10.0))
         assert played == 2
         sent = [r.command for r in mock.sent_reports[start_idx:]]
-        assert len(sent) == 2
+        assert len(sent) == 3
         assert (sent[0].motor_left, sent[0].motor_right, sent[0].enable_rumble) == (200, 150, True)
         # Frame 1 MUST emit one-shot stop-rumble (0, 0, enable_rumble=True) and NOT leak L2 trigger
         assert (sent[1].motor_left, sent[1].motor_right, sent[1].enable_rumble) == (0, 0, True)
         assert sent[1].left_trigger == TriggerEffect(mode="off")
+        # Cleanup flush restores post-clear base state even when motors are inactive
+        assert (sent[2].motor_left, sent[2].motor_right) == (0, 0)
+        assert sent[2].left_trigger == TriggerEffect(mode="off")
         assert eng._motors_active is False
         assert "MANUAL_LAB" not in eng.get_snapshot()["arbitration"]["active_layers"]
 

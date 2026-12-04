@@ -1093,7 +1093,8 @@ def test_feat03_ctl_live_server_end_to_end_and_error_paths(
         assert cli.main(["ctl", "--port", p, "dsu", "start", "--dsu-port", "3240"]) == 2
         capsys.readouterr()
 
-        assert cli.main(["ctl", "--port", p, "bt-disconnect"]) == 0
+        assert cli.main(["ctl", "--port", p, "bt-disconnect"]) == 1
+        assert "BT disconnect FAILED:" in capsys.readouterr().out
         slot_cmd = ["ctl", "--port", p, "slot", "select", "1", "--profile", alt_prof]
         assert cli.main(slot_cmd) == 0
         assert cli.main(["ctl", "--port", p, "slot", "select", "0"]) == 0
@@ -1140,20 +1141,22 @@ def test_feat03_ctl_live_server_end_to_end_and_error_paths(
 
 def test_feat04_decoded_feedback_and_returnal_preset() -> None:
     assert decode_trigger_feedback(0x00).motor_status == "idle"
-    assert decode_trigger_feedback(0x03).motor_status == "resisting"
-    assert decode_trigger_feedback(0x10).motor_status == "standby"
-    assert decode_trigger_feedback(0x14).motor_status == "resisting"
-    assert decode_trigger_feedback(0x20).motor_status == "weapon_ready"
-    assert decode_trigger_feedback(0x21).motor_status == "weapon_wall"
-    assert decode_trigger_feedback(0x25).motor_status == "weapon_fired"
-    assert decode_trigger_feedback(0x40).motor_status == "standby"
-    assert decode_trigger_feedback(0x44).motor_status == "vibrating"
-    assert decode_trigger_feedback(0x50).motor_status == "standby"
-    assert decode_trigger_feedback(0x63).motor_status == "active"
-    assert decode_trigger_feedback(0x72).motor_status == "state_0x7"
+    assert decode_trigger_feedback(0x03, "feedback").motor_status == "standby"
+    assert decode_trigger_feedback(0x03, "feedback").motor_active is False
+    assert decode_trigger_feedback(0x10, "feedback").motor_status == "resisting"
+    assert decode_trigger_feedback(0x10, "feedback").motor_active is True
+    assert decode_trigger_feedback(0x14, "feedback").motor_status == "resisting"
+    assert decode_trigger_feedback(0x03, "weapon").motor_status == "weapon_ready"
+    assert decode_trigger_feedback(0x13, "weapon").motor_status == "weapon_wall"
+    assert decode_trigger_feedback(0x25, "weapon").motor_status == "weapon_fired"
+    assert decode_trigger_feedback(0x00, "vibration").motor_status == "standby"
+    assert decode_trigger_feedback(0x14, "vibration").motor_status == "vibrating"
+    assert decode_trigger_feedback(0x00, "bow").motor_status == "idle"
+    assert decode_trigger_feedback(0x13, "bow").motor_status == "active"
+    assert decode_trigger_feedback(0x72, "feedback").motor_status == "state_0x7"
 
     fb = decode_trigger_feedback(0x2F, "weapon")
-    assert fb.stop_location == 9 and fb.motor_active is True
+    assert fb.stop_location == 9 and fb.motor_active is False and fb.motor_status == "weapon_fired"
     assert fb.to_dict()["raw_byte"] == 0x2F
 
     for bad in (True, -1, 256, "0x20"):

@@ -914,7 +914,7 @@ async def _exercise_core_routes(
 ) -> None:
     # GET / & /favicon.ico & /api/doctor & /api/profiles
     r_idx = await client.get("/")
-    assert r_idx.status == 200 and "DualSense Bridge" in (await r_idx.text())
+    assert r_idx.status == 200 and "DS5SenseLink" in (await r_idx.text())
     r_fav = await client.get("/favicon.ico")
     assert r_fav.status == 200 and "<svg" in (await r_fav.text())
     r_doc = await client.get("/api/doctor")
@@ -1603,11 +1603,11 @@ def test_cli_version_doctor_probe_and_trigger_test(capsys: pytest.CaptureFixture
         with pytest.raises(SystemExit) as exc_v:
             cli_main([flag])
         assert exc_v.value.code == 0
-        assert f"dualsense-bridge {__version__}" in capsys.readouterr().out
+        assert f"ds5-senselink {__version__}" in capsys.readouterr().out
 
     # doctor text & JSON (healthy + error exit code 1)
     assert cli_main(["doctor"]) in (0, 1)
-    assert "DualSense Bridge Doctor" in capsys.readouterr().out
+    assert "DS5SenseLink Doctor" in capsys.readouterr().out
 
     assert cli_main(["doctor", "--json"]) in (0, 1)
     doc_json = json.loads(capsys.readouterr().out)
@@ -1904,7 +1904,7 @@ def test_zero_install_run_py_and_module_subprocesses() -> None:
         timeout=15,
     )
     assert res_ver.returncode == 0
-    assert f"dualsense-bridge {__version__}" in res_ver.stdout
+    assert f"ds5-senselink {__version__}" in res_ver.stdout
 
     # 2. `py run.py doctor --json`
     res_doc = subprocess.run(  # noqa: S603

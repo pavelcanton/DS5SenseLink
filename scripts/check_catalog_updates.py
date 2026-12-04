@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import ssl
 import stat
 import sys
 import uuid
@@ -18,6 +19,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
+from aiohttp.abc import AbstractResolver
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -227,9 +229,12 @@ def _validate_release_page_url(
 
 
 def _build_github_headers() -> dict[str, str]:
+    from dualsense_bridge import __version__
+
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "DualSenseBridge-CatalogUpdater/0.5",
+        "Accept-Encoding": "identity",
+        "User-Agent": f"DS5SenseLink-CatalogUpdater/{__version__}",
     }
     raw_token = os.environ.get("GITHUB_TOKEN", "")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token):
@@ -238,6 +243,37 @@ def _build_github_headers() -> dict[str, str]:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers
+
+
+def _make_safe_connector(
+    resolver: AbstractResolver | None = None,
+) -> tuple[Any, aiohttp.TCPConnector]:
+    from dualsense_bridge.mods._http_safe import _SafeIpResolver
+
+    safe_resolver = _SafeIpResolver(resolver)
+    connector = aiohttp.TCPConnector(
+        resolver=safe_resolver,
+        ssl=ssl.create_default_context(),
+        force_close=True,
+        ttl_dns_cache=0,
+    )
+    return safe_resolver, connector
+
+
+def _parse_github_json_body(raw: bytes, api_path: str) -> ReleasePayload:
+    try:
+        payload = _strict_json_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        print(
+            f"[warn] Could not parse response for {api_path}: {type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return None
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, list):
+        return [item for item in payload[:30] if isinstance(item, dict)]
+    return None
 
 
 async def _read_bounded_response(content: Any, max_bytes: int) -> bytes | None:
@@ -254,65 +290,108 @@ async def _read_bounded_response(content: Any, max_bytes: int) -> bytes | None:
     return None if len(raw) > max_bytes else raw
 
 
+_TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({500, 502, 503, 504})
+_MAX_FETCH_ATTEMPTS: int = 3
+_RETRY_BACKOFF_BASE_S: float = 0.05
+
+
 async def _fetch_with_session(session: aiohttp.ClientSession, url: str) -> ReleasePayload:
+    from dualsense_bridge.mods._http_safe import FORBIDDEN_HTTP_PORT
+
     safe_url = _validate_github_api_url(url)
-    api_path = urlsplit(safe_url).path
-    try:
-        async with session.get(safe_url, allow_redirects=False) as resp:
-            if resp.status in (401, 403, 429):
-                msg = f"GitHub API auth/rate-limit error (HTTP {resp.status}) for {api_path}"
-                print(f"[error] {msg}", file=sys.stderr)
-                raise GitHubApiError(msg)
-            if resp.status != 200:
+    parsed = urlsplit(safe_url)
+    if parsed.port == FORBIDDEN_HTTP_PORT:
+        raise ValueError(f"Blocked forbidden port {FORBIDDEN_HTTP_PORT}")
+    api_path = parsed.path
+    for attempt in range(_MAX_FETCH_ATTEMPTS):
+        try:
+            async with session.get(
+                safe_url, allow_redirects=False, auto_decompress=False
+            ) as resp:
+                if resp.status in (401, 403, 429):
+                    msg = f"GitHub API auth/rate-limit error (HTTP {resp.status}) for {api_path}"
+                    print(f"[error] {msg}", file=sys.stderr)
+                    raise GitHubApiError(msg)
+                if resp.status in _TRANSIENT_HTTP_STATUSES and attempt + 1 < _MAX_FETCH_ATTEMPTS:
+                    print(
+                        f"[warn] GitHub API transient HTTP {resp.status} for {api_path} "
+                        f"(retry {attempt + 1}/{_MAX_FETCH_ATTEMPTS - 1})",
+                        file=sys.stderr,
+                    )
+                    await asyncio.sleep(_RETRY_BACKOFF_BASE_S * (2**attempt))
+                    continue
+                if resp.status != 200:
+                    print(
+                        f"[warn] GitHub API returned HTTP {resp.status} for {api_path}",
+                        file=sys.stderr,
+                    )
+                    return None
+                if resp.content_length is not None and resp.content_length > _MAX_API_JSON_BYTES:
+                    print(
+                        f"[warn] GitHub API payload exceeded 512 KiB for {api_path}",
+                        file=sys.stderr,
+                    )
+                    return None
+                raw = await _read_bounded_response(resp.content, _MAX_API_JSON_BYTES)
+                if raw is None:
+                    print(
+                        f"[warn] GitHub API stream exceeded 512 KiB for {api_path}",
+                        file=sys.stderr,
+                    )
+                    return None
+                return _parse_github_json_body(raw, api_path)
+        except (
+            aiohttp.ClientError,
+            OSError,
+            TimeoutError,
+        ) as exc:
+            if attempt + 1 < _MAX_FETCH_ATTEMPTS:
                 print(
-                    f"[warn] GitHub API returned HTTP {resp.status} for {api_path}",
+                    f"[warn] Transient error querying {api_path}: {type(exc).__name__} "
+                    f"(retry {attempt + 1}/{_MAX_FETCH_ATTEMPTS - 1})",
                     file=sys.stderr,
                 )
-                return None
-            if resp.content_length is not None and resp.content_length > _MAX_API_JSON_BYTES:
-                print(f"[warn] GitHub API payload exceeded 512 KiB for {api_path}", file=sys.stderr)
-                return None
-            raw = await _read_bounded_response(resp.content, _MAX_API_JSON_BYTES)
-            if raw is None:
-                print(f"[warn] GitHub API stream exceeded 512 KiB for {api_path}", file=sys.stderr)
-                return None
-            payload = _strict_json_loads(raw.decode("utf-8"))
-            if isinstance(payload, dict):
-                return payload
-            if isinstance(payload, list):
-                return [item for item in payload[:30] if isinstance(item, dict)]
+                await asyncio.sleep(_RETRY_BACKOFF_BASE_S * (2**attempt))
+                continue
+            print(f"[warn] Could not query {api_path}: {type(exc).__name__}", file=sys.stderr)
             return None
-    except (
-        aiohttp.ClientError,
-        OSError,
-        TimeoutError,
-        ValueError,
-        RecursionError,
-    ) as exc:
-        print(f"[warn] Could not query {api_path}: {type(exc).__name__}", file=sys.stderr)
-        return None
+    return None
 
 
-async def _fetch_releases_batch_async(urls: Sequence[str]) -> dict[str, ReleasePayload]:
+async def _fetch_releases_batch_async(
+    urls: Sequence[str], *, resolver: AbstractResolver | None = None
+) -> dict[str, ReleasePayload]:
     headers = _build_github_headers()
     timeout = aiohttp.ClientTimeout(total=15.0)
     results: dict[str, ReleasePayload] = {}
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session:
-        for url in urls:
-            results[url] = await _fetch_with_session(session, url)
-    return results
+    safe_resolver, connector = _make_safe_connector(resolver)
+    try:
+        async with aiohttp.ClientSession(
+            connector=connector, timeout=timeout, headers=headers, trust_env=False
+        ) as session:
+            for url in urls:
+                results[url] = await _fetch_with_session(session, url)
+        return results
+    finally:
+        await safe_resolver.close()
 
 
-def _default_github_fetch(url: str) -> ReleasePayload:
+def _default_github_fetch(
+    url: str, *, resolver: AbstractResolver | None = None
+) -> ReleasePayload:
     safe_url = _validate_github_api_url(url)
 
     async def _single() -> ReleasePayload:
         headers = _build_github_headers()
         timeout = aiohttp.ClientTimeout(total=15.0)
-        async with aiohttp.ClientSession(
-            timeout=timeout, headers=headers, trust_env=False
-        ) as session:
-            return await _fetch_with_session(session, safe_url)
+        safe_resolver, connector = _make_safe_connector(resolver)
+        try:
+            async with aiohttp.ClientSession(
+                connector=connector, timeout=timeout, headers=headers, trust_env=False
+            ) as session:
+                return await _fetch_with_session(session, safe_url)
+        finally:
+            await safe_resolver.close()
 
     return asyncio.run(_single())
 
@@ -374,6 +453,11 @@ def _extract_asset_sha256(release: dict[str, Any], asset_type: str) -> str | Non
     return match.group(1).lower() if match else None
 
 
+_TAG_API_PATH_RE = re.compile(
+    r"^/repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/releases/tags/(?P<tag>.+)$"
+)
+
+
 def _is_matching_tag_namespace(current_tag: str, new_tag: str) -> bool:
     if "/" in current_tag:
         return "/" in new_tag and current_tag.rsplit("/", 1)[0] == new_tag.rsplit("/", 1)[0]
@@ -383,7 +467,22 @@ def _is_matching_tag_namespace(current_tag: str, new_tag: str) -> bool:
 def _parse_pinned_tag_url(row: dict[str, Any]) -> tuple[str, str, str] | None:
     if row.get("tier") != "github_release":
         return None
-    match = _TAG_URL_RE.match(str(row.get("release_api_url", "")))
+    raw_url = str(row.get("release_api_url", "")).strip()
+    if not raw_url or _has_control_or_backslash(raw_url):
+        return None
+    parsed = urlsplit(raw_url)
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or (parsed.port is not None and parsed.port != 443)
+        or (parsed.hostname or "").lower() != "api.github.com"
+        or parsed.netloc.lower() not in ("api.github.com", "api.github.com:443")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    match = _TAG_API_PATH_RE.match(parsed.path)
     if not match:
         return None
     owner, repo, current_tag = match.group("owner"), match.group("repo"), match.group("tag")
@@ -427,6 +526,7 @@ def _build_release_query_url(owner: str, repo: str, current_tag: str) -> str:
 def _select_matching_release(
     payload: ReleasePayload, current_tag: str
 ) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+    is_list_payload = isinstance(payload, list)
     if isinstance(payload, dict):
         releases: list[dict[str, Any]] = [payload]
     elif isinstance(payload, list):
@@ -440,7 +540,14 @@ def _select_matching_release(
         raw_tag_obj = rel.get("tag_name")
         if not isinstance(raw_tag_obj, str) or not raw_tag_obj.strip():
             continue
-        new_tag = _validate_release_tag(raw_tag_obj.strip())
+        candidate_tag = raw_tag_obj.strip()
+        if is_list_payload and not _is_matching_tag_namespace(decoded_cur, candidate_tag):
+            if "/" in decoded_cur and ".." in candidate_tag and candidate_tag.startswith(
+                f"{decoded_cur.rsplit('/', 1)[0]}/"
+            ):
+                _validate_release_tag(candidate_tag)
+            continue
+        new_tag = _validate_release_tag(candidate_tag)
         if not _is_matching_tag_namespace(decoded_cur, new_tag):
             continue
         quoted_tag = _quote_tag_path(new_tag)
@@ -564,10 +671,35 @@ def _validate_games_catalog(games_raw: Any) -> None:
             seen_exes[exe_key] = game_entry.id
 
 
-_GITHUB_API_REPO_RE = re.compile(
-    r"^https://api\.github\.com/repos/"
-    r"(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)/releases/(?:latest|tags/.+)$"
+_GITHUB_API_PATH_REPO_RE = re.compile(
+    r"^/repos/(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)/releases/(?:latest|tags/.+)$"
 )
+_GITHUB_PAGE_PATH_REPO_RE = re.compile(
+    r"^/(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)(?:/|$)"
+)
+
+
+def _extract_github_owner_repo(url: str, *, expected_host: str, is_api: bool) -> str:
+    parsed = urlsplit(url.strip())
+    if parsed.scheme.lower() != "https":
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if parsed.port is not None and parsed.port != 443:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host != expected_host:
+        return ""
+    if parsed.netloc.lower() not in (expected_host, f"{expected_host}:443"):
+        return ""
+    pattern = _GITHUB_API_PATH_REPO_RE if is_api else _GITHUB_PAGE_PATH_REPO_RE
+    m = pattern.match(parsed.path)
+    if not m:
+        return ""
+    owner, repo = m.group("owner"), m.group("repo")
+    if owner in (".", "..") or repo in (".", ".."):
+        return ""
+    return f"{owner}/{repo}".lower()
 
 
 def _validate_mods_catalog(mods_raw: Any) -> None:
@@ -581,12 +713,22 @@ def _validate_mods_catalog(mods_raw: Any) -> None:
             raise ValueError(f"Duplicate mod id in mods_catalog.json: {mod_entry.id!r}")
         seen_mods.add(mod_key)
         if mod_entry.tier == "github_release" and mod_entry.repo:
-            m = _GITHUB_API_REPO_RE.match(mod_entry.release_api_url)
-            expected = f"{m.group('owner')}/{m.group('repo')}".lower() if m else ""
-            if expected and expected != mod_entry.repo.strip().lower():
+            declared_repo = mod_entry.repo.strip().lower()
+            api_repo = _extract_github_owner_repo(
+                mod_entry.release_api_url, expected_host="api.github.com", is_api=True
+            )
+            if not api_repo or api_repo != declared_repo:
                 raise ValueError(
                     f"Mismatched repo {mod_entry.repo!r} vs release_api_url for {mod_entry.id!r}"
                 )
+            if mod_entry.page_url:
+                page_repo = _extract_github_owner_repo(
+                    mod_entry.page_url, expected_host="github.com", is_api=False
+                )
+                if not page_repo or page_repo != declared_repo:
+                    raise ValueError(
+                        f"Mismatched repo {mod_entry.repo!r} vs page_url for {mod_entry.id!r}"
+                    )
 
 
 def _validate_buyers_guide(guide_raw: Any) -> None:
@@ -605,17 +747,69 @@ def _validate_buyers_guide(guide_raw: Any) -> None:
         raise ValueError("Invalid buyers_guide.json structure")
 
 
+def _check_requires_acyclic(req_map: dict[str, list[str]]) -> None:
+    state: dict[str, int] = {}
+
+    def _dfs(node: str) -> None:
+        state[node] = 1
+        for dep in req_map.get(node, ()):
+            dep_st = state.get(dep, 0)
+            if dep_st == 1:
+                raise ValueError(f"Cyclic mod requires dependency detected: {node!r} -> {dep!r}")
+            if dep_st == 0:
+                _dfs(dep)
+        state[node] = 2
+
+    for mid in sorted(req_map):
+        if state.get(mid, 0) == 0:
+            _dfs(mid)
+
+
+def _validate_catalog_cross_refs(games_raw: Any, mods_raw: Any) -> None:
+    from dualsense_bridge.core.profiles import BUILTIN_PROFILES
+
+    builtin_profiles = frozenset(BUILTIN_PROFILES.keys())
+    game_ids = {str(g["id"]) for g in games_raw if isinstance(g, dict) and "id" in g}
+    mod_ids = {str(m["id"]) for m in mods_raw if isinstance(m, dict) and "id" in m}
+    for g in games_raw:
+        gid = str(g["id"])
+        pid = str(g.get("profile_id", "default"))
+        if pid not in builtin_profiles:
+            raise ValueError(f"Game {gid!r} references unknown built-in profile_id {pid!r}")
+        for rmid in g.get("recommended_mods") or ():
+            if str(rmid) not in mod_ids:
+                raise ValueError(f"Game {gid!r} references unknown recommended_mod {rmid!r}")
+    req_map: dict[str, list[str]] = {}
+    for m in mods_raw:
+        mid = str(m["id"])
+        for gid in m.get("games") or ():
+            if str(gid) not in game_ids:
+                raise ValueError(f"Mod {mid!r} references unknown game_id {gid!r}")
+        reqs = [str(r) for r in (m.get("requires") or ())]
+        for dep in reqs:
+            if dep not in mod_ids:
+                raise ValueError(f"Mod {mid!r} requires unknown mod_id {dep!r}")
+        for pw in m.get("pair_with") or ():
+            if str(pw) not in mod_ids:
+                raise ValueError(f"Mod {mid!r} pair_with unknown mod_id {pw!r}")
+        req_map[mid] = reqs
+    _check_requires_acyclic(req_map)
+
+
 def validate_all_bundled_catalogs(data_dir: pathlib.Path = DATA_DIR) -> None:
-    """Validate games_catalog.json, mods_catalog.json, and buyers_guide.json schemas."""
+    """Validate games_catalog.json, mods_catalog.json, buyers_guide.json, and cross-refs."""
     games_raw = _strict_json_loads((data_dir / "games_catalog.json").read_text(encoding="utf-8"))
     mods_raw = _strict_json_loads((data_dir / "mods_catalog.json").read_text(encoding="utf-8"))
     guide_raw = _strict_json_loads((data_dir / "buyers_guide.json").read_text(encoding="utf-8"))
     _validate_games_catalog(games_raw)
     _validate_mods_catalog(mods_raw)
     _validate_buyers_guide(guide_raw)
+    _validate_catalog_cross_refs(games_raw, mods_raw)
 
 
-def _build_batch_fetcher(raw_rows: Sequence[Any]) -> ReleaseFetcher:
+def _build_batch_fetcher(
+    raw_rows: Sequence[Any], *, verify_repo: bool = False
+) -> ReleaseFetcher:
     unique_urls: list[str] = []
     seen: set[str] = set()
     for row in raw_rows:
@@ -625,6 +819,12 @@ def _build_batch_fetcher(raw_rows: Sequence[Any]) -> ReleaseFetcher:
         if parsed_ref is None:
             continue
         owner, repo, tag = parsed_ref
+        if verify_repo:
+            raw_repo = row.get("repo")
+            if raw_repo is not None and f"{owner}/{repo}".lower() != str(raw_repo).strip().lower():
+                raise ValueError(
+                    f"Mismatched repo {raw_repo!r} vs release_api_url {owner}/{repo}"
+                )
         url = _build_release_query_url(owner, repo, tag)
         if url not in seen:
             seen.add(url)
@@ -632,6 +832,10 @@ def _build_batch_fetcher(raw_rows: Sequence[Any]) -> ReleaseFetcher:
     if not unique_urls:
         return lambda _u: None
     results = asyncio.run(_fetch_releases_batch_async(unique_urls))
+    if unique_urls and all(results.get(u) is None for u in unique_urls):
+        raise GitHubApiError(
+            f"All {len(unique_urls)} upstream GitHub release queries failed (100% outage)"
+        )
     return results.get
 
 
@@ -649,7 +853,7 @@ def check_mods_updates(
     if fetcher is not None:
         fetch_fn = fetcher
     elif _default_github_fetch is _ORIG_DEFAULT_FETCH:
-        fetch_fn = _build_batch_fetcher(raw_rows)
+        fetch_fn = _build_batch_fetcher(raw_rows, verify_repo=verify_repo)
     else:
         fetch_fn = _default_github_fetch
 
@@ -780,6 +984,18 @@ def _write_github_output(has_updates: bool, count: int) -> None:
         fh.write(f"update_count={count}\n")
 
 
+def _safe_print_stdout(text: str) -> None:
+    """Print UTF-8 text without crashing on narrow Windows console codepages (cp866/ascii)."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        sys.stdout.write(text + ("\n" if not text.endswith("\n") else ""))
+        sys.stdout.flush()
+    except UnicodeEncodeError:
+        fallback = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        sys.stdout.write(fallback + ("\n" if not fallback.endswith("\n") else ""))
+        sys.stdout.flush()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check GitHub releases for mods_catalog.json")
     parser.add_argument("--write", action="store_true", help="Write validated updates in place")
@@ -792,10 +1008,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.write and changes:
             validate_all_bundled_catalogs()
         summary = format_pr_summary(changes)
-        print(summary)
         if args.summary_out is not None:
             _atomic_write_text(args.summary_out, summary)
         _write_github_output(bool(changes), len(changes))
+        _safe_print_stdout(summary)
         return 0
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)

@@ -28,6 +28,7 @@ from dualsense_bridge.web.http_utils import (
     require_empty_json_object,
     sanitize_error_message,
     strict_int,
+    strict_json_response,
     strict_str,
     validate_catalog_id,
     validate_rgb_strict,
@@ -167,7 +168,7 @@ async def _handle_catalog_status(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(manager.get_status)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 async def _handle_catalog_sync(request: web.Request) -> web.Response:
@@ -189,7 +190,7 @@ async def _handle_catalog_sync(request: web.Request) -> web.Response:
     out.setdefault("discarded_by_reset", False)
     out.setdefault("skipped_stale", False)
     out.setdefault("reason", "ok")
-    return web.json_response({"ok": True, "data": out})
+    return strict_json_response({"ok": True, "data": out})
 
 
 async def _handle_catalog_reset(request: web.Request) -> web.Response:
@@ -202,7 +203,7 @@ async def _handle_catalog_reset(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(manager.reset_synced)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 def _upsert_game_and_status(
@@ -221,7 +222,7 @@ async def _handle_user_game_upsert(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_user_game_delete(request: web.Request) -> web.Response:
@@ -236,7 +237,7 @@ async def _handle_user_game_delete(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 def _upsert_mod_and_status(
@@ -255,7 +256,7 @@ async def _handle_user_mod_upsert(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_user_mod_delete(request: web.Request) -> web.Response:
@@ -270,7 +271,7 @@ async def _handle_user_mod_delete(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 _PROFILE_OPT_INTS: tuple[str, ...] = (
@@ -279,7 +280,8 @@ _PROFILE_OPT_INTS: tuple[str, ...] = (
 )
 _PROFILE_KEYS: frozenset[str] = frozenset({
     "id", "name", "description", "left_trigger", "right_trigger", "lightbar_rgb",
-    "preserve_audio_haptics", "haptics_dsp", "player_leds", "mute_led", *_PROFILE_OPT_INTS,
+    "preserve_audio_haptics", "haptics_dsp", "reactive_triggers", "trigger_detents",
+    "led_mode", "player_leds", "mute_led", *_PROFILE_OPT_INTS,
 })
 
 
@@ -347,26 +349,19 @@ async def _handle_profile_save_by_id(request: web.Request) -> web.Response:
         body = validate_profile_dict_strict({**raw, "id": path_id})
         prof = ProfileConfigModel.model_validate(body)
         saved = await asyncio.to_thread(engine.save_custom_profile, prof)
-        origin = await asyncio.to_thread(engine._profiles.profile_origin, saved.id)
+        origin = await asyncio.to_thread(engine.profile_origin, saved.id)
     except (ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": {**saved.model_dump(), "origin": origin}})
-
-
-def _delete_custom_profile_sync(engine: Any, profile_id: str) -> str:
-    engine._profiles.delete_custom(profile_id)
-    if getattr(engine, "_default_profile_id", None) == profile_id:
-        engine.select_profile("default")
-    return profile_id
+    return strict_json_response({"ok": True, "data": {**saved.model_dump(), "origin": origin}})
 
 
 async def _handle_profile_delete(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         pid = sanitize_profile_id(request.match_info.get("id", ""))
-        deleted = await asyncio.to_thread(_delete_custom_profile_sync, engine, pid)
+        await asyncio.to_thread(engine.delete_custom_profile, pid)
     except KeyError as exc:
         return error_response_for(exc, status=404, error_code="PROFILE_NOT_FOUND")
     except PermissionError as exc:
@@ -377,15 +372,7 @@ async def _handle_profile_delete(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return compat_ok_json(deleted=deleted)
-
-
-def _reset_builtin_profile_sync(engine: Any, profile_id: str) -> dict[str, Any]:
-    prof = engine._profiles.reset_builtin(profile_id)
-    if getattr(engine, "_default_profile_id", None) == profile_id:
-        engine.select_profile(profile_id)
-    dumped: dict[str, Any] = prof.model_dump()
-    return dumped
+    return compat_ok_json(deleted=pid)
 
 
 async def _handle_profile_reset(request: web.Request) -> web.Response:
@@ -393,14 +380,14 @@ async def _handle_profile_reset(request: web.Request) -> web.Response:
     try:
         pid = sanitize_profile_id(request.match_info.get("id", ""))
         await require_empty_json_object(request)
-        dumped = await asyncio.to_thread(_reset_builtin_profile_sync, engine, pid)
+        prof = await asyncio.to_thread(engine.reset_builtin_profile, pid)
     except KeyError as exc:
         return error_response_for(exc, status=404, error_code="PROFILE_NOT_FOUND")
     except (ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return compat_ok_json(profile=dumped, origin="builtin")
+    return compat_ok_json(profile=prof.model_dump(), origin="builtin")
 
 
 async def _handle_profile_clone(request: web.Request) -> web.Response:
@@ -409,7 +396,7 @@ async def _handle_profile_clone(request: web.Request) -> web.Response:
         src_id = sanitize_profile_id(request.match_info.get("id", ""))
         req = ProfileCloneRequest.model_validate(await parse_json_object(request))
         cloned = await asyncio.to_thread(
-            engine._profiles.clone, src_id, req.new_id, name=req.name
+            engine.clone_profile, src_id, req.new_id, name=req.name
         )
     except KeyError as exc:
         return error_response_for(exc, status=404, error_code="PROFILE_NOT_FOUND")
@@ -472,6 +459,7 @@ async def _handle_mock_mode(request: web.Request) -> web.Response:
         )
     try:
         res = await asyncio.to_thread(engine.set_explicit_mock, req.enabled)
+        snap = await asyncio.to_thread(engine.get_snapshot)
     except RuntimeError as exc:
         return error_response_for(exc, status=409, error_code="MOCK_MODE_CONFLICT")
     except OSError as exc:
@@ -479,6 +467,7 @@ async def _handle_mock_mode(request: web.Request) -> web.Response:
     return compat_ok_json(
         is_mock=bool(res.get("is_mock", True)),
         explicit_mock=bool(res.get("explicit_mock", req.enabled)),
+        snapshot=snap,
     )
 
 
@@ -523,10 +512,11 @@ async def _handle_easy_ignored_app_delete(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    for val in request.app.values():
-        unignore = getattr(val, "unignore", None)
-        if callable(unignore):
-            unignore(raw_exe)
+    from dualsense_bridge.web.routes_live import APP_UNKNOWN_TRACKER_KEY
+
+    tracker = request.app.get(APP_UNKNOWN_TRACKER_KEY)
+    if tracker is not None and callable(unignore := getattr(tracker, "unignore", None)):
+        unignore(raw_exe)
     return compat_ok_json(ignored_exes=list(remaining))
 
 

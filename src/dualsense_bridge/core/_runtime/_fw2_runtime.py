@@ -97,6 +97,7 @@ class Fw2RuntimeCoordinator:
         self._heartbeat.reset()
         self._led_effects.clear_flash()
         with self._lock:
+            self._reset_gen += 1
             ov = self._ov
             ov.disarm, ov.mute_led, ov.eco_mpr_clear = False, None, ov.eco_mpr_clear or ov.eco
             ov.eco, ov.eco_mpr, ov.eco_lb, ov.dock_sleep = False, None, None, False
@@ -313,7 +314,7 @@ class Fw2RuntimeCoordinator:
         hb_clr = False if c.enabled and c.low_battery_heartbeat_enabled else self._heartbeat.reset()
         with self._lock:
             ov, before = self._ov, replace(self._ov)
-            ov.disarm = ov.disarm and c.enabled and c.idle_trigger_disarm_enabled
+            ov.disarm = ov.dock_sleep or (ov.disarm and c.enabled and c.idle_trigger_disarm_enabled)
             if not (c.enabled and c.auto_eco_throttle_enabled):
                 ov.eco_mpr_clear, ov.eco, ov.eco_mpr, ov.eco_lb = (
                     ov.eco_mpr_clear or ov.eco, False, None, None)
@@ -345,12 +346,14 @@ class Fw2RuntimeCoordinator:
             before, self._ov.rgb = self._ov.rgb, (
                 None if self._led_effects.config.mode == "static" else self._ov.rgb)
             return st, self._ov.rgb != before
-    def get_health_lab_summary(self) -> _Dict:
-        m = self._health_bench.get_metrics()
+    def get_health_lab_summary(self, *, connection_mode: ConnectionMode | None = None) -> _Dict:
         with self._lock:
             cal, s = self._imu_calibration, self._latest_imu_sample
-        return {**m, "imu_calibrated": cal.is_valid, "imu_calibration_summary": cal.to_dict(),
-                "imu_sample": _format_imu_sample(s)}
+            mode: ConnectionMode = connection_mode or self._raw_calib[1] or "usb"
+        m, grade, advice = self._health_bench.evaluate_summary(
+            connection_mode=mode, calibration=cal)
+        return {**m, "grade": grade, "advice": advice, "imu_calibrated": cal.is_valid,
+                "imu_calibration_summary": cal.to_dict(), "imu_sample": _format_imu_sample(s)}
     def push_dsu_slot_states(
         self, slot_states: Mapping[int, tuple[InputState, ConnectionMode, bool]]
     ) -> None:

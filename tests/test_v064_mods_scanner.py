@@ -593,13 +593,13 @@ class TestCatalogSyncAndUpdaterV064HardOracles:
             assert by_gid[gid]["passthrough_mode"] == "telemetry"
             assert by_gid[gid]["telemetry_source"] == src
 
-        # CJ-19 + CJ-34 bundled mods_catalog.json checks
+        # CJ-19 + CJ-34 + UX-006 bundled mods_catalog.json checks
         cat = ModCatalog()
-        assert len(cat.list_entries()) == 27
+        assert len(cat.list_entries()) == 25
         assert cat.get("zyancalili_rdr2_dsx").requires == ("ultimate_asi_loader",)
         assert cat.get("zyancalili_rdr2_dsx").story_only is True
         assert cat.get("osyka_inputnext_skyrim_se").version == "skyrim-se/v0.2.0"
-        assert cat.get("osyka_inputnext_fallout4").version == "fallout4/v0.3.0"
+        assert cat.get("osyka_inputnext_fallout4").version == "fallout4/v0.4.0"
         assert "1.0.3258" in cat.get("scripthookvdotnet").notes
 
         # CJ-34 monorepo /releases?per_page=30 + SHA-256 backfill

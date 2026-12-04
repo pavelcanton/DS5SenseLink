@@ -359,10 +359,11 @@
   function updateSvgHardwareStates(inp, out, connected) {
     const svg = $("ds-svg");
     if (!svg) return;
-    const b0 = inp.buttons_0 || 0;
-    const b1 = inp.buttons_1 || 0;
-    const b2 = inp.buttons_2 || 0;
-    const dp = inp.dpad ?? 8;
+    const live = Boolean(connected);
+    const b0 = live ? (inp.buttons_0 || 0) : 0;
+    const b1 = live ? (inp.buttons_1 || 0) : 0;
+    const b2 = live ? (inp.buttons_2 || 0) : 0;
+    const dp = live ? (inp.dpad ?? 8) : 8;
 
     const togglePressed = (id, on) => {
       const node = $(id);
@@ -395,15 +396,33 @@
     togglePressed("svg-ls-dot", b1 & 0x40);
     togglePressed("svg-rs-dot", b1 & 0x80);
 
-    const rumbling = connected && ((Number(out.motor_left) || 0) > 0 || (Number(out.motor_right) || 0) > 0);
+    const rumbling = live && ((Number(out.motor_left) || 0) > 0 || (Number(out.motor_right) || 0) > 0);
     svg.classList.toggle("rumble-active", rumbling);
   }
 
+  const DIRTY_GROUPS = {
+    output: ["inp-rgb", "inp-rumble-l", "inp-rumble-r", "inp-mute-led", "inp-pled", "inp-preserve-haptics"],
+    haptics: ["hap-hz", "hap-gain", "hap-rumble", "hap-a2h", "hap-r2v"],
+    mic: ["mic-hpf", "mic-open", "mic-close", "mic-boost"],
+  };
   const SYNCED_CONTROL_IDS = new Set([
-    "inp-rgb", "inp-rumble-l", "inp-rumble-r", "inp-mute-led", "inp-pled", "inp-preserve-haptics",
-    "hap-hz", "hap-gain", "hap-rumble", "hap-a2h", "hap-r2v",
-    "mic-hpf", "mic-open", "mic-close", "mic-boost",
+    ...DIRTY_GROUPS.output,
+    ...DIRTY_GROUPS.haptics,
+    ...DIRTY_GROUPS.mic,
   ]);
+
+  function clearDirtyControls(group) {
+    if (!group) {
+      dirtyControls.clear();
+      return;
+    }
+    const ids = DIRTY_GROUPS[String(group)];
+    if (Array.isArray(ids)) {
+      ids.forEach((id) => dirtyControls.delete(id));
+    } else {
+      dirtyControls.delete(String(group));
+    }
+  }
 
   function syncOutputControls(out, force = false) {
     if (!out || typeof out !== "object") return;
@@ -518,18 +537,18 @@
     if (target.tagName === "INPUT" && target.type === "range") {
       syncRangeFill(target);
       if (target.id === "a2t-threshold") syncA2tThresholdMarker();
-    } else if (target.id === "trig-mode" || target.id === "trig-preset") {
+    }
+    if (target.id === "trig-mode" || target.id === "trig-preset") {
       syncTriggerLabModeUi();
       syncAllRangeFills($("tab-triggers") || document);
     }
   });
-  document.addEventListener("click", (evt) => {
-    const t = evt.target;
-    if (!t || !t.id) return;
-    if (t.id === "btn-apply-output" || t.id === "btn-clear-manual" || t.id === "btn-hap-save" || t.id === "btn-hap-burst") {
-      dirtyControls.clear();
-    }
-  });
+  window.DSB = window.DSB || {};
+  window.DSB.clearDirtyControls = clearDirtyControls;
+  window.DSB_FX = {
+    render: (snap) => handleSnapshot({ detail: snap }),
+    clearDirtyControls,
+  };
   window.addEventListener("dsb:ui-mode-change", () => {
     dirtyControls.clear();
     if (window.DSB.lastSnapshot) hydrateControlsFromSnapshot(window.DSB.lastSnapshot, true);

@@ -12,31 +12,24 @@
       else if (k === "textContent") n.textContent = v;
       else if (k === "checked" || k === "disabled" || k === "hidden" || k === "readOnly") n[k] = Boolean(v);
       else if (k === "value") n.value = String(v);
-      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
-        n.setAttribute(k, String(v));
-      }
+      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") n.setAttribute(k, String(v));
     });
     kids.forEach((c) => { if (c !== null && c !== undefined) n.append(c); });
     return n;
   }
-
   function svgEl(tag, attrs = {}, kids = []) {
     const n = document.createElementNS(SVG_NS, tag);
     Object.entries(attrs).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
-        n.setAttribute(k, String(v));
-      }
+      if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") n.setAttribute(k, String(v));
     });
     kids.forEach((c) => { if (c !== null && c !== undefined) n.append(c); });
     return n;
   }
-
   function finiteNum(v, fb = 0) {
     if (v === null || v === undefined || v === "" || typeof v === "boolean") return fb;
     const n = Number(v);
     return Number.isFinite(n) ? n : fb;
   }
-
   async function copyTextSafe(text, selectEl = null) {
     const str = String(text || "");
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -57,24 +50,16 @@
 
   // --- 1. UNIVERSAL ESCAPE LAYER STACK WITH FOCUS RESTORE (CJ-52, U1-08) ---
   const escapeLayers = [];
-
   function registerEscapeLayer(layerOrId, isOpen, close, getTrigger) {
-    const layer = typeof layerOrId === "string"
-      ? { id: layerOrId, isOpen, close, getTrigger } : layerOrId;
+    const layer = typeof layerOrId === "string" ? { id: layerOrId, isOpen, close, getTrigger } : layerOrId;
     if (!layer || !layer.id || typeof layer.isOpen !== "function" || typeof layer.close !== "function") return;
     const idx = escapeLayers.findIndex((x) => x.id === layer.id);
-    if (idx >= 0) escapeLayers[idx] = layer;
-    else escapeLayers.push(layer);
+    if (idx >= 0) escapeLayers[idx] = layer; else escapeLayers.push(layer);
   }
-
   function restoreVisibleFocus(triggerEl) {
-    if (triggerEl && triggerEl.offsetParent !== null && typeof triggerEl.focus === "function") {
-      triggerEl.focus();
-      return true;
-    }
+    if (triggerEl && triggerEl.offsetParent !== null && typeof triggerEl.focus === "function") { triggerEl.focus(); return true; }
     return false;
   }
-
   function handleGlobalEscape(evt) {
     const dlg = $("dsb-confirm-dialog");
     if (dlg && dlg.open) return false;
@@ -83,8 +68,7 @@
       if (!layer.isOpen()) continue;
       if (evt && typeof evt.preventDefault === "function") evt.preventDefault();
       layer.close();
-      const trig = typeof layer.getTrigger === "function" ? layer.getTrigger() : null;
-      restoreVisibleFocus(trig);
+      restoreVisibleFocus(typeof layer.getTrigger === "function" ? layer.getTrigger() : null);
       return true;
     }
     const alertEl = $("banner-alert");
@@ -95,48 +79,32 @@
     return false;
   }
 
-  // --- 2. NATIVE <dialog> CONFIRMATION HELPER (U1-12) ---
-  let activeConfirmResolve = null;
-
+  // --- 2. NATIVE <dialog> CONFIRMATION & PRE-INSTALL PREVIEW (U1-12, UX-003) ---
+  let activeConfirmCancel = null;
   function confirmDialog(opts = {}) {
-    const title = String(opts.title || "Подтвердите действие");
-    const body = String(opts.body || "Вы уверены?");
-    const okLabel = String(opts.okLabel || "Подтвердить");
-    const cancelLabel = String(opts.cancelLabel || "Отмена");
-    const danger = Boolean(opts.danger);
-    const dlg = $("dsb-confirm-dialog");
+    const title = String(opts.title || "Подтвердите действие"), body = String(opts.body || "Вы уверены?");
+    const okLabel = String(opts.okLabel || opts.okText || "Подтвердить"), cancelLabel = String(opts.cancelLabel || opts.cancelText || "Отмена");
+    const danger = Boolean(opts.danger), dlg = $("dsb-confirm-dialog");
     if (!dlg || typeof dlg.showModal !== "function") {
-      return Promise.resolve(true);
+      if (window.DSB && typeof window.DSB.showAlert === "function") window.DSB.showAlert("Окно подтверждения недоступно — действие отменено для безопасности.", "error");
+      return Promise.resolve(false);
     }
-    if (activeConfirmResolve) {
-      const prev = activeConfirmResolve;
-      activeConfirmResolve = null;
-      prev(false);
-    }
+    if (activeConfirmCancel) { const prev = activeConfirmCancel; activeConfirmCancel = null; prev(); }
     const activeEl = document.activeElement;
     const returnTo = opts.triggerEl
       || (activeEl && activeEl !== document.body && activeEl !== document.documentElement ? activeEl : null)
-      || (window.DSB && window.DSB._lastActionBtn)
-      || null;
-    const tEl = $("dsb-confirm-title");
-    const bEl = $("dsb-confirm-body");
-    const okBtn = $("dsb-confirm-ok");
-    const cancelBtn = $("dsb-confirm-cancel");
+      || (window.DSB && window.DSB._lastActionBtn) || null;
+    const tEl = $("dsb-confirm-title"), bEl = $("dsb-confirm-body"), okBtn = $("dsb-confirm-ok"), cancelBtn = $("dsb-confirm-cancel");
     if (tEl) tEl.textContent = title;
     if (bEl) bEl.textContent = body;
-    if (okBtn) {
-      okBtn.textContent = okLabel;
-      okBtn.className = danger ? "btn btn-danger btn-xs" : "btn btn-primary btn-xs";
-    }
+    if (okBtn) { okBtn.textContent = okLabel; okBtn.className = danger ? "btn btn-danger btn-xs" : "btn btn-primary btn-xs"; }
     if (cancelBtn) cancelBtn.textContent = cancelLabel;
-
     return new Promise((resolve) => {
-      activeConfirmResolve = resolve;
       let settled = false;
       const finish = (accepted) => {
         if (settled) return;
         settled = true;
-        activeConfirmResolve = null;
+        if (activeConfirmCancel === cancelSelf) activeConfirmCancel = null;
         if (returnTo && window.DSB) window.DSB._pendingFocusReturn = returnTo;
         if (dlg.open && typeof dlg.close === "function") dlg.close();
         cleanup();
@@ -145,65 +113,89 @@
           if (window.DSB && window.DSB._pendingFocusReturn === returnTo) window.DSB._pendingFocusReturn = null;
         } else if (returnTo && !accepted) {
           setTimeout(() => {
-            if (!returnTo.disabled && returnTo.isConnected !== false && (!document.activeElement || document.activeElement === document.body || dlg.contains(document.activeElement))) {
-              restoreVisibleFocus(returnTo);
-            }
+            if (!returnTo.disabled && returnTo.isConnected !== false && (!document.activeElement || document.activeElement === document.body || dlg.contains(document.activeElement))) restoreVisibleFocus(returnTo);
             if (window.DSB && window.DSB._pendingFocusReturn === returnTo) window.DSB._pendingFocusReturn = null;
           }, 0);
         }
         resolve(accepted);
       };
-      const onOk = () => finish(true);
-      const onCancel = () => finish(false);
-      const onNativeClose = (e) => {
-        if (e && e.type === "cancel" && typeof e.preventDefault === "function") e.preventDefault();
-        finish(false);
-      };
+      const cancelSelf = () => finish(false), onOk = () => finish(true), onCancel = () => finish(false);
+      activeConfirmCancel = cancelSelf;
+      const onNativeClose = (e) => { if (e && e.type === "cancel" && typeof e.preventDefault === "function") e.preventDefault(); finish(false); };
       const onPointerDown = (e) => {
         if (e.target !== dlg || typeof dlg.getBoundingClientRect !== "function") return;
         const r = dlg.getBoundingClientRect();
-        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
-          finish(false);
-        }
+        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) finish(false);
       };
+      const off = (node, ev, fn) => { if (node && typeof node.removeEventListener === "function") node.removeEventListener(ev, fn); };
       const cleanup = () => {
-        if (okBtn) okBtn.removeEventListener("click", onOk);
-        if (cancelBtn) cancelBtn.removeEventListener("click", onCancel);
-        dlg.removeEventListener("close", onNativeClose);
-        dlg.removeEventListener("cancel", onNativeClose);
-        dlg.removeEventListener("pointerdown", onPointerDown);
+        off(okBtn, "click", onOk); off(cancelBtn, "click", onCancel);
+        off(dlg, "close", onNativeClose); off(dlg, "cancel", onNativeClose); off(dlg, "pointerdown", onPointerDown);
       };
       if (okBtn) okBtn.addEventListener("click", onOk);
       if (cancelBtn) cancelBtn.addEventListener("click", onCancel);
-      dlg.addEventListener("close", onNativeClose);
-      dlg.addEventListener("cancel", onNativeClose);
-      dlg.addEventListener("pointerdown", onPointerDown);
-      dlg.showModal();
+      dlg.addEventListener("close", onNativeClose); dlg.addEventListener("cancel", onNativeClose); dlg.addEventListener("pointerdown", onPointerDown);
+      try {
+        dlg.showModal();
+      } catch (_err) {
+        finish(false);
+      }
     });
   }
-
-  function armInlineConfirm(btn, opts = {}) {
+  function armInlineConfirm(btn, optsOrConfirmText = {}, maybeOnConfirm = null) {
     if (!btn) return;
-    const baseText = opts.baseText || btn.textContent;
-    const confirmText = opts.confirmText || "Подтвердить?";
-    const timeoutMs = Number(opts.timeoutMs) || 4000;
+    const opts = typeof optsOrConfirmText === "string" ? { confirmText: optsOrConfirmText, onConfirm: maybeOnConfirm } : (optsOrConfirmText || {});
+    const baseText = opts.baseText || btn.textContent, confirmText = opts.confirmText || "Подтвердить?", timeoutMs = Number(opts.timeoutMs) || 4000;
     let timer = null;
-    const disarm = () => {
-      if (timer !== null) { clearTimeout(timer); timer = null; }
-      btn.removeAttribute("data-confirm-armed");
-      btn.textContent = baseText;
-    };
+    const disarm = () => { if (timer !== null) { clearTimeout(timer); timer = null; } btn.removeAttribute("data-confirm-armed"); btn.textContent = baseText; };
+    btn.addEventListener("keydown", (evt) => {
+      if (evt && evt.key === "Escape" && btn.getAttribute("data-confirm-armed") === "true") { evt.preventDefault(); disarm(); }
+    });
+    btn.addEventListener("blur", () => { if (btn.getAttribute("data-confirm-armed") === "true") disarm(); });
     btn.addEventListener("click", async () => {
       if (btn.disabled) return;
       if (btn.getAttribute("data-confirm-armed") !== "true") {
-        btn.setAttribute("data-confirm-armed", "true");
-        btn.textContent = confirmText;
-        timer = setTimeout(disarm, timeoutMs);
-        return;
+        btn.setAttribute("data-confirm-armed", "true"); btn.textContent = confirmText;
+        timer = setTimeout(disarm, timeoutMs); return;
       }
       disarm();
       if (typeof opts.onConfirm === "function") await opts.onConfirm();
     });
+  }
+  async function confirmModInstallWithPreview(opts = {}) {
+    const modId = String(opts.modId || "").trim();
+    if (!modId) return false;
+    const modName = String(opts.modName || modId);
+    const api = window.DSB && typeof window.DSB.apiJson === "function" ? window.DSB.apiJson : null;
+    let plan = null, preview = null;
+    if (api) {
+      const planReq = api(`/api/mods/plan?mod_id=${encodeURIComponent(modId)}`).catch(() => null);
+      const prevBody = { mod_id: modId };
+      if (opts.gameId) prevBody.game_id = String(opts.gameId);
+      else if (opts.targetDir) prevBody.target_dir = String(opts.targetDir);
+      const prevReq = (prevBody.game_id || prevBody.target_dir) ? api("/api/mods/preview", "POST", prevBody).catch(() => null) : Promise.resolve(null);
+      [plan, preview] = await Promise.all([planReq, prevReq]);
+    }
+    const lines = [], targetLabel = (preview && preview.target_label) || opts.targetLabel || opts.gameName || "";
+    if (targetLabel) lines.push(`Папка назначения: ${targetLabel}`);
+    const missingDeps = plan && Array.isArray(plan.missing_dependencies) ? plan.missing_dependencies : [];
+    const steps = plan && Array.isArray(plan.ordered_steps) ? plan.ordered_steps : [];
+    if (steps.length > 1) lines.push(`Порядок установки: ${steps.map((s) => s.name || s.mod_id).join(" → ")}`);
+    if (missingDeps.length) lines.push(`Недостающие зависимости: ${missingDeps.join(", ")}`);
+    if (preview) {
+      const files = Array.isArray(preview.relative_files) ? preview.relative_files : [];
+      const vanilla = Array.isArray(preview.overwrites_vanilla) ? preview.overwrites_vanilla : [];
+      const overlaps = Array.isArray(preview.overlaps_mods) ? preview.overlaps_mods : [];
+      const dirCols = Array.isArray(preview.directory_collisions) ? preview.directory_collisions : [];
+      lines.push(`Файлов в архиве: ${files.length} · перезапись файлов игры (с бэкапом): ${vanilla.length}`);
+      if (overlaps.length) lines.push(`Пересечения с уже установленными модами: ${overlaps.map((o) => `${o.mod_id} (${(o.files || []).length})`).join(", ")}`);
+      if (dirCols.length) lines.push(`Внимание: конфликт папок/файлов (${dirCols.length}).`);
+    } else {
+      lines.push("Архив будет загружен и проверен по SHA-256 перед копированием в папку игры (с автоматическим бэкапом).");
+    }
+    const isStoryOnly = Boolean((plan && plan.story_only) || opts.storyOnly);
+    if (isStoryOnly) lines.push("⚠ ТОЛЬКО СЮЖЕТ (Story-Only): не запускайте GTA Online / Red Dead Online с установленными файлами мода — сначала нажмите «Подготовить к Online» / «Откатить».");
+    return confirmDialog({ title: `Установить мод «${modName}»?`, body: lines.join("\n"), okLabel: "Установить", cancelLabel: "Отмена", danger: isStoryOnly });
   }
 
   // --- 3. FEEL TILE 68x20 SPARKLINES & TRIGGER WALL METADATA (U1-14) ---
@@ -215,36 +207,19 @@
     eco: { l: [0, 0.05, 0.08, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1], r: [0, 0.05, 0.08, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1] },
   };
   const sparklineRefs = [];
-
   function curveToPoints(arr, scale) {
-    return arr.map((v, i) => {
-      const x = (2 + (64 * i) / 9).toFixed(1);
-      const y = (18 - Math.max(0, Math.min(1, v * scale)) * 15).toFixed(1);
-      return `${x},${y}`;
-    }).join(" ");
+    return arr.map((v, i) => `${(2 + (64 * i) / 9).toFixed(1)},${(18 - Math.max(0, Math.min(1, v * scale)) * 15).toFixed(1)}`).join(" ");
   }
-
   function buildFeelSparkline(presetId, strengthPct = 80) {
-    const spec = PRESET_CURVES[presetId] || PRESET_CURVES.auto;
-    const scale = Math.max(0, Math.min(1, finiteNum(strengthPct, 80) / 100));
-    const lLine = svgEl("polyline", {
-      class: "feel-spark-l2 spark-l2", fill: "none", stroke: "#38bdf8", "stroke-width": "1.6",
-      "stroke-linecap": "round", "stroke-linejoin": "round", points: curveToPoints(spec.l, scale),
-    });
-    const rLine = svgEl("polyline", {
-      class: "feel-spark-r2 spark-r2", fill: "none", stroke: "#fb7185", "stroke-width": "1.6",
-      "stroke-linecap": "round", "stroke-linejoin": "round", points: curveToPoints(spec.r, scale),
-    });
-    const svg = svgEl("svg", {
-      class: "feel-sparkline", viewBox: "0 0 68 20", width: "68", height: "20", "aria-hidden": "true",
-    }, [
-      svgEl("line", { class: "feel-spark-axis", x1: "2", y1: "18", x2: "66", y2: "18", stroke: "currentColor", "stroke-width": "0.7", opacity: "0.35" }),
-      lLine, rLine,
+    const spec = PRESET_CURVES[presetId] || PRESET_CURVES.auto, scale = Math.max(0, Math.min(1, finiteNum(strengthPct, 80) / 100));
+    const lLine = svgEl("polyline", { class: "feel-spark-l2 spark-l2", fill: "none", stroke: "#38bdf8", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round", points: curveToPoints(spec.l, scale) });
+    const rLine = svgEl("polyline", { class: "feel-spark-r2 spark-r2", fill: "none", stroke: "#fb7185", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round", points: curveToPoints(spec.r, scale) });
+    const svg = svgEl("svg", { class: "feel-sparkline", viewBox: "0 0 68 20", width: "68", height: "20", "aria-hidden": "true" }, [
+      svgEl("line", { class: "feel-spark-axis", x1: "2", y1: "18", x2: "66", y2: "18", stroke: "currentColor", "stroke-width": "0.7", opacity: "0.35" }), lLine, rLine,
     ]);
     sparklineRefs.push({ presetId, lLine, rLine });
     return svg;
   }
-
   function updateFeelSparklines(strengthPct) {
     const scale = Math.max(0, Math.min(1, finiteNum(strengthPct, 80) / 100));
     for (let i = sparklineRefs.length - 1; i >= 0; i -= 1) {
@@ -255,109 +230,65 @@
       item.rLine.setAttribute("points", curveToPoints(spec.r, scale));
     }
   }
-
   function updateTriggerWallMeta(boxEl, eff, fb) {
     if (!boxEl) return;
-    const mode = (eff && eff.mode) || "off";
+    const mode = (eff && eff.mode) || "off", st = (fb && fb.motor_status) || "idle";
     const loc = fb && Number.isFinite(Number(fb.stop_location)) ? Math.max(0, Math.min(9, Math.round(Number(fb.stop_location)))) : 0;
-    const st = (fb && fb.motor_status) || "idle";
     if (boxEl.getAttribute("data-trig-mode") !== mode) boxEl.setAttribute("data-trig-mode", mode);
     if (boxEl.getAttribute("data-stop-loc") !== String(loc)) boxEl.setAttribute("data-stop-loc", String(loc));
     if (boxEl.getAttribute("data-motor-status") !== st) boxEl.setAttribute("data-motor-status", st);
   }
 
   // --- 4. TAB 3 VISIBILITY-GATED HIDPI VCM & A2T SCOPES (U1-15) ---
-  const VCM_LEN = 96;
-  const A2T_LEN = 96;
-  const vcmL = new Float32Array(VCM_LEN);
-  const vcmR = new Float32Array(VCM_LEN);
-  let vcmHead = 0;
-  let lastBtHex = "";
-  let decodedBtWave = null;
-  const a2tPeak = new Float32Array(A2T_LEN);
-  const a2tEma = new Float32Array(A2T_LEN);
-  const a2tPulse = new Uint8Array(A2T_LEN);
-  let a2tHead = 0;
-  let a2tThr = 0.35;
-
+  const VCM_LEN = 96, A2T_LEN = 96;
+  const vcmL = new Float32Array(VCM_LEN), vcmR = new Float32Array(VCM_LEN);
+  const a2tPeak = new Float32Array(A2T_LEN), a2tEma = new Float32Array(A2T_LEN), a2tPulse = new Uint8Array(A2T_LEN);
+  let vcmHead = 0, lastBtHex = "", decodedBtWave = null, a2tHead = 0, a2tThr = 0.35;
   function decodeBtHexSamples(hexStr) {
     if (!hexStr || hexStr === lastBtHex) return decodedBtWave;
     lastBtHex = hexStr;
     const clean = String(hexStr).replace(/[^0-9a-fA-F]/g, "");
     if (clean.length < 8) { decodedBtWave = null; return null; }
-    const count = Math.min(64, Math.floor(clean.length / 2));
-    const out = new Float32Array(count);
-    for (let i = 0; i < count; i += 1) {
-      let b = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-      if (b > 127) b -= 256;
-      out[i] = b / 128;
-    }
-    decodedBtWave = out;
-    return out;
+    const count = Math.min(64, Math.floor(clean.length / 2)), out = new Float32Array(count);
+    for (let i = 0; i < count; i += 1) { let b = parseInt(clean.slice(i * 2, i * 2 + 2), 16); if (b > 127) b -= 256; out[i] = b / 128; }
+    decodedBtWave = out; return out;
   }
-
   function isAudioTabVisible() {
     if (document.hidden) return false;
     if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple") return false;
     const tab = $("tab-audio");
     return Boolean(tab && !tab.hidden && tab.offsetParent !== null);
   }
-
-  function getScopePalette(canvas) {
-    if (window.DSB && typeof window.DSB.getCanvasPalette === "function") return window.DSB.getCanvasPalette(canvas);
-    return { forced: false, isLight: false, bg: "#070c18", text: "#94a3b8", l2: "#38bdf8", r2: "#fb7185", accent: "#56ccf2" };
-  }
-
-  function syncScopeCtx(canvas, w, h) {
-    if (window.DSB && typeof window.DSB.syncCanvasDpr === "function") return window.DSB.syncCanvasDpr(canvas, w, h);
-    return canvas ? canvas.getContext("2d") : null;
-  }
-
+  const getScopePalette = (c) => (window.DSB && typeof window.DSB.getCanvasPalette === "function"
+    ? window.DSB.getCanvasPalette(c) : { forced: false, isLight: false, bg: "#070c18", text: "#94a3b8", l2: "#38bdf8", r2: "#fb7185", accent: "#56ccf2" });
+  const syncScopeCtx = (c, w, h) => (window.DSB && typeof window.DSB.syncCanvasDpr === "function" ? window.DSB.syncCanvasDpr(c, w, h) : (c ? c.getContext("2d") : null));
   function drawVcmScope() {
     const canvas = $("vcm-scope-canvas");
     if (!canvas || canvas.offsetParent === null || !isAudioTabVisible()) return;
-    const w = 460; const h = 96;
-    const ctx = syncScopeCtx(canvas, w, h);
+    const w = 460, h = 96, ctx = syncScopeCtx(canvas, w, h);
     if (!ctx) return;
-    const pal = getScopePalette(canvas);
-    const midY = h * 0.5;
-    const padL = 8; const padR = 8; const pw = w - padL - padR;
+    const pal = getScopePalette(canvas), midY = h * 0.5, padL = 8, padR = 8, pw = w - padL - padR;
     ctx.clearRect(0, 0, w, h);
     if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
     ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "rgba(51, 65, 85, 0.35)" : "rgba(148, 163, 184, 0.3)");
-    ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(padL, midY + 0.5); ctx.lineTo(w - padR, midY + 0.5); ctx.stroke();
-
-    const colL = pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#38bdf8");
-    const colR = pal.forced ? pal.text : (pal.isLight ? "#be123c" : "#fb7185");
+    ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(padL, midY + 0.5); ctx.lineTo(w - padR, midY + 0.5); ctx.stroke();
+    const colL = pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#38bdf8"), colR = pal.forced ? pal.text : (pal.isLight ? "#be123c" : "#fb7185");
     const drawHalf = (buf, sign, col) => {
-      ctx.beginPath();
-      ctx.moveTo(padL, midY);
+      ctx.beginPath(); ctx.moveTo(padL, midY);
       for (let i = 0; i < VCM_LEN; i += 1) {
         const idx = (vcmHead + i) % VCM_LEN;
-        const x = padL + (pw * i) / (VCM_LEN - 1);
-        const y = midY + sign * Math.min(1, buf[idx]) * (midY - 12);
-        ctx.lineTo(x, y);
+        ctx.lineTo(padL + (pw * i) / (VCM_LEN - 1), midY + sign * Math.min(1, buf[idx]) * (midY - 12));
       }
-      ctx.lineTo(padL + pw, midY);
-      ctx.closePath();
-      ctx.save();
-      ctx.globalAlpha = pal.forced ? 0.25 : 0.22;
-      ctx.fillStyle = col; ctx.fill();
-      ctx.restore();
+      ctx.lineTo(padL + pw, midY); ctx.closePath();
+      ctx.save(); ctx.globalAlpha = pal.forced ? 0.25 : 0.22; ctx.fillStyle = col; ctx.fill(); ctx.restore();
       ctx.strokeStyle = col; ctx.lineWidth = 1.6; ctx.stroke();
     };
-    drawHalf(vcmL, -1, colL);
-    drawHalf(vcmR, 1, colR);
-
+    drawHalf(vcmL, -1, colL); drawHalf(vcmR, 1, colR);
     if (decodedBtWave && decodedBtWave.length > 2) {
-      ctx.save();
-      ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#0f766e" : "#34d399");
-      ctx.lineWidth = 1.1; ctx.globalAlpha = 0.72;
-      ctx.beginPath();
+      ctx.save(); ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#0f766e" : "#34d399");
+      ctx.lineWidth = 1.1; ctx.globalAlpha = 0.72; ctx.beginPath();
       for (let i = 0; i < decodedBtWave.length; i += 1) {
-        const x = padL + (pw * i) / (decodedBtWave.length - 1);
-        const y = midY - decodedBtWave[i] * (midY - 16);
+        const x = padL + (pw * i) / (decodedBtWave.length - 1), y = midY - decodedBtWave[i] * (midY - 16);
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       }
       ctx.stroke(); ctx.restore();
@@ -366,52 +297,30 @@
     ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
     ctx.fillText("VCM L ↑ · VCM R ↓ (4с) · BT 0x32", padL + 2, 12);
   }
-
   function drawA2tScope() {
     const canvas = $("a2t-scope-canvas");
     if (!canvas || canvas.offsetParent === null || !isAudioTabVisible()) return;
-    const w = 460; const h = 78;
-    const ctx = syncScopeCtx(canvas, w, h);
+    const w = 460, h = 78, ctx = syncScopeCtx(canvas, w, h);
     if (!ctx) return;
-    const pal = getScopePalette(canvas);
-    const padL = 8; const padR = 8; const padT = 14; const padB = 8;
-    const pw = w - padL - padR; const ph = h - padT - padB;
+    const pal = getScopePalette(canvas), padL = 8, padR = 8, padT = 14, padB = 8, pw = w - padL - padR, ph = h - padT - padB;
     ctx.clearRect(0, 0, w, h);
     if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
-
-    ctx.beginPath();
-    ctx.moveTo(padL, padT + ph);
-    for (let i = 0; i < A2T_LEN; i += 1) {
-      const idx = (a2tHead + i) % A2T_LEN;
-      ctx.lineTo(padL + (pw * i) / (A2T_LEN - 1), padT + ph - a2tEma[idx] * ph);
-    }
+    ctx.beginPath(); ctx.moveTo(padL, padT + ph);
+    for (let i = 0; i < A2T_LEN; i += 1) ctx.lineTo(padL + (pw * i) / (A2T_LEN - 1), padT + ph - a2tEma[(a2tHead + i) % A2T_LEN] * ph);
     ctx.lineTo(padL + pw, padT + ph); ctx.closePath();
-    ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "rgba(51, 65, 85, 0.16)" : "rgba(148, 163, 184, 0.18)");
-    ctx.fill();
-
+    ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "rgba(51, 65, 85, 0.16)" : "rgba(148, 163, 184, 0.18)"); ctx.fill();
     const thrY = Math.round(padT + ph - Math.max(0, Math.min(1, a2tThr)) * ph) + 0.5;
-    ctx.save();
-    ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#b45309" : "#f59e0b");
-    ctx.lineWidth = 1.3; ctx.setLineDash([4, 3]);
-    ctx.beginPath(); ctx.moveTo(padL, thrY); ctx.lineTo(w - padR, thrY); ctx.stroke();
-    ctx.restore();
-
-    ctx.strokeStyle = pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#38bdf8");
-    ctx.lineWidth = 1.7;
-    ctx.beginPath();
+    ctx.save(); ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#b45309" : "#f59e0b");
+    ctx.lineWidth = 1.3; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(padL, thrY); ctx.lineTo(w - padR, thrY); ctx.stroke(); ctx.restore();
+    ctx.strokeStyle = pal.forced ? pal.accent : (pal.isLight ? "#0369a1" : "#38bdf8"); ctx.lineWidth = 1.7; ctx.beginPath();
     for (let i = 0; i < A2T_LEN; i += 1) {
-      const idx = (a2tHead + i) % A2T_LEN;
-      const x = padL + (pw * i) / (A2T_LEN - 1);
-      const y = padT + ph - a2tPeak[idx] * ph;
+      const x = padL + (pw * i) / (A2T_LEN - 1), y = padT + ph - a2tPeak[(a2tHead + i) % A2T_LEN] * ph;
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
     ctx.stroke();
-    ctx.save();
-    ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#047857" : "#10b981");
-    ctx.lineWidth = 1.6;
+    ctx.save(); ctx.strokeStyle = pal.forced ? pal.text : (pal.isLight ? "#047857" : "#10b981"); ctx.lineWidth = 1.6;
     for (let i = 0; i < A2T_LEN; i += 1) {
-      const idx = (a2tHead + i) % A2T_LEN;
-      if (!a2tPulse[idx]) continue;
+      if (!a2tPulse[(a2tHead + i) % A2T_LEN]) continue;
       const x = padL + (pw * i) / (A2T_LEN - 1);
       ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
     }
@@ -420,19 +329,13 @@
     ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
     ctx.fillText("A2T Peak · EMA · Порог · PULSE", padL + 2, 11);
   }
-
   function mountAudioScopes() {
     const btHex = $("bt-tlv-hex");
     if (btHex && !$("vcm-scope-canvas")) {
-      const scope = el("canvas", {
-        id: "vcm-scope-canvas", className: "scope-canvas mt-sm",
-        width: "460", height: "96", role: "img",
-        "aria-label": "Осциллограф стерео VCM и BT 0x32",
-      });
+      const scope = el("canvas", { id: "vcm-scope-canvas", className: "scope-canvas mt-sm", width: "460", height: "96", role: "img", "aria-label": "Осциллограф стерео VCM и BT 0x32" });
       const existingDet = btHex.closest ? btHex.closest("details") : null;
-      if (existingDet && existingDet.parentNode) {
-        existingDet.parentNode.insertBefore(scope, existingDet);
-      } else {
+      if (existingDet && existingDet.parentNode) existingDet.parentNode.insertBefore(scope, existingDet);
+      else {
         const hexBox = btHex.closest ? btHex.closest(".hex-box") : btHex.parentElement;
         if (hexBox && hexBox.parentNode) {
           hexBox.parentNode.insertBefore(scope, hexBox);
@@ -447,14 +350,9 @@
     }
     const a2tCard = $("a2t-card");
     if (a2tCard && !$("a2t-scope-canvas")) {
-      a2tCard.append(el("canvas", {
-        id: "a2t-scope-canvas", className: "scope-canvas mt-sm",
-        width: "460", height: "78", role: "img",
-        "aria-label": "График Audio-to-Trigger Peak vs EMA и порога",
-      }));
+      a2tCard.append(el("canvas", { id: "a2t-scope-canvas", className: "scope-canvas mt-sm", width: "460", height: "78", role: "img", "aria-label": "График Audio-to-Trigger Peak vs EMA и порога" }));
     }
   }
-
   function pushVcmSample(rmsL, rmsR, btHex) {
     vcmL[vcmHead] = Math.max(0, Math.min(1, finiteNum(rmsL, 0)));
     vcmR[vcmHead] = Math.max(0, Math.min(1, finiteNum(rmsR, 0)));
@@ -462,28 +360,19 @@
     if (btHex) decodeBtHexSamples(btHex);
     drawVcmScope();
   }
-
   function pushA2tSample(stOrPeak, ema, thr, active) {
     const isObj = Boolean(stOrPeak && typeof stOrPeak === "object");
     if (!isObj && stOrPeak === undefined) return;
-    const pk = isObj ? stOrPeak.last_peak : stOrPeak;
-    const em = isObj ? stOrPeak.ema_floor : ema;
-    const act = isObj ? stOrPeak.active : active;
-    const nextThr = isObj ? (stOrPeak.config && stOrPeak.config.threshold) : thr;
+    const pk = isObj ? stOrPeak.last_peak : stOrPeak, em = isObj ? stOrPeak.ema_floor : ema;
+    const act = isObj ? stOrPeak.active : active, nextThr = isObj ? (stOrPeak.config && stOrPeak.config.threshold) : thr;
     a2tPeak[a2tHead] = Math.max(0, Math.min(1, finiteNum(pk, 0)));
     a2tEma[a2tHead] = Math.max(0, Math.min(1, finiteNum(em, 0)));
     a2tPulse[a2tHead] = act ? 1 : 0;
     a2tHead = (a2tHead + 1) % A2T_LEN;
-    if (nextThr !== undefined && nextThr !== null && Number.isFinite(Number(nextThr))) {
-      a2tThr = Number(nextThr);
-    }
+    if (nextThr !== undefined && nextThr !== null && Number.isFinite(Number(nextThr))) a2tThr = Number(nextThr);
     drawA2tScope();
   }
-
-  function redrawAudioScopes() {
-    drawVcmScope();
-    drawA2tScope();
-  }
+  const redrawAudioScopes = () => { drawVcmScope(); drawA2tScope(); };
 
   // --- 5. OBS /overlay 1-CLICK URL BUILDER (ZERO <iframe>!) (U1-06, T1-UX-01) ---
   function makeOptSelect(id, label, opts, defVal) {
@@ -491,7 +380,6 @@
     sel.value = defVal;
     return { wrap: el("label", { for: id }, [document.createTextNode(label), sel]), sel };
   }
-
   function buildObsUrlBuilder() {
     const layout = makeOptSelect("obs-b-layout", "Макет (layout)", [["full", "Полный (full)"], ["compact", "Компактный (compact)"], ["minimal", "Минимальный (minimal)"], ["bar", "Полоса (bar)"], ["strip", "Лента (strip)"]], "compact");
     const theme = makeOptSelect("obs-b-theme", "Тема (theme)", [["dark", "Тёмная (dark)"], ["light", "Светлая (light)"], ["glass", "Стекло (glass)"], ["minimal", "Минимал (minimal)"], ["esports", "Киберспорт (esports)"], ["chroma", "Хромакей #00B140 (chroma)"]], "dark");
@@ -503,10 +391,8 @@
     const urlOut = el("input", { id: "obs-url-output", type: "text", readOnly: true, "aria-label": "Готовый URL для OBS Browser Source", value: "" });
     const openLink = el("a", { id: "obs-url-open-link", className: "btn btn-secondary btn-xs link-btn", href: "/overlay", target: "_blank", rel: "noopener noreferrer", "aria-label": "Открыть настроенный OBS HUD (откроется в новой вкладке)", textContent: "Открыть HUD ↗" });
     const copyBtn = el("button", { id: "btn-obs-url-copy", type: "button", className: "btn btn-primary btn-xs", textContent: "📋 Копировать URL для OBS" });
-
     const computeUrl = () => {
-      const origin = `${window.location.protocol}//${window.location.host}`;
-      const params = new URLSearchParams();
+      const origin = `${window.location.protocol}//${window.location.host}`, params = new URLSearchParams();
       if (layout.sel.value !== "full") params.set("layout", layout.sel.value);
       if (theme.sel.value !== "dark") params.set("theme", theme.sel.value);
       if (blur.sel.value === "0") params.set("blur", "0");
@@ -514,27 +400,16 @@
       if (scale.sel.value !== "100") params.set("scale", scale.sel.value);
       if (hideOff.sel.value === "1") params.set("hide_offline", "1");
       if (lang.sel.value !== "en") params.set("lang", lang.sel.value);
-      const qs = params.toString();
-      const relPath = qs ? `/overlay?${qs}` : "/overlay";
-      const fullUrl = `${origin}${relPath}`;
-      urlOut.value = fullUrl;
-      openLink.setAttribute("href", relPath);
-      return fullUrl;
+      const qs = params.toString(), relPath = qs ? `/overlay?${qs}` : "/overlay", fullUrl = `${origin}${relPath}`;
+      urlOut.value = fullUrl; openLink.setAttribute("href", relPath); return fullUrl;
     };
-
-    [layout.sel, theme.sel, blur.sel, opacity.sel, scale.sel, hideOff.sel, lang.sel]
-      .forEach((s) => s.addEventListener("change", computeUrl));
-
+    [layout.sel, theme.sel, blur.sel, opacity.sel, scale.sel, hideOff.sel, lang.sel].forEach((s) => s.addEventListener("change", computeUrl));
     copyBtn.addEventListener("click", async () => {
       const copied = await copyTextSafe(computeUrl(), urlOut);
       if (window.DSB && typeof window.DSB.showAlert === "function") {
-        window.DSB.showAlert(
-          copied ? "URL для OBS Browser Source скопирован в буфер обмена." : "URL выделен — нажмите Ctrl+C.",
-          copied ? "info" : "warn",
-        );
+        window.DSB.showAlert(copied ? "URL для OBS Browser Source скопирован в буфер обмена." : "URL выделен — нажмите Ctrl+C.", copied ? "info" : "warn");
       }
     });
-
     computeUrl();
     return el("div", { id: "obs-url-builder", className: "obs-builder mt-sm", role: "region", "aria-label": "Конструктор URL для OBS Overlay" }, [
       el("div", { className: "form-grid" }, [layout.wrap, theme.wrap, blur.wrap, opacity.wrap, scale.wrap, hideOff.wrap, lang.wrap]),
@@ -542,6 +417,7 @@
     ]);
   }
 
+  // --- 6. IN-PLACE DIRECT-HID YIELD GAMES LIST (BUG-069) ---
   const DEFAULT_YIELD_GAMES = [
     ["rdr2", "Red Dead Redemption 2 (OldKrab / Direct-HID)"],
     ["control", "Control (Direct-HID мод)"],
@@ -549,13 +425,13 @@
     ["doom_2016", "DOOM (2016) (Direct-HID)"],
   ];
   let lastYieldListKey = "";
-
-  function renderYieldGamesList(arb, resetKey = false) {
+  function renderYieldGamesList(arbOrList, resetKeyOrCb = false) {
     const host = $("conn-yield-list");
-    if (!host || !arb) return;
-    const enabledList = Array.isArray(arb.direct_hid_yield_games) ? arb.direct_hid_yield_games : [];
-    const enabledSet = new Set(enabledList);
-    const items = new Map(DEFAULT_YIELD_GAMES);
+    if (!host || !arbOrList) return;
+    const resetKey = typeof resetKeyOrCb === "boolean" ? resetKeyOrCb : false;
+    const onChangeCb = typeof resetKeyOrCb === "function" ? resetKeyOrCb : null;
+    const enabledList = Array.isArray(arbOrList) ? arbOrList : (Array.isArray(arbOrList.direct_hid_yield_games) ? arbOrList.direct_hid_yield_games : []);
+    const enabledSet = new Set(enabledList), items = new Map(DEFAULT_YIELD_GAMES);
     ((window.DSB && window.DSB.games) || []).forEach((g) => {
       const gid = g && (g.game_id || g.id);
       if (gid && (g.passthrough_mode === "direct_hid_mod_yield" || enabledSet.has(gid))) items.set(gid, g.title || gid);
@@ -564,139 +440,193 @@
     const key = Array.from(items.keys()).map((id) => `${id}:${enabledSet.has(id) ? 1 : 0}`).join("|");
     if (!resetKey && key === lastYieldListKey) return;
     lastYieldListKey = key;
-    const rdr2Chk = $("conn-rdr2-direct-yield");
-    const rdr2Label = rdr2Chk && rdr2Chk.closest ? rdr2Chk.closest("label") : null;
-    Array.from(host.querySelectorAll("[data-dynamic-yield]")).forEach((n) => n.remove());
+    const rdr2Chk = $("conn-rdr2-direct-yield"), rdr2Label = rdr2Chk && rdr2Chk.closest ? rdr2Chk.closest("label") : null;
+    const existingRows = new Map();
+    Array.from(host.querySelectorAll("[data-dynamic-yield]")).forEach((row) => {
+      const gid = row.getAttribute("data-dynamic-yield");
+      if (gid && items.has(gid) && !(gid === "rdr2" && rdr2Label)) existingRows.set(gid, row);
+      else row.remove();
+    });
     items.forEach((title, gid) => {
       if (gid === "rdr2" && rdr2Label) return;
+      const existing = existingRows.get(gid);
+      if (existing) {
+        const chk = existing.querySelector('input[type="checkbox"]') || existing.querySelector("input");
+        if (chk && document.activeElement !== chk) chk.checked = enabledSet.has(gid);
+        return;
+      }
       const chk = el("input", { type: "checkbox", checked: enabledSet.has(gid) });
       chk.addEventListener("change", async () => {
+        if (onChangeCb) { onChangeCb(gid, chk.checked); return; }
         chk.disabled = true;
         try {
           await window.DSB.apiJson(`/api/easy/games/${encodeURIComponent(gid)}/yield`, "POST", { enabled: chk.checked });
           window.DSB.showAlert(`Direct-HID Yield для «${title}» ${chk.checked ? "включён" : "выключен"}.`);
         } catch (err) {
-          chk.checked = !chk.checked;
-          window.DSB.showAlert(err.message || String(err), "error");
+          chk.checked = !chk.checked; window.DSB.showAlert(err.message || String(err), "error");
         } finally { chk.disabled = false; }
       });
       host.append(el("label", { className: "checkbox-row", "data-dynamic-yield": gid }, [chk, document.createTextNode(` ${title}`)]));
     });
   }
 
-  // --- 7. SYSTEM DOCTOR COLLAPSIBLE OK, GUIDED ACTIONS & ZERO-PII EXPORT (T1-WIN-05, U1-16) ---
+  // --- 7. SYSTEM DOCTOR COLLAPSIBLE OK, GUIDED ACTIONS & ZERO-PII EXPORT (T1-WIN-05, U1-16, UX-004) ---
   const DOCTOR_LEVELS = new Set(["ok", "warn", "error", "info"]);
   const DOCTOR_CODE_ACTIONS = {
     DUALSENSE_HAPTICS_ENDPOINT_HEALTH: { action: "fix_dualsense_haptics_volume", label: "🔊 Поднять громкость DualSense" },
     DUALSENSE_HAPTICS_MUTED: { action: "fix_dualsense_haptics_volume", label: "🔊 Поднять громкость DualSense" },
-    DUALSENSE_MIC_ZERO_VOLUME: { action: "fix_dualsense_mic_gain", label: "🎙 Включить микрофон DualSense" },
+    DUALSENSE_MIC_ZERO_VOLUME: { action: "fix_dualsense_mic_gain", label: "🎙 Исправить микрофон" },
     AUDIO_DEFAULT_HIJACK: { action: "open_windows_sound", label: "⚙ Открыть звук Windows" },
+    DUALSENSE_HARDWARE: { action: "open_windows_sound", label: "⚙ Открыть звук Windows" },
+    USB_AFTER_BT_AUDIO_LOCKED: { action: "open_windows_sound", label: "⚙ Открыть звук Windows" },
+    BLUETOOTH_RADIO: { action: "open_windows_bluetooth", label: "📶 Открыть Bluetooth Windows" },
     BT_POWER_SAVING: { action: "open_windows_bluetooth", label: "📶 Открыть Bluetooth Windows" },
     AUTOSTART_DISABLED_IN_TASK_MANAGER: { action: "open_windows_startup", label: "🚀 Открыть автозагрузку Windows" },
     STEAM_INPUT_CONFLICT: { action: "open_steam_game_properties", label: "🎮 Настройки контроллера Steam" },
   };
-
   function resolveDoctorSteamAppId(item) {
     if (item && Number(item.steam_app_id) > 0) return Number(item.steam_app_id);
     const list = item && item.details && Array.isArray(item.details.conflicts) ? item.details.conflicts : [];
     const hit = list.find((c) => c && Number(c.steam_app_id) > 0);
     return hit ? Number(hit.steam_app_id) : null;
   }
-
+  function resolveDoctorAction(item) {
+    if (!item || typeof item !== "object") return null;
+    if (item.action_id) return { action: item.action_id, label: item.action_label || "Исправить" };
+    if (item.code === "DUALSENSE_HAPTICS_ENDPOINT_HEALTH") {
+      const eps = item.details && Array.isArray(item.details.endpoints) ? item.details.endpoints : [];
+      const issues = eps.flatMap((e) => (e && Array.isArray(e.issues) ? e.issues : []));
+      if (issues.length && !issues.includes("muted") && !issues.includes("low_volume")) return { action: "open_windows_sound", label: "⚙ Открыть звук Windows" };
+      return DOCTOR_CODE_ACTIONS.DUALSENSE_HAPTICS_ENDPOINT_HEALTH;
+    }
+    return DOCTOR_CODE_ACTIONS[item.code] || null;
+  }
+  function buildDoctorActionButton(item, reloadDoctorFn) {
+    const mapped = resolveDoctorAction(item), steamAppId = resolveDoctorSteamAppId(item);
+    if (!mapped || !mapped.action || (mapped.action === "open_steam_game_properties" && !steamAppId)) return null;
+    const btnAct = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: mapped.label });
+    btnAct.addEventListener("click", window.DSB.safeButtonAction(btnAct, async () => {
+      const body = { action: mapped.action };
+      if (mapped.action === "open_steam_game_properties" && steamAppId) body.steam_app_id = steamAppId;
+      const res = await window.DSB.apiJson("/api/doctor/action", "POST", body);
+      window.DSB.showAlert((res && res.message_ru) || "Действие выполнено.");
+      if (res && res.changed && typeof reloadDoctorFn === "function") await reloadDoctorFn();
+    }));
+    return btnAct;
+  }
   function buildDoctorItemNode(item, reloadDoctorFn) {
-    const rawLevel = String(item.level || "info").toLowerCase();
-    const safeLevel = DOCTOR_LEVELS.has(rawLevel) ? rawLevel : "info";
-    const head = el("div", { className: "list-item-head" }, [
-      el("strong", { textContent: `${item.title} (${item.code})` }),
-      el("span", { className: `badge badge-${safeLevel}`, textContent: safeLevel.toUpperCase() }),
-    ]);
-    const kids = [head, el("p", { textContent: item.summary || "" })];
+    const rawLevel = String(item.level || "info").toLowerCase(), safeLevel = DOCTOR_LEVELS.has(rawLevel) ? rawLevel : "info";
+    const kids = [
+      el("div", { className: "list-item-head" }, [
+        el("strong", { textContent: `${item.title} (${item.code})` }),
+        el("span", { className: `badge badge-${safeLevel}`, textContent: safeLevel.toUpperCase() }),
+      ]),
+      el("p", { textContent: item.summary || "" }),
+    ];
     if (item.recommendation) kids.push(el("p", { textContent: `Рекомендация: ${item.recommendation}` }));
-    const actionableLevel = safeLevel === "warn" || safeLevel === "error";
-    const mapped = actionableLevel
-      ? (item.action_id ? { action: item.action_id, label: item.action_label || "Исправить" } : DOCTOR_CODE_ACTIONS[item.code])
-      : null;
-    const steamAppId = resolveDoctorSteamAppId(item);
-    const canRun = Boolean(mapped && mapped.action && (mapped.action !== "open_steam_game_properties" || steamAppId));
-    if (canRun) {
-      const btnAct = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: mapped.label });
+    const btnAct = (safeLevel === "warn" || safeLevel === "error") ? buildDoctorActionButton(item, reloadDoctorFn) : null;
+    if (btnAct) {
       const btnRecheck = el("button", { type: "button", className: "btn btn-ghost btn-xs hidden", textContent: "↻ Проверить снова" });
-      btnAct.addEventListener("click", window.DSB.safeButtonAction(btnAct, async () => {
-        const body = { action: mapped.action };
-        if (steamAppId) body.steam_app_id = steamAppId;
-        const res = await window.DSB.apiJson("/api/doctor/action", "POST", body);
-        window.DSB.showAlert((res && res.message_ru) || "Действие выполнено.");
-        btnRecheck.classList.remove("hidden");
-        if (res && res.changed && typeof reloadDoctorFn === "function") await reloadDoctorFn();
-      }));
-      btnRecheck.addEventListener("click", window.DSB.safeButtonAction(btnRecheck, async () => {
-        if (typeof reloadDoctorFn === "function") await reloadDoctorFn();
-      }));
+      btnAct.addEventListener("click", () => { btnRecheck.classList.remove("hidden"); });
+      btnRecheck.addEventListener("click", window.DSB.safeButtonAction(btnRecheck, async () => { if (typeof reloadDoctorFn === "function") await reloadDoctorFn(); }));
       kids.push(el("div", { className: "btn-row wrap mt-xs" }, [btnAct, btnRecheck]));
     }
     return el("div", { className: "list-item" }, kids);
   }
-
   function renderDoctorReport(list, report, reloadDoctorFn) {
     if (!list) return;
     list.replaceChildren();
-    const items = (report && report.items) || [];
-    const attention = [];
-    const okItems = [];
-    items.forEach((it) => {
-      if (String(it.level || "").toLowerCase() === "ok") okItems.push(it);
-      else attention.push(it);
+    const attention = [], okItems = [];
+    ((report && report.items) || []).forEach((it) => {
+      if (String(it.level || "").toLowerCase() === "ok") okItems.push(it); else attention.push(it);
     });
     attention.forEach((it) => list.append(buildDoctorItemNode(it, reloadDoctorFn)));
     if (okItems.length) {
-      if (!attention.length) {
-        list.append(el("p", { className: "hint", textContent: "Все диагностические проверки пройдены без замечаний." }));
-      }
-      const body = el("div", { className: "drawer-body" }, okItems.map((it) => buildDoctorItemNode(it, reloadDoctorFn)));
+      if (!attention.length) list.append(el("p", { className: "hint", textContent: "Все диагностические проверки пройдены без замечаний." }));
       list.append(el("details", { className: "add-drawer doctor-ok-group" }, [
         el("summary", { textContent: `✓ Пройденные проверки (${okItems.length})` }),
-        body,
+        el("div", { className: "drawer-body" }, okItems.map((it) => buildDoctorItemNode(it, reloadDoctorFn))),
       ]));
     }
   }
-
+  function downloadJsonFile(payload, filename) {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
+    const link = el("a", { href: url, download: filename, className: "hidden" });
+    document.body.append(link);
+    try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  }
   function wireDoctorExportButtons() {
-    const btnMd = $("btn-doctor-export-md");
-    const btnJson = $("btn-doctor-export-json");
+    const btnMd = $("btn-doctor-export-md"), btnJson = $("btn-doctor-export-json"), btnBundle = $("btn-doctor-export-bundle");
+    if (btnBundle && !btnBundle.dataset.wired) {
+      btnBundle.dataset.wired = "1";
+      btnBundle.addEventListener("click", window.DSB.safeButtonAction(btnBundle, async () => {
+        downloadJsonFile((await window.DSB.apiJson("/api/doctor/bundle")) || {}, "dualsense-support-bundle.json");
+        window.DSB.showAlert("Пакет диагностики dualsense-support-bundle.json (Zero-PII) сохранён.");
+      }));
+    }
     if (btnMd && !btnMd.dataset.wired) {
       btnMd.dataset.wired = "1";
       btnMd.addEventListener("click", window.DSB.safeButtonAction(btnMd, async () => {
         const res = await window.DSB.apiJson("/api/doctor/export");
-        const md = (res && res.markdown) || JSON.stringify(res, null, 2);
-        const copied = await copyTextSafe(md);
-        window.DSB.showAlert(
-          copied ? "Zero-PII отчёт Doctor (Markdown) скопирован в буфер обмена." : "Буфер обмена недоступен.",
-          copied ? "info" : "warn",
-        );
+        const copied = await copyTextSafe((res && res.markdown) || JSON.stringify(res, null, 2));
+        window.DSB.showAlert(copied ? "Zero-PII отчёт Doctor (Markdown) скопирован в буфер обмена." : "Буфер обмена недоступен.", copied ? "info" : "warn");
       }));
     }
     if (btnJson && !btnJson.dataset.wired) {
       btnJson.dataset.wired = "1";
       btnJson.addEventListener("click", window.DSB.safeButtonAction(btnJson, async () => {
         const res = await window.DSB.apiJson("/api/doctor/export");
-        const payload = (res && res.json) || res || {};
-        const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
-        const link = el("a", { href: url, download: "dualsense-doctor-report.json", className: "hidden" });
-        document.body.append(link);
-        try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+        downloadJsonFile((res && res.json) || res || {}, "dualsense-doctor-report.json");
         window.DSB.showAlert("Файл dualsense-doctor-report.json (Zero-PII) сохранён.");
       }));
     }
   }
+  function wireConfigBackupButtons() {
+    const btnExp = $("btn-config-export"), btnImp = $("btn-config-import"), fileInp = $("config-import-file");
+    if (btnExp && !btnExp.dataset.wired) {
+      btnExp.dataset.wired = "1";
+      btnExp.addEventListener("click", window.DSB.safeButtonAction(btnExp, async () => {
+        downloadJsonFile((await window.DSB.apiJson("/api/config/export")) || {}, "dualsense-config-backup.json");
+        window.DSB.showAlert("Резервная копия dualsense-config-backup.json (Zero-PII) сохранена.");
+      }));
+    }
+    if (btnImp && fileInp && !btnImp.dataset.wired) {
+      btnImp.dataset.wired = "1";
+      btnImp.addEventListener("click", () => { fileInp.value = ""; fileInp.click(); });
+      fileInp.addEventListener("change", async () => {
+        if (!fileInp.files || !fileInp.files.length) return;
+        try {
+          const bundle = JSON.parse(await fileInp.files[0].text());
+          const preview = await window.DSB.apiJson("/api/config/import", "POST", { bundle, mode: "merge", dry_run: true });
+          const c = (preview && preview.counts) || {};
+          const msg = `Импортировать (Merge): профилей ${c.profiles ?? 0}, игр ${c.user_games ?? 0}, модов ${c.user_mods ?? 0}?`;
+          if (!(await confirmDialog({ title: "Импорт резервной копии", body: msg, okLabel: "Импортировать", triggerEl: btnImp }))) return;
+          await window.DSB.apiJson("/api/config/import", "POST", { bundle, mode: "merge", dry_run: false });
+          if (typeof window.DSB.reloadProfilesAndGames === "function") await window.DSB.reloadProfilesAndGames(true);
+          if (typeof window.DSB.reloadModHub === "function") await window.DSB.reloadModHub(true);
+          window.DSB.showAlert("Резервная копия конфигурации успешно импортирована.");
+        } catch (err) { window.DSB.showAlert(err && err.message ? err.message : String(err), "error"); }
+      });
+    }
+  }
 
   // --- 8. PROFILE LIFECYCLE & BUYER'S GUIDE RENDERERS (T1-LIB-03) ---
+  let cloneSeq = 0;
+  function buildCloneIdentity(sourceId, sourceName) {
+    cloneSeq = (cloneSeq + 1) % 1296;
+    const suffix = `_copy_${Date.now().toString(36).slice(-4)}${cloneSeq.toString(36).padStart(2, "0")}`;
+    const strippedId = String(sourceId || "profile").replace(/(?:_copy_[a-z0-9]+)+$/i, "") || "profile";
+    const baseId = strippedId.slice(0, Math.max(1, 48 - suffix.length)).replace(/_+$/, "") || "p";
+    const newId = `${baseId}${suffix}`.slice(0, 48), nameSuffix = " (копия)";
+    const strippedName = String(sourceName || newId).replace(/(?:\s*\(копия\))+$/i, "").trim() || newId;
+    return { newId, newName: `${strippedName.slice(0, Math.max(1, 80 - nameSuffix.length)).trim()}${nameSuffix}`.slice(0, 80) };
+  }
   function renderProfileList(pList, profiles, activeProfileId, onSelect, onReload) {
     if (!pList) return;
     pList.replaceChildren();
     const originMap = { builtin: ["Встроенный", "badge-info"], builtin_override: ["Изменён", "badge-warn"], custom: ["Свой", "badge-accent"] };
     (profiles || []).forEach((prof) => {
-      const isAct = prof.id === activeProfileId;
-      const orig = String(prof.origin || "builtin");
+      const isAct = prof.id === activeProfileId, orig = String(prof.origin || "builtin");
       const [origLbl, origCls] = originMap[orig] || originMap.builtin;
       const activeBadge = el("span", { className: isAct ? "badge badge-ok profile-active-badge" : "badge badge-ok profile-active-badge hidden", textContent: "Активен" });
       const btnAct = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "Активировать" });
@@ -707,8 +637,8 @@
       }));
       const btnClone = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "Клонировать" });
       btnClone.addEventListener("click", window.DSB.safeButtonAction(btnClone, async () => {
-        const newId = `${prof.id}_copy_${Date.now().toString(36).slice(-4)}`;
-        const res = await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/clone`, "POST", { new_id: newId, name: `${prof.name} (копия)` });
+        const { newId, newName } = buildCloneIdentity(prof.id, prof.name);
+        const res = await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/clone`, "POST", { new_id: newId, name: newName });
         if (typeof onReload === "function") await onReload(true);
         window.DSB.showAlert(`Создана копия профиля «${(res.profile && res.profile.name) || newId}».`);
       }));
@@ -732,21 +662,15 @@
         }));
         acts.push(btnDel);
       }
-      const item = el("div", { className: "list-item", "data-profile-id": prof.id, "data-active": isAct ? "true" : "false" }, [
+      pList.append(el("div", { className: "list-item", "data-profile-id": prof.id, "data-active": isAct ? "true" : "false" }, [
         el("div", { className: "list-item-head" }, [el("strong", { textContent: prof.name }), el("div", { className: "header-actions" }, acts)]),
         el("p", { textContent: `${prof.description} (L2: ${prof.left_trigger.mode}, R2: ${prof.right_trigger.mode})` }),
-      ]);
-      pList.append(item);
+      ]));
     });
   }
-
   function renderBuyersGuide(g) {
-    const rec = (g && g.recommended_controller) || {};
-    const sumEl = $("guide-summary");
-    if (sumEl) {
-      sumEl.textContent = `Цель: ${g.target_pc}. Рекомендуем ${rec.revision} (${rec.model}, FCC ${rec.fcc_id}): ${rec.summary} ${rec.sticks_note}`;
-      sumEl.classList.remove("hidden");
-    }
+    const rec = (g && g.recommended_controller) || {}, sumEl = $("guide-summary");
+    if (sumEl) { sumEl.textContent = `Цель: ${g.target_pc}. Рекомендуем ${rec.revision} (${rec.model}, FCC ${rec.fcc_id}): ${rec.summary} ${rec.sticks_note}`; sumEl.classList.remove("hidden"); }
     const revBox = $("guide-revisions");
     if (revBox) {
       revBox.replaceChildren();
@@ -771,19 +695,15 @@
     }
   }
 
-  window.addEventListener("dsb:tab-change", (evt) => {
-    if (evt && evt.detail && evt.detail.tab === "audio") redrawAudioScopes();
-  });
+  window.addEventListener("dsb:tab-change", (evt) => { if (evt && evt.detail && evt.detail.tab === "audio") redrawAudioScopes(); });
   window.addEventListener("dsb:theme-change", redrawAudioScopes);
-  window.addEventListener("dsb:ui-mode-change", (evt) => {
-    if (evt && evt.detail && evt.detail.mode === "pro") redrawAudioScopes();
-  });
+  window.addEventListener("dsb:ui-mode-change", (evt) => { if (evt && evt.detail && evt.detail.mode === "pro") redrawAudioScopes(); });
 
   window.DSB_WIDGETS = {
-    registerEscapeLayer, handleGlobalEscape, confirmDialog, armInlineConfirm,
-    buildFeelSparkline, updateFeelSparklines, updateTriggerWallMeta,
+    registerEscapeLayer, handleGlobalEscape, confirmDialog, armInlineConfirm, confirmModInstallWithPreview,
+    buildCloneIdentity, buildFeelSparkline, updateFeelSparklines, updateTriggerWallMeta,
     mountAudioScopes, pushVcmSample, pushA2tSample, redrawAudioScopes,
-    buildObsUrlBuilder, renderYieldGamesList, renderDoctorReport,
-    wireDoctorExportButtons, renderProfileList, renderBuyersGuide, copyTextSafe,
+    buildObsUrlBuilder, renderYieldGamesList, resolveDoctorAction, buildDoctorActionButton, renderDoctorReport,
+    wireDoctorExportButtons, wireConfigBackupButtons, renderProfileList, renderBuyersGuide, copyTextSafe,
   };
 })();

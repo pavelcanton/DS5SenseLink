@@ -402,7 +402,7 @@ def test_cli_tray_cancel_during_start_non_bind_oserror_and_teardown_cancel_prese
     ):
         assert cli.main(argv) == 1
     err = capsys.readouterr().err
-    assert "DualSense Bridge failed to start:" in err
+    assert "DS5SenseLink failed to start:" in err
     assert "Could not bind Web UI" not in err and "TestUser" not in err
     asyncio.run(_run_teardown_cancel_and_lazy_oracle())
     assert "TestUser" not in capsys.readouterr().err
@@ -577,7 +577,9 @@ def _assert_updater_url_namespace_and_md(monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(ValueError, match="control characters"):
         cu._build_github_headers()
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    assert cu._build_github_headers()["User-Agent"].endswith("/0.5")
+    from dualsense_bridge import __version__
+
+    assert cu._build_github_headers()["User-Agent"].endswith(f"/{__version__}")
 
 
 def _assert_updater_schema_and_atomic_writes(
@@ -945,7 +947,7 @@ def test_wave3_catalog_script_ci_workflows_and_docs_hardening(
     assert "python run.py probe-hid" in ci
     assert "tests/test_fuzz_properties.py" not in ci
     assert "semgrep --error --config p/security-audit --config p/secrets --config p/github-actions" in ci  # noqa: E501
-    assert 'pip install -e ".[dev]"' in upd
+    assert "--require-hashes -r requirements.lock" in upd and "--no-deps -e ." in upd
     assert "python -m pytest -q --no-cov tests/test_catalog_sync.py" in upd
 
     # 3. Repository docs updated and synced

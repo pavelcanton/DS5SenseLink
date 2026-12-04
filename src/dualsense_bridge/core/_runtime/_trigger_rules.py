@@ -117,7 +117,7 @@ class ReactiveTriggerConfig:
                 f"ads_l2_release_threshold ({lo}) must be < ads_l2_threshold ({hi})"
             )
         _req_int("r2_release_gate", self.r2_release_gate, 1, 64)
-        _req_preset(self.armed_r2_preset)
+        object.__setattr__(self, "armed_r2_preset", _req_preset(self.armed_r2_preset))
         _req_disarmed_mode(self.disarmed_r2_mode)
         _req_interval(self.min_bt_interval_s)
 
@@ -287,16 +287,21 @@ class ReactiveTriggerEngine:
                 return ReactiveTriggerStep(
                     False, self._applied_armed, True, False, self._active_overlay
                 )
-            if self._last_emit_ts is not None and (ts - self._last_emit_ts) < cfg.min_bt_interval_s:
-                self._rate_limited_count += 1
-                return ReactiveTriggerStep(
-                    False, self._applied_armed, False, True, self._active_overlay
-                )
+            if self._last_emit_ts is not None:
+                dt = ts - self._last_emit_ts
+                if dt < 0.0:
+                    self._last_emit_ts = None
+                elif dt < cfg.min_bt_interval_s:
+                    self._rate_limited_count += 1
+                    return ReactiveTriggerStep(
+                        False, self._applied_armed, False, True, self._active_overlay
+                    )
+            next_effect = self._effect_for_state_locked(self._desired_armed)
             self._applied_armed = self._desired_armed
             self._last_emit_ts = ts
             self._transitions_applied += 1
             self._pending_config_sync = False
-            self._active_overlay = self._effect_for_state_locked(self._applied_armed)
+            self._active_overlay = next_effect
             return ReactiveTriggerStep(
                 True, self._applied_armed, False, False, self._active_overlay
             )
@@ -375,6 +380,8 @@ class _TriggerRulesEngineMixin:
     ) -> dict[str, Any]:
         cur_r2 = getattr(getattr(self, "_latest_input", None), "r2", 0)
         status, needs_flush = self._reactive_triggers.update_config(patch, current_r2=cur_r2)
+        if hasattr(self, "_reactive_baseline"):
+            self._reactive_baseline = None
         if needs_flush and not self._policy.yield_active:
             self._flush_output_safe(note="reactive_triggers")
         return status

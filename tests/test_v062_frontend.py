@@ -183,7 +183,7 @@ def test_v062_static_csp_loc_caps_and_tokens() -> None:
             assert not re.search(pat, src), f"Forbidden {label} in {js_path.name}"
 
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    assert "v0.6.4" in html and "v0.5.0-beta" not in html
+    assert "v0.7.0" in html and "v0.5.0-beta" not in html
     assert not re.search(r"<style\b|\bstyle\s*=|\bon[a-z]+\s*=", html, flags=re.IGNORECASE)
     assert not re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", html, flags=re.IGNORECASE)
 
@@ -627,7 +627,7 @@ def test_v062_e2e_simple_and_pro_standby_live_edge(tmp_path: pathlib.Path) -> No
             assert page.get_attribute("html", "data-ui-mode") == "simple"
             assert not page.is_visible("#pill-ws"), "#pill-ws.pill-ok must be hidden in Simple Mode"
             ws_tip = page.get_attribute("#pill-ws", "title") or ""
-            assert "не геймпад" in ws_tip and "DualSense Bridge" in ws_tip
+            assert "не геймпад" in ws_tip and "DS5SenseLink" in ws_tip
 
             # Disconnect warning makes #pill-ws visible even in Simple Mode
             page.evaluate(

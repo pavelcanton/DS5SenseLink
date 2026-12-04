@@ -502,6 +502,8 @@ def test_win32_tray_backend_tool_window_pump_marshaling_menu_and_cleanup() -> No
         (WM_RBUTTONUP, 0),
         (WM_RBUTTONUP, 9999),
     ):
+        if trigger_msg == WM_CONTEXTMENU:
+            time.sleep(0.26)
         u32.next_menu_cmd = cmd
         u32.msg_queue.put((WM_TRAY_CALLBACK, 0, trigger_msg))
         time.sleep(0.02)
@@ -1427,7 +1429,8 @@ def test_led_effects_all_modes_extreme_timestamps_and_strengthened_oracles() -> 
     assert r_bright.should_emit and r_bright.rgb is not None
     assert r_bright.rgb[1] == round(rgb_100[1] * 0.5)
 
-    # Extreme finite timestamps (1e308, -1e308) NEVER crash math.sin (#392 #6)!
+    # Extreme precision-lost timestamps (1e308, -1e308) rejected with ValueError (BUG-039);
+    # large ms-precise timestamps (1e11, -1e11) never crash math.sin
     ext_cases: tuple[tuple[DynamicLightbarMode, int, BatteryStatus], ...] = (
         ("battery", 8, "discharging"),
         ("charging_pulse", 50, "charging"),
@@ -1438,7 +1441,10 @@ def test_led_effects_all_modes_extreme_timestamps_and_strengthened_oracles() -> 
             DynamicLightbarConfig(mode=mode_name, min_channel_delta=1)
         )
         for ext_ts in (1e308, -1e308):
-            res_ext = c_ext.tick(battery_percent=b_pct, battery_status=b_st, now=ext_ts)
+            with pytest.raises(ValueError):
+                c_ext.tick(battery_percent=b_pct, battery_status=b_st, now=ext_ts)
+        for ok_ts in (1e11, -1e11):
+            res_ext = c_ext.tick(battery_percent=b_pct, battery_status=b_st, now=ok_ts)
             assert res_ext.rgb is not None
             assert all(type(c) is int and 0 <= c <= 255 for c in res_ext.rgb)
 

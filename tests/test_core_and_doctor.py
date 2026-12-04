@@ -927,8 +927,8 @@ class TestEngineStateMachineHotPlugAndConcurrencyOracle:
         assert snap_exp["arbitration"]["active_source"] == "DEFAULT"
         assert len(mock.sent_reports) == tx_before + 1
         stop_wire = mock.sent_reports[-1].raw_bytes
-        assert (stop_wire[1] & 0x03) == 0x03
-        assert (stop_wire[39] & 0x04) == 0x04
+        assert (stop_wire[1] & 0x03) == 0x00
+        assert (stop_wire[39] & 0x04) == 0x00
         assert stop_wire[3] == 0 and stop_wire[4] == 0
         engine.tick(now=107.0, poll_game=False)
         assert len(mock.sent_reports) == tx_before + 1
@@ -1339,7 +1339,9 @@ class TestTriggerRecordingOracle:
         played = asyncio.run(engine.replay_recording(speed=10.0))
         assert played == 4
         sent_rgbs = [r.command.lightbar_rgb for r in mock.sent_reports[start_idx:]]
-        assert sent_rgbs == [(11, 22, 33), (44, 55, 66), (77, 88, 99), (111, 122, 133)]
+        assert sent_rgbs == [
+            (11, 22, 33), (44, 55, 66), (77, 88, 99), (111, 122, 133), (0, 112, 243)
+        ]
 
         long_rec = TriggerRecording(
             name="dos_long",
@@ -1366,7 +1368,7 @@ class TestTriggerRecordingOracle:
             with pytest.raises(asyncio.CancelledError):
                 await task
             played_rgbs = [r.command.lightbar_rgb for r in mock.sent_reports[before_n:]]
-            assert played_rgbs == [(1, 1, 1)]
+            assert played_rgbs == [(1, 1, 1), (0, 112, 243)]
             # Follow-up recording & replay work cleanly after cancellation
             engine.start_recording("post_cancel")
             engine.apply_manual_command(OutputCommand(lightbar_rgb=(5, 5, 5)))

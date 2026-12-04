@@ -1,4 +1,4 @@
-"""Command-line interface for DualSense Bridge (Layer 4, zero-install stdlib top-level)."""
+"""Command-line interface for DS5SenseLink (Layer 4, zero-install stdlib top-level)."""
 
 from __future__ import annotations
 
@@ -65,57 +65,35 @@ def __getattr__(name: str) -> Any:
 def _get_asyncio() -> Any:
     mod = globals().get("asyncio")
     return mod if mod is not None else __getattr__("asyncio")
-
-
 def _open_browser_url(url: str) -> None:
-    wb = globals().get("webbrowser")
-    if wb is None:
-        wb = __getattr__("webbrowser")
+    wb = globals().get("webbrowser") or __getattr__("webbrowser")
     wb.open(url)
-
-
 def is_frozen() -> bool:
     from dualsense_bridge.paths import is_frozen as _impl
     return _impl()
-
-
 def run_diagnostics() -> DiagnosticReport:
     from dualsense_bridge.doctor.checks import run_diagnostics as _impl
     return _impl()
-
-
 def open_transport(
     *, prefer_mock: bool = False, mock_wire_mode: ConnectionMode = "usb"
 ) -> ControllerTransport:
     from dualsense_bridge.transport import open_transport as _impl
     return _impl(prefer_mock=prefer_mock, mock_wire_mode=mock_wire_mode)
-
-
 def enumerate_dualsense_hid_devices() -> list[DeviceInfo]:
     from dualsense_bridge.transport import enumerate_dualsense_hid_devices as _impl
     return _impl()
-
-
 def enumerate_wasapi_render_endpoints() -> list[WasapiEndpointDescriptor]:
     from dualsense_bridge.audio.wasapi_com import enumerate_wasapi_render_endpoints as _impl
     return _impl()
-
-
 def enumerate_winmm_audio_devices() -> list[AudioEndpointInfo]:
     from dualsense_bridge.audio.playback import enumerate_winmm_audio_devices as _impl
     return _impl()
-
-
 def _scrub_pii(text: str) -> str:
     from dualsense_bridge.doctor._scrub import scrub_pii_text
     return scrub_pii_text(text)
-
-
 def _scrub_diag(value: Any) -> Any:
     from dualsense_bridge.doctor._scrub import scrub_diag_value
     return scrub_diag_value(value)
-
-
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _TRUTHY_ENV_VALUES
 
@@ -171,7 +149,7 @@ def _validate_serve_endpoint(host: str, port: int, udp_port: int, dsu_port: int 
 def _maybe_pause_before_exit(error_message: str = "") -> None:
     from dualsense_bridge._cli_runtime import notify_double_click_failure
     notify_double_click_failure(
-        error_message or "DualSense Bridge failed to start.",
+        error_message or "DS5SenseLink failed to start.",
         no_pause=_env_flag(_ENV_NO_PAUSE), frozen=is_frozen(), err_fn=_err,
     )
 
@@ -189,9 +167,10 @@ def _resolve_bound_port(site: web.TCPSite, requested_port: int) -> int:
 
 
 def _verify_bound_sockets(site: web.TCPSite, requested_port: int) -> int:
-    """Verify every bound socket is loopback-only and never lands on reserved port 3240."""
+    """Verify every bound socket is loopback-only, uniform-port, and never port 3240."""
     import ipaddress
 
+    bound_ports: set[int] = set()
     for sock in getattr(getattr(site, "_server", None), "sockets", None) or ():
         sn: object = sock.getsockname()
         if not isinstance(sn, tuple) or len(sn) < 2:
@@ -205,8 +184,14 @@ def _verify_bound_sockets(site: web.TCPSite, requested_port: int) -> int:
             addr = addr.ipv4_mapped
         if not addr.is_loopback:
             raise _HostValidationError(f"Refusing non-loopback bound address {raw_ip!r}.")
-        if isinstance(sn[1], int) and sn[1] == RUDESKTOP_DEFAULT_PORT:
-            raise _PortValidationError(f"Bound TCP port {RUDESKTOP_DEFAULT_PORT} is reserved.")
+        if isinstance(sn[1], int):
+            if sn[1] == RUDESKTOP_DEFAULT_PORT:
+                raise _PortValidationError(f"Bound TCP port {RUDESKTOP_DEFAULT_PORT} is reserved.")
+            bound_ports.add(sn[1])
+    if len(bound_ports) > 1:
+        raise _PortValidationError(
+            f"Dual-stack socket bound mismatched ports: {sorted(bound_ports)}"
+        )
     return _resolve_bound_port(site, requested_port)
 
 
@@ -233,42 +218,39 @@ def _build_engine(
     return DualSenseWorkbenchEngine(transport, explicit_mock=explicit_mock)
 
 
-def _cmd_doctor(as_json: bool, *, as_markdown: bool = False) -> int:
+def _cmd_doctor(as_json: bool, *, as_markdown: bool = False, as_bundle: bool = False) -> int:
     import json
-
     try:
         report = run_diagnostics()
     except Exception as exc:
         err = _scrub_pii(str(exc))
-        if as_json:
+        if as_json or as_bundle:
             doc = {"error": err, "has_errors": True, "error_count": 1, "warning_count": 0}
             _safe_print(json.dumps({**doc, "items": []}, indent=2, ensure_ascii=True))
         else:
             _err(f"ERROR: Doctor failed: {err}")
         return 1
+    if as_bundle:
+        from dualsense_bridge.doctor.diag_logging import format_doctor_support_bundle_json
+        _safe_print(format_doctor_support_bundle_json(report, app_version=__version__))
+        return 1 if report.has_errors else 0
     if as_markdown:
         from dualsense_bridge._cli_runtime import format_doctor_markdown_bundle
-        bundle = format_doctor_markdown_bundle(report, app_version=__version__)
-        _safe_print(str(bundle.get("markdown", "")).rstrip("\n"))
+        _safe_print(str(format_doctor_markdown_bundle(
+            report, app_version=__version__).get("markdown", "")).rstrip("\n"))
         return 1 if report.has_errors else 0
     if as_json:
         _safe_print(json.dumps(report.to_dict(), indent=2, ensure_ascii=True))
         return 1 if report.has_errors else 0
-    _safe_print(
-        f"DualSense Bridge Doctor | Windows Build {report.os_build} | "
-        f"Recommended USB/IP port: {report.recommended_usbip_port}\n{'-' * 78}"
-    )
+    _safe_print(f"DS5SenseLink Doctor | Windows Build {report.os_build} | "
+                f"Recommended USB/IP port: {report.recommended_usbip_port}\n{'-' * 78}")
     for item in report.items:
-        _safe_print(
-            f"[{item.level.upper().ljust(5)}] {_scrub_pii(item.title)} ({item.code})\n"
-            f"        {_scrub_pii(item.summary)}"
-        )
+        _safe_print(f"[{item.level.upper().ljust(5)}] {_scrub_pii(item.title)} ({item.code})\n"
+                    f"        {_scrub_pii(item.summary)}")
         if item.recommendation:
             _safe_print(f"        -> {_scrub_pii(item.recommendation)}")
     _safe_print(f"{'-' * 78}\nWarnings: {report.warning_count} | Errors: {report.error_count}")
     return 1 if report.has_errors else 0
-
-
 def _clean_cli_text(text: str) -> str:
     from dualsense_bridge._cli_runtime import clean_cli_text
     return clean_cli_text(text)
@@ -287,19 +269,16 @@ def _print_probe_audio() -> None:
     try:
         wasapi_render: list[WasapiEndpointDescriptor] | None = enumerate_wasapi_render_endpoints()
     except (OSError, RuntimeError) as exc:
-        msg = _scrub_pii(str(exc))
-        _err(f"WARNING: WASAPI render unavailable ({msg}); falling back to winmm.")
+        _err(f"WARNING: WASAPI render unavailable ({_scrub_pii(str(exc))}); falling back to winmm.")
         wasapi_render = None
     if wasapi_render is not None:
         ds_w = [ep for ep in wasapi_render if ep.is_dualsense]
-        _safe_print(
-            f"DualSense WASAPI Render endpoints (VID/PID verified): {len(ds_w)} "
-            f"(total render: {len(wasapi_render)})"
-        )
+        _safe_print(f"DualSense WASAPI Render endpoints (VID/PID verified): {len(ds_w)} "
+                    f"(total render: {len(wasapi_render)})")
         for ep in ds_w:
-            safe_name = _clean_cli_text(ep.friendly_name or "Unnamed WASAPI Endpoint")
-            safe_inst = _format_safe_wasapi_instance(ep.instance_id)
-            _safe_print(f"  - [wasapi-render] {safe_name} (instance={safe_inst})")
+            nm, inst = _clean_cli_text(ep.friendly_name or "Unnamed WASAPI Endpoint"), (
+                _format_safe_wasapi_instance(ep.instance_id))
+            _safe_print(f"  - [wasapi-render] {nm} (instance={inst})")
     try:
         audio = enumerate_winmm_audio_devices()
     except OSError as exc:
@@ -308,10 +287,8 @@ def _print_probe_audio() -> None:
     ds_a = [aep for aep in audio if aep.is_dualsense]
     _safe_print(f"DualSense Audio endpoints found: {len(ds_a)} (total system audio: {len(audio)})")
     for aep in ds_a:
-        safe_name = _clean_cli_text(aep.name)
-        _safe_print(f"  - [{aep.direction}] #{aep.device_id}: {safe_name} ({aep.channels} ch)")
-
-
+        nm = _clean_cli_text(aep.name)
+        _safe_print(f"  - [{aep.direction}] #{aep.device_id}: {nm} ({aep.channels} ch)")
 def _cmd_probe_hid() -> int:
     try:
         devices = enumerate_dualsense_hid_devices()
@@ -390,7 +367,7 @@ def _announce_server_ready(
     url = _format_http_url(host, bound_port)
     safe_prod = _clean_cli_text(product_name)
     _safe_print(
-        f"DualSense Bridge Workbench running at {url} ({safe_prod})\nPress Ctrl+C to stop.",
+        f"DS5SenseLink Workbench running at {url} ({safe_prod})\nPress Ctrl+C to stop.",
         flush=True,
     )
     if open_browser and bound_port > 0:
@@ -412,8 +389,6 @@ async def _start_dsu_udp(engine: DualSenseWorkbenchEngine, dsu_port: int) -> boo
         return False
     _safe_print(f"DSU Motion UDP Server listening on udp://127.0.0.1:{status['port']}", flush=True)
     return True
-
-
 def _build_tray_state(engine: DualSenseWorkbenchEngine) -> TrayState:
     from dualsense_bridge._cli_runtime import build_tray_state
     return build_tray_state(engine)
@@ -432,10 +407,12 @@ def _make_tray_callbacks(
 async def _start_tray_controller(
     engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop, *, backend: TrayBackend | None = None,
+    own_dsx_port: int | None = None, catalog_games: Sequence[Any] | None = None,
 ) -> _TrayBundle:
     from dualsense_bridge._cli_runtime import start_tray_controller
     return await start_tray_controller(
-        engine, url, shutdown_event, loop, open_url=_open_browser_url, backend=backend)
+        engine, url, shutdown_event, loop, open_url=_open_browser_url, backend=backend,
+        own_dsx_port=own_dsx_port, catalog_games=catalog_games)
 async def _cancel_tasks_deferred(
     tasks: Sequence[asyncio.Task[Any]], cancelled: asyncio.CancelledError | None
 ) -> asyncio.CancelledError | None:
@@ -452,7 +429,8 @@ async def _teardown_serve(
         runner, dsx, engine, transport, tray_task=tray_task, tray=tray,
         tray_bg_tasks=tray_bg_tasks, power_watcher=power_watcher)
 async def _setup_serve_runtime(
-    *, prefer_mock: bool, wire_mode: ConnectionMode, udp_port: int, dsu_port: int
+    *, prefer_mock: bool, wire_mode: ConnectionMode, udp_port: int, dsu_port: int,
+    on_shutdown_request: Any = None,
 ) -> tuple[
     ControllerTransport | None, DualSenseWorkbenchEngine | None,
     DsxUdpServer | None, web.AppRunner | None,
@@ -460,7 +438,6 @@ async def _setup_serve_runtime(
     from aiohttp import web
 
     from dualsense_bridge.web.server import create_web_app
-
     transport = engine = dsx = runner = None
     try:
         transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
@@ -468,37 +445,58 @@ async def _setup_serve_runtime(
         await engine.start(poll_hz=25.0)
         dsx = await _start_dsx_udp(engine, udp_port)
         await _start_dsu_udp(engine, dsu_port)
-        runner = web.AppRunner(create_web_app(engine, dsx))
+        runner = web.AppRunner(
+            create_web_app(engine, dsx, on_shutdown_request=on_shutdown_request))
         await runner.setup()
     except BaseException:
         await _teardown_serve(runner, dsx, engine, transport)
         raise
     return transport, engine, dsx, runner
+async def _start_serve_sites(runner: web.AppRunner, host: str, port: int) -> int:
+    from aiohttp import web
+    if host == "localhost" and port == 0:
+        v4_site = web.TCPSite(runner, host="127.0.0.1", port=0)
+        await v4_site.start()
+        bound = _verify_bound_sockets(v4_site, 0)
+        with contextlib.suppress(OSError):
+            v6_site = web.TCPSite(runner, host="::1", port=bound)
+            await v6_site.start()
+            _verify_bound_sockets(v6_site, bound)
+        return bound
+    site = web.TCPSite(runner, host=host, port=port)
+    await site.start()
+    return _verify_bound_sockets(site, port)
+def _format_controller_banner_label(engine: DualSenseWorkbenchEngine) -> str:
+    if engine.is_mock and not getattr(engine, "_explicit_mock", False):
+        return "Standby - waiting for DualSense"
+    raw = _public_device_dict(engine._transport.device_info).get("product_name") or "DualSense"
+    return _clean_cli_text(str(raw))
 async def _bind_serve_site(
     runner: web.AppRunner, transport: ControllerTransport, engine: DualSenseWorkbenchEngine,
     *, host: str, port: int, open_browser: bool, enable_tray: bool,
     shutdown_event: asyncio.Event, tray_backend: TrayBackend | None,
+    own_dsx_port: int | None = None,
 ) -> tuple[bool, Any, _TrayBundle]:
     import asyncio
 
-    from aiohttp import web
-
     from dualsense_bridge import _cli_runtime as _rt
-
-    site = web.TCPSite(runner, host=host, port=port)
-    await site.start()
+    from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
+    _ = transport
+    bound = await _start_serve_sites(runner, host, port)
     wrote_rt, pw = False, None
     try:
-        bound = _verify_bound_sockets(site, port)
         wrote_rt = port != 0 and _rt.write_runtime_state(host, bound) is not None
         pw = _rt.start_power_events_watcher(engine)
-        raw_p = _public_device_dict(transport.device_info).get("product_name") or "DualSense"
         url = _announce_server_ready(
-            host, bound, _clean_cli_text(str(raw_p)), open_browser=open_browser)
+            host, bound, _format_controller_banner_label(engine), open_browser=open_browser)
         tb: _TrayBundle = (None, None, set())
         if enable_tray:
+            app_obj = getattr(runner, "app", None)
+            cat_mgr = app_obj.get(APP_CATALOG_MANAGER_KEY) if app_obj is not None else None
+            cat_games = cat_mgr.games if cat_mgr is not None else engine.game_catalog
             tb = await _start_tray_controller(
-                engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend)
+                engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend,
+                own_dsx_port=own_dsx_port, catalog_games=cat_games)
         return wrote_rt, pw, tb
     except BaseException as exc:
         _rt.cleanup_partial_bind_state(pw, wrote_rt)
@@ -513,33 +511,38 @@ async def _run_serve(
     import asyncio
 
     from dualsense_bridge import _cli_runtime as _rt
-
+    from dualsense_bridge.doctor.diag_logging import install_asyncio_exception_handler
     _validate_serve_endpoint(host, port, udp_port, dsu_port)
     mutex, handed_off = _rt.acquire_serve_mutex(
         host, port, open_browser=open_browser, open_url=_open_browser_url)
     if handed_off:
         return
     if mutex is not None and mutex.already_running:
-        raise _ServeStartupError(f"Another DualSense Bridge instance is already running ({port})")
+        raise _ServeStartupError(f"Another DS5SenseLink instance is already running ({port})")
     transport = engine = dsx = runner = pw = None
     tb: _TrayBundle = (None, None, set())
-    shutdown_event, wrote_rt = asyncio.Event(), False
+    shutdown_event, wrote_rt, loop = asyncio.Event(), False, asyncio.get_running_loop()
+    install_asyncio_exception_handler(loop)
+    restore_signals = _rt.install_graceful_shutdown_hooks(loop, shutdown_event)
     try:
         try:
             transport, engine, dsx, runner = await _setup_serve_runtime(
-                prefer_mock=prefer_mock, wire_mode=wire_mode, udp_port=udp_port, dsu_port=dsu_port)
+                prefer_mock=prefer_mock, wire_mode=wire_mode, udp_port=udp_port,
+                dsu_port=dsu_port, on_shutdown_request=shutdown_event.set)
         except OSError as exc:
             raise _ServeStartupError(_scrub_pii(str(exc))) from exc
         if runner is None or transport is None or engine is None:
             return
         wrote_rt, pw, tb = await _bind_serve_site(
             runner, transport, engine, host=host, port=port, open_browser=open_browser,
-            enable_tray=enable_tray, shutdown_event=shutdown_event, tray_backend=tray_backend)
+            enable_tray=enable_tray, shutdown_event=shutdown_event, tray_backend=tray_backend,
+            own_dsx_port=(dsx.bound_port if dsx is not None and dsx.is_running else None))
         await shutdown_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
         try:
+            restore_signals()
             shutdown_event.set()
             if wrote_rt:
                 _rt.remove_runtime_state()
@@ -562,15 +565,20 @@ def _add_serve_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     p.add_argument("--tray", action="store_true", help="Enable Windows system tray icon and menu")
     p.add_argument("--minimized", action="store_true", help="Start minimized to tray")
     p.add_argument("--dsu-port", type=int, default=0, help="DSU motion UDP port (0=off)")
+    p.add_argument("--debug-log", action="store_true", default=argparse.SUPPRESS,
+                   help="Write DEBUG diagnostic logs to user_data_dir()/logs/bridge.log")
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="dualsense-bridge",
-        description="MIT DualSense PC Software Adapter, Trigger Lab, Audio/Haptics & DSX Workbench")
+        prog="ds5-senselink",
+        description="DS5SenseLink — MIT DualSense PC Adapter, Trigger Lab, Haptics & DSX Workbench")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--debug-log", action="store_true",
+                        help="Enable DEBUG diagnostic logging into user_data_dir()/logs/bridge.log")
     sub = parser.add_subparsers(dest="command", required=True)
     p_doc = sub.add_parser("doctor", help="Run read-only Windows environment diagnostics")
     p_doc.add_argument("--json", action="store_true", help="Output JSON report")
     p_doc.add_argument("--markdown", action="store_true", help="Output Zero-PII Markdown report")
+    p_doc.add_argument("--bundle", action="store_true", help="Output Zero-PII Support Bundle JSON")
     sub.add_parser("probe-hid", help="List connected Sony DualSense HID and audio endpoints")
     p_trig = sub.add_parser("trigger-test", help="Encode and send a safe trigger preset")
     p_trig.add_argument("--preset", default="heavy_rifle", help="Preset name from TRIGGER_PRESETS")
@@ -600,12 +608,10 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
     if as_json:
         _safe_print(json.dumps(safe_status, indent=2, ensure_ascii=True))
     else:
-        _safe_print(
-            f"Catalogs synced: {safe_status['games_total']} games (+{safe_status['games_user']} "
-            f"custom), {safe_status['mods_total']} mods (+{safe_status['mods_user']} custom).")
+        _safe_print(f"Catalogs synced: {safe_status['games_total']} games "
+                    f"(+{safe_status['games_user']} custom), {safe_status['mods_total']} mods "
+                    f"(+{safe_status['mods_user']} custom).")
     return 0
-
-
 def _report_serve_error(exc: Exception, args: argparse.Namespace) -> tuple[int, str]:
     if isinstance(exc, ModuleNotFoundError):
         pkg = _scrub_pii(exc.name or "required dependency")
@@ -614,36 +620,31 @@ def _report_serve_error(exc: Exception, args: argparse.Namespace) -> tuple[int, 
     if isinstance(exc, _HostValidationError):
         code, text = 2, f"ERROR: {msg}\nHint: Use --host 127.0.0.1 (loopback only)."
     elif isinstance(exc, _PortValidationError):
-        code = 2
-        text = f"ERROR: {msg}\nHint: Use port 0 or 1..65535 (not reserved USB/IP port 3240)."
+        code, text = 2, f"ERROR: {msg}\nHint: Use port 0 or 1..65535 (not reserved USB/IP 3240)."
     elif isinstance(exc, ValueError):
         code, text = 2, f"ERROR: {msg}"
     elif isinstance(exc, OSError):
         alt, url = _suggest_alt_port(args.port), _format_http_url(args.host, args.port)
-        code, text = 1, (
-            f"ERROR: Could not bind Web UI on {url}: {msg}\n"
-            f"Hint: Port {args.port} may already be in use. Retry with --port {alt}."
-        )
+        code, text = 1, (f"ERROR: Could not bind Web UI on {url}: {msg}\n"
+                         f"Hint: Port {args.port} may already be in use. Retry with --port {alt}.")
     else:
-        code, text = 1, f"ERROR: DualSense Bridge failed to start: {msg}"
+        code, text = 1, f"ERROR: DS5SenseLink failed to start: {msg}"
     _err(text)
     return code, text
-
-
 def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) -> int:
     minimized = bool(getattr(args, "minimized", False))
     enable_tray = bool(getattr(args, "tray", False)) or minimized
     open_browser = not minimized and not bool(args.no_browser) and not _env_flag(_ENV_NO_BROWSER)
     prefer_mock = bool(args.mock) or _env_flag(_ENV_MOCK)
-    dsu_port = getattr(args, "dsu_port", 0)
-    exit_code, err_msg = 0, ""
+    dsu_port, exit_code, err_msg = getattr(args, "dsu_port", 0), 0, ""
     try:
         _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port)
-        _get_asyncio().run(_run_serve(
-            host=args.host, port=args.port, udp_port=args.udp_port, prefer_mock=prefer_mock,
-            wire_mode=args.wire_mode, open_browser=open_browser, dsu_port=dsu_port,
-            enable_tray=enable_tray,
-        ))
+        from dualsense_bridge.doctor.diag_logging import diagnostic_logging_session
+        with diagnostic_logging_session(debug_log=bool(getattr(args, "debug_log", False))):
+            _get_asyncio().run(_run_serve(
+                host=args.host, port=args.port, udp_port=args.udp_port, prefer_mock=prefer_mock,
+                wire_mode=args.wire_mode, open_browser=open_browser, dsu_port=dsu_port,
+                enable_tray=enable_tray))
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
@@ -656,8 +657,6 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     if exit_code != 0 and pause_on_error:
         _maybe_pause_before_exit(err_msg)
     return exit_code
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     if is_frozen():
         import multiprocessing
@@ -667,15 +666,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if is_frozen() and not double_clicked:
             from dualsense_bridge._cli_runtime import attach_parent_console_if_cli
             attach_parent_console_if_cli(argv, double_clicked=double_clicked, _frozen=True)
+        from dualsense_bridge._cli_runtime import configure_cli_utf8_streams
+        configure_cli_utf8_streams()
         args = build_parser().parse_args(effective_argv)
         if args.command == "serve":
             return _run_serve_cli(args, pause_on_error=double_clicked)
         if args.command == "doctor":
-            return _cmd_doctor(as_json=bool(args.json), as_markdown=bool(args.markdown))
+            return _cmd_doctor(as_json=bool(args.json), as_markdown=bool(args.markdown),
+                               as_bundle=bool(getattr(args, "bundle", False)))
         if args.command == "probe-hid":
             return _cmd_probe_hid()
         if args.command == "trigger-test":
-            return _cmd_trigger_test(args.preset, args.side, prefer_mock=bool(args.mock))
+            return _cmd_trigger_test(
+                args.preset, args.side, prefer_mock=bool(args.mock) or _env_flag(_ENV_MOCK))
         if args.command == "sync-catalogs":
             return _cmd_sync_catalogs(as_json=bool(args.json))
         if args.command == "autostart":

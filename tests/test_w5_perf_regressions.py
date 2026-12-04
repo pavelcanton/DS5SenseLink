@@ -597,12 +597,12 @@ def test_w5_perf09_iaudioclient3_opt_in_release_and_three_tier_fallback(
     ren1.close()
     assert not st1["events"] and all(o.refcount == 0 for o in st1["objs"])
 
-    # Tier 2: IAudioClient3 init fails -> fallback to IAudioClient(EVENTCALLBACK), cap 480f
+    # Tier 2: IAudioClient3 init fails -> fallback to IAudioClient(EVENTCALLBACK), ~20ms SR cap
     ren2, st2 = _run_scenario(ac3_mode="fail", ev_init_ok=True)
     assert ren2.event_driven is True and ren2.period_frames == 0
     assert st2["flags"] == [wc.AUDCLNT_STREAMFLAGS_EVENTCALLBACK]
-    wrote2 = ren2.write_frames([(0.0, 0.0)] * 600, [(0.1, -0.1)] * 600)
-    assert wrote2 == 480
+    wrote2 = ren2.write_frames([(0.0, 0.0)] * 1200, [(0.1, -0.1)] * 1200)
+    assert wrote2 == 960
     ren2.close()
     assert not st2["events"] and all(o.refcount == 0 for o in st2["objs"])
 

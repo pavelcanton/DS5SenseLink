@@ -536,7 +536,8 @@ def test_r2_dsu_peer_firewall_port_3240_self_reflection_multicast_trailing_garba
     )
     for raw_bad in bad_frames:
         assert srv._handle_datagram(raw_bad, ("127.0.0.1", 41234)) == []
-    assert srv.get_status()["bad_crc_dropped"] == len(bad_frames)
+    assert srv.get_status()["malformed_dropped"] == len(bad_frames)
+    assert srv.get_status()["bad_crc_dropped"] == 0
     dup_replies = srv._handle_datagram(
         _enc_dsuc(DSU_MSG_PORTS_INFO, struct.pack("<i4B", 4, 0, 0, 0, 0)), ("127.0.0.1", 41234)
     )
@@ -653,7 +654,8 @@ def test_r2_dsu_disconnect_neutral_pad_timestamp_monotonicity_and_f32_subnormals
     ) == 1
     assert srv.push_input_state(InputState(sensor_timestamp=1_000), calibration=cal) == 1
     assert srv.push_input_state(InputState(sensor_timestamp=500), calibration=cal) == 1
-    assert srv.push_input_state(InputState(sensor_timestamp=800), calibration=cal) == 1
+    assert srv.push_input_state(InputState(sensor_timestamp=1_300), calibration=cal) == 1
+    assert srv.push_input_state(InputState(sensor_timestamp=0xFFFFFD00), connected=False) == 1
     assert srv.push_input_state(InputState(sensor_timestamp=0xFFFFFD00), connected=True) == 1
     assert srv.push_input_state(InputState(sensor_timestamp=0x00000300), connected=True) == 1
 
@@ -668,7 +670,7 @@ def test_r2_dsu_disconnect_neutral_pad_timestamp_monotonicity_and_f32_subnormals
     ts_list = [struct.unpack_from("<Q", b, 48)[0] for b in bodies]
     assert all(ts_list[i] <= ts_list[i + 1] for i in range(len(ts_list) - 1))
     assert ts_list[1] == ts_list[0] and ts_list[2] == ts_list[0] and ts_list[3] == ts_list[0]
-    assert ts_list[4] == ts_list[3] + 100 and ts_list[6] == ts_list[5] + 512
+    assert ts_list[4] == ts_list[3] + 100 and ts_list[7] == ts_list[6] + 512
 
     # Adversarial float32 subnormal / -0.0 / NaN / Inf / 1e300 calibration values
     for bad_f in (math.nan, math.inf, -math.inf, 1e300, -1e300, -1e-46, -1e-40, -0.0):
@@ -1067,7 +1069,7 @@ def test_r2_multi_source_is_race_on_flapping_precedence_callback_survival_and_st
                 assert cmd.lightbar_rgb == (0, 112, 243)
                 assert usb[11] == TriggerOpcode.OFF and usb[12:22] == bytes(10)
                 assert usb[22] == TriggerOpcode.OFF and usb[23:33] == bytes(10)
-                assert (usb[1] & 0x03) == 0x03 and (usb[39] & 0x04) == 0x04
+                assert (usb[1] & 0x03) == 0x00 and (usb[39] & 0x04) == 0x00
                 assert bt[13] == TriggerOpcode.OFF and bt[24] == TriggerOpcode.OFF
 
     # (ii) & (iii) Same-tick live Forza + idle CM + paused F1/AC, & 60Hz paused Forza + live AC

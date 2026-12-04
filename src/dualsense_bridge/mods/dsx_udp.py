@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+from dualsense_bridge.doctor._fs_primitives import scrub_windows_paths
 from dualsense_bridge.mods._dsx_codec import (
     FORBIDDEN_DSX_UDP_PORT,
     MAX_BASE64_AUDIO_CHARS,
@@ -49,12 +50,14 @@ from dualsense_bridge.mods._dsx_codec import (
 from dualsense_bridge.mods._dsx_transport import (
     _close_raw_socket,
     _consume_done_task_exception,
+    _CrossLoopGate,
     _DsxDatagramProtocol,
     _is_transport_live,
-    bind_loopback_datagram,
     teardown_transport,
 )
-from dualsense_bridge.mods._fs_safe import scrub_windows_paths
+from dualsense_bridge.mods._dsx_transport import (
+    bind_loopback_datagram as bind_loopback_datagram,
+)
 
 if TYPE_CHECKING:
     from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
@@ -90,8 +93,8 @@ class DsxUdpServer:
         self._ttl_seconds = _validate_ttl_seconds(ttl_seconds)
         self._max_pps, self._burst_cap = _validate_rate_limit(max_packets_per_sec, burst_capacity)
         self._state_lock, self._audio_sync_lock = threading.Lock(), threading.Lock()
-        self._lifecycle_lock: asyncio.Lock | None = None
-        self._lifecycle_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._lifecycle = _CrossLoopGate(self._state_lock)
+        self._lifecycle_gen: int = 0
         self._transport: asyncio.DatagramTransport | None = None
         self._protocol: _DsxDatagramProtocol | None = None
         self._bound_port: int | None = None
@@ -139,38 +142,25 @@ class DsxUdpServer:
     def _on_transport_closed(self, transport: asyncio.DatagramTransport | None) -> None:
         with self._state_lock:
             if transport is not None and self._transport is transport:
-                self._transport = None
-                self._protocol = None
-                self._bound_port = None
-
-    def _get_lifecycle_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        with self._state_lock:
-            if self._lifecycle_lock is None or self._lifecycle_lock_loop is not loop:
-                self._lifecycle_lock, self._lifecycle_lock_loop = asyncio.Lock(), loop
-            return self._lifecycle_lock
+                self._transport = self._protocol = self._bound_port = None
 
     async def _teardown_transport(
-        self,
-        transport: asyncio.DatagramTransport | None,
-        protocol: _DsxDatagramProtocol | None,
-        owner_loop: asyncio.AbstractEventLoop | None,
-        running_loop: asyncio.AbstractEventLoop,
+        self, transport: asyncio.DatagramTransport | None, protocol: _DsxDatagramProtocol | None,
+        owner_loop: asyncio.AbstractEventLoop | None, running_loop: asyncio.AbstractEventLoop,
     ) -> None:
         await teardown_transport(
-            transport,
-            protocol,
-            owner_loop,
-            running_loop,
-            timeout_s=_TRANSPORT_CLOSE_TIMEOUT_S,
-        )
+            transport, protocol, owner_loop, running_loop, timeout_s=_TRANSPORT_CLOSE_TIMEOUT_S)
+
+    def _is_audio_task_live_locked(self, target_loop: asyncio.AbstractEventLoop) -> bool:
+        task = self._audio_worker_task
+        if task is None or task.done():
+            return False
+        t_loop = task.get_loop()
+        return t_loop is target_loop and not t_loop.is_closed()
 
     async def start(self) -> int:
-        async with self._get_lifecycle_lock():
+        async with self._lifecycle.gate():
             loop = asyncio.get_running_loop()
-            stale_transport: asyncio.DatagramTransport | None = None
-            stale_protocol: _DsxDatagramProtocol | None = None
-            stale_loop: asyncio.AbstractEventLoop | None = None
             with self._state_lock:
                 if (
                     _is_transport_live(self._transport, self._loop)
@@ -179,25 +169,34 @@ class DsxUdpServer:
                 ):
                     self._stopping = False
                     return self._bound_port
-                stale_transport = self._transport
-                stale_protocol = self._protocol
-                stale_loop = self._loop
-                self._transport = None
-                self._protocol = None
-                self._bound_port = None
-                self._loop = None
+                self._lifecycle_gen += 1
+                start_gen = self._lifecycle_gen
+                stale_transport, stale_protocol, stale_loop = (
+                    self._transport, self._protocol, self._loop,
+                )
+                self._transport = self._protocol = self._bound_port = self._loop = None
+                if not self._is_audio_task_live_locked(loop):
+                    self._audio_worker_task = None
                 self._stopping = False
             if stale_transport is not None:
+                if stale_protocol is not None:
+                    stale_protocol.deactivate()
                 await self._teardown_transport(stale_transport, stale_protocol, stale_loop, loop)
             transport, protocol, bound_port = await bind_loopback_datagram(
                 loop, self._host, self._port, lambda: _DsxDatagramProtocol(self, active=False)
             )
+            aborted = False
             with self._state_lock:
-                self._transport = transport
-                self._protocol = protocol
-                self._bound_port = bound_port
-                self._loop = loop
-            protocol.activate()
+                if self._lifecycle_gen != start_gen:
+                    aborted = True
+                else:
+                    self._transport, self._protocol = transport, protocol
+                    self._bound_port, self._loop = bound_port, loop
+            if aborted:
+                protocol.deactivate()
+                await self._teardown_transport(transport, protocol, loop, loop)
+                return 0
+            protocol.activate(bound_port=bound_port)
             return bound_port
 
     async def _cancel_audio_worker(self) -> None:
@@ -213,8 +212,9 @@ class DsxUdpServer:
             task.add_done_callback(_consume_done_task_exception)
             task_loop = task.get_loop()
             if task_loop is not running_loop:
-                with contextlib.suppress(RuntimeError):
-                    task_loop.call_soon_threadsafe(task.cancel)
+                if not task_loop.is_closed():
+                    with contextlib.suppress(RuntimeError):
+                        task_loop.call_soon_threadsafe(task.cancel)
                 return
             task.cancel()
             try:
@@ -225,17 +225,20 @@ class DsxUdpServer:
                     raise
 
     async def stop(self) -> None:
-        async with self._get_lifecycle_lock():
+        with self._state_lock:
+            self._lifecycle_gen += 1
+            self._stopping = True
+            if self._protocol is not None:
+                self._protocol.deactivate()
+        async with self._lifecycle.gate():
             running_loop = asyncio.get_running_loop()
             with self._state_lock:
                 self._stopping = True
                 self._pending_audio_b64 = None
-                transport = self._transport
-                protocol = self._protocol
-                owner_loop = self._loop
-                self._transport = None
-                self._protocol = None
-                self._bound_port = None
+                transport, protocol, owner_loop = self._transport, self._protocol, self._loop
+                if protocol is not None:
+                    protocol.deactivate()
+                self._transport = self._protocol = self._bound_port = None
             try:
                 try:
                     await self._teardown_transport(transport, protocol, owner_loop, running_loop)
@@ -252,13 +255,14 @@ class DsxUdpServer:
         with self._state_lock:
             if self._stopping or self._pending_audio_b64 is None:
                 return
-            if self._audio_worker_task is not None and not self._audio_worker_task.done():
-                return
             loop = self._loop
-            if loop is not None and loop.is_running():
-                task = loop.create_task(self._drain_base64_audio_worker())
-                task.add_done_callback(_consume_done_task_exception)
-                self._audio_worker_task = task
+            if loop is None or loop.is_closed() or not loop.is_running():
+                return
+            if self._is_audio_task_live_locked(loop):
+                return
+            task = loop.create_task(self._drain_base64_audio_worker())
+            task.add_done_callback(_consume_done_task_exception)
+            self._audio_worker_task = task
 
     def _enqueue_prevalidated_audio(self, payload: str) -> None:
         self._enqueue_base64_audio(payload, prevalidated=True)
@@ -277,11 +281,11 @@ class DsxUdpServer:
             srv_loop = self._loop
             if running_loop is not None and (srv_loop is None or running_loop is srv_loop):
                 self._pending_audio_b64 = compact
-                if self._audio_worker_task is None or self._audio_worker_task.done():
+                if not self._is_audio_task_live_locked(running_loop):
                     task = running_loop.create_task(self._drain_base64_audio_worker())
                     task.add_done_callback(_consume_done_task_exception)
                     self._audio_worker_task = task
-            elif srv_loop is not None and srv_loop.is_running():
+            elif srv_loop is not None and not srv_loop.is_closed() and srv_loop.is_running():
                 self._pending_audio_b64 = compact
                 try:
                     srv_loop.call_soon_threadsafe(self._ensure_audio_worker_on_loop)
@@ -370,48 +374,69 @@ class DsxUdpServer:
         except Exception as exc:
             _LOGGER.debug("DSX wiretap callback failed: %s", type(exc).__name__)
 
+    def _reject_datagram_locked(
+        self, now_ts: float, data: bytes, peer_label: str, err_msg: str, reason: str
+    ) -> tuple[str, str | None]:
+        self._packets_rejected += 1
+        self._recent_events.appendleft({
+            "ts": now_ts, "peer": peer_label, "bytes": len(data),
+            "applied": 0, "blocked_opcodes": 0, "errors": [err_msg],
+        })
+        notify_peer = (
+            peer_label if reason in ("non_loopback", "forbidden_port", "self_port") else None
+        )
+        return reason, notify_peer
+
     def _admit_datagram(
         self, data: bytes, addr: _UdpAddr, now_ts: float
     ) -> tuple[str | None, str | None]:
         with self._state_lock:
             self._packets_received += 1
             self._last_packet_ts = now_ts
+            if self._stopping:
+                self._packets_rejected += 1
+                return "stopping", None
             if not _is_loopback_peer(addr[0]):
-                self._packets_rejected += 1
-                peer_label = "<non-loopback>"
-                err_msg = "Rejected non-loopback DSX UDP peer: <non-loopback>"
-                self._recent_events.appendleft({
-                    "ts": now_ts, "peer": peer_label, "bytes": len(data),
-                    "applied": 0, "blocked_opcodes": 0, "errors": [err_msg],
-                })
-                return "non_loopback", peer_label
+                return self._reject_datagram_locked(
+                    now_ts, data, "<non-loopback>",
+                    "Rejected non-loopback DSX UDP peer: <non-loopback>", "non_loopback",
+                )
+            peer_port = addr[1] if len(addr) >= 2 and not isinstance(addr[1], bool) else None
+            if peer_port == FORBIDDEN_DSX_UDP_PORT:
+                return self._reject_datagram_locked(
+                    now_ts, data, _format_peer(addr),
+                    f"Rejected forbidden DSX UDP port {FORBIDDEN_DSX_UDP_PORT}", "forbidden_port",
+                )
             if (
-                len(addr) >= 2
-                and not isinstance(addr[1], bool)
-                and addr[1] == FORBIDDEN_DSX_UDP_PORT
+                peer_port is not None
+                and self._bound_port is not None
+                and peer_port == self._bound_port
             ):
-                self._packets_rejected += 1
-                peer_label = _format_peer(addr)
-                err_msg = f"Rejected forbidden DSX UDP port {FORBIDDEN_DSX_UDP_PORT}"
-                self._recent_events.appendleft({
-                    "ts": now_ts, "peer": peer_label, "bytes": len(data),
-                    "applied": 0, "blocked_opcodes": 0, "errors": [err_msg],
-                })
-                return "forbidden_port", peer_label
+                return self._reject_datagram_locked(
+                    now_ts, data, _format_peer(addr),
+                    f"Rejected self-port DSX UDP datagram on port {self._bound_port}", "self_port",
+                )
             if not self._consume_rate_limit_locked():
                 self._packets_rejected += 1
                 return "rate_limited", None
+            if len(data) > MAX_UDP_PACKET_BYTES:
+                return self._reject_datagram_locked(
+                    now_ts, data, _format_peer(addr),
+                    "Packet exceeds 64 KiB safety cap", "oversized",
+                )
             return None, None
 
     def _handle_rejected_datagram(
         self, reject_reason: str, addr: _UdpAddr, peer_label: str | None
     ) -> None:
-        if reject_reason == "non_loopback":
-            note = "non_loopback_rejected"
-        elif reject_reason == "forbidden_port":
-            note = "forbidden_port_3240"
-        else:
-            note = "rate_limited"
+        note_map = {
+            "non_loopback": "non_loopback_rejected",
+            "forbidden_port": "forbidden_port_3240",
+            "self_port": "self_port_rejected",
+            "stopping": "server_stopping",
+            "oversized": "oversized_packet",
+        }
+        note = note_map.get(reject_reason, "rate_limited")
         if not self._should_emit_shed_wiretap(note):
             return
         if reject_reason == "non_loopback":
@@ -421,7 +446,8 @@ class DsxUdpServer:
                 "Rejected forbidden DSX UDP port %d from %s", FORBIDDEN_DSX_UDP_PORT, peer_label
             )
         elif _LOGGER.isEnabledFor(logging.DEBUG):
-            _LOGGER.debug("Rate-limited DSX UDP datagram from %s", _format_peer(addr))
+            lbl = peer_label or _format_peer(addr)
+            _LOGGER.debug("Rejected DSX UDP datagram (%s) from %s", note, lbl)
         if (cb := self._get_active_wiretap_cb()) is not None:
             self._invoke_wiretap_cb(
                 cb, instruction_count=0, instruction_types=[], applied=0, errors=1, note=note

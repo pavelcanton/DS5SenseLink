@@ -36,6 +36,7 @@ FEATURE_REPORT_DS5_DONGLE_CONFIG_ID: int = 0xF7
 FEATURE_REPORT_DS5_DONGLE_VERSION_ID: int = 0xF8
 FEATURE_REPORT_DS5_DONGLE_TELEMETRY_ID: int = 0xF9
 
+BT_OUTPUT_STATE_ONLY_REPORT_ID: int = 0x31
 BT_OUTPUT_REPORT_SIZES: Mapping[int, int] = MappingProxyType(
     {
         0x31: 78,
@@ -135,13 +136,18 @@ class MuteControl(IntFlag):
     """Power-save / audio mute control bitmask for output common[9] (ValidFlag1.POWER_SAVE_MUTE)."""
 
     NONE = 0x00
+    TOUCH_POWER_SAVE = 0x01
+    MOTION_POWER_SAVE = 0x02
+    HAPTIC_POWER_SAVE = 0x04
+    AUDIO_POWER_SAVE = 0x08
+    # Non-conflicting legacy aliases for power-save bits 0, 1, 3
     TOUCH_MUTE = 0x01
     MOTION_MUTE = 0x02
-    HAPTIC_MUTE = 0x04
     AUDIO_MUTE = 0x08
     MIC_MUTE = 0x10
     SPEAKER_MUTE = 0x20
     HEADPHONE_MUTE = 0x40
+    HAPTIC_MUTE = 0x80
 
 
 class MuteLedMode(IntEnum):

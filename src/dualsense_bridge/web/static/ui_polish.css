@@ -163,12 +163,70 @@
     justify-content: space-between;
     gap: 0.6rem;
     margin-bottom: 0.85rem;
-    padding: 0.6rem 0.9rem;
+    padding: 0.52rem 0.88rem;
     border-radius: var(--rad-md);
     border: 1px solid rgba(196, 181, 253, 0.65);
     background: rgba(76, 29, 149, 0.24);
     color: #ede9fe;
     font-size: var(--fs-sm);
+  }
+  html[data-theme="light"] #pro-mock-exit-bar {
+    background: #f5f3ff;
+    border-color: #7c3aed;
+    color: #4c1d95;
+  }
+  [data-confirm-armed="true"] {
+    background-color: #991b1b;
+    background-image: linear-gradient(180deg, #b91c1c 0%, #991b1b 100%);
+    color: #ffffff;
+    border-color: #fca5a5;
+    box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.45);
+  }
+  html[data-theme="light"] [data-confirm-armed="true"] {
+    background-color: #991b1b;
+    background-image: none;
+    color: #ffffff;
+    border-color: #7f1d1d;
+    box-shadow: 0 0 0 2px rgba(185, 28, 28, 0.35);
+  }
+  .health-reset-bar {
+    margin-top: 0.75rem;
+    padding-top: 0.6rem;
+    border-top: 1px dashed var(--border-control);
+    display: flex;
+    justify-content: flex-end;
+  }
+  .hl-advice-list {
+    margin: 0.55rem 0 0;
+    padding-left: 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.24rem;
+    font-size: var(--fs-sm);
+    color: var(--text);
+  }
+  #easy-hash-recipe-banner {
+    max-width: 1120px;
+    margin: 0.7rem auto 0;
+  }
+  .dsb-preview-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    font-size: var(--fs-sm);
+  }
+  .dsb-preview-warn {
+    padding: 0.45rem 0.65rem;
+    border-radius: 8px;
+    border: 1px solid rgba(239, 68, 68, 0.65);
+    background: rgba(239, 68, 68, 0.14);
+    color: #fecaca;
+    font-weight: 600;
+  }
+  html[data-theme="light"] .dsb-preview-warn {
+    background: #fef2f2;
+    border-color: #dc2626;
+    color: #991b1b;
   }
 }
 

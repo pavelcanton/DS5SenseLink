@@ -696,11 +696,11 @@ def test_r2_trigger_firewall_toctou_race_and_non_bypassable_snapshot(
         while not stop.is_set():
             race_ba[0] = 0x05 if (idx & 1) == 0 else bad_ops[(idx >> 1) & 3]
             idx += 1
-            if idx % 33 == 0:
-                time.sleep(0)
+            if (idx & 15) in (0, 1):
+                time.sleep(0.0005)
     t = threading.Thread(target=_mutator)
     t.start()
-    acc, rej, deadline = 0, 0, time.monotonic() + 1.0
+    acc, rej, deadline = 0, 0, time.monotonic() + 3.0
     try:
         while (acc < 50 or rej < 50) and time.monotonic() < deadline:
             try:

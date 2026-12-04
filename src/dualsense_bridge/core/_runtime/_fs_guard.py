@@ -7,9 +7,13 @@ import json
 import os
 import pathlib
 import stat
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from typing import IO, Any
+
+_REPLACE_RETRY_DELAYS: tuple[float, ...] = (0.01, 0.02, 0.04, 0.06, 0.08, 0.10)
+_RETRYABLE_WINERRORS: frozenset[int] = frozenset({5, 32})
 
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
 _IO_REPARSE_TAG_NAME_SURROGATE: int = 0x20000000
@@ -205,14 +209,39 @@ def read_bounded_regular_text(
     errors: str = "strict",
 ) -> str:
     """Read a regular non-symlink/junction text file with a strict byte cap."""
+    is_utf8 = encoding.lower() in ("utf-8", "utf8", "utf-8-sig")
     if pathlib.Path.read_text is not _ORIG_PATH_READ_TEXT:
         _lstat_regular_bounded(path, max_bytes)
         text = path.read_text(encoding=encoding, errors=errors)
         if len(text.encode(encoding, errors=errors)) > max_bytes:
             raise ValueError(f"File {path.name!r} exceeds {max_bytes}-byte safety cap")
-        return text
+        return text[1:] if is_utf8 and text.startswith("\ufeff") else text
     raw = read_bounded_regular_bytes(path, max_bytes=max_bytes)
-    return raw.decode(encoding, errors=errors)
+    dec = "utf-8-sig" if encoding.lower() in ("utf-8", "utf8") else encoding
+    return raw.decode(dec, errors=errors)
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    winerr = getattr(exc, "winerror", None)
+    return isinstance(exc, PermissionError) or winerr in _RETRYABLE_WINERRORS
+
+
+def replace_with_retry(
+    src: os.PathLike[str],
+    dest: os.PathLike[str],
+    *,
+    replace_fn: Callable[[os.PathLike[str], os.PathLike[str]], object] = os.replace,
+) -> None:
+    """Replace dest with src using bounded Windows retry/backoff on WinError 32/5."""
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            replace_fn(src, dest)
+            return
+        except OSError as exc:
+            if not _is_retryable_replace_error(exc):
+                raise
+            time.sleep(delay)
+    replace_fn(src, dest)
 
 
 def atomic_write_bytes(
@@ -238,11 +267,8 @@ def atomic_write_bytes(
     refuse_symlink_or_reparse(dest, label="target file")
     tmp = dest.with_name(f".{dest.stem[:48]}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     )
     fd: int | None = None
     try:
@@ -254,7 +280,7 @@ def atomic_write_bytes(
             fh.flush()
             os.fsync(fh.fileno())
         refuse_symlink_or_reparse(dest, label="target file")
-        replace_fn(tmp, dest)
+        replace_with_retry(tmp, dest, replace_fn=replace_fn)
     except BaseException:
         if fd is not None:
             with contextlib.suppress(OSError):
@@ -262,6 +288,90 @@ def atomic_write_bytes(
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
+
+
+def _choose_corrupt_backup_path(path: pathlib.Path) -> pathlib.Path:
+    primary = path.with_name(f"{path.name}.corrupt.bak")
+    if not primary.exists() and not is_symlink_or_reparse(primary):
+        return primary
+    ts = int(time.time())
+    for seq in range(1, 100):
+        cand = path.with_name(f"{path.name}.corrupt.{ts}.{seq}.bak")
+        if not cand.exists() and not is_symlink_or_reparse(cand):
+            return cand
+    return path.with_name(f"{path.name}.corrupt.{ts}.{uuid.uuid4().hex[:8]}.bak")
+
+
+def backup_corrupt_file(path: pathlib.Path, *, max_bytes: int = 2_097_152) -> pathlib.Path | None:
+    """Preserve corrupt file bytes into a non-clobbering .corrupt.bak sibling safely."""
+    try:
+        if is_symlink_or_reparse(path) or not path.exists():
+            return None
+        raw = read_bounded_regular_bytes(path, max_bytes=max_bytes)
+        bak_path = _choose_corrupt_backup_path(path)
+        atomic_write_bytes(bak_path, raw)
+        return bak_path
+    except (OSError, ValueError):
+        return None
+
+
+def sweep_orphan_tmp_files(directory: pathlib.Path, *, max_age_s: float = 300.0) -> int:
+    """Safely remove stale orphan .*.tmp files in directory without following symlinks."""
+    if is_symlink_or_reparse(directory) or has_symlink_or_mount_ancestor(directory):
+        return 0
+    try:
+        if not directory.is_dir():
+            return 0
+        entries = list(directory.iterdir())
+    except OSError:
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_s))
+    removed = 0
+    for entry in entries:
+        name = entry.name
+        if not (name.startswith(".") and name.endswith(".tmp")):
+            continue
+        try:
+            if is_symlink_or_reparse(entry):
+                continue
+            st = os.lstat(entry)
+            if not stat.S_ISREG(st.st_mode) or st.st_mtime > cutoff:
+                continue
+            entry.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _has_ctrl_or_bidi(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if (
+            cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF
+            or cp in (0x061C, 0x200B, 0x200E, 0x200F, 0xFEFF)
+            or 0x2028 <= cp <= 0x202E or 0x2066 <= cp <= 0x2069
+        ):
+            return True
+    return False
+
+
+def is_safe_exe_basename(name: object) -> bool:
+    """Validate a Windows .exe basename allowing Unicode/Cyrillic letters safely."""
+    if not isinstance(name, str):
+        return False
+    if not (5 <= len(name) <= 132) or _has_ctrl_or_bidi(name):
+        return False
+    if name != name.strip() or not name.lower().endswith(".exe"):
+        return False
+    if any(bad in name for bad in ("/", "\\", ":", "..", "*", "?", '"', "<", ">", "|")):
+        return False
+    stem = name[:-4]
+    if not stem or not (stem[0].isalnum() or stem[0] == "_"):
+        return False
+    if not all(ch.isalnum() or ch in "._ -" for ch in stem):
+        return False
+    return not is_windows_reserved_name(name) and not is_windows_reserved_name(stem)
 
 
 def atomic_write_text(
@@ -299,9 +409,47 @@ def check_json_depth(value: Any, *, max_depth: int = 32) -> None:
 
 def loads_strict_json(raw_text: str, *, max_depth: int = 32) -> Any:
     """Parse JSON strictly rejecting NaN/Infinity, RecursionError, and excessive depth."""
+    text = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
     try:
-        parsed = json.loads(raw_text, parse_constant=reject_nonfinite_json_constant)
+        parsed = json.loads(text, parse_constant=reject_nonfinite_json_constant)
     except RecursionError as exc:
         raise ValueError(f"JSON exceeds maximum nesting depth of {max_depth}") from exc
     check_json_depth(parsed, max_depth=max_depth)
     return parsed
+
+
+def split_known_and_extra_fields(
+    raw: Mapping[str, Any],
+    known_keys: Collection[str],
+    *,
+    nested: Mapping[str, Collection[str]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split disk JSON mapping into known model fields and unknown forward-compat extras."""
+    known: dict[str, Any] = {}
+    extra: dict[str, Any] = {}
+    for key, val in raw.items():
+        if key not in known_keys:
+            extra[key] = val
+        elif nested and key in nested and isinstance(val, Mapping):
+            sub_k, sub_e = split_known_and_extra_fields(val, nested[key])
+            known[key] = sub_k
+            if sub_e:
+                extra[key] = sub_e
+        else:
+            known[key] = val
+    return known, extra
+
+
+def merge_preserved_extra(
+    dumped: dict[str, Any], extra: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Merge preserved forward-compat unknown keys into a dumped model dict safely."""
+    if not extra:
+        return dumped
+    out = dict(dumped)
+    for key, val in extra.items():
+        if key not in out:
+            out[key] = val
+        elif isinstance(out[key], dict) and isinstance(val, Mapping):
+            out[key] = merge_preserved_extra(out[key], val)
+    return out

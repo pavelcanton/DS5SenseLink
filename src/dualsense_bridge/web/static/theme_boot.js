@@ -8,8 +8,12 @@
   var pref = "dark";
   try {
     var qs = new URLSearchParams(window.location.search || "").get("mode");
+    var rawHash = String(window.location.hash || "").trim().toLowerCase();
+    var hashMode = rawHash === "#pro" ? "pro" : (rawHash === "#simple" ? "simple" : "");
     if (qs === "simple" || qs === "pro") {
       mode = qs;
+    } else if (hashMode) {
+      mode = hashMode;
     } else {
       var savedMode = window.localStorage.getItem("dsb_ui_mode");
       if (savedMode === "simple" || savedMode === "pro") mode = savedMode;

@@ -1,59 +1,52 @@
 /* DualSense Bridge Workbench — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
 "use strict";
-
 (function () {
   const $ = (id) => document.getElementById(id);
   const ALLOWED_DOCTOR_LEVELS = new Set(["ok", "warn", "error", "info"]);
-  const DSX_BTN_IDS = new Set([
-    "btn-dsx-weapon", "btn-dsx-rgb", "btn-dsx-rumble", "btn-dsx-status", "btn-dsx-reset", "btn-dsx-firewall",
+  const DSX_BTN_IDS = new Set(["btn-dsx-weapon", "btn-dsx-rgb", "btn-dsx-rumble", "btn-dsx-status", "btn-dsx-reset", "btn-dsx-firewall",
   ]);
-  const RDR2_PRESET_IDS = ["zyancalili_rdr2_dsx", "ultimate_asi_loader", "awalol_ds5dongle"];
+  const RDR2_PRESET_IDS = ["oldkrab_rdr2_dualsense", "ultimate_asi_loader", "awalol_ds5dongle"];
   const selectedMods = new Set();
+  const modHealthMap = new Map();
   let cachedModHubData = null, lastDsxEventsKey = "", dsxRunning = false, dsxPort = 6969;
   let activeProfileId = "default", lastSyncedProfileId = "", modFacet = "all";
   let knownProfileIds = new Set(), stagedModIds = new Set();
-
   const plFrames = (n) => (window.DSB_RU && typeof window.DSB_RU.plRu === "function"
     ? window.DSB_RU.plRu(n, "кадр", "кадра", "кадров") : `${n} кадров`);
-  const askConfirm = (title, body, okLabel = "Подтвердить") => (
-    window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmDialog === "function"
-      ? window.DSB_WIDGETS.confirmDialog({ title, body, okLabel, danger: true })
-      : Promise.resolve(true)
-  );
-
+  const askConfirm = (title, body, okLabel = "Подтвердить") => {
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmDialog === "function") {
+      return window.DSB_WIDGETS.confirmDialog({ title, body, okLabel, danger: true });
+    }
+    if (window.DSB && typeof window.DSB.showAlert === "function") {
+      window.DSB.showAlert("Окно подтверждения недоступно — действие отменено для безопасности.", "error");
+    }
+    return Promise.resolve(false);
+  };
   const on = (id, ev, fn) => { const n = $(id); if (n) n.addEventListener(ev, fn); };
   const safeNum = (val, fb = 0) => (window.DSB && typeof window.DSB.safeNum === "function" ? window.DSB.safeNum(val, fb) : (val === null || val === undefined || val === "" || typeof val === "boolean" ? fb : (Number.isFinite(Number(val)) ? Number(val) : fb)));
   const safeAction = (btnOrFn, maybeFn) => (typeof btnOrFn === "function" ? async () => { try { await btnOrFn(); } catch (err) { window.DSB.showAlert(err.message || String(err), "error"); } } : window.DSB.safeButtonAction(btnOrFn, maybeFn));
   function mk(tag, cls = "", text = "", kids = []) {
-    const node = document.createElement(tag);
-    if (cls) node.className = cls;
-    if (text) node.textContent = text;
-    kids.forEach((k) => { if (k) node.append(k); });
+    const node = document.createElement(tag); if (cls) node.className = cls;
+    if (text) node.textContent = text; kids.forEach((k) => { if (k) node.append(k); });
     return node;
   }
   const makeBadge = (text, cls = "badge-info") => mk("span", `badge ${cls}`, text);
   const makeBtn = (text, cls, onClick) => { const b = mk("button", `btn ${cls}`, text); b.type = "button"; if (onClick) b.addEventListener("click", onClick); return b; };
   const isSafeHttpsUrl = (raw) => { if (typeof raw !== "string" || !raw.trim()) return false; try { return new URL(raw).protocol === "https:"; } catch (_e) { return false; } };
   const parseStrictZones = (raw) => {
-    const t = String(raw || "").trim();
-    if (!t) return null;
-    const tok = t.split(",").map((s) => s.trim());
-    return tok.length === 10 && tok.every((x) => /^[0-8]$/.test(x)) ? tok.map(Number) : false;
+    const t = String(raw || "").trim(); if (!t) return null;
+    const tok = t.split(",").map((s) => s.trim()); return tok.length === 10 && tok.every((x) => /^[0-8]$/.test(x)) ? tok.map(Number) : false;
   };
-
   // --- TRIGGER LAB LOCAL PREVIEW, BOUNDS & RECORDER ---
   function clampSlider(id, lblId, minVal, maxVal) {
-    const el = $(id);
-    if (!el) return 0;
-    el.min = String(minVal);
-    el.max = String(maxVal);
+    const el = $(id); if (!el) return 0;
+    el.min = String(minVal); el.max = String(maxVal);
     const clamped = Math.max(minVal, Math.min(maxVal, Number(el.value)));
     if (String(clamped) !== el.value) el.value = String(clamped);
     window.DSB.setText($(lblId), el.value);
     if (typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(el);
     return clamped;
   }
-
   function setSliderBoundsForMode(mode) {
     const setR = (id, lo, hi) => { const el = $(id); if (el) { el.min = String(lo); el.max = String(hi); } };
     if (mode === "weapon") { setR("trig-pos", 2, 7); setR("trig-end", 3, 8); }
@@ -62,7 +55,6 @@
     else if (mode === "machine") { setR("trig-pos", 0, 8); setR("trig-end", 1, 9); }
     else { setR("trig-pos", 0, 9); setR("trig-end", 0, 9); }
   }
-
   function enforceTriggerBounds() {
     const mode = $("trig-mode").value;
     if (mode === "weapon") { const p = clampSlider("trig-pos", "lbl-t-pos", 2, 7); clampSlider("trig-end", "lbl-t-end", p + 1, 8); }
@@ -73,7 +65,6 @@
     } else if (mode === "machine") { const p = clampSlider("trig-pos", "lbl-t-pos", 0, 8); clampSlider("trig-end", "lbl-t-end", p + 1, 9); }
     else { clampSlider("trig-pos", "lbl-t-pos", 0, 9); clampSlider("trig-end", "lbl-t-end", 0, 9); }
   }
-
   function sampleLocalTriggerCurve() {
     const mode = $("trig-mode").value, pos = Number($("trig-pos").value), end = Number($("trig-end").value);
     const str = Number($("trig-str").value), freq = Number($("trig-freq").value), snap = Number($("trig-snap").value);
@@ -92,13 +83,11 @@
     const peak = Math.max(Number($("trig-ampa").value), Number($("trig-ampb").value)) / 7;
     return freq === 0 ? Array(10).fill(0) : Array.from({ length: 10 }, (_, i) => (i >= pos && i <= end ? peak : 0));
   }
-
   function updateLocalTriggerPreview() {
     enforceTriggerBounds();
     if (typeof window.DSB.syncTriggerLabModeUi === "function") window.DSB.syncTriggerLabModeUi();
     window.DSB.setLocalTriggerPreview({ side: $("trig-side").value, curve: sampleLocalTriggerCurve() });
   }
-
   function wireTriggerLabControls() {
     on("trig-preset", "change", () => {
       const p = window.DSB.presets[$("trig-preset").value];
@@ -147,7 +136,6 @@
       window.DSB.showAlert("Оба триггера переведены в безопасный режим Off (0x05).");
     }));
   }
-
   function wireRecorderControls() {
     window.DSB.setAttr($("btn-rec-start"), "aria-pressed", "false");
     on("btn-rec-start", "click", safeAction("btn-rec-start", async () => {
@@ -177,7 +165,6 @@
       window.DSB.showAlert(`Запись «${payload.data.name}» импортирована (${plFrames(payload.data.frames.length)}).`);
     }));
   }
-
   // --- DSX UDP & SYSTEM DOCTOR ---
   function renderDsxStats(stats) {
     dsxRunning = Boolean(stats.running);
@@ -187,7 +174,10 @@
     window.DSB.setText($("m-dsx-rx"), stats.packets_received ?? 0);
     window.DSB.setText($("m-dsx-rej"), stats.packets_rejected ?? 0);
     window.DSB.setText($("m-dsx-blk"), stats.blocked_opcodes ?? 0);
-    DSX_BTN_IDS.forEach((id) => { const btn = $(id); if (btn) btn.disabled = !dsxRunning; });
+    DSX_BTN_IDS.forEach((id) => {
+      const btn = $(id);
+      if (btn && btn.getAttribute("aria-busy") !== "true") btn.disabled = !dsxRunning;
+    });
     const events = stats.recent_events || [];
     const nextKey = events.map((e) => `${e.peer}:${e.bytes}:${e.applied}:${e.blocked_opcodes}`).join("|");
     if (nextKey === lastDsxEventsKey) return;
@@ -202,7 +192,6 @@
       container.append(mk("div", "list-item", "", [head, ev.errors && ev.errors.length ? mk("p", "", ev.errors.join("; ")) : null]));
     });
   }
-
   async function loadDoctor() {
     const list = $("doctor-list");
     list.textContent = "Выполняется read-only диагностика…";
@@ -223,7 +212,6 @@
       throw err;
     }
   }
-
   function renderTelemetryGauges(f) {
     const ledsWrap = $("tel-rpm-leds"), rpmMeter = $("meter-tel-rpm"), brkMeter = $("meter-tel-brk");
     const active = Boolean(f && f.is_race_on);
@@ -246,7 +234,6 @@
       window.DSB.setClass(led, cls);
     });
   }
-
   function renderTelemetrySnapshot(tel) {
     if (!tel) return;
     const badge = $("tel-status-badge"), counts = tel.packets_by_source || {}, f = tel.last_frame;
@@ -275,7 +262,6 @@
     if (f.shift_light) flags.push("SHIFT");
     window.DSB.setText($("m-tel-flags"), flags.length ? flags.join(" · ") : "Normal");
   }
-
   // --- PROFILES & 87 GAMES ---
   function renderGamesList() {
     const query = ($("games-search").value || "").trim().toLowerCase();
@@ -314,7 +300,6 @@
       ]));
     });
   }
-
   function resolveActiveProfileId(snap) {
     if (!snap || typeof snap !== "object") return activeProfileId;
     const arb = snap.arbitration || {};
@@ -328,7 +313,6 @@
     }
     return activeProfileId;
   }
-
   function syncActiveProfileHighlight(profId, force = false) {
     if (profId) activeProfileId = String(profId);
     const panel = $("tab-profiles");
@@ -347,7 +331,6 @@
       if (badge) badge.classList.toggle("hidden", !isAct);
     }
   }
-
   async function loadProfilesAndGames(force = false) {
     const data = typeof window.DSB.getProfilesCached === "function"
       ? await window.DSB.getProfilesCached(force) : await window.DSB.apiJson("/api/profiles");
@@ -393,7 +376,6 @@
     renderGamesList();
     window.dispatchEvent(new CustomEvent("dsb:profiles-loaded", { detail: data }));
   }
-
   async function scanInstalledGames() {
     const box = $("installed-games-list");
     box.textContent = "Сканирование локальных библиотек Steam / Epic / GOG / Rockstar / EA / Ubisoft / Xbox…";
@@ -435,15 +417,13 @@
       throw err;
     }
   }
-
   // --- COMPLIANT MOD HUB ---
   const isStoryOnlyMod = (m) => Boolean(m && (m.story_only || m.anti_cheat_warning || m.bridge_mode === "direct_hid_yield" || m.bridge_mode === "dsx_udp" || m.bridge_mode === "mod_loader"));
-
   function ensureModFacetBar() {
     const list = $("mods-catalog-list");
     if (!list || !list.parentElement || $("mods-facet-bar")) return;
     const facets = [
-      ["all", "Все"], ["github_release", "GitHub"], ["nexusmods", "Nexus"],
+      ["all", "Все"], ["recommended", "⭐ Рекомендуем"], ["github_release", "GitHub"], ["nexusmods", "Nexus"],
       ["direct_hid_yield", "Direct-HID"], ["story_only", "Только сюжет"], ["staged", "Скачанные"],
     ];
     const bar = document.createElement("div");
@@ -466,12 +446,12 @@
     });
     list.parentElement.insertBefore(bar, list);
   }
-
   function getFilteredMods() {
     const tierFilter = ($("mods-tier-filter") && $("mods-tier-filter").value) || "";
     const query = (($("mods-search") && $("mods-search").value) || "").trim().toLowerCase();
     return (window.DSB.mods || []).filter((m) => {
       if (tierFilter && m.tier !== tierFilter) return false;
+      if (modFacet === "recommended" && !m.recommended) return false;
       if (modFacet === "github_release" && m.tier !== "github_release") return false;
       if (modFacet === "nexusmods" && m.tier !== "nexusmods") return false;
       if (modFacet === "direct_hid_yield" && m.bridge_mode !== "direct_hid_yield") return false;
@@ -483,7 +463,6 @@
         || String(m.notes || "").toLowerCase().includes(query);
     });
   }
-
   function updateSelectedBadge() {
     const allMods = window.DSB.mods || [];
     const filtered = getFilteredMods();
@@ -493,7 +472,6 @@
       : `Выбрано: ${selectedMods.size}`;
     window.DSB.setText($("mods-selected-badge"), label);
   }
-
   function buildModCard(m) {
     const chk = document.createElement("input");
     chk.type = "checkbox";
@@ -514,7 +492,12 @@
         m.trust === "verified" ? "badge-ok" : "badge-info"),
       makeBadge(`${m.version} · ${m.license}`, "badge-info"),
     ]);
+    if (m.recommended) {
+      const recLbl = String(m.recommended_label || "").trim();
+      badges.append(makeBadge(recLbl ? (recLbl.includes("⭐") ? recLbl : `⭐ ${recLbl}`) : "⭐ Рекомендуем", "badge-ok"));
+    }
     if (m.stars > 0) badges.append(makeBadge(`★ ${m.stars}`, "badge-accent"));
+    if (m.pinned_sha256) badges.append(makeBadge("SHA-256 ✓", "badge-ok"));
     if (m.sha256_asset_pattern) badges.append(makeBadge(`SHA-256 (${m.sha256_asset_pattern})`, "badge-ok"));
     if (m.bridge_mode === "direct_hid_yield") badges.append(makeBadge("⚠ Требует Direct-HID Yield", "badge-warn"));
     else if (m.bridge_mode === "dsx_udp") badges.append(makeBadge(`DSX UDP ${dsxPort}`, "badge-ok"));
@@ -529,7 +512,6 @@
     }
     return mk("div", "list-item", "", [head, badges, mk("p", "", m.notes)]);
   }
-
   function renderModCatalogList() {
     ensureModFacetBar();
     const list = $("mods-catalog-list");
@@ -539,7 +521,6 @@
     else filtered.forEach((m) => list.append(buildModCard(m)));
     updateSelectedBadge();
   }
-
   function renderStagedMods(staged) {
     stagedModIds = new Set((staged || []).map((s) => s.mod_id));
     const instSel = $("install-mod-id");
@@ -569,15 +550,22 @@
       instSel.value = prevInstMod;
     }
   }
-
   function renderInstalledMods(installed) {
     const instBox = $("mods-installed-list");
     instBox.replaceChildren();
     if (!installed.length) { instBox.textContent = "Установленных через Mod Hub .zip модов пока нет."; return; }
+    const installedIds = new Set(installed.map((x) => x.mod_id));
     installed.forEach((ins) => {
+      const h = modHealthMap.get(ins.mod_id) || null;
+      const depsUsing = (window.DSB.mods || [])
+        .filter((m) => installedIds.has(m.id) && m.id !== ins.mod_id && Array.isArray(m.requires) && m.requires.includes(ins.mod_id))
+        .map((m) => m.name || m.id);
       const btn = makeBtn("Откатить (Rollback)", "btn-danger btn-xs");
       btn.addEventListener("click", safeAction(btn, async () => {
-        if (!(await askConfirm("Откатить мод?", `Откатить мод «${ins.mod_id}» и восстановить резервные копии?`, "Откатить"))) return;
+        const depWarn = depsUsing.length
+          ? `\n\n⚠ Внимание: этот загрузчик требуется установленным модам: ${depsUsing.join(", ")}. После удаления они перестанут работать!`
+          : "";
+        if (!(await askConfirm("Откатить мод?", `Откатить мод «${ins.mod_id}» и восстановить резервные копии?${depWarn}`, "Откатить"))) return;
         const res = await window.DSB.apiJson("/api/mods/uninstall", "POST", { mod_id: ins.mod_id });
         window.DSB.showAlert(`Откат ${ins.mod_id}: удалено ${res.removed_files ?? 0}, восстановлено ${res.restored_files ?? 0}.`);
         await loadModHub(true);
@@ -586,13 +574,25 @@
       const target = ins.target_label || ins.target_dir || ins.game_id || "папка игры";
       const fileCount = ins.file_count !== undefined ? ins.file_count : (ins.created_files || []).length;
       const bkCount = ins.backed_up_files ? ins.backed_up_files.length : (ins.backup_count ?? 0);
+      const healthBadges = [];
+      let recoveryNote = null;
+      if (h) {
+        if (h.healthy && h.backup_intact !== false) {
+          healthBadges.push(makeBadge("✓ Файлы целы", "badge-ok"));
+        } else if (h.backup_intact === false) {
+          healthBadges.push(makeBadge("⚠ Бэкап повреждён", "badge-error"));
+          recoveryNote = mk("p", "danger-note", "Резервная копия повреждена — выполните проверку целостности файлов игры в Steam или Epic Games перед входом в Online.");
+        } else if (Number(h.missing_files_count || 0) > 0) {
+          healthBadges.push(makeBadge(`⚠ Пропало файлов: ${h.missing_files_count}`, "badge-warn"));
+        }
+      }
       instBox.append(mk("div", "list-item", "", [
-        mk("div", "list-item-head", "", [mk("strong", "", `Установлен: ${ins.mod_id}`), btn]),
+        mk("div", "list-item-head", "", [mk("strong", "", `Установлен: ${ins.mod_id}`), mk("div", "header-actions", "", [...healthBadges, btn])]),
         mk("p", "", `Игра: ${target} · файлов: ${fileCount}${bkCount ? `, бэкапов: ${bkCount}` : ""}.`),
+        recoveryNote,
       ]));
     });
   }
-
   function renderModHub(data) {
     cachedModHubData = data;
     window.DSB.mods = data.mods || [];
@@ -611,19 +611,26 @@
     renderModCatalogList();
     renderInstalledMods(data.installed || []);
   }
-
   async function loadModHub(force = false) {
-    const data = typeof window.DSB.getModCatalogCached === "function"
-      ? await window.DSB.getModCatalogCached(force) : await window.DSB.apiJson("/api/mods/catalog");
-    renderModHub(data);
+    const catPromise = typeof window.DSB.getModCatalogCached === "function"
+      ? window.DSB.getModCatalogCached(force) : window.DSB.apiJson("/api/mods/catalog");
+    const [catRes, healthRes] = await Promise.allSettled([
+      catPromise,
+      window.DSB.apiJson("/api/mods/health"),
+    ]);
+    if (healthRes.status === "fulfilled" && healthRes.value) {
+      modHealthMap.clear();
+      const rows = Array.isArray(healthRes.value.items) ? healthRes.value.items : (Array.isArray(healthRes.value) ? healthRes.value : []);
+      rows.forEach((row) => { if (row && row.mod_id) modHealthMap.set(row.mod_id, row); });
+    }
+    if (catRes.status === "rejected") throw catRes.reason;
+    renderModHub(catRes.value);
   }
-
   // --- BUYER'S GUIDE + SERIAL CHECKER ---
   function decodeDualSenseSerial(raw) {
     if (window.DSB_RU && typeof window.DSB_RU.decodeDualSenseSerial === "function") return window.DSB_RU.decodeDualSenseSerial(raw);
     return String(raw || "").trim() ? "Укажите модель (CFI-ZCT2W / BDM-050)" : "Введите модель или серийник";
   }
-
   async function loadBuyersGuide() {
     const g = await window.DSB.apiJson("/api/buyers-guide");
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.renderBuyersGuide === "function") {
@@ -633,7 +640,6 @@
     const rec = g.recommended_controller || {}, sumEl = $("guide-summary");
     if (sumEl) { sumEl.textContent = `Цель: ${g.target_pc}. Рекомендуем ${rec.revision} (${rec.model}).`; sumEl.classList.remove("hidden"); }
   }
-
   function wireTelemetryAndGamesControls() {
     on("btn-tel-start", "click", safeAction("btn-tel-start", async () => {
       renderTelemetrySnapshot(await window.DSB.apiJson("/api/telemetry/start", "POST", {}));
@@ -662,7 +668,6 @@
     on("games-mode-filter", "change", renderGamesList);
     on("btn-scan-games", "click", safeAction("btn-scan-games", scanInstalledGames));
   }
-
   function wireModHubControls() {
     on("mods-tier-filter", "change", () => { if (cachedModHubData) renderModCatalogList(); });
     on("mods-search", "input", () => { if (cachedModHubData) renderModCatalogList(); });
@@ -720,7 +725,20 @@
       const gameId = (($("install-game-id") && $("install-game-id").value) || "").trim();
       const targetDir = (($("install-target-dir") && $("install-target-dir").value) || "").trim();
       if (!modId || (!gameId && !targetDir)) throw new Error("Выберите подготовленный .zip мод и игру (или укажите папку вручную).");
-      const body = gameId ? { mod_id: modId, game_id: gameId } : { mod_id: modId, target_dir: targetDir };
+      const meta = (window.DSB.mods || []).find((m) => m.id === modId) || null;
+      if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmModInstallWithPreview === "function") {
+        const ok = await window.DSB_WIDGETS.confirmModInstallWithPreview({
+          modId,
+          modName: (meta && meta.name) || modId,
+          gameId,
+          targetDir,
+          storyOnly: isStoryOnlyMod(meta),
+        });
+        if (!ok) return;
+      }
+      const body = { mod_id: modId };
+      if (gameId) body.game_id = gameId;
+      if (targetDir) body.target_dir = targetDir;
       const res = await window.DSB.apiJson("/api/mods/install", "POST", body);
       const cnt = res.file_count !== undefined ? res.file_count : (res.created_files || []).length;
       const tgt = res.target_label || res.game_id || "игру";
@@ -729,7 +747,6 @@
       window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "pro" } }));
     }));
   }
-
   function wireDsxDoctorAndGuideControls() {
     const sendDsx = (btnId, packet) => safeAction(btnId, async () => {
       const res = await window.DSB.apiJson("/api/dsx/test", "POST", packet);
@@ -747,8 +764,10 @@
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.wireDoctorExportButtons === "function") {
       window.DSB_WIDGETS.wireDoctorExportButtons();
     }
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.wireConfigBackupButtons === "function") {
+      window.DSB_WIDGETS.wireConfigBackupButtons();
+    }
   }
-
   window.addEventListener("dsb:snapshot", (evt) => {
     if (evt && evt.detail) syncActiveProfileHighlight(resolveActiveProfileId(evt.detail));
   });
@@ -758,7 +777,6 @@
   window.addEventListener("dsb:mods-updated", (evt) => {
     if (!evt || !evt.detail || evt.detail.source !== "pro") loadModHub(true).catch(() => {});
   });
-
   window.addEventListener("DOMContentLoaded", async () => {
     Object.assign(window.DSB, {
       renderTelemetrySnapshot, renderDsxStats, enforceTriggerBounds,

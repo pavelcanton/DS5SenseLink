@@ -549,7 +549,7 @@ def test_r2_exhaustive_256_opcode_firewall_and_type_confusion_both_triggers(
 ) -> None:
     """Exhaustively proves all 249 disallowed byte opcodes + aliases are blocked on L2 & R2."""
     engine, mock = _make_engine(tmp_path, name="t5")
-    allowed_opcodes = {0x05, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27}
+    allowed_opcodes = set(range(17)) | {0x21, 0x22, 0x23, 0x25, 0x26, 0x27}
     forbidden_hw_bytes = {0xFC, 0xFD, 0xFE}
     custom_mode = int(DsxTriggerMode.CUSTOM_TRIGGER_VALUE)
 
@@ -1254,7 +1254,7 @@ def test_r2_mid_install_rollback_preserves_preexisting_empty_dirs_and_reparse_6t
     assert _is_symlink_or_junction(probe_dir) is False
     monkeypatch.undo()
 
-    # _handle_rmtree_readonly skips os.chmod on symlink/junction
+    # _handle_rmtree_readonly skips os.chmod on symlink/junction and raises ValueError
     chmod_called = False
     monkeypatch.setattr(
         "dualsense_bridge.mods._installer_paths._is_symlink_or_junction", lambda _p: True
@@ -1262,7 +1262,8 @@ def test_r2_mid_install_rollback_preserves_preexisting_empty_dirs_and_reparse_6t
     monkeypatch.setattr(
         os, "chmod", lambda *_a: (_ for _ in ()).throw(AssertionError("chmod called on symlink"))
     )
-    _handle_rmtree_readonly(lambda _p: None, str(probe_dir), None)
+    with pytest.raises(ValueError, match="symlink/junction"):
+        _handle_rmtree_readonly(lambda _p: None, str(probe_dir), None)
     assert chmod_called is False
     monkeypatch.undo()
 

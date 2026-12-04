@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
-  <title>DualSense Bridge — PC Adapter, Mod Hub &amp; Live Haptics Workbench</title>
+  <title>DS5SenseLink — DualSense PC Adapter, Mod Hub &amp; Live Haptics Workbench</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <script src="/static/theme_boot.js"></script>
   <link rel="stylesheet" href="/static/styles.css">
@@ -20,10 +20,10 @@
       <span class="brand-dot" aria-hidden="true"></span>
       <div class="brand-copy">
         <div class="brand-title-row">
-          <h1>DualSense Bridge</h1>
-          <span id="app-version-chip" class="badge badge-info">v0.6.4</span>
+          <h1>DS5SenseLink</h1>
+          <span id="app-version-chip" class="badge badge-info">v0.7.0</span>
         </div>
-        <p class="subtitle">USB-C &amp; Bluetooth · Auto-Yield · 87 Игр · 27 Модов · Live WASAPI/BT 0x32 · Racing Telemetry</p>
+        <p class="subtitle">USB-C &amp; BT · Auto-Yield · Haptics &amp; Mod Hub</p>
       </div>
     </div>
     <div class="status-pills">
@@ -535,6 +535,11 @@
         <article class="card">
           <div class="card-header">
             <h2>Профили контроллера</h2>
+            <div class="header-actions">
+              <button id="btn-config-export" type="button" class="btn btn-secondary btn-xs">⬇ Бэкап</button>
+              <button id="btn-config-import" type="button" class="btn btn-secondary btn-xs">⬆ Импорт</button>
+              <input id="config-import-file" type="file" accept=".json" class="hidden" aria-label="Файл резервной копии конфигурации">
+            </div>
           </div>
           <div id="profiles-list" class="card-list"></div>
         </article>
@@ -731,6 +736,7 @@
         <div class="card-header">
           <h2>System Environment Doctor (Read-Only)</h2>
           <div class="header-actions">
+            <button id="btn-doctor-export-bundle" type="button" class="btn btn-secondary btn-xs">📦 Скачать пакет диагностики</button>
             <button id="btn-doctor-export-md" type="button" class="btn btn-secondary btn-xs">📋 Отчёт (MD)</button>
             <button id="btn-doctor-export-json" type="button" class="btn btn-secondary btn-xs">⬇ JSON</button>
             <button id="btn-run-doctor" type="button" class="btn btn-primary">Обновить диагностику</button>

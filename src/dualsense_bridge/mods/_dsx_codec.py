@@ -17,9 +17,21 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from dualsense_bridge.mods._fs_safe import scrub_windows_paths
+from dualsense_bridge.doctor._fs_primitives import scrub_windows_paths
+from dualsense_bridge.mods._dsx_wav import (
+    EXTENSIBLE_SUBFORMATS,
+    WAV_FMT_EXTENSIBLE,
+    WAV_FMT_IEEE_FLOAT,
+    WAV_FMT_PCM,
+    find_wav_chunks,
+    prevalidate_wav_bytes,
+    validate_wav_fmt_header,
+)
+from dualsense_bridge.mods._dsx_wav import (
+    MAX_DSX_WAV_RESAMPLED_FRAMES as MAX_DSX_WAV_RESAMPLED_FRAMES,
+)
 from dualsense_bridge.protocol.constants import MuteLedMode, TriggerOpcode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import (
@@ -38,25 +50,21 @@ MAX_DSX_INSTRUCTIONS: int = 64
 MAX_DSX_PARAMS: int = 32
 MAX_DSX_PARAM_STR_LEN: int = 256
 MAX_BASE64_AUDIO_CHARS: int = 65_536
-MAX_DSX_WAV_RESAMPLED_FRAMES: int = 48_000
 MAX_TTL_SECONDS: float = 86_400.0
-_MIN_DSX_WAV_SAMPLE_RATE: int = 8_000
-_MAX_DSX_WAV_SAMPLE_RATE: int = 192_000
-_DSX_WAV_TARGET_SAMPLE_RATE: int = 48_000
-_MAX_DSX_WAV_CHANNELS: int = 32
-_WAV_FMT_PCM: int = 0x0001
-_WAV_FMT_IEEE_FLOAT: int = 0x0003
-_WAV_FMT_EXTENSIBLE: int = 0xFFFE
-_EXTENSIBLE_SUBFORMATS: dict[bytes, int] = {
-    bytes.fromhex("0100000000001000800000aa00389b71"): _WAV_FMT_PCM,
-    bytes.fromhex("0300000000001000800000aa00389b71"): _WAV_FMT_IEEE_FLOAT,
-}
+_WAV_FMT_PCM = WAV_FMT_PCM
+_WAV_FMT_IEEE_FLOAT = WAV_FMT_IEEE_FLOAT
+_WAV_FMT_EXTENSIBLE = WAV_FMT_EXTENSIBLE
+_EXTENSIBLE_SUBFORMATS = EXTENSIBLE_SUBFORMATS
+_find_wav_chunks = find_wav_chunks
+_validate_wav_fmt_header = validate_wav_fmt_header
+_prevalidate_wav_bytes = prevalidate_wav_bytes
 _MAX_BURST_CAPACITY: int = 1_000_000
 _MAX_RECENT_EVENT_ERRORS: int = 4
 _MAX_RECENT_ERROR_CHARS: int = 200
-_IPV6_ZONE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+_MAX_DSX_JSON_DEPTH: int = 16
+_IPV6_ZONE_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,32}\Z")
 _LOGGER = logging.getLogger(__name__)
-_BASE64_COMPACT_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_BASE64_COMPACT_RE = re.compile(r"\A[A-Za-z0-9+/]+={0,2}\Z")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _B64_BAD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _UdpAddr = tuple[str, int] | tuple[str, int, int, int]
@@ -395,16 +403,46 @@ def _build_vibration(extra: list[Any]) -> TriggerEffect:
     )
 
 
+def _translate_paliverse_custom_mode(custom_mode: int, args: list[Any]) -> TriggerEffect:
+    """Map Paliverse CustomTriggerValueMode enum (0..16) to safe official 10-zone effects."""
+    if custom_mode == 0:
+        return TriggerEffect(mode="off")
+    if 1 <= custom_mode <= 4:
+        return TriggerEffect(
+            mode="feedback",
+            position=_clamp(_as_int(args, 0, 0), 0, 9),
+            strength=_clamp(_as_int(args, 1, 6), 1, 8),
+        )
+    if 5 <= custom_mode <= 8:
+        start = _clamp(_as_int(args, 0, 2), 2, 7)
+        end = _clamp(_as_int(args, 1, start + 2), start + 1, 8)
+        return TriggerEffect(
+            mode="weapon",
+            position=start,
+            end_position=end,
+            strength=_clamp(_as_int(args, 2, 6), 1, 8),
+        )
+    default_freq = 25 if custom_mode <= 12 else 35
+    return TriggerEffect(
+        mode="vibration",
+        position=_clamp(_as_int(args, 0, 1), 0, 9),
+        strength=_clamp(_as_int(args, 1, 6), 1, 8),
+        frequency=_clamp(_as_int(args, 2, default_freq), 1, 255),
+    )
+
+
 def _translate_custom_trigger(extra: list[Any]) -> TriggerEffect:
-    custom_opcode: Any = int(TriggerOpcode.OFF) if not extra else extra[0]
+    if not extra:
+        return TriggerEffect(mode="off")
+    custom_opcode: Any = extra[0]
     if isinstance(custom_opcode, bool) or not isinstance(custom_opcode, int):
         raise UnsafeTriggerOpcodeError(
             f"Custom trigger opcode must be an integer, got {type(custom_opcode).__name__}"
         )
-    validate_trigger_opcode(custom_opcode, allow_unofficial=True)
     args = extra[1:]
-    if custom_opcode == TriggerOpcode.OFF:
-        return TriggerEffect(mode="off")
+    if 0 <= custom_opcode <= 16:
+        return _translate_paliverse_custom_mode(custom_opcode, args)
+    validate_trigger_opcode(custom_opcode, allow_unofficial=True)
     if custom_opcode == TriggerOpcode.FEEDBACK:
         return TriggerEffect(
             mode="feedback",
@@ -523,88 +561,6 @@ def _normalize_dsx_json(raw: Any) -> dict[str, Any]:
     return {"instructions": normalized}
 
 
-def _find_wav_chunks(raw: bytes) -> tuple[bytes, int]:
-    fmt_chunk: bytes | None = None
-    data_len: int | None = None
-    offset = 12
-    total = len(raw)
-    while offset + 8 <= total:
-        fourcc = raw[offset : offset + 4]
-        chunk_size = struct.unpack_from("<I", raw, offset + 4)[0]
-        payload_start = offset + 8
-        payload_end = payload_start + chunk_size
-        if fourcc == b"data":
-            data_len = min(total, payload_end) - payload_start
-        elif payload_end > total:
-            break
-        elif fourcc == b"fmt ":
-            fmt_chunk = raw[payload_start:payload_end]
-        if fmt_chunk is not None and data_len is not None:
-            return fmt_chunk, data_len
-        offset = payload_end + (chunk_size & 1)
-    raise ValueError("Invalid WAV audio payload: missing fmt or data chunk")
-
-
-def _validate_wav_fmt_header(fmt_chunk: bytes, data_len: int) -> None:
-    if len(fmt_chunk) < 16:
-        raise ValueError("Invalid WAV audio payload: truncated fmt chunk")
-    fmt_tag, channels, sample_rate, _byte_rate, block_align, bits = struct.unpack_from(
-        "<HHIIHH", fmt_chunk, 0
-    )
-    if fmt_tag == _WAV_FMT_EXTENSIBLE:
-        if len(fmt_chunk) < 40:
-            raise ValueError("Invalid WAV audio payload: truncated WAVEFORMATEXTENSIBLE fmt chunk")
-        cb_size, valid_bits = struct.unpack_from("<HH", fmt_chunk, 16)
-        if cb_size < 22 or 18 + cb_size > len(fmt_chunk):
-            raise ValueError(
-                f"Invalid WAV audio payload: bad WAVEFORMATEXTENSIBLE cbSize {cb_size}"
-            )
-        eff_tag = _EXTENSIBLE_SUBFORMATS.get(fmt_chunk[24:40], 0)
-    else:
-        eff_tag, valid_bits = fmt_tag, bits
-    if eff_tag not in (_WAV_FMT_PCM, _WAV_FMT_IEEE_FLOAT):
-        raise ValueError(f"Invalid WAV audio payload: unsupported format tag 0x{fmt_tag:04X}")
-    if not 1 <= channels <= _MAX_DSX_WAV_CHANNELS:
-        raise ValueError(f"Invalid WAV channel count: {channels}")
-    if not _MIN_DSX_WAV_SAMPLE_RATE <= sample_rate <= _MAX_DSX_WAV_SAMPLE_RATE:
-        raise ValueError(
-            f"Invalid WAV sample rate {sample_rate}: expected "
-            f"[{_MIN_DSX_WAV_SAMPLE_RATE}, {_MAX_DSX_WAV_SAMPLE_RATE}] Hz"
-        )
-    is_float = eff_tag == _WAV_FMT_IEEE_FLOAT
-    allowed_bits = (32,) if is_float else (8, 16, 24, 32)
-    if bits not in allowed_bits:
-        raise ValueError(f"Unsupported WAV bit depth: {bits}-bit")
-    if fmt_tag == _WAV_FMT_EXTENSIBLE:
-        if is_float and valid_bits != bits:
-            raise ValueError(
-                f"Invalid WAV audio payload: float wValidBitsPerSample {valid_bits} != {bits}"
-            )
-        if not 1 <= valid_bits <= bits:
-            raise ValueError(
-                f"Invalid WAV audio payload: wValidBitsPerSample {valid_bits} not in [1, {bits}]"
-            )
-    expected_align = channels * (bits // 8)
-    if block_align != expected_align:
-        raise ValueError(
-            f"Invalid WAV audio payload: nBlockAlign {block_align} != {expected_align}"
-        )
-    num_frames = data_len // block_align
-    if num_frames * _DSX_WAV_TARGET_SAMPLE_RATE > MAX_DSX_WAV_RESAMPLED_FRAMES * sample_rate:
-        raise ValueError(
-            f"WAV audio payload exceeds {MAX_DSX_WAV_RESAMPLED_FRAMES} resampled 48kHz frame cap"
-        )
-
-
-def _prevalidate_wav_bytes(raw: bytes) -> None:
-    if not raw.startswith(b"RIFF"):
-        return
-    if len(raw) < 12 or raw[8:12] != b"WAVE":
-        raise ValueError("Invalid WAV audio payload: malformed RIFF/WAVE header")
-    fmt_chunk, data_len = _find_wav_chunks(raw)
-    _validate_wav_fmt_header(fmt_chunk, data_len)
-
-
 def _validate_base64_audio_payload(payload: str) -> str:
     if not isinstance(payload, str):
         raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
@@ -684,6 +640,7 @@ class _PendingPacketState:
     mod_count: int = 0
     mod_last_type: int = 0
     haptics: tuple[int, int] | None = None
+    haptics_count: int = 0
     audio_b64: str | None = None
 
     def clear_mod(self) -> None:
@@ -698,8 +655,7 @@ class _PendingPacketState:
     def reset(self) -> None:
         self.triggers.clear()
         self.clear_mod()
-        self.haptics = None
-        self.audio_b64 = None
+        self.haptics, self.haptics_count, self.audio_b64 = None, 0, None
 
 
 def _stage_led_trigger_or_rumble(
@@ -739,7 +695,6 @@ def _stage_led_trigger_or_rumble(
         state.motor_left, state.motor_right = left, right
         state.enable_rumble = True
         state.preserve_audio_haptics = True
-        state.haptics = (left, right)
     state.mod_count += 1
     state.mod_last_type = int(itype)
 
@@ -798,9 +753,50 @@ def _flush_pending_controls(
     return flushed
 
 
+def _prevalidate_dsx_json_text(raw_bytes: bytes) -> str:
+    """Enforce datagram byte cap, UTF-8 validity, object root & nesting depth BEFORE json.loads."""
+    if len(raw_bytes) > MAX_UDP_PACKET_BYTES:
+        raise ValueError("Packet exceeds 64 KiB safety cap")
+    text = raw_bytes.decode("utf-8")
+    stripped = text.lstrip(" \t\r\n")
+    if not stripped:
+        raise ValueError("Empty DSX JSON packet")
+    if stripped[0] != "{":
+        raise ValueError("DSX JSON root must be an object")
+    in_string = escaped = False
+    depth = 1
+    for ch in stripped[1:]:
+        if in_string:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch in ("{", "["):
+            depth += 1
+            if depth > _MAX_DSX_JSON_DEPTH:
+                raise ValueError(
+                    f"DSX JSON nesting depth exceeds maximum of {_MAX_DSX_JSON_DEPTH}"
+                )
+            continue
+        if ch in ("}", "]"):
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Malformed DSX JSON structure")
+    return text
+
+
 def _parse_dsx_packet(raw_bytes: bytes) -> DsxPacketModel:
+    text = _prevalidate_dsx_json_text(raw_bytes)
     raw_obj = json.loads(
-        raw_bytes.decode("utf-8"),
+        text,
         parse_constant=_reject_json_constant,
         parse_float=_parse_finite_float,
     )
@@ -812,17 +808,19 @@ def _flush_coalesced_haptics(
     engine: DualSenseWorkbenchEngine,
     pending_haptics: tuple[int, int] | None,
     errors: list[str],
-) -> None:
+) -> bool:
     if pending_haptics is None:
-        return
+        return False
     try:
         engine.run_haptics_pipeline(
             [], rumble_left=pending_haptics[0], rumble_right=pending_haptics[1]
         )
+        return True
     except (OSError, RuntimeError) as exc:
         scrubbed = scrub_windows_paths(str(exc))
         _LOGGER.warning("HID error running coalesced DSX haptics: %s", scrubbed)
         errors.append(scrub_windows_paths(f"DSX coalesced haptics HID error: {exc}"))
+        return False
 
 
 def _flush_coalesced_audio(
@@ -902,21 +900,25 @@ def _apply_single_dsx_instruction(
         return 0, False
     if itype == DsxInstructionType.HAPTIC_FEEDBACK:
         state.haptics = (_clamp(_as_int(p, 1, 128), 0, 255), _clamp(_as_int(p, 2, 128), 0, 255))
-        return 1, False
+        state.haptics_count += 1
+        return 0, False
     if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
         if len(p) < 2 or not isinstance(p[1], str):
             raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
         state.audio_b64 = _validate_base64_audio_payload(p[1])
         return 0, False
     if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
-        superseded = state.mod_count + sum(c for _, c, _ in state.triggers.values())
+        superseded = (
+            state.mod_count + state.haptics_count + sum(c for _, c, _ in state.triggers.values())
+        )
         state.reset()
         engine.reset_mod_override()
         return superseded + 1, False
     flushed = _flush_pending_controls(engine, state, valid_ttl, errors)
-    _flush_coalesced_haptics(engine, state.haptics, errors)
-    state.haptics = None
-    return flushed + 1, True
+    if _flush_coalesced_haptics(engine, state.haptics, errors):
+        flushed += state.haptics_count
+    state.haptics, state.haptics_count = None, 0
+    return flushed, True
 
 
 def _run_packet_instructions(
@@ -926,9 +928,8 @@ def _run_packet_instructions(
     valid_ttl: float,
     on_base64_audio: Callable[[str], None] | None,
 ) -> DsxProcessResult:
-    applied = blocked = 0
+    applied = blocked = status_requests = 0
     errors: list[str] = []
-    need_status = False
     state = _PendingPacketState()
 
     for instr in packet.instructions:
@@ -937,7 +938,8 @@ def _run_packet_instructions(
                 instr, engine, state, valid_ttl, errors
             )
             applied += delta
-            need_status = need_status or wants_status
+            if wants_status:
+                status_requests += 1
         except UnsafeTriggerOpcodeError as exc:
             blocked += 1
             errors.append(scrub_windows_paths(str(exc)))
@@ -949,22 +951,33 @@ def _run_packet_instructions(
             errors.append(scrub_windows_paths(f"Instruction type {instr.type} HID error: {exc}"))
 
     applied += _flush_pending_controls(engine, state, valid_ttl, errors)
-    _flush_coalesced_haptics(engine, state.haptics, errors)
+    if _flush_coalesced_haptics(engine, state.haptics, errors):
+        applied += state.haptics_count
     if _flush_coalesced_audio(engine, state.audio_b64, on_base64_audio, errors):
         applied += 1
-    status_reply = _safe_build_status_reply(engine, errors) if need_status else None
+    status_reply = _safe_build_status_reply(engine, errors) if status_requests > 0 else None
+    if status_reply is not None:
+        applied += status_requests
     instr_types = tuple(i.type for i in packet.instructions)
     return DsxProcessResult(
         applied, blocked, tuple(errors), status_reply, len(packet.instructions), instr_types
     )
 
 
+def _format_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic schema validation errors without exposing internal model class names."""
+    errors = exc.errors()
+    if not errors:
+        return "schema validation failed"
+    first = errors[0]
+    msg = str(first.get("msg") or "schema validation failed")
+    loc = ".".join(str(part) for part in first.get("loc", ()))
+    return f"{loc}: {msg}" if loc else msg
+
+
 def process_dsx_packet(
-    raw_bytes: bytes,
-    engine: DualSenseWorkbenchEngine,
-    *,
-    ttl_seconds: float = 5.0,
-    on_base64_audio: Callable[[str], None] | None = None,
+    raw_bytes: bytes, engine: DualSenseWorkbenchEngine, *,
+    ttl_seconds: float = 5.0, on_base64_audio: Callable[[str], None] | None = None,
 ) -> DsxProcessResult:
     """Validate and dispatch a DSX Legacy UDP JSON packet into the workbench engine."""
     valid_ttl = _validate_ttl_seconds(ttl_seconds)
@@ -972,8 +985,10 @@ def process_dsx_packet(
         return DsxProcessResult(0, 0, ("Packet exceeds 64 KiB safety cap",))
     try:
         packet = _parse_dsx_packet(raw_bytes)
+    except ValidationError as exc:
+        detail = _format_validation_error(exc)
+        return DsxProcessResult(0, 0, (scrub_windows_paths(f"Invalid DSX JSON packet: {detail}"),))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         return DsxProcessResult(0, 0, (scrub_windows_paths(f"Invalid DSX JSON packet: {exc}"),))
     return _run_packet_instructions(
-        packet, engine, valid_ttl=valid_ttl, on_base64_audio=on_base64_audio
-    )
+        packet, engine, valid_ttl=valid_ttl, on_base64_audio=on_base64_audio)

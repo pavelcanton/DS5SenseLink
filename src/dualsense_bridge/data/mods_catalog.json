@@ -41,7 +41,8 @@
     "notes": "Прямой мод для сюжетного режима RDR2 (револьверы, винтовки, лук, лассо). Авто-уступка игре включается автоматически при установке, чтобы мост не конфликтовал с модом.",
     "requires": [
       "ultimate_asi_loader"
-    ]
+    ],
+    "pinned_sha256": "1e02cce13eca9c66b569c279174454ee726e8ff5fee1f9f3171f7d77b3cd14e1"
   },
   {
     "id": "zyancalili_rdr2_dsx",
@@ -69,7 +70,7 @@
     "recommended": false,
     "recommended_label": "Альтернатива · через наш мост",
     "role": "triggers_haptics",
-    "summary_ru": "Альтернативный мод курков и вибрации для RDR2, который работает через встроенный мост DualSense Bridge без конфликтов за геймпад.",
+    "summary_ru": "Альтернативный мод курков и вибрации для RDR2, который работает через встроенный мост DS5SenseLink без конфликтов за геймпад.",
     "what_it_adds": [
       "Адаптивные курки для огнестрельного оружия, лука и прицеливания",
       "Усиленная вибрация при стрельбе, скачке на коне и столкновениях",
@@ -77,7 +78,7 @@
       "Настройка силы эффектов прямо в игре через встроенное меню по клавише F11"
     ],
     "community_review": "Хороший запасной вариант, если прямой мод OldKrab перестал работать после свежего патча или хочется крутить ползунки в меню по F11. Версия v1.8.2 — чистый C++ .asi-мод: потребуются только ScriptHookRDR2 и Ultimate ASI Loader (без .NET и LemonUI). Только для сюжетного режима!",
-    "connection_req": "USB или Bluetooth — эффекты передаются через встроенный мост DualSense Bridge.",
+    "connection_req": "USB или Bluetooth — эффекты передаются через встроенный мост DS5SenseLink.",
     "pair_with": [
       "nexus_rdr2_ps_icons"
     ],
@@ -85,7 +86,8 @@
       "ScriptHookRDR2 (dev-c.com) и Ultimate ASI Loader (v1.8.2 — чистый C++ .asi, без .NET и LemonUI)",
       "Только для сюжетного режима RDR2 (перед Red Dead Online удалите файлы модов)"
     ],
-    "notes": "Работает через встроенный мост DualSense Bridge (чистый C++ .asi + меню F11). Требует только ScriptHookRDR2 и Ultimate ASI Loader."
+    "notes": "Работает через встроенный мост DS5SenseLink (чистый C++ .asi + меню F11). Требует только ScriptHookRDR2 и Ultimate ASI Loader.",
+    "pinned_sha256": "5ee2efb56fa840cb756e38b0b74790938e54c3555e6b270688bf70de7ce49610"
   },
   {
     "id": "zelmer69_dualsense4gta5",
@@ -122,7 +124,7 @@
       "Гибкая настройка эффектов в игре через меню NativeUI"
     ],
     "community_review": "Один из самых проверенных и популярных DualSense-модов для классической GTA V (Legacy), на его основе сделали многие форки сообщества. Нюансы: архив .rar нужно распаковать вручную, понадобятся 2 загрузчика (ScriptHookVDotNet и Ultimate ASI Loader; меню работает на NativeUI без LemonUI), и мод строго для сюжетки — перед GTA Online файлы нужно удалить. Для GTA V Enhanced мод не нужен: там есть родная поддержка по USB.",
-    "connection_req": "USB или Bluetooth через встроенный мост DualSense Bridge (требуется ручная распаковка .rar).",
+    "connection_req": "USB или Bluetooth через встроенный мост DS5SenseLink (требуется ручная распаковка .rar).",
     "pair_with": [],
     "prerequisites_ru": [
       "ScriptHookV (dev-c.com), ScriptHookVDotNet и Ultimate ASI Loader (меню на NativeUI, LemonUI не нужен)",
@@ -162,10 +164,10 @@
       "Сопротивление курков при стрельбе из разного оружия",
       "Подсветка геймпада меняется под цвет Майкла, Франклина, Тревора и мигает при погоне полиции",
       "Встроенное меню настроек внутри игры по клавише F10",
-      "Работает через встроенный мост DualSense Bridge"
+      "Работает через встроенный мост DS5SenseLink"
     ],
     "community_review": "Игрокам нравятся смена цвета подсветки под активного героя, полицейские мигалки и простое меню по F10. Обновляется реже, чем dualsense4GTA5, требует ручной распаковки .rar и двух загрузчиков (ScriptHookVDotNet и Ultimate ASI Loader; LemonUI.SHVDN3.dll уже встроен через Costura). Строго для одиночного режима — в GTA Online с ним заходить нельзя.",
-    "connection_req": "USB или Bluetooth через встроенный мост DualSense Bridge (ручная распаковка .rar).",
+    "connection_req": "USB или Bluetooth через встроенный мост DS5SenseLink (ручная распаковка .rar).",
     "pair_with": [],
     "prerequisites_ru": [
       "ScriptHookV (dev-c.com), ScriptHookVDotNet и Ultimate ASI Loader (LemonUI уже встроен через Costura)",
@@ -209,7 +211,8 @@
       "Ручной запуск установщика _Setup.exe после скачивания",
       "Кабель USB (или DS5Dongle) и отключённый Steam Input в свойствах игры"
     ],
-    "notes": "Установщик _Setup.exe (MIT). Скачивается в downloads/mods/ с расчётом SHA-256 — никогда не запускается автоматически."
+    "notes": "Установщик _Setup.exe (MIT). Скачивается в downloads/mods/ с расчётом SHA-256 — никогда не запускается автоматически.",
+    "pinned_sha256": "e980708e178bbf2075778ff1e6c216109dde25e15db40ee52b6b70804dba8ca4"
   },
   {
     "id": "tpetsas_dead_space",
@@ -247,7 +250,8 @@
       "Ручной запуск установщика _Setup.exe после скачивания",
       "Кабель USB (или DS5Dongle) и отключённый Steam Input в свойствах игры"
     ],
-    "notes": "Установщик _Setup.exe (MIT). Требует ручного подтверждения запуска после проверки SHA-256."
+    "notes": "Установщик _Setup.exe (MIT). Требует ручного подтверждения запуска после проверки SHA-256.",
+    "pinned_sha256": "013e577971144c44bdca5731aeecf974967973f9c2f4351a810f3971c9f9d571"
   },
   {
     "id": "tpetsas_doom2016",
@@ -285,7 +289,8 @@
       "Ручной запуск установщика _Setup.exe после скачивания",
       "Кабель USB (или DS5Dongle) и отключённый Steam Input в свойствах игры"
     ],
-    "notes": "Установщик _Setup.exe (MIT) для DOOM 2016. Автозапуск отключён в целях безопасности."
+    "notes": "Установщик _Setup.exe (MIT) для DOOM 2016. Автозапуск отключён в целях безопасности.",
+    "pinned_sha256": "da174650127485817e5a873c2bf64c952a6e0d264da3a8971f4f15d41ac1bc39"
   },
   {
     "id": "tpetsas_sh2_pacemaker",
@@ -405,7 +410,8 @@
       "Базовый модуль InputNext (устанавливается из каталога)",
       "SKSE64 (Skyrim Script Extender) и кабель USB для полной HD-вибрации"
     ],
-    "notes": "Адаптер адаптивных триггеров, USB HD-вибрации и подсветки для Skyrim SE (x64, требует InputNext)."
+    "notes": "Адаптер адаптивных триггеров, USB HD-вибрации и подсветки для Skyrim SE (x64, требует InputNext).",
+    "pinned_sha256": "1a2b9558831e87f6cd0447d658c8c000c55d567b2e016156dd3d07bc80cd1e5d"
   },
   {
     "id": "osyka_inputnext_fallout4",
@@ -416,14 +422,14 @@
       "fallout_4"
     ],
     "repo": "osyka-yuri/InputNextAdapters",
-    "version": "fallout4/v0.3.0",
+    "version": "fallout4/v0.4.0",
     "license": "MIT",
     "stars": 0,
     "trust": "community",
     "bridge_mode": "companion",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNextAdapters/releases/tags/fallout4/v0.3.0",
-    "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/fallout4/v0.3.0",
+    "release_api_url": "https://api.github.com/repos/osyka-yuri/InputNextAdapters/releases/tags/fallout4/v0.4.0",
+    "page_url": "https://github.com/osyka-yuri/InputNextAdapters/releases/tag/fallout4/v0.4.0",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "requires": [
@@ -448,7 +454,8 @@
       "Базовый модуль InputNext (устанавливается из каталога)",
       "F4SE (Fallout 4 Script Extender) и кабель USB для полной HD-вибрации"
     ],
-    "notes": "Адаптер адаптивных триггеров, USB HD-вибрации и подсветки для Fallout 4 (x64, требует InputNext)."
+    "notes": "Адаптер адаптивных триггеров, USB HD-вибрации и подсветки для Fallout 4 (x64, требует InputNext).",
+    "pinned_sha256": "6885baa0f25866ff06337fa01541ccaa3df7f405fa89a9f7b844fc3b16d90fa7"
   },
   {
     "id": "piereacy_fh_enhanced",
@@ -480,21 +487,24 @@
       "Тонкая настройка кривых педалей и дорожной отдачи под свой стиль вождения",
       "Не трогает файлы игры — безопасно для онлайна, работает по Data Out телеметрии"
     ],
-    "community_review": "Один из самых любимых инструментов у игроков Forza на DualSense (почти 100 звёзд на GitHub): хвалят за точное чувство сцепления шин и полную безопасность для онлайна. Важно: наш DualSense Bridge уже умеет принимать телеметрию Forza сам вообще без модов — эту утилиту стоит ставить, если хочется ещё более тонкой настройки.",
+    "community_review": "Один из самых любимых инструментов у игроков Forza на DualSense (почти 100 звёзд на GitHub): хвалят за точное чувство сцепления шин и полную безопасность для онлайна. Важно: наш DS5SenseLink уже умеет принимать телеметрию Forza сам вообще без модов — эту утилиту стоит ставить, если хочется ещё более тонкой настройки.",
     "connection_req": "USB или Bluetooth; в настройках Forza нужно включить передачу телеметрии (Data Out).",
     "pair_with": [],
     "prerequisites_ru": [
       "Ручной запуск утилиты .exe после проверки SHA-256",
       "Включить Data Out (передачу телеметрии) в настройках HUD Forza Horizon"
     ],
-    "notes": "Специализированный Windows-компаньон (.exe) для Forza Horizon 4/5/6 с проверкой .sha256 — не запускается автоматически. В DualSense Bridge также уже встроен приёмник телеметрии Forza."
+    "notes": "Специализированный Windows-компаньон (.exe) для Forza Horizon 4/5/6 с проверкой .sha256 — не запускается автоматически. В DS5SenseLink также уже встроен приёмник телеметрии Forza.",
+    "pinned_sha256": "cd9e52cccd75568486b829de98f79c5c43838309fb92b8c3b3def166065a97a7"
   },
   {
     "id": "adudumax_gamepad_assist",
     "name": "DualSense-Gamepad-Assist",
     "tier": "github_release",
     "category": "Companion",
-    "games": [],
+    "games": [
+      "assetto_corsa"
+    ],
     "repo": "Adudumax/DualSense-Gamepad-Assist",
     "version": "v1.0.1",
     "license": "None",
@@ -516,13 +526,14 @@
       "Вибрация двигателя, поребриков, пробуксовки и неровностей трассы",
       "Удобная панель настроек прямо внутри игры"
     ],
-    "community_review": "Хорошо известен среди игроков Assetto Corsa с Custom Shaders Patch: помогает комфортно ехать на геймпаде и даёт богатую обратную связь. Если вы играете без модификации CSP, достаточно встроенной телеметрии DualSense Bridge, которая работает сразу.",
+    "community_review": "Хорошо известен среди игроков Assetto Corsa с Custom Shaders Patch: помогает комфортно ехать на геймпаде и даёт богатую обратную связь. Если вы играете без модификации CSP, достаточно встроенной телеметрии DS5SenseLink, которая работает сразу.",
     "connection_req": "USB или Bluetooth; требуется Assetto Corsa с установленным Custom Shaders Patch.",
     "pair_with": [],
     "prerequisites_ru": [
       "Assetto Corsa с установленным Custom Shaders Patch (CSP)"
     ],
-    "notes": "Помощник руления, профилей и адаптивных триггеров DualSense для Assetto Corsa (CSP)."
+    "notes": "Помощник руления, профилей и адаптивных триггеров DualSense для Assetto Corsa (CSP).",
+    "pinned_sha256": "e7b9293b4759ad3915eafb6e278316d40843c0cc2dc3a7c9084f7151b67bf739"
   },
   {
     "id": "ragnarok179_haptics_bridge",
@@ -530,9 +541,7 @@
     "tier": "github_release",
     "category": "Audio Haptics",
     "games": [
-      "doom_eternal",
-      "black_myth_wukong",
-      "stalker_2"
+      "beamng_drive"
     ],
     "repo": "ragnarok179/Enhanced-PS5-DualSense-Haptics-Bridge",
     "version": "V1.51",
@@ -544,23 +553,24 @@
     "release_api_url": "https://api.github.com/repos/ragnarok179/Enhanced-PS5-DualSense-Haptics-Bridge/releases/tags/V1.51",
     "page_url": "https://github.com/ragnarok179/Enhanced-PS5-DualSense-Haptics-Bridge/releases/tag/V1.51",
     "sha256_asset_pattern": null,
-    "requires_manual_exec": false,
+    "requires_manual_exec": true,
     "recommended": false,
     "recommended_label": "Альтернатива · внешний мост вибрации",
     "role": "companion",
-    "summary_ru": "Альтернативная открытая программа-мост для усиленной вибрации и курков DualSense; в DualSense Bridge живая аудио-вибрация уже встроена.",
+    "summary_ru": "Утилита телеметрии BeamNG.drive: передаёт вибрацию и динамические эффекты подвески/колёс на DualSense через ручной запуск.",
     "what_it_adds": [
       "Отдельный открытый мост (MIT) для экспериментов с вибрацией и курками",
       "Поддержка подключения как по USB, так и по Bluetooth",
       "Не изменяет файлы игры — запускается как внешнее приложение"
     ],
-    "community_review": "Нишевый открытый проект (изначально создавался для физической телеметрии BeamNG.drive). Для DOOM Eternal, Black Myth: Wukong и S.T.A.L.K.E.R. 2 его ставить необязательно: в нашем DualSense Bridge уже встроен собственный движок живой аудио-вибрации, который работает сразу и без конфликтов.",
+    "community_review": "Нишевый открытый проект (изначально создавался для физической телеметрии BeamNG.drive). Для DOOM Eternal, Black Myth: Wukong и S.T.A.L.K.E.R. 2 его ставить необязательно: в нашем DS5SenseLink уже встроен собственный движок живой аудио-вибрации, который работает сразу и без конфликтов.",
     "connection_req": "USB или Bluetooth; при запуске отключите встроенную аудио-вибрацию, чтобы не было двойного эффекта.",
     "pair_with": [],
     "prerequisites_ru": [
-      "Отключить встроенную живую аудио-вибрацию DualSense Bridge на время работы, чтобы эффекты не двоились"
+      "Отключить встроенную живую аудио-вибрацию DS5SenseLink на время работы, чтобы эффекты не двоились"
     ],
-    "notes": "Альтернативный открытый мост вибрации (MIT). В DualSense Bridge уже встроена собственная живая аудио-вибрация."
+    "notes": "Альтернативный открытый мост вибрации (MIT). В DS5SenseLink уже встроена собственная живая аудио-вибрация.",
+    "pinned_sha256": "d131b9ed3fab344dc397e9fdc15970637cd08639898e8de3a735793c14913b7e"
   },
   {
     "id": "awalol_ds5dongle",
@@ -609,7 +619,8 @@
       "deathloop",
       "plague_tale_requiem",
       "the_finals",
-      "battlefield_6"
+      "battlefield_6",
+      "cyberpunk_2077"
     ],
     "repo": "awalol/DS5Dongle",
     "version": "v0.8.0",
@@ -673,9 +684,10 @@
     "pair_with": [],
     "prerequisites_ru": [
       "Плата Raspberry Pi Pico 2 W с прошивкой DS5_Bridge",
-      "Не запускать одновременно с DualSense Bridge на одном контроллере"
+      "Не запускать одновременно с DS5SenseLink на одном контроллере"
     ],
-    "notes": "Внешний мост DualSense и оболочка для донгла Pico 2 W (лицензия AGPL-3.0)."
+    "notes": "Внешний мост DualSense и оболочка для донгла Pico 2 W (лицензия AGPL-3.0).",
+    "pinned_sha256": "59dd034d70bece35731df01322f64f546b6026589e16d72fcdef8702fb7ba765"
   },
   {
     "id": "wujekfoliarz_dualsensey",
@@ -703,14 +715,15 @@
       "Настройка тачпада как мыши, гироскопа и пользовательских курков",
       "Полностью бесплатный открытый проект без подписок"
     ],
-    "community_review": "Хорошо зарекомендовавшая себя бесплатная альтернатива платным программам вроде DSX. Внимание: для эмуляции требует драйвер ViGEmBus, и её не стоит держать запущенной одновременно с DualSense Bridge — две программы будут мешать друг другу управлять геймпадом.",
-    "connection_req": "USB или Bluetooth; закрывайте DualSense Bridge на время работы DualSenseY.",
+    "community_review": "Хорошо зарекомендовавшая себя бесплатная альтернатива платным программам вроде DSX. Внимание: для эмуляции требует драйвер ViGEmBus, и её не стоит держать запущенной одновременно с DS5SenseLink — две программы будут мешать друг другу управлять геймпадом.",
+    "connection_req": "USB или Bluetooth; закрывайте DS5SenseLink на время работы DualSenseY.",
     "pair_with": [],
     "prerequisites_ru": [
       "Драйвер ViGEmBus (только для режимов эмуляции Xbox 360 / DualShock 4)",
-      "Закрывать DualSense Bridge на время работы DualSenseY"
+      "Закрывать DS5SenseLink на время работы DualSenseY"
     ],
-    "notes": "Популярная C++ утилита DualSenseY v2 (релиз 59, MIT)."
+    "notes": "Популярная C++ утилита DualSenseY v2 (релиз 59, MIT).",
+    "pinned_sha256": "96fc1467659f5bc0b0c0bbc56b3ec61c3ca3da4f4eebf59e9009c573c469c8c9"
   },
   {
     "id": "scripthookvdotnet",
@@ -720,15 +733,15 @@
     "games": [
       "gta5_legacy"
     ],
-    "repo": "scripthookvdotnet/scripthookvdotnet",
-    "version": "latest",
+    "repo": "scripthookvdotnet/scripthookvdotnet-nightly",
+    "version": "v3.7.0-nightly.211",
     "license": "Zlib",
     "stars": 1385,
     "trust": "verified",
     "bridge_mode": "mod_loader",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/scripthookvdotnet/scripthookvdotnet/releases/latest",
-    "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet/releases",
+    "release_api_url": "https://api.github.com/repos/scripthookvdotnet/scripthookvdotnet-nightly/releases/tags/v3.7.0-nightly.211",
+    "page_url": "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/tag/v3.7.0-nightly.211",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "story_only": true,
@@ -748,16 +761,15 @@
       "ScriptHookV (dev-c.com) и .NET Framework 4.8 в папке GTA V Legacy (только сюжетный режим)",
       "Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4)"
     ],
-    "notes": "Обязательный .NET загрузчик для dualsense4GTA5 и DualSenseV в GTA V Legacy. Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4)."
+    "notes": "Обязательный .NET загрузчик для dualsense4GTA5 и DualSenseV в GTA V Legacy. Для GTA V >= 1.0.3258 используйте scripthookvdotnet-nightly (v3.6.0 вылетает по F4).",
+    "pinned_sha256": "a084fee07d5a535eef793c24d94373ab3f6bfe3437121f295e36cdadae826d2d"
   },
   {
     "id": "scripthookrdr2dotnet_v2",
     "name": "ScriptHookRDR2DotNet-V2 (RDR2 Loader)",
     "tier": "github_release",
     "category": "Mod Loader",
-    "games": [
-      "rdr2"
-    ],
+    "games": [],
     "repo": "Halen84/ScriptHookRDR2DotNet-V2",
     "version": "latest",
     "license": "Zlib",
@@ -792,10 +804,7 @@
     "name": "LemonUI (GTA V / RDR2 Menu Framework)",
     "tier": "github_release",
     "category": "Mod Loader",
-    "games": [
-      "gta5_legacy",
-      "rdr2"
-    ],
+    "games": [],
     "repo": "LemonUIbyLemon/LemonUI",
     "version": "latest",
     "license": "MIT",
@@ -969,50 +978,13 @@
       "Работает через встроенный мост программы без платных приложений"
     ],
     "community_review": "Самый проверенный и известный мод адаптивных курков для Skyrim SE/AE на NexusMods: игроки особенно хвалят ощущение натяжения лука и магии. Для работы требуется стандартный SKSE64; архив .zip скачивается с официальной страницы NexusMods и безопасно ставится с откатом.",
-    "connection_req": "USB или Bluetooth через встроенный мост DualSense Bridge; требуется SKSE64.",
+    "connection_req": "USB или Bluetooth через встроенный мост DS5SenseLink; требуется SKSE64.",
     "pair_with": [],
     "prerequisites_ru": [
       "SKSE64 (Skyrim Script Extender) и Address Library for SKSE Plugins",
       "Скачать архив .zip вручную со страницы NexusMods #66165 и перетащить в окно программы"
     ],
-    "notes": "Луки, магия и щиты Skyrim SE/AE через встроенный мост DualSense Bridge. Безопасный локальный импорт .zip."
-  },
-  {
-    "id": "nexus_fh5_dsx_104",
-    "name": "Forza Horizon 5 DualSense Adaptive Triggers (NexusMods #104)",
-    "tier": "nexusmods",
-    "category": "NexusMods (Compliant)",
-    "games": [
-      "forza_horizon_5"
-    ],
-    "repo": "nexusmods:forzahorizon5/104",
-    "version": "NexusMods",
-    "license": "NexusMods ToS",
-    "stars": 0,
-    "trust": "nexus_compliant",
-    "bridge_mode": "dsx_udp",
-    "asset_type": "zip",
-    "release_api_url": "https://api.nexusmods.com/v1/games/forzahorizon5/mods/104/files.json",
-    "page_url": "https://www.nexusmods.com/forzahorizon5/mods/104",
-    "sha256_asset_pattern": null,
-    "requires_manual_exec": false,
-    "recommended": false,
-    "recommended_label": "Альтернатива · профиль через наш мост",
-    "role": "triggers_haptics",
-    "summary_ru": "Оригинальный проект адаптивных курков Forza Horizon 5 с NexusMods (#104): передаёт эффекты газа и тормоза через наш встроенный мост.",
-    "what_it_adds": [
-      "Адаптивное сопротивление тормоза (ABS) и газа при пробуксовке",
-      "Работает по официальной телеметрии Data Out без вмешательства в файлы игры",
-      "Совместим со встроенным мостом DualSense Bridge"
-    ],
-    "community_review": "Исторически первый популярный мод курков для FH5, но сейчас большинство игроков выбирают более современную и активно обновляемую утилиту FH-DualSense-Enhanced — либо просто пользуются встроенной телеметрией DualSense Bridge, которая работает сразу вообще без модов.",
-    "connection_req": "USB или Bluetooth; в игре нужно включить передачу телеметрии Data Out.",
-    "pair_with": [],
-    "prerequisites_ru": [
-      "Включить Data Out (передачу телеметрии) в настройках Forza Horizon 5",
-      "Скачать архив .zip вручную со страницы NexusMods #104 и перетащить в окно программы"
-    ],
-    "notes": "Альтернативный мод адаптивных триггеров Forza Horizon 5 через встроенный мост. Безопасный локальный импорт .zip с откатом."
+    "notes": "Луки, магия и щиты Skyrim SE/AE через встроенный мост DS5SenseLink. Безопасный локальный импорт .zip."
   },
   {
     "id": "tpetsas_dualsensitive",
@@ -1045,39 +1017,5 @@
     "pair_with": [],
     "prerequisites_ru": [],
     "notes": "Базовая C++ библиотека и агент адаптивных триггеров DualSense (MIT) для серии модов tpetsas."
-  },
-  {
-    "id": "josealissonbr_dualsenseat",
-    "name": "DualSenseAT (DSX Adaptive Trigger Profiles)",
-    "tier": "github_release",
-    "category": "Companion",
-    "games": [],
-    "repo": "josealissonbr/DualSenseAT",
-    "version": "latest",
-    "license": "MIT",
-    "stars": 50,
-    "trust": "community",
-    "bridge_mode": "dsx_udp",
-    "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/josealissonbr/DualSenseAT/releases/latest",
-    "page_url": "https://github.com/josealissonbr/DualSenseAT/releases",
-    "sha256_asset_pattern": null,
-    "requires_manual_exec": true,
-    "recommended": false,
-    "recommended_label": "Компаньон · коллекция профилей курков",
-    "role": "companion",
-    "summary_ru": "Открытая утилита на C# с готовыми профилями адаптивных курков для разных ПК-игр без родной поддержки DualSense.",
-    "what_it_adds": [
-      "Набор готовых пресетов сопротивления курков под разные жанры и игры",
-      "Совместимость со встроенным мостом DualSense Bridge",
-      "Открытый исходный код (MIT)"
-    ],
-    "community_review": "Удобный сборник профилей для экспериментов, но в нашем DualSense Bridge уже есть готовые режимы «Шутер», «Гонки» и «Сюжет» с автопереключением по играм. Архив требует ручной проверки перед запуском.",
-    "connection_req": "USB или Bluetooth через встроенный мост; запускайте только если нужны сторонние профили.",
-    "pair_with": [],
-    "prerequisites_ru": [
-      "Ручная проверка SHA-256 и запуск утилиты из архива после скачивания"
-    ],
-    "notes": "Коллекция профилей адаптивных триггеров DualSense через встроенный мост (требует ручной проверки SHA-256)."
   }
 ]

@@ -187,7 +187,7 @@ def test_v063_static_csp_loc_caps_and_canvas_contrast() -> None:
 
     # Spec #24b: DualSenseBridge.exe ctl copy string in easy_games_ui.js
     games_js = (STATIC_DIR / "easy_games_ui.js").read_text(encoding="utf-8")
-    assert "DualSenseBridge.exe ctl easy preset" in games_js
+    assert "DS5SenseLink.exe ctl easy preset" in games_js
     assert "dualsense-bridge ctl easy preset" not in games_js
 
     # Zero-PII check across owned static assets + this test
@@ -550,6 +550,7 @@ function walkText(n) {
     (n.childNodes || []).forEach(findDel);
   })(listNode);
   assert.ok(delBtn && delBtn.textContent === "Удалить");
+  app.win.DSB_WIDGETS = { confirmDialog: async () => true };
   delBtn.dispatch("click");
   await tick();
   assert.deepStrictEqual(deletedUrls, ["/api/catalog/games/my_indie"]);
@@ -883,7 +884,7 @@ def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canva
                 )
                 or ""
             )
-            assert ctl_cmd.startswith("DualSenseBridge.exe ctl easy preset "), ctl_cmd
+            assert ctl_cmd.startswith("DS5SenseLink.exe ctl easy preset "), ctl_cmd
 
             del_btn = page.locator(
                 f'#easy-games-list [data-game-id="{user_gid}"] button[data-delete-game]'
@@ -891,6 +892,8 @@ def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canva
             assert (del_btn.text_content() or "").strip() == "Удалить"
             manual_active["present"] = False
             del_btn.click()
+            page.wait_for_selector("#dsb-confirm-dialog[open]", timeout=3000)
+            page.click("#dsb-confirm-ok")
             page.wait_for_selector(
                 f'#easy-games-list [data-game-id="{user_gid}"]', state="detached", timeout=5000
             )

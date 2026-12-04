@@ -7,7 +7,6 @@ import ctypes
 import logging
 import math
 import ntpath
-import re
 import sys
 import threading
 from collections.abc import Callable
@@ -16,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from dualsense_bridge.audio import wasapi_com as _wc
+from dualsense_bridge.audio._com_primitives import _AUDIO_CTRL_RE
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ _SUPPORTED_HANDLER_IIDS = frozenset({
     IID_IACTIVATE_AUDIO_INTERFACE_COMPLETION_HANDLER.to_bytes(),
 })
 _EXCLUDED_PROCESS_NAMES: frozenset[str] = frozenset({"system", "system idle process"})
-_CTRL_RE = re.compile(r"[\x00-\x1F\x7F]+")
+_MAX_TOOLHELP_ITERATIONS: int = 32_768
 
 _byref, _P, _WFN = ctypes.byref, ctypes.POINTER, ctypes.WINFUNCTYPE
 _LONG, _INT, _VOIDP, _I64 = ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64
@@ -436,6 +436,9 @@ class Win32ProcessLoopbackCapture:
         self._ole32 = self._k32 = self._fn_get_next = self._fn_get_buf = self._fn_rel_buf = _NONE_A
         self._client, self._capture, self._event, self._co_init = _NONE_I, _NONE_I, _NONE_I, False
         self._co_init_tid: int | None = None
+        self._io_cond = threading.Condition(threading.Lock())
+        self._closing: bool = False
+        self._io_inflight: int = 0
 
     def __enter__(self) -> Win32ProcessLoopbackCapture:
         return self
@@ -556,6 +559,8 @@ class Win32ProcessLoopbackCapture:
         self.close()
         if not is_process_loopback_supported(self._os_build, platform=self._platform):
             raise ProcessLoopbackUnsupportedError(f"Need Win build >= {MIN_PROCESS_LOOPBACK_BUILD}")
+        with self._io_cond:
+            self._closing = False
         self._ole32, self._k32, mm = self._ole32_loader(), self._k32_loader(), self._mm_loader()
         self._co_init = _wc._co_init_mta(self._ole32)
         self._co_init_tid = threading.get_ident() if self._co_init else None
@@ -578,15 +583,31 @@ class Win32ProcessLoopbackCapture:
 
     def read_stereo_frames(self, timeout_ms: int = _wc.CAPTURE_WAIT_TIMEOUT_MS) -> _StereoFrames:
         """Wait for WASAPI capture event and drain available 48 kHz float32 stereo frames."""
-        return _wc._read_capture_stereo_frames(
-            self._capture,
-            self._event,
-            self._k32,
-            self._ensure_capture_vtable,
-            timeout_ms=timeout_ms,
-            label="Process loopback",
-            next_pkt_label="GetNextPacketSize",
-        )
+        safe_timeout = _wc._validate_capture_timeout_ms(timeout_ms)
+        with self._io_cond:
+            if self._closing or not self._capture or not self._event or not self._k32:
+                return []
+            cap_ptr, evt, k32 = self._capture, self._event, self._k32
+            vtable = self._ensure_capture_vtable()
+            if None in vtable:
+                return []
+            self._io_inflight += 1
+        try:
+            return _wc._read_capture_stereo_frames(
+                cap_ptr,
+                evt,
+                k32,
+                lambda: vtable,
+                timeout_ms=safe_timeout,
+                label="Process loopback",
+                next_pkt_label="GetNextPacketSize",
+                is_closing=lambda: self._closing,
+            )
+        finally:
+            with self._io_cond:
+                self._io_inflight -= 1
+                if self._io_inflight == 0:
+                    self._io_cond.notify_all()
 
     def _stop_and_release_com(self, client: int | None, capture: int | None) -> None:
         try:
@@ -603,22 +624,33 @@ class Win32ProcessLoopbackCapture:
 
     def close(self) -> None:
         """Stop stream, release COM interfaces & Win32 event, and uninit COM (idempotent)."""
-        client, capture = self._client, self._capture
-        self._client = self._capture = None
-        self._fn_get_next = self._fn_get_buf = self._fn_rel_buf = None
+        with self._io_cond:
+            self._closing = True
+            evt_wake, k32_wake = self._event, self._k32
+        if evt_wake and k32_wake is not None:
+            set_evt = getattr(k32_wake, "SetEvent", None)
+            if callable(set_evt):
+                with contextlib.suppress(Exception):
+                    set_evt(evt_wake)
+        with self._io_cond:
+            while self._io_inflight > 0:
+                self._io_cond.wait()
+            client, capture = self._client, self._capture
+            evt, k32 = self._event, self._k32
+            ole32, co_init, co_tid = self._ole32, self._co_init, self._co_init_tid
+            self._client = self._capture = self._event = None
+            self._fn_get_next = self._fn_get_buf = self._fn_rel_buf = None
+            self._co_init = False
+            self._co_init_tid = None
         try:
             self._stop_and_release_com(client, capture)
         finally:
             try:
-                if (evt := self._event) and self._k32:
-                    self._event = None
-                    self._k32.CloseHandle(evt)
+                if evt and k32:
+                    k32.CloseHandle(evt)
             finally:
-                if self._co_init and self._ole32:
-                    co_tid = self._co_init_tid
-                    self._co_init = False
-                    self._co_init_tid = None
-                    _wc._co_uninit_if_same_thread(self._ole32, co_tid, "Process loopback")
+                if co_init and ole32:
+                    _wc._co_uninit_if_same_thread(ole32, co_tid, "Process loopback")
 
 
 def enumerate_audio_candidate_processes(
@@ -636,9 +668,11 @@ def enumerate_audio_candidate_processes(
     try:
         entry = ProcessEntry32W(dwSize=ctypes.sizeof(ProcessEntry32W))
         ok = bool(k32.Process32FirstW(snap, _byref(entry)))
-        while ok:
+        iters = 0
+        while ok and iters < _MAX_TOOLHELP_ITERATIONS:
+            iters += 1
             pid = int(entry.th32ProcessID)
-            exe = ntpath.basename(_CTRL_RE.sub("", entry.szExeFile).strip()).strip()
+            exe = ntpath.basename(_AUDIO_CTRL_RE.sub("", entry.szExeFile).strip()).strip()
             if pid > 0 and pid != 4 and exe and exe.lower() not in _EXCLUDED_PROCESS_NAMES:
                 by_pid.setdefault(pid, ProcessCandidate(pid=pid, exe_name=exe))
             ok = bool(k32.Process32NextW(snap, _byref(entry)))

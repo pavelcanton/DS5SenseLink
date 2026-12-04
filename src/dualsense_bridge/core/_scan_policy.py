@@ -6,11 +6,14 @@ import contextlib
 import json
 import os
 import pathlib
+import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar, cast
 
 from dualsense_bridge.core._runtime._fs_guard import (
+    _is_unc_or_device_path,
+    _stat_is_symlink_or_reparse,
     atomic_write_text,
     has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,
@@ -20,7 +23,11 @@ from dualsense_bridge.core._runtime._fs_guard import (
     read_bounded_regular_text,
     refuse_symlink_or_reparse,
 )
-from dualsense_bridge.paths import default_catalogs_dir, user_data_dir
+from dualsense_bridge.paths import (
+    ALLOWED_PF_GAME_LIBRARY_SUBPATHS,
+    default_catalogs_dir,
+    user_data_dir,
+)
 
 MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024  # 4 MiB read cap for VDF/ACF/Epic/XML manifests
 MAX_CUSTOM_SCAN_DIRS: int = 32
@@ -102,6 +109,7 @@ _LOCALAPPDATA_BLOCKED_SUBDIRS: tuple[str, ...] = (
     "Microsoft",
     "Packages",
     "DualSenseBridge",
+    "DS5SenseLink",
 )
 _POSIX_PROTECTED_ROOTS: frozenset[str] = frozenset(
     {"etc", "usr", "bin", "sbin", "proc", "sys", "dev", "system"}
@@ -160,12 +168,15 @@ def _has_control_chars(text: str) -> bool:
 
 
 def _validate_local_abs_dir_str(raw: str) -> pathlib.Path | None:
-    """Reject UNC, device prefixes, NUL bytes, '..' segments, reserved/ADS names, and rel paths."""
+    """Reject UNC, device prefixes, NUL bytes, '..' segments, trailing space/dot, reserved/ADS."""
     cleaned = raw.strip()
     if not cleaned or "\x00" in cleaned:
         return None
     norm_slash = cleaned.replace("\\", "/")
     if norm_slash.startswith(("//", "/??/")) or ".." in norm_slash.split("/"):
+        return None
+    raw_segs = [s for s in norm_slash.split("/") if s]
+    if any(seg.endswith((" ", ".")) for seg in raw_segs[1:]):
         return None
     candidate = pathlib.Path(cleaned)
     if not candidate.is_absolute() or ".." in candidate.parts:
@@ -226,12 +237,28 @@ def _is_locallow_path(resolved: pathlib.Path) -> bool:
     )
 
 
+_WIN_PF_ENV_VARS: frozenset[str] = frozenset({"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"})
+
+
+def _is_allowed_pf_game_subtree(resolved: pathlib.Path, pf_root: pathlib.Path) -> bool:
+    """Allow strictly nested game folders under standard Program Files game-library subtrees."""
+    if resolved == pf_root or not resolved.is_relative_to(pf_root):
+        return False
+    rel_parts = tuple(p.lower() for p in resolved.relative_to(pf_root).parts)
+    return any(
+        len(rel_parts) > len(lib) and rel_parts[: len(lib)] == lib
+        for lib in ALLOWED_PF_GAME_LIBRARY_SUBPATHS
+    )
+
+
 def _is_protected_env_root(resolved: pathlib.Path) -> bool:
     for var in _WIN_PROTECTED_ENV_VARS:
         prot = _resolve_env_path(var)
-        if prot is not None and (
-            resolved == prot or resolved.is_relative_to(prot) or prot.is_relative_to(resolved)
-        ):
+        if prot is None:
+            continue
+        if var in _WIN_PF_ENV_VARS and _is_allowed_pf_game_subtree(resolved, prot):
+            continue
+        if resolved == prot or resolved.is_relative_to(prot) or prot.is_relative_to(resolved):
             return True
     for var in _WIN_EXACT_BLOCKED_ENV_VARS:
         exact = _resolve_env_path(var)
@@ -262,13 +289,32 @@ def _is_protected_scan_root(resolved: pathlib.Path) -> bool:
     parts = resolved.parts
     if len(parts) >= 2 and len(parts[0]) >= 2 and parts[0][1] == ":":
         top = parts[1].lower()
-        if top in _WIN_BLOCKED_TOP_DIRS or top.startswith("program files"):
+        if top in _WIN_BLOCKED_TOP_DIRS:
             return True
+        if top.startswith("program files"):
+            pf_root = pathlib.Path(parts[0]) / parts[1]
+            if not _is_allowed_pf_game_subtree(resolved, pf_root):
+                return True
         if len(parts) == 2 and top == "users":
             return True
     elif len(parts) >= 2 and parts[0] == "/" and parts[1].lower() in _POSIX_PROTECTED_ROOTS:
         return True
     return _is_protected_env_root(resolved)
+
+
+def _resolve_deepest_existing_ancestor(path: pathlib.Path) -> pathlib.Path:
+    """Resolve the deepest existing ancestor to catch 8.3 short names (e.g. PROGRA~1) offline."""
+    tail: list[str] = []
+    cur = path
+    while cur != cur.parent:
+        try:
+            if cur.exists():
+                return cur.resolve().joinpath(*reversed(tail))
+        except OSError:
+            break
+        tail.append(cur.name)
+        cur = cur.parent
+    return path
 
 
 def _validate_scan_dir_syntax(raw: str | pathlib.Path) -> pathlib.Path:
@@ -298,7 +344,13 @@ def validate_scan_dir_policy(raw: str | pathlib.Path) -> pathlib.Path:
         or str(normalized).replace("/", "\\").startswith("\\\\")
     ):
         raise ValueError("Custom scan directory must resolve to a local directory")
-    if _is_protected_scan_root(normalized):
+    effective = _resolve_deepest_existing_ancestor(normalized)
+    if (
+        effective == effective.parent
+        or str(effective).replace("/", "\\").startswith("\\\\")
+    ):
+        raise ValueError("Custom scan directory must resolve to a local directory")
+    if _is_protected_scan_root(normalized) or _is_protected_scan_root(effective):
         raise ValueError("Refusing protected system directory for custom game scanning")
     try:
         if candidate.exists():
@@ -313,8 +365,8 @@ def validate_scan_dir_policy(raw: str | pathlib.Path) -> pathlib.Path:
                 raise ValueError("Refusing protected system directory for custom game scanning")
             return resolved
     except OSError:
-        return normalized
-    return normalized
+        return effective
+    return effective
 
 
 def validate_safe_scan_dir(raw: str | pathlib.Path) -> pathlib.Path:
@@ -340,6 +392,23 @@ def validate_safe_scan_dir(raw: str | pathlib.Path) -> pathlib.Path:
     return resolved
 
 
+def _entry_is_symlink_or_reparse(
+    entry: os.DirEntry[str],
+    child: pathlib.Path,
+    is_sym: Callable[[pathlib.Path], bool],
+) -> bool:
+    stat_fn = getattr(entry, "stat", None)
+    if is_sym is not is_symlink_or_reparse or stat_fn is None:
+        return is_sym(child)
+    if _is_unc_or_device_path(child):
+        return True
+    try:
+        st = stat_fn(follow_symlinks=False)
+    except OSError:
+        return True
+    return _stat_is_symlink_or_reparse(st)
+
+
 def _list_safe_child_dirs(
     cur: pathlib.Path, segment: str, *, limit: int | None = None
 ) -> list[pathlib.Path]:
@@ -354,7 +423,9 @@ def _list_safe_child_dirs(
                 if segment != "*" and entry.name.lower() != seg_low:
                     continue
                 child = pathlib.Path(entry.path)
-                if entry.is_dir(follow_symlinks=False) and not is_sym(child):
+                if entry.is_dir(follow_symlinks=False) and not _entry_is_symlink_or_reparse(
+                    entry, child, is_sym
+                ):
                     out.append(child)
     except OSError:
         return []
@@ -382,21 +453,32 @@ def _resolve_safe_layout_dirs(
     return dirs[:_MAX_LAYOUT_SCAN_DIRS]
 
 
-def _find_safe_exe_in_dir(
+def _find_all_safe_exes_in_dir(
     leaf_dir: pathlib.Path, wanted_lower: frozenset[str] | Mapping[str, object]
-) -> pathlib.Path | None:
+) -> list[pathlib.Path]:
     is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
+    hits: list[pathlib.Path] = []
     try:
         with os.scandir(leaf_dir) as entries:
             for entry in entries:
                 if entry.name.lower() not in wanted_lower:
                     continue
                 child = pathlib.Path(entry.path)
-                if entry.is_file(follow_symlinks=False) and not is_sym(child):
-                    return child
+                if entry.is_file(follow_symlinks=False) and not _entry_is_symlink_or_reparse(
+                    entry, child, is_sym
+                ):
+                    hits.append(child)
     except OSError:
-        return None
-    return None
+        return []
+    hits.sort(key=lambda p: p.name.lower())
+    return hits
+
+
+def _find_safe_exe_in_dir(
+    leaf_dir: pathlib.Path, wanted_lower: frozenset[str] | Mapping[str, object]
+) -> pathlib.Path | None:
+    hits = _find_all_safe_exes_in_dir(leaf_dir, wanted_lower)
+    return hits[0] if hits else None
 
 
 def _list_safe_dir_files(
@@ -412,7 +494,9 @@ def _list_safe_dir_files(
                 if not low.startswith(pref_low) or not low.endswith(suf_low):
                     continue
                 child = pathlib.Path(entry.path)
-                if entry.is_file(follow_symlinks=False) and not is_sym(child):
+                if entry.is_file(follow_symlinks=False) and not _entry_is_symlink_or_reparse(
+                    entry, child, is_sym
+                ):
                     out.append(child)
     except OSError:
         return []
@@ -522,6 +606,27 @@ def _dedupe_scan_dirs(
     return out
 
 
+def _backup_corrupt_scan_dirs_if_needed(target: pathlib.Path) -> None:
+    from dualsense_bridge.core._runtime._fs_guard import (
+        backup_corrupt_file,
+        loads_strict_json,
+    )
+
+    if not target.exists() or is_symlink_or_reparse(target):
+        return
+    try:
+        raw = read_bounded_regular_text(target, max_bytes=65_536)
+        parsed = loads_strict_json(raw)
+        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+            return
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        backup_corrupt_file(target, max_bytes=65_536)
+        return
+    except OSError:
+        return
+    backup_corrupt_file(target, max_bytes=65_536)
+
+
 def _write_scan_dirs_validated(
     dirs: Sequence[str | pathlib.Path],
     data_dir: pathlib.Path | None,
@@ -535,8 +640,10 @@ def _write_scan_dirs_validated(
         raise ValueError(f"Maximum of {MAX_USER_SCAN_DIRS} custom scan directories allowed")
     root = _resolve_scan_dirs_root(data_dir)
     refuse_symlink_or_reparse(root, label="user data directory")
+    target = root / _USER_SCAN_DIRS_FILE
+    _backup_corrupt_scan_dirs_if_needed(target)
     encoded = json.dumps(cleaned, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    atomic_write_text(root / _USER_SCAN_DIRS_FILE, encoded)
+    atomic_write_text(target, encoded)
     return cleaned
 
 
@@ -599,3 +706,97 @@ def remove_user_scan_dir(
         remaining_raw, validate_scan_dir_policy, strict=False, cap=MAX_USER_SCAN_DIRS
     )
     return _write_scan_dirs_validated(valid_remaining, root, validator=validate_scan_dir_policy)
+
+
+class _DirScanCache:
+    """Single-pass bounded os.scandir cache shared across custom layout probing and BFS."""
+
+    def __init__(self, budget: int) -> None:
+        self.remaining = max(0, budget)
+        self._cache: dict[pathlib.Path, tuple[list[pathlib.Path], list[pathlib.Path]]] = {}
+
+    def scan(self, cur: pathlib.Path) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
+        cached = self._cache.get(cur)
+        if cached is not None:
+            return cached
+        is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
+        if self.remaining <= 0 or is_sym(cur):
+            return [], []
+        self.remaining -= 1
+        files: list[pathlib.Path] = []
+        dirs: list[pathlib.Path] = []
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name.lower())
+        except OSError:
+            self._cache[cur] = (files, dirs)
+            return files, dirs
+        use_fast_stat = is_sym is is_symlink_or_reparse
+        for entry in entries:
+            child = pathlib.Path(entry.path)
+            stat_fn = getattr(entry, "stat", None) if use_fast_stat else None
+            if stat_fn is not None:
+                try:
+                    st = stat_fn(follow_symlinks=False)
+                except OSError:
+                    continue
+                if _is_unc_or_device_path(child) or _stat_is_symlink_or_reparse(st):
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    files.append(child)
+                elif stat.S_ISDIR(st.st_mode):
+                    dirs.append(child)
+                continue
+            try:
+                is_f = entry.is_file(follow_symlinks=False)
+                is_d = not is_f and entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_f and not is_sym(child):
+                files.append(child)
+            elif is_d and not is_sym(child):
+                dirs.append(child)
+        self._cache[cur] = (files, dirs)
+        return files, dirs
+
+    def list_child_dirs(
+        self,
+        cur: pathlib.Path,
+        segment: str,
+        *,
+        skip_assets: bool = False,
+        limit: int | None = None,
+    ) -> list[pathlib.Path]:
+        _, dirs = self.scan(cur)
+        seg_low = segment.lower()
+        out: list[pathlib.Path] = []
+        for child in dirs:
+            low = child.name.lower()
+            if segment != "*" and low != seg_low:
+                continue
+            if skip_assets and segment == "*" and low in _SKIP_CUSTOM_ASSET_DIRS:
+                continue
+            out.append(child)
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def resolve_layout_dirs(
+        self, root: pathlib.Path, segments: tuple[str, ...]
+    ) -> list[pathlib.Path]:
+        dirs = [root]
+        for seg in segments:
+            nxt: list[pathlib.Path] = []
+            for cur in dirs:
+                remaining = _MAX_LAYOUT_SCAN_DIRS - len(nxt)
+                if remaining <= 0 or self.remaining <= 0:
+                    break
+                nxt.extend(
+                    self.list_child_dirs(
+                        cur, seg, skip_assets=(seg == "*"), limit=remaining
+                    )
+                )
+            if not nxt:
+                return []
+            dirs = nxt
+        return dirs[:_MAX_LAYOUT_SCAN_DIRS]

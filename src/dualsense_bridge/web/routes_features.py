@@ -7,7 +7,7 @@ import pathlib
 import sys
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Annotated, Any
 
 from aiohttp import web
@@ -64,6 +64,7 @@ from dualsense_bridge.web.http_utils import (
     reject_null_fields,
     safe_static_file_response,
     sanitize_error_message,
+    strict_json_response,
     strict_optional_str,
     strict_str,
     validate_catalog_id,
@@ -74,6 +75,7 @@ from dualsense_bridge.web.http_utils import (
 )
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+from dualsense_bridge.web.routes_ops import register_ops_routes
 
 
 class ExportRecipeRequest(BaseModel):
@@ -293,7 +295,7 @@ async def _handle_recipe_export(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": {"code": code, "length": len(code)}})
+    return strict_json_response({"ok": True, "data": {"code": code, "length": len(code)}})
 
 
 async def _apply_and_save_recipe(
@@ -316,6 +318,11 @@ async def _apply_and_save_recipe(
             label=f"recipe:{label_name}",
             explicit_led_brightness=explicit_led,
         )
+        if any(
+            getattr(decoded, field, None) is not None
+            for field in ("haptics_dsp", "reactive_triggers", "trigger_detents", "led_mode")
+        ):
+            await asyncio.to_thread(engine.apply_recipe_overrides, profile or decoded)
     return saved_dump
 
 
@@ -340,7 +347,7 @@ async def _handle_recipe_import(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response(
+    return strict_json_response(
         {
             "ok": True,
             "data": {
@@ -371,12 +378,16 @@ async def _handle_channel_test(request: web.Request) -> web.Response:
     raw_reason = result.get("reason")
     if isinstance(raw_reason, str) and raw_reason:
         result["reason"] = sanitize_error_message(ValueError(raw_reason))
-    return web.json_response({"ok": True, "data": result})
+    return strict_json_response({"ok": True, "data": result})
 
 
 async def _handle_audio_trigger_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return web.json_response({"ok": True, "data": engine.get_audio_trigger_status()})
+    try:
+        data = await asyncio.to_thread(engine.get_audio_trigger_status)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_audio_trigger_update(request: web.Request) -> web.Response:
@@ -385,11 +396,13 @@ async def _handle_audio_trigger_update(request: web.Request) -> web.Response:
         req = AudioTriggerPatchRequest.model_validate(await parse_json_object(request))
         patch = req.model_dump(exclude_none=True)
         status = await asyncio.to_thread(engine.update_audio_trigger_config, patch)
+        if isinstance(cfg := status.get("config"), dict):
+            await asyncio.to_thread(engine.persist_pro_feature_config, "audio_trigger", cfg)
     except (ValidationError, ValueError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 async def _handle_audio_trigger_test(request: web.Request) -> web.Response:
@@ -408,7 +421,7 @@ async def _handle_audio_trigger_test(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 class ModPreviewRequest(BaseModel):
@@ -492,10 +505,10 @@ def _host_os_build() -> int:
 
 
 def _running_dsx_port(app: web.Application) -> int | None:
-    for val in app.values():
-        if isinstance(val, DsxUdpServer) and val.is_running:
-            return val.bound_port
-    return None
+    from dualsense_bridge.web.routes_live import APP_DSX_KEY
+
+    dsx = app.get(APP_DSX_KEY)
+    return dsx.bound_port if isinstance(dsx, DsxUdpServer) and dsx.is_running else None
 
 
 def _parse_doctor_export_format(request: web.Request) -> str:
@@ -510,19 +523,31 @@ def _parse_doctor_export_format(request: web.Request) -> str:
     return fmt
 
 
-def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, object]:
+def _build_doctor_export_sync(
+    engine: Any, own_port: int | None, *, catalog_games: Sequence[Any] | None = None
+) -> dict[str, object]:
     snap = engine.get_snapshot()
     arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
     inp = snap.get("input", {}) if isinstance(snap, dict) else {}
+    standby = bool(snap.get("is_mock", False)) and snap.get("explicit_mock") is False
+    conn_mode = (
+        "none" if standby
+        else (arb.get("connection_mode", "unknown") if isinstance(arb, dict) else "")
+    )
     device_meta: dict[str, object] = {
-        "connected": bool(snap.get("connected", False)),
+        "connected": False if standby else bool(snap.get("connected", False)),
         "is_mock": bool(snap.get("is_mock", False)),
-        "connection_mode": arb.get("connection_mode", "unknown") if isinstance(arb, dict) else "",
-        "battery_percent": inp.get("battery_percent") if isinstance(inp, dict) else None,
+        "connection_mode": conn_mode,
+        "battery_percent": (
+            None if standby else (inp.get("battery_percent") if isinstance(inp, dict) else None)
+        ),
         "board_revision": snap.get("board_revision"),
         "ds5_dongle": snap.get("ds5_dongle"),
     }
-    report = run_diagnostics(own_dsx_port=own_port)
+    dongle_tel = getattr(engine, "dongle_telemetry", None)
+    report = run_diagnostics(
+        own_dsx_port=own_port, catalog_games=catalog_games, dongle_telemetry=dongle_tel
+    )
     bundle = build_doctor_export_bundle(
         report, app_version=__version__, os_build=_host_os_build(), device_meta=device_meta
     )
@@ -532,13 +557,18 @@ def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, ob
 
 async def _handle_doctor_export(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
+    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
     try:
         export_fmt = _parse_doctor_export_format(request)
     except ValueError as exc:
         return error_response_for(exc, status=400)
     try:
+        games = mgr.games if mgr is not None else None
         bundle = await asyncio.to_thread(
-            _build_doctor_export_sync, engine, _running_dsx_port(request.app)
+            _build_doctor_export_sync,
+            engine,
+            _running_dsx_port(request.app),
+            catalog_games=games,
         )
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
@@ -617,7 +647,7 @@ async def _handle_mods_plan(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": plan})
+    return strict_json_response({"ok": True, "data": plan})
 
 
 async def _handle_mods_preview(request: web.Request) -> web.Response:
@@ -630,7 +660,7 @@ async def _handle_mods_preview(request: web.Request) -> web.Response:
         resolved = await asyncio.to_thread(
             validate_safe_game_dir,
             tpath,
-            extra_blocked_roots=(inst._staging_root, inst._backup_root),
+            extra_blocked_roots=(inst.staging_root, inst.backup_root),
         )
         preview = await asyncio.to_thread(inst.preview_install_overlap, req.mod_id, resolved)
     except (FileNotFoundError, KeyError) as exc:
@@ -642,7 +672,7 @@ async def _handle_mods_preview(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     out = {**preview, "target_label": _extract_leaf_label(str(resolved))}
-    return web.json_response({"ok": True, "data": out})
+    return strict_json_response({"ok": True, "data": out})
 
 
 def _rollback_game_and_clear_yield(app: web.Application, game_id: str) -> dict[str, Any]:
@@ -696,3 +726,4 @@ def register_feature_routes(
     app.router.add_get("/api/doctor/export", _handle_doctor_export)
     app.router.add_post("/api/doctor/action", _handle_doctor_action)
     app.router.add_post("/api/easy/games/{game_id}/yield", _handle_easy_game_yield)
+    register_ops_routes(app)

@@ -1296,7 +1296,7 @@ def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
 
         def read_stereo_frames(self, timeout_ms: int = 10) -> list[tuple[float, float]]:
             del timeout_ms
-            time.sleep(0.003)
+            time.sleep(0.008)
             return []
 
         def close(self) -> None:
@@ -1309,7 +1309,7 @@ def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
         mock, profile_dir=tmp_path / "empty_sil", live_haptics=worker_e, explicit_mock=True
     )
     eng.update_trigger_detents_config(
-        {"enabled": True, "detent_positions": [96], "strength": 0.9, "pulse_ms": 20.0}
+        {"enabled": True, "detent_positions": [96], "strength": 0.9, "pulse_ms": 30.0}
     )
     eng.start_live_haptics("mock")
     try:
@@ -1329,7 +1329,7 @@ def test_fw3_round1_live_stream_factory_restore_mixer_and_empty_silence(
             peak_seen = max(peak_seen, st_now.peak_left)
             if peak_seen > 0.05 and st_now.frames_processed >= 512:
                 break
-            time.sleep(0.003)
+            time.sleep(0.001)
         assert peak_seen > 0.05 and eng.get_live_haptics_status().frames_processed >= 512
 
         # Phase C: pulse finishes -> silence meters reset back to 0.0

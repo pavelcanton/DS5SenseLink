@@ -77,13 +77,13 @@ def _stale_pre_v061_mod(raw: dict[str, Any], **overrides: Any) -> dict[str, Any]
 def test_v062_version_bump_package_pyproject_and_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert __version__ == "0.6.4"
+    assert __version__ == "0.7.0"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.6.4"' in pyproject
+    assert 'version = "0.7.0"' in pyproject
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert "0.6.4" in capsys.readouterr().out
+    assert "0.7.0" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -231,7 +231,7 @@ def test_v062_stale_synced_mods_merge_preserves_bundled_ux_and_drops_deprecated(
 def test_v062_mods_catalog_27_mods_dependencies_and_prerequisites_ru_audit() -> None:
     cat = ModCatalog()
     entries = cat.list_entries()
-    assert len(entries) == 27
+    assert len(entries) == 25
     all_ids = {m.id for m in entries}
 
     # Explicit required dependencies & beginner-friendly prerequisites_ru

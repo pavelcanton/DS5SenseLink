@@ -10,7 +10,11 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from dualsense_bridge.core._runtime._pii import scrub_local_identity
+from dualsense_bridge.core._runtime._pii import (
+    ANSI_ESCAPE_RE,
+    DISALLOWED_CTRL_RE,
+    scrub_local_identity,
+)
 from dualsense_bridge.core.profiles import BUILTIN_PROFILES, sanitize_profile_id
 from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
@@ -30,10 +34,8 @@ BT_BANDWIDTH_ADVISORY: str = (
 _LEDS, _MAX_ERR_LEN = SLOT_PLAYER_LED_MASKS, 200
 _DEFAULT_INPUT, _OFF_TRIG = InputState(), TriggerEffect(mode="off")
 _MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})$")
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_CTRL_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]+"
-)
+_ANSI_CSI_RE = ANSI_ESCAPE_RE
+_CTRL_RE = DISALLOWED_CTRL_RE
 _WS_RE = re.compile(r"\s+")
 _KV_PATH_SEP_RE = re.compile(
     r"[ \t]+(?=[A-Za-z_][\w-]*=(?:\\\\|[A-Za-z]:[\\/]"
@@ -169,10 +171,15 @@ class _SlotRecord:
     player_led_mask: int = 0x04
     profile_id: str = "default"
     last_error: str | None = None
+    profile_gen: int = 0
+    sent_profile_gen: int = 0
+    pending_cmd: OutputCommand | None = None
+    sent_transport: ControllerTransport | None = None
     def reset_secondary(self, *, clear_device: bool = True) -> None:
         if clear_device:
             self.device_info, self.player_led_mask = None, _LEDS[self.slot_id]
         self.transport, self.connected, self.latest_input, self.last_error = None, False, None, None
+        self.sent_transport = None
 def _same_unopened(s: _SlotRecord, path: str) -> bool:
     return (
         not s.transport
@@ -210,6 +217,7 @@ class MultiControllerHub:
         self._synced_paths: set[str] | None = None
         self._opening: dict[int, tuple[str, int, int]] = {}
         self._slots = [_SlotRecord(i, player_led_mask=_LEDS[i]) for i in range(self._max_slots)]
+        self._slot_io_locks = [threading.Lock() for _ in range(self._max_slots)]
     def _snap_locked(self, s: _SlotRecord) -> ControllerSlotSnapshot:
         info, inp = s.device_info, (s.latest_input if s.connected else None)
         return ControllerSlotSnapshot(
@@ -285,15 +293,21 @@ class MultiControllerHub:
         s.device_info, s.connected, s.last_error = dev, False, None
         self._opening[sid] = (_path_key(dev.path), epoch, tok)
         return (sid, dev, epoch, tok)
-    def _reset_unopened_locked(self, sid: int, dev: DeviceInfo, epoch: int) -> None:
+    def _reset_unopened_locked(
+        self, sid: int, dev: DeviceInfo, epoch: int, token: int | None = None
+    ) -> None:
+        cur = self._opening.get(sid)
+        if token is not None and (cur is None or cur[2] != token):
+            return
         if self._epoch == epoch and _same_unopened(s := self._slots[sid], dev.path):
             s.reset_secondary(clear_device=True)
     def _release_opening_locked(
         self, sid: int, dev: DeviceInfo, epoch: int, token: int, *, reset: bool) -> None:
-        if (cur := self._opening.get(sid)) is not None and cur[2] == token:
+        owned = (cur := self._opening.get(sid)) is not None and cur[2] == token
+        if owned:
             del self._opening[sid]
-        if reset:
-            self._reset_unopened_locked(sid, dev, epoch)
+            if reset:
+                self._reset_unopened_locked(sid, dev, epoch)
     def _reconcile_and_allocate_locked(
         self, cands: dict[str, DeviceInfo], ep: int) -> tuple[list[_CloseTarget], list[_OpenPlan]]:
         to_close, to_open, assigned = list[_CloseTarget](), list[_OpenPlan](), set[str]()
@@ -322,6 +336,14 @@ class MultiControllerHub:
             s0.connected and s0.device_info is not None
             and _path_key(s0.device_info.path) == path_key
         )
+    def get_secondary_device_paths(self) -> set[str]:
+        """Return lowercase HID paths currently assigned to secondary slots (1..N)."""
+        with self._lock:
+            return {
+                s.device_info.path.lower()
+                for s in self._slots[1:]
+                if s.device_info is not None and s.device_info.path
+            }
     def evict_secondary_path(self, device_path: str) -> None:
         """Close and clear any secondary slot or in-flight open matching device_path."""
         if not isinstance(device_path, str):
@@ -344,18 +366,21 @@ class MultiControllerHub:
         self, sid: int, dev: DeviceInfo, epoch: int, token: int,
         tx: ControllerTransport | None = None, leds: int | None = None) -> bool:
         pk, paths, cur = _path_key(dev.path), self._synced_paths, self._opening.get(sid)
+        owned = cur is not None and cur[2] == token
         stale = (
             self._epoch != epoch
-            or cur is None or cur[2] != token
+            or not owned
             or (paths is not None and pk not in paths)
             or self._is_primary_path_locked(pk)
         )
         if stale:
-            self._reset_unopened_locked(sid, dev, epoch)
+            if owned:
+                self._reset_unopened_locked(sid, dev, epoch, token)
             return False
         if tx is not None:
             s = self._slots[sid]
             s.device_info, s.transport, s.connected, s.last_error = dev, tx, True, None
+            s.sent_transport = None
             if leds is not None:
                 s.player_led_mask = leds
         return True
@@ -377,6 +402,18 @@ class MultiControllerHub:
             sent_pid, sent_leds = cur_pid, cmd.player_leds
         with self._lock:
             return self._commit_open_locked(sid, eff, epoch, token, tx=tx, leds=sent_leds)
+    def _record_open_failure_locked(
+        self, sid: int, dev: DeviceInfo, epoch: int, token: int, err: str
+    ) -> None:
+        s, paths, cur = self._slots[sid], self._synced_paths, self._opening.get(sid)
+        pk = _path_key(dev.path)
+        if cur is None or cur[2] != token:
+            return
+        if (paths is not None and pk not in paths) or self._is_primary_path_locked(pk):
+            self._reset_unopened_locked(sid, dev, epoch, token)
+        elif self._epoch == epoch and _same_unopened(s, dev.path):
+            s.reset_secondary(clear_device=False)
+            s.last_error = err
     def _open_slot(self, sid: int, dev: DeviceInfo, epoch: int, token: int) -> None:
         tx: ControllerTransport | None = None
         eff_dev, handled = dev, False
@@ -397,18 +434,7 @@ class MultiControllerHub:
             err = _scrub_dev(exc, eff_dev)
             logger.warning("Secondary slot %d open/init failed: %s", sid, err)
             with self._lock:
-                s, paths, cur = self._slots[sid], self._synced_paths, self._opening.get(sid)
-                pk = _path_key(dev.path)
-                evicted = (
-                    cur is None or cur[2] != token
-                    or (paths is not None and pk not in paths)
-                    or self._is_primary_path_locked(pk)
-                )
-                if evicted:
-                    self._reset_unopened_locked(sid, dev, epoch)
-                elif self._epoch == epoch and _same_unopened(s, dev.path):
-                    s.reset_secondary(clear_device=False)
-                    s.last_error = err
+                self._record_open_failure_locked(sid, dev, epoch, token, err)
         finally:
             try:
                 if tx is not None:
@@ -497,9 +523,34 @@ class MultiControllerHub:
         with self._lock:
             s = self._slots[sid]
             s.profile_id = safe_id
-            tx, dev = (s.transport if s.connected else None), s.device_info
-        if tx is not None:
-            self._send_and_record(sid, tx, dev, safe_cmd)
+            s.profile_gen += 1
+            s.pending_cmd = safe_cmd
+            if not s.connected or s.transport is None:
+                return self._snap_locked(s)
+        with self._slot_io_locks[sid]:
+            while True:
+                with self._lock:
+                    s = self._slots[sid]
+                    if not s.connected or s.transport is None:
+                        return self._snap_locked(s)
+                    if s.sent_transport is s.transport and s.sent_profile_gen == s.profile_gen:
+                        return self._snap_locked(s)
+                    gen, cur_pid, cur_cmd = s.profile_gen, s.profile_id, s.pending_cmd
+                    tx, dev = s.transport, s.device_info
+                cmd = (
+                    cur_cmd
+                    if cur_cmd is not None
+                    else self._sanitize_cmd(
+                        sid, self._resolve_profile_cmd(sid, cur_pid), force_leds=True
+                    )
+                )
+                if not self._send_and_record(sid, tx, dev, cmd):
+                    break
+                with self._lock:
+                    s = self._slots[sid]
+                    if s.transport is tx and s.profile_gen == gen:
+                        s.sent_transport, s.sent_profile_gen = tx, gen
+                        return self._snap_locked(s)
         with self._lock:
             return self._snap_locked(self._slots[sid])
     def apply_slot_output(self, slot_id: int, command: OutputCommand) -> bool:

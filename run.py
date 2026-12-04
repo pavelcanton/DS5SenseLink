@@ -1,4 +1,4 @@
-"""Zero-install launcher for DualSense Bridge (`py run.py doctor` / `py run.py serve --mock`)."""
+"""Zero-install launcher for DS5SenseLink (`py run.py doctor` / `py run.py serve --mock`)."""
 
 from __future__ import annotations
 

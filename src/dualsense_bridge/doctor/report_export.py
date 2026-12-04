@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import math
+import pathlib
 import time
 from collections.abc import Mapping
 from typing import Any
 
-from dualsense_bridge.doctor._scrub import _scrub_diag_value, _scrub_pii_text
+from dualsense_bridge.doctor._diag_log import (
+    get_recent_log_entries,
+    read_bounded_log_tail,
+    read_last_crash,
+)
+from dualsense_bridge.doctor._scrub import _MAX_SCRUB_DEPTH, _scrub_diag_value, _scrub_pii_text
 from dualsense_bridge.doctor.models import DiagnosticReport
+
+SUPPORT_BUNDLE_KIND: str = "dualsense_bridge_support_bundle"
 
 _SENSITIVE_META_KEYS: frozenset[str] = frozenset(
     {
@@ -70,8 +79,11 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
 
 
 def _is_sensitive_meta_key(norm_key: str) -> bool:
-    return norm_key in _SENSITIVE_META_KEYS or any(
-        tok in norm_key for tok in _SENSITIVE_META_TOKENS
+    leaf = norm_key.replace("\\", "/").rsplit("/", 1)[-1]
+    return (
+        norm_key in _SENSITIVE_META_KEYS
+        or leaf in _SENSITIVE_META_KEYS
+        or any(tok in norm_key for tok in _SENSITIVE_META_TOKENS)
     )
 
 
@@ -80,36 +92,77 @@ def _is_secret_holder(value: object) -> bool:
     return "secret" in cls_name or callable(getattr(value, "get_secret_value", None))
 
 
-def _sanitize_meta_value(value: object, *, key: str | None = None) -> object:
-    if _is_secret_holder(value):
+def _sanitize_scalar_meta_value(value: object, *, key: str | None) -> object:
+    scrubbed = _scrub_diag_value(value, key=key)
+    if scrubbed is None or isinstance(scrubbed, (str, bool, int)):
+        return scrubbed
+    if isinstance(scrubbed, float):
+        return scrubbed if math.isfinite(scrubbed) else None
+    if _is_secret_holder(scrubbed):
         return "<redacted>"
-    if isinstance(value, Mapping):
-        return _sanitize_device_meta(value)
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_meta_value(item, key=key) for item in value]
-    return _scrub_diag_value(value, key=key)
+    return _scrub_pii_text(str(scrubbed))
 
 
-def _sanitize_device_meta(device_meta: Mapping[str, object] | None) -> dict[str, object]:
-    if not device_meta:
+def _sanitize_meta_value(
+    value: object,
+    *,
+    key: str | None = None,
+    _depth: int = 0,
+    _seen: frozenset[int] = frozenset(),
+) -> object:
+    if _depth >= _MAX_SCRUB_DEPTH or _is_secret_holder(value):
+        return "<redacted>"
+    if isinstance(value, (Mapping, list, tuple, set, frozenset)):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return "<redacted>"
+        next_seen = _seen | {obj_id}
+        if isinstance(value, Mapping):
+            return _sanitize_device_meta(value, _depth=_depth + 1, _seen=next_seen)
+        items = [
+            _sanitize_meta_value(item, key=key, _depth=_depth + 1, _seen=next_seen)
+            for item in value
+        ]
+        return sorted(items, key=str) if isinstance(value, (set, frozenset)) else items
+    return _sanitize_scalar_meta_value(value, key=key)
+
+
+def _sanitize_device_meta(
+    device_meta: Mapping[str, object] | None,
+    *,
+    _depth: int = 0,
+    _seen: frozenset[int] = frozenset(),
+) -> dict[str, object]:
+    if not device_meta or _depth >= _MAX_SCRUB_DEPTH:
         return {}
+    next_seen = _seen | {id(device_meta)}
     cleaned: dict[str, object] = {}
     for raw_key, raw_val in device_meta.items():
-        key = _scrub_pii_text(str(raw_key)).strip()
+        raw_str = str(raw_key)
+        raw_norm = raw_str.strip().lower().replace("-", "_")
+        key = _scrub_pii_text(raw_str).strip()
         if not key:
             continue
         norm = key.lower().replace("-", "_")
-        if _is_sensitive_meta_key(norm):
+        if _is_sensitive_meta_key(raw_norm) or _is_sensitive_meta_key(norm):
             cleaned[key] = "<redacted>"
         else:
-            cleaned[key] = _sanitize_meta_value(raw_val, key=key)
+            cleaned[key] = _sanitize_meta_value(
+                raw_val, key=raw_str, _depth=_depth + 1, _seen=next_seen
+            )
     return cleaned
 
 
 def _md_cell(value: object) -> str:
     raw = "" if value is None else str(value)
     text = _scrub_pii_text(raw)
-    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+    return (
+        text.replace("|", "\\|")
+        .replace("`", "'")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+    )
 
 
 def _render_meta_section(safe_meta: Mapping[str, object]) -> list[str]:
@@ -117,7 +170,8 @@ def _render_meta_section(safe_meta: Mapping[str, object]) -> list[str]:
         return []
     lines = ["", "### Device & Telemetry Metadata", ""]
     for key in sorted(safe_meta):
-        lines.append(f"- **{key}:** `{_md_cell(safe_meta[key])}`")
+        safe_key = _md_cell(key).replace("*", "\\*").replace("#", "\\#")
+        lines.append(f"- **{safe_key}:** `{_md_cell(safe_meta[key])}`")
     return lines
 
 
@@ -171,7 +225,7 @@ def build_doctor_export_bundle(
     rec_port = report_dict.get("recommended_usbip_port", 3241)
 
     md_lines: list[str] = [
-        "## DualSense Bridge System Doctor Report",
+        "## DS5SenseLink System Doctor Report",
         "",
         f"- **App Version:** `{_md_cell(safe_version)}`",
         f"- **Windows Build:** `{safe_build}`",
@@ -198,4 +252,43 @@ def build_doctor_export_bundle(
     }
 
 
-__all__ = ["build_doctor_export_bundle"]
+def build_support_bundle(
+    report: DiagnosticReport,
+    *,
+    app_version: str,
+    os_build: int,
+    device_meta: Mapping[str, object] | None = None,
+    runtime_summary: Mapping[str, object] | None = None,
+    data_dir: pathlib.Path | None = None,
+) -> dict[str, object]:
+    """Build a unified Zero-PII Support Bundle combining Doctor, diagnostic logs, and crash info."""
+    doctor_export = build_doctor_export_bundle(
+        report, app_version=app_version, os_build=os_build, device_meta=device_meta
+    )
+    ring_entries = get_recent_log_entries()
+    file_tail = read_bounded_log_tail(data_dir=data_dir)
+    last_crash = read_last_crash(data_dir=data_dir)
+    safe_runtime = _sanitize_device_meta(runtime_summary) if runtime_summary else {}
+    safe_ver = _scrub_pii_text(str(app_version or "unknown")).strip() or "unknown"
+    valid_build = isinstance(os_build, int) and not isinstance(os_build, bool)
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "kind": SUPPORT_BUNDLE_KIND,
+        "app_version": safe_ver,
+        "os_build": int(os_build) if valid_build else 0,
+        "generated_at": doctor_export["generated_at"],
+        "privacy": "Zero-PII scrubbed support bundle (no paths, usernames, emails, MACs, or keys)",
+        "doctor": doctor_export,
+        "diagnostic_logs": {
+            "ring_count": len(ring_entries),
+            "ring": ring_entries,
+            "file_tail": file_tail,
+        },
+        "last_crash": last_crash,
+        "runtime_summary": safe_runtime,
+    }
+    cleaned: dict[str, object] = _scrub_diag_value(payload)
+    return cleaned
+
+
+__all__ = ["SUPPORT_BUNDLE_KIND", "build_doctor_export_bundle", "build_support_bundle"]

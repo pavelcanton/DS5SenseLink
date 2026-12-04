@@ -866,7 +866,7 @@ class TestT1Win05ExportAndActions:
         md = str(bundle["markdown"])
         js_text = json.dumps(bundle["json"])
 
-        assert "## DualSense Bridge System Doctor Report" in md
+        assert "## DS5SenseLink System Doctor Report" in md
         assert "`0.6.4`" in md and "`22631`" in md and "BDM-050" in md
         assert "`ok=1, info=1, warn=1, error=1`" in md
         assert "- **detected:** `False`" in md

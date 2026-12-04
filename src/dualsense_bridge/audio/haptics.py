@@ -11,7 +11,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from dualsense_bridge.audio.dsp import BiquadFilter
 from dualsense_bridge.protocol.constants import (
@@ -39,6 +39,7 @@ _MAX_HAPTICS_SAMPLE_RATE: int = 768_000
 _MAX_HAPTICS_AUX_GAIN: float = 16.0
 _MAX_RUMBLE_GAIN: float = 1e100
 _BT_TLV_STRUCT = struct.Struct("<64b")
+_PACK_480X4_I16 = struct.Struct("<1920h")
 _PACK_512X4_I16 = struct.Struct("<2048h")
 _RumbleOsc = tuple[float, float, float, float, float, float, float, float, float, float]
 
@@ -244,6 +245,11 @@ class RumbleToVcmSynthesizer:
         return frames
 
 
+def _is_biquad_ovf_risk(lz1: float, lz2: float, rz1: float, rz2: float) -> bool:
+    return not (-1e50 < lz1 < 1e50 and -1e50 < lz2 < 1e50
+                and -1e50 < rz1 < 1e50 and -1e50 < rz2 < 1e50)
+
+
 def _guard_biquad_ovf(
     yl: float, lz1: float, lz2: float, yr: float, rz1: float, rz2: float, sb: float
 ) -> tuple[float, float, float, float, float, float, bool]:
@@ -251,9 +257,7 @@ def _guard_biquad_ovf(
         yl = lz1 = lz2 = 0.0
     if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
         yr = rz1 = rz2 = 0.0
-    still = not (-1e50 < lz1 < 1e50 and -1e50 < lz2 < 1e50
-                 and -1e50 < rz1 < 1e50 and -1e50 < rz2 < 1e50)
-    return yl, lz1, lz2, yr, rz1, rz2, still
+    return yl, lz1, lz2, yr, rz1, rz2, _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
 
 
 class AudioToHapticsProcessor:
@@ -297,17 +301,16 @@ class AudioToHapticsProcessor:
         lb0, lb1, lb2, la1, la2 = self._lpf_left.coefficients
         rb0, rb1, rb2, ra1, ra2 = self._lpf_right.coefficients
         lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
-        chk_ovf = not (-1e50 < lz1 < 1e50 and -1e50 < lz2 < 1e50
-                       and -1e50 < rz1 < 1e50 and -1e50 < rz2 < 1e50)
+        chk_ovf = _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
         amp_h, amp_l, sh, ch, dsh, dch, sl, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
-        isf, sb, df, eg = math.isfinite, _STATE_SAFE_BOUND, _DENORMAL_FLUSH, gain
+        sb, df, eg = _STATE_SAFE_BOUND, _DENORMAL_FLUSH, gain
         pre_l, pre_r = list[float](), list[float]()
         app_l, app_r = pre_l.append, pre_r.append
         for rl, rr in zip(in_l, in_r, strict=False):
             if not (-1.0 <= rl <= 1.0):
-                rl = (1.0 if rl > 1.0 else -1.0) if isf(rl) else 0.0
+                rl = _clamp_unit_sample(rl)
             if not (-1.0 <= rr <= 1.0):
-                rr = (1.0 if rr > 1.0 else -1.0) if isf(rr) else 0.0
+                rr = _clamp_unit_sample(rr)
             if is_duck:
                 dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
                 rl, rr = dm + side, dm - side
@@ -395,6 +398,55 @@ class AudioToHapticsProcessor:
         )
         return list(zip(out_l, out_r, strict=True))
 
+    def _run_fused_4ch_buf(
+        self, frames: Sequence[tuple[float, float]], osc: _RumbleOsc | None, gain: float
+    ) -> list[int]:
+        cfg = self._config
+        is_duck, has_osc = cfg.haptics_mode == "transient_center_duck", osc is not None
+        dk, boost, hgain = 1.0 - cfg.center_duck_strength, cfg.transient_boost, cfg.haptics_gain
+        ef, es, af, as_ = self._env_fast, self._env_slow, self._alpha_fast, self._alpha_slow
+        lb0, lb1, lb2, la1, la2 = self._lpf_left.coefficients
+        rb0, rb1, rb2, ra1, ra2 = self._lpf_right.coefficients
+        lz1, lz2, rz1, rz2 = *self._lpf_left.state, *self._lpf_right.state
+        chk_ovf = _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
+        ah, al, sh, ch, dsh, dch, slo, cl, dsl, dcl = osc if osc is not None else (0.0,) * 10
+        sb, df, eg, buf = _STATE_SAFE_BOUND, _DENORMAL_FLUSH, hgain, [0] * (len(frames) * 4)
+        rnd, tanh, clamp, sc = round, math.tanh, _clamp_unit_sample, _scale_speaker_pair
+        g1, gp, s, idx = gain == 1.0, gain > 0.0, 32767.0, 0
+        for sl, sr in frames:
+            rl = sl if -1.0 <= sl <= 1.0 else clamp(sl)
+            rr = sr if -1.0 <= sr <= 1.0 else clamp(sr)
+            if gp:
+                buf[idx], buf[idx + 1] = (rnd(rl * s), rnd(rr * s)) if g1 else sc(sl, sr, gain)
+            if is_duck:
+                dm, side = 0.5 * (rl + rr) * dk, 0.5 * (rl - rr)
+                rl, rr = dm + side, dm - side
+                en = max(-rl if rl < 0.0 else rl, -rr if rr < 0.0 else rr)
+                ef, es = ef + af * (en - ef), es + as_ * (en - es)
+                if not (-sb < ef < sb and -sb < es < sb):
+                    ef = es = 0.0
+                tr = (ef - es) * 4.0
+                eg = hgain * (1.0 + boost * (2.0 if tr > 2.0 else tr)) if tr > 0.0 else hgain
+            yl, yr = lb0 * rl + lz1, rb0 * rr + rz1
+            lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
+            rz1, rz2 = rb1 * rr - ra1 * yr + rz2, rb2 * rr - ra2 * yr
+            if chk_ovf:
+                yl, lz1, lz2, yr, rz1, rz2, chk_ovf = _guard_biquad_ovf(
+                    yl, lz1, lz2, yr, rz1, rz2, sb
+                )
+            if has_osc:
+                hv, lt = sh * ah, slo * al
+                vl, vr = yl * eg + hv * 0.9 + lt * 0.25, yr * eg + hv * 0.35 + lt * 0.9
+                sh, ch = sh * dch + ch * dsh, ch * dch - sh * dsh
+                slo, cl = slo * dcl + cl * dsl, cl * dcl - slo * dsl
+            else:
+                vl, vr = yl * eg, yr * eg
+            buf[idx + 2] = rnd(tanh(0.0 if -df < vl < df else vl) * 32767.0)
+            buf[idx + 3] = rnd(tanh(0.0 if -df < vr < df else vr) * 32767.0)
+            idx += 4
+        self._commit_fused_state(lz1, lz2, rz1, rz2, ef, es)
+        return buf
+
     def process_to_vcm_and_4ch_pcm16(
         self,
         stereo_frames: Sequence[tuple[float, float]],
@@ -417,10 +469,36 @@ class AudioToHapticsProcessor:
         rumble_right: int = 0,
     ) -> bytes:
         """Produce 4-ch interleaved 16-bit PCM (FL, FR, VCM_L, VCM_R; mask 0x0033)."""
-        _, pcm = self.process_to_vcm_and_4ch_pcm16(
-            stereo_frames, rumble_left=rumble_left, rumble_right=rumble_right
+        n = len(stereo_frames)
+        if n == 0:
+            return b""
+        if not self._config.audio_to_haptics_enabled:
+            _, pcm = self.process_to_vcm_and_4ch_pcm16(
+                stereo_frames, rumble_left=rumble_left, rumble_right=rumble_right
+            )
+            return pcm
+        l_mot = _sanitize_motor("rumble_left", rumble_left)
+        r_mot = _sanitize_motor("rumble_right", rumble_right)
+        has_rumble = self._config.rumble_to_vcm_enabled and (l_mot > 0.0 or r_mot > 0.0)
+        osc = (
+            self._rumble_synth._prepare_osc(
+                n, rumble_left, rumble_right, self._config.rumble_vcm_gain
+            )
+            if has_rumble
+            else None
         )
-        return pcm
+        gain = _validate_passthrough_gain(self._config.speaker_passthrough_gain)
+        return _pack_i16_buf(self._run_fused_4ch_buf(stereo_frames, osc, gain), n)
+
+
+def _safe_float_or_zero(value: float) -> float:
+    if type(value) is float:
+        return value if math.isfinite(value) else 0.0
+    try:
+        fv = float(value)
+    except OverflowError:
+        return 0.0
+    return fv if math.isfinite(fv) else 0.0
 
 
 def _fill_4ch_pcm16_samples(
@@ -429,31 +507,74 @@ def _fill_4ch_pcm16_samples(
     buf: list[int],
     gain: float,
 ) -> None:
-    isf, rnd = math.isfinite, round
+    rnd = round
     if gain == 0.0:
         idx = 2
         for vl, vr in vcm_frames:
             if not (-1.0 <= vl <= 1.0):
-                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+                vl = _clamp_unit_sample(vl)
             if not (-1.0 <= vr <= 1.0):
-                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+                vr = _clamp_unit_sample(vr)
             buf[idx], buf[idx + 1] = rnd(vl * 32767.0), rnd(vr * 32767.0)
             idx += 4
         return
     idx = 0
     for (sl, sr), (vl, vr) in zip(stereo_frames, vcm_frames, strict=True):
+        if type(sl) is not float:
+            sl = _safe_float_or_zero(sl)
+        if type(sr) is not float:
+            sr = _safe_float_or_zero(sr)
         ul, ur = sl * gain, sr * gain
         if not (-1.0 <= ul <= 1.0):
-            ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
+            ul = (1.0 if ul > 1.0 else -1.0) if math.isfinite(sl) else 0.0
         if not (-1.0 <= ur <= 1.0):
-            ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
+            ur = (1.0 if ur > 1.0 else -1.0) if math.isfinite(sr) else 0.0
         if not (-1.0 <= vl <= 1.0):
-            vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            vl = _clamp_unit_sample(vl)
         if not (-1.0 <= vr <= 1.0):
-            vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            vr = _clamp_unit_sample(vr)
         buf[idx], buf[idx + 1] = rnd(ul * 32767.0), rnd(ur * 32767.0)
         buf[idx + 2], buf[idx + 3] = rnd(vl * 32767.0), rnd(vr * 32767.0)
         idx += 4
+
+
+def _scale_speaker_pair(sl: float, sr: float, gain: float) -> tuple[int, int]:
+    if type(sl) is not float:
+        sl = _safe_float_or_zero(sl)
+    if type(sr) is not float:
+        sr = _safe_float_or_zero(sr)
+    ul, ur = sl * gain, sr * gain
+    if not (-1.0 <= ul <= 1.0):
+        ul = (1.0 if ul > 1.0 else -1.0) if math.isfinite(sl) else 0.0
+    if not (-1.0 <= ur <= 1.0):
+        ur = (1.0 if ur > 1.0 else -1.0) if math.isfinite(sr) else 0.0
+    return round(ul * 32767.0), round(ur * 32767.0)
+
+
+def _validate_passthrough_gain(speaker_passthrough_gain: float) -> float:
+    if isinstance(speaker_passthrough_gain, bool) or not isinstance(
+        speaker_passthrough_gain, (int, float)
+    ):
+        raise ValueError(
+            "speaker_passthrough_gain must be a number, "
+            f"got {type(speaker_passthrough_gain).__name__}"
+        )
+    try:
+        gain_f = float(speaker_passthrough_gain)
+    except OverflowError as exc:
+        raise ValueError("speaker_passthrough_gain out of float range") from exc
+    return gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
+
+
+def _pack_i16_buf(buf: list[int], n: int) -> bytes:
+    if n == 480:
+        return _PACK_480X4_I16.pack(*buf)
+    if n == 512:
+        return _PACK_512X4_I16.pack(*buf)
+    out_h = array.array("h", buf)
+    if sys.byteorder != "little":
+        out_h.byteswap()
+    return out_h.tobytes()
 
 
 def pack_4ch_pcm16(
@@ -467,28 +588,12 @@ def pack_4ch_pcm16(
         raise ValueError(
             f"stereo_frames ({n}) and vcm_frames ({len(vcm_frames)}) must have equal length"
         )
-    if isinstance(speaker_passthrough_gain, bool) or not isinstance(
-        speaker_passthrough_gain, (int, float)
-    ):
-        raise ValueError(
-            "speaker_passthrough_gain must be a number, "
-            f"got {type(speaker_passthrough_gain).__name__}"
-        )
-    try:
-        gain_f = float(speaker_passthrough_gain)
-    except OverflowError as exc:
-        raise ValueError("speaker_passthrough_gain out of float range") from exc
+    gain = _validate_passthrough_gain(speaker_passthrough_gain)
     if n == 0:
         return b""
-    gain = gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
     buf = [0] * (n * 4)
     _fill_4ch_pcm16_samples(stereo_frames, vcm_frames, buf, gain)
-    if n == 512:
-        return _PACK_512X4_I16.pack(*buf)
-    out_h = array.array("h", buf)
-    if sys.byteorder != "little":
-        out_h.byteswap()
-    return out_h.tobytes()
+    return _pack_i16_buf(buf, n)
 
 
 def encode_bt_haptics_tlv(vcm_stereo_48k: Sequence[tuple[float, float]]) -> bytes:
@@ -501,16 +606,16 @@ def encode_bt_haptics_tlv(vcm_stereo_48k: Sequence[tuple[float, float]]) -> byte
         )
     vals: list[int] = []
     append_v = vals.append
-    isf, rnd = math.isfinite, round
+    rnd = round
     scale = 127.0 / BT_HAPTICS_DECIMATION
     for start in range(0, expected_frames, BT_HAPTICS_DECIMATION):
         sum_l = 0.0
         sum_r = 0.0
         for lv, rv in vcm_stereo_48k[start : start + BT_HAPTICS_DECIMATION]:
             if not (-1.0 <= lv <= 1.0):
-                lv = (1.0 if lv > 1.0 else -1.0) if isf(lv) else 0.0
+                lv = _clamp_unit_sample(lv)
             if not (-1.0 <= rv <= 1.0):
-                rv = (1.0 if rv > 1.0 else -1.0) if isf(rv) else 0.0
+                rv = _clamp_unit_sample(rv)
             sum_l += lv
             sum_r += rv
         append_v(rnd(sum_l * scale))
@@ -523,12 +628,11 @@ def _compute_rms_peak(frames: Sequence[tuple[float, float]]) -> tuple[float, flo
     if n == 0:
         return 0.0, 0.0, 0.0, 0.0
     sum_l = sum_r = max_l2 = max_r2 = 0.0
-    isf = math.isfinite
     for lv, rv in frames:
         if not (-1.0 <= lv <= 1.0):
-            lv = (1.0 if lv > 1.0 else -1.0) if isf(lv) else 0.0
+            lv = _clamp_unit_sample(lv)
         if not (-1.0 <= rv <= 1.0):
-            rv = (1.0 if rv > 1.0 else -1.0) if isf(rv) else 0.0
+            rv = _clamp_unit_sample(rv)
         l2 = lv * lv
         r2 = rv * rv
         sum_l += l2
@@ -550,6 +654,8 @@ def _compute_rms_peak_planar(
     left: Sequence[float], right: Sequence[float]
 ) -> tuple[float, float, float, float]:
     n = len(left)
+    if n != len(right):
+        raise ValueError(f"left ({n}) and right ({len(right)}) must have equal length")
     if n == 0:
         return 0.0, 0.0, 0.0, 0.0
     mul = operator.mul
@@ -571,9 +677,17 @@ def _compute_rms_peak_planar(
 
 
 def _clamp_unit_sample(value: float) -> float:
-    if not math.isfinite(value):
+    if type(value) is float:
+        if not math.isfinite(value):
+            return 0.0
+        return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
+    try:
+        fv = float(value)
+    except OverflowError:
         return 0.0
-    return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
+    if not math.isfinite(fv):
+        return 0.0
+    return 1.0 if fv > 1.0 else (-1.0 if fv < -1.0 else fv)
 
 
 def resample_16_to_15(
@@ -582,15 +696,14 @@ def resample_16_to_15(
     """Linearly resample 512 stereo frames to 480 stereo frames (exact 16:15 = 512/480 grid)."""
     if len(stereo_512) != 512:
         raise ValueError(f"resample_16_to_15 expects exactly 512 frames, got {len(stereo_512)}")
-    isf = math.isfinite
     clean_l: list[float] = []
     clean_r: list[float] = []
     app_l, app_r = clean_l.append, clean_r.append
     for lv, rv in stereo_512:
         if not (-1.0 <= lv <= 1.0):
-            lv = (1.0 if lv > 1.0 else -1.0) if isf(lv) else 0.0
+            lv = _clamp_unit_sample(lv)
         if not (-1.0 <= rv <= 1.0):
-            rv = (1.0 if rv > 1.0 else -1.0) if isf(rv) else 0.0
+            rv = _clamp_unit_sample(rv)
         app_l(lv)
         app_r(rv)
     return [
@@ -654,6 +767,80 @@ def _resolve_planar_usb_io(
     return None
 
 
+def _validate_live_haptics_config(config: HapticsConfig) -> HapticsConfig:
+    if not isinstance(config, HapticsConfig):
+        raise TypeError(f"config must be HapticsConfig, got {type(config).__name__}")
+    if config.sample_rate != USB_AUDIO_SAMPLE_RATE:
+        raise ValueError(
+            f"LiveAudioHapticsWorker requires HapticsConfig.sample_rate == "
+            f"{USB_AUDIO_SAMPLE_RATE} Hz, got {config.sample_rate}"
+        )
+    return config
+
+
+def _validate_vcm_mixers(post_mixer: object, planar_mixer: object) -> None:
+    if post_mixer is not None and not callable(post_mixer):
+        raise TypeError("vcm_post_mixer must be callable or None")
+    if planar_mixer is not None and not callable(planar_mixer):
+        raise TypeError("vcm_planar_mixer must be callable or None")
+
+
+def _should_wait_hw(
+    req_mode: str, active_mode: str, has_usb_factory: bool,
+    conn_mode: str, transport_connected: bool, has_bt_sink: bool,
+) -> bool:
+    if req_mode == "mock":
+        return False
+    usb_wait = active_mode == "usb_4ch" and not has_usb_factory and conn_mode != "usb"
+    return not transport_connected or usb_wait or (active_mode == "bt_0x32" and not has_bt_sink)
+
+
+def _is_float_convertible_num(v: object) -> bool:
+    if type(v) is float:
+        return True
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        float(v)
+    except OverflowError:
+        return False
+    return True
+
+
+def _is_valid_planar_channel(ch: object, expected_len: int) -> bool:
+    if not isinstance(ch, list) or len(ch) != expected_len:
+        return False
+    for v in ch:
+        if type(v) is float:
+            continue
+        if not _is_float_convertible_num(v):
+            return False
+    return True
+
+
+def _apply_vcm_planar_mixer(
+    pl_mix: Callable[[list[float], list[float]], tuple[list[float], list[float]]] | None,
+    vl: list[float],
+    vr: list[float],
+) -> tuple[list[float], list[float]]:
+    if pl_mix is None:
+        return vl, vr
+    expected_len = len(vl)
+    try:
+        mixed = pl_mix(list(vl), list(vr))
+    except Exception as exc:
+        logger.debug("VCM planar mixer failed: %s", type(exc).__name__)
+        return vl, vr
+    if (
+        not isinstance(mixed, tuple)
+        or len(mixed) != 2
+        or not _is_valid_planar_channel(mixed[0], expected_len)
+        or not _is_valid_planar_channel(mixed[1], expected_len)
+    ):
+        return vl, vr
+    return mixed[0], mixed[1]
+
+
 def _run_planar_dsp_and_meters(
     proc: AudioToHapticsProcessor,
     in_l: Sequence[float],
@@ -662,7 +849,7 @@ def _run_planar_dsp_and_meters(
 ) -> tuple[list[float], list[float], float, float, float, float]:
     vl, vr = proc.process_to_vcm_planar(in_l, in_r)
     if pl_mix is not None:
-        vl, vr = pl_mix(vl, vr)
+        vl, vr = _apply_vcm_planar_mixer(pl_mix, vl, vr)
     rms_l, rms_r, peak_l, peak_r = _compute_rms_peak_planar(vl, vr)
     return vl, vr, rms_l, rms_r, peak_l, peak_r
 
@@ -687,10 +874,52 @@ def _apply_vcm_post_mixer(
         if not (
             isinstance(x, tuple)
             and len(x) == 2
-            and not isinstance(x[0], bool)
-            and not isinstance(x[1], bool)
-            and isinstance(x[0], (int, float))
-            and isinstance(x[1], (int, float))
+            and _is_float_convertible_num(x[0])
+            and _is_float_convertible_num(x[1])
         ):
             return vcm
     return mixed
+
+
+def _extend_bounded(buf: _Stereo, items: _Stereo, max_len: int) -> None:
+    buf.extend(items)
+    if len(buf) > max_len:
+        del buf[: len(buf) - max_len]
+
+
+def _next_bt_pacing_tick(prev_tick: float, now: float, cadence_s: float) -> float:
+    nxt = prev_tick + cadence_s
+    return now + cadence_s if now - nxt > cadence_s * 3.0 else nxt
+
+
+def _drive_usb_write_loop(
+    usb_render: Any, stereo: _Stereo, vcm: _Stereo, speaker_gain: float,
+    should_abort: Callable[[], bool], max_retries: int, sleep_fn: Callable[[float], None],
+) -> int:
+    total, offset, stalls = min(len(stereo), len(vcm)), 0, 0
+    while offset < total and not should_abort():
+        wrote = int(usb_render.write_frames(
+            stereo[offset:total], vcm[offset:total], speaker_gain=speaker_gain
+        ))
+        if wrote > 0:
+            offset, stalls = offset + min(wrote, total - offset), 0
+        else:
+            stalls += 1
+            if getattr(usb_render, "event_driven", False) or stalls >= max_retries:
+                break
+            sleep_fn(0.002)
+    return offset
+
+
+def _zip_planar_tail(
+    in_l: list[float], in_r: list[float], vl: list[float], vr: list[float], offset: int, total: int
+) -> tuple[_Stereo, _Stereo]:
+    return (
+        list(zip(in_l[offset:total], in_r[offset:total], strict=True)),
+        list(zip(vl[offset:total], vr[offset:total], strict=True)),
+    )
+
+
+def _set_stage(stage: list[str] | None, value: str) -> None:
+    if stage is not None:
+        stage[0] = value

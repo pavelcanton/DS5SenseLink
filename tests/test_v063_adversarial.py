@@ -96,17 +96,17 @@ def _contrast_ratio(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float
 @pytest.mark.unit
 def test_v063_version_bump_and_static_architecture_invariants() -> None:
     """Verify v0.6.4 version bump across files plus strict LOC/AST/layout caps."""
-    assert __version__ == "0.6.4"
+    assert __version__ == "0.7.0"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.6.4"' in pyproject
+    assert 'version = "0.7.0"' in pyproject
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     html_lines = html.splitlines()
     assert len(html_lines) < 795
-    assert "v0.6.4" in html
+    assert "v0.7.0" in html
     bug_tpl = (REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.md").read_text(
         encoding="utf-8"
     )
-    assert "v0.6.4" in bug_tpl and "v0.5.0" not in bug_tpl
+    assert "v0.7.0" in bug_tpl and "v0.5.0" not in bug_tpl
     core_py = list((REPO_ROOT / "src" / "dualsense_bridge" / "core").glob("*.py"))
     assert len(core_py) == 19
     static_entries = list(STATIC_DIR.iterdir())
@@ -1082,8 +1082,10 @@ def _verify_simple_standby(page: Any, upload_hits: list[int]) -> None:
     card_txt = page.text_content(card_sel) or ""
     assert "Вручную" in card_txt, f"Expected 'Вручную' badge in card: {card_txt!r}"
     ctl_cmd = page.get_attribute(f"{card_sel} button[data-ctl-cmd]", "data-ctl-cmd") or ""
-    assert ctl_cmd.startswith("DualSenseBridge.exe ctl easy preset "), ctl_cmd
+    assert ctl_cmd.startswith("DS5SenseLink.exe ctl easy preset "), ctl_cmd
     page.click(f"{card_sel} button[data-delete-game]")
+    page.wait_for_selector("#dsb-confirm-dialog[open]", timeout=3000)
+    page.click("#dsb-confirm-ok")
     page.wait_for_selector(card_sel, state="detached", timeout=5000)
 
     # 5. Nexus Dropzone populated from /api/mods/catalog with 0 scanned games + re-select x2

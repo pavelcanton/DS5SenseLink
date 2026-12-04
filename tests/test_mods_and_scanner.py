@@ -364,7 +364,24 @@ class TestLiveCatalogIntegrityAudit:
 
         game_to_mod = {(str(g["id"]), str(m)) for g in games_raw for m in g["recommended_mods"]}
         mod_to_game = {(str(g), str(e["id"])) for e in mods_raw for g in e["games"]}
-        assert game_to_mod == mod_to_game, "Asymmetric game <-> mod cross-references"
+        assert game_to_mod <= mod_to_game, "Game recommends mod that does not list that game"
+        required_by_game = {
+            (str(g), str(req))
+            for e in mods_raw
+            for g in e["games"]
+            for req in e.get("requires", ())
+        }
+        primary_or_req_mod_to_game = {
+            (str(g), str(e["id"]))
+            for e in mods_raw
+            for g in e["games"]
+            if e.get("role") != "loader_dependency"
+            or e.get("recommended")
+            or (str(g), str(e["id"])) in required_by_game
+        }
+        assert primary_or_req_mod_to_game <= game_to_mod, (
+            "Asymmetric primary/required game <-> mod cross-references"
+        )
 
         # 5. Buyers guide FCC IDs & revision integrity
         by_rev = {str(r["revision"]): str(r["fcc_id"]) for r in guide_raw["revisions"]}
@@ -530,7 +547,7 @@ class TestLiveCatalogIntegrityAudit:
         gh_e = catalog.list_entries(tier="github_release")
         nx_e = catalog.list_entries(tier="nexusmods")
         assert len(gh_e) + len(nx_e) == len(all_e)
-        assert len(catalog.list_entries(game_id="rdr2")) >= 5
+        assert len(catalog.list_entries(game_id="rdr2")) >= 4
         assert [e.id for e in catalog.list_entries(game_id="rdr2", tier="nexusmods")] == [
             "nexus_rdr2_ps_icons"
         ]

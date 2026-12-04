@@ -42,11 +42,11 @@
 
   const COMPANION_COPY = {
     ru: {
-      title: "Внешние сопутствующие инструменты (вне скоупа DualSense Bridge)",
+      title: "Внешние сопутствующие инструменты (вне скоупа DS5SenseLink)",
       badge: "Политика: Zero-Driver / Zero-Flash",
       langBtn: "EN",
       langAria: "Переключить язык карточки внешних инструментов на английский",
-      policy: "DualSense Bridge намеренно НЕ включает прошивальщики NVS-памяти, драйверы ядра (ViGEm/HidHide) и тяжёлые аудио-комбайны: наша политика — 0 драйверов ядра, 0 рискованных записей в контроллер, 0 опасных опкодов 0xFC–0xFE и полная безопасность для античитов. Для задач ниже используйте профильные внешние инструменты:",
+      policy: "DS5SenseLink намеренно НЕ включает прошивальщики NVS-памяти, драйверы ядра (ViGEm/HidHide) и тяжёлые аудио-комбайны: наша политика — 0 драйверов ядра, 0 рискованных записей в контроллер, 0 опасных опкодов 0xFC–0xFE и полная безопасность для античитов. Для задач ниже используйте профильные внешние инструменты:",
       overlayTitle: "Встроенный прозрачный HUD для OBS / стримов (/overlay)",
       overlayDesc: "Откройте локальный OBS Browser Source без рамок и скриптов сторонних сайтов (поддерживает ?compact=1&show=triggers,haptics,gyro,battery).",
       overlayLink: "Открыть OBS Overlay (/overlay) ↗",
@@ -71,8 +71,8 @@
           badgeCls: "badge-error",
           desc: "Для старых игр без DirectInput/DualSense. Требует драйверы ядра ViGEmBus и HidHide — учитывайте ограничения античитов (Vanguard / Ricochet / BattlEye / EAC).",
           links: [
-            { label: "DS4Windows (schmaldeo) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
-            { label: "ViGEmBus ↗", url: "https://github.com/nefarius/ViGEmBus" },
+            { label: "DS4Windows (архив / legacy) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
+            { label: "ViGEmBus (архив / EOL) ↗", url: "https://github.com/nefarius/ViGEmBus" },
             { label: "HidHide ↗", url: "https://github.com/nefarius/HidHide" },
           ],
         },
@@ -94,7 +94,7 @@
       badge: "Policy: Zero-Driver / Zero-Flash",
       langBtn: "RU",
       langAria: "Switch companion tools card language to Russian",
-      policy: "DualSense Bridge intentionally refuses to bundle NVS flashers, kernel drivers, or bloated audio suites: zero kernel drivers, zero controller flash writes, zero dangerous 0xFC–0xFE opcodes, and strict anti-cheat hygiene. Use these trusted external tools when needed:",
+      policy: "DS5SenseLink intentionally refuses to bundle NVS flashers, kernel drivers, or bloated audio suites: zero kernel drivers, zero controller flash writes, zero dangerous 0xFC–0xFE opcodes, and strict anti-cheat hygiene. Use these trusted external tools when needed:",
       overlayTitle: "Built-in Transparent OBS / Streamer HUD (/overlay)",
       overlayDesc: "Native local OBS Browser Source with transparent background (?compact=1&show=triggers,haptics,gyro,battery).",
       overlayLink: "Open OBS Overlay (/overlay) ↗",
@@ -119,8 +119,8 @@
           badgeCls: "badge-error",
           desc: "For legacy games needing XInput emulation. Requires kernel drivers (ViGEmBus + HidHide) — check anti-cheat compatibility (Vanguard / EAC / BattlEye).",
           links: [
-            { label: "DS4Windows (schmaldeo) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
-            { label: "ViGEmBus ↗", url: "https://github.com/nefarius/ViGEmBus" },
+            { label: "DS4Windows (Archived / Legacy) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
+            { label: "ViGEmBus (Archived / EOL) ↗", url: "https://github.com/nefarius/ViGEmBus" },
             { label: "HidHide ↗", url: "https://github.com/nefarius/HidHide" },
           ],
         },

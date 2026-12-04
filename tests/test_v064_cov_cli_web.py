@@ -192,11 +192,16 @@ def test_cli_runtime_safe_print_console_attach_and_toolhelp(
     _cli_runtime._bind_devnull_streams(_fake_opener)
     assert opened_targets == []
 
-    # stdout valid + stderr None -> binds stderr to devnull
+    # stdout valid + stderr None + no parent console -> binds stderr to devnull
     monkeypatch.setattr(sys, "stderr", None)
+    no_con_k32 = SimpleNamespace(AttachConsole=lambda _p: 0)
     assert (
         _cli_runtime.attach_parent_console_if_cli(
-            ["doctor"], _frozen=True, _platform="win32", _opener=_fake_opener
+            ["doctor"],
+            _frozen=True,
+            _platform="win32",
+            _kernel32=no_con_k32,
+            _opener=_fake_opener,
         )
         is False
     )
@@ -572,7 +577,7 @@ def test_cli_runtime_state_file_handoff_autostart_and_doctor_helpers(
         ),
     )
     norm_bundle = _cli_runtime.format_doctor_markdown_bundle(rep)
-    assert "DualSense Bridge" in str(norm_bundle["markdown"])
+    assert "DS5SenseLink" in str(norm_bundle["markdown"])
 
     orig_imp = importlib.import_module
     monkeypatch.setattr(
@@ -603,14 +608,19 @@ def test_cli_runtime_state_file_handoff_autostart_and_doctor_helpers(
     assert copied
 
     calls_as: list[tuple[bool, int]] = []
-    monkeypatch.setattr(
-        _ep, "set_autostart_enabled", lambda en, port=8765: calls_as.append((en, port))
-    )
+    as_enabled = [False]
+
+    def _fake_set_autostart(en: bool, port: int = 8765) -> bool:
+        calls_as.append((en, port))
+        as_enabled[0] = en
+        return en
+
+    monkeypatch.setattr(_ep, "set_autostart_enabled", _fake_set_autostart)
     monkeypatch.setattr(
         _ep,
         "get_autostart_audit",
         lambda: {
-            "enabled": True,
+            "enabled": as_enabled[0],
             "disabled_in_task_manager": True,
             "stale_path": True,
             "port": 8765,
@@ -650,7 +660,9 @@ def test_cli_runtime_tray_lifecycle_callbacks_and_teardown(
             "power_guardian": {"eco_active": True},
         },
         get_power_guardian_status=lambda: {"config": {"auto_eco_throttle_enabled": False}},
-        _easy_ctrl=SimpleNamespace(get_state=lambda: SimpleNamespace(preset="shooter")),
+        get_easy_controller=lambda: SimpleNamespace(
+            get_state=lambda: SimpleNamespace(preset="shooter")
+        ),
     )
     ts = _cli_runtime.build_tray_state(fake_eng)  # type: ignore[arg-type]
     assert ts.auto_eco_enabled is False and ts.easy_preset == "shooter" and ts.low_battery is True
@@ -1066,8 +1078,9 @@ async def _open_test_server(
         engine, None, mod_catalog=cat, mod_downloader=dl, mod_installer=inst, catalog_manager=mgr
     )
     if extra_app_obj is not None:
-        dummy_key: web.AppKey[object] = web.AppKey("dummy_watcher", object)
-        app[dummy_key] = extra_app_obj
+        from dualsense_bridge.web.routes_live import APP_UNKNOWN_TRACKER_KEY
+
+        app[APP_UNKNOWN_TRACKER_KEY] = extra_app_obj
     async with TestClient(TestServer(app)) as client:
         try:
             yield client, engine, mgr, inst, app
@@ -1348,9 +1361,10 @@ def test_routes_features_error_and_edge_handlers(
         def bound_port(self) -> int:
             return 6969
 
+    from dualsense_bridge.web.routes_live import APP_DSX_KEY
+
     dummy_app = web.Application()
-    dsx_key: web.AppKey[DsxUdpServer] = web.AppKey("dsx_stub", DsxUdpServer)
-    dummy_app[dsx_key] = _RunningDsx.__new__(_RunningDsx)
+    dummy_app[APP_DSX_KEY] = _RunningDsx.__new__(_RunningDsx)
     assert _rf._running_dsx_port(dummy_app) == 6969
 
     async def _run() -> None:

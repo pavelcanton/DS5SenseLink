@@ -9,18 +9,23 @@ _MAX_RESAMPLE_RATE: int = 768_000
 _MAX_UPSAMPLE_RATIO: int = 1024
 
 
+def _clamp_sample(v: float) -> float:
+    if -1.0 <= v <= 1.0:
+        return v
+    if type(v) is float:
+        return (1.0 if v > 1.0 else -1.0) if math.isfinite(v) else 0.0
+    try:
+        fv = float(v)
+    except OverflowError:
+        return 0.0
+    return (1.0 if fv > 1.0 else -1.0) if math.isfinite(fv) else 0.0
+
+
 def _sanitize_stereo(
     frames: Sequence[tuple[float, float]],
 ) -> tuple[list[float], list[float]]:
-    isfinite = math.isfinite
-    clean_l = [
-        (1.0 if lv > 1.0 else (-1.0 if lv < -1.0 else lv)) if isfinite(lv) else 0.0
-        for lv, _ in frames
-    ]
-    clean_r = [
-        (1.0 if rv > 1.0 else (-1.0 if rv < -1.0 else rv)) if isfinite(rv) else 0.0
-        for _, rv in frames
-    ]
+    clean_l = [lv if (-1.0 <= lv <= 1.0) else _clamp_sample(lv) for lv, _ in frames]
+    clean_r = [rv if (-1.0 <= rv <= 1.0) else _clamp_sample(rv) for _, rv in frames]
     return clean_l, clean_r
 
 

@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol
 
 from dualsense_bridge.audio._com_primitives import (
     _INVALIDATED_HRESULTS,
@@ -53,6 +53,9 @@ from dualsense_bridge.audio._com_primitives import (
     _vtable_func,
     com_release,
     sanitize_audio_error,
+)
+from dualsense_bridge.audio._com_primitives import (
+    BtHapticsSink as BtHapticsSink,
 )
 
 _logger = logging.getLogger(__name__)
@@ -361,40 +364,61 @@ def _drain_capture_packet_planar(
     return True
 
 
-def _read_capture_stereo_planar(
-    cap_ptr: int | None,
-    event: int | None,
-    k32: Any,
+def _prepare_capture_drain(
+    cap_ptr: int | None, event: int | None, k32: Any,
     get_vtable: Callable[[], tuple[Any, Any, Any]],
-    *,
-    timeout_ms: object,
-    label: str,
-    next_pkt_label: str,
-) -> tuple[list[float], list[float]]:
+    timeout_ms: object, is_closing: Callable[[], bool] | None,
+) -> tuple[Any, Any, Any] | None:
     safe_timeout = _validate_capture_timeout_ms(timeout_ms)
     if not cap_ptr or not event or not k32:
-        return [], []
+        return None
     wait_rc = k32.WaitForSingleObject(event, safe_timeout)
+    if is_closing is not None and is_closing():
+        return None
     if wait_rc is not None and (int(wait_rc) & 0xFFFFFFFF) == WAIT_FAILED:
         raise WasapiDeviceInvalidatedError(
             "WASAPI capture WaitForSingleObject failed (WAIT_FAILED)",
             hresult=AUDCLNT_E_DEVICE_INVALIDATED,
         )
-    get_next, get_buf, rel_buf = get_vtable()
+    fns = get_vtable()
+    return None if None in fns else fns
+
+
+def _next_capture_pkt_ok(
+    cap_ptr: int | None, get_next: Any, pkt_len: wintypes.UINT, cur_len: int,
+    next_pkt_label: str, is_closing: Callable[[], bool] | None,
+) -> bool:
+    if is_closing is not None and is_closing():
+        return False
+    hr_next = int(get_next(cap_ptr, ctypes.byref(pkt_len)))
+    if _hr_failed(hr_next):
+        _raise_wasapi_hr(next_pkt_label, hr_next)
+    pkt_n = int(pkt_len.value)
+    if pkt_n == 0:
+        return False
+    return not (
+        cur_len
+        and pkt_n <= _MAX_CAPTURE_PACKET_FRAMES
+        and cur_len + pkt_n > _MAX_CAPTURE_FRAMES_PER_READ
+    )
+
+
+def _read_capture_stereo_planar(
+    cap_ptr: int | None, event: int | None, k32: Any,
+    get_vtable: Callable[[], tuple[Any, Any, Any]], *,
+    timeout_ms: object, label: str, next_pkt_label: str,
+    is_closing: Callable[[], bool] | None = None,
+) -> tuple[list[float], list[float]]:
+    fns = _prepare_capture_drain(cap_ptr, event, k32, get_vtable, timeout_ms, is_closing)
+    if fns is None:
+        return [], []
+    get_next, get_buf, rel_buf = fns
     out_l: list[float] = []
     out_r: list[float] = []
     pkt_len, packets, zero_streak = wintypes.UINT(0), 0, 0
     while packets < _MAX_CAPTURE_PACKETS_PER_READ and len(out_l) < _MAX_CAPTURE_FRAMES_PER_READ:
-        hr_next = int(get_next(cap_ptr, ctypes.byref(pkt_len)))
-        if _hr_failed(hr_next):
-            _raise_wasapi_hr(next_pkt_label, hr_next)
-        pkt_n = int(pkt_len.value)
-        if pkt_n == 0:
-            break
-        if (
-            out_l
-            and pkt_n <= _MAX_CAPTURE_PACKET_FRAMES
-            and len(out_l) + pkt_n > _MAX_CAPTURE_FRAMES_PER_READ
+        if not _next_capture_pkt_ok(
+            cap_ptr, get_next, pkt_len, len(out_l), next_pkt_label, is_closing
         ):
             break
         before = len(out_l)
@@ -408,38 +432,20 @@ def _read_capture_stereo_planar(
 
 
 def _read_capture_stereo_frames(
-    cap_ptr: int | None,
-    event: int | None,
-    k32: Any,
-    get_vtable: Callable[[], tuple[Any, Any, Any]],
-    *,
-    timeout_ms: object,
-    label: str,
-    next_pkt_label: str,
+    cap_ptr: int | None, event: int | None, k32: Any,
+    get_vtable: Callable[[], tuple[Any, Any, Any]], *,
+    timeout_ms: object, label: str, next_pkt_label: str,
+    is_closing: Callable[[], bool] | None = None,
 ) -> list[tuple[float, float]]:
-    safe_timeout = _validate_capture_timeout_ms(timeout_ms)
-    if not cap_ptr or not event or not k32:
+    fns = _prepare_capture_drain(cap_ptr, event, k32, get_vtable, timeout_ms, is_closing)
+    if fns is None:
         return []
-    wait_rc = k32.WaitForSingleObject(event, safe_timeout)
-    if wait_rc is not None and (int(wait_rc) & 0xFFFFFFFF) == WAIT_FAILED:
-        raise WasapiDeviceInvalidatedError(
-            "WASAPI capture WaitForSingleObject failed (WAIT_FAILED)",
-            hresult=AUDCLNT_E_DEVICE_INVALIDATED,
-        )
-    get_next, get_buf, rel_buf = get_vtable()
+    get_next, get_buf, rel_buf = fns
     out: list[tuple[float, float]] = []
     pkt_len, packets, zero_streak = wintypes.UINT(0), 0, 0
     while packets < _MAX_CAPTURE_PACKETS_PER_READ and len(out) < _MAX_CAPTURE_FRAMES_PER_READ:
-        hr_next = int(get_next(cap_ptr, ctypes.byref(pkt_len)))
-        if _hr_failed(hr_next):
-            _raise_wasapi_hr(next_pkt_label, hr_next)
-        pkt_n = int(pkt_len.value)
-        if pkt_n == 0:
-            break
-        if (
-            out
-            and pkt_n <= _MAX_CAPTURE_PACKET_FRAMES
-            and len(out) + pkt_n > _MAX_CAPTURE_FRAMES_PER_READ
+        if not _next_capture_pkt_ok(
+            cap_ptr, get_next, pkt_len, len(out), next_pkt_label, is_closing
         ):
             break
         before = len(out)
@@ -555,12 +561,23 @@ class _DeniedPidCache:
                 self._entries.pop(pid, None)
 
 
+_MAX_CAPTURE_UNWRAP_DEPTH: int = 16
+
+
 def _extract_capture_pid(obj: object) -> int | None:
-    raw = getattr(obj, "target_pid", None)
-    if raw is None:
-        raw = getattr(obj, "_target_pid", None)
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
-        return raw
+    seen: set[int] = set()
+    cur: object = obj
+    for _ in range(_MAX_CAPTURE_UNWRAP_DEPTH):
+        if cur is None or (obj_id := id(cur)) in seen:
+            return None
+        seen.add(obj_id)
+        raw = getattr(cur, "target_pid", None)
+        if raw is None:
+            raw = getattr(cur, "_target_pid", None)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+        if (cur := getattr(cur, "_inner", None)) is None:
+            return None
     return None
 
 
@@ -618,12 +635,7 @@ class UsbRenderSink(Protocol):
     def close(self) -> None: ...
 
 
-@runtime_checkable
-class BtHapticsSink(Protocol):
-    """Structural protocol for Bluetooth 0x32 prime + haptics TLV delivery."""
-
-    def prime_bt_audio(self) -> bytes: ...
-    def send_bt_haptics(self, tlv_64b: bytes) -> bytes: ...
+_BT_HAPTICS_SINK_PROTO = BtHapticsSink
 
 
 @dataclass(frozen=True, slots=True)
@@ -754,9 +766,12 @@ def _open_usb_render_sink(
 
 
 
-def _activate_dev_volume(
+_VOL_EPSILON: float = 1e-4
+
+
+def _activate_dev_volume_hr(
     dev_ptr: int, resolver: Callable[..., Any], releaser: Callable[[int | None], None]
-) -> int | None:
+) -> tuple[int | None, int]:
     vol_out = ctypes.c_void_p()
     act = resolver(
         dev_ptr, 3, ctypes.c_long, ctypes.POINTER(ComGuid),
@@ -771,8 +786,15 @@ def _activate_dev_volume(
     if _hr_failed(hr) or not vol_out.value:
         if vol_out.value:
             releaser(int(vol_out.value))
-        return None
-    return int(vol_out.value)
+        return None, hr
+    return int(vol_out.value), hr
+
+
+def _activate_dev_volume(
+    dev_ptr: int, resolver: Callable[..., Any], releaser: Callable[[int | None], None]
+) -> int | None:
+    vol_ptr, _hr = _activate_dev_volume_hr(dev_ptr, resolver, releaser)
+    return vol_ptr
 
 
 def _read_vol_pair(vol_ptr: int, resolver: Callable[..., Any]) -> tuple[float | None, bool | None]:
@@ -890,57 +912,58 @@ def _inspect_dualsense_capture_impl(
 
 def _apply_endpoint_fix(
     vol_ptr: int, target_scalar: float, unmute: bool, resolver: Callable[..., Any]
-) -> bool:
+) -> tuple[bool, list[str]]:
     vol_s, muted = _read_vol_pair(vol_ptr, resolver)
     changed = False
-    if unmute and muted is True:
+    errors: list[str] = []
+    if unmute and muted is not False:
         set_mute = resolver(vol_ptr, 14, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p)
-        if not _hr_failed(int(set_mute(vol_ptr, wintypes.BOOL(0), None))):
+        hr_m = int(set_mute(vol_ptr, wintypes.BOOL(0), None))
+        if _hr_failed(hr_m):
+            errors.append(f"SetMute failed: 0x{hr_m & 0xFFFFFFFF:08X}")
+        else:
             changed = True
-    if vol_s is None or vol_s < target_scalar:
+    target_f32 = float(ctypes.c_float(target_scalar).value)
+    if vol_s is None or (vol_s + _VOL_EPSILON) < target_f32:
         set_vol = resolver(vol_ptr, 7, ctypes.c_long, ctypes.c_float, ctypes.c_void_p)
-        if not _hr_failed(int(set_vol(vol_ptr, ctypes.c_float(target_scalar), None))):
+        hr_v = int(set_vol(vol_ptr, ctypes.c_float(target_scalar), None))
+        if _hr_failed(hr_v):
+            errors.append(f"SetMasterVolumeLevelScalar failed: 0x{hr_v & 0xFFFFFFFF:08X}")
+        else:
             changed = True
-    return changed
+    return changed, errors
 
 
 def _apply_flow_volume_fix(
-    ole32: Any,
-    flow: int,
-    clamped: float,
-    do_unmute: bool,
-    resolver: Callable[..., Any],
-    releaser: Callable[[int | None], None],
-    enum_creator: Callable[[Any], int],
-    describe_fn: Callable[[Any, int], Any],
+    ole32: Any, flow: int, clamped: float, do_unmute: bool,
+    resolver: Callable[..., Any], releaser: Callable[[int | None], None],
+    enum_creator: Callable[[Any], int], describe_fn: Callable[[Any, int], Any],
     scrub_label_fn: Callable[[str], str],
-) -> tuple[int, int]:
+) -> tuple[int, int, list[str]]:
     found = updated = 0
+    errors: list[str] = []
     for dev_addr, _label in _iter_dualsense_flow_devices(
         ole32, flow, resolver, releaser, enum_creator, describe_fn, scrub_label_fn
     ):
         found += 1
-        vol_ptr = _activate_dev_volume(dev_addr, resolver, releaser)
+        vol_ptr, hr_act = _activate_dev_volume_hr(dev_addr, resolver, releaser)
         if vol_ptr is None:
+            code = (hr_act & 0xFFFFFFFF) if _hr_failed(hr_act) else 0x80004003
+            errors.append(f"IMMDevice::Activate(IAudioEndpointVolume) failed: 0x{code:08X}")
             continue
         try:
-            if _apply_endpoint_fix(vol_ptr, clamped, do_unmute, resolver):
-                updated += 1
+            ep_changed, ep_errors = _apply_endpoint_fix(vol_ptr, clamped, do_unmute, resolver)
+            updated += int(ep_changed)
+            errors.extend(ep_errors)
         finally:
             releaser(vol_ptr)
-    return found, updated
+    return found, updated, errors
 
 
 def _set_dualsense_volume_impl(
-    direction: Literal["render", "capture"],
-    *,
-    target_scalar: float,
-    unmute: bool,
-    platform_name: str,
-    ole32_loader: Callable[[], Any],
-    enum_creator: Callable[[Any], int],
-    describe_fn: Callable[[Any, int], Any],
-    scrub_label_fn: Callable[[str], str],
+    direction: Literal["render", "capture"], *, target_scalar: float, unmute: bool,
+    platform_name: str, ole32_loader: Callable[[], Any], enum_creator: Callable[[Any], int],
+    describe_fn: Callable[[Any, int], Any], scrub_label_fn: Callable[[str], str],
     resolver: Callable[..., Any] = _vtable_func,
     releaser: Callable[[int | None], None] = com_release,
 ) -> dict[str, object]:
@@ -953,13 +976,14 @@ def _set_dualsense_volume_impl(
     if not should_uninit and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
         return {"ok": False, "found": 0, "updated": 0, "changed": False, "error": "COM init failed"}
     try:
-        found, updated = _apply_flow_volume_fix(
+        found, updated, errors = _apply_flow_volume_fix(
             ole32, flow, clamped, unmute, resolver, releaser,
             enum_creator, describe_fn, scrub_label_fn,
         )
+        err_msg = sanitize_audio_error("; ".join(errors)) if errors else None
         return {
-            "ok": found > 0, "found": found, "updated": updated,
-            "changed": updated > 0, "error": None,
+            "ok": found > 0 and not errors, "found": found,
+            "updated": updated, "changed": updated > 0, "error": err_msg,
         }
     except OSError as exc:
         return {

@@ -10,7 +10,6 @@ STRICT SAFETY GUARANTEE:
 from __future__ import annotations
 
 import logging
-import os
 import pathlib
 from collections import deque
 from collections.abc import Sequence
@@ -77,8 +76,10 @@ from dualsense_bridge.core._scan_policy import (
     _WIN_PROTECTED_ENV_VARS,
     MAX_CUSTOM_SCAN_DIRS,
     MAX_MANIFEST_BYTES,
+    _DirScanCache,
     _extract_leaf_label,
     _extract_safe_exe_basename,
+    _find_all_safe_exes_in_dir,
     _find_safe_exe_in_dir,
     _has_control_chars,
     _is_locallow_path,
@@ -126,9 +127,16 @@ def _resolve_custom_install_root(
         and parts[-1].lower() in ("win64", "win32", "wingdk")
     ):
         ue_parent = scan_root.joinpath(*parts[:-3]) if len(parts) > 3 else scan_root
+        engine_dir = ue_parent / "Engine"
+        has_engine = False
+        if not is_symlink_or_reparse(engine_dir):
+            try:
+                has_engine = engine_dir.is_dir()
+            except OSError:
+                has_engine = False
         is_ue_root = (
             len(parts) >= 4
-            or (ue_parent / "Engine").is_dir()
+            or has_engine
             or parts[0].lower() == scan_root.name.lower()
         )
         parts = parts[:-3] if is_ue_root else parts[:-2]
@@ -137,70 +145,90 @@ def _resolve_custom_install_root(
     return scan_root.joinpath(*parts) if parts else scan_root
 
 
+def _collect_dir_hits(
+    leaf_dir: pathlib.Path,
+    scan_root: pathlib.Path,
+    by_exe: dict[str, GameMetadata],
+    seen_ids: set[str],
+    files: Sequence[pathlib.Path],
+) -> list[InstalledGame]:
+    hits: list[InstalledGame] = []
+    for fpath in files:
+        low = fpath.name.lower()
+        game = by_exe.get(low)
+        if game is None or game.game_id in seen_ids:
+            continue
+        seen_ids.add(game.game_id)
+        canonical = next((e for e in game.exe_names if e.lower() == low), fpath.name)
+        inst_root = _resolve_custom_install_root(scan_root, leaf_dir)
+        hits.append(
+            _make_installed_game(
+                game, launcher="custom", install_dir=inst_root, exe_found=canonical
+            )
+        )
+    return hits
+
+
 def _probe_known_binary_layouts(
     base_dir: pathlib.Path,
     scan_root: pathlib.Path,
     by_exe: dict[str, GameMetadata],
     seen_ids: set[str],
     layouts: tuple[tuple[str, ...], ...],
+    *,
+    max_rel_depth: int | None = None,
+    scan_cache: _DirScanCache | None = None,
 ) -> list[InstalledGame]:
     if is_symlink_or_reparse(base_dir):
         return []
     hits: list[InstalledGame] = []
     for layout in layouts:
-        for leaf_dir in _resolve_safe_layout_dirs(base_dir, layout):
-            hit = _find_safe_exe_in_dir(leaf_dir, by_exe)
-            if hit is None:
-                continue
-            low = hit.name.lower()
-            game = by_exe[low]
-            if game.game_id in seen_ids:
-                continue
-            seen_ids.add(game.game_id)
-            canonical = next((e for e in game.exe_names if e.lower() == low), hit.name)
-            inst_root = _resolve_custom_install_root(scan_root, leaf_dir)
-            hits.append(
-                _make_installed_game(
-                    game, launcher="custom", install_dir=inst_root, exe_found=canonical
-                )
+        if max_rel_depth is not None and len(layout) > max_rel_depth:
+            continue
+        leaf_dirs = (
+            scan_cache.resolve_layout_dirs(base_dir, layout)
+            if scan_cache is not None
+            else _resolve_safe_layout_dirs(base_dir, layout)
+        )
+        for leaf_dir in leaf_dirs:
+            files = (
+                scan_cache.scan(leaf_dir)[0]
+                if scan_cache is not None
+                else _find_all_safe_exes_in_dir(leaf_dir, by_exe)
             )
+            hits.extend(_collect_dir_hits(leaf_dir, scan_root, by_exe, seen_ids, files))
     return hits
 
 
 def _probe_custom_root_subpaths(
-    safe_root: pathlib.Path,
-    by_exe: dict[str, GameMetadata],
-    seen_ids: set[str],
+    safe_root: pathlib.Path, by_exe: dict[str, GameMetadata], seen_ids: set[str],
+    *, max_depth: int = _MAX_CUSTOM_SCAN_DEPTH, scan_cache: _DirScanCache | None = None,
 ) -> list[InstalledGame]:
-    """Probe depth-1/depth-2 game folders for UE Binaries/Win64 & bin/* without BFS starvation."""
+    """Probe bounded game folders for UE Binaries/Win64 & bin/* honoring max_depth & budget."""
+    cache = scan_cache if scan_cache is not None else _DirScanCache(_MAX_CUSTOM_SCAN_DIRS)
+    eff_depth = _MAX_CUSTOM_UE_DEPTH if max_depth >= _MAX_CUSTOM_SCAN_DEPTH else max(0, max_depth)
+    if eff_depth <= 0:
+        return []
     hits = _probe_known_binary_layouts(
-        safe_root, safe_root, by_exe, seen_ids, _CUSTOM_BINARY_LAYOUTS
+        safe_root, safe_root, by_exe, seen_ids, _CUSTOM_BINARY_LAYOUTS,
+        max_rel_depth=eff_depth, scan_cache=cache,
     )
-    budget = _MAX_CUSTOM_SCAN_DIRS
-    d1_dirs = sorted(_list_safe_child_dirs(safe_root, "*", limit=budget))
-    for d1 in d1_dirs:
-        if budget <= 0:
+    for d1 in cache.list_child_dirs(safe_root, "*", skip_assets=True, limit=_MAX_CUSTOM_SCAN_DIRS):
+        if cache.remaining <= 0:
             break
-        if d1.name.lower() in _SKIP_CUSTOM_ASSET_DIRS:
+        hits.extend(_probe_known_binary_layouts(
+            d1, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS,
+            max_rel_depth=eff_depth - 1, scan_cache=cache,
+        ))
+        if eff_depth < 2 or cache.remaining <= 0:
             continue
-        budget -= 1
-        hits.extend(
-            _probe_known_binary_layouts(
-                d1, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS
-            )
-        )
-        d2_dirs = sorted(_list_safe_child_dirs(d1, "*", limit=min(64, budget)))
-        for d2 in d2_dirs:
-            if budget <= 0:
+        for d2 in cache.list_child_dirs(d1, "*", skip_assets=True, limit=64):
+            if cache.remaining <= 0:
                 break
-            if d2.name.lower() in _SKIP_CUSTOM_ASSET_DIRS:
-                continue
-            budget -= 1
-            hits.extend(
-                _probe_known_binary_layouts(
-                    d2, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS
-                )
-            )
+            hits.extend(_probe_known_binary_layouts(
+                d2, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS,
+                max_rel_depth=eff_depth - 2, scan_cache=cache,
+            ))
     return hits
 
 
@@ -211,40 +239,17 @@ def _step_custom_scan_dir(
     scan_root: pathlib.Path,
     by_exe: dict[str, GameMetadata],
     seen_ids: set[str],
+    *,
+    scan_cache: _DirScanCache | None = None,
 ) -> tuple[list[InstalledGame], list[pathlib.Path]]:
-    hits: list[InstalledGame] = []
-    children: list[pathlib.Path] = []
-    try:
-        with os.scandir(cur) as it:
-            entries = sorted(it, key=lambda e: e.name.lower())
-    except OSError:
-        return hits, children
-    for entry in entries:
-        child = pathlib.Path(entry.path)
-        try:
-            is_file = entry.is_file(follow_symlinks=False)
-            is_dir = not is_file and entry.is_dir(follow_symlinks=False)
-        except OSError:
-            continue
-        if is_file and not is_symlink_or_reparse(child):
-            game = by_exe.get(entry.name.lower())
-            if game is not None and game.game_id not in seen_ids:
-                seen_ids.add(game.game_id)
-                low = entry.name.lower()
-                canonical = next((e for e in game.exe_names if e.lower() == low), entry.name)
-                inst_root = _resolve_custom_install_root(scan_root, cur)
-                hits.append(
-                    _make_installed_game(
-                        game, launcher="custom", install_dir=inst_root, exe_found=canonical
-                    )
-                )
-        elif (
-            depth < max_depth
-            and is_dir
-            and entry.name.lower() not in _SKIP_CUSTOM_ASSET_DIRS
-            and not is_symlink_or_reparse(child)
-        ):
-            children.append(child)
+    cache = scan_cache if scan_cache is not None else _DirScanCache(1)
+    files, dirs = cache.scan(cur)
+    hits = _collect_dir_hits(cur, scan_root, by_exe, seen_ids, files)
+    children = (
+        [d for d in dirs if d.name.lower() not in _SKIP_CUSTOM_ASSET_DIRS]
+        if depth < max_depth
+        else []
+    )
     return hits, children
 
 
@@ -267,15 +272,26 @@ def scan_custom_dirs(
             safe_root = validate_safe_scan_dir(raw_dir)
         except ValueError:
             continue
+        scan_cache = _DirScanCache(_MAX_CUSTOM_SCAN_DIRS)
         if clamped_depth >= 1:
-            found.extend(_probe_custom_root_subpaths(safe_root, by_exe, seen_ids))
+            found.extend(
+                _probe_custom_root_subpaths(
+                    safe_root,
+                    by_exe,
+                    seen_ids,
+                    max_depth=clamped_depth,
+                    scan_cache=scan_cache,
+                )
+            )
         queue: deque[tuple[pathlib.Path, int]] = deque([(safe_root, 0)])
-        explored = 0
-        while queue and explored < _MAX_CUSTOM_SCAN_DIRS:
+        visited_bfs: set[pathlib.Path] = set()
+        while queue and len(visited_bfs) < _MAX_CUSTOM_SCAN_DIRS:
             cur, depth = queue.popleft()
-            explored += 1
+            if cur in visited_bfs:
+                continue
+            visited_bfs.add(cur)
             hits, children = _step_custom_scan_dir(
-                cur, depth, clamped_depth, safe_root, by_exe, seen_ids
+                cur, depth, clamped_depth, safe_root, by_exe, seen_ids, scan_cache=scan_cache
             )
             found.extend(hits)
             for child in children:
@@ -314,7 +330,8 @@ def scan_installed_games(
     )
     for batch in batches:
         for entry in batch:
-            if entry.game_id not in merged:
+            existing = merged.get(entry.game_id)
+            if existing is None or (existing.exe_found is None and entry.exe_found is not None):
                 merged[entry.game_id] = entry
     return list(merged.values())
 

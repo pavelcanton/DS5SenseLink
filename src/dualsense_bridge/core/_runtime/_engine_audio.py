@@ -47,9 +47,11 @@ from dualsense_bridge.core._runtime._snapshot import (
     mic_telemetry_to_dict,
 )
 from dualsense_bridge.core.audio_trigger import (
+    A2TReleaseHoldGate,
     AudioToTriggerEngine,
     _resolve_timestamp,
     _sanitize_audio_level,
+    _sanitize_trigger_axis,
 )
 from dualsense_bridge.core.profiles import CommandArbiter
 from dualsense_bridge.protocol import constants as _proto_const
@@ -223,11 +225,17 @@ class EngineAudioCoordinator:
         self._stopping_channel_tests = False
         self._audio_trigger = AudioToTriggerEngine()
         self._last_a2t_live_frames: int = 0
+        self.a2t_hold = A2TReleaseHoldGate()
 
     @property
     def haptics_config(self) -> HapticsConfig:
         with self._haptics_dsp_lock:
             return self._haptics.config
+
+    @property
+    def mic_dsp_config(self) -> MicDspConfig:
+        with self._mic_dsp_lock:
+            return self._mic_dsp.config
 
     @property
     def audio_trigger_enabled(self) -> bool:
@@ -265,6 +273,7 @@ class EngineAudioCoordinator:
         """Clear AUDIO_TRIGGER layer/status and cancel in-flight bursts when entering yield."""
         arbiter.clear_layer("AUDIO_TRIGGER")
         self._audio_trigger.clear_active()
+        self.a2t_hold.clear()
         self.cancel_active_burst()
 
     def reset_live_a2t_cursor(self) -> None:
@@ -636,11 +645,13 @@ class EngineAudioCoordinator:
         return self._audio_trigger.update_config(patch, connection_mode=connection_mode, now=now)
     def evaluate_audio_trigger_sample(
         self, rms: float, peak: float, *, connection_mode: str, yield_active: bool,
-        now: float | None = None, l2: int = 0, r2: int = 0,
+        now: float | None = None, l2: int | float = 0, r2: int | float = 0,
     ) -> tuple[OutputCommand | None, float, dict[str, Any]]:
         if yield_active:
             _sanitize_audio_level("rms", rms)
             _sanitize_audio_level("peak", peak)
+            _sanitize_trigger_axis("l2", l2)
+            _sanitize_trigger_axis("r2", r2)
             return None, 0.0, self._audio_trigger.get_status(
                 connection_mode=connection_mode, now=now)
         return self._audio_trigger.evaluate_sample(
@@ -684,36 +695,50 @@ class EngineAudioCoordinator:
     def update_audio_trigger_layer(
         self, arbiter: CommandArbiter, patch: Mapping[str, Any], *, connection_mode: str,
         flush_cb: Callable[[str], object], now: float | None = None,
+        policy_lock: threading.RLock | None = None, l2: int = 0, r2: int = 0,
     ) -> dict[str, Any]:
-        ts, was_enabled = _resolve_timestamp(now), self.audio_trigger_enabled
-        status = self.update_audio_trigger_config(patch, connection_mode=connection_mode, now=ts)
-        if not status["config"]["enabled"]:
+        lock_ctx = policy_lock if policy_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            ts, prev_cfg = _resolve_timestamp(now), self._audio_trigger.config
             had_layer = "AUDIO_TRIGGER" in arbiter.resolve(now=ts).active_layers
-            arbiter.clear_layer("AUDIO_TRIGGER")
-            if was_enabled or had_layer:
-                flush_cb("audio_trigger_disabled")
-        return status
+            status = self.update_audio_trigger_config(
+                patch, connection_mode=connection_mode, now=ts)
+            if not status["config"]["enabled"]:
+                eff_gate = prev_cfg.release_safe_gate or bool(
+                    status["config"]["release_safe_gate"])
+                all_def = self.a2t_hold.defer_on_disable(
+                    had_layer=had_layer, eff_gate=eff_gate, l2=l2, r2=r2)
+                arbiter.clear_layer("AUDIO_TRIGGER")
+                if (prev_cfg.enabled or had_layer) and not all_def:
+                    flush_cb("audio_trigger_disabled")
+            return status
     def evaluate_audio_trigger_layer(
         self, arbiter: CommandArbiter, rms: float, peak: float, *, connection_mode: str,
         yield_active: bool, flush_cb: Callable[[str], object], now: float | None = None,
         is_yielding: Callable[[], bool] | None = None,
-        policy_lock: threading.RLock | None = None, l2: int = 0, r2: int = 0,
+        policy_lock: threading.RLock | None = None,
+        l2: int | float = 0, r2: int | float = 0,
     ) -> dict[str, Any]:
         ts = _resolve_timestamp(now)
         _sanitize_audio_level("rms", rms)
         _sanitize_audio_level("peak", peak)
+        _sanitize_trigger_axis("l2", l2)
+        _sanitize_trigger_axis("r2", r2)
         lock_ctx = policy_lock if policy_lock is not None else contextlib.nullcontext()
         with lock_ctx:
             if yield_active or (is_yielding is not None and is_yielding()):
                 arbiter.clear_layer("AUDIO_TRIGGER")
                 self._audio_trigger.clear_active()
-                status = self.get_audio_trigger_status(connection_mode=connection_mode, now=ts)
-                return {**status, "triggered": False}
+                self.a2t_hold.clear()
+                return {**self.get_audio_trigger_status(
+                    connection_mode=connection_mode, now=ts), "triggered": False}
             cmd, ttl_s, status = self.evaluate_audio_trigger_sample(
                 rms, peak, connection_mode=connection_mode, yield_active=False, now=ts,
                 l2=l2, r2=r2)
             if cmd is not None:
                 style = str(status["config"]["effect_style"])
+                self.a2t_hold.record_fire(
+                    cmd, release_safe_gate=bool(status["config"]["release_safe_gate"]))
                 arbiter.set_layer(
                     "AUDIO_TRIGGER", cmd, label=f"audio_trigger:{style}", ttl_seconds=ttl_s, now=ts)
                 flush_cb(f"audio_trigger:{style}")
@@ -733,6 +758,8 @@ class EngineAudioCoordinator:
             if cmd is None or status is None:
                 return False
             style = str(status["config"]["effect_style"])
+            self.a2t_hold.record_fire(
+                cmd, release_safe_gate=bool(status["config"]["release_safe_gate"]))
             arbiter.set_layer(
                 "AUDIO_TRIGGER", cmd, label=f"audio_trigger:{style}", ttl_seconds=ttl_s, now=now)
             return True

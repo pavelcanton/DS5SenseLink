@@ -1,16 +1,16 @@
-# Contributing to DualSense Bridge
+# Contributing to DS5SenseLink
 
-Thank you for helping improve **DualSense Bridge**! Hardware test reports (especially for `BDM-060` / `CFI-ZCT2W`, `DualSense Edge`, Bluetooth `0x32` TLV haptics, and `Raspberry Pi Pico 2 W` + `awalol/DS5Dongle v0.8.0`), new game profiles, telemetry improvements, and security/protocol fixes are all welcome.
+Thank you for helping improve **DS5SenseLink**! Hardware test reports (especially for `BDM-060` / `CFI-ZCT2W`, `DualSense Edge`, Bluetooth `0x32` TLV haptics, and `Raspberry Pi Pico 2 W` + `awalol/DS5Dongle v0.8.0`), new game profiles, telemetry improvements, and security/protocol fixes are all welcome.
 
 ---
 
 ## 1. Local Development Setup
 
-DualSense Bridge targets **Windows 10 / 11** with **Python 3.11+** (CI runs on Python 3.13 + Node 24):
+DS5SenseLink targets **Windows 10 / 11** with **Python 3.11+** (CI runs on Python 3.13 + Node 24):
 
 ```powershell
-git clone https://github.com/pavelcanton/dualsense-bridge.git
-cd dualsense-bridge
+git clone https://github.com/pavelcanton/DS5SenseLink.git
+cd DS5SenseLink
 py -m pip install -e ".[dev]"
 ```
 
@@ -42,7 +42,7 @@ All tests must pass with zero warnings/regressions, `ruff` must report zero find
 
 ## 3. MIT License Hygiene (Strict Requirement)
 
-DualSense Bridge is licensed under the **[MIT License](LICENSE)**.
+DS5SenseLink is licensed under the **[MIT License](LICENSE)**.
 
 - **Never copy, translate, or paste source code** from GPL, AGPL, LGPL, MPL, or non-commercial (`CC BY-NC-SA`) repositories (for example: `OpenDS`, `DualSenseClient`, `DS4Windows`, `DS5_Bridge`, `PadForge`, `HandheldCompanion`, `SAxense`).
 - Implement protocol behavior cleanly from public hardware/protocol specifications, original research, or MIT/BSD/Public-Domain references with proper attribution.

@@ -6,11 +6,13 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import pathlib
 import queue
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -22,6 +24,7 @@ import uuid
 from collections import deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     import aiohttp
@@ -29,8 +32,8 @@ if TYPE_CHECKING:
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC_FILE = REPO_ROOT / "dualsense_bridge.spec"
 ICON_FILE = REPO_ROOT / "build" / "dualsense_bridge.ico"
-DIST_ONEFILE = REPO_ROOT / "dist" / "DualSenseBridge.exe"
-DIST_ONEDIR = REPO_ROOT / "dist" / "DualSenseBridge" / "DualSenseBridge.exe"
+DIST_ONEFILE = REPO_ROOT / "dist" / "DS5SenseLink.exe"
+DIST_ONEDIR = REPO_ROOT / "dist" / "DS5SenseLink" / "DS5SenseLink.exe"
 
 _ICON_SIZES: tuple[tuple[int, int], ...] = (
     (16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256),
@@ -140,19 +143,51 @@ def _scrub_home_dir(text: str) -> str:
 
 
 def _scrub_excerpt(text: str, *, limit: int = 300) -> str:
-    cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', text)
-    cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
-    cleaned = _PATH_SCRUB_RE.sub("<path>", cleaned)
-    cleaned = _ENV_SCRUB_RE.sub("<path>", cleaned)
-    cleaned = _scrub_home_dir(cleaned)
-    cleaned = _MAC_SCRUB_RE.sub("<mac>", cleaned)
-    cleaned = _DOT_MAC_SCRUB_RE.sub("<mac>", cleaned)
-    cleaned = _BEARER_SCRUB_RE.sub("Bearer <redacted>", cleaned)
-    cleaned = _SERIAL_SCRUB_RE.sub(r"\1=<redacted>", cleaned)
+    src_dir = str(REPO_ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from dualsense_bridge.doctor._scrub import scrub_pii_text
+
+        cleaned = scrub_pii_text(text)
+    except Exception:
+        cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', text)
+        cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
+        cleaned = _PATH_SCRUB_RE.sub("<path>", cleaned)
+        cleaned = _ENV_SCRUB_RE.sub("<path>", cleaned)
+        cleaned = _scrub_home_dir(cleaned)
+        cleaned = _MAC_SCRUB_RE.sub("<mac>", cleaned)
+        cleaned = _DOT_MAC_SCRUB_RE.sub("<mac>", cleaned)
+        cleaned = _BEARER_SCRUB_RE.sub("Bearer <redacted>", cleaned)
+        cleaned = _SERIAL_SCRUB_RE.sub(r"\1=<redacted>", cleaned)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
     if len(cleaned) > limit:
         return cleaned[:limit] + "..."
     return cleaned
+
+
+_LOCK_PIN_RE = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)", re.MULTILINE)
+
+
+def _verify_locked_runtime_versions(
+    lock_path: pathlib.Path = REPO_ROOT / "requirements.lock",
+) -> list[str]:
+    """Verify installed runtime package versions match pinned versions in requirements.lock."""
+    import importlib.metadata
+
+    if not lock_path.is_file():
+        return [f"Missing lockfile: {_display_path(lock_path)}"]
+    text = lock_path.read_text(encoding="utf-8")
+    mismatches: list[str] = []
+    for pkg_name, pinned_ver in _LOCK_PIN_RE.findall(text):
+        try:
+            installed = importlib.metadata.version(pkg_name)
+        except importlib.metadata.PackageNotFoundError:
+            mismatches.append(f"{pkg_name}: missing (expected {pinned_ver})")
+            continue
+        if installed != pinned_ver:
+            mismatches.append(f"{pkg_name}: installed {installed} != locked {pinned_ver}")
+    return mismatches
 
 
 def _is_symlink_or_junction(path: pathlib.Path) -> bool:
@@ -188,12 +223,13 @@ def _is_symlink_or_junction(path: pathlib.Path) -> bool:
 
 def _has_symlink_or_junction_component(path: pathlib.Path) -> bool:
     normalized = pathlib.Path(os.path.abspath(path))
-    if _is_symlink_or_junction(normalized):
+    parts = normalized.parts
+    if not parts:
         return True
-    for parent in normalized.parents:
-        if parent == parent.parent:
-            break
-        if _is_symlink_or_junction(parent):
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        if _is_symlink_or_junction(cursor):
             return True
     return False
 
@@ -305,6 +341,11 @@ def _ensure_pyinstaller_available() -> str:
 
 def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathlib.Path:
     """Run PyInstaller against dualsense_bridge.spec and return built .exe path."""
+    mismatches = _verify_locked_runtime_versions()
+    if mismatches:
+        raise RuntimeError(
+            "Installed runtime packages diverge from requirements.lock: " + "; ".join(mismatches)
+        )
     spec_path = _validate_repo_artifact(SPEC_FILE, expected_suffix=".spec", require_repo_root=True)
     if not spec_path.is_file():
         raise FileNotFoundError(f"PyInstaller spec not found: {_display_path(spec_path)}")
@@ -346,7 +387,11 @@ def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathli
 
 def _isolated_smoke_env(data_dir: pathlib.Path) -> dict[str, str]:
     env = dict(os.environ)
+    smoke_tmp = data_dir / "tmp"
+    smoke_tmp.mkdir(parents=True, exist_ok=True)
     env["DUALSENSE_DATA_DIR"] = str(data_dir)
+    env["TEMP"] = str(smoke_tmp)
+    env["TMP"] = str(smoke_tmp)
     env["DUALSENSE_NO_BROWSER"] = "1"
     env["DUALSENSE_NO_PAUSE"] = "1"
     env["DUALSENSE_MOCK"] = "1"
@@ -465,7 +510,16 @@ def _wait_for_server_url(
 
 async def _verify_static_assets(session: aiohttp.ClientSession, base_url: str) -> None:
     static_root = REPO_ROOT / "src" / "dualsense_bridge" / "web" / "static"
-    discovered = sorted(p.name for p in static_root.iterdir() if p.is_file())
+    discovered: list[str] = []
+    for entry in sorted(static_root.iterdir()):
+        if entry.is_file():
+            discovered.append(entry.name)
+        elif entry.is_dir():
+            discovered.extend(
+                f"{entry.name}/{child.name}"
+                for child in sorted(entry.iterdir())
+                if child.is_file()
+            )
     if not discovered:
         raise AssertionError("No static assets found in src/dualsense_bridge/web/static")
     text_static = ("/", "/overlay", *(f"/static/{name}" for name in discovered))
@@ -659,9 +713,70 @@ def _kill_process_tree_win32(proc: subprocess.Popen[str]) -> None:
             proc.wait(timeout=5.0)
 
 
-def _terminate_process(proc: subprocess.Popen[str]) -> None:
+def _request_http_shutdown(base_url: str) -> None:
+    parsed = urlparse(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port
+    if port is None or port == _RUDESKTOP_PORT:
+        return
+    origin = f"http://{host}:{port}"
+    with contextlib.suppress(OSError, http.client.HTTPException, ValueError):
+        conn = http.client.HTTPConnection(host, port, timeout=2.0)
+        try:
+            conn.request("GET", "/api/state", headers={"Origin": origin, "Connection": "close"})
+            resp = conn.getresponse()
+            doc = json.loads(resp.read(262_144).decode("utf-8"))
+            token = doc.get("data", {}).get("csrf_token", "") if isinstance(doc, dict) else ""
+        finally:
+            conn.close()
+        if not isinstance(token, str) or not token:
+            return
+        conn2 = http.client.HTTPConnection(host, port, timeout=2.0)
+        try:
+            conn2.request(
+                "POST",
+                "/api/shutdown",
+                body=b"{}",
+                headers={
+                    "Origin": origin,
+                    "Content-Type": "application/json",
+                    _CSRF_HEADER: token,
+                    "Connection": "close",
+                },
+            )
+            conn2.getresponse().read(4096)
+        finally:
+            conn2.close()
+
+
+def _try_graceful_terminate(
+    proc: subprocess.Popen[str], *, base_url: str | None = None
+) -> bool:
+    if base_url:
+        _request_http_shutdown(base_url)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=3.0)
+        if proc.poll() is not None:
+            return True
+    if sys.platform == "win32":
+        sig = getattr(signal, "CTRL_BREAK_EVENT", None)
+        if isinstance(sig, int):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                proc.send_signal(sig)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=3.0)
+            if proc.poll() is not None:
+                return True
+    return proc.poll() is not None
+
+
+def _terminate_process(
+    proc: subprocess.Popen[str], *, base_url: str | None = None
+) -> None:
     try:
         if proc.poll() is not None:
+            return
+        if _try_graceful_terminate(proc, base_url=base_url):
             return
         if sys.platform == "win32":
             _kill_process_tree_win32(proc)
@@ -710,12 +825,14 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
         except OSError:
             we_bound_8765 = False
 
-        res_busy = _run_cli_cmd(exe_path, (), env, timeout_s=25.0)
-        if res_busy.returncode == 0 or "Could not bind Web UI" not in res_busy.stderr:
-            raise AssertionError(
-                f"Zero-arg port-busy check failed (rc={res_busy.returncode}): "
-                f"out={_scrub_excerpt(res_busy.stdout)!r}, err={_scrub_excerpt(res_busy.stderr)!r}"
-            )
+        if we_bound_8765:
+            res_busy = _run_cli_cmd(exe_path, (), env, timeout_s=25.0)
+            if res_busy.returncode == 0 or "Could not bind Web UI" not in res_busy.stderr:
+                raise AssertionError(
+                    f"Zero-arg port-busy check failed (rc={res_busy.returncode}): "
+                    f"out={_scrub_excerpt(res_busy.stdout)!r}, "
+                    f"err={_scrub_excerpt(res_busy.stderr)!r}"
+                )
     finally:
         blocker.close()
 
@@ -725,11 +842,12 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
 
     print("[smoke] Verifying zero-arg double-click frozen launch on 127.0.0.1:8765...", flush=True)
     proc = _spawn_server_process([str(exe_path)], env)
+    base_url: str | None = None
     try:
         base_url, _lines = _wait_for_server_url(proc, timeout_s=30.0)
         asyncio.run(_verify_zero_arg_ready(base_url))
     finally:
-        _terminate_process(proc)
+        _terminate_process(proc, base_url=base_url)
 
 
 def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -> None:
@@ -740,7 +858,9 @@ def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -
     if not validated_exe.is_file():
         raise FileNotFoundError(f"Executable not found: {_display_path(validated_exe)}")
     expected_version = _read_expected_version()
-    with tempfile.TemporaryDirectory(prefix="dualsense_exe_smoke_") as tmp_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="dualsense_exe_smoke_", ignore_cleanup_errors=True
+    ) as tmp_dir:
         env = _isolated_smoke_env(pathlib.Path(tmp_dir))
         print(f"[smoke] Testing CLI subcommands on {_display_path(validated_exe)}...", flush=True)
         _verify_cli_subcommands(validated_exe, env, expected_version)
@@ -749,21 +869,22 @@ def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -
             str(validated_exe), "serve", "--mock", "--port", "0", "--udp-port", "0", "--no-browser",
         ]
         proc = _spawn_server_process(serve_cmd, env)
+        base_url: str | None = None
         try:
             base_url, _lines = _wait_for_server_url(proc, timeout_s=30.0)
             print(f"[smoke] Server listening at {base_url}; verifying HTTP/CSRF/WS...", flush=True)
             asyncio.run(_verify_live_http_and_ws(base_url))
         finally:
-            _terminate_process(proc)
+            _terminate_process(proc, base_url=base_url)
         _verify_zero_arg_frozen_launch(validated_exe, env)
         print("[smoke] All standalone .exe smoke checks PASSED!", flush=True)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Build and smoke-test DualSenseBridge.exe")
+    parser = argparse.ArgumentParser(description="Build and smoke-test DS5SenseLink.exe")
     parser.add_argument(
         "--onedir", action="store_true",
-        help="Build onedir bundle (dist/DualSenseBridge/DualSenseBridge.exe) instead of onefile",
+        help="Build onedir bundle (dist/DS5SenseLink/DS5SenseLink.exe) instead of onefile",
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--skip-smoke", action="store_true", help="Skip smoke tests")

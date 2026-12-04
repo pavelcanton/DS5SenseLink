@@ -1,28 +1,32 @@
-# DualSense Bridge
+# DS5SenseLink
 
 **🇷🇺 Русский** | [🇬🇧 English](README.en.md)
 
-[![CI](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/dualsense-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
-[![Status: v0.6.4](https://img.shields.io/badge/Status-v0.6.4-0070f3.svg)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.6.4)
+[![Status: v0.7.0](https://img.shields.io/badge/Status-v0.7.0-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0)
 
 > [!NOTE]
-> **Статус `v0.6.4` (BDM-010..BDM-060 & Read-Only `DS5Dongle` Telemetry, Win11 `include_tree`/`exclude_tree` Loopback + 3.5мм & Gear-Safe A2T, Feel Playground + Sparklines + Scopes + `/overlay` v2, Cold Standby & Sleep/Resume Watchers, 4-Slot DSU, HiDPI Tray & Expanded `ctl`, 14-Check Doctor & Atomic Mod Updates):**
-> - **Новое в `v0.6.4`:**
+> **Статус `v0.7.0` (Ребрендинг `DS5SenseLink`, аудит «Кристальная чистота», живая проверка на `BDM-060M` + `DS5Dongle v0.8.0`, Zero-PII бэкап настроек, рецепты `DSB2:` и харденинг ядра):**
+> - **Новое в `v0.7.0`:**
+>   - **Ребрендинг в `DS5SenseLink` с полной обратной совместимостью:** новый автономный Windows-бинарник **`DS5SenseLink.exe`** и CLI-команда **`ds5-senselink`** (алиас `dualsense-bridge`, каталог пользовательских данных `%LOCALAPPDATA%\DualSenseBridge` и сохранённые профили полностью сохраняются при обновлении).
+>   - **Проверено на реальном железе `Sony DualSense CFI-ZCT2W` (`BDM-060M`, IMU `0x05`) + `Raspberry Pi Pico 2 W` (`awalol/DS5Dongle v0.8.0`):** исправлен ложный счётчик потерь `RF/USB Drops %` в Health Lab при 800 Гц BT ACL-квантовании через 500 Гц `DS5Dongle`, очищен баннер `DS5Dongle v0.8.0` в System Doctor (убраны `vv` и фиктивный `0 dBm`), локализованы советы Health Lab на русский; на реальном геймпаде подтверждены 4-канальная USB Audio-to-Haptics (MMCSS High), 4-слотовый DSU UDP `:26760`, защита шестерён при полунажатом R2 (`r2_deferred`) и реактивный `ADS L2→R2`.
+>   - **Zero-PII резервное копирование настроек (`FEAT-003`), рецепты `DSB2:` и 6 P0-исправлений безопасности:** экспорт и dry-run восстановление конфигурации без утечек MAC/путей (`GET /api/config/export`, `POST /api/config/import`), расширенные рецепты `DSB2:`, усиленный аудит HID/аудио/веб-слоя и ускорение горячих API-эндпоинтов (`PERF-001..003`).
+> - **Фундамент `v0.6.4`:**
 >   - **Оборудование `BDM-010..BDM-060` (`CFI-ZCT2W`) и read-only телеметрия `DS5Dongle` (`0xF7`/`0xF8`/`0xF9`):** автоматическое декодирование ревизии платы (`BDM-010..BDM-060R/M/X` + DualSense Edge), зеркальной раскладки Player LED (`BDM-040..BDM-060`) и советов по прошивке (`< 0x0224`) из read-only Feature `0x20`; чтение конфигурации (`0xF7`), версии (`0xF8`) и живого RSSI/аудио-статуса (`0xF9`) `awalol/DS5Dongle v0.8.0` строго через zero-transfer проверку `HidP_GetValueCaps` (**ноль записей во flash** `0xF6`/`0xFA`/`0xFB`, 6 предупреждений о конфликтах + закреплённый SHA-256 `ds5-bridge-v0.8.0.uf2`).
 >   - **Win11 Per-Process Loopback (`include_tree` / `exclude_tree`), 3.5 мм наушники и gear-safe A2T:** выбор режима дерева процессов (`include_tree` / `exclude_tree`), deny-кэш `E_ACCESSDENIED` (PPL/античиты) с автоматическим откатом на System Loopback и возвратом при выходе из игры; автоматическая маршрутизация 3.5 мм наушников на каналах 1–2 USB 4-ch (при отключённых наушниках ch1–2 обнуляются для чистой VCM-хаптики); защита шестерён **Audio-to-Triggers** (`release_safe_gate=True`, опция `require_ads_l2`, только официальные опкоды `0x21`/`0x25`/`0x26`, BT `<= 10 Гц`).
 >   - **Feel Playground, 68×20 Sparklines, VCM/A2T Scopes, Zero-FOUC `theme_boot.js`, `<dialog>` и OBS `/overlay` v2:** интерактивный **Feel Playground** (`🔫 Курок`, `🏹 Лук`, `🏎️ ABS`, `🌧️ Дождь`, `⏹ Стоп`), живые 68×20 sparklines на 5 карточках ощущений, осциллографы **VCM / A2T** в Pro Audio Lab, синхронный `theme_boot.js` + Light & Dark WCAG 2.2 AA/AAA темы (`auto` / `dark` / `light`), нативные доступные подтверждения `<dialog>` со стеком `Escape`, а также **OBS `/overlay` v2** (раскладки `strip`/`bar`/`minimal`/`compact`/`full`, темы `glass`/`minimal`/`esports`/`chroma`/`light`/`dark`, GPU-композитный пульс статуса `will-change: transform, opacity`, пауза при скрытии и конструктор URL).
 >   - **Cold Standby Watchers, Sleep/Resume `Win32PowerEventsWatcher`, 4-слотовый DSU, HiDPI Русский трей и расширенный `ctl`:** наблюдатели hot-plug и конфликтов работают уже в Cold Standby; zero-HWND **`Win32PowerEventsWatcher`** (`PowerRegisterSuspendResumeNotification` + `WTSRegisterSessionNotification`, Dock Auto-Sleep); **4-слотовый CemuHook/DSU** (`DSU_MAX_SLOTS = 4` с виртуальными MAC); HiDPI-рендерер иконок трея Windows 11 (6 статусов, учёт светлой/тёмной панели задач, русское меню); расширенный CLI-пульт **`ctl`** с автопоиском порта (`ctl status`, `ctl profile`, `ctl easy preset|cycle`, `ctl pause|resume|toggle-pause`, `ctl wait-ready`, `ctl overlay-url`, `ctl doctor --markdown`, `--soft-fail`).
 >   - **Zero-PII System Doctor (14 проверок + 6 безопасных действий), `SingleInstanceMutex` и атомарные download-first обновления модов:** 14 read-only проверок, 6 строго allowlisted действий (`ms-settings:*`, гайд Steam без запуска `steam://`, Core Audio громкость/микрофон DualSense), экспорт отчёта в JSON/Markdown; Win32 `SingleInstanceMutex` (`CreateMutexW`); атомарные download-first обновления модов (`mods/_installer_update_tx.py`: проверка архива и SHA-256 до удаления предыдущей версии + пакетная установка и откат) с fail-closed защитой от NTFS junction и симлинков.
 >   - **Каталоги (`87` игр / `27` модов) и харденинг архитектуры:** каталог расширен до **87 игр** (добавлены *Euro Truck Simulator 2*, *American Truck Simulator*, *DiRT Rally 2.0*, *EA SPORTS WRC*) и **27 проверенных модов**; строгий CSP (`style-src 'self'`), кастомные правила **Semgrep** (`.semgrep/dualsense_invariants.yml`), хэш-закреплённый **`requirements.lock`** (`pip-audit --strict --require-hashes`) и **`0` runtime-циклов импорта** (`deslop-please`).
-> - **Основа `v0.6.3` / `v0.6.2` / `v0.6.0`:** автономный **Tray-Only `.exe`** без чёрного окна `cmd` (`GUI Subsystem`, single-instance reopen), единый режим **`⚡ Простой | 🛠️ Pro`** без перезагрузки (`?mode=simple|pro`), глоссарий **`❓ Помощь`** и подсказки Pro-вкладок, живой SVG DualSense, 5 режимов, 2 слайдера, Smart Game & Mod Hub (`9` лаунчеров + Свои папки + `+ Своя игра` + `⭐ Рекомендуем` + видимые **`Требует:`** + NexusMods Dropzone), автоматика **`P1–P9`**, opt-in **Couch Mode `P10–P11`** и 9-вкладочная студия **Pro** (Feature Waves 1–5). Автономный **`DualSenseBridge.exe`** собирается и проверяется на **Windows 11**.
+> - **Основа `v0.6.3` / `v0.6.2` / `v0.6.0`:** автономный **Tray-Only `.exe`** без чёрного окна `cmd` (`GUI Subsystem`, single-instance reopen), единый режим **`⚡ Простой | 🛠️ Pro`** без перезагрузки (`?mode=simple|pro`), глоссарий **`❓ Помощь`** и подсказки Pro-вкладок, живой SVG DualSense, 5 режимов, 2 слайдера, Smart Game & Mod Hub (`9` лаунчеров + Свои папки + `+ Своя игра` + `⭐ Рекомендуем` + видимые **`Требует:`** + NexusMods Dropzone), автоматика **`P1–P9`**, opt-in **Couch Mode `P10–P11`** и 9-вкладочная студия **Pro** (Feature Waves 1–5). Автономный **`DS5SenseLink.exe`** собирается и проверяется на **Windows 11**.
 >
-> **Качество и безопасность (`v0.6.4`):** **1 508** unit/fuzz/concurrency/mutation/E2E и EXE-packaging тестов (`>= 95%` комбинированного покрытия строк и веток, включая **Hypothesis** stateful fuzzing, многопоточный стресс конкурентности, AST-мутационные тесты и живой **Playwright E2E**), **0** ошибок `ruff`, **0** ошибок `mypy --strict` (**184** Python-файла), **16/16** `node --check` JS-модулей OK, **0** находок Semgrep (включая `.semgrep/dualsense_invariants.yml`), хэш-закреплённый `requirements.lock` (`pip-audit`), **0** runtime-циклов импорта (`deslop-please`), соответствие **WCAG 2.2 AA / AAA** (`>= 4.5:1` в тёмной и светлой темах + `forced-colors`) и строгому **CSP** (`style-src 'self'`, `0` `.style.*` / `innerHTML`), строгая политика **Zero-Driver / Zero-Flash / Zero-PII** и нулевой `OpenProcess` для античитов. Отчёты о тестировании на реальном железе **`BDM-010..BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Качество и безопасность (`v0.7.0`):** **1 740+** unit/fuzz/concurrency/mutation/E2E и EXE-packaging тестов (`>= 95%` комбинированного покрытия строк и веток, **97.2%** AST-мутационного покрытия, **7 205** Hypothesis fuzz-проверок, `0.00%` flake, `0` утечек Win32/`_MEI*` и живой **Playwright E2E**), **0** ошибок `ruff`, **0** ошибок `mypy --strict` (**213** Python-файлов), **16/16** `node --check` JS-модулей OK, **0** находок Semgrep (включая `.semgrep/dualsense_invariants.yml`), хэш-закреплённый `requirements.lock` (`pip-audit`), **0** runtime-циклов импорта (`deslop-please`), соответствие **WCAG 2.2 AA / AAA** (`>= 4.5:1` в тёмной и светлой темах + `forced-colors`) и строгому **CSP** (`style-src 'self'`, `0` `.style.*` / `innerHTML`), строгая политика **Zero-Driver / Zero-Flash / Zero-PII** и нулевой `OpenProcess` для античитов. Отчёты о тестировании на реальном железе **`BDM-010..BDM-060` (`CFI-ZCT2W`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`)** и Pull Request'ы приветствуются! См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | ⚡ Простой режим — PS5 Minimal Dark (по умолчанию) | ☀️ Простой режим — PS5 Minimal Light (WCAG 2.2 AA) |
 | :---: | :---: |
-| [![DualSense Bridge — Простой режим (Тёмная тема)](docs/screenshots/easy_mode_dark.png)](docs/screenshots/easy_mode_dark.png) | [![DualSense Bridge — Простой режим (Светлая тема)](docs/screenshots/easy_mode_light.png)](docs/screenshots/easy_mode_light.png) |
+| [![DS5SenseLink — Простой режим (Тёмная тема)](docs/screenshots/easy_mode_dark.png)](docs/screenshots/easy_mode_dark.png) | [![DS5SenseLink — Простой режим (Светлая тема)](docs/screenshots/easy_mode_light.png)](docs/screenshots/easy_mode_light.png) |
 
 <p align="center">
   <sub><em>Единый интерфейс <code>v0.6.4</code> (снято локально с живого сервера <code>v0.6.4</code> в режиме симулятора <code>--mock</code>, 0 ошибок консоли/CSP, 0 PII): режим <strong>⚡ Простой</strong> в тёмной и светлой темах WCAG 2.2 AA с синхронным <code>theme_boot.js</code>, адаптивным SVG DualSense, 5 карточками режимов с живыми 68×20 sparklines, интерактивным <strong>Feel Playground</strong>, 2 слайдерами силы, секцией игр/модов и мгновенным переключением в <strong>🛠️ Pro</strong> без перезагрузки (<code>?mode=simple|pro</code>).</em></sub>
@@ -65,44 +69,44 @@ py run.py serve --mock --tray --dsu-port 26760
 py run.py serve --minimized --dsu-port 26760   # --minimized автоматически включает --tray и --no-browser
 
 # 6. Headless CLI-пульт (Stream Deck / Steam / Playnite / хоткеи) — автопоиск порта, пресеты, OBS URL, Doctor
-dualsense-bridge ctl status
-dualsense-bridge ctl profile list
-dualsense-bridge ctl easy preset auto
-dualsense-bridge ctl easy preset fps --triggers 85 --haptics 75
-dualsense-bridge ctl easy cycle
-dualsense-bridge ctl overlay-url --layout strip --theme glass
-dualsense-bridge ctl doctor --markdown
+ds5-senselink ctl status
+ds5-senselink ctl profile list
+ds5-senselink ctl easy preset auto
+ds5-senselink ctl easy preset fps --triggers 85 --haptics 75
+ds5-senselink ctl easy cycle
+ds5-senselink ctl overlay-url --layout strip --theme glass
+ds5-senselink ctl doctor --markdown
 ```
 
 **Основные флаги `serve`:** `--host 127.0.0.1` (только loopback), `--port 8765`, `--udp-port 6969` (`0` — выкл.), `--dsu-port 0` (включается вручную или автоматически при запуске эмулятора через `P3`; порт `3240` жёстко запрещён для `--port`, `--udp-port` и `--dsu-port`), `--mock`, `--wire-mode {usb,bluetooth}`, `--no-browser`, `--tray`, `--minimized`.
 
-*(Также работает через `$env:PYTHONPATH = "src"; py -m dualsense_bridge ...` или командой `dualsense-bridge ...` после `py -m pip install -e .`. Когда физический DualSense подключён по USB-C, `DS5Dongle` или Bluetooth, уберите `--mock` — адаптер автоматически откроет нативный Win32 HID интерфейс.)*
+*(Также работает через `$env:PYTHONPATH = "src"; py -m dualsense_bridge ...` или командами `ds5-senselink ...` / `dualsense-bridge ...` после `py -m pip install -e .`. Когда физический DualSense подключён по USB-C, `DS5Dongle` или Bluetooth, уберите `--mock` — адаптер автоматически откроет нативный Win32 HID интерфейс.)*
 
-### Автономный Windows `.exe` (`DualSenseBridge.exe`)
+### Автономный Windows `.exe` (`DS5SenseLink.exe`)
 
-Готовый бинарник без установки Python публикуется в [GitHub Releases (`v0.6.4`)](https://github.com/pavelcanton/dualsense-bridge/releases/tag/v0.6.4) вместе с `SHA256SUMS.txt` и включает весь стек Simple/Pro UI, обновления `v0.6.4` (`BDM-010..BDM-060` + read-only `DS5Dongle` `0xF7`/`0xF8`/`0xF9`, Win11 `include_tree`/`exclude_tree` + `E_ACCESSDENIED` deny-кэш + 3.5 мм наушники + gear-safe A2T, Feel Playground + 68×20 sparklines + VCM/A2T scopes + `theme_boot.js` + `<dialog>` + OBS `/overlay` v2, Cold Standby & `Win32PowerEventsWatcher`, 4-слотовый DSU, HiDPI Русский трей, 14-проверочный Doctor с 6 безопасными действиями, `SingleInstanceMutex` и атомарные download-first обновления модов), Tray-Only GUI без `cmd`, Plug-and-Play `P1–P11` и Feature Waves 1–5.
+Готовый бинарник без установки Python публикуется в [GitHub Releases (`v0.7.0`)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0) вместе с `SHA256SUMS.txt` и включает весь стек Simple/Pro UI, живую верификацию **`BDM-060M` + `DS5Dongle v0.8.0`**, Zero-PII бэкап настроек, рецепты `DSB2:`, Win11 `include_tree`/`exclude_tree` + `E_ACCESSDENIED` deny-кэш + 3.5 мм наушники + gear-safe A2T, Feel Playground + 68×20 sparklines + VCM/A2T scopes + `theme_boot.js` + `<dialog>` + OBS `/overlay` v2, Cold Standby & `Win32PowerEventsWatcher`, 4-слотовый DSU, HiDPI Русский трей, 14-проверочный Doctor с 6 безопасными действиями, `SingleInstanceMutex`, атомарные download-first обновления модов, Tray-Only GUI без `cmd`, Plug-and-Play `P1–P11` и Feature Waves 1–5.
 
-- **Двойной клик по `DualSenseBridge.exe` (zero-`cmd`, HiDPI системный трей и `SingleInstanceMutex`):** запускается как нативное GUI-приложение Windows (`IMAGE_SUBSYSTEM_WINDOWS_GUI`, без чёрного окна консоли!), помещает HiDPI-иконку с русским меню в системный трей (`serve --tray`), поднимает локальную Web-панель (`http://127.0.0.1:8765` в спокойном режиме **⚡ Простой**) + DSX UDP `6969` и автоматически открывает браузер. **Повторный двойной клик** перехватывается через `SingleInstanceMutex` (`CreateMutexW`) и loopback-проверку, просто переоткрывает панель в браузере и завершается без ошибки и дублей. При отсутствии физического контроллера оба режима (`Simple` и `Pro`) честно стартуют в Cold Standby с живыми watchers и опциональным `Demo / Mock`. Данные сохраняются в `%LOCALAPPDATA%\DualSenseBridge` (или `DUALSENSE_DATA_DIR`).
+- **Двойной клик по `DS5SenseLink.exe` (zero-`cmd`, HiDPI системный трей и `SingleInstanceMutex`):** запускается как нативное GUI-приложение Windows (`IMAGE_SUBSYSTEM_WINDOWS_GUI`, без чёрного окна консоли!), помещает HiDPI-иконку с русским меню в системный трей (`serve --tray`), поднимает локальную Web-панель (`http://127.0.0.1:8765` в спокойном режиме **⚡ Простой**) + DSX UDP `6969` и автоматически открывает браузер. **Повторный двойной клик** перехватывается через `SingleInstanceMutex` (`CreateMutexW`) и loopback-проверку, просто переоткрывает панель в браузере и завершается без ошибки и дублей. При отсутствии физического контроллера оба режима (`Simple` и `Pro`) честно стартуют в Cold Standby с живыми watchers и опциональным `Demo / Mock`. Данные сохраняются в `%LOCALAPPDATA%\DualSenseBridge` (или `DUALSENSE_DATA_DIR`, для полной совместимости с прежними версиями).
 - **Запуск из терминала с флагами** (автоматически подключает вывод к родительской консоли PowerShell/CMD без `OpenProcess`):
   ```powershell
-  .\DualSenseBridge.exe --version
-  .\DualSenseBridge.exe doctor --json
-  .\DualSenseBridge.exe probe-hid
-  .\DualSenseBridge.exe sync-catalogs
-  .\DualSenseBridge.exe serve --mock --port 8765 --no-browser
-  .\DualSenseBridge.exe serve --tray --minimized --dsu-port 26760
-  .\DualSenseBridge.exe ctl status --json
-  .\DualSenseBridge.exe ctl profile select fps_tactical
-  .\DualSenseBridge.exe ctl easy preset fps --triggers 85 --haptics 75
-  .\DualSenseBridge.exe ctl overlay-url --layout strip --theme glass
-  .\DualSenseBridge.exe ctl doctor --markdown
-  .\DualSenseBridge.exe ctl trigger apply --side right --preset returnal_dual_stage
+  .\DS5SenseLink.exe --version
+  .\DS5SenseLink.exe doctor --json
+  .\DS5SenseLink.exe probe-hid
+  .\DS5SenseLink.exe sync-catalogs
+  .\DS5SenseLink.exe serve --mock --port 8765 --no-browser
+  .\DS5SenseLink.exe serve --tray --minimized --dsu-port 26760
+  .\DS5SenseLink.exe ctl status --json
+  .\DS5SenseLink.exe ctl profile select fps_shooter
+  .\DS5SenseLink.exe ctl easy preset fps --triggers 85 --haptics 75
+  .\DS5SenseLink.exe ctl overlay-url --layout strip --theme glass
+  .\DS5SenseLink.exe ctl doctor --markdown
+  .\DS5SenseLink.exe ctl trigger apply --side right --preset returnal_dual_stage
   ```
   *(Переменные окружения: `DUALSENSE_MOCK=1`, `DUALSENSE_NO_BROWSER=1`, `DUALSENSE_NO_PAUSE=1`, `DUALSENSE_DATA_DIR`.)*
 - **Сборка и живой smoke-тест из исходников:**
   ```powershell
   py -m pip install -e ".[build]"
-  py scripts/build_exe.py        # собирает dist/DualSenseBridge.exe и прогоняет CLI/HTTP/CSRF/WS smoke-тесты
+  py scripts/build_exe.py        # собирает dist/DS5SenseLink.exe и прогоняет CLI/HTTP/CSRF/WS smoke-тесты
   py scripts/build_exe.py --onedir
   py scripts/build_exe.py --smoke-only
   ```
@@ -154,7 +158,7 @@ dualsense-bridge ctl doctor --markdown
 - **Оборудование `BDM-010..BDM-060` (`CFI-ZCT2W`) и read-only `DS5Dongle` (`0xF7`/`0xF8`/`0xF9`):** декодер `decode_board_revision()` определяет ревизию платы (`BDM-010..BDM-060R/M/X` + DualSense Edge), зеркальную раскладку Player LED (`BDM-040..BDM-060`) и устаревшую прошивку (`< 0x0224`) из read-only Feature `0x20`. Телеметрия `awalol/DS5Dongle` (`0xF7` конфиг v5, `0xF8` версия, `0xF9` RSSI dBm + активность Mic/Speaker) строго гейтится zero-transfer вызовом `HidP_GetValueCaps` (**ноль записей во flash** `0xF6`/`0xFA`/`0xFB`), генерируя до 6 предупреждений (`DONGLE_LOCK_VOLUME`, `DONGLE_TRIGGER_REDUCE`, `DONGLE_FORCED_MIC`, `DONGLE_FORCED_SPEAKER`, `DONGLE_OUTDATED_FW`, `DONGLE_WEAK_RSSI`) поверх пассивного `BOOTSEL` детектора и SHA-256 `ds5-bridge-v0.8.0.uf2`.
 - **Win11 Per-Process Loopback (`include_tree` / `exclude_tree`), 3.5 мм наушники и gear-safe A2T:** `audio/process_loopback.py` и `_process_follow.py` поддерживают захват с дочерними процессами (`include_tree`) или исключение дерева (`exclude_tree`), кэшируют `E_ACCESSDENIED` (PPL/античиты) без шторма ретраев и автоматически откатываются на System Loopback (в т.ч. при выходе процесса); `live_stream.py` маршрутизирует 3.5 мм гарнитуру в USB 4-ch ch1–2 (`set_headphones_connected()`, обнуляя ch1–2 при отключённых наушниках); **Audio-to-Triggers** получил защиту шестерён `release_safe_gate=True` (блокировка смены при `r2 >= 16`/`l2 >= 16`) и опцию `require_ads_l2`.
 - **Feel Playground, 68×20 Sparklines, VCM/A2T Scopes, `theme_boot.js`, `<dialog>` и OBS `/overlay` v2:** Simple UI дополнен интерактивным **Feel Playground** (`🔫 Курок`, `🏹 Лук`, `🏎️ ABS`, `🌧️ Дождь`, `⏹ Стоп`) и живыми 68×20 sparklines на карточках режимов; в Pro Audio Lab добавлены живые осциллографы **VCM** и **A2T**; синхронный `theme_boot.js` устраняет вспышку темы (FOUC) в `auto`/`dark`/`light` (WCAG 2.2 AA/AAA); все опасные подтверждения переведены на нативный `<dialog id="dsb-confirm-dialog">` со стеком `Escape` и возвратом фокуса; **OBS `/overlay` v2** поддерживает раскладки `full`/`compact`/`minimal`/`bar`/`strip`, темы `dark`/`light`/`glass`/`minimal`/`esports`/`chroma`, CSP-чистые бакеты `opacity`/`scale`/`blur`/`hide_offline`/`lang`, GPU-композитный пульс (`will-change: transform, opacity`) и паузу при скрытии в OBS.
-- **Cold Standby Watchers, `Win32PowerEventsWatcher`, 4-слотовый DSU, HiDPI Русский трей и расширенный `ctl`:** наблюдатели hot-plug и конфликтов работают в Cold Standby; `core/_runtime/_power_events.py` регистрирует zero-HWND `PowerRegisterSuspendResumeNotification` (дебаунс выхода из сна) + `WTSRegisterSessionNotification` (lock/unlock) + Dock Auto-Sleep; CemuHook/DSU расширен до **4 слотов** (`DSU_MAX_SLOTS = 4` с виртуальными MAC); `core/_runtime/_tray_icon.py` рисует HiDPI-иконки (6 статусов, светлая/тёмная панель задач Windows 11) с русским меню; `dualsense-bridge ctl` автоматически находит порт (`_client_discovery.py`) и добавляет `pause`/`resume`/`toggle-pause`, `wait-ready`, `easy cycle`, `haptics toggle`, `overlay-url`, `doctor [--markdown]` и `--soft-fail`.
+- **Cold Standby Watchers, `Win32PowerEventsWatcher`, 4-слотовый DSU, HiDPI Русский трей и расширенный `ctl`:** наблюдатели hot-plug и конфликтов работают в Cold Standby; `core/_runtime/_power_events.py` регистрирует zero-HWND `PowerRegisterSuspendResumeNotification` (дебаунс выхода из сна) + `WTSRegisterSessionNotification` (lock/unlock) + Dock Auto-Sleep; CemuHook/DSU расширен до **4 слотов** (`DSU_MAX_SLOTS = 4` с виртуальными MAC); `core/_runtime/_tray_icon.py` рисует HiDPI-иконки (6 статусов, светлая/тёмная панель задач Windows 11) с русским меню; `ds5-senselink ctl` автоматически находит порт (`_client_discovery.py`) и добавляет `pause`/`resume`/`toggle-pause`, `wait-ready`, `easy cycle`, `haptics toggle`, `overlay-url`, `doctor [--markdown]` и `--soft-fail`.
 - **Zero-PII System Doctor (14 проверок + 6 действий + экспорт), `SingleInstanceMutex` и атомарные download-first обновления модов:** 14 read-only проверок (7 базовых + 7 конфликтных, включая `DS5_DONGLE_READINESS`, `SPECIAL_K_PADWAVE_CONFLICT` и `DUALSENSE_MIC_ZERO_VOLUME`), 6 allowlisted действий (`open_windows_sound`, `open_windows_bluetooth`, `open_windows_startup`, `open_steam_game_properties`, `fix_dualsense_haptics_volume`, `fix_dualsense_mic_gain`), экспорт в JSON и GitHub Markdown; Win32 `SingleInstanceMutex` (`CreateMutexW`); транзакционные download-first обновления модов (`mods/_installer_update_tx.py`) скачивают и проверяют SHA-256 до удаления прежней версии с защитой от краша, пакетной установкой, откатом по игре и fail-closed проверкой NTFS junction/симлинков.
 - **Фундамент `v0.6.3` / `v0.6.2` / `v0.6.1`:** автономный Tray-Only `.exe` без окна `cmd` (`console=False`, `AttachConsole` через Toolhelp32 без `OpenProcess`), видимые чипы зависимостей **`Требует:`**, защита от устаревшего кэша `synced_mods.json`, глоссарий **`❓ Помощь`**, профиль **`Профиль: Вестерн (RDR2)`**, persistent `direct_hid_yield_games`, честный Standby и контраст Light Theme AAA (`>= 7.29:1`) на графиках Trigger Lab.
 
@@ -186,7 +190,7 @@ dualsense-bridge ctl doctor --markdown
 > [!IMPORTANT]
 > **Обе функции Couch Mode (`P10` аккорды контроллера и `P11` навигация UI геймпадом) принудительно ВЫКЛЮЧЕНЫ по умолчанию (`chords_enabled = False`, `couchNavEnabled = False`)**, чтобы кнопки DualSense никогда не срабатывали случайно во время игры. Включить их можно **только вручную через кнопку `🛋️ Управление с дивана`**, которая сначала открывает интерактивную шпаргалку со всеми комбинациями и раздельными тумблерами:
 > - **`P10` Аккорды Mute-hold / Edge Fn (ноль `SendInput`, авто-блокировка при `yield_active`):** `Mute + D-Pad ←/→` (переключение 5 режимов с 0.4с подтверждением Lightbar/VCM), `Mute + D-Pad ↑/↓` (сила хаптики/громкость), `Mute + Touchpad` (пауза/старт Live-хаптики), `Mute + Options 1.5с` (чистый ACL-разрыв BT), `Edge Fn + D-Pad ←/→`.
-> - **`P11` Навигация UI геймпадом (ноль `SendInput`):** `D-Pad / Левый стик`, `✕` (нажать), `○` (закрыть панель), `L1 / R1` — жёстко защищена проверкой **`!document.hasFocus()` / `document.hidden`** и отключена при `yield_active`, поэтому работает исключительно когда окно DualSense Bridge находится в фокусе.
+> - **`P11` Навигация UI геймпадом (ноль `SendInput`):** `D-Pad / Левый стик`, `✕` (нажать), `○` (закрыть панель), `L1 / R1` — жёстко защищена проверкой **`!document.hasFocus()` / `document.hidden`** и отключена при `yield_active`, поэтому работает исключительно когда окно DS5SenseLink находится в фокусе.
 
 ---
 
@@ -215,7 +219,7 @@ dualsense-bridge ctl doctor --markdown
 ### Feature Wave 5 — Pre-Flight Conflict Auditor (14 проверок), F7 Game-Follow, Расширенный `ctl`, Reactive ADS & Performance
 - **`FEAT-01` — Pre-Flight Conflict Auditor и System Doctor (`doctor/checks.py`, `doctor/conflicts.py`, `doctor/actions.py`, `doctor/report_export.py`):** 14 read-only проверок (включая `AUDIO_DEFAULT_HIJACK`, `DUALSENSE_HAPTICS_ENDPOINT_HEALTH`, `STEAM_INPUT_CONFLICT`, `COMPETING_HID_APPS`, `DS5_DONGLE_READINESS`, `SPECIAL_K_PADWAVE_CONFLICT`, `DUALSENSE_MIC_ZERO_VOLUME`), 6 строго allowlisted безопасных действий и Zero-PII экспорт в JSON/Markdown.
 - **`FEAT-02` — Win11 `F7` Game-Follow Auto-Attach (`core/_runtime/_process_follow.py`):** автопривязка к активному окну игры с deny-кэшем `E_ACCESSDENIED` (PPL), `fallback_to_system_on_exit`, sticky Alt-Tab и приоритетом ручного пина.
-- **`FEAT-03` — Расширенный Headless CLI Remote (`web/client.py`, `web/_client_discovery.py`, `dualsense-bridge ctl`):** 100% stdlib + Layer 0 пульт с автопоиском запущенного порта и `--soft-fail`: `status`, `battery`, **`easy preset <auto|fps|race|story|eco>`**, **`easy cycle`**, `profile list|select`, `trigger apply|disarm`, `recipe apply`, `haptics start|stop|toggle`, `yield on|off`, `dsu start|stop`, `bt-disconnect`, `slot select`, **`pause|resume|toggle-pause`**, **`wait-ready`**, **`overlay-url`**, **`doctor [--markdown]`** (авто-CSRF, удаление `csrf_token`, Trigger Opcode Firewall, блокировка порта `3240`, коды возврата `0`/`2`/`3`).
+- **`FEAT-03` — Расширенный Headless CLI Remote (`web/client.py`, `web/_client_discovery.py`, `ds5-senselink ctl`):** 100% stdlib + Layer 0 пульт с автопоиском запущенного порта и `--soft-fail`: `status`, `battery`, **`easy preset <auto|fps|race|story|eco>`**, **`easy cycle`**, `profile list|select`, `trigger apply|disarm`, `recipe apply`, `haptics start|stop|toggle`, `yield on|off`, `dsu start|stop`, `bt-disconnect`, `slot select`, **`pause|resume|toggle-pause`**, **`wait-ready`**, **`overlay-url`**, **`doctor [--markdown]`** (авто-CSRF, удаление `csrf_token`, Trigger Opcode Firewall, блокировка порта `3240`, коды возврата `0`/`2`/`3`).
 - **`FEAT-04` — Decoded Trigger Feedback & Safe Release-Gated ADS `L2→R2` (`protocol/triggers.py`, `core/_runtime/_trigger_rules.py`):** декодирование статус-байтов моторов триггеров в `/api/state`, Simple UI и `/overlay`, 2-ступенчатый пресет `returnal_dual_stage` и opt-in связка `L2→R2` со строгим release-gate (`r2 < 16`).
 - **`FEAT-05` & `PERF-01..09`:** per-profile `haptics_dsp` override, opt-in пульс разряда `10%/5%`, планарный 48 кГц DSP (`1.92–2.60×`), обход Win11 EcoQoS + MMCSS `AVRT_PRIORITY_HIGH`, событийный WASAPI `EVENTCALLBACK` (`-73.5%` задержки), coalescing WS-бродкастер (`131.5×`) и холодный CLI (`2.7×`).
 
@@ -244,16 +248,16 @@ dualsense-bridge ctl doctor --markdown
   .\.venv\Scripts\Activate.ps1
   python -m pip install -e .
   ```
-- **Команда `dualsense-bridge` не найдена в `PATH`:** запускайте через `py -m dualsense_bridge ...` или `py run.py ...` (`doctor` и `probe-hid` работают на чистом stdlib).
+- **Команда `ds5-senselink` (или `dualsense-bridge`) не найдена в `PATH`:** запускайте через `py -m dualsense_bridge ...` или `py run.py ...` (`doctor` и `probe-hid` работают на чистом stdlib).
 - **Баг «USB после Bluetooth» (тихая аудио-хаптика по кабелю):** если DualSense был подключён по Bluetooth, а затем кабелем USB-C, прошивка Sony может не поднять 4-канальное USB-аудио (`VID_054C`). В `v0.6.0` встроенный наблюдатель предупредит об этом тихим уведомлением. **Решение:** зажмите кнопку **PS на 10 секунд** до полного выключения геймпада, затем снова подключите USB-C и проверьте через `py run.py doctor`.
-- **Конфликт HID со Steam Input / DS4Windows / HidHide:** в Simple Mode карточка игры подсветит конфликт Steam Input и даст кнопку копирования ссылки `steam://nav/games/details/<AppID>`; отключите Steam Input для контроллеров PlayStation, закройте DS4Windows или добавьте DualSense Bridge в исключения **HidHide**.
+- **Конфликт HID со Steam Input / DS4Windows / HidHide:** в Simple Mode карточка игры подсветит конфликт Steam Input и даст кнопку копирования ссылки `steam://nav/games/details/<AppID>`; отключите Steam Input для контроллеров PlayStation, закройте DS4Windows или добавьте DS5SenseLink в исключения **HidHide**.
 - **Запрос брандмауэра Windows (UDP-порты):** серверы **DSX UDP (`6969`)**, **CemuHook/DSU (`26760`)** и приёмники телеметрии (**Forza `5300`**, **F1 `20777`**, **Codemasters `20778`**, **BeamNG `4444`**) биндятся **только на `127.0.0.1` (loopback)**, причём `P3` открывает лишь порт активной гоночной игры/эмулятора. Порт `3240` жёстко зарезервирован и никогда не используется.
 
 ---
 
-## Внешние сопутствующие инструменты (вне скоупа DualSense Bridge)
+## Внешние сопутствующие инструменты (вне скоупа DS5SenseLink)
 
-DualSense Bridge придерживается строгой политики **Zero-Driver / Zero-Flash / Anti-Cheat Hygiene**: мы намеренно **не** включаем запись в NVS/EEPROM, прошивку Pico (`DS5Dongle.uf2` переносится вручную с проверкой SHA-256), драйверы ядра (`ViGEmBus` / `HidHide`), `SendInput`, инъекции DX/VK и опасные опкоды `0xFC–0xFE`. Для стримерского HUD откройте локальный OBS Browser Source: `http://127.0.0.1:8765/overlay`. Для задач вне скоупа:
+DS5SenseLink придерживается строгой политики **Zero-Driver / Zero-Flash / Anti-Cheat Hygiene**: мы намеренно **не** включаем запись в NVS/EEPROM, прошивку Pico (`DS5Dongle.uf2` переносится вручную с проверкой SHA-256), драйверы ядра (`ViGEmBus` / `HidHide`), `SendInput`, инъекции DX/VK и опасные опкоды `0xFC–0xFE`. Для стримерского HUD откройте локальный OBS Browser Source: `http://127.0.0.1:8765/overlay`. Для задач вне скоупа:
 
 - **Калибровка стиков / TMR (NVS Flash):** [dualshock-tools.github.io](https://dualshock-tools.github.io/) (браузерный WebHID)
 - **Официальная прошивка и профили DualSense Edge (EEPROM):** [Sony PlayStation Accessories](https://controller.dl.playstation.net/controller/lang/en/2100004.html)
@@ -267,14 +271,14 @@ DualSense Bridge придерживается строгой политики **
 ```powershell
 py -m pip install -e ".[dev]"
 
-# Полный набор (1 508 unit/fuzz/concurrency/mutation/E2E и EXE-packaging тестов, branch+statement coverage >= 95%)
+# Полный набор (1 740+ unit/fuzz/concurrency/mutation/E2E и EXE-packaging тестов, branch+statement coverage >= 95%)
 py -m pytest -q --cov-branch --cov-fail-under=95
 
-# Ключевые v0.6.4 наборы (Audio/Doctor, HID/DS5Dongle, Mods/Scanner, Web API, Tray, WCAG/Overlay, Chaos, Hypothesis & Playwright E2E)
+# Ключевые наборы (Audio/Doctor, HID/DS5Dongle, Mods/Scanner, Web API, Tray, WCAG/Overlay, Chaos, Hypothesis & Playwright E2E)
 py -m pytest -q --no-cov tests/test_v064_audio_doctor.py tests/test_v064_synthetic_hid.py tests/test_v064_mods_scanner.py tests/test_v064_web_api.py tests/test_v064_win32_tray.py tests/test_v064_css_wcag_static.py tests/test_v064_playwright_deep.py
 
-# Линтер, строгая типизация (184 Python-файла), JS-синтаксис (16/16), Semgrep SAST + инварианты и pip-audit
-py -m ruff check src tests run.py scripts
+# Линтер, строгая типизация (213 Python-файлов), JS-синтаксис (16/16), Semgrep SAST + инварианты и pip-audit
+py -m ruff check src tests run.py scripts dualsense_bridge.spec
 py -m mypy --strict --explicit-package-bases src tests run.py scripts
 Get-ChildItem src/dualsense_bridge/web/static/*.js | ForEach-Object { node --check $_.FullName }
 uvx semgrep --no-git-ignore --error --config p/security-audit --config p/secrets --config p/github-actions --config .semgrep/dualsense_invariants.yml src run.py scripts .github

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import pathlib
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from collections.abc import Iterator
@@ -171,6 +173,8 @@ def _find_free_port() -> int:
 def _live_mock_server() -> Iterator[str]:
     port = _find_free_port()
     base_url = f"http://127.0.0.1:{port}"
+    tmp_data = tempfile.mkdtemp(prefix="dualsense_r2_ui_")
+    env = {**os.environ, "DUALSENSE_DATA_DIR": tmp_data}
     proc = subprocess.Popen(  # noqa: S603
         [
             sys.executable,
@@ -186,6 +190,7 @@ def _live_mock_server() -> Iterator[str]:
             "0",
         ],
         cwd=str(REPO_ROOT),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -214,6 +219,7 @@ def _live_mock_server() -> Iterator[str]:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=4)
+        shutil.rmtree(tmp_data, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

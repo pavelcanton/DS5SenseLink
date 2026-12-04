@@ -17,6 +17,8 @@ profiles/*.local.json
 recordings/*.local.json
 downloads/
 catalogs/
+logs/
+runtime.json
 .env
 .env.*
 .serena/

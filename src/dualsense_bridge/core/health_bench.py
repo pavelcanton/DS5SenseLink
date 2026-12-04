@@ -6,6 +6,7 @@ import bisect
 import itertools
 import math
 import operator
+import os
 import re
 import threading
 import time
@@ -363,6 +364,16 @@ class ControllerHealthBench:
         self._connection_mode: ConnectionMode = "usb"
         self._reset_gen: int = 0
         self._metrics_cache: tuple[int, int, dict[str, Any]] | None = None
+        self._summary_cache: (
+            tuple[
+                int, int, ConnectionMode, bool, tuple[str, str],
+                dict[str, Any], HealthGrade, tuple[str, ...],
+            ]
+            | None
+        ) = None
+        self._advice_scrub_cache: (
+            tuple[tuple[str, str], tuple[str, ...], tuple[str, ...]] | None
+        ) = None
         self.reset()
 
     def reset(self) -> None:
@@ -375,6 +386,7 @@ class ControllerHealthBench:
             self._sample_count = 0
             self._reset_gen += 1
             self._metrics_cache = None
+            self._summary_cache = None
             self._left_stick.reset()
             self._right_stick.reset()
 
@@ -397,6 +409,10 @@ class ControllerHealthBench:
                 raise ValueError("host_monotonic_s numeric value exceeds float range") from exc
             if not math.isfinite(exp_host_s):
                 raise ValueError("host_monotonic_s must be finite")
+            if not math.isfinite(exp_host_s + 0.001) or (exp_host_s + 0.001) <= exp_host_s:
+                raise ValueError(
+                    f"host_monotonic_s must have ms precision, got {host_monotonic_s!r}"
+                )
         cur_ts = _require_sensor_ts(state.sensor_timestamp)
         lx = _require_stick_axis("lx", state.lx)
         ly = _require_stick_axis("ly", state.ly)
@@ -443,18 +459,24 @@ class ControllerHealthBench:
         p50_ms = _percentile(sorted_hw, 50.0)
         if sorted_hw:
             effective_hz = 1000.0 / (sum(sorted_hw) / len(sorted_hw))
-            baseline_ms = min(p50_ms, _percentile(sorted_hw, 25.0))
+            p25_ms = _percentile(sorted_hw, 25.0)
+            p95_ms = _percentile(sorted_hw, 95.0)
+            if p25_ms < 1.8 and p50_ms <= 3.0 and p95_ms <= 1.35 * p50_ms:
+                baseline_ms = p50_ms
+            else:
+                baseline_ms = min(p50_ms, p25_ms)
             rf_drops = len(sorted_hw) - bisect.bisect_right(
                 sorted_hw, _RF_DROP_MULTIPLIER * baseline_ms
             )
             rf_drop_pct = (rf_drops / len(sorted_hw)) * 100.0
         else:
             effective_hz, rf_drops, rf_drop_pct = 0.0, 0, 0.0
+            p95_ms = 0.0
         res: dict[str, Any] = {
             "sample_count": sample_count, "connection_mode": conn_mode,
             "polling": {
                 "intervals": len(sorted_hw), "effective_hz": round(effective_hz, 2),
-                "p50_ms": round(p50_ms, 3), "p95_ms": round(_percentile(sorted_hw, 95.0), 3),
+                "p50_ms": round(p50_ms, 3), "p95_ms": round(p95_ms, 3),
                 "p99_ms": round(_percentile(sorted_hw, 99.0), 3),
                 "rf_drop_count": rf_drops, "rf_drop_pct": round(rf_drop_pct, 2),
                 "os_jitter_p95_ms": round(_percentile(sorted_jit, 95.0), 3),
@@ -465,6 +487,54 @@ class ControllerHealthBench:
             if self._sample_count == sample_count and self._reset_gen == reset_gen:
                 self._metrics_cache = (sample_count, reset_gen, res)
         return _copy_metrics_dict(res)
+
+    def _scrub_advice_cached(
+        self, advice: list[str], env_key: tuple[str, str]
+    ) -> tuple[str, ...]:
+        raw_key = tuple(advice)
+        with self._lock:
+            cached = self._advice_scrub_cache
+            if cached is not None and cached[0] == env_key and cached[1] == raw_key:
+                return cached[2]
+        scrubbed = tuple(_scrub_passport_text(item, max_len=240) for item in raw_key)
+        with self._lock:
+            self._advice_scrub_cache = (env_key, raw_key, scrubbed)
+        return scrubbed
+
+    def evaluate_summary(
+        self,
+        *,
+        connection_mode: ConnectionMode = "usb",
+        calibration: ImuCalibration | None = None,
+    ) -> tuple[dict[str, Any], HealthGrade, list[str]]:
+        """Return (metrics, grade, scrubbed_advice) for live Health Lab summary."""
+        mode: ConnectionMode = (
+            connection_mode if connection_mode in _VALID_CONNECTION_MODES else "usb"
+        )
+        cal_ok = bool(calibration is not None and calibration.is_valid)
+        env_key = (os.environ.get("USERNAME", ""), os.environ.get("USERPROFILE", ""))
+        with self._lock:
+            sc = self._summary_cache
+            if (
+                sc is not None
+                and sc[0] == self._sample_count
+                and sc[1] == self._reset_gen
+                and sc[2] == mode
+                and sc[3] == cal_ok
+                and sc[4] == env_key
+            ):
+                return _copy_metrics_dict(sc[5]), sc[6], list(sc[7])
+            sample_count, reset_gen = self._sample_count, self._reset_gen
+        metrics = self.get_metrics()
+        grade, advice = _evaluate_health_grade_and_advice(metrics, mode, calibration)
+        scrubbed = self._scrub_advice_cached(advice, env_key)
+        with self._lock:
+            if self._sample_count == sample_count and self._reset_gen == reset_gen:
+                self._summary_cache = (
+                    sample_count, reset_gen, mode, cal_ok, env_key,
+                    _copy_metrics_dict(metrics), grade, scrubbed,
+                )
+        return metrics, grade, list(scrubbed)
 
     def export_passport(
         self, *, device_model: str, connection_mode: ConnectionMode, firmware_hex: str,
@@ -481,14 +551,21 @@ class ControllerHealthBench:
         metrics = self.get_metrics()
         grade, advice = _evaluate_health_grade_and_advice(metrics, connection_mode, calibration)
         cal_ok = bool(calibration is not None and calibration.is_valid)
-        model = _scrub_passport_text(str(device_model), max_len=96) or "DualSense Controller"
-        fw = _scrub_passport_text(str(firmware_hex), max_len=48) or "unknown"
-        bat_st = _scrub_passport_text(str(battery_status), max_len=32) or "unknown"
-        bdm = (
-            _scrub_passport_text(str(board_revision.get("bdm_revision", "")), max_len=32)
-            if isinstance(board_revision, Mapping)
+        model = (
+            _scrub_passport_text(str(device_model), max_len=96) if device_model is not None else ""
+        ) or "DualSense Controller"
+        fw = (
+            _scrub_passport_text(str(firmware_hex), max_len=48) if firmware_hex is not None else ""
+        ) or "unknown"
+        bat_st = (
+            _scrub_passport_text(str(battery_status), max_len=32)
+            if battery_status is not None
             else ""
+        ) or "unknown"
+        raw_bdm = (
+            board_revision.get("bdm_revision") if isinstance(board_revision, Mapping) else None
         )
+        bdm = _scrub_passport_text(str(raw_bdm), max_len=32) if raw_bdm is not None else ""
         ctrl: dict[str, Any] = {
             "model": model, "connection_mode": connection_mode, "firmware_hex": fw,
             "battery_percent": max(0, min(100, battery_percent)), "battery_status": bat_st,
@@ -525,7 +602,9 @@ def _safe_num(src: Mapping[str, Any], key: str, *, as_int: bool = False) -> int 
 
 
 def _scrub_field(src: Mapping[str, Any], key: str, default: str, max_len: int = 48) -> str:
-    return _scrub_passport_text(str(src.get(key, default)), max_len=max_len)
+    raw = src.get(key)
+    text = default if raw is None else str(raw)
+    return _scrub_passport_text(text, max_len=max_len) or default
 
 
 def _format_stick_md_row(label: str, stick: Mapping[str, Any]) -> str:
@@ -574,7 +653,7 @@ def format_passport_markdown(passport: Mapping[str, Any]) -> str:
         _format_stick_md_row("Left", _as_map(sticks.get("left"))),
         _format_stick_md_row("Right", _as_map(sticks.get("right"))),
         "", "## Recommendations", "",
-        *[f"- {_scrub_passport_text(str(a), max_len=240)}" for a in advice_items],
+        *[f"- {_scrub_passport_text(str(a), max_len=240)}" for a in advice_items if a is not None],
         "", "_Zero-PII export: hardware MAC, serial, user, host, and local paths are omitted._",
     ]
     return "\n".join(lines)

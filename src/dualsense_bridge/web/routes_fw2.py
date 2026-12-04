@@ -180,7 +180,11 @@ class DsuStartRequest(BaseModel):
 
 async def _handle_hardware_deck_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return compat_ok_json(hardware_deck=engine.get_hardware_deck_status())
+    try:
+        st = await asyncio.to_thread(engine.get_hardware_deck_status)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(hardware_deck=st)
 
 
 async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
@@ -190,6 +194,8 @@ async def _handle_hardware_deck_config(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
             engine.update_hardware_deck_config, req.model_dump(exclude_none=True)
         )
+        if isinstance(cfg := status.get("config"), dict):
+            await asyncio.to_thread(engine.persist_pro_feature_config, "hardware_deck", cfg)
         if req.chords_enabled is not None:
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 await asyncio.to_thread(
@@ -218,10 +224,12 @@ async def _handle_hardware_deck_action(request: web.Request) -> web.Response:
 
 async def _handle_power_guardian_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return compat_ok_json(
-        power_guardian=engine.get_power_guardian_status(),
-        led_effects=engine.get_led_effects_status(),
-    )
+    try:
+        pg = await asyncio.to_thread(engine.get_power_guardian_status)
+        led = await asyncio.to_thread(engine.get_led_effects_status)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(power_guardian=pg, led_effects=led)
 
 
 async def _handle_power_guardian_config(request: web.Request) -> web.Response:
@@ -231,6 +239,8 @@ async def _handle_power_guardian_config(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
             engine.update_power_guardian_config, req.model_dump(exclude_none=True)
         )
+        if isinstance(cfg := status.get("config"), dict):
+            await asyncio.to_thread(engine.persist_pro_feature_config, "power_guardian", cfg)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -258,6 +268,8 @@ async def _handle_led_effects_config(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
             engine.update_led_effects_config, req.model_dump(exclude_none=True)
         )
+        if isinstance(cfg := status.get("config"), dict):
+            await asyncio.to_thread(engine.persist_pro_feature_config, "led_effects", cfg)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -267,7 +279,11 @@ async def _handle_led_effects_config(request: web.Request) -> web.Response:
 
 async def _handle_health_lab_summary(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return compat_ok_json(health_lab=engine.get_health_lab_summary())
+    try:
+        hl = await asyncio.to_thread(engine.get_health_lab_summary)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(health_lab=hl)
 
 
 async def _handle_health_lab_reset(request: web.Request) -> web.Response:
@@ -306,7 +322,11 @@ async def _handle_health_lab_passport(request: web.Request) -> web.Response:
 
 async def _handle_dsu_status(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return compat_ok_json(dsu=engine.get_dsu_status())
+    try:
+        dsu = await asyncio.to_thread(engine.get_dsu_status)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return compat_ok_json(dsu=dsu)
 
 
 async def _handle_dsu_start(request: web.Request) -> web.Response:

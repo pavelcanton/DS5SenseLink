@@ -10,7 +10,7 @@ assignees: []
 A concise description of the bug or unexpected behavior.
 
 ## Environment
-- **DualSense Bridge version:** (e.g., `v0.6.4` or commit hash)
+- **DS5SenseLink version:** (e.g., `v0.7.0` or commit hash)
 - **Windows version & build:** (e.g., Windows 10 22H2 Build 19045 / Windows 11 24H2 Build 26100)
 - **Python version:** (e.g., `3.13.x`)
 - **Controller model / revision:** (e.g., `BDM-060` / `CFI-ZCT2W`, `BDM-050` / `CFI-ZCT1W`, `DualSense Edge` / `CFI-ZCP1`, or `Mock Mode`)
@@ -25,7 +25,7 @@ A concise description of the bug or unexpected behavior.
 What should have happened instead.
 
 ## Actual Behavior & Diagnostics
-Paste relevant terminal logs or sanitized output of `py run.py doctor --json` / `DualSenseBridge.exe doctor --json` (please remove any personal file paths, usernames, controller MAC addresses, serial numbers, and API keys before posting).
+Paste relevant terminal logs or sanitized output of `py run.py doctor --json` / `DS5SenseLink.exe doctor --json` (please remove any personal file paths, usernames, controller MAC addresses, serial numbers, and API keys before posting).
 
 ```text
 ```

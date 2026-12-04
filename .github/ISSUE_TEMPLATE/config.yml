@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Contributing & Safety Guidelines
-    url: https://github.com/pavelcanton/dualsense-bridge/blob/main/CONTRIBUTING.md
+    url: https://github.com/pavelcanton/DS5SenseLink/blob/main/CONTRIBUTING.md
     about: Read setup instructions, MIT license hygiene, Trigger Opcode Firewall, and Mod Hub safety rules.
   - name: DualSense Buyer's Guide & Hardware Setup
-    url: https://github.com/pavelcanton/dualsense-bridge/blob/main/docs/BUYERS_GUIDE.md
+    url: https://github.com/pavelcanton/DS5SenseLink/blob/main/docs/BUYERS_GUIDE.md
     about: DualSense revision comparison (BDM-010..060, Edge), USB-C, DS5Dongle, and Bluetooth hardware advice.

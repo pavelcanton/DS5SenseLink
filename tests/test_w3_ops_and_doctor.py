@@ -536,7 +536,7 @@ class TestF3F4F5CliLifecycleAndEntrypointOracle:
             )
             assert rc == 1
         err_start = capsys.readouterr().err
-        assert "DualSense Bridge failed to start:" in err_start
+        assert "DS5SenseLink failed to start:" in err_start
         assert "Could not bind Web UI" not in err_start
         assert "already be in use" not in err_start
         assert "Alice" not in err_start and "Smith" not in err_start
@@ -1149,8 +1149,9 @@ class TestF8PathsHardeningOracle:
         assert paths.user_data_dir(create=False) == expected_roam
 
         monkeypatch.delenv("APPDATA", raising=False)
-        expected_tmp = (pathlib.Path(tempfile.gettempdir()) / paths.APP_DATA_DIR_NAME).resolve()
-        assert paths.user_data_dir(create=False) == expected_tmp
+        resolved_tmp = paths.user_data_dir(create=False)
+        assert resolved_tmp.parent == pathlib.Path(tempfile.gettempdir()).resolve()
+        assert resolved_tmp.name.startswith(f"{paths.APP_DATA_DIR_NAME}_")
 
 
 # ---------------------------------------------------------------------------
@@ -1509,7 +1510,7 @@ class TestF13BuildExeHardeningOracle:
         monkeypatch.undo()
 
         # _display_path & _scrub_excerpt hide local spaced/parenthesized paths, MAC, and serial
-        assert build_exe._display_path(build_exe.DIST_ONEFILE) == "dist/DualSenseBridge.exe"
+        assert build_exe._display_path(build_exe.DIST_ONEFILE) == "dist/DS5SenseLink.exe"
         scrubbed = build_exe._scrub_excerpt(
             r"Error in C:\Users\Alice Smith\Documents\secret.txt "
             r"(C:\Program Files (x86)\App\tool.exe) MAC=AA:BB:CC:DD:EE:FF serial=SN123456"
@@ -1625,8 +1626,8 @@ class TestF14F15GithubWorkflowsAndTemplatesOracle:
             encoding="utf-8"
         )
         assert "v0.2.0-beta" not in bug_md
-        assert "v0.6.4" in bug_md
-        assert "DualSenseBridge.exe doctor --json" in bug_md
+        assert "v0.7.0" in bug_md
+        assert "DS5SenseLink.exe doctor --json" in bug_md
         lower_bug = bug_md.lower()
         for token in ("personal file paths", "usernames", "mac address", "serial", "api keys"):
             assert token in lower_bug, f"Missing PII redaction guidance token {token!r}"

@@ -36,11 +36,11 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Upgrade pip
-        run: python -m pip install --upgrade pip
-
-      - name: Install package and dev dependencies
-        run: python -m pip install -e ".[dev]"
+      - name: Install hash-verified runtime dependencies and package
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install --no-deps -e .
+          python -m pip install "pytest>=8.0.0" "pytest-cov>=5.0.0" "ruff>=0.8.0" "mypy>=1.10.0" "pillow>=10.0.0"
 
       - name: Verify CLI version
         run: python run.py --version
@@ -58,7 +58,7 @@ jobs:
         run: python -m pytest -q --cov-branch --cov-fail-under=95
 
       - name: Run ruff
-        run: python -m ruff check src tests run.py scripts
+        run: python -m ruff check src tests run.py scripts dualsense_bridge.spec
 
       - name: Run mypy --strict
         run: python -m mypy --strict --explicit-package-bases src tests run.py scripts
@@ -100,7 +100,7 @@ jobs:
           python -m pip install semgrep pip-audit
 
       - name: Run Semgrep SAST
-        run: semgrep --error --config p/security-audit --config p/secrets --config p/github-actions --config .semgrep/dualsense_invariants.yml src run.py scripts .github
+        run: semgrep --error --config p/security-audit --config p/secrets --config p/github-actions --config .semgrep/dualsense_invariants.yml src run.py scripts dualsense_bridge.spec .github
 
       - name: Run pip-audit on requirements.lock
         run: pip-audit --strict --require-hashes --disable-pip -r requirements.lock
