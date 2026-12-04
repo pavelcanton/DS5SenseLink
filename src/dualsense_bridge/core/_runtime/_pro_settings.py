@@ -355,12 +355,49 @@ class ProSettingsStore:
             self._write_doc_locked(doc, extras=extras)
             return safe_id
 
-    def save_snapshot(self, raw: Mapping[str, Any]) -> dict[str, Any]:
+    def save_snapshot(
+        self, raw: Mapping[str, Any], *, preserve_extras: bool = False
+    ) -> dict[str, Any]:
         """Strictly validate and atomically persist a full/partial settings snapshot."""
         clean = validate_settings_document(raw)
         with self._lock:
-            self._write_doc_locked({k: v for k, v in clean.items() if k != "schema_version"})
+            extras: dict[str, Any] | None = None
+            if preserve_extras:
+                _doc, extras, _corrupt = self._read_doc_with_recovery_locked()
+            self._write_doc_locked(
+                {k: v for k, v in clean.items() if k != "schema_version"},
+                extras=extras,
+            )
             return dict(clean)
+
+    def snapshot_raw_files(self) -> tuple[bytes | None, bytes | None]:
+        """Capture exact raw bytes (or None if absent) of settings.json and settings.json.bak."""
+        with self._lock:
+            main_raw = (
+                _fg.read_bounded_regular_bytes(self.path, max_bytes=_MAX_SETTINGS_BYTES)
+                if self.path.exists() and not _fg.is_symlink_or_reparse(self.path)
+                else None
+            )
+            bak_raw = (
+                _fg.read_bounded_regular_bytes(self._bak_path, max_bytes=_MAX_SETTINGS_BYTES)
+                if self._bak_path.exists() and not _fg.is_symlink_or_reparse(self._bak_path)
+                else None
+            )
+            return main_raw, bak_raw
+
+    def restore_raw_files(self, main_raw: bytes | None, bak_raw: bytes | None) -> None:
+        """Restore exact prior bytes (or unlink if previously absent) for rollback atomicity."""
+        with self._lock:
+            if main_raw is None:
+                if self.path.exists() and not _fg.is_symlink_or_reparse(self.path):
+                    self.path.unlink(missing_ok=True)
+            else:
+                _fg.atomic_write_bytes(self.path, main_raw)
+            if bak_raw is None:
+                if self._bak_path.exists() and not _fg.is_symlink_or_reparse(self._bak_path):
+                    self._bak_path.unlink(missing_ok=True)
+            else:
+                _fg.atomic_write_bytes(self._bak_path, bak_raw)
 
     def reset(self) -> dict[str, Any]:
         """Atomically reset settings.json to safe factory defaults."""
@@ -428,14 +465,8 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
             engine._fw3.update_auto_follow_config(af)
 
 
-def hydrate_pro_settings(engine: Any) -> dict[str, Any]:
-    """Hydrate all 9 validated Pro subsystem configs + default_profile_id into engine."""
-    try:
-        doc = resolve_engine_settings_store(engine).load()
-    except (OSError, ValueError, RuntimeError):
-        return {}
-    if not doc:
-        return {}
+def apply_pro_settings_live(engine: Any, doc: Mapping[str, Any]) -> None:
+    """Apply validated Pro subsystem configs + default_profile_id directly into live engine."""
     _apply_haptics_and_mic(engine, doc)
     _apply_subsystem_configs(engine, doc)
     pid = doc.get("default_profile_id")
@@ -447,6 +478,17 @@ def hydrate_pro_settings(engine: Any) -> dict[str, Any]:
                 engine._default_profile_id = prof.id
                 engine._fw3.sync_primary_slot_profile(prof.id)
                 engine._sync_profile_haptics_dsp(prof)
+
+
+def hydrate_pro_settings(engine: Any) -> dict[str, Any]:
+    """Hydrate all 9 validated Pro subsystem configs + default_profile_id into engine."""
+    try:
+        doc = resolve_engine_settings_store(engine).load()
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    if not doc:
+        return {}
+    apply_pro_settings_live(engine, doc)
     return doc
 
 
@@ -539,6 +581,7 @@ __all__ = [
     "SETTINGS_SCHEMA_VERSION",
     "ProSettingsStore",
     "_ProSettingsEngineMixin",
+    "apply_pro_settings_live",
     "default_pro_settings_document",
     "hydrate_pro_settings",
     "reset_engine_pro_settings",

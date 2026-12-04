@@ -300,7 +300,7 @@ def format_ctl_human_output(group: str, result: Any, *, args: Any = None) -> str
             or result.get("kind") == "dualsense_bridge_support_bundle"
         )
     ):
-        return json.dumps(result, indent=2, ensure_ascii=True)
+        return json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False)
     if group == "doctor" and isinstance(result, dict):
         return _format_ctl_doctor(result)
     if group == "bt-disconnect" and isinstance(result, dict):
@@ -325,7 +325,7 @@ def format_ctl_human_output(group: str, result: Any, *, args: Any = None) -> str
     if group == "profile" and isinstance(result, list):
         lines = [f"{p.get('id', '?')}: {p.get('name', '')}" for p in result if isinstance(p, dict)]
         return "\n".join(lines) if lines else "No profiles found."
-    return json.dumps(result, indent=2, ensure_ascii=True)
+    return json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False)
 
 
 _MAX_BACKUP_FILE_BYTES: int = 512 * 1024

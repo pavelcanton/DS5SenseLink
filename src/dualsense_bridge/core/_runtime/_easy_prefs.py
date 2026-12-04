@@ -246,6 +246,36 @@ class EasyPrefsStore:
             doc.pop("pro_features", None)
             self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
+    def clear_easy_mode(self) -> None:
+        with self._lock:
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
+            if "easy_mode" not in doc and not is_corrupt:
+                return
+            doc.pop("easy_mode", None)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
+
+    def clear_chords_enabled(self) -> None:
+        with self._lock:
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
+            if "chords_enabled" not in doc and not is_corrupt:
+                return
+            doc.pop("chords_enabled", None)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
+
+    def snapshot_raw_bytes(self) -> bytes | None:
+        with self._lock:
+            if not self.path.exists() or _fg.is_symlink_or_reparse(self.path):
+                return None
+            return _fg.read_bounded_regular_bytes(self.path, max_bytes=_MAX_PREFS_BYTES)
+
+    def restore_raw_bytes(self, raw: bytes | None) -> None:
+        with self._lock:
+            if raw is None:
+                if self.path.exists() and not _fg.is_symlink_or_reparse(self.path):
+                    self.path.unlink(missing_ok=True)
+                return
+            _fg.atomic_write_bytes(self.path, raw)
+
     def save_easy_mode(
         self,
         *,

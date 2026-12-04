@@ -487,7 +487,10 @@ _TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_~])~[\\/][^\s'\"<>|;,?*]*+")
 _ENV_PATH_RE = re.compile(
     r"%(?:USERPROFILE|USERNAME|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|TEMP|TMP|HOME"
     r"|COMPUTERNAME|USERDOMAIN|USERDNSDOMAIN|LOGONSERVER|ONEDRIVE|ONEDRIVECONSUMER"
-    r"|ONEDRIVECOMMERCIAL|PUBLIC|PROGRAMDATA|SYSTEMROOT|WINDIR)%(?:\\\\|[\\/])[^\s'\"<>|;,?*]*+",
+    r"|ONEDRIVECOMMERCIAL|PUBLIC|PROGRAMDATA|SYSTEMROOT|WINDIR)%(?:\\\\|[\\/])"
+    + _DIR_SEGMENT
+    + r"*"
+    + _FINAL_SEGMENT,
     re.IGNORECASE,
 )
 
@@ -519,7 +522,8 @@ _EMAIL_PII_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
 )
 _ANSI_ESC_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?|[@-Z\\-_])"
+    r"|\x9d[^\x9c\x07\r\n]*(?:\x9c|\x07)?"
 )
 _CTRL_PII_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
@@ -528,7 +532,7 @@ _CTRL_PII_RE = re.compile(
 
 def _scrub_pii_text(text: str) -> str:
     """Scrub paths, env vars, MACs, emails, ANSI/ctrl escapes, secrets, HW IDs, and IPs."""
-    cleaned = _ANSI_ESC_RE.sub("", text) if "\x1b" in text else text
+    cleaned = _ANSI_ESC_RE.sub("", text) if ("\x1b" in text or "\x9d" in text) else text
     cleaned = _CTRL_PII_RE.sub("", cleaned)
     cleaned = (
         _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)

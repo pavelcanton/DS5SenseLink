@@ -41,8 +41,7 @@ remove_user_scan_dir, save_user_scan_dirs = _sp.remove_user_scan_dir, _sp.save_u
 atomic_write_bytes, atomic_write_text = _fg.atomic_write_bytes, _fg.atomic_write_text
 has_symlink_or_mount_ancestor, is_symlink_or_reparse = (
     _fg.has_symlink_or_mount_ancestor, _fg.is_symlink_or_reparse)
-is_windows_reserved_name, loads_strict_json = (
-    _fg.is_windows_reserved_name, _fg.loads_strict_json)
+is_windows_reserved_name, loads_strict_json = _fg.is_windows_reserved_name, _fg.loads_strict_json
 read_bounded_regular_bytes, refuse_symlink_or_reparse = (
     _fg.read_bounded_regular_bytes, _fg.refuse_symlink_or_reparse)
 FORBIDDEN_HTTP_PORT = _hs.FORBIDDEN_HTTP_PORT
@@ -211,8 +210,8 @@ def _parse_catalog_list(
     return entries, had_corrupt
 def _parse_games_list(raw: Any, *, require_non_empty: bool) -> list[GameCatalogEntry]:
     return _parse_catalog_list(
-        raw, GameCatalogEntry, kind="game", require_non_empty=require_non_empty, dedupe_exes=True
-    )[0]
+        raw, GameCatalogEntry, kind="game",
+        require_non_empty=require_non_empty, dedupe_exes=True)[0]
 def _parse_mods_list(raw: Any, *, require_non_empty: bool) -> list[ModCatalogEntry]:
     return _parse_catalog_list(
         raw, ModCatalogEntry, kind="mod", require_non_empty=require_non_empty)[0]
@@ -318,11 +317,11 @@ def _replace_or_append_user(
     idx = next((i for i, item in enumerate(bucket) if item.id == entry.id), None)
     if idx is None and len(bucket) >= _MAX_USER_ENTRIES:
         raise ValueError(f"Maximum of {_MAX_USER_ENTRIES} custom {kind}s reached")
-    updated = list(bucket)
+    updated: list[_EntryT] = list(bucket)
     if idx is not None:
         updated[idx] = entry
-    else:
-        updated.append(entry)
+        return updated
+    updated.append(entry)
     return updated
 class CatalogManager:
     """Owns 3-layer games/mods/guide catalogs (bundled < synced < user) with live hot-reload."""
@@ -420,23 +419,21 @@ class CatalogManager:
             return []
     def _merge_mods_layer(self) -> tuple[dict[str, ModCatalogEntry], dict[str, CatalogSource]]:
         m_map: dict[str, ModCatalogEntry] = {}
-        m_src: dict[str, CatalogSource] = {}
-        m_fold: dict[str, str] = {}
+        m_src, m_fold = dict[str, CatalogSource](), dict[str, str]()
         bundled_fold = {m.id.casefold(): m for m in self._bundled_mods}
+        ban = _DEPRECATED_SYNCED_MOD_IDS
         m_layers: tuple[tuple[CatalogSource, Sequence[ModCatalogEntry]], ...] = (
             ("bundled", self._bundled_mods), ("synced", self._synced_mods),
             ("user", self._user_mods))
         for src_name, bucket in m_layers:
             for m in bucket:
                 folded = m.id.casefold()
-                if src_name == "synced" and folded in _DEPRECATED_SYNCED_MOD_IDS:
+                if src_name == "synced" and folded in ban:
                     continue
                 base = bundled_fold.get(folded) if src_name == "synced" else None
                 item = _merge_synced_mod_with_bundled(base, m) if base is not None else m
-                clean_req = tuple(
-                    r for r in item.requires if r.casefold() not in _DEPRECATED_SYNCED_MOD_IDS)
-                clean_pair = tuple(
-                    p for p in item.pair_with if p.casefold() not in _DEPRECATED_SYNCED_MOD_IDS)
+                clean_req = tuple(r for r in item.requires if r.casefold() not in ban)
+                clean_pair = tuple(p for p in item.pair_with if p.casefold() not in ban)
                 if clean_req != item.requires or clean_pair != item.pair_with:
                     item = item.model_copy(update={"requires": clean_req, "pair_with": clean_pair})
                 if (prev := m_fold.pop(folded, None)) is not None:
@@ -461,8 +458,7 @@ class CatalogManager:
         self, valid_mod_fold: dict[str, str]
     ) -> tuple[dict[str, GameCatalogEntry], dict[str, CatalogSource]]:
         g_map: dict[str, GameCatalogEntry] = {}
-        g_src: dict[str, CatalogSource] = {}
-        g_fold: dict[str, str] = {}
+        g_src, g_fold = dict[str, CatalogSource](), dict[str, str]()
         bundled_fold = {g.id.casefold(): g for g in self._bundled_games}
         g_layers: tuple[tuple[CatalogSource, Sequence[GameCatalogEntry]], ...] = (
             ("bundled", self._bundled_games), ("synced", self._synced_games),
@@ -486,7 +482,7 @@ class CatalogManager:
         m_map, m_src = self._merge_mods_layer()
         g_map, g_src = self._merge_games_layer({mid.casefold(): mid for mid in m_map})
         self._merged_mods, self._mod_sources = tuple(m_map.values()), m_src
-        self._merged_games = tuple(entry.to_metadata() for entry in g_map.values())
+        self._merged_games = tuple(e.to_metadata() for e in g_map.values())
         self._game_sources = g_src
     def attach_listeners(
         self, *, on_games_changed: Callable[[tuple[GameMetadata, ...]], None] | None = None,
@@ -644,9 +640,8 @@ class CatalogManager:
         with self._lock:
             self._reset_epoch += 1
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
-            for fname in (
-                _SYNCED_GAMES_FILE, _SYNCED_MODS_FILE, _SYNCED_GUIDE_FILE, _SYNC_META_FILE
-            ):
+            synced = (_SYNCED_GAMES_FILE, _SYNCED_MODS_FILE, _SYNCED_GUIDE_FILE, _SYNC_META_FILE)
+            for fname in synced:
                 target = self._dir / fname
                 refuse_symlink_or_reparse(target, label="synced catalog file")
                 target.unlink(missing_ok=True)
@@ -669,17 +664,14 @@ class CatalogManager:
     def upsert_user_game(self, payload: dict[str, Any]) -> dict[str, object]:
         data = dict(payload)
         with self._lock:
-            existing_ids = frozenset(
-                i.id.casefold()
-                for b in (self._bundled_games, self._synced_games, self._user_games)
-                for i in b)
+            buckets = (self._bundled_games, self._synced_games, self._user_games)
+            existing_ids = frozenset(i.id.casefold() for b in buckets for i in b)
             user_labels = {g.id.casefold(): g.title.strip().casefold() for g in self._user_games}
             _resolve_user_entry_id(
                 data, prefix="user_game", label_key="title", default_label="game",
                 existing_folded_ids=existing_ids, existing_user_labels=user_labels)
             entry = GameCatalogEntry.model_validate(data)
-            _check_id_case_collision(
-                entry.id, (self._bundled_games, self._synced_games, self._user_games), kind="game")
+            _check_id_case_collision(entry.id, buckets, kind="game")
             new_exes = {e.lower() for e in entry.exe_names}
             for g in self._user_games:
                 if g.id != entry.id and new_exes.intersection(e.lower() for e in g.exe_names):
@@ -710,17 +702,14 @@ class CatalogManager:
     def upsert_user_mod(self, payload: dict[str, Any]) -> dict[str, object]:
         data = dict(payload)
         with self._lock:
-            existing_ids = frozenset(
-                i.id.casefold()
-                for b in (self._bundled_mods, self._synced_mods, self._user_mods)
-                for i in b)
+            buckets = (self._bundled_mods, self._synced_mods, self._user_mods)
+            existing_ids = frozenset(i.id.casefold() for b in buckets for i in b)
             user_labels = {m.id.casefold(): m.name.strip().casefold() for m in self._user_mods}
             _resolve_user_entry_id(
                 data, prefix="user_mod", label_key="name", default_label="mod",
                 existing_folded_ids=existing_ids, existing_user_labels=user_labels)
             entry = ModCatalogEntry.model_validate(data)
-            _check_id_case_collision(
-                entry.id, (self._bundled_mods, self._synced_mods, self._user_mods), kind="mod")
+            _check_id_case_collision(entry.id, buckets, kind="mod")
             updated = _replace_or_append_user(self._user_mods, entry, kind="mod")
             self._write_user_bucket(
                 _USER_MODS_FILE, self._user_mods_corrupt, updated, self._user_mod_extras)
@@ -746,34 +735,44 @@ class CatalogManager:
     def list_user_mods(self) -> list[ModCatalogEntry]:
         with self._lock:
             return list(self._user_mods)
+    def _validate_import_locked(
+        self, games: Sequence[GameCatalogEntry], mods: Sequence[ModCatalogEntry], *, replace: bool
+    ) -> tuple[list[GameCatalogEntry], list[ModCatalogEntry]]:
+        g_cur: list[GameCatalogEntry] = [] if replace else list(self._user_games)
+        bg, sg = self._bundled_games, self._synced_games
+        for entry in games:
+            _check_id_case_collision(entry.id, (bg, sg, g_cur), kind="game")
+            exes = {e.lower() for e in entry.exe_names}
+            if any(g.id != entry.id and any(e.lower() in exes for e in g.exe_names) for g in g_cur):
+                raise ValueError(f"Executable conflict importing game {entry.id!r}")
+            g_cur = _replace_or_append_user(g_cur, entry, kind="game")
+        m_cur: list[ModCatalogEntry] = [] if replace else list(self._user_mods)
+        bm, sm = self._bundled_mods, self._synced_mods
+        for m_entry in mods:
+            _check_id_case_collision(m_entry.id, (bm, sm, m_cur), kind="mod")
+            m_cur = _replace_or_append_user(m_cur, m_entry, kind="mod")
+        _encode_bounded_catalog_json([x.model_dump() for x in g_cur])
+        _encode_bounded_catalog_json([x.model_dump() for x in m_cur])
+        return g_cur, m_cur
     def import_user_entries(
         self, games: Sequence[GameCatalogEntry], mods: Sequence[ModCatalogEntry],
         *, replace: bool, dry_run: bool = False,
     ) -> dict[str, object]:
         """Atomically validate and optionally merge/replace user games & mods."""
         with self._lock:
-            g_cur: list[GameCatalogEntry] = [] if replace else list(self._user_games)
-            for entry in games:
-                _check_id_case_collision(
-                    entry.id, (self._bundled_games, self._synced_games, g_cur), kind="game")
-                new_exes = {e.lower() for e in entry.exe_names}
-                if any(g.id != entry.id and new_exes.intersection(e.lower() for e in g.exe_names)
-                       for g in g_cur):
-                    raise ValueError(f"Executable conflict importing game {entry.id!r}")
-                g_cur = _replace_or_append_user(g_cur, entry, kind="game")
-            m_cur: list[ModCatalogEntry] = [] if replace else list(self._user_mods)
-            for m_entry in mods:
-                _check_id_case_collision(
-                    m_entry.id, (self._bundled_mods, self._synced_mods, m_cur), kind="mod")
-                m_cur = _replace_or_append_user(m_cur, m_entry, kind="mod")
-            _encode_bounded_catalog_json([x.model_dump() for x in g_cur])
-            _encode_bounded_catalog_json([x.model_dump() for x in m_cur])
+            g_cur, m_cur = self._validate_import_locked(games, mods, replace=replace)
             if dry_run:
                 return self.get_status()
-            self._write_user_bucket(
-                _USER_GAMES_FILE, self._user_games_corrupt, g_cur, self._user_game_extras)
-            self._write_user_bucket(
-                _USER_MODS_FILE, self._user_mods_corrupt, m_cur, self._user_mod_extras)
+            writes = ((_USER_GAMES_FILE, self._user_games_corrupt, g_cur, self._user_game_extras),
+                      (_USER_MODS_FILE, self._user_mods_corrupt, m_cur, self._user_mod_extras))
+            backups, written = self._snapshot_synced_files([self._dir / w[0] for w in writes]), []
+            try:
+                for fname, corrupt, items, extras in writes:
+                    self._write_user_bucket(fname, corrupt, items, extras)
+                    written.append(self._dir / fname)
+            except BaseException:
+                self._rollback_synced_files(written, backups)
+                raise
             self._user_games_corrupt = self._user_mods_corrupt = False
             self._user_games, self._user_mods = g_cur, m_cur
             self._rebuild_merged()

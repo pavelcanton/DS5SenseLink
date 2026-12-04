@@ -720,7 +720,11 @@ def _resolve_ctl_host_port(args: argparse.Namespace) -> tuple[str, int]:
 
 def _emit_ctl_error(exc: BaseException, *, as_json: bool) -> None:
     if as_json:
-        _safe_write(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=True))
+        _safe_write(
+            json.dumps(
+                {"ok": False, "error": str(exc)}, indent=2, ensure_ascii=True, allow_nan=False
+            )
+        )
     else:
         _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
 
@@ -757,6 +761,7 @@ def run_ctl_command(args: argparse.Namespace) -> int:
                         {"ok": False, "soft_failed": True, "error": str(exc)},
                         indent=2,
                         ensure_ascii=True,
+                        allow_nan=False,
                     )
                 )
             return 0
@@ -764,7 +769,7 @@ def run_ctl_command(args: argparse.Namespace) -> int:
         return 3
     grp = str(args.ctl_group)
     if as_json:
-        _safe_write(json.dumps(result, indent=2, ensure_ascii=True))
+        _safe_write(json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False))
     else:
         _safe_write(_format_human_output(grp, result, args=args))
     return 1 if _ctl_bt_disconnect_failed(grp, result) else 0

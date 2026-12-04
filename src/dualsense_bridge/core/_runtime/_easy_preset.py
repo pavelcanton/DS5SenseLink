@@ -159,6 +159,18 @@ class EasyPresetController:
     def rehydrate_from_prefs(self, *, clear_missing_yield: bool = False) -> None:
         """Re-apply persisted EasyPrefsStore values into live engine and controller state."""
         self._hydrate_from_prefs(clear_missing_yield=clear_missing_yield)
+    def reset_local_state_without_haptics(self) -> None:
+        """Reset Simple-mode controller state to defaults without altering Pro haptics/deck."""
+        with self._lock:
+            self._state = EasyModeState()
+            self._prev_eco_throttle = None
+            self._prev_pg_enabled = None
+            self._restored_preset = None
+    def restore_local_state(self, state: EasyModeState) -> None:
+        """Restore exact prior Simple-mode controller state during backup rollback."""
+        with self._lock:
+            self._state = state
+            self._restored_preset = state.preset if state.preset != "auto" else None
     def _hydrate_from_prefs(self, *, clear_missing_yield: bool = False) -> None:
         if self._prefs is None:
             return
