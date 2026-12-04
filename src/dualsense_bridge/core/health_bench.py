@@ -6,6 +6,7 @@ import bisect
 import itertools
 import math
 import operator
+import os
 import re
 import threading
 import time
@@ -363,6 +364,16 @@ class ControllerHealthBench:
         self._connection_mode: ConnectionMode = "usb"
         self._reset_gen: int = 0
         self._metrics_cache: tuple[int, int, dict[str, Any]] | None = None
+        self._summary_cache: (
+            tuple[
+                int, int, ConnectionMode, bool, tuple[str, str],
+                dict[str, Any], HealthGrade, tuple[str, ...],
+            ]
+            | None
+        ) = None
+        self._advice_scrub_cache: (
+            tuple[tuple[str, str], tuple[str, ...], tuple[str, ...]] | None
+        ) = None
         self.reset()
 
     def reset(self) -> None:
@@ -375,6 +386,7 @@ class ControllerHealthBench:
             self._sample_count = 0
             self._reset_gen += 1
             self._metrics_cache = None
+            self._summary_cache = None
             self._left_stick.reset()
             self._right_stick.reset()
 
@@ -470,6 +482,19 @@ class ControllerHealthBench:
                 self._metrics_cache = (sample_count, reset_gen, res)
         return _copy_metrics_dict(res)
 
+    def _scrub_advice_cached(
+        self, advice: list[str], env_key: tuple[str, str]
+    ) -> tuple[str, ...]:
+        raw_key = tuple(advice)
+        with self._lock:
+            cached = self._advice_scrub_cache
+            if cached is not None and cached[0] == env_key and cached[1] == raw_key:
+                return cached[2]
+        scrubbed = tuple(_scrub_passport_text(item, max_len=240) for item in raw_key)
+        with self._lock:
+            self._advice_scrub_cache = (env_key, raw_key, scrubbed)
+        return scrubbed
+
     def evaluate_summary(
         self,
         *,
@@ -480,10 +505,30 @@ class ControllerHealthBench:
         mode: ConnectionMode = (
             connection_mode if connection_mode in _VALID_CONNECTION_MODES else "usb"
         )
+        cal_ok = bool(calibration is not None and calibration.is_valid)
+        env_key = (os.environ.get("USERNAME", ""), os.environ.get("USERPROFILE", ""))
+        with self._lock:
+            sc = self._summary_cache
+            if (
+                sc is not None
+                and sc[0] == self._sample_count
+                and sc[1] == self._reset_gen
+                and sc[2] == mode
+                and sc[3] == cal_ok
+                and sc[4] == env_key
+            ):
+                return _copy_metrics_dict(sc[5]), sc[6], list(sc[7])
+            sample_count, reset_gen = self._sample_count, self._reset_gen
         metrics = self.get_metrics()
         grade, advice = _evaluate_health_grade_and_advice(metrics, mode, calibration)
-        scrubbed = [_scrub_passport_text(item, max_len=240) for item in advice]
-        return metrics, grade, scrubbed
+        scrubbed = self._scrub_advice_cached(advice, env_key)
+        with self._lock:
+            if self._sample_count == sample_count and self._reset_gen == reset_gen:
+                self._summary_cache = (
+                    sample_count, reset_gen, mode, cal_ok, env_key,
+                    _copy_metrics_dict(metrics), grade, scrubbed,
+                )
+        return metrics, grade, list(scrubbed)
 
     def export_passport(
         self, *, device_model: str, connection_mode: ConnectionMode, firmware_hex: str,
