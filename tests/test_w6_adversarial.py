@@ -1200,10 +1200,7 @@ def test_w6_edge_playwright_feat02_feat04_overlay_zero_csp_errors(
     tmp_path: pathlib.Path,
 ) -> None:
     """Headless msedge E2E: FEAT-02 auto-follow, FEAT-04 ADS sync, /overlay & 0 CSP/console errs."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        pytest.skip("playwright not installed in test environment")
+    pw_sync = pytest.importorskip("playwright.sync_api")
 
     mock = MockDualSenseTransport(wire_mode="usb")
     mock.open()
@@ -1278,7 +1275,7 @@ def test_w6_edge_playwright_feat02_feat04_overlay_zero_csp_errors(
     failed_reqs: list[str] = []
 
     try:
-        with sync_playwright() as p:
+        with pw_sync.sync_playwright() as p:
             try:
                 browser = p.chromium.launch(channel="msedge", headless=True)
             except Exception as exc:
