@@ -20,7 +20,7 @@
     pico_bootsel: ["Pico 2 W · режим прошивки (BOOTSEL)", "badge badge-warn", "Обнаружена плата Raspberry Pi Pico 2 W в режиме накопителя BOOTSEL (RPI-RP2 / RP2350). Скопируйте проверенный файл ds5-bridge-v0.8.0.uf2 вручную — автопрошивка отключена для безопасности."],
     usb_or_dongle: ["USB-C / DS5Dongle ✓", "badge badge-ok", "Полный скоростной канал: HD-вибрация по звуку и авто-уступка играм с родным DualSense."],
     bluetooth: ["Bluetooth · Беспроводной", "badge badge-accent", "Беспроводной режим Bluetooth: работают автопрофили и вибрация. По USB-C или DS5Dongle откроется HD-вибрация по звуку."],
-    none: ["Не обнаружен", "badge badge-info", "Если у вас есть беспроводной адаптер DS5Dongle (Raspberry Pi Pico 2 W), подключите его к USB — настройки появятся автоматически. Прошитый адаптер определяется как обычный USB-кабель."],
+    none: ["Не обнаружен", "badge badge-info", "Если у вас есть беспроводной адаптер DS5Dongle (Raspberry Pi Pico 2 W), подключите его к USB (в режиме прошивки появится диск RPI-RP2 / RP2350) — настройки появятся автоматически. Прошитый адаптер определяется как обычный USB-кабель."],
   };
   const DONGLE_PROBE_TOAST = { pico_bootsel: ["Найдена Raspberry Pi Pico 2 W (режим BOOTSEL / RPI-RP2 / RP2350)!", "info"],
     usb_or_dongle: ["Обнаружен DualSense (USB-C / DS5Dongle).", "info"], bluetooth: ["Обнаружен DualSense (Bluetooth).", "info"],
@@ -96,7 +96,7 @@
   }
   function svgEl(tag, attrs = {}, kids = []) {
     const n = document.createElementNS(SVG_NS, tag);
-    Object.entries(attrs).forEach(([k, v]) => { if (v !== undefined && v !== null && k.toLowerCase() !== "style") n.setAttribute(k, String(v)); });
+    Object.entries(attrs).forEach(([k, v]) => { if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") n.setAttribute(k, String(v)); });
     kids.forEach((c) => { if (c) n.append(c); }); return n;
   }
   async function copyText(text, label) {
@@ -152,21 +152,23 @@
     const getSnap = () => (a && typeof a.getLastSnapshot === "function" ? a.getLastSnapshot() : null);
     const prevDemo = state.demoActive, prevProDemo = state.proDemoActive; state.demoActive = on && source === "simple";
     state.proDemoActive = on;
-    const cur = getSnap(); if (cur && cur.is_mock) cur.explicit_mock = on;
+    const cur = getSnap();
+    const prevMp = cur && cur.multi_pad ? [cur.multi_pad.connected_count, cur.multi_pad.slots && cur.multi_pad.slots[0] ? cur.multi_pad.slots[0].connected : null] : null;
+    if (cur && cur.is_mock) { cur.explicit_mock = on;
+      if (on && cur.multi_pad && cur.multi_pad.connected_count === 0 && Array.isArray(cur.multi_pad.slots) && cur.multi_pad.slots[0]) { cur.multi_pad.connected_count = 1; cur.multi_pad.slots[0].connected = true; }
+    }
     renderHeroFromSnapshot(cur || { connected: false, is_mock: state.isMock, input: {}, output: {}, arbitration: {} });
+    if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot();
     let ok = true;
     if (a && typeof a.apiJson === "function") { state.mockModeInFlight += 1;
-      try {
-        const res = await a.apiJson("/api/mock/mode", "POST", { enabled: on });
-        const s = getSnap(); if (s && s.is_mock) s.explicit_mock = res && typeof res.explicit_mock === "boolean" ? res.explicit_mock : on;
-      } catch (err) { ok = false;
-        state.demoActive = prevDemo; state.proDemoActive = prevProDemo;
-        const s = getSnap(); if (s && s.is_mock) s.explicit_mock = prevProDemo;
+      try { const res = await a.apiJson("/api/mock/mode", "POST", { enabled: on });
+        if (res && res.snapshot && window.DSB && typeof window.DSB.renderSnapshot === "function") window.DSB.renderSnapshot(res.snapshot);
+        else { const s = getSnap(); if (s && s.is_mock) s.explicit_mock = res && typeof res.explicit_mock === "boolean" ? res.explicit_mock : on; }
+      } catch (err) { ok = false; state.demoActive = prevDemo; state.proDemoActive = prevProDemo;
+        const s = getSnap();
+        if (s && s.is_mock) { s.explicit_mock = prevProDemo; if (prevMp && s.multi_pad) { s.multi_pad.connected_count = prevMp[0]; if (prevMp[1] !== null && Array.isArray(s.multi_pad.slots) && s.multi_pad.slots[0]) s.multi_pad.slots[0].connected = prevMp[1]; } }
         notify(errMsg(err), "error");
-      } finally { state.mockModeInFlight = Math.max(0, state.mockModeInFlight - 1);
-        const s = getSnap(); if (s) renderHeroFromSnapshot(s);
-        if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot();
-      }
+      } finally { state.mockModeInFlight = Math.max(0, state.mockModeInFlight - 1); const s = getSnap(); if (s) renderHeroFromSnapshot(s); if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot(); }
     } else if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") { window.DSB.rerenderProSnapshot(); }
     return ok;
   }
@@ -785,6 +787,6 @@
     if (lastSnap) { syncProStandbyBtn(lastSnap); renderHeroFromSnapshot(lastSnap); if (window.DSB && typeof window.DSB.rerenderProSnapshot === "function") window.DSB.rerenderProSnapshot(); }
     if (state.mode === "simple") { startStatusPoll(); refreshEasyAll(); }
   };
-  if (document.readyState === "loading") window.addEventListener("DOMContentLoaded", bootEasyUi);
-  else bootEasyUi();
+  if (document.readyState === "interactive" || document.readyState === "complete") bootEasyUi();
+  else window.addEventListener("DOMContentLoaded", bootEasyUi);
 })();

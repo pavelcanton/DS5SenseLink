@@ -20,7 +20,7 @@ from aiohttp import http_exceptions, web, web_protocol
 from pydantic import BeforeValidator, ValidationError
 
 from dualsense_bridge.core.profiles import TriggerConfigModel
-from dualsense_bridge.doctor._scrub import scrub_hw_net_and_env_pii
+from dualsense_bridge.doctor._scrub import _ANSI_ESC_RE, _EMAIL_PII_RE, scrub_hw_net_and_env_pii
 from dualsense_bridge.paths import is_symlink_or_reparse_point, is_windows_reserved_filename
 
 _LOGGER = logging.getLogger(__name__)
@@ -167,9 +167,13 @@ def _replace_path_match(match: re.Match[str]) -> str:
     url = match.group(1)
     return _URL_USERINFO_RE.sub(r"\1<redacted>@", url) if url else "<path>"
 def _scrub_paths(text: str) -> str:
-    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", scrub_hw_net_and_env_pii(text))
+    no_ansi = _ANSI_ESC_RE.sub("", text) if "\x1b" in text else text
+    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", scrub_hw_net_and_env_pii(no_ansi))
     red = _MAC_RE.sub("<mac>", _SECRET_KV_RE.sub(r"\1<redacted>", red))
-    cleaned = _DISALLOWED_TEXT_RE.sub(" ", _PATH_SCRUB_RE.sub(_replace_path_match, red)).strip()
+    red = _PATH_SCRUB_RE.sub(_replace_path_match, red)
+    if "@" in red:
+        red = _EMAIL_PII_RE.sub("<email>", red)
+    cleaned = _DISALLOWED_TEXT_RE.sub(" ", red).strip()
     return (cleaned[:277] + "...") if len(cleaned) > 280 else cleaned
 
 

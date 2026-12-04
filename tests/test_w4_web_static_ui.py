@@ -382,6 +382,7 @@ function createDomEnv(opts = {}) {
   const doc = {
     documentElement: docEl,
     body,
+    readyState: opts.readyState || "complete",
     activeElement: null,
     hidden: false,
     visibilityState: "visible",
@@ -756,7 +757,7 @@ dsxTab.className = "tab-panel active";
 proEnv.body.appendChild(dsxTab);
 [
   "mp-slot-select", "mp-slot-name", "mp-slot-led", "mp-slot-trig-scale", "mp-slot-trig-scale-val",
-  "mp-slot-save", "mp-slots-list", "mp-badge", "rt-ads-enabled", "rt-badge",
+  "mp-slot-save", "mp-slots-list", "mp-badge", "fw3-ads-enabled", "rt-badge",
   "wt-enabled", "wt-events-list", "wt-badge", "wt-clear", "wt-export",
   "pl-enabled", "pl-mode", "pl-pid", "pl-badge", "td-enabled", "td-l2-preset", "td-r2-preset",
     "td-badge",
@@ -789,7 +790,7 @@ proEnv.loadScript("src/dualsense_bridge/web/static/ru_errors.js");
 proEnv.loadScript("src/dualsense_bridge/web/static/pro_lab_ui.js");
 
 (async () => {
-  const adsChk = proEnv.byId.get("rt-ads-enabled");
+  const adsChk = proEnv.byId.get("fw3-ads-enabled");
   adsChk.checked = true;
   adsChk.dispatch("change");
   adsChk.checked = false;

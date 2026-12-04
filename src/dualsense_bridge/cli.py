@@ -491,7 +491,8 @@ async def _bind_serve_site(
             host, bound, _format_controller_banner_label(engine), open_browser=open_browser)
         tb: _TrayBundle = (None, None, set())
         if enable_tray:
-            cat_mgr = runner.app.get(APP_CATALOG_MANAGER_KEY)
+            app_obj = getattr(runner, "app", None)
+            cat_mgr = app_obj.get(APP_CATALOG_MANAGER_KEY) if app_obj is not None else None
             cat_games = cat_mgr.games if cat_mgr is not None else engine.game_catalog
             tb = await _start_tray_controller(
                 engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend,

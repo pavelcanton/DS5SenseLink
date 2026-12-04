@@ -459,6 +459,7 @@ async def _handle_mock_mode(request: web.Request) -> web.Response:
         )
     try:
         res = await asyncio.to_thread(engine.set_explicit_mock, req.enabled)
+        snap = await asyncio.to_thread(engine.get_snapshot)
     except RuntimeError as exc:
         return error_response_for(exc, status=409, error_code="MOCK_MODE_CONFLICT")
     except OSError as exc:
@@ -466,6 +467,7 @@ async def _handle_mock_mode(request: web.Request) -> web.Response:
     return compat_ok_json(
         is_mock=bool(res.get("is_mock", True)),
         explicit_mock=bool(res.get("explicit_mock", req.enabled)),
+        snapshot=snap,
     )
 
 

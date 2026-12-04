@@ -151,13 +151,15 @@ class EasyPresetController:
         self._rumble_expires_at: float | None = None
         self._vcm_tap_busy: bool = False
         self._hydrate_from_prefs()
-        if getattr(engine, "_easy_ctrl", None) is None:
-            with contextlib.suppress(AttributeError, TypeError):
-                engine._easy_ctrl = self
+        with contextlib.suppress(AttributeError, TypeError):
+            engine._easy_ctrl = self
         if callable(bind := getattr(getattr(engine, "_fw2", None), "bind_p10_chords", None)):
             bind(on_cycle_easy_mode=self.cycle_preset,
                  on_adjust_haptics=self.adjust_haptics_strength)
-    def _hydrate_from_prefs(self) -> None:
+    def rehydrate_from_prefs(self, *, clear_missing_yield: bool = False) -> None:
+        """Re-apply persisted EasyPrefsStore values into live engine and controller state."""
+        self._hydrate_from_prefs(clear_missing_yield=clear_missing_yield)
+    def _hydrate_from_prefs(self, *, clear_missing_yield: bool = False) -> None:
         if self._prefs is None:
             return
         try:
@@ -171,8 +173,10 @@ class EasyPresetController:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 upd_deck({"chords_enabled": chords})
         yield_games = doc.get("direct_hid_yield_games")
-        if isinstance(yield_games, list) and yield_games and callable(
-            set_pol := getattr(self._engine, "set_connection_policy", None)
+        if (
+            isinstance(yield_games, list)
+            and (yield_games or clear_missing_yield)
+            and callable(set_pol := getattr(self._engine, "set_connection_policy", None))
         ):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 set_pol(direct_hid_yield_games=frozenset(str(g) for g in yield_games))

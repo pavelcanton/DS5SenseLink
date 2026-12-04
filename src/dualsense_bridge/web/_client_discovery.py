@@ -329,6 +329,22 @@ def format_ctl_human_output(group: str, result: Any, *, args: Any = None) -> str
 
 
 _MAX_BACKUP_FILE_BYTES: int = 512 * 1024
+_BACKUP_REPLACE_DELAYS: tuple[float, ...] = (0.01, 0.02, 0.04, 0.06, 0.08, 0.10)
+
+
+def _replace_backup_with_retry(src: pathlib.Path, dest: pathlib.Path) -> None:
+    import time
+
+    for delay in _BACKUP_REPLACE_DELAYS:
+        try:
+            os.replace(src, dest)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if not (isinstance(exc, PermissionError) or winerr in (5, 32)):
+                raise
+            time.sleep(delay)
+    os.replace(src, dest)
 
 
 def write_backup_file_safe(dest: pathlib.Path, payload: dict[str, Any]) -> pathlib.Path:
@@ -358,7 +374,7 @@ def write_backup_file_safe(dest: pathlib.Path, payload: dict[str, Any]) -> pathl
             os.fsync(fh.fileno())
         if dest.exists() and _is_reparse_or_symlink(dest):
             raise ClientValidationError(f"Refusing symlink/junction output file: {dest.name!r}")
-        os.replace(tmp, dest)
+        _replace_backup_with_retry(tmp, dest)
     except BaseException:
         if tmp.exists():
             tmp.unlink(missing_ok=True)

@@ -484,6 +484,12 @@ def _scrub_active_env_tokens(text: str) -> str:
 
 
 _TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_~])~[\\/][^\s'\"<>|;,?*]*+")
+_ENV_PATH_RE = re.compile(
+    r"%(?:USERPROFILE|USERNAME|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|TEMP|TMP|HOME"
+    r"|COMPUTERNAME|USERDOMAIN|USERDNSDOMAIN|LOGONSERVER|ONEDRIVE|ONEDRIVECONSUMER"
+    r"|ONEDRIVECOMMERCIAL|PUBLIC|PROGRAMDATA|SYSTEMROOT|WINDIR)%(?:\\\\|[\\/])[^\s'\"<>|;,?*]*+",
+    re.IGNORECASE,
+)
 
 
 def scrub_hw_net_and_env_pii(text: str) -> str:
@@ -492,6 +498,7 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
     if "~" in cleaned:
         cleaned = _TILDE_PATH_RE.sub("<path>", cleaned)
     if "%" in cleaned:
+        cleaned = _ENV_PATH_RE.sub("<path>", cleaned)
         cleaned = _ENV_PII_RE.sub("<path>", cleaned)
     if "{" in cleaned:
         cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
@@ -530,12 +537,12 @@ def _scrub_pii_text(text: str) -> str:
     )
     if "@" in cleaned:
         cleaned = _EMAIL_PII_RE.sub("<email>", cleaned)
+    cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
     cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', cleaned)
     cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
     cleaned = _PATH_PII_RE.sub("<path>", cleaned)
     cleaned = _ENV_PII_RE.sub("<path>", cleaned)
     cleaned = _scrub_home_dir(cleaned)
-    cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
     cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
     cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
     cleaned = _USB_HWID_RE.sub(r"\1\\\2\\<redacted>", cleaned)

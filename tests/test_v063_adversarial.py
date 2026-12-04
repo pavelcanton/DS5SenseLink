@@ -1084,6 +1084,8 @@ def _verify_simple_standby(page: Any, upload_hits: list[int]) -> None:
     ctl_cmd = page.get_attribute(f"{card_sel} button[data-ctl-cmd]", "data-ctl-cmd") or ""
     assert ctl_cmd.startswith("DualSenseBridge.exe ctl easy preset "), ctl_cmd
     page.click(f"{card_sel} button[data-delete-game]")
+    page.wait_for_selector("#dsb-confirm-dialog[open]", timeout=3000)
+    page.click("#dsb-confirm-ok")
     page.wait_for_selector(card_sel, state="detached", timeout=5000)
 
     # 5. Nexus Dropzone populated from /api/mods/catalog with 0 scanned games + re-select x2

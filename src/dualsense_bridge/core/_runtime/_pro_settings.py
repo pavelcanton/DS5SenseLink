@@ -209,19 +209,50 @@ def validate_settings_document(raw: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _sanitize_tolerant_doc(parsed: object) -> tuple[dict[str, Any], bool]:
-    if not isinstance(parsed, dict):
-        return {}, True
+def _known_fields_by_section() -> dict[str, frozenset[str]]:
+    defaults = default_pro_settings_document()
+    return {
+        key: frozenset(defaults[key].keys())
+        for key in PRO_SUBSYSTEM_KEYS
+        if isinstance(defaults.get(key), Mapping)
+    }
+
+
+def _strip_forbidden_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    if "default_profile_id" in parsed and isinstance(parsed["default_profile_id"], str):
+    for raw_k, val in extra.items():
+        if not isinstance(raw_k, str):
+            continue
+        low = raw_k.strip().lower()
+        if any(tok in low for tok in _FORBIDDEN_SECRET_TOKENS):
+            continue
+        out[raw_k] = val
+    return out
+
+
+def _sanitize_tolerant_doc_with_extras(
+    parsed: object,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    if not isinstance(parsed, dict):
+        return {}, {}, True
+    known_root, raw_root_extra = _fg.split_known_and_extra_fields(parsed, _ALLOWED_ROOT_KEYS)
+    extras: dict[str, Any] = _strip_forbidden_extra(raw_root_extra)
+    out: dict[str, Any] = {}
+    if "default_profile_id" in known_root and isinstance(known_root["default_profile_id"], str):
         with contextlib.suppress(ValueError):
-            out["default_profile_id"] = sanitize_profile_id(parsed["default_profile_id"])
+            out["default_profile_id"] = sanitize_profile_id(known_root["default_profile_id"])
+    sec_known = _known_fields_by_section()
     for key in sorted(PRO_SUBSYSTEM_KEYS):
-        raw_sec = parsed.get(key)
-        if isinstance(raw_sec, Mapping):
-            with contextlib.suppress(ValueError, TypeError):
-                out[key] = validate_subsystem_config(key, raw_sec)
-    return out, False
+        raw_sec = known_root.get(key)
+        if not isinstance(raw_sec, Mapping):
+            continue
+        k_sec, e_sec = _fg.split_known_and_extra_fields(raw_sec, sec_known[key])
+        with contextlib.suppress(ValueError, TypeError):
+            out[key] = validate_subsystem_config(key, k_sec)
+            safe_e = _strip_forbidden_extra(e_sec)
+            if safe_e:
+                extras[key] = safe_e
+    return out, extras, False
 
 
 class ProSettingsStore:
@@ -245,39 +276,47 @@ class ProSettingsStore:
     def _lock(self) -> threading.Lock:
         return _lock_for_path(self.path)
 
-    def _read_single_json_locked(self, target: pathlib.Path) -> tuple[dict[str, Any] | None, bool]:
+    def _read_single_json_locked(
+        self, target: pathlib.Path
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], bool]:
         if _fg.has_symlink_or_mount_ancestor(target) or _fg.is_symlink_or_reparse(target):
-            return None, False
+            return None, {}, False
         if not target.exists():
-            return None, False
+            return None, {}, False
         try:
             raw = _fg.read_bounded_regular_text(target, max_bytes=_MAX_SETTINGS_BYTES)
             parsed = _fg.loads_strict_json(raw, max_depth=12)
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-            return None, True
-        doc, invalid = _sanitize_tolerant_doc(parsed)
-        return (None, True) if invalid else (doc, False)
+        except FileNotFoundError:
+            return None, {}, False
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None, {}, True
+        doc, extras, invalid = _sanitize_tolerant_doc_with_extras(parsed)
+        return (None, {}, True) if invalid else (doc, extras, False)
 
-    def _read_doc_with_recovery_locked(self) -> tuple[dict[str, Any], bool]:
+    def _read_doc_with_recovery_locked(self) -> tuple[dict[str, Any], dict[str, Any], bool]:
         target = self.path
         if not self._swept:
             self._swept = True
             _fg.sweep_orphan_tmp_files(target.parent)
-        doc, corrupt = self._read_single_json_locked(target)
+        doc, extras, corrupt = self._read_single_json_locked(target)
         if doc is not None:
-            return doc, False
+            return doc, extras, False
         if not corrupt:
-            return {}, False
+            return {}, {}, False
         _fg.backup_corrupt_file(target, max_bytes=_MAX_SETTINGS_BYTES * 2)
-        bak_doc, bak_corrupt = self._read_single_json_locked(self._bak_path)
+        bak_doc, bak_extras, bak_corrupt = self._read_single_json_locked(self._bak_path)
         if bak_doc is not None and not bak_corrupt:
             with contextlib.suppress(OSError, ValueError):
-                payload = {"schema_version": SETTINGS_SCHEMA_VERSION, **bak_doc}
-                _fg.atomic_write_text(target, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-            return bak_doc, False
-        return {}, True
+                merged = _fg.merge_preserved_extra(
+                    {"schema_version": SETTINGS_SCHEMA_VERSION, **bak_doc}, bak_extras
+                )
+                _fg.atomic_write_text(target, json.dumps(merged, indent=2, sort_keys=True) + "\n")
+            return bak_doc, bak_extras, False
+        return {}, {}, True
 
-    def _write_doc_locked(self, doc: dict[str, Any]) -> None:
+    def _write_doc_locked(
+        self, doc: dict[str, Any], *, extras: Mapping[str, Any] | None = None
+    ) -> None:
         target = self.path
         _fg.refuse_symlink_or_reparse(target.parent, label="settings directory")
         _fg.refuse_symlink_or_reparse(target, label="settings.json")
@@ -287,31 +326,33 @@ class ProSettingsStore:
                 prev_raw = _fg.read_bounded_regular_bytes(target, max_bytes=_MAX_SETTINGS_BYTES)
                 _fg.loads_strict_json(prev_raw.decode("utf-8-sig"), max_depth=12)
                 _fg.atomic_write_bytes(self._bak_path, prev_raw)
-        payload = {"schema_version": SETTINGS_SCHEMA_VERSION, **doc}
+        payload = _fg.merge_preserved_extra(
+            {"schema_version": SETTINGS_SCHEMA_VERSION, **doc}, extras
+        )
         _fg.atomic_write_text(target, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
     def load(self) -> dict[str, Any]:
         """Load persisted validated Pro settings (empty dict on clean install)."""
         with self._lock:
-            doc, _corrupt = self._read_doc_with_recovery_locked()
+            doc, _extras, _corrupt = self._read_doc_with_recovery_locked()
             return dict(doc)
 
     def save_subsystem(self, section: str, config: Mapping[str, Any]) -> dict[str, Any]:
         """Validate and atomically persist one Pro subsystem config."""
         clean = validate_subsystem_config(section, config)
         with self._lock:
-            doc, _ = self._read_doc_with_recovery_locked()
+            doc, extras, _ = self._read_doc_with_recovery_locked()
             doc[section] = clean
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, extras=extras)
             return dict(clean)
 
     def save_default_profile(self, profile_id: str) -> str:
         """Validate and atomically persist default_profile_id."""
         safe_id = sanitize_profile_id(profile_id)
         with self._lock:
-            doc, _ = self._read_doc_with_recovery_locked()
+            doc, extras, _ = self._read_doc_with_recovery_locked()
             doc["default_profile_id"] = safe_id
-            self._write_doc_locked(doc)
+            self._write_doc_locked(doc, extras=extras)
             return safe_id
 
     def save_snapshot(self, raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -398,7 +439,7 @@ def hydrate_pro_settings(engine: Any) -> dict[str, Any]:
     _apply_haptics_and_mic(engine, doc)
     _apply_subsystem_configs(engine, doc)
     pid = doc.get("default_profile_id")
-    if isinstance(pid, str) and pid != "default":
+    if isinstance(pid, str) and pid and pid != getattr(engine, "default_profile_id", "default"):
         with contextlib.suppress(KeyError, ValueError, RuntimeError):
             prof = engine._profiles.get(pid)
             with engine._policy.lock:
@@ -410,18 +451,35 @@ def hydrate_pro_settings(engine: Any) -> dict[str, Any]:
 
 
 def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
-    """Build a validated Zero-PII Pro settings snapshot from live engine state."""
-    h_cfg = engine._audio.haptics_config
+    """Build a validated Zero-PII Pro settings snapshot from live engine baselines."""
+    h_base = getattr(engine, "_haptics_baseline", None)
+    h_cfg = h_base if h_base is not None else engine._audio.haptics_config
     m_cfg = engine._audio.mic_dsp_config
+    led_cfg = dict(engine._fw2.get_led_effects_status()["config"])
+    led_base = getattr(engine, "_led_mode_baseline", None)
+    if isinstance(led_base, str) and led_base:
+        led_cfg["mode"] = led_base
+    det_base = getattr(engine, "_detents_baseline", None)
+    td_cfg = (
+        dict(det_base.to_dict())
+        if det_base is not None and hasattr(det_base, "to_dict")
+        else dict(engine._fw3.get_trigger_detents_status()["config"])
+    )
+    rt_base = getattr(engine, "_reactive_baseline", None)
+    rt_cfg = (
+        dict(rt_base.to_dict())
+        if rt_base is not None and hasattr(rt_base, "to_dict")
+        else dict(engine._reactive_triggers.get_status()["config"])
+    )
     return {
         "schema_version": SETTINGS_SCHEMA_VERSION,
         "default_profile_id": engine.default_profile_id,
         "power_guardian": dict(engine._fw2.get_power_guardian_status()["config"]),
-        "led_effects": dict(engine._fw2.get_led_effects_status()["config"]),
+        "led_effects": led_cfg,
         "hardware_deck": dict(engine._fw2.get_hardware_deck_status()["config"]),
         "audio_trigger": dict(engine.get_audio_trigger_status()["config"]),
-        "trigger_detents": dict(engine._fw3.get_trigger_detents_status()["config"]),
-        "reactive_triggers": dict(engine._reactive_triggers.get_status()["config"]),
+        "trigger_detents": td_cfg,
+        "reactive_triggers": rt_cfg,
         "auto_follow": dict(engine._fw3.get_auto_follow_config()),
         "haptics": {k: getattr(h_cfg, k) for k in sorted(_HAPTICS_FIELDS)},
         "mic_dsp": {k: getattr(m_cfg, k) for k in sorted(_MIC_DSP_FIELDS)},
@@ -439,14 +497,48 @@ def reset_engine_pro_settings(engine: Any) -> dict[str, Any]:
         engine._default_profile_id = prof.id
         engine._fw3.sync_primary_slot_profile(prof.id)
         engine._sync_profile_haptics_dsp(prof)
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        engine.get_easy_prefs_store().clear_pro_features()
     engine._flush_output_safe(note="settings_reset")
     return resolve_engine_settings_store(engine).reset()
+
+
+class _ProSettingsEngineMixin:
+    """Engine-level Pro settings persistence, reset, auto-follow & recipe override facade."""
+
+    def get_auto_follow_config(self: Any) -> dict[str, Any]:
+        """Return validated public Auto-Follow configuration dictionary."""
+        res: dict[str, Any] = self._fw3.get_auto_follow_config()
+        return res
+
+    def persist_pro_feature_config(self: Any, section: str, config: dict[str, Any]) -> None:
+        """Persist one validated Pro subsystem config to settings.json & legacy easy_prefs."""
+        from dualsense_bridge.core._runtime._easy_prefs import _PRO_FEATURE_SECTIONS
+
+        resolve_engine_settings_store(self).save_subsystem(section, config)
+        if section in _PRO_FEATURE_SECTIONS:
+            self.get_easy_prefs_store().save_pro_feature_config(section, config)
+
+    def persist_default_profile(self: Any, profile_id: str) -> None:
+        """Persist default_profile_id atomically in settings.json."""
+        resolve_engine_settings_store(self).save_default_profile(profile_id)
+
+    def reset_pro_settings(self: Any) -> dict[str, Any]:
+        """Reset all 9 Pro subsystems and default_profile_id to safe defaults."""
+        return reset_engine_pro_settings(self)
+
+    def apply_recipe_overrides(self: Any, source: Any) -> None:
+        """Apply optional DSB2 behavioral overrides (haptics/reactive/detents/LED) live."""
+        with self._policy.lock:
+            self._sync_profile_haptics_dsp(source)
+        self._flush_output_safe(note="recipe_overrides")
 
 
 __all__ = [
     "PRO_SUBSYSTEM_KEYS",
     "SETTINGS_SCHEMA_VERSION",
     "ProSettingsStore",
+    "_ProSettingsEngineMixin",
     "default_pro_settings_document",
     "hydrate_pro_settings",
     "reset_engine_pro_settings",

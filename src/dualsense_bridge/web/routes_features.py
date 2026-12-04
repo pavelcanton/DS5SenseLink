@@ -318,6 +318,11 @@ async def _apply_and_save_recipe(
             label=f"recipe:{label_name}",
             explicit_led_brightness=explicit_led,
         )
+        if any(
+            getattr(decoded, field, None) is not None
+            for field in ("haptics_dsp", "reactive_triggers", "trigger_detents", "led_mode")
+        ):
+            await asyncio.to_thread(engine.apply_recipe_overrides, profile or decoded)
     return saved_dump
 
 

@@ -594,7 +594,9 @@
       if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.armInlineConfirm === "function") {
         window.DSB_WIDGETS.armInlineConfirm(onlineBtn, { confirmText: "Точно откатить все моды?", onConfirm: execRollback });
       } else {
-        onlineBtn.addEventListener("click", execRollback);
+        onlineBtn.addEventListener("click", async () => {
+          if (await confirmDialogSafe({ title: "Откатить все моды?", body: `Удалить моды для «${game.name || game.game_id}» перед Online?`, okLabel: "Откатить", danger: true, triggerEl: onlineBtn })) await execRollback();
+        });
       }
       cardBtns.push(onlineBtn);
     }
@@ -781,9 +783,9 @@
     st.offer = status.mod_suggestion || null;
     renderUnknownBanner(); renderOfferBanner();
   }
-  window.addEventListener("dsb:mods-updated", (evt) => {
-    if (!evt || !evt.detail || evt.detail.source !== "easy") refresh().catch(() => {});
-  });
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("dsb:mods-updated", (evt) => { if (!evt || !evt.detail || evt.detail.source !== "easy") refresh().catch(() => {}); });
+  }
   window.DSB_EASY_GAMES = {
     mount, refresh, onStatus, matchNexusModByFilename,
     getState: () => ({ gamesCount: st.games.length, scanDirsCount: st.scanDirs.length, hasUnknownCandidate: Boolean(st.unknown), hasModSuggestion: Boolean(st.offer) }),

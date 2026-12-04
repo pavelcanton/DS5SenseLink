@@ -878,7 +878,9 @@ class ProfileStore:
                     self._disk_extras[profile.id] = extra
             except (OSError, ValueError, TypeError, RecursionError) as exc:
                 self._corrupt_stems.add(path.stem.casefold())
-                logger.warning("Skipping invalid profile %s: %s", path.name, type(exc).__name__)
+                logger.warning(
+                    "Skipping invalid disk profile %s: %s", path.name, type(exc).__name__
+                )
     def _safe_profile_path_locked(self, safe_id: str) -> pathlib.Path:
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         candidate = self._dir / f"{safe_id}.json"

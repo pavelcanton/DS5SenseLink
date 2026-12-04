@@ -1,5 +1,4 @@
 """Dynamic 3-layer catalog manager: bundled baseline + GitHub sync + user games/mods (Layer 3)."""
-
 from __future__ import annotations
 
 import asyncio
@@ -40,23 +39,22 @@ _resolve_scan_dirs_root, _scan_dir_dedup_key = _sp._resolve_scan_dirs_root, _sp.
 add_user_scan_dir, load_user_scan_dirs = _sp.add_user_scan_dir, _sp.load_user_scan_dirs
 remove_user_scan_dir, save_user_scan_dirs = _sp.remove_user_scan_dir, _sp.save_user_scan_dirs
 atomic_write_bytes, atomic_write_text = _fg.atomic_write_bytes, _fg.atomic_write_text
-has_symlink_or_mount_ancestor = _fg.has_symlink_or_mount_ancestor
-is_symlink_or_reparse = _fg.is_symlink_or_reparse
-is_windows_reserved_name = _fg.is_windows_reserved_name
-loads_strict_json = _fg.loads_strict_json
-read_bounded_regular_bytes = _fg.read_bounded_regular_bytes
-refuse_symlink_or_reparse = _fg.refuse_symlink_or_reparse
+has_symlink_or_mount_ancestor, is_symlink_or_reparse = (
+    _fg.has_symlink_or_mount_ancestor, _fg.is_symlink_or_reparse)
+is_windows_reserved_name, loads_strict_json = (
+    _fg.is_windows_reserved_name, _fg.loads_strict_json)
+read_bounded_regular_bytes, refuse_symlink_or_reparse = (
+    _fg.read_bounded_regular_bytes, _fg.refuse_symlink_or_reparse)
 FORBIDDEN_HTTP_PORT = _hs.FORBIDDEN_HTTP_PORT
 _check_literal_ip_target, _SafeIpResolver = _hs._check_literal_ip_target, _hs._SafeIpResolver
-
 logger = logging.getLogger(__name__)
 CatalogSource = Literal["bundled", "synced", "user"]
 CatalogFetcher = Callable[[str, int], Awaitable[bytes]]
 BUNDLED_CATALOG_REVISION = 640
 DEFAULT_CATALOG_SYNC_BASE = (
     "https://raw.githubusercontent.com/pavelcanton/dualsense-bridge/main/src/dualsense_bridge/data")
-ALLOWED_SYNC_HOST = "raw.githubusercontent.com"
-ALLOWED_SYNC_PATH_PREFIX = "/pavelcanton/dualsense-bridge/"
+ALLOWED_SYNC_HOST, ALLOWED_SYNC_PATH_PREFIX = (
+    "raw.githubusercontent.com", "/pavelcanton/dualsense-bridge/")
 MAX_CATALOG_JSON_BYTES, _MAX_CATALOG_JSON_DEPTH = 512 * 1024, 32
 _SYNC_TIMEOUT_SECONDS, _MAX_USER_ENTRIES = 15.0, 256
 _SLUG_RE, _SAFE_GAME_ID_RE = re.compile(r"[^a-z0-9]+"), re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -69,7 +67,6 @@ _DEPRECATED_SYNCED_MOD_IDS: frozenset[str] = frozenset({
 _MERGED_MOD_OPTIONAL_FIELDS: tuple[str, ...] = (
     "summary_ru", "what_it_adds", "community_review", "connection_req",
     "pair_with", "requires", "prerequisites_ru", "story_only")
-
 def _filter_deprecated_synced_mods(entries: Sequence[ModCatalogEntry]) -> list[ModCatalogEntry]:
     ban, out = _DEPRECATED_SYNCED_MOD_IDS, list[ModCatalogEntry]()
     for m in entries:
@@ -156,23 +153,20 @@ def _encode_bounded_catalog_json(payload: Any) -> str:
     indented = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     if len(indented.encode("utf-8")) <= MAX_CATALOG_JSON_BYTES:
         return indented
-    compact = (
-        json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n")
+    compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n"
     if len(compact.encode("utf-8")) <= MAX_CATALOG_JSON_BYTES:
         return compact
     raise ValueError("Catalog JSON payload exceeds 512 KiB safety cap")
 def _atomic_write_json(path: pathlib.Path, payload: Any) -> None:
     atomic_write_text(path, _encode_bounded_catalog_json(payload))
 _EntryT = TypeVar("_EntryT", GameCatalogEntry, ModCatalogEntry)
-
 def _validate_catalog_entry(
     item: Any, model_cls: type[_EntryT], *, kind: str, tolerant: bool
 ) -> tuple[_EntryT | None, dict[str, Any]]:
-    from dualsense_bridge.core._runtime._fs_guard import split_known_and_extra_fields
     extra: dict[str, Any] = {}
     candidate = item
     if tolerant and isinstance(item, dict):
-        candidate, extra = split_known_and_extra_fields(item, model_cls.model_fields)
+        candidate, extra = _fg.split_known_and_extra_fields(item, model_cls.model_fields)
     try:
         return model_cls.model_validate(candidate), extra
     except (ValidationError, ValueError) as exc:
@@ -651,12 +645,13 @@ class CatalogManager:
             self._reset_epoch += 1
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
             for fname in (
-                _SYNCED_GAMES_FILE, _SYNCED_MODS_FILE, _SYNCED_GUIDE_FILE, _SYNC_META_FILE):
+                _SYNCED_GAMES_FILE, _SYNCED_MODS_FILE, _SYNCED_GUIDE_FILE, _SYNC_META_FILE
+            ):
                 target = self._dir / fname
                 refuse_symlink_or_reparse(target, label="synced catalog file")
                 target.unlink(missing_ok=True)
             self._synced_games, self._synced_mods = (), ()
-            self._synced_guide, self._last_sync_ts, self._synced_revision = None, None, None
+            self._synced_guide = self._last_sync_ts = self._synced_revision = None
             self._rebuild_merged()
         self._notify_listeners()
         return self.get_status()
@@ -664,21 +659,20 @@ class CatalogManager:
         self, filename: str, is_corrupt: bool, items: Sequence[Any],
         extras: dict[str, dict[str, Any]] | None = None,
     ) -> None:
-        from dualsense_bridge.core._runtime._fs_guard import merge_preserved_extra
         target = self._dir / filename
         if is_corrupt:
             _backup_corrupt_user_file(target)
         dumped = [
-            merge_preserved_extra(item.model_dump(), extras.get(item.id) if extras else None)
+            _fg.merge_preserved_extra(item.model_dump(), extras.get(item.id) if extras else None)
             for item in items]
         _atomic_write_json(target, dumped)
     def upsert_user_game(self, payload: dict[str, Any]) -> dict[str, object]:
         data = dict(payload)
         with self._lock:
             existing_ids = frozenset(
-                item.id.casefold()
-                for bucket in (self._bundled_games, self._synced_games, self._user_games)
-                for item in bucket)
+                i.id.casefold()
+                for b in (self._bundled_games, self._synced_games, self._user_games)
+                for i in b)
             user_labels = {g.id.casefold(): g.title.strip().casefold() for g in self._user_games}
             _resolve_user_entry_id(
                 data, prefix="user_game", label_key="title", default_label="game",
@@ -717,9 +711,9 @@ class CatalogManager:
         data = dict(payload)
         with self._lock:
             existing_ids = frozenset(
-                item.id.casefold()
-                for bucket in (self._bundled_mods, self._synced_mods, self._user_mods)
-                for item in bucket)
+                i.id.casefold()
+                for b in (self._bundled_mods, self._synced_mods, self._user_mods)
+                for i in b)
             user_labels = {m.id.casefold(): m.name.strip().casefold() for m in self._user_mods}
             _resolve_user_entry_id(
                 data, prefix="user_mod", label_key="name", default_label="mod",
@@ -753,20 +747,29 @@ class CatalogManager:
         with self._lock:
             return list(self._user_mods)
     def import_user_entries(
-        self, games: Sequence[GameCatalogEntry], mods: Sequence[ModCatalogEntry], *, replace: bool
+        self, games: Sequence[GameCatalogEntry], mods: Sequence[ModCatalogEntry],
+        *, replace: bool, dry_run: bool = False,
     ) -> dict[str, object]:
-        """Atomically merge or replace validated user games/mods and refresh live listeners."""
+        """Atomically validate and optionally merge/replace user games & mods."""
         with self._lock:
             g_cur: list[GameCatalogEntry] = [] if replace else list(self._user_games)
             for entry in games:
                 _check_id_case_collision(
                     entry.id, (self._bundled_games, self._synced_games, g_cur), kind="game")
+                new_exes = {e.lower() for e in entry.exe_names}
+                if any(g.id != entry.id and new_exes.intersection(e.lower() for e in g.exe_names)
+                       for g in g_cur):
+                    raise ValueError(f"Executable conflict importing game {entry.id!r}")
                 g_cur = _replace_or_append_user(g_cur, entry, kind="game")
             m_cur: list[ModCatalogEntry] = [] if replace else list(self._user_mods)
             for m_entry in mods:
                 _check_id_case_collision(
                     m_entry.id, (self._bundled_mods, self._synced_mods, m_cur), kind="mod")
                 m_cur = _replace_or_append_user(m_cur, m_entry, kind="mod")
+            _encode_bounded_catalog_json([x.model_dump() for x in g_cur])
+            _encode_bounded_catalog_json([x.model_dump() for x in m_cur])
+            if dry_run:
+                return self.get_status()
             self._write_user_bucket(
                 _USER_GAMES_FILE, self._user_games_corrupt, g_cur, self._user_game_extras)
             self._write_user_bucket(

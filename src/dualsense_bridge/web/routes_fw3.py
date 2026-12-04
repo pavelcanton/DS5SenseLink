@@ -248,7 +248,7 @@ async def _handle_process_loopback(request: web.Request) -> web.Response:
                 include_tree=inc_tree,
                 auto_follow=req.auto_follow,
             )
-            af_cfg = await asyncio.to_thread(engine._fw3.get_auto_follow_config)
+            af_cfg = await asyncio.to_thread(engine.get_auto_follow_config)
             await asyncio.to_thread(engine.persist_pro_feature_config, "auto_follow", af_cfg)
     except (
         ProcessLoopbackUnsupportedError, ValidationError, ValueError, UnicodeDecodeError

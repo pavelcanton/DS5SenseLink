@@ -135,7 +135,11 @@
       if (okBtn) okBtn.addEventListener("click", onOk);
       if (cancelBtn) cancelBtn.addEventListener("click", onCancel);
       dlg.addEventListener("close", onNativeClose); dlg.addEventListener("cancel", onNativeClose); dlg.addEventListener("pointerdown", onPointerDown);
-      dlg.showModal();
+      try {
+        dlg.showModal();
+      } catch (_err) {
+        finish(false);
+      }
     });
   }
   function armInlineConfirm(btn, optsOrConfirmText = {}, maybeOnConfirm = null) {

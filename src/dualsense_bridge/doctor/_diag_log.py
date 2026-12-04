@@ -13,6 +13,7 @@ import pathlib
 import stat
 import sys
 import threading
+import time
 import traceback
 import uuid
 from dataclasses import dataclass
@@ -28,6 +29,20 @@ DIAG_LOG_BACKUP_COUNT: int = 1
 _MAX_CRASH_BYTES: int = 65_536
 _MAX_TAIL_BYTES: int = 131_072
 _MAX_RECORD_CHARS: int = 2048
+_REPLACE_RETRY_DELAYS: tuple[float, ...] = (0.01, 0.02, 0.04, 0.06, 0.08, 0.10)
+
+
+def _replace_with_retry(src: pathlib.Path, dest: pathlib.Path) -> None:
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            os.replace(src, dest)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if not (isinstance(exc, PermissionError) or winerr in (5, 32)):
+                raise
+            time.sleep(delay)
+    os.replace(src, dest)
 
 
 def _has_reparse_ancestor(path: pathlib.Path) -> bool:
@@ -77,7 +92,7 @@ def _atomic_write_safe_text(dest: pathlib.Path, content: str) -> None:
             os.fsync(fh.fileno())
         if _has_reparse_ancestor(dest) or is_symlink_or_reparse_point(dest):
             raise ValueError(f"Refusing symlink or junction file: {dest.name!r}")
-        os.replace(tmp, dest)
+        _replace_with_retry(tmp, dest)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
@@ -186,6 +201,7 @@ _ACTIVE_FILE: _GuardedRotatingFileHandler | None = None
 _ACTIVE_DATA_DIR: pathlib.Path | None = None
 _ORIG_SYS_HOOK: Any = None
 _ORIG_THREAD_HOOK: Any = None
+_ORIG_PKG_LOG_LEVEL: int | None = None
 _HOOKS_INSTALLED: bool = False
 
 
@@ -231,12 +247,10 @@ def record_unhandled_exception(
     )
     with _STATE_LOCK:
         target_base = data_dir if data_dir is not None else _ACTIVE_DATA_DIR
-    try:
+    with contextlib.suppress(OSError, ValueError):
         logs_dir = _ensure_safe_logs_dir(target_base)
         dest = logs_dir / "last_crash.json"
         _atomic_write_safe_text(dest, json.dumps(record, indent=2, ensure_ascii=True) + "\n")
-    except (OSError, ValueError):
-        pass
     logging.getLogger("dualsense_bridge.crash").error(
         "Unhandled %s exception (%s): %s",
         record["source"],
@@ -344,7 +358,7 @@ def install_asyncio_exception_handler(loop: Any) -> None:
 def shutdown_diagnostic_logging() -> None:
     """Detach diagnostic log handlers and restore original exception hooks cleanly."""
     global _ACTIVE_RING, _ACTIVE_FILE, _ACTIVE_DATA_DIR
-    global _ORIG_SYS_HOOK, _ORIG_THREAD_HOOK, _HOOKS_INSTALLED
+    global _ORIG_SYS_HOOK, _ORIG_THREAD_HOOK, _ORIG_PKG_LOG_LEVEL, _HOOKS_INSTALLED
     pkg_logger = logging.getLogger("dualsense_bridge")
     with _STATE_LOCK:
         if _ACTIVE_RING is not None:
@@ -355,6 +369,9 @@ def shutdown_diagnostic_logging() -> None:
             with contextlib.suppress(OSError):
                 _ACTIVE_FILE.close()
             _ACTIVE_FILE = None
+        if _ORIG_PKG_LOG_LEVEL is not None:
+            pkg_logger.setLevel(_ORIG_PKG_LOG_LEVEL)
+            _ORIG_PKG_LOG_LEVEL = None
         if _HOOKS_INSTALLED:
             if _ORIG_SYS_HOOK is not None:
                 sys.excepthook = _ORIG_SYS_HOOK
@@ -371,10 +388,11 @@ def install_diagnostic_logging(
 ) -> DiagnosticLogState:
     """Install Zero-PII 200-entry ring, guarded 2x256 KiB bridge.log & crash hooks."""
     global _ACTIVE_RING, _ACTIVE_FILE, _ACTIVE_DATA_DIR
-    global _ORIG_SYS_HOOK, _ORIG_THREAD_HOOK, _HOOKS_INSTALLED
+    global _ORIG_SYS_HOOK, _ORIG_THREAD_HOOK, _ORIG_PKG_LOG_LEVEL, _HOOKS_INSTALLED
     shutdown_diagnostic_logging()
     level = logging.DEBUG if debug_log else logging.WARNING
     pkg_logger = logging.getLogger("dualsense_bridge")
+    prev_level = pkg_logger.level
     pkg_logger.setLevel(level)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     ring = _ScrubbedMemoryRingHandler(maxlen=DIAG_LOG_RING_SIZE)
@@ -394,6 +412,7 @@ def install_diagnostic_logging(
             file_handler.setFormatter(fmt)
             log_path_str, crash_path_str = str(log_path), str(crash_path)
     with _STATE_LOCK:
+        _ORIG_PKG_LOG_LEVEL = prev_level
         _ACTIVE_DATA_DIR = base
         _ACTIVE_RING = ring
         pkg_logger.addHandler(ring)

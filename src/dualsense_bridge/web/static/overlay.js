@@ -762,9 +762,9 @@
     fetchInitialState();
     connectWs();
   };
-  if (document.readyState === "loading") {
-    window.addEventListener("DOMContentLoaded", bootOverlay);
-  } else {
+  if (document.readyState === "interactive" || document.readyState === "complete") {
     bootOverlay();
+  } else {
+    window.addEventListener("DOMContentLoaded", bootOverlay);
   }
 })();

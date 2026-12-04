@@ -228,8 +228,10 @@ function safeButtonAction(btnOrId, fn) {
       showAlert(msg, "error");
     } finally {
       if (btn) {
-        btn.removeAttribute("aria-busy");
-        btn.removeAttribute("data-busy");
+        if (typeof btn.removeAttribute === "function") {
+          btn.removeAttribute("aria-busy");
+          btn.removeAttribute("data-busy");
+        }
         const keepOff =
           (btn.id === "btn-apply-output" && lastConnected === false && !lastIsMock) ||
           (typeof window.DSB.shouldKeepDisabled === "function" && Boolean(window.DSB.shouldKeepDisabled(btn)));
@@ -240,7 +242,11 @@ function safeButtonAction(btnOrId, fn) {
         if (!keepOff && wantFocus && btn.isConnected !== false && btn.offsetParent !== null && typeof btn.focus === "function") btn.focus();
         if (ok && !keepOff) {
           setAttr(btn, "data-state", "done");
-          setTimeout(() => { if (btn.getAttribute("data-state") === "done") btn.removeAttribute("data-state"); }, 900);
+          setTimeout(() => {
+            if (typeof btn.getAttribute === "function" && btn.getAttribute("data-state") === "done" && typeof btn.removeAttribute === "function") {
+              btn.removeAttribute("data-state");
+            }
+          }, 900);
         }
       }
       if (window.DSB._lastActionBtn === btn) window.DSB._lastActionBtn = prevBtn;
@@ -294,6 +300,7 @@ window.DSB = {
   fetchWithCsrf, apiJson, safeButtonAction, drawForceCurve, setLocalTriggerPreview,
   getProfilesCached, getModCatalogCached,
   renderTelemetrySnapshot: null, renderDsxStats: null, shouldKeepDisabled: null,
+  renderSnapshot,
   rerenderProSnapshot: () => { if (window.DSB.lastSnapshot) renderSnapshot(window.DSB.lastSnapshot); },
 };
 window.DSB_API = {
@@ -480,7 +487,10 @@ function renderSnapshot(snap) {
   if (verChip && verStr) setText(verChip, String(verStr).startsWith("v") ? String(verStr) : `v${verStr}`);
   const connected = snap.connected !== false, isMock = Boolean(snap.is_mock);
   const standbyNoHw = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(snap);
-  const viewSnap = standbyNoHw && typeof window.DSB.maskStandbySnapshot === "function" ? window.DSB.maskStandbySnapshot(snap) : (standbyNoHw ? { ...snap, connected: false, is_mock: false, input: {}, output: { ...(snap.output || {}), tx_count: 0, last_wire_hex: "" } } : snap);
+  let viewSnap = standbyNoHw && typeof window.DSB.maskStandbySnapshot === "function" ? window.DSB.maskStandbySnapshot(snap) : (standbyNoHw ? { ...snap, connected: false, is_mock: false, input: {}, output: { ...(snap.output || {}), tx_count: 0, last_wire_hex: "" } } : snap);
+  if (!standbyNoHw && isMock && snap.explicit_mock === false && viewSnap.multi_pad && viewSnap.multi_pad.connected_count === 0 && Array.isArray(viewSnap.multi_pad.slots) && viewSnap.multi_pad.slots[0]) {
+    viewSnap = { ...viewSnap, multi_pad: { ...viewSnap.multi_pad, connected_count: 1, slots: viewSnap.multi_pad.slots.map((s, i) => (i === 0 && s ? { ...s, connected: true, connection_mode: "mock" } : s)) } };
+  }
   const dev = snap.device || {}, inp = viewSnap.input || {}, out = viewSnap.output || {};
   const arb = snap.arbitration || {}, rec = snap.recorder || {};
   const effConnected = connected && !standbyNoHw, effMock = isMock && !standbyNoHw;

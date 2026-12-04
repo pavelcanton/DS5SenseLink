@@ -1,5 +1,4 @@
 """Deep application coordinator uniting transport, arbitration, DSP, recorder & telemetry."""
-
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +13,7 @@ from typing import Any, TypeAlias
 
 import dualsense_bridge.core._runtime._hid_async as _hid_async
 import dualsense_bridge.core._runtime._power_events as _power_events
+import dualsense_bridge.core._runtime._pro_settings as _ps
 import dualsense_bridge.core._runtime._snapshot as _snap
 import dualsense_bridge.core._runtime._trigger_rules as _tr
 import dualsense_bridge.core._runtime._yield_policy as _yield_policy
@@ -46,9 +46,9 @@ PrioritySource = _profiles_mod.PrioritySource
 ProfileConfigModel = _profiles_mod.ProfileConfigModel
 _Dict: TypeAlias = dict[str, Any]
 _ResArb: TypeAlias = _profiles_mod.ResolvedArbitration
-
 class DualSenseWorkbenchEngine(
-    _ProcessFollowEngineMixin, _tr._TriggerRulesEngineMixin, _Fw3EngineMixin, _snap._EngineAuxMixin
+    _ProcessFollowEngineMixin, _tr._TriggerRulesEngineMixin, _Fw3EngineMixin,
+    _ps._ProSettingsEngineMixin, _snap._EngineAuxMixin,
 ):
     """Single narrow-interface coordinator owning controller I/O, profiles, DSP, and recorder."""
     def __init__(
@@ -121,9 +121,8 @@ class DualSenseWorkbenchEngine(
         self._was_connected = self._transport.is_connected
         self._sync_fw3_primary_slot(self._transport, self._latest_input)
         from dualsense_bridge.core._runtime._easy_prefs import hydrate_engine_prefs
-        from dualsense_bridge.core._runtime._pro_settings import hydrate_pro_settings
         hydrate_engine_prefs(self)
-        hydrate_pro_settings(self)
+        _ps.hydrate_pro_settings(self)
     @property
     def is_running(self) -> bool: return self._running
     @property
@@ -172,7 +171,9 @@ class DualSenseWorkbenchEngine(
         self._fw2.on_transport_reset(
             raw_imu_calibration=getattr(tx, "raw_imu_calibration", None),
             connection_mode=self._policy.effective_connection_mode(tx), connected=tx.is_connected)
-        standby = isinstance(tx, MockDualSenseTransport) and not self._explicit_mock
+        standby = (
+            isinstance(tx, MockDualSenseTransport) and not self._explicit_mock
+            and tx.device_info.path.startswith("mock://"))
         self._fw3.on_transport_reset(
             device_info=tx.device_info, connected=(False if standby else tx.is_connected),
             profile_id=self._default_profile_id)

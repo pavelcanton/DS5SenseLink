@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from collections.abc import Mapping
@@ -271,7 +272,7 @@ class ConfigBackupService:
         }
 
     def _validate_bundle(
-        self, raw_bundle: Mapping[str, Any]
+        self, raw_bundle: Mapping[str, Any], *, mode: BackupImportMode
     ) -> tuple[
         list[ProfileConfigModel],
         list[GameCatalogEntry],
@@ -288,6 +289,10 @@ class ConfigBackupService:
         pro = validate_settings_document(raw_pro) if isinstance(raw_pro, Mapping) else {}
         if raw_pro is not None and not isinstance(raw_pro, Mapping):
             raise ValueError("pro_settings must be a JSON object")
+        if self._catalog is not None:
+            self._catalog.import_user_entries(
+                games, mods, replace=(mode == "replace"), dry_run=True
+            )
         return profs, games, mods, easy, pro
 
     def _build_diff(
@@ -333,6 +338,23 @@ class ConfigBackupService:
         for prof in profs:
             self._engine.save_custom_profile(prof)
 
+    def _hydrate_live_easy_prefs(self, easy: dict[str, Any], mode: BackupImportMode) -> None:
+        chords = easy.get("chords_enabled")
+        if type(chords) is bool or mode == "replace":
+            flag = bool(chords) if type(chords) is bool else False
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                self._engine.update_hardware_deck_config({"chords_enabled": flag})
+        if "direct_hid_yield_games" in easy or mode == "replace":
+            store = self._engine.get_easy_prefs_store()
+            yield_set = store.get_direct_hid_yield_games()
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                self._engine.set_connection_policy(direct_hid_yield_games=yield_set)
+        if isinstance(easy.get("easy_mode"), dict) or mode == "replace":
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                ctrl = self._engine.get_easy_controller()
+                if hasattr(ctrl, "rehydrate_from_prefs"):
+                    ctrl.rehydrate_from_prefs(clear_missing_yield=(mode == "replace"))
+
     def _apply_easy_prefs(self, easy: dict[str, Any], mode: BackupImportMode) -> None:
         store = self._engine.get_easy_prefs_store()
         if isinstance(em := easy.get("easy_mode"), dict):
@@ -344,19 +366,37 @@ class ConfigBackupService:
                 prev_eco_throttle=em.get("prev_eco_throttle"),
                 prev_pg_enabled=em.get("prev_pg_enabled"),
             )
+        elif mode == "replace":
+            store.save_easy_mode(
+                preset="auto",
+                trigger_strength_pct=80,
+                haptics_strength_pct=80,
+                auto_adapt=True,
+                prev_eco_throttle=None,
+                prev_pg_enabled=None,
+            )
         if isinstance(easy.get("chords_enabled"), bool):
             store.save_chords_enabled(easy["chords_enabled"])
+        elif mode == "replace":
+            store.save_chords_enabled(False)
         if "ignored_exes" in easy:
             if mode == "replace":
                 store.clear_ignored_exes()
             for exe in easy["ignored_exes"]:
                 store.add_ignored_exe(exe)
+        elif mode == "replace":
+            store.clear_ignored_exes()
         if "direct_hid_yield_games" in easy:
             cur_y = set() if mode == "replace" else set(store.get_direct_hid_yield_games())
             store.save_direct_hid_yield_games(cur_y | set(easy["direct_hid_yield_games"]))
+        elif mode == "replace":
+            store.save_direct_hid_yield_games(())
         if "dismissed_mod_suggestions" in easy:
             cur_d = set() if mode == "replace" else set(store.get_dismissed_mod_suggestions())
             store.save_dismissed_mod_suggestions(cur_d | set(easy["dismissed_mod_suggestions"]))
+        elif mode == "replace":
+            store.save_dismissed_mod_suggestions(())
+        self._hydrate_live_easy_prefs(easy, mode)
 
     def _apply_pro_settings(self, pro: dict[str, Any], mode: BackupImportMode) -> None:
         if not pro:
@@ -368,6 +408,25 @@ class ConfigBackupService:
             merged = {**store.load(), **{k: v for k, v in pro.items() if k != "schema_version"}}
             store.save_snapshot(merged)
         hydrate_pro_settings(self._engine)
+
+    def _rollback_apply(
+        self,
+        prev_profs: list[ProfileConfigModel],
+        prev_games: list[GameCatalogEntry],
+        prev_mods: list[ModCatalogEntry],
+        prev_easy: dict[str, Any],
+        prev_pro: dict[str, Any],
+    ) -> None:
+        with contextlib.suppress(OSError, ValueError, RuntimeError, KeyError):
+            self._apply_profiles(prev_profs, "replace")
+        if self._catalog is not None:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                self._catalog.import_user_entries(prev_games, prev_mods, replace=True)
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            self._apply_easy_prefs(prev_easy, "replace")
+        if prev_pro:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                self._apply_pro_settings(prev_pro, "replace")
 
     def import_bundle(
         self,
@@ -381,14 +440,25 @@ class ConfigBackupService:
             raise ValueError(f"mode must be 'merge' or 'replace', got {mode!r}")
         if type(dry_run) is not bool:
             raise ValueError(f"dry_run must be bool, got {type(dry_run).__name__}")
-        profs, games, mods, easy, pro = self._validate_bundle(raw_bundle)
+        profs, games, mods, easy, pro = self._validate_bundle(raw_bundle, mode=mode)
         diff = self._build_diff(profs, games, mods, easy, pro, mode=mode)
         if not dry_run:
-            self._apply_profiles(profs, mode)
-            if self._catalog is not None:
-                self._catalog.import_user_entries(games, mods, replace=(mode == "replace"))
-            self._apply_easy_prefs(easy, mode)
-            self._apply_pro_settings(pro, mode)
+            prev_profs = [
+                self._engine.get_profile(str(p["id"])) for p in self._export_portable_profiles()
+            ]
+            prev_games = self._catalog.list_user_games() if self._catalog is not None else []
+            prev_mods = self._catalog.list_user_mods() if self._catalog is not None else []
+            prev_easy = self._export_easy_prefs()
+            prev_pro = resolve_engine_settings_store(self._engine).load()
+            try:
+                self._apply_profiles(profs, mode)
+                if self._catalog is not None:
+                    self._catalog.import_user_entries(games, mods, replace=(mode == "replace"))
+                self._apply_pro_settings(pro, mode)
+                self._apply_easy_prefs(easy, mode)
+            except BaseException:
+                self._rollback_apply(prev_profs, prev_games, prev_mods, prev_easy, prev_pro)
+                raise
         return {
             "mode": mode,
             "dry_run": dry_run,

@@ -529,7 +529,7 @@
       row.replaceChildren(buildProcAndT2Card(), buildDetentsCard());
       if (typeof window.DSB.syncAllRangeFills === "function") window.DSB.syncAllRangeFills(row);
     } else {
-      wireAdsToggle($("rt-ads-enabled"));
+      wireAdsToggle($("fw3-ads-enabled"));
     }
     mountCard("tab-dsx", "fw3-wiretap-card", buildWiretapCard());
     if (audioTab || $("tab-overview") || $("tab-dsx")) {
@@ -548,6 +548,6 @@
     window.addEventListener("dsb:snapshot", handleSnapshot);
     if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   }
-  if (document.readyState === "loading") window.addEventListener("DOMContentLoaded", bootProLab);
-  else bootProLab();
+  if (document.readyState === "interactive" || document.readyState === "complete") bootProLab();
+  else window.addEventListener("DOMContentLoaded", bootProLab);
 })();

@@ -238,6 +238,14 @@ class EasyPrefsStore:
             doc["pro_features"] = cur
             self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
+    def clear_pro_features(self) -> None:
+        with self._lock:
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
+            if "pro_features" not in doc and not is_corrupt:
+                return
+            doc.pop("pro_features", None)
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
+
     def save_easy_mode(
         self,
         *,
@@ -355,7 +363,9 @@ def hydrate_engine_prefs(engine: Any) -> None:
         doc = engine.get_easy_prefs_store().load()
     except (OSError, ValueError, RuntimeError):
         doc = {}
-    pro = doc.get("pro_features") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict):
+        return
+    pro = doc.get("pro_features")
     if isinstance(pro, dict):
         for key, fn in (
             ("power_guardian", engine._fw2.update_power_guardian_config),
@@ -367,8 +377,17 @@ def hydrate_engine_prefs(engine: Any) -> None:
             if isinstance(cfg := pro.get(key), dict):
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
                     fn(cfg)
-    with contextlib.suppress(OSError, ValueError, RuntimeError):
-        engine.get_easy_controller()
+    if type(chords := doc.get("chords_enabled")) is bool:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            engine.update_hardware_deck_config({"chords_enabled": chords})
+    if isinstance(yield_games := doc.get("direct_hid_yield_games"), list) and yield_games:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            engine.set_connection_policy(
+                direct_hid_yield_games=frozenset(str(g) for g in yield_games)
+            )
+    if isinstance(doc.get("easy_mode"), dict):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            engine.get_easy_controller()
 
 
 __all__ = ["EasyPrefsStore", "hydrate_engine_prefs"]

@@ -109,13 +109,12 @@ class DetentTickResult:
     active_left_pulses: int = 0
     active_right_pulses: int = 0
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "enabled": self.enabled, "left_fired": list(self.left_fired),
-            "right_fired": list(self.right_fired), "left_release_fired": list(self.left_release_fired),  # noqa: E501
-            "right_release_fired": list(self.right_release_fired),
-            "active_left_pulses": self.active_left_pulses,
-            "active_right_pulses": self.active_right_pulses,
-        }
+        return {"enabled": self.enabled, "left_fired": list(self.left_fired),
+                "right_fired": list(self.right_fired),
+                "left_release_fired": list(self.left_release_fired),
+                "right_release_fired": list(self.right_release_fired),
+                "active_left_pulses": self.active_left_pulses,
+                "active_right_pulses": self.active_right_pulses}
 _DISABLED_DETENT_RESULT: DetentTickResult = DetentTickResult(False, (), (), (), (), 0, 0)
 class _ActivePulse:
     __slots__ = ("amp", "decay", "di", "dr", "duration_s", "elapsed_s", "im", "phasor_sr", "pulse_hz", "re", "sample_idx", "sr")  # noqa: E501
@@ -373,10 +372,8 @@ class TriggerVcmDetentSynthesizer:
         return list(zip(ol, or_, strict=True))
     def get_status(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "enabled": self._config.enabled, "config": self._config.to_dict(),
-                "left_clicks": self._left.clicks, "right_clicks": self._right.clicks,
-                "active_left_pulses": len(self._left.pulses),
-                "active_right_pulses": len(self._right.pulses),
-            }
+            return {"enabled": self._config.enabled, "config": self._config.to_dict(),
+                    "left_clicks": self._left.clicks, "right_clicks": self._right.clicks,
+                    "active_left_pulses": len(self._left.pulses),
+                    "active_right_pulses": len(self._right.pulses)}
 __all__ = ["DetentTickResult", "TriggerDetentConfig", "TriggerVcmDetentSynthesizer"]

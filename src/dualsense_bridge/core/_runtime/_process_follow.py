@@ -900,26 +900,6 @@ class _ProcessFollowEngineMixin:
             except TypeError:
                 return bool(poll_rel(now=now))
         return False
-
-    def persist_pro_feature_config(
-        self: _FollowEngineHost, section: str, config: dict[str, Any]
-    ) -> None:
-        from dualsense_bridge.core._runtime._easy_prefs import _PRO_FEATURE_SECTIONS
-        from dualsense_bridge.core._runtime._pro_settings import resolve_engine_settings_store
-
-        resolve_engine_settings_store(self).save_subsystem(section, config)
-        if section in _PRO_FEATURE_SECTIONS:
-            self.get_easy_prefs_store().save_pro_feature_config(section, config)
-
-    def persist_default_profile(self: _FollowEngineHost, profile_id: str) -> None:
-        from dualsense_bridge.core._runtime._pro_settings import resolve_engine_settings_store
-
-        resolve_engine_settings_store(self).save_default_profile(profile_id)
-
-    def reset_pro_settings(self: _FollowEngineHost) -> dict[str, Any]:
-        from dualsense_bridge.core._runtime._pro_settings import reset_engine_pro_settings
-
-        return reset_engine_pro_settings(self)
     @property
     def is_auto_profile_enabled(self: _FollowEngineHost) -> bool:
         return bool(self._policy.auto_profile_enabled)

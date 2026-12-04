@@ -27,6 +27,7 @@ _FILE_NAME_NORMALIZED: int = 0x0
 _MAX_FINAL_PATH_CHARS: int = 32_768
 _GET_FINAL_PATH_FN: Callable[..., int] | None = None
 
+_UNICODE_LINE_BREAK_RE = re.compile(r"[\x85\u2028\u2029]+")
 _CTRL_CHARS_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
 )
@@ -318,7 +319,8 @@ def scrub_windows_paths(text: str, *, max_len: int = 280) -> str:
     """Scrub Windows/UNC/device paths, PnP IDs, WASAPI GUIDs, IPs, MACs, env/host & ctrl chars."""
     if max_len <= 0:
         return ""
-    scrubbed = _WIN_PATH_RE.sub("<path>", scrub_pii_text(text))
+    norm = _UNICODE_LINE_BREAK_RE.sub(" ", text)
+    scrubbed = _WIN_PATH_RE.sub("<path>", scrub_pii_text(norm))
     cleaned = _CTRL_CHARS_RE.sub(" ", scrubbed).strip()
     if len(cleaned) > max_len:
         if max_len <= 3:

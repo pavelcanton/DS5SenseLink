@@ -1269,13 +1269,13 @@ def test_proto006_static_canonical_utf8_content_type(
     monkeypatch.setitem(web_fileresponse.CONTENT_TYPES.types_map[1], ".css", "text/plain")
 
     async def _check() -> None:
-        app = web.Application(middlewares=[http_utils._security_middleware])
-        app.router.add_get(
-            "/s/{name}",
-            lambda req: asyncio.to_thread(
+        async def _serve_static(req: web.Request) -> web.StreamResponse:
+            return await asyncio.to_thread(
                 http_utils.safe_static_file_response, tmp_path, req.match_info["name"]
-            ),
-        )
+            )
+
+        app = web.Application(middlewares=[http_utils._security_middleware])
+        app.router.add_get("/s/{name}", _serve_static)
         async with TestClient(TestServer(app)) as tc:
             for fname, exp_ct in expected.items():
                 resp = await tc.get(f"/s/{fname}")
