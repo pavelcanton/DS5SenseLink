@@ -389,8 +389,6 @@ async def _start_dsu_udp(engine: DualSenseWorkbenchEngine, dsu_port: int) -> boo
         return False
     _safe_print(f"DSU Motion UDP Server listening on udp://127.0.0.1:{status['port']}", flush=True)
     return True
-
-
 def _build_tray_state(engine: DualSenseWorkbenchEngine) -> TrayState:
     from dualsense_bridge._cli_runtime import build_tray_state
     return build_tray_state(engine)
@@ -409,10 +407,12 @@ def _make_tray_callbacks(
 async def _start_tray_controller(
     engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop, *, backend: TrayBackend | None = None,
+    own_dsx_port: int | None = None, catalog_games: Sequence[Any] | None = None,
 ) -> _TrayBundle:
     from dualsense_bridge._cli_runtime import start_tray_controller
     return await start_tray_controller(
-        engine, url, shutdown_event, loop, open_url=_open_browser_url, backend=backend)
+        engine, url, shutdown_event, loop, open_url=_open_browser_url, backend=backend,
+        own_dsx_port=own_dsx_port, catalog_games=catalog_games)
 async def _cancel_tasks_deferred(
     tasks: Sequence[asyncio.Task[Any]], cancelled: asyncio.CancelledError | None
 ) -> asyncio.CancelledError | None:
@@ -438,7 +438,6 @@ async def _setup_serve_runtime(
     from aiohttp import web
 
     from dualsense_bridge.web.server import create_web_app
-
     transport = engine = dsx = runner = None
     try:
         transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
@@ -447,8 +446,7 @@ async def _setup_serve_runtime(
         dsx = await _start_dsx_udp(engine, udp_port)
         await _start_dsu_udp(engine, dsu_port)
         runner = web.AppRunner(
-            create_web_app(engine, dsx, on_shutdown_request=on_shutdown_request)
-        )
+            create_web_app(engine, dsx, on_shutdown_request=on_shutdown_request))
         await runner.setup()
     except BaseException:
         await _teardown_serve(runner, dsx, engine, transport)
@@ -456,7 +454,6 @@ async def _setup_serve_runtime(
     return transport, engine, dsx, runner
 async def _start_serve_sites(runner: web.AppRunner, host: str, port: int) -> int:
     from aiohttp import web
-
     if host == "localhost" and port == 0:
         v4_site = web.TCPSite(runner, host="127.0.0.1", port=0)
         await v4_site.start()
@@ -478,10 +475,12 @@ async def _bind_serve_site(
     runner: web.AppRunner, transport: ControllerTransport, engine: DualSenseWorkbenchEngine,
     *, host: str, port: int, open_browser: bool, enable_tray: bool,
     shutdown_event: asyncio.Event, tray_backend: TrayBackend | None,
+    own_dsx_port: int | None = None,
 ) -> tuple[bool, Any, _TrayBundle]:
     import asyncio
 
     from dualsense_bridge import _cli_runtime as _rt
+    from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
     _ = transport
     bound = await _start_serve_sites(runner, host, port)
     wrote_rt, pw = False, None
@@ -492,8 +491,11 @@ async def _bind_serve_site(
             host, bound, _format_controller_banner_label(engine), open_browser=open_browser)
         tb: _TrayBundle = (None, None, set())
         if enable_tray:
+            cat_mgr = runner.app.get(APP_CATALOG_MANAGER_KEY)
+            cat_games = cat_mgr.games if cat_mgr is not None else engine.game_catalog
             tb = await _start_tray_controller(
-                engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend)
+                engine, url, shutdown_event, asyncio.get_running_loop(), backend=tray_backend,
+                own_dsx_port=own_dsx_port, catalog_games=cat_games)
         return wrote_rt, pw, tb
     except BaseException as exc:
         _rt.cleanup_partial_bind_state(pw, wrote_rt)
@@ -508,7 +510,7 @@ async def _run_serve(
     import asyncio
 
     from dualsense_bridge import _cli_runtime as _rt
-
+    from dualsense_bridge.doctor.diag_logging import install_asyncio_exception_handler
     _validate_serve_endpoint(host, port, udp_port, dsu_port)
     mutex, handed_off = _rt.acquire_serve_mutex(
         host, port, open_browser=open_browser, open_url=_open_browser_url)
@@ -519,7 +521,6 @@ async def _run_serve(
     transport = engine = dsx = runner = pw = None
     tb: _TrayBundle = (None, None, set())
     shutdown_event, wrote_rt, loop = asyncio.Event(), False, asyncio.get_running_loop()
-    from dualsense_bridge.doctor.diag_logging import install_asyncio_exception_handler
     install_asyncio_exception_handler(loop)
     restore_signals = _rt.install_graceful_shutdown_hooks(loop, shutdown_event)
     try:
@@ -533,7 +534,8 @@ async def _run_serve(
             return
         wrote_rt, pw, tb = await _bind_serve_site(
             runner, transport, engine, host=host, port=port, open_browser=open_browser,
-            enable_tray=enable_tray, shutdown_event=shutdown_event, tray_backend=tray_backend)
+            enable_tray=enable_tray, shutdown_event=shutdown_event, tray_backend=tray_backend,
+            own_dsx_port=(dsx.bound_port if dsx is not None and dsx.is_running else None))
         await shutdown_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass

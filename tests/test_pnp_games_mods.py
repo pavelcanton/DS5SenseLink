@@ -719,7 +719,7 @@ class TestCurated2025To2026CatalogsAndRequires:
         for mod in cat.list_entries():
             for dep in mod.requires:
                 assert dep in all_ids, f"Dangling requires {dep!r} in mod {mod.id!r}"
-        assert "nexus_fh5_dsx_104" in all_ids
+        assert "nexus_fh5_dsx_104" not in all_ids
         assert "tpetsas_dualsensitive" in all_ids
         assert "osyka_inputnext" in cat.get("osyka_inputnext_skyrim_se").requires
         assert "nexus_cp2077_11463" not in all_ids
@@ -890,9 +890,8 @@ class TestNexusFilenameAutoMatcher:
         assert match_nexus_mod_id_from_filename("Skyrim SE Triggers-66165-1-3.zip", cat) == (
             "nexus_skyrim_dsx"
         )
-        assert match_nexus_mod_id_from_filename("FH5 Adaptive Triggers-104-1-0.zip", cat) == (
-            "nexus_fh5_dsx_104"
-        )
+        # FH5 Nexus #104 (dead/404) removed in UX-006
+        assert match_nexus_mod_id_from_filename("FH5 Adaptive Triggers-104-1-0.zip", cat) is None
 
         # Unknown IDs, non-zip, control chars, empty -> None
         for bad in (

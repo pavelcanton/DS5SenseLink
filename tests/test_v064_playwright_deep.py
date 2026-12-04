@@ -846,7 +846,14 @@ const btnDocMd = mkNode("button", "btn-doctor-export-md");
 const docList = mkNode("div", "doctor-list");
 const proWrap = mkNode("div"); const proSvg = mkNode("svg", "ds-svg");
 proWrap.append(proSvg);
-doc.body.append(tabAudio, btnDocMd, docList, proWrap);
+const cDlg = mkNode("dialog", "dsb-confirm-dialog");
+cDlg.showModal = () => { cDlg.open = true; };
+cDlg.close = () => { cDlg.open = false; cDlg.dispatch("close"); };
+cDlg.append(
+  mkNode("h3", "dsb-confirm-title"), mkNode("p", "dsb-confirm-body"),
+  mkNode("button", "dsb-confirm-ok"), mkNode("button", "dsb-confirm-cancel"),
+);
+doc.body.append(tabAudio, btnDocMd, docList, proWrap, cDlg);
 
 const apiJson = async (url, method = "GET", b = null) => {
   apiCalls.push({ url, method, body: b });
@@ -916,6 +923,8 @@ const win = {
   },
   DSB_API: { apiJson, showAlert, getLastSnapshot: () => lastSnap },
 };
+// Mirror panels.js listener (BUG-068 routes reloadModHub via dsb:mods-updated)
+win.addEventListener("dsb:mods-updated", () => { win.DSB.reloadModHub(true); });
 const ctx = {
   window: win, document: doc,
   navigator: { clipboard: { writeText: async (s) => { copied.push(String(s)); } } },
@@ -1041,6 +1050,8 @@ const ctx = {
   assert.strictEqual(installBtns.length, 2);
   installBtns[0].dispatch("click");
   await tick(); await tick();
+  byId.get("dsb-confirm-ok").dispatch("click");
+  await tick(); await tick();
   assert.ok(apiCalls.some(
     (c) => c.url === "/api/mods/install"
       && c.body.mod_id === "rdr2_main"
@@ -1048,6 +1059,8 @@ const ctx = {
   ));
   assert.ok(reloadHubCalls >= 1, "Expected window.DSB.reloadModHub to be called");
   installBtns[1].dispatch("click");
+  await tick(); await tick();
+  byId.get("dsb-confirm-ok").dispatch("click");
   await tick(); await tick();
   const soloCall = apiCalls.find(
     (c) => c.url === "/api/mods/smart-install" && c.body && c.body.mod_id === "rdr2_solo",

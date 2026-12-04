@@ -1,13 +1,11 @@
 /* DualSense Bridge — FW2 F5 Controller Health Lab & Zero-PII Passport + F6 DSU Motion UDP Server (Strict CSP) */
 "use strict";
-
 (function () {
   const $ = (id) => document.getElementById(id);
   const DSU_DEFAULT_PORT = 26760, DSU_FORBIDDEN_PORT = 3240;
   const BENCH_BTN_IDS = new Set(["btn-health-off", "btn-health-l2", "btn-health-r2", "btn-health-both", "btn-health-rl", "btn-health-rr"]);
   const BENCH_DEFAULT_MSG = "Выберите тест триггера или вибромотора; Off (0x05) немедленно снимает нагрузку.";
   const BENCH_STANDBY_MSG = "Режим ожидания DualSense: подключите контроллер (или включите Mock-симулятор) для теста актуаторов.";
-
   let lastHealth = null, lastInput = null, lastDsuStatus = null, lastCanvasKey = "";
   let dsuPortDirty = false, dsuEditGen = 0, dsuInFlight = 0, benchWasLocked = false;
   const lTrail = [], rTrail = [];
@@ -15,39 +13,28 @@
   const isStandbyMode = () => Boolean(window.DSB && typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot));
   const isBenchLocked = () => Boolean(isStandbyMode() || (window.DSB && window.DSB.lastSnapshot && window.DSB.lastSnapshot.connected === false && !window.DSB.lastSnapshot.is_mock));
   const pushTrail = (arr, x, y) => {
-    const prev = arr.length ? arr[arr.length - 1] : null;
-    if (prev && Math.abs(prev[0] - x) < 0.015 && Math.abs(prev[1] - y) < 0.015) return;
-    arr.push([x, y]);
-    if (arr.length > 16) arr.shift();
+    const prev = arr.length ? arr[arr.length - 1] : null; if (prev && Math.abs(prev[0] - x) < 0.015 && Math.abs(prev[1] - y) < 0.015) return;
+    arr.push([x, y]); if (arr.length > 16) arr.shift();
   };
-
   const unwrap = (res, key) => (res && typeof res === "object" && key in res ? res[key] : res);
   const finiteNum = (val, fallback = 0) => {
     if (val === null || val === undefined || val === "" || typeof val === "boolean") return fallback;
-    const n = Number(val);
-    return Number.isFinite(n) ? n : fallback;
+    const n = Number(val); return Number.isFinite(n) ? n : fallback;
   };
   const normAxis = (raw) => Math.max(-1, Math.min(1, (finiteNum(raw, 128) - 128) / 127));
-
   function el(tag, props = {}, children = []) {
     const node = document.createElement(tag);
     Object.entries(props).forEach(([k, v]) => {
-      if (k === "className") node.className = v;
-      else if (k === "textContent") node.textContent = v;
-      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") {
-        node.setAttribute(k, String(v));
-      }
-    });
-    children.forEach((c) => { if (c !== null && c !== undefined) node.append(c); });
+      if (k === "className") node.className = v; else if (k === "textContent") node.textContent = v;
+      else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") { node.setAttribute(k, String(v)); }
+    }); children.forEach((c) => { if (c !== null && c !== undefined) node.append(c); });
     return node;
   }
-
   // --- F5: HIDPI CIRCULARITY & STICK CENTER CANVAS ---
   function drawOneStickPlot(ctx, cx, cy, r, title, accent, stick, liveX, liveY, trail, pal) {
     const fc = !!(pal && pal.forced), isLight = !!(pal && pal.isLight);
     const colAccent = fc ? pal.accent : accent;
-    const colText = fc ? pal.text : (isLight ? "#334155" : "#94a3b8");
-    ctx.save();
+    const colText = fc ? pal.text : (isLight ? "#334155" : "#94a3b8"); ctx.save();
     const ring = (rad, stroke, lw, lightStroke) => {
       ctx.strokeStyle = fc ? pal.text : (isLight && lightStroke ? lightStroke : stroke);
       ctx.lineWidth = lw;
@@ -94,14 +81,12 @@
     ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(vx, vy); ctx.stroke();
     ctx.fillStyle = colAccent;
     ctx.beginPath(); ctx.arc(vx, vy, 4.4, 0, Math.PI * 2); ctx.fill();
-
     // Draw amber rest-center reticle AFTER live stick dot so drift is never hidden at center
     const restX = cx + Math.max(-1, Math.min(1, finiteNum(stick.center_x, 0))) * r;
     const restY = cy + Math.max(-1, Math.min(1, finiteNum(stick.center_y, 0))) * r;
     ctx.strokeStyle = fc ? pal.text : (isLight ? "#b45309" : "#fbbf24");
     ctx.lineWidth = 1.8;
     ctx.beginPath(); ctx.arc(restX, restY, 5.2, 0, Math.PI * 2); ctx.stroke();
-
     ctx.textAlign = "center";
     ctx.fillStyle = fc ? pal.text : (isLight ? "#0f172a" : "#e2e8f0");
     ctx.font = "600 11.5px system-ui, sans-serif";
@@ -114,7 +99,6 @@
     );
     ctx.restore();
   }
-
   function drawStickCanvas(force = false) {
     const canvas = $("health-stick-canvas");
     if (!canvas || canvas.offsetParent === null || (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple")) return;
@@ -130,7 +114,6 @@
       + `${rs.sectors_covered || 0},${rs.drift_pct || 0},${rs.circularity_error_pct || 0},${rs.center_x || 0},${rs.center_y || 0}|${lTrail.length},${rTrail.length}`;
     if (!force && key === lastCanvasKey) return;
     lastCanvasKey = key;
-
     const w = 640, h = 250;
     const ctx = window.DSB && typeof window.DSB.syncCanvasDpr === "function"
       ? window.DSB.syncCanvasDpr(canvas, w, h) : canvas.getContext("2d");
@@ -138,7 +121,6 @@
     const pal = window.DSB && typeof window.DSB.getCanvasPalette === "function"
       ? window.DSB.getCanvasPalette(canvas)
       : { forced: forcedColors, isLight: theme === "light", bg: theme === "light" ? "#f8fafd" : "#070c18", text: theme === "light" ? "#334155" : "#94a3b8", accent: "#56ccf2" };
-
     ctx.clearRect(0, 0, w, h);
     if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
     drawOneStickPlot(ctx, 165, 114, 64, "L-Stick (Cyan)", pal.isLight ? "#0369a1" : "#56ccf2", ls, lx, ly, lTrail, pal);
@@ -148,7 +130,6 @@
     ctx.font = "10.5px system-ui, sans-serif";
     ctx.fillText("Кольца 5% / 0.5 / 1.0 · 36 секторов (≤8% / ≤16% / >16%) · Amber: центр покоя", w / 2, 241);
   }
-
   function renderImuSample(sample) {
     if (!sample || typeof sample !== "object") return;
     const g = Array.isArray(sample.gyro_dps) && sample.gyro_dps.length >= 3 ? sample.gyro_dps : null;
@@ -156,7 +137,6 @@
     if (g) window.DSB.setText($("dsu-m-gyro"), `P ${finiteNum(g[0]).toFixed(1)} · Y ${finiteNum(g[1]).toFixed(1)} · R ${finiteNum(g[2]).toFixed(1)} °/с`);
     if (a) window.DSB.setText($("dsu-m-accel"), `X ${finiteNum(a[0]).toFixed(2)} · Y ${finiteNum(a[1]).toFixed(2)} · Z ${finiteNum(a[2]).toFixed(2)} g`);
   }
-
   function syncBenchStandbyUi() {
     const locked = isBenchLocked();
     if (!locked && !benchWasLocked) return;
@@ -173,7 +153,6 @@
     }
     benchWasLocked = locked;
   }
-
   function renderHealthLab(raw) {
     const rawHl = unwrap(raw, "health_lab");
     if (!rawHl || typeof rawHl !== "object") return;
@@ -185,32 +164,64 @@
     const ls = sticks.left || {};
     const rs = sticks.right || {};
     const imuCal = Boolean(hl.imu_calibrated !== undefined ? hl.imu_calibrated : (hl.imu_calibration && hl.imu_calibration.available));
-
     window.DSB.setText($("health-m-hz"), `${finiteNum(polling.effective_hz).toFixed(1)} Гц`);
     window.DSB.setText($("health-m-pct"), `${finiteNum(polling.p50_ms).toFixed(2)} / ${finiteNum(polling.p95_ms).toFixed(2)} / ${finiteNum(polling.p99_ms).toFixed(2)} мс`);
     window.DSB.setText($("health-m-drops"), `${finiteNum(polling.rf_drop_pct).toFixed(2)}%`);
     window.DSB.setText($("health-m-jitter"), `${finiteNum(polling.os_jitter_p95_ms).toFixed(2)} мс`);
     window.DSB.setText($("health-m-imu"), imuCal ? "Активна (0x05)" : "Fallback");
-
     const imuBadge = $("health-imu-badge");
     window.DSB.setText(imuBadge, imuCal ? "IMU 0x05: Активна" : "IMU 0x05: Fallback");
     window.DSB.setClass(imuBadge, imuCal ? "badge badge-ok" : "badge badge-warn");
-    const gradeBadge = $("health-grade-badge");
-    if (gradeBadge) {
-      const rawGrade = hl.grade || (polling.samples < 50 ? "insufficient_data" : "");
-      const gInfo = window.DSB_RU && typeof window.DSB_RU.formatGradeBadge === "function"
-        ? window.DSB_RU.formatGradeBadge(rawGrade) : { text: rawGrade || "Сбор данных", cls: "badge-info" };
-      const bdm = window.DSB.lastSnapshot && window.DSB.lastSnapshot.board_revision && window.DSB.lastSnapshot.board_revision.bdm_revision;
-      window.DSB.setText(gradeBadge, bdm ? `${gInfo.text} · ${bdm}` : gInfo.text);
-      window.DSB.setClass(gradeBadge, `badge ${gInfo.cls}`);
-    }
+    const intervals = Number.isFinite(Number(polling.intervals))
+      ? Number(polling.intervals)
+      : (Number.isFinite(Number(polling.samples)) ? Number(polling.samples) : 0);
+    const rawGrade = hl.grade || (intervals < 50 ? "insufficient_data" : "");
+    const gInfo = window.DSB_RU && typeof window.DSB_RU.formatGradeBadge === "function"
+      ? window.DSB_RU.formatGradeBadge(rawGrade) : { text: rawGrade || "Сбор данных", cls: "badge-info" };
+    const bdm = window.DSB.lastSnapshot && window.DSB.lastSnapshot.board_revision && window.DSB.lastSnapshot.board_revision.bdm_revision;
+    ["health-grade-badge", "hl-grade-badge"].forEach((bid) => {
+      const badgeEl = $(bid);
+      if (!badgeEl) return;
+      window.DSB.setText(badgeEl, bdm ? `${gInfo.text} · ${bdm}` : gInfo.text);
+      window.DSB.setClass(badgeEl, `badge ${gInfo.cls}`);
+    });
+    const adviceItems = Array.isArray(hl.advice) ? hl.advice.filter((a) => typeof a === "string" && a.trim()) : [];
+    ["health-advice-list", "hl-advice-list"].forEach((aid) => {
+      const box = $(aid);
+      if (!box) return;
+      box.replaceChildren(...adviceItems.map((msg) => el("li", { textContent: msg })));
+      box.classList.toggle("hidden", adviceItems.length === 0);
+    });
     window.DSB.setText($("health-m-ls"), `Drift ${finiteNum(ls.drift_pct).toFixed(1)}% · Err ${finiteNum(ls.circularity_error_pct).toFixed(1)}% · Snap ${finiteNum(ls.snapback_count)}`);
     window.DSB.setText($("health-m-rs"), `Drift ${finiteNum(rs.drift_pct).toFixed(1)}% · Err ${finiteNum(rs.circularity_error_pct).toFixed(1)}% · Snap ${finiteNum(rs.snapback_count)}`);
-
     renderImuSample(hl.imu_sample);
     drawStickCanvas();
   }
-
+  function currentHealthSampleCount() {
+    const polling = lastHealth && (lastHealth.polling || (lastHealth.metrics && lastHealth.metrics.polling)) || {};
+    const iv = Number(polling.intervals ?? polling.samples ?? 0);
+    return Number.isFinite(iv) ? iv : 0;
+  }
+  async function runHealthReset() {
+    if (currentHealthSampleCount() > 0) {
+      if (!window.DSB_WIDGETS || typeof window.DSB_WIDGETS.confirmDialog !== "function") {
+        window.DSB.showAlert("Окно подтверждения недоступно — сброс Health Lab отменён для безопасности.", "error");
+        return;
+      }
+      const ok = await window.DSB_WIDGETS.confirmDialog({
+        title: "Сбросить данные Health Lab?",
+        body: "Накопленные замеры частоты опроса, дрейфа стиков и круговой ошибки будут очищены.",
+        okLabel: "Сбросить",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    lTrail.length = 0; rTrail.length = 0;
+    renderHealthLab(await window.DSB.apiJson("/api/health-lab/reset", "POST", {}));
+    drawStickCanvas(true);
+    window.DSB.setText($("health-bench-status"), isBenchLocked() ? BENCH_STANDBY_MSG : "Счётчики Health Lab и сектора круговой диаграммы сброшены.");
+    window.DSB.showAlert("Health Lab сброшен.");
+  }
   async function fetchPassport() {
     const res = await window.DSB.apiJson("/api/health-lab/passport");
     const passportObj = unwrap(res, "passport") || res || {};
@@ -218,7 +229,6 @@
     window.DSB.setText($("health-passport-out"), markdown);
     return { passport: passportObj, markdown };
   }
-
   function buildHealthLabCard() {
     const benchSteps = [
       ["btn-health-off", "off", "Off (0x05)"], ["btn-health-l2", "l2_soft", "L2 Soft (0x21)"],
@@ -236,20 +246,11 @@
       }));
       return btn;
     });
-
-    const btnReset = el("button", { id: "btn-health-reset", type: "button", className: "btn btn-danger btn-xs", textContent: "Сброс Lab" });
-    btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, async () => {
-      lTrail.length = 0; rTrail.length = 0;
-      renderHealthLab(await window.DSB.apiJson("/api/health-lab/reset", "POST", {}));
-      drawStickCanvas(true);
-      window.DSB.setText($("health-bench-status"), isBenchLocked() ? BENCH_STANDBY_MSG : "Счётчики Health Lab и сектора круговой диаграммы сброшены.");
-      window.DSB.showAlert("Health Lab сброшен.");
-    }));
-
+    const btnReset = el("button", { id: "btn-health-reset", type: "button", className: "btn btn-danger-outline btn-xs", textContent: "Сброс Lab" });
+    btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, runHealthReset));
     const btnShowPass = el("button", { id: "btn-health-passport", type: "button", className: "btn btn-primary btn-xs", textContent: "Показать паспорт" });
     const btnCopyMd = el("button", { id: "btn-health-copy-md", type: "button", className: "btn btn-secondary btn-xs", textContent: "Копировать Markdown" });
     const btnDlJson = el("button", { id: "btn-health-dl-json", type: "button", className: "btn btn-secondary btn-xs", textContent: "Скачать JSON" });
-
     btnShowPass.addEventListener("click", window.DSB.safeButtonAction(btnShowPass, async () => {
       await fetchPassport();
       window.DSB.showAlert("Zero-PII Health Passport сформирован (без MAC, серийника и локальных путей).");
@@ -276,7 +277,6 @@
       try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
       window.DSB.showAlert("Файл dualsense-health-passport.json (Zero-PII) сохранён.");
     }));
-
     return el("article", { id: "fw2-health-card", className: "card fw2-card mt-1" }, [
       el("div", { className: "card-header" }, [
         el("h2", { textContent: "Controller Health Lab & Zero-PII Passport" }),
@@ -298,10 +298,12 @@
         el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Left Stick (Drift / Circ / Snap)" }), el("strong", { id: "health-m-ls", textContent: "Drift 0.0% · Err 0.0% · Snap 0" })]),
         el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Right Stick (Drift / Circ / Snap)" }), el("strong", { id: "health-m-rs", textContent: "Drift 0.0% · Err 0.0% · Snap 0" })]),
       ]),
+      el("ul", { id: "health-advice-list", className: "hl-advice-list hidden", "aria-label": "Рекомендации Health Lab" }),
       el("canvas", { id: "health-stick-canvas", className: "fw2-health-canvas", width: "640", height: "250", role: "img", "aria-label": "Круговой график калибровки и смещения центра левого и правого стиков" }),
       el("hr", { className: "divider" }),
       el("h3", { textContent: "Safe Actuator Bench (только официальные 0x05 / 0x21 + Rumble)" }),
-      el("div", { className: "btn-row wrap" }, [...benchBtns, btnReset]),
+      el("div", { className: "btn-row wrap" }, benchBtns),
+      el("div", { className: "health-reset-bar" }, [btnReset]),
       el("p", { id: "health-bench-status", className: "fw2-inline-status mt-sm", role: "status", "aria-live": "polite", textContent: "Выберите тест триггера или вибромотора; Off (0x05) немедленно снимает нагрузку." }),
       el("hr", { className: "divider" }),
       el("h3", { textContent: "Zero-PII Health Passport (безопасно для отчётов и багрепортов)" }),
@@ -309,7 +311,6 @@
       el("pre", { id: "health-passport-out", className: "code-out fw2-passport-out", tabindex: "0", "aria-label": "Предпросмотр Zero-PII паспорта контроллера", textContent: "Нажмите «Показать паспорт» для генерации Zero-PII отчёта (MAC, серийный номер и локальные пути исключены)." }),
     ]);
   }
-
   // --- F6: CEMUHOOK / DSU MOTION UDP SERVER (:26760) ---
   function validateDsuPort(rawVal) {
     const trimmed = String(rawVal ?? "").trim();
@@ -332,7 +333,6 @@
     }
     return { valid: !errMsg, port, error: errMsg };
   }
-
   function renderDsuStatus(raw, forceSync = false) {
     const st = unwrap(raw, "dsu");
     if (!st || typeof st !== "object") return;
@@ -346,7 +346,6 @@
     window.DSB.setText($("dsu-m-clients"), String(st.active_clients ?? 0));
     window.DSB.setText($("dsu-m-sent"), String(st.packets_sent ?? 0));
     window.DSB.setText($("dsu-m-badcrc"), String(st.bad_crc_dropped ?? 0));
-
     if (!forceSync && (dsuPortDirty || dsuInFlight > 0)) return;
     const inp = $("dsu-port-input");
     if (inp && (forceSync || document.activeElement !== inp) && String(inp.value) !== String(port)) {
@@ -354,7 +353,6 @@
       validateDsuPort(inp.value);
     }
   }
-
   function buildDsuCard() {
     const inpPort = el("input", {
       id: "dsu-port-input", type: "number", min: "1", max: "65535", step: "1",
@@ -362,11 +360,9 @@
     });
     const btnStart = el("button", { id: "btn-dsu-start", type: "button", className: "btn btn-primary btn-xs", textContent: "Запустить DSU Server" });
     const btnStop = el("button", { id: "btn-dsu-stop", type: "button", className: "btn btn-danger btn-xs", textContent: "Остановить" });
-
     const onPortEdit = () => { dsuPortDirty = true; dsuEditGen += 1; validateDsuPort(inpPort.value); };
     inpPort.addEventListener("input", onPortEdit);
     inpPort.addEventListener("change", onPortEdit);
-
     btnStart.addEventListener("click", window.DSB.safeButtonAction(btnStart, async () => {
       const check = validateDsuPort(inpPort.value);
       if (!check.valid) throw new Error(check.error);
@@ -387,12 +383,10 @@
       renderDsuStatus(res, dsuInFlight === 0 && dsuEditGen === gen);
       window.DSB.showAlert(`CemuHook / DSU Motion UDP Server запущен на 127.0.0.1:${check.port}.`);
     }));
-
     btnStop.addEventListener("click", window.DSB.safeButtonAction(btnStop, async () => {
       renderDsuStatus(await window.DSB.apiJson("/api/dsu/stop", "POST", {}));
       window.DSB.showAlert("DSU Motion UDP Server остановлен.");
     }));
-
     return el("article", { id: "fw2-dsu-card", className: "card fw2-card mt-1" }, [
       el("div", { className: "card-header" }, [
         el("h2", { textContent: "CemuHook / DSU Motion UDP Server (:26760)" }),
@@ -425,7 +419,6 @@
       el("div", { className: "btn-row wrap" }, [btnStart, btnStop]),
     ]);
   }
-
   function handleSnapshot(evt) {
     const snap = evt && evt.detail;
     if (!snap) return;
@@ -439,12 +432,14 @@
     else if (snap.input) drawStickCanvas();
     if (snap.dsu) renderDsuStatus(snap.dsu);
   }
-
   function handleTabChange(evt) {
     if (evt && evt.detail && evt.detail.tab === "doctor") drawStickCanvas(true);
   }
-
-  window.addEventListener("DOMContentLoaded", () => {
+  window.DSB_HEALTH = {
+    update: (snap) => handleSnapshot({ detail: snap }),
+    render: renderHealthLab,
+  };
+  function bootHealthLab() {
     if (!window.DSB) return;
     const prevKeepDisabled = window.DSB.shouldKeepDisabled;
     window.DSB.shouldKeepDisabled = (btn) => Boolean(
@@ -457,6 +452,9 @@
       if (existingHealth) existingHealth.replaceWith(healthCard); else doctorTab.append(healthCard);
       drawStickCanvas();
       window.DSB.apiJson("/api/health-lab/summary").then((res) => { if (window.DSB.lastSnapshot && !lastHealth) renderHealthLab(res); }).catch(() => {});
+    } else {
+      const preReset = $("btn-health-reset");
+      if (preReset) preReset.addEventListener("click", window.DSB.safeButtonAction(preReset, runHealthReset));
     }
     const telemetryTab = $("tab-telemetry");
     if (telemetryTab) {
@@ -469,5 +467,7 @@
     window.addEventListener("dsb:theme-change", () => { lastCanvasKey = ""; drawStickCanvas(); });
     window.addEventListener("dsb:ui-mode-change", (e) => { if (e && e.detail && e.detail.mode === "pro") { lastCanvasKey = ""; drawStickCanvas(); } });
     if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
-  });
+  }
+  if (document.readyState === "loading") window.addEventListener("DOMContentLoaded", bootHealthLab);
+  else bootHealthLab();
 })();

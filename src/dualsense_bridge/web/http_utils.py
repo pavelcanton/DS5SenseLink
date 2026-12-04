@@ -121,7 +121,7 @@ _MSG_ERROR_CODES: tuple[tuple[str, str], ...] = (
     ("duplicate json", "DUPLICATE_JSON_KEY"), ("3240", "PORT_FORBIDDEN"),
     ("rudesktop", "PORT_FORBIDDEN"), ("only active in --mock", "MOCK_ONLY"),
     ("only available in mock", "MOCK_ONLY"),
-    ("unavailable in mock", "SINK_UNAVAILABLE_IN_MOCK"),
+    ("unavailable in mock", "HARDWARE_REQUIRED"),
     ("hardware connected", "MOCK_MODE_CONFLICT"), ("real hardware", "MOCK_MODE_CONFLICT"),
     ("mock transport", "MOCK_MODE_CONFLICT"), ("unsafe url", "UNSAFE_URL"),
     ("non-allowlisted", "UNSAFE_URL"), ("must target api.github.com", "UNSAFE_URL"),

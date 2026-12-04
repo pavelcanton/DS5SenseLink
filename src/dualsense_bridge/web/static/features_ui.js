@@ -71,8 +71,8 @@
           badgeCls: "badge-error",
           desc: "Для старых игр без DirectInput/DualSense. Требует драйверы ядра ViGEmBus и HidHide — учитывайте ограничения античитов (Vanguard / Ricochet / BattlEye / EAC).",
           links: [
-            { label: "DS4Windows (schmaldeo) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
-            { label: "ViGEmBus ↗", url: "https://github.com/nefarius/ViGEmBus" },
+            { label: "DS4Windows (архив / legacy) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
+            { label: "ViGEmBus (архив / EOL) ↗", url: "https://github.com/nefarius/ViGEmBus" },
             { label: "HidHide ↗", url: "https://github.com/nefarius/HidHide" },
           ],
         },
@@ -119,8 +119,8 @@
           badgeCls: "badge-error",
           desc: "For legacy games needing XInput emulation. Requires kernel drivers (ViGEmBus + HidHide) — check anti-cheat compatibility (Vanguard / EAC / BattlEye).",
           links: [
-            { label: "DS4Windows (schmaldeo) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
-            { label: "ViGEmBus ↗", url: "https://github.com/nefarius/ViGEmBus" },
+            { label: "DS4Windows (Archived / Legacy) ↗", url: "https://github.com/schmaldeo/DS4Windows" },
+            { label: "ViGEmBus (Archived / EOL) ↗", url: "https://github.com/nefarius/ViGEmBus" },
             { label: "HidHide ↗", url: "https://github.com/nefarius/HidHide" },
           ],
         },

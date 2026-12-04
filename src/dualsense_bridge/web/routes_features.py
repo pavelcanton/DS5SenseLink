@@ -7,7 +7,7 @@ import pathlib
 import sys
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Annotated, Any
 
 from aiohttp import web
@@ -518,7 +518,9 @@ def _parse_doctor_export_format(request: web.Request) -> str:
     return fmt
 
 
-def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, object]:
+def _build_doctor_export_sync(
+    engine: Any, own_port: int | None, *, catalog_games: Sequence[Any] | None = None
+) -> dict[str, object]:
     snap = engine.get_snapshot()
     arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
     inp = snap.get("input", {}) if isinstance(snap, dict) else {}
@@ -537,7 +539,10 @@ def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, ob
         "board_revision": snap.get("board_revision"),
         "ds5_dongle": snap.get("ds5_dongle"),
     }
-    report = run_diagnostics(own_dsx_port=own_port)
+    dongle_tel = getattr(engine, "dongle_telemetry", None)
+    report = run_diagnostics(
+        own_dsx_port=own_port, catalog_games=catalog_games, dongle_telemetry=dongle_tel
+    )
     bundle = build_doctor_export_bundle(
         report, app_version=__version__, os_build=_host_os_build(), device_meta=device_meta
     )
@@ -547,13 +552,18 @@ def _build_doctor_export_sync(engine: Any, own_port: int | None) -> dict[str, ob
 
 async def _handle_doctor_export(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
+    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
     try:
         export_fmt = _parse_doctor_export_format(request)
     except ValueError as exc:
         return error_response_for(exc, status=400)
     try:
+        games = mgr.games if mgr is not None else None
         bundle = await asyncio.to_thread(
-            _build_doctor_export_sync, engine, _running_dsx_port(request.app)
+            _build_doctor_export_sync,
+            engine,
+            _running_dsx_port(request.app),
+            catalog_games=games,
         )
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)

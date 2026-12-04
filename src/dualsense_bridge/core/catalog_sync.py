@@ -23,72 +23,52 @@ from aiohttp.abc import AbstractResolver
 from pydantic import ValidationError
 
 from dualsense_bridge import __version__
-from dualsense_bridge.core._runtime._fs_guard import (
-    atomic_write_bytes,
-    atomic_write_text,
-    has_symlink_or_mount_ancestor,
-    is_symlink_or_reparse,
-    is_windows_reserved_name,
-    loads_strict_json,
-    read_bounded_regular_bytes,
-    refuse_symlink_or_reparse,
-)
-from dualsense_bridge.core._scan_policy import (
-    _USER_SCAN_DIRS_FILE,
-    MAX_USER_SCAN_DIRS,
-    _resolve_scan_dirs_root,
-    _scan_dir_dedup_key,
-    add_user_scan_dir,
-    load_user_scan_dirs,
-    remove_user_scan_dir,
-    save_user_scan_dirs,
-)
+from dualsense_bridge.core import _scan_policy as _sp
+from dualsense_bridge.core._runtime import _fs_guard as _fg
 from dualsense_bridge.core.game_detector import (
     GameCatalogEntry,
     GameMetadata,
     _has_disallowed_control_char,
 )
 from dualsense_bridge.data import load_json_resource
-from dualsense_bridge.mods._http_safe import (
-    FORBIDDEN_HTTP_PORT,
-    _check_literal_ip_target,
-    _SafeIpResolver,
-)
-from dualsense_bridge.mods.catalog import (
-    ModCatalogEntry,
-    sanitize_mod_id,
-    unwrap_revisioned_list,
-)
+from dualsense_bridge.mods import _http_safe as _hs
+from dualsense_bridge.mods.catalog import ModCatalogEntry, sanitize_mod_id, unwrap_revisioned_list
 from dualsense_bridge.paths import default_catalogs_dir
 
-logger = logging.getLogger(__name__)
+_USER_SCAN_DIRS_FILE, MAX_USER_SCAN_DIRS = _sp._USER_SCAN_DIRS_FILE, _sp.MAX_USER_SCAN_DIRS
+_resolve_scan_dirs_root, _scan_dir_dedup_key = _sp._resolve_scan_dirs_root, _sp._scan_dir_dedup_key
+add_user_scan_dir, load_user_scan_dirs = _sp.add_user_scan_dir, _sp.load_user_scan_dirs
+remove_user_scan_dir, save_user_scan_dirs = _sp.remove_user_scan_dir, _sp.save_user_scan_dirs
+atomic_write_bytes, atomic_write_text = _fg.atomic_write_bytes, _fg.atomic_write_text
+has_symlink_or_mount_ancestor = _fg.has_symlink_or_mount_ancestor
+is_symlink_or_reparse = _fg.is_symlink_or_reparse
+is_windows_reserved_name = _fg.is_windows_reserved_name
+loads_strict_json = _fg.loads_strict_json
+read_bounded_regular_bytes = _fg.read_bounded_regular_bytes
+refuse_symlink_or_reparse = _fg.refuse_symlink_or_reparse
+FORBIDDEN_HTTP_PORT = _hs.FORBIDDEN_HTTP_PORT
+_check_literal_ip_target, _SafeIpResolver = _hs._check_literal_ip_target, _hs._SafeIpResolver
 
+logger = logging.getLogger(__name__)
 CatalogSource = Literal["bundled", "synced", "user"]
 CatalogFetcher = Callable[[str, int], Awaitable[bytes]]
-
 BUNDLED_CATALOG_REVISION = 640
 DEFAULT_CATALOG_SYNC_BASE = (
-    "https://raw.githubusercontent.com/pavelcanton/dualsense-bridge/main/src/dualsense_bridge/data"
-)
+    "https://raw.githubusercontent.com/pavelcanton/dualsense-bridge/main/src/dualsense_bridge/data")
 ALLOWED_SYNC_HOST = "raw.githubusercontent.com"
 ALLOWED_SYNC_PATH_PREFIX = "/pavelcanton/dualsense-bridge/"
-MAX_CATALOG_JSON_BYTES = 512 * 1024
-_MAX_CATALOG_JSON_DEPTH = 32
-_SYNC_TIMEOUT_SECONDS = 15.0
-_MAX_USER_ENTRIES = 256
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
-_SAFE_GAME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+MAX_CATALOG_JSON_BYTES, _MAX_CATALOG_JSON_DEPTH = 512 * 1024, 32
+_SYNC_TIMEOUT_SECONDS, _MAX_USER_ENTRIES = 15.0, 256
+_SLUG_RE, _SAFE_GAME_ID_RE = re.compile(r"[^a-z0-9]+"), re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _FORBIDDEN_URL_CHARS = frozenset("?#;%\\")
-
 _SYNCED_GAMES_FILE, _SYNCED_MODS_FILE = "synced_games.json", "synced_mods.json"
 _SYNCED_GUIDE_FILE, _SYNC_META_FILE = "synced_buyers_guide.json", "sync_meta.json"
 _USER_GAMES_FILE, _USER_MODS_FILE = "user_games.json", "user_mods.json"
-_DEPRECATED_SYNCED_MOD_IDS: frozenset[str] = frozenset({"nexus_cp2077_11463"})
+_DEPRECATED_SYNCED_MOD_IDS: frozenset[str] = frozenset({
+    "nexus_cp2077_11463", "nexus_fh5_dsx_104", "josealissonbr_dualsenseat"})
 _MERGED_MOD_OPTIONAL_FIELDS: tuple[str, ...] = (
     "summary_ru", "what_it_adds", "community_review", "connection_req",
-    "pair_with", "requires", "prerequisites_ru", "story_only",
-)
-
+    "pair_with", "requires", "prerequisites_ru", "story_only")
 
 def _filter_deprecated_synced_mods(entries: Sequence[ModCatalogEntry]) -> list[ModCatalogEntry]:
     ban, out = _DEPRECATED_SYNCED_MOD_IDS, list[ModCatalogEntry]()
@@ -184,7 +164,6 @@ def _encode_bounded_catalog_json(payload: Any) -> str:
 def _atomic_write_json(path: pathlib.Path, payload: Any) -> None:
     atomic_write_text(path, _encode_bounded_catalog_json(payload))
 _EntryT = TypeVar("_EntryT", GameCatalogEntry, ModCatalogEntry)
-
 
 def _validate_catalog_entry(
     item: Any, model_cls: type[_EntryT], *, kind: str, tolerant: bool
@@ -353,7 +332,6 @@ def _replace_or_append_user(
     return updated
 class CatalogManager:
     """Owns 3-layer games/mods/guide catalogs (bundled < synced < user) with live hot-reload."""
-
     def __init__(
         self, catalogs_dir: pathlib.Path | None = None, *,
         sync_base_url: str = DEFAULT_CATALOG_SYNC_BASE, fetcher: CatalogFetcher | None = None,
@@ -398,7 +376,6 @@ class CatalogManager:
                 if math.isfinite(parsed_ts):
                     self._last_sync_ts = parsed_ts
         return _parse_positive_revision(meta_raw.get("catalog_revision"))
-
     def _load_disk_overlays(self) -> None:
         from dualsense_bridge.core._runtime._fs_guard import sweep_orphan_tmp_files
         if is_symlink_or_reparse(self._dir) or has_symlink_or_mount_ancestor(self._dir):
@@ -436,7 +413,6 @@ class CatalogManager:
                 logger.warning("Ignoring invalid synced buyers guide (%s)", type(exc).__name__)
         if not (self._synced_games or self._synced_mods or self._synced_guide):
             self._synced_revision, self._last_sync_ts = None, None
-
     def _load_optional_list(
         self, filename: str, parser: Callable[..., list[_EntryT]]
     ) -> list[_EntryT]:
@@ -487,7 +463,6 @@ class CatalogManager:
                 seen.add(cf)
                 out.append(canon)
         return tuple(out)
-
     def _merge_games_layer(
         self, valid_mod_fold: dict[str, str]
     ) -> tuple[dict[str, GameCatalogEntry], dict[str, CatalogSource]]:
@@ -590,10 +565,7 @@ class CatalogManager:
         for path in reversed(written):
             prev = backups.get(path)
             with contextlib.suppress(OSError, ValueError):
-                if prev is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    atomic_write_bytes(path, prev)
+                path.unlink(missing_ok=True) if prev is None else atomic_write_bytes(path, prev)
     def _check_sync_revision(
         self, remote_rev: int | None, games_count: int
     ) -> tuple[int | None, str]:
@@ -608,7 +580,6 @@ class CatalogManager:
         if (self._synced_revision or 0) > BUNDLED_CATALOG_REVISION:
             return None, "synced_newer"
         return BUNDLED_CATALOG_REVISION, "ok"
-
     def _persist_synced_locked(
         self, parsed_games: list[GameCatalogEntry], parsed_mods: list[ModCatalogEntry],
         parsed_guide: dict[str, Any], now: float, expected_epoch: int,
@@ -621,12 +592,12 @@ class CatalogManager:
             if effective_rev is None:
                 return False, False, reason
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
+            meta = {"last_sync_ts": now, "catalog_revision": effective_rev}
             writes: tuple[tuple[pathlib.Path, Any], ...] = (
                 (self._dir / _SYNCED_GAMES_FILE, [g.model_dump() for g in parsed_games]),
                 (self._dir / _SYNCED_MODS_FILE, [m.model_dump() for m in parsed_mods]),
                 (self._dir / _SYNCED_GUIDE_FILE, parsed_guide),
-                (self._dir / _SYNC_META_FILE, {"last_sync_ts": now,
-                                                "catalog_revision": effective_rev}))
+                (self._dir / _SYNC_META_FILE, meta))
             for _path, payload in writes:
                 _encode_bounded_catalog_json(payload)
             backups, written = self._snapshot_synced_files([p for p, _ in writes]), []
@@ -638,8 +609,8 @@ class CatalogManager:
                 self._rollback_synced_files(written, backups)
                 raise
             self._synced_games, self._synced_mods = tuple(parsed_games), tuple(parsed_mods)
-            self._synced_guide, self._synced_revision, self._last_sync_ts = (
-                parsed_guide, effective_rev, now)
+            self._synced_guide, self._synced_revision = parsed_guide, effective_rev
+            self._last_sync_ts = now
             self._rebuild_merged()
         self._notify_listeners()
         return True, False, "ok"
@@ -800,7 +771,7 @@ class CatalogManager:
                 _USER_GAMES_FILE, self._user_games_corrupt, g_cur, self._user_game_extras)
             self._write_user_bucket(
                 _USER_MODS_FILE, self._user_mods_corrupt, m_cur, self._user_mod_extras)
-            self._user_games_corrupt, self._user_mods_corrupt = False, False
+            self._user_games_corrupt = self._user_mods_corrupt = False
             self._user_games, self._user_mods = g_cur, m_cur
             self._rebuild_merged()
         self._notify_listeners()
@@ -821,6 +792,6 @@ __all__ = [
     "ALLOWED_SYNC_HOST", "ALLOWED_SYNC_PATH_PREFIX", "BUNDLED_CATALOG_REVISION",
     "DEFAULT_CATALOG_SYNC_BASE", "MAX_CATALOG_JSON_BYTES", "MAX_USER_SCAN_DIRS",
     "_USER_SCAN_DIRS_FILE", "CatalogFetcher", "CatalogManager", "CatalogSource",
-    "_resolve_scan_dirs_root", "_scan_dir_dedup_key",
-    "add_user_scan_dir", "load_user_scan_dirs", "remove_user_scan_dir",
-    "save_user_scan_dirs", "slugify_user_id", "validate_catalog_sync_url"]
+    "_resolve_scan_dirs_root", "_scan_dir_dedup_key", "add_user_scan_dir",
+    "load_user_scan_dirs", "remove_user_scan_dir", "save_user_scan_dirs",
+    "slugify_user_id", "validate_catalog_sync_url"]

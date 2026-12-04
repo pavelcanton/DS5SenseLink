@@ -397,9 +397,20 @@ async def _handle_shutdown(request: web.Request) -> Any:
 
 @_api_route
 async def _handle_doctor(request: web.Request) -> dict[str, Any]:
+    eng = _eng_of(request)
     dsx = request.app.get(APP_DSX_KEY)
+    mgr = request.app.get(routes_catalog.APP_CATALOG_MANAGER_KEY)
     own_port = dsx.bound_port if (dsx is not None and dsx.is_running) else None
-    return (await asyncio.to_thread(run_diagnostics, own_dsx_port=own_port)).to_dict()
+    games = mgr.games if mgr is not None else game_detector.GAME_CATALOG
+    dongle_tel = getattr(eng, "dongle_telemetry", None)
+    return (
+        await asyncio.to_thread(
+            run_diagnostics,
+            own_dsx_port=own_port,
+            catalog_games=games,
+            dongle_telemetry=dongle_tel,
+        )
+    ).to_dict()
 
 
 def _profile_origin_safe(eng: _eng.DualSenseWorkbenchEngine, profile_id: str) -> str:
@@ -561,8 +572,6 @@ async def _send_ws_text(ws: web.WebSocketResponse, payload: str) -> bool:
     except (TimeoutError, ConnectionResetError, RuntimeError, OSError):
         return False
     return True
-
-
 async def _ws_session_body(
     ws: web.WebSocketResponse, eng: _eng.DualSenseWorkbenchEngine, dsx: dsx_udp.DsxUdpServer | None,
     broadcaster: _WsBroadcaster, transport: asyncio.BaseTransport | None = None,
@@ -590,8 +599,6 @@ async def _ws_session_body(
         last_pong_ts = now
         if not broadcaster.enqueue_pong(ws):
             break
-
-
 async def _run_ws_session(
     ws: web.WebSocketResponse, eng: _eng.DualSenseWorkbenchEngine, dsx: dsx_udp.DsxUdpServer | None,
     broadcaster: _WsBroadcaster, transport: asyncio.BaseTransport | None = None,
@@ -602,10 +609,7 @@ async def _run_ws_session(
         _LOGGER.warning("WebSocket session fault: %s", _hu.sanitize_error_message(exc))
         await _close_ws(
             ws, code=WSCloseCode.INTERNAL_ERROR, message=b"Internal error",
-            close_timeout=_WS_SEND_TIMEOUT_S, transport=transport,
-        )
-
-
+            close_timeout=_WS_SEND_TIMEOUT_S, transport=transport)
 async def _handle_ws(request: web.Request) -> web.StreamResponse:
     ws_clients, ws_transports = request.app[APP_WS_CLIENTS_KEY], request.app[APP_WS_TRANSPORTS_KEY]
     broadcaster = request.app[APP_WS_BROADCASTER_KEY]
@@ -624,15 +628,12 @@ async def _handle_ws(request: web.Request) -> web.StreamResponse:
             return ws
         await _run_ws_session(
             ws, _eng_of(request), request.app.get(APP_DSX_KEY),
-            broadcaster, transport=request.transport,
-        )
+            broadcaster, transport=request.transport)
     finally:
         broadcaster.unregister(ws)
         ws_transports.pop(ws, None)
         ws_clients.discard(ws)
     return ws
-
-
 async def _close_active_websockets(app: web.Application) -> None:
     await app[APP_WS_BROADCASTER_KEY].stop()
     ws_clients, ws_tx = app[APP_WS_CLIENTS_KEY], app[APP_WS_TRANSPORTS_KEY]
@@ -640,8 +641,6 @@ async def _close_active_websockets(app: web.Application) -> None:
     if clients:
         coros = (_close_ws(ws, transport=ws_tx.get(ws)) for ws in clients)
         await asyncio.gather(*coros, return_exceptions=True)
-
-
 def _wire_catalog_services(
     app: web.Application, eng: _eng.DualSenseWorkbenchEngine, *,
     mod_catalog: catalog.ModCatalog | None, mod_downloader: downloader.ModDownloader | None,
@@ -652,23 +651,18 @@ def _wire_catalog_services(
     sync_mods = catalog_manager is not None or mod_catalog is None
     mgr.attach_listeners(
         on_games_changed=eng.reload_game_catalog,
-        on_mods_changed=cat.update_entries if sync_mods else None,
-    )
+        on_mods_changed=cat.update_entries if sync_mods else None)
     if sync_mods:
         eng.reload_game_catalog(mgr.games)
         cat.update_entries(mgr.mods)
     routes_catalog.register_catalog_routes(app, mgr)
     routes_mods.register_mod_routes(
-        app, catalog=cat, downloader=mod_downloader, installer=mod_installer
-    )
-
-
+        app, catalog=cat, downloader=mod_downloader, installer=mod_installer)
 _GET_ROUTES: tuple[tuple[str, _RouteHandler], ...] = (
     ("/", _static_handler("index.html")), ("/favicon.ico", _static_handler("favicon.svg")),
     ("/static/{filename:.+}", _static_handler()), ("/ws", _handle_ws),
     ("/api/state", _handle_state), ("/api/doctor", _handle_doctor),
-    ("/api/profiles", _handle_profiles), ("/api/recorder/export", _handle_recorder_export),
-)
+    ("/api/profiles", _handle_profiles), ("/api/recorder/export", _handle_recorder_export))
 _POST_ROUTES: tuple[tuple[str, _RouteHandler], ...] = (
     ("/api/profiles/select", _handle_profile_select), ("/api/profiles/save", _handle_profile_save),
     ("/api/triggers", _handle_trigger_apply), ("/api/output", _handle_output_apply),
@@ -676,10 +670,7 @@ _POST_ROUTES: tuple[tuple[str, _RouteHandler], ...] = (
     ("/api/recorder/replay", _handle_recorder_replay),
     ("/api/recorder/import", _handle_recorder_import),
     ("/api/dsx/test", _handle_dsx_test), ("/api/mock/input", _handle_mock_input),
-    ("/api/shutdown", _handle_shutdown),
-)
-
-
+    ("/api/shutdown", _handle_shutdown))
 def create_web_app(
     engine: _eng.DualSenseWorkbenchEngine, dsx_server: dsx_udp.DsxUdpServer | None = None, *,
     mod_catalog: catalog.ModCatalog | None = None,
@@ -712,7 +703,6 @@ def create_web_app(
     routes_fw3.register_fw3_routes(app)
     _wire_catalog_services(
         app, engine, mod_catalog=mod_catalog, mod_downloader=mod_downloader,
-        mod_installer=mod_installer, catalog_manager=catalog_manager,
-    )
+        mod_installer=mod_installer, catalog_manager=catalog_manager)
     routes_easy.register_easy_routes(app)
     return app

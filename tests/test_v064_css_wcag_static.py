@@ -80,7 +80,7 @@ def test_v064_css_vendor_split_braces_cascade_and_dead_ids() -> None:
     assert "top: 4.55rem;" in styles_css
     assert "align-items: start;" in styles_css and "align-items: start;" in easy_css
     assert "container-name: feel-card;" in easy_css
-    assert "@container feel-card (max-width: 489px)" in easy_css
+    assert "@container feel-card (max-width: 550px)" in easy_css
     assert "grid-template-columns: repeat(5, minmax(0, 1fr));" in easy_css
     assert ":has(> details[open])" in easy_css
     assert "@media (prefers-contrast: more)" in ui_polish_css
@@ -215,7 +215,7 @@ def test_v064_frozen_html_dom_contract_and_script_order() -> None:
     assert '<span id="app-version-chip" class="badge badge-info">v0.6.4</span>' in index_html
     assert "v0.6.3" not in index_html
     assert "57+ Игр" not in index_html
-    assert "87 Игр" in index_html and "27 Модов" in index_html
+    assert "USB-C &amp; BT · Auto-Yield · Haptics &amp; Mod Hub" in index_html
     assert ":20778" in index_html
     assert '<option value="dsu">DSU Motion</option>' in index_html
     assert '<label class="field-wide">Поиск модов' in index_html

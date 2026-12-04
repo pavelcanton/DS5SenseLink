@@ -35,6 +35,7 @@
     SCAN_DIR_NOT_FOUND: "Папка не найдена на диске. Проверьте путь или подключите внешний накопитель.",
     HARDWARE_CONNECTED: "Подключён реальный DualSense — режим Mock-симулятора недоступен при активном контроллере.",
     MOCK_MODE_CONFLICT: "Подключён реальный DualSense — действие Mock-симулятора недоступно при активном контроллере.",
+    HARDWARE_REQUIRED: "Выбранный аппаратный аудиовыход (USB 4-ch) требует подключённый DualSense по USB-C и недоступен в демо-режиме Mock — подключите контроллер или выберите режим Auto/Mock.",
     SINK_UNAVAILABLE_IN_MOCK: "Выбранный аппаратный аудиовыход (USB 4-ch) недоступен в демо-режиме Mock — подключите DualSense по USB-C или выберите режим Mock/Auto.",
     MOCK_ONLY: "Действие доступно только в режиме Mock-симулятора.",
     UNSUPPORTED_ACTION: "Запрошенное действие не входит в безопасный список System Doctor.",
@@ -65,6 +66,10 @@
     manual_pause: "Мост поставлен на паузу вручную — снимите паузу для проверки.",
     dock_sleep: "DualSense находится на зарядной станции (режим сна).",
     r2_pulled: "Отпустите курок R2 — режим применится сразу после отпускания.",
+    r2_pressed: "Отпустите курок R2 — настройка применится сразу после отпускания.",
+    r2_deferred: "Курок R2 был нажат — новый режим применится автоматически, как только вы отпустите курок.",
+    hid_rumble_fallback: "USB 4-ch аудио недоступно — отправлен безопасный виброимпульс по HID.",
+    unavailable: "Функция сейчас недоступна в текущем режиме подключения.",
     native: "уступка игре с родным DualSense (USB)",
     native_usb: "уступка игре с родным DualSense (USB)",
     direct_hid_mod: "уступка прямому DualSense-моду (Direct-HID)",
@@ -130,7 +135,7 @@
     [/sha-?256|checksum|digest/i, ERROR_CODE_RU.SHA256_MISMATCH],
     [/zip-?slip|symlink|invalid zip|bad zip/i, ERROR_CODE_RU.INVALID_ZIP],
     [/not staged|no staged/i, ERROR_CODE_RU.MOD_NOT_STAGED],
-    [/unavailable in mock/i, ERROR_CODE_RU.SINK_UNAVAILABLE_IN_MOCK],
+    [/unavailable in mock/i, ERROR_CODE_RU.HARDWARE_REQUIRED],
     [/only active in --mock|only available in mock|mock.*only/i, ERROR_CODE_RU.MOCK_ONLY],
     [/real hardware|hardware.*connected|mock transport/i, ERROR_CODE_RU.MOCK_MODE_CONFLICT],
     [/unsafe url|non-allowlisted|must target api\.github\.com/i, ERROR_CODE_RU.UNSAFE_URL],
@@ -148,6 +153,8 @@
     insufficient_data: "Недостаточно данных (< 50 кадров)",
     excellent: "Отлично",
     good: "Хорошо",
+    warn: "Есть замечания",
+    degraded: "Требует внимания",
     fair: "Удовлетворительно",
     poor: "Требует внимания",
   };
@@ -174,6 +181,7 @@
 
   const GENERIC_ERROR_CODES = new Set([
     "VALIDATION_ERROR", "BAD_REQUEST", "NOT_FOUND", "CONFLICT", "FORBIDDEN",
+    "INTERNAL_ERROR", "UPSTREAM_ERROR", "SERVICE_UNAVAILABLE", "UPSTREAM_TIMEOUT",
   ]);
 
   function translateError(errOrMsg, errorCode = "") {
@@ -250,7 +258,11 @@
 
   function formatGradeBadge(grade) {
     const g = String(grade || "").trim().toLowerCase();
-    const cls = g === "excellent" || g === "good" ? "badge-ok" : g === "fair" ? "badge-warn" : g === "poor" ? "badge-error" : "badge-info";
+    const cls = g === "excellent" || g === "good"
+      ? "badge-ok"
+      : (g === "warn" || g === "fair"
+        ? "badge-warn"
+        : (g === "degraded" || g === "poor" ? "badge-error" : "badge-info"));
     return { text: formatGrade(g), cls };
   }
 

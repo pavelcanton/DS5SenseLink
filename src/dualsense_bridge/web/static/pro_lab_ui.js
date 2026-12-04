@@ -1,6 +1,5 @@
 /* DualSense Bridge — FW3 Pro Lab UI: T3 Multi-Pad, F7 Process Loopback, T2 DSP, T4 Detents, F8 Wiretap (Strict CSP) */
 "use strict";
-
 (function () {
   const $ = (id) => document.getElementById(id);
   const SLOT_DEFAULT_LEDS = [0x04, 0x0a, 0x15, 0x1b];
@@ -13,33 +12,27 @@
   const BT_WARN_FALLBACK = "Несколько Bluetooth DualSense делят полосу BT 0x32 (3 кГц): возможны задержки и потери пакетов. Предпочитайте USB-C или оставьте BT-хаптику на P1.";
   const WT_EMPTY_OFF = "Событий нет. Включите F8-Wiretap для записи арбитража, HID-Diff и DSX UDP.";
   const WT_EMPTY_ON = "Событий по выбранному фильтру пока нет.";
-
   const makeGuard = () => ({ dirty: false, editGen: 0, inFlight: 0, last: null });
   const mpGuard = makeGuard(), plGuard = makeGuard(), t2Guard = makeGuard(), detGuard = makeGuard(), wtToggleGuard = makeGuard(), adsGuard = makeGuard();
   let mpActiveSlot = 0, mpSlotNodes = [], lastProfilesKey = "", pendingProfiles = null;
   let plSupported = false, plLastProcesses = [], pendingProcState = null;
   let wtEnabled = false, wtBufferedCount = 0, wtLatestSeq = 0, wtLastFetchedSeq = -1, wtLastFetchedChannel = "all";
   let wtFetchInFlight = false, wtFetchPending = false, wtFetchGen = 0, wtErrCount = 0, wtLastFetchAt = 0, wtCooldownTimer = null;
-
   const unwrap = (res, key) => (res && typeof res === "object" && key in res ? res[key] : res);
   const isValidNum = (v) => typeof v === "number" ? Number.isFinite(v) : (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)));
   const intOr = (v, def = 0) => (isValidNum(v) ? Math.round(Number(v)) : def);
   const slotObj = (slots, idx) => slots.find((s) => s && typeof s === "object" && isValidNum(s.slot_id) && Math.round(Number(s.slot_id)) === idx) || null;
   const setBadge = (id, text, cls) => { const n = $(id); window.DSB.setText(n, text); window.DSB.setClass(n, cls); };
-
   function el(tag, props = {}, children = []) {
     const node = document.createElement(tag);
     Object.entries(props).forEach(([k, v]) => {
-      if (k === "className") node.className = v;
-      else if (k === "textContent") node.textContent = v;
+      if (k === "className") node.className = v; else if (k === "textContent") node.textContent = v;
       else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") node.setAttribute(k, String(v));
-    });
-    children.forEach((c) => { if (c !== null && c !== undefined) node.append(c); });
+    }); children.forEach((c) => { if (c !== null && c !== undefined) node.append(c); });
     return node;
   }
   function makeSelect(id, options, extraProps = {}) {
-    const sel = el("select", { id, ...extraProps });
-    options.forEach(([v, t]) => sel.append(el("option", { value: v, textContent: t })));
+    const sel = el("select", { id, ...extraProps }); options.forEach(([v, t]) => sel.append(el("option", { value: v, textContent: t })));
     return sel;
   }
   function makeSlider(id, lblId, title, min, max, value, step = "1") {
@@ -54,68 +47,53 @@
     if (sel && !Array.from(sel.options).some((o) => o.value === strVal)) sel.append(el("option", { value: strVal, textContent: label || strVal }));
   };
   function syncFieldValue(id, val, lblId = null, active = null, customLabel = null) {
-    const node = $(id);
-    if (!node || active === node || val === undefined || val === null) return;
-    const strVal = String(val);
-    if (node.tagName === "SELECT") ensureOption(node, strVal, customLabel || strVal);
-    if (node.value !== strVal) node.value = strVal;
-    if (lblId) window.DSB.setText($(lblId), node.value);
+    const node = $(id); if (!node || active === node || val === undefined || val === null) return;
+    const strVal = String(val); if (node.tagName === "SELECT") ensureOption(node, strVal, customLabel || strVal);
+    if (node.value !== strVal) node.value = strVal; if (lblId) window.DSB.setText($(lblId), node.value);
     if (node.type === "range" && typeof window.DSB.syncRangeFill === "function") window.DSB.syncRangeFill(node);
   }
   const syncCheckbox = (id, val, active = null) => { const n = $(id); if (n && active !== n && typeof val === "boolean" && n.checked !== val) n.checked = val; };
   const wireDirty = (nodes, guard) => { const m = () => { guard.dirty = true; guard.editGen += 1; }; nodes.filter(Boolean).forEach((n) => { n.addEventListener("input", m); n.addEventListener("change", m); }); };
   const cardHead = (title, right) => el("div", { className: "card-header" }, [el("h2", { textContent: title }), Array.isArray(right) ? el("div", { className: "header-actions" }, right) : right]);
   const mBox = (lbl, valEl) => el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: lbl }), valEl]);
-
   async function guardedPost(guard, url, payload, onApply, getFallback, okMsg) {
     const gen = guard.editGen; guard.inFlight += 1; let res = null;
-    try {
-      res = await window.DSB.apiJson(url, "POST", payload);
+    try { res = await window.DSB.apiJson(url, "POST", payload);
       if (guard.editGen === gen) guard.dirty = false;
     } catch (err) {
-      if (guard.editGen === gen) guard.dirty = false;
-      guard.inFlight = Math.max(0, guard.inFlight - 1);
-      const fb = guard.last || getFallback();
-      if (guard.inFlight === 0 && guard.editGen === gen && fb) onApply(fb, true);
+      if (guard.editGen === gen) guard.dirty = false; guard.inFlight = Math.max(0, guard.inFlight - 1);
+      const fb = guard.last || getFallback(); if (guard.inFlight === 0 && guard.editGen === gen && fb) onApply(fb, true);
       throw err;
     }
-    guard.inFlight = Math.max(0, guard.inFlight - 1);
-    onApply(res, guard.inFlight === 0 && guard.editGen === gen);
-    if (okMsg) window.DSB.showAlert(okMsg);
+    guard.inFlight = Math.max(0, guard.inFlight - 1); if (guard.editGen !== gen) return res;
+    onApply(res, guard.inFlight === 0); if (okMsg) window.DSB.showAlert(okMsg);
     return res;
   }
-
   // --- T3: MULTI-CONTROLLER SLOT DECK (P1-P4) ---
   const formatSlotMode = (s) => (!s || !s.connected ? "Свободен" : ((m) => (m === "usb" ? "USB" : (m === "bluetooth" || m === "bt") ? "BT" : m === "mock" ? "Mock" : (m ? m.toUpperCase() : "USB")))(String(s.connection_mode || "").toLowerCase()));
   const formatSlotBattery = (s) => (!s || !s.connected || s.battery_status === "unknown" || !isValidNum(s.battery_percent) ? "—" : `${Math.max(0, Math.min(100, Math.round(Number(s.battery_percent))))}%${s.battery_status === "charging" ? " ⚡" : ""}`);
   function populateProfileOptions(rawList) {
-    const sel = $("fw3-mp-profile"), list = unwrap(rawList, "profiles");
-    if (!sel || !Array.isArray(list) || !list.length) return;
+    const sel = $("fw3-mp-profile"), list = unwrap(rawList, "profiles"); if (!sel || !Array.isArray(list) || !list.length) return;
     const key = list.map((p) => (typeof p === "string" ? p : `${(p && p.id) || ""}:${(p && p.name) || ""}`)).join("|");
     if (key === lastProfilesKey) return;
     if (document.activeElement === sel) { pendingProfiles = list; return; }
     pendingProfiles = null; lastProfilesKey = key;
-    const prev = sel.value;
-    sel.replaceChildren();
+    const prev = sel.value; sel.replaceChildren();
     list.forEach((p) => {
       const id = typeof p === "string" ? p : String((p && p.id) || "");
       if (id) sel.append(el("option", { value: id, textContent: (typeof p === "object" && p && p.name) ? `${p.name} (${id})` : id }));
-    });
-    if (!sel.options.length) ensureOption(sel, "default", "По умолчанию (default)");
+    }); if (!sel.options.length) ensureOption(sel, "default", "По умолчанию (default)");
     const curSlot = slotObj((mpGuard.last && Array.isArray(mpGuard.last.slots)) ? mpGuard.last.slots : [], mpActiveSlot);
-    const targetVal = mpGuard.dirty && prev ? prev : ((curSlot && curSlot.profile_id) || prev || "default");
-    ensureOption(sel, targetVal, targetVal);
+    const targetVal = mpGuard.dirty && prev ? prev : ((curSlot && curSlot.profile_id) || prev || "default"); ensureOption(sel, targetVal, targetVal);
     sel.value = targetVal;
   }
   function renderMultiPad(raw, forceSync = false) {
-    const rawSt = unwrap(raw, "multi_pad");
-    if (!rawSt || typeof rawSt !== "object") return;
+    const rawSt = unwrap(raw, "multi_pad"); if (!rawSt || typeof rawSt !== "object") return;
     const isStandby = typeof window.DSB.isProStandbyNoHw === "function" && window.DSB.isProStandbyNoHw(window.DSB.lastSnapshot);
     const st = (isStandby && typeof window.DSB.maskStandbySnapshot === "function") ? window.DSB.maskStandbySnapshot({ multi_pad: rawSt }).multi_pad : rawSt;
     mpGuard.last = st;
     const maxSlots = Math.max(1, Math.min(4, intOr(st.max_slots, 4))), freezeActive = !forceSync && mpGuard.inFlight > 0;
-    const activeSlot = freezeActive ? mpActiveSlot : Math.max(0, Math.min(maxSlots - 1, intOr(st.active_slot, 0)));
-    mpActiveSlot = activeSlot;
+    const activeSlot = freezeActive ? mpActiveSlot : Math.max(0, Math.min(maxSlots - 1, intOr(st.active_slot, 0))); mpActiveSlot = activeSlot;
     const slots = Array.isArray(st.slots) ? st.slots : [];
     const connCount = isValidNum(st.connected_count) ? Math.round(Number(st.connected_count)) : slots.filter((s) => s && s.connected).length;
     setBadge("fw3-mp-conn-badge", `Подключено: ${connCount}/${maxSlots}`, connCount > 0 ? "badge badge-ok" : "badge badge-info");
@@ -124,10 +102,8 @@
     if (warnEl) { const sw = st.bt_bandwidth_warning === true; warnEl.classList.toggle("hidden", !sw); window.DSB.setText(warnEl, sw ? (st.bt_bandwidth_advisory || BT_WARN_FALLBACK) : ""); }
     mpSlotNodes.forEach((ui, idx) => {
       const slot = slotObj(slots, idx), connected = Boolean(slot && slot.connected), isActive = idx === activeSlot;
-      if (!freezeActive) {
-        window.DSB.setAttr(ui.btn, "data-state", isActive ? "active" : (connected ? "connected" : "empty"));
-        window.DSB.setAttr(ui.btn, "aria-pressed", isActive ? "true" : "false");
-        ui.activeTag.classList.toggle("hidden", !isActive);
+      if (!freezeActive) { window.DSB.setAttr(ui.btn, "data-state", isActive ? "active" : (connected ? "connected" : "empty"));
+        window.DSB.setAttr(ui.btn, "aria-pressed", isActive ? "true" : "false"); ui.activeTag.classList.toggle("hidden", !isActive);
       } else if (!isActive) window.DSB.setAttr(ui.btn, "data-state", connected ? "connected" : "empty");
       window.DSB.setText(ui.modeEl, formatSlotMode(slot)); window.DSB.setText(ui.batEl, formatSlotBattery(slot));
       const mask = intOr(slot && slot.player_led_mask, SLOT_DEFAULT_LEDS[idx]);
@@ -135,13 +111,11 @@
       window.DSB.setText(ui.profEl, `Профиль: ${(slot && slot.profile_id) || "default"}`);
       const errTxt = slot && typeof slot.last_error === "string" ? slot.last_error.trim() : "";
       window.DSB.setText(ui.errEl, errTxt); ui.errEl.classList.toggle("hidden", !errTxt);
-    });
-    if (!forceSync && (mpGuard.dirty || mpGuard.inFlight > 0)) return;
+    }); if (!forceSync && (mpGuard.dirty || mpGuard.inFlight > 0)) return;
     const activeObj = slotObj(slots, activeSlot), activeProf = (activeObj && activeObj.profile_id) || "default";
     syncFieldValue("fw3-mp-profile", activeProf, null, forceSync ? null : document.activeElement, activeProf);
   }
-  function buildMultiPadCard() {
-    mpSlotNodes = [];
+  function buildMultiPadCard() { mpSlotNodes = [];
     const btnScan = el("button", { id: "btn-fw3-mp-scan", type: "button", className: "btn btn-secondary btn-xs", textContent: "Обновить слоты" });
     const selProfile = makeSelect("fw3-mp-profile", [["default", "По умолчанию (default)"]]);
     const btnApplyProf = el("button", { id: "btn-fw3-mp-apply-profile", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить профиль" });
@@ -156,12 +130,10 @@
         el("span", { className: "fw3-slot-head" }, [el("strong", { textContent: `P${i + 1}` }), modeEl, batEl]),
         el("span", { className: "fw3-slot-sub" }, [el("span", { className: "fw3-pled-row", "aria-hidden": "true" }, dots), activeTag]), profEl, errEl,
       ]);
-      btn.addEventListener("click", window.DSB.safeButtonAction(btn, () => {
-        mpGuard.editGen += 1;
+      btn.addEventListener("click", window.DSB.safeButtonAction(btn, () => { mpGuard.editGen += 1;
         return guardedPost(mpGuard, "/api/controllers/active-slot", { slot_id: i }, renderMultiPad,
           () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.multi_pad, `Активный слот переключён на P${i + 1}.`);
-      }));
-      mpSlotNodes.push({ btn, modeEl, batEl, dots, activeTag, profEl, errEl });
+      })); mpSlotNodes.push({ btn, modeEl, batEl, dots, activeTag, profEl, errEl });
       slotGrid.append(btn);
     }
     wireDirty([selProfile], mpGuard);
@@ -187,7 +159,6 @@
       el("div", { className: "btn-row wrap" }, [btnApplyProf]),
     ]);
   }
-
   // --- F7 PROCESS LOOPBACK + T2 TRANSIENT / CENTER-DUCK DSP ---
   function populateProcessOptions(rawProcs, preferredPid = undefined, preferredExe = "") {
     const sel = $("fw3-pl-proc"), procs = unwrap(rawProcs, "processes");
@@ -318,7 +289,6 @@
       el("hr", { className: "divider" }), el("h3", { textContent: "T2: Транзиенты и Center-Duck DSP" }), t2Grid, el("div", { className: "btn-row wrap" }, [btnT2Save]),
     ]);
   }
-
   // --- T4: TRIGGER-SYNC VCM MICRO-DETENTS ---
   function renderDetents(raw, forceSync = false) {
     const st = unwrap(raw, "trigger_detents");
@@ -339,11 +309,7 @@
     const chkEnabled = el("input", { id: "fw3-det-enabled", type: "checkbox" }), selPreset = makeSelect("fw3-det-preset", DETENT_PRESETS);
     const chkRelease = el("input", { id: "fw3-det-release", type: "checkbox" });
     const chkAds = el("input", { id: "fw3-ads-enabled", type: "checkbox" });
-    chkAds.addEventListener("change", async () => {
-      const desired = Boolean(chkAds.checked); adsGuard.inFlight += 1;
-      try { const res = await window.DSB.apiJson("/api/triggers/reactive", "POST", { enabled: desired }); const rt = unwrap(res, "reactive_triggers"); if (rt && typeof rt.enabled === "boolean") chkAds.checked = rt.enabled; window.DSB.showAlert(`ADS L2→R2 ${chkAds.checked ? "включён" : "выключен"}.`); }
-      catch (err) { chkAds.checked = !desired; window.DSB.showAlert(err.message || String(err), "error"); } finally { adsGuard.inFlight = Math.max(0, adsGuard.inFlight - 1); }
-    });
+    wireAdsToggle(chkAds);
     const btnSave = el("button", { id: "btn-fw3-det-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить Detents" });
     const grid = el("div", { className: "form-grid" }, [
       el("label", { for: "fw3-det-enabled", className: "checkbox-row field-wide" }, [chkEnabled, el("span", { textContent: "Включить VCM микро-щелчки триггеров (Opt-in)" })]),
@@ -377,9 +343,8 @@
       ]),
     ]);
   }
-
   // --- F8-WIRETAP: LIVE ARBITRATION / HID-DIFF / DSX-PACKET INSPECTOR ---
-  const isDsxTabVisible = () => { const t = $("tab-dsx"); return Boolean(t && !t.hidden); };
+  const isDsxTabVisible = () => { const t = $("tab-dsx"); return !t || !t.hidden; };
   const wtCh = () => ($("fw3-wt-channel") && $("fw3-wt-channel").value) || "all";
   function renderWiretapEvents(events) {
     const box = $("fw3-wt-log");
@@ -426,7 +391,7 @@
       const evList = unwrap(res, "events");
       renderWiretapEvents(Array.isArray(evList) ? evList : []);
     } catch (err) {
-      if (myGen === wtFetchGen) { wtErrCount = Math.min(6, wtErrCount + 1); wtLastFetchedSeq = startedSeq; wtLastFetchedChannel = ch; }
+      if (myGen === wtFetchGen) { wtErrCount = Math.min(6, wtErrCount + 1); }
       throw err;
     } finally {
       wtFetchInFlight = false;
@@ -437,7 +402,7 @@
         const stale = wtEnabled && isDsxTabVisible() && (wtLatestSeq !== wtLastFetchedSeq || chChanged);
         if (succeeded && stale) scheduleWiretapFetch(false);
         else if (succeeded && hadPending && chChanged && isDsxTabVisible() && (wtEnabled || wtBufferedCount > 0)) fetchWiretapEvents().catch(() => {});
-        else if (!succeeded && wtLatestSeq !== startedSeq && wtEnabled && isDsxTabVisible()) scheduleWiretapFetch(false);
+        else if (!succeeded && wtEnabled && isDsxTabVisible()) scheduleWiretapFetch(false);
       }
     }
   }
@@ -457,7 +422,7 @@
     const st = unwrap(raw, "wiretap");
     if (!st || typeof st !== "object") return;
     wtToggleGuard.last = st; wtEnabled = Boolean(st.enabled);
-    const buf = intOr(st.buffered_count, 0), seq = intOr(st.latest_seq, 0);
+    const buf = intOr(st.buffered_count ?? st.captured_count, 0), seq = intOr(st.latest_seq ?? st.seq, 0);
     wtBufferedCount = buf; wtLatestSeq = seq;
     window.DSB.setText($("fw3-wt-buf"), buf); window.DSB.setText($("fw3-wt-seq"), seq); window.DSB.setText($("fw3-wt-drop"), intOr(st.dropped_total, 0));
     if (forceSync || wtToggleGuard.inFlight === 0) syncCheckbox("fw3-wt-enabled", wtEnabled, forceSync ? null : document.activeElement);
@@ -516,7 +481,26 @@
       ]),
     ]);
   }
-
+  function wireAdsToggle(chkAds) {
+    if (!chkAds) return;
+    chkAds.addEventListener("change", async () => {
+      const desired = Boolean(chkAds.checked);
+      const gen = ++adsGuard.editGen;
+      adsGuard.inFlight += 1;
+      try {
+        const res = await window.DSB.apiJson("/api/triggers/reactive", "POST", { enabled: desired });
+        if (adsGuard.editGen !== gen) return;
+        const rt = unwrap(res, "reactive_triggers");
+        if (rt && typeof rt.enabled === "boolean") chkAds.checked = rt.enabled;
+        window.DSB.showAlert(`ADS L2→R2 ${chkAds.checked ? "включён" : "выключен"}.`);
+      } catch (err) {
+        if (adsGuard.editGen === gen) chkAds.checked = !desired;
+        window.DSB.showAlert(err.message || String(err), "error");
+      } finally {
+        adsGuard.inFlight = Math.max(0, adsGuard.inFlight - 1);
+      }
+    });
+  }
   function handleSnapshot(evt) {
     const snap = evt && evt.detail;
     if (!snap) return;
@@ -528,8 +512,12 @@
     if (snap.reactive_triggers && adsGuard.inFlight === 0) syncCheckbox("fw3-ads-enabled", snap.reactive_triggers.enabled === true, document.activeElement);
     if (snap.wiretap) renderWiretapStatus(snap.wiretap);
   }
+  window.DSB_PRO_LAB = {
+    update: (snap) => handleSnapshot({ detail: snap }),
+    guardedPost,
+  };
   const mountCard = (hostId, cardId, card) => { const h = $(hostId); if (!h) return; const ex = $(cardId); if (ex) ex.replaceWith(card); else h.append(card); };
-  window.addEventListener("DOMContentLoaded", () => {
+  function bootProLab() {
     if (!window.DSB) return;
     const prevKeepDisabled = window.DSB.shouldKeepDisabled;
     window.DSB.shouldKeepDisabled = (btn) => Boolean((typeof prevKeepDisabled === "function" && prevKeepDisabled(btn)) || (btn && btn.id === "btn-fw3-pl-apply" && !plSupported));
@@ -540,20 +528,26 @@
       if (!row) { row = el("div", { id: "fw3-audio-row", className: "grid-2 mt-1" }); audioTab.append(row); }
       row.replaceChildren(buildProcAndT2Card(), buildDetentsCard());
       if (typeof window.DSB.syncAllRangeFills === "function") window.DSB.syncAllRangeFills(row);
+    } else {
+      wireAdsToggle($("rt-ads-enabled"));
     }
     mountCard("tab-dsx", "fw3-wiretap-card", buildWiretapCard());
-    if (Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) populateProfileOptions(window.DSB.profiles);
-    else (typeof window.DSB.getProfilesCached === "function" ? window.DSB.getProfilesCached() : window.DSB.apiJson("/api/profiles")).then((d) => populateProfileOptions(d)).catch(() => {});
-    window.DSB.apiJson("/api/controllers").then((res) => { if (window.DSB.lastSnapshot && !mpGuard.last && mpGuard.editGen === 0 && mpGuard.inFlight === 0) renderMultiPad(res, true); }).catch(() => {});
-    window.DSB.apiJson("/api/audio/processes").then((res) => {
-      const pl = res && typeof res === "object" ? res.process_loopback : null;
-      populateProcessOptions(res, pl && typeof pl === "object" && "target_pid" in pl ? pl.target_pid : undefined, (pl && pl.target_exe) || "");
-      if (pl && !plGuard.last && plGuard.editGen === 0 && plGuard.inFlight === 0) renderProcessLoopback(pl, true);
-    }).catch(() => {});
-    window.DSB.apiJson("/api/trigger-detents").then((res) => { if (!detGuard.last && detGuard.editGen === 0 && detGuard.inFlight === 0) renderDetents(res, true); }).catch(() => {});
+    if (audioTab || $("tab-overview") || $("tab-dsx")) {
+      if (Array.isArray(window.DSB.profiles) && window.DSB.profiles.length) populateProfileOptions(window.DSB.profiles);
+      else (typeof window.DSB.getProfilesCached === "function" ? window.DSB.getProfilesCached() : window.DSB.apiJson("/api/profiles")).then((d) => populateProfileOptions(d)).catch(() => {});
+      window.DSB.apiJson("/api/controllers").then((res) => { if (window.DSB.lastSnapshot && !mpGuard.last && mpGuard.editGen === 0 && mpGuard.inFlight === 0) renderMultiPad(res, true); }).catch(() => {});
+      window.DSB.apiJson("/api/audio/processes").then((res) => {
+        const pl = res && typeof res === "object" ? res.process_loopback : null;
+        populateProcessOptions(res, pl && typeof pl === "object" && "target_pid" in pl ? pl.target_pid : undefined, (pl && pl.target_exe) || "");
+        if (pl && !plGuard.last && plGuard.editGen === 0 && plGuard.inFlight === 0) renderProcessLoopback(pl, true);
+      }).catch(() => {});
+      window.DSB.apiJson("/api/trigger-detents").then((res) => { if (!detGuard.last && detGuard.editGen === 0 && detGuard.inFlight === 0) renderDetents(res, true); }).catch(() => {});
+    }
     window.addEventListener("dsb:profiles-loaded", (evt) => populateProfileOptions((evt && evt.detail) || window.DSB.profiles));
     window.addEventListener("dsb:tab-change", (evt) => { if (evt && evt.detail && evt.detail.tab === "dsx") scheduleWiretapFetch(false); });
     window.addEventListener("dsb:snapshot", handleSnapshot);
     if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
-  });
+  }
+  if (document.readyState === "loading") window.addEventListener("DOMContentLoaded", bootProLab);
+  else bootProLab();
 })();

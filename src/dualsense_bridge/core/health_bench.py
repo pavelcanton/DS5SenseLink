@@ -470,6 +470,21 @@ class ControllerHealthBench:
                 self._metrics_cache = (sample_count, reset_gen, res)
         return _copy_metrics_dict(res)
 
+    def evaluate_summary(
+        self,
+        *,
+        connection_mode: ConnectionMode = "usb",
+        calibration: ImuCalibration | None = None,
+    ) -> tuple[dict[str, Any], HealthGrade, list[str]]:
+        """Return (metrics, grade, scrubbed_advice) for live Health Lab summary."""
+        mode: ConnectionMode = (
+            connection_mode if connection_mode in _VALID_CONNECTION_MODES else "usb"
+        )
+        metrics = self.get_metrics()
+        grade, advice = _evaluate_health_grade_and_advice(metrics, mode, calibration)
+        scrubbed = [_scrub_passport_text(item, max_len=240) for item in advice]
+        return metrics, grade, scrubbed
+
     def export_passport(
         self, *, device_model: str, connection_mode: ConnectionMode, firmware_hex: str,
         calibration: ImuCalibration | None, battery_percent: int, battery_status: str,

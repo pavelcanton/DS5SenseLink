@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import Sequence
 from typing import Annotated, Any
 
 from aiohttp import web
@@ -52,7 +53,9 @@ def _running_dsx_port(app: web.Application) -> int | None:
     return dsx.bound_port if isinstance(dsx, DsxUdpServer) and dsx.is_running else None
 
 
-def _build_support_bundle_sync(engine: Any, own_port: int | None) -> dict[str, object]:
+def _build_support_bundle_sync(
+    engine: Any, own_port: int | None, *, catalog_games: Sequence[Any] | None = None
+) -> dict[str, object]:
     snap = engine.get_snapshot()
     arb = snap.get("arbitration", {}) if isinstance(snap, dict) else {}
     inp = snap.get("input", {}) if isinstance(snap, dict) else {}
@@ -78,7 +81,10 @@ def _build_support_bundle_sync(engine: Any, own_port: int | None) -> dict[str, o
         "yield_active": bool(arb.get("yield_active", False)) if isinstance(arb, dict) else False,
         "pro_settings": snapshot_engine_pro_settings(engine),
     }
-    report = run_diagnostics(own_dsx_port=own_port)
+    dongle_tel = getattr(engine, "dongle_telemetry", None)
+    report = run_diagnostics(
+        own_dsx_port=own_port, catalog_games=catalog_games, dongle_telemetry=dongle_tel
+    )
     return build_support_bundle(
         report,
         app_version=__version__,
@@ -145,11 +151,16 @@ async def _handle_config_import(request: web.Request) -> web.Response:
 
 async def _handle_doctor_bundle(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
+    mgr = request.app.get(APP_CATALOG_MANAGER_KEY)
     if request.query:
         return error_response_for(ValueError("Unexpected query parameter"), status=400)
     try:
+        games = mgr.games if mgr is not None else None
         bundle = await asyncio.to_thread(
-            _build_support_bundle_sync, engine, _running_dsx_port(request.app)
+            _build_support_bundle_sync,
+            engine,
+            _running_dsx_port(request.app),
+            catalog_games=games,
         )
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)

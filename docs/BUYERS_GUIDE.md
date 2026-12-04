@@ -35,11 +35,11 @@
 ### А. Проводной режим (USB-C)
 1. Возьмите качественный **USB-C кабель длиной 2–3 метра с передачей данных** (USB 2.0/3.0 Data, не «только зарядка»).
 2. **Важно про баг прошивки Sony (USB после Bluetooth):** если перед подключением по проводу геймпад работал по Bluetooth, Windows может не увидеть 4-канальный аудиоинтерфейс VCM-хаптики. **Решение:** зажмите кнопку **PS на 10 секунд** до полного выключения геймпада, затем подключите USB-C.
-3. В нативных играх (`TLOU 1/2`, `GTA V Enhanced`, `Spider-Man`, `Cyberpunk 2077`, `Kingdom Come II`, `DOOM: The Dark Ages`) **DualSense Bridge автоматически переходит в режим `native_usb_yield`** — уступает HID и 4-кан. WASAPI самой игре, чтобы не конфликтовать с Sony PC SDK.
+3. В нативных играх (`TLOU 1/2`, `GTA V Enhanced`, `Spider-Man`, `Cyberpunk 2077`, `Kingdom Come II`, `DOOM: The Dark Ages`) **DualSense Bridge автоматически переходит в режим `native_usb_yield`** — уступает HID и 4-кан. WASAPI самой игре, чтобы не конфликтовать с Sony PC SDK. В **Red Dead Redemption 2** нативные триггеры и хаптика не встроены в ПК-версию — используйте рекомендуемый мод `OldKrab` из встроенного **Mod Hub**.
 
 ### Б. Беспроводной режим #1 (Рекомендуется): Raspberry Pi Pico 2 W + `awalol/DS5Dongle v0.8.0` (MIT)
 - **Цена:** ~$7–15 за плату Raspberry Pi Pico 2 W.
-- **Как работает:** прошивка `.uf2` (можно скачать прямо из вкладки **Mod Hub** в DualSense Bridge) делает из Pico 2 W аппаратный приёмник, который подключается к DualSense по Bluetooth, а в Windows представляется **настоящим проводным USB DualSense**!
+- **Как работает:** прошивка `.uf2` (можно скачать прямо из вкладки **Mod Hub** в DualSense Bridge; настройка адаптера v0.8.0 через веб-конфигуратор `https://ds5-0.8.awalol.eu.org`) делает из Pico 2 W аппаратный приёмник, который подключается к DualSense по Bluetooth, а в Windows представляется **настоящим проводным USB DualSense**!
 - **Ключевые плюсы:**
   - **100% нативные триггеры и 4-канальная хаптика** в TLOU 1/2, GTA V Enhanced, Returnal, KCD II и будущем GTA VI без кабеля;
   - **0 драйверов на ПК** (не нужен `usbip-win2`);

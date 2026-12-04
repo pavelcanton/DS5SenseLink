@@ -24,6 +24,36 @@
     idle: "ожидание", standby: "готов", resisting: "упор", vibrating: "вибрация",
     weapon_ready: "взвод", weapon_wall: "барьер", weapon_fired: "выстрел", active: "активен",
   };
+  const SOURCE_RU = {
+    DEFAULT: "По умолчанию",
+    PROFILE: "Профиль",
+    MANUAL_LAB: "Ручной режим",
+    DSX_UDP: "Мод DSX",
+    TELEMETRY: "Телеметрия",
+    AUDIO_TRIGGER: "Звук → курки",
+    AUTO_YIELD: "Авто-уступка",
+    NATIVE_USB_YIELD: "Родной DualSense",
+    DIRECT_HID_YIELD: "Прямой мод",
+  };
+  const EASY_PRESET_RU = {
+    auto: "Авто", fps: "Шутер", race: "Гонки", story: "Сюжет", eco: "Эко",
+  };
+  const MODE_RU = { usb: "USB", bluetooth: "Bluetooth", mock: "Демо" };
+  const SINK_RU = { usb_4ch: "USB 4-кан.", bt_0x32: "BT 0x32", mock: "Демо", live: "Активна" };
+
+  function localizeOverlaySource(src, lbl) {
+    if (activeLang !== "ru") {
+      return !lbl || lbl.toLowerCase() === src.toLowerCase() ? src : `${src}: ${lbl}`;
+    }
+    const lowLbl = String(lbl || "").toLowerCase();
+    if (lowLbl.startsWith("easy:")) {
+      const presetKey = lowLbl.slice(5);
+      return `Режим: ${EASY_PRESET_RU[presetKey] || presetKey}`;
+    }
+    const srcRu = SOURCE_RU[String(src || "").toUpperCase()] || src;
+    if (!lbl || lowLbl === String(src || "").toLowerCase()) return srcRu;
+    return `${srcRu}: ${lbl}`;
+  }
   const WS_BASE_BACKOFF_MS = 500;
   const WS_MAX_BACKOFF_MS = 15000;
   const TRIG_W = 320;
@@ -530,13 +560,15 @@
       if (lbFill) lbFill.setAttribute("fill", lbHex);
     }
 
-    setText($("ov-game"), arb.active_game || arb.foreground_exe || "DualSense Bridge");
+    setText($("ov-game"), arb.active_game || arb.active_game_title || arb.foreground_exe || "DualSense Bridge");
     const src = String(arb.active_source || "DEFAULT").trim() || "DEFAULT";
     const lbl = String(arb.label || "").trim();
-    setText($("ov-profile"), !lbl || lbl.toLowerCase() === src.toLowerCase() ? src : `${src}: ${lbl}`);
+    const profText = localizeOverlaySource(src, lbl);
+    setText($("ov-profile"), profText);
     const connEl = $("ov-conn");
     setAttr(connEl, "data-conn", connTag);
-    setText(connEl, connected ? (arb.yield_active ? `${txt("yield")} (${mode})` : mode) : txt("offline"));
+    const dispMode = activeLang === "ru" ? (MODE_RU[rawMode] || mode) : mode;
+    setText(connEl, connected ? (arb.yield_active ? `${txt("yield")} (${dispMode})` : dispMode) : txt("offline"));
     setClass(
       connEl,
       connTag === "offline" || connTag === "yield"
@@ -577,7 +609,9 @@
     if (mR && mR.value !== vcmR) mR.value = vcmR;
     setText($("ov-vcm-l-val"), vcmL.toFixed(2));
     setText($("ov-vcm-r-val"), vcmR.toFixed(2));
-    setText($("ov-hap-mode"), !connected ? txt("idle") : (live.running ? (live.paused ? txt("paused") : String(live.sink_mode || "LIVE").toUpperCase()) : txt("idle")));
+    const rawSink = String(live.sink_mode || "live").toLowerCase();
+    const dispSink = activeLang === "ru" ? (SINK_RU[rawSink] || rawSink.toUpperCase()) : rawSink.toUpperCase();
+    setText($("ov-hap-mode"), !connected ? txt("idle") : (live.running ? (live.paused ? txt("paused") : dispSink) : txt("idle")));
 
     const gyro = connected && Array.isArray(inp.gyro)
       ? inp.gyro.slice(0, 3).map((n) => Math.round(safeNum(n, 0)))
@@ -609,8 +643,15 @@
   }
 
   function scheduleReconnect() {
-    if (reconnectTimer !== null) return;
     wsOpen = false;
+    if (isOverlayPaused()) {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      return;
+    }
+    if (reconnectTimer !== null) return;
     const delay = computeBackoffMs(reconnectAttempt);
     reconnectAttempt += 1;
     if (document.documentElement) setAttr(document.documentElement, "data-ov-offline", "1");
@@ -620,7 +661,7 @@
     setClass($("ov-conn"), "hud-pill pill-warn");
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      connectWs();
+      if (!isOverlayPaused()) connectWs();
     }, delay);
   }
 
@@ -629,6 +670,7 @@
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (isOverlayPaused()) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     let sock;
@@ -639,7 +681,7 @@
       return;
     }
     ws = sock;
-    sock.addEventListener("open", () => {
+    const onOpen = () => {
       if (ws !== sock) return;
       const isReconnect = hasConnectedOnce;
       hasConnectedOnce = true;
@@ -647,8 +689,8 @@
       reconnectAttempt = 0;
       setClass($("ov-ws-dot"), "ws-dot dot-offline");
       if (isReconnect) fetchInitialState();
-    });
-    sock.addEventListener("message", (evt) => {
+    };
+    const onMsg = (evt) => {
       if (ws !== sock) return;
       try {
         const msg = JSON.parse(evt.data);
@@ -659,25 +701,45 @@
       } catch (_err) {
         // ignore ping/pong text
       }
-    });
-    sock.addEventListener("close", () => {
+    };
+    const onClose = () => {
       if (ws !== sock) return;
       ws = null;
       wsOpen = false;
       scheduleReconnect();
-    });
+    };
+    if (typeof sock.addEventListener === "function") {
+      sock.addEventListener("open", onOpen);
+      sock.addEventListener("message", onMsg);
+      sock.addEventListener("close", onClose);
+    } else {
+      sock.onopen = onOpen;
+      sock.onmessage = onMsg;
+      sock.onclose = onClose;
+    }
   }
 
   function bindVisibilityAndObsEvents() {
-    const flushIfActive = () => {
-      if (!isOverlayPaused() && latestPausedSnap) {
+    const syncPauseState = () => {
+      if (isOverlayPaused()) {
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        return;
+      }
+      if (latestPausedSnap) {
         const next = latestPausedSnap;
         latestPausedSnap = null;
         renderSnapshot(next);
       }
+      if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
+        reconnectAttempt = 0;
+        connectWs();
+      }
     };
     if (typeof document.addEventListener === "function") {
-      document.addEventListener("visibilitychange", flushIfActive);
+      document.addEventListener("visibilitychange", syncPauseState);
     }
     if (typeof window.addEventListener === "function") {
       const onObsToggle = (evt) => {
@@ -686,18 +748,23 @@
         } else if (evt && evt.detail && typeof evt.detail.active === "boolean") {
           obsVisible = evt.detail.active;
         }
-        flushIfActive();
+        syncPauseState();
       };
       window.addEventListener("obsSourceVisibleChanged", onObsToggle);
       window.addEventListener("obsSourceActiveChanged", onObsToggle);
     }
   }
 
-  window.addEventListener("DOMContentLoaded", () => {
+  const bootOverlay = () => {
     applyQueryParams();
     bindOverlayThemeMedia();
     bindVisibilityAndObsEvents();
     fetchInitialState();
     connectWs();
-  });
+  };
+  if (document.readyState === "loading") {
+    window.addEventListener("DOMContentLoaded", bootOverlay);
+  } else {
+    bootOverlay();
+  }
 })();

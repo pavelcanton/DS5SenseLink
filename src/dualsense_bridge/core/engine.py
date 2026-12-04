@@ -47,12 +47,10 @@ ProfileConfigModel = _profiles_mod.ProfileConfigModel
 _Dict: TypeAlias = dict[str, Any]
 _ResArb: TypeAlias = _profiles_mod.ResolvedArbitration
 
-
 class DualSenseWorkbenchEngine(
     _ProcessFollowEngineMixin, _tr._TriggerRulesEngineMixin, _Fw3EngineMixin, _snap._EngineAuxMixin
 ):
     """Single narrow-interface coordinator owning controller I/O, profiles, DSP, and recorder."""
-
     def __init__(
         self, transport: ControllerTransport, *, profile_dir: pathlib.Path | None = None,
         game_detector: GameDetector | None = None, os_build: int | None = None,
@@ -640,10 +638,12 @@ class DualSenseWorkbenchEngine(
     async def start_dsu(self, host: str = "127.0.0.1", port: int = 26760) -> _Dict:
         return await self._fw2.start_dsu(host=host, port=port)
     async def stop_dsu(self) -> _Dict: return await self._fw2.stop_dsu()
-    def get_snapshot(
-        self, *, now: float | None = None, _pre_resolved: _ResArb | None = None
-    ) -> _Dict:
-        """Produce a complete immutable strict-JSON-serializable state snapshot."""
+    @property
+    def dongle_telemetry(self) -> Any:
+        with self._flush_lock:
+            return getattr(self._transport, "ds5_dongle_snapshot", None)
+    def get_snapshot(self, *, now: float | None = None,
+                     _pre_resolved: _ResArb | None = None) -> _Dict:
         ts = _yield_policy.validate_now(now)
         with self._flush_lock:
             tx, inp = self._transport, self._latest_input
@@ -656,8 +656,7 @@ class DualSenseWorkbenchEngine(
             eff = _pre_resolved if _pre_resolved is not None else replace(
                 (res := self._arbiter.resolve(now=ts)),
                 command=self._apply_output_overlays(res.command, active_source=res.active_source))
-        easy_ctrl = getattr(self, "_easy_ctrl", None)
-        easy_block = easy_ctrl.get_status() if easy_ctrl is not None else None
+        easy_block = ec.get_status() if (ec := getattr(self, "_easy_ctrl", None)) else None
         return _snap.build_engine_snapshot(
             timestamp=round(time.time(), 3), cache=self._snapshot_cache, device_info=info,
             connected=conn, is_mock=is_mock, explicit_mock=self._explicit_mock, latest_input=inp,
@@ -669,11 +668,11 @@ class DualSenseWorkbenchEngine(
             hardware_deck=self._fw2.get_hardware_deck_status(),
             power_guardian=self._fw2.get_power_guardian_status(),
             led_effects=self._fw2.get_led_effects_status(), dsu=self._fw2.get_dsu_status(),
-            health_lab=self._fw2.get_health_lab_summary(),
+            health_lab=self._fw2.get_health_lab_summary(connection_mode=mode),
             process_loopback=self._fw3.get_process_loopback_status(),
             trigger_detents=self._fw3.get_trigger_detents_status(),
             wiretap=self._fw3.get_wiretap_status(), multi_pad=self._fw3.get_multi_pad_status(),
             reactive_triggers=self._reactive_triggers.get_status(), easy=easy_block,
-            ds5_dongle=(ds.to_public_dict()
-                        if (ds := getattr(tx, "ds5_dongle_snapshot", None)) is not None else None),
+            ds5_dongle=((ds := getattr(tx, "ds5_dongle_snapshot", None))
+                        and ds.to_public_dict()),
             dock_sleep_active=self._fw2.dock_sleep_active, _trusted_blocks=True)

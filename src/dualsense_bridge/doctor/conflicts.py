@@ -55,6 +55,24 @@ _MAX_VDF_DEPTH: int = 32
 _MAX_VDF_TOKENS: int = 500_000
 _DUALSENSE_MIN_HEALTHY_VOLUME: float = 0.50
 _DUALSENSE_VALID_4CH_MASKS: frozenset[int] = frozenset({0x0033, 0x0000})
+_AUDIO_ROLE_RU: dict[str, str] = {
+    "render_console": "основной вывод звука",
+    "render_comms": "вывод связи",
+    "capture_console": "основной микрофон",
+    "capture_comms": "микрофон связи",
+}
+_HAPTICS_ISSUE_RU: dict[str, str] = {
+    "channels_lt_4": "меньше 4 каналов (нужен режим Quadraphonic)",
+    "unexpected_channel_mask": "нестандартная схема каналов",
+    "muted": "звук отключён (Mute)",
+    "low_volume": "низкая громкость (< 50%)",
+}
+_STEAM_STATE_RU: dict[str, str] = {
+    "enabled_all": "включена для всех игр",
+    "enabled_without_support": "только для игр без поддержки",
+    "disabled": "отключена",
+    "unknown": "неизвестно",
+}
 
 COMPETING_HID_WARN_EXES: frozenset[str] = frozenset({
     "ds4windows.exe", "dsx.exe", "dualsensex.exe", "dualsensey.exe",
@@ -455,10 +473,11 @@ def audit_audio_default_hijack(snapshot: AudioRoutingSnapshot) -> DiagnosticItem
         for role, ep in role_map
     }
     if hijacked:
+        hijacked_ru = ", ".join(_AUDIO_ROLE_RU.get(r, r) for r in hijacked)
         return DiagnosticItem(
             code=code, title=title, level="warn",
             summary=(
-                f"DualSense выбран в Windows по умолчанию для: {', '.join(hijacked)}. "
+                f"DualSense выбран в Windows по умолчанию для: {hijacked_ru}. "
                 "Звук игр и системы может перехватываться с основных колонок/наушников."
             ),
             recommendation=(
@@ -533,11 +552,12 @@ def audit_dualsense_haptics_health(snapshot: AudioRoutingSnapshot) -> Diagnostic
         all_issues.extend(issues)
     if all_issues:
         uniq = sorted(set(all_issues))
+        issues_ru = ", ".join(_HAPTICS_ISSUE_RU.get(tok, tok) for tok in uniq)
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary=f"Найдены проблемы USB-хаптики DualSense: {', '.join(uniq)}.",
+            summary=f"Найдены проблемы USB-хаптики DualSense: {issues_ru}.",
             recommendation=(
-                "Нажмите «Починить громкость хаптики» или откройте «Параметры звука» Windows: "
+                "Нажмите «Поднять громкость DualSense» или откройте «Параметры звука» Windows: "
                 "включите звук DualSense (≥ 80%) и выберите Quadraphonic (4-кан., 0x0033)."
             ),
             details={"probe_available": True, "endpoints": rows},
@@ -623,12 +643,13 @@ def audit_steam_input_conflicts(
         global_state, _collect_steam_overrides(steam_root, frozenset(catalog)), catalog
     )
     det = {"steam_detected": True, "global_ps_support": global_state, "conflicts": conflicts}
+    state_ru = _STEAM_STATE_RU.get(global_state, global_state)
     if conflicts or global_state == "enabled_all":
         return DiagnosticItem(
             code=code, title=title, level="warn",
             summary=(
                 "Steam Input может перехватывать нативный DualSense SDK "
-                f"(глобально={global_state}, конфликтующих игр={len(conflicts)})."
+                f"(глобально: {state_ru}, конфликтующих игр: {len(conflicts)})."
             ),
             recommendation=(
                 "В Steam → Настройки → Контроллер выберите «Включить для игр без поддержки» "
@@ -638,7 +659,7 @@ def audit_steam_input_conflicts(
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
-        summary=f"Конфликтов Steam Input для нативных игр не найдено (глобально={global_state}).",
+        summary=f"Конфликтов Steam Input для нативных игр не найдено (глобально: {state_ru}).",
         details=det,
     )
 

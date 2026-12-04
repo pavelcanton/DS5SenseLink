@@ -502,6 +502,13 @@ class AutoAutomationChains:
         )
         return True
 
+    def _live_dongle_telemetry(self) -> Any:
+        tel = getattr(self._engine, "dongle_telemetry", None)
+        if tel is not None:
+            return tel
+        tx = getattr(self._engine, "_transport", None)
+        return getattr(tx, "ds5_dongle_snapshot", None)
+
     def evaluate_debounced_conflicts(
         self, *, now: float, force: bool = False, catalog_games: Sequence[Any] | None = None
     ) -> _Dict:
@@ -511,10 +518,13 @@ class AutoAutomationChains:
                 return dict(self._cached_conflicts)
             self._last_conflict_ts = now
             usb_bt_locked = self._usb_after_bt_locked
-        raw_items = [
-            *_dc.run_conflict_checks(self._conflict_probe, catalog_games=catalog_games),
-            _dc.check_special_k_padwave_conflicts(probe=self._conflict_probe),
-        ]
+        raw_items = list(
+            _dc.run_conflict_checks(
+                self._conflict_probe,
+                catalog_games=catalog_games,
+                dongle_telemetry=self._live_dongle_telemetry(),
+            )
+        )
         items = _dedupe_conflict_items(raw_items)
         out_items = [_serialize_conflict_item(i) for i in items]
         if usb_bt_locked and not any(x["code"] == "USB_AFTER_BT_AUDIO_LOCKED" for x in out_items):
@@ -548,13 +558,19 @@ class AutoAutomationChains:
     def evaluate_mod_suggestion(
         self, *, active_game: Any, mod_catalog: Any, installed_mod_ids: frozenset[str]
     ) -> _Dict | None:
-        """P5: Suggest uninstalled DualSense mod once per session unless dismissed."""
+        """P5: Suggest uninstalled recommended DualSense mod once per session unless dismissed."""
         gid = _game_id_of(active_game) if active_game is not None else ""
         with self._lock:
             skip = (not gid or getattr(active_game, "native_dualsense_usb", False)
                     or gid in self._dismissed_mod_suggestions)
-        mods = ([] if skip else [
-            m for m in mod_catalog.list_entries(game_id=gid) if m.id not in installed_mod_ids])
+        mods = ([] if skip else sorted((
+            m for m in mod_catalog.list_entries(game_id=gid)
+            if m.id not in installed_mod_ids
+            and bool(getattr(m, "recommended", False))
+            and getattr(m, "role", "") not in ("loader_dependency", "hardware_firmware")
+            and not bool(getattr(m, "requires_manual_exec", False))
+            and getattr(m, "bridge_mode", "") != "hardware_dongle"
+        ), key=lambda m: str(m.id)))
         title = str(getattr(active_game, "title", gid)) if mods else ""
         sugg: _Dict | None = (None if not mods else {
             "game_id": gid, "game_title": title, "mods": [
