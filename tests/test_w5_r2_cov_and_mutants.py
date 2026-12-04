@@ -12,7 +12,7 @@ import struct
 import threading
 import zipfile
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -374,7 +374,7 @@ def test_diag_logging_lifecycle_crash_hooks_tail_and_support_bundle(
         assert len(captured_ctx) == 2
 
         # Support bundle JSON formatting & tray export file write
-        rep = DiagnosticReport(os_build=22631, recommended_usbip_port=3241, items=[])
+        rep = DiagnosticReport(os_build=22631, recommended_usbip_port=3241, items=())
         formatted = diag_logging.format_doctor_support_bundle_json(rep, app_version="0.6.4")
         assert json.loads(formatted)["kind"] == "dualsense_bridge_support_bundle"
         written = diag_logging.export_tray_support_bundle(data_dir=data_dir)
@@ -406,13 +406,14 @@ def test_installer_overlap_zip_raw_checks_preserved_and_handoff(
         infos = zf.infolist()
         ovl.validate_zip_raw_filenames(zf, infos, max_files=10)
         assert zf.fp is not None
-        cd_off = ovl._find_zip_cd_offset(zf.fp)
+        zfp = cast(BinaryIO, zf.fp)
+        cd_off = ovl._find_zip_cd_offset(zfp)
         assert cd_off >= 0
         # Force max_files & count mismatch checks on CD
         with pytest.raises(ValueError, match="exceeds max file count"):
-            ovl._check_cd_raw_filenames(zf.fp, cd_off, len(infos), max_files=0)
+            ovl._check_cd_raw_filenames(zfp, cd_off, len(infos), max_files=0)
         with pytest.raises(ValueError, match="count mismatch"):
-            ovl._check_cd_raw_filenames(zf.fp, cd_off, len(infos) + 1, max_files=10)
+            ovl._check_cd_raw_filenames(zfp, cd_off, len(infos) + 1, max_files=10)
 
     # Closed ZipFile & non-ZipFile without fp
     with pytest.raises(ValueError, match="Closed or unreadable"):
@@ -1279,6 +1280,9 @@ async def _run_http_utils_and_routes_mods_exercise(
     assert hu._parse_safe_static_segments("a/../b.js") is None
     assert hu._parse_safe_static_segments("/leading.js") is None
     assert hu._parse_safe_static_segments("dir:ads.js") is None
+    for reserved_id in ("CON", "NUL", "PRN", "AUX"):
+        with pytest.raises(ValueError, match="Invalid"):
+            hu.validate_catalog_id(reserved_id, field_name="game_id")
     assert rm._validate_upload_filename(None) == "mod.zip"
     with pytest.raises(ValueError, match="Invalid filename"):
         rm._validate_upload_filename("bad\x00.zip")
