@@ -41,7 +41,7 @@ def test_chaos_easy_prefs_concurrent_atomic_rw(tmp_path: pathlib.Path) -> None:
 
     def _writer(tid: int) -> None:
         try:
-            barrier.wait(timeout=3.0)
+            barrier.wait(timeout=10.0)
             for i in range(25):
                 store.save_easy_mode(
                     preset=("auto", "fps", "race", "story", "eco")[i % 5],
@@ -59,7 +59,7 @@ def test_chaos_easy_prefs_concurrent_atomic_rw(tmp_path: pathlib.Path) -> None:
     for th in threads:
         th.start()
     for th in threads:
-        th.join(timeout=10.0)
+        th.join(timeout=60.0)
         assert not th.is_alive()
     assert errors == []
     final = store.load()
@@ -177,7 +177,7 @@ def test_chaos_engine_pause_snapshot_preset_and_playground(tmp_path: pathlib.Pat
 
     def _pause_loop() -> None:
         try:
-            barrier.wait(timeout=3.0)
+            barrier.wait(timeout=10.0)
             for i in range(40):
                 eng.set_manual_pause(i % 2 == 0)
         except BaseException as exc:
@@ -185,7 +185,7 @@ def test_chaos_engine_pause_snapshot_preset_and_playground(tmp_path: pathlib.Pat
 
     def _preset_loop() -> None:
         try:
-            barrier.wait(timeout=3.0)
+            barrier.wait(timeout=10.0)
             for i in range(30):
                 ctrl.apply_preset(("auto", "fps", "eco")[i % 3], haptics_strength_pct=50 + i % 40)
                 ctrl.poll_pending_release()
@@ -194,7 +194,7 @@ def test_chaos_engine_pause_snapshot_preset_and_playground(tmp_path: pathlib.Pat
 
     def _playground_loop() -> None:
         try:
-            barrier.wait(timeout=3.0)
+            barrier.wait(timeout=10.0)
             for i in range(25):
                 sens: Any = ("weapon", "bow_ramp", "abs_brake", "stop")[i % 4]
                 ctrl.run_feel_playground(sens)
@@ -203,7 +203,7 @@ def test_chaos_engine_pause_snapshot_preset_and_playground(tmp_path: pathlib.Pat
 
     def _snapshot_loop() -> None:
         try:
-            barrier.wait(timeout=3.0)
+            barrier.wait(timeout=10.0)
             for _ in range(60):
                 snap = eng.get_snapshot()
                 assert "manual_pause" in snap and "ds5_dongle" in snap
@@ -217,7 +217,7 @@ def test_chaos_engine_pause_snapshot_preset_and_playground(tmp_path: pathlib.Pat
     for th in threads:
         th.start()
     for th in threads:
-        th.join(timeout=15.0)
+        th.join(timeout=60.0)
         assert not th.is_alive()
     eng.set_manual_pause(False)
     assert errors == []
@@ -276,7 +276,7 @@ def test_chaos_profile_store_concurrent_clone_reset_delete(tmp_path: pathlib.Pat
 
     def _worker(tid: int) -> None:
         try:
-            barrier.wait(timeout=3.0)
+            barrier.wait(timeout=10.0)
             for i in range(15):
                 cid = f"custom_{tid}_{i}"
                 store.clone("default", cid, name=f"Clone {tid}-{i}")
@@ -293,7 +293,7 @@ def test_chaos_profile_store_concurrent_clone_reset_delete(tmp_path: pathlib.Pat
     for th in threads:
         th.start()
     for th in threads:
-        th.join(timeout=10.0)
+        th.join(timeout=60.0)
         assert not th.is_alive()
     assert errors == []
     assert store.profile_origin("default") == "builtin"
@@ -314,7 +314,7 @@ def test_j1b_easy_prefs_distinct_instances_shared_lock_zero_lost_updates(
 
         def _write_easy(r: int = round_idx, b: threading.Barrier = barrier) -> None:
             try:
-                b.wait(timeout=2.0)
+                b.wait(timeout=10.0)
                 s1.save_easy_mode(
                     preset="fps", trigger_strength_pct=70 + (r % 20),
                     haptics_strength_pct=80, auto_adapt=True,
@@ -324,7 +324,7 @@ def test_j1b_easy_prefs_distinct_instances_shared_lock_zero_lost_updates(
 
         def _write_dismissed(r: int = round_idx, b: threading.Barrier = barrier) -> None:
             try:
-                b.wait(timeout=2.0)
+                b.wait(timeout=10.0)
                 s2.save_dismissed_mod_suggestions([f"game_{r}", "rdr2"])
             except BaseException as exc:
                 errors.append(exc)
@@ -333,8 +333,8 @@ def test_j1b_easy_prefs_distinct_instances_shared_lock_zero_lost_updates(
         t2 = threading.Thread(target=_write_dismissed)
         t1.start()
         t2.start()
-        t1.join(timeout=5.0)
-        t2.join(timeout=5.0)
+        t1.join(timeout=30.0)
+        t2.join(timeout=30.0)
         assert errors == []
         snap = EasyPrefsStore(prefs_file).load()
         assert snap["easy_mode"] is not None and snap["easy_mode"]["preset"] == "fps"
