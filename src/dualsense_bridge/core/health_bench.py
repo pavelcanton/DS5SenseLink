@@ -459,18 +459,24 @@ class ControllerHealthBench:
         p50_ms = _percentile(sorted_hw, 50.0)
         if sorted_hw:
             effective_hz = 1000.0 / (sum(sorted_hw) / len(sorted_hw))
-            baseline_ms = min(p50_ms, _percentile(sorted_hw, 25.0))
+            p25_ms = _percentile(sorted_hw, 25.0)
+            p95_ms = _percentile(sorted_hw, 95.0)
+            if p25_ms < 1.8 and p50_ms <= 3.0 and p95_ms <= 1.35 * p50_ms:
+                baseline_ms = p50_ms
+            else:
+                baseline_ms = min(p50_ms, p25_ms)
             rf_drops = len(sorted_hw) - bisect.bisect_right(
                 sorted_hw, _RF_DROP_MULTIPLIER * baseline_ms
             )
             rf_drop_pct = (rf_drops / len(sorted_hw)) * 100.0
         else:
             effective_hz, rf_drops, rf_drop_pct = 0.0, 0, 0.0
+            p95_ms = 0.0
         res: dict[str, Any] = {
             "sample_count": sample_count, "connection_mode": conn_mode,
             "polling": {
                 "intervals": len(sorted_hw), "effective_hz": round(effective_hz, 2),
-                "p50_ms": round(p50_ms, 3), "p95_ms": round(_percentile(sorted_hw, 95.0), 3),
+                "p50_ms": round(p50_ms, 3), "p95_ms": round(p95_ms, 3),
                 "p99_ms": round(_percentile(sorted_hw, 99.0), 3),
                 "rf_drop_count": rf_drops, "rf_drop_pct": round(rf_drop_pct, 2),
                 "os_jitter_p95_ms": round(_percentile(sorted_jit, 95.0), 3),

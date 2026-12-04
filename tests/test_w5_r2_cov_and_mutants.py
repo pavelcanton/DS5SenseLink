@@ -1390,3 +1390,47 @@ def test_w5_r2_http_utils_and_routes_mods_edge_paths(
 ) -> None:
     """Exercise http_utils security middleware and routes_mods multipart/query validation."""
     asyncio.run(_run_http_utils_and_routes_mods_exercise(tmp_path, monkeypatch))
+
+
+@pytest.mark.unit
+def test_live_hw_ds5dongle_800hz_slot_quantization_and_doctor_banner() -> None:
+    """Live BDM-060M + DS5Dongle v0.8.0: 1.25/2.50ms BT slots are 0% drops & no 'vv0.8.0'."""
+    from dualsense_bridge.core.health_bench import ControllerHealthBench
+    from dualsense_bridge.doctor.conflicts import check_ds5_dongle_readiness
+    from dualsense_bridge.protocol.reports import DS5DongleSnapshot, InputState
+    from dualsense_bridge.transport._win32_enum import DongleProbeStatus
+
+    bench = ControllerHealthBench(window_size=512)
+    ts, host_t = 0, 10.0
+    # 43% 1.252ms + 57% 2.504ms (exact observed BDM-060M + DS5Dongle 500Hz USB pattern)
+    for idx in range(200):
+        bench.record_sample(
+            InputState(sensor_timestamp=ts), host_monotonic_s=host_t, connection_mode="usb"
+        )
+        step_ms = 1.252 if (idx % 7 in (0, 2, 5)) else 2.504
+        ts = (ts + int(round(step_ms * 3000))) & 0xFFFFFFFF
+        host_t += step_ms / 1000.0
+    m = bench.get_metrics()["polling"]
+    assert m["rf_drop_pct"] == 0.0
+    assert 480.0 <= m["effective_hz"] <= 530.0
+
+    # Real 8ms packet drop on top of that cadence MUST still be caught
+    ts = (ts + int(8.0 * 3000)) & 0xFFFFFFFF
+    host_t += 0.008
+    bench.record_sample(
+        InputState(sensor_timestamp=ts), host_monotonic_s=host_t, connection_mode="usb"
+    )
+    assert bench.get_metrics()["polling"]["rf_drop_count"] == 1
+
+    # DS5Dongle firmware_version='v0.8.0' + rssi_dbm=0 -> 'DS5Dongle v0.8.0' (no 'vv', no '0 dBm')
+    probe_st = DongleProbeStatus("usb_or_dongle", 1, 0, False, False)
+    snap0 = DS5DongleSnapshot(detected=True, firmware_version="v0.8.0", rssi_dbm=0)
+    it0 = check_ds5_dongle_readiness(probe_st, dongle_telemetry=snap0)
+    assert "DS5Dongle v0.8.0" in it0.summary
+    assert "vv0.8.0" not in it0.summary
+    assert "0 dBm" not in it0.summary
+
+    # Real negative RSSI is still displayed
+    snap_neg = DS5DongleSnapshot(detected=True, firmware_version="0.8.0", rssi_dbm=-54)
+    it_neg = check_ds5_dongle_readiness(probe_st, dongle_telemetry=snap_neg)
+    assert "DS5Dongle v0.8.0 · -54 dBm" in it_neg.summary

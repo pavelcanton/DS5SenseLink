@@ -743,11 +743,17 @@ def _check_dongle_telemetry_item(
             ),
             details=details,
         )
-    fw = snap.firmware_version or "unknown"
-    rssi_part = f" · {snap.rssi_dbm} dBm" if snap.rssi_dbm is not None else ""
+    fw_raw = (snap.firmware_version or "unknown").strip()
+    fw_clean = fw_raw.lstrip("vV") if fw_raw.lower() != "unknown" else "unknown"
+    fw_label = f"v{fw_clean}" if fw_clean != "unknown" else "unknown"
+    rssi_part = (
+        f" · {snap.rssi_dbm} dBm"
+        if (snap.rssi_dbm is not None and snap.rssi_dbm < 0)
+        else ""
+    )
     return DiagnosticItem(
         code=code, title=title, level="ok",
-        summary=f"DS5Dongle v{fw}{rssi_part} активен; конфликтующих настроек не найдено.",
+        summary=f"DS5Dongle {fw_label}{rssi_part} активен; конфликтующих настроек не найдено.",
         details=details,
     )
 
