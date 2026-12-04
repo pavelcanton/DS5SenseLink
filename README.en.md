@@ -1,16 +1,25 @@
+<div align="center">
+
+<img src="src/dualsense_bridge/web/static/favicon.svg" width="72" height="72" alt="DS5SenseLink Logo" />
+
 # DS5SenseLink
 
-[🇷🇺 Русский](README.md) | **🇬🇧 English**
+[🇷🇺 Русский](README.md) · **🇬🇧 English**
+
+*Adaptive triggers, live audio-to-haptics, automatic game profiles, racing telemetry, emulator gyro & Mod Hub for **Sony DualSense** and **DualSense Edge** on **Windows 10 / 11***
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
 [![Release v0.7.0](https://img.shields.io/badge/Release-v0.7.0-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Free, open-source companion app for **Sony DualSense** and **DualSense Edge** controllers on **Windows 10 / 11**.  
-Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get adaptive triggers, live audio-to-haptics, automatic per-game profiles, racing sim telemetry, emulator gyro support, and 1-click mod management.
+[![Download DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-v0.7.0%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 
-Runs with **zero kernel drivers**, **zero controller flash writes**, and **strict anti-cheat safety**.
+</div>
+
+<br />
+
+Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get adaptive triggers, live audio-to-haptics, automatic per-game profiles, racing sim telemetry, emulator gyro support, and 1-click mod management. Runs with **zero kernel drivers**, **zero controller flash writes**, and **strict anti-cheat safety**.
 
 | ⚡ Simple Mode — Dark Theme | ☀️ Simple Mode — Light Theme |
 | :---: | :---: |

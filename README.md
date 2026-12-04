@@ -1,16 +1,25 @@
+<div align="center">
+
+<img src="src/dualsense_bridge/web/static/favicon.svg" width="72" height="72" alt="DS5SenseLink Logo" />
+
 # DS5SenseLink
 
-**🇷🇺 Русский** | [🇬🇧 English](README.en.md)
+**🇷🇺 Русский** · [🇬🇧 English](README.en.md)
+
+*Адаптивные курки, HD-вибрация по звуку, автопрофили игр, телеметрия гонок, гироскоп и Mod Hub для **Sony DualSense** и **DualSense Edge** на **Windows 10 / 11***
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
 [![Release v0.7.0](https://img.shields.io/badge/Release-v0.7.0-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Бесплатная открытая программа для **Sony DualSense** и **DualSense Edge** на **Windows 10 / 11**.  
-Подключаешь геймпад по **USB-C**, адаптеру **DS5Dongle** или **Bluetooth** — и сразу получаешь адаптивные курки, HD-вибрацию по звуку игры, автоподстройку профилей под игры, телеметрию гонок, гироскоп для эмуляторов и удобную установку модов.
+[![Скачать DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-v0.7.0%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 
-Работает **без установки драйверов ядра**, ничего не прошивает в память геймпада и **безопасна для античитов**.
+</div>
+
+<br />
+
+Подключаешь геймпад по **USB-C**, адаптеру **DS5Dongle** или **Bluetooth** — и сразу получаешь живые курки, HD-вибрацию по звуку игры, автоматическую подстройку под игры, телеметрию гонок и установку модов в 1 клик. Работает **без установки драйверов ядра**, ничего не прошивает в память геймпада и **безопасна для античитов**.
 
 | ⚡ Простой режим — Тёмная тема | ☀️ Простой режим — Светлая тема |
 | :---: | :---: |
