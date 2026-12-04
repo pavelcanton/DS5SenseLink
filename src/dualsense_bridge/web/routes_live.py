@@ -33,6 +33,7 @@ from dualsense_bridge.web.http_utils import (
     error_response_for,
     parse_json_object,
     require_empty_json_object,
+    strict_json_response,
     strict_optional_str,
     strict_str,
     validate_safe_optional_text,
@@ -187,7 +188,7 @@ async def _handle_live_start(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status.to_dict()})
+    return strict_json_response({"ok": True, "data": status.to_dict()})
 
 
 async def _handle_live_stop(request: web.Request) -> web.Response:
@@ -202,12 +203,12 @@ async def _handle_live_stop(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(engine.stop_live_haptics)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status.to_dict()})
+    return strict_json_response({"ok": True, "data": status.to_dict()})
 
 
 async def _handle_live_status(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return web.json_response({"ok": True, "data": engine.get_live_haptics_status().to_dict()})
+    return strict_json_response({"ok": True, "data": engine.get_live_haptics_status().to_dict()})
 
 
 async def _handle_telemetry_start(request: web.Request) -> web.Response:
@@ -220,7 +221,7 @@ async def _handle_telemetry_start(request: web.Request) -> web.Response:
         data = await engine.start_telemetry()
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_telemetry_stop(request: web.Request) -> web.Response:
@@ -233,12 +234,12 @@ async def _handle_telemetry_stop(request: web.Request) -> web.Response:
         data = await engine.stop_telemetry()
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_telemetry_status(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return web.json_response({"ok": True, "data": engine.get_telemetry_status()})
+    return strict_json_response({"ok": True, "data": engine.get_telemetry_status()})
 
 
 async def _handle_telemetry_simulate(request: web.Request) -> web.Response:
@@ -252,7 +253,7 @@ async def _handle_telemetry_simulate(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_connection_policy(request: web.Request) -> web.Response:
@@ -266,7 +267,7 @@ async def _handle_connection_policy(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": arb})
+    return strict_json_response({"ok": True, "data": arb})
 
 
 _HAPTICS_T2_KEYS: tuple[str, ...] = ("haptics_mode", "center_duck_strength", "transient_boost")
@@ -352,7 +353,7 @@ async def _handle_haptics(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": result})
+    return strict_json_response({"ok": True, "data": result})
 
 
 async def _handle_mic_dsp(request: web.Request) -> web.Response:
@@ -385,7 +386,7 @@ async def _handle_mic_dsp(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": result})
+    return strict_json_response({"ok": True, "data": result})
 
 
 def register_live_routes(app: web.Application) -> None:

@@ -10,6 +10,7 @@ import logging
 import math
 import pathlib
 import re
+import ssl
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -18,6 +19,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 import yarl
+from aiohttp.abc import AbstractResolver
 from pydantic import ValidationError
 
 from dualsense_bridge import __version__
@@ -47,7 +49,16 @@ from dualsense_bridge.core.game_detector import (
     _has_disallowed_control_char,
 )
 from dualsense_bridge.data import load_json_resource
-from dualsense_bridge.mods.catalog import ModCatalogEntry, sanitize_mod_id
+from dualsense_bridge.mods._http_safe import (
+    FORBIDDEN_HTTP_PORT,
+    _check_literal_ip_target,
+    _SafeIpResolver,
+)
+from dualsense_bridge.mods.catalog import (
+    ModCatalogEntry,
+    sanitize_mod_id,
+    unwrap_revisioned_list,
+)
 from dualsense_bridge.paths import default_catalogs_dir
 
 logger = logging.getLogger(__name__)
@@ -80,14 +91,28 @@ _MERGED_MOD_OPTIONAL_FIELDS: tuple[str, ...] = (
 
 
 def _filter_deprecated_synced_mods(entries: Sequence[ModCatalogEntry]) -> list[ModCatalogEntry]:
-    return [m for m in entries if m.id.casefold() not in _DEPRECATED_SYNCED_MOD_IDS]
-
-
-def _scrub_deprecated_game_mods(entries: Sequence[GameCatalogEntry]) -> list[GameCatalogEntry]:
-    ban = _DEPRECATED_SYNCED_MOD_IDS
-    out: list[GameCatalogEntry] = []
+    ban, out = _DEPRECATED_SYNCED_MOD_IDS, list[ModCatalogEntry]()
+    for m in entries:
+        if m.id.casefold() in ban:
+            continue
+        req = tuple(r for r in m.requires if r.casefold() not in ban)
+        pair = tuple(p for p in m.pair_with if p.casefold() not in ban)
+        out.append(
+            m if (req == m.requires and pair == m.pair_with)
+            else m.model_copy(update={"requires": req, "pair_with": pair}))
+    return out
+def _scrub_deprecated_game_mods(
+    entries: Sequence[GameCatalogEntry],
+    bundled_fold: dict[str, GameCatalogEntry] | None = None,
+) -> list[GameCatalogEntry]:
+    ban, out = _DEPRECATED_SYNCED_MOD_IDS, list[GameCatalogEntry]()
     for g in entries:
         recs = tuple(m for m in g.recommended_mods if m.casefold() not in ban)
+        if (
+            not recs and g.recommended_mods and bundled_fold is not None
+            and (base := bundled_fold.get(g.id.casefold())) is not None
+        ):
+            recs = tuple(m for m in base.recommended_mods if m.casefold() not in ban)
         upd = g if recs == g.recommended_mods else g.model_copy(update={"recommended_mods": recs})
         out.append(upd)
     return out
@@ -95,18 +120,10 @@ def _scrub_deprecated_game_mods(entries: Sequence[GameCatalogEntry]) -> list[Gam
 
 def _parse_positive_revision(val: Any) -> int | None:
     return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
-
-
-def _unwrap_revisioned_list(raw: Any, key: str) -> tuple[Any, int | None]:
-    if isinstance(raw, dict) and isinstance(raw.get(key), list):
-        return raw[key], _parse_positive_revision(raw.get("catalog_revision"))
-    return raw, None
-
-
+_unwrap_revisioned_list = unwrap_revisioned_list
 def _merge_synced_mod_with_bundled(
     bundled: ModCatalogEntry, synced: ModCatalogEntry
 ) -> ModCatalogEntry:
-    """Keep fresh remote version/URL/notes while preserving bundled UX/guide/dep defaults."""
     updates: dict[str, Any] = {}
     if synced.role == "triggers_haptics" and bundled.role != "triggers_haptics":
         updates["role"] = bundled.role
@@ -117,16 +134,12 @@ def _merge_synced_mod_with_bundled(
     for fld in _MERGED_MOD_OPTIONAL_FIELDS:
         if not getattr(synced, fld) and getattr(bundled, fld):
             updates[fld] = getattr(bundled, fld)
-    same_asset = (
-        synced.version == bundled.version
-        and synced.asset_type == bundled.asset_type
-        and synced.release_api_url == bundled.release_api_url
-    )
-    if not synced.pinned_sha256 and bundled.pinned_sha256 and same_asset:
+    same = (
+        synced.version == bundled.version and synced.asset_type == bundled.asset_type
+        and synced.release_api_url == bundled.release_api_url)
+    if not synced.pinned_sha256 and bundled.pinned_sha256 and same:
         updates["pinned_sha256"] = bundled.pinned_sha256
     return synced.model_copy(update=updates) if updates else synced
-
-
 def _validate_sync_netloc(netloc: str) -> None:
     if not netloc:
         raise ValueError("Blocked empty host in catalog sync URL")
@@ -135,8 +148,6 @@ def _validate_sync_netloc(netloc: str) -> None:
         raise ValueError(f"Blocked invalid or non-standard HTTPS port in {netloc!r}")
     if host_part.lower() != ALLOWED_SYNC_HOST:
         raise ValueError(f"Blocked non-allowlisted catalog sync host: {host_part!r}")
-
-
 def validate_catalog_sync_url(url: str) -> str:
     """Enforce strict HTTPS pin to the official GitHub raw catalog prefix (zero SSRF)."""
     if not isinstance(url, str) or not url or url != url.strip():
@@ -155,28 +166,27 @@ def validate_catalog_sync_url(url: str) -> str:
     if not segments or any(seg in ("", ".", "..") for seg in segments):
         raise ValueError("Blocked traversal or empty path segment in catalog sync URL")
     canon_path = yarl.URL(url).raw_path
-    if not (
-        parsed.path.startswith(ALLOWED_SYNC_PATH_PREFIX)
-        and canon_path.startswith(ALLOWED_SYNC_PATH_PREFIX)
-    ):
+    if not (parsed.path.startswith(ALLOWED_SYNC_PATH_PREFIX)
+            and canon_path.startswith(ALLOWED_SYNC_PATH_PREFIX)):
         raise ValueError("Catalog sync path outside official repository prefix")
     if not parsed.path.endswith(".json") or not canon_path.endswith(".json"):
         raise ValueError("Catalog sync URL must target a .json file")
     return url
-
-
 def slugify_user_id(prefix: str, label: str) -> str:
-    """Create a safe filesystem/URL identifier for user-added games or mods."""
     slug = _SLUG_RE.sub("_", label.strip().lower()).strip("_") or "entry"
     candidate = f"{prefix}_{slug}"[:56].rstrip("_")
     return f"{prefix}_item_{slug[:40]}" if is_windows_reserved_name(candidate) else candidate
-
-
+def _encode_bounded_catalog_json(payload: Any) -> str:
+    indented = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    if len(indented.encode("utf-8")) <= MAX_CATALOG_JSON_BYTES:
+        return indented
+    compact = (
+        json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n")
+    if len(compact.encode("utf-8")) <= MAX_CATALOG_JSON_BYTES:
+        return compact
+    raise ValueError("Catalog JSON payload exceeds 512 KiB safety cap")
 def _atomic_write_json(path: pathlib.Path, payload: Any) -> None:
-    encoded = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    atomic_write_text(path, encoded)
-
-
+    atomic_write_text(path, _encode_bounded_catalog_json(payload))
 _EntryT = TypeVar("_EntryT", GameCatalogEntry, ModCatalogEntry)
 
 
@@ -231,14 +241,9 @@ def _parse_games_list(raw: Any, *, require_non_empty: bool) -> list[GameCatalogE
     return _parse_catalog_list(
         raw, GameCatalogEntry, kind="game", require_non_empty=require_non_empty, dedupe_exes=True
     )[0]
-
-
 def _parse_mods_list(raw: Any, *, require_non_empty: bool) -> list[ModCatalogEntry]:
     return _parse_catalog_list(
-        raw, ModCatalogEntry, kind="mod", require_non_empty=require_non_empty
-    )[0]
-
-
+        raw, ModCatalogEntry, kind="mod", require_non_empty=require_non_empty)[0]
 def _parse_buyers_guide(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("buyers_guide payload must be a JSON object")
@@ -251,32 +256,40 @@ def _parse_buyers_guide(raw: Any) -> dict[str, Any]:
     except UnicodeEncodeError as exc:
         raise ValueError("buyers_guide contains invalid Unicode surrogate characters") from exc
     return copy.deepcopy(raw)
-
-
-async def _default_https_fetcher(url: str, max_bytes: int) -> bytes:
+async def _default_https_fetcher(
+    url: str, max_bytes: int, *, resolver: AbstractResolver | None = None
+) -> bytes:
     safe_url = validate_catalog_sync_url(url)
+    parsed = urlparse(safe_url)
+    if parsed.port == FORBIDDEN_HTTP_PORT:
+        raise ValueError(f"Blocked forbidden port {FORBIDDEN_HTTP_PORT}")
+    _check_literal_ip_target(parsed.hostname or "")
     timeout = aiohttp.ClientTimeout(total=_SYNC_TIMEOUT_SECONDS)
     headers = {
         "Accept": "application/json", "Accept-Encoding": "identity",
-        "User-Agent": f"DualSenseBridge-CatalogSync/{__version__}",
-    }
-    async with (
-        aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session,
-        session.get(safe_url, allow_redirects=False, auto_decompress=False) as resp,
-    ):
-        if resp.status != 200:
-            name = pathlib.PurePosixPath(urlparse(safe_url).path).name
-            raise ValueError(f"Catalog sync HTTP {resp.status} for {name}")
-        if resp.content_length is not None and resp.content_length > max_bytes:
-            raise ValueError("Remote catalog file exceeds 512 KiB safety cap")
-        buf = bytearray()
-        async for chunk in resp.content.iter_chunked(16_384):
-            if len(buf) + len(chunk) > max_bytes:
-                raise ValueError("Remote catalog stream exceeds 512 KiB safety cap")
-            buf.extend(chunk)
-        return bytes(buf)
-
-
+        "User-Agent": f"DualSenseBridge-CatalogSync/{__version__}"}
+    safe_resolver = _SafeIpResolver(resolver)
+    connector = aiohttp.TCPConnector(
+        resolver=safe_resolver, ssl=ssl.create_default_context(), force_close=True, ttl_dns_cache=0)
+    try:
+        async with (
+            aiohttp.ClientSession(
+                connector=connector, timeout=timeout, headers=headers, trust_env=False) as session,
+            session.get(safe_url, allow_redirects=False, auto_decompress=False) as resp,
+        ):
+            if resp.status != 200:
+                name = pathlib.PurePosixPath(parsed.path).name
+                raise ValueError(f"Catalog sync HTTP {resp.status} for {name}")
+            if resp.content_length is not None and resp.content_length > max_bytes:
+                raise ValueError("Remote catalog file exceeds 512 KiB safety cap")
+            buf = bytearray()
+            async for chunk in resp.content.iter_chunked(16_384):
+                if len(buf) + len(chunk) > max_bytes:
+                    raise ValueError("Remote catalog stream exceeds 512 KiB safety cap")
+                buf.extend(chunk)
+            return bytes(buf)
+    finally:
+        await safe_resolver.close()
 def _read_local_json(path: pathlib.Path) -> Any | None:
     if not is_symlink_or_reparse(path) and not path.exists():
         return None
@@ -286,10 +299,7 @@ def _read_local_json(path: pathlib.Path) -> Any | None:
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         logger.warning("Ignoring unreadable local catalog %s (%s)", path.name, type(exc).__name__)
         return None
-
-
 def _backup_corrupt_user_file(path: pathlib.Path) -> None:
-    """Snapshot a partially corrupt user JSON to .corrupt.bak before rewriting."""
     if is_symlink_or_reparse(path) or not path.exists():
         return
     bak = path.with_name(f"{path.name}.corrupt.bak")
@@ -297,8 +307,6 @@ def _backup_corrupt_user_file(path: pathlib.Path) -> None:
         refuse_symlink_or_reparse(bak, label="corrupt backup file")
         raw = read_bounded_regular_bytes(path, max_bytes=MAX_CATALOG_JSON_BYTES * 2)
         atomic_write_bytes(bak, raw)
-
-
 def _load_user_list_tolerant(
     path: pathlib.Path, model_cls: type[_EntryT], *, kind: str, dedupe_exes: bool = False
 ) -> tuple[list[_EntryT], bool]:
@@ -306,20 +314,29 @@ def _load_user_list_tolerant(
         return [], False
     return _parse_catalog_list(
         _read_local_json(path), model_cls, kind=kind,
-        require_non_empty=False, dedupe_exes=dedupe_exes, tolerant=True,
-    )
-
-
+        require_non_empty=False, dedupe_exes=dedupe_exes, tolerant=True)
 def _resolve_user_entry_id(
-    data: dict[str, Any], *, prefix: str, label_key: str, default_label: str
+    data: dict[str, Any], *, prefix: str, label_key: str, default_label: str,
+    existing_folded_ids: frozenset[str] = frozenset(),
+    existing_user_labels: dict[str, str] | None = None,
 ) -> None:
     raw_val = data.get("id")
     if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
         raw_label = data.get(label_key)
         label = raw_label if isinstance(raw_label, str) and raw_label.strip() else default_label
-        data["id"] = slugify_user_id(prefix, label)
-
-
+        base = slugify_user_id(prefix, label)
+        if (
+            existing_user_labels is not None
+            and existing_user_labels.get(base.casefold()) == label.strip().casefold()
+        ):
+            data["id"] = base
+            return
+        candidate, suffix = base, 2
+        while candidate.casefold() in existing_folded_ids or is_windows_reserved_name(candidate):
+            tag = f"_{suffix}"
+            candidate = f"{base[: 64 - len(tag)].rstrip('_')}{tag}"
+            suffix += 1
+        data["id"] = candidate
 def _check_id_case_collision(
     new_id: str, layers: Sequence[Sequence[Any]], *, kind: str
 ) -> None:
@@ -328,10 +345,7 @@ def _check_id_case_collision(
         for item in bucket:
             if item.id != new_id and item.id.casefold() == folded:
                 raise ValueError(
-                    f"Case-colliding {kind} id {new_id!r} conflicts with existing {item.id!r}"
-                )
-
-
+                    f"Case-colliding {kind} id {new_id!r} conflicts with existing {item.id!r}")
 def _replace_or_append_user(
     bucket: Sequence[_EntryT], entry: _EntryT, *, kind: str
 ) -> list[_EntryT]:
@@ -417,7 +431,8 @@ class CatalogManager:
             self._last_sync_ts = None
             return
         synced_m = self._load_optional_list(_SYNCED_MODS_FILE, _parse_mods_list)
-        self._synced_games = tuple(_scrub_deprecated_game_mods(synced_g))
+        bundled_fold = {g.id.casefold(): g for g in self._bundled_games}
+        self._synced_games = tuple(_scrub_deprecated_game_mods(synced_g, bundled_fold))
         self._synced_mods = tuple(_filter_deprecated_synced_mods(synced_m))
         guide_raw = _read_local_json(self._dir / _SYNCED_GUIDE_FILE)
         if guide_raw is not None:
@@ -425,6 +440,9 @@ class CatalogManager:
                 self._synced_guide = _parse_buyers_guide(guide_raw)
             except ValueError as exc:
                 logger.warning("Ignoring invalid synced buyers guide (%s)", type(exc).__name__)
+        if not (self._synced_games or self._synced_mods or self._synced_guide):
+            self._synced_revision = None
+            self._last_sync_ts = None
 
     def _load_optional_list(
         self, filename: str, parser: Callable[..., list[_EntryT]]
@@ -437,7 +455,6 @@ class CatalogManager:
         except (ValidationError, ValueError) as exc:
             logger.warning("Ignoring invalid %s: %s", filename, type(exc).__name__)
             return []
-
     def _merge_mods_layer(self) -> tuple[dict[str, ModCatalogEntry], dict[str, CatalogSource]]:
         m_map: dict[str, ModCatalogEntry] = {}
         m_src: dict[str, CatalogSource] = {}
@@ -445,8 +462,7 @@ class CatalogManager:
         bundled_fold = {m.id.casefold(): m for m in self._bundled_mods}
         m_layers: tuple[tuple[CatalogSource, Sequence[ModCatalogEntry]], ...] = (
             ("bundled", self._bundled_mods), ("synced", self._synced_mods),
-            ("user", self._user_mods),
-        )
+            ("user", self._user_mods))
         for src_name, bucket in m_layers:
             for m in bucket:
                 folded = m.id.casefold()
@@ -454,14 +470,33 @@ class CatalogManager:
                     continue
                 base = bundled_fold.get(folded) if src_name == "synced" else None
                 item = _merge_synced_mod_with_bundled(base, m) if base is not None else m
+                clean_req = tuple(
+                    r for r in item.requires if r.casefold() not in _DEPRECATED_SYNCED_MOD_IDS)
+                clean_pair = tuple(
+                    p for p in item.pair_with if p.casefold() not in _DEPRECATED_SYNCED_MOD_IDS)
+                if clean_req != item.requires or clean_pair != item.pair_with:
+                    item = item.model_copy(update={"requires": clean_req, "pair_with": clean_pair})
                 if (prev := m_fold.pop(folded, None)) is not None:
                     m_map.pop(prev, None)
                     m_src.pop(prev, None)
                 m_fold[folded], m_map[item.id], m_src[item.id] = item.id, item, src_name
         return m_map, m_src
+    @staticmethod
+    def _resolve_valid_recs(
+        raw_recs: Sequence[str], valid_mod_fold: dict[str, str]
+    ) -> tuple[str, ...]:
+        out, seen = list[str](), set[str]()
+        for mid in raw_recs:
+            cf = mid.casefold()
+            if cf in _DEPRECATED_SYNCED_MOD_IDS or cf in seen:
+                continue
+            if (canon := valid_mod_fold.get(cf)) is not None:
+                seen.add(cf)
+                out.append(canon)
+        return tuple(out)
 
     def _merge_games_layer(
-        self, valid_mod_ids: frozenset[str]
+        self, valid_mod_fold: dict[str, str]
     ) -> tuple[dict[str, GameCatalogEntry], dict[str, CatalogSource]]:
         g_map: dict[str, GameCatalogEntry] = {}
         g_src: dict[str, CatalogSource] = {}
@@ -469,37 +504,28 @@ class CatalogManager:
         bundled_fold = {g.id.casefold(): g for g in self._bundled_games}
         g_layers: tuple[tuple[CatalogSource, Sequence[GameCatalogEntry]], ...] = (
             ("bundled", self._bundled_games), ("synced", self._synced_games),
-            ("user", self._user_games),
-        )
+            ("user", self._user_games))
         for src_name, bucket in g_layers:
             for g in bucket:
                 folded = g.id.casefold()
-                recs = tuple(
-                    mid for mid in g.recommended_mods
-                    if mid.casefold() not in _DEPRECATED_SYNCED_MOD_IDS and mid in valid_mod_ids
-                )
-                if (
-                    src_name == "synced" and not recs and g.recommended_mods
-                    and (base := bundled_fold.get(folded)) is not None
-                ):
-                    recs = tuple(mid for mid in base.recommended_mods if mid in valid_mod_ids)
+                recs = self._resolve_valid_recs(g.recommended_mods, valid_mod_fold)
+                if (src_name == "synced" and not recs and g.recommended_mods
+                        and (base := bundled_fold.get(folded)) is not None):
+                    recs = self._resolve_valid_recs(base.recommended_mods, valid_mod_fold)
                 entry = (
                     g if recs == g.recommended_mods
-                    else g.model_copy(update={"recommended_mods": recs})
-                )
+                    else g.model_copy(update={"recommended_mods": recs}))
                 if (prev := g_fold.pop(folded, None)) is not None:
                     g_map.pop(prev, None)
                     g_src.pop(prev, None)
                 g_fold[folded], g_map[entry.id], g_src[entry.id] = entry.id, entry, src_name
         return g_map, g_src
-
     def _rebuild_merged(self) -> None:
         m_map, m_src = self._merge_mods_layer()
-        g_map, g_src = self._merge_games_layer(frozenset(m_map))
+        g_map, g_src = self._merge_games_layer({mid.casefold(): mid for mid in m_map})
         self._merged_mods, self._mod_sources = tuple(m_map.values()), m_src
         self._merged_games = tuple(entry.to_metadata() for entry in g_map.values())
         self._game_sources = g_src
-
     def attach_listeners(
         self, *, on_games_changed: Callable[[tuple[GameMetadata, ...]], None] | None = None,
         on_mods_changed: Callable[[tuple[ModCatalogEntry, ...]], None] | None = None,
@@ -509,7 +535,6 @@ class CatalogManager:
                 self._on_games_changed = on_games_changed
             if on_mods_changed is not None:
                 self._on_mods_changed = on_mods_changed
-
     def _notify_listeners(self) -> None:
         with self._notify_lock:
             with self._lock:
@@ -519,29 +544,23 @@ class CatalogManager:
                 on_games(games)
             if on_mods is not None:
                 on_mods(mods)
-
     @property
     def games(self) -> tuple[GameMetadata, ...]:
         with self._lock:
             return self._merged_games
-
     @property
     def mods(self) -> tuple[ModCatalogEntry, ...]:
         with self._lock:
             return copy.deepcopy(self._merged_mods)
-
     @property
     def buyers_guide(self) -> dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._synced_guide or self._bundled_guide)
-
     def list_games_dicts(self) -> list[dict[str, object]]:
         with self._lock:
             return [
                 {**g.to_dict(), "source": self._game_sources.get(g.game_id, "bundled")}
-                for g in self._merged_games
-            ]
-
+                for g in self._merged_games]
     def list_mods_dicts(
         self, *, game_id: str | None = None, tier: str | None = None
     ) -> list[dict[str, object]]:
@@ -549,22 +568,17 @@ class CatalogManager:
             return [
                 {**m.model_dump(), "source": self._mod_sources.get(m.id, "bundled")}
                 for m in self._merged_mods
-                if (not game_id or game_id in m.games) and (not tier or m.tier == tier)
-            ]
-
+                if (not game_id or game_id in m.games) and (not tier or m.tier == tier)]
     def get_status(self) -> dict[str, object]:
         with self._lock:
             has_overlay = bool(self._synced_games or self._synced_mods or self._synced_guide)
             return {
-                "has_synced_overlay": has_overlay,
-                "last_sync_ts": self._last_sync_ts,
+                "has_synced_overlay": has_overlay, "last_sync_ts": self._last_sync_ts,
                 "catalog_revision": self._synced_revision or BUNDLED_CATALOG_REVISION,
                 "games_total": len(self._merged_games), "games_bundled": len(self._bundled_games),
                 "games_synced": len(self._synced_games), "games_user": len(self._user_games),
                 "mods_total": len(self._merged_mods), "mods_bundled": len(self._bundled_mods),
-                "mods_synced": len(self._synced_mods), "mods_user": len(self._user_mods),
-            }
-
+                "mods_synced": len(self._synced_mods), "mods_user": len(self._user_mods)}
     def _snapshot_synced_files(
         self, paths: Sequence[pathlib.Path]
     ) -> dict[pathlib.Path, bytes | None]:
@@ -575,10 +589,8 @@ class CatalogManager:
             if path.exists():
                 with contextlib.suppress(OSError, ValueError):
                     backups[path] = read_bounded_regular_bytes(
-                        path, max_bytes=MAX_CATALOG_JSON_BYTES
-                    )
+                        path, max_bytes=MAX_CATALOG_JSON_BYTES)
         return backups
-
     def _rollback_synced_files(
         self, written: Sequence[pathlib.Path], backups: dict[pathlib.Path, bytes | None]
     ) -> None:
@@ -589,7 +601,6 @@ class CatalogManager:
                     path.unlink(missing_ok=True)
                 else:
                     atomic_write_bytes(path, prev)
-
     def _check_sync_revision(
         self, remote_rev: int | None, games_count: int
     ) -> tuple[int | None, str]:
@@ -617,13 +628,17 @@ class CatalogManager:
             if effective_rev is None:
                 return False, False, reason
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
-            meta_payload = {"last_sync_ts": now, "catalog_revision": effective_rev}
             writes: tuple[tuple[pathlib.Path, Any], ...] = (
                 (self._dir / _SYNCED_GAMES_FILE, [g.model_dump() for g in parsed_games]),
                 (self._dir / _SYNCED_MODS_FILE, [m.model_dump() for m in parsed_mods]),
                 (self._dir / _SYNCED_GUIDE_FILE, parsed_guide),
-                (self._dir / _SYNC_META_FILE, meta_payload),
+                (
+                    self._dir / _SYNC_META_FILE,
+                    {"last_sync_ts": now, "catalog_revision": effective_rev},
+                ),
             )
+            for _path, payload in writes:
+                _encode_bounded_catalog_json(payload)
             backups = self._snapshot_synced_files([p for p, _ in writes])
             written: list[pathlib.Path] = []
             try:
@@ -637,60 +652,46 @@ class CatalogManager:
             self._synced_guide, self._synced_revision = parsed_guide, effective_rev
             self._last_sync_ts = now
             self._rebuild_merged()
-            return True, False, "ok"
-
+        self._notify_listeners()
+        return True, False, "ok"
     async def sync_from_github(self) -> dict[str, object]:
-        """Download, validate, and atomically persist latest catalogs from official GitHub repo."""
         async with self._sync_lock:
             with self._lock:
                 start_epoch = self._reset_epoch
             games_raw, g_rev = _unwrap_revisioned_list(
-                await self._fetch_json("games_catalog.json"), "games"
-            )
+                await self._fetch_json("games_catalog.json"), "games")
             mods_raw, m_rev = _unwrap_revisioned_list(
-                await self._fetch_json("mods_catalog.json"), "mods"
-            )
+                await self._fetch_json("mods_catalog.json"), "mods")
             guide_raw = await self._fetch_json("buyers_guide.json")
+            bundled_fold = {g.id.casefold(): g for g in self._bundled_games}
             parsed_games = _scrub_deprecated_game_mods(
-                _parse_games_list(games_raw, require_non_empty=True)
-            )
+                _parse_games_list(games_raw, require_non_empty=True), bundled_fold)
             parsed_mods = _filter_deprecated_synced_mods(
-                _parse_mods_list(mods_raw, require_non_empty=True)
-            )
+                _parse_mods_list(mods_raw, require_non_empty=True))
             if not parsed_mods:
                 raise ValueError("Synced mods catalog must not be empty")
             parsed_guide = _parse_buyers_guide(guide_raw)
             guide_rev = _parse_positive_revision(parsed_guide.get("catalog_revision"))
             revs = [r for r in (g_rev, m_rev, guide_rev) if r is not None]
             remote_rev = min(revs) if revs else None
-            now = round(time.time(), 3)
             persisted, discarded, reason = await asyncio.to_thread(
-                self._persist_synced_locked,
-                parsed_games, parsed_mods, parsed_guide, now, start_epoch, remote_rev,
-            )
-            if persisted:
-                await asyncio.to_thread(self._notify_listeners)
+                self._persist_synced_locked, parsed_games, parsed_mods, parsed_guide,
+                round(time.time(), 3), start_epoch, remote_rev)
             return {
-                **self.get_status(),
-                "persisted": persisted, "discarded_by_reset": discarded,
-                "skipped_stale": not persisted and not discarded, "reason": reason,
-            }
-
+                **self.get_status(), "persisted": persisted, "discarded_by_reset": discarded,
+                "skipped_stale": not persisted and not discarded, "reason": reason}
     async def _fetch_json(self, filename: str) -> Any:
         url = validate_catalog_sync_url(f"{self._sync_base_url}/{filename}")
         raw_bytes = await self._fetcher(url, MAX_CATALOG_JSON_BYTES)
         if len(raw_bytes) > MAX_CATALOG_JSON_BYTES:
             raise ValueError(f"Remote {filename} exceeds 512 KiB safety cap")
         return loads_strict_json(raw_bytes.decode("utf-8"), max_depth=_MAX_CATALOG_JSON_DEPTH)
-
     def reset_synced(self) -> dict[str, object]:
-        """Remove synced remote overlays while preserving all user-added games and mods."""
         with self._lock:
             self._reset_epoch += 1
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
             for fname in (
-                _SYNCED_GAMES_FILE, _SYNCED_MODS_FILE, _SYNCED_GUIDE_FILE, _SYNC_META_FILE
-            ):
+                _SYNCED_GAMES_FILE, _SYNCED_MODS_FILE, _SYNCED_GUIDE_FILE, _SYNC_META_FILE):
                 target = self._dir / fname
                 refuse_symlink_or_reparse(target, label="synced catalog file")
                 target.unlink(missing_ok=True)
@@ -699,22 +700,25 @@ class CatalogManager:
             self._rebuild_merged()
         self._notify_listeners()
         return self.get_status()
-
     def _write_user_bucket(self, filename: str, is_corrupt: bool, items: Sequence[Any]) -> None:
         target = self._dir / filename
         if is_corrupt:
             _backup_corrupt_user_file(target)
         _atomic_write_json(target, [item.model_dump() for item in items])
-
     def upsert_user_game(self, payload: dict[str, Any]) -> dict[str, object]:
-        """Validate and persist a custom game entry, then hot-reload GameDetector."""
         data = dict(payload)
-        _resolve_user_entry_id(data, prefix="user_game", label_key="title", default_label="game")
-        entry = GameCatalogEntry.model_validate(data)
         with self._lock:
+            existing_ids = frozenset(
+                item.id.casefold()
+                for bucket in (self._bundled_games, self._synced_games, self._user_games)
+                for item in bucket)
+            user_labels = {g.id.casefold(): g.title.strip().casefold() for g in self._user_games}
+            _resolve_user_entry_id(
+                data, prefix="user_game", label_key="title", default_label="game",
+                existing_folded_ids=existing_ids, existing_user_labels=user_labels)
+            entry = GameCatalogEntry.model_validate(data)
             _check_id_case_collision(
-                entry.id, (self._bundled_games, self._synced_games, self._user_games), kind="game"
-            )
+                entry.id, (self._bundled_games, self._synced_games, self._user_games), kind="game")
             new_exes = {e.lower() for e in entry.exe_names}
             for g in self._user_games:
                 if g.id != entry.id and new_exes.intersection(e.lower() for e in g.exe_names):
@@ -725,9 +729,7 @@ class CatalogManager:
             self._rebuild_merged()
         self._notify_listeners()
         return {**entry.to_metadata().to_dict(), "source": "user"}
-
     def delete_user_game(self, game_id: str) -> dict[str, object]:
-        """Delete a user-added game by ID and hot-reload GameDetector."""
         if not isinstance(game_id, str) or _has_disallowed_control_char(game_id):
             raise ValueError(f"Invalid game id: {game_id!r}")
         cleaned = game_id.strip()
@@ -742,25 +744,27 @@ class CatalogManager:
             self._rebuild_merged()
         self._notify_listeners()
         return self.get_status()
-
     def upsert_user_mod(self, payload: dict[str, Any]) -> dict[str, object]:
-        """Validate and persist a custom GitHub/NexusMods entry, then hot-reload ModCatalog."""
         data = dict(payload)
-        _resolve_user_entry_id(data, prefix="user_mod", label_key="name", default_label="mod")
-        entry = ModCatalogEntry.model_validate(data)
         with self._lock:
+            existing_ids = frozenset(
+                item.id.casefold()
+                for bucket in (self._bundled_mods, self._synced_mods, self._user_mods)
+                for item in bucket)
+            user_labels = {m.id.casefold(): m.name.strip().casefold() for m in self._user_mods}
+            _resolve_user_entry_id(
+                data, prefix="user_mod", label_key="name", default_label="mod",
+                existing_folded_ids=existing_ids, existing_user_labels=user_labels)
+            entry = ModCatalogEntry.model_validate(data)
             _check_id_case_collision(
-                entry.id, (self._bundled_mods, self._synced_mods, self._user_mods), kind="mod"
-            )
+                entry.id, (self._bundled_mods, self._synced_mods, self._user_mods), kind="mod")
             updated = _replace_or_append_user(self._user_mods, entry, kind="mod")
             self._write_user_bucket(_USER_MODS_FILE, self._user_mods_corrupt, updated)
             self._user_mods_corrupt, self._user_mods = False, updated
             self._rebuild_merged()
         self._notify_listeners()
         return {**entry.model_dump(), "source": "user"}
-
     def delete_user_mod(self, mod_id: str) -> dict[str, object]:
-        """Delete a user-added mod by ID and hot-reload ModCatalog."""
         safe_id = sanitize_mod_id(mod_id)
         with self._lock:
             updated = [m for m in self._user_mods if m.id != safe_id]
@@ -771,19 +775,15 @@ class CatalogManager:
             self._rebuild_merged()
         self._notify_listeners()
         return self.get_status()
-
     def list_user_scan_dirs(self, *, include_offline: bool = False) -> list[str]:
         with self._lock:
             return load_user_scan_dirs(data_dir=self._dir, include_offline=include_offline)
-
     def set_user_scan_dirs(self, dirs: Sequence[str | pathlib.Path]) -> list[str]:
         with self._lock:
             return save_user_scan_dirs(dirs, data_dir=self._dir)
-
     def add_user_scan_dir(self, raw_dir: str | pathlib.Path) -> list[str]:
         with self._lock:
             return add_user_scan_dir(raw_dir, data_dir=self._dir)
-
     def remove_user_scan_dir(self, raw_dir: str | pathlib.Path) -> list[str]:
         with self._lock:
             return remove_user_scan_dir(raw_dir, data_dir=self._dir)

@@ -34,6 +34,7 @@ class _ProcessPowerThrottlingState(ctypes.Structure):
 
 _TIMER_LOCK = threading.Lock()
 _TIMER_REFCOUNT: int = 0
+_SYNC_TIMER_HELD: bool = False
 _TIMER_WINMM_DLL: Any = None
 _TIMER_K32_DLL: Any = None
 _TIMER_POWER_OPTED_OUT: bool = False
@@ -140,8 +141,9 @@ def _teardown_timer_locked() -> None:
 
 
 def _cleanup_high_res_timer_at_exit() -> None:
-    global _TIMER_REFCOUNT
+    global _SYNC_TIMER_HELD, _TIMER_REFCOUNT
     with _TIMER_LOCK:
+        _SYNC_TIMER_HELD = False
         if _TIMER_REFCOUNT <= 0:
             return
         _TIMER_REFCOUNT = 0
@@ -203,17 +205,25 @@ def acquire_high_res_timer_1ms(
             raise
 
 
+def _validate_period_ms(period_ms: object) -> int:
+    if isinstance(period_ms, bool) or not isinstance(period_ms, int) or period_ms <= 0:
+        raise ValueError(f"period_ms must be a positive integer, got {period_ms!r}")
+    return period_ms
+
+
 def release_high_res_timer_1ms() -> None:
     """Release one refcount on 1ms Win32 timer; 1->0 restores EcoQoS + timeEndPeriod under lock."""
-    global _TIMER_REFCOUNT
+    global _SYNC_TIMER_HELD, _TIMER_REFCOUNT
     if sys.platform != "win32":
         return
     with _TIMER_LOCK:
         if _TIMER_REFCOUNT <= 0:
+            _SYNC_TIMER_HELD = False
             return
         _TIMER_REFCOUNT -= 1
         if _TIMER_REFCOUNT > 0:
             return
+        _SYNC_TIMER_HELD = False
         _teardown_timer_locked()
 
 
@@ -222,16 +232,40 @@ def sync_high_res_timer_1ms(
     held: bool | None = None,
     *,
     enabled: bool | None = None,
+    _dll_loader: Callable[[str], Any] | None = None,
 ) -> bool:
-    """Acquire/release the refcounted 1ms timer cleanly (supports 1-arg and edge 2-arg forms)."""
+    """Acquire/release the refcounted 1ms timer cleanly (idempotent 1-arg and edge 2-arg)."""
+    global _SYNC_TIMER_HELD
     target = active if enabled is None else enabled
     if target is None:
         raise TypeError("sync_high_res_timer_1ms requires a boolean active/enabled flag")
-    if held is not None and target == held:
-        return held
+    if held is not None:
+        if target == held:
+            return held
+        if target:
+            acquired = acquire_high_res_timer_1ms(_dll_loader=_dll_loader)
+            with _TIMER_LOCK:
+                _SYNC_TIMER_HELD = acquired or _SYNC_TIMER_HELD
+            return acquired
+        with _TIMER_LOCK:
+            _SYNC_TIMER_HELD = False
+        release_high_res_timer_1ms()
+        return False
+    with _TIMER_LOCK:
+        if target and _SYNC_TIMER_HELD and _TIMER_REFCOUNT > 0:
+            return True
+        if not target and not _SYNC_TIMER_HELD:
+            return False
     if target:
-        return acquire_high_res_timer_1ms()
-    release_high_res_timer_1ms()
+        acquired = acquire_high_res_timer_1ms(_dll_loader=_dll_loader)
+        with _TIMER_LOCK:
+            _SYNC_TIMER_HELD = acquired
+        return acquired
+    with _TIMER_LOCK:
+        was_held = _SYNC_TIMER_HELD
+        _SYNC_TIMER_HELD = False
+    if was_held:
+        release_high_res_timer_1ms()
     return False
 
 
@@ -242,10 +276,11 @@ def _high_res_timer_scope(
     _dll_loader: Callable[[str], Any] | None = None,
 ) -> Iterator[bool]:
     """Acquire Windows high-res timer (refcounted + EcoQoS opt-out for 1ms) while active."""
+    valid_period = _validate_period_ms(period_ms)
     if sys.platform != "win32":
         yield False
         return
-    if period_ms == 1:
+    if valid_period == 1:
         acquired = acquire_high_res_timer_1ms(_dll_loader=_dll_loader)
         try:
             yield acquired
@@ -256,21 +291,22 @@ def _high_res_timer_scope(
     loader = _load_system_dll if _dll_loader is None else _dll_loader
     acquired = False
     winmm: Any = None
-    try:
-        winmm = loader("winmm")
-        winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
-        winmm.timeBeginPeriod.restype = ctypes.c_uint
-        winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
-        winmm.timeEndPeriod.restype = ctypes.c_uint
-        acquired = int(winmm.timeBeginPeriod(period_ms)) == 0
-    except OSError as exc:
-        logger.debug("winmm.timeBeginPeriod(%d) unavailable: %s", period_ms, exc)
+    with _TIMER_LOCK:
+        try:
+            winmm = loader("winmm")
+            winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
+            winmm.timeBeginPeriod.restype = ctypes.c_uint
+            winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
+            winmm.timeEndPeriod.restype = ctypes.c_uint
+            acquired = int(winmm.timeBeginPeriod(valid_period)) == 0
+        except OSError as exc:
+            logger.debug("winmm.timeBeginPeriod(%d) unavailable: %s", valid_period, exc)
     try:
         yield acquired
     finally:
         if acquired and winmm is not None:
-            with contextlib.suppress(OSError):
-                winmm.timeEndPeriod(period_ms)
+            with _TIMER_LOCK, contextlib.suppress(OSError):
+                winmm.timeEndPeriod(valid_period)
 
 
 @contextlib.contextmanager
@@ -278,6 +314,7 @@ def high_res_timer_scope(
     period_ms: int | bool = 1,
     *,
     enabled: bool | None = None,
+    _dll_loader: Callable[[str], Any] | None = None,
 ) -> Iterator[bool]:
     """Public context manager for 1ms Win32 timer (accepts enabled=bool or period_ms=int)."""
     if isinstance(period_ms, bool):
@@ -285,11 +322,11 @@ def high_res_timer_scope(
         eff_period = 1
     else:
         eff_enabled = True if enabled is None else enabled
-        eff_period = period_ms
+        eff_period = _validate_period_ms(period_ms)
     if not eff_enabled:
         yield False
         return
-    with _high_res_timer_scope(eff_period) as active:
+    with _high_res_timer_scope(eff_period, _dll_loader=_dll_loader) as active:
         yield active
 
 

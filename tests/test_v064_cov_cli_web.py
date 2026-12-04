@@ -192,11 +192,16 @@ def test_cli_runtime_safe_print_console_attach_and_toolhelp(
     _cli_runtime._bind_devnull_streams(_fake_opener)
     assert opened_targets == []
 
-    # stdout valid + stderr None -> binds stderr to devnull
+    # stdout valid + stderr None + no parent console -> binds stderr to devnull
     monkeypatch.setattr(sys, "stderr", None)
+    no_con_k32 = SimpleNamespace(AttachConsole=lambda _p: 0)
     assert (
         _cli_runtime.attach_parent_console_if_cli(
-            ["doctor"], _frozen=True, _platform="win32", _opener=_fake_opener
+            ["doctor"],
+            _frozen=True,
+            _platform="win32",
+            _kernel32=no_con_k32,
+            _opener=_fake_opener,
         )
         is False
     )
@@ -655,7 +660,9 @@ def test_cli_runtime_tray_lifecycle_callbacks_and_teardown(
             "power_guardian": {"eco_active": True},
         },
         get_power_guardian_status=lambda: {"config": {"auto_eco_throttle_enabled": False}},
-        _easy_ctrl=SimpleNamespace(get_state=lambda: SimpleNamespace(preset="shooter")),
+        get_easy_controller=lambda: SimpleNamespace(
+            get_state=lambda: SimpleNamespace(preset="shooter")
+        ),
     )
     ts = _cli_runtime.build_tray_state(fake_eng)  # type: ignore[arg-type]
     assert ts.auto_eco_enabled is False and ts.easy_preset == "shooter" and ts.low_battery is True

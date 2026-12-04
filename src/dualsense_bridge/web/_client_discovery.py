@@ -74,12 +74,15 @@ def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
 
 
 def _has_unsafe_path_component(path: pathlib.Path) -> bool:
-    if _is_reparse_or_symlink(path):
+    """Walk top-down from filesystem root to leaf so reparse ancestors stop before touching leaf."""
+    normalized = path if path.is_absolute() else pathlib.Path(os.path.abspath(path))
+    parts = normalized.parts
+    if not parts:
         return True
-    for anc in path.parents:
-        if anc == anc.parent:
-            break
-        if _is_reparse_or_symlink(anc):
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        if _is_reparse_or_symlink(cursor):
             return True
     return False
 
@@ -176,7 +179,7 @@ def discover_runtime_endpoint(
     base = data_dir if data_dir is not None else user_data_dir(create=False)
     path = base / "runtime.json"
     try:
-        if not path.exists() or _has_unsafe_path_component(path):
+        if _has_unsafe_path_component(path) or not path.exists():
             return None
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return None

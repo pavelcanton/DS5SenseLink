@@ -538,6 +538,17 @@ def _build_state(entries: Iterable[ModCatalogEntry]) -> _CatalogState:
     return (materialized, MappingProxyType(by_id))
 
 
+def _parse_positive_revision(val: Any) -> int | None:
+    return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
+
+
+def unwrap_revisioned_list(raw: Any, key: str) -> tuple[Any, int | None]:
+    """Unwrap either a bare JSON list or a revisioned `{key: [...], catalog_revision: N}` dict."""
+    if isinstance(raw, dict) and isinstance(raw.get(key), list):
+        return raw[key], _parse_positive_revision(raw.get("catalog_revision"))
+    return raw, None
+
+
 class ModCatalog:
     """Repository of curated Tier 1 GitHub Releases, synced overlays, and user mod entries."""
 
@@ -545,9 +556,10 @@ class ModCatalog:
         self._lock = threading.RLock()
         if entries is None:
             raw: object = load_json_resource("mods_catalog.json")
-            if not isinstance(raw, list):
+            raw_list, _rev = unwrap_revisioned_list(raw, "mods")
+            if not isinstance(raw_list, list):
                 raise ValueError("Bundled mods_catalog.json must be a JSON array")
-            parsed = tuple(ModCatalogEntry.model_validate(item) for item in raw)
+            parsed = tuple(ModCatalogEntry.model_validate(item) for item in raw_list)
             self._state: _CatalogState = _build_state(parsed)
         else:
             self._state = _build_state(entries)
@@ -561,9 +573,10 @@ class ModCatalog:
     def reload_from_raw(self, raw: object) -> bool:
         """Validate a raw catalog payload and atomically swap, retaining previous state on error."""
         try:
-            if not isinstance(raw, list):
+            raw_list, _rev = unwrap_revisioned_list(raw, "mods")
+            if not isinstance(raw_list, list):
                 raise ValueError("Raw mod catalog payload must be a list")
-            parsed = tuple(ModCatalogEntry.model_validate(item) for item in raw)
+            parsed = tuple(ModCatalogEntry.model_validate(item) for item in raw_list)
             new_state = _build_state(parsed)
         except (ValidationError, ValueError, TypeError) as exc:
             _LOGGER.warning("Ignoring corrupt mod catalog reload payload: %s", type(exc).__name__)

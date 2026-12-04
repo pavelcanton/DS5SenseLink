@@ -427,6 +427,10 @@ class BridgeLocalClient:
     def disconnect_bt(self) -> dict[str, Any]:
         return self.post("/api/power-guardian/disconnect-bt", {})
 
+    def shutdown(self) -> dict[str, Any]:
+        """Request graceful Bridge shutdown over local CSRF-protected POST /api/shutdown."""
+        return self.post("/api/shutdown", {})
+
     def select_slot(self, slot_id: int, *, profile_id: str | None = None) -> dict[str, Any]:
         if isinstance(slot_id, bool) or not isinstance(slot_id, int) or not 0 <= slot_id <= 3:
             raise ClientValidationError(f"slot_id must be in 0..3, got {slot_id!r}")
@@ -531,6 +535,8 @@ def _add_ctl_power_user_parsers(
     p_ov.add_argument("--lang", default="en", choices=_OVERLAY_ALLOWLIST["lang"])
     p_doc = sub.add_parser("doctor", parents=[common], help="Fetch System Doctor export")
     p_doc.add_argument("--markdown", action="store_true", help="Print Zero-PII Markdown report")
+    sub.add_parser("stop", parents=[common], help="Gracefully stop the running local Bridge")
+    sub.add_parser("shutdown", parents=[common], help="Gracefully shut down the running Bridge")
 
 
 def _add_ctl_runtime_parsers(
@@ -619,6 +625,8 @@ def _dispatch_power_ctl(client: BridgeLocalClient, grp: str, act: str, args: Any
         return {"url": url}
     if grp == "doctor":
         return client.get_doctor(markdown=bool(getattr(args, "markdown", False)))
+    if grp in ("stop", "shutdown"):
+        return client.shutdown()
     raise ClientValidationError(f"Unsupported ctl command: {grp}")
 
 
@@ -721,6 +729,13 @@ def _resolve_ctl_host_port(args: argparse.Namespace) -> tuple[str, int]:
     )
 
 
+def _emit_ctl_error(exc: BaseException, *, as_json: bool) -> None:
+    if as_json:
+        _safe_write(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=True))
+    else:
+        _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
+
+
 def run_ctl_command(args: argparse.Namespace) -> int:
     """Execute a parsed `dualsense-bridge ctl` command with clean exit codes (0/2/3)."""
     as_json = bool(getattr(args, "json", False))
@@ -730,7 +745,7 @@ def run_ctl_command(args: argparse.Namespace) -> int:
         client = BridgeLocalClient(host=host, port=port, timeout=args.timeout)
         result = strip_csrf_tokens(_dispatch_ctl(client, args))
     except ClientValidationError as exc:
-        _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        _emit_ctl_error(exc, as_json=as_json)
         return 2
     except ClientTransportError as exc:
         if soft_fail:
@@ -743,7 +758,7 @@ def run_ctl_command(args: argparse.Namespace) -> int:
                     )
                 )
             return 0
-        _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        _emit_ctl_error(exc, as_json=as_json)
         return 3
     if as_json:
         _safe_write(json.dumps(result, indent=2, ensure_ascii=True))

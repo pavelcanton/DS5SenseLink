@@ -11,6 +11,7 @@ import secrets
 import ssl
 import zipfile
 import zlib
+from collections.abc import Mapping
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
@@ -19,6 +20,7 @@ from aiohttp import http_exceptions, web, web_protocol
 from pydantic import BeforeValidator, ValidationError
 
 from dualsense_bridge.core.profiles import TriggerConfigModel
+from dualsense_bridge.doctor._scrub import scrub_hw_net_and_env_pii
 from dualsense_bridge.paths import is_symlink_or_reparse_point, is_windows_reserved_filename
 
 _LOGGER = logging.getLogger(__name__)
@@ -98,11 +100,16 @@ class PayloadTooLargeError(ValueError):
     """Raised when a JSON request body exceeds the maximum allowed byte cap (HTTP 413)."""
 
 
+def _strict_json_dumps(data: Any) -> str:
+    return json.dumps(data, allow_nan=False)
+def strict_json_response(
+    data: Any, *, status: int = 200, headers: Mapping[str, str] | None = None
+) -> web.Response:
+    """Return strict RFC 8259 JSON response rejecting NaN/Infinity values."""
+    return web.json_response(data, status=status, headers=headers, dumps=_strict_json_dumps)
 def compat_ok_json(**fields: Any) -> web.Response:
     """Return dual-envelope JSON supporting top-level keys and window.DSB.apiJson (data)."""
-    return web.json_response({"ok": True, **fields, "data": dict(fields)})
-
-
+    return strict_json_response({"ok": True, **fields, "data": dict(fields)})
 _STATUS_ERROR_CODES: dict[int, str] = {
     400: "BAD_REQUEST", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT",
     413: "PAYLOAD_TOO_LARGE", 415: "UNSUPPORTED_MEDIA_TYPE", 500: "INTERNAL_ERROR",
@@ -121,8 +128,6 @@ _MSG_ERROR_CODES: tuple[tuple[str, str], ...] = (
     ("built-in profile", "PROFILE_BUILTIN_PROTECTED"),
     ("profile already exists", "PROFILE_ALREADY_EXISTS"), ("mock", "MOCK_MODE_CONFLICT"),
 )
-
-
 def _infer_error_code(message: str, status: int) -> str:
     if status in (413, 415):
         return _STATUS_ERROR_CODES[status]
@@ -131,35 +136,26 @@ def _infer_error_code(message: str, status: int) -> str:
         if token in low:
             return code
     return _STATUS_ERROR_CODES.get(status, f"HTTP_{status}")
-
-
 def error_json(
     message: str, status: int = 400, *, error_code: str | None = None
 ) -> web.Response:
     """Build a uniform JSON error envelope with error_code and no-store caching."""
     code = error_code or _infer_error_code(message, status)
-    return web.json_response(
+    return strict_json_response(
         {"ok": False, "error": message, "error_code": code},
-        status=status,
-        headers={"Cache-Control": "no-store"},
+        status=status, headers={"Cache-Control": "no-store"},
     )
-
-
 def error_response_for(
     exc: BaseException, *, status: int = 400, error_code: str | None = None
 ) -> web.Response:
     """Build a sanitized JSON error response, preserving HTTP 413 for oversized bodies."""
     http_status = 413 if isinstance(exc, PayloadTooLargeError) else status
     return error_json(sanitize_error_message(exc), status=http_status, error_code=error_code)
-
-
 def _replace_path_match(match: re.Match[str]) -> str:
     url = match.group(1)
     return _URL_USERINFO_RE.sub(r"\1<redacted>@", url) if url else "<path>"
-
-
 def _scrub_paths(text: str) -> str:
-    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", text)
+    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", scrub_hw_net_and_env_pii(text))
     red = _MAC_RE.sub("<mac>", _SECRET_KV_RE.sub(r"\1<redacted>", red))
     cleaned = _DISALLOWED_TEXT_RE.sub(" ", _PATH_SCRUB_RE.sub(_replace_path_match, red)).strip()
     return (cleaned[:277] + "...") if len(cleaned) > 280 else cleaned
@@ -399,6 +395,11 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
     return response
 
 
+_STATIC_CONTENT_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml; charset=utf-8",
+    ".json": "application/json; charset=utf-8", ".ico": "image/x-icon",
+}
 def safe_static_file_response(base_dir: pathlib.Path, filename: str) -> web.StreamResponse:
     """Serve a confined regular file from base_dir, rejecting symlinks, ADS, and escapes."""
     if (
@@ -420,26 +421,24 @@ def safe_static_file_response(base_dir: pathlib.Path, filename: str) -> web.Stre
             return error_json("Requested resource not found", status=404)
     except OSError:
         return error_json("Requested resource not found", status=404)
-    return web.FileResponse(resolved_target, headers={"Cache-Control": "no-cache"})
-
-
+    headers: dict[str, str] = {"Cache-Control": "no-cache"}
+    if (ct := _STATIC_CONTENT_TYPES.get(resolved_target.suffix.lower())) is not None:
+        headers["Content-Type"] = ct
+    return web.FileResponse(resolved_target, headers=headers)
 def _validate_json_charset(raw_content_type: str) -> None:
     for param in raw_content_type.split(";")[1:]:
         key, sep, val = param.partition("=")
-        if sep and key.strip().lower() == "charset":
-            cleaned = val.strip().strip('"').lower()
-            if cleaned not in ("utf-8", "utf8"):
-                raise UnsupportedMediaTypeError("Content-Type charset must be utf-8")
-
-
+        if (
+            sep and key.strip().lower() == "charset"
+            and val.strip().strip('"').lower() not in ("utf-8", "utf8")
+        ):
+            raise UnsupportedMediaTypeError("Content-Type charset must be utf-8")
 def require_json_content_type(request: web.Request) -> None:
     """Reject missing, duplicate, non-JSON, or non-UTF-8 Content-Type headers (HTTP 415)."""
     ct_values = request.headers.getall("Content-Type", [])
     if len(ct_values) != 1 or (request.content_type or "").lower() != "application/json":
         raise UnsupportedMediaTypeError("Content-Type must be application/json")
     _validate_json_charset(ct_values[0])
-
-
 async def _stream_bounded_body(request: web.Request) -> bytes:
     if "read" in vars(request):
         raw = await request.read()

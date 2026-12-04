@@ -635,12 +635,10 @@ def _secondary_slot_paths(host: Any) -> set[str]:
     mp = getattr(getattr(host, "_fw3", None), "_multi_pad", None)
     if mp is None:
         return set()
-    with contextlib.suppress(Exception), mp._lock:
-        return {
-            s.device_info.path.lower()
-            for s in mp._slots[1:]
-            if s.device_info is not None and s.device_info.path
-        }
+    getter = getattr(mp, "get_secondary_device_paths", None)
+    if callable(getter):
+        with contextlib.suppress(Exception):
+            return set(getter())
     return set()
 def _resolve_host_prefs_path(host: Any) -> pathlib.Path | None:
     prof_store = getattr(host, "_profiles", None)

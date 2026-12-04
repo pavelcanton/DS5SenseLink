@@ -120,17 +120,20 @@ async def _close_ws(
 @dataclasses.dataclass(slots=True)
 class _WsClientSlot:
     """Per-client 1-slot coalescing writer state for non-blocking WS fan-out."""
-
     ws: web.WebSocketResponse
     transport: asyncio.BaseTransport | None
     latest: str | None = None
+    pending_pong: bool = False
     wake: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
-
-
+def _next_slot_payload(slot: _WsClientSlot) -> str | None:
+    if slot.pending_pong:
+        slot.pending_pong = False
+        return "pong"
+    payload, slot.latest = slot.latest, None
+    return payload
 class _WsBroadcaster:
     """Single-serialization non-blocking fan-out broadcaster sharing one engine subscription."""
-
     def __init__(
         self, engine: _eng.DualSenseWorkbenchEngine, dsx: dsx_udp.DsxUdpServer | None
     ) -> None:
@@ -140,25 +143,20 @@ class _WsBroadcaster:
         self._task: asyncio.Task[None] | None = None
         self._closing: bool = False
         self._bg_tasks: set[asyncio.Task[None]] = set()
-
     @property
     def is_closing(self) -> bool:
         return self._closing
-
     @property
     def _ready_clients(self) -> set[web.WebSocketResponse]:
         return set(self._slots)
-
     def _track_bg_task(self, task: asyncio.Task[None]) -> None:
         self._bg_tasks.add(task)
         task.add_done_callback(self._on_bg_task_done)
-
     def _on_bg_task_done(self, task: asyncio.Task[None]) -> None:
         self._bg_tasks.discard(task)
         if not task.cancelled():
             with contextlib.suppress(BaseException):
                 _ = task.exception()
-
     def register(
         self, ws: web.WebSocketResponse, transport: asyncio.BaseTransport | None = None
     ) -> bool:
@@ -175,7 +173,6 @@ class _WsBroadcaster:
             self._task = asyncio.create_task(self._fanout_loop())
             self._track_bg_task(self._task)
         return True
-
     def _drop_slot(self, ws: web.WebSocketResponse, *, cancel_writer: bool) -> None:
         slot = self._slots.pop(ws, None)
         t = slot.task if slot is not None else None
@@ -183,10 +180,8 @@ class _WsBroadcaster:
             t.cancel()
         if not self._slots:
             self._stop_background()
-
     def unregister(self, ws: web.WebSocketResponse) -> None:
         self._drop_slot(ws, cancel_writer=True)
-
     def _stop_background(self) -> None:
         task, self._task = self._task, None
         if task is not None and not task.done() and task is not asyncio.current_task():
@@ -194,7 +189,6 @@ class _WsBroadcaster:
         if self._queue is not None:
             self._engine.unsubscribe(self._queue)
             self._queue = None
-
     async def stop(self) -> None:
         self._closing = True
         slots = list(self._slots.values())
@@ -208,34 +202,41 @@ class _WsBroadcaster:
             self._bg_tasks.clear()
             await asyncio.gather(*pending, return_exceptions=True)
         self._queue = None
-
     def _evict_slot(self, slot: _WsClientSlot, code: WSCloseCode, message: bytes) -> None:
         self._drop_slot(slot.ws, cancel_writer=False)
         if self._closing:
             return
         coro = _close_ws(
             slot.ws, code=code, message=message,
-            close_timeout=_WS_SEND_TIMEOUT_S, transport=slot.transport,
-        )
+            close_timeout=_WS_SEND_TIMEOUT_S, transport=slot.transport)
         self._track_bg_task(asyncio.create_task(coro))
-
+    def enqueue_pong(self, ws: web.WebSocketResponse) -> bool:
+        if self._closing or ws.closed or not ws.prepared or (slot := self._slots.get(ws)) is None:
+            return False
+        slot.pending_pong = True
+        slot.wake.set()
+        return True
+    async def _send_slot_payload(self, slot: _WsClientSlot, payload: str) -> bool:
+        try:
+            await asyncio.wait_for(slot.ws.send_str(payload), timeout=_WS_SEND_TIMEOUT_S)
+            return True
+        except TimeoutError:
+            self._evict_slot(slot, WSCloseCode.POLICY_VIOLATION, b"Slow consumer")
+            return False
+        except Exception:
+            self._evict_slot(slot, WSCloseCode.GOING_AWAY, b"Send failed")
+            return False
     async def _client_writer(self, slot: _WsClientSlot) -> None:
         ws = slot.ws
         while not self._closing and self._slots.get(ws) is slot:
-            await slot.wake.wait()
-            slot.wake.clear()
-            payload, slot.latest = slot.latest, None
+            if not slot.pending_pong and slot.latest is None:
+                await slot.wake.wait()
+                slot.wake.clear()
+            payload = _next_slot_payload(slot)
             if payload is None or ws.closed or not ws.prepared:
                 continue
-            try:
-                await asyncio.wait_for(ws.send_str(payload), timeout=_WS_SEND_TIMEOUT_S)
-            except TimeoutError:
-                self._evict_slot(slot, WSCloseCode.POLICY_VIOLATION, b"Slow consumer")
+            if not await self._send_slot_payload(slot, payload):
                 return
-            except Exception:
-                self._evict_slot(slot, WSCloseCode.GOING_AWAY, b"Send failed")
-                return
-
     def _broadcast_snapshot(self, snap: dict[str, Any]) -> None:
         targets = [s for s in self._slots.values() if not s.ws.closed and s.ws.prepared]
         if not targets:
@@ -248,7 +249,6 @@ class _WsBroadcaster:
         for slot in targets:
             slot.latest = payload
             slot.wake.set()
-
     async def _fanout_loop(self) -> None:
         queue = self._queue
         if queue is None:
@@ -262,12 +262,20 @@ class _WsBroadcaster:
                 self._stop_background()
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ShutdownHook:
+    callback: Callable[[], Any]
+
+
 APP_DSX_KEY: web.AppKey[dsx_udp.DsxUdpServer] = web.AppKey("dsx", dsx_udp.DsxUdpServer)
 APP_WS_CLIENTS_KEY: web.AppKey[set[web.WebSocketResponse]] = web.AppKey("ws_clients", set)
 APP_WS_TRANSPORTS_KEY: web.AppKey[dict[web.WebSocketResponse, asyncio.BaseTransport]] = web.AppKey(
     "ws_transports", dict
 )
 APP_WS_BROADCASTER_KEY: web.AppKey[_WsBroadcaster] = web.AppKey("ws_broadcaster", _WsBroadcaster)
+APP_SHUTDOWN_CALLBACK_KEY: web.AppKey[_ShutdownHook] = web.AppKey(
+    "shutdown_callback", _ShutdownHook
+)
 
 
 class TriggerApplyRequest(BaseModel):
@@ -347,7 +355,7 @@ def _api_route(fn: Callable[[web.Request], Awaitable[Any]]) -> _RouteHandler:
             return _hu.error_response_for(exc, status=503)
         if isinstance(res, web.StreamResponse):
             return res
-        return web.json_response({"ok": True, "data": res})
+        return _hu.strict_json_response({"ok": True, "data": res})
 
     return _wrapped
 
@@ -369,7 +377,19 @@ async def _handle_state(request: web.Request) -> web.Response:
     snap = await asyncio.to_thread(_eng_of(request).get_snapshot)
     snap["dsx_udp"] = dsx.get_stats() if dsx is not None else {"running": False}
     snap["csrf_token"] = request.app[_hu.APP_CSRF_TOKEN_KEY]
-    return web.json_response({"ok": True, "data": snap}, headers={"Cache-Control": "no-store"})
+    return _hu.strict_json_response(
+        {"ok": True, "data": snap}, headers={"Cache-Control": "no-store"}
+    )
+
+
+@_api_route
+async def _handle_shutdown(request: web.Request) -> Any:
+    await _hu.require_empty_json_object(request)
+    hook = request.app.get(APP_SHUTDOWN_CALLBACK_KEY)
+    if hook is None:
+        return _hu.error_json("Graceful shutdown is not enabled", status=503)
+    asyncio.get_running_loop().call_soon(hook.callback)
+    return {"shutting_down": True}
 
 
 @_api_route
@@ -478,28 +498,20 @@ async def _handle_output_apply(request: web.Request) -> dict[str, Any]:
 async def _handle_recorder_start(request: web.Request) -> dict[str, Any]:
     req = RecordingStartRequest.model_validate(await _hu.parse_json_object(request))
     return await asyncio.to_thread(_eng_of(request).start_recording, req.name)
-
-
 @_api_route
 async def _handle_recorder_stop(request: web.Request) -> dict[str, Any]:
     await _hu.require_empty_json_object(request)
     return (await asyncio.to_thread(_eng_of(request).stop_recording)).model_dump()
-
-
 @_api_route
 async def _handle_recorder_replay(request: web.Request) -> dict[str, Any]:
     req = RecordingReplayRequest.model_validate(await _hu.parse_json_object(request))
     return {"frames_played": await _eng_of(request).replay_recording(speed=req.speed)}
-
-
 @_api_route
 async def _handle_recorder_export(request: web.Request) -> Any:
     rec = _eng_of(request).get_last_recording()
     if rec is None:
         return _hu.error_json("No recording available to export", status=404)
     return rec.model_dump()
-
-
 def _validate_and_load_recording(
     eng: _eng.DualSenseWorkbenchEngine, body: dict[str, Any]
 ) -> dict[str, Any]:
@@ -507,14 +519,10 @@ def _validate_and_load_recording(
     for frame in rec.frames:
         frame.to_output_command()
     return eng.load_recording(rec).model_dump()
-
-
 @_api_route
 async def _handle_recorder_import(request: web.Request) -> dict[str, Any]:
     body = validate_recording_dict_strict(await _hu.parse_json_object(request))
     return await asyncio.to_thread(_validate_and_load_recording, _eng_of(request), body)
-
-
 @_api_route
 async def _handle_dsx_test(request: web.Request) -> Any:
     dsx = request.app.get(APP_DSX_KEY)
@@ -530,20 +538,16 @@ async def _handle_dsx_test(request: web.Request) -> Any:
     except (ValueError, UnicodeDecodeError, RecursionError):
         return _hu.error_json("Malformed DSX UDP response", status=503)
     return {"stats": stats, "reply": decoded_reply}
-
-
 def _apply_mock_input_and_snapshot(eng: _eng.DualSenseWorkbenchEngine, upd: dict[str, Any]) -> Any:
     eng.set_mock_input(**upd)
     return eng.get_snapshot()["input"]
-
-
 @_api_route
 async def _handle_mock_input(request: web.Request) -> Any:
     eng = _eng_of(request)
     if not eng.is_mock:
         return _hu.error_json("Mock input controls are only active in --mock mode", status=400)
-    req = MockInputRequest.model_validate(await _hu.parse_json_object(request))
-    upd = req.model_dump(exclude_none=True)
+    upd = MockInputRequest.model_validate(await _hu.parse_json_object(request)).model_dump(
+        exclude_none=True)
     return await asyncio.to_thread(_apply_mock_input_and_snapshot, eng, upd)
 
 
@@ -580,7 +584,7 @@ async def _ws_session_body(
         if now - last_pong_ts < _WS_PING_MIN_INTERVAL_S:
             continue
         last_pong_ts = now
-        if not await _send_ws_text(ws, "pong"):
+        if not broadcaster.enqueue_pong(ws):
             break
 
 
@@ -668,6 +672,7 @@ _POST_ROUTES: tuple[tuple[str, _RouteHandler], ...] = (
     ("/api/recorder/replay", _handle_recorder_replay),
     ("/api/recorder/import", _handle_recorder_import),
     ("/api/dsx/test", _handle_dsx_test), ("/api/mock/input", _handle_mock_input),
+    ("/api/shutdown", _handle_shutdown),
 )
 
 
@@ -677,10 +682,13 @@ def create_web_app(
     mod_downloader: downloader.ModDownloader | None = None,
     mod_installer: installer.ModInstaller | None = None,
     catalog_manager: catalog_sync.CatalogManager | None = None,
+    on_shutdown_request: Callable[[], Any] | None = None,
 ) -> web.Application:
     """Construct the configured local-only aiohttp Web Application."""
     app = web.Application(middlewares=[_hu._security_middleware])
     app[routes_live.APP_ENGINE_KEY] = engine
+    if on_shutdown_request is not None:
+        app[APP_SHUTDOWN_CALLBACK_KEY] = _ShutdownHook(on_shutdown_request)
     if dsx_server is not None:
         app[APP_DSX_KEY] = dsx_server
         set_wt = getattr(dsx_server, "set_wiretap_callback", None)

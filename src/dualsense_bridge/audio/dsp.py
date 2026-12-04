@@ -221,8 +221,8 @@ class BiquadFilter:
 
     def process_sample(self, x: float) -> float:
         """Filter a single sample (sanitizing non-finite input and flushing denormals)."""
-        if not math.isfinite(x):
-            x = 0.0
+        fx = _safe_finite_float(x)
+        x = 0.0 if fx is None else fx
         y = self._b0 * x + self._z1
         z1 = self._b1 * x - self._a1 * y + self._z2
         z2 = self._b2 * x - self._a2 * y
@@ -246,14 +246,14 @@ class BiquadFilter:
         lb0, lb1, lb2, la1, la2 = left._b0, left._b1, left._b2, left._a1, left._a2
         rb0, rb1, rb2, ra1, ra2 = right._b0, right._b1, right._b2, right._a1, right._a2
         lz1, lz2, rz1, rz2 = left._z1, left._z2, right._z1, right._z2
-        isf, sb, df = math.isfinite, _STATE_SAFE_BOUND, _DENORMAL_FLUSH
+        sb, df = _STATE_SAFE_BOUND, _DENORMAL_FLUSH
         out: list[tuple[float, float]] = []
         append_f = out.append
         for rl, rr in frames:
             if not (-1.0 <= rl <= 1.0):
-                rl = (1.0 if rl > 1.0 else -1.0) if isf(rl) else 0.0
+                rl = _clamp_unit_sample(rl)
             if not (-1.0 <= rr <= 1.0):
-                rr = (1.0 if rr > 1.0 else -1.0) if isf(rr) else 0.0
+                rr = _clamp_unit_sample(rr)
             yl = lb0 * rl + lz1
             lz1, lz2 = lb1 * rl - la1 * yl + lz2, lb2 * rl - la2 * yl
             if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
@@ -279,17 +279,32 @@ class BiquadFilter:
         return out
 
 
+def _safe_finite_float(value: float) -> float | None:
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    try:
+        fv = float(value)
+    except OverflowError:
+        return None
+    return fv if math.isfinite(fv) else None
+
+
 def _clamp_unit_sample(value: float) -> float:
-    if not math.isfinite(value):
+    if type(value) is float and -1.0 <= value <= 1.0:
+        return value
+    fv = _safe_finite_float(value)
+    if fv is None:
         return 0.0
-    return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
+    return 1.0 if fv > 1.0 else (-1.0 if fv < -1.0 else fv)
 
 
 def soft_clip_boost(sample: float, boost_linear: float) -> float:
     """Apply linear boost followed by smooth tanh soft clipping bounded to [-1.0, 1.0]."""
-    if not math.isfinite(sample) or not math.isfinite(boost_linear):
+    fs = _safe_finite_float(sample)
+    fb = _safe_finite_float(boost_linear)
+    if fs is None or fb is None:
         return 0.0
-    return math.tanh(sample * boost_linear)
+    return math.tanh(fs * fb)
 
 
 class ClickProofMicDsp:
@@ -403,12 +418,12 @@ class ClickProofMicDsp:
         open_sq, close_sq = self._open_hop_sq, self._close_hop_sq
         gate_open, gain, hold_rem = self._gate_open, self._current_gain, self._hold_remaining
         closed_gain, open_step, close_step = self._closed_gain, self._open_step, self._close_step
-        boost, tanh, isfinite = self._boost_linear, math.tanh, math.isfinite
+        boost, tanh = self._boost_linear, math.tanh
         sb, df, in_sq, out_sq, peak = _STATE_SAFE_BOUND, _DENORMAL_FLUSH, 0.0, 0.0, 0.0
         output: list[float] = []
         out_append = output.append
         for x in samples:
-            raw = (1.0 if x > 1.0 else (-1.0 if x < -1.0 else x)) if isfinite(x) else 0.0
+            raw = x if (-1.0 <= x <= 1.0) else _clamp_unit_sample(x)
             in_sq += raw * raw
             filtered = b0 * raw + z1
             z1, z2 = b1 * raw - a1 * filtered + z2, b2 * raw - a2 * filtered

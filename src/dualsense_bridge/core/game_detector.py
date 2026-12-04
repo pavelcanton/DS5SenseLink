@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
-import pathlib
 import re
 import sys
 import threading
@@ -20,6 +19,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from dualsense_bridge.core._runtime._fs_guard import is_windows_reserved_name
 from dualsense_bridge.core.profiles import sanitize_profile_id
 from dualsense_bridge.data import load_json_resource
+from dualsense_bridge.doctor._win32_toolhelp import (
+    MAX_TOOLHELP_ENTRIES as _MAX_TOOLHELP_ENTRIES,
+)
+from dualsense_bridge.doctor._win32_toolhelp import (
+    ProcessEntry32W as _ProcessEntry32W,
+)
+from dualsense_bridge.doctor._win32_toolhelp import (
+    iter_toolhelp_processes as _shared_iter_toolhelp,
+)
 from dualsense_bridge.telemetry.models import VALID_TELEMETRY_SOURCES
 
 PassthroughMode = Literal[
@@ -267,9 +275,6 @@ class ProcessProbe(Protocol):
 
 
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
-_TH32CS_SNAPPROCESS = 0x00000002
-_INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
-_MAX_TOOLHELP_ENTRIES = 4096
 _DEFAULT_FG_CACHE_TTL_S = 1.5
 _SYSTEM_EXES_FILTER: frozenset[str] = frozenset({
     "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "services.exe", "lsass.exe",
@@ -284,23 +289,6 @@ _SYSTEM_EXES_FILTER: frozenset[str] = frozenset({
     "eadesktop.exe", "upc.exe", "ubisoftconnect.exe", "battle.net.exe", "discord.exe",
     "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "code.exe",
 })
-
-
-class _ProcessEntry32W(ctypes.Structure):
-    """Win32 PROCESSENTRY32W for pure Toolhelp32 PPL-safe PID -> exe lookup."""
-
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", wintypes.WCHAR * 260),
-    ]
 
 
 @functools.lru_cache(maxsize=1)
@@ -329,31 +317,12 @@ def _get_win32_fg_libs() -> tuple[Any, Any]:
 
 
 def _iter_toolhelp_processes(kernel32: Any) -> list[tuple[int, str]]:
-    """Enumerate (pid, exe_basename) pairs via pure Toolhelp32 snapshot (PPL-safe)."""
-    create_snap = getattr(kernel32, "CreateToolhelp32Snapshot", None)
-    first_fn = getattr(kernel32, "Process32FirstW", None)
-    next_fn = getattr(kernel32, "Process32NextW", None)
-    if not (callable(create_snap) and callable(first_fn) and callable(next_fn)):
-        return []
-    snap = create_snap(_TH32CS_SNAPPROCESS, 0)
-    if not snap or int(snap) in (-1, _INVALID_HANDLE_VALUE):
-        return []
-    out: list[tuple[int, str]] = []
-    try:
-        entry = _ProcessEntry32W()
-        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
-        ok = bool(first_fn(snap, ctypes.byref(entry)))
-        steps = 0
-        while ok and steps < _MAX_TOOLHELP_ENTRIES:
-            name = pathlib.PureWindowsPath(str(entry.szExeFile)).name.strip()
-            if name:
-                out.append((int(entry.th32ProcessID), name))
-            steps += 1
-            ok = bool(next_fn(snap, ctypes.byref(entry)))
-        return out
-    finally:
-        with contextlib.suppress(OSError):
-            kernel32.CloseHandle(snap)
+    """Enumerate (pid, exe_basename) pairs via shared Toolhelp32 snapshot (PPL-safe)."""
+    return [
+        (pid, name)
+        for pid, _ppid, name in _shared_iter_toolhelp(kernel32, max_entries=_MAX_TOOLHELP_ENTRIES)
+        if name
+    ]
 
 
 def _lookup_exe_via_toolhelp(kernel32: Any, target_pid: int) -> str | None:

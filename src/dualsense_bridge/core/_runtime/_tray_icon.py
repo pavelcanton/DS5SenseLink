@@ -13,16 +13,18 @@ import zlib
 from collections.abc import Callable
 from typing import Any, Literal
 
-from dualsense_bridge.core._runtime._pii import scrub_local_identity
+from dualsense_bridge.core._runtime._pii import (
+    ANSI_ESCAPE_RE,
+    DISALLOWED_CTRL_RE,
+    scrub_local_identity,
+)
 from dualsense_bridge.doctor import scrub_pii_text
 
 TrayVisualStatus = Literal["standby", "usb", "bt", "haptics", "paused", "low_battery"]
 MAX_TOOLTIP_UTF16_UNITS: int = 127
 _SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
-_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_CTRL_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]"
-)
+_ANSI_RE = ANSI_ESCAPE_RE
+_CTRL_RE = DISALLOWED_CTRL_RE
 _OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _SER_RE = re.compile(
     r"(?i)(?:file://[^\s\"'<>|,;)]+|(?<![a-z0-9])(?:serial(?:[_ -]?(?:no|num|number))?|s/n|sn)"
@@ -429,6 +431,33 @@ def _has_shell_taskbar(u32: Any) -> bool | None:
         return bool(find_w("Shell_TrayWnd", None))
     except (OSError, ctypes.ArgumentError, TypeError):
         return None
+
+
+def bind_win32_tray_prototypes(
+    u32: Any, s32: Any, k32: Any, *, msg_t: Any, wc_t: Any, pt_t: Any, nid_t: Any
+) -> None:
+    i32, u32t, u16t, ptr = ctypes.c_int, ctypes.c_uint32, ctypes.c_uint16, ctypes.POINTER
+    vp, ws, wp, lp = ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_size_t, ctypes.c_ssize_t
+    pm, pwc, ppt, pnid = ptr(msg_t), ptr(wc_t), ptr(pt_t), ptr(nid_t)
+    cw = [u32t, ws, ws, u32t, i32, i32, i32, i32, vp, vp, vp, vp]
+    for name, args, res in (
+        ("RegisterClassExW", [pwc], u16t), ("UnregisterClassW", [ws, vp], i32),
+        ("CreateWindowExW", cw, vp), ("DestroyWindow", [vp], i32), ("DestroyMenu", [vp], i32),
+        ("DefWindowProcW", [vp, u32t, wp, lp], lp), ("GetCursorPos", [ppt], i32),
+        ("GetMessageW", [pm, vp, u32t, u32t], i32), ("TranslateMessage", [pm], i32),
+        ("DispatchMessageW", [pm], lp), ("PostQuitMessage", [i32], None),
+        ("PostMessageW", [vp, u32t, wp, lp], i32), ("LoadIconW", [vp, vp], vp),
+        ("RegisterWindowMessageW", [ws], u32t), ("CreatePopupMenu", [], vp),
+        ("AppendMenuW", [vp, u32t, wp, ws], i32), ("SetForegroundWindow", [vp], i32),
+        ("SetMenuDefaultItem", [vp, u32t, u32t], i32), ("DestroyIcon", [vp], i32),
+        ("FindWindowW", [ws, ws], vp), ("TrackPopupMenuEx", [vp, u32t, i32, i32, vp, vp], i32),
+        ("CreateIconFromResourceEx", [vp, u32t, i32, u32t, i32, i32, u32t], vp)):
+        fn = getattr(u32, name)
+        fn.argtypes, fn.restype = args, res
+    s32.Shell_NotifyIconW.argtypes, s32.Shell_NotifyIconW.restype = [u32t, pnid], i32
+    ex = s32.ExtractIconExW
+    ex.argtypes, ex.restype = [ws, i32, ptr(vp), ptr(vp), u32t], u32t
+    k32.GetModuleHandleW.argtypes, k32.GetModuleHandleW.restype = [ws], vp
 
 
 def format_win32_init_error(step: str) -> str:

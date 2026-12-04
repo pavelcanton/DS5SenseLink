@@ -144,6 +144,7 @@ class EasyPresetController:
         self._pending_r2: tuple[TriggerEffect | None, str] | None = None
         self._pending_auto_adapt: bool | None = None
         self._prev_eco_throttle: bool | None = None
+        self._prev_pg_enabled: bool | None = None
         self._restored_preset: str | None = None
         self._playground_active: str | None = None
         self._playground_expires_at: float | None = None
@@ -170,16 +171,20 @@ class EasyPresetController:
                 auto_adapt=bool(em.get("auto_adapt", True)),
             )
             prev_eco = em.get("prev_eco_throttle")
+            prev_pg = em.get("prev_pg_enabled")
             self._prev_eco_throttle = prev_eco if type(prev_eco) is bool else None
+            self._prev_pg_enabled = prev_pg if type(prev_pg) is bool else None
             self._restored_preset = preset if preset != "auto" else None
-    def _persist_state(self, st: EasyModeState, prev_eco: bool | None) -> None:
+    def _persist_state(
+        self, st: EasyModeState, prev_eco: bool | None, prev_pg: bool | None = None
+    ) -> None:
         if self._prefs is None:
             return
         with contextlib.suppress(OSError, ValueError):
             self._prefs.save_easy_mode(
                 preset=st.preset, trigger_strength_pct=st.trigger_strength_pct,
                 haptics_strength_pct=st.haptics_strength_pct, auto_adapt=st.auto_adapt,
-                prev_eco_throttle=prev_eco,
+                prev_eco_throttle=prev_eco, prev_pg_enabled=prev_pg,
             )
     def get_state(self) -> EasyModeState:
         with self._lock:
@@ -284,14 +289,44 @@ class EasyPresetController:
                 self._engine.clear_manual_override(now=now)
     def _is_yield_active(self) -> bool:
         return bool(getattr(self._engine, "is_yielding_hid", False))
-    def _read_current_eco_throttle(self) -> bool:
+    def _read_current_power_guardian(self) -> tuple[bool, bool]:
         get_pg = getattr(self._engine, "get_power_guardian_status", None)
         if callable(get_pg):
             with contextlib.suppress(Exception):
                 st = get_pg()
                 if isinstance(st, dict) and isinstance(cfg := st.get("config"), dict):
-                    return bool(cfg.get("auto_eco_throttle_enabled", True))
-        return True
+                    return (
+                        bool(cfg.get("enabled", True)),
+                        bool(cfg.get("auto_eco_throttle_enabled", True)),
+                    )
+        return True, True
+    def _read_current_eco_throttle(self) -> bool:
+        return self._read_current_power_guardian()[1]
+    def _sync_eco_power_guardian(self, spec: _PresetSpec, *, prev_preset: EasyPresetId) -> None:
+        with self._lock:
+            saved_eco, saved_pg = self._prev_eco_throttle, self._prev_pg_enabled
+        if spec.eco:
+            if prev_preset != "eco" and (saved_eco is None or saved_pg is None):
+                cur_pg, cur_eco = self._read_current_power_guardian()
+                with self._lock:
+                    if self._prev_pg_enabled is None:
+                        self._prev_pg_enabled = cur_pg
+                    if self._prev_eco_throttle is None:
+                        self._prev_eco_throttle = cur_eco
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                self._engine.update_power_guardian_config(
+                    {"enabled": True, "auto_eco_throttle_enabled": True}
+                )
+        elif prev_preset == "eco":
+            restore_eco = True if saved_eco is None else saved_eco
+            restore_pg = True if saved_pg is None else saved_pg
+            with self._lock:
+                self._prev_eco_throttle = None
+                self._prev_pg_enabled = None
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                self._engine.update_power_guardian_config(
+                    {"enabled": restore_pg, "auto_eco_throttle_enabled": restore_eco}
+                )
     def _apply_haptics_and_eco(
         self, st: EasyModeState, spec: _PresetSpec, *, prev_preset: EasyPresetId,
         preset_changed: bool,
@@ -306,25 +341,8 @@ class EasyPresetController:
                     transient_boost=spec.transient)
             else:
                 self._engine.configure_haptics(haptics_gain=gain)
-        if not preset_changed:
-            return
-        with self._lock:
-            saved_eco = self._prev_eco_throttle
-        if spec.eco:
-            if prev_preset != "eco" and saved_eco is None:
-                saved_eco = self._read_current_eco_throttle()
-                with self._lock:
-                    self._prev_eco_throttle = saved_eco
-            with contextlib.suppress(OSError, RuntimeError, ValueError):
-                self._engine.update_power_guardian_config(
-                    {"enabled": True, "auto_eco_throttle_enabled": True}
-                )
-        elif prev_preset == "eco":
-            restore = True if saved_eco is None else saved_eco
-            with self._lock:
-                self._prev_eco_throttle = None
-            with contextlib.suppress(OSError, RuntimeError, ValueError):
-                self._engine.update_power_guardian_config({"auto_eco_throttle_enabled": restore})
+        if preset_changed:
+            self._sync_eco_power_guardian(spec, prev_preset=prev_preset)
     def _apply_auto_adapt(self, enabled: bool, *, r2: int) -> bool:
         if not enabled and r2 >= _R2_MID_PULL_THRESHOLD:
             with self._lock:
@@ -416,7 +434,7 @@ class EasyPresetController:
             with contextlib.suppress(Exception):
                 flash(preset, yield_active=yield_active, r2=r2,
                       vcm_tap_cb=self._schedule_vcm_tap)
-    def _consume_expired_previews(self, ts: float) -> EasyModeState | None:
+    def _consume_expired_previews(self, ts: float) -> tuple[bool, bool, EasyModeState]:
         with self._lock:
             pg_exp = (
                 self._playground_expires_at is not None and ts >= self._playground_expires_at
@@ -427,7 +445,7 @@ class EasyPresetController:
                 self._playground_active = None
             if rb_exp:
                 self._rumble_expires_at = None
-            return self._state if (pg_exp or rb_exp) else None
+            return pg_exp, rb_exp, self._state
 
     def _pop_released_pending(
         self, l2_down: bool, r2_down: bool
@@ -458,6 +476,30 @@ class EasyPresetController:
                 self._playground_active, self._playground_expires_at, self._state,
             )
 
+    def _apply_pending_playground(
+        self, pg_active: str, pg_exp_ts: float | None, *, rem_l: Any, rem_r: Any,
+        ts: float, clean_now: float | None, flush: bool,
+    ) -> bool:
+        if pg_exp_ts is not None and ts >= pg_exp_ts:
+            with self._lock:
+                if self._playground_active == pg_active:
+                    self._playground_active = None
+                    self._playground_expires_at = None
+            return False
+        pg_l, pg_r = _PLAYGROUND_EFFECTS[pg_active]
+        cur_l, cur_r, _ = self._current_wire_triggers(now=clean_now)
+        cmd = self._build_trigger_command(
+            left_trigger=cur_l if rem_l is not None else pg_l,
+            right_trigger=cur_r if rem_r is not None else pg_r,
+            left_held=rem_l is not None, right_held=rem_r is not None,
+        )
+        rem_ttl = max(0.05, pg_exp_ts - ts) if pg_exp_ts is not None else _PLAYGROUND_TTL_S
+        self._write_manual_layer(
+            cmd, label=f"easy:playground:{pg_active}", ttl_seconds=rem_ttl,
+            now=clean_now, flush=flush,
+        )
+        return True
+
     def poll_pending_release(
         self, *, now: float | None = None, flush: bool = True
     ) -> bool:
@@ -467,11 +509,18 @@ class EasyPresetController:
             return False
         ts = float(self._clock()) if clean_now is None else clean_now
         l2, r2 = self._current_l2(), self._current_r2()
-        if (exp_st := self._consume_expired_previews(ts)) is not None:
+        pg_exp, rb_exp, exp_st = self._consume_expired_previews(ts)
+        if pg_exp:
             self._apply_triggers_and_led(
                 exp_st, _PRESET_SPECS[exp_st.preset], yield_active=False, l2=l2, r2=r2,
                 now=clean_now, flash_mode=False, sync_adapt=False, flush=flush,
             )
+            return True
+        if rb_exp:
+            flush_fn = getattr(self._engine, "_flush_output_safe", None)
+            if flush and callable(flush_fn):
+                with contextlib.suppress(OSError, RuntimeError):
+                    flush_fn(now=clean_now, note="easy:feel_rumble_end")
             return True
         popped = self._pop_released_pending(
             l2 >= _R2_MID_PULL_THRESHOLD, r2 >= _R2_MID_PULL_THRESHOLD
@@ -484,21 +533,14 @@ class EasyPresetController:
                 self._engine.set_auto_profile_enabled(pend_adapt)
         if pend_l is None and pend_r is None:
             return True
-        if pg_active is not None and pg_active in _PLAYGROUND_EFFECTS:
-            pg_l, pg_r = _PLAYGROUND_EFFECTS[pg_active]
-            cur_l, cur_r, _ = self._current_wire_triggers(now=clean_now)
-            cmd = self._build_trigger_command(
-                left_trigger=cur_l if rem_l is not None else pg_l,
-                right_trigger=cur_r if rem_r is not None else pg_r,
-                left_held=rem_l is not None, right_held=rem_r is not None,
+        if (
+            pg_active is not None
+            and pg_active in _PLAYGROUND_EFFECTS
+            and self._apply_pending_playground(
+                pg_active, pg_exp_ts, rem_l=rem_l, rem_r=rem_r,
+                ts=ts, clean_now=clean_now, flush=flush,
             )
-            rem_ttl = (
-                max(0.05, pg_exp_ts - ts) if pg_exp_ts is not None else _PLAYGROUND_TTL_S
-            )
-            self._write_manual_layer(
-                cmd, label=f"easy:playground:{pg_active}", ttl_seconds=rem_ttl,
-                now=clean_now, flush=flush,
-            )
+        ):
             return True
         self._apply_triggers_and_led(
             st, _PRESET_SPECS[st.preset], yield_active=False, l2=l2, r2=r2,
@@ -548,8 +590,8 @@ class EasyPresetController:
         )
         with self._lock:
             has_pending = self._pending_r2 is not None or self._pending_auto_adapt is not None
-            prev_eco = self._prev_eco_throttle
-        self._persist_state(nxt, prev_eco)
+            prev_eco, prev_pg = self._prev_eco_throttle, self._prev_pg_enabled
+        self._persist_state(nxt, prev_eco, prev_pg)
         return nxt.to_dict() | {"r2_deferred": bool(r2_def or adapt_def or has_pending)}
     def cycle_preset(self, delta: int = 1, *, now: float | None = None) -> dict[str, object]:
         if isinstance(delta, bool) or not isinstance(delta, int):
@@ -585,7 +627,15 @@ class EasyPresetController:
             enable_rumble=True, preserve_audio_haptics=True,
         )
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            arb.set_layer("MANUAL_LAB", cmd, label="easy:feel_rumble", ttl_seconds=0.16, now=now)
+            try:
+                arb.set_layer(
+                    "MANUAL_LAB", cmd, label="easy:feel_rumble", ttl_seconds=0.16,
+                    now=now, restore_previous=True,
+                )
+            except TypeError:
+                arb.set_layer(
+                    "MANUAL_LAB", cmd, label="easy:feel_rumble", ttl_seconds=0.16, now=now,
+                )
             with self._lock:
                 self._rumble_expires_at = now + 0.16
             flush_fn(now=now, note="easy:feel_rumble")

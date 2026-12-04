@@ -64,6 +64,7 @@ from dualsense_bridge.web.http_utils import (
     reject_null_fields,
     safe_static_file_response,
     sanitize_error_message,
+    strict_json_response,
     strict_optional_str,
     strict_str,
     validate_catalog_id,
@@ -293,7 +294,7 @@ async def _handle_recipe_export(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": {"code": code, "length": len(code)}})
+    return strict_json_response({"ok": True, "data": {"code": code, "length": len(code)}})
 
 
 async def _apply_and_save_recipe(
@@ -340,7 +341,7 @@ async def _handle_recipe_import(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response(
+    return strict_json_response(
         {
             "ok": True,
             "data": {
@@ -371,12 +372,12 @@ async def _handle_channel_test(request: web.Request) -> web.Response:
     raw_reason = result.get("reason")
     if isinstance(raw_reason, str) and raw_reason:
         result["reason"] = sanitize_error_message(ValueError(raw_reason))
-    return web.json_response({"ok": True, "data": result})
+    return strict_json_response({"ok": True, "data": result})
 
 
 async def _handle_audio_trigger_get(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
-    return web.json_response({"ok": True, "data": engine.get_audio_trigger_status()})
+    return strict_json_response({"ok": True, "data": engine.get_audio_trigger_status()})
 
 
 async def _handle_audio_trigger_update(request: web.Request) -> web.Response:
@@ -389,7 +390,7 @@ async def _handle_audio_trigger_update(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 async def _handle_audio_trigger_test(request: web.Request) -> web.Response:
@@ -408,7 +409,7 @@ async def _handle_audio_trigger_test(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 class ModPreviewRequest(BaseModel):
@@ -617,7 +618,7 @@ async def _handle_mods_plan(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": plan})
+    return strict_json_response({"ok": True, "data": plan})
 
 
 async def _handle_mods_preview(request: web.Request) -> web.Response:
@@ -642,7 +643,7 @@ async def _handle_mods_preview(request: web.Request) -> web.Response:
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     out = {**preview, "target_label": _extract_leaf_label(str(resolved))}
-    return web.json_response({"ok": True, "data": out})
+    return strict_json_response({"ok": True, "data": out})
 
 
 def _rollback_game_and_clear_yield(app: web.Application, game_id: str) -> dict[str, Any]:

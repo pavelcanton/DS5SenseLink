@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import ssl
 import stat
 import sys
 import uuid
@@ -18,6 +19,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
+from aiohttp.abc import AbstractResolver
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -227,9 +229,12 @@ def _validate_release_page_url(
 
 
 def _build_github_headers() -> dict[str, str]:
+    from dualsense_bridge import __version__
+
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "DualSenseBridge-CatalogUpdater/0.5",
+        "Accept-Encoding": "identity",
+        "User-Agent": f"DualSenseBridge-CatalogUpdater/{__version__}",
     }
     raw_token = os.environ.get("GITHUB_TOKEN", "")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token):
@@ -238,6 +243,37 @@ def _build_github_headers() -> dict[str, str]:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers
+
+
+def _make_safe_connector(
+    resolver: AbstractResolver | None = None,
+) -> tuple[Any, aiohttp.TCPConnector]:
+    from dualsense_bridge.mods._http_safe import _SafeIpResolver
+
+    safe_resolver = _SafeIpResolver(resolver)
+    connector = aiohttp.TCPConnector(
+        resolver=safe_resolver,
+        ssl=ssl.create_default_context(),
+        force_close=True,
+        ttl_dns_cache=0,
+    )
+    return safe_resolver, connector
+
+
+def _parse_github_json_body(raw: bytes, api_path: str) -> ReleasePayload:
+    try:
+        payload = _strict_json_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        print(
+            f"[warn] Could not parse response for {api_path}: {type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return None
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, list):
+        return [item for item in payload[:30] if isinstance(item, dict)]
+    return None
 
 
 async def _read_bounded_response(content: Any, max_bytes: int) -> bytes | None:
@@ -260,11 +296,18 @@ _RETRY_BACKOFF_BASE_S: float = 0.05
 
 
 async def _fetch_with_session(session: aiohttp.ClientSession, url: str) -> ReleasePayload:
+    from dualsense_bridge.mods._http_safe import FORBIDDEN_HTTP_PORT
+
     safe_url = _validate_github_api_url(url)
-    api_path = urlsplit(safe_url).path
+    parsed = urlsplit(safe_url)
+    if parsed.port == FORBIDDEN_HTTP_PORT:
+        raise ValueError(f"Blocked forbidden port {FORBIDDEN_HTTP_PORT}")
+    api_path = parsed.path
     for attempt in range(_MAX_FETCH_ATTEMPTS):
         try:
-            async with session.get(safe_url, allow_redirects=False) as resp:
+            async with session.get(
+                safe_url, allow_redirects=False, auto_decompress=False
+            ) as resp:
                 if resp.status in (401, 403, 429):
                     msg = f"GitHub API auth/rate-limit error (HTTP {resp.status}) for {api_path}"
                     print(f"[error] {msg}", file=sys.stderr)
@@ -296,12 +339,7 @@ async def _fetch_with_session(session: aiohttp.ClientSession, url: str) -> Relea
                         file=sys.stderr,
                     )
                     return None
-                payload = _strict_json_loads(raw.decode("utf-8"))
-                if isinstance(payload, dict):
-                    return payload
-                if isinstance(payload, list):
-                    return [item for item in payload[:30] if isinstance(item, dict)]
-                return None
+                return _parse_github_json_body(raw, api_path)
         except (
             aiohttp.ClientError,
             OSError,
@@ -317,32 +355,43 @@ async def _fetch_with_session(session: aiohttp.ClientSession, url: str) -> Relea
                 continue
             print(f"[warn] Could not query {api_path}: {type(exc).__name__}", file=sys.stderr)
             return None
-        except (ValueError, RecursionError) as exc:
-            print(f"[warn] Could not query {api_path}: {type(exc).__name__}", file=sys.stderr)
-            return None
     return None
 
 
-async def _fetch_releases_batch_async(urls: Sequence[str]) -> dict[str, ReleasePayload]:
+async def _fetch_releases_batch_async(
+    urls: Sequence[str], *, resolver: AbstractResolver | None = None
+) -> dict[str, ReleasePayload]:
     headers = _build_github_headers()
     timeout = aiohttp.ClientTimeout(total=15.0)
     results: dict[str, ReleasePayload] = {}
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session:
-        for url in urls:
-            results[url] = await _fetch_with_session(session, url)
-    return results
+    safe_resolver, connector = _make_safe_connector(resolver)
+    try:
+        async with aiohttp.ClientSession(
+            connector=connector, timeout=timeout, headers=headers, trust_env=False
+        ) as session:
+            for url in urls:
+                results[url] = await _fetch_with_session(session, url)
+        return results
+    finally:
+        await safe_resolver.close()
 
 
-def _default_github_fetch(url: str) -> ReleasePayload:
+def _default_github_fetch(
+    url: str, *, resolver: AbstractResolver | None = None
+) -> ReleasePayload:
     safe_url = _validate_github_api_url(url)
 
     async def _single() -> ReleasePayload:
         headers = _build_github_headers()
         timeout = aiohttp.ClientTimeout(total=15.0)
-        async with aiohttp.ClientSession(
-            timeout=timeout, headers=headers, trust_env=False
-        ) as session:
-            return await _fetch_with_session(session, safe_url)
+        safe_resolver, connector = _make_safe_connector(resolver)
+        try:
+            async with aiohttp.ClientSession(
+                connector=connector, timeout=timeout, headers=headers, trust_env=False
+            ) as session:
+                return await _fetch_with_session(session, safe_url)
+        finally:
+            await safe_resolver.close()
 
     return asyncio.run(_single())
 

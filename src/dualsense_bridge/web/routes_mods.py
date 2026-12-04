@@ -41,6 +41,7 @@ from dualsense_bridge.web.http_utils import (
     is_disallowed_text_char,
     parse_json_object,
     sanitize_error_message,
+    strict_json_response,
     validate_catalog_id,
     validate_safe_optional_text,
     validate_safe_text,
@@ -236,7 +237,7 @@ async def _handle_mods_catalog(request: web.Request) -> web.Response:
         )
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 async def _handle_mods_download(request: web.Request) -> web.Response:
     downloader = request.app[APP_MOD_DOWNLOADER_KEY]
@@ -256,7 +257,7 @@ async def _handle_mods_download(request: web.Request) -> web.Response:
             **result,
             "staged": [_public_staged_record(r) if isinstance(r, Mapping) else r for r in staged],
         }
-    return web.json_response({"ok": True, "data": result})
+    return strict_json_response({"ok": True, "data": result})
 
 async def _read_bounded_part_text(part: aiohttp.BodyPartReader, max_bytes: int = 256) -> str:
     buf, chunk_size = bytearray(), max(1024, max_bytes + 1)
@@ -519,7 +520,7 @@ async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
         return error_json(sanitize_error_message(exc), status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": _public_staged_record(rec.to_dict())})
+    return strict_json_response({"ok": True, "data": _public_staged_record(rec.to_dict())})
 
 
 def resolve_mod_target_dir(
@@ -581,7 +582,7 @@ async def _handle_mods_uninstall(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": res})
+    return strict_json_response({"ok": True, "data": res})
 
 
 async def _handle_games_scan(request: web.Request) -> web.Response:
@@ -596,7 +597,7 @@ async def _handle_games_scan(request: web.Request) -> web.Response:
             installed = await asyncio.to_thread(scan_installed_games)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response(
+    return strict_json_response(
         {
             "ok": True,
             "data": {"installed_games": [_public_installed_game(g.to_dict()) for g in installed]},
@@ -616,7 +617,7 @@ async def _handle_buyers_guide(request: web.Request) -> web.Response:
         guide = await asyncio.to_thread(_load_buyers_guide, manager)
     except (OSError, RuntimeError, ValueError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": guide})
+    return strict_json_response({"ok": True, "data": guide})
 
 
 class ModInstallRequest(BaseModel):
@@ -714,7 +715,7 @@ async def exec_mods_install(request: web.Request, *, force_bundle: bool = False)
                     "version": entry.version, "file_count": 0,
                 },
             )
-            return web.json_response(
+            return strict_json_response(
                 {"ok": True, "data": {**primary, "installed_steps": steps,
                                       "direct_hid_yield_enabled": y_on}}
             )
@@ -736,7 +737,7 @@ async def exec_mods_install(request: web.Request, *, force_bundle: bool = False)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
     pub = _public_installed_record(rec.to_dict())
-    return web.json_response({"ok": True, "data": {**pub, "direct_hid_yield_enabled": y_on}})
+    return strict_json_response({"ok": True, "data": {**pub, "direct_hid_yield_enabled": y_on}})
 
 async def _handle_mods_install(request: web.Request) -> web.Response:
     return await exec_mods_install(request, force_bundle=False)

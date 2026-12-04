@@ -6,11 +6,13 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import pathlib
 import queue
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -22,6 +24,7 @@ import uuid
 from collections import deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     import aiohttp
@@ -220,12 +223,13 @@ def _is_symlink_or_junction(path: pathlib.Path) -> bool:
 
 def _has_symlink_or_junction_component(path: pathlib.Path) -> bool:
     normalized = pathlib.Path(os.path.abspath(path))
-    if _is_symlink_or_junction(normalized):
+    parts = normalized.parts
+    if not parts:
         return True
-    for parent in normalized.parents:
-        if parent == parent.parent:
-            break
-        if _is_symlink_or_junction(parent):
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        if _is_symlink_or_junction(cursor):
             return True
     return False
 
@@ -383,7 +387,11 @@ def build_executable(*, onedir: bool = False, skip_icon: bool = False) -> pathli
 
 def _isolated_smoke_env(data_dir: pathlib.Path) -> dict[str, str]:
     env = dict(os.environ)
+    smoke_tmp = data_dir / "tmp"
+    smoke_tmp.mkdir(parents=True, exist_ok=True)
     env["DUALSENSE_DATA_DIR"] = str(data_dir)
+    env["TEMP"] = str(smoke_tmp)
+    env["TMP"] = str(smoke_tmp)
     env["DUALSENSE_NO_BROWSER"] = "1"
     env["DUALSENSE_NO_PAUSE"] = "1"
     env["DUALSENSE_MOCK"] = "1"
@@ -696,9 +704,70 @@ def _kill_process_tree_win32(proc: subprocess.Popen[str]) -> None:
             proc.wait(timeout=5.0)
 
 
-def _terminate_process(proc: subprocess.Popen[str]) -> None:
+def _request_http_shutdown(base_url: str) -> None:
+    parsed = urlparse(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port
+    if port is None or port == _RUDESKTOP_PORT:
+        return
+    origin = f"http://{host}:{port}"
+    with contextlib.suppress(OSError, http.client.HTTPException, ValueError):
+        conn = http.client.HTTPConnection(host, port, timeout=2.0)
+        try:
+            conn.request("GET", "/api/state", headers={"Origin": origin, "Connection": "close"})
+            resp = conn.getresponse()
+            doc = json.loads(resp.read(262_144).decode("utf-8"))
+            token = doc.get("data", {}).get("csrf_token", "") if isinstance(doc, dict) else ""
+        finally:
+            conn.close()
+        if not isinstance(token, str) or not token:
+            return
+        conn2 = http.client.HTTPConnection(host, port, timeout=2.0)
+        try:
+            conn2.request(
+                "POST",
+                "/api/shutdown",
+                body=b"{}",
+                headers={
+                    "Origin": origin,
+                    "Content-Type": "application/json",
+                    _CSRF_HEADER: token,
+                    "Connection": "close",
+                },
+            )
+            conn2.getresponse().read(4096)
+        finally:
+            conn2.close()
+
+
+def _try_graceful_terminate(
+    proc: subprocess.Popen[str], *, base_url: str | None = None
+) -> bool:
+    if base_url:
+        _request_http_shutdown(base_url)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=3.0)
+        if proc.poll() is not None:
+            return True
+    if sys.platform == "win32":
+        sig = getattr(signal, "CTRL_BREAK_EVENT", None)
+        if isinstance(sig, int):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                proc.send_signal(sig)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=3.0)
+            if proc.poll() is not None:
+                return True
+    return proc.poll() is not None
+
+
+def _terminate_process(
+    proc: subprocess.Popen[str], *, base_url: str | None = None
+) -> None:
     try:
         if proc.poll() is not None:
+            return
+        if _try_graceful_terminate(proc, base_url=base_url):
             return
         if sys.platform == "win32":
             _kill_process_tree_win32(proc)
@@ -747,12 +816,14 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
         except OSError:
             we_bound_8765 = False
 
-        res_busy = _run_cli_cmd(exe_path, (), env, timeout_s=25.0)
-        if res_busy.returncode == 0 or "Could not bind Web UI" not in res_busy.stderr:
-            raise AssertionError(
-                f"Zero-arg port-busy check failed (rc={res_busy.returncode}): "
-                f"out={_scrub_excerpt(res_busy.stdout)!r}, err={_scrub_excerpt(res_busy.stderr)!r}"
-            )
+        if we_bound_8765:
+            res_busy = _run_cli_cmd(exe_path, (), env, timeout_s=25.0)
+            if res_busy.returncode == 0 or "Could not bind Web UI" not in res_busy.stderr:
+                raise AssertionError(
+                    f"Zero-arg port-busy check failed (rc={res_busy.returncode}): "
+                    f"out={_scrub_excerpt(res_busy.stdout)!r}, "
+                    f"err={_scrub_excerpt(res_busy.stderr)!r}"
+                )
     finally:
         blocker.close()
 
@@ -762,11 +833,12 @@ def _verify_zero_arg_frozen_launch(exe_path: pathlib.Path, env: dict[str, str]) 
 
     print("[smoke] Verifying zero-arg double-click frozen launch on 127.0.0.1:8765...", flush=True)
     proc = _spawn_server_process([str(exe_path)], env)
+    base_url: str | None = None
     try:
         base_url, _lines = _wait_for_server_url(proc, timeout_s=30.0)
         asyncio.run(_verify_zero_arg_ready(base_url))
     finally:
-        _terminate_process(proc)
+        _terminate_process(proc, base_url=base_url)
 
 
 def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -> None:
@@ -786,12 +858,13 @@ def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -
             str(validated_exe), "serve", "--mock", "--port", "0", "--udp-port", "0", "--no-browser",
         ]
         proc = _spawn_server_process(serve_cmd, env)
+        base_url: str | None = None
         try:
             base_url, _lines = _wait_for_server_url(proc, timeout_s=30.0)
             print(f"[smoke] Server listening at {base_url}; verifying HTTP/CSRF/WS...", flush=True)
             asyncio.run(_verify_live_http_and_ws(base_url))
         finally:
-            _terminate_process(proc)
+            _terminate_process(proc, base_url=base_url)
         _verify_zero_arg_frozen_launch(validated_exe, env)
         print("[smoke] All standalone .exe smoke checks PASSED!", flush=True)
 

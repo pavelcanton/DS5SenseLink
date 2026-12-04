@@ -410,9 +410,12 @@ class _WaveInCapsW(ctypes.Structure):
     ]
 
 
-def _is_dualsense_audio_name(name: str) -> bool:
-    lower = name.lower()
-    return "dualsense" in lower or "wireless controller" in lower
+def _is_dualsense_audio_name(
+    name: str, *, channels: int = 0, direction: str = "output"
+) -> bool:
+    from dualsense_bridge.audio._com_primitives import is_dualsense_audio_name
+
+    return is_dualsense_audio_name(name, channels=channels, direction=direction)
 
 
 def _load_winmm() -> Any:
@@ -454,7 +457,9 @@ def enumerate_winmm_audio_devices() -> list[AudioEndpointInfo]:
                     name=name,
                     direction="output",
                     channels=int(caps.wChannels),
-                    is_dualsense=_is_dualsense_audio_name(name),
+                    is_dualsense=_is_dualsense_audio_name(
+                        name, channels=int(caps.wChannels), direction="output"
+                    ),
                 )
             )
 
@@ -469,7 +474,9 @@ def enumerate_winmm_audio_devices() -> list[AudioEndpointInfo]:
                     name=name,
                     direction="input",
                     channels=int(in_caps.wChannels),
-                    is_dualsense=_is_dualsense_audio_name(name),
+                    is_dualsense=_is_dualsense_audio_name(
+                        name, channels=int(in_caps.wChannels), direction="input"
+                    ),
                 )
             )
     return endpoints

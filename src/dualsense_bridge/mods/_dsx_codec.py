@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from dualsense_bridge.doctor._fs_primitives import scrub_windows_paths
 from dualsense_bridge.mods._dsx_wav import (
     EXTENSIBLE_SUBFORMATS,
     WAV_FMT_EXTENSIBLE,
@@ -31,7 +32,6 @@ from dualsense_bridge.mods._dsx_wav import (
 from dualsense_bridge.mods._dsx_wav import (
     MAX_DSX_WAV_RESAMPLED_FRAMES as MAX_DSX_WAV_RESAMPLED_FRAMES,
 )
-from dualsense_bridge.mods._fs_safe import scrub_windows_paths
 from dualsense_bridge.protocol.constants import MuteLedMode, TriggerOpcode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import (
@@ -640,6 +640,7 @@ class _PendingPacketState:
     mod_count: int = 0
     mod_last_type: int = 0
     haptics: tuple[int, int] | None = None
+    haptics_count: int = 0
     audio_b64: str | None = None
 
     def clear_mod(self) -> None:
@@ -654,8 +655,7 @@ class _PendingPacketState:
     def reset(self) -> None:
         self.triggers.clear()
         self.clear_mod()
-        self.haptics = None
-        self.audio_b64 = None
+        self.haptics, self.haptics_count, self.audio_b64 = None, 0, None
 
 
 def _stage_led_trigger_or_rumble(
@@ -811,17 +811,19 @@ def _flush_coalesced_haptics(
     engine: DualSenseWorkbenchEngine,
     pending_haptics: tuple[int, int] | None,
     errors: list[str],
-) -> None:
+) -> bool:
     if pending_haptics is None:
-        return
+        return False
     try:
         engine.run_haptics_pipeline(
             [], rumble_left=pending_haptics[0], rumble_right=pending_haptics[1]
         )
+        return True
     except (OSError, RuntimeError) as exc:
         scrubbed = scrub_windows_paths(str(exc))
         _LOGGER.warning("HID error running coalesced DSX haptics: %s", scrubbed)
         errors.append(scrub_windows_paths(f"DSX coalesced haptics HID error: {exc}"))
+        return False
 
 
 def _flush_coalesced_audio(
@@ -901,21 +903,25 @@ def _apply_single_dsx_instruction(
         return 0, False
     if itype == DsxInstructionType.HAPTIC_FEEDBACK:
         state.haptics = (_clamp(_as_int(p, 1, 128), 0, 255), _clamp(_as_int(p, 2, 128), 0, 255))
-        return 1, False
+        state.haptics_count += 1
+        return 0, False
     if itype == DsxInstructionType.AUDIO_PLAY_BASE64:
         if len(p) < 2 or not isinstance(p[1], str):
             raise ValueError("AUDIO_PLAY_BASE64 requires a base64 string at Parameters[1]")
         state.audio_b64 = _validate_base64_audio_payload(p[1])
         return 0, False
     if itype == DsxInstructionType.RESET_TO_USER_SETTINGS:
-        superseded = state.mod_count + sum(c for _, c, _ in state.triggers.values())
+        superseded = (
+            state.mod_count + state.haptics_count + sum(c for _, c, _ in state.triggers.values())
+        )
         state.reset()
         engine.reset_mod_override()
         return superseded + 1, False
     flushed = _flush_pending_controls(engine, state, valid_ttl, errors)
-    _flush_coalesced_haptics(engine, state.haptics, errors)
-    state.haptics = None
-    return flushed + 1, True
+    if _flush_coalesced_haptics(engine, state.haptics, errors):
+        flushed += state.haptics_count
+    state.haptics, state.haptics_count = None, 0
+    return flushed, True
 
 
 def _run_packet_instructions(
@@ -925,9 +931,8 @@ def _run_packet_instructions(
     valid_ttl: float,
     on_base64_audio: Callable[[str], None] | None,
 ) -> DsxProcessResult:
-    applied = blocked = 0
+    applied = blocked = status_requests = 0
     errors: list[str] = []
-    need_status = False
     state = _PendingPacketState()
 
     for instr in packet.instructions:
@@ -936,7 +941,8 @@ def _run_packet_instructions(
                 instr, engine, state, valid_ttl, errors
             )
             applied += delta
-            need_status = need_status or wants_status
+            if wants_status:
+                status_requests += 1
         except UnsafeTriggerOpcodeError as exc:
             blocked += 1
             errors.append(scrub_windows_paths(str(exc)))
@@ -948,10 +954,13 @@ def _run_packet_instructions(
             errors.append(scrub_windows_paths(f"Instruction type {instr.type} HID error: {exc}"))
 
     applied += _flush_pending_controls(engine, state, valid_ttl, errors)
-    _flush_coalesced_haptics(engine, state.haptics, errors)
+    if _flush_coalesced_haptics(engine, state.haptics, errors):
+        applied += state.haptics_count
     if _flush_coalesced_audio(engine, state.audio_b64, on_base64_audio, errors):
         applied += 1
-    status_reply = _safe_build_status_reply(engine, errors) if need_status else None
+    status_reply = _safe_build_status_reply(engine, errors) if status_requests > 0 else None
+    if status_reply is not None:
+        applied += status_requests
     instr_types = tuple(i.type for i in packet.instructions)
     return DsxProcessResult(
         applied, blocked, tuple(errors), status_reply, len(packet.instructions), instr_types
@@ -970,11 +979,8 @@ def _format_validation_error(exc: ValidationError) -> str:
 
 
 def process_dsx_packet(
-    raw_bytes: bytes,
-    engine: DualSenseWorkbenchEngine,
-    *,
-    ttl_seconds: float = 5.0,
-    on_base64_audio: Callable[[str], None] | None = None,
+    raw_bytes: bytes, engine: DualSenseWorkbenchEngine, *,
+    ttl_seconds: float = 5.0, on_base64_audio: Callable[[str], None] | None = None,
 ) -> DsxProcessResult:
     """Validate and dispatch a DSX Legacy UDP JSON packet into the workbench engine."""
     valid_ttl = _validate_ttl_seconds(ttl_seconds)
@@ -988,5 +994,4 @@ def process_dsx_packet(
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         return DsxProcessResult(0, 0, (scrub_windows_paths(f"Invalid DSX JSON packet: {exc}"),))
     return _run_packet_instructions(
-        packet, engine, valid_ttl=valid_ttl, on_base64_audio=on_base64_audio
-    )
+        packet, engine, valid_ttl=valid_ttl, on_base64_audio=on_base64_audio)

@@ -28,6 +28,7 @@ from dualsense_bridge.web.http_utils import (
     require_empty_json_object,
     sanitize_error_message,
     strict_int,
+    strict_json_response,
     strict_str,
     validate_catalog_id,
     validate_rgb_strict,
@@ -167,7 +168,7 @@ async def _handle_catalog_status(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(manager.get_status)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 async def _handle_catalog_sync(request: web.Request) -> web.Response:
@@ -189,7 +190,7 @@ async def _handle_catalog_sync(request: web.Request) -> web.Response:
     out.setdefault("discarded_by_reset", False)
     out.setdefault("skipped_stale", False)
     out.setdefault("reason", "ok")
-    return web.json_response({"ok": True, "data": out})
+    return strict_json_response({"ok": True, "data": out})
 
 
 async def _handle_catalog_reset(request: web.Request) -> web.Response:
@@ -202,7 +203,7 @@ async def _handle_catalog_reset(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(manager.reset_synced)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 def _upsert_game_and_status(
@@ -221,7 +222,7 @@ async def _handle_user_game_upsert(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_user_game_delete(request: web.Request) -> web.Response:
@@ -236,7 +237,7 @@ async def _handle_user_game_delete(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 def _upsert_mod_and_status(
@@ -255,7 +256,7 @@ async def _handle_user_mod_upsert(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 
 async def _handle_user_mod_delete(request: web.Request) -> web.Response:
@@ -270,7 +271,7 @@ async def _handle_user_mod_delete(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": status})
+    return strict_json_response({"ok": True, "data": status})
 
 
 _PROFILE_OPT_INTS: tuple[str, ...] = (
@@ -352,7 +353,7 @@ async def _handle_profile_save_by_id(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": {**saved.model_dump(), "origin": origin}})
+    return strict_json_response({"ok": True, "data": {**saved.model_dump(), "origin": origin}})
 
 
 def _delete_custom_profile_sync(engine: Any, profile_id: str) -> str:

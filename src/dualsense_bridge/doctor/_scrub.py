@@ -467,8 +467,10 @@ def _gather_local_identity_tokens() -> list[tuple[str, str]]:
 
 
 def _scrub_active_env_tokens(text: str) -> str:
-    cleaned = text
+    cleaned, low = text, text.lower()
     for val, placeholder in _gather_local_identity_tokens():
+        if val.lower() not in low:
+            continue
         pattern = re.compile(
             r"(?<![A-Za-z0-9_])" + re.escape(val) + r"(?![A-Za-z0-9_])",
             re.IGNORECASE,
@@ -477,7 +479,33 @@ def _scrub_active_env_tokens(text: str) -> str:
             cleaned = pattern.sub(_make_ambiguous_repl(placeholder), cleaned)
         else:
             cleaned = pattern.sub(placeholder, cleaned)
+        low = cleaned.lower()
     return cleaned
+
+
+_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_~])~[\\/][^\s'\"<>|;,?*]*+")
+
+
+def scrub_hw_net_and_env_pii(text: str) -> str:
+    """Fast linear O(N) scrubber for HWIDs, WASAPI GUIDs, IPs, %ENV%/tilde & host/user tokens."""
+    cleaned = text
+    if "~" in cleaned:
+        cleaned = _TILDE_PATH_RE.sub("<path>", cleaned)
+    if "%" in cleaned:
+        cleaned = _ENV_PII_RE.sub("<path>", cleaned)
+    if "{" in cleaned:
+        cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
+    if "\\" in cleaned or "#" in cleaned:
+        cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
+        cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
+        cleaned = _USB_HWID_RE.sub(r"\1\\\2\\<redacted>", cleaned)
+    if ":" in cleaned:
+        if "[" in cleaned:
+            cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
+        cleaned = _IPV6_CANDIDATE_RE.sub(_scrub_ipv6_repl, cleaned)
+    if "." in cleaned:
+        cleaned = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, cleaned)
+    return _scrub_active_env_tokens(cleaned)
 
 
 def _scrub_pii_text(text: str) -> str:

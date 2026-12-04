@@ -91,7 +91,9 @@ from dualsense_bridge.audio._com_primitives import (
     _load_system_dll,
     _raise_wasapi_hr,
     _vtable_func,
+    com_release,
     enter_pro_audio_mmcss,
+    is_dualsense_audio_name,
     is_dualsense_instance_id,
     leave_pro_audio_mmcss,
     make_guid,
@@ -130,44 +132,34 @@ from dualsense_bridge.audio._win32_timer import (
     _cleanup_high_res_timer_at_exit,
     _ProcessPowerThrottlingState,
     _set_process_timer_throttling,
-    high_res_timer_scope,
 )
 
 logger = logging.getLogger(__name__)
 
-_TIMER_REFCOUNT: int = _wt._TIMER_REFCOUNT
-_TIMER_WINMM_DLL: Any = _wt._TIMER_WINMM_DLL
-_TIMER_K32_DLL: Any = _wt._TIMER_K32_DLL
-_TIMER_POWER_OPTED_OUT: bool = _wt._TIMER_POWER_OPTED_OUT
-_TIMER_ATEXIT_REGISTERED: bool = _wt._TIMER_ATEXIT_REGISTERED
+_DYNAMIC_TIMER_ATTRS: frozenset[str] = frozenset({
+    "_SYNC_TIMER_HELD", "_TIMER_ATEXIT_REGISTERED", "_TIMER_K32_DLL",
+    "_TIMER_POWER_OPTED_OUT", "_TIMER_REFCOUNT", "_TIMER_SAVED_POWER_STATE", "_TIMER_WINMM_DLL",
+})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DYNAMIC_TIMER_ATTRS:
+        return getattr(_wt, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def acquire_high_res_timer_1ms() -> bool:
-    """Facade forwarding 1ms Win32 timer acquire (honors monkeypatched _load_system_dll)."""
     return _wt.acquire_high_res_timer_1ms(_dll_loader=_load_system_dll)
 
 
 def release_high_res_timer_1ms() -> None:
-    """Facade forwarding 1ms Win32 timer release."""
     _wt.release_high_res_timer_1ms()
 
 
 def sync_high_res_timer_1ms(
-    active: bool | None = None,
-    held: bool | None = None,
-    *,
-    enabled: bool | None = None,
+    active: bool | None = None, held: bool | None = None, *, enabled: bool | None = None
 ) -> bool:
-    """Facade forwarding 1ms Win32 timer edge-triggered / boolean sync."""
-    target = active if enabled is None else enabled
-    if target is None:
-        raise TypeError("sync_high_res_timer_1ms requires a boolean active/enabled flag")
-    if held is not None and target == held:
-        return held
-    if target:
-        return acquire_high_res_timer_1ms()
-    release_high_res_timer_1ms()
-    return False
+    return _wt.sync_high_res_timer_1ms(active, held, enabled=enabled, _dll_loader=_load_system_dll)
 
 
 @contextlib.contextmanager
@@ -176,14 +168,14 @@ def _high_res_timer_scope(period_ms: int = 1) -> Iterator[bool]:
         yield acquired
 
 
-def com_release(ptr: int | None) -> None:
-    """Safely call IUnknown::Release on a raw COM interface pointer."""
-    if not ptr:
-        return
-    try:
-        _vtable_func(ptr, 2, wintypes.ULONG)(ptr)
-    except Exception as exc:
-        logger.debug("COM Release failed for ptr=%s: %s", ptr, exc)
+@contextlib.contextmanager
+def high_res_timer_scope(
+    period_ms: int | bool = 1, *, enabled: bool | None = None
+) -> Iterator[bool]:
+    with _wt.high_res_timer_scope(
+        period_ms, enabled=enabled, _dll_loader=_load_system_dll
+    ) as acquired:
+        yield acquired
 
 
 def _read_prop_string(ole32: Any, store_ptr: int, key: PropertyKey) -> str:
@@ -565,8 +557,7 @@ __all__ = [
     "_PROCESS_POWER_THROTTLING_CURRENT_VERSION",
     "_PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION",
     "_PROCESS_POWER_THROTTLING_INFO_CLASS", "_RECOVERABLE_ERROR_MARKERS",
-    "_TIMER_ATEXIT_REGISTERED", "_TIMER_K32_DLL", "_TIMER_LOCK",
-    "_TIMER_POWER_OPTED_OUT", "_TIMER_REFCOUNT", "_TIMER_WINMM_DLL",
+    "_TIMER_LOCK",
     "_UNPACK_512_F32", "AudioEndpointRoutingInfo", "AudioRoutingSnapshot", "ComGuid",
     "DualSenseEndpointVolumeInfo", "PropVariant", "PropertyKey", "RenderSampleFormat",
     "WasapiDeviceInvalidatedError", "WasapiEndpointDescriptor", "WasapiRenderFormat",
@@ -588,7 +579,8 @@ __all__ = [
     "build_capture_float32_format", "com_release", "enter_pro_audio_mmcss",
     "enumerate_wasapi_render_endpoints", "high_res_timer_scope",
     "inspect_audio_routing", "inspect_dualsense_capture_endpoints",
-    "inspect_render_mix_format", "is_dualsense_instance_id", "leave_pro_audio_mmcss",
+    "inspect_render_mix_format", "is_dualsense_audio_name", "is_dualsense_instance_id",
+    "leave_pro_audio_mmcss",
     "make_guid", "release_high_res_timer_1ms", "sanitize_audio_error",
     "set_dualsense_endpoint_volume", "sync_high_res_timer_1ms",
     "unpack_capture_float32_planar", "unpack_capture_float32_stereo",

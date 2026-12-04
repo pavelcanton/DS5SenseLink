@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from dualsense_bridge.audio._com_primitives import BtHapticsSink
 from dualsense_bridge.protocol._validation import mask_mac_address, strip_control_chars
 from dualsense_bridge.protocol.constants import DUALSENSE_EDGE_PID
 from dualsense_bridge.protocol.reports import InputState, OutputCommand, decode_board_revision
@@ -144,14 +145,7 @@ class ControllerTransport(Protocol):
         """Encode and transmit an OutputCommand; return the raw wire bytes sent."""
 
 
-class BtHapticsTransport(Protocol):
-    """Transport capability protocol for Bluetooth 0x32 3 kHz VCM haptic streaming."""
-
-    def prime_bt_audio(self) -> bytes:
-        """Send the mandatory 142-byte BT 0x32 audio/haptics prime report."""
-
-    def send_bt_haptics(self, tlv_64b: bytes) -> bytes:
-        """Send a 142-byte BT 0x32 frame carrying a 64-byte 3 kHz int8 stereo haptic payload."""
+BtHapticsTransport = BtHapticsSink
 
 
 __all__ = [

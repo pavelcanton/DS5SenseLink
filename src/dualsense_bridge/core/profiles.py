@@ -685,6 +685,7 @@ class CommandArbiter:
                 command=base_profile.to_output_command(),
             )
         }
+        self._restore_slots: dict[PrioritySource, ArbitrationSlot] = {}
 
     def _compute_expires(
         self, source: PrioritySource, ts: float, ttl: float | None
@@ -716,9 +717,9 @@ class CommandArbiter:
     def set_layer(
         self, source: PrioritySource, command: OutputCommand, *, label: str = "",
         ttl_seconds: float | None = None, explicit_led_brightness: bool | None = None,
-        now: float | None = None,
+        now: float | None = None, restore_previous: bool = False,
     ) -> None:
-        """Set or replace a priority layer (with optional TTL expiry)."""
+        """Set or replace a priority layer (with optional TTL expiry and auto-restore)."""
         valid_src = _validate_arbiter_source(source)
         valid_cmd, valid_explicit = self._validate_command_and_explicit(
             command, explicit_led_brightness
@@ -728,6 +729,13 @@ class CommandArbiter:
             _enforce_official_audio_triggers(valid_cmd)
         expires = self._compute_expires(valid_src, ts, clean_ttl)
         with self._lock:
+            if restore_previous and valid_src != "DEFAULT" and expires is not None:
+                if valid_src not in self._restore_slots:
+                    prev = self._active_slot_locked(valid_src, ts)
+                    if prev is not None:
+                        self._restore_slots[valid_src] = prev
+            else:
+                self._restore_slots.pop(valid_src, None)
             self._slots[valid_src] = ArbitrationSlot(
                 source=valid_src, label=label or valid_src.lower(), command=valid_cmd,
                 expires_at=expires, explicit_led_brightness=valid_explicit,
@@ -746,6 +754,7 @@ class CommandArbiter:
         ts, clean_ttl = _validate_arbiter_now(now), _validate_arbiter_ttl(ttl_seconds)
         with self._lock:
             existing = self._active_slot_locked(valid_src, ts)
+            self._restore_slots.pop(valid_src, None)
             merged = (
                 merge_output_commands(
                     existing.command, valid_patch, explicit_led_brightness=valid_explicit
@@ -781,6 +790,7 @@ class CommandArbiter:
                 expires_at=None, explicit_led_brightness=None,
             )
             self._slots.pop("MANUAL_LAB", None)
+            self._restore_slots.pop("MANUAL_LAB", None)
 
     def clear_layer(self, source: PrioritySource) -> None:
         """Remove an override layer (DEFAULT cannot be deleted)."""
@@ -788,6 +798,7 @@ class CommandArbiter:
         if valid_src != "DEFAULT":
             with self._lock:
                 self._slots.pop(valid_src, None)
+                self._restore_slots.pop(valid_src, None)
 
     def clear_layer_if_label(self, source: PrioritySource, expected_label: str) -> bool:
         """Atomically clear a non-DEFAULT layer only if its current label matches expected_label."""
@@ -798,6 +809,7 @@ class CommandArbiter:
             slot = self._slots.get(valid_src)
             if slot is not None and slot.label == expected_label:
                 self._slots.pop(valid_src, None)
+                self._restore_slots.pop(valid_src, None)
                 return True
             return False
 
@@ -807,6 +819,10 @@ class CommandArbiter:
             return None
         if slot.expires_at is not None and now >= slot.expires_at:
             self._slots.pop(source, None)
+            prev = self._restore_slots.pop(source, None)
+            if prev is not None and (prev.expires_at is None or now < prev.expires_at):
+                self._slots[source] = prev
+                return prev
             return None
         return slot
 

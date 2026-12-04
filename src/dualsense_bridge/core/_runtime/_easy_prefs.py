@@ -170,11 +170,13 @@ class EasyPrefsStore:
                 hap = easy_raw.get("haptics_strength_pct", 80)
                 adapt = easy_raw.get("auto_adapt", True)
                 prev_eco = easy_raw.get("prev_eco_throttle")
+                prev_pg = easy_raw.get("prev_pg_enabled")
                 if (
                     not isinstance(trig, bool) and isinstance(trig, int) and 0 <= trig <= 100
                     and not isinstance(hap, bool) and isinstance(hap, int) and 0 <= hap <= 100
                     and type(adapt) is bool
                     and (prev_eco is None or type(prev_eco) is bool)
+                    and (prev_pg is None or type(prev_pg) is bool)
                 ):
                     easy_out = {
                         "preset": preset,
@@ -182,6 +184,7 @@ class EasyPrefsStore:
                         "haptics_strength_pct": hap,
                         "auto_adapt": adapt,
                         "prev_eco_throttle": prev_eco,
+                        "prev_pg_enabled": prev_pg,
                     }
         chords = doc.get("chords_enabled")
         return {
@@ -200,6 +203,7 @@ class EasyPrefsStore:
         haptics_strength_pct: int,
         auto_adapt: bool,
         prev_eco_throttle: bool | None = None,
+        prev_pg_enabled: bool | None = None,
     ) -> None:
         clean_preset = str(preset).strip().lower()
         if clean_preset not in _VALID_PRESETS:
@@ -209,6 +213,8 @@ class EasyPrefsStore:
         adapt = _require_bool("auto_adapt", auto_adapt)
         if prev_eco_throttle is not None:
             _require_bool("prev_eco_throttle", prev_eco_throttle)
+        if prev_pg_enabled is not None:
+            _require_bool("prev_pg_enabled", prev_pg_enabled)
         with self._lock:
             doc, is_corrupt = self._read_doc_with_corrupt_locked()
             doc["easy_mode"] = {
@@ -217,6 +223,7 @@ class EasyPrefsStore:
                 "haptics_strength_pct": hap,
                 "auto_adapt": adapt,
                 "prev_eco_throttle": prev_eco_throttle,
+                "prev_pg_enabled": prev_pg_enabled,
             }
             self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
