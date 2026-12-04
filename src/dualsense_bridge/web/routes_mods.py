@@ -41,6 +41,7 @@ from dualsense_bridge.web.http_utils import (
     is_disallowed_text_char,
     parse_json_object,
     sanitize_error_message,
+    strict_json_response,
     validate_catalog_id,
     validate_safe_optional_text,
     validate_safe_text,
@@ -236,7 +237,7 @@ async def _handle_mods_catalog(request: web.Request) -> web.Response:
         )
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": data})
+    return strict_json_response({"ok": True, "data": data})
 
 async def _handle_mods_download(request: web.Request) -> web.Response:
     downloader = request.app[APP_MOD_DOWNLOADER_KEY]
@@ -256,7 +257,7 @@ async def _handle_mods_download(request: web.Request) -> web.Response:
             **result,
             "staged": [_public_staged_record(r) if isinstance(r, Mapping) else r for r in staged],
         }
-    return web.json_response({"ok": True, "data": result})
+    return strict_json_response({"ok": True, "data": result})
 
 async def _read_bounded_part_text(part: aiohttp.BodyPartReader, max_bytes: int = 256) -> str:
     buf, chunk_size = bytearray(), max(1024, max_bytes + 1)
@@ -519,7 +520,7 @@ async def _handle_mods_upload_zip(request: web.Request) -> web.Response:
         return error_json(sanitize_error_message(exc), status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": _public_staged_record(rec.to_dict())})
+    return strict_json_response({"ok": True, "data": _public_staged_record(rec.to_dict())})
 
 
 def resolve_mod_target_dir(
@@ -581,7 +582,7 @@ async def _handle_mods_uninstall(request: web.Request) -> web.Response:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": res})
+    return strict_json_response({"ok": True, "data": res})
 
 
 async def _handle_games_scan(request: web.Request) -> web.Response:
@@ -596,7 +597,7 @@ async def _handle_games_scan(request: web.Request) -> web.Response:
             installed = await asyncio.to_thread(scan_installed_games)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response(
+    return strict_json_response(
         {
             "ok": True,
             "data": {"installed_games": [_public_installed_game(g.to_dict()) for g in installed]},
@@ -616,7 +617,7 @@ async def _handle_buyers_guide(request: web.Request) -> web.Response:
         guide = await asyncio.to_thread(_load_buyers_guide, manager)
     except (OSError, RuntimeError, ValueError) as exc:
         return error_response_for(exc, status=503)
-    return web.json_response({"ok": True, "data": guide})
+    return strict_json_response({"ok": True, "data": guide})
 
 
 class ModInstallRequest(BaseModel):
@@ -648,7 +649,9 @@ class ModInstallRequest(BaseModel):
             raise ValueError("Provide either game_id or target_dir")
         return self
 
-async def _prepare_bundle_entries(app: web.Application, mod_id: str) -> list[ModCatalogEntry]:
+async def _prepare_bundle_entries(
+    app: web.Application, mod_id: str
+) -> tuple[list[ModCatalogEntry], list[ModCatalogEntry]]:
     inst, cat = app[APP_MOD_INSTALLER_KEY], app.get(APP_MOD_CATALOG_KEY)
     dl = app.get(APP_MOD_DOWNLOADER_KEY)
     if cat is None:
@@ -657,24 +660,26 @@ async def _prepare_bundle_entries(app: web.Application, mod_id: str) -> list[Mod
     staged_rows = await asyncio.to_thread(dl.list_staged) if dl is not None else []
     staged_ids = {str(r.get("mod_id", "")) for r in staged_rows}
     todo: list[ModCatalogEntry] = []
+    all_entries: list[ModCatalogEntry] = []
     for step in plan["ordered_steps"]:
-        if step.get("already_installed"):
-            continue
         ent = _validate_catalog_zip_entry(cat, str(step["mod_id"]))
         if ent is None:
+            continue
+        all_entries.append(ent)
+        if step.get("already_installed"):
             continue
         if ent.id not in staged_ids:
             if dl is None or ent.tier != "github_release":
                 raise ValueError(f"Mod {ent.id} must be staged via .zip before installing")
             await dl.download_mod(ent.id)
         todo.append(ent)
-    return todo
+    return todo, all_entries
 
 async def _install_bundle_steps(
     app: web.Application, mod_id: str, target_path: pathlib.Path, *, game_id: str
 ) -> tuple[list[dict[str, Any]], bool]:
     inst = app[APP_MOD_INSTALLER_KEY]
-    todo = await _prepare_bundle_entries(app, mod_id)
+    todo, all_entries = await _prepare_bundle_entries(app, mod_id)
     installed_recs: list[Any] = []
     try:
         for ent in todo:
@@ -683,28 +688,48 @@ async def _install_bundle_steps(
                 game_id=game_id, expected_zip_sha256=ent.pinned_sha256,
             )
             installed_recs.append(rec)
+        yield_on = await asyncio.to_thread(
+            enable_yield_for_installed_mods, app, all_entries, game_id
+        )
     except BaseException:
         for rec in reversed(installed_recs):
             with contextlib.suppress(OSError, ValueError):
                 await asyncio.to_thread(inst.uninstall_mod, rec.mod_id)
         raise
-    yield_on = await asyncio.to_thread(enable_yield_for_installed_mods, app, todo, game_id)
     return [_public_installed_record(r.to_dict()) for r in installed_recs], yield_on
+
+async def _install_single_mod(
+    app: web.Application, inst: ModInstaller, entry: ModCatalogEntry | None,
+    mod_id: str, tpath: pathlib.Path, gid: str,
+) -> tuple[dict[str, Any], bool]:
+    sha = entry.pinned_sha256 if entry is not None else None
+    rec = await asyncio.to_thread(
+        inst.install_staged_zip, mod_id, tpath, game_id=gid, expected_zip_sha256=sha
+    )
+    try:
+        y_on = await asyncio.to_thread(enable_yield_for_installed_mods, app, [entry], gid)
+    except BaseException:
+        with contextlib.suppress(OSError, ValueError):
+            await asyncio.to_thread(inst.uninstall_mod, rec.mod_id)
+        raise
+    return _public_installed_record(rec.to_dict()), y_on
 
 async def exec_mods_install(request: web.Request, *, force_bundle: bool = False) -> web.Response:
     inst, cat = request.app[APP_MOD_INSTALLER_KEY], request.app.get(APP_MOD_CATALOG_KEY)
     try:
         req = ModInstallRequest.model_validate(await parse_json_object(request))
         entry = _validate_catalog_zip_entry(cat, req.mod_id)
+        if force_bundle and entry is None:
+            raise KeyError(f"Unknown mod_id: {req.mod_id}")
         tpath = await asyncio.to_thread(
-            resolve_mod_target_dir, request.app, game_id=req.game_id, target_dir=req.target_dir
-        )
+            resolve_mod_target_dir, request.app, game_id=req.game_id, target_dir=req.target_dir)
+        if req.game_id and entry is not None and entry.games and req.game_id not in entry.games:
+            raise ValueError(f"Mod {entry.id} does not target game {req.game_id}")
         gid = req.game_id or (entry.games[0] if entry is not None and len(entry.games) == 1 else "")
         if (force_bundle or req.include_dependencies) and entry is not None:
             tpath = await asyncio.to_thread(
                 validate_safe_game_dir, tpath,
-                extra_blocked_roots=(inst._staging_root, inst._backup_root),
-            )
+                extra_blocked_roots=(inst.staging_root, inst.backup_root))
             steps, y_on = await _install_bundle_steps(request.app, entry.id, tpath, game_id=gid)
             primary = next(
                 (s for s in steps if s.get("mod_id") == entry.id),
@@ -714,29 +739,26 @@ async def exec_mods_install(request: web.Request, *, force_bundle: bool = False)
                     "version": entry.version, "file_count": 0,
                 },
             )
-            return web.json_response(
+            return strict_json_response(
                 {"ok": True, "data": {**primary, "installed_steps": steps,
                                       "direct_hid_yield_enabled": y_on}}
             )
-        sha = entry.pinned_sha256 if entry is not None else None
-        rec = await asyncio.to_thread(
-            inst.install_staged_zip, req.mod_id, tpath, game_id=gid, expected_zip_sha256=sha
-        )
-        y_on = await asyncio.to_thread(
-            enable_yield_for_installed_mods, request.app, [entry], gid
-        )
+        pub, y_on = await _install_single_mod(request.app, inst, entry, req.mod_id, tpath, gid)
     except (FileNotFoundError, KeyError) as exc:
         return error_json(sanitize_error_message(exc), status=404)
     except (zlib.error, NotImplementedError):
         return error_json("Invalid or corrupted ZIP archive", status=400)
     except (ValidationError, ValueError, zipfile.BadZipFile) as exc:
         return error_response_for(exc, status=400)
+    except TimeoutError:
+        return error_json(
+            "Upstream download request timed out", status=504, error_code="UPSTREAM_TIMEOUT"
+        )
     except aiohttp.ClientError as exc:
         return error_response_for(exc, status=502)
     except (OSError, RuntimeError) as exc:
         return error_response_for(exc, status=503)
-    pub = _public_installed_record(rec.to_dict())
-    return web.json_response({"ok": True, "data": {**pub, "direct_hid_yield_enabled": y_on}})
+    return strict_json_response({"ok": True, "data": {**pub, "direct_hid_yield_enabled": y_on}})
 
 async def _handle_mods_install(request: web.Request) -> web.Response:
     return await exec_mods_install(request, force_bundle=False)

@@ -17,6 +17,10 @@ _ENV_ID_KEYS: tuple[str, ...] = (
     "USERDOMAIN",
 )
 _SEP_RE = re.compile(r"([\s._-]+)")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
+DISALLOWED_CTRL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
+)
 _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset(
     {
         "will", "may", "can", "mark", "bill", "pat", "art", "max", "grant", "grace",

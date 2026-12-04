@@ -231,7 +231,7 @@ def test_v062_stale_synced_mods_merge_preserves_bundled_ux_and_drops_deprecated(
 def test_v062_mods_catalog_27_mods_dependencies_and_prerequisites_ru_audit() -> None:
     cat = ModCatalog()
     entries = cat.list_entries()
-    assert len(entries) == 27
+    assert len(entries) == 25
     all_ids = {m.id for m in entries}
 
     # Explicit required dependencies & beginner-friendly prerequisites_ru

@@ -577,7 +577,9 @@ def _assert_updater_url_namespace_and_md(monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(ValueError, match="control characters"):
         cu._build_github_headers()
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    assert cu._build_github_headers()["User-Agent"].endswith("/0.5")
+    from dualsense_bridge import __version__
+
+    assert cu._build_github_headers()["User-Agent"].endswith(f"/{__version__}")
 
 
 def _assert_updater_schema_and_atomic_writes(

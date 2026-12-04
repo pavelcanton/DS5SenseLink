@@ -28,6 +28,7 @@ from dualsense_bridge.core.recipes import (
     MAX_RECIPE_CHARS,
     RECIPE_PREFIX,
     RECIPE_SCHEMA_VERSION,
+    RECIPE_V2_PREFIX,
     DecodedRecipe,
     RecipeValidationError,
     decode_recipe,
@@ -193,7 +194,8 @@ class TestRecipeCodecFunctional:
     def test_roundtrip_every_builtin_profile(self, profile_id: str) -> None:
         profile = BUILTIN_PROFILES[profile_id]
         code = encode_profile_recipe(profile)
-        assert code.startswith(RECIPE_PREFIX)
+        expected_prefix = RECIPE_V2_PREFIX if profile.haptics_dsp is not None else RECIPE_PREFIX
+        assert code.startswith(expected_prefix)
         assert len(code) <= MAX_RECIPE_CHARS
         assert "=" not in code
         assert code == encode_profile_recipe(profile)  # Strict determinism
@@ -208,6 +210,7 @@ class TestRecipeCodecFunctional:
         assert decoded.player_leds == profile.player_leds
         assert decoded.mute_led == profile.mute_led
         assert decoded.preserve_audio_haptics is profile.preserve_audio_haptics
+        assert decoded.haptics_dsp == profile.haptics_dsp
         assert isinstance(decoded.extras, MappingProxyType)
         assert decoded.extras == {}
 
@@ -231,7 +234,7 @@ class TestRecipeCodecFunctional:
         )
         assert 60 <= len(minimal) <= 180
         fps_code = encode_profile_recipe(BUILTIN_PROFILES["fps_shooter"])
-        assert 60 <= len(fps_code) <= 260
+        assert 60 <= len(fps_code) <= 340
         default_code = encode_profile_recipe(BUILTIN_PROFILES["default"])
         assert 60 <= len(default_code) <= 180
 
@@ -511,20 +514,21 @@ class TestRecipeCodecAdversarialSecurity:
 
     def test_single_bit_flip_in_crc_or_payload_rejected(self) -> None:
         code = encode_profile_recipe(BUILTIN_PROFILES["fps_shooter"])
-        body = code[len(RECIPE_PREFIX) :]
+        prefix = code[: len(RECIPE_PREFIX)]
+        body = code[len(prefix) :]
         raw = bytearray(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
 
         # Flip 1 bit in CRC header (byte 0)
         mut_crc = bytearray(raw)
         mut_crc[0] ^= 0x01
-        code_crc = RECIPE_PREFIX + base64.urlsafe_b64encode(mut_crc).rstrip(b"=").decode("ascii")
+        code_crc = prefix + base64.urlsafe_b64encode(mut_crc).rstrip(b"=").decode("ascii")
         with pytest.raises(RecipeValidationError):
             decode_recipe(code_crc)
 
         # Flip 1 bit in compressed stream body (middle byte)
         mut_body = bytearray(raw)
         mut_body[len(mut_body) // 2] ^= 0x04
-        code_body = RECIPE_PREFIX + base64.urlsafe_b64encode(mut_body).rstrip(b"=").decode("ascii")
+        code_body = prefix + base64.urlsafe_b64encode(mut_body).rstrip(b"=").decode("ascii")
         with pytest.raises(RecipeValidationError):
             decode_recipe(code_body)
 

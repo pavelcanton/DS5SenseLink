@@ -2284,6 +2284,7 @@ def test_session_probe_and_easy_preset_full_branch_coverage(
             raise OSError("denied")
 
     assert ep.get_autostart_enabled(_platform="win32", _winreg_mod=_ErrWinreg()) is False
-    assert ep.set_autostart_enabled(True, _platform="win32", _winreg_mod=_ErrWinreg()) is False
+    with pytest.raises(OSError):
+        ep.set_autostart_enabled(True, _platform="win32", _winreg_mod=_ErrWinreg())
     if sys.platform == "win32":
         assert ep._load_winreg(None) is not None

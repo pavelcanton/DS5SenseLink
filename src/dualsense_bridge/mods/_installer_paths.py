@@ -19,21 +19,18 @@ from dualsense_bridge.mods._fs_safe import (
     scrub_windows_paths,
 )
 from dualsense_bridge.mods.catalog import is_windows_reserved_name
-from dualsense_bridge.paths import APP_DATA_DIR_NAME, user_data_dir
+from dualsense_bridge.paths import (
+    ALLOWED_PF_GAME_LIBRARY_SUBPATHS,
+    APP_DATA_DIR_NAME,
+    user_data_dir,
+)
 
 _WIN_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
 _MAX_ZIP_PATH_DEPTH: int = 32
 _MAX_ZIP_COMPONENT_LEN: int = 128
 _MAX_ZIP_RELPATH_LEN: int = 200
 
-_ALLOWED_PF_GAME_LIBRARY_SUBPATHS: tuple[tuple[str, ...], ...] = (
-    ("steam", "steamapps", "common"),
-    ("epic games",),
-    ("rockstar games",),
-    ("gog galaxy", "games"),
-    ("ubisoft", "ubisoft game launcher", "games"),
-    ("ea games",),
-)
+_ALLOWED_PF_GAME_LIBRARY_SUBPATHS: tuple[tuple[str, ...], ...] = ALLOWED_PF_GAME_LIBRARY_SUBPATHS
 _WIN_ILLEGAL_ZIP_CHARS: frozenset[str] = frozenset('<>|?*"')
 _BLOCKED_ZIP_EXTENSIONS: frozenset[str] = frozenset(
     {

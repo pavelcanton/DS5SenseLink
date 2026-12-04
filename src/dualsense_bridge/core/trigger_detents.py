@@ -84,17 +84,14 @@ class TriggerDetentConfig:
         for name, lo, hi in _FLOAT_BOUNDS:
             object.__setattr__(self, name, _require_finite_float(name, getattr(self, name), lo, hi))
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "enabled": self.enabled, "detent_positions": list(self.detent_positions),
-            "hysteresis": self.hysteresis, "strength": self.strength, "pulse_ms": self.pulse_ms,
-            "pulse_hz": self.pulse_hz, "fire_on_release": self.fire_on_release,
-            "cooldown_ms": self.cooldown_ms,
-        }
+        return {"enabled": self.enabled, "detent_positions": list(self.detent_positions),
+                "hysteresis": self.hysteresis, "strength": self.strength,
+                "pulse_ms": self.pulse_ms, "pulse_hz": self.pulse_hz,
+                "fire_on_release": self.fire_on_release, "cooldown_ms": self.cooldown_ms}
     def with_patch(self, patch: Mapping[str, Any]) -> TriggerDetentConfig:
         if not isinstance(patch, Mapping):
             raise ValueError("patch must be a mapping")
-        bad = sorted(str(k) for k in patch if not isinstance(k, str) or k not in _CONFIG_KEYS)
-        if bad:
+        if bad := sorted(str(k) for k in patch if not isinstance(k, str) or k not in _CONFIG_KEYS):
             raise ValueError(f"Unknown trigger_detents config field(s): {', '.join(bad)}")
         merged = self.to_dict() | dict(patch)
         if isinstance(merged["detent_positions"], list):
@@ -112,12 +109,12 @@ class DetentTickResult:
     active_left_pulses: int = 0
     active_right_pulses: int = 0
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "enabled": self.enabled, "left_fired": list(self.left_fired),
-            "right_fired": list(self.right_fired), "left_release_fired": list(self.left_release_fired),  # noqa: E501
-            "right_release_fired": list(self.right_release_fired),
-            "active_left_pulses": self.active_left_pulses, "active_right_pulses": self.active_right_pulses,  # noqa: E501
-        }
+        return {"enabled": self.enabled, "left_fired": list(self.left_fired),
+                "right_fired": list(self.right_fired),
+                "left_release_fired": list(self.left_release_fired),
+                "right_release_fired": list(self.right_release_fired),
+                "active_left_pulses": self.active_left_pulses,
+                "active_right_pulses": self.active_right_pulses}
 _DISABLED_DETENT_RESULT: DetentTickResult = DetentTickResult(False, (), (), (), (), 0, 0)
 class _ActivePulse:
     __slots__ = ("amp", "decay", "di", "dr", "duration_s", "elapsed_s", "im", "phasor_sr", "pulse_hz", "re", "sample_idx", "sr")  # noqa: E501
@@ -212,7 +209,11 @@ def _sanitize_planar_chan(vals: list[float], n: int) -> tuple[list[float], bool]
     isf, ok, out = math.isfinite, True, list[float]()
     for v in (vals if len(vals) == n else vals[:n]):
         if not (-1e300 <= v <= 1e300):
-            v = v if isf(v) else 0.0
+            try:
+                fv = v if type(v) is float else float(v)
+                v = fv if isf(fv) else 0.0
+            except OverflowError:
+                v = 0.0
             ok = ok and (-1e300 <= v <= 1e300)
         out.append(v)
     return out, ok
@@ -248,8 +249,7 @@ class TriggerVcmDetentSynthesizer:
         self._config: TriggerDetentConfig = TriggerDetentConfig() if config is None else config
         n = len(self._config.detent_positions)
         self._left, self._right, self._disabled_synced = (
-            _TriggerChannelState(n), _TriggerChannelState(n), False,
-        )
+            _TriggerChannelState(n), _TriggerChannelState(n), False)
     @property
     def config(self) -> TriggerDetentConfig:
         with self._lock:
@@ -320,15 +320,19 @@ class TriggerVcmDetentSynthesizer:
                     self._left.sync_armed(cfg.detent_positions)
                     self._right.sync_armed(cfg.detent_positions)
                 lp_n, rp_n = len(self._left.pulses), len(self._right.pulses)
-                return _DISABLED_DETENT_RESULT if not (lp_n or rp_n) else DetentTickResult(
-                    False, (), (), (), (), lp_n, rp_n
-                )
+                return (
+                    _DISABLED_DETENT_RESULT if not (lp_n or rp_n)
+                    else DetentTickResult(False, (), (), (), (), lp_n, rp_n))
             ts = time.monotonic() if ex_ts is None else ex_ts
             lp, lrel = self._eval_channel_locked(self._left, l2_v, cfg, ts)
             rp, rrel = self._eval_channel_locked(self._right, r2_v, cfg, ts)
             return DetentTickResult(
-                True, lp, rp, lrel, rrel, len(self._left.pulses), len(self._right.pulses)
-            )
+                True, lp, rp, lrel, rrel, len(self._left.pulses), len(self._right.pulses))
+    def _render_lr_locked(
+        self, count: int, sr: int
+    ) -> tuple[list[float] | None, list[float] | None]:
+        return (_render_channel_pulses(self._left.pulses, count, sr),
+                _render_channel_pulses(self._right.pulses, count, sr))
     def render_vcm_frames(self, num_frames: int, *, sample_rate: int = USB_AUDIO_SAMPLE_RATE) -> list[tuple[float, float]]:  # noqa: E501
         count = _require_int("num_frames", num_frames, 0, _MAX_SR)
         sr = _require_int("sample_rate", sample_rate, _MIN_SR, _MAX_SR)
@@ -337,12 +341,10 @@ class TriggerVcmDetentSynthesizer:
         with self._lock:
             if not self._config.enabled or (not self._left.pulses and not self._right.pulses):
                 return [(0.0, 0.0)] * count
-            lr = _render_channel_pulses(self._left.pulses, count, sr)
-            rr = _render_channel_pulses(self._right.pulses, count, sr)
+            lr, rr = self._render_lr_locked(count, sr)
         if lr is None and rr is None:
             return [(0.0, 0.0)] * count
-        z = [0.0] * count
-        ol, or_ = _mix_planar_tanh(z, z, lr, rr, True)
+        ol, or_ = _mix_planar_tanh([0.0] * count, [0.0] * count, lr, rr, True)
         return list(zip(ol, or_, strict=True))
     def mix_into_vcm_planar(self, vcm_l: list[float], vcm_r: list[float], *, sample_rate: int = USB_AUDIO_SAMPLE_RATE) -> tuple[list[float], list[float]]:  # noqa: E501
         sr, count = _require_int("sample_rate", sample_rate, _MIN_SR, _MAX_SR), min(len(vcm_l), len(vcm_r))  # noqa: E501
@@ -352,7 +354,7 @@ class TriggerVcmDetentSynthesizer:
             if not self._config.enabled or (not self._left.pulses and not self._right.pulses):
                 return vcm_l, vcm_r
             (bl, ok_l), (br, ok_r) = _sanitize_planar_chan(vcm_l, count), _sanitize_planar_chan(vcm_r, count)  # noqa: E501
-            lr, rr = _render_channel_pulses(self._left.pulses, count, sr), _render_channel_pulses(self._right.pulses, count, sr)  # noqa: E501
+            lr, rr = self._render_lr_locked(count, sr)
         return _mix_planar_tanh(bl, br, lr, rr, ok_l and ok_r)
     def mix_into_vcm(self, vcm_frames: Sequence[tuple[float, float]], *, sample_rate: int = USB_AUDIO_SAMPLE_RATE) -> list[tuple[float, float]]:  # noqa: E501
         if (not isinstance(vcm_frames, Sequence)
@@ -365,15 +367,13 @@ class TriggerVcmDetentSynthesizer:
             if not self._config.enabled or (not self._left.pulses and not self._right.pulses):
                 return vcm_frames if isinstance(vcm_frames, list) else list(vcm_frames)
             bl, br, bounded = _validate_vcm_planar(vcm_frames)
-            lr = _render_channel_pulses(self._left.pulses, count, sr)
-            rr = _render_channel_pulses(self._right.pulses, count, sr)
+            lr, rr = self._render_lr_locked(count, sr)
         ol, or_ = _mix_planar_tanh(bl, br, lr, rr, bounded)
         return list(zip(ol, or_, strict=True))
     def get_status(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "enabled": self._config.enabled, "config": self._config.to_dict(),
-                "left_clicks": self._left.clicks, "right_clicks": self._right.clicks,
-                "active_left_pulses": len(self._left.pulses), "active_right_pulses": len(self._right.pulses),  # noqa: E501
-            }
+            return {"enabled": self._config.enabled, "config": self._config.to_dict(),
+                    "left_clicks": self._left.clicks, "right_clicks": self._right.clicks,
+                    "active_left_pulses": len(self._left.pulses),
+                    "active_right_pulses": len(self._right.pulses)}
 __all__ = ["DetentTickResult", "TriggerDetentConfig", "TriggerVcmDetentSynthesizer"]

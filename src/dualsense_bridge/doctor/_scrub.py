@@ -467,8 +467,10 @@ def _gather_local_identity_tokens() -> list[tuple[str, str]]:
 
 
 def _scrub_active_env_tokens(text: str) -> str:
-    cleaned = text
+    cleaned, low = text, text.lower()
     for val, placeholder in _gather_local_identity_tokens():
+        if val.lower() not in low:
+            continue
         pattern = re.compile(
             r"(?<![A-Za-z0-9_])" + re.escape(val) + r"(?![A-Za-z0-9_])",
             re.IGNORECASE,
@@ -477,18 +479,74 @@ def _scrub_active_env_tokens(text: str) -> str:
             cleaned = pattern.sub(_make_ambiguous_repl(placeholder), cleaned)
         else:
             cleaned = pattern.sub(placeholder, cleaned)
+        low = cleaned.lower()
     return cleaned
 
 
+_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_~])~[\\/][^\s'\"<>|;,?*]*+")
+_ENV_PATH_RE = re.compile(
+    r"%(?:USERPROFILE|USERNAME|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|TEMP|TMP|HOME"
+    r"|COMPUTERNAME|USERDOMAIN|USERDNSDOMAIN|LOGONSERVER|ONEDRIVE|ONEDRIVECONSUMER"
+    r"|ONEDRIVECOMMERCIAL|PUBLIC|PROGRAMDATA|SYSTEMROOT|WINDIR)%(?:\\\\|[\\/])"
+    + _DIR_SEGMENT
+    + r"*"
+    + _FINAL_SEGMENT,
+    re.IGNORECASE,
+)
+
+
+def scrub_hw_net_and_env_pii(text: str) -> str:
+    """Fast linear O(N) scrubber for HWIDs, WASAPI GUIDs, IPs, %ENV%/tilde & host/user tokens."""
+    cleaned = text
+    if "~" in cleaned:
+        cleaned = _TILDE_PATH_RE.sub("<path>", cleaned)
+    if "%" in cleaned:
+        cleaned = _ENV_PATH_RE.sub("<path>", cleaned)
+        cleaned = _ENV_PII_RE.sub("<path>", cleaned)
+    if "{" in cleaned:
+        cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
+    if "\\" in cleaned or "#" in cleaned:
+        cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
+        cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
+        cleaned = _USB_HWID_RE.sub(r"\1\\\2\\<redacted>", cleaned)
+    if ":" in cleaned:
+        if "[" in cleaned:
+            cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
+        cleaned = _IPV6_CANDIDATE_RE.sub(_scrub_ipv6_repl, cleaned)
+    if "." in cleaned:
+        cleaned = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, cleaned)
+    return _scrub_active_env_tokens(cleaned)
+
+
+_EMAIL_PII_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
+_ANSI_ESC_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?|[@-Z\\-_])"
+    r"|\x9d[^\x9c\x07\r\n]*(?:\x9c|\x07)?"
+)
+_CTRL_PII_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
+)
+
+
 def _scrub_pii_text(text: str) -> str:
-    """Scrub Windows/UNC/NT/Unix/file:// paths, env vars, MACs, secrets, HW IDs, and IPs."""
-    cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", text) if "://" in text and "@" in text else text
+    """Scrub paths, env vars, MACs, emails, ANSI/ctrl escapes, secrets, HW IDs, and IPs."""
+    cleaned = _ANSI_ESC_RE.sub("", text) if ("\x1b" in text or "\x9d" in text) else text
+    cleaned = _CTRL_PII_RE.sub("", cleaned)
+    cleaned = (
+        _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)
+        if "://" in cleaned and "@" in cleaned
+        else cleaned
+    )
+    if "@" in cleaned:
+        cleaned = _EMAIL_PII_RE.sub("<email>", cleaned)
+    cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
     cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', cleaned)
     cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
     cleaned = _PATH_PII_RE.sub("<path>", cleaned)
     cleaned = _ENV_PII_RE.sub("<path>", cleaned)
     cleaned = _scrub_home_dir(cleaned)
-    cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
     cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
     cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
     cleaned = _USB_HWID_RE.sub(r"\1\\\2\\<redacted>", cleaned)

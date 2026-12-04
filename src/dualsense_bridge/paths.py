@@ -3,15 +3,31 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import getpass
+import hashlib
 import os
 import pathlib
 import re
 import stat
 import sys
 import tempfile
+from typing import Any
 
 APP_DATA_DIR_NAME: str = "DualSenseBridge"
 ENV_DATA_DIR: str = "DUALSENSE_DATA_DIR"
+ALLOWED_PF_GAME_LIBRARY_SUBPATHS: tuple[tuple[str, ...], ...] = (
+    ("steam", "steamapps", "common"),
+    ("epic games",),
+    ("rockstar games",),
+    ("gog galaxy", "games"),
+    ("ubisoft", "ubisoft game launcher", "games"),
+    ("ea games",),
+    ("origin games",),
+    ("battle.net",),
+    ("call of duty",),
+    ("modifiablewindowsapps",),
+)
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
@@ -158,12 +174,13 @@ def _is_symlink_or_reparse_point(path: pathlib.Path) -> bool:
 
 def _has_symlink_or_junction_component(path: pathlib.Path) -> bool:
     normalized = pathlib.Path(os.path.abspath(path))
-    if _is_symlink_or_reparse_point(normalized):
-        return True
-    for parent in normalized.parents:
-        if parent == parent.parent:
-            break
-        if _is_symlink_or_reparse_point(parent):
+    parts = normalized.parts
+    if not parts:
+        return False
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        if _is_symlink_or_reparse_point(cursor):
             return True
     return False
 
@@ -252,6 +269,135 @@ def _validate_user_data_target(raw_path: str | pathlib.Path) -> pathlib.Path:
     return target
 
 
+def _sid_ptr_to_str(adv: Any, k32: Any, sid_ptr: Any) -> str | None:
+    str_ptr = ctypes.c_void_p()
+    if not sid_ptr or not adv.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_ptr)):
+        return None
+    if not str_ptr.value:
+        return None
+    try:
+        return ctypes.wstring_at(str_ptr.value)
+    finally:
+        k32.LocalFree(str_ptr)
+
+
+def _bind_win32_sid_libs() -> tuple[Any, Any] | None:
+    if sys.platform != "win32":
+        return None
+    windll: Any = getattr(ctypes, "WinDLL", None)
+    if windll is None:
+        return None
+    from ctypes import wintypes
+
+    k32 = windll("kernel32", use_last_error=True, winmode=0x00000800)
+    adv = windll("advapi32", use_last_error=True, winmode=0x00000800)
+    k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes, k32.CloseHandle.restype = [ctypes.c_void_p], wintypes.BOOL
+    k32.LocalFree.argtypes, k32.LocalFree.restype = [ctypes.c_void_p], ctypes.c_void_p
+    adv.OpenProcessToken.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)
+    ]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.GetTokenInformation.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    adv.GetTokenInformation.restype = wintypes.BOOL
+    adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    adv.ConvertSidToStringSidW.restype = wintypes.BOOL
+    adv.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    adv.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    return k32, adv
+
+
+def _current_user_sid_win32() -> str | None:
+    try:
+        libs = _bind_win32_sid_libs()
+        if libs is None:
+            return None
+        k32, adv = libs
+        from ctypes import wintypes
+
+        tok = ctypes.c_void_p()
+        if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):
+            return None
+        try:
+            needed = wintypes.DWORD(0)
+            adv.GetTokenInformation(tok, 1, None, 0, ctypes.byref(needed))
+            if needed.value == 0 or needed.value > 65536:
+                return None
+            buf = ctypes.create_string_buffer(needed.value)
+            if not adv.GetTokenInformation(tok, 1, buf, needed.value, ctypes.byref(needed)):
+                return None
+            return _sid_ptr_to_str(adv, k32, ctypes.c_void_p.from_buffer(buf).value)
+        finally:
+            k32.CloseHandle(tok)
+    except (OSError, AttributeError, ctypes.ArgumentError, TypeError):
+        return None
+
+
+def _current_user_identity_token() -> str:
+    sid = _current_user_sid_win32()
+    if sid:
+        return sid
+    if hasattr(os, "getuid"):
+        return f"uid:{os.getuid()}"
+    with contextlib.suppress(OSError, KeyError, ImportError):
+        user = getpass.getuser().strip()
+        if user:
+            return f"{os.environ.get('USERDOMAIN', '').strip()}\\{user}".lower()
+    return f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', 'user')}".lower()
+
+
+def _frozen_temp_fallback_dir() -> pathlib.Path:
+    digest = hashlib.sha256(_current_user_identity_token().encode("utf-8")).hexdigest()[:16]
+    return pathlib.Path(tempfile.gettempdir()) / f"{APP_DATA_DIR_NAME}_{digest}"
+
+
+def _verify_win32_dir_owner(target: pathlib.Path, sid: str) -> None:
+    try:
+        libs = _bind_win32_sid_libs()
+        if libs is None:
+            return
+        k32, adv = libs
+        owner_sid, sd_ptr = ctypes.c_void_p(), ctypes.c_void_p()
+        rc = adv.GetNamedSecurityInfoW(
+            str(target), 1, 1, ctypes.byref(owner_sid), None, None, None, ctypes.byref(sd_ptr)
+        )
+        if rc != 0:
+            return
+        try:
+            owner = _sid_ptr_to_str(adv, k32, owner_sid.value) or ""
+            if owner and owner.upper() != sid.upper():
+                raise ValueError("Temp user data directory is not owned by current user")
+        finally:
+            if sd_ptr.value:
+                k32.LocalFree(sd_ptr)
+    except ValueError:
+        raise
+    except (OSError, AttributeError, ctypes.ArgumentError, TypeError):
+        return
+
+
+def _verify_or_secure_temp_dir(target: pathlib.Path, *, create: bool) -> None:
+    if not create:
+        return
+    if sys.platform != "win32":
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        getuid = getattr(os, "getuid", None)
+        if callable(getuid) and int(os.lstat(target).st_uid) != int(getuid()):
+            raise ValueError("Temp user data directory is not owned by current user")
+        with contextlib.suppress(OSError):
+            os.chmod(target, 0o700)
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    if sid := _current_user_sid_win32():
+        _verify_win32_dir_owner(target, sid)
+
+
 def _frozen_data_dir_candidates() -> list[pathlib.Path]:
     candidates: list[pathlib.Path] = []
     local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
@@ -262,18 +408,28 @@ def _frozen_data_dir_candidates() -> list[pathlib.Path]:
     appdata = os.environ.get("APPDATA", "").strip()
     if appdata and not _has_control_chars(appdata):
         candidates.append(pathlib.Path(appdata) / APP_DATA_DIR_NAME)
-    candidates.append(pathlib.Path(tempfile.gettempdir()) / APP_DATA_DIR_NAME)
+    candidates.append(_frozen_temp_fallback_dir())
     return candidates
 
 
-def _frozen_default_data_dir() -> pathlib.Path:
-    last_err: ValueError | None = None
-    for candidate in _frozen_data_dir_candidates():
+def _frozen_default_data_dir(*, create: bool = False) -> pathlib.Path:
+    last_err: Exception | None = None
+    candidates = _frozen_data_dir_candidates()
+    temp_fallback = candidates[-1]
+    for candidate in candidates:
         try:
-            return _validate_user_data_target(candidate)
-        except ValueError as exc:
+            target = _validate_user_data_target(candidate)
+            if create:
+                if candidate == temp_fallback:
+                    _verify_or_secure_temp_dir(target, create=True)
+                else:
+                    target.mkdir(parents=True, exist_ok=True)
+            return target
+        except (ValueError, OSError) as exc:
             last_err = exc
-    raise last_err or ValueError("No valid writable user data directory available")
+    if isinstance(last_err, ValueError):
+        raise last_err
+    raise ValueError("No valid writable user data directory available") from last_err
 
 
 def user_data_dir(*, create: bool = True) -> pathlib.Path:
@@ -285,10 +441,7 @@ def user_data_dir(*, create: bool = True) -> pathlib.Path:
             target.mkdir(parents=True, exist_ok=True)
         return target
     if is_frozen():
-        target = _frozen_default_data_dir()
-        if create:
-            target.mkdir(parents=True, exist_ok=True)
-        return target
+        return _frozen_default_data_dir(create=create)
     return pathlib.Path.cwd()
 
 
@@ -324,6 +477,7 @@ is_symlink_or_reparse_point = _is_symlink_or_reparse_point
 is_windows_reserved_filename = _is_windows_reserved_filename
 
 __all__ = [
+    "ALLOWED_PF_GAME_LIBRARY_SUBPATHS",
     "APP_DATA_DIR_NAME",
     "ENV_DATA_DIR",
     "bundle_root",

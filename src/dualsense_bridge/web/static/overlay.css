@@ -252,28 +252,34 @@ progress.bar-vcm::-moz-progress-bar {
 
 body.compact .hud-shell,
 html[data-ov-layout="compact"] .hud-shell {
-  min-width: 260px;
-  padding: 0.45rem 0.58rem;
-  gap: 0.35rem;
+  min-width: 0;
+  width: min(260px, calc(100vw - 0.9rem));
+  max-width: 260px;
+  padding: 0.4rem 0.52rem;
+  gap: 0.3rem;
 }
 body.compact .hud-head,
-html[data-ov-layout="compact"] .hud-head { gap: 0.35rem; }
+html[data-ov-layout="compact"] .hud-head { gap: 0.3rem; }
 body.compact .hud-pill,
-html[data-ov-layout="compact"] .hud-pill { padding: 0.12rem 0.42rem; font-size: 0.64rem; }
+html[data-ov-layout="compact"] .hud-pill { padding: 0.1rem 0.36rem; font-size: 0.62rem; }
+body.compact .hud-section,
+html[data-ov-layout="compact"] .hud-section { min-width: 0; padding: 0.32rem 0.42rem; }
 html[data-ov-layout="compact"] .ov-canvas,
 body.compact .ov-canvas {
   width: 100%;
   max-width: none;
-  height: 52px;
+  height: auto;
   aspect-ratio: 320 / 52;
 }
 body.compact .ov-gyro-canvas,
-html[data-ov-layout="compact"] .ov-gyro-canvas { width: 78px; height: 78px; }
+html[data-ov-layout="compact"] .ov-gyro-canvas { width: 72px; height: 72px; }
 body.compact .hud-game,
-html[data-ov-layout="compact"] .hud-game { font-size: 0.78rem; max-width: 145px; }
+html[data-ov-layout="compact"] .hud-game { font-size: 0.76rem; max-width: 132px; }
+body.compact #ov-trig-fb,
+html[data-ov-layout="compact"] #ov-trig-fb { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 145px; }
 
 /* OBS /overlay v2 CSP-Pure Layouts (minimal, bar/strip) */
-html[data-ov-layout="minimal"] .hud-shell { min-width: 260px; max-width: 380px; padding: 0.4rem 0.62rem 0.5rem; gap: 0.32rem; }
+html[data-ov-layout="minimal"] .hud-shell { min-width: 0; max-width: min(380px, calc(100vw - 0.9rem)); padding: 0.4rem 0.62rem 0.5rem; gap: 0.32rem; }
 html[data-ov-layout="minimal"] #ov-trig-canvas,
 html[data-ov-layout="minimal"] #ov-sec-haptics,
 html[data-ov-layout="minimal"] #ov-sec-gyro,
@@ -285,25 +291,38 @@ html[data-ov-layout="strip"] .hud-shell {
   flex-direction: row;
   flex-wrap: nowrap;
   align-items: center;
-  min-width: 520px;
-  max-width: 960px;
-  gap: 0.65rem;
-  padding: 0.42rem 0.75rem;
+  min-width: 0;
+  max-width: min(960px, calc(100vw - 1.2rem));
+  gap: 0.48rem;
+  padding: 0.38rem 0.6rem;
 }
 html[data-ov-layout="bar"] .ov-lb-bar,
-html[data-ov-layout="strip"] .ov-lb-bar { width: 8px; height: 34px; flex-shrink: 0; }
+html[data-ov-layout="strip"] .ov-lb-bar { width: 7px; height: 32px; flex-shrink: 0; }
 html[data-ov-layout="bar"] .hud-head,
-html[data-ov-layout="strip"] .hud-head { flex-wrap: nowrap; flex-shrink: 0; }
+html[data-ov-layout="strip"] .hud-head { flex-wrap: nowrap; flex-shrink: 1; min-width: 0; gap: 0.32rem; }
 html[data-ov-layout="bar"] .hud-body,
-html[data-ov-layout="strip"] .hud-body { align-items: center; gap: 0.5rem; }
+html[data-ov-layout="strip"] .hud-body { align-items: center; gap: 0.4rem; min-width: 0; flex: 1 1 auto; }
 html[data-ov-layout="bar"] .hud-col,
-html[data-ov-layout="strip"] .hud-col { flex-direction: row; align-items: center; gap: 0.5rem; }
+html[data-ov-layout="strip"] .hud-col { flex-direction: row; align-items: center; gap: 0.4rem; min-width: 0; flex: 1 1 auto; }
 html[data-ov-layout="bar"] #ov-trig-canvas,
 html[data-ov-layout="strip"] #ov-trig-canvas,
+html[data-ov-layout="bar"] #ov-trig-fb,
+html[data-ov-layout="strip"] #ov-trig-fb,
 html[data-ov-layout="bar"] #ov-sec-gyro,
 html[data-ov-layout="strip"] #ov-sec-gyro { display: none; }
 html[data-ov-layout="bar"] .hud-section,
-html[data-ov-layout="strip"] .hud-section { min-width: 165px; padding: 0.3rem 0.5rem; }
+html[data-ov-layout="strip"] .hud-section { min-width: 0; flex: 1 1 0; padding: 0.28rem 0.44rem; }
+html[data-ov-layout="bar"] .sec-head,
+html[data-ov-layout="strip"] .sec-head { white-space: nowrap; gap: 0.25rem; }
+html[data-ov-layout="bar"] .hud-game,
+html[data-ov-layout="strip"] .hud-game { max-width: 135px; }
+@media (max-width: 660px) {
+  .hud-shell { max-width: calc(100vw - 0.8rem); padding: 0.45rem 0.55rem; }
+  html[data-ov-layout="bar"] .hud-shell,
+  html[data-ov-layout="strip"] .hud-shell { flex-wrap: wrap; max-width: calc(100vw - 0.8rem); }
+  html[data-ov-layout="bar"] .hud-head,
+  html[data-ov-layout="strip"] .hud-head { flex-wrap: wrap; }
+}
 
 /* OBS /overlay v2 CSP-Pure Themes (light, glass, minimal, esports, chroma) */
 html[data-ov-theme="light"] {
@@ -343,6 +362,7 @@ html[data-ov-theme="glass"] {
   --ov-bg: rgba(8, 14, 28, 0.62);
   --ov-panel: rgba(15, 23, 42, 0.58);
   --ov-border: rgba(186, 230, 253, 0.48);
+  --ov-rose: #fda4af;
 }
 html[data-ov-theme="minimal"] .hud-shell {
   background: rgba(6, 10, 20, 0.78);
@@ -383,9 +403,16 @@ html[data-ov-theme="light"][data-ov-opacity="90"] { --ov-bg: rgba(248, 250, 253,
 html[data-ov-theme="light"][data-ov-opacity="75"] { --ov-bg: rgba(248, 250, 253, 0.78); --ov-panel: rgba(255, 255, 255, 0.82); }
 html[data-ov-theme="light"][data-ov-opacity="50"] { --ov-bg: rgba(248, 250, 253, 0.56); --ov-panel: rgba(255, 255, 255, 0.64); }
 html[data-ov-theme="light"][data-ov-opacity="25"] { --ov-bg: rgba(248, 250, 253, 0.34); --ov-panel: rgba(255, 255, 255, 0.44); }
+html[data-ov-theme="light"][data-ov-opacity="0"] .hud-head {
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(15, 23, 42, 0.24);
+  border-radius: 9px;
+  padding: 0.28rem 0.48rem;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.28);
+}
 html[data-ov-theme="light"][data-ov-opacity="0"] .hud-section {
-  background: rgba(248, 250, 253, 0.78);
-  border-color: rgba(0, 75, 181, 0.42);
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(0, 75, 181, 0.48);
 }
 
 html[data-ov-scale="75"] .hud-shell { transform: scale(0.75); transform-origin: top left; }

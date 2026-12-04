@@ -1093,7 +1093,8 @@ def test_feat03_ctl_live_server_end_to_end_and_error_paths(
         assert cli.main(["ctl", "--port", p, "dsu", "start", "--dsu-port", "3240"]) == 2
         capsys.readouterr()
 
-        assert cli.main(["ctl", "--port", p, "bt-disconnect"]) == 0
+        assert cli.main(["ctl", "--port", p, "bt-disconnect"]) == 1
+        assert "BT disconnect FAILED:" in capsys.readouterr().out
         slot_cmd = ["ctl", "--port", p, "slot", "select", "1", "--profile", alt_prof]
         assert cli.main(slot_cmd) == 0
         assert cli.main(["ctl", "--port", p, "slot", "select", "0"]) == 0

@@ -18,7 +18,7 @@ import dualsense_bridge.web.http_utils as _hu
 import dualsense_bridge.web.routes_mods as _rm
 from dualsense_bridge.core._runtime import _easy_preset as _ep
 from dualsense_bridge.core._runtime._process_follow import IGNORED_NON_GAME_EXES
-from dualsense_bridge.core.game_detector import _SAFE_EXE_NAME_RE, GameMetadata
+from dualsense_bridge.core.game_detector import GameMetadata
 from dualsense_bridge.core.game_scanner import scan_installed_games
 from dualsense_bridge.doctor.conflicts import WindowsConflictProbe, audit_steam_input_conflicts
 from dualsense_bridge.mods import catalog as _mc
@@ -60,11 +60,8 @@ _PERKS_BY_MODE: dict[str, tuple[str, ...]] = {
 
 
 def _is_safe_exe_basename(name: str) -> bool:
-    bad = any(c in name for c in ("/", "\\", ":", ".."))
-    return 5 <= len(name) <= 132 and not bad and bool(
-        _SAFE_EXE_NAME_RE.match(name)
-    ) and not _mc.is_windows_reserved_name(name)
-
+    from dualsense_bridge.core._runtime._fs_guard import is_safe_exe_basename
+    return is_safe_exe_basename(name)
 class UnknownGameTracker:
     """Thread-safe Zero-PII tracker for foreground unlisted executables (> 5s)."""
     def __init__(self) -> None:
@@ -216,11 +213,12 @@ def scan_dir_id(raw_dir: str) -> str:
 def public_scan_dir(raw_dir: str) -> dict[str, str]:
     return {"id": scan_dir_id(raw_dir), "label": pathlib.Path(raw_dir).name.strip() or "Games"}
 def dsx_is_running(app: web.Application) -> bool:
-    return any(isinstance(v, DsxUdpServer) and v.is_running for v in app.values())
+    from dualsense_bridge.web.routes_live import APP_DSX_KEY
+    dsx = app.get(APP_DSX_KEY)
+    return isinstance(dsx, DsxUdpServer) and dsx.is_running
 _GUIDE_KEYS: tuple[str, ...] = (
     "recommended", "recommended_label", "role", "summary_ru", "what_it_adds",
-    "community_review", "connection_req", "pair_with", "requires", "prerequisites_ru", "notes",
-)
+    "community_review", "connection_req", "pair_with", "requires", "prerequisites_ru", "notes")
 def lookup_mod_safe(cat: _mc.ModCatalog, mid: str) -> _mc.ModCatalogEntry | None:
     try:
         return cat.get(mid)
@@ -262,16 +260,17 @@ def is_update_available(current_ver: str, latest_ver: str) -> bool:
         w = max(len(ct), len(lt))
         return tuple(lt + [0] * (w - len(lt))) > tuple(ct + [0] * (w - len(ct)))
     return True
-def build_easy_payload(engine: Any, easy_ctrl: _ep.EasyPresetController) -> dict[str, object]:
+def build_easy_payload(
+    engine: Any, easy_ctrl: _ep.EasyPresetController, *, snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, object]:
     st = easy_ctrl.get_status()
     deck_cfg = engine.get_hardware_deck_status().get("config", {})
     chords = bool(deck_cfg.get("chords_enabled", False)) if isinstance(deck_cfg, Mapping) else False
-    snap = engine.get_snapshot() if callable(getattr(engine, "get_snapshot", None)) else {}
+    snap = snapshot if snapshot is not None else (
+        engine.get_snapshot() if callable(getattr(engine, "get_snapshot", None)) else {})
     arb = snap.get("arbitration", {}) if isinstance(snap, Mapping) else {}
-    live_auto = (
-        bool(arb["auto_profile_enabled"])
-        if isinstance(arb, Mapping) and "auto_profile_enabled" in arb else bool(st["auto_adapt"])
-    )
+    live_auto = bool(arb["auto_profile_enabled"]) if (
+        isinstance(arb, Mapping) and "auto_profile_enabled" in arb) else bool(st["auto_adapt"])
     src = str(arb.get("active_source", "")) if isinstance(arb, Mapping) else ""
     lbl = str(arb.get("label", "") or "") if isinstance(arb, Mapping) else ""
     return {
@@ -282,8 +281,7 @@ def build_easy_payload(engine: Any, easy_ctrl: _ep.EasyPresetController) -> dict
         "r2_deferred": st["r2_deferred"],
         "custom_pro_override": src == "MANUAL_LAB" and not lbl.startswith("easy:"),
         "restored_preset": st.get("restored_preset"),
-        "playground_active": st.get("playground_active"),
-    }
+        "playground_active": st.get("playground_active")}
 
 def _enrich_conflict_row(row: _ObjDict, catalog: Sequence[GameMetadata]) -> _ObjDict:
     code = row.get("code")
@@ -291,10 +289,13 @@ def _enrich_conflict_row(row: _ObjDict, catalog: Sequence[GameMetadata]) -> _Obj
         row["action_uri"] = "ms-settings:sound"
     elif code == "STEAM_INPUT_CONFLICT" and not row.get("action_uri"):
         aid = row.get("steam_app_id")
-        if not isinstance(aid, int) or isinstance(aid, bool):
-            bad = sorted(_steam_conflict_app_ids(catalog))
-            aid = bad[0] if bad else None
-        if isinstance(aid, int) and aid > 0:
+        if (
+            not (isinstance(aid, int) and not isinstance(aid, bool) and aid > 0)
+            and _steam_conflict_app_ids is not _ORIG_STEAM_CONFLICT_APP_IDS
+        ):
+            ids = sorted(_steam_conflict_app_ids(catalog))
+            aid = ids[0] if ids else None
+        if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
             row["steam_app_id"], row["action_uri"] = aid, f"steam://nav/games/details/{aid}"
     return row
 
@@ -302,15 +303,13 @@ def format_conflicts(raw: Mapping[str, object], catalog: Sequence[GameMetadata] 
     raw_items = raw.get("items")
     items = [_enrich_conflict_row(dict(it), catalog) for it in raw_items
              if isinstance(it, Mapping) and it.get("level") in ("warn", "error")] if isinstance(
-        raw_items, list
-    ) else []
+        raw_items, list) else []
     ok_raw = raw.get("ok_count")
     has_err = any(i.get("level") == "error" for i in items)
     return {
         "ready": not items, "status": "error" if has_err else ("warn" if items else "ok"),
         "count": len(items), "ok_count": ok_raw if isinstance(ok_raw, int) else 0,
-        "warn_count": len(items), "items": items,
-    }
+        "warn_count": len(items), "items": items}
 
 def format_mod_suggestion(
     raw: Mapping[str, object] | None, cat: _mc.ModCatalog,
@@ -369,13 +368,13 @@ def _recommended_preset(pt_mode: str, profile_id: str) -> _ep.EasyPresetId:
     return _PRESET_BY_PROFILE.get(profile_id, "auto")
 def _steam_conflict_app_ids(catalog: Sequence[GameMetadata]) -> set[int]:
     item = audit_steam_input_conflicts(
-        WindowsConflictProbe().find_steam_root(), catalog_games=catalog
-    )
+        WindowsConflictProbe().find_steam_root(), catalog_games=catalog)
     rows = item.details.get("conflicts") if isinstance(item.details, Mapping) else None
     return {
         r["steam_app_id"] for r in rows
         if isinstance(r, Mapping) and isinstance(r.get("steam_app_id"), int)
     } if isinstance(rows, list) else set()
+_ORIG_STEAM_CONFLICT_APP_IDS = _steam_conflict_app_ids
 def _format_smart_mod(
     m: _mc.ModCatalogEntry, rec: Mapping[str, object] | None, hs: ModHealthStatus | None,
     staged_ids: set[str],
@@ -450,8 +449,7 @@ def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDic
             **g.to_public_dict(), "profile_id": g.profile_id,
             "recommended_preset": _recommended_preset(g.passthrough_mode, g.profile_id),
             "steam_input_conflict": bool(g.steam_app_id and g.steam_app_id in steam_bad),
-            "mods": mods, **_game_yield_flags(g.game_id, g.passthrough_mode, mods, y_set),
-        }
+            "mods": mods, **_game_yield_flags(g.game_id, g.passthrough_mode, mods, y_set)}
         if g.game_id in user_ids:
             item["source"] = "user"
         out.append(item)
@@ -459,10 +457,8 @@ def collect_smart_games(app: web.Application, engine: Any) -> tuple[list[_ObjDic
         gid = str(row["id"])
         if gid not in seen_ids:
             out.append(_manual_user_game_row(
-                row, _smart_mods_for(gid, cat, inst_map, hmap, staged_ids), y_set
-            ))
+                row, _smart_mods_for(gid, cat, inst_map, hmap, staged_ids), y_set))
     return out, len(scan_dirs)
-
 def collect_mod_updates(cat: _mc.ModCatalog, inst: Any) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for rec in inst.list_installed():
@@ -474,6 +470,5 @@ def collect_mod_updates(cat: _mc.ModCatalog, inst: Any) -> list[dict[str, object
             "mod_id": entry.id,
             "game_id": str(rec.get("game_id") or (entry.games[0] if entry.games else "")),
             "current_version": cur_ver, "latest_version": entry.version,
-            "update_available": is_update_available(cur_ver, entry.version),
-        })
+            "update_available": is_update_available(cur_ver, entry.version)})
     return items

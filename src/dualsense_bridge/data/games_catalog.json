@@ -2,35 +2,47 @@
   {
     "id": "tlou_part_1",
     "title": "The Last of Us Part I",
-    "exe_names": ["tlou-i.exe", "tlou-i-l.exe"],
+    "exe_names": [
+      "tlou-i.exe",
+      "tlou-i-l.exe"
+    ],
     "profile_id": "tlou_stealth",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1888930,
     "notes": "Нативный Sony PC SDK: адаптивные триггеры лука/оружия и 4-кан. хаптика по USB или DS5Dongle. По USB мост автоматически уступает контроль игре; по обычному BT включает профиль tlou_stealth + BT Audio-to-Haptics."
   },
   {
     "id": "tlou_part_2",
     "title": "The Last of Us Part II Remastered",
-    "exe_names": ["tlou-ii.exe", "tlou-ii-l.exe"],
+    "exe_names": [
+      "tlou-ii.exe",
+      "tlou-ii-l.exe"
+    ],
     "profile_id": "tlou_stealth",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2531310,
     "notes": "Полная нативная поддержка DualSense по USB и DS5Dongle (отключите Steam Input). При USB-подключении мост автоматически уходит в Yield, чтобы не конфликтовать с игрой."
   },
   {
     "id": "rdr2",
     "title": "Red Dead Redemption 2",
-    "exe_names": ["RDR2.exe"],
+    "exe_names": [
+      "RDR2.exe"
+    ],
     "profile_id": "rdr2_western",
     "category": "Open World",
     "native_dualsense_usb": false,
@@ -49,21 +61,27 @@
   {
     "id": "gta5_enhanced",
     "title": "Grand Theft Auto V Enhanced",
-    "exe_names": ["GTA5_Enhanced.exe"],
+    "exe_names": [
+      "GTA5_Enhanced.exe"
+    ],
     "profile_id": "gta_action",
     "category": "Open World",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 3240220,
     "notes": "Нативные адаптивные триггеры и хаптика DualSense по USB / DS5Dongle. По обычному BT мост применяет автопрофиль gta_action."
   },
   {
     "id": "gta5_legacy",
     "title": "Grand Theft Auto V (Legacy)",
-    "exe_names": ["GTA5.exe"],
+    "exe_names": [
+      "GTA5.exe"
+    ],
     "profile_id": "gta_action",
     "category": "Open World",
     "native_dualsense_usb": false,
@@ -82,133 +100,172 @@
   {
     "id": "gta6_preload",
     "title": "Grand Theft Auto VI (Preload / Placeholder)",
-    "exe_names": ["GTA6.exe"],
+    "exe_names": [
+      "GTA6.exe"
+    ],
     "profile_id": "gta_action",
     "category": "Upcoming / Preload",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": null,
     "notes": "Предзагруженный профиль на релиз ПК-версии GTA VI: авто-Yield по USB/DS5Dongle для нативного Sony SDK + запасной профиль gta_action по Bluetooth."
   },
   {
     "id": "cyberpunk_2077",
     "title": "Cyberpunk 2077",
-    "exe_names": ["Cyberpunk2077.exe"],
+    "exe_names": [
+      "Cyberpunk2077.exe"
+    ],
     "profile_id": "cyberpunk_2077",
     "category": "Action RPG",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["nexus_cp2077_4156"],
+    "recommended_mods": [
+      "nexus_cp2077_4156",
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1091500,
     "notes": "Родные адаптивные курки и хаптика по USB (авто-уступка игре). Для ещё более глубокой настройки или игры по Bluetooth подойдёт мод NexusMods #4156 (Enhanced DualSense Support)."
   },
   {
     "id": "spiderman_remastered",
     "title": "Marvel's Spider-Man Remastered",
-    "exe_names": ["Spider-Man.exe"],
+    "exe_names": [
+      "Spider-Man.exe"
+    ],
     "profile_id": "spiderman_pc",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1817070,
     "notes": "Полный Sony PC SDK: 4-кан. хаптика и триггеры паутины по USB / DS5Dongle."
   },
   {
     "id": "spiderman_miles",
     "title": "Marvel's Spider-Man: Miles Morales",
-    "exe_names": ["MilesMorales.exe"],
+    "exe_names": [
+      "MilesMorales.exe"
+    ],
     "profile_id": "spiderman_pc",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1817190,
     "notes": "Полный Sony PC SDK по USB / DS5Dongle; по BT автопрофиль spiderman_pc."
   },
   {
     "id": "spiderman_2",
     "title": "Marvel's Spider-Man 2",
-    "exe_names": ["Spider-Man2.exe"],
+    "exe_names": [
+      "Spider-Man2.exe"
+    ],
     "profile_id": "spiderman_pc",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2651280,
     "notes": "Нативные триггеры и VCM-хаптика Sony PC SDK по USB / DS5Dongle."
   },
   {
     "id": "ghost_of_tsushima",
     "title": "Ghost of Tsushima DIRECTOR'S CUT",
-    "exe_names": ["GhostOfTsushima.exe"],
+    "exe_names": [
+      "GhostOfTsushima.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2215430,
     "notes": "Нативная хаптика ветра/копыт и динамик DualSense по USB / DS5Dongle."
   },
   {
     "id": "god_of_war_ragnarok",
     "title": "God of War Ragnarök",
-    "exe_names": ["GoWR.exe"],
+    "exe_names": [
+      "GoWR.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2322010,
     "notes": "Нативные триггеры топора Левиафан и 4-кан. аудио-хаптика по USB."
   },
   {
     "id": "horizon_forbidden_west",
     "title": "Horizon Forbidden West",
-    "exe_names": ["HorizonForbiddenWest.exe"],
+    "exe_names": [
+      "HorizonForbiddenWest.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2420110,
     "notes": "Нативное натяжение лука и VCM-хаптика по USB / DS5Dongle."
   },
   {
     "id": "horizon_zero_dawn_remastered",
     "title": "Horizon Zero Dawn Remastered",
-    "exe_names": ["HorizonZeroDawnRemastered.exe"],
+    "exe_names": [
+      "HorizonZeroDawnRemastered.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2561580,
     "notes": "Remastered имеет нативный Sony PC SDK (USB Yield); по BT профиль лука bow_adventure."
   },
   {
     "id": "horizon_zero_dawn",
     "title": "Horizon Zero Dawn Complete Edition (2020)",
-    "exe_names": ["HorizonZeroDawn.exe"],
+    "exe_names": [
+      "HorizonZeroDawn.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "PlayStation PC",
     "native_dualsense_usb": false,
@@ -222,343 +279,438 @@
   {
     "id": "returnal",
     "title": "Returnal",
-    "exe_names": ["Returnal-Win64-Shipping.exe"],
+    "exe_names": [
+      "Returnal-Win64-Shipping.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1649240,
     "notes": "Эталонный двухступенчатый триггер L2 (прицел/альт-огонь) и хаптика дождя по USB."
   },
   {
     "id": "ratchet_rift_apart",
     "title": "Ratchet & Clank: Rift Apart",
-    "exe_names": ["RiftApart.exe"],
+    "exe_names": [
+      "RiftApart.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1895880,
     "notes": "Нативные двухступенчатые триггеры оружия и 4-кан. хаптика по USB."
   },
   {
     "id": "uncharted_lot",
     "title": "UNCHARTED: Legacy of Thieves Collection",
-    "exe_names": ["u4.exe", "tll.exe"],
+    "exe_names": [
+      "u4.exe",
+      "tll.exe"
+    ],
     "profile_id": "tlou_stealth",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1659420,
     "notes": "Нативные адаптивные триггеры и хаптика по USB / DS5Dongle."
   },
   {
     "id": "death_stranding",
     "title": "Death Stranding Director's Cut",
-    "exe_names": ["DeathStrandingDC.exe", "ds.exe"],
+    "exe_names": [
+      "DeathStrandingDC.exe",
+      "ds.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1850570,
     "notes": "Нативное сопротивление груза на L2/R2 и VCM-хаптика шагов по USB."
   },
   {
     "id": "helldivers_2",
     "title": "HELLDIVERS 2",
-    "exe_names": ["helldivers2.exe"],
+    "exe_names": [
+      "helldivers2.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 553850,
     "notes": "Нативные триггеры отдачи и хаптика по USB; античит GameGuard — для беспровода рекомендуется аппаратный DS5Dongle."
   },
   {
     "id": "silent_hill_2",
     "title": "SILENT HILL 2 Remake",
-    "exe_names": ["SHProto-Win64-Shipping.exe"],
+    "exe_names": [
+      "SHProto-Win64-Shipping.exe"
+    ],
     "profile_id": "survival_horror",
     "category": "Horror",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["tpetsas_sh2_pacemaker", "awalol_ds5dongle"],
+    "recommended_mods": [
+      "tpetsas_sh2_pacemaker",
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2124490,
     "notes": "Нативный DualSense по USB; мод sh2-dualsense-pacemaker устраняет статтеры опроса DualSense."
   },
   {
     "id": "alan_wake_2",
     "title": "Alan Wake 2",
-    "exe_names": ["AlanWake2.exe"],
+    "exe_names": [
+      "AlanWake2.exe"
+    ],
     "profile_id": "survival_horror",
     "category": "Horror",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": null,
     "notes": "Epic Games Store: нативные триггеры, динамик и хаптика по USB / DS5Dongle."
   },
   {
     "id": "stellar_blade",
     "title": "Stellar Blade",
-    "exe_names": ["StellarBlade-Win64-Shipping.exe"],
+    "exe_names": [
+      "StellarBlade-Win64-Shipping.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 3489700,
     "notes": "Нативные триггеры, VCM-хаптика и динамик DualSense по USB / DS5Dongle."
   },
   {
     "id": "ffxvi",
     "title": "FINAL FANTASY XVI",
-    "exe_names": ["ffxvi.exe"],
+    "exe_names": [
+      "ffxvi.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "Action RPG",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2515020,
     "notes": "Нативные триггеры и аудио-хаптика по USB; по BT профиль action_rpg."
   },
   {
     "id": "ff7_rebirth",
     "title": "FINAL FANTASY VII REBIRTH",
-    "exe_names": ["ff7rebirth_.exe"],
+    "exe_names": [
+      "ff7rebirth_.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "Action RPG",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2909400,
     "notes": "Нативная поддержка триггеров и VCM-хаптики по USB / DS5Dongle."
   },
   {
     "id": "monster_hunter_wilds",
     "title": "Monster Hunter Wilds",
-    "exe_names": ["MonsterHunterWilds.exe"],
+    "exe_names": [
+      "MonsterHunterWilds.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "Action RPG",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2246340,
     "notes": "Нативные триггеры и аудио-хаптика по USB; по BT автопрофиль bow_adventure."
   },
   {
     "id": "ac_shadows",
     "title": "Assassin's Creed Shadows",
-    "exe_names": ["ACShadows.exe"],
+    "exe_names": [
+      "ACShadows.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "Open World",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 3159330,
     "notes": "Нативная поддержка DualSense по USB / DS5Dongle."
   },
   {
     "id": "star_wars_outlaws",
     "title": "Star Wars Outlaws",
-    "exe_names": ["outlaws.exe"],
+    "exe_names": [
+      "outlaws.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Open World",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2842040,
     "notes": "Нативные триггеры бластера/спидера и аудио-хаптика по USB."
   },
   {
     "id": "avatar_fop",
     "title": "Avatar: Frontiers of Pandora",
-    "exe_names": ["afop.exe"],
+    "exe_names": [
+      "afop.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "Open World",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2840770,
     "notes": "Нативное натяжение лука и 4-кан. хаптика по USB."
   },
   {
     "id": "witcher_3",
     "title": "The Witcher 3: Wild Hunt (Next-Gen)",
-    "exe_names": ["witcher3.exe"],
+    "exe_names": [
+      "witcher3.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "Action RPG",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 292030,
     "notes": "Next-Gen 4.0+ имеет нативные триггеры знаков и хаптику по USB."
   },
   {
     "id": "metro_exodus",
     "title": "Metro Exodus Enhanced Edition",
-    "exe_names": ["MetroExodus.exe"],
+    "exe_names": [
+      "MetroExodus.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1449560,
     "notes": "Нативные адаптивные триггеры оружия и противогаза по USB."
   },
   {
     "id": "hogwarts_legacy",
     "title": "Hogwarts Legacy",
-    "exe_names": ["HogwartsLegacy.exe"],
+    "exe_names": [
+      "HogwartsLegacy.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "Action RPG",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 990080,
     "notes": "Нативные триггеры заклинаний, хаптика и цвет Lightbar факультета по USB."
   },
   {
     "id": "cod_hq",
     "title": "Call of Duty HQ",
-    "exe_names": ["cod.exe"],
+    "exe_names": [
+      "cod.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1938090,
     "notes": "Нативные триггеры по USB; из-за Ricochet античита используйте провод или аппаратный DS5Dongle."
   },
   {
     "id": "kingdom_come_2",
     "title": "Kingdom Come: Deliverance II",
-    "exe_names": ["KingdomCome.exe"],
+    "exe_names": [
+      "KingdomCome.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "Action RPG",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1771300,
     "notes": "Нативная поддержка адаптивных триггеров (лук/арбалет/щит) и хаптики по USB!"
   },
   {
     "id": "doom_dark_ages",
     "title": "DOOM: The Dark Ages",
-    "exe_names": ["DOOMTheDarkAges.exe"],
+    "exe_names": [
+      "DOOMTheDarkAges.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 3017860,
     "notes": "Нативная поддержка адаптивных триггеров и аудио-хаптики DualSense по USB!"
   },
   {
     "id": "doom_eternal",
     "title": "DOOM Eternal",
-    "exe_names": ["DOOMEternalx64vk.exe"],
+    "exe_names": [
+      "DOOMEternalx64vk.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "profile",
     "telemetry_source": null,
-    "recommended_mods": ["ragnarok179_haptics_bridge"],
+    "recommended_mods": [],
     "steam_app_id": 782330,
     "notes": "Нет нативных триггеров на ПК; автопрофиль fps_shooter + живая Audio-to-Haptics."
   },
   {
     "id": "doom_2016",
     "title": "DOOM (2016)",
-    "exe_names": ["DOOMx64vk.exe"],
+    "exe_names": [
+      "DOOMx64vk.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "profile",
     "telemetry_source": null,
-    "recommended_mods": ["tpetsas_doom2016"],
+    "recommended_mods": [
+      "tpetsas_doom2016"
+    ],
     "steam_app_id": 379720,
     "notes": "Поддерживает MIT-мод tpetsas/doom-2016-dualsense-mod или встроенный профиль fps_shooter."
   },
   {
     "id": "black_myth_wukong",
     "title": "Black Myth: Wukong",
-    "exe_names": ["b1-Win64-Shipping.exe"],
+    "exe_names": [
+      "b1-Win64-Shipping.exe"
+    ],
     "profile_id": "melee_souls",
     "category": "Action RPG",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "profile",
     "telemetry_source": null,
-    "recommended_mods": ["ragnarok179_haptics_bridge"],
+    "recommended_mods": [],
     "steam_app_id": 2358720,
     "notes": "Автопрофиль melee_souls (упругие удары на R2 + блок на L2) + живая Audio-to-Haptics."
   },
   {
     "id": "stalker_2",
     "title": "S.T.A.L.K.E.R. 2: Heart of Chornobyl",
-    "exe_names": ["Stalker2-Win64-Shipping.exe"],
+    "exe_names": [
+      "Stalker2-Win64-Shipping.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "profile",
     "telemetry_source": null,
-    "recommended_mods": ["ragnarok179_haptics_bridge"],
+    "recommended_mods": [],
     "steam_app_id": 1643320,
     "notes": "Автопрофиль fps_shooter + Audio-to-Haptics для выстрелов и выбросов."
   },
   {
     "id": "expedition_33",
     "title": "Clair Obscur: Expedition 33",
-    "exe_names": ["Sandfall-Win64-Shipping.exe"],
+    "exe_names": [
+      "Sandfall-Win64-Shipping.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "Action RPG",
     "native_dualsense_usb": false,
@@ -572,77 +724,103 @@
   {
     "id": "mgs_delta",
     "title": "METAL GEAR SOLID Δ: SNAKE EATER",
-    "exe_names": ["MGSDelta-Win64-Shipping.exe"],
+    "exe_names": [
+      "MGSDelta-Win64-Shipping.exe"
+    ],
     "profile_id": "tlou_stealth",
     "category": "Stealth Action",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2417610,
     "notes": "Нативные адаптивные триггеры и VCM-хаптика джунглей по USB / DS5Dongle."
   },
   {
     "id": "dead_space_remake",
     "title": "Dead Space (2023 Remake)",
-    "exe_names": ["Dead Space.exe"],
+    "exe_names": [
+      "Dead Space.exe"
+    ],
     "profile_id": "survival_horror",
     "category": "Horror",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "profile",
     "telemetry_source": null,
-    "recommended_mods": ["tpetsas_dead_space"],
+    "recommended_mods": [
+      "tpetsas_dead_space"
+    ],
     "steam_app_id": 1693980,
     "notes": "MIT-мод tpetsas/dead-space-dualsense-mod добавляет адаптивные триггеры под каждое оружие; без мода работает survival_horror."
   },
   {
     "id": "control",
     "title": "Control Ultimate Edition",
-    "exe_names": ["Control_DX12.exe", "Control_DX11.exe"],
+    "exe_names": [
+      "Control_DX12.exe",
+      "Control_DX11.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Action",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "profile",
     "telemetry_source": null,
-    "recommended_mods": ["tpetsas_control"],
+    "recommended_mods": [
+      "tpetsas_control"
+    ],
     "steam_app_id": 870780,
     "notes": "MIT-мод tpetsas/control-dualsense-mod реализует режимы Service Weapon; без мода работает профиль fps_shooter."
   },
   {
     "id": "skyrim_se",
     "title": "The Elder Scrolls V: Skyrim Special Edition",
-    "exe_names": ["SkyrimSE.exe"],
+    "exe_names": [
+      "SkyrimSE.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "Action RPG",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "dsx_udp",
     "telemetry_source": null,
-    "recommended_mods": ["nexus_skyrim_dsx", "osyka_inputnext", "osyka_inputnext_skyrim_se"],
+    "recommended_mods": [
+      "nexus_skyrim_dsx",
+      "osyka_inputnext",
+      "osyka_inputnext_skyrim_se"
+    ],
     "steam_app_id": 489830,
     "notes": "Совместим с NexusMods #66165 через встроенный DSX UDP 6969, адаптером InputNextAdapters Skyrim SE (x64) или автопрофилем bow_adventure."
   },
   {
     "id": "fallout_4",
     "title": "Fallout 4",
-    "exe_names": ["Fallout4.exe"],
+    "exe_names": [
+      "Fallout4.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Action RPG",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "profile",
     "telemetry_source": null,
-    "recommended_mods": ["osyka_inputnext", "osyka_inputnext_fallout4"],
+    "recommended_mods": [
+      "osyka_inputnext",
+      "osyka_inputnext_fallout4"
+    ],
     "steam_app_id": 377160,
     "notes": "Автопрофиль fps_shooter + живая Audio-to-Haptics либо адаптер InputNext + InputNextAdapters Fallout 4 (x64)."
   },
   {
     "id": "elden_ring",
     "title": "ELDEN RING",
-    "exe_names": ["eldenring.exe"],
+    "exe_names": [
+      "eldenring.exe"
+    ],
     "profile_id": "melee_souls",
     "category": "Action RPG",
     "native_dualsense_usb": false,
@@ -656,35 +834,45 @@
   {
     "id": "forza_horizon_5",
     "title": "Forza Horizon 5",
-    "exe_names": ["ForzaHorizon5.exe"],
+    "exe_names": [
+      "ForzaHorizon5.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "telemetry",
     "telemetry_source": "forza",
-    "recommended_mods": ["piereacy_fh_enhanced", "nexus_fh5_dsx_104"],
+    "recommended_mods": [
+      "piereacy_fh_enhanced"
+    ],
     "steam_app_id": 1551360,
     "notes": "Включите Data Out UDP 127.0.0.1:5300 (формат 324B) — живые триггеры ABS/пробуксовки и RPM-подсветка."
   },
   {
     "id": "forza_horizon_6",
     "title": "Forza Horizon 6 (Preload)",
-    "exe_names": ["ForzaHorizon6.exe"],
+    "exe_names": [
+      "ForzaHorizon6.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "telemetry",
     "telemetry_source": "forza",
-    "recommended_mods": ["piereacy_fh_enhanced"],
+    "recommended_mods": [
+      "piereacy_fh_enhanced"
+    ],
     "steam_app_id": null,
     "notes": "Предзагрузка под Data Out UDP (324B) с живыми триггерами тормоза/газа."
   },
   {
     "id": "forza_motorsport",
     "title": "Forza Motorsport (2023)",
-    "exe_names": ["ForzaMotorsport.exe"],
+    "exe_names": [
+      "ForzaMotorsport.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
@@ -698,7 +886,10 @@
   {
     "id": "f1_series",
     "title": "EA SPORTS F1 24 / F1 26",
-    "exe_names": ["F1_24.exe", "F1_26.exe"],
+    "exe_names": [
+      "F1_24.exe",
+      "F1_26.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
@@ -712,7 +903,9 @@
   {
     "id": "f1_25",
     "title": "EA SPORTS F1 25",
-    "exe_names": ["F1_25.exe"],
+    "exe_names": [
+      "F1_25.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
@@ -726,21 +919,27 @@
   {
     "id": "assetto_corsa",
     "title": "Assetto Corsa",
-    "exe_names": ["acs.exe"],
+    "exe_names": [
+      "acs.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "telemetry",
     "telemetry_source": "ac_acc",
-    "recommended_mods": [],
+    "recommended_mods": [
+      "adudumax_gamepad_assist"
+    ],
     "steam_app_id": 244210,
     "notes": "Читает Local\\acpmf_physics (800B) напрямую: ABS, TC, wheelSlip, kerbVibration."
   },
   {
     "id": "assetto_corsa_comp",
     "title": "Assetto Corsa Competizione",
-    "exe_names": ["AC2-Win64-Shipping.exe"],
+    "exe_names": [
+      "AC2-Win64-Shipping.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
@@ -754,7 +953,9 @@
   {
     "id": "assetto_corsa_evo",
     "title": "Assetto Corsa EVO",
-    "exe_names": ["AssettoCorsaEVO.exe"],
+    "exe_names": [
+      "AssettoCorsaEVO.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
@@ -768,21 +969,27 @@
   {
     "id": "beamng_drive",
     "title": "BeamNG.drive",
-    "exe_names": ["BeamNG.drive.x64.exe"],
+    "exe_names": [
+      "BeamNG.drive.x64.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
     "native_dualsense_bt": false,
     "passthrough_mode": "telemetry",
     "telemetry_source": "beamng",
-    "recommended_mods": [],
+    "recommended_mods": [
+      "ragnarok179_haptics_bridge"
+    ],
     "steam_app_id": 284160,
     "notes": "OutGauge UDP 127.0.0.1:4444 (92/96B): show_lights ABS/TC/Handbrake/Shift -> триггеры и Lightbar."
   },
   {
     "id": "competitive_fps",
     "title": "Counter-Strike 2",
-    "exe_names": ["cs2.exe"],
+    "exe_names": [
+      "cs2.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": false,
@@ -796,7 +1003,9 @@
   {
     "id": "battlefield_2042",
     "title": "Battlefield 2042",
-    "exe_names": ["bf2042.exe"],
+    "exe_names": [
+      "bf2042.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": false,
@@ -810,7 +1019,9 @@
   {
     "id": "cemu",
     "title": "Cemu (Wii U Emulator)",
-    "exe_names": ["Cemu.exe"],
+    "exe_names": [
+      "Cemu.exe"
+    ],
     "profile_id": "default",
     "category": "Emulator",
     "native_dualsense_usb": false,
@@ -824,7 +1035,9 @@
   {
     "id": "dolphin",
     "title": "Dolphin Emulator",
-    "exe_names": ["Dolphin.exe"],
+    "exe_names": [
+      "Dolphin.exe"
+    ],
     "profile_id": "default",
     "category": "Emulator",
     "native_dualsense_usb": false,
@@ -838,7 +1051,9 @@
   {
     "id": "ryujinx",
     "title": "Ryujinx (Switch Emulator)",
-    "exe_names": ["Ryujinx.exe"],
+    "exe_names": [
+      "Ryujinx.exe"
+    ],
     "profile_id": "default",
     "category": "Emulator",
     "native_dualsense_usb": false,
@@ -852,7 +1067,9 @@
   {
     "id": "yuzu",
     "title": "yuzu (Switch Emulator)",
-    "exe_names": ["yuzu.exe"],
+    "exe_names": [
+      "yuzu.exe"
+    ],
     "profile_id": "default",
     "category": "Emulator",
     "native_dualsense_usb": false,
@@ -866,7 +1083,9 @@
   {
     "id": "eden",
     "title": "Eden (Switch Emulator)",
-    "exe_names": ["eden.exe"],
+    "exe_names": [
+      "eden.exe"
+    ],
     "profile_id": "default",
     "category": "Emulator",
     "native_dualsense_usb": false,
@@ -880,7 +1099,9 @@
   {
     "id": "citron",
     "title": "Citron (Switch Emulator)",
-    "exe_names": ["citron.exe"],
+    "exe_names": [
+      "citron.exe"
+    ],
     "profile_id": "default",
     "category": "Emulator",
     "native_dualsense_usb": false,
@@ -894,7 +1115,9 @@
   {
     "id": "rpcs3",
     "title": "RPCS3 (PS3 Emulator)",
-    "exe_names": ["rpcs3.exe"],
+    "exe_names": [
+      "rpcs3.exe"
+    ],
     "profile_id": "default",
     "category": "Emulator",
     "native_dualsense_usb": false,
@@ -908,147 +1131,189 @@
   {
     "id": "silent_hill_f",
     "title": "SILENT HILL f",
-    "exe_names": ["SHf-Win64-Shipping.exe"],
+    "exe_names": [
+      "SHf-Win64-Shipping.exe"
+    ],
     "profile_id": "survival_horror",
     "category": "Horror",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2947440,
     "notes": "Нативные адаптивные триггеры и VCM-хаптика по USB / DS5Dongle (отключите Steam Input)."
   },
   {
     "id": "lost_soul_aside",
     "title": "Lost Soul Aside",
-    "exe_names": ["LostSoulAside-Win64-Shipping.exe"],
+    "exe_names": [
+      "LostSoulAside-Win64-Shipping.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 3378960,
     "notes": "Нативный Sony PC SDK: адаптивные триггеры и 4-кан. хаптика по USB / DS5Dongle."
   },
   {
     "id": "until_dawn_remake",
     "title": "Until Dawn",
-    "exe_names": ["Bates-Win64-Shipping.exe"],
+    "exe_names": [
+      "Bates-Win64-Shipping.exe"
+    ],
     "profile_id": "survival_horror",
     "category": "PlayStation PC",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2172010,
     "notes": "Нативный Sony PC SDK: хаптика сердцебиения, гироскоп и триггеры по USB / DS5Dongle."
   },
   {
     "id": "borderlands_4",
     "title": "Borderlands 4",
-    "exe_names": ["Borderlands4.exe"],
+    "exe_names": [
+      "Borderlands4.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1285190,
     "notes": "Нативные адаптивные триггеры оружия и хаптика DualSense по USB / DS5Dongle."
   },
   {
     "id": "resident_evil_requiem",
     "title": "Resident Evil Requiem",
-    "exe_names": ["re9.exe"],
+    "exe_names": [
+      "re9.exe"
+    ],
     "profile_id": "survival_horror",
     "category": "Horror",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 3764200,
     "notes": "Нативная поддержка триггеров оружия и VCM-хаптики DualSense по USB / DS5Dongle."
   },
   {
     "id": "indiana_jones_great_circle",
     "title": "Indiana Jones and the Great Circle",
-    "exe_names": ["TheGreatCircle.exe"],
+    "exe_names": [
+      "TheGreatCircle.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "Action",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2677660,
     "notes": "Нативные адаптивные триггеры кнута и хаптика DualSense по USB / DS5Dongle."
   },
   {
     "id": "deathloop",
     "title": "DEATHLOOP",
-    "exe_names": ["Deathloop.exe"],
+    "exe_names": [
+      "Deathloop.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1252330,
     "notes": "Нативная блокировка заклинившего курка, динамик и хаптика DualSense по USB / DS5Dongle."
   },
   {
     "id": "plague_tale_requiem",
     "title": "A Plague Tale: Requiem",
-    "exe_names": ["APlagueTaleRequiem_x64.exe"],
+    "exe_names": [
+      "APlagueTaleRequiem_x64.exe"
+    ],
     "profile_id": "tlou_stealth",
     "category": "Action",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 1182900,
     "notes": "Нативные триггеры пращи/арбалета и хаптика по USB / DS5Dongle."
   },
   {
     "id": "the_finals",
     "title": "THE FINALS",
-    "exe_names": ["Discovery.exe"],
+    "exe_names": [
+      "Discovery.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": 2073850,
     "notes": "Нативные триггеры оружия по USB; из-за античита EAC используйте провод или DS5Dongle."
   },
   {
     "id": "battlefield_6",
     "title": "Battlefield 6",
-    "exe_names": ["bf6.exe"],
+    "exe_names": [
+      "bf6.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": true,
     "native_dualsense_bt": false,
     "passthrough_mode": "native_usb_yield",
     "telemetry_source": null,
-    "recommended_mods": ["awalol_ds5dongle"],
+    "recommended_mods": [
+      "awalol_ds5dongle"
+    ],
     "steam_app_id": null,
     "notes": "Нативные адаптивные триггеры по USB; античит на уровне ядра — провод или DS5Dongle."
   },
   {
     "id": "elden_ring_nightreign",
     "title": "ELDEN RING NIGHTREIGN",
-    "exe_names": ["nightreign.exe"],
+    "exe_names": [
+      "nightreign.exe"
+    ],
     "profile_id": "melee_souls",
     "category": "Action RPG",
     "native_dualsense_usb": false,
@@ -1062,7 +1327,9 @@
   {
     "id": "marvel_rivals",
     "title": "Marvel Rivals",
-    "exe_names": ["Marvel-Win64-Shipping.exe"],
+    "exe_names": [
+      "Marvel-Win64-Shipping.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": false,
@@ -1076,7 +1343,9 @@
   {
     "id": "oblivion_remastered",
     "title": "The Elder Scrolls IV: Oblivion Remastered",
-    "exe_names": ["OblivionRemastered-Win64-Shipping.exe"],
+    "exe_names": [
+      "OblivionRemastered-Win64-Shipping.exe"
+    ],
     "profile_id": "bow_adventure",
     "category": "Action RPG",
     "native_dualsense_usb": false,
@@ -1090,7 +1359,9 @@
   {
     "id": "split_fiction",
     "title": "Split Fiction",
-    "exe_names": ["SplitFiction.exe"],
+    "exe_names": [
+      "SplitFiction.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "Action",
     "native_dualsense_usb": false,
@@ -1104,7 +1375,9 @@
   {
     "id": "wuchang_fallen_feathers",
     "title": "WUCHANG: Fallen Feathers",
-    "exe_names": ["Project_Plague-Win64-Shipping.exe"],
+    "exe_names": [
+      "Project_Plague-Win64-Shipping.exe"
+    ],
     "profile_id": "melee_souls",
     "category": "Action RPG",
     "native_dualsense_usb": false,
@@ -1118,7 +1391,9 @@
   {
     "id": "dying_light_the_beast",
     "title": "Dying Light: The Beast",
-    "exe_names": ["DyingLightGame_TheBeast_x64_rwdi.exe"],
+    "exe_names": [
+      "DyingLightGame_TheBeast_x64_rwdi.exe"
+    ],
     "profile_id": "survival_horror",
     "category": "Horror",
     "native_dualsense_usb": false,
@@ -1132,7 +1407,9 @@
   {
     "id": "mafia_old_country",
     "title": "Mafia: The Old Country",
-    "exe_names": ["MafiaTheOldCountry-Win64-Shipping.exe"],
+    "exe_names": [
+      "MafiaTheOldCountry-Win64-Shipping.exe"
+    ],
     "profile_id": "tlou_stealth",
     "category": "Action",
     "native_dualsense_usb": false,
@@ -1146,7 +1423,9 @@
   {
     "id": "arc_raiders",
     "title": "ARC Raiders",
-    "exe_names": ["PioneerGame.exe"],
+    "exe_names": [
+      "PioneerGame.exe"
+    ],
     "profile_id": "fps_shooter",
     "category": "Shooter",
     "native_dualsense_usb": false,
@@ -1160,7 +1439,9 @@
   {
     "id": "crimson_desert",
     "title": "Crimson Desert",
-    "exe_names": ["CrimsonDesert.exe"],
+    "exe_names": [
+      "CrimsonDesert.exe"
+    ],
     "profile_id": "action_rpg",
     "category": "Action RPG",
     "native_dualsense_usb": false,
@@ -1174,7 +1455,9 @@
   {
     "id": "ets2",
     "title": "Euro Truck Simulator 2",
-    "exe_names": ["eurotrucks2.exe"],
+    "exe_names": [
+      "eurotrucks2.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
@@ -1188,7 +1471,9 @@
   {
     "id": "ats",
     "title": "American Truck Simulator",
-    "exe_names": ["amtrucks.exe"],
+    "exe_names": [
+      "amtrucks.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
@@ -1202,7 +1487,9 @@
   {
     "id": "dirt_rally_2",
     "title": "DiRT Rally 2.0",
-    "exe_names": ["dirtrally2.exe"],
+    "exe_names": [
+      "dirtrally2.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,
@@ -1216,7 +1503,9 @@
   {
     "id": "ea_wrc",
     "title": "EA SPORTS WRC",
-    "exe_names": ["WRC.exe"],
+    "exe_names": [
+      "WRC.exe"
+    ],
     "profile_id": "racing_sim",
     "category": "Racing Telemetry",
     "native_dualsense_usb": false,

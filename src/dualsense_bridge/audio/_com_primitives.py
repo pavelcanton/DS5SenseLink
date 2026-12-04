@@ -11,7 +11,7 @@ import sys
 import threading
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -296,10 +296,41 @@ class AudioRoutingSnapshot:
     probe_available: bool = True
 
 
+@runtime_checkable
+class BtHapticsSink(Protocol):
+    """Unified structural protocol for Bluetooth 0x32 prime + haptics TLV delivery."""
+
+    def prime_bt_audio(self) -> bytes: ...
+    def send_bt_haptics(self, tlv_64b: bytes) -> bytes: ...
+
+
+_DS4_AUDIO_EXCLUSIONS: tuple[str, ...] = ("dualshock", "ds4", "ps4")
+
+
 def is_dualsense_instance_id(instance_id: str) -> bool:
     """Strictly match DualSense / Edge hardware via PKEY_Device_InstanceId VID/PID."""
     lower = instance_id.lower()
     return any(marker in lower for marker in DUALSENSE_INSTANCE_MARKERS)
+
+
+def is_dualsense_audio_name(
+    name: str, *, channels: int = 0, direction: str = "output"
+) -> bool:
+    """Identify DualSense audio endpoints, rejecting DS4 while catching truncated RU WinMM."""
+    lower = name.lower()
+    if any(tok in lower for tok in _DS4_AUDIO_EXCLUSIONS):
+        return False
+    if "dualsense" in lower:
+        return True
+    if "wireless control" in lower or "беспроводной контрол" in lower:
+        if direction == "input":
+            return True
+        if "headset earphone" in lower or "earphone" in lower:
+            return False
+        if channels > 0:
+            return channels >= 4
+        return True
+    return False
 
 
 class WasapiDeviceInvalidatedError(OSError):
@@ -430,7 +461,9 @@ def com_release(ptr: int | None) -> None:
     if not ptr:
         return
     try:
-        _vtable_func(ptr, 2, wintypes.ULONG)(ptr)
+        wc_mod = sys.modules.get("dualsense_bridge.audio.wasapi_com")
+        vt_fn = getattr(wc_mod, "_vtable_func", _vtable_func) if wc_mod else _vtable_func
+        vt_fn(ptr, 2, wintypes.ULONG)(ptr)
     except Exception as exc:
         logger.debug("COM Release failed for ptr=%s: %s", ptr, exc)
 

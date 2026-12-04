@@ -474,7 +474,7 @@ def test_v063_spec08_upload_install_catalog_guards_and_protected_roots(
                 "awalol_ds5dongle",
                 "tpetsas_control",
                 "zelmer69_dualsense4gta5",
-                "josealissonbr_dualsenseat",
+                "ragnarok179_haptics_bridge",
             ):
                 fd = aiohttp.FormData()
                 fd.add_field("mod_id", blocked_id)
@@ -562,9 +562,17 @@ def test_v063_spec09_atomic_reinstall_nexus_update_and_rollback(tmp_path: pathli
 
     async def _run() -> None:
         async with _open_app(tmp_path, fetcher=fetcher) as (
-            client, _app, _eng, _mgr, dl, inst
+            client, app, _eng, _mgr, dl, inst
         ):
             hdrs = await _auth_headers(client)
+            gh_sha = hashlib.sha256(gh_zip).hexdigest()
+            cat = app[routes_mods.APP_MOD_CATALOG_KEY]
+            cat.update_entries([
+                m.model_copy(update={"pinned_sha256": gh_sha})
+                if m.id == "oldkrab_rdr2_dualsense"
+                else m
+                for m in cat.list_entries()
+            ])
             fake_rdr2 = [
                 InstalledGame(
                     game_id="rdr2",

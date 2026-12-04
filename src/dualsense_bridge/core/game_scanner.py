@@ -127,9 +127,16 @@ def _resolve_custom_install_root(
         and parts[-1].lower() in ("win64", "win32", "wingdk")
     ):
         ue_parent = scan_root.joinpath(*parts[:-3]) if len(parts) > 3 else scan_root
+        engine_dir = ue_parent / "Engine"
+        has_engine = False
+        if not is_symlink_or_reparse(engine_dir):
+            try:
+                has_engine = engine_dir.is_dir()
+            except OSError:
+                has_engine = False
         is_ue_root = (
             len(parts) >= 4
-            or (ue_parent / "Engine").is_dir()
+            or has_engine
             or parts[0].lower() == scan_root.name.lower()
         )
         parts = parts[:-3] if is_ue_root else parts[:-2]

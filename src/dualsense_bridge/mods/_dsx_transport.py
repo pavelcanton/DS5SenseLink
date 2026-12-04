@@ -7,9 +7,11 @@ import contextlib
 import logging
 import socket
 import threading
-from collections.abc import Callable
+from collections import deque
+from collections.abc import AsyncIterator, Callable
 from typing import Any, Protocol, cast
 
+from dualsense_bridge.doctor._fs_primitives import scrub_windows_paths
 from dualsense_bridge.mods._dsx_codec import (
     FORBIDDEN_DSX_UDP_PORT,
     _format_peer,
@@ -18,7 +20,6 @@ from dualsense_bridge.mods._dsx_codec import (
     _transport_is_closing,
     _UdpAddr,
 )
-from dualsense_bridge.mods._fs_safe import scrub_windows_paths
 
 _LOGGER = logging.getLogger("dualsense_bridge.mods.dsx_udp")
 
@@ -73,14 +74,24 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
         self._server = server
         self._transport: asyncio.DatagramTransport | None = None
         self._active = active
+        self._bound_port: int | None = None
         self.closed_evt = asyncio.Event()
         self.closed_sync_evt = threading.Event()
 
-    def activate(self) -> None:
+    def activate(self, bound_port: int | None = None) -> None:
+        if bound_port is not None:
+            self._bound_port = bound_port
         self._active = True
+
+    def deactivate(self) -> None:
+        self._active = False
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = cast(asyncio.DatagramTransport, transport)
+        get_extra = getattr(self._transport, "get_extra_info", None)
+        sockname = get_extra("sockname") if callable(get_extra) else None
+        if isinstance(sockname, tuple) and len(sockname) >= 2 and isinstance(sockname[1], int):
+            self._bound_port = sockname[1]
 
     def datagram_received(self, data: bytes, addr: _UdpAddr) -> None:
         if not self._active:
@@ -89,13 +100,14 @@ class _DsxDatagramProtocol(asyncio.DatagramProtocol):
         if transport is not None and _transport_is_closing(transport):
             return
         reply = self._server.handle_datagram(data, addr)
+        bound = self._bound_port if self._bound_port is not None else self._server.bound_port
         if (
             reply is not None
             and transport is not None
             and not _transport_is_closing(transport)
             and len(addr) >= 2
             and _is_loopback_peer(addr[0])
-            and _is_safe_reply_port(addr[1], self._server.bound_port)
+            and _is_safe_reply_port(addr[1], bound)
         ):
             try:
                 transport.sendto(reply, addr)
@@ -225,7 +237,61 @@ async def bind_loopback_datagram(
     return transport, protocol, bound_port
 
 
+class _CrossLoopGate:
+    """Loop-agnostic async FIFO mutex serializing cross-loop start()/stop() lifecycles."""
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock = lock
+        self._busy = False
+        self._waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
+
+    def _handoff_locked(self) -> None:
+        while self._waiters:
+            w_loop, w_fut = self._waiters.popleft()
+            if w_fut.done() or w_loop.is_closed():
+                continue
+            try:
+                def _wake(fut: asyncio.Future[None] = w_fut) -> None:
+                    if not fut.done():
+                        fut.set_result(None)
+
+                w_loop.call_soon_threadsafe(_wake)
+                return
+            except RuntimeError:
+                continue
+        self._busy = False
+
+    async def acquire(self) -> None:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if not self._busy:
+                self._busy = True
+                return
+            fut: asyncio.Future[None] = loop.create_future()
+            entry = (loop, fut)
+            self._waiters.append(entry)
+        try:
+            await fut
+        except BaseException:
+            with self._lock:
+                if entry in self._waiters:
+                    self._waiters.remove(entry)
+                elif fut.done() and not fut.cancelled():
+                    self._handoff_locked()
+            raise
+
+    @contextlib.asynccontextmanager
+    async def gate(self) -> AsyncIterator[None]:
+        await self.acquire()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._handoff_locked()
+
+
 __all__ = [
+    "_CrossLoopGate",
     "_DsxDatagramProtocol",
     "_DsxTransportOwner",
     "_close_raw_socket",

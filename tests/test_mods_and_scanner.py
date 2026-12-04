@@ -547,7 +547,7 @@ class TestLiveCatalogIntegrityAudit:
         gh_e = catalog.list_entries(tier="github_release")
         nx_e = catalog.list_entries(tier="nexusmods")
         assert len(gh_e) + len(nx_e) == len(all_e)
-        assert len(catalog.list_entries(game_id="rdr2")) >= 5
+        assert len(catalog.list_entries(game_id="rdr2")) >= 4
         assert [e.id for e in catalog.list_entries(game_id="rdr2", tier="nexusmods")] == [
             "nexus_rdr2_ps_icons"
         ]

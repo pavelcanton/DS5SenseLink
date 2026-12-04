@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -12,20 +13,36 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dualsense_bridge.audio.haptics import HapticsConfig, HapticsMode
 from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_text as _guard_atomic_write_text,
 )
 from dualsense_bridge.core._runtime._fs_guard import (
+    backup_corrupt_file,
     is_windows_reserved_name,
     loads_strict_json,
+    merge_preserved_extra,
     read_bounded_regular_text,
     refuse_symlink_or_reparse,
+    split_known_and_extra_fields,
+    sweep_orphan_tmp_files,
 )
+from dualsense_bridge.core._runtime._profile_overrides import (
+    HapticsDspOverrideModel as HapticsDspOverrideModel,
+)
+from dualsense_bridge.core._runtime._profile_overrides import (
+    ReactiveTriggersOverrideModel as ReactiveTriggersOverrideModel,
+)
+from dualsense_bridge.core._runtime._profile_overrides import (
+    TriggerDetentsOverrideModel as TriggerDetentsOverrideModel,
+)
+from dualsense_bridge.core._runtime._profile_overrides import (
+    validate_opt_led_mode,
+)
+from dualsense_bridge.core.led_effects import DynamicLightbarMode
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import (
@@ -207,57 +224,6 @@ class TriggerConfigModel(BaseModel):
         )
 
 
-def _validate_opt_finite_float(name: str, value: object) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be numeric or None, got {type(value).__name__}")
-    try:
-        val = float(value)
-    except OverflowError as exc:
-        raise ValueError("Numeric override value out of range") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    return val
-
-
-class HapticsDspOverrideModel(BaseModel):
-    """Optional per-profile override of existing HapticsConfig fields (0% extra audio CPU)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    crossover_hz: float | None = Field(default=None, ge=40.0, le=500.0)
-    haptics_gain: float | None = Field(default=None, ge=0.0, le=4.0)
-    speaker_passthrough_gain: float | None = Field(default=None, ge=0.0, le=16.0)
-    rumble_vcm_gain: float | None = Field(default=None, ge=0.0, le=16.0)
-    audio_to_haptics_enabled: bool | None = None
-    rumble_to_vcm_enabled: bool | None = None
-    haptics_mode: HapticsMode | None = None
-    center_duck_strength: float | None = Field(default=None, ge=0.0, le=1.0)
-    transient_boost: float | None = Field(default=None, ge=0.0, le=2.0)
-
-    @field_validator(
-        "crossover_hz", "haptics_gain", "speaker_passthrough_gain",
-        "rumble_vcm_gain", "center_duck_strength", "transient_boost",
-        mode="before",
-    )
-    @classmethod
-    def _val_opt_float(cls, value: object) -> float | None:
-        return _validate_opt_finite_float("Haptics DSP field", value)
-
-    @field_validator("audio_to_haptics_enabled", "rumble_to_vcm_enabled", mode="before")
-    @classmethod
-    def _val_opt_bool(cls, value: object) -> bool | None:
-        if value is not None and type(value) is not bool:
-            raise ValueError(f"Boolean DSP field must be bool or None, got {type(value).__name__}")
-        return value
-
-    def apply_to(self, base: HapticsConfig) -> HapticsConfig:
-        """Return a validated HapticsConfig overlaying only non-None fields onto base."""
-        updates = self.model_dump(exclude_none=True)
-        return replace(base, **updates) if updates else base
-
-
 class ProfileConfigModel(BaseModel):
     """Immutable controller profile configuration."""
 
@@ -280,6 +246,14 @@ class ProfileConfigModel(BaseModel):
     led_brightness: int | None = Field(default=None, ge=0, le=2)
     motor_power_reduction: int | None = Field(default=None, ge=0, le=255)
     haptics_dsp: HapticsDspOverrideModel | None = None
+    reactive_triggers: ReactiveTriggersOverrideModel | None = None
+    trigger_detents: TriggerDetentsOverrideModel | None = None
+    led_mode: DynamicLightbarMode | None = None
+
+    @field_validator("led_mode", mode="before")
+    @classmethod
+    def _validate_led_mode(cls, value: object) -> DynamicLightbarMode | None:
+        return validate_opt_led_mode(value)
 
     @field_validator("id")
     @classmethod
@@ -685,6 +659,7 @@ class CommandArbiter:
                 command=base_profile.to_output_command(),
             )
         }
+        self._restore_slots: dict[PrioritySource, ArbitrationSlot] = {}
 
     def _compute_expires(
         self, source: PrioritySource, ts: float, ttl: float | None
@@ -716,9 +691,9 @@ class CommandArbiter:
     def set_layer(
         self, source: PrioritySource, command: OutputCommand, *, label: str = "",
         ttl_seconds: float | None = None, explicit_led_brightness: bool | None = None,
-        now: float | None = None,
+        now: float | None = None, restore_previous: bool = False,
     ) -> None:
-        """Set or replace a priority layer (with optional TTL expiry)."""
+        """Set or replace a priority layer (with optional TTL expiry and auto-restore)."""
         valid_src = _validate_arbiter_source(source)
         valid_cmd, valid_explicit = self._validate_command_and_explicit(
             command, explicit_led_brightness
@@ -728,6 +703,13 @@ class CommandArbiter:
             _enforce_official_audio_triggers(valid_cmd)
         expires = self._compute_expires(valid_src, ts, clean_ttl)
         with self._lock:
+            if restore_previous and valid_src != "DEFAULT" and expires is not None:
+                if valid_src not in self._restore_slots:
+                    prev = self._active_slot_locked(valid_src, ts)
+                    if prev is not None:
+                        self._restore_slots[valid_src] = prev
+            else:
+                self._restore_slots.pop(valid_src, None)
             self._slots[valid_src] = ArbitrationSlot(
                 source=valid_src, label=label or valid_src.lower(), command=valid_cmd,
                 expires_at=expires, explicit_led_brightness=valid_explicit,
@@ -746,6 +728,7 @@ class CommandArbiter:
         ts, clean_ttl = _validate_arbiter_now(now), _validate_arbiter_ttl(ttl_seconds)
         with self._lock:
             existing = self._active_slot_locked(valid_src, ts)
+            self._restore_slots.pop(valid_src, None)
             merged = (
                 merge_output_commands(
                     existing.command, valid_patch, explicit_led_brightness=valid_explicit
@@ -781,6 +764,7 @@ class CommandArbiter:
                 expires_at=None, explicit_led_brightness=None,
             )
             self._slots.pop("MANUAL_LAB", None)
+            self._restore_slots.pop("MANUAL_LAB", None)
 
     def clear_layer(self, source: PrioritySource) -> None:
         """Remove an override layer (DEFAULT cannot be deleted)."""
@@ -788,6 +772,7 @@ class CommandArbiter:
         if valid_src != "DEFAULT":
             with self._lock:
                 self._slots.pop(valid_src, None)
+                self._restore_slots.pop(valid_src, None)
 
     def clear_layer_if_label(self, source: PrioritySource, expected_label: str) -> bool:
         """Atomically clear a non-DEFAULT layer only if its current label matches expected_label."""
@@ -798,6 +783,7 @@ class CommandArbiter:
             slot = self._slots.get(valid_src)
             if slot is not None and slot.label == expected_label:
                 self._slots.pop(valid_src, None)
+                self._restore_slots.pop(valid_src, None)
                 return True
             return False
 
@@ -807,6 +793,10 @@ class CommandArbiter:
             return None
         if slot.expires_at is not None and now >= slot.expires_at:
             self._slots.pop(source, None)
+            prev = self._restore_slots.pop(source, None)
+            if prev is not None and (prev.expires_at is None or now < prev.expires_at):
+                self._slots[source] = prev
+                return prev
             return None
         return slot
 
@@ -843,9 +833,19 @@ def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
     _guard_atomic_write_text(dest, content, replace_fn=os.replace)
 
 
+def _split_disk_profile(raw: Any) -> tuple[Any, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return raw, {}
+    nested = {
+        "left_trigger": TriggerConfigModel.model_fields,
+        "right_trigger": TriggerConfigModel.model_fields,
+        "haptics_dsp": HapticsDspOverrideModel.model_fields,
+        "reactive_triggers": ReactiveTriggersOverrideModel.model_fields,
+        "trigger_detents": TriggerDetentsOverrideModel.model_fields,
+    }
+    return split_known_and_extra_fields(raw, ProfileConfigModel.model_fields, nested=nested)
 class ProfileStore:
     """Safe JSON profile repository grounded in a dedicated directory."""
-
     def __init__(self, directory: pathlib.Path) -> None:
         refuse_symlink_or_reparse(directory, label="profile directory")
         self._dir = directory.resolve()
@@ -853,9 +853,10 @@ class ProfileStore:
             raise ValueError(f"Profile directory path is not a directory: {self._dir.name!r}")
         self._lock = threading.Lock()
         self._profiles: dict[str, ProfileConfigModel] = dict(BUILTIN_PROFILES)
-        self._disk_ids: set[str] = set()
+        self._disk_ids, self._corrupt_stems = set[str](), set[str]()
+        self._disk_extras: dict[str, dict[str, Any]] = {}
+        sweep_orphan_tmp_files(self._dir)
         self._load_disk_profiles()
-
     def _load_disk_profiles(self) -> None:
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         if not self._dir.exists():
@@ -863,24 +864,23 @@ class ProfileStore:
         for path in sorted(self._dir.glob("*.json")):
             try:
                 raw_text = read_bounded_regular_text(path, max_bytes=MAX_PROFILE_JSON_BYTES)
-                raw = loads_strict_json(raw_text, max_depth=16)
-                profile = ProfileConfigModel.model_validate(raw)
+                known, extra = _split_disk_profile(loads_strict_json(raw_text, max_depth=16))
+                profile = ProfileConfigModel.model_validate(known)
                 if profile.id != path.stem:
-                    raise ValueError(
-                        f"Profile id {profile.id!r} does not match filename stem {path.stem!r}"
-                    )
+                    raise ValueError(f"Profile id {profile.id!r} != stem {path.stem!r}")
                 folded = profile.id.casefold()
                 if any(k != profile.id and k.casefold() == folded for k in self._profiles):
                     raise ValueError(f"Case-colliding disk profile id: {profile.id!r}")
                 profile.to_output_command()
                 self._profiles[profile.id] = profile
                 self._disk_ids.add(profile.id)
+                if extra:
+                    self._disk_extras[profile.id] = extra
             except (OSError, ValueError, TypeError, RecursionError) as exc:
+                self._corrupt_stems.add(path.stem.casefold())
                 logger.warning(
                     "Skipping invalid disk profile %s: %s", path.name, type(exc).__name__
                 )
-                continue
-
     def _safe_profile_path_locked(self, safe_id: str) -> pathlib.Path:
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         candidate = self._dir / f"{safe_id}.json"
@@ -891,20 +891,16 @@ class ProfileStore:
         if target.parent != self._dir:
             raise ValueError("Path traversal detected for profile path")
         return target
-
     def list_profiles(self) -> list[ProfileConfigModel]:
         with self._lock:
             return list(self._profiles.values())
-
     def get(self, profile_id: str) -> ProfileConfigModel:
         safe_id = sanitize_profile_id(profile_id)
         with self._lock:
             if safe_id not in self._profiles:
                 raise KeyError(f"Profile not found: {safe_id}")
             return self._profiles[safe_id]
-
     def profile_origin(self, profile_id: str) -> ProfileOrigin:
-        """Return 'builtin', 'builtin_override', or 'custom' for an existing profile."""
         safe_id = sanitize_profile_id(profile_id)
         with self._lock:
             if safe_id not in self._profiles:
@@ -912,7 +908,6 @@ class ProfileStore:
             if safe_id not in BUILTIN_PROFILES:
                 return "custom"
             return "builtin_override" if safe_id in self._disk_ids else "builtin"
-
     def _save_locked(self, safe_id: str, profile: ProfileConfigModel) -> ProfileConfigModel:
         folded = safe_id.casefold()
         if any(k != safe_id and k.casefold() == folded for k in self._profiles):
@@ -920,19 +915,21 @@ class ProfileStore:
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         self._dir.mkdir(parents=True, exist_ok=True)
         target = self._safe_profile_path_locked(safe_id)
-        _atomic_write_text(target, profile.model_dump_json(indent=2))
+        if folded in self._corrupt_stems and target.exists():
+            backup_corrupt_file(target, max_bytes=MAX_PROFILE_JSON_BYTES * 2)
+            self._corrupt_stems.discard(folded)
+        payload = merge_preserved_extra(
+            profile.model_dump(mode="json"), self._disk_extras.get(safe_id))
+        _atomic_write_text(target, json.dumps(payload, indent=2, ensure_ascii=False))
         self._profiles[safe_id] = profile
         self._disk_ids.add(safe_id)
         return profile
-
     def save(self, profile: ProfileConfigModel) -> ProfileConfigModel:
         safe_id = sanitize_profile_id(profile.id)
         profile.to_output_command()
         with self._lock:
             return self._save_locked(safe_id, profile)
-
     def delete_custom(self, profile_id: str) -> bool:
-        """Delete a custom profile from disk & memory; raises PermissionError on built-in."""
         safe_id = sanitize_profile_id(profile_id)
         with self._lock:
             if safe_id not in self._profiles:
@@ -944,29 +941,22 @@ class ProfileStore:
                 target.unlink()
             self._profiles.pop(safe_id, None)
             self._disk_ids.discard(safe_id)
+            self._disk_extras.pop(safe_id, None)
             return True
-
     def reset_builtin(self, profile_id: str) -> ProfileConfigModel:
-        """Reset a built-in profile override back to bundled defaults."""
         safe_id = sanitize_profile_id(profile_id)
         if safe_id not in BUILTIN_PROFILES:
             raise KeyError(f"Built-in profile not found: {safe_id}")
         with self._lock:
-            if self._dir.exists():
-                target = self._safe_profile_path_locked(safe_id)
-                if target.exists():
-                    target.unlink()
+            if self._dir.exists() and (target := self._safe_profile_path_locked(safe_id)).exists():
+                target.unlink()
             builtin = BUILTIN_PROFILES[safe_id]
             self._profiles[safe_id] = builtin
             self._disk_ids.discard(safe_id)
+            self._disk_extras.pop(safe_id, None)
             return builtin
-
-    def clone(
-        self, source_id: str, new_id: str, *, name: str | None = None
-    ) -> ProfileConfigModel:
-        """Clone an existing profile under a brand-new custom ID (raises FileExistsError on dup)."""
-        src_id = sanitize_profile_id(source_id)
-        dst_id = sanitize_profile_id(new_id)
+    def clone(self, source_id: str, new_id: str, *, name: str | None = None) -> ProfileConfigModel:
+        src_id, dst_id = sanitize_profile_id(source_id), sanitize_profile_id(new_id)
         if name is not None and not isinstance(name, str):
             raise ValueError(f"name must be a string, got {type(name).__name__}")
         with self._lock:
@@ -977,7 +967,7 @@ class ProfileStore:
                 raise FileExistsError(f"Profile already exists: {dst_id}")
             src = self._profiles[src_id]
             raw_name = name.strip() if (name is not None and name.strip()) else f"{src.name} (Copy)"
-            payload = src.model_dump(mode="python") | {"id": dst_id, "name": raw_name[:64]}
-            cloned = ProfileConfigModel.model_validate(payload)
+            cloned = ProfileConfigModel.model_validate(
+                src.model_dump(mode="python") | {"id": dst_id, "name": raw_name[:64]})
             cloned.to_output_command()
             return self._save_locked(dst_id, cloned)

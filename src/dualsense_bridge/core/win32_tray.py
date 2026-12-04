@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 AUTOSTART_REG_PATH, AUTOSTART_VALUE_NAME = _ep.AUTOSTART_REG_PATH, _ep.AUTOSTART_VALUE_NAME
 build_autostart_command, get_autostart_enabled, set_autostart_enabled = (
     _ep.build_autostart_command, _ep.get_autostart_enabled, _ep.set_autostart_enabled)
-WM_NULL, WM_DESTROY, WM_CLOSE, WM_SETTINGCHANGE, WM_CONTEXTMENU = 0, 2, 0x10, 0x1A, 0x7B
+WM_NULL, WM_DESTROY, WM_CLOSE, WM_QUERYENDSESSION, WM_ENDSESSION = 0, 2, 0x10, 0x11, 0x16
+WM_SETTINGCHANGE, WM_CONTEXTMENU = 0x1A, 0x7B
 WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_APP = 0x0202, 0x0203, 0x0205, 0x8000
 WM_TRAY_CALLBACK, WM_TRAY_UPDATE, WM_TRAY_NOTIFY = WM_APP + 1, WM_APP + 2, WM_APP + 3
 NIM_ADD, NIM_MODIFY, NIM_DELETE, NIM_SETVERSION = 0, 1, 2, 4
@@ -42,6 +43,7 @@ MENU_OPEN_UI, MENU_TOGGLE_LIVE_HAPTICS, MENU_TOGGLE_ECO = (
 MENU_DISCONNECT_BT, MENU_QUIT, MENU_OPEN_PRO, MENU_TOGGLE_PAUSE, MENU_COPY_DOCTOR_MD = (
     _ti.MENU_DISCONNECT_BT, _ti.MENU_QUIT, _ti.MENU_OPEN_PRO,
     _ti.MENU_TOGGLE_PAUSE, _ti.MENU_COPY_DOCTOR_MD)
+MENU_EXPORT_SUPPORT_BUNDLE = _ti.MENU_EXPORT_SUPPORT_BUNDLE
 _LCLICK_DEBOUNCE_S, _RCLICK_DEBOUNCE_S = 0.30, 0.25
 _CLASS_SEQ, _CTRL_RE = itertools.count(1), _ti._CTRL_RE
 _truncate_utf16, _scrub_tray_text = _ti.truncate_utf16, _ti.scrub_tray_text
@@ -78,6 +80,7 @@ class TrayCallbacks:
     on_toggle_eco: Callable[[], None] | None = None
     on_disconnect_bt: Callable[[], None] | None = None
     on_copy_doctor_md: Callable[[], None] | None = None
+    on_export_support_bundle: Callable[[], None] | None = None
     on_open_windows_sound: Callable[[], None] | None = None
     on_open_windows_bt: Callable[[], None] | None = None
     on_open_windows_startup: Callable[[], None] | None = None
@@ -163,30 +166,11 @@ _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 def _get_win32_tray_libs() -> Win32TrayLibs:
     if (win_dll := getattr(ctypes, "WinDLL", None)) is None:
         raise OSError("ctypes.WinDLL is unavailable on this platform")
-    i32, ptr, mode = ctypes.c_int, ctypes.POINTER, _LOAD_LIBRARY_SEARCH_SYSTEM32
+    mode = _LOAD_LIBRARY_SEARCH_SYSTEM32
     u32, s32, k32 = (win_dll(n, use_last_error=True, winmode=mode)
                      for n in ("user32", "shell32", "kernel32"))
-    pm, pwc, ppt, pnid = ptr(MSG), ptr(WNDCLASSEXW), ptr(POINT), ptr(NOTIFYICONDATAW)
-    cw = [_U32, _WS, _WS, _U32, i32, i32, i32, i32, _VP, _VP, _VP, _VP]
-    for name, args, res in (
-        ("RegisterClassExW", [pwc], _U16), ("UnregisterClassW", [_WS, _VP], i32),
-        ("CreateWindowExW", cw, _VP), ("DestroyWindow", [_VP], i32), ("DestroyMenu", [_VP], i32),
-        ("DefWindowProcW", [_VP, _U32, _WP, _LP], _LP), ("GetCursorPos", [ppt], i32),
-        ("GetMessageW", [pm, _VP, _U32, _U32], i32), ("TranslateMessage", [pm], i32),
-        ("DispatchMessageW", [pm], _LP), ("PostQuitMessage", [i32], None),
-        ("PostMessageW", [_VP, _U32, _WP, _LP], i32), ("LoadIconW", [_VP, _VP], _VP),
-        ("RegisterWindowMessageW", [_WS], _U32), ("CreatePopupMenu", [], _VP),
-        ("AppendMenuW", [_VP, _U32, _WP, _WS], i32), ("SetForegroundWindow", [_VP], i32),
-        ("SetMenuDefaultItem", [_VP, _U32, _U32], i32), ("DestroyIcon", [_VP], i32),
-        ("FindWindowW", [_WS, _WS], _VP),
-        ("TrackPopupMenuEx", [_VP, _U32, i32, i32, _VP, _VP], i32),
-        ("CreateIconFromResourceEx", [_VP, _U32, i32, _U32, i32, i32, _U32], _VP)):
-        fn = getattr(u32, name)
-        fn.argtypes, fn.restype = args, res
-    s32.Shell_NotifyIconW.argtypes, s32.Shell_NotifyIconW.restype = [_U32, pnid], i32
-    ex = s32.ExtractIconExW
-    ex.argtypes, ex.restype = [_WS, i32, ptr(_VP), ptr(_VP), _U32], _U32
-    k32.GetModuleHandleW.argtypes, k32.GetModuleHandleW.restype = [_WS], _VP
+    _ti.bind_win32_tray_prototypes(
+        u32, s32, k32, msg_t=MSG, wc_t=WNDCLASSEXW, pt_t=POINT, nid_t=NOTIFYICONDATAW)
     return Win32TrayLibs(u32, s32, k32)
 class Win32TrayBackend:
     def __init__(self, *, libs: Win32TrayLibs | None = None, icon_id: int = 1) -> None:
@@ -200,6 +184,7 @@ class Win32TrayBackend:
         self._last_lclick_ts, self._menu_open = 0.0, False
         self._last_rbuttonup_ts: float | None = None
         self._last_init_error: str | None = None
+        self._closing_internally: bool = False
     @property
     def last_init_error(self) -> str | None: return self._last_init_error
     def _build_nid(self, tooltip: str = "", *, hwnd: Any = None, flags: int | None = None,
@@ -246,6 +231,7 @@ class Win32TrayBackend:
                 logger.warning("Win32 tray DLLs unavailable")
         with self._io_lock:
             self._libs = libs
+            self._closing_internally = False
         ok = False
         try:
             return (ok := libs is not None and self._init_win32(libs, state))
@@ -257,7 +243,19 @@ class Win32TrayBackend:
         if (now - self._last_lclick_ts) >= _LCLICK_DEBOUNCE_S:
             self._last_lclick_ts = now
             _safe_call("on_open_ui", self._callbacks.on_open_ui)
-    def _handle_tray_msg(self, libs: Win32TrayLibs, msg: int, lparam: int) -> bool:
+    def _handle_close_or_endsession(self, libs: Win32TrayLibs, msg: int, wparam: int) -> bool:
+        if msg in (WM_ENDSESSION, WM_CLOSE, WM_DESTROY):
+            with self._io_lock:
+                internal = self._closing_internally
+            if (msg == WM_ENDSESSION and wparam != 0) or (msg == WM_CLOSE and not internal):
+                _safe_call("on_quit", self._callbacks.on_quit)
+            if msg != WM_ENDSESSION or wparam != 0:
+                libs.user32.PostQuitMessage(0)
+            return True
+        return False
+    def _handle_tray_msg(
+        self, libs: Win32TrayLibs, msg: int, lparam: int, wparam: int = 0
+    ) -> bool:
         if msg == WM_TRAY_CALLBACK:
             ev = int(lparam) & 0xFFFF
             if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK, NIN_SELECT, NIN_KEYSELECT):
@@ -292,17 +290,17 @@ class Win32TrayBackend:
                     with self._io_lock:
                         self._icon_added = ok
             return True
-        if msg in (WM_CLOSE, WM_DESTROY):
-            libs.user32.PostQuitMessage(0)
-            return True
-        return False
+        return self._handle_close_or_endsession(libs, msg, wparam)
     def _wndproc(self, hwnd: Any, msg: int, wparam: int, lparam: int) -> int:
         libs: Win32TrayLibs | None = None
         try:
+            if msg == WM_QUERYENDSESSION:
+                return 1
             with self._io_lock:
                 libs = self._libs
-            return 0 if (libs is None or self._handle_tray_msg(libs, msg, lparam)) else int(
-                libs.user32.DefWindowProcW(hwnd, msg, wparam, lparam))
+            if libs is None or self._handle_tray_msg(libs, msg, lparam, wparam):
+                return 0
+            return int(libs.user32.DefWindowProcW(hwnd, msg, wparam, lparam))
         except BaseException as exc:
             logger.warning("Win32 tray window procedure failed (%s)", type(exc).__name__)
             if isinstance(exc, (SystemExit, KeyboardInterrupt)) and libs is not None:
@@ -350,7 +348,10 @@ class Win32TrayBackend:
         m = _scrub_tray_text(message, MAX_INFO_BODY_UTF16_UNITS)
         fl = NIIF_WARNING if level == "warn" else NIIF_INFO
         return bool(m) and self._post_msg(WM_TRAY_NOTIFY, need_active=True, note=(t, m, fl))
-    def request_close(self) -> None: self._post_msg(WM_CLOSE)
+    def request_close(self) -> None:
+        with self._io_lock:
+            self._closing_internally = True
+        self._post_msg(WM_CLOSE)
     def cleanup(self) -> None:
         with self._io_lock:
             libs, hwnd, icon_added = self._libs, self._hwnd, self._icon_added

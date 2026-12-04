@@ -26,70 +26,37 @@ from dualsense_bridge.protocol.triggers import (
     UnsafeTriggerOpcodeError,
 )
 from dualsense_bridge.web._client_discovery import (
-    _OVERLAY_ALLOWLIST as _OVERLAY_ALLOWLIST,
+    _OVERLAY_ALLOWLIST,
+    _OVERLAY_DEFAULTS,
+    _REDACTED_KEYS,
+    DEFAULT_BRIDGE_HOST,
+    DEFAULT_BRIDGE_PORT,
+    DEFAULT_TIMEOUT_S,
+    FORBIDDEN_PORT,
+    LOOPBACK_HOSTS,
+    ClientHttpError,
+    ClientTransportError,
+    ClientValidationError,
+    _format_host_header,
+    _has_unsafe_path_component,
+    _is_reparse_or_symlink,
+    _validate_finite_range,
+    add_ctl_backup_parser,
+    build_overlay_url,
+    discover_runtime_endpoint,
+    dispatch_backup_ctl,
+    format_ctl_human_output,
+    is_cold_standby_state,
+    strip_csrf_tokens,
+    validate_local_port,
+    validate_loopback_host,
+    validate_request_path,
+    validate_timeout,
 )
-from dualsense_bridge.web._client_discovery import (
-    _OVERLAY_DEFAULTS as _OVERLAY_DEFAULTS,
-)
-from dualsense_bridge.web._client_discovery import (
-    _REDACTED_KEYS as _REDACTED_KEYS,
-)
-from dualsense_bridge.web._client_discovery import (
-    DEFAULT_BRIDGE_HOST as DEFAULT_BRIDGE_HOST,
-)
-from dualsense_bridge.web._client_discovery import (
-    DEFAULT_BRIDGE_PORT as DEFAULT_BRIDGE_PORT,
-)
-from dualsense_bridge.web._client_discovery import (
-    DEFAULT_TIMEOUT_S as DEFAULT_TIMEOUT_S,
-)
-from dualsense_bridge.web._client_discovery import (
-    FORBIDDEN_PORT as FORBIDDEN_PORT,
-)
-from dualsense_bridge.web._client_discovery import (
-    LOOPBACK_HOSTS as LOOPBACK_HOSTS,
-)
-from dualsense_bridge.web._client_discovery import (
-    ClientHttpError as ClientHttpError,
-)
-from dualsense_bridge.web._client_discovery import (
-    ClientTransportError as ClientTransportError,
-)
-from dualsense_bridge.web._client_discovery import (
-    ClientValidationError as ClientValidationError,
-)
-from dualsense_bridge.web._client_discovery import (
-    _format_host_header as _format_host_header,
-)
-from dualsense_bridge.web._client_discovery import (
-    _has_unsafe_path_component as _has_unsafe_path_component,
-)
-from dualsense_bridge.web._client_discovery import (
-    _is_reparse_or_symlink as _is_reparse_or_symlink,
-)
-from dualsense_bridge.web._client_discovery import (
-    _validate_finite_range as _validate_finite_range,
-)
-from dualsense_bridge.web._client_discovery import (
-    build_overlay_url as build_overlay_url,
-)
-from dualsense_bridge.web._client_discovery import (
-    discover_runtime_endpoint as discover_runtime_endpoint,
-)
-from dualsense_bridge.web._client_discovery import (
-    strip_csrf_tokens as strip_csrf_tokens,
-)
-from dualsense_bridge.web._client_discovery import (
-    validate_local_port as validate_local_port,
-)
-from dualsense_bridge.web._client_discovery import (
-    validate_loopback_host as validate_loopback_host,
-)
-from dualsense_bridge.web._client_discovery import (
-    validate_request_path as validate_request_path,
-)
-from dualsense_bridge.web._client_discovery import (
-    validate_timeout as validate_timeout,
+
+_REEXPORTS = (
+    _OVERLAY_ALLOWLIST, _OVERLAY_DEFAULTS, _REDACTED_KEYS, _has_unsafe_path_component,
+    _is_reparse_or_symlink,
 )
 
 _MAX_RESPONSE_BYTES: int = 2 * 1024 * 1024
@@ -224,6 +191,7 @@ class BridgeLocalClient:
         payload: dict[str, Any] | None = None,
         *,
         csrf_token: str | None = None,
+        timeout: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         clean_path = validate_request_path(path)
         headers: dict[str, str] = {
@@ -239,7 +207,8 @@ class BridgeLocalClient:
             headers["Content-Length"] = str(len(body_bytes))
         if csrf_token is not None:
             headers["X-CSRF-Token"] = csrf_token
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        eff_timeout = self.timeout if timeout is None else max(0.05, float(timeout))
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
         try:
             conn.request(method, clean_path, body=body_bytes, headers=headers)
             resp = conn.getresponse()
@@ -270,9 +239,13 @@ class BridgeLocalClient:
         self._csrf_token = token
         return token
 
-    def get(self, path: str) -> dict[str, Any]:
+    def get(self, path: str, *, timeout: float | None = None) -> dict[str, Any]:
         """Perform GET against local Bridge and return response with csrf_token stripped."""
-        status, doc = self._raw_request("GET", path)
+        status, doc = (
+            self._raw_request("GET", path)
+            if timeout is None
+            else self._raw_request("GET", path, timeout=timeout)
+        )
         if status >= 400 or doc.get("ok") is False:
             err = str(doc.get("error") or f"HTTP {status}")
             raise ClientHttpError(f"GET {path} failed ({status}): {err}", status=status)
@@ -294,13 +267,21 @@ class BridgeLocalClient:
         cleaned: dict[str, Any] = strip_csrf_tokens(doc)
         return cleaned
 
-    def get_status(self) -> dict[str, Any]:
-        doc = self.get("/api/state")
+    def get_status(self, *, timeout: float | None = None) -> dict[str, Any]:
+        doc = self.get("/api/state") if timeout is None else self.get("/api/state", timeout=timeout)
         data = doc.get("data")
         return data if isinstance(data, dict) else doc
 
     def get_battery(self) -> dict[str, Any]:
         state = self.get_status()
+        if is_cold_standby_state(state):
+            return {
+                "connected": False,
+                "connection_mode": "none",
+                "battery_percent": None,
+                "battery_status": "unknown",
+                "usb_power": False,
+            }
         inp, dev = _as_dict(state.get("input")), _as_dict(state.get("device"))
         return {
             "connected": bool(state.get("connected", False)),
@@ -382,17 +363,22 @@ class BridgeLocalClient:
             poll_interval_s, label="poll_interval_s", lo=0.02, hi=5.0
         )
         deadline = time.monotonic() + limit
-        last_err: ClientTransportError | None = None
         while True:
+            rem = max(0.05, deadline - time.monotonic())
             try:
-                return self.get_status()
-            except ClientTransportError as exc:
-                last_err = exc
+                return self.get_status(timeout=min(self.timeout, rem))
+            except ClientHttpError as exc:
+                if 400 <= exc.status < 500 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(interval, max(0.02, deadline - time.monotonic())))
+            except ClientTransportError:
                 if time.monotonic() >= deadline:
-                    raise last_err from exc
+                    raise
                 time.sleep(min(interval, max(0.02, deadline - time.monotonic())))
 
-    def get_doctor(self, *, markdown: bool = False) -> dict[str, Any]:
+    def get_doctor(self, *, markdown: bool = False, bundle: bool = False) -> dict[str, Any]:
+        if bundle:
+            return self.get_doctor_bundle()
         fmt = "markdown" if markdown else "json"
         try:
             doc = self.get(f"/api/doctor/export?format={fmt}")
@@ -405,12 +391,36 @@ class BridgeLocalClient:
             data = doc.get("data")
             return data if isinstance(data, dict) else doc
 
+    def get_doctor_bundle(self) -> dict[str, Any]:
+        doc = self.get("/api/doctor/bundle")
+        data = doc.get("data")
+        return data if isinstance(data, dict) else doc
+
+    def export_config_backup(self) -> dict[str, Any]:
+        doc = self.get("/api/config/export")
+        data = doc.get("data")
+        return data if isinstance(data, dict) else doc
+
+    def import_config_backup(
+        self, bundle: dict[str, Any], *, mode: str = "merge", dry_run: bool = False
+    ) -> dict[str, Any]:
+        if mode not in ("merge", "replace"):
+            raise ClientValidationError(f"mode must be 'merge' or 'replace', got {mode!r}")
+        doc = self.post(
+            "/api/config/import", {"bundle": bundle, "mode": mode, "dry_run": bool(dry_run)}
+        )
+        data = doc.get("data")
+        return data if isinstance(data, dict) else doc
+
     def set_yield(self, enabled: bool, *, game_id: str | None = None) -> dict[str, Any]:
-        if game_id is not None and game_id.strip():
+        if game_id is not None:
+            cleaned = game_id.strip()
+            if not cleaned:
+                raise ClientValidationError("game_id must not be blank")
             return self.post(
                 "/api/connection/policy",
                 {
-                    "toggle_direct_hid_game": game_id.strip(),
+                    "toggle_direct_hid_game": cleaned,
                     "toggle_direct_hid_enabled": bool(enabled),
                 },
             )
@@ -426,6 +436,10 @@ class BridgeLocalClient:
 
     def disconnect_bt(self) -> dict[str, Any]:
         return self.post("/api/power-guardian/disconnect-bt", {})
+
+    def shutdown(self) -> dict[str, Any]:
+        """Request graceful Bridge shutdown over local CSRF-protected POST /api/shutdown."""
+        return self.post("/api/shutdown", {})
 
     def select_slot(self, slot_id: int, *, profile_id: str | None = None) -> dict[str, Any]:
         if isinstance(slot_id, bool) or not isinstance(slot_id, int) or not 0 <= slot_id <= 3:
@@ -531,6 +545,12 @@ def _add_ctl_power_user_parsers(
     p_ov.add_argument("--lang", default="en", choices=_OVERLAY_ALLOWLIST["lang"])
     p_doc = sub.add_parser("doctor", parents=[common], help="Fetch System Doctor export")
     p_doc.add_argument("--markdown", action="store_true", help="Print Zero-PII Markdown report")
+    p_doc.add_argument(
+        "--bundle", action="store_true", help="Print unified Zero-PII Support Bundle JSON"
+    )
+    add_ctl_backup_parser(sub, common)
+    sub.add_parser("stop", parents=[common], help="Gracefully stop the running local Bridge")
+    sub.add_parser("shutdown", parents=[common], help="Gracefully shut down the running Bridge")
 
 
 def _add_ctl_runtime_parsers(
@@ -618,7 +638,14 @@ def _dispatch_power_ctl(client: BridgeLocalClient, grp: str, act: str, args: Any
         )
         return {"url": url}
     if grp == "doctor":
-        return client.get_doctor(markdown=bool(getattr(args, "markdown", False)))
+        return client.get_doctor(
+            markdown=bool(getattr(args, "markdown", False)),
+            bundle=bool(getattr(args, "bundle", False)),
+        )
+    if grp == "backup":
+        return dispatch_backup_ctl(client, act, args)
+    if grp in ("stop", "shutdown"):
+        return client.shutdown()
     raise ClientValidationError(f"Unsupported ctl command: {grp}")
 
 
@@ -657,37 +684,7 @@ def _dispatch_ctl(client: BridgeLocalClient, args: argparse.Namespace) -> Any:
 
 
 def _format_human_output(group: str, result: Any, *, args: Any = None) -> str:
-    if group == "overlay-url" and isinstance(result, dict) and isinstance(result.get("url"), str):
-        return str(result["url"])
-    if (
-        group == "doctor"
-        and bool(getattr(args, "markdown", False))
-        and isinstance(result, dict)
-        and isinstance(result.get("markdown"), str)
-    ):
-        return str(result["markdown"]).rstrip("\n")
-    if group == "status" and isinstance(result, dict):
-        dev = _as_dict(result.get("device"))
-        arb = _as_dict(result.get("arbitration"))
-        inp = _as_dict(result.get("input"))
-        name = dev.get("product_name", "DualSense")
-        mode = arb.get("connection_mode", dev.get("connection_mode", "unknown"))
-        bat = inp.get("battery_percent", "?")
-        src = arb.get("active_source", "DEFAULT")
-        lbl = arb.get("label", "default")
-        yld = "YIELD" if arb.get("yield_active") else "ACTIVE"
-        return f"{name} ({mode}) | Battery: {bat}% | Source: {src}:{lbl} | {yld}"
-    if group == "battery" and isinstance(result, dict):
-        pct = result.get("battery_percent")
-        pct_s = f"{pct}%" if pct is not None else "n/a"
-        return (
-            f"Battery: {pct_s} ({result.get('battery_status', 'unknown')}, "
-            f"mode={result.get('connection_mode', 'unknown')})"
-        )
-    if group == "profile" and isinstance(result, list):
-        lines = [f"{p.get('id', '?')}: {p.get('name', '')}" for p in result if isinstance(p, dict)]
-        return "\n".join(lines) if lines else "No profiles found."
-    return json.dumps(result, indent=2, ensure_ascii=True)
+    return format_ctl_human_output(group, result, args=args)
 
 
 def _safe_write(text: str, *, file: Any = None, flush: bool = False) -> None:
@@ -721,6 +718,27 @@ def _resolve_ctl_host_port(args: argparse.Namespace) -> tuple[str, int]:
     )
 
 
+def _emit_ctl_error(exc: BaseException, *, as_json: bool) -> None:
+    if as_json:
+        _safe_write(
+            json.dumps(
+                {"ok": False, "error": str(exc)}, indent=2, ensure_ascii=True, allow_nan=False
+            )
+        )
+    else:
+        _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
+
+
+def _ctl_bt_disconnect_failed(group: str, result: Any) -> bool:
+    if group != "bt-disconnect" or not isinstance(result, dict):
+        return False
+    inner = result.get("result") if isinstance(result.get("result"), dict) else None
+    data_d = result.get("data")
+    if inner is None and isinstance(data_d, dict) and isinstance(data_d.get("result"), dict):
+        inner = data_d["result"]
+    return isinstance(inner, dict) and inner.get("ok") is False
+
+
 def run_ctl_command(args: argparse.Namespace) -> int:
     """Execute a parsed `dualsense-bridge ctl` command with clean exit codes (0/2/3)."""
     as_json = bool(getattr(args, "json", False))
@@ -730,8 +748,11 @@ def run_ctl_command(args: argparse.Namespace) -> int:
         client = BridgeLocalClient(host=host, port=port, timeout=args.timeout)
         result = strip_csrf_tokens(_dispatch_ctl(client, args))
     except ClientValidationError as exc:
-        _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        _emit_ctl_error(exc, as_json=as_json)
         return 2
+    except ClientHttpError as exc:
+        _emit_ctl_error(exc, as_json=as_json)
+        return 3
     except ClientTransportError as exc:
         if soft_fail:
             if as_json:
@@ -740,16 +761,18 @@ def run_ctl_command(args: argparse.Namespace) -> int:
                         {"ok": False, "soft_failed": True, "error": str(exc)},
                         indent=2,
                         ensure_ascii=True,
+                        allow_nan=False,
                     )
                 )
             return 0
-        _safe_write(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        _emit_ctl_error(exc, as_json=as_json)
         return 3
+    grp = str(args.ctl_group)
     if as_json:
-        _safe_write(json.dumps(result, indent=2, ensure_ascii=True))
+        _safe_write(json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False))
     else:
-        _safe_write(_format_human_output(str(args.ctl_group), result, args=args))
-    return 0
+        _safe_write(_format_human_output(grp, result, args=args))
+    return 1 if _ctl_bt_disconnect_failed(grp, result) else 0
 
 
 __all__ = [
@@ -761,6 +784,7 @@ __all__ = [
     "ClientHttpError",
     "ClientTransportError",
     "ClientValidationError",
+    "_format_host_header",
     "build_overlay_url",
     "build_validated_trigger_payload",
     "discover_runtime_endpoint",
@@ -770,4 +794,5 @@ __all__ = [
     "validate_local_port",
     "validate_loopback_host",
     "validate_request_path",
+    "validate_timeout",
 ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ipaddress
 import json
 import math
@@ -9,6 +10,7 @@ import os
 import pathlib
 import stat
 import urllib.parse
+import uuid
 from typing import Any
 
 from dualsense_bridge.paths import user_data_dir
@@ -55,8 +57,11 @@ class ClientHttpError(ClientTransportError):
         self.status: int = status
 
 
+_IO_REPARSE_TAG_NAME_SURROGATE: int = 0x20000000
+
+
 def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
-    """Stdlib-only check for POSIX symlinks and Windows NTFS junctions / reparse points."""
+    """Stdlib-only check for POSIX symlinks and Windows name-surrogate reparse points."""
     try:
         if path.is_symlink():
             return True
@@ -68,18 +73,22 @@ def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
         return True
     if stat.S_ISLNK(st.st_mode):
         return True
-    if int(getattr(st, "st_reparse_tag", 0) or 0) != 0:
-        return True
+    tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    if tag != 0:
+        return bool(tag & _IO_REPARSE_TAG_NAME_SURROGATE)
     return bool(int(getattr(st, "st_file_attributes", 0) or 0) & 0x0400)
 
 
 def _has_unsafe_path_component(path: pathlib.Path) -> bool:
-    if _is_reparse_or_symlink(path):
+    """Walk top-down from filesystem root to leaf so reparse ancestors stop before touching leaf."""
+    normalized = path if path.is_absolute() else pathlib.Path(os.path.abspath(path))
+    parts = normalized.parts
+    if not parts:
         return True
-    for anc in path.parents:
-        if anc == anc.parent:
-            break
-        if _is_reparse_or_symlink(anc):
+    cursor = pathlib.Path(parts[0])
+    for part in parts[1:]:
+        cursor = cursor / part
+        if _is_reparse_or_symlink(cursor):
             return True
     return False
 
@@ -176,7 +185,7 @@ def discover_runtime_endpoint(
     base = data_dir if data_dir is not None else user_data_dir(create=False)
     path = base / "runtime.json"
     try:
-        if not path.exists() or _has_unsafe_path_component(path):
+        if _has_unsafe_path_component(path) or not path.exists():
             return None
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
@@ -234,6 +243,203 @@ def build_overlay_url(
     return f"{base}?{urllib.parse.urlencode(query)}" if query else base
 
 
+def is_cold_standby_state(state: dict[str, Any]) -> bool:
+    return bool(state.get("is_mock")) and state.get("explicit_mock") is False
+
+
+def _format_ctl_doctor(result: dict[str, Any]) -> str:
+    ver = result.get("app_version", "?")
+    raw_doc, raw_con = result.get("doctor"), result.get("conflicts")
+    doc: dict[str, Any] = raw_doc if isinstance(raw_doc, dict) else {}
+    con: dict[str, Any] = raw_con if isinstance(raw_con, dict) else {}
+    raw_d, raw_c = doc.get("items"), con.get("items")
+    d_items: list[Any] = raw_d if isinstance(raw_d, list) else []
+    c_items: list[Any] = raw_c if isinstance(raw_c, list) else []
+    lines = [
+        f"DualSense Bridge Doctor v{ver} | "
+        f"checks={doc.get('overall', 'unknown')} ({len(d_items)}) | "
+        f"conflicts={con.get('overall', 'unknown')} ({len(c_items)})"
+    ]
+    for row in (*d_items, *c_items):
+        if isinstance(row, dict) and row.get("level") in ("warn", "error"):
+            lines.append(f"  [{row.get('level')}] {row.get('code')}: {row.get('summary', '')}")
+    return "\n".join(lines)
+
+
+def _format_ctl_status(result: dict[str, Any]) -> str:
+    if is_cold_standby_state(result):
+        return "Standby (disconnected) | Battery: n/a"
+    raw_dev, raw_arb, raw_inp = result.get("device"), result.get("arbitration"), result.get("input")
+    dev: dict[str, Any] = raw_dev if isinstance(raw_dev, dict) else {}
+    arb: dict[str, Any] = raw_arb if isinstance(raw_arb, dict) else {}
+    inp: dict[str, Any] = raw_inp if isinstance(raw_inp, dict) else {}
+    name = dev.get("product_name", "DualSense")
+    mode = arb.get("connection_mode", dev.get("connection_mode", "unknown"))
+    bat = inp.get("battery_percent", "?")
+    src, lbl = arb.get("active_source", "DEFAULT"), arb.get("label", "default")
+    yld = "YIELD" if arb.get("yield_active") else "ACTIVE"
+    return f"{name} ({mode}) | Battery: {bat}% | Source: {src}:{lbl} | {yld}"
+
+
+def format_ctl_human_output(group: str, result: Any, *, args: Any = None) -> str:
+    """Format concise human-readable text for plain `ctl` subcommands."""
+    if group == "overlay-url" and isinstance(result, dict) and isinstance(result.get("url"), str):
+        return str(result["url"])
+    if (
+        group == "doctor"
+        and bool(getattr(args, "markdown", False))
+        and isinstance(result, dict)
+        and isinstance(result.get("markdown"), str)
+    ):
+        return str(result["markdown"]).rstrip("\n")
+    if (
+        group == "doctor"
+        and isinstance(result, dict)
+        and (
+            bool(getattr(args, "bundle", False))
+            or result.get("kind") == "dualsense_bridge_support_bundle"
+        )
+    ):
+        return json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False)
+    if group == "doctor" and isinstance(result, dict):
+        return _format_ctl_doctor(result)
+    if group == "bt-disconnect" and isinstance(result, dict):
+        data_d = result.get("data")
+        nested = data_d.get("result") if isinstance(data_d, dict) else None
+        raw_in = result.get("result") if isinstance(result.get("result"), dict) else nested
+        inner: dict[str, Any] = raw_in if isinstance(raw_in, dict) else result
+        ok = bool(inner.get("ok", False))
+        msg = str(inner.get("message") or ("Disconnected" if ok else "Failed"))
+        return f"BT disconnect {'OK' if ok else 'FAILED'}: {msg}"
+    if group == "status" and isinstance(result, dict):
+        return _format_ctl_status(result)
+    if group == "battery" and isinstance(result, dict):
+        if not result.get("connected") and result.get("battery_percent") is None:
+            return "Battery: n/a (standby / disconnected)"
+        pct = result.get("battery_percent")
+        pct_s = f"{pct}%" if pct is not None else "n/a"
+        return (
+            f"Battery: {pct_s} ({result.get('battery_status', 'unknown')}, "
+            f"mode={result.get('connection_mode', 'unknown')})"
+        )
+    if group == "profile" and isinstance(result, list):
+        lines = [f"{p.get('id', '?')}: {p.get('name', '')}" for p in result if isinstance(p, dict)]
+        return "\n".join(lines) if lines else "No profiles found."
+    return json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False)
+
+
+_MAX_BACKUP_FILE_BYTES: int = 512 * 1024
+_BACKUP_REPLACE_DELAYS: tuple[float, ...] = (0.01, 0.02, 0.04, 0.06, 0.08, 0.10)
+
+
+def _replace_backup_with_retry(src: pathlib.Path, dest: pathlib.Path) -> None:
+    import time
+
+    for delay in _BACKUP_REPLACE_DELAYS:
+        try:
+            os.replace(src, dest)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if not (isinstance(exc, PermissionError) or winerr in (5, 32)):
+                raise
+            time.sleep(delay)
+    os.replace(src, dest)
+
+
+def write_backup_file_safe(dest: pathlib.Path, payload: dict[str, Any]) -> pathlib.Path:
+    """Atomically write Zero-PII backup JSON refusing symlinks, junctions & ADS targets."""
+    if "\x00" in str(dest) or _has_unsafe_path_component(dest.parent):
+        raise ClientValidationError(f"Refusing unsafe backup output directory: {dest.name!r}")
+    if dest.exists() and _is_reparse_or_symlink(dest):
+        raise ClientValidationError(f"Refusing symlink/junction output file: {dest.name!r}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    raw = text.encode("utf-8")
+    if len(raw) > _MAX_BACKUP_FILE_BYTES:
+        raise ClientValidationError("Backup file exceeds 512 KiB safety cap")
+    tmp = dest.with_name(f".{dest.stem[:32]}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if dest.exists() and _is_reparse_or_symlink(dest):
+            raise ClientValidationError(f"Refusing symlink/junction output file: {dest.name!r}")
+        _replace_backup_with_retry(tmp, dest)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def read_backup_file_safe(src: pathlib.Path) -> dict[str, Any]:
+    """Read a regular non-symlink backup JSON file bounded to 512 KiB."""
+    if "\x00" in str(src) or _has_unsafe_path_component(src) or not src.exists():
+        raise ClientValidationError(f"Backup file missing or unsafe path: {src.name!r}")
+    if not stat.S_ISREG(os.lstat(src).st_mode):
+        raise ClientValidationError(f"Backup path is not a regular file: {src.name!r}")
+    with src.open("rb") as fh:
+        raw = fh.read(_MAX_BACKUP_FILE_BYTES + 1)
+    if len(raw) > _MAX_BACKUP_FILE_BYTES:
+        raise ClientValidationError("Backup file exceeds 512 KiB safety cap")
+    try:
+        parsed = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ClientValidationError(f"Invalid backup JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ClientValidationError("Backup file root must be a JSON object")
+    return parsed
+
+
+def add_ctl_backup_parser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    common: argparse.ArgumentParser,
+) -> None:
+    """Register `ctl backup export|import` subparsers (stdlib-only)."""
+    p_bak = sub.add_parser("backup", parents=[common], help="Export or import Zero-PII user config")
+    bs = p_bak.add_subparsers(dest="ctl_action", required=True)
+    p_be = bs.add_parser("export", parents=[common], help="Export Zero-PII user config backup")
+    p_be.add_argument("--output", "-o", default=None, help="Write backup JSON to file")
+    p_bi = bs.add_parser("import", parents=[common], help="Import Zero-PII user config backup")
+    p_bi.add_argument("file", help="Path to backup JSON file")
+    p_bi.add_argument("--mode", choices=("merge", "replace"), default="merge")
+    p_bi.add_argument("--dry-run", action="store_true", help="Preview diff without applying")
+
+
+def dispatch_backup_ctl(client: Any, act: str, args: Any) -> dict[str, Any]:
+    """Execute `ctl backup export|import` against BridgeLocalClient."""
+    if act == "export":
+        bundle: dict[str, Any] = client.export_config_backup()
+        out_path = getattr(args, "output", None)
+        if out_path:
+            written = write_backup_file_safe(pathlib.Path(str(out_path)), bundle)
+            return {
+                "exported": True,
+                "output_file": written.name,
+                "profiles": len(bundle.get("profiles", [])),
+                "user_games": len(bundle.get("user_games", [])),
+                "user_mods": len(bundle.get("user_mods", [])),
+            }
+        return bundle
+    if act == "import":
+        bundle_in = read_backup_file_safe(pathlib.Path(str(args.file)))
+        mode = str(getattr(args, "mode", "merge"))
+        dry_run = bool(getattr(args, "dry_run", False))
+        res: dict[str, Any] = client.import_config_backup(bundle_in, mode=mode, dry_run=dry_run)
+        return res
+    raise ClientValidationError(f"Unsupported backup action: {act!r}")
+
+
 __all__ = [
     "DEFAULT_BRIDGE_HOST",
     "DEFAULT_BRIDGE_PORT",
@@ -250,11 +456,17 @@ __all__ = [
     "_has_unsafe_path_component",
     "_is_reparse_or_symlink",
     "_validate_finite_range",
+    "add_ctl_backup_parser",
     "build_overlay_url",
     "discover_runtime_endpoint",
+    "dispatch_backup_ctl",
+    "format_ctl_human_output",
+    "is_cold_standby_state",
+    "read_backup_file_safe",
     "strip_csrf_tokens",
     "validate_local_port",
     "validate_loopback_host",
     "validate_request_path",
     "validate_timeout",
+    "write_backup_file_safe",
 ]

@@ -572,12 +572,14 @@ class _FollowEngineHost(Protocol):
     _detector: Any
     _policy: Any
     _profiles: Any
+    _arbiter: Any
     _default_profile_id: str
     _fw3: Any
     _audio: Any
     _live_haptics: Any
     _haptics_baseline: Any
     _transport: Any
+    _latest_input: Any
     _explicit_mock: bool
     _flush_lock: threading.Lock
     _probe_in_flight: bool
@@ -589,6 +591,7 @@ class _FollowEngineHost(Protocol):
     def effective_connection_mode(self) -> Any: ...
     def _flush_output_safe(self, *, now: float | None = None, note: str = "") -> bytes: ...
     def _record_yield_wiretap(self, *, now: float | None = None) -> None: ...
+    def get_easy_prefs_store(self) -> Any: ...
 
 
 class _MockProcessLoopbackCapture(MockLoopbackCapture):
@@ -821,6 +824,8 @@ class _ProcessFollowEngineMixin:
         if not self.is_mock:
             raise RuntimeError("Mock mode toggle requires Mock transport (hardware connected)")
         self._explicit_mock = flag
+        if callable(sync_slot := getattr(self, "_sync_fw3_primary_slot", None)):
+            sync_slot(self._transport, self._latest_input)
         chains = getattr(self, "_auto_chains", None)
         if flag:
             if chains is not None and hasattr(chains, "stop_watchers"):
@@ -866,6 +871,10 @@ class _ProcessFollowEngineMixin:
                     self._haptics_baseline = None
                     restored = self._audio.update_haptics_config(base)
                     self._live_haptics.update_config(restored)
+        from dualsense_bridge.core._runtime._profile_overrides import (
+            sync_profile_behavioral_overrides,
+        )
+        sync_profile_behavioral_overrides(self, profile)
 
     def _restore_default_profile_haptics_dsp(self: _FollowEngineHost) -> None:
         with self._policy.lock, contextlib.suppress(KeyError, ValueError):
@@ -891,6 +900,46 @@ class _ProcessFollowEngineMixin:
             except TypeError:
                 return bool(poll_rel(now=now))
         return False
+    @property
+    def is_auto_profile_enabled(self: _FollowEngineHost) -> bool:
+        return bool(self._policy.auto_profile_enabled)
+    @property
+    def default_profile_id(self: _FollowEngineHost) -> str:
+        with self._policy.lock:
+            return self._default_profile_id
+    def get_profile(self: _FollowEngineHost, profile_id: str) -> Any:
+        return self._profiles.get(profile_id)
+    def profile_origin(self: _FollowEngineHost, profile_id: str) -> Any:
+        return self._profiles.profile_origin(profile_id)
+    def clone_profile(
+        self: _FollowEngineHost, source_id: str, new_id: str, *, name: str | None = None
+    ) -> Any:
+        return self._profiles.clone(source_id, new_id, name=name)
+    def delete_custom_profile(self: _FollowEngineHost, profile_id: str) -> bool:
+        need_flush = False
+        with self._policy.lock:
+            self._profiles.delete_custom(profile_id)
+            if self._default_profile_id == profile_id:
+                fb = self._profiles.get("default")
+                self._arbiter.select_default_profile(fb.to_output_command(), label=fb.id)
+                self._default_profile_id = fb.id
+                self._fw3.sync_primary_slot_profile(fb.id)
+                _ProcessFollowEngineMixin._sync_profile_haptics_dsp(self, fb)
+                need_flush = True
+        if need_flush:
+            self._flush_output_safe(note="profile:default")
+        return True
+    def reset_builtin_profile(self: _FollowEngineHost, profile_id: str) -> Any:
+        need_flush = False
+        with self._policy.lock:
+            prof = self._profiles.reset_builtin(profile_id)
+            if self._default_profile_id == prof.id:
+                self._arbiter.select_default_profile(prof.to_output_command(), label=prof.id)
+                _ProcessFollowEngineMixin._sync_profile_haptics_dsp(self, prof)
+                need_flush = True
+        if need_flush:
+            self._flush_output_safe(note=f"profile:{prof.id}")
+        return prof
 
 
 def _sync_game_profile_haptics(host: _FollowEngineHost, game: GameMetadata | None) -> None:

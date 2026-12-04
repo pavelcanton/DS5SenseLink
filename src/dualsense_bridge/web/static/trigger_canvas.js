@@ -577,18 +577,18 @@
       id: "recipe-code-input",
       className: "code-out recipe-box",
       rows: "3",
-      "aria-label": "Код рецепта DSB1:",
-      placeholder: "Нажмите «Экспорт DSB1:» или вставьте сюда код вида DSB1:...",
+      "aria-label": "Код рецепта DSB1:/DSB2:",
+      placeholder: "Нажмите «Экспорт DSB1:/DSB2:» или вставьте код вида DSB1:... / DSB2:...",
     });
     const saveIdInp = el("input", { id: "recipe-save-id", type: "text", placeholder: "ID профиля (напр. my_fps_v2)" });
     const saveNameInp = el("input", { id: "recipe-save-name", type: "text", placeholder: "Название профиля (опц.)" });
-    const lenBadge = el("span", { id: "recipe-len-badge", className: "badge badge-info", textContent: "DSB1: —" });
-    const statusOut = el("div", { id: "recipe-status", className: "hint painter-status", role: "status", "aria-live": "polite", textContent: "Компактный обмен профилями и триггерами с проверкой CRC-32 и фаерволом опкодов." });
+    const lenBadge = el("span", { id: "recipe-len-badge", className: "badge badge-info", textContent: "DSB1/DSB2: —" });
+    const statusOut = el("div", { id: "recipe-status", className: "hint painter-status", role: "status", "aria-live": "polite", textContent: "Компактный обмен профилями и триггерами (DSB1:/DSB2:) с проверкой CRC-32 и фаерволом опкодов." });
 
-    const btnExport = el("button", { id: "btn-recipe-export", type: "button", className: "btn btn-secondary btn-xs", textContent: "Экспорт DSB1:" });
+    const btnExport = el("button", { id: "btn-recipe-export", type: "button", className: "btn btn-secondary btn-xs", textContent: "Экспорт DSB1:/DSB2:" });
     const btnCopy = el("button", { id: "btn-recipe-copy", type: "button", className: "btn btn-secondary btn-xs", textContent: "Копировать" });
     const btnDecode = el("button", { id: "btn-recipe-decode", type: "button", className: "btn btn-secondary btn-xs", textContent: "Проверить код" });
-    const btnApplyRec = el("button", { id: "btn-recipe-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить DSB1:" });
+    const btnApplyRec = el("button", { id: "btn-recipe-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить рецепт" });
     const btnSaveRec = el("button", { id: "btn-recipe-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить профиль" });
     const btnLabSave = el("button", { id: "btn-lab-save-profile", type: "button", className: "btn btn-secondary btn-xs", textContent: "Сохранить как профиль" });
 
@@ -610,14 +610,15 @@
         };
       }
       const res = await window.DSB.apiJson("/api/profiles/export-recipe", "POST", body);
+      const prefix = String(res.code || "DSB1:").slice(0, 5);
       codeBox.value = res.code;
-      window.DSB.setText(lenBadge, `DSB1: ${res.length} симв.`);
-      window.DSB.setText(statusOut, `Экспортирован код (${res.length} симв.). Готов к копированию.`);
+      window.DSB.setText(lenBadge, `${prefix} ${res.length} симв.`);
+      window.DSB.setText(statusOut, `Экспортирован код ${prefix} (${res.length} симв.). Готов к копированию.`);
     }));
 
     btnCopy.addEventListener("click", window.DSB.safeButtonAction(btnCopy, async () => {
       const text = codeBox.value.trim();
-      if (!text) throw new Error("Сначала экспортируйте или вставьте код DSB1:.");
+      if (!text) throw new Error("Сначала экспортируйте или вставьте код DSB1: или DSB2:.");
       let copied = false;
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         try { await navigator.clipboard.writeText(text); copied = true; } catch (_err) { copied = false; }
@@ -628,8 +629,8 @@
         try { copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); } catch (_err) { copied = false; }
       }
       if (copied) {
-        window.DSB.setText(statusOut, "Код DSB1: скопирован в буфер обмена.");
-        window.DSB.showAlert("Рецепт DSB1: скопирован.");
+        window.DSB.setText(statusOut, "Код рецепта скопирован в буфер обмена.");
+        window.DSB.showAlert("Рецепт DSB1:/DSB2: скопирован.");
       } else {
         window.DSB.setText(statusOut, "Код выделен — нажмите Ctrl+C для копирования.");
         window.DSB.showAlert("Код выделен — нажмите Ctrl+C для копирования.", "warn");
@@ -638,7 +639,7 @@
 
     const runImport = async ({ applyNow, saveProfile }) => {
       const code = codeBox.value.trim();
-      if (!code) throw new Error("Вставьте код рецепта, начинающийся с DSB1:.");
+      if (!code) throw new Error("Вставьте код рецепта, начинающийся с DSB1: или DSB2:.");
       const body = { code, apply_now: applyNow };
       if (saveProfile) {
         const pid = saveIdInp.value.trim();

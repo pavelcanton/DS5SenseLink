@@ -27,8 +27,7 @@ _CapFac = Callable[[], CaptureSource]
 _MockFlag = bool | Callable[[], bool]
 _ErrCb = Callable[[int, str | None], None]
 _YieldFn = Callable[[], bool] | None
-_require_bool = _pf._req_bool
-_require_int_range = _pf.require_int_range
+_require_bool, _require_int_range = _pf._req_bool, _pf.require_int_range
 def _resolve_os_build(os_build: int | None, platform: str) -> int:
     if os_build is not None:
         return _require_int_range("os_build", os_build, 0)
@@ -169,10 +168,8 @@ class Fw3RuntimeCoordinator:
     ) -> tuple[_Dict, _CapFac | None]:
         tree = _require_bool("include_tree", include_tree)
         af = None if auto_follow is None else _require_bool("auto_follow", auto_follow)
-        if target_pid is None:
-            pid = None
-        else:
-            pid = _require_int_range("target_pid", target_pid, 1, 0xFFFFFFFF)
+        pid = None if target_pid is None else _require_int_range(
+            "target_pid", target_pid, 1, 0xFFFFFFFF)
         with self._pl_config_lock:
             self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
             if (pid is not None or af is True) and not self._process_loopback_supported:
@@ -199,6 +196,9 @@ class Fw3RuntimeCoordinator:
             if not _from_auto_follow:
                 self._auto_follow.on_manual_configure(pid)
             return self.get_process_loopback_status(), fac
+    def get_auto_follow_config(self) -> _Dict: return self._auto_follow.config.to_dict()
+    def update_auto_follow_config(self, patch: Mapping[str, Any]) -> _Dict:
+        return self._auto_follow.update_config(patch).to_dict()
     def get_trigger_detents_status(self) -> _Dict: return self._detents.get_status()
     def update_trigger_detents_config(self, patch: Mapping[str, Any]) -> _Dict:
         self._detents.update_config(patch)
@@ -226,8 +226,8 @@ class Fw3RuntimeCoordinator:
         return self._wiretap.get_status()
     def get_wiretap_events(
         self, *, channel: WiretapChannel | None = None, since_seq: int = 0, limit: int = 100
-    ) -> list[_Dict]:
-        return self._wiretap.get_events(channel=channel, since_seq=since_seq, limit=limit)
+    ) -> list[_Dict]: return self._wiretap.get_events(
+        channel=channel, since_seq=since_seq, limit=limit)
     def record_arbitration_state(
         self, resolved: ResolvedArbitration, cmd: OutputCommand, *, yield_active: bool,
         now: float | None = None,
@@ -249,11 +249,10 @@ class Fw3RuntimeCoordinator:
         self, *, instruction_count: int, instruction_types: Sequence[int], applied: int,
         errors: int, note: str = "", now: float | None = None,
     ) -> WiretapEvent | None:
-        if not self._wiretap.is_enabled:
-            return None
-        return self._wiretap.record_dsx_packet(
+        return (self._wiretap.record_dsx_packet(
             instruction_count=instruction_count, instruction_types=instruction_types,
             applied=applied, errors=errors, note=note, now=now)
+            if self._wiretap.is_enabled else None)
     def get_multi_pad_status(self) -> _Dict: return self._multi_pad.get_status()
     def poll_secondary_for_dsu(self) -> dict[int, tuple[InputState, Any, bool]]:
         self._multi_pad.poll_secondary_inputs(timeout_ms=0)
@@ -332,7 +331,7 @@ class Fw3RuntimeCoordinator:
             self._stop_gen += 1
         self._detents.reset()
         self._multi_pad.close_all()
-class _Fw3Host(Protocol):
+class _Host(Protocol):
     _fw2: Any
     _fw3: Fw3RuntimeCoordinator
     _audio: Any
@@ -349,31 +348,32 @@ class _Fw3Host(Protocol):
     def _sync_slot0(self, tx: _Tx, inp: InputState | None) -> None: ...
     def _snap_sync_primary(self) -> _Tx: ...
     def select_profile(self, profile_id: str, *, now: float | None = None) -> Any: ...
-_H = _Fw3Host
 class _Fw3EngineMixin:
     """Core FW3 engine coordination hooks mixed into DualSenseWorkbenchEngine."""
-    def _primary_path(self: _H) -> str:
+    def _primary_path(self: _Host) -> str:
         with self._flush_lock:
             return self._transport.device_info.path if self._transport.is_connected else ""
-    def _sync_slot0(self: _H, tx: _Tx, inp: InputState | None) -> None:
+    def _sync_slot0(self: _Host, tx: _Tx, inp: InputState | None) -> None:
+        info = tx.device_info
+        sb = self.is_mock and not getattr(self, "_explicit_mock", True) and "mock://" in info.path
         self._fw3.sync_primary_slot(
-            device_info=tx.device_info, connected=tx.is_connected,
-            input_state=inp, profile_id=self._default_profile_id)
-    def _sync_fw3_primary_slot(self: _H, tx: _Tx, inp: InputState | None) -> None:
+            device_info=info, connected=(False if sb else tx.is_connected),
+            input_state=(None if sb else inp), profile_id=self._default_profile_id)
+    def _sync_fw3_primary_slot(self: _Host, tx: _Tx, inp: InputState | None) -> None:
         with self._flush_lock:
             if self._transport is tx:
                 self._sync_slot0(tx, inp)
-    def _snap_sync_primary(self: _H) -> _Tx:
+    def _snap_sync_primary(self: _Host) -> _Tx:
         with self._flush_lock:
             self._sync_slot0(self._transport, self._latest_input)
             return self._transport
-    def _record_yield_wiretap(self: _H, *, now: float | None = None) -> None:
+    def _record_yield_wiretap(self: _Host, *, now: float | None = None) -> None:
         if self._fw3.wiretap_enabled:
             res = self._arbiter.resolve(now=now)
             self._fw3.record_arbitration_state(
                 res, self._fw2.apply_output_overlays(res.command), yield_active=True, now=now)
     def _record_fw3_flush_wiretap(
-        self: _H, resolved: ResolvedArbitration, wire_cmd: OutputCommand, raw: bytes,
+        self: _Host, resolved: ResolvedArbitration, wire_cmd: OutputCommand, raw: bytes,
         *, note: str, now: float | None,
     ) -> None:
         if self._fw3.wiretap_enabled:
@@ -382,27 +382,27 @@ class _Fw3EngineMixin:
                 raw, wire_mode=self._policy.effective_connection_mode(self._transport),
                 note=note or resolved.active_source, now=now)
     def configure_process_loopback(
-        self: _H, target_pid: int | None, *, include_tree: bool = True,
+        self: _Host, target_pid: int | None, *, include_tree: bool = True,
         auto_follow: bool | None = None, _from_auto_follow: bool = False,
     ) -> _Dict:
         return self._fw3.configure_process_loopback(
             target_pid, include_tree=include_tree, is_mock=lambda: self.is_mock,
             auto_follow=auto_follow, _from_auto_follow=_from_auto_follow,
             apply_factory_cb=lambda f: self._audio.apply_capture_factory(self._live_haptics, f))[0]
-    def get_multi_pad_status(self: _H) -> _Dict:
+    def get_multi_pad_status(self: _Host) -> _Dict:
         self._snap_sync_primary()
         return self._fw3.get_multi_pad_status()
-    def scan_controllers(self: _H) -> _Dict:
+    def scan_controllers(self: _Host) -> _Dict:
         tx = self._snap_sync_primary()
         st = self._fw3.scan_controllers(
             None, primary_device_path=tx.device_info.path if tx.is_connected else "",
             yield_active=self._policy.yield_active, is_mock=self.is_mock,
             is_yielding=self._policy.is_yielding)
-        if self._policy.yield_active:
-            self._fw3.on_enter_yield(primary_device_path=self._primary_path())
-            return self._fw3.get_multi_pad_status()
-        return st
-    def select_controller_slot_profile(self: _H, slot_id: int, pid: str) -> tuple[_Dict, _Dict]:
+        if not self._policy.yield_active:
+            return st
+        self._fw3.on_enter_yield(primary_device_path=self._primary_path())
+        return self._fw3.get_multi_pad_status()
+    def select_controller_slot_profile(self: _Host, slot_id: int, pid: str) -> tuple[_Dict, _Dict]:
         if isinstance(slot_id, bool) or not isinstance(slot_id, int):
             raise ValueError(f"slot_id invalid: {slot_id!r}")
         if slot_id == 0:
@@ -411,9 +411,9 @@ class _Fw3EngineMixin:
         if self._policy.yield_active:
             self._fw3.on_enter_yield(primary_device_path=self._primary_path())
         return self._fw3.select_secondary_slot_profile(slot_id, pid)
-    def _poll_secondary_slots_for_dsu(self: _H) -> None:
+    def _poll_secondary_slots_for_dsu(self: _Host) -> None:
         if not self._policy.yield_active:
             self._fw2.push_dsu_slot_states(self._fw3.poll_secondary_for_dsu())
-    def get_easy_controller(self: _H) -> Any: return _ac.ensure_pnp_controllers(self)[0]
-    def get_auto_chains(self: _H) -> Any: return _ac.ensure_pnp_controllers(self)[1]
+    def get_easy_controller(self: _Host) -> Any: return _ac.ensure_pnp_controllers(self)[0]
+    def get_auto_chains(self: _Host) -> Any: return _ac.ensure_pnp_controllers(self)[1]
 __all__ = ["Fw3RuntimeCoordinator", "_Fw3EngineMixin"]

@@ -11,8 +11,6 @@ Layer DAG invariant: Layer 2b NEVER imports Layer 3 (`dualsense_bridge.core.*`).
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
 import functools
 import logging
 import math
@@ -21,7 +19,6 @@ import pathlib
 import stat
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from ctypes import wintypes
 from typing import Any, Protocol
 
 from dualsense_bridge.audio.endpoint_volume import (
@@ -35,6 +32,13 @@ from dualsense_bridge.audio.wasapi_com import (
 )
 from dualsense_bridge.data import load_json_resource
 from dualsense_bridge.doctor._scrub import _scrub_pii_text
+from dualsense_bridge.doctor._win32_toolhelp import (
+    MAX_TOOLHELP_ENTRIES as _MAX_PROCESS_ENUM,
+)
+from dualsense_bridge.doctor._win32_toolhelp import (
+    get_toolhelp_kernel32,
+    iter_toolhelp_processes,
+)
 from dualsense_bridge.doctor.models import DiagnosticItem, DiagnosticLevel
 from dualsense_bridge.protocol.reports import DS5DongleSnapshot
 from dualsense_bridge.transport._win32_enum import DongleProbeStatus, probe_ds5_dongle_status
@@ -42,9 +46,6 @@ from dualsense_bridge.transport._win32_enum import DongleProbeStatus, probe_ds5_
 logger = logging.getLogger(__name__)
 
 _LOAD_LIBRARY_SEARCH_SYSTEM32: int = 0x00000800
-_TH32CS_SNAPPROCESS: int = 0x00000002
-_INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
-_MAX_PROCESS_ENUM: int = 4096
 
 _IO_REPARSE_TAG_NAME_SURROGATE: int = 0x20000000
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -54,6 +55,24 @@ _MAX_VDF_DEPTH: int = 32
 _MAX_VDF_TOKENS: int = 500_000
 _DUALSENSE_MIN_HEALTHY_VOLUME: float = 0.50
 _DUALSENSE_VALID_4CH_MASKS: frozenset[int] = frozenset({0x0033, 0x0000})
+_AUDIO_ROLE_RU: dict[str, str] = {
+    "render_console": "основной вывод звука",
+    "render_comms": "вывод связи",
+    "capture_console": "основной микрофон",
+    "capture_comms": "микрофон связи",
+}
+_HAPTICS_ISSUE_RU: dict[str, str] = {
+    "channels_lt_4": "меньше 4 каналов (нужен режим Quadraphonic)",
+    "unexpected_channel_mask": "нестандартная схема каналов",
+    "muted": "звук отключён (Mute)",
+    "low_volume": "низкая громкость (< 50%)",
+}
+_STEAM_STATE_RU: dict[str, str] = {
+    "enabled_all": "включена для всех игр",
+    "enabled_without_support": "только для игр без поддержки",
+    "disabled": "отключена",
+    "unknown": "неизвестно",
+}
 
 COMPETING_HID_WARN_EXES: frozenset[str] = frozenset({
     "ds4windows.exe", "dsx.exe", "dualsensex.exe", "dualsensey.exe",
@@ -64,18 +83,6 @@ SPECIAL_K_EXES: frozenset[str] = frozenset(
     {"skif.exe", "skifsvc.exe", "skifsvc64.exe", "specialk.exe"}
 )
 PADWAVE_EXES: frozenset[str] = frozenset({"padwave.exe", "padwaveservice.exe"})
-
-
-class _ProcessEntry32W(ctypes.Structure):
-    """Win32 PROCESSENTRY32W struct for read-only Toolhelp32 process enumeration."""
-
-    _fields_ = [
-        ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
-    ]
 
 
 class BaseConflictProbe(Protocol):
@@ -142,19 +149,7 @@ def _has_unsafe_ancestor_reparse(path: pathlib.Path) -> bool:
 
 
 def _bind_toolhelp_kernel32() -> Any:
-    windll_cls: Any = getattr(ctypes, "WinDLL", None)
-    if windll_cls is None:
-        raise OSError("ctypes.WinDLL unavailable")
-    k32 = windll_cls("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-    k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
-    k32.Process32FirstW.restype = wintypes.BOOL
-    k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
-    k32.Process32NextW.restype = wintypes.BOOL
-    k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    k32.CloseHandle.restype = wintypes.BOOL
-    return k32
+    return get_toolhelp_kernel32()
 
 
 def _is_valid_local_steam_dir(candidate: pathlib.Path) -> bool:
@@ -200,32 +195,13 @@ class WindowsConflictProbe:
     def list_running_process_names(self) -> frozenset[str]:
         if sys.platform != "win32":
             return frozenset()
-        snap_handle: Any = None
-        k32: Any = None
-        names: set[str] = set()
         try:
             k32 = _bind_toolhelp_kernel32()
-            snap_handle = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
-            if not snap_handle or int(snap_handle) in (-1, _INVALID_HANDLE_VALUE):
-                return frozenset()
-            entry = _ProcessEntry32W()
-            entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
-            ok = bool(k32.Process32FirstW(snap_handle, ctypes.byref(entry)))
-            steps = 0
-            while ok and steps < _MAX_PROCESS_ENUM:
-                exe = str(entry.szExeFile).strip().lower()
-                if exe:
-                    names.add(exe)
-                steps += 1
-                ok = bool(k32.Process32NextW(snap_handle, ctypes.byref(entry)))
+            rows = iter_toolhelp_processes(k32, max_entries=_MAX_PROCESS_ENUM)
+            return frozenset(name.lower() for _pid, _ppid, name in rows if name)
         except OSError as exc:
             logger.debug("Process snapshot failed: %s", _scrub_pii_text(str(exc)))
-        finally:
-            valid_h = snap_handle and int(snap_handle) not in (-1, _INVALID_HANDLE_VALUE)
-            if k32 is not None and valid_h:
-                with contextlib.suppress(OSError):
-                    k32.CloseHandle(snap_handle)
-        return frozenset(names)
+            return frozenset()
 
     def find_steam_root(self) -> pathlib.Path | None:
         return _read_steam_registry_path()
@@ -497,10 +473,11 @@ def audit_audio_default_hijack(snapshot: AudioRoutingSnapshot) -> DiagnosticItem
         for role, ep in role_map
     }
     if hijacked:
+        hijacked_ru = ", ".join(_AUDIO_ROLE_RU.get(r, r) for r in hijacked)
         return DiagnosticItem(
             code=code, title=title, level="warn",
             summary=(
-                f"DualSense выбран в Windows по умолчанию для: {', '.join(hijacked)}. "
+                f"DualSense выбран в Windows по умолчанию для: {hijacked_ru}. "
                 "Звук игр и системы может перехватываться с основных колонок/наушников."
             ),
             recommendation=(
@@ -575,11 +552,12 @@ def audit_dualsense_haptics_health(snapshot: AudioRoutingSnapshot) -> Diagnostic
         all_issues.extend(issues)
     if all_issues:
         uniq = sorted(set(all_issues))
+        issues_ru = ", ".join(_HAPTICS_ISSUE_RU.get(tok, tok) for tok in uniq)
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary=f"Найдены проблемы USB-хаптики DualSense: {', '.join(uniq)}.",
+            summary=f"Найдены проблемы USB-хаптики DualSense: {issues_ru}.",
             recommendation=(
-                "Нажмите «Починить громкость хаптики» или откройте «Параметры звука» Windows: "
+                "Нажмите «Поднять громкость DualSense» или откройте «Параметры звука» Windows: "
                 "включите звук DualSense (≥ 80%) и выберите Quadraphonic (4-кан., 0x0033)."
             ),
             details={"probe_available": True, "endpoints": rows},
@@ -665,12 +643,13 @@ def audit_steam_input_conflicts(
         global_state, _collect_steam_overrides(steam_root, frozenset(catalog)), catalog
     )
     det = {"steam_detected": True, "global_ps_support": global_state, "conflicts": conflicts}
+    state_ru = _STEAM_STATE_RU.get(global_state, global_state)
     if conflicts or global_state == "enabled_all":
         return DiagnosticItem(
             code=code, title=title, level="warn",
             summary=(
                 "Steam Input может перехватывать нативный DualSense SDK "
-                f"(глобально={global_state}, конфликтующих игр={len(conflicts)})."
+                f"(глобально: {state_ru}, конфликтующих игр: {len(conflicts)})."
             ),
             recommendation=(
                 "В Steam → Настройки → Контроллер выберите «Включить для игр без поддержки» "
@@ -680,7 +659,7 @@ def audit_steam_input_conflicts(
         )
     return DiagnosticItem(
         code=code, title=title, level="ok",
-        summary=f"Конфликтов Steam Input для нативных игр не найдено (глобально={global_state}).",
+        summary=f"Конфликтов Steam Input для нативных игр не найдено (глобально: {state_ru}).",
         details=det,
     )
 

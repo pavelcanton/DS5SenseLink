@@ -30,7 +30,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import aiohttp
 
 from dualsense_bridge import __version__
-from dualsense_bridge.mods._fs_safe import (
+from dualsense_bridge.doctor._fs_primitives import (
     MAX_MANIFEST_BYTES,
     _is_symlink_or_junction,
     _make_writable,
@@ -39,6 +39,7 @@ from dualsense_bridge.mods._fs_safe import (
     read_bounded_json_file,
     scrub_url_secrets,
     scrub_windows_paths,
+    stage_artifact_commit_atomic,
 )
 from dualsense_bridge.mods._http_safe import (
     AiohttpSafeFetcher,
@@ -50,7 +51,6 @@ from dualsense_bridge.mods._http_safe import (
     is_global_ip_address,
     validate_redirect_location,
 )
-from dualsense_bridge.mods._installer_overlap import stage_artifact_commit_atomic
 from dualsense_bridge.mods.catalog import (
     ModCatalog,
     ModCatalogEntry,

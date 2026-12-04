@@ -116,6 +116,29 @@ def filter_hotplug_candidates(
     return cands
 
 
+def _serialize_conflict_item(item: Any) -> _Dict:
+    row: _Dict = {
+        "code": item.code,
+        "title": item.title,
+        "level": item.level,
+        "summary": item.summary,
+        "recommendation": item.recommendation,
+    }
+    if item.code == "STEAM_INPUT_CONFLICT" and item.level == "warn":
+        det = getattr(item, "details", None)
+        confs = det.get("conflicts") if isinstance(det, dict) else None
+        if isinstance(confs, list):
+            for entry in confs:
+                aid = entry.get("steam_app_id") if isinstance(entry, dict) else None
+                if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
+                    row["steam_app_id"] = aid
+                    row["action_uri"] = f"steam://nav/games/details/{aid}"
+                    break
+    elif item.code == "AUDIO_DEFAULT_HIJACK" and item.level == "warn":
+        row["action_uri"] = "ms-settings:sound"
+    return row
+
+
 def _dedupe_conflict_items(items: Sequence[Any]) -> list[Any]:
     seen: set[str] = set()
     out: list[Any] = []
@@ -479,6 +502,13 @@ class AutoAutomationChains:
         )
         return True
 
+    def _live_dongle_telemetry(self) -> Any:
+        tel = getattr(self._engine, "dongle_telemetry", None)
+        if tel is not None:
+            return tel
+        tx = getattr(self._engine, "_transport", None)
+        return getattr(tx, "ds5_dongle_snapshot", None)
+
     def evaluate_debounced_conflicts(
         self, *, now: float, force: bool = False, catalog_games: Sequence[Any] | None = None
     ) -> _Dict:
@@ -488,16 +518,15 @@ class AutoAutomationChains:
                 return dict(self._cached_conflicts)
             self._last_conflict_ts = now
             usb_bt_locked = self._usb_after_bt_locked
-        raw_items = [
-            *_dc.run_conflict_checks(self._conflict_probe, catalog_games=catalog_games),
-            _dc.check_special_k_padwave_conflicts(probe=self._conflict_probe),
-        ]
+        raw_items = list(
+            _dc.run_conflict_checks(
+                self._conflict_probe,
+                catalog_games=catalog_games,
+                dongle_telemetry=self._live_dongle_telemetry(),
+            )
+        )
         items = _dedupe_conflict_items(raw_items)
-        out_items = [
-            {"code": i.code, "title": i.title, "level": i.level,
-             "summary": i.summary, "recommendation": i.recommendation}
-            for i in items
-        ]
+        out_items = [_serialize_conflict_item(i) for i in items]
         if usb_bt_locked and not any(x["code"] == "USB_AFTER_BT_AUDIO_LOCKED" for x in out_items):
             out_items.append({
                 "code": "USB_AFTER_BT_AUDIO_LOCKED",
@@ -529,13 +558,19 @@ class AutoAutomationChains:
     def evaluate_mod_suggestion(
         self, *, active_game: Any, mod_catalog: Any, installed_mod_ids: frozenset[str]
     ) -> _Dict | None:
-        """P5: Suggest uninstalled DualSense mod once per session unless dismissed."""
+        """P5: Suggest uninstalled recommended DualSense mod once per session unless dismissed."""
         gid = _game_id_of(active_game) if active_game is not None else ""
         with self._lock:
             skip = (not gid or getattr(active_game, "native_dualsense_usb", False)
                     or gid in self._dismissed_mod_suggestions)
-        mods = ([] if skip else [
-            m for m in mod_catalog.list_entries(game_id=gid) if m.id not in installed_mod_ids])
+        mods = ([] if skip else sorted((
+            m for m in mod_catalog.list_entries(game_id=gid)
+            if m.id not in installed_mod_ids
+            and bool(getattr(m, "recommended", False))
+            and getattr(m, "role", "") not in ("loader_dependency", "hardware_firmware")
+            and not bool(getattr(m, "requires_manual_exec", False))
+            and getattr(m, "bridge_mode", "") != "hardware_dongle"
+        ), key=lambda m: str(m.id)))
         title = str(getattr(active_game, "title", gid)) if mods else ""
         sugg: _Dict | None = (None if not mods else {
             "game_id": gid, "game_title": title, "mods": [
@@ -635,12 +670,10 @@ def _secondary_slot_paths(host: Any) -> set[str]:
     mp = getattr(getattr(host, "_fw3", None), "_multi_pad", None)
     if mp is None:
         return set()
-    with contextlib.suppress(Exception), mp._lock:
-        return {
-            s.device_info.path.lower()
-            for s in mp._slots[1:]
-            if s.device_info is not None and s.device_info.path
-        }
+    getter = getattr(mp, "get_secondary_device_paths", None)
+    if callable(getter):
+        with contextlib.suppress(Exception):
+            return set(getter())
     return set()
 def _resolve_host_prefs_path(host: Any) -> pathlib.Path | None:
     prof_store = getattr(host, "_profiles", None)

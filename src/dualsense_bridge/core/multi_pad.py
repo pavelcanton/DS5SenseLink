@@ -10,7 +10,11 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from dualsense_bridge.core._runtime._pii import scrub_local_identity
+from dualsense_bridge.core._runtime._pii import (
+    ANSI_ESCAPE_RE,
+    DISALLOWED_CTRL_RE,
+    scrub_local_identity,
+)
 from dualsense_bridge.core.profiles import BUILTIN_PROFILES, sanitize_profile_id
 from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
@@ -30,10 +34,8 @@ BT_BANDWIDTH_ADVISORY: str = (
 _LEDS, _MAX_ERR_LEN = SLOT_PLAYER_LED_MASKS, 200
 _DEFAULT_INPUT, _OFF_TRIG = InputState(), TriggerEffect(mode="off")
 _MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})$")
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_CTRL_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]+"
-)
+_ANSI_CSI_RE = ANSI_ESCAPE_RE
+_CTRL_RE = DISALLOWED_CTRL_RE
 _WS_RE = re.compile(r"\s+")
 _KV_PATH_SEP_RE = re.compile(
     r"[ \t]+(?=[A-Za-z_][\w-]*=(?:\\\\|[A-Za-z]:[\\/]"
@@ -334,6 +336,14 @@ class MultiControllerHub:
             s0.connected and s0.device_info is not None
             and _path_key(s0.device_info.path) == path_key
         )
+    def get_secondary_device_paths(self) -> set[str]:
+        """Return lowercase HID paths currently assigned to secondary slots (1..N)."""
+        with self._lock:
+            return {
+                s.device_info.path.lower()
+                for s in self._slots[1:]
+                if s.device_info is not None and s.device_info.path
+            }
     def evict_secondary_path(self, device_path: str) -> None:
         """Close and clear any secondary slot or in-flight open matching device_path."""
         if not isinstance(device_path, str):

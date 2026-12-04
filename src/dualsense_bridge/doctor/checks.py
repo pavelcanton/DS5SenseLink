@@ -810,7 +810,7 @@ def _check_dualsense_hardware(probe: SystemProbe) -> DiagnosticItem:
     if not devices:
         return DiagnosticItem(
             code="DUALSENSE_HARDWARE", title=title, level="info",
-            summary="Контроллер DualSense не найден. Панель работает в демо-режиме.",
+            summary="Контроллер DualSense не найден. Мост находится в режиме ожидания (Standby).",
             recommendation="Подключите DualSense по USB-C (удерживайте PS 10 сек после Bluetooth).",
             details={"hid_count": 0, "audio_outputs": audio_out_count},
         )
@@ -881,6 +881,23 @@ def _check_dsx_udp_port(
     )
 
 
+_DEGRADED_CHECK_RECS: dict[str, str] = {
+    "OS_AUDIO_LOOPBACK": "Повторите проверку или перезапустите службу Windows Audio (audiosrv).",
+    "PORT_3240_CONFLICT": (
+        "Проверьте, не занят ли порт 3240 службой RuDesktop, и используйте порт 3241 для USB/IP."
+    ),
+    "USBIP_WIN2_DRIVER": "Откройте Диспетчер устройств Windows и проверьте статус usbip2_ude.",
+    "VIRTUAL_GAMEPAD_DRIVERS": (
+        "Проверьте установленные службы виртуальных геймпадов в Диспетчере устройств Windows."
+    ),
+    "BLUETOOTH_RADIO": "Откройте параметры Bluetooth Windows и проверьте, включён ли адаптер.",
+    "DUALSENSE_HARDWARE": (
+        "Переподключите DualSense по USB-C и повторите проверку диагностики."
+    ),
+    "DSX_UDP_PORT": "Проверьте, не занят ли локальный UDP-порт 6969 другой программой.",
+}
+
+
 def _run_check_safe(
     code: str, title: str, check_fn: Callable[[], DiagnosticItem]
 ) -> DiagnosticItem:
@@ -888,9 +905,14 @@ def _run_check_safe(
         return check_fn()
     except Exception as exc:
         err_msg = _scrub_pii_text(str(exc))
+        rec = _DEGRADED_CHECK_RECS.get(
+            code, "Повторите диагностику после перезапуска DualSense Bridge."
+        )
         return DiagnosticItem(
             code=code, title=title, level="warn",
-            summary=f"Diagnostic check degraded: {err_msg}", details={"probe_error": err_msg},
+            summary=f"Проверка диагностики завершилась с ошибкой: {err_msg}",
+            recommendation=rec,
+            details={"probe_error": err_msg},
         )
 
 
@@ -916,20 +938,21 @@ def run_diagnostics(
     except Exception as exc:
         err_msg = _scrub_pii_text(str(exc))
         port_item = DiagnosticItem(
-            code="PORT_3240_CONFLICT", title="TCP Port 3240 (Unverified)", level="warn",
-            summary=f"Diagnostic check degraded: {err_msg}",
+            code="PORT_3240_CONFLICT", title="TCP-порт 3240 (не проверен)", level="warn",
+            summary=f"Проверка диагностики завершилась с ошибкой: {err_msg}",
+            recommendation=_DEGRADED_CHECK_RECS["PORT_3240_CONFLICT"],
             details={"probe_error": err_msg, "recommended_port": RECOMMENDED_USBIP_PORT},
         )
     safe = _run_check_safe
     items: list[DiagnosticItem] = [
-        safe("OS_AUDIO_LOOPBACK", "WASAPI Loopback", lambda: _check_os_loopback(os_build)),
+        safe("OS_AUDIO_LOOPBACK", "Захват звука WASAPI", lambda: _check_os_loopback(os_build)),
         port_item,
-        safe("USBIP_WIN2_DRIVER", "usbip-win2", lambda: _check_usbip_driver(p)),
-        safe("VIRTUAL_GAMEPAD_DRIVERS", "Virtual Drivers", lambda: _check_optional_drivers(p)),
-        safe("BLUETOOTH_RADIO", "Bluetooth Radio", lambda: _check_bluetooth(p)),
-        safe("DUALSENSE_HARDWARE", "DualSense HW", lambda: _check_dualsense_hardware(p)),
+        safe("USBIP_WIN2_DRIVER", "Драйвер usbip-win2", lambda: _check_usbip_driver(p)),
+        safe("VIRTUAL_GAMEPAD_DRIVERS", "Виртуальные драйверы", lambda: _check_optional_drivers(p)),
+        safe("BLUETOOTH_RADIO", "Bluetooth-адаптер", lambda: _check_bluetooth(p)),
+        safe("DUALSENSE_HARDWARE", "Оборудование DualSense", lambda: _check_dualsense_hardware(p)),
         safe(
-            "DSX_UDP_PORT", "DSX UDP",
+            "DSX_UDP_PORT", "Порт DSX UDP",
             lambda: _check_dsx_udp_port(p, dsx_udp_port, own_dsx_port=own_dsx_port),
         ),
     ]

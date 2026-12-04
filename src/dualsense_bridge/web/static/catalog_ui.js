@@ -24,7 +24,10 @@
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.confirmDialog === "function") {
       return window.DSB_WIDGETS.confirmDialog({ title, body, okLabel, danger });
     }
-    return true;
+    if (window.DSB && typeof window.DSB.showAlert === "function") {
+      window.DSB.showAlert("Окно подтверждения недоступно — действие отменено для безопасности.", "error");
+    }
+    return false;
   }
 
   function setCatalogSyncBusy(busy) {
@@ -48,10 +51,14 @@
       throw new Error("Не удалось вывести страницу GitHub: укажите «Страница мода (HTTPS)» или repo вида owner/repo.");
     }
     if (tier === "nexusmods") {
-      const nm = cleanRepo.match(/^nexus\/([A-Za-z0-9_-]+)\/(\d+)$/i);
+      const nm = cleanRepo.match(/^(?:nexusmods:|nexus\/)([A-Za-z0-9_-]+)\/(\d+)$/i);
       if (nm) return `https://www.nexusmods.com/${nm[1]}/mods/${nm[2]}`;
-      if (/^https:\/\/www\.nexusmods\.com\//i.test(String(apiUrl || ""))) return String(apiUrl).trim();
-      throw new Error("Укажите HTTPS-страницу NexusMods (например https://www.nexusmods.com/<game>/mods/<id>).");
+      const apiMatch = String(apiUrl || "").trim().match(
+        /^https:\/\/api\.nexusmods\.com\/v1\/games\/([A-Za-z0-9_-]+)\/mods\/(\d+)\/files\.json(?:[?#].*)?$/i
+      );
+      if (apiMatch) return `https://www.nexusmods.com/${apiMatch[1]}/mods/${apiMatch[2]}`;
+      if (/^https:\/\/(?:www\.)?nexusmods\.com\//i.test(String(apiUrl || ""))) return String(apiUrl).trim();
+      throw new Error("Укажите HTTPS-страницу NexusMods или API URL вида https://api.nexusmods.com/v1/games/<game>/mods/<id>/files.json.");
     }
     throw new Error("Укажите HTTPS-ссылку в поле «Страница мода».");
   }
@@ -124,6 +131,7 @@
     if (typeof window.DSB.reloadModHub === "function") tasks.push(window.DSB.reloadModHub(true));
     if (typeof window.DSB.reloadBuyersGuide === "function") tasks.push(window.DSB.reloadBuyersGuide());
     await Promise.allSettled(tasks);
+    window.dispatchEvent(new CustomEvent("dsb:mods-updated", { detail: { source: "pro" } }));
   }
 
   function buildCustomGameDrawer() {
@@ -210,7 +218,7 @@
         ["github_release", "Tier 1: GitHub Releases"],
         ["nexusmods", "Tier 2: NexusMods"],
       ])),
-      makeField("Репозиторий / Slug", el("input", { id: "cm-repo", type: "text", placeholder: "owner/repo или nexus/game/id" })),
+      makeField("Репозиторий / Slug", el("input", { id: "cm-repo", type: "text", placeholder: "owner/repo или nexusmods:game/id" })),
       makeField("Версия", el("input", { id: "cm-ver", type: "text", value: "v1.0.0" })),
       makeField("Режим моста", makeSelect("cm-mode", [
         ["dsx_udp", "DSX UDP 6969"],
@@ -227,8 +235,9 @@
         ["rar", ".rar (ручная распаковка)"],
         ["exe", ".exe (без автозапуска)"],
       ])),
-      makeField("Release / API URL (HTTPS)", el("input", { id: "cm-api-url", type: "url", placeholder: "https://api.github.com/repos/owner/repo/releases/latest" }), true),
-      makeField("Страница мода (HTTPS)", el("input", { id: "cm-page-url", type: "url", placeholder: "https://github.com/owner/repo/releases" }), true),
+      makeField("Release / API URL (HTTPS)", el("input", { id: "cm-api-url", type: "url", placeholder: "https://api.github.com/... или https://api.nexusmods.com/v1/games/<game>/mods/<id>/files.json" }), true),
+      makeField("Страница мода (HTTPS)", el("input", { id: "cm-page-url", type: "url", placeholder: "https://github.com/owner/repo/releases или https://www.nexusmods.com/<game>/mods/<id>" }), true),
+      makeField("ID игр (через запятую, опц.)", el("input", { id: "cm-games", type: "text", placeholder: "напр. cyberpunk_2077, rdr2" })),
       makeField("SHA-256 (опц., 64 hex)", el("input", { id: "cm-sha", type: "text", placeholder: "Оставьте пустым для авто-проверки GitHub digest" })),
       makeField("Примечание (опц.)", el("input", { id: "cm-notes", type: "text", placeholder: "Краткое описание установки" })),
     ]);
@@ -248,11 +257,14 @@
       const pageUrl = deriveModPageUrl(tier, repo, apiUrl, $("cm-page-url").value);
       const assetType = $("cm-asset").value;
       const sha = $("cm-sha").value.trim() || null;
+      const gamesVal = ($("cm-games") && $("cm-games").value) || "";
+      const games = gamesVal.split(",").map((s) => s.trim()).filter(Boolean);
       const res = await window.DSB.apiJson("/api/catalog/mods", "POST", {
         name,
         tier,
         category: "Custom Mod",
         repo,
+        games,
         version: $("cm-ver").value.trim() || "v1.0.0",
         license: "Custom",
         stars: 0,
@@ -265,7 +277,9 @@
         requires_manual_exec: assetType === "exe" || assetType === "uf2" || assetType === "rar",
         notes: $("cm-notes").value.trim(),
       });
-      ["cm-name", "cm-repo", "cm-api-url", "cm-page-url", "cm-sha", "cm-notes"].forEach((id) => { $(id).value = ""; });
+      ["cm-name", "cm-repo", "cm-api-url", "cm-page-url", "cm-games", "cm-sha", "cm-notes"].forEach((id) => {
+        if ($(id)) $(id).value = "";
+      });
       details.open = false;
       renderCatalogStatus(res.status);
       await refreshAllCatalogViews();
@@ -342,6 +356,8 @@
     const data = evt.detail || {};
     syncCustomGameProfileSelect(data.profiles || window.DSB.profiles || []);
   });
+
+  window.DSB_CATALOG = { deriveModPageUrl };
 
   window.addEventListener("DOMContentLoaded", () => {
     window.DSB.renderCatalogStatus = renderCatalogStatus;

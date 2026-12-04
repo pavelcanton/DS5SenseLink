@@ -550,6 +550,7 @@ function walkText(n) {
     (n.childNodes || []).forEach(findDel);
   })(listNode);
   assert.ok(delBtn && delBtn.textContent === "Удалить");
+  app.win.DSB_WIDGETS = { confirmDialog: async () => true };
   delBtn.dispatch("click");
   await tick();
   assert.deepStrictEqual(deletedUrls, ["/api/catalog/games/my_indie"]);
@@ -891,6 +892,8 @@ def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canva
             assert (del_btn.text_content() or "").strip() == "Удалить"
             manual_active["present"] = False
             del_btn.click()
+            page.wait_for_selector("#dsb-confirm-dialog[open]", timeout=3000)
+            page.click("#dsb-confirm-ok")
             page.wait_for_selector(
                 f'#easy-games-list [data-game-id="{user_gid}"]', state="detached", timeout=5000
             )

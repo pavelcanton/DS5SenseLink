@@ -8,17 +8,22 @@ import os
 import pathlib
 import struct
 import threading
-import uuid
 import zipfile
 from collections.abc import Callable, Sequence
 from typing import BinaryIO, cast
 
+from dualsense_bridge.doctor._fs_primitives import (
+    _read_prev_manifest_bytes as _read_prev_manifest_bytes,
+)
+from dualsense_bridge.doctor._fs_primitives import (
+    _restore_prev_manifest as _restore_prev_manifest,
+)
+from dualsense_bridge.doctor._fs_primitives import (
+    stage_artifact_commit_atomic as stage_artifact_commit_atomic,
+)
 from dualsense_bridge.mods._fs_safe import (
-    MAX_MANIFEST_BYTES,
     _is_symlink_or_junction,
     _make_writable,
-    atomic_write_bytes,
-    atomic_write_json,
 )
 from dualsense_bridge.mods._installer_paths import (
     _resolve_within_root,
@@ -109,60 +114,6 @@ def validate_zip_raw_filenames(
         _check_cd_raw_filenames(fp, cd_offset, len(all_infos), max_files)
     finally:
         fp.seek(orig_pos)
-
-
-def _read_prev_manifest_bytes(
-    manifest_path: pathlib.Path, is_sym: Callable[[pathlib.Path], bool]
-) -> bytes | None:
-    if is_sym(manifest_path) or not manifest_path.is_file():
-        return None
-    with contextlib.suppress(OSError):
-        raw_prev = manifest_path.read_bytes()
-        if len(raw_prev) <= MAX_MANIFEST_BYTES:
-            return raw_prev
-    return None
-
-
-def stage_artifact_commit_atomic(
-    mod_dir: pathlib.Path,
-    dest: pathlib.Path,
-    raw_bytes: bytes,
-    manifest_payload: dict[str, object],
-    *,
-    is_sym: Callable[[pathlib.Path], bool] = _is_symlink_or_junction,
-    write_json: Callable[[pathlib.Path, dict[str, object]], None] = atomic_write_json,
-) -> None:
-    """Stage new bytes in a temp file and commit manifest BEFORE replacing dest."""
-    manifest_path = mod_dir / "stage_manifest.json"
-    prev_manifest = _read_prev_manifest_bytes(manifest_path, is_sym)
-    safe_stem = dest.stem[:48] or "stage"
-    tmp_dest = mod_dir / f".{safe_stem}.{os.getpid()}.{uuid.uuid4().hex}.stage.tmp"
-    manifest_committed = False
-    try:
-        atomic_write_bytes(tmp_dest, raw_bytes)
-        write_json(manifest_path, manifest_payload)
-        manifest_committed = True
-        if is_sym(dest):
-            raise ValueError("Refusing symlink/junction in staged artifact destination")
-        _make_writable(dest)
-        os.replace(tmp_dest, dest)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            if tmp_dest.exists():
-                _make_writable(tmp_dest)
-                tmp_dest.unlink()
-        if manifest_committed:
-            _restore_prev_manifest(manifest_path, prev_manifest)
-        raise
-
-
-def _restore_prev_manifest(manifest_path: pathlib.Path, prev_manifest: bytes | None) -> None:
-    with contextlib.suppress(OSError, ValueError):
-        if prev_manifest is not None:
-            atomic_write_bytes(manifest_path, prev_manifest)
-        elif manifest_path.exists():
-            _make_writable(manifest_path)
-            manifest_path.unlink()
 
 
 def collect_preserved_backup_rels(

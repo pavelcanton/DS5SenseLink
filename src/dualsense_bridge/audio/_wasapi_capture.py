@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol
 
 from dualsense_bridge.audio._com_primitives import (
     _INVALIDATED_HRESULTS,
@@ -53,6 +53,9 @@ from dualsense_bridge.audio._com_primitives import (
     _vtable_func,
     com_release,
     sanitize_audio_error,
+)
+from dualsense_bridge.audio._com_primitives import (
+    BtHapticsSink as BtHapticsSink,
 )
 
 _logger = logging.getLogger(__name__)
@@ -632,12 +635,7 @@ class UsbRenderSink(Protocol):
     def close(self) -> None: ...
 
 
-@runtime_checkable
-class BtHapticsSink(Protocol):
-    """Structural protocol for Bluetooth 0x32 prime + haptics TLV delivery."""
-
-    def prime_bt_audio(self) -> bytes: ...
-    def send_bt_haptics(self, tlv_64b: bytes) -> bytes: ...
+_BT_HAPTICS_SINK_PROTO = BtHapticsSink
 
 
 @dataclass(frozen=True, slots=True)

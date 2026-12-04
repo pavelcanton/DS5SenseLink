@@ -11,6 +11,7 @@ import secrets
 import ssl
 import zipfile
 import zlib
+from collections.abc import Mapping
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
@@ -19,6 +20,12 @@ from aiohttp import http_exceptions, web, web_protocol
 from pydantic import BeforeValidator, ValidationError
 
 from dualsense_bridge.core.profiles import TriggerConfigModel
+from dualsense_bridge.doctor._scrub import (
+    _ANSI_ESC_RE,
+    _EMAIL_PII_RE,
+    _KNOWN_TOKEN_RE,
+    scrub_hw_net_and_env_pii,
+)
 from dualsense_bridge.paths import is_symlink_or_reparse_point, is_windows_reserved_filename
 
 _LOGGER = logging.getLogger(__name__)
@@ -98,11 +105,16 @@ class PayloadTooLargeError(ValueError):
     """Raised when a JSON request body exceeds the maximum allowed byte cap (HTTP 413)."""
 
 
+def _strict_json_dumps(data: Any) -> str:
+    return json.dumps(data, allow_nan=False)
+def strict_json_response(
+    data: Any, *, status: int = 200, headers: Mapping[str, str] | None = None
+) -> web.Response:
+    """Return strict RFC 8259 JSON response rejecting NaN/Infinity values."""
+    return web.json_response(data, status=status, headers=headers, dumps=_strict_json_dumps)
 def compat_ok_json(**fields: Any) -> web.Response:
     """Return dual-envelope JSON supporting top-level keys and window.DSB.apiJson (data)."""
-    return web.json_response({"ok": True, **fields, "data": dict(fields)})
-
-
+    return strict_json_response({"ok": True, **fields, "data": dict(fields)})
 _STATUS_ERROR_CODES: dict[int, str] = {
     400: "BAD_REQUEST", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT",
     413: "PAYLOAD_TOO_LARGE", 415: "UNSUPPORTED_MEDIA_TYPE", 500: "INTERNAL_ERROR",
@@ -111,18 +123,28 @@ _STATUS_ERROR_CODES: dict[int, str] = {
 _MSG_ERROR_CODES: tuple[tuple[str, str], ...] = (
     ("csrf", "CSRF_INVALID"), ("cross-origin", "ORIGIN_FORBIDDEN"),
     ("cross-site", "ORIGIN_FORBIDDEN"), ("host header", "HOST_FORBIDDEN"),
-    ("duplicate json", "DUPLICATE_JSON_KEY"), ("validation error", "VALIDATION_ERROR"),
+    ("duplicate json", "DUPLICATE_JSON_KEY"), ("3240", "PORT_FORBIDDEN"),
+    ("rudesktop", "PORT_FORBIDDEN"), ("only active in --mock", "MOCK_ONLY"),
+    ("only available in mock", "MOCK_ONLY"),
+    ("unavailable in mock", "HARDWARE_REQUIRED"),
+    ("hardware connected", "MOCK_MODE_CONFLICT"), ("real hardware", "MOCK_MODE_CONFLICT"),
+    ("mock transport", "MOCK_MODE_CONFLICT"), ("unsafe url", "UNSAFE_URL"),
+    ("non-allowlisted", "UNSAFE_URL"), ("must target api.github.com", "UNSAFE_URL"),
     ("program files", "PROTECTED_PROGRAM_FILES"), ("protected", "PROTECTED_PATH"),
     ("sha-256", "SHA256_MISMATCH"), ("must be staged", "MOD_NOT_STAGED"),
-    ("corrupted zip", "INVALID_ZIP"), ("invalid zip", "INVALID_ZIP"),
-    ("zip-slip", "INVALID_ZIP"), ("zip archive", "INVALID_ZIP"), ("not a zip", "INVALID_ZIP"),
+    ("corrupted zip", "INVALID_ZIP"), ("invalid zip", "INVALID_ZIP"), ("zip-slip", "INVALID_ZIP"),
+    ("zip archive", "INVALID_ZIP"), ("not a zip", "INVALID_ZIP"),
     ("manual installation", "MANUAL_INSTALL_REQUIRED"),
     ("already installed", "MOD_ALREADY_INSTALLED"),
     ("built-in profile", "PROFILE_BUILTIN_PROTECTED"),
-    ("profile already exists", "PROFILE_ALREADY_EXISTS"), ("mock", "MOCK_MODE_CONFLICT"),
+    ("profile already exists", "PROFILE_ALREADY_EXISTS"),
+    ("profile not found", "PROFILE_NOT_FOUND"),
+    ("scan directory not found", "SCAN_DIR_NOT_FOUND"),
+    ("game not found", "GAME_NOT_FOUND"), ("unknown mod_id", "MOD_NOT_FOUND"),
+    ("mod not found", "MOD_NOT_FOUND"), ("steam_app_id", "UNKNOWN_STEAM_APP_ID"),
+    ("steam app id", "UNKNOWN_STEAM_APP_ID"), ("rate limit", "RATE_LIMITED"),
+    ("corrupt backup", "BACKUP_CORRUPT"), ("validation error", "VALIDATION_ERROR"),
 )
-
-
 def _infer_error_code(message: str, status: int) -> str:
     if status in (413, 415):
         return _STATUS_ERROR_CODES[status]
@@ -131,45 +153,37 @@ def _infer_error_code(message: str, status: int) -> str:
         if token in low:
             return code
     return _STATUS_ERROR_CODES.get(status, f"HTTP_{status}")
-
-
 def error_json(
     message: str, status: int = 400, *, error_code: str | None = None
 ) -> web.Response:
     """Build a uniform JSON error envelope with error_code and no-store caching."""
     code = error_code or _infer_error_code(message, status)
-    return web.json_response(
+    return strict_json_response(
         {"ok": False, "error": message, "error_code": code},
-        status=status,
-        headers={"Cache-Control": "no-store"},
+        status=status, headers={"Cache-Control": "no-store"},
     )
-
-
 def error_response_for(
     exc: BaseException, *, status: int = 400, error_code: str | None = None
 ) -> web.Response:
     """Build a sanitized JSON error response, preserving HTTP 413 for oversized bodies."""
     http_status = 413 if isinstance(exc, PayloadTooLargeError) else status
     return error_json(sanitize_error_message(exc), status=http_status, error_code=error_code)
-
-
 def _replace_path_match(match: re.Match[str]) -> str:
     url = match.group(1)
     return _URL_USERINFO_RE.sub(r"\1<redacted>@", url) if url else "<path>"
-
-
 def _scrub_paths(text: str) -> str:
-    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", text)
+    no_ansi = _ANSI_ESC_RE.sub("", text) if ("\x1b" in text or "\x9d" in text) else text
+    red = _AUTH_TOKEN_RE.sub(r"\1 <redacted>", scrub_hw_net_and_env_pii(no_ansi))
     red = _MAC_RE.sub("<mac>", _SECRET_KV_RE.sub(r"\1<redacted>", red))
-    cleaned = _DISALLOWED_TEXT_RE.sub(" ", _PATH_SCRUB_RE.sub(_replace_path_match, red)).strip()
+    red = _KNOWN_TOKEN_RE.sub("<redacted>", _PATH_SCRUB_RE.sub(_replace_path_match, red))
+    if "@" in red:
+        red = _EMAIL_PII_RE.sub("<email>", red)
+    cleaned = _DISALLOWED_TEXT_RE.sub(" ", red).strip()
     return (cleaned[:277] + "...") if len(cleaned) > 280 else cleaned
 
 
 def _sanitize_log_route(path: str) -> str:
-    cleaned = "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in path)
-    return cleaned[:120]
-
-
+    return "".join(" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in path)[:120]
 def _format_validation_error(exc: ValidationError) -> str:
     parts: list[str] = []
     for err in exc.errors(include_url=False, include_context=False, include_input=False)[:5]:
@@ -177,8 +191,6 @@ def _format_validation_error(exc: ValidationError) -> str:
         msg = _scrub_paths(str(err.get("msg", "invalid value")))
         parts.append(f"{loc}: {msg}" if loc else msg)
     return _scrub_paths("Validation error: " + "; ".join(parts)) if parts else "Validation error"
-
-
 def sanitize_error_message(exc: BaseException, *, default: str = "Invalid request") -> str:
     """Convert an exception to a safe client-facing message without secrets or host paths."""
     if isinstance(exc, ValidationError):
@@ -187,13 +199,9 @@ def sanitize_error_message(exc: BaseException, *, default: str = "Invalid reques
         if isinstance(exc, exc_type):
             return message
     return _scrub_paths(str(exc)) or default
-
-
 def _single_header(request: web.Request, name: str) -> tuple[str | None, bool]:
     values = request.headers.getall(name, [])
-    if len(values) > 1:
-        return None, True
-    return (values[0] if values else None), False
+    return (None, True) if len(values) > 1 else ((values[0] if values else None), False)
 
 
 def _parse_local_host_port(host_header: str | None) -> tuple[bool, int | None]:
@@ -399,47 +407,58 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
     return response
 
 
-def safe_static_file_response(base_dir: pathlib.Path, filename: str) -> web.StreamResponse:
-    """Serve a confined regular file from base_dir, rejecting symlinks, ADS, and escapes."""
-    if (
-        not filename or any(tok in filename for tok in ("/", "\\", "..", "\x00", ":"))
-        or any(is_disallowed_text_char(ch) for ch in filename)
-        or filename != filename.rstrip(" .") or is_windows_reserved_filename(filename)
+_STATIC_CONTENT_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml; charset=utf-8",
+    ".json": "application/json; charset=utf-8", ".ico": "image/x-icon",
+}
+def _parse_safe_static_segments(filename: str) -> tuple[str, ...] | None:
+    if (not filename or any(t in filename for t in ("\\", "..", "\x00", ":"))
+            or filename.startswith("/") or filename.endswith("/")
+            or any(is_disallowed_text_char(ch) for ch in filename)):
+        return None
+    segs = tuple(filename.split("/"))
+    if not (1 <= len(segs) <= 2) or any(
+        not s or s in (".", "..") or s != s.rstrip(" .") or is_windows_reserved_filename(s)
+        for s in segs
     ):
+        return None
+    return segs
+def safe_static_file_response(base_dir: pathlib.Path, filename: str) -> web.StreamResponse:
+    """Serve a confined flat or 1-level nested file from base_dir (rejecting escapes/symlinks)."""
+    segs = _parse_safe_static_segments(filename)
+    if segs is None:
         return error_json("Requested resource not found", status=404)
     try:
-        resolved_base = base_dir.resolve(strict=True)
-        candidate = base_dir / filename
-        if is_symlink_or_reparse_point(candidate):
-            return error_json("Requested resource not found", status=404)
-        resolved_target = candidate.resolve(strict=True)
-        if (
-            not resolved_target.is_relative_to(resolved_base)
-            or not resolved_target.is_file() or resolved_target.name != filename
-        ):
+        resolved_base, cursor = base_dir.resolve(strict=True), base_dir
+        for seg in segs:
+            cursor = cursor / seg
+            if is_symlink_or_reparse_point(cursor):
+                return error_json("Requested resource not found", status=404)
+        resolved_target = cursor.resolve(strict=True)
+        if (not resolved_target.is_relative_to(resolved_base) or not resolved_target.is_file()
+                or resolved_target.relative_to(resolved_base).as_posix() != filename):
             return error_json("Requested resource not found", status=404)
     except OSError:
         return error_json("Requested resource not found", status=404)
-    return web.FileResponse(resolved_target, headers={"Cache-Control": "no-cache"})
-
-
+    headers: dict[str, str] = {"Cache-Control": "no-cache"}
+    if (ct := _STATIC_CONTENT_TYPES.get(resolved_target.suffix.lower())) is not None:
+        headers["Content-Type"] = ct
+    return web.FileResponse(resolved_target, headers=headers)
 def _validate_json_charset(raw_content_type: str) -> None:
     for param in raw_content_type.split(";")[1:]:
         key, sep, val = param.partition("=")
-        if sep and key.strip().lower() == "charset":
-            cleaned = val.strip().strip('"').lower()
-            if cleaned not in ("utf-8", "utf8"):
-                raise UnsupportedMediaTypeError("Content-Type charset must be utf-8")
-
-
+        if (
+            sep and key.strip().lower() == "charset"
+            and val.strip().strip('"').lower() not in ("utf-8", "utf8")
+        ):
+            raise UnsupportedMediaTypeError("Content-Type charset must be utf-8")
 def require_json_content_type(request: web.Request) -> None:
     """Reject missing, duplicate, non-JSON, or non-UTF-8 Content-Type headers (HTTP 415)."""
     ct_values = request.headers.getall("Content-Type", [])
     if len(ct_values) != 1 or (request.content_type or "").lower() != "application/json":
         raise UnsupportedMediaTypeError("Content-Type must be application/json")
     _validate_json_charset(ct_values[0])
-
-
 async def _stream_bounded_body(request: web.Request) -> bytes:
     if "read" in vars(request):
         raw = await request.read()
@@ -463,7 +482,7 @@ async def read_json_text(request: web.Request) -> str:
         raw = await _stream_bounded_body(request)
     except _PAYLOAD_READ_ERRORS as exc:
         raise ValueError("Invalid request body encoding") from exc
-    return raw.decode("utf-8")
+    return raw.decode("utf-8-sig")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -664,8 +683,6 @@ def validate_rgb_strict(value: Any) -> tuple[int, int, int] | None:
     if any(not 0 <= c <= 255 for c in channels):
         raise ValueError("lightbar_rgb channels must be in 0..255")
     return (channels[0], channels[1], channels[2])
-
-
 def validate_extras_strict(value: Any) -> dict[str, int] | None:
     """Validate an optional dict mapping string keys to strict integer values."""
     if value is None:
@@ -677,8 +694,6 @@ def validate_extras_strict(value: Any) -> dict[str, int] | None:
         strict_str(key, field_name="extras key")
         cleaned[key] = strict_int(item, field_name=f"extras.{key}")
     return cleaned
-
-
 StrictInt = Annotated[int, BeforeValidator(strict_int)]
 StrictOptInt = Annotated[int | None, BeforeValidator(strict_optional_int)]
 StrictFloat = Annotated[float, BeforeValidator(strict_float)]
@@ -689,19 +704,13 @@ StrictStr = Annotated[str, BeforeValidator(strict_str)]
 StrictOptStr = Annotated[str | None, BeforeValidator(strict_optional_str)]
 StrictRgb = Annotated[tuple[int, int, int] | None, BeforeValidator(validate_rgb_strict)]
 StrictTrigger = Annotated[TriggerConfigModel, BeforeValidator(validate_trigger_dict_strict)]
-
-
 def validate_catalog_id(raw_id: str, *, field_name: str = "id") -> str:
     """Validate a catalog game/mod ID against safe charset and Windows reserved device names."""
-    text = validate_safe_text(raw_id, field_name=field_name, min_len=1, max_len=64)
-    cleaned = text.strip()
+    cleaned = validate_safe_text(raw_id, field_name=field_name, min_len=1, max_len=64).strip()
     if not _SAFE_CATALOG_ID_RE.match(cleaned) or is_windows_reserved_filename(cleaned):
         raise ValueError(
-            f"Invalid {field_name}: must match ^[a-zA-Z0-9_-]{{1,64}}$ and not be reserved"
-        )
+            f"Invalid {field_name}: must match ^[a-zA-Z0-9_-]{{1,64}}$ and not be reserved")
     return cleaned
-
-
 def reject_null_fields(data: Any) -> Any:
     """Reject non-object payloads and explicit null field values in JSON patch models."""
     if not isinstance(data, dict):
@@ -710,38 +719,26 @@ def reject_null_fields(data: Any) -> Any:
         if item is None:
             raise ValueError(f"{key} must not be null")
     return data
-
-
 def reject_unknown_keys(data: dict[str, Any], allowed: frozenset[str], label: str) -> None:
     """Raise ValueError if any unexpected keys appear in data."""
     unknown = sorted(set(data.keys()) - allowed)
     if unknown:
         raise ValueError(f"Unexpected {label} field(s): {', '.join(unknown[:5])}")
-
-
 def validate_str_list(
     value: Any, *, field_name: str, min_items: int, max_items: int, max_item_len: int
 ) -> list[str]:
     """Validate a bounded list of non-blank safe strings."""
     if not isinstance(value, list) or not min_items <= len(value) <= max_items:
         raise ValueError(f"{field_name} must be a list of {min_items} to {max_items} strings")
-    return [
-        validate_safe_text(
-            item, field_name=f"{field_name}[{idx}]",
-            min_len=1, max_len=max_item_len, require_non_blank=True,
-        )
-        for idx, item in enumerate(value)
-    ]
-
-
+    return [validate_safe_text(
+        item, field_name=f"{field_name}[{idx}]", min_len=1, max_len=max_item_len,
+        require_non_blank=True) for idx, item in enumerate(value)]
 def check_present_ints(data: dict[str, Any], keys: tuple[str, ...], *, optional: bool) -> None:
     """Validate all present integer fields in data against strict int or optional int."""
     fn = strict_optional_int if optional else strict_int
     for key in keys:
         if key in data:
             fn(data[key], field_name=key)
-
-
 def check_present_bools(data: dict[str, Any], keys: tuple[str, ...]) -> None:
     """Validate all present boolean fields in data against exact bool."""
     for key in keys:

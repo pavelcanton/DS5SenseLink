@@ -34,7 +34,7 @@ from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.mods.installer import ModInstaller
 from dualsense_bridge.transport._win32_enum import DongleProbeStatus
 from dualsense_bridge.transport.mock import MockDualSenseTransport
-from dualsense_bridge.web import _easy_models, routes_easy
+from dualsense_bridge.web import _easy_models, routes_easy, routes_mods
 from dualsense_bridge.web.client import BridgeLocalClient, ClientValidationError
 from dualsense_bridge.web.http_utils import CSRF_TOKEN_HEADER
 from dualsense_bridge.web.routes_easy import APP_UNKNOWN_TRACKER_KEY
@@ -88,6 +88,7 @@ def _sample_mod_entries() -> list[ModCatalogEntry]:
             asset_type="zip",
             release_api_url="https://api.github.com/repos/OldKrab/rdr2-dualsense/releases/tags/v1.4.0",
             page_url="https://github.com/OldKrab/rdr2-dualsense/releases/tag/v1.4.0",
+            recommended=True,
             requires_manual_exec=False,
         ),
         ModCatalogEntry(
@@ -1219,6 +1220,13 @@ def test_easy_status_startup_conflicts_and_mod_suggestion_freshness(
 
             rdr2 = next(g for g in mgr.games if g.game_id == "rdr2")
             control = next(g for g in mgr.games if g.game_id == "control")
+            cat = _app[routes_mods.APP_MOD_CATALOG_KEY]
+            cat.update_entries([
+                m.model_copy(update={"recommended": True, "requires_manual_exec": False})
+                if m.id == "tpetsas_control"
+                else m
+                for m in cat.list_entries()
+            ])
             engine._policy._active_game = rdr2
             s1 = (await (await client.get("/api/easy/status")).json())["data"]["mod_suggestion"]
             assert s1 is not None and s1["game_id"] == "rdr2"

@@ -335,6 +335,7 @@ class _AuxHost(Protocol):
     _audio: Any
     _fw2: Any
     _fw3: Any
+    _detents_baseline: Any
     def update_haptics_config(self, config: HapticsConfig) -> HapticsConfig: ...
 
 
@@ -365,10 +366,10 @@ class _EngineAuxMixin:
         res: dict[str, Any] = self._fw3.get_trigger_detents_status()
         return res
     def update_trigger_detents_config(self: _AuxHost, patch: dict[str, Any]) -> dict[str, Any]:
+        self._detents_baseline = None
         res: dict[str, Any] = self._fw3.update_trigger_detents_config(patch)
         return res
-    def is_wiretap_enabled(self: _AuxHost) -> bool:
-        return bool(self._fw3.wiretap_enabled)
+    def is_wiretap_enabled(self: _AuxHost) -> bool: return bool(self._fw3.wiretap_enabled)
     def get_wiretap_status(self: _AuxHost) -> dict[str, Any]:
         res: dict[str, Any] = self._fw3.get_wiretap_status()
         return res

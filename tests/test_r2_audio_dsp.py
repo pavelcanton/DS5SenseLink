@@ -1546,7 +1546,7 @@ def test_r2_auto_usb_replug_no_mock_downgrade_bool_guards_and_e2e_dsp_pipeline(
     ds_ep = wc.WasapiEndpointDescriptor(
         "ep-ds", "DualSense Wireless Controller", "usb#vid_054c&pid_0ce6", True
     )
-    enum_seq: list[list[wc.WasapiEndpointDescriptor]] = [[ds_ep], [ds_ep], [], [], [ds_ep], [ds_ep]]
+    enum_seq: list[list[wc.WasapiEndpointDescriptor]] = [[ds_ep], [], [], [ds_ep], [ds_ep]]
     e_idx = [0]
 
     def _fake_enum() -> list[wc.WasapiEndpointDescriptor]:
@@ -1588,7 +1588,7 @@ def test_r2_auto_usb_replug_no_mock_downgrade_bool_guards_and_e2e_dsp_pipeline(
         lambda: (
             w.get_status().sink_mode == "usb_4ch"
             and not w.get_status().reconnecting
-            and e_idx[0] >= 5
+            and e_idx[0] >= 4
         )
     )
     w.stop()
@@ -2226,13 +2226,7 @@ def test_w1_f08_start_concurrent_reconfigure_race_and_connected_false(
     go_enum = threading.Event()
     caps2: list[_ScriptCapture] = []
 
-    def _slow_enum() -> list[wc.WasapiEndpointDescriptor]:
-        in_enum.set()
-        go_enum.wait(2.0)
-        return [wc.WasapiEndpointDescriptor("ep1", "DualSense", "vid_054c&pid_0ce6", True)]
-
     with monkeypatch.context() as mp:
-        mp.setattr(ls, "enumerate_wasapi_render_endpoints", _slow_enum)
         def _mk_c2() -> _ScriptCapture:
             c2 = _ScriptCapture([])
             caps2.append(c2)
@@ -2240,6 +2234,14 @@ def test_w1_f08_start_concurrent_reconfigure_race_and_connected_false(
 
         w2 = ls.LiveAudioHapticsWorker(capture_factory=_mk_c2)
         w2._reconnect_backoff_min_s = 0.01
+        orig_r2 = w2._resolve_sink_mode
+
+        def _slow_r2(req: Any, conn: str, bt_s: Any) -> Any:
+            in_enum.set()
+            go_enum.wait(2.0)
+            return orig_r2(req, conn, bt_s)
+
+        mp.setattr(w2, "_resolve_sink_mode", _slow_r2)
         starter = threading.Thread(
             target=lambda: w2.start(sink_mode="auto", connection_mode="usb", connected=True)
         )
@@ -2259,17 +2261,22 @@ def test_w1_f08_start_concurrent_reconfigure_race_and_connected_false(
     go_enum2 = threading.Event()
     bt = _ScriptBtSink()
 
-    def _slow_enum2() -> list[wc.WasapiEndpointDescriptor]:
-        in_enum2.set()
-        go_enum2.wait(2.0)
-        return []
-
     with monkeypatch.context() as mp:
-        mp.setattr(ls, "enumerate_wasapi_render_endpoints", _slow_enum2)
         w3 = ls.LiveAudioHapticsWorker(
             capture_factory=lambda: _ScriptCapture([[(0.4, -0.4)] * 512], repeat_empty=False)
         )
         w3._reconnect_backoff_min_s = 0.01
+        orig_r3 = w3._resolve_sink_mode
+        r3_called = [False]
+
+        def _slow_r3(req: Any, conn: str, bt_s: Any) -> Any:
+            if not r3_called[0]:
+                r3_called[0] = True
+                in_enum2.set()
+                go_enum2.wait(2.0)
+            return orig_r3(req, conn, bt_s)
+
+        mp.setattr(w3, "_resolve_sink_mode", _slow_r3)
         starter2 = threading.Thread(
             target=lambda: w3.start(sink_mode="auto", connection_mode="usb", connected=True)
         )

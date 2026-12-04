@@ -131,6 +131,11 @@ class ModInstaller:
         self._committed_update_tokens: set[str] = set()
         recover_orphaned_update_transactions(self)
 
+    @property
+    def staging_root(self) -> pathlib.Path: return self._staging_root
+    @property
+    def backup_root(self) -> pathlib.Path: return self._backup_root
+
     def recover_orphaned_updates(self) -> list[str]:
         """Sweep and recover any orphaned .update_tx_* crash directories."""
         return recover_orphaned_update_transactions(self)

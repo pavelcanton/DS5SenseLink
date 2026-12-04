@@ -1,5 +1,4 @@
 """Deep application coordinator uniting transport, arbitration, DSP, recorder & telemetry."""
-
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +13,7 @@ from typing import Any, TypeAlias
 
 import dualsense_bridge.core._runtime._hid_async as _hid_async
 import dualsense_bridge.core._runtime._power_events as _power_events
+import dualsense_bridge.core._runtime._pro_settings as _ps
 import dualsense_bridge.core._runtime._snapshot as _snap
 import dualsense_bridge.core._runtime._trigger_rules as _tr
 import dualsense_bridge.core._runtime._yield_policy as _yield_policy
@@ -46,13 +46,11 @@ PrioritySource = _profiles_mod.PrioritySource
 ProfileConfigModel = _profiles_mod.ProfileConfigModel
 _Dict: TypeAlias = dict[str, Any]
 _ResArb: TypeAlias = _profiles_mod.ResolvedArbitration
-
-
 class DualSenseWorkbenchEngine(
-    _ProcessFollowEngineMixin, _tr._TriggerRulesEngineMixin, _Fw3EngineMixin, _snap._EngineAuxMixin
+    _ProcessFollowEngineMixin, _tr._TriggerRulesEngineMixin, _Fw3EngineMixin,
+    _ps._ProSettingsEngineMixin, _snap._EngineAuxMixin,
 ):
     """Single narrow-interface coordinator owning controller I/O, profiles, DSP, and recorder."""
-
     def __init__(
         self, transport: ControllerTransport, *, profile_dir: pathlib.Path | None = None,
         game_detector: GameDetector | None = None, os_build: int | None = None,
@@ -111,6 +109,7 @@ class DualSenseWorkbenchEngine(
         self._last_headphones_connected: bool | None = None
         self._tx_count, self._default_profile_id = 0, "default"
         self._haptics_baseline: HapticsConfig | None = None
+        self._reactive_baseline = self._detents_baseline = self._led_mode_baseline = None
         self._loop_task: asyncio.Task[None] | None = None
         self._lifecycle_lock, self._active_hotplug_cancels = asyncio.Lock(), set[threading.Event]()
         self._async_flusher, self._fast_hid_pump = (
@@ -121,6 +120,9 @@ class DualSenseWorkbenchEngine(
         self._last_input_rx_monotonic: float | None = None
         self._was_connected = self._transport.is_connected
         self._sync_fw3_primary_slot(self._transport, self._latest_input)
+        from dualsense_bridge.core._runtime._easy_prefs import hydrate_engine_prefs
+        hydrate_engine_prefs(self)
+        _ps.hydrate_pro_settings(self)
     @property
     def is_running(self) -> bool: return self._running
     @property
@@ -169,8 +171,11 @@ class DualSenseWorkbenchEngine(
         self._fw2.on_transport_reset(
             raw_imu_calibration=getattr(tx, "raw_imu_calibration", None),
             connection_mode=self._policy.effective_connection_mode(tx), connected=tx.is_connected)
+        standby = (
+            isinstance(tx, MockDualSenseTransport) and not self._explicit_mock
+            and tx.device_info.path.startswith("mock://"))
         self._fw3.on_transport_reset(
-            device_info=tx.device_info, connected=tx.is_connected,
+            device_info=tx.device_info, connected=(False if standby else tx.is_connected),
             profile_id=self._default_profile_id)
     def _notify_live_haptics_transport(self) -> None:
         tx, mode, is_mock = self._tx_context()
@@ -360,7 +365,6 @@ class DualSenseWorkbenchEngine(
         except (OSError, RuntimeError) as exc:
             logger.debug("Async flush (%s) skipped: %s", note or "output", type(exc).__name__)
             return b""
-
     def flush_output(
         self, *, now: float | None = None, note: str = "", record: bool = True
     ) -> bytes:
@@ -380,23 +384,19 @@ class DualSenseWorkbenchEngine(
                 yield_active=self._policy.yield_active)
             eff_cmd = self._apply_output_overlays(
                 resolved.command, active_source=resolved.active_source)
-            wire_cmd = (
-                replace(eff_cmd, enable_rumble=True)
-                if self._needs_stop_rumble_locked(eff_cmd) else eff_cmd
-            )
+            wire_cmd = (replace(eff_cmd, enable_rumble=True)
+                        if self._needs_stop_rumble_locked(eff_cmd) else eff_cmd)
             raw = self._transport.send_output(wire_cmd)
             unlatched = self._fw2.on_output_flushed(wire_cmd)
             self._last_raw_tx, self._tx_count = raw, self._tx_count + 1
             self._last_sent_command = (
                 replace(eff_cmd, motor_power_reduction=resolved.command.motor_power_reduction)
-                if unlatched else eff_cmd
-            )
+                if unlatched else eff_cmd)
             self._motors_active = wire_cmd.motor_left > 0 or wire_cmd.motor_right > 0
             self._record_fw3_flush_wiretap(resolved, wire_cmd, raw, note=note, now=clean_now)
             if record and self._recorder.is_recording:
                 self._recorder.capture(wire_cmd, note=note or resolved.active_source, now=clean_now)
             return raw
-
     async def flush_output_async(
         self, *, now: float | None = None, note: str = "", record: bool = True
     ) -> bytes:
@@ -413,7 +413,6 @@ class DualSenseWorkbenchEngine(
             self.is_mock or not self._async_flusher.schedule_background(note=note)
         ):
             self._flush_output_safe(note=note)
-
     def apply_trigger(
         self, side: TriggerSide, effect: TriggerEffect, *, source: PrioritySource = "MANUAL_LAB",
         ttl_seconds: float | None = None, now: float | None = None,
@@ -424,10 +423,8 @@ class DualSenseWorkbenchEngine(
         clean_src = _yield_policy.validate_priority_source(source)
         ttl, ts = _yield_policy.validate_ttl(ttl_seconds), _yield_policy.validate_now(now)
         effect.encode()
-        patch = (
-            OutputCommand(left_trigger=effect) if clean_side == "left"
-            else OutputCommand(right_trigger=effect)
-        )
+        patch = (OutputCommand(left_trigger=effect) if clean_side == "left"
+                 else OutputCommand(right_trigger=effect))
         self._arbiter.update_layer(clean_src, patch, ttl_seconds=ttl, now=ts)
         return self.flush_output(now=ts, note=f"{clean_side}:{effect.mode}")
     def apply_manual_command(
@@ -625,6 +622,7 @@ class DualSenseWorkbenchEngine(
             else self._policy.effective_connection_mode(tx))
         return self._fw2.disconnect_bluetooth(mac, connection_mode=mode, connected=conn)
     def update_led_effects_config(self, patch: _Dict) -> _Dict:
+        self._led_mode_baseline = None
         return self._finish_fw2_mutation(self._fw2.update_led_effects_config(patch), "fw2_led")
     def apply_actuator_bench(self, step: ActuatorBenchStep) -> bytes:
         cmd = build_actuator_bench_command(step)
@@ -641,10 +639,12 @@ class DualSenseWorkbenchEngine(
     async def start_dsu(self, host: str = "127.0.0.1", port: int = 26760) -> _Dict:
         return await self._fw2.start_dsu(host=host, port=port)
     async def stop_dsu(self) -> _Dict: return await self._fw2.stop_dsu()
-    def get_snapshot(
-        self, *, now: float | None = None, _pre_resolved: _ResArb | None = None
-    ) -> _Dict:
-        """Produce a complete immutable strict-JSON-serializable state snapshot."""
+    @property
+    def dongle_telemetry(self) -> Any:
+        with self._flush_lock:
+            return getattr(self._transport, "ds5_dongle_snapshot", None)
+    def get_snapshot(self, *, now: float | None = None,
+                     _pre_resolved: _ResArb | None = None) -> _Dict:
         ts = _yield_policy.validate_now(now)
         with self._flush_lock:
             tx, inp = self._transport, self._latest_input
@@ -657,6 +657,7 @@ class DualSenseWorkbenchEngine(
             eff = _pre_resolved if _pre_resolved is not None else replace(
                 (res := self._arbiter.resolve(now=ts)),
                 command=self._apply_output_overlays(res.command, active_source=res.active_source))
+        easy_block = ec.get_status() if (ec := getattr(self, "_easy_ctrl", None)) else None
         return _snap.build_engine_snapshot(
             timestamp=round(time.time(), 3), cache=self._snapshot_cache, device_info=info,
             connected=conn, is_mock=is_mock, explicit_mock=self._explicit_mock, latest_input=inp,
@@ -668,11 +669,11 @@ class DualSenseWorkbenchEngine(
             hardware_deck=self._fw2.get_hardware_deck_status(),
             power_guardian=self._fw2.get_power_guardian_status(),
             led_effects=self._fw2.get_led_effects_status(), dsu=self._fw2.get_dsu_status(),
-            health_lab=self._fw2.get_health_lab_summary(),
+            health_lab=self._fw2.get_health_lab_summary(connection_mode=mode),
             process_loopback=self._fw3.get_process_loopback_status(),
             trigger_detents=self._fw3.get_trigger_detents_status(),
             wiretap=self._fw3.get_wiretap_status(), multi_pad=self._fw3.get_multi_pad_status(),
-            reactive_triggers=self._reactive_triggers.get_status(),
-            ds5_dongle=(ds.to_public_dict()
-                        if (ds := getattr(tx, "ds5_dongle_snapshot", None)) is not None else None),
+            reactive_triggers=self._reactive_triggers.get_status(), easy=easy_block,
+            ds5_dongle=((ds := getattr(tx, "ds5_dongle_snapshot", None))
+                        and ds.to_public_dict()),
             dock_sleep_active=self._fw2.dock_sleep_active, _trusted_blocks=True)

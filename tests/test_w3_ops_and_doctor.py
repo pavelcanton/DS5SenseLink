@@ -1149,8 +1149,9 @@ class TestF8PathsHardeningOracle:
         assert paths.user_data_dir(create=False) == expected_roam
 
         monkeypatch.delenv("APPDATA", raising=False)
-        expected_tmp = (pathlib.Path(tempfile.gettempdir()) / paths.APP_DATA_DIR_NAME).resolve()
-        assert paths.user_data_dir(create=False) == expected_tmp
+        resolved_tmp = paths.user_data_dir(create=False)
+        assert resolved_tmp.parent == pathlib.Path(tempfile.gettempdir()).resolve()
+        assert resolved_tmp.name.startswith(f"{paths.APP_DATA_DIR_NAME}_")
 
 
 # ---------------------------------------------------------------------------
