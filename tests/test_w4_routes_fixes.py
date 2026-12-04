@@ -591,10 +591,12 @@ def test_bug047_pro_feature_configs_persist_across_cold_restart(
             assert st["audio_trigger"]["config"]["threshold"] == pytest.approx(0.42)
             assert st["audio_trigger"]["config"]["strength"] == 6
 
-        # Corrupt persisted file degrades cleanly to defaults without crashing startup
+        # Corrupt persisted files degrade cleanly to defaults without crashing startup
         for candidate in (
             data_dir / "catalogs" / "easy_prefs.json",
             data_dir / "easy_prefs.json",
+            data_dir / "settings.json",
+            data_dir / "settings.json.bak",
         ):
             if candidate.exists():
                 candidate.write_bytes(b"{corrupt_pro_cfg")

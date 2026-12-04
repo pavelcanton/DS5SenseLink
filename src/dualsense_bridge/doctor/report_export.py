@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import math
+import pathlib
 import time
 from collections.abc import Mapping
 from typing import Any
 
+from dualsense_bridge.doctor._diag_log import (
+    get_recent_log_entries,
+    read_bounded_log_tail,
+    read_last_crash,
+)
 from dualsense_bridge.doctor._scrub import _MAX_SCRUB_DEPTH, _scrub_diag_value, _scrub_pii_text
 from dualsense_bridge.doctor.models import DiagnosticReport
+
+SUPPORT_BUNDLE_KIND: str = "dualsense_bridge_support_bundle"
 
 _SENSITIVE_META_KEYS: frozenset[str] = frozenset(
     {
@@ -244,4 +252,43 @@ def build_doctor_export_bundle(
     }
 
 
-__all__ = ["build_doctor_export_bundle"]
+def build_support_bundle(
+    report: DiagnosticReport,
+    *,
+    app_version: str,
+    os_build: int,
+    device_meta: Mapping[str, object] | None = None,
+    runtime_summary: Mapping[str, object] | None = None,
+    data_dir: pathlib.Path | None = None,
+) -> dict[str, object]:
+    """Build a unified Zero-PII Support Bundle combining Doctor, diagnostic logs, and crash info."""
+    doctor_export = build_doctor_export_bundle(
+        report, app_version=app_version, os_build=os_build, device_meta=device_meta
+    )
+    ring_entries = get_recent_log_entries()
+    file_tail = read_bounded_log_tail(data_dir=data_dir)
+    last_crash = read_last_crash(data_dir=data_dir)
+    safe_runtime = _sanitize_device_meta(runtime_summary) if runtime_summary else {}
+    safe_ver = _scrub_pii_text(str(app_version or "unknown")).strip() or "unknown"
+    valid_build = isinstance(os_build, int) and not isinstance(os_build, bool)
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "kind": SUPPORT_BUNDLE_KIND,
+        "app_version": safe_ver,
+        "os_build": int(os_build) if valid_build else 0,
+        "generated_at": doctor_export["generated_at"],
+        "privacy": "Zero-PII scrubbed support bundle (no paths, usernames, emails, MACs, or keys)",
+        "doctor": doctor_export,
+        "diagnostic_logs": {
+            "ring_count": len(ring_entries),
+            "ring": ring_entries,
+            "file_tail": file_tail,
+        },
+        "last_crash": last_crash,
+        "runtime_summary": safe_runtime,
+    }
+    cleaned: dict[str, object] = _scrub_diag_value(payload)
+    return cleaned
+
+
+__all__ = ["SUPPORT_BUNDLE_KIND", "build_doctor_export_bundle", "build_support_bundle"]

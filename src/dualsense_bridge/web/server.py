@@ -431,11 +431,13 @@ async def _handle_profiles(request: web.Request) -> dict[str, Any]:
 
 @_api_route
 async def _handle_profile_select(request: web.Request) -> Any:
+    eng = _eng_of(request)
     req = ProfileSelectRequest.model_validate(await _hu.parse_json_object(request))
     try:
-        profile = await asyncio.to_thread(_eng_of(request).select_profile, req.profile_id)
+        profile = await asyncio.to_thread(eng.select_profile, req.profile_id)
     except KeyError as exc:
         return _hu.error_response_for(exc, status=404)
+    await asyncio.to_thread(eng.persist_default_profile, profile.id)
     return profile.model_dump()
 
 

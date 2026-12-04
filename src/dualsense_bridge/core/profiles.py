@@ -17,7 +17,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dualsense_bridge.audio.haptics import HapticsConfig, HapticsMode
 from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_text as _guard_atomic_write_text,
 )
@@ -31,6 +30,19 @@ from dualsense_bridge.core._runtime._fs_guard import (
     split_known_and_extra_fields,
     sweep_orphan_tmp_files,
 )
+from dualsense_bridge.core._runtime._profile_overrides import (
+    HapticsDspOverrideModel as HapticsDspOverrideModel,
+)
+from dualsense_bridge.core._runtime._profile_overrides import (
+    ReactiveTriggersOverrideModel as ReactiveTriggersOverrideModel,
+)
+from dualsense_bridge.core._runtime._profile_overrides import (
+    TriggerDetentsOverrideModel as TriggerDetentsOverrideModel,
+)
+from dualsense_bridge.core._runtime._profile_overrides import (
+    validate_opt_led_mode,
+)
+from dualsense_bridge.core.led_effects import DynamicLightbarMode
 from dualsense_bridge.protocol.constants import LedBrightness, MuteLedMode
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import (
@@ -212,57 +224,6 @@ class TriggerConfigModel(BaseModel):
         )
 
 
-def _validate_opt_finite_float(name: str, value: object) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be numeric or None, got {type(value).__name__}")
-    try:
-        val = float(value)
-    except OverflowError as exc:
-        raise ValueError("Numeric override value out of range") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    return val
-
-
-class HapticsDspOverrideModel(BaseModel):
-    """Optional per-profile override of existing HapticsConfig fields (0% extra audio CPU)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    crossover_hz: float | None = Field(default=None, ge=40.0, le=500.0)
-    haptics_gain: float | None = Field(default=None, ge=0.0, le=4.0)
-    speaker_passthrough_gain: float | None = Field(default=None, ge=0.0, le=16.0)
-    rumble_vcm_gain: float | None = Field(default=None, ge=0.0, le=16.0)
-    audio_to_haptics_enabled: bool | None = None
-    rumble_to_vcm_enabled: bool | None = None
-    haptics_mode: HapticsMode | None = None
-    center_duck_strength: float | None = Field(default=None, ge=0.0, le=1.0)
-    transient_boost: float | None = Field(default=None, ge=0.0, le=2.0)
-
-    @field_validator(
-        "crossover_hz", "haptics_gain", "speaker_passthrough_gain",
-        "rumble_vcm_gain", "center_duck_strength", "transient_boost",
-        mode="before",
-    )
-    @classmethod
-    def _val_opt_float(cls, value: object) -> float | None:
-        return _validate_opt_finite_float("Haptics DSP field", value)
-
-    @field_validator("audio_to_haptics_enabled", "rumble_to_vcm_enabled", mode="before")
-    @classmethod
-    def _val_opt_bool(cls, value: object) -> bool | None:
-        if value is not None and type(value) is not bool:
-            raise ValueError(f"Boolean DSP field must be bool or None, got {type(value).__name__}")
-        return value
-
-    def apply_to(self, base: HapticsConfig) -> HapticsConfig:
-        """Return a validated HapticsConfig overlaying only non-None fields onto base."""
-        updates = self.model_dump(exclude_none=True)
-        return replace(base, **updates) if updates else base
-
-
 class ProfileConfigModel(BaseModel):
     """Immutable controller profile configuration."""
 
@@ -285,6 +246,14 @@ class ProfileConfigModel(BaseModel):
     led_brightness: int | None = Field(default=None, ge=0, le=2)
     motor_power_reduction: int | None = Field(default=None, ge=0, le=255)
     haptics_dsp: HapticsDspOverrideModel | None = None
+    reactive_triggers: ReactiveTriggersOverrideModel | None = None
+    trigger_detents: TriggerDetentsOverrideModel | None = None
+    led_mode: DynamicLightbarMode | None = None
+
+    @field_validator("led_mode", mode="before")
+    @classmethod
+    def _validate_led_mode(cls, value: object) -> DynamicLightbarMode | None:
+        return validate_opt_led_mode(value)
 
     @field_validator("id")
     @classmethod
@@ -870,7 +839,10 @@ def _split_disk_profile(raw: Any) -> tuple[Any, dict[str, Any]]:
     nested = {
         "left_trigger": TriggerConfigModel.model_fields,
         "right_trigger": TriggerConfigModel.model_fields,
-        "haptics_dsp": HapticsDspOverrideModel.model_fields}
+        "haptics_dsp": HapticsDspOverrideModel.model_fields,
+        "reactive_triggers": ReactiveTriggersOverrideModel.model_fields,
+        "trigger_detents": TriggerDetentsOverrideModel.model_fields,
+    }
     return split_known_and_extra_fields(raw, ProfileConfigModel.model_fields, nested=nested)
 class ProfileStore:
     """Safe JSON profile repository grounded in a dedicated directory."""

@@ -93,6 +93,7 @@ MENU_COPY_DOCTOR_MD: int = 1030
 MENU_OPEN_SOUND: int = 1031
 MENU_OPEN_BT_SETTINGS: int = 1032
 MENU_OPEN_STARTUP: int = 1033
+MENU_EXPORT_SUPPORT_BUNDLE: int = 1034
 
 _EASY_MENU_ITEMS: tuple[tuple[int, str, str], ...] = (
     (MENU_EASY_AUTO, "auto", "Авто"),
@@ -104,6 +105,7 @@ _EASY_MENU_ITEMS: tuple[tuple[int, str, str], ...] = (
 _EASY_ID_TO_PRESET: dict[int, str] = {cid: preset for cid, preset, _ in _EASY_MENU_ITEMS}
 _TOOL_MENU_ITEMS: tuple[tuple[int, str, str], ...] = (
     (MENU_COPY_DOCTOR_MD, "on_copy_doctor_md", "Скопировать отчёт Doctor (Markdown)"),
+    (MENU_EXPORT_SUPPORT_BUNDLE, "on_export_support_bundle", "Скачать пакет диагностики"),
     (MENU_OPEN_SOUND, "on_open_windows_sound", "Настройки звука Windows"),
     (MENU_OPEN_BT_SETTINGS, "on_open_windows_bt", "Настройки Bluetooth Windows"),
     (MENU_OPEN_STARTUP, "on_open_windows_startup", "Автозапуск Windows"),
@@ -576,6 +578,7 @@ __all__ = [
     "MENU_EASY_FPS",
     "MENU_EASY_RACE",
     "MENU_EASY_STORY",
+    "MENU_EXPORT_SUPPORT_BUNDLE",
     "MENU_OPEN_BT_SETTINGS",
     "MENU_OPEN_PRO",
     "MENU_OPEN_SOUND",

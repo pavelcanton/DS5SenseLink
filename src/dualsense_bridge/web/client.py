@@ -26,74 +26,37 @@ from dualsense_bridge.protocol.triggers import (
     UnsafeTriggerOpcodeError,
 )
 from dualsense_bridge.web._client_discovery import (
-    _OVERLAY_ALLOWLIST as _OVERLAY_ALLOWLIST,
-)
-from dualsense_bridge.web._client_discovery import (
-    _OVERLAY_DEFAULTS as _OVERLAY_DEFAULTS,
-)
-from dualsense_bridge.web._client_discovery import (
-    _REDACTED_KEYS as _REDACTED_KEYS,
-)
-from dualsense_bridge.web._client_discovery import (
-    DEFAULT_BRIDGE_HOST as DEFAULT_BRIDGE_HOST,
-)
-from dualsense_bridge.web._client_discovery import (
-    DEFAULT_BRIDGE_PORT as DEFAULT_BRIDGE_PORT,
-)
-from dualsense_bridge.web._client_discovery import (
-    DEFAULT_TIMEOUT_S as DEFAULT_TIMEOUT_S,
-)
-from dualsense_bridge.web._client_discovery import (
-    FORBIDDEN_PORT as FORBIDDEN_PORT,
-)
-from dualsense_bridge.web._client_discovery import (
-    LOOPBACK_HOSTS as LOOPBACK_HOSTS,
-)
-from dualsense_bridge.web._client_discovery import (
-    ClientHttpError as ClientHttpError,
-)
-from dualsense_bridge.web._client_discovery import (
-    ClientTransportError as ClientTransportError,
-)
-from dualsense_bridge.web._client_discovery import (
-    ClientValidationError as ClientValidationError,
-)
-from dualsense_bridge.web._client_discovery import (
-    _format_host_header as _format_host_header,
-)
-from dualsense_bridge.web._client_discovery import (
-    _has_unsafe_path_component as _has_unsafe_path_component,
-)
-from dualsense_bridge.web._client_discovery import (
-    _is_reparse_or_symlink as _is_reparse_or_symlink,
-)
-from dualsense_bridge.web._client_discovery import (
-    _validate_finite_range as _validate_finite_range,
-)
-from dualsense_bridge.web._client_discovery import (
-    build_overlay_url as build_overlay_url,
-)
-from dualsense_bridge.web._client_discovery import (
-    discover_runtime_endpoint as discover_runtime_endpoint,
-)
-from dualsense_bridge.web._client_discovery import (
+    _OVERLAY_ALLOWLIST,
+    _OVERLAY_DEFAULTS,
+    _REDACTED_KEYS,
+    DEFAULT_BRIDGE_HOST,
+    DEFAULT_BRIDGE_PORT,
+    DEFAULT_TIMEOUT_S,
+    FORBIDDEN_PORT,
+    LOOPBACK_HOSTS,
+    ClientHttpError,
+    ClientTransportError,
+    ClientValidationError,
+    _format_host_header,
+    _has_unsafe_path_component,
+    _is_reparse_or_symlink,
+    _validate_finite_range,
+    add_ctl_backup_parser,
+    build_overlay_url,
+    discover_runtime_endpoint,
+    dispatch_backup_ctl,
     format_ctl_human_output,
     is_cold_standby_state,
+    strip_csrf_tokens,
+    validate_local_port,
+    validate_loopback_host,
+    validate_request_path,
+    validate_timeout,
 )
-from dualsense_bridge.web._client_discovery import (
-    strip_csrf_tokens as strip_csrf_tokens,
-)
-from dualsense_bridge.web._client_discovery import (
-    validate_local_port as validate_local_port,
-)
-from dualsense_bridge.web._client_discovery import (
-    validate_loopback_host as validate_loopback_host,
-)
-from dualsense_bridge.web._client_discovery import (
-    validate_request_path as validate_request_path,
-)
-from dualsense_bridge.web._client_discovery import (
-    validate_timeout as validate_timeout,
+
+_REEXPORTS = (
+    _OVERLAY_ALLOWLIST, _OVERLAY_DEFAULTS, _REDACTED_KEYS, _has_unsafe_path_component,
+    _is_reparse_or_symlink,
 )
 
 _MAX_RESPONSE_BYTES: int = 2 * 1024 * 1024
@@ -413,7 +376,9 @@ class BridgeLocalClient:
                     raise
                 time.sleep(min(interval, max(0.02, deadline - time.monotonic())))
 
-    def get_doctor(self, *, markdown: bool = False) -> dict[str, Any]:
+    def get_doctor(self, *, markdown: bool = False, bundle: bool = False) -> dict[str, Any]:
+        if bundle:
+            return self.get_doctor_bundle()
         fmt = "markdown" if markdown else "json"
         try:
             doc = self.get(f"/api/doctor/export?format={fmt}")
@@ -425,6 +390,27 @@ class BridgeLocalClient:
             doc = self.get("/api/doctor")
             data = doc.get("data")
             return data if isinstance(data, dict) else doc
+
+    def get_doctor_bundle(self) -> dict[str, Any]:
+        doc = self.get("/api/doctor/bundle")
+        data = doc.get("data")
+        return data if isinstance(data, dict) else doc
+
+    def export_config_backup(self) -> dict[str, Any]:
+        doc = self.get("/api/config/export")
+        data = doc.get("data")
+        return data if isinstance(data, dict) else doc
+
+    def import_config_backup(
+        self, bundle: dict[str, Any], *, mode: str = "merge", dry_run: bool = False
+    ) -> dict[str, Any]:
+        if mode not in ("merge", "replace"):
+            raise ClientValidationError(f"mode must be 'merge' or 'replace', got {mode!r}")
+        doc = self.post(
+            "/api/config/import", {"bundle": bundle, "mode": mode, "dry_run": bool(dry_run)}
+        )
+        data = doc.get("data")
+        return data if isinstance(data, dict) else doc
 
     def set_yield(self, enabled: bool, *, game_id: str | None = None) -> dict[str, Any]:
         if game_id is not None:
@@ -559,6 +545,10 @@ def _add_ctl_power_user_parsers(
     p_ov.add_argument("--lang", default="en", choices=_OVERLAY_ALLOWLIST["lang"])
     p_doc = sub.add_parser("doctor", parents=[common], help="Fetch System Doctor export")
     p_doc.add_argument("--markdown", action="store_true", help="Print Zero-PII Markdown report")
+    p_doc.add_argument(
+        "--bundle", action="store_true", help="Print unified Zero-PII Support Bundle JSON"
+    )
+    add_ctl_backup_parser(sub, common)
     sub.add_parser("stop", parents=[common], help="Gracefully stop the running local Bridge")
     sub.add_parser("shutdown", parents=[common], help="Gracefully shut down the running Bridge")
 
@@ -648,7 +638,12 @@ def _dispatch_power_ctl(client: BridgeLocalClient, grp: str, act: str, args: Any
         )
         return {"url": url}
     if grp == "doctor":
-        return client.get_doctor(markdown=bool(getattr(args, "markdown", False)))
+        return client.get_doctor(
+            markdown=bool(getattr(args, "markdown", False)),
+            bundle=bool(getattr(args, "bundle", False)),
+        )
+    if grp == "backup":
+        return dispatch_backup_ctl(client, act, args)
     if grp in ("stop", "shutdown"):
         return client.shutdown()
     raise ClientValidationError(f"Unsupported ctl command: {grp}")
@@ -784,6 +779,7 @@ __all__ = [
     "ClientHttpError",
     "ClientTransportError",
     "ClientValidationError",
+    "_format_host_header",
     "build_overlay_url",
     "build_validated_trigger_payload",
     "discover_runtime_endpoint",
@@ -793,4 +789,5 @@ __all__ = [
     "validate_local_port",
     "validate_loopback_host",
     "validate_request_path",
+    "validate_timeout",
 ]

@@ -871,6 +871,10 @@ class _ProcessFollowEngineMixin:
                     self._haptics_baseline = None
                     restored = self._audio.update_haptics_config(base)
                     self._live_haptics.update_config(restored)
+        from dualsense_bridge.core._runtime._profile_overrides import (
+            sync_profile_behavioral_overrides,
+        )
+        sync_profile_behavioral_overrides(self, profile)
 
     def _restore_default_profile_haptics_dsp(self: _FollowEngineHost) -> None:
         with self._policy.lock, contextlib.suppress(KeyError, ValueError):
@@ -900,7 +904,22 @@ class _ProcessFollowEngineMixin:
     def persist_pro_feature_config(
         self: _FollowEngineHost, section: str, config: dict[str, Any]
     ) -> None:
-        self.get_easy_prefs_store().save_pro_feature_config(section, config)
+        from dualsense_bridge.core._runtime._easy_prefs import _PRO_FEATURE_SECTIONS
+        from dualsense_bridge.core._runtime._pro_settings import resolve_engine_settings_store
+
+        resolve_engine_settings_store(self).save_subsystem(section, config)
+        if section in _PRO_FEATURE_SECTIONS:
+            self.get_easy_prefs_store().save_pro_feature_config(section, config)
+
+    def persist_default_profile(self: _FollowEngineHost, profile_id: str) -> None:
+        from dualsense_bridge.core._runtime._pro_settings import resolve_engine_settings_store
+
+        resolve_engine_settings_store(self).save_default_profile(profile_id)
+
+    def reset_pro_settings(self: _FollowEngineHost) -> dict[str, Any]:
+        from dualsense_bridge.core._runtime._pro_settings import reset_engine_pro_settings
+
+        return reset_engine_pro_settings(self)
     @property
     def is_auto_profile_enabled(self: _FollowEngineHost) -> bool:
         return bool(self._policy.auto_profile_enabled)

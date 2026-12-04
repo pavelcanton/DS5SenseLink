@@ -168,10 +168,8 @@ class Fw3RuntimeCoordinator:
     ) -> tuple[_Dict, _CapFac | None]:
         tree = _require_bool("include_tree", include_tree)
         af = None if auto_follow is None else _require_bool("auto_follow", auto_follow)
-        if target_pid is None:
-            pid = None
-        else:
-            pid = _require_int_range("target_pid", target_pid, 1, 0xFFFFFFFF)
+        pid = None if target_pid is None else _require_int_range(
+            "target_pid", target_pid, 1, 0xFFFFFFFF)
         with self._pl_config_lock:
             self._auto_follow.set_supported(self._process_loopback_supported, self._os_build)
             if (pid is not None or af is True) and not self._process_loopback_supported:
@@ -198,6 +196,9 @@ class Fw3RuntimeCoordinator:
             if not _from_auto_follow:
                 self._auto_follow.on_manual_configure(pid)
             return self.get_process_loopback_status(), fac
+    def get_auto_follow_config(self) -> _Dict: return self._auto_follow.config.to_dict()
+    def update_auto_follow_config(self, patch: Mapping[str, Any]) -> _Dict:
+        return self._auto_follow.update_config(patch).to_dict()
     def get_trigger_detents_status(self) -> _Dict: return self._detents.get_status()
     def update_trigger_detents_config(self, patch: Mapping[str, Any]) -> _Dict:
         self._detents.update_config(patch)
@@ -225,8 +226,8 @@ class Fw3RuntimeCoordinator:
         return self._wiretap.get_status()
     def get_wiretap_events(
         self, *, channel: WiretapChannel | None = None, since_seq: int = 0, limit: int = 100
-    ) -> list[_Dict]:
-        return self._wiretap.get_events(channel=channel, since_seq=since_seq, limit=limit)
+    ) -> list[_Dict]: return self._wiretap.get_events(
+        channel=channel, since_seq=since_seq, limit=limit)
     def record_arbitration_state(
         self, resolved: ResolvedArbitration, cmd: OutputCommand, *, yield_active: bool,
         now: float | None = None,
@@ -248,11 +249,10 @@ class Fw3RuntimeCoordinator:
         self, *, instruction_count: int, instruction_types: Sequence[int], applied: int,
         errors: int, note: str = "", now: float | None = None,
     ) -> WiretapEvent | None:
-        if not self._wiretap.is_enabled:
-            return None
-        return self._wiretap.record_dsx_packet(
+        return (self._wiretap.record_dsx_packet(
             instruction_count=instruction_count, instruction_types=instruction_types,
             applied=applied, errors=errors, note=note, now=now)
+            if self._wiretap.is_enabled else None)
     def get_multi_pad_status(self) -> _Dict: return self._multi_pad.get_status()
     def poll_secondary_for_dsu(self) -> dict[int, tuple[InputState, Any, bool]]:
         self._multi_pad.poll_secondary_inputs(timeout_ms=0)

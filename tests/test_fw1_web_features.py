@@ -26,7 +26,11 @@ from dualsense_bridge.audio.live_stream import UsbRenderSink
 from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.game_detector import GameDetector
 from dualsense_bridge.core.profiles import ProfileConfigModel, TriggerConfigModel
-from dualsense_bridge.core.recipes import RECIPE_PREFIX, encode_triggers_recipe
+from dualsense_bridge.core.recipes import (
+    RECIPE_PREFIX,
+    RECIPE_V2_PREFIX,
+    encode_triggers_recipe,
+)
 from dualsense_bridge.mods.catalog import ModCatalog
 from dualsense_bridge.mods.downloader import ModDownloader
 from dualsense_bridge.mods.installer import ModInstaller
@@ -237,7 +241,7 @@ def test_recipe_export_import_roundtrip_save_and_apply_with_mixer(tmp_path: path
             )
             assert r_exp.status == 200
             exp_data = (await r_exp.json())["data"]
-            assert exp_data["code"].startswith(RECIPE_PREFIX)
+            assert exp_data["code"].startswith(RECIPE_V2_PREFIX)
             assert exp_data["length"] == len(exp_data["code"])
 
             # Export inline triggers with full metadata & HW mixer extras

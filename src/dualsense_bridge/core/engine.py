@@ -111,6 +111,7 @@ class DualSenseWorkbenchEngine(
         self._last_headphones_connected: bool | None = None
         self._tx_count, self._default_profile_id = 0, "default"
         self._haptics_baseline: HapticsConfig | None = None
+        self._reactive_baseline = self._detents_baseline = self._led_mode_baseline = None
         self._loop_task: asyncio.Task[None] | None = None
         self._lifecycle_lock, self._active_hotplug_cancels = asyncio.Lock(), set[threading.Event]()
         self._async_flusher, self._fast_hid_pump = (
@@ -122,7 +123,9 @@ class DualSenseWorkbenchEngine(
         self._was_connected = self._transport.is_connected
         self._sync_fw3_primary_slot(self._transport, self._latest_input)
         from dualsense_bridge.core._runtime._easy_prefs import hydrate_engine_prefs
+        from dualsense_bridge.core._runtime._pro_settings import hydrate_pro_settings
         hydrate_engine_prefs(self)
+        hydrate_pro_settings(self)
     @property
     def is_running(self) -> bool: return self._running
     @property
@@ -620,6 +623,7 @@ class DualSenseWorkbenchEngine(
             else self._policy.effective_connection_mode(tx))
         return self._fw2.disconnect_bluetooth(mac, connection_mode=mode, connected=conn)
     def update_led_effects_config(self, patch: _Dict) -> _Dict:
+        self._led_mode_baseline = None
         return self._finish_fw2_mutation(self._fw2.update_led_effects_config(patch), "fw2_led")
     def apply_actuator_bench(self, step: ActuatorBenchStep) -> bytes:
         cmd = build_actuator_bench_command(step)

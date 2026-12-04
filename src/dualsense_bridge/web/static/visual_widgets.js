@@ -664,9 +664,25 @@
     }
   }
 
+  function downloadJsonFile(payload, filename) {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
+    const link = el("a", { href: url, download: filename, className: "hidden" });
+    document.body.append(link);
+    try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  }
+
   function wireDoctorExportButtons() {
     const btnMd = $("btn-doctor-export-md");
     const btnJson = $("btn-doctor-export-json");
+    const btnBundle = $("btn-doctor-export-bundle");
+    if (btnBundle && !btnBundle.dataset.wired) {
+      btnBundle.dataset.wired = "1";
+      btnBundle.addEventListener("click", window.DSB.safeButtonAction(btnBundle, async () => {
+        const res = await window.DSB.apiJson("/api/doctor/bundle");
+        downloadJsonFile(res || {}, "dualsense-support-bundle.json");
+        window.DSB.showAlert("Пакет диагностики dualsense-support-bundle.json (Zero-PII) сохранён.");
+      }));
+    }
     if (btnMd && !btnMd.dataset.wired) {
       btnMd.dataset.wired = "1";
       btnMd.addEventListener("click", window.DSB.safeButtonAction(btnMd, async () => {
@@ -683,13 +699,44 @@
       btnJson.dataset.wired = "1";
       btnJson.addEventListener("click", window.DSB.safeButtonAction(btnJson, async () => {
         const res = await window.DSB.apiJson("/api/doctor/export");
-        const payload = (res && res.json) || res || {};
-        const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
-        const link = el("a", { href: url, download: "dualsense-doctor-report.json", className: "hidden" });
-        document.body.append(link);
-        try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+        downloadJsonFile((res && res.json) || res || {}, "dualsense-doctor-report.json");
         window.DSB.showAlert("Файл dualsense-doctor-report.json (Zero-PII) сохранён.");
       }));
+    }
+  }
+
+  function wireConfigBackupButtons() {
+    const btnExp = $("btn-config-export");
+    const btnImp = $("btn-config-import");
+    const fileInp = $("config-import-file");
+    if (btnExp && !btnExp.dataset.wired) {
+      btnExp.dataset.wired = "1";
+      btnExp.addEventListener("click", window.DSB.safeButtonAction(btnExp, async () => {
+        const res = await window.DSB.apiJson("/api/config/export");
+        downloadJsonFile(res || {}, "dualsense-config-backup.json");
+        window.DSB.showAlert("Резервная копия dualsense-config-backup.json (Zero-PII) сохранена.");
+      }));
+    }
+    if (btnImp && fileInp && !btnImp.dataset.wired) {
+      btnImp.dataset.wired = "1";
+      btnImp.addEventListener("click", () => { fileInp.value = ""; fileInp.click(); });
+      fileInp.addEventListener("change", async () => {
+        if (!fileInp.files || !fileInp.files.length) return;
+        try {
+          const text = await fileInp.files[0].text();
+          const bundle = JSON.parse(text);
+          const preview = await window.DSB.apiJson("/api/config/import", "POST", { bundle, mode: "merge", dry_run: true });
+          const c = (preview && preview.counts) || {};
+          const msg = `Импортировать (Merge): профилей ${c.profiles ?? 0}, игр ${c.user_games ?? 0}, модов ${c.user_mods ?? 0}?`;
+          if (!(await confirmDialog({ title: "Импорт резервной копии", body: msg, okLabel: "Импортировать", triggerEl: btnImp }))) return;
+          await window.DSB.apiJson("/api/config/import", "POST", { bundle, mode: "merge", dry_run: false });
+          if (typeof window.DSB.reloadProfilesAndGames === "function") await window.DSB.reloadProfilesAndGames(true);
+          if (typeof window.DSB.reloadModHub === "function") await window.DSB.reloadModHub(true);
+          window.DSB.showAlert("Резервная копия конфигурации успешно импортирована.");
+        } catch (err) {
+          window.DSB.showAlert(err && err.message ? err.message : String(err), "error");
+        }
+      });
     }
   }
 
@@ -804,6 +851,6 @@
     buildCloneIdentity, buildFeelSparkline, updateFeelSparklines, updateTriggerWallMeta,
     mountAudioScopes, pushVcmSample, pushA2tSample, redrawAudioScopes,
     buildObsUrlBuilder, renderYieldGamesList, renderDoctorReport,
-    wireDoctorExportButtons, renderProfileList, renderBuyersGuide, copyTextSafe,
+    wireDoctorExportButtons, wireConfigBackupButtons, renderProfileList, renderBuyersGuide, copyTextSafe,
   };
 })();

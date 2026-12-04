@@ -508,9 +508,28 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
     return _scrub_active_env_tokens(cleaned)
 
 
+_EMAIL_PII_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
+_ANSI_ESC_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_CTRL_PII_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
+)
+
+
 def _scrub_pii_text(text: str) -> str:
-    """Scrub Windows/UNC/NT/Unix/file:// paths, env vars, MACs, secrets, HW IDs, and IPs."""
-    cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", text) if "://" in text and "@" in text else text
+    """Scrub paths, env vars, MACs, emails, ANSI/ctrl escapes, secrets, HW IDs, and IPs."""
+    cleaned = _ANSI_ESC_RE.sub("", text) if "\x1b" in text else text
+    cleaned = _CTRL_PII_RE.sub("", cleaned)
+    cleaned = (
+        _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)
+        if "://" in cleaned and "@" in cleaned
+        else cleaned
+    )
+    if "@" in cleaned:
+        cleaned = _EMAIL_PII_RE.sub("<email>", cleaned)
     cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', cleaned)
     cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
     cleaned = _PATH_PII_RE.sub("<path>", cleaned)

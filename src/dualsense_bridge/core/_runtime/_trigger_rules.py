@@ -380,6 +380,8 @@ class _TriggerRulesEngineMixin:
     ) -> dict[str, Any]:
         cur_r2 = getattr(getattr(self, "_latest_input", None), "r2", 0)
         status, needs_flush = self._reactive_triggers.update_config(patch, current_r2=cur_r2)
+        if hasattr(self, "_reactive_baseline"):
+            self._reactive_baseline = None
         if needs_flush and not self._policy.yield_active:
             self._flush_output_safe(note="reactive_triggers")
         return status

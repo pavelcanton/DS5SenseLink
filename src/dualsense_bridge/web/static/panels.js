@@ -756,6 +756,9 @@
     if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.wireDoctorExportButtons === "function") {
       window.DSB_WIDGETS.wireDoctorExportButtons();
     }
+    if (window.DSB_WIDGETS && typeof window.DSB_WIDGETS.wireConfigBackupButtons === "function") {
+      window.DSB_WIDGETS.wireConfigBackupButtons();
+    }
   }
 
   window.addEventListener("dsb:snapshot", (evt) => {

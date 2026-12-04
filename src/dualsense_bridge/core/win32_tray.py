@@ -43,6 +43,7 @@ MENU_OPEN_UI, MENU_TOGGLE_LIVE_HAPTICS, MENU_TOGGLE_ECO = (
 MENU_DISCONNECT_BT, MENU_QUIT, MENU_OPEN_PRO, MENU_TOGGLE_PAUSE, MENU_COPY_DOCTOR_MD = (
     _ti.MENU_DISCONNECT_BT, _ti.MENU_QUIT, _ti.MENU_OPEN_PRO,
     _ti.MENU_TOGGLE_PAUSE, _ti.MENU_COPY_DOCTOR_MD)
+MENU_EXPORT_SUPPORT_BUNDLE = _ti.MENU_EXPORT_SUPPORT_BUNDLE
 _LCLICK_DEBOUNCE_S, _RCLICK_DEBOUNCE_S = 0.30, 0.25
 _CLASS_SEQ, _CTRL_RE = itertools.count(1), _ti._CTRL_RE
 _truncate_utf16, _scrub_tray_text = _ti.truncate_utf16, _ti.scrub_tray_text
@@ -79,6 +80,7 @@ class TrayCallbacks:
     on_toggle_eco: Callable[[], None] | None = None
     on_disconnect_bt: Callable[[], None] | None = None
     on_copy_doctor_md: Callable[[], None] | None = None
+    on_export_support_bundle: Callable[[], None] | None = None
     on_open_windows_sound: Callable[[], None] | None = None
     on_open_windows_bt: Callable[[], None] | None = None
     on_open_windows_startup: Callable[[], None] | None = None

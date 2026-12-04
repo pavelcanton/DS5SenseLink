@@ -867,6 +867,9 @@ def make_tray_callbacks(
         on_toggle_eco=lambda: _run_bg(lambda: _toggle_tray_eco(engine)),
         on_disconnect_bt=lambda: _run_bg(engine.disconnect_bluetooth),
         on_copy_doctor_md=lambda: _run_bg(_copy_doctor_markdown_to_clipboard),
+        on_export_support_bundle=lambda: _run_bg(
+            lambda: importlib.import_module("dualsense_bridge.doctor.diag_logging")
+            .export_tray_support_bundle()),
         on_open_windows_sound=lambda: _run_bg(
             lambda: _trigger_guided_settings_action("open_windows_sound", open_url)),
         on_open_windows_bt=lambda: _run_bg(

@@ -233,6 +233,11 @@ class EngineAudioCoordinator:
             return self._haptics.config
 
     @property
+    def mic_dsp_config(self) -> MicDspConfig:
+        with self._mic_dsp_lock:
+            return self._mic_dsp.config
+
+    @property
     def audio_trigger_enabled(self) -> bool:
         return self._audio_trigger.config.enabled
 

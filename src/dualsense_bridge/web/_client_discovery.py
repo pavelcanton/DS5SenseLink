@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ipaddress
 import json
 import math
@@ -9,6 +10,7 @@ import os
 import pathlib
 import stat
 import urllib.parse
+import uuid
 from typing import Any
 
 from dualsense_bridge.paths import user_data_dir
@@ -290,6 +292,15 @@ def format_ctl_human_output(group: str, result: Any, *, args: Any = None) -> str
         and isinstance(result.get("markdown"), str)
     ):
         return str(result["markdown"]).rstrip("\n")
+    if (
+        group == "doctor"
+        and isinstance(result, dict)
+        and (
+            bool(getattr(args, "bundle", False))
+            or result.get("kind") == "dualsense_bridge_support_bundle"
+        )
+    ):
+        return json.dumps(result, indent=2, ensure_ascii=True)
     if group == "doctor" and isinstance(result, dict):
         return _format_ctl_doctor(result)
     if group == "bt-disconnect" and isinstance(result, dict):
@@ -317,6 +328,102 @@ def format_ctl_human_output(group: str, result: Any, *, args: Any = None) -> str
     return json.dumps(result, indent=2, ensure_ascii=True)
 
 
+_MAX_BACKUP_FILE_BYTES: int = 512 * 1024
+
+
+def write_backup_file_safe(dest: pathlib.Path, payload: dict[str, Any]) -> pathlib.Path:
+    """Atomically write Zero-PII backup JSON refusing symlinks, junctions & ADS targets."""
+    if "\x00" in str(dest) or _has_unsafe_path_component(dest.parent):
+        raise ClientValidationError(f"Refusing unsafe backup output directory: {dest.name!r}")
+    if dest.exists() and _is_reparse_or_symlink(dest):
+        raise ClientValidationError(f"Refusing symlink/junction output file: {dest.name!r}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    raw = text.encode("utf-8")
+    if len(raw) > _MAX_BACKUP_FILE_BYTES:
+        raise ClientValidationError("Backup file exceeds 512 KiB safety cap")
+    tmp = dest.with_name(f".{dest.stem[:32]}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if dest.exists() and _is_reparse_or_symlink(dest):
+            raise ClientValidationError(f"Refusing symlink/junction output file: {dest.name!r}")
+        os.replace(tmp, dest)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def read_backup_file_safe(src: pathlib.Path) -> dict[str, Any]:
+    """Read a regular non-symlink backup JSON file bounded to 512 KiB."""
+    if "\x00" in str(src) or _has_unsafe_path_component(src) or not src.exists():
+        raise ClientValidationError(f"Backup file missing or unsafe path: {src.name!r}")
+    if not stat.S_ISREG(os.lstat(src).st_mode):
+        raise ClientValidationError(f"Backup path is not a regular file: {src.name!r}")
+    with src.open("rb") as fh:
+        raw = fh.read(_MAX_BACKUP_FILE_BYTES + 1)
+    if len(raw) > _MAX_BACKUP_FILE_BYTES:
+        raise ClientValidationError("Backup file exceeds 512 KiB safety cap")
+    try:
+        parsed = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ClientValidationError(f"Invalid backup JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ClientValidationError("Backup file root must be a JSON object")
+    return parsed
+
+
+def add_ctl_backup_parser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    common: argparse.ArgumentParser,
+) -> None:
+    """Register `ctl backup export|import` subparsers (stdlib-only)."""
+    p_bak = sub.add_parser("backup", parents=[common], help="Export or import Zero-PII user config")
+    bs = p_bak.add_subparsers(dest="ctl_action", required=True)
+    p_be = bs.add_parser("export", parents=[common], help="Export Zero-PII user config backup")
+    p_be.add_argument("--output", "-o", default=None, help="Write backup JSON to file")
+    p_bi = bs.add_parser("import", parents=[common], help="Import Zero-PII user config backup")
+    p_bi.add_argument("file", help="Path to backup JSON file")
+    p_bi.add_argument("--mode", choices=("merge", "replace"), default="merge")
+    p_bi.add_argument("--dry-run", action="store_true", help="Preview diff without applying")
+
+
+def dispatch_backup_ctl(client: Any, act: str, args: Any) -> dict[str, Any]:
+    """Execute `ctl backup export|import` against BridgeLocalClient."""
+    if act == "export":
+        bundle: dict[str, Any] = client.export_config_backup()
+        out_path = getattr(args, "output", None)
+        if out_path:
+            written = write_backup_file_safe(pathlib.Path(str(out_path)), bundle)
+            return {
+                "exported": True,
+                "output_file": written.name,
+                "profiles": len(bundle.get("profiles", [])),
+                "user_games": len(bundle.get("user_games", [])),
+                "user_mods": len(bundle.get("user_mods", [])),
+            }
+        return bundle
+    if act == "import":
+        bundle_in = read_backup_file_safe(pathlib.Path(str(args.file)))
+        mode = str(getattr(args, "mode", "merge"))
+        dry_run = bool(getattr(args, "dry_run", False))
+        res: dict[str, Any] = client.import_config_backup(bundle_in, mode=mode, dry_run=dry_run)
+        return res
+    raise ClientValidationError(f"Unsupported backup action: {act!r}")
+
+
 __all__ = [
     "DEFAULT_BRIDGE_HOST",
     "DEFAULT_BRIDGE_PORT",
@@ -333,13 +440,17 @@ __all__ = [
     "_has_unsafe_path_component",
     "_is_reparse_or_symlink",
     "_validate_finite_range",
+    "add_ctl_backup_parser",
     "build_overlay_url",
     "discover_runtime_endpoint",
+    "dispatch_backup_ctl",
     "format_ctl_human_output",
     "is_cold_standby_state",
+    "read_backup_file_safe",
     "strip_csrf_tokens",
     "validate_local_port",
     "validate_loopback_host",
     "validate_request_path",
     "validate_timeout",
+    "write_backup_file_safe",
 ]

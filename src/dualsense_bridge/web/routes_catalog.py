@@ -280,7 +280,8 @@ _PROFILE_OPT_INTS: tuple[str, ...] = (
 )
 _PROFILE_KEYS: frozenset[str] = frozenset({
     "id", "name", "description", "left_trigger", "right_trigger", "lightbar_rgb",
-    "preserve_audio_haptics", "haptics_dsp", "player_leds", "mute_led", *_PROFILE_OPT_INTS,
+    "preserve_audio_haptics", "haptics_dsp", "reactive_triggers", "trigger_detents",
+    "led_mode", "player_leds", "mute_led", *_PROFILE_OPT_INTS,
 })
 
 

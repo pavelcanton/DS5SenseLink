@@ -775,6 +775,36 @@ class CatalogManager:
             self._rebuild_merged()
         self._notify_listeners()
         return self.get_status()
+    def list_user_games(self) -> list[GameCatalogEntry]:
+        with self._lock:
+            return list(self._user_games)
+    def list_user_mods(self) -> list[ModCatalogEntry]:
+        with self._lock:
+            return list(self._user_mods)
+    def import_user_entries(
+        self, games: Sequence[GameCatalogEntry], mods: Sequence[ModCatalogEntry], *, replace: bool
+    ) -> dict[str, object]:
+        """Atomically merge or replace validated user games/mods and refresh live listeners."""
+        with self._lock:
+            g_cur: list[GameCatalogEntry] = [] if replace else list(self._user_games)
+            for entry in games:
+                _check_id_case_collision(
+                    entry.id, (self._bundled_games, self._synced_games, g_cur), kind="game")
+                g_cur = _replace_or_append_user(g_cur, entry, kind="game")
+            m_cur: list[ModCatalogEntry] = [] if replace else list(self._user_mods)
+            for m_entry in mods:
+                _check_id_case_collision(
+                    m_entry.id, (self._bundled_mods, self._synced_mods, m_cur), kind="mod")
+                m_cur = _replace_or_append_user(m_cur, m_entry, kind="mod")
+            self._write_user_bucket(
+                _USER_GAMES_FILE, self._user_games_corrupt, g_cur, self._user_game_extras)
+            self._write_user_bucket(
+                _USER_MODS_FILE, self._user_mods_corrupt, m_cur, self._user_mod_extras)
+            self._user_games_corrupt, self._user_mods_corrupt = False, False
+            self._user_games, self._user_mods = g_cur, m_cur
+            self._rebuild_merged()
+        self._notify_listeners()
+        return self.get_status()
     def list_user_scan_dirs(self, *, include_offline: bool = False) -> list[str]:
         with self._lock:
             return load_user_scan_dirs(data_dir=self._dir, include_offline=include_offline)

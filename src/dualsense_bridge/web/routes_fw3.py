@@ -248,6 +248,8 @@ async def _handle_process_loopback(request: web.Request) -> web.Response:
                 include_tree=inc_tree,
                 auto_follow=req.auto_follow,
             )
+            af_cfg = await asyncio.to_thread(engine._fw3.get_auto_follow_config)
+            await asyncio.to_thread(engine.persist_pro_feature_config, "auto_follow", af_cfg)
     except (
         ProcessLoopbackUnsupportedError, ValidationError, ValueError, UnicodeDecodeError
     ) as exc:
@@ -364,6 +366,8 @@ async def _handle_controllers_slot_profile(request: web.Request) -> web.Response
         status, slot = await asyncio.to_thread(
             engine.select_controller_slot_profile, req.slot_id, req.profile_id
         )
+        if req.slot_id == 0:
+            await asyncio.to_thread(engine.persist_default_profile, req.profile_id)
     except KeyError as exc:
         return error_response_for(exc, status=404)
     except (ValidationError, ValueError, UnicodeDecodeError) as exc:
@@ -389,6 +393,8 @@ async def _handle_reactive_triggers_post(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
             engine.update_reactive_triggers_config, req.model_dump(exclude_none=True)
         )
+        if isinstance(cfg := status.get("config"), dict):
+            await asyncio.to_thread(engine.persist_pro_feature_config, "reactive_triggers", cfg)
     except (ValidationError, UnsafeTriggerOpcodeError, ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:

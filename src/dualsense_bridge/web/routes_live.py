@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import math
 from typing import Annotated, Any, Literal
 
@@ -333,7 +334,7 @@ async def _handle_haptics(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         req = HapticsRequest.model_validate(await parse_json_object(request))
-        await asyncio.to_thread(
+        updated_h = await asyncio.to_thread(
             engine.configure_haptics,
             crossover_hz=req.crossover_hz,
             haptics_gain=req.haptics_gain,
@@ -343,6 +344,9 @@ async def _handle_haptics(request: web.Request) -> web.Response:
             haptics_mode=req.haptics_mode,
             center_duck_strength=req.center_duck_strength,
             transient_boost=req.transient_boost,
+        )
+        await asyncio.to_thread(
+            engine.persist_pro_feature_config, "haptics", dataclasses.asdict(updated_h)
         )
         result: dict[str, Any] = {"updated": True}
         if req.run_test_burst:
@@ -378,7 +382,10 @@ async def _handle_mic_dsp(request: web.Request) -> web.Response:
             closed_floor_db=req.closed_floor_db,
             boost_db=req.boost_db,
         )
-        await asyncio.to_thread(engine.update_mic_dsp_config, cfg)
+        updated_m = await asyncio.to_thread(engine.update_mic_dsp_config, cfg)
+        await asyncio.to_thread(
+            engine.persist_pro_feature_config, "mic_dsp", dataclasses.asdict(updated_m)
+        )
         result: dict[str, Any] = {"updated": True}
         if req.run_test_signal:
             if req.signal_mode == "speech_plus_rumble":

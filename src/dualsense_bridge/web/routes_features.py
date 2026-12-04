@@ -75,6 +75,7 @@ from dualsense_bridge.web.http_utils import (
 )
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_ENGINE_KEY
+from dualsense_bridge.web.routes_ops import register_ops_routes
 
 
 class ExportRecipeRequest(BaseModel):
@@ -710,3 +711,4 @@ def register_feature_routes(
     app.router.add_get("/api/doctor/export", _handle_doctor_export)
     app.router.add_post("/api/doctor/action", _handle_doctor_action)
     app.router.add_post("/api/easy/games/{game_id}/yield", _handle_easy_game_yield)
+    register_ops_routes(app)

@@ -218,42 +218,39 @@ def _build_engine(
     return DualSenseWorkbenchEngine(transport, explicit_mock=explicit_mock)
 
 
-def _cmd_doctor(as_json: bool, *, as_markdown: bool = False) -> int:
+def _cmd_doctor(as_json: bool, *, as_markdown: bool = False, as_bundle: bool = False) -> int:
     import json
-
     try:
         report = run_diagnostics()
     except Exception as exc:
         err = _scrub_pii(str(exc))
-        if as_json:
+        if as_json or as_bundle:
             doc = {"error": err, "has_errors": True, "error_count": 1, "warning_count": 0}
             _safe_print(json.dumps({**doc, "items": []}, indent=2, ensure_ascii=True))
         else:
             _err(f"ERROR: Doctor failed: {err}")
         return 1
+    if as_bundle:
+        from dualsense_bridge.doctor.diag_logging import format_doctor_support_bundle_json
+        _safe_print(format_doctor_support_bundle_json(report, app_version=__version__))
+        return 1 if report.has_errors else 0
     if as_markdown:
         from dualsense_bridge._cli_runtime import format_doctor_markdown_bundle
-        bundle = format_doctor_markdown_bundle(report, app_version=__version__)
-        _safe_print(str(bundle.get("markdown", "")).rstrip("\n"))
+        _safe_print(str(format_doctor_markdown_bundle(
+            report, app_version=__version__).get("markdown", "")).rstrip("\n"))
         return 1 if report.has_errors else 0
     if as_json:
         _safe_print(json.dumps(report.to_dict(), indent=2, ensure_ascii=True))
         return 1 if report.has_errors else 0
-    _safe_print(
-        f"DualSense Bridge Doctor | Windows Build {report.os_build} | "
-        f"Recommended USB/IP port: {report.recommended_usbip_port}\n{'-' * 78}"
-    )
+    _safe_print(f"DualSense Bridge Doctor | Windows Build {report.os_build} | "
+                f"Recommended USB/IP port: {report.recommended_usbip_port}\n{'-' * 78}")
     for item in report.items:
-        _safe_print(
-            f"[{item.level.upper().ljust(5)}] {_scrub_pii(item.title)} ({item.code})\n"
-            f"        {_scrub_pii(item.summary)}"
-        )
+        _safe_print(f"[{item.level.upper().ljust(5)}] {_scrub_pii(item.title)} ({item.code})\n"
+                    f"        {_scrub_pii(item.summary)}")
         if item.recommendation:
             _safe_print(f"        -> {_scrub_pii(item.recommendation)}")
     _safe_print(f"{'-' * 78}\nWarnings: {report.warning_count} | Errors: {report.error_count}")
     return 1 if report.has_errors else 0
-
-
 def _clean_cli_text(text: str) -> str:
     from dualsense_bridge._cli_runtime import clean_cli_text
     return clean_cli_text(text)
@@ -272,19 +269,16 @@ def _print_probe_audio() -> None:
     try:
         wasapi_render: list[WasapiEndpointDescriptor] | None = enumerate_wasapi_render_endpoints()
     except (OSError, RuntimeError) as exc:
-        msg = _scrub_pii(str(exc))
-        _err(f"WARNING: WASAPI render unavailable ({msg}); falling back to winmm.")
+        _err(f"WARNING: WASAPI render unavailable ({_scrub_pii(str(exc))}); falling back to winmm.")
         wasapi_render = None
     if wasapi_render is not None:
         ds_w = [ep for ep in wasapi_render if ep.is_dualsense]
-        _safe_print(
-            f"DualSense WASAPI Render endpoints (VID/PID verified): {len(ds_w)} "
-            f"(total render: {len(wasapi_render)})"
-        )
+        _safe_print(f"DualSense WASAPI Render endpoints (VID/PID verified): {len(ds_w)} "
+                    f"(total render: {len(wasapi_render)})")
         for ep in ds_w:
-            safe_name = _clean_cli_text(ep.friendly_name or "Unnamed WASAPI Endpoint")
-            safe_inst = _format_safe_wasapi_instance(ep.instance_id)
-            _safe_print(f"  - [wasapi-render] {safe_name} (instance={safe_inst})")
+            nm, inst = _clean_cli_text(ep.friendly_name or "Unnamed WASAPI Endpoint"), (
+                _format_safe_wasapi_instance(ep.instance_id))
+            _safe_print(f"  - [wasapi-render] {nm} (instance={inst})")
     try:
         audio = enumerate_winmm_audio_devices()
     except OSError as exc:
@@ -293,10 +287,8 @@ def _print_probe_audio() -> None:
     ds_a = [aep for aep in audio if aep.is_dualsense]
     _safe_print(f"DualSense Audio endpoints found: {len(ds_a)} (total system audio: {len(audio)})")
     for aep in ds_a:
-        safe_name = _clean_cli_text(aep.name)
-        _safe_print(f"  - [{aep.direction}] #{aep.device_id}: {safe_name} ({aep.channels} ch)")
-
-
+        nm = _clean_cli_text(aep.name)
+        _safe_print(f"  - [{aep.direction}] #{aep.device_id}: {nm} ({aep.channels} ch)")
 def _cmd_probe_hid() -> int:
     try:
         devices = enumerate_dualsense_hid_devices()
@@ -526,9 +518,10 @@ async def _run_serve(
         raise _ServeStartupError(f"Another DualSense Bridge instance is already running ({port})")
     transport = engine = dsx = runner = pw = None
     tb: _TrayBundle = (None, None, set())
-    shutdown_event, wrote_rt = asyncio.Event(), False
-    restore_signals = _rt.install_graceful_shutdown_hooks(
-        asyncio.get_running_loop(), shutdown_event)
+    shutdown_event, wrote_rt, loop = asyncio.Event(), False, asyncio.get_running_loop()
+    from dualsense_bridge.doctor.diag_logging import install_asyncio_exception_handler
+    install_asyncio_exception_handler(loop)
+    restore_signals = _rt.install_graceful_shutdown_hooks(loop, shutdown_event)
     try:
         try:
             transport, engine, dsx, runner = await _setup_serve_runtime(
@@ -569,15 +562,20 @@ def _add_serve_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     p.add_argument("--tray", action="store_true", help="Enable Windows system tray icon and menu")
     p.add_argument("--minimized", action="store_true", help="Start minimized to tray")
     p.add_argument("--dsu-port", type=int, default=0, help="DSU motion UDP port (0=off)")
+    p.add_argument("--debug-log", action="store_true", default=argparse.SUPPRESS,
+                   help="Write DEBUG diagnostic logs to user_data_dir()/logs/bridge.log")
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dualsense-bridge",
         description="MIT DualSense PC Software Adapter, Trigger Lab, Audio/Haptics & DSX Workbench")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--debug-log", action="store_true",
+                        help="Enable DEBUG diagnostic logging into user_data_dir()/logs/bridge.log")
     sub = parser.add_subparsers(dest="command", required=True)
     p_doc = sub.add_parser("doctor", help="Run read-only Windows environment diagnostics")
     p_doc.add_argument("--json", action="store_true", help="Output JSON report")
     p_doc.add_argument("--markdown", action="store_true", help="Output Zero-PII Markdown report")
+    p_doc.add_argument("--bundle", action="store_true", help="Output Zero-PII Support Bundle JSON")
     sub.add_parser("probe-hid", help="List connected Sony DualSense HID and audio endpoints")
     p_trig = sub.add_parser("trigger-test", help="Encode and send a safe trigger preset")
     p_trig.add_argument("--preset", default="heavy_rifle", help="Preset name from TRIGGER_PRESETS")
@@ -607,12 +605,10 @@ def _cmd_sync_catalogs(as_json: bool) -> int:
     if as_json:
         _safe_print(json.dumps(safe_status, indent=2, ensure_ascii=True))
     else:
-        _safe_print(
-            f"Catalogs synced: {safe_status['games_total']} games (+{safe_status['games_user']} "
-            f"custom), {safe_status['mods_total']} mods (+{safe_status['mods_user']} custom).")
+        _safe_print(f"Catalogs synced: {safe_status['games_total']} games "
+                    f"(+{safe_status['games_user']} custom), {safe_status['mods_total']} mods "
+                    f"(+{safe_status['mods_user']} custom).")
     return 0
-
-
 def _report_serve_error(exc: Exception, args: argparse.Namespace) -> tuple[int, str]:
     if isinstance(exc, ModuleNotFoundError):
         pkg = _scrub_pii(exc.name or "required dependency")
@@ -626,9 +622,8 @@ def _report_serve_error(exc: Exception, args: argparse.Namespace) -> tuple[int, 
         code, text = 2, f"ERROR: {msg}"
     elif isinstance(exc, OSError):
         alt, url = _suggest_alt_port(args.port), _format_http_url(args.host, args.port)
-        code, text = 1, (
-            f"ERROR: Could not bind Web UI on {url}: {msg}\n"
-            f"Hint: Port {args.port} may already be in use. Retry with --port {alt}.")
+        code, text = 1, (f"ERROR: Could not bind Web UI on {url}: {msg}\n"
+                         f"Hint: Port {args.port} may already be in use. Retry with --port {alt}.")
     else:
         code, text = 1, f"ERROR: DualSense Bridge failed to start: {msg}"
     _err(text)
@@ -641,10 +636,12 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     dsu_port, exit_code, err_msg = getattr(args, "dsu_port", 0), 0, ""
     try:
         _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port)
-        _get_asyncio().run(_run_serve(
-            host=args.host, port=args.port, udp_port=args.udp_port, prefer_mock=prefer_mock,
-            wire_mode=args.wire_mode, open_browser=open_browser, dsu_port=dsu_port,
-            enable_tray=enable_tray))
+        from dualsense_bridge.doctor.diag_logging import diagnostic_logging_session
+        with diagnostic_logging_session(debug_log=bool(getattr(args, "debug_log", False))):
+            _get_asyncio().run(_run_serve(
+                host=args.host, port=args.port, udp_port=args.udp_port, prefer_mock=prefer_mock,
+                wire_mode=args.wire_mode, open_browser=open_browser, dsu_port=dsu_port,
+                enable_tray=enable_tray))
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
@@ -672,7 +669,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "serve":
             return _run_serve_cli(args, pause_on_error=double_clicked)
         if args.command == "doctor":
-            return _cmd_doctor(as_json=bool(args.json), as_markdown=bool(args.markdown))
+            return _cmd_doctor(as_json=bool(args.json), as_markdown=bool(args.markdown),
+                               as_bundle=bool(getattr(args, "bundle", False)))
         if args.command == "probe-hid":
             return _cmd_probe_hid()
         if args.command == "trigger-test":

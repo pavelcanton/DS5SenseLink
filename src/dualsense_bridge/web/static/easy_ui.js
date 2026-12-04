@@ -653,29 +653,41 @@
   }
 
   async function applyRecipeCode(code, btn) {
-    if (!code || !code.startsWith("DSB1:")) { notify("Рецепт должен начинаться с префикса DSB1:", "warn"); return; }
+    if (!code || !/^DSB[12]:/.test(code)) { notify("Рецепт должен начинаться с префикса DSB1: или DSB2:", "warn"); return; }
     if (btn) btn.disabled = true;
     try {
       await api().apiJson("/api/profiles/import-recipe", "POST", { code, apply_now: true });
-      notify("Рецепт DSB1 успешно применён!");
+      notify(`Рецепт ${code.slice(0, 4)} успешно применён!`);
       const b = $("easy-hash-recipe-banner"); if (b) b.classList.add("hidden");
     } catch (err) { notify(errMsg(err), "error"); } finally { if (btn) btn.disabled = false; }
   }
 
   function checkRecipeHash() {
-    const m = String(window.location.hash || "").match(/^#recipe=(DSB1:[A-Za-z0-9_-]{8,2048})$/);
+    const m = String(window.location.hash || "").match(/^#recipe=(DSB[12]:[A-Za-z0-9_-]{8,2048})$/);
     const banner = $("easy-hash-recipe-banner");
     if (!m || !banner) return;
     state.pendingHashRecipe = m[1]; banner.classList.remove("hidden");
   }
 
   function buildHelpDrawer() {
+    const bundleBtn = el("button", { id: "easy-btn-support-bundle", type: "button", className: "btn btn-secondary btn-xs", textContent: "📦 Скачать пакет диагностики" });
+    bundleBtn.addEventListener("click", async () => {
+      bundleBtn.disabled = true;
+      try {
+        const res = await api().apiJson("/api/doctor/bundle");
+        const url = URL.createObjectURL(new Blob([JSON.stringify(res || {}, null, 2)], { type: "application/json" }));
+        const link = el("a", { href: url, download: "dualsense-support-bundle.json", className: "hidden" });
+        document.body.append(link);
+        try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+        notify("Пакет диагностики dualsense-support-bundle.json (Zero-PII) сохранён.");
+      } catch (err) { notify(errMsg(err), "error"); } finally { bundleBtn.disabled = false; }
+    });
     const autoThemeBtn = el("button", { id: "easy-btn-theme-auto", type: "button", className: "btn btn-ghost btn-xs", textContent: "🌓 Тема: Авто (ОС)" });
     autoThemeBtn.addEventListener("click", () => { setTheme("auto", true); notify("Включена автоматическая тема по настройкам Windows."); });
     const closeBtn = el("button", { id: "easy-btn-help-close", type: "button", className: "btn btn-secondary btn-xs", textContent: "Скрыть справку" });
     closeBtn.addEventListener("click", () => closeEasyDrawer("easy-help-drawer", "easy-btn-help"));
     return el("section", { id: "easy-help-drawer", className: "easy-card hidden", "aria-label": "Справка и словарь терминов" }, [
-      el("div", { className: "easy-card-head" }, [el("h2", { textContent: "❓ Простая справка DualSense Bridge" }), el("div", { className: "header-actions" }, [autoThemeBtn, closeBtn])]),
+      el("div", { className: "easy-card-head" }, [el("h2", { textContent: "❓ Простая справка DualSense Bridge" }), el("div", { className: "header-actions" }, [bundleBtn, autoThemeBtn, closeBtn])]),
       el("div", { className: "easy-help-grid" }, HELP_ITEMS.map(([q, a]) => el("article", { className: "easy-help-item" }, [el("strong", { textContent: q }), el("p", { textContent: a })]))),
     ]);
   }
