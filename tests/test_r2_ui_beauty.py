@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import pathlib
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from collections.abc import Iterator
@@ -171,49 +173,54 @@ def _find_free_port() -> int:
 def _live_mock_server() -> Iterator[str]:
     port = _find_free_port()
     base_url = f"http://127.0.0.1:{port}"
-    proc = subprocess.Popen(  # noqa: S603
-        [
-            sys.executable,
-            str(REPO_ROOT / "run.py"),
-            "serve",
-            "--mock",
-            "--no-browser",
-            "--port",
-            str(port),
-            "--udp-port",
-            "0",
-            "--dsu-port",
-            "0",
-        ],
-        cwd=str(REPO_ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        deadline = time.monotonic() + 18.0
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                out, err = proc.communicate(timeout=2)
-                raise RuntimeError(f"Mock server exited ({proc.returncode}): {out}\n{err}")
-            try:
-                with urllib.request.urlopen(  # noqa: S310
-                    f"{base_url}/api/state", timeout=1.0
-                ) as resp:
-                    if resp.status == 200:
-                        break
-            except Exception:
-                time.sleep(0.15)
-        else:
-            raise RuntimeError("Mock server did not become ready within 18s")
-        yield base_url
-    finally:
-        proc.terminate()
+    with tempfile.TemporaryDirectory(
+        prefix="dualsense_r2_ui_", ignore_cleanup_errors=True
+    ) as tmp_data:
+        env = {**os.environ, "DUALSENSE_DATA_DIR": tmp_data}
+        proc = subprocess.Popen(  # noqa: S603
+            [
+                sys.executable,
+                str(REPO_ROOT / "run.py"),
+                "serve",
+                "--mock",
+                "--no-browser",
+                "--port",
+                str(port),
+                "--udp-port",
+                "0",
+                "--dsu-port",
+                "0",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
         try:
-            proc.wait(timeout=6)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=4)
+            deadline = time.monotonic() + 18.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    raise RuntimeError(f"Mock server exited ({proc.returncode}): {out}\n{err}")
+                try:
+                    with urllib.request.urlopen(  # noqa: S310
+                        f"{base_url}/api/state", timeout=1.0
+                    ) as resp:
+                        if resp.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.15)
+            else:
+                raise RuntimeError("Mock server did not become ready within 18s")
+            yield base_url
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=4)
 
 
 # ---------------------------------------------------------------------------

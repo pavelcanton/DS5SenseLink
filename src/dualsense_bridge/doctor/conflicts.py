@@ -233,7 +233,13 @@ def _load_native_usb_steam_games() -> dict[int, tuple[str, str]]:
 
 
 def _read_quoted_vdf_token(text: str, pos: int) -> tuple[str, int]:
-    pos += 1
+    start = pos + 1
+    q = text.find('"', start)
+    if q >= 0:
+        chunk = text[start:q]
+        if "\\" not in chunk:
+            return chunk, q + 1
+    pos = start
     out: list[str] = []
     n = len(text)
     first_nl: tuple[int, int] | None = None

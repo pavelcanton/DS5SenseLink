@@ -6,11 +6,14 @@ import contextlib
 import json
 import os
 import pathlib
+import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar, cast
 
 from dualsense_bridge.core._runtime._fs_guard import (
+    _is_unc_or_device_path,
+    _stat_is_symlink_or_reparse,
     atomic_write_text,
     has_symlink_or_mount_ancestor,
     is_symlink_or_reparse,
@@ -388,6 +391,22 @@ def validate_safe_scan_dir(raw: str | pathlib.Path) -> pathlib.Path:
     return resolved
 
 
+def _entry_is_symlink_or_reparse(
+    entry: os.DirEntry[str],
+    child: pathlib.Path,
+    is_sym: Callable[[pathlib.Path], bool],
+) -> bool:
+    if is_sym is not is_symlink_or_reparse:
+        return is_sym(child)
+    if _is_unc_or_device_path(child):
+        return True
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return True
+    return _stat_is_symlink_or_reparse(st)
+
+
 def _list_safe_child_dirs(
     cur: pathlib.Path, segment: str, *, limit: int | None = None
 ) -> list[pathlib.Path]:
@@ -402,7 +421,9 @@ def _list_safe_child_dirs(
                 if segment != "*" and entry.name.lower() != seg_low:
                     continue
                 child = pathlib.Path(entry.path)
-                if entry.is_dir(follow_symlinks=False) and not is_sym(child):
+                if entry.is_dir(follow_symlinks=False) and not _entry_is_symlink_or_reparse(
+                    entry, child, is_sym
+                ):
                     out.append(child)
     except OSError:
         return []
@@ -441,7 +462,9 @@ def _find_all_safe_exes_in_dir(
                 if entry.name.lower() not in wanted_lower:
                     continue
                 child = pathlib.Path(entry.path)
-                if entry.is_file(follow_symlinks=False) and not is_sym(child):
+                if entry.is_file(follow_symlinks=False) and not _entry_is_symlink_or_reparse(
+                    entry, child, is_sym
+                ):
                     hits.append(child)
     except OSError:
         return []
@@ -469,7 +492,9 @@ def _list_safe_dir_files(
                 if not low.startswith(pref_low) or not low.endswith(suf_low):
                     continue
                 child = pathlib.Path(entry.path)
-                if entry.is_file(follow_symlinks=False) and not is_sym(child):
+                if entry.is_file(follow_symlinks=False) and not _entry_is_symlink_or_reparse(
+                    entry, child, is_sym
+                ):
                     out.append(child)
     except OSError:
         return []
@@ -692,7 +717,8 @@ class _DirScanCache:
         cached = self._cache.get(cur)
         if cached is not None:
             return cached
-        if self.remaining <= 0 or is_symlink_or_reparse(cur):
+        is_sym = _scanner_hook("is_symlink_or_reparse", is_symlink_or_reparse)
+        if self.remaining <= 0 or is_sym(cur):
             return [], []
         self.remaining -= 1
         files: list[pathlib.Path] = []
@@ -703,16 +729,21 @@ class _DirScanCache:
         except OSError:
             self._cache[cur] = (files, dirs)
             return files, dirs
+        use_fast_stat = is_sym is is_symlink_or_reparse
         for entry in entries:
             child = pathlib.Path(entry.path)
             try:
-                is_file = entry.is_file(follow_symlinks=False)
-                is_dir = not is_file and entry.is_dir(follow_symlinks=False)
+                st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if is_file and not is_symlink_or_reparse(child):
+            if use_fast_stat:
+                if _is_unc_or_device_path(child) or _stat_is_symlink_or_reparse(st):
+                    continue
+            elif is_sym(child):
+                continue
+            if stat.S_ISREG(st.st_mode):
                 files.append(child)
-            elif is_dir and not is_symlink_or_reparse(child):
+            elif stat.S_ISDIR(st.st_mode):
                 dirs.append(child)
         self._cache[cur] = (files, dirs)
         return files, dirs

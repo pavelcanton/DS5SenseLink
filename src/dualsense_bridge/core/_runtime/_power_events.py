@@ -171,21 +171,35 @@ class _ActivePowerReg:
             with self.lock:
                 if rc == 0:
                     was_pinned = self.pinned
-                    self.active = False
-                    self.pinned = False
+                    self.active = self.pinned = False
                     self.dll = self.handle = self.cb = self.params = None
                     if was_pinned:
-                        with _PIN_LOCK:
-                            _PINNED_POWER_REGS[:] = [
-                                it for it in _PINNED_POWER_REGS
-                                if it != (dll, handle, cb, params)
-                            ]
+                        _unpin_power_reg((dll, handle, cb, params))
                     return True
                 if self.active and not self.pinned:
                     self.pinned = True
-                    with _PIN_LOCK:
-                        _PINNED_POWER_REGS.append((dll, handle, cb, params))
+                    _pin_power_reg((dll, handle, cb, params))
                 return False
+
+
+def _unpin_power_reg(entry: tuple[Any, Any, Any, Any]) -> None:
+    with _PIN_LOCK:
+        _PINNED_POWER_REGS[:] = [it for it in _PINNED_POWER_REGS if it != entry]
+
+
+def _pin_power_reg(entry: tuple[Any, Any, Any, Any]) -> None:
+    with _PIN_LOCK:
+        _PINNED_POWER_REGS.append(entry)
+
+
+def _resolve_suspend_pause_reason(pol: Any, fw2: Any) -> str:
+    if pol is not None and getattr(pol, "manual_pause", False):
+        return "manual_pause"
+    if pol is not None and getattr(pol, "yield_active", False):
+        return str(getattr(pol, "yield_reason", "") or "native_usb_yield")
+    if fw2 is not None and getattr(fw2, "dock_sleep_active", False):
+        return "dock_sleep"
+    return "system_suspend"
 
 
 def _finalize_power_reg(reg: _ActivePowerReg) -> None:
@@ -405,18 +419,7 @@ def apply_engine_suspend(engine: Any) -> None:
         with contextlib.suppress(Exception):
             st = lh.get_status()
             if st.running and not st.paused:
-                is_yield = bool(pol is not None and getattr(pol, "yield_active", False))
-                is_manual = bool(pol is not None and getattr(pol, "manual_pause", False))
-                is_dock = bool(fw2 is not None and getattr(fw2, "dock_sleep_active", False))
-                if is_manual:
-                    lh.set_paused(True, reason="manual_pause")
-                elif is_yield:
-                    reason = str(getattr(pol, "yield_reason", "") or "native_usb_yield")
-                    lh.set_paused(True, reason=reason)
-                elif is_dock:
-                    lh.set_paused(True, reason="dock_sleep")
-                else:
-                    lh.set_paused(True, reason="system_suspend")
+                lh.set_paused(True, reason=_resolve_suspend_pause_reason(pol, fw2))
     disarm_fn = getattr(engine, "disarm_for_suspend", None)
     if callable(disarm_fn):
         with contextlib.suppress(OSError, RuntimeError):

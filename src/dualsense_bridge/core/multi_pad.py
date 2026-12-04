@@ -402,6 +402,18 @@ class MultiControllerHub:
             sent_pid, sent_leds = cur_pid, cmd.player_leds
         with self._lock:
             return self._commit_open_locked(sid, eff, epoch, token, tx=tx, leds=sent_leds)
+    def _record_open_failure_locked(
+        self, sid: int, dev: DeviceInfo, epoch: int, token: int, err: str
+    ) -> None:
+        s, paths, cur = self._slots[sid], self._synced_paths, self._opening.get(sid)
+        pk = _path_key(dev.path)
+        if cur is None or cur[2] != token:
+            return
+        if (paths is not None and pk not in paths) or self._is_primary_path_locked(pk):
+            self._reset_unopened_locked(sid, dev, epoch, token)
+        elif self._epoch == epoch and _same_unopened(s, dev.path):
+            s.reset_secondary(clear_device=False)
+            s.last_error = err
     def _open_slot(self, sid: int, dev: DeviceInfo, epoch: int, token: int) -> None:
         tx: ControllerTransport | None = None
         eff_dev, handled = dev, False
@@ -422,16 +434,7 @@ class MultiControllerHub:
             err = _scrub_dev(exc, eff_dev)
             logger.warning("Secondary slot %d open/init failed: %s", sid, err)
             with self._lock:
-                s, paths, cur = self._slots[sid], self._synced_paths, self._opening.get(sid)
-                pk = _path_key(dev.path)
-                owned = cur is not None and cur[2] == token
-                if not owned:
-                    pass
-                elif (paths is not None and pk not in paths) or self._is_primary_path_locked(pk):
-                    self._reset_unopened_locked(sid, dev, epoch, token)
-                elif self._epoch == epoch and _same_unopened(s, dev.path):
-                    s.reset_secondary(clear_device=False)
-                    s.last_error = err
+                self._record_open_failure_locked(sid, dev, epoch, token, err)
         finally:
             try:
                 if tx is not None:

@@ -758,19 +758,14 @@ def _prevalidate_dsx_json_text(raw_bytes: bytes) -> str:
     if len(raw_bytes) > MAX_UDP_PACKET_BYTES:
         raise ValueError("Packet exceeds 64 KiB safety cap")
     text = raw_bytes.decode("utf-8")
-    in_string = False
-    escaped = False
-    depth = 0
-    started = False
-    for ch in text:
-        if not started:
-            if ch in (" ", "\t", "\r", "\n"):
-                continue
-            if ch != "{":
-                raise ValueError("DSX JSON root must be an object")
-            started = True
-            depth = 1
-            continue
+    stripped = text.lstrip(" \t\r\n")
+    if not stripped:
+        raise ValueError("Empty DSX JSON packet")
+    if stripped[0] != "{":
+        raise ValueError("DSX JSON root must be an object")
+    in_string = escaped = False
+    depth = 1
+    for ch in stripped[1:]:
         if in_string:
             if escaped:
                 escaped = False
@@ -781,18 +776,18 @@ def _prevalidate_dsx_json_text(raw_bytes: bytes) -> str:
             continue
         if ch == '"':
             in_string = True
-        elif ch in ("{", "["):
+            continue
+        if ch in ("{", "["):
             depth += 1
             if depth > _MAX_DSX_JSON_DEPTH:
                 raise ValueError(
                     f"DSX JSON nesting depth exceeds maximum of {_MAX_DSX_JSON_DEPTH}"
                 )
-        elif ch in ("}", "]"):
+            continue
+        if ch in ("}", "]"):
             depth -= 1
             if depth < 0:
                 raise ValueError("Malformed DSX JSON structure")
-    if not started:
-        raise ValueError("Empty DSX JSON packet")
     return text
 
 

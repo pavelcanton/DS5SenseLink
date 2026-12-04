@@ -643,6 +643,11 @@ class DsuMotionServer:
             raise ValueError(f"DSU server bound to forbidden port {DSU_FORBIDDEN_PORT}")
         return transport, proto, b_host, b_port, closed_evt, closed_sync_evt
 
+    def _clear_bound_if_gen(self, expected_gen: int) -> None:
+        with self._state_lock:
+            if self._lifecycle_gen == expected_gen:
+                self._bound_host = self._bound_port = None
+
     async def start(self) -> int:
         """Bind UDP socket and begin serving CemuHook/DSU requests."""
         async with self._get_lifecycle_lock():
@@ -666,9 +671,7 @@ class DsuMotionServer:
                         stale_tx, stale_loop, loop, stale_evt, stale_sync_evt
                     )
                 finally:
-                    with self._state_lock:
-                        if self._lifecycle_gen == my_gen:
-                            self._bound_host = self._bound_port = None
+                    self._clear_bound_if_gen(my_gen)
             with self._state_lock:
                 if self._lifecycle_gen != my_gen:
                     return 0

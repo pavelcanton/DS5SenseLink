@@ -858,7 +858,9 @@ def run_smoke_tests(exe_path: pathlib.Path, *, require_repo_root: bool = True) -
     if not validated_exe.is_file():
         raise FileNotFoundError(f"Executable not found: {_display_path(validated_exe)}")
     expected_version = _read_expected_version()
-    with tempfile.TemporaryDirectory(prefix="dualsense_exe_smoke_") as tmp_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="dualsense_exe_smoke_", ignore_cleanup_errors=True
+    ) as tmp_dir:
         env = _isolated_smoke_env(pathlib.Path(tmp_dir))
         print(f"[smoke] Testing CLI subcommands on {_display_path(validated_exe)}...", flush=True)
         _verify_cli_subcommands(validated_exe, env, expected_version)
