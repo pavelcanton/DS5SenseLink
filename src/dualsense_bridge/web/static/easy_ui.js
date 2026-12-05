@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.2 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
+/* DS5SenseLink v0.8.0 — Honest No-Mock Startup, Simple/Pro Switcher, Dongle Probe & Beginner Help (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -460,7 +460,7 @@
   }
   function buildHeroCard() {
     const snapOrEmpty = () => (api().getLastSnapshot && api().getLastSnapshot()) || { connected: false, is_mock: state.isMock, input: {}, output: {}, arbitration: {} };
-    const demoBtn = el("button", { id: "easy-btn-demo-mock", type: "button", className: "btn btn-secondary btn-xs", textContent: "🧪 Попробовать без геймпада (Demo)" });
+    const demoBtn = el("button", { id: "easy-btn-demo-mock", type: "button", className: "btn btn-secondary btn-xs", textContent: "🧪 Попробовать без геймпада (Демо)" });
     demoBtn.addEventListener("click", safeBtn(demoBtn, async () => { await setMockModeUnified(true, "simple");
       renderHeroFromSnapshot(snapOrEmpty());
     }));

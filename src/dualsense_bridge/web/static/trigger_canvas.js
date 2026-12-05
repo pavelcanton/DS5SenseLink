@@ -1,4 +1,4 @@
-/* DualSense Bridge — Interactive 10-Zone Trigger Canvas, A/B Split Comparator & DSB1: Recipe Bar (CSP-safe) */
+/* DS5SenseLink v0.8.0 — Interactive 10-Zone Trigger Canvas, A/B Split Comparator & DSB1/DSB2 Recipe Bar (CSP-safe) */
 "use strict";
 
 (function () {
@@ -335,8 +335,8 @@
   }
 
   function buildPainterCard() {
-    const sideSel = makeSelect("painter-side", [["right", "Right (R2)"], ["left", "Left (L2)"]], "Сторона редактора кривой");
-    const modeSel = makeSelect("painter-mode", [["feedback", "0x21 Feedback (Zones)"], ["vibration", "0x26 Vibration (Zones)"]], "Режим зон");
+    const sideSel = makeSelect("painter-side", [["right", "Правый (R2)"], ["left", "Левый (L2)"]], "Сторона редактора кривой");
+    const modeSel = makeSelect("painter-mode", [["feedback", "0x21 Упор (10 зон)"], ["vibration", "0x26 Вибрация (10 зон)"]], "Режим зон");
     const canvas = el("canvas", {
       id: "painter-canvas", className: "painter-canvas", width: String(LOGICAL_W), height: String(LOGICAL_H),
       tabindex: "0", role: "application", "aria-describedby": "painter-status",
@@ -497,7 +497,9 @@
       const prev = sel.value;
       sel.replaceChildren();
       keys.forEach((k) => {
-        sel.append(el("option", { value: k, textContent: `${k} (${presets[k].mode})` }));
+        const lbl = window.DSB_RU && typeof window.DSB_RU.formatPresetLabel === "function"
+          ? window.DSB_RU.formatPresetLabel(k, presets[k].mode) : `${k} (${presets[k].mode})`;
+        sel.append(el("option", { value: k, textContent: lbl }));
       });
       if (prev && keys.includes(prev)) sel.value = prev;
       else if (keys.length > idx) sel.value = keys[idx];
@@ -509,9 +511,10 @@
     const sel = $("recipe-export-source");
     if (!sel) return;
     const prev = sel.value;
-    sel.replaceChildren(el("option", { value: "__inline__", textContent: "Текущие триггеры (Inline)" }));
+    sel.replaceChildren(el("option", { value: "__inline__", textContent: "Текущие курки" }));
     cachedProfiles.forEach((p) => {
-      sel.append(el("option", { value: p.id, textContent: `Профиль: ${p.name} (${p.id})` }));
+      const pName = window.DSB_RU && typeof window.DSB_RU.formatProfileName === "function" ? window.DSB_RU.formatProfileName(p) : p.name;
+      sel.append(el("option", { value: p.id, textContent: `Профиль: ${pName} (${p.id})` }));
     });
     if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
   }
@@ -572,7 +575,7 @@
       }
     }));
 
-    const srcSel = makeSelect("recipe-export-source", [["__inline__", "Текущие триггеры (Inline)"]], "Источник экспорта рецепта");
+    const srcSel = makeSelect("recipe-export-source", [["__inline__", "Текущие курки"]], "Источник экспорта рецепта");
     const codeBox = el("textarea", {
       id: "recipe-code-input",
       className: "code-out recipe-box",
@@ -589,8 +592,8 @@
     const btnCopy = el("button", { id: "btn-recipe-copy", type: "button", className: "btn btn-secondary btn-xs", textContent: "Копировать" });
     const btnDecode = el("button", { id: "btn-recipe-decode", type: "button", className: "btn btn-secondary btn-xs", textContent: "Проверить код" });
     const btnApplyRec = el("button", { id: "btn-recipe-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить рецепт" });
-    const btnSaveRec = el("button", { id: "btn-recipe-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить профиль" });
-    const btnLabSave = el("button", { id: "btn-lab-save-profile", type: "button", className: "btn btn-secondary btn-xs", textContent: "Сохранить как профиль" });
+    const btnSaveRec = el("button", { id: "btn-recipe-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Импортировать в профиль" });
+    const btnLabSave = el("button", { id: "btn-lab-save-profile", type: "button", className: "btn btn-secondary btn-xs", textContent: "Сохранить текущие курки" });
 
     btnExport.addEventListener("click", window.DSB.safeButtonAction(btnExport, async () => {
       const choice = srcSel.value;
@@ -693,14 +696,14 @@
         el("h2", { textContent: "A/B Сравнение (L2 vs R2) и Обмен DSB1:" }),
         lenBadge,
       ]),
-      el("h3", { textContent: "A/B Split Comparator" }),
+      el("h3", { textContent: "Сравнение двух пресетов (A/B)" }),
       el("div", { className: "form-grid" }, [
         el("label", {}, [document.createTextNode("Пресет A → L2"), selA]),
         el("label", {}, [document.createTextNode("Пресет B → R2"), selB]),
       ]),
       el("div", { className: "btn-row wrap" }, [btnAbApply, btnAbSwap]),
       el("hr", { className: "divider" }),
-      el("h3", { textContent: "DSB1: Shareable Trigger & Profile Recipes" }),
+      el("h3", { textContent: "DSB1/DSB2: Обмен кодами курков и профилей" }),
       el("div", { className: "form-grid" }, [
         el("label", { className: "field-wide" }, [document.createTextNode("Источник экспорта"), srcSel]),
       ]),

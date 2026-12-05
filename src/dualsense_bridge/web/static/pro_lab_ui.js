@@ -1,12 +1,12 @@
-/* DualSense Bridge — FW3 Pro Lab UI: T3 Multi-Pad, F7 Process Loopback, T2 DSP, T4 Detents, F8 Wiretap (Strict CSP) */
+/* DS5SenseLink v0.8.0 — FW3 Pro Lab UI: T3 Multi-Pad, F7 Process Loopback, T2 DSP, T4 Detents, F8 Wiretap (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
   const SLOT_DEFAULT_LEDS = [0x04, 0x0a, 0x15, 0x1b];
-  const T2_MODES = [["standard", "Стандартный LPF"], ["transient_center_duck", "T2: Транзиенты + Center-Duck (Win10-friendly)"]];
+  const T2_MODES = [["standard", "Стандартный ФНЧ"], ["transient_center_duck", "T2: Удары + подавление диалогов (Win10/11)"]];
   const DETENT_PRESETS = [["96,176", "Двойной (96, 176)"], ["128", "Одиночный (128)"], ["64,128,192", "Тройной (64, 128, 192)"]];
-  const WT_CHANNELS = [["all", "Все каналы"], ["arbitration", "Арбитраж"], ["hid_diff", "HID Diff"], ["dsx_packet", "DSX UDP"]];
-  const WT_CH_LABELS = { arbitration: "Арбитраж", hid_diff: "HID Diff", dsx_packet: "DSX UDP" };
+  const WT_CHANNELS = [["all", "Все каналы"], ["arbitration", "Арбитраж"], ["hid_diff", "Изменения HID"], ["dsx_packet", "DSX UDP"]];
+  const WT_CH_LABELS = { arbitration: "Арбитраж", hid_diff: "Изменения HID", dsx_packet: "DSX UDP" };
   const WT_VALID_CH = new Set(["arbitration", "hid_diff", "dsx_packet"]);
   const WT_EVENTS_URL = "/api/wiretap/events", WT_COOLDOWN_MS = 250, WT_MAX_BACKOFF_MS = 10000, MAX_DIFF_BADGES = 12;
   const BT_WARN_FALLBACK = "Несколько Bluetooth DualSense делят полосу BT 0x32 (3 кГц): возможны задержки и потери пакетов. Предпочитайте USB-C или оставьте BT-хаптику на P1.";
@@ -81,8 +81,9 @@
     const prev = sel.value; sel.replaceChildren();
     list.forEach((p) => {
       const id = typeof p === "string" ? p : String((p && p.id) || "");
-      if (id) sel.append(el("option", { value: id, textContent: (typeof p === "object" && p && p.name) ? `${p.name} (${id})` : id }));
-    }); if (!sel.options.length) ensureOption(sel, "default", "По умолчанию (default)");
+      const pName = typeof p === "object" && p && window.DSB_RU && typeof window.DSB_RU.formatProfileName === "function" ? window.DSB_RU.formatProfileName(p) : (p && p.name);
+      if (id) sel.append(el("option", { value: id, textContent: pName ? `${pName} (${id})` : id }));
+    }); if (!sel.options.length) ensureOption(sel, "default", "Сбалансированный (default)");
     const curSlot = slotObj((mpGuard.last && Array.isArray(mpGuard.last.slots)) ? mpGuard.last.slots : [], mpActiveSlot);
     const targetVal = mpGuard.dirty && prev ? prev : ((curSlot && curSlot.profile_id) || prev || "default"); ensureOption(sel, targetVal, targetVal);
     sel.value = targetVal;
@@ -108,7 +109,8 @@
       window.DSB.setText(ui.modeEl, formatSlotMode(slot)); window.DSB.setText(ui.batEl, formatSlotBattery(slot));
       const mask = intOr(slot && slot.player_led_mask, SLOT_DEFAULT_LEDS[idx]);
       ui.dots.forEach((dot, b) => window.DSB.setAttr(dot, "data-on", (mask & (1 << b)) ? "true" : "false"));
-      window.DSB.setText(ui.profEl, `Профиль: ${(slot && slot.profile_id) || "default"}`);
+      const pId = (slot && slot.profile_id) || "default";
+      window.DSB.setText(ui.profEl, `Профиль: ${window.DSB_RU && window.DSB_RU.formatProfileName ? window.DSB_RU.formatProfileName({ id: pId, name: pId }) : pId}`);
       const errTxt = slot && typeof slot.last_error === "string" ? slot.last_error.trim() : "";
       window.DSB.setText(ui.errEl, errTxt); ui.errEl.classList.toggle("hidden", !errTxt);
     }); if (!forceSync && (mpGuard.dirty || mpGuard.inFlight > 0)) return;
@@ -117,7 +119,7 @@
   }
   function buildMultiPadCard() { mpSlotNodes = [];
     const btnScan = el("button", { id: "btn-fw3-mp-scan", type: "button", className: "btn btn-secondary btn-xs", textContent: "Обновить слоты" });
-    const selProfile = makeSelect("fw3-mp-profile", [["default", "По умолчанию (default)"]]);
+    const selProfile = makeSelect("fw3-mp-profile", [["default", "Сбалансированный (default)"]]);
     const btnApplyProf = el("button", { id: "btn-fw3-mp-apply-profile", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить профиль" });
     selProfile.addEventListener("blur", () => { if (pendingProfiles) { const p = pendingProfiles; pendingProfiles = null; populateProfileOptions(p); } });
     const slotGrid = el("div", { className: "fw3-slot-grid", role: "group", "aria-label": "Слоты контроллеров P1–P4" });
@@ -167,8 +169,8 @@
     if (document.activeElement === sel) { pendingProcState = { procs: plLastProcesses, preferredPid, preferredExe }; return; }
     pendingProcState = null;
     const prev = sel.value, prevOpt = Array.from(sel.options).find((o) => o.value === prev);
-    const prevLbl = (prevOpt && prevOpt.textContent) || (prev ? `Процесс (PID ${prev})` : "Вся система (System Loopback)");
-    sel.replaceChildren(el("option", { value: "", textContent: "Вся система (System Loopback)" }));
+    const prevLbl = (prevOpt && prevOpt.textContent) || (prev ? `Процесс (PID ${prev})` : "Вся система (системный звук)");
+    sel.replaceChildren(el("option", { value: "", textContent: "Вся система (системный звук)" }));
     plLastProcesses.forEach((p) => {
       if (p && isValidNum(p.pid)) {
         const pid = Math.round(Number(p.pid));
@@ -204,11 +206,11 @@
     const isExclude = st.mode === "exclude_tree" || st.include_tree === false;
     const baseText = pid !== null
       ? `Источник: ${st.target_exe || "Процесс"} (PID ${pid})${isExclude ? " · исключая дерево процесса" : " · только дерево процесса"}${st.auto_follow_active ? " · Auto-Follow" : ""}`
-      : `Источник: Вся система (System Loopback)${st.auto_follow ? " · Auto-Follow ожидание" : ""}`;
+      : `Источник: Вся система (системный звук)${st.auto_follow ? " · авто-захват (ожидание)" : ""}`;
     window.DSB.setText($("fw3-pl-status"), st.last_error ? `${baseText} · ${st.last_error}` : baseText);
     if (!forceSync && (plGuard.dirty || plGuard.inFlight > 0)) return;
     const activeEl = forceSync ? null : document.activeElement;
-    syncFieldValue("fw3-pl-proc", pid !== null ? String(pid) : "", null, activeEl, pid !== null ? `${st.target_exe || "Процесс"} (PID ${pid})` : "Вся система (System Loopback)");
+    syncFieldValue("fw3-pl-proc", pid !== null ? String(pid) : "", null, activeEl, pid !== null ? `${st.target_exe || "Процесс"} (PID ${pid})` : "Вся система (системный звук)");
     syncCheckbox("fw3-pl-tree", !isExclude, activeEl);
     syncCheckbox("fw3-pl-autofollow", st.auto_follow === true, activeEl);
   }
@@ -233,7 +235,7 @@
   }
   function buildProcAndT2Card() {
     const initTip = "Определение поддержки Windows 11 Build 20348+…";
-    const selProc = makeSelect("fw3-pl-proc", [["", "Вся система (System Loopback)"]], { "aria-describedby": "fw3-pl-hint", title: initTip });
+    const selProc = makeSelect("fw3-pl-proc", [["", "Вся система (системный звук)"]], { "aria-describedby": "fw3-pl-hint", title: initTip });
     selProc.disabled = true;
     selProc.addEventListener("blur", () => { if (pendingProcState) { const s = pendingProcState; pendingProcState = null; populateProcessOptions(s.procs, s.preferredPid, s.preferredExe); } });
     const chkTree = el("input", { id: "fw3-pl-tree", type: "checkbox", title: initTip, "aria-describedby": "fw3-pl-hint" });
@@ -247,8 +249,8 @@
     const btnT2Save = el("button", { id: "btn-fw3-t2-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить DSP T2" });
     const t2Grid = el("div", { className: "form-grid" }, [
       el("label", { for: "fw3-t2-mode", className: "field-wide" }, [document.createTextNode("Режим обработки аудио-хаптики"), selT2]),
-      makeSlider("fw3-t2-duck", "lbl-fw3-t2-duck", "Center-Duck (подавление диалогов)", 0, 1, 0.65, "0.05"),
-      makeSlider("fw3-t2-boost", "lbl-fw3-t2-boost", "Transient Boost (акцент ударов)", 0, 2, 0.5, "0.05"),
+      makeSlider("fw3-t2-duck", "lbl-fw3-t2-duck", "Подавление диалогов (Center-Duck)", 0, 1, 0.65, "0.05"),
+      makeSlider("fw3-t2-boost", "lbl-fw3-t2-boost", "Акцент ударов (Transient Boost)", 0, 2, 0.5, "0.05"),
     ]);
     wireDirty([selProc, chkTree, chkAuto], plGuard);
     wireDirty([selT2, t2Grid.querySelector("#fw3-t2-duck"), t2Grid.querySelector("#fw3-t2-boost")], t2Guard);
@@ -285,8 +287,8 @@
         el("label", { for: "fw3-pl-autofollow", className: "checkbox-row field-wide" }, [chkAuto, el("span", { textContent: "Авто-захват активной игры (F7 Game-Follow)" })]),
       ]),
       el("div", { className: "btn-row wrap" }, [btnRefresh, btnApplyPl]),
-      el("p", { id: "fw3-pl-status", className: "fw3-inline-status", role: "status", "aria-live": "polite", textContent: "Источник: Вся система (System Loopback)" }),
-      el("hr", { className: "divider" }), el("h3", { textContent: "T2: Транзиенты и Center-Duck DSP" }), t2Grid, el("div", { className: "btn-row wrap" }, [btnT2Save]),
+      el("p", { id: "fw3-pl-status", className: "fw3-inline-status", role: "status", "aria-live": "polite", textContent: "Источник: Вся система (системный звук)" }),
+      el("hr", { className: "divider" }), el("h3", { textContent: "T2: Удары и подавление диалогов" }), t2Grid, el("div", { className: "btn-row wrap" }, [btnT2Save]),
     ]);
   }
   // --- T4: TRIGGER-SYNC VCM MICRO-DETENTS ---
@@ -310,14 +312,14 @@
     const chkRelease = el("input", { id: "fw3-det-release", type: "checkbox" });
     const chkAds = el("input", { id: "fw3-ads-enabled", type: "checkbox" });
     wireAdsToggle(chkAds);
-    const btnSave = el("button", { id: "btn-fw3-det-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить Detents" });
+    const btnSave = el("button", { id: "btn-fw3-det-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить щелчки" });
     const grid = el("div", { className: "form-grid" }, [
-      el("label", { for: "fw3-det-enabled", className: "checkbox-row field-wide" }, [chkEnabled, el("span", { textContent: "Включить VCM микро-щелчки триггеров (Opt-in)" })]),
-      el("label", { for: "fw3-det-preset", className: "field-wide" }, [document.createTextNode("Точки щелчка (Detent Positions 16..245)"), selPreset]),
-      makeSlider("fw3-det-str", "lbl-fw3-det-str", "Сила импульса (Strength)", 0.05, 1.0, 0.65, "0.05"),
-      makeSlider("fw3-det-hz", "lbl-fw3-det-hz", "Частота импульса (Pulse Hz)", 60, 320, 180, "5"),
-      el("label", { for: "fw3-det-release", className: "checkbox-row field-wide" }, [chkRelease, el("span", { textContent: "Щелчок при отпускании (Fire-on-Release)" })]),
-      el("label", { for: "fw3-ads-enabled", className: "checkbox-row field-wide" }, [chkAds, el("span", { textContent: "ADS L2→R2 (release-gated при R2 < 16)" })]),
+      el("label", { for: "fw3-det-enabled", className: "checkbox-row field-wide" }, [chkEnabled, el("span", { textContent: "Включить VCM микро-щелчки триггеров (опц.)" })]),
+      el("label", { for: "fw3-det-preset", className: "field-wide" }, [document.createTextNode("Точки щелчка (16..245)"), selPreset]),
+      makeSlider("fw3-det-str", "lbl-fw3-det-str", "Сила импульса", 0.05, 1.0, 0.65, "0.05"),
+      makeSlider("fw3-det-hz", "lbl-fw3-det-hz", "Частота импульса (Гц)", 60, 320, 180, "5"),
+      el("label", { for: "fw3-det-release", className: "checkbox-row field-wide" }, [chkRelease, el("span", { textContent: "Щелчок при отпускании" })]),
+      el("label", { for: "fw3-ads-enabled", className: "checkbox-row field-wide" }, [chkAds, el("span", { textContent: "Режим ADS L2→R2 (безопасный при R2 < 16)" })]),
     ]);
     wireDirty([chkEnabled, selPreset, grid.querySelector("#fw3-det-str"), grid.querySelector("#fw3-det-hz"), chkRelease], detGuard);
     btnSave.addEventListener("click", window.DSB.safeButtonAction(btnSave, async () => {
@@ -331,9 +333,9 @@
         () => window.DSB.lastSnapshot && window.DSB.lastSnapshot.trigger_detents, `Trigger-Sync Detents сохранены (${payload.enabled ? "ВКЛ" : "ВЫКЛ"}).`);
     }));
     return el("article", { id: "fw3-detents-card", className: "card fw3-card" }, [
-      cardHead("Микро-щелчки триггеров VCM (Trigger-Sync Detents)", [
-        el("span", { className: "badge badge-accent", textContent: "Opt-in · 250 Гц HID → VCM" }),
-        el("span", { id: "fw3-det-state-badge", className: "badge badge-info", textContent: "Выкл (Opt-in)" }),
+      cardHead("Микро-щелчки курков VCM", [
+        el("span", { className: "badge badge-accent", textContent: "Опц. · 250 Гц HID → VCM" }),
+        el("span", { id: "fw3-det-state-badge", className: "badge badge-info", textContent: "Выкл (опц.)" }),
       ]),
       el("p", { className: "hint", textContent: "Чистый VCM-синтез коротких тактильных щелчков при прохождении L2/R2 через заданные пороги (без изменения HID-опкодов триггеров)." }),
       grid, el("div", { className: "btn-row wrap" }, [btnSave]),
@@ -462,19 +464,19 @@
       window.DSB.showAlert("Буфер событий F8-Wiretap очищен.");
     }));
     return el("article", { id: "fw3-wiretap-card", className: "card fw3-card mt-1" }, [
-      cardHead("F8-Wiretap: Инспектор арбитража, HID-Diff и DSX", [
-        el("span", { className: "badge badge-ok", textContent: "Read-Only · Zero-PII" }),
+      cardHead("Инспектор пакетов F8-Wiretap (арбитраж, HID и DSX)", [
+        el("span", { className: "badge badge-ok", textContent: "Только чтение · Zero-PII" }),
         el("span", { className: "badge badge-info", textContent: "Кольцевой буфер 100" }),
       ]),
       el("div", { className: "form-grid" }, [
-        el("label", { for: "fw3-wt-enabled", className: "checkbox-row" }, [chkEnabled, el("span", { textContent: "Включить запись F8-Wiretap (Opt-in)" })]),
+        el("label", { for: "fw3-wt-enabled", className: "checkbox-row" }, [chkEnabled, el("span", { textContent: "Включить запись F8-Wiretap (опц.)" })]),
         el("label", { for: "fw3-wt-channel" }, [document.createTextNode("Фильтр канала"), selChannel]),
       ]),
       el("div", { className: "btn-row wrap" }, [btnRefresh, btnClear]),
       el("div", { className: "metrics-row" }, [
         mBox("В буфере", el("strong", { id: "fw3-wt-buf", textContent: "0" })),
-        mBox("Последний #seq", el("strong", { id: "fw3-wt-seq", textContent: "0" })),
-        mBox("Вытеснено (dropped)", el("strong", { id: "fw3-wt-drop", textContent: "0" })),
+        mBox("Последний №", el("strong", { id: "fw3-wt-seq", textContent: "0" })),
+        mBox("Вытеснено", el("strong", { id: "fw3-wt-drop", textContent: "0" })),
       ]),
       el("div", { id: "fw3-wt-log", className: "fw3-wt-log", role: "log", "aria-live": "off", tabindex: "0", "aria-label": "Журнал событий F8-Wiretap" }, [
         el("p", { className: "fw3-wt-empty", textContent: WT_EMPTY_OFF }),

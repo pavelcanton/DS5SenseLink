@@ -1,10 +1,10 @@
-/* DualSense Bridge — FW2 F5 Controller Health Lab & Zero-PII Passport + F6 DSU Motion UDP Server (Strict CSP) */
+/* DS5SenseLink v0.8.0 — FW2 F5 Controller Health Lab & Zero-PII Passport + F6 DSU Motion UDP Server (Strict CSP) */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
   const DSU_DEFAULT_PORT = 26760, DSU_FORBIDDEN_PORT = 3240;
   const BENCH_BTN_IDS = new Set(["btn-health-off", "btn-health-l2", "btn-health-r2", "btn-health-both", "btn-health-rl", "btn-health-rr"]);
-  const BENCH_DEFAULT_MSG = "Выберите тест триггера или вибромотора; Off (0x05) немедленно снимает нагрузку.";
+  const BENCH_DEFAULT_MSG = "Выберите тест триггера или вибромотора; Выкл (0x05) немедленно снимает нагрузку.";
   const BENCH_STANDBY_MSG = "Режим ожидания DualSense: подключите контроллер (или включите Mock-симулятор) для теста актуаторов.";
   let lastHealth = null, lastInput = null, lastDsuStatus = null, lastCanvasKey = "";
   let dsuPortDirty = false, dsuEditGen = 0, dsuInFlight = 0, benchWasLocked = false;
@@ -93,10 +93,8 @@
     ctx.fillText(title, cx, 20);
     ctx.fillStyle = colText;
     ctx.font = "10.5px ui-monospace, Consolas, monospace";
-    ctx.fillText(
-      `Drift ${finiteNum(stick.drift_pct).toFixed(1)}% · Err ${finiteNum(stick.circularity_error_pct).toFixed(1)}% · ${finiteNum(stick.sectors_covered)}/36`,
-      cx, 222,
-    );
+    const en = Boolean(window.DSB_I18N && window.DSB_I18N.getLang() === "en");
+    ctx.fillText(`${en ? "Drift" : "Дрейф"} ${finiteNum(stick.drift_pct).toFixed(1)}% · ${en ? "Err" : "Ош."} ${finiteNum(stick.circularity_error_pct).toFixed(1)}% · ${finiteNum(stick.sectors_covered)}/36`, cx, 222);
     ctx.restore();
   }
   function drawStickCanvas(force = false) {
@@ -109,7 +107,8 @@
     const lx = normAxis(inp.lx), ly = normAxis(inp.ly), rx = normAxis(inp.rx), ry = normAxis(inp.ry);
     const forcedColors = Boolean(fcMq && fcMq.matches);
     const theme = (document.documentElement && typeof document.documentElement.getAttribute === "function" && document.documentElement.getAttribute("data-theme")) || "dark";
-    const key = `${theme}|${forcedColors}|${window.devicePixelRatio || 1}|${lx.toFixed(2)},${ly.toFixed(2)},${rx.toFixed(2)},${ry.toFixed(2)}|`
+    const lang = (window.DSB_I18N && window.DSB_I18N.getLang()) || "ru";
+    const key = `${theme}|${lang}|${forcedColors}|${window.devicePixelRatio || 1}|${lx.toFixed(2)},${ly.toFixed(2)},${rx.toFixed(2)},${ry.toFixed(2)}|`
       + `${ls.sectors_covered || 0},${ls.drift_pct || 0},${ls.circularity_error_pct || 0},${ls.center_x || 0},${ls.center_y || 0}|`
       + `${rs.sectors_covered || 0},${rs.drift_pct || 0},${rs.circularity_error_pct || 0},${rs.center_x || 0},${rs.center_y || 0}|${lTrail.length},${rTrail.length}`;
     if (!force && key === lastCanvasKey) return;
@@ -123,12 +122,12 @@
       : { forced: forcedColors, isLight: theme === "light", bg: theme === "light" ? "#f8fafd" : "#070c18", text: theme === "light" ? "#334155" : "#94a3b8", accent: "#56ccf2" };
     ctx.clearRect(0, 0, w, h);
     if (pal.forced || pal.isLight) { ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h); }
-    drawOneStickPlot(ctx, 165, 114, 64, "L-Stick (Cyan)", pal.isLight ? "#0369a1" : "#56ccf2", ls, lx, ly, lTrail, pal);
-    drawOneStickPlot(ctx, 475, 114, 64, "R-Stick (Rose)", pal.isLight ? "#be123c" : "#fb7185", rs, rx, ry, rTrail, pal);
+    drawOneStickPlot(ctx, 165, 114, 64, lang === "en" ? "Left Stick (L)" : "Левый стик (L)", pal.isLight ? "#0369a1" : "#56ccf2", ls, lx, ly, lTrail, pal);
+    drawOneStickPlot(ctx, 475, 114, 64, lang === "en" ? "Right Stick (R)" : "Правый стик (R)", pal.isLight ? "#be123c" : "#fb7185", rs, rx, ry, rTrail, pal);
     ctx.textAlign = "center";
     ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
     ctx.font = "10.5px system-ui, sans-serif";
-    ctx.fillText("Кольца 5% / 0.5 / 1.0 · 36 секторов (≤8% / ≤16% / >16%) · Amber: центр покоя", w / 2, 241);
+    ctx.fillText(lang === "en" ? "Rings 5% / 0.5 / 1.0 · 36 sectors (≤8% / ≤16% / >16%) · Amber: rest center" : "Кольца 5% / 0.5 / 1.0 · 36 секторов (≤8% / ≤16% / >16%) · Жёлтый: центр покоя", w / 2, 241);
   }
   function renderImuSample(sample) {
     if (!sample || typeof sample !== "object") return;
@@ -172,9 +171,9 @@
     window.DSB.setText($("health-m-pct"), `${finiteNum(polling.p50_ms).toFixed(2)} / ${finiteNum(polling.p95_ms).toFixed(2)} / ${finiteNum(polling.p99_ms).toFixed(2)} мс`);
     window.DSB.setText($("health-m-drops"), `${finiteNum(polling.rf_drop_pct).toFixed(2)}%`);
     window.DSB.setText($("health-m-jitter"), `${finiteNum(polling.os_jitter_p95_ms).toFixed(2)} мс`);
-    window.DSB.setText($("health-m-imu"), imuCal ? "Активна (0x05)" : "Fallback");
+    window.DSB.setText($("health-m-imu"), imuCal ? "Активна (0x05)" : "Стандартная");
     const imuBadge = $("health-imu-badge");
-    window.DSB.setText(imuBadge, imuCal ? "IMU 0x05: Активна" : "IMU 0x05: Fallback");
+    window.DSB.setText(imuBadge, imuCal ? "IMU 0x05: Активна" : "IMU 0x05: Стандарт");
     window.DSB.setClass(imuBadge, imuCal ? "badge badge-ok" : "badge badge-warn");
     const intervals = Number.isFinite(Number(polling.intervals))
       ? Number(polling.intervals)
@@ -197,8 +196,8 @@
       box.replaceChildren(...adviceItems.map((msg) => el("li", { textContent: msg })));
       box.classList.toggle("hidden", adviceItems.length === 0);
     });
-    window.DSB.setText($("health-m-ls"), `Drift ${finiteNum(ls.drift_pct).toFixed(1)}% · Err ${finiteNum(ls.circularity_error_pct).toFixed(1)}% · Snap ${finiteNum(ls.snapback_count)}`);
-    window.DSB.setText($("health-m-rs"), `Drift ${finiteNum(rs.drift_pct).toFixed(1)}% · Err ${finiteNum(rs.circularity_error_pct).toFixed(1)}% · Snap ${finiteNum(rs.snapback_count)}`);
+    window.DSB.setText($("health-m-ls"), `Дрейф ${finiteNum(ls.drift_pct).toFixed(1)}% · Ош. ${finiteNum(ls.circularity_error_pct).toFixed(1)}% · Отскок ${finiteNum(ls.snapback_count)}`);
+    window.DSB.setText($("health-m-rs"), `Дрейф ${finiteNum(rs.drift_pct).toFixed(1)}% · Ош. ${finiteNum(rs.circularity_error_pct).toFixed(1)}% · Отскок ${finiteNum(rs.snapback_count)}`);
     renderImuSample(hl.imu_sample);
     drawStickCanvas();
   }
@@ -214,7 +213,7 @@
         return;
       }
       const ok = await window.DSB_WIDGETS.confirmDialog({
-        title: "Сбросить данные Health Lab?",
+        title: "Сбросить данные замеров?",
         body: "Накопленные замеры частоты опроса, дрейфа стиков и круговой ошибки будут очищены.",
         okLabel: "Сбросить",
         danger: true,
@@ -236,9 +235,9 @@
   }
   function buildHealthLabCard() {
     const benchSteps = [
-      ["btn-health-off", "off", "Off (0x05)"], ["btn-health-l2", "l2_soft", "L2 Soft (0x21)"],
-      ["btn-health-r2", "r2_soft", "R2 Soft (0x21)"], ["btn-health-both", "both_medium", "Both Med"],
-      ["btn-health-rl", "rumble_left", "Rumble L"], ["btn-health-rr", "rumble_right", "Rumble R"],
+      ["btn-health-off", "off", "Выкл (0x05)"], ["btn-health-l2", "l2_soft", "L2 Мягко (0x21)"],
+      ["btn-health-r2", "r2_soft", "R2 Мягко (0x21)"], ["btn-health-both", "both_medium", "Оба средне"],
+      ["btn-health-rl", "rumble_left", "Вибро L"], ["btn-health-rr", "rumble_right", "Вибро R"],
     ];
     const benchBtns = benchSteps.map(([id, step, label]) => {
       const btn = el("button", { id, type: "button", className: "btn btn-secondary btn-xs", textContent: label });
@@ -251,7 +250,7 @@
       }));
       return btn;
     });
-    const btnReset = el("button", { id: "btn-health-reset", type: "button", className: "btn btn-danger-outline btn-xs", textContent: "Сброс Lab" });
+    const btnReset = el("button", { id: "btn-health-reset", type: "button", className: "btn btn-danger-outline btn-xs", textContent: "Сбросить замеры" });
     btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, runHealthReset));
     const btnShowPass = el("button", { id: "btn-health-passport", type: "button", className: "btn btn-primary btn-xs", textContent: "Показать паспорт" });
     const btnCopyMd = el("button", { id: "btn-health-copy-md", type: "button", className: "btn btn-secondary btn-xs", textContent: "Копировать Markdown" });
@@ -284,34 +283,34 @@
     }));
     return el("article", { id: "fw2-health-card", className: "card fw2-card mt-1" }, [
       el("div", { className: "card-header" }, [
-        el("h2", { textContent: "Controller Health Lab & Zero-PII Passport" }),
+        el("h2", { textContent: "Лаборатория здоровья геймпада и Zero-PII паспорт" }),
         el("div", { className: "header-actions" }, [
-          el("span", { className: "badge badge-ok", textContent: "Read-Only · 0 записей NVS · Zero-PII" }),
+          el("span", { className: "badge badge-ok", textContent: "Только чтение · 0 записей NVS · Zero-PII" }),
           el("span", { id: "health-grade-badge", className: "badge badge-info", textContent: "Сбор данных" }),
-          el("span", { id: "health-imu-badge", className: "badge badge-warn", textContent: "IMU 0x05: Fallback" }),
+          el("span", { id: "health-imu-badge", className: "badge badge-warn", textContent: "IMU 0x05: Стандарт" }),
         ]),
       ]),
-      el("p", { className: "hint", textContent: "Диагностика опроса HID, дрейфа, круговой ошибки (36 секторов), snapback и безопасный тест актуаторов. Никогда не пишет в NVS/EEPROM контроллера." }),
+      el("p", { className: "hint", textContent: "Диагностика опроса HID, дрейфа, круговой ошибки (36 секторов), отскока и безопасный тест актуаторов. Никогда не пишет в NVS/EEPROM контроллера." }),
       el("div", { className: "metrics-row" }, [
-        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Polling Hz" }), el("strong", { id: "health-m-hz", textContent: "0.0 Гц" })]),
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Частота опроса" }), el("strong", { id: "health-m-hz", textContent: "0.0 Гц" })]),
         el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "p50 / p95 / p99" }), el("strong", { id: "health-m-pct", textContent: "0.00 / 0.00 / 0.00 мс" })]),
-        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "RF/USB Drops %" }), el("strong", { id: "health-m-drops", textContent: "0.00%" })]),
-        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "OS Jitter p95" }), el("strong", { id: "health-m-jitter", textContent: "0.00 мс" })]),
-        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "IMU Calib 0x05" }), el("strong", { id: "health-m-imu", textContent: "Fallback" })]),
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Потери пакетов %" }), el("strong", { id: "health-m-drops", textContent: "0.00%" })]),
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Джиттер ОС p95" }), el("strong", { id: "health-m-jitter", textContent: "0.00 мс" })]),
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Калибровка IMU 0x05" }), el("strong", { id: "health-m-imu", textContent: "Стандартная" })]),
       ]),
       el("div", { className: "metrics-row" }, [
-        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Left Stick (Drift / Circ / Snap)" }), el("strong", { id: "health-m-ls", textContent: "Drift 0.0% · Err 0.0% · Snap 0" })]),
-        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Right Stick (Drift / Circ / Snap)" }), el("strong", { id: "health-m-rs", textContent: "Drift 0.0% · Err 0.0% · Snap 0" })]),
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Левый стик (дрейф / круг / отскок)" }), el("strong", { id: "health-m-ls", textContent: "Дрейф 0.0% · Ош. 0.0% · Отскок 0" })]),
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Правый стик (дрейф / круг / отскок)" }), el("strong", { id: "health-m-rs", textContent: "Дрейф 0.0% · Ош. 0.0% · Отскок 0" })]),
       ]),
       el("ul", { id: "health-advice-list", className: "hl-advice-list hidden", "aria-label": "Рекомендации Health Lab" }),
       el("canvas", { id: "health-stick-canvas", className: "fw2-health-canvas", width: "640", height: "250", role: "img", "aria-label": "Круговой график калибровки и смещения центра левого и правого стиков" }),
       el("hr", { className: "divider" }),
-      el("h3", { textContent: "Safe Actuator Bench (только официальные 0x05 / 0x21 + Rumble)" }),
+      el("h3", { textContent: "Безопасный тест курков и моторов (только 0x05 / 0x21)" }),
       el("div", { className: "btn-row wrap" }, benchBtns),
       el("div", { className: "health-reset-bar" }, [btnReset]),
-      el("p", { id: "health-bench-status", className: "fw2-inline-status mt-sm", role: "status", "aria-live": "polite", textContent: "Выберите тест триггера или вибромотора; Off (0x05) немедленно снимает нагрузку." }),
+      el("p", { id: "health-bench-status", className: "fw2-inline-status mt-sm", role: "status", "aria-live": "polite", textContent: BENCH_DEFAULT_MSG }),
       el("hr", { className: "divider" }),
-      el("h3", { textContent: "Zero-PII Health Passport (безопасно для отчётов и багрепортов)" }),
+      el("h3", { textContent: "Zero-PII паспорт здоровья (безопасно для отчётов и багрепортов)" }),
       el("div", { className: "btn-row wrap" }, [btnShowPass, btnCopyMd, btnDlJson]),
       el("pre", { id: "health-passport-out", className: "code-out fw2-passport-out", tabindex: "0", "aria-label": "Предпросмотр Zero-PII паспорта контроллера", textContent: "Нажмите «Показать паспорт» для генерации Zero-PII отчёта (MAC, серийный номер и локальные пути исключены)." }),
     ]);
@@ -345,7 +344,7 @@
     const running = Boolean(st.running);
     const port = finiteNum(st.port, DSU_DEFAULT_PORT);
     const badge = $("dsu-status-badge");
-    window.DSB.setText(badge, running ? `DSU :${port} Active` : "Остановлен");
+    window.DSB.setText(badge, running ? `DSU :${port} активен` : "Остановлен");
     window.DSB.setClass(badge, running ? "badge badge-ok" : "badge badge-info");
     window.DSB.setText($("dsu-m-port"), String(port));
     window.DSB.setText($("dsu-m-clients"), String(st.active_clients ?? 0));
@@ -363,7 +362,7 @@
       id: "dsu-port-input", type: "number", min: "1", max: "65535", step: "1",
       value: String(DSU_DEFAULT_PORT), "aria-describedby": "dsu-port-warn", "aria-invalid": "false",
     });
-    const btnStart = el("button", { id: "btn-dsu-start", type: "button", className: "btn btn-primary btn-xs", textContent: "Запустить DSU Server" });
+    const btnStart = el("button", { id: "btn-dsu-start", type: "button", className: "btn btn-primary btn-xs", textContent: "Запустить сервер DSU" });
     const btnStop = el("button", { id: "btn-dsu-stop", type: "button", className: "btn btn-danger btn-xs", textContent: "Остановить" });
     const onPortEdit = () => { dsuPortDirty = true; dsuEditGen += 1; validateDsuPort(inpPort.value); };
     inpPort.addEventListener("input", onPortEdit);
@@ -394,7 +393,7 @@
     }));
     return el("article", { id: "fw2-dsu-card", className: "card fw2-card mt-1" }, [
       el("div", { className: "card-header" }, [
-        el("h2", { textContent: "CemuHook / DSU Motion UDP Server (:26760)" }),
+        el("h2", { textContent: "Сервер гироскопа CemuHook / DSU UDP (:26760)" }),
         el("div", { className: "header-actions" }, [
           el("span", { className: "badge badge-accent", textContent: "127.0.0.1 · Zero-NVS" }),
           el("span", { id: "dsu-status-badge", className: "badge badge-info", role: "status", "aria-live": "polite", textContent: "Остановлен" }),
@@ -405,20 +404,20 @@
         el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Порт UDP" }), el("strong", { id: "dsu-m-port", textContent: String(DSU_DEFAULT_PORT) })]),
         el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Активных клиентов" }), el("strong", { id: "dsu-m-clients", textContent: "0" })]),
         el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Отправлено пак." }), el("strong", { id: "dsu-m-sent", textContent: "0" })]),
-        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Отброшено Bad CRC" }), el("strong", { id: "dsu-m-badcrc", textContent: "0" })]),
+        el("div", { className: "metric" }, [el("span", { className: "metric-label", textContent: "Отброшено (ошибка CRC)" }), el("strong", { id: "dsu-m-badcrc", textContent: "0" })]),
       ]),
       el("div", { className: "fw2-imu-grid" }, [
         el("div", { className: "fw2-imu-chip" }, [
-          el("span", { className: "metric-label", textContent: "Калиброванный Gyro (Pitch / Yaw / Roll)" }),
+          el("span", { className: "metric-label", textContent: "Калиброванный гироскоп (Pitch / Yaw / Roll)" }),
           el("strong", { id: "dsu-m-gyro", className: "fw2-imu-val", textContent: "P — · Y — · R — °/с" }),
         ]),
         el("div", { className: "fw2-imu-chip" }, [
-          el("span", { className: "metric-label", textContent: "Калиброванный Accel (X / Y / Z)" }),
+          el("span", { className: "metric-label", textContent: "Калиброванный акселерометр (X / Y / Z)" }),
           el("strong", { id: "dsu-m-accel", className: "fw2-imu-val", textContent: "X — · Y — · Z — g" }),
         ]),
       ]),
       el("div", { className: "form-grid mt-sm" }, [
-        el("label", { for: "dsu-port-input" }, [document.createTextNode("UDP Порт DSU (1..65535; порт 3240 зарезервирован)"), inpPort]),
+        el("label", { for: "dsu-port-input", className: "field-wide" }, [document.createTextNode("UDP-порт DSU (1..65535; порт 3240 зарезервирован)"), inpPort]),
       ]),
       el("p", { id: "dsu-port-warn", className: "warn-note hidden", role: "status", "aria-live": "polite", textContent: "" }),
       el("div", { className: "btn-row wrap" }, [btnStart, btnStop]),
@@ -469,7 +468,7 @@
     }
     window.addEventListener("dsb:snapshot", handleSnapshot);
     window.addEventListener("dsb:tab-change", handleTabChange);
-    window.addEventListener("dsb:theme-change", () => { lastCanvasKey = ""; drawStickCanvas(); });
+    window.addEventListener("dsb:theme-change", () => { lastCanvasKey = ""; drawStickCanvas(); }); window.addEventListener("dsb:lang-change", () => { lastCanvasKey = ""; if (lastHealth) renderHealthLab(lastHealth); else drawStickCanvas(true); });
     window.addEventListener("dsb:ui-mode-change", (e) => { if (e && e.detail && e.detail.mode === "pro") { lastCanvasKey = ""; drawStickCanvas(); } });
     if (window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   }

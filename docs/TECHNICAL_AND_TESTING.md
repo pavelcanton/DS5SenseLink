@@ -11,7 +11,7 @@
 - **Ревизии плат и DualSense Edge:** декодирование ревизии (`BDM-010..BDM-060R/M/X`, `CFI-ZCT2W`, `DualSense Edge PID 0x0DF2`), зеркальной раскладки Player LED (`BDM-040..060`) и советов по прошивке (`< 0x0224`) строго из read-only Feature `0x20`.
 - **Read-only телеметрия `DS5Dongle` (`awalol/DS5Dongle v0.8.0`):** чтение конфигурации (`0xF7`), версии (`0xF8`) и статуса RSSI/аудио (`0xF9`) с предварительной zero-transfer проверкой через `HidP_GetValueCaps` (**0 записей во flash** `0xF6`/`0xFA`/`0xFB`, закреплённый SHA-256 `ds5-bridge-v0.8.0.uf2`).
 - **6-уровневый арбитраж триггеров:** `MOD_UDP > MANUAL_LAB > TELEMETRY > AUDIO_TRIGGER > GAME_PROFILE > DEFAULT` + декодирование статус-байтов моторов триггеров и защита шестерён при полунажатом курке (`r2 >= 16` → отложенное применение `r2_deferred`).
-- **Проверено на реальном железе (`v0.7.0`):** Sony DualSense `CFI-ZCT2W` (`BDM-060M`, `hw_rev_code=17`, заводская калибровка `IMU 0x05`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`) — проверены 4-канальная USB Audio-to-Haptics (MMCSS High), 4-слотовый DSU UDP `:26760`, защита `r2_deferred`, реактивный `ADS L2→R2`, учёт 800 Гц BT ACL-квантования в Health Lab и Hardware Deck (Core Audio).
+- **Проверено на реальном железе (`v0.8.0`):** Sony DualSense `CFI-ZCT2W` (`BDM-060M`, `hw_rev_code=17`, заводская калибровка `IMU 0x05`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`) — проверены 4-канальная USB Audio-to-Haptics (MMCSS High), 4-слотовый DSU UDP `:26760`, защита `r2_deferred`, реактивный `ADS L2→R2`, учёт 800 Гц BT ACL-квантования в Health Lab и Hardware Deck (Core Audio).
 
 ### Аудио-хаптика, DSP и сенсоры Windows 11
 - **Win11 Per-Process WASAPI Loopback (`audio/process_loopback.py`):** изоляция звука конкретной игры (`ActivateAudioInterfaceAsync`, Windows 11 `Build >= 20348`), режимы `include_tree` / `exclude_tree`, кэширование `E_ACCESSDENIED` (PPL/античиты) с автоматическим откатом на System Loopback и возвратом при выходе из игры.
@@ -22,7 +22,7 @@
 ### Среда исполнения, Web UI и автоматика
 - **Событийные наблюдатели без скрытых окон:** hot-plug через `cfgmgr32.dll!CM_Register_Notification`, сон/пробуждение и блокировка экрана через `Win32PowerEventsWatcher` (`PowerRegisterSuspendResumeNotification` + `WTSRegisterSessionNotification`), мониторинг дефолтного аудио через `IMMNotificationClient`.
 - **Multi-Pad, 4-слотовый DSU и телеметрия гонок:** до 4 геймпадов (P1–P4), 4-слотовый loopback CemuHook/DSU (`127.0.0.1:26760`, 7 эмуляторов), однопортовые приёмники телеметрии (Forza `:5300`, F1 `:20777`, Codemasters `:20778`, BeamNG `:4444`, Assetto Corsa SHM, ETS2/ATS SCS SHM), DSX Legacy UDP `:6969` и Read-Only Wiretap.
-- **Web UI и OBS `/overlay` v2:** 16 плоских JS-модулей (`src/dualsense_bridge/web/static/`), строгий CSP (`default-src 'self'; script-src 'self'; style-src 'self'`, `0` `.style.*` и `innerHTML`), WCAG 2.2 AA/AAA (тёмная/светлая тема + `forced-colors`), синхронный `theme_boot.js`, `<dialog>` со стеком `Escape`, Feel Playground, 68×20 sparklines, осциллографы VCM/A2T, рецепты `DSB1:` / `DSB2:` и Zero-PII бэкап настроек (`GET /api/config/export`, `POST /api/config/import`).
+- **Web UI (`RU / EN`) и OBS `/overlay` v2:** 16 плоских JS-модулей (`src/dualsense_bridge/web/static/`), строгий CSP (`default-src 'self'; script-src 'self'; style-src 'self'`, `0` `.style.*` и `innerHTML`), мгновенное переключение **Русский ↔ English** без перезагрузки (`window.DSB_I18N`, `?lang=en|ru`, `localStorage`), WCAG 2.2 AA/AAA (тёмная/светлая тема + `forced-colors`), синхронный `theme_boot.js`, `<dialog>` со стеком `Escape`, Feel Playground, 68×20 sparklines, осциллографы VCM/A2T, рецепты `DSB1:` / `DSB2:` и Zero-PII бэкап настроек (`GET /api/config/export`, `POST /api/config/import`).
 - **System Doctor и Mod Hub:** 14 read-only проверок, 6 allowlisted действий, экспорт отчёта в Zero-PII JSON/Markdown; 9 read-only лаунчеров + пользовательские папки (глубина `<= 3`), атомарные download-first обновления модов с проверкой SHA-256 и откатом в 1 клик.
 - **Режим «С дивана» (Couch Mode):** принудительно выключен по умолчанию (`chords_enabled = False`, `couchNavEnabled = False`), без `SendInput`, блокируется при `yield_active` и потере фокуса окна.
 
@@ -91,9 +91,9 @@ python scripts/build_exe.py --smoke-only
 
 Проект проверяется локально и в [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) на **Windows (Python 3.13 + Node 24)** и **Ubuntu (Semgrep + pip-audit)**:
 
-| Проверка | Показатель (`v0.7.0`) | Команда |
+| Проверка | Показатель (`v0.8.0`) | Команда |
 | --- | --- | --- |
-| **Полный `pytest` + ветвление** | **1 740+ тестов**, **96.04%** branch+statement coverage (порог `>= 95%`) | `python -m pytest -q --cov-branch --cov-fail-under=95` |
+| **Полный `pytest` + ветвление** | **1 746 тестов**, **96.05%** branch+statement coverage (порог `>= 95%`) | `python -m pytest -q --cov-branch --cov-fail-under=95` |
 | **Фаззинг (`Hypothesis`)** | **7 205** проверок (stateful + экстремальные числа, пути, HID, JSON) | `python -m pytest -q --no-cov tests/test_fuzz_properties.py tests/test_v064_hypothesis_stateful.py` |
 | **Многопоточный стресс & AST-мутации** | `0%` flake, **97.2%** mutation score (`35/36`) | `python -m pytest -q --no-cov tests/test_v064_concurrency_chaos.py tests/test_w5_r2_cov_and_mutants.py` |
 | **Сборка и smoke-тест `.exe`** | **11/11** (`0` утечек Win32 / `_MEI*`) | `python -m pytest -v --no-cov tests/test_exe_packaging.py` |

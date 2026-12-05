@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.4 — Shared PS5 DualSense SVG Builder & Live Updater (Strict CSP) */
+/* DS5SenseLink v0.8.0 — Shared PS5 DualSense SVG Builder & Live Updater (Strict CSP) */
 "use strict";
 
 (function () {

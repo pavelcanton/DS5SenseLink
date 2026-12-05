@@ -1,4 +1,4 @@
-/* DualSense Bridge — F1 Hardware Mixer/Channel Test, A2T Recoil, F8 Sim Ext & Companion Tools (CSP-safe) */
+/* DS5SenseLink v0.8.0 — F1 Hardware Mixer/Channel Test, A2T Recoil, F8 Sim Ext & Companion Tools (CSP-safe) */
 "use strict";
 
 (function () {
@@ -7,8 +7,8 @@
 
   const A2T_COPY = {
     ru: {
-      title: "Audio-to-Trigger Recoil (Опционально)",
-      badges: ["Экспериментально", "Opt-in (Выкл по умолч.)", "Для шутеров / экшена", "BT ≤10 Гц"],
+      title: "Отдача курков от звука (A2T, опционально)",
+      badges: ["Экспериментально", "Выкл по умолчанию", "Для шутеров / экшена", "BT ≤10 Гц"],
       hint: "Реактивный импульс на адаптивные триггеры от пиков игрового звука (только официальные опкоды 0x21/0x25/0x26, EMA-подавление шума и лимит частоты BT). Выключено по умолчанию.",
       toggle: "Включить Audio-to-Trigger (Opt-in)", relGate: "Защита шестерён (не менять на нажатом курке)", adsOnly: "Только при прицеливании L2 (ADS)",
       targetLbl: "Триггер", styleLbl: "Стиль эффекта", saveBtn: "Сохранить A2T", testBtn: "Тест импульса",
@@ -42,14 +42,14 @@
 
   const COMPANION_COPY = {
     ru: {
-      title: "Внешние сопутствующие инструменты (вне скоупа DS5SenseLink)",
-      badge: "Политика: Zero-Driver / Zero-Flash",
+      title: "Внешние сопутствующие инструменты (вне рамок DS5SenseLink)",
+      badge: "Политика: без драйверов / без прошивки",
       langBtn: "EN",
       langAria: "Переключить язык карточки внешних инструментов на английский",
       policy: "DS5SenseLink намеренно НЕ включает прошивальщики NVS-памяти, драйверы ядра (ViGEm/HidHide) и тяжёлые аудио-комбайны: наша политика — 0 драйверов ядра, 0 рискованных записей в контроллер, 0 опасных опкодов 0xFC–0xFE и полная безопасность для античитов. Для задач ниже используйте профильные внешние инструменты:",
       overlayTitle: "Встроенный прозрачный HUD для OBS / стримов (/overlay)",
       overlayDesc: "Откройте локальный OBS Browser Source без рамок и скриптов сторонних сайтов (поддерживает ?compact=1&show=triggers,haptics,gyro,battery).",
-      overlayLink: "Открыть OBS Overlay (/overlay) ↗",
+      overlayLink: "Открыть оверлей OBS (/overlay) ↗",
       tools: [
         {
           title: "Калибровка стиков / TMR (запись в NVS-память)",
@@ -251,18 +251,18 @@
 
   function buildHardwareMixerCard() {
     const ledSel = makeSelect("hw-led-brightness", [
-      ["0", "High (0x00)"],
-      ["1", "Medium (0x01)"],
-      ["2", "Low (0x02)"],
+      ["0", "Высокая (0x00)"],
+      ["1", "Средняя (0x01)"],
+      ["2", "Низкая (0x02)"],
     ]);
     const grid = el("div", { className: "form-grid" }, [
-      makeSlider("hw-speaker-volume", "lbl-hw-spk", "Speaker Vol (0..255)", 0, 255, 100),
-      makeSlider("hw-headphone-volume", "lbl-hw-hp", "Headphone Vol (0..127)", 0, 127, 90),
-      makeSlider("hw-mic-volume", "lbl-hw-mic", "Mic Vol (0..64)", 0, 64, 48),
-      makeSlider("hw-audio-control", "lbl-hw-ac1", "Audio Ctrl (0..255)", 0, 255, 0),
-      makeSlider("hw-audio-control2", "lbl-hw-ac2", "Audio Ctrl 2 (0..255)", 0, 255, 0),
-      el("label", {}, [document.createTextNode("LED Brightness"), ledSel]),
-      makeSlider("hw-motor-power-reduction", "lbl-hw-mpr", "Motor Power Reduction (0..255)", 0, 255, 0),
+      makeSlider("hw-speaker-volume", "lbl-hw-spk", "Громкость динамика (0..255)", 0, 255, 100),
+      makeSlider("hw-headphone-volume", "lbl-hw-hp", "Громкость наушников (0..127)", 0, 127, 90),
+      makeSlider("hw-mic-volume", "lbl-hw-mic", "Усиление микрофона (0..64)", 0, 64, 48),
+      makeSlider("hw-audio-control", "lbl-hw-ac1", "Маршрутизация аудио 1 (0..255)", 0, 255, 0),
+      makeSlider("hw-audio-control2", "lbl-hw-ac2", "Маршрутизация аудио 2 (0..255)", 0, 255, 0),
+      el("label", {}, [document.createTextNode("Яркость LED"), ledSel]),
+      makeSlider("hw-motor-power-reduction", "lbl-hw-mpr", "Ослабление моторов (0..255)", 0, 255, 0),
     ]);
 
     const applyBtn = el("button", { id: "btn-hw-mixer-apply", type: "button", className: "btn btn-primary btn-xs", textContent: "Применить микшер" });
@@ -278,7 +278,7 @@
       return b;
     });
 
-    const chTargets = [["vcm_left", "VCM L"], ["vcm_right", "VCM R"], ["vcm_both", "VCM Both"], ["usb_speaker_left", "USB Speaker L [USB-only]"], ["usb_speaker_right", "USB Speaker R [USB-only]"]];
+    const chTargets = [["vcm_left", "VCM L"], ["vcm_right", "VCM R"], ["vcm_both", "VCM оба"], ["usb_speaker_left", "USB-динамик L [только USB]"], ["usb_speaker_right", "USB-динамик R [только USB]"]];
     const testResult = el("div", { id: "channel-test-result", className: "hint painter-status", role: "status", "aria-live": "polite", textContent: "Нажмите кнопку теста для проверки изолированного канала VCM или USB-динамика." });
     const chButtons = chTargets.map(([target, label]) => {
       const btn = el("button", { id: `btn-ch-${target}`, type: "button", className: "btn btn-secondary btn-xs", textContent: label });
@@ -306,7 +306,7 @@
       grid,
       el("div", { className: "btn-row wrap" }, [applyBtn, ...routePresets]),
       el("hr", { className: "divider" }),
-      el("h3", { textContent: "Изолированный тест каналов (VCM & USB Speaker)" }),
+      el("h3", { textContent: "Изолированный тест каналов (VCM и USB-динамик)" }),
       el("div", { className: "btn-row wrap" }, chButtons),
       testResult,
     ]);
@@ -633,7 +633,7 @@
 
     const card = el("article", { className: "card" }, [
       el("div", { className: "card-header" }, [
-        el("h2", { textContent: "Расширения телеметрии: Rally & Truck Sims" }),
+        el("h2", { textContent: "Расширения телеметрии: ралли и грузовики" }),
         el("div", { className: "header-actions" }, [
           el("span", { className: "badge badge-accent", textContent: "Codemasters UDP :20778" }),
           el("span", { className: "badge badge-ok", textContent: "SCS SHM" }),
@@ -758,6 +758,8 @@
   }
 
   window.addEventListener("DOMContentLoaded", () => {
+    const initLang = (window.DSB_I18N && window.DSB_I18N.getLang()) || "ru";
+    a2tLang = initLang; companionLang = initLang;
     const audioHost = $("mount-audio-features");
     if (audioHost) {
       audioHost.replaceChildren(buildHardwareMixerCard(), buildA2tCard());
@@ -769,6 +771,10 @@
     }
     mountTelemetryExtensions();
     renderCompanionToolsCard();
+    window.addEventListener("dsb:lang-change", (e) => {
+      const nl = (e && e.detail && e.detail.lang) || "ru";
+      a2tLang = nl; companionLang = nl; applyA2tLang(); renderCompanionToolsCard(false);
+    });
     window.addEventListener("dsb:snapshot", handleSnapshot);
     if (window.DSB && window.DSB.lastSnapshot) handleSnapshot({ detail: window.DSB.lastSnapshot });
   });

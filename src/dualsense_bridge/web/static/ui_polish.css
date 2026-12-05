@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.4 — Design Tokens, 4-Tier CTAs, Dialog, AAA Contrast & Widgets (Strict CSP) */
+/* DS5SenseLink v0.8.0 — Design Tokens, 4-Tier CTAs, Dialog, AAA Contrast, i18n & Layout Polish (Strict CSP) */
 
 @layer tokens {
   :root {
@@ -462,6 +462,30 @@
 
 @layer utilities {
   /* Fluid QHD >= 1600px Canvas Scaling (U1-07) */
+  /* v0.8.0 RU/EN Language Toggle & Layout Polish (OBS Builder, Custom Forms, Profile Cards) */
+  .dsb-lang-btn {
+    min-width: 56px;
+    padding: 0 10px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+  }
+  #obs-url-builder .form-grid {
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  }
+  #custom-game-drawer .form-grid,
+  #custom-mod-drawer .form-grid {
+    grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
+  }
+  #profiles-list .list-item-head,
+  #tab-overview .card-header {
+    gap: 8px 12px;
+  }
+  #tab-overview .card-header h2 {
+    flex: 1 1 220px;
+  }
+
   @media (min-width: 1600px) {
     .container, .tablist { max-width: min(1680px, 94vw); }
     .easy-shell { max-width: 1320px; }

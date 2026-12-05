@@ -211,13 +211,13 @@ def test_v064_frozen_html_dom_contract_and_script_order() -> None:
         "easy_ui.js",
     ]
 
-    # v0.6.4 copy & frozen static DOM hooks
-    assert '<span id="app-version-chip" class="badge badge-info">v0.7.0</span>' in index_html
+    # v0.8.0 copy & frozen static DOM hooks
+    assert '<span id="app-version-chip" class="badge badge-info">v0.8.0</span>' in index_html
     assert "v0.6.3" not in index_html
     assert "57+ Игр" not in index_html
-    assert "USB-C &amp; BT · Auto-Yield · Haptics &amp; Mod Hub" in index_html
+    assert "USB-C и BT · Авто-уступка · Хаптика и моды" in index_html
     assert ":20778" in index_html
-    assert '<option value="dsu">DSU Motion</option>' in index_html
+    assert '<option value="dsu">Гироскоп DSU</option>' in index_html
     assert '<label class="field-wide">Поиск модов' in index_html
     assert '<dialog id="dsb-confirm-dialog"' in index_html and 'closedby="any"' in index_html
     assert '<details id="mock-panel"' in index_html
@@ -465,3 +465,95 @@ console.log("OVERLAY_V2_OK");
     )
     assert proc.returncode == 0, f"overlay.js Node VM failed: {proc.stderr}\n{proc.stdout}"
     assert "OVERLAY_V2_OK" in proc.stdout
+
+
+@pytest.mark.unit
+def test_v080_node_vm_i18n_ru_en_roundtrip_and_formatters() -> None:
+    """Verify DSB_I18N zero-reload RU<->EN round-trip, ?lang=, fail-closed XSS, & RU formatters."""
+    node_exe = shutil.which("node")
+    assert node_exe is not None, "node executable is required"
+    harness = r"""
+const fs = require("fs"), vm = require("vm"), assert = require("assert");
+const src = fs.readFileSync(process.argv[1] + "/ru_errors.js", "utf8");
+
+function runI18n({ search = "", savedLang = null } = {}) {
+  const attrs = {}, store = new Map(), events = [];
+  if (savedLang !== null) store.set("dsb_lang", savedLang);
+  const textNodes = [
+    { nodeType: 3, nodeValue: "Ваш DualSense", parentNode: { nodeType: 1, tagName: "H2" } },
+    { nodeType: 3, nodeValue: "Слой: По умолчанию", parentNode: { nodeType: 1, tagName: "SPAN" } },
+    { nodeType: 3, nodeValue: "Контроллер и связь", parentNode: { nodeType: 1, tagName: "A" } },
+    { nodeType: 3, nodeValue: "DEAD_BEEF", parentNode: { nodeType: 1, tagName: "CODE" } },
+  ];
+  const root = { setAttribute: (k, v) => { attrs[k] = String(v); } };
+  const body = { querySelectorAll: () => [] };
+  const doc = {
+    readyState: "complete",
+    title: "DS5SenseLink — Адаптер DualSense для ПК, хаб модов и живая хаптика",
+    documentElement: root,
+    body,
+    getElementById: () => null,
+    querySelector: () => null,
+    createTreeWalker: () => {
+      let idx = 0;
+      return { nextNode: () => (idx < textNodes.length ? textNodes[idx++] : null) };
+    },
+  };
+  const win = {
+    location: { search },
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+    setTimeout: () => 0,
+    dispatchEvent: (e) => events.push(e),
+    addEventListener: () => {},
+  };
+  function CustomEvent(type, opts) { this.type = type; this.detail = opts && opts.detail; }
+  vm.runInNewContext(src, { window: win, document: doc, URLSearchParams, CustomEvent });
+  return { win, doc, attrs, store, textNodes, events };
+}
+
+// 1. Default RU + lossless RU -> EN -> RU round-trip + skipped <code>
+const r1 = runI18n();
+assert.strictEqual(r1.win.DSB_I18N.getLang(), "ru");
+assert.strictEqual(r1.attrs["data-lang"], "ru");
+r1.win.DSB_I18N.setLang("en", true);
+assert.strictEqual(r1.win.DSB_I18N.getLang(), "en");
+assert.strictEqual(r1.store.get("dsb_lang"), "en");
+assert.strictEqual(r1.textNodes[0].nodeValue, "Your DualSense");
+assert.strictEqual(r1.textNodes[1].nodeValue, "Source: Default");
+assert.strictEqual(r1.textNodes[2].nodeValue, "Controller & Link");
+assert.strictEqual(r1.textNodes[3].nodeValue, "DEAD_BEEF");
+r1.win.DSB_I18N.setLang("ru", true);
+assert.strictEqual(r1.textNodes[0].nodeValue, "Ваш DualSense");
+assert.strictEqual(r1.textNodes[1].nodeValue, "Слой: По умолчанию");
+assert.strictEqual(r1.textNodes[2].nodeValue, "Контроллер и связь");
+
+// 2. ?lang=en + fail-closed invalid ?lang=<svg>
+const r2 = runI18n({ search: "?lang=en" });
+assert.strictEqual(r2.win.DSB_I18N.getLang(), "en");
+const r3 = runI18n({ search: "?lang=<svg>", savedLang: "evil" });
+assert.strictEqual(r3.win.DSB_I18N.getLang(), "ru");
+
+// 3. New RU formatters
+const ru = r1.win.DSB_RU;
+assert.strictEqual(
+  ru.formatProfileName({ id: "fps_shooter", name: "FPS Tactical Rifle" }),
+  "Шутер (тактическая винтовка)",
+);
+assert.strictEqual(ru.formatVerdict("recommended"), "Рекомендуем");
+assert.strictEqual(ru.formatVerdict("avoid"), "Избегать");
+assert.strictEqual(ru.formatDoctorLevel("warn"), "ВНИМАНИЕ");
+assert.strictEqual(ru.formatSource("DEFAULT"), "По умолчанию");
+assert.strictEqual(ru.formatTrigMode("weapon"), "спуск");
+console.log("I18N_V080_OK");
+"""
+    proc = subprocess.run(  # noqa: S603
+        [node_exe, "-e", harness, str(STATIC_DIR)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"ru_errors.js Node VM failed: {proc.stderr}\n{proc.stdout}"
+    assert "I18N_V080_OK" in proc.stdout

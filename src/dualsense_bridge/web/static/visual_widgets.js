@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.4 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack & OBS Builder (Strict CSP) */
+/* DS5SenseLink v0.8.0 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack & OBS Builder (Strict CSP) */
 "use strict";
 
 (function () {
@@ -327,7 +327,8 @@
     ctx.restore();
     ctx.font = "10px ui-monospace, Consolas, monospace";
     ctx.fillStyle = pal.forced ? pal.text : (pal.isLight ? "#334155" : "#94a3b8");
-    ctx.fillText("A2T Peak · EMA · Порог · PULSE", padL + 2, 11);
+    const isEn = Boolean(window.DSB_I18N && window.DSB_I18N.getLang() === "en");
+    ctx.fillText(isEn ? "A2T Peak · EMA · Threshold · PULSE" : "Пик A2T · EMA · Порог · Импульс", padL + 2, 11);
   }
   function mountAudioScopes() {
     const btHex = $("bt-tlv-hex");
@@ -381,13 +382,14 @@
     return { wrap: el("label", { for: id }, [document.createTextNode(label), sel]), sel };
   }
   function buildObsUrlBuilder() {
-    const layout = makeOptSelect("obs-b-layout", "Макет (layout)", [["full", "Полный (full)"], ["compact", "Компактный (compact)"], ["minimal", "Минимальный (minimal)"], ["bar", "Полоса (bar)"], ["strip", "Лента (strip)"]], "compact");
-    const theme = makeOptSelect("obs-b-theme", "Тема (theme)", [["dark", "Тёмная (dark)"], ["light", "Светлая (light)"], ["glass", "Стекло (glass)"], ["minimal", "Минимал (minimal)"], ["esports", "Киберспорт (esports)"], ["chroma", "Хромакей #00B140 (chroma)"]], "dark");
-    const blur = makeOptSelect("obs-b-blur", "Размытие (blur)", [["1", "Вкл (blur=1)"], ["0", "Выкл — 0 GPU-лагов (blur=0)"]], "0");
+    const curLang = (window.DSB_I18N && window.DSB_I18N.getLang()) || "ru";
+    const layout = makeOptSelect("obs-b-layout", "Макет", [["full", "Полный"], ["compact", "Компактный"], ["minimal", "Минимальный"], ["bar", "Полоса"], ["strip", "Лента"]], "compact");
+    const theme = makeOptSelect("obs-b-theme", "Тема", [["dark", "Тёмная"], ["light", "Светлая"], ["glass", "Стекло"], ["minimal", "Минимал"], ["esports", "Киберспорт"], ["chroma", "Хромакей #00B140"]], "dark");
+    const blur = makeOptSelect("obs-b-blur", "Размытие", [["1", "Вкл (blur=1)"], ["0", "Выкл — 0 GPU-лагов"]], "0");
     const opacity = makeOptSelect("obs-b-opacity", "Прозрачность", [["0", "0%"], ["25", "25%"], ["50", "50%"], ["75", "75%"], ["90", "90% (по умолч.)"], ["100", "100%"]], "90");
-    const scale = makeOptSelect("obs-b-scale", "Масштаб (scale)", [["75", "75%"], ["85", "85%"], ["100", "100%"], ["115", "115%"], ["125", "125%"], ["150", "150%"]], "100");
-    const hideOff = makeOptSelect("obs-b-hideoff", "Скрывать оффлайн", [["0", "Показывать OFFLINE"], ["1", "Скрывать при отключении"]], "1");
-    const lang = makeOptSelect("obs-b-lang", "Язык HUD", [["ru", "Русский (ru)"], ["en", "English (en)"]], "ru");
+    const scale = makeOptSelect("obs-b-scale", "Масштаб", [["75", "75%"], ["85", "85%"], ["100", "100%"], ["115", "115%"], ["125", "125%"], ["150", "150%"]], "100");
+    const hideOff = makeOptSelect("obs-b-hideoff", "Скрывать оффлайн", [["0", "Показывать «Ожидание»"], ["1", "Скрывать при отключении"]], "1");
+    const lang = makeOptSelect("obs-b-lang", "Язык HUD", [["ru", "Русский (ru)"], ["en", "English (en)"]], curLang);
     const urlOut = el("input", { id: "obs-url-output", type: "text", readOnly: true, "aria-label": "Готовый URL для OBS Browser Source", value: "" });
     const openLink = el("a", { id: "obs-url-open-link", className: "btn btn-secondary btn-xs link-btn", href: "/overlay", target: "_blank", rel: "noopener noreferrer", "aria-label": "Открыть настроенный OBS HUD (откроется в новой вкладке)", textContent: "Открыть HUD ↗" });
     const copyBtn = el("button", { id: "btn-obs-url-copy", type: "button", className: "btn btn-primary btn-xs", textContent: "📋 Копировать URL для OBS" });
@@ -516,10 +518,11 @@
   }
   function buildDoctorItemNode(item, reloadDoctorFn) {
     const rawLevel = String(item.level || "info").toLowerCase(), safeLevel = DOCTOR_LEVELS.has(rawLevel) ? rawLevel : "info";
+    const lvlText = window.DSB_RU && typeof window.DSB_RU.formatDoctorLevel === "function" ? window.DSB_RU.formatDoctorLevel(safeLevel) : safeLevel.toUpperCase();
     const kids = [
       el("div", { className: "list-item-head" }, [
         el("strong", { textContent: `${item.title} (${item.code})` }),
-        el("span", { className: `badge badge-${safeLevel}`, textContent: safeLevel.toUpperCase() }),
+        el("span", { className: `badge badge-${safeLevel}`, textContent: lvlText }),
       ]),
       el("p", { textContent: item.summary || "" }),
     ];
@@ -662,9 +665,12 @@
         }));
         acts.push(btnDel);
       }
+      const pName = window.DSB_RU && typeof window.DSB_RU.formatProfileName === "function" ? window.DSB_RU.formatProfileName(prof) : prof.name;
+      const pDesc = window.DSB_RU && typeof window.DSB_RU.formatProfileDesc === "function" ? window.DSB_RU.formatProfileDesc(prof) : prof.description;
+      const fm = (m) => (window.DSB_RU && typeof window.DSB_RU.formatTrigMode === "function" ? window.DSB_RU.formatTrigMode(m) : m);
       pList.append(el("div", { className: "list-item", "data-profile-id": prof.id, "data-active": isAct ? "true" : "false" }, [
-        el("div", { className: "list-item-head" }, [el("strong", { textContent: prof.name }), el("div", { className: "header-actions" }, acts)]),
-        el("p", { textContent: `${prof.description} (L2: ${prof.left_trigger.mode}, R2: ${prof.right_trigger.mode})` }),
+        el("div", { className: "list-item-head" }, [el("strong", { textContent: pName }), el("div", { className: "header-actions" }, acts)]),
+        el("p", { textContent: `${pDesc} (L2: ${fm(prof.left_trigger.mode)}, R2: ${fm(prof.right_trigger.mode)})` }),
       ]));
     });
   }
@@ -676,8 +682,9 @@
       revBox.replaceChildren();
       (g.revisions || []).forEach((r) => {
         const cls = r.verdict === "recommended" ? "badge-ok" : r.verdict === "avoid" ? "badge-error" : "badge-warn";
+        const vLabel = window.DSB_RU && typeof window.DSB_RU.formatVerdict === "function" ? window.DSB_RU.formatVerdict(r.verdict) : String(r.verdict || "").toUpperCase();
         revBox.append(el("div", { className: "list-item" }, [
-          el("div", { className: "list-item-head" }, [el("strong", { textContent: `${r.revision} · ${r.model} (${r.fcc_id})` }), el("span", { className: `badge ${cls}`, textContent: `${r.battery_hours} · ${r.verdict.toUpperCase()}` })]),
+          el("div", { className: "list-item-head" }, [el("strong", { textContent: `${r.revision} · ${r.model} (${r.fcc_id})` }), el("span", { className: `badge ${cls}`, textContent: `${r.battery_hours} · ${vLabel}` })]),
           el("p", { textContent: `Признак: ${r.serial_hint} | Триггеры: ${r.triggers}` }),
           el("p", { textContent: `Стики: ${r.sticks} | DS5Dongle: ${r.ds5dongle}` }),
         ]));
@@ -697,6 +704,7 @@
 
   window.addEventListener("dsb:tab-change", (evt) => { if (evt && evt.detail && evt.detail.tab === "audio") redrawAudioScopes(); });
   window.addEventListener("dsb:theme-change", redrawAudioScopes);
+  window.addEventListener("dsb:lang-change", redrawAudioScopes);
   window.addEventListener("dsb:ui-mode-change", (evt) => { if (evt && evt.detail && evt.detail.mode === "pro") redrawAudioScopes(); });
 
   window.DSB_WIDGETS = {

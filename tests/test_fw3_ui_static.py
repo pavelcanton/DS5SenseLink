@@ -303,8 +303,8 @@ def test_fw3_rest_endpoint_snapshot_dom_id_and_guard_parity() -> None:
         "wtErrCount",
         "pendingProfiles",
         "pendingProcState",
-        'makeSlider("fw3-det-str", "lbl-fw3-det-str", "Сила импульса (Strength)", 0.05, 1.0,',
-        'makeSlider("fw3-det-hz", "lbl-fw3-det-hz", "Частота импульса (Pulse Hz)", 60, 320,',
+        'makeSlider("fw3-det-str", "lbl-fw3-det-str", "Сила импульса", 0.05, 1.0,',
+        'makeSlider("fw3-det-hz", "lbl-fw3-det-hz", "Частота импульса (Гц)", 60, 320,',
     )
     for token in required_tokens:
         assert token in pro_js, f"Missing required contract token {token!r} in pro_lab_ui.js"

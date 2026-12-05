@@ -1,21 +1,21 @@
-/* DualSense Bridge Workbench — Dynamic GitHub Catalog Sync & Custom Games/Mods UI (CSP-safe) */
+/* DS5SenseLink v0.8.0 — Dynamic GitHub Catalog Sync & Custom Games/Mods UI (CSP-safe) */
 "use strict";
 
 (function () {
   const $ = (id) => document.getElementById(id);
   const DEFAULT_PROFILE_OPTIONS = [
-    ["default", "Default Balanced"],
-    ["fps_shooter", "FPS Tactical Rifle"],
-    ["racing_sim", "Racing Brake & ABS"],
-    ["bow_adventure", "Bow & Adventure"],
-    ["cyberpunk_2077", "Cyberpunk 2077"],
-    ["spiderman_pc", "Marvel's Spider-Man"],
-    ["tlou_stealth", "TLOU Stealth"],
-    ["rdr2_western", "RDR2 Western"],
-    ["gta_action", "GTA Action"],
-    ["survival_horror", "Survival Horror"],
-    ["action_rpg", "Action RPG"],
-    ["melee_souls", "Souls & Heavy Melee"],
+    ["default", "Сбалансированный (по умолчанию)"],
+    ["fps_shooter", "Шутер (тактическая винтовка)"],
+    ["racing_sim", "Гонки (тормоз и ABS)"],
+    ["bow_adventure", "Лук и приключения"],
+    ["cyberpunk_2077", "Cyberpunk 2077 (автопрофиль)"],
+    ["spiderman_pc", "Marvel's Spider-Man (автопрофиль)"],
+    ["tlou_stealth", "The Last of Us / Стелс-экшен"],
+    ["rdr2_western", "RDR2 (револьвер и лук)"],
+    ["gta_action", "GTA V / GTA VI (экшен и вождение)"],
+    ["survival_horror", "Хоррор (SH2 / Alan Wake 2 / Dead Space)"],
+    ["action_rpg", "Экшен-RPG (GoW / Ведьмак / FFXVI)"],
+    ["melee_souls", "Souls и тяжёлый ближний бой"],
   ];
 
   let catalogOpInFlight = false;
@@ -93,7 +93,7 @@
     const sel = $("cg-profile");
     if (!sel) return;
     const items = Array.isArray(profiles) && profiles.length
-      ? profiles.map((p) => [p.id, `${p.name} (${p.id})`])
+      ? profiles.map((p) => [p.id, `${window.DSB_RU && window.DSB_RU.formatProfileName ? window.DSB_RU.formatProfileName(p) : p.name} (${p.id})`])
       : DEFAULT_PROFILE_OPTIONS;
     const prev = sel.value;
     sel.replaceChildren();
@@ -139,17 +139,17 @@
     if (!host) return;
     const grid = el("div", { className: "form-grid" }, [
       makeField("Название игры", el("input", { id: "cg-title", type: "text", placeholder: "напр. Silent Hill f" })),
-      makeField("EXE-файлы (через запятую)", el("input", { id: "cg-exe", type: "text", placeholder: "напр. Game.exe, Game-Win64.exe" })),
+      makeField("EXE-файлы (через запятую)", el("input", { id: "cg-exe", type: "text", placeholder: "Game.exe, Game-Win64.exe" })),
       makeField("Режим моста", makeSelect("cg-mode", [
-        ["profile", "Auto-Profile"],
-        ["native_usb_yield", "Native USB Yield"],
-        ["direct_hid_mod_yield", "Direct-HID Yield (мод)"],
+        ["profile", "Автопрофиль"],
+        ["native_usb_yield", "Родной DualSense (USB)"],
+        ["direct_hid_mod_yield", "Прямой HID-мод"],
         ["dsx_udp", "DSX UDP 6969"],
-        ["telemetry", "Racing Telemetry"],
-        ["dsu", "DSU Motion (Эмуляторы)"],
+        ["telemetry", "Телеметрия гонок"],
+        ["dsu", "Гироскоп DSU (эмуляторы)"],
       ])),
       makeField("Профиль триггеров", makeSelect("cg-profile", DEFAULT_PROFILE_OPTIONS)),
-      makeField("Примечание (опц.)", el("input", { id: "cg-notes", type: "text", placeholder: "напр. Нативные триггеры по USB-C" }), true),
+      makeField("Примечание (опц.)", el("input", { id: "cg-notes", type: "text", placeholder: "напр. Родные курки по USB-C" }), true),
     ]);
     const pickBtn = el("button", { id: "btn-pick-running-exe", type: "button", className: "btn btn-secondary btn-xs", textContent: "🎯 Выбрать из запущенных" });
     const candBox = el("div", { id: "cg-running-candidates", className: "btn-row wrap mt-sm hidden" });
@@ -213,21 +213,21 @@
     const host = $("custom-mod-drawer");
     if (!host) return;
     const grid = el("div", { className: "form-grid" }, [
-      makeField("Название мода", el("input", { id: "cm-name", type: "text", placeholder: "напр. My Game DualSense Mod" })),
+      makeField("Название мода", el("input", { id: "cm-name", type: "text", placeholder: "Мой мод DualSense" })),
       makeField("Источник (HTTPS allowlist)", makeSelect("cm-tier", [
-        ["github_release", "Tier 1: GitHub Releases"],
-        ["nexusmods", "Tier 2: NexusMods"],
+        ["github_release", "Уровень 1: GitHub Releases"],
+        ["nexusmods", "Уровень 2: NexusMods"],
       ])),
-      makeField("Репозиторий / Slug", el("input", { id: "cm-repo", type: "text", placeholder: "owner/repo или nexusmods:game/id" })),
+      makeField("Репозиторий / идентификатор", el("input", { id: "cm-repo", type: "text", placeholder: "owner/repo или nexus:game/id" })),
       makeField("Версия", el("input", { id: "cm-ver", type: "text", value: "v1.0.0" })),
       makeField("Режим моста", makeSelect("cm-mode", [
         ["dsx_udp", "DSX UDP 6969"],
-        ["direct_hid_yield", "Direct-HID Yield"],
-        ["telemetry_companion", "Telemetry Companion"],
-        ["hardware_dongle", "Hardware Dongle (.uf2)"],
-        ["mod_loader", "Mod Loader"],
-        ["game_asset", "Game Asset / Icons"],
-        ["companion", "Companion"],
+        ["direct_hid_yield", "Прямой HID-мод"],
+        ["telemetry_companion", "Телеметрия гонок"],
+        ["hardware_dongle", "Адаптер DS5Dongle (.uf2)"],
+        ["mod_loader", "Загрузчик модов"],
+        ["game_asset", "Иконки / ассеты игры"],
+        ["companion", "Сопутствующий инструмент"],
       ])),
       makeField("Тип файла", makeSelect("cm-asset", [
         ["zip", ".zip архив"],
@@ -235,11 +235,11 @@
         ["rar", ".rar (ручная распаковка)"],
         ["exe", ".exe (без автозапуска)"],
       ])),
-      makeField("Release / API URL (HTTPS)", el("input", { id: "cm-api-url", type: "url", placeholder: "https://api.github.com/... или https://api.nexusmods.com/v1/games/<game>/mods/<id>/files.json" }), true),
-      makeField("Страница мода (HTTPS)", el("input", { id: "cm-page-url", type: "url", placeholder: "https://github.com/owner/repo/releases или https://www.nexusmods.com/<game>/mods/<id>" }), true),
-      makeField("ID игр (через запятую, опц.)", el("input", { id: "cm-games", type: "text", placeholder: "напр. cyberpunk_2077, rdr2" })),
-      makeField("SHA-256 (опц., 64 hex)", el("input", { id: "cm-sha", type: "text", placeholder: "Оставьте пустым для авто-проверки GitHub digest" })),
-      makeField("Примечание (опц.)", el("input", { id: "cm-notes", type: "text", placeholder: "Краткое описание установки" })),
+      makeField("Ссылка релиза / API (HTTPS)", el("input", { id: "cm-api-url", type: "url", placeholder: "https://api.github.com/repos/owner/repo/releases/latest" }), true),
+      makeField("Страница мода (HTTPS)", el("input", { id: "cm-page-url", type: "url", placeholder: "https://github.com/owner/repo/releases или nexusmods.com" }), true),
+      makeField("ID игр (через запятую, опц.)", el("input", { id: "cm-games", type: "text", placeholder: "cyberpunk_2077, rdr2" })),
+      makeField("SHA-256 (опц., 64 hex)", el("input", { id: "cm-sha", type: "text", placeholder: "Пусто = авто-проверка" })),
+      makeField("Примечание (опц.)", el("input", { id: "cm-notes", type: "text", placeholder: "Кратко об установке" })),
     ]);
     const saveBtn = el("button", { id: "btn-add-user-mod", type: "button", className: "btn btn-primary", textContent: "Сохранить свой мод" });
     const details = el("details", { className: "add-drawer mb-1" }, [

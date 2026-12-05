@@ -1298,8 +1298,8 @@ def test_bug067_profile_clone_bounds_nexusmods_target_dir_and_edge_null_slot(
     assert js_res["nexusFromApi"] == "https://www.nexusmods.com/witcher3/mods/999"
     assert js_res["hasGamesInput"] is True
     assert js_res["panKeepsTargetDir"] is True
-    assert js_res["nullSlotText"] == "Slot —"
-    assert js_res["zeroSlotText"] == "Slot 1"
+    assert js_res["nullSlotText"] == "Слот —"
+    assert js_res["zeroSlotText"] == "Слот 1"
 
     async def _run_api() -> None:
         _, app, _ = _make_app(tmp_path, monkeypatch, data_subdir="bug067_api")

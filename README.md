@@ -9,11 +9,11 @@
 *Адаптивные курки, HD-вибрация по звуку, автопрофили игр, телеметрия гонок, гироскоп и Mod Hub для **Sony DualSense** и **DualSense Edge** на **Windows 10 / 11***
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
-[![Release v0.7.0](https://img.shields.io/badge/Release-v0.7.0-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0)
+[![Release v0.8.0](https://img.shields.io/badge/Release-v0.8.0-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.0)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[![Скачать DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-v0.7.0%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Скачать DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20DS5SenseLink.exe-v0.8.0%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Быстрый старт (за 30 секунд)
 
-1. **Скачай [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** со страницы [Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0) *(Python и драйверы не нужны)*.
+1. **Скачай [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** со страницы [Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.0) *(Python и драйверы не нужны)*.
 2. **Запусти двойным кликом** — программа тихо появится в системном трее Windows (без чёрного окна консоли) и откроет локальную панель управления в браузере.
 3. **Подключи DualSense** и выбери режим (**Авто**, **Шутер**, **Гонки**, **Сюжет** или **Эко**) — дальше всё работает автоматически.
 
@@ -40,8 +40,8 @@
 
 ## Что умеет DS5SenseLink
 
-- **Простой режим и Pro-студия без лишней сложности**  
-  По умолчанию открывается спокойный **Простой режим**: 5 готовых пресетов ощущений, 2 ползунка силы, живая схема геймпада и кнопка **Feel Playground**, чтобы сразу потрогать в руках курок, лук, ABS и дождь. В один клик можно переключиться в **Pro-режим** (9 вкладок: рисование кривой курков на графике, эквалайзер вибрации, микшер динамика/микрофона, тест дрейфа стиков и прозрачный оверлей для OBS).
+- **Простой режим, Pro-студия и мгновенный выбор языка (`🌐 RU / EN`)**  
+  По умолчанию открывается спокойный **Простой режим**: 5 готовых пресетов ощущений, 2 ползунка силы, живая схема геймпада и кнопка **Feel Playground**, чтобы сразу потрогать в руках курок, лук, ABS и дождь. В один клик можно переключиться в **Pro-режим** (9 вкладок: рисование кривой курков на графике, эквалайзер вибрации, микшер динамика/микрофона, тест дрейфа стиков и прозрачный оверлей для OBS) или сменить язык интерфейса **Русский ↔ English** в шапке без перезагрузки страницы.
 
 - **Умная автоподстройка под твои игры**  
   Автоматически находит установленные игры из **9 лаунчеров** (Steam, Epic Games, Xbox / Game Pass, GOG, EA App, Ubisoft Connect, Rockstar, Battle.net, Heroic) и твоих локальных папок. В каталоге **87 игр**: если у игры есть собственная поддержка DualSense по USB, программа сама вежливо уступает ей геймпад, чтобы не было конфликтов.

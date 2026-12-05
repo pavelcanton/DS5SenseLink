@@ -1,4 +1,4 @@
-/* DualSense Bridge Workbench — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
+/* DS5SenseLink v0.8.0 — Trigger Lab, DSX, Doctor, Games, Mod Hub, Telemetry & Guide */
 "use strict";
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -169,7 +169,7 @@
   function renderDsxStats(stats) {
     dsxRunning = Boolean(stats.running);
     if (stats.port) dsxPort = Number(stats.port) || 6969;
-    window.DSB.setText($("dsx-status-badge"), dsxRunning ? `UDP :${dsxPort} Active` : "UDP Disabled");
+    window.DSB.setText($("dsx-status-badge"), dsxRunning ? `UDP :${dsxPort} активен` : "UDP выкл");
     window.DSB.setClass($("dsx-status-badge"), dsxRunning ? "badge badge-ok" : "badge badge-info");
     window.DSB.setText($("m-dsx-rx"), stats.packets_received ?? 0);
     window.DSB.setText($("m-dsx-rej"), stats.packets_rejected ?? 0);
@@ -186,8 +186,8 @@
     if (!events.length) { container.textContent = "Пока нет принятых DSX UDP пакетов."; return; }
     events.forEach((ev) => {
       const head = mk("div", "list-item-head", "", [
-        mk("strong", "", `${ev.peer} · ${ev.bytes}B · applied=${ev.applied}`),
-        makeBadge(ev.blocked_opcodes > 0 ? `BLOCKED ${ev.blocked_opcodes}` : "OK", ev.blocked_opcodes > 0 ? "badge-error" : "badge-ok"),
+        mk("strong", "", `${ev.peer} · ${ev.bytes}Б · применено=${ev.applied}`),
+        makeBadge(ev.blocked_opcodes > 0 ? `ЗАБЛОК. ${ev.blocked_opcodes}` : "ОК", ev.blocked_opcodes > 0 ? "badge-error" : "badge-ok"),
       ]);
       container.append(mk("div", "list-item", "", [head, ev.errors && ev.errors.length ? mk("p", "", ev.errors.join("; ")) : null]));
     });
@@ -204,7 +204,7 @@
       list.replaceChildren();
       (report.items || []).forEach((item) => {
         const safeLevel = ALLOWED_DOCTOR_LEVELS.has(String(item.level || "info").toLowerCase()) ? String(item.level).toLowerCase() : "info";
-        const head = mk("div", "list-item-head", "", [mk("strong", "", `${item.title} (${item.code})`), makeBadge(safeLevel.toUpperCase(), `badge-${safeLevel}`)]);
+        const head = mk("div", "list-item-head", "", [mk("strong", "", `${item.title} (${item.code})`), makeBadge(window.DSB_RU && window.DSB_RU.formatDoctorLevel ? window.DSB_RU.formatDoctorLevel(safeLevel) : safeLevel.toUpperCase(), `badge-${safeLevel}`)]);
         list.append(mk("div", "list-item", "", [head, mk("p", "", item.summary), item.recommendation ? mk("p", "", `Рекомендация: ${item.recommendation}`) : null]));
       });
     } catch (err) {
@@ -255,12 +255,12 @@
     window.DSB.setText($("m-tel-spd"), `${Math.max(0, safeNum(f.speed_kmh, 0)).toFixed(1)} км/ч`);
     window.DSB.setText($("m-tel-rpm"), `${Math.round(Math.max(0, safeNum(f.rpm, 0)))} / ${gearNum < 0 ? "R" : gearNum === 0 ? "N" : `G${gearNum}`}`);
     const flags = [];
-    if (!f.is_race_on) flags.push("PAUSED");
+    if (!f.is_race_on) flags.push("Пауза");
     if (f.abs_active) flags.push("ABS");
     if (f.tc_active) flags.push("TC");
-    if (f.handbrake) flags.push("HB");
-    if (f.shift_light) flags.push("SHIFT");
-    window.DSB.setText($("m-tel-flags"), flags.length ? flags.join(" · ") : "Normal");
+    if (f.handbrake) flags.push("Ручник");
+    if (f.shift_light) flags.push("Перекл.");
+    window.DSB.setText($("m-tel-flags"), flags.length ? flags.join(" · ") : "Норма");
   }
   // --- PROFILES & 87 GAMES ---
   function renderGamesList() {
@@ -279,14 +279,14 @@
     if (!filtered.length) { gList.append(mk("p", "hint", "Игры по заданному фильтру не найдены.")); return; }
     filtered.forEach((g) => {
       const modeMap = {
-        native_usb_yield: ["Native USB Yield", "badge-ok"],
-        direct_hid_mod_yield: ["Direct-HID Yield", "badge-warn"],
-        telemetry: [`Telemetry: ${g.telemetry_source || "sim"}`, "badge-accent"],
-        dsu: ["DSU Motion (:26760)", "badge-accent"],
+        native_usb_yield: ["Родной DualSense (USB)", "badge-ok"],
+        direct_hid_mod_yield: ["Прямой HID-мод", "badge-warn"],
+        telemetry: [`Телеметрия: ${g.telemetry_source || "sim"}`, "badge-accent"],
+        dsu: ["Гироскоп DSU (:26760)", "badge-accent"],
         dsx_udp: [`DSX UDP ${dsxPort}`, "badge-info"],
-        profile: [`Profile: ${g.profile_id}`, "badge-info"],
+        profile: [`Профиль: ${window.DSB_RU && window.DSB_RU.formatProfileName ? window.DSB_RU.formatProfileName({ id: g.profile_id, name: g.profile_id }) : g.profile_id}`, "badge-info"],
       };
-      const [badgeText, badgeCls] = modeMap[g.passthrough_mode] || ["Profile", "badge-info"];
+      const [badgeText, badgeCls] = modeMap[g.passthrough_mode] || ["Автопрофиль", "badge-info"];
       const actions = mk("div", "header-actions", "", [makeBadge(badgeText, badgeCls)]);
       if (g.source === "user") {
         actions.append(makeBadge("Своя", "badge-accent"));
@@ -344,7 +344,7 @@
       presetSel.replaceChildren(mk("option", "", "— выбрать пресет —"));
       presetSel.firstChild.value = "";
       Object.keys(window.DSB.presets).forEach((name) => {
-        const opt = mk("option", "", `${name} (${window.DSB.presets[name].mode})`);
+        const opt = mk("option", "", window.DSB_RU && window.DSB_RU.formatPresetLabel ? window.DSB_RU.formatPresetLabel(name, window.DSB.presets[name].mode) : `${name} (${window.DSB.presets[name].mode})`);
         opt.value = name; presetSel.append(opt);
       });
     }
@@ -482,15 +482,17 @@
     });
     const head = mk("div", "list-item-head", "", [mk("label", "mod-check-head", "", [chk, mk("strong", "", m.name)])]);
     if (isSafeHttpsUrl(m.page_url)) {
-      const link = mk("a", "mod-link", m.tier === "nexusmods" ? "Открыть NexusMods ↗" : "GitHub Release ↗");
+      const link = mk("a", "mod-link", m.tier === "nexusmods" ? "Открыть NexusMods ↗" : "Релиз GitHub ↗");
       link.href = m.page_url; link.target = "_blank"; link.rel = "noopener noreferrer";
-      link.setAttribute("aria-label", `${m.name} — ${m.tier === "nexusmods" ? "Открыть NexusMods" : "GitHub Release"} (откроется в новой вкладке)`);
+      link.setAttribute("aria-label", `${m.name} — ${m.tier === "nexusmods" ? "Открыть NexusMods" : "Релиз GitHub"} (откроется в новой вкладке)`);
       head.append(link);
     }
+    const verTxt = String(m.version || "").trim().toLowerCase() === "latest" ? "Актуальная" : String(m.version || "—");
+    const licTxt = m.license && String(m.license).trim().toLowerCase() !== "none" ? ` · ${m.license}` : "";
     const badges = mk("div", "badge-row", "", [
-      makeBadge(m.trust === "verified" ? "Verified" : m.trust === "nexus_compliant" ? "Nexus Compliant" : "Community",
+      makeBadge(m.trust === "verified" ? "Проверен" : m.trust === "nexus_compliant" ? "Официальный NexusMods" : "Сообщество",
         m.trust === "verified" ? "badge-ok" : "badge-info"),
-      makeBadge(`${m.version} · ${m.license}`, "badge-info"),
+      makeBadge(`${verTxt}${licTxt}`, "badge-info"),
     ]);
     if (m.recommended) {
       const recLbl = String(m.recommended_label || "").trim();
@@ -560,7 +562,7 @@
       const depsUsing = (window.DSB.mods || [])
         .filter((m) => installedIds.has(m.id) && m.id !== ins.mod_id && Array.isArray(m.requires) && m.requires.includes(ins.mod_id))
         .map((m) => m.name || m.id);
-      const btn = makeBtn("Откатить (Rollback)", "btn-danger btn-xs");
+      const btn = makeBtn("Откатить", "btn-danger btn-xs");
       btn.addEventListener("click", safeAction(btn, async () => {
         const depWarn = depsUsing.length
           ? `\n\n⚠ Внимание: этот загрузчик требуется установленным модам: ${depsUsing.join(", ")}. После удаления они перестанут работать!`

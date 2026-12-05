@@ -1,4 +1,4 @@
-/* DualSense Bridge — PS5 Reactive FX, HiDPI Curve Renderer, SVG Halo, Slider Fills & Hydration (Strict CSP) */
+/* DS5SenseLink v0.8.0 — PS5 Reactive FX, HiDPI Curve Renderer, SVG Halo, Slider Fills & Hydration (Strict CSP) */
 "use strict";
 
 (function () {

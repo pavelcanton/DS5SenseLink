@@ -177,7 +177,7 @@ def _extract_dynamic_js_ids() -> set[str]:
             continue
         src = js_path.read_text(encoding="utf-8")
         dynamic_ids.update(re.findall(r'\bid\s*:\s*"([a-zA-Z0-9_-]+)"', src))
-        dynamic_ids.update(re.findall(r'makeSelect\(\s*"([a-zA-Z0-9_-]+)"', src))
+        dynamic_ids.update(re.findall(r'make(?:Opt)?Select\(\s*"([a-zA-Z0-9_-]+)"', src))
         for m in re.finditer(r'makeSlider\(\s*"([a-zA-Z0-9_-]+)"\s*,\s*"([a-zA-Z0-9_-]+)"', src):
             dynamic_ids.add(m.group(1))
             dynamic_ids.add(m.group(2))

@@ -9,11 +9,11 @@
 *Adaptive triggers, live audio-to-haptics, automatic game profiles, racing telemetry, emulator gyro & Mod Hub for **Sony DualSense** and **DualSense Edge** on **Windows 10 / 11***
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
-[![Release v0.7.0](https://img.shields.io/badge/Release-v0.7.0-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0)
+[![Release v0.8.0](https://img.shields.io/badge/Release-v0.8.0-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.0)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[![Download DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-v0.7.0%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
+[![Download DS5SenseLink.exe](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20DS5SenseLink.exe-v0.8.0%20(Windows)-0070f3?style=for-the-badge)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 
 </div>
 
@@ -21,15 +21,15 @@
 
 Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get adaptive triggers, live audio-to-haptics, automatic per-game profiles, racing sim telemetry, emulator gyro support, and 1-click mod management. Runs with **zero kernel drivers**, **zero controller flash writes**, and **strict anti-cheat safety**.
 
-| ⚡ Simple Mode — Dark Theme | ☀️ Simple Mode — Light Theme |
+| ⚡ Simple Mode — English (Dark) | ☀️ Simple Mode — Light Theme |
 | :---: | :---: |
-| [![DS5SenseLink — Simple Mode (Dark Theme)](docs/screenshots/easy_mode_dark.png)](docs/screenshots/easy_mode_dark.png) | [![DS5SenseLink — Simple Mode (Light Theme)](docs/screenshots/easy_mode_light.png)](docs/screenshots/easy_mode_light.png) |
+| [![DS5SenseLink — Simple Mode (English Dark)](docs/screenshots/easy_mode_en_dark.png)](docs/screenshots/easy_mode_en_dark.png) | [![DS5SenseLink — Simple Mode (Light Theme)](docs/screenshots/easy_mode_light.png)](docs/screenshots/easy_mode_light.png) |
 
 ---
 
 ## Quick Start (30 Seconds)
 
-1. **Download [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** from [GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0) *(no Python or drivers required)*.
+1. **Download [`DS5SenseLink.exe`](https://github.com/pavelcanton/DS5SenseLink/releases/latest)** from [GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.0) *(no Python or drivers required)*.
 2. **Double-click to launch** — it sits quietly in the Windows System Tray (no black console window) and opens the local Web UI in your browser.
 3. **Connect your DualSense** and pick a feel mode (**Auto**, **FPS**, **Race**, **Story**, or **Eco**) — everything else adapts automatically.
 
@@ -40,8 +40,8 @@ Connect your controller over **USB-C**, **DS5Dongle**, or **Bluetooth** to get a
 
 ## Key Features
 
-- **Simple Mode & Pro Workbench**  
-  Starts in a calm **Simple Mode** with 5 feel presets, 2 strength sliders, a live interactive controller view, and a **Feel Playground** to test trigger recoil, bow tension, ABS braking, and rain right in your hands. Switch anytime with zero reload into the 9-tab **Pro Studio** (force-curve painter, haptics EQ, audio mixer, stick drift test, and OBS overlay).
+- **Simple Mode, Pro Workbench & Instant `🌐 RU / EN` Language Switcher**  
+  Starts in a calm **Simple Mode** with 5 feel presets, 2 strength sliders, a live interactive controller view, and a **Feel Playground** to test trigger recoil, bow tension, ABS braking, and rain right in your hands. Switch anytime with zero reload between **Simple / Pro** (9-tab studio) and **Russian ↔ English** via the header toggle (or `?lang=en`).
 
 - **Automatic Per-Game Profiles & Smart Yield**  
   Automatically discovers installed games across **9 launchers** (Steam, Epic Games, Xbox / Game Pass, GOG, EA App, Ubisoft Connect, Rockstar, Battle.net, Heroic) plus your own folders. Includes **87 curated games**: when a game natively supports DualSense over USB, DS5SenseLink automatically yields the controller so nothing conflicts.

@@ -10,7 +10,7 @@ assignees: []
 A concise description of the bug or unexpected behavior.
 
 ## Environment
-- **DS5SenseLink version:** (e.g., `v0.7.0` or commit hash)
+- **DS5SenseLink version:** (e.g., `v0.8.0` or commit hash)
 - **Windows version & build:** (e.g., Windows 10 22H2 Build 19045 / Windows 11 24H2 Build 26100)
 - **Python version:** (e.g., `3.13.x`)
 - **Controller model / revision:** (e.g., `BDM-060` / `CFI-ZCT2W`, `BDM-050` / `CFI-ZCT1W`, `DualSense Edge` / `CFI-ZCP1`, or `Mock Mode`)

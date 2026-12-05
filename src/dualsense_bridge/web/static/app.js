@@ -1,9 +1,9 @@
-/* DualSense Bridge Workbench — Core UI, WS Fan-Out, Connection & Audio/Output Controls (CSP-safe) */
+/* DS5SenseLink v0.8.0 — Core UI, WS Fan-Out, Connection & Audio/Output Controls (CSP-safe) */
 "use strict";
 const $ = (id) => document.getElementById(id);
 const LOOPBACK_MODE_LABELS = {
-  process_loopback: "Process Loopback",
-  system_loopback_fallback: "System Fallback",
+  process_loopback: "Захват процесса",
+  system_loopback_fallback: "Системный звук",
 };
 const MOCK_THROTTLE_MS = 45;
 const WS_BASE_BACKOFF_MS = 500;
@@ -387,12 +387,12 @@ function renderAudioSnapshot(audio, standbyNoHw = false) {
     window.DSB_WIDGETS.pushVcmSample(rmsL, rmsR, audio.last_bt_tlv_0x12_hex || "");
   }
   const mic = audio.mic_telemetry || {};
-  const fmtDb = (v) => { const n = finiteNum(v, NaN); return Number.isFinite(n) ? `${n} dB` : "—"; };
+  const fmtDb = (v) => { const n = finiteNum(v, NaN); return Number.isFinite(n) ? `${n} дБ` : "—"; };
   setText($("m-mic-in"), fmtDb(mic.input_rms_db)); setText($("m-mic-out"), fmtDb(mic.output_rms_db));
   setText($("m-mic-gain"), fmtDb(mic.gate_gain_db));
   const micPeak = finiteNum(mic.peak_level, NaN);
   setText($("m-mic-peak"), Number.isFinite(micPeak) ? micPeak : "—");
-  setText($("mic-gate-badge"), mic.gate_open ? "Gate: OPEN" : "Gate: Closed (-30 dB)");
+  setText($("mic-gate-badge"), mic.gate_open ? "Шумодав: открыт" : "Шумодав: закрыт (−30 дБ)");
 }
 function renderBatteryPill(inp, connected) {
   const pill = $("pill-battery");
@@ -421,7 +421,7 @@ function renderDeviceMeta(dev, snap = null) {
   if (dev.update_version) parts.push(`Update: ${dev.update_version}`);
   if (dev.hardware_info) parts.push(`HW: ${dev.hardware_info}`);
   if (dev.build_date) parts.push(`Build: ${dev.build_date}`);
-  if (dev.serial) parts.push(`S/N: ${dev.serial}`);
+  if (dev.serial) parts.push(`S/N: ${dev.serial === "<redacted>" ? "<скрыто>" : dev.serial}`);
   if (brev && brev.firmware_advisory) parts.push(`Совет: ${brev.firmware_advisory}`);
   if (parts.length) { setText($("m-hw-meta"), parts.join(" · ")); box.classList.remove("hidden"); }
   else box.classList.add("hidden");
@@ -470,7 +470,7 @@ function renderConnectionAndYieldStatus(connected, connMode, arb, isMock, standb
     setText(yieldPill, "Мост: Пауза"); setClass(yieldPill, "pill pill-warn");
     setText(yieldBadge, "Пауза (вручную)"); setClass(yieldBadge, "badge badge-warn");
   } else if (arb.yield_active) {
-    const lbl = `YIELD: ${arb.yield_reason || "native"}`;
+    const lbl = `Уступка: ${arb.yield_reason || "native"}`;
     setText(yieldPill, lbl); setClass(yieldPill, "pill pill-warn");
     setText(yieldBadge, lbl); setClass(yieldBadge, "badge badge-warn");
   } else {
@@ -498,13 +498,15 @@ function renderSnapshot(snap) {
   lastIsMock = effMock;
   announceConnectionTransitions(effConnected, connMode);
   renderConnectionAndYieldStatus(effConnected, connMode, arb, effMock, standbyNoHw, Boolean(snap.manual_pause));
-  const srcName = String(arb.active_source || "DEFAULT").trim() || "DEFAULT";
+  const srcRaw = String(arb.active_source || "DEFAULT").trim() || "DEFAULT";
+  const srcName = window.DSB_RU && typeof window.DSB_RU.formatSource === "function" ? window.DSB_RU.formatSource(srcRaw) : srcRaw;
   const srcLbl = String(arb.label || "").trim();
-  const srcTxt = !srcLbl || srcLbl.toLowerCase() === srcName.toLowerCase() ? `Слой: ${srcName}` : `Слой: ${srcName} (${srcLbl})`;
+  const srcTxt = !srcLbl || srcLbl.toLowerCase() === srcRaw.toLowerCase() ? `Слой: ${srcName}` : `Слой: ${srcName} (${srcLbl})`;
   setText($("pill-source"), srcTxt);
   setAttr($("pill-source"), "title", srcTxt);
   renderBatteryPill(inp, effConnected);
-  setText($("device-mode-badge"), standbyNoHw ? "DualSense не подключён" : (dev.product_name || "DualSense"));
+  const rawProd = dev.product_name || "DualSense";
+  setText($("device-mode-badge"), standbyNoHw ? "DualSense не подключён" : (effMock && rawProd.includes("Mock") ? "DualSense (Mock-симулятор)" : rawProd));
   renderDeviceMeta(standbyNoHw ? {} : dev, standbyNoHw ? null : snap);
   syncPolicyControlsFromSnapshot(arb, connMode, effMock);
   const simpleUi = isSimpleUiMode();

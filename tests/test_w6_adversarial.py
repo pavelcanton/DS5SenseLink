@@ -1322,7 +1322,7 @@ def test_w6_edge_playwright_feat02_feat04_overlay_zero_csp_errors(
                 )
                 page.wait_for_function(
                     "() => (document.getElementById('fw3-pl-status')?.textContent || '')"
-                    ".includes('Auto-Follow')",
+                    ".includes('авто-захват')",
                     timeout=5_000,
                 )
 

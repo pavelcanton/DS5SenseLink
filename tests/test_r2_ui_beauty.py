@@ -1488,7 +1488,7 @@ def test_r2_playwright_live_multi_viewport_beauty_and_layout_e2e() -> None:
                 if vp_name in ("1440", "1280"):
                     assert chrome["rows"] == 1, f"{vp_name}: expected 1 tab row"
                     assert chrome["navH"] <= 64, f"{vp_name}: tabsHeight={chrome['navH']} > 64"
-                assert chrome["pillSource"] == "Слой: DEFAULT"
+                assert chrome["pillSource"] == "Слой: По умолчанию"
 
                 for tab_id in all_tabs:
                     page.click(f"#tab-btn-{tab_id}")

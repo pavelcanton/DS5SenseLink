@@ -1,4 +1,4 @@
-/* DualSense Bridge v0.6.4 — Synchronous Zero-FOUC Theme & Mode Boot (Strict CSP) */
+/* DS5SenseLink v0.8.0 — Synchronous Zero-FOUC Theme & Mode Boot (Strict CSP) */
 "use strict";
 
 (function () {

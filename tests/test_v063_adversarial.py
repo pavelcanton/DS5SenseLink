@@ -96,17 +96,17 @@ def _contrast_ratio(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float
 @pytest.mark.unit
 def test_v063_version_bump_and_static_architecture_invariants() -> None:
     """Verify v0.6.4 version bump across files plus strict LOC/AST/layout caps."""
-    assert __version__ == "0.7.0"
+    assert __version__ == "0.8.0"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.7.0"' in pyproject
+    assert 'version = "0.8.0"' in pyproject
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     html_lines = html.splitlines()
     assert len(html_lines) < 795
-    assert "v0.7.0" in html
+    assert "v0.8.0" in html
     bug_tpl = (REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.md").read_text(
         encoding="utf-8"
     )
-    assert "v0.7.0" in bug_tpl and "v0.5.0" not in bug_tpl
+    assert "v0.8.0" in bug_tpl and "v0.5.0" not in bug_tpl
     core_py = list((REPO_ROOT / "src" / "dualsense_bridge" / "core").glob("*.py"))
     assert len(core_py) == 19
     static_entries = list(STATIC_DIR.iterdir())
@@ -1154,7 +1154,7 @@ def _verify_pro_standby_mock_and_simple_demo(page: Any) -> None:
     page.click("#btn-health-reset")
     page.wait_for_timeout(250)
     assert page.evaluate("() => window.__hlFl") == []
-    assert page.text_content("#health-imu-badge") == "IMU 0x05: Fallback"
+    assert page.text_content("#health-imu-badge") == "IMU 0x05: Стандарт"
 
     # 2. Tab 3 Audio / Channel Test Russian standby wording (0 "mock" leak!)
     page.click("#tab-btn-audio")

@@ -1,4 +1,4 @@
-/* DualSense Bridge — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
+/* DS5SenseLink v0.8.0 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
 "use strict";
 
 (function () {

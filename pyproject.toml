@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ds5-senselink"
-version = "0.7.0"
+version = "0.8.0"
 description = "DS5SenseLink — open-source MIT DualSense PC software adapter, Trigger Lab, Audio/Haptics DSP & DSX UDP workbench"
 readme = "README.md"
 license = "MIT"

@@ -489,7 +489,7 @@ function walkText(n) {
   await tick();
   await tick();
   assert.strictEqual(app.byId.get("fw3-mp-conn-badge").textContent, "Подключено: 0/4");
-  assert.strictEqual(app.byId.get("health-imu-badge").textContent, "IMU 0x05: Fallback");
+  assert.strictEqual(app.byId.get("health-imu-badge").textContent, "IMU 0x05: Стандарт");
 
   // Spec #14: With 0 scanned games, Dropzone select & auto-matcher use catalog fallback
   const nxSel = app.byId.get("easy-nexus-mod-select");
@@ -585,7 +585,7 @@ function walkText(n) {
   ];
   assert.strictEqual(app.byId.get("live-hap-badge").textContent, "LIVE: ожидание DualSense");
   assert.strictEqual(app.byId.get("fw3-mp-conn-badge").textContent, "Подключено: 0/4");
-  assert.strictEqual(app.byId.get("health-imu-badge").textContent, "IMU 0x05: Fallback");
+  assert.strictEqual(app.byId.get("health-imu-badge").textContent, "IMU 0x05: Стандарт");
   for (const id of benchIds) {
     const b = app.byId.get(id);
     assert.strictEqual(b.disabled, true, `${id} must be disabled in Standby`);
@@ -598,7 +598,7 @@ function walkText(n) {
   assert.strictEqual(app.byId.get("fw3-mp-conn-badge").textContent, "Подключено: 0/4");
   assert.ok(!walkText(app.byId.get("fw3-multipad-card")).includes("Mock"));
   await app.byId.get("btn-health-reset").listeners.get("click")[0]();
-  assert.strictEqual(app.byId.get("health-imu-badge").textContent, "IMU 0x05: Fallback");
+  assert.strictEqual(app.byId.get("health-imu-badge").textContent, "IMU 0x05: Стандарт");
 
   // Tab 3 live start & channel test in Standby mask "mock"
   await app.byId.get("btn-live-start").listeners.get("click")[0]();
@@ -1024,7 +1024,7 @@ def test_v063_e2e_live_edge_overlay_dropzone_delete_pico_standby_and_light_canva
             page.click("#btn-health-reset")
             page.wait_for_timeout(250)
             assert page.evaluate("() => window.__hlFlicker") == []
-            assert page.text_content("#health-imu-badge") == "IMU 0x05: Fallback"
+            assert page.text_content("#health-imu-badge") == "IMU 0x05: Стандарт"
             _maybe_save_screenshot(page, "v063_pro_standby_health_lab.png")
 
             # Tab 3 Audio: honest Standby channel-test & live-start (zero "mock" leak!)
