@@ -1,9 +1,9 @@
-/* DS5SenseLink v0.8.0 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
+/* DS5SenseLink v0.8.1 — Native OBS / Streamer Transparent HUD Overlay (Strict CSP, zero inline styles) */
 "use strict";
 
 (function () {
   const $ = (id) => document.getElementById(id);
-  const VALID_SECTIONS = new Set(["triggers", "haptics", "gyro", "battery"]);
+  const VALID_SECTIONS = new Set(["triggers", "haptics", "gyro", "battery", "pad"]);
   const VALID_LAYOUTS = new Set(["full", "compact", "minimal", "bar", "strip"]);
   const VALID_THEMES = new Set(["dark", "light", "glass", "minimal", "esports", "chroma"]);
   const OPACITY_BUCKETS = [0, 25, 50, 75, 90, 100];
@@ -12,12 +12,12 @@
     en: {
       offline: "OFFLINE", reconnecting: "RECONNECTING", bat: "BAT", batErr: "BAT ERR",
       paused: "PAUSED", idle: "IDLE", yield: "YIELD",
-      triggers: "TRIGGERS L2 / R2", haptics: "VCM HAPTICS", gyro: "GYRO / TILT",
+      triggers: "TRIGGERS L2 / R2", haptics: "VCM HAPTICS", gyro: "GYRO / TILT", pad: "INPUT PAD",
     },
     ru: {
       offline: "ОЖИДАНИЕ", reconnecting: "ПОДКЛЮЧЕНИЕ", bat: "ЗАРЯД", batErr: "ЗАРЯД ОШ.",
       paused: "ПАУЗА", idle: "ПОКОЙ", yield: "УСТУПКА",
-      triggers: "КУРКИ L2 / R2", haptics: "VCM ХАПТИКА", gyro: "ГИРОСКОП",
+      triggers: "КУРКИ L2 / R2", haptics: "VCM ХАПТИКА", gyro: "ГИРОСКОП", pad: "ГЕЙМПАД",
     },
   };
   const MOTOR_STATUS_RU = {
@@ -70,6 +70,7 @@
   let hasConnectedOnce = false;
   let wsTelemetryEpoch = 0;
   let batteryHidden = false;
+  let padVisible = false;
   let activeLang = "en";
   let activeTheme = "dark";
   let activeLayout = "full";
@@ -284,9 +285,11 @@
     setText($("ov-lbl-triggers"), txt("triggers"));
     setText($("ov-lbl-haptics"), txt("haptics"));
     setText($("ov-lbl-gyro"), txt("gyro"));
+    setText($("ov-lbl-pad"), txt("pad"));
     setText($("ov-conn"), txt("offline"));
     setText($("ov-battery"), `${txt("bat")} —`);
     setText($("ov-hap-mode"), txt("idle"));
+    setText($("ov-pad-act"), txt("idle"));
 
     const rawShow = params.get("show");
     if (rawShow !== null && rawShow.trim() !== "") {
@@ -295,10 +298,13 @@
       );
       if (requested.size > 0) {
         batteryHidden = !requested.has("battery");
+        padVisible = requested.has("pad");
+        if (root && padVisible) setAttr(root, "data-ov-pad", "1");
         const map = {
           triggers: $("ov-sec-triggers"),
           haptics: $("ov-sec-haptics"),
           gyro: $("ov-sec-gyro"),
+          pad: $("ov-sec-pad"),
           battery: $("ov-battery"),
         };
         Object.entries(map).forEach(([key, node]) => {
@@ -315,7 +321,7 @@
           colMain.hidden = hideMain;
         }
         const bodyWrap = $("ov-body");
-        const hideBody = hideMain && !requested.has("gyro");
+        const hideBody = hideMain && !requested.has("gyro") && !padVisible;
         if (bodyWrap) {
           bodyWrap.classList.toggle("hidden", hideBody);
           bodyWrap.hidden = hideBody;
@@ -618,6 +624,26 @@
       : [0, 0, 0];
     setText($("ov-gyro-val"), gyro.join(", "));
     drawGyroDot(gyro, connected ? inp.accel : [0, 0, 0]);
+    renderMiniPad(inp, connected, lbHex, l2, r2);
+  }
+
+  function renderMiniPad(inp, connected, lbHex, l2, r2) {
+    if (!padVisible) return;
+    const b0 = connected ? (clampByte(inp.buttons_0) & 0xf0) : 0, b1 = connected ? clampByte(inp.buttons_1) : 0, b2 = connected ? clampByte(inp.buttons_2) : 0;
+    const dp = connected ? Math.round(safeNum(inp.dpad, 8)) : 8;
+    let act = (l2 > 8 ? 1 : 0) + (r2 > 8 ? 1 : 0);
+    const tog = (id, on) => { const n = $(id); if (on) act += 1; if (n && n.classList) n.classList.toggle("pad-on", Boolean(on)); };
+    [["ov-pad-squ", b0 & 0x10], ["ov-pad-cro", b0 & 0x20], ["ov-pad-cir", b0 & 0x40], ["ov-pad-tri", b0 & 0x80],
+     ["ov-pad-l1", b1 & 0x01], ["ov-pad-r1", b1 & 0x02], ["ov-pad-cre", b1 & 0x10], ["ov-pad-opt", b1 & 0x20],
+     ["ov-pad-ps", b2 & 0x01], ["ov-pad-tp", b2 & 0x02], ["ov-pad-ls", b1 & 0x40], ["ov-pad-rs", b1 & 0x80],
+     ["ov-pad-du", dp === 0 || dp === 1 || dp === 7], ["ov-pad-dr", dp === 1 || dp === 2 || dp === 3],
+     ["ov-pad-dd", dp === 3 || dp === 4 || dp === 5], ["ov-pad-dl", dp === 5 || dp === 6 || dp === 7]].forEach(([i, on]) => tog(i, on));
+    setAttr($("ov-pad-l2"), "width", Math.round((l2 / 255) * 44)); setAttr($("ov-pad-r2"), "width", Math.round((r2 / 255) * 44));
+    const st = (v) => ((connected ? clampByte(safeNum(v, 128)) : 128) - 128) / 128 * 6.5;
+    setAttr($("ov-pad-ls"), "cx", (82 + st(inp.lx)).toFixed(1)); setAttr($("ov-pad-ls"), "cy", (74 + st(inp.ly)).toFixed(1));
+    setAttr($("ov-pad-rs"), "cx", (138 + st(inp.rx)).toFixed(1)); setAttr($("ov-pad-rs"), "cy", (74 + st(inp.ry)).toFixed(1));
+    setAttr($("ov-pad-lbl"), "stroke", lbHex); setAttr($("ov-pad-lbr"), "stroke", lbHex);
+    setText($("ov-pad-act"), !connected ? txt("offline") : (act > 0 ? `ACT ${act}` : txt("idle")));
   }
 
   function fetchInitialState() {

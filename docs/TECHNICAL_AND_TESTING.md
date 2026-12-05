@@ -22,7 +22,7 @@
 ### Среда исполнения, Web UI и автоматика
 - **Событийные наблюдатели без скрытых окон:** hot-plug через `cfgmgr32.dll!CM_Register_Notification`, сон/пробуждение и блокировка экрана через `Win32PowerEventsWatcher` (`PowerRegisterSuspendResumeNotification` + `WTSRegisterSessionNotification`), мониторинг дефолтного аудио через `IMMNotificationClient`.
 - **Multi-Pad, 4-слотовый DSU и телеметрия гонок:** до 4 геймпадов (P1–P4), 4-слотовый loopback CemuHook/DSU (`127.0.0.1:26760`, 7 эмуляторов), однопортовые приёмники телеметрии (Forza `:5300`, F1 `:20777`, Codemasters `:20778`, BeamNG `:4444`, Assetto Corsa SHM, ETS2/ATS SCS SHM), DSX Legacy UDP `:6969` и Read-Only Wiretap.
-- **Web UI (`RU / EN`) и OBS `/overlay` v2:** 16 плоских JS-модулей (`src/dualsense_bridge/web/static/`), строгий CSP (`default-src 'self'; script-src 'self'; style-src 'self'`, `0` `.style.*` и `innerHTML`), мгновенное переключение **Русский ↔ English** без перезагрузки (`window.DSB_I18N`, `?lang=en|ru`, `localStorage`), WCAG 2.2 AA/AAA (тёмная/светлая тема + `forced-colors`), синхронный `theme_boot.js`, `<dialog>` со стеком `Escape`, Feel Playground, 68×20 sparklines, осциллографы VCM/A2T, рецепты `DSB1:` / `DSB2:` и Zero-PII бэкап настроек (`GET /api/config/export`, `POST /api/config/import`).
+- **Web UI (`RU / EN`), App Window (`--app=`) и OBS `/overlay` v2:** 16 плоских JS-модулей (`src/dualsense_bridge/web/static/`), динамический `/manifest.webmanifest`, запуск в отдельном десктопном окне Edge/Chrome `--app=` по умолчанию (`--app-window` / `--browser`, тумблер в трее и UI), опциональные настраиваемые глобальные хоткеи Win32 `RegisterHotKey` (`WM_HOTKEY`, выключены по умолчанию, `0` хуков `WH_KEYBOARD_LL`), горячие клавиши UI (`Shift+Esc`, `Alt+1..9`), строгий CSP (`default-src 'self'; script-src 'self'; style-src 'self'`, `0` `.style.*` и `innerHTML`), мгновенное переключение **Русский ↔ English**, WCAG 2.2 AA/AAA, опциональный мини-силуэт геймпада в OBS HUD (`?show=...,pad`) и Zero-PII бэкап настроек (`GET/POST /api/desktop-prefs`, `/api/config/export`, `/api/config/import`).
 - **System Doctor и Mod Hub:** 14 read-only проверок, 6 allowlisted действий, экспорт отчёта в Zero-PII JSON/Markdown; 9 read-only лаунчеров + пользовательские папки (глубина `<= 3`), атомарные download-first обновления модов с проверкой SHA-256 и откатом в 1 клик.
 - **Режим «С дивана» (Couch Mode):** принудительно выключен по умолчанию (`chords_enabled = False`, `couchNavEnabled = False`), без `SendInput`, блокируется при `yield_active` и потере фокуса окна.
 
@@ -44,6 +44,7 @@ ds5-senselink trigger-test --preset heavy_rifle --side right --mock
 
 # Запуск сервера Web UI + DSX UDP :6969
 ds5-senselink serve --host 127.0.0.1 --port 8765 --udp-port 6969
+ds5-senselink serve --browser                      # открыть в обычной вкладке браузера вместо --app=
 ds5-senselink serve --mock --tray --dsu-port 26760
 ds5-senselink serve --minimized --dsu-port 26760   # включает --tray и --no-browser
 
@@ -91,14 +92,14 @@ python scripts/build_exe.py --smoke-only
 
 Проект проверяется локально и в [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) на **Windows (Python 3.13 + Node 24)** и **Ubuntu (Semgrep + pip-audit)**:
 
-| Проверка | Показатель (`v0.8.0`) | Команда |
+| Проверка | Показатель (`v0.8.1`) | Команда |
 | --- | --- | --- |
-| **Полный `pytest` + ветвление** | **1 746 тестов**, **96.05%** branch+statement coverage (порог `>= 95%`) | `python -m pytest -q --cov-branch --cov-fail-under=95` |
+| **Полный `pytest` + ветвление** | **1 754 теста**, **96.01%** branch+statement coverage (порог `>= 95%`) | `python -m pytest -q --cov-branch --cov-fail-under=95` |
 | **Фаззинг (`Hypothesis`)** | **7 205** проверок (stateful + экстремальные числа, пути, HID, JSON) | `python -m pytest -q --no-cov tests/test_fuzz_properties.py tests/test_v064_hypothesis_stateful.py` |
 | **Многопоточный стресс & AST-мутации** | `0%` flake, **97.2%** mutation score (`35/36`) | `python -m pytest -q --no-cov tests/test_v064_concurrency_chaos.py tests/test_w5_r2_cov_and_mutants.py` |
 | **Сборка и smoke-тест `.exe`** | **11/11** (`0` утечек Win32 / `_MEI*`) | `python -m pytest -v --no-cov tests/test_exe_packaging.py` |
 | **Линтер `ruff`** | **0 ошибок** | `python -m ruff check src tests run.py scripts dualsense_bridge.spec` |
-| **Строгая типизация `mypy --strict`** | **0 ошибок** (**213** файлов) | `python -m mypy --strict --explicit-package-bases src tests run.py scripts` |
+| **Строгая типизация `mypy --strict`** | **0 ошибок** (**214** файлов) | `python -m mypy --strict --explicit-package-bases src tests run.py scripts` |
 | **Синтаксис JS (`Node 24`)** | **16/16** модулей OK | `Get-ChildItem src/dualsense_bridge/web/static/*.js \| ForEach-Object { node --check $_.FullName }` |
 | **SAST (`Semgrep`) + инварианты** | **0 находок** (включая `.semgrep/dualsense_invariants.yml`) | `semgrep --error --config p/security-audit --config p/secrets --config p/github-actions --config .semgrep/dualsense_invariants.yml src run.py scripts dualsense_bridge.spec .github` |
 | **Аудит зависимостей (`pip-audit`)** | **0 уязвимостей** (хэш-закреплённый `requirements.lock`) | `pip-audit --strict --require-hashes --disable-pip -r requirements.lock` |

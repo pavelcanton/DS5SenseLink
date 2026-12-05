@@ -38,6 +38,7 @@ from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.profiles import TriggerConfigModel
 from dualsense_bridge.core.recipes import encode_triggers_recipe
 from dualsense_bridge.core.win32_tray import NullTrayBackend, TrayState
+from dualsense_bridge.core.win32_tray import build_tray_state as _build_tray_state
 from dualsense_bridge.doctor import actions as _doc_actions
 from dualsense_bridge.doctor import report_export as _doc_export
 from dualsense_bridge.doctor.models import DiagnosticItem, DiagnosticReport
@@ -664,7 +665,7 @@ def test_cli_runtime_tray_lifecycle_callbacks_and_teardown(
             get_state=lambda: SimpleNamespace(preset="shooter")
         ),
     )
-    ts = _cli_runtime.build_tray_state(fake_eng)  # type: ignore[arg-type]
+    ts = _build_tray_state(fake_eng)  # type: ignore[arg-type]
     assert ts.auto_eco_enabled is False and ts.easy_preset == "shooter" and ts.low_battery is True
 
     # Snapshot with explicit easy dict & auto_eco_throttle_enabled present
@@ -680,7 +681,7 @@ def test_cli_runtime_tray_lifecycle_callbacks_and_teardown(
             "easy": {"preset": "racing"},
         },
     )
-    ts2 = _cli_runtime.build_tray_state(direct_eng)  # type: ignore[arg-type]
+    ts2 = _build_tray_state(direct_eng)  # type: ignore[arg-type]
     assert ts2.easy_preset == "racing" and ts2.auto_eco_enabled is True
 
     actions_log: list[str] = []

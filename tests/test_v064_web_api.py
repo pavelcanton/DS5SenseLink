@@ -121,7 +121,7 @@ async def _csrf_headers(client: TestClient[Any, Any]) -> dict[str, str]:
 async def test_error_codes_csrf_and_duplicate_json_key_rejection(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert __version__ == "0.8.0"
+    assert __version__ == "0.8.1"
     _, app = _make_isolated_app(tmp_path, monkeypatch)
     async with TestClient(TestServer(app)) as client:
         hdrs = await _csrf_headers(client)
@@ -227,14 +227,14 @@ async def test_doctor_export_zero_pii_and_action_allowlist(
         r_json = await client.get("/api/doctor/export?format=json")
         assert r_json.status == 200
         dj = (await r_json.json())["data"]
-        assert dj["app_version"] == "0.8.0"
+        assert dj["app_version"] == "0.8.1"
         assert isinstance(dj["markdown"], str) and "# DS5SenseLink" in dj["markdown"]
         assert isinstance(dj["json"], dict) and isinstance(dj["generated_at"], float)
         _assert_zero_pii(dj, (str(tmp_path), "C:\\Users\\"))
 
         r_md = await client.get("/api/doctor/export?format=markdown")
         assert r_md.status == 200
-        assert (await r_md.json())["data"]["app_version"] == "0.8.0"
+        assert (await r_md.json())["data"]["app_version"] == "0.8.1"
 
         assert (await client.get("/api/doctor/export?format=xml")).status == 400
         assert (await client.get("/api/doctor/export?extra=1")).status == 400

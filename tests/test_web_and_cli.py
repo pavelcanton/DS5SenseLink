@@ -1839,7 +1839,13 @@ def test_cli_serve_security_port_busy_lifecycle_and_entrypoints(
 
         # udp_port=0 + open_browser=True
         tcp3 = _find_free_tcp_port()
-        with patch("dualsense_bridge.cli.webbrowser.open") as mock_open:
+        with (
+            patch(
+                "dualsense_bridge.web._client_discovery.launch_chromium_app_window",
+                return_value=False,
+            ),
+            patch("dualsense_bridge.cli.webbrowser.open") as mock_open,
+        ):
             t3 = asyncio.create_task(
                 _run_serve(
                     host="127.0.0.1",

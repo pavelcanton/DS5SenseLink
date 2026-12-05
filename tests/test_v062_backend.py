@@ -77,13 +77,13 @@ def _stale_pre_v061_mod(raw: dict[str, Any], **overrides: Any) -> dict[str, Any]
 def test_v062_version_bump_package_pyproject_and_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert __version__ == "0.8.0"
+    assert __version__ == "0.8.1"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.8.0"' in pyproject
+    assert 'version = "0.8.1"' in pyproject
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert "0.8.0" in capsys.readouterr().out
+    assert "0.8.1" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -619,6 +619,10 @@ def test_v062_single_instance_double_click_reopens_browser_and_messagebox_gating
             monkeypatch.delenv("DUALSENSE_NO_BROWSER", raising=False)
             with (
                 patch("dualsense_bridge.cli._run_serve", side_effect=OSError("port busy")),
+                patch(
+                    "dualsense_bridge.web._client_discovery.launch_chromium_app_window",
+                    return_value=False,
+                ),
                 patch("dualsense_bridge.cli._open_browser_url", side_effect=opened_urls.append),
                 patch.object(_cli_runtime, "show_windows_error_dialog") as mock_dlg,
             ):
@@ -878,7 +882,7 @@ def test_v062_judge_onefile_ancestor_console_devnull_ctl_tray_and_dialog(
     eng_standby = DualSenseWorkbenchEngine(
         mock_standby, profile_dir=tmp_path / "tray_standby", explicit_mock=False
     )
-    st_standby = _cli_runtime.build_tray_state(eng_standby)
+    st_standby = cli._build_tray_state(eng_standby)
     assert st_standby.connected is False
     assert st_standby.battery_percent == 0
     assert st_standby.battery_status == "unknown"
@@ -889,7 +893,7 @@ def test_v062_judge_onefile_ancestor_console_devnull_ctl_tray_and_dialog(
     eng_explicit = DualSenseWorkbenchEngine(
         mock_explicit, profile_dir=tmp_path / "tray_explicit", explicit_mock=True
     )
-    st_explicit = _cli_runtime.build_tray_state(eng_explicit)
+    st_explicit = cli._build_tray_state(eng_explicit)
     assert st_explicit.connected is True
     assert st_explicit.battery_percent > 0
     mock_explicit.close()

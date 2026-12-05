@@ -300,7 +300,13 @@ def test_w5_perf07_lazy_cli_imports_monkeypatches_and_lazy_catalog() -> None:
     # Verify CLI monkeypatch seams resolve cleanly
     with patch("dualsense_bridge.cli.asyncio.run", side_effect=lambda c: c.close()):
         assert cli.main(["serve", "--mock", "--no-browser", "--udp-port", "0"]) == 0
-    with patch("dualsense_bridge.cli.webbrowser.open") as mock_open:
+    with (
+        patch(
+            "dualsense_bridge.web._client_discovery.launch_chromium_app_window",
+            return_value=False,
+        ),
+        patch("dualsense_bridge.cli.webbrowser.open") as mock_open,
+    ):
         cli._announce_server_ready("127.0.0.1", 8765, "DS5", open_browser=True)
         mock_open.assert_called_once_with("http://127.0.0.1:8765")
 

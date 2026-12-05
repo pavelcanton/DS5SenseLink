@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — RU/EN i18n Engine, Russian Microcopy, Error Translator & Formatters (Strict CSP) */
+/* DS5SenseLink v0.8.1 — RU/EN i18n Engine, Russian Microcopy, Error Translator & Formatters (Strict CSP) */
 "use strict";
 
 (function () {
@@ -569,6 +569,21 @@
     "Нажмите «Показать паспорт» для генерации Zero-PII отчёта (MAC, серийный номер и локальные пути исключены).": "Click \"Show Passport\" to generate a Zero-PII report (MAC, serial number & local paths excluded).",
     "По ": "Over ", " мост автоматически уступает HID и 4-кан. WASAPI нативным играм (TLOU 1/2, GTA V Enhanced, KCD II, DOOM: The Dark Ages). По обычному ": " the bridge automatically yields HID & 4-ch WASAPI to native games (TLOU 1/2, GTA V Enhanced, KCD II, DOOM: The Dark Ages). Over standard ",
     " автоматически включает профиль и BT 0x32 Audio-to-Haptics.": " it automatically activates your profile and BT 0x32 Audio-to-Haptics.",
+    "Силуэт геймпада": "Controller Silhouette", "Вкл (show=...,pad)": "On (show=...,pad)", "Выкл": "Off", "Откл": "Off", "Конфликт": "Conflict",
+    "Окно приложения и горячие клавиши": "App Window & Global Hotkeys", "Трей: активен": "Tray: Active", "Трей: не запущен": "Tray: Not running",
+    "Режим открытия интерфейса": "UI Launch Mode", "Обычная вкладка браузера": "Regular Browser Tab", "Сбросить по умолчанию": "Reset to Defaults",
+    "Отдельное окно приложения (Edge/Chrome --app)": "Standalone App Window (Edge/Chrome --app)",
+    "Включить глобальные хоткеи в играх (Win32 RegisterHotKey, опц.)": "Enable global in-game hotkeys (Win32 RegisterHotKey, opt-in)",
+    "Пауза / продолжить мост": "Pause / Resume Bridge", "Переключить пресет (Авто→Шутер→…)": "Cycle Preset (Auto→FPS→…)",
+    "Вкл/выкл Audio-to-Haptics": "Toggle Audio-to-Haptics", "Сохранить настройки окна и хоткеев": "Save Window & Hotkey Settings",
+    "Проверка наличия Edge / Chrome…": "Checking Edge / Chrome availability…",
+    "Глобальные хоткеи Win32 RegisterHotKey выключены по умолчанию (0 хуков клавиатуры, безопасно для античитов). Кликните поле и нажмите Ctrl/Alt + клавишу.": "Win32 RegisterHotKey global hotkeys are off by default (zero keyboard hooks, anti-cheat safe). Click a field and press Ctrl/Alt + key.",
+    "Edge / Chrome найден — режим отдельного окна доступен.": "Edge / Chrome found — standalone app window mode is available.",
+    "Edge / Chrome не найден — будет использована вкладка браузера по умолчанию.": "Edge / Chrome not found — default browser tab will be used.",
+    "В окне интерфейса: Shift+Esc — мгновенный стоп курков (0x05) и моторов · Alt+1..9 — переключение вкладок Pro.": "In-UI shortcuts: Shift+Esc — instant trigger (0x05) & rumble stop · Alt+1..9 — switch Pro tabs.",
+    "Настройки окна приложения и горячих клавиш сохранены.": "App window & hotkey settings saved.",
+    "Настройки окна и хоткеев сброшены по умолчанию.": "App window & hotkey settings reset to defaults.",
+    "Экстренный сброс: курки (0x05) и вибрация отключены.": "Panic reset: triggers (0x05) and rumble disabled.",
   };
 
   const EN_RX = [

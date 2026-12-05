@@ -963,7 +963,7 @@ def test_bug032_easy_playground_bt_rumble_and_eco_roundtrip(tmp_path: pathlib.Pa
 
     # (d) Eco round-trip snapshots & restores both enabled=False and auto_eco_throttle_enabled
     eng.update_power_guardian_config({"enabled": False, "auto_eco_throttle_enabled": False})
-    tray_before = _cli_runtime.build_tray_state(eng)
+    tray_before = cli._build_tray_state(eng)
     assert tray_before.auto_eco_enabled is False
     ctrl.apply_preset("eco", now=50.0)
     pg_eco = eng.get_power_guardian_status()["config"]
@@ -974,7 +974,7 @@ def test_bug032_easy_playground_bt_rumble_and_eco_roundtrip(tmp_path: pathlib.Pa
     assert pg_restored["auto_eco_throttle_enabled"] is False
     # Tray auto_eco_enabled == enabled and auto_eco_throttle_enabled
     eng.update_power_guardian_config({"enabled": False, "auto_eco_throttle_enabled": True})
-    assert _cli_runtime.build_tray_state(eng).auto_eco_enabled is False
+    assert cli._build_tray_state(eng).auto_eco_enabled is False
     tx.close()
 
 

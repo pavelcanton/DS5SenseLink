@@ -83,6 +83,40 @@
         </div>
         <canvas id="ov-gyro-canvas" class="ov-gyro-canvas" width="110" height="110" role="img" aria-label="Gyroscope tilt indicator"></canvas>
       </section>
+
+      <section id="ov-sec-pad" class="hud-section hud-pad-sec hidden" hidden aria-label="DualSense Input Silhouette">
+        <div class="sec-head">
+          <span id="ov-lbl-pad" class="sec-label">INPUT PAD</span>
+          <span id="ov-pad-act" class="sec-mono">IDLE</span>
+        </div>
+        <svg id="ov-pad-svg" class="ov-pad-svg" viewBox="0 0 220 126" role="img" aria-label="Live DualSense buttons and sticks silhouette">
+          <rect class="pad-trig-track" x="34" y="8" width="44" height="7" rx="3"/>
+          <rect id="ov-pad-l2" class="pad-trig-l2" x="34" y="8" width="0" height="7" rx="3"/>
+          <rect class="pad-trig-track" x="142" y="8" width="44" height="7" rx="3"/>
+          <rect id="ov-pad-r2" class="pad-trig-r2" x="142" y="8" width="0" height="7" rx="3"/>
+          <rect id="ov-pad-l1" class="pad-btn" x="38" y="18" width="36" height="6" rx="3"/>
+          <rect id="ov-pad-r1" class="pad-btn" x="146" y="18" width="36" height="6" rx="3"/>
+          <path class="pad-shell" d="M48,26 Q110,16 172,26 L196,76 Q204,108 182,116 Q162,122 148,96 L136,84 L84,84 L72,96 Q58,122 38,116 Q16,108 24,76 Z"/>
+          <rect id="ov-pad-tp" class="pad-tp" x="80" y="26" width="60" height="32" rx="6"/>
+          <line id="ov-pad-lbl" class="pad-lb" x1="78" y1="28" x2="78" y2="56" stroke="#0070D1"/>
+          <line id="ov-pad-lbr" class="pad-lb" x1="142" y1="28" x2="142" y2="56" stroke="#0070D1"/>
+          <rect id="ov-pad-du" class="pad-btn" x="51" y="39" width="8" height="10" rx="2"/>
+          <rect id="ov-pad-dd" class="pad-btn" x="51" y="57" width="8" height="10" rx="2"/>
+          <rect id="ov-pad-dl" class="pad-btn" x="41" y="49" width="10" height="8" rx="2"/>
+          <rect id="ov-pad-dr" class="pad-btn" x="59" y="49" width="10" height="8" rx="2"/>
+          <circle id="ov-pad-tri" class="pad-btn" cx="165" cy="41" r="5"/>
+          <circle id="ov-pad-cir" class="pad-btn" cx="177" cy="53" r="5"/>
+          <circle id="ov-pad-cro" class="pad-btn" cx="165" cy="65" r="5"/>
+          <circle id="ov-pad-squ" class="pad-btn" cx="153" cy="53" r="5"/>
+          <rect id="ov-pad-cre" class="pad-btn" x="69" y="31" width="5" height="9" rx="2"/>
+          <rect id="ov-pad-opt" class="pad-btn" x="146" y="31" width="5" height="9" rx="2"/>
+          <circle id="ov-pad-ps" class="pad-btn" cx="110" cy="70" r="5"/>
+          <circle class="pad-stick-ring" cx="82" cy="74" r="11"/>
+          <circle id="ov-pad-ls" class="pad-stick-dot" cx="82" cy="74" r="4.5"/>
+          <circle class="pad-stick-ring" cx="138" cy="74" r="11"/>
+          <circle id="ov-pad-rs" class="pad-stick-dot" cx="138" cy="74" r="4.5"/>
+        </svg>
+      </section>
     </div>
   </main>
 

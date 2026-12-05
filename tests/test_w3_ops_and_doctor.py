@@ -635,9 +635,15 @@ class TestF3F4F5CliLifecycleAndEntrypointOracle:
         captured_err_chunks: list[str] = []
 
         async def _live_check() -> None:
-            with patch(
-                "dualsense_bridge.cli.webbrowser.open",
-                side_effect=OSError(r"Missing browser at C:\Users\Alice\browser.exe"),
+            with (
+                patch(
+                    "dualsense_bridge.web._client_discovery.launch_chromium_app_window",
+                    return_value=False,
+                ),
+                patch(
+                    "dualsense_bridge.cli.webbrowser.open",
+                    side_effect=OSError(r"Missing browser at C:\Users\Alice\browser.exe"),
+                ),
             ):
                 task = asyncio.create_task(
                     cli._run_serve(
@@ -1626,7 +1632,7 @@ class TestF14F15GithubWorkflowsAndTemplatesOracle:
             encoding="utf-8"
         )
         assert "v0.2.0-beta" not in bug_md
-        assert "v0.8.0" in bug_md
+        assert "v0.8.1" in bug_md
         assert "DS5SenseLink.exe doctor --json" in bug_md
         lower_bug = bug_md.lower()
         for token in ("personal file paths", "usernames", "mac address", "serial", "api keys"):

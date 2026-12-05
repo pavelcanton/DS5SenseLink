@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — Broadcast-Grade Native OBS / Streamer Transparent HUD Overlay Styles */
+/* DS5SenseLink v0.8.1 — Broadcast-Grade Native OBS / Streamer Transparent HUD Overlay Styles */
 :root {
   color-scheme: dark;
   --ov-bg: rgba(6, 10, 20, 0.86);
@@ -148,6 +148,13 @@ html, body {
   justify-content: flex-start;
 }
 
+.hud-pad-sec {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 152px;
+}
+
 .sec-head {
   display: flex;
   align-items: center;
@@ -248,7 +255,7 @@ progress.bar-vcm::-moz-progress-bar {
   border: 1px solid rgba(122, 152, 192, 0.72);
 }
 
-.hidden, [hidden] { display: none; }
+.hidden, [hidden] { display: none !important; }
 
 body.compact .hud-shell,
 html[data-ov-layout="compact"] .hud-shell {
@@ -428,6 +435,38 @@ html[data-ov-hide-offline="1"][data-ov-offline="1"] #hud-root {
   pointer-events: none;
 }
 
+/* Opt-in Mini-DualSense Input Silhouette (?show=...,pad) */
+html[data-ov-pad="1"] .hud-shell { max-width: 740px; }
+html[data-ov-pad="1"][data-ov-layout="compact"] .hud-shell { max-width: 300px; width: min(300px, calc(100vw - 0.9rem)); }
+html[data-ov-pad="1"][data-ov-layout="compact"] .hud-body { flex-wrap: wrap; }
+html[data-ov-pad="1"][data-ov-layout="compact"] .hud-pad-sec { width: 100%; }
+html[data-ov-pad="1"][data-ov-layout="compact"] .ov-pad-svg { width: 132px; height: 76px; }
+html[data-ov-pad="1"][data-ov-layout="bar"] .ov-pad-svg,
+html[data-ov-pad="1"][data-ov-layout="strip"] .ov-pad-svg { width: 88px; height: 50px; }
+.hud-pad-sec .sec-head { width: 100%; }
+.ov-pad-svg { width: 152px; height: 88px; display: block; margin-top: 2px; }
+.pad-shell { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.55); stroke-width: 1.6; }
+.pad-tp { fill: rgba(30, 41, 59, 0.86); stroke: rgba(148, 163, 184, 0.48); stroke-width: 1.1; }
+.pad-lb { stroke-width: 2.6; stroke-linecap: round; }
+.pad-trig-track { fill: rgba(30, 41, 59, 0.82); stroke: rgba(148, 163, 184, 0.36); stroke-width: 0.9; }
+.pad-trig-l2 { fill: #56ccf2; }
+.pad-trig-r2 { fill: #fb7185; }
+.pad-btn { fill: rgba(51, 65, 85, 0.85); stroke: rgba(148, 163, 184, 0.55); stroke-width: 1; }
+.pad-stick-ring { fill: rgba(15, 23, 42, 0.68); stroke: rgba(148, 163, 184, 0.52); stroke-width: 1.2; }
+.pad-stick-dot { fill: #cbd5e1; stroke: #0f172a; stroke-width: 1; }
+.pad-btn.pad-on, .pad-tp.pad-on, .pad-stick-dot.pad-on { fill: #56ccf2; stroke: #f8fafc; }
+html[data-ov-theme="light"] .pad-shell { fill: rgba(241, 245, 249, 0.96); stroke: rgba(51, 65, 85, 0.58); }
+html[data-ov-theme="light"] .pad-tp { fill: rgba(226, 232, 240, 0.95); stroke: rgba(51, 65, 85, 0.45); }
+html[data-ov-theme="light"] .pad-trig-track { fill: rgba(226, 232, 240, 0.95); stroke: rgba(51, 65, 85, 0.4); }
+html[data-ov-theme="light"] .pad-trig-l2 { fill: #0369a1; }
+html[data-ov-theme="light"] .pad-trig-r2 { fill: #be123c; }
+html[data-ov-theme="light"] .pad-btn { fill: rgba(203, 213, 225, 0.92); stroke: rgba(51, 65, 85, 0.55); }
+html[data-ov-theme="light"] .pad-stick-ring { fill: rgba(226, 232, 240, 0.9); stroke: rgba(51, 65, 85, 0.5); }
+html[data-ov-theme="light"] .pad-stick-dot { fill: #334155; stroke: #ffffff; }
+html[data-ov-theme="light"] .pad-btn.pad-on,
+html[data-ov-theme="light"] .pad-tp.pad-on,
+html[data-ov-theme="light"] .pad-stick-dot.pad-on { fill: #0369a1; stroke: #0f172a; }
+
 @media (prefers-reduced-motion: no-preference) {
   .dot-ok::after { animation: ovDotPulse 2.4s ease-in-out infinite; }
   progress::-webkit-progress-value { transition: width 0.08s linear; }
@@ -445,6 +484,8 @@ html[data-ov-hide-offline="1"][data-ov-offline="1"] #hud-root {
     background-color: Canvas;
     border-color: Highlight;
   }
+  .pad-shell, .pad-tp, .pad-btn, .pad-stick-ring, .pad-trig-track { fill: Canvas; stroke: CanvasText; }
+  .pad-btn.pad-on, .pad-tp.pad-on, .pad-stick-dot, .pad-trig-l2, .pad-trig-r2 { fill: Highlight; stroke: CanvasText; }
   .hud-shell { border-width: 2px; }
   progress { -webkit-appearance: auto; appearance: auto; }
   #ov-conn[data-conn="usb"], #ov-conn[data-conn="bluetooth"], #ov-conn[data-conn="mock"] {

@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack & OBS Builder (Strict CSP) */
+/* DS5SenseLink v0.8.1 — Scopes, Feel Sparklines, Dialog Confirm, Escape Stack, Hotkeys & OBS Builder (Strict CSP) */
 "use strict";
 
 (function () {
@@ -390,6 +390,7 @@
     const scale = makeOptSelect("obs-b-scale", "Масштаб", [["75", "75%"], ["85", "85%"], ["100", "100%"], ["115", "115%"], ["125", "125%"], ["150", "150%"]], "100");
     const hideOff = makeOptSelect("obs-b-hideoff", "Скрывать оффлайн", [["0", "Показывать «Ожидание»"], ["1", "Скрывать при отключении"]], "1");
     const lang = makeOptSelect("obs-b-lang", "Язык HUD", [["ru", "Русский (ru)"], ["en", "English (en)"]], curLang);
+    const padOpt = makeOptSelect("obs-b-pad", "Силуэт геймпада", [["0", "Выкл"], ["1", "Вкл (show=...,pad)"]], "0");
     const urlOut = el("input", { id: "obs-url-output", type: "text", readOnly: true, "aria-label": "Готовый URL для OBS Browser Source", value: "" });
     const openLink = el("a", { id: "obs-url-open-link", className: "btn btn-secondary btn-xs link-btn", href: "/overlay", target: "_blank", rel: "noopener noreferrer", "aria-label": "Открыть настроенный OBS HUD (откроется в новой вкладке)", textContent: "Открыть HUD ↗" });
     const copyBtn = el("button", { id: "btn-obs-url-copy", type: "button", className: "btn btn-primary btn-xs", textContent: "📋 Копировать URL для OBS" });
@@ -402,10 +403,11 @@
       if (scale.sel.value !== "100") params.set("scale", scale.sel.value);
       if (hideOff.sel.value === "1") params.set("hide_offline", "1");
       if (lang.sel.value !== "en") params.set("lang", lang.sel.value);
+      if (padOpt.sel.value === "1") params.set("show", "triggers,haptics,gyro,battery,pad");
       const qs = params.toString(), relPath = qs ? `/overlay?${qs}` : "/overlay", fullUrl = `${origin}${relPath}`;
       urlOut.value = fullUrl; openLink.setAttribute("href", relPath); return fullUrl;
     };
-    [layout.sel, theme.sel, blur.sel, opacity.sel, scale.sel, hideOff.sel, lang.sel].forEach((s) => s.addEventListener("change", computeUrl));
+    [layout.sel, theme.sel, blur.sel, opacity.sel, scale.sel, hideOff.sel, lang.sel, padOpt.sel].forEach((s) => s.addEventListener("change", computeUrl));
     copyBtn.addEventListener("click", async () => {
       const copied = await copyTextSafe(computeUrl(), urlOut);
       if (window.DSB && typeof window.DSB.showAlert === "function") {
@@ -414,7 +416,7 @@
     });
     computeUrl();
     return el("div", { id: "obs-url-builder", className: "obs-builder mt-sm", role: "region", "aria-label": "Конструктор URL для OBS Overlay" }, [
-      el("div", { className: "form-grid" }, [layout.wrap, theme.wrap, blur.wrap, opacity.wrap, scale.wrap, hideOff.wrap, lang.wrap]),
+      el("div", { className: "form-grid" }, [layout.wrap, theme.wrap, blur.wrap, opacity.wrap, scale.wrap, hideOff.wrap, lang.wrap, padOpt.wrap]),
       el("div", { className: "obs-url-row mt-sm" }, [urlOut, copyBtn, openLink]),
     ]);
   }
@@ -702,6 +704,54 @@
     }
   }
 
+  // --- 9. IN-UI KEYBOARD SHORTCUTS (Shift+Esc Panic Reset & Alt+1..9 Pro Tabs) ---
+  let uiHotkeysWired = false;
+  let panicInFlight = false;
+  async function runPanicReset() {
+    if (panicInFlight || !window.DSB || typeof window.DSB.apiJson !== "function") return;
+    panicInFlight = true;
+    try {
+      await Promise.all([
+        window.DSB.apiJson("/api/triggers", "POST", { side: "left", trigger: { mode: "off" } }),
+        window.DSB.apiJson("/api/triggers", "POST", { side: "right", trigger: { mode: "off" } }),
+        window.DSB.apiJson("/api/output", "POST", { motor_left: 0, motor_right: 0 }),
+      ]);
+      if (typeof window.DSB.showAlert === "function") {
+        window.DSB.showAlert("Экстренный сброс: курки (0x05) и вибрация отключены.");
+      }
+    } catch (err) {
+      if (typeof window.DSB.showAlert === "function") window.DSB.showAlert((err && err.message) || String(err), "error");
+    } finally { panicInFlight = false; }
+  }
+  function wireUiHotkeys() {
+    if (uiHotkeysWired || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    uiHotkeysWired = true;
+    document.addEventListener("keydown", (evt) => {
+      if (!evt || evt.defaultPrevented) return;
+      const dlg = $("dsb-confirm-dialog");
+      if (dlg && dlg.open) return;
+      if (evt.key === "Escape" && evt.shiftKey && !evt.ctrlKey && !evt.altKey && !evt.metaKey) {
+        evt.preventDefault();
+        if (typeof evt.stopImmediatePropagation === "function") evt.stopImmediatePropagation();
+        runPanicReset();
+        return;
+      }
+      if (evt.altKey && !evt.ctrlKey && !evt.metaKey && !evt.shiftKey && /^[1-9]$/.test(String(evt.key || ""))) {
+        const t = evt.target, tag = t && t.tagName ? String(t.tagName).toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+        const root = document.documentElement;
+        if (root && root.getAttribute("data-ui-mode") === "simple") return;
+        const tabs = document.querySelectorAll('.tab[role="tab"]');
+        const btn = tabs[Number(evt.key) - 1];
+        if (btn && typeof btn.click === "function") { evt.preventDefault(); btn.click(); if (typeof btn.focus === "function") btn.focus(); }
+      }
+    });
+  }
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading" && typeof document.addEventListener === "function") document.addEventListener("DOMContentLoaded", wireUiHotkeys);
+    else wireUiHotkeys();
+  }
+
   window.addEventListener("dsb:tab-change", (evt) => { if (evt && evt.detail && evt.detail.tab === "audio") redrawAudioScopes(); });
   window.addEventListener("dsb:theme-change", redrawAudioScopes);
   window.addEventListener("dsb:lang-change", redrawAudioScopes);
@@ -713,5 +763,6 @@
     mountAudioScopes, pushVcmSample, pushA2tSample, redrawAudioScopes,
     buildObsUrlBuilder, renderYieldGamesList, resolveDoctorAction, buildDoctorActionButton, renderDoctorReport,
     wireDoctorExportButtons, wireConfigBackupButtons, renderProfileList, renderBuyersGuide, copyTextSafe,
+    wireUiHotkeys, runPanicReset,
   };
 })();

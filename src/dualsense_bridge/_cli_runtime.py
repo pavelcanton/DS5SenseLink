@@ -37,7 +37,6 @@ if TYPE_CHECKING:
     from dualsense_bridge.core.win32_tray import (
         TrayBackend,
         TrayCallbacks,
-        TrayState,
         WindowsTrayController,
     )
     from dualsense_bridge.mods.dsx_udp import DsxUdpServer
@@ -598,46 +597,13 @@ def acquire_serve_mutex(
     ):
         return mutex, True
     return mutex, False
-def _resolve_tray_auto_eco(engine: DualSenseWorkbenchEngine, pg: dict[str, Any]) -> bool:
-    raw_cfg = pg.get("config")
-    pg_cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
-    if "enabled" not in pg_cfg or "auto_eco_throttle_enabled" not in pg_cfg:
-        with contextlib.suppress(Exception):
-            st_pg = engine.get_power_guardian_status()
-            if isinstance(st_pg, dict) and isinstance(st_pg.get("config"), dict):
-                pg_cfg = st_pg["config"]
-    return bool(pg_cfg.get("enabled", True)) and bool(pg_cfg.get("auto_eco_throttle_enabled", True))
-def build_tray_state(engine: DualSenseWorkbenchEngine) -> TrayState:
-    from dualsense_bridge.core.win32_tray import TrayState
-    snap = engine.get_snapshot()
-    arb, inp = snap["arbitration"], snap["input"]
-    standby_no_hw = bool(snap.get("is_mock")) and snap.get("explicit_mock") is False
-    raw_pg = snap.get("power_guardian")
-    pg: dict[str, Any] = raw_pg if isinstance(raw_pg, dict) else {}
-    auto_eco, easy_preset = _resolve_tray_auto_eco(engine, pg), "auto"
-    if isinstance(easy := snap.get("easy"), dict):
-        easy_preset = str(easy.get("preset") or "auto")
-    elif callable(get_easy := getattr(engine, "get_easy_controller", None)):
-        with contextlib.suppress(Exception):
-            if (ctrl := get_easy()) is not None:
-                easy_preset = str(ctrl.get_state().preset)
-    connected = False if standby_no_hw else bool(snap["connected"])
-    bat_pct = 0 if standby_no_hw else int(inp["battery_percent"])
-    return TrayState(
-        connection_mode=arb["connection_mode"], connected=connected, battery_percent=bat_pct,
-        battery_status="unknown" if standby_no_hw else inp["battery_status"],
-        active_label=str(arb.get("label") or "Default"),
-        live_haptics_running=bool(snap["audio"]["live_haptics"]["running"]),
-        eco_active=bool(pg.get("eco_active", False)), auto_eco_enabled=auto_eco,
-        manual_pause=bool(snap.get("manual_pause", arb.get("manual_pause", False))),
-        easy_preset=easy_preset, yield_active=bool(arb.get("yield_active", False)),
-        dock_sleep_active=bool(snap.get("dock_sleep_active", False)),
-        low_battery=bool(
-            connected and str(inp["battery_status"]) == "discharging" and bat_pct <= 15),
-    )
+_EASY_PRESET_CYCLE: tuple[str, ...] = ("auto", "fps", "race", "story", "eco")
+
+
 async def tray_refresh_loop(
     tray: WindowsTrayController, engine: DualSenseWorkbenchEngine, shutdown_event: asyncio.Event
 ) -> None:
+    from dualsense_bridge.core.win32_tray import build_tray_state
     while not shutdown_event.is_set() and tray.is_running:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(shutdown_event.wait(), timeout=1.0)
@@ -645,7 +611,7 @@ async def tray_refresh_loop(
             break
         with contextlib.suppress(Exception):
             tray.update_state(build_tray_state(engine))
-def format_doctor_markdown_bundle(report: Any, *, app_version: str = "0.8.0") -> dict[str, object]:
+def format_doctor_markdown_bundle(report: Any, *, app_version: str = "0.8.1") -> dict[str, object]:
     """Return Zero-PII Doctor Markdown/JSON export bundle (uses doctor.report_export if present)."""
     with contextlib.suppress(ImportError, AttributeError):
         fn = getattr(
@@ -806,16 +772,35 @@ def _toggle_tray_pause(engine: DualSenseWorkbenchEngine) -> None:
     snap = engine.get_snapshot()
     cur = bool(snap.get("manual_pause", snap.get("arbitration", {}).get("manual_pause", False)))
     engine.set_manual_pause(not cur)
+def _cycle_tray_easy_preset(engine: DualSenseWorkbenchEngine) -> None:
+    ctrl = engine.get_easy_controller()
+    cur = str(ctrl.get_state().preset)
+    idx = (
+        (_EASY_PRESET_CYCLE.index(cur) + 1) % len(_EASY_PRESET_CYCLE)
+        if cur in _EASY_PRESET_CYCLE
+        else 0
+    )
+    ctrl.apply_preset(_EASY_PRESET_CYCLE[idx])
+def _toggle_tray_app_window(engine: DualSenseWorkbenchEngine) -> None:
+    store = engine.get_easy_prefs_store()
+    cur = store.get_desktop_prefs().get("ui_open_mode", "app_window")
+    store.save_desktop_prefs(ui_open_mode="browser" if cur == "app_window" else "app_window")
+def _toggle_tray_global_hotkeys(engine: DualSenseWorkbenchEngine) -> None:
+    store = engine.get_easy_prefs_store()
+    cur = bool(store.get_desktop_prefs().get("global_hotkeys_enabled", False))
+    store.save_desktop_prefs(global_hotkeys_enabled=not cur)
 def make_tray_callbacks(
     engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop, bg_tasks: set[asyncio.Task[None]], *,
     open_url: Callable[[str], Any],
+    open_browser_url: Callable[[str], Any] | None = None,
     on_state_changed: Callable[[], Any] | None = None,
     own_dsx_port: int | None = None,
     catalog_games: Sequence[Any] | None = None,
     notify: Callable[..., Any] | None = None,
 ) -> TrayCallbacks:
     from dualsense_bridge.core.win32_tray import TrayCallbacks
+    browser_opener = open_url if open_browser_url is None else open_browser_url
     def _run_bg(fn: Callable[[], Any]) -> None:
         _spawn_tray_bg(fn, shutdown_event, loop, bg_tasks)
     def _run_mut(fn: Callable[[], Any]) -> None:
@@ -830,11 +815,15 @@ def make_tray_callbacks(
     return TrayCallbacks(
         on_open_ui=lambda: _run_bg(lambda: open_url(f"{url}?mode=simple")),
         on_open_pro=lambda: _run_bg(lambda: open_url(f"{url}?mode=pro")),
+        on_open_browser=lambda: _run_bg(lambda: browser_opener(url)),
         on_select_easy_preset=lambda p: _run_mut(
             lambda: engine.get_easy_controller().apply_preset(p)),
+        on_cycle_easy_preset=lambda: _run_mut(lambda: _cycle_tray_easy_preset(engine)),
         on_toggle_pause=lambda: _run_mut(lambda: _toggle_tray_pause(engine)),
         on_toggle_live_haptics=lambda: _run_mut(lambda: _toggle_tray_live_haptics(engine)),
         on_toggle_eco=lambda: _run_mut(lambda: _toggle_tray_eco(engine)),
+        on_toggle_app_window=lambda: _run_mut(lambda: _toggle_tray_app_window(engine)),
+        on_toggle_global_hotkeys=lambda: _run_mut(lambda: _toggle_tray_global_hotkeys(engine)),
         on_disconnect_bt=lambda: _run_mut(engine.disconnect_bluetooth),
         on_copy_doctor_md=lambda: _run_bg(lambda: _copy_doctor_markdown_to_clipboard(
             own_dsx_port=own_dsx_port, catalog_games=catalog_games,
@@ -843,11 +832,11 @@ def make_tray_callbacks(
             lambda: importlib.import_module("dualsense_bridge.doctor.diag_logging")
             .export_tray_support_bundle()),
         on_open_windows_sound=lambda: _run_bg(
-            lambda: _trigger_guided_settings_action("open_windows_sound", open_url)),
+            lambda: _trigger_guided_settings_action("open_windows_sound", browser_opener)),
         on_open_windows_bt=lambda: _run_bg(
-            lambda: _trigger_guided_settings_action("open_windows_bluetooth", open_url)),
+            lambda: _trigger_guided_settings_action("open_windows_bluetooth", browser_opener)),
         on_open_windows_startup=lambda: _run_bg(
-            lambda: _trigger_guided_settings_action("open_windows_startup", open_url)),
+            lambda: _trigger_guided_settings_action("open_windows_startup", browser_opener)),
         on_quit=_quit)
 def _spawn_tray_stop_thread(tray: WindowsTrayController, done_evt: threading.Event | None) -> None:
     def _worker() -> None:
@@ -882,11 +871,12 @@ async def cleanup_aborted_tray_start(
 async def start_tray_controller(
     engine: DualSenseWorkbenchEngine, url: str, shutdown_event: asyncio.Event,
     loop: asyncio.AbstractEventLoop, *, open_url: Callable[[str], Any],
+    open_browser_url: Callable[[str], Any] | None = None,
     backend: TrayBackend | None = None,
     own_dsx_port: int | None = None,
     catalog_games: Sequence[Any] | None = None,
 ) -> TrayBundle:
-    from dualsense_bridge.core.win32_tray import WindowsTrayController
+    from dualsense_bridge.core.win32_tray import WindowsTrayController, build_tray_state
     bg_tasks: set[asyncio.Task[None]] = set()
     tray_ref: list[WindowsTrayController | None] = [None]
     def _push_state() -> None:
@@ -896,6 +886,7 @@ async def start_tray_controller(
         return bool((t := tray_ref[0]) is not None and t.show_notification(title, body, **kw))
     callbacks = make_tray_callbacks(
         engine, url, shutdown_event, loop, bg_tasks, open_url=open_url,
+        open_browser_url=open_browser_url,
         on_state_changed=_push_state, own_dsx_port=own_dsx_port,
         catalog_games=catalog_games, notify=_notify)
     tray = WindowsTrayController(

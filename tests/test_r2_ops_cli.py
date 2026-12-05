@@ -984,7 +984,13 @@ def test_wave3_cli_tray_helpers_and_deferred_cancel(capsys: pytest.CaptureFixtur
         state = cli._build_tray_state(engine)
         assert state.connected is True and state.battery_percent == 80 and state.eco_active is True
 
-        with patch("dualsense_bridge.cli.webbrowser.open"):
+        with (
+            patch(
+                "dualsense_bridge.web._client_discovery.launch_chromium_app_window",
+                return_value=False,
+            ),
+            patch("dualsense_bridge.cli.webbrowser.open"),
+        ):
             cbs = cli._make_tray_callbacks(
                 engine, "http://127.0.0.1:8765", shutdown, loop, bg_tasks
             )

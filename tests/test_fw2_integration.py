@@ -967,7 +967,13 @@ def test_cli_fw2_flags_port_3240_minimized_tray_dsu_and_teardown(
         tcp_port = _find_free_tcp_port()
         dsu_port = _find_free_udp_port()
         spy_tray = _SpyTrayBackend(init_ok=True)
-        with patch("dualsense_bridge.cli.webbrowser.open") as mock_browser:
+        with (
+            patch(
+                "dualsense_bridge.web._client_discovery.launch_chromium_app_window",
+                return_value=False,
+            ),
+            patch("dualsense_bridge.cli.webbrowser.open") as mock_browser,
+        ):
             serve_task = asyncio.create_task(
                 cli._run_serve(
                     host="127.0.0.1",

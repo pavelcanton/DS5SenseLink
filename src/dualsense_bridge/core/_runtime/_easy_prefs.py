@@ -7,17 +7,134 @@ import os
 import pathlib
 import re
 import threading
-from collections.abc import Collection
-from typing import Any
+from collections.abc import Collection, Mapping
+from typing import Any, Literal
 
 from dualsense_bridge.core._runtime import _fs_guard as _fg
 from dualsense_bridge.core._runtime._fs_guard import read_bounded_regular_text
 from dualsense_bridge.paths import default_catalogs_dir
 
+UiOpenMode = Literal["app_window", "browser"]
+HotkeyAction = Literal["pause", "cycle_preset", "toggle_haptics"]
+
 _MAX_PREFS_BYTES = 65_536
 _MAX_ID_ITEMS = 256
 _MAX_IGNORED_EXES = 128
 _VALID_PRESETS: frozenset[str] = frozenset({"auto", "fps", "race", "story", "eco"})
+_VALID_UI_OPEN_MODES: frozenset[str] = frozenset({"app_window", "browser"})
+DEFAULT_UI_OPEN_MODE: UiOpenMode = "app_window"
+HOTKEY_ACTIONS: tuple[HotkeyAction, ...] = ("pause", "cycle_preset", "toggle_haptics")
+DEFAULT_GLOBAL_HOTKEYS: dict[str, str] = {
+    "pause": "Ctrl+Alt+F9",
+    "cycle_preset": "Ctrl+Alt+F10",
+    "toggle_haptics": "Ctrl+Alt+F11",
+}
+_MOD_ALT, _MOD_CONTROL, _MOD_SHIFT, _MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x4000
+_HOTKEY_MOD_MAP: dict[str, tuple[int, str]] = {
+    "ctrl": (_MOD_CONTROL, "Ctrl"),
+    "control": (_MOD_CONTROL, "Ctrl"),
+    "alt": (_MOD_ALT, "Alt"),
+    "shift": (_MOD_SHIFT, "Shift"),
+}
+_HOTKEY_VK_MAP: dict[str, tuple[int, str]] = {
+    **{f"f{i}": (0x6F + i, f"F{i}") for i in range(1, 13)},
+    **{chr(c).lower(): (c, chr(c)) for c in range(ord("A"), ord("Z") + 1)},
+    **{str(d): (0x30 + d, str(d)) for d in range(10)},
+    "pause": (0x13, "Pause"),
+    "insert": (0x2D, "Insert"),
+    "home": (0x24, "Home"),
+    "end": (0x23, "End"),
+    "pageup": (0x21, "PageUp"),
+    "pagedown": (0x22, "PageDown"),
+}
+_FORBIDDEN_HOTKEYS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (_MOD_ALT, 0x73),  # Alt+F4
+        *[(_MOD_CONTROL, ord(ch)) for ch in "CVXAZWQ"],
+        *[(_MOD_ALT, 0x30 + d) for d in range(1, 10)],
+    }
+)
+_FALLBACK_HOTKEY_POOL: tuple[str, ...] = (
+    "Ctrl+Alt+F9",
+    "Ctrl+Alt+F10",
+    "Ctrl+Alt+F11",
+    "Ctrl+Alt+F12",
+    "Ctrl+Alt+F8",
+    "Ctrl+Alt+F7",
+)
+
+
+def _has_disallowed_hotkey_char(raw: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in raw)
+
+
+def parse_global_hotkey(raw: object) -> tuple[int, int, str]:
+    """Validate and parse a user-configured Win32 RegisterHotKey combo (no bare/OS-trap keys)."""
+    if not isinstance(raw, str) or not raw or _has_disallowed_hotkey_char(raw):
+        raise ValueError("Hotkey combo must be a printable ASCII string")
+    raw_parts = raw.split("+")
+    if any(not p.strip() for p in raw_parts):
+        raise ValueError(f"Malformed hotkey combination: {raw!r}")
+    parts = [p.strip() for p in raw_parts]
+    if len(parts) < 2 or len(parts) > 4:
+        raise ValueError(f"Hotkey must have modifiers + key (e.g. Ctrl+Alt+F9), got {raw!r}")
+    mods = 0
+    seen_mods: set[str] = set()
+    for tok in parts[:-1]:
+        hit = _HOTKEY_MOD_MAP.get(tok.lower())
+        if hit is None:
+            raise ValueError(f"Unsupported hotkey modifier: {tok!r}")
+        if hit[1] in seen_mods:
+            raise ValueError(f"Duplicate hotkey modifier: {tok!r}")
+        seen_mods.add(hit[1])
+        mods |= hit[0]
+    if not (mods & (_MOD_CONTROL | _MOD_ALT)):
+        raise ValueError("Hotkey must include Ctrl or Alt modifier")
+    vk_hit = _HOTKEY_VK_MAP.get(parts[-1].lower())
+    if vk_hit is None:
+        raise ValueError(f"Unsupported hotkey key: {parts[-1]!r}")
+    vk, key_lbl = vk_hit
+    if (mods, vk) in _FORBIDDEN_HOTKEYS:
+        raise ValueError(f"Forbidden system hotkey combination: {raw!r}")
+    ordered_mods = [m for m in ("Ctrl", "Alt", "Shift") if m in seen_mods]
+    canonical = "+".join([*ordered_mods, key_lbl])
+    return mods | _MOD_NOREPEAT, vk, canonical
+
+
+def _extract_desktop_prefs(doc: dict[str, Any]) -> dict[str, Any]:
+    raw = doc.get("desktop_prefs")
+    src = raw if isinstance(raw, dict) else {}
+    raw_mode = str(src.get("ui_open_mode", DEFAULT_UI_OPEN_MODE)).strip().lower()
+    open_mode: str = raw_mode if raw_mode in _VALID_UI_OPEN_MODES else DEFAULT_UI_OPEN_MODE
+    hk_enabled = src.get("global_hotkeys_enabled") is True
+    bindings: dict[str, str] = {}
+    used: set[str] = set()
+    raw_b = src.get("global_hotkey_bindings")
+    if isinstance(raw_b, dict):
+        for act in HOTKEY_ACTIONS:
+            val = raw_b.get(act)
+            if isinstance(val, str):
+                with contextlib.suppress(ValueError):
+                    _, _, canon = parse_global_hotkey(val)
+                    if canon not in used:
+                        bindings[act] = canon
+                        used.add(canon)
+    for act in HOTKEY_ACTIONS:
+        if act in bindings:
+            continue
+        pref_def = DEFAULT_GLOBAL_HOTKEYS[act]
+        chosen = (
+            pref_def
+            if pref_def not in used
+            else next(c for c in _FALLBACK_HOTKEY_POOL if c not in used)
+        )
+        bindings[act] = chosen
+        used.add(chosen)
+    return {
+        "ui_open_mode": open_mode,
+        "global_hotkeys_enabled": hk_enabled,
+        "global_hotkey_bindings": bindings,
+    }
 _PRO_FEATURE_SECTIONS: frozenset[str] = frozenset(
     {"power_guardian", "hardware_deck", "trigger_detents", "led_effects", "audio_trigger"}
 )
@@ -224,7 +341,48 @@ class EasyPrefsStore:
             "direct_hid_yield_games": _extract_valid_ids(doc, "direct_hid_yield_games"),
             "dismissed_mod_suggestions": _extract_valid_ids(doc, "dismissed_mod_suggestions"),
             "pro_features": _extract_pro_features(doc),
+            "desktop_prefs": _extract_desktop_prefs(doc),
         }
+
+    def get_desktop_prefs(self) -> dict[str, Any]:
+        with self._lock:
+            return _extract_desktop_prefs(self._read_doc_locked())
+
+    def save_desktop_prefs(
+        self,
+        *,
+        ui_open_mode: str | None = None,
+        global_hotkeys_enabled: bool | None = None,
+        global_hotkey_bindings: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
+            cur = _extract_desktop_prefs(doc)
+            if ui_open_mode is not None:
+                clean_mode = str(ui_open_mode).strip().lower()
+                if clean_mode not in _VALID_UI_OPEN_MODES:
+                    raise ValueError(f"Unsupported ui_open_mode: {ui_open_mode!r}")
+                cur["ui_open_mode"] = clean_mode
+            if global_hotkeys_enabled is not None:
+                cur["global_hotkeys_enabled"] = _require_bool(
+                    "global_hotkeys_enabled", global_hotkeys_enabled
+                )
+            if global_hotkey_bindings is not None:
+                if not isinstance(global_hotkey_bindings, Mapping):
+                    raise ValueError("global_hotkey_bindings must be a mapping")
+                extra = set(global_hotkey_bindings.keys()) - set(HOTKEY_ACTIONS)
+                if extra:
+                    raise ValueError(f"Unknown hotkey action(s): {sorted(extra)}")
+                merged = dict(cur["global_hotkey_bindings"])
+                for act, raw_combo in global_hotkey_bindings.items():
+                    _, _, canon = parse_global_hotkey(raw_combo)
+                    merged[str(act)] = canon
+                if len(set(merged.values())) != len(merged):
+                    raise ValueError("Duplicate hotkey combinations are not allowed")
+                cur["global_hotkey_bindings"] = merged
+            doc["desktop_prefs"] = cur
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
+            return dict(cur)
 
     def save_pro_feature_config(self, section: str, config: dict[str, Any]) -> None:
         if section not in _PRO_FEATURE_SECTIONS:
@@ -420,4 +578,13 @@ def hydrate_engine_prefs(engine: Any) -> None:
             engine.get_easy_controller()
 
 
-__all__ = ["EasyPrefsStore", "hydrate_engine_prefs"]
+__all__ = [
+    "DEFAULT_GLOBAL_HOTKEYS",
+    "DEFAULT_UI_OPEN_MODE",
+    "HOTKEY_ACTIONS",
+    "EasyPrefsStore",
+    "HotkeyAction",
+    "UiOpenMode",
+    "hydrate_engine_prefs",
+    "parse_global_hotkey",
+]

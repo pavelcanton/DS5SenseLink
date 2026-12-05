@@ -5,13 +5,20 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import logging
+import math
 import re
 import struct
 import sys
+import threading
 import time
 import zlib
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+from dualsense_bridge.core._runtime import _easy_prefs as _eprefs
+
+if TYPE_CHECKING:
+    from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 
 from dualsense_bridge.core._runtime._pii import (
     ANSI_ESCAPE_RE,
@@ -84,6 +91,7 @@ MENU_DISCONNECT_BT: int = 1004
 MENU_QUIT: int = 1005
 MENU_OPEN_PRO: int = 1010
 MENU_TOGGLE_PAUSE: int = 1011
+MENU_OPEN_BROWSER: int = 1012
 MENU_EASY_AUTO: int = 1020
 MENU_EASY_FPS: int = 1021
 MENU_EASY_RACE: int = 1022
@@ -94,6 +102,14 @@ MENU_OPEN_SOUND: int = 1031
 MENU_OPEN_BT_SETTINGS: int = 1032
 MENU_OPEN_STARTUP: int = 1033
 MENU_EXPORT_SUPPORT_BUNDLE: int = 1034
+MENU_TOGGLE_APP_WINDOW: int = 1035
+MENU_TOGGLE_GLOBAL_HOTKEYS: int = 1036
+WM_HOTKEY: int = 0x0312
+HOTKEY_ACTION_IDS: tuple[tuple[int, str, str], ...] = (
+    (1, "pause", "on_toggle_pause"),
+    (2, "cycle_preset", "on_cycle_easy_preset"),
+    (3, "toggle_haptics", "on_toggle_live_haptics"),
+)
 
 _EASY_MENU_ITEMS: tuple[tuple[int, str, str], ...] = (
     (MENU_EASY_AUTO, "auto", "Авто"),
@@ -113,10 +129,13 @@ _TOOL_MENU_ITEMS: tuple[tuple[int, str, str], ...] = (
 _DIRECT_MENU_ATTRS: dict[int, str] = {
     MENU_OPEN_UI: "on_open_ui",
     MENU_OPEN_PRO: "on_open_pro",
+    MENU_OPEN_BROWSER: "on_open_browser",
     MENU_TOGGLE_PAUSE: "on_toggle_pause",
     MENU_TOGGLE_LIVE_HAPTICS: "on_toggle_live_haptics",
     MENU_TOGGLE_ECO: "on_toggle_eco",
     MENU_DISCONNECT_BT: "on_disconnect_bt",
+    MENU_TOGGLE_APP_WINDOW: "on_toggle_app_window",
+    MENU_TOGGLE_GLOBAL_HOTKEYS: "on_toggle_global_hotkeys",
     MENU_QUIT: "on_quit",
     **{cid: attr for cid, attr, _ in _TOOL_MENU_ITEMS},
 }
@@ -341,6 +360,7 @@ def _populate_tray_menu(u32: Any, hmenu: Any, st: Any) -> tuple[bool, bool]:
         with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
             set_def(hmenu, MENU_OPEN_UI, 0)
     u32.AppendMenuW(hmenu, MF_STRING, MENU_OPEN_PRO, "Открыть Pro Lab")
+    u32.AppendMenuW(hmenu, MF_STRING, MENU_OPEN_BROWSER, "Открыть в браузере")
     u32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
     easy_items = [
         (MF_CHECKED if preset == cur_preset else MF_STRING, cid, lbl)
@@ -358,7 +378,21 @@ def _populate_tray_menu(u32: Any, hmenu: Any, st: Any) -> tuple[bool, bool]:
     u32.AppendMenuW(
         hmenu, MF_STRING if can_bt else MF_GRAYED, MENU_DISCONNECT_BT, "Отключить Bluetooth"
     )
-    tool_items = [(MF_STRING, cid, lbl) for cid, _, lbl in _TOOL_MENU_ITEMS]
+    is_app_win = str(getattr(st, "ui_open_mode", "app_window") or "app_window") == "app_window"
+    hk_on = bool(getattr(st, "global_hotkeys_enabled", False))
+    tool_items = [
+        (
+            MF_CHECKED if is_app_win else MF_STRING,
+            MENU_TOGGLE_APP_WINDOW,
+            "Открывать в отдельном окне",
+        ),
+        (
+            MF_CHECKED if hk_on else MF_STRING,
+            MENU_TOGGLE_GLOBAL_HOTKEYS,
+            "Глобальные хоткеи в играх",
+        ),
+        *[(MF_STRING, cid, lbl) for cid, _, lbl in _TOOL_MENU_ITEMS],
+    ]
     _append_submenu(u32, hmenu, "Инструменты", tool_items)
     u32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
     u32.AppendMenuW(hmenu, MF_STRING, MENU_QUIT, "Выход")
@@ -453,7 +487,9 @@ def bind_win32_tray_prototypes(
         ("AppendMenuW", [vp, u32t, wp, ws], i32), ("SetForegroundWindow", [vp], i32),
         ("SetMenuDefaultItem", [vp, u32t, u32t], i32), ("DestroyIcon", [vp], i32),
         ("FindWindowW", [ws, ws], vp), ("TrackPopupMenuEx", [vp, u32t, i32, i32, vp, vp], i32),
-        ("CreateIconFromResourceEx", [vp, u32t, i32, u32t, i32, i32, u32t], vp)):
+        ("CreateIconFromResourceEx", [vp, u32t, i32, u32t, i32, i32, u32t], vp),
+        ("RegisterHotKey", [vp, i32, u32t, u32t], i32),
+        ("UnregisterHotKey", [vp, i32], i32)):
         fn = getattr(u32, name)
         fn.argtypes, fn.restype = args, res
     s32.Shell_NotifyIconW.argtypes, s32.Shell_NotifyIconW.restype = [u32t, pnid], i32
@@ -570,7 +606,249 @@ def add_tray_icon_with_fallback(
     return False, hicon, diag
 
 
+_U32, _U16, _I32, _VP = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_int32, ctypes.c_void_p
+_WS, _WP, _LP = ctypes.c_wchar_p, ctypes.c_size_t, ctypes.c_ssize_t
+WNDPROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(_LP, _VP, _U32, _WP, _LP)
+_VALID_BAT = frozenset({"discharging", "charging", "full", "error", "unknown"})
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", _U32), ("Data2", _U16), ("Data3", _U16), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", _I32), ("y", _I32)]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", _VP), ("message", _U32), ("wParam", _WP),
+        ("lParam", _LP), ("time", _U32), ("pt", POINT),
+    ]
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", _U32), ("style", _U32), ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", _VP),
+        ("hIcon", _VP), ("hCursor", _VP), ("hbrBackground", _VP),
+        ("lpszMenuName", _WS), ("lpszClassName", _WS), ("hIconSm", _VP),
+    ]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", _U32), ("hWnd", _VP), ("uID", _U32), ("uFlags", _U32),
+        ("uCallbackMessage", _U32), ("hIcon", _VP), ("szTip", ctypes.c_wchar * 128),
+        ("dwState", _U32), ("dwStateMask", _U32), ("szInfo", ctypes.c_wchar * 256),
+        ("uVersion", _U32), ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", _U32),
+        ("guidItem", GUID), ("hBalloonIcon", _VP),
+    ]
+
+
+def format_tray_tooltip(state: Any) -> str:
+    """Format sanitized UTF-16 bounded Windows notification-area tooltip text."""
+    label = scrub_tray_text(state.active_label, 127) or "Default"
+    if not state.connected:
+        return truncate_utf16(f"DS5SenseLink | Не подключён | {label}")
+    mode = {"usb": "USB", "bluetooth": "BT", "bt": "BT", "mock": "Mock"}.get(
+        str(state.connection_mode).strip().lower(), "Mock"
+    )
+    bstat = format_battery_status_ru(
+        state.battery_status if state.battery_status in _VALID_BAT else "unknown"
+    )
+    pct = max(0, min(100, int(state.battery_percent)))
+    tags = (
+        [f"DS5SenseLink | {mode} {pct}% ({bstat})", label]
+        + ["Хаптика"] * state.live_haptics_running
+        + ["Эко"] * state.eco_active
+        + ["Пауза"] * state.manual_pause
+    )
+    return truncate_utf16(" | ".join(tags))
+
+
+def req_timeout(name: str, val: object) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be finite numeric, got {type(val).__name__}")
+    try:
+        if not math.isfinite(f := float(val)):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+    except OverflowError as exc:
+        raise ValueError(f"{name} numeric value exceeds float range") from exc
+    return min(60.0, max(0.05, f))
+
+
+def read_backend_hotkey_status(backend: Any, *, wait_s: float = 0.0) -> dict[str, str]:
+    """Query backend global hotkey registration status (supports mock backends without wait_s)."""
+    fn = getattr(backend, "get_hotkey_status", None)
+    if callable(fn):
+        try:
+            res = fn(wait_s=wait_s) if wait_s > 0.0 else fn()
+        except TypeError:
+            res = fn()
+        if isinstance(res, dict):
+            return {str(k): str(v) for k, v in res.items()}
+    return dict.fromkeys(_eprefs.HOTKEY_ACTIONS, "disabled")
+
+
+class TrayHotkeyManager:
+    """Thread-safe opt-in Win32 RegisterHotKey lifecycle manager (owner HWND thread only)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._registered_ids: set[int] = set()
+        self._sig: tuple[bool, tuple[tuple[str, str], ...]] | None = None
+        self._target_sig: tuple[bool, tuple[tuple[str, str], ...]] | None = None
+        self._status: dict[str, str] = dict.fromkeys(_eprefs.HOTKEY_ACTIONS, "disabled")
+        self._sync_done = threading.Event()
+        self._sync_done.set()
+
+    @staticmethod
+    def _state_sig(state: Any) -> tuple[bool, tuple[tuple[str, str], ...]]:
+        return (
+            bool(getattr(state, "global_hotkeys_enabled", False)),
+            tuple(getattr(state, "global_hotkey_bindings", ())),
+        )
+
+    def get_status(self, *, wait_s: float = 0.0) -> dict[str, str]:
+        if wait_s > 0.0:
+            self._sync_done.wait(max(0.0, float(wait_s)))
+        with self._lock:
+            return dict(self._status)
+
+    def prepare_update(self, state: Any) -> None:
+        sig = self._state_sig(state)
+        with self._lock:
+            self._target_sig = sig
+            if sig != self._sig:
+                self._sync_done.clear()
+
+    def mark_post_failed(self) -> None:
+        self._sync_done.set()
+
+    def unregister_all(self, user32: Any, hwnd: Any, *, reset_state: bool = False) -> None:
+        unreg = getattr(user32, "UnregisterHotKey", None)
+        ids = list(self._registered_ids)
+        self._registered_ids.clear()
+        if callable(unreg) and hwnd:
+            for hid in ids:
+                with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
+                    unreg(hwnd, hid)
+        if reset_state:
+            with self._lock:
+                self._sig = self._target_sig = None
+                self._status = dict.fromkeys(_eprefs.HOTKEY_ACTIONS, "disabled")
+            self._sync_done.set()
+
+    def sync(self, user32: Any, hwnd: Any, state: Any) -> None:
+        sig = self._state_sig(state)
+        with self._lock:
+            if sig == self._sig:
+                if self._target_sig in (None, sig):
+                    self._sync_done.set()
+                return
+        self.unregister_all(user32, hwnd)
+        next_status: dict[str, str] = dict.fromkeys(_eprefs.HOTKEY_ACTIONS, "disabled")
+        reg = getattr(user32, "RegisterHotKey", None)
+        if sig[0] and hwnd and callable(reg):
+            bmap = dict(sig[1])
+            for hid, act, _ in HOTKEY_ACTION_IDS:
+                raw_combo = bmap.get(act, _eprefs.DEFAULT_GLOBAL_HOTKEYS[act])
+                try:
+                    mods, vk, _ = _eprefs.parse_global_hotkey(raw_combo)
+                    ok = bool(reg(hwnd, hid, mods, vk))
+                except (ValueError, OSError, ctypes.ArgumentError, TypeError):
+                    ok = False
+                if ok:
+                    self._registered_ids.add(hid)
+                    next_status[act] = "registered"
+                else:
+                    next_status[act] = "conflict"
+        with self._lock:
+            self._sig = sig
+            self._status = next_status
+            if self._target_sig in (None, sig):
+                self._sync_done.set()
+
+    def dispatch(self, wparam: int, callbacks: Any, safe_call: Callable[..., None]) -> None:
+        hid = int(wparam)
+        if hid not in self._registered_ids:
+            return
+        for reg_id, _, attr in HOTKEY_ACTION_IDS:
+            if hid == reg_id:
+                safe_call(attr, getattr(callbacks, attr, None))
+                return
+
+
+def _resolve_tray_auto_eco(engine: DualSenseWorkbenchEngine, pg: dict[str, Any]) -> bool:
+    raw_cfg = pg.get("config")
+    pg_cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+    if "enabled" not in pg_cfg or "auto_eco_throttle_enabled" not in pg_cfg:
+        with contextlib.suppress(Exception):
+            st_pg = engine.get_power_guardian_status()
+            if isinstance(st_pg, dict) and isinstance(st_pg.get("config"), dict):
+                pg_cfg = st_pg["config"]
+    return bool(pg_cfg.get("enabled", True)) and bool(pg_cfg.get("auto_eco_throttle_enabled", True))
+
+
+def _resolve_tray_desktop_prefs(
+    engine: DualSenseWorkbenchEngine,
+) -> tuple[str, bool, tuple[tuple[str, str], ...]]:
+    open_mode: str = _eprefs.DEFAULT_UI_OPEN_MODE
+    hk_enabled = False
+    bindings: dict[str, str] = dict(_eprefs.DEFAULT_GLOBAL_HOTKEYS)
+    get_store = getattr(engine, "get_easy_prefs_store", None)
+    if callable(get_store):
+        with contextlib.suppress(Exception):
+            raw = get_store().get_desktop_prefs()
+            if isinstance(raw, dict):
+                if raw.get("ui_open_mode") in ("app_window", "browser"):
+                    open_mode = str(raw["ui_open_mode"])
+                hk_enabled = raw.get("global_hotkeys_enabled") is True
+                raw_b = raw.get("global_hotkey_bindings")
+                if isinstance(raw_b, dict):
+                    for act in _eprefs.HOTKEY_ACTIONS:
+                        if isinstance(raw_b.get(act), str) and raw_b[act]:
+                            bindings[act] = str(raw_b[act])
+    return open_mode, hk_enabled, tuple((act, bindings[act]) for act in _eprefs.HOTKEY_ACTIONS)
+
+
+def build_tray_state_from_engine(engine: DualSenseWorkbenchEngine, state_cls: type[Any]) -> Any:
+    """Project live DualSenseWorkbenchEngine snapshot and desktop prefs into TrayState."""
+    snap = engine.get_snapshot()
+    arb, inp = snap["arbitration"], snap["input"]
+    standby_no_hw = bool(snap.get("is_mock")) and snap.get("explicit_mock") is False
+    raw_pg = snap.get("power_guardian")
+    pg: dict[str, Any] = raw_pg if isinstance(raw_pg, dict) else {}
+    auto_eco, easy_preset = _resolve_tray_auto_eco(engine, pg), "auto"
+    if isinstance(easy := snap.get("easy"), dict):
+        easy_preset = str(easy.get("preset") or "auto")
+    elif callable(get_easy := getattr(engine, "get_easy_controller", None)):
+        with contextlib.suppress(Exception):
+            if (ctrl := get_easy()) is not None:
+                easy_preset = str(ctrl.get_state().preset)
+    connected = False if standby_no_hw else bool(snap["connected"])
+    bat_pct = 0 if standby_no_hw else int(inp["battery_percent"])
+    ui_open_mode, hk_enabled, hk_bindings = _resolve_tray_desktop_prefs(engine)
+    return state_cls(
+        connection_mode=arb["connection_mode"], connected=connected, battery_percent=bat_pct,
+        battery_status="unknown" if standby_no_hw else inp["battery_status"],
+        active_label=str(arb.get("label") or "Default"),
+        live_haptics_running=bool(snap["audio"]["live_haptics"]["running"]),
+        eco_active=bool(pg.get("eco_active", False)), auto_eco_enabled=auto_eco,
+        manual_pause=bool(snap.get("manual_pause", arb.get("manual_pause", False))),
+        easy_preset=easy_preset, yield_active=bool(arb.get("yield_active", False)),
+        dock_sleep_active=bool(snap.get("dock_sleep_active", False)),
+        low_battery=bool(
+            connected and str(inp["battery_status"]) == "discharging" and bat_pct <= 15),
+        ui_open_mode=ui_open_mode, global_hotkeys_enabled=hk_enabled,
+        global_hotkey_bindings=hk_bindings,
+    )
+
+
 __all__ = [
+    "GUID",
+    "HOTKEY_ACTION_IDS",
     "MENU_COPY_DOCTOR_MD",
     "MENU_DISCONNECT_BT",
     "MENU_EASY_AUTO",
@@ -579,24 +857,38 @@ __all__ = [
     "MENU_EASY_RACE",
     "MENU_EASY_STORY",
     "MENU_EXPORT_SUPPORT_BUNDLE",
+    "MENU_OPEN_BROWSER",
     "MENU_OPEN_BT_SETTINGS",
     "MENU_OPEN_PRO",
     "MENU_OPEN_SOUND",
     "MENU_OPEN_STARTUP",
     "MENU_OPEN_UI",
     "MENU_QUIT",
+    "MENU_TOGGLE_APP_WINDOW",
     "MENU_TOGGLE_ECO",
+    "MENU_TOGGLE_GLOBAL_HOTKEYS",
     "MENU_TOGGLE_LIVE_HAPTICS",
     "MENU_TOGGLE_PAUSE",
     "MF_POPUP",
+    "MSG",
+    "NOTIFYICONDATAW",
+    "POINT",
     "TPM_BOTTOMALIGN",
     "TPM_TRAY_FLAGS",
+    "WM_HOTKEY",
+    "WNDCLASSEXW",
+    "WNDPROC",
+    "TrayHotkeyManager",
     "TrayIconCache",
     "TrayVisualStatus",
+    "build_tray_state_from_engine",
     "detect_taskbar_light_theme",
     "dispatch_tray_command",
     "format_battery_status_ru",
+    "format_tray_tooltip",
+    "read_backend_hotkey_status",
     "render_tray_icon_png",
+    "req_timeout",
     "resolve_tray_visual_status",
     "show_tray_context_menu",
 ]

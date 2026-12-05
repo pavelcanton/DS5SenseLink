@@ -1,4 +1,4 @@
-/* DS5SenseLink v0.8.0 — Dynamic GitHub Catalog Sync & Custom Games/Mods UI (CSP-safe) */
+/* DS5SenseLink v0.8.1 — Dynamic GitHub Catalog Sync, Custom Games/Mods & Desktop Prefs UI (CSP-safe) */
 "use strict";
 
 (function () {
@@ -357,7 +357,142 @@
     syncCustomGameProfileSelect(data.profiles || window.DSB.profiles || []);
   });
 
-  window.DSB_CATALOG = { deriveModPageUrl };
+  const HK_STATUS_MAP = {
+    registered: ["Активен", "badge-ok"],
+    conflict: ["Конфликт", "badge-error"],
+    disabled: ["Откл", "badge-info"],
+  };
+  let desktopDefaults = {
+    ui_open_mode: "app_window",
+    global_hotkeys_enabled: false,
+    global_hotkey_bindings: { pause: "Ctrl+Alt+F9", cycle_preset: "Ctrl+Alt+F10", toggle_haptics: "Ctrl+Alt+F11" },
+  };
+  const FORBIDDEN_CTRL_ONLY = new Set(["C", "V", "X", "A", "Z", "W", "Q"]);
+  function captureHotkeyCombo(evt) {
+    if (!evt || (!evt.ctrlKey && !evt.altKey)) return null;
+    const rawKey = String(evt.key || ""), rawCode = String(evt.code || "");
+    if (!rawKey || ["Control", "Alt", "Shift", "Meta", "Tab", "Escape"].includes(rawKey)) return null;
+    let keyName = null;
+    if (/^F([1-9]|1[0-2])$/i.test(rawKey)) keyName = rawKey.toUpperCase();
+    else if (/^Key([A-Z])$/.test(rawCode)) keyName = rawCode.slice(3);
+    else if (/^Digit([0-9])$/.test(rawCode)) keyName = rawCode.slice(5);
+    else if (/^[A-Za-z0-9]$/.test(rawKey)) keyName = rawKey.toUpperCase();
+    else if (["Pause", "Insert", "Home", "End", "PageUp", "PageDown"].includes(rawKey)) keyName = rawKey;
+    if (!keyName) return null;
+    const mods = [];
+    if (evt.ctrlKey) mods.push("Ctrl");
+    if (evt.altKey) mods.push("Alt");
+    if (evt.shiftKey) mods.push("Shift");
+    if (mods.length === 1 && mods[0] === "Alt" && (keyName === "F4" || /^[1-9]$/.test(keyName))) return null;
+    if (mods.length === 1 && mods[0] === "Ctrl" && FORBIDDEN_CTRL_ONLY.has(keyName)) return null;
+    return [...mods, keyName].join("+");
+  }
+  function renderDesktopPrefsState(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.defaults && typeof data.defaults === "object") desktopDefaults = data.defaults;
+    const prefs = data.desktop_prefs || {}, b = prefs.global_hotkey_bindings || {}, st = data.hotkey_status || {};
+    const modeSel = $("dp-open-mode"), hkChk = $("dp-hotkeys-enabled");
+    if (modeSel && prefs.ui_open_mode) modeSel.value = String(prefs.ui_open_mode);
+    if (hkChk) hkChk.checked = Boolean(prefs.global_hotkeys_enabled);
+    const map = [["pause", "dp-hk-pause", "dp-hk-st-pause"], ["cycle_preset", "dp-hk-cycle", "dp-hk-st-cycle"], ["toggle_haptics", "dp-hk-haptics", "dp-hk-st-haptics"]];
+    map.forEach(([act, inpId, stId]) => {
+      const inp = $(inpId), badge = $(stId);
+      if (inp && typeof b[act] === "string") inp.value = b[act];
+      if (badge) {
+        const [lbl, cls] = HK_STATUS_MAP[String(st[act] || "disabled")] || HK_STATUS_MAP.disabled;
+        badge.textContent = lbl;
+        badge.className = `badge ${cls}`;
+      }
+    });
+    const trayBadge = $("dp-tray-badge");
+    if (trayBadge) {
+      trayBadge.textContent = data.tray_active ? "Трей: активен" : "Трей: не запущен";
+      trayBadge.className = data.tray_active ? "badge badge-ok" : "badge badge-info";
+    }
+    const hintEl = $("dp-chromium-note");
+    if (hintEl) {
+      hintEl.textContent = data.chromium_available
+        ? "Edge / Chrome найден — режим отдельного окна доступен."
+        : "Edge / Chrome не найден — будет использована вкладка браузера по умолчанию.";
+    }
+  }
+  async function loadDesktopPrefs() {
+    if (!window.DSB || typeof window.DSB.apiJson !== "function") return;
+    try { renderDesktopPrefsState(await window.DSB.apiJson("/api/desktop-prefs")); }
+    catch (_err) { /* ignore on offline bootstrap */ }
+  }
+  function buildDesktopPrefsCard() {
+    const host = $("tab-overview");
+    if (!host || $("desktop-prefs-card")) return;
+    const modeSel = makeSelect("dp-open-mode", [
+      ["app_window", "Отдельное окно приложения (Edge/Chrome --app)"],
+      ["browser", "Обычная вкладка браузера"],
+    ]);
+    const hkChk = el("input", { id: "dp-hotkeys-enabled", type: "checkbox" });
+    hkChk.checked = false;
+    const wrapHkRow = (inp, badge, label) => {
+      inp.addEventListener("keydown", (evt) => {
+        const combo = captureHotkeyCombo(evt);
+        if (combo) { evt.preventDefault(); inp.value = combo; }
+      });
+      return el("label", {}, [
+        el("span", { className: "label-head" }, [el("span", { textContent: label }), badge]),
+        inp,
+      ]);
+    };
+    const inpPause = el("input", { id: "dp-hk-pause", type: "text", maxlength: "32", value: "Ctrl+Alt+F9", placeholder: "Ctrl+Alt+F9" });
+    const inpCycle = el("input", { id: "dp-hk-cycle", type: "text", maxlength: "32", value: "Ctrl+Alt+F10", placeholder: "Ctrl+Alt+F10" });
+    const inpHap = el("input", { id: "dp-hk-haptics", type: "text", maxlength: "32", value: "Ctrl+Alt+F11", placeholder: "Ctrl+Alt+F11" });
+    inpPause.value = "Ctrl+Alt+F9"; inpCycle.value = "Ctrl+Alt+F10"; inpHap.value = "Ctrl+Alt+F11";
+    const stPause = el("span", { id: "dp-hk-st-pause", className: "badge badge-info", textContent: "Откл" });
+    const stCycle = el("span", { id: "dp-hk-st-cycle", className: "badge badge-info", textContent: "Откл" });
+    const stHap = el("span", { id: "dp-hk-st-haptics", className: "badge badge-info", textContent: "Откл" });
+    const btnSave = el("button", { id: "btn-dp-save", type: "button", className: "btn btn-primary btn-xs", textContent: "Сохранить настройки окна и хоткеев" });
+    const btnReset = el("button", { id: "btn-dp-reset", type: "button", className: "btn btn-secondary btn-xs", textContent: "Сбросить по умолчанию" });
+    const card = el("article", { id: "desktop-prefs-card", className: "card mt-sm" }, [
+      el("div", { className: "card-header" }, [
+        el("h2", { textContent: "Окно приложения и горячие клавиши" }),
+        el("span", { id: "dp-tray-badge", className: "badge badge-info", textContent: "Трей: не запущен" }),
+      ]),
+      el("p", { className: "muted", textContent: "Глобальные хоткеи Win32 RegisterHotKey выключены по умолчанию (0 хуков клавиатуры, безопасно для античитов). Кликните поле и нажмите Ctrl/Alt + клавишу." }),
+      el("div", { className: "form-grid mt-sm" }, [
+        makeField("Режим открытия интерфейса", modeSel, true),
+        el("label", { className: "checkbox-row field-wide" }, [hkChk, document.createTextNode(" Включить глобальные хоткеи в играх (Win32 RegisterHotKey, опц.)")]),
+        wrapHkRow(inpPause, stPause, "Пауза / продолжить мост"),
+        wrapHkRow(inpCycle, stCycle, "Переключить пресет (Авто→Шутер→…)"),
+        wrapHkRow(inpHap, stHap, "Вкл/выкл Audio-to-Haptics"),
+      ]),
+      el("p", { id: "dp-chromium-note", className: "muted mt-sm", textContent: "Проверка наличия Edge / Chrome…" }),
+      el("p", { className: "muted", textContent: "В окне интерфейса: Shift+Esc — мгновенный стоп курков (0x05) и моторов · Alt+1..9 — переключение вкладок Pro." }),
+      el("div", { className: "btn-row mt-sm" }, [btnSave, btnReset]),
+    ]);
+    host.append(card);
+    btnSave.addEventListener("click", window.DSB.safeButtonAction(btnSave, async () => {
+      const payload = {
+        ui_open_mode: modeSel.value,
+        global_hotkeys_enabled: Boolean(hkChk.checked),
+        global_hotkey_bindings: {
+          pause: String($("dp-hk-pause").value || "").trim(),
+          cycle_preset: String($("dp-hk-cycle").value || "").trim(),
+          toggle_haptics: String($("dp-hk-haptics").value || "").trim(),
+        },
+      };
+      renderDesktopPrefsState(await window.DSB.apiJson("/api/desktop-prefs", "POST", payload));
+      window.DSB.showAlert("Настройки окна приложения и горячих клавиш сохранены.");
+    }));
+    btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, async () => {
+      const payload = {
+        ui_open_mode: desktopDefaults.ui_open_mode || "app_window",
+        global_hotkeys_enabled: Boolean(desktopDefaults.global_hotkeys_enabled),
+        global_hotkey_bindings: { ...(desktopDefaults.global_hotkey_bindings || {}) },
+      };
+      renderDesktopPrefsState(await window.DSB.apiJson("/api/desktop-prefs", "POST", payload));
+      window.DSB.showAlert("Настройки окна и хоткеев сброшены по умолчанию.");
+    }));
+    loadDesktopPrefs();
+  }
+
+  window.DSB_CATALOG = { deriveModPageUrl, loadDesktopPrefs };
 
   window.addEventListener("DOMContentLoaded", () => {
     window.DSB.renderCatalogStatus = renderCatalogStatus;
@@ -365,6 +500,7 @@
     window.DSB.deleteUserMod = deleteUserMod;
     buildCustomGameDrawer();
     buildCustomModDrawer();
+    buildDesktopPrefsCard();
     wireCatalogSyncButtons();
   });
 })();

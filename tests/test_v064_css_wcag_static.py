@@ -211,8 +211,8 @@ def test_v064_frozen_html_dom_contract_and_script_order() -> None:
         "easy_ui.js",
     ]
 
-    # v0.8.0 copy & frozen static DOM hooks
-    assert '<span id="app-version-chip" class="badge badge-info">v0.8.0</span>' in index_html
+    # v0.8.1 copy & frozen static DOM hooks
+    assert '<span id="app-version-chip" class="badge badge-info">v0.8.1</span>' in index_html
     assert "v0.6.3" not in index_html
     assert "57+ Игр" not in index_html
     assert "USB-C и BT · Авто-уступка · Хаптика и моды" in index_html

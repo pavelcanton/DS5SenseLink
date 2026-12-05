@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ipaddress
 import json
 import math
 import os
 import pathlib
 import stat
+import sys
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from dualsense_bridge.paths import user_data_dir
@@ -440,6 +443,132 @@ def dispatch_backup_ctl(client: Any, act: str, args: Any) -> dict[str, Any]:
     raise ClientValidationError(f"Unsupported backup action: {act!r}")
 
 
+_CHROMIUM_APP_RELPATHS: tuple[tuple[str, ...], ...] = (
+    ("Microsoft", "Edge", "Application", "msedge.exe"),
+    ("Google", "Chrome", "Application", "chrome.exe"),
+    ("BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+)
+_TRUSTED_BROWSER_ENV_ROOTS: tuple[str, ...] = ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")
+
+
+def is_trusted_loopback_http_url(url: str) -> bool:
+    """Allow strictly printable ASCII loopback http:// URLs (no creds, quotes, or port 3240)."""
+    if not isinstance(url, str) or not url or len(url) > 512:
+        return False
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E or ch in "\"'\\`" for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "http"
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.hostname in LOOPBACK_HOSTS
+        and port is not None
+        and 1 <= port <= 65535
+        and port != FORBIDDEN_PORT
+    )
+
+
+def _parse_safe_local_win_path(raw: str) -> pathlib.Path | None:
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    if raw.startswith(("\\\\", "//")):
+        return None
+    p = pathlib.Path(raw)
+    if not p.is_absolute() or ".." in p.parts:
+        return None
+    drive = p.drive
+    if len(drive) != 2 or not drive[0].isalpha() or drive[1] != ":":
+        return None
+    if ":" in raw[2:]:
+        return None
+    return p
+
+
+def find_chromium_app_browser() -> str | None:
+    """Locate a trusted Edge/Chrome/Brave exe (Program Files before LOCALAPPDATA; 0 junctions)."""
+    if sys.platform != "win32":
+        return None
+    for env_key in _TRUSTED_BROWSER_ENV_ROOTS:
+        root = _parse_safe_local_win_path(os.environ.get(env_key, "").strip())
+        if root is None:
+            continue
+        try:
+            if not root.is_dir() or _has_unsafe_path_component(root):
+                continue
+        except OSError:
+            continue
+        for rel in _CHROMIUM_APP_RELPATHS:
+            cand = root.joinpath(*rel)
+            try:
+                if not _has_unsafe_path_component(cand) and cand.is_file():
+                    return str(cand)
+            except OSError:
+                continue
+    return None
+
+
+def launch_chromium_app_window(url: str, *, browser_exe: str | None = None) -> bool:
+    """Launch a loopback DS5SenseLink UI URL in Chromium --app= desktop window mode."""
+    if not is_trusted_loopback_http_url(url):
+        return False
+    exe = browser_exe if browser_exe is not None else find_chromium_app_browser()
+    if not isinstance(exe, str):
+        return False
+    exe_path = _parse_safe_local_win_path(exe.strip())
+    if exe_path is None or exe_path.suffix.lower() != ".exe":
+        return False
+    try:
+        if _has_unsafe_path_component(exe_path) or not exe_path.is_file():
+            return False
+    except OSError:
+        return False
+    import subprocess
+
+    flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | int(
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+    )
+    try:
+        subprocess.Popen(  # noqa: S603
+            [str(exe_path), f"--app={url}", "--window-size=1320,860"],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=flags,
+        )
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def resolve_ui_open_mode(override: str | None = None) -> str:
+    """Resolve UI open mode: explicit override -> persisted desktop_prefs -> 'app_window'."""
+    if override in ("app_window", "browser"):
+        return override
+    with contextlib.suppress(Exception):
+        from dualsense_bridge.core._runtime._easy_prefs import EasyPrefsStore
+
+        mode = EasyPrefsStore().get_desktop_prefs().get("ui_open_mode")
+        if mode in ("app_window", "browser"):
+            return str(mode)
+    return "app_window"
+
+
+def open_ui_url(
+    url: str, *, ui_open_mode: str | None = None, open_browser: Callable[[str], Any]
+) -> None:
+    """Open local UI in standalone Chromium --app= window or fall back to default browser."""
+    if resolve_ui_open_mode(ui_open_mode) == "app_window" and launch_chromium_app_window(url):
+        return
+    open_browser(url)
+
+
 __all__ = [
     "DEFAULT_BRIDGE_HOST",
     "DEFAULT_BRIDGE_PORT",
@@ -460,9 +589,14 @@ __all__ = [
     "build_overlay_url",
     "discover_runtime_endpoint",
     "dispatch_backup_ctl",
+    "find_chromium_app_browser",
     "format_ctl_human_output",
     "is_cold_standby_state",
+    "is_trusted_loopback_http_url",
+    "launch_chromium_app_window",
+    "open_ui_url",
     "read_backup_file_safe",
+    "resolve_ui_open_mode",
     "strip_csrf_tokens",
     "validate_local_port",
     "validate_loopback_host",
