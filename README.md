@@ -10,6 +10,7 @@
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
 [![Release v0.8.1](https://img.shields.io/badge/Release-v0.8.1-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.1)
+[![Downloads](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?color=10b981&label=Downloads)](https://github.com/pavelcanton/DS5SenseLink/releases)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -159,6 +160,8 @@ py run.py serve           # добавь --mock для просмотра без
 - **[docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md)** — байтовая спецификация HID-протокола USB/BT
 - **[docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)** — архитектура проекта и планы развития
 - **[docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md)** — обзор экосистемы и сравнение с альтернативами
+- **[CHANGELOG.md](CHANGELOG.md)** — история изменений всех релизов (`v0.2.0-beta` → `v0.8.1`)
+- **[SECURITY.md](SECURITY.md)** — политика безопасности, гарантии Zero-Flash / античитов и приватный репорт уязвимостей
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — руководство для контрибьюторов *(на английском)*
 
 ---

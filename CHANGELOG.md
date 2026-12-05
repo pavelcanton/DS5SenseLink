@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to **DS5SenseLink** are documented in this file.  
+Download ready-to-run Windows builds from **[GitHub Releases](https://github.com/pavelcanton/DS5SenseLink/releases)**.
+
+---
+
+## [v0.8.1](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.1) — 2026-12-05
+
+### Added
+- **Standalone Desktop App Window Mode (Default):** Opens the local UI in a chromeless Edge / Chrome / Brave `--app=` window by default with graceful browser fallback, tray toggles (*Open in standalone window* / *Open in browser*), CLI `--app-window` / `--browser` flags, Pro Overview settings card (`GET/POST /api/desktop-prefs`), and dynamic `/manifest.webmanifest`.
+- **Opt-In Configurable Win32 `RegisterHotKey` Global Hotkeys:** Disabled by default (`0` keyboard hooks, `0` `SendInput`), with user-customizable keybindings, Russian/non-Latin keyboard layout capture (`evt.code`), live conflict badges (`Active` / `Conflict` / `Off`), and protection against OS traps (`Alt+F4`, `Ctrl+C/V/X/A/Z`).
+- **In-UI Keyboard Shortcuts:** `Shift+Esc` for instant panic reset (triggers `0x05` off + motors `0`) and `Alt+1..9` for quick Pro tab switching.
+- **OBS Overlay Mini-DualSense Silhouette (`?show=...,pad`):** Opt-in live SVG silhouette (buttons, D-Pad, sticks, L2/R2 travel bars, Lightbar) plus a toggle in the OBS URL Builder while keeping bare `/overlay` unchanged.
+
+### Verified
+- `1,754` tests passed (`96.01%` branch+statement coverage), `ruff=0`, `mypy --strict=0`, `16/16` JS `node --check`, `11/11` `.exe` smoke tests, Semgrep SAST + `pip-audit` clean.
+
+---
+
+## [v0.8.0](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.0) — 2026-12-05
+
+### Added
+- **Bilingual RU / EN Web UI (`🌐 RU / EN`) & English README (`README.en.md`):** Instant zero-reload language switcher in Simple and Pro modes (`localStorage`, `?lang=en|ru`) with full English coverage and refreshed Zero-PII screenshots.
+- **DS5SenseLink Branding & Live Hardware Validation:** Verified on physical Sony DualSense `CFI-ZCT2W` (`BDM-060M`) + Raspberry Pi Pico 2 W (`awalol/DS5Dongle v0.8.0`), including 4-ch USB Audio-to-Haptics (MMCSS High), 4-slot DSU UDP `:26760`, `r2_deferred` trigger gear protection, reactive `ADS L2→R2`, and 800 Hz BT ACL quantization awareness in Health Lab.
+
+---
+
+## [v0.7.0](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.7.0) — 2026-12-04
+
+### Added
+- **DS5SenseLink v0.7.0 Standalone `.exe` & Full Wave-5 Feature Suite:**
+  - Read-only `awalol/DS5Dongle` telemetry (`0xF7`/`0xF8`/`0xF9` gated via `HidP_GetValueCaps`, zero flash writes).
+  - Windows 11 Per-Process WASAPI Loopback (`ActivateAudioInterfaceAsync`) + zero-`OpenProcess` COM session probe.
+  - Multi-Pad (`P1–P4`), 4-slot CemuHook/DSU UDP server (`:26760`), racing telemetry receivers, DSX Legacy UDP `:6969` & Read-Only Wiretap.
+  - Controller Health Lab (polling rate, stick drift, 36-sector circularity, snapback, Zero-PII Passport), Eco-Battery Guardian, Dynamic Lightbar, DualSense Edge read-only deck, OBS `/overlay` v2 (6 themes, 5 layouts, 1-click URL Builder), Zero-PII Config Backup/Import, and headless `ctl` CLI remote.
+
+---
+
+## [v0.5.0-beta](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.5.0-beta) — 2026-11-29
+
+- Expanded game catalog (`87` games, `9` PC launchers), Mod Hub (`27` verified mods with SHA-256 + 1-click rollback), Bluetooth `0x32` 3 kHz TLV audio-to-haptics, and standalone PyInstaller `.exe` packaging.
+
+## [v0.4.0-beta](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.4.0-beta) — 2026-11-28
+
+- Interactive 10-zone Trigger Canvas, A/B trigger comparator, `DSB1:`/`DSB2:` shareable trigger recipes, Audio-to-Triggers (A2T), and System Doctor diagnostics.
+
+## [v0.3.0-beta](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.3.0-beta) — 2026-11-28
+
+- Initial Mod Hub, game auto-detection, USB/Bluetooth dual-connection yield policy, and racing telemetry integration.
+
+## [v0.2.0-beta](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.2.0-beta) — 2026-11-27
+
+- Initial MIT DualSense USB (`0x01`/`0x02`) & Bluetooth (`0x31`) HID protocol engine, Trigger Opcode Firewall (`0xFC–0xFE`), DSX UDP `:6969`, and local Web UI workbench.

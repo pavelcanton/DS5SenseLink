@@ -10,6 +10,7 @@
 
 [![CI](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/DS5SenseLink/actions/workflows/ci.yml)
 [![Release v0.8.1](https://img.shields.io/badge/Release-v0.8.1-0070f3.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/tag/v0.8.1)
+[![Downloads](https://img.shields.io/github/downloads/pavelcanton/DS5SenseLink/total?color=10b981&label=Downloads)](https://github.com/pavelcanton/DS5SenseLink/releases)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6.svg)](https://github.com/pavelcanton/DS5SenseLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -159,6 +160,8 @@ Detailed engineering docs, testing suites, coverage metrics, and the full CLI re
 - **[docs/PROTOCOL_AND_DRIVERS.md](docs/PROTOCOL_AND_DRIVERS.md)** — byte-level USB/BT HID protocol reference
 - **[docs/ARCHITECTURE_AND_ROADMAP.md](docs/ARCHITECTURE_AND_ROADMAP.md)** — layered architecture & roadmap
 - **[docs/ECOSYSTEM_RESEARCH.md](docs/ECOSYSTEM_RESEARCH.md)** — DualSense PC ecosystem survey
+- **[CHANGELOG.md](CHANGELOG.md)** — full release history (`v0.2.0-beta` → `v0.8.1`)
+- **[SECURITY.md](SECURITY.md)** — security policy, Zero-Flash / anti-cheat guarantees & private vulnerability reporting
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — contributor workflow & MIT license hygiene
 
 ---
