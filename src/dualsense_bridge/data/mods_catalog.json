@@ -53,14 +53,14 @@
       "rdr2"
     ],
     "repo": "Zyancalili/RDR2-DSX-Rumble",
-    "version": "v1.8.2",
+    "version": "v1.8.4",
     "license": "BSD-2-Clause",
     "stars": 1,
     "trust": "community",
     "bridge_mode": "dsx_udp",
     "asset_type": "zip",
-    "release_api_url": "https://api.github.com/repos/Zyancalili/RDR2-DSX-Rumble/releases/tags/v1.8.2",
-    "page_url": "https://github.com/Zyancalili/RDR2-DSX-Rumble/releases/tag/v1.8.2",
+    "release_api_url": "https://api.github.com/repos/Zyancalili/RDR2-DSX-Rumble/releases/tags/v1.8.4",
+    "page_url": "https://github.com/Zyancalili/RDR2-DSX-Rumble/releases/tag/v1.8.4",
     "sha256_asset_pattern": null,
     "requires_manual_exec": false,
     "story_only": true,
@@ -87,7 +87,7 @@
       "Только для сюжетного режима RDR2 (перед Red Dead Online удалите файлы модов)"
     ],
     "notes": "Работает через встроенный мост DS5SenseLink (чистый C++ .asi + меню F11). Требует только ScriptHookRDR2 и Ultimate ASI Loader.",
-    "pinned_sha256": "5ee2efb56fa840cb756e38b0b74790938e54c3555e6b270688bf70de7ce49610"
+    "pinned_sha256": "9979cf0152a8ee6164cfdf090a735fbcdfd495ef6d68e53063996d4b4c9ebede"
   },
   {
     "id": "zelmer69_dualsense4gta5",
