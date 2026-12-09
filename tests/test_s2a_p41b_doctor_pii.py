@@ -333,7 +333,7 @@ def test_p41b_sec_003_scrub_url_secrets_order_ipv6_and_percent_variants() -> Non
     out4 = _fs_primitives.scrub_url_secrets("https://[2001:db8::1]:8080/dl?RAWSECRETTOKEN999")
     assert "RAWSECRETTOKEN999" not in out4
     out4b = _fs_primitives.scrub_url_secrets(
-        "https://[fe80::1%25eth0]:8080/dl?RAWZONE999#frag_zone_secret"
+        "https://[fe80::1%25en0~1]:8080/dl?RAWZONE999#frag_zone_secret"
     )
     assert "RAWZONE999" not in out4b and "frag_zone_secret" not in out4b
     out4c = _fs_primitives.scrub_url_secrets(
@@ -341,12 +341,22 @@ def test_p41b_sec_003_scrub_url_secrets_order_ipv6_and_percent_variants() -> Non
     )
     assert "LEAKED_BRACKET_999" not in out4c and "LEAKED_ARR" not in out4c
     assert "frag_brk" not in out4c
+    out4d = _fs_primitives.scrub_url_secrets("https://example.com/p\x0b?rawtoken999")
+    assert "rawtoken999" not in out4d
 
-    # 4. Lowercase & mixed-case percent-encoded extra_secrets MUST be redacted
+    # 4. Lowercase, mixed-case, safe='/' & '+' form-encoded extra_secrets MUST be redacted
     out5 = _fs_primitives.scrub_url_secrets(
         "https://example.com/p/tok%2fsecret%3Fval", extra_secrets=("tok/secret?val",)
     )
     assert "secret" not in out5 and "tok%2f" not in out5.lower()
+    out6 = _fs_primitives.scrub_url_secrets(
+        "https://example.com/a/my+secret+tok/b", extra_secrets=("my secret tok",)
+    )
+    assert "my+secret+tok" not in out6
+    out7 = _fs_primitives.scrub_url_secrets(
+        "https://example.com/org/my%20secret/x", extra_secrets=("org/my secret",)
+    )
+    assert "my%20secret" not in out7
 
 
 # ---------------------------------------------------------------------------
@@ -393,10 +403,24 @@ def test_p41b_sec_004_ansi_ctrl_bom_nul_do_not_glue_tokens() -> None:
         ("error\x9b31mD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
         ("C:\\Users\\Alice\x1b[0m\\wallet\\keys.txt", "wallet"),
         ("err\x1b[31mC:\\Users\\Alice\x1b[0m\\wallet\\keys.txt", "wallet"),
+        ("C:\\Users\\Alice\\\x1b[0m10.0.0.5\\secret_vault\\keys.txt", "secret_vault"),
+        ("C:\\Users\\Alice\\\u200buser@example.com\\secret_vault\\keys.txt", "secret_vault"),
         ("https://user:pass\x1b[0m@example.com/api", "user:pass"),
         ("Be\u200barer super_secret_jwt_123", "super_secret_jwt_123"),
+        ("Bearer\x0bsuper_secret_jwt_777", "super_secret_jwt_777"),
         ("got\x9b31mBe\u200barer super_jwt_999", "super_jwt_999"),
         ("api_\u200bkey=SUPER_SECRET_123", "SUPER_SECRET_123"),
+        ("192.168.1.50\x1b[0mok", "192.168.1.50"),
+        ("10.0.0.42\x9b0mok", "10.0.0.42"),
+        ("192.168.1.50\u2028next", "192.168.1.50"),
+        ("AA:BB:CC:DD:EE:FF\x1b[0mdead", "AA:BB:CC:DD:EE:FF"),
+        ("AA:BB:CC:DD:EE:FF\x00cafe", "AA:BB:CC:DD:EE:FF"),
+        ("alice@example.com\x1b[0m123", "alice@example.com"),
+        ("2001:db8::1\x1b[0mface", "2001:db8::1"),
+        ("bad\x1b[31m2001:db8::1", "2001:db8::1"),
+        ("failed\x1b[31maabb.ccdd.eeff", "aabb.ccdd.eeff"),
+        ("err\x1b[31mmac=aabbccddeeff", "aabbccddeeff"),
+        ("err\x1b[31mC:Users\\Alice\\secret.txt", "Alice"),
         ("error\x00/Users/alice/secret.txt", "alice"),
         ("error\x0b/home/alice/.ssh/id_rsa", "alice"),
         ("at\ufeffD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
@@ -406,6 +430,7 @@ def test_p41b_sec_004_ansi_ctrl_bom_nul_do_not_glue_tokens() -> None:
     for raw, secret in samples:
         cleaned = _scrub.scrub_pii_text(raw)
         assert secret not in cleaned, f"{secret!r} leaked in {cleaned!r} from {raw!r}"
+    assert _scrub.scrub_pii_text("Status: OK\u2028Next: Ready") == "Status: OK Next: Ready"
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +440,8 @@ def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> 
     cases = [
         (r"'\\\\?\\UNC\\srv\\private\\alice.txt'", ("alice.txt", "private")),
         (r"\\??\\UNC\\srv\\private\\alice.txt", ("alice.txt", "private")),
+        (r"\\Device\\HarddiskVolume3\\Users\\Alice\\secret.txt", ("Alice", "secret.txt")),
+        (r"\\Users\\Alice\\secret.txt", ("Alice", "secret.txt")),
         (
             r"\\??\\Volume{12345678-1234-1234-1234-1234567890ab}\\Alice\\secret.txt",
             ("Alice", "secret.txt"),
@@ -435,6 +462,22 @@ def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> 
         (
             "Authorization: Custom data={a:1}, sig=SECRET_PARAM_888",
             ("SECRET_PARAM_888",),
+        ),
+        (
+            json.dumps({"error": "Authorization: Basic c2VjcmV0OnBhc3M=", "ok": 1}),
+            ("c2VjcmV0OnBhc3M=",),
+        ),
+        (
+            r'{\"Cookie\": \"a=1; session=synth_cookie_999\", \"api_key\": \"synth_key_999\"}',
+            ("synth_cookie_999", "synth_key_999"),
+        ),
+        (
+            'api_key="synth_secret_1\\", secret="synth_secret_2"',
+            ("synth_secret_1", "synth_secret_2"),
+        ),
+        (
+            "sn='synth_ser1\\', token='synth_tok_2'",
+            ("synth_ser1", "synth_tok_2"),
         ),
         ("https://alice:pa;ssword99@example.com/api", ("pa;ssword99", "alice:")),
         ("https://bob:p,ass88@example.com/api", ("p,ass88", "bob:")),
@@ -470,6 +513,24 @@ def test_p41b_perf_002_diamond_dag_budget_deque_nan_and_secret_objects() -> None
     elapsed_s = time.perf_counter() - t0
     assert elapsed_s < 0.25, f"Diamond DAG blowup: {elapsed_s:.3f}s"
     assert json.dumps(scrubbed_dag, allow_nan=False)
+
+    # Depth-18 diamond DAG MUST ALSO bound serialized JSON size (no shared-alias JSON bomb)
+    deep_dag: Any = node
+    for _ in range(4):
+        deep_dag = {"l": deep_dag, "r": deep_dag}
+    t1 = time.perf_counter()
+    scrubbed_deep = _scrub.scrub_diag_value(deep_dag)
+    serialized = json.dumps(scrubbed_deep, allow_nan=False)
+    assert (time.perf_counter() - t1) < 0.35
+    assert len(serialized) < 512_000, f"Diamond DAG JSON bomb: {len(serialized)} bytes"
+
+    # Shared container visited deep-first then shallow MUST NOT poison shallow copy
+    shared = {"inner": "keep_me"}
+    deep: Any = shared
+    for _ in range(31):
+        deep = {"w": deep}
+    pair = _scrub.scrub_diag_value([deep, shared])
+    assert pair[1] == {"inner": "keep_me"}
 
     class _MySecretHolder:
         def __repr__(self) -> str:
@@ -543,7 +604,9 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
                 summary="Summary",
                 details={
                     "username": "alice_item_user",
+                    "user_name": "alice_us_user",
                     "hostname": "corp-item-host",
+                    "host-name": "corp-hy-host",
                     "endpoint_id": "ep-item-999",
                     "endpoint-id": "ep-hyphen-999",
                     "instance_id": "inst-item-888",
@@ -574,7 +637,9 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
         "raw-endpoint-xyz",
         "raw-pnp-999",
         "alice_item_user",
+        "alice_us_user",
         "corp-item-host",
+        "corp-hy-host",
         "ep-item-999",
         "ep-hyphen-999",
         "inst-item-888",

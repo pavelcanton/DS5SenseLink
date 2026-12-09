@@ -70,7 +70,9 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
     "credential",
     "cookie",
     "username",
+    "user_name",
     "hostname",
+    "host_name",
     "endpoint_id",
     "instance_id",
     "mac_addr",
@@ -118,10 +120,8 @@ def _sanitize_meta_value(
     _depth: int = 0,
     _seen: frozenset[int] = frozenset(),
     _budget: list[int] | None = None,
-    _memo: dict[tuple[int, str | None], object] | None = None,
 ) -> object:
-    budget = [16384] if _budget is None else _budget
-    memo = {} if _memo is None else _memo
+    budget = [8192] if _budget is None else _budget
     if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_holder(value):
         return "<redacted>"
     if key is not None and _is_sensitive_meta_key(key.strip().lower().replace("-", "_")):
@@ -130,17 +130,12 @@ def _sanitize_meta_value(
         obj_id = id(value)
         if obj_id in _seen:
             return "<redacted>"
-        memo_key = (obj_id, key)
-        if memo_key in memo:
-            return memo[memo_key]
         budget[0] -= 1
         next_seen = _seen | {obj_id}
         if isinstance(value, Mapping):
-            res: object = _sanitize_device_meta(
-                value, _depth=_depth + 1, _seen=next_seen, _budget=budget, _memo=memo
+            return _sanitize_device_meta(
+                value, _depth=_depth + 1, _seen=next_seen, _budget=budget
             )
-            memo[memo_key] = res
-            return res
         items: list[object] = []
         for item in value:
             if budget[0] <= 0:
@@ -148,12 +143,10 @@ def _sanitize_meta_value(
                 break
             items.append(
                 _sanitize_meta_value(
-                    item, key=key, _depth=_depth + 1, _seen=next_seen, _budget=budget, _memo=memo
+                    item, key=key, _depth=_depth + 1, _seen=next_seen, _budget=budget
                 )
             )
-        out: object = sorted(items, key=str) if isinstance(value, (set, frozenset)) else items
-        memo[memo_key] = out
-        return out
+        return sorted(items, key=str) if isinstance(value, (set, frozenset)) else items
     budget[0] -= 1
     return _sanitize_scalar_meta_value(value, key=key)
 
@@ -164,10 +157,8 @@ def _sanitize_device_meta(
     _depth: int = 0,
     _seen: frozenset[int] = frozenset(),
     _budget: list[int] | None = None,
-    _memo: dict[tuple[int, str | None], object] | None = None,
 ) -> dict[str, object]:
-    budget = [16384] if _budget is None else _budget
-    memo = {} if _memo is None else _memo
+    budget = [8192] if _budget is None else _budget
     if not device_meta or _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0:
         return {}
     next_seen = _seen | {id(device_meta)}
@@ -191,7 +182,6 @@ def _sanitize_device_meta(
                 _depth=_depth + 1,
                 _seen=next_seen,
                 _budget=budget,
-                _memo=memo,
             )
     return cleaned
 

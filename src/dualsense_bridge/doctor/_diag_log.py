@@ -413,10 +413,10 @@ def read_last_crash(*, data_dir: pathlib.Path | None = None) -> dict[str, Any] |
         active = _ACTIVE_DATA_DIR
     base = data_dir if data_dir is not None else (active or user_data_dir(create=False))
     path = base / "logs" / "last_crash.json"
-    if _has_reparse_ancestor(path) or is_symlink_or_reparse_point(path) or not path.exists():
-        return None
     try:
         _reject_unsafe_win32_path(path, label="last_crash.json")
+        if _has_reparse_ancestor(path) or is_symlink_or_reparse_point(path) or not path.exists():
+            return None
         with path.open("rb") as fh:
             fd = fh.fileno()
             st = os.fstat(fd)
@@ -454,10 +454,10 @@ def read_bounded_log_tail(
         active = _ACTIVE_DATA_DIR
     base = data_dir if data_dir is not None else (active or user_data_dir(create=False))
     path = base / "logs" / "bridge.log"
-    if _has_reparse_ancestor(path) or is_symlink_or_reparse_point(path) or not path.exists():
-        return []
     try:
         _reject_unsafe_win32_path(path, label="bridge.log")
+        if _has_reparse_ancestor(path) or is_symlink_or_reparse_point(path) or not path.exists():
+            return []
         with _open_shared_read_binary(path) as fh:
             fd = fh.fileno()
             st = os.fstat(fd)

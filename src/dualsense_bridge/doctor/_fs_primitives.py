@@ -48,9 +48,11 @@ _WIN_PATH_RE = re.compile(
 )
 _URL_SECRET_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.-]*://)"
-    r"((?:\[[0-9A-Za-z:.%_-]+\]|[^\s'\"<>)\[\]])[^\s'\"<>)]*)"
+    r"((?:\[[0-9A-Za-z:.%_~-]+\]|[^\s'\"<>)\[\]])[^\s'\"<>)]*)"
 )
-_BARE_QUERY_RE = re.compile(r"\?[A-Za-z0-9_.%~+\[\]-]+=[^\s'\"<>)]*")
+_BARE_QUERY_RE = re.compile(
+    r"(?:\?[A-Za-z0-9_.%~+\[\]-]+=[^\s'\"<>)]*|(?<=[\s/])\?[A-Za-z0-9_.%~+\[\]-]+)"
+)
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {
@@ -410,7 +412,7 @@ def _compile_pct_variant_pattern(encoded: str) -> re.Pattern[str]:
 def _collect_secret_patterns(extra_secrets: Sequence[str]) -> list[re.Pattern[str]]:
     items: list[tuple[int, re.Pattern[str]]] = []
     seen_raw: set[str] = set()
-    seen_pct: set[str] = set()
+    seen_enc: set[str] = set()
     for secret in extra_secrets:
         if not isinstance(secret, str):
             continue
@@ -420,10 +422,19 @@ def _collect_secret_patterns(extra_secrets: Sequence[str]) -> list[re.Pattern[st
                 seen_raw.add(cand)
                 items.append((len(cand), re.compile(re.escape(cand))))
         if stripped:
-            for enc in (quote(stripped, safe=""), quote_plus(stripped)):
-                if enc and "%" in enc and enc not in seen_pct:
-                    seen_pct.add(enc)
-                    items.append((len(enc), _compile_pct_variant_pattern(enc)))
+            for enc in (
+                quote(stripped, safe=""),
+                quote(stripped, safe="/"),
+                quote_plus(stripped),
+            ):
+                if enc and enc != stripped and enc not in seen_enc:
+                    seen_enc.add(enc)
+                    pat = (
+                        _compile_pct_variant_pattern(enc)
+                        if "%" in enc
+                        else re.compile(re.escape(enc))
+                    )
+                    items.append((len(enc), pat))
     items.sort(key=lambda pair: pair[0], reverse=True)
     return [pat for _, pat in items]
 
@@ -432,7 +443,8 @@ def scrub_url_secrets(
     text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
 ) -> str:
     """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
-    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, text)
+    scrubbed = _UNICODE_LINE_BREAK_RE.sub(" ", text)
+    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, scrubbed)
     scrubbed = _BARE_QUERY_RE.sub("", scrubbed)
     for pat in _collect_secret_patterns(extra_secrets):
         scrubbed = pat.sub("<redacted>", scrubbed)
