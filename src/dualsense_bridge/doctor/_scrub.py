@@ -18,6 +18,8 @@ _QUOTED_PATH_PREFIX = (
     r"(?:"
     r"\\\\\\\\[?.]\\\\(?:UNC\\\\[^\\\r\n\"'\s]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
     r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\"'\s]+\\\\)?"
+    r"|\\\\\?\?\\\\(?:UNC\\\\[^\\\r\n\"'\s]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
+    r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\"'\s]+\\\\)?"
     r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\"'\s]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
     r"|\\\\[^\\\r\n\"'\s]+\\"
     r"|(?:\\/|/\\)[^\\/\r\n\"'\s]+[\\/]"
@@ -78,6 +80,8 @@ _PATH_PII_RE = re.compile(
     r"(?:"
     r"\\\\\\\\[?.]\\\\(?:UNC\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
     r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\s\"',;:|<>?*]+\\\\)?"
+    r"|\\\\\?\?\\\\(?:UNC\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
+    r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\s\"',;:|<>?*]+\\\\)?"
     r"|\\\\\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\"
     r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
     r"|\\\\[^\\\r\n\s\"',;:|<>?*]+\\"
@@ -125,18 +129,26 @@ _DOT_MAC_RE = re.compile(
 _URL_CREDS_RE = re.compile(
     r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#"'>)}\]]+)@"""
 )
+_AUTH_HEADER_QUOTED_RE = re.compile(
+    r"""(?P<prefix>(?P<kq>["'])(?:Proxy-)?Authorization(?P=kq)\s*[:=]\s*)"""
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"(?P<dqval_u>(?:(?:\\.|[^"\\\r\n])+\\?|\\))(?=$|[\r\n])"""
+    r"""|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'|'(?P<sqval_u>(?:(?:\\.|[^'\\\r\n])+\\?|\\))(?=$|[\r\n])"""
+    r"""|(?P<uqval>[^\s,;)"'}]+))""",
+    re.IGNORECASE,
+)
 _AUTH_HEADER_RE = re.compile(
-    r"""(?P<prefix>\b(?:Proxy-)?Authorization(?P<kq>["']?)\s*[:=]\s*)"""
-    r"""(?:(?P<dq>")(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"""
-    r"""(?P<sq>')(?P<sqval>(?:\\.|[^'\\\r\n])+)'|"""
-    r"""(?P<uqval>[A-Za-z0-9_.-]+[ \t]+[^\r\n}]+|[^\s,;)"'}]+))""",
+    r"""(?P<prefix>(?<!["'])\b(?:Proxy-)?Authorization\s*[:=]\s*)(?P<uqval>[^\r\n]+)""",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_QUOTED_RE = re.compile(
+    r"""(?P<prefix>(?P<kq>["'])(?:Set-)?Cookie(?P=kq)\s*[:=]\s*)"""
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"(?P<dqval_u>(?:(?:\\.|[^"\\\r\n])+\\?|\\))(?=$|[\r\n])"""
+    r"""|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'|'(?P<sqval_u>(?:(?:\\.|[^'\\\r\n])+\\?|\\))(?=$|[\r\n])"""
+    r"""|(?P<uqval>[^\s,;)"'}]+))""",
     re.IGNORECASE,
 )
 _COOKIE_HEADER_RE = re.compile(
-    r"""(?P<prefix>\b(?:Set-)?Cookie(?P<kq>["']?)\s*[:=]\s*)"""
-    r"""(?:(?P<dq>")(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"""
-    r"""(?P<sq>')(?P<sqval>(?:\\.|[^'\\\r\n])+)'|"""
-    r"""(?P<uqval>[^\r\n}]+))""",
+    r"""(?P<prefix>(?<!["'])\b(?:Set-)?Cookie\s*[:=]\s*)(?P<uqval>[^\r\n]+)""",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"'\}]+", re.IGNORECASE)
@@ -147,7 +159,8 @@ _KNOWN_TOKEN_RE = re.compile(
 _SHORT_SERIAL_RE = re.compile(
     r"""(?P<prefix>(?<![A-Za-z0-9_-])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"""
     r"""(?P<kq>["']?)\s*[:=#]\s*)"""
-    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'"""
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"(?P<dqval_u>(?:(?:\\.|[^"\\\r\n])+\\?|\\))(?=$|[\r\n])"""
+    r"""|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'|'(?P<sqval_u>(?:(?:\\.|[^'\\\r\n])+\\?|\\))(?=$|[\r\n])"""
     r"""|(?P<uqval>[^\s,;)"'&}]+))""",
     re.IGNORECASE,
 )
@@ -155,7 +168,8 @@ _KV_SECRET_RE = re.compile(
     r"""(?P<prefix>(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:"""
     r"""serial|api[_-]?key|token|password|passwd|secret|private[_-]?key|privatekey"""
     r"""|cookie|credential)[A-Za-z0-9_-]*(?P<kq>["']?)\s*[:=]\s*)"""
-    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'"""
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"(?P<dqval_u>(?:(?:\\.|[^"\\\r\n])+\\?|\\))(?=$|[\r\n])"""
+    r"""|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'|'(?P<sqval_u>(?:(?:\\.|[^'\\\r\n])+\\?|\\))(?=$|[\r\n])"""
     r"""|(?P<uqval>[^\s,;)"'&}]+))""",
     re.IGNORECASE,
 )
@@ -372,9 +386,10 @@ _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "instance_id",
 )
 _MAX_SCRUB_DEPTH = 32
-_MAX_SCRUB_NODES = 2048
+_MAX_SCRUB_NODES = 16384
 _IDENTITY_CACHE: tuple[Any, list[tuple[str, str]]] | None = None
 _HOME_PATTERNS_CACHE: tuple[Any, tuple[re.Pattern[str], ...]] | None = None
+_HOME_ENV_VARS: tuple[str, ...] = ("USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH")
 
 
 def _scrub_ipv6_repl(match: re.Match[str]) -> str:
@@ -442,38 +457,25 @@ def _scrub_home_dir(text: str) -> str:
 
 def _scrub_auth_header_repl(match: re.Match[str]) -> str:
     prefix = match.group("prefix")
-    dqval = match.group("dqval")
+    groups = match.groupdict()
+    dqval = groups.get("dqval") if groups.get("dqval") is not None else groups.get("dqval_u")
     if dqval is not None:
         if dqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
             return match.group(0)
         return f'{prefix}"[REDACTED]"'
-    sqval = match.group("sqval")
+    sqval = groups.get("sqval") if groups.get("sqval") is not None else groups.get("sqval_u")
     if sqval is not None:
         if sqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
             return match.group(0)
         return f"{prefix}'[REDACTED]'"
-    uqval = match.group("uqval")
+    uqval = groups.get("uqval")
     if uqval is not None and uqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
         return match.group(0)
     return f"{prefix}[REDACTED]"
 
 
 def _scrub_kv_secret_repl(match: re.Match[str]) -> str:
-    prefix = match.group("prefix")
-    dqval = match.group("dqval")
-    if dqval is not None:
-        if dqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
-            return match.group(0)
-        return f'{prefix}"[REDACTED]"'
-    sqval = match.group("sqval")
-    if sqval is not None:
-        if sqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
-            return match.group(0)
-        return f"{prefix}'[REDACTED]'"
-    uqval = match.group("uqval")
-    if uqval.lower() in _KV_SAFE_PLACEHOLDERS:
-        return match.group(0)
-    return f"{prefix}[REDACTED]"
+    return _scrub_auth_header_repl(match)
 
 
 def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
@@ -486,8 +488,14 @@ def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
 
 def _gather_local_identity_tokens() -> list[tuple[str, str]]:
     global _IDENTITY_CACHE
-    env_key = tuple(os.environ.get(var, "") for var in (*_HOST_ENV_VARS, *_USER_ENV_VARS))
-    cache_key = (env_key, pathlib.Path.home, getpass.getuser, socket.gethostname)
+    env_key = tuple(
+        os.environ.get(var, "") for var in (*_HOST_ENV_VARS, *_USER_ENV_VARS, *_HOME_ENV_VARS)
+    )
+    try:
+        home_name = pathlib.Path.home().name
+    except (OSError, RuntimeError):
+        home_name = ""
+    cache_key = (env_key, home_name, getpass.getuser, socket.gethostname)
     if _IDENTITY_CACHE is not None and _IDENTITY_CACHE[0] == cache_key:
         return _IDENTITY_CACHE[1]
     raw_items: list[tuple[str, str]] = [
@@ -498,8 +506,8 @@ def _gather_local_identity_tokens() -> list[tuple[str, str]]:
     raw_items.extend((os.environ.get(var, ""), "<user>") for var in _USER_ENV_VARS)
     with contextlib.suppress(OSError, KeyError, ImportError):
         raw_items.append((getpass.getuser(), "<user>"))
-    with contextlib.suppress(OSError, RuntimeError):
-        raw_items.append((pathlib.Path.home().name, "<user>"))
+    if home_name:
+        raw_items.append((home_name, "<user>"))
 
     dedup: dict[str, tuple[str, str]] = {}
     for raw, placeholder in raw_items:
@@ -569,19 +577,60 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
 _EMAIL_PII_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
 )
-_ANSI_ESC_RE = re.compile(
+_ANSI_ESC_PAT = (
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?|[@-Z\\-_])"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
     r"|\x9d[^\x9c\x07\r\n]*(?:\x9c|\x07)?"
 )
-_CTRL_PII_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
+_CTRL_PII_PAT = (
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f"
+    r"\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
 )
+_ANSI_ESC_RE = re.compile(_ANSI_ESC_PAT)
+_CTRL_PII_RE = re.compile(_CTRL_PII_PAT)
+_ANSI_OR_CTRL_RE = re.compile(rf"(?:{_ANSI_ESC_PAT}|{_CTRL_PII_PAT})+")
+_SENSITIVE_START_RE = re.compile(
+    r"(?:"
+    r"[A-Za-z]:(?:\\\\|[\\/])|\\\\|//|\\(?:Device|SystemRoot|Users|\?\?)\\"
+    r"|file://|[A-Za-z][A-Za-z0-9+.-]{0,20}://|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]"
+    r"|(?:Bearer[ \t]+|(?:Proxy-)?Authorization\s*[:=]|(?:Set-)?Cookie\s*[:=])"
+    r"|(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)[\"']?\s*[:=#]"
+    r"|[A-Za-z0-9_-]*(?:serial|api[_-]?key|token|password|passwd|secret|private[_-]?key"
+    r"|privatekey|cookie|credential)[A-Za-z0-9_-]*[\"']?\s*[:=]"
+    r"|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,}"
+    r"|BTH(?:ENUM|HFENUM|LE|MODEM)?[\\#]|(?:HID|USB)[\\#]"
+    r"|[0-9A-Fa-f]{2}[:-][0-9A-Fa-f]{2}[:-][0-9A-Fa-f]{2}[:-]"
+    r"|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_ansi_and_ctrl(text: str) -> str:
+    """Remove ANSI/C1/control/BiDi escapes, inserting space only at glued sensitive boundaries."""
+    if _ANSI_OR_CTRL_RE.search(text) is None:
+        return text
+    id_tokens = [tok.lower() for tok, _ in _gather_local_identity_tokens()]
+
+    def _repl(match: re.Match[str]) -> str:
+        start, end = match.start(), match.end()
+        if start == 0 or end == len(text) or text[start - 1].isspace() or text[end].isspace():
+            return ""
+        lookahead = _ANSI_OR_CTRL_RE.sub("", text[end : end + 128])
+        if _SENSITIVE_START_RE.match(lookahead):
+            return " "
+        low_la = lookahead.lower()
+        if any(low_la.startswith(tok) for tok in id_tokens):
+            return " "
+        return ""
+
+    return _ANSI_OR_CTRL_RE.sub(_repl, text)
 
 
 def _scrub_pii_text(text: str) -> str:
     """Scrub paths, env vars, MACs, emails, ANSI/ctrl escapes, secrets, HW IDs, and IPs."""
-    cleaned = _ANSI_ESC_RE.sub(" ", text) if ("\x1b" in text or "\x9d" in text) else text
-    cleaned = _CTRL_PII_RE.sub(" ", cleaned)
+    cleaned = _strip_ansi_and_ctrl(text)
     cleaned = (
         _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)
         if "://" in cleaned and "@" in cleaned
@@ -604,7 +653,9 @@ def _scrub_pii_text(text: str) -> str:
     cleaned = _COMPACT_MAC_RE.sub("<mac>", cleaned)
     cleaned = _INLINE_MAC_RE.sub("<mac>", cleaned)
     cleaned = _DOT_MAC_RE.sub("<mac>", cleaned)
+    cleaned = _AUTH_HEADER_QUOTED_RE.sub(_scrub_auth_header_repl, cleaned)
     cleaned = _AUTH_HEADER_RE.sub(_scrub_auth_header_repl, cleaned)
+    cleaned = _COOKIE_HEADER_QUOTED_RE.sub(_scrub_auth_header_repl, cleaned)
     cleaned = _COOKIE_HEADER_RE.sub(_scrub_auth_header_repl, cleaned)
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
     cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
@@ -629,7 +680,7 @@ def mask_mac_address(mac: str) -> str:
 def _is_sensitive_key(key: str | None) -> bool:
     if key is None:
         return False
-    lower = key.lower()
+    lower = key.strip().lower().replace("-", "_")
     return any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
 
 
@@ -640,17 +691,26 @@ def _scrub_scalar_text(text: str, *, key: str | None) -> str:
 
 
 def _is_secret_object(value: Any) -> bool:
-    return callable(getattr(value, "get_secret_value", None)) or (
-        "secret" in type(value).__name__.lower()
+    return callable(getattr(value, "get_secret_value", None)) or any(
+        "secret" in cls.__name__.lower() for cls in type(value).__mro__
     )
 
 
 def _scrub_container(
-    value: Any, *, key: str | None, depth: int, seen: frozenset[int], budget: list[int]
+    value: Any,
+    *,
+    key: str | None,
+    depth: int,
+    seen: frozenset[int],
+    budget: list[int],
+    memo: dict[tuple[int, str | None], Any],
 ) -> Any:
     obj_id = id(value)
     if obj_id in seen or budget[0] <= 0:
         return "[REDACTED]"
+    memo_key = (obj_id, key)
+    if memo_key in memo:
+        return memo[memo_key]
     budget[0] -= 1
     next_seen = seen | {obj_id}
     if isinstance(value, Mapping):
@@ -660,8 +720,9 @@ def _scrub_container(
                 out["[TRUNCATED]"] = "[REDACTED]"
                 return out
             out[_scrub_pii_text(str(k))] = _scrub_diag_value(
-                v, key=str(k), _depth=depth + 1, _seen=next_seen, _budget=budget
+                v, key=str(k), _depth=depth + 1, _seen=next_seen, _budget=budget, _memo=memo
             )
+        memo[memo_key] = out
         return out
     items = sorted(value, key=str) if isinstance(value, (set, frozenset)) else value
     res: list[Any] = []
@@ -670,8 +731,11 @@ def _scrub_container(
             res.append("[REDACTED]")
             return res
         res.append(
-            _scrub_diag_value(item, key=key, _depth=depth + 1, _seen=next_seen, _budget=budget)
+            _scrub_diag_value(
+                item, key=key, _depth=depth + 1, _seen=next_seen, _budget=budget, _memo=memo
+            )
         )
+    memo[memo_key] = res
     return res
 
 
@@ -682,9 +746,11 @@ def _scrub_diag_value(
     _depth: int = 0,
     _seen: frozenset[int] = frozenset(),
     _budget: list[int] | None = None,
+    _memo: dict[tuple[int, str | None], Any] | None = None,
 ) -> Any:
     """Recursively scrub PII/paths, PathLike/bytes, MACs, sensitive keys, and SecretStr."""
     budget = [_MAX_SCRUB_NODES] if _budget is None else _budget
+    memo = {} if _memo is None else _memo
     if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_object(value):
         return "[REDACTED]"
     if value is not None and _is_sensitive_key(key):
@@ -708,7 +774,9 @@ def _scrub_diag_value(
         budget[0] -= 1
         return _scrub_scalar_text(value, key=key)
     if isinstance(value, (Mapping, list, tuple, set, frozenset, collections.deque)):
-        return _scrub_container(value, key=key, depth=_depth, seen=_seen, budget=budget)
+        return _scrub_container(
+            value, key=key, depth=_depth, seen=_seen, budget=budget, memo=memo
+        )
     budget[0] -= 1
     return value
 

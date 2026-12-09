@@ -95,8 +95,9 @@ def _is_sensitive_meta_key(norm_key: str) -> bool:
 
 
 def _is_secret_holder(value: object) -> bool:
-    cls_name = type(value).__name__.lower()
-    return "secret" in cls_name or callable(getattr(value, "get_secret_value", None))
+    return callable(getattr(value, "get_secret_value", None)) or any(
+        "secret" in cls.__name__.lower() for cls in type(value).__mro__
+    )
 
 
 def _sanitize_scalar_meta_value(value: object, *, key: str | None) -> object:
@@ -117,8 +118,10 @@ def _sanitize_meta_value(
     _depth: int = 0,
     _seen: frozenset[int] = frozenset(),
     _budget: list[int] | None = None,
+    _memo: dict[tuple[int, str | None], object] | None = None,
 ) -> object:
-    budget = [2048] if _budget is None else _budget
+    budget = [16384] if _budget is None else _budget
+    memo = {} if _memo is None else _memo
     if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_holder(value):
         return "<redacted>"
     if key is not None and _is_sensitive_meta_key(key.strip().lower().replace("-", "_")):
@@ -127,12 +130,17 @@ def _sanitize_meta_value(
         obj_id = id(value)
         if obj_id in _seen:
             return "<redacted>"
+        memo_key = (obj_id, key)
+        if memo_key in memo:
+            return memo[memo_key]
         budget[0] -= 1
         next_seen = _seen | {obj_id}
         if isinstance(value, Mapping):
-            return _sanitize_device_meta(
-                value, _depth=_depth + 1, _seen=next_seen, _budget=budget
+            res: object = _sanitize_device_meta(
+                value, _depth=_depth + 1, _seen=next_seen, _budget=budget, _memo=memo
             )
+            memo[memo_key] = res
+            return res
         items: list[object] = []
         for item in value:
             if budget[0] <= 0:
@@ -140,10 +148,12 @@ def _sanitize_meta_value(
                 break
             items.append(
                 _sanitize_meta_value(
-                    item, key=key, _depth=_depth + 1, _seen=next_seen, _budget=budget
+                    item, key=key, _depth=_depth + 1, _seen=next_seen, _budget=budget, _memo=memo
                 )
             )
-        return sorted(items, key=str) if isinstance(value, (set, frozenset)) else items
+        out: object = sorted(items, key=str) if isinstance(value, (set, frozenset)) else items
+        memo[memo_key] = out
+        return out
     budget[0] -= 1
     return _sanitize_scalar_meta_value(value, key=key)
 
@@ -154,8 +164,10 @@ def _sanitize_device_meta(
     _depth: int = 0,
     _seen: frozenset[int] = frozenset(),
     _budget: list[int] | None = None,
+    _memo: dict[tuple[int, str | None], object] | None = None,
 ) -> dict[str, object]:
-    budget = [2048] if _budget is None else _budget
+    budget = [16384] if _budget is None else _budget
+    memo = {} if _memo is None else _memo
     if not device_meta or _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0:
         return {}
     next_seen = _seen | {id(device_meta)}
@@ -174,7 +186,12 @@ def _sanitize_device_meta(
             budget[0] -= 1
         else:
             cleaned[key] = _sanitize_meta_value(
-                raw_val, key=raw_str, _depth=_depth + 1, _seen=next_seen, _budget=budget
+                raw_val,
+                key=raw_str,
+                _depth=_depth + 1,
+                _seen=next_seen,
+                _budget=budget,
+                _memo=memo,
             )
     return cleaned
 
@@ -297,24 +314,22 @@ def build_support_bundle(
     safe_runtime = _sanitize_device_meta(runtime_summary) if runtime_summary else {}
     safe_ver = _scrub_pii_text(str(app_version or "unknown")).strip() or "unknown"
     valid_build = isinstance(os_build, int) and not isinstance(os_build, bool)
-    payload: dict[str, object] = {
+    return {
         "schema_version": 1,
         "kind": SUPPORT_BUNDLE_KIND,
         "app_version": safe_ver,
         "os_build": int(os_build) if valid_build else 0,
         "generated_at": doctor_export["generated_at"],
         "privacy": "Zero-PII scrubbed support bundle (no paths, usernames, emails, MACs, or keys)",
-        "doctor": doctor_export,
+        "doctor": _scrub_diag_value(doctor_export),
         "diagnostic_logs": {
             "ring_count": len(ring_entries),
-            "ring": ring_entries,
-            "file_tail": file_tail,
+            "ring": _scrub_diag_value(ring_entries),
+            "file_tail": _scrub_diag_value(file_tail),
         },
-        "last_crash": last_crash,
-        "runtime_summary": safe_runtime,
+        "last_crash": _scrub_diag_value(last_crash),
+        "runtime_summary": _scrub_diag_value(safe_runtime),
     }
-    cleaned: dict[str, object] = _scrub_diag_value(payload)
-    return cleaned
 
 
 __all__ = ["SUPPORT_BUNDLE_KIND", "build_doctor_export_bundle", "build_support_bundle"]

@@ -226,6 +226,29 @@ def test_p41b_bug_055_bounded_cyrillic_crash_rollover_and_clean_log_tail(
         gh.close()
     assert (roll_dir / "bridge.log.1").exists()
 
+    # 4. Second rollover when existing bridge.log.1 is transiently locked MUST retry & succeed
+    roll_log.write_text("B" * (_diag_log.DIAG_LOG_MAX_BYTES + 100), encoding="utf-8")
+    gh2 = _diag_log._GuardedRotatingFileHandler(roll_log, level=logging.INFO)
+    h_lock2 = _open_shared_read_handle(roll_dir / "bridge.log.1")
+    rel_ev2 = threading.Event()
+
+    def _release_soon2() -> None:
+        rel_ev2.wait(timeout=0.04)
+        _close_win32_handle(h_lock2)
+
+    releaser2 = threading.Thread(target=_release_soon2, daemon=True)
+    releaser2.start()
+    try:
+        rec2 = logging.LogRecord(
+            "dualsense_bridge.roll", logging.WARNING, __file__, 2, "second rollover ok", (), None
+        )
+        gh2.emit(rec2)
+    finally:
+        rel_ev2.set()
+        releaser2.join(timeout=2.0)
+        gh2.close()
+    assert "second rollover ok" in roll_log.read_text(encoding="utf-8")
+
 
 # ---------------------------------------------------------------------------
 # SEC-027 (P1): _diag_log._has_reparse_ancestor inspects raw components before '..' collapse
@@ -304,18 +327,26 @@ def test_p41b_sec_003_scrub_url_secrets_order_ipv6_and_percent_variants() -> Non
     assert "cdef" not in out2
     assert "TAIL_SECRET" not in out2
 
-    # 3. IPv6 bracketed hosts MUST strip fragments and query strings
+    # 3. IPv6 bracketed hosts (including RFC6874 zone IDs) & bracketed query keys
     out3 = _fs_primitives.scrub_url_secrets("https://[::1]:8080/callback#session_bearer_SECRET999")
     assert "SECRET999" not in out3
     out4 = _fs_primitives.scrub_url_secrets("https://[2001:db8::1]:8080/dl?RAWSECRETTOKEN999")
     assert "RAWSECRETTOKEN999" not in out4
-
-    # 4. Lowercase percent-encoded extra_secrets MUST be redacted
-    out5 = _fs_primitives.scrub_url_secrets(
-        "https://example.com/p/tok%2fsecret_val", extra_secrets=("tok/secret_val",)
+    out4b = _fs_primitives.scrub_url_secrets(
+        "https://[fe80::1%25eth0]:8080/dl?RAWZONE999#frag_zone_secret"
     )
-    assert "secret_val" not in out5
-    assert "tok%2f" not in out5.lower()
+    assert "RAWZONE999" not in out4b and "frag_zone_secret" not in out4b
+    out4c = _fs_primitives.scrub_url_secrets(
+        "https://example.com/api?filter[token]=LEAKED_BRACKET_999&arr[]=LEAKED_ARR#frag_brk"
+    )
+    assert "LEAKED_BRACKET_999" not in out4c and "LEAKED_ARR" not in out4c
+    assert "frag_brk" not in out4c
+
+    # 4. Lowercase & mixed-case percent-encoded extra_secrets MUST be redacted
+    out5 = _fs_primitives.scrub_url_secrets(
+        "https://example.com/p/tok%2fsecret%3Fval", extra_secrets=("tok/secret?val",)
+    )
+    assert "secret" not in out5 and "tok%2f" not in out5.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +367,12 @@ def test_p41b_sec_028_reject_ntfs_ads_and_windows_reserved_device_names(
         _fs_primitives.atomic_write_bytes(pathlib.Path(f"{host}:out_ads"), b"{}")
     for reserved in (
         pathlib.Path("NUL"),
+        pathlib.Path("C:NUL"),
+        pathlib.Path("D:CON"),
+        pathlib.Path("D:COM1.json"),
+        pathlib.Path("CONIN$"),
+        pathlib.Path("CONOUT$"),
+        tmp_path / "COM\u00b9",
         tmp_path / "CON.json",
         tmp_path / "COM1",
         tmp_path / "LPT1.txt",
@@ -353,6 +390,13 @@ def test_p41b_sec_028_reject_ntfs_ads_and_windows_reserved_device_names(
 def test_p41b_sec_004_ansi_ctrl_bom_nul_do_not_glue_tokens() -> None:
     samples = [
         ("error\x1b[31mD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
+        ("error\x9b31mD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
+        ("C:\\Users\\Alice\x1b[0m\\wallet\\keys.txt", "wallet"),
+        ("err\x1b[31mC:\\Users\\Alice\x1b[0m\\wallet\\keys.txt", "wallet"),
+        ("https://user:pass\x1b[0m@example.com/api", "user:pass"),
+        ("Be\u200barer super_secret_jwt_123", "super_secret_jwt_123"),
+        ("got\x9b31mBe\u200barer super_jwt_999", "super_jwt_999"),
+        ("api_\u200bkey=SUPER_SECRET_123", "SUPER_SECRET_123"),
         ("error\x00/Users/alice/secret.txt", "alice"),
         ("error\x0b/home/alice/.ssh/id_rsa", "alice"),
         ("at\ufeffD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
@@ -370,22 +414,33 @@ def test_p41b_sec_004_ansi_ctrl_bom_nul_do_not_glue_tokens() -> None:
 def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> None:
     cases = [
         (r"'\\\\?\\UNC\\srv\\private\\alice.txt'", ("alice.txt", "private")),
+        (r"\\??\\UNC\\srv\\private\\alice.txt", ("alice.txt", "private")),
+        (
+            r"\\??\\Volume{12345678-1234-1234-1234-1234567890ab}\\Alice\\secret.txt",
+            ("Alice", "secret.txt"),
+        ),
         (
             r"'\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\Alice\\secret.txt'",
             ("Alice", "secret.txt"),
         ),
         (
-            "Cookie: theme=dark; session_id=SUPERSECRET999; csrf=XYZ789",
+            'Cookie: prefs={"theme":"dark"}; session_id=SUPERSECRET999; csrf=XYZ789',
+            ("SUPERSECRET999", "XYZ789"),
+        ),
+        (
+            'Cookie: "theme=dark"; session_id=SUPERSECRET999; csrf=XYZ789',
             ("SUPERSECRET999", "XYZ789"),
         ),
         ("Set-Cookie: sid=TOK_COOKIE_123; Path=/; HttpOnly", ("TOK_COOKIE_123",)),
         (
-            "Authorization: CustomScheme key1=AAA, key2=SECRET_PARAM_888",
+            "Authorization: Custom data={a:1}, sig=SECRET_PARAM_888",
             ("SECRET_PARAM_888",),
         ),
         ("https://alice:pa;ssword99@example.com/api", ("pa;ssword99", "alice:")),
         ("https://bob:p,ass88@example.com/api", ("p,ass88", "bob:")),
         ("privateKey=SUPER_PRIV_KEY_99", ("SUPER_PRIV_KEY_99",)),
+        ('api_key="SECRET_KEY_999\\"', ("SECRET_KEY_999",)),
+        ('sn="F123456789ABCDEF\\"', ("F123456789ABCDEF",)),
         ("serial#F123456789ABCDEF", ("F123456789ABCDEF",)),
         ("serial # F123456789ABCDEF", ("F123456789ABCDEF",)),
         ("s/n: F123456789ABCDEF", ("F123456789ABCDEF",)),
@@ -420,17 +475,57 @@ def test_p41b_perf_002_diamond_dag_budget_deque_nan_and_secret_objects() -> None
         def __repr__(self) -> str:
             return "RAW_SECRET_PAYLOAD_999"
 
+    class _DerivedHolder(_MySecretHolder):
+        pass
+
     payload = {
         "dq": collections.deque([r"C:\Users\Alice\secret.txt"]),
         "bad_nan": float("nan"),
         "bad_inf": float("inf"),
         "holder": _MySecretHolder(),
+        "sub_holder": _DerivedHolder(),
     }
     res = _scrub.scrub_diag_value(payload)
     assert isinstance(res["dq"], list)
     assert "Alice" not in json.dumps(res, allow_nan=False)
     assert res["bad_nan"] is None and res["bad_inf"] is None
-    assert res["holder"] == "[REDACTED]"
+    assert res["holder"] == "[REDACTED]" and res["sub_holder"] == "[REDACTED]"
+
+    # Identity cache MUST invalidate when USERPROFILE changes after warmup
+    _scrub.scrub_pii_text("warmup check")
+    orig_up = os.environ.get("USERPROFILE")
+    try:
+        os.environ["USERPROFILE"] = r"C:\Users\VolatileBob77"
+        assert "VolatileBob77" not in _scrub.scrub_pii_text("hello VolatileBob77 world")
+    finally:
+        if orig_up is None:
+            os.environ.pop("USERPROFILE", None)
+        else:
+            os.environ["USERPROFILE"] = orig_up
+
+    # Realistic large support bundle (>2500 nodes) MUST NOT drop top-level schema keys
+    large_items = tuple(
+        DiagnosticItem(
+            code=f"ITEM_{i}",
+            title=f"Check {i}",
+            level="ok",
+            summary="OK",
+            details={f"k{j}": f"val_{j}" for j in range(60)},
+        )
+        for i in range(45)
+    )
+    large_report = DiagnosticReport(
+        os_build=22631, recommended_usbip_port=3241, items=large_items
+    )
+    sup = report_export.build_support_bundle(
+        large_report,
+        app_version="0.8.2",
+        os_build=22631,
+        runtime_summary={"mode": "usb", "active": True},
+    )
+    assert "[TRUNCATED]" not in sup
+    assert "last_crash" in sup and "runtime_summary" in sup
+    assert sup["runtime_summary"] == {"mode": "usb", "active": True}
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +545,9 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
                     "username": "alice_item_user",
                     "hostname": "corp-item-host",
                     "endpoint_id": "ep-item-999",
+                    "endpoint-id": "ep-hyphen-999",
                     "instance_id": "inst-item-888",
+                    "instance-id": "inst-hyphen-888",
                     "safe_flag": True,
                 },
             ),
@@ -479,9 +576,12 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
         "alice_item_user",
         "corp-item-host",
         "ep-item-999",
+        "ep-hyphen-999",
         "inst-item-888",
+        "inst-hyphen-888",
     ):
         assert leaked not in dumped, f"{leaked!r} leaked in doctor export bundle"
     assert bundle["json"]["device_meta"]["ssh_private_key"] == "<redacted>"
     assert bundle["json"]["device_meta"]["nested"]["privatekey"] == "<redacted>"
     assert bundle["json"]["device_meta"]["controller_model"] == "DualSense"
+    assert "ssh_private_key" in str(bundle["markdown"])

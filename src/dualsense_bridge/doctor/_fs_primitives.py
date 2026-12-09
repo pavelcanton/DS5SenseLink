@@ -14,7 +14,7 @@ import sys
 import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 from dualsense_bridge.doctor._scrub import scrub_pii_text
 
@@ -47,12 +47,29 @@ _WIN_PATH_RE = re.compile(
     r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
 _URL_SECRET_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://)((?:\[[0-9A-Fa-f:.%_-]+\]|[^\s'\"<>)\]])*)"
+    r"([A-Za-z][A-Za-z0-9+.-]*://)"
+    r"((?:\[[0-9A-Za-z:.%_-]+\]|[^\s'\"<>)\[\]])[^\s'\"<>)]*)"
 )
-_BARE_QUERY_RE = re.compile(r"\?[A-Za-z0-9_.%~+-]+=[^\s'\"<>)\]]*")
-_PCT_UPPER_RE = re.compile(r"%[0-9A-F]{2}")
+_BARE_QUERY_RE = re.compile(r"\?[A-Za-z0-9_.%~+\[\]-]+=[^\s'\"<>)]*")
+_PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
-    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "conin$",
+        "conout$",
+        "clock$",
+        *(f"com{i}" for i in range(10)),
+        *(f"lpt{i}" for i in range(10)),
+        "com\u00b9",
+        "com\u00b2",
+        "com\u00b3",
+        "lpt\u00b9",
+        "lpt\u00b2",
+        "lpt\u00b3",
+    }
 )
 _MISSING_MANIFEST: object = object()
 
@@ -65,12 +82,13 @@ def _reject_unsafe_win32_path(path: pathlib.Path, *, label: str = "file") -> Non
     norm_slash = raw.replace("\\", "/")
     if norm_slash.startswith(("//", "/??/")):
         raise ValueError(f"Refusing UNC or device path for {label}")
-    rest = raw[2:] if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":" else raw
+    has_drive = len(raw) >= 2 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ":"
+    if has_drive and (len(raw) == 2 or raw[2] not in ("\\", "/")):
+        raise ValueError(f"Refusing drive-relative path for {label}")
+    rest = raw[2:] if has_drive else raw
     if ":" in rest:
         raise ValueError(f"Refusing NTFS Alternate Data Stream path for {label}")
-    for comp in (c for c in norm_slash.split("/") if c and c not in (".", "..")):
-        if len(comp) == 2 and comp[0].isalpha() and comp[1] == ":":
-            continue
+    for comp in (c for c in rest.replace("\\", "/").split("/") if c and c not in (".", "..")):
         if comp[-1] in (" ", "."):
             raise ValueError(f"Refusing trailing dot/space component in {label}")
         stem = comp.split(".", 1)[0].rstrip(" .").lower()
@@ -362,28 +380,52 @@ def scrub_windows_paths(text: str, *, max_len: int = 280) -> str:
 def _scrub_single_url_match(match: re.Match[str]) -> str:
     scheme_prefix = match.group(1)
     rest = match.group(2)
+    suffix = ""
+    while rest.endswith("]") and rest.count("]") > rest.count("["):
+        rest = rest[:-1]
+        suffix += "]"
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
     if "@" in authority:
         authority = authority.rsplit("@", 1)[-1]
-    return f"{scheme_prefix}{authority}{sep}{path_part}"
+    return f"{scheme_prefix}{authority}{sep}{path_part}{suffix}"
 
 
-def _collect_secret_variants(extra_secrets: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
+def _compile_pct_variant_pattern(encoded: str) -> re.Pattern[str]:
+    parts: list[str] = []
+    last = 0
+    for m in _PCT_HEX_RE.finditer(encoded):
+        if m.start() > last:
+            parts.append(re.escape(encoded[last : m.start()]))
+        h1, h2 = m.group(1)[0], m.group(1)[1]
+        c1 = f"[{h1.lower()}{h1.upper()}]" if h1.isalpha() else re.escape(h1)
+        c2 = f"[{h2.lower()}{h2.upper()}]" if h2.isalpha() else re.escape(h2)
+        parts.append(f"%{c1}{c2}")
+        last = m.end()
+    if last < len(encoded):
+        parts.append(re.escape(encoded[last:]))
+    return re.compile("".join(parts))
+
+
+def _collect_secret_patterns(extra_secrets: Sequence[str]) -> list[re.Pattern[str]]:
+    items: list[tuple[int, re.Pattern[str]]] = []
+    seen_raw: set[str] = set()
+    seen_pct: set[str] = set()
     for secret in extra_secrets:
         if not isinstance(secret, str):
             continue
         stripped = secret.strip()
-        if secret:
-            seen.add(secret)
+        for cand in (secret, stripped):
+            if cand and cand not in seen_raw:
+                seen_raw.add(cand)
+                items.append((len(cand), re.compile(re.escape(cand))))
         if stripped:
-            seen.add(stripped)
-            quoted = quote(stripped, safe="")
-            if quoted:
-                seen.add(quoted)
-                seen.add(_PCT_UPPER_RE.sub(lambda m: m.group(0).lower(), quoted))
-    return sorted(seen, key=len, reverse=True)
+            for enc in (quote(stripped, safe=""), quote_plus(stripped)):
+                if enc and "%" in enc and enc not in seen_pct:
+                    seen_pct.add(enc)
+                    items.append((len(enc), _compile_pct_variant_pattern(enc)))
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    return [pat for _, pat in items]
 
 
 def scrub_url_secrets(
@@ -392,8 +434,8 @@ def scrub_url_secrets(
     """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
     scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, text)
     scrubbed = _BARE_QUERY_RE.sub("", scrubbed)
-    for candidate in _collect_secret_variants(extra_secrets):
-        scrubbed = scrubbed.replace(candidate, "<redacted>")
+    for pat in _collect_secret_patterns(extra_secrets):
+        scrubbed = pat.sub("<redacted>", scrubbed)
     scrubbed = _BARE_QUERY_RE.sub("", scrubbed)
     return scrub_windows_paths(scrubbed, max_len=max_len)
 

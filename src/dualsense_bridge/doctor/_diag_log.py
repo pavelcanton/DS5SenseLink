@@ -20,6 +20,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+if sys.version_info >= (3, 12):
+    from typing import override
+else:
+    from typing_extensions import override
+
 from dualsense_bridge import __version__
 from dualsense_bridge.doctor._fs_primitives import (
     _has_symlink_or_junction_ancestor,
@@ -77,14 +82,38 @@ def _check_json_depth(value: Any, *, max_depth: int = 16) -> None:
                 stack.append((child, depth + 1))
 
 
+_SHARED_READ_K32: Any | None = None
+
+
+def _get_shared_read_kernel32() -> Any:
+    global _SHARED_READ_K32
+    if _SHARED_READ_K32 is None:
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x00000800)
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _SHARED_READ_K32 = k32
+    return _SHARED_READ_K32
+
+
 def _open_shared_read_binary(path: pathlib.Path) -> Any:
     """Open file for reading with FILE_SHARE_READ|WRITE|DELETE on Windows to allow rollover."""
     if os.name != "nt" or sys.platform != "win32":
         return path.open("rb")
     import msvcrt
 
-    k32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x00000800)
-    k32.CreateFileW.restype = ctypes.c_void_p
+    k32 = _get_shared_read_kernel32()
     handle = k32.CreateFileW(
         str(path), 0x80000000, 0x00000001 | 0x00000002 | 0x00000004, None, 3, 0x80, None
     )
@@ -192,6 +221,23 @@ class _RetryRotatingFileHandler(logging.handlers.RotatingFileHandler):
         if src_p.exists():
             _replace_with_retry(src_p, dst_p)
 
+    @override
+    def doRollover(self) -> None:
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        if self.backupCount > 0:
+            for i in range(self.backupCount - 1, 0, -1):
+                sfn = self.rotation_filename(f"{self.baseFilename}.{i}")
+                dfn = self.rotation_filename(f"{self.baseFilename}.{i + 1}")
+                if os.path.exists(sfn):
+                    self.rotate(sfn, dfn)
+            dfn = self.rotation_filename(f"{self.baseFilename}.1")
+            if os.path.exists(self.baseFilename):
+                self.rotate(self.baseFilename, dfn)
+        if not self.delay:
+            self.stream = self._open()
+
 
 class _GuardedRotatingFileHandler(logging.Handler):
     """Symlink/reparse-guarded composition wrapper over RotatingFileHandler."""
@@ -225,13 +271,17 @@ class _GuardedRotatingFileHandler(logging.Handler):
         )
 
     def emit(self, record: logging.LogRecord) -> None:
-        if self._closed or self._is_unsafe():
-            return
-        with contextlib.suppress(OSError):
-            self._target_path.parent.mkdir(parents=True, exist_ok=True)
-        if self._closed or self._is_unsafe():
-            return
-        self._inner.emit(record)
+        self.acquire()
+        try:
+            if self._closed or self._is_unsafe():
+                return
+            with contextlib.suppress(OSError):
+                self._target_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._closed or self._is_unsafe():
+                return
+            self._inner.emit(record)
+        finally:
+            self.release()
 
     def flush(self) -> None:
         self.acquire()
