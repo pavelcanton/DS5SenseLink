@@ -141,7 +141,10 @@ def _validate_connection_policy_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
     deb = merged["focus_debounce_s"]
     if isinstance(deb, bool) or not isinstance(deb, (int, float)):
         raise ValueError("connection_policy.focus_debounce_s must be numeric")
-    fdeb = float(deb)
+    try:
+        fdeb = float(deb)
+    except OverflowError as exc:
+        raise ValueError("connection_policy.focus_debounce_s numeric overflow") from exc
     if not math.isfinite(fdeb) or not (0.0 <= fdeb <= 10.0):
         raise ValueError("connection_policy.focus_debounce_s must be finite in [0.0, 10.0]")
     merged["focus_debounce_s"] = round(fdeb, 3)
@@ -319,7 +322,7 @@ def _sanitize_tolerant_doc_with_extras(
         if not isinstance(raw_sec, Mapping):
             continue
         k_sec, e_sec = _fg.split_known_and_extra_fields(raw_sec, sec_known[key])
-        with contextlib.suppress(ValueError, TypeError):
+        with contextlib.suppress(ValueError, TypeError, OverflowError):
             out[key] = validate_subsystem_config(key, k_sec)
             safe_e = _strip_forbidden_extra(e_sec)
             if safe_e:
@@ -548,7 +551,7 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
         with contextlib.suppress(ValueError, RuntimeError):
             engine._fw3.update_auto_follow_config(af)
     if isinstance(cp := doc.get("connection_policy"), Mapping):
-        with contextlib.suppress(ValueError, RuntimeError, TypeError):
+        with contextlib.suppress(ValueError, RuntimeError, TypeError, OverflowError):
             if "auto_profile_enabled" in cp and type(cp["auto_profile_enabled"]) is bool:
                 engine.set_auto_profile_enabled(cp["auto_profile_enabled"])
             pol_kwargs: dict[str, Any] = {}
@@ -696,7 +699,7 @@ class _ProSettingsEngineMixin:
         resolve_engine_settings_store(self).save_default_profile(profile_id)
 
     def reset_pro_settings(self: Any) -> dict[str, Any]:
-        """Reset all 9 Pro subsystems and default_profile_id to safe defaults."""
+        """Reset all 10 Pro subsystems and default_profile_id to safe defaults."""
         return reset_engine_pro_settings(self)
 
     def apply_recipe_overrides(self: Any, source: Any) -> None:

@@ -939,7 +939,7 @@ class ProfileStore:
             if safe_id in BUILTIN_PROFILES:
                 raise PermissionError(f"Built-in profile cannot be deleted: {safe_id}")
             target = self._safe_profile_path_locked(safe_id)
-            if target.exists():
+            if target.exists() and target.name == f"{safe_id}.json":
                 unlink_with_retry(target, missing_ok=True)
             self._profiles.pop(safe_id, None)
             self._disk_ids.discard(safe_id)

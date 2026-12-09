@@ -928,6 +928,13 @@ def test_p41a_r2_sec_007_unclosed_quote_and_all_sibling_scrubbers() -> None:
             assert "synth_serial_8888" not in out, f"UNC+S/N serial leaked: {out!r}"
             assert "synth_serial_7777" not in out, f"Drive+S/N serial leaked: {out!r}"
             assert "ABCD" not in out
+    for tray_sample in (
+        "ok\x00sn=99887766 end",
+        'ok\x1b[31msn="abcd 99887766" end',
+        'ok\x00s/n="abcd 99887766" end',
+    ):
+        tout = scrub_tray_text(tray_sample, 120)
+        assert "99887766" not in tout and "abcd" not in tout, f"Tray control-glue leak: {tout!r}"
 
 
 def test_p41a_r2_bug_003_tuple_depth_and_surrogate_extras_resilience(
@@ -1071,6 +1078,18 @@ def test_p41a_r2_bug_004_053_multi_instance_case_collision_and_post_init_corrupt
     store4.reset_builtin("default")
     assert [p.name for p in p4dir.iterdir() if ".corrupt" in p.name]
 
+    # Multi-instance stale delete_custom('MyProf') MUST NOT unlink sibling 'myprof.json'
+    p5dir = tmp_path / "profiles_stale_delete"
+    p5dir.mkdir()
+    sx = ProfileStore(p5dir)
+    sx.save(ProfileConfigModel(id="MyProf", name="Upper"))
+    sy = ProfileStore(p5dir)
+    sx.delete_custom("MyProf")
+    sx.save(ProfileConfigModel(id="myprof", name="Lower Owner"))
+    sy.delete_custom("MyProf")
+    assert (p5dir / "myprof.json").exists()
+    assert ProfileStore(p5dir).get("myprof").name == "Lower Owner"
+
     # Post-init disk corruption MUST be quarantined before overwrite
     p2dir = tmp_path / "profiles_post_corrupt"
     p2dir.mkdir()
@@ -1176,5 +1195,19 @@ def test_p41a_r4_pro_settings_force_override_native_roundtrip_and_rollback(
         svc.import_bundle(exported, mode="replace")
         cp_r = snapshot_engine_pro_settings(engine)["connection_policy"]
         assert cp_r["force_override_native"] is True
+
+        # Huge JSON int in connection_policy.focus_debounce_s MUST raise ValueError (never crash)
+        from dualsense_bridge.core._runtime._pro_settings import validate_subsystem_config
+
+        with pytest.raises(ValueError, match="overflow"):
+            validate_subsystem_config("connection_policy", {"focus_debounce_s": 10**400})
+        bad_s = tmp_path / "huge_cp_settings.json"
+        bad_s.write_text(
+            '{"schema_version": 1, "connection_policy": {"focus_debounce_s": '
+            + ("9" * 400)
+            + "}}",
+            encoding="utf-8",
+        )
+        assert ProSettingsStore(bad_s).load() == {}
     finally:
         tx.close()
