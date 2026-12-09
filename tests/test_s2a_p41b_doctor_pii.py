@@ -129,6 +129,23 @@ def test_p41b_concurrency_012_guarded_rotating_handler_unified_lock_and_closed_g
     assert gh._inner.stream is None
     assert not log_path.exists()
 
+    # Barrier-synchronized concurrent emit() vs close() MUST never leak an open stream
+    for idx in range(20):
+        lp = tmp_path / "race" / f"b_{idx}.log"
+        h = _diag_log._GuardedRotatingFileHandler(lp, level=logging.INFO)
+        barrier = threading.Barrier(2)
+
+        def _do_emit(handler: Any = h, b: threading.Barrier = barrier) -> None:
+            b.wait(timeout=2.0)
+            handler.emit(rec)
+
+        t = threading.Thread(target=_do_emit)
+        t.start()
+        barrier.wait(timeout=2.0)
+        h.close()
+        t.join(timeout=2.0)
+        assert h._inner.stream is None
+
 
 # ---------------------------------------------------------------------------
 # BUG-010 (P1): read_last_crash handles BOM, rejects NaN/Inf/deep JSON/bad schema_version
@@ -333,16 +350,22 @@ def test_p41b_sec_003_scrub_url_secrets_order_ipv6_and_percent_variants() -> Non
     out4 = _fs_primitives.scrub_url_secrets("https://[2001:db8::1]:8080/dl?RAWSECRETTOKEN999")
     assert "RAWSECRETTOKEN999" not in out4
     out4b = _fs_primitives.scrub_url_secrets(
-        "https://[fe80::1%25en0~1]:8080/dl?RAWZONE999#frag_zone_secret"
+        "https://[fe80::1%25en0~corp_nic]:8080/dl?RAWZONE999#frag_zone_secret"
     )
     assert "RAWZONE999" not in out4b and "frag_zone_secret" not in out4b
+    assert "corp_nic" not in out4b
     out4c = _fs_primitives.scrub_url_secrets(
         "https://example.com/api?filter[token]=LEAKED_BRACKET_999&arr[]=LEAKED_ARR#frag_brk"
     )
     assert "LEAKED_BRACKET_999" not in out4c and "LEAKED_ARR" not in out4c
     assert "frag_brk" not in out4c
-    out4d = _fs_primitives.scrub_url_secrets("https://example.com/p\x0b?rawtoken999")
-    assert "rawtoken999" not in out4d
+    out4d = _fs_primitives.scrub_url_secrets(
+        "https://example.com/p\x0b?rawtoken999&a=synth_leak_2#frag_ctrl_3"
+    )
+    assert "rawtoken999" not in out4d and "synth_leak_2" not in out4d
+    assert "frag_ctrl_3" not in out4d
+    out4e = _fs_primitives.scrub_url_secrets("GET /dl\x00?synth_bare_nul_q")
+    assert "synth_bare_nul_q" not in out4e
 
     # 4. Lowercase, mixed-case, safe='/' & '+' form-encoded extra_secrets MUST be redacted
     out5 = _fs_primitives.scrub_url_secrets(
@@ -357,6 +380,10 @@ def test_p41b_sec_003_scrub_url_secrets_order_ipv6_and_percent_variants() -> Non
         "https://example.com/org/my%20secret/x", extra_secrets=("org/my secret",)
     )
     assert "my%20secret" not in out7
+    out8 = _fs_primitives.scrub_url_secrets(
+        "https://example.com/org/my+secret/x", extra_secrets=("org/my secret",)
+    )
+    assert "my+secret" not in out8
 
 
 # ---------------------------------------------------------------------------
@@ -401,22 +428,35 @@ def test_p41b_sec_004_ansi_ctrl_bom_nul_do_not_glue_tokens() -> None:
     samples = [
         ("error\x1b[31mD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
         ("error\x9b31mD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
+        ("error\x1b[31m/users/alice/secret.txt", "alice"),
+        ("error\x1b[31m/HOME/alice/.ssh/id_rsa", "alice"),
+        ("error\x1b[31m/MNT/c/Users/alice/secret.txt", "alice"),
+        ("error\u200b/users/alice/secret.txt", "alice"),
+        ("error\u200bC:Users\\Alice\\secret.txt", "Alice"),
+        ("error\u200b~/secret/keys.txt", "secret"),
         ("C:\\Users\\Alice\x1b[0m\\wallet\\keys.txt", "wallet"),
         ("err\x1b[31mC:\\Users\\Alice\x1b[0m\\wallet\\keys.txt", "wallet"),
         ("C:\\Users\\Alice\\\x1b[0m10.0.0.5\\secret_vault\\keys.txt", "secret_vault"),
         ("C:\\Users\\Alice\\\u200buser@example.com\\secret_vault\\keys.txt", "secret_vault"),
         ("https://user:pass\x1b[0m@example.com/api", "user:pass"),
+        ("https://user:pa\x1b[31mssword@example.com/api", "user:pa"),
         ("Be\u200barer super_secret_jwt_123", "super_secret_jwt_123"),
+        ("Be\x1b[31marer synth_jwt_789", "synth_jwt_789"),
+        ("got\u200bBearer synth_jwt_123", "synth_jwt_123"),
+        ("got\u202eBearer synth_jwt_456", "synth_jwt_456"),
         ("Bearer\x0bsuper_secret_jwt_777", "super_secret_jwt_777"),
         ("got\x9b31mBe\u200barer super_jwt_999", "super_jwt_999"),
         ("api_\u200bkey=SUPER_SECRET_123", "SUPER_SECRET_123"),
         ("192.168.1.50\x1b[0mok", "192.168.1.50"),
+        ("192.168.1.50\u200bok", "192.168.1.50"),
         ("10.0.0.42\x9b0mok", "10.0.0.42"),
         ("192.168.1.50\u2028next", "192.168.1.50"),
         ("AA:BB:CC:DD:EE:FF\x1b[0mdead", "AA:BB:CC:DD:EE:FF"),
+        ("AA:BB:CC:DD:EE:FF\u200bcafe", "AA:BB:CC:DD:EE:FF"),
         ("AA:BB:CC:DD:EE:FF\x00cafe", "AA:BB:CC:DD:EE:FF"),
         ("alice@example.com\x1b[0m123", "alice@example.com"),
         ("2001:db8::1\x1b[0mface", "2001:db8::1"),
+        ("2001:db8::1\u200bface", "2001:db8::1"),
         ("bad\x1b[31m2001:db8::1", "2001:db8::1"),
         ("failed\x1b[31maabb.ccdd.eeff", "aabb.ccdd.eeff"),
         ("err\x1b[31mmac=aabbccddeeff", "aabbccddeeff"),
@@ -451,7 +491,7 @@ def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> 
             ("Alice", "secret.txt"),
         ),
         (
-            'Cookie: prefs={"theme":"dark"}; session_id=SUPERSECRET999; csrf=XYZ789',
+            'Cookie: prefs={"theme":"dark","lang":"ru"}; session_id=SUPERSECRET999; csrf=XYZ789',
             ("SUPERSECRET999", "XYZ789"),
         ),
         (
@@ -460,16 +500,32 @@ def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> 
         ),
         ("Set-Cookie: sid=TOK_COOKIE_123; Path=/; HttpOnly", ("TOK_COOKIE_123",)),
         (
-            "Authorization: Custom data={a:1}, sig=SECRET_PARAM_888",
+            'Authorization: Custom payload={"a":"1","b":"2"}, sig=SECRET_PARAM_888',
             ("SECRET_PARAM_888",),
         ),
         (
-            json.dumps({"error": "Authorization: Basic c2VjcmV0OnBhc3M=", "ok": 1}),
+            json.dumps({"Authorization": 'Digest username="alice", realm="api", response="dig99"'}),
+            ("dig99", "realm"),
+        ),
+        (
+            json.dumps({"api_key": 'part1" part2_synth_666', "ok": True}),
+            ("part2_synth_666",),
+        ),
+        (
+            '[{"error": "Authorization: Basic c2VjcmV0OnBhc3M="}, {"status": "ready"}]',
             ("c2VjcmV0OnBhc3M=",),
+        ),
+        (
+            '{"outer": {"error": "Authorization: Basic c2VjcmV0"}, "ui_lang": "ru"}',
+            ("c2VjcmV0",),
         ),
         (
             r'{\"Cookie\": \"a=1; session=synth_cookie_999\", \"api_key\": \"synth_key_999\"}',
             ("synth_cookie_999", "synth_key_999"),
+        ),
+        (
+            r'{\"Authorization\": \"Basic c2VjcmV0X3RydW5jXzk5OQ',
+            ("c2VjcmV0X3RydW5jXzk5OQ",),
         ),
         (
             'api_key="synth_secret_1\\", secret="synth_secret_2"',
@@ -496,9 +552,17 @@ def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> 
         for sec in secrets:
             assert sec not in cleaned, f"{sec!r} leaked in {cleaned!r} from {raw!r}"
 
-    # Loopback & version strings MUST stay preserved
+    # Loopback & version strings MUST stay preserved, and ReDoS backslashes MUST be linear-time
     preserved = "http://127.0.0.1:8765 0.0.0.0 v0.9.8.1 1.2.3.4 drv 18.25.35.984"
     assert _scrub.scrub_pii_text(preserved) == preserved
+    t_redos = time.perf_counter()
+    _scrub.scrub_pii_text('api_key=\\"' + "\\" * 2000 + "!")
+    assert (time.perf_counter() - t_redos) < 0.1
+    assert json.loads(
+        _scrub.scrub_pii_text(
+            '[{"error": "Authorization: Basic c2VjcmV0"}, {"status": "ready"}]'
+        )
+    )[1]["status"] == "ready"
 
 
 # ---------------------------------------------------------------------------
@@ -609,8 +673,11 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
                     "host-name": "corp-hy-host",
                     "endpoint_id": "ep-item-999",
                     "endpoint-id": "ep-hyphen-999",
+                    "endpointId": "ep-camel-999",
                     "instance_id": "inst-item-888",
                     "instance-id": "inst-hyphen-888",
+                    "instanceId": "inst-camel-888",
+                    "api\u200bkey": "zw-key-secret-777",
                     "safe_flag": True,
                 },
             ),
@@ -642,8 +709,11 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
         "corp-hy-host",
         "ep-item-999",
         "ep-hyphen-999",
+        "ep-camel-999",
         "inst-item-888",
         "inst-hyphen-888",
+        "inst-camel-888",
+        "zw-key-secret-777",
     ):
         assert leaked not in dumped, f"{leaked!r} leaked in doctor export bundle"
     assert bundle["json"]["device_meta"]["ssh_private_key"] == "<redacted>"

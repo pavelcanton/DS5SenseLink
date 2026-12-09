@@ -50,8 +50,11 @@ _URL_SECRET_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.-]*://)"
     r"((?:\[[0-9A-Za-z:.%_~-]+\]|[^\s'\"<>)\[\]])[^\s'\"<>)]*)"
 )
+_URL_CTRL_TAIL_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>)]+)[\x00-\x1f\x7f-\x9f\u2028\u2029]+[?#][^\s'\"<>)]*"
+)
 _BARE_QUERY_RE = re.compile(
-    r"(?:\?[A-Za-z0-9_.%~+\[\]-]+=[^\s'\"<>)]*|(?<=[\s/])\?[A-Za-z0-9_.%~+\[\]-]+)"
+    r"(?:\?[A-Za-z0-9_.%~+\[\]-]+=[^\s'\"<>)]*|(?<=[\s/])\?[A-Za-z0-9_.%~+\[\]-][^\s'\"<>)]*)"
 )
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
@@ -426,6 +429,7 @@ def _collect_secret_patterns(extra_secrets: Sequence[str]) -> list[re.Pattern[st
                 quote(stripped, safe=""),
                 quote(stripped, safe="/"),
                 quote_plus(stripped),
+                quote_plus(stripped, safe="/"),
             ):
                 if enc and enc != stripped and enc not in seen_enc:
                     seen_enc.add(enc)
@@ -443,7 +447,8 @@ def scrub_url_secrets(
     text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
 ) -> str:
     """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
-    scrubbed = _UNICODE_LINE_BREAK_RE.sub(" ", text)
+    scrubbed = _URL_CTRL_TAIL_RE.sub(r"\1", text)
+    scrubbed = _CTRL_CHARS_RE.sub(" ", scrubbed)
     scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, scrubbed)
     scrubbed = _BARE_QUERY_RE.sub("", scrubbed)
     for pat in _collect_secret_patterns(extra_secrets):

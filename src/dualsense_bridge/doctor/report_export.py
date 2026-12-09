@@ -74,7 +74,9 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
     "hostname",
     "host_name",
     "endpoint_id",
+    "endpointid",
     "instance_id",
+    "instanceid",
     "mac_addr",
     "_mac",
     "mac_",
@@ -121,7 +123,7 @@ def _sanitize_meta_value(
     _seen: frozenset[int] = frozenset(),
     _budget: list[int] | None = None,
 ) -> object:
-    budget = [8192] if _budget is None else _budget
+    budget = [4096] if _budget is None else _budget
     if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_holder(value):
         return "<redacted>"
     if key is not None and _is_sensitive_meta_key(key.strip().lower().replace("-", "_")):
@@ -158,7 +160,7 @@ def _sanitize_device_meta(
     _seen: frozenset[int] = frozenset(),
     _budget: list[int] | None = None,
 ) -> dict[str, object]:
-    budget = [8192] if _budget is None else _budget
+    budget = [4096] if _budget is None else _budget
     if not device_meta or _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0:
         return {}
     next_seen = _seen | {id(device_meta)}
