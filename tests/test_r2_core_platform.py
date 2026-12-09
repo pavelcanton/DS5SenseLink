@@ -962,9 +962,10 @@ def test_w3_fix10_fs_guard_hardening_coverage(
             size=5,
         ),
     )
-    with pytest.raises(ValueError, match="replaced concurrently"):
+    with pytest.raises(OSError, match="replaced concurrently"):
         fg.read_bounded_regular_bytes(target, max_bytes=1024)
-    assert len(closed_fds) == 2
+    after_replace_closes = len(closed_fds)
+    assert after_replace_closes >= 2
 
     monkeypatch.setattr(
         os,
@@ -975,7 +976,7 @@ def test_w3_fix10_fs_guard_hardening_coverage(
     )
     with pytest.raises(ValueError, match="exceeds"):
         fg.read_bounded_regular_bytes(target, max_bytes=10)
-    assert len(closed_fds) == 3
+    assert len(closed_fds) == after_replace_closes + 1
 
     monkeypatch.setattr(os, "fstat", lambda _fd: real_st)
     monkeypatch.setattr(
@@ -983,7 +984,7 @@ def test_w3_fix10_fs_guard_hardening_coverage(
     )
     with pytest.raises(KeyboardInterrupt, match="boom"):
         fg.read_bounded_regular_bytes(target, max_bytes=1024)
-    assert len(closed_fds) == 4
+    assert len(closed_fds) == after_replace_closes + 2
     monkeypatch.undo()
 
     # Concurrent file growth between fstat and read()

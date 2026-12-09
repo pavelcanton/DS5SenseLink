@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from dualsense_bridge.core._runtime._pii import scrub_local_identity
+from dualsense_bridge.core._runtime._pii import SERIAL_KV_RE, scrub_local_identity
 from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.calibration import ImuCalibration
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
@@ -73,10 +73,7 @@ _COMPACT_MAC_RE = re.compile(
     r"(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|"
     r"[0-9A-Fa-f]{12})['\"]?(?![0-9A-Fa-f])"
 )
-_SERIAL_KV_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*"
-    r"['\"]?[^\s,;|)\]}'\"]+['\"]?"
-)
+_SERIAL_KV_RE = SERIAL_KV_RE
 _CTRL_MD_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff`|]+"
 )
@@ -148,9 +145,8 @@ def _normalize_stick_axis(raw_val: int | float) -> float:
 def _scrub_passport_text(text: str, *, max_len: int = 160) -> str:
     """Strip paths, IPs, emails, MACs, serials, env/home vars, user/host tokens, ANSI & bidi."""
     cleaned = _CTRL_MD_RE.sub(" ", _ANSI_RE.sub(" ", text)).strip()
-    cleaned = _SERIAL_KV_RE.sub("<redacted>", cleaned)
     cleaned = _FILE_URL_RE.sub("<path>", _QUOTED_EXTRA_PATH_RE.sub(r"\g<q><path>\g<q>", cleaned))
-    cleaned = _EXTRA_PATH_RE.sub("<path>", scrub_pii_text(cleaned))
+    cleaned = _EXTRA_PATH_RE.sub("<path>", _SERIAL_KV_RE.sub("<redacted>", scrub_pii_text(cleaned)))
     for pat in (_IPV6_BRACKET_RE, _IPV6_BARE_RE, _IPV4_RE, _EMAIL_RE, _COMPACT_MAC_RE, _MAC_RE):
         cleaned = pat.sub("<redacted>", cleaned)
     cleaned = scrub_local_identity(cleaned, "<redacted>")

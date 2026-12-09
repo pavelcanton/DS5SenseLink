@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 from dualsense_bridge.core._runtime._pii import (
     ANSI_ESCAPE_RE,
     DISALLOWED_CTRL_RE,
+    SERIAL_KV_RE,
     scrub_local_identity,
 )
 from dualsense_bridge.doctor import scrub_pii_text
@@ -33,13 +34,11 @@ _SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
 _ANSI_RE = ANSI_ESCAPE_RE
 _CTRL_RE = DISALLOWED_CTRL_RE
 _OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_SER_RE = re.compile(
-    r"(?i)(?:file://[^\s\"'<>|,;)]+|(?<![a-z0-9])(?:serial(?:[_ -]?(?:no|num|number))?|s/n|sn)"
-    r"\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?)"
-)
+_SER_RE = SERIAL_KV_RE
 _EXTRA_PII_RE = re.compile(
     "|".join(
         (
+            r"file://[^\s\"'<>|,;)]+",
             r"(?<![a-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s\"'<>|,;)]+",
             rf'["\']?<path>["\']?|(?:(?<![a-z0-9_])~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]{_SEG}*[^\s]*',
             rf"(?<![a-z0-9_\\])\\{{1,2}}{_SEG}+[^\s]*|(?<![a-z0-9_])/{_SEG}+[^\s]*",
@@ -67,8 +66,9 @@ def truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
 
 
 def scrub_tray_text(raw: str, max_units: int) -> str:
-    clean = _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", raw)))
-    scrubbed = scrub_local_identity(_EXTRA_PII_RE.sub("", scrub_pii_text(clean)), "")
+    clean = _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", raw))
+    scrubbed = _SER_RE.sub("", scrub_pii_text(clean))
+    scrubbed = scrub_local_identity(_EXTRA_PII_RE.sub("", scrubbed), "")
     return truncate_utf16(" ".join(scrubbed.split()), max_units)
 
 MF_STRING: int = 0x0000

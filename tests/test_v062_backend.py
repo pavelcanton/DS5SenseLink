@@ -127,7 +127,13 @@ def test_v062_stale_synced_mods_merge_preserves_bundled_ux_and_drops_deprecated(
         "notes": "Stale bogus entry",
     }
 
-    # Write stale pre-v0.6.1 synced_mods.json to disk (including deprecated bogus mod)
+    # Write stale pre-v0.6.1 synced_mods.json to disk (with matching sync_meta revision)
+    from dualsense_bridge.core.catalog_sync import BUNDLED_CATALOG_REVISION
+
+    (tmp_path / "sync_meta.json").write_text(
+        json.dumps({"catalog_revision": BUNDLED_CATALOG_REVISION, "last_sync_ts": 1.0}),
+        encoding="utf-8",
+    )
     (tmp_path / "synced_mods.json").write_text(
         json.dumps([stale_oldkrab, stale_lemonui, stale_ps_icons, bogus_cp2077]),
         encoding="utf-8",
@@ -209,10 +215,19 @@ def test_v062_stale_synced_mods_merge_preserves_bundled_ux_and_drops_deprecated(
 
     async def _fake_sync_fetch(url: str, _max: int) -> bytes:
         if url.endswith("games_catalog.json"):
-            return json.dumps(games_raw).encode("utf-8")
+            return json.dumps(
+                {"catalog_revision": BUNDLED_CATALOG_REVISION, "games": games_raw}
+            ).encode("utf-8")
         if url.endswith("mods_catalog.json"):
-            return json.dumps([stale_oldkrab, bogus_cp2077]).encode("utf-8")
-        return json.dumps(guide_raw).encode("utf-8")
+            return json.dumps(
+                {
+                    "catalog_revision": BUNDLED_CATALOG_REVISION,
+                    "mods": [stale_oldkrab, bogus_cp2077],
+                }
+            ).encode("utf-8")
+        return json.dumps({**guide_raw, "catalog_revision": BUNDLED_CATALOG_REVISION}).encode(
+            "utf-8"
+        )
 
     sync_dir = tmp_path / "sync_filter"
     mgr_sync = CatalogManager(catalogs_dir=sync_dir, fetcher=_fake_sync_fetch)

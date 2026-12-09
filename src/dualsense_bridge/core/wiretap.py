@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
 import os
@@ -13,8 +14,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import dualsense_bridge.core._runtime._pii as _pii
 import dualsense_bridge.protocol.constants as _c
-from dualsense_bridge.core._runtime._pii import scrub_local_identity
 from dualsense_bridge.doctor import scrub_pii_text
 
 WiretapChannel = Literal["arbitration", "hid_diff", "dsx_packet"]
@@ -27,20 +28,15 @@ _MAX_TEXT_LEN, _MAX_JSON_DEPTH, _MAX_HID_REPORT_BYTES = 256, 16, 4096
 _MAX_JSON_NODES, _MAX_INT, _SCRUB_CACHE_MAX = 256, (1 << 53) - 1, 512
 _ID_ENV_KEYS = ("USERNAME", "USER", "LOGNAME", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN",
                 "USERPROFILE", "HOME")
-_SCRUB_CACHE_LOCK, _SCRUB_CACHE = threading.Lock(), dict[tuple[str, int, tuple[str, ...]], str]()
+_SCRUB_CACHE_LOCK = threading.Lock()
+_SCRUB_CACHE: dict[tuple[int, bytes, int, tuple[str, ...]], str] = {}
 _BT_STATE_TAG, _BT_WIRE_MODES = int(_c.BtTlvTag.STATE), frozenset({"bluetooth", "bt"})
 _BYTES_STR, _BT_AUD_TLVS = (str, bytes, bytearray, memoryview), frozenset({0x11, 0x12, 0x13, 0x16})
-_ANSI_RE, _WS_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]"), re.compile(r"\s+")
-_CTRL_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+")
+_WS_RE, _FILE_URL_RE = re.compile(r"\s+"), re.compile(r"(?i)file://[^\s'\"<>|;,?*]+")
 _SEG, _OCT = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])", r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _IPV4 = rf"{_OCT}(?:\.{_OCT}){{3}}"
 _QPATH_RE = re.compile(
     r"""(?i)(?P<q>["'])(?:file://|(?:\$\{?HOME\}?|~[^\s/\\'"]*)[\\/])[^\r\n"']+(?P=q)""")
-_FILE_URL_RE = re.compile(r"(?i)file://[^\s'\"<>|;,?*]+")
-_SER_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*"""
-    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'<>|,;)]+)""")
 _SCRUB_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(
         rf"(?i)(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,?*]+"
@@ -75,20 +71,25 @@ def _cap_text(text: str, max_len: int = _MAX_TEXT_LEN) -> str:
 def _scrub_wiretap_text(text: str, *, max_len: int = _MAX_TEXT_LEN) -> str:
     if not text:
         return ""
-    ckey = (text, max_len, tuple(os.environ.get(k, "") for k in _ID_ENV_KEYS))
-    with _SCRUB_CACHE_LOCK:
-        if (cached := _SCRUB_CACHE.get(ckey)) is not None:
-            return cached
-    base = _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", text))
-    cleaned = _SER_RE.sub("<redacted>", scrub_pii_text(
-        _FILE_URL_RE.sub("<path>", _QPATH_RE.sub(r"\g<q><path>\g<q>", base))))
+    ckey: tuple[int, bytes, int, tuple[str, ...]] | None = None
+    if len(text) <= _MAX_TEXT_LEN:
+        dig = hashlib.blake2s(text.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+        ckey = (len(text), dig, max_len, tuple(os.environ.get(k, "") for k in _ID_ENV_KEYS))
+        with _SCRUB_CACHE_LOCK:
+            if (cached := _SCRUB_CACHE.get(ckey)) is not None:
+                return cached
+    cleaned = _pii.SERIAL_KV_RE.sub("<redacted>", scrub_pii_text(_FILE_URL_RE.sub(
+        "<path>", _QPATH_RE.sub(r"\g<q><path>\g<q>", _pii.DISALLOWED_CTRL_RE.sub(
+            " ", _pii.ANSI_ESCAPE_RE.sub(" ", text))))))
     for pat, repl in _SCRUB_PATS:
         cleaned = pat.sub(repl, cleaned)
-    res = _cap_text(_WS_RE.sub(" ", scrub_local_identity(cleaned, "<redacted>")).strip(), max_len)
-    with _SCRUB_CACHE_LOCK:
-        if len(_SCRUB_CACHE) >= _SCRUB_CACHE_MAX:
-            _SCRUB_CACHE.clear()
-        _SCRUB_CACHE[ckey] = res
+    res = _cap_text(
+        _WS_RE.sub(" ", _pii.scrub_local_identity(cleaned, "<redacted>")).strip(), max_len)
+    if ckey is not None:
+        with _SCRUB_CACHE_LOCK:
+            if len(_SCRUB_CACHE) >= _SCRUB_CACHE_MAX:
+                _SCRUB_CACHE.clear()
+            _SCRUB_CACHE[ckey] = res
     return res
 def _scrub_req_str(name: str, value: object) -> str:
     if not isinstance(value, str):
@@ -103,41 +104,42 @@ def _finite_float(value: object) -> float:
         return 0.0
 def _sanitize_container(
     val: dict[Any, Any] | list[Any] | tuple[Any, ...],
-    *, scrub: bool, depth: int, seen: set[int] | None, b: list[int],
+    *, scrub: bool, depth: int, seen: set[int] | None, budget: list[int],
 ) -> Any:
-    if depth >= _MAX_JSON_DEPTH or b[0] <= 0:
+    if depth >= _MAX_JSON_DEPTH or budget[0] <= 0:
         return "<truncated>"
     vid, active = id(val), set() if seen is None else seen
     if vid in active:
         return "<cycle>"
-    b[0] -= 1
+    budget[0] -= 1
     active.add(vid)
     try:
         if isinstance(val, dict):
             out: dict[str, Any] = {}
             for k, v in val.items():
-                if b[0] <= 0:
+                if budget[0] <= 0:
                     return out | {"<truncated>": True}
                 out[_scrub_wiretap_text(str(k)) if scrub else str(k)] = _sanitize_json_value(
-                    v, scrub=scrub, depth=depth + 1, seen=active, budget=b)
+                    v, scrub=scrub, depth=depth + 1, seen=active, budget=budget)
             return out
         items: list[Any] = []
         for el in val:
-            if b[0] <= 0:
+            if budget[0] <= 0:
                 return [*items, "<truncated>"]
-            items.append(_sanitize_json_value(el, scrub=scrub, depth=depth + 1, seen=active, b=b))
+            items.append(_sanitize_json_value(
+                el, scrub=scrub, depth=depth + 1, seen=active, budget=budget))
         return items
     finally:
         active.discard(vid)
 def _sanitize_json_value(
     value: Any, *, scrub: bool = True, depth: int = 0, seen: set[int] | None = None,
-    b: list[int] | None = None, budget: list[int] | None = None,
+    budget: list[int] | None = None,
 ) -> Any:
-    rem = [_MAX_JSON_NODES] if (b is None and budget is None) else (b if b is not None else budget)
-    if rem is None or rem[0] <= 0:
+    rem = [_MAX_JSON_NODES] if budget is None else budget
+    if rem[0] <= 0:
         return "<truncated>"
     if isinstance(value, (dict, list, tuple)):
-        return _sanitize_container(value, scrub=scrub, depth=depth, seen=seen, b=rem)
+        return _sanitize_container(value, scrub=scrub, depth=depth, seen=seen, budget=rem)
     rem[0] -= 1
     if value is None or isinstance(value, bool):
         return value
@@ -151,7 +153,7 @@ def _sanitize_json_value(
 def _sanitize_json_dict(raw: dict[str, Any], *, scrub: bool = True) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"details must be a dict, got {type(raw).__name__}")
-    out = _sanitize_container(raw, scrub=scrub, depth=0, seen=set(), b=[_MAX_JSON_NODES])
+    out = _sanitize_container(raw, scrub=scrub, depth=0, seen=set(), budget=[_MAX_JSON_NODES])
     return out if isinstance(out, dict) else {}
 def _require_bool(name: str, value: object) -> bool:
     if not isinstance(value, bool):
@@ -252,9 +254,8 @@ class WiretapEvent:
                 "channel": self.channel, "summary": self.summary,
                 "details": _sanitize_json_dict(self.details, scrub=_scrub)}
     def _clone(self) -> WiretapEvent:
-        return self._new_clean(
-            self.seq, self.timestamp_s, self.channel, self.summary,
-            _sanitize_json_dict(self.details, scrub=False))
+        return self._new_clean(self.seq, self.timestamp_s, self.channel, self.summary,
+                               _sanitize_json_dict(self.details, scrub=False))
     @classmethod
     def _new_clean(
         cls, seq: int, ts: float, ch: WiretapChannel, summary: str, details: dict[str, Any]
@@ -276,13 +277,14 @@ class BridgeWiretap:
         self._last_raw_arb: tuple[Any, ...] | None = None
         self._hid_baselines: dict[tuple[str, int], bytes] = {}
         self._hid_last_meta: dict[str, tuple[int, int | None]] = {}
-        self._hid_raw_last: dict[str, tuple[bytes, int, int | None]] = {}
     @property
     def is_enabled(self) -> bool: return self._enabled
     def _reset_dedup_locked(self) -> None:
         self._last_arb_state = self._last_raw_arb = None
-        for d in (self._hid_baselines, self._hid_last_meta, self._hid_raw_last):
-            d.clear()
+        self._hid_baselines.clear()
+        self._hid_last_meta.clear()
+        with _SCRUB_CACHE_LOCK:
+            _SCRUB_CACHE.clear()
     def set_enabled(self, enabled: bool) -> bool:
         flag = _require_bool("enabled", enabled)
         with self._lock:
@@ -323,7 +325,7 @@ class BridgeWiretap:
         c_src, c_lbl = _scrub_wiretap_text(source), _scrub_wiretap_text(label)
         c_l2, c_r2 = _scrub_wiretap_text(l2_mode), _scrub_wiretap_text(r2_mode)
         skey = (c_src, c_lbl, c_l2, c_r2, ml, mr, rgb, yld)
-        summary = _scrub_wiretap_text(
+        summary = _cap_text(
             f"{c_src}: {c_lbl} (L2={c_l2}, R2={c_r2}, rumble={ml}/{mr}, yield={yld})")
         det: dict[str, Any] = {
             "source": c_src, "label": c_lbl, "l2_mode": c_l2, "r2_mode": c_r2, "motor_left": ml,
@@ -345,12 +347,13 @@ class BridgeWiretap:
             raise ValueError("wire_mode and note must be str")
         raw_bytes, exp_ts = _snapshot_byte_buffer(raw_report), _validate_now(now)
         pkt_len, rid = len(raw_bytes), raw_bytes[0] if raw_bytes else None
-        meta_now, raw_rec = (pkt_len, rid), (raw_bytes, pkt_len, rid)
-        with self._lock:
-            if not self._enabled or self._hid_raw_last.get(wire_mode) == raw_rec:
-                return None
-        c_mode, c_note = _scrub_wiretap_text(wire_mode), _scrub_wiretap_text(note)
+        meta_now, c_mode = (pkt_len, rid), _scrub_wiretap_text(wire_mode)
         bkey = (c_mode, pkt_len)
+        with self._lock:
+            if not self._enabled or (self._hid_baselines.get(bkey) == raw_bytes
+                                     and self._hid_last_meta.get(c_mode) == meta_now):
+                return None
+        c_note = _scrub_wiretap_text(note)
         with self._lock:
             if not self._enabled:
                 return None
@@ -359,10 +362,8 @@ class BridgeWiretap:
             diffs, chg, trunc = (
                 _compute_hid_diffs(prev, raw_bytes, c_mode.lower())
                 if prev is not None else ([], 0, False))
-            for cache, k, v in ((self._hid_baselines, bkey, raw_bytes),
-                                (self._hid_last_meta, c_mode, meta_now),
-                                (self._hid_raw_last, wire_mode, raw_rec)):
-                _set_bounded(cache, k, v, _MAX_BASELINES)
+            _set_bounded(self._hid_baselines, bkey, raw_bytes, _MAX_BASELINES)
+            _set_bounded(self._hid_last_meta, c_mode, meta_now, _MAX_BASELINES)
             if prev is not None and chg == 0 and not chg_ly:
                 return None
             rid_hex = f"0x{rid:02X}" if rid is not None else "empty"
@@ -380,9 +381,8 @@ class BridgeWiretap:
         if not self._enabled:
             return None
         cnt = _require_int("instruction_count", instruction_count, 0, _MAX_INT)
-        app, err = _require_int("applied", applied, 0, _MAX_INT), _require_int("errors", errors, 0)
-        if err > _MAX_INT:
-            raise ValueError(f"errors out of range: {err}")
+        app = _require_int("applied", applied, 0, _MAX_INT)
+        err = _require_int("errors", errors, 0, _MAX_INT)
         if not isinstance(instruction_types, Sequence) or isinstance(instruction_types, _BYTES_STR):
             raise ValueError("instruction_types must be a Sequence of ints (not str/bytes)")
         sample = list(itertools.islice(iter(instruction_types), _MAX_DSX_TYPES + 1))
@@ -390,7 +390,7 @@ class BridgeWiretap:
                 for t in sample[:_MAX_DSX_TYPES]]
         c_note, exp_ts = _scrub_req_str("note", note), _validate_now(now)
         sfx = f" - {c_note}" if c_note else ""
-        summary = _scrub_wiretap_text(f"DSX packet: {cnt} instr ({app} applied, {err} errors){sfx}")
+        summary = _cap_text(f"DSX packet: {cnt} instr ({app} applied, {err} errors){sfx}")
         det: dict[str, Any] = {
             "instruction_count": cnt, "instruction_types": vals,
             "types_truncated": len(sample) > _MAX_DSX_TYPES, "applied": app,

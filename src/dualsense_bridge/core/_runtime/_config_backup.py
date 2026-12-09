@@ -408,6 +408,9 @@ class ConfigBackupService:
             apply_pro_settings_live(self._engine, full)
             return
         if not pro:
+            cur_id = getattr(self._engine, "default_profile_id", None)
+            if isinstance(cur_id, str) and cur_id:
+                apply_pro_settings_live(self._engine, {"default_profile_id": cur_id})
             return
         merged = {**store.load(), **{k: v for k, v in pro.items() if k != "schema_version"}}
         store.save_snapshot(merged, preserve_extras=True)

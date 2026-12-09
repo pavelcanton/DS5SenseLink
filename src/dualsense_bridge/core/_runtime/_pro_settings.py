@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import math
 import pathlib
 import threading
@@ -288,30 +287,19 @@ def _strip_forbidden_value(val: Any, *, depth: int, budget: list[int]) -> Any:
 
 def _strip_forbidden_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
     cleaned = _strip_forbidden_value(extra, depth=0, budget=[4096])
-    return cleaned if isinstance(cleaned, dict) else {}
+    return _fg.sanitize_json_extra_utf8(cleaned) if isinstance(cleaned, dict) else {}
 
 
 def _serialize_bounded_settings(payload: Mapping[str, Any]) -> str:
     """Validate depth <= 12, reject NaN/Inf/surrogates, and enforce <= 128 KiB UTF-8 payload."""
-    _fg.check_json_depth(dict(payload), max_depth=12)
-    try:
-        indented = (
-            json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
-            + "\n"
-        )
-        if len(indented.encode("utf-8")) <= _MAX_SETTINGS_BYTES:
-            return indented
-        compact = (
-            json.dumps(
-                payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False
-            )
-            + "\n"
-        )
-        if len(compact.encode("utf-8")) <= _MAX_SETTINGS_BYTES:
-            return compact
-    except UnicodeEncodeError as exc:
-        raise ValueError("settings.json contains invalid Unicode surrogate characters") from exc
-    raise ValueError(f"settings.json exceeds {_MAX_SETTINGS_BYTES}-byte safety cap")
+    return _fg.encode_bounded_json(
+        dict(payload),
+        max_bytes=_MAX_SETTINGS_BYTES,
+        max_depth=12,
+        label="settings.json",
+        sort_keys=True,
+        trailing_newline=True,
+    )
 
 
 def _sanitize_tolerant_doc_with_extras(

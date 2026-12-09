@@ -13,6 +13,7 @@ from typing import Any
 from dualsense_bridge.core._runtime._pii import (
     ANSI_ESCAPE_RE,
     DISALLOWED_CTRL_RE,
+    SERIAL_KV_RE,
     scrub_local_identity,
 )
 from dualsense_bridge.core.profiles import BUILTIN_PROFILES, sanitize_profile_id
@@ -42,10 +43,7 @@ _KV_PATH_SEP_RE = re.compile(
     r"|\\(?:Device|SystemRoot|\?\?)\\|/(?:Users|home)/|%))", re.I)
 _OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
-_SERIAL_RE = re.compile(
-    r"\b(?:serial(?:[_\s-]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*['\"]?[^\s\"'<>|,;)]+['\"]?",
-    re.I,
-)
+_SERIAL_RE = SERIAL_KV_RE
 _REDACT_PATS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:\\{2,}[?.]|\\\?\?)\\{1,2}[^\s\"'<>|,;)]+"),
     re.compile(r"""(?i)(?P<q>["'])(?:file://|(?:\$\{?HOME\}?|~[^\s/\\'"]*)[\\/])[^\r\n"']+(?P=q)"""),
@@ -131,10 +129,10 @@ def scrub_slot_error(exc: BaseException | str, *, sensitive_tokens: Iterable[str
         text = exc
     else:
         raise TypeError(f"exc must be BaseException or str, got {type(exc).__name__}")
-    text = _SERIAL_RE.sub("[redacted]", _ANSI_CSI_RE.sub(" ", text))
+    text = _ANSI_CSI_RE.sub(" ", text)
     for tok in _expand_tokens(sensitive_tokens):
         text = re.sub(re.escape(tok), "[redacted]", text, flags=re.IGNORECASE)
-    text = scrub_pii_text(_KV_PATH_SEP_RE.sub("\n", text))
+    text = _SERIAL_RE.sub("[redacted]", scrub_pii_text(_KV_PATH_SEP_RE.sub("\n", text)))
     for pat in _REDACT_PATS:
         text = pat.sub("[redacted]", text)
     text = scrub_local_identity(text, "[redacted]")

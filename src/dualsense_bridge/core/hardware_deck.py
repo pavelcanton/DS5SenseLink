@@ -13,7 +13,7 @@ from typing import Any, Literal
 from dualsense_bridge.audio import endpoint_volume as _ev
 from dualsense_bridge.audio.endpoint_volume import AudioEndpointController, EndpointVolumeStatus
 from dualsense_bridge.core._runtime._easy_preset import plan_p10_chords
-from dualsense_bridge.core._runtime._pii import scrub_local_identity
+from dualsense_bridge.core._runtime._pii import SERIAL_KV_RE, scrub_local_identity
 from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol import edge as _edge
 from dualsense_bridge.protocol.constants import MuteLedMode
@@ -34,9 +34,7 @@ _CTRL_RE = re.compile(
 _SEG, _OCT = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])", r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _QPATH_RE = re.compile(
     r"""(?i)(?P<q>["'])(?:file://|(?:\$\{?HOME\}?|~[^\s/\\'"]*)[\\/])[^\r\n"']+(?P=q)""")
-_SER_RE = re.compile(
-    r"(?i)(?<![a-z0-9])(?:serial(?:[_ -]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*"
-    r"['\"]?[^\s\"'<>|,;)]+['\"]?")
+_SER_RE = SERIAL_KV_RE
 _ERR_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(rf"(?i)(?:file://[^\s\"'<>|,;)]+|(?<![a-z0-9_])(?:~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]"
                 rf"{_SEG}*[^\s\"'<>|,;)]+|(?<![a-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s\"'<>|,;)]+"
@@ -48,9 +46,8 @@ _ERR_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|"
                 r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|[0-9A-Fa-f]{12})(?![0-9A-Fa-f])"), "<mac>"))
 def _scrub_err(val: object) -> str:
-    text = _SER_RE.sub("<redacted>", _CTRL_RE.sub(" ", _ANSI_RE.sub(
-        " ", val if isinstance(val, str) else str(val))))
-    text = scrub_pii_text(_QPATH_RE.sub(r"\g<q><path>\g<q>", text))
+    text = _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", val if isinstance(val, str) else str(val)))
+    text = _SER_RE.sub("<redacted>", scrub_pii_text(_QPATH_RE.sub(r"\g<q><path>\g<q>", text)))
     for pat, repl in _ERR_PATS:
         text = pat.sub(repl, text)
     cleaned = " ".join(scrub_local_identity(text, "<redacted>").split())

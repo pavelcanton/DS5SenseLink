@@ -94,16 +94,22 @@ class CatalogManagerStateMachine(RuleBasedStateMachine):
     def _build_manager(self) -> CatalogManager:
         async def _fetch(url: str, _mb: int) -> bytes:
             if url.endswith("games_catalog.json"):
-                if not self._remote_poison:
-                    return json.dumps(_BUNDLED_GAMES_RAW).encode("utf-8")
-                poisoned = [
+                g_rows = _BUNDLED_GAMES_RAW if not self._remote_poison else [
                     {**g, "recommended_mods": ["nexus_cp2077_11463", "dangling_fake_mod"]}
                     if g["id"] == "cyberpunk_2077"
                     else g
                     for g in _BUNDLED_GAMES_RAW
                 ]
-                return json.dumps(poisoned).encode("utf-8")
+                if self._remote_rev is not None:
+                    return json.dumps(
+                        {"catalog_revision": self._remote_rev, "games": g_rows}
+                    ).encode("utf-8")
+                return json.dumps(g_rows).encode("utf-8")
             if url.endswith("mods_catalog.json"):
+                if self._remote_rev is not None:
+                    return json.dumps(
+                        {"catalog_revision": self._remote_rev, "mods": _BUNDLED_MODS_RAW}
+                    ).encode("utf-8")
                 return json.dumps(_BUNDLED_MODS_RAW).encode("utf-8")
             guide = dict(_BUNDLED_GUIDE_RAW)
             if self._remote_rev is not None:

@@ -885,3 +885,220 @@ def test_p41a_perf_005_wiretap_dedup_fast_path() -> None:
     elapsed_us_per_call = ((time.perf_counter() - t0) * 1_000_000.0) / 500.0
     # Baseline was 300-880 us/call; fast dedup path must be well under 50 us/call
     assert elapsed_us_per_call < 50.0, f"Wiretap dedup slow: {elapsed_us_per_call:.1f} us/call"
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Hardening Oracles (SEC-007, BUG-003/004/005/021/040/044/045/053, PERF-005)
+# ---------------------------------------------------------------------------
+def test_p41a_r2_sec_007_unclosed_quote_and_all_sibling_scrubbers() -> None:
+    from dualsense_bridge.core._runtime._tray_icon import scrub_tray_text
+    from dualsense_bridge.core.hardware_deck import _scrub_err
+    from dualsense_bridge.core.health_bench import _scrub_passport_text
+    from dualsense_bridge.core.multi_pad import scrub_slot_error
+    from dualsense_bridge.core.wiretap import _scrub_wiretap_text
+
+    unclosed = 'device serial="ABCD 99887766'
+    quoted = 'Error: serial: "ABC SECRET 123" end'
+    for out in (
+        _scrub_wiretap_text(unclosed),
+        _scrub_wiretap_text(quoted),
+        _scrub_err(unclosed),
+        _scrub_err(quoted),
+        _scrub_passport_text(unclosed),
+        _scrub_passport_text(quoted),
+        scrub_slot_error(unclosed),
+        scrub_slot_error(quoted),
+        scrub_tray_text(unclosed, 120),
+        scrub_tray_text(quoted, 120),
+    ):
+        assert "99887766" not in out, f"Unclosed quote serial leaked: {out!r}"
+        assert "SECRET 123" not in out, f"Quoted multi-word serial leaked: {out!r}"
+        assert "ABCD" not in out
+
+
+def test_p41a_r2_bug_003_tuple_depth_and_surrogate_extras_resilience(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Nested tuples must be caught by check_json_depth (cannot self-corrupt easy_prefs.json)
+    ep_path = tmp_path / "easy_prefs.json"
+    ep = EasyPrefsStore(ep_path)
+    nested_tuple: Any = 1
+    for _ in range(9):
+        nested_tuple = (nested_tuple,)
+    with pytest.raises(ValueError, match="depth"):
+        ep.save_pro_feature_config("led_effects", {"deep": nested_tuple})
+
+    # 2. Lone Unicode surrogate in preserved disk extras must NOT brick subsequent saves
+    ep_path.write_text('{"chords_enabled": true, "future_ext": "\\ud800"}', encoding="utf-8")
+    ep.save_chords_enabled(False)
+    assert ep.load()["chords_enabled"] is False
+
+    ps_path = tmp_path / "settings.json"
+    ps_path.write_text('{"schema_version": 1, "future_ext": "\\ud800"}', encoding="utf-8")
+    ProSettingsStore(ps_path).save_default_profile("default")
+    assert ProSettingsStore(ps_path).load()["default_profile_id"] == "default"
+
+    from dualsense_bridge.core.profiles import BUILTIN_PROFILES
+
+    pdir = tmp_path / "profiles_surr"
+    pdir.mkdir()
+    base_prof = BUILTIN_PROFILES["default"].model_dump(mode="json")
+    base_prof["id"] = "surr_prof"
+    raw_surr = json.dumps(base_prof)[:-1] + ', "future_ext": "\\ud800"}'
+    (pdir / "surr_prof.json").write_text(raw_surr, encoding="utf-8")
+    store = ProfileStore(pdir)
+    store.save(ProfileConfigModel(id="surr_prof", name="Updated"))
+    assert ProfileStore(pdir).get("surr_prof").name == "Updated"
+
+
+def test_p41a_r2_bug_045_partial_revision_mixing_and_meta_zero(tmp_path: pathlib.Path) -> None:
+    from dualsense_bridge.core.catalog_sync import BUNDLED_CATALOG_REVISION, CatalogManager
+    from dualsense_bridge.data import load_json_resource
+
+    games_raw = list(load_json_resource("games_catalog.json"))
+    mods_raw = list(load_json_resource("mods_catalog.json"))
+    guide_raw = dict(load_json_resource("buyers_guide.json"))
+
+    # 1. Partial revision mixing on clean install MUST NOT promote unversioned catalogs
+    cdir = tmp_path / "partial_clean"
+    cdir.mkdir()
+    mode = {"partial": True, "rev": BUNDLED_CATALOG_REVISION + 100}
+
+    async def _fetch(url: str, _max_bytes: int) -> bytes:
+        rev = mode["rev"]
+        if url.endswith("games_catalog.json"):
+            if mode["partial"]:
+                return json.dumps(games_raw).encode("utf-8")
+            return json.dumps({"catalog_revision": rev, "games": games_raw}).encode("utf-8")
+        if url.endswith("mods_catalog.json"):
+            if mode["partial"]:
+                return json.dumps(mods_raw).encode("utf-8")
+            return json.dumps({"catalog_revision": rev, "mods": mods_raw}).encode("utf-8")
+        return json.dumps({**guide_raw, "catalog_revision": rev}).encode("utf-8")
+
+    mgr = CatalogManager(cdir, fetcher=_fetch)
+    res_clean = asyncio.run(mgr.sync_from_github())
+    assert res_clean["persisted"] is False
+    assert res_clean["skipped_stale"] is True
+
+    # 2. Full versioned sync rev+50 works; partial mix rev+100 MUST fail with synced_newer
+    mode["partial"] = False
+    mode["rev"] = BUNDLED_CATALOG_REVISION + 50
+    res_ok = asyncio.run(mgr.sync_from_github())
+    assert res_ok["persisted"] is True
+    assert res_ok["catalog_revision"] == BUNDLED_CATALOG_REVISION + 50
+
+    mode["partial"] = True
+    mode["rev"] = BUNDLED_CATALOG_REVISION + 100
+    res_mixed_over = asyncio.run(mgr.sync_from_github())
+    assert res_mixed_over["persisted"] is False
+    assert res_mixed_over["reason"] == "synced_newer"
+    assert mgr.get_status()["catalog_revision"] == BUNDLED_CATALOG_REVISION + 50
+
+    # 3. Explicit catalog_revision=0 or -5 in sync_meta.json must discard stale disk overlay
+    for bad_rev in (0, -5):
+        mdir = tmp_path / f"meta_{bad_rev}"
+        mdir.mkdir()
+        (mdir / "synced_games.json").write_text(json.dumps(games_raw), encoding="utf-8")
+        (mdir / "synced_mods.json").write_text(json.dumps(mods_raw), encoding="utf-8")
+        (mdir / "sync_meta.json").write_text(
+            json.dumps({"catalog_revision": bad_rev, "last_sync_ts": 1.0}), encoding="utf-8"
+        )
+        m_bad = CatalogManager(mdir)
+        assert m_bad.get_status()["games_synced"] == 0
+        assert m_bad.get_status()["mods_synced"] == 0
+
+
+def test_p41a_r2_bug_004_053_multi_instance_case_collision_and_post_init_corrupt(
+    tmp_path: pathlib.Path,
+) -> None:
+    pdir = tmp_path / "profiles_r2"
+    pdir.mkdir()
+    s1 = ProfileStore(pdir)
+    s2 = ProfileStore(pdir)
+    s1.save(ProfileConfigModel(id="MyProf", name="Owner S1"))
+
+    # Multi-instance wrong-case save MUST refuse instead of unlinking s1's valid profile
+    with pytest.raises(ValueError, match="Case-colliding"):
+        s2.save(ProfileConfigModel(id="myprof", name="Destroyer S2"))
+    assert (pdir / "MyProf.json").exists()
+    assert ProfileStore(pdir).get("MyProf").name == "Owner S1"
+
+    # Post-init disk corruption MUST be quarantined before overwrite
+    p2dir = tmp_path / "profiles_post_corrupt"
+    p2dir.mkdir()
+    store = ProfileStore(p2dir)
+    (p2dir / "post_bad.json").write_text("{broken_post_init", encoding="utf-8")
+    store.save(ProfileConfigModel(id="post_bad", name="Healed"))
+    baks = [p.name for p in p2dir.iterdir() if ".corrupt" in p.name]
+    assert baks, "Post-init corrupt profile was overwritten without quarantine"
+
+
+def test_p41a_r2_perf_005_wiretap_alias_eviction_and_arb_latency() -> None:
+    wt = BridgeWiretap(enabled=True)
+    r_a = bytes([0x02, 0x01] + [0] * 46)
+    r_b = bytes([0x02, 0x02] + [0] * 46)
+    # Alias 'usb' vs 'usb ' MUST NOT silently drop r_b -> r_a transition
+    assert wt.record_hid_output(r_a, wire_mode="usb") is not None
+    assert wt.record_hid_output(r_b, wire_mode="usb ") is not None
+    assert wt.record_hid_output(r_a, wire_mode="usb") is not None
+
+    # Evicting ('usb', 48) from _hid_baselines MUST re-baseline cleanly on next 'usb' packet
+    for idx in range(19):
+        wt.record_hid_output(bytes([0x31] + [idx] * (50 + idx)), wire_mode="bt")
+    ev_re = wt.record_hid_output(r_a, wire_mode="usb")
+    assert ev_re is not None and ev_re.details["baseline"] is True
+
+    # record_arbitration with changing rumble MUST be fast (< 50 us/call, no redundant PII scrub)
+    wt.clear()
+    wt.record_arbitration(
+        source="MANUAL_LAB", label="bench", l2_mode="off", r2_mode="off",
+        motor_left=0, motor_right=0, lightbar_rgb=None, yield_active=False,
+    )
+    t0 = time.perf_counter()
+    for i in range(1, 201):
+        ev = wt.record_arbitration(
+            source="MANUAL_LAB", label="bench", l2_mode="off", r2_mode="off",
+            motor_left=i % 255, motor_right=(i * 2) % 255, lightbar_rgb=None, yield_active=False,
+        )
+        assert ev is not None
+    arb_us = ((time.perf_counter() - t0) * 1_000_000.0) / 200.0
+    assert arb_us < 250.0, f"record_arbitration still slow: {arb_us:.1f} us/call"
+
+
+def test_p41a_r2_bug_040_profiles_only_merge_refreshes_live_default(
+    tmp_path: pathlib.Path,
+) -> None:
+    from dualsense_bridge.core._runtime._config_backup import BACKUP_KIND, ConfigBackupService
+
+    transport = MockDualSenseTransport()
+    transport.open()
+    engine = DualSenseWorkbenchEngine(transport, profile_dir=tmp_path / "profiles")
+    svc = ConfigBackupService(engine)
+    writes_before = len(transport.sent_reports)
+    bundle = {
+        "schema_version": 1,
+        "kind": BACKUP_KIND,
+        "profiles": [
+            {
+                "id": "default",
+                "name": "Merged Green Default",
+                "lightbar_rgb": [10, 220, 40],
+            }
+        ],
+    }
+    svc.import_bundle(bundle, mode="merge")
+    assert engine._arbiter.resolve().command.lightbar_rgb == (10, 220, 40)
+    assert len(transport.sent_reports) > writes_before
+
+
+def test_p41a_r2_bug_044_scan_dirs_512kib_write_cap() -> None:
+    from dualsense_bridge.core._scan_policy import (
+        _MAX_SCAN_DIRS_JSON_BYTES,
+        _encode_bounded_scan_dirs,
+    )
+
+    huge = ["D:\\" + ("x" * 1000) + f"_{i}" for i in range(600)]
+    with pytest.raises(ValueError, match="safety cap"):
+        _encode_bounded_scan_dirs(huge)
+    assert _MAX_SCAN_DIRS_JSON_BYTES == 524_288

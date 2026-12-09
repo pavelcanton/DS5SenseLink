@@ -530,8 +530,16 @@ class TestCatalogSyncAndUpdaterV064HardOracles:
 
         async def _fetch(url: str, _mb: int) -> bytes:
             if url.endswith("games_catalog.json"):
+                if rev_box["rev"] is not None:
+                    return json.dumps(
+                        {"catalog_revision": rev_box["rev"], "games": rev_box["games"]}
+                    ).encode("utf-8")
                 return json.dumps(rev_box["games"]).encode("utf-8")
             if url.endswith("mods_catalog.json"):
+                if rev_box["rev"] is not None:
+                    return json.dumps(
+                        {"catalog_revision": rev_box["rev"], "mods": mods_base}
+                    ).encode("utf-8")
                 return json.dumps(mods_base).encode("utf-8")
             payload = dict(guide_base)
             if rev_box["rev"] is not None:

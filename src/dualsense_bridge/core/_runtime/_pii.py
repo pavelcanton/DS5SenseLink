@@ -21,6 +21,10 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|
 DISALLOWED_CTRL_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
 )
+SERIAL_KV_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*"""
+    r"""(?:"[^"\r\n]*(?:"|(?=\r|\n|$))|'[^'\r\n]*(?:'|(?=\r|\n|$))|[^\s"'<>|,;)]+)"""
+)
 _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset(
     {
         "will", "may", "can", "mark", "bill", "pat", "art", "max", "grant", "grace",

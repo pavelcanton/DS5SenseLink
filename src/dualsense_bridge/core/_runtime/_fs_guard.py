@@ -584,12 +584,12 @@ def check_json_depth(value: Any, *, max_depth: int = 32) -> None:
             raise ValueError(f"JSON exceeds maximum nesting depth of {max_depth}")
         if isinstance(item, dict):
             children: Any = item.values()
-        elif isinstance(item, list):
+        elif isinstance(item, (list, tuple)):
             children = item
         else:
             continue
         for child in children:
-            if isinstance(child, (dict, list)):
+            if isinstance(child, (dict, list, tuple)):
                 stack.append((child, depth + 1))
 
 
@@ -648,20 +648,43 @@ def merge_preserved_extra(
 MISSING_FILE_SENTINEL: object = object()
 
 
+def _sanitize_utf8_value(val: Any, depth: int = 0) -> tuple[bool, Any]:
+    if depth > 32:
+        return False, None
+    try:
+        json.dumps(val, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return True, val
+    except (UnicodeEncodeError, ValueError, TypeError):
+        pass
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            if not isinstance(k, str):
+                continue
+            try:
+                k.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
+            ok, clean_v = _sanitize_utf8_value(v, depth + 1)
+            if ok:
+                out[k] = clean_v
+        return True, out
+    if isinstance(val, list):
+        items: list[Any] = []
+        for el in val:
+            ok, clean_el = _sanitize_utf8_value(el, depth + 1)
+            if ok:
+                items.append(clean_el)
+        return True, items
+    return False, None
+
+
 def sanitize_json_extra_utf8(extra: dict[str, Any]) -> dict[str, Any]:
     """Drop forward-compat extra keys whose values cannot be strictly UTF-8 JSON encoded."""
     if not extra:
         return {}
-    try:
-        json.dumps(extra, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        return extra
-    except (UnicodeEncodeError, ValueError, TypeError):
-        clean: dict[str, Any] = {}
-        for k, v in extra.items():
-            with contextlib.suppress(UnicodeEncodeError, ValueError, TypeError):
-                json.dumps({k: v}, ensure_ascii=False, allow_nan=False).encode("utf-8")
-                clean[k] = v
-        return clean
+    _ok, clean = _sanitize_utf8_value(extra, 0)
+    return clean if isinstance(clean, dict) else {}
 
 
 def snapshot_regular_files(

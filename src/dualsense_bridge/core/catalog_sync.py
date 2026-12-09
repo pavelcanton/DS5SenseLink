@@ -329,7 +329,12 @@ class CatalogManager:
                 parsed_ts = float(raw_ts)
                 if math.isfinite(parsed_ts):
                     self._last_sync_ts = parsed_ts
-        return _parse_positive_revision(meta_raw.get("catalog_revision"))
+        if "catalog_revision" in meta_raw:
+            try:
+                return _extract_strict_revision(meta_raw, label=_SYNC_META_FILE)
+            except ValueError:
+                return -1
+        return None
     def _load_disk_overlays(self) -> None:
         from dualsense_bridge.core._runtime._fs_guard import sweep_orphan_tmp_files
         if is_symlink_or_reparse(self._dir) or has_symlink_or_mount_ancestor(self._dir):
@@ -511,36 +516,35 @@ class CatalogManager:
     ) -> None:
         _fg.rollback_regular_files(written, backups, label="synced")
     def _check_sync_revision(
-        self, remote_rev: int | None, games_count: int, *, games_unversioned: bool = False,
-        mods_unversioned: bool = False, mods_count: int | None = None,
+        self, remote_rev: int | None, games_count: int, *, any_unversioned: bool = False,
+        mods_count: int | None = None,
     ) -> tuple[int | None, str]:
         floor_rev = max(BUNDLED_CATALOG_REVISION, self._synced_revision or 0)
-        if (games_unversioned and games_count < len(self._bundled_games)) or (
-            mods_unversioned and mods_count is not None and mods_count < len(self._bundled_mods)
-        ):
-            return None, "bundled_newer"
+        newer = (self._synced_revision or 0) > BUNDLED_CATALOG_REVISION
+        if remote_rev is not None and any_unversioned:
+            return None, "synced_newer" if newer else "bundled_newer"
         if remote_rev is not None:
             if remote_rev < floor_rev:
-                newer = (self._synced_revision or 0) > BUNDLED_CATALOG_REVISION
                 return None, "synced_newer" if newer else "bundled_newer"
             return remote_rev, "ok"
-        if games_count < len(self._bundled_games):
+        if games_count < len(self._bundled_games) or (
+            mods_count is not None and mods_count < len(self._bundled_mods)
+        ):
             return None, "bundled_newer"
-        if (self._synced_revision or 0) > BUNDLED_CATALOG_REVISION:
+        if newer:
             return None, "synced_newer"
         return BUNDLED_CATALOG_REVISION, "ok"
     def _persist_synced_locked(
         self, parsed_games: list[GameCatalogEntry], parsed_mods: list[ModCatalogEntry],
         parsed_guide: dict[str, Any], now: float, expected_epoch: int,
-        remote_rev: int | None = None, *, games_unversioned: bool = False,
-        mods_unversioned: bool = False,
+        remote_rev: int | None = None, *, any_unversioned: bool = False,
     ) -> tuple[bool, bool, str]:
         with self._lock:
             if self._reset_epoch != expected_epoch:
                 return False, True, "reset_during_sync"
             effective_rev, reason = self._check_sync_revision(
-                remote_rev, len(parsed_games), games_unversioned=games_unversioned,
-                mods_unversioned=mods_unversioned, mods_count=len(parsed_mods))
+                remote_rev, len(parsed_games), any_unversioned=any_unversioned,
+                mods_count=len(parsed_mods))
             if effective_rev is None:
                 return False, False, reason
             refuse_symlink_or_reparse(self._dir, label="catalogs directory")
@@ -587,10 +591,11 @@ class CatalogManager:
                 raise ValueError("Synced mods catalog must not be empty")
             parsed_guide = _parse_buyers_guide(guide_raw)
             revs = [r for r in (g_rev, m_rev, guide_rev) if r is not None]
+            any_unversioned = any(r is None for r in (g_rev, m_rev, guide_rev))
             persisted, discarded, reason = await asyncio.to_thread(
                 self._persist_synced_locked, parsed_games, parsed_mods, parsed_guide,
                 round(time.time(), 3), start_epoch, min(revs) if revs else None,
-                games_unversioned=(g_rev is None), mods_unversioned=(m_rev is None))
+                any_unversioned=any_unversioned)
             return {
                 **self.get_status(), "persisted": persisted, "discarded_by_reset": discarded,
                 "skipped_stale": not persisted and not discarded, "reason": reason}

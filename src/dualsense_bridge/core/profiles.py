@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
@@ -21,7 +20,7 @@ from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_text as _guard_atomic_write_text,
 )
 from dualsense_bridge.core._runtime._fs_guard import (
-    check_json_depth,
+    encode_bounded_json,
     is_windows_reserved_name,
     loads_strict_json,
     lock_for_path,
@@ -29,6 +28,7 @@ from dualsense_bridge.core._runtime._fs_guard import (
     quarantine_corrupt_file,
     read_bounded_regular_text,
     refuse_symlink_or_reparse,
+    sanitize_json_extra_utf8,
     split_known_and_extra_fields,
     strip_extended_path_prefix,
     sweep_orphan_tmp_files,
@@ -422,82 +422,59 @@ BUILTIN_PROFILES: Mapping[str, ProfileConfigModel] = MappingProxyType(
             lightbar_rgb=(220, 38, 38), player_leds=0x0E,
         ),
         "tlou_stealth": ProfileConfigModel(
-            id="tlou_stealth",
-            name="The Last of Us / Stealth Action",
+            id="tlou_stealth", name="The Last of Us / Stealth Action",
             description="Steady aim resistance on L2 + crisp bow/revolver on R2 (BT fallback).",
             left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=4),
             right_trigger=TriggerConfigModel(
-                mode="bow", position=2, end_position=7, strength=6, snap_force=7
-            ),
+                mode="bow", position=2, end_position=7, strength=6, snap_force=7),
             lightbar_rgb=(132, 204, 22), player_leds=0x04,
             haptics_dsp=HapticsDspOverrideModel(
                 crossover_hz=155.0, haptics_gain=1.25, haptics_mode="transient_center_duck",
-                center_duck_strength=0.75, transient_boost=1.3,
-            ),
-        ),
+                center_duck_strength=0.75, transient_boost=1.3)),
         "rdr2_western": ProfileConfigModel(
-            id="rdr2_western",
-            name="RDR2 Western Revolver & Bow",
+            id="rdr2_western", name="RDR2 Western Revolver & Bow",
             description="Heavy Dead-Eye aim pull on L2 + single-action revolver break on R2.",
             left_trigger=TriggerConfigModel(mode="feedback", position=1, strength=5),
             right_trigger=TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=8),
             lightbar_rgb=(185, 28, 28), player_leds=0x11,
             haptics_dsp=HapticsDspOverrideModel(
                 crossover_hz=165.0, haptics_gain=1.30, haptics_mode="transient_center_duck",
-                center_duck_strength=0.65, transient_boost=1.35,
-            ),
-        ),
+                center_duck_strength=0.65, transient_boost=1.35)),
         "gta_action": ProfileConfigModel(
-            id="gta_action",
-            name="GTA V / GTA VI Action & Driving",
+            id="gta_action", name="GTA V / GTA VI Action & Driving",
             description=(
-                "Progressive brake/ADS on L2 + responsive weapon/throttle resistance on R2."
-            ),
+                "Progressive brake/ADS on L2 + responsive weapon/throttle resistance on R2."),
             left_trigger=TriggerConfigModel(mode="feedback", zones=(0, 1, 2, 3, 4, 4, 5, 6, 6, 7)),
             right_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=6, strength=6),
-            lightbar_rgb=(249, 115, 22), player_leds=0x0A,
-        ),
+            lightbar_rgb=(249, 115, 22), player_leds=0x0A),
         "survival_horror": ProfileConfigModel(
-            id="survival_horror",
-            name="Survival Horror (SH2 / Alan Wake 2 / Dead Space)",
+            id="survival_horror", name="Survival Horror (SH2 / Alan Wake 2 / Dead Space)",
             description="Tense heavy aim on L2 + deliberate firearm snap on R2.",
             left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=6),
             right_trigger=TriggerConfigModel(mode="weapon", position=3, end_position=6, strength=7),
-            lightbar_rgb=(147, 51, 234),
-            player_leds=0x04,
+            lightbar_rgb=(147, 51, 234), player_leds=0x04,
             haptics_dsp=HapticsDspOverrideModel(
                 crossover_hz=140.0, haptics_gain=1.30, haptics_mode="transient_center_duck",
-                center_duck_strength=0.70, transient_boost=1.2,
-            ),
-        ),
+                center_duck_strength=0.70, transient_boost=1.2)),
         "action_rpg": ProfileConfigModel(
-            id="action_rpg",
-            name="Action RPG (GoW / Witcher / FFXVI / Expedition 33)",
+            id="action_rpg", name="Action RPG (GoW / Witcher / FFXVI / Expedition 33)",
             description="Tactile guard/parry resistance on L2 + weighty strike feedback on R2.",
             left_trigger=TriggerConfigModel(mode="feedback", position=2, strength=5),
             right_trigger=TriggerConfigModel(mode="feedback", position=3, strength=6),
-            lightbar_rgb=(59, 130, 246),
-            player_leds=0x0E,
+            lightbar_rgb=(59, 130, 246), player_leds=0x0E,
             haptics_dsp=HapticsDspOverrideModel(
                 crossover_hz=160.0, haptics_gain=1.35, haptics_mode="transient_center_duck",
-                center_duck_strength=0.55, transient_boost=1.25,
-            ),
-        ),
+                center_duck_strength=0.55, transient_boost=1.25)),
         "melee_souls": ProfileConfigModel(
-            id="melee_souls",
-            name="Souls & Heavy Melee (Elden Ring / Wukong)",
+            id="melee_souls", name="Souls & Heavy Melee (Elden Ring / Wukong)",
             description="Crisp parry wall on L2 + charged heavy attack resistance on R2.",
             left_trigger=TriggerConfigModel(mode="weapon", position=2, end_position=4, strength=6),
             right_trigger=TriggerConfigModel(
-                mode="feedback", zones=(0, 0, 2, 3, 4, 5, 6, 7, 8, 8)
-            ),
-            lightbar_rgb=(234, 179, 8),
-            player_leds=0x15,
+                mode="feedback", zones=(0, 0, 2, 3, 4, 5, 6, 7, 8, 8)),
+            lightbar_rgb=(234, 179, 8), player_leds=0x15,
             haptics_dsp=HapticsDspOverrideModel(
                 crossover_hz=150.0, haptics_gain=1.50, haptics_mode="transient_center_duck",
-                center_duck_strength=0.50, transient_boost=1.5,
-            ),
-        ),
+                center_duck_strength=0.50, transient_boost=1.5)),
     }
 )
 
@@ -528,16 +505,13 @@ def _merge_led_and_audio_fields(
 ) -> dict[str, object]:
     b, o = base, override
     leds_set = o.player_leds is not None
-    if explicit_led_brightness is not None:
-        use_bright = explicit_led_brightness
-    else:
-        use_bright = (
-            leds_set or o.explicit_led_brightness or o.led_brightness != LedBrightness.HIGH
-        )
+    use_bright = (
+        explicit_led_brightness if explicit_led_brightness is not None
+        else (leds_set or o.explicit_led_brightness or o.led_brightness != LedBrightness.HIGH)
+    )
     eff_explicit = (
         (o.explicit_led_brightness or bool(explicit_led_brightness))
-        if use_bright
-        else b.explicit_led_brightness
+        if use_bright else b.explicit_led_brightness
     )
     return {
         "lightbar_rgb": o.lightbar_rgb if o.lightbar_rgb is not None else b.lightbar_rgb,
@@ -545,28 +519,22 @@ def _merge_led_and_audio_fields(
         "player_leds": o.player_leds if leds_set else b.player_leds,
         "player_leds_instant": (
             o.player_leds_instant if (leds_set or not o.player_leds_instant)
-            else b.player_leds_instant
-        ),
+            else b.player_leds_instant),
         "led_brightness": o.led_brightness if use_bright else b.led_brightness,
         "explicit_led_brightness": eff_explicit,
         "mute_led": o.mute_led if o.mute_led is not None else b.mute_led,
         "mute_control": o.mute_control if o.mute_control is not None else b.mute_control,
         "speaker_volume": o.speaker_volume if o.speaker_volume is not None else b.speaker_volume,
         "headphone_volume": (
-            o.headphone_volume if o.headphone_volume is not None else b.headphone_volume
-        ),
+            o.headphone_volume if o.headphone_volume is not None else b.headphone_volume),
         "mic_volume": o.mic_volume if o.mic_volume is not None else b.mic_volume,
         "audio_control": o.audio_control if o.audio_control is not None else b.audio_control,
         "audio_control2": o.audio_control2 if o.audio_control2 is not None else b.audio_control2,
         "motor_power_reduction": (
-            o.motor_power_reduction
-            if o.motor_power_reduction is not None
-            else b.motor_power_reduction
-        ),
+            o.motor_power_reduction if o.motor_power_reduction is not None
+            else b.motor_power_reduction),
         "haptic_lpf": o.haptic_lpf if o.haptic_lpf is not None else b.haptic_lpf,
     }
-
-
 def _trigger_requires_unofficial(trigger: TriggerEffect | None) -> bool:
     if trigger is None:
         return False
@@ -575,93 +543,60 @@ def _trigger_requires_unofficial(trigger: TriggerEffect | None) -> bool:
     except UnsafeTriggerOpcodeError:
         return True
     return False
-
-
 def _resolve_merged_allow_unofficial(
-    base: OutputCommand,
-    override: OutputCommand,
-    eff_left: TriggerEffect | None,
-    eff_right: TriggerEffect | None,
+    base: OutputCommand, override: OutputCommand,
+    eff_left: TriggerEffect | None, eff_right: TriggerEffect | None,
 ) -> bool:
-    left_owner_allow = (
-        override.allow_unofficial_triggers
-        if override.left_trigger is not None
-        else base.allow_unofficial_triggers
-    )
-    right_owner_allow = (
-        override.allow_unofficial_triggers
-        if override.right_trigger is not None
-        else base.allow_unofficial_triggers
-    )
+    left_allow = (override.allow_unofficial_triggers if override.left_trigger is not None
+                  else base.allow_unofficial_triggers)
+    right_allow = (override.allow_unofficial_triggers if override.right_trigger is not None
+                   else base.allow_unofficial_triggers)
     left_req = _trigger_requires_unofficial(eff_left)
     right_req = _trigger_requires_unofficial(eff_right)
-    if (not left_owner_allow and left_req) or (not right_owner_allow and right_req):
+    if (not left_allow and left_req) or (not right_allow and right_req):
         return False
     return (
         (base.allow_unofficial_triggers and override.allow_unofficial_triggers)
-        or (left_owner_allow and left_req)
-        or (right_owner_allow and right_req)
+        or (left_allow and left_req) or (right_allow and right_req)
     )
-
-
 def merge_output_commands(
-    base: OutputCommand,
-    override: OutputCommand,
-    *,
-    explicit_led_brightness: bool | None = None,
+    base: OutputCommand, override: OutputCommand, *, explicit_led_brightness: bool | None = None,
 ) -> OutputCommand:
     """Overlay non-None fields of override onto base while preserving rumble/haptics safety."""
     rumble_set = override.enable_rumble or override.motor_left > 0 or override.motor_right > 0
     extras = _merge_led_and_audio_fields(
-        base, override, explicit_led_brightness=explicit_led_brightness
-    )
+        base, override, explicit_led_brightness=explicit_led_brightness)
     eff_left = override.left_trigger if override.left_trigger is not None else base.left_trigger
     eff_right = override.right_trigger if override.right_trigger is not None else base.right_trigger
     eff_allow = _resolve_merged_allow_unofficial(base, override, eff_left, eff_right)
     return replace(
-        base,
-        left_trigger=eff_left,
-        right_trigger=eff_right,
+        base, left_trigger=eff_left, right_trigger=eff_right,
         motor_left=override.motor_left if rumble_set else base.motor_left,
         motor_right=override.motor_right if rumble_set else base.motor_right,
         enable_rumble=override.enable_rumble or base.enable_rumble,
         preserve_audio_haptics=(
-            override.preserve_audio_haptics
-            if override.preserve_audio_haptics is not None
-            else base.preserve_audio_haptics
-        ),
-        allow_unofficial_triggers=eff_allow,
-        **extras,  # type: ignore[arg-type]
-    )
-
-
+            override.preserve_audio_haptics if override.preserve_audio_haptics is not None
+            else base.preserve_audio_haptics),
+        allow_unofficial_triggers=eff_allow, **extras)  # type: ignore[arg-type]
 def _enforce_official_audio_triggers(command: OutputCommand) -> None:
     if command.left_trigger is not None:
         command.left_trigger.encode(allow_unofficial=False)
     if command.right_trigger is not None:
         command.right_trigger.encode(allow_unofficial=False)
-
-
 def _compute_effective_led_explicit(
-    existing: ArbitrationSlot | None,
-    patch: OutputCommand,
-    explicit_led_brightness: bool | None,
+    existing: ArbitrationSlot | None, patch: OutputCommand, explicit_led_brightness: bool | None,
 ) -> bool | None:
     if explicit_led_brightness is True:
         return True
     if explicit_led_brightness is False:
         return existing is not None and (
-            existing.explicit_led_brightness is True
-            or existing.command.explicit_led_brightness
-            or existing.command.led_brightness != LedBrightness.HIGH
-        )
+            existing.explicit_led_brightness is True or existing.command.explicit_led_brightness
+            or existing.command.led_brightness != LedBrightness.HIGH)
     if existing is None:
         return True if patch.explicit_led_brightness else None
     patch_sets_led = (
-        patch.player_leds is not None
-        or patch.explicit_led_brightness
-        or patch.led_brightness != LedBrightness.HIGH
-    )
+        patch.player_leds is not None or patch.explicit_led_brightness
+        or patch.led_brightness != LedBrightness.HIGH)
     return True if patch_sets_led else existing.explicit_led_brightness
 
 
@@ -875,19 +810,9 @@ def _split_disk_profile(raw: Any) -> tuple[Any, dict[str, Any]]:
     return split_known_and_extra_fields(raw, ProfileConfigModel.model_fields, nested=nested)
 def _serialize_bounded_profile(payload: Mapping[str, Any]) -> str:
     """Validate depth <= 16, reject NaN/Inf/surrogates, and enforce <= MAX_PROFILE_JSON_BYTES."""
-    check_json_depth(dict(payload), max_depth=16)
-    try:
-        indented = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
-        if len(indented.encode("utf-8")) <= MAX_PROFILE_JSON_BYTES:
-            return indented
-        compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-        if len(compact.encode("utf-8")) <= MAX_PROFILE_JSON_BYTES:
-            return compact
-    except UnicodeEncodeError as exc:
-        raise ValueError("Profile JSON contains invalid Unicode surrogate characters") from exc
-    raise ValueError(f"Profile JSON exceeds {MAX_PROFILE_JSON_BYTES}-byte safety cap")
-
-
+    return encode_bounded_json(
+        dict(payload), max_bytes=MAX_PROFILE_JSON_BYTES, max_depth=16, label="Profile JSON"
+    )
 def _norm_dir_key(path: pathlib.Path) -> str:
     return os.path.normcase(strip_extended_path_prefix(os.path.normpath(str(path))))
 
@@ -923,8 +848,9 @@ class ProfileStore:
                 profile.to_output_command()
                 self._profiles[profile.id] = profile
                 self._disk_ids.add(profile.id)
-                if extra:
-                    self._disk_extras[profile.id] = extra
+                clean_extra = sanitize_json_extra_utf8(extra)
+                if clean_extra:
+                    self._disk_extras[profile.id] = clean_extra
             except (OSError, ValueError, TypeError, RecursionError) as exc:
                 self._corrupt_stems.add(path.stem.casefold())
                 logger.warning(
@@ -942,24 +868,31 @@ class ProfileStore:
         if _norm_dir_key(resolved.parent) != _norm_dir_key(self._dir):
             raise ValueError("Path traversal detected for profile path")
         return resolved
-    def _quarantine_if_corrupt_locked(self, target: pathlib.Path, folded: str) -> None:
+    def _quarantine_if_corrupt_locked(
+        self, target: pathlib.Path, folded: str, *, expected_name: str | None = None
+    ) -> None:
         if not target.exists():
             self._corrupt_stems.discard(folded)
             return
-        is_known_corrupt = folded in self._corrupt_stems
-        if not is_known_corrupt:
-            try:
-                raw_text = read_bounded_regular_text(target, max_bytes=MAX_PROFILE_JSON_BYTES)
-                known, _extra = _split_disk_profile(loads_strict_json(raw_text, max_depth=16))
-                prof = ProfileConfigModel.model_validate(known)
-                if prof.id != target.stem:
-                    is_known_corrupt = True
-            except (OSError, ValueError, TypeError, RecursionError):
-                is_known_corrupt = True
-        if is_known_corrupt:
-            backed = quarantine_corrupt_file(target, max_bytes=MAX_PROFILE_JSON_BYTES * 2)
-            if backed is not None or not target.exists():
-                self._corrupt_stems.discard(folded)
+        try:
+            raw_text = read_bounded_regular_text(target, max_bytes=MAX_PROFILE_JSON_BYTES)
+            known, _extra = _split_disk_profile(loads_strict_json(raw_text, max_depth=16))
+            prof = ProfileConfigModel.model_validate(known)
+            if prof.id != target.stem:
+                raise ValueError("stem mismatch")
+            prof.to_output_command()
+            is_corrupt = False
+        except (OSError, ValueError, TypeError, RecursionError):
+            is_corrupt = True
+        if not is_corrupt:
+            self._corrupt_stems.discard(folded)
+            if expected_name is not None and target.name != expected_name:
+                raise ValueError(f"Case-colliding profile already exists on disk: {target.stem!r}")
+            return
+        backed = quarantine_corrupt_file(target, max_bytes=MAX_PROFILE_JSON_BYTES * 2)
+        if backed is None and target.exists():
+            raise OSError(f"Unable to quarantine corrupt profile before overwrite: {target.name}")
+        self._corrupt_stems.discard(folded)
     def list_profiles(self) -> list[ProfileConfigModel]:
         with self._lock:
             return list(self._profiles.values())
@@ -982,16 +915,14 @@ class ProfileStore:
         if any(k != safe_id and k.casefold() == folded for k in self._profiles):
             raise ValueError(f"Case-colliding profile id: {safe_id!r}")
         payload = merge_preserved_extra(
-            profile.model_dump(mode="json"), self._disk_extras.get(safe_id)
-        )
+            profile.model_dump(mode="json"), self._disk_extras.get(safe_id))
         serialized = _serialize_bounded_profile(payload)
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         self._dir.mkdir(parents=True, exist_ok=True)
         resolved = self._safe_profile_path_locked(safe_id)
         exact_target = self._dir / f"{safe_id}.json"
-        if folded in self._corrupt_stems and resolved.exists():
-            self._quarantine_if_corrupt_locked(resolved, folded)
-        # On Windows NTFS, unlink any surviving wrong-case entry so the written file has exact case.
+        if resolved.exists():
+            self._quarantine_if_corrupt_locked(resolved, folded, expected_name=exact_target.name)
         if resolved.exists() and resolved.name != exact_target.name:
             unlink_with_retry(resolved, missing_ok=True)
         _atomic_write_text(exact_target, serialized)

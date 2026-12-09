@@ -1038,10 +1038,16 @@ def test_v063_synced_mod_never_misapplies_or_overwrites_pinned_sha256(
         ("diff_asset", {"asset_type": "zip", "pinned_sha256": None}, None),
         ("explicit_sha", {"pinned_sha256": "a" * 64}, "a" * 64),
     ]
+    from dualsense_bridge.core.catalog_sync import BUNDLED_CATALOG_REVISION
+
     for subdir, updates, expected_sha in cases:
         cat_dir = tmp_path / subdir
         cat_dir.mkdir()
         synced_entry = bundled_dongle.model_copy(update=updates).model_dump(mode="json")
+        (cat_dir / "sync_meta.json").write_text(
+            json.dumps({"catalog_revision": BUNDLED_CATALOG_REVISION, "last_sync_ts": 1.0}),
+            encoding="utf-8",
+        )
         (cat_dir / "synced_mods.json").write_text(json.dumps([synced_entry]), encoding="utf-8")
         mgr = CatalogManager(catalogs_dir=cat_dir)
         merged_cat = ModCatalog(mgr.mods)

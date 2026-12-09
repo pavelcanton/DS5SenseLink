@@ -217,8 +217,8 @@ def _extract_valid_exes(doc: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _backup_corrupt_prefs_file(target: pathlib.Path) -> None:
-    """Snapshot a corrupt easy_prefs.json to a non-clobbering .corrupt.bak before overwrite."""
-    _fg.backup_corrupt_file(target, max_bytes=_MAX_PREFS_BYTES * 2)
+    """Quarantine a corrupt easy_prefs.json to a non-clobbering .corrupt.bak before overwrite."""
+    _fg.quarantine_corrupt_file(target, max_bytes=_MAX_PREFS_BYTES * 2)
 
 
 def _extract_pro_features(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -267,7 +267,7 @@ class EasyPrefsStore:
             return None
         if not isinstance(parsed, dict):
             return None
-        doc = dict(parsed)
+        doc = _fg.sanitize_json_extra_utf8(dict(parsed))
         with contextlib.suppress(OSError, ValueError):
             if not (
                 _fg.has_symlink_or_mount_ancestor(target) or _fg.is_symlink_or_reparse(target)
@@ -292,7 +292,7 @@ class EasyPrefsStore:
             raw = read_bounded_regular_text(target, max_bytes=_MAX_PREFS_BYTES)
             parsed = _fg.loads_strict_json(raw, max_depth=8)
             if isinstance(parsed, dict):
-                return dict(parsed), False
+                return _fg.sanitize_json_extra_utf8(dict(parsed)), False
             return {}, True
         except FileNotFoundError:
             return {}, False
