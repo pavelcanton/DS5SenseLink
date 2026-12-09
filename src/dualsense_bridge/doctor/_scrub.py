@@ -142,11 +142,12 @@ _JSON_QUOTED_VAL = (
     r"""|'(?P<sqval>(?:\\.|[^'\\\r\n])*)'|'(?P<sqval_u>[^\r\n]+)"""
     r"""|(?P<uqval>[^\s,;)"'&}]+))"""
 )
+_KV_Q_END = r"(?:[,;&)}\]\r\n]|$|[ \t]+(?:[A-Za-z0-9_-]+[ \t]*[:=#]|[,;&)}\]\r\n]|$))"
 _UNQUOTED_KV_VAL = (
     rf"""(?:{_EDQ_VAL}"""
-    r"""|"(?P<dqval>(?:\\[^"\r\n]|\\"(?![\s,;&)}\]\r\n]|$)|[^"\\\r\n])*\\?)" """.rstrip()
+    rf"""|"(?P<dqval>(?:\\[^"\r\n]|\\"(?!{_KV_Q_END})|[^"\\\r\n])*\\?)" """.rstrip()
     + r"""|"(?P<dqval_u>[^\r\n]+)"""
-    r"""|'(?P<sqval>(?:\\[^'\r\n]|\\'(?![\s,;&)}\]\r\n]|$)|[^'\\\r\n])*\\?)'"""
+    rf"""|'(?P<sqval>(?:\\[^'\r\n]|\\'(?!{_KV_Q_END})|[^'\\\r\n])*\\?)'"""
     r"""|'(?P<sqval_u>[^\r\n]+)"""
     r"""|(?P<uqval>[^\s,;)"'&}]+))"""
 )
@@ -260,6 +261,7 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset(
     }
 )
 _MAC_KEYS: frozenset[str] = frozenset({"mac_address", "mac", "bt_mac", "device_mac"})
+_SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "serial", "token", "secret", "api_key", "api-key", "apikey", "password", "passwd",
     "private_key", "private-key", "privatekey", "authorization", "cookie", "credential",
@@ -401,22 +403,16 @@ def _advance_quote_state(
     return in_q
 
 
-def _match_redacted_md_cell(text: str, start: int) -> int:
-    rem = text[start:]
-    for ph in ("[REDACTED]", "<redacted>"):
-        if rem.startswith(ph + " |"):
-            return start + len(ph)
-    return -1
-
-
 def _scan_raw_header_end(text: str, start: int, in_q: str | None) -> int:
     i, n = start, len(text)
     while i < n and text[i] not in ("\r", "\n"):
         if in_q is not None and text[i] == "\\":
             i = min(n, i + 2)
             continue
-        if in_q is not None and text[i] == in_q and _is_structured_quote_close(text, i):
-            break
+        if in_q is not None and text[i] == in_q:
+            if _is_structured_quote_close(text, i):
+                break
+            in_q = None
         i += 1
     return i
 
@@ -431,12 +427,6 @@ def _scrub_raw_http_headers(text: str) -> str:
             out.append(text[cursor:])
             break
         in_q = _advance_quote_state(text, cursor, m.start(), in_q)
-        if in_q is None:
-            end_ph = _match_redacted_md_cell(text, m.end())
-            if end_ph != -1:
-                out.append(text[cursor:end_ph])
-                cursor = end_ph
-                continue
         end_pos = _scan_raw_header_end(text, m.end(), in_q)
         raw_val = text[m.end() : end_pos]
         out.append(text[cursor : m.end()])
@@ -556,6 +546,12 @@ _ZW_BIDI_PAT = r"[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
 _ZW_BIDI_RE = re.compile(_ZW_BIDI_PAT + "+")
 _ESCAPE_OR_ZW_RE = re.compile(rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT})+")
 _CTRL_SPACE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]+")
+_OBF_STRIP_RE = re.compile(
+    rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT}|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff])+"
+)
+_SPLIT_PATH_ROOTS: frozenset[str] = frozenset(
+    {"users", "home", "mnt", "appdata", "programdata"}
+)
 _SPLIT_KW_NAMES: frozenset[str] = frozenset(
     {
         "bearer", "authorization", "proxy-authorization", "cookie", "set-cookie",
@@ -570,28 +566,57 @@ _TOKEN_PREFIXES: frozenset[str] = frozenset(
 )
 _LEFT_TOK_RE = re.compile(r"[A-Za-z0-9_/-]+$")
 _RIGHT_TOK_RE = re.compile(r"^[A-Za-z0-9_-]+")
+_BEARER_VAL_CTX_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"'\}]+$", re.IGNORECASE)
+_SPLIT_KNOWN_TOK_RE = re.compile(r"^(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]+$")
+_KNOWN_TOK_STARTS: tuple[str, ...] = (
+    "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-"
+)
 
 
 def _has_kw_token(tok: str) -> bool:
     return tok in _SPLIT_KW_NAMES or any(kw in tok for kw in _SPLIT_KW_NAMES if len(kw) >= 4)
 
 
+def _is_inside_url_userinfo(text: str, start: int, end: int) -> bool:
+    win = _OBF_STRIP_RE.sub("", text[max(0, start - 128) : start])
+    s_idx = win.rfind("://")
+    if s_idx == -1 or any(c.isspace() for c in win[s_idx:]):
+        return False
+    after = _OBF_STRIP_RE.sub("", text[end : end + 128])
+    at_idx = after.find("@")
+    return at_idx != -1 and not any(c.isspace() for c in after[:at_idx])
+
+
 def _is_split_keyword_boundary(text: str, start: int, end: int) -> bool:
-    before_clean = _ESCAPE_OR_ZW_RE.sub("", text[max(0, start - 32) : start])
-    lm = _LEFT_TOK_RE.search(before_clean)
-    if lm is None:
-        return False
-    left = lm.group(0).lower()
-    if left in _TOKEN_PREFIXES:
+    before_clean = _OBF_STRIP_RE.sub("", text[max(0, start - 128) : start])
+    after_clean = _OBF_STRIP_RE.sub("", text[end : end + 128])
+    if after_clean.startswith((":\\", ":/")) and re.search(
+        r"(?:^|[^A-Za-z0-9_])[A-Za-z]$", before_clean
+    ):
         return True
-    after_clean = _ESCAPE_OR_ZW_RE.sub("", text[end : end + 32])
+    if _BEARER_VAL_CTX_RE.search(before_clean) and after_clean[:1] not in (
+        "", " ", "\t", "\r", "\n"
+    ):
+        return True
+    lm = _LEFT_TOK_RE.search(before_clean)
     rm = _RIGHT_TOK_RE.match(after_clean)
-    if rm is None:
+    if lm is None or rm is None:
         return False
-    right = rm.group(0).lower()
-    if _has_kw_token(left) or _has_kw_token(right):
+    left, right = lm.group(0).lower(), rm.group(0).lower()
+    joined = left + right
+    if (
+        after_clean[rm.end() : rm.end() + 1] in ("/", "\\")
+        and joined.lstrip("/\\") in _SPLIT_PATH_ROOTS
+    ):
+        return True
+    if _SPLIT_KNOWN_TOK_RE.match(joined) and not right.startswith(_KNOWN_TOK_STARTS):
+        return True
+    if _has_kw_token(right) or not _has_kw_token(joined):
         return False
-    return _has_kw_token(left + right)
+    if not _has_kw_token(left):
+        return True
+    tail = after_clean[rm.end() :].lstrip(" \t")
+    return tail[:1] in (":", "=", "#", '"', "'")
 
 
 def _replace_escape_or_zw_span(text: str, match: re.Match[str]) -> str:
@@ -601,19 +626,17 @@ def _replace_escape_or_zw_span(text: str, match: re.Match[str]) -> str:
     prev_ch, next_ch = text[start - 1], text[end]
     if prev_ch in "\\/" or next_ch == "@":
         return ""
-    after_clean = _ESCAPE_OR_ZW_RE.sub("", text[end : end + 32]).lower()
-    if next_ch in "\\/" and not after_clean.startswith(
-        ("\\\\", "//", "/users/", "/home/", "/mnt/")
+    after_clean = _OBF_STRIP_RE.sub("", text[end : end + 128])
+    after_low = after_clean.lower()
+    if next_ch in "\\/" and not after_low.startswith(("\\\\", "//", "/users/", "/home/", "/mnt/")):
+        return ""
+    if prev_ch in ('"', "'") and re.match(
+        r"^[A-Za-z0-9_/-]+" + re.escape(prev_ch) + r"\s*[:=#]", after_clean
     ):
         return ""
-    win = _ESCAPE_OR_ZW_RE.sub("", text[max(0, start - 64) : start])
-    s_idx = win.rfind("://")
-    if s_idx != -1 and not any(c.isspace() for c in win[s_idx:]):
-        after_url = _ESCAPE_OR_ZW_RE.sub("", text[end : end + 64])
-        at_idx = after_url.find("@")
-        if at_idx != -1 and not any(c.isspace() for c in after_url[:at_idx]):
-            return ""
-    if _is_split_keyword_boundary(text, start, end):
+    if next_ch in ('"', "'") and after_clean[1:].lstrip(" \t").startswith((":", "=", "#")):
+        return ""
+    if _is_inside_url_userinfo(text, start, end) or _is_split_keyword_boundary(text, start, end):
         return ""
     return " "
 
@@ -633,6 +656,8 @@ def _strip_ansi_and_ctrl(text: str) -> str:
             s, e = m.start(), m.end()
             if s == 0 or e == len(src2) or src2[s - 1].isspace() or src2[e].isspace():
                 return ""
+            if _is_inside_url_userinfo(src2, s, e) or _is_split_keyword_boundary(src2, s, e):
+                return ""
             return " "
 
         cleaned = _CTRL_SPACE_RE.sub(_ctrl_repl, src2)
@@ -643,7 +668,10 @@ def _scrub_paths_and_hw(cleaned: str) -> str:
     if "://" in cleaned and "@" in cleaned:
         cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
+        cleaned = _AUTH_HEADER_QUOTED_RE.sub(_scrub_auth_header_repl, cleaned)
+        cleaned = _COOKIE_HEADER_QUOTED_RE.sub(_scrub_auth_header_repl, cleaned)
         cleaned = _SHORT_SERIAL_QUOTED_RE.sub(_scrub_kv_secret_repl, cleaned)
+        cleaned = _KV_SECRET_QUOTED_RE.sub(_scrub_kv_secret_repl, cleaned)
         cleaned = _SHORT_SERIAL_RE.sub(_scrub_kv_secret_repl, cleaned)
     if "{" in cleaned:
         cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
@@ -718,9 +746,9 @@ def mask_mac_address(mac: str) -> str:
 def _is_sensitive_key(key: str | None) -> bool:
     if key is None:
         return False
-    cleaned = _ZW_BIDI_RE.sub("", key)
+    cleaned = _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", key))
     lower = cleaned.strip().lower().replace("-", "_")
-    return any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
+    return lower in _SENSITIVE_EXACT_KEYS or any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
 
 
 def _scrub_scalar_text(
@@ -759,6 +787,10 @@ def _scrub_container(
             if budget[0] <= 0:
                 out["[TRUNCATED]"] = "[REDACTED]"
                 return out
+            if _is_secret_object(k):
+                budget[0] -= 1
+                out["[REDACTED]"] = "[REDACTED]"
+                continue
             raw_k = str(k)
             clean_k = _scrub_scalar_text(raw_k, key=None, str_cache=str_cache)
             if v is not None and (_is_sensitive_key(raw_k) or _is_sensitive_key(clean_k)):

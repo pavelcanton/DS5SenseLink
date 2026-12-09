@@ -15,8 +15,9 @@ from dualsense_bridge.doctor._diag_log import (
     read_last_crash,
 )
 from dualsense_bridge.doctor._scrub import (
+    _CTRL_SPACE_RE,
+    _ESCAPE_OR_ZW_RE,
     _MAX_SCRUB_DEPTH,
-    _ZW_BIDI_RE,
     _scrub_diag_value,
     _scrub_pii_text,
 )
@@ -95,7 +96,7 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
 
 
 def _is_sensitive_meta_key(norm_key: str) -> bool:
-    clean = _ZW_BIDI_RE.sub("", norm_key)
+    clean = _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", norm_key))
     leaf = clean.replace("\\", "/").rsplit("/", 1)[-1]
     return (
         clean in _SENSITIVE_META_KEYS
@@ -271,12 +272,12 @@ def build_doctor_export_bundle(
         f"- **App Version:** `{_md_cell(safe_version)}`",
         f"- **Windows Build:** `{safe_build}`",
         f"- **Checks Summary:** `ok={ok_n}, info={info_n}, warn={warn_n}, error={err_n}`",
-        f"- **Recommended USB/IP Port:** `{rec_port}`",
+        f"- **Recommended USB/IP Port:** `{_md_cell(rec_port)}`",
         "- **Privacy:** Zero-PII scrubbed export (no local paths, usernames, MACs, or tokens)",
     ]
     md_lines.extend(_render_meta_section(safe_meta))
     md_lines.extend(_render_items_section(report_dict))
-    markdown = _scrub_pii_text("\n".join(md_lines) + "\n")
+    markdown = "\n".join(md_lines) + "\n"
 
     json_payload: dict[str, object] = {
         "schema_version": 1,
@@ -319,7 +320,11 @@ def build_support_bundle(
         "os_build": int(os_build) if valid_build else 0,
         "generated_at": doctor_export["generated_at"],
         "privacy": "Zero-PII scrubbed support bundle (no paths, usernames, emails, MACs, or keys)",
-        "doctor": _scrub_diag_value(doctor_export),
+        "doctor": {
+            "markdown": doctor_export["markdown"],
+            "json": _scrub_diag_value(doctor_export["json"]),
+            "generated_at": doctor_export["generated_at"],
+        },
         "diagnostic_logs": {
             "ring_count": len(ring_entries),
             "ring": _scrub_diag_value(ring_entries),

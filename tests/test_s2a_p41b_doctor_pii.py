@@ -803,3 +803,107 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
     assert "| `WARN` | `AUTH` | Authorization: [REDACTED] | Keep summary intact |" in str(
         auth_bundle["markdown"]
     )
+
+
+# ---------------------------------------------------------------------------
+# Round 6 adversarial regressions: quotes, raw headers, obfuscation, URLs & Markdown
+# ---------------------------------------------------------------------------
+def test_p41b_r6_scrubber_quotes_headers_and_obfuscation() -> None:
+    cases = [
+        ('password="my \\"quoted\\" synth_pass_999"', ("synth_pass_999",)),
+        ('api_key="part1\\" part2_synth_999"', ("part2_synth_999",)),
+        ("Cookie: [REDACTED] | session_id=synth_sess_888", ("synth_sess_888",)),
+        (
+            '"2026 WARN Cookie: prefs={"theme":"dark"}; session_id=synth_wrap_444"',
+            ("synth_wrap_444",),
+        ),
+        (
+            'Header="Authorization: Digest username="alice", response="synth_dig_555""',
+            ("synth_dig_555",),
+        ),
+        (json.dumps({"Cookie": 'a=1; b="x\\y"; sid=synth_bs_333'}), ("synth_bs_333",)),
+        ("\x1b[38;2;255;0;0m/Us\x1b[38;2;0;255;0mers/AliceUser99/secret.txt", ("AliceUser99",)),
+        ('"\ufeffAuthorization": "Bearer synth_bom_auth_111"', ("synth_bom_auth_111",)),
+        ('"Cookie\u200b": "sid=synth_zw_ck_222"', ("synth_zw_ck_222",)),
+        ("D\u200b:\\Users\\AliceDrive88\\doc.txt", ("AliceDrive88",)),
+        ("Authorization: Bearer tok_synth_\x1b[0mtail999", ("tok_synth_", "tail999")),
+        ("g\u200bhp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", ("AbCdEfGhIjKlMnOp",)),
+        ("ghp_\u200babc\u200bdef1234567890abcdef123456", ("def1234567890",)),
+        ("sk\x1b[31m-proj-SynthOpenAIKey9876543210abcdef", ("SynthOpenAIKey",)),
+        (
+            "api_key\u200b_prod=synth_s1 password\ufeff1=synth_s2 serial\u200b_id=synth_s3",
+            ("synth_s1", "synth_s2", "synth_s3"),
+        ),
+        ("Auth\x00orization: Bearer synth_nul_auth_666", ("synth_nul_auth_666",)),
+        ("https://user\x0bname:synth_vt_pw@localhost:8080/p", ("synth_vt_pw",)),
+    ]
+    for raw, forbidden in cases:
+        cleaned = _scrub.scrub_pii_text(raw)
+        for bad in forbidden:
+            assert bad not in cleaned, f"{bad!r} leaked from {raw!r} -> {cleaned!r}"
+    stop_out = _scrub.scrub_pii_text('api_key="first\\" token="second_777" note=ok_visible')
+    assert "first" not in stop_out and "second_777" not in stop_out and "ok_visible" in stop_out
+    ctrl_map = _scrub.scrub_diag_value(
+        {"ssh_private\x00key": "s_nul", "pass\x0bword": "s_vt", "u\x1b[31mser": "s_usr", "ok": 1}
+    )
+    dumped = json.dumps(ctrl_map, allow_nan=False)
+    for bad in ("s_nul", "s_vt", "s_usr"):
+        assert bad not in dumped
+    assert ctrl_map["ok"] == 1
+
+
+def test_p41b_r6_url_controls_and_markdown_export_integrity() -> None:
+    vt_url = "https://user\x0bname:synth_vt_pw@example.com/p?tok\x0c=synth_ff_q#frag\x85=synth_nel_f\u2028tail"
+    out_vt = _fs_primitives.scrub_url_secrets(vt_url)
+    for bad in ("synth_vt_pw", "synth_ff_q", "synth_nel_f"):
+        assert bad not in out_vt
+    assert "synth_bare_nul_q" not in _fs_primitives.scrub_url_secrets(
+        "GET /dl\x00?token=synth_bare_nul_q HTTP/1.1"
+    )
+    long_ansi = "https://" + ("\x1b[31m" * 70) + "user:synth_la_pw@example.com/a?k=synth_la_q"
+    out_la = _fs_primitives.scrub_url_secrets(long_ansi)
+    assert "synth_la_pw" not in out_la and "synth_la_q" not in out_la
+    s_non_url = _fs_primitives.scrub_url_secrets("status=\x1b[31mERR\x1b[0m https://u:p@h/x?k=sv")
+    assert "sv" not in s_non_url and "[31m" not in s_non_url
+    t0 = time.perf_counter()
+    nul_url = "https://u:" + ("\x00" * 16000) + "pw16k@example.com/x?a=" + ("\x00" * 16000) + "q16k"
+    out_nul = _fs_primitives.scrub_url_secrets(nul_url)
+    assert (time.perf_counter() - t0) < 0.2 and "pw16k" not in out_nul and "q16k" not in out_nul
+    rep = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3240,
+        items=(
+            DiagnosticItem(
+                code="C1",
+                title="Check 1",
+                level="ok",
+                summary="Cookie: [REDACTED] | session_id=synth_md_sess",
+            ),
+        ),
+    )
+    bundle = report_export.build_doctor_export_bundle(
+        rep,
+        app_version="0.8.2",
+        os_build=22631,
+        device_meta={
+            "detected": False,
+            "cookie": "sid=synth_meta_ck",
+            "Authorization": "Bearer synth_meta_auth",
+            "ssh_private\x00key": "synth_meta_nul",
+        },
+    )
+    md = str(bundle["markdown"])
+    assert "- **detected:** `False`" in md
+    assert "- **cookie:** `<redacted>`" in md
+    assert "- **Authorization:** `<redacted>`" in md
+    for bad in ("synth_md_sess", "synth_meta_ck", "synth_meta_auth", "synth_meta_nul"):
+        assert bad not in md and bad not in json.dumps(bundle["json"], allow_nan=False)
+    sup = report_export.build_support_bundle(
+        rep,
+        app_version="0.8.2",
+        os_build=22631,
+        device_meta={"detected": False, "cookie": "sid=synth_sup_ck"},
+    )
+    assert "synth_sup_ck" not in json.dumps(sup, allow_nan=False)
+    assert "- **cookie:** `<redacted>`" in str(sup["doctor"]["markdown"])
+
