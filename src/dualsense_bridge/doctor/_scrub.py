@@ -132,18 +132,21 @@ _DOT_MAC_RE = re.compile(
 _URL_CREDS_RE = re.compile(
     r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#"'>)}\]]+)@"""
 )
-_EDQ_VAL = r"""\\"(?P<edqval>(?:\\\\|[^\\\r\n]|\\[^"\\\r\n])+)\\"|\\"(?P<edqval_u>[^\r\n]+)"""
+_EDQ_VAL = (
+    r"""\\"(?P<edqval>(?:\\\\\\\\|\\\\\\"|\\\\[^\\\r\n]|\\[^"\\\r\n]|[^\\\r\n])*)\\\""""
+    r"""|\\"(?P<edqval_u>[^\r\n]+)"""
+)
 _JSON_QUOTED_VAL = (
     rf"""(?:{_EDQ_VAL}"""
-    r"""|"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"(?P<dqval_u>[^\r\n]+)"""
-    r"""|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'|'(?P<sqval_u>[^\r\n]+)"""
+    r"""|"(?P<dqval>(?:\\.|[^"\\\r\n])*)"|"(?P<dqval_u>[^\r\n]+)"""
+    r"""|'(?P<sqval>(?:\\.|[^'\\\r\n])*)'|'(?P<sqval_u>[^\r\n]+)"""
     r"""|(?P<uqval>[^\s,;)"'&}]+))"""
 )
 _UNQUOTED_KV_VAL = (
     rf"""(?:{_EDQ_VAL}"""
-    r"""|"(?P<dqval>(?:(?:\\[^"\r\n]|\\"(?!\s*(?:$|[\r\n,;}\]]))|[^"\\\r\n])+\\?|\\))" """.rstrip()
+    r"""|"(?P<dqval>(?:\\[^"\r\n]|\\"(?![\s,;&)}\]\r\n]|$)|[^"\\\r\n])*\\?)" """.rstrip()
     + r"""|"(?P<dqval_u>[^\r\n]+)"""
-    r"""|'(?P<sqval>(?:(?:\\[^'\r\n]|\\'(?!\s*(?:$|[\r\n,;}\]]))|[^'\\\r\n])+\\?|\\))'"""
+    r"""|'(?P<sqval>(?:\\[^'\r\n]|\\'(?![\s,;&)}\]\r\n]|$)|[^'\\\r\n])*\\?)'"""
     r"""|'(?P<sqval_u>[^\r\n]+)"""
     r"""|(?P<uqval>[^\s,;)"'&}]+))"""
 )
@@ -338,17 +341,17 @@ def _scrub_auth_header_repl(match: re.Match[str]) -> str:
     groups = match.groupdict()
     edqval = groups.get("edqval") if groups.get("edqval") is not None else groups.get("edqval_u")
     if edqval is not None:
-        if edqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+        if edqval == "" or edqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
             return match.group(0)
         return f'{prefix}\\"[REDACTED]\\"'
     dqval = groups.get("dqval") if groups.get("dqval") is not None else groups.get("dqval_u")
     if dqval is not None:
-        if dqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+        if dqval == "" or dqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
             return match.group(0)
         return f'{prefix}"[REDACTED]"'
     sqval = groups.get("sqval") if groups.get("sqval") is not None else groups.get("sqval_u")
     if sqval is not None:
-        if sqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+        if sqval == "" or sqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
             return match.group(0)
         return f"{prefix}'[REDACTED]'"
     uqval = groups.get("uqval")
@@ -357,47 +360,88 @@ def _scrub_auth_header_repl(match: re.Match[str]) -> str:
     return f"{prefix}[REDACTED]"
 
 
-def _enclosing_quote_on_line(text: str, pos: int) -> str | None:
-    line_start = max(text.rfind("\n", 0, pos), text.rfind("\r", 0, pos)) + 1
-    in_q: str | None = None
-    i = line_start
-    while i < pos:
+_STRUCT_OPEN_CHARS: frozenset[str] = frozenset(":,[({=")
+_STRUCT_CLOSE_CHARS: frozenset[str] = frozenset(",}])\r\n")
+
+
+def _is_structured_quote_open(text: str, pos: int) -> bool:
+    j = pos - 1
+    while j >= 0 and text[j] in (" ", "\t"):
+        j -= 1
+    return j < 0 or text[j] in ("\r", "\n") or text[j] in _STRUCT_OPEN_CHARS
+
+
+def _is_structured_quote_close(text: str, pos: int) -> bool:
+    n = len(text)
+    j = pos + 1
+    while j < n and text[j] in (" ", "\t"):
+        j += 1
+    return j >= n or text[j] in _STRUCT_CLOSE_CHARS
+
+
+def _advance_quote_state(
+    text: str, start: int, end: int, in_q: str | None
+) -> str | None:
+    i = start
+    while i < end:
         ch = text[i]
+        if ch in ("\r", "\n"):
+            in_q = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
         if in_q is not None:
-            if ch == "\\":
-                i += 2
-                continue
             if ch == in_q:
                 in_q = None
-        elif ch == '"' or (ch == "'" and (i == line_start or not text[i - 1].isalnum())):
+        elif ch in ('"', "'") and _is_structured_quote_open(text, i):
             in_q = ch
         i += 1
     return in_q
 
 
+def _match_redacted_md_cell(text: str, start: int) -> int:
+    rem = text[start:]
+    for ph in ("[REDACTED]", "<redacted>"):
+        if rem.startswith(ph + " |"):
+            return start + len(ph)
+    return -1
+
+
+def _scan_raw_header_end(text: str, start: int, in_q: str | None) -> int:
+    i, n = start, len(text)
+    while i < n and text[i] not in ("\r", "\n"):
+        if in_q is not None and text[i] == "\\":
+            i = min(n, i + 2)
+            continue
+        if in_q is not None and text[i] == in_q and _is_structured_quote_close(text, i):
+            break
+        i += 1
+    return i
+
+
 def _scrub_raw_http_headers(text: str) -> str:
     out: list[str] = []
-    cursor = 0
-    n = len(text)
+    cursor, n = 0, len(text)
+    in_q: str | None = None
     while cursor < n:
         m = _RAW_HEADER_PREFIX_RE.search(text, cursor)
         if m is None:
             out.append(text[cursor:])
             break
-        in_q = _enclosing_quote_on_line(text, m.start())
-        i = m.end()
-        while i < n and text[i] not in ("\r", "\n"):
-            if in_q is not None:
-                if text[i] == "\\":
-                    i = min(n, i + 2)
-                    continue
-                if text[i] == in_q:
-                    break
-            i += 1
-        raw_val = text[m.end() : i]
+        in_q = _advance_quote_state(text, cursor, m.start(), in_q)
+        if in_q is None:
+            end_ph = _match_redacted_md_cell(text, m.end())
+            if end_ph != -1:
+                out.append(text[cursor:end_ph])
+                cursor = end_ph
+                continue
+        end_pos = _scan_raw_header_end(text, m.end(), in_q)
+        raw_val = text[m.end() : end_pos]
         out.append(text[cursor : m.end()])
         out.append(raw_val if raw_val.strip().lower() in _KV_SAFE_PLACEHOLDERS else "[REDACTED]")
-        cursor = i
+        cursor = end_pos
     return "".join(out)
 
 
@@ -508,11 +552,10 @@ _ANSI_ESC_PAT = (
     r"|\x9d[^\x9c\x07\r\n]*(?:\x9c|\x07)?"
 )
 _ANSI_ESC_RE = re.compile(_ANSI_ESC_PAT)
-_ZW_BIDI_PAT = r"[\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+_ZW_BIDI_PAT = r"[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+_ZW_BIDI_RE = re.compile(_ZW_BIDI_PAT + "+")
 _ESCAPE_OR_ZW_RE = re.compile(rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT})+")
-_CTRL_SPACE_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufeff]+"
-)
+_CTRL_SPACE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]+")
 _SPLIT_KW_NAMES: frozenset[str] = frozenset(
     {
         "bearer", "authorization", "proxy-authorization", "cookie", "set-cookie",
@@ -529,8 +572,13 @@ _LEFT_TOK_RE = re.compile(r"[A-Za-z0-9_/-]+$")
 _RIGHT_TOK_RE = re.compile(r"^[A-Za-z0-9_-]+")
 
 
+def _has_kw_token(tok: str) -> bool:
+    return tok in _SPLIT_KW_NAMES or any(kw in tok for kw in _SPLIT_KW_NAMES if len(kw) >= 4)
+
+
 def _is_split_keyword_boundary(text: str, start: int, end: int) -> bool:
-    lm = _LEFT_TOK_RE.search(text[max(0, start - 32) : start])
+    before_clean = _ESCAPE_OR_ZW_RE.sub("", text[max(0, start - 32) : start])
+    lm = _LEFT_TOK_RE.search(before_clean)
     if lm is None:
         return False
     left = lm.group(0).lower()
@@ -541,12 +589,9 @@ def _is_split_keyword_boundary(text: str, start: int, end: int) -> bool:
     if rm is None:
         return False
     right = rm.group(0).lower()
-    if right in _SPLIT_KW_NAMES:
+    if _has_kw_token(left) or _has_kw_token(right):
         return False
-    joined = left + right
-    return joined in _SPLIT_KW_NAMES or any(
-        joined.endswith(kw) for kw in _SPLIT_KW_NAMES if len(kw) >= 4
-    )
+    return _has_kw_token(left + right)
 
 
 def _replace_escape_or_zw_span(text: str, match: re.Match[str]) -> str:
@@ -556,16 +601,17 @@ def _replace_escape_or_zw_span(text: str, match: re.Match[str]) -> str:
     prev_ch, next_ch = text[start - 1], text[end]
     if prev_ch in "\\/" or next_ch == "@":
         return ""
-    if next_ch in "\\/" and not text[end : end + 16].lower().startswith(
+    after_clean = _ESCAPE_OR_ZW_RE.sub("", text[end : end + 32]).lower()
+    if next_ch in "\\/" and not after_clean.startswith(
         ("\\\\", "//", "/users/", "/home/", "/mnt/")
     ):
         return ""
-    win = text[max(0, start - 64) : start]
+    win = _ESCAPE_OR_ZW_RE.sub("", text[max(0, start - 64) : start])
     s_idx = win.rfind("://")
     if s_idx != -1 and not any(c.isspace() for c in win[s_idx:]):
-        after = text[end : end + 64]
-        at_idx = after.find("@")
-        if at_idx != -1 and not any(c.isspace() for c in after[:at_idx]):
+        after_url = _ESCAPE_OR_ZW_RE.sub("", text[end : end + 64])
+        at_idx = after_url.find("@")
+        if at_idx != -1 and not any(c.isspace() for c in after_url[:at_idx]):
             return ""
     if _is_split_keyword_boundary(text, start, end):
         return ""
@@ -672,7 +718,8 @@ def mask_mac_address(mac: str) -> str:
 def _is_sensitive_key(key: str | None) -> bool:
     if key is None:
         return False
-    lower = key.strip().lower().replace("-", "_")
+    cleaned = _ZW_BIDI_RE.sub("", key)
+    lower = cleaned.strip().lower().replace("-", "_")
     return any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
 
 

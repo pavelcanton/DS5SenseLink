@@ -366,6 +366,20 @@ def test_p41b_sec_003_scrub_url_secrets_order_ipv6_and_percent_variants() -> Non
     assert "frag_ctrl_3" not in out4d
     out4e = _fs_primitives.scrub_url_secrets("GET /dl\x00?synth_bare_nul_q")
     assert "synth_bare_nul_q" not in out4e
+    assert _fs_primitives.scrub_url_secrets("\x1b[31mhttps://example.com/dl\x1b[0m") == (
+        "https://example.com/dl"
+    )
+    for raw_u, sec in (
+        ("https://example.com/p?token=abc\x1b[31m&sig=synth_secret_999", "synth_secret_999"),
+        ("https://example.com/p\x1b[31m#frag_secret_999", "frag_secret_999"),
+        ("https://example.com/p\u200b#frag_zw_999", "frag_zw_999"),
+        ("https://example.com/p\ufeff#frag_bom_999", "frag_bom_999"),
+        ("https://user:pa\x00ss@example.com/p", "user:pa"),
+        ("https://user:pa\x1b[31mss@example.com/p?k=synth_sec_999", "synth_sec_999"),
+        ("https://example.com/p\x0b?a=1\x0b#bar_secret_999", "bar_secret_999"),
+    ):
+        u_out = _fs_primitives.scrub_url_secrets(raw_u)
+        assert sec not in u_out and "[31m" not in u_out, f"{sec!r} leaked in {u_out!r}"
 
     # 4. Lowercase, mixed-case, safe='/' & '+' form-encoded extra_secrets MUST be redacted
     out5 = _fs_primitives.scrub_url_secrets(
@@ -429,18 +443,27 @@ def test_p41b_sec_004_ansi_ctrl_bom_nul_do_not_glue_tokens() -> None:
         ("error\x1b[31mD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
         ("error\x9b31mD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
         ("error\x1b[31m/users/alice/secret.txt", "alice"),
+        ("error\x1b[31m/Users\x1b[0m/alice/secret.txt", "alice"),
+        ("error\u200b/Users\u200b/alice/secret.txt", "alice"),
         ("error\x1b[31m/HOME/alice/.ssh/id_rsa", "alice"),
         ("error\x1b[31m/MNT/c/Users/alice/secret.txt", "alice"),
         ("error\u200b/users/alice/secret.txt", "alice"),
         ("error\u200bC:Users\\Alice\\secret.txt", "Alice"),
         ("error\u200b~/secret/keys.txt", "secret"),
         ("C:\\Users\\Alice\x1b[0m\\wallet\\keys.txt", "wallet"),
+        ("C:\\Users\\Alice\ufeff\\wallet\\keys.txt", "wallet"),
         ("err\x1b[31mC:\\Users\\Alice\x1b[0m\\wallet\\keys.txt", "wallet"),
         ("C:\\Users\\Alice\\\x1b[0m10.0.0.5\\secret_vault\\keys.txt", "secret_vault"),
         ("C:\\Users\\Alice\\\u200buser@example.com\\secret_vault\\keys.txt", "secret_vault"),
         ("https://user:pass\x1b[0m@example.com/api", "user:pass"),
         ("https://user:pa\x1b[31mssword@example.com/api", "user:pa"),
+        ("https://user:pa\ufeffss@example.com/api", "user:pa"),
         ("Be\u200barer super_secret_jwt_123", "super_secret_jwt_123"),
+        ("Be\u200ba\u200brer synth_jwt_111", "synth_jwt_111"),
+        ("Be\ufeffarer synth_jwt_333", "synth_jwt_333"),
+        ("Be\u200carer synth_jwt_444", "synth_jwt_444"),
+        ("Be\u2060arer synth_jwt_555", "synth_jwt_555"),
+        ("pass\u200bwo\u200brd=synth_pass_222", "synth_pass_222"),
         ("Be\x1b[31marer synth_jwt_789", "synth_jwt_789"),
         ("got\u200bBearer synth_jwt_123", "synth_jwt_123"),
         ("got\u202eBearer synth_jwt_456", "synth_jwt_456"),
@@ -532,6 +555,37 @@ def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> 
             ("synth_secret_1", "synth_secret_2"),
         ),
         (
+            'api_key="synth_first\\" token="synth_second_888"',
+            ("synth_first", "synth_second_888"),
+        ),
+        (
+            '(api_key="synth_first\\") (token="synth_second_777")',
+            ("synth_first", "synth_second_777"),
+        ),
+        (
+            'api_key="synth_first\\"&token="synth_second_666"',
+            ("synth_first", "synth_second_666"),
+        ),
+        (
+            json.dumps(
+                {
+                    "msg": json.dumps(
+                        {"Authorization": 'Digest username="alice", response="dig99_dbl"'}
+                    ),
+                    "ok": True,
+                }
+            ),
+            ("dig99_dbl",),
+        ),
+        (
+            'Error: 5" cable; Cookie: prefs={"theme":"dark"}; session_id=synth_unbal_999',
+            ("synth_unbal_999",),
+        ),
+        (
+            r'{\"msg\": \"ok\"} Cookie: prefs="dark"; session_id=synth_esc_999',
+            ("synth_esc_999",),
+        ),
+        (
             "sn='synth_ser1\\', token='synth_tok_2'",
             ("synth_ser1", "synth_tok_2"),
         ),
@@ -563,6 +617,11 @@ def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> 
             '[{"error": "Authorization: Basic c2VjcmV0"}, {"status": "ready"}]'
         )
     )[1]["status"] == "ready"
+    empty_json = '{"serial": "", "controller": "DualSense", "connected": true}'
+    assert _scrub.scrub_pii_text(empty_json) == empty_json
+    t_lin = time.perf_counter()
+    arr_out = _scrub.scrub_pii_text(json.dumps([{"err": f"Cookie: s={i}"} for i in range(600)]))
+    assert (time.perf_counter() - t_lin) < 0.25 and len(json.loads(arr_out)) == 600
 
 
 # ---------------------------------------------------------------------------
@@ -678,6 +737,9 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
                     "instance-id": "inst-hyphen-888",
                     "instanceId": "inst-camel-888",
                     "api\u200bkey": "zw-key-secret-777",
+                    "api\u200b_\u200bkey": "zw-multi-secret-666",
+                    "private\ufeffkey": "bom-key-secret-555",
+                    "api\u200bkey_prod": "zw-suf-secret-444",
                     "safe_flag": True,
                 },
             ),
@@ -714,9 +776,30 @@ def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> Non
         "inst-hyphen-888",
         "inst-camel-888",
         "zw-key-secret-777",
+        "zw-multi-secret-666",
+        "bom-key-secret-555",
+        "zw-suf-secret-444",
     ):
         assert leaked not in dumped, f"{leaked!r} leaked in doctor export bundle"
     assert bundle["json"]["device_meta"]["ssh_private_key"] == "<redacted>"
     assert bundle["json"]["device_meta"]["nested"]["privatekey"] == "<redacted>"
     assert bundle["json"]["device_meta"]["controller_model"] == "DualSense"
     assert "ssh_private_key" in str(bundle["markdown"])
+    auth_rep = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3241,
+        items=(
+            DiagnosticItem(
+                code="AUTH",
+                title="Authorization: Basic secret123",
+                level="warn",
+                summary="Keep summary intact",
+            ),
+        ),
+    )
+    auth_bundle = report_export.build_doctor_export_bundle(
+        auth_rep, app_version="0.8.2", os_build=22631
+    )
+    assert "| `WARN` | `AUTH` | Authorization: [REDACTED] | Keep summary intact |" in str(
+        auth_bundle["markdown"]
+    )

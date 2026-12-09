@@ -14,7 +14,12 @@ from dualsense_bridge.doctor._diag_log import (
     read_bounded_log_tail,
     read_last_crash,
 )
-from dualsense_bridge.doctor._scrub import _MAX_SCRUB_DEPTH, _scrub_diag_value, _scrub_pii_text
+from dualsense_bridge.doctor._scrub import (
+    _MAX_SCRUB_DEPTH,
+    _ZW_BIDI_RE,
+    _scrub_diag_value,
+    _scrub_pii_text,
+)
 from dualsense_bridge.doctor.models import DiagnosticReport
 
 SUPPORT_BUNDLE_KIND: str = "dualsense_bridge_support_bundle"
@@ -90,11 +95,12 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
 
 
 def _is_sensitive_meta_key(norm_key: str) -> bool:
-    leaf = norm_key.replace("\\", "/").rsplit("/", 1)[-1]
+    clean = _ZW_BIDI_RE.sub("", norm_key)
+    leaf = clean.replace("\\", "/").rsplit("/", 1)[-1]
     return (
-        norm_key in _SENSITIVE_META_KEYS
+        clean in _SENSITIVE_META_KEYS
         or leaf in _SENSITIVE_META_KEYS
-        or any(tok in norm_key for tok in _SENSITIVE_META_TOKENS)
+        or any(tok in clean for tok in _SENSITIVE_META_TOKENS)
     )
 
 

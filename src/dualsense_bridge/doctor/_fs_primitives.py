@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import quote, quote_plus
 
-from dualsense_bridge.doctor._scrub import scrub_pii_text
+from dualsense_bridge.doctor._scrub import _ANSI_ESC_PAT, _ZW_BIDI_PAT, scrub_pii_text
 
 MAX_MANIFEST_BYTES: int = 256 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -29,7 +29,11 @@ _GET_FINAL_PATH_FN: Callable[..., int] | None = None
 
 _UNICODE_LINE_BREAK_RE = re.compile(r"[\x85\u2028\u2029]+")
 _CTRL_CHARS_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]+"
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]+"
+)
+_URL_INVISIBLE_RE = re.compile(rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT})+")
+_URL_CTRL_SEP = (
+    rf"(?:{_ANSI_ESC_PAT}|[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff])+"
 )
 _WIN_PATH_RE = re.compile(
     r"(?:(?i:\\Device\\)[^\\\r\n'\",;:|<>?*\s]+"
@@ -51,8 +55,10 @@ _URL_SECRET_RE = re.compile(
     r"((?:\[[0-9A-Za-z:.%_~-]+\]|[^\s'\"<>)\[\]])[^\s'\"<>)]*)"
 )
 _URL_CTRL_TAIL_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>)]+)[\x00-\x1f\x7f-\x9f\u2028\u2029]+[?#][^\s'\"<>)]*"
+    rf"([A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>)]+)(?:{_URL_CTRL_SEP}[?&#][^\s'\"<>)]*)+"
 )
+_URL_INLINE_NUL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>)]*)\x00([^\s'\"<>)]*)")
+_URL_SCHEME_START_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,20}://")
 _BARE_QUERY_RE = re.compile(
     r"(?:\?[A-Za-z0-9_.%~+\[\]-]+=[^\s'\"<>)]*|(?<=[\s/])\?[A-Za-z0-9_.%~+\[\]-][^\s'\"<>)]*)"
 )
@@ -443,13 +449,38 @@ def _collect_secret_patterns(extra_secrets: Sequence[str]) -> list[re.Pattern[st
     return [pat for _, pat in items]
 
 
+def _strip_url_invisibles(text: str) -> str:
+    if _URL_INVISIBLE_RE.search(text) is None:
+        return text
+
+    def _repl(m: re.Match[str]) -> str:
+        s, e = m.start(), m.end()
+        if s == 0 or e == len(text) or text[s - 1].isspace() or text[e].isspace():
+            return ""
+        win = text[max(0, s - 256) : s]
+        s_idx = win.rfind("://")
+        if s_idx != -1 and not any(c.isspace() for c in win[s_idx:]):
+            return ""
+        if _URL_SCHEME_START_RE.match(text[e : e + 28]):
+            return " "
+        return m.group(0)
+
+    return _URL_INVISIBLE_RE.sub(_repl, text)
+
+
 def scrub_url_secrets(
     text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
 ) -> str:
     """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
-    scrubbed = _URL_CTRL_TAIL_RE.sub(r"\1", text)
-    scrubbed = _CTRL_CHARS_RE.sub(" ", scrubbed)
+    scrubbed = _strip_url_invisibles(text)
+    while "\x00" in scrubbed and "://" in scrubbed:
+        updated = _URL_INLINE_NUL_RE.sub(r"\1\2", scrubbed)
+        if updated == scrubbed:
+            break
+        scrubbed = updated
+    scrubbed = _URL_CTRL_TAIL_RE.sub(r"\1", scrubbed)
     scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, scrubbed)
+    scrubbed = _CTRL_CHARS_RE.sub(" ", scrubbed)
     scrubbed = _BARE_QUERY_RE.sub("", scrubbed)
     for pat in _collect_secret_patterns(extra_secrets):
         scrubbed = pat.sub("<redacted>", scrubbed)
