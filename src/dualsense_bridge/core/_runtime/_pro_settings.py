@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
+import math
 import pathlib
 import threading
 from collections.abc import Mapping
@@ -26,8 +26,7 @@ from dualsense_bridge.paths import default_profiles_dir, user_data_dir
 
 SETTINGS_SCHEMA_VERSION: int = 1
 _MAX_SETTINGS_BYTES: int = 131_072
-_PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[str, threading.Lock] = {}
+_lock_for_path = _fg.lock_for_path
 
 PRO_SUBSYSTEM_KEYS: frozenset[str] = frozenset(
     {
@@ -40,6 +39,15 @@ PRO_SUBSYSTEM_KEYS: frozenset[str] = frozenset(
         "auto_follow",
         "haptics",
         "mic_dsp",
+        "connection_policy",
+    }
+)
+_CONNECTION_POLICY_FIELDS: frozenset[str] = frozenset(
+    {
+        "auto_profile_enabled",
+        "force_override_native",
+        "sticky_on_alt_tab",
+        "focus_debounce_s",
     }
 )
 _ALLOWED_ROOT_KEYS: frozenset[str] = frozenset(
@@ -85,23 +93,60 @@ _MIC_DSP_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def _lock_for_path(path: pathlib.Path) -> threading.Lock:
-    key = os.path.normcase(os.path.abspath(str(path)))
-    with _PATH_LOCKS_GUARD:
-        lock = _PATH_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _PATH_LOCKS[key] = lock
-        return lock
+def _is_forbidden_key(raw_k: str) -> bool:
+    low = raw_k.strip().lower()
+    return any(tok in low for tok in _FORBIDDEN_SECRET_TOKENS)
 
 
 def _reject_forbidden_keys(mapping: Mapping[str, Any], *, label: str) -> None:
-    for raw_k in mapping:
-        if not isinstance(raw_k, str):
-            raise ValueError(f"{label} keys must be strings")
-        low = raw_k.strip().lower()
-        if any(tok in low for tok in _FORBIDDEN_SECRET_TOKENS):
-            raise ValueError(f"Refusing forbidden secret or PII key in {label}: {raw_k!r}")
+    """Iteratively reject forbidden secret/PII keys across nested mappings and sequences."""
+    stack: list[tuple[Any, int]] = [(mapping, 0)]
+    visited = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > 16 or visited > 4096:
+            raise ValueError(f"{label} nesting or size exceeds safety cap")
+        visited += 1
+        if isinstance(cur, Mapping):
+            for raw_k, val in cur.items():
+                if not isinstance(raw_k, str):
+                    raise ValueError(f"{label} keys must be strings")
+                if _is_forbidden_key(raw_k):
+                    raise ValueError(f"Refusing forbidden secret or PII key in {label}: {raw_k!r}")
+                if isinstance(val, (Mapping, list, tuple)):
+                    stack.append((val, depth + 1))
+        elif isinstance(cur, (list, tuple)):
+            for item in cur:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, depth + 1))
+
+
+def _default_connection_policy_dict() -> dict[str, Any]:
+    return {
+        "auto_profile_enabled": True,
+        "force_override_native": False,
+        "sticky_on_alt_tab": True,
+        "focus_debounce_s": 1.5,
+    }
+
+
+def _validate_connection_policy_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
+    _reject_forbidden_keys(raw, label="connection_policy")
+    unknown = sorted(set(raw) - _CONNECTION_POLICY_FIELDS)
+    if unknown:
+        raise ValueError(f"Unknown connection_policy fields: {', '.join(unknown)}")
+    merged = _default_connection_policy_dict() | dict(raw)
+    for bkey in ("auto_profile_enabled", "force_override_native", "sticky_on_alt_tab"):
+        if type(merged[bkey]) is not bool:
+            raise ValueError(f"connection_policy.{bkey} must be bool")
+    deb = merged["focus_debounce_s"]
+    if isinstance(deb, bool) or not isinstance(deb, (int, float)):
+        raise ValueError("connection_policy.focus_debounce_s must be numeric")
+    fdeb = float(deb)
+    if not math.isfinite(fdeb) or not (0.0 <= fdeb <= 30.0):
+        raise ValueError("connection_policy.focus_debounce_s must be finite in [0.0, 30.0]")
+    merged["focus_debounce_s"] = round(fdeb, 3)
+    return merged
 
 
 def _validate_haptics_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -165,6 +210,8 @@ def validate_subsystem_config(section: str, raw: Mapping[str, Any]) -> dict[str,
         return _validate_auto_follow_dict(raw)
     if section == "haptics":
         return _validate_haptics_dict(raw)
+    if section == "connection_policy":
+        return _validate_connection_policy_dict(raw)
     return _validate_mic_dsp_dict(raw)
 
 
@@ -182,6 +229,7 @@ def default_pro_settings_document() -> dict[str, Any]:
         "auto_follow": AutoFollowConfig().to_dict(),
         "haptics": {k: getattr(HapticsConfig(), k) for k in sorted(_HAPTICS_FIELDS)},
         "mic_dsp": {k: getattr(MicDspConfig(), k) for k in sorted(_MIC_DSP_FIELDS)},
+        "connection_policy": _default_connection_policy_dict(),
     }
 
 
@@ -218,16 +266,52 @@ def _known_fields_by_section() -> dict[str, frozenset[str]]:
     }
 
 
+def _strip_forbidden_value(val: Any, *, depth: int, budget: list[int]) -> Any:
+    if depth > 12 or budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    if isinstance(val, Mapping):
+        out: dict[str, Any] = {}
+        for raw_k, sub_v in val.items():
+            if not isinstance(raw_k, str) or _is_forbidden_key(raw_k):
+                continue
+            out[raw_k] = _strip_forbidden_value(sub_v, depth=depth + 1, budget=budget)
+        return out
+    if isinstance(val, list):
+        return [_strip_forbidden_value(item, depth=depth + 1, budget=budget) for item in val]
+    if isinstance(val, tuple):
+        return [_strip_forbidden_value(item, depth=depth + 1, budget=budget) for item in val]
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    return val
+
+
 def _strip_forbidden_extra(extra: Mapping[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for raw_k, val in extra.items():
-        if not isinstance(raw_k, str):
-            continue
-        low = raw_k.strip().lower()
-        if any(tok in low for tok in _FORBIDDEN_SECRET_TOKENS):
-            continue
-        out[raw_k] = val
-    return out
+    cleaned = _strip_forbidden_value(extra, depth=0, budget=[4096])
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _serialize_bounded_settings(payload: Mapping[str, Any]) -> str:
+    """Validate depth <= 12, reject NaN/Inf/surrogates, and enforce <= 128 KiB UTF-8 payload."""
+    _fg.check_json_depth(dict(payload), max_depth=12)
+    try:
+        indented = (
+            json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            + "\n"
+        )
+        if len(indented.encode("utf-8")) <= _MAX_SETTINGS_BYTES:
+            return indented
+        compact = (
+            json.dumps(
+                payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False
+            )
+            + "\n"
+        )
+        if len(compact.encode("utf-8")) <= _MAX_SETTINGS_BYTES:
+            return compact
+    except UnicodeEncodeError as exc:
+        raise ValueError("settings.json contains invalid Unicode surrogate characters") from exc
+    raise ValueError(f"settings.json exceeds {_MAX_SETTINGS_BYTES}-byte safety cap")
 
 
 def _sanitize_tolerant_doc_with_extras(
@@ -303,14 +387,14 @@ class ProSettingsStore:
             return doc, extras, False
         if not corrupt:
             return {}, {}, False
-        _fg.backup_corrupt_file(target, max_bytes=_MAX_SETTINGS_BYTES * 2)
+        _fg.backup_corrupt_file(target, max_bytes=_MAX_SETTINGS_BYTES * 2, deduplicate=True)
         bak_doc, bak_extras, bak_corrupt = self._read_single_json_locked(self._bak_path)
         if bak_doc is not None and not bak_corrupt:
             with contextlib.suppress(OSError, ValueError):
                 merged = _fg.merge_preserved_extra(
                     {"schema_version": SETTINGS_SCHEMA_VERSION, **bak_doc}, bak_extras
                 )
-                _fg.atomic_write_text(target, json.dumps(merged, indent=2, sort_keys=True) + "\n")
+                _fg.atomic_write_text(target, _serialize_bounded_settings(merged))
             return bak_doc, bak_extras, False
         return {}, {}, True
 
@@ -321,15 +405,18 @@ class ProSettingsStore:
         _fg.refuse_symlink_or_reparse(target.parent, label="settings directory")
         _fg.refuse_symlink_or_reparse(target, label="settings.json")
         _fg.refuse_symlink_or_reparse(self._bak_path, label="settings.json.bak")
-        if target.exists():
-            with contextlib.suppress(OSError, ValueError):
-                prev_raw = _fg.read_bounded_regular_bytes(target, max_bytes=_MAX_SETTINGS_BYTES)
-                _fg.loads_strict_json(prev_raw.decode("utf-8-sig"), max_depth=12)
-                _fg.atomic_write_bytes(self._bak_path, prev_raw)
+        safe_extras = _strip_forbidden_extra(extras) if extras else None
         payload = _fg.merge_preserved_extra(
-            {"schema_version": SETTINGS_SCHEMA_VERSION, **doc}, extras
+            {"schema_version": SETTINGS_SCHEMA_VERSION, **doc}, safe_extras
         )
-        _fg.atomic_write_text(target, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        serialized = _serialize_bounded_settings(payload)
+        if target.exists():
+            with contextlib.suppress(OSError, ValueError, UnicodeDecodeError):
+                prev_raw = _fg.read_bounded_regular_bytes(target, max_bytes=_MAX_SETTINGS_BYTES)
+                prev_parsed = _fg.loads_strict_json(prev_raw.decode("utf-8-sig"), max_depth=12)
+                if isinstance(prev_parsed, dict):
+                    _fg.atomic_write_bytes(self._bak_path, prev_raw)
+        _fg.atomic_write_text(target, serialized)
 
     def load(self) -> dict[str, Any]:
         """Load persisted validated Pro settings (empty dict on clean install)."""
@@ -373,14 +460,16 @@ class ProSettingsStore:
     def snapshot_raw_files(self) -> tuple[bytes | None, bytes | None]:
         """Capture exact raw bytes (or None if absent) of settings.json and settings.json.bak."""
         with self._lock:
+            _fg.refuse_symlink_or_reparse(self.path, label="settings.json")
+            _fg.refuse_symlink_or_reparse(self._bak_path, label="settings.json.bak")
             main_raw = (
                 _fg.read_bounded_regular_bytes(self.path, max_bytes=_MAX_SETTINGS_BYTES)
-                if self.path.exists() and not _fg.is_symlink_or_reparse(self.path)
+                if self.path.exists()
                 else None
             )
             bak_raw = (
                 _fg.read_bounded_regular_bytes(self._bak_path, max_bytes=_MAX_SETTINGS_BYTES)
-                if self._bak_path.exists() and not _fg.is_symlink_or_reparse(self._bak_path)
+                if self._bak_path.exists()
                 else None
             )
             return main_raw, bak_raw
@@ -388,14 +477,16 @@ class ProSettingsStore:
     def restore_raw_files(self, main_raw: bytes | None, bak_raw: bytes | None) -> None:
         """Restore exact prior bytes (or unlink if previously absent) for rollback atomicity."""
         with self._lock:
+            _fg.refuse_symlink_or_reparse(self.path, label="settings.json")
+            _fg.refuse_symlink_or_reparse(self._bak_path, label="settings.json.bak")
             if main_raw is None:
-                if self.path.exists() and not _fg.is_symlink_or_reparse(self.path):
-                    self.path.unlink(missing_ok=True)
+                if self.path.exists():
+                    _fg.unlink_with_retry(self.path, missing_ok=True)
             else:
                 _fg.atomic_write_bytes(self.path, main_raw)
             if bak_raw is None:
-                if self._bak_path.exists() and not _fg.is_symlink_or_reparse(self._bak_path):
-                    self._bak_path.unlink(missing_ok=True)
+                if self._bak_path.exists():
+                    _fg.unlink_with_retry(self._bak_path, missing_ok=True)
             else:
                 _fg.atomic_write_bytes(self._bak_path, bak_raw)
 
@@ -451,18 +542,37 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
             engine._fw2.update_hardware_deck_config(dk)
     if isinstance(a2t := doc.get("audio_trigger"), Mapping):
         with contextlib.suppress(ValueError, RuntimeError):
-            engine._audio.update_audio_trigger_config(a2t, connection_mode="mock")
+            upd_a2t = getattr(engine, "update_audio_trigger_config", None)
+            if callable(upd_a2t):
+                upd_a2t(dict(a2t))
+            else:
+                mode = str(getattr(engine, "effective_connection_mode", "mock"))
+                engine._audio.update_audio_trigger_config(a2t, connection_mode=mode)
     if isinstance(td := doc.get("trigger_detents"), Mapping):
         with contextlib.suppress(ValueError, RuntimeError):
             engine._fw3.update_trigger_detents_config(td)
             engine._detents_baseline = None
     if isinstance(rt := doc.get("reactive_triggers"), Mapping):
         with contextlib.suppress(ValueError, RuntimeError):
-            engine._reactive_triggers.update_config(rt, current_r2=0)
+            engine._reactive_triggers.update_config(rt)
             engine._reactive_baseline = None
     if isinstance(af := doc.get("auto_follow"), Mapping):
         with contextlib.suppress(ValueError, RuntimeError):
             engine._fw3.update_auto_follow_config(af)
+    if isinstance(cp := doc.get("connection_policy"), Mapping):
+        with contextlib.suppress(ValueError, RuntimeError, TypeError):
+            if "auto_profile_enabled" in cp and type(cp["auto_profile_enabled"]) is bool:
+                engine.set_auto_profile_enabled(cp["auto_profile_enabled"])
+            pol_kwargs: dict[str, Any] = {}
+            if "force_override_native" in cp and type(cp["force_override_native"]) is bool:
+                pol_kwargs["force_override_native"] = cp["force_override_native"]
+            if hasattr(engine._policy, "sticky_on_alt_tab"):
+                if "sticky_on_alt_tab" in cp and type(cp["sticky_on_alt_tab"]) is bool:
+                    pol_kwargs["sticky_on_alt_tab"] = cp["sticky_on_alt_tab"]
+                if "focus_debounce_s" in cp and isinstance(cp["focus_debounce_s"], (int, float)):
+                    pol_kwargs["focus_debounce_s"] = float(cp["focus_debounce_s"])
+            if pol_kwargs:
+                engine.set_connection_policy(**pol_kwargs)
 
 
 def apply_pro_settings_live(engine: Any, doc: Mapping[str, Any]) -> None:
@@ -470,7 +580,9 @@ def apply_pro_settings_live(engine: Any, doc: Mapping[str, Any]) -> None:
     _apply_haptics_and_mic(engine, doc)
     _apply_subsystem_configs(engine, doc)
     pid = doc.get("default_profile_id")
-    if isinstance(pid, str) and pid and pid != getattr(engine, "default_profile_id", "default"):
+    if not isinstance(pid, str) or not pid:
+        pid = getattr(engine, "default_profile_id", "default")
+    if isinstance(pid, str) and pid:
         with contextlib.suppress(KeyError, ValueError, RuntimeError):
             prof = engine._profiles.get(pid)
             with engine._policy.lock:
@@ -478,6 +590,10 @@ def apply_pro_settings_live(engine: Any, doc: Mapping[str, Any]) -> None:
                 engine._default_profile_id = prof.id
                 engine._fw3.sync_primary_slot_profile(prof.id)
                 engine._sync_profile_haptics_dsp(prof)
+    tx = getattr(engine, "_transport", None)
+    flush_safe = getattr(engine, "_flush_output_safe", None)
+    if tx is not None and getattr(tx, "is_connected", False) and callable(flush_safe):
+        flush_safe(note="pro_settings_live")
 
 
 def hydrate_pro_settings(engine: Any) -> dict[str, Any]:
@@ -513,6 +629,13 @@ def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
         if rt_base is not None and hasattr(rt_base, "to_dict")
         else dict(engine._reactive_triggers.get_status()["config"])
     )
+    pol = getattr(engine, "_policy", None)
+    cp_snap = {
+        "auto_profile_enabled": bool(getattr(pol, "auto_profile_enabled", True)),
+        "force_override_native": bool(getattr(pol, "force_override_native", False)),
+        "sticky_on_alt_tab": bool(getattr(pol, "sticky_on_alt_tab", True)),
+        "focus_debounce_s": float(getattr(pol, "focus_debounce_s", 1.5)),
+    }
     return {
         "schema_version": SETTINGS_SCHEMA_VERSION,
         "default_profile_id": engine.default_profile_id,
@@ -525,6 +648,7 @@ def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
         "auto_follow": dict(engine._fw3.get_auto_follow_config()),
         "haptics": {k: getattr(h_cfg, k) for k in sorted(_HAPTICS_FIELDS)},
         "mic_dsp": {k: getattr(m_cfg, k) for k in sorted(_MIC_DSP_FIELDS)},
+        "connection_policy": cp_snap,
     }
 
 

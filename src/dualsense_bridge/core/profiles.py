@@ -21,14 +21,18 @@ from dualsense_bridge.core._runtime._fs_guard import (
     atomic_write_text as _guard_atomic_write_text,
 )
 from dualsense_bridge.core._runtime._fs_guard import (
-    backup_corrupt_file,
+    check_json_depth,
     is_windows_reserved_name,
     loads_strict_json,
+    lock_for_path,
     merge_preserved_extra,
+    quarantine_corrupt_file,
     read_bounded_regular_text,
     refuse_symlink_or_reparse,
     split_known_and_extra_fields,
+    strip_extended_path_prefix,
     sweep_orphan_tmp_files,
+    unlink_with_retry,
 )
 from dualsense_bridge.core._runtime._profile_overrides import (
     HapticsDspOverrideModel as HapticsDspOverrideModel,
@@ -130,6 +134,23 @@ def _validate_arbiter_ttl(ttl_seconds: object) -> float | None:
     if not math.isfinite(val) or val < 0.0:
         raise ValueError(f"ttl_seconds must be finite and >= 0, got {ttl_seconds!r}")
     return val
+
+
+_MAX_ARBITER_LABEL_LEN = 128
+
+
+def _validate_arbiter_label_req(label: object) -> str:
+    if not isinstance(label, str):
+        raise ValueError(f"label must be a string, got {type(label).__name__}")
+    if len(label) > _MAX_ARBITER_LABEL_LEN:
+        raise ValueError(f"label exceeds maximum length of {_MAX_ARBITER_LABEL_LEN}")
+    if any(_is_disallowed_profile_char(ch) for ch in label):
+        raise ValueError("label must not contain control, BiDi, or surrogate characters")
+    return label
+
+
+def _validate_arbiter_label_opt(label: object) -> str | None:
+    return None if label is None else _validate_arbiter_label_req(label)
 
 
 def sanitize_profile_id(profile_id: str) -> str:
@@ -695,6 +716,7 @@ class CommandArbiter:
     ) -> None:
         """Set or replace a priority layer (with optional TTL expiry and auto-restore)."""
         valid_src = _validate_arbiter_source(source)
+        valid_label = _validate_arbiter_label_req(label)
         valid_cmd, valid_explicit = self._validate_command_and_explicit(
             command, explicit_led_brightness
         )
@@ -704,6 +726,9 @@ class CommandArbiter:
         expires = self._compute_expires(valid_src, ts, clean_ttl)
         with self._lock:
             if restore_previous and valid_src != "DEFAULT" and expires is not None:
+                saved = self._restore_slots.get(valid_src)
+                if saved is not None and saved.expires_at is not None and ts >= saved.expires_at:
+                    self._restore_slots.pop(valid_src, None)
                 if valid_src not in self._restore_slots:
                     prev = self._active_slot_locked(valid_src, ts)
                     if prev is not None:
@@ -711,7 +736,7 @@ class CommandArbiter:
             else:
                 self._restore_slots.pop(valid_src, None)
             self._slots[valid_src] = ArbitrationSlot(
-                source=valid_src, label=label or valid_src.lower(), command=valid_cmd,
+                source=valid_src, label=valid_label or valid_src.lower(), command=valid_cmd,
                 expires_at=expires, explicit_led_brightness=valid_explicit,
             )
 
@@ -722,13 +747,13 @@ class CommandArbiter:
     ) -> None:
         """Merge partial updates into an existing layer (creating it if absent)."""
         valid_src = _validate_arbiter_source(source)
+        valid_label = _validate_arbiter_label_opt(label)
         valid_patch, valid_explicit = self._validate_command_and_explicit(
             patch, explicit_led_brightness
         )
         ts, clean_ttl = _validate_arbiter_now(now), _validate_arbiter_ttl(ttl_seconds)
         with self._lock:
             existing = self._active_slot_locked(valid_src, ts)
-            self._restore_slots.pop(valid_src, None)
             merged = (
                 merge_output_commands(
                     existing.command, valid_patch, explicit_led_brightness=valid_explicit
@@ -739,7 +764,7 @@ class CommandArbiter:
                 self._validate_command_and_explicit(merged, None)
             if valid_src == "AUDIO_TRIGGER":
                 _enforce_official_audio_triggers(merged)
-            effective_label = label or (existing.label if existing else valid_src.lower())
+            effective_label = valid_label or (existing.label if existing else valid_src.lower())
             effective_explicit = _compute_effective_led_explicit(
                 existing, valid_patch, valid_explicit
             )
@@ -747,6 +772,8 @@ class CommandArbiter:
                 expires = existing.expires_at if (existing and valid_src != "DEFAULT") else None
             else:
                 expires = self._compute_expires(valid_src, ts, clean_ttl)
+            # Strong exception safety: pop _restore_slots only after all validations pass.
+            self._restore_slots.pop(valid_src, None)
             self._slots[valid_src] = ArbitrationSlot(
                 source=valid_src, label=effective_label, command=merged,
                 expires_at=expires, explicit_led_brightness=effective_explicit,
@@ -756,11 +783,12 @@ class CommandArbiter:
         self, command: OutputCommand, *, label: str, now: float | None = None
     ) -> None:
         """Atomically update DEFAULT profile and clear MANUAL_LAB under a single lock."""
+        valid_label = _validate_arbiter_label_req(label)
         valid_cmd, _ = self._validate_command_and_explicit(command, None)
         _validate_arbiter_now(now)
         with self._lock:
             self._slots["DEFAULT"] = ArbitrationSlot(
-                source="DEFAULT", label=label or "default", command=valid_cmd,
+                source="DEFAULT", label=valid_label or "default", command=valid_cmd,
                 expires_at=None, explicit_led_brightness=None,
             )
             self._slots.pop("MANUAL_LAB", None)
@@ -777,11 +805,12 @@ class CommandArbiter:
     def clear_layer_if_label(self, source: PrioritySource, expected_label: str) -> bool:
         """Atomically clear a non-DEFAULT layer only if its current label matches expected_label."""
         valid_src = _validate_arbiter_source(source)
+        valid_label = _validate_arbiter_label_req(expected_label)
         if valid_src == "DEFAULT":
             return False
         with self._lock:
             slot = self._slots.get(valid_src)
-            if slot is not None and slot.label == expected_label:
+            if slot is not None and slot.label == valid_label:
                 self._slots.pop(valid_src, None)
                 self._restore_slots.pop(valid_src, None)
                 return True
@@ -844,19 +873,39 @@ def _split_disk_profile(raw: Any) -> tuple[Any, dict[str, Any]]:
         "trigger_detents": TriggerDetentsOverrideModel.model_fields,
     }
     return split_known_and_extra_fields(raw, ProfileConfigModel.model_fields, nested=nested)
+def _serialize_bounded_profile(payload: Mapping[str, Any]) -> str:
+    """Validate depth <= 16, reject NaN/Inf/surrogates, and enforce <= MAX_PROFILE_JSON_BYTES."""
+    check_json_depth(dict(payload), max_depth=16)
+    try:
+        indented = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+        if len(indented.encode("utf-8")) <= MAX_PROFILE_JSON_BYTES:
+            return indented
+        compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        if len(compact.encode("utf-8")) <= MAX_PROFILE_JSON_BYTES:
+            return compact
+    except UnicodeEncodeError as exc:
+        raise ValueError("Profile JSON contains invalid Unicode surrogate characters") from exc
+    raise ValueError(f"Profile JSON exceeds {MAX_PROFILE_JSON_BYTES}-byte safety cap")
+
+
+def _norm_dir_key(path: pathlib.Path) -> str:
+    return os.path.normcase(strip_extended_path_prefix(os.path.normpath(str(path))))
+
+
 class ProfileStore:
     """Safe JSON profile repository grounded in a dedicated directory."""
     def __init__(self, directory: pathlib.Path) -> None:
         refuse_symlink_or_reparse(directory, label="profile directory")
-        self._dir = directory.resolve()
+        self._dir = pathlib.Path(strip_extended_path_prefix(str(directory.resolve())))
         if self._dir.exists() and not self._dir.is_dir():
             raise ValueError(f"Profile directory path is not a directory: {self._dir.name!r}")
-        self._lock = threading.Lock()
+        self._lock = lock_for_path(self._dir)
         self._profiles: dict[str, ProfileConfigModel] = dict(BUILTIN_PROFILES)
         self._disk_ids, self._corrupt_stems = set[str](), set[str]()
         self._disk_extras: dict[str, dict[str, Any]] = {}
-        sweep_orphan_tmp_files(self._dir)
-        self._load_disk_profiles()
+        with self._lock:
+            sweep_orphan_tmp_files(self._dir)
+            self._load_disk_profiles()
     def _load_disk_profiles(self) -> None:
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         if not self._dir.exists():
@@ -884,13 +933,33 @@ class ProfileStore:
     def _safe_profile_path_locked(self, safe_id: str) -> pathlib.Path:
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         candidate = self._dir / f"{safe_id}.json"
-        if candidate.parent != self._dir or candidate.name != f"{safe_id}.json":
+        if _norm_dir_key(candidate.parent) != _norm_dir_key(self._dir) or (
+            candidate.name != f"{safe_id}.json"
+        ):
             raise ValueError("Path traversal detected for profile path")
         refuse_symlink_or_reparse(candidate, label="profile file")
-        target = candidate.resolve()
-        if target.parent != self._dir:
+        resolved = pathlib.Path(strip_extended_path_prefix(str(candidate.resolve())))
+        if _norm_dir_key(resolved.parent) != _norm_dir_key(self._dir):
             raise ValueError("Path traversal detected for profile path")
-        return target
+        return resolved
+    def _quarantine_if_corrupt_locked(self, target: pathlib.Path, folded: str) -> None:
+        if not target.exists():
+            self._corrupt_stems.discard(folded)
+            return
+        is_known_corrupt = folded in self._corrupt_stems
+        if not is_known_corrupt:
+            try:
+                raw_text = read_bounded_regular_text(target, max_bytes=MAX_PROFILE_JSON_BYTES)
+                known, _extra = _split_disk_profile(loads_strict_json(raw_text, max_depth=16))
+                prof = ProfileConfigModel.model_validate(known)
+                if prof.id != target.stem:
+                    is_known_corrupt = True
+            except (OSError, ValueError, TypeError, RecursionError):
+                is_known_corrupt = True
+        if is_known_corrupt:
+            backed = quarantine_corrupt_file(target, max_bytes=MAX_PROFILE_JSON_BYTES * 2)
+            if backed is not None or not target.exists():
+                self._corrupt_stems.discard(folded)
     def list_profiles(self) -> list[ProfileConfigModel]:
         with self._lock:
             return list(self._profiles.values())
@@ -912,15 +981,20 @@ class ProfileStore:
         folded = safe_id.casefold()
         if any(k != safe_id and k.casefold() == folded for k in self._profiles):
             raise ValueError(f"Case-colliding profile id: {safe_id!r}")
+        payload = merge_preserved_extra(
+            profile.model_dump(mode="json"), self._disk_extras.get(safe_id)
+        )
+        serialized = _serialize_bounded_profile(payload)
         refuse_symlink_or_reparse(self._dir, label="profile directory")
         self._dir.mkdir(parents=True, exist_ok=True)
-        target = self._safe_profile_path_locked(safe_id)
-        if folded in self._corrupt_stems and target.exists():
-            backup_corrupt_file(target, max_bytes=MAX_PROFILE_JSON_BYTES * 2)
-            self._corrupt_stems.discard(folded)
-        payload = merge_preserved_extra(
-            profile.model_dump(mode="json"), self._disk_extras.get(safe_id))
-        _atomic_write_text(target, json.dumps(payload, indent=2, ensure_ascii=False))
+        resolved = self._safe_profile_path_locked(safe_id)
+        exact_target = self._dir / f"{safe_id}.json"
+        if folded in self._corrupt_stems and resolved.exists():
+            self._quarantine_if_corrupt_locked(resolved, folded)
+        # On Windows NTFS, unlink any surviving wrong-case entry so the written file has exact case.
+        if resolved.exists() and resolved.name != exact_target.name:
+            unlink_with_retry(resolved, missing_ok=True)
+        _atomic_write_text(exact_target, serialized)
         self._profiles[safe_id] = profile
         self._disk_ids.add(safe_id)
         return profile
@@ -938,7 +1012,7 @@ class ProfileStore:
                 raise PermissionError(f"Built-in profile cannot be deleted: {safe_id}")
             target = self._safe_profile_path_locked(safe_id)
             if target.exists():
-                target.unlink()
+                unlink_with_retry(target, missing_ok=True)
             self._profiles.pop(safe_id, None)
             self._disk_ids.discard(safe_id)
             self._disk_extras.pop(safe_id, None)
@@ -948,8 +1022,12 @@ class ProfileStore:
         if safe_id not in BUILTIN_PROFILES:
             raise KeyError(f"Built-in profile not found: {safe_id}")
         with self._lock:
-            if self._dir.exists() and (target := self._safe_profile_path_locked(safe_id)).exists():
-                target.unlink()
+            if self._dir.exists():
+                target = self._safe_profile_path_locked(safe_id)
+                if target.exists():
+                    self._quarantine_if_corrupt_locked(target, safe_id.casefold())
+                    if target.exists():
+                        unlink_with_retry(target, missing_ok=True)
             builtin = BUILTIN_PROFILES[safe_id]
             self._profiles[safe_id] = builtin
             self._disk_ids.discard(safe_id)
@@ -957,8 +1035,18 @@ class ProfileStore:
             return builtin
     def clone(self, source_id: str, new_id: str, *, name: str | None = None) -> ProfileConfigModel:
         src_id, dst_id = sanitize_profile_id(source_id), sanitize_profile_id(new_id)
-        if name is not None and not isinstance(name, str):
-            raise ValueError(f"name must be a string, got {type(name).__name__}")
+        if name is not None:
+            if not isinstance(name, str):
+                raise ValueError(f"name must be a string, got {type(name).__name__}")
+            if any(_is_disallowed_profile_char(ch) for ch in name):
+                raise ValueError("name must not contain control, BiDi, or surrogate characters")
+            cleaned_explicit = name.strip()
+            if not cleaned_explicit:
+                raise ValueError("name must not be empty or whitespace-only")
+            if len(cleaned_explicit) > 80:
+                raise ValueError("name exceeds maximum length of 80 characters")
+        else:
+            cleaned_explicit = None
         with self._lock:
             if src_id not in self._profiles:
                 raise KeyError(f"Source profile not found: {src_id}")
@@ -966,8 +1054,13 @@ class ProfileStore:
             if dst_id in self._profiles or any(k.casefold() == folded for k in self._profiles):
                 raise FileExistsError(f"Profile already exists: {dst_id}")
             src = self._profiles[src_id]
-            raw_name = name.strip() if (name is not None and name.strip()) else f"{src.name} (Copy)"
+            final_name = (
+                cleaned_explicit
+                if cleaned_explicit is not None
+                else f"{src.name[:73].rstrip()} (Copy)"[:80]
+            )
             cloned = ProfileConfigModel.model_validate(
-                src.model_dump(mode="python") | {"id": dst_id, "name": raw_name[:64]})
+                src.model_dump(mode="python") | {"id": dst_id, "name": final_name}
+            )
             cloned.to_output_command()
             return self._save_locked(dst_id, cloned)

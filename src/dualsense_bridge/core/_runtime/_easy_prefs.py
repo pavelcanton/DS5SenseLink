@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import pathlib
 import re
 import threading
@@ -139,19 +138,24 @@ _PRO_FEATURE_SECTIONS: frozenset[str] = frozenset(
     {"power_guardian", "hardware_deck", "trigger_detents", "led_effects", "audio_trigger"}
 )
 _SAFE_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
-_PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[str, threading.Lock] = {}
+_lock_for_path = _fg.lock_for_path
 
 
-def _lock_for_path(path: pathlib.Path) -> threading.Lock:
-    """Return a process-wide shared lock per normalized path (prevents split-lock lost updates)."""
-    key = os.path.normcase(os.path.abspath(str(path)))
-    with _PATH_LOCKS_GUARD:
-        lock = _PATH_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _PATH_LOCKS[key] = lock
-        return lock
+def _serialize_bounded_prefs(doc: dict[str, Any]) -> str:
+    """Validate depth <= 8, reject NaN/Inf/surrogates, and enforce <= 64 KiB UTF-8 payload."""
+    _fg.check_json_depth(doc, max_depth=8)
+    try:
+        indented = json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        if len(indented.encode("utf-8")) <= _MAX_PREFS_BYTES:
+            return indented
+        compact = json.dumps(
+            doc, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False
+        )
+        if len(compact.encode("utf-8")) <= _MAX_PREFS_BYTES:
+            return compact
+    except UnicodeEncodeError as exc:
+        raise ValueError("easy_prefs.json contains invalid Unicode surrogate characters") from exc
+    raise ValueError(f"easy_prefs.json exceeds {_MAX_PREFS_BYTES}-byte safety cap")
 
 
 def _sanitize_id(raw: object) -> str:
@@ -268,7 +272,7 @@ class EasyPrefsStore:
             if not (
                 _fg.has_symlink_or_mount_ancestor(target) or _fg.is_symlink_or_reparse(target)
             ):
-                _fg.atomic_write_text(target, json.dumps(doc, indent=2, sort_keys=True))
+                _fg.atomic_write_text(target, _serialize_bounded_prefs(doc))
         return doc
 
     def _read_doc_with_corrupt_locked(self) -> tuple[dict[str, Any], bool]:
@@ -290,6 +294,8 @@ class EasyPrefsStore:
             if isinstance(parsed, dict):
                 return dict(parsed), False
             return {}, True
+        except FileNotFoundError:
+            return {}, False
         except (UnicodeDecodeError, ValueError, RecursionError):
             return {}, True
 
@@ -300,9 +306,10 @@ class EasyPrefsStore:
         target = self.path
         if _fg.has_symlink_or_mount_ancestor(target) or _fg.is_symlink_or_reparse(target):
             raise OSError("Refusing to write easy_prefs.json through symlink or mount point")
+        encoded = _serialize_bounded_prefs(doc)
         if is_corrupt:
             _backup_corrupt_prefs_file(target)
-        _fg.atomic_write_text(target, json.dumps(doc, indent=2, sort_keys=True))
+        _fg.atomic_write_text(target, encoded)
 
     def load(self) -> dict[str, Any]:
         """Load and return a sanitized snapshot of all persisted preferences."""
@@ -339,6 +346,7 @@ class EasyPrefsStore:
             "chords_enabled": chords if type(chords) is bool else None,
             "ignored_exes": list(_extract_valid_exes(doc)),
             "direct_hid_yield_games": _extract_valid_ids(doc, "direct_hid_yield_games"),
+            "force_profile_games": _extract_valid_ids(doc, "force_profile_games"),
             "dismissed_mod_suggestions": _extract_valid_ids(doc, "dismissed_mod_suggestions"),
             "pro_features": _extract_pro_features(doc),
             "desktop_prefs": _extract_desktop_prefs(doc),
@@ -422,15 +430,17 @@ class EasyPrefsStore:
 
     def snapshot_raw_bytes(self) -> bytes | None:
         with self._lock:
-            if not self.path.exists() or _fg.is_symlink_or_reparse(self.path):
+            _fg.refuse_symlink_or_reparse(self.path, label="easy_prefs.json")
+            if not self.path.exists():
                 return None
             return _fg.read_bounded_regular_bytes(self.path, max_bytes=_MAX_PREFS_BYTES)
 
     def restore_raw_bytes(self, raw: bytes | None) -> None:
         with self._lock:
+            _fg.refuse_symlink_or_reparse(self.path, label="easy_prefs.json")
             if raw is None:
-                if self.path.exists() and not _fg.is_symlink_or_reparse(self.path):
-                    self.path.unlink(missing_ok=True)
+                if self.path.exists():
+                    _fg.unlink_with_retry(self.path, missing_ok=True)
                 return
             _fg.atomic_write_bytes(self.path, raw)
 
@@ -515,6 +525,8 @@ class EasyPrefsStore:
             return frozenset(_extract_valid_ids(self._read_doc_locked(), "direct_hid_yield_games"))
 
     def save_direct_hid_yield_games(self, games: Collection[str]) -> None:
+        if isinstance(games, (str, bytes, bytearray)):
+            raise ValueError("direct_hid_yield_games must be a collection of game IDs, not str")
         cleaned: set[str] = set()
         for raw in games:
             text = str(raw).strip().lower()
@@ -526,6 +538,24 @@ class EasyPrefsStore:
             doc["direct_hid_yield_games"] = sorted(cleaned)[:_MAX_ID_ITEMS]
             self._write_doc_locked(doc, is_corrupt=is_corrupt)
 
+    def get_force_profile_games(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(_extract_valid_ids(self._read_doc_locked(), "force_profile_games"))
+
+    def save_force_profile_games(self, games: Collection[str]) -> None:
+        if isinstance(games, (str, bytes, bytearray)):
+            raise ValueError("force_profile_games must be a collection of game IDs, not str")
+        cleaned: set[str] = set()
+        for raw in games:
+            text = str(raw).strip().lower()
+            if text:
+                with contextlib.suppress(ValueError):
+                    cleaned.add(_sanitize_id(text))
+        with self._lock:
+            doc, is_corrupt = self._read_doc_with_corrupt_locked()
+            doc["force_profile_games"] = sorted(cleaned)[:_MAX_ID_ITEMS]
+            self._write_doc_locked(doc, is_corrupt=is_corrupt)
+
     def get_dismissed_mod_suggestions(self) -> frozenset[str]:
         with self._lock:
             return frozenset(
@@ -533,6 +563,8 @@ class EasyPrefsStore:
             )
 
     def save_dismissed_mod_suggestions(self, ids: Collection[str]) -> None:
+        if isinstance(ids, (str, bytes, bytearray)):
+            raise ValueError("dismissed_mod_suggestions must be a collection of IDs, not str")
         cleaned: set[str] = set()
         for raw in ids:
             text = str(raw).strip().lower()
@@ -572,6 +604,11 @@ def hydrate_engine_prefs(engine: Any) -> None:
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             engine.set_connection_policy(
                 direct_hid_yield_games=frozenset(str(g) for g in yield_games)
+            )
+    if isinstance(force_games := doc.get("force_profile_games"), list) and force_games:
+        with contextlib.suppress(OSError, RuntimeError, TypeError, ValueError):
+            engine.set_connection_policy(
+                force_profile_games=frozenset(str(g) for g in force_games)
             )
     if isinstance(doc.get("easy_mode"), dict):
         with contextlib.suppress(OSError, ValueError, RuntimeError):

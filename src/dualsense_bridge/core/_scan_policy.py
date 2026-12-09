@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -19,6 +20,8 @@ from dualsense_bridge.core._runtime._fs_guard import (
     is_symlink_or_reparse,
     is_windows_reserved_name,
     loads_strict_json,
+    lock_for_path,
+    quarantine_corrupt_file,
     read_bounded_regular_bytes,
     read_bounded_regular_text,
     refuse_symlink_or_reparse,
@@ -569,14 +572,24 @@ def _resolve_scan_dirs_root(data_dir: pathlib.Path | None) -> pathlib.Path:
     return data_dir if data_dir is not None else default_catalogs_dir()
 
 
-def _read_scan_dirs_raw(root: pathlib.Path) -> list[str]:
+def _read_scan_dirs_raw(root: pathlib.Path, *, raise_on_io_error: bool = False) -> list[str]:
     path = root / _USER_SCAN_DIRS_FILE
-    if not is_symlink_or_reparse(path) and not path.exists():
+    if has_symlink_or_mount_ancestor(path) or is_symlink_or_reparse(path):
+        if raise_on_io_error:
+            raise ValueError(f"Refusing symlink or junction file: {path.name!r}")
+        return []
+    if not path.exists():
         return []
     try:
         raw_bytes = read_bounded_regular_bytes(path, max_bytes=_MAX_SCAN_DIRS_JSON_BYTES)
-        parsed: Any = loads_strict_json(raw_bytes.decode("utf-8"), max_depth=8)
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        parsed: Any = loads_strict_json(raw_bytes.decode("utf-8-sig"), max_depth=8)
+    except FileNotFoundError:
+        return []
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return []
+    except OSError:
+        if raise_on_io_error:
+            raise
         return []
     return [item for item in parsed if isinstance(item, str)] if isinstance(parsed, list) else []
 
@@ -607,29 +620,40 @@ def _dedupe_scan_dirs(
 
 
 def _backup_corrupt_scan_dirs_if_needed(target: pathlib.Path) -> None:
-    from dualsense_bridge.core._runtime._fs_guard import (
-        backup_corrupt_file,
-        loads_strict_json,
-    )
-
-    if not target.exists() or is_symlink_or_reparse(target):
+    if (
+        is_symlink_or_reparse(target)
+        or has_symlink_or_mount_ancestor(target)
+        or not target.exists()
+    ):
         return
     try:
-        raw = read_bounded_regular_text(target, max_bytes=65_536)
-        parsed = loads_strict_json(raw)
+        raw = read_bounded_regular_text(target, max_bytes=_MAX_SCAN_DIRS_JSON_BYTES)
+        parsed = loads_strict_json(raw, max_depth=8)
         if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
             return
     except (UnicodeDecodeError, ValueError, RecursionError):
-        backup_corrupt_file(target, max_bytes=65_536)
+        quarantine_corrupt_file(target, max_bytes=_MAX_SCAN_DIRS_JSON_BYTES * 2)
         return
     except OSError:
         return
-    backup_corrupt_file(target, max_bytes=65_536)
+    quarantine_corrupt_file(target, max_bytes=_MAX_SCAN_DIRS_JSON_BYTES * 2)
 
 
-def _write_scan_dirs_validated(
+def _encode_bounded_scan_dirs(cleaned: list[str]) -> str:
+    indented = json.dumps(cleaned, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    if len(indented.encode("utf-8")) <= _MAX_SCAN_DIRS_JSON_BYTES:
+        return indented
+    compact = json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n"
+    if len(compact.encode("utf-8")) <= _MAX_SCAN_DIRS_JSON_BYTES:
+        return compact
+    raise ValueError(
+        f"user_scan_dirs.json exceeds {_MAX_SCAN_DIRS_JSON_BYTES}-byte safety cap"
+    )
+
+
+def _write_scan_dirs_validated_locked(
     dirs: Sequence[str | pathlib.Path],
-    data_dir: pathlib.Path | None,
+    root: pathlib.Path,
     *,
     validator: Callable[[str | pathlib.Path], pathlib.Path],
 ) -> list[str]:
@@ -638,13 +662,23 @@ def _write_scan_dirs_validated(
     cleaned = _dedupe_scan_dirs(dirs, validator, strict=True)
     if len(cleaned) > MAX_USER_SCAN_DIRS:
         raise ValueError(f"Maximum of {MAX_USER_SCAN_DIRS} custom scan directories allowed")
-    root = _resolve_scan_dirs_root(data_dir)
+    encoded = _encode_bounded_scan_dirs(cleaned)
     refuse_symlink_or_reparse(root, label="user data directory")
     target = root / _USER_SCAN_DIRS_FILE
     _backup_corrupt_scan_dirs_if_needed(target)
-    encoded = json.dumps(cleaned, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     atomic_write_text(target, encoded)
     return cleaned
+
+
+def _write_scan_dirs_validated(
+    dirs: Sequence[str | pathlib.Path],
+    data_dir: pathlib.Path | None,
+    *,
+    validator: Callable[[str | pathlib.Path], pathlib.Path],
+) -> list[str]:
+    root = _resolve_scan_dirs_root(data_dir)
+    with lock_for_path(root / _USER_SCAN_DIRS_FILE):
+        return _write_scan_dirs_validated_locked(dirs, root, validator=validator)
 
 
 def load_user_scan_dirs(
@@ -657,9 +691,9 @@ def load_user_scan_dirs(
     if is_symlink_or_reparse(root) or has_symlink_or_mount_ancestor(root):
         return []
     validator = validate_scan_dir_policy if include_offline else validate_safe_scan_dir
-    return _dedupe_scan_dirs(
-        _read_scan_dirs_raw(root), validator, strict=False, cap=MAX_USER_SCAN_DIRS
-    )
+    with lock_for_path(root / _USER_SCAN_DIRS_FILE):
+        raw_items = _read_scan_dirs_raw(root, raise_on_io_error=False)
+    return _dedupe_scan_dirs(raw_items, validator, strict=False, cap=MAX_USER_SCAN_DIRS)
 
 
 def save_user_scan_dirs(
@@ -676,13 +710,19 @@ def add_user_scan_dir(
 ) -> list[str]:
     """Validate new dir strictly while preserving policy-valid offline persisted drives."""
     resolved = str(validate_safe_scan_dir(raw_dir))
-    current = load_user_scan_dirs(data_dir=data_dir, include_offline=True)
-    key = _scan_dir_dedup_key(resolved)
-    if any(_scan_dir_dedup_key(existing) == key for existing in current):
-        return current
-    return _write_scan_dirs_validated(
-        [*current, resolved], data_dir, validator=validate_scan_dir_policy
-    )
+    root = _resolve_scan_dirs_root(data_dir)
+    refuse_symlink_or_reparse(root, label="user data directory")
+    with lock_for_path(root / _USER_SCAN_DIRS_FILE):
+        stored = _read_scan_dirs_raw(root, raise_on_io_error=True)
+        current = _dedupe_scan_dirs(
+            stored, validate_scan_dir_policy, strict=False, cap=MAX_USER_SCAN_DIRS
+        )
+        key = _scan_dir_dedup_key(resolved)
+        if any(_scan_dir_dedup_key(existing) == key for existing in current):
+            return current
+        return _write_scan_dirs_validated_locked(
+            [*current, resolved], root, validator=validate_scan_dir_policy
+        )
 
 
 def remove_user_scan_dir(
@@ -695,17 +735,20 @@ def remove_user_scan_dir(
     root = _resolve_scan_dirs_root(data_dir)
     if is_symlink_or_reparse(root) or has_symlink_or_mount_ancestor(root):
         raise ValueError("Refusing symlink or junction user data directory")
-    stored = _read_scan_dirs_raw(root)
     target_keys = {_scan_dir_dedup_key(str(raw_dir).strip())}
     with contextlib.suppress(ValueError):
         target_keys.add(_scan_dir_dedup_key(str(validate_scan_dir_policy(raw_dir))))
-    remaining_raw = [item for item in stored if _scan_dir_dedup_key(item) not in target_keys]
-    if len(remaining_raw) == len(stored):
-        raise KeyError("Custom scan directory not found")
-    valid_remaining = _dedupe_scan_dirs(
-        remaining_raw, validate_scan_dir_policy, strict=False, cap=MAX_USER_SCAN_DIRS
-    )
-    return _write_scan_dirs_validated(valid_remaining, root, validator=validate_scan_dir_policy)
+    with lock_for_path(root / _USER_SCAN_DIRS_FILE):
+        stored = _read_scan_dirs_raw(root, raise_on_io_error=True)
+        remaining_raw = [item for item in stored if _scan_dir_dedup_key(item) not in target_keys]
+        if len(remaining_raw) == len(stored):
+            raise KeyError("Custom scan directory not found")
+        valid_remaining = _dedupe_scan_dirs(
+            remaining_raw, validate_scan_dir_policy, strict=False, cap=MAX_USER_SCAN_DIRS
+        )
+        return _write_scan_dirs_validated_locked(
+            valid_remaining, root, validator=validate_scan_dir_policy
+        )
 
 
 class _DirScanCache:
@@ -800,3 +843,75 @@ class _DirScanCache:
                 return []
             dirs = nxt
         return dirs[:_MAX_LAYOUT_SCAN_DIRS]
+
+
+_CATALOG_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def slugify_user_id(prefix: str, label: str) -> str:
+    slug = _CATALOG_SLUG_RE.sub("_", label.strip().lower()).strip("_") or "entry"
+    candidate = f"{prefix}_{slug}"[:56].rstrip("_")
+    return f"{prefix}_item_{slug[:40]}" if is_windows_reserved_name(candidate) else candidate
+
+
+def resolve_user_entry_id(
+    data: dict[str, Any],
+    *,
+    prefix: str,
+    label_key: str,
+    default_label: str,
+    existing_folded_ids: frozenset[str] = frozenset(),
+    existing_user_labels: dict[str, str] | None = None,
+    existing_user_ids_by_fold: dict[str, str] | None = None,
+) -> None:
+    raw_val = data.get("id")
+    if raw_val is not None and not (isinstance(raw_val, str) and not raw_val.strip()):
+        return
+    raw_label = data.get(label_key)
+    label = raw_label if isinstance(raw_label, str) and raw_label.strip() else default_label
+    norm_lbl, base = label.strip().casefold(), slugify_user_id(prefix, label)
+    base_cf, id_map = base.casefold(), existing_user_ids_by_fold or {}
+    if existing_user_labels is not None:
+        hit = next(
+            (
+                fid
+                for fid, lbl in existing_user_labels.items()
+                if lbl == norm_lbl and (fid == base_cf or fid.startswith(f"{base_cf}_"))
+            ),
+            None,
+        )
+        if hit is not None:
+            data["id"] = id_map.get(hit, base if hit == base_cf else hit)
+            return
+    candidate, suffix = base, 2
+    while candidate.casefold() in existing_folded_ids or is_windows_reserved_name(candidate):
+        tag = f"_{suffix}"
+        candidate, suffix = f"{base[: 64 - len(tag)].rstrip('_')}{tag}", suffix + 1
+    data["id"] = candidate
+
+
+def check_id_case_collision(
+    new_id: str, layers: Sequence[Sequence[Any]], *, kind: str
+) -> None:
+    folded = new_id.casefold()
+    for bucket in layers:
+        for item in bucket:
+            if item.id != new_id and item.id.casefold() == folded:
+                raise ValueError(
+                    f"Case-colliding {kind} id {new_id!r} conflicts with existing {item.id!r}"
+                )
+
+
+def replace_or_append_user(
+    bucket: Sequence[_T], entry: _T, *, kind: str, max_entries: int = 256
+) -> list[_T]:
+    entry_id = getattr(entry, "id", None)
+    idx = next((i for i, item in enumerate(bucket) if getattr(item, "id", None) == entry_id), None)
+    if idx is None and len(bucket) >= max_entries:
+        raise ValueError(f"Maximum of {max_entries} custom {kind}s reached")
+    updated: list[_T] = list(bucket)
+    if idx is not None:
+        updated[idx] = entry
+        return updated
+    updated.append(entry)
+    return updated

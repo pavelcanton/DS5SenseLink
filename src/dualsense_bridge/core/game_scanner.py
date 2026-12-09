@@ -104,6 +104,7 @@ logger = logging.getLogger(__name__)
 _CUSTOM_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
     ("bin", "*"),
     ("Content",),
+    ("Content", "bin", "*"),
     ("Binaries", "Win64"),
     ("Content", "Binaries", "Win64"),
     ("*", "Binaries", "Win64"),
