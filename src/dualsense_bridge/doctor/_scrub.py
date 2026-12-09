@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import getpass
 import ipaddress
+import math
 import os
 import pathlib
 import re
@@ -14,7 +16,9 @@ from typing import Any
 
 _QUOTED_PATH_PREFIX = (
     r"(?:"
-    r"\\\\[?.]\\"
+    r"\\\\\\\\[?.]\\\\(?:UNC\\\\[^\\\r\n\"'\s]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
+    r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\"'\s]+\\\\)?"
+    r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\"'\s]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
     r"|\\\\[^\\\r\n\"'\s]+\\"
     r"|(?:\\/|/\\)[^\\/\r\n\"'\s]+[\\/]"
     r"|\\(?:Device|SystemRoot|Users|\?\?)\\"
@@ -72,11 +76,13 @@ _FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?
 
 _PATH_PII_RE = re.compile(
     r"(?:"
-    r"\\\\\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\"
-    r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
+    r"\\\\\\\\[?.]\\\\(?:UNC\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
+    r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\s\"',;:|<>?*]+\\\\)?"
+    r"|\\\\\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\"
+    r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
     r"|\\\\[^\\\r\n\s\"',;:|<>?*]+\\"
     r"|(?:\\/|/\\)[^\\/\r\n\s\"',;:|<>?*]+[\\/]"
-    r"|\\\?\?\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|[A-Za-z]:[\\/])?"
+    r"|\\\?\?\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
     r"|\\(?:Device|SystemRoot|Users)\\"
     r"|file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
     r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
@@ -117,16 +123,20 @@ _DOT_MAC_RE = re.compile(
     r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
 _URL_CREDS_RE = re.compile(
-    r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#"'>)}\],;]+)@"""
+    r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#"'>)}\]]+)@"""
 )
 _AUTH_HEADER_RE = re.compile(
     r"""(?P<prefix>\b(?:Proxy-)?Authorization(?P<kq>["']?)\s*[:=]\s*)"""
     r"""(?:(?P<dq>")(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"""
     r"""(?P<sq>')(?P<sqval>(?:\\.|[^'\\\r\n])+)'|"""
-    r"""(?P<uqval>(?:Digest|AWS4-HMAC-SHA256|OAuth|HOBA|Mutual|Negotiate|NTLM"""
-    r"""|SCRAM-[A-Za-z0-9-]+|VAPID)[ \t]+[^\r\n}]+"""
-    r"""|[A-Za-z0-9_.-]+[ \t]+[^\s,;)"'}]+"""
-    r"""|[^\s,;)"'}]+))""",
+    r"""(?P<uqval>[A-Za-z0-9_.-]+[ \t]+[^\r\n}]+|[^\s,;)"'}]+))""",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"""(?P<prefix>\b(?:Set-)?Cookie(?P<kq>["']?)\s*[:=]\s*)"""
+    r"""(?:(?P<dq>")(?P<dqval>(?:\\.|[^"\\\r\n])+)"|"""
+    r"""(?P<sq>')(?P<sqval>(?:\\.|[^'\\\r\n])+)'|"""
+    r"""(?P<uqval>[^\r\n}]+))""",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"'\}]+", re.IGNORECASE)
@@ -134,11 +144,19 @@ _KNOWN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
     r"(?![A-Za-z0-9_-])"
 )
+_SHORT_SERIAL_RE = re.compile(
+    r"""(?P<prefix>(?<![A-Za-z0-9_-])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"""
+    r"""(?P<kq>["']?)\s*[:=#]\s*)"""
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'"""
+    r"""|(?P<uqval>[^\s,;)"'&}]+))""",
+    re.IGNORECASE,
+)
 _KV_SECRET_RE = re.compile(
     r"""(?P<prefix>(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:"""
-    r"""serial|api[_-]?key|token|password|passwd|secret|private[_-]?key|cookie|credential"""
-    r""")[A-Za-z0-9_-]*(?P<kq>["']?)\s*[:=]\s*)"""
-    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'|(?P<uqval>[^\s,;)"'&}]+))""",
+    r"""serial|api[_-]?key|token|password|passwd|secret|private[_-]?key|privatekey"""
+    r"""|cookie|credential)[A-Za-z0-9_-]*(?P<kq>["']?)\s*[:=]\s*)"""
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\\r\n])+)"|'(?P<sqval>(?:\\.|[^'\\\r\n])+)'"""
+    r"""|(?P<uqval>[^\s,;)"'&}]+))""",
     re.IGNORECASE,
 )
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -173,9 +191,7 @@ _IPV6_CANDIDATE_RE = re.compile(
     rf"(?<![0-9A-Fa-f:])({_IPV6_BODY}{_IPV6_ZONE})(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])"
 )
 _PRIVATE_IPV4_RE = re.compile(
-    r"(?<![0-9.])((?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}"
-    r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}))"
-    r"(?::\d{1,5}(?![0-9]))?(?![0-9]|\.\d)"
+    r"(?<![A-Za-z0-9_.])((?:\d{1,3}\.){3}\d{1,3})(:(\d{1,5})(?![0-9]))?(?![A-Za-z0-9]|\.\d)"
 )
 _CLI_ARG_START_RE = re.compile(
     r"\s+(?:--?[A-Za-z0-9?]|/[A-Za-z0-9?]|[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\/]|\\\\)"
@@ -346,11 +362,19 @@ _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "passwd",
     "private_key",
     "private-key",
+    "privatekey",
     "authorization",
     "cookie",
     "credential",
+    "username",
+    "hostname",
+    "endpoint_id",
+    "instance_id",
 )
 _MAX_SCRUB_DEPTH = 32
+_MAX_SCRUB_NODES = 2048
+_IDENTITY_CACHE: tuple[Any, list[tuple[str, str]]] | None = None
+_HOME_PATTERNS_CACHE: tuple[Any, tuple[re.Pattern[str], ...]] | None = None
 
 
 def _scrub_ipv6_repl(match: re.Match[str]) -> str:
@@ -369,19 +393,28 @@ def _scrub_ipv6_repl(match: re.Match[str]) -> str:
 
 def _scrub_private_ipv4_repl(match: re.Match[str]) -> str:
     try:
-        ipaddress.IPv4Address(match.group(1))
+        addr = ipaddress.IPv4Address(match.group(1))
     except ValueError:
+        return match.group(0)
+    if addr.is_loopback or addr.is_unspecified:
+        return match.group(0)
+    has_port = match.group(2) is not None
+    first_octet = addr.packed[0]
+    if first_octet == 0 or (first_octet == 1 and not has_port):
         return match.group(0)
     return "<ip>"
 
 
-def _scrub_home_dir(text: str) -> str:
+def _get_home_patterns() -> tuple[re.Pattern[str], ...]:
+    global _HOME_PATTERNS_CACHE
     try:
         home_raw = str(pathlib.Path.home()).rstrip("\\/")
     except (OSError, RuntimeError):
-        return text
+        return ()
     if len(home_raw) < 4:
-        return text
+        return ()
+    if _HOME_PATTERNS_CACHE is not None and _HOME_PATTERNS_CACHE[0] == home_raw:
+        return _HOME_PATTERNS_CACHE[1]
     variants = [home_raw]
     posix_home = home_raw.replace("\\", "/")
     if posix_home != home_raw:
@@ -389,12 +422,20 @@ def _scrub_home_dir(text: str) -> str:
     escaped_home = home_raw.replace("\\", "\\\\")
     if escaped_home != home_raw:
         variants.append(escaped_home)
-    cleaned = text
-    for variant in variants:
-        pattern = re.compile(
+    pats = tuple(
+        re.compile(
             re.escape(variant) + rf"(?:{_PATH_SEP}{_DIR_SEGMENT}*{_FINAL_SEGMENT})?",
             re.IGNORECASE,
         )
+        for variant in variants
+    )
+    _HOME_PATTERNS_CACHE = (home_raw, pats)
+    return pats
+
+
+def _scrub_home_dir(text: str) -> str:
+    cleaned = text
+    for pattern in _get_home_patterns():
         cleaned = pattern.sub("<path>", cleaned)
     return cleaned
 
@@ -444,6 +485,11 @@ def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
 
 
 def _gather_local_identity_tokens() -> list[tuple[str, str]]:
+    global _IDENTITY_CACHE
+    env_key = tuple(os.environ.get(var, "") for var in (*_HOST_ENV_VARS, *_USER_ENV_VARS))
+    cache_key = (env_key, pathlib.Path.home, getpass.getuser, socket.gethostname)
+    if _IDENTITY_CACHE is not None and _IDENTITY_CACHE[0] == cache_key:
+        return _IDENTITY_CACHE[1]
     raw_items: list[tuple[str, str]] = [
         (os.environ.get(var, ""), "<host>") for var in _HOST_ENV_VARS
     ]
@@ -463,7 +509,9 @@ def _gather_local_identity_tokens() -> list[tuple[str, str]]:
             continue
         if lower not in dedup:
             dedup[lower] = (val, placeholder)
-    return sorted(dedup.values(), key=lambda item: len(item[0]), reverse=True)
+    result = sorted(dedup.values(), key=lambda item: len(item[0]), reverse=True)
+    _IDENTITY_CACHE = (cache_key, result)
+    return result
 
 
 def _scrub_active_env_tokens(text: str) -> str:
@@ -532,8 +580,8 @@ _CTRL_PII_RE = re.compile(
 
 def _scrub_pii_text(text: str) -> str:
     """Scrub paths, env vars, MACs, emails, ANSI/ctrl escapes, secrets, HW IDs, and IPs."""
-    cleaned = _ANSI_ESC_RE.sub("", text) if ("\x1b" in text or "\x9d" in text) else text
-    cleaned = _CTRL_PII_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC_RE.sub(" ", text) if ("\x1b" in text or "\x9d" in text) else text
+    cleaned = _CTRL_PII_RE.sub(" ", cleaned)
     cleaned = (
         _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)
         if "://" in cleaned and "@" in cleaned
@@ -541,6 +589,7 @@ def _scrub_pii_text(text: str) -> str:
     )
     if "@" in cleaned:
         cleaned = _EMAIL_PII_RE.sub("<email>", cleaned)
+    cleaned = _SHORT_SERIAL_RE.sub(_scrub_kv_secret_repl, cleaned)
     cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
     cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', cleaned)
     cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
@@ -556,8 +605,10 @@ def _scrub_pii_text(text: str) -> str:
     cleaned = _INLINE_MAC_RE.sub("<mac>", cleaned)
     cleaned = _DOT_MAC_RE.sub("<mac>", cleaned)
     cleaned = _AUTH_HEADER_RE.sub(_scrub_auth_header_repl, cleaned)
+    cleaned = _COOKIE_HEADER_RE.sub(_scrub_auth_header_repl, cleaned)
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
     cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _SHORT_SERIAL_RE.sub(_scrub_kv_secret_repl, cleaned)
     cleaned = _KV_SECRET_RE.sub(_scrub_kv_secret_repl, cleaned)
     cleaned = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, cleaned)
     return _scrub_active_env_tokens(cleaned)
@@ -588,33 +639,61 @@ def _scrub_scalar_text(text: str, *, key: str | None) -> str:
     return _scrub_pii_text(text)
 
 
+def _is_secret_object(value: Any) -> bool:
+    return callable(getattr(value, "get_secret_value", None)) or (
+        "secret" in type(value).__name__.lower()
+    )
+
+
 def _scrub_container(
-    value: Any, *, key: str | None, depth: int, seen: frozenset[int]
+    value: Any, *, key: str | None, depth: int, seen: frozenset[int], budget: list[int]
 ) -> Any:
     obj_id = id(value)
-    if obj_id in seen:
+    if obj_id in seen or budget[0] <= 0:
         return "[REDACTED]"
+    budget[0] -= 1
     next_seen = seen | {obj_id}
     if isinstance(value, Mapping):
-        return {
-            _scrub_pii_text(str(k)): _scrub_diag_value(
-                v, key=str(k), _depth=depth + 1, _seen=next_seen
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if budget[0] <= 0:
+                out["[TRUNCATED]"] = "[REDACTED]"
+                return out
+            out[_scrub_pii_text(str(k))] = _scrub_diag_value(
+                v, key=str(k), _depth=depth + 1, _seen=next_seen, _budget=budget
             )
-            for k, v in value.items()
-        }
+        return out
     items = sorted(value, key=str) if isinstance(value, (set, frozenset)) else value
-    return [_scrub_diag_value(item, key=key, _depth=depth + 1, _seen=next_seen) for item in items]
+    res: list[Any] = []
+    for item in items:
+        if budget[0] <= 0:
+            res.append("[REDACTED]")
+            return res
+        res.append(
+            _scrub_diag_value(item, key=key, _depth=depth + 1, _seen=next_seen, _budget=budget)
+        )
+    return res
 
 
 def _scrub_diag_value(
-    value: Any, *, key: str | None = None, _depth: int = 0, _seen: frozenset[int] = frozenset()
+    value: Any,
+    *,
+    key: str | None = None,
+    _depth: int = 0,
+    _seen: frozenset[int] = frozenset(),
+    _budget: list[int] | None = None,
 ) -> Any:
     """Recursively scrub PII/paths, PathLike/bytes, MACs, sensitive keys, and SecretStr."""
-    if _depth >= _MAX_SCRUB_DEPTH or callable(getattr(value, "get_secret_value", None)):
+    budget = [_MAX_SCRUB_NODES] if _budget is None else _budget
+    if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_object(value):
         return "[REDACTED]"
     if value is not None and _is_sensitive_key(key):
         return "[REDACTED]"
+    if isinstance(value, float):
+        budget[0] -= 1
+        return value if math.isfinite(value) else None
     if isinstance(value, os.PathLike):
+        budget[0] -= 1
         raw_path = os.fspath(value)
         text_path = (
             raw_path.decode("utf-8", errors="replace")
@@ -623,11 +702,14 @@ def _scrub_diag_value(
         )
         return _scrub_scalar_text(text_path, key=key)
     if isinstance(value, (bytes, bytearray, memoryview)):
+        budget[0] -= 1
         return _scrub_scalar_text(bytes(value).decode("utf-8", errors="replace"), key=key)
     if isinstance(value, str):
+        budget[0] -= 1
         return _scrub_scalar_text(value, key=key)
-    if isinstance(value, (Mapping, list, tuple, set, frozenset)):
-        return _scrub_container(value, key=key, depth=_depth, seen=_seen)
+    if isinstance(value, (Mapping, list, tuple, set, frozenset, collections.deque)):
+        return _scrub_container(value, key=key, depth=_depth, seen=_seen, budget=budget)
+    budget[0] -= 1
     return value
 
 

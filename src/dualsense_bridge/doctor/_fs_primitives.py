@@ -46,8 +46,36 @@ _WIN_PATH_RE = re.compile(
     r"(?:(?![A-Za-z]:[\\/]| (?:and )?(?:https?://|\\\\|//|(?i:\\Device\\)|\\\?\?\\))"
     r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
-_URL_SECRET_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s'\"<>)\]]*)")
+_URL_SECRET_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://)((?:\[[0-9A-Fa-f:.%_-]+\]|[^\s'\"<>)\]])*)"
+)
 _BARE_QUERY_RE = re.compile(r"\?[A-Za-z0-9_.%~+-]+=[^\s'\"<>)\]]*")
+_PCT_UPPER_RE = re.compile(r"%[0-9A-F]{2}")
+_WIN_RESERVED_NAMES: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+)
+_MISSING_MANIFEST: object = object()
+
+
+def _reject_unsafe_win32_path(path: pathlib.Path, *, label: str = "file") -> None:
+    """Fail closed before open() on NUL bytes, UNC/device prefixes, ADS, or DOS reserved names."""
+    raw = str(path)
+    if not raw or "\x00" in raw:
+        raise ValueError(f"Unsafe path for {label}")
+    norm_slash = raw.replace("\\", "/")
+    if norm_slash.startswith(("//", "/??/")):
+        raise ValueError(f"Refusing UNC or device path for {label}")
+    rest = raw[2:] if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":" else raw
+    if ":" in rest:
+        raise ValueError(f"Refusing NTFS Alternate Data Stream path for {label}")
+    for comp in (c for c in norm_slash.split("/") if c and c not in (".", "..")):
+        if len(comp) == 2 and comp[0].isalpha() and comp[1] == ":":
+            continue
+        if comp[-1] in (" ", "."):
+            raise ValueError(f"Refusing trailing dot/space component in {label}")
+        stem = comp.split(".", 1)[0].rstrip(" .").lower()
+        if stem in _WIN_RESERVED_NAMES:
+            raise ValueError(f"Refusing Windows reserved device name in {label}")
 
 
 def _lstat_reparse_state(path: pathlib.Path, *, check_symlink: bool) -> bool:
@@ -232,6 +260,7 @@ def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path) -> None:
 
 def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
     """Atomically write bytes via fsync'd exclusive temporary sibling file (BaseException-safe)."""
+    _reject_unsafe_win32_path(dest, label="atomic write destination")
     if _check_symlink_or_junction(dest.parent) or _has_symlink_or_junction_ancestor(dest.parent):
         raise ValueError(
             f"Refusing atomic write into symlink or junction directory: "
@@ -292,6 +321,7 @@ def read_bounded_json_file(
     label: str = "JSON manifest",
 ) -> Any:
     """Safely read and parse a bounded, non-symlink UTF-8 JSON file (handle-verified)."""
+    _reject_unsafe_win32_path(path, label=label)
     if _check_symlink_or_junction(path) or _has_symlink_or_junction_ancestor(path):
         raise ValueError(f"Refusing to read symlink/junction {label}")
     with path.open("rb") as fh:
@@ -339,40 +369,84 @@ def _scrub_single_url_match(match: re.Match[str]) -> str:
     return f"{scheme_prefix}{authority}{sep}{path_part}"
 
 
-def scrub_url_secrets(
-    text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
-) -> str:
-    """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
-    scrubbed = text
+def _collect_secret_variants(extra_secrets: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
     for secret in extra_secrets:
         if not isinstance(secret, str):
             continue
         stripped = secret.strip()
-        for candidate in (secret, stripped, quote(stripped, safe="") if stripped else ""):
-            if candidate:
-                scrubbed = scrubbed.replace(candidate, "<redacted>")
-    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, scrubbed)
+        if secret:
+            seen.add(secret)
+        if stripped:
+            seen.add(stripped)
+            quoted = quote(stripped, safe="")
+            if quoted:
+                seen.add(quoted)
+                seen.add(_PCT_UPPER_RE.sub(lambda m: m.group(0).lower(), quoted))
+    return sorted(seen, key=len, reverse=True)
+
+
+def scrub_url_secrets(
+    text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
+) -> str:
+    """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
+    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, text)
+    scrubbed = _BARE_QUERY_RE.sub("", scrubbed)
+    for candidate in _collect_secret_variants(extra_secrets):
+        scrubbed = scrubbed.replace(candidate, "<redacted>")
     scrubbed = _BARE_QUERY_RE.sub("", scrubbed)
     return scrub_windows_paths(scrubbed, max_len=max_len)
 
 
 def _read_prev_manifest_bytes(
     manifest_path: pathlib.Path, is_sym: Callable[[pathlib.Path], bool]
-) -> bytes | None:
-    if not is_sym(manifest_path) and manifest_path.is_file():
-        raw_prev = manifest_path.read_bytes()
-        if len(raw_prev) <= MAX_MANIFEST_BYTES:
-            return raw_prev
-    return None
+) -> bytes | object:
+    _reject_unsafe_win32_path(manifest_path, label="stage manifest")
+    if is_sym(manifest_path) or _has_symlink_or_junction_ancestor(manifest_path):
+        raise ValueError("Refusing symlink or junction stage manifest")
+    if not manifest_path.exists():
+        return _MISSING_MANIFEST
+    with manifest_path.open("rb") as fh:
+        fd = fh.fileno()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Expected regular file for stage manifest")
+        if st.st_size > MAX_MANIFEST_BYTES:
+            raise ValueError(f"Oversized stage manifest: exceeds {MAX_MANIFEST_BYTES} bytes")
+        _verify_open_handle_path(fd, manifest_path)
+        raw_prev = fh.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw_prev) > MAX_MANIFEST_BYTES:
+        raise ValueError(f"Oversized stage manifest: exceeds {MAX_MANIFEST_BYTES} bytes")
+    return raw_prev
 
 
-def _restore_prev_manifest(manifest_path: pathlib.Path, prev_manifest: bytes | None) -> None:
+def _restore_prev_manifest(
+    manifest_path: pathlib.Path,
+    prev_manifest: bytes | object,
+    is_sym: Callable[[pathlib.Path], bool],
+) -> None:
     with contextlib.suppress(OSError, ValueError):
-        if prev_manifest is not None:
+        if is_sym(manifest_path) or _has_symlink_or_junction_ancestor(manifest_path):
+            return
+        if isinstance(prev_manifest, bytes):
             atomic_write_bytes(manifest_path, prev_manifest)
-        elif manifest_path.exists():
+        elif prev_manifest is _MISSING_MANIFEST and manifest_path.exists():
             _make_writable(manifest_path)
             manifest_path.unlink()
+
+
+def _assert_safe_stage_dest(
+    mod_dir: pathlib.Path, dest: pathlib.Path, is_sym: Callable[[pathlib.Path], bool]
+) -> None:
+    _reject_unsafe_win32_path(dest, label="staged artifact destination")
+    if (
+        is_sym(mod_dir)
+        or _has_symlink_or_junction_ancestor(mod_dir)
+        or is_sym(dest.parent)
+        or _has_symlink_or_junction_ancestor(dest.parent)
+        or is_sym(dest)
+    ):
+        raise ValueError("Refusing symlink/junction in staged artifact destination")
 
 
 def stage_artifact_commit_atomic(
@@ -385,6 +459,7 @@ def stage_artifact_commit_atomic(
     write_json: Callable[[pathlib.Path, dict[str, object]], None] = atomic_write_json,
 ) -> None:
     """Stage new bytes in a temp file and commit manifest BEFORE replacing dest."""
+    _assert_safe_stage_dest(mod_dir, dest, is_sym)
     manifest_path = mod_dir / "stage_manifest.json"
     prev_manifest = _read_prev_manifest_bytes(manifest_path, is_sym)
     safe_stem = dest.stem[:48] or "stage"
@@ -394,8 +469,7 @@ def stage_artifact_commit_atomic(
         atomic_write_bytes(tmp_dest, raw_bytes)
         write_json(manifest_path, manifest_payload)
         manifest_committed = True
-        if is_sym(dest):
-            raise ValueError("Refusing symlink/junction in staged artifact destination")
+        _assert_safe_stage_dest(mod_dir, dest, is_sym)
         _make_writable(dest)
         _replace_with_retry(tmp_dest, dest)
     except BaseException:
@@ -404,7 +478,7 @@ def stage_artifact_commit_atomic(
                 _make_writable(tmp_dest)
                 tmp_dest.unlink()
         if manifest_committed:
-            _restore_prev_manifest(manifest_path, prev_manifest)
+            _restore_prev_manifest(manifest_path, prev_manifest, is_sym)
         raise
 
 

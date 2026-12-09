@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import ctypes
 import datetime
 import json
 import logging
@@ -20,6 +21,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from dualsense_bridge import __version__
+from dualsense_bridge.doctor._fs_primitives import (
+    _has_symlink_or_junction_ancestor,
+    _parse_finite_json_float,
+    _reject_json_constant,
+    _reject_unsafe_win32_path,
+    _verify_open_handle_path,
+)
 from dualsense_bridge.doctor._scrub import scrub_diag_value, scrub_pii_text
 from dualsense_bridge.paths import is_symlink_or_reparse_point, user_data_dir
 
@@ -47,18 +55,54 @@ def _replace_with_retry(src: pathlib.Path, dest: pathlib.Path) -> None:
 
 def _has_reparse_ancestor(path: pathlib.Path) -> bool:
     raw = str(path)
-    if "\x00" in raw or raw.replace("\\", "/").startswith(("//", "/??/")):
+    if not raw or "\x00" in raw or raw.replace("\\", "/").startswith(("//", "/??/")):
         return True
-    target = path if path.is_absolute() else pathlib.Path(os.path.abspath(path))
-    parts = target.parts
-    if not parts:
-        return True
-    cursor = pathlib.Path(parts[0])
-    for part in parts[1:]:
-        cursor = cursor / part
-        if is_symlink_or_reparse_point(cursor):
-            return True
-    return False
+    return _has_symlink_or_junction_ancestor(path)
+
+
+def _check_json_depth(value: Any, *, max_depth: int = 16) -> None:
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON exceeds maximum nesting depth of {max_depth}")
+        if isinstance(item, dict):
+            children: Any = item.values()
+        elif isinstance(item, (list, tuple)):
+            children = item
+        else:
+            continue
+        for child in children:
+            if isinstance(child, (dict, list, tuple)):
+                stack.append((child, depth + 1))
+
+
+def _open_shared_read_binary(path: pathlib.Path) -> Any:
+    """Open file for reading with FILE_SHARE_READ|WRITE|DELETE on Windows to allow rollover."""
+    if os.name != "nt" or sys.platform != "win32":
+        return path.open("rb")
+    import msvcrt
+
+    k32 = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x00000800)
+    k32.CreateFileW.restype = ctypes.c_void_p
+    handle = k32.CreateFileW(
+        str(path), 0x80000000, 0x00000001 | 0x00000002 | 0x00000004, None, 3, 0x80, None
+    )
+    h_int = int(handle or 0)
+    if h_int in (0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+        err = ctypes.get_last_error()
+        raise ctypes.WinError(err)
+    try:
+        fd = msvcrt.open_osfhandle(h_int, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        k32.CloseHandle(ctypes.c_void_p(h_int))
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
 
 
 def _ensure_safe_logs_dir(data_dir: pathlib.Path | None = None) -> pathlib.Path:
@@ -137,6 +181,18 @@ class _ScrubFormatter(logging.Formatter):
         return scrub_pii_text(super().format(record))[:_MAX_RECORD_CHARS]
 
 
+class _RetryRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler retrying transient Windows WinError 5/32 locks on rollover."""
+
+    def rotate(self, source: str, dest: str) -> None:
+        if callable(self.rotator):
+            self.rotator(source, dest)
+            return
+        src_p, dst_p = pathlib.Path(source), pathlib.Path(dest)
+        if src_p.exists():
+            _replace_with_retry(src_p, dst_p)
+
+
 class _GuardedRotatingFileHandler(logging.Handler):
     """Symlink/reparse-guarded composition wrapper over RotatingFileHandler."""
 
@@ -144,9 +200,10 @@ class _GuardedRotatingFileHandler(logging.Handler):
         super().__init__(level=level)
         self._target_path = filename
         self._backup_path = pathlib.Path(f"{filename}.1")
+        self._closed = False
         if _has_reparse_ancestor(filename) or is_symlink_or_reparse_point(filename):
             raise ValueError("Refusing symlink or junction log file")
-        self._inner = logging.handlers.RotatingFileHandler(
+        self._inner = _RetryRotatingFileHandler(
             filename,
             mode="a",
             maxBytes=DIAG_LOG_MAX_BYTES,
@@ -154,6 +211,7 @@ class _GuardedRotatingFileHandler(logging.Handler):
             encoding="utf-8",
             delay=True,
         )
+        self._inner.lock = self.lock
         self._inner.setLevel(level)
         self._inner.setFormatter(
             _ScrubFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -167,22 +225,32 @@ class _GuardedRotatingFileHandler(logging.Handler):
         )
 
     def emit(self, record: logging.LogRecord) -> None:
-        if self._is_unsafe():
+        if self._closed or self._is_unsafe():
             return
         with contextlib.suppress(OSError):
             self._target_path.parent.mkdir(parents=True, exist_ok=True)
-        if self._is_unsafe():
+        if self._closed or self._is_unsafe():
             return
         self._inner.emit(record)
 
     def flush(self) -> None:
-        self._inner.flush()
+        self.acquire()
+        try:
+            if not self._closed:
+                self._inner.flush()
+        finally:
+            self.release()
 
     def close(self) -> None:
+        self.acquire()
         try:
+            self._closed = True
             self._inner.close()
         finally:
-            super().close()
+            try:
+                super().close()
+            finally:
+                self.release()
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +298,35 @@ def build_crash_record(
     return cleaned
 
 
+def _encode_bounded_crash_json(record: dict[str, Any]) -> str:
+    payload = dict(record)
+    tb_lines = list(payload.get("traceback") or [])
+    for _ in range(len(tb_lines) + 2):
+        payload["traceback"] = tb_lines
+        encoded = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        if len(encoded.encode("utf-8")) <= _MAX_CRASH_BYTES:
+            return encoded
+        if tb_lines:
+            tb_lines = tb_lines[max(1, len(tb_lines) // 4) :]
+        else:
+            msg = str(payload.get("message", ""))
+            payload["message"] = msg[: max(0, len(msg) // 2)]
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "utc": str(payload.get("utc", ""))[:64],
+            "app_version": str(payload.get("app_version", ""))[:32],
+            "source": str(payload.get("source", ""))[:32],
+            "exception_type": str(payload.get("exception_type", ""))[:120],
+            "message": str(payload.get("message", ""))[:256],
+            "traceback": [],
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ) + "\n"
+
+
 def record_unhandled_exception(
     exc_type: type[BaseException],
     exc_value: BaseException,
@@ -250,7 +347,7 @@ def record_unhandled_exception(
     with contextlib.suppress(OSError, ValueError):
         logs_dir = _ensure_safe_logs_dir(target_base)
         dest = logs_dir / "last_crash.json"
-        _atomic_write_safe_text(dest, json.dumps(record, indent=2, ensure_ascii=True) + "\n")
+        _atomic_write_safe_text(dest, _encode_bounded_crash_json(record))
     logging.getLogger("dualsense_bridge.crash").error(
         "Unhandled %s exception (%s): %s",
         record["source"],
@@ -269,17 +366,30 @@ def read_last_crash(*, data_dir: pathlib.Path | None = None) -> dict[str, Any] |
     if _has_reparse_ancestor(path) or is_symlink_or_reparse_point(path) or not path.exists():
         return None
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return None
+        _reject_unsafe_win32_path(path, label="last_crash.json")
         with path.open("rb") as fh:
+            fd = fh.fileno()
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CRASH_BYTES:
+                return None
+            _verify_open_handle_path(fd, path)
             raw = fh.read(_MAX_CRASH_BYTES + 1)
         if len(raw) > _MAX_CRASH_BYTES:
             return None
-        parsed = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+        parsed = json.loads(
+            raw.decode("utf-8-sig", errors="strict"),
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+        _check_json_depth(parsed, max_depth=16)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
+    if "schema_version" in parsed:
+        ver = parsed["schema_version"]
+        if type(ver) is not int or ver != 1:
+            return None
     cleaned: dict[str, Any] = scrub_diag_value(parsed)
     return cleaned
 
@@ -288,6 +398,8 @@ def read_bounded_log_tail(
     *, data_dir: pathlib.Path | None = None, max_lines: int = 200
 ) -> list[str]:
     """Read a bounded, Zero-PII scrubbed tail of user_data_dir()/logs/bridge.log."""
+    if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines <= 0:
+        return []
     with _STATE_LOCK:
         active = _ACTIVE_DATA_DIR
     base = data_dir if data_dir is not None else (active or user_data_dir(create=False))
@@ -295,16 +407,23 @@ def read_bounded_log_tail(
     if _has_reparse_ancestor(path) or is_symlink_or_reparse_point(path) or not path.exists():
         return []
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode):
-            return []
-        with path.open("rb") as fh:
-            if st.st_size > _MAX_TAIL_BYTES:
-                fh.seek(st.st_size - _MAX_TAIL_BYTES)
+        _reject_unsafe_win32_path(path, label="bridge.log")
+        with _open_shared_read_binary(path) as fh:
+            fd = fh.fileno()
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return []
+            _verify_open_handle_path(fd, path)
+            seek_pos = max(0, st.st_size - _MAX_TAIL_BYTES)
+            if seek_pos > 0:
+                fh.seek(seek_pos)
             raw = fh.read(_MAX_TAIL_BYTES)
-    except OSError:
+    except (OSError, ValueError):
         return []
-    lines = raw.decode("utf-8", errors="replace").splitlines()[-max(1, min(max_lines, 400)) :]
+    if seek_pos > 0:
+        nl_idx = raw.find(b"\n")
+        raw = raw[nl_idx + 1 :] if nl_idx != -1 else b""
+    lines = raw.decode("utf-8", errors="replace").splitlines()[-min(max_lines, 400) :]
     return [scrub_pii_text(line)[:_MAX_RECORD_CHARS] for line in lines]
 
 
@@ -355,32 +474,52 @@ def install_asyncio_exception_handler(loop: Any) -> None:
     loop.set_exception_handler(_on_loop_exc)
 
 
-def shutdown_diagnostic_logging() -> None:
-    """Detach diagnostic log handlers and restore original exception hooks cleanly."""
+def _shutdown_diagnostic_logging_locked(pkg_logger: logging.Logger) -> None:
     global _ACTIVE_RING, _ACTIVE_FILE, _ACTIVE_DATA_DIR
     global _ORIG_SYS_HOOK, _ORIG_THREAD_HOOK, _ORIG_PKG_LOG_LEVEL, _HOOKS_INSTALLED
+    if _ACTIVE_RING is not None:
+        pkg_logger.removeHandler(_ACTIVE_RING)
+        _ACTIVE_RING = None
+    if _ACTIVE_FILE is not None:
+        pkg_logger.removeHandler(_ACTIVE_FILE)
+        with contextlib.suppress(OSError):
+            _ACTIVE_FILE.close()
+        _ACTIVE_FILE = None
+    if _ORIG_PKG_LOG_LEVEL is not None:
+        pkg_logger.setLevel(_ORIG_PKG_LOG_LEVEL)
+        _ORIG_PKG_LOG_LEVEL = None
+    if _HOOKS_INSTALLED:
+        if _ORIG_SYS_HOOK is not None and _ORIG_SYS_HOOK is not _sys_crash_hook:
+            sys.excepthook = _ORIG_SYS_HOOK
+        if _ORIG_THREAD_HOOK is not None and _ORIG_THREAD_HOOK is not _thread_crash_hook:
+            threading.excepthook = _ORIG_THREAD_HOOK
+        _ORIG_SYS_HOOK = None
+        _ORIG_THREAD_HOOK = None
+        _HOOKS_INSTALLED = False
+    _ACTIVE_DATA_DIR = None
+
+
+def shutdown_diagnostic_logging() -> None:
+    """Detach diagnostic log handlers and restore original exception hooks cleanly."""
     pkg_logger = logging.getLogger("dualsense_bridge")
     with _STATE_LOCK:
-        if _ACTIVE_RING is not None:
-            pkg_logger.removeHandler(_ACTIVE_RING)
-            _ACTIVE_RING = None
-        if _ACTIVE_FILE is not None:
-            pkg_logger.removeHandler(_ACTIVE_FILE)
-            with contextlib.suppress(OSError):
-                _ACTIVE_FILE.close()
-            _ACTIVE_FILE = None
-        if _ORIG_PKG_LOG_LEVEL is not None:
-            pkg_logger.setLevel(_ORIG_PKG_LOG_LEVEL)
-            _ORIG_PKG_LOG_LEVEL = None
-        if _HOOKS_INSTALLED:
-            if _ORIG_SYS_HOOK is not None:
-                sys.excepthook = _ORIG_SYS_HOOK
-            if _ORIG_THREAD_HOOK is not None:
-                threading.excepthook = _ORIG_THREAD_HOOK
-            _ORIG_SYS_HOOK = None
-            _ORIG_THREAD_HOOK = None
-            _HOOKS_INSTALLED = False
-        _ACTIVE_DATA_DIR = None
+        _shutdown_diagnostic_logging_locked(pkg_logger)
+
+
+def _create_guarded_log_handler(
+    base: pathlib.Path, *, level: int, fmt: logging.Formatter
+) -> tuple[_GuardedRotatingFileHandler | None, str, str]:
+    if not base.is_absolute():
+        return None, "", ""
+    with contextlib.suppress(OSError, ValueError):
+        logs_dir = base / "logs"
+        if _has_reparse_ancestor(logs_dir) or is_symlink_or_reparse_point(logs_dir):
+            raise ValueError("Refusing symlink or junction logs directory")
+        log_path, crash_path = logs_dir / "bridge.log", logs_dir / "last_crash.json"
+        handler = _GuardedRotatingFileHandler(log_path, level=level)
+        handler.setFormatter(fmt)
+        return handler, str(log_path), str(crash_path)
+    return None, "", ""
 
 
 def install_diagnostic_logging(
@@ -389,29 +528,20 @@ def install_diagnostic_logging(
     """Install Zero-PII 200-entry ring, guarded 2x256 KiB bridge.log & crash hooks."""
     global _ACTIVE_RING, _ACTIVE_FILE, _ACTIVE_DATA_DIR
     global _ORIG_SYS_HOOK, _ORIG_THREAD_HOOK, _ORIG_PKG_LOG_LEVEL, _HOOKS_INSTALLED
-    shutdown_diagnostic_logging()
     level = logging.DEBUG if debug_log else logging.WARNING
     pkg_logger = logging.getLogger("dualsense_bridge")
-    prev_level = pkg_logger.level
-    pkg_logger.setLevel(level)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    ring = _ScrubbedMemoryRingHandler(maxlen=DIAG_LOG_RING_SIZE)
-    ring.setLevel(level)
-    ring.setFormatter(fmt)
-    file_handler: _GuardedRotatingFileHandler | None = None
-    log_path_str, crash_path_str = "", ""
     base = data_dir if data_dir is not None else user_data_dir(create=False)
-    if base.is_absolute():
-        with contextlib.suppress(OSError, ValueError):
-            logs_dir = base / "logs"
-            if _has_reparse_ancestor(logs_dir) or is_symlink_or_reparse_point(logs_dir):
-                raise ValueError("Refusing symlink or junction logs directory")
-            log_path = logs_dir / "bridge.log"
-            crash_path = logs_dir / "last_crash.json"
-            file_handler = _GuardedRotatingFileHandler(log_path, level=level)
-            file_handler.setFormatter(fmt)
-            log_path_str, crash_path_str = str(log_path), str(crash_path)
     with _STATE_LOCK:
+        _shutdown_diagnostic_logging_locked(pkg_logger)
+        prev_level = pkg_logger.level
+        pkg_logger.setLevel(level)
+        ring = _ScrubbedMemoryRingHandler(maxlen=DIAG_LOG_RING_SIZE)
+        ring.setLevel(level)
+        ring.setFormatter(fmt)
+        file_handler, log_path_str, crash_path_str = _create_guarded_log_handler(
+            base, level=level, fmt=fmt
+        )
         _ORIG_PKG_LOG_LEVEL = prev_level
         _ACTIVE_DATA_DIR = base
         _ACTIVE_RING = ring
@@ -419,8 +549,10 @@ def install_diagnostic_logging(
         if file_handler is not None:
             _ACTIVE_FILE = file_handler
             pkg_logger.addHandler(file_handler)
-        _ORIG_SYS_HOOK = sys.excepthook
-        _ORIG_THREAD_HOOK = threading.excepthook
+        if sys.excepthook is not _sys_crash_hook:
+            _ORIG_SYS_HOOK = sys.excepthook
+        if threading.excepthook is not _thread_crash_hook:
+            _ORIG_THREAD_HOOK = threading.excepthook
         sys.excepthook = _sys_crash_hook
         threading.excepthook = _thread_crash_hook
         _HOOKS_INSTALLED = True

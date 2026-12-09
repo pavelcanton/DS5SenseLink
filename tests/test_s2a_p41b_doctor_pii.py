@@ -1,0 +1,487 @@
+"""Tier-1 TDD regression proofs for Stage 2A Phase 4.1B (P41B_DOCTOR_PII, 12 Spec IDs)."""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import ctypes
+import json
+import logging
+import os
+import pathlib
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from dualsense_bridge.doctor import (
+    DiagnosticItem,
+    DiagnosticReport,
+    _diag_log,
+    _fs_primitives,
+    _scrub,
+    report_export,
+)
+
+
+@contextlib.contextmanager
+def _ntfs_junction(link_path: pathlib.Path, target_dir: pathlib.Path) -> Iterator[pathlib.Path]:
+    import _winapi
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    _winapi.CreateJunction(str(target_dir.resolve()), str(link_path))
+    try:
+        yield link_path
+    finally:
+        with contextlib.suppress(OSError):
+            os.rmdir(link_path)
+
+
+def _open_shared_read_handle(path: pathlib.Path) -> int:
+    k32 = ctypes.windll.kernel32
+    k32.CreateFileW.restype = ctypes.c_void_p
+    handle = int(
+        k32.CreateFileW(
+            str(path),
+            0x80000000,  # GENERIC_READ
+            0x00000001 | 0x00000002,  # FILE_SHARE_READ | FILE_SHARE_WRITE (no DELETE!)
+            None,
+            3,  # OPEN_EXISTING
+            0x80,
+            None,
+        )
+    )
+    if handle in (0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+        raise OSError(f"CreateFileW failed for {path}")
+    return handle
+
+
+def _close_win32_handle(handle: int) -> None:
+    ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+# ---------------------------------------------------------------------------
+# CONCURRENCY-004 (P0): Atomic install_diagnostic_logging prevents FD leaks & self-hook recursion
+# ---------------------------------------------------------------------------
+def test_p41b_concurrency_004_atomic_install_no_leaked_handlers_or_self_hook(
+    tmp_path: pathlib.Path,
+) -> None:
+    pkg_logger = logging.getLogger("dualsense_bridge")
+    _diag_log.shutdown_diagnostic_logging()
+    baseline_handlers = list(pkg_logger.handlers)
+    orig_sys = sys.excepthook
+    orig_thr = threading.excepthook
+    try:
+        for i in range(20):
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+            d1 = tmp_path / f"run_{i}_a"
+            d2 = tmp_path / f"run_{i}_b"
+
+            def _worker(
+                target_dir: pathlib.Path,
+                bar: threading.Barrier,
+                err_out: list[BaseException],
+            ) -> None:
+                try:
+                    bar.wait(timeout=3.0)
+                    _diag_log.install_diagnostic_logging(data_dir=target_dir, debug_log=False)
+                except BaseException as exc:
+                    err_out.append(exc)
+
+            t1 = threading.Thread(target=_worker, args=(d1, barrier, errors))
+            t2 = threading.Thread(target=_worker, args=(d2, barrier, errors))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            assert not errors, f"install_diagnostic_logging raised: {errors}"
+            assert _diag_log._ORIG_SYS_HOOK is not _diag_log._sys_crash_hook
+            assert _diag_log._ORIG_THREAD_HOOK is not _diag_log._thread_crash_hook
+            added = [h for h in pkg_logger.handlers if h not in baseline_handlers]
+            assert len(added) <= 2, f"Leaked handlers during concurrent install: {len(added)}"
+            _diag_log.shutdown_diagnostic_logging()
+            leaked = [h for h in pkg_logger.handlers if h not in baseline_handlers]
+            assert leaked == [], f"Leaked handlers after shutdown: {leaked}"
+    finally:
+        _diag_log.shutdown_diagnostic_logging()
+        sys.excepthook = orig_sys
+        threading.excepthook = orig_thr
+
+
+# ---------------------------------------------------------------------------
+# CONCURRENCY-012 (P1): _GuardedRotatingFileHandler unified lock & closed guard
+# ---------------------------------------------------------------------------
+def test_p41b_concurrency_012_guarded_rotating_handler_unified_lock_and_closed_guard(
+    tmp_path: pathlib.Path,
+) -> None:
+    log_path = tmp_path / "logs" / "bridge.log"
+    gh = _diag_log._GuardedRotatingFileHandler(log_path, level=logging.INFO)
+    assert gh.lock is gh._inner.lock
+    rec = logging.LogRecord(
+        "dualsense_bridge.test", logging.WARNING, __file__, 1, "post-close check", (), None
+    )
+    gh.close()
+    gh.emit(rec)
+    assert gh._inner.stream is None
+    assert not log_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# BUG-010 (P1): read_last_crash handles BOM, rejects NaN/Inf/deep JSON/bad schema_version
+# ---------------------------------------------------------------------------
+def test_p41b_bug_010_read_last_crash_strict_json_bom_depth_and_schema(
+    tmp_path: pathlib.Path,
+) -> None:
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    crash_file = logs_dir / "last_crash.json"
+
+    # 1. Deep nested JSON must return None (NOT raise RecursionError)
+    crash_file.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    assert _diag_log.read_last_crash(data_dir=tmp_path) is None
+
+    crash_file.write_text('{"a":' * 40 + "1" + "}" * 40, encoding="utf-8")
+    assert _diag_log.read_last_crash(data_dir=tmp_path) is None
+
+    # 2. Non-finite JSON constants and overflow float must return None
+    for bad_json in (
+        '{"schema_version": 1, "metric": NaN}',
+        '{"schema_version": 1, "metric": Infinity}',
+        '{"schema_version": 1, "metric": -Infinity}',
+        '{"schema_version": 1, "metric": 1e500}',
+        '{"schema_version": 999, "message": "future"}',
+        '{"schema_version": true, "message": "bool"}',
+    ):
+        crash_file.write_text(bad_json, encoding="utf-8")
+        assert _diag_log.read_last_crash(data_dir=tmp_path) is None, f"Accepted bad: {bad_json}"
+
+    # 3. UTF-8 BOM valid JSON must succeed
+    crash_file.write_bytes(
+        "\ufeff".encode()
+        + json.dumps({"schema_version": 1, "message": "bom ok"}).encode("utf-8")
+    )
+    parsed = _diag_log.read_last_crash(data_dir=tmp_path)
+    assert isinstance(parsed, dict) and parsed["message"] == "bom ok"
+
+
+# ---------------------------------------------------------------------------
+# BUG-055 (P1): Bounded UTF-8 last_crash, Windows rollover retry/share & clean log tail
+# ---------------------------------------------------------------------------
+def test_p41b_bug_055_bounded_cyrillic_crash_rollover_and_clean_log_tail(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Cyrillic traceback must stay <= _MAX_CRASH_BYTES and reload cleanly via read_last_crash
+    huge_cyrillic = "\n".join(f"Строка ошибки {i}: " + ("Ж" * 450) for i in range(45))
+    try:
+        raise RuntimeError(huge_cyrillic)
+    except RuntimeError as exc:
+        _diag_log.record_unhandled_exception(
+            type(exc), exc, exc.__traceback__, data_dir=tmp_path
+        )
+    crash_path = tmp_path / "logs" / "last_crash.json"
+    assert crash_path.exists()
+    assert crash_path.stat().st_size <= _diag_log._MAX_CRASH_BYTES
+    reloaded = _diag_log.read_last_crash(data_dir=tmp_path)
+    assert isinstance(reloaded, dict) and reloaded["exception_type"] == "RuntimeError"
+
+    # 2. read_bounded_log_tail: max_lines=0 returns [], and mid-line seek drops chopped fragment
+    log_path = tmp_path / "logs" / "bridge.log"
+    secret_line = r"D:\AliceSecret\private_notes.txt " + ("X" * 800) + "\n"
+    log_path.write_text(secret_line * 200, encoding="utf-8")
+    assert _diag_log.read_bounded_log_tail(data_dir=tmp_path, max_lines=0) == []
+    assert _diag_log.read_bounded_log_tail(data_dir=tmp_path, max_lines=-5) == []
+    tail = _diag_log.read_bounded_log_tail(data_dir=tmp_path, max_lines=200)
+    assert len(tail) > 0
+    for line in tail:
+        assert "AliceSecret" not in line, f"Chopped seek fragment leaked PII: {line[:80]!r}"
+        assert line.startswith("<path> "), f"Chopped mid-line prefix returned: {line[:60]!r}"
+
+    # 3. Rollover retry on Windows when a transient lock releases quickly
+    roll_dir = tmp_path / "roll"
+    roll_log = roll_dir / "bridge.log"
+    roll_dir.mkdir()
+    roll_log.write_text("A" * (_diag_log.DIAG_LOG_MAX_BYTES + 100), encoding="utf-8")
+    gh = _diag_log._GuardedRotatingFileHandler(roll_log, level=logging.INFO)
+    h_lock = _open_shared_read_handle(roll_log)
+    rel_ev = threading.Event()
+
+    def _release_soon() -> None:
+        rel_ev.wait(timeout=0.04)
+        _close_win32_handle(h_lock)
+
+    releaser = threading.Thread(target=_release_soon, daemon=True)
+    releaser.start()
+    try:
+        rec = logging.LogRecord(
+            "dualsense_bridge.roll", logging.WARNING, __file__, 1, "rollover line", (), None
+        )
+        gh.emit(rec)
+    finally:
+        rel_ev.set()
+        releaser.join(timeout=2.0)
+        gh.close()
+    assert (roll_dir / "bridge.log.1").exists()
+
+
+# ---------------------------------------------------------------------------
+# SEC-027 (P1): _diag_log._has_reparse_ancestor inspects raw components before '..' collapse
+# ---------------------------------------------------------------------------
+def test_p41b_sec_027_has_reparse_ancestor_before_dotdot_collapse(tmp_path: pathlib.Path) -> None:
+    assert sys.platform == "win32"
+    real_dir = tmp_path / "real_target"
+    real_dir.mkdir()
+    (real_dir / "logs").mkdir()
+    junc_path = tmp_path / "junc_dir"
+    prev_cwd = os.getcwd()
+    with _ntfs_junction(junc_path, real_dir):
+        try:
+            os.chdir(tmp_path)
+            rel_dotdot = pathlib.Path("junc_dir") / ".." / "real_target" / "logs"
+            assert _diag_log._has_reparse_ancestor(rel_dotdot) is True
+        finally:
+            os.chdir(prev_cwd)
+
+
+# ---------------------------------------------------------------------------
+# SEC-002 (P0): stage_artifact_commit_atomic checks dest.parent junctions & preserves huge manifest
+# ---------------------------------------------------------------------------
+def test_p41b_sec_002_stage_artifact_commit_parent_junction_and_oversized_manifest(
+    tmp_path: pathlib.Path,
+) -> None:
+    assert sys.platform == "win32"
+    mod_dir = tmp_path / "mod_stage"
+    mod_dir.mkdir()
+    outside = tmp_path / "outside_victim"
+    outside.mkdir()
+    junc_parent = tmp_path / "junc_parent"
+
+    # 1. NTFS junction as dest.parent MUST be rejected before writing outside
+    with _ntfs_junction(junc_parent, outside):
+        with pytest.raises(ValueError):
+            _fs_primitives.stage_artifact_commit_atomic(
+                mod_dir, junc_parent / "escaped.bin", b"ESCAPED_PAYLOAD", {"ver": "1.0"}
+            )
+        assert not (outside / "escaped.bin").exists()
+
+    # 2. Pre-existing oversized stage_manifest.json MUST fail closed and NOT be deleted on failure
+    mod_dir2 = tmp_path / "mod_oversized"
+    mod_dir2.mkdir()
+    mf_path = mod_dir2 / "stage_manifest.json"
+    oversized_bytes = b'{"x":"' + (b"A" * (_fs_primitives.MAX_MANIFEST_BYTES + 200)) + b'"}'
+    mf_path.write_bytes(oversized_bytes)
+    dest_dir_collision = tmp_path / "dest_is_dir"
+    dest_dir_collision.mkdir()
+    with pytest.raises(ValueError, match="Oversized"):
+        _fs_primitives.stage_artifact_commit_atomic(
+            mod_dir2, dest_dir_collision, b"NEW_DATA", {"ver": "2.0"}
+        )
+    assert mf_path.exists()
+    assert mf_path.read_bytes() == oversized_bytes
+
+
+# ---------------------------------------------------------------------------
+# SEC-003 (P0): scrub_url_secrets strips URL query/fragment before extra_secrets & handles IPv6
+# ---------------------------------------------------------------------------
+def test_p41b_sec_003_scrub_url_secrets_order_ipv6_and_percent_variants() -> None:
+    # 1. extra_secrets inserting <redacted> MUST NOT terminate _URL_SECRET_RE early
+    out1 = _fs_primitives.scrub_url_secrets(
+        "https://api.example.com/v1/mod?token=ABC&sig=LEAKED_SIG_999&user=alice_priv#frag_secret",
+        extra_secrets=("?token=ABC",),
+    )
+    assert "LEAKED_SIG_999" not in out1
+    assert "alice_priv" not in out1
+    assert "frag_secret" not in out1
+
+    # 2. Short-before-long extra_secrets MUST NOT leak suffix
+    out2 = _fs_primitives.scrub_url_secrets(
+        "https://ex.com/abcdef?z=TAIL_SECRET",
+        extra_secrets=("ab", "abcdef"),
+    )
+    assert "cdef" not in out2
+    assert "TAIL_SECRET" not in out2
+
+    # 3. IPv6 bracketed hosts MUST strip fragments and query strings
+    out3 = _fs_primitives.scrub_url_secrets("https://[::1]:8080/callback#session_bearer_SECRET999")
+    assert "SECRET999" not in out3
+    out4 = _fs_primitives.scrub_url_secrets("https://[2001:db8::1]:8080/dl?RAWSECRETTOKEN999")
+    assert "RAWSECRETTOKEN999" not in out4
+
+    # 4. Lowercase percent-encoded extra_secrets MUST be redacted
+    out5 = _fs_primitives.scrub_url_secrets(
+        "https://example.com/p/tok%2fsecret_val", extra_secrets=("tok/secret_val",)
+    )
+    assert "secret_val" not in out5
+    assert "tok%2f" not in out5.lower()
+
+
+# ---------------------------------------------------------------------------
+# SEC-028 (P1): read_bounded_json_file & atomic_write_bytes reject ADS & reserved DOS names
+# ---------------------------------------------------------------------------
+def test_p41b_sec_028_reject_ntfs_ads_and_windows_reserved_device_names(
+    tmp_path: pathlib.Path,
+) -> None:
+    assert sys.platform == "win32"
+    host = tmp_path / "host.json"
+    host.write_text('{"ok": true}', encoding="utf-8")
+    ads_path = pathlib.Path(f"{host}:hidden")
+    ads_path.write_text('{"ads": true}', encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        _fs_primitives.read_bounded_json_file(ads_path)
+    with pytest.raises(ValueError):
+        _fs_primitives.atomic_write_bytes(pathlib.Path(f"{host}:out_ads"), b"{}")
+    for reserved in (
+        pathlib.Path("NUL"),
+        tmp_path / "CON.json",
+        tmp_path / "COM1",
+        tmp_path / "LPT1.txt",
+        pathlib.Path(r"\\?\C:\Windows\System32\drivers\etc\hosts"),
+    ):
+        with pytest.raises(ValueError):
+            _fs_primitives.read_bounded_json_file(reserved)
+        with pytest.raises(ValueError):
+            _fs_primitives.atomic_write_bytes(reserved, b"{}")
+
+
+# ---------------------------------------------------------------------------
+# SEC-004 (P0): _scrub_pii_text does not glue tokens across ANSI/control/BOM/NUL chars
+# ---------------------------------------------------------------------------
+def test_p41b_sec_004_ansi_ctrl_bom_nul_do_not_glue_tokens() -> None:
+    samples = [
+        ("error\x1b[31mD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
+        ("error\x00/Users/alice/secret.txt", "alice"),
+        ("error\x0b/home/alice/.ssh/id_rsa", "alice"),
+        ("at\ufeffD:\\AlicePrivate\\wallet\\keys.txt", "AlicePrivate"),
+        ("got\u2028Bearer super_secret_jwt_123", "super_secret_jwt_123"),
+        ("got\x0cAuthorization: Bearer tok_secret_999", "tok_secret_999"),
+    ]
+    for raw, secret in samples:
+        cleaned = _scrub.scrub_pii_text(raw)
+        assert secret not in cleaned, f"{secret!r} leaked in {cleaned!r} from {raw!r}"
+
+
+# ---------------------------------------------------------------------------
+# SEC-005 (P0): Double-escaped Win32 paths, Cookie headers, multi-param Auth, URL ';', s/n & CGNAT
+# ---------------------------------------------------------------------------
+def test_p41b_sec_005_extended_paths_cookies_url_subdelims_serials_and_ips() -> None:
+    cases = [
+        (r"'\\\\?\\UNC\\srv\\private\\alice.txt'", ("alice.txt", "private")),
+        (
+            r"'\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\Alice\\secret.txt'",
+            ("Alice", "secret.txt"),
+        ),
+        (
+            "Cookie: theme=dark; session_id=SUPERSECRET999; csrf=XYZ789",
+            ("SUPERSECRET999", "XYZ789"),
+        ),
+        ("Set-Cookie: sid=TOK_COOKIE_123; Path=/; HttpOnly", ("TOK_COOKIE_123",)),
+        (
+            "Authorization: CustomScheme key1=AAA, key2=SECRET_PARAM_888",
+            ("SECRET_PARAM_888",),
+        ),
+        ("https://alice:pa;ssword99@example.com/api", ("pa;ssword99", "alice:")),
+        ("https://bob:p,ass88@example.com/api", ("p,ass88", "bob:")),
+        ("privateKey=SUPER_PRIV_KEY_99", ("SUPER_PRIV_KEY_99",)),
+        ("serial#F123456789ABCDEF", ("F123456789ABCDEF",)),
+        ("serial # F123456789ABCDEF", ("F123456789ABCDEF",)),
+        ("s/n: F123456789ABCDEF", ("F123456789ABCDEF",)),
+        ("sn=F123456789ABCDEF", ("F123456789ABCDEF",)),
+        ("Peer 100.64.12.34:6969", ("100.64.12.34",)),
+        ("Peer 198.51.100.77:443", ("198.51.100.77",)),
+    ]
+    for raw, secrets in cases:
+        cleaned = _scrub.scrub_pii_text(raw)
+        for sec in secrets:
+            assert sec not in cleaned, f"{sec!r} leaked in {cleaned!r} from {raw!r}"
+
+    # Loopback & version strings MUST stay preserved
+    preserved = "http://127.0.0.1:8765 0.0.0.0 v0.9.8.1 1.2.3.4 drv 18.25.35.984"
+    assert _scrub.scrub_pii_text(preserved) == preserved
+
+
+# ---------------------------------------------------------------------------
+# PERF-002 (P1): Diamond DAG global node budget, deque, NaN/Inf, secret-named objects
+# ---------------------------------------------------------------------------
+def test_p41b_perf_002_diamond_dag_budget_deque_nan_and_secret_objects() -> None:
+    node: Any = {"leaf": "clean_value"}
+    for _ in range(14):
+        node = {"l": node, "r": node}
+    t0 = time.perf_counter()
+    scrubbed_dag = _scrub.scrub_diag_value(node)
+    elapsed_s = time.perf_counter() - t0
+    assert elapsed_s < 0.25, f"Diamond DAG blowup: {elapsed_s:.3f}s"
+    assert json.dumps(scrubbed_dag, allow_nan=False)
+
+    class _MySecretHolder:
+        def __repr__(self) -> str:
+            return "RAW_SECRET_PAYLOAD_999"
+
+    payload = {
+        "dq": collections.deque([r"C:\Users\Alice\secret.txt"]),
+        "bad_nan": float("nan"),
+        "bad_inf": float("inf"),
+        "holder": _MySecretHolder(),
+    }
+    res = _scrub.scrub_diag_value(payload)
+    assert isinstance(res["dq"], list)
+    assert "Alice" not in json.dumps(res, allow_nan=False)
+    assert res["bad_nan"] is None and res["bad_inf"] is None
+    assert res["holder"] == "[REDACTED]"
+
+
+# ---------------------------------------------------------------------------
+# SEC-006 (P0): build_doctor_export_bundle & DiagnosticItem scrub nested private_key & identity
+# ---------------------------------------------------------------------------
+def test_p41b_sec_006_doctor_export_and_item_details_redact_nested_keys() -> None:
+    report = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3241,
+        items=(
+            DiagnosticItem(
+                code="TEST_ITEM",
+                title="Test",
+                level="ok",
+                summary="Summary",
+                details={
+                    "username": "alice_item_user",
+                    "hostname": "corp-item-host",
+                    "endpoint_id": "ep-item-999",
+                    "instance_id": "inst-item-888",
+                    "safe_flag": True,
+                },
+            ),
+        ),
+    )
+    meta = {
+        "ssh_private_key": {"pem": "MIIE_SUPER_SECRET_KEY"},
+        "nested": {"privatekey": {"raw": "NESTED_PRIV_VAL"}},
+        "account_username": "alice_real_login",
+        "remote_hostname": "corp-workstation-42",
+        "audio_endpoint_id": "raw-endpoint-xyz",
+        "pnp_instance_id": "raw-pnp-999",
+        "controller_model": "DualSense",
+    }
+    bundle = report_export.build_doctor_export_bundle(
+        report, app_version="0.8.2", os_build=22631, device_meta=meta
+    )
+    dumped = json.dumps(bundle, ensure_ascii=False, allow_nan=False)
+    for leaked in (
+        "MIIE_SUPER_SECRET_KEY",
+        "NESTED_PRIV_VAL",
+        "alice_real_login",
+        "corp-workstation-42",
+        "raw-endpoint-xyz",
+        "raw-pnp-999",
+        "alice_item_user",
+        "corp-item-host",
+        "ep-item-999",
+        "inst-item-888",
+    ):
+        assert leaked not in dumped, f"{leaked!r} leaked in doctor export bundle"
+    assert bundle["json"]["device_meta"]["ssh_private_key"] == "<redacted>"
+    assert bundle["json"]["device_meta"]["nested"]["privatekey"] == "<redacted>"
+    assert bundle["json"]["device_meta"]["controller_model"] == "DualSense"

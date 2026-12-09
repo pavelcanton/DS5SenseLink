@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import math
 import pathlib
 import time
@@ -63,9 +64,15 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
     "serial",
     "apikey",
     "api_key",
+    "private_key",
+    "privatekey",
     "authorization",
     "credential",
     "cookie",
+    "username",
+    "hostname",
+    "endpoint_id",
+    "instance_id",
     "mac_addr",
     "_mac",
     "mac_",
@@ -109,21 +116,35 @@ def _sanitize_meta_value(
     key: str | None = None,
     _depth: int = 0,
     _seen: frozenset[int] = frozenset(),
+    _budget: list[int] | None = None,
 ) -> object:
-    if _depth >= _MAX_SCRUB_DEPTH or _is_secret_holder(value):
+    budget = [2048] if _budget is None else _budget
+    if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_holder(value):
         return "<redacted>"
-    if isinstance(value, (Mapping, list, tuple, set, frozenset)):
+    if key is not None and _is_sensitive_meta_key(key.strip().lower().replace("-", "_")):
+        return "<redacted>"
+    if isinstance(value, (Mapping, list, tuple, set, frozenset, collections.deque)):
         obj_id = id(value)
         if obj_id in _seen:
             return "<redacted>"
+        budget[0] -= 1
         next_seen = _seen | {obj_id}
         if isinstance(value, Mapping):
-            return _sanitize_device_meta(value, _depth=_depth + 1, _seen=next_seen)
-        items = [
-            _sanitize_meta_value(item, key=key, _depth=_depth + 1, _seen=next_seen)
-            for item in value
-        ]
+            return _sanitize_device_meta(
+                value, _depth=_depth + 1, _seen=next_seen, _budget=budget
+            )
+        items: list[object] = []
+        for item in value:
+            if budget[0] <= 0:
+                items.append("<redacted>")
+                break
+            items.append(
+                _sanitize_meta_value(
+                    item, key=key, _depth=_depth + 1, _seen=next_seen, _budget=budget
+                )
+            )
         return sorted(items, key=str) if isinstance(value, (set, frozenset)) else items
+    budget[0] -= 1
     return _sanitize_scalar_meta_value(value, key=key)
 
 
@@ -132,12 +153,16 @@ def _sanitize_device_meta(
     *,
     _depth: int = 0,
     _seen: frozenset[int] = frozenset(),
+    _budget: list[int] | None = None,
 ) -> dict[str, object]:
-    if not device_meta or _depth >= _MAX_SCRUB_DEPTH:
+    budget = [2048] if _budget is None else _budget
+    if not device_meta or _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0:
         return {}
     next_seen = _seen | {id(device_meta)}
     cleaned: dict[str, object] = {}
     for raw_key, raw_val in device_meta.items():
+        if budget[0] <= 0:
+            break
         raw_str = str(raw_key)
         raw_norm = raw_str.strip().lower().replace("-", "_")
         key = _scrub_pii_text(raw_str).strip()
@@ -146,9 +171,10 @@ def _sanitize_device_meta(
         norm = key.lower().replace("-", "_")
         if _is_sensitive_meta_key(raw_norm) or _is_sensitive_meta_key(norm):
             cleaned[key] = "<redacted>"
+            budget[0] -= 1
         else:
             cleaned[key] = _sanitize_meta_value(
-                raw_val, key=raw_str, _depth=_depth + 1, _seen=next_seen
+                raw_val, key=raw_str, _depth=_depth + 1, _seen=next_seen, _budget=budget
             )
     return cleaned
 
