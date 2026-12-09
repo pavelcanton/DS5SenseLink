@@ -64,7 +64,7 @@ class DiagnosticReport:
             "warning_count": self.warning_count,
             "items": [
                 {
-                    "code": i.code,
+                    "code": _scrub_pii_text(i.code),
                     "title": _scrub_pii_text(i.title),
                     "level": i.level,
                     "summary": _scrub_pii_text(i.summary),

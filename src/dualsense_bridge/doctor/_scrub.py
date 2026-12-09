@@ -34,8 +34,14 @@ _QUOTED_PATH_PREFIX = (
     r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/])"
     r")"
 )
+_ESCAPED_QUOTED_PATH_DQ_RE = re.compile(
+    r'(?<!\\)\\"(?:'
+    + _QUOTED_PATH_PREFIX
+    + r'(?:\\[^"\r\n]|[^"\\\r\n])*|%[A-Za-z_][A-Za-z0-9_()]*%)\\"',
+    re.IGNORECASE,
+)
 _QUOTED_PATH_DQ_RE = re.compile(
-    r'"(?:' + _QUOTED_PATH_PREFIX + r'[^\r\n"]+|%[A-Za-z_][A-Za-z0-9_()]*%)"',
+    r'(?<!\\)"(?:' + _QUOTED_PATH_PREFIX + r'[^\r\n"]+|%[A-Za-z_][A-Za-z0-9_()]*%)"',
     re.IGNORECASE,
 )
 _QUOTED_PATH_SQ_RE = re.compile(
@@ -130,35 +136,11 @@ _DOT_MAC_RE = re.compile(
     r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
 _URL_CREDS_RE = re.compile(
-    r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#"'>)}\]]+)@"""
+    r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
+    r"""((?:[^\s/?#"'>)}\]]|'(?=[A-Za-z0-9_!$&()*+.:;=%-]))+)@"""
 )
-_EDQ_VAL = (
-    r"""\\"(?P<edqval>(?:\\\\\\\\|\\\\\\"|\\\\[^\\\r\n]|\\[^"\\\r\n]|[^\\\r\n])*)\\\""""
-    r"""|\\"(?P<edqval_u>[^\r\n]+)"""
-)
-_JSON_QUOTED_VAL = (
-    rf"""(?:{_EDQ_VAL}"""
-    r"""|"(?P<dqval>(?:\\.|[^"\\\r\n])*)"|"(?P<dqval_u>[^\r\n]+)"""
-    r"""|'(?P<sqval>(?:\\.|[^'\\\r\n])*)'|'(?P<sqval_u>[^\r\n]+)"""
-    r"""|(?P<uqval>[^\s,;)"'&}]+))"""
-)
-_KV_Q_END = r"(?:[,;&)}\]\r\n]|$|[ \t]+(?:[A-Za-z0-9_-]+[ \t]*[:=#]|[,;&)}\]\r\n]|$))"
-_UNQUOTED_KV_VAL = (
-    rf"""(?:{_EDQ_VAL}"""
-    rf"""|"(?P<dqval>(?:\\[^"\r\n]|\\"(?!{_KV_Q_END})|[^"\\\r\n])*\\?)" """.rstrip()
-    + r"""|"(?P<dqval_u>[^\r\n]+)"""
-    rf"""|'(?P<sqval>(?:\\[^'\r\n]|\\'(?!{_KV_Q_END})|[^'\\\r\n])*\\?)'"""
-    r"""|'(?P<sqval_u>[^\r\n]+)"""
-    r"""|(?P<uqval>[^\s,;)"'&}]+))"""
-)
-_AUTH_HEADER_QUOTED_RE = re.compile(
-    r"""(?P<prefix>(?P<kq>\\?"|')(?:Proxy-)?Authorization(?P=kq)\s*[:=]\s*)"""
-    + _JSON_QUOTED_VAL,
-    re.IGNORECASE,
-)
-_COOKIE_HEADER_QUOTED_RE = re.compile(
-    r"""(?P<prefix>(?P<kq>\\?"|')(?:Set-)?Cookie(?P=kq)\s*[:=]\s*)"""
-    + _JSON_QUOTED_VAL,
+_QUOTED_HEADER_PREFIX_RE = re.compile(
+    r"""(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)\s*[:=]\s*""",
     re.IGNORECASE,
 )
 _RAW_HEADER_PREFIX_RE = re.compile(
@@ -170,32 +152,27 @@ _KNOWN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
     r"(?![A-Za-z0-9_-])"
 )
-_SHORT_SERIAL_QUOTED_RE = re.compile(
-    r"""(?P<prefix>(?P<kq>\\?"|')(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"""
-    r"""(?P=kq)\s*[:=#]\s*)"""
-    + _JSON_QUOTED_VAL,
+_KV_KEY_PAT = (
+    r"[A-Za-z0-9_-]*(?:serial|api[_-]?key|token|password|passwd|secret"
+    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*"
+)
+_KV_PREFIX_RE = re.compile(
+    rf"""(?:(?P<kq>\\?"|')(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)(?P=kq)\s*[:=#]\s*"""
+    rf"""|{_KV_KEY_PAT}(?P=kq)\s*[:=]\s*)"""
+    rf"""|(?<![A-Za-z0-9_-])(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)(?!["']|\\")\s*[:=#]\s*"""
+    rf"""|{_KV_KEY_PAT}(?!["']|\\")\s*[:=]\s*))""",
     re.IGNORECASE,
 )
-_SHORT_SERIAL_RE = re.compile(
-    r"""(?P<prefix>(?<![A-Za-z0-9_-])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"""
-    r"""(?!["']|\\")\s*[:=#]\s*)"""
-    + _UNQUOTED_KV_VAL,
-    re.IGNORECASE,
+_UQ_VAL_RE = re.compile(r"""[^\s,;)"'&}]+""")
+_NEXT_JSON_KEY_RE = re.compile(r"""^[ \t]*,[ \t]*"[^"\r\n]{1,64}"[ \t]*:""")
+_NEXT_QUOTED_KV_RE = re.compile(
+    r"""^(?:[ \t]+|[ \t]*[,;&)}\]][ \t({]*)[A-Za-z0-9_-]{1,64}[ \t]*[:=#][ \t]*["']"""
 )
-_KV_SECRET_QUOTED_RE = re.compile(
-    r"""(?P<prefix>(?P<kq>\\?"|')[A-Za-z0-9_-]*(?:"""
-    r"""serial|api[_-]?key|token|password|passwd|secret|private[_-]?key|privatekey"""
-    r"""|cookie|credential)[A-Za-z0-9_-]*(?P=kq)\s*[:=]\s*)"""
-    + _JSON_QUOTED_VAL,
-    re.IGNORECASE,
+_TRAILING_ESC_EOL_RE = re.compile(
+    r"""^[ \t]*(?:$|[\r\n}\]]|[ \t]+[A-Za-z0-9_-]{1,64}[ \t]*[:=#])"""
 )
-_KV_SECRET_RE = re.compile(
-    r"""(?P<prefix>(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:"""
-    r"""serial|api[_-]?key|token|password|passwd|secret|private[_-]?key|privatekey"""
-    r"""|cookie|credential)[A-Za-z0-9_-]*(?!["']|\\")\s*[:=]\s*)"""
-    + _UNQUOTED_KV_VAL,
-    re.IGNORECASE,
-)
+_EDQ_NEXT_JSON_RE = re.compile(r"""^[ \t]*(?:,[ \t]*\\"(?![\\])|[}\]][ \t]*")""")
+_EDQ_EOL_RE = re.compile(r"""^[ \t]*(?:$|[\r\n,}\]])""")
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
     {"n/a", "none", "<redacted>", "[redacted]", "redacted"}
 )
@@ -338,28 +315,86 @@ def _scrub_home_dir(text: str) -> str:
     return cleaned
 
 
-def _scrub_auth_header_repl(match: re.Match[str]) -> str:
-    prefix = match.group("prefix")
-    groups = match.groupdict()
-    edqval = groups.get("edqval") if groups.get("edqval") is not None else groups.get("edqval_u")
-    if edqval is not None:
-        if edqval == "" or edqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
-            return match.group(0)
-        return f'{prefix}\\"[REDACTED]\\"'
-    dqval = groups.get("dqval") if groups.get("dqval") is not None else groups.get("dqval_u")
-    if dqval is not None:
-        if dqval == "" or dqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
-            return match.group(0)
-        return f'{prefix}"[REDACTED]"'
-    sqval = groups.get("sqval") if groups.get("sqval") is not None else groups.get("sqval_u")
-    if sqval is not None:
-        if sqval == "" or sqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
-            return match.group(0)
-        return f"{prefix}'[REDACTED]'"
-    uqval = groups.get("uqval")
-    if uqval is not None and uqval.strip().lower() in _KV_SAFE_PLACEHOLDERS:
-        return match.group(0)
-    return f"{prefix}[REDACTED]"
+def _scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
+    i, n, bs, fallback = start + 2, len(text), 0, -1
+    while i < n and text[i] not in ("\r", "\n"):
+        ch = text[i]
+        if ch == "\\":
+            bs += 1
+            i += 1
+            continue
+        if ch == '"':
+            if bs == 0:
+                return i, text[start + 2 : i], '\\"', '\\"'
+            if bs % 4 == 1:
+                return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
+            if bs % 4 == 3:
+                tail = text[i + 1 : i + 96]
+                if _EDQ_NEXT_JSON_RE.match(tail):
+                    return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
+                if _EDQ_EOL_RE.match(tail):
+                    fallback = i + 1
+        bs = 0
+        i += 1
+    end_pos = fallback if fallback != -1 else i
+    inner_end = max(start + 2, end_pos - 2) if fallback != -1 else end_pos
+    return end_pos, text[start + 2 : inner_end], '\\"', '\\"'
+
+
+def _scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
+    q = text[start]
+    i, n, bs, fallback = start + 1, len(text), 0, -1
+    while i < n and text[i] not in ("\r", "\n"):
+        ch = text[i]
+        if ch == "\\":
+            bs += 1
+            i += 1
+            continue
+        if ch == q:
+            if bs % 2 == 0:
+                return i + 1, text[start + 1 : i], q, q
+            tail = text[i + 1 : i + 96]
+            nq = _NEXT_QUOTED_KV_RE.match(tail)
+            if (q == '"' and _NEXT_JSON_KEY_RE.match(tail)) or (
+                nq is not None and tail[nq.end() - 1] == q
+            ):
+                return i + 1, text[start + 1 : i], q, q
+            if _TRAILING_ESC_EOL_RE.match(tail):
+                fallback = i + 1
+        bs = 0
+        i += 1
+    end_pos = fallback if fallback != -1 else i
+    inner_end = max(start + 1, end_pos - 1) if fallback != -1 else end_pos
+    return end_pos, text[start + 1 : inner_end], q, q
+
+
+def _scrub_prefix_values(text: str, prefix_re: re.Pattern[str]) -> str:
+    out: list[str] = []
+    cursor, n = 0, len(text)
+    while cursor < n:
+        m = prefix_re.search(text, cursor)
+        if m is None:
+            out.append(text[cursor:])
+            break
+        val_start = m.end()
+        if text.startswith('\\"', val_start):
+            end_pos, inner, w_open, w_close = _scan_edq_val(text, val_start)
+        elif val_start < n and text[val_start] in ('"', "'"):
+            end_pos, inner, w_open, w_close = _scan_quoted_val(text, val_start)
+        else:
+            um = _UQ_VAL_RE.match(text, val_start)
+            if um is None:
+                out.append(text[cursor:val_start])
+                cursor = val_start
+                continue
+            end_pos, inner, w_open, w_close = um.end(), um.group(0), "", ""
+        out.append(text[cursor:val_start])
+        if (w_open and inner == "") or inner.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+            out.append(text[val_start:end_pos])
+        else:
+            out.append(f"{w_open}[REDACTED]{w_close}")
+        cursor = end_pos
+    return "".join(out)
 
 
 _STRUCT_OPEN_CHARS: frozenset[str] = frozenset(":,[({=")
@@ -433,10 +468,6 @@ def _scrub_raw_http_headers(text: str) -> str:
         out.append(raw_val if raw_val.strip().lower() in _KV_SAFE_PLACEHOLDERS else "[REDACTED]")
         cursor = end_pos
     return "".join(out)
-
-
-def _scrub_kv_secret_repl(match: re.Match[str]) -> str:
-    return _scrub_auth_header_repl(match)
 
 
 def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
@@ -567,6 +598,13 @@ _TOKEN_PREFIXES: frozenset[str] = frozenset(
 _LEFT_TOK_RE = re.compile(r"[A-Za-z0-9_/-]+$")
 _RIGHT_TOK_RE = re.compile(r"^[A-Za-z0-9_-]+")
 _BEARER_VAL_CTX_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"'\}]+$", re.IGNORECASE)
+_KV_VAL_CTX_RE = re.compile(
+    rf"(?:^|[^A-Za-z0-9_-])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn|{_KV_KEY_PAT})"
+    r"(?:[\"'])?\s*[:=#]\s*[^\s,;)\"'&}]+$",
+    re.IGNORECASE,
+)
+_NEXT_KV_START_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*[ \t]*[:=]")
+_WS_ASCII_RE = re.compile(r"[ \t\r\n]")
 _SPLIT_KNOWN_TOK_RE = re.compile(r"^(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]+$")
 _KNOWN_TOK_STARTS: tuple[str, ...] = (
     "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-"
@@ -577,28 +615,32 @@ def _has_kw_token(tok: str) -> bool:
     return tok in _SPLIT_KW_NAMES or any(kw in tok for kw in _SPLIT_KW_NAMES if len(kw) >= 4)
 
 
-def _is_inside_url_userinfo(text: str, start: int, end: int) -> bool:
-    win = _OBF_STRIP_RE.sub("", text[max(0, start - 128) : start])
-    s_idx = win.rfind("://")
-    if s_idx == -1 or any(c.isspace() for c in win[s_idx:]):
+def _is_inside_url_userinfo(before_tail: str, text: str, end: int) -> bool:
+    s_idx = before_tail.rfind("://")
+    if s_idx == -1 or _WS_ASCII_RE.search(before_tail[s_idx:]) is not None:
         return False
-    after = _OBF_STRIP_RE.sub("", text[end : end + 128])
+    lim = min(len(text), end + 4096)
+    ws_m = _WS_ASCII_RE.search(text, end, lim)
+    chunk = text[end : ws_m.start() if ws_m is not None else lim]
+    after = _OBF_STRIP_RE.sub("", chunk)
     at_idx = after.find("@")
-    return at_idx != -1 and not any(c.isspace() for c in after[:at_idx])
+    if at_idx == -1:
+        return False
+    return not any(c in after[:at_idx] for c in ("/", "?", "#"))
 
 
-def _is_split_keyword_boundary(text: str, start: int, end: int) -> bool:
-    before_clean = _OBF_STRIP_RE.sub("", text[max(0, start - 128) : start])
-    after_clean = _OBF_STRIP_RE.sub("", text[end : end + 128])
+def _is_split_keyword_boundary(before_tail: str, after_clean: str) -> bool:
     if after_clean.startswith((":\\", ":/")) and re.search(
-        r"(?:^|[^A-Za-z0-9_])[A-Za-z]$", before_clean
+        r"(?:^|[^A-Za-z0-9_])[A-Za-z]$", before_tail
     ):
         return True
-    if _BEARER_VAL_CTX_RE.search(before_clean) and after_clean[:1] not in (
-        "", " ", "\t", "\r", "\n"
-    ):
-        return True
-    lm = _LEFT_TOK_RE.search(before_clean)
+    first_after = after_clean[:1]
+    if first_after and first_after not in (" ", "\t", "\r", "\n", ",", ";", ")", '"', "'", "}"):
+        if _BEARER_VAL_CTX_RE.search(before_tail) and not _NEXT_KV_START_RE.match(after_clean):
+            return True
+        if _KV_VAL_CTX_RE.search(before_tail) and not _NEXT_KV_START_RE.match(after_clean):
+            return True
+    lm = _LEFT_TOK_RE.search(before_tail)
     rm = _RIGHT_TOK_RE.match(after_clean)
     if lm is None or rm is None:
         return False
@@ -619,16 +661,19 @@ def _is_split_keyword_boundary(text: str, start: int, end: int) -> bool:
     return tail[:1] in (":", "=", "#", '"', "'")
 
 
-def _replace_escape_or_zw_span(text: str, match: re.Match[str]) -> str:
-    start, end = match.start(), match.end()
-    if start == 0 or end == len(text) or text[start - 1].isspace() or text[end].isspace():
+def _replace_obf_span(before_tail: str, text: str, start: int, end: int) -> str:
+    if start == 0 or end == len(text) or not before_tail:
         return ""
-    prev_ch, next_ch = text[start - 1], text[end]
+    prev_ch, next_ch = before_tail[-1], text[end]
+    if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
+        return ""
     if prev_ch in "\\/" or next_ch == "@":
         return ""
     after_clean = _OBF_STRIP_RE.sub("", text[end : end + 128])
     after_low = after_clean.lower()
-    if next_ch in "\\/" and not after_low.startswith(("\\\\", "//", "/users/", "/home/", "/mnt/")):
+    if next_ch in "\\/" and (
+        prev_ch == ":" or not after_low.startswith(("\\\\", "//", "/users/", "/home/", "/mnt/"))
+    ):
         return ""
     if prev_ch in ('"', "'") and re.match(
         r"^[A-Za-z0-9_/-]+" + re.escape(prev_ch) + r"\s*[:=#]", after_clean
@@ -636,46 +681,48 @@ def _replace_escape_or_zw_span(text: str, match: re.Match[str]) -> str:
         return ""
     if next_ch in ('"', "'") and after_clean[1:].lstrip(" \t").startswith((":", "=", "#")):
         return ""
-    if _is_inside_url_userinfo(text, start, end) or _is_split_keyword_boundary(text, start, end):
+    if _is_inside_url_userinfo(before_tail, text, end) or _is_split_keyword_boundary(
+        before_tail, after_clean
+    ):
         return ""
     return " "
 
 
 def _strip_ansi_and_ctrl(text: str) -> str:
-    """Normalize ANSI/C1/ZW/BiDi escapes and control chars without gluing or splitting tokens."""
+    """Incrementally normalize ANSI/C1/ZW/BiDi/control spans left-to-right."""
     if text.isascii() and text.isprintable():
         return text
-    cleaned = text
-    if _ESCAPE_OR_ZW_RE.search(cleaned) is not None:
-        src = cleaned
-        cleaned = _ESCAPE_OR_ZW_RE.sub(lambda m: _replace_escape_or_zw_span(src, m), src)
-    if _CTRL_SPACE_RE.search(cleaned) is not None:
-        src2 = cleaned
-
-        def _ctrl_repl(m: re.Match[str]) -> str:
-            s, e = m.start(), m.end()
-            if s == 0 or e == len(src2) or src2[s - 1].isspace() or src2[e].isspace():
-                return ""
-            if _is_inside_url_userinfo(src2, s, e) or _is_split_keyword_boundary(src2, s, e):
-                return ""
-            return " "
-
-        cleaned = _CTRL_SPACE_RE.sub(_ctrl_repl, src2)
-    return cleaned
+    if _OBF_STRIP_RE.search(text) is None:
+        return text
+    parts: list[str] = []
+    tail, cursor = "", 0
+    for m in _OBF_STRIP_RE.finditer(text):
+        seg = text[cursor : m.start()]
+        if seg:
+            parts.append(seg)
+            tail = (tail + seg)[-4096:]
+        rep = _replace_obf_span(tail, text, m.start(), m.end())
+        if rep:
+            parts.append(rep)
+            tail = (tail + rep)[-4096:]
+        cursor = m.end()
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
     if "://" in cleaned and "@" in cleaned:
         cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
-        cleaned = _AUTH_HEADER_QUOTED_RE.sub(_scrub_auth_header_repl, cleaned)
-        cleaned = _COOKIE_HEADER_QUOTED_RE.sub(_scrub_auth_header_repl, cleaned)
-        cleaned = _SHORT_SERIAL_QUOTED_RE.sub(_scrub_kv_secret_repl, cleaned)
-        cleaned = _KV_SECRET_QUOTED_RE.sub(_scrub_kv_secret_repl, cleaned)
-        cleaned = _SHORT_SERIAL_RE.sub(_scrub_kv_secret_repl, cleaned)
+        cleaned = _scrub_prefix_values(cleaned, _QUOTED_HEADER_PREFIX_RE)
+        cleaned = _scrub_raw_http_headers(cleaned)
+        cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE)
     if "{" in cleaned:
         cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
     if '"' in cleaned:
+        if '\\"' in cleaned:
+            cleaned = _ESCAPED_QUOTED_PATH_DQ_RE.sub('\\"<path>\\"', cleaned)
         cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', cleaned)
     if "'" in cleaned:
         cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
@@ -705,20 +752,10 @@ def _scrub_secrets_and_net(cleaned: str) -> str:
         cleaned = _INLINE_MAC_RE.sub("<mac>", cleaned)
     if "." in cleaned:
         cleaned = _DOT_MAC_RE.sub("<mac>", cleaned)
-    if ":" in cleaned or "=" in cleaned:
-        cleaned = _AUTH_HEADER_QUOTED_RE.sub(_scrub_auth_header_repl, cleaned)
-        cleaned = _COOKIE_HEADER_QUOTED_RE.sub(_scrub_auth_header_repl, cleaned)
-        cleaned = _scrub_raw_http_headers(cleaned)
     if " " in cleaned or "\t" in cleaned:
         cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
     if "_" in cleaned or "-" in cleaned:
         cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
-    if ":" in cleaned or "=" in cleaned or "#" in cleaned:
-        cleaned = _SHORT_SERIAL_QUOTED_RE.sub(_scrub_kv_secret_repl, cleaned)
-        cleaned = _SHORT_SERIAL_RE.sub(_scrub_kv_secret_repl, cleaned)
-    if ":" in cleaned or "=" in cleaned:
-        cleaned = _KV_SECRET_QUOTED_RE.sub(_scrub_kv_secret_repl, cleaned)
-        cleaned = _KV_SECRET_RE.sub(_scrub_kv_secret_repl, cleaned)
     if "." in cleaned:
         cleaned = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, cleaned)
     return _scrub_active_env_tokens(cleaned)

@@ -907,3 +907,88 @@ def test_p41b_r6_url_controls_and_markdown_export_integrity() -> None:
     assert "synth_sup_ck" not in json.dumps(sup, allow_nan=False)
     assert "- **cookie:** `<redacted>`" in str(sup["doctor"]["markdown"])
 
+
+# ---------------------------------------------------------------------------
+# Round 7 regressions: linear quote scanner, incremental obf, multi-URL & pass/pwd meta
+# ---------------------------------------------------------------------------
+def test_p41b_r7_scanner_incremental_obf_multi_url_and_meta() -> None:
+    pii_cases = [
+        ('secret="{\\"id\\":\\"1\\",\\"val\\":\\"synth_jv_999\\"}"', ("synth_jv_999",)),
+        ('token="[\\"first\\",\\"second_s_999\\"]"', ("second_s_999",)),
+        ('password="my \\"quoted\\", synth_tail_999"', ("synth_tail_999",)),
+        ('secret="a=1; b=\\"x\\\\y\\"; sid=synth_bs_5"', ("synth_bs_5",)),
+        ('api_key=\'fn(\\"x\\") synth_paren_999\'', ("synth_paren_999",)),
+        ('api_key="foo\\" user=alice_s_999"', ("alice_s_999",)),
+        ('api_key="foo; \\\\bar\\\\baz\\"; tail_s_999"', ("tail_s_999",)),
+        ('password=\'my \\"k:v\\" synth_kv_999\'', ("synth_kv_999",)),
+        (
+            json.dumps({"log": '{"api_key": "synth_f1\\", "token": "synth_s2_777"}'}),
+            ("synth_f1", "synth_s2_777"),
+        ),
+        ("https://user:p;a,s's@example.com/x", ("p;a,s's",)),
+        ("/Users/\x00alice/secret.txt", ("alice", "secret.txt")),
+        ("D:\\\x00\\AlicePriv\\wallet\\keys.txt", ("AlicePriv",)),
+        ('"\x00Cookie": "sid=synth_nc_999"', ("synth_nc_999",)),
+        ('"\x00Authorization": "Basic synth_na_999"', ("synth_na_999",)),
+        ("s\x00/n: synth_nsn_999", ("synth_nsn_999",)),
+        ("alice.priv\x00@corp.example.com", ("alice.priv",)),
+        ("Bearer " + ("A" * 160) + "\x1b[0msynth_jwt_999", ("synth_jwt_999", "AAAA")),
+        ("error\x1b[31mD\x1b[0m:\\AlicePriv\\k.txt", ("AlicePriv",)),
+        ("error\x1b[31m/U\x1b[0msers/Alice/s.txt", ("Alice",)),
+        ("error\x1b[31m/ho\x1b[0mme/alice/.ssh/id_rsa", ("alice",)),
+        ("err\x1b[31mBearer\x1b[0m tok_m_\x1b[31mtail999", ("tok_m", "tail999")),
+        ("err\x1b[31mg\x1b[0mhp_AbCdEfGhIjKlMnOpQrSt", ("AbCdEfGhIjKl",)),
+        ("err\x1b[31msk\x1b[0m-proj-SynthKey1234567890", ("SynthKey",)),
+        ("api_key=tok_s_\x1b[31mtail999", ("tok_s", "tail999")),
+        ("password=pw_s_\u200btail888", ("pw_s", "tail888")),
+    ]
+    for raw, bads in pii_cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r}"
+    j_path = _scrub.scrub_pii_text(
+        json.dumps({"msg": 'Open "C:\\Users\\Alice\\f.txt" ok', "ok": True})
+    )
+    assert "Alice" not in j_path and json.loads(j_path)["ok"] is True
+    j_auth = _scrub.scrub_pii_text(
+        json.dumps({"err": 'Authorization: Custom path="C:\\Users\\Alice", sig=s_lk', "ok": True})
+    )
+    assert "s_lk" not in j_auth and "Alice" not in j_auth and json.loads(j_auth)["ok"] is True
+    for raw_u, bad in (
+        (
+            "https://a.ex/long_path_1234567890123456\u2028https://u:pw_l99@localhost:8080/y?k=q",
+            "pw_l99",
+        ),
+        ("https://a.ex/x\x0bhttps://b.ex/y\x0b#frag_777", "frag_777"),
+        ("https://a.ex/x\x0bhttps://b.ex/y\x0b&k=q_777", "q_777"),
+        ("https://example.com\x0b/dl?raw888#f888", "raw888"),
+        ("https://example.com/a\x0bb#frag_vt99", "frag_vt99"),
+        ("https://example.com/a\x0bb?raw_vt99", "raw_vt99"),
+    ):
+        assert bad not in _fs_primitives.scrub_url_secrets(raw_u)
+
+    class _SecKey:
+        def get_secret_value(self) -> str:
+            return "raw_seckey_999"
+
+        def __str__(self) -> str:
+            return "raw_seckey_999"
+
+    rep = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3240,
+        items=(
+            DiagnosticItem(code="C:\\Users\\AliceCode\\x", title="ok", level="ok", summary="ok"),
+        ),
+    )
+    bundle = report_export.build_doctor_export_bundle(
+        rep,
+        app_version="0.8.2",
+        os_build=22631,
+        device_meta={"pass": {"raw": "np_999"}, "pwd": [{"x": "npwd_888"}], _SecKey(): "v_sec"},
+    )
+    dumped = json.dumps(bundle, allow_nan=False)
+    for bad in ("np_999", "npwd_888", "raw_seckey_999", "v_sec", "AliceCode"):
+        assert bad not in dumped
+
+

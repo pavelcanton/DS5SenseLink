@@ -18,6 +18,8 @@ from dualsense_bridge.doctor._scrub import (
     _CTRL_SPACE_RE,
     _ESCAPE_OR_ZW_RE,
     _MAX_SCRUB_DEPTH,
+    _is_secret_object,
+    _is_sensitive_key,
     _scrub_diag_value,
     _scrub_pii_text,
 )
@@ -27,75 +29,28 @@ SUPPORT_BUNDLE_KIND: str = "dualsense_bridge_support_bundle"
 
 _SENSITIVE_META_KEYS: frozenset[str] = frozenset(
     {
-        "api_key",
-        "apikey",
-        "access_token",
-        "auth_token",
-        "authorization",
-        "backup_dir",
-        "bt_mac",
-        "client_secret",
-        "cookie",
-        "device_mac",
-        "device_path",
-        "dir",
-        "endpoint_id",
-        "hid_path",
-        "host",
-        "hostname",
-        "install_dir",
-        "instance_id",
-        "mac",
-        "mac_address",
-        "passwd",
-        "password",
-        "path",
-        "private_key",
-        "refresh_token",
-        "secret",
-        "serial",
-        "serial_number",
-        "staged_path",
-        "target_dir",
-        "token",
-        "user",
-        "username",
+        "api_key", "apikey", "access_token", "auth_token", "authorization",
+        "backup_dir", "bt_mac", "client_secret", "cookie", "device_mac",
+        "device_path", "dir", "endpoint_id", "hid_path", "host", "hostname",
+        "install_dir", "instance_id", "mac", "mac_address", "pass", "passwd",
+        "password", "path", "private_key", "pwd", "refresh_token", "secret",
+        "serial", "serial_number", "staged_path", "target_dir", "token",
+        "user", "username",
     }
 )
 _SENSITIVE_META_TOKENS: tuple[str, ...] = (
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "serial",
-    "apikey",
-    "api_key",
-    "private_key",
-    "privatekey",
-    "authorization",
-    "credential",
-    "cookie",
-    "username",
-    "user_name",
-    "hostname",
-    "host_name",
-    "endpoint_id",
-    "endpointid",
-    "instance_id",
-    "instanceid",
-    "mac_addr",
-    "_mac",
-    "mac_",
-    "install_dir",
-    "target_dir",
-    "staged_path",
-    "backup_dir",
-    "device_path",
+    "password", "passwd", "secret", "token", "serial", "apikey", "api_key",
+    "private_key", "privatekey", "authorization", "credential", "cookie",
+    "username", "user_name", "hostname", "host_name", "endpoint_id",
+    "endpointid", "instance_id", "instanceid", "mac_addr", "_mac", "mac_",
+    "install_dir", "target_dir", "staged_path", "backup_dir", "device_path",
     "hid_path",
 )
 
 
 def _is_sensitive_meta_key(norm_key: str) -> bool:
+    if _is_sensitive_key(norm_key):
+        return True
     clean = _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", norm_key))
     leaf = clean.replace("\\", "/").rsplit("/", 1)[-1]
     return (
@@ -105,19 +60,13 @@ def _is_sensitive_meta_key(norm_key: str) -> bool:
     )
 
 
-def _is_secret_holder(value: object) -> bool:
-    return callable(getattr(value, "get_secret_value", None)) or any(
-        "secret" in cls.__name__.lower() for cls in type(value).__mro__
-    )
-
-
 def _sanitize_scalar_meta_value(value: object, *, key: str | None) -> object:
     scrubbed = _scrub_diag_value(value, key=key)
     if scrubbed is None or isinstance(scrubbed, (str, bool, int)):
         return scrubbed
     if isinstance(scrubbed, float):
         return scrubbed if math.isfinite(scrubbed) else None
-    if _is_secret_holder(scrubbed):
+    if _is_secret_object(scrubbed):
         return "<redacted>"
     return _scrub_pii_text(str(scrubbed))
 
@@ -131,7 +80,7 @@ def _sanitize_meta_value(
     _budget: list[int] | None = None,
 ) -> object:
     budget = [4096] if _budget is None else _budget
-    if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_holder(value):
+    if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_object(value):
         return "<redacted>"
     if key is not None and _is_sensitive_meta_key(key.strip().lower().replace("-", "_")):
         return "<redacted>"
@@ -175,6 +124,10 @@ def _sanitize_device_meta(
     for raw_key, raw_val in device_meta.items():
         if budget[0] <= 0:
             break
+        if _is_secret_object(raw_key):
+            cleaned["<redacted>"] = "<redacted>"
+            budget[0] -= 1
+            continue
         raw_str = str(raw_key)
         raw_norm = raw_str.strip().lower().replace("-", "_")
         key = _scrub_pii_text(raw_str).strip()

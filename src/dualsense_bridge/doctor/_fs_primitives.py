@@ -36,6 +36,7 @@ _URL_CTRL_PAT = (
 )
 _URL_OBF_RE = re.compile(rf"(?:{_ANSI_ESC_PAT}|{_URL_CTRL_PAT})+")
 _URL_BREAK_CTRL_RE = re.compile(r"[\x0b\x0c\x85\u2028\u2029]+")
+_URL_SCHEME_HEAD_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]{0,20}://)")
 _WIN_PATH_RE = re.compile(
     r"(?:(?i:\\Device\\)[^\\\r\n'\",;:|<>?*\s]+"
     r"|\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]+\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]+)"
@@ -451,15 +452,16 @@ def _collect_secret_patterns(extra_secrets: Sequence[str]) -> list[re.Pattern[st
     return [pat for _, pat in items]
 
 
-def _scrub_raw_url_span(match: re.Match[str]) -> str:
-    scheme_prefix, raw_rest = match.group(1), match.group(2)
+def _scrub_single_raw_url(scheme_prefix: str, raw_rest: str) -> str:
     tail_after = ""
     br = _URL_BREAK_CTRL_RE.search(raw_rest)
     if br is not None:
         before = _URL_OBF_RE.sub("", raw_rest[: br.start()])
         if "?" not in before and "#" not in before:
             after = _URL_OBF_RE.sub("", raw_rest[br.end() :])
-            if not after.startswith(("?", "&", "#")) and "@" not in after:
+            if after.startswith("&"):
+                raw_rest = raw_rest[: br.start()]
+            elif not any(ch in after for ch in ("?", "&", "#", "@")):
                 tail_after = raw_rest[br.start() :]
                 raw_rest = raw_rest[: br.start()]
     rest = _URL_OBF_RE.sub("", raw_rest)
@@ -469,9 +471,46 @@ def _scrub_raw_url_span(match: re.Match[str]) -> str:
         suffix += "]"
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
+    if "&" in path_part and "=" in path_part.split("&", 1)[1]:
+        path_part = path_part.split("&", 1)[0]
     if "@" in authority:
         authority = authority.rsplit("@", 1)[-1]
     return f"{scheme_prefix}{authority}{sep}{path_part}{suffix}{tail_after}"
+
+
+def _find_scheme_body_start(raw_rest: str, pos: int) -> int:
+    nxt = raw_rest.find("://", pos, pos + 128)
+    if nxt != -1:
+        return nxt + 3
+    colon = raw_rest.find(":", pos, pos + 128)
+    if colon == -1:
+        return -1
+    s1 = raw_rest.find("/", colon + 1, pos + 128)
+    if s1 == -1:
+        return -1
+    s2 = raw_rest.find("/", s1 + 1, pos + 128)
+    return s2 + 1 if s2 != -1 else -1
+
+
+def _scrub_raw_url_span(match: re.Match[str]) -> str:
+    scheme_prefix, raw_rest = match.group(1), match.group(2)
+    if ":" not in raw_rest or "/" not in raw_rest or _URL_BREAK_CTRL_RE.search(raw_rest) is None:
+        return _scrub_single_raw_url(scheme_prefix, raw_rest)
+    parts: list[str] = []
+    cur_scheme, seg_start = scheme_prefix, 0
+    for br in _URL_BREAK_CTRL_RE.finditer(raw_rest):
+        probe = _URL_OBF_RE.sub("", raw_rest[br.end() : br.end() + 64])
+        sm = _URL_SCHEME_HEAD_RE.match(probe)
+        if sm is None:
+            continue
+        body_start = _find_scheme_body_start(raw_rest, br.end())
+        if body_start == -1:
+            continue
+        parts.append(_scrub_single_raw_url(cur_scheme, raw_rest[seg_start : br.start()]))
+        parts.append(raw_rest[br.start() : br.end()])
+        cur_scheme, seg_start = sm.group(1), body_start
+    parts.append(_scrub_single_raw_url(cur_scheme, raw_rest[seg_start:]))
+    return "".join(parts)
 
 
 def scrub_url_secrets(
