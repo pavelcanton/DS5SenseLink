@@ -144,7 +144,7 @@ def _normalize_stick_axis(raw_val: int | float) -> float:
 
 def _scrub_passport_text(text: str, *, max_len: int = 160) -> str:
     """Strip paths, IPs, emails, MACs, serials, env/home vars, user/host tokens, ANSI & bidi."""
-    cleaned = _CTRL_MD_RE.sub(" ", _ANSI_RE.sub(" ", text)).strip()
+    cleaned = _SERIAL_KV_RE.sub("<redacted>", _CTRL_MD_RE.sub(" ", _ANSI_RE.sub(" ", text)).strip())
     cleaned = _FILE_URL_RE.sub("<path>", _QUOTED_EXTRA_PATH_RE.sub(r"\g<q><path>\g<q>", cleaned))
     cleaned = _EXTRA_PATH_RE.sub("<path>", _SERIAL_KV_RE.sub("<redacted>", scrub_pii_text(cleaned)))
     for pat in (_IPV6_BRACKET_RE, _IPV6_BARE_RE, _IPV4_RE, _EMAIL_RE, _COMPACT_MAC_RE, _MAC_RE):

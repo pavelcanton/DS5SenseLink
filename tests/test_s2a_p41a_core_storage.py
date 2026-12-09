@@ -898,22 +898,24 @@ def test_p41a_r2_sec_007_unclosed_quote_and_all_sibling_scrubbers() -> None:
     from dualsense_bridge.core.wiretap import _scrub_wiretap_text
 
     unclosed = 'device serial="ABCD 99887766'
+    escaped_unclosed = 'device serial="ABCD \\" SECRET9988'
     quoted = 'Error: serial: "ABC SECRET 123" end'
-    for out in (
-        _scrub_wiretap_text(unclosed),
-        _scrub_wiretap_text(quoted),
-        _scrub_err(unclosed),
-        _scrub_err(quoted),
-        _scrub_passport_text(unclosed),
-        _scrub_passport_text(quoted),
-        scrub_slot_error(unclosed),
-        scrub_slot_error(quoted),
-        scrub_tray_text(unclosed, 120),
-        scrub_tray_text(quoted, 120),
-    ):
-        assert "99887766" not in out, f"Unclosed quote serial leaked: {out!r}"
-        assert "SECRET 123" not in out, f"Quoted multi-word serial leaked: {out!r}"
-        assert "ABCD" not in out
+    unc_sn = r"\\server\share\dir S/N:synth_serial_8888"
+    drive_sn = r"C:\Users\alice\logs S/N:synth_serial_7777"
+    for sample in (unclosed, escaped_unclosed, quoted, unc_sn, drive_sn):
+        for out in (
+            _scrub_wiretap_text(sample),
+            _scrub_err(sample),
+            _scrub_passport_text(sample),
+            scrub_slot_error(sample),
+            scrub_tray_text(sample, 120),
+        ):
+            assert "99887766" not in out, f"Unclosed quote serial leaked: {out!r}"
+            assert "SECRET9988" not in out, f"Escaped quote serial leaked: {out!r}"
+            assert "SECRET 123" not in out, f"Quoted multi-word serial leaked: {out!r}"
+            assert "synth_serial_8888" not in out, f"UNC+S/N serial leaked: {out!r}"
+            assert "synth_serial_7777" not in out, f"Drive+S/N serial leaked: {out!r}"
+            assert "ABCD" not in out
 
 
 def test_p41a_r2_bug_003_tuple_depth_and_surrogate_extras_resilience(
@@ -1023,6 +1025,16 @@ def test_p41a_r2_bug_004_053_multi_instance_case_collision_and_post_init_corrupt
         s2.save(ProfileConfigModel(id="myprof", name="Destroyer S2"))
     assert (pdir / "MyProf.json").exists()
     assert ProfileStore(pdir).get("MyProf").name == "Owner S1"
+
+    # Win32 exclusive lock on valid MyProf.json MUST fail closed with OSError (never corrupt-bak!)
+    h_lock = _open_exclusive_win32_handle(pdir / "MyProf.json")
+    try:
+        with pytest.raises(OSError):
+            s2.save(ProfileConfigModel(id="myprof", name="Locked Race S2"))
+    finally:
+        _close_win32_handle(h_lock)
+    assert (pdir / "MyProf.json").exists()
+    assert not list(pdir.glob("*.corrupt*"))
 
     # Post-init disk corruption MUST be quarantined before overwrite
     p2dir = tmp_path / "profiles_post_corrupt"

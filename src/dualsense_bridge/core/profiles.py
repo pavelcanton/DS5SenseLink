@@ -626,7 +626,6 @@ class CommandArbiter:
         if not math.isfinite(expires) or expires <= ts:
             raise ValueError("Layer expiry timestamp overflowed or lost float precision")
         return expires
-
     @staticmethod
     def _validate_command_and_explicit(
         command: object, explicit_led_brightness: object
@@ -636,14 +635,12 @@ class CommandArbiter:
         if explicit_led_brightness is not None and type(explicit_led_brightness) is not bool:
             raise ValueError(
                 f"explicit_led_brightness must be bool or None, got "
-                f"{type(explicit_led_brightness).__name__}"
-            )
+                f"{type(explicit_led_brightness).__name__}")
         if command.left_trigger is not None:
             command.left_trigger.encode(allow_unofficial=command.allow_unofficial_triggers)
         if command.right_trigger is not None:
             command.right_trigger.encode(allow_unofficial=command.allow_unofficial_triggers)
         return command, explicit_led_brightness
-
     def set_layer(
         self, source: PrioritySource, command: OutputCommand, *, label: str = "",
         ttl_seconds: float | None = None, explicit_led_brightness: bool | None = None,
@@ -653,8 +650,7 @@ class CommandArbiter:
         valid_src = _validate_arbiter_source(source)
         valid_label = _validate_arbiter_label_req(label)
         valid_cmd, valid_explicit = self._validate_command_and_explicit(
-            command, explicit_led_brightness
-        )
+            command, explicit_led_brightness)
         ts, clean_ttl = _validate_arbiter_now(now), _validate_arbiter_ttl(ttl_seconds)
         if valid_src == "AUDIO_TRIGGER":
             _enforce_official_audio_triggers(valid_cmd)
@@ -672,9 +668,7 @@ class CommandArbiter:
                 self._restore_slots.pop(valid_src, None)
             self._slots[valid_src] = ArbitrationSlot(
                 source=valid_src, label=valid_label or valid_src.lower(), command=valid_cmd,
-                expires_at=expires, explicit_led_brightness=valid_explicit,
-            )
-
+                expires_at=expires, explicit_led_brightness=valid_explicit)
     def update_layer(
         self, source: PrioritySource, patch: OutputCommand, *, label: str | None = None,
         ttl_seconds: float | None = None, explicit_led_brightness: bool | None = None,
@@ -684,35 +678,28 @@ class CommandArbiter:
         valid_src = _validate_arbiter_source(source)
         valid_label = _validate_arbiter_label_opt(label)
         valid_patch, valid_explicit = self._validate_command_and_explicit(
-            patch, explicit_led_brightness
-        )
+            patch, explicit_led_brightness)
         ts, clean_ttl = _validate_arbiter_now(now), _validate_arbiter_ttl(ttl_seconds)
         with self._lock:
             existing = self._active_slot_locked(valid_src, ts)
             merged = (
                 merge_output_commands(
-                    existing.command, valid_patch, explicit_led_brightness=valid_explicit
-                )
-                if existing else valid_patch
-            )
+                    existing.command, valid_patch, explicit_led_brightness=valid_explicit)
+                if existing else valid_patch)
             if existing is not None:
                 self._validate_command_and_explicit(merged, None)
             if valid_src == "AUDIO_TRIGGER":
                 _enforce_official_audio_triggers(merged)
             effective_label = valid_label or (existing.label if existing else valid_src.lower())
             effective_explicit = _compute_effective_led_explicit(
-                existing, valid_patch, valid_explicit
-            )
-            if clean_ttl is None:
-                expires = existing.expires_at if (existing and valid_src != "DEFAULT") else None
-            else:
-                expires = self._compute_expires(valid_src, ts, clean_ttl)
-            # Strong exception safety: pop _restore_slots only after all validations pass.
+                existing, valid_patch, valid_explicit)
+            expires = (
+                (existing.expires_at if (existing and valid_src != "DEFAULT") else None)
+                if clean_ttl is None else self._compute_expires(valid_src, ts, clean_ttl))
             self._restore_slots.pop(valid_src, None)
             self._slots[valid_src] = ArbitrationSlot(
                 source=valid_src, label=effective_label, command=merged,
-                expires_at=expires, explicit_led_brightness=effective_explicit,
-            )
+                expires_at=expires, explicit_led_brightness=effective_explicit)
 
     def select_default_profile(
         self, command: OutputCommand, *, label: str, now: float | None = None
@@ -882,13 +869,21 @@ class ProfileStore:
                 raise ValueError("stem mismatch")
             prof.to_output_command()
             is_corrupt = False
-        except (OSError, ValueError, TypeError, RecursionError):
+        except FileNotFoundError:
+            self._corrupt_stems.discard(folded)
+            return
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
             is_corrupt = True
         if not is_corrupt:
-            self._corrupt_stems.discard(folded)
             if expected_name is not None and target.name != expected_name:
-                raise ValueError(f"Case-colliding profile already exists on disk: {target.stem!r}")
-            return
+                if folded not in self._corrupt_stems:
+                    raise ValueError(
+                        f"Case-colliding profile already exists on disk: {target.stem!r}"
+                    )
+                is_corrupt = True
+            else:
+                self._corrupt_stems.discard(folded)
+                return
         backed = quarantine_corrupt_file(target, max_bytes=MAX_PROFILE_JSON_BYTES * 2)
         if backed is None and target.exists():
             raise OSError(f"Unable to quarantine corrupt profile before overwrite: {target.name}")
@@ -956,7 +951,9 @@ class ProfileStore:
             if self._dir.exists():
                 target = self._safe_profile_path_locked(safe_id)
                 if target.exists():
-                    self._quarantine_if_corrupt_locked(target, safe_id.casefold())
+                    self._quarantine_if_corrupt_locked(
+                        target, safe_id.casefold(), expected_name=f"{safe_id}.json"
+                    )
                     if target.exists():
                         unlink_with_retry(target, missing_ok=True)
             builtin = BUILTIN_PROFILES[safe_id]

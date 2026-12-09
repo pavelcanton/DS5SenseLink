@@ -129,7 +129,7 @@ def scrub_slot_error(exc: BaseException | str, *, sensitive_tokens: Iterable[str
         text = exc
     else:
         raise TypeError(f"exc must be BaseException or str, got {type(exc).__name__}")
-    text = _ANSI_CSI_RE.sub(" ", text)
+    text = _SERIAL_RE.sub("[redacted]", _ANSI_CSI_RE.sub(" ", text))
     for tok in _expand_tokens(sensitive_tokens):
         text = re.sub(re.escape(tok), "[redacted]", text, flags=re.IGNORECASE)
     text = _SERIAL_RE.sub("[redacted]", scrub_pii_text(_KV_PATH_SEP_RE.sub("\n", text)))

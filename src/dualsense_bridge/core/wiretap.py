@@ -1,5 +1,4 @@
 """Read-only DualSense Bridge Wiretap ring buffer with PII scrubbing and HID diffs (Layer 3)."""
-
 from __future__ import annotations
 
 import hashlib
@@ -38,12 +37,11 @@ _IPV4 = rf"{_OCT}(?:\.{_OCT}){{3}}"
 _QPATH_RE = re.compile(
     r"""(?i)(?P<q>["'])(?:file://|(?:\$\{?HOME\}?|~[^\s/\\'"]*)[\\/])[^\r\n"']+(?P=q)""")
 _SCRUB_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(
-        rf"(?i)(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,?*]+"
-        rf"|(?<![A-Za-z0-9_])(?:~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]{_SEG}*[^\s'\"<>|;,?*]+"
-        rf"|(?<![A-Za-z0-9_\\])\\(?:Users|home)\\{_SEG}*[^\s'\"<>|;,?*]+"
-        r"|(?<![A-Za-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s'\"<>|,;)]+"
-        r"|(?<![A-Za-z0-9_])/dev/[^\s'\"<>|,;)]+)"), "<path>"),
+    (re.compile(rf"(?i)(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,?*]+"
+                rf"|(?<![A-Za-z0-9_])(?:~[^\s/\\]*|\$\{{?HOME\}}?)[\\/]{_SEG}*[^\s'\"<>|;,?*]+"
+                rf"|(?<![A-Za-z0-9_\\])\\(?:Users|home)\\{_SEG}*[^\s'\"<>|;,?*]+"
+                r"|(?<![A-Za-z0-9])(?:hid|usb|bth|bthenum)[#\\][^\s'\"<>|,;)]+"
+                r"|(?<![A-Za-z0-9_])/dev/[^\s'\"<>|,;)]+)"), "<path>"),
     (re.compile(
         rf"\[(?:[0-9A-Fa-f]{{0,4}}:){{2,8}}(?:{_IPV4}|[0-9A-Fa-f]{{0,4}})(?:%[0-9A-Za-z._-]+)?\]"
         rf"(?::\d{{1,5}})?|(?<![0-9A-Za-z])(?:(?:[0-9A-Fa-f]{{1,4}}:){{7}}[0-9A-Fa-f]{{1,4}}"
@@ -52,15 +50,13 @@ _SCRUB_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
         rf"|::(?:[0-9A-Fa-f]{{1,4}}:){{0,6}}(?:{_IPV4}|[0-9A-Fa-f]{{1,4}}))"
         rf"(?:%[0-9A-Za-z._-]+)?(?![0-9A-Za-z])"
         rf"|(?<![0-9])(?<![0-9]\.)(?:{_IPV4})(?::\d{{1,5}})?(?![0-9])(?!\.[0-9])"), "<ip>"),
-    (re.compile(
-        r"(?i)(?<![A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"),
-        "<redacted>"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+                r"(?![A-Za-z0-9])"), "<redacted>"),
     (re.compile(
         r"(?i)(?<![A-Za-z0-9])mac(?:[\s_-]?address)?\s*[:=#]\s*['\"]?(?:(?:[0-9A-Fa-f]{2}[:-]){5}"
         r"[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|[0-9A-Fa-f]{12})['\"]?"
         r"(?![0-9A-Fa-f])|(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|"
-        r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|[0-9A-Fa-f]{12})(?![0-9A-Fa-f])"), "<mac>"),
-)
+        r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|[0-9A-Fa-f]{12})(?![0-9A-Fa-f])"), "<mac>"))
 _COMMON_SECTION_MAP: tuple[HidByteSection, ...] = tuple(
     "valid_flags" if i in (0, 1, 38) else "rumble" if i in (2, 3, 36)
     else "audio_mixer" if i in (4, 5, 6, 7, 37) else "leds" if i in (8, 41, 42, 43, 44, 45, 46)
@@ -78,9 +74,10 @@ def _scrub_wiretap_text(text: str, *, max_len: int = _MAX_TEXT_LEN) -> str:
         with _SCRUB_CACHE_LOCK:
             if (cached := _SCRUB_CACHE.get(ckey)) is not None:
                 return cached
-    cleaned = _pii.SERIAL_KV_RE.sub("<redacted>", scrub_pii_text(_FILE_URL_RE.sub(
-        "<path>", _QPATH_RE.sub(r"\g<q><path>\g<q>", _pii.DISALLOWED_CTRL_RE.sub(
-            " ", _pii.ANSI_ESCAPE_RE.sub(" ", text))))))
+    base = _pii.SERIAL_KV_RE.sub("<redacted>", _pii.DISALLOWED_CTRL_RE.sub(
+        " ", _pii.ANSI_ESCAPE_RE.sub(" ", text)))
+    cleaned = _pii.SERIAL_KV_RE.sub("<redacted>", scrub_pii_text(
+        _FILE_URL_RE.sub("<path>", _QPATH_RE.sub(r"\g<q><path>\g<q>", base))))
     for pat, repl in _SCRUB_PATS:
         cleaned = pat.sub(repl, cleaned)
     res = _cap_text(
@@ -332,7 +329,9 @@ class BridgeWiretap:
             "motor_right": mr, "lightbar_rgb": None if rgb is None else list(rgb),
             "yield_active": yld}
         with self._lock:
-            if not self._enabled or self._last_arb_state == skey:
+            if not self._enabled:
+                return None
+            if self._last_arb_state == skey:
                 self._last_raw_arb = raw_key
                 return None
             self._last_arb_state, self._last_raw_arb = skey, raw_key
@@ -415,5 +414,6 @@ class BridgeWiretap:
             return {"enabled": self._enabled, "max_events": self._max_events,
                     "latest_seq": self._seq, "buffered_count": len(self._events),
                     "counts_by_channel": dict(self._counts), "dropped_total": self._dropped_total}
-__all__ = ["VALID_WIRETAP_CHANNELS", "BridgeWiretap", "HidByteSection", "WiretapChannel",
-           "WiretapEvent"]
+__all__ = [
+    "VALID_WIRETAP_CHANNELS", "BridgeWiretap", "HidByteSection", "WiretapChannel", "WiretapEvent",
+]

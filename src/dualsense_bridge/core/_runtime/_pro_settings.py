@@ -328,7 +328,7 @@ def _sanitize_tolerant_doc_with_extras(
 
 
 class ProSettingsStore:
-    """Thread-safe atomic JSON store for all 9 Pro subsystems at user_data_dir()/settings.json."""
+    """Thread-safe atomic JSON store for all 10 Pro subsystems at user_data_dir()/settings.json."""
 
     def __init__(self, path: pathlib.Path | None = None) -> None:
         self._path = path
@@ -375,7 +375,7 @@ class ProSettingsStore:
             return doc, extras, False
         if not corrupt:
             return {}, {}, False
-        _fg.backup_corrupt_file(target, max_bytes=_MAX_SETTINGS_BYTES * 2, deduplicate=True)
+        _fg.quarantine_corrupt_file(target, max_bytes=_MAX_SETTINGS_BYTES * 2, deduplicate=True)
         bak_doc, bak_extras, bak_corrupt = self._read_single_json_locked(self._bak_path)
         if bak_doc is not None and not bak_corrupt:
             with contextlib.suppress(OSError, ValueError):
@@ -557,7 +557,12 @@ def _apply_subsystem_configs(engine: Any, doc: Mapping[str, Any]) -> None:
             if hasattr(engine._policy, "sticky_on_alt_tab"):
                 if "sticky_on_alt_tab" in cp and type(cp["sticky_on_alt_tab"]) is bool:
                     pol_kwargs["sticky_on_alt_tab"] = cp["sticky_on_alt_tab"]
-                if "focus_debounce_s" in cp and isinstance(cp["focus_debounce_s"], (int, float)):
+                if (
+                    "focus_debounce_s" in cp
+                    and not isinstance(cp["focus_debounce_s"], bool)
+                    and isinstance(cp["focus_debounce_s"], (int, float))
+                    and math.isfinite(float(cp["focus_debounce_s"]))
+                ):
                     pol_kwargs["focus_debounce_s"] = float(cp["focus_debounce_s"])
             if pol_kwargs:
                 engine.set_connection_policy(**pol_kwargs)
@@ -585,7 +590,7 @@ def apply_pro_settings_live(engine: Any, doc: Mapping[str, Any]) -> None:
 
 
 def hydrate_pro_settings(engine: Any) -> dict[str, Any]:
-    """Hydrate all 9 validated Pro subsystem configs + default_profile_id into engine."""
+    """Hydrate all 10 validated Pro subsystem configs + default_profile_id into engine."""
     try:
         doc = resolve_engine_settings_store(engine).load()
     except (OSError, ValueError, RuntimeError):
@@ -641,7 +646,7 @@ def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
 
 
 def reset_engine_pro_settings(engine: Any) -> dict[str, Any]:
-    """Reset all 9 Pro subsystems + default_profile_id to safe defaults and persist atomically."""
+    """Reset all 10 Pro subsystems + default_profile_id to safe defaults and persist atomically."""
     defaults = default_pro_settings_document()
     _apply_haptics_and_mic(engine, defaults)
     _apply_subsystem_configs(engine, defaults)

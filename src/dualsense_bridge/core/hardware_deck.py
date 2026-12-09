@@ -46,7 +46,8 @@ _ERR_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|"
                 r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|[0-9A-Fa-f]{12})(?![0-9A-Fa-f])"), "<mac>"))
 def _scrub_err(val: object) -> str:
-    text = _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", val if isinstance(val, str) else str(val)))
+    raw = val if isinstance(val, str) else str(val)
+    text = _SER_RE.sub("<redacted>", _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", raw)))
     text = _SER_RE.sub("<redacted>", scrub_pii_text(_QPATH_RE.sub(r"\g<q><path>\g<q>", text)))
     for pat, repl in _ERR_PATS:
         text = pat.sub(repl, text)

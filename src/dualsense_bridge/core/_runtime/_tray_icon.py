@@ -34,6 +34,7 @@ _SEG = r"(?:[^\s/\\]+(?:[ \t]+[^\s/\\]+){0,2}[\\/])"
 _ANSI_RE = ANSI_ESCAPE_RE
 _CTRL_RE = DISALLOWED_CTRL_RE
 _OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_FILE_URI_RE = re.compile(r"(?i)file://[^\s\"'<>|,;)]+")
 _SER_RE = SERIAL_KV_RE
 _EXTRA_PII_RE = re.compile(
     "|".join(
@@ -66,7 +67,7 @@ def truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
 
 
 def scrub_tray_text(raw: str, max_units: int) -> str:
-    clean = _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", raw))
+    clean = _FILE_URI_RE.sub("", _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", raw))))
     scrubbed = _SER_RE.sub("", scrub_pii_text(clean))
     scrubbed = scrub_local_identity(_EXTRA_PII_RE.sub("", scrubbed), "")
     return truncate_utf16(" ".join(scrubbed.split()), max_units)

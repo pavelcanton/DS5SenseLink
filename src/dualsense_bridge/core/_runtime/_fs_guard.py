@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import glob
 import hashlib
 import json
 import math
@@ -425,7 +426,7 @@ def _find_identical_corrupt_backup(
     target_len = len(raw)
     checked = 0
     try:
-        candidates = sorted(path.parent.glob(f"{path.name}.corrupt*.bak"))
+        candidates = sorted(path.parent.glob(f"{glob.escape(path.name)}.corrupt*.bak"))
     except OSError:
         return None
     for cand in candidates:
