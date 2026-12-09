@@ -23,8 +23,8 @@ DISALLOWED_CTRL_RE = re.compile(
 )
 SERIAL_KV_RE = re.compile(
     r"""(?i)(?<![A-Za-z0-9])(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)\s*[:=#]\s*"""
-    r"""(?:"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))"""
-    r"""|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s"'<>|,;)]+)"""
+    r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=\r|\n|$))"""
+    r"""|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=\r|\n|$))|[^\s"'<>|,;)]+)"""
 )
 _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset(
     {

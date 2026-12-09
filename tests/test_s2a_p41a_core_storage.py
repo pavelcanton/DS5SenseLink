@@ -899,10 +899,22 @@ def test_p41a_r2_sec_007_unclosed_quote_and_all_sibling_scrubbers() -> None:
 
     unclosed = 'device serial="ABCD 99887766'
     escaped_unclosed = 'device serial="ABCD \\" SECRET9988'
+    trailing_bs_dq = 'device serial="ABCD 99887766\\'
+    trailing_bs_sq = "device serial='ABCD 99887766\\"
+    multiline_bs = 'device serial="ABCD 99887766\\\nDualSense OK'
     quoted = 'Error: serial: "ABC SECRET 123" end'
     unc_sn = r"\\server\share\dir S/N:synth_serial_8888"
     drive_sn = r"C:\Users\alice\logs S/N:synth_serial_7777"
-    for sample in (unclosed, escaped_unclosed, quoted, unc_sn, drive_sn):
+    for sample in (
+        unclosed,
+        escaped_unclosed,
+        trailing_bs_dq,
+        trailing_bs_sq,
+        multiline_bs,
+        quoted,
+        unc_sn,
+        drive_sn,
+    ):
         for out in (
             _scrub_wiretap_text(sample),
             _scrub_err(sample),
@@ -1036,6 +1048,29 @@ def test_p41a_r2_bug_004_053_multi_instance_case_collision_and_post_init_corrupt
     assert (pdir / "MyProf.json").exists()
     assert not list(pdir.glob("*.corrupt*"))
 
+    # Stale _corrupt_stems across two ProfileStore instances MUST NOT destroy healed sibling
+    p3dir = tmp_path / "profiles_stale_corrupt_heal"
+    p3dir.mkdir()
+    (p3dir / "HealCase.json").write_text("{corrupt_init", encoding="utf-8")
+    sa = ProfileStore(p3dir)
+    sb = ProfileStore(p3dir)
+    sa.save(ProfileConfigModel(id="HealCase", name="Healed Valid"))
+    with pytest.raises(ValueError, match="Case-colliding"):
+        sb.save(ProfileConfigModel(id="healcase", name="Stale Clobber"))
+    assert (p3dir / "HealCase.json").exists()
+    assert ProfileStore(p3dir).get("HealCase").name == "Healed Valid"
+
+    # Post-init wrong-case builtin shadow DEFAULT.json MUST be quarantined by reset_builtin
+    p4dir = tmp_path / "profiles_builtin_shadow"
+    p4dir.mkdir()
+    store4 = ProfileStore(p4dir)
+    (p4dir / "DEFAULT.json").write_text(
+        ProfileConfigModel(id="DEFAULT", name="Wrong Case Builtin").model_dump_json(),
+        encoding="utf-8",
+    )
+    store4.reset_builtin("default")
+    assert [p.name for p in p4dir.iterdir() if ".corrupt" in p.name]
+
     # Post-init disk corruption MUST be quarantined before overwrite
     p2dir = tmp_path / "profiles_post_corrupt"
     p2dir.mkdir()
@@ -1114,3 +1149,32 @@ def test_p41a_r2_bug_044_scan_dirs_512kib_write_cap() -> None:
     with pytest.raises(ValueError, match="safety cap"):
         _encode_bounded_scan_dirs(huge)
     assert _MAX_SCAN_DIRS_JSON_BYTES == 524_288
+
+
+def test_p41a_r4_pro_settings_force_override_native_roundtrip_and_rollback(
+    tmp_path: pathlib.Path,
+) -> None:
+    from dualsense_bridge.core._runtime._config_backup import ConfigBackupService
+    from dualsense_bridge.core._runtime._pro_settings import snapshot_engine_pro_settings
+
+    tx = MockDualSenseTransport()
+    tx.open()
+    engine = DualSenseWorkbenchEngine(tx, profile_dir=tmp_path / "profiles", explicit_mock=True)
+    try:
+        engine.set_connection_policy(force_override_native=True)
+        snap = snapshot_engine_pro_settings(engine)
+        assert snap["connection_policy"]["force_override_native"] is True
+
+        svc = ConfigBackupService(engine)
+        exported = svc.export_bundle()
+        assert exported["pro_settings"]["connection_policy"]["force_override_native"] is True
+
+        # Export -> reimport (both merge and replace) MUST preserve force_override_native=True
+        svc.import_bundle(exported, mode="merge")
+        cp_m = snapshot_engine_pro_settings(engine)["connection_policy"]
+        assert cp_m["force_override_native"] is True
+        svc.import_bundle(exported, mode="replace")
+        cp_r = snapshot_engine_pro_settings(engine)["connection_policy"]
+        assert cp_r["force_override_native"] is True
+    finally:
+        tx.close()

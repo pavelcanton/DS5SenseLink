@@ -1,4 +1,4 @@
-"""Unified atomic persistence for all 9 Pro runtime subsystems (settings.json, Layer 3)."""
+"""Unified atomic persistence for all 10 Pro runtime subsystems (settings.json, Layer 3)."""
 
 from __future__ import annotations
 
@@ -142,8 +142,8 @@ def _validate_connection_policy_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(deb, bool) or not isinstance(deb, (int, float)):
         raise ValueError("connection_policy.focus_debounce_s must be numeric")
     fdeb = float(deb)
-    if not math.isfinite(fdeb) or not (0.0 <= fdeb <= 30.0):
-        raise ValueError("connection_policy.focus_debounce_s must be finite in [0.0, 30.0]")
+    if not math.isfinite(fdeb) or not (0.0 <= fdeb <= 10.0):
+        raise ValueError("connection_policy.focus_debounce_s must be finite in [0.0, 10.0]")
     merged["focus_debounce_s"] = round(fdeb, 3)
     return merged
 
@@ -601,6 +601,26 @@ def hydrate_pro_settings(engine: Any) -> dict[str, Any]:
     return doc
 
 
+def _snapshot_connection_policy(engine: Any) -> dict[str, Any]:
+    pol = getattr(engine, "_policy", None)
+    pol_lock = getattr(pol, "lock", None)
+    with pol_lock if pol_lock is not None else contextlib.nullcontext():
+        return {
+            "auto_profile_enabled": bool(
+                getattr(pol, "auto_profile_enabled", getattr(pol, "_auto_profile_enabled", True))
+            ),
+            "force_override_native": bool(
+                getattr(pol, "force_override_native", getattr(pol, "_force_override_native", False))
+            ),
+            "sticky_on_alt_tab": bool(
+                getattr(pol, "sticky_on_alt_tab", getattr(pol, "_sticky_on_alt_tab", True))
+            ),
+            "focus_debounce_s": float(
+                getattr(pol, "focus_debounce_s", getattr(pol, "_focus_debounce_s", 1.5))
+            ),
+        }
+
+
 def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
     """Build a validated Zero-PII Pro settings snapshot from live engine baselines."""
     h_base = getattr(engine, "_haptics_baseline", None)
@@ -622,13 +642,6 @@ def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
         if rt_base is not None and hasattr(rt_base, "to_dict")
         else dict(engine._reactive_triggers.get_status()["config"])
     )
-    pol = getattr(engine, "_policy", None)
-    cp_snap = {
-        "auto_profile_enabled": bool(getattr(pol, "auto_profile_enabled", True)),
-        "force_override_native": bool(getattr(pol, "force_override_native", False)),
-        "sticky_on_alt_tab": bool(getattr(pol, "sticky_on_alt_tab", True)),
-        "focus_debounce_s": float(getattr(pol, "focus_debounce_s", 1.5)),
-    }
     return {
         "schema_version": SETTINGS_SCHEMA_VERSION,
         "default_profile_id": engine.default_profile_id,
@@ -641,7 +654,7 @@ def snapshot_engine_pro_settings(engine: Any) -> dict[str, Any]:
         "auto_follow": dict(engine._fw3.get_auto_follow_config()),
         "haptics": {k: getattr(h_cfg, k) for k in sorted(_HAPTICS_FIELDS)},
         "mic_dsp": {k: getattr(m_cfg, k) for k in sorted(_MIC_DSP_FIELDS)},
-        "connection_policy": cp_snap,
+        "connection_policy": _snapshot_connection_policy(engine),
     }
 
 

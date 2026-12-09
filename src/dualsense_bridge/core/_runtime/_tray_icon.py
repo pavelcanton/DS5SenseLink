@@ -67,7 +67,8 @@ def truncate_utf16(text: str, max_units: int = MAX_TOOLTIP_UTF16_UNITS) -> str:
 
 
 def scrub_tray_text(raw: str, max_units: int) -> str:
-    clean = _FILE_URI_RE.sub("", _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", raw))))
+    spaced = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    clean = _FILE_URI_RE.sub("", _SER_RE.sub("", _CTRL_RE.sub("", _ANSI_RE.sub("", spaced))))
     scrubbed = _SER_RE.sub("", scrub_pii_text(clean))
     scrubbed = scrub_local_identity(_EXTRA_PII_RE.sub("", scrubbed), "")
     return truncate_utf16(" ".join(scrubbed.split()), max_units)

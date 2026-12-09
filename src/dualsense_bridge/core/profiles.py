@@ -876,11 +876,13 @@ class ProfileStore:
             is_corrupt = True
         if not is_corrupt:
             if expected_name is not None and target.name != expected_name:
-                if folded not in self._corrupt_stems:
+                if folded in BUILTIN_PROFILES:
+                    is_corrupt = True
+                else:
+                    self._corrupt_stems.discard(folded)
                     raise ValueError(
                         f"Case-colliding profile already exists on disk: {target.stem!r}"
                     )
-                is_corrupt = True
             else:
                 self._corrupt_stems.discard(folded)
                 return
