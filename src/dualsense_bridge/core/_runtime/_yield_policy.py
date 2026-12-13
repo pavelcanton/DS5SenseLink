@@ -7,9 +7,12 @@ import logging
 import math
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from dualsense_bridge.core._runtime._easy_prefs import _MAX_ID_ITEMS, _sanitize_id
+from dualsense_bridge.core._runtime._process_follow import is_win32_pid_alive
 from dualsense_bridge.core.game_detector import GameMetadata
 from dualsense_bridge.core.profiles import (
     _PRIORITY_ORDER,
@@ -105,20 +108,41 @@ def validate_connection_mode(mode: object) -> ConnectionMode:
     raise ValueError(f"connection_mode must be 'usb', 'bluetooth', or 'mock', got {mode!r}")
 
 
-def validate_direct_hid_yield_games(games: object) -> frozenset[str]:
-    """Validate iterable of game IDs, strictly rejecting bare str/bytes/mapping objects."""
+def _validate_game_id_set(name: str, games: object) -> frozenset[str]:
     if isinstance(games, (str, bytes, bytearray, Mapping)) or not isinstance(games, Iterable):
-        raise ValueError("direct_hid_yield_games must be a sequence of game ID strings")
+        raise ValueError(f"{name} must be a sequence of game ID strings")
     cleaned: set[str] = set()
     for item in games:
         if not isinstance(item, str):
-            raise ValueError(
-                f"direct_hid_yield_games items must be strings, got {type(item).__name__}"
-            )
-        stripped = item.strip().casefold()
-        if stripped:
-            cleaned.add(stripped)
+            raise ValueError(f"{name} items must be strings, got {type(item).__name__}")
+        if item.strip():
+            cleaned.add(_sanitize_id(item))
+            if len(cleaned) > _MAX_ID_ITEMS:
+                raise ValueError(f"{name} cannot exceed {_MAX_ID_ITEMS} entries")
     return frozenset(cleaned)
+
+
+def validate_direct_hid_yield_games(games: object) -> frozenset[str]:
+    """Validate iterable of game IDs, strictly rejecting bare str/bytes/mapping objects."""
+    return _validate_game_id_set("direct_hid_yield_games", games)
+
+
+def validate_force_profile_games(games: object) -> frozenset[str]:
+    """Validate iterable of game IDs forced to keep bridge profiles active."""
+    return _validate_game_id_set("force_profile_games", games)
+
+
+def validate_focus_debounce_s(value: object) -> float:
+    """Validate Alt-Tab focus debounce seconds as finite non-bool float in [0.0, 10.0]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"focus_debounce_s must be numeric, got {type(value).__name__}")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError("focus_debounce_s exceeds float range") from exc
+    if not math.isfinite(val) or val < 0.0 or val > 10.0:
+        raise ValueError(f"focus_debounce_s must be finite in [0.0, 10.0], got {value!r}")
+    return val
 
 
 class YieldPolicyController:
@@ -137,6 +161,7 @@ class YieldPolicyController:
         set_live_paused: Callable[[bool, str], object],
         is_live_running: Callable[[], bool],
         mute_usb_speaker: Callable[[], object],
+        pid_alive_fn: Callable[[int], bool] | None = None,
     ) -> None:
         self._policy_lock = threading.RLock()
         self._flush_lock = flush_lock
@@ -146,11 +171,17 @@ class YieldPolicyController:
         self._set_live_paused = set_live_paused
         self._is_live_running = is_live_running
         self._mute_usb_speaker = mute_usb_speaker
+        self._pid_alive_fn: Callable[[int], bool] = pid_alive_fn or is_win32_pid_alive
         self._auto_profile_enabled = True
         self._force_override_native = False
         self._simulated_connection_mode: ConnectionMode | None = None
         self._direct_hid_yield_games: frozenset[str] = frozenset()
+        self._force_profile_games: frozenset[str] = frozenset()
+        self._sticky_on_alt_tab = True
+        self._focus_debounce_s = 1.5
         self._active_game: GameMetadata | None = None
+        self._active_game_pid: int | None = None
+        self._revert_pending_since: float | None = None
         self._foreground_exe: str | None = None
         self._yield_active = False
         self._yield_reason = ""
@@ -187,6 +218,27 @@ class YieldPolicyController:
     def direct_hid_yield_games(self) -> frozenset[str]:
         return self._direct_hid_yield_games
 
+    @property
+    def force_profile_games(self) -> frozenset[str]:
+        return self._force_profile_games
+
+    @property
+    def force_override_native(self) -> bool:
+        return self._force_override_native
+
+    @property
+    def sticky_on_alt_tab(self) -> bool:
+        return self._sticky_on_alt_tab
+
+    @property
+    def focus_debounce_s(self) -> float:
+        return self._focus_debounce_s
+
+    def set_pid_alive_fn(self, fn: Callable[[int], bool]) -> None:
+        """Replace PID liveness probe (used for deterministic testing)."""
+        with self._policy_lock:
+            self._pid_alive_fn = fn
+
     def force_set_yield_active(self, active: bool) -> None:
         """Internal test-shim setter preserving _policy_lock -> _flush_lock serialization."""
         with self._policy_lock, self._flush_lock:
@@ -208,15 +260,20 @@ class YieldPolicyController:
                 return True, "manual_pause"
             if game is None or self._force_override_native:
                 return False, ""
+            gid = game.game_id.strip().casefold()
+            if gid in self._force_profile_games:
+                return False, ""
             if (
                 game.passthrough_mode == "direct_hid_mod_yield"
-                or game.game_id.strip().casefold() in self._direct_hid_yield_games
+                or gid in self._direct_hid_yield_games
             ):
                 return True, "direct_hid_mod_yield"
             if (
                 game.passthrough_mode == "native_usb_yield" or game.native_dualsense_usb
             ) and connection_mode == "usb":
                 return True, "native_usb_yield"
+            if game.native_dualsense_bt and connection_mode == "bluetooth":
+                return True, "native_bt_yield"
             return False, ""
 
     def _apply_game_profile_layer(self, game: GameMetadata | None, *, now: float | None) -> None:
@@ -288,6 +345,38 @@ class YieldPolicyController:
                 defer_speaker_mute=defer_speaker_mute,
             )
 
+    def _resolve_sticky_game_locked(
+        self, game: GameMetadata | None, fg_pid: int | None, *, now: float | None
+    ) -> GameMetadata | None:
+        if game is not None:
+            self._revert_pending_since = None
+            self._active_game_pid = fg_pid if (fg_pid is not None and fg_pid > 0) else None
+            return game
+        if self._active_game is None or self._active_game_pid is None:
+            self._revert_pending_since = None
+            self._active_game_pid = None
+            return None
+        if not bool(self._pid_alive_fn(self._active_game_pid)):
+            self._revert_pending_since = None
+            self._active_game_pid = None
+            return None
+        if self._sticky_on_alt_tab:
+            self._revert_pending_since = None
+            return self._active_game
+        if self._focus_debounce_s <= 0.0:
+            self._revert_pending_since = None
+            self._active_game_pid = None
+            return None
+        ts = time.monotonic() if now is None else now
+        if self._revert_pending_since is None:
+            self._revert_pending_since = ts
+            return self._active_game
+        if (ts - self._revert_pending_since) < self._focus_debounce_s:
+            return self._active_game
+        self._revert_pending_since = None
+        self._active_game_pid = None
+        return None
+
     def sync_foreground_game(
         self,
         exe: str | None,
@@ -296,31 +385,64 @@ class YieldPolicyController:
         connection_mode: ConnectionMode,
         now: float | None,
         defer_speaker_mute: bool = False,
+        fg_pid: int | None = None,
     ) -> tuple[bool, bool]:
         """Update foreground game state and apply yield/profile changes if needed."""
         with self._policy_lock:
             if not self._auto_profile_enabled:
                 return False, False
             self._foreground_exe = exe
+            eff_game = self._resolve_sticky_game_locked(game, fg_pid, now=now)
             should_yield, reason = self.compute_yield_decision(
-                game, connection_mode=connection_mode
+                eff_game, connection_mode=connection_mode
             )
             unchanged = (
-                game == self._active_game
+                eff_game == self._active_game
                 and should_yield == self._yield_active
                 and reason == self._yield_reason
             )
             if unchanged:
                 return False, False
-            if game != self._active_game:
+            if eff_game != self._active_game:
                 self._arbiter.clear_layer("TELEMETRY")
-            self._active_game = game
+            self._active_game = eff_game
             return self.apply_yield_and_game_layer(
-                game,
+                eff_game,
                 connection_mode=connection_mode,
                 now=now,
                 defer_speaker_mute=defer_speaker_mute,
             )
+
+    @staticmethod
+    def _validate_policy_patch(
+        *,
+        force_override_native: bool | None,
+        simulated_connection_mode: ConnectionMode | None,
+        direct_hid_yield_games: Iterable[str] | None,
+        force_profile_games: Iterable[str] | None,
+        sticky_on_alt_tab: bool | None,
+        focus_debounce_s: float | None,
+    ) -> tuple[frozenset[str] | None, frozenset[str] | None, ConnectionMode | None, float | None]:
+        if force_override_native is not None:
+            validate_bool("force_override_native", force_override_native)
+        if sticky_on_alt_tab is not None:
+            validate_bool("sticky_on_alt_tab", sticky_on_alt_tab)
+        clean_deb = (
+            validate_focus_debounce_s(focus_debounce_s) if focus_debounce_s is not None else None
+        )
+        clean_games = (
+            validate_direct_hid_yield_games(direct_hid_yield_games)
+            if direct_hid_yield_games is not None else None
+        )
+        clean_force = (
+            validate_force_profile_games(force_profile_games)
+            if force_profile_games is not None else None
+        )
+        clean_mode = (
+            validate_connection_mode(simulated_connection_mode)
+            if simulated_connection_mode is not None else None
+        )
+        return clean_games, clean_force, clean_mode, clean_deb
 
     def update_connection_policy(
         self,
@@ -329,25 +451,32 @@ class YieldPolicyController:
         force_override_native: bool | None,
         simulated_connection_mode: ConnectionMode | None,
         direct_hid_yield_games: Iterable[str] | None,
+        force_profile_games: Iterable[str] | None = None,
+        sticky_on_alt_tab: bool | None = None,
+        focus_debounce_s: float | None = None,
     ) -> bool:
         """Validate and update policy flags; return True if simulated wire mode changed."""
-        if force_override_native is not None:
-            validate_bool("force_override_native", force_override_native)
-        clean_games = (
-            validate_direct_hid_yield_games(direct_hid_yield_games)
-            if direct_hid_yield_games is not None
-            else None
-        )
-        clean_mode = (
-            validate_connection_mode(simulated_connection_mode)
-            if simulated_connection_mode is not None
-            else None
+        clean_games, clean_force, clean_mode, clean_deb = self._validate_policy_patch(
+            force_override_native=force_override_native,
+            simulated_connection_mode=simulated_connection_mode,
+            direct_hid_yield_games=direct_hid_yield_games,
+            force_profile_games=force_profile_games,
+            sticky_on_alt_tab=sticky_on_alt_tab,
+            focus_debounce_s=focus_debounce_s,
         )
         with self._policy_lock:
             if force_override_native is not None:
                 self._force_override_native = force_override_native
             if clean_games is not None:
                 self._direct_hid_yield_games = clean_games
+            if clean_force is not None:
+                self._force_profile_games = clean_force
+            if sticky_on_alt_tab is not None:
+                self._sticky_on_alt_tab = sticky_on_alt_tab
+                if sticky_on_alt_tab:
+                    self._revert_pending_since = None
+            if clean_deb is not None:
+                self._focus_debounce_s = clean_deb
             mode_changed = False
             if clean_mode is not None and isinstance(transport, MockDualSenseTransport):
                 self._simulated_connection_mode = clean_mode
@@ -364,6 +493,9 @@ class YieldPolicyController:
         simulated_connection_mode: ConnectionMode | None,
         direct_hid_yield_games: Iterable[str] | None,
         now: float | None,
+        force_profile_games: Iterable[str] | None = None,
+        sticky_on_alt_tab: bool | None = None,
+        focus_debounce_s: float | None = None,
     ) -> bool:
         """Atomically update connection policy and reapply active_game under _policy_lock."""
         with self._policy_lock:
@@ -372,6 +504,9 @@ class YieldPolicyController:
                 force_override_native=force_override_native,
                 simulated_connection_mode=simulated_connection_mode,
                 direct_hid_yield_games=direct_hid_yield_games,
+                force_profile_games=force_profile_games,
+                sticky_on_alt_tab=sticky_on_alt_tab,
+                focus_debounce_s=focus_debounce_s,
             )
             self.apply_yield_and_game_layer(
                 self._active_game,
@@ -385,12 +520,18 @@ class YieldPolicyController:
         if not isinstance(game_id, str):
             raise ValueError(f"game_id must be a string, got {type(game_id).__name__}")
         flag = validate_bool("enabled", enabled)
-        cleaned = game_id.strip().casefold()
-        if not cleaned:
+        if not game_id.strip():
             return
+        cleaned = _sanitize_id(game_id)
         with self._policy_lock:
             if flag:
-                self._direct_hid_yield_games = self._direct_hid_yield_games | {cleaned}
+                nxt = self._direct_hid_yield_games | {cleaned}
+                if len(nxt) > _MAX_ID_ITEMS:
+                    raise ValueError(
+                        f"direct_hid_yield_games cannot exceed {_MAX_ID_ITEMS} entries"
+                    )
+                self._direct_hid_yield_games = nxt
+                self._force_profile_games = self._force_profile_games - {cleaned}
             else:
                 self._direct_hid_yield_games = self._direct_hid_yield_games - {cleaned}
 
@@ -400,6 +541,36 @@ class YieldPolicyController:
         """Atomically toggle Direct-HID yield game and reapply active_game under _policy_lock."""
         with self._policy_lock:
             self.toggle_direct_hid_yield_game(game_id, enabled)
+            self.apply_yield_and_game_layer(
+                self._active_game,
+                connection_mode=self.effective_connection_mode(transport),
+                now=None,
+            )
+
+    def toggle_force_profile_game(self, game_id: str, enabled: bool) -> None:
+        """Add or remove a single game ID in the immutable force-profile set."""
+        if not isinstance(game_id, str):
+            raise ValueError(f"game_id must be a string, got {type(game_id).__name__}")
+        flag = validate_bool("enabled", enabled)
+        if not game_id.strip():
+            return
+        cleaned = _sanitize_id(game_id)
+        with self._policy_lock:
+            if flag:
+                nxt = self._force_profile_games | {cleaned}
+                if len(nxt) > _MAX_ID_ITEMS:
+                    raise ValueError(f"force_profile_games cannot exceed {_MAX_ID_ITEMS} entries")
+                self._force_profile_games = nxt
+                self._direct_hid_yield_games = self._direct_hid_yield_games - {cleaned}
+            else:
+                self._force_profile_games = self._force_profile_games - {cleaned}
+
+    def apply_toggle_force_profile_game(
+        self, game_id: str, enabled: bool, *, transport: ControllerTransport
+    ) -> None:
+        """Atomically toggle force-profile game and reapply active_game under _policy_lock."""
+        with self._policy_lock:
+            self.toggle_force_profile_game(game_id, enabled)
             self.apply_yield_and_game_layer(
                 self._active_game,
                 connection_mode=self.effective_connection_mode(transport),
@@ -418,8 +589,18 @@ class YieldPolicyController:
         flag = validate_bool("paused", paused)
         with self._policy_lock:
             changed = flag != self._manual_pause
-            if flag and not self._manual_pause and disarm_cb is not None:
-                disarm_cb()
+            if flag and not self._manual_pause:
+                with self._flush_lock:
+                    if disarm_cb is not None and not self._yield_active:
+                        disarm_cb()
+                    self._manual_pause = True
+                    self._yield_active = True
+                    self._yield_reason = "manual_pause"
+                self._set_live_paused(True, "manual_pause")
+                self._arbiter.clear_layer("GAME_PROFILE")
+                self._arbiter.clear_layer("TELEMETRY")
+                self._on_enter_yield()
+                return True
             self._manual_pause = flag
             self.apply_yield_and_game_layer(
                 self._active_game, connection_mode=connection_mode, now=now,
@@ -435,6 +616,8 @@ class YieldPolicyController:
                 return False
             self._arbiter.clear_layer("GAME_PROFILE")
             self._active_game = None
+            self._active_game_pid = None
+            self._revert_pending_since = None
             if self._yield_active and not self._manual_pause:
                 with self._flush_lock:
                     self._yield_active = False
@@ -457,6 +640,9 @@ class YieldPolicyController:
                 "manual_pause": self._manual_pause,
                 "force_override_native": self._force_override_native,
                 "direct_hid_yield_games": self._direct_hid_yield_games,
+                "force_profile_games": self._force_profile_games,
+                "sticky_on_alt_tab": self._sticky_on_alt_tab,
+                "focus_debounce_s": self._focus_debounce_s,
             }
 
 

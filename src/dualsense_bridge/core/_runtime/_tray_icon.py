@@ -701,6 +701,7 @@ class TrayHotkeyManager:
         self._registered_ids: set[int] = set()
         self._sig: tuple[bool, tuple[tuple[str, str], ...]] | None = None
         self._target_sig: tuple[bool, tuple[tuple[str, str], ...]] | None = None
+        self._req_seq: int = 0
         self._status: dict[str, str] = dict.fromkeys(_eprefs.HOTKEY_ACTIONS, "disabled")
         self._sync_done = threading.Event()
         self._sync_done.set()
@@ -721,12 +722,15 @@ class TrayHotkeyManager:
     def prepare_update(self, state: Any) -> None:
         sig = self._state_sig(state)
         with self._lock:
+            self._req_seq += 1
             self._target_sig = sig
             if sig != self._sig:
                 self._sync_done.clear()
 
     def mark_post_failed(self) -> None:
-        self._sync_done.set()
+        with self._lock:
+            self._target_sig = None
+            self._sync_done.set()
 
     def unregister_all(self, user32: Any, hwnd: Any, *, reset_state: bool = False) -> None:
         unreg = getattr(user32, "UnregisterHotKey", None)
@@ -738,16 +742,18 @@ class TrayHotkeyManager:
                     unreg(hwnd, hid)
         if reset_state:
             with self._lock:
+                self._req_seq += 1
                 self._sig = self._target_sig = None
                 self._status = dict.fromkeys(_eprefs.HOTKEY_ACTIONS, "disabled")
-            self._sync_done.set()
+                self._sync_done.set()
 
     def sync(self, user32: Any, hwnd: Any, state: Any) -> None:
         sig = self._state_sig(state)
         with self._lock:
+            start_seq = self._req_seq
             if sig == self._sig:
-                if self._target_sig in (None, sig):
-                    self._sync_done.set()
+                self._target_sig = None
+                self._sync_done.set()
                 return
         self.unregister_all(user32, hwnd)
         next_status: dict[str, str] = dict.fromkeys(_eprefs.HOTKEY_ACTIONS, "disabled")
@@ -769,7 +775,8 @@ class TrayHotkeyManager:
         with self._lock:
             self._sig = sig
             self._status = next_status
-            if self._target_sig in (None, sig):
+            if self._req_seq == start_seq or self._target_sig in (None, sig):
+                self._target_sig = None
                 self._sync_done.set()
 
     def dispatch(self, wparam: int, callbacks: Any, safe_call: Callable[..., None]) -> None:

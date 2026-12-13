@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import os
 import pathlib
 import re
 import sys
@@ -13,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from dualsense_bridge.core._runtime import _fs_guard as _fg
 from dualsense_bridge.core._runtime._easy_prefs import EasyPrefsStore
 from dualsense_bridge.protocol.edge import EdgeTelemetryState
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
@@ -158,7 +160,7 @@ class EasyPresetController:
                  on_adjust_haptics=self.adjust_haptics_strength)
     def rehydrate_from_prefs(self, *, clear_missing_yield: bool = False) -> None:
         """Re-apply persisted EasyPrefsStore values into live engine and controller state."""
-        self._hydrate_from_prefs(clear_missing_yield=clear_missing_yield)
+        self._hydrate_from_prefs(clear_missing_yield=clear_missing_yield, is_rehydrate=True)
     def reset_local_state_without_haptics(self) -> None:
         """Reset Simple-mode controller state to defaults without altering Pro haptics/deck."""
         with self._lock:
@@ -171,7 +173,37 @@ class EasyPresetController:
         with self._lock:
             self._state = state
             self._restored_preset = state.preset if state.preset != "auto" else None
-    def _hydrate_from_prefs(self, *, clear_missing_yield: bool = False) -> None:
+    def _apply_hydrated_easy_mode(self, em: dict[str, Any], *, is_rehydrate: bool) -> None:
+        preset = _PRESET_MAP.get(str(em.get("preset", "auto")), "auto")
+        st = EasyModeState(
+            preset=preset, trigger_strength_pct=int(em.get("trigger_strength_pct", 80)),
+            haptics_strength_pct=int(em.get("haptics_strength_pct", 80)),
+            auto_adapt=bool(em.get("auto_adapt", True)),
+        )
+        prev_eco, prev_pg = em.get("prev_eco_throttle"), em.get("prev_pg_enabled")
+        with self._lock:
+            old_preset = self._state.preset
+            old_eco, old_pg = self._prev_eco_throttle, self._prev_pg_enabled
+            self._state = st
+            keep = is_rehydrate and old_preset == "eco" and preset != "eco"
+            self._prev_eco_throttle = (
+                prev_eco if type(prev_eco) is bool else (old_eco if keep else None))
+            self._prev_pg_enabled = (
+                prev_pg if type(prev_pg) is bool else (old_pg if keep else None))
+            self._restored_preset = preset if preset != "auto" else None
+        spec, l2, r2 = _PRESET_SPECS[st.preset], self._current_l2(), self._current_r2()
+        self._apply_auto_adapt(st.auto_adapt, r2=r2)
+        prev_p = old_preset if is_rehydrate else "auto"
+        p_chg = (st.preset != old_preset) if is_rehydrate else (st.preset != "auto")
+        self._apply_haptics_and_eco(st, spec, prev_preset=prev_p, preset_changed=p_chg)
+        if st.preset != "auto" or (is_rehydrate and old_preset != "auto"):
+            self._apply_triggers_and_led(
+                st, spec, yield_active=self._is_yield_active(), l2=l2, r2=r2,
+                now=None, flash_mode=False, sync_adapt=False, flush=is_rehydrate,
+            )
+    def _hydrate_from_prefs(
+        self, *, clear_missing_yield: bool = False, is_rehydrate: bool = False
+    ) -> None:
         if self._prefs is None:
             return
         try:
@@ -180,46 +212,18 @@ class EasyPresetController:
             return
         chords = doc.get("chords_enabled")
         if type(chords) is bool and callable(
-            upd_deck := getattr(self._engine, "update_hardware_deck_config", None)
+            upd := getattr(self._engine, "update_hardware_deck_config", None)
         ):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                upd_deck({"chords_enabled": chords})
-        yield_games = doc.get("direct_hid_yield_games")
-        if (
-            isinstance(yield_games, list)
-            and (yield_games or clear_missing_yield)
-            and callable(set_pol := getattr(self._engine, "set_connection_policy", None))
+                upd({"chords_enabled": chords})
+        yg = doc.get("direct_hid_yield_games")
+        if isinstance(yg, list) and (yg or clear_missing_yield) and callable(
+            sp := getattr(self._engine, "set_connection_policy", None)
         ):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                set_pol(direct_hid_yield_games=frozenset(str(g) for g in yield_games))
-        em = doc.get("easy_mode")
-        if not isinstance(em, dict):
-            return
-        preset = _PRESET_MAP.get(str(em.get("preset", "auto")), "auto")
-        st = EasyModeState(
-            preset=preset,
-            trigger_strength_pct=int(em.get("trigger_strength_pct", 80)),
-            haptics_strength_pct=int(em.get("haptics_strength_pct", 80)),
-            auto_adapt=bool(em.get("auto_adapt", True)),
-        )
-        prev_eco = em.get("prev_eco_throttle")
-        prev_pg = em.get("prev_pg_enabled")
-        with self._lock:
-            self._state = st
-            self._prev_eco_throttle = prev_eco if type(prev_eco) is bool else None
-            self._prev_pg_enabled = prev_pg if type(prev_pg) is bool else None
-            self._restored_preset = preset if preset != "auto" else None
-        spec = _PRESET_SPECS[st.preset]
-        l2, r2 = self._current_l2(), self._current_r2()
-        self._apply_auto_adapt(st.auto_adapt, r2=r2)
-        self._apply_haptics_and_eco(
-            st, spec, prev_preset="auto", preset_changed=(st.preset != "auto")
-        )
-        if st.preset != "auto":
-            self._apply_triggers_and_led(
-                st, spec, yield_active=self._is_yield_active(), l2=l2, r2=r2,
-                now=None, flash_mode=False, sync_adapt=False, flush=False,
-            )
+                sp(direct_hid_yield_games=frozenset(str(g) for g in yg))
+        if isinstance(em := doc.get("easy_mode"), dict):
+            self._apply_hydrated_easy_mode(em, is_rehydrate=is_rehydrate)
     def _persist_state(
         self, st: EasyModeState, prev_eco: bool | None, prev_pg: bool | None = None
     ) -> None:
@@ -414,6 +418,7 @@ class EasyPresetController:
             self._pending_r2 = (
                 (None if st.preset == "auto" else right_eff, label) if r2_def else None
             )
+            self._playground_active = None
             self._playground_expires_at = None
             self._rumble_expires_at = None
         if yield_active:
@@ -742,6 +747,15 @@ class EasyPresetController:
             return self._stop_feel_playground(l2=l2, r2=r2, now=ts)
         if sensation == "rain_vcm":
             with self._lock:
+                prev_pg = self._playground_active
+                had_pend = self._pending_l2 is not None or self._pending_r2 is not None
+                st = self._state
+            if prev_pg in _PLAYGROUND_EFFECTS or had_pend:
+                self._apply_triggers_and_led(
+                    st, _PRESET_SPECS[st.preset], yield_active=False, l2=l2, r2=r2,
+                    now=ts, flash_mode=False, sync_adapt=False, flush=True,
+                )
+            with self._lock:
                 self._playground_active = "rain_vcm"
                 self._playground_expires_at = ts + _PLAYGROUND_TTL_S
             if not is_mock and str(getattr(self._engine, "effective_connection_mode", "")) == "usb":
@@ -762,6 +776,7 @@ class EasyPresetController:
         l2_down = l2 >= _R2_MID_PULL_THRESHOLD
         r2_down = r2 >= _R2_MID_PULL_THRESHOLD
         with self._lock:
+            self._playground_active = None
             self._playground_active = None
             self._playground_expires_at = None
             self._rumble_expires_at = None
@@ -848,12 +863,15 @@ def _validate_autostart_executable(raw: str) -> str:
         raise ValueError("Invalid executable path for autostart")
     exe = raw.strip()
     norm = exe.replace("\\", "/")
+    segs = [s for s in norm.split("/")[1:] if s]
     if (
-        not exe or norm.startswith(("//", "/??/")) or exe.endswith(("\\", "/"))
+        not exe or len(exe) > 512 or norm.startswith(("//", "/??/")) or exe.endswith(("\\", "/"))
         or len(exe) < 4 or not (exe[0].isascii() and exe[0].isalpha() and exe[1] == ":")
         or exe[2] not in ("\\", "/") or ":" in exe[2:] or ".." in norm.split("/")
+        or any(c in "*?<>|" for c in exe[2:]) or not exe.casefold().endswith(".exe")
+        or any(_fg.is_windows_reserved_name(s) or s.endswith((" ", ".")) for s in segs)
     ):
-        raise ValueError("Autostart executable must be an absolute local drive file path")
+        raise ValueError("Autostart executable must be an absolute local .exe file path")
     return exe
 def build_autostart_command(
     *, port: int = 8765, executable: str | None = None, frozen: bool | None = None
@@ -947,12 +965,21 @@ def get_autostart_audit(
     cmd_exe, port_val = _extract_autostart_exe_and_port(raw_cmd)
     result["port"] = port_val
     cur_exe = (sys.executable if executable is None else str(executable)).strip()
-    if cmd_exe:
+    try:
+        safe_exe = _validate_autostart_executable(cmd_exe) if cmd_exe else ""
+    except ValueError:
+        safe_exe = ""
+    if not safe_exe:
+        result["stale_path"] = True
+    else:
         try:
-            exists = pathlib.Path(cmd_exe).exists()
+            exists = pathlib.Path(safe_exe).exists()
         except OSError:
             exists = False
-        mismatch = bool(cur_exe and cmd_exe.casefold() != cur_exe.casefold())
+        mismatch = bool(
+            cur_exe
+            and os.path.normpath(safe_exe).casefold() != os.path.normpath(cur_exe).casefold()
+        )
         result["stale_path"] = (not exists) or mismatch
     try:
         with wr.OpenKey(wr.HKEY_CURRENT_USER, STARTUP_APPROVED_REG_PATH, 0, wr.KEY_READ) as key:

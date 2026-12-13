@@ -91,16 +91,18 @@ class Fw2RuntimeCoordinator:
     @property
     def dock_sleep_active(self) -> bool: return self._dock_sleep.is_active
     def on_enter_yield(self) -> None:
-        self._hardware_deck.reset()
-        self._power_guardian.reset()
-        self._dock_sleep.reset()
-        self._heartbeat.reset()
-        self._led_effects.clear_flash()
         with self._lock:
             self._reset_gen += 1
+            self._heartbeat.reset()
             ov = self._ov
             ov.disarm, ov.mute_led, ov.eco_mpr_clear = False, None, ov.eco_mpr_clear or ov.eco
             ov.eco, ov.eco_mpr, ov.eco_lb, ov.dock_sleep = False, None, None, False
+        self._hardware_deck.reset()
+        self._power_guardian.reset()
+        self._dock_sleep.reset()
+        self._led_effects.clear_flash()
+        with self._lock:
+            self._heartbeat.reset()
     def on_transport_reset(self, *, raw_imu_calibration: bytes | None,
                            connection_mode: ConnectionMode, connected: bool) -> None:
         self.on_enter_yield()
@@ -194,9 +196,12 @@ class Fw2RuntimeCoordinator:
         if changed is None:
             return _NO_EFFECT
         pc = self._power_guardian.config
-        hb = self._heartbeat.tick(
-            pg.low_battery_heartbeat_tier, now=now, yield_active=False,
-            enabled=pc.enabled and pc.low_battery_heartbeat_enabled)
+        with self._lock:
+            if gen != self._reset_gen:
+                return _NO_EFFECT
+            hb = self._heartbeat.tick(
+                pg.low_battery_heartbeat_tier, now=now, yield_active=False,
+                enabled=pc.enabled and pc.low_battery_heartbeat_enabled)
         chord_bt = m == "bluetooth" and bool(dk and "chord_bt_disconnect" in dk.actions_fired)
         bt = bool((pg.should_disconnect_bt or dock.should_disconnect_bt or chord_bt)
                   and not is_mock and mac_address
@@ -329,17 +334,8 @@ class Fw2RuntimeCoordinator:
         return st, changed
     def disconnect_bluetooth(self, mac_address: str, *, connection_mode: ConnectionMode,
                              connected: bool) -> _Dict:
-        err: tuple[int, str] | None = (
-            (50, "Requires an active Bluetooth link") if connection_mode != "bluetooth"
-            else (1167, "No active Bluetooth connection") if not connected
-            else (87, "Bluetooth MAC unavailable (0x09)") if not mac_address.strip() else None)
-        res = (_pg.BtDisconnectResult(False, _pg.mask_mac_address(mac_address), 0, err[0], err[1])
-               if err is not None
-               else _pg.disconnect_bluetooth_device(mac_address, ops=self._bt_disconnect_ops)
-               ).to_dict()
-        with self._lock:
-            self._last_bt_disconnect = dict(res)
-        return res
+        return _pe.run_guarded_bt_disconnect(
+            self, _pg, mac_address, connection_mode=connection_mode, connected=connected)
     def update_led_effects_config(self, patch: Mapping[str, Any]) -> tuple[_Dict, bool]:
         st = self._led_effects.update_config(patch)
         with self._lock:
@@ -382,12 +378,9 @@ class Fw2RuntimeCoordinator:
                 if self._stopping:
                     raise RuntimeError("Stopping")
                 sgen, cur_srv = self._stop_gen, self._dsu
-            if (cur := cur_srv.get_status())["running"]:
-                if (cur["host"], cur["port"]) == (cand["host"], cand["port"]):
-                    return cur
-                with self._lock:
-                    self._dsu_running = False
-                await cur_srv.stop()
+            cur = cur_srv.get_status()
+            if cur["running"] and (cur["host"], cur["port"]) == (cand["host"], cand["port"]):
+                return cur
             await cand_srv.start()
             with self._lock:
                 if not (stop_cand := self._stopping or self._stop_gen != sgen):
@@ -395,6 +388,8 @@ class Fw2RuntimeCoordinator:
             if stop_cand:
                 await cand_srv.stop()
                 raise RuntimeError("Stopping")
+            if cur["running"] and cur_srv is not cand_srv:
+                await cur_srv.stop()
             return cand_srv.get_status()
     async def stop_dsu(self) -> _Dict:
         async with self._get_dsu_lock():

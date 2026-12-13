@@ -32,52 +32,19 @@ _TH32CS_SNAPPROCESS: int = 0x00000002
 _INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
 _MAX_SNAP_PROCS: int = 4096
 
-IGNORED_NON_GAME_EXES: frozenset[str] = frozenset(
-    {
-        "applicationframehost.exe",
-        "battle.net.exe",
-        "beservice.exe",
-        "brave.exe",
-        "chrome.exe",
-        "cmd.exe",
-        "code.exe",
-        "discord.exe",
-        "ds5-senselink.exe",
-        "ds5senselink.exe",
-        "dualsense-bridge.exe",
-        "dualsensebridge.exe",
-        "dwm.exe",
-        "eadesktop.exe",
-        "ealauncher.exe",
-        "easyanticheat.exe",
-        "easyanticheat_eos.exe",
-        "epicgameslauncher.exe",
-        "explorer.exe",
-        "firefox.exe",
-        "galaxyclient.exe",
-        "goglauncher.exe",
-        "lockapp.exe",
-        "msedge.exe",
-        "opera.exe",
-        "playnite.desktopapp.exe",
-        "playnite.fullscreenapp.exe",
-        "powershell.exe",
-        "pwsh.exe",
-        "python.exe",
-        "pythonw.exe",
-        "searchhost.exe",
-        "shellexperiencehost.exe",
-        "start_protected_game.exe",
-        "startmenuexperiencehost.exe",
-        "steam.exe",
-        "steamwebhelper.exe",
-        "taskmgr.exe",
-        "ubisoftconnect.exe",
-        "upc.exe",
-        "vgc.exe",
-        "windowsterminal.exe",
-    }
-)
+IGNORED_NON_GAME_EXES: frozenset[str] = frozenset({
+    "applicationframehost.exe", "battle.net.exe", "beservice.exe", "brave.exe",
+    "chrome.exe", "cmd.exe", "code.exe", "discord.exe",
+    "ds5-senselink.exe", "ds5senselink.exe", "dualsense-bridge.exe", "dualsensebridge.exe",
+    "dwm.exe", "eadesktop.exe", "ealauncher.exe", "easyanticheat.exe",
+    "easyanticheat_eos.exe", "epicgameslauncher.exe", "explorer.exe", "firefox.exe",
+    "galaxyclient.exe", "goglauncher.exe", "lockapp.exe", "msedge.exe",
+    "opera.exe", "playnite.desktopapp.exe", "playnite.fullscreenapp.exe", "powershell.exe",
+    "pwsh.exe", "python.exe", "pythonw.exe", "searchhost.exe",
+    "shellexperiencehost.exe", "start_protected_game.exe", "startmenuexperiencehost.exe",
+    "steam.exe", "steamwebhelper.exe", "taskmgr.exe", "ubisoftconnect.exe",
+    "upc.exe", "vgc.exe", "windowsterminal.exe",
+})
 
 
 class _SnapProcEntry32W(ctypes.Structure):
@@ -416,6 +383,18 @@ class ProcessLoopbackAutoFollower:
             self._clear_pending_locked()
             self._last_reason = "manual_pin" if target_pid is not None else "manual_cleared"
 
+    def clear_manual_pin_if_matches(self, target_pid: int) -> bool:
+        """Atomically clear manual pin only if currently pinned to target_pid."""
+        with self._lock:
+            if self._manual_pin_pid != target_pid:
+                return False
+            self._state_gen += 1
+            self._manual_pin_pid = None
+            self._attached_pid, self._attached_exe = None, ""
+            self._clear_pending_locked()
+            self._last_reason = "manual_cleared"
+            return True
+
     def _is_candidate_eligible_locked(
         self, fg: ForegroundProcess | None, matched_game: GameMetadata | None, *, now: float
     ) -> tuple[int, str] | None:
@@ -460,6 +439,35 @@ class ProcessLoopbackAutoFollower:
         self._attached_pid, self._attached_exe = None, ""
         return None
 
+    def _decision_valid_locked(
+        self, dec: AutoFollowDecision, expected_gen: int | None, ts: float | None
+    ) -> bool:
+        if expected_gen is not None and expected_gen != self._state_gen:
+            return False
+        if not self._supported or not self._config.enabled or self._manual_pin_pid is not None:
+            return False
+        if dec.action == "attach":
+            if dec.target_pid is None:
+                return False
+            denied_ts = self._denied_pids.get(dec.target_pid)
+            if denied_ts is not None:
+                if ts is None or (ts - denied_ts) <= 300.0:
+                    return False
+                del self._denied_pids[dec.target_pid]
+            return True
+        return dec.action == "fallback_system"
+
+    def can_commit_decision(
+        self, dec: AutoFollowDecision, *, expected_gen: int | None = None, now: float | None = None
+    ) -> bool:
+        """Return True iff decision & generation are still valid for commit."""
+        ts = _req_now(now) if now is not None else None
+        with self._lock:
+            ok = self._decision_valid_locked(dec, expected_gen, ts)
+            if not ok:
+                self._clear_pending_locked()
+            return ok
+
     def commit_decision(
         self,
         dec: AutoFollowDecision,
@@ -470,31 +478,16 @@ class ProcessLoopbackAutoFollower:
         """Commit an attach or fallback_system decision iff state/generation still valid."""
         ts = _req_now(now) if now is not None else None
         with self._lock:
-            if expected_gen is not None and expected_gen != self._state_gen:
+            if not self._decision_valid_locked(dec, expected_gen, ts):
                 self._clear_pending_locked()
                 return False
-            if not self._supported or not self._config.enabled or self._manual_pin_pid is not None:
-                self._clear_pending_locked()
-                return False
-            if dec.action == "attach":
-                if dec.target_pid is None:
-                    return False
-                denied_ts = self._denied_pids.get(dec.target_pid)
-                if denied_ts is not None:
-                    if ts is None or (ts - denied_ts) <= 300.0:
-                        self._clear_pending_locked()
-                        return False
-                    del self._denied_pids[dec.target_pid]
-                self._clear_pending_locked()
+            self._clear_pending_locked()
+            if dec.action == "attach" and dec.target_pid is not None:
                 self._attached_pid, self._attached_exe = dec.target_pid, dec.target_exe
-                self._last_reason = dec.reason
-                return True
-            if dec.action == "fallback_system":
-                self._clear_pending_locked()
+            else:
                 self._attached_pid, self._attached_exe = None, ""
-                self._last_reason = dec.reason
-                return True
-            return False
+            self._last_reason = dec.reason
+            return True
 
     def rollback_pending(self, reason: str = "apply_failed") -> None:
         """Clear pending debounce state after a failed backend configure without mutating attach."""
@@ -582,6 +575,8 @@ class _FollowEngineHost(Protocol):
     _haptics_baseline: Any
     _transport: Any
     _latest_input: Any
+    _last_sent_command: OutputCommand | None
+    _motors_active: bool
     _explicit_mock: bool
     _flush_lock: threading.Lock
     _probe_in_flight: bool
@@ -685,11 +680,8 @@ def _sync_chains_f7_pid(host: Any, pid: int | None) -> None:
 
 
 def _apply_auto_follow_step(
-    host: _FollowEngineHost,
-    fg: ForegroundProcess | None,
-    game: GameMetadata | None,
-    *,
-    now: float | None,
+    host: _FollowEngineHost, fg: ForegroundProcess | None, game: GameMetadata | None,
+    *, now: float | None,
 ) -> None:
     af = host._fw3._auto_follow
     af.set_supported(host._fw3._process_loopback_supported, host._fw3._os_build)
@@ -699,15 +691,16 @@ def _apply_auto_follow_step(
         return
     target_pid = dec.target_pid if dec.action == "attach" else None
     try:
-        host._fw3.configure_process_loopback(
+        st, _ = host._fw3.configure_process_loopback(
             target_pid, include_tree=True, is_mock=lambda: host.is_mock,
             apply_factory_cb=lambda f: host._audio.apply_capture_factory(host._live_haptics, f),
             _from_auto_follow=True, _exe_override=dec.target_exe,
+            _expected_af_gen=gen, _af_decision=dec, _af_now=now,
         )
     except (ProcessLoopbackUnsupportedError, OSError, RuntimeError, ValueError):
         af.rollback_pending("apply_failed")
         return
-    if af.commit_decision(dec, expected_gen=gen, now=now):
+    if st.get("auto_follow_attached_pid") == target_pid and af.state_gen == gen:
         _sync_chains_f7_pid(host, target_pid)
 
 
@@ -735,15 +728,47 @@ def _apply_foreground_snapshot(
 ) -> tuple[bool, bool]:
     changed, needs_mute = False, False
     if need_profile:
+        fg_pid = fg.pid if (fg is not None and fg.pid > 0) else None
         changed, needs_mute = host._policy.sync_foreground_game(
             exe, game, connection_mode=host.effective_connection_mode,
-            now=now, defer_speaker_mute=defer_speaker_mute,
+            now=now, defer_speaker_mute=defer_speaker_mute, fg_pid=fg_pid,
         )
         if changed:
             _sync_game_profile_haptics(host, game)
     if need_follow:
         _apply_auto_follow_step(host, fg, game, now=now)
     return changed, needs_mute
+
+
+def _disarm_host_for_manual_pause(host: _FollowEngineHost) -> None:
+    tx = host._transport
+    if getattr(tx, "is_connected", False) and not host._policy.yield_active:
+        off = TriggerEffect(mode="off")
+        cmd = OutputCommand(
+            left_trigger=off, right_trigger=off,
+            enable_rumble=bool(getattr(host, "_motors_active", False)),
+        )
+        with contextlib.suppress(OSError, RuntimeError):
+            tx.send_output(cmd)
+            if hasattr(host, "_motors_active"):
+                host._motors_active = False
+            if hasattr(host, "_last_sent_command"):
+                host._last_sent_command = cmd
+
+
+def finalize_pl_auto_follow_state(
+    coord: Any, gen: int, pid: int | None, af: bool | None, from_af: bool,
+    af_gen: int | None, af_dec: Any, af_now: float | None,
+) -> None:
+    if from_af and af_gen is not None and af_dec is not None:
+        coord._auto_follow.commit_decision(af_dec, expected_gen=af_gen, now=af_now)
+    if af is not None:
+        coord._auto_follow.set_enabled(af)
+    if not from_af:
+        with coord._lock:
+            still_target = coord._active_pgen == gen and coord._ppid == pid
+        if still_target:
+            coord._auto_follow.on_manual_configure(pid)
 
 
 class _ProcessFollowEngineMixin:
@@ -800,16 +825,11 @@ class _ProcessFollowEngineMixin:
         self: _FollowEngineHost, paused: bool, *, now: float | None = None
     ) -> dict[str, Any]:
         """Toggle manual bridge pause (disarms 0x05, yields HID, pauses Live Haptics)."""
-        def _disarm() -> None:
-            tx = self._transport
-            if getattr(tx, "is_connected", False) and not self._policy.yield_active:
-                off = TriggerEffect(mode="off")
-                with self._flush_lock, contextlib.suppress(OSError, RuntimeError):
-                    tx.send_output(OutputCommand(left_trigger=off, right_trigger=off))
-
         self._policy.set_manual_pause(
-            paused, connection_mode=self.effective_connection_mode, now=now, disarm_cb=_disarm,
+            paused, connection_mode=self.effective_connection_mode, now=now,
+            disarm_cb=lambda: _disarm_host_for_manual_pause(self),
         )
+        _sync_game_profile_haptics(self, self._policy.active_game)
         if self._policy.yield_active:
             self._record_yield_wiretap(now=now)
         else:
@@ -926,8 +946,13 @@ class _ProcessFollowEngineMixin:
                 self._arbiter.select_default_profile(fb.to_output_command(), label=fb.id)
                 self._default_profile_id = fb.id
                 self._fw3.sync_primary_slot_profile(fb.id)
-                _ProcessFollowEngineMixin._sync_profile_haptics_dsp(self, fb)
                 need_flush = True
+            ag = self._policy.active_game
+            if ag is not None and ag.profile_id == profile_id:
+                self._arbiter.clear_layer("GAME_PROFILE")
+                need_flush = True
+            if need_flush:
+                _sync_game_profile_haptics(self, ag)
         if need_flush:
             self._flush_output_safe(note="profile:default")
         return True
@@ -937,22 +962,23 @@ class _ProcessFollowEngineMixin:
             prof = self._profiles.reset_builtin(profile_id)
             if self._default_profile_id == prof.id:
                 self._arbiter.select_default_profile(prof.to_output_command(), label=prof.id)
-                _ProcessFollowEngineMixin._sync_profile_haptics_dsp(self, prof)
                 need_flush = True
+            ag = self._policy.active_game
+            if ag is not None and ag.profile_id == prof.id and not self._policy.yield_active:
+                self._arbiter.set_layer("GAME_PROFILE", prof.to_output_command(), label=prof.id)
+                need_flush = True
+            if need_flush:
+                _sync_game_profile_haptics(self, ag)
         if need_flush:
             self._flush_output_safe(note=f"profile:{prof.id}")
         return prof
 
 
-def _sync_game_profile_haptics(host: _FollowEngineHost, game: GameMetadata | None) -> None:
-    with host._policy.lock, contextlib.suppress(KeyError, ValueError):
-        prof_id = (
-            game.profile_id
-            if (game is not None and not host._policy.yield_active)
-            else host._default_profile_id
-        )
-        prof = host._profiles.get(prof_id)
-        _ProcessFollowEngineMixin._sync_profile_haptics_dsp(host, prof)
+def _sync_game_profile_haptics(host: _FollowEngineHost, _game: GameMetadata | None) -> None:
+    from dualsense_bridge.core._runtime._profile_overrides import sync_effective_profile_overrides
+
+    with host._policy.lock:
+        sync_effective_profile_overrides(host)
 
 
 __all__ = [

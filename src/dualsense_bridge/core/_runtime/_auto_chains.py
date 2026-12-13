@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import pathlib
 import re
 import threading
@@ -15,7 +16,11 @@ from dualsense_bridge.audio import _session_probe as _sp
 from dualsense_bridge.audio import endpoint_volume as _ep_vol
 from dualsense_bridge.audio import wasapi_com as _wcom
 from dualsense_bridge.core._runtime import _process_follow as _pf
-from dualsense_bridge.core._runtime._easy_prefs import EasyPrefsStore
+from dualsense_bridge.core._runtime._easy_prefs import (
+    _MAX_ID_ITEMS,
+    EasyPrefsStore,
+    _sanitize_id,
+)
 from dualsense_bridge.core._runtime._easy_preset import EasyPresetController
 from dualsense_bridge.core.win32_tray import get_autostart_enabled, set_autostart_enabled
 from dualsense_bridge.doctor import conflicts as _dc
@@ -73,12 +78,34 @@ def is_emulator_active(
         or _low(fg_exe) in EMULATOR_EXES
         or (running_exes and any(_low(e) in EMULATOR_EXES for e in running_exes)))
 def _sanitize_game_id(raw: object) -> str:
-    if not isinstance(raw, str):
-        raise ValueError("game_id must be a string")
-    cleaned = raw.strip().lower()
-    if not cleaned or len(cleaned) > 64 or not all(c.isalnum() or c in "_-" for c in cleaned):
-        raise ValueError(f"Invalid game_id: {raw!r}")
-    return cleaned
+    return _sanitize_id(raw)
+
+
+def _req_finite_float(
+    name: str, value: object, *, min_v: float | None = None, max_v: float | None = None
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric, got {type(value).__name__}")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} exceeds float range") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_v is not None and val < min_v:
+        raise ValueError(f"{name} must be >= {min_v}, got {value!r}")
+    if max_v is not None and val > max_v:
+        raise ValueError(f"{name} must be <= {max_v}, got {value!r}")
+    return val
+
+
+def _is_af_pid_denied(af: Any, pid: int, now: float | None) -> bool:
+    if af is None or not callable(fn := getattr(af, "is_pid_denied", None)):
+        return False
+    try:
+        return bool(fn(pid, now=now))
+    except TypeError:
+        return bool(fn(pid))
 
 
 def _norm_id_hex(val: str) -> str:
@@ -166,16 +193,23 @@ class AutoAutomationChains:
         self._conflict_probe, self._hid_enumerator = (
             conflict_probe, hid_enumerator or enumerate_dualsense_hid_devices)
         self._pid_alive_fn = pid_alive_fn
-        self._idle_pause_s, self.allow_mock = max(1.0, float(idle_pause_s)), bool(allow_mock)
+        self._idle_pause_s = _req_finite_float(
+            "idle_pause_s", idle_pause_s, min_v=1.0, max_v=86400.0
+        )
+        self.allow_mock = bool(allow_mock)
         self._lock = threading.Lock()
         self._haptics_auto_owned = self._manual_haptics_override = self._dsu_auto_started = False
         self._last_f7_pid: int | None = None
         self._telemetry_auto_source: str | None = None
-        self._last_sess_ts = self._last_t3_ts = self._last_conflict_ts = 0.0
+        self._runtime_gen: int = 0
+        self._last_sess_ts: float | None = None
+        self._last_t3_ts: float | None = None
+        self._last_conflict_ts: float | None = None
         self._hotplug_wakeup, self._hijack_wakeup = threading.Event(), threading.Event()
         self._hid_removal_pending = threading.Event()
         self._watchers: list[Any] = []
         self._watchers_starting = False
+        self._watchers_wanted = False
         self._watchers_gen = 0
         self._notified_keys: set[str] = set()
         self._in_flight_notify_keys: set[str] = set()
@@ -203,7 +237,7 @@ class AutoAutomationChains:
         self._set_flag(_last_f7_pid=pid)
 
     def mark_bt_promoted_to_usb(self, now: float | None = None) -> None:
-        ts = time.monotonic() if now is None else float(now)
+        ts = time.monotonic() if now is None else _req_finite_float("now", now)
         self._set_flag(_bt_promoted_ts=ts, _usb_after_bt_locked=False)
 
     def _start_live_haptics_auto(self, is_mock: bool) -> Any:
@@ -247,6 +281,7 @@ class AutoAutomationChains:
         self._set_flag(_manual_haptics_override=False)
     def reset_runtime_flags(self) -> None:
         with self._lock:
+            self._runtime_gen += 1
             self._haptics_auto_owned = False
             self._dsu_auto_started = False
             self._telemetry_auto_source = None
@@ -266,6 +301,7 @@ class AutoAutomationChains:
         self, *, active_game: Any, yield_active: bool, connected: bool,
         is_mock: bool, idle_s: float, auto_adapt: bool, eco_active: bool,
     ) -> str:
+        clean_idle_s = _req_finite_float("idle_s", idle_s, min_v=0.0)
         with self._lock:
             skip_mock = self._skip_mock(is_mock)
             manual_override = self._manual_haptics_override
@@ -279,7 +315,11 @@ class AutoAutomationChains:
             return "yield_paused"
         if not auto_adapt or manual_override:
             return "skipped"
-        if eco_active or not connected or (active_game is None and idle_s >= self._idle_pause_s):
+        if (
+            eco_active
+            or not connected
+            or (active_game is None and clean_idle_s >= self._idle_pause_s)
+        ):
             if owned and st.running and not st.paused:
                 lh.set_paused(True, reason="idle")
                 return "auto_paused"
@@ -300,8 +340,10 @@ class AutoAutomationChains:
     def _pick_session(
         sessions: Sequence[_sp.ActiveAudioSession], *,
         fg_pid: int | None, fg_exe: str | None, active_game: Any = None,
+        extra_ignored: Collection[str] = (),
     ) -> _sp.ActiveAudioSession | None:
-        un = [s for s in sessions if not s.muted and s.exe_name.lower() not in _IGNORED_AUDIO_EXES]
+        ignored = _IGNORED_AUDIO_EXES | frozenset(_low(e) for e in extra_ignored if _low(e))
+        un = [s for s in sessions if not s.muted and s.exe_name.lower() not in ignored]
         low, exes = _low(fg_exe), getattr(active_game, "exe_names", ()) or getattr(
             active_game, "executables", ())
         g_exes = frozenset(_low(e) for e in exes)
@@ -331,15 +373,13 @@ class AutoAutomationChains:
                 if isinstance(st, dict) and st.get("supported") is False:
                     return False
         return True
-    def _maybe_clear_stale_f7(self, active_game: Any) -> int | None:
+    def _maybe_clear_stale_f7(self, active_game: Any, *, now: float | None = None) -> int | None:
         with self._lock:
             prev_pid = self._last_f7_pid
         if prev_pid is None:
             return None
         af = self._get_auto_follower()
-        pid_denied = af is not None and bool(
-            getattr(af, "is_pid_denied", lambda _p: False)(prev_pid)
-        )
+        pid_denied = _is_af_pid_denied(af, prev_pid, now)
         alive_fn = self._pid_alive_fn or _pf.is_win32_pid_alive
         if not pid_denied and alive_fn(prev_pid) and (
             active_game is not None
@@ -359,6 +399,7 @@ class AutoAutomationChains:
         self, *, active_game: Any, fg_pid: int | None, fg_exe: str | None,
         yield_active: bool, is_mock: bool, now: float, auto_adapt: bool = True,
     ) -> int | None:
+        ts = _req_finite_float("now", now)
         if not self._is_process_loopback_supported():
             return None
         af = self._get_auto_follower()
@@ -374,18 +415,19 @@ class AutoAutomationChains:
         with self._lock:
             if self._manual_haptics_override:
                 return None
-            if (now - self._last_sess_ts) < _SESS_INTERVAL_S:
+            if self._last_sess_ts is not None and (ts - self._last_sess_ts) < _SESS_INTERVAL_S:
                 return self._last_f7_pid
-            self._last_sess_ts = now
-        chosen = self._pick_session(self._session_lister(min_peak=0.005),
-                                    fg_pid=fg_pid, fg_exe=fg_exe, active_game=active_game)
-        denied = chosen is not None and af is not None and bool(
-            getattr(af, "is_pid_denied", lambda _p: False)(chosen.pid)
+            self._last_sess_ts = ts
+        extra_ign: Collection[str] = ()
+        with contextlib.suppress(Exception):
+            extra_ign = self._prefs_store().get_ignored_exes()
+        chosen = self._pick_session(
+            self._session_lister(min_peak=0.005),
+            fg_pid=fg_pid, fg_exe=fg_exe, active_game=active_game, extra_ignored=extra_ign,
         )
+        denied = chosen is not None and _is_af_pid_denied(af, chosen.pid, ts)
         if chosen is None or denied:
-            if denied and chosen is not None:
-                self._on_f7_pid_denied(chosen.pid)
-            return self._maybe_clear_stale_f7(active_game)
+            return self._maybe_clear_stale_f7(active_game, now=ts)
         with self._lock:
             if chosen.pid == self._last_f7_pid:
                 return chosen.pid
@@ -425,12 +467,17 @@ class AutoAutomationChains:
     def maybe_scan_secondary_pads(
         self, *, yield_active: bool, is_mock: bool, now: float, force: bool = False
     ) -> bool:
+        ts = _req_finite_float("now", now)
         if yield_active or (is_mock and not self.allow_mock):
             return False
         with self._lock:
-            if not force and (now - self._last_t3_ts) < _T3_INTERVAL_S:
+            if (
+                not force
+                and self._last_t3_ts is not None
+                and (ts - self._last_t3_ts) < _T3_INTERVAL_S
+            ):
                 return False
-            self._last_t3_ts = now
+            self._last_t3_ts = ts
         with contextlib.suppress(OSError, RuntimeError):
             self._engine.scan_controllers()
             return True
@@ -441,37 +488,55 @@ class AutoAutomationChains:
     ) -> _Dict:
         """P3: Bind ONLY active racing sim telemetry port & auto-start/stop DSU on emulators."""
         src = resolve_telemetry_source(active_game, fg_exe) if auto_adapt else None
+        with self._lock:
+            gen, cur_tel = self._runtime_gen, self._telemetry_auto_source
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            if src is not None and src != self._telemetry_auto_source:
-                if not (self._telemetry_auto_source is None
-                        and self._engine.get_telemetry_status().get("running")):
+            if src is not None and src != cur_tel:
+                if not (cur_tel is None and self._engine.get_telemetry_status().get("running")):
                     await self._engine._telemetry.start(sources=frozenset({src}))
-                    self._telemetry_auto_source = src
-            elif src is None and self._telemetry_auto_source is not None:
+                    with self._lock:
+                        stale = self._runtime_gen != gen
+                        if not stale:
+                            self._telemetry_auto_source = src
+                    if stale:
+                        await self._engine.stop_telemetry()
+            elif src is None and cur_tel is not None:
                 await self._engine.stop_telemetry()
-                self._telemetry_auto_source = None
+                with self._lock:
+                    if self._runtime_gen == gen:
+                        self._telemetry_auto_source = None
         emu = is_emulator_active(active_game, fg_exe, running_exes) if auto_adapt else False
+        with self._lock:
+            cur_dsu = self._dsu_auto_started
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            if (emu and not self._dsu_auto_started
-                    and not self._engine.get_dsu_status().get("running")):
+            if emu and not cur_dsu and not self._engine.get_dsu_status().get("running"):
                 await self._engine.start_dsu(host="127.0.0.1", port=dsu_port)
-                self._dsu_auto_started = True
-            elif not emu and self._dsu_auto_started:
+                with self._lock:
+                    stale_dsu = self._runtime_gen != gen
+                    if not stale_dsu:
+                        self._dsu_auto_started = True
+                if stale_dsu:
+                    await self._engine.stop_dsu()
+            elif not emu and cur_dsu:
                 await self._engine.stop_dsu()
-                self._dsu_auto_started = False
-        return {"telemetry_source": self._telemetry_auto_source,
-                "dsu_auto_started": self._dsu_auto_started}
+                with self._lock:
+                    if self._runtime_gen == gen:
+                        self._dsu_auto_started = False
+        with self._lock:
+            return {"telemetry_source": self._telemetry_auto_source,
+                    "dsu_auto_started": self._dsu_auto_started}
     def evaluate_usb_after_bt_audio(
         self, *, connection_mode: str, connected: bool, is_mock: bool, now: float
     ) -> bool:
         """T1-HW-06: detect missing 4ch USB audio 8s after BT->USB swap (quiet tray alert)."""
+        ts = _req_finite_float("now", now)
         with self._lock:
             promoted_ts = self._bt_promoted_ts
         if promoted_ts is None or is_mock or not connected or connection_mode != "usb":
             if not connected or connection_mode != "usb":
                 self._set_flag(_bt_promoted_ts=None, _usb_after_bt_locked=False)
             return False
-        elapsed = now - promoted_ts
+        elapsed = ts - promoted_ts
         if elapsed < _USB_AFTER_BT_DELAY_S:
             return False
         if elapsed > _USB_AFTER_BT_WINDOW_S:
@@ -513,10 +578,15 @@ class AutoAutomationChains:
         self, *, now: float, force: bool = False, catalog_games: Sequence[Any] | None = None
     ) -> _Dict:
         """P4: Debounced Win11 conflict & hijack summary + deduped quiet tray alert."""
+        ts = _req_finite_float("now", now)
         with self._lock:
-            if not force and (now - self._last_conflict_ts) < _CONFLICT_DEBOUNCE_S:
+            if (
+                not force
+                and self._last_conflict_ts is not None
+                and (ts - self._last_conflict_ts) < _CONFLICT_DEBOUNCE_S
+            ):
                 return dict(self._cached_conflicts)
-            self._last_conflict_ts = now
+            self._last_conflict_ts = ts
             usb_bt_locked = self._usb_after_bt_locked
         raw_items = list(
             _dc.run_conflict_checks(
@@ -588,10 +658,15 @@ class AutoAutomationChains:
     def dismiss_mod_suggestion(self, game_id: str) -> bool:
         gid = _sanitize_game_id(game_id)
         with self._lock:
-            self._dismissed_mod_suggestions.add(gid)
+            candidate = self._dismissed_mod_suggestions | {gid}
+            if len(candidate) > _MAX_ID_ITEMS:
+                raise ValueError(
+                    f"dismissed_mod_suggestions cannot exceed {_MAX_ID_ITEMS} entries"
+                )
+            self._prefs_store().save_dismissed_mod_suggestions(candidate)
+            self._dismissed_mod_suggestions = candidate
             if self._active_mod_suggestion and self._active_mod_suggestion.get("game_id") == gid:
                 self._active_mod_suggestion = None
-            self._prefs_store().save_dismissed_mod_suggestions(self._dismissed_mod_suggestions)
         return True
     def get_dismissed_mod_suggestions(self) -> frozenset[str]:
         with self._lock:
@@ -623,43 +698,51 @@ class AutoAutomationChains:
                 return False
             self._hijack_wakeup.clear()
             return True
-    def start_watchers(self) -> None:
-        with self._lock:
-            if self._watchers or self._watchers_starting:
-                return
-            self._watchers_starting = True
-            gen = self._watchers_gen
-        dw = DeviceArrivalWatcher()
-        hw = _sp.DefaultAudioHijackWatcher()
-        dw_started = hw_started = False
-        try:
-            dw.start(self._on_device_event)
-            dw_started = True
-            hw.start(lambda _k: self._hijack_wakeup.set())
-            hw_started = True
-        except BaseException:
+    def _run_start_watchers_loop(self) -> None:
+        while True:
             with self._lock:
-                self._watchers_starting = False
-            if hw_started:
-                with contextlib.suppress(Exception):
-                    hw.stop()
-            if dw_started:
-                with contextlib.suppress(Exception):
-                    dw.stop()
-            raise
-        aborted = False
-        with self._lock:
-            self._watchers_starting = False
-            if self._watchers_gen != gen or self._watchers:
-                aborted = True
-            else:
-                self._watchers = [dw, hw]
-        if aborted:
+                if not self._watchers_wanted or self._watchers:
+                    self._watchers_starting = False
+                    return
+                gen = self._watchers_gen
+            dw, hw = DeviceArrivalWatcher(), _sp.DefaultAudioHijackWatcher()
+            dw_started = hw_started = False
+            try:
+                dw.start(self._on_device_event)
+                dw_started = True
+                hw.start(lambda _k: self._hijack_wakeup.set())
+                hw_started = True
+            except BaseException:
+                with self._lock:
+                    self._watchers_starting = False
+                for started, w in ((hw_started, hw), (dw_started, dw)):
+                    if started:
+                        with contextlib.suppress(Exception):
+                            w.stop()
+                raise
+            with self._lock:
+                if self._watchers_gen == gen and self._watchers_wanted and not self._watchers:
+                    self._watchers = [dw, hw]
+                    self._watchers_starting = False
+                    return
+                retry = self._watchers_wanted and not self._watchers
+                if not retry:
+                    self._watchers_starting = False
             for w in (hw, dw):
                 with contextlib.suppress(Exception):
                     w.stop()
+            if not retry:
+                return
+    def start_watchers(self) -> None:
+        with self._lock:
+            self._watchers_wanted = True
+            if self._watchers or self._watchers_starting:
+                return
+            self._watchers_starting = True
+        self._run_start_watchers_loop()
     def stop_watchers(self) -> None:
         with self._lock:
+            self._watchers_wanted = False
             self._watchers_gen += 1
             ws, self._watchers = self._watchers, []
         for w in ws:
@@ -821,17 +904,34 @@ async def on_engine_tick(host: Any, detect_counter: int) -> None:
     )
     if detect_counter > 0:
         await asyncio.to_thread(chains.evaluate_debounced_conflicts, now=now)
+    eff_adapt = bool(st.auto_adapt and getattr(pol, "auto_profile_enabled", True))
     await asyncio.to_thread(
         chains.evaluate_p1_haptics, active_game=pol.active_game, yield_active=pol.yield_active,
         is_mock=is_mock, connected=host._transport.is_connected,
-        idle_s=(now - last_rx) if last_rx else 0.0, auto_adapt=st.auto_adapt,
+        idle_s=(now - last_rx) if last_rx else 0.0, auto_adapt=eff_adapt,
         eco_active=(st.preset == "eco"))
     await asyncio.to_thread(
         chains.evaluate_p2_audio_session, active_game=pol.active_game, fg_exe=fg_exe,
         fg_pid=fg_pid, yield_active=pol.yield_active, is_mock=is_mock,
-        now=now, auto_adapt=st.auto_adapt)
+        now=now, auto_adapt=eff_adapt)
     await chains.evaluate_p3_telemetry_and_dsu(
-        active_game=pol.active_game, fg_exe=fg_exe, auto_adapt=st.auto_adapt)
+        active_game=pol.active_game, fg_exe=fg_exe, auto_adapt=eff_adapt)
+def disarm_multi_pad_secondary_slots(multi_pad: Any) -> None:
+    """Send best-effort 0x05 + (0,0) disarm to connected secondary slots before shutdown."""
+    from dualsense_bridge.protocol.reports import OutputCommand
+    from dualsense_bridge.protocol.triggers import TriggerEffect
+
+    disarm_cmd = OutputCommand(
+        left_trigger=TriggerEffect(mode="off"), right_trigger=TriggerEffect(mode="off"),
+        motor_left=0, motor_right=0, preserve_audio_haptics=True,
+    )
+    for slot in multi_pad.get_status().get("slots", ()):
+        sid = int(slot.get("slot_id", 0))
+        if sid >= 1 and bool(slot.get("connected", False)):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                multi_pad.apply_slot_output(sid, disarm_cmd)
+
+
 __all__ = [
     "EMULATOR_EXES", "AutoAutomationChains", "ensure_pnp_controllers", "get_autostart_enabled",
     "is_emulator_active", "on_engine_start", "on_engine_stop", "on_engine_tick",
