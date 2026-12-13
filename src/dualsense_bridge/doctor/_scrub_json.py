@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import functools
 import json
 import math
@@ -27,7 +26,10 @@ _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _MULTI_US_RE = re.compile(r"_+")
 _KEY_CTRL_WS_RE = re.compile(r"[\t\r\n]+")
 _SLASH_SPACE_RE = re.compile(r"\s*([/\\])\s*")
-_KEY_SEP_TRANS = str.maketrans({"-": "_", " ": "_", ".": "_", "\u00a0": "_", '"': "_", "'": "_"})
+_KEY_SEP_TRANS = str.maketrans({
+    "-": "_", " ": "_", ".": "_", "\u00a0": "_", '"': "_", "'": "_",
+    ":": "_", "[": "_", "]": "_", "(": "_", ")": "_", "$": "_",
+})
 _NON_MAC_WORDS: frozenset[str] = frozenset({"tarmac", "sumac", "emacs", "imac", "imacs", "macos"})
 _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -955,45 +957,18 @@ def scan_prefix_value(
     return um.end(), raw, wrap, wrap
 
 
-_QUOTED_ESC_KEY_RE = re.compile(
-    r'(?:"(?P<mqk>(?:[^"\r\n\\]++'
-    r'|\\(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2}|["\\/bfnrt\']))++)"'
-    r"|'(?P<sqk>(?:[^'\r\n\\]++|\\[^\r\n])++)'"
-    r'|\\"(?P<muk>(?:[^"\r\n\\]++|\\\\(?:\\"|u[0-9A-Fa-f]{4}|[\\/bfnrt])|\\(?!"))++)\\")'
-    r"[ \t\r\n]*[:=][ \t\r\n]*"
-)
+_SN_HASH_KEY_RE = re.compile(r"(?:^|[_/\\])(?:s/n|s_n|sn)(?:[0-9]{0,3})(?:$|[_/\\])")
 
 
-def _decode_escaped_key_str(raw_body: str) -> str | None:
-    if "\\" not in raw_body:
-        return raw_body
-    try:
-        dec = json.loads(f'"{raw_body}"', strict=False)
-        return dec if isinstance(dec, str) else None
-    except ValueError:
-        for wrap in ("'", '"'):
-            try:
-                lit = ast.literal_eval(f"{wrap}{raw_body}{wrap}")
-            except (ValueError, SyntaxError):
-                continue
-            if isinstance(lit, str):
-                return lit
-    return None
-
-
-def _is_escaped_secret_or_mac_key(raw_body: str) -> bool:
-    if len(raw_body) > 1024 or not any(c in raw_body for c in "\\\"'"):
-        return False
-    if (dec := _decode_escaped_key_str(raw_body)) is None:
-        return False
-    if "\\" in dec and (dec2 := _decode_escaped_key_str(dec)) is not None:
-        dec = dec2
-    return _is_json_text_secret_key(dec) or _is_mac_key(dec)
+@functools.lru_cache(maxsize=512)
+def _is_sn_key(key: str) -> bool:
+    lower, _ = _policy_key_and_leaf(key)
+    return "serial" in lower or _SN_HASH_KEY_RE.search(lower) is not None
 
 
 __all__ = [
-    "_QUOTED_ESC_KEY_RE", "_is_escaped_secret_or_mac_key", "_is_json_text_secret_key",
-    "_is_mac_key", "_is_sensitive_key", "_normalize_policy_key", "_policy_key_and_leaf",
-    "mask_embedded_json_spans", "may_be_top_level_json", "restore_masked_json_spans",
-    "scan_balanced_container", "scan_prefix_value", "scrub_json_text",
+    "_is_json_text_secret_key", "_is_mac_key", "_is_sensitive_key", "_is_sn_key",
+    "_normalize_policy_key", "_policy_key_and_leaf", "mask_embedded_json_spans",
+    "may_be_top_level_json", "restore_masked_json_spans", "scan_balanced_container",
+    "scan_prefix_value", "scrub_json_text",
 ]

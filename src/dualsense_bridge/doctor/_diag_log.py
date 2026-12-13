@@ -139,6 +139,7 @@ def _open_shared_read_binary(path: pathlib.Path) -> Any:
 def _ensure_safe_logs_dir(data_dir: pathlib.Path | None = None) -> pathlib.Path:
     base = data_dir if data_dir is not None else user_data_dir(create=True)
     logs_dir = base / "logs"
+    _reject_unsafe_win32_path(logs_dir, label="diagnostic logs directory")
     if _has_reparse_ancestor(logs_dir) or is_symlink_or_reparse_point(logs_dir):
         raise ValueError("Refusing symlink or junction logs directory")
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +252,7 @@ class _GuardedRotatingFileHandler(logging.Handler):
 
     def __init__(self, filename: pathlib.Path, *, level: int) -> None:
         super().__init__(level=level)
+        _reject_unsafe_win32_path(filename, label="diagnostic log")
         self._target_path = filename
         self._backup_path = pathlib.Path(f"{filename}.1")
         self._closed = False

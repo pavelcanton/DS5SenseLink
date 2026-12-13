@@ -51,7 +51,7 @@ _CUT_UNC_SLASH_RE = re.compile(r"^//([^/\r\n\s\"',;:|<>?*]+)/")
 _KV_KEY_WORD = (
     r"(?:(?>(?:(?:[A-Za-z0-9_.-]{1,32}/)?[A-Za-z0-9_.-]{0,32}?"
     r"(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
-    r"|private[ \t\u00a0_-]?key|privatekey|cookie|credential"
+    r"|private[ \t\u00a0_-]?key|privatekey|authorization|cookie|credential"
     r"|(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z])))(?:s/n|s_n|sn|pwd)(?![A-Za-z]))"
     r"[A-Za-z0-9_.-]{0,32}+))|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
 )
@@ -65,7 +65,7 @@ _MAC_KV_WORD = (
 _ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|{_MAC_KV_WORD})"
 _ANY_Q_KV_KEY = (
     r"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{0,48}?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd"
-    r"|secret|private[ \t\u00a0_-]?key|privatekey|cookie|credential"
+    r"|secret|private[ \t\u00a0_-]?key|privatekey|authorization|cookie|credential"
     r"|(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z])))(?:s/n|s_n|sn|pwd)(?![A-Za-z])"
     r"|(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)"
     r"mac(?!_?[Oo][Ss][0-9]{0,3}(?![A-Za-z0-9]))"

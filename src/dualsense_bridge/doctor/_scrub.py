@@ -15,11 +15,11 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from ._scrub_json import (
-    _QUOTED_ESC_KEY_RE,
-    _is_escaped_secret_or_mac_key,
     _is_json_text_secret_key,
     _is_mac_key,
     _is_sensitive_key,
+    _is_sn_key,
+    _normalize_policy_key,
     _policy_key_and_leaf,
     mask_embedded_json_spans,
     may_be_top_level_json,
@@ -32,7 +32,11 @@ from ._scrub_obf import _ANSI_ESC_RE, _IPV6_BODY, strip_ansi_and_ctrl
 from ._scrub_values import (
     _ACTIVE_ENV_SKIP,
     _AMBIGUOUS_ENGLISH_WORDS,
+    _STRICT_HOST_RE,
     _find_wrapped_url_close,
+    scan_edq_val,
+    scan_quoted_val,
+    scrub_quoted_keys,
     search_prefix_near_sep,
 )
 
@@ -130,15 +134,15 @@ _MAC_RE = re.compile(
 _MAC_CORE = (
     r"(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)mac"
     r"(?:s(?![A-Za-z])|[ \t\u00a0_-]?addr(?:ess(?:es)?|s)?)?(?:[0-9]{1,3})?"
-    r"(?:[_-][A-Za-z0-9_-]++|(?-i:[A-Z][A-Za-z0-9_-]*+))?"
+    r"(?:[_-][\w-]++|(?-i:[A-Z][\w-]*+))?"
 )
 _MAC_Q_KEY = (
-    rf"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{{0,48}}?{_MAC_CORE}"
-    r"(?:[ \t\u00a0_./-][A-Za-z0-9_./ \t\u00a0-]{0,48}+)?))"
+    rf"(?>(?:[\w./ \t\u00a0-]{{0,48}}?{_MAC_CORE}"
+    r"(?:[ \t\u00a0_./-][\w./ \t\u00a0-]{0,48}+)?))"
 )
 _MAC_UQ_KEY = (
-    rf"(?:(?<![A-Za-z0-9_-])(?!(?<=\\)(?:[nrtfb]|u[0-9A-Fa-f]{{4}}))|{_JSON_ESC_LB})"
-    rf"(?>(?:[A-Za-z0-9_-]{{0,48}}?{_MAC_CORE}))"
+    rf"(?:(?<![\w-])(?!(?<=\\)(?:[nrtfb]|u[0-9A-Fa-f]{{4}}))|{_JSON_ESC_LB})"
+    rf"(?>(?:[\w-]{{0,48}}?{_MAC_CORE}))"
 )
 _MAC_VAL_ATOM = (
     r"(?:(?:[0-9A-Fa-f]{2}(?:[:-]|[ \t\u00a0])){5}[0-9A-Fa-f]{2}"
@@ -156,8 +160,7 @@ _COMPACT_MAC_RE = re.compile(
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
-    rf"""(?:(?P<kq>\\?"|')(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
-    rf"""|(?P<muk>{_MAC_UQ_KEY})(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*)"""
+    rf"""(?P<muk>{_MAC_UQ_KEY})(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*"""
     r"""(?=(?:\\"|["'])|(?:\r?\n[ \t]*)?[{(\[])""",
     re.IGNORECASE,
 )
@@ -177,16 +180,7 @@ _URL_CREDS_RE = re.compile(
     r"""|[^\s/?#">}\]\\]|\\(?!"))+)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
-_HOST_ONLY_OR_PORT_RE = re.compile(
-    r"^(?:localhost|\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_~.-]+)?\](?::\d{1,5})?"
-    r"|[A-Za-z0-9-]+:\d{1,5}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?)$",
-    re.IGNORECASE,
-)
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
-_QUOTED_HEADER_PREFIX_RE = re.compile(
-    r"""(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)\s*[:=]\s*""",
-    re.IGNORECASE,
-)
 _RAW_HEADER_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)"""
     rf"""\s*[:=](?!\s*(?:["']|\\"))[ \t\u00a0]*"""
@@ -209,7 +203,7 @@ _KNOWN_TOKEN_RE = re.compile(
 )
 _KV_WORDS_CORE = (
     r"(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
-    r"|private[ \t\u00a0_-]?key|privatekey|cookie|credential)"
+    r"|private[ \t\u00a0_-]?key|privatekey|authorization|cookie|credential)"
 )
 _KV_SHORT_CORE = (
     rf"(?:(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z]))|{_JSON_ESC_LB})"
@@ -219,13 +213,6 @@ _KV_SN_CORE = (
     rf"(?:serial(?:[\s_-]?(?:no|num|number))?"
     rf"|(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z]))|{_JSON_ESC_LB})(?:s/n|s_n|sn)(?![A-Za-z]))"
 )
-_KV_Q_KEY_PAT = (
-    rf"(?>(?:[\w./ \t\u00a0-]{{0,48}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})"
-    r"[\w./ \t\u00a0-]{0,48}+))"
-)
-_KV_SN_Q_PAT = (
-    rf"(?>(?:[\w./ \t\u00a0-]{{0,48}}?{_KV_SN_CORE}[\w./ \t\u00a0-]{{0,48}}+))"
-)
 _KV_UQ_SN_PAT = (
     rf"(?>(?:(?:[\w.-]{{1,32}}/)?[\w.-]{{0,32}}?{_KV_SN_CORE}[\w.-]{{0,32}}+))"
 )
@@ -233,9 +220,8 @@ _KV_KEY_PAT = (
     rf"(?>(?:[\w.-]{{0,32}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})[\w.-]{{0,32}}+))"
 )
 _KV_PREFIX_RE = re.compile(
-    rf"""(?:(?P<kq>\\?"|')(?:{_KV_SN_Q_PAT}(?P=kq)\s*[:=#]\s*|{_KV_Q_KEY_PAT}(?P=kq)\s*[:=]\s*)"""
-    rf"""|(?:(?<![A-Za-z0-9_-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?!["']|\\")"""
-    rf"""[ \t\u00a0]*[:=#][ \t\u00a0]*|{_KV_KEY_PAT}(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*))""",
+    rf"""(?:(?<![\w-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?!["']|\\")"""
+    rf"""[ \t\u00a0]*[:=#][ \t\u00a0]*|{_KV_KEY_PAT}(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*)""",
     re.IGNORECASE,
 )
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -349,9 +335,9 @@ def _scrub_home_dir(text: str) -> str:
 def _split_url_creds_at(match: re.Match[str], before: str, tail: str) -> str | None:
     if "@" in before:
         host_cand = before.rsplit("@", 1)[1]
-        if _HOST_ONLY_OR_PORT_RE.match(host_cand) is not None:
+        if _STRICT_HOST_RE.fullmatch(host_cand) is not None:
             return f"{match.group(1)}<redacted>@{host_cand}{tail}@"
-    elif _HOST_ONLY_OR_PORT_RE.match(before) is not None:
+    elif _STRICT_HOST_RE.fullmatch(before) is not None:
         return match.group(0)
     return None
 
@@ -390,12 +376,7 @@ def _scrub_prefix_values(
             break
         val_start = m.end()
         if key_filter is not None:
-            k_txt = (
-                m.group("mqk")
-                or m.group("muk")
-                or (m.group("sqk") if "sqk" in prefix_re.groupindex else None)
-                or ""
-            )
+            k_txt = m.group("muk") or ""
             if not key_filter(k_txt):
                 out.append(text[cursor:val_start])
                 cursor = val_start
@@ -552,6 +533,15 @@ def _scrub_unquoted_raw_header(
     text: str, start: int, in_q: str | None, close_cache: list[Any]
 ) -> tuple[int, str]:
     n = len(text)
+    if start < n and (text.startswith('\\"', start) or text[start] in ('"', "'")):
+        q_end, inner, _, _ = (
+            scan_edq_val if text.startswith('\\"', start) else scan_quoted_val
+        )(text, start)
+        end_pos = _scan_raw_header_end(text, q_end, in_q)
+        keep = end_pos == q_end and (
+            not inner.strip() or inner.strip().lower() in _KV_SAFE_PLACEHOLDERS
+        )
+        return end_pos, text[start:end_pos] if keep else "[REDACTED]"
     if start < n and text[start] in ("{", "[", "("):
         end_pos, _ = scan_balanced_container(text, start, escaped_dq=False, close_cache=close_cache)
         return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
@@ -700,24 +690,37 @@ def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
     return strip_ansi_and_ctrl(text, active_lows=active_lows, url_mode=url_mode)
 
 
-_HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|cookie|cred|s[/_]?n", re.I)
+_HAS_KV_KEY_HINT_RE = re.compile(
+    r"serial|key|token|pass|pwd|secret|auth|cookie|cred|s[/_]?n", re.I
+)
+
+
+def _scan_escaped_raw_hdr(
+    text: str, val_start: int, kq: str, close_cache: list[Any]
+) -> tuple[int, str]:
+    return _scrub_quoted_key_raw_header(text, val_start, None, kq, close_cache=close_cache)
+
+
+def _scrub_quoted_secret_keys(cleaned: str, *, quoted_only: bool) -> str:
+    if not ('"' in cleaned or "'" in cleaned):
+        return cleaned
+    return scrub_quoted_keys(
+        cleaned, quoted_only=quoted_only, scan_val=scan_prefix_value,
+        scan_raw_hdr=_scan_escaped_raw_hdr if quoted_only else None,
+        norm_key=_normalize_policy_key, is_secret=_is_json_text_secret_key,
+        is_mac=_is_mac_key, is_sn=_is_sn_key,
+        safe_vals=_KV_SAFE_PLACEHOLDERS | {"<mac>"}, safe_hdr_vals=_JSON_SAFE_HEADER_VALS,
+    )
 
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
-    if (
-        ('"' in cleaned or "'" in cleaned)
-        and (":" in cleaned or "=" in cleaned)
-        and ("\\" in cleaned or ('"' in cleaned and "'" in cleaned))
-    ):
-        cleaned = _scrub_prefix_values(
-            cleaned, _QUOTED_ESC_KEY_RE, quoted_only=False, key_filter=_is_escaped_secret_or_mac_key
-        )
+    if ":" in cleaned or "=" in cleaned or "#" in cleaned:
+        cleaned = _scrub_quoted_secret_keys(cleaned, quoted_only=True)
     if "://" in cleaned and "@" in cleaned:
         cleaned = _URL_CREDS_RE.sub(_scrub_url_creds_repl, cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
         low_c = cleaned.lower()
         if "authorization" in low_c or "cookie" in low_c:
-            cleaned = _scrub_prefix_values(cleaned, _QUOTED_HEADER_PREFIX_RE, quoted_only=True)
             cleaned = _scrub_raw_http_headers(cleaned)
         if _HAS_KV_KEY_HINT_RE.search(cleaned) is not None:
             cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=True)
@@ -765,14 +768,15 @@ def _scrub_secrets_and_net(cleaned: str) -> str:
     if "_" in cleaned or "-" in cleaned:
         cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
-        if _HAS_KV_KEY_HINT_RE.search(cleaned) is not None:
-            cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=False)
         if "mac" in cleaned.lower():
             if any(ch in cleaned for ch in "{[(\"'"):
                 cleaned = _scrub_prefix_values(
                     cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=True, key_filter=_is_mac_key
                 )
             cleaned = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, cleaned)
+        cleaned = _scrub_quoted_secret_keys(cleaned, quoted_only=False)
+        if _HAS_KV_KEY_HINT_RE.search(cleaned) is not None:
+            cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=False)
     if ":" in cleaned:
         if "[" in cleaned:
             cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
