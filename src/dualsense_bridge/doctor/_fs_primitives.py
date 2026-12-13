@@ -697,8 +697,14 @@ def _collect_secret_pattern(extra_secrets: Sequence[str]) -> re.Pattern[str] | N
                     items.append((len(enc), src))
     if not items:
         return None
+    items.extend(((10, r"<redacted>"), (10, r"\[REDACTED\]")))
     items.sort(key=lambda pair: pair[0], reverse=True)
     return re.compile("|".join(src for _, src in items))
+
+
+def _extra_secret_repl(m: re.Match[str]) -> str:
+    tok = m.group(0)
+    return tok if tok in ("<redacted>", "[REDACTED]") else "<redacted>"
 
 
 def _truncate_scrubbed(text: str, max_len: int) -> str:
@@ -717,7 +723,7 @@ def _scrub_url_plain(
     scrubbed = _strip_ansi_and_ctrl(scrubbed, url_mode=False)
     scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
     if extra_pat is not None:
-        scrubbed = extra_pat.sub("<redacted>", scrubbed)
+        scrubbed = extra_pat.sub(_extra_secret_repl, scrubbed)
     scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
     if not keep_nl:
         scrubbed = _UNICODE_LINE_BREAK_RE.sub(" ", scrubbed)
@@ -762,9 +768,6 @@ def scrub_url_secrets(
     def _leaf_json(s: str) -> str:
         return _scrub_url_plain(s, extra_pat=extra_pat, keep_nl=True)
 
-    def _leaf_post_json(s: str) -> str:
-        return _scrub_url_plain(s, extra_pat=None, keep_nl=True)
-
     if _may_be_top_level_json(text):
         structured = _scrub_json_text(
             _norm_url_json_text(text),
@@ -788,7 +791,7 @@ def scrub_url_secrets(
     if has_ctrl_or_obf and '"' in res and ("{" in res or "[" in res):
         post_masked, post_pairs = _mask_embedded_json_spans(res, extra_secrets=extra_secrets)
         if post_pairs:
-            res = _restore_url_json_pairs(post_masked, post_pairs, _leaf_post_json, ())
+            res = _restore_url_json_pairs(post_masked, post_pairs, _leaf_json, extra_secrets)
     return _truncate_scrubbed(res, max_len)
 
 

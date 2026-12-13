@@ -40,6 +40,7 @@ from ._scrub_obf import (
 from ._scrub_values import (
     _ACTIVE_ENV_SKIP,
     _AMBIGUOUS_ENGLISH_WORDS,
+    _ML_LOG_ONLY_RE,
     _STRICT_HOST_RE,
     _WRAP_VAL_CLOSE,
     _find_wrapped_url_close,
@@ -169,7 +170,7 @@ _MAC_VAL_ATOM = (
 _COMPACT_MAC_RE = re.compile(
     rf"""(?P<pref>(?:(?P<kq>\\?"|')(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
     rf"""|(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
-    r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]*)?|[ \t\u00a0]*)))"""
+    r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]+)?|[ \t\u00a0]*(?:\r?\n[ \t]+)?)))"""
     rf"""(?:(?P<vq>\\"|["'`])[ \t\u00a0]*{_MAC_VAL_ATOM}(?:[ \t\u00a0,;|]++{_MAC_VAL_ATOM})*+"""
     r"""(?P<endq>[ \t\u00a0]*(?P=vq))?"""
     rf"""|{_MAC_VAL_ATOM}(?:[ \t]*[,;|][ \t]*{_MAC_VAL_ATOM})*+)(?![0-9A-Fa-f])""",
@@ -203,17 +204,17 @@ _RAW_HEADER_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')[ \t\u00a0]*{_HDR_KEY_CORE}[ \t\u00a0]*(?P=kq)"""
     r"""\s*[:=](?!\s*(?:["'`«「『【（“„‘]|\\"))[ \t\u00a0]*"""
     rf"""|(?:(?<![\w-])|{_JSON_ESC_LB}){_HDR_KEY_CORE}(?:\*{{1,3}})?"""
-    r"""(?!["']|\\")[ \t\u00a0]*[:=](?:\*{1,3}(?![*\r\n]|$)[ \t\u00a0]*|[ \t\u00a0]*))""",
+    r"""(?!["']|\\")[ \t\u00a0]*(?::(?:\*{1,3}(?!\*)[ \t\u00a0]*|[ \t\u00a0]*)|=[ \t\u00a0]*))""",
     re.IGNORECASE,
 )
 _BEARER_CONTAINER_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})Bearer[ \t\u00a0]+"
-    r"(?=(?:\\\"|[\"'`«「『【（“„‘]|(?:[bBrRuUfF]{1,2})[\"'])|[{\[(])",
+    r"(?=(?:\\\"|[\"'`«「『【（“„‘]|(?:[bBrRuUfF]{1,2})\\?[\"'])|[{\[(])",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})Bearer[ \t\u00a0]+"
-    r"(?!(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])[\"'])"
+    r"(?!(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])\\?[\"'])"
     r"(?:[^\s,;)\"'}}\\]|\\(?!\"))++",
     re.IGNORECASE,
 )
@@ -240,7 +241,7 @@ _KV_UQ_SN_PAT = (
 _KV_KEY_PAT = (
     rf"(?>(?:[\w.-]{{0,32}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})[\w.-]{{0,32}}+))"
 )
-_MD_COLON_SEP = r":(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]*)?(?=\S)|[ \t\u00a0]*)"
+_MD_COLON_SEP = r":(?:\*{1,3}(?!\*)[ \t\u00a0]*|[ \t\u00a0]*)"
 _KV_PREFIX_RE = re.compile(
     rf"""(?:(?<![\w-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?:\*{{1,3}})?(?!["']|\\")"""
     rf"""[ \t\u00a0]*(?:{_MD_COLON_SEP}|[=#][ \t\u00a0]*)|{_KV_KEY_PAT}(?:\*{{1,3}})?"""
@@ -508,11 +509,14 @@ _JSON_SAFE_HEADER_VALS: frozenset[str] = frozenset(
 )
 
 
+_QHDR_TAIL_PAT = (
+    r"""[ \t]*(?:[})\]]|\r?\n|$|,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:)"""
+)
 _JSON_PRIMITIVE_RE = re.compile(
-    r"""^(?:null|none|true|false|n/a|<redacted>|\[redacted\]|redacted)(?=$|[ \t]*[,}\]\r\n])""",
+    rf"""^(?:null|none|true|false|n/a|<redacted>|\[redacted\]|redacted)(?={_QHDR_TAIL_PAT})""",
     re.IGNORECASE,
 )
-_QHDR_AFTER_RE = re.compile(r"[ \t]*(?:[,})\]]|\r?\n|$)")
+_QHDR_AFTER_RE = re.compile(_QHDR_TAIL_PAT)
 _NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
 
 
@@ -524,7 +528,7 @@ def _scrub_quoted_key_raw_header(
         ws_end += 1
     if ws_end >= n:
         return val_start, ""
-    pm = _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 32])
+    pm = _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 128])
     if pm is not None:
         end_pos = ws_end + pm.end()
         return end_pos, text[val_start:end_pos]
@@ -538,12 +542,33 @@ def _scrub_quoted_key_raw_header(
             return c_end, text[val_start:ws_end] + rep
     if "\n" in text[val_start:ws_end] and _NEXT_HDR_LINE_RE.match(text, ws_end) is not None:
         return val_start, ""
-    end_pos = scan_balanced_qhdr_end(text, ws_end, _scan_raw_header_end(text, ws_end, in_q))
+    end_pos = scan_balanced_qhdr_end(text, ws_end, _scan_raw_header_end(text, ws_end, in_q), kq)
     raw_val = text[ws_end:end_pos].strip()
     if not raw_val:
         return end_pos, text[val_start:end_pos]
     is_num = kq in ('"', '\\"') and _JSON_NUM_RE.match(raw_val)
     return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if is_num else "[REDACTED]")
+
+
+def _scrub_next_line_raw_header(
+    text: str, start: int, in_q: str | None, close_cache: list[Any]
+) -> tuple[int, str]:
+    n, indent_s = len(text), start + (2 if text.startswith("\r\n", start) else 1)
+    nl_i = indent_s
+    while nl_i < n and text[nl_i] in (" ", "\t"):
+        nl_i += 1
+    if nl_i >= n or text[nl_i] in ("\r", "\n"):
+        return start, ""
+    if text[nl_i] in ("{", "[", "("):
+        ep, _ = scan_balanced_container(text, nl_i, escaped_dq=False, close_cache=close_cache)
+        return _scan_raw_header_end(text, ep, in_q), text[start:nl_i] + "[REDACTED]"
+    if (
+        nl_i == indent_s or text[nl_i] == "#"
+        or _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
+    ):
+        return start, ""
+    ep, repl = _scrub_unquoted_raw_header(text, nl_i, in_q, close_cache)
+    return ep, text[start:nl_i] + repl
 
 
 def _scrub_unquoted_raw_header(
@@ -552,24 +577,18 @@ def _scrub_unquoted_raw_header(
     n = len(text)
     plen = match_py_str_prefix(text, start) if start < n else 0
     if start < n and (
-        plen > 0
-        or text.startswith('\\"', start)
-        or text[start] in ('"', "'")
-        or text[start] in _WRAP_VAL_CLOSE
+        plen > 0 or text.startswith('\\"', start)
+        or text[start] in ('"', "'") or text[start] in _WRAP_VAL_CLOSE
     ):
-        if plen > 0:
-            q_end, inner, w_open, w_close = scan_quoted_val(text, start + plen)
-        elif text.startswith('\\"', start):
-            q_end, inner, w_open, w_close = scan_edq_val(text, start)
-        elif text[start] in ('"', "'"):
-            q_end, inner, w_open, w_close = scan_quoted_val(text, start)
+        q_pos = start + plen
+        if text.startswith('\\"', q_pos):
+            q_end, inner, w_open, w_close = scan_edq_val(text, q_pos)
+        elif plen > 0 or text[start] in ('"', "'"):
+            q_end, inner, w_open, w_close = scan_quoted_val(text, q_pos)
         else:
             q_end, inner, w_open, w_close = scan_wrapped_val(text, start)
         end_pos = _scan_raw_header_end(text, q_end, in_q)
-        keep = end_pos == q_end and (
-            not inner.strip() or inner.strip().lower() in _KV_SAFE_PLACEHOLDERS
-        )
-        if keep:
+        if end_pos == q_end and (not (lo := inner.strip().lower()) or lo in _KV_SAFE_PLACEHOLDERS):
             return end_pos, text[start:end_pos]
         if end_pos == q_end and w_open in _WRAP_VAL_CLOSE:
             return end_pos, f"{w_open}[REDACTED]{w_close}"
@@ -578,18 +597,10 @@ def _scrub_unquoted_raw_header(
         end_pos, _ = scan_balanced_container(text, start, escaped_dq=False, close_cache=close_cache)
         return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
     if start < n and text[start] in ("\r", "\n"):
-        nl_i = start + (2 if text.startswith("\r\n", start) else 1)
-        while nl_i < n and text[nl_i] in (" ", "\t"):
-            nl_i += 1
-        if nl_i < n and text[nl_i] in ("{", "[", "("):
-            end_pos, _ = scan_balanced_container(
-                text, nl_i, escaped_dq=False, close_cache=close_cache
-            )
-            return _scan_raw_header_end(text, end_pos, in_q), text[start:nl_i] + "[REDACTED]"
+        return _scrub_next_line_raw_header(text, start, in_q, close_cache)
     end_pos = _scan_raw_header_end(text, start, in_q)
     raw_val = text[start:end_pos]
-    stripped = raw_val.strip()
-    keep = (not stripped) or (stripped.lower() in _KV_SAFE_PLACEHOLDERS)
+    keep = (not raw_val.strip()) or (raw_val.strip().lower() in _KV_SAFE_PLACEHOLDERS)
     return end_pos, raw_val if keep else "[REDACTED]"
 
 
@@ -790,15 +801,15 @@ def _scrub_paths_and_hw(cleaned: str) -> str:
 def _scrub_compact_mac_repl(match: re.Match[str]) -> str:
     if not _is_mac_key(match.group("mqk") or match.group("muk") or ""):
         return match.group(0)
-    kq = match.group("kq")
+    kq, pref = match.group("kq"), match.group("pref")
     if kq:
         vq = match.group("vq")
         if vq:
             close_q = vq if match.group("endq") else ""
-            return f"{match.group('pref')}{vq}<mac>{close_q}"
+            return f"{pref}{vq}<mac>{close_q}"
         wrap = kq if kq in ('"', '\\"') else ""
-        return f"{match.group('pref')}{wrap}<mac>{wrap}"
-    return "<mac>"
+        return f"{pref}{wrap}<mac>{wrap}"
+    return f"{pref}<mac>" if "*" in pref else "<mac>"
 
 
 def _scrub_secrets_and_net(cleaned: str) -> str:
@@ -812,11 +823,11 @@ def _scrub_secrets_and_net(cleaned: str) -> str:
         cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
         if "mac" in cleaned.lower():
+            cleaned = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, cleaned)
             if any(ch in cleaned for ch in "{[(\"'`«「『【（“„‘"):
                 cleaned = _scrub_prefix_values(
                     cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=True, key_filter=_is_mac_key
                 )
-            cleaned = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, cleaned)
         cleaned = _scrub_quoted_secret_keys(cleaned, quoted_only=False)
         if _HAS_KV_KEY_HINT_RE.search(cleaned) is not None:
             cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=False)

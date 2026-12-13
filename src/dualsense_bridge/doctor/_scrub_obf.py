@@ -870,28 +870,33 @@ def extract_service_executable(image_path: str) -> str:
     return _normalize_service_exe_prefix(exe) if exe else ""
 
 
-_CHAINED_KEY_VOCAB: frozenset[str] = frozenset({
-    "access", "api", "apikey", "auth", "authorization", "bearer", "bt", "client",
-    "cookie", "cred", "credential", "credentials", "csrf", "device", "eth", "header",
-    "key", "mac", "oauth", "pass", "passwd", "password", "private", "privatekey",
-    "proxy", "pwd", "refresh", "secret", "serial", "session", "set", "signing",
-    "sn", "ssh", "token", "webhook", "wifi", "wlan", "x",
-})
+_CHAINED_KEY_SUFFIX_RE = re.compile(
+    r"^(?!synth_|sk_|gh[pousr]_|my_)(?!.*\d{3})[a-z0-9_/-]{0,40}"
+    r"(?:^|[_/-])(?:api_?key|private_?key|token|password|passwd|pwd|secret"
+    r"|authorization|cookie|credential|credentials|serial(?:_?(?:no|num|number))?"
+    r"|s/n|s_n|sn|mac(?:s|_?addr(?:ess(?:es)?)?)?)(?:_?[0-9]{1,2})?$"
+)
 _QHDR_NEXT_MEMBER_RE = re.compile(
     r"""^[ \t]*,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
 )
 
 
-def is_chained_key_vocab(toks: list[str]) -> bool:
-    return bool(toks) and all(t in _CHAINED_KEY_VOCAB for t in toks)
+def is_chained_key_shape(norm: str) -> bool:
+    return bool(norm) and _CHAINED_KEY_SUFFIX_RE.match(norm) is not None
 
 
-def _advance_qhdr_quote(text: str, i: int, end_pos: int) -> int:
+def _advance_qhdr_quote(
+    text: str, i: int, end_pos: int, kq: str, no_close: dict[str, bool]
+) -> int:
     q = text[i]
+    if no_close[q]:
+        return i + 1
     bs, k = 0, i - 1
     while k >= 0 and text[k] == "\\":
         bs, k = bs + 1, k - 1
-    esc_open, pos = (q == '"' and bs % 2 == 1), i + 1
+    if bs % 2 == 1 and (q == "'" or kq != '\\"'):
+        return i + 1
+    esc_open, pos = (bs % 2 == 1), i + 1
     while pos < end_pos and (j := text.find(q, pos, end_pos)) != -1:
         bs_j, m = 0, j - 1
         while m >= i and text[m] == "\\":
@@ -899,16 +904,17 @@ def _advance_qhdr_quote(text: str, i: int, end_pos: int) -> int:
         if (bs_j % 2 == 1) if esc_open else (bs_j % 2 == 0):
             return j + 1
         pos = j + 1
+    no_close[q] = True
     return i + 1
 
 
-def scan_balanced_qhdr_end(text: str, ws_end: int, end_pos: int) -> int:
-    """Scan quoted-key raw header end while skipping quoted strings and tracking {}/[] depth."""
-    b_d, s_d, i = 0, 0, ws_end
+def scan_balanced_qhdr_end(text: str, ws_end: int, end_pos: int, kq: str = '"') -> int:
+    """Scan quoted-key raw header end in O(N), skipping quoted strings and tracking {}/[] depth."""
+    b_d, s_d, i, no_close = 0, 0, ws_end, {"'": False, '"': False}
     while i < end_pos:
         ch = text[i]
         if ch in ('"', "'"):
-            i = _advance_qhdr_quote(text, i, end_pos)
+            i = _advance_qhdr_quote(text, i, end_pos, kq, no_close)
             continue
         if ch == "{":
             b_d, i = b_d + 1, i + 1
@@ -932,10 +938,8 @@ def scan_balanced_qhdr_end(text: str, ws_end: int, end_pos: int) -> int:
     return end_pos
 
 
-_PY_STR_PREFS_1: frozenset[str] = frozenset("bBrRuUfF")
-_PY_STR_PREFS_2: frozenset[str] = frozenset({"rb", "br", "rf", "fr"})
-_QUOTE_NO_OPEN_PREV: frozenset[str] = frozenset(")]}`")
-_WIN_PATH_CLOSE_NEXT: frozenset[str] = frozenset(" \t,;)[]}")
+_PY_STR_PREFS_1, _PY_STR_PREFS_2 = frozenset("bBrRuUfF"), frozenset({"rb", "br", "rf", "fr"})
+_QUOTE_NO_OPEN_PREV, _WIN_PATH_CLOSE_NEXT = frozenset(")]}`"), frozenset(" \t,;)[]}")
 
 
 def is_quote_opener(text: str, i: int) -> bool:
@@ -980,11 +984,8 @@ def find_line_edq_close(text: str, start: int, lim: int) -> int:
         if ch == "\\":
             bs += 1
             continue
-        if ch == '"':
-            if bs == 0:
-                return -1
-            if bs % 4 == 1:
-                return j
+        if ch == '"' and (bs == 0 or bs % 4 == 1):
+            return -1 if bs == 0 else j
         bs = 0
     return -1
 
@@ -992,6 +993,6 @@ def find_line_edq_close(text: str, start: int, lim: int) -> int:
 __all__ = [
     "_ANSI_ESC_RE", "_CTRL_SPACE_RE", "_ESCAPE_OR_ZW_RE", "_IPV6_BODY", "_OBF_STRIP_RE",
     "extract_service_executable", "find_line_edq_close", "find_line_quote_close",
-    "is_chained_key_vocab", "is_quote_opener", "prepare_url_obf_text",
+    "is_chained_key_shape", "is_quote_opener", "prepare_url_obf_text",
     "scan_balanced_qhdr_end", "strip_ansi_and_ctrl",
 ]

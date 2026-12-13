@@ -17,7 +17,7 @@ from ._scrub_obf import (
     _OBF_STRIP_RE,
     find_line_edq_close,
     find_line_quote_close,
-    is_chained_key_vocab,
+    is_chained_key_shape,
     is_quote_opener,
 )
 from ._scrub_values import (
@@ -68,9 +68,10 @@ _UQ_VAL_RE = re.compile(r"""(?:[^\s,;)"'&}\]«»「」『』【】（）“”�
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
 _QUOTED_NEXT_KEY_FOLLOW_RE = re.compile(
-    r"[ \t\u00a0]*:[ \t\u00a0]*(?:\\\"|[\"'{\[(`]|(?:[bBrRuUfF]{1,2})[\"'])"
+    r"[ \t\u00a0]*:[ \t\u00a0]*(?:\\\"|[\"'{\[(`]|(?:[bBrRuUfF]{1,2})\\?[\"'])"
 )
 _QUOTED_NL_KEY_FOLLOW_RE = re.compile(r"[ \t\u00a0]*[:=]")
+_YAML_CHILD_KV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,32}(?::(?:[ \t\r\n]|$)|=[^=\s])")
 
 
 @functools.lru_cache(maxsize=512)
@@ -671,7 +672,8 @@ def _scrub_json_node(node: Any, ctx: _JsonCtx, rem_depth: int, tree_depth: int =
             if sec_k:
                 out[nk] = _scrub_secret_json_val(v)
             elif mac_k:
-                out[nk] = _scrub_mac_json_val(v, mask_mac)
+                mv = _scrub_mac_json_val(v, mask_mac)
+                out[nk] = ctx[0](mv) if (ctx[5] and isinstance(mv, str)) else mv
             else:
                 out[nk] = _scrub_json_node(v, ctx, rem_depth, tree_depth + 1)
         return out
@@ -681,7 +683,7 @@ def _scrub_json_node(node: Any, ctx: _JsonCtx, rem_depth: int, tree_depth: int =
         return _scrub_json_str(node, ctx, rem_depth)
     if (
         isinstance(node, (int, float)) and not isinstance(node, bool) and ctx[5]
-        and any(s and s in str(node) for s in ctx[5])
+        and any((t := s.strip()) and t in str(node) for s in ctx[5])
     ):
         return "<redacted>"
     return node
@@ -885,10 +887,9 @@ def _is_chained_next_key(
     pat = _QUOTED_NL_KEY_FOLLOW_RE if crossed_nl else _QUOTED_NEXT_KEY_FOLLOW_RE
     if pat.match(text, res[0]) is None:
         return False
-    if not (_is_json_text_secret_key(res[1]) or _is_mac_key(res[1])):
+    if not (_is_json_text_secret_key(res[1]) or _is_mac_key(res[1]) or _is_sn_key(res[1])):
         return False
-    toks = [t for t in _KEY_TOKEN_SPLIT_RE.split(_normalize_policy_key(res[1])) if t]
-    return is_chained_key_vocab(toks)
+    return is_chained_key_shape(_normalize_policy_key(res[1]))
 
 
 def _scan_next_line_val(
@@ -898,30 +899,28 @@ def _scan_next_line_val(
     nl_i = indent_s
     while nl_i < len(text) and text[nl_i] in (" ", "\t"):
         nl_i += 1
-    if nl_i >= len(text):
+    if nl_i >= len(text) or text[nl_i] in ("\r", "\n"):
         return None
     if text[nl_i] in ("{", "[", "("):
         ep, _ = scan_balanced_container(
             text, nl_i, escaped_dq=(kq == '\\"'), close_cache=close_cache
         )
         return ep, text[nl_i:ep], text[val_start:nl_i], ""
+    if quoted_only or nl_i == indent_s or text[nl_i] == "#":
+        return None
+    if text.startswith(("- ", "-\t"), nl_i):
+        nl_i += 2
+        while nl_i < len(text) and text[nl_i] in (" ", "\t"):
+            nl_i += 1
+        if nl_i >= len(text) or text[nl_i] in ("*", "#", "\r", "\n"):
+            return None
     if (
-        quoted_only or nl_i == indent_s
-        or _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
+        _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
+        or _YAML_CHILD_KV_RE.match(text, nl_i)
     ):
         return None
-    if text[nl_i] in ('"', "'") or text[nl_i] in _WRAP_VAL_CLOSE:
-        ep, inner, wo, wc = (
-            scan_quoted_val(text, nl_i)
-            if text[nl_i] in ('"', "'")
-            else scan_wrapped_val(text, nl_i)
-        )
-        return ep, inner, text[val_start:nl_i] + wo, wc
-    if (um := _UQ_VAL_RE.match(text, nl_i)) is not None:
-        raw = um.group(0)
-        if raw and "=" not in raw and ":" not in raw:
-            return um.end(), raw, text[val_start:nl_i], ""
-    return None
+    sub = scan_prefix_value(text, nl_i, False, kq=kq, crossed_nl=False, close_cache=close_cache)
+    return (sub[0], sub[1], text[val_start:nl_i] + sub[2], sub[3]) if sub is not None else None
 
 
 def scan_prefix_value(
@@ -936,8 +935,13 @@ def scan_prefix_value(
         res = scan_quoted_val(text, val_start)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if (plen := match_py_str_prefix(text, val_start)) > 0:
-        ep, inner, wo, wc = scan_quoted_val(text, val_start + plen)
-        res = (ep, inner, text[val_start : val_start + plen] + wo, wc)
+        q_pos = val_start + plen
+        ep, inner, wo, wc = (
+            scan_edq_val(text, q_pos)
+            if text.startswith('\\"', q_pos)
+            else scan_quoted_val(text, q_pos)
+        )
+        res = (ep, inner, text[val_start:q_pos] + wo, wc)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if val_start < len(text) and text[val_start] in _WRAP_VAL_CLOSE:
         return scan_wrapped_val(text, val_start)

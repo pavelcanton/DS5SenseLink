@@ -231,6 +231,9 @@ def _scan_unclosed_block_end(text: str, body_s: int, lim: int) -> int:
     return last_eol
 
 
+_EMPTY_BT_AFTER_RE = re.compile(r"[ \t]*(?:$|[|,;)\]}]|[A-Za-z_][\w.-]{0,32}[:=])")
+
+
 def scan_wrapped_val(text: str, start: int) -> tuple[int, str, str, str]:
     """Scan backtick (1..N inline/fenced/PEM) or Unicode-quoted/bracketed KV value."""
     op, n = text[start], len(text)
@@ -247,9 +250,13 @@ def scan_wrapped_val(text: str, start: int) -> tuple[int, str, str, str]:
         j = text.find(tok, body_s, lim)
         if j != -1:
             return j + run, text[body_s:j], tok, tok
-        if run == 2 and (body_s >= n or text[body_s] in " \t\r\n,|;)]}"):
+        empty_after = (
+            body_s >= n or text[body_s] in "\r\n|,;)]}"
+            or (text[body_s] in " \t" and _EMPTY_BT_AFTER_RE.match(text, body_s) is not None)
+        )
+        if run == 2 and empty_after:
             return body_s, "", "`", "`"
-        if run >= 3 and (body_s >= n or text[body_s] in " \t,|;)]}"):
+        if run >= 3 and empty_after and not any(c in text[body_s:lim] for c in "\r\n"):
             return body_s, "", tok, ""
         end = _scan_unclosed_block_end(text, body_s, lim) if allow_ml else lim
         return end, text[body_s:end], tok, ""
@@ -590,15 +597,35 @@ def _should_split_wrap_url(
     return True
 
 
+_SAFE_MD_WORDS = (
+    r"ok|pass|passed|fail|failed|warn|warning|error|info|debug|done|yes|no|true|false"
+    r"|ready|healthy|unhealthy|active|inactive|idle|online|offline|open|closed|pending"
+    r"|skipped|blocked|timeout|not-found|good|bad|up|down|get|post|put|patch|delete|head"
+    r"|работает|готово|ошибка|успешно|норма|активен|отключен|подключен|пройдено|ок"
+)
 _SAFE_MD_CELL_RE = re.compile(
-    r"^(?:[A-Za-z]{1,12}|[0-9]+(?:\.[0-9]+)?(?:ms|s|us|ns|%|px|B|KB|MB|GB|Hz)?"
-    r"|(?:status|state|code|level|result|http|latency|mode|type|env|ver|version)=[A-Za-z0-9._-]{1,16}"
-    r"|v[0-9]+(?:\.[0-9]+){0,2}|https?://\S+|`[^`]*`)$",
+    rf"^(?:(?:{_SAFE_MD_WORDS})|[1-5][0-9]{{2}}"
+    r"|[0-9]+(?:\.[0-9]+)?(?:ms|us|ns|s|%|px|kb|mb|gb|hz)"
+    r"|(?:status|state|level|result|http|latency|mode|env|ver|version)"
+    rf"=(?:{_SAFE_MD_WORDS}|[1-5][0-9]{{2}}|[0-9]+(?:\.[0-9]+)?(?:ms|s|%))"
+    r"|v[0-9]+(?:\.[0-9]+){1,2}|https?://\S+)$",
     re.IGNORECASE,
 )
+_SAFE_MD_HEAD_RE = re.compile(r"^(?:[1-5][0-9]{2}|[A-Za-zА-Яа-яЁё]{1,12})$")
 
 
-def _find_md_table_pipe_split(text: str, first_qf: int, last_close: int) -> int:
+def _md_pipe_split(text: str, first_qf: int, last_close: int, url_end: int) -> int:
+    if url_end < len(text) and text[url_end] in " \t" and last_close >= first_qf:
+        nl = text.find("\n", url_end)
+        seg = text[last_close + 1 : url_end]
+        ok_case = seg.isdigit() or seg.islower() or seg.isupper() or (
+            len(seg) > 1 and seg[0].isupper() and seg[1:].islower()
+        )
+        if (
+            text.find("|", url_end, nl if nl != -1 else len(text)) != -1
+            and _SAFE_MD_HEAD_RE.match(seg) and ok_case
+        ):
+            return last_close
     if text.count("|", first_qf + 1, last_close) > 16:
         return -1
     pos = first_qf + 1
@@ -618,7 +645,7 @@ def _fast_pipe_bt_qf_close(
     first_qf = min(first_q, first_h)
     if has_next_cell or first_qf >= url_end or last_close < first_slash:
         return -2
-    if want_open == "|" and (p1 := _find_md_table_pipe_split(text, first_qf, last_close)) != -1:
+    if want_open == "|" and (p1 := _md_pipe_split(text, first_qf, last_close, url_end)) != -1:
         return p1
     if _is_trailing_wrap_punct(text, last_close + 1, url_end):
         return last_close
@@ -719,9 +746,11 @@ _QUOTED_KEY_SEP_RE = re.compile(
     r"(?:\*{1,3})?[ \t\u00a0\r\n]*([:=#])"
     r"(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]*)?|[ \t\u00a0\r\n]*)"
 )
-_PY_STR_PREFIX_RE = re.compile(r"(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])(?=[\"'])")
+_PY_STR_PREFIX_RE = re.compile(r"(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])(?=(?:\\\"|[\"']))")
 _PY_PREFIX_SET: frozenset[str] = frozenset({"b", "r", "u", "f", "rb", "br", "rf", "fr"})
-_PURE_AFTER_QHDR_RE = re.compile(r"[ \t]*(?:[,})\]]|\r?\n|$)")
+_PURE_AFTER_QHDR_RE = re.compile(
+    r"""[ \t]*(?:[})\]]|\r?\n|$|,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:)"""
+)
 
 
 def match_py_str_prefix(text: str, pos: int) -> int:
@@ -733,24 +762,17 @@ def _is_valid_key_open_quote(text: str, tok_start: int, q: str) -> bool:
     if tok_start <= 0:
         return True
     prev = text[tok_start - 1]
-    if not prev.isalnum() and prev != "_":
-        return True
-    if tok_start >= 2 and text[tok_start - 2] == "\\" and prev in "nrtfb":
-        return True
-    if tok_start >= 6 and text[tok_start - 6 : tok_start - 4] == "\\u":
+    if (not prev.isalnum() and prev != "_") or (
+        tok_start >= 2 and text[tok_start - 2] == "\\" and prev in "nrtfb"
+    ) or (tok_start >= 6 and text[tok_start - 6 : tok_start - 4] == "\\u"):
         return True
     for plen in (1, 2):
         ps = tok_start - plen
-        if (
-            ps >= 0 and text[ps:tok_start].lower() in _PY_PREFIX_SET
-            and (ps == 0 or (not text[ps - 1].isalnum() and text[ps - 1] not in ("_", q)))
+        if ps >= 0 and text[ps:tok_start].lower() in _PY_PREFIX_SET and (
+            ps == 0 or (not text[ps - 1].isalnum() and text[ps - 1] not in ("_", q))
         ):
             return True
     return False
-
-
-def _is_raw_hdr_norm_key(norm_k: str) -> bool:
-    return "authorization" in norm_k or "cookie" in norm_k
 
 
 def _unesc_key_match(m: re.Match[str]) -> str:
@@ -758,18 +780,13 @@ def _unesc_key_match(m: re.Match[str]) -> str:
     if hx is not None:
         cp = int(hx, 16)
         return chr(cp) if (0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF)) else ""
-    if m.group(4) is not None:
-        return chr(int(m.group(4), 8) & 0xFF)
-    return _KEY_ESC_MAP[m.group(5)]
+    return chr(int(m.group(4), 8) & 0xFF) if m.group(4) is not None else _KEY_ESC_MAP[m.group(5)]
 
 
 def _decode_quoted_key(raw_body: str) -> str:
     dec = raw_body
     for _ in range(3):
-        if "\\" not in dec:
-            break
-        nxt = _KEY_ESC_RE.sub(_unesc_key_match, dec)
-        if nxt == dec:
+        if "\\" not in dec or (nxt := _KEY_ESC_RE.sub(_unesc_key_match, dec)) == dec:
             break
         dec = nxt
     return dec
@@ -779,12 +796,8 @@ def _find_unesc_quote(
     text: str, pos: int, limit: int, q: str, *, edq: bool, stop_nl: bool
 ) -> tuple[int, int]:
     if stop_nl:
-        nl = text.find("\n", pos, limit)
-        cr = text.find("\r", pos, limit)
-        if nl != -1 and nl < limit:
-            limit = nl
-        if cr != -1 and cr < limit:
-            limit = cr
+        nl, cr = text.find("\n", pos, limit), text.find("\r", pos, limit)
+        limit = min(limit, nl if nl != -1 else limit, cr if cr != -1 else limit)
     cur = pos
     while cur < limit:
         j = text.find(q, cur, limit)
@@ -836,7 +849,8 @@ def _scrub_quoted_val_at(
         return None
     end_pos, inner, w_open, w_close = scanned
     if (
-        use_raw and scan_raw_hdr is not None and w_open
+        use_raw and scan_raw_hdr is not None
+        and (w_open or text[val_start] in ("{", "[", "("))
         and _PURE_AFTER_QHDR_RE.match(text, end_pos) is None
     ):
         r_end, repl = scan_raw_hdr(text, val_start, key_pos, kq, close_cache)
@@ -911,7 +925,8 @@ def _scrub_quoted_key_pass(
         ):
             i = _next_after_non_key(text, q2, q, edq=edq)
             continue
-        val_start, is_hdr = sm.end(), _is_raw_hdr_norm_key(norm_key(dec))
+        nk = norm_key(dec)
+        val_start, is_hdr = sm.end(), ("authorization" in nk or "cookie" in nk)
         res = _scrub_quoted_val_at(
             text, val_start, key_pos=q1 - 1 if edq else q1, kq=kq,
             crossed_nl="\n" in text[q2 + 1 : val_start], quoted_only=quoted_only,
