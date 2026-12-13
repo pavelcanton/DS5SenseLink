@@ -68,7 +68,7 @@ _WIN_PATH_RE = re.compile(
     r"|(?<![A-Za-z0-9_:/])/(?:Users|home)/)"
     r"(?:(?![A-Za-z]:[\\/]| (?:and )?(?:https?://|\\\\|//|(?i:\\Device\\)|\\\?\?\\))"
     r"(?:[^\r\n'\":|<>?*`«»「」『』【】（）“”„‘’]"
-    r"|['\u2019`](?=\w)|(?<=[sS])['\u2019](?=[ \t]+\w)))*"
+    r"|['\u2019`](?=\w)|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])))*"
 )
 _URL_HOST_START_RE = re.compile(r"(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])")
 _JSON_WS_ESC = r"(?:[nrtfb]|u00(?:[01][0-9A-Fa-f]|20|85|[Aa]0)|u202[89])"
@@ -735,7 +735,6 @@ def _restore_url_json_pairs(
     text: str,
     pairs: list[tuple[str, str]],
     leaf_fn: Callable[[str], str],
-    extra_pat: re.Pattern[str] | None,
     extra_secrets: Sequence[str],
 ) -> str:
     res = _restore_masked_json_spans(
@@ -749,8 +748,6 @@ def _restore_url_json_pairs(
         extra_secrets=extra_secrets,
         single_line=True,
     )
-    if extra_pat is not None:
-        res = extra_pat.sub("<redacted>", res)
     return _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", res)).strip()
 
 
@@ -765,6 +762,9 @@ def scrub_url_secrets(
     def _leaf_json(s: str) -> str:
         return _scrub_url_plain(s, extra_pat=extra_pat, keep_nl=True)
 
+    def _leaf_post_json(s: str) -> str:
+        return _scrub_url_plain(s, extra_pat=None, keep_nl=True)
+
     if _may_be_top_level_json(text):
         structured = _scrub_json_text(
             _norm_url_json_text(text),
@@ -777,26 +777,18 @@ def scrub_url_secrets(
             single_line=True,
         )
         if structured is not None:
-            if extra_pat is not None:
-                structured = extra_pat.sub("<redacted>", structured)
             cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", structured)).strip()
             return _truncate_scrubbed(cleaned, max_len)
     masked, pairs = _mask_embedded_json_spans(text, extra_secrets=extra_secrets)
     plain = _scrub_url_plain(masked, extra_pat=extra_pat, keep_nl=False)
-    res = (
-        _restore_url_json_pairs(plain, pairs, _leaf_json, extra_pat, extra_secrets)
-        if pairs
-        else plain
-    )
+    res = _restore_url_json_pairs(plain, pairs, _leaf_json, extra_secrets) if pairs else plain
     has_ctrl_or_obf = (
         "\n" in text or "\r" in text or "\t" in text or _OBF_STRIP_RE.search(text) is not None
     )
     if has_ctrl_or_obf and '"' in res and ("{" in res or "[" in res):
         post_masked, post_pairs = _mask_embedded_json_spans(res, extra_secrets=extra_secrets)
         if post_pairs:
-            res = _restore_url_json_pairs(
-                post_masked, post_pairs, _leaf_json, extra_pat, extra_secrets
-            )
+            res = _restore_url_json_pairs(post_masked, post_pairs, _leaf_post_json, ())
     return _truncate_scrubbed(res, max_len)
 
 

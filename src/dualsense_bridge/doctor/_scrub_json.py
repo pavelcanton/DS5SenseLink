@@ -11,8 +11,17 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import quote, quote_plus
 
-from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _OBF_STRIP_RE
+from ._scrub_obf import (
+    _CTRL_SPACE_RE,
+    _ESCAPE_OR_ZW_RE,
+    _OBF_STRIP_RE,
+    find_line_edq_close,
+    find_line_quote_close,
+    is_chained_key_vocab,
+    is_quote_opener,
+)
 from ._scrub_values import (
+    _ML_LOG_ONLY_RE,
     _WRAP_VAL_CLOSE,
     match_py_str_prefix,
     scan_edq_val,
@@ -59,9 +68,9 @@ _UQ_VAL_RE = re.compile(r"""(?:[^\s,;)"'&}\]«»「」『』【】（）“”�
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
 _QUOTED_NEXT_KEY_FOLLOW_RE = re.compile(
-    r"[ \t]*[:=][ \t]*(?:\\\"|[\"'{\[(`]|(?:[bBrRuUfF]{1,2})[\"'])"
+    r"[ \t\u00a0]*:[ \t\u00a0]*(?:\\\"|[\"'{\[(`]|(?:[bBrRuUfF]{1,2})[\"'])"
 )
-_QUOTED_NL_KEY_FOLLOW_RE = re.compile(r"[ \t]*[:=]")
+_QUOTED_NL_KEY_FOLLOW_RE = re.compile(r"[ \t\u00a0]*[:=]")
 
 
 @functools.lru_cache(maxsize=512)
@@ -668,7 +677,14 @@ def _scrub_json_node(node: Any, ctx: _JsonCtx, rem_depth: int, tree_depth: int =
         return out
     if isinstance(node, list):
         return [_scrub_json_node(it, ctx, rem_depth, tree_depth + 1) for it in node]
-    return _scrub_json_str(node, ctx, rem_depth) if isinstance(node, str) else node
+    if isinstance(node, str):
+        return _scrub_json_str(node, ctx, rem_depth)
+    if (
+        isinstance(node, (int, float)) and not isinstance(node, bool) and ctx[5]
+        and any(s and s in str(node) for s in ctx[5])
+    ):
+        return "<redacted>"
+    return node
 
 
 def scrub_json_text(
@@ -699,12 +715,6 @@ def scrub_json_text(
     return f"{text[:lead_n]}{dumped}{text[len(text) - trail_n :] if trail_n else ''}"
 
 
-_PY_STR_PREFS_1: frozenset[str] = frozenset("bBrRuUfF")
-_PY_STR_PREFS_2: frozenset[str] = frozenset({"rb", "br", "rf", "fr"})
-_QUOTE_NO_OPEN_PREV: frozenset[str] = frozenset(")]}`")
-_WIN_PATH_CLOSE_NEXT: frozenset[str] = frozenset(" \t,;)[]}")
-
-
 _StackState = tuple[list[tuple[str, int, int]], dict[str, int], dict[str, int]]
 
 
@@ -714,60 +724,6 @@ def _pop_line_frames(st: _StackState, line_no: int) -> None:
         cl = stack.pop()[0]
         counts[cl] -= 1
         same_cnt[cl] -= 1
-
-
-def _is_quote_opener(text: str, i: int) -> bool:
-    if i == 0:
-        return True
-    prev = text[i - 1]
-    if prev in _QUOTE_NO_OPEN_PREV:
-        return False
-    if not prev.isalnum() or (prev in _PY_STR_PREFS_1 and (i == 1 or not text[i - 2].isalnum())):
-        return True
-    return (
-        i >= 2
-        and text[i - 2 : i].lower() in _PY_STR_PREFS_2
-        and (i == 2 or not text[i - 3].isalnum())
-    )
-
-
-def _is_unescaped_win_path_body(text: str, start: int, lim: int) -> bool:
-    if start + 4 < lim and text[start + 1].isalpha() and text[start + 2 : start + 4] == ":\\":
-        return text[start + 4] != "\\"
-    return start + 3 < lim and text[start + 1 : start + 3] == "\\\\" and text[start + 3] != "\\"
-
-
-def _find_line_quote_close(text: str, start: int, lim: int, q: str) -> int:
-    win_bs_ok = q == '"' and _is_unescaped_win_path_body(text, start, lim)
-    bs = 0
-    for j in range(start + 1, lim):
-        ch = text[j]
-        if ch == "\\":
-            bs += 1
-            continue
-        if ch == q and (
-            bs % 2 == 0
-            or (win_bs_ok and bs == 1 and (j + 1 >= lim or text[j + 1] in _WIN_PATH_CLOSE_NEXT))
-        ):
-            return j
-        bs = 0
-    return -1
-
-
-def _find_line_edq_close(text: str, start: int, lim: int) -> int:
-    bs = 0
-    for j in range(start + 1, lim):
-        ch = text[j]
-        if ch == "\\":
-            bs += 1
-            continue
-        if ch == '"':
-            if bs == 0:
-                return -1
-            if bs % 4 == 1:
-                return j
-        bs = 0
-    return -1
 
 
 def _next_line_is_log_header(text: str, lim: int) -> bool:
@@ -840,8 +796,8 @@ def _scan_plain_from(text: str, start: int) -> tuple[int | None, dict[int, int],
             lim = _next_line_limit(text, i)
             continue
         ch = text[i]
-        if ch in no_q and no_q[ch] != line_no and _is_quote_opener(text, i):
-            close_j = _find_line_quote_close(text, i, lim, ch)
+        if ch in no_q and no_q[ch] != line_no and is_quote_opener(text, i):
+            close_j = find_line_quote_close(text, i, lim, ch)
             if close_j != -1:
                 i = close_j + 1
                 continue
@@ -875,7 +831,7 @@ def _scan_edq_from(text: str, start: int) -> tuple[int | None, dict[int, int], i
             if cur_bs == 0:
                 return None, cmap, i, False
             if cur_bs % 4 == 1 and no_edq != line_no:
-                close_j = _find_line_edq_close(text, i, lim)
+                close_j = find_line_edq_close(text, i, lim)
                 if close_j != -1:
                     i = close_j + 1
                     continue
@@ -924,20 +880,55 @@ def scan_balanced_container(
 def _is_chained_next_key(
     text: str, res: tuple[int, str, str, str], *, kq: str | None, crossed_nl: bool
 ) -> bool:
-    if kq is None or "\n" in res[1]:
+    if kq is None or "\n" in res[1] or not res[1]:
         return False
-    if crossed_nl:
-        return _QUOTED_NL_KEY_FOLLOW_RE.match(text, res[0]) is not None
-    return _QUOTED_NEXT_KEY_FOLLOW_RE.match(text, res[0]) is not None and (
-        _is_json_text_secret_key(res[1]) or _is_mac_key(res[1])
-    )
+    pat = _QUOTED_NL_KEY_FOLLOW_RE if crossed_nl else _QUOTED_NEXT_KEY_FOLLOW_RE
+    if pat.match(text, res[0]) is None:
+        return False
+    if not (_is_json_text_secret_key(res[1]) or _is_mac_key(res[1])):
+        return False
+    toks = [t for t in _KEY_TOKEN_SPLIT_RE.split(_normalize_policy_key(res[1])) if t]
+    return is_chained_key_vocab(toks)
+
+
+def _scan_next_line_val(
+    text: str, val_start: int, quoted_only: bool, kq: str | None, close_cache: list[Any] | None
+) -> tuple[int, str, str, str] | None:
+    indent_s = val_start + (2 if text.startswith("\r\n", val_start) else 1)
+    nl_i = indent_s
+    while nl_i < len(text) and text[nl_i] in (" ", "\t"):
+        nl_i += 1
+    if nl_i >= len(text):
+        return None
+    if text[nl_i] in ("{", "[", "("):
+        ep, _ = scan_balanced_container(
+            text, nl_i, escaped_dq=(kq == '\\"'), close_cache=close_cache
+        )
+        return ep, text[nl_i:ep], text[val_start:nl_i], ""
+    if (
+        quoted_only or nl_i == indent_s
+        or _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
+    ):
+        return None
+    if text[nl_i] in ('"', "'") or text[nl_i] in _WRAP_VAL_CLOSE:
+        ep, inner, wo, wc = (
+            scan_quoted_val(text, nl_i)
+            if text[nl_i] in ('"', "'")
+            else scan_wrapped_val(text, nl_i)
+        )
+        return ep, inner, text[val_start:nl_i] + wo, wc
+    if (um := _UQ_VAL_RE.match(text, nl_i)) is not None:
+        raw = um.group(0)
+        if raw and "=" not in raw and ":" not in raw:
+            return um.end(), raw, text[val_start:nl_i], ""
+    return None
 
 
 def scan_prefix_value(
     text: str, val_start: int, quoted_only: bool, *,
     kq: str | None = None, crossed_nl: bool = False, close_cache: list[Any] | None = None,
 ) -> tuple[int, str, str, str] | None:
-    """Scan quoted, wrapped, balanced-container, next-line-container, or unquoted KV value."""
+    """Scan quoted, wrapped, balanced-container, next-line, or unquoted KV value."""
     if text.startswith('\\"', val_start):
         res = scan_edq_val(text, val_start)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
@@ -945,27 +936,21 @@ def scan_prefix_value(
         res = scan_quoted_val(text, val_start)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if (plen := match_py_str_prefix(text, val_start)) > 0:
-        end_p, inner, w_open, w_close = scan_quoted_val(text, val_start + plen)
-        return end_p, inner, text[val_start : val_start + plen] + w_open, w_close
+        ep, inner, wo, wc = scan_quoted_val(text, val_start + plen)
+        res = (ep, inner, text[val_start : val_start + plen] + wo, wc)
+        return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if val_start < len(text) and text[val_start] in _WRAP_VAL_CLOSE:
         return scan_wrapped_val(text, val_start)
     is_cont = val_start < len(text) and text[val_start] in ("{", "[", "(")
     if is_cont and (kq is not None or not crossed_nl):
-        end_pos, closed = scan_balanced_container(
+        ep, closed = scan_balanced_container(
             text, val_start, escaped_dq=(kq == '\\"'), close_cache=close_cache
         )
         use_q = closed and (kq == "'" or (kq in ('"', '\\"') and text[val_start] in ("{", "[")))
         wrap = kq if (use_q and kq is not None) else ""
-        return end_pos, text[val_start:end_pos], wrap, wrap
+        return ep, text[val_start:ep], wrap, wrap
     if val_start < len(text) and text[val_start] in ("\r", "\n"):
-        nl_i = val_start + (2 if text.startswith("\r\n", val_start) else 1)
-        while nl_i < len(text) and text[nl_i] in (" ", "\t"):
-            nl_i += 1
-        if nl_i < len(text) and text[nl_i] in ("{", "[", "("):
-            ep, _ = scan_balanced_container(
-                text, nl_i, escaped_dq=(kq == '\\"'), close_cache=close_cache
-            )
-            return ep, text[nl_i:ep], text[val_start:nl_i], ""
+        return _scan_next_line_val(text, val_start, quoted_only, kq, close_cache)
     if quoted_only or (um := _UQ_VAL_RE.match(text, val_start)) is None:
         return None
     raw, end_pos = um.group(0), um.end()

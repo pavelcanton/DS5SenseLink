@@ -31,6 +31,7 @@ from ._scrub_json import (
 from ._scrub_obf import (
     _ANSI_ESC_RE,
     _IPV6_BODY,
+    scan_balanced_qhdr_end,
     strip_ansi_and_ctrl,
 )
 from ._scrub_obf import (
@@ -93,7 +94,7 @@ _PROSE_STOPWORDS = (
 _PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’"
 _ATOM_CHAR = (
     rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|['\u2019`](?=\w)"
-    rf"|(?<=[sS])['\u2019](?=[ \t]+\w)|,(?=[^{_PATH_STOP}]))"
+    rf"|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|,(?=[^{_PATH_STOP}]))"
 )
 _BALANCED_PAREN = rf"\([^{_PATH_STOP}]+\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
@@ -101,7 +102,7 @@ _PATH_SEP = r"(?:\\\\|[\\/])"
 _DIR_SEGMENT = rf"(?:{_SEG_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT})*{_PATH_SEP})"
 _NO_EXT_WORD = (
     rf"(?!{_NEXT_PATH_OR_FLAG})(?:[^{_PATH_STOP}.]|['\u2019`](?=\w)"
-    rf"|(?<=[sS])['\u2019](?=[ \t]+\w)|{_BALANCED_PAREN})+"
+    rf"|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_BALANCED_PAREN})+"
 )
 _EXT_WORD = (
     rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}"
@@ -167,16 +168,16 @@ _MAC_VAL_ATOM = (
 )
 _COMPACT_MAC_RE = re.compile(
     rf"""(?P<pref>(?:(?P<kq>\\?"|')(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
-    rf"""|(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,2}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
-    r"""(?:\*{1,2}[ \t\u00a0]+|[ \t\u00a0]*)))"""
+    rf"""|(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
+    r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]*)?|[ \t\u00a0]*)))"""
     rf"""(?:(?P<vq>\\"|["'`])[ \t\u00a0]*{_MAC_VAL_ATOM}(?:[ \t\u00a0,;|]++{_MAC_VAL_ATOM})*+"""
     r"""(?P<endq>[ \t\u00a0]*(?P=vq))?"""
     rf"""|{_MAC_VAL_ATOM}(?:[ \t]*[,;|][ \t]*{_MAC_VAL_ATOM})*+)(?![0-9A-Fa-f])""",
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
-    rf"""(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,2}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
-    r"""(?:\*{1,2}[ \t\u00a0]+|[ \t\u00a0]*)"""
+    rf"""(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
+    r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]*)?|[ \t\u00a0]*)"""
     r"""(?=(?:\\"|["'`«「『【（“„‘]|(?:[bBrRuUfF]{1,2})["'])|(?:\r?\n[ \t]*)?[{(\[])""",
     re.IGNORECASE,
 )
@@ -201,8 +202,8 @@ _HDR_KEY_CORE = r"(?:[\w.-]{0,32}?(?:authorization|cookie)[\w.-]{0,32}+)"
 _RAW_HEADER_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')[ \t\u00a0]*{_HDR_KEY_CORE}[ \t\u00a0]*(?P=kq)"""
     r"""\s*[:=](?!\s*(?:["'`«「『【（“„‘]|\\"))[ \t\u00a0]*"""
-    rf"""|(?:(?<![\w-])|{_JSON_ESC_LB}){_HDR_KEY_CORE}(?:\*{{1,2}})?"""
-    r"""(?!["']|\\")[ \t\u00a0]*[:=](?:\*{1,2}[ \t\u00a0]+|[ \t\u00a0]*))""",
+    rf"""|(?:(?<![\w-])|{_JSON_ESC_LB}){_HDR_KEY_CORE}(?:\*{{1,3}})?"""
+    r"""(?!["']|\\")[ \t\u00a0]*[:=](?:\*{1,3}(?![*\r\n]|$)[ \t\u00a0]*|[ \t\u00a0]*))""",
     re.IGNORECASE,
 )
 _BEARER_CONTAINER_RE = re.compile(
@@ -211,7 +212,9 @@ _BEARER_CONTAINER_RE = re.compile(
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(
-    rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})Bearer[ \t\u00a0]+(?:[^\s,;)\"'}}\\]|\\(?!\"))++",
+    rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})Bearer[ \t\u00a0]+"
+    r"(?!(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])[\"'])"
+    r"(?:[^\s,;)\"'}}\\]|\\(?!\"))++",
     re.IGNORECASE,
 )
 _KNOWN_TOKEN_RE = re.compile(
@@ -237,10 +240,11 @@ _KV_UQ_SN_PAT = (
 _KV_KEY_PAT = (
     rf"(?>(?:[\w.-]{{0,32}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})[\w.-]{{0,32}}+))"
 )
+_MD_COLON_SEP = r":(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]*)?(?=\S)|[ \t\u00a0]*)"
 _KV_PREFIX_RE = re.compile(
-    rf"""(?:(?<![\w-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?:\*{{1,2}})?(?!["']|\\")"""
-    rf"""[ \t\u00a0]*[:=#](?:\*{{1,2}}[ \t\u00a0]+|[ \t\u00a0]*)|{_KV_KEY_PAT}(?:\*{{1,2}})?"""
-    r"""(?!["']|\\")[ \t\u00a0]*[:=](?:\*{1,2}[ \t\u00a0]+|[ \t\u00a0]*))""",
+    rf"""(?:(?<![\w-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?:\*{{1,3}})?(?!["']|\\")"""
+    rf"""[ \t\u00a0]*(?:{_MD_COLON_SEP}|[=#][ \t\u00a0]*)|{_KV_KEY_PAT}(?:\*{{1,3}})?"""
+    rf"""(?!["']|\\")[ \t\u00a0]*(?:{_MD_COLON_SEP}|=[ \t\u00a0]*))""",
     re.IGNORECASE,
 )
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -504,41 +508,12 @@ _JSON_SAFE_HEADER_VALS: frozenset[str] = frozenset(
 )
 
 
-_JSON_NEXT_MEMBER_RE = re.compile(
-    r"""^[ \t]*,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
-)
 _JSON_PRIMITIVE_RE = re.compile(
     r"""^(?:null|none|true|false|n/a|<redacted>|\[redacted\]|redacted)(?=$|[ \t]*[,}\]\r\n])""",
     re.IGNORECASE,
 )
-
-
+_QHDR_AFTER_RE = re.compile(r"[ \t]*(?:[,})\]]|\r?\n|$)")
 _NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
-
-
-def _scan_balanced_qhdr_end(text: str, ws_end: int, end_pos: int) -> int:
-    b_d, s_d = 0, 0
-    for i in range(ws_end, end_pos):
-        ch = text[i]
-        if ch == "{":
-            b_d += 1
-            continue
-        if ch == "}":
-            if b_d == 0:
-                return i
-            b_d -= 1
-            continue
-        if ch == "[":
-            s_d += 1
-            continue
-        if ch == "]":
-            if s_d == 0:
-                return i
-            s_d -= 1
-            continue
-        if ch == "," and b_d == 0 and s_d == 0 and _JSON_NEXT_MEMBER_RE.match(text[i : i + 128]):
-            return i
-    return end_pos
 
 
 def _scrub_quoted_key_raw_header(
@@ -549,19 +524,21 @@ def _scrub_quoted_key_raw_header(
         ws_end += 1
     if ws_end >= n:
         return val_start, ""
-    if text[ws_end] in ("{", "[", "("):
-        end_pos, closed = scan_balanced_container(
-            text, ws_end, escaped_dq=(kq == '\\"'), close_cache=close_cache
-        )
-        use_q = closed and (kq == "'" or text[ws_end] in ("{", "["))
-        return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if use_q else "[REDACTED]")
     pm = _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 32])
     if pm is not None:
         end_pos = ws_end + pm.end()
         return end_pos, text[val_start:end_pos]
+    if text[ws_end] in ("{", "[", "("):
+        c_end, closed = scan_balanced_container(
+            text, ws_end, escaped_dq=(kq == '\\"'), close_cache=close_cache
+        )
+        if closed and _QHDR_AFTER_RE.match(text, c_end) is not None:
+            use_q = kq == "'" or text[ws_end] in ("{", "[")
+            rep = f"{kq}[REDACTED]{kq}" if use_q else "[REDACTED]"
+            return c_end, text[val_start:ws_end] + rep
     if "\n" in text[val_start:ws_end] and _NEXT_HDR_LINE_RE.match(text, ws_end) is not None:
         return val_start, ""
-    end_pos = _scan_balanced_qhdr_end(text, ws_end, _scan_raw_header_end(text, ws_end, in_q))
+    end_pos = scan_balanced_qhdr_end(text, ws_end, _scan_raw_header_end(text, ws_end, in_q))
     raw_val = text[ws_end:end_pos].strip()
     if not raw_val:
         return end_pos, text[val_start:end_pos]
@@ -750,10 +727,21 @@ _HAS_KV_KEY_HINT_RE = re.compile(
 )
 
 
-def _scan_escaped_raw_hdr(
-    text: str, val_start: int, kq: str, close_cache: list[Any]
-) -> tuple[int, str]:
-    return _scrub_quoted_key_raw_header(text, val_start, None, kq, close_cache=close_cache)
+def _make_quoted_raw_hdr_scanner() -> Callable[[str, int, int, str, list[Any]], tuple[int, str]]:
+    state: list[Any] = [None, 0, (None, "", -1)]
+
+    def _scan(
+        text: str, val_start: int, key_pos: int, kq: str, close_cache: list[Any]
+    ) -> tuple[int, str]:
+        if state[0] is not text or key_pos < state[1]:
+            state[0], state[1], state[2] = text, 0, (None, "", -1)
+        state[2] = _advance_quote_state(text, state[1], key_pos, state[2])
+        state[1] = key_pos
+        return _scrub_quoted_key_raw_header(
+            text, val_start, state[2][0], kq, close_cache=close_cache
+        )
+
+    return _scan
 
 
 def _scrub_quoted_secret_keys(cleaned: str, *, quoted_only: bool) -> str:
@@ -761,7 +749,7 @@ def _scrub_quoted_secret_keys(cleaned: str, *, quoted_only: bool) -> str:
         return cleaned
     return scrub_quoted_keys(
         cleaned, quoted_only=quoted_only, scan_val=scan_prefix_value,
-        scan_raw_hdr=_scan_escaped_raw_hdr if quoted_only else None,
+        scan_raw_hdr=_make_quoted_raw_hdr_scanner() if quoted_only else None,
         norm_key=_normalize_policy_key, is_secret=_is_json_text_secret_key,
         is_mac=_is_mac_key, is_sn=_is_sn_key,
         safe_vals=_KV_SAFE_PLACEHOLDERS | {"<mac>"}, safe_hdr_vals=_JSON_SAFE_HEADER_VALS,

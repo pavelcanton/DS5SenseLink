@@ -870,7 +870,128 @@ def extract_service_executable(image_path: str) -> str:
     return _normalize_service_exe_prefix(exe) if exe else ""
 
 
+_CHAINED_KEY_VOCAB: frozenset[str] = frozenset({
+    "access", "api", "apikey", "auth", "authorization", "bearer", "bt", "client",
+    "cookie", "cred", "credential", "credentials", "csrf", "device", "eth", "header",
+    "key", "mac", "oauth", "pass", "passwd", "password", "private", "privatekey",
+    "proxy", "pwd", "refresh", "secret", "serial", "session", "set", "signing",
+    "sn", "ssh", "token", "webhook", "wifi", "wlan", "x",
+})
+_QHDR_NEXT_MEMBER_RE = re.compile(
+    r"""^[ \t]*,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
+)
+
+
+def is_chained_key_vocab(toks: list[str]) -> bool:
+    return bool(toks) and all(t in _CHAINED_KEY_VOCAB for t in toks)
+
+
+def _advance_qhdr_quote(text: str, i: int, end_pos: int) -> int:
+    q = text[i]
+    bs, k = 0, i - 1
+    while k >= 0 and text[k] == "\\":
+        bs, k = bs + 1, k - 1
+    esc_open, pos = (q == '"' and bs % 2 == 1), i + 1
+    while pos < end_pos and (j := text.find(q, pos, end_pos)) != -1:
+        bs_j, m = 0, j - 1
+        while m >= i and text[m] == "\\":
+            bs_j, m = bs_j + 1, m - 1
+        if (bs_j % 2 == 1) if esc_open else (bs_j % 2 == 0):
+            return j + 1
+        pos = j + 1
+    return i + 1
+
+
+def scan_balanced_qhdr_end(text: str, ws_end: int, end_pos: int) -> int:
+    """Scan quoted-key raw header end while skipping quoted strings and tracking {}/[] depth."""
+    b_d, s_d, i = 0, 0, ws_end
+    while i < end_pos:
+        ch = text[i]
+        if ch in ('"', "'"):
+            i = _advance_qhdr_quote(text, i, end_pos)
+            continue
+        if ch == "{":
+            b_d, i = b_d + 1, i + 1
+            continue
+        if ch == "}":
+            if b_d == 0:
+                return i
+            b_d, i = b_d - 1, i + 1
+            continue
+        if ch == "[":
+            s_d, i = s_d + 1, i + 1
+            continue
+        if ch == "]":
+            if s_d == 0:
+                return i
+            s_d, i = s_d - 1, i + 1
+            continue
+        if ch == "," and b_d == 0 and s_d == 0 and _QHDR_NEXT_MEMBER_RE.match(text[i : i + 128]):
+            return i
+        i += 1
+    return end_pos
+
+
+_PY_STR_PREFS_1: frozenset[str] = frozenset("bBrRuUfF")
+_PY_STR_PREFS_2: frozenset[str] = frozenset({"rb", "br", "rf", "fr"})
+_QUOTE_NO_OPEN_PREV: frozenset[str] = frozenset(")]}`")
+_WIN_PATH_CLOSE_NEXT: frozenset[str] = frozenset(" \t,;)[]}")
+
+
+def is_quote_opener(text: str, i: int) -> bool:
+    if i == 0:
+        return True
+    prev = text[i - 1]
+    if prev in _QUOTE_NO_OPEN_PREV:
+        return False
+    if not prev.isalnum() or (prev in _PY_STR_PREFS_1 and (i == 1 or not text[i - 2].isalnum())):
+        return True
+    return (
+        i >= 2 and text[i - 2 : i].lower() in _PY_STR_PREFS_2
+        and (i == 2 or not text[i - 3].isalnum())
+    )
+
+
+def find_line_quote_close(text: str, start: int, lim: int, q: str) -> int:
+    win_bs_ok = q == '"' and (
+        (start + 4 < lim and text[start + 1].isalpha() and text[start + 2 : start + 4] == ":\\"
+         and text[start + 4] != "\\")
+        or (start + 3 < lim and text[start + 1 : start + 3] == "\\\\" and text[start + 3] != "\\")
+    )
+    bs = 0
+    for j in range(start + 1, lim):
+        ch = text[j]
+        if ch == "\\":
+            bs += 1
+            continue
+        if ch == q and (
+            bs % 2 == 0
+            or (win_bs_ok and bs == 1 and (j + 1 >= lim or text[j + 1] in _WIN_PATH_CLOSE_NEXT))
+        ):
+            return j
+        bs = 0
+    return -1
+
+
+def find_line_edq_close(text: str, start: int, lim: int) -> int:
+    bs = 0
+    for j in range(start + 1, lim):
+        ch = text[j]
+        if ch == "\\":
+            bs += 1
+            continue
+        if ch == '"':
+            if bs == 0:
+                return -1
+            if bs % 4 == 1:
+                return j
+        bs = 0
+    return -1
+
+
 __all__ = [
     "_ANSI_ESC_RE", "_CTRL_SPACE_RE", "_ESCAPE_OR_ZW_RE", "_IPV6_BODY", "_OBF_STRIP_RE",
-    "extract_service_executable", "prepare_url_obf_text", "strip_ansi_and_ctrl",
+    "extract_service_executable", "find_line_edq_close", "find_line_quote_close",
+    "is_chained_key_vocab", "is_quote_opener", "prepare_url_obf_text",
+    "scan_balanced_qhdr_end", "strip_ansi_and_ctrl",
 ]
