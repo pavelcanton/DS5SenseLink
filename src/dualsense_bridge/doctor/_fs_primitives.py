@@ -18,9 +18,19 @@ from urllib.parse import quote, quote_plus
 
 from dualsense_bridge.doctor._scrub import (
     _URL_CREDS_RE,
+    _is_json_text_secret_key,
+    _is_mac_key,
+    _is_mac_val,
+    _scrub_pii_text_plain,
     _scrub_url_creds_repl,
     _strip_ansi_and_ctrl,
     scrub_pii_text,
+)
+from dualsense_bridge.doctor._scrub_json import (
+    scrub_embedded_json_text as _scrub_embedded_json_text,
+)
+from dualsense_bridge.doctor._scrub_json import (
+    scrub_json_text as _scrub_json_text,
 )
 from dualsense_bridge.doctor._scrub_obf import prepare_url_obf_text
 
@@ -53,23 +63,38 @@ _WIN_PATH_RE = re.compile(
     r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
 _URL_HOST_START_RE = re.compile(r"(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])")
-_JSON_WS_ESC = r"(?:[nrtfb]|u00(?:[01][0-9A-Fa-f]|20|[Aa]0)|u202[89])"
+_JSON_WS_ESC = r"(?:[nrtfb]|u00(?:[01][0-9A-Fa-f]|20|85|[Aa]0)|u202[89])"
+_REL_JSON_LB = (
+    r"(?:(?<=[\s'\"(\[=:\x01«「『【“])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
+    r"|(?<=\\u001[0-9A-Fa-f])|(?<=\\u0020)|(?<=\\u0085)|(?<=\\u00[Aa]0)|(?<=\\u202[89]))"
+)
+_BQ_JSON_LB = (
+    r"(?:(?<=[\s'\"(\[/=:\x01«「『【“])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
+    r"|(?<=\\u001[0-9A-Fa-f])|(?<=\\u0020)|(?<=\\u0085)|(?<=\\u00[Aa]0)|(?<=\\u202[89]))"
+)
 _URL_OR_Q_CAND_RE = re.compile(
     r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]{0,20}://)"
     r"|^(?P<rel0>/[\w.~/%+:\x01-]+)\?(?=[\w.%~+\[\]\x01-])"
-    r"|(?:(?<=[\s'\"(\[=:\x01«])|(?<=\\[nrtfb]))(?P<rel>/[\w.~/%+:\x01-]+)\?(?=[\w.%~+\[\]\x01-])"
+    rf"|{_REL_JSON_LB}(?P<rel>/[\w.~/%+:\x01-]+)\?(?=[\w.%~+\[\]\x01-])"
     r"|(?P<bq1>\?[\w.%~+\[\]\x01-]+=)"
     r"|^(?P<bq0>\?(?=[\w.%~+\[\]\x01-]))"
-    r"|(?:(?<=[\s'\"(\[/=:\x01«])|(?<=\\[nrtfb]))(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
+    rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
-_BARE_URL_END_RE = re.compile(r"[^\s<>]*")
-_DQ_URL_END_RE = re.compile(rf'(?>\\(?!{_JSON_WS_ESC})[^\s\r\n]|[^\s"<>\\])*+')
-_SQ_URL_END_RE = re.compile(r"(?:\\[^\r\n]|[^\s'<>\\]|'(?=[^\s,;!?)}\]>.:'\"]))*")
+_URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
+_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>]++|{_URL_TAG_TOK})*+")
+_DQ_URL_END_RE = re.compile(
+    rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
+    r'|"(?![\s;>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
+)
+_SQ_URL_END_RE = re.compile(
+    rf"(?>[^\s'<>\\]++|{_URL_TAG_TOK}|\\[^\r\n]|'(?=[^\s,;!?)}}\]>.:'\"]))*+"
+)
 _EDQ_URL_END_RE = re.compile(
-    rf'(?>\\\\\\\\|\\\\\\"|\\\\(?!\\"|(?:{_JSON_WS_ESC}))'
-    rf'|\\(?!{_JSON_WS_ESC})[^\s\\"\r\n]|[^\s"<>\\])*+'
+    rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\\\\\\\|\\\\\\"|\\\\(?!\\"|(?:{_JSON_WS_ESC}))'
+    rf'|\\(?!{_JSON_WS_ESC})[^\s\\"\r\n])*+'
 )
 _DOUBLE_JSON_OPEN_RE = re.compile(r'[ \t]*(?:\{[ \t]*\\"|\[[ \t]*(?:\\"|\{|\[))')
+_SQ_JSON_OPEN_RE = re.compile(r"[ \t]*[\[{]")
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {
@@ -422,14 +447,17 @@ def _unbalanced_closer_cut(run: str, ch: str, excess: int) -> int:
     return sum(map(len, run.split(ch, keep)[:keep])) + keep
 
 
+_UNICODE_CLOSER_PAIRS: dict[str, str] = {"»": "«", "」": "「", "』": "『", "】": "【", "”": "“"}
+
+
 def _has_punct_closer_prev(
-    rest: str, end: int, cp: int, cb: int, cg: int, sq_w: bool, edq_w: bool
+    rest: str, end: int, cp: int, cb: int, uc: dict[str, int], sq_w: bool, edq_w: bool
 ) -> bool:
     prev = rest[end - 2]
     return (
         (prev == ")" and cp > 0)
         or (prev == "]" and cb > 0)
-        or (prev == "»" and cg > 0)
+        or uc.get(prev, 0) > 0
         or (sq_w and prev == "'")
         or (edq_w and end >= 3 and rest[end - 3 : end - 1] == '\\"')
     )
@@ -438,8 +466,11 @@ def _has_punct_closer_prev(
 def _trim_unbalanced_url_closers(
     rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False
 ) -> tuple[str, str]:
-    cp, cb, cg = rest.count(")") - rest.count("("), rest.count("]") - rest.count("["), (
-        rest.count("»") - rest.count("«")
+    cp, cb = rest.count(")") - rest.count("("), rest.count("]") - rest.count("[")
+    uc: dict[str, int] = (
+        {}
+        if rest.isascii()
+        else {c: rest.count(c) - rest.count(o) for c, o in _UNICODE_CLOSER_PAIRS.items()}
     )
     suf: list[str] = []
     end = len(rest)
@@ -455,8 +486,11 @@ def _trim_unbalanced_url_closers(
             suf.append(stripped)
             end -= len(stripped)
             continue
-        if (ch == "»" and cg > 0) or (sq_wrapped and ch == "'"):
-            cg, sq_wrapped = (cg - 1, sq_wrapped) if ch == "»" else (cg, False)
+        if uc.get(ch, 0) > 0 or (sq_wrapped and ch == "'"):
+            if ch in uc:
+                uc[ch] -= 1
+            else:
+                sq_wrapped = False
             suf.append(ch)
             end -= 1
             continue
@@ -466,7 +500,7 @@ def _trim_unbalanced_url_closers(
             end -= 2
             continue
         if ch in ".,;:!?" and end >= 2 and _has_punct_closer_prev(
-            rest, end, cp, cb, cg, sq_wrapped, edq_wrapped
+            rest, end, cp, cb, uc, sq_wrapped, edq_wrapped
         ):
             suf.append(ch)
             end -= 1
@@ -501,8 +535,10 @@ def _step_dq_ctx(text: str, i: int, bs: int, q_ctx: str | None) -> str | None:
         if q_ctx is None:
             return '"{' if _DOUBLE_JSON_OPEN_RE.match(text, i + 1) is not None else '"'
         if q_ctx == "'":
-            return '\'"' if (i == 0 or text[i - 1] in _Q_OPEN_PREV) else "'"
-        return "'" if q_ctx == '\'"' else None
+            return "'"
+        if q_ctx == "'{":
+            return '\'"' if (i == 0 or text[i - 1] in _Q_OPEN_PREV) else "'{"
+        return "'{" if q_ctx == '\'"' else None
     if q_ctx == '"{':
         open_ok = i - bs == 0 or text[i - bs - 1] in _Q_OPEN_PREV
         return '"{edq' if (bs % 4 == 1 and open_ok) else '"{'
@@ -519,8 +555,8 @@ def _step_url_q_ctx(text: str, i: int, bs: int, q_ctx: str | None) -> str | None
     if text[i] == '"':
         return _step_dq_ctx(text, i, bs, q_ctx)
     if q_ctx is None and bs == 0 and (i == 0 or text[i - 1] in _Q_OPEN_PREV):
-        return "'"
-    if q_ctx == "'" and bs % 2 == 0 and (
+        return "'{" if _SQ_JSON_OPEN_RE.match(text, i + 1) is not None else "'"
+    if q_ctx in ("'", "'{") and bs % 2 == 0 and (
         i + 1 >= len(text) or text[i + 1] in _SQ_CLOSE_NEXT
     ):
         return None
@@ -549,7 +585,7 @@ def _advance_url_q_ctx(text: str, start: int, end: int, q_ctx: str | None) -> st
 def _scan_url_span_end(text: str, start: int, q_ctx: str | None) -> int:
     if q_ctx in ('"', '"{', '\'"'):
         pat = _DQ_URL_END_RE
-    elif q_ctx == "'":
+    elif q_ctx in ("'", "'{"):
         pat = _SQ_URL_END_RE
     elif q_ctx in ('\\"', '"{edq'):
         pat = _EDQ_URL_END_RE
@@ -649,18 +685,59 @@ def _collect_secret_patterns(extra_secrets: Sequence[str]) -> list[re.Pattern[st
     return [pat for _, pat in items]
 
 
-def scrub_url_secrets(
-    text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
-) -> str:
-    """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
+def _truncate_scrubbed(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) > max_len:
+        return text[:max_len] if max_len <= 3 else text[: max_len - 3] + "..."
+    return text
+
+
+def _scrub_url_plain(text: str, *, extra_pats: list[re.Pattern[str]], keep_nl: bool) -> str:
     marked = prepare_url_obf_text(text)
     scrubbed = _scrub_urls_and_queries_linear(marked, include_schemes=True)
     scrubbed = _strip_ansi_and_ctrl(scrubbed, url_mode=False)
     scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
-    for pat in _collect_secret_patterns(extra_secrets):
+    for pat in extra_pats:
         scrubbed = pat.sub("<redacted>", scrubbed)
     scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
-    return scrub_windows_paths(scrubbed, max_len=max_len)
+    if not keep_nl:
+        scrubbed = _UNICODE_LINE_BREAK_RE.sub(" ", scrubbed)
+    scrubbed = _WIN_PATH_RE.sub("<path>", _scrub_pii_text_plain(scrubbed))
+    return scrubbed if keep_nl else _CTRL_CHARS_RE.sub(" ", scrubbed).strip()
+
+
+def scrub_url_secrets(
+    text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
+) -> str:
+    """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
+    if max_len <= 0:
+        return ""
+    extra_pats = _collect_secret_patterns(extra_secrets)
+
+    def _leaf_json(s: str) -> str:
+        return _scrub_url_plain(s, extra_pats=extra_pats, keep_nl=True)
+
+    structured = _scrub_json_text(
+        text,
+        scrub_leaf=_leaf_json,
+        is_secret_key=_is_json_text_secret_key,
+        is_mac_key=_is_mac_key,
+        is_mac_val=_is_mac_val,
+    )
+    if structured is None:
+        structured = _scrub_embedded_json_text(
+            text,
+            scrub_leaf=_leaf_json,
+            is_secret_key=_is_json_text_secret_key,
+            is_mac_key=_is_mac_key,
+            is_mac_val=_is_mac_val,
+        )
+    if structured is not None:
+        for pat in extra_pats:
+            structured = pat.sub("<redacted>", structured)
+        return _truncate_scrubbed(structured.strip(), max_len)
+    return _truncate_scrubbed(_scrub_url_plain(text, extra_pats=extra_pats, keep_nl=False), max_len)
 
 
 def _read_prev_manifest_bytes(

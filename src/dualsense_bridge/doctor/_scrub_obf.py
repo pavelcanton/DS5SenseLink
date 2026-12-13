@@ -51,23 +51,24 @@ _CUT_PATH_START_RE = re.compile(
 )
 _CUT_UNC_SLASH_RE = re.compile(r"^//([^/\r\n\s\"',;:|<>?*]+)/")
 _KV_KEY_WORD = (
-    r"(?:(?>(?:[A-Za-z0-9_./-]*?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
+    r"(?:(?>(?:(?:[A-Za-z0-9_.-]{1,32}/)?[A-Za-z0-9_.-]{0,32}?"
+    r"(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
     r"|private[ \t\u00a0_-]?key|privatekey|cookie|credential"
-    r"|(?<![A-Za-z0-9])(?:s/n|s_n|sn|pwd)(?![A-Za-z]))[A-Za-z0-9_.-]*+))"
-    r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
+    r"|(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z])))(?:s/n|s_n|sn|pwd)(?![A-Za-z]))"
+    r"[A-Za-z0-9_.-]{0,32}+))|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
 )
 _PROSE_COLON_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
 _MAC_KV_WORD = (
-    r"(?>(?:[A-Za-z0-9_-]*?(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)"
+    r"(?>(?:[A-Za-z0-9_-]{0,48}?(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)"
     r"mac(?!_?[Oo][Ss][0-9]{0,3}(?![A-Za-z0-9]))"
     r"(?:s(?![A-Za-z])|[ \t\u00a0_-]?addr(?:ess(?:es)?|s)?)?(?:[0-9]{1,3})?"
-    r"(?:[_-][A-Za-z0-9_-]++|(?-i:[A-Z][A-Za-z0-9_-]*+))?))"
+    r"(?:[_-][A-Za-z0-9_-]{1,48}+|(?-i:[A-Z][A-Za-z0-9_-]{0,48}+))?))"
 )
 _ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|{_MAC_KV_WORD})"
 _ANY_Q_KV_KEY = (
     r"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{0,48}?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd"
     r"|secret|private[ \t\u00a0_-]?key|privatekey|cookie|credential"
-    r"|(?<![A-Za-z0-9])(?:s/n|s_n|sn|pwd)(?![A-Za-z])"
+    r"|(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z])))(?:s/n|s_n|sn|pwd)(?![A-Za-z])"
     r"|(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)"
     r"mac(?!_?[Oo][Ss][0-9]{0,3}(?![A-Za-z0-9]))"
     r"(?:s(?![A-Za-z])|[ \t\u00a0_-]?addr(?:ess(?:es)?|s)?)?(?:[0-9]{1,3})?)"
@@ -325,35 +326,84 @@ def _cut_needs_left_space(
 
 
 _WS_ANY_RE = re.compile(r"[ \t\u00a0]")
+_URL_STOP_RE = re.compile(r"[\s<>]")
+
+
+def _quote_has_url_stop(text: str, start: int, mode: str, limit: int) -> bool:
+    i, bs, mod, step = (start + 2, 0, 4, 1) if mode == "edq" else (start + 1, 0, 2, 0)
+    q = '"' if mode == "edq" else mode
+    while i < limit and text[i] != "\r":
+        ch = text[i]
+        if ch.isspace() or ch in "<>":
+            return True
+        if ch == "\\":
+            bs += 1
+        elif ch == q and bs % mod == step:
+            return False
+        else:
+            bs = 0
+        i += 1
+    return False
+
+
+def _container_has_url_stop(text: str, start: int, mode: str, limit: int) -> bool:
+    close_ch = "}" if mode == "{" else ("]" if mode == "[" else ")")
+    depth, in_q, bs = 1, "", 0
+    for i in range(start + 1, limit):
+        ch = text[i]
+        if ch == "\r":
+            return False
+        if ch.isspace() or ch in "<>":
+            return True
+        if in_q:
+            in_q = "" if (ch == in_q and bs == 0) else in_q
+            bs = bs + 1 if ch == "\\" else 0
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+        elif ch in (mode, close_ch):
+            depth += 1 if ch == mode else -1
+            if depth == 0:
+                return False
+    return False
+
+
+def _delim_val_has_url_stop(text: str, start: int, *, mode: str) -> bool:
+    """O(1)-early-exit check: returns True as soon as whitespace or < / > appears inside value."""
+    eol = text.find("\n", start)
+    limit = len(text) if eol == -1 else eol
+    if mode in ("edq", '"', "'"):
+        return _quote_has_url_stop(text, start, mode, limit)
+    return _container_has_url_stop(text, start, mode, limit)
 
 
 def _hdr_eq_val_has_space(text: str, m: re.Match[str], matched: str) -> bool:
+    vpos = m.end()
     if matched.endswith('\\"'):
-        _, inner, _, _ = scan_edq_val(text, m.end() - 2)
-        return any(ch.isspace() for ch in inner)
-    last = matched[-1]
-    if last in ('"', "'"):
-        _, inner, _, _ = scan_quoted_val(text, m.end() - 1)
-        return any(ch.isspace() for ch in inner)
-    if last in ("{", "[", "("):
-        end_pos, _ = scan_balanced_container(text, m.end() - 1, escaped_dq=False)
-        return any(ch.isspace() for ch in text[m.end() - 1 : end_pos])
-    eol = text.find("\n", m.end())
-    line = text[m.end() : (min(eol, m.end() + 4096) if eol != -1 else m.end() + 4096)]
+        return _delim_val_has_url_stop(text, vpos - 2, mode="edq")
+    if matched[-1] in ('"', "'", "{", "[", "("):
+        return _delim_val_has_url_stop(text, vpos - 1, mode=matched[-1])
+    if text.startswith('\\"', vpos):
+        return _delim_val_has_url_stop(text, vpos, mode="edq")
+    if vpos < len(text) and text[vpos] in ('"', "'", "{", "[", "("):
+        return _delim_val_has_url_stop(text, vpos, mode=text[vpos])
+    eol = text.find("\n", vpos)
+    line = text[vpos : (min(eol, vpos + 4096) if eol != -1 else vpos + 4096)]
     low = matched.lower()
     if "cookie" in low:
-        semi = line.find(";")
-        return semi != -1 and "&" not in line[:semi]
+        return ";" in line
     if "authorization" in low:
         ws_m = _WS_ANY_RE.search(line)
-        if ws_m is None or "&" in line[: ws_m.start()]:
+        if ws_m is None:
             return False
         after = line[ws_m.end() :].lstrip(" \t\u00a0")
         return bool(after) and not after.upper().startswith("HTTP/")
     return False
 
 
-def _is_url_hdr_break(text: str, pos: int, prev_ch: str) -> bool:
+def _is_url_hdr_break(
+    text: str, pos: int, prev_ch: str, *, no_stop_until: list[int] | None = None
+) -> bool:
     m = _CUT_URL_HEADER_BREAK_RE.match(text, pos)
     if m is None:
         return False
@@ -366,7 +416,15 @@ def _is_url_hdr_break(text: str, pos: int, prev_ch: str) -> bool:
         or any(ch in matched for ch in (" ", "\t", "\u00a0"))
     ):
         return True
-    return _hdr_eq_val_has_space(text, m, matched)
+    if no_stop_until is not None and pos < no_stop_until[0]:
+        return False
+    res = _hdr_eq_val_has_space(text, m, matched)
+    if not res and no_stop_until is not None:
+        eol = text.find("\n", pos)
+        end = len(text) if eol == -1 else eol
+        if _URL_STOP_RE.search(text, pos, end) is None:
+            no_stop_until[0] = end
+    return res
 
 
 def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
@@ -673,7 +731,7 @@ def prepare_url_obf_text(text: str) -> str:
     if not cuts:
         return collapsed
     out: list[str] = []
-    pos, scan_i, n_col, tok_start, has_scheme = 0, 0, len(collapsed), 0, False
+    pos, scan_i, n_col, tok_start, has_scheme, no_stop = 0, 0, len(collapsed), 0, False, [0]
     for c in cuts:
         if c <= pos or c >= n_col:
             continue
@@ -695,7 +753,7 @@ def prepare_url_obf_text(text: str) -> str:
             _KNOWN_SCHEME_PREFIX_RE.match(right)
             or (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
             or _right_scheme_glued(collapsed, c, prev_ch, right, pos)
-            or _is_url_hdr_break(collapsed, c, prev_ch)
+            or _is_url_hdr_break(collapsed, c, prev_ch, no_stop_until=no_stop)
             or _CUT_PATH_START_RE.match(right)
             or _right_unc_slash_glued(collapsed, c, prev_ch, right, pos)
         )
@@ -930,11 +988,6 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
 })
 
 __all__ = [
-    "_ACTIVE_ENV_SKIP",
-    "_AMBIGUOUS_ENGLISH_WORDS",
-    "prepare_url_obf_text",
-    "scan_balanced_container",
-    "scan_edq_val",
-    "scan_quoted_val",
-    "strip_ansi_and_ctrl",
+    "_ACTIVE_ENV_SKIP", "_AMBIGUOUS_ENGLISH_WORDS", "prepare_url_obf_text",
+    "scan_balanced_container", "scan_edq_val", "scan_quoted_val", "strip_ansi_and_ctrl",
 ]
