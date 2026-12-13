@@ -323,6 +323,14 @@ _ORIG_PKG_LOG_LEVEL: int | None = None
 _HOOKS_INSTALLED: bool = False
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    norm = text.replace("\r\n", "\n").replace("\r", " ")
+    parts = norm.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
 def build_crash_record(
     exc_type: type[BaseException],
     exc_value: BaseException,
@@ -333,7 +341,9 @@ def build_crash_record(
 ) -> dict[str, Any]:
     """Construct a Zero-PII scrubbed crash breadcrumb dictionary."""
     raw_frames = traceback.format_exception(exc_type, exc_value, exc_tb, limit=24)
-    scrubbed_tb = [scrub_pii_text(line)[:512] for line in "".join(raw_frames).splitlines()[-40:]]
+    scrubbed_tb = [
+        scrub_pii_text(line)[:512] for line in _split_lf_lines("".join(raw_frames))[-40:]
+    ]
     payload: dict[str, Any] = {
         "schema_version": 1,
         "utc": _utc_now_iso(),
@@ -473,11 +483,7 @@ def read_bounded_log_tail(
     if seek_pos > 0:
         nl_idx = raw.find(b"\n")
         raw = raw[nl_idx + 1 :] if nl_idx != -1 else b""
-    decoded = raw.decode("utf-8", errors="replace")
-    parts = decoded.split("\n")
-    if parts and parts[-1] == "":
-        parts.pop()
-    lines = [ln.rstrip("\r") for ln in parts][-min(max_lines, 400) :]
+    lines = _split_lf_lines(raw.decode("utf-8", errors="replace"))[-min(max_lines, 400) :]
     return [scrub_pii_text(line)[:_MAX_RECORD_CHARS] for line in lines]
 
 

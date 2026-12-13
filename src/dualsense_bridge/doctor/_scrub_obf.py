@@ -30,21 +30,31 @@ _KNOWN_URL_SCHEMES: frozenset[str] = frozenset(
         "amqp", "amqps", "socks", "socks5", "smb", "rdp",
     }
 )
+_KNOWN_SCHEME_PREFIX_RE = re.compile(
+    r"^(?:https?|ftp|sftp|ws|wss|file|ssh|ldaps?|smtp|imap|pop3|redis|postgres(?:ql)?"
+    r"|mysql|mongodb|amqps?|socks5?|smb|rdp)://",
+    re.IGNORECASE,
+)
 _CUT_PATH_START_RE = re.compile(
-    r"^(?:[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
+    r"^'?(?:[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
     r"|/(?:Users|home|mnt/[a-z])/"
     r"|~[\\/]"
     r"|\\\\(?:[?.]\\|Device\\|SystemRoot\\|Users\\|[^\\\r\n\s\"',;:|<>?*]+\\)"
+    r"|\\(?:Device|SystemRoot|Users|\?\?)\\"
     r"|%[A-Za-z_][A-Za-z0-9_()]*%[\\/])",
     re.IGNORECASE,
 )
 _CUT_UNC_SLASH_RE = re.compile(r"^//([^/\r\n\s\"',;:|<>?*]+)/")
+_KV_KEY_WORD = (
+    r"(?:[A-Za-z0-9_-]*(?:serial|api[_-]?key|token|password|passwd|secret"
+    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*"
+    r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
+)
+_ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|[A-Za-z0-9_-]*mac(?:[\s_-]?address)?)"
 _CUT_SECRET_START_RE = re.compile(
-    r"^(?:Bearer[ \t]"
-    r"|(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)\s*[:=]"
-    r"|(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn|api[_-]?key|apikey|token"
-    r"|password|passwd|secret|private[_-]?key|privatekey|credential"
-    r"|mac(?:[\s_-]?address)?)\s*[:=#]"
+    rf"^(?:Bearer[ \t]"
+    rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?\s*[:=]"
+    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?\s*[:=#]"
     r"|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,}"
     r"|(?:BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?|USB|HID)[\\#]"
     r"|(?:https?|ftp|sftp|ws|wss|file|ssh|ldaps?|smtp|imap|pop3|redis|postgres(?:ql)?"
@@ -52,16 +62,10 @@ _CUT_SECRET_START_RE = re.compile(
     re.IGNORECASE,
 )
 _CUT_URL_HEADER_BREAK_RE = re.compile(
-    r"^(?:Bearer[ \t]|(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)[ \t]*[:=]"
-    r"|s/n[ \t]*[:=#]"
-    r"|(?:serial(?:[\s_-]?(?:no|num|number))?|api[_-]?key|apikey|token"
-    r"|password|passwd|secret|private[_-]?key|privatekey|credential)[ \t]*[:=#][ \t])",
+    rf"^(?:Bearer[ \t]"
+    rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?[ \t]*[:=]"
+    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?[ \t]*[:=#](?:[ \t]|[\"']|\\\"))",
     re.IGNORECASE,
-)
-_KV_KEY_WORD = (
-    r"(?:[A-Za-z0-9_-]*(?:serial|api[_-]?key|token|password|passwd|secret"
-    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*"
-    r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
 )
 _ACTIVE_KV_TIGHT_RE = re.compile(
     rf"""^{_KV_KEY_WORD}[ \t]*[:=#][ \t]*[^"',;)\s&}}]+$""", re.IGNORECASE
@@ -163,21 +167,27 @@ def _right_ipv6_glued(s: str, c: int, prev_ch: str, right: str) -> bool:
 
 
 def _cut_needs_right_space(
-    s: str, c: int, prev_ch: str, active_lows: tuple[str, ...], *, next_cut: int = -1
+    s: str,
+    c: int,
+    prev_ch: str,
+    active_lows: tuple[str, ...],
+    *,
+    cut_set: frozenset[int] = frozenset(),
 ) -> bool:
     if not (prev_ch.isalnum() or prev_ch in ("_", "-", ".", ":", "~")):
         return False
     right = s[c : c + 64]
-    if next_cut == c + 6 and right[:6].lower() == "bearer":
+    if (c + 6) in cut_set and right[:6].lower() == "bearer":
         return True
-    if _CUT_PATH_START_RE.match(right) or _CUT_SECRET_START_RE.match(right):
-        return True
-    if _right_unc_slash_glued(s, c, prev_ch, right) or _right_ipv4_glued(s, c, right):
-        return True
-    if prev_ch not in (":", "-") and _CUT_MAC_START_RE.match(right):
-        return True
-    if _right_scheme_glued(s, c, prev_ch, right) or _right_ipv6_glued(s, c, prev_ch, right):
-        return True
+    if not right.isalnum():
+        if _CUT_PATH_START_RE.match(right) or _CUT_SECRET_START_RE.match(right):
+            return True
+        if _right_unc_slash_glued(s, c, prev_ch, right) or _right_ipv4_glued(s, c, right):
+            return True
+        if prev_ch not in (":", "-") and _CUT_MAC_START_RE.match(right):
+            return True
+        if _right_scheme_glued(s, c, prev_ch, right) or _right_ipv6_glued(s, c, prev_ch, right):
+            return True
     return bool(active_lows and any(right.lower().startswith(tok) for tok in active_lows))
 
 
@@ -217,6 +227,12 @@ def _left_ipv6_glued(s: str, c: int, left: str, next_ch: str) -> bool:
     v6m = _CUT_IPV6_END_RE.search(left)
     if v6m is None or not _is_valid_ipv6_str(v6m.group(1)):
         return False
+    if next_ch == ":":
+        if left.endswith(":"):
+            return False
+        after_hex = _hex_run_len(s, c + 1, 1)
+        nxt_after = s[c + 1] if c + 1 < len(s) else ""
+        return (not nxt_after) or (nxt_after not in _HEX_CHARS) or after_hex > 4
     if next_ch == ".":
         return c + 1 < len(s) and s[c + 1] in _HEX_CHARS
     if not next_ch.isalnum():
@@ -242,20 +258,21 @@ def _cut_needs_left_space(
     left = s[max(min_left, c - 64) : c]
     if next_ch not in " \t\r\n,;)\"'}" and _CUT_BEARER_END_RE.search(left):
         return True
-    if not (next_ch.isalnum() or next_ch in ("_", ".", "-")):
+    if not (next_ch.isalnum() or next_ch in ("_", ".", "-", ":")):
         return False
-    if _left_ipv4_glued(s, c, left, next_ch):
-        return True
-    if _CUT_MAC_END_RE.search(left) and (
-        next_ch.isalnum() or (next_ch == "." and c + 1 < len(s) and s[c + 1] in _HEX_CHARS)
-    ):
-        return True
-    if _left_ipv6_glued(s, c, left, next_ch):
-        return True
-    if next_ch == "-" and _CUT_GH_TOK_END_RE.search(left):
-        return True
-    if _left_email_glued(s, c, left, next_ch):
-        return True
+    if not left.isalnum():
+        if _left_ipv4_glued(s, c, left, next_ch):
+            return True
+        if _CUT_MAC_END_RE.search(left) and (
+            next_ch.isalnum() or (next_ch == "." and c + 1 < len(s) and s[c + 1] in _HEX_CHARS)
+        ):
+            return True
+        if _left_ipv6_glued(s, c, left, next_ch):
+            return True
+        if next_ch == "-" and _CUT_GH_TOK_END_RE.search(left):
+            return True
+        if _left_email_glued(s, c, left, next_ch):
+            return True
     return bool(
         next_ch.isalnum() and active_lows and any(left.lower().endswith(t) for t in active_lows)
     )
@@ -264,6 +281,8 @@ def _cut_needs_left_space(
 def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
     if not tok:
         return True
+    if seg_with_ws.isalnum():
+        return False
     if _URL_SCHEME_START_RE.match(tok) or tok.startswith(("/Users/", "/home/", "/mnt/")):
         return True
     if _CUT_URL_HEADER_BREAK_RE.match(seg_with_ws):
@@ -297,7 +316,7 @@ def _compute_break_lookahead(
         head = seg if ws_m is None else seg[: ws_m.start()]
         ui_m = _USERINFO_STOP_RE.search(seg)
         ui_head = seg if ui_m is None else seg[: ui_m.start()]
-        flow_at = (ui_m is None) and (url_mode or i + 1 >= m or kinds[i + 1] != 2)
+        flow_at = ui_m is None
         flow_sig = ws_m is None
         cur_tok = (head[:64] + next_tok)[:64] if flow_sig else head[:64]
         seg_ws = seg[:64] if ws_m is not None else cur_tok
@@ -357,9 +376,17 @@ def _tokenize_obf(text: str) -> tuple[list[str], list[int]]:
 
 def _collapse_obf_with_cuts(text: str, *, url_mode: bool = False) -> tuple[str, list[int]]:
     segs, kinds = _tokenize_obf(text)
+    if not any(kinds):
+        cuts: list[int] = []
+        col_len = 0
+        for i in range(len(kinds)):
+            col_len += len(segs[i])
+            if col_len > 0 and (not cuts or cuts[-1] != col_len):
+                cuts.append(col_len)
+        return "".join(segs), cuts
     has_at, has_sig = _compute_break_lookahead(segs, kinds, url_mode=url_mode)
     chunks: list[str] = []
-    cuts: list[int] = []
+    cuts = []
     col_len, in_url, in_userinfo, tail3 = 0, False, False, ""
     for i, k in enumerate(kinds):
         seg = segs[i]
@@ -367,10 +394,7 @@ def _collapse_obf_with_cuts(text: str, *, url_mode: bool = False) -> tuple[str, 
             chunks.append(seg)
             col_len += len(seg)
             in_url, in_userinfo, tail3 = _update_url_state(seg, in_url, in_userinfo, tail3)
-        keep = k == 0 or (
-            (in_userinfo and has_at[i] and (url_mode or k == 1))
-            or (url_mode and in_url and has_sig[i])
-        )
+        keep = k == 0 or (in_userinfo and has_at[i]) or (url_mode and in_url and has_sig[i])
         if keep:
             if col_len > 0 and (not cuts or cuts[-1] != col_len):
                 cuts.append(col_len)
@@ -383,21 +407,25 @@ def _collapse_obf_with_cuts(text: str, *, url_mode: bool = False) -> tuple[str, 
     return "".join(chunks), cuts
 
 
-def _tok_is_bearer_prefix(s: str, tok_start: int) -> bool:
-    if tok_start == 0 or s[tok_start - 1] not in (" ", "\t"):
+def _tok_is_bearer_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
+    if tok_start <= min_left or s[tok_start - 1] not in (" ", "\t"):
         return False
     j = tok_start - 1
-    while j >= 0 and s[j] in (" ", "\t"):
+    while j >= min_left and s[j] in (" ", "\t"):
         j -= 1
-    return j >= 5 and _CUT_BEARER_END_RE.search(s[max(0, j - 6) : j + 1]) is not None
+    if j < min_left + 5:
+        return False
+    return _CUT_BEARER_END_RE.search(s[max(min_left, j - 6) : j + 1]) is not None
 
 
-def _tok_is_spaced_kv_prefix(s: str, tok_start: int) -> bool:
-    if tok_start == 0 or s[tok_start - 1] not in (" ", "\t"):
+def _tok_is_spaced_kv_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
+    if tok_start <= min_left or s[tok_start - 1] not in (" ", "\t"):
         return False
     if tok_start < len(s) and s[tok_start] in ('"', "'"):
         return False
-    return _ACTIVE_KV_BEFORE_VAL_RE.search(s[max(0, tok_start - 64) : tok_start]) is not None
+    return (
+        _ACTIVE_KV_BEFORE_VAL_RE.search(s[max(min_left, tok_start - 64) : tok_start]) is not None
+    )
 
 
 def _compute_cut_userinfo_at_ahead(s: str, cuts: list[int]) -> list[bool]:
@@ -418,7 +446,10 @@ def _compute_cut_userinfo_at_ahead(s: str, cuts: list[int]) -> list[bool]:
 
 
 def _is_kv_seg_start(s: str, seg_start: int, c: int) -> bool:
-    return _ACTIVE_KV_TIGHT_RE.match(s[seg_start : min(c, seg_start + 96)]) is not None
+    head = s[seg_start : min(c, seg_start + 96)]
+    if head.isalnum():
+        return False
+    return _ACTIVE_KV_TIGHT_RE.match(head) is not None
 
 
 def _should_split_cut(
@@ -428,7 +459,7 @@ def _should_split_cut(
     in_userinfo_prot: bool,
     in_secret_tok: bool,
     active_lows: tuple[str, ...],
-    next_cut: int,
+    cut_set: frozenset[int],
     min_left: int = 0,
 ) -> bool:
     prev_ch, next_ch = s[c - 1], s[c]
@@ -450,12 +481,12 @@ def _should_split_cut(
             or _right_unc_slash_glued(s, c, prev_ch, right)
         )
     return _cut_needs_right_space(
-        s, c, prev_ch, active_lows, next_cut=next_cut
+        s, c, prev_ch, active_lows, cut_set=cut_set
     ) or _cut_needs_left_space(s, c, next_ch, active_lows, min_left=min_left)
 
 
 def _advance_tok_scan(
-    s: str, scan_i: int, target: int, state: tuple[int, int, bool, bool, bool, bool]
+    s: str, scan_i: int, target: int, state: tuple[int, int, bool, bool, bool, bool], min_left: int
 ) -> tuple[int, int, bool, bool, bool, bool]:
     tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv = state
     while scan_i < target:
@@ -464,11 +495,11 @@ def _advance_tok_scan(
             tok_start = scan_i + 1
             seg_start = tok_start
             has_scheme, in_ui = False, False
-            bearer_ok = _tok_is_bearer_prefix(s, tok_start)
-            spaced_kv = _tok_is_spaced_kv_prefix(s, tok_start)
+            bearer_ok = _tok_is_bearer_prefix(s, tok_start, min_left)
+            spaced_kv = _tok_is_spaced_kv_prefix(s, tok_start, min_left)
             scan_i += 1
             continue
-        if ch in "(,;{[":
+        if ch in "(,;{[&\"'|":
             seg_start = scan_i + 1
         if ch == "/" and scan_i >= tok_start + 2 and s[scan_i - 2 : scan_i + 1] == "://":
             has_scheme, in_ui = True, True
@@ -516,8 +547,10 @@ def prepare_url_obf_text(text: str) -> str:
         if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
             continue
         right = collapsed[c : c + 64]
-        is_breakout = bool(
-            (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
+        is_breakout = not right.isalnum() and bool(
+            _KNOWN_SCHEME_PREFIX_RE.match(right)
+            or (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
+            or _right_scheme_glued(collapsed, c, prev_ch, right)
             or _CUT_URL_HEADER_BREAK_RE.match(right)
             or _CUT_PATH_START_RE.match(right)
             or _right_unc_slash_glued(collapsed, c, prev_ch, right)
@@ -526,7 +559,7 @@ def prepare_url_obf_text(text: str) -> str:
             out.append(collapsed[pos:c])
             out.append(" ")
             pos, tok_start, has_scheme = c, c, False
-        elif has_scheme or not _is_inside_scheme_delim(collapsed, c):
+        elif has_scheme or right.isalnum() or not _is_inside_scheme_delim(collapsed, c):
             out.append(collapsed[pos:c])
             out.append("\x01")
             pos = c
@@ -545,29 +578,29 @@ def strip_ansi_and_ctrl(
     collapsed, cuts = _collapse_obf_with_cuts(text, url_mode=url_mode)
     if not cuts:
         return collapsed
-    ui_at = _compute_cut_userinfo_at_ahead(collapsed, cuts)
+    has_any_url = "://" in collapsed
+    ui_at = _compute_cut_userinfo_at_ahead(collapsed, cuts) if has_any_url else []
+    cut_set = frozenset(cuts)
     out: list[str] = []
     pos, scan_i, n_col = 0, 0, len(collapsed)
     state: tuple[int, int, bool, bool, bool, bool] = (0, 0, False, False, False, False)
-    n_cuts = len(cuts)
     for idx, c in enumerate(cuts):
         if c <= pos or c >= n_col:
             continue
-        state = _advance_tok_scan(collapsed, scan_i, c, state)
+        state = _advance_tok_scan(collapsed, scan_i, c, state, pos)
         scan_i = c
         tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv = state
         in_ui_prot = has_scheme and in_ui and ui_at[idx]
         in_sec = bearer_ok or spaced_kv or (
             not has_scheme and _is_kv_seg_start(collapsed, seg_start, c)
         )
-        nxt = cuts[idx + 1] if idx + 1 < n_cuts else -1
         if _should_split_cut(
             collapsed,
             c,
             in_userinfo_prot=in_ui_prot,
             in_secret_tok=in_sec,
             active_lows=active_lows,
-            next_cut=nxt,
+            cut_set=cut_set,
             min_left=pos,
         ):
             was_bearer = _CUT_BEARER_END_RE.search(collapsed[max(pos, c - 16) : c]) is not None
@@ -581,4 +614,64 @@ def strip_ansi_and_ctrl(
     return "".join(out)
 
 
-__all__ = ["prepare_url_obf_text", "strip_ansi_and_ctrl"]
+def _scan_balanced_json_val(text: str, start: int) -> tuple[int, bool]:
+    n, depth, in_q, esc = len(text), 0, "", False
+    i = start
+    while i < n:
+        ch = text[i]
+        i += 1
+        if in_q:
+            if not esc and ch == in_q:
+                in_q = ""
+            esc = (ch == "\\") and not esc
+            continue
+        if ch in ('"', "'"):
+            in_q, esc = ch, False
+            continue
+        if ch in ("{", "[", "("):
+            depth += 1
+        elif ch in ("}", "]", ")"):
+            depth -= 1
+            if depth <= 0:
+                return i, True
+    return i, False
+
+
+def _scan_balanced_edq_container(text: str, start: int) -> tuple[int, bool]:
+    n, depth, in_s, bs = len(text), 0, False, 0
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            bs += 1
+            i += 1
+            continue
+        if ch == '"':
+            if bs == 0:
+                return i, False
+            if bs % 4 == 1:
+                in_s = not in_s
+            bs, i = 0, i + 1
+            continue
+        bs, i = 0, i + 1
+        if in_s:
+            continue
+        if ch in ("{", "[", "("):
+            depth += 1
+        elif ch in ("}", "]", ")"):
+            depth -= 1
+            if depth <= 0:
+                return i, True
+    return i, False
+
+
+def scan_balanced_container(text: str, start: int, *, escaped_dq: bool) -> tuple[int, bool]:
+    """Scan balanced JSON/Python/double-JSON container literals ({}, [], ())."""
+    return (
+        _scan_balanced_edq_container(text, start)
+        if escaped_dq
+        else _scan_balanced_json_val(text, start)
+    )
+
+
+__all__ = ["prepare_url_obf_text", "scan_balanced_container", "strip_ansi_and_ctrl"]

@@ -17,6 +17,7 @@ from typing import Any
 
 from ._scrub_obf import _ANSI_ESC_RE as _ANSI_ESC_RE
 from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _IPV6_BODY
+from ._scrub_obf import scan_balanced_container as _scan_balanced_container
 from ._scrub_obf import strip_ansi_and_ctrl as _strip_obf_text
 
 _QUOTED_PATH_PREFIX = (
@@ -90,7 +91,7 @@ _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
 )
 _COMPACT_MAC_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:[A-Za-z0-9_-]+[_-])?mac(?:[\s_-]?address)?["']?\s*[:=#]\s*"""
+    r"""(?<![A-Za-z0-9_])(?:[A-Za-z0-9_-]*?)(?<![Hh])mac(?:[\s_-]?address)?["']?\s*[:=#]\s*"""
     r"""['"]?(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})['"]?(?![0-9A-Fa-f])""",
     re.IGNORECASE,
 )
@@ -105,6 +106,7 @@ _URL_CREDS_RE = re.compile(
     r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#">}\]]+)@"""
 )
 _SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
+_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9.-]+:\d{1,5}$")
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NON_MAC_WORDS: frozenset[str] = frozenset({"tarmac", "sumac"})
 _QUOTED_HEADER_PREFIX_RE = re.compile(
@@ -201,9 +203,7 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
 _MAC_KEYS: frozenset[str] = frozenset(
     {"mac_address", "macaddress", "mac", "bt_mac", "btmac", "device_mac", "devicemac"}
 )
-_MAC_KEY_TOKENS: tuple[str, ...] = (
-    "mac_addr", "macaddr", "_mac", "mac_", "btmac", "devicemac",
-)
+_MAC_KEY_TOKENS: tuple[str, ...] = ("mac_addr", "macaddr", "_mac", "mac_", "btmac", "devicemac")
 _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "serial", "token", "secret", "api_key", "apikey", "password", "passwd", "private_key",
@@ -220,17 +220,21 @@ _HOME_ENV_VARS: tuple[str, ...] = ("USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH
 
 
 def _scrub_ipv6_repl(match: re.Match[str]) -> str:
-    raw = match.group(0)
-    addr_text = match.group(1).split("%", 1)[0]
+    raw, suffix, addr_text = match.group(0), "", match.group(1).split("%", 1)[0]
     try:
         addr = ipaddress.IPv6Address(addr_text)
     except ValueError:
+        if not (raw.endswith(":") and not raw.endswith("::") and addr_text.endswith(":")):
+            return raw
+        try:
+            addr, suffix = ipaddress.IPv6Address(addr_text[:-1]), ":"
+        except ValueError:
+            return raw
+    if addr.is_loopback or addr.is_unspecified or (
+        addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
+    ):
         return raw
-    if addr.is_loopback or addr.is_unspecified:
-        return raw
-    if addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback:
-        return raw
-    return "<ip>"
+    return f"<ip>{suffix}"
 
 
 def _scrub_private_ipv4_repl(match: re.Match[str]) -> str:
@@ -361,15 +365,16 @@ def _scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
 
 
 def _scrub_url_creds_repl(match: re.Match[str]) -> str:
-    p = match.start()
-    if p > 0 and match.string[p - 1] == "'" and _SQ_WRAP_STOP_RE.search(match.group(2)):
-        return match.group(0)
+    p, body = match.start(), match.group(2)
+    if p > 0 and match.string[p - 1] == "'":
+        sq_m = _SQ_WRAP_STOP_RE.search(body)
+        if sq_m is not None:
+            before, tail = body[: sq_m.start()], body[sq_m.start() :]
+            if "@" in before:
+                return f"{match.group(1)}<redacted>@{before.rsplit('@', 1)[1]}{tail}@"
+            if ":" not in before or _HOST_PORT_RE.match(before):
+                return match.group(0)
     return f"{match.group(1)}<redacted>@"
-
-
-def _scan_balanced_container(text: str, start: int, *, escaped_dq: bool) -> tuple[int, bool]:
-    fn = _scan_balanced_edq_container if escaped_dq else _scan_balanced_json_val
-    return fn(text, start)
 
 
 def _scan_prefix_value(
@@ -379,9 +384,14 @@ def _scan_prefix_value(
         return _scan_edq_val(text, val_start)
     if val_start < len(text) and text[val_start] in ('"', "'"):
         return _scan_quoted_val(text, val_start)
-    if kq is not None and val_start < len(text) and text[val_start] in ("{", "["):
+    if (
+        val_start < len(text)
+        and text[val_start] in ("{", "[", "(")
+        and (kq is not None or not crossed_nl)
+    ):
         end_pos, closed = _scan_balanced_container(text, val_start, escaped_dq=(kq == '\\"'))
-        wrap = kq if closed else ""
+        use_q = closed and (kq == "'" or (kq in ('"', '\\"') and text[val_start] in ("{", "[")))
+        wrap = kq if (use_q and kq is not None) else ""
         return end_pos, text[val_start:end_pos], wrap, wrap
     if quoted_only:
         return None
@@ -500,57 +510,6 @@ _JSON_SAFE_HEADER_VALS: frozenset[str] = frozenset(
 )
 
 
-def _scan_balanced_json_val(text: str, start: int) -> tuple[int, bool]:
-    n, depth, in_q, esc = len(text), 0, "", False
-    i = start
-    while i < n:
-        ch = text[i]
-        i += 1
-        if in_q:
-            if not esc and ch == in_q:
-                in_q = ""
-            esc = (ch == "\\") and not esc
-            continue
-        if ch in ('"', "'"):
-            in_q, esc = ch, False
-            continue
-        if ch in ("{", "["):
-            depth += 1
-        elif ch in ("}", "]"):
-            depth -= 1
-            if depth <= 0:
-                return i, True
-    return i, False
-
-
-def _scan_balanced_edq_container(text: str, start: int) -> tuple[int, bool]:
-    n, depth, in_s, bs = len(text), 0, False, 0
-    i = start
-    while i < n:
-        ch = text[i]
-        if ch == "\\":
-            bs += 1
-            i += 1
-            continue
-        if ch == '"':
-            if bs == 0:
-                return i, False
-            if bs % 4 == 1:
-                in_s = not in_s
-            bs, i = 0, i + 1
-            continue
-        bs, i = 0, i + 1
-        if in_s:
-            continue
-        if ch in ("{", "["):
-            depth += 1
-        elif ch in ("}", "]"):
-            depth -= 1
-            if depth <= 0:
-                return i, True
-    return i, False
-
-
 _JSON_NEXT_MEMBER_RE = re.compile(
     r"""^[ \t]*,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
 )
@@ -568,9 +527,10 @@ def _scrub_quoted_key_raw_header(
         ws_end += 1
     if ws_end >= n:
         return val_start, ""
-    if text[ws_end] in ("{", "["):
+    if text[ws_end] in ("{", "[", "("):
         end_pos, closed = _scan_balanced_container(text, ws_end, escaped_dq=(kq == '\\"'))
-        return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if closed else "[REDACTED]")
+        use_q = closed and (kq == "'" or text[ws_end] in ("{", "["))
+        return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if use_q else "[REDACTED]")
     pm = _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 32])
     if pm is not None:
         end_pos = ws_end + pm.end()
@@ -618,11 +578,7 @@ def _scrub_raw_http_headers(text: str) -> str:
 
 
 def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
-    def _repl(match: re.Match[str]) -> str:
-        tok = match.group(0)
-        return tok if tok.islower() else placeholder
-
-    return _repl
+    return lambda m: m.group(0) if m.group(0).islower() else placeholder
 
 
 def _gather_local_identity_tokens() -> list[tuple[str, str]]:
@@ -660,9 +616,11 @@ def _scrub_active_env_tokens(text: str) -> str:
         vlow = val.lower()
         if vlow not in low:
             continue
-        lb, rb = (r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])")
-        if not val.isascii():
-            lb, rb = (r"(?<!\w)", r"(?!\w)")
+        lb, rb = (
+            (r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])")
+            if val.isascii()
+            else (r"(?<!\w)", r"(?!\w)")
+        )
         pattern = re.compile(lb + re.escape(val) + rb, re.IGNORECASE)
         repl: Any = (
             _make_ambiguous_repl(placeholder)

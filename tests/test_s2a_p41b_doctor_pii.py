@@ -1677,6 +1677,141 @@ def test_p41b_r11_bug_055_log_tail_vertical_control_no_split_leak(tmp_path: path
     assert any("2026 WARN: ok" in line for line in tail)
 
 
+# ---------------------------------------------------------------------------
+# Round 12 regressions: IPv6 bracket \x01 + scheme cut-preservation + prefixed
+# KV/single-backslash URL breakouts, IPv6 colon / multi-cut Bearer / min_left /
+# seg_start / \u2028 userinfo, unquoted & tuple KV containers + single-quoted
+# CSV URLs, and build_crash_record + bare \r log tail
+# ---------------------------------------------------------------------------
+def test_p41b_r12_sec_003_ipv6_obf_scheme_cuts_prefixed_kv_and_rel_extra() -> None:
+    cases = [
+        # 1. Obfuscated bracketed IPv6 URL hosts
+        ("https://[::1\u200b]:8080/callback#session_bearer_secret999", ("secret999",)),
+        ("https://[::1\x00]:8080/dl?rawsecrettoken999", ("rawsecrettoken999",)),
+        ("https://[\x1b[31m::1]:8080/callback#session_bearer_secret999", ("secret999",)),
+        ("https://[2001:db8\x1b[31m::1]:8080/callback#session_bearer_secret999", ("secret999",)),
+        ("https://[fe80::1\x00%25en0]:8080/dl?rawzone999#frag_zone", ("rawzone999", "frag_zone")),
+        # 2. PII glued before first full URL scheme
+        ("192.168.1.50\x1b[0mhttps://example.com/p?k=sec99", ("192.168.1.50", "sec99")),
+        ("10.0.0.42\u200bhttps://example.com/p?k=sec99", ("10.0.0.42", "sec99")),
+        ("AA:BB:CC:DD:EE:FF\x1b[0mftp://example.com/p?k=sec99", ("DD:EE:FF", "sec99")),
+        ("aabb.ccdd.eeff\x1b[0mamqp://example.com/p?k=sec99", ("aabb.ccdd.eeff", "sec99")),
+        # 3. Prefixed KV, MAC, single-quoted & tight-quoted KV, single-backslash NT/root paths
+        ("https://example.com/p?a=1\x1b[0msn: synth_serial_999", ("synth_serial_999",)),
+        ("https://example.com/p?a=1\x1b[0mauth_token: synth_tok_999", ("synth_tok_999",)),
+        ("https://example.com/p?a=1\x1b[0mclient_secret: synth_sec_999", ("synth_sec_999",)),
+        ("https://example.com/p?a=1\x1b[0mbt_mac: aabbccddeeff", ("aabbccddeeff",)),
+        ("https://example.com/p?a=1\x1b[0m'Cookie': 'sid=synth_ck_999'", ("synth_ck_999",)),
+        ('https://example.com/p?a=1\x1b[0mpassword="synth_pw_999"', ("synth_pw_999",)),
+        ("https://example.com/p?a=1\x1b[0mpassword='hello synth_pw_999'", ("synth_pw_999",)),
+        ("GET /dl?a=1\x1b[0mauth_token: synth_rel_tok_999", ("synth_rel_tok_999",)),
+        ('GET /api/v1/dl?tok=1\x1b[0mpassword="synth_rel_pw_999"', ("synth_rel_pw_999",)),
+        ("https://example.com/p?a=1\x1b[0m\\Users\\Alice Smith\\secret.txt", ("Alice", "Smith")),
+        (
+            "https://example.com/p?a=1\x1b[0m\\Device\\HarddiskVolume1\\Alice Private\\f.txt",
+            ("Alice", "Private"),
+        ),
+        (
+            "https://example.com/p?a=1\x1b[0m\\??\\C:\\Users\\Alice Private\\f.txt",
+            ("Alice", "Private"),
+        ),
+        (
+            "https://example.com/p?a=1\x1b[0m'C:\\Users\\Alice Smith\\secret.txt'",
+            ("Alice", "Smith"),
+        ),
+    ]
+    for raw, bads in cases:
+        out = _fs_primitives.scrub_url_secrets(raw, max_len=500)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in url out {out!r} from {raw!r}"
+
+    # 4. Relative-path NUL bare query with extra_secrets must not leak trailing param
+    out_rel = _fs_primitives.scrub_url_secrets(
+        "GET /dl\x00?raw_tok_1&tail_secret_2", extra_secrets=("?raw_tok_1",)
+    )
+    assert "raw_tok_1" not in out_rel and "tail_secret_2" not in out_rel
+
+
+def test_p41b_r12_sec_004_ipv6_colon_multicut_bearer_min_left_delims_and_u2028() -> None:
+    cases = [
+        # 1. Colon-followed IPv6 (with and without ANSI/NUL)
+        ("2001:db8::1\x1b[0m:ok", ("2001:db8",)),
+        ("2001:db8::1\x1b[0m:99999", ("2001:db8",)),
+        ("2001:db8::1\x00:timeout", ("2001:db8",)),
+        ("Peer 2001:db8::1: connection refused", ("2001:db8",)),
+        # 2. Multi-cut obfuscated Bearer
+        ("err\x1b[31mBe\u200barer\x00synth_jwt_999", ("synth_jwt_999",)),
+        ("err\x1b[31mBe\x1b[0marer\x1b[0msynth_jwt_888", ("synth_jwt_888",)),
+        # 3. min_left clamping on ANSI-split Bearer / s/n / sn + mid-secret IPv4
+        ("err\x1b[31mBearer tok1\x1b[31m192.168.1.50_secret_tail", ("_secret_tail",)),
+        ("err\x1b[31ms/n: f1234\x1b[31m192.168.1.50_secret_tail", ("_secret_tail",)),
+        ("err\x1b[31msn: f1234\x1b[31m192.168.1.50_secret_tail", ("_secret_tail",)),
+        # 4. Prefixed KV / MAC breakouts after active Bearer / KV
+        ("Bearer tok1\x1b[0mauth_token: synth_tok_999", ("synth_tok_999",)),
+        ("Bearer tok1\x1b[0mssh_private_key: synth_pk_999", ("synth_pk_999",)),
+        ("api_key=tok1\x1b[0mbt_mac: aabbccddeeff", ("aabbccddeeff",)),
+        # 5. KV preceded by &, ", ', | with mid-secret IPv4
+        ("a=1&api_key=tok1\x1b[31m192.168.1.50_amp_tail_999", ("_amp_tail_999",)),
+        ('"api_key=tok1\x1b[31m192.168.1.50_dq_tail_999"', ("_dq_tail_999",)),
+        ("ok|api_key=tok1\x1b[31m192.168.1.50_pipe_tail_999", ("_pipe_tail_999",)),
+        # 6. Unicode line breaks inside URL userinfo in scrub_pii_text
+        ("https://u:pw_u2028_999\u2028@example.com/p", ("pw_u2028_999",)),
+        ("https://u:pw_nel_999\x85@example.com/p", ("pw_nel_999",)),
+    ]
+    for raw, bads in cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+    assert _scrub.scrub_pii_text("::1: ok") == "::1: ok"
+
+
+def test_p41b_r12_sec_005_unquoted_and_tuple_kv_containers_and_sq_csv_urls() -> None:
+    cases = [
+        ('ssh_private_key={"pem": "miie_super_secret_key"}', ("miie_super_secret_key",)),
+        ("ssh_private_key={'pem': 'miie_super_secret_key'}", ("miie_super_secret_key",)),
+        ('api_key=["synth_k1", "synth_k2_999"], status=ok', ("synth_k1", "synth_k2_999")),
+        ('password: {"raw": "synth_pw_999"}', ("synth_pw_999",)),
+        (
+            "Config(api_key=['synth_dc_list_999'], ssh_private_key={'pem': 'synth_dc_pem_999'}, "
+            "password=('synth_dc_tup_999',))",
+            ("synth_dc_list_999", "synth_dc_pem_999", "synth_dc_tup_999"),
+        ),
+        ("{'password': ('synth_tup_pw_999',), 'ok': True}", ("synth_tup_pw_999",)),
+        ("'https://alice:secret_pw_999@localhost:8080',bob@example.com", ("secret_pw_999", "bob")),
+        ("'https://alice:sec:ret_999@example.com',bob@example.com", ("sec:ret_999", "bob")),
+        ("'https://alice:pa',ss_999@localhost:8080/api'", ("pa',ss_999",)),
+    ]
+    for raw, bads in cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+    assert "'ok': True" in _scrub.scrub_pii_text("{'password': ('synth_tup_pw_999',), 'ok': True}")
+    assert "'https://example.com'" in _scrub.scrub_pii_text("'https://example.com',bob@example.com")
+
+
+def test_p41b_r12_bug_055_crash_record_vbreak_and_log_tail_bare_cr(tmp_path: pathlib.Path) -> None:
+    msg = (
+        "Bearer" + chr(11) + "synth_http_crash_tok_999 "
+        + "https://alice:synth_http_pw_999" + chr(11) + "@host/p"
+    )
+    try:
+        raise RuntimeError(msg)
+    except RuntimeError as exc:
+        rec = _diag_log.build_crash_record(type(exc), exc, exc.__traceback__)
+    dumped = json.dumps(rec, allow_nan=False)
+    assert "synth_http_crash_tok_999" not in dumped, f"Leaked in crash tb: {dumped!r}"
+    assert "synth_http_pw_999" not in dumped, f"Leaked URL pw in crash tb: {dumped!r}"
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "bridge.log").write_bytes(
+        b"2026 WARN: Bearer\rsynth_http_cr_tok_999\n2026 WARN: ok\n"
+    )
+    tail = _diag_log.read_bounded_log_tail(data_dir=tmp_path, max_lines=50)
+    assert "synth_http_cr_tok_999" not in "\n".join(tail), f"Leaked via bare CR: {tail!r}"
+
+
+
 
 
 

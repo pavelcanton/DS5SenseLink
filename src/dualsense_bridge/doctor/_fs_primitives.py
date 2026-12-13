@@ -54,7 +54,7 @@ _WIN_PATH_RE = re.compile(
 )
 _URL_SECRET_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.-]*://)"
-    r"((?:\[[0-9A-Za-z:.%_~-]+\]|[^\s\"<>\[\]])[^\s\"<>]*)"
+    r"((?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])[^\s\"<>]*)"
 )
 _BARE_QUERY_RE = re.compile(
     r"(?:\?[A-Za-z0-9_.%~+\[\]-]+=[^\s'\"<>]*"
@@ -397,14 +397,18 @@ def _trim_unbalanced_url_closers(rest: str, *, sq_wrapped: bool = False) -> tupl
     while end > 0:
         ch = rest[end - 1]
         if ch == ")" and close_p > open_p:
-            close_p -= 1
-            suf.append(ch)
-            end -= 1
+            run = end - len(rest[:end].rstrip(")"))
+            take = min(run, close_p - open_p)
+            close_p -= take
+            suf.append(")" * take)
+            end -= take
             continue
         if ch == "]" and close_b > open_b:
-            close_b -= 1
-            suf.append(ch)
-            end -= 1
+            run = end - len(rest[:end].rstrip("]"))
+            take = min(run, close_b - open_b)
+            close_b -= take
+            suf.append("]" * take)
+            end -= take
             continue
         if sq_wrapped and ch == "'":
             sq_wrapped = False
@@ -500,6 +504,7 @@ def scrub_url_secrets(
     scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, marked)
     scrubbed = _BARE_QUERY_RE.sub("", _REL_PATH_QUERY_RE.sub(r"\1", scrubbed))
     scrubbed = _strip_ansi_and_ctrl(scrubbed, url_mode=False)
+    scrubbed = _BARE_QUERY_RE.sub("", _REL_PATH_QUERY_RE.sub(r"\1", scrubbed))
     for pat in _collect_secret_patterns(extra_secrets):
         scrubbed = pat.sub("<redacted>", scrubbed)
     scrubbed = _BARE_QUERY_RE.sub("", _REL_PATH_QUERY_RE.sub(r"\1", scrubbed))
