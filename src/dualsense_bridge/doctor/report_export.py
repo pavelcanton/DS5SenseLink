@@ -153,15 +153,12 @@ _BS_PIPE_RE = re.compile(r"(\\*)(\|)")
 def _md_cell(value: object, *, escape_pipe: bool = True) -> str:
     raw = "" if value is None else str(value)
     text = _scrub_pii_text(raw)
+    flat = text.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    if flat != text:
+        text = _scrub_pii_text(flat)
     if escape_pipe:
         text = _BS_PIPE_RE.sub(lambda m: m.group(1) * 2 + "\\|", text)
-    return (
-        text.replace("`", "'")
-        .replace("\t", " ")
-        .replace("\r", " ")
-        .replace("\n", " ")
-        .strip()
-    )
+    return text.replace("`", "'").strip()
 
 
 def _render_meta_section(safe_meta: Mapping[str, object]) -> list[str]:

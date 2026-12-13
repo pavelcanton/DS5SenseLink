@@ -75,11 +75,11 @@ _WIN_PATH_RE = re.compile(
 _URL_HOST_START_RE = re.compile(r"(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])")
 _JSON_WS_ESC = r"(?:[nrtfb]|u00(?:[01][0-9A-Fa-f]|20|85|[Aa]0)|u202[89])"
 _REL_JSON_LB = (
-    r"(?:(?<=[\s'\"(\[=:\x01«「『【“‘])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
+    r"(?:(?<=[\s'\"(\[,;=:\x01«「『【“‘])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
     r"|(?<=\\u001[0-9A-Fa-f])|(?<=\\u0020)|(?<=\\u0085)|(?<=\\u00[Aa]0)|(?<=\\u202[89]))"
 )
 _BQ_JSON_LB = (
-    r"(?:(?<=[\s'\"(\[/=:\x01«「『【“‘])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
+    r"(?:(?<=[\s'\"(\[,;/=:\x01«「『【“‘])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
     r"|(?<=\\u001[0-9A-Fa-f])|(?<=\\u0020)|(?<=\\u0085)|(?<=\\u00[Aa]0)|(?<=\\u202[89]))"
 )
 _URL_OR_Q_CAND_RE = re.compile(
@@ -613,6 +613,7 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
         return text
     out: list[str] = []
     cursor, q_ctx, n = 0, None, len(text)
+    raw_end, raw_ctx = -1, None
     while cursor < n:
         m = _URL_OR_Q_CAND_RE.search(text, cursor)
         if m is None:
@@ -626,33 +627,33 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
             and text[m.start() - 2 : m.start()] == '\\"'
         )
         scheme = m.group("scheme")
-        if scheme is not None:
-            if not include_schemes or _URL_HOST_START_RE.match(text, m.end()) is None:
-                out.append(text[cursor : m.end()])
-                cursor = m.end()
-                continue
+        if scheme is not None and (
+            not include_schemes or _URL_HOST_START_RE.match(text, m.end()) is None
+        ):
+            out.append(text[cursor : m.end()])
+            cursor = m.end()
+            continue
+        if q_ctx == raw_ctx and m.end() < raw_end:
+            end = raw_end
+        else:
             end = _scan_url_span_end(text, m.end(), q_ctx)
-            split_at = _find_wrapped_url_close(text, m.start(), end)
-            if split_at != -1:
-                end = split_at
-            out.append(text[cursor : m.start()])
+            raw_end, raw_ctx = end, q_ctx
+        split_at = _find_wrapped_url_close(text, m.start(), end)
+        if split_at != -1:
+            end = split_at
+        out.append(text[cursor : m.start()])
+        if scheme is not None:
             out.append(
                 _scrub_clean_single_url(
                     scheme, text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w
                 )
             )
-            cursor = end
-            continue
-        end = _scan_url_span_end(text, m.end(), q_ctx)
-        split_at = _find_wrapped_url_close(text, m.start(), end)
-        if split_at != -1:
-            end = split_at
-        rel = m.group("rel0") or m.group("rel") or ""
-        _, suf = _trim_unbalanced_url_closers(
-            text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w
-        )
-        out.append(text[cursor : m.start()])
-        out.append(rel + suf)
+        else:
+            rel = m.group("rel0") or m.group("rel") or ""
+            _, suf = _trim_unbalanced_url_closers(
+                text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w
+            )
+            out.append(rel + suf)
         cursor = end
     return "".join(out)
 

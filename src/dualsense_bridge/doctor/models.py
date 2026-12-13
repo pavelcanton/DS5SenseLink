@@ -66,7 +66,11 @@ class DiagnosticReport:
                 {
                     "code": _scrub_pii_text(i.code),
                     "title": _scrub_pii_text(i.title),
-                    "level": _scrub_pii_text(str(i.level)),
+                    "level": (
+                        i.level
+                        if i.level in ("ok", "info", "warn", "error")
+                        else _scrub_pii_text(str(i.level))
+                    ),
                     "summary": _scrub_pii_text(i.summary),
                     "recommendation": (
                         _scrub_pii_text(i.recommendation)

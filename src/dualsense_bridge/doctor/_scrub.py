@@ -76,8 +76,8 @@ _PROSE_STOPWORDS = (
     r"|не|и|в|на|с|по|из|к|от|для|при|как|что|или|но|а|у|о|до|за|без|под|над"
     r"|был|была|было|были|найден|найдена|найдено|удалён|удален|открыт|закрыт)\b"
 )
-_PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’"
-_ATOM_CHAR = rf"(?:[^{_PATH_STOP}]|'(?=[A-Za-z0-9])|,(?=[^{_PATH_STOP}]))"
+_PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’—–"
+_ATOM_CHAR = rf"(?:[^{_PATH_STOP}.]|\.(?!\s|$)|'(?=[A-Za-z0-9])|,(?=[^{_PATH_STOP}]))"
 _BALANCED_PAREN = rf"\([^{_PATH_STOP}]+\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
 _PATH_SEP = r"(?:\\\\|[\\/])"
@@ -366,7 +366,7 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
         res = _split_url_creds_at(match, body[: em.start()], body[em.start() :])
         if res is not None:
             return res
-    if p > 0 and s[p - 1] in "[{(" and any(c in body for c in "]})"):
+    if p > 0 and s[p - 1] in '[{("' and any(c in body for c in ']})"'):
         scan_end = match.end()
         lim = min(len(s), scan_end + 128)
         while scan_end < lim and not s[scan_end].isspace():
@@ -631,21 +631,15 @@ def _scrub_active_env_tokens(text: str) -> str:
     if len(text) < 3:
         return text
     cleaned, low = text, text.lower()
-    for val, placeholder in _gather_local_identity_tokens():
+    for val, ph in _gather_local_identity_tokens():
         vlow = val.lower()
         if vlow not in low:
             continue
-        lb, rb = (
-            (r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])")
-            if val.isascii()
-            else (r"(?<!\w)", r"(?!\w)")
+        lb, rb = (r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])") if val.isascii() else (
+            r"(?<!\w)", r"(?!\w)"
         )
         pattern = re.compile(lb + re.escape(val) + rb, re.IGNORECASE)
-        repl: Any = (
-            _make_ambiguous_repl(placeholder)
-            if vlow in _AMBIGUOUS_ENGLISH_WORDS
-            else placeholder
-        )
+        repl: Any = _make_ambiguous_repl(ph) if vlow in _AMBIGUOUS_ENGLISH_WORDS else ph
         cleaned = pattern.sub(repl, cleaned)
         low = cleaned.lower()
     return cleaned
@@ -679,12 +673,9 @@ def _scrub_hwids(cleaned: str) -> str:
 
 def scrub_hw_net_and_env_pii(text: str) -> str:
     """Fast linear O(N) scrubber for HWIDs, WASAPI GUIDs, IPs, %ENV%/tilde & host/user tokens."""
-    cleaned = text
-    if "~" in cleaned:
-        cleaned = _TILDE_PATH_RE.sub("<path>", cleaned)
+    cleaned = _TILDE_PATH_RE.sub("<path>", text) if "~" in text else text
     if "%" in cleaned:
-        cleaned = _ENV_PATH_RE.sub("<path>", cleaned)
-        cleaned = _ENV_PII_RE.sub("<path>", cleaned)
+        cleaned = _ENV_PII_RE.sub("<path>", _ENV_PATH_RE.sub("<path>", cleaned))
     if "{" in cleaned:
         cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
     cleaned = _scrub_hwids(cleaned)
@@ -692,9 +683,9 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
         if "[" in cleaned:
             cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
         cleaned = _IPV6_CANDIDATE_RE.sub(_scrub_ipv6_repl, cleaned)
-    if "." in cleaned:
-        cleaned = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, cleaned)
-    return _scrub_active_env_tokens(cleaned)
+    return _scrub_active_env_tokens(
+        _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, cleaned) if "." in cleaned else cleaned
+    )
 
 
 _EMAIL_PII_RE = re.compile(
@@ -711,9 +702,24 @@ def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
 
 
 _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|cookie|cred|s[/_]?n", re.I)
+_JSON_U_KEY_ESC_RE = re.compile(r"\\{1,2}u00([2-7][0-9A-Fa-f])")
+_QUOTED_U_KEY_RE = re.compile(
+    r'(?P<q>\\?")([^"\r\n\\]*(?:\\{1,2}u00[2-7][0-9A-Fa-f][^"\r\n\\]*)+)(?P=q)(?=[ \t]*:)'
+)
+
+
+def _decode_ascii_u_key(m: re.Match[str]) -> str:
+    def _dec(u: re.Match[str]) -> str:
+        ch = chr(int(u.group(1), 16))
+        return u.group(0) if ch in ('"', "\\") else ch
+
+    q = m.group("q")
+    return f"{q}{_JSON_U_KEY_ESC_RE.sub(_dec, m.group(2))}{q}"
 
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
+    if "\\" in cleaned and "\\u00" in cleaned:
+        cleaned = _QUOTED_U_KEY_RE.sub(_decode_ascii_u_key, cleaned)
     if "://" in cleaned and "@" in cleaned:
         cleaned = _URL_CREDS_RE.sub(_scrub_url_creds_repl, cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:

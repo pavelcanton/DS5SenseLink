@@ -919,7 +919,7 @@ _ACTIVE_ENV_SKIP: frozenset[str] = frozenset({
     "app", "win", "usb", "hid", "web", "api", "run", "log", "tmp", "bin", "src", "sys", "net",
     "tcp", "udp", "mac", "cpu", "gpu", "ram", "led", "mic", "pad", "ps5", "ds5", "dsx", "mod",
     "exe", "dll", "inf", "com", "org", "all", "any", "one", "two", "new", "old", "set", "get",
-    "put", "add", "end", "top", "key", "off", "out", "err",
+    "put", "add", "end", "top", "key", "off", "out", "err", "info", "warn", "error",
 })
 _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
     "will", "may", "can", "mark", "bill", "pat", "art", "max", "grant", "grace", "hope", "joy",
@@ -931,25 +931,50 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
     "robin", "roman", "sandy", "stone", "storm", "sunny", "victor", "violet", "winter",
 })
 
-_WRAPPED_URL_CLOSE: dict[str, str] = {"[": "]", "{": "}", "(": ")"}
-_BARE_EMAIL_TAIL_RE = re.compile(
-    r"^[ \t]*[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9.:/'?#])"
-)
+_WRAPPED_URL_CLOSE: dict[str, str] = {"[": "]", "{": "}", "(": ")", '"': '"'}
+_PAREN_UI_RE = re.compile(r"[A-Za-z0-9._~%!$&'*+:-]+")
 
 
-def _is_wrapped_csv_tail(after: str, want_close: str) -> bool:
-    if "://" in after or "@" not in after:
-        return True
-    em = _BARE_EMAIL_TAIL_RE.match(after)
-    return em is not None and after[em.end() : em.end() + 1] != want_close
+def _is_paren_userinfo_csv(text: str, url_start: int, close_i: int, url_end: int) -> bool:
+    scheme_end = text.find("://", url_start, close_i)
+    before = text[(scheme_end + 3 if scheme_end != -1 else url_start) : close_i]
+    if not before or any(c in before for c in "/@[") or before.lower().startswith("localhost"):
+        return False
+    at_pos = text.find("@", close_i + 2, min(url_end, close_i + 130))
+    if at_pos == -1 or _PAREN_UI_RE.fullmatch(text, close_i + 2, at_pos) is None:
+        return False
+    outer_lp, rbal = 0, 0
+    for k in range(url_start - 2, max(-1, url_start - 130), -1):
+        c = text[k]
+        if c == "\n":
+            break
+        if c == ")":
+            rbal += 1
+        elif c == "(":
+            rbal, outer_lp = (rbal - 1, outer_lp) if rbal > 0 else (0, outer_lp + 1)
+    unmatched_rp, bal = 0, 0
+    for j in range(close_i + 2, min(url_end, at_pos + 256)):
+        if text[j] == "(":
+            bal += 1
+        elif text[j] == ")":
+            bal, unmatched_rp = (bal - 1, unmatched_rp) if bal > 0 else (0, unmatched_rp + 1)
+    return unmatched_rp > outer_lp
 
 
 def _find_wrapped_url_close(text: str, url_start: int, url_end: int) -> int:
-    if url_start <= 0:
+    if url_start <= 0 or (want_close := _WRAPPED_URL_CLOSE.get(text[url_start - 1])) is None:
         return -1
     want_open = text[url_start - 1]
-    want_close = _WRAPPED_URL_CLOSE.get(want_open)
-    if want_close is None:
+    if want_open == '"':
+        bs = 0
+        for i in range(url_start, url_end):
+            ch = text[i]
+            if ch == "\\":
+                bs += 1
+                continue
+            if ch == '"' and bs % 2 == 0 and i + 1 < url_end and text[i + 1] in ",;":
+                return i
+            bs = 0
         return -1
     depth = 0
     for i in range(url_start, url_end):
@@ -962,8 +987,8 @@ def _find_wrapped_url_close(text: str, url_start: int, url_end: int) -> int:
         if depth > 0:
             depth -= 1
             continue
-        if i + 1 < url_end and text[i + 1] in ",;" and _is_wrapped_csv_tail(
-            text[i + 2 : url_end], want_close
+        if i + 1 < url_end and text[i + 1] in ",;" and (
+            want_open != "(" or not _is_paren_userinfo_csv(text, url_start, i, url_end)
         ):
             return i
     return -1
