@@ -16,7 +16,12 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from dualsense_bridge.paths import user_data_dir
+from dualsense_bridge.paths import is_windows_reserved_filename, user_data_dir
+from dualsense_bridge.protocol.triggers import (
+    TriggerEffect,
+    TriggerModeName,
+    UnsafeTriggerOpcodeError,
+)
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 FORBIDDEN_PORT: int = 3240
@@ -68,10 +73,23 @@ def _is_reparse_or_symlink(path: pathlib.Path) -> bool:
     try:
         if path.is_symlink():
             return True
-        is_junc = getattr(os.path, "isjunction", None)
-        if callable(is_junc) and bool(is_junc(path)):
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc):
+        try:
+            if bool(is_junc(path)):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
             return True
+    try:
         st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     except OSError:
         return True
     if stat.S_ISLNK(st.st_mode):
@@ -250,7 +268,35 @@ def is_cold_standby_state(state: dict[str, Any]) -> bool:
     return bool(state.get("is_mock")) and state.get("explicit_mock") is False
 
 
+def _format_report_items_summary(ver: object, items: list[Any], report: dict[str, Any]) -> str:
+    warn_n = sum(1 for r in items if isinstance(r, dict) and r.get("level") == "warn")
+    err_n = sum(1 for r in items if isinstance(r, dict) and r.get("level") == "error")
+    if not items:
+        rw, re_ = report.get("warning_count"), report.get("error_count")
+        warn_n = rw if isinstance(rw, int) and not isinstance(rw, bool) else 0
+        err_n = re_ if isinstance(re_, int) and not isinstance(re_, bool) else 0
+    overall = "error" if err_n > 0 else ("warn" if warn_n > 0 else "ok")
+    lines = [
+        f"DS5SenseLink Doctor v{ver} | "
+        f"checks={overall} ({len(items)}) | "
+        f"warn={warn_n} | error={err_n}"
+    ]
+    for row in items:
+        if isinstance(row, dict) and row.get("level") in ("warn", "error"):
+            lines.append(f"  [{row.get('level')}] {row.get('code')}: {row.get('summary', '')}")
+    return "\n".join(lines)
+
+
 def _format_ctl_doctor(result: dict[str, Any]) -> str:
+    raw_json = result.get("json")
+    if isinstance(raw_json, dict) and isinstance(raw_json.get("report"), dict):
+        report = raw_json["report"]
+        ver = result.get("app_version") or raw_json.get("app_version") or "?"
+        raw_items = report.get("items")
+        items: list[Any] = raw_items if isinstance(raw_items, list) else []
+        return _format_report_items_summary(ver, items, report)
+    if isinstance(result.get("items"), list):
+        return _format_report_items_summary(result.get("app_version", "?"), result["items"], result)
     ver = result.get("app_version", "?")
     raw_doc, raw_con = result.get("doctor"), result.get("conflicts")
     doc: dict[str, Any] = raw_doc if isinstance(raw_doc, dict) else {}
@@ -350,49 +396,144 @@ def _replace_backup_with_retry(src: pathlib.Path, dest: pathlib.Path) -> None:
     os.replace(src, dest)
 
 
-def write_backup_file_safe(dest: pathlib.Path, payload: dict[str, Any]) -> pathlib.Path:
-    """Atomically write Zero-PII backup JSON refusing symlinks, junctions & ADS targets."""
-    if "\x00" in str(dest) or _has_unsafe_path_component(dest.parent):
-        raise ClientValidationError(f"Refusing unsafe backup output directory: {dest.name!r}")
-    if dest.exists() and _is_reparse_or_symlink(dest):
-        raise ClientValidationError(f"Refusing symlink/junction output file: {dest.name!r}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    raw = text.encode("utf-8")
-    if len(raw) > _MAX_BACKUP_FILE_BYTES:
-        raise ClientValidationError("Backup file exceeds 512 KiB safety cap")
+_ILLEGAL_BACKUP_WIN_CHARS: frozenset[str] = frozenset('<>|?*"')
+
+
+def _has_unsafe_backup_syntax(path: pathlib.Path) -> bool:
+    """Reject ADS colons, UNC/device/drive-relative paths, '..' & Windows reserved names."""
+    raw = str(path)
+    stripped = raw.strip()
+    if (
+        not stripped
+        or "\x00" in raw
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _ILLEGAL_BACKUP_WIN_CHARS for ch in raw)
+    ):
+        return True
+    if any(s.replace("\\", "/").startswith(("//", "/??/")) for s in (raw, stripped)):
+        return True
+    for cand in (raw, stripped):
+        if (
+            len(cand) >= 2 and cand[0].isascii() and cand[0].isalpha()
+            and cand[1] == ":" and (len(cand) == 2 or cand[2] not in ("\\", "/"))
+        ):
+            return True
+    has_drv = (
+        len(raw) >= 3 and raw[0].isascii() and raw[0].isalpha()
+        and raw[1] == ":" and raw[2] in ("\\", "/")
+    )
+    tail = raw[3:] if has_drv else raw
+    if ":" in tail:
+        return True
+    for seg in tail.replace("\\", "/").split("/"):
+        if seg and (
+            seg == ".."
+            or (seg != "." and seg.endswith((".", " ")))
+            or is_windows_reserved_filename(seg)
+        ):
+            return True
+    return not path.name or path.name in (".", "..")
+
+
+def _atomic_write_backup_bytes(dest: pathlib.Path, raw: bytes) -> None:
     tmp = dest.with_name(f".{dest.stem[:32]}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     )
-    fd = os.open(tmp, flags, 0o600)
+    fd: int | None = None
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if dest.exists() and _is_reparse_or_symlink(dest):
-            raise ClientValidationError(f"Refusing symlink/junction output file: {dest.name!r}")
-        _replace_backup_with_retry(tmp, dest)
+        try:
+            fd = os.open(tmp, flags, 0o600)
+            fh, fd = os.fdopen(fd, "wb"), None
+            with fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if _has_unsafe_path_component(dest.parent) or _is_reparse_or_symlink(dest):
+                raise ClientValidationError(
+                    f"Refusing symlink/junction output file: {dest.name!r}"
+                )
+            _replace_backup_with_retry(tmp, dest)
+        except OSError as exc:
+            raise ClientValidationError(
+                f"Failed to write backup file {dest.name!r}: {type(exc).__name__}"
+            ) from exc
     except BaseException:
-        if tmp.exists():
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
+
+
+def write_backup_file_safe(dest: pathlib.Path, payload: dict[str, Any]) -> pathlib.Path:
+    """Atomically write Zero-PII backup JSON refusing symlinks, junctions, ADS & reserved names."""
+    if _has_unsafe_backup_syntax(dest) or _has_unsafe_path_component(dest.parent):
+        raise ClientValidationError(f"Refusing unsafe backup output directory: {dest.name!r}")
+    if _is_reparse_or_symlink(dest):
+        raise ClientValidationError(f"Refusing symlink/junction output file: {dest.name!r}")
+    try:
+        if dest.exists() and dest.is_dir():
+            raise ClientValidationError(f"Refusing directory backup output target: {dest.name!r}")
+    except OSError as exc:
+        raise ClientValidationError(
+            f"Refusing unsafe backup output path: {dest.name!r}"
+        ) from exc
+    try:
+        text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        raw = text.encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise ClientValidationError(f"Invalid backup payload: {exc}") from exc
+    if len(raw) > _MAX_BACKUP_FILE_BYTES:
+        raise ClientValidationError("Backup file exceeds 512 KiB safety cap")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ClientValidationError(
+            f"Failed to create backup output directory: {type(exc).__name__}"
+        ) from exc
+    if _has_unsafe_path_component(dest.parent) or _is_reparse_or_symlink(dest):
+        raise ClientValidationError(f"Refusing unsafe backup output path: {dest.name!r}")
+    _atomic_write_backup_bytes(dest, raw)
     return dest
 
 
+def _read_bounded_backup_bytes(src: pathlib.Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    try:
+        try:
+            fd = os.open(src, flags)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ClientValidationError(f"Backup path is not a regular file: {src.name!r}")
+            fh, fd = os.fdopen(fd, "rb"), None
+            with fh:
+                return fh.read(_MAX_BACKUP_FILE_BYTES + 1)
+        except OSError as exc:
+            raise ClientValidationError(
+                f"Backup file missing or unsafe path: {src.name!r}"
+            ) from exc
+    except BaseException:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+
+
 def read_backup_file_safe(src: pathlib.Path) -> dict[str, Any]:
-    """Read a regular non-symlink backup JSON file bounded to 512 KiB."""
-    if "\x00" in str(src) or _has_unsafe_path_component(src) or not src.exists():
+    """Read a regular non-symlink backup JSON file bounded to 512 KiB (ADS/reserved-safe)."""
+    if _has_unsafe_backup_syntax(src) or _has_unsafe_path_component(src):
         raise ClientValidationError(f"Backup file missing or unsafe path: {src.name!r}")
-    if not stat.S_ISREG(os.lstat(src).st_mode):
+    try:
+        st = os.lstat(src)
+    except OSError as exc:
+        raise ClientValidationError(f"Backup file missing or unsafe path: {src.name!r}") from exc
+    if stat.S_ISLNK(st.st_mode) or _is_reparse_or_symlink(src):
+        raise ClientValidationError(f"Backup file missing or unsafe path: {src.name!r}")
+    if not stat.S_ISREG(st.st_mode):
         raise ClientValidationError(f"Backup path is not a regular file: {src.name!r}")
-    with src.open("rb") as fh:
-        raw = fh.read(_MAX_BACKUP_FILE_BYTES + 1)
+    raw = _read_bounded_backup_bytes(src)
     if len(raw) > _MAX_BACKUP_FILE_BYTES:
         raise ClientValidationError("Backup file exceeds 512 KiB safety cap")
     try:
@@ -564,43 +705,94 @@ def open_ui_url(
     url: str, *, ui_open_mode: str | None = None, open_browser: Callable[[str], Any]
 ) -> None:
     """Open local UI in standalone Chromium --app= window or fall back to default browser."""
+    if not is_trusted_loopback_http_url(url):
+        raise ClientValidationError(f"Refusing untrusted UI URL: {url!r}")
     if resolve_ui_open_mode(ui_open_mode) == "app_window" and launch_chromium_app_window(url):
         return
     open_browser(url)
 
 
+_VALID_TRIGGER_MODES: tuple[TriggerModeName, ...] = (
+    "off", "feedback", "weapon", "vibration", "bow", "galloping", "machine",
+)
+_TRIGGER_INT_FIELDS: frozenset[str] = frozenset({
+    "position", "end_position", "strength", "snap_force", "frequency",
+    "first_foot", "second_foot", "amplitude_a", "amplitude_b", "period",
+})
+_TRIGGER_ALLOWED_FIELDS: frozenset[str] = _TRIGGER_INT_FIELDS | frozenset({"mode", "zones"})
+
+
+def _resolve_trigger_mode(raw: str) -> TriggerModeName:
+    cleaned = raw.strip().lower()
+    for mode in _VALID_TRIGGER_MODES:
+        if cleaned == mode:
+            return mode
+    raise ClientValidationError(
+        f"Trigger Opcode Firewall blocked mode {raw!r}; allowed: {', '.join(_VALID_TRIGGER_MODES)}"
+    )
+
+
+def _trigger_effect_to_payload(eff: TriggerEffect) -> dict[str, Any]:
+    return {
+        "mode": eff.mode, "position": eff.position, "end_position": eff.end_position,
+        "strength": eff.strength, "snap_force": eff.snap_force, "frequency": eff.frequency,
+        "first_foot": eff.first_foot, "second_foot": eff.second_foot,
+        "amplitude_a": eff.amplitude_a, "amplitude_b": eff.amplitude_b,
+        "period": eff.period, "zones": list(eff.zones) if eff.zones is not None else None,
+    }
+
+
+def _validate_trigger_zones_client(zones: object) -> tuple[int, ...] | None:
+    if zones is None:
+        return None
+    if not isinstance(zones, (list, tuple)) or len(zones) != 10:
+        raise ClientValidationError("trigger.zones must be a sequence of 10 integers (0..8)")
+    out: list[int] = []
+    for idx, item in enumerate(zones):
+        if isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 8:
+            raise ClientValidationError(f"trigger.zones[{idx}] must be an int in [0, 8]")
+        out.append(item)
+    return tuple(out)
+
+
+def _validate_trigger_dict_client(trigger: object) -> dict[str, Any]:
+    if not isinstance(trigger, dict):
+        raise ClientValidationError(f"trigger must be a dict, got {type(trigger).__name__}")
+    unknown = sorted(str(k) for k in trigger if k not in _TRIGGER_ALLOWED_FIELDS)
+    if unknown:
+        raise ClientValidationError(f"Unknown trigger field(s): {', '.join(unknown[:5])}")
+    kwargs: dict[str, Any] = {}
+    if "mode" in trigger:
+        if not isinstance(raw_mode := trigger["mode"], str):
+            raise ClientValidationError(f"trigger.mode must be str, got {type(raw_mode).__name__}")
+        kwargs["mode"] = _resolve_trigger_mode(raw_mode)
+    if "zones" in trigger:
+        kwargs["zones"] = _validate_trigger_zones_client(trigger["zones"])
+    for key in _TRIGGER_INT_FIELDS:
+        if key in trigger:
+            val = trigger[key]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ClientValidationError(f"trigger.{key} must be an int, got {val!r}")
+            kwargs[key] = val
+    try:
+        eff = TriggerEffect(**kwargs)
+        eff.encode()
+    except (UnsafeTriggerOpcodeError, ValueError, TypeError) as exc:
+        raise ClientValidationError(str(exc)) from exc
+    return _trigger_effect_to_payload(eff)
+
+
 __all__ = [
-    "DEFAULT_BRIDGE_HOST",
-    "DEFAULT_BRIDGE_PORT",
-    "DEFAULT_TIMEOUT_S",
-    "FORBIDDEN_PORT",
-    "LOOPBACK_HOSTS",
-    "_OVERLAY_ALLOWLIST",
-    "_OVERLAY_DEFAULTS",
-    "_REDACTED_KEYS",
-    "ClientHttpError",
-    "ClientTransportError",
-    "ClientValidationError",
-    "_format_host_header",
-    "_has_unsafe_path_component",
-    "_is_reparse_or_symlink",
-    "_validate_finite_range",
-    "add_ctl_backup_parser",
-    "build_overlay_url",
-    "discover_runtime_endpoint",
-    "dispatch_backup_ctl",
-    "find_chromium_app_browser",
-    "format_ctl_human_output",
-    "is_cold_standby_state",
-    "is_trusted_loopback_http_url",
-    "launch_chromium_app_window",
-    "open_ui_url",
-    "read_backup_file_safe",
-    "resolve_ui_open_mode",
-    "strip_csrf_tokens",
-    "validate_local_port",
-    "validate_loopback_host",
-    "validate_request_path",
-    "validate_timeout",
+    "DEFAULT_BRIDGE_HOST", "DEFAULT_BRIDGE_PORT", "DEFAULT_TIMEOUT_S", "FORBIDDEN_PORT",
+    "LOOPBACK_HOSTS", "_OVERLAY_ALLOWLIST", "_OVERLAY_DEFAULTS", "_REDACTED_KEYS",
+    "ClientHttpError", "ClientTransportError", "ClientValidationError",
+    "_format_host_header", "_has_unsafe_path_component", "_is_reparse_or_symlink",
+    "_resolve_trigger_mode", "_trigger_effect_to_payload", "_validate_finite_range",
+    "_validate_trigger_dict_client", "add_ctl_backup_parser", "build_overlay_url",
+    "discover_runtime_endpoint", "dispatch_backup_ctl", "find_chromium_app_browser",
+    "format_ctl_human_output", "is_cold_standby_state", "is_trusted_loopback_http_url",
+    "launch_chromium_app_window", "open_ui_url", "read_backup_file_safe",
+    "resolve_ui_open_mode", "strip_csrf_tokens", "validate_local_port",
+    "validate_loopback_host", "validate_request_path", "validate_timeout",
     "write_backup_file_safe",
 ]

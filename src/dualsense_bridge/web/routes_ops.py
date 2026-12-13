@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
-from collections.abc import Sequence
+import threading
+import weakref
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Any
 
 from aiohttp import web
-from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from dualsense_bridge import __version__
 from dualsense_bridge.core._runtime._config_backup import (
@@ -22,12 +33,17 @@ from dualsense_bridge.core._runtime._easy_prefs import (
     HOTKEY_ACTIONS,
     UiOpenMode,
 )
-from dualsense_bridge.core._runtime._pro_settings import snapshot_engine_pro_settings
+from dualsense_bridge.core._runtime._pro_settings import (
+    resolve_engine_settings_store,
+    snapshot_engine_pro_settings,
+)
+from dualsense_bridge.core.engine import DualSenseWorkbenchEngine
 from dualsense_bridge.core.win32_tray import build_tray_state
 from dualsense_bridge.doctor.checks import run_diagnostics
 from dualsense_bridge.doctor.report_export import build_support_bundle
 from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 from dualsense_bridge.protocol.triggers import UnsafeTriggerOpcodeError
+from dualsense_bridge.transport.base import ConnectionMode
 from dualsense_bridge.web._client_discovery import find_chromium_app_browser
 from dualsense_bridge.web.http_utils import (
     StrictBool,
@@ -38,7 +54,10 @@ from dualsense_bridge.web.http_utils import (
     reject_null_fields,
     require_empty_json_object,
     strict_json_response,
+    strict_optional_str,
     strict_str,
+    validate_catalog_id,
+    validate_str_list,
 )
 from dualsense_bridge.web.routes_catalog import APP_CATALOG_MANAGER_KEY
 from dualsense_bridge.web.routes_live import APP_DSX_KEY, APP_ENGINE_KEY
@@ -172,11 +191,21 @@ async def _handle_settings_get(request: web.Request) -> web.Response:
     return compat_ok_json(settings=settings)
 
 
+def _reset_pro_settings_and_easy_chords(engine: Any) -> dict[str, Any]:
+    settings: dict[str, Any] = engine.reset_pro_settings()
+    get_store = getattr(engine, "get_easy_prefs_store", None)
+    if callable(get_store):
+        clear_chords = getattr(get_store(), "clear_chords_enabled", None)
+        if callable(clear_chords):
+            clear_chords()
+    return settings
+
+
 async def _handle_settings_reset(request: web.Request) -> web.Response:
     engine = request.app[APP_ENGINE_KEY]
     try:
         await require_empty_json_object(request)
-        settings = await asyncio.to_thread(engine.reset_pro_settings)
+        settings = await asyncio.to_thread(_reset_pro_settings_and_easy_chords, engine)
     except (ValueError, UnicodeDecodeError) as exc:
         return error_response_for(exc, status=400)
     except (OSError, RuntimeError) as exc:
@@ -297,6 +326,324 @@ async def _handle_desktop_prefs_post(request: web.Request) -> web.Response:
     return compat_ok_json(**payload)
 
 
+class ConnectionPolicyRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    force_override_native: StrictOptBool = None
+    auto_profile_enabled: StrictOptBool = None
+    simulated_connection_mode: Annotated[
+        ConnectionMode | None, BeforeValidator(strict_optional_str)
+    ] = None
+    direct_hid_yield_games: list[str] | None = Field(default=None, max_length=64)
+    toggle_direct_hid_game: str | None = Field(default=None, min_length=1, max_length=64)
+    toggle_direct_hid_enabled: StrictOptBool = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_nulls(cls, data: Any) -> Any:
+        return reject_null_fields(data)
+
+    @field_validator("toggle_direct_hid_game", mode="before")
+    @classmethod
+    def _val_toggle_game(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return validate_catalog_id(value, field_name="toggle_direct_hid_game")
+
+    @field_validator("direct_hid_yield_games", mode="before")
+    @classmethod
+    def _val_yield_games(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        items = validate_str_list(
+            value, field_name="direct_hid_yield_games", min_items=0, max_items=64, max_item_len=64
+        )
+        return [validate_catalog_id(item, field_name="direct_hid_yield_games") for item in items]
+
+    @model_validator(mode="after")
+    def _val_toggle_pair(self) -> ConnectionPolicyRequest:
+        if (self.toggle_direct_hid_game is None) != (self.toggle_direct_hid_enabled is None):
+            raise ValueError(
+                "toggle_direct_hid_game and toggle_direct_hid_enabled must be provided together"
+            )
+        return self
+
+
+_POLICY_LOCKS_GUARD = threading.Lock()
+_POLICY_LOCKS: weakref.WeakKeyDictionary[Any, threading.Lock] = weakref.WeakKeyDictionary()
+_FALLBACK_POLICY_LOCK = threading.Lock()
+
+
+def get_policy_lock(engine: Any) -> threading.Lock:
+    """Return a per-engine serialization lock without accessing private engine attributes."""
+    with _POLICY_LOCKS_GUARD:
+        try:
+            lock = _POLICY_LOCKS.get(engine)
+            if lock is None:
+                lock = threading.Lock()
+                _POLICY_LOCKS[engine] = lock
+            return lock
+        except TypeError:
+            return _FALLBACK_POLICY_LOCK
+
+
+def persist_direct_hid_yield_games(engine: Any, snap: Mapping[str, Any] | None = None) -> None:
+    """Persist current engine Direct-HID yield games to easy_prefs (propagates OSError)."""
+    if snap is not None and "direct_hid_yield_games" in snap:
+        games: Any = snap.get("direct_hid_yield_games", ())
+    else:
+        src = snap if snap is not None else engine.get_snapshot()
+        arb = src.get("arbitration", {}) if isinstance(src, Mapping) else {}
+        games = arb.get("direct_hid_yield_games", ()) if isinstance(arb, Mapping) else ()
+    if not isinstance(games, (list, tuple, set, frozenset)):
+        return
+    get_chains = getattr(engine, "get_auto_chains", None)
+    chains = get_chains() if callable(get_chains) else None
+    if chains is not None and callable(
+        persist := getattr(chains, "persist_direct_hid_yield_games", None)
+    ):
+        persist(games)
+        return
+    get_store = getattr(engine, "get_easy_prefs_store", None)
+    if callable(get_store):
+        get_store().save_direct_hid_yield_games(games)
+
+
+def snapshot_engine_yield_folded(engine: Any) -> frozenset[str]:
+    get_snap = getattr(engine, "get_snapshot", None)
+    snap = get_snap() if callable(get_snap) else {}
+    arb = snap.get("arbitration", {}) if isinstance(snap, Mapping) else {}
+    raw = arb.get("direct_hid_yield_games", ()) if isinstance(arb, Mapping) else ()
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(str(g).strip().casefold() for g in raw if isinstance(g, str) and g.strip())
+
+
+def toggle_and_persist_yield_game(engine: Any, game_id: str, enabled: bool) -> dict[str, Any]:
+    """Toggle a single game's Direct-HID yield & persist atomically with rollback on error."""
+    with get_policy_lock(engine):
+        was_enabled = game_id.strip().casefold() in snapshot_engine_yield_folded(engine)
+        toggled = False
+        try:
+            snap: dict[str, Any] = engine.toggle_direct_hid_yield_game(game_id, enabled)
+            toggled = True
+            persist_direct_hid_yield_games(engine, snap)
+        except BaseException:
+            if toggled and was_enabled != enabled:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    engine.toggle_direct_hid_yield_game(game_id, was_enabled)
+            raise
+        return snap
+
+
+def clear_yield_games_atomic(engine: Any, to_clear: Sequence[str]) -> bool:
+    """Disable & persist a list of Direct-HID yield games atomically, rolling back on error."""
+    if not to_clear:
+        return False
+    with get_policy_lock(engine):
+        snap: Any = None
+        toggled: list[str] = []
+        try:
+            for gid in to_clear:
+                snap = engine.toggle_direct_hid_yield_game(gid, False)
+                toggled.append(gid)
+            persist_direct_hid_yield_games(engine, snap)
+        except BaseException:
+            for gid in reversed(toggled):
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    engine.toggle_direct_hid_yield_game(gid, True)
+            raise
+        return True
+
+
+def revert_yield_games_sync(
+    engine: Any, targets: Sequence[str], prior_folded: frozenset[str]
+) -> None:
+    """Best-effort rollback of newly added Direct-HID yield games."""
+    to_revert = [gid for gid in targets if gid.strip().casefold() not in prior_folded]
+    if not to_revert:
+        return
+    snap: Any = None
+    for gid in reversed(to_revert):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            snap = engine.toggle_direct_hid_yield_game(gid, False)
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        persist_direct_hid_yield_games(engine, snap)
+
+
+def sync_auto_profile_to_settings(engine: Any, auto_v: bool) -> None:
+    """Persist Easy Mode auto_profile_enabled into settings.json['connection_policy']."""
+    persist = getattr(engine, "persist_pro_feature_config", None)
+    if not callable(persist):
+        return
+    existing: dict[str, Any] = {}
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        loaded = resolve_engine_settings_store(engine).load().get("connection_policy")
+        if isinstance(loaded, dict):
+            existing = dict(loaded)
+    arb = engine.get_snapshot().get("arbitration", {})
+    force_val = (
+        bool(arb["force_override_native"])
+        if isinstance(arb, Mapping) and "force_override_native" in arb
+        else bool(existing.get("force_override_native", False))
+    )
+    persist(
+        "connection_policy",
+        {**existing, "auto_profile_enabled": auto_v, "force_override_native": force_val},
+    )
+
+
+def _persist_connection_policy_flags(
+    engine: DualSenseWorkbenchEngine, arb: dict[str, Any], req: ConnectionPolicyRequest
+) -> None:
+    persist = getattr(engine, "persist_pro_feature_config", None)
+    if callable(persist):
+        existing: dict[str, Any] = {}
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            loaded = resolve_engine_settings_store(engine).load().get("connection_policy")
+            if isinstance(loaded, dict):
+                existing = dict(loaded)
+        auto_val = (
+            bool(arb["auto_profile_enabled"])
+            if "auto_profile_enabled" in arb
+            else (
+                req.auto_profile_enabled
+                if req.auto_profile_enabled is not None
+                else bool(existing.get("auto_profile_enabled", True))
+            )
+        )
+        force_val = (
+            bool(arb["force_override_native"])
+            if "force_override_native" in arb
+            else (
+                req.force_override_native
+                if req.force_override_native is not None
+                else bool(existing.get("force_override_native", False))
+            )
+        )
+        persist(
+            "connection_policy",
+            {**existing, "auto_profile_enabled": auto_val, "force_override_native": force_val},
+        )
+    if req.auto_profile_enabled is not None and callable(
+        get_store := getattr(engine, "get_easy_prefs_store", None)
+    ):
+        store = get_store()
+        em = store.load().get("easy_mode")
+        if isinstance(em, dict) and em.get("auto_adapt") != req.auto_profile_enabled:
+            store.save_easy_mode(
+                preset=str(em["preset"]),
+                trigger_strength_pct=int(em["trigger_strength_pct"]),
+                haptics_strength_pct=int(em["haptics_strength_pct"]),
+                auto_adapt=req.auto_profile_enabled,
+                prev_eco_throttle=em.get("prev_eco_throttle"),
+                prev_pg_enabled=em.get("prev_pg_enabled"),
+            )
+
+
+def _snapshot_policy_prior(
+    engine: DualSenseWorkbenchEngine, req: ConnectionPolicyRequest
+) -> tuple[bool | None, ConnectionMode | None, list[str] | None, bool | None]:
+    prior_arb = engine.get_snapshot().get("arbitration", {})
+    p_force = (
+        prior_arb.get("force_override_native") if req.force_override_native is not None else None
+    )
+    p_mode: ConnectionMode | None = (
+        prior_arb.get("connection_mode") if req.simulated_connection_mode is not None else None
+    )
+    need_games = req.direct_hid_yield_games is not None or req.toggle_direct_hid_game is not None
+    p_games: list[str] | None = (
+        list(prior_arb.get("direct_hid_yield_games", ())) if need_games else None
+    )
+    p_auto = (
+        prior_arb.get("auto_profile_enabled") if req.auto_profile_enabled is not None else None
+    )
+    return p_force, p_mode, p_games, p_auto
+
+
+def _rollback_connection_policy(
+    engine: DualSenseWorkbenchEngine,
+    *,
+    prior_force: bool | None,
+    prior_mode: ConnectionMode | None,
+    prior_games: list[str] | None,
+    prior_auto: bool | None,
+    did_auto: bool,
+    persisted_yield: bool,
+) -> None:
+    if prior_force is not None or prior_mode is not None or prior_games is not None:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            engine.set_connection_policy(
+                force_override_native=prior_force,
+                simulated_connection_mode=prior_mode,
+                direct_hid_yield_games=prior_games,
+            )
+    if did_auto and prior_auto is not None:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            engine.set_auto_profile_enabled(prior_auto)
+    if persisted_yield and prior_games is not None:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            persist_direct_hid_yield_games(engine, {"direct_hid_yield_games": prior_games})
+
+
+def _apply_connection_policy(
+    engine: DualSenseWorkbenchEngine, req: ConnectionPolicyRequest
+) -> dict[str, Any]:
+    with get_policy_lock(engine):
+        prior_force, prior_mode, prior_games, prior_auto = _snapshot_policy_prior(engine, req)
+        did_auto, persisted_yield = False, False
+        try:
+            arb = engine.set_connection_policy(
+                force_override_native=req.force_override_native,
+                simulated_connection_mode=req.simulated_connection_mode,
+                direct_hid_yield_games=req.direct_hid_yield_games,
+            )
+            if req.toggle_direct_hid_game is not None and req.toggle_direct_hid_enabled is not None:
+                toggled = engine.toggle_direct_hid_yield_game(
+                    req.toggle_direct_hid_game, req.toggle_direct_hid_enabled
+                )
+                arb = (
+                    toggled["arbitration"]
+                    if isinstance(toggled.get("arbitration"), dict)
+                    else toggled
+                )
+            if req.auto_profile_enabled is not None:
+                engine.set_auto_profile_enabled(req.auto_profile_enabled)
+                did_auto = True
+                arb = engine.get_snapshot()["arbitration"]
+            if req.direct_hid_yield_games is not None or req.toggle_direct_hid_game is not None:
+                persist_direct_hid_yield_games(engine, arb)
+                persisted_yield = True
+            if req.auto_profile_enabled is not None or req.force_override_native is not None:
+                _persist_connection_policy_flags(engine, arb, req)
+        except BaseException:
+            _rollback_connection_policy(
+                engine,
+                prior_force=prior_force,
+                prior_mode=prior_mode,
+                prior_games=prior_games,
+                prior_auto=prior_auto,
+                did_auto=did_auto,
+                persisted_yield=persisted_yield,
+            )
+            raise
+        return arb
+
+
+async def _handle_connection_policy(request: web.Request) -> web.Response:
+    engine = request.app[APP_ENGINE_KEY]
+    try:
+        req = ConnectionPolicyRequest.model_validate(
+            await parse_json_object(request, allow_empty=True)
+        )
+        arb = await asyncio.to_thread(_apply_connection_policy, engine, req)
+    except (ValidationError, ValueError) as exc:
+        return error_response_for(exc, status=400)
+    except (OSError, RuntimeError) as exc:
+        return error_response_for(exc, status=503)
+    return strict_json_response({"ok": True, "data": arb})
+
+
 def register_ops_routes(app: web.Application) -> None:
     """Attach FEAT-001 settings reset, FEAT-002 support bundle, FEAT-003 backup & desktop prefs."""
     app[APP_TRAY_KEY] = [None]
@@ -308,6 +655,20 @@ def register_ops_routes(app: web.Application) -> None:
     app.router.add_get("/api/doctor/bundle", _handle_doctor_bundle)
     app.router.add_get("/api/desktop-prefs", _handle_desktop_prefs_get)
     app.router.add_post("/api/desktop-prefs", _handle_desktop_prefs_post)
+    app.router.add_post("/api/connection/policy", _handle_connection_policy)
 
 
-__all__ = ["APP_TRAY_KEY", "ConfigImportRequest", "DesktopPrefsRequest", "register_ops_routes"]
+__all__ = [
+    "APP_TRAY_KEY",
+    "ConfigImportRequest",
+    "ConnectionPolicyRequest",
+    "DesktopPrefsRequest",
+    "clear_yield_games_atomic",
+    "get_policy_lock",
+    "persist_direct_hid_yield_games",
+    "register_ops_routes",
+    "revert_yield_games_sync",
+    "snapshot_engine_yield_folded",
+    "sync_auto_profile_to_settings",
+    "toggle_and_persist_yield_game",
+]
