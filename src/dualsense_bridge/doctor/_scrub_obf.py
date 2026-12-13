@@ -51,10 +51,11 @@ _CUT_PATH_START_RE = re.compile(
 )
 _CUT_UNC_SLASH_RE = re.compile(r"^//([^/\r\n\s\"',;:|<>?*]+)/")
 _KV_KEY_WORD = (
-    r"(?:[A-Za-z0-9_-]*(?:serial|api[_-]?key|token|password|passwd|secret"
-    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*"
+    r"(?:(?>(?:[A-Za-z0-9_-]*?(?:serial|api[_-]?key|token|password|passwd|secret"
+    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
     r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
 )
+_PROSE_COLON_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
 _ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|[A-Za-z0-9_-]*mac(?:[\s_-]?addr(?:ess)?)?)"
 _CUT_SECRET_START_RE = re.compile(
     rf"^(?:[{{(\[]?(?:Bearer[ \t]"
@@ -310,7 +311,7 @@ def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
         return True
     if _CUT_URL_HEADER_BREAK_RE.match(seg_with_ws):
         return True
-    if prev_ch in ("?", "&"):
+    if prev_ch in ("?", "&", "=", "#"):
         return False
     return _CUT_SECRET_START_RE.match(seg_with_ws) is not None
 
@@ -323,9 +324,9 @@ def _head_has_url_sig(head: str, flow_sig: bool) -> bool:
 
 def _compute_break_lookahead(
     segs: list[str], kinds: list[int], *, url_mode: bool
-) -> tuple[list[bool], list[bool]]:
+) -> tuple[list[bool], list[bool], list[bool], list[bool]]:
     m = len(kinds)
-    has_at, has_sig = [False] * m, [False] * m
+    has_at, has_sig, not_hdr, not_prose = [False] * m, [False] * m, [False] * m, [False] * m
     next_at, next_sig, next_tok = False, False, ""
     prev_chars = [""] * m
     last_ch = ""
@@ -339,11 +340,13 @@ def _compute_break_lookahead(
         head = seg if ws_m is None else seg[: ws_m.start()]
         ui_m = _USERINFO_STOP_RE.search(seg)
         ui_head = seg if ui_m is None else seg[: ui_m.start()]
-        flow_at = ui_m is None
-        flow_sig = ws_m is None
+        flow_at, flow_sig = ui_m is None, ws_m is None
         cur_tok = (head[:64] + next_tok)[:64] if flow_sig else head[:64]
         seg_ws = seg[:64] if ws_m is not None else cur_tok
-        if _is_url_break_header(cur_tok, seg_ws, prev_chars[i]):
+        is_hdr = _is_url_break_header(cur_tok, seg_ws, prev_chars[i])
+        not_hdr[i] = not is_hdr
+        not_prose[i] = bool(head) and _PROSE_COLON_START_RE.match(seg[:40]) is None
+        if is_hdr:
             cur_at, cur_sig = False, False
         else:
             cur_at = ("@" in ui_head) or (flow_at and next_at)
@@ -355,28 +358,37 @@ def _compute_break_lookahead(
         has_at[i], has_sig[i] = cur_at, cur_sig
         next_at, next_sig = cur_at, cur_sig
         next_tok = "" if (kinds[i] != 0) else cur_tok
-    return has_at, has_sig
+    return has_at, has_sig, not_hdr, not_prose
 
 
 def _update_url_state(
-    seg: str, in_url: bool, in_userinfo: bool, tail3: str
-) -> tuple[bool, bool, str]:
+    seg: str, in_url: bool, in_userinfo: bool, in_rel_tok: bool, in_qf: bool, tail3: str
+) -> tuple[bool, bool, bool, bool, str]:
     ws_m = _ASCII_WS_RE.search(seg)
     if ws_m is not None:
         idx = max(seg.rfind(" "), seg.rfind("\t"), seg.rfind("\r"), seg.rfind("\n"))
         after = seg[idx + 1 :]
         if "://" in after:
             post = after.rsplit("://", 1)[1]
-            return True, not any(c in post for c in "/?#@"), after[-3:]
-        return False, False, after[-3:]
+            qf = "?" in post or "#" in post
+            return True, not any(c in post for c in "/?#@"), False, qf, after[-3:]
+        trimmed = after.lstrip("'\"([")
+        rel_tok = trimmed.startswith(("/", "?"))
+        return False, False, rel_tok, (rel_tok and "?" in trimmed), after[-3:]
     joined = tail3 + seg
     s_idx = joined.rfind("://")
     if s_idx != -1:
         post = joined[s_idx + 3 :]
-        return True, not any(c in post for c in "/?#@"), joined[-3:]
-    if in_url and in_userinfo and any(c in seg for c in "/?#@"):
-        in_userinfo = False
-    return in_url, in_userinfo, joined[-3:]
+        qf = "?" in post or "#" in post
+        return True, not any(c in post for c in "/?#@"), False, qf, joined[-3:]
+    if in_url:
+        if in_userinfo and any(c in seg for c in "/?#@"):
+            in_userinfo = False
+        if "?" in seg or "#" in seg:
+            in_qf = True
+    elif in_rel_tok and "?" in seg:
+        in_qf = True
+    return in_url, in_userinfo, in_rel_tok, in_qf, joined[-3:]
 
 
 def _tokenize_obf(text: str) -> tuple[list[str], list[int]]:
@@ -407,24 +419,32 @@ def _collapse_obf_with_cuts(text: str, *, url_mode: bool = False) -> tuple[str, 
             if col_len > 0 and (not cuts or cuts[-1] != col_len):
                 cuts.append(col_len)
         return "".join(segs), cuts
-    has_at, has_sig = _compute_break_lookahead(segs, kinds, url_mode=url_mode)
+    has_at, has_sig, not_hdr, not_prose = _compute_break_lookahead(segs, kinds, url_mode=url_mode)
     chunks: list[str] = []
-    cuts = []
-    col_len, in_url, in_userinfo, tail3 = 0, False, False, ""
+    cuts, col_len = [], 0
+    in_url, in_userinfo, in_rel_tok, in_qf, tail3, last_ch = False, False, False, False, "", ""
     for i, k in enumerate(kinds):
         seg = segs[i]
         if seg:
             chunks.append(seg)
             col_len += len(seg)
-            in_url, in_userinfo, tail3 = _update_url_state(seg, in_url, in_userinfo, tail3)
-        keep = k == 0 or (in_userinfo and has_at[i]) or (url_mode and in_url and has_sig[i])
-        if keep:
+            last_ch = seg[-1]
+            in_url, in_userinfo, in_rel_tok, in_qf, tail3 = _update_url_state(
+                seg, in_url, in_userinfo, in_rel_tok, in_qf, tail3
+            )
+        url_cont = (
+            ((in_url or in_rel_tok) and has_sig[i])
+            or (in_qf and last_ch in ("?", "&", "#", "=") and not_hdr[i])
+            or (in_qf and k == 1 and not_hdr[i] and not_prose[i])
+        )
+        if k == 0 or (in_userinfo and has_at[i]) or (url_mode and url_cont):
             if col_len > 0 and (not cuts or cuts[-1] != col_len):
                 cuts.append(col_len)
         else:
             chunks.append(" ")
             col_len += 1
-            in_url, in_userinfo, tail3 = False, False, ""
+            in_url, in_userinfo, in_rel_tok, in_qf = False, False, False, False
+            tail3, last_ch = "", " "
     if segs[-1]:
         chunks.append(segs[-1])
     return "".join(chunks), cuts
@@ -523,8 +543,18 @@ def _advance_tok_scan(
             spaced_kv = _tok_is_spaced_kv_prefix(s, tok_start, min_left)
             scan_i += 1
             continue
-        if ch in "(,;{[&|?<" or (
-            ch in ('"', "'") and (scan_i + 1 >= n_s or s[scan_i + 1] not in ":=#")
+        if (
+            ch in "(,;{[&|?<"
+            or (ch in ('"', "'") and (scan_i + 1 >= n_s or s[scan_i + 1] not in ":=#"))
+            or (
+                ch == "/"
+                and not (
+                    scan_i > 0
+                    and s[scan_i - 1] in ("s", "S")
+                    and scan_i + 1 < n_s
+                    and s[scan_i + 1] in ("n", "N")
+                )
+            )
         ):
             seg_start = scan_i + 1
         if ch == "/" and scan_i >= tok_start + 2 and s[scan_i - 2 : scan_i + 1] == "://":

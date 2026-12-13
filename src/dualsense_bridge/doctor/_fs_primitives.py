@@ -53,15 +53,15 @@ _WIN_PATH_RE = re.compile(
     r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
 _URL_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,20}://)"
+    r"([A-Za-z][A-Za-z0-9+.-]{0,20}://)"
     r"((?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])[^\s\"<>]*)"
 )
 _BARE_QUERY_RE = re.compile(
-    r"(?:\?[A-Za-z0-9_.%~+\[\]-]+=[^\s'\"<>]*"
-    r"|(?<=[\s/])\?[A-Za-z0-9_.%~+\[\]-][^\s'\"<>]*)"
+    r"(?:\?[A-Za-z0-9_.%~+\[\]\x01-]+=[^\s'\"<>]*"
+    r"|(?<=[\s/])\?[A-Za-z0-9_.%~+\[\]\x01-][^\s'\"<>]*)"
 )
 _REL_PATH_QUERY_RE = re.compile(
-    r"((?:^|[\s'\"(])/[A-Za-z0-9_.~/%+-]+)\?[A-Za-z0-9_.%~+\[\]-][^\s'\"<>]*"
+    r"((?:^|[\s'\"(])/[A-Za-z0-9_.~/%+-]+)\?[A-Za-z0-9_.%~+\[\]\x01-][^\s'\"<>]*"
 )
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
@@ -323,7 +323,11 @@ def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
         _replace_with_retry(tmp, dest)
     except BaseException:
         with contextlib.suppress(OSError):
-            tmp.unlink()
+            if (
+                not _check_symlink_or_junction(tmp)
+                and not _has_symlink_or_junction_ancestor(tmp)
+            ):
+                tmp.unlink()
         raise
 
 

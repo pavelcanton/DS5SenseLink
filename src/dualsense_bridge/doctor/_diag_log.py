@@ -341,9 +341,10 @@ def build_crash_record(
 ) -> dict[str, Any]:
     """Construct a Zero-PII scrubbed crash breadcrumb dictionary."""
     raw_frames = traceback.format_exception(exc_type, exc_value, exc_tb, limit=24)
-    scrubbed_tb = [
-        scrub_pii_text(line)[:512] for line in _split_lf_lines("".join(raw_frames))[-40:]
-    ]
+    full_tb = "".join(raw_frames)
+    if len(full_tb) > _MAX_CRASH_BYTES:
+        full_tb = full_tb[-_MAX_CRASH_BYTES:]
+    scrubbed_tb = [line[:512] for line in _split_lf_lines(scrub_pii_text(full_tb))[-40:]]
     payload: dict[str, Any] = {
         "schema_version": 1,
         "utc": _utc_now_iso(),
@@ -483,8 +484,11 @@ def read_bounded_log_tail(
     if seek_pos > 0:
         nl_idx = raw.find(b"\n")
         raw = raw[nl_idx + 1 :] if nl_idx != -1 else b""
-    lines = _split_lf_lines(raw.decode("utf-8", errors="replace"))[-min(max_lines, 400) :]
-    return [scrub_pii_text(line)[:_MAX_RECORD_CHARS] for line in lines]
+    raw_lines = _split_lf_lines(raw.decode("utf-8", errors="replace"))[-min(max_lines, 400) :]
+    if not raw_lines:
+        return []
+    scrubbed_lines = _split_lf_lines(scrub_pii_text("\n".join(raw_lines)))
+    return [line[:_MAX_RECORD_CHARS] for line in scrubbed_lines]
 
 
 def get_recent_log_entries() -> list[dict[str, Any]]:

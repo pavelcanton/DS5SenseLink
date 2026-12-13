@@ -91,11 +91,17 @@ _ENV_PII_RE = re.compile(rf"%(?:{_ENV_VAR_PAT})%", re.IGNORECASE)
 _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
 )
-_MAC_KEY_PAT = r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*?(?<![Hh])mac(?:[\s_-]?addr(?:ess)?)?"
+_MAC_KEY_PAT = (
+    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*?(?<![Hh])(?<!tar)(?<!su)mac"
+    r"(?:[\s_-]?addr(?:ess)?)?(?:[_-]?[0-9]{1,3})?"
+)
 _COMPACT_MAC_RE = re.compile(
-    rf"""(?P<pref>(?P<kq>\\?"|'|){_MAC_KEY_PAT}(?P=kq)\s*[:=#]\s*)(?P<vq>\\"|["']|)"""
+    rf"""(?P<pref>(?P<kq>\\?"|'|){_MAC_KEY_PAT}(?P=kq)\s*[:=#]\s*)"""
+    r"""(?:(?P<vq>\\"|["'])[ \t]*"""
     r"""(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})"""
-    r"""(?P=vq)(?![0-9A-Fa-f])""",
+    r"""(?P<endq>[ \t]*(?P=vq))?"""
+    r"""|(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12}))"""
+    r"""(?![0-9A-Fa-f])""",
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
@@ -111,7 +117,7 @@ _DOT_MAC_RE = re.compile(
     r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
 _URL_CREDS_RE = re.compile(
-    r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#">}\]]+)@"""
+    r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#">}\]]+)@"""
 )
 _SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
 _HOST_PORT_RE = re.compile(r"^[A-Za-z0-9.-]+:\d{1,5}$")
@@ -133,8 +139,8 @@ _KNOWN_TOKEN_RE = re.compile(
     r"(?![A-Za-z0-9_-])"
 )
 _KV_KEY_PAT = (
-    r"[A-Za-z0-9_-]*(?:serial|api[_-]?key|token|password|passwd|secret"
-    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*"
+    r"(?>(?:[A-Za-z0-9_-]*?(?:serial|api[_-]?key|token|password|passwd|secret"
+    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
 )
 _KV_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)(?P=kq)\s*[:=#]\s*"""
@@ -176,10 +182,11 @@ _WASAPI_ENDPOINT_RE = re.compile(
     r"\{[0-9.]+\}\.\{[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}",
     re.IGNORECASE,
 )
-_IPV6_ZONE = r"(?:%[A-Za-z0-9_~-]++(?:\.[A-Za-z0-9_~-]++)*+)?"
+_IPV6_ZONE_CHAR = r"(?:[A-Za-z0-9_~-]|%[0-9A-Fa-f]{2})"
+_IPV6_ZONE = rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+)?"
 _IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
 _IPV6_CANDIDATE_RE = re.compile(
-    rf"(?<![0-9A-Fa-f:])({_IPV6_BODY}(?:%[A-Za-z0-9_~-]++(?:\.[A-Za-z0-9_~-]++)*+"
+    rf"(?<![0-9A-Fa-f:])({_IPV6_BODY}(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
     r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _PRIVATE_IPV4_RE = re.compile(
@@ -221,7 +228,7 @@ _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "installdir", "target_dir", "targetdir", "staged_path", "stagedpath", "backup_dir",
     "backupdir", "device_path", "devicepath", "hid_path", "hidpath",
 )
-_KEY_SEP_TRANS = str.maketrans({"-": "_", " ": "_", ".": "_"})
+_KEY_SEP_TRANS = str.maketrans({"-": "_", " ": "_", ".": "_", "\u00a0": "_"})
 _MAX_SCRUB_DEPTH, _MAX_SCRUB_NODES = 32, 4096
 _IDENTITY_CACHE: tuple[Any, list[tuple[str, str]]] | None = None
 _HOME_PATTERNS_CACHE: tuple[Any, tuple[re.Pattern[str], ...]] | None = None
@@ -718,9 +725,14 @@ def _scrub_paths_and_hw(cleaned: str) -> str:
 
 
 def _scrub_compact_mac_repl(match: re.Match[str]) -> str:
-    if match.group("kq"):
+    kq = match.group("kq")
+    if kq:
         vq = match.group("vq")
-        return f"{match.group('pref')}{vq}<mac>{vq}"
+        if vq:
+            close_q = vq if match.group("endq") else ""
+            return f"{match.group('pref')}{vq}<mac>{close_q}"
+        wrap = kq if kq in ('"', '\\"') else ""
+        return f"{match.group('pref')}{wrap}<mac>{wrap}"
     return "<mac>"
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import math
 import pathlib
+import re
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -145,12 +146,15 @@ def _sanitize_device_meta(
     return cleaned
 
 
+_BS_PIPE_RE = re.compile(r"(\\*)(\|)")
+
+
 def _md_cell(value: object) -> str:
     raw = "" if value is None else str(value)
-    text = _scrub_pii_text(raw)
+    text = _BS_PIPE_RE.sub(lambda m: m.group(1) * 2 + "\\|", _scrub_pii_text(raw))
     return (
-        text.replace("|", "\\|")
-        .replace("`", "'")
+        text.replace("`", "'")
+        .replace("\t", " ")
         .replace("\r", " ")
         .replace("\n", " ")
         .strip()
