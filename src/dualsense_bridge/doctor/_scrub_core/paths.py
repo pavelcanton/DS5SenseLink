@@ -38,9 +38,12 @@ _NEXT_PATH_OR_FLAG = (
     r"|(?:USB|HID)(?:\\\\|[\\#])VID_|BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?(?:\\\\|[\\#])"
     r"|file://|(?:(?<!:)//[?.]|/\?\?)/|//[^/\r\n\s]+/|/(?:Device|Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
 )
+_UI_VERBS = (
+    r"(?-i:check|verify|see|open|run|use|switch|select|choose|set|enable|disable|restart|toggle|try"
+    r"|проверьте|откройте|выберите|переключите|используйте|смотрите|включите|отключите)\b"
+)
 _PROSE_VERBS = (
-    r"(?-i:does|has|have|missing|failed|uses|using|into|onto|via"
-    r"|недоступен|недоступна|недоступно|отсутствует)\b"
+    r"(?-i:does|has|have|missing|failed|uses|using|into|onto|via|недоступ[а-я]+|отсутствует)\b"
 )
 _PROSE_STOPWORDS = (
     rf"(?:{_PROSE_VERBS}|(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when"
@@ -80,20 +83,21 @@ _STOPWORD_NOT_TITLE = (
 )
 _FILE_EXT_BEFORE_PROSE = (
     r"[^\s\\/\"'<>|;,\)\]\}\r\n]+\.[A-Za-z][A-Za-z0-9]{1,9}"
-    rf"(?:,[ \t]+|[ \t]+(?:[-—–](?=[ \t]|$)|{_PROSE_STOPWORDS}"
-    r"|(?:check|verify|see|open|run|use|switch|проверьте|откройте|используйте|смотрите)\b))"
+    rf"(?:,[ \t]+|[ \t]+(?:[-—–](?=[ \t]|$)|{_PROSE_STOPWORDS}|{_UI_VERBS}))"
 )
 _FS_R2_TOK = r"[^\s\\/\"'<>|;,\(\)\[\]\{\}\r\n.]"
 _FS_R2_ATOM = rf"(?:{_FS_R2_TOK}|\.(?=\w))"
 _FS_R2_SEG = (
-    rf"{_FS_R2_ATOM}+(?:[ \t]+(?!{_PROSE_STOPWORDS})(?!{_ACRONYM_SLASH}){_FS_R2_ATOM}+){{0,4}}"
+    rf"{_FS_R2_ATOM}+(?:[ \t]+(?:(?:of|from|for|and|&|для|из|от|и)[ \t]+{_FS_R2_ATOM}+"
+    rf"|(?!{_PROSE_STOPWORDS})(?!{_ACRONYM_SLASH}){_FS_R2_ATOM}+)){{0,3}}"
 )
 _FS_SENT_CONT = (
-    r"(?:is|was|are|were|has|have|had|does|did|can|may|not|and|or|in|on|at|to|for|from|with|by"
+    r"(?:is|was|are|were|has|have|had|does|did|can|may|could|would|should|must|cannot|not"
+    r"|and|or|in|on|at|to|for|from|with|by|contains?|access|permission"
     r"|failed|missing|denied|locked|corrupt|invalid|empty|exists|moved|deleted|opened|closed"
-    r"|не|и|в|на|с|по|из|к|от|для|при|или|но|был|была|было|были"
-    r"|отсутствует|недоступен|недоступна|недоступно|заблокирован|повреждён|поврежден"
-    r"|найден|удалён|удален|открыт|закрыт)\b"
+    r"|не|и|в|на|с|по|из|к|от|для|при|или|но|был|была|было|были|доступ[а-я]*"
+    r"|отсутствует|недоступ[а-я]+|заблокирован[аоы]?|поврежд[её]н[аоы]?"
+    r"|найден[аоы]?|удал[её]н[аоы]?|открыт[аоы]?|закрыт[аоы]?)\b"
 )
 _FS_CONFIRM_MULTI_OR_FILE = (
     rf"(?=(?:{_FS_R2_SEG}(?:\.[A-Za-z][A-Za-z0-9]{{0,9}}(?=$|[\s\"'.,;:!?)\]}}])"
@@ -119,8 +123,9 @@ _BS_DIR_SEG = rf"(?:{_DIR_UNIT}(?:{_DIR_CONT_GUARD}{_DIR_UNIT}){{0,12}}(?:\\\\|\
 _FS_DIR_TAIL = (
     rf"(?:(?:{_FS_CONT_GUARD}(?!{_PROSE_STOPWORDS})(?!{_DATE_SLASH}){_DIR_UNIT}){{0,12}}"
     rf"(?:/|[ \t]+(?:and|&|и)[ \t]+{_DIR_UNIT}/{_FS_LEAF_EOS})"
-    rf"|(?:{_FS_CONT_GUARD}(?!{_PROSE_VERBS})(?!{_DATE_SLASH}){_DIR_UNIT}){{1,12}}"
-    rf"/{_FS_CONFIRM_MULTI_OR_FILE})"
+    rf"|(?:{_DIR_CONT_GUARD}(?!{_PROSE_VERBS})(?!{_UI_VERBS})(?!{_DATE_SLASH})"
+    r"(?!(?-i:for|in)[ \t]+[^\s/._]+/[^\s/._]+/[^\s/._]+(?=$|[\s.,;:!?)\]}]))"
+    rf"{_DIR_UNIT}){{1,12}}/{_FS_CONFIRM_MULTI_OR_FILE})"
 )
 DIR_SEGMENT = (
     rf"(?:(?!{_FILE_EXT_BEFORE_PROSE})"
@@ -136,8 +141,12 @@ _EXT_WORD = (
     r"(?=$|[\s\"',;:|<>?*().,;!`«»「」『』【】（）“”„‘’])"
 )
 _EXT_PATTERN = rf"(?:{_EXT_WORD}|(?:{_NO_EXT_WORD}[ \t]+){{1,5}}(?!{_KV_KEY_AHEAD}){_EXT_WORD})"
+_TAIL_STATUS = (
+    r"(?-i:could|would|should|must|cannot|contains?|access|permission|denied|locked|corrupt"
+    r"|заблокирован[аоы]?|поврежд[её]н[аоы]?|доступ[а-я]*)\b"
+)
 _TAIL_WORD = (
-    rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
+    rf"(?!{_STOPWORD_NOT_TITLE})(?!{_TAIL_STATUS})(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
     rf"(?!{_ANY_EQ_AHEAD})(?!{_ACRONYM_SLASH})(?![-—–](?:\s|$)){_SEG_UNIT}"
 )
 FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?"

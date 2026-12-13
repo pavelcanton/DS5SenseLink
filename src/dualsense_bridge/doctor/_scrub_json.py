@@ -35,7 +35,8 @@ _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "privatekey", "authorization", "cookie", "credential", "username", "user_name", "hostname",
     "host_name", "endpoint_id", "endpointid", "instance_id", "instanceid", "install_dir",
     "installdir", "target_dir", "targetdir", "staged_path", "stagedpath", "backup_dir", "backupdir",
-    "device_path", "devicepath", "hid_path", "hidpath",
+    "device_path", "devicepath", "hid_path", "hidpath", "client_host", "clienthost",
+    "session_id", "sessionid",
 )
 _JSON_TEXT_SECRET_TOKENS: tuple[str, ...] = (
     "serial", "api_key", "apikey", "token", "password", "passwd", "secret", "private_key",
@@ -919,7 +920,7 @@ def _scan_crossed_nl_yaml(
     key_pos: int, close_cache: list[Any] | None,
 ) -> tuple[bool, tuple[int, str, str, str] | None]:
     if _ys.is_commented_line(text, key_pos):
-        return False, None
+        return True, None
     ls = text.rfind("\n", 0, val_start) + 1
     if text[ls:val_start].strip(" \t"):
         return False, None
@@ -969,10 +970,10 @@ def scan_prefix_value(
             and (kq in ("'", "\\'") or (kq in ('"', '\\"') and text[val_start] in "{["))
         ) else ""
         return ep, text[val_start:ep], wrap, wrap
-    if not quoted_only and not _ys.is_commented_line(text, key_pos) and val_start < n and (
+    if not quoted_only and val_start < n and (
         text[val_start] in "|>" and _ys.YAML_BLOCK_SCALAR_RE.match(text, val_start) is not None
     ):
-        return _ys.scan_yaml_block(
+        return None if _ys.is_commented_line(text, key_pos) else _ys.scan_yaml_block(
             text, val_start, p_ind=_ys.parent_indent(text, key_pos, val_start),
             close_cache=close_cache,
         )

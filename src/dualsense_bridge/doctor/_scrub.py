@@ -14,6 +14,7 @@ import socket
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from ._scrub_core import ipv6 as _ipv6
 from ._scrub_core import obf as _obf
 from ._scrub_core import paths as _paths
 from ._scrub_core import url_bounds as _ub
@@ -36,7 +37,7 @@ from ._scrub_json import (
 )
 from ._win32_toolhelp import extract_service_executable
 
-_ANSI_ESC_RE, _IPV6_BODY, _JSON_ESC_LB = _obf.ANSI_ESC_RE, _obf.IPV6_BODY, _paths.JSON_ESC_LB
+_ANSI_ESC_RE, _IPV6_BODY, _JSON_ESC_LB = _obf.ANSI_ESC_RE, _ipv6.IPV6_BODY, _paths.JSON_ESC_LB
 
 _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
@@ -98,7 +99,7 @@ _URL_CRED_UNIT = (
     r"""(?:\\"|"(?![ \t]*(?:[:,;=}\])][ \t]*(?:["'}\]\\]|[\s]|$)|[:=]|[\s]|$))"""
     r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$)))"""
 )
-_URL_HTML_TAG = r"</?[A-Za-z][A-Za-z0-9]{0,15}/?>"
+_URL_HTML_TAG = r"</?[A-Za-z][A-Za-z0-9_-]{0,63}/?>"
 _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
     rf"""((?:{_URL_CRED_UNIT}|[^\s/?#"\}}\]\\<]|<(?!/|[A-Za-z])|\\(?!"))+"""
@@ -193,12 +194,12 @@ _IPV6_QUICK_RE = re.compile(r"::|:[0-9A-Fa-f]{1,4}:")
 _IPV6_CANDIDATE_FAST_RE = re.compile(
     rf"(?<![A-Za-z0-9_])({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
-    r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f]|:[0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
+    r"(?![A-Za-z0-9_~-])|(?::[1-6]\d{4})?(?![0-9A-Fa-f]|:[0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _IPV6_CANDIDATE_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
-    r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f]|:[0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
+    r"(?![A-Za-z0-9_~-])|(?::[1-6]\d{4})?(?![0-9A-Fa-f]|:[0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _JSON_ESC_MARKERS: tuple[str, ...] = ("\\n", "\\r", "\\t", "\\f", "\\b", "\\u")
 
@@ -228,7 +229,7 @@ def _preceded_by_odd_bs(text: str, pos: int) -> bool:
 
 
 def _scrub_ipv6_repl(match: re.Match[str]) -> str:
-    return _obf.scrub_ipv6_candidate(
+    return _ipv6.scrub_ipv6_candidate(
         match.group(0), match.group(1).split("%", 1)[0], match.string, match.start()
     )
 
@@ -302,7 +303,11 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
         res := _split_url_creds_at(match, body[: em.start()], body[em.start() :])
     ) is not None:
         return res
-    if (hres := _ub.split_html_url_creds(match.group(1), body, match.group(0))) is not None:
+    if (
+        hres := _ub.split_html_url_creds(
+            match.group(1), body, match.group(0), s[match.end() : match.end() + 260]
+        )
+    ) is not None:
         return hres
     if ">" in body and _ub.is_angle_url_ctx(s, p):
         gt = body.find(">")
@@ -464,10 +469,32 @@ def _skip_qhdr_ws(text: str, val_start: int, close_cache: list[Any]) -> int:
     return ws_end
 
 
+def _scrub_commented_qhdr(
+    text: str, val_start: int, in_q: str | None, kq: str, key_pos: int
+) -> tuple[int, str]:
+    if key_pos >= 0 and "\n" in text[key_pos:val_start]:
+        return val_start, ""
+    ws_end, n = val_start, len(text)
+    while ws_end < n and text[ws_end] in " \t":
+        ws_end += 1
+    if ws_end >= n or text[ws_end] in "\r\n":
+        return val_start, ""
+    if text[ws_end] in "|>" and (bm := _ys.YAML_BLOCK_SCALAR_RE.match(text, ws_end)) is not None:
+        return bm.end(), text[val_start : bm.end()]
+    raw_end = _scan_raw_header_end(text, ws_end, in_q)
+    end_pos = _obf.scan_balanced_qhdr_end(text, ws_end, raw_end, kq)
+    if not (raw_val := text[ws_end:end_pos].strip()):
+        return end_pos, text[val_start:end_pos]
+    is_num = kq in ('"', '\\"') and _JSON_NUM_RE.match(raw_val)
+    return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if is_num else "[REDACTED]")
+
+
 def _scrub_quoted_key_raw_header(
     text: str, val_start: int, in_q: str | None, kq: str,
     *, close_cache: list[Any], key_pos: int = -1,
 ) -> tuple[int, str]:
+    if _ys.is_commented_line(text, key_pos):
+        return _scrub_commented_qhdr(text, val_start, in_q, kq, key_pos)
     ws_end = _skip_qhdr_ws(text, val_start, close_cache)
     if ws_end >= len(text):
         return val_start, ""
@@ -569,6 +596,8 @@ def _scrub_unquoted_raw_header(
     if start < n and text[start] in "|>" and (
         bm := _ys.YAML_BLOCK_SCALAR_RE.match(text, start)
     ) is not None:
+        if _ys.is_commented_line(text, key_pos):
+            return bm.end(), text[start : bm.end()]
         blk = _ys.scan_yaml_block(
             text, start, p_ind=_ys.parent_indent(text, key_pos, start), close_cache=close_cache
         )

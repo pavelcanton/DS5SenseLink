@@ -47,7 +47,7 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
     "username", "user_name", "hostname", "host_name", "endpoint_id",
     "endpointid", "instance_id", "instanceid", "mac_addr", "macaddr",
     "install_dir", "target_dir", "staged_path", "backup_dir",
-    "device_path", "hid_path",
+    "device_path", "hid_path", "client_host", "clienthost", "session_id", "sessionid",
 )
 
 

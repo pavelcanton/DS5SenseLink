@@ -16,6 +16,9 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import quote, quote_plus
 
+import dualsense_bridge.doctor._scrub_core.obf as _obf
+import dualsense_bridge.doctor._scrub_core.url_bounds as _ub
+import dualsense_bridge.doctor._scrub_json as _sj
 from dualsense_bridge.doctor._scrub import (
     _URL_CREDS_RE,
     _is_json_text_secret_key,
@@ -26,28 +29,7 @@ from dualsense_bridge.doctor._scrub import (
     mask_mac_address,
     scrub_pii_text,
 )
-from dualsense_bridge.doctor._scrub_core import url_bounds as _ub
-from dualsense_bridge.doctor._scrub_core.obf import (
-    OBF_STRIP_RE as _OBF_STRIP_RE,
-)
-from dualsense_bridge.doctor._scrub_core.obf import (
-    prepare_url_obf_text,
-)
-from dualsense_bridge.doctor._scrub_json import (
-    mask_embedded_json_spans as _mask_embedded_json_spans,
-)
-from dualsense_bridge.doctor._scrub_json import (
-    masked_json_context as _masked_json_context,
-)
-from dualsense_bridge.doctor._scrub_json import (
-    may_be_top_level_json as _may_be_top_level_json,
-)
-from dualsense_bridge.doctor._scrub_json import (
-    restore_masked_json_spans as _restore_masked_json_spans,
-)
-from dualsense_bridge.doctor._scrub_json import (
-    scrub_json_text as _scrub_json_text,
-)
+from dualsense_bridge.doctor._scrub_core.values import check_json_depth as _check_json_depth
 
 MAX_MANIFEST_BYTES: int = 256 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -106,12 +88,12 @@ _URL_OR_Q_CAND_RE = re.compile(
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
 _ANGLE_URL_END_RE = re.compile(
-    rf"(?>[^\s<>]++|{_URL_TAG_TOK}|</?[A-Za-z][A-Za-z0-9]{{0,15}}/?>|<)*+"
+    rf"(?>[^\s<>]++|{_URL_TAG_TOK}|</?[A-Za-z][A-Za-z0-9_-]{{0,63}}/?>|<)*+"
 )
 _BARE_URL_END_RE = re.compile(r"[^\s]*+")
 _JSON_LEAF_URL_END_RE = _BARE_URL_END_RE
 _TRAIL_HTML_TAG_RE = re.compile(
-    r"(?:(?:</[A-Za-z][A-Za-z0-9]{0,15}>|<(?:br|hr)/?>)+[\]\)\.,;:!?\"'»」』】）”’]*)$",
+    r"(?:(?:</[A-Za-z][A-Za-z0-9_-]{0,63}>|<(?:br|hr)/?>)+[\]\)\.,;:!?\"'»」』】）”’]*)$",
     re.IGNORECASE,
 )
 _DQ_URL_END_RE = re.compile(
@@ -435,11 +417,13 @@ def read_bounded_json_file(
     if len(raw) > max_bytes:
         raise ValueError(f"Oversized {label}: exceeds {max_bytes} bytes")
     try:
-        return json.loads(
+        parsed = json.loads(
             raw.decode("utf-8-sig", errors="strict"),
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_json_float,
         )
+        _check_json_depth(parsed, max_depth=32)
+        return parsed
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ValueError(f"Corrupt {label}") from exc
 
@@ -568,13 +552,20 @@ def _scrub_clean_single_url(
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
     if sep and "<" in authority and "@" in path_part and not (
-        "@" in authority and "<" not in (ah := authority.rsplit("@", 1)[1]) and ">" not in ah
-    ) and not (authority.endswith("<") and _ub.STRICT_HOST_RE.fullmatch(authority[:-1])):
+        "@" in authority
+        and "<" not in (ah := authority.rsplit("@", 1)[1])
+        and ">" not in ah
+        and not _ub.has_unmatched_close_tag(path_part.rpartition("@")[0])
+    ):
         at_idx = rest.find("@", len(authority) + 1)
         while at_idx != -1:
             sl_idx = rest.find("/", at_idx + 1)
             hp = rest[at_idx + 1 : (len(rest) if sl_idx == -1 else sl_idx)]
-            if "<" not in hp and ">" not in hp and "@" not in hp:
+            tail_after = "" if sl_idx == -1 else rest[sl_idx + 1 :]
+            if (
+                "<" not in hp and ">" not in hp and "@" not in hp
+                and not _ub.has_unmatched_close_tag(tail_after.rpartition("@")[0])
+            ):
                 authority, sep, path_part = (
                     (rest, "", "") if sl_idx == -1 else (rest[:sl_idx], "/", rest[sl_idx + 1 :])
                 )
@@ -798,7 +789,7 @@ def _truncate_scrubbed(text: str, max_len: int) -> str:
 def _scrub_url_plain(
     text: str, *, extra_pat: re.Pattern[str] | None, keep_nl: bool, allow_angle: bool = False
 ) -> str:
-    marked = prepare_url_obf_text(text)
+    marked = _obf.prepare_url_obf_text(text)
     scrubbed = _scrub_urls_and_queries_linear(
         marked, include_schemes=True, allow_angle=allow_angle
     )
@@ -828,7 +819,7 @@ def _restore_url_json_pairs(
     leaf_fn: Callable[[str], str],
     extra_secrets: Sequence[str],
 ) -> str:
-    res = _restore_masked_json_spans(
+    res = _sj.restore_masked_json_spans(
         text,
         pairs,
         scrub_leaf=leaf_fn,
@@ -853,8 +844,8 @@ def scrub_url_secrets(
     def _leaf_json(s: str) -> str:
         return _scrub_url_plain(s, extra_pat=extra_pat, keep_nl=True, allow_angle=True)
 
-    if _may_be_top_level_json(text):
-        structured = _scrub_json_text(
+    if _sj.may_be_top_level_json(text):
+        structured = _sj.scrub_json_text(
             _norm_url_json_text(text),
             scrub_leaf=_leaf_json,
             norm_fn=_norm_url_json_text,
@@ -867,15 +858,15 @@ def scrub_url_secrets(
         if structured is not None:
             cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", structured)).strip()
             return _truncate_scrubbed(cleaned, max_len)
-    masked, pairs = _mask_embedded_json_spans(text, extra_secrets=extra_secrets)
-    with _masked_json_context(pairs):
+    masked, pairs = _sj.mask_embedded_json_spans(text, extra_secrets=extra_secrets)
+    with _sj.masked_json_context(pairs):
         plain = _scrub_url_plain(masked, extra_pat=extra_pat, keep_nl=False)
     res = _restore_url_json_pairs(plain, pairs, _leaf_json, extra_secrets) if pairs else plain
     has_ctrl_or_obf = (
-        "\n" in text or "\r" in text or "\t" in text or _OBF_STRIP_RE.search(text) is not None
+        "\n" in text or "\r" in text or "\t" in text or _obf.OBF_STRIP_RE.search(text) is not None
     )
     if has_ctrl_or_obf and '"' in res and ("{" in res or "[" in res):
-        post_masked, post_pairs = _mask_embedded_json_spans(res, extra_secrets=extra_secrets)
+        post_masked, post_pairs = _sj.mask_embedded_json_spans(res, extra_secrets=extra_secrets)
         if post_pairs:
             res = _restore_url_json_pairs(post_masked, post_pairs, _leaf_json, extra_secrets)
     return _truncate_scrubbed(res, max_len)

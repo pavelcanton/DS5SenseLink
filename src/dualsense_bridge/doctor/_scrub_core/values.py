@@ -19,15 +19,21 @@ _KV_AFTER_ESC_RE = re.compile(
 _ONLY_CLOSERS_EOL_RE = re.compile(r"""[ \t]*[}\])]*[ \t]*(?:$|[\r\n])""")
 _EDQ_NEXT_JSON_RE = re.compile(r"""^[ \t]*(?:,[ \t]*\\"(?![\\])|[}\]][ \t]*")""")
 _EDQ_CLOSERS_EOL_RE = re.compile(r"""[ \t]*[}\])]*[ \t]*"?[ \t]*(?:$|[\r\n])""")
+_ML_TS_LEVEL_RE = re.compile(
+    r"[ \t]*(?:\[?(?:\d{4}-\d{2}-\d{2}[ T\t]\d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2})"
+    r"[^\r\n]{0,24}?(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|])"
+    r"|Traceback \(most recent call last\):)"
+)
 _ML_LOG_ENTRY_RE = re.compile(
     r"[ \t]*(?:\[?(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})"
+    r"|\[(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)\][ \t]+"
     r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)"
     r"(?:[ \t]+\[|:[A-Za-z_][\w.-]+:|[ \t]+[A-Za-z_][\w.-]+\.[A-Za-z_][\w.-]*:"
     r"|[ \t]+[A-Za-z_][\w.-]*=))"
 )
 _ML_LOG_ONLY_RE = re.compile(
     r"[ \t]*(?:\[?(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})"
-    r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|]))"
+    r"|\[?(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|]))"
 )
 _ML_OPT_LOG_PREF = (
     r"[ \t]*(?:\[?(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})[^\r\n]{0,32}?"
@@ -181,6 +187,9 @@ def _scan_ml_line_quotes(
             bare_dq = j
             break
         if ch == q and ((bs % 4 == 1) if edq else (bs % 2 == 0)):
+            if q == "'" and not edq and j + 1 < lim and text[j + 1] == "'":
+                bs, j = 0, j + 2
+                continue
             is_apos = q == "'" and not edq and j > line_s and (
                 (j + 1 < lim and text[j - 1].isalnum() and text[j + 1].isalnum())
                 or (
@@ -211,27 +220,46 @@ def _is_ml_closing_quote(
     return prev_ok and next_ok
 
 
-def _rewind_unclosed_ml(last_eol: int, first_log_eol: int, first_blank_eol: int) -> int:
+def _rewind_unclosed_ml(
+    last_eol: int, first_log_eol: int, first_blank_eol: int,
+    *, all_tok: bool, tok_log: bool, tok_blk: bool,
+) -> tuple[int, bool]:
+    ok_tok = all_tok
     if first_log_eol != -1 and first_log_eol < last_eol:
-        last_eol = first_log_eol
+        last_eol, ok_tok = first_log_eol, tok_log
     if first_blank_eol != -1 and first_blank_eol < last_eol:
-        last_eol = first_blank_eol
-    return last_eol
+        last_eol, ok_tok = first_blank_eol, tok_blk
+    return last_eol, ok_tok
 
 
-def _ml_cache_hit(close_cache: list[Any] | None, slot: int, nl_pos: int) -> bool:
+def _is_non_tok_line(text: str, line_s: int) -> bool:
+    if line_s >= len(text) or _ML_LOG_ONLY_RE.match(text, line_s) is not None:
+        return True
+    nl = text.find("\n", line_s)
+    seg = text[line_s : (len(text) if nl == -1 else nl)].strip()
+    return not seg or bool(
+        " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
+    )
+
+
+def _ml_cache_hit(
+    text: str, close_cache: list[Any] | None, slot: int, nl_pos: int
+) -> bool:
     if close_cache is None or len(close_cache) <= slot or close_cache[slot] is None:
         return False
     c_start, c_end = close_cache[slot]
-    return bool(c_start <= nl_pos < c_end)
+    if not (c_start <= nl_pos < c_end):
+        return False
+    nxt_s = nl_pos + (2 if text.startswith("\r\n", nl_pos) else 1)
+    return _is_non_tok_line(text, nxt_s)
 
 
-def _ml_cache_set(close_cache: list[Any] | None, slot: int, nl_pos: int, last_nt: int) -> None:
-    if close_cache is None or last_nt <= nl_pos:
+def _ml_cache_set(close_cache: list[Any] | None, slot: int, nl_pos: int, safe_stop: int) -> None:
+    if close_cache is None or safe_stop <= nl_pos:
         return
     if len(close_cache) <= slot:
         close_cache.extend([None] * (slot + 1 - len(close_cache)))
-    close_cache[slot] = (nl_pos, last_nt)
+    close_cache[slot] = (nl_pos, safe_stop)
 
 
 def _is_line_opening_kv(text: str, line_s: int, tok_s: int, after_pos: int, eol: int) -> bool:
@@ -257,20 +285,29 @@ def _is_block_new_kv(text: str, pos: int, j: int) -> bool:
     return p > pos and _BEFORE_KV_ASSIGN_RE.search(text[max(pos, p - 72) : p]) is not None
 
 
-def _ml_update_nonlog(
-    text: str, line_s: int, eol: int, last_eol: int,
-    *, is_pem: bool, blank_streak: int, first_blank_eol: int, all_tok: bool, last_nt: int,
-) -> tuple[bool, int, int, bool, int]:
+def _ml_update_state(
+    text: str, line_s: int, eol: int, last_eol: int, st: list[Any], *, is_pem: bool, lg: bool
+) -> bool:
+    if lg:
+        if st[2] == -1:
+            st[2], st[6] = last_eol, st[5]
+        st[8] = line_s if st[3] == 0 else st[8]
+        st[3], st[4], st[9], st[5] = st[3] + 1, 0, -1, False
+        return False
     seg = text[line_s:eol].strip()
+    st[3], st[8] = 0, -1
     if not seg:
-        blank_streak += 1
-        first_blank_eol = last_eol if (not is_pem and first_blank_eol == -1) else first_blank_eol
-        return (not is_pem and blank_streak > 4), blank_streak, first_blank_eol, all_tok, last_nt
+        st[9] = line_s if st[4] == 0 else st[9]
+        st[4] += 1
+        if not is_pem and st[1] == -1:
+            st[1], st[7] = last_eol, st[5]
+        return not is_pem and st[4] > 4
+    st[4], st[9] = 0, -1
     if not is_pem and (
         " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
     ):
-        return False, 0, first_blank_eol, False, line_s
-    return False, 0, first_blank_eol, all_tok, last_nt
+        st[5] = False
+    return False
 
 
 def _ml_hard_break(
@@ -279,6 +316,7 @@ def _ml_hard_break(
     return bool(
         sk.match(text, j)
         or sv.match(text, j)
+        or _ML_TS_LEVEL_RE.match(text, j)
         or (is_pem and lg and _ML_LOG_ENTRY_RE.match(text, j))
     )
 
@@ -289,47 +327,44 @@ def _scan_ml_val_end(
 ) -> int:
     is_pem = _starts_pem_armor(text, start, nl_pos, edq=edq)
     slot = 7 + 2 * int(q == "'") + int(edq)
-    if not is_pem and _ml_cache_hit(close_cache, slot, nl_pos):
+    if not is_pem and _ml_cache_hit(text, close_cache, slot, nl_pos):
         return -1
     sk, sv = _ML_SAME_Q_KEY_RES[(q, edq)], _ML_SAME_Q_KV_RES[(q, edq)]
-    all_tok, lim, j, last_eol = True, len(text), nl_pos, nl_pos
-    first_log_eol, first_blank_eol, log_streak, blank_streak = -1, -1, 0, 0
-    last_nt, saw_log_q, broke = -1, False, False
+    lim, j, last_eol, safe_stop = len(text), nl_pos, nl_pos, len(text)
+    # [0]=unused, [1]=first_blank_eol, [2]=first_log_eol, [3]=log_streak, [4]=blank_streak,
+    # [5]=all_tok, [6]=tok_log, [7]=tok_blk, [8]=cur_log_s, [9]=cur_blk_s
+    st: list[Any] = [0, -1, -1, 0, 0, True, False, False, -1, -1]
     while (j := j + (2 if text.startswith("\r\n", j) else 1)) < lim:
         lg = _ML_LOG_ONLY_RE.match(text, j) is not None
         if _ml_hard_break(text, j, sk, sv, is_pem=is_pem, lg=lg):
+            safe_stop = min(safe_stop, j)
             break
-        if lg and log_streak > 4:
-            broke = True
+        if lg and st[3] > 4:
+            safe_stop = min(safe_stop, st[8])
             break
         line_s = j
         j, cnt, fq, bare_dq = _scan_ml_line_quotes(text, line_s, lim, q, edq=edq, is_pem=is_pem)
         if bare_dq != -1:
             return bare_dq
         if cnt % 2 == 1 and _is_line_opening_kv(text, line_s, fq - int(edq), fq + 1, j):
+            safe_stop = min(safe_stop, line_s)
             break
-        saw_log_q = saw_log_q or (cnt > 0 and lg)
-        if cnt > 0 and not (lg and log_streak >= 1) and _is_ml_closing_quote(
-            text, line_s, j, cnt, fq, edq=edq, is_log=lg
-        ):
+        if cnt > 0 and lg and st[3] >= 1:
+            safe_stop = min(safe_stop, st[8])
+        elif cnt > 0 and _is_ml_closing_quote(text, line_s, j, cnt, fq, edq=edq, is_log=lg):
             return fq + 1
-        if lg:
-            first_log_eol = last_eol if first_log_eol == -1 else first_log_eol
-            log_streak, all_tok, last_nt, last_eol = log_streak + 1, False, line_s, j
-            continue
-        stop_b, blank_streak, first_blank_eol, all_tok, last_nt = _ml_update_nonlog(
-            text, line_s, j, last_eol, is_pem=is_pem, blank_streak=blank_streak,
-            first_blank_eol=first_blank_eol, all_tok=all_tok, last_nt=last_nt,
-        )
-        log_streak, last_eol = 0, j
+        stop_b = _ml_update_state(text, line_s, j, last_eol, st, is_pem=is_pem, lg=lg)
+        last_eol = j
         if stop_b:
-            broke = True
+            safe_stop = min(safe_stop, st[9])
             break
-    last_eol = _rewind_unclosed_ml(last_eol, first_log_eol, -1 if is_pem else first_blank_eol)
-    if last_eol > nl_pos and (is_pem or all_tok):
+    last_eol, ok_tok = _rewind_unclosed_ml(
+        last_eol, st[2], -1 if is_pem else st[1], all_tok=st[5], tok_log=st[6], tok_blk=st[7]
+    )
+    if last_eol > nl_pos and (is_pem or ok_tok):
         return last_eol
-    if not is_pem and not broke and not saw_log_q:
-        _ml_cache_set(close_cache, slot, nl_pos, last_nt)
+    if not is_pem:
+        _ml_cache_set(close_cache, slot, nl_pos, safe_stop)
     return -1
 
 
@@ -445,6 +480,9 @@ def scan_quoted_val(
             continue
         if ch == q:
             if bs % 2 == 0:
+                if q == "'" and i > start + 1 and i + 1 < n and text[i + 1] == "'":
+                    bs, i = 0, i + 2
+                    continue
                 if cand != -1 and _is_opening_kv_quote(text, i, i + 1, q):
                     return cand, text[start + 1 : max(start + 1, cand - 1)], q, q
                 return i + 1, text[start + 1 : i], q, q
@@ -766,6 +804,21 @@ def search_prefix_near_sep(
     return None
 
 
+def check_json_depth(obj: Any, *, max_depth: int = 32) -> None:
+    """Reject deeply nested decoded JSON structures iteratively (zero recursion)."""
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, dict):
+            if depth >= max_depth:
+                raise ValueError("JSON nesting depth exceeded")
+            stack.extend((v, depth + 1) for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            if depth >= max_depth:
+                raise ValueError("JSON nesting depth exceeded")
+            stack.extend((v, depth + 1) for v in cur if isinstance(v, (dict, list)))
+
+
 ACTIVE_ENV_SKIP = _ACTIVE_ENV_SKIP
 AMBIGUOUS_ENGLISH_WORDS = _AMBIGUOUS_ENGLISH_WORDS
 ML_LOG_ONLY_RE = _ML_LOG_ONLY_RE
@@ -773,6 +826,6 @@ WRAP_VAL_CLOSE = _WRAP_VAL_CLOSE
 
 __all__ = [
     "ACTIVE_ENV_SKIP", "AMBIGUOUS_ENGLISH_WORDS", "ML_LOG_ONLY_RE", "WRAP_VAL_CLOSE",
-    "match_py_str_prefix", "scan_edq_val", "scan_quoted_val", "scan_wrapped_val",
-    "scrub_quoted_keys", "search_prefix_near_sep",
+    "check_json_depth", "match_py_str_prefix", "scan_edq_val", "scan_quoted_val",
+    "scan_wrapped_val", "scrub_quoted_keys", "search_prefix_near_sep",
 ]
