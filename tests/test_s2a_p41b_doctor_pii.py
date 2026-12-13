@@ -1343,5 +1343,154 @@ def test_p41b_r9_perf_002_linear_obf_and_closers() -> None:
     assert "sec" not in out and out.endswith(")" * 12000)
 
 
+# ---------------------------------------------------------------------------
+# Round 10 regressions: URL continuity & mid-token protection, UNC/port/Bearer
+# boundaries, JSON/multiline headers & RFC3986 apostrophe, acronym/MAC parity
+# ---------------------------------------------------------------------------
+def test_p41b_r10_sec_003_url_continuity_mid_url_obf_and_long_vbreaks() -> None:
+    # 1. Split '://' before vertical breaks + multi-vertical + >128-char runs
+    cases = [
+        ("https:\x00//alice:synth_pw_999\x0b@localhost:8080/p", ("synth_pw_999",)),
+        ("https:/\x1b[31m/alice:synth_pw_999\x0b@localhost:8080/p", ("synth_pw_999",)),
+        ("https:\x00//user\x0bname:pw_secret_999@localhost:8080/p", ("pw_secret_999",)),
+        ("https:\x00//example.com/p\x0b#synth_frag_999", ("synth_frag_999",)),
+        ("https:\x00//example.com/p\u2028#synth_frag_999", ("synth_frag_999",)),
+        ("https://example.com/p\x0ba\x0b#frag_2vt_secret", ("frag_2vt_secret",)),
+        ("https://example.com/p\x0b" + ("a" * 130) + "#frag_130_secret", ("frag_130_secret",)),
+        ("https://example.com/p\x0b" + ("a" * 130) + "?raw_130_secret", ("raw_130_secret",)),
+        # 2. Mid-URL ANSI/ZWSP next to IPv4/MAC/host MUST NOT inject space & split URL
+        ("https://user:synth_pw_88\x1b[31m192.168.1.50@example.com/p", ("synth_pw_88",)),
+        (
+            "https://example.com/cb?host=srv\x1b[33m192.168.1.50\x1b[0m&sig=synth_sig_555#frag_555",
+            ("synth_sig_555", "frag_555"),
+        ),
+        (
+            "https://my-\x1b[36m"
+            + (os.environ.get("COMPUTERNAME") or "192.168.1.50")
+            + "\x1b[0m.corp.local/callback#session_bearer_secret999",
+            ("session_bearer_secret999",),
+        ),
+    ]
+    for raw, bads in cases:
+        out = _fs_primitives.scrub_url_secrets(raw, max_len=500)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in url out {out!r} from {raw!r}"
+
+    # 3. Long (>128B) ANSI/userinfo prefix before \x0b@ in scrub_pii_text
+    long_ansi_url = "https://" + ("\x1b[31m" * 35) + "user:pw_ansi128\x0btail@localhost:8080/p"
+    out_pii = _scrub.scrub_pii_text(long_ansi_url)
+    assert "pw_ansi128" not in out_pii and "tail" not in out_pii
+    out_mid_pii = _scrub.scrub_pii_text("https://user:synth_pw_88\x1b[31m192.168.1.50@example.com/p")
+    assert "synth_pw_88" not in out_mid_pii
+
+    # 4. Next-line key=val prose after \u2028 MUST NOT be swallowed into preceding URL
+    prose_out = _fs_primitives.scrub_url_secrets(
+        "https://example.com/p?a=1\u2028status=connected", max_len=280
+    )
+    assert "a=1" not in prose_out and "status=connected" in prose_out
+
+    # 5. Linear O(N) latency on 5000 consecutive vertical breaks inside URL
+    t0 = time.perf_counter()
+    many_vt = "https://example.com/p" + ("\x0ba" * 3000) + "#tail_vt_secret"
+    out_vt = _fs_primitives.scrub_url_secrets(many_vt, max_len=4000)
+    assert time.perf_counter() - t0 < 0.25 and "tail_vt_secret" not in out_vt
+
+
+def test_p41b_r10_sec_004_unc_slash_ipv4_port_bearer_nul_and_mid_secret_obf() -> None:
+    cases = [
+        ("err:\x1b[31m//fileserver/priv/alice_secret.txt", ("fileserver", "alice_secret")),
+        ("host:\x00//fileserver/priv/alice_secret.txt", ("fileserver", "alice_secret")),
+        ("1.2.3.4:8080\x1b[0mok", ("1.2.3.4",)),
+        ("Bearer\x00synth_nul_tok_999", ("synth_nul_tok_999",)),
+        ("Bearer tok_part1\x1b[31m192.168.1.50_tail_secret_999", ("_tail_secret_999", "tok_part1")),
+        (
+            "api_key=tok_part1\x1b[31m192.168.1.50_tail_secret_999",
+            ("_tail_secret_999", "tok_part1"),
+        ),
+    ]
+    for raw, bads in cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+    assert "ok" in _scrub.scrub_pii_text("1.2.3.4:8080\x1b[0mok")
+
+
+def test_p41b_r10_sec_005_rfc3986_apostrophe_and_json_multiline_empty_headers() -> None:
+    # 1. RFC3986 apostrophe before '@', ',', '~', and '\'' in URL userinfo
+    for raw, bad in (
+        ("https://alice:synth_pa'@localhost:8080/api", "synth_pa"),
+        ("https://alice:synth_p',a@localhost:8080/api", "synth_p"),
+        ("https://alice:synth_p'~a@localhost:8080/api", "synth_p"),
+        ("https://alice:synth_p''a@localhost:8080/api", "synth_p"),
+    ):
+        out = _scrub.scrub_pii_text(raw)
+        assert bad not in out, f"{bad!r} leaked in {out!r}"
+
+    # 2. Pretty-printed multiline JSON headers remain valid JSON
+    pretty = '{\n  "Cookie":\n    "sid=synth_secret_999",\n  "ok": true\n}'
+    pretty_out = _scrub.scrub_pii_text(pretty)
+    parsed_pretty = json.loads(pretty_out)
+    assert parsed_pretty["ok"] is True and "synth_secret_999" not in pretty_out
+
+    # 3. Single-line JSON with null / false / list / dict Authorization or Cookie
+    for raw_j in (
+        '{"Authorization": null, "status": "ok"}',
+        '{"Cookie": false, "status": "ok"}',
+        '{"Authorization": ["synth_arr_tok_999"], "status": "ok"}',
+        '{"Cookie": {"sid": "synth_obj_ck_999"}, "status": "ok"}',
+    ):
+        j_out = _scrub.scrub_pii_text(raw_j)
+        parsed = json.loads(j_out)
+        assert parsed["status"] == "ok", f"Corrupted JSON: {j_out!r}"
+        assert "synth_arr_tok_999" not in j_out and "synth_obj_ck_999" not in j_out
+
+    # 4. Empty unquoted HTTP headers MUST NOT swallow the following line
+    empty_hdr = "Authorization: \nHost: example.com\nstatus=ok"
+    empty_out = _scrub.scrub_pii_text(empty_hdr)
+    assert "Host: example.com" in empty_out and "status=ok" in empty_out
+    empty_ck = "Cookie:\nNext: status=ok"
+    assert "Next: status=ok" in _scrub.scrub_pii_text(empty_ck)
+
+
+def test_p41b_r10_sec_006_acronyms_allcaps_leaf_sn_and_mac_key_parity() -> None:
+    payload = {
+        "BTMac": "deadbeefcafe",
+        "BTMAC": "aabbccddeeff",
+        "HIDPath": "synth_hid_path_999",
+        "HIDPATH": "synth_hid_caps_999",
+        "auth\\s/n": "synth_bs_sn_999",
+        "device/s/n": "synth_sl_sn_999",
+        "device/s / n": "synth_sp_sn_999",
+        "device/user/": "synth_trail_usr_999",
+        "device \\ sn": "synth_sp_bs_sn_999",
+        "controller_mac": "112233445566",
+        "controllerMac": "223344556677",
+        "mac_addr": "334455667788",
+        "macAddr": "445566778899",
+        "peer_mac_address": "5566778899aa",
+        "primaryMacAddress": "66778899aabb",
+    }
+    bads = tuple(payload.values())
+    diag = _scrub.scrub_diag_value(payload)
+    dumped_d = json.dumps(diag, allow_nan=False)
+    for bad in bads:
+        assert bad not in dumped_d, f"{bad!r} leaked in scrub_diag_value: {dumped_d!r}"
+
+    rep = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3241,
+        items=(DiagnosticItem(code="K10", title="T", level="ok", summary="S", details=payload),),
+    )
+    bundle = report_export.build_doctor_export_bundle(
+        rep, app_version="0.8.2", os_build=22631, device_meta=payload
+    )
+    dumped_j = json.dumps(bundle["json"], allow_nan=False)
+    md = str(bundle["markdown"])
+    for bad in bads:
+        assert bad not in dumped_j, f"{bad!r} leaked in export JSON"
+        assert bad not in md, f"{bad!r} leaked in export Markdown"
+
+
+
 
 

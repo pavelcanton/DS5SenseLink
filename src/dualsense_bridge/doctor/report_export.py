@@ -16,9 +16,10 @@ from dualsense_bridge.doctor._diag_log import (
 )
 from dualsense_bridge.doctor._scrub import (
     _MAX_SCRUB_DEPTH,
+    _is_mac_key,
     _is_secret_object,
     _is_sensitive_key,
-    _normalize_policy_key,
+    _policy_key_and_leaf,
     _scrub_diag_value,
     _scrub_pii_text,
 )
@@ -48,10 +49,9 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
 
 
 def _is_sensitive_meta_key(norm_key: str) -> bool:
-    if _is_sensitive_key(norm_key):
+    if _is_sensitive_key(norm_key) or _is_mac_key(norm_key):
         return True
-    clean = _normalize_policy_key(norm_key)
-    leaf = clean.replace("\\", "/").rsplit("/", 1)[-1]
+    clean, leaf = _policy_key_and_leaf(norm_key)
     return (
         clean in _SENSITIVE_META_KEYS
         or leaf in _SENSITIVE_META_KEYS

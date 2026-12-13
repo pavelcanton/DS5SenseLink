@@ -105,7 +105,7 @@ _DOT_MAC_RE = re.compile(
 )
 _URL_CREDS_RE = re.compile(
     r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
-    r"""((?:[^\s/?#"'>}\]]|'(?=[A-Za-z0-9_!$&()*+.:;=%-]))+)@"""
+    r"""((?:[^\s/?#"'>}\]]|'(?=[A-Za-z0-9_!$&()*+.:;=%~'@\-]|,(?!['"\s])))+)@"""
 )
 _QUOTED_HEADER_PREFIX_RE = re.compile(
     r"""(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)\s*[:=]\s*""",
@@ -113,8 +113,8 @@ _QUOTED_HEADER_PREFIX_RE = re.compile(
 )
 _RAW_HEADER_PREFIX_RE = re.compile(
     r"""(?:(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)"""
-    r"""\s*[:=](?![ \t]*(?:["']|\\"))[ \t]*"""
-    r"""|\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?!["']|\\")\s*[:=]\s*)""",
+    r"""\s*[:=](?!\s*(?:["']|\\"))[ \t]*"""
+    r"""|\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?!["']|\\")[ \t]*[:=][ \t]*)""",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"'\}]+", re.IGNORECASE)
@@ -129,8 +129,9 @@ _KV_KEY_PAT = (
 _KV_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)(?P=kq)\s*[:=#]\s*"""
     rf"""|{_KV_KEY_PAT}(?P=kq)\s*[:=]\s*)"""
-    rf"""|(?<![A-Za-z0-9_-])(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)(?!["']|\\")\s*[:=#]\s*"""
-    rf"""|{_KV_KEY_PAT}(?!["']|\\")\s*[:=]\s*))""",
+    rf"""|(?<![A-Za-z0-9_-])(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"""
+    rf"""(?!["']|\\")[ \t]*[:=#][ \t]*"""
+    rf"""|{_KV_KEY_PAT}(?!["']|\\")[ \t]*[:=][ \t]*))""",
     re.IGNORECASE,
 )
 _UQ_VAL_RE = re.compile(r"""[^\s,;)"'&}]+""")
@@ -197,13 +198,19 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
     "holly", "iris", "ivory", "lance", "lily", "mason", "mercy", "olive", "pearl", "penny",
     "robin", "roman", "sandy", "stone", "storm", "sunny", "victor", "violet", "winter",
 })
-_MAC_KEYS: frozenset[str] = frozenset({"mac_address", "macaddress", "mac", "bt_mac", "device_mac"})
+_MAC_KEYS: frozenset[str] = frozenset(
+    {"mac_address", "macaddress", "mac", "bt_mac", "btmac", "device_mac", "devicemac"}
+)
+_MAC_KEY_TOKENS: tuple[str, ...] = (
+    "mac_addr", "macaddr", "_mac", "mac_", "btmac", "devicemac",
+)
 _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "serial", "token", "secret", "api_key", "apikey", "password", "passwd", "private_key",
     "privatekey", "authorization", "cookie", "credential", "username", "user_name", "hostname",
     "host_name", "endpoint_id", "endpointid", "instance_id", "instanceid", "install_dir",
-    "target_dir", "staged_path", "backup_dir", "device_path", "hid_path",
+    "installdir", "target_dir", "targetdir", "staged_path", "stagedpath", "backup_dir",
+    "backupdir", "device_path", "devicepath", "hid_path", "hidpath",
 )
 _KEY_SEP_TRANS = str.maketrans({"-": "_", " ": "_", ".": "_"})
 _MAX_SCRUB_DEPTH, _MAX_SCRUB_NODES = 32, 4096
@@ -383,7 +390,9 @@ def _scrub_prefix_values(
             cursor = val_start
             continue
         end_pos, inner, w_open, w_close = scanned
-        if (w_open and inner == "") or inner.strip().lower() in _KV_SAFE_PLACEHOLDERS:
+        low_in = inner.strip().lower()
+        safe_uq = (not w_open) and low_in in _JSON_SAFE_HEADER_VALS
+        if (w_open and inner == "") or low_in in _KV_SAFE_PLACEHOLDERS or safe_uq:
             out.append(text[val_start:end_pos])
         else:
             out.append(f"{w_open}[REDACTED]{w_close}")
@@ -462,6 +471,72 @@ def _scan_raw_header_end(text: str, start: int, in_q: str | None) -> int:
     return i
 
 
+_JSON_SAFE_HEADER_VALS: frozenset[str] = frozenset(
+    {"null", "none", "true", "false", "n/a", "<redacted>", "[redacted]", "redacted"}
+)
+
+
+def _scan_balanced_json_val(text: str, start: int) -> tuple[int, bool]:
+    n, depth, in_s, esc = len(text), 0, False, False
+    i = start
+    while i < n:
+        ch = text[i]
+        i += 1
+        if in_s:
+            in_s = esc or ch != '"'
+            esc = (ch == "\\") and not esc
+            continue
+        if ch == '"':
+            in_s = True
+            continue
+        if ch in ("{", "["):
+            depth += 1
+            continue
+        if ch in ("}", "]"):
+            depth -= 1
+            if depth <= 0:
+                return i, True
+    return i, False
+
+
+_JSON_NEXT_MEMBER_RE = re.compile(
+    r"""^[ \t]*,[ \t]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
+)
+_JSON_PRIMITIVE_RE = re.compile(
+    r"""^(?:null|none|true|false|n/a|<redacted>|\[redacted\]|redacted)(?=$|[ \t]*[,}\]\r\n])""",
+    re.IGNORECASE,
+)
+
+
+def _scrub_quoted_key_raw_header(text: str, val_start: int, in_q: str | None) -> tuple[int, str]:
+    n = len(text)
+    ws_end = val_start
+    while ws_end < n and text[ws_end] in (" ", "\t", "\r", "\n"):
+        ws_end += 1
+    if ws_end >= n:
+        return val_start, ""
+    if text[ws_end] in ("{", "["):
+        end_pos, closed = _scan_balanced_json_val(text, ws_end)
+        return end_pos, text[val_start:ws_end] + ('"[REDACTED]"' if closed else "[REDACTED]")
+    pm = _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 32])
+    if pm is not None:
+        end_pos = ws_end + pm.end()
+        return end_pos, text[val_start:end_pos]
+    end_pos = _scan_raw_header_end(text, ws_end, in_q)
+    i = ws_end
+    while i < end_pos:
+        if text[i] in ("}", "]") or (
+            text[i] == "," and _JSON_NEXT_MEMBER_RE.match(text[i : i + 96])
+        ):
+            end_pos = i
+            break
+        i += 1
+    raw_val = text[ws_end:end_pos].strip()
+    if not raw_val:
+        return end_pos, text[val_start:end_pos]
+    return end_pos, text[val_start:ws_end] + "[REDACTED]"
+
+
 def _scrub_raw_http_headers(text: str) -> str:
     out: list[str] = []
     cursor, n = 0, len(text)
@@ -472,10 +547,16 @@ def _scrub_raw_http_headers(text: str) -> str:
             out.append(text[cursor:])
             break
         q_state = _advance_quote_state(text, cursor, m.start(), q_state)
-        end_pos = _scan_raw_header_end(text, m.end(), q_state[0])
-        raw_val = text[m.end() : end_pos]
         out.append(text[cursor : m.end()])
-        out.append(raw_val if raw_val.strip().lower() in _KV_SAFE_PLACEHOLDERS else "[REDACTED]")
+        if m.group("kq") is not None:
+            end_pos, repl = _scrub_quoted_key_raw_header(text, m.end(), q_state[0])
+            out.append(repl)
+        else:
+            end_pos = _scan_raw_header_end(text, m.end(), q_state[0])
+            raw_val = text[m.end() : end_pos]
+            stripped = raw_val.strip()
+            keep = (not stripped) or (stripped.lower() in _KV_SAFE_PLACEHOLDERS)
+            out.append(raw_val if keep else "[REDACTED]")
         cursor = end_pos
     return "".join(out)
 
@@ -569,9 +650,10 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
 _EMAIL_PII_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
 )
+_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _MULTI_US_RE = re.compile(r"_+")
-_SLASH_SPACE_RE = re.compile(r"\s*/\s*")
+_SLASH_SPACE_RE = re.compile(r"\s*([/\\])\s*")
 _MASKED_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:\*\*:\*\*:\*\*$")
 
 
@@ -639,7 +721,7 @@ def _scrub_pii_text(text: str) -> str:
 def mask_mac_address(mac: str) -> str:
     """Mask a hardware MAC address to its OUI prefix (`AA:BB:CC:**:**:**`)."""
     stripped = mac.strip()
-    if not stripped:
+    if not stripped or stripped in ("<redacted>", "[REDACTED]"):
         return stripped
     if _MASKED_MAC_RE.match(stripped):
         return stripped.upper()
@@ -654,16 +736,25 @@ def mask_mac_address(mac: str) -> str:
 def _normalize_policy_key(key: str) -> str:
     if not (key.isascii() and key.isprintable()):
         key = _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", key))
-    norm = _SLASH_SPACE_RE.sub("/", _CAMEL_RE.sub(r"\1_\2", key).strip())
+    norm = _ACRONYM_RE.sub(r"\1_\2", key.strip())
+    norm = _SLASH_SPACE_RE.sub(r"\1", _CAMEL_RE.sub(r"\1_\2", norm))
     return _MULTI_US_RE.sub("_", norm.lower().translate(_KEY_SEP_TRANS)).strip("_")
+
+
+@functools.lru_cache(maxsize=512)
+def _policy_key_and_leaf(key: str) -> tuple[str, str]:
+    lower = _normalize_policy_key(key)
+    unified = lower.replace("\\", "/").rstrip("/")
+    if unified == "s/n" or unified.endswith("/s/n"):
+        return lower, "s/n"
+    return lower, unified.rsplit("/", 1)[-1].strip("_")
 
 
 @functools.lru_cache(maxsize=512)
 def _is_sensitive_key(key: str | None) -> bool:
     if key is None:
         return False
-    lower = _normalize_policy_key(key)
-    leaf = lower.replace("\\", "/").rsplit("/", 1)[-1]
+    lower, leaf = _policy_key_and_leaf(key)
     return (
         lower in _SENSITIVE_EXACT_KEYS
         or leaf in _SENSITIVE_EXACT_KEYS
@@ -671,12 +762,16 @@ def _is_sensitive_key(key: str | None) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=512)
 def _is_mac_key(key: str | None) -> bool:
     if key is None:
         return False
-    lower = _normalize_policy_key(key)
-    leaf = lower.replace("\\", "/").rsplit("/", 1)[-1]
-    return lower in _MAC_KEYS or leaf in _MAC_KEYS
+    lower, leaf = _policy_key_and_leaf(key)
+    return (
+        lower in _MAC_KEYS
+        or leaf in _MAC_KEYS
+        or any(tok in lower for tok in _MAC_KEY_TOKENS)
+    )
 
 
 def _scrub_scalar_text(
