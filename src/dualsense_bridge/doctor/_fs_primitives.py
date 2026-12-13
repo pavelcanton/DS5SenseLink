@@ -26,17 +26,12 @@ from dualsense_bridge.doctor._scrub import (
     mask_mac_address,
     scrub_pii_text,
 )
+from dualsense_bridge.doctor._scrub_core import url_bounds as _ub
 from dualsense_bridge.doctor._scrub_core.obf import (
     OBF_STRIP_RE as _OBF_STRIP_RE,
 )
 from dualsense_bridge.doctor._scrub_core.obf import (
     prepare_url_obf_text,
-)
-from dualsense_bridge.doctor._scrub_core.url_bounds import (
-    find_wrapped_url_close as _find_wrapped_url_close,
-)
-from dualsense_bridge.doctor._scrub_core.url_bounds import (
-    is_angle_url_ctx as _is_angle_url_ctx,
 )
 from dualsense_bridge.doctor._scrub_json import (
     mask_embedded_json_spans as _mask_embedded_json_spans,
@@ -110,7 +105,9 @@ _URL_OR_Q_CAND_RE = re.compile(
     rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
-_ANGLE_URL_END_RE = re.compile(rf"(?>[^\s>]++|{_URL_TAG_TOK})*+")
+_ANGLE_URL_END_RE = re.compile(
+    rf"(?>[^\s<>]++|{_URL_TAG_TOK}|</?[A-Za-z][A-Za-z0-9]{{0,15}}/?>|<)*+"
+)
 _BARE_URL_END_RE = re.compile(r"[^\s]*+")
 _JSON_LEAF_URL_END_RE = _BARE_URL_END_RE
 _TRAIL_HTML_TAG_RE = re.compile(
@@ -570,12 +567,14 @@ def _scrub_clean_single_url(
     )
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
-    if sep and "<" in authority and "@" in path_part:
+    if sep and "<" in authority and "@" in path_part and not (
+        "@" in authority and "<" not in (ah := authority.rsplit("@", 1)[1]) and ">" not in ah
+    ) and not (authority.endswith("<") and _ub.STRICT_HOST_RE.fullmatch(authority[:-1])):
         at_idx = rest.find("@", len(authority) + 1)
         while at_idx != -1:
             sl_idx = rest.find("/", at_idx + 1)
-            host_part = rest[at_idx + 1 : (len(rest) if sl_idx == -1 else sl_idx)]
-            if "<" not in host_part and ">" not in host_part and "@" not in host_part:
+            hp = rest[at_idx + 1 : (len(rest) if sl_idx == -1 else sl_idx)]
+            if "<" not in hp and ">" not in hp and "@" not in hp:
                 authority, sep, path_part = (
                     (rest, "", "") if sl_idx == -1 else (rest[:sl_idx], "/", rest[sl_idx + 1 :])
                 )
@@ -684,7 +683,7 @@ def _scrub_urls_and_queries_linear(
             out.append(text[cursor : m.end()])
             cursor = m.end()
             continue
-        ang = (not allow_angle) and q_ctx is None and _is_angle_url_ctx(text, m.start())
+        ang = (not allow_angle) and q_ctx is None and _ub.is_angle_url_ctx(text, m.start())
         ctx_key = (q_ctx, ang)
         if ctx_key == raw_ctx and m.end() < raw_end:
             end = raw_end
@@ -693,7 +692,7 @@ def _scrub_urls_and_queries_linear(
                 text, m.end(), q_ctx, angle_ctx=ang, allow_angle=allow_angle
             )
             raw_end, raw_ctx = end, ctx_key
-        if (split_at := _find_wrapped_url_close(text, m.start(), end)) != -1:
+        if (split_at := _ub.find_wrapped_url_close(text, m.start(), end)) != -1:
             end = split_at
         out.append(text[cursor : m.start()])
         keep_ang = allow_angle or (q_ctx is not None)

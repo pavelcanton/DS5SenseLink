@@ -874,6 +874,75 @@ def find_line_edq_close(text: str, start: int, lim: int, q: str = '"') -> int:
     return -1
 
 
+def _parse_ipv6_with_trim(addr_text: str, raw: str) -> tuple[ipaddress.IPv6Address | None, str]:
+    try:
+        return ipaddress.IPv6Address(addr_text), ""
+    except ValueError:
+        if raw.endswith(":") and not raw.endswith("::") and addr_text.endswith(":"):
+            try:
+                return ipaddress.IPv6Address(addr_text[:-1]), ":"
+            except ValueError:
+                return None, ""
+        return None, ""
+
+
+def _is_unicast_ipv6_lead(g0: str) -> bool:
+    lo = g0.lower()
+    return len(lo) == 4 and (
+        lo[0] in "23" or lo[:2] in ("fc", "fd") or lo[:3] in ("fe8", "fe9", "fea", "feb")
+    )
+
+
+def _peel_ipv6_esc(raw: str, addr_text: str, text: str, start: int) -> tuple[str, str, str]:
+    if raw.startswith(":") and not raw.startswith("::"):
+        return ":", raw[1:], addr_text[1:]
+    bs, k = 0, start - 1
+    while k >= 0 and text[k] == "\\":
+        bs, k = bs + 1, k - 1
+    if bs % 2 == 0:
+        return "", raw, addr_text
+    if raw[:4] in ("f:::", "b:::"):
+        return raw[:2], raw[2:], addr_text[2:]
+    if raw[:3] in ("f::", "b::"):
+        return raw[0], raw[1:], addr_text[1:]
+    if raw[:2] in ("f:", "b:") and _parse_ipv6_with_trim(addr_text[2:], raw[2:])[0] is not None:
+        return raw[:2], raw[2:], addr_text[2:]
+    if (
+        raw[:1] in ("f", "b") and len(raw) > 1 and raw[1] != ":"
+        and _parse_ipv6_with_trim(addr_text[1:], raw[1:])[0] is not None
+    ):
+        return raw[0], raw[1:], addr_text[1:]
+    return "", raw, addr_text
+
+
+def scrub_ipv6_candidate(raw: str, addr_text: str, text: str, start: int) -> str:
+    """Validate and scrub IPv6 candidate, handling \\f/\\b escapes, ports, hex labels & chains."""
+    pref, raw, addr_text = _peel_ipv6_esc(raw, addr_text, text, start)
+    addr, suffix = _parse_ipv6_with_trim(addr_text, raw)
+    if addr is None and not pref and ":" in addr_text and not addr_text.startswith(":"):
+        trail = ":" if (addr_text.endswith(":") and not addr_text.endswith("::")) else ""
+        base_a = addr_text[:-1] if trail else addr_text
+        rcol = base_a.rfind(":")
+        port_s = base_a[rcol + 1 :] if rcol != -1 else ""
+        if (
+            port_s.isdigit() and len(port_s) >= 2 and 1 <= int(port_s) <= 65535
+            and _is_unicast_ipv6_lead(base_a.partition(":")[0])
+        ):
+            fa, _ = _parse_ipv6_with_trim(base_a[:rcol], base_a[:rcol])
+            if fa is not None:
+                addr, suffix = fa, f":{port_s}{trail}"
+        if addr is None:
+            col = addr_text.find(":")
+            addr, suffix = _parse_ipv6_with_trim(addr_text[col + 1 :], raw[col + 1 :])
+            if addr is not None:
+                pref, raw = raw[: col + 1], raw[col + 1 :]
+    if addr is None or addr.is_loopback or addr.is_unspecified or (
+        addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
+    ):
+        return pref + raw
+    return f"{pref}<ip>{suffix}"
+
+
 ANSI_ESC_RE = _ANSI_ESC_RE
 CTRL_SPACE_RE = _CTRL_SPACE_RE
 ESCAPE_OR_ZW_RE = _ESCAPE_OR_ZW_RE
@@ -884,5 +953,5 @@ __all__ = [
     "ANSI_ESC_RE", "CTRL_SPACE_RE", "ESCAPE_OR_ZW_RE", "IPV6_BODY", "OBF_STRIP_RE",
     "find_line_edq_close", "find_line_quote_close", "is_chained_rhs_value",
     "is_quote_opener", "prepare_url_obf_text", "scan_balanced_qhdr_end",
-    "strip_ansi_and_ctrl",
+    "scrub_ipv6_candidate", "strip_ansi_and_ctrl",
 ]

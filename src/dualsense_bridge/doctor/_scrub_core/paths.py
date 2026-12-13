@@ -79,18 +79,29 @@ _STOPWORD_NOT_TITLE = (
     r"(?!(?:[^\s/]+[ \t]+){0,2}[^\s/]+/)" + rf"{_TITLE_WORD})"
 )
 _FILE_EXT_BEFORE_PROSE = (
-    r"[^\s\\/\"'<>|;,\)\]\}\r\n]+\.[A-Za-z][A-Za-z0-9]{1,9},?[ \t]+"
-    rf"(?:[-—–](?=[ \t]|$)|{_PROSE_STOPWORDS}"
-    r"|(?:check|verify|see|open|run|use|switch|проверьте|откройте|используйте|смотрите)\b)"
+    r"[^\s\\/\"'<>|;,\)\]\}\r\n]+\.[A-Za-z][A-Za-z0-9]{1,9}"
+    rf"(?:,[ \t]+|[ \t]+(?:[-—–](?=[ \t]|$)|{_PROSE_STOPWORDS}"
+    r"|(?:check|verify|see|open|run|use|switch|проверьте|откройте|используйте|смотрите)\b))"
 )
 _FS_R2_TOK = r"[^\s\\/\"'<>|;,\(\)\[\]\{\}\r\n.]"
+_FS_R2_ATOM = rf"(?:{_FS_R2_TOK}|\.(?=\w))"
+_FS_R2_SEG = (
+    rf"{_FS_R2_ATOM}+(?:[ \t]+(?!{_PROSE_STOPWORDS})(?!{_ACRONYM_SLASH}){_FS_R2_ATOM}+){{0,4}}"
+)
+_FS_SENT_CONT = (
+    r"(?:is|was|are|were|has|have|had|does|did|can|may|not|and|or|in|on|at|to|for|from|with|by"
+    r"|failed|missing|denied|locked|corrupt|invalid|empty|exists|moved|deleted|opened|closed"
+    r"|не|и|в|на|с|по|из|к|от|для|при|или|но|был|была|было|были"
+    r"|отсутствует|недоступен|недоступна|недоступно|заблокирован|повреждён|поврежден"
+    r"|найден|удалён|удален|открыт|закрыт)\b"
+)
 _FS_CONFIRM_MULTI_OR_FILE = (
-    rf"(?=(?:{_FS_R2_TOK}+(?:[ \t]+(?!{_PROSE_STOPWORDS}){_FS_R2_TOK}+){{0,4}}"
-    r"\.[A-Za-z][A-Za-z0-9]{0,9}(?=$|[\s\"'.,;:!?)\]}])"
+    rf"(?=(?:{_FS_R2_SEG}(?:\.[A-Za-z][A-Za-z0-9]{{0,9}}(?=$|[\s\"'.,;:!?)\]}}])"
+    rf"|(?!(?:/{_FS_R2_ATOM}+)?/{_FS_R2_TOK}+[ \t]+(?!{_FS_SENT_CONT})"
+    r"(?-i:[a-z\u0430-\u044f\u0451]{3,})\b)"
+    rf"/{_FS_R2_ATOM}+)"
     rf"|{_FS_R2_TOK}*_{_FS_R2_TOK}+(?=$|[ \t]*(?:$|[,;:!?)\]\}}\r\n])"
-    r"|[ \t]+(?:and|or|is|was|in|for|with|to|и|или|в|на|с|для)\b)"
-    rf"|(?!(?:{_FS_R2_TOK}+/){{1,2}}{_FS_R2_TOK}+[ \t]+(?-i:[a-z\u0430-\u044f\u0451]{{3,}})\b)"
-    rf"{_FS_R2_TOK}+/{_FS_R2_TOK}+))"
+    r"|[ \t]+(?:and|or|is|was|in|for|with|to|и|или|в|на|с|для)\b)))"
 )
 _FS_LEAF_EOS = (
     rf"(?={_FS_R2_TOK}+(?:[ \t]*(?:$|[,;:!?)\]\}}\r\n\"'—–])"
@@ -100,7 +111,10 @@ _DIR_CONT_GUARD = (
     rf",?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})"
     rf"(?!{_ACRONYM_SLASH})"
 )
-_FS_CONT_GUARD = rf"{_DIR_CONT_GUARD}(?![—–](?=[ \t]|$))"
+_FS_CONT_GUARD = (
+    rf"[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})"
+    rf"(?!{_ACRONYM_SLASH})(?![-—–](?=[ \t]|$))"
+)
 _BS_DIR_SEG = rf"(?:{_DIR_UNIT}(?:{_DIR_CONT_GUARD}{_DIR_UNIT}){{0,12}}(?:\\\\|\\))"
 _FS_DIR_TAIL = (
     rf"(?:(?:{_FS_CONT_GUARD}(?!{_PROSE_STOPWORDS})(?!{_DATE_SLASH}){_DIR_UNIT}){{0,12}}"

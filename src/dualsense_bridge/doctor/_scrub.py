@@ -94,13 +94,16 @@ _DOT_MAC_RE = re.compile(
     rf"(?:(?<![0-9A-Fa-f.\\])|{_JSON_ESC_LB})"
     r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
+_URL_CRED_UNIT = (
+    r"""(?:\\"|"(?![ \t]*(?:[:,;=}\])][ \t]*(?:["'}\]\\]|[\s]|$)|[:=]|[\s]|$))"""
+    r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$)))"""
+)
+_URL_HTML_TAG = r"</?[A-Za-z][A-Za-z0-9]{0,15}/?>"
 _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
-    r"""((?:\\"|"(?![ \t]*(?:[:,;=}\])][ \t]*(?:["'}\]\\]|[\s]|$)|[:=]|[\s]|$))"""
-    r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))"""
-    r"""|<(?:[A-Za-z][A-Za-z0-9]{0,15}/>"""
-    r"""|(?P<_ht>[A-Za-z][A-Za-z0-9]{0,15})>[^<\s"'\\]{0,16}</(?P=_ht)>|(?!/))"""
-    r"""|[^\s/?#"}\]\\<]|\\(?!"))+)@"""
+    rf"""((?:{_URL_CRED_UNIT}|[^\s/?#"\}}\]\\<]|<(?!/|[A-Za-z])|\\(?!"))+"""
+    rf"""(?:{_URL_HTML_TAG}(?:{_URL_CRED_UNIT}|[^\s?#"\}}\]\\]|\\(?!"))*)?"""
+    rf"""|{_URL_HTML_TAG}(?:{_URL_CRED_UNIT}|[^\s?#"\}}\]\\]|\\(?!"))*)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
@@ -224,56 +227,10 @@ def _preceded_by_odd_bs(text: str, pos: int) -> bool:
     return bs % 2 == 1
 
 
-def _is_mid_hex_chain(text: str, pos: int) -> bool:
-    if pos < 2 or text[pos - 1] != ":":
-        return False
-    k = pos - 2
-    while k >= 0 and text[k] in _HEX_DIGITS:
-        k -= 1
-    hlen = (pos - 1) - (k + 1)
-    return 1 <= hlen <= 4 and (k < 0 or text[k] == ":")
-
-
-def _parse_ipv6_with_trim(addr_text: str, raw: str) -> tuple[ipaddress.IPv6Address | None, str]:
-    try:
-        return ipaddress.IPv6Address(addr_text), ""
-    except ValueError:
-        if raw.endswith(":") and not raw.endswith("::") and addr_text.endswith(":"):
-            try:
-                return ipaddress.IPv6Address(addr_text[:-1]), ":"
-            except ValueError:
-                return None, ""
-        return None, ""
-
-
 def _scrub_ipv6_repl(match: re.Match[str]) -> str:
-    raw, addr_text = match.group(0), match.group(1).split("%", 1)[0]
-    if _is_mid_hex_chain(match.string, match.start()):
-        return raw
-    pref = ""
-    if raw.startswith(":") and not raw.startswith("::"):
-        pref, raw, addr_text = ":", raw[1:], addr_text[1:]
-    elif _preceded_by_odd_bs(match.string, match.start()):
-        if raw[:3] in ("f::", "b::"):
-            pref, raw, addr_text = raw[0], raw[1:], addr_text[1:]
-        elif (
-            raw[:2] in ("f:", "b:")
-            and _parse_ipv6_with_trim(addr_text[2:], raw[2:])[0] is not None
-        ):
-            pref, raw, addr_text = raw[:2], raw[2:], addr_text[2:]
-    addr, suffix = _parse_ipv6_with_trim(addr_text, raw)
-    if addr is None and not pref and ":" in addr_text and not addr_text.startswith(":"):
-        col = addr_text.find(":")
-        addr, suffix = _parse_ipv6_with_trim(addr_text[col + 1 :], raw[col + 1 :])
-        if addr is not None:
-            pref, raw = raw[: col + 1], raw[col + 1 :]
-    if addr is None:
-        return pref + raw
-    if addr.is_loopback or addr.is_unspecified or (
-        addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
-    ):
-        return pref + raw
-    return f"{pref}<ip>{suffix}"
+    return _obf.scrub_ipv6_candidate(
+        match.group(0), match.group(1).split("%", 1)[0], match.string, match.start()
+    )
 
 
 def _scrub_private_ipv4_repl(match: re.Match[str]) -> str:
@@ -345,6 +302,8 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
         res := _split_url_creds_at(match, body[: em.start()], body[em.start() :])
     ) is not None:
         return res
+    if (hres := _ub.split_html_url_creds(match.group(1), body, match.group(0))) is not None:
+        return hres
     if ">" in body and _ub.is_angle_url_ctx(s, p):
         gt = body.find(">")
         if (res := _split_url_creds_at(match, body[:gt], body[gt:])) is not None:
@@ -515,11 +474,15 @@ def _scrub_quoted_key_raw_header(
     if (pm := _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 128])) is not None:
         return ws_end + pm.end(), text[val_start : ws_end + pm.end()]
     if text[ws_end] in "|>" and (
-        blk := _ys.scan_yaml_block(
+        bm := _ys.YAML_BLOCK_SCALAR_RE.match(text, ws_end)
+    ) is not None:
+        blk = _ys.scan_yaml_block(
             text, ws_end, p_ind=_ys.parent_indent(text, key_pos, val_start), close_cache=close_cache
         )
-    ) is not None:
-        return blk[0], text[val_start:ws_end] + blk[2] + "[REDACTED]"
+        return (
+            (blk[0], text[val_start:ws_end] + blk[2] + "[REDACTED]")
+            if blk is not None else (bm.end(), text[val_start : bm.end()])
+        )
     if _ys.is_yaml_dash_item(text, ws_end):
         ls = text.rfind("\n", 0, ws_end) + 1
         if ls > 0 and not text[ls:ws_end].strip() and (
@@ -551,7 +514,9 @@ def _scrub_quoted_key_raw_header(
 def _scrub_next_line_raw_header(
     text: str, start: int, in_q: str | None, close_cache: list[Any], *, key_pos: int = -1
 ) -> tuple[int, str]:
-    if (lead := _ys.skip_yaml_lead_lines(text, start, close_cache=close_cache)) is None:
+    if _ys.is_commented_line(text, key_pos) or (
+        lead := _ys.skip_yaml_lead_lines(text, start, close_cache=close_cache)
+    ) is None:
         return start, ""
     indent_s, nl_i = lead
     if text[nl_i] in "{[(":
@@ -581,9 +546,13 @@ def _scrub_unquoted_raw_header(
     ):
         q_pos = start + plen
         if text.startswith(('\\"', "\\'"), q_pos):
-            q_end, inner, w_open, w_close = _sv.scan_edq_val(text, q_pos, text[q_pos + 1])
+            q_end, inner, w_open, w_close = _sv.scan_edq_val(
+                text, q_pos, text[q_pos + 1], close_cache=close_cache
+            )
         elif plen > 0 or text[start] in ('"', "'"):
-            q_end, inner, w_open, w_close = _sv.scan_quoted_val(text, q_pos)
+            q_end, inner, w_open, w_close = _sv.scan_quoted_val(
+                text, q_pos, close_cache=close_cache
+            )
         else:
             q_end, inner, w_open, w_close = _sv.scan_wrapped_val(text, start)
         end_pos = _scan_raw_header_end(text, q_end, in_q)
@@ -598,11 +567,14 @@ def _scrub_unquoted_raw_header(
         end_pos, _ = scan_balanced_container(text, start, close_cache=close_cache)
         return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
     if start < n and text[start] in "|>" and (
-        blk := _ys.scan_yaml_block(
+        bm := _ys.YAML_BLOCK_SCALAR_RE.match(text, start)
+    ) is not None:
+        blk = _ys.scan_yaml_block(
             text, start, p_ind=_ys.parent_indent(text, key_pos, start), close_cache=close_cache
         )
-    ) is not None:
-        return blk[0], blk[2] + "[REDACTED]"
+        if blk is not None:
+            return blk[0], blk[2] + "[REDACTED]"
+        return bm.end(), text[start : bm.end()]
     if start < n and text[start] in "\r\n#":
         return _scrub_next_line_raw_header(text, start, in_q, close_cache, key_pos=key_pos)
     end_pos = _scan_raw_header_end(text, start, in_q)

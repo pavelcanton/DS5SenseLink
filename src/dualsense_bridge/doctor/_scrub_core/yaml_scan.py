@@ -47,6 +47,15 @@ def _yaml_child_key_name(text: str, start: int, end: int) -> str:
     return raw.strip().lower()
 
 
+def is_commented_line(text: str, key_pos: int) -> bool:
+    """True when key_pos sits on a '#' comment line."""
+    if key_pos < 0:
+        return False
+    ls = text.rfind("\n", 0, key_pos) + 1
+    i = _skip_ws(text, ls, key_pos)
+    return i < key_pos and text[i] == "#"
+
+
 def parent_indent(text: str, key_pos: int, val_start: int) -> int:
     """Compute indentation of the parent YAML key line (using key_pos when available)."""
     ref = key_pos if key_pos >= 0 else val_start
@@ -239,6 +248,7 @@ def scan_yaml_indented_map(
 
 
 __all__ = [
-    "YAML_BLOCK_SCALAR_RE", "YAML_CHILD_KV_RE", "is_yaml_dash_item", "parent_indent",
-    "scan_yaml_block", "scan_yaml_indented_map", "scan_yaml_list", "skip_yaml_lead_lines",
+    "YAML_BLOCK_SCALAR_RE", "YAML_CHILD_KV_RE", "is_commented_line", "is_yaml_dash_item",
+    "parent_indent", "scan_yaml_block", "scan_yaml_indented_map", "scan_yaml_list",
+    "skip_yaml_lead_lines",
 ]

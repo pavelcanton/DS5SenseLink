@@ -409,30 +409,64 @@ _HTML_ATTR_OPEN_RE = re.compile(
 )
 
 
+_RFC3986_SCHEME_CHARS: frozenset[str] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
+)
+
+
 def is_angle_url_ctx(text: str, pos: int) -> bool:
     """True only when pos immediately follows '<' or a same-line HTML open-tag attribute."""
     if pos <= 0:
         return False
     if text[pos - 1] == "<":
         return True
-    lo = max(0, pos - 160)
-    nl = text.rfind("\n", lo, pos)
-    ls = nl + 1 if nl != -1 else lo
-    seg = text[ls:pos]
-    return "<" in seg and _HTML_ATTR_OPEN_RE.search(seg) is not None
+    if text[pos - 1] != "=":
+        return False
+    lt = text.rfind("<", max(0, pos - 4096), pos)
+    if lt == -1 or "\n" in text[lt:pos]:
+        return False
+    return _HTML_ATTR_OPEN_RE.fullmatch(text, lt, pos) is not None
 
 
 def angle_url_gt_cut(text: str, val_start: int, raw: str) -> int | None:
     """Return index of closing '>' in raw when val_start sits inside an HTML/angle URL."""
     if ">" not in raw or (gt := raw.find(">")) <= 0 or "<" in raw[:gt]:
         return None
-    lo = max(0, val_start - 160)
-    if "://" not in text[lo:val_start]:
+    scan_lo = max(0, val_start - 4096)
+    tok_lo = max(
+        scan_lo,
+        text.rfind(" ", scan_lo, val_start) + 1,
+        text.rfind("\t", scan_lo, val_start) + 1,
+        text.rfind("\n", scan_lo, val_start) + 1,
+        text.rfind("\r", scan_lo, val_start) + 1,
+    )
+    if (url_s := text.rfind("://", tok_lo, val_start)) == -1:
         return None
-    url_s = text.rfind("://", lo, val_start)
-    while url_s > lo and text[url_s - 1].isalnum():
+    while url_s > tok_lo and text[url_s - 1] in _RFC3986_SCHEME_CHARS:
         url_s -= 1
     return gt if is_angle_url_ctx(text, url_s) else None
 
 
-__all__ = ["STRICT_HOST_RE", "angle_url_gt_cut", "find_wrapped_url_close", "is_angle_url_ctx"]
+def split_html_url_creds(scheme: str, body: str, full: str) -> str | None:
+    """Resolve closing-tag host false positives and path '/@mention' inside HTML-tagged creds."""
+    if "<" not in body:
+        return None
+    lt = body.find("<")
+    if lt > 0 and body[lt : lt + 2] == "</" and STRICT_HOST_RE.fullmatch(body[:lt]) is not None:
+        return full
+    if "@" not in body or "/" not in body:
+        return None
+    pos = body.find("@")
+    while pos != -1:
+        after = body[pos + 1 :]
+        host = after.partition("/")[0]
+        if "/" in after and STRICT_HOST_RE.fullmatch(host) is not None:
+            return f"{scheme}<redacted>@{after}@"
+        pos = body.find("@", pos + 1)
+    return None
+
+
+__all__ = [
+    "STRICT_HOST_RE", "angle_url_gt_cut", "find_wrapped_url_close",
+    "is_angle_url_ctx", "split_html_url_creds",
+]

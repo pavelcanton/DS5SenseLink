@@ -847,7 +847,9 @@ def _scan_next_line_val(
     text: str, val_start: int, quoted_only: bool, kq: str | None,
     close_cache: list[Any] | None, *, key_pos: int = -1,
 ) -> tuple[int, str, str, str] | None:
-    if (lead := _ys.skip_yaml_lead_lines(text, val_start, close_cache=close_cache)) is None:
+    if _ys.is_commented_line(text, key_pos) or (
+        lead := _ys.skip_yaml_lead_lines(text, val_start, close_cache=close_cache)
+    ) is None:
         return None
     indent_s, nl_i = lead
     eq = kq[1] if kq in ('\\"', "\\'") else ""
@@ -867,12 +869,14 @@ def _scan_next_line_val(
     return (sub[0], sub[1], text[val_start:nl_i] + sub[2], sub[3]) if sub is not None else None
 
 
-def _scan_py_str_val(text: str, val_start: int, plen: int) -> tuple[int, str, str, str]:
+def _scan_py_str_val(
+    text: str, val_start: int, plen: int, close_cache: list[Any] | None = None
+) -> tuple[int, str, str, str]:
     q_pos = val_start + plen
     if text.startswith(('\\"', "\\'"), q_pos):
-        ep, inner, wo, wc = _sv.scan_edq_val(text, q_pos, text[q_pos + 1])
+        ep, inner, wo, wc = _sv.scan_edq_val(text, q_pos, text[q_pos + 1], close_cache=close_cache)
     else:
-        ep, inner, wo, wc = _sv.scan_quoted_val(text, q_pos)
+        ep, inner, wo, wc = _sv.scan_quoted_val(text, q_pos, close_cache=close_cache)
     return ep, inner, text[val_start:q_pos] + wo, wc
 
 
@@ -914,6 +918,8 @@ def _scan_crossed_nl_yaml(
     text: str, val_start: int, quoted_only: bool,
     key_pos: int, close_cache: list[Any] | None,
 ) -> tuple[bool, tuple[int, str, str, str] | None]:
+    if _ys.is_commented_line(text, key_pos):
+        return False, None
     ls = text.rfind("\n", 0, val_start) + 1
     if text[ls:val_start].strip(" \t"):
         return False, None
@@ -926,9 +932,7 @@ def _scan_crossed_nl_yaml(
     if _ys.YAML_CHILD_KV_RE.match(text, val_start) is not None:
         p_ind = _ys.parent_indent(text, key_pos, max(0, ls - 1))
         if val_start - ls > p_ind:
-            if quoted_only:
-                return True, None
-            return True, _ys.scan_yaml_indented_map(
+            return True, None if quoted_only else _ys.scan_yaml_indented_map(
                 text, val_start, val_start, p_ind, close_cache=close_cache
             )
     return False, None
@@ -947,13 +951,13 @@ def scan_prefix_value(
             return yres
     if text.startswith(('\\"', "\\'"), val_start) or (val_start < n and text[val_start] in "\"'"):
         res = (
-            _sv.scan_edq_val(text, val_start, text[val_start + 1])
+            _sv.scan_edq_val(text, val_start, text[val_start + 1], close_cache=close_cache)
             if text.startswith(('\\"', "\\'"), val_start)
-            else _sv.scan_quoted_val(text, val_start)
+            else _sv.scan_quoted_val(text, val_start, close_cache=close_cache)
         )
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if (plen := _sv.match_py_str_prefix(text, val_start)) > 0:
-        res = _scan_py_str_val(text, val_start, plen)
+        res = _scan_py_str_val(text, val_start, plen, close_cache=close_cache)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if val_start < n and text[val_start] in _sv.WRAP_VAL_CLOSE:
         return _sv.scan_wrapped_val(text, val_start)
@@ -965,8 +969,8 @@ def scan_prefix_value(
             and (kq in ("'", "\\'") or (kq in ('"', '\\"') and text[val_start] in "{["))
         ) else ""
         return ep, text[val_start:ep], wrap, wrap
-    if not quoted_only and val_start < n and text[val_start] in "|>" and (
-        _ys.YAML_BLOCK_SCALAR_RE.match(text, val_start) is not None
+    if not quoted_only and not _ys.is_commented_line(text, key_pos) and val_start < n and (
+        text[val_start] in "|>" and _ys.YAML_BLOCK_SCALAR_RE.match(text, val_start) is not None
     ):
         return _ys.scan_yaml_block(
             text, val_start, p_ind=_ys.parent_indent(text, key_pos, val_start),
@@ -975,9 +979,7 @@ def scan_prefix_value(
     if val_start < n and (
         text[val_start] in "\r\n" or (not quoted_only and text[val_start] == "#")
     ):
-        return _scan_next_line_val(
-            text, val_start, quoted_only, kq, close_cache, key_pos=key_pos
-        )
+        return _scan_next_line_val(text, val_start, quoted_only, kq, close_cache, key_pos=key_pos)
     return None if quoted_only else _scan_uq_val(text, val_start, kq, crossed_nl)
 
 

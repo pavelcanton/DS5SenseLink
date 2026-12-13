@@ -19,13 +19,18 @@ _KV_AFTER_ESC_RE = re.compile(
 _ONLY_CLOSERS_EOL_RE = re.compile(r"""[ \t]*[}\])]*[ \t]*(?:$|[\r\n])""")
 _EDQ_NEXT_JSON_RE = re.compile(r"""^[ \t]*(?:,[ \t]*\\"(?![\\])|[}\]][ \t]*")""")
 _EDQ_CLOSERS_EOL_RE = re.compile(r"""[ \t]*[}\])]*[ \t]*"?[ \t]*(?:$|[\r\n])""")
-_ML_TS_LOG_RE = re.compile(r"[ \t]*(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})")
+_ML_LOG_ENTRY_RE = re.compile(
+    r"[ \t]*(?:\[?(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})"
+    r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)"
+    r"(?:[ \t]+\[|:[A-Za-z_][\w.-]+:|[ \t]+[A-Za-z_][\w.-]+\.[A-Za-z_][\w.-]*:"
+    r"|[ \t]+[A-Za-z_][\w.-]*=))"
+)
 _ML_LOG_ONLY_RE = re.compile(
-    r"[ \t]*(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2}"
+    r"[ \t]*(?:\[?(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})"
     r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|]))"
 )
 _ML_OPT_LOG_PREF = (
-    r"[ \t]*(?:(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})[^\r\n]{0,32}?"
+    r"[ \t]*(?:\[?(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})[^\r\n]{0,32}?"
     r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)[\s:\[\]|]+)?"
 )
 _ML_KEY_PAT = r"\w[\w./-]{0,48}(?:[ \t]+\w[\w./-]{0,32})?[ \t]*[:=][ \t]*(?:[bBrRuUfF]{1,2})?"
@@ -90,7 +95,9 @@ def _is_esq_inner_apos(text: str, pos: int, start: int, lim: int, last_esq: int)
     return _ESQ_OUTER_DELIM_RE.match(text[pos + 1 : min(lim, pos + 80)]) is None
 
 
-def scan_edq_val(text: str, start: int, q: str = '"') -> tuple[int, str, str, str]:
+def scan_edq_val(
+    text: str, start: int, q: str = '"', *, close_cache: list[Any] | None = None
+) -> tuple[int, str, str, str]:
     """Scan escaped-quoted (\\\" or \\') values with triple-quote, PEM & mod-4 parity."""
     tok = f"\\{q}"
     if text.startswith(tok * 3, start):
@@ -119,7 +126,7 @@ def scan_edq_val(text: str, start: int, q: str = '"') -> tuple[int, str, str, st
                     cand = i + 1
         bs, i = 0, i + 1
     if cand == -1 and i < n and text[i] in "\r\n" and (
-        ml_end := _scan_ml_val_end(text, start, i, q, edq=True)
+        ml_end := _scan_ml_val_end(text, start, i, q, edq=True, close_cache=close_cache)
     ) != -1:
         has_cl = ml_end >= start + 4 and text[ml_end - 2 : ml_end] == tok
         return ml_end, text[start + 2 : (ml_end - 2 if has_cl else ml_end)], tok, tok
@@ -212,69 +219,136 @@ def _rewind_unclosed_ml(last_eol: int, first_log_eol: int, first_blank_eol: int)
     return last_eol
 
 
-def _scan_ml_val_end(text: str, start: int, nl_pos: int, q: str, *, edq: bool = False) -> int:
+def _ml_cache_hit(close_cache: list[Any] | None, slot: int, nl_pos: int) -> bool:
+    if close_cache is None or len(close_cache) <= slot or close_cache[slot] is None:
+        return False
+    c_start, c_end = close_cache[slot]
+    return bool(c_start <= nl_pos < c_end)
+
+
+def _ml_cache_set(close_cache: list[Any] | None, slot: int, nl_pos: int, last_nt: int) -> None:
+    if close_cache is None or last_nt <= nl_pos:
+        return
+    if len(close_cache) <= slot:
+        close_cache.extend([None] * (slot + 1 - len(close_cache)))
+    close_cache[slot] = (nl_pos, last_nt)
+
+
+def _is_line_opening_kv(text: str, line_s: int, tok_s: int, after_pos: int, eol: int) -> bool:
+    if tok_s <= line_s or after_pos >= eol:
+        return False
+    qch = text[after_pos - 1]
+    if text[after_pos] in _OPEN_QUOTE_STOP_CHARS and not text.startswith(qch * 2, after_pos):
+        return False
+    p = tok_s
+    if p - line_s >= 2 and text[p - 2 : p].lower() in _PY_PREFIX_SET:
+        p -= 2
+    elif p - line_s >= 1 and text[p - 1].lower() in _PY_PREFIX_SET:
+        p -= 1
+    return _BEFORE_KV_ASSIGN_RE.search(text[max(line_s, p - 72) : p]) is not None
+
+
+def _is_block_new_kv(text: str, pos: int, j: int) -> bool:
+    p = j
+    if p - pos >= 2 and text[p - 2 : p].lower() in _PY_PREFIX_SET:
+        p -= 2
+    elif p - pos >= 1 and text[p - 1].lower() in _PY_PREFIX_SET:
+        p -= 1
+    return p > pos and _BEFORE_KV_ASSIGN_RE.search(text[max(pos, p - 72) : p]) is not None
+
+
+def _ml_update_nonlog(
+    text: str, line_s: int, eol: int, last_eol: int,
+    *, is_pem: bool, blank_streak: int, first_blank_eol: int, all_tok: bool, last_nt: int,
+) -> tuple[bool, int, int, bool, int]:
+    seg = text[line_s:eol].strip()
+    if not seg:
+        blank_streak += 1
+        first_blank_eol = last_eol if (not is_pem and first_blank_eol == -1) else first_blank_eol
+        return (not is_pem and blank_streak > 4), blank_streak, first_blank_eol, all_tok, last_nt
+    if not is_pem and (
+        " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
+    ):
+        return False, 0, first_blank_eol, False, line_s
+    return False, 0, first_blank_eol, all_tok, last_nt
+
+
+def _ml_hard_break(
+    text: str, j: int, sk: re.Pattern[str], sv: re.Pattern[str], *, is_pem: bool, lg: bool
+) -> bool:
+    return bool(
+        sk.match(text, j)
+        or sv.match(text, j)
+        or (is_pem and lg and _ML_LOG_ENTRY_RE.match(text, j))
+    )
+
+
+def _scan_ml_val_end(
+    text: str, start: int, nl_pos: int, q: str,
+    *, edq: bool = False, close_cache: list[Any] | None = None,
+) -> int:
     is_pem = _starts_pem_armor(text, start, nl_pos, edq=edq)
-    same_q_key, same_q_kv = _ML_SAME_Q_KEY_RES[(q, edq)], _ML_SAME_Q_KV_RES[(q, edq)]
+    slot = 7 + 2 * int(q == "'") + int(edq)
+    if not is_pem and _ml_cache_hit(close_cache, slot, nl_pos):
+        return -1
+    sk, sv = _ML_SAME_Q_KEY_RES[(q, edq)], _ML_SAME_Q_KV_RES[(q, edq)]
     all_tok, lim, j, last_eol = True, len(text), nl_pos, nl_pos
     first_log_eol, first_blank_eol, log_streak, blank_streak = -1, -1, 0, 0
-    while j < lim:
-        j += 2 if text.startswith("\r\n", j) else 1
-        if j >= lim:
+    last_nt, saw_log_q, broke = -1, False, False
+    while (j := j + (2 if text.startswith("\r\n", j) else 1)) < lim:
+        lg = _ML_LOG_ONLY_RE.match(text, j) is not None
+        if _ml_hard_break(text, j, sk, sv, is_pem=is_pem, lg=lg):
             break
-        is_log = _ML_LOG_ONLY_RE.match(text, j) is not None
-        if same_q_key.match(text, j) or same_q_kv.match(text, j):
-            break
-        if is_log and ((is_pem and _ML_TS_LOG_RE.match(text, j) is not None) or log_streak > 4):
+        if lg and log_streak > 4:
+            broke = True
             break
         line_s = j
-        j, cnt, first_q, bare_dq = _scan_ml_line_quotes(
-            text, line_s, lim, q, edq=edq, is_pem=is_pem
-        )
+        j, cnt, fq, bare_dq = _scan_ml_line_quotes(text, line_s, lim, q, edq=edq, is_pem=is_pem)
         if bare_dq != -1:
             return bare_dq
-        if (
-            cnt > 0 and not (is_log and log_streak >= 1)
-            and _is_ml_closing_quote(text, line_s, j, cnt, first_q, edq=edq, is_log=is_log)
+        if cnt % 2 == 1 and _is_line_opening_kv(text, line_s, fq - int(edq), fq + 1, j):
+            break
+        saw_log_q = saw_log_q or (cnt > 0 and lg)
+        if cnt > 0 and not (lg and log_streak >= 1) and _is_ml_closing_quote(
+            text, line_s, j, cnt, fq, edq=edq, is_log=lg
         ):
-            return first_q + 1
-        if is_log:
+            return fq + 1
+        if lg:
             first_log_eol = last_eol if first_log_eol == -1 else first_log_eol
-            log_streak, all_tok, last_eol = log_streak + 1, False, j
+            log_streak, all_tok, last_nt, last_eol = log_streak + 1, False, line_s, j
             continue
-        log_streak, seg = 0, text[line_s:j].strip()
-        if not seg:
-            blank_streak += 1
-            if not is_pem and first_blank_eol == -1:
-                first_blank_eol = last_eol
-            if not is_pem and blank_streak > 4:
-                break
-        else:
-            blank_streak = 0
-            if not is_pem and (
-                " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
-            ):
-                all_tok = False
-        last_eol = j
+        stop_b, blank_streak, first_blank_eol, all_tok, last_nt = _ml_update_nonlog(
+            text, line_s, j, last_eol, is_pem=is_pem, blank_streak=blank_streak,
+            first_blank_eol=first_blank_eol, all_tok=all_tok, last_nt=last_nt,
+        )
+        log_streak, last_eol = 0, j
+        if stop_b:
+            broke = True
+            break
     last_eol = _rewind_unclosed_ml(last_eol, first_log_eol, -1 if is_pem else first_blank_eol)
-    return last_eol if (last_eol > nl_pos and (is_pem or all_tok)) else -1
+    if last_eol > nl_pos and (is_pem or all_tok):
+        return last_eol
+    if not is_pem and not broke and not saw_log_q:
+        _ml_cache_set(close_cache, slot, nl_pos, last_nt)
+    return -1
 
 
 def _scan_block_delim_end(
     text: str, body_s: int, tok: str, lim: int, *, check_bs: bool = False
 ) -> tuple[int, bool]:
-    """Line-by-line O(N) block delimiter finder that NEVER crosses timestamped log headers."""
+    """Line-by-line O(N) block delimiter finder that NEVER crosses log entry or KV headers."""
     pos, last_eol, first_log_eol = body_s, body_s, -1
     seen_body, is_pem, tlen = False, False, len(tok)
     while pos < lim:
         nl, cr = text.find("\n", pos, lim), text.find("\r", pos, lim)
         eol = min(lim, nl if nl != -1 else lim, cr if cr != -1 else lim)
-        if pos > body_s and _ML_TS_LOG_RE.match(text, pos) is not None:
+        if pos > body_s and _ML_LOG_ENTRY_RE.match(text, pos) is not None:
             return (first_log_eol if first_log_eol != -1 else last_eol), False
         cur = pos
         while (j := text.find(tok, cur, eol)) != -1:
-            if (
-                pos > body_s and 0 < j - pos <= 128
-                and _ML_BLOCK_NEW_KV_RE.match(text[pos:j])
+            if pos > body_s and (
+                _is_block_new_kv(text, pos, j)
+                or (0 < j - pos <= 128 and _ML_BLOCK_NEW_KV_RE.match(text[pos:j]))
             ):
                 return (first_log_eol if first_log_eol != -1 else last_eol), False
             if not check_bs:
@@ -356,7 +430,9 @@ def _scan_triple_quoted_val(text: str, start: int, tok: str) -> tuple[int, str, 
     )
 
 
-def scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
+def scan_quoted_val(
+    text: str, start: int, *, close_cache: list[Any] | None = None
+) -> tuple[int, str, str, str]:
     """Scan single-, double-, or triple-quoted KV/header values with multiline recovery."""
     q = text[start]
     if text.startswith(q * 3, start):
@@ -379,7 +455,7 @@ def scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
                 cand = i + 1
         bs, i = 0, i + 1
     if cand == -1 and i < n and text[i] in ("\r", "\n"):
-        ml_end = _scan_ml_val_end(text, start, i, q, edq=False)
+        ml_end = _scan_ml_val_end(text, start, i, q, edq=False, close_cache=close_cache)
         if ml_end != -1:
             in_end = ml_end - 1 if (ml_end > start + 1 and text[ml_end - 1] == q) else ml_end
             return ml_end, text[start + 1 : in_end], q, q
@@ -456,8 +532,8 @@ def _unesc_key_match(m: re.Match[str]) -> str:
     return chr(int(m.group(4), 8) & 0xFF) if m.group(4) is not None else _KEY_ESC_MAP[m.group(5)]
 
 
-def _decode_quoted_key(raw_body: str) -> str:
-    dec = raw_body
+def _decode_quoted_key(raw_body: str, *, unescape_sq: bool = False) -> str:
+    dec = raw_body.replace("''", "'") if (unescape_sq and "''" in raw_body) else raw_body
     for _ in range(3):
         if "\\" not in dec or (nxt := _KEY_ESC_RE.sub(_unesc_key_match, dec)) == dec:
             break
@@ -466,7 +542,8 @@ def _decode_quoted_key(raw_body: str) -> str:
 
 
 def _find_unesc_quote(
-    text: str, pos: int, limit: int, q: str, *, edq: bool, stop_nl: bool
+    text: str, pos: int, limit: int, q: str,
+    *, edq: bool, stop_nl: bool, allow_doubled: bool = False,
 ) -> tuple[int, int]:
     if stop_nl:
         nl, cr = text.find("\n", pos, limit), text.find("\r", pos, limit)
@@ -480,6 +557,9 @@ def _find_unesc_quote(
         while k >= 0 and text[k] == "\\":
             bs, k = bs + 1, k - 1
         if (bs % 4 == 1) if edq else (bs % 2 == 0):
+            if allow_doubled and bs == 0 and j > pos and j + 1 < limit and text[j + 1] == q:
+                cur = j + 2
+                continue
             return j, limit
         cur = j + 1
     return -1, limit
@@ -590,13 +670,16 @@ def _scrub_quoted_key_pass(
         if not _is_valid_key_open_quote(text, q1 - 1 if edq else q1, q):
             i = q1 + 1
             continue
-        q2, stop = _find_unesc_quote(text, q1 + 1, min(n, q1 + 1028), q, edq=edq, stop_nl=True)
+        q2, stop = _find_unesc_quote(
+            text, q1 + 1, min(n, q1 + 1028), q, edq=edq, stop_nl=True,
+            allow_doubled=(q == "'" and not edq),
+        )
         if q2 == -1:
             i = (stop + 1) if (stop < n and text[stop] in ("\r", "\n")) else max(q1 + 1, stop)
             continue
         sm = _match_qkey_sep(text, q2, n)
         raw_body = text[q1 + 1 : (q2 - 1 if edq else q2)] if sm is not None else ""
-        dec = _decode_quoted_key(raw_body) if raw_body else ""
+        dec = _decode_quoted_key(raw_body, unescape_sq=(q == "'" and not edq)) if raw_body else ""
         if sm is None or not dec or not _key_matches_policy(
             dec, sm.group(1), is_secret=is_secret, is_mac=is_mac, is_sn=is_sn
         ):
