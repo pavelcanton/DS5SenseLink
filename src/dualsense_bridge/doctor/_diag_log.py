@@ -324,7 +324,7 @@ _HOOKS_INSTALLED: bool = False
 
 
 def _split_lf_lines(text: str) -> list[str]:
-    norm = text.replace("\r\n", "\n").replace("\r", " ")
+    norm = text.replace("\r\n", "\n")
     parts = norm.split("\n")
     if parts and parts[-1] == "":
         parts.pop()

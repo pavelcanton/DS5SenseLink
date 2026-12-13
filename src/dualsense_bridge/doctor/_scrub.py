@@ -20,14 +20,15 @@ from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _IPV6_BODY
 from ._scrub_obf import scan_balanced_container as _scan_balanced_container
 from ._scrub_obf import strip_ansi_and_ctrl as _strip_obf_text
 
+_WIN_SYS_ROOTS = r"(?:Device|SystemRoot|Users|Windows|ProgramData|Program Files(?: \(x86\))?)"
 _QUOTED_PATH_PREFIX = (
     r"(?:\\\\\\\\[?.]\\\\(?:UNC\\\\[^\\\r\n\"'\s]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
     r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\"'\s]+\\\\)?"
     r"|\\\\\?\?\\\\(?:UNC\\\\[^\\\r\n\"'\s]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
     r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\"'\s]+\\\\)?"
-    r"|\\\\(?:Device|SystemRoot|Users)\\\\"
+    rf"|\\\\{_WIN_SYS_ROOTS}\\\\"
     r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\"'\s]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
-    r"|\\\\[^\\\r\n\"'\s]+\\|(?:\\/|/\\)[^\\/\r\n\"'\s]+[\\/]|\\(?:Device|SystemRoot|Users|\?\?)\\"
+    rf"|\\\\[^\\\r\n\"'\s]+\\|(?:\\/|/\\)[^\\/\r\n\"'\s]+[\\/]|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
     r"|[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\"'\s]+(?:\\\\|[\\/]))"
     r"|file://|//[^/\r\n\"'\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]"
     r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))"
@@ -47,7 +48,7 @@ _QUOTED_PATH_SQ_RE = re.compile(
 )
 _NEXT_PATH_OR_FLAG = (
     r"(?:[A-Za-z]:(?:\\\\|[\\/])|\\\\|(?:\\/|/\\)[^\\/\r\n\s]+[\\/]"
-    r"|\\\\(?:Device|SystemRoot|Users)\\\\|\\(?:Device|SystemRoot|Users|\?\?)\\"
+    rf"|\\\\{_WIN_SYS_ROOTS}\\\\|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
     r"|file://|//[^/\r\n\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
 )
 _PROSE_STOPWORDS = r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when)\b"
@@ -69,11 +70,11 @@ _PATH_PII_RE = re.compile(
     r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\s\"',;:|<>?*]+\\\\)?"
     r"|\\\\\?\?\\\\(?:UNC\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
     r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\s\"',;:|<>?*]+\\\\)?"
-    r"|\\\\(?:Device|SystemRoot|Users)\\\\|\\\\\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\"
+    rf"|\\\\{_WIN_SYS_ROOTS}\\\\|\\\\\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\"
     r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
     r"|\\\\[^\\\r\n\s\"',;:|<>?*]+\\|(?:\\/|/\\)[^\\/\r\n\s\"',;:|<>?*]+[\\/]"
     r"|\\\?\?\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
-    r"|\\(?:Device|SystemRoot|Users)\\|file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
+    rf"|\\{_WIN_SYS_ROOTS}\\|file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
     r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
     r"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/|(?<![A-Za-z0-9_])/(?:Users|home)/"
     r"|(?<![A-Za-z0-9_])/mnt/[a-z]/|(?<![A-Za-z0-9_~])~(?:\\\\|[\\/])"
@@ -90,9 +91,16 @@ _ENV_PII_RE = re.compile(rf"%(?:{_ENV_VAR_PAT})%", re.IGNORECASE)
 _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
 )
+_MAC_KEY_PAT = r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*?(?<![Hh])mac(?:[\s_-]?addr(?:ess)?)?"
 _COMPACT_MAC_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:[A-Za-z0-9_-]*?)(?<![Hh])mac(?:[\s_-]?address)?["']?\s*[:=#]\s*"""
-    r"""['"]?(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})['"]?(?![0-9A-Fa-f])""",
+    rf"""(?P<pref>(?P<kq>\\?"|'|){_MAC_KEY_PAT}(?P=kq)\s*[:=#]\s*)(?P<vq>\\"|["']|)"""
+    r"""(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})"""
+    r"""(?P=vq)(?![0-9A-Fa-f])""",
+    re.IGNORECASE,
+)
+_MAC_CONTAINER_PREFIX_RE = re.compile(
+    rf"""(?:(?P<kq>\\?"|'){_MAC_KEY_PAT}(?P=kq)\s*[:=#]\s*"""
+    rf"""|{_MAC_KEY_PAT}(?!["']|\\")[ \t]*[:=#][ \t]*)(?=[{{(\[])""",
     re.IGNORECASE,
 )
 _INLINE_MAC_RE = re.compile(
@@ -168,10 +176,11 @@ _WASAPI_ENDPOINT_RE = re.compile(
     r"\{[0-9.]+\}\.\{[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}",
     re.IGNORECASE,
 )
-_IPV6_ZONE = r"(?:%[A-Za-z0-9_~-]+(?:\.[A-Za-z0-9_~-]+)*)?"
+_IPV6_ZONE = r"(?:%[A-Za-z0-9_~-]++(?:\.[A-Za-z0-9_~-]++)*+)?"
 _IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
 _IPV6_CANDIDATE_RE = re.compile(
-    rf"(?<![0-9A-Fa-f:])({_IPV6_BODY}{_IPV6_ZONE})(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])"
+    rf"(?<![0-9A-Fa-f:])({_IPV6_BODY}(?:%[A-Za-z0-9_~-]++(?:\.[A-Za-z0-9_~-]++)*+"
+    r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _PRIVATE_IPV4_RE = re.compile(
     r"(?<![A-Za-z0-9_.])((?:\d{1,3}\.){3}\d{1,3})(:(\d{1,5})(?![0-9]))?(?![A-Za-z0-9]|\.\d)"
@@ -667,6 +676,7 @@ _EMAIL_PII_RE = re.compile(
 _ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _MULTI_US_RE = re.compile(r"_+")
+_KEY_CTRL_WS_RE = re.compile(r"[\t\r\n]+")
 _SLASH_SPACE_RE = re.compile(r"\s*([/\\])\s*")
 _MASKED_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:\*\*:\*\*:\*\*$")
 
@@ -707,6 +717,13 @@ def _scrub_paths_and_hw(cleaned: str) -> str:
     return cleaned
 
 
+def _scrub_compact_mac_repl(match: re.Match[str]) -> str:
+    if match.group("kq"):
+        vq = match.group("vq")
+        return f"{match.group('pref')}{vq}<mac>{vq}"
+    return "<mac>"
+
+
 def _scrub_secrets_and_net(cleaned: str) -> str:
     if " " in cleaned or "\t" in cleaned:
         cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
@@ -714,7 +731,10 @@ def _scrub_secrets_and_net(cleaned: str) -> str:
         cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
         cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=False)
-        cleaned = _COMPACT_MAC_RE.sub("<mac>", cleaned)
+        if "mac" in cleaned.lower():
+            if any(ch in cleaned for ch in "{[("):
+                cleaned = _scrub_prefix_values(cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=True)
+            cleaned = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, cleaned)
     if ":" in cleaned:
         if "[" in cleaned:
             cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
@@ -749,7 +769,7 @@ def mask_mac_address(mac: str) -> str:
 @functools.lru_cache(maxsize=512)
 def _normalize_policy_key(key: str) -> str:
     if not (key.isascii() and key.isprintable()):
-        key = _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", key))
+        key = _KEY_CTRL_WS_RE.sub("", _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", key)))
     norm = _ACRONYM_RE.sub(r"\1_\2", key.strip())
     norm = _SLASH_SPACE_RE.sub(r"\1", _CAMEL_RE.sub(r"\1_\2", norm))
     return _MULTI_US_RE.sub("_", norm.lower().translate(_KEY_SEP_TRANS)).strip("_")

@@ -1811,6 +1811,188 @@ def test_p41b_r12_bug_055_crash_record_vbreak_and_log_tail_bare_cr(tmp_path: pat
     assert "synth_http_cr_tok_999" not in "\n".join(tail), f"Leaked via bare CR: {tail!r}"
 
 
+# ---------------------------------------------------------------------------
+# Round 13 regressions: bare CR 0x0d everywhere, tab/nl/cr policy keys,
+# tight KV containers & 4-bs/sys paths in URLs, min_left clamping on right
+# helpers & two-cut/quoted/delimited KV, JSON-safe & container MACs + IPv6
+# zone backtracking, and O(N) closers / URL / MAC ReDoS elimination
+# ---------------------------------------------------------------------------
+def test_p41b_r13_sec_003_url_kv_containers_wrapped_secrets_sys_paths_and_cr() -> None:
+    u = "https://example.com/p?a=1\x1b[0m"
+    cases = [
+        # 1. Tight KV containers & container-wrapped secrets after URL query/frag
+        (u + 'ssh_private_key={"pem": "synth_pem_999"}', ("synth_pem_999",)),
+        (u + "ssh_private_key={'pem': 'synth_pem_999'}", ("synth_pem_999",)),
+        (u + 'api_key=["synth_arr_1", "synth_arr_2"]', ("synth_arr_1", "synth_arr_2")),
+        (u + "password=('a', 'synth_tup_2')", ("synth_tup_2",)),
+        (u + "'api_key':{'k': 'synth_sq_kv_999'}", ("synth_sq_kv_999",)),
+        (u + '\\"api_key\\":{\\"k\\":\\"synth_edq_kv_999\\"}', ("synth_edq_kv_999",)),
+        (u + "[Bearer synth_brk_jwt_999]", ("synth_brk_jwt_999",)),
+        (u + "{'api_key': 'synth_wrap_999'}", ("synth_wrap_999",)),
+        (u + "mac_addr: aabbccddeeff", ("aabbccddeeff",)),
+        ('GET /dl?a=1\x1b[0mssh_private_key={"pem": "synth_rel_pem_999"}', ("synth_rel_pem_999",)),
+        # 2. Four-backslash Win32 extended paths & single-backslash system paths
+        (u + "\\\\\\\\?\\\\UNC\\\\srv\\\\Alice Private\\\\f.txt", ("Alice", "Private")),
+        (u + "\\Program Files\\Alice Private\\f.txt", ("Alice", "Private")),
+        (u + "\\ProgramData\\Alice Private\\secret.txt", ("Alice", "Private")),
+        (u + "\\Windows\\Temp\\alice_secret.log", ("alice_secret",)),
+        # 3. Bare CR inside URL userinfo, query, and fragment
+        ("https://alice:synth_cr_pw_999\r@example.com/p", ("synth_cr_pw_999",)),
+        ("https://example.com/p\r#synth_cr_f_999", ("synth_cr_f_999",)),
+        ("https://example.com/p?a=1\r&sig=synth_cr_q_999", ("synth_cr_q_999",)),
+    ]
+    for raw, bads in cases:
+        out = _fs_primitives.scrub_url_secrets(raw, max_len=500)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in url out {out!r} from {raw!r}"
+
+
+def test_p41b_r13_sec_004_min_left_right_clamping_bare_cr_kv_and_sys_paths() -> None:
+    cases = [
+        # 1. Multi-cut IPv4 and file:// scheme min_left clamping
+        ("err\x1b[0m1\u200b0.0.0.1", ("0.0.0.1", "10.0.0.1")),
+        ("code200\x1b[0m1\u200b0.0.0.42", ("0.0.0.42", "10.0.0.42")),
+        ("err\x1b[0m10\u200b0.64.1.2", ("0.64.1.2",)),
+        ("err\x1b[0m1\u200b1.2.3.4", ("1.2.3.4",)),
+        ("192.168.1.50\x1b[0mfi\u200ble://srv/Alice Private/secret.txt", ("192.168.1.50", "Alice")),
+        # 2. Bare CR in Bearer, URL userinfo, Cookie, KV
+        ("Bearer\rsynth_cr_jwt_999", ("synth_cr_jwt_999",)),
+        ("https://alice:synth_cr_pw\r@example.com/api", ("synth_cr_pw",)),
+        ("Cookie: a=1\r; session_id=synth_cr_ck_999", ("synth_cr_ck_999",)),
+        ("api_key=\rsynth_cr_kv_999", ("synth_cr_kv_999",)),
+        # 3. Two-cut colon KV, quoted-key spaced KV, pipe/quote/query/angle KV
+        ("api_key:\x1b[31m192.168.1.50\x1b[0m_tail_secret_999", ("_tail_secret_999",)),
+        ('"api_key": tok_part1\x1b[31m192.168.1.50_tail_secret_999', ("_tail_secret_999",)),
+        ("'token': tok_part1\x1b[31m192.168.1.50_tail_secret_999", ("_tail_secret_999",)),
+        ("foo?api_key=tok1\x1b[31m192.168.1.50_tail_secret_999", ("_tail_secret_999",)),
+        ("<api_key=tok1\x1b[31m192.168.1.50_tail_secret_999>", ("_tail_secret_999",)),
+        ("ok|api_key: tok1\x1b[31m192.168.1.50_pipe_sp_999", ("_pipe_sp_999",)),
+        ('"api_key: tok1\x1b[31m192.168.1.50_dq_sp_999"', ("_dq_sp_999",)),
+        ("'api_key: tok1\x1b[31m192.168.1.50_sq_sp_999'", ("_sq_sp_999",)),
+        # 4. Single-backslash Windows system paths
+        ("err\x1b[31m\\ProgramData\\Alice Private\\cfg.ini", ("Alice", "Private")),
+        ("err\x1b[31m\\Windows\\Temp\\alice_secret.log", ("alice_secret",)),
+    ]
+    for raw, bads in cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+    # CRLF line breaks preserved cleanly
+    assert _scrub.scrub_pii_text("line1\r\nline2") == "line1\r\nline2"
+
+
+def test_p41b_r13_sec_005_json_safe_macs_container_macs_and_ipv6_zone_colon() -> None:
+    # 1. Single & double JSON MAC keys stay valid JSON and redact MACs
+    for raw_j, bad in (
+        ('{"btMac": "aabbccddeeff", "ok": true}', "aabbccddeeff"),
+        ('{"mac_address": "AA:BB:CC:DD:EE:FF", "ok": true}', "DD:EE:FF"),
+        ('{"bt_mac": ["aabbccddeeff", "112233445566"], "ok": true}', "aabbccddeeff"),
+        ('{"bt_mac": {"addr": "aabbccddeeff"}, "ok": true}', "aabbccddeeff"),
+    ):
+        j_out = _scrub.scrub_pii_text(raw_j)
+        parsed = json.loads(j_out)
+        assert parsed["ok"] is True and bad not in j_out
+
+    outer = json.dumps(
+        {"msg": json.dumps({"bt_mac": "aabbccddeeff", "mac_addr": "112233445566"}), "ok": 1}
+    )
+    outer_out = _scrub.scrub_pii_text(outer)
+    assert "aabbccddeeff" not in outer_out and "112233445566" not in outer_out
+    assert json.loads(json.loads(outer_out)["msg"])["bt_mac"]
+
+    # 2. Free-text mac_addr, btMacAddr, and unquoted MAC containers
+    for raw, bad in (
+        ("mac_addr=aabbccddeeff mac-addr: 112233445566 btMacAddr=deadbeefcafe", "aabbccddeeff"),
+        ("mac_addr=aabbccddeeff mac-addr: 112233445566 btMacAddr=deadbeefcafe", "112233445566"),
+        ("mac_addr=aabbccddeeff mac-addr: 112233445566 btMacAddr=deadbeefcafe", "deadbeefcafe"),
+        ("bt_mac=['aabbccddeeff', '112233445566']", "aabbccddeeff"),
+    ):
+        assert bad not in _scrub.scrub_pii_text(raw)
+
+    # 3. IPv6 zone-ID followed by colon MUST NOT backtrack into zone name
+    out_z1 = _scrub.scrub_pii_text("Peer fe80::1%corp_vpn_99: refused")
+    out_z2 = _scrub.scrub_pii_text("Peer fe80::1%eth0: refused")
+    assert "corp_vpn" not in out_z1 and "_99" not in out_z1 and out_z1 == "Peer <ip>: refused"
+    assert "eth0" not in out_z2 and "h0" not in out_z2 and out_z2 == "Peer <ip>: refused"
+
+
+def test_p41b_r13_sec_006_control_whitespace_policy_keys() -> None:
+    payload = {
+        "api\tkey": "tab_k_999",
+        "private\nkey": "nl_pk_999",
+        "ssh_private\rkey": "cr_pk_999",
+        "pass\nword": "nl_pw_999",
+        "user\tname": "tab_u_999",
+        "user\rname": "cr_u_999",
+        "host\rname": "cr_h_999",
+        "host\tname": "tab_h_999",
+        "endpoint\tid": "tab_ep_999",
+        "instance\nid": "nl_inst_999",
+        "install\tdir": "tab_dir_999",
+        "mac\taddress": "aabbccddeeff",
+        "mac\raddr": "112233445566",
+    }
+    bads = tuple(payload.values())
+    d_diag = json.dumps(_scrub.scrub_diag_value(payload), allow_nan=False)
+    for bad in bads:
+        assert bad not in d_diag, f"{bad!r} leaked in scrub_diag_value"
+
+    rep = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3241,
+        items=(DiagnosticItem(code="K13", title="T", level="ok", summary="S", details=payload),),
+    )
+    bundle = report_export.build_doctor_export_bundle(
+        rep, app_version="0.8.2", os_build=22631, device_meta=payload
+    )
+    d_json, md = json.dumps(bundle["json"], allow_nan=False), str(bundle["markdown"])
+    for bad in bads:
+        assert bad not in d_json and bad not in md, f"{bad!r} leaked in export"
+
+
+def test_p41b_r13_bug_055_bare_cr_crash_msg_thread_log_tail_and_md(tmp_path: pathlib.Path) -> None:
+    msg = (
+        "Bearer" + chr(13) + "synth_cr_msg_999 Cookie: a=1" + chr(13)
+        + "; sid=synth_cr_ck_999 https://alice:synth_cr_u_999" + chr(13) + "@host/p"
+    )
+    thr = "thr" + chr(13) + "Bearer" + chr(13) + "synth_cr_thr_999"
+    try:
+        raise RuntimeError(msg)
+    except RuntimeError as exc:
+        rec = _diag_log.build_crash_record(type(exc), exc, exc.__traceback__, thread_name=thr)
+    dumped = json.dumps(rec, allow_nan=False)
+    for bad in ("synth_cr_msg_999", "synth_cr_ck_999", "synth_cr_u_999", "synth_cr_thr_999"):
+        assert bad not in dumped, f"{bad!r} leaked in crash record: {dumped!r}"
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "bridge.log").write_bytes(
+        b"2026 WARN: https://alice:synth_tail_cr_pw_999\r@example.com/p\n"
+    )
+    tail = _diag_log.read_bounded_log_tail(data_dir=tmp_path, max_lines=50)
+    assert "synth_tail_cr_pw_999" not in "\n".join(tail), f"Leaked in tail: {tail!r}"
+
+
+def test_p41b_r13_perf_002_linear_compact_mac_url_and_alternating_closers() -> None:
+    t0 = time.perf_counter()
+    out_mac = _scrub.scrub_pii_text(("-a" * 8000) + "mac=0000000000000")
+    out_mac2 = _scrub.scrub_pii_text(("-a" * 6000) + ":")
+    t_mac = time.perf_counter() - t0
+    assert t_mac < 0.25 and out_mac and out_mac2
+
+    t1 = time.perf_counter()
+    _fs_primitives.scrub_url_secrets("a" * 32000, max_len=33000)
+    t_url = time.perf_counter() - t1
+    assert t_url < 0.15
+
+    t2 = time.perf_counter()
+    raw_alt = "https://example.com/p?k=sec" + (")]" * 24000)
+    out_alt = _fs_primitives.scrub_url_secrets(raw_alt, max_len=50000)
+    t_alt = time.perf_counter() - t2
+    assert t_alt < 0.15 and "sec" not in out_alt
+
+
+
 
 
 

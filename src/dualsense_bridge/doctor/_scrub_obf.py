@@ -15,9 +15,12 @@ _ANSI_ESC_RE = re.compile(_ANSI_ESC_PAT)
 _ZW_BIDI_PAT = r"[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
 _ZW_BIDI_RE = re.compile(_ZW_BIDI_PAT + "+")
 _ESCAPE_OR_ZW_RE = re.compile(rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT})+")
-_CTRL_SPACE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]+")
+_CTRL_SPACE_RE = re.compile(
+    r"(?:[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]|\r(?!\n))+"
+)
 _OBF_STRIP_RE = re.compile(
-    rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT}|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff])+"
+    rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT}"
+    r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]|\r(?!\n))+"
 )
 _LINE_BREAK_CTRL_RE = re.compile(r"[\x85\u2028\u2029]")
 _ASCII_WS_RE = re.compile(r"[ \t\r\n]")
@@ -35,12 +38,14 @@ _KNOWN_SCHEME_PREFIX_RE = re.compile(
     r"|mysql|mongodb|amqps?|socks5?|smb|rdp)://",
     re.IGNORECASE,
 )
+_SYS_WIN_ROOT = r"(?:Device|SystemRoot|Users|Windows|ProgramData|Program Files(?: \(x86\))?)"
 _CUT_PATH_START_RE = re.compile(
-    r"^'?(?:[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
+    rf"^'?(?:[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
     r"|/(?:Users|home|mnt/[a-z])/"
     r"|~[\\/]"
-    r"|\\\\(?:[?.]\\|Device\\|SystemRoot\\|Users\\|[^\\\r\n\s\"',;:|<>?*]+\\)"
-    r"|\\(?:Device|SystemRoot|Users|\?\?)\\"
+    rf"|\\\\\\\\(?:[?.]\\\\|{_SYS_WIN_ROOT}\\\\|[^\\\r\n\s\"',;:|<>?*]+\\\\)"
+    rf"|\\\\(?:[?.]\\|{_SYS_WIN_ROOT}\\|\?\?\\|[^\\\r\n\s\"',;:|<>?*]+\\)"
+    rf"|\\(?:{_SYS_WIN_ROOT}|\?\?)\\"
     r"|%[A-Za-z_][A-Za-z0-9_()]*%[\\/])",
     re.IGNORECASE,
 )
@@ -50,11 +55,11 @@ _KV_KEY_WORD = (
     r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*"
     r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
 )
-_ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|[A-Za-z0-9_-]*mac(?:[\s_-]?address)?)"
+_ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|[A-Za-z0-9_-]*mac(?:[\s_-]?addr(?:ess)?)?)"
 _CUT_SECRET_START_RE = re.compile(
-    rf"^(?:Bearer[ \t]"
+    rf"^(?:[{{(\[]?(?:Bearer[ \t]"
     rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?\s*[:=]"
-    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?\s*[:=#]"
+    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?\s*[:=#])"
     r"|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,}"
     r"|(?:BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?|USB|HID)[\\#]"
     r"|(?:https?|ftp|sftp|ws|wss|file|ssh|ldaps?|smtp|imap|pop3|redis|postgres(?:ql)?"
@@ -62,16 +67,21 @@ _CUT_SECRET_START_RE = re.compile(
     re.IGNORECASE,
 )
 _CUT_URL_HEADER_BREAK_RE = re.compile(
-    rf"^(?:Bearer[ \t]"
+    rf"^[{{(\[]?(?:Bearer[ \t]"
     rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?[ \t]*[:=]"
-    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?[ \t]*[:=#](?:[ \t]|[\"']|\\\"))",
+    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?[ \t]*[:=#](?:[ \t]|[\"']|\\\"|[{{(\[]))",
     re.IGNORECASE,
 )
 _ACTIVE_KV_TIGHT_RE = re.compile(
-    rf"""^{_KV_KEY_WORD}[ \t]*[:=#][ \t]*[^"',;)\s&}}]+$""", re.IGNORECASE
+    rf"""^(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]*[^"',;)\s&}}]+$""", re.IGNORECASE
 )
 _ACTIVE_KV_BEFORE_VAL_RE = re.compile(
-    rf"""(?:^|[\s,;&({{\[]){_KV_KEY_WORD}[ \t]*[:=#][ \t]+$""", re.IGNORECASE
+    rf"""(?:^|[\s,;&({{\[|"'?<])(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]+$""",
+    re.IGNORECASE,
+)
+_CUT_KV_COLON_END_RE = re.compile(
+    rf"""(?:^|[\s,;&({{\[|"'?<])(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]*$""",
+    re.IGNORECASE,
 )
 _CUT_BEARER_END_RE = re.compile(r"(?<![A-Za-z0-9_])Bearer$", re.IGNORECASE)
 _CUT_ANY_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]{0,20})://")
@@ -94,9 +104,9 @@ _URL_SCHEME_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]{0,20}://")
 _RIGHT_WORD_RE = re.compile(r"^[A-Za-z0-9_]{1,24}")
 
 
-def _hex_run_len(text: str, pos: int, step: int) -> int:
+def _hex_run_len(text: str, pos: int, step: int, min_left: int = 0) -> int:
     cnt, n = 0, len(text)
-    while 0 <= pos < n and text[pos] in _HEX_CHARS and cnt < 5:
+    while min_left <= pos < n and text[pos] in _HEX_CHARS and cnt < 5:
         cnt += 1
         pos += step
     return cnt
@@ -110,7 +120,9 @@ def _is_valid_ipv6_str(cand: str) -> bool:
         return False
 
 
-def _right_unc_slash_glued(s: str, c: int, prev_ch: str, right: str) -> bool:
+def _right_unc_slash_glued(
+    s: str, c: int, prev_ch: str, right: str, min_left: int = 0
+) -> bool:
     m = _CUT_UNC_SLASH_RE.match(right)
     if m is None:
         return False
@@ -119,12 +131,12 @@ def _right_unc_slash_glued(s: str, c: int, prev_ch: str, right: str) -> bool:
     if "@" in m.group(1):
         return False
     j = c - 2
-    while j >= 0 and (s[j].isalnum() or s[j] in ("+", ".", "-")) and (c - j) <= 24:
+    while j >= min_left and (s[j].isalnum() or s[j] in ("+", ".", "-")) and (c - j) <= 24:
         j -= 1
     return s[j + 1 : c - 1].lower() not in _KNOWN_URL_SCHEMES
 
 
-def _right_ipv4_glued(s: str, c: int, right: str) -> bool:
+def _right_ipv4_glued(s: str, c: int, right: str, min_left: int = 0) -> bool:
     m = _CUT_IPV4_START_RE.match(right)
     if m is None:
         return False
@@ -133,10 +145,10 @@ def _right_ipv4_glued(s: str, c: int, right: str) -> bool:
     except ValueError:
         return False
     j = c - 1
-    while j >= 0 and s[j].isdigit() and (c - j) <= 4:
+    while j >= min_left and s[j].isdigit() and (c - j) <= 4:
         j -= 1
     left_digs = s[j + 1 : c]
-    before = s[j] if j >= 0 else ""
+    before = s[j] if j >= min_left else ""
     return (
         not left_digs
         or before.isalpha()
@@ -145,24 +157,28 @@ def _right_ipv4_glued(s: str, c: int, right: str) -> bool:
     )
 
 
-def _right_scheme_glued(s: str, c: int, prev_ch: str, right: str) -> bool:
+def _right_scheme_glued(
+    s: str, c: int, prev_ch: str, right: str, min_left: int = 0
+) -> bool:
     sm = _CUT_ANY_SCHEME_RE.match(right)
     if sm is None or not (prev_ch.isalnum() or prev_ch in ("+", ".", "-")):
         return False
     j = c - 1
-    while j >= 0 and (s[j].isalnum() or s[j] in ("+", ".", "-")) and (c - j) <= 24:
+    while j >= min_left and (s[j].isalnum() or s[j] in ("+", ".", "-")) and (c - j) <= 24:
         j -= 1
     first_ch = s[j + 1] if j + 1 < c else ""
     return (c - 1 - j) + len(sm.group(1)) > 21 or not first_ch.isalpha()
 
 
-def _right_ipv6_glued(s: str, c: int, prev_ch: str, right: str) -> bool:
+def _right_ipv6_glued(
+    s: str, c: int, prev_ch: str, right: str, min_left: int = 0
+) -> bool:
     v6m = _CUT_IPV6_START_RE.match(right)
     if v6m is None or not _is_valid_ipv6_str(v6m.group(1)):
         return False
     if prev_ch == ":":
-        return c < 2 or (s[c - 2] not in _HEX_CHARS and s[c - 2] != ":")
-    l_hex, r_hex = _hex_run_len(s, c - 1, -1), _hex_run_len(s, c, 1)
+        return c - min_left < 2 or (s[c - 2] not in _HEX_CHARS and s[c - 2] != ":")
+    l_hex, r_hex = _hex_run_len(s, c - 1, -1, min_left), _hex_run_len(s, c, 1)
     return l_hex == 0 or l_hex + r_hex > 4
 
 
@@ -173,6 +189,7 @@ def _cut_needs_right_space(
     active_lows: tuple[str, ...],
     *,
     cut_set: frozenset[int] = frozenset(),
+    min_left: int = 0,
 ) -> bool:
     if not (prev_ch.isalnum() or prev_ch in ("_", "-", ".", ":", "~")):
         return False
@@ -182,11 +199,15 @@ def _cut_needs_right_space(
     if not right.isalnum():
         if _CUT_PATH_START_RE.match(right) or _CUT_SECRET_START_RE.match(right):
             return True
-        if _right_unc_slash_glued(s, c, prev_ch, right) or _right_ipv4_glued(s, c, right):
+        if _right_unc_slash_glued(s, c, prev_ch, right, min_left) or _right_ipv4_glued(
+            s, c, right, min_left
+        ):
             return True
         if prev_ch not in (":", "-") and _CUT_MAC_START_RE.match(right):
             return True
-        if _right_scheme_glued(s, c, prev_ch, right) or _right_ipv6_glued(s, c, prev_ch, right):
+        if _right_scheme_glued(s, c, prev_ch, right, min_left) or _right_ipv6_glued(
+            s, c, prev_ch, right, min_left
+        ):
             return True
     return bool(active_lows and any(right.lower().startswith(tok) for tok in active_lows))
 
@@ -221,7 +242,9 @@ def _left_ipv4_glued(s: str, c: int, left: str, next_ch: str) -> bool:
     return next_ch.isalpha() or next_ch == "_"
 
 
-def _left_ipv6_glued(s: str, c: int, left: str, next_ch: str) -> bool:
+def _left_ipv6_glued(
+    s: str, c: int, left: str, next_ch: str, min_left: int = 0
+) -> bool:
     if ":" not in left:
         return False
     v6m = _CUT_IPV6_END_RE.search(left)
@@ -237,7 +260,7 @@ def _left_ipv6_glued(s: str, c: int, left: str, next_ch: str) -> bool:
         return c + 1 < len(s) and s[c + 1] in _HEX_CHARS
     if not next_ch.isalnum():
         return False
-    l_hex, r_hex = _hex_run_len(s, c - 1, -1), _hex_run_len(s, c, 1)
+    l_hex, r_hex = _hex_run_len(s, c - 1, -1, min_left), _hex_run_len(s, c, 1)
     return next_ch not in _HEX_CHARS or l_hex + r_hex > 4
 
 
@@ -267,7 +290,7 @@ def _cut_needs_left_space(
             next_ch.isalnum() or (next_ch == "." and c + 1 < len(s) and s[c + 1] in _HEX_CHARS)
         ):
             return True
-        if _left_ipv6_glued(s, c, left, next_ch):
+        if _left_ipv6_glued(s, c, left, next_ch, min_left):
             return True
         if next_ch == "-" and _CUT_GH_TOK_END_RE.search(left):
             return True
@@ -365,7 +388,7 @@ def _tokenize_obf(text: str) -> tuple[list[str], list[int]]:
         span = m.group(0)
         if _LINE_BREAK_CTRL_RE.search(span) is not None:
             kinds.append(2)
-        elif "\x0b" in span or "\x0c" in span:
+        elif "\x0b" in span or "\x0c" in span or "\r" in span:
             kinds.append(1)
         else:
             kinds.append(0)
@@ -471,17 +494,17 @@ def _should_split_cut(
             _CUT_ANY_SCHEME_RE.match(right)
             or _CUT_URL_HEADER_BREAK_RE.match(right)
             or _CUT_PATH_START_RE.match(right)
-            or _right_unc_slash_glued(s, c, prev_ch, right)
+            or _right_unc_slash_glued(s, c, prev_ch, right, min_left)
         )
     if in_secret_tok:
         return bool(
             _CUT_ANY_SCHEME_RE.match(right)
             or _CUT_SECRET_START_RE.match(right)
             or _CUT_PATH_START_RE.match(right)
-            or _right_unc_slash_glued(s, c, prev_ch, right)
+            or _right_unc_slash_glued(s, c, prev_ch, right, min_left)
         )
     return _cut_needs_right_space(
-        s, c, prev_ch, active_lows, cut_set=cut_set
+        s, c, prev_ch, active_lows, cut_set=cut_set, min_left=min_left
     ) or _cut_needs_left_space(s, c, next_ch, active_lows, min_left=min_left)
 
 
@@ -489,6 +512,7 @@ def _advance_tok_scan(
     s: str, scan_i: int, target: int, state: tuple[int, int, bool, bool, bool, bool], min_left: int
 ) -> tuple[int, int, bool, bool, bool, bool]:
     tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv = state
+    n_s = len(s)
     while scan_i < target:
         ch = s[scan_i]
         if ch in (" ", "\t", "\r", "\n"):
@@ -499,7 +523,9 @@ def _advance_tok_scan(
             spaced_kv = _tok_is_spaced_kv_prefix(s, tok_start, min_left)
             scan_i += 1
             continue
-        if ch in "(,;{[&\"'|":
+        if ch in "(,;{[&|?<" or (
+            ch in ('"', "'") and (scan_i + 1 >= n_s or s[scan_i + 1] not in ":=#")
+        ):
             seg_start = scan_i + 1
         if ch == "/" and scan_i >= tok_start + 2 and s[scan_i - 2 : scan_i + 1] == "://":
             has_scheme, in_ui = True, True
@@ -550,10 +576,10 @@ def prepare_url_obf_text(text: str) -> str:
         is_breakout = not right.isalnum() and bool(
             _KNOWN_SCHEME_PREFIX_RE.match(right)
             or (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
-            or _right_scheme_glued(collapsed, c, prev_ch, right)
+            or _right_scheme_glued(collapsed, c, prev_ch, right, pos)
             or _CUT_URL_HEADER_BREAK_RE.match(right)
             or _CUT_PATH_START_RE.match(right)
-            or _right_unc_slash_glued(collapsed, c, prev_ch, right)
+            or _right_unc_slash_glued(collapsed, c, prev_ch, right, pos)
         )
         if is_breakout:
             out.append(collapsed[pos:c])
@@ -603,11 +629,16 @@ def strip_ansi_and_ctrl(
             cut_set=cut_set,
             min_left=pos,
         ):
-            was_bearer = _CUT_BEARER_END_RE.search(collapsed[max(pos, c - 16) : c]) is not None
+            left_win = collapsed[max(pos, c - 64) : c]
+            was_bearer = _CUT_BEARER_END_RE.search(left_win) is not None
+            was_kv = (
+                collapsed[c] not in ('"', "'")
+                and _CUT_KV_COLON_END_RE.search(left_win) is not None
+            )
             out.append(collapsed[pos:c])
             out.append(" ")
             pos = c
-            state = (c, c, False, False, was_bearer, False)
+            state = (c, c, False, False, was_bearer, was_kv)
     if not out:
         return collapsed
     out.append(collapsed[pos:])

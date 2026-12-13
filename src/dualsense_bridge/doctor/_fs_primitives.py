@@ -53,7 +53,7 @@ _WIN_PATH_RE = re.compile(
     r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
 _URL_SECRET_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://)"
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,20}://)"
     r"((?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])[^\s\"<>]*)"
 )
 _BARE_QUERY_RE = re.compile(
@@ -389,6 +389,28 @@ def scrub_windows_paths(text: str, *, max_len: int = 280) -> str:
     return cleaned
 
 
+def _trailing_closer_start(rest: str, end: int) -> int:
+    pos, step = end, 64
+    while pos > 0:
+        lo = max(0, pos - step)
+        trimmed = len(rest[lo:pos].rstrip(")]"))
+        if trimmed > 0:
+            return lo + trimmed
+        pos = lo
+        step = min(step * 2, 4096)
+    return 0
+
+
+def _unbalanced_closer_cut(run: str, ch: str, excess: int) -> int:
+    cnt = run.count(ch)
+    if cnt <= excess:
+        return 0
+    if excess <= 0:
+        return run.rfind(ch) + 1
+    keep = cnt - excess
+    return sum(map(len, run.split(ch, keep)[:keep])) + keep
+
+
 def _trim_unbalanced_url_closers(rest: str, *, sq_wrapped: bool = False) -> tuple[str, str]:
     open_p, close_p = rest.count("("), rest.count(")")
     open_b, close_b = rest.count("["), rest.count("]")
@@ -396,19 +418,19 @@ def _trim_unbalanced_url_closers(rest: str, *, sq_wrapped: bool = False) -> tupl
     end = len(rest)
     while end > 0:
         ch = rest[end - 1]
-        if ch == ")" and close_p > open_p:
-            run = end - len(rest[:end].rstrip(")"))
-            take = min(run, close_p - open_p)
-            close_p -= take
-            suf.append(")" * take)
-            end -= take
-            continue
-        if ch == "]" and close_b > open_b:
-            run = end - len(rest[:end].rstrip("]"))
-            take = min(run, close_b - open_b)
-            close_b -= take
-            suf.append("]" * take)
-            end -= take
+        if (ch == ")" and close_p > open_p) or (ch == "]" and close_b > open_b):
+            run = rest[_trailing_closer_start(rest, end) : end]
+            cut = max(
+                _unbalanced_closer_cut(run, ")", close_p - open_p),
+                _unbalanced_closer_cut(run, "]", close_b - open_b),
+            )
+            stripped = run[cut:]
+            if not stripped:
+                break
+            close_p -= stripped.count(")")
+            close_b -= stripped.count("]")
+            suf.append(stripped)
+            end -= len(stripped)
             continue
         if sq_wrapped and ch == "'":
             sq_wrapped = False
@@ -501,7 +523,7 @@ def scrub_url_secrets(
 ) -> str:
     """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
     marked = prepare_url_obf_text(text)
-    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, marked)
+    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, marked) if "://" in marked else marked
     scrubbed = _BARE_QUERY_RE.sub("", _REL_PATH_QUERY_RE.sub(r"\1", scrubbed))
     scrubbed = _strip_ansi_and_ctrl(scrubbed, url_mode=False)
     scrubbed = _BARE_QUERY_RE.sub("", _REL_PATH_QUERY_RE.sub(r"\1", scrubbed))
@@ -587,7 +609,11 @@ def stage_artifact_commit_atomic(
         _replace_with_retry(tmp_dest, dest)
     except BaseException:
         with contextlib.suppress(OSError):
-            if tmp_dest.exists():
+            if (
+                tmp_dest.exists()
+                and not is_sym(tmp_dest)
+                and not _has_symlink_or_junction_ancestor(tmp_dest)
+            ):
                 _make_writable(tmp_dest)
                 tmp_dest.unlink()
         if manifest_committed:
