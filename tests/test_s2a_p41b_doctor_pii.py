@@ -1491,6 +1491,193 @@ def test_p41b_r10_sec_006_acronyms_allcaps_leaf_sn_and_mac_key_parity() -> None:
         assert bad not in md, f"{bad!r} leaked in export Markdown"
 
 
+# ---------------------------------------------------------------------------
+# Round 11 regressions: two-phase URL cut preservation, spaced/delimited KV &
+# double-glue Bearer, multi-URL & query vbreaks + prose preservation, unified
+# JSON/double-JSON/dict containers, raw_k MAC parity, and log-tail split('\n')
+# ---------------------------------------------------------------------------
+def test_p41b_r11_sec_003_url_cut_preservation_query_vbreaks_multi_url_and_prose() -> None:
+    # 1. Pre-query / pre-fragment ANSI-glued secrets & post-query spaced paths/serials
+    url_cases = [
+        ("https://example.com/p\x1b[0m192.168.1.50?x=1", ("192.168.1.50", "x=1")),
+        ("https://example.com/p\x1b[0mghp_AbCdEfGhIjKlMnOpQrSt?x=1", ("AbCdEfGhIjKl",)),
+        ("https://example.com/p\x1b[0mAA:BB:CC:DD:EE:FF#frag", ("DD:EE:FF", "frag")),
+        ("https://example.com/p\x1b[0msn=f123456789abcdef#frag", ("f123456789abcdef",)),
+        ("https://example.com/p\x1b[0mBTHENUM\\DEV_aabbccddeeff?x=1", ("aabbccddeeff",)),
+        ("https://example.com/p\x1b[0m/Users/alice/secret.txt?x=1", ("alice", "secret.txt")),
+        ("https://example.com/p?a=1\x1b[0ms/n: synth_serial_999", ("synth_serial_999",)),
+        ("https://example.com/p?a=1\x1b[0m/Users/Alice Smith/My Secrets/p.txt", ("Alice", "Smith")),
+        ("https://example.com/p?a=1\x1b[0mD:/Alice Private/My Secrets/p.txt", ("Alice", "Private")),
+        ("https://example.com/p?a=1\x1b[0m~/Alice Private/My Secrets/p.txt", ("Alice", "Private")),
+        (
+            "https://example.com/p?a=1\x1b[0m//fileserver/Alice Private/p.txt",
+            ("fileserver", "Private"),
+        ),
+        # 2. Vertical breaks right before secret-named URL query params
+        (
+            "https://example.com/p?\x0btoken=s1&sig=leaked_sig_999#frag_999",
+            ("leaked_sig_999", "frag_999"),
+        ),
+        (
+            "https://example.com/p?a=1&\x0bsecret=synth_s1&other=synth_other_999#frag_other_999",
+            ("synth_other_999", "frag_other_999"),
+        ),
+        ("https://example.com/p?\x0capi_key=k1&tail=synth_ff_999", ("synth_ff_999",)),
+        ("https://example.com/p?\u2028token=k1&tail=synth_ls_999", ("synth_ls_999",)),
+    ]
+    for raw, bads in url_cases:
+        out = _fs_primitives.scrub_url_secrets(raw, max_len=500)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in url out {out!r} from {raw!r}"
+
+    # 3. Multi-URL / redirect URL with vertical-break userinfo in 2nd URL (scrub_pii_text)
+    for raw, bad in (
+        ("https://a.ex/path\x00https://u:synth_pw_111\x0b@host.example/p", "synth_pw_111"),
+        ("https://a.ex/path\x1b[0mhttps://u:synth_pw_222\x0b@host.example/p", "synth_pw_222"),
+        ("https://a.ex/redirect/https://u:synth_pw_333\x0b@host.example/p", "synth_pw_333"),
+        ("https://a.ex/p?next=https://u:synth_pw_444\x0b@host.example/p", "synth_pw_444"),
+    ):
+        out = _scrub.scrub_pii_text(raw)
+        assert bad not in out, f"{bad!r} leaked in {out!r}"
+
+    # 4. User-facing prose on line after URL vertical break MUST be preserved
+    assert "Error? Retry connection" in _fs_primitives.scrub_url_secrets(
+        "https://example.com/p?a=1\u2028Error? Retry connection"
+    )
+    assert "Retry? Yes" in _fs_primitives.scrub_url_secrets(
+        "https://example.com/p?a=1\x85Retry? Yes"
+    )
+    assert "/api/v1/status ok" in _fs_primitives.scrub_url_secrets(
+        "https://example.com/p?a=1\u2028/api/v1/status ok"
+    )
+
+
+def test_p41b_r11_sec_004_url_mode_false_double_bearer_spaced_kv_and_paths() -> None:
+    cases = [
+        # 1. scrub_pii_text (url_mode=False) MUST split glued PII after ?/# in URLs
+        ("https://example.com/p?a=1\x1b[0mghp_AbCdEfGhIjKlMnOpQrStUvWxYz", ("AbCdEfGhIjKl",)),
+        ("https://example.com/p?a=1\x1b[0msk-proj-synthkey9876543210", ("synthkey9876543210",)),
+        ("https://example.com/p?a=1\x1b[0msn=f123456789abcdef", ("f123456789abcdef",)),
+        ("https://example.com/p?a=1\x1b[0m192.168.1.50", ("192.168.1.50",)),
+        ("https://example.com/p?a=1\x1b[0m2001:db8::1", ("2001:db8::1",)),
+        ("https://example.com/p?a=1\x1b[0m/Users/alice/secret.txt", ("alice", "secret.txt")),
+        ("https://example.com/p?a=1\x1b[0mBTHENUM\\DEV_aabbccddeeff", ("aabbccddeeff",)),
+        ("https://example.com/p?a=1\x1b[0mAA:BB:CC:DD:EE:FF", ("DD:EE:FF",)),
+        ("https://example.com/p#frag\x1b[0m192.168.1.50", ("192.168.1.50",)),
+        # 2. Double-glued Bearer & base64 +/ after Bearer\x00
+        ("err\x1b[31mBearer\x00synth_jwt_999", ("synth_jwt_999",)),
+        ("got\x00Bearer\x00synth_jwt_888", ("synth_jwt_888",)),
+        ("err\x1b[31mBearer\u200bsynth_jwt_777", ("synth_jwt_777",)),
+        ("Bearer\x00+synth_plus_tok_999", ("synth_plus_tok_999",)),
+        ("Bearer\x00/synth_slash_tok_999", ("synth_slash_tok_999",)),
+        # 3. Mid-secret ANSI/IPv4 inside spaced/delimited KV & Bearer\x00
+        ("Bearer\x00tok_part1\x1b[31m192.168.1.50_tail_secret_999", ("_tail_secret_999",)),
+        ("api_key: tok_part1\x1b[31m192.168.1.50_tail_secret_999", ("_tail_secret_999",)),
+        ("password: pw1\x1b[31m192.168.1.50_my_secret_pw", ("_my_secret_pw",)),
+        ("s/n: f1234\x1b[31m192.168.1.50_serial999", ("_serial999",)),
+        ("token = tok1\x1b[31m192.168.1.50_secret_tail", ("_secret_tail",)),
+        ("(api_key=tok1\x1b[31m192.168.1.50_tail_secret_999)", ("_tail_secret_999",)),
+        ("ok=1,api_key=tok1\x1b[31m192.168.1.50_tail_secret_999", ("_tail_secret_999",)),
+        # 4. Spaced filesystem paths glued after Bearer / KV tokens
+        ("Bearer tok1\x1b[0mD:\\Alice Private\\secret.txt", ("Alice", "Private")),
+        ("api_key=tok1\x1b[0mD:\\Alice Private\\secret.txt", ("Alice", "Private")),
+        ("Bearer tok1\x1b[0m/Users/Alice Smith/secret.txt", ("Alice", "Smith")),
+        ("api_key=tok1\x1b[0m/Users/Alice Smith/My Secrets/p.txt", ("Alice", "Smith")),
+    ]
+    for raw, bads in cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+
+
+def test_p41b_r11_sec_005_json_kv_containers_double_json_pydict_and_url_quotes() -> None:
+    # 1. Single-layer JSON object/array KV & numeric secret values remain valid JSON
+    for raw_j, bad in (
+        ('{"ssh_private_key": {"pem": "miie_super_secret_key"}, "status": "ok"}', "miie_super"),
+        ('{"api_key": ["synth_arr_key_999", "synth_arr_2"], "status": "ok"}', "synth_arr_key_999"),
+        ('{"password": {"raw": "synth_obj_pw"}, "status": "ok"}', "synth_obj_pw"),
+        ('{"secret": [\n  "synth_ml_sec_999"\n], "ok": true}', "synth_ml_sec_999"),
+        ('{"Authorization": 987654321, "status": "ok"}', "987654321"),
+        ('{\n  "Authorization":\n    12345,\n  "status": "ok"\n}', "12345"),
+    ):
+        j_out = _scrub.scrub_pii_text(raw_j)
+        parsed = json.loads(j_out)
+        assert bad not in j_out, f"{bad!r} leaked in {j_out!r}"
+        assert parsed.get("status") == "ok" or parsed.get("ok") is True
+
+    # 2. Double-serialized JSON logs with array/object headers & KV stay valid outer + inner JSON
+    for inner_obj, bad in (
+        ({"Authorization": ["synth_edq_auth_999"], "status": "ok"}, "synth_edq_auth_999"),
+        ({"Cookie": {"sid": "synth_edq_ck_999"}, "status": "ok"}, "synth_edq_ck_999"),
+        ({"api_key": ["synth_edq_kv_999"], "status": "ok"}, "synth_edq_kv_999"),
+    ):
+        outer_raw = json.dumps({"msg": json.dumps(inner_obj), "keep": 1})
+        outer_out = _scrub.scrub_pii_text(outer_raw)
+        outer_parsed = json.loads(outer_out)
+        assert outer_parsed["keep"] == 1
+        inner_parsed = json.loads(outer_parsed["msg"])
+        assert inner_parsed["status"] == "ok"
+        assert bad not in outer_out
+
+    # 3. Single-quoted Python dict reprs with embedded ] or } or " inside strings
+    for raw_py, bad in (
+        ("{'Authorization': ['tok]secret_999'], 'ok': True}", "secret_999"),
+        ("{'Cookie': {'a': 'x}secret_999'}, 'ok': True}", "secret_999"),
+        ("{'Authorization': ['a\"b', 'synth_sq_arr_999'], 'ok': True}", "synth_sq_arr_999"),
+    ):
+        out_py = _scrub.scrub_pii_text(raw_py)
+        assert bad not in out_py and "'ok': True" in out_py
+
+    # 4. Empty quoted header across newline MUST NOT swallow following line
+    empty_q = '"Cookie":\nHost: example.com\nstatus: ok'
+    empty_q_out = _scrub.scrub_pii_text(empty_q)
+    assert "Host: example.com" in empty_q_out and "status: ok" in empty_q_out
+
+    # 5. Unwrapped RFC3986 apostrophe-comma-apostrophe in URL userinfo + single-quoted CSV URL
+    out_uc = _scrub.scrub_pii_text("https://alice:pa','ss@example.com/api")
+    assert "alice" not in out_uc and "pa','ss" not in out_uc
+    out_csv = _scrub.scrub_pii_text("'https://example.com',alice@example.com")
+    assert "'https://example.com'" in out_csv and "alice@example.com" not in out_csv
+
+
+def test_p41b_r11_sec_006_raw_path_mac_key_parity_and_set_redaction() -> None:
+    payload = {
+        r"C:\Users\Alice\mac_address": "112233445566",
+        r"C:\Users\Alice\bt_mac": {"addr": "aabbccddeeff"},
+        "CLIENTMAC": "deadbeefcafe",
+    }
+    diag = _scrub.scrub_diag_value(payload)
+    dumped_d = json.dumps(diag, allow_nan=False)
+    for bad in ("112233445566", "aabbccddeeff", "deadbeefcafe", "Alice"):
+        assert bad not in dumped_d, f"{bad!r} leaked in diag: {dumped_d!r}"
+
+    rep = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3241,
+        items=(DiagnosticItem(code="K11", title="T", level="ok", summary="S", details=payload),),
+    )
+    bundle = report_export.build_doctor_export_bundle(
+        rep, app_version="0.8.2", os_build=22631, device_meta=payload
+    )
+    dumped_j = json.dumps(bundle["json"], allow_nan=False)
+    for bad in ("112233445566", "aabbccddeeff", "deadbeefcafe", "Alice"):
+        assert bad not in dumped_j, f"{bad!r} leaked in export JSON"
+
+
+def test_p41b_r11_bug_055_log_tail_vertical_control_no_split_leak(tmp_path: pathlib.Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "bridge.log"
+    log_file.write_bytes(
+        b"2026 WARN: Bearer\x0bsynth_vt_log_secret_999\n2026 WARN: ok\n"
+    )
+    tail = _diag_log.read_bounded_log_tail(data_dir=tmp_path, max_lines=50)
+    joined = "\n".join(tail)
+    assert "synth_vt_log_secret_999" not in joined, f"Leaked via splitlines: {tail!r}"
+    assert any("2026 WARN: ok" in line for line in tail)
+
+
+
 
 
 

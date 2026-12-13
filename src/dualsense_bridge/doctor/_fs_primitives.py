@@ -18,9 +18,11 @@ from urllib.parse import quote, quote_plus
 
 from dualsense_bridge.doctor._scrub import (
     _URL_CREDS_RE,
+    _scrub_url_creds_repl,
     _strip_ansi_and_ctrl,
     scrub_pii_text,
 )
+from dualsense_bridge.doctor._scrub_obf import prepare_url_obf_text
 
 MAX_MANIFEST_BYTES: int = 256 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -432,7 +434,7 @@ def _scrub_clean_single_url(
     if "&" in path_part and "=" in path_part.split("&", 1)[1]:
         path_part = path_part.split("&", 1)[0]
     if "://" in path_part and "@" in path_part:
-        path_part = _URL_CREDS_RE.sub(r"\1<redacted>@", path_part)
+        path_part = _URL_CREDS_RE.sub(_scrub_url_creds_repl, path_part)
     if "@" in authority:
         authority = authority.rsplit("@", 1)[-1]
     return f"{scheme_prefix}{authority}{sep}{path_part}{suffix}"
@@ -494,9 +496,10 @@ def scrub_url_secrets(
     text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
 ) -> str:
     """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
-    norm = _strip_ansi_and_ctrl(text, url_mode=True)
-    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, norm)
+    marked = prepare_url_obf_text(text)
+    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, marked)
     scrubbed = _BARE_QUERY_RE.sub("", _REL_PATH_QUERY_RE.sub(r"\1", scrubbed))
+    scrubbed = _strip_ansi_and_ctrl(scrubbed, url_mode=False)
     for pat in _collect_secret_patterns(extra_secrets):
         scrubbed = pat.sub("<redacted>", scrubbed)
     scrubbed = _BARE_QUERY_RE.sub("", _REL_PATH_QUERY_RE.sub(r"\1", scrubbed))

@@ -51,20 +51,27 @@ _CUT_SECRET_START_RE = re.compile(
     r"|mysql|mongodb|amqps?|socks5?|smb|rdp)://)",
     re.IGNORECASE,
 )
-_CUT_URL_BREAKOUT_RE = re.compile(
-    r"^(?:Bearer[ \t]|(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)\s*[:=]"
-    r"|[A-Za-z]:\\|\\\\(?:[?.]\\|Device\\|SystemRoot\\|Users\\|[^\\\r\n\s\"',;:|<>?*]+\\)"
-    r"|%[A-Za-z_][A-Za-z0-9_()]*%\\)",
+_CUT_URL_HEADER_BREAK_RE = re.compile(
+    r"^(?:Bearer[ \t]|(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)[ \t]*[:=]"
+    r"|s/n[ \t]*[:=#]"
+    r"|(?:serial(?:[\s_-]?(?:no|num|number))?|api[_-]?key|apikey|token"
+    r"|password|passwd|secret|private[_-]?key|privatekey|credential)[ \t]*[:=#][ \t])",
     re.IGNORECASE,
 )
-_ACTIVE_KV_PREFIX_RE = re.compile(
-    r"""^(?:[A-Za-z0-9_-]*(?:serial|api[_-]?key|token|password|passwd|secret"""
-    r"""|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*"""
-    r"""|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)[ \t]*[:=#][ \t]*[^"'\\,;)\s&}]+$""",
-    re.IGNORECASE,
+_KV_KEY_WORD = (
+    r"(?:[A-Za-z0-9_-]*(?:serial|api[_-]?key|token|password|passwd|secret"
+    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*"
+    r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
+)
+_ACTIVE_KV_TIGHT_RE = re.compile(
+    rf"""^{_KV_KEY_WORD}[ \t]*[:=#][ \t]*[^"',;)\s&}}]+$""", re.IGNORECASE
+)
+_ACTIVE_KV_BEFORE_VAL_RE = re.compile(
+    rf"""(?:^|[\s,;&({{\[]){_KV_KEY_WORD}[ \t]*[:=#][ \t]+$""", re.IGNORECASE
 )
 _CUT_BEARER_END_RE = re.compile(r"(?<![A-Za-z0-9_])Bearer$", re.IGNORECASE)
 _CUT_ANY_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]{0,20})://")
+_CUT_SCHEME_TAIL_RE = re.compile(r"^[A-Za-z0-9+.-]{0,20}://")
 _CUT_IPV4_START_RE = re.compile(r"^(((\d{1,3})\.)(?:\d{1,3}\.){2}\d{1,3})(?![0-9.])")
 _CUT_MAC_START_RE = re.compile(
     r"^(?:(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f.])"
@@ -156,11 +163,13 @@ def _right_ipv6_glued(s: str, c: int, prev_ch: str, right: str) -> bool:
 
 
 def _cut_needs_right_space(
-    s: str, c: int, prev_ch: str, active_lows: tuple[str, ...]
+    s: str, c: int, prev_ch: str, active_lows: tuple[str, ...], *, next_cut: int = -1
 ) -> bool:
     if not (prev_ch.isalnum() or prev_ch in ("_", "-", ".", ":", "~")):
         return False
     right = s[c : c + 64]
+    if next_cut == c + 6 and right[:6].lower() == "bearer":
+        return True
     if _CUT_PATH_START_RE.match(right) or _CUT_SECRET_START_RE.match(right):
         return True
     if _right_unc_slash_glued(s, c, prev_ch, right) or _right_ipv4_glued(s, c, right):
@@ -228,13 +237,13 @@ def _left_email_glued(s: str, c: int, left: str, next_ch: str) -> bool:
 
 
 def _cut_needs_left_space(
-    s: str, c: int, next_ch: str, active_lows: tuple[str, ...]
+    s: str, c: int, next_ch: str, active_lows: tuple[str, ...], *, min_left: int = 0
 ) -> bool:
+    left = s[max(min_left, c - 64) : c]
+    if next_ch not in " \t\r\n,;)\"'}" and _CUT_BEARER_END_RE.search(left):
+        return True
     if not (next_ch.isalnum() or next_ch in ("_", ".", "-")):
         return False
-    left = s[max(0, c - 64) : c]
-    if _CUT_BEARER_END_RE.search(left):
-        return True
     if _left_ipv4_glued(s, c, left, next_ch):
         return True
     if _CUT_MAC_END_RE.search(left) and (
@@ -252,22 +261,36 @@ def _cut_needs_left_space(
     )
 
 
-def _is_url_break_header(tok: str, seg_with_ws: str) -> bool:
+def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
     if not tok:
         return True
-    if _URL_SCHEME_START_RE.match(tok) or _CUT_SECRET_START_RE.match(seg_with_ws):
+    if _URL_SCHEME_START_RE.match(tok) or tok.startswith(("/Users/", "/home/", "/mnt/")):
         return True
-    return tok.startswith(("/Users/", "/home/", "/mnt/"))
+    if _CUT_URL_HEADER_BREAK_RE.match(seg_with_ws):
+        return True
+    if prev_ch in ("?", "&"):
+        return False
+    return _CUT_SECRET_START_RE.match(seg_with_ws) is not None
+
+
+def _head_has_url_sig(head: str, flow_sig: bool) -> bool:
+    if any(ch in head for ch in "@#&"):
+        return True
+    return ("?" in head[:-1]) or (head.endswith("?") and flow_sig)
 
 
 def _compute_break_lookahead(
     segs: list[str], kinds: list[int], *, url_mode: bool
 ) -> tuple[list[bool], list[bool]]:
     m = len(kinds)
-    has_at = [False] * m
-    has_sig = [False] * m
-    next_at, next_sig = False, False
-    next_tok = ""
+    has_at, has_sig = [False] * m, [False] * m
+    next_at, next_sig, next_tok = False, False, ""
+    prev_chars = [""] * m
+    last_ch = ""
+    for i in range(m):
+        if segs[i]:
+            last_ch = segs[i][-1]
+        prev_chars[i] = last_ch
     for i in range(m - 1, -1, -1):
         seg = segs[i + 1]
         ws_m = _ASCII_WS_RE.search(seg)
@@ -277,17 +300,16 @@ def _compute_break_lookahead(
         flow_at = (ui_m is None) and (url_mode or i + 1 >= m or kinds[i + 1] != 2)
         flow_sig = ws_m is None
         cur_tok = (head[:64] + next_tok)[:64] if flow_sig else head[:64]
-        seg_with_ws = seg[:64] if ws_m is not None else cur_tok
-        if _is_url_break_header(cur_tok, seg_with_ws):
+        seg_ws = seg[:64] if ws_m is not None else cur_tok
+        if _is_url_break_header(cur_tok, seg_ws, prev_chars[i]):
             cur_at, cur_sig = False, False
         else:
             cur_at = ("@" in ui_head) or (flow_at and next_at)
-            local_sig = any(ch in head for ch in "@?#&")
-            cur_sig = (
-                local_sig
-                or (flow_sig and next_sig)
-                or (bool(cur_tok) and cur_tok[0] in ("?", "#", "&", "=", "/"))
+            local_sig = _head_has_url_sig(head, flow_sig)
+            starts_cont = bool(cur_tok) and (
+                cur_tok[0] in ("?", "#", "&", "=") or (cur_tok[0] == "/" and kinds[i] == 1)
             )
+            cur_sig = local_sig or (flow_sig and next_sig) or starts_cont
         has_at[i], has_sig[i] = cur_at, cur_sig
         next_at, next_sig = cur_at, cur_sig
         next_tok = "" if (kinds[i] != 0) else cur_tok
@@ -302,19 +324,17 @@ def _update_url_state(
         idx = max(seg.rfind(" "), seg.rfind("\t"), seg.rfind("\r"), seg.rfind("\n"))
         after = seg[idx + 1 :]
         if "://" in after:
-            post = after.split("://", 1)[1]
+            post = after.rsplit("://", 1)[1]
             return True, not any(c in post for c in "/?#@"), after[-3:]
         return False, False, after[-3:]
-    if not in_url:
-        joined = tail3 + seg
-        s_idx = joined.find("://")
-        if s_idx != -1:
-            post = joined[s_idx + 3 :]
-            return True, not any(c in post for c in "/?#@"), joined[-3:]
-        return False, False, joined[-3:]
-    if in_userinfo and any(c in seg for c in "/?#@"):
+    joined = tail3 + seg
+    s_idx = joined.rfind("://")
+    if s_idx != -1:
+        post = joined[s_idx + 3 :]
+        return True, not any(c in post for c in "/?#@"), joined[-3:]
+    if in_url and in_userinfo and any(c in seg for c in "/?#@"):
         in_userinfo = False
-    return True, in_userinfo, (tail3 + seg)[-3:]
+    return in_url, in_userinfo, joined[-3:]
 
 
 def _tokenize_obf(text: str) -> tuple[list[str], list[int]]:
@@ -372,67 +392,148 @@ def _tok_is_bearer_prefix(s: str, tok_start: int) -> bool:
     return j >= 5 and _CUT_BEARER_END_RE.search(s[max(0, j - 6) : j + 1]) is not None
 
 
-def _compute_cut_url_tail_sec(s: str, cuts: list[int]) -> list[bool]:
+def _tok_is_spaced_kv_prefix(s: str, tok_start: int) -> bool:
+    if tok_start == 0 or s[tok_start - 1] not in (" ", "\t"):
+        return False
+    if tok_start < len(s) and s[tok_start] in ('"', "'"):
+        return False
+    return _ACTIVE_KV_BEFORE_VAL_RE.search(s[max(0, tok_start - 64) : tok_start]) is not None
+
+
+def _compute_cut_userinfo_at_ahead(s: str, cuts: list[int]) -> list[bool]:
     res = [False] * len(cuts)
-    n = len(s)
-    scan = n - 1
-    seen_sec = False
+    scan = len(s) - 1
+    seen_at = False
     for idx in range(len(cuts) - 1, -1, -1):
         c = cuts[idx]
         while scan >= c:
             ch = s[scan]
-            if ch in (" ", "\t", "\r", "\n"):
-                seen_sec = False
-            elif ch in ("@", "?", "#"):
-                seen_sec = True
+            if ch in (" ", "\t", "\r", "\n", "/", "?", "#"):
+                seen_at = False
+            elif ch == "@":
+                seen_at = True
             scan -= 1
-        res[idx] = seen_sec
+        res[idx] = seen_at
     return res
 
 
-def _is_kv_token_start(s: str, tok_start: int, c: int) -> bool:
-    end = min(c, tok_start + 96)
-    return _ACTIVE_KV_PREFIX_RE.match(s[tok_start:end]) is not None
+def _is_kv_seg_start(s: str, seg_start: int, c: int) -> bool:
+    return _ACTIVE_KV_TIGHT_RE.match(s[seg_start : min(c, seg_start + 96)]) is not None
 
 
 def _should_split_cut(
-    s: str, c: int, *,
-    in_url_protected: bool, in_secret_tok: bool, active_lows: tuple[str, ...],
+    s: str,
+    c: int,
+    *,
+    in_userinfo_prot: bool,
+    in_secret_tok: bool,
+    active_lows: tuple[str, ...],
+    next_cut: int,
+    min_left: int = 0,
 ) -> bool:
     prev_ch, next_ch = s[c - 1], s[c]
     if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
         return False
     right = s[c : c + 64]
-    if in_url_protected:
-        return bool(_CUT_ANY_SCHEME_RE.match(right) or _CUT_URL_BREAKOUT_RE.match(right))
+    if in_userinfo_prot:
+        return bool(
+            _CUT_ANY_SCHEME_RE.match(right)
+            or _CUT_URL_HEADER_BREAK_RE.match(right)
+            or _CUT_PATH_START_RE.match(right)
+            or _right_unc_slash_glued(s, c, prev_ch, right)
+        )
     if in_secret_tok:
-        return bool(_CUT_ANY_SCHEME_RE.match(right) or _CUT_SECRET_START_RE.match(right))
-    return _cut_needs_right_space(s, c, prev_ch, active_lows) or _cut_needs_left_space(
-        s, c, next_ch, active_lows
-    )
+        return bool(
+            _CUT_ANY_SCHEME_RE.match(right)
+            or _CUT_SECRET_START_RE.match(right)
+            or _CUT_PATH_START_RE.match(right)
+            or _right_unc_slash_glued(s, c, prev_ch, right)
+        )
+    return _cut_needs_right_space(
+        s, c, prev_ch, active_lows, next_cut=next_cut
+    ) or _cut_needs_left_space(s, c, next_ch, active_lows, min_left=min_left)
 
 
 def _advance_tok_scan(
-    s: str, scan_i: int, target: int, state: tuple[int, bool, bool, bool, bool]
-) -> tuple[int, bool, bool, bool, bool]:
-    tok_start, has_scheme, has_qf, bearer_ok, kv_broken = state
+    s: str, scan_i: int, target: int, state: tuple[int, int, bool, bool, bool, bool]
+) -> tuple[int, int, bool, bool, bool, bool]:
+    tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv = state
     while scan_i < target:
         ch = s[scan_i]
         if ch in (" ", "\t", "\r", "\n"):
             tok_start = scan_i + 1
-            has_scheme, has_qf, kv_broken = False, False, False
+            seg_start = tok_start
+            has_scheme, in_ui = False, False
             bearer_ok = _tok_is_bearer_prefix(s, tok_start)
+            spaced_kv = _tok_is_spaced_kv_prefix(s, tok_start)
             scan_i += 1
             continue
-        if not has_scheme and ch == "/" and scan_i >= tok_start + 2:
-            has_scheme = s[scan_i - 2 : scan_i + 1] == "://"
-        elif has_scheme and ch in ("?", "#"):
-            has_qf = True
-        if ch in ",;)\"'&}":
-            kv_broken = True
-            bearer_ok = bearer_ok and (ch == "&")
+        if ch in "(,;{[":
+            seg_start = scan_i + 1
+        if ch == "/" and scan_i >= tok_start + 2 and s[scan_i - 2 : scan_i + 1] == "://":
+            has_scheme, in_ui = True, True
+        elif in_ui and ch in "/?#@":
+            in_ui = False
+        if ch in ",;)\"'}":
+            bearer_ok = False
+            spaced_kv = False
         scan_i += 1
-    return tok_start, has_scheme, has_qf, bearer_ok, kv_broken
+    return tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv
+
+
+def _is_inside_scheme_delim(s: str, c: int) -> bool:
+    if "://" in s[max(0, c - 2) : min(len(s), c + 3)]:
+        return True
+    prev = s[c - 1]
+    if not (prev.isalnum() or prev in ("+", ".", "-")):
+        return False
+    return _CUT_SCHEME_TAIL_RE.match(s[c : c + 24]) is not None
+
+
+def prepare_url_obf_text(text: str) -> str:
+    """Normalize URL vertical breaks; split external breakouts; preserve inner cuts as \\x01."""
+    if (text.isascii() and text.isprintable()) or _OBF_STRIP_RE.search(text) is None:
+        return text
+    collapsed, cuts = _collapse_obf_with_cuts(text, url_mode=True)
+    if not cuts:
+        return collapsed
+    out: list[str] = []
+    pos, scan_i, n_col, tok_start, has_scheme = 0, 0, len(collapsed), 0, False
+    for c in cuts:
+        if c <= pos or c >= n_col:
+            continue
+        while scan_i < c:
+            if collapsed[scan_i] in (" ", "\t", "\r", "\n"):
+                tok_start, has_scheme = scan_i + 1, False
+            elif (
+                collapsed[scan_i] == "/"
+                and scan_i >= tok_start + 2
+                and collapsed[scan_i - 2 : scan_i + 1] == "://"
+            ):
+                has_scheme = True
+            scan_i += 1
+        prev_ch, next_ch = collapsed[c - 1], collapsed[c]
+        if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
+            continue
+        right = collapsed[c : c + 64]
+        is_breakout = bool(
+            (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
+            or _CUT_URL_HEADER_BREAK_RE.match(right)
+            or _CUT_PATH_START_RE.match(right)
+            or _right_unc_slash_glued(collapsed, c, prev_ch, right)
+        )
+        if is_breakout:
+            out.append(collapsed[pos:c])
+            out.append(" ")
+            pos, tok_start, has_scheme = c, c, False
+        elif has_scheme or not _is_inside_scheme_delim(collapsed, c):
+            out.append(collapsed[pos:c])
+            out.append("\x01")
+            pos = c
+    if not out:
+        return collapsed
+    out.append(collapsed[pos:])
+    return "".join(out)
 
 
 def strip_ansi_and_ctrl(
@@ -444,35 +545,40 @@ def strip_ansi_and_ctrl(
     collapsed, cuts = _collapse_obf_with_cuts(text, url_mode=url_mode)
     if not cuts:
         return collapsed
-    tail_sec = _compute_cut_url_tail_sec(collapsed, cuts)
+    ui_at = _compute_cut_userinfo_at_ahead(collapsed, cuts)
     out: list[str] = []
     pos, scan_i, n_col = 0, 0, len(collapsed)
-    state: tuple[int, bool, bool, bool, bool] = (0, False, False, False, False)
+    state: tuple[int, int, bool, bool, bool, bool] = (0, 0, False, False, False, False)
+    n_cuts = len(cuts)
     for idx, c in enumerate(cuts):
         if c <= pos or c >= n_col:
             continue
         state = _advance_tok_scan(collapsed, scan_i, c, state)
         scan_i = c
-        tok_start, has_scheme, has_qf, bearer_ok, kv_broken = state
-        in_url_prot = has_scheme and (has_qf or tail_sec[idx])
-        in_sec = bearer_ok or (
-            not has_scheme and not kv_broken and _is_kv_token_start(collapsed, tok_start, c)
+        tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv = state
+        in_ui_prot = has_scheme and in_ui and ui_at[idx]
+        in_sec = bearer_ok or spaced_kv or (
+            not has_scheme and _is_kv_seg_start(collapsed, seg_start, c)
         )
+        nxt = cuts[idx + 1] if idx + 1 < n_cuts else -1
         if _should_split_cut(
             collapsed,
             c,
-            in_url_protected=in_url_prot,
+            in_userinfo_prot=in_ui_prot,
             in_secret_tok=in_sec,
             active_lows=active_lows,
+            next_cut=nxt,
+            min_left=pos,
         ):
+            was_bearer = _CUT_BEARER_END_RE.search(collapsed[max(pos, c - 16) : c]) is not None
             out.append(collapsed[pos:c])
             out.append(" ")
             pos = c
-            state = (c, False, False, False, False)
+            state = (c, c, False, False, was_bearer, False)
     if not out:
         return collapsed
     out.append(collapsed[pos:])
     return "".join(out)
 
 
-__all__ = ["strip_ansi_and_ctrl"]
+__all__ = ["prepare_url_obf_text", "strip_ansi_and_ctrl"]

@@ -473,7 +473,11 @@ def read_bounded_log_tail(
     if seek_pos > 0:
         nl_idx = raw.find(b"\n")
         raw = raw[nl_idx + 1 :] if nl_idx != -1 else b""
-    lines = raw.decode("utf-8", errors="replace").splitlines()[-min(max_lines, 400) :]
+    decoded = raw.decode("utf-8", errors="replace")
+    parts = decoded.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    lines = [ln.rstrip("\r") for ln in parts][-min(max_lines, 400) :]
     return [scrub_pii_text(line)[:_MAX_RECORD_CHARS] for line in lines]
 
 

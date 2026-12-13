@@ -15,9 +15,7 @@ import socket
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from ._scrub_obf import (
-    _ANSI_ESC_RE as _ANSI_ESC_RE,
-)
+from ._scrub_obf import _ANSI_ESC_RE as _ANSI_ESC_RE
 from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _IPV6_BODY
 from ._scrub_obf import strip_ansi_and_ctrl as _strip_obf_text
 
@@ -104,9 +102,11 @@ _DOT_MAC_RE = re.compile(
     r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
 _URL_CREDS_RE = re.compile(
-    r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
-    r"""((?:[^\s/?#"'>}\]]|'(?=[A-Za-z0-9_!$&()*+.:;=%~'@\-]|,(?!['"\s])))+)@"""
+    r"""(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#">}\]]+)@"""
 )
+_SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
+_JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+_NON_MAC_WORDS: frozenset[str] = frozenset({"tarmac", "sumac"})
 _QUOTED_HEADER_PREFIX_RE = re.compile(
     r"""(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)\s*[:=]\s*""",
     re.IGNORECASE,
@@ -360,17 +360,39 @@ def _scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
     return end_pos, text[start + 1 : inner_end], q, q
 
 
+def _scrub_url_creds_repl(match: re.Match[str]) -> str:
+    p = match.start()
+    if p > 0 and match.string[p - 1] == "'" and _SQ_WRAP_STOP_RE.search(match.group(2)):
+        return match.group(0)
+    return f"{match.group(1)}<redacted>@"
+
+
+def _scan_balanced_container(text: str, start: int, *, escaped_dq: bool) -> tuple[int, bool]:
+    fn = _scan_balanced_edq_container if escaped_dq else _scan_balanced_json_val
+    return fn(text, start)
+
+
 def _scan_prefix_value(
-    text: str, val_start: int, quoted_only: bool
+    text: str, val_start: int, quoted_only: bool, *, kq: str | None = None, crossed_nl: bool = False
 ) -> tuple[int, str, str, str] | None:
     if text.startswith('\\"', val_start):
         return _scan_edq_val(text, val_start)
     if val_start < len(text) and text[val_start] in ('"', "'"):
         return _scan_quoted_val(text, val_start)
+    if kq is not None and val_start < len(text) and text[val_start] in ("{", "["):
+        end_pos, closed = _scan_balanced_container(text, val_start, escaped_dq=(kq == '\\"'))
+        wrap = kq if closed else ""
+        return end_pos, text[val_start:end_pos], wrap, wrap
     if quoted_only:
         return None
     um = _UQ_VAL_RE.match(text, val_start)
-    return (um.end(), um.group(0), "", "") if um is not None else None
+    if um is None:
+        return None
+    raw = um.group(0)
+    if crossed_nl and not _JSON_NUM_RE.match(raw):
+        return None
+    wrap = kq if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ""
+    return um.end(), raw, wrap, wrap
 
 
 def _scrub_prefix_values(
@@ -384,7 +406,9 @@ def _scrub_prefix_values(
             out.append(text[cursor:])
             break
         val_start = m.end()
-        scanned = _scan_prefix_value(text, val_start, quoted_only)
+        kq = m.group("kq") if "kq" in prefix_re.groupindex else None
+        crossed_nl = "\n" in text[m.start() : val_start]
+        scanned = _scan_prefix_value(text, val_start, quoted_only, kq=kq, crossed_nl=crossed_nl)
         out.append(text[cursor:val_start])
         if scanned is None:
             cursor = val_start
@@ -477,22 +501,50 @@ _JSON_SAFE_HEADER_VALS: frozenset[str] = frozenset(
 
 
 def _scan_balanced_json_val(text: str, start: int) -> tuple[int, bool]:
-    n, depth, in_s, esc = len(text), 0, False, False
+    n, depth, in_q, esc = len(text), 0, "", False
     i = start
     while i < n:
         ch = text[i]
         i += 1
-        if in_s:
-            in_s = esc or ch != '"'
+        if in_q:
+            if not esc and ch == in_q:
+                in_q = ""
             esc = (ch == "\\") and not esc
             continue
-        if ch == '"':
-            in_s = True
+        if ch in ('"', "'"):
+            in_q, esc = ch, False
             continue
         if ch in ("{", "["):
             depth += 1
+        elif ch in ("}", "]"):
+            depth -= 1
+            if depth <= 0:
+                return i, True
+    return i, False
+
+
+def _scan_balanced_edq_container(text: str, start: int) -> tuple[int, bool]:
+    n, depth, in_s, bs = len(text), 0, False, 0
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            bs += 1
+            i += 1
             continue
-        if ch in ("}", "]"):
+        if ch == '"':
+            if bs == 0:
+                return i, False
+            if bs % 4 == 1:
+                in_s = not in_s
+            bs, i = 0, i + 1
+            continue
+        bs, i = 0, i + 1
+        if in_s:
+            continue
+        if ch in ("{", "["):
+            depth += 1
+        elif ch in ("}", "]"):
             depth -= 1
             if depth <= 0:
                 return i, True
@@ -500,7 +552,7 @@ def _scan_balanced_json_val(text: str, start: int) -> tuple[int, bool]:
 
 
 _JSON_NEXT_MEMBER_RE = re.compile(
-    r"""^[ \t]*,[ \t]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
+    r"""^[ \t]*,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
 )
 _JSON_PRIMITIVE_RE = re.compile(
     r"""^(?:null|none|true|false|n/a|<redacted>|\[redacted\]|redacted)(?=$|[ \t]*[,}\]\r\n])""",
@@ -508,33 +560,36 @@ _JSON_PRIMITIVE_RE = re.compile(
 )
 
 
-def _scrub_quoted_key_raw_header(text: str, val_start: int, in_q: str | None) -> tuple[int, str]:
-    n = len(text)
-    ws_end = val_start
+def _scrub_quoted_key_raw_header(
+    text: str, val_start: int, in_q: str | None, kq: str
+) -> tuple[int, str]:
+    n, ws_end = len(text), val_start
     while ws_end < n and text[ws_end] in (" ", "\t", "\r", "\n"):
         ws_end += 1
     if ws_end >= n:
         return val_start, ""
     if text[ws_end] in ("{", "["):
-        end_pos, closed = _scan_balanced_json_val(text, ws_end)
-        return end_pos, text[val_start:ws_end] + ('"[REDACTED]"' if closed else "[REDACTED]")
+        end_pos, closed = _scan_balanced_container(text, ws_end, escaped_dq=(kq == '\\"'))
+        return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if closed else "[REDACTED]")
     pm = _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 32])
     if pm is not None:
         end_pos = ws_end + pm.end()
         return end_pos, text[val_start:end_pos]
+    if "\n" in text[val_start:ws_end] and text[ws_end] not in "-0123456789":
+        return val_start, ""
     end_pos = _scan_raw_header_end(text, ws_end, in_q)
     i = ws_end
     while i < end_pos:
-        if text[i] in ("}", "]") or (
-            text[i] == "," and _JSON_NEXT_MEMBER_RE.match(text[i : i + 96])
-        ):
+        ch = text[i]
+        if ch in ("}", "]") or (ch == "," and _JSON_NEXT_MEMBER_RE.match(text[i : i + 128])):
             end_pos = i
             break
         i += 1
     raw_val = text[ws_end:end_pos].strip()
     if not raw_val:
         return end_pos, text[val_start:end_pos]
-    return end_pos, text[val_start:ws_end] + "[REDACTED]"
+    is_num = kq in ('"', '\\"') and _JSON_NUM_RE.match(raw_val)
+    return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if is_num else "[REDACTED]")
 
 
 def _scrub_raw_http_headers(text: str) -> str:
@@ -548,8 +603,9 @@ def _scrub_raw_http_headers(text: str) -> str:
             break
         q_state = _advance_quote_state(text, cursor, m.start(), q_state)
         out.append(text[cursor : m.end()])
-        if m.group("kq") is not None:
-            end_pos, repl = _scrub_quoted_key_raw_header(text, m.end(), q_state[0])
+        kq = m.group("kq")
+        if kq is not None:
+            end_pos, repl = _scrub_quoted_key_raw_header(text, m.end(), q_state[0], kq)
             out.append(repl)
         else:
             end_pos = _scan_raw_header_end(text, m.end(), q_state[0])
@@ -665,7 +721,7 @@ def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
     if "://" in cleaned and "@" in cleaned:
-        cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)
+        cleaned = _URL_CREDS_RE.sub(_scrub_url_creds_repl, cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
         cleaned = _scrub_prefix_values(cleaned, _QUOTED_HEADER_PREFIX_RE, quoted_only=True)
         cleaned = _scrub_raw_http_headers(cleaned)
@@ -767,10 +823,13 @@ def _is_mac_key(key: str | None) -> bool:
     if key is None:
         return False
     lower, leaf = _policy_key_and_leaf(key)
+    suf = (
+        len(leaf) >= 5 and leaf.endswith("mac")
+        and not leaf.endswith("hmac") and leaf not in _NON_MAC_WORDS
+    )
     return (
-        lower in _MAC_KEYS
-        or leaf in _MAC_KEYS
-        or any(tok in lower for tok in _MAC_KEY_TOKENS)
+        lower in _MAC_KEYS or leaf in _MAC_KEYS or suf
+        or any(t in lower for t in _MAC_KEY_TOKENS)
     )
 
 
@@ -821,25 +880,26 @@ def _scrub_container(
                 budget[0] -= 1
                 out[clean_k] = "[REDACTED]"
             else:
-                child_k = key if (parent_mac and not _is_mac_key(clean_k)) else clean_k
+                child_k = raw_k if _is_mac_key(raw_k) else (
+                    key if (parent_mac and not _is_mac_key(clean_k)) else clean_k
+                )
                 out[clean_k] = _scrub_diag_value(
                     v, key=child_k, _depth=depth + 1, _seen=next_seen,
                     _budget=budget, _str_cache=str_cache,
                 )
         return out
-    items = sorted(value, key=str) if isinstance(value, (set, frozenset)) else value
     res: list[Any] = []
-    for item in items:
+    for item in value:
         if budget[0] <= 0:
             res.append("[REDACTED]")
-            return res
+            break
         res.append(
             _scrub_diag_value(
                 item, key=key, _depth=depth + 1, _seen=next_seen,
                 _budget=budget, _str_cache=str_cache,
             )
         )
-    return res
+    return sorted(res, key=str) if isinstance(value, (set, frozenset)) else res
 
 
 def _scrub_diag_value(
@@ -866,43 +926,37 @@ def _scrub_diag_value(
     if isinstance(value, str):
         return _scrub_scalar_text(value, key=key, str_cache=str_cache)
     if isinstance(value, os.PathLike):
-        raw_p = os.fspath(value)
-        txt = raw_p.decode("utf-8", errors="replace") if isinstance(raw_p, bytes) else str(raw_p)
-        return _scrub_scalar_text(txt, key=key, str_cache=str_cache)
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return _scrub_scalar_text(
-            bytes(value).decode("utf-8", errors="replace"), key=key, str_cache=str_cache
-        )
-    return _scrub_scalar_text(str(value), key=key, str_cache=str_cache)
+        rp = os.fspath(value)
+        txt = rp.decode("utf-8", errors="replace") if isinstance(rp, bytes) else str(rp)
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        txt = bytes(value).decode("utf-8", errors="replace")
+    else:
+        txt = str(value)
+    return _scrub_scalar_text(txt, key=key, str_cache=str_cache)
 
 
 def _extract_unquoted_exe(text: str) -> str:
     stripped = text.strip()
     if not stripped:
         return ""
-    arg_match = _CLI_ARG_START_RE.search(stripped)
-    head = stripped[: arg_match.start()].strip() if arg_match is not None else stripped
+    arg_m = _CLI_ARG_START_RE.search(stripped)
+    head = stripped[: arg_m.start()].strip() if arg_m is not None else stripped
     if not head:
         return ""
-    ext_match = _UNQUOTED_EXE_RE.match(head)
-    if ext_match is not None:
-        return ext_match.group(1).strip()
+    ext_m = _UNQUOTED_EXE_RE.match(head)
+    if ext_m is not None:
+        return ext_m.group(1).strip()
     sep_idx = max(head.rfind("\\"), head.rfind("/"))
-    if sep_idx >= 0:
-        tail = head[sep_idx + 1 :].strip()
-        first_tok = tail.split(None, 1)[0] if tail else ""
-        return (head[: sep_idx + 1] + first_tok).strip()
-    return head.split(None, 1)[0]
+    if sep_idx < 0:
+        return head.split(None, 1)[0]
+    tail = head[sep_idx + 1 :].strip()
+    return (head[: sep_idx + 1] + (tail.split(None, 1)[0] if tail else "")).strip()
 
 
 def _normalize_service_exe_prefix(exe: str) -> str:
-    lower = exe.lower()
-    sys_root = (
-        os.environ.get("SYSTEMROOT", "").strip()
-        or os.environ.get("WINDIR", "").strip()
-        or r"C:\Windows"
-    ).rstrip("\\/")
-    win_dir = (os.environ.get("WINDIR", "").strip() or sys_root).rstrip("\\/")
+    lower, env = exe.lower(), os.environ.get
+    sr = env("SYSTEMROOT", "").strip() or env("WINDIR", "").strip() or r"C:\Windows"
+    sys_root, win_dir = sr.rstrip("\\/"), (env("WINDIR", "").strip() or sr).rstrip("\\/")
     if lower.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
         return "\\\\" + exe[8:]
     if lower.startswith(("\\\\?\\", "\\??\\")):
@@ -914,9 +968,7 @@ def _normalize_service_exe_prefix(exe: str) -> str:
     ):
         if lower.startswith(pref):
             return f"{base}\\" + exe[len(pref[0]) :]
-    if lower.startswith(("system32\\", "system32/")):
-        return f"{sys_root}\\" + exe
-    return exe
+    return f"{sys_root}\\" + exe if lower.startswith(("system32\\", "system32/")) else exe
 
 
 def _extract_service_executable(image_path: str) -> str:
@@ -925,18 +977,18 @@ def _extract_service_executable(image_path: str) -> str:
     if not raw:
         return ""
     if raw.startswith('"'):
-        end_quote = raw.find('"', 1)
-        if end_quote == 1:
+        end_q = raw.find('"', 1)
+        if end_q == 1:
             return ""
-        exe = raw[1:end_quote].strip() if end_quote > 1 else _extract_unquoted_exe(raw[1:])
+        exe = raw[1:end_q].strip() if end_q > 1 else _extract_unquoted_exe(raw[1:])
     else:
         exe = _extract_unquoted_exe(raw)
     return _normalize_service_exe_prefix(exe) if exe else ""
 
 
-extract_service_executable = _extract_service_executable
-scrub_diag_value = _scrub_diag_value
-scrub_pii_text = _scrub_pii_text
+extract_service_executable, scrub_diag_value, scrub_pii_text = (
+    _extract_service_executable, _scrub_diag_value, _scrub_pii_text,
+)
 
 __all__ = [
     "_extract_service_executable", "_scrub_diag_value", "_scrub_pii_text",
