@@ -12,17 +12,17 @@ _YAML_BENIGN_CHILD_KEYS: frozenset[str] = frozenset({
     "region", "env", "timeout", "retries", "version", "provider", "source", "issuer", "scope",
 })
 YAML_CHILD_KV_RE = re.compile(
-    r'(?:(?:\\"(?:[^"\\\r\n]++|\\\\[^\r\n]|\\(?!")[^\r\n])++\\"'
-    r"|\\'(?:[^'\\\r\n]++|\\\\[^\r\n]|\\(?!')[^\r\n])++\\'"
-    r'|"(?:[^"\\\r\n]++|\\[^\r\n])++"'
-    r"|'(?:[^'\\\r\n]++|\\[^\r\n])++')[ \t]*:"
-    r"""|(?!(?:-(?:[ \t\r\n]|$)))(?![\[\]{}#])[^\r\n:#"']++(?::(?=\S)[^\r\n:#"']++)*+"""
+    r'(?:(?:\\"(?:[^"\\\r\n]++|\\\\[^\r\n]|\\(?!")[^\r\n])*+\\"'
+    r"|\\'(?:[^'\\\r\n]++|\\\\[^\r\n]|\\(?!')[^\r\n])*+\\'"
+    r'|"(?:[^"\\\r\n]++|\\[^\r\n])*+"'
+    r"|'(?:[^'\\\r\n]++|\\[^\r\n])*+')[ \t]*:"
+    r"""|(?!(?:-(?:[ \t\r\n]|$)))(?![\[\]{}#"'])"""
+    r"""[^\r\n:#]++(?:(?:(?<!\s)#|:(?=\S))[^\r\n:#]++)*+"""
     r"[ \t]*:(?=[ \t\r\n]|$))"
 )
 _YAML_BLOCK_SCALAR_RE = re.compile(
     r"[|>](?:[+-](?P<ind1>[1-9])?|(?P<ind2>[1-9])[+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"
 )
-_YAML_SCAN_MAX_BYTES: int = 8192
 
 
 def _skip_ws(text: str, pos: int, lim: int) -> int:
@@ -114,9 +114,7 @@ def scan_yaml_block(text: str, val_start: int) -> tuple[int, str, str, str] | No
         return None
     ind_s, ls = m.group("ind1") or m.group("ind2"), text.rfind("\n", 0, val_start) + 1
     min_ind = (_skip_ws(text, ls, val_start) - ls + int(ind_s)) if ind_s else 0
-    lim, pos, first_v, last_end, blanks = (
-        min(len(text), m.end() + _YAML_SCAN_MAX_BYTES), m.end(), -1, -1, 0
-    )
+    lim, pos, first_v, last_end, blanks = len(text), m.end(), -1, -1, 0
     while pos < lim:
         i, eol = _skip_ws(text, pos, lim), _line_lim(text, pos)
         line_end = eol - int(eol > i and text[eol - 1] == "\r")
@@ -144,9 +142,7 @@ def scan_yaml_list(
         c_ind, c_start, c_end = close_cache[3]
         if c_start <= nl_i < c_end and min_ind >= c_ind:
             return None
-    lim, pos, first_v, last_end, empty_cnt = (
-        min(len(text), nl_i + _YAML_SCAN_MAX_BYTES), nl_i, -1, -1, 0
-    )
+    lim, pos, first_v, last_end, empty_cnt = len(text), nl_i, -1, -1, 0
     while pos < lim:
         v = _skip_ws(text, pos + 1, lim)
         if v < lim and text[v] == "*":

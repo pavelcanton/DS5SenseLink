@@ -188,12 +188,12 @@ _IPV6_ZONE = rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+)?"
 _IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
 _IPV6_QUICK_RE = re.compile(r"::|:[0-9A-Fa-f]{1,4}:")
 _IPV6_CANDIDATE_FAST_RE = re.compile(
-    rf"(?<![0-9A-Fa-f:])({_IPV6_BODY}"
+    rf"(?<![A-Za-z0-9_])({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
     r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _IPV6_CANDIDATE_RE = re.compile(
-    rf"(?:(?<![0-9A-Fa-f:])|{_JSON_ESC_LB})({_IPV6_BODY}"
+    rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
     r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
@@ -214,6 +214,9 @@ _HOME_PATTERNS_CACHE: tuple[Any, tuple[re.Pattern[str], ...]] | None = None
 _HOME_ENV_VARS: tuple[str, ...] = ("USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH")
 
 
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+
+
 def _preceded_by_odd_bs(text: str, pos: int) -> bool:
     bs, k = 0, pos - 1
     while k >= 0 and text[k] == "\\":
@@ -221,28 +224,48 @@ def _preceded_by_odd_bs(text: str, pos: int) -> bool:
     return bs % 2 == 1
 
 
+def _is_mid_hex_chain(text: str, pos: int) -> bool:
+    if pos < 2 or text[pos - 1] != ":":
+        return False
+    k = pos - 2
+    while k >= 0 and text[k] in _HEX_DIGITS:
+        k -= 1
+    hlen = (pos - 1) - (k + 1)
+    return 1 <= hlen <= 4 and (k < 0 or text[k] == ":")
+
+
+def _parse_ipv6_with_trim(addr_text: str, raw: str) -> tuple[ipaddress.IPv6Address | None, str]:
+    try:
+        return ipaddress.IPv6Address(addr_text), ""
+    except ValueError:
+        if raw.endswith(":") and not raw.endswith("::") and addr_text.endswith(":"):
+            try:
+                return ipaddress.IPv6Address(addr_text[:-1]), ":"
+            except ValueError:
+                return None, ""
+        return None, ""
+
+
 def _scrub_ipv6_repl(match: re.Match[str]) -> str:
-    raw, suffix, addr_text = match.group(0), "", match.group(1).split("%", 1)[0]
-    esc_pref = ""
-    if (
-        raw and raw[0] in "fb" and len(raw) > 2 and raw[1] == ":"
+    raw, addr_text = match.group(0), match.group(1).split("%", 1)[0]
+    if _is_mid_hex_chain(match.string, match.start()):
+        return raw
+    pref = ""
+    if raw.startswith(":") and not raw.startswith("::"):
+        pref, raw, addr_text = ":", raw[1:], addr_text[1:]
+    elif (
+        raw[:3] in ("f::", "b::")
         and _preceded_by_odd_bs(match.string, match.start())
     ):
-        esc_pref, raw, addr_text = raw[0], raw[1:], addr_text[1:]
-    try:
-        addr = ipaddress.IPv6Address(addr_text)
-    except ValueError:
-        if not (raw.endswith(":") and not raw.endswith("::") and addr_text.endswith(":")):
-            return esc_pref + raw
-        try:
-            addr, suffix = ipaddress.IPv6Address(addr_text[:-1]), ":"
-        except ValueError:
-            return esc_pref + raw
+        pref, raw, addr_text = raw[0], raw[1:], addr_text[1:]
+    addr, suffix = _parse_ipv6_with_trim(addr_text, raw)
+    if addr is None:
+        return pref + raw
     if addr.is_loopback or addr.is_unspecified or (
         addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
     ):
-        return esc_pref + raw
-    return f"{esc_pref}<ip>{suffix}"
+        return pref + raw
+    return f"{pref}<ip>{suffix}"
 
 
 def _scrub_private_ipv4_repl(match: re.Match[str]) -> str:
@@ -668,7 +691,7 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
     """Fast linear O(N) scrubber for HWIDs, WASAPI GUIDs, IPs, %ENV%/tilde & host/user tokens."""
     c = _paths.TILDE_PATH_RE.sub("<path>", text) if "~" in text else text
     c = (
-        _paths.ENV_PII_RE.sub("<path>", _paths.ENV_PATH_RE.sub("<path>", c))
+        _paths.ENV_PII_RE.sub("<path>", _paths.scrub_env_paths(c))
         if "%" in c else c
     )
     c = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", c) if "{" in c else c
@@ -680,22 +703,20 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
 
 _EMAIL_PII_RE = re.compile(
     r"(?i)(?<![\w.%+-])"
-    r"[\w.%+-]++@[\w.-]+\.[^\W\d_]{2,}(?![\w])"
+    r"[\w.%+-]++@[\w.-]+\.(?:xn--[A-Za-z0-9-]{2,}|[^\W\d_]{2,})(?![\w])"
 )
 _EMAIL_PII_ESC_RE = re.compile(
     rf"(?i)(?:(?<![\w.%+-])|{_JSON_ESC_LB})"
-    r"[\w.%+-]++@[\w.-]+\.[^\W\d_]{2,}(?![\w])"
+    r"[\w.%+-]++@[\w.-]+\.(?:xn--[A-Za-z0-9-]{2,}|[^\W\d_]{2,})(?![\w])"
 )
 
 
 def _scrub_email_repl(match: re.Match[str]) -> str:
-    tok = match.group(0)
-    if (
-        tok and tok[0] in "nrtfb" and len(tok) > 1 and tok[1] != "@"
-        and _preceded_by_odd_bs(match.string, match.start())
-        and '"' in match.string
-    ):
-        return f"{tok[0]}<email>"
+    tok, s, pos = match.group(0), match.string, match.start()
+    if tok and tok[0] in "nrtfb" and len(tok) > 1 and tok[1] != "@" and _preceded_by_odd_bs(s, pos):
+        ls = s.rfind("\n", 0, pos) + 1
+        if s.count('"', ls, pos) % 2 == 1:
+            return f"{tok[0]}<email>"
     return "<email>"
 _MASKED_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:\*\*:\*\*:\*\*$")
 _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|auth|cookie|cred|s[/_]?n", re.I)

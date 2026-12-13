@@ -114,7 +114,7 @@ _ANGLE_URL_END_RE = re.compile(rf"(?>[^\s>]++|{_URL_TAG_TOK})*+")
 _BARE_URL_END_RE = re.compile(r"[^\s]*+")
 _JSON_LEAF_URL_END_RE = _BARE_URL_END_RE
 _TRAIL_HTML_TAG_RE = re.compile(
-    r"(?:</[A-Za-z][A-Za-z0-9]{0,15}>|<(?:br|hr)/?>)[^&#=?]*$",
+    r"(?:(?:</[A-Za-z][A-Za-z0-9]{0,15}>|<(?:br|hr)/?>)+[\]\)\.,;:!?\"'»」』】）”’]*)$",
     re.IGNORECASE,
 )
 _DQ_URL_END_RE = re.compile(
@@ -570,6 +570,13 @@ def _scrub_clean_single_url(
     )
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
+    if sep and "<" in authority and ">" not in authority and "@" in path_part:
+        at_idx = rest.find("@")
+        sl_idx = rest.find("/", at_idx)
+        if sl_idx == -1:
+            authority, sep, path_part = rest, "", ""
+        else:
+            authority, sep, path_part = rest[:sl_idx], "/", rest[sl_idx + 1 :]
     if "&" in path_part and "=" in path_part.split("&", 1)[1]:
         path_part = path_part.split("&", 1)[0]
     if "://" in path_part and "@" in path_part:

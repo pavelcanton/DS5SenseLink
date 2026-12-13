@@ -40,7 +40,8 @@ _KNOWN_SCHEME_PREFIX_RE = re.compile(
 _SYS_WIN_ROOT = r"(?:Device|SystemRoot|Users|Windows|ProgramData|Program Files(?: \(x86\))?)"
 _CUT_PATH_START_RE = re.compile(
     rf"^'?(?:[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
-    r"|/(?:Users|home|mnt/[a-z])/"
+    r"|/(?:Device|Users|home|mnt/[a-z])/"
+    r"|(?:(?<!:)//[?.]|/\?\?)/"
     r"|~[\\/]"
     rf"|\\\\\\\\(?:[?.]\\\\|{_SYS_WIN_ROOT}\\\\|[^\\\r\n\s\"',;:|<>?*]+\\\\)"
     rf"|\\\\(?:[?.]\\|{_SYS_WIN_ROOT}\\|\?\?\\|[^\\\r\n\s\"',;:|<>?*]+\\)"
@@ -64,15 +65,16 @@ _MAC_KV_WORD = (
     r"(?:[_-][A-Za-z0-9_-]{1,48}+|(?-i:[A-Z][A-Za-z0-9_-]{0,48}+))?))"
 )
 _ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|{_MAC_KV_WORD})"
+_Q_KEY_ATOM = r"(?:[^\r\n\"'\\]|\\[^\r\n])"
 _ANY_Q_KV_KEY = (
-    r"(?>(?:[^\r\n\"'\\]{0,48}?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd"
+    rf"(?:{_Q_KEY_ATOM}{{0,48}}?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd"
     r"|secret|private[ \t\u00a0_-]?key|privatekey|authorization|cookie|credential"
     r"|(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z])))(?:s/n|s_n|sn|pwd)(?![A-Za-z])"
     r"|(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)"
     r"mac(?!_?[Oo][Ss][0-9]{0,3}(?![A-Za-z0-9]))"
     r"(?:s(?![A-Za-z])|[ \t\u00a0_-]?addr(?:ess(?:es)?|s)?)?(?:[0-9]{1,3})?)"
-    r"[^\r\n\"'\\]{0,48}+"
-    r"|(?:[^\r\n\"'\\]|\\[^\r\n]){0,48}\\[uxU0-7](?:[^\r\n\"'\\]|\\[^\r\n]){0,48}|sn))"
+    rf"{_Q_KEY_ATOM}{{0,48}}"
+    rf"|{_Q_KEY_ATOM}{{0,48}}\\[uxU0-7]{_Q_KEY_ATOM}{{0,48}}|sn)"
 )
 _OBF_KEY_Q_OPEN = r"(?:(?:[bBrRuUfF]{1,2})?(?:\\[\"']|[\"']))"
 _OBF_KEY_Q_CLOSE = r"(?:\\[\"']|[\"'])"
@@ -410,7 +412,8 @@ def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
     if seg_with_ws.isalnum():
         return False
     if (
-        _URL_SCHEME_START_RE.match(tok) or tok.startswith(("/Users/", "/home/", "/mnt/"))
+        _URL_SCHEME_START_RE.match(tok)
+        or tok.startswith(("/Device/", "/Users/", "/home/", "/mnt/", "/??/", "//?/", "//./"))
         or _is_url_hdr_break(seg_with_ws, 0, prev_ch)
     ):
         return True

@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import pathlib
+import sys
 import time
 
 from dualsense_bridge.doctor import _diag_log, _fs_primitives, _scrub, report_export
@@ -267,6 +268,7 @@ def test_p41b_r40_perf_002_yaml_scanners_strict_linear_scaling() -> None:
             "".join(f"{' ' * i}api_key:\n{' ' * (i + 1)}host: h{i}\n" for i in range(300)),
         ),
     ]
+    cov_mul = 3.5 if sys.gettrace() is not None else 1.0
     for name, small, big in cases:
         t0 = time.perf_counter()
         _scrub.scrub_pii_text(small)
@@ -274,11 +276,11 @@ def test_p41b_r40_perf_002_yaml_scanners_strict_linear_scaling() -> None:
         t0 = time.perf_counter()
         _scrub.scrub_pii_text(big)
         dt_b = (time.perf_counter() - t0) * 1000
-        assert dt_b < 250.0, f"{name}: big took {dt_b:.1f}ms (small {dt_s:.1f}ms)"
+        assert dt_b < 250.0 * cov_mul, f"{name}: big took {dt_b:.1f}ms (small {dt_s:.1f}ms)"
         t0 = time.perf_counter()
         _fs_primitives.scrub_url_secrets(big, max_len=2000)
         dt_u = (time.perf_counter() - t0) * 1000
-        assert dt_u < 350.0, f"{name}: url big took {dt_u:.1f}ms"
+        assert dt_u < 350.0 * cov_mul, f"{name}: url big took {dt_u:.1f}ms"
 
 
 def test_p41b_r40_bug_055_diag_log_handle_error_scrubs_raw_path(

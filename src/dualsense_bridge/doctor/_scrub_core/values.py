@@ -200,7 +200,8 @@ def _rewind_unclosed_ml(last_eol: int, first_log_eol: int, first_blank_eol: int)
 def _scan_ml_val_end(text: str, start: int, nl_pos: int, q: str, *, edq: bool = False) -> int:
     is_pem = _starts_pem_armor(text, start, nl_pos, edq=edq)
     same_q_key, same_q_kv = _ML_SAME_Q_KEY_RES[(q, edq)], _ML_SAME_Q_KV_RES[(q, edq)]
-    all_tok, lim, j, last_eol = True, min(len(text), start + 8192), nl_pos, nl_pos
+    lim = len(text) if is_pem else min(len(text), start + 8192)
+    all_tok, j, last_eol = True, nl_pos, nl_pos
     first_log_eol, first_blank_eol, log_streak = -1, -1, 0
     while j < lim:
         j += 2 if text.startswith("\r\n", j) else 1
@@ -269,8 +270,9 @@ def scan_wrapped_val(text: str, start: int) -> tuple[int, str, str, str]:
         while run < 16 and start + run < n and text[start + run] == "`":
             run += 1
         tok, body_s = "`" * run, start + run
-        allow_ml = run >= 3 or text[body_s : body_s + 24].lstrip().startswith("-----BEGIN ")
-        lim = min(n, body_s + (8192 if allow_ml else 4096))
+        is_pem = text[body_s : body_s + 48].lstrip().startswith("-----BEGIN ")
+        allow_ml = run >= 3 or is_pem
+        lim = len(text) if is_pem else min(n, body_s + (65536 if allow_ml else 4096))
         if not allow_ml:
             nl, cr = text.find("\n", body_s, lim), text.find("\r", body_s, lim)
             lim = min(lim, nl if nl != -1 else lim, cr if cr != -1 else lim)
@@ -295,8 +297,9 @@ def scan_wrapped_val(text: str, start: int) -> tuple[int, str, str, str]:
 
 
 def _scan_triple_quoted_val(text: str, start: int, tok: str) -> tuple[int, str, str, str]:
-    tlen = len(tok)
-    body_s, lim = start + tlen, min(len(text), start + tlen + 8192)
+    tlen, body_s = len(tok), start + len(tok)
+    is_pem = text[body_s : body_s + 48].lstrip().startswith("-----BEGIN ")
+    lim = len(text) if is_pem else min(len(text), body_s + 65536)
     pos = body_s
     while pos < lim and (j := text.find(tok, pos, lim)) != -1:
         bs, k = 0, j - 1
@@ -620,7 +623,8 @@ def search_prefix_near_sep(
         if key_end - win_lo >= 2 and (
             text[key_end - 1] in _KEY_END_CHARS or text[key_end - 1].isalnum()
         ):
-            m = prefix_re.search(text, win_lo, min(n, sm.end() + 16))
+            end_lim = min(n, sm.end() + (512 if text[sm.end() : sm.end() + 1] == "#" else 16))
+            m = prefix_re.search(text, win_lo, end_lim)
             if m is not None and m.start() <= sm.start() < m.end() <= sm.end():
                 return m
         pos = floor = sm.end()

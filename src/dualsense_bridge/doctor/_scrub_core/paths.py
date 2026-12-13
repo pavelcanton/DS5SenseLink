@@ -52,8 +52,8 @@ _KV_KEY_AHEAD = (
     r"(?:(?:api|private)[ \t\u00a0]+key[ \t\u00a0]*[:=]"
     r"|(?:serial[ \t\u00a0]+(?:no|num|number)"
     r"|mac[ \t\u00a0]+addr(?:ess(?:es)?|s)?)[ \t\u00a0]*[:=#]"
-    r"|bearer[ \t\u00a0]+\S|[\w.-]{1,48}(?:/[\w.-]{1,32})?(?:\*{1,3})?[ \t\u00a0]*:"
-    r"|[\w.-]{0,32}(?:serial|mac|s/n|sn)[\w.-]{0,16}[ \t\u00a0]*#)"
+    r"|bearer[ \t\u00a0]+\S|s/n[ \t\u00a0]*[:=#]|[\w.-]{1,48}(?:\*{1,3})?[ \t\u00a0]*:"
+    r"|[\w.-]{0,32}(?:serial|mac|sn)[\w.-]{0,16}[ \t\u00a0]*#)"
 )
 _ANY_EQ_AHEAD = r"(?:[\w.-]{1,48}=)"
 _COMMA_SAFE = rf",(?=[^{_PATH_STOP}])(?!\w[\w./ -]{{0,32}}[:=#])"
@@ -79,42 +79,51 @@ _STOPWORD_NOT_TITLE = (
     r"(?!(?:[^\s/]+[ \t]+){0,2}[^\s/]+/)" + rf"{_TITLE_WORD})"
 )
 _FILE_EXT_BEFORE_PROSE = (
-    rf"[^\s\\/\"'<>|;,\)\]\}}\r\n]+\.[A-Za-z][A-Za-z0-9]{{1,9}}[ \t]+{_PROSE_STOPWORDS}"
+    r"[^\s\\/\"'<>|;,\)\]\}\r\n]+\.[A-Za-z][A-Za-z0-9]{1,9}[ \t]+"
+    rf"(?:[-—–](?=[ \t]|$)|{_PROSE_STOPWORDS}"
+    r"|(?:check|verify|see|open|run|use|проверьте|откройте|используйте|смотрите)\b)"
 )
-_FS_TOK = r"[^\s\\/\"'<>|;,\)\]\}\r\n]"
-_FS_FILE_IDENT = (
-    rf"(?:{_FS_TOK}+(?:[ \t]+{_FS_TOK}+){{0,5}}\.[A-Za-z][A-Za-z0-9]{{0,9}}"
-    r"(?=$|[\s\"'.,;:!?)\]}])"
-    rf"|{_FS_TOK}*_{_FS_TOK}+"
-    rf"|(?-i:[A-Z\u0401\u0410-\u042f][a-z\u0451\u0430-\u044f]+[A-Z\u0401\u0410-\u042f]{_FS_TOK}*))"
+_FS_R2_TOK = r"[^\s\\/\"'<>|;,\(\)\[\]\{\}\r\n.]"
+_FS_CONFIRM_FILE = (
+    rf"(?=(?:{_FS_R2_TOK}+(?:[ \t]+(?!{_PROSE_STOPWORDS}){_FS_R2_TOK}+){{0,4}}"
+    r"\.[A-Za-z][A-Za-z0-9]{0,9}(?=$|[\s\"'.,;:!?)\]}])"
+    rf"|{_FS_R2_TOK}*_{_FS_R2_TOK}+(?=$|[ \t]*(?:$|[,;:!?)\]\}}\r\n]))))"
 )
-_FS_CONFIRM_AFTER = (
-    rf"(?=(?:{_FS_TOK}+(?:[ \t]+{_FS_TOK}+){{0,3}}[\\/]){{0,3}}{_FS_FILE_IDENT})"
+_FS_NON_TITLE_STOP = (
+    rf"(?:{_PROSE_VERBS}|(?-i:or|in|on|at|to|for|from|with|by|is|was|are|not|as|if|when"
+    r"|не|на|по|от|для|при|как|что|или|но|а|до|за|без|под|над"
+    r"|был|была|было|были|найден|найдена|найдено|удалён|удален|открыт|закрыт)\b)"
 )
 _DIR_CONT_GUARD = (
-    rf",?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
-    rf"(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
+    rf",?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})"
+    rf"(?!{_ACRONYM_SLASH})"
 )
 _BS_DIR_SEG = rf"(?:{_DIR_UNIT}(?:{_DIR_CONT_GUARD}{_DIR_UNIT}){{0,12}}(?:\\\\|\\))"
-_FS_DIR_TAIL = (
+_FS_DIR_PLAIN_OR_FILE = (
+    rf"(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH}){_DIR_UNIT}"
     rf"(?:(?:{_DIR_CONT_GUARD}(?!{_PROSE_STOPWORDS})(?!{_DATE_SLASH}){_DIR_UNIT}){{0,12}}/"
     rf"|(?:{_DIR_CONT_GUARD}(?!{_PROSE_VERBS})(?!{_DATE_SLASH}){_DIR_UNIT}){{1,12}}"
-    rf"/{_FS_CONFIRM_AFTER})"
+    rf"/{_FS_CONFIRM_FILE})"
+)
+_FS_DIR_TITLE_CONJ = (
+    rf"(?=(?-i:[A-Z\u0401\u0410-\u042f]))(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH}){_DIR_UNIT}"
+    rf"(?:{_DIR_CONT_GUARD}(?!{_FS_NON_TITLE_STOP})(?!{_DATE_SLASH}){_DIR_UNIT}){{1,12}}"
+    r"/(?=[^\s\\/\"'<>|;,\)\]\}\r\n])"
 )
 DIR_SEGMENT = (
-    rf"(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})"
-    rf"(?:{_BS_DIR_SEG}|(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH}){_DIR_UNIT}{_FS_DIR_TAIL}))"
+    rf"(?:(?!{_FILE_EXT_BEFORE_PROSE})"
+    rf"(?:{_BS_DIR_SEG}|{_FS_DIR_TITLE_CONJ}|{_FS_DIR_PLAIN_OR_FILE}))"
 )
 _NO_EXT_WORD = (
     rf"(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})(?:[^{_PATH_STOP}.]"
     rf"|['\u2019`](?=\w)|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_BALANCED_PAREN})+"
 )
 _EXT_WORD = (
-    rf"(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})(?!\d+\.\d+(?=$|[\s,.;:!?)\]}}]))"
+    rf"(?!{_ANY_EQ_AHEAD})(?!\d+\.\d+(?=$|[\s,.;:!?)\]}}]))"
     rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}"
     r"(?=$|[\s\"',;:|<>?*().,;!`«»「」『』【】（）“”„‘’])"
 )
-_EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
+_EXT_PATTERN = rf"(?:{_EXT_WORD}|(?:{_NO_EXT_WORD}[ \t]+){{1,5}}(?!{_KV_KEY_AHEAD}){_EXT_WORD})"
 _TAIL_WORD = (
     rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
     rf"(?!{_ANY_EQ_AHEAD})(?!{_ACRONYM_SLASH})(?![-—–](?:\s|$)){_SEG_UNIT}"
@@ -150,14 +159,22 @@ ENV_PII_RE = re.compile(rf"%(?:{_ENV_VAR_PAT})%", re.IGNORECASE)
 TILDE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_~])~[\\/](?:[^\s'\"<>|;,?*`«»「」『』【】（）“”„‘’\\]|\\(?!\"))*+"
 )
-ENV_PATH_RE = re.compile(
-    rf"%(?:{_ENV_VAR_PAT})%(?:\\\\|[\\/])"
-    r"(?:[^\s'\"<>|;,?*`«»「」『』【】（）“”„‘’\\]|\\(?!\"))*+",
-    re.IGNORECASE,
-)
+_ENV_PATH_CACHE: re.Pattern[str] | None = None
+
+
+def scrub_env_paths(text: str) -> str:
+    """Lazily compile space-aware %ENV%\\... path scrubber on first '%' hit."""
+    global _ENV_PATH_CACHE
+    if _ENV_PATH_CACHE is None:
+        _ENV_PATH_CACHE = re.compile(
+            rf"%(?:{_ENV_VAR_PAT})%(?:\\\\|[\\/])" + DIR_SEGMENT + r"*" + FINAL_SEGMENT,
+            re.IGNORECASE,
+        )
+    return _ENV_PATH_CACHE.sub("<path>", text)
+
 
 __all__ = [
-    "DIR_SEGMENT", "ENV_PATH_RE", "ENV_PII_RE", "ESCAPED_QUOTED_PATH_DQ_RE", "FINAL_SEGMENT",
+    "DIR_SEGMENT", "ENV_PII_RE", "ESCAPED_QUOTED_PATH_DQ_RE", "FINAL_SEGMENT",
     "JSON_ESC_LB", "PATH_PII_RE", "PATH_SEP", "QUOTED_PATH_DQ_RE", "QUOTED_PATH_SQ_RE",
-    "TILDE_PATH_RE",
+    "TILDE_PATH_RE", "scrub_env_paths",
 ]

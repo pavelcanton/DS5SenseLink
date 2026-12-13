@@ -403,7 +403,8 @@ def find_wrapped_url_close(text: str, url_start: int, url_end: int) -> int:
 
 _HTML_ATTR_OPEN_RE = re.compile(
     r"<[A-Za-z][A-Za-z0-9:_-]{0,31}"
-    r"(?:[ \t]+[^\r\n<>\"'=]+=(?:\"[^\r\n\"]*\"|'[^\r\n']*'|[^\s<>\"']+))*"
+    r"(?:[ \t]+[A-Za-z_][A-Za-z0-9:._-]{0,31}"
+    r"(?:=(?:\"[^\r\n\"]*\"|'[^\r\n']*'|[^\s<>\"']+))?)*"
     r"[ \t]+[A-Za-z][A-Za-z0-9:_-]{0,31}=$"
 )
 
