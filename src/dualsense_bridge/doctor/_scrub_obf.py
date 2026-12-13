@@ -931,28 +931,45 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
     "robin", "roman", "sandy", "stone", "storm", "sunny", "victor", "violet", "winter",
 })
 
-_BRK_OPEN_TO_CLOSE: dict[str, str] = {"[": "]", "{": "}", "(": ")"}
+_WRAPPED_URL_CLOSE: dict[str, str] = {"[": "]", "{": "}", "(": ")"}
+_BARE_EMAIL_TAIL_RE = re.compile(
+    r"^[ \t]*[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9.:/'?#])"
+)
 
 
-def _find_unmatched_bracket_csv_split(body: str) -> int:
-    bal = {"]": 0, "}": 0, ")": 0}
-    n = len(body)
-    for i, ch in enumerate(body):
-        cl = _BRK_OPEN_TO_CLOSE.get(ch)
-        if cl is not None:
-            bal[cl] += 1
+def _is_wrapped_csv_tail(after: str, want_close: str) -> bool:
+    if "://" in after or "@" not in after:
+        return True
+    em = _BARE_EMAIL_TAIL_RE.match(after)
+    return em is not None and after[em.end() : em.end() + 1] != want_close
+
+
+def _find_wrapped_url_close(text: str, url_start: int, url_end: int) -> int:
+    if url_start <= 0:
+        return -1
+    want_open = text[url_start - 1]
+    want_close = _WRAPPED_URL_CLOSE.get(want_open)
+    if want_close is None:
+        return -1
+    depth = 0
+    for i in range(url_start, url_end):
+        ch = text[i]
+        if ch == want_open:
+            depth += 1
             continue
-        if ch not in bal:
+        if ch != want_close:
             continue
-        if bal[ch] > 0:
-            bal[ch] -= 1
+        if depth > 0:
+            depth -= 1
             continue
-        if i + 1 < n and body[i + 1] == ",":
+        if i + 1 < url_end and text[i + 1] in ",;" and _is_wrapped_csv_tail(
+            text[i + 2 : url_end], want_close
+        ):
             return i
     return -1
 
 
 __all__ = [
-    "_ACTIVE_ENV_SKIP", "_AMBIGUOUS_ENGLISH_WORDS", "_find_unmatched_bracket_csv_split",
+    "_ACTIVE_ENV_SKIP", "_AMBIGUOUS_ENGLISH_WORDS", "_find_wrapped_url_close",
     "prepare_url_obf_text", "scan_edq_val", "scan_quoted_val", "strip_ansi_and_ctrl",
 ]

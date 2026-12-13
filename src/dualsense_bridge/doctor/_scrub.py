@@ -32,7 +32,7 @@ from ._scrub_obf import (
     _AMBIGUOUS_ENGLISH_WORDS,
     _ANSI_ESC_RE,
     _IPV6_BODY,
-    _find_unmatched_bracket_csv_split,
+    _find_wrapped_url_close,
     strip_ansi_and_ctrl,
 )
 
@@ -58,7 +58,7 @@ _ESCAPED_QUOTED_PATH_DQ_RE = re.compile(
 )
 _QUOTED_PATH_DQ_RE = re.compile(
     r'(?<!\\)"(?:' + _QUOTED_PATH_PREFIX
-    + r'(?:\\"(?![\s,;)\]}]|$)|\\[^"\r\n]|\\(?=")|[^\\\r\n"])++|%[A-Za-z_][A-Za-z0-9_()]*%)"',
+    + r'(?:\\"(?![\s,;.)\]}]|$)|\\[^"\r\n]|\\(?=")|[^\\\r\n"])++|%[A-Za-z_][A-Za-z0-9_()]*%)"',
     re.IGNORECASE,
 )
 _QUOTED_PATH_SQ_RE = re.compile(
@@ -71,7 +71,11 @@ _NEXT_PATH_OR_FLAG = (
     rf"|\\\\{_WIN_SYS_ROOTS}\\\\|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
     r"|file://|//[^/\r\n\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
 )
-_PROSE_STOPWORDS = r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when)\b"
+_PROSE_STOPWORDS = (
+    r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when"
+    r"|не|и|в|на|с|по|из|к|от|для|при|как|что|или|но|а|у|о|до|за|без|под|над"
+    r"|был|была|было|были|найден|найдена|найдено|удалён|удален|открыт|закрыт)\b"
+)
 _PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’"
 _ATOM_CHAR = rf"(?:[^{_PATH_STOP}]|'(?=[A-Za-z0-9])|,(?=[^{_PATH_STOP}]))"
 _BALANCED_PAREN = rf"\([^{_PATH_STOP}]+\)"
@@ -174,7 +178,10 @@ _URL_CREDS_RE = re.compile(
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
 _HOST_ONLY_OR_PORT_RE = re.compile(
-    r"^(?:localhost|[A-Za-z0-9-]+:\d{1,5}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?)$",
+    r"^(?:localhost"
+    r"|\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_~.-]+)?\](?::\d{1,5})?"
+    r"|[A-Za-z0-9-]+:\d{1,5}"
+    r"|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?)$",
     re.IGNORECASE,
 )
 _CSV_EMAIL_LOCAL_RE = re.compile(r"^'(?:,[ \t]*|[ \t]+)[A-Za-z0-9._%+-]+$")
@@ -326,19 +333,11 @@ def _get_home_patterns() -> tuple[re.Pattern[str], ...]:
         return ()
     if _HOME_PATTERNS_CACHE is not None and _HOME_PATTERNS_CACHE[0] == home_raw:
         return _HOME_PATTERNS_CACHE[1]
-    variants = [home_raw]
-    posix_home = home_raw.replace("\\", "/")
-    if posix_home != home_raw:
-        variants.append(posix_home)
-    escaped_home = home_raw.replace("\\", "\\\\")
-    if escaped_home != home_raw:
-        variants.append(escaped_home)
+    h = home_raw
+    variants = dict.fromkeys((h, h.replace("\\", "/"), h.replace("\\", "\\\\")))
     pats = tuple(
-        re.compile(
-            re.escape(variant) + rf"(?:{_PATH_SEP}{_DIR_SEGMENT}*{_FINAL_SEGMENT})?",
-            re.IGNORECASE,
-        )
-        for variant in variants
+        re.compile(re.escape(v) + rf"(?:{_PATH_SEP}{_DIR_SEGMENT}*{_FINAL_SEGMENT})?", re.I)
+        for v in variants
     )
     _HOME_PATTERNS_CACHE = (home_raw, pats)
     return pats
@@ -362,18 +361,25 @@ def _split_url_creds_at(match: re.Match[str], before: str, tail: str) -> str | N
 
 
 def _scrub_url_creds_repl(match: re.Match[str]) -> str:
-    p, body = match.start(), match.group(2)
+    p, body, s = match.start(), match.group(2), match.string
     if '\\"' in body and (em := _EDQ_JSON_SEP_RE.search(body)) is not None:
         res = _split_url_creds_at(match, body[: em.start()], body[em.start() :])
         if res is not None:
             return res
-    if any(c in body for c in "]})") and (pos := _find_unmatched_bracket_csv_split(body)) > 0:
-        res = _split_url_creds_at(match, body[:pos], body[pos:])
-        if res is not None:
-            return res
-    if p > 0 and match.string[p - 1] == "'" and (sm := _SQ_WRAP_STOP_RE.search(body)) is not None:
+    if p > 0 and s[p - 1] in "[{(" and any(c in body for c in "]})"):
+        scan_end = match.end()
+        lim = min(len(s), scan_end + 128)
+        while scan_end < lim and not s[scan_end].isspace():
+            scan_end += 1
+        split_at = _find_wrapped_url_close(s, p, scan_end)
+        if match.start(2) < split_at < match.end(2):
+            rel = split_at - match.start(2)
+            res = _split_url_creds_at(match, body[:rel], body[rel:])
+            if res is not None:
+                return res
+    if p > 0 and s[p - 1] == "'" and (sm := _SQ_WRAP_STOP_RE.search(body)) is not None:
         before, tail = body[: sm.start()], body[sm.start() :]
-        after_at = match.string[match.end() : match.end() + 128]
+        after_at = s[match.end() : match.end() + 128]
         if _CSV_EMAIL_LOCAL_RE.match(tail) and _AFTER_AT_EMAIL_RE.match(after_at):
             res = _split_url_creds_at(match, before, tail)
             if res is not None:
@@ -382,21 +388,14 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
 
 
 def _scrub_prefix_values(
-    text: str,
-    prefix_re: re.Pattern[str],
-    *,
-    quoted_only: bool = False,
-    key_filter: Callable[[str], bool] | None = None,
-    use_sep_scan: bool = True,
+    text: str, prefix_re: re.Pattern[str], *, quoted_only: bool = False,
+    key_filter: Callable[[str], bool] | None = None, use_sep_scan: bool = True,
 ) -> str:
     out: list[str] = []
-    cursor, n = 0, len(text)
-    close_cache: list[Any] = [None, None]
+    cursor, n, close_cache = 0, len(text), [None, None]
     while cursor < n:
-        m = (
-            search_prefix_near_sep(text, prefix_re, cursor)
-            if use_sep_scan
-            else prefix_re.search(text, cursor)
+        m = search_prefix_near_sep(text, prefix_re, cursor) if use_sep_scan else prefix_re.search(
+            text, cursor
         )
         if m is None:
             out.append(text[cursor:])
@@ -407,9 +406,9 @@ def _scrub_prefix_values(
             cursor = val_start
             continue
         kq = m.group("kq") if "kq" in prefix_re.groupindex else None
-        crossed_nl = "\n" in text[m.start() : val_start]
         scanned = scan_prefix_value(
-            text, val_start, quoted_only, kq=kq, crossed_nl=crossed_nl, close_cache=close_cache
+            text, val_start, quoted_only, kq=kq,
+            crossed_nl="\n" in text[m.start() : val_start], close_cache=close_cache,
         )
         out.append(text[cursor:val_start])
         if scanned is None:
@@ -417,8 +416,9 @@ def _scrub_prefix_values(
             continue
         end_pos, inner, w_open, w_close = scanned
         low_in = inner.strip().lower()
-        safe_uq = (not w_open) and low_in in _JSON_SAFE_HEADER_VALS
-        if (w_open and inner == "") or low_in in _KV_SAFE_PLACEHOLDERS or safe_uq:
+        if (w_open and inner == "") or low_in in _KV_SAFE_PLACEHOLDERS or (
+            not w_open and low_in in _JSON_SAFE_HEADER_VALS
+        ):
             out.append(text[val_start:end_pos])
         else:
             out.append(f"{w_open}[REDACTED]{w_close}")
@@ -564,7 +564,7 @@ def _scrub_unquoted_raw_header(
             end_pos, _ = scan_balanced_container(
                 text, nl_i, escaped_dq=False, close_cache=close_cache
             )
-            return end_pos, text[start:nl_i] + "[REDACTED]"
+            return _scan_raw_header_end(text, end_pos, in_q), text[start:nl_i] + "[REDACTED]"
     end_pos = _scan_raw_header_end(text, start, in_q)
     raw_val = text[start:end_pos]
     stripped = raw_val.strip()
@@ -670,9 +670,9 @@ def _scrub_hwids(cleaned: str) -> str:
     low = cleaned.lower()
     if "bth" in low:
         cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
-    if "hid" in low:
+    if "hid\\" in low or "hid#" in low:
         cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
-    if "usb" in low or "hid" in low:
+    if "vid_" in low and "pid_" in low and ("usb" in low or "hid" in low):
         cleaned = _USB_HWID_RE.sub(_scrub_usb_hwid_repl, cleaned)
     return cleaned
 

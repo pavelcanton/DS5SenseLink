@@ -17,7 +17,6 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 from dualsense_bridge.doctor._scrub import (
-    _HOST_ONLY_OR_PORT_RE,
     _URL_CREDS_RE,
     _is_json_text_secret_key,
     _is_mac_key,
@@ -41,7 +40,7 @@ from dualsense_bridge.doctor._scrub_json import (
 )
 from dualsense_bridge.doctor._scrub_obf import (
     _OBF_STRIP_RE,
-    _find_unmatched_bracket_csv_split,
+    _find_wrapped_url_close,
     prepare_url_obf_text,
 )
 
@@ -523,29 +522,12 @@ def _trim_unbalanced_url_closers(
     return rest[:end], "".join(reversed(suf))
 
 
-def _split_unmatched_authority_csv(rest: str) -> tuple[str, str]:
-    authority_pre = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-    if not any(ch in authority_pre for ch in "]})"):
-        return rest, ""
-    split_pos = _find_unmatched_bracket_csv_split(authority_pre)
-    if split_pos <= 0:
-        return rest, ""
-    before = authority_pre[:split_pos]
-    host_cand = before.rsplit("@", 1)[-1]
-    if _HOST_ONLY_OR_PORT_RE.match(host_cand) is None:
-        return rest, ""
-    return before, rest[split_pos:]
-
-
 def _scrub_clean_single_url(
     scheme_prefix: str, clean_rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False
 ) -> str:
     rest, suffix = _trim_unbalanced_url_closers(
         clean_rest, sq_wrapped=sq_wrapped, edq_wrapped=edq_wrapped
     )
-    rest, csv_tail = _split_unmatched_authority_csv(rest)
-    if csv_tail:
-        suffix = csv_tail + suffix
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
     if "&" in path_part and "=" in path_part.split("&", 1)[1]:
@@ -650,6 +632,9 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
                 cursor = m.end()
                 continue
             end = _scan_url_span_end(text, m.end(), q_ctx)
+            split_at = _find_wrapped_url_close(text, m.start(), end)
+            if split_at != -1:
+                end = split_at
             out.append(text[cursor : m.start()])
             out.append(
                 _scrub_clean_single_url(
@@ -659,6 +644,9 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
             cursor = end
             continue
         end = _scan_url_span_end(text, m.end(), q_ctx)
+        split_at = _find_wrapped_url_close(text, m.start(), end)
+        if split_at != -1:
+            end = split_at
         rel = m.group("rel0") or m.group("rel") or ""
         _, suf = _trim_unbalanced_url_closers(
             text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w
@@ -801,7 +789,10 @@ def scrub_url_secrets(
         if pairs
         else plain
     )
-    if _OBF_STRIP_RE.search(text) is not None and '"' in res and ("{" in res or "[" in res):
+    has_ctrl_or_obf = (
+        "\n" in text or "\r" in text or "\t" in text or _OBF_STRIP_RE.search(text) is not None
+    )
+    if has_ctrl_or_obf and '"' in res and ("{" in res or "[" in res):
         post_masked, post_pairs = _mask_embedded_json_spans(res, extra_secrets=extra_secrets)
         if post_pairs:
             res = _restore_url_json_pairs(
