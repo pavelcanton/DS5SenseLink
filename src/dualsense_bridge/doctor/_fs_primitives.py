@@ -20,10 +20,10 @@ from dualsense_bridge.doctor._scrub import (
     _URL_CREDS_RE,
     _is_json_text_secret_key,
     _is_mac_key,
-    _is_mac_val,
     _scrub_pii_text_plain,
     _scrub_url_creds_repl,
     _strip_ansi_and_ctrl,
+    mask_mac_address,
     scrub_pii_text,
 )
 from dualsense_bridge.doctor._scrub_json import (
@@ -81,7 +81,7 @@ _URL_OR_Q_CAND_RE = re.compile(
     rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
-_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>]++|{_URL_TAG_TOK})*+")
+_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>»」』】”]++|{_URL_TAG_TOK})*+")
 _DQ_URL_END_RE = re.compile(
     rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
     r'|"(?![\s;>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
@@ -336,6 +336,7 @@ def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
     tmp = dest.with_name(f".{safe_stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         with tmp.open("xb") as fh:
+            _verify_open_handle_path(fh.fileno(), tmp)
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
@@ -703,7 +704,9 @@ def _scrub_url_plain(text: str, *, extra_pats: list[re.Pattern[str]], keep_nl: b
     scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
     if not keep_nl:
         scrubbed = _UNICODE_LINE_BREAK_RE.sub(" ", scrubbed)
-    scrubbed = _WIN_PATH_RE.sub("<path>", _scrub_pii_text_plain(scrubbed))
+    scrubbed = _scrub_pii_text_plain(scrubbed)
+    if any(ch in scrubbed for ch in "\\/:"):
+        scrubbed = _WIN_PATH_RE.sub("<path>", scrubbed)
     return scrubbed if keep_nl else _CTRL_CHARS_RE.sub(" ", scrubbed).strip()
 
 
@@ -714,29 +717,37 @@ def scrub_url_secrets(
     if max_len <= 0:
         return ""
     extra_pats = _collect_secret_patterns(extra_secrets)
+    norm = _strip_ansi_and_ctrl(text, url_mode=True)
+    if "{" in norm or "[" in norm:
+        def _leaf_json(s: str) -> str:
+            return _scrub_url_plain(s, extra_pats=extra_pats, keep_nl=True)
 
-    def _leaf_json(s: str) -> str:
-        return _scrub_url_plain(s, extra_pats=extra_pats, keep_nl=True)
+        def _outer_json(s: str) -> str:
+            return _CTRL_CHARS_RE.sub(" ", _scrub_url_plain(s, extra_pats=extra_pats, keep_nl=True))
 
-    structured = _scrub_json_text(
-        text,
-        scrub_leaf=_leaf_json,
-        is_secret_key=_is_json_text_secret_key,
-        is_mac_key=_is_mac_key,
-        is_mac_val=_is_mac_val,
-    )
-    if structured is None:
-        structured = _scrub_embedded_json_text(
-            text,
+        structured = _scrub_json_text(
+            norm,
             scrub_leaf=_leaf_json,
             is_secret_key=_is_json_text_secret_key,
             is_mac_key=_is_mac_key,
-            is_mac_val=_is_mac_val,
+            mask_mac=mask_mac_address,
+            single_line=True,
         )
-    if structured is not None:
-        for pat in extra_pats:
-            structured = pat.sub("<redacted>", structured)
-        return _truncate_scrubbed(structured.strip(), max_len)
+        if structured is None:
+            structured = _scrub_embedded_json_text(
+                norm,
+                scrub_leaf=_leaf_json,
+                is_secret_key=_is_json_text_secret_key,
+                is_mac_key=_is_mac_key,
+                mask_mac=mask_mac_address,
+                scrub_outer=_outer_json,
+                single_line=True,
+            )
+        if structured is not None:
+            for pat in extra_pats:
+                structured = pat.sub("<redacted>", structured)
+            cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", structured)).strip()
+            return _truncate_scrubbed(cleaned, max_len)
     return _truncate_scrubbed(_scrub_url_plain(text, extra_pats=extra_pats, keep_nl=False), max_len)
 
 

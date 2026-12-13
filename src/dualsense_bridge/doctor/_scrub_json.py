@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import re
 from collections.abc import Callable
 from typing import Any
@@ -15,12 +16,18 @@ _JSON_MAX_BYTES = 524288
 _JSON_SAFE_VALS: frozenset[str] = frozenset(
     {"", "n/a", "none", "<redacted>", "[redacted]", "redacted"}
 )
-_NOT_JSON: object = object()
-_EMBED_KEY_RE = re.compile(r"([A-Za-z0-9_./-]{1,48})=$")
-_RAW_HDR_LINE_RE = re.compile(
-    r"(?:^|[\s\"'])(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)[ \t\u00a0]*[:=]",
-    re.IGNORECASE,
+_JSON_OUTSIDE_STR_CHARS: frozenset[str] = frozenset(
+    ' \t\r\n{}[],:"-0123456789.eE+truefalsn'
 )
+_JSON_ARR_START_CHARS: frozenset[str] = frozenset('"{}[]-0123456789tfn')
+_JSON_TRAIL_CHARS: frozenset[str] = frozenset(" \t\r\n,;)]}.!?")
+_SQ_BEFORE_CHARS: frozenset[str] = frozenset(" \t\r\n=:,(;")
+_NOT_JSON: object = object()
+_RAW_HDR_LINE_RE = re.compile(
+    r"(?:^|[\s\"',;])(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)[ \t\u00a0]*[:=]",
+    re.IGNORECASE | re.MULTILINE,
+)
+_KEY_SEP_SPLIT_RE = re.compile(r"[\s,;(\[{\"'<>]+")
 
 _ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -113,6 +120,13 @@ def _reject_json_const(_val: str) -> Any:
     raise ValueError("Non-standard JSON constant")
 
 
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("Non-finite JSON float")
+    return val
+
+
 def _check_json_depth(text: str) -> bool:
     depth, in_s, esc = 0, False, False
     for ch in text:
@@ -142,41 +156,121 @@ def _parse_strict_json_bounded(text: str) -> Any:
     if not _check_json_depth(text):
         return _NOT_JSON
     try:
-        return json.loads(text, parse_constant=_reject_json_const)
+        return json.loads(
+            text, parse_constant=_reject_json_const, parse_float=_parse_finite_float
+        )
     except (ValueError, RecursionError):
         return _NOT_JSON
 
 
-def _dump_json_like(obj: Any, orig: str) -> str:
+def _dump_json_like(obj: Any, orig: str, *, single_line: bool = False) -> str:
     ensure_ascii = orig.isascii()
-    if "\n" in orig:
-        return json.dumps(obj, ensure_ascii=ensure_ascii, indent=2)
+    if not single_line and "\n" in orig:
+        return json.dumps(obj, ensure_ascii=ensure_ascii, indent=2, allow_nan=False)
     seps = (", ", ": ") if (": " in orig or ", " in orig) else (",", ":")
-    return json.dumps(obj, ensure_ascii=ensure_ascii, separators=seps)
+    return json.dumps(obj, ensure_ascii=ensure_ascii, separators=seps, allow_nan=False)
 
 
-def _find_balanced_json_span(text: str, start: int, limit: int) -> int:
+def _looks_like_json_open(text: str, start: int) -> bool:
+    n, j = len(text), start + 1
+    lim = min(n, start + 17)
+    while j < lim and text[j] in " \t\r\n":
+        j += 1
+    if j >= n:
+        return False
+    nxt = text[j]
+    return (nxt in ('"', "}")) if text[start] == "{" else (nxt in _JSON_ARR_START_CHARS)
+
+
+def _find_balanced_json_span(text: str, start: int, limit: int) -> tuple[int, int]:
     open_ch = text[start]
     close_ch = "}" if open_ch == "{" else "]"
     depth, in_s, esc = 0, False, False
     for i in range(start, limit):
         ch = text[i]
         if in_s:
+            if ch in ("\r", "\n"):
+                return -1, i - start + 1
             in_s = not (not esc and ch == '"')
             esc = (not esc) and ch == "\\"
             continue
+        if ch not in _JSON_OUTSIDE_STR_CHARS:
+            return -1, i - start + 1
         if ch == '"':
             in_s = True
             continue
         if ch == open_ch:
             depth += 1
             if depth > _JSON_STRUCT_MAX_DEPTH:
-                return -1
+                return -1, i - start + 1
         elif ch == close_ch:
             depth -= 1
             if depth == 0:
-                return i + 1
+                return i + 1, i - start + 1
+    return -1, limit - start
+
+
+def _key_before_sep_is_sensitive(
+    text: str,
+    sep_pos: int,
+    is_secret_key: Callable[[str], bool],
+    is_mac_key: Callable[[str], bool],
+) -> bool:
+    lo = max(0, sep_pos - 64)
+    nl = text.rfind("\n", lo, sep_pos)
+    if nl != -1:
+        lo = nl + 1
+    left = text[lo:sep_pos].rstrip(" \t\u00a0")
+    if not left:
+        return False
+    if left[-1] in ('"', "'"):
+        q = left[-1]
+        open_q = left.rfind(q, 0, len(left) - 1)
+        if open_q != -1:
+            qkey = left[open_q + 1 : -1]
+            return is_secret_key(qkey) or is_mac_key(qkey)
+    parts = [p for p in _KEY_SEP_SPLIT_RE.split(left) if p]
+    if not parts:
+        return False
+    cands = (parts[-1], f"{parts[-2]} {parts[-1]}") if len(parts) >= 2 else (parts[-1],)
+    return any(is_secret_key(c) or is_mac_key(c) for c in cands)
+
+
+def _has_url_prefix_before(text: str, end_pos: int, line_start: int) -> bool:
+    lo = max(line_start, end_pos - 96)
+    j = end_pos
+    while j > lo and text[j - 1] not in " \t\r\n":
+        j -= 1
+    tok = text[j:end_pos]
+    return "://" in tok or "?" in tok or "&" in tok or "#" in tok
+
+
+def _find_prev_sep_pos(text: str, end_pos: int) -> int:
+    lo = max(0, end_pos - 64)
+    j = end_pos - 1
+    crossed_nl = False
+    while j >= lo:
+        ch = text[j]
+        if ch in " \t\u00a0":
+            j -= 1
+            continue
+        if ch in ("\r", "\n") and not crossed_nl:
+            crossed_nl = True
+            j -= 1
+            continue
+        return j if ch in ":=#" else -1
     return -1
+
+
+def _advance_line_state(text: str, pos: int, state: list[int]) -> None:
+    if pos <= state[1]:
+        return
+    n = len(text)
+    nl_prev = text.rfind("\n", state[1], pos)
+    state[0] = nl_prev + 1 if nl_prev != -1 else state[0]
+    nl_next = text.find("\n", pos)
+    state[1] = n if nl_next == -1 else nl_next
+    state[2] = -2
 
 
 def _can_start_embedded_json(
@@ -184,62 +278,38 @@ def _can_start_embedded_json(
     start: int,
     is_secret_key: Callable[[str], bool],
     is_mac_key: Callable[[str], bool],
-    hdr_cache: list[int],
+    line_state: list[int],
 ) -> bool:
     if start == 0:
         return True
     prev = text[start - 1]
-    if prev not in ("'", "=") and not prev.isspace():
+    if prev not in " \t\r\n=:('":
         return False
-    line_start = text.rfind("\n", 0, start) + 1
-    if hdr_cache[0] != line_start:
-        hdr_cache[0] = line_start
-        hdr_cache[1] = 1 if _RAW_HDR_LINE_RE.search(text, line_start, start) is not None else 0
-    elif hdr_cache[1] == 0 and _RAW_HDR_LINE_RE.search(text, hdr_cache[2], start) is not None:
-        hdr_cache[1] = 1
-    hdr_cache[2] = start
-    if hdr_cache[1]:
+    _advance_line_state(text, start, line_state)
+    if line_state[2] == -2:
+        m_hdr = _RAW_HDR_LINE_RE.search(text, line_state[0], line_state[1])
+        line_state[2] = m_hdr.start() if m_hdr is not None else -1
+    if line_state[2] != -1 and line_state[2] < start:
         return False
-    if prev == "'":
-        return True
-    if prev.isspace():
-        j = start - 1
-        while j >= line_start and text[j].isspace():
-            j -= 1
-        return j < line_start or text[j] not in ":=#"
-    tok_start = start - 1
-    while (
-        tok_start > line_start
-        and not text[tok_start - 1].isspace()
-        and text[tok_start - 1] not in "'\""
-    ):
-        tok_start -= 1
-    prefix = text[tok_start:start]
-    if "://" in prefix or "?" in prefix or "&" in prefix:
+    eff = start - 1 if prev in ("'", "(") else start
+    if prev == "'" and eff > 0 and text[eff - 1] not in _SQ_BEFORE_CHARS:
         return False
-    m = _EMBED_KEY_RE.search(prefix)
-    if m is None:
+    if _has_url_prefix_before(text, eff, line_state[0]):
         return False
-    key = m.group(1)
-    return not is_secret_key(key) and not is_mac_key(key)
+    sep_pos = _find_prev_sep_pos(text, eff)
+    return sep_pos == -1 or not _key_before_sep_is_sensitive(
+        text, sep_pos, is_secret_key, is_mac_key
+    )
 
 
-def _scrub_mac_json_val(
-    val: Any,
-    scrub_leaf: Callable[[str], str],
-    is_mac_val: Callable[[str], bool],
-) -> Any:
+def _scrub_mac_json_val(val: Any, mask_mac: Callable[[str], str]) -> Any:
     if val is None or isinstance(val, bool):
         return val
     if isinstance(val, str):
         if val.strip().lower() in _JSON_SAFE_VALS:
             return val
-        return "<mac>" if is_mac_val(val) else scrub_leaf(val)
-    if isinstance(val, int):
-        return "<mac>" if is_mac_val(str(val)) else val
-    if isinstance(val, (list, dict)):
-        return "[REDACTED]"
-    return val
+        return mask_mac(val)
+    return "[REDACTED]"
 
 
 def _scrub_secret_json_val(val: Any) -> Any:
@@ -255,7 +325,7 @@ def _scrub_json_str(
     scrub_leaf: Callable[[str], str],
     is_secret_key: Callable[[str], bool],
     is_mac_key: Callable[[str], bool],
-    is_mac_val: Callable[[str], bool],
+    mask_mac: Callable[[str], str],
     rem_depth: int,
 ) -> str:
     if rem_depth > 0:
@@ -264,7 +334,7 @@ def _scrub_json_str(
             scrub_leaf=scrub_leaf,
             is_secret_key=is_secret_key,
             is_mac_key=is_mac_key,
-            is_mac_val=is_mac_val,
+            mask_mac=mask_mac,
             max_depth=rem_depth - 1,
         )
         if nested is not None:
@@ -274,7 +344,7 @@ def _scrub_json_str(
             scrub_leaf=scrub_leaf,
             is_secret_key=is_secret_key,
             is_mac_key=is_mac_key,
-            is_mac_val=is_mac_val,
+            mask_mac=mask_mac,
             max_depth=rem_depth - 1,
         )
         if embedded is not None:
@@ -287,32 +357,32 @@ def _scrub_json_node(
     scrub_leaf: Callable[[str], str],
     is_secret_key: Callable[[str], bool],
     is_mac_key: Callable[[str], bool],
-    is_mac_val: Callable[[str], bool],
+    mask_mac: Callable[[str], str],
     rem_depth: int,
 ) -> Any:
     if isinstance(node, dict):
         out: dict[str, Any] = {}
         for k, v in node.items():
-            is_url_k = "://" in k
-            has_pii_k = any(t in k for t in ("://", "@", "\\", "/Users/", "/home/"))
-            nk = scrub_leaf(k) if has_pii_k else k
-            pol_k = nk if is_url_k else k
-            if is_secret_key(pol_k):
+            nk = scrub_leaf(k)
+            is_url_k = ("://" in k) or (k.startswith("/") and "?" in k)
+            sec_k = is_secret_key(nk) if is_url_k else (is_secret_key(k) or is_secret_key(nk))
+            mac_k = is_mac_key(nk) if is_url_k else (is_mac_key(k) or is_mac_key(nk))
+            if sec_k:
                 out[nk] = _scrub_secret_json_val(v)
-            elif is_mac_key(pol_k):
-                out[nk] = _scrub_mac_json_val(v, scrub_leaf, is_mac_val)
+            elif mac_k:
+                out[nk] = _scrub_mac_json_val(v, mask_mac)
             else:
                 out[nk] = _scrub_json_node(
-                    v, scrub_leaf, is_secret_key, is_mac_key, is_mac_val, rem_depth
+                    v, scrub_leaf, is_secret_key, is_mac_key, mask_mac, rem_depth
                 )
         return out
     if isinstance(node, list):
         return [
-            _scrub_json_node(it, scrub_leaf, is_secret_key, is_mac_key, is_mac_val, rem_depth)
+            _scrub_json_node(it, scrub_leaf, is_secret_key, is_mac_key, mask_mac, rem_depth)
             for it in node
         ]
     if isinstance(node, str):
-        return _scrub_json_str(node, scrub_leaf, is_secret_key, is_mac_key, is_mac_val, rem_depth)
+        return _scrub_json_str(node, scrub_leaf, is_secret_key, is_mac_key, mask_mac, rem_depth)
     return node
 
 
@@ -322,57 +392,74 @@ def scrub_json_text(
     scrub_leaf: Callable[[str], str],
     is_secret_key: Callable[[str], bool],
     is_mac_key: Callable[[str], bool],
-    is_mac_val: Callable[[str], bool],
+    mask_mac: Callable[[str], str],
     max_depth: int = 4,
+    single_line: bool = False,
 ) -> str | None:
     """Structurally parse, scrub, and re-serialize a valid JSON object/array string."""
     if not text or len(text) > _JSON_MAX_BYTES:
         return None
-    s = text.strip()
+    s = text.strip(" \t\r\n")
     if len(s) < 2 or (s[0], s[-1]) not in (("{", "}"), ("[", "]")):
         return None
     parsed = _parse_strict_json_bounded(s)
     if parsed is _NOT_JSON:
         return None
     cleaned = _scrub_json_node(
-        parsed, scrub_leaf, is_secret_key, is_mac_key, is_mac_val, max_depth
+        parsed, scrub_leaf, is_secret_key, is_mac_key, mask_mac, max_depth
     )
-    lead_n = len(text) - len(text.lstrip())
-    trail_n = len(text) - len(text.rstrip())
+    dumped = _dump_json_like(cleaned, s, single_line=single_line)
+    if single_line:
+        return dumped
+    lead_n = len(text) - len(text.lstrip(" \t\r\n"))
+    trail_n = len(text) - len(text.rstrip(" \t\r\n"))
     lead = text[:lead_n]
     trail = text[len(text) - trail_n :] if trail_n else ""
-    return f"{lead}{_dump_json_like(cleaned, s)}{trail}"
+    return f"{lead}{dumped}{trail}"
+
+
+def _valid_embed_tail(text: str, end: int, opened_sq: bool) -> bool:
+    n = len(text)
+    if opened_sq:
+        if end >= n or text[end] != "'":
+            return False
+        return end + 1 == n or text[end + 1] in _JSON_TRAIL_CHARS
+    return end == n or text[end] in _JSON_TRAIL_CHARS
 
 
 def _try_scrub_embed(
     text: str,
     start: int,
-    budget: int,
+    fail_budget: int,
     scrub_leaf: Callable[[str], str],
     is_secret_key: Callable[[str], bool],
     is_mac_key: Callable[[str], bool],
-    is_mac_val: Callable[[str], bool],
+    mask_mac: Callable[[str], str],
     max_depth: int,
+    single_line: bool,
 ) -> tuple[int, str | None, int]:
     n = len(text)
-    end = _find_balanced_json_span(text, start, min(n, start + budget))
+    end, scanned = _find_balanced_json_span(text, start, min(n, start + fail_budget))
     if end == -1:
-        return -1, None, 0
-    rem = budget - (end - start)
-    if end < n and not (text[end].isspace() or text[end] in "',;)"):
-        return start + 1, None, rem
+        return start + 1, None, fail_budget - scanned
+    opened_sq = start > 0 and text[start - 1] == "'"
+    if not _valid_embed_tail(text, end, opened_sq):
+        return start + 1, None, fail_budget - scanned
     cand = text[start:end]
     if '"' not in cand:
-        return end, None, rem
+        return end, None, fail_budget
     res = scrub_json_text(
         cand,
         scrub_leaf=scrub_leaf,
         is_secret_key=is_secret_key,
         is_mac_key=is_mac_key,
-        is_mac_val=is_mac_val,
+        mask_mac=mask_mac,
         max_depth=max_depth,
+        single_line=single_line,
     )
-    return (end, res, rem) if res is not None else (start + 1, None, rem)
+    if res is not None:
+        return end, res, fail_budget
+    return start + 1, None, fail_budget - scanned
 
 
 def scrub_embedded_json_text(
@@ -381,36 +468,41 @@ def scrub_embedded_json_text(
     scrub_leaf: Callable[[str], str],
     is_secret_key: Callable[[str], bool],
     is_mac_key: Callable[[str], bool],
-    is_mac_val: Callable[[str], bool],
+    mask_mac: Callable[[str], str],
+    scrub_outer: Callable[[str], str] | None = None,
     max_depth: int = 3,
+    single_line: bool = False,
 ) -> str | None:
     """Structurally scrub valid embedded JSON containers inside a plain log line in O(N)."""
     if not text or len(text) > _JSON_MAX_BYTES or '"' not in text:
         return None
     if "{" not in text and "[" not in text:
         return None
-    n, out, cursor, i, attempts, budget = len(text), [], 0, 0, 0, len(text) * 2
-    hdr_cache = [-1, 0, 0]
-    while i < n and attempts < 16 and budget > 0:
-        if text[i] not in "{[" or not _can_start_embedded_json(
-            text, i, is_secret_key, is_mac_key, hdr_cache
-        ):
+    n = len(text)
+    first_nl = text.find("\n")
+    line_state = [0, n if first_nl == -1 else first_nl, -2]
+    outer_fn = scrub_outer if scrub_outer is not None else scrub_leaf
+    out: list[str] = []
+    cursor, i, fail_budget = 0, 0, max(4096, n * 2)
+    while i < n and fail_budget > 0:
+        if text[i] not in "{[" or not _looks_like_json_open(text, i):
             i += 1
             continue
-        attempts += 1
-        nxt, res, budget = _try_scrub_embed(
-            text, i, budget, scrub_leaf, is_secret_key, is_mac_key, is_mac_val, max_depth
+        if not _can_start_embedded_json(text, i, is_secret_key, is_mac_key, line_state):
+            i += 1
+            continue
+        nxt, res, fail_budget = _try_scrub_embed(
+            text, i, fail_budget, scrub_leaf, is_secret_key, is_mac_key,
+            mask_mac, max_depth, single_line,
         )
-        if nxt == -1:
-            break
         if res is not None:
-            out.append(scrub_leaf(text[cursor:i]))
+            out.append(outer_fn(text[cursor:i]))
             out.append(res)
             cursor = nxt
         i = nxt
     if not out:
         return None
-    out.append(scrub_leaf(text[cursor:]))
+    out.append(outer_fn(text[cursor:]))
     return "".join(out)
 
 

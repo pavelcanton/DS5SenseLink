@@ -356,7 +356,7 @@ def _container_has_url_stop(text: str, start: int, mode: str, limit: int) -> boo
         if ch.isspace() or ch in "<>":
             return True
         if in_q:
-            in_q = "" if (ch == in_q and bs == 0) else in_q
+            in_q = "" if (ch == in_q and bs % 2 == 0) else in_q
             bs = bs + 1 if ch == "\\" else 0
             continue
         if ch in ('"', "'"):
@@ -822,10 +822,11 @@ def strip_ansi_and_ctrl(
 
 
 def _scan_balanced_json_val(text: str, start: int) -> tuple[int, bool]:
-    n, depth, in_q, esc = len(text), 0, "", False
-    i = start
+    n, depth, in_q, esc, first_eol, i = len(text), 0, "", False, -1, start
     while i < n:
         ch = text[i]
+        if first_eol == -1 and ch in ("\r", "\n"):
+            first_eol = i
         i += 1
         if in_q:
             if not esc and ch == in_q:
@@ -841,17 +842,17 @@ def _scan_balanced_json_val(text: str, start: int) -> tuple[int, bool]:
             depth -= 1
             if depth <= 0:
                 return i, True
-    return i, False
+    return (first_eol if first_eol != -1 else i), False
 
 
 def _scan_balanced_edq_container(text: str, start: int) -> tuple[int, bool]:
-    n, depth, in_s, bs = len(text), 0, False, 0
-    i = start
+    n, depth, in_s, bs, first_eol, i = len(text), 0, False, 0, -1, start
     while i < n:
         ch = text[i]
+        if first_eol == -1 and ch in ("\r", "\n"):
+            first_eol = i
         if ch == "\\":
-            bs += 1
-            i += 1
+            bs, i = bs + 1, i + 1
             continue
         if ch == '"':
             if bs == 0:
@@ -869,7 +870,7 @@ def _scan_balanced_edq_container(text: str, start: int) -> tuple[int, bool]:
             depth -= 1
             if depth <= 0:
                 return i, True
-    return i, False
+    return (first_eol if first_eol != -1 else i), False
 
 
 def scan_balanced_container(text: str, start: int, *, escaped_dq: bool) -> tuple[int, bool]:
@@ -891,22 +892,26 @@ _KV_AFTER_ESC_RE = re.compile(
     r"""^(?:[ \t]*[,;&)}\]]|[ \t]+(?:(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])"""
     r"""|[A-Za-z0-9_-]{1,64})[ \t]*[:=#])"""
 )
-_ONLY_CLOSERS_EOL_RE = re.compile(r"""^[ \t]*[}\])]*[ \t]*(?:$|[\r\n])""")
+_ONLY_CLOSERS_EOL_RE = re.compile(r"""[ \t]*[}\])]*[ \t]*(?:$|[\r\n])""")
 _EDQ_NEXT_JSON_RE = re.compile(r"""^[ \t]*(?:,[ \t]*\\"(?![\\])|[}\]][ \t]*")""")
-_EDQ_CLOSERS_EOL_RE = re.compile(r"""^[ \t]*[}\])]*[ \t]*"?[ \t]*(?:$|[\r\n])""")
+_EDQ_CLOSERS_EOL_RE = re.compile(r"""[ \t]*[}\])]*[ \t]*"?[ \t]*(?:$|[\r\n])""")
 
 
 def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int, q_tok: str) -> bool:
-    tail = text[quote_pos : quote_pos + 80]
-    if _QUOTED_NEXT_KEY_RE.match(tail):
+    if _QUOTED_NEXT_KEY_RE.match(text[quote_pos : quote_pos + 80]):
         return True
     if after_pos >= len(text) or text[after_pos] in _OPEN_QUOTE_STOP_CHARS:
         return False
     if not _BEFORE_KV_ASSIGN_RE.search(text[max(0, quote_pos - 72) : quote_pos]):
         return False
-    eol = text.find("\n", after_pos)
-    line_rest = text[after_pos:] if eol == -1 else text[after_pos:eol]
-    return q_tok in line_rest
+    win_end = min(len(text), after_pos + 256)
+    nl_pos = text.find("\n", after_pos, win_end)
+    if nl_pos != -1:
+        return text.find(q_tok, after_pos, nl_pos) != -1
+    if text.find(q_tok, after_pos, win_end) != -1:
+        return True
+    q_pos = text.find(q_tok, win_end)
+    return q_pos != -1 and text.find("\n", win_end, q_pos) == -1
 
 
 def scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
@@ -935,7 +940,7 @@ def scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
                     cand = i + 1
         bs = 0
         i += 1
-    use_cand = cand != -1 and bool(_EDQ_CLOSERS_EOL_RE.match(text[cand:]))
+    use_cand = cand != -1 and bool(_EDQ_CLOSERS_EOL_RE.match(text, cand))
     end_pos = cand if use_cand else i
     inner_end = max(start + 2, end_pos - 2) if use_cand else end_pos
     return end_pos, text[start + 2 : inner_end], '\\"', '\\"'
@@ -963,7 +968,7 @@ def scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
                 cand = i + 1
         bs = 0
         i += 1
-    use_cand = cand != -1 and bool(_ONLY_CLOSERS_EOL_RE.match(text[cand:]))
+    use_cand = cand != -1 and bool(_ONLY_CLOSERS_EOL_RE.match(text, cand))
     end_pos = cand if use_cand else i
     inner_end = max(start + 1, end_pos - 1) if use_cand else end_pos
     return end_pos, text[start + 1 : inner_end], q, q
