@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import importlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -170,6 +171,18 @@ def attach_parent_console_if_cli(
     return False
 
 
+def _normalize_probe_timeout(
+    value: object, *, minimum: float, maximum: float
+) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return min(maximum, max(minimum, fval)) if math.isfinite(fval) else None
+def _resolve_probe_socket(conn: http.client.HTTPConnection, resp: http.client.HTTPResponse) -> Any:
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        return sock
+    return getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
 def _read_probe_body_bounded(
     conn: http.client.HTTPConnection, resp: http.client.HTTPResponse, deadline: float
 ) -> bytes | None:
@@ -181,7 +194,7 @@ def _read_probe_body_bounded(
     while True:
         if (rem := deadline - time.monotonic()) <= 0.0:
             return None
-        if (sock := getattr(conn, "sock", None)) is not None:
+        if (sock := _resolve_probe_socket(conn, resp)) is not None:
             sock.settimeout(rem)
         chunk = read1(min(8192, _MAX_PROBE_BYTES + 1 - len(buf)))
         if not chunk:
@@ -189,57 +202,47 @@ def _read_probe_body_bounded(
         buf.extend(chunk)
         if len(buf) > _MAX_PROBE_BYTES:
             return None
-
-
-def probe_existing_bridge_instance(
-    host: str, port: int, *, timeout_s: float = 1.5
-) -> bool:
+def probe_existing_bridge_instance(host: str, port: int, *, timeout_s: float = 1.5) -> bool:
     """Return True iff a running local DualSense Bridge responds cleanly on loopback /api/state."""
-    if host not in _LOOPBACK_HOSTS or isinstance(port, bool) or not isinstance(port, int):
+    if (host not in _LOOPBACK_HOSTS or isinstance(port, bool) or not isinstance(port, int)
+            or not (1 <= port <= 65535) or port == _RESERVED_USBIP_PORT):
         return False
-    if not (1 <= port <= 65535) or port == _RESERVED_USBIP_PORT:
+    t_s = _normalize_probe_timeout(timeout_s, minimum=0.05, maximum=30.0)
+    if t_s is None:
         return False
     from dualsense_bridge.core._runtime import _fs_guard as _fg
-
-    t_s = max(0.05, float(timeout_s))
     deadline = time.monotonic() + t_s
     conn: http.client.HTTPConnection | None = None
+    resp: http.client.HTTPResponse | None = None
     try:
         conn = http.client.HTTPConnection(host, port, timeout=t_s)
         conn.request(
             "GET", "/api/state", headers={"Accept": "application/json", "Connection": "close"}
         )
-        rem = deadline - time.monotonic()
-        if rem <= 0.0:
+        if (rem := deadline - time.monotonic()) <= 0.0:
             return False
         if (sock := getattr(conn, "sock", None)) is not None:
             sock.settimeout(rem)
         resp = conn.getresponse()
         if resp.status != 200:
             return False
-        raw = _read_probe_body_bounded(conn, resp, deadline)
-        if raw is None:
+        if (raw := _read_probe_body_bounded(conn, resp, deadline)) is None:
             return False
         doc = _fg.loads_strict_json(raw.decode("utf-8"))
     except (OSError, http.client.HTTPException, ValueError, UnicodeDecodeError, RecursionError):
         return False
     finally:
-        if conn is not None:
-            with contextlib.suppress(OSError, http.client.HTTPException):
-                conn.close()
+        for obj in (resp, conn):
+            if obj is not None and callable(close_fn := getattr(obj, "close", None)):
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    close_fn()
     if not isinstance(doc, dict) or doc.get("ok") is not True:
         return False
     data = doc.get("data")
     return "arbitration" in doc or (isinstance(data, dict) and "arbitration" in data)
-
-
 def handle_double_click_serve_error(
-    exc: Exception,
-    host: str,
-    port: int,
-    *,
-    open_browser: bool,
-    open_url: Callable[[str], Any],
+    exc: Exception, host: str, port: int, *,
+    open_browser: bool, open_url: Callable[[str], Any],
 ) -> bool:
     """When double-click hits an already-running Bridge port, open the UI and exit cleanly."""
     if not isinstance(exc, OSError) or not probe_existing_bridge_instance(host, port):
@@ -249,8 +252,6 @@ def handle_double_click_serve_error(
         with contextlib.suppress(Exception):
             open_url(f"http://{host_url}:{port}")
     return True
-
-
 def _scrub_multiline_dialog_text(text: str) -> str:
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     return "\n".join(line for part in norm.split("\n") if (line := clean_cli_text(part)))
@@ -290,8 +291,6 @@ def _is_interactive_tty(stream: Any) -> bool:
     with contextlib.suppress(ValueError, OSError, AttributeError):
         return bool(stream.isatty())
     return False
-
-
 def notify_double_click_failure(
     message: str, *, no_pause: bool, frozen: bool, err_fn: Callable[[str], None]
 ) -> None:
@@ -306,16 +305,10 @@ def notify_double_click_failure(
         return
     if sys.platform == "win32" and frozen and stdin is None and _stream_needs_console(sys.stderr):
         show_windows_error_dialog(message)
-
-
 def err(text: str) -> None:
     safe_print(text, file=sys.stderr, flush=True)
-
-
 def clean_cli_text(text: str) -> str:
     return scrub_pii_text(strip_control_chars(scrub_pii_text(text)))
-
-
 def public_device_dict(dev: object) -> dict[str, Any]:
     to_public = getattr(dev, "to_public_dict", None)
     if callable(to_public) and isinstance(raw := to_public(), dict):
@@ -324,16 +317,12 @@ def public_device_dict(dev: object) -> dict[str, Any]:
     def _clean(attr: str) -> str:
         return strip_control_chars(str(getattr(dev, attr, "") or "")).strip()
     return {
-        "vid": int(getattr(dev, "vid", 0)),
-        "pid": int(getattr(dev, "pid", 0)),
-        "product_name": _clean("product_name"),
-        "connection_mode": _clean("connection_mode"),
+        "vid": int(getattr(dev, "vid", 0)), "pid": int(getattr(dev, "pid", 0)),
+        "product_name": _clean("product_name"), "connection_mode": _clean("connection_mode"),
         "serial": "<redacted>" if raw_serial else "",
         "mac_address": mask_mac_address(str(getattr(dev, "mac_address", "") or "")),
-        "firmware_version": _clean("firmware_version"),
-        "update_version": _clean("update_version"),
-        "hardware_info": _clean("hardware_info"),
-        "build_date": _clean("build_date"),
+        "firmware_version": _clean("firmware_version"), "update_version": _clean("update_version"),
+        "hardware_info": _clean("hardware_info"), "build_date": _clean("build_date"),
     }
 
 
@@ -496,17 +485,19 @@ def read_runtime_state(*, data_dir: pathlib.Path | None = None) -> dict[str, Any
     return {"host": str(host), "port": port, "pid": raw_pid if is_pid else 0}
 
 
-def remove_runtime_state(*, data_dir: pathlib.Path | None = None) -> None:
+def remove_runtime_state(
+    *, data_dir: pathlib.Path | None = None, path: pathlib.Path | None = None
+) -> None:
     from dualsense_bridge.core._runtime import _fs_guard as _fg
 
-    path = runtime_state_path(data_dir)
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, ValueError):
+        target = path if path is not None else runtime_state_path(data_dir)
         if (
-            not _fg.has_symlink_or_mount_ancestor(path)
-            and not _fg.is_symlink_or_reparse(path)
-            and path.exists()
+            not _fg.has_symlink_or_mount_ancestor(target)
+            and not _fg.is_symlink_or_reparse(target)
+            and target.exists()
         ):
-            path.unlink()
+            target.unlink()
 
 
 def install_graceful_shutdown_hooks(
@@ -535,12 +526,17 @@ def install_graceful_shutdown_hooks(
     return _restore
 
 
-def cleanup_partial_bind_state(power_watcher: Any, wrote_runtime: bool) -> None:
+def cleanup_partial_bind_state(
+    power_watcher: Any, wrote_runtime: bool | pathlib.Path | None
+) -> None:
     """Release power watcher and remove runtime.json if _bind_serve_site fails mid-startup."""
     if power_watcher is not None:
         with contextlib.suppress(Exception):
             power_watcher.stop()
-    if wrote_runtime:
+    if isinstance(wrote_runtime, pathlib.Path):
+        with contextlib.suppress(Exception):
+            remove_runtime_state(path=wrote_runtime)
+    elif wrote_runtime:
         with contextlib.suppress(Exception):
             remove_runtime_state()
 
@@ -566,7 +562,10 @@ def handoff_to_running_instance(
     if (isinstance(fallback_port, bool) or not isinstance(fallback_port, int)
             or fallback_port == _RESERVED_USBIP_PORT):
         return False
-    deadline, delay_s, matched = time.monotonic() + max(0.0, float(retry_window_s)), 0.05, None
+    win_s = _normalize_probe_timeout(retry_window_s, minimum=0.0, maximum=30.0)
+    if win_s is None:
+        return False
+    deadline, delay_s, matched = time.monotonic() + win_s, 0.05, None
     while True:
         matched = _probe_handoff_once(fallback_host, fallback_port, data_dir=data_dir)
         if matched is not None:
@@ -586,9 +585,7 @@ def acquire_serve_mutex(
     host: str, port: int, *, open_browser: bool,
     open_url: Callable[[str], Any], data_dir: pathlib.Path | None = None,
 ) -> tuple[SingleInstanceMutex | None, bool]:
-    """Acquire proactive single-instance mutex before HID/UDP bind (skipped on ephemeral port 0)."""
-    if port == 0:
-        return None, False
+    """Acquire proactive single-instance mutex before HID/UDP bind (per data_dir, incl. port 0)."""
     mutex = SingleInstanceMutex(data_dir=data_dir)
     if mutex.acquire():
         return mutex, False
@@ -909,18 +906,21 @@ async def cancel_tasks_deferred(
     tasks: Sequence[asyncio.Task[Any]], cancelled: asyncio.CancelledError | None
 ) -> asyncio.CancelledError | None:
     cur = asyncio.current_task()
+    base_canc = cur.cancelling() if cur is not None else 0
+    for task in tasks:
+        if not task.done():
+            task.cancel()
     for task in tasks:
         if task.done():
             if not task.cancelled() and (exc := task.exception()) is not None:
                 err(f"WARNING: Background task failed: {scrub_pii_text(str(exc))}")
             continue
-        task.cancel()
         try:
             await task
-        except asyncio.CancelledError as exc:
-            outer = cur is not None and cur.cancelling() > 0
-            if (not task.cancelled() or outer) and cancelled is None:
-                cancelled = exc
+        except asyncio.CancelledError:
+            outer = cur is not None and cur.cancelling() > base_canc
+            if not task.cancelled() or outer:
+                raise
         except Exception as exc:
             err(f"WARNING: Background task failed: {scrub_pii_text(str(exc))}")
     return cancelled
@@ -930,11 +930,21 @@ async def _run_cleanup_step(
     try:
         await step_fn()
         return True, cancelled
-    except asyncio.CancelledError as exc:
-        return False, exc if cancelled is None else cancelled
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         err(f"WARNING: {label} failed: {scrub_pii_text(str(exc))}")
         return False, cancelled
+async def _run_cleanup_steps(
+    steps: Sequence[tuple[str, Callable[[], Awaitable[Any]]]]
+) -> None:
+    if not steps:
+        return
+    label, step_fn = steps[0]
+    try:
+        await _run_cleanup_step(label, step_fn, None)
+    finally:
+        await _run_cleanup_steps(steps[1:])
 async def teardown_serve(
     runner: web.AppRunner | None, dsx: DsxUdpServer | None,
     engine: DualSenseWorkbenchEngine | None, transport: ControllerTransport | None,
@@ -947,10 +957,6 @@ async def teardown_serve(
     pending: list[asyncio.Task[Any]] = [t for t in (tray_task,) if t is not None]
     if tray_bg_tasks:
         pending.extend(list(tray_bg_tasks))
-    cancelled = await cancel_tasks_deferred(pending, None)
-    if engine is not None and tray is not None:
-        with contextlib.suppress(Exception):
-            engine.get_auto_chains().set_tray_notifier(None)
     steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
     if tray is not None:
         tray_ref = tray
@@ -959,13 +965,20 @@ async def teardown_serve(
         steps.append(("Web runner cleanup", runner.cleanup))
     if dsx is not None:
         steps.append(("DSX UDP shutdown", dsx.stop))
-    for label, step_fn in steps:
-        _, cancelled = await _run_cleanup_step(label, step_fn, cancelled)
     engine_ok = False
-    if engine is not None:
-        engine_ok, cancelled = await _run_cleanup_step("Engine shutdown", engine.stop, cancelled)
-    if not engine_ok and transport is not None:
-        with contextlib.suppress(Exception):
-            transport.close()
-    if cancelled is not None:
-        raise cancelled
+    try:
+        await cancel_tasks_deferred(pending, None)
+    finally:
+        if engine is not None and tray is not None:
+            with contextlib.suppress(Exception):
+                engine.get_auto_chains().set_tray_notifier(None)
+        try:
+            await _run_cleanup_steps(steps)
+        finally:
+            try:
+                if engine is not None:
+                    engine_ok, _ = await _run_cleanup_step("Engine shutdown", engine.stop, None)
+            finally:
+                if not engine_ok and transport is not None:
+                    with contextlib.suppress(Exception):
+                        transport.close()

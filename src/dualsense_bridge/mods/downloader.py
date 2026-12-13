@@ -641,7 +641,7 @@ class ModDownloader:
                 )
                 req_headers = {"User-Agent": req_headers.get("User-Agent", USER_AGENT)}
                 continue
-            if resp.status < 200 or resp.status >= 300:
+            if resp.status != 200:
                 raise OSError(f"Download failed with HTTP {resp.status}")
             return current, resp.body
         raise ValueError("Exceeded maximum safe redirect hops")
@@ -741,15 +741,18 @@ class ModDownloader:
         return filename, str(links[0]["URI"]), None, release_tag
 
     async def download_mod(
-        self, mod_id: str, *, nexus_api_key: str | None = None
+        self, mod_id: str, *, nexus_api_key: str | None = None, allow_unverified: bool = False
     ) -> StagedModRecord:
         """Download, SHA-256 verify, and stage a single curated catalog mod (serialized)."""
         entry = self._catalog.get(mod_id)
         async with self._get_mod_lock(entry.id):
-            return await self._download_mod_locked(entry, nexus_api_key=nexus_api_key)
+            return await self._download_mod_locked(
+                entry, nexus_api_key=nexus_api_key, allow_unverified=allow_unverified
+            )
 
     async def _download_mod_locked(
-        self, entry: ModCatalogEntry, *, nexus_api_key: str | None = None
+        self, entry: ModCatalogEntry, *,
+        nexus_api_key: str | None = None, allow_unverified: bool = False,
     ) -> StagedModRecord:
         if entry.tier == "github_release":
             filename, dl_url, expected_sha, release_tag = await self._resolve_github_download(entry)
@@ -759,7 +762,6 @@ class ModDownloader:
                 entry, nexus_api_key
             )
             allow_cdn = True
-
         if entry.pinned_sha256 is not None:
             pinned = entry.pinned_sha256.lower()
             if expected_sha is not None and not hmac.compare_digest(expected_sha.lower(), pinned):
@@ -767,34 +769,40 @@ class ModDownloader:
                     f"Upstream SHA-256 manifest disagrees with pinned digest for {entry.id}"
                 )
             expected_sha = pinned
-
         final_url, content = await self._fetch_allowlisted(
-            dl_url,
-            headers={"User-Agent": USER_AGENT},
-            max_bytes=self._max_bytes,
-            allow_github=not allow_cdn,
-            allow_nexus_cdn=allow_cdn,
+            dl_url, headers={"User-Agent": USER_AGENT}, max_bytes=self._max_bytes,
+            allow_github=not allow_cdn, allow_nexus_cdn=allow_cdn,
         )
-        return await asyncio.to_thread(
-            self._verify_and_stage_artifact,
-            entry=entry,
-            filename=filename,
-            content=content,
-            expected_sha=expected_sha,
-            source_url=final_url,
-            release_tag=release_tag,
-        )
+        cancel_event = threading.Event()
+        try:
+            return await asyncio.to_thread(
+                self._verify_and_stage_artifact,
+                entry=entry, filename=filename, content=content, expected_sha=expected_sha,
+                source_url=final_url, release_tag=release_tag, allow_unverified=allow_unverified,
+                cancel_event=cancel_event,
+            )
+        except BaseException:
+            cancel_event.set()
+            raise
 
     def _verify_and_stage_artifact(
-        self,
-        *,
-        entry: ModCatalogEntry,
-        filename: str,
-        content: bytes,
-        expected_sha: str | None,
-        source_url: str,
-        release_tag: str | None = None,
+        self, *, entry: ModCatalogEntry, filename: str, content: bytes,
+        expected_sha: str | None, source_url: str, release_tag: str | None = None,
+        allow_unverified: bool = False, cancel_event: threading.Event | None = None,
     ) -> StagedModRecord:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(f"Download for {entry.id} was cancelled before staging")
+        if not content:
+            raise ValueError(f"Downloaded empty 0-byte artifact for {filename}")
+        ext = pathlib.PurePosixPath(sanitize_filename(filename)).suffix.lower()
+        auto_gh_zip = (
+            entry.tier == "github_release" and ext == ".zip" and not entry.requires_manual_exec
+        )
+        if expected_sha is None and auto_gh_zip and not allow_unverified:
+            raise ValueError(
+                f"Refusing to stage unverified auto-installable GitHub ZIP '{filename}' for "
+                f"{entry.id}: missing SHA-256 digest (pass allow_unverified=True to opt in)"
+            )
         digest = hashlib.sha256(content).hexdigest()
         sha_verified: bool | None = None
         if expected_sha is not None:
@@ -804,14 +812,9 @@ class ModDownloader:
                 )
             sha_verified = True
         return self._write_staged_artifact(
-            entry=entry,
-            filename=filename,
-            content=content,
-            digest=digest,
-            expected_sha=expected_sha,
-            sha_verified=sha_verified,
-            source_url=source_url,
-            release_tag=release_tag,
+            entry=entry, filename=filename, content=content, digest=digest,
+            expected_sha=expected_sha, sha_verified=sha_verified, source_url=source_url,
+            release_tag=release_tag, cancel_event=cancel_event,
         )
 
     def _resolve_staging_paths(
@@ -847,61 +850,55 @@ class ModDownloader:
                     child.unlink()
 
     def _write_staged_artifact(
-        self,
-        *,
-        entry: ModCatalogEntry,
-        filename: str,
-        content: bytes,
-        digest: str,
-        expected_sha: str | None,
-        sha_verified: bool | None,
-        source_url: str,
-        release_tag: str | None = None,
+        self, *, entry: ModCatalogEntry, filename: str, content: bytes, digest: str,
+        expected_sha: str | None, sha_verified: bool | None, source_url: str,
+        release_tag: str | None = None, cancel_event: threading.Event | None = None,
     ) -> StagedModRecord:
         safe_id = sanitize_mod_id(entry.id)
         safe_filename = sanitize_filename(filename)
         clean_source_url = strip_url_query_and_fragment(source_url)
         resolved_version = release_tag or _clean_version_tag(entry.version) or ""
         with get_mod_stage_lock(safe_id):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError(f"Download for {entry.id} was cancelled before commit")
             mod_dir, artifact_path = self._resolve_staging_paths(safe_id, safe_filename)
             ext = artifact_path.suffix.lower()
             requires_manual = (
                 entry.requires_manual_exec or ext in _MANUAL_EXEC_EXTENSIONS or ext != ".zip"
             )
             record = StagedModRecord(
-                mod_id=entry.id,
-                filename=artifact_path.name,
-                staged_path=str(artifact_path),
-                size_bytes=len(content),
-                sha256=digest,
-                sha256_verified=sha_verified,
-                expected_sha256=expected_sha,
-                source_url=clean_source_url,
-                requires_manual_exec=requires_manual,
-                staged_at=round(time.time(), 3),
-                version=resolved_version,
-                release_tag=release_tag,
+                mod_id=entry.id, filename=artifact_path.name, staged_path=str(artifact_path),
+                size_bytes=len(content), sha256=digest, sha256_verified=sha_verified,
+                expected_sha256=expected_sha, source_url=clean_source_url,
+                requires_manual_exec=requires_manual, staged_at=round(time.time(), 3),
+                version=resolved_version, release_tag=release_tag,
             )
             stage_artifact_commit_atomic(
-                mod_dir,
-                artifact_path,
-                content,
-                record.to_dict(),
-                is_sym=_is_symlink_or_junction,
-                write_json=atomic_write_json,
+                mod_dir, artifact_path, content, record.to_dict(),
+                is_sym=_is_symlink_or_junction, write_json=atomic_write_json,
             )
-            self._prune_superseded_staged_files(mod_dir, artifact_path.name)
+            if cancel_event is None or not cancel_event.is_set():
+                self._prune_superseded_staged_files(mod_dir, artifact_path.name)
             return record
 
     async def download_batch(
-        self, mod_ids: list[str], *, nexus_api_key: str | None = None
+        self,
+        mod_ids: list[str],
+        *,
+        nexus_api_key: str | None = None,
+        allow_unverified: bool = False,
     ) -> dict[str, Any]:
         """Batch-download checked mods, returning per-mod staged records and explicit errors."""
         staged: list[dict[str, object]] = []
         errors: list[dict[str, str]] = []
         for mid in mod_ids:
             try:
-                rec = await self.download_mod(mid, nexus_api_key=nexus_api_key)
+                if allow_unverified:
+                    rec = await self.download_mod(
+                        mid, nexus_api_key=nexus_api_key, allow_unverified=True
+                    )
+                else:
+                    rec = await self.download_mod(mid, nexus_api_key=nexus_api_key)
                 staged.append(rec.to_dict())
             except (KeyError, ValueError, OSError, aiohttp.ClientError, TimeoutError) as exc:
                 err_msg = _sanitize_batch_error(exc, nexus_api_key=nexus_api_key)

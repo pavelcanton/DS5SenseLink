@@ -166,7 +166,54 @@ def _scrub_excerpt(text: str, *, limit: int = 300) -> str:
     return cleaned
 
 
-_LOCK_PIN_RE = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)", re.MULTILINE)
+_LOCK_PIN_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?==([^\s;\\]+)")
+_DEP_NAME_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
+
+
+def _normalize_dist_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _parse_locked_pins(text: str) -> list[tuple[str, str]]:
+    logical_lines: list[str] = []
+    buf = ""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if (not stripped or stripped.startswith("#")) and not buf:
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1].strip() + " "
+            continue
+        logical_lines.append((buf + stripped).strip())
+        buf = ""
+    if buf.strip():
+        logical_lines.append(buf.strip())
+    pins: list[tuple[str, str]] = []
+    for line in logical_lines:
+        if not line or line.startswith(("#", "-")):
+            continue
+        code = line.split("#", 1)[0].strip()
+        match = _LOCK_PIN_RE.match(code)
+        if match:
+            pins.append((match.group(1), match.group(2)))
+    return pins
+
+
+def _expected_direct_runtime_deps() -> list[str]:
+    pyproject = REPO_ROOT / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+    import tomllib
+
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    deps = data.get("project", {}).get("dependencies", [])
+    out: list[str] = []
+    for spec in deps if isinstance(deps, list) else ():
+        if isinstance(spec, str):
+            match = _DEP_NAME_RE.match(spec)
+            if match:
+                out.append(match.group(1))
+    return out
 
 
 def _verify_locked_runtime_versions(
@@ -175,11 +222,17 @@ def _verify_locked_runtime_versions(
     """Verify installed runtime package versions match pinned versions in requirements.lock."""
     import importlib.metadata
 
+    if _has_symlink_or_junction_component(lock_path):
+        return [f"Refusing symlink or junction lockfile: {_display_path(lock_path)}"]
     if not lock_path.is_file():
         return [f"Missing lockfile: {_display_path(lock_path)}"]
-    text = lock_path.read_text(encoding="utf-8")
+    pins = _parse_locked_pins(lock_path.read_text(encoding="utf-8"))
+    if not pins:
+        return [f"Lockfile contains no pinned requirements: {_display_path(lock_path)}"]
     mismatches: list[str] = []
-    for pkg_name, pinned_ver in _LOCK_PIN_RE.findall(text):
+    pinned_norm: set[str] = set()
+    for pkg_name, pinned_ver in pins:
+        pinned_norm.add(_normalize_dist_name(pkg_name))
         try:
             installed = importlib.metadata.version(pkg_name)
         except importlib.metadata.PackageNotFoundError:
@@ -187,6 +240,10 @@ def _verify_locked_runtime_versions(
             continue
         if installed != pinned_ver:
             mismatches.append(f"{pkg_name}: installed {installed} != locked {pinned_ver}")
+    if lock_path.resolve() == (REPO_ROOT / "requirements.lock").resolve():
+        for dep in _expected_direct_runtime_deps():
+            if _normalize_dist_name(dep) not in pinned_norm:
+                mismatches.append(f"{dep}: missing required runtime pin in requirements.lock")
     return mismatches
 
 
@@ -461,49 +518,75 @@ def _start_stderr_drain(proc: subprocess.Popen[str]) -> tuple[deque[str], thread
     return err_tail, thread
 
 
+def _drain_queue_nowait(out_q: queue.Queue[str | None]) -> None:
+    while True:
+        try:
+            out_q.get_nowait()
+        except queue.Empty:
+            return
+
+
 def _wait_for_server_url(
     proc: subprocess.Popen[str], timeout_s: float = 30.0
 ) -> tuple[str, list[str]]:
     stdout = proc.stdout
     if stdout is None:
         raise RuntimeError("Subprocess stdout pipe is not available")
-    lines: list[str] = []
-    out_q: queue.Queue[str | None] = queue.Queue()
+    lines: deque[str] = deque(maxlen=200)
+    out_q: queue.Queue[str | None] = queue.Queue(maxsize=256)
+    discard_mode = threading.Event()
     err_tail, err_thread = _start_stderr_drain(proc)
 
-    def _reader() -> None:
-        with contextlib.suppress(OSError, ValueError):
-            for raw in stdout:
-                out_q.put(raw.rstrip("\r\n"))
-        out_q.put(None)
+    def _put_unless_discard(item: str | None) -> None:
+        while not discard_mode.is_set():
+            try:
+                out_q.put(item, timeout=0.05)
+                return
+            except queue.Full:
+                continue
 
-    threading.Thread(target=_reader, daemon=True).start()
+    def _reader() -> None:
+        try:
+            with contextlib.suppress(OSError, ValueError):
+                for raw in stdout:
+                    if discard_mode.is_set():
+                        continue
+                    _put_unless_discard(raw.rstrip("\r\n"))
+        finally:
+            _put_unless_discard(None)
+
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         remaining = max(0.05, deadline - time.monotonic())
         try:
             line = out_q.get(timeout=min(0.25, remaining))
         except queue.Empty:
-            if proc.poll() is not None:
-                break
             continue
         if line is None:
             break
         lines.append(line)
         match = _URL_RE.search(line)
         if match:
+            discard_mode.set()
+            _drain_queue_nowait(out_q)
             bound_port = int(match.group(1))
             if bound_port <= 0 or bound_port > 65535 or bound_port == _RUDESKTOP_PORT:
                 raise AssertionError(
                     f"Server reported invalid/reserved port {bound_port}: {_scrub_excerpt(line)!r}"
                 )
-            return match.group(0), lines
+            return match.group(0), list(lines)
 
-    if proc.poll() is not None and err_thread is not None:
-        err_thread.join(timeout=0.2)
+    discard_mode.set()
+    _drain_queue_nowait(out_q)
+    if proc.poll() is not None:
+        reader_thread.join(timeout=0.5)
+        if err_thread is not None:
+            err_thread.join(timeout=0.2)
     raise AssertionError(
         f"Server did not report a bound URL within {timeout_s:.1f}s (rc={proc.poll()}). "
-        f"stdout={_scrub_excerpt(' | '.join(lines[-20:]))!r} "
+        f"stdout={_scrub_excerpt(' | '.join(list(lines)[-20:]))!r} "
         f"stderr={_scrub_excerpt(' | '.join(err_tail))!r}"
     )
 
@@ -670,15 +753,15 @@ def _resolve_taskkill_path() -> pathlib.Path | None:
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sys_root_raw)
         or sys_root_raw.startswith(_UNC_OR_DEVICE_PREFIXES)
         or not _LOCAL_DRIVE_PREFIX_RE.match(sys_root_raw)
+        or ":" in sys_root_raw[2:]
+        or ".." in sys_root_raw.replace("\\", "/").split("/")
     ):
         return None
     sys_root = pathlib.Path(sys_root_raw)
     sys32 = sys_root / "System32"
     candidate = sys32 / "taskkill.exe"
     if (
-        _is_symlink_or_junction(sys_root)
-        or _is_symlink_or_junction(sys32)
-        or _is_symlink_or_junction(candidate)
+        _has_symlink_or_junction_component(candidate)
         or not sys_root.is_dir()
         or not candidate.is_file()
     ):

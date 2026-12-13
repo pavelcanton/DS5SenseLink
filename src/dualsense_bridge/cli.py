@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import os
+import pathlib
 import sys
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -136,7 +137,9 @@ def _validate_port(flag: str, label: str, value: Any, zero_desc: str) -> None:
             f"Invalid {flag} {value}: use 0 ({zero_desc}) or 1..65535 (not 3240).")
     if value == RUDESKTOP_DEFAULT_PORT:
         raise _PortValidationError(f"{label} 3240 is reserved for local USB/IP (e.g. RuDesktop).")
-def _validate_serve_endpoint(host: str, port: int, udp_port: int, dsu_port: int = 0) -> None:
+def _validate_serve_endpoint(
+    host: str, port: int, udp_port: int, dsu_port: int = 0, udp_ttl: float = 5.0
+) -> None:
     if host not in _LOOPBACK_HOSTS:
         raise _HostValidationError(
             f"Web UI must bind to a loopback host ({sorted(_LOOPBACK_HOSTS)}), got {host!r}")
@@ -145,6 +148,8 @@ def _validate_serve_endpoint(host: str, port: int, udp_port: int, dsu_port: int 
     _validate_port("--dsu-port", "DSU port", dsu_port, "disabled")
     if udp_port > 0 and dsu_port > 0 and udp_port == dsu_port:
         raise _PortValidationError(f"--udp-port and --dsu-port cannot both use port {udp_port}.")
+    from dualsense_bridge.mods._dsx_codec import _validate_ttl_seconds
+    _validate_ttl_seconds(udp_ttl)
 def _maybe_pause_before_exit(error_message: str = "") -> None:
     from dualsense_bridge._cli_runtime import notify_double_click_failure
     notify_double_click_failure(
@@ -329,12 +334,14 @@ def _cmd_trigger_test(preset_name: str, side: str, prefer_mock: bool) -> int:
                 transport.close()
 
 
-async def _start_dsx_udp(engine: DualSenseWorkbenchEngine, udp_port: int) -> DsxUdpServer | None:
+async def _start_dsx_udp(
+    engine: DualSenseWorkbenchEngine, udp_port: int, *, udp_ttl: float = 5.0
+) -> DsxUdpServer | None:
     if udp_port <= 0:
         return None
     from dualsense_bridge.mods.dsx_udp import DsxUdpServer
 
-    dsx = DsxUdpServer(engine, host="127.0.0.1", port=udp_port)
+    dsx = DsxUdpServer(engine, host="127.0.0.1", port=udp_port, ttl_seconds=udp_ttl)
     try:
         bound_udp = await dsx.start()
     except OSError as exc:
@@ -415,7 +422,7 @@ async def _teardown_serve(
         tray_bg_tasks=tray_bg_tasks, power_watcher=power_watcher)
 async def _setup_serve_runtime(
     *, prefer_mock: bool, wire_mode: ConnectionMode, udp_port: int, dsu_port: int,
-    on_shutdown_request: Any = None,
+    on_shutdown_request: Any = None, udp_ttl: float = 5.0,
 ) -> tuple[
     ControllerTransport | None, DualSenseWorkbenchEngine | None,
     DsxUdpServer | None, web.AppRunner | None,
@@ -428,7 +435,7 @@ async def _setup_serve_runtime(
         transport = open_transport(prefer_mock=prefer_mock, mock_wire_mode=wire_mode)
         engine = _build_engine(transport, explicit_mock=prefer_mock)
         await engine.start(poll_hz=25.0)
-        dsx = await _start_dsx_udp(engine, udp_port)
+        dsx = await _start_dsx_udp(engine, udp_port, udp_ttl=udp_ttl)
         await _start_dsu_udp(engine, dsu_port)
         runner = web.AppRunner(
             create_web_app(engine, dsx, on_shutdown_request=on_shutdown_request))
@@ -456,12 +463,28 @@ def _format_controller_banner_label(engine: DualSenseWorkbenchEngine) -> str:
         return "Standby - waiting for DualSense"
     raw = _public_device_dict(engine._transport.device_info).get("product_name") or "DualSense"
     return _clean_cli_text(str(raw))
+async def _cleanup_partial_tray_bundle(
+    engine: DualSenseWorkbenchEngine, tb: _TrayBundle
+) -> None:
+    tray, tray_task, tray_bg = tb
+    pending: list[asyncio.Task[Any]] = [t for t in (tray_task,) if t is not None]
+    if tray_bg:
+        pending.extend(list(tray_bg))
+    try:
+        if pending:
+            await _cancel_tasks_deferred(pending, None)
+    finally:
+        if tray is not None:
+            with contextlib.suppress(Exception):
+                engine.get_auto_chains().set_tray_notifier(None)
+            with contextlib.suppress(Exception):
+                tray.stop()
 async def _bind_serve_site(
     runner: web.AppRunner, transport: ControllerTransport, engine: DualSenseWorkbenchEngine,
     *, host: str, port: int, open_browser: bool, enable_tray: bool,
     shutdown_event: asyncio.Event, tray_backend: TrayBackend | None,
     own_dsx_port: int | None = None, ui_open_mode: str | None = None,
-) -> tuple[bool, Any, _TrayBundle]:
+) -> tuple[pathlib.Path | None, Any, _TrayBundle]:
     import asyncio
 
     from dualsense_bridge import _cli_runtime as _rt
@@ -469,14 +492,15 @@ async def _bind_serve_site(
     from dualsense_bridge.web.routes_ops import APP_TRAY_KEY
     _ = transport
     bound = await _start_serve_sites(runner, host, port)
-    wrote_rt, pw = False, None
+    rt_path: pathlib.Path | None = None
+    pw: Any = None
+    tb: _TrayBundle = (None, None, set())
     try:
-        wrote_rt = port != 0 and _rt.write_runtime_state(host, bound) is not None
+        rt_path = _rt.write_runtime_state(host, bound)
         pw = _rt.start_power_events_watcher(engine)
         url = _announce_server_ready(
             host, bound, _format_controller_banner_label(engine),
             open_browser=open_browser, ui_open_mode=ui_open_mode)
-        tb: _TrayBundle = (None, None, set())
         if enable_tray:
             app_obj = getattr(runner, "app", None)
             cat_mgr = app_obj.get(APP_CATALOG_MANAGER_KEY) if app_obj is not None else None
@@ -487,56 +511,78 @@ async def _bind_serve_site(
             if app_obj is not None and tb[0] is not None and isinstance(
                 slot := app_obj.get(APP_TRAY_KEY), list
             ):
-                slot[0] = tb[0]
-        return wrote_rt, pw, tb
+                if slot:
+                    slot[0] = tb[0]
+                else:
+                    slot.append(tb[0])
+        return rt_path, pw, tb
     except BaseException as exc:
-        _rt.cleanup_partial_bind_state(pw, wrote_rt)
+        try:
+            await _cleanup_partial_tray_bundle(engine, tb)
+        finally:
+            _rt.cleanup_partial_bind_state(pw, rt_path)
         if isinstance(exc, OSError):
             raise _ServeStartupError(_scrub_pii(str(exc))) from exc
         raise
+def _uncancel_current_task() -> None:
+    import asyncio
+    cur = asyncio.current_task()
+    while cur is not None and cur.cancelling() > 0:
+        cur.uncancel()
+def _acquire_serve_lock(
+    host: str, port: int, *, open_browser: bool, ui_open_mode: str | None
+) -> tuple[Any, bool]:
+    from dualsense_bridge import _cli_runtime as _rt
+    mutex, handed_off = _rt.acquire_serve_mutex(
+        host, port, open_browser=open_browser,
+        open_url=lambda u: _open_ui_url(u, ui_open_mode=ui_open_mode))
+    if not handed_off and mutex is not None and mutex.already_running:
+        raise _ServeStartupError(f"Another DS5SenseLink instance is already running ({port})")
+    return mutex, handed_off
 async def _run_serve(
     *, host: str, port: int, udp_port: int, prefer_mock: bool, wire_mode: ConnectionMode,
     open_browser: bool, dsu_port: int = 0, enable_tray: bool = False,
-    tray_backend: TrayBackend | None = None, ui_open_mode: str | None = None,
+    tray_backend: TrayBackend | None = None, ui_open_mode: str | None = None, udp_ttl: float = 5.0,
 ) -> None:
     import asyncio
 
     from dualsense_bridge import _cli_runtime as _rt
     from dualsense_bridge.doctor.diag_logging import install_asyncio_exception_handler
-    _validate_serve_endpoint(host, port, udp_port, dsu_port)
-    mutex, handed_off = _rt.acquire_serve_mutex(
-        host, port, open_browser=open_browser,
-        open_url=lambda u: _open_ui_url(u, ui_open_mode=ui_open_mode))
+    _validate_serve_endpoint(host, port, udp_port, dsu_port, udp_ttl)
+    mutex, handed_off = _acquire_serve_lock(
+        host, port, open_browser=open_browser, ui_open_mode=ui_open_mode)
     if handed_off:
         return
-    if mutex is not None and mutex.already_running:
-        raise _ServeStartupError(f"Another DS5SenseLink instance is already running ({port})")
-    transport = engine = dsx = runner = pw = None
+    transport = engine = dsx = runner = pw = rt_path = None
     tb: _TrayBundle = (None, None, set())
-    shutdown_event, wrote_rt, loop = asyncio.Event(), False, asyncio.get_running_loop()
+    shutdown_event, loop = asyncio.Event(), asyncio.get_running_loop()
     install_asyncio_exception_handler(loop)
     restore_signals = _rt.install_graceful_shutdown_hooks(loop, shutdown_event)
     try:
         try:
             transport, engine, dsx, runner = await _setup_serve_runtime(
                 prefer_mock=prefer_mock, wire_mode=wire_mode, udp_port=udp_port,
-                dsu_port=dsu_port, on_shutdown_request=shutdown_event.set)
+                dsu_port=dsu_port, on_shutdown_request=shutdown_event.set, udp_ttl=udp_ttl)
         except OSError as exc:
             raise _ServeStartupError(_scrub_pii(str(exc))) from exc
         if runner is not None and transport is not None and engine is not None:
             dsx_p = dsx.bound_port if dsx is not None and dsx.is_running else None
-            wrote_rt, pw, tb = await _bind_serve_site(
+            rt_path, pw, tb = await _bind_serve_site(
                 runner, transport, engine, host=host, port=port, open_browser=open_browser,
                 enable_tray=enable_tray, shutdown_event=shutdown_event, tray_backend=tray_backend,
                 own_dsx_port=dsx_p, ui_open_mode=ui_open_mode)
             await shutdown_event.wait()
-    except (KeyboardInterrupt, asyncio.CancelledError):
+    except KeyboardInterrupt:
         pass
+    except asyncio.CancelledError:
+        _uncancel_current_task()
+        raise
     finally:
         try:
             restore_signals()
             shutdown_event.set()
-            _rt.remove_runtime_state() if wrote_rt else None
+            if rt_path is not None:
+                _rt.remove_runtime_state(path=rt_path)
             await _teardown_serve(runner, dsx, engine, transport, tray_task=tb[1], tray=tb[0],
                                   tray_bg_tasks=tb[2], power_watcher=pw)
         finally:
@@ -547,6 +593,10 @@ def _add_serve_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     p.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
     p.add_argument("--port", type=int, default=8765, help="HTTP Web UI port (default 8765)")
     p.add_argument("--udp-port", type=int, default=_DEFAULT_DSX_UDP_PORT, help="DSX UDP (0=off)")
+    p.add_argument(
+        "--udp-ttl", type=float, default=5.0,
+        help="DSX UDP override TTL in seconds (0=sticky until game exit/reset, default 5.0)",
+    )
     p.add_argument("--mock", action="store_true", help="Force mock simulator transport")
     p.add_argument("--wire-mode", choices=("usb", "bluetooth"), default="usb", help="Wire mode")
     p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
@@ -631,15 +681,17 @@ def _run_serve_cli(args: argparse.Namespace, *, pause_on_error: bool = False) ->
     prefer_mock = bool(args.mock) or _env_flag(_ENV_MOCK)
     ui_open_mode = getattr(args, "ui_open_mode", None)
     dsu_port, exit_code, err_msg = getattr(args, "dsu_port", 0), 0, ""
+    udp_ttl = getattr(args, "udp_ttl", 5.0)
+    asyncio_mod = _get_asyncio()
     try:
-        _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port)
+        _validate_serve_endpoint(args.host, args.port, args.udp_port, dsu_port, udp_ttl)
         from dualsense_bridge.doctor.diag_logging import diagnostic_logging_session
         with diagnostic_logging_session(debug_log=bool(getattr(args, "debug_log", False))):
-            _get_asyncio().run(_run_serve(
+            asyncio_mod.run(_run_serve(
                 host=args.host, port=args.port, udp_port=args.udp_port, prefer_mock=prefer_mock,
                 wire_mode=args.wire_mode, open_browser=open_browser, dsu_port=dsu_port,
-                enable_tray=enable_tray, ui_open_mode=ui_open_mode))
-    except KeyboardInterrupt:
+                enable_tray=enable_tray, ui_open_mode=ui_open_mode, udp_ttl=udp_ttl))
+    except (KeyboardInterrupt, asyncio_mod.CancelledError):
         return 0
     except Exception as exc:
         if pause_on_error and isinstance(exc, OSError):

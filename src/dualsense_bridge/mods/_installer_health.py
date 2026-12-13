@@ -130,8 +130,10 @@ def _resolve_health_readiness(
         return game_id, True
     resolved_game = game_id or (entry.games[0] if entry.games else "")
     if entry.bridge_mode == "direct_hid_yield":
-        ready = (resolved_game in direct_hid_games) or any(
-            g in direct_hid_games for g in entry.games
+        ready = (
+            (game_id in direct_hid_games)
+            if game_id
+            else any(g in direct_hid_games for g in entry.games)
         )
         return resolved_game, ready
     if entry.bridge_mode == "dsx_udp":

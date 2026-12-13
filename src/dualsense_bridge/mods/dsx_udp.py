@@ -100,6 +100,7 @@ class DsxUdpServer:
         self._bound_port: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stopping = False
+        self._pending_stops: int = 0
         self._packets_received = self._packets_rejected = self._blocked_opcodes = 0
         self._last_packet_ts: float | None = None
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=25)
@@ -139,6 +140,29 @@ class DsxUdpServer:
         with self._state_lock:
             return _is_transport_live(self._transport, self._loop)
 
+    @property
+    def ttl_seconds(self) -> float:
+        with self._state_lock:
+            return self._ttl_seconds
+
+    def set_ttl_seconds(self, ttl_seconds: float) -> float:
+        """Thread-safely update DSX UDP override TTL (0.0 = sticky until game exit/reset)."""
+        validated = _validate_ttl_seconds(ttl_seconds)
+        with self._state_lock:
+            self._ttl_seconds = validated
+            return self._ttl_seconds
+
+    def on_active_game_changed(
+        self, prev_game_id: str | None, next_game_id: str | None
+    ) -> bool:
+        """Clear sticky (TTL=0) MOD_UDP overrides when an active game exits or switches."""
+        with self._state_lock:
+            sticky = self._ttl_seconds == 0.0
+        if not sticky or not prev_game_id or prev_game_id == next_game_id:
+            return False
+        self._engine.reset_mod_override()
+        return True
+
     def _on_transport_closed(self, transport: asyncio.DatagramTransport | None) -> None:
         with self._state_lock:
             if transport is not None and self._transport is transport:
@@ -158,30 +182,61 @@ class DsxUdpServer:
         t_loop = task.get_loop()
         return t_loop is target_loop and not t_loop.is_closed()
 
+    def _cancel_stale_audio_task(self, task: asyncio.Task[None] | None) -> None:
+        if task is None or task.done():
+            if task is not None:
+                _consume_done_task_exception(task)
+            return
+        task.add_done_callback(_consume_done_task_exception)
+        t_loop = task.get_loop()
+        if not t_loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                t_loop.call_soon_threadsafe(task.cancel)
+
+    def _prepare_start_locked(
+        self, loop: asyncio.AbstractEventLoop
+    ) -> tuple[
+        int | None, int, asyncio.DatagramTransport | None,
+        _DsxDatagramProtocol | None, asyncio.AbstractEventLoop | None, asyncio.Task[None] | None,
+    ]:
+        if (
+            _is_transport_live(self._transport, self._loop)
+            and self._loop is loop
+            and self._bound_port is not None
+        ):
+            self._stopping = False
+            if self._protocol is not None:
+                self._protocol.activate(bound_port=self._bound_port)
+            return self._bound_port, self._lifecycle_gen, None, None, None, None
+        self._lifecycle_gen += 1
+        start_gen = self._lifecycle_gen
+        stale_transport, stale_protocol, stale_loop = self._transport, self._protocol, self._loop
+        self._transport = self._protocol = self._bound_port = self._loop = None
+        stale_audio: asyncio.Task[None] | None = None
+        if not self._is_audio_task_live_locked(loop):
+            stale_audio = self._audio_worker_task
+            self._audio_worker_task = None
+            self._pending_audio_b64 = None
+        self._stopping = False
+        return None, start_gen, stale_transport, stale_protocol, stale_loop, stale_audio
+
     async def start(self) -> int:
         async with self._lifecycle.gate():
             loop = asyncio.get_running_loop()
             with self._state_lock:
-                if (
-                    _is_transport_live(self._transport, self._loop)
-                    and self._loop is loop
-                    and self._bound_port is not None
-                ):
-                    self._stopping = False
-                    return self._bound_port
-                self._lifecycle_gen += 1
-                start_gen = self._lifecycle_gen
-                stale_transport, stale_protocol, stale_loop = (
-                    self._transport, self._protocol, self._loop,
+                live_port, start_gen, stale_tr, stale_pr, stale_lp, stale_au = (
+                    self._prepare_start_locked(loop)
                 )
-                self._transport = self._protocol = self._bound_port = self._loop = None
-                if not self._is_audio_task_live_locked(loop):
-                    self._audio_worker_task = None
-                self._stopping = False
-            if stale_transport is not None:
-                if stale_protocol is not None:
-                    stale_protocol.deactivate()
-                await self._teardown_transport(stale_transport, stale_protocol, stale_loop, loop)
+            if live_port is not None:
+                return live_port
+            self._cancel_stale_audio_task(stale_au)
+            if stale_tr is not None:
+                if stale_pr is not None:
+                    stale_pr.deactivate()
+                await self._teardown_transport(stale_tr, stale_pr, stale_lp, loop)
+                with self._state_lock:
+                    if self._lifecycle_gen != start_gen:
+                        return 0
             transport, protocol, bound_port = await bind_loopback_datagram(
                 loop, self._host, self._port, lambda: _DsxDatagramProtocol(self, active=False)
             )
@@ -192,11 +247,11 @@ class DsxUdpServer:
                 else:
                     self._transport, self._protocol = transport, protocol
                     self._bound_port, self._loop = bound_port, loop
+                    protocol.activate(bound_port=bound_port)
             if aborted:
                 protocol.deactivate()
                 await self._teardown_transport(transport, protocol, loop, loop)
                 return 0
-            protocol.activate(bound_port=bound_port)
             return bound_port
 
     async def _cancel_audio_worker(self) -> None:
@@ -224,32 +279,56 @@ class DsxUdpServer:
                 if cur is not None and cur.cancelling() > 0:
                     raise
 
+    def _rollback_pre_gate_stop_locked(self) -> None:
+        self._pending_stops = max(0, self._pending_stops - 1)
+        if self._pending_stops > 0:
+            return
+        self._stopping = False
+        if (
+            _is_transport_live(self._transport, self._loop)
+            and self._protocol is not None
+            and self._bound_port is not None
+        ):
+            self._protocol.activate(bound_port=self._bound_port)
+
     async def stop(self) -> None:
         with self._state_lock:
             self._lifecycle_gen += 1
+            self._pending_stops += 1
             self._stopping = True
             if self._protocol is not None:
                 self._protocol.deactivate()
-        async with self._lifecycle.gate():
-            running_loop = asyncio.get_running_loop()
-            with self._state_lock:
-                self._stopping = True
-                self._pending_audio_b64 = None
-                transport, protocol, owner_loop = self._transport, self._protocol, self._loop
-                if protocol is not None:
-                    protocol.deactivate()
-                self._transport = self._protocol = self._bound_port = None
-            try:
-                try:
-                    await self._teardown_transport(transport, protocol, owner_loop, running_loop)
-                finally:
-                    await self._cancel_audio_worker()
-            finally:
+        entered_gate = False
+        try:
+            async with self._lifecycle.gate():
+                entered_gate = True
+                running_loop = asyncio.get_running_loop()
                 with self._state_lock:
-                    self._audio_worker_task = None
+                    self._stopping = True
                     self._pending_audio_b64 = None
-                    self._loop = None
-                    self._stopping = False
+                    transport, protocol, owner_loop = self._transport, self._protocol, self._loop
+                    if protocol is not None:
+                        protocol.deactivate()
+                    self._transport = self._protocol = self._bound_port = None
+                try:
+                    try:
+                        await self._teardown_transport(
+                            transport, protocol, owner_loop, running_loop
+                        )
+                    finally:
+                        await self._cancel_audio_worker()
+                finally:
+                    with self._state_lock:
+                        self._pending_stops = max(0, self._pending_stops - 1)
+                        self._audio_worker_task = None
+                        self._pending_audio_b64 = None
+                        self._loop = None
+                        self._stopping = self._pending_stops > 0
+        except BaseException:
+            if not entered_gate:
+                with self._state_lock:
+                    self._rollback_pre_gate_stop_locked()
+            raise
 
     def _ensure_audio_worker_on_loop(self) -> None:
         with self._state_lock:
@@ -275,6 +354,7 @@ class DsxUdpServer:
             running_loop = None
 
         run_sync = False
+        stale_audio: asyncio.Task[None] | None = None
         with self._state_lock:
             if self._stopping:
                 raise ValueError("DSX UDP server is stopping; rejected audio payload")
@@ -282,6 +362,7 @@ class DsxUdpServer:
             if running_loop is not None and (srv_loop is None or running_loop is srv_loop):
                 self._pending_audio_b64 = compact
                 if not self._is_audio_task_live_locked(running_loop):
+                    stale_audio = self._audio_worker_task
                     task = running_loop.create_task(self._drain_base64_audio_worker())
                     task.add_done_callback(_consume_done_task_exception)
                     self._audio_worker_task = task
@@ -295,6 +376,7 @@ class DsxUdpServer:
             else:
                 run_sync = True
 
+        self._cancel_stale_audio_task(stale_audio)
         if run_sync:
             with self._audio_sync_lock:
                 self._engine.process_base64_haptic_audio(compact)
@@ -304,9 +386,16 @@ class DsxUdpServer:
             self._engine.process_base64_haptic_audio(payload)
 
     async def _drain_base64_audio_worker(self) -> None:
+        my_task = asyncio.current_task()
+        my_loop = asyncio.get_running_loop()
         while True:
             with self._state_lock:
-                if self._stopping or self._pending_audio_b64 is None:
+                if (
+                    self._stopping
+                    or self._pending_audio_b64 is None
+                    or self._audio_worker_task is not my_task
+                    or (self._loop is not None and self._loop is not my_loop)
+                ):
                     return
                 payload = self._pending_audio_b64
                 self._pending_audio_b64 = None
@@ -461,7 +550,7 @@ class DsxUdpServer:
             return None
         peer_str = _format_peer(addr)
         result = process_dsx_packet(
-            data, self._engine, ttl_seconds=self._ttl_seconds,
+            data, self._engine, ttl_seconds=self.ttl_seconds,
             on_base64_audio=self._enqueue_prevalidated_audio,
         )
         with self._state_lock:
@@ -496,6 +585,8 @@ class DsxUdpServer:
                 "packets_rejected": self._packets_rejected,
                 "blocked_opcodes": self._blocked_opcodes,
                 "last_packet_ts": self._last_packet_ts,
+                "ttl_seconds": self._ttl_seconds,
+                "sticky_ttl": self._ttl_seconds == 0.0,
                 "recent_events": [
                     {**ev, "errors": list(ev["errors"])} for ev in self._recent_events
                 ],

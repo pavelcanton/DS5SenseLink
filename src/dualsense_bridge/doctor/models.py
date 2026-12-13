@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
 from dualsense_bridge.doctor._scrub import _scrub_diag_value, _scrub_pii_text
 
 DiagnosticLevel = Literal["ok", "warn", "error", "info"]
+
+
+def _sanitize_json_numbers(value: object, depth: int = 0) -> object:
+    if depth > 32:
+        return None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_numbers(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_numbers(v, depth + 1) for v in value]
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +86,11 @@ class DiagnosticReport:
                         if i.recommendation is not None
                         else None
                     ),
-                    "details": _scrub_diag_value(i.details) if i.details else {},
+                    "details": (
+                        _sanitize_json_numbers(_scrub_diag_value(i.details))
+                        if i.details
+                        else {}
+                    ),
                 }
                 for i in self.items
             ],

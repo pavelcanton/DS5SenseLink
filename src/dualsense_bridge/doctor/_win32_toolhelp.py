@@ -66,24 +66,33 @@ def get_toolhelp_kernel32() -> Any:
     return _configure_kernel32(k32)
 
 
-def iter_toolhelp_processes(
+def try_iter_toolhelp_processes(
     k32: Any | None = None, *, max_entries: int = MAX_TOOLHELP_ENTRIES
-) -> list[tuple[int, int, str]]:
-    """Enumerate (pid, ppid, exe_basename) tuples via handle-free Toolhelp32 snapshot."""
+) -> list[tuple[int, int, str]] | None:
+    """Enumerate (pid, ppid, exe_basename) via Toolhelp32; return None on snapshot/API failure."""
     if k32 is None and sys.platform != "win32":
-        return []
-    dll = k32 if k32 is not None else get_toolhelp_kernel32()
+        return None
+    try:
+        dll = k32 if k32 is not None else get_toolhelp_kernel32()
+    except OSError:
+        return None
     create_snap = getattr(dll, "CreateToolhelp32Snapshot", None)
     first_fn = getattr(dll, "Process32FirstW", None)
     next_fn = getattr(dll, "Process32NextW", None)
     close_fn = getattr(dll, "CloseHandle", None)
-    if not callable(create_snap) or not callable(first_fn):
-        return []
-    if not callable(next_fn) or not callable(close_fn):
-        return []
-    snap = create_snap(TH32CS_SNAPPROCESS, 0)
+    if not (
+        callable(create_snap)
+        and callable(first_fn)
+        and callable(next_fn)
+        and callable(close_fn)
+    ):
+        return None
+    try:
+        snap = create_snap(TH32CS_SNAPPROCESS, 0)
+    except (OSError, ctypes.ArgumentError, TypeError):
+        return None
     if not snap or int(snap) in (-1, INVALID_HANDLE_VALUE):
-        return []
+        return None
     cap = max(1, min(int(max_entries), MAX_TOOLHELP_ENTRIES))
     out: list[tuple[int, int, str]] = []
     try:
@@ -96,9 +105,19 @@ def iter_toolhelp_processes(
             steps += 1
             ok = bool(next_fn(snap, ctypes.byref(entry)))
         return out
+    except (OSError, ctypes.ArgumentError, TypeError):
+        return None
     finally:
         with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
             close_fn(snap)
+
+
+def iter_toolhelp_processes(
+    k32: Any | None = None, *, max_entries: int = MAX_TOOLHELP_ENTRIES
+) -> list[tuple[int, int, str]]:
+    """Enumerate (pid, ppid, exe_basename) tuples via handle-free Toolhelp32 snapshot."""
+    procs = try_iter_toolhelp_processes(k32=k32, max_entries=max_entries)
+    return [] if procs is None else procs
 
 
 __all__ = [
@@ -108,4 +127,5 @@ __all__ = [
     "ProcessEntry32W",
     "get_toolhelp_kernel32",
     "iter_toolhelp_processes",
+    "try_iter_toolhelp_processes",
 ]

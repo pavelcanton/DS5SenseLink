@@ -165,8 +165,10 @@ def _try_query_windows_tcp_listener_ports(
     row_size = ctypes.sizeof(row_cls)
     num_entries = int(wintypes.DWORD.from_buffer(buf, 0).value)
     max_entries = max(0, (valid_bytes - 4) // row_size)
+    if num_entries > max_entries:
+        return None
     ports: set[int] = set()
-    for idx in range(min(num_entries, max_entries)):
+    for idx in range(num_entries):
         off = 4 + idx * row_size
         if family == _AF_INET6:
             raw_port = int(_MibTcp6RowOwnerPid.from_buffer(buf, off).dwLocalPort) & 0xFFFF
@@ -209,8 +211,10 @@ def _query_udp_family_ports(dll: Any, family: int) -> set[int] | None:
     row_size = ctypes.sizeof(row_cls)
     num_entries = int(wintypes.DWORD.from_buffer(buf, 0).value)
     max_entries = max(0, (valid_bytes - 4) // row_size)
+    if num_entries > max_entries:
+        return None
     ports: set[int] = set()
-    for idx in range(min(num_entries, max_entries)):
+    for idx in range(num_entries):
         port = _extract_udp_row_port(buf, 4 + idx * row_size, family)
         if port != 0:
             ports.add(port)

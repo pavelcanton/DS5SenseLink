@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
 import os
 import pathlib
@@ -12,7 +11,6 @@ import re
 import ssl
 import stat
 import sys
-import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -594,6 +592,18 @@ def _check_single_mod(
     if resolved_tag is None:
         return _apply_sha256_backfill(row, matched, current_tag)
     new_tag, quoted_tag = resolved_tag
+    assets = matched.get("assets")
+    asset_type = str(row.get("asset_type", "zip"))
+    primary_asset = (
+        _select_primary_release_asset(assets, asset_type) if isinstance(assets, list) else None
+    )
+    if primary_asset is None:
+        print(
+            f"[warn] Skipping {scrub_pii_text(str(row.get('id', '?')))} {scrub_pii_text(new_tag)}: "
+            "release has no downloadable primary asset",
+            file=sys.stderr,
+        )
+        return row, None
     raw_html_obj = matched.get("html_url")
     if raw_html_obj is not None and not isinstance(raw_html_obj, str):
         raise ValueError(f"Non-string release html_url rejected: {type(raw_html_obj).__name__}")
@@ -605,7 +615,7 @@ def _check_single_mod(
     )
     candidate["page_url"] = new_page
     had_sha = bool(row.get("pinned_sha256"))
-    sha = _extract_asset_sha256(matched, str(row.get("asset_type", "zip")))
+    sha = _extract_asset_sha256(matched, asset_type)
     if sha is not None:
         candidate["pinned_sha256"] = sha
     elif "pinned_sha256" in candidate:
@@ -619,35 +629,35 @@ def _check_single_mod(
     return candidate, change
 
 
-def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
-    """Atomically write UTF-8 text via exclusive sibling temp file, fsync, and os.replace."""
+def _validate_write_target(dest: pathlib.Path, *, label: str) -> None:
+    from dualsense_bridge.core._runtime import _fs_guard as _fg
+
+    raw = str(dest)
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"Refusing unsafe control characters in {label}: {dest.name!r}")
+    if _fg._is_unc_or_device_path(dest):
+        raise ValueError(f"Refusing UNC, device, or ADS {label}: {dest.name!r}")
+    if _fg._has_dotdot_segment(dest):
+        raise ValueError(f"Refusing parent traversal in {label}: {dest.name!r}")
+    parts = dest.parts[1:] if dest.drive or dest.root else dest.parts
+    if not parts or not dest.name:
+        raise ValueError(f"Refusing empty filename in {label}")
+    for comp in parts:
+        if comp in ("", "."):
+            continue
+        if comp != comp.rstrip(" .") or _fg.is_windows_reserved_name(comp):
+            raise ValueError(f"Refusing unsafe or reserved path component in {label}: {comp!r}")
     if _has_symlink_or_junction_component(dest):
-        raise ValueError(f"Refusing symlink or junction write target: {dest.name!r}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if _has_symlink_or_junction_component(dest.parent):
-        raise ValueError(f"Refusing symlink or junction parent directory: {dest.parent.name!r}")
-    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(tmp, flags, 0o600)
-    try:
-        try:
-            fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
-        except BaseException:
-            os.close(fd)
-            raise
-        with fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if _has_symlink_or_junction_component(dest):
-            raise ValueError(f"Refusing symlink or junction write target: {dest.name!r}")
-        os.replace(tmp, dest)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        raise
+        raise ValueError(f"Refusing symlink or junction {label}: {dest.name!r}")
+    _fg.refuse_symlink_or_reparse(dest, label=label)
+
+
+def _atomic_write_text(dest: pathlib.Path, content: str) -> None:
+    """Atomically write UTF-8 text via shared fs_guard with WinError retry and path validation."""
+    from dualsense_bridge.core._runtime import _fs_guard as _fg
+
+    _validate_write_target(dest, label="write target")
+    _fg.atomic_write_text(dest, content, replace_fn=os.replace)
 
 
 def _validate_games_catalog(games_raw: Any) -> None:
@@ -977,9 +987,15 @@ def _write_github_output(has_updates: bool, count: int) -> None:
     if not out_path:
         return
     target = pathlib.Path(out_path)
-    if _has_symlink_or_junction_component(target):
-        raise ValueError("Refusing symlink or junction GITHUB_OUTPUT target")
-    with target.open("a", encoding="utf-8", newline="\n") as fh:
+    _validate_write_target(target, label="GITHUB_OUTPUT target")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target, flags, 0o600)
+    try:
+        fh = os.fdopen(fd, "a", encoding="utf-8", newline="\n")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
         fh.write(f"has_updates={'true' if has_updates else 'false'}\n")
         fh.write(f"update_count={count}\n")
 
