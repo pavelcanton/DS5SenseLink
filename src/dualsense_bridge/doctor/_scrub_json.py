@@ -77,7 +77,8 @@ _UQ_SAFE_AFTER = frozenset({
     "format", "token", "key", "password", "secret", "signature", "value", "auth", "header",
     "error", "status", "failed", "ok", "true", "false", "null", "none", "and", "or", "for",
     "with", "from", "into", "in", "on", "at", "to", "not", "by", "of", "is", "was", "are",
-    "retrying", "done", "ready", "suffix",
+    "retrying", "done", "ready", "suffix", "controller", "disconnected", "connected", "device",
+    "bridge", "service", "profile",
 })
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")

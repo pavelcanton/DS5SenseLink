@@ -13,7 +13,7 @@ _QUOTED_PATH_PREFIX = (
     rf"|\\\\[^\\\r\n\"'\s]+\\|(?:\\/|/\\)[^\\/\r\n\"'\s]+[\\/]|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
     r"|[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\"'\s]+(?:\\\\|[\\/]))"
     r"|file://|(?:(?<!:)//[?.]|/\?\?)/(?:UNC/[^\\/\r\n\"'\s]+/|Volume\{[0-9A-Fa-f-]+\}/|[A-Za-z]:[\\/])?"
-    r"|//[^/\r\n\"'\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]"
+    r"|//[^/\r\n\"'\s]+/|/(?:Device|Users|home)/|/mnt/[a-z]/|~[\\/]"
     r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))"
 )
 ESCAPED_QUOTED_PATH_DQ_RE = re.compile(
@@ -36,7 +36,7 @@ _NEXT_PATH_OR_FLAG = (
     r"(?:[A-Za-z]:(?:\\\\|[\\/])|\\\\|(?:\\/|/\\)[^\\/\r\n\s]+[\\/]"
     rf"|\\\\{_WIN_SYS_ROOTS}\\\\|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
     r"|(?:USB|HID)(?:\\\\|[\\#])VID_|BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?(?:\\\\|[\\#])"
-    r"|file://|(?:(?<!:)//[?.]|/\?\?)/|//[^/\r\n\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
+    r"|file://|(?:(?<!:)//[?.]|/\?\?)/|//[^/\r\n\s]+/|/(?:Device|Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
 )
 _PROSE_VERBS = (
     r"(?-i:does|has|have|missing|failed|uses|using|into|onto|via"
@@ -48,19 +48,15 @@ _PROSE_STOPWORDS = (
     r"|был|была|было|были|найден|найдена|найдено|удалён|удален|открыт|закрыт)\b)"
 )
 _PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’"
-_KV_SENS_AHEAD = (
-    r"(?:(?:api|private)[ \t\u00a0]+key[ \t\u00a0]*[:=]"
-    r"|serial[ \t\u00a0]+(?:no|num|number)[ \t\u00a0]*[:=#]"
-    r"|mac[ \t\u00a0]+addr(?:ess(?:es)?|s)?[ \t\u00a0]*[:=#]|bearer[ \t\u00a0]+\S"
-    r"|[\w.-]{0,32}(?:serial|api_?key|token|pass(?:wd|word)?|secret|private_?key|auth(?:orization)?"
-    r"|cookie|cred(?:ential)?|mac(?:s|addr(?:ess(?:es)?|s)?)?"
-    r"|(?<![A-Za-z0-9])(?:s/n|s_n|sn|pwd)(?![A-Za-z]))[\w.-]{0,24}[ \t\u00a0]*[:=#])"
-)
 _KV_KEY_AHEAD = (
-    rf"(?:{_KV_SENS_AHEAD}|[\w.-]{{1,48}}(?:/[\w.-]{{1,32}})?(?:\*{{1,3}})?[ \t\u00a0]*:)"
+    r"(?:(?:api|private)[ \t\u00a0]+key[ \t\u00a0]*[:=]"
+    r"|(?:serial[ \t\u00a0]+(?:no|num|number)"
+    r"|mac[ \t\u00a0]+addr(?:ess(?:es)?|s)?)[ \t\u00a0]*[:=#]"
+    r"|bearer[ \t\u00a0]+\S|[\w.-]{1,48}(?:/[\w.-]{1,32})?(?:\*{1,3})?[ \t\u00a0]*:"
+    r"|[\w.-]{0,32}(?:serial|mac|s/n|sn)[\w.-]{0,16}[ \t\u00a0]*#)"
 )
 _ANY_EQ_AHEAD = r"(?:[\w.-]{1,48}=)"
-_COMMA_SAFE = rf",(?=[^{_PATH_STOP}])(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})"
+_COMMA_SAFE = rf",(?=[^{_PATH_STOP}])(?!\w[\w./ -]{{0,32}}[:=#])"
 _ATOM_CHAR = (
     rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|['\u2019`](?=\w)"
     rf"|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_COMMA_SAFE})"
@@ -79,36 +75,36 @@ _ACRONYM_SLASH = (
 _DATE_SLASH = r"(?:\d{1,2}/\d{1,2}/\d{2,4}\b)"
 _TITLE_WORD = r"(?-i:[A-Z\u0401\u0410-\u042f][A-Za-z\u0401\u0451\u0410-\u044f]*)"
 _STOPWORD_NOT_TITLE = (
-    rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?![^\s/]+/){_TITLE_WORD})"
+    rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})"
+    r"(?!(?:[^\s/]+[ \t]+){0,2}[^\s/]+/)" + rf"{_TITLE_WORD})"
 )
 _FILE_EXT_BEFORE_PROSE = (
-    rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+\.[A-Za-z][A-Za-z0-9]{{1,9}}[ \t]+{_PROSE_STOPWORDS}"
+    rf"[^\s\\/\"'<>|;,\)\]\}}\r\n]+\.[A-Za-z][A-Za-z0-9]{{1,9}}[ \t]+{_PROSE_STOPWORDS}"
 )
-_SLASH_PROSE_PAIR = (
-    r"(?:read/write|on/off|yes/no|true/false|in/out|up/down|and/or|pass/fail|ok/error"
-    r"|min/max|left/right|get/post|open/close|start/stop|enable/disable|wired/wireless"
-    r"|wired/bluetooth|bluetooth/usb|usb/bt|tcp/udp|http/https|ipv4/ipv6|x86/x64|win/mac"
-    r"|l2/r2|r2/l2|l1/r1|r1/l1)(?=$|[\s/,.;:!?)\]}])"
+_FS_TOK = r"[^\s\\/\"'<>|;,\)\]\}\r\n]"
+_FS_FILE_IDENT = (
+    rf"(?:{_FS_TOK}+(?:[ \t]+{_FS_TOK}+){{0,5}}\.[A-Za-z][A-Za-z0-9]{{0,9}}"
+    r"(?=$|[\s\"'.,;:!?)\]}])"
+    rf"|{_FS_TOK}*_{_FS_TOK}+"
+    rf"|(?-i:[A-Z\u0401\u0410-\u042f][a-z\u0451\u0430-\u044f]+[A-Z\u0401\u0410-\u042f]{_FS_TOK}*))"
 )
-_FS_CONFIRM_AFTER = r"(?=[^\s\\/\"'<>|;,\)\]\}\r\n])"
-_BS_DIR_SEG = (
-    rf"(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE}){_DIR_UNIT}"
-    rf"(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})"
-    rf"(?!{_ACRONYM_SLASH}){_DIR_UNIT}){{0,12}}(?:\\\\|\\))"
+_FS_CONFIRM_AFTER = (
+    rf"(?=(?:{_FS_TOK}+(?:[ \t]+{_FS_TOK}+){{0,3}}[\\/]){{0,3}}{_FS_FILE_IDENT})"
 )
-_FS_DIR_PLAIN = (
-    rf"(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH})"
-    rf"(?!{_SLASH_PROSE_PAIR}){_DIR_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
-    rf"(?!{_PROSE_STOPWORDS})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
-    rf"(?!{_DATE_SLASH})(?!{_SLASH_PROSE_PAIR}){_DIR_UNIT}){{0,12}}/)"
+_DIR_CONT_GUARD = (
+    rf",?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
+    rf"(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
 )
-_FS_DIR_STOP_CONFIRMED = (
-    rf"(?:(?<=/)|(?<=:\\))(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
-    rf"(?!{_DATE_SLASH})(?!{_SLASH_PROSE_PAIR}){_DIR_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})"
-    rf"(?!{_KV_KEY_AHEAD})(?!{_PROSE_VERBS})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
-    rf"(?!{_DATE_SLASH})(?!{_SLASH_PROSE_PAIR}){_DIR_UNIT}){{1,12}}/{_FS_CONFIRM_AFTER})"
+_BS_DIR_SEG = rf"(?:{_DIR_UNIT}(?:{_DIR_CONT_GUARD}{_DIR_UNIT}){{0,12}}(?:\\\\|\\))"
+_FS_DIR_TAIL = (
+    rf"(?:(?:{_DIR_CONT_GUARD}(?!{_PROSE_STOPWORDS})(?!{_DATE_SLASH}){_DIR_UNIT}){{0,12}}/"
+    rf"|(?:{_DIR_CONT_GUARD}(?!{_PROSE_VERBS})(?!{_DATE_SLASH}){_DIR_UNIT}){{1,12}}"
+    rf"/{_FS_CONFIRM_AFTER})"
 )
-DIR_SEGMENT = rf"(?:{_BS_DIR_SEG}|{_FS_DIR_PLAIN}|{_FS_DIR_STOP_CONFIRMED})"
+DIR_SEGMENT = (
+    rf"(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})"
+    rf"(?:{_BS_DIR_SEG}|(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH}){_DIR_UNIT}{_FS_DIR_TAIL}))"
+)
 _NO_EXT_WORD = (
     rf"(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})(?:[^{_PATH_STOP}.]"
     rf"|['\u2019`](?=\w)|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_BALANCED_PAREN})+"
@@ -138,7 +134,7 @@ PATH_PII_RE = re.compile(
     rf"|(?:\\/|/\\)[^\\/\r\n\s\"',;:|<>?*]+[\\/]|\\{_WIN_SYS_ROOTS}\\"
     r"|file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
     rf"|(?:(?<![A-Za-z0-9_])|{JSON_ESC_LB})(?:[A-Za-z]:(?:\\\\|[\\/]"
-    r"|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))|/(?:Users|home)/|/mnt/[a-z]/)"
+    r"|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))|/(?:Device|Users|home)/|/mnt/[a-z]/)"
     r"|(?:(?<!:)//[?.]|(?<![A-Za-z0-9_:/])/\?\?)/(?:UNC/[^\\/\r\n\s\"',;:|<>?*]+/"
     r"|Volume\{[0-9A-Fa-f-]+\}/|[A-Za-z]:[\\/])?"
     rf"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/|(?:(?<![A-Za-z0-9_~])|{JSON_ESC_LB})~(?:\\\\|[\\/])"
@@ -155,7 +151,9 @@ TILDE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_~])~[\\/](?:[^\s'\"<>|;,?*`«»「」『』【】（）“”„‘’\\]|\\(?!\"))*+"
 )
 ENV_PATH_RE = re.compile(
-    rf"%(?:{_ENV_VAR_PAT})%(?:\\\\|[\\/])" + DIR_SEGMENT + r"*" + FINAL_SEGMENT, re.IGNORECASE
+    rf"%(?:{_ENV_VAR_PAT})%(?:\\\\|[\\/])"
+    r"(?:[^\s'\"<>|;,?*`«»「」『』【】（）“”„‘’\\]|\\(?!\"))*+",
+    re.IGNORECASE,
 )
 
 __all__ = [

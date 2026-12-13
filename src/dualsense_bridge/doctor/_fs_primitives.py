@@ -35,6 +35,9 @@ from dualsense_bridge.doctor._scrub_core.obf import (
 from dualsense_bridge.doctor._scrub_core.url_bounds import (
     find_wrapped_url_close as _find_wrapped_url_close,
 )
+from dualsense_bridge.doctor._scrub_core.url_bounds import (
+    is_angle_url_ctx as _is_angle_url_ctx,
+)
 from dualsense_bridge.doctor._scrub_json import (
     mask_embedded_json_spans as _mask_embedded_json_spans,
 )
@@ -80,7 +83,7 @@ _WIN_PATH_RE = re.compile(
     r"|[A-Za-z]:/(?!/)"
     r"|(?<![A-Za-z])[A-Za-z]:[^\\\r\n'\",;:|<>?*\s/]+[\\/]"
     r"|(?<![A-Za-z0-9_\\])\\(?i:Users|Windows|Program Files(?: \(x86\))?|ProgramData)\\"
-    r"|(?<![A-Za-z0-9_:/])/(?:Users|home)/)"
+    r"|(?<![A-Za-z0-9_:/])/(?:(?i:Device)|Users|home)/)"
     r"(?:(?![A-Za-z]:[\\/]| (?:and )?(?:https?://|\\\\|//|(?i:\\Device\\)|\\\?\?\\)"
     r"|(?:[ \t]+|,)(?:[\w.-]{1,48}(?:/[\w.-]{1,32})?[ \t]*:|(?:api|private)[ \t]+key[ \t]*[:=]"
     r"|serial[ \t]+(?:no|num|number)[ \t]*[:=#]|mac[ \t]+addr(?:ess(?:es)?|s)?[ \t]*[:=#]"
@@ -107,15 +110,13 @@ _URL_OR_Q_CAND_RE = re.compile(
     rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
-_URL_HTML_TAG_STOP = (
-    r"<(?:/[A-Za-z]|!--|(?!redacted>|path>|email>|mac>|ipv6?>|device-id>|endpoint-id>|host>|user>|num>)"
-    r"[A-Za-z][A-Za-z0-9_-]{0,15}(?:[\s/>]|$))"
+_ANGLE_URL_END_RE = re.compile(rf"(?>[^\s>]++|{_URL_TAG_TOK})*+")
+_BARE_URL_END_RE = re.compile(r"[^\s]*+")
+_JSON_LEAF_URL_END_RE = _BARE_URL_END_RE
+_TRAIL_HTML_TAG_RE = re.compile(
+    r"(?:</[A-Za-z][A-Za-z0-9]{0,15}>|<(?:br|hr)/?>)[^&#=?]*$",
+    re.IGNORECASE,
 )
-_ANGLE_URL_END_RE = re.compile(rf"(?>[^\s<>]++|{_URL_TAG_TOK})*+")
-_BARE_URL_END_RE = re.compile(
-    rf"(?>[^\s<>]++|{_URL_TAG_TOK}|(?!{_URL_HTML_TAG_STOP})<|>(?![\s<]|$))*+"
-)
-_JSON_LEAF_URL_END_RE = re.compile(r"[^\s]*+")
 _DQ_URL_END_RE = re.compile(
     rf'(?>[^\s"\\]++|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
     r'|"(?![\s;:=>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
@@ -500,9 +501,23 @@ def _has_punct_closer_prev(
     )
 
 
+def _peel_trailing_html(rest: str) -> tuple[str, str]:
+    if "<" not in rest and ">" not in rest:
+        return rest, ""
+    if (hm := _TRAIL_HTML_TAG_RE.search(rest)) is not None:
+        return rest[: hm.start()], rest[hm.start() :]
+    if rest.endswith(">") and rest.count(">") > rest.count("<"):
+        return rest[:-1], ">"
+    return rest, ""
+
+
 def _trim_unbalanced_url_closers(
-    rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False
+    rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False,
+    allow_angle: bool = False,
 ) -> tuple[str, str]:
+    html_suf = ""
+    if not allow_angle:
+        rest, html_suf = _peel_trailing_html(rest)
     cp, cb = rest.count(")") - rest.count("("), rest.count("]") - rest.count("[")
     uc: dict[str, int] = (
         {}
@@ -543,14 +558,15 @@ def _trim_unbalanced_url_closers(
             end -= 1
             continue
         break
-    return rest[:end], "".join(reversed(suf))
+    return rest[:end], "".join(reversed(suf)) + html_suf
 
 
 def _scrub_clean_single_url(
-    scheme_prefix: str, clean_rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False
+    scheme_prefix: str, clean_rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False,
+    allow_angle: bool = False,
 ) -> str:
     rest, suffix = _trim_unbalanced_url_closers(
-        clean_rest, sq_wrapped=sq_wrapped, edq_wrapped=edq_wrapped
+        clean_rest, sq_wrapped=sq_wrapped, edq_wrapped=edq_wrapped, allow_angle=allow_angle
     )
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
@@ -619,15 +635,6 @@ def _advance_url_q_ctx(text: str, start: int, end: int, q_ctx: str | None) -> st
     return q_ctx
 
 
-def _is_angle_url_ctx(text: str, pos: int) -> bool:
-    if pos <= 0:
-        return False
-    if text[pos - 1] == "<":
-        return True
-    lo = max(0, pos - 96)
-    return text.rfind("<", lo, pos) > text.rfind(">", lo, pos)
-
-
 def _scan_url_span_end(
     text: str, start: int, q_ctx: str | None, *, angle_ctx: bool = False, allow_angle: bool = False
 ) -> int:
@@ -678,16 +685,18 @@ def _scrub_urls_and_queries_linear(
         if (split_at := _find_wrapped_url_close(text, m.start(), end)) != -1:
             end = split_at
         out.append(text[cursor : m.start()])
+        keep_ang = allow_angle or (q_ctx is not None)
         if scheme is not None:
             out.append(
                 _scrub_clean_single_url(
-                    scheme, text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w
+                    scheme, text[m.end() : end],
+                    sq_wrapped=sq_w, edq_wrapped=edq_w, allow_angle=keep_ang,
                 )
             )
         else:
             rel = m.group("rel0") or m.group("rel") or ""
             _, suf = _trim_unbalanced_url_closers(
-                text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w
+                text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w, allow_angle=keep_ang
             )
             out.append(rel + suf)
         cursor = end

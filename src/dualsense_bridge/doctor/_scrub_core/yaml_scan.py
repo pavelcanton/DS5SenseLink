@@ -12,10 +12,12 @@ _YAML_BENIGN_CHILD_KEYS: frozenset[str] = frozenset({
     "region", "env", "timeout", "retries", "version", "provider", "source", "issuer", "scope",
 })
 YAML_CHILD_KV_RE = re.compile(
-    r"""(?:\\"(?:[^"\\\r\n]|\\.){1,128}\\"|\\'(?:[^'\\\r\n]|\\.){1,128}\\'"""
-    r"""|"(?:[^"\\\r\n]|\\.){1,128}"|'(?:[^'\\\r\n]|\\.){1,128}'"""
-    r"""|(?!(?:-(?:[ \t\r\n]|$)))(?:[^\s:"'\[\]{}#\r\n\\]|\\[^\r\n]){1,128})"""
-    r"""[ \t]*:(?=[ \t\r\n]|$)"""
+    r'(?:(?:\\"(?:[^"\\\r\n]++|\\\\[^\r\n]|\\(?!")[^\r\n])++\\"'
+    r"|\\'(?:[^'\\\r\n]++|\\\\[^\r\n]|\\(?!')[^\r\n])++\\'"
+    r'|"(?:[^"\\\r\n]++|\\[^\r\n])++"'
+    r"|'(?:[^'\\\r\n]++|\\[^\r\n])++')[ \t]*:"
+    r"""|(?!(?:-(?:[ \t\r\n]|$)))(?![\[\]{}#])[^\r\n:#"']++(?::(?=\S)[^\r\n:#"']++)*+"""
+    r"[ \t]*:(?=[ \t\r\n]|$))"
 )
 _YAML_BLOCK_SCALAR_RE = re.compile(
     r"[|>](?:[+-](?P<ind1>[1-9])?|(?P<ind2>[1-9])[+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"
@@ -189,9 +191,9 @@ def scan_yaml_indented_map(
         c_pind, c_start, c_end = close_cache[4]
         if c_start <= nl_i < c_end and p_ind >= c_pind:
             return None
-    lim, first_sec, last_end, blanks = min(len(text), nl_i + _YAML_SCAN_MAX_BYTES), -1, -1, 0
-    while pos < lim:
-        ci, ceol = _skip_ws(text, pos, lim), min(lim, _line_lim(text, pos))
+    n, first_sec, last_end, blanks = len(text), -1, -1, 0
+    while pos < n:
+        ci, ceol = _skip_ws(text, pos, n), _line_lim(text, pos)
         cend = ceol - int(ceol > ci and text[ceol - 1] == "\r")
         if ci == cend or text[ci] == "#":
             if (blanks := blanks + 1) > 2:

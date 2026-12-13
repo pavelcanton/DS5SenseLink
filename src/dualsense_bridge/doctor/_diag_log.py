@@ -399,6 +399,7 @@ def _encode_bounded_crash_json(record: dict[str, Any]) -> str:
             "utc": str(payload.get("utc", ""))[:64],
             "app_version": str(payload.get("app_version", ""))[:32],
             "source": str(payload.get("source", ""))[:32],
+            "thread": str(payload.get("thread", ""))[:64],
             "exception_type": str(payload.get("exception_type", ""))[:120],
             "message": str(payload.get("message", ""))[:256],
             "traceback": [],

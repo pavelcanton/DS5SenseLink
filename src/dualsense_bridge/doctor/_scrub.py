@@ -124,12 +124,12 @@ _BEARER_RE = re.compile(
     re.IGNORECASE,
 )
 _KNOWN_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_\\-])"
+    r"(?<![A-Za-z0-9_-])"
     r"(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
     r"(?![A-Za-z0-9_-])"
 )
 _KNOWN_TOKEN_ESC_RE = re.compile(
-    rf"(?:(?<![A-Za-z0-9_\\-])|{_JSON_ESC_LB})"
+    rf"(?:(?<![A-Za-z0-9_-])|{_JSON_ESC_LB})"
     r"(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
     r"(?![A-Za-z0-9_-])"
 )
@@ -188,12 +188,12 @@ _IPV6_ZONE = rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+)?"
 _IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
 _IPV6_QUICK_RE = re.compile(r"::|:[0-9A-Fa-f]{1,4}:")
 _IPV6_CANDIDATE_FAST_RE = re.compile(
-    rf"(?<![0-9A-Fa-f:\\])({_IPV6_BODY}"
+    rf"(?<![0-9A-Fa-f:])({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
     r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _IPV6_CANDIDATE_RE = re.compile(
-    rf"(?:(?<![0-9A-Fa-f:\\])|{_JSON_ESC_LB})({_IPV6_BODY}"
+    rf"(?:(?<![0-9A-Fa-f:])|{_JSON_ESC_LB})({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
     r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
@@ -214,22 +214,35 @@ _HOME_PATTERNS_CACHE: tuple[Any, tuple[re.Pattern[str], ...]] | None = None
 _HOME_ENV_VARS: tuple[str, ...] = ("USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH")
 
 
+def _preceded_by_odd_bs(text: str, pos: int) -> bool:
+    bs, k = 0, pos - 1
+    while k >= 0 and text[k] == "\\":
+        bs, k = bs + 1, k - 1
+    return bs % 2 == 1
+
+
 def _scrub_ipv6_repl(match: re.Match[str]) -> str:
     raw, suffix, addr_text = match.group(0), "", match.group(1).split("%", 1)[0]
+    esc_pref = ""
+    if (
+        raw and raw[0] in "fb" and len(raw) > 2 and raw[1] == ":"
+        and _preceded_by_odd_bs(match.string, match.start())
+    ):
+        esc_pref, raw, addr_text = raw[0], raw[1:], addr_text[1:]
     try:
         addr = ipaddress.IPv6Address(addr_text)
     except ValueError:
         if not (raw.endswith(":") and not raw.endswith("::") and addr_text.endswith(":")):
-            return raw
+            return esc_pref + raw
         try:
             addr, suffix = ipaddress.IPv6Address(addr_text[:-1]), ":"
         except ValueError:
-            return raw
+            return esc_pref + raw
     if addr.is_loopback or addr.is_unspecified or (
         addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
     ):
-        return raw
-    return f"<ip>{suffix}"
+        return esc_pref + raw
+    return f"{esc_pref}<ip>{suffix}"
 
 
 def _scrub_private_ipv4_repl(match: re.Match[str]) -> str:
@@ -268,6 +281,19 @@ def _get_home_patterns() -> tuple[re.Pattern[str], ...]:
 
 
 def _scrub_home_dir(text: str) -> str:
+    try:
+        home_raw = str(pathlib.Path.home()).rstrip("\\/")
+    except (OSError, RuntimeError):
+        return text
+    if len(home_raw) < 4:
+        return text
+    low, h_lo = text.lower(), home_raw.lower()
+    if (
+        h_lo not in low
+        and h_lo.replace("\\", "/") not in low
+        and h_lo.replace("\\", "\\\\") not in low
+    ):
+        return text
     for pattern in _get_home_patterns():
         text = pattern.sub("<path>", text)
     return text
@@ -288,12 +314,10 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
         res := _split_url_creds_at(match, body[: em.start()], body[em.start() :])
     ) is not None:
         return res
-    if ">" in body and p > 0 and s[p - 1] not in ('"', "'"):
-        lo = max(0, p - 64)
-        if s.rfind("<", lo, p) > s.rfind(">", lo, p):
-            gt = body.find(">")
-            if (res := _split_url_creds_at(match, body[:gt], body[gt:])) is not None:
-                return res
+    if ">" in body and _ub.is_angle_url_ctx(s, p):
+        gt = body.find(">")
+        if (res := _split_url_creds_at(match, body[:gt], body[gt:])) is not None:
+            return res
     scan_end, lim = match.end(), min(len(s), match.end() + 128)
     while scan_end < lim and not s[scan_end].isspace():
         scan_end += 1
@@ -655,13 +679,24 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
 
 
 _EMAIL_PII_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9._%+\\-])"
-    r"[A-Za-z0-9._%+-]++@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+    r"(?i)(?<![\w.%+-])"
+    r"[\w.%+-]++@[\w.-]+\.[^\W\d_]{2,}(?![\w])"
 )
 _EMAIL_PII_ESC_RE = re.compile(
-    rf"(?i)(?:(?<![A-Za-z0-9._%+\\-])|{_JSON_ESC_LB})"
-    r"[A-Za-z0-9._%+-]++@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+    rf"(?i)(?:(?<![\w.%+-])|{_JSON_ESC_LB})"
+    r"[\w.%+-]++@[\w.-]+\.[^\W\d_]{2,}(?![\w])"
 )
+
+
+def _scrub_email_repl(match: re.Match[str]) -> str:
+    tok = match.group(0)
+    if (
+        tok and tok[0] in "nrtfb" and len(tok) > 1 and tok[1] != "@"
+        and _preceded_by_odd_bs(match.string, match.start())
+        and '"' in match.string
+    ):
+        return f"{tok[0]}<email>"
+    return "<email>"
 _MASKED_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:\*\*:\*\*:\*\*$")
 _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|auth|cookie|cred|s[/_]?n", re.I)
 
@@ -720,7 +755,7 @@ def _scrub_paths_and_hw(c: str) -> str:
     c = _scrub_home_dir(c) if ("\\" in c or "/" in c) else c
     if "@" not in c:
         return c
-    return (_EMAIL_PII_ESC_RE if _has_json_esc(c) else _EMAIL_PII_RE).sub("<email>", c)
+    return (_EMAIL_PII_ESC_RE if _has_json_esc(c) else _EMAIL_PII_RE).sub(_scrub_email_repl, c)
 
 
 def _scrub_compact_mac_repl(match: re.Match[str]) -> str:

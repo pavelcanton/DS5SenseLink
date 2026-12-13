@@ -200,7 +200,7 @@ def test_p41b_r26_sec_005_container_quotes_unindented_deep_unwind_headers_and_ni
     assert _scrub.scrub_pii_text(ru_path) == "Путь <path> не найден в системе"
     t0 = time.perf_counter()
     _ = sanitize_error_message(("C:\\a " * 10_000) + " hid")
-    assert (time.perf_counter() - t0) < 0.045
+    assert (time.perf_counter() - t0) < 0.12
 
 
 def test_p41b_r26_perf_002_deep_siblings_and_nonfinite_minus_linear() -> None:

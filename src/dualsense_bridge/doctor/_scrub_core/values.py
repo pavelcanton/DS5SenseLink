@@ -59,12 +59,20 @@ def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int, q_tok: str) 
     return q_pos != -1 and text.find("\n", win_end, q_pos) == -1
 
 
+_ESQ_OUTER_DELIM_RE = re.compile(
+    r"""^(?:[ \t]*[&)}\]]|[ \t]*[,;][ \t]*(?:[}\])]"""
+    r"""|(?:\\?["'])?[A-Za-z_][A-Za-z0-9_./-]{0,32}(?:\\?["'])?[ \t]*[:=#])"""
+    r"""|[ \t]+(?:(?:\\["']|["'])[A-Za-z0-9_/-]{1,64}(?:\\["']|["'])"""
+    r"""|[A-Za-z0-9_-]{1,64})[ \t]*[:=#])"""
+)
+
+
 def _is_esq_inner_apos(text: str, pos: int, start: int, lim: int, last_esq: int) -> bool:
     if pos + 1 < lim and text[pos + 1].isalnum():
         return True
     if pos >= last_esq or pos <= start:
         return False
-    return _KV_AFTER_ESC_RE.match(text[pos + 1 : min(lim, pos + 80)]) is None
+    return _ESQ_OUTER_DELIM_RE.match(text[pos + 1 : min(lim, pos + 80)]) is None
 
 
 def scan_edq_val(text: str, start: int, q: str = '"') -> tuple[int, str, str, str]:
@@ -143,7 +151,7 @@ def _scan_ml_line_quotes(
                     (j + 1 < eol and text[j + 1].isalnum())
                     or (
                         (is_pem or j < last_esq)
-                        and _KV_AFTER_ESC_RE.match(text[j + 1 : min(eol, j + 80)]) is None
+                        and _ESQ_OUTER_DELIM_RE.match(text[j + 1 : min(eol, j + 80)]) is None
                     )
                 )
             )
@@ -607,7 +615,8 @@ def search_prefix_near_sep(
         key_end = sm.start()
         while key_end > floor and text[key_end - 1].isspace():
             key_end -= 1
-        win_lo = max(floor, key_end - 192)
+        line_s = text.rfind("\n", max(floor, key_end - 192), key_end) + 1
+        win_lo = max(floor, line_s)
         if key_end - win_lo >= 2 and (
             text[key_end - 1] in _KEY_END_CHARS or text[key_end - 1].isalnum()
         ):

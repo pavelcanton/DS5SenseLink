@@ -401,4 +401,22 @@ def find_wrapped_url_close(text: str, url_start: int, url_end: int) -> int:
     return _find_bare_csv_url_split(text, url_start, url_end)
 
 
-__all__ = ["STRICT_HOST_RE", "find_wrapped_url_close"]
+_HTML_ATTR_OPEN_RE = re.compile(
+    r"<[A-Za-z][A-Za-z0-9:_-]{0,31}"
+    r"(?:[ \t]+[^\r\n<>\"'=]+=(?:\"[^\r\n\"]*\"|'[^\r\n']*'|[^\s<>\"']+))*"
+    r"[ \t]+[A-Za-z][A-Za-z0-9:_-]{0,31}=$"
+)
+
+
+def is_angle_url_ctx(text: str, pos: int) -> bool:
+    """True only when pos immediately follows '<' or a same-line HTML open-tag attribute."""
+    if pos <= 0:
+        return False
+    if text[pos - 1] == "<":
+        return True
+    ls = text.rfind("\n", max(0, pos - 160), pos) + 1
+    seg = text[ls:pos]
+    return "<" in seg and _HTML_ATTR_OPEN_RE.search(seg) is not None
+
+
+__all__ = ["STRICT_HOST_RE", "find_wrapped_url_close", "is_angle_url_ctx"]
