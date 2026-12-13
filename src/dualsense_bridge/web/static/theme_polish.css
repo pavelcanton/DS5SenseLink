@@ -157,6 +157,7 @@ input[type="range"][data-fill="17"]::-webkit-slider-runnable-track { background:
 input[type="range"][data-fill="18"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, var(--range-fill-start) 0%, var(--range-fill-end) 90%, var(--range-track-bg) 90%, var(--range-track-bg) 100%); }
 input[type="range"][data-fill="19"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, var(--range-fill-start) 0%, var(--range-fill-end) 95%, var(--range-track-bg) 95%, var(--range-track-bg) 100%); }
 input[type="range"][data-fill="20"]::-webkit-slider-runnable-track { background: linear-gradient(90deg, var(--range-fill-start) 0%, var(--range-fill-end) 100%); }
+.param-inactive input[type="range"][data-fill]::-webkit-slider-runnable-track { background: #0d1526; }
 
 input[type="range"]:active::-webkit-slider-thumb {
   transform: scale(1.16);

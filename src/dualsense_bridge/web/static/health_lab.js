@@ -98,10 +98,9 @@
     ctx.restore();
   }
   function drawStickCanvas(force = false) {
-    const canvas = $("health-stick-canvas");
-    if (!canvas || canvas.offsetParent === null || (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple")) return;
-    const doctorTab = $("tab-doctor");
-    if (!force && doctorTab && doctorTab.hidden) return;
+    const doctorTab = $("tab-doctor"), canvas = $("health-stick-canvas");
+    if (!canvas || (!force && doctorTab && doctorTab.hidden) || canvas._dsbCssW === 0
+      || (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple")) return;
     const sticks = (lastHealth && (lastHealth.sticks || (lastHealth.metrics && lastHealth.metrics.sticks))) || {};
     const ls = sticks.left || {}, rs = sticks.right || {}, inp = lastInput || {};
     const lx = normAxis(inp.lx), ly = normAxis(inp.ly), rx = normAxis(inp.rx), ry = normAxis(inp.ry);
@@ -210,15 +209,13 @@
     if (currentHealthSampleCount() > 0) {
       if (!window.DSB_WIDGETS || typeof window.DSB_WIDGETS.confirmDialog !== "function") {
         window.DSB.showAlert("Окно подтверждения недоступно — сброс Health Lab отменён для безопасности.", "error");
-        return;
+        return false;
       }
       const ok = await window.DSB_WIDGETS.confirmDialog({
-        title: "Сбросить данные замеров?",
+        title: "Сбросить данные замеров?", okLabel: "Сбросить", danger: true,
         body: "Накопленные замеры частоты опроса, дрейфа стиков и круговой ошибки будут очищены.",
-        okLabel: "Сбросить",
-        danger: true,
       });
-      if (!ok) return;
+      if (!ok) return false;
     }
     lTrail.length = 0; rTrail.length = 0;
     renderHealthLab(await window.DSB.apiJson("/api/health-lab/reset", "POST", {}));
@@ -242,7 +239,7 @@
     const benchBtns = benchSteps.map(([id, step, label]) => {
       const btn = el("button", { id, type: "button", className: "btn btn-secondary btn-xs", textContent: label });
       btn.addEventListener("click", window.DSB.safeButtonAction(btn, async () => {
-        if (isBenchLocked()) { window.DSB.setText($("health-bench-status"), BENCH_STANDBY_MSG); window.DSB.showAlert(BENCH_STANDBY_MSG, "warn"); return; }
+        if (isBenchLocked()) { window.DSB.setText($("health-bench-status"), BENCH_STANDBY_MSG); window.DSB.showAlert(BENCH_STANDBY_MSG, "warn"); return false; }
         await window.DSB.apiJson("/api/health-lab/actuator-bench", "POST", { step });
         const msg = `Actuator Bench: отправлен безопасный шаг ${label} (${step}).`;
         window.DSB.setText($("health-bench-status"), msg);

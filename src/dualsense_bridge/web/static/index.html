@@ -30,31 +30,35 @@
     <div class="status-pills">
       <span id="pill-ws" class="pill pill-warn" aria-live="polite" aria-atomic="true">WS: подключение…</span>
       <span id="pill-device" class="pill pill-info">Связь: —</span>
-      <span id="pill-yield" class="pill pill-ok" aria-live="polite" aria-atomic="true">Мост: Активен</span>
+      <button id="pill-yield" type="button" class="pill pill-ok pill-btn" aria-pressed="false" title="Нажмите для ручной паузы или возобновления моста">Мост: Активен</button>
       <span id="pill-source" class="pill pill-accent">Слой: По умолчанию</span>
       <span id="pill-battery" class="pill pill-ok">Батарея: —</span>
+      <button id="btn-panic-stop" type="button" class="btn btn-danger-outline btn-xs" aria-keyshortcuts="Alt+0 Shift+Escape" title="Экстренный стоп курков и вибрации (Alt+0 / Shift+Esc)">⏹ Стоп</button>
     </div>
   </header>
 
   <nav class="tabs" aria-label="Разделы панели управления">
     <div class="tablist" role="tablist" aria-label="Разделы панели управления">
-      <button id="tab-btn-overview" type="button" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-tab="overview">Контроллер и связь</button>
-      <button id="tab-btn-triggers" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-triggers" tabindex="-1" data-tab="triggers">Курки и запись</button>
-      <button id="tab-btn-audio" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-audio" tabindex="-1" data-tab="audio">Аудио-хаптика</button>
-      <button id="tab-btn-telemetry" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-telemetry" tabindex="-1" data-tab="telemetry">Телеметрия гонок</button>
-      <button id="tab-btn-profiles" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-profiles" tabindex="-1" data-tab="profiles">Игры и профили</button>
-      <button id="tab-btn-mods" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-mods" tabindex="-1" data-tab="mods">Каталог модов</button>
-      <button id="tab-btn-dsx" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-dsx" tabindex="-1" data-tab="dsx">DSX UDP 6969</button>
-      <button id="tab-btn-guide" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-guide" tabindex="-1" data-tab="guide">Гайд покупки</button>
-      <button id="tab-btn-doctor" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-doctor" tabindex="-1" data-tab="doctor">Диагностика ПК</button>
+      <button id="tab-btn-overview" type="button" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" aria-keyshortcuts="Alt+1" tabindex="0" data-tab="overview">Контроллер и связь</button>
+      <button id="tab-btn-triggers" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-triggers" aria-keyshortcuts="Alt+2" tabindex="-1" data-tab="triggers">Курки и запись</button>
+      <button id="tab-btn-audio" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-audio" aria-keyshortcuts="Alt+3" tabindex="-1" data-tab="audio">Аудио-хаптика</button>
+      <button id="tab-btn-telemetry" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-telemetry" aria-keyshortcuts="Alt+4" tabindex="-1" data-tab="telemetry">Телеметрия гонок</button>
+      <button id="tab-btn-profiles" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-profiles" aria-keyshortcuts="Alt+5" tabindex="-1" data-tab="profiles">Игры и профили</button>
+      <button id="tab-btn-mods" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-mods" aria-keyshortcuts="Alt+6" tabindex="-1" data-tab="mods">Каталог модов</button>
+      <button id="tab-btn-dsx" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-dsx" aria-keyshortcuts="Alt+7" tabindex="-1" data-tab="dsx">DSX UDP 6969</button>
+      <button id="tab-btn-guide" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-guide" aria-keyshortcuts="Alt+8" tabindex="-1" data-tab="guide">Гайд покупки</button>
+      <button id="tab-btn-doctor" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-doctor" aria-keyshortcuts="Alt+9" tabindex="-1" data-tab="doctor">Диагностика ПК</button>
     </div>
   </nav>
 
   <main id="main-content" class="container" tabindex="-1">
+    <div id="dsb-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="dsb-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
     <div id="banner-alert" class="alert hidden" role="status" aria-live="polite">
       <span id="banner-alert-text"></span>
       <button id="btn-dismiss-alert" type="button" class="alert-close" aria-label="Закрыть уведомление">×</button>
     </div>
+    <div id="dsb-toast-stack" class="dsb-toast-stack" role="region" aria-label="История уведомлений"></div>
 
     <!-- TAB 1: OVERVIEW & DUAL CONNECTION -->
     <section id="tab-overview" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-overview" tabindex="0">
@@ -63,13 +67,14 @@
           <div class="card-header">
             <h2>Интерактивный DualSense</h2>
             <div class="header-actions">
+              <button id="btn-overview-live-haptics" type="button" class="btn btn-ghost btn-xs" aria-pressed="false" title="Включить или остановить живую аудио-хаптику">🎵 Хаптика: Выкл</button>
               <button id="btn-obs-hud-quick" type="button" class="btn btn-ghost btn-xs">🎬 OBS HUD</button>
               <button id="btn-health-lab-quick" type="button" class="btn btn-ghost btn-xs">🩺 Тест геймпада</button>
               <span id="device-mode-badge" class="badge">USB / Mock</span>
             </div>
           </div>
-          <div id="hw-disconnect-banner" class="alert alert-warn hidden" role="status" aria-live="polite">
-            Контроллер DualSense не подключён — ожидание USB-C / DS5Dongle / Bluetooth…
+          <div id="hw-disconnect-banner" class="alert alert-warn hidden">
+            <span role="status" aria-live="polite">Контроллер DualSense не подключён — ожидание USB-C / DS5Dongle / Bluetooth…</span>
           </div>
           <div class="svg-wrap">
             <svg id="ds-svg" viewBox="0 0 440 264" role="img" aria-label="Схема контроллера DualSense">
@@ -87,33 +92,33 @@
               <ellipse id="svg-lb-halo" cx="220" cy="118" rx="205" ry="96" fill="url(#ds-lb-ambient)"/>
               <circle class="ds-grip-ripple" cx="58" cy="202" r="24" fill="none" stroke="#38bdf8" stroke-width="1.6"/>
               <circle class="ds-grip-ripple" cx="382" cy="202" r="24" fill="none" stroke="#fb7185" stroke-width="1.6"/>
-              <rect class="ds-trig-pill" x="36" y="10" width="28" height="17" rx="5" fill="#0b1220" stroke="#334155"/><text class="ds-trig-lbl" x="50" y="22" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">L2</text>
-              <rect class="ds-trig-track" x="70" y="11" width="76" height="15" rx="5" fill="#0d1526" stroke="#334155"/><rect id="svg-l2-fill" x="70" y="11" width="0" height="15" rx="5" fill="url(#ds-l2-grad)"/>
-              <rect id="svg-btn-l1" class="ds-bumper" x="80" y="32" width="56" height="10" rx="5" fill="#1e293b" stroke="#475569"/>
-              <rect class="ds-trig-track" x="294" y="11" width="76" height="15" rx="5" fill="#0d1526" stroke="#334155"/><rect id="svg-r2-fill" x="294" y="11" width="0" height="15" rx="5" fill="url(#ds-r2-grad)"/>
-              <rect class="ds-trig-pill" x="376" y="10" width="28" height="17" rx="5" fill="#0b1220" stroke="#334155"/><text class="ds-trig-lbl" x="390" y="22" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">R2</text>
-              <rect id="svg-btn-r1" class="ds-bumper" x="304" y="32" width="56" height="10" rx="5" fill="#1e293b" stroke="#475569"/>
-              <path class="ds-shell-body" d="M90,46 C62,46 40,76 34,122 L24,206 C20,235 45,250 68,240 L114,191 L326,191 L372,240 C395,250 420,235 416,206 L406,122 C400,76 378,46 350,46 Z" fill="url(#ds-shell)" stroke="#475569" stroke-width="2.2"/>
+              <rect class="ds-trig-pill" x="36" y="10" width="28" height="17" rx="5" fill="#0b1220" stroke="#64748b"/><text class="ds-trig-lbl" x="50" y="22" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">L2</text>
+              <rect class="ds-trig-track" x="70" y="11" width="76" height="15" rx="5" fill="#0d1526" stroke="#64748b"/><rect id="svg-l2-fill" x="70" y="11" width="0" height="15" rx="5" fill="url(#ds-l2-grad)"/>
+              <rect id="svg-btn-l1" class="ds-bumper" x="80" y="32" width="56" height="10" rx="5" fill="#1e293b" stroke="#64748b"/>
+              <rect class="ds-trig-track" x="294" y="11" width="76" height="15" rx="5" fill="#0d1526" stroke="#64748b"/><rect id="svg-r2-fill" x="294" y="11" width="0" height="15" rx="5" fill="url(#ds-r2-grad)"/>
+              <rect class="ds-trig-pill" x="376" y="10" width="28" height="17" rx="5" fill="#0b1220" stroke="#64748b"/><text class="ds-trig-lbl" x="390" y="22" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">R2</text>
+              <rect id="svg-btn-r1" class="ds-bumper" x="304" y="32" width="56" height="10" rx="5" fill="#1e293b" stroke="#64748b"/>
+              <path class="ds-shell-body" d="M90,46 C62,46 40,76 34,122 L24,206 C20,235 45,250 68,240 L114,191 L326,191 L372,240 C395,250 420,235 416,206 L406,122 C400,76 378,46 350,46 Z" fill="url(#ds-shell)" stroke="#64748b" stroke-width="2.2"/>
               <path d="M94,48 L346,48" fill="none" stroke="#94a3b8" stroke-width="1.1" stroke-linecap="round" opacity="0.48"/>
               <path class="ds-trim-body" d="M114,191 L126,144 C132,132 146,129 162,129 L278,129 C294,129 308,132 314,144 L326,191 Z" fill="url(#ds-trim)" stroke="#273549" stroke-width="1.3"/>
-              <path d="M52,190 C54,212 62,226 74,230 M388,190 C386,212 378,226 366,230" fill="none" stroke="#334155" stroke-width="1.4" stroke-linecap="round" opacity="0.7"/>
-              <rect id="svg-btn-create" x="134" y="61" width="5" height="13" rx="2.5" fill="#334155"/><rect id="svg-btn-options" x="301" y="61" width="5" height="13" rx="2.5" fill="#334155"/>
-              <path class="ds-pad-body" d="M148,53 L292,53 L285,126 C284,129 281,130 278,130 L162,130 C159,130 156,129 155,126 Z" fill="url(#ds-pad)" stroke="#334155" stroke-width="1.8"/>
+              <path d="M52,190 C54,212 62,226 74,230 M388,190 C386,212 378,226 366,230" fill="none" stroke="#627a9e" stroke-width="1.4" stroke-linecap="round" opacity="0.7"/>
+              <rect id="svg-btn-create" x="134" y="61" width="5" height="13" rx="2.5" fill="#627a9e"/><rect id="svg-btn-options" x="301" y="61" width="5" height="13" rx="2.5" fill="#627a9e"/>
+              <path class="ds-pad-body" d="M148,53 L292,53 L285,126 C284,129 281,130 278,130 L162,130 C159,130 156,129 155,126 Z" fill="url(#ds-pad)" stroke="#627a9e" stroke-width="1.8"/>
               <circle id="svg-touch-0" cx="220" cy="86" r="5.5" fill="#38bdf8" opacity="0" filter="url(#ds-glow-soft)"/>
               <path id="svg-lightbar-l" d="M148,57 L154,123" stroke="#0070f3" stroke-width="4.2" stroke-linecap="round" filter="url(#ds-glow-lb)"/>
               <path id="svg-lightbar-r" d="M292,57 L286,123" stroke="#0070f3" stroke-width="4.2" stroke-linecap="round" filter="url(#ds-glow-lb)"/>
-              <circle id="svg-pled-0" cx="196" cy="121" r="2.8" fill="#334155"/><circle id="svg-pled-1" cx="208" cy="121" r="2.8" fill="#334155"/><circle id="svg-pled-2" cx="220" cy="121" r="2.8" fill="#e2e8f0" class="led-on"/><circle id="svg-pled-3" cx="232" cy="121" r="2.8" fill="#334155"/><circle id="svg-pled-4" cx="244" cy="121" r="2.8" fill="#334155"/>
-              <circle id="svg-btn-ps" cx="220" cy="143" r="6" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
-              <rect id="svg-mute-led" x="210" y="156" width="20" height="5.5" rx="2.75" fill="#475569"/>
+              <circle id="svg-pled-0" class="ds-pled" cx="196" cy="121" r="2.8" fill="#334155"/><circle id="svg-pled-1" class="ds-pled" cx="208" cy="121" r="2.8" fill="#334155"/><circle id="svg-pled-2" class="ds-pled led-on" cx="220" cy="121" r="2.8" fill="#e2e8f0"/><circle id="svg-pled-3" class="ds-pled" cx="232" cy="121" r="2.8" fill="#334155"/><circle id="svg-pled-4" class="ds-pled" cx="244" cy="121" r="2.8" fill="#334155"/>
+              <circle id="svg-btn-ps" cx="220" cy="143" r="6" fill="#0f172a" stroke="#627a9e" stroke-width="1.2"/>
+              <rect id="svg-mute-led" x="210" y="156" width="20" height="5.5" rx="2.75" fill="#64748b"/>
               <g fill="#334155" opacity="0.75"><circle cx="212" cy="171" r="1.2"/><circle cx="217" cy="171" r="1.2"/><circle cx="223" cy="171" r="1.2"/><circle cx="228" cy="171" r="1.2"/><circle cx="215" cy="176" r="1.2"/><circle cx="220" cy="176" r="1.2"/><circle cx="225" cy="176" r="1.2"/></g>
-              <rect class="ds-dpad-base" x="91" y="83" width="18" height="46" rx="4" fill="#1e293b" stroke="#334155" stroke-width="1.2"/><rect class="ds-dpad-base" x="77" y="97" width="46" height="18" rx="4" fill="#1e293b" stroke="#334155" stroke-width="1.2"/>
+              <rect class="ds-dpad-base" x="91" y="83" width="18" height="46" rx="4" fill="#1e293b" stroke="#627a9e" stroke-width="1.2"/><rect class="ds-dpad-base" x="77" y="97" width="46" height="18" rx="4" fill="#1e293b" stroke="#627a9e" stroke-width="1.2"/>
               <rect id="svg-dpad-up" x="93" y="85" width="14" height="13" rx="2.5" fill="#334155"/><rect id="svg-dpad-down" x="93" y="114" width="14" height="13" rx="2.5" fill="#334155"/><rect id="svg-dpad-left" x="79" y="99" width="13" height="14" rx="2.5" fill="#334155"/><rect id="svg-dpad-right" x="108" y="99" width="13" height="14" rx="2.5" fill="#334155"/>
               <circle id="svg-btn-tri" class="ds-face-btn" cx="340" cy="84" r="10" fill="#1e293b" stroke="#10b981" stroke-width="1.8"/><polygon points="340,78.5 344.8,87.2 335.2,87.2" fill="none" stroke="#6ee7b7" stroke-width="1.4" stroke-linejoin="round" pointer-events="none"/>
               <circle id="svg-btn-cir" class="ds-face-btn" cx="361" cy="105" r="10" fill="#1e293b" stroke="#f43f5e" stroke-width="1.8"/><circle cx="361" cy="105" r="4.5" fill="none" stroke="#fda4af" stroke-width="1.4" pointer-events="none"/>
               <circle id="svg-btn-cro" class="ds-face-btn" cx="340" cy="126" r="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.8"/><path d="M336.2,122.2 L343.8,129.8 M343.8,122.2 L336.2,129.8" stroke="#7dd3fc" stroke-width="1.5" stroke-linecap="round" pointer-events="none"/>
               <circle id="svg-btn-squ" class="ds-face-btn" cx="319" cy="105" r="10" fill="#1e293b" stroke="#c084fc" stroke-width="1.8"/><rect x="314.8" y="100.8" width="8.4" height="8.4" rx="1" fill="none" stroke="#e9d5ff" stroke-width="1.4" pointer-events="none"/>
-              <circle class="ds-well-body" cx="155" cy="160" r="26" fill="url(#ds-well)" stroke="#475569" stroke-width="2"/><circle cx="155" cy="160" r="19" fill="none" stroke="#1e293b" stroke-width="1.2"/><circle id="svg-ls-dot" cx="155" cy="160" r="9.5" fill="#38bdf8" stroke="#bae6fd" stroke-width="1.4"/>
-              <circle class="ds-well-body" cx="285" cy="160" r="26" fill="url(#ds-well)" stroke="#475569" stroke-width="2"/><circle cx="285" cy="160" r="19" fill="none" stroke="#1e293b" stroke-width="1.2"/><circle id="svg-rs-dot" cx="285" cy="160" r="9.5" fill="#38bdf8" stroke="#bae6fd" stroke-width="1.4"/>
+              <circle class="ds-well-body" cx="155" cy="160" r="26" fill="url(#ds-well)" stroke="#64748b" stroke-width="2"/><circle cx="155" cy="160" r="19" fill="none" stroke="#1e293b" stroke-width="1.2"/><circle id="svg-ls-dot" cx="155" cy="160" r="9.5" fill="#38bdf8" stroke="#bae6fd" stroke-width="1.4"/>
+              <circle class="ds-well-body" cx="285" cy="160" r="26" fill="url(#ds-well)" stroke="#64748b" stroke-width="2"/><circle cx="285" cy="160" r="19" fill="none" stroke="#1e293b" stroke-width="1.2"/><circle id="svg-rs-dot" cx="285" cy="160" r="9.5" fill="#38bdf8" stroke="#bae6fd" stroke-width="1.4"/>
             </svg>
           </div>
           <div class="metrics-row">
@@ -570,7 +575,7 @@
               </select>
             </label>
           </div>
-          <div id="games-list" class="card-list scroll-list"></div>
+          <div id="games-list" class="card-list scroll-list" tabindex="0" role="region" aria-label="Список базы игр"></div>
         </article>
       </div>
     </section>
@@ -750,7 +755,7 @@
   </main>
 
   <dialog id="dsb-confirm-dialog" class="dsb-dialog" closedby="any" aria-labelledby="dsb-confirm-title" aria-describedby="dsb-confirm-body">
-    <h3 id="dsb-confirm-title" class="dsb-dialog-title">Подтверждение</h3>
+    <h2 id="dsb-confirm-title" class="dsb-dialog-title">Подтверждение</h2>
     <p id="dsb-confirm-body" class="dsb-dialog-body"></p>
     <div class="btn-row dsb-dialog-actions">
       <button id="dsb-confirm-cancel" type="button" class="btn btn-secondary">Отмена</button>

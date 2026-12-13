@@ -1017,7 +1017,7 @@ assert.strictEqual(curveCanvas.width, Math.round(460 * 2.5));
 windowObj.devicePixelRatio = 2;
 curveCanvas._cssW = 616;
 windowObj.DSB.syncCanvasDpr(curveCanvas, 460, 190);
-assert.strictEqual(curveCanvas.width, 920);
+assert.strictEqual(curveCanvas.width, 1232);
 windowObj.devicePixelRatio = 1;
 
 curveCanvas._rec.ops.length = 0;
@@ -1752,15 +1752,21 @@ def test_w4_playwright_a11y_focus_aria_and_1024_tablist_e2e() -> None:
             page.goto(f"{base_url}/?mode=pro", wait_until="networkidle")
             page.wait_for_timeout(250)
             tabs_info: dict[str, Any] = page.evaluate("""() => {
-                const tops = [...document.querySelectorAll('.tabs [role="tab"]')].map(
-                    (b) => b.getBoundingClientRect().top,
-                );
+                const tl = document.querySelector('.tablist');
+                const clipped = [...document.querySelectorAll('.tabs [role="tab"]')].filter(
+                    (b) => b.getBoundingClientRect().right > window.innerWidth + 1,
+                ).length;
                 return {
-                    span: Math.max(...tops) - Math.min(...tops),
+                    clipped,
+                    tabOverflow: tl ? tl.scrollWidth - tl.clientWidth : 0,
                     overflow: document.documentElement.scrollWidth - window.innerWidth,
                 };
             }""")
-            assert tabs_info["span"] <= 4.0 and tabs_info["overflow"] <= 0, tabs_info
+            assert (
+                tabs_info["clipped"] == 0
+                and tabs_info["tabOverflow"] <= 2
+                and tabs_info["overflow"] <= 0
+            ), tabs_info
             page.keyboard.press("Tab")
             page.keyboard.press("Enter")
             mc_focus: dict[str, Any] = page.evaluate("""() => {

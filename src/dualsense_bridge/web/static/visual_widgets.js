@@ -8,40 +8,27 @@
   function el(tag, props = {}, kids = []) {
     const n = document.createElement(tag);
     Object.entries(props).forEach(([k, v]) => {
-      if (k === "className") n.className = v;
-      else if (k === "textContent") n.textContent = v;
+      if (k === "className") n.className = v; else if (k === "textContent") n.textContent = v;
       else if (k === "checked" || k === "disabled" || k === "hidden" || k === "readOnly") n[k] = Boolean(v);
       else if (k === "value") n.value = String(v);
       else if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") n.setAttribute(k, String(v));
-    });
-    kids.forEach((c) => { if (c !== null && c !== undefined) n.append(c); });
-    return n;
+    }); kids.forEach((c) => { if (c !== null && c !== undefined) n.append(c); }); return n;
   }
   function svgEl(tag, attrs = {}, kids = []) {
     const n = document.createElementNS(SVG_NS, tag);
-    Object.entries(attrs).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") n.setAttribute(k, String(v));
-    });
-    kids.forEach((c) => { if (c !== null && c !== undefined) n.append(c); });
-    return n;
+    Object.entries(attrs).forEach(([k, v]) => { if (v !== undefined && v !== null && !/^on/i.test(k) && k.toLowerCase() !== "style") n.setAttribute(k, String(v)); });
+    kids.forEach((c) => { if (c !== null && c !== undefined) n.append(c); }); return n;
   }
-  function finiteNum(v, fb = 0) {
-    if (v === null || v === undefined || v === "" || typeof v === "boolean") return fb;
-    const n = Number(v);
-    return Number.isFinite(n) ? n : fb;
-  }
+  const finiteNum = (v, fb = 0) => (v === null || v === undefined || v === "" || typeof v === "boolean" ? fb : (Number.isFinite(Number(v)) ? Number(v) : fb));
   async function copyTextSafe(text, selectEl = null) {
     const str = String(text || "");
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      try { await navigator.clipboard.writeText(str); return true; } catch (_e) { /* fallback */ }
-    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") { try { await navigator.clipboard.writeText(str); return true; } catch (_e) {} }
     if (selectEl && typeof selectEl.select === "function") {
       selectEl.focus(); selectEl.select();
       try { return typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); } catch (_e) { return false; }
     }
     if (document.body) {
-      const ta = el("textarea", { className: "sr-only", value: str, readOnly: true });
-      document.body.append(ta);
+      const ta = el("textarea", { className: "sr-only", value: str, readOnly: true }); document.body.append(ta);
       try { ta.focus(); ta.select(); return typeof document.execCommand === "function" && Boolean(document.execCommand("copy")); }
       catch (_e) { return false; } finally { ta.remove(); }
     }
@@ -95,8 +82,19 @@
       || (activeEl && activeEl !== document.body && activeEl !== document.documentElement ? activeEl : null)
       || (window.DSB && window.DSB._lastActionBtn) || null;
     const tEl = $("dsb-confirm-title"), bEl = $("dsb-confirm-body"), okBtn = $("dsb-confirm-ok"), cancelBtn = $("dsb-confirm-cancel");
+    dlg.setAttribute("role", danger ? "alertdialog" : "dialog");
     if (tEl) tEl.textContent = title;
-    if (bEl) bEl.textContent = body;
+    if (bEl) {
+      const hasLines = Array.isArray(opts.lines) && opts.lines.length > 0;
+      const warnTxt = String(opts.warningText || "").trim();
+      if ((hasLines || warnTxt) && typeof bEl.replaceChildren === "function") {
+        const nodes = [];
+        if (hasLines) nodes.push(el("div", { className: "dsb-preview-summary", textContent: opts.lines.join("\n") }));
+        else if (body) nodes.push(document.createTextNode(body));
+        if (warnTxt) nodes.push(el("div", { className: "dsb-preview-warn", textContent: warnTxt }));
+        bEl.replaceChildren(...nodes);
+      } else bEl.textContent = hasLines ? [...opts.lines, ...(warnTxt ? [warnTxt] : [])].join("\n") : (warnTxt ? `${body}\n${warnTxt}` : body);
+    }
     if (okBtn) { okBtn.textContent = okLabel; okBtn.className = danger ? "btn btn-danger btn-xs" : "btn btn-primary btn-xs"; }
     if (cancelBtn) cancelBtn.textContent = cancelLabel;
     return new Promise((resolve) => {
@@ -135,11 +133,7 @@
       if (okBtn) okBtn.addEventListener("click", onOk);
       if (cancelBtn) cancelBtn.addEventListener("click", onCancel);
       dlg.addEventListener("close", onNativeClose); dlg.addEventListener("cancel", onNativeClose); dlg.addEventListener("pointerdown", onPointerDown);
-      try {
-        dlg.showModal();
-      } catch (_err) {
-        finish(false);
-      }
+      try { dlg.showModal(); if (danger && cancelBtn && typeof cancelBtn.focus === "function") cancelBtn.focus(); } catch (_err) { finish(false); }
     });
   }
   function armInlineConfirm(btn, optsOrConfirmText = {}, maybeOnConfirm = null) {
@@ -171,31 +165,34 @@
     if (api) {
       const planReq = api(`/api/mods/plan?mod_id=${encodeURIComponent(modId)}`).catch(() => null);
       const prevBody = { mod_id: modId };
-      if (opts.gameId) prevBody.game_id = String(opts.gameId);
-      else if (opts.targetDir) prevBody.target_dir = String(opts.targetDir);
+      if (opts.targetDir) prevBody.target_dir = String(opts.targetDir);
+      else if (opts.gameId) prevBody.game_id = String(opts.gameId);
       const prevReq = (prevBody.game_id || prevBody.target_dir) ? api("/api/mods/preview", "POST", prevBody).catch(() => null) : Promise.resolve(null);
       [plan, preview] = await Promise.all([planReq, prevReq]);
     }
-    const lines = [], targetLabel = (preview && preview.target_label) || opts.targetLabel || opts.gameName || "";
+    const lines = [], targetLabel = (preview && (preview.target_label || preview.target_dir)) || opts.targetLabel || opts.gameName || "";
     if (targetLabel) lines.push(`Папка назначения: ${targetLabel}`);
     const missingDeps = plan && Array.isArray(plan.missing_dependencies) ? plan.missing_dependencies : [];
     const steps = plan && Array.isArray(plan.ordered_steps) ? plan.ordered_steps : [];
     if (steps.length > 1) lines.push(`Порядок установки: ${steps.map((s) => s.name || s.mod_id).join(" → ")}`);
     if (missingDeps.length) lines.push(`Недостающие зависимости: ${missingDeps.join(", ")}`);
     if (preview) {
-      const files = Array.isArray(preview.relative_files) ? preview.relative_files : [];
-      const vanilla = Array.isArray(preview.overwrites_vanilla) ? preview.overwrites_vanilla : [];
-      const overlaps = Array.isArray(preview.overlaps_mods) ? preview.overlaps_mods : [];
+      const fCnt = Array.isArray(preview.relative_files) ? preview.relative_files.length : finiteNum(preview.files_count, 0);
+      const vCnt = Array.isArray(preview.overwrites_vanilla) ? preview.overwrites_vanilla.length : finiteNum(preview.overwrite_count, 0);
+      const overlaps = Array.isArray(preview.overlaps_mods) ? preview.overlaps_mods : (Array.isArray(preview.overlaps) ? preview.overlaps : []);
       const dirCols = Array.isArray(preview.directory_collisions) ? preview.directory_collisions : [];
-      lines.push(`Файлов в архиве: ${files.length} · перезапись файлов игры (с бэкапом): ${vanilla.length}`);
+      lines.push(`Файлов в архиве: ${fCnt} · перезапись файлов игры (с бэкапом): ${vCnt}`);
       if (overlaps.length) lines.push(`Пересечения с уже установленными модами: ${overlaps.map((o) => `${o.mod_id} (${(o.files || []).length})`).join(", ")}`);
       if (dirCols.length) lines.push(`Внимание: конфликт папок/файлов (${dirCols.length}).`);
     } else {
       lines.push("Архив будет загружен и проверен по SHA-256 перед копированием в папку игры (с автоматическим бэкапом).");
     }
-    const isStoryOnly = Boolean((plan && plan.story_only) || opts.storyOnly);
-    if (isStoryOnly) lines.push("⚠ ТОЛЬКО СЮЖЕТ (Story-Only): не запускайте GTA Online / Red Dead Online с установленными файлами мода — сначала нажмите «Подготовить к Online» / «Откатить».");
-    return confirmDialog({ title: `Установить мод «${modName}»?`, body: lines.join("\n"), okLabel: "Установить", cancelLabel: "Отмена", danger: isStoryOnly });
+    const isStoryOnly = Boolean((plan && plan.story_only) || (preview && (preview.story_only || preview.anti_cheat_warning)) || opts.storyOnly);
+    const warningText = isStoryOnly
+      ? String((preview && preview.anti_cheat_warning) || "⚠ ТОЛЬКО СЮЖЕТ (Story-Only): не запускайте GTA Online / Red Dead Online с установленными файлами мода — сначала нажмите «Подготовить к Online» / «Откатить».")
+      : "";
+    const okLabel = String(opts.okLabel || "Установить");
+    return confirmDialog({ title: `${okLabel} мод «${modName}»?`, body: "", lines, warningText, okLabel, cancelLabel: "Отмена", danger: isStoryOnly });
   }
 
   // --- 3. FEEL TILE 68x20 SPARKLINES & TRIGGER WALL METADATA (U1-14) ---
@@ -257,14 +254,14 @@
     if (document.hidden) return false;
     if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple") return false;
     const tab = $("tab-audio");
-    return Boolean(tab && !tab.hidden && tab.offsetParent !== null);
+    return Boolean(tab && !tab.hidden);
   }
   const getScopePalette = (c) => (window.DSB && typeof window.DSB.getCanvasPalette === "function"
     ? window.DSB.getCanvasPalette(c) : { forced: false, isLight: false, bg: "#070c18", text: "#94a3b8", l2: "#38bdf8", r2: "#fb7185", accent: "#56ccf2" });
   const syncScopeCtx = (c, w, h) => (window.DSB && typeof window.DSB.syncCanvasDpr === "function" ? window.DSB.syncCanvasDpr(c, w, h) : (c ? c.getContext("2d") : null));
   function drawVcmScope() {
     const canvas = $("vcm-scope-canvas");
-    if (!canvas || canvas.offsetParent === null || !isAudioTabVisible()) return;
+    if (!canvas || !isAudioTabVisible() || canvas._dsbCssW === 0) return;
     const w = 460, h = 96, ctx = syncScopeCtx(canvas, w, h);
     if (!ctx) return;
     const pal = getScopePalette(canvas), midY = h * 0.5, padL = 8, padR = 8, pw = w - padL - padR;
@@ -299,7 +296,7 @@
   }
   function drawA2tScope() {
     const canvas = $("a2t-scope-canvas");
-    if (!canvas || canvas.offsetParent === null || !isAudioTabVisible()) return;
+    if (!canvas || !isAudioTabVisible() || canvas._dsbCssW === 0) return;
     const w = 460, h = 78, ctx = syncScopeCtx(canvas, w, h);
     if (!ctx) return;
     const pal = getScopePalette(canvas), padL = 8, padR = 8, padT = 14, padB = 8, pw = w - padL - padR, ph = h - padT - padB;
@@ -394,6 +391,8 @@
     const urlOut = el("input", { id: "obs-url-output", type: "text", readOnly: true, "aria-label": "Готовый URL для OBS Browser Source", value: "" });
     const openLink = el("a", { id: "obs-url-open-link", className: "btn btn-secondary btn-xs link-btn", href: "/overlay", target: "_blank", rel: "noopener noreferrer", "aria-label": "Открыть настроенный OBS HUD (откроется в новой вкладке)", textContent: "Открыть HUD ↗" });
     const copyBtn = el("button", { id: "btn-obs-url-copy", type: "button", className: "btn btn-primary btn-xs", textContent: "📋 Копировать URL для OBS" });
+    const sizeHint = el("p", { id: "obs-size-hint", className: "hint mt-xs", textContent: "" });
+    const BASE_OBS_SIZES = { compact: [280, 260], full: [560, 300], minimal: [360, 180], bar: [820, 140], strip: [820, 140] };
     const computeUrl = () => {
       const origin = `${window.location.protocol}//${window.location.host}`, params = new URLSearchParams();
       if (layout.sel.value !== "full") params.set("layout", layout.sel.value);
@@ -404,6 +403,11 @@
       if (hideOff.sel.value === "1") params.set("hide_offline", "1");
       if (lang.sel.value !== "en") params.set("lang", lang.sel.value);
       if (padOpt.sel.value === "1") params.set("show", "triggers,haptics,gyro,battery,pad");
+      const [bw, bh] = BASE_OBS_SIZES[layout.sel.value] || BASE_OBS_SIZES.full;
+      const sc = Number(scale.sel.value || 100) / 100, padAdd = padOpt.sel.value === "1" ? 120 : 0;
+      const opVal = Number(opacity.sel.value || 90);
+      const opNote = opVal <= 25 ? " · Низкая прозрачность (≤25%): проверьте читаемость и контраст поверх яркого видео." : "";
+      sizeHint.textContent = `Рекомендуемый размер OBS Browser Source: ${Math.round((bw + padAdd) * sc)}×${Math.round(bh * sc)} px${opNote}`;
       const qs = params.toString(), relPath = qs ? `/overlay?${qs}` : "/overlay", fullUrl = `${origin}${relPath}`;
       urlOut.value = fullUrl; openLink.setAttribute("href", relPath); return fullUrl;
     };
@@ -418,6 +422,7 @@
     return el("div", { id: "obs-url-builder", className: "obs-builder mt-sm", role: "region", "aria-label": "Конструктор URL для OBS Overlay" }, [
       el("div", { className: "form-grid" }, [layout.wrap, theme.wrap, blur.wrap, opacity.wrap, scale.wrap, hideOff.wrap, lang.wrap, padOpt.wrap]),
       el("div", { className: "obs-url-row mt-sm" }, [urlOut, copyBtn, openLink]),
+      sizeHint,
     ]);
   }
 
@@ -456,18 +461,19 @@
       const existing = existingRows.get(gid);
       if (existing) {
         const chk = existing.querySelector('input[type="checkbox"]') || existing.querySelector("input");
-        if (chk && document.activeElement !== chk) chk.checked = enabledSet.has(gid);
+        if (chk && !chk.disabled && document.activeElement !== chk) chk.checked = enabledSet.has(gid);
         return;
       }
       const chk = el("input", { type: "checkbox", checked: enabledSet.has(gid) });
       chk.addEventListener("change", async () => {
         if (onChangeCb) { onChangeCb(gid, chk.checked); return; }
+        const desired = chk.checked;
         chk.disabled = true;
         try {
-          await window.DSB.apiJson(`/api/easy/games/${encodeURIComponent(gid)}/yield`, "POST", { enabled: chk.checked });
-          window.DSB.showAlert(`Direct-HID Yield для «${title}» ${chk.checked ? "включён" : "выключен"}.`);
+          await window.DSB.apiJson(`/api/easy/games/${encodeURIComponent(gid)}/yield`, "POST", { enabled: desired });
+          window.DSB.showAlert(`Direct-HID Yield для «${title}» ${desired ? "включён" : "выключен"}.`);
         } catch (err) {
-          chk.checked = !chk.checked; window.DSB.showAlert(err.message || String(err), "error");
+          chk.checked = !desired; window.DSB.showAlert(err.message || String(err), "error");
         } finally { chk.disabled = false; }
       });
       host.append(el("label", { className: "checkbox-row", "data-dynamic-yield": gid }, [chk, document.createTextNode(` ${title}`)]));
@@ -562,29 +568,9 @@
   }
   function wireDoctorExportButtons() {
     const btnMd = $("btn-doctor-export-md"), btnJson = $("btn-doctor-export-json"), btnBundle = $("btn-doctor-export-bundle");
-    if (btnBundle && !btnBundle.dataset.wired) {
-      btnBundle.dataset.wired = "1";
-      btnBundle.addEventListener("click", window.DSB.safeButtonAction(btnBundle, async () => {
-        downloadJsonFile((await window.DSB.apiJson("/api/doctor/bundle")) || {}, "dualsense-support-bundle.json");
-        window.DSB.showAlert("Пакет диагностики dualsense-support-bundle.json (Zero-PII) сохранён.");
-      }));
-    }
-    if (btnMd && !btnMd.dataset.wired) {
-      btnMd.dataset.wired = "1";
-      btnMd.addEventListener("click", window.DSB.safeButtonAction(btnMd, async () => {
-        const res = await window.DSB.apiJson("/api/doctor/export");
-        const copied = await copyTextSafe((res && res.markdown) || JSON.stringify(res, null, 2));
-        window.DSB.showAlert(copied ? "Zero-PII отчёт Doctor (Markdown) скопирован в буфер обмена." : "Буфер обмена недоступен.", copied ? "info" : "warn");
-      }));
-    }
-    if (btnJson && !btnJson.dataset.wired) {
-      btnJson.dataset.wired = "1";
-      btnJson.addEventListener("click", window.DSB.safeButtonAction(btnJson, async () => {
-        const res = await window.DSB.apiJson("/api/doctor/export");
-        downloadJsonFile((res && res.json) || res || {}, "dualsense-doctor-report.json");
-        window.DSB.showAlert("Файл dualsense-doctor-report.json (Zero-PII) сохранён.");
-      }));
-    }
+    if (btnBundle && !btnBundle.dataset.wired) { btnBundle.dataset.wired = "1"; btnBundle.addEventListener("click", window.DSB.safeButtonAction(btnBundle, async () => { downloadJsonFile((await window.DSB.apiJson("/api/doctor/bundle")) || {}, "dualsense-support-bundle.json"); window.DSB.showAlert("Пакет диагностики dualsense-support-bundle.json (Zero-PII) сохранён."); })); }
+    if (btnMd && !btnMd.dataset.wired) { btnMd.dataset.wired = "1"; btnMd.addEventListener("click", window.DSB.safeButtonAction(btnMd, async () => { const res = await window.DSB.apiJson("/api/doctor/export"); const copied = await copyTextSafe((res && res.markdown) || JSON.stringify(res, null, 2)); window.DSB.showAlert(copied ? "Zero-PII отчёт Doctor (Markdown) скопирован в буфер обмена." : "Буфер обмена недоступен.", copied ? "info" : "warn"); })); }
+    if (btnJson && !btnJson.dataset.wired) { btnJson.dataset.wired = "1"; btnJson.addEventListener("click", window.DSB.safeButtonAction(btnJson, async () => { const res = await window.DSB.apiJson("/api/doctor/export"); downloadJsonFile((res && res.json) || res || {}, "dualsense-doctor-report.json"); window.DSB.showAlert("Файл dualsense-doctor-report.json (Zero-PII) сохранён."); })); }
   }
   function wireConfigBackupButtons() {
     const btnExp = $("btn-config-export"), btnImp = $("btn-config-import"), fileInp = $("config-import-file");
@@ -597,11 +583,21 @@
     }
     if (btnImp && fileInp && !btnImp.dataset.wired) {
       btnImp.dataset.wired = "1";
-      btnImp.addEventListener("click", () => { fileInp.value = ""; fileInp.click(); });
+      let importInFlight = false;
+      btnImp.addEventListener("click", () => { if (!importInFlight) { fileInp.value = ""; fileInp.click(); } });
       fileInp.addEventListener("change", async () => {
-        if (!fileInp.files || !fileInp.files.length) return;
+        if (importInFlight || !fileInp.files || !fileInp.files.length) return;
+        const file = fileInp.files[0];
+        if (Number(file.size || 0) > 512000) {
+          window.DSB.showAlert("Файл резервной копии слишком большой (лимит 500 КБ).", "error");
+          fileInp.value = ""; return;
+        }
+        importInFlight = true; btnImp.disabled = true;
         try {
-          const bundle = JSON.parse(await fileInp.files[0].text());
+          const bundle = JSON.parse(await file.text());
+          if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+            throw new Error("Некорректный формат JSON резервной копии (ожидается объект).");
+          }
           const preview = await window.DSB.apiJson("/api/config/import", "POST", { bundle, mode: "merge", dry_run: true });
           const c = (preview && preview.counts) || {};
           const msg = `Импортировать (Merge): профилей ${c.profiles ?? 0}, игр ${c.user_games ?? 0}, модов ${c.user_mods ?? 0}?`;
@@ -611,6 +607,7 @@
           if (typeof window.DSB.reloadModHub === "function") await window.DSB.reloadModHub(true);
           window.DSB.showAlert("Резервная копия конфигурации успешно импортирована.");
         } catch (err) { window.DSB.showAlert(err && err.message ? err.message : String(err), "error"); }
+        finally { importInFlight = false; btnImp.disabled = false; fileInp.value = ""; }
       });
     }
   }
@@ -632,15 +629,16 @@
     const originMap = { builtin: ["Встроенный", "badge-info"], builtin_override: ["Изменён", "badge-warn"], custom: ["Свой", "badge-accent"] };
     (profiles || []).forEach((prof) => {
       const isAct = prof.id === activeProfileId, orig = String(prof.origin || "builtin");
+      const pName = window.DSB_RU && typeof window.DSB_RU.formatProfileName === "function" ? window.DSB_RU.formatProfileName(prof) : prof.name;
       const [origLbl, origCls] = originMap[orig] || originMap.builtin;
       const activeBadge = el("span", { className: isAct ? "badge badge-ok profile-active-badge" : "badge badge-ok profile-active-badge hidden", textContent: "Активен" });
-      const btnAct = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "Активировать" });
+      const btnAct = el("button", { type: "button", className: "btn btn-secondary btn-xs", "aria-label": `Активировать — ${pName}`, textContent: "Активировать" });
       btnAct.addEventListener("click", window.DSB.safeButtonAction(btnAct, async () => {
         await window.DSB.apiJson("/api/profiles/select", "POST", { profile_id: prof.id });
         if (typeof onSelect === "function") onSelect(prof.id);
-        window.DSB.showAlert(`Профиль «${prof.name}» активирован.`);
+        window.DSB.showAlert(`Профиль «${pName}» активирован.`);
       }));
-      const btnClone = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: "Клонировать" });
+      const btnClone = el("button", { type: "button", className: "btn btn-ghost btn-xs", "aria-label": `Клонировать — ${pName}`, textContent: "Клонировать" });
       btnClone.addEventListener("click", window.DSB.safeButtonAction(btnClone, async () => {
         const { newId, newName } = buildCloneIdentity(prof.id, prof.name);
         const res = await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/clone`, "POST", { new_id: newId, name: newName });
@@ -649,30 +647,30 @@
       }));
       const acts = [el("span", { className: `badge ${origCls}`, textContent: origLbl }), activeBadge, btnAct, btnClone];
       if (orig === "builtin_override") {
-        const btnReset = el("button", { type: "button", className: "btn btn-secondary btn-xs", textContent: "Сбросить" });
+        const btnReset = el("button", { type: "button", className: "btn btn-secondary btn-xs", "aria-label": `Сбросить — ${pName}`, textContent: "Сбросить" });
         btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, async () => {
-          if (!(await confirmDialog({ title: "Сбросить профиль?", body: `Восстановить заводские параметры для «${prof.name}»?`, okLabel: "Сбросить", danger: true, triggerEl: btnReset }))) return;
+          if (!(await confirmDialog({ title: "Сбросить профиль?", body: `Восстановить заводские параметры для «${pName}»?`, okLabel: "Сбросить", danger: true, triggerEl: btnReset }))) return false;
           await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}/reset`, "POST", {});
           if (typeof onReload === "function") await onReload(true);
-          window.DSB.showAlert(`Профиль «${prof.name}» восстановлен по умолчанию.`);
+          window.DSB.showAlert(`Профиль «${pName}» восстановлен по умолчанию.`);
         }));
         acts.push(btnReset);
       } else if (orig === "custom") {
-        const btnDel = el("button", { type: "button", className: "btn btn-danger btn-xs", textContent: "Удалить" });
+        const btnDel = el("button", { type: "button", className: "btn btn-danger btn-xs", "aria-label": `Удалить — ${pName}`, textContent: "Удалить" });
         btnDel.addEventListener("click", window.DSB.safeButtonAction(btnDel, async () => {
-          if (!(await confirmDialog({ title: "Удалить профиль?", body: `Удалить пользовательский профиль «${prof.name}»?`, okLabel: "Удалить", danger: true, triggerEl: btnDel }))) return;
+          if (!(await confirmDialog({ title: "Удалить профиль?", body: `Удалить пользовательский профиль «${pName}»?`, okLabel: "Удалить", danger: true, triggerEl: btnDel }))) return false;
           await window.DSB.apiJson(`/api/profiles/${encodeURIComponent(prof.id)}`, "DELETE");
           if (typeof onReload === "function") await onReload(true);
-          window.DSB.showAlert(`Профиль «${prof.name}» удалён.`);
+          const nextBtn = pList.querySelector("button") || $("tab-btn-profiles"); if (nextBtn) nextBtn.focus();
+          window.DSB.showAlert(`Профиль «${pName}» удалён.`);
         }));
         acts.push(btnDel);
       }
-      const pName = window.DSB_RU && typeof window.DSB_RU.formatProfileName === "function" ? window.DSB_RU.formatProfileName(prof) : prof.name;
       const pDesc = window.DSB_RU && typeof window.DSB_RU.formatProfileDesc === "function" ? window.DSB_RU.formatProfileDesc(prof) : prof.description;
       const fm = (m) => (window.DSB_RU && typeof window.DSB_RU.formatTrigMode === "function" ? window.DSB_RU.formatTrigMode(m) : m);
       pList.append(el("div", { className: "list-item", "data-profile-id": prof.id, "data-active": isAct ? "true" : "false" }, [
         el("div", { className: "list-item-head" }, [el("strong", { textContent: pName }), el("div", { className: "header-actions" }, acts)]),
-        el("p", { textContent: `${pDesc} (L2: ${fm(prof.left_trigger.mode)}, R2: ${fm(prof.right_trigger.mode)})` }),
+        el("p", { textContent: `${pDesc} (L2: ${fm((prof.left_trigger && prof.left_trigger.mode) || "off")}, R2: ${fm((prof.right_trigger && prof.right_trigger.mode) || "off")})` }),
       ]));
     });
   }
@@ -705,8 +703,7 @@
   }
 
   // --- 9. IN-UI KEYBOARD SHORTCUTS (Shift+Esc Panic Reset & Alt+1..9 Pro Tabs) ---
-  let uiHotkeysWired = false;
-  let panicInFlight = false;
+  let uiHotkeysWired = false, panicInFlight = false;
   async function runPanicReset() {
     if (panicInFlight || !window.DSB || typeof window.DSB.apiJson !== "function") return;
     panicInFlight = true;
@@ -716,36 +713,45 @@
         window.DSB.apiJson("/api/triggers", "POST", { side: "right", trigger: { mode: "off" } }),
         window.DSB.apiJson("/api/output", "POST", { motor_left: 0, motor_right: 0 }),
       ]);
-      if (typeof window.DSB.showAlert === "function") {
-        window.DSB.showAlert("Экстренный сброс: курки (0x05) и вибрация отключены.");
-      }
+      if (typeof window.DSB.showAlert === "function") window.DSB.showAlert("Экстренный сброс: курки (0x05) и вибрация отключены.");
     } catch (err) {
       if (typeof window.DSB.showAlert === "function") window.DSB.showAlert((err && err.message) || String(err), "error");
     } finally { panicInFlight = false; }
   }
+  const seenKeyEvents = new WeakSet();
   function wireUiHotkeys() {
     if (uiHotkeysWired || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
     uiHotkeysWired = true;
-    document.addEventListener("keydown", (evt) => {
-      if (!evt || evt.defaultPrevented) return;
+    const onKey = (evt) => {
+      if (!evt || evt.defaultPrevented || seenKeyEvents.has(evt)) return;
+      seenKeyEvents.add(evt);
       const dlg = $("dsb-confirm-dialog");
       if (dlg && dlg.open) return;
-      if (evt.key === "Escape" && evt.shiftKey && !evt.ctrlKey && !evt.altKey && !evt.metaKey) {
+      const t = evt.target, tag = t && t.tagName ? String(t.tagName).toUpperCase() : "";
+      const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(t && t.isContentEditable);
+      const isShiftEsc = evt.key === "Escape" && evt.shiftKey && !evt.ctrlKey && !evt.altKey && !evt.metaKey;
+      const isAltZero = evt.altKey && !evt.ctrlKey && !evt.metaKey && !evt.shiftKey && (evt.code === "Digit0" || String(evt.key || "") === "0");
+      if (isShiftEsc || isAltZero) {
         evt.preventDefault();
         if (typeof evt.stopImmediatePropagation === "function") evt.stopImmediatePropagation();
-        runPanicReset();
+        runPanicReset(); return;
+      }
+      if (!inField && evt.key === "?" && !evt.ctrlKey && !evt.altKey && !evt.metaKey) {
+        if (window.DSB_EASY && typeof window.DSB_EASY.toggleHelp === "function") { evt.preventDefault(); window.DSB_EASY.toggleHelp(); }
         return;
       }
-      if (evt.altKey && !evt.ctrlKey && !evt.metaKey && !evt.shiftKey && /^[1-9]$/.test(String(evt.key || ""))) {
-        const t = evt.target, tag = t && t.tagName ? String(t.tagName).toUpperCase() : "";
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+      if (evt.altKey && !evt.ctrlKey && !evt.metaKey && !evt.shiftKey && !inField) {
+        const cm = String(evt.code || "").match(/^Digit([1-9])$/);
+        const n = cm ? Number(cm[1]) : (/^[1-9]$/.test(String(evt.key || "")) ? Number(evt.key) : 0);
+        if (!n) return;
         const root = document.documentElement;
         if (root && root.getAttribute("data-ui-mode") === "simple") return;
-        const tabs = document.querySelectorAll('.tab[role="tab"]');
-        const btn = tabs[Number(evt.key) - 1];
+        const btn = document.querySelectorAll('.tab[role="tab"]')[n - 1];
         if (btn && typeof btn.click === "function") { evt.preventDefault(); btn.click(); if (typeof btn.focus === "function") btn.focus(); }
       }
-    });
+    };
+    document.addEventListener("keydown", onKey);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("keydown", onKey);
   }
   if (typeof document !== "undefined") {
     if (document.readyState === "loading" && typeof document.addEventListener === "function") document.addEventListener("DOMContentLoaded", wireUiHotkeys);

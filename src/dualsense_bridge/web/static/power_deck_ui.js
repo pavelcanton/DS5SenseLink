@@ -78,13 +78,9 @@
     nodes.filter(Boolean).forEach((node) => { node.addEventListener("input", mark); node.addEventListener("change", mark); });
   }
   async function guardedPost(guard, url, payload, onApply, getFallback, okMsg) {
-    const gen = guard.editGen;
-    guard.inFlight += 1;
-    let res = null;
-    try {
-      res = await window.DSB.apiJson(url, "POST", payload);
-      if (guard.editGen === gen) guard.dirty = false;
-    } catch (err) {
+    const gen = guard.editGen; guard.inFlight += 1; let res = null;
+    try { res = await window.DSB.apiJson(url, "POST", payload); if (guard.editGen === gen) guard.dirty = false; }
+    catch (err) {
       if (guard.editGen === gen) guard.dirty = false;
       guard.inFlight = Math.max(0, guard.inFlight - 1);
       const fb = guard.last || getFallback();
@@ -92,15 +88,17 @@
       throw err;
     }
     guard.inFlight = Math.max(0, guard.inFlight - 1);
-    onApply(res, guard.inFlight === 0 && guard.editGen === gen);
+    if (guard.editGen !== gen) return res;
+    onApply(res, guard.inFlight === 0);
     window.DSB.showAlert(okMsg);
+    return res;
   }
   // --- F3: HARDWARE MUTE & DUALSENSE EDGE DECK ---
   function renderHardwareDeck(raw, forceSync = false) {
     const st = unwrap(raw, "hardware_deck");
     if (!st || typeof st !== "object") return;
     deckGuard.last = st;
-    const cfg = st.config || {};
+    const cfg = st.config || st;
     const edge = st.edge || {};
     const audio = st.audio || {};
     const audioReady = audio.available !== false;
@@ -145,7 +143,7 @@
     window.DSB.setText($("edge-pill-r2stop"), `Стопор R2: ${isEdge ? (edge.right_trigger_stop || "—") : "—"}`);
     window.DSB.setText($("deck-status-note"), st.last_error
       ? `Core Audio: ${st.last_error}`
-      : `Пульт: ${cfg.enabled ? "ВКЛ" : "ВЫКЛ (Opt-in)"} · Действий: ${st.action_count ?? 0}`);
+      : `Пульт: ${cfg.enabled ? "ВКЛ" : "ВЫКЛ (Opt-in)"} · Действий: ${st.action_count ?? st.actions_total ?? 0}`);
     if (!forceSync && (deckGuard.dirty || deckGuard.inFlight > 0)) return;
     const active = forceSync ? null : document.activeElement;
     syncCheckbox("deck-enabled", cfg.enabled, active);
@@ -379,50 +377,45 @@
       ]),
     ]);
   }
-  let lastCanBt = false;
+  let lastCanBt = false, btInFlight = false;
   function canDisconnectBtFromSnap(snap) {
-    if (!snap || typeof snap !== "object") return false;
-    if (!snap.connected || snap.is_mock) return false;
-    const rawMode = String(
-      snap.connection_mode
-      || (snap.arbitration && snap.arbitration.connection_mode)
-      || (snap.device && snap.device.connection_mode)
-      || ""
-    ).toLowerCase();
+    if (!snap || typeof snap !== "object" || !snap.connected || snap.is_mock) return false;
+    const rawMode = String(snap.connection_mode || (snap.arbitration && snap.arbitration.connection_mode) || (snap.device && snap.device.connection_mode) || "").toLowerCase();
     return rawMode === "bluetooth";
   }
   function syncBtDisconnectButton(snap) {
     lastCanBt = canDisconnectBtFromSnap(snap);
     const btn = $("btn-eco-bt-disc");
     if (!btn) return;
-    btn.disabled = !lastCanBt;
-    if (!lastCanBt) {
-      window.DSB.setAttr(btn, "title", "Доступно только при реальном подключении DualSense по Bluetooth");
-    } else {
-      window.DSB.setAttr(
-        btn,
-        "title",
-        "Чистый разрыв ACL-соединения через IOCTL_BTH_DISCONNECT_DEVICE (0x0041000C) без удаления сопряжения (BluetoothRemoveDevice не вызывается)."
-      );
-    }
+    btn.disabled = !lastCanBt || btInFlight || (btn.dataset && btn.dataset.busy === "true");
+    window.DSB.setAttr(btn, "title", lastCanBt
+      ? "Чистый разрыв ACL-соединения через IOCTL_BTH_DISCONNECT_DEVICE (0x0041000C) без удаления сопряжения (BluetoothRemoveDevice не вызывается)."
+      : "Доступно только при реальном подключении DualSense по Bluetooth");
   }
   async function runBtDisconnect() {
-    if (!lastCanBt) return;
+    if (!lastCanBt || btInFlight) return false;
     if (!window.DSB_WIDGETS || typeof window.DSB_WIDGETS.confirmDialog !== "function") {
-      window.DSB.showAlert("Окно подтверждения недоступно — отключение Bluetooth отменено для безопасности.", "error");
-      return;
+      window.DSB.showAlert("Окно подтверждения недоступно — отключение Bluetooth отменено для безопасности.", "error"); return false;
     }
-    const ok = await window.DSB_WIDGETS.confirmDialog({
-      title: "Отключить DualSense по Bluetooth?",
-      body: "Будет выполнен чистый разрыв ACL-соединения без удаления сопряжения в Windows. Для повторного подключения нажмите кнопку PS.",
-      okLabel: "Отключить",
-      danger: true,
-    });
-    if (!ok) return;
-    const info = unwrap(await window.DSB.apiJson("/api/power-guardian/disconnect-bt", "POST", {}), "result") || {};
-    const msg = info.message || (info.ok ? "Bluetooth ACL соединение разорвано без отвязки." : "Не удалось разорвать BT-соединение.");
-    window.DSB.setText($("eco-bt-status"), msg);
-    window.DSB.showAlert(msg, info.ok === false ? "warn" : "info");
+    btInFlight = true;
+    try {
+      const ok = await window.DSB_WIDGETS.confirmDialog({
+        title: "Отключить DualSense по Bluetooth?", okLabel: "Отключить", danger: true,
+        body: "Будет выполнен чистый разрыв ACL-соединения без удаления сопряжения в Windows. Для повторного подключения нажмите кнопку PS.",
+      });
+      if (!ok) return false;
+      if (!lastCanBt) {
+        const msg = "DualSense уже отключён или переключён с Bluetooth — разрыв ACL отменён.";
+        window.DSB.setText($("eco-bt-status"), msg); window.DSB.showAlert(msg, "warn"); return false;
+      }
+      const info = unwrap(await window.DSB.apiJson("/api/power-guardian/disconnect-bt", "POST", {}), "result") || {};
+      const msg = info.message || (info.ok ? "Bluetooth ACL соединение разорвано без отвязки." : "Не удалось разорвать BT-соединение.");
+      window.DSB.setText($("eco-bt-status"), msg); window.DSB.showAlert(msg, info.ok === false ? "warn" : "info");
+      if (info.ok === false) return false;
+    } finally {
+      btInFlight = false;
+      const btn = $("btn-eco-bt-disc"); if (btn) btn.disabled = !lastCanBt;
+    }
   }
   function handleSnapshot(evt) {
     const snap = evt && evt.detail;
@@ -440,8 +433,7 @@
     if (!window.DSB) return;
     const prevKeepDisabled = window.DSB.shouldKeepDisabled;
     window.DSB.shouldKeepDisabled = (btn) => Boolean(
-      (typeof prevKeepDisabled === "function" && prevKeepDisabled(btn))
-      || (btn && btn.id === "btn-eco-bt-disc" && !lastCanBt)
+      (typeof prevKeepDisabled === "function" && prevKeepDisabled(btn)) || (btn && btn.id === "btn-eco-bt-disc" && (!lastCanBt || btInFlight))
     );
     const overview = $("tab-overview");
     if (overview) {

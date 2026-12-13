@@ -27,13 +27,40 @@
   const isForcedColors = () => Boolean(mqForced && mqForced.matches);
   const isLightTheme = () => Boolean(document.documentElement && document.documentElement.getAttribute("data-theme") === "light");
   const watchedCanvases = new WeakSet();
+  const canvasSet = new Set();
   const canvasResizeObs = typeof ResizeObserver === "function"
-    ? new ResizeObserver(() => {
+    ? new ResizeObserver((entries) => {
+      if (Array.isArray(entries)) {
+        entries.forEach((e) => {
+          if (e && e.target && e.contentRect) {
+            e.target._dsbCssW = e.contentRect.width;
+            e.target._dsbCssH = e.contentRect.height;
+          }
+        });
+      }
       if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
         window.dispatchEvent(new CustomEvent("dsb:theme-change"));
       }
     })
     : null;
+  let dprMedia = null;
+  function invalidateCanvasSizes() {
+    canvasSet.forEach((c) => { delete c._dsbCssW; delete c._dsbCssH; });
+  }
+  function watchDprChanges() {
+    if (!hasMatchMedia) return;
+    if (dprMedia && typeof dprMedia.removeEventListener === "function") dprMedia.removeEventListener("change", onDprChange);
+    const dpr = Math.max(1, safeNum(window.devicePixelRatio, 1));
+    dprMedia = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    if (dprMedia && typeof dprMedia.addEventListener === "function") dprMedia.addEventListener("change", onDprChange);
+  }
+  function onDprChange() {
+    invalidateCanvasSizes();
+    watchDprChanges();
+    if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("dsb:theme-change"));
+    }
+  }
 
   function safeNum(v, fb = 0) {
     if (v === null || v === undefined || v === "" || typeof v === "boolean") return fb;
@@ -111,6 +138,10 @@
     [mqForced, mqPrefersLight].forEach((mq) => {
       if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", notify);
     });
+    watchDprChanges();
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("resize", () => { invalidateCanvasSizes(); notify(); });
+    }
     if (window.DSB) window.DSB._themeMediaBound = true;
   }
 
@@ -118,16 +149,23 @@
     if (!canvas) return null;
     if (canvasResizeObs && !watchedCanvases.has(canvas)) {
       watchedCanvases.add(canvas);
+      canvasSet.add(canvas);
       try { canvasResizeObs.observe(canvas); } catch (_e) { /* ignore non-Element mocks */ }
     }
     const dpr = Math.max(1, safeNum(window.devicePixelRatio, 1));
-    const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
-    const cssW = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : logicalW;
-    const ratio = cssW / Math.max(1, logicalW);
+    let cssW = canvas._dsbCssW;
+    if (cssW === undefined || cssW <= 0) {
+      const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
+      cssW = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : logicalW;
+      if (canvasResizeObs && rect && Number.isFinite(rect.width) && rect.width > 0) canvas._dsbCssW = rect.width;
+    }
+    const effW = Number.isFinite(cssW) && cssW > 0 ? cssW : logicalW;
+    const ratio = effW / Math.max(1, logicalW);
+    const maxScale = Math.min(dpr === 1 ? 2.5 : 3.5, 2048 / Math.max(1, logicalW));
     const scale = dpr === 1 && cssW > 0 && cssW < logicalW
       ? ratio
-      : (dpr > 1 && dpr < 2 ? Math.min(2.5, Math.max(dpr, dpr * ratio)) : Math.min(2.5, Math.max(dpr, ratio)));
-    const targetW = Math.max(1, Math.round(logicalW * scale));
+      : Math.min(maxScale, Math.max(dpr, dpr * ratio));
+    const targetW = Math.max(1, Math.min(2048, Math.round(logicalW * scale)));
     const targetH = Math.max(1, Math.round(logicalH * scale));
     if (canvas.width !== targetW) canvas.width = targetW;
     if (canvas.height !== targetH) canvas.height = targetH;
@@ -174,8 +212,11 @@
   }
 
   function drawForceCurveEnhanced(canvas, lPts, rPts, preview, liveL2 = 0, liveR2 = 0) {
-    if (!canvas || canvas.offsetParent === null) return;
+    if (!canvas) return;
     if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple") return;
+    const tabPanel = typeof canvas.closest === "function" ? canvas.closest(".tab-panel") : null;
+    if (tabPanel && tabPanel.hidden) return;
+    if (canvas._dsbCssW === 0) return;
     const w = 460; const h = 190;
     const ctx = syncCanvasDpr(canvas, w, h);
     if (!ctx) return;
@@ -500,7 +541,7 @@
     }
     const simpleUi = Boolean(document.documentElement && document.documentElement.dataset && document.documentElement.dataset.uiMode === "simple");
     const ovTab = $("tab-overview");
-    if (!simpleUi && (!ovTab || (!ovTab.hidden && ovTab.offsetParent !== null))) {
+    if (!simpleUi && (!ovTab || !ovTab.hidden)) {
       updateAmbientHalo(out, connected);
       updateSvgHardwareStates(inp, out, connected);
     }

@@ -151,7 +151,10 @@
       makeField("Профиль триггеров", makeSelect("cg-profile", DEFAULT_PROFILE_OPTIONS)),
       makeField("Примечание (опц.)", el("input", { id: "cg-notes", type: "text", placeholder: "напр. Родные курки по USB-C" }), true),
     ]);
-    const pickBtn = el("button", { id: "btn-pick-running-exe", type: "button", className: "btn btn-secondary btn-xs", textContent: "🎯 Выбрать из запущенных" });
+    const pickBtn = el("button", {
+      id: "btn-pick-running-exe", type: "button", className: "btn btn-secondary btn-xs",
+      "aria-expanded": "false", "aria-controls": "cg-running-candidates", textContent: "🎯 Выбрать из запущенных",
+    });
     const candBox = el("div", { id: "cg-running-candidates", className: "btn-row wrap mt-sm hidden" });
     const saveBtn = el("button", { id: "btn-add-user-game", type: "button", className: "btn btn-primary", textContent: "Сохранить свою игру" });
     const details = el("details", { className: "add-drawer mb-1" }, [
@@ -168,6 +171,7 @@
       const list = (res && res.candidates) || [];
       candBox.replaceChildren();
       candBox.classList.remove("hidden");
+      pickBtn.setAttribute("aria-expanded", "true");
       if (!list.length) {
         candBox.append(el("span", { className: "hint", textContent: "Подходящих запущенных игровых процессов не обнаружено." }));
         return;
@@ -178,9 +182,12 @@
         const label = c.title_hint && c.title_hint !== exe ? `${c.title_hint} (${exe})` : exe;
         const chip = el("button", { type: "button", className: "btn btn-ghost btn-xs", textContent: label });
         chip.addEventListener("click", () => {
-          $("cg-exe").value = exe;
+          const exeInp = $("cg-exe");
+          exeInp.value = exe;
           if (!$("cg-title").value.trim()) $("cg-title").value = c.title_hint || exe.replace(/\.exe$/i, "");
           candBox.classList.add("hidden");
+          pickBtn.setAttribute("aria-expanded", "false");
+          if (typeof exeInp.focus === "function") exeInp.focus();
         });
         candBox.append(chip);
       });
@@ -289,7 +296,7 @@
 
   function wireCatalogSyncButtons() {
     const runSync = (btn) => window.DSB.safeButtonAction(btn, async () => {
-      if (catalogOpInFlight) return;
+      if (catalogOpInFlight) return false;
       setCatalogSyncBusy(true);
       try {
         const status = await window.DSB.apiJson("/api/catalog/sync", "POST", {});
@@ -297,6 +304,7 @@
         await refreshAllCatalogViews();
         if (status.discarded_by_reset || status.persisted === false) {
           window.DSB.showAlert("Синхронизация отменена параллельным сбросом кэша — локальные файлы не перезаписаны.", "warn");
+          return false;
         } else if (status.skipped_stale) {
           window.DSB.showAlert("Встроенный каталог уже новее версии с GitHub — обновление пропущено.", "info");
         } else {
@@ -313,14 +321,14 @@
     const resetBtn = $("btn-catalog-reset-mods");
     if (resetBtn) {
       resetBtn.addEventListener("click", window.DSB.safeButtonAction(resetBtn, async () => {
-        if (catalogOpInFlight) return;
+        if (catalogOpInFlight) return false;
         const ok = await askConfirm(
           "Сбросить синхронизированный каталог?",
           "Локальный кэш обновлений GitHub будет очищен и восстановлена встроенная база. Ваши пользовательские игры и моды сохранятся.",
           "Сбросить кэш",
           true,
         );
-        if (!ok) return;
+        if (!ok) return false;
         setCatalogSyncBusy(true);
         try {
           const status = await window.DSB.apiJson("/api/catalog/reset", "POST", {});
@@ -336,7 +344,7 @@
 
   async function deleteUserGame(gameId) {
     const ok = await askConfirm("Удалить пользовательскую игру?", `Игра «${gameId}» будет удалена из пользовательского каталога.`, "Удалить", true);
-    if (!ok) return;
+    if (!ok) return false;
     const status = await window.DSB.apiJson(`/api/catalog/games/${encodeURIComponent(gameId)}`, "DELETE");
     renderCatalogStatus(status);
     await refreshAllCatalogViews();
@@ -345,7 +353,7 @@
 
   async function deleteUserMod(modId) {
     const ok = await askConfirm("Удалить пользовательский мод?", `Мод «${modId}» будет удалён из пользовательского каталога.`, "Удалить", true);
-    if (!ok) return;
+    if (!ok) return false;
     const status = await window.DSB.apiJson(`/api/catalog/mods/${encodeURIComponent(modId)}`, "DELETE");
     renderCatalogStatus(status);
     await refreshAllCatalogViews();
@@ -454,7 +462,7 @@
         el("h2", { textContent: "Окно приложения и горячие клавиши" }),
         el("span", { id: "dp-tray-badge", className: "badge badge-info", textContent: "Трей: не запущен" }),
       ]),
-      el("p", { className: "muted", textContent: "Глобальные хоткеи Win32 RegisterHotKey выключены по умолчанию (0 хуков клавиатуры, безопасно для античитов). Кликните поле и нажмите Ctrl/Alt + клавишу." }),
+      el("p", { className: "hint", textContent: "Глобальные хоткеи Win32 RegisterHotKey выключены по умолчанию (0 хуков клавиатуры, безопасно для античитов). Кликните поле и нажмите Ctrl/Alt + клавишу." }),
       el("div", { className: "form-grid mt-sm" }, [
         makeField("Режим открытия интерфейса", modeSel, true),
         el("label", { className: "checkbox-row field-wide" }, [hkChk, document.createTextNode(" Включить глобальные хоткеи в играх (Win32 RegisterHotKey, опц.)")]),
@@ -462,8 +470,8 @@
         wrapHkRow(inpCycle, stCycle, "Переключить пресет (Авто→Шутер→…)"),
         wrapHkRow(inpHap, stHap, "Вкл/выкл Audio-to-Haptics"),
       ]),
-      el("p", { id: "dp-chromium-note", className: "muted mt-sm", textContent: "Проверка наличия Edge / Chrome…" }),
-      el("p", { className: "muted", textContent: "В окне интерфейса: Shift+Esc — мгновенный стоп курков (0x05) и моторов · Alt+1..9 — переключение вкладок Pro." }),
+      el("p", { id: "dp-chromium-note", className: "hint mt-sm", textContent: "Проверка наличия Edge / Chrome…" }),
+      el("p", { className: "hint", textContent: "В окне интерфейса: Shift+Esc / Alt+0 — экстренный стоп (0x05) · Alt+1..9 — вкладки Pro · ? — справка." }),
       el("div", { className: "btn-row mt-sm" }, [btnSave, btnReset]),
     ]);
     host.append(card);
@@ -481,6 +489,13 @@
       window.DSB.showAlert("Настройки окна приложения и горячих клавиш сохранены.");
     }));
     btnReset.addEventListener("click", window.DSB.safeButtonAction(btnReset, async () => {
+      const ok = await askConfirm(
+        "Сбросить настройки окна и хоткеев?",
+        "Режим открытия окна и глобальные хоткеи (Ctrl+Alt+F9, Ctrl+Alt+F10, Ctrl+Alt+F11) будут сброшены по умолчанию.",
+        "Сбросить",
+        true,
+      );
+      if (!ok) return false;
       const payload = {
         ui_open_mode: desktopDefaults.ui_open_mode || "app_window",
         global_hotkeys_enabled: Boolean(desktopDefaults.global_hotkeys_enabled),
