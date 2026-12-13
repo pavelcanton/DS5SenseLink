@@ -570,13 +570,17 @@ def _scrub_clean_single_url(
     )
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
-    if sep and "<" in authority and ">" not in authority and "@" in path_part:
-        at_idx = rest.find("@")
-        sl_idx = rest.find("/", at_idx)
-        if sl_idx == -1:
-            authority, sep, path_part = rest, "", ""
-        else:
-            authority, sep, path_part = rest[:sl_idx], "/", rest[sl_idx + 1 :]
+    if sep and "<" in authority and "@" in path_part:
+        at_idx = rest.find("@", len(authority) + 1)
+        while at_idx != -1:
+            sl_idx = rest.find("/", at_idx + 1)
+            host_part = rest[at_idx + 1 : (len(rest) if sl_idx == -1 else sl_idx)]
+            if "<" not in host_part and ">" not in host_part and "@" not in host_part:
+                authority, sep, path_part = (
+                    (rest, "", "") if sl_idx == -1 else (rest[:sl_idx], "/", rest[sl_idx + 1 :])
+                )
+                break
+            at_idx = rest.find("@", at_idx + 1)
     if "&" in path_part and "=" in path_part.split("&", 1)[1]:
         path_part = path_part.split("&", 1)[0]
     if "://" in path_part and "@" in path_part:

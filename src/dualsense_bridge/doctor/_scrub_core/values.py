@@ -19,22 +19,37 @@ _KV_AFTER_ESC_RE = re.compile(
 _ONLY_CLOSERS_EOL_RE = re.compile(r"""[ \t]*[}\])]*[ \t]*(?:$|[\r\n])""")
 _EDQ_NEXT_JSON_RE = re.compile(r"""^[ \t]*(?:,[ \t]*\\"(?![\\])|[}\]][ \t]*")""")
 _EDQ_CLOSERS_EOL_RE = re.compile(r"""[ \t]*[}\])]*[ \t]*"?[ \t]*(?:$|[\r\n])""")
+_ML_TS_LOG_RE = re.compile(r"[ \t]*(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})")
 _ML_LOG_ONLY_RE = re.compile(
     r"[ \t]*(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2}"
     r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|]))"
 )
+_ML_OPT_LOG_PREF = (
+    r"[ \t]*(?:(?:\d{4}-\d{2}-\d{2}[ T\t]|\d{2}:\d{2}:\d{2})[^\r\n]{0,32}?"
+    r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)[\s:\[\]|]+)?"
+)
+_ML_KEY_PAT = r"\w[\w./-]{0,48}(?:[ \t]+\w[\w./-]{0,32})?[ \t]*[:=][ \t]*(?:[bBrRuUfF]{1,2})?"
 _ML_SAME_Q_KEY_RES: dict[tuple[str, bool], re.Pattern[str]] = {
-    ('"', True): re.compile(r'[ \t]*\\"(?:[^"\r\n\\]++|\\\\[^\r\n]|\\(?!"))++\\"[ \t]*[:=]'),
-    ('"', False): re.compile(r'[ \t]*"(?:[^"\r\n\\]++|\\[^\r\n])++"[ \t]*[:=]'),
-    ("'", True): re.compile(r"[ \t]*\\'(?:[^'\r\n\\]++|\\\\[^\r\n]|\\(?!'))++\\'[ \t]*[:=]"),
-    ("'", False): re.compile(r"[ \t]*'(?:[^'\r\n\\]++|\\[^\r\n])++'[ \t]*[:=]"),
+    ('"', True): re.compile(
+        _ML_OPT_LOG_PREF + r'\\"(?:[^"\r\n\\]++|\\\\[^\r\n]|\\(?!"))++\\"[ \t]*[:=]'
+    ),
+    ('"', False): re.compile(_ML_OPT_LOG_PREF + r'"(?:[^"\r\n\\]++|\\[^\r\n])++"[ \t]*[:=]'),
+    ("'", True): re.compile(
+        _ML_OPT_LOG_PREF + r"\\'(?:[^'\r\n\\]++|\\\\[^\r\n]|\\(?!'))++\\'[ \t]*[:=]"
+    ),
+    ("'", False): re.compile(_ML_OPT_LOG_PREF + r"'(?:[^'\r\n\\]++|\\[^\r\n])++'[ \t]*[:=]"),
 }
 _ML_SAME_Q_KV_RES: dict[tuple[str, bool], re.Pattern[str]] = {
-    ('"', True): re.compile(r'[ \t]*\w[\w.-]{0,64}[ \t]*[:=][ \t]*\\"'),
-    ('"', False): re.compile(r'[ \t]*\w[\w.-]{0,64}[ \t]*[:=][ \t]*"'),
-    ("'", True): re.compile(r"[ \t]*\w[\w.-]{0,64}[ \t]*[:=][ \t]*\\'"),
-    ("'", False): re.compile(r"[ \t]*\w[\w.-]{0,64}[ \t]*[:=][ \t]*'"),
+    ('"', True): re.compile(_ML_OPT_LOG_PREF + _ML_KEY_PAT + r'\\"'),
+    ('"', False): re.compile(_ML_OPT_LOG_PREF + _ML_KEY_PAT + r'"'),
+    ("'", True): re.compile(_ML_OPT_LOG_PREF + _ML_KEY_PAT + r"\\'"),
+    ("'", False): re.compile(_ML_OPT_LOG_PREF + _ML_KEY_PAT + r"'"),
 }
+_ML_BLOCK_NEW_KV_RE = re.compile(
+    r"^" + _ML_OPT_LOG_PREF
+    + r"""(?:\\?["'][^"'\r\n]{1,64}\\?["'][ \t]*[:=][ \t]*(?:[bBrRuUfF]{1,2})?|"""
+    + _ML_KEY_PAT + r")$"
+)
 _ML_UNQUOTED_KV_RE = re.compile(r"^\w[\w.-]{0,64}=[^=\s]")
 _WRAP_VAL_CLOSE: dict[str, str] = {
     "`": "`", "«": "»", "「": "」", "『": "』", "【": "】", "（": "）",
@@ -200,15 +215,16 @@ def _rewind_unclosed_ml(last_eol: int, first_log_eol: int, first_blank_eol: int)
 def _scan_ml_val_end(text: str, start: int, nl_pos: int, q: str, *, edq: bool = False) -> int:
     is_pem = _starts_pem_armor(text, start, nl_pos, edq=edq)
     same_q_key, same_q_kv = _ML_SAME_Q_KEY_RES[(q, edq)], _ML_SAME_Q_KV_RES[(q, edq)]
-    lim = len(text) if is_pem else min(len(text), start + 8192)
-    all_tok, j, last_eol = True, nl_pos, nl_pos
-    first_log_eol, first_blank_eol, log_streak = -1, -1, 0
+    all_tok, lim, j, last_eol = True, len(text), nl_pos, nl_pos
+    first_log_eol, first_blank_eol, log_streak, blank_streak = -1, -1, 0, 0
     while j < lim:
         j += 2 if text.startswith("\r\n", j) else 1
         if j >= lim:
             break
         is_log = _ML_LOG_ONLY_RE.match(text, j) is not None
-        if not is_pem and (same_q_key.match(text, j) or same_q_kv.match(text, j)):
+        if same_q_key.match(text, j) or same_q_kv.match(text, j):
+            break
+        if is_log and ((is_pem and _ML_TS_LOG_RE.match(text, j) is not None) or log_streak > 4):
             break
         line_s = j
         j, cnt, first_q, bare_dq = _scan_ml_line_quotes(
@@ -227,34 +243,60 @@ def _scan_ml_val_end(text: str, start: int, nl_pos: int, q: str, *, edq: bool = 
             continue
         log_streak, seg = 0, text[line_s:j].strip()
         if not seg:
+            blank_streak += 1
             if not is_pem and first_blank_eol == -1:
                 first_blank_eol = last_eol
-        elif not is_pem and (
-            " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
-        ):
-            all_tok = False
+            if not is_pem and blank_streak > 4:
+                break
+        else:
+            blank_streak = 0
+            if not is_pem and (
+                " " in seg or "\t" in seg or seg[0] in "{[" or _ML_UNQUOTED_KV_RE.match(seg)
+            ):
+                all_tok = False
         last_eol = j
     last_eol = _rewind_unclosed_ml(last_eol, first_log_eol, -1 if is_pem else first_blank_eol)
     return last_eol if (last_eol > nl_pos and (is_pem or all_tok)) else -1
 
 
-def _scan_unclosed_block_end(text: str, body_s: int, lim: int) -> int:
-    pos, last_eol, seen_body, is_pem = body_s, body_s, False, False
+def _scan_block_delim_end(
+    text: str, body_s: int, tok: str, lim: int, *, check_bs: bool = False
+) -> tuple[int, bool]:
+    """Line-by-line O(N) block delimiter finder that NEVER crosses timestamped log headers."""
+    pos, last_eol, first_log_eol = body_s, body_s, -1
+    seen_body, is_pem, tlen = False, False, len(tok)
     while pos < lim:
         nl, cr = text.find("\n", pos, lim), text.find("\r", pos, lim)
         eol = min(lim, nl if nl != -1 else lim, cr if cr != -1 else lim)
-        if pos > body_s and _ML_LOG_ONLY_RE.match(text, pos) is not None:
-            return last_eol
+        if pos > body_s and _ML_TS_LOG_RE.match(text, pos) is not None:
+            return (first_log_eol if first_log_eol != -1 else last_eol), False
+        cur = pos
+        while (j := text.find(tok, cur, eol)) != -1:
+            if (
+                pos > body_s and 0 < j - pos <= 128
+                and _ML_BLOCK_NEW_KV_RE.match(text[pos:j])
+            ):
+                return (first_log_eol if first_log_eol != -1 else last_eol), False
+            if not check_bs:
+                return j + tlen, True
+            bs, k = 0, j - 1
+            while k >= body_s and text[k] == "\\":
+                bs, k = bs + 1, k - 1
+            if bs % 2 == 0:
+                return j + tlen, True
+            cur = j + 1
+        if pos > body_s and first_log_eol == -1 and _ML_LOG_ONLY_RE.match(text, pos) is not None:
+            first_log_eol = last_eol
         seg = text[pos:eol].strip()
         if not seg and seen_body and not is_pem:
-            return last_eol
+            return (first_log_eol if first_log_eol != -1 else last_eol), False
         if seg:
             seen_body, is_pem = True, is_pem or seg.startswith("-----BEGIN ")
         last_eol = eol
         if eol >= lim:
             break
         pos = eol + (2 if text.startswith("\r\n", eol) else 1)
-    return last_eol
+    return (first_log_eol if first_log_eol != -1 else last_eol), False
 
 
 _EMPTY_BT_AFTER_RE = re.compile(
@@ -272,23 +314,31 @@ def scan_wrapped_val(text: str, start: int) -> tuple[int, str, str, str]:
         tok, body_s = "`" * run, start + run
         is_pem = text[body_s : body_s + 48].lstrip().startswith("-----BEGIN ")
         allow_ml = run >= 3 or is_pem
-        lim = len(text) if is_pem else min(n, body_s + (65536 if allow_ml else 4096))
+        lim = n if is_pem else min(n, body_s + (65536 if allow_ml else 4096))
         if not allow_ml:
             nl, cr = text.find("\n", body_s, lim), text.find("\r", body_s, lim)
             lim = min(lim, nl if nl != -1 else lim, cr if cr != -1 else lim)
-        j = text.find(tok, body_s, lim)
-        if j != -1:
-            return j + run, text[body_s:j], tok, tok
+            j = text.find(tok, body_s, lim)
+            if j != -1:
+                return j + run, text[body_s:j], tok, tok
+        else:
+            end, closed = _scan_block_delim_end(text, body_s, tok, lim)
+            if closed:
+                return end, text[body_s : end - run], tok, tok
+            empty_after = (
+                body_s >= n or text[body_s] in "\r\n|,;)]}"
+                or (text[body_s] in " \t" and _EMPTY_BT_AFTER_RE.match(text, body_s) is not None)
+            )
+            if run >= 3 and empty_after and not any(c in text[body_s:end] for c in "\r\n"):
+                return body_s, "", tok, ""
+            return end, text[body_s:end], tok, ""
         empty_after = (
             body_s >= n or text[body_s] in "\r\n|,;)]}"
             or (text[body_s] in " \t" and _EMPTY_BT_AFTER_RE.match(text, body_s) is not None)
         )
         if run == 2 and empty_after:
             return body_s, "", "`", "`"
-        if run >= 3 and empty_after and not any(c in text[body_s:lim] for c in "\r\n"):
-            return body_s, "", tok, ""
-        end = _scan_unclosed_block_end(text, body_s, lim) if allow_ml else lim
-        return end, text[body_s:end], tok, ""
+        return lim, text[body_s:lim], tok, ""
     cl, lim = _WRAP_VAL_CLOSE[op], min(n, start + 4096)
     nl, cr = text.find("\n", start + 1, lim), text.find("\r", start + 1, lim)
     lim = min(lim, nl if nl != -1 else lim, cr if cr != -1 else lim)
@@ -300,16 +350,10 @@ def _scan_triple_quoted_val(text: str, start: int, tok: str) -> tuple[int, str, 
     tlen, body_s = len(tok), start + len(tok)
     is_pem = text[body_s : body_s + 48].lstrip().startswith("-----BEGIN ")
     lim = len(text) if is_pem else min(len(text), body_s + 65536)
-    pos = body_s
-    while pos < lim and (j := text.find(tok, pos, lim)) != -1:
-        bs, k = 0, j - 1
-        while k >= body_s and text[k] == "\\":
-            bs, k = bs + 1, k - 1
-        if bs % 2 == 0:
-            return j + tlen, text[body_s:j], tok, tok
-        pos = j + 1
-    end = _scan_unclosed_block_end(text, body_s, lim)
-    return end, text[body_s:end], tok, ""
+    end, closed = _scan_block_delim_end(text, body_s, tok, lim, check_bs=True)
+    return (
+        (end, text[body_s : end - tlen], tok, tok) if closed else (end, text[body_s:end], tok, "")
+    )
 
 
 def scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
@@ -607,7 +651,8 @@ _KEY_END_CHARS: frozenset[str] = frozenset(
 
 
 def search_prefix_near_sep(
-    text: str, prefix_re: re.Pattern[str], cursor: int
+    text: str, prefix_re: re.Pattern[str], cursor: int,
+    *, hint_re: re.Pattern[str] | None = None,
 ) -> re.Match[str] | None:
     """Find next prefix_re match covering the current [:=#] separator in strict O(N) time."""
     n = len(text)
@@ -620,10 +665,17 @@ def search_prefix_near_sep(
             key_end -= 1
         line_s = text.rfind("\n", max(floor, key_end - 192), key_end) + 1
         win_lo = max(floor, line_s)
-        if key_end - win_lo >= 2 and (
-            text[key_end - 1] in _KEY_END_CHARS or text[key_end - 1].isalnum()
+        if (
+            key_end - win_lo >= 2
+            and (text[key_end - 1] in _KEY_END_CHARS or text[key_end - 1].isalnum())
+            and (hint_re is None or hint_re.search(text, win_lo, key_end) is not None)
         ):
-            end_lim = min(n, sm.end() + (512 if text[sm.end() : sm.end() + 1] == "#" else 16))
+            end_lim = min(n, sm.end() + 16)
+            if sm.end() < n and text[sm.end()] in "|>":
+                j = sm.end() + 1
+                while j < n and text[j] in " \t+-123456789":
+                    j += 1
+                end_lim = min(n, j + 4)
             m = prefix_re.search(text, win_lo, end_lim)
             if m is not None and m.start() <= sm.start() < m.end() <= sm.end():
                 return m

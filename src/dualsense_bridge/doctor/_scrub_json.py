@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 from ._scrub_core import obf as _obf
+from ._scrub_core import url_bounds as _ub
 from ._scrub_core import values as _sv
 from ._scrub_core import yaml_scan as _ys
 
@@ -846,7 +847,7 @@ def _scan_next_line_val(
     text: str, val_start: int, quoted_only: bool, kq: str | None,
     close_cache: list[Any] | None, *, key_pos: int = -1,
 ) -> tuple[int, str, str, str] | None:
-    if (lead := _ys.skip_yaml_lead_lines(text, val_start)) is None:
+    if (lead := _ys.skip_yaml_lead_lines(text, val_start, close_cache=close_cache)) is None:
         return None
     indent_s, nl_i = lead
     eq = kq[1] if kq in ('\\"', "\\'") else ""
@@ -881,6 +882,8 @@ def _scan_uq_val(
     if (um := _UQ_VAL_RE.match(text, val_start)) is None:
         return None
     raw, end_pos = um.group(0), um.end()
+    if (gt := _ub.angle_url_gt_cut(text, val_start, raw)) is not None:
+        raw, end_pos = raw[:gt], val_start + gt
     if raw.endswith("`") and raw.count("`") == 1:
         raw, end_pos = raw[:-1], end_pos - 1
     if (not raw) or (crossed_nl and (
@@ -963,9 +966,12 @@ def scan_prefix_value(
         ) else ""
         return ep, text[val_start:ep], wrap, wrap
     if not quoted_only and val_start < n and text[val_start] in "|>" and (
-        blk := _ys.scan_yaml_block(text, val_start)
-    ) is not None:
-        return blk
+        _ys.YAML_BLOCK_SCALAR_RE.match(text, val_start) is not None
+    ):
+        return _ys.scan_yaml_block(
+            text, val_start, p_ind=_ys.parent_indent(text, key_pos, val_start),
+            close_cache=close_cache,
+        )
     if val_start < n and (
         text[val_start] in "\r\n" or (not quoted_only and text[val_start] == "#")
     ):

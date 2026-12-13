@@ -82,9 +82,7 @@ _MAC_CONTAINER_PREFIX_RE = re.compile(
     rf"""(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
     r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*|[ \t\u00a0]*)"""
     r"""(?=(?:\\["']|["'`«「『【（“„‘]|(?:[bBrRuUfF]{1,2})\\?["']|[{(\[])"""
-    r"""|(?:#[^\r\n]*)?\r?\n(?:[ \t]*(?:#[^\r\n]*)?\r?\n){0,3}[ \t]*"""
-    r"""(?:[{(\[]|-(?:[ \t\r\n]|$)|\S)"""
-    r"""|[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n)""",
+    r"""|[#\r\n]|[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#|\r?\n))""",
     re.IGNORECASE,
 )
 _INLINE_MAC_RE = re.compile(
@@ -100,7 +98,9 @@ _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
     r"""((?:\\"|"(?![ \t]*(?:[:,;=}\])][ \t]*(?:["'}\]\\]|[\s]|$)|[:=]|[\s]|$))"""
     r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))"""
-    r"""|[^\s/?#"}\]\\]|\\(?!"))+)@"""
+    r"""|<(?:[A-Za-z][A-Za-z0-9]{0,15}/>"""
+    r"""|(?P<_ht>[A-Za-z][A-Za-z0-9]{0,15})>[^<\s"'\\]{0,16}</(?P=_ht)>|(?!/))"""
+    r"""|[^\s/?#"}\]\\<]|\\(?!"))+)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
@@ -190,12 +190,12 @@ _IPV6_QUICK_RE = re.compile(r"::|:[0-9A-Fa-f]{1,4}:")
 _IPV6_CANDIDATE_FAST_RE = re.compile(
     rf"(?<![A-Za-z0-9_])({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
-    r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
+    r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f]|:[0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _IPV6_CANDIDATE_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
-    r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
+    r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f]|:[0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _JSON_ESC_MARKERS: tuple[str, ...] = ("\\n", "\\r", "\\t", "\\f", "\\b", "\\u")
 
@@ -253,12 +253,20 @@ def _scrub_ipv6_repl(match: re.Match[str]) -> str:
     pref = ""
     if raw.startswith(":") and not raw.startswith("::"):
         pref, raw, addr_text = ":", raw[1:], addr_text[1:]
-    elif (
-        raw[:3] in ("f::", "b::")
-        and _preceded_by_odd_bs(match.string, match.start())
-    ):
-        pref, raw, addr_text = raw[0], raw[1:], addr_text[1:]
+    elif _preceded_by_odd_bs(match.string, match.start()):
+        if raw[:3] in ("f::", "b::"):
+            pref, raw, addr_text = raw[0], raw[1:], addr_text[1:]
+        elif (
+            raw[:2] in ("f:", "b:")
+            and _parse_ipv6_with_trim(addr_text[2:], raw[2:])[0] is not None
+        ):
+            pref, raw, addr_text = raw[:2], raw[2:], addr_text[2:]
     addr, suffix = _parse_ipv6_with_trim(addr_text, raw)
+    if addr is None and not pref and ":" in addr_text and not addr_text.startswith(":"):
+        col = addr_text.find(":")
+        addr, suffix = _parse_ipv6_with_trim(addr_text[col + 1 :], raw[col + 1 :])
+        if addr is not None:
+            pref, raw = raw[: col + 1], raw[col + 1 :]
     if addr is None:
         return pref + raw
     if addr.is_loopback or addr.is_unspecified or (
@@ -354,12 +362,13 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
 def _scrub_prefix_values(
     text: str, prefix_re: re.Pattern[str], *, quoted_only: bool = False,
     key_filter: Callable[[str], bool] | None = None, use_sep_scan: bool = True,
+    hint_re: re.Pattern[str] | None = None,
 ) -> str:
     out: list[str] = []
     cursor, n, close_cache = 0, len(text), [None, None, None, None, None]
     while cursor < n:
         m = (
-            _sv.search_prefix_near_sep(text, prefix_re, cursor)
+            _sv.search_prefix_near_sep(text, prefix_re, cursor, hint_re=hint_re)
             if use_sep_scan else prefix_re.search(text, cursor)
         )
         if m is None:
@@ -483,25 +492,33 @@ _JSON_PRIMITIVE_RE = re.compile(
 _QHDR_AFTER_RE, _NEXT_HDR_LINE_RE = re.compile(_QHDR_TAIL_PAT), re.compile(r"\w[\w.-]{0,64}:[ \t]")
 
 
-def _scrub_quoted_key_raw_header(
-    text: str, val_start: int, in_q: str | None, kq: str,
-    *, close_cache: list[Any], key_pos: int = -1,
-) -> tuple[int, str]:
+def _skip_qhdr_ws(text: str, val_start: int, close_cache: list[Any]) -> int:
     n, ws_end = len(text), val_start
     while ws_end < n and text[ws_end] in " \t":
         ws_end += 1
     if ws_end < n and text[ws_end] in "\r\n#" and (
-        lead := _ys.skip_yaml_lead_lines(text, ws_end)
+        lead := _ys.skip_yaml_lead_lines(text, ws_end, close_cache=close_cache)
     ) is not None:
-        ws_end = lead[1]
-    else:
-        while ws_end < n and text[ws_end] in " \t\r\n":
-            ws_end += 1
-    if ws_end >= n:
+        return lead[1]
+    while ws_end < n and text[ws_end] in " \t\r\n":
+        ws_end += 1
+    return ws_end
+
+
+def _scrub_quoted_key_raw_header(
+    text: str, val_start: int, in_q: str | None, kq: str,
+    *, close_cache: list[Any], key_pos: int = -1,
+) -> tuple[int, str]:
+    ws_end = _skip_qhdr_ws(text, val_start, close_cache)
+    if ws_end >= len(text):
         return val_start, ""
     if (pm := _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 128])) is not None:
         return ws_end + pm.end(), text[val_start : ws_end + pm.end()]
-    if text[ws_end] in "|>" and (blk := _ys.scan_yaml_block(text, ws_end)) is not None:
+    if text[ws_end] in "|>" and (
+        blk := _ys.scan_yaml_block(
+            text, ws_end, p_ind=_ys.parent_indent(text, key_pos, val_start), close_cache=close_cache
+        )
+    ) is not None:
         return blk[0], text[val_start:ws_end] + blk[2] + "[REDACTED]"
     if _ys.is_yaml_dash_item(text, ws_end):
         ls = text.rfind("\n", 0, ws_end) + 1
@@ -534,7 +551,7 @@ def _scrub_quoted_key_raw_header(
 def _scrub_next_line_raw_header(
     text: str, start: int, in_q: str | None, close_cache: list[Any], *, key_pos: int = -1
 ) -> tuple[int, str]:
-    if (lead := _ys.skip_yaml_lead_lines(text, start)) is None:
+    if (lead := _ys.skip_yaml_lead_lines(text, start, close_cache=close_cache)) is None:
         return start, ""
     indent_s, nl_i = lead
     if text[nl_i] in "{[(":
@@ -581,7 +598,9 @@ def _scrub_unquoted_raw_header(
         end_pos, _ = scan_balanced_container(text, start, close_cache=close_cache)
         return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
     if start < n and text[start] in "|>" and (
-        blk := _ys.scan_yaml_block(text, start)
+        blk := _ys.scan_yaml_block(
+            text, start, p_ind=_ys.parent_indent(text, key_pos, start), close_cache=close_cache
+        )
     ) is not None:
         return blk[0], blk[2] + "[REDACTED]"
     if start < n and text[start] in "\r\n#":
@@ -689,7 +708,7 @@ def _scrub_ipv6(c: str) -> str:
 
 def scrub_hw_net_and_env_pii(text: str) -> str:
     """Fast linear O(N) scrubber for HWIDs, WASAPI GUIDs, IPs, %ENV%/tilde & host/user tokens."""
-    c = _paths.TILDE_PATH_RE.sub("<path>", text) if "~" in text else text
+    c = _paths.scrub_tilde_paths(text) if "~" in text else text
     c = (
         _paths.ENV_PII_RE.sub("<path>", _paths.scrub_env_paths(c))
         if "%" in c else c
@@ -720,6 +739,7 @@ def _scrub_email_repl(match: re.Match[str]) -> str:
     return "<email>"
 _MASKED_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:\*\*:\*\*:\*\*$")
 _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|auth|cookie|cred|s[/_]?n", re.I)
+_HAS_MAC_HINT_RE = re.compile(r"mac", re.I)
 
 
 def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
@@ -765,7 +785,9 @@ def _scrub_paths_and_hw(c: str) -> str:
         low_c = c.lower()
         c = _scrub_raw_http_headers(c) if ("authorization" in low_c or "cookie" in low_c) else c
         if _HAS_KV_KEY_HINT_RE.search(c) is not None:
-            c = _scrub_prefix_values(c, _KV_PREFIX_RE, quoted_only=True)
+            c = _scrub_prefix_values(
+                c, _KV_PREFIX_RE, quoted_only=True, hint_re=_HAS_KV_KEY_HINT_RE
+            )
     c = _scrub_hwids(_WASAPI_ENDPOINT_RE.sub("<endpoint-id>", c) if "{" in c else c)
     if '"' in c:
         c = _paths.ESCAPED_QUOTED_PATH_DQ_RE.sub('\\"<path>\\"', c) if '\\"' in c else c
@@ -803,10 +825,14 @@ def _scrub_secrets_and_net(c: str) -> str:
     if ":" in c or "=" in c or "#" in c:
         if "mac" in c.lower():
             c = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, c)
-            c = _scrub_prefix_values(c, _MAC_CONTAINER_PREFIX_RE, key_filter=_is_mac_key)
+            c = _scrub_prefix_values(
+                c, _MAC_CONTAINER_PREFIX_RE, key_filter=_is_mac_key, hint_re=_HAS_MAC_HINT_RE
+            )
         c = _scrub_quoted_secret_keys(c, quoted_only=False)
         if _HAS_KV_KEY_HINT_RE.search(c) is not None:
-            c = _scrub_prefix_values(c, _KV_PREFIX_RE, quoted_only=False)
+            c = _scrub_prefix_values(
+                c, _KV_PREFIX_RE, quoted_only=False, hint_re=_HAS_KV_KEY_HINT_RE
+            )
     c = _scrub_ipv6(c)
     c = _INLINE_MAC_RE.sub("<mac>", c) if (":" in c or "-" in c) else c
     if "." in c:

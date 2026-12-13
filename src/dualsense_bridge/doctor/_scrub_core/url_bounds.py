@@ -403,8 +403,8 @@ def find_wrapped_url_close(text: str, url_start: int, url_end: int) -> int:
 
 _HTML_ATTR_OPEN_RE = re.compile(
     r"<[A-Za-z][A-Za-z0-9:_-]{0,31}"
-    r"(?:[ \t]+[A-Za-z_][A-Za-z0-9:._-]{0,31}"
-    r"(?:=(?:\"[^\r\n\"]*\"|'[^\r\n']*'|[^\s<>\"']+))?)*"
+    r"(?:[ \t]+[A-Za-z_][A-Za-z0-9:._-]{0,31}+"
+    r"(?:=(?:\"[^\r\n\"]*\"|'[^\r\n']*'|[^\s<>\"']+)|(?!=)))*+"
     r"[ \t]+[A-Za-z][A-Za-z0-9:_-]{0,31}=$"
 )
 
@@ -415,9 +415,24 @@ def is_angle_url_ctx(text: str, pos: int) -> bool:
         return False
     if text[pos - 1] == "<":
         return True
-    ls = text.rfind("\n", max(0, pos - 160), pos) + 1
+    lo = max(0, pos - 160)
+    nl = text.rfind("\n", lo, pos)
+    ls = nl + 1 if nl != -1 else lo
     seg = text[ls:pos]
     return "<" in seg and _HTML_ATTR_OPEN_RE.search(seg) is not None
 
 
-__all__ = ["STRICT_HOST_RE", "find_wrapped_url_close", "is_angle_url_ctx"]
+def angle_url_gt_cut(text: str, val_start: int, raw: str) -> int | None:
+    """Return index of closing '>' in raw when val_start sits inside an HTML/angle URL."""
+    if ">" not in raw or (gt := raw.find(">")) <= 0 or "<" in raw[:gt]:
+        return None
+    lo = max(0, val_start - 160)
+    if "://" not in text[lo:val_start]:
+        return None
+    url_s = text.rfind("://", lo, val_start)
+    while url_s > lo and text[url_s - 1].isalnum():
+        url_s -= 1
+    return gt if is_angle_url_ctx(text, url_s) else None
+
+
+__all__ = ["STRICT_HOST_RE", "angle_url_gt_cut", "find_wrapped_url_close", "is_angle_url_ctx"]

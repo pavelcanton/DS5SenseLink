@@ -64,8 +64,8 @@ _ATOM_CHAR = (
 _BALANCED_PAREN = rf"\([^{_PATH_STOP}]+(?:[ \t]+[^{_PATH_STOP}]+){{0,12}}\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
 _DIR_UNIT = (
-    rf"(?:[^{_PATH_STOP}]|['\u2019`](?=\w)|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])"
-    rf"|{_COMMA_SAFE}|{_BALANCED_PAREN})+"
+    rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|['\u2019`](?=\w)"
+    rf"|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_COMMA_SAFE}|{_BALANCED_PAREN})+"
 )
 PATH_SEP = r"(?:\\\\|[\\/])"
 _ACRONYM_SLASH = (
@@ -79,40 +79,38 @@ _STOPWORD_NOT_TITLE = (
     r"(?!(?:[^\s/]+[ \t]+){0,2}[^\s/]+/)" + rf"{_TITLE_WORD})"
 )
 _FILE_EXT_BEFORE_PROSE = (
-    r"[^\s\\/\"'<>|;,\)\]\}\r\n]+\.[A-Za-z][A-Za-z0-9]{1,9}[ \t]+"
+    r"[^\s\\/\"'<>|;,\)\]\}\r\n]+\.[A-Za-z][A-Za-z0-9]{1,9},?[ \t]+"
     rf"(?:[-—–](?=[ \t]|$)|{_PROSE_STOPWORDS}"
-    r"|(?:check|verify|see|open|run|use|проверьте|откройте|используйте|смотрите)\b)"
+    r"|(?:check|verify|see|open|run|use|switch|проверьте|откройте|используйте|смотрите)\b)"
 )
 _FS_R2_TOK = r"[^\s\\/\"'<>|;,\(\)\[\]\{\}\r\n.]"
-_FS_CONFIRM_FILE = (
+_FS_CONFIRM_MULTI_OR_FILE = (
     rf"(?=(?:{_FS_R2_TOK}+(?:[ \t]+(?!{_PROSE_STOPWORDS}){_FS_R2_TOK}+){{0,4}}"
     r"\.[A-Za-z][A-Za-z0-9]{0,9}(?=$|[\s\"'.,;:!?)\]}])"
-    rf"|{_FS_R2_TOK}*_{_FS_R2_TOK}+(?=$|[ \t]*(?:$|[,;:!?)\]\}}\r\n]))))"
+    rf"|{_FS_R2_TOK}*_{_FS_R2_TOK}+(?=$|[ \t]*(?:$|[,;:!?)\]\}}\r\n])"
+    r"|[ \t]+(?:and|or|is|was|in|for|with|to|и|или|в|на|с|для)\b)"
+    rf"|(?!(?:{_FS_R2_TOK}+/){{1,2}}{_FS_R2_TOK}+[ \t]+(?-i:[a-z\u0430-\u044f\u0451]{{3,}})\b)"
+    rf"{_FS_R2_TOK}+/{_FS_R2_TOK}+))"
 )
-_FS_NON_TITLE_STOP = (
-    rf"(?:{_PROSE_VERBS}|(?-i:or|in|on|at|to|for|from|with|by|is|was|are|not|as|if|when"
-    r"|не|на|по|от|для|при|как|что|или|но|а|до|за|без|под|над"
-    r"|был|была|было|были|найден|найдена|найдено|удалён|удален|открыт|закрыт)\b)"
+_FS_LEAF_EOS = (
+    rf"(?={_FS_R2_TOK}+(?:[ \t]*(?:$|[,;:!?)\]\}}\r\n\"'—–])"
+    rf"|[ \t]+(?:{_PROSE_VERBS}|(?:failed|denied|locked)\b)))"
 )
 _DIR_CONT_GUARD = (
     rf",?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})"
     rf"(?!{_ACRONYM_SLASH})"
 )
+_FS_CONT_GUARD = rf"{_DIR_CONT_GUARD}(?![—–](?=[ \t]|$))"
 _BS_DIR_SEG = rf"(?:{_DIR_UNIT}(?:{_DIR_CONT_GUARD}{_DIR_UNIT}){{0,12}}(?:\\\\|\\))"
-_FS_DIR_PLAIN_OR_FILE = (
-    rf"(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH}){_DIR_UNIT}"
-    rf"(?:(?:{_DIR_CONT_GUARD}(?!{_PROSE_STOPWORDS})(?!{_DATE_SLASH}){_DIR_UNIT}){{0,12}}/"
-    rf"|(?:{_DIR_CONT_GUARD}(?!{_PROSE_VERBS})(?!{_DATE_SLASH}){_DIR_UNIT}){{1,12}}"
-    rf"/{_FS_CONFIRM_FILE})"
-)
-_FS_DIR_TITLE_CONJ = (
-    rf"(?=(?-i:[A-Z\u0401\u0410-\u042f]))(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH}){_DIR_UNIT}"
-    rf"(?:{_DIR_CONT_GUARD}(?!{_FS_NON_TITLE_STOP})(?!{_DATE_SLASH}){_DIR_UNIT}){{1,12}}"
-    r"/(?=[^\s\\/\"'<>|;,\)\]\}\r\n])"
+_FS_DIR_TAIL = (
+    rf"(?:(?:{_FS_CONT_GUARD}(?!{_PROSE_STOPWORDS})(?!{_DATE_SLASH}){_DIR_UNIT}){{0,12}}"
+    rf"(?:/|[ \t]+(?:and|&|и)[ \t]+{_DIR_UNIT}/{_FS_LEAF_EOS})"
+    rf"|(?:{_FS_CONT_GUARD}(?!{_PROSE_VERBS})(?!{_DATE_SLASH}){_DIR_UNIT}){{1,12}}"
+    rf"/{_FS_CONFIRM_MULTI_OR_FILE})"
 )
 DIR_SEGMENT = (
     rf"(?:(?!{_FILE_EXT_BEFORE_PROSE})"
-    rf"(?:{_BS_DIR_SEG}|{_FS_DIR_TITLE_CONJ}|{_FS_DIR_PLAIN_OR_FILE}))"
+    rf"(?:{_BS_DIR_SEG}|(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH}){_DIR_UNIT}{_FS_DIR_TAIL}))"
 )
 _NO_EXT_WORD = (
     rf"(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})(?:[^{_PATH_STOP}.]"
@@ -153,13 +151,23 @@ PATH_PII_RE = re.compile(
 _ENV_VAR_PAT = (
     r"USERPROFILE|USERNAME|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|TEMP|TMP|HOME|COMPUTERNAME"
     r"|USERDOMAIN|USERDNSDOMAIN|LOGONSERVER|ONEDRIVE|ONEDRIVECONSUMER|ONEDRIVECOMMERCIAL"
-    r"|PUBLIC|PROGRAMDATA|SYSTEMROOT|WINDIR"
+    r"|PUBLIC|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|COMMONPROGRAMFILES(?:\(X86\))?"
+    r"|ALLUSERSPROFILE|SYSTEMDRIVE|SYSTEMROOT|WINDIR"
 )
 ENV_PII_RE = re.compile(rf"%(?:{_ENV_VAR_PAT})%", re.IGNORECASE)
-TILDE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_~])~[\\/](?:[^\s'\"<>|;,?*`«»「」『』【】（）“”„‘’\\]|\\(?!\"))*+"
-)
+_TILDE_PATH_CACHE: re.Pattern[str] | None = None
 _ENV_PATH_CACHE: re.Pattern[str] | None = None
+
+
+def scrub_tilde_paths(text: str) -> str:
+    """Lazily compile space-aware ~/... and ~\\... path scrubber on first '~' hit."""
+    global _TILDE_PATH_CACHE
+    if _TILDE_PATH_CACHE is None:
+        _TILDE_PATH_CACHE = re.compile(
+            r"(?<![A-Za-z0-9_~])~(?:\\\\|[\\/])" + DIR_SEGMENT + r"*" + FINAL_SEGMENT,
+            re.IGNORECASE,
+        )
+    return _TILDE_PATH_CACHE.sub("<path>", text)
 
 
 def scrub_env_paths(text: str) -> str:
@@ -176,5 +184,5 @@ def scrub_env_paths(text: str) -> str:
 __all__ = [
     "DIR_SEGMENT", "ENV_PII_RE", "ESCAPED_QUOTED_PATH_DQ_RE", "FINAL_SEGMENT",
     "JSON_ESC_LB", "PATH_PII_RE", "PATH_SEP", "QUOTED_PATH_DQ_RE", "QUOTED_PATH_SQ_RE",
-    "TILDE_PATH_RE", "scrub_env_paths",
+    "scrub_env_paths", "scrub_tilde_paths",
 ]
