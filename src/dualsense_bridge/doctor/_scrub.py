@@ -18,6 +18,8 @@ from typing import Any
 from ._scrub_obf import _ANSI_ESC_RE as _ANSI_ESC_RE
 from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _IPV6_BODY
 from ._scrub_obf import scan_balanced_container as _scan_balanced_container
+from ._scrub_obf import scan_edq_val as _scan_edq_val
+from ._scrub_obf import scan_quoted_val as _scan_quoted_val
 from ._scrub_obf import strip_ansi_and_ctrl as _strip_obf_text
 
 _WIN_SYS_ROOTS = r"(?:Device|SystemRoot|Users|Windows|ProgramData|Program Files(?: \(x86\))?)"
@@ -91,21 +93,26 @@ _ENV_PII_RE = re.compile(rf"%(?:{_ENV_VAR_PAT})%", re.IGNORECASE)
 _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
 )
-_MAC_KEY_PAT = (
-    r"(?<![A-Za-z0-9_-])(?>(?:[A-Za-z0-9_-]*?(?<![Hh])(?<!tar)(?<!su)mac"
-    r"(?:[\s_-]?addr(?:ess)?)?(?:[_-][A-Za-z0-9_-]++|[0-9]{1,3})?))"
+_MAC_CORE = (
+    r"(?<![Hh])(?<!tar)(?<!su)mac(?:[ \t\u00a0_-]?addr(?:ess)?)?"
+    r"(?:[0-9]{1,3})?(?:[_-][A-Za-z0-9_-]++|(?-i:[A-Z][A-Za-z0-9_-]*+))?"
 )
-_MAC_VAL_ATOM = r"(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})"
+_MAC_Q_KEY = rf"(?>(?:(?:[A-Za-z0-9_-]{{1,24}}[ \t\u00a0])?[A-Za-z0-9_-]*?{_MAC_CORE}))"
+_MAC_UQ_KEY = rf"(?<![A-Za-z0-9_-])(?>(?:[A-Za-z0-9_-]*?{_MAC_CORE}))"
+_MAC_VAL_ATOM = (
+    r"(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|(?:0[xX])?[0-9A-Fa-f]{12}|[1-9][0-9]{12,14})"
+)
 _COMPACT_MAC_RE = re.compile(
-    rf"""(?P<pref>(?P<kq>\\?"|'|){_MAC_KEY_PAT}(?P=kq)\s*[:=#]\s*)"""
+    rf"""(?P<pref>(?:(?P<kq>\\?"|'){_MAC_Q_KEY}(?P=kq)\s*[:=#]\s*"""
+    rf"""|{_MAC_UQ_KEY}(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*))"""
     rf"""(?:(?P<vq>\\"|["'])[ \t]*{_MAC_VAL_ATOM}(?:[ \t,;|]++{_MAC_VAL_ATOM})*+"""
     r"""(?P<endq>[ \t]*(?P=vq))?"""
-    rf"""|{_MAC_VAL_ATOM}(?:[ \t]*,[ \t]*{_MAC_VAL_ATOM})*+)(?![0-9A-Fa-f])""",
+    rf"""|{_MAC_VAL_ATOM}(?:[ \t]*[,;|][ \t]*{_MAC_VAL_ATOM})*+)(?![0-9A-Fa-f])""",
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
-    rf"""(?:(?P<kq>\\?"|'){_MAC_KEY_PAT}(?P=kq)\s*[:=#]\s*"""
-    rf"""|{_MAC_KEY_PAT}(?!["']|\\")[ \t]*[:=#][ \t]*)(?=[{{(\[])""",
+    rf"""(?:(?P<kq>\\?"|'){_MAC_Q_KEY}(?P=kq)\s*[:=#]\s*"""
+    rf"""|{_MAC_UQ_KEY}(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*)(?=[{{(\[])""",
     re.IGNORECASE,
 )
 _INLINE_MAC_RE = re.compile(
@@ -119,8 +126,11 @@ _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#">}\]]+)@"""
 )
 _SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
-_HOST_PORT_RE = re.compile(r"^(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):\d{1,5}$", re.I)
-_AFTER_AT_EMAIL_RE = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9:/'])")
+_HOST_ONLY_OR_PORT_RE = re.compile(
+    r"^(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d{1,5})?$", re.IGNORECASE
+)
+_CSV_EMAIL_LOCAL_RE = re.compile(r"^'(?:,[ \t]*|[ \t]+)[A-Za-z0-9._%+-]+$")
+_AFTER_AT_EMAIL_RE = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9:/'?#])")
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NON_MAC_WORDS: frozenset[str] = frozenset({"tarmac", "sumac"})
 _QUOTED_HEADER_PREFIX_RE = re.compile(
@@ -139,8 +149,8 @@ _KNOWN_TOKEN_RE = re.compile(
     r"(?![A-Za-z0-9_-])"
 )
 _KV_KEY_PAT = (
-    r"(?>(?:[A-Za-z0-9_-]*?(?:serial|api[ \t_-]?key|token|password|passwd|secret"
-    r"|private[ \t_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
+    r"(?>(?:[A-Za-z0-9_-]*?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
+    r"|private[ \t\u00a0_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
 )
 _KV_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)(?P=kq)\s*[:=#]\s*"""
@@ -151,14 +161,6 @@ _KV_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _UQ_VAL_RE = re.compile(r"""[^\s,;)"'&}]+""")
-_NEXT_JSON_KEY_RE = re.compile(r"""^[ \t]*,[ \t]*"[^"\r\n]{1,64}"[ \t]*:""")
-_KV_AFTER_ESC_RE = re.compile(
-    r"""^(?:[ \t]*[,;&)}\]]|[ \t]+(?:(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])"""
-    r"""|[A-Za-z0-9_-]{1,64})[ \t]*[:=#])"""
-)
-_ONLY_CLOSERS_EOL_RE = re.compile(r"""^[ \t]*[}\])]*[ \t]*(?:$|[\r\n])""")
-_EDQ_NEXT_JSON_RE = re.compile(r"""^[ \t]*(?:,[ \t]*\\"(?![\\])|[}\]][ \t]*")""")
-_EDQ_CLOSERS_EOL_RE = re.compile(r"""^[ \t]*[}\])]*[ \t]*"?[ \t]*(?:$|[\r\n])""")
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
     {"n/a", "none", "<redacted>", "[redacted]", "redacted"}
 )
@@ -302,84 +304,6 @@ def _scrub_home_dir(text: str) -> str:
     return cleaned
 
 
-_OPEN_QUOTE_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n,;)}]\"'.!?")
-_QUOTED_NEXT_KEY_RE = re.compile(r"""^(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])[ \t]*[:=#]""")
-_BEFORE_KV_ASSIGN_RE = re.compile(
-    r"""(?:^|[\s,;&({\[])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])?[ \t]*[:=#][ \t]*$"""
-)
-
-
-def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int, q_tok: str) -> bool:
-    tail = text[quote_pos : quote_pos + 80]
-    if _QUOTED_NEXT_KEY_RE.match(tail):
-        return True
-    if after_pos >= len(text) or text[after_pos] in _OPEN_QUOTE_STOP_CHARS:
-        return False
-    if not _BEFORE_KV_ASSIGN_RE.search(text[max(0, quote_pos - 72) : quote_pos]):
-        return False
-    eol = text.find("\n", after_pos)
-    line_rest = text[after_pos:] if eol == -1 else text[after_pos:eol]
-    return q_tok in line_rest
-
-
-def _scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
-    i, n, bs, cand = start + 2, len(text), 0, -1
-    while i < n and text[i] not in ("\r", "\n"):
-        ch = text[i]
-        if ch == "\\":
-            bs += 1
-            i += 1
-            continue
-        if ch == '"':
-            if bs == 0:
-                return i, text[start + 2 : i], '\\"', '\\"'
-            if bs % 4 == 1:
-                if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1, '\\"'):
-                    return cand, text[start + 2 : max(start + 2, cand - 2)], '\\"', '\\"'
-                return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
-            if bs % 4 == 3:
-                tail = text[i + 1 : i + 96]
-                if _EDQ_NEXT_JSON_RE.match(tail):
-                    return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
-                if cand == -1 and (
-                    _KV_AFTER_ESC_RE.match(tail) or _EDQ_CLOSERS_EOL_RE.match(tail)
-                ):
-                    cand = i + 1
-        bs = 0
-        i += 1
-    use_cand = cand != -1 and bool(_EDQ_CLOSERS_EOL_RE.match(text[cand:]))
-    end_pos = cand if use_cand else i
-    inner_end = max(start + 2, end_pos - 2) if use_cand else end_pos
-    return end_pos, text[start + 2 : inner_end], '\\"', '\\"'
-
-
-def _scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
-    q = text[start]
-    i, n, bs, cand = start + 1, len(text), 0, -1
-    while i < n and text[i] not in ("\r", "\n"):
-        ch = text[i]
-        if ch == "\\":
-            bs += 1
-            i += 1
-            continue
-        if ch == q:
-            if bs % 2 == 0:
-                if cand != -1 and _is_opening_kv_quote(text, i, i + 1, q):
-                    return cand, text[start + 1 : max(start + 1, cand - 1)], q, q
-                return i + 1, text[start + 1 : i], q, q
-            tail = text[i + 1 : i + 96]
-            if q == '"' and _NEXT_JSON_KEY_RE.match(tail):
-                return i + 1, text[start + 1 : i], q, q
-            if cand == -1 and (_KV_AFTER_ESC_RE.match(tail) or _ONLY_CLOSERS_EOL_RE.match(tail)):
-                cand = i + 1
-        bs = 0
-        i += 1
-    use_cand = cand != -1 and bool(_ONLY_CLOSERS_EOL_RE.match(text[cand:]))
-    end_pos = cand if use_cand else i
-    inner_end = max(start + 1, end_pos - 1) if use_cand else end_pos
-    return end_pos, text[start + 1 : inner_end], q, q
-
-
 def _scrub_url_creds_repl(match: re.Match[str]) -> str:
     p, body = match.start(), match.group(2)
     if p > 0 and match.string[p - 1] == "'":
@@ -390,8 +314,8 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
                 return f"{match.group(1)}<redacted>@{before.rsplit('@', 1)[1]}{tail}@"
             after_at = match.string[match.end() : match.end() + 128]
             if (
-                tail[1:2] in (",", " ", "\t")
-                and (":" not in before or _HOST_PORT_RE.match(before))
+                _HOST_ONLY_OR_PORT_RE.match(before) is not None
+                and _CSV_EMAIL_LOCAL_RE.match(tail) is not None
                 and _AFTER_AT_EMAIL_RE.match(after_at) is not None
             ):
                 return match.group(0)
@@ -813,7 +737,7 @@ def _is_sensitive_key(key: str | None) -> bool:
     )
 
 
-_MAC_NUM_RE = re.compile(r"^(?:[a-z0-9_]*(?<!h)(?<!tar)(?<!su))?mac[0-9]{1,3}$")
+_MAC_NUM_RE = re.compile(r"^(?:[a-z0-9_]*(?<!h)(?<!tar)(?<!su))?mac[0-9]{1,3}(?:_[a-z0-9_]*)?$")
 
 
 def _key_to_str(key: object) -> str:

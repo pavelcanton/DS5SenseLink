@@ -51,18 +51,19 @@ _CUT_PATH_START_RE = re.compile(
 )
 _CUT_UNC_SLASH_RE = re.compile(r"^//([^/\r\n\s\"',;:|<>?*]+)/")
 _KV_KEY_WORD = (
-    r"(?:(?>(?:[A-Za-z0-9_-]*?(?:serial|api[ \t_-]?key|token|password|passwd|secret"
-    r"|private[ \t_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
+    r"(?:(?>(?:[A-Za-z0-9_-]*?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
+    r"|private[ \t\u00a0_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
     r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
 )
 _PROSE_COLON_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
 _MAC_KV_WORD = (
     r"(?>(?:[A-Za-z0-9_-]*?(?<![Hh])(?<!tar)(?<!su)mac"
-    r"(?:[\s_-]?addr(?:ess)?)?(?:[_-][A-Za-z0-9_-]++|[0-9]{1,3})?))"
+    r"(?:[ \t\u00a0_-]?addr(?:ess)?)?(?:[0-9]{1,3})?"
+    r"(?:[_-][A-Za-z0-9_-]++|(?-i:[A-Z][A-Za-z0-9_-]*+))?))"
 )
 _ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|{_MAC_KV_WORD})"
 _CUT_SECRET_START_RE = re.compile(
-    rf"^(?:[{{(\[]?(?:Bearer[ \t]"
+    rf"^(?:[{{(\[]?(?:Bearer[ \t\u00a0]"
     rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?\s*[:=]"
     rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?\s*[:=#])"
     r"|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,}"
@@ -72,20 +73,24 @@ _CUT_SECRET_START_RE = re.compile(
     re.IGNORECASE,
 )
 _CUT_URL_HEADER_BREAK_RE = re.compile(
-    rf"^[{{(\[]?(?:Bearer[ \t]"
-    rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?[ \t]*[:=]"
-    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?[ \t]*[:=#](?:[ \t]|[\"']|\\\"|[{{(\[]))",
+    rf"^[{{(\[]?(?:Bearer[ \t\u00a0]"
+    rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?[ \t\u00a0]*[:=]"
+    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?[ \t\u00a0]*[:=#]"
+    r"(?:[ \t\u00a0]|[\"']|\\\"|[{(\[]))",
     re.IGNORECASE,
 )
 _ACTIVE_KV_TIGHT_RE = re.compile(
-    rf"""^(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]*[^"',;)\s&}}]+$""", re.IGNORECASE
+    rf"""^(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t\u00a0]*[:=#][ \t\u00a0]*[^"',;)\s&}}]+$""",
+    re.IGNORECASE,
 )
 _ACTIVE_KV_BEFORE_VAL_RE = re.compile(
-    rf"""(?:^|[\s,;&({{\[|"'?</])(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]+$""",
+    rf"""(?:^|[\s,;&({{\[|"'?</])(?:\\?"|')?{_KV_KEY_WORD}"""
+    r"""(?:\\?"|')?[ \t\u00a0]*[:=#][ \t\u00a0]+$""",
     re.IGNORECASE,
 )
 _CUT_KV_COLON_END_RE = re.compile(
-    rf"""(?:^|[\s,;&({{\[|"'?</])(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]*$""",
+    rf"""(?:^|[\s,;&({{\[|"'?</])(?:\\?"|')?{_KV_KEY_WORD}"""
+    r"""(?:\\?"|')?[ \t\u00a0]*[:=#][ \t\u00a0]*$""",
     re.IGNORECASE,
 )
 _CUT_BEARER_END_RE = re.compile(r"(?<![A-Za-z0-9_])Bearer$", re.IGNORECASE)
@@ -306,6 +311,16 @@ def _cut_needs_left_space(
     )
 
 
+def _is_url_hdr_break(text: str, prev_ch: str) -> bool:
+    m = _CUT_URL_HEADER_BREAK_RE.match(text)
+    if m is None:
+        return False
+    if prev_ch in ("?", "&", "=", "#"):
+        matched = m.group(0)
+        return " " in matched or "\t" in matched or "\u00a0" in matched
+    return True
+
+
 def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
     if not tok:
         return True
@@ -313,12 +328,10 @@ def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
         return False
     if _URL_SCHEME_START_RE.match(tok) or tok.startswith(("/Users/", "/home/", "/mnt/")):
         return True
-    if prev_ch in ("?", "&", "=", "#"):
-        return _CUT_URL_HEADER_BREAK_RE.match(seg_with_ws) is not None and (
-            " " in seg_with_ws or "\t" in seg_with_ws
-        )
-    if _CUT_URL_HEADER_BREAK_RE.match(seg_with_ws):
+    if _is_url_hdr_break(seg_with_ws, prev_ch):
         return True
+    if prev_ch in ("?", "&", "=", "#"):
+        return False
     return _CUT_SECRET_START_RE.match(seg_with_ws) is not None
 
 
@@ -367,6 +380,15 @@ def _compute_break_lookahead(
     return has_at, has_sig, not_hdr, not_prose
 
 
+def _extract_rel_url_state(text: str) -> tuple[bool, bool]:
+    pre_q = text.split("?", 1)[0]
+    delim = max((pre_q.rfind(ch) for ch in "'\"([=:"), default=-1)
+    cand = text[delim + 1 :] if delim != -1 else text
+    if cand.startswith(("/", "?")):
+        return True, "?" in cand
+    return False, False
+
+
 def _update_url_state(
     seg: str, in_url: bool, in_userinfo: bool, in_rel_tok: bool, in_qf: bool, tail3: str
 ) -> tuple[bool, bool, bool, bool, str]:
@@ -378,19 +400,18 @@ def _update_url_state(
             post = after.rsplit("://", 1)[1]
             qf = "?" in post or "#" in post
             return True, not any(c in post for c in "/?#@"), False, qf, after[-3:]
-        trimmed = after.lstrip("'\"([=")
-        rel_tok = trimmed.startswith(("/", "?"))
-        return False, False, rel_tok, (rel_tok and "?" in trimmed), after[-3:]
+        rel_tok, rel_qf = _extract_rel_url_state(after)
+        return False, False, rel_tok, rel_qf, after[-3:]
     joined = tail3 + seg
     s_idx = joined.rfind("://")
     if s_idx != -1:
         post = joined[s_idx + 3 :]
         qf = "?" in post or "#" in post
         return True, not any(c in post for c in "/?#@"), False, qf, joined[-3:]
-    if not in_url and not in_rel_tok and not tail3:
-        trimmed = seg.lstrip("'\"([=")
-        if trimmed.startswith(("/", "?")):
-            return False, False, True, ("?" in trimmed), joined[-3:]
+    if not in_url and not in_rel_tok:
+        rel_tok, rel_qf = _extract_rel_url_state(joined)
+        if rel_tok:
+            return False, False, True, rel_qf, joined[-3:]
     if in_url:
         if in_userinfo and any(c in seg for c in "/?#@"):
             in_userinfo = False
@@ -461,10 +482,10 @@ def _collapse_obf_with_cuts(text: str, *, url_mode: bool = False) -> tuple[str, 
 
 
 def _tok_is_bearer_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
-    if tok_start <= min_left or s[tok_start - 1] not in (" ", "\t"):
+    if tok_start <= min_left or s[tok_start - 1] not in (" ", "\t", "\u00a0"):
         return False
     j = tok_start - 1
-    while j >= min_left and s[j] in (" ", "\t"):
+    while j >= min_left and s[j] in (" ", "\t", "\u00a0"):
         j -= 1
     if j < min_left + 5:
         return False
@@ -472,7 +493,7 @@ def _tok_is_bearer_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
 
 
 def _tok_is_spaced_kv_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
-    if tok_start <= min_left or s[tok_start - 1] not in (" ", "\t"):
+    if tok_start <= min_left or s[tok_start - 1] not in (" ", "\t", "\u00a0"):
         return False
     if tok_start < len(s) and s[tok_start] in ('"', "'"):
         return False
@@ -498,11 +519,18 @@ def _compute_cut_userinfo_at_ahead(s: str, cuts: list[int]) -> list[bool]:
     return res
 
 
-def _is_kv_seg_start(s: str, seg_start: int, c: int) -> bool:
+def _is_kv_seg_start(s: str, seg_start: int, c: int, min_left: int = 0) -> bool:
     head = s[seg_start : min(c, seg_start + 96)]
-    if head.isalnum():
-        return False
-    return _ACTIVE_KV_TIGHT_RE.match(head) is not None
+    if not head.isalnum() and _ACTIVE_KV_TIGHT_RE.match(head) is not None:
+        return True
+    if seg_start > min_left and s[seg_start - 1] in (" ", "\t", "\u00a0"):
+        j = seg_start - 2
+        lim = max(min_left, seg_start - 16)
+        while j >= lim and (s[j].isalnum() or s[j] in ("_", "-")):
+            j -= 1
+        wide = s[j + 1 : min(c, j + 97)]
+        return not wide.isalnum() and _ACTIVE_KV_TIGHT_RE.match(wide) is not None
+    return False
 
 
 def _should_split_cut(
@@ -545,7 +573,7 @@ def _advance_tok_scan(
     n_s = len(s)
     while scan_i < target:
         ch = s[scan_i]
-        if ch in (" ", "\t", "\r", "\n"):
+        if ch in (" ", "\t", "\r", "\n", "\u00a0"):
             tok_start = scan_i + 1
             seg_start = tok_start
             has_scheme, in_ui = False, False
@@ -613,14 +641,11 @@ def prepare_url_obf_text(text: str) -> str:
         if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
             continue
         right = collapsed[c : c + 64]
-        url_hdr_break = _CUT_URL_HEADER_BREAK_RE.match(right) is not None and not (
-            prev_ch in ("?", "&", "=", "#") and " " not in right and "\t" not in right
-        )
         is_breakout = not right.isalnum() and bool(
             _KNOWN_SCHEME_PREFIX_RE.match(right)
             or (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
             or _right_scheme_glued(collapsed, c, prev_ch, right, pos)
-            or url_hdr_break
+            or _is_url_hdr_break(right, prev_ch)
             or _CUT_PATH_START_RE.match(right)
             or _right_unc_slash_glued(collapsed, c, prev_ch, right, pos)
         )
@@ -661,7 +686,7 @@ def strip_ansi_and_ctrl(
         tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv = state
         in_ui_prot = has_scheme and in_ui and ui_at[idx]
         in_sec = bearer_ok or spaced_kv or (
-            not in_ui and _is_kv_seg_start(collapsed, seg_start, c)
+            not in_ui and _is_kv_seg_start(collapsed, seg_start, c, pos)
         )
         if _should_split_cut(
             collapsed,
@@ -748,4 +773,98 @@ def scan_balanced_container(text: str, start: int, *, escaped_dq: bool) -> tuple
     )
 
 
-__all__ = ["prepare_url_obf_text", "scan_balanced_container", "strip_ansi_and_ctrl"]
+_OPEN_QUOTE_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n,;)}]\"'.!?")
+_QUOTED_NEXT_KEY_RE = re.compile(r"""^(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])[ \t]*[:=#]""")
+_BEFORE_KV_ASSIGN_RE = re.compile(
+    r"""(?:^|[\s,;&({\[])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])?[ \t]*[:=#][ \t]*$"""
+)
+_NEXT_JSON_KEY_RE = re.compile(r"""^[ \t]*,[ \t]*"[^"\r\n]{1,64}"[ \t]*:""")
+_KV_AFTER_ESC_RE = re.compile(
+    r"""^(?:[ \t]*[,;&)}\]]|[ \t]+(?:(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])"""
+    r"""|[A-Za-z0-9_-]{1,64})[ \t]*[:=#])"""
+)
+_ONLY_CLOSERS_EOL_RE = re.compile(r"""^[ \t]*[}\])]*[ \t]*(?:$|[\r\n])""")
+_EDQ_NEXT_JSON_RE = re.compile(r"""^[ \t]*(?:,[ \t]*\\"(?![\\])|[}\]][ \t]*")""")
+_EDQ_CLOSERS_EOL_RE = re.compile(r"""^[ \t]*[}\])]*[ \t]*"?[ \t]*(?:$|[\r\n])""")
+
+
+def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int, q_tok: str) -> bool:
+    tail = text[quote_pos : quote_pos + 80]
+    if _QUOTED_NEXT_KEY_RE.match(tail):
+        return True
+    if after_pos >= len(text) or text[after_pos] in _OPEN_QUOTE_STOP_CHARS:
+        return False
+    if not _BEFORE_KV_ASSIGN_RE.search(text[max(0, quote_pos - 72) : quote_pos]):
+        return False
+    eol = text.find("\n", after_pos)
+    line_rest = text[after_pos:] if eol == -1 else text[after_pos:eol]
+    return q_tok in line_rest
+
+
+def scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
+    """Scan escaped-double-quoted JSON string values with trailing-backslash recovery."""
+    i, n, bs, cand = start + 2, len(text), 0, -1
+    while i < n and text[i] not in ("\r", "\n"):
+        ch = text[i]
+        if ch == "\\":
+            bs += 1
+            i += 1
+            continue
+        if ch == '"':
+            if bs == 0:
+                return i, text[start + 2 : i], '\\"', '\\"'
+            if bs % 4 == 1:
+                if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1, '\\"'):
+                    return cand, text[start + 2 : max(start + 2, cand - 2)], '\\"', '\\"'
+                return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
+            if bs % 4 == 3:
+                tail = text[i + 1 : i + 96]
+                if _EDQ_NEXT_JSON_RE.match(tail):
+                    return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
+                if cand == -1 and (
+                    _KV_AFTER_ESC_RE.match(tail) or _EDQ_CLOSERS_EOL_RE.match(tail)
+                ):
+                    cand = i + 1
+        bs = 0
+        i += 1
+    use_cand = cand != -1 and bool(_EDQ_CLOSERS_EOL_RE.match(text[cand:]))
+    end_pos = cand if use_cand else i
+    inner_end = max(start + 2, end_pos - 2) if use_cand else end_pos
+    return end_pos, text[start + 2 : inner_end], '\\"', '\\"'
+
+
+def scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
+    """Scan single- or double-quoted KV/header values with trailing-backslash recovery."""
+    q = text[start]
+    i, n, bs, cand = start + 1, len(text), 0, -1
+    while i < n and text[i] not in ("\r", "\n"):
+        ch = text[i]
+        if ch == "\\":
+            bs += 1
+            i += 1
+            continue
+        if ch == q:
+            if bs % 2 == 0:
+                if cand != -1 and _is_opening_kv_quote(text, i, i + 1, q):
+                    return cand, text[start + 1 : max(start + 1, cand - 1)], q, q
+                return i + 1, text[start + 1 : i], q, q
+            tail = text[i + 1 : i + 96]
+            if q == '"' and _NEXT_JSON_KEY_RE.match(tail):
+                return i + 1, text[start + 1 : i], q, q
+            if cand == -1 and (_KV_AFTER_ESC_RE.match(tail) or _ONLY_CLOSERS_EOL_RE.match(tail)):
+                cand = i + 1
+        bs = 0
+        i += 1
+    use_cand = cand != -1 and bool(_ONLY_CLOSERS_EOL_RE.match(text[cand:]))
+    end_pos = cand if use_cand else i
+    inner_end = max(start + 1, end_pos - 1) if use_cand else end_pos
+    return end_pos, text[start + 1 : inner_end], q, q
+
+
+__all__ = [
+    "prepare_url_obf_text",
+    "scan_balanced_container",
+    "scan_edq_val",
+    "scan_quoted_val",
+    "strip_ansi_and_ctrl",
+]
