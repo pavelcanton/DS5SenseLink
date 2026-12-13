@@ -9,7 +9,6 @@ import errno
 import functools
 import importlib
 import logging
-import math
 import socket
 import sys
 import threading
@@ -21,7 +20,17 @@ from typing import Any, Literal
 import dualsense_bridge.telemetry.models as _tm
 import dualsense_bridge.telemetry.parsers as _tp
 from dualsense_bridge.protocol.reports import OutputCommand
-from dualsense_bridge.telemetry.models import TelemetryFrame, TelemetrySource
+from dualsense_bridge.telemetry.models import (
+    FORBIDDEN_TELEMETRY_PORT,
+    TelemetryFrame,
+    TelemetrySource,
+    _coerce_udp_bytes,
+    _validate_finite_real,
+    _validate_poll_hz,
+    _validate_shm_name_and_size,
+    _validate_sim_flags,
+    _validate_udp_ports,
+)
 
 VALID_TELEMETRY_SOURCES = _tm.VALID_TELEMETRY_SOURCES
 clamp_unit, finite_float, map_telemetry_to_output = (
@@ -34,14 +43,14 @@ parse_ac_evo_physics, parse_ac_physics = _tp.parse_ac_evo_physics, _tp.parse_ac_
 parse_beamng_outgauge, parse_codemasters_udp = _tp.parse_beamng_outgauge, _tp.parse_codemasters_udp
 parse_forza_packet, parse_scs_telemetry = _tp.parse_forza_packet, _tp.parse_scs_telemetry
 
-DEFAULT_FORZA_PORT, DEFAULT_F1_PORT, FORBIDDEN_TELEMETRY_PORT = 5300, 20777, 3240
+DEFAULT_FORZA_PORT, DEFAULT_F1_PORT = 5300, 20777
 DEFAULT_BEAMNG_PORT, DEFAULT_CODEMASTERS_PORT, MAX_UDP_DRAIN_PER_TICK = 4444, 20778, 64
 AC_SHM_NAME, AC_GRAPHICS_SHM_NAME = r"Local\acpmf_physics", r"Local\acpmf_graphics"
 AC_EVO_SHM_NAME, SCS_SHM_NAME = r"Local\acevo_pmf_physics", r"Local\SCSTelemetry"
 AC_GRAPHICS_MIN_LEN, AC_STATUS_LIVE = 8, 2
 _FILE_MAP_READ, _ABSENT_SHM_PROBE_INTERVAL_S = 0x0004, 0.5
-_MAX_WIN32_SHM_SIZE, _MAX_UDP_DRAIN_CAP = 16 * 1024 * 1024, 1024
-_MIN_POLL_HZ, _MAX_POLL_HZ, _DEFAULT_SHM_STALE_TIMEOUT_S = 10.0, 240.0, 2.0
+_MAX_WIN32_SHM_SIZE, _MAX_UDP_DRAIN_CAP = _tm._MAX_WIN32_SHM_SIZE, 1024
+_MIN_POLL_HZ, _MAX_POLL_HZ, _DEFAULT_SHM_STALE_TIMEOUT_S = _tm._MIN_POLL_HZ, _tm._MAX_POLL_HZ, 2.0
 _INVALID_HANDLE_VALUE, _LOAD_LIBRARY_SEARCH_SYSTEM32 = ctypes.c_void_p(-1).value, 0x00000800
 _ORIG_STRING_AT, _SHM_UNCHANGED = ctypes.string_at, object()
 _WSAEMSGSIZE_ERRNOS = frozenset(
@@ -62,59 +71,6 @@ def _is_valid_win32_ptr(val: int) -> bool:
 def _coerce_win32_ptr(raw: Any) -> int:
     ptr = int(raw or 0)
     return ptr if _is_valid_win32_ptr(ptr) else 0
-
-def _validate_shm_name_and_size(name: Any, size: Any) -> None:
-    if not isinstance(name, str) or not name or "\x00" in name:
-        raise ValueError("SHM name must be a non-empty string without NUL bytes")
-    if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= _MAX_WIN32_SHM_SIZE:
-        raise ValueError(f"SHM size must be an int in [1, {_MAX_WIN32_SHM_SIZE}]")
-
-def _validate_finite_real(value: Any, label: str, *, non_negative: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a finite real number")
-    try:
-        fval = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{label} overflows float range") from exc
-    if not math.isfinite(fval) or (non_negative and fval < 0.0):
-        raise ValueError(f"{label} must be finite{' and >= 0.0' if non_negative else ''}")
-    return 0.0 if fval == 0.0 else fval
-
-def _validate_poll_hz(poll_hz: Any) -> float:
-    if (hz := _validate_finite_real(poll_hz, "poll_hz")) <= 0.0:
-        raise ValueError("poll_hz must be > 0.0")
-    return max(_MIN_POLL_HZ, min(_MAX_POLL_HZ, hz))
-
-def _validate_udp_ports(ports: dict[str, int]) -> dict[str, int]:
-    seen: set[int] = set()
-    for name, port in ports.items():
-        if isinstance(port, bool) or not isinstance(port, int) or port < -1 or port > 65535:
-            raise ValueError(f"Invalid UDP port for {name}: {port!r}")
-        if port == FORBIDDEN_TELEMETRY_PORT:
-            raise ValueError(f"Port {FORBIDDEN_TELEMETRY_PORT} is forbidden (RuDesktop)")
-        if port > 0:
-            if port in seen:
-                raise ValueError(f"Duplicate active UDP port {port} for {name}")
-            seen.add(port)
-    return ports
-
-def _coerce_udp_bytes(data: Any) -> bytes:
-    if isinstance(data, (bytes, bytearray, memoryview)):
-        return data if isinstance(data, bytes) else bytes(data)
-    raise TypeError(f"UDP payload must be bytes-like, got {type(data).__name__}")
-
-def _validate_sim_flags(
-    source: Any, is_race_on: Any, abs_active: Any, tc_active: Any, handbrake: Any, gear: Any
-) -> tuple[TelemetrySource, bool, bool, bool, bool, int]:
-    if not isinstance(source, str) or source not in VALID_TELEMETRY_SOURCES:
-        raise ValueError(f"Unknown telemetry source: {source!r}")
-    for val, nm in ((is_race_on, "is_race_on"), (abs_active, "abs_active"),
-                    (tc_active, "tc_active"), (handbrake, "handbrake")):
-        if not isinstance(val, bool):
-            raise ValueError(f"{nm} must be a bool")
-    if isinstance(gear, bool) or not isinstance(gear, int):
-        raise ValueError("gear must be an int")
-    return source, is_race_on, abs_active, tc_active, handbrake, max(-1, min(18, gear))  # type: ignore[return-value]
 
 @functools.lru_cache(maxsize=1)
 def _get_kernel32_shm() -> Any:
@@ -156,13 +112,19 @@ def _scoped_winmm_timer_period(period_ms: int = 1) -> Iterator[bool]:
         yield False
         return
     if _get_winmm_timer is _ORIG_GET_WINMM_TIMER and period_ms == 1:
-        tmod = _resolve_win32_timer_mod()
-        acquired_1ms = bool(tmod.acquire_high_res_timer_1ms())
+        tmod: Any = None
+        acquired_1ms = False
         try:
+            try:
+                tmod = _resolve_win32_timer_mod()
+                acquired_1ms = bool(tmod.acquire_high_res_timer_1ms())
+            except Exception as exc:
+                logger.debug("winmm 1ms timer setup skipped: %s", exc)
             yield acquired_1ms
         finally:
-            if acquired_1ms:
-                tmod.release_high_res_timer_1ms()
+            if acquired_1ms and tmod is not None:
+                with contextlib.suppress(Exception):
+                    tmod.release_high_res_timer_1ms()
         return
     winmm: Any = None
     acquired = False
@@ -488,6 +450,7 @@ class TelemetryManager:
         self._lifecycle_loop: asyncio.AbstractEventLoop | None = None
         self._lifecycle_gen, self._running = 0, False
         self._state_lock, self._socket_op_lock = threading.Lock(), threading.Lock()
+        self._poll_lock = threading.Lock()
         self._task: asyncio.Task[None] | None = None
         self._task_done_event: threading.Event | None = None
         self._last_frame: TelemetryFrame | None = None
@@ -541,7 +504,7 @@ class TelemetryManager:
         self._f1_assembler.reset()
     def _cleanup_resources(self, *, expected_gen: int | None = None) -> None:
         with self._socket_op_lock:
-            with self._state_lock:
+            with self._poll_lock, self._state_lock:
                 if expected_gen is not None and self._lifecycle_gen != expected_gen:
                     return
                 self._task = self._task_done_event = self._active_sources = None
@@ -550,11 +513,12 @@ class TelemetryManager:
                 self._bound_ports.clear()
                 self._reset_polling_state()
             self._close_sock_map(socks)
-            with self._state_lock:
-                close_shm = expected_gen is None or self._lifecycle_gen == expected_gen
-            if close_shm:
-                for view in self._shm_views.values():
-                    view.close()
+            with self._poll_lock:
+                with self._state_lock:
+                    close_shm = expected_gen is None or self._lifecycle_gen == expected_gen
+                if close_shm:
+                    for view in self._shm_views.values():
+                        view.close()
     @staticmethod
     def _validate_sources(sources: frozenset[str] | None) -> frozenset[str] | None:
         if sources is None:
@@ -603,7 +567,12 @@ class TelemetryManager:
                 else self._poll_loop(1.0 / effective_hz)
             )
             task = asyncio.create_task(coro)
-            task.add_done_callback(lambda _t: done_evt.set())
+            def _on_poll_done(_t: asyncio.Task[None]) -> None:
+                try:
+                    self._cleanup_resources(expected_gen=my_gen)
+                finally:
+                    done_evt.set()
+            task.add_done_callback(_on_poll_done)
             with self._state_lock:
                 if self._lifecycle_gen == my_gen:
                     self._task = task
@@ -734,11 +703,14 @@ class TelemetryManager:
             with _scoped_winmm_timer_period(1):
                 await self._run_poll_ticks(interval_s, eff_gen)
         finally:
-            with self._state_lock:
-                if current is not None and self._task is current:
-                    self._running = False
-            if eff_evt is not None:
-                eff_evt.set()
+            try:
+                self._cleanup_resources(expected_gen=eff_gen)
+            finally:
+                with self._state_lock:
+                    if current is not None and self._task is current:
+                        self._running = False
+                if eff_evt is not None:
+                    eff_evt.set()
     def _dispatch_frame(self, frame: TelemetryFrame) -> OutputCommand:
         now_ts = round(time.time(), 3)
         with self._state_lock:
@@ -755,19 +727,26 @@ class TelemetryManager:
         self, source: Literal["forza", "f1", "beamng", "codemasters"], data: bytes
     ) -> TelemetryFrame | None:
         """Parse and dispatch a single raw UDP telemetry payload."""
-        parser = self._f1_assembler.ingest if source == "f1" else _UDP_PARSERS.get(source)
-        if parser is None:
-            raise ValueError(f"Unknown UDP telemetry source: {source!r}")
-        if (frame := parser(_coerce_udp_bytes(data))) is not None:
+        raw = _coerce_udp_bytes(data)
+        if source == "f1":
+            with self._poll_lock:
+                frame = self._f1_assembler.ingest(raw)
+        else:
+            parser = _UDP_PARSERS.get(source)
+            if parser is None:
+                raise ValueError(f"Unknown UDP telemetry source: {source!r}")
+            frame = parser(raw)
+        if frame is not None:
             self._dispatch_frame(frame)
         return frame
     def _parse_udp_batch(self, name: str, packets: list[bytes]) -> TelemetryFrame | None:
         if name == "f1":
-            f1_latest: TelemetryFrame | None = None
-            for pkt in packets:
-                if (f := self._f1_assembler.ingest(_coerce_udp_bytes(pkt))) is not None:
-                    f1_latest = f
-            return f1_latest
+            with self._poll_lock:
+                f1_latest: TelemetryFrame | None = None
+                for pkt in packets:
+                    if (f := self._f1_assembler.ingest(_coerce_udp_bytes(pkt))) is not None:
+                        f1_latest = f
+                return f1_latest
         if (parser := _UDP_PARSERS.get(name)) is None:
             raise ValueError(f"Unknown UDP telemetry source: {name!r}")
         return next((f for pkt in reversed(packets) if (f := parser(_coerce_udp_bytes(pkt)))), None)
@@ -775,8 +754,11 @@ class TelemetryManager:
         if (frame := self._parse_udp_batch(name, packets)) is not None:
             self._dispatch_frame(frame)
         return frame
-    def _has_active_shm(self) -> bool:
+    def _has_active_shm_locked(self) -> bool:
         return bool(self._last_shm_advance_ts)
+    def _has_active_shm(self) -> bool:
+        with self._poll_lock:
+            return bool(self._last_shm_advance_ts)
     def _is_shm_stale(self, src: str) -> bool:
         last_ts = self._last_shm_advance_ts.get(src)
         return last_ts is not None and (time.monotonic() - last_ts) >= self._shm_stale_timeout_s
@@ -939,23 +921,24 @@ class TelemetryManager:
             self._last_shm_advance_ts["scs"] = time.monotonic()
         return frame
     def _poll_shared_memory(self, *, udp_live: bool = False) -> TelemetryFrame | None:
-        with self._state_lock:
-            allowed = self._active_sources
-        cands: list[TelemetryFrame] = []
-        poll_ac = self._poll_ac_source
-        pollers: tuple[tuple[str, Callable[[], TelemetryFrame | None]], ...] = (
-            ("ac_acc", lambda: poll_ac("ac_acc", AC_SHM_NAME, parse_ac_physics)),
-            ("ac_evo", lambda: poll_ac("ac_evo", AC_EVO_SHM_NAME, parse_ac_evo_physics)),
-            ("scs", self._poll_scs_shm),
-        )
-        for src, fn in pollers:
-            if (allowed is None or src in allowed) and (f := fn()) is not None:
-                cands.append(f)
-        live = next((f for f in cands if f.is_race_on), None)
-        chosen = live or (
-            None if (udp_live or self._has_active_shm())
-            else next((f for f in cands if not f.is_race_on), None)
-        )
+        with self._poll_lock:
+            with self._state_lock:
+                allowed = self._active_sources
+            cands: list[TelemetryFrame] = []
+            poll_ac = self._poll_ac_source
+            pollers: tuple[tuple[str, Callable[[], TelemetryFrame | None]], ...] = (
+                ("ac_acc", lambda: poll_ac("ac_acc", AC_SHM_NAME, parse_ac_physics)),
+                ("ac_evo", lambda: poll_ac("ac_evo", AC_EVO_SHM_NAME, parse_ac_evo_physics)),
+                ("scs", self._poll_scs_shm),
+            )
+            for src, fn in pollers:
+                if (allowed is None or src in allowed) and (f := fn()) is not None:
+                    cands.append(f)
+            live = next((f for f in cands if f.is_race_on), None)
+            chosen = live or (
+                None if (udp_live or self._has_active_shm_locked())
+                else next((f for f in cands if not f.is_race_on), None)
+            )
         if chosen is not None:
             self._dispatch_frame(chosen)
         return chosen

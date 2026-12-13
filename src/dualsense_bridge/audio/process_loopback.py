@@ -15,7 +15,11 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from dualsense_bridge.audio import wasapi_com as _wc
-from dualsense_bridge.audio._com_primitives import _AUDIO_CTRL_RE
+from dualsense_bridge.audio._com_primitives import (
+    _AUDIO_CTRL_RE,
+    _claim_same_thread_co_init_locked,
+    _drain_wasapi_io_locked,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -437,6 +441,9 @@ class Win32ProcessLoopbackCapture:
         self._client, self._capture, self._event, self._co_init = _NONE_I, _NONE_I, _NONE_I, False
         self._co_init_tid: int | None = None
         self._io_cond = threading.Condition(threading.Lock())
+        self._open_lock = threading.Lock()
+        self._lifecycle_gen: int = 0
+        self._active_handler: ComActivationCompletionHandler | None = None
         self._closing: bool = False
         self._io_inflight: int = 0
 
@@ -465,13 +472,20 @@ class Win32ProcessLoopbackCapture:
     def _release_ptr(self, ptr: int | None) -> None:
         _release_com_ptr(ptr, self._releaser, self._custom_vtable, self._vtable_resolver)
 
+    def _resolve_capture_vtable(self, cap: int) -> tuple[Any, Any, Any]:
+        res = self._vtable_resolver
+        return (
+            res(cap, 5, _LONG, _P_UINT),
+            res(cap, 3, _LONG, _P_VOIDP, _P_UINT, _P_DWORD, _P_U64, _P_U64),
+            res(cap, 4, _LONG, _UINT),
+        )
+
     def _bind_capture_vtable(self) -> None:
         if not self._capture:
             return
-        res, cap = self._vtable_resolver, self._capture
-        self._fn_get_next = res(cap, 5, _LONG, _P_UINT)
-        self._fn_get_buf = res(cap, 3, _LONG, _P_VOIDP, _P_UINT, _P_DWORD, _P_U64, _P_U64)
-        self._fn_rel_buf = res(cap, 4, _LONG, _UINT)
+        self._fn_get_next, self._fn_get_buf, self._fn_rel_buf = self._resolve_capture_vtable(
+            self._capture
+        )
 
     def _cleanup_activation(
         self,
@@ -490,14 +504,27 @@ class Win32ProcessLoopbackCapture:
                 finally:
                     handler.release()
 
-    def _activate_loopback_client(self, mmdevapi: Any) -> int:
-        p = AudioClientProcessLoopbackParams(
-        self._target_pid,
-        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
-        if self._include_tree
-        else PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-    )
-        act = AudioClientActivationParams(AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, p)
+    def _qi_audio_client(self, activated_unk: int) -> int:
+        client_ptr = _VOIDP(0)
+        qi = self._vtable_resolver(activated_unk, 0, _LONG, _P_GUID, _P_VOIDP)
+        hr_qi = int(qi(activated_unk, _byref(_wc.IID_IAUDIO_CLIENT), _byref(client_ptr)))
+        if _hr_failed(hr_qi) or not client_ptr.value:
+            self._release_ptr(int(client_ptr.value) if client_ptr.value else None)
+            _wc._raise_wasapi_hr("IUnknown::QueryInterface(IAudioClient)", hr_qi)
+        return int(client_ptr.value)
+
+    def _activate_loopback_client(
+        self, mmdevapi: Any, *, expected_gen: int | None = None
+    ) -> int:
+        lb_mode = (
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+            if self._include_tree
+            else PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+        )
+        act = AudioClientActivationParams(
+            AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            AudioClientProcessLoopbackParams(self._target_pid, lb_mode),
+        )
         pv = BlobPropVariant(VT_BLOB, 0, 0, 0, ctypes.sizeof(act), ctypes.addressof(act))
         vr = self._vtable_resolver if self._custom_vtable else None
         handler = ComActivationCompletionHandler(
@@ -505,6 +532,12 @@ class Win32ProcessLoopbackCapture:
         )
         op_ptr, activated_unk = _VOIDP(0), None
         try:
+            with self._io_cond:
+                if self._closing or (
+                    expected_gen is not None and self._lifecycle_gen != expected_gen
+                ):
+                    raise OSError("Process loopback open aborted by concurrent close()")
+                self._active_handler = handler
             hr_a = int(mmdevapi.ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, _byref(_wc.IID_IAUDIO_CLIENT),
                 _byref(pv), handler.com_ptr, _byref(op_ptr),
@@ -519,57 +552,106 @@ class Win32ProcessLoopbackCapture:
             )
             if _hr_failed(act_hr) or not activated_unk:
                 _wc._raise_wasapi_hr("ActivateAsync", act_hr)
-            client_ptr = _VOIDP(0)
-            qi = self._vtable_resolver(activated_unk, 0, _LONG, _P_GUID, _P_VOIDP)
-            hr_qi = int(qi(activated_unk, _byref(_wc.IID_IAUDIO_CLIENT), _byref(client_ptr)))
-            if _hr_failed(hr_qi) or not client_ptr.value:
-                self._release_ptr(int(client_ptr.value) if client_ptr.value else None)
-                _wc._raise_wasapi_hr("IUnknown::QueryInterface(IAudioClient)", hr_qi)
-            return int(client_ptr.value)
+            return self._qi_audio_client(activated_unk)
         finally:
+            with self._io_cond:
+                if self._active_handler is handler:
+                    self._active_handler = None
             self._cleanup_activation(
                 handler, activated_unk, int(op_ptr.value) if op_ptr.value else None
             )
 
-    def _configure_audio_client(self, c: int) -> None:
+    def _configure_audio_client(
+        self, c: int, k32: Any = None
+    ) -> tuple[int, int, tuple[Any, Any, Any]]:
+        eff_k32 = self._k32 if k32 is None else k32
         fmt, res = _wc.build_capture_float32_format(48_000, 2), self._vtable_resolver
         init_fn = res(c, 3, _LONG, _INT, _DWORD, _I64, _I64, _VOIDP, _VOIDP)
         _check_hr("IAudioClient::Initialize", int(init_fn(
             c, _wc.AUDCLNT_SHAREMODE_SHARED, _wc.WASAPI_LOOPBACK_CAPTURE_FLAGS,
             200_000, 0, _byref(fmt), None,
         )))
-        evt = self._k32.CreateEventW(None, False, False, None)
-        self._event = int(evt) if evt else None
-        if not self._event:
+        evt_val = eff_k32.CreateEventW(None, False, False, None)
+        evt = int(evt_val) if evt_val else None
+        if not evt:
             raise OSError("Failed to create process loopback capture event handle")
-        _check_hr("SetEventHandle", int(res(c, 13, _LONG, _VOIDP)(c, self._event)))
-        cap_ptr = _VOIDP(0)
-        hr_svc = int(res(c, 14, _LONG, _P_GUID, _P_VOIDP)(
-            c, _byref(_wc.IID_IAUDIO_CAPTURE_CLIENT), _byref(cap_ptr)
-        ))
-        if _hr_failed(hr_svc) or not cap_ptr.value:
-            self._release_ptr(int(cap_ptr.value) if cap_ptr.value else None)
-            _wc._raise_wasapi_hr("IAudioClient::GetService", hr_svc)
-        self._capture = int(cap_ptr.value)
-        self._bind_capture_vtable()
-        _check_hr("Loopback Start", int(res(c, 10, _LONG)(c)))
+        capture: int | None = None
+        try:
+            _check_hr("SetEventHandle", int(res(c, 13, _LONG, _VOIDP)(c, evt)))
+            cap_ptr = _VOIDP(0)
+            hr_svc = int(res(c, 14, _LONG, _P_GUID, _P_VOIDP)(
+                c, _byref(_wc.IID_IAUDIO_CAPTURE_CLIENT), _byref(cap_ptr)
+            ))
+            if _hr_failed(hr_svc) or not cap_ptr.value:
+                self._release_ptr(int(cap_ptr.value) if cap_ptr.value else None)
+                _wc._raise_wasapi_hr("IAudioClient::GetService", hr_svc)
+            capture = int(cap_ptr.value)
+            fns = self._resolve_capture_vtable(capture)
+            _check_hr("Loopback Start", int(res(c, 10, _LONG)(c)))
+            return evt, capture, fns
+        except BaseException:
+            try:
+                self._release_ptr(capture)
+            finally:
+                eff_k32.CloseHandle(evt)
+            raise
+
+    def _finalize_open_abort(
+        self, client: int | None, capture: int | None, evt: int | None,
+        k32: Any, ole32: Any, co_init: bool, co_tid: int | None, *, started: bool,
+    ) -> None:
+        try:
+            self._stop_and_release_com(client, capture, stop_client=started)
+        finally:
+            try:
+                if evt and k32:
+                    k32.CloseHandle(evt)
+            finally:
+                if co_init and ole32:
+                    _wc._co_uninit_if_same_thread(ole32, co_tid, "Process loopback")
 
     def open(self) -> None:
         """Activate and start Win11 per-process WASAPI loopback capture."""
-        self.close()
-        if not is_process_loopback_supported(self._os_build, platform=self._platform):
-            raise ProcessLoopbackUnsupportedError(f"Need Win build >= {MIN_PROCESS_LOOPBACK_BUILD}")
-        with self._io_cond:
-            self._closing = False
-        self._ole32, self._k32, mm = self._ole32_loader(), self._k32_loader(), self._mm_loader()
-        self._co_init = _wc._co_init_mta(self._ole32)
-        self._co_init_tid = threading.get_ident() if self._co_init else None
-        try:
-            self._client = self._activate_loopback_client(mm)
-            self._configure_audio_client(self._client)
-        except BaseException:
+        with self._open_lock:
             self.close()
-            raise
+            if not is_process_loopback_supported(self._os_build, platform=self._platform):
+                raise ProcessLoopbackUnsupportedError(
+                    f"Need Win build >= {MIN_PROCESS_LOOPBACK_BUILD}"
+                )
+            with self._io_cond:
+                self._lifecycle_gen += 1
+                my_gen = self._lifecycle_gen
+                self._closing = False
+            ole32, k32, mm = self._ole32_loader(), self._k32_loader(), self._mm_loader()
+            co_init, co_tid = False, None
+            client = capture = evt = None
+            started = False
+            try:
+                co_init = _wc._co_init_mta(ole32)
+                co_tid = threading.get_ident() if co_init else None
+                client = self._activate_loopback_client(mm, expected_gen=my_gen)
+                with self._io_cond:
+                    if self._closing or self._lifecycle_gen != my_gen:
+                        raise OSError("Process loopback open aborted by concurrent close()")
+                evt, capture, fns = self._configure_audio_client(client, k32)
+                started = True
+                with self._io_cond:
+                    aborted = self._closing or self._lifecycle_gen != my_gen
+                    if not aborted:
+                        c_p, cap_p, e_p = client, capture, evt
+                        client = capture = evt = None
+                        self._ole32, self._k32 = ole32, k32
+                        self._client, self._capture, self._event = c_p, cap_p, e_p
+                        self._fn_get_next, self._fn_get_buf, self._fn_rel_buf = fns
+                        self._co_init, self._co_init_tid = co_init, co_tid
+                        co_init = False
+                if aborted:
+                    raise OSError("Process loopback open aborted by concurrent close()")
+            except BaseException:
+                self._finalize_open_abort(
+                    client, capture, evt, k32, ole32, co_init, co_tid, started=started
+                )
+                raise
 
     def _drain_packet(self, get_buf: Any, rel_buf: Any, out: _StereoFrames) -> bool:
         return _wc._drain_capture_packet(
@@ -606,12 +688,14 @@ class Win32ProcessLoopbackCapture:
         finally:
             with self._io_cond:
                 self._io_inflight -= 1
-                if self._io_inflight == 0:
+                if self._io_inflight == 0 or self._closing:
                     self._io_cond.notify_all()
 
-    def _stop_and_release_com(self, client: int | None, capture: int | None) -> None:
+    def _stop_and_release_com(
+        self, client: int | None, capture: int | None, *, stop_client: bool = True
+    ) -> None:
         try:
-            if client:
+            if client and stop_client:
                 try:
                     self._vtable_resolver(client, 11, _LONG)(client)
                 except (OSError, ValueError) as exc:
@@ -626,31 +710,19 @@ class Win32ProcessLoopbackCapture:
         """Stop stream, release COM interfaces & Win32 event, and uninit COM (idempotent)."""
         with self._io_cond:
             self._closing = True
-            evt_wake, k32_wake = self._event, self._k32
-        if evt_wake and k32_wake is not None:
-            set_evt = getattr(k32_wake, "SetEvent", None)
-            if callable(set_evt):
-                with contextlib.suppress(Exception):
-                    set_evt(evt_wake)
-        with self._io_cond:
-            while self._io_inflight > 0:
-                self._io_cond.wait()
+            self._lifecycle_gen += 1
+            active_h = self._active_handler
+            self._active_handler = None
+            if active_h is not None:
+                active_h.abandon()
+                active_h.event.set()
+            _drain_wasapi_io_locked(self)
             client, capture = self._client, self._capture
             evt, k32 = self._event, self._k32
-            ole32, co_init, co_tid = self._ole32, self._co_init, self._co_init_tid
             self._client = self._capture = self._event = None
             self._fn_get_next = self._fn_get_buf = self._fn_rel_buf = None
-            self._co_init = False
-            self._co_init_tid = None
-        try:
-            self._stop_and_release_com(client, capture)
-        finally:
-            try:
-                if evt and k32:
-                    k32.CloseHandle(evt)
-            finally:
-                if co_init and ole32:
-                    _wc._co_uninit_if_same_thread(ole32, co_tid, "Process loopback")
+            ole32, co_init, co_tid = _claim_same_thread_co_init_locked(self, "Process loopback")
+        self._finalize_open_abort(client, capture, evt, k32, ole32, co_init, co_tid, started=True)
 
 
 def enumerate_audio_candidate_processes(

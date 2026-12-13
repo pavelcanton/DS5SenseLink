@@ -70,7 +70,7 @@ class LiveAudioHapticsWorker:
         ev = threading.Event
         self._stop_event, self._reconfig_event, self._wake_event = ev(), ev(), ev()
         self._thread: threading.Thread | None = None
-        self._generation = self._transport_version = 0
+        self._generation = self._transport_version = self._usb_flush_stalls = 0
         self._needs_mode_resolve = self._headphones_connected = False
         self._bt_sink: BtHapticsSink | None = None
         self._requested_sink_mode: LiveSinkMode = "auto"
@@ -134,12 +134,11 @@ class LiveAudioHapticsWorker:
             raise TypeError("capture_factory must be callable or None")
         with self._lock:
             self._capture_factory = self._default_capture_factory if factory is None else factory
-            if factory is None:
-                self._last_capture_pid = None
+            self._last_capture_pid = None
             if self._status.running:
                 self._signal_reconfig_locked()
     def _clear_pending_locked(self) -> None:
-        self._bt_primed = False
+        self._bt_primed, self._usb_flush_stalls = False, 0
         for buf in (self._bt_pending, self._usb_pending_stereo, self._usb_pending_vcm):
             buf.clear()
         self._usb_stereo_resampler = self._usb_vcm_resampler = None
@@ -191,16 +190,16 @@ class LiveAudioHapticsWorker:
             requested, gen = self._requested_sink_mode, self._generation
         new_mode = self._resolve_sink_mode(requested, connection_mode, bt_sink)
         with self._lock:
-            if self._transport_version != ver:
+            if (self._transport_version != ver or self._generation != gen
+                    or not self._status.running):
                 return self._status
             prev_mode, prev_bt, prev_conn = self._active_mode, self._bt_sink, self._connection_mode
             prev_wait = self._should_wait_for_hardware_locked(prev_mode)
             if requested == "auto" and connection_mode == "usb" and new_mode == "mock":
                 new_mode = "usb_4ch"
+            self._transport_version += 1
             self._connection_mode, self._bt_sink, self._transport_connected = (
                 connection_mode, bt_sink, True)
-            if self._generation != gen or not self._status.running:
-                return self._status
             if (new_mode != prev_mode or bt_sink is not prev_bt or self._reconnecting
                     or connection_mode != prev_conn
                     or self._should_wait_for_hardware_locked(new_mode) != prev_wait):
@@ -224,9 +223,10 @@ class LiveAudioHapticsWorker:
                 logger.warning("Live Audio-to-Haptics worker join(1.5s) timed out; gen invalidated")
         self._thread = None
         with self._lock:
-            self._generation += 1
+            self._generation, self._transport_version = (
+                self._generation + 1, self._transport_version + 1)
             self._reconnecting = self._needs_mode_resolve = False
-            self._last_capture_pid = None
+            self._bt_sink = self._last_capture_pid = None
             self._clear_pending_locked()
             self._status = _wt._status_stopped(
                 LiveHapticsStatus, self._status, self._paused, self._pause_reason)
@@ -237,10 +237,9 @@ class LiveAudioHapticsWorker:
         res = "mock" if (mode == "auto" and not ok) else self._resolve_sink_mode(mode, conn, bt)
         return "usb_4ch" if (mode == "auto" and conn == "usb" and ok and res == "mock") else res
     def _commit_start_locked(self, mode: LiveSinkMode, res: ResolvedSinkMode) -> _SessionCtx:
-        self._generation += 1
-        self._transport_version += 1
-        self._needs_mode_resolve = False
-        ev = threading.Event
+        self._generation, self._transport_version = (
+            self._generation + 1, self._transport_version + 1)
+        self._needs_mode_resolve, ev = False, threading.Event
         ctx = _SessionCtx(self._generation, ev(), ev(), ev())
         self._stop_event, self._reconfig_event, self._wake_event = ctx.stop, ctx.reconfig, ctx.wake
         self._requested_sink_mode, self._active_mode = mode, res
@@ -274,7 +273,8 @@ class LiveAudioHapticsWorker:
                     ctx.wake.set()
                 return resolved, ctx
     def _launch_worker_thread(
-        self, resolved: ResolvedSinkMode, ctx: _SessionCtx) -> LiveHapticsStatus:
+        self, resolved: ResolvedSinkMode, ctx: _SessionCtx
+    ) -> LiveHapticsStatus:
         thread = threading.Thread(
             target=self._run_worker, args=(resolved, ctx),
             name="dualsense-live-haptics", daemon=True)
@@ -325,13 +325,9 @@ class LiveAudioHapticsWorker:
     def _open_capture_source(self, mode: ResolvedSinkMode) -> CaptureSource:
         with self._lock:
             cap_f, def_f = self._capture_factory, self._default_capture_factory
-        if mode == "mock":
-            self._set_last_capture_pid(None)
-            cap: CaptureSource = cap_f() if cap_f else MockLoopbackCapture()
-            cap.open()
-            return cap
         cap, reverted = _wcap._open_capture_with_deny_guard(
-            cap_f, def_f, self._denied_pids, Win32WasapiLoopbackCapture, self._set_last_capture_pid)
+            cap_f, def_f, self._denied_pids, Win32WasapiLoopbackCapture,
+            self._set_last_capture_pid, mock_cls=MockLoopbackCapture if mode == "mock" else None)
         if reverted:
             with self._lock:
                 if self._capture_factory is cap_f:
@@ -570,8 +566,7 @@ class LiveAudioHapticsWorker:
         self, mode: ResolvedSinkMode, usb_render: UsbRenderSink | None, ctx: _SessionCtx
     ) -> tuple[UsbRenderSink | None, bool]:
         if self._is_paused():
-            if usb_render is not None:
-                self._close_backends(None, usb_render)
+            self._close_backends(None, usb_render)
             return None, True
         if mode == "usb_4ch" and usb_render is None:
             usb_render, label = self._open_usb_render(ctx)
@@ -585,20 +580,33 @@ class LiveAudioHapticsWorker:
                 self._close_backends(None, usb_render)
                 raise
         return usb_render, False
-    def _flush_bt_tail_on_silence(self, mode: ResolvedSinkMode, ctx: _SessionCtx) -> None:
-        if mode != "bt_0x32":
-            return
-        with self._lock:
-            rem = len(self._bt_pending)
-            if (self._is_stale_gen_locked(ctx.gen) or self._paused or self._reconnecting
-                    or self._bt_sink is None or not 0 < rem < BT_HAPTICS_CHUNK_FRAMES):
-                return
-            pad = [(0.0, 0.0)] * (BT_HAPTICS_CHUNK_FRAMES - rem)
-        if (sent := self._emit_bt_chunks(pad, ctx)) > 0:
+    def _flush_silence_tails(
+        self, mode: ResolvedSinkMode, usb_render: UsbRenderSink | None, ctx: _SessionCtx
+    ) -> None:
+        if mode == "bt_0x32":
+            with self._lock:
+                rem = len(self._bt_pending)
+                if (self._is_stale_gen_locked(ctx.gen) or self._paused or self._reconnecting
+                        or self._bt_sink is None or not 0 < rem < BT_HAPTICS_CHUNK_FRAMES):
+                    return
+                pad = [(0.0, 0.0)] * (BT_HAPTICS_CHUNK_FRAMES - rem)
+            if (sent := self._emit_bt_chunks(pad, ctx)) > 0:
+                with self._lock:
+                    if not self._is_stale_gen_locked(ctx.gen):
+                        self._status = replace(
+                            self._status, bt_packets_sent=self._status.bt_packets_sent + sent)
+        elif mode == "usb_4ch" and usb_render is not None:
+            with self._lock:
+                if (self._is_stale_gen_locked(ctx.gen) or self._paused or self._reconnecting
+                        or not self._usb_pending_vcm):
+                    return
+                spk_gain = self._effective_speaker_gain_locked()
+            wrote = self._write_usb_render(usb_render, [], [], spk_gain, ctx)
             with self._lock:
                 if not self._is_stale_gen_locked(ctx.gen):
-                    self._status = replace(
-                        self._status, bt_packets_sent=self._status.bt_packets_sent + sent)
+                    self._status, self._usb_flush_stalls = _wt._apply_usb_flush_progress(
+                        self._status, wrote, self._usb_flush_stalls,
+                        self._usb_pending_stereo, self._usb_pending_vcm)
     def _wait_idle_slice(self, duration_s: float, ctx: _SessionCtx) -> bool:
         with self._lock:
             if self._paused or ctx.stop.is_set() or ctx.reconfig.is_set():
@@ -611,10 +619,9 @@ class LiveAudioHapticsWorker:
         usb_render: UsbRenderSink | None, ctx: _SessionCtx,
     ) -> float:
         now = time.monotonic()
-        if now - t0 < 0.002:
-            if not self._wait_idle_slice(0.005, ctx):
-                return next_silent
-            now = time.monotonic()
+        if now - t0 < 0.002 and not self._wait_idle_slice(0.005, ctx):
+            return next_silent
+        now = time.monotonic()
         if (next_silent > now and not self._wait_idle_slice(
                 min(BT_HAPTICS_CADENCE_S, next_silent - now), ctx)) or (
                 self._is_paused() or ctx.stop.is_set() or ctx.reconfig.is_set()):
@@ -622,7 +629,7 @@ class LiveAudioHapticsWorker:
         if (det := self._render_silent_post_mix(ctx.gen)) is not None:
             self._process_batch(det[0], mode, usb_render, ctx, premixed_vcm=det[1])
             return time.monotonic() + BT_HAPTICS_CADENCE_S
-        self._flush_bt_tail_on_silence(mode, ctx)
+        self._flush_silence_tails(mode, usb_render, ctx)
         self._reset_silence_meters(ctx.gen)
         return 0.0
     def _stream_until_event(
@@ -664,33 +671,31 @@ class LiveAudioHapticsWorker:
         self, exc: BaseException, mode: ResolvedSinkMode, mmcss_active: bool,
         backoff_s: float, ctx: _SessionCtx, *, from_capture: bool = True,
     ) -> tuple[bool, float]:
-        if ctx.stop.is_set() or ctx.reconfig.is_set():
-            return (not ctx.stop.is_set()), (
-                backoff_s if ctx.stop.is_set() else self._reconnect_backoff_min_s)
+        with self._lock:
+            if ctx.stop.is_set() or ctx.reconfig.is_set():
+                return _wt._abort_error_backoff(ctx, backoff_s, self._reconnect_backoff_min_s)
+            failing_fac = self._capture_factory
         safe_err = sanitize_audio_error(exc)
+        is_denied, is_rec = _wc._is_access_denied_error(exc), _is_recoverable_device_error(exc)
         denied_pid, denied_cb = None, None
         with self._lock:
+            if self._is_stale_gen_locked(ctx.gen) or ctx.stop.is_set() or ctx.reconfig.is_set():
+                return _wt._abort_error_backoff(ctx, backoff_s, self._reconnect_backoff_min_s)
             kind = _wt._classify_live_error(
-                exc, self._capture_factory is not self._default_capture_factory, from_capture,
-                _wc._is_access_denied_error, _is_recoverable_device_error, self._reconnecting,
+                exc, failing_fac is not self._default_capture_factory, from_capture,
+                lambda _: is_denied, lambda _: is_rec, self._reconnecting,
                 self._requested_sink_mode != "mock" and not self._transport_connected)
-            if kind in ("ppl", "custom"):
+            if kind in ("ppl", "custom") and self._capture_factory is failing_fac:
                 if kind == "ppl":
                     denied_pid, denied_cb = self._last_capture_pid, self._on_capture_access_denied
                 self._capture_factory, self._last_capture_pid = self._default_capture_factory, None
-        if kind == "ppl":
-            _wcap._emit_access_denied(self._denied_pids, denied_pid, denied_cb, safe_err, logger)
-            return True, self._reconnect_backoff_min_s
-        if kind == "custom":
-            logger.warning("Live A2H (%s) custom capture failed, reverting: %s", mode, safe_err)
-            return True, self._reconnect_backoff_min_s
-        if kind == "fatal":
-            self._record_worker_error(mode, safe_err, ctx.gen)
-            return False, backoff_s
-        logger.warning("Live A2H (%s) lost device, retry %.1fs: %s", mode, backoff_s, safe_err)
-        self._enter_reconnecting(mode, safe_err, mmcss_active, ctx.gen)
-        self._wait_backoff(backoff_s, ctx)
-        return True, min(backoff_s * 2.0, self._reconnect_backoff_max_s)
+        return _wt._dispatch_session_error(
+            kind, mode, safe_err, mmcss_active, backoff_s, self._reconnect_backoff_min_s,
+            self._reconnect_backoff_max_s, ctx,
+            emit_denied=lambda: _wcap._emit_access_denied(
+                self._denied_pids, denied_pid, denied_cb, safe_err, logger),
+            record_err=self._record_worker_error, enter_reconn=self._enter_reconnecting,
+            wait_backoff=self._wait_backoff, log=logger)
     def _run_session_cycle(
         self, mode: ResolvedSinkMode, mmcss_active: bool, backoff_s: float, ctx: _SessionCtx
     ) -> tuple[bool, float]:
@@ -770,14 +775,14 @@ class LiveAudioHapticsWorker:
             if not keep_running:
                 return
     def _run_worker(self, initial_mode: ResolvedSinkMode, ctx: _SessionCtx) -> None:
-        mmcss_handle = enter_pro_audio_mmcss()
+        mmcss = enter_pro_audio_mmcss()
         try:
             with _high_res_timer_scope(1):
-                self._worker_loop(initial_mode, mmcss_handle is not None, ctx)
+                self._worker_loop(initial_mode, mmcss is not None, ctx)
         except Exception as exc:
-            with self._lock:
-                mode = self._active_mode
             if not ctx.stop.is_set():
+                with self._lock:
+                    mode = self._active_mode
                 self._record_worker_error(mode, f"{type(exc).__name__}: {exc}", ctx.gen)
         finally:
-            leave_pro_audio_mmcss(mmcss_handle)
+            leave_pro_audio_mmcss(mmcss)

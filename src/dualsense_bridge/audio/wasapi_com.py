@@ -19,6 +19,7 @@ from dualsense_bridge.audio._com_primitives import (
     _MAX_COM_VTABLE_SLOT,
     _MAX_RENDER_CHANNELS,
     _MAX_RENDER_SAMPLE_RATE,
+    _MAX_WASAPI_ENDPOINTS,
     _MIN_RENDER_SAMPLE_RATE,
     _ORIG_WINDLL,
     _RECOVERABLE_ERROR_MARKERS,
@@ -274,15 +275,16 @@ def _enum_collection_devices(ole32: Any, coll_val: int) -> list[WasapiEndpointDe
     if _hr_failed(int(get_count(coll_val, ctypes.byref(count)))):
         return []
     results: list[WasapiEndpointDescriptor] = []
-    for idx in range(int(count.value)):
+    for idx in range(min(max(0, int(count.value)), _MAX_WASAPI_ENDPOINTS)):
         dev_ptr = ctypes.c_void_p()
-        hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
-        if dev_ptr.value:
-            try:
-                if not _hr_failed(hr_item):
-                    results.append(_describe_enum_device(ole32, int(dev_ptr.value)))
-            finally:
-                com_release(int(dev_ptr.value))
+        try:
+            hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
+            if dev_ptr.value and not _hr_failed(hr_item):
+                results.append(_describe_enum_device(ole32, int(dev_ptr.value)))
+        except OSError:
+            continue
+        finally:
+            com_release(int(dev_ptr.value) if dev_ptr.value else None)
     return results
 
 
@@ -303,6 +305,8 @@ def enumerate_wasapi_render_endpoints() -> list[WasapiEndpointDescriptor]:
             )
             hr_enum = int(enum_fn(enum_ptr, E_RENDER, DEVICE_STATE_ACTIVE, ctypes.byref(coll_ptr)))
             if _hr_failed(hr_enum) or not coll_ptr.value:
+                if _hr_failed(hr_enum) and (hr_enum & 0xFFFFFFFF) in _INVALIDATED_HRESULTS:
+                    _raise_wasapi_hr("IMMDeviceEnumerator::EnumAudioEndpoints", hr_enum)
                 return []
             return _enum_collection_devices(ole32, int(coll_ptr.value))
         finally:
@@ -424,15 +428,15 @@ def _inspect_collection_item(
     ole32: Any, get_item: Any, coll_val: int, idx: int
 ) -> AudioEndpointRoutingInfo | None:
     dev_ptr = ctypes.c_void_p()
-    hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
-    if not dev_ptr.value:
-        return None
     try:
-        if _hr_failed(hr_item):
+        hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
+        if not dev_ptr.value or _hr_failed(hr_item):
             return None
         return _inspect_dualsense_device(ole32, int(dev_ptr.value))
+    except OSError:
+        return None
     finally:
-        com_release(int(dev_ptr.value))
+        com_release(int(dev_ptr.value) if dev_ptr.value else None)
 
 
 def _collect_dualsense_render_health(
@@ -457,7 +461,7 @@ def _collect_dualsense_render_health(
             return ()
         items = [
             info
-            for idx in range(int(count.value))
+            for idx in range(min(max(0, int(count.value)), _MAX_WASAPI_ENDPOINTS))
             if (info := _inspect_collection_item(ole32, get_item, coll_val, idx)) is not None
         ]
         return tuple(items)
@@ -467,14 +471,17 @@ def _collect_dualsense_render_health(
         com_release(int(coll_ptr.value) if coll_ptr.value else None)
 
 
-def inspect_audio_routing() -> AudioRoutingSnapshot:
+def inspect_audio_routing(
+    *, _ole32_loader: Callable[[], Any] | None = None
+) -> AudioRoutingSnapshot:
     """Read-only Windows Core Audio default routing & DualSense render health snapshot."""
     if sys.platform != "win32":
         return AudioRoutingSnapshot(probe_available=False)
-    ole32 = _load_ole32()
+    ole32: Any = None
     should_uninit = False
     enum_ptr: int | None = None
     try:
+        ole32 = (_load_ole32 if _ole32_loader is None else _ole32_loader)()
         should_uninit = _co_init_mta(ole32)
         enum_ptr = _create_device_enumerator(ole32)
         return AudioRoutingSnapshot(
@@ -497,7 +504,7 @@ def inspect_audio_routing() -> AudioRoutingSnapshot:
         return AudioRoutingSnapshot(probe_available=False)
     finally:
         com_release(enum_ptr)
-        if should_uninit:
+        if should_uninit and ole32 is not None:
             ole32.CoUninitialize()
 
 

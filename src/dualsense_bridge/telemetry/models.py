@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from dualsense_bridge.protocol.reports import OutputCommand
 from dualsense_bridge.protocol.triggers import TriggerEffect
@@ -286,4 +286,80 @@ def map_telemetry_to_output(frame: TelemetryFrame) -> OutputCommand:
         preserve_audio_haptics=True,
         lightbar_rgb=_compute_rpm_lightbar(frame),
         allow_unofficial_triggers=False,
+    )
+
+
+_MAX_WIN32_SHM_SIZE: int = 16 * 1024 * 1024
+_MIN_POLL_HZ: float = 10.0
+_MAX_POLL_HZ: float = 240.0
+FORBIDDEN_TELEMETRY_PORT: int = 3240
+
+
+def _validate_shm_name_and_size(name: Any, size: Any) -> None:
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError("SHM name must be a non-empty string without NUL bytes")
+    if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= _MAX_WIN32_SHM_SIZE:
+        raise ValueError(f"SHM size must be an int in [1, {_MAX_WIN32_SHM_SIZE}]")
+
+
+def _validate_finite_real(value: Any, label: str, *, non_negative: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite real number")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label} overflows float range") from exc
+    if not math.isfinite(fval) or (non_negative and fval < 0.0):
+        raise ValueError(f"{label} must be finite{' and >= 0.0' if non_negative else ''}")
+    return 0.0 if fval == 0.0 else fval
+
+
+def _validate_poll_hz(poll_hz: Any) -> float:
+    if (hz := _validate_finite_real(poll_hz, "poll_hz")) <= 0.0:
+        raise ValueError("poll_hz must be > 0.0")
+    return max(_MIN_POLL_HZ, min(_MAX_POLL_HZ, hz))
+
+
+def _validate_udp_ports(ports: dict[str, int]) -> dict[str, int]:
+    seen: set[int] = set()
+    for name, port in ports.items():
+        if isinstance(port, bool) or not isinstance(port, int) or port < -1 or port > 65535:
+            raise ValueError(f"Invalid UDP port for {name}: {port!r}")
+        if port == FORBIDDEN_TELEMETRY_PORT:
+            raise ValueError(f"Port {FORBIDDEN_TELEMETRY_PORT} is forbidden (RuDesktop)")
+        if port > 0:
+            if port in seen:
+                raise ValueError(f"Duplicate active UDP port {port} for {name}")
+            seen.add(port)
+    return ports
+
+
+def _coerce_udp_bytes(data: Any) -> bytes:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return data if isinstance(data, bytes) else bytes(data)
+    raise TypeError(f"UDP payload must be bytes-like, got {type(data).__name__}")
+
+
+def _validate_sim_flags(
+    source: Any, is_race_on: Any, abs_active: Any, tc_active: Any, handbrake: Any, gear: Any
+) -> tuple[TelemetrySource, bool, bool, bool, bool, int]:
+    if not isinstance(source, str) or source not in VALID_TELEMETRY_SOURCES:
+        raise ValueError(f"Unknown telemetry source: {source!r}")
+    for val, nm in (
+        (is_race_on, "is_race_on"),
+        (abs_active, "abs_active"),
+        (tc_active, "tc_active"),
+        (handbrake, "handbrake"),
+    ):
+        if not isinstance(val, bool):
+            raise ValueError(f"{nm} must be a bool")
+    if isinstance(gear, bool) or not isinstance(gear, int):
+        raise ValueError("gear must be an int")
+    return (
+        cast(TelemetrySource, source),
+        is_race_on,
+        abs_active,
+        tc_active,
+        handbrake,
+        max(-1, min(18, gear)),
     )

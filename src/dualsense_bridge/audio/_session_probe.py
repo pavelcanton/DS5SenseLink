@@ -211,6 +211,7 @@ class _WatcherSession:
     on_change: Callable[[str], None] | None
     result: bool = False
     abandoned: bool = False
+    started: bool = False
     cli: _ImmNotifyComObj | None = None
     thread: threading.Thread | None = None
 
@@ -256,6 +257,10 @@ class DefaultAudioHijackWatcher:
                     self._cb_depth.pop(tid, None)
                 else:
                     self._cb_depth[tid] = rem
+    def _unregister_cb(self, enum_ptr: int, cli: _ImmNotifyComObj) -> None:
+        cli.deactivate()
+        with contextlib.suppress(Exception):
+            self._res(enum_ptr, 7, _L, _VP)(enum_ptr, cli.com_ptr)
     def _register_session(
         self, sess: _WatcherSession, cli: _ImmNotifyComObj, st: contextlib.ExitStack
     ) -> tuple[int, bool]:
@@ -271,6 +276,8 @@ class DefaultAudioHijackWatcher:
         st.callback(self._rel, enum_ptr)
         hr = int(self._res(enum_ptr, 6, _L, _VP)(enum_ptr, cli.com_ptr))
         registered = not _wc._hr_failed(hr)
+        if registered:
+            st.callback(self._unregister_cb, enum_ptr, cli)
         with self._lock:
             ok = (
                 registered
@@ -293,19 +300,15 @@ class DefaultAudioHijackWatcher:
         with contextlib.ExitStack() as st:
             st.callback(cli.release)
             st.callback(cli.deactivate)
-            enum_ptr, registered = 0, False
+            registered = False
             try:
-                enum_ptr, registered = self._register_session(sess, cli, st)
+                _enum_ptr, registered = self._register_session(sess, cli, st)
             except Exception as exc:
                 logger.debug("HijackWatcher failed: %s", _wc.sanitize_audio_error(exc))
             finally:
                 sess.ready_evt.set()
-            if registered:
-                if not sess.abandoned and not sess.stop_evt.is_set():
-                    sess.stop_evt.wait()
-                cli.deactivate()
-                with contextlib.suppress(Exception):
-                    self._res(enum_ptr, 7, _L, _VP)(enum_ptr, cli.com_ptr)
+            if registered and not sess.abandoned and not sess.stop_evt.is_set():
+                sess.stop_evt.wait()
     def _session_ok_locked(self, sess: _WatcherSession) -> bool:
         return bool(
             sess.result
@@ -324,8 +327,9 @@ class DefaultAudioHijackWatcher:
                 and not self._stop_requested
                 and not cur.abandoned
                 and not cur.stop_evt.is_set()
+                and cur.started
                 and cur.thread is not None
-                and cur.thread.is_alive()
+                and (cur.thread.is_alive() or not cur.ready_evt.is_set())
             )
             if alive:
                 return cur, None
@@ -342,6 +346,16 @@ class DefaultAudioHijackWatcher:
             self._session, self._stop_evt = sess, sess.stop_evt
             self._stop_requested = self._started_ok = False
             self._thread = th
+            try:
+                th.start()
+                sess.started = True
+            except BaseException:
+                sess.abandoned = True
+                sess.stop_evt.set()
+                sess.ready_evt.set()
+                self._session = self._stop_evt = self._thread = None
+                self._started_ok = False
+                raise
             return None, sess
     def start(self, on_change: Callable[[str], None] | None = None) -> bool:
         if self._platform != "win32":
@@ -353,7 +367,6 @@ class DefaultAudioHijackWatcher:
                 return ready and self._session_ok_locked(existing)
         if new_sess is None or new_sess.thread is None:
             return False
-        new_sess.thread.start()
         ready = new_sess.ready_evt.wait(timeout=self._start_timeout_s)
         cli_to_deact: _ImmNotifyComObj | None = None
         with self._lock:
