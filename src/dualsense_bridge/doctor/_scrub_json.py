@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _OBF_STRIP_RE
-from ._scrub_values import scan_edq_val, scan_quoted_val
+from ._scrub_values import _WRAP_VAL_CLOSE, scan_edq_val, scan_quoted_val, scan_wrapped_val
 
 _JSON_STRUCT_MAX_DEPTH, _JSON_MAX_BYTES = 32, 524288
 _JSON_SAFE_VALS = frozenset({"", "n/a", "none", "<redacted>", "[redacted]", "redacted"})
@@ -56,9 +56,10 @@ _MAC_TOKEN_RE = re.compile(
     r"^(?:[a-z0-9]*(?:(?<!h)|(?<=[tcsw]h)))?mac(?:s|addr(?:ess(?:es)?|s)?)?[0-9]{0,3}$"
 )
 _KEY_TOKEN_SPLIT_RE = re.compile(r"[_/\\]+")
-_UQ_VAL_RE = re.compile(r"""(?:[^\s,;)"'&}\]`«»「」『』【】（）“”„‘’\\]|\\(?!"))++""")
+_UQ_VAL_RE = re.compile(r"""(?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]|\\(?!"))++""")
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
-_NEXT_HDR_LINE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
+_NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}[ \t]*[:=]")
+_QUOTED_NEXT_KEY_FOLLOW_RE = re.compile(r"[ \t]*[:=]")
 
 
 @functools.lru_cache(maxsize=512)
@@ -923,11 +924,19 @@ def scan_prefix_value(
     text: str, val_start: int, quoted_only: bool, *,
     kq: str | None = None, crossed_nl: bool = False, close_cache: list[Any] | None = None,
 ) -> tuple[int, str, str, str] | None:
-    """Scan quoted, balanced-container, next-line-container, or unquoted KV value."""
+    """Scan quoted, wrapped, balanced-container, next-line-container, or unquoted KV value."""
     if text.startswith('\\"', val_start):
-        return scan_edq_val(text, val_start)
+        res = scan_edq_val(text, val_start)
+        if "\n" not in res[1] and _QUOTED_NEXT_KEY_FOLLOW_RE.match(text, res[0]) is not None:
+            return None
+        return res
     if val_start < len(text) and text[val_start] in ('"', "'"):
-        return scan_quoted_val(text, val_start)
+        res = scan_quoted_val(text, val_start)
+        if "\n" not in res[1] and _QUOTED_NEXT_KEY_FOLLOW_RE.match(text, res[0]) is not None:
+            return None
+        return res
+    if val_start < len(text) and text[val_start] in _WRAP_VAL_CLOSE:
+        return scan_wrapped_val(text, val_start)
     is_cont = val_start < len(text) and text[val_start] in ("{", "[", "(")
     if is_cont and (kq is not None or not crossed_nl):
         end_pos, closed = scan_balanced_container(
@@ -947,14 +956,18 @@ def scan_prefix_value(
             return end_pos, text[nl_i:end_pos], text[val_start:nl_i], ""
     if quoted_only or (um := _UQ_VAL_RE.match(text, val_start)) is None:
         return None
-    raw = um.group(0)
+    raw, end_pos = um.group(0), um.end()
+    if raw.endswith("`") and raw.count("`") == 1:
+        raw, end_pos = raw[:-1], end_pos - 1
+    if not raw:
+        return None
     if crossed_nl and (
         (kq is None and not _JSON_NUM_RE.match(raw))
         or _NEXT_HDR_LINE_RE.match(text, val_start) is not None
     ):
         return None
     wrap = kq if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ""
-    return um.end(), raw, wrap, wrap
+    return end_pos, raw, wrap, wrap
 
 
 _SN_HASH_KEY_RE = re.compile(r"(?:^|[_/\\])(?:s/n|s_n|sn)(?:[0-9]{0,3})(?:$|[_/\\])")

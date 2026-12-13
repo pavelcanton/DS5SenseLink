@@ -33,11 +33,16 @@ from ._scrub_values import (
     _ACTIVE_ENV_SKIP,
     _AMBIGUOUS_ENGLISH_WORDS,
     _STRICT_HOST_RE,
+    _WRAP_VAL_CLOSE,
     _find_wrapped_url_close,
     scan_edq_val,
     scan_quoted_val,
+    scan_wrapped_val,
     scrub_quoted_keys,
     search_prefix_near_sep,
+)
+from ._scrub_values import (
+    extract_service_executable as _extract_service_executable,
 )
 
 _WIN_SYS_ROOTS = r"(?:Device|SystemRoot|Users|Windows|ProgramData|Program Files(?: \(x86\))?)"
@@ -80,14 +85,16 @@ _PROSE_STOPWORDS = (
     r"|не|и|в|на|с|по|из|к|от|для|при|как|что|или|но|а|у|о|до|за|без|под|над"
     r"|был|была|было|были|найден|найдена|найдено|удалён|удален|открыт|закрыт)\b"
 )
-_PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’—–"
-_ATOM_CHAR = rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|'(?=[A-Za-z0-9])|,(?=[^{_PATH_STOP}]))"
+_PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’"
+_ATOM_CHAR = (
+    rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|['\u2019`](?=\w)|,(?=[^{_PATH_STOP}]))"
+)
 _BALANCED_PAREN = rf"\([^{_PATH_STOP}]+\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
 _PATH_SEP = r"(?:\\\\|[\\/])"
 _DIR_SEGMENT = rf"(?:{_SEG_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT})*{_PATH_SEP})"
 _NO_EXT_WORD = (
-    rf"(?!{_NEXT_PATH_OR_FLAG})(?:[^{_PATH_STOP}.]|'(?=[A-Za-z0-9])|{_BALANCED_PAREN})+"
+    rf"(?!{_NEXT_PATH_OR_FLAG})(?:[^{_PATH_STOP}.]|['\u2019`](?=\w)|{_BALANCED_PAREN})+"
 )
 _EXT_WORD = (
     rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}"
@@ -95,7 +102,7 @@ _EXT_WORD = (
 )
 _EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
 _STOPWORD_NOT_TITLE = rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?-i:[A-Z]))"
-_TAIL_WORD = rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG})(?!-(?:\s|$)){_SEG_UNIT}"
+_TAIL_WORD = rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG})(?![-—–](?:\s|$)){_SEG_UNIT}"
 _FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?"
 _JSON_ESC_LB = (
     r"(?:(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])|(?<=\\u001[0-9A-Fa-f])"
@@ -181,11 +188,12 @@ _URL_CREDS_RE = re.compile(
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+_HDR_KEY_CORE = r"(?:[\w.-]{0,32}?(?:authorization|cookie)[\w.-]{0,32}+)"
 _RAW_HEADER_PREFIX_RE = re.compile(
-    rf"""(?:(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)"""
+    rf"""(?:(?P<kq>\\?"|')[ \t\u00a0]*{_HDR_KEY_CORE}[ \t\u00a0]*(?P=kq)"""
     rf"""\s*[:=](?!\s*(?:["']|\\"))[ \t\u00a0]*"""
-    rf"""|(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)"""
-    r"""(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*)""",
+    rf"""|(?:(?<![\w-])|{_JSON_ESC_LB}){_HDR_KEY_CORE}(?:\*{{1,2}})?"""
+    r"""(?!["']|\\")[ \t\u00a0]*[:=](?:\*{1,2}[ \t\u00a0]+|[ \t\u00a0]*))""",
     re.IGNORECASE,
 )
 _BEARER_CONTAINER_RE = re.compile(
@@ -220,8 +228,9 @@ _KV_KEY_PAT = (
     rf"(?>(?:[\w.-]{{0,32}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})[\w.-]{{0,32}}+))"
 )
 _KV_PREFIX_RE = re.compile(
-    rf"""(?:(?<![\w-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?!["']|\\")"""
-    rf"""[ \t\u00a0]*[:=#][ \t\u00a0]*|{_KV_KEY_PAT}(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*)""",
+    rf"""(?:(?<![\w-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?:\*{{1,2}})?(?!["']|\\")"""
+    rf"""[ \t\u00a0]*[:=#](?:\*{{1,2}}[ \t\u00a0]+|[ \t\u00a0]*)|{_KV_KEY_PAT}(?:\*{{1,2}})?"""
+    r"""(?!["']|\\")[ \t\u00a0]*[:=](?:\*{1,2}[ \t\u00a0]+|[ \t\u00a0]*))""",
     re.IGNORECASE,
 )
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -260,10 +269,6 @@ _PRIVATE_IPV4_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_.])|{_JSON_ESC_LB})"
     r"((?:\d{1,3}\.){3}\d{1,3})(:(\d{1,5})(?![0-9]))?(?![A-Za-z0-9]|\.\d)"
 )
-_CLI_ARG_START_RE = re.compile(
-    r"\s+(?:--?[A-Za-z0-9?]|/[A-Za-z0-9?]|[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\/]|\\\\)"
-)
-_UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re.IGNORECASE)
 
 _HOST_ENV_VARS: tuple[str, ...] = ("COMPUTERNAME", "HOSTNAME", "USERDOMAIN")
 _USER_ENV_VARS: tuple[str, ...] = ("USERNAME", "USER")
@@ -533,15 +538,26 @@ def _scrub_unquoted_raw_header(
     text: str, start: int, in_q: str | None, close_cache: list[Any]
 ) -> tuple[int, str]:
     n = len(text)
-    if start < n and (text.startswith('\\"', start) or text[start] in ('"', "'")):
-        q_end, inner, _, _ = (
-            scan_edq_val if text.startswith('\\"', start) else scan_quoted_val
-        )(text, start)
+    if start < n and (
+        text.startswith('\\"', start)
+        or text[start] in ('"', "'")
+        or text[start] in _WRAP_VAL_CLOSE
+    ):
+        if text.startswith('\\"', start):
+            q_end, inner, w_open, w_close = scan_edq_val(text, start)
+        elif text[start] in ('"', "'"):
+            q_end, inner, w_open, w_close = scan_quoted_val(text, start)
+        else:
+            q_end, inner, w_open, w_close = scan_wrapped_val(text, start)
         end_pos = _scan_raw_header_end(text, q_end, in_q)
         keep = end_pos == q_end and (
             not inner.strip() or inner.strip().lower() in _KV_SAFE_PLACEHOLDERS
         )
-        return end_pos, text[start:end_pos] if keep else "[REDACTED]"
+        if keep:
+            return end_pos, text[start:end_pos]
+        if end_pos == q_end and w_open in _WRAP_VAL_CLOSE:
+            return end_pos, f"{w_open}[REDACTED]{w_close}"
+        return end_pos, "[REDACTED]"
     if start < n and text[start] in ("{", "[", "("):
         end_pos, _ = scan_balanced_container(text, start, escaped_dq=False, close_cache=close_cache)
         return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
@@ -932,57 +948,6 @@ def _scrub_diag_value(
     else:
         txt = _key_to_str(value)
     return _scrub_scalar_text(txt, key=key, str_cache=str_cache)
-
-
-def _extract_unquoted_exe(text: str) -> str:
-    stripped = text.strip()
-    if not stripped:
-        return ""
-    arg_m = _CLI_ARG_START_RE.search(stripped)
-    head = stripped[: arg_m.start()].strip() if arg_m is not None else stripped
-    if not head:
-        return ""
-    ext_m = _UNQUOTED_EXE_RE.match(head)
-    if ext_m is not None:
-        return ext_m.group(1).strip()
-    sep_idx = max(head.rfind("\\"), head.rfind("/"))
-    if sep_idx < 0:
-        return head.split(None, 1)[0]
-    tail = head[sep_idx + 1 :].strip()
-    return (head[: sep_idx + 1] + (tail.split(None, 1)[0] if tail else "")).strip()
-
-
-def _normalize_service_exe_prefix(exe: str) -> str:
-    lower, env = exe.lower(), os.environ.get
-    sr = env("SYSTEMROOT", "").strip() or env("WINDIR", "").strip() or r"C:\Windows"
-    sys_root, win_dir = sr.rstrip("\\/"), (env("WINDIR", "").strip() or sr).rstrip("\\/")
-    if lower.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
-        return "\\\\" + exe[8:]
-    if lower.startswith(("\\\\?\\", "\\??\\")):
-        return exe[4:]
-    for pref, base in (
-        (("\\systemroot\\", "\\systemroot/"), sys_root),
-        (("%systemroot%\\", "%systemroot%/"), sys_root),
-        (("%windir%\\", "%windir%/"), win_dir),
-    ):
-        if lower.startswith(pref):
-            return f"{base}\\" + exe[len(pref[0]) :]
-    return f"{sys_root}\\" + exe if lower.startswith(("system32\\", "system32/")) else exe
-
-
-def _extract_service_executable(image_path: str) -> str:
-    """Extract only the service executable path, stripping CLI args and normalizing NT prefixes."""
-    raw = image_path.strip()
-    if not raw:
-        return ""
-    if raw.startswith('"'):
-        end_q = raw.find('"', 1)
-        if end_q == 1:
-            return ""
-        exe = raw[1:end_q].strip() if end_q > 1 else _extract_unquoted_exe(raw[1:])
-    else:
-        exe = _extract_unquoted_exe(raw)
-    return _normalize_service_exe_prefix(exe) if exe else ""
 
 
 extract_service_executable, scrub_diag_value, scrub_pii_text = (
