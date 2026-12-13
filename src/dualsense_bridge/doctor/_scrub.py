@@ -19,17 +19,18 @@ from ._scrub_json import (
     _is_mac_key,
     _is_sensitive_key,
     _policy_key_and_leaf,
+    may_be_top_level_json,
+    scan_balanced_container,
+    scan_prefix_value,
     scrub_embedded_json_text,
     scrub_json_text,
+    search_prefix_near_sep,
 )
 from ._scrub_obf import (
     _ACTIVE_ENV_SKIP,
     _AMBIGUOUS_ENGLISH_WORDS,
     _ANSI_ESC_RE,
     _IPV6_BODY,
-    scan_balanced_container,
-    scan_edq_val,
-    scan_quoted_val,
     strip_ansi_and_ctrl,
 )
 
@@ -143,18 +144,22 @@ _COMPACT_MAC_RE = re.compile(
 _MAC_CONTAINER_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
     rf"""|(?P<muk>{_MAC_UQ_KEY})(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*)"""
-    r"""(?=(?:\\"|["'])?[ \t]*[{(\[])""",
+    r"""(?=(?:\\"|["'])|(?:\r?\n[ \t]*)?[{(\[])""",
     re.IGNORECASE,
 )
 _INLINE_MAC_RE = re.compile(
-    r"(?<![0-9A-Fa-f])([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})"
+    rf"(?:(?<![0-9A-Fa-f\\])|{_JSON_ESC_LB})"
+    r"([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})"
     r"(?:\2[0-9A-Fa-f]{2}){3}(?![0-9A-Fa-f])"
 )
 _DOT_MAC_RE = re.compile(
-    r"(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
+    rf"(?:(?<![0-9A-Fa-f.\\])|{_JSON_ESC_LB})"
+    r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f]|\.[0-9A-Fa-f])"
 )
 _URL_CREDS_RE = re.compile(
-    r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)((?:\\"|"(?![ \t]*[,}\]])|[^\s/?#">}\]\\]|\\(?!"))+)@"""
+    r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
+    r"""((?:\\"|"(?![ \t]*(?:[,}\]][ \t]*(?:["'}\]\\]|[\s]|$)|[\s]|$))"""
+    r"""|\}(?![ \t]*(?:["'}\]\\]|[\s]|$))|[^\s/?#">}\]\\]|\\(?!"))+)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
@@ -176,12 +181,16 @@ _RAW_HEADER_PREFIX_RE = re.compile(
     r"""(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*)""",
     re.IGNORECASE,
 )
+_BEARER_CONTAINER_RE = re.compile(
+    rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})Bearer[ \t\u00a0]+(?=[{{\[(])", re.IGNORECASE
+)
 _BEARER_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})Bearer[ \t\u00a0]+[^\s,;)\"'}}]+",
     re.IGNORECASE,
 )
 _KNOWN_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
+    rf"(?:(?<![A-Za-z0-9_\\-])|{_JSON_ESC_LB})"
+    r"(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
     r"(?![A-Za-z0-9_-])"
 )
 _KV_WORDS_CORE = (
@@ -244,7 +253,8 @@ _IPV6_ZONE_CHAR = r"(?:[A-Za-z0-9_~-]|%[0-9A-Fa-f]{2})"
 _IPV6_ZONE = rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+)?"
 _IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
 _IPV6_CANDIDATE_RE = re.compile(
-    rf"(?<![0-9A-Fa-f:])({_IPV6_BODY}(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
+    rf"(?:(?<![0-9A-Fa-f:\\])|{_JSON_ESC_LB})({_IPV6_BODY}"
+    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
     r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
 _PRIVATE_IPV4_RE = re.compile(
@@ -369,94 +379,24 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
     return f"{match.group(1)}<redacted>@"
 
 
-def _scan_prefix_value(
-    text: str, val_start: int, quoted_only: bool, *, kq: str | None = None, crossed_nl: bool = False
-) -> tuple[int, str, str, str] | None:
-    if text.startswith('\\"', val_start):
-        return scan_edq_val(text, val_start)
-    if val_start < len(text) and text[val_start] in ('"', "'"):
-        return scan_quoted_val(text, val_start)
-    if (
-        val_start < len(text)
-        and text[val_start] in ("{", "[", "(")
-        and (kq is not None or not crossed_nl)
-    ):
-        end_pos, closed = scan_balanced_container(text, val_start, escaped_dq=(kq == '\\"'))
-        use_q = closed and (kq == "'" or (kq in ('"', '\\"') and text[val_start] in ("{", "[")))
-        wrap = kq if (use_q and kq is not None) else ""
-        return end_pos, text[val_start:end_pos], wrap, wrap
-    if val_start < len(text) and text[val_start] in ("\r", "\n"):
-        nl_i = val_start + (2 if text.startswith("\r\n", val_start) else 1)
-        while nl_i < len(text) and text[nl_i] in (" ", "\t"):
-            nl_i += 1
-        if nl_i < len(text) and text[nl_i] in ("{", "["):
-            end_pos, _ = scan_balanced_container(text, nl_i, escaped_dq=(kq == '\\"'))
-            return end_pos, text[nl_i:end_pos], text[val_start:nl_i], ""
-    if quoted_only:
-        return None
-    um = _UQ_VAL_RE.match(text, val_start)
-    if um is None:
-        return None
-    raw = um.group(0)
-    if crossed_nl and not _JSON_NUM_RE.match(raw):
-        return None
-    wrap = kq if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ""
-    return um.end(), raw, wrap, wrap
-
-
-_KEY_END_CHARS: frozenset[str] = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-/\"'"
-)
-_SEP_SCAN_RE = re.compile(r"[:=#]\s*")
-
-
-def _search_prefix_near_sep(
-    text: str, prefix_re: re.Pattern[str], cursor: int
-) -> re.Match[str] | None:
-    n = len(text)
-    if n - cursor <= 512:
-        return prefix_re.search(text, cursor)
-    pos, floor = cursor, cursor
-    while pos < n:
-        sm = _SEP_SCAN_RE.search(text, pos)
-        if sm is None:
-            return None
-        key_end = sm.start()
-        while key_end > floor and text[key_end - 1].isspace():
-            key_end -= 1
-        if key_end <= cursor or text[key_end - 1] not in _KEY_END_CHARS:
-            pos = floor = sm.end()
-            continue
-        last_ch = text[key_end - 1]
-        if last_ch in ('"', "'"):
-            open_q = text.rfind(last_ch, max(cursor, key_end - 160), key_end - 1)
-            if open_q == -1:
-                pos = floor = sm.end()
-                continue
-            win_lo = max(cursor, open_q - 1)
-        else:
-            win_lo = max(floor, key_end - 192)
-            if key_end - win_lo < 2:
-                pos = floor = sm.end()
-                continue
-        m = prefix_re.search(text, win_lo, min(n, sm.end() + 16))
-        if m is not None:
-            return m
-        pos = floor = sm.end()
-    return None
-
-
 def _scrub_prefix_values(
     text: str,
     prefix_re: re.Pattern[str],
     *,
     quoted_only: bool = False,
     key_filter: Callable[[str], bool] | None = None,
+    use_sep_scan: bool = True,
 ) -> str:
     out: list[str] = []
     cursor, n = 0, len(text)
+    last_close = max(text.rfind("}"), text.rfind("]"), text.rfind(")"))
+    budget = [max(8192, n * 2)]
     while cursor < n:
-        m = _search_prefix_near_sep(text, prefix_re, cursor)
+        m = (
+            search_prefix_near_sep(text, prefix_re, cursor)
+            if use_sep_scan
+            else prefix_re.search(text, cursor)
+        )
         if m is None:
             out.append(text[cursor:])
             break
@@ -467,7 +407,10 @@ def _scrub_prefix_values(
             continue
         kq = m.group("kq") if "kq" in prefix_re.groupindex else None
         crossed_nl = "\n" in text[m.start() : val_start]
-        scanned = _scan_prefix_value(text, val_start, quoted_only, kq=kq, crossed_nl=crossed_nl)
+        scanned = scan_prefix_value(
+            text, val_start, quoted_only, kq=kq, crossed_nl=crossed_nl,
+            last_close=last_close, budget=budget,
+        )
         out.append(text[cursor:val_start])
         if scanned is None:
             cursor = val_start
@@ -569,7 +512,13 @@ _JSON_PRIMITIVE_RE = re.compile(
 
 
 def _scrub_quoted_key_raw_header(
-    text: str, val_start: int, in_q: str | None, kq: str
+    text: str,
+    val_start: int,
+    in_q: str | None,
+    kq: str,
+    *,
+    last_close: int,
+    budget: list[int],
 ) -> tuple[int, str]:
     n, ws_end = len(text), val_start
     while ws_end < n and text[ws_end] in (" ", "\t", "\r", "\n"):
@@ -577,7 +526,9 @@ def _scrub_quoted_key_raw_header(
     if ws_end >= n:
         return val_start, ""
     if text[ws_end] in ("{", "[", "("):
-        end_pos, closed = scan_balanced_container(text, ws_end, escaped_dq=(kq == '\\"'))
+        end_pos, closed = scan_balanced_container(
+            text, ws_end, escaped_dq=(kq == '\\"'), last_close=last_close, budget=budget
+        )
         use_q = closed and (kq == "'" or text[ws_end] in ("{", "["))
         return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if use_q else "[REDACTED]")
     pm = _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 32])
@@ -604,6 +555,8 @@ def _scrub_quoted_key_raw_header(
 def _scrub_raw_http_headers(text: str) -> str:
     out: list[str] = []
     cursor, n = 0, len(text)
+    last_close = max(text.rfind("}"), text.rfind("]"), text.rfind(")"))
+    budget = [max(8192, n * 2)]
     q_state: tuple[str | None, str, int] = (None, "", -1)
     while cursor < n:
         m = _RAW_HEADER_PREFIX_RE.search(text, cursor)
@@ -614,7 +567,9 @@ def _scrub_raw_http_headers(text: str) -> str:
         out.append(text[cursor : m.end()])
         kq = m.group("kq")
         if kq is not None:
-            end_pos, repl = _scrub_quoted_key_raw_header(text, m.end(), q_state[0], kq)
+            end_pos, repl = _scrub_quoted_key_raw_header(
+                text, m.end(), q_state[0], kq, last_close=last_close, budget=budget
+            )
             out.append(repl)
         else:
             end_pos = _scan_raw_header_end(text, m.end(), q_state[0])
@@ -711,7 +666,8 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
 
 
 _EMAIL_PII_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+    rf"(?i)(?:(?<![A-Za-z0-9._%+\\-])|{_JSON_ESC_LB})"
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
 )
 _MASKED_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:\*\*:\*\*:\*\*$")
 
@@ -774,6 +730,10 @@ def _scrub_compact_mac_repl(match: re.Match[str]) -> str:
 
 def _scrub_secrets_and_net(cleaned: str) -> str:
     if (" " in cleaned or "\t" in cleaned or "\u00a0" in cleaned) and "bearer" in cleaned.lower():
+        if any(ch in cleaned for ch in "{[("):
+            cleaned = _scrub_prefix_values(
+                cleaned, _BEARER_CONTAINER_RE, quoted_only=True, use_sep_scan=False
+            )
         cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
     if "_" in cleaned or "-" in cleaned:
         cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
@@ -781,7 +741,7 @@ def _scrub_secrets_and_net(cleaned: str) -> str:
         if _HAS_KV_KEY_HINT_RE.search(cleaned) is not None:
             cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=False)
         if "mac" in cleaned.lower():
-            if any(ch in cleaned for ch in "{[("):
+            if any(ch in cleaned for ch in "{[(\"'"):
                 cleaned = _scrub_prefix_values(
                     cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=True, key_filter=_is_mac_key
                 )
@@ -805,15 +765,24 @@ def _scrub_pii_text_plain(text: str) -> str:
 def _scrub_pii_text(text: str) -> str:
     """Scrub paths, env vars, MACs, emails, ANSI/ctrl escapes, secrets, HW IDs, and IPs."""
     norm = _strip_ansi_and_ctrl(text)
-    if "{" in norm or "[" in norm:
-        for fn in (scrub_json_text, scrub_embedded_json_text):
-            res = fn(
-                norm, scrub_leaf=_scrub_pii_text_plain, is_secret_key=_is_json_text_secret_key,
-                is_mac_key=_is_mac_key, mask_mac=mask_mac_address,
-            )
-            if res is not None:
-                return res
-    return _scrub_secrets_and_net(_scrub_paths_and_hw(norm))
+    if may_be_top_level_json(norm):
+        structured = scrub_json_text(
+            norm, scrub_leaf=_scrub_pii_text_plain, norm_fn=_strip_ansi_and_ctrl,
+            is_secret_key=_is_json_text_secret_key, is_mac_key=_is_mac_key,
+            mask_mac=mask_mac_address,
+        )
+        if structured is not None:
+            return structured
+    plain = _scrub_secrets_and_net(_scrub_paths_and_hw(norm))
+    if ('"' in plain) and ("{" in plain or "[" in plain):
+        embedded = scrub_embedded_json_text(
+            plain, scrub_leaf=_scrub_pii_text_plain, norm_fn=_strip_ansi_and_ctrl,
+            is_secret_key=_is_json_text_secret_key, is_mac_key=_is_mac_key,
+            mask_mac=mask_mac_address,
+        )
+        if embedded is not None:
+            return embedded
+    return plain
 
 
 def mask_mac_address(mac: str) -> str:

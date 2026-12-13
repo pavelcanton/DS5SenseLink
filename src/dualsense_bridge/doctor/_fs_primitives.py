@@ -27,6 +27,9 @@ from dualsense_bridge.doctor._scrub import (
     scrub_pii_text,
 )
 from dualsense_bridge.doctor._scrub_json import (
+    may_be_top_level_json as _may_be_top_level_json,
+)
+from dualsense_bridge.doctor._scrub_json import (
     scrub_embedded_json_text as _scrub_embedded_json_text,
 )
 from dualsense_bridge.doctor._scrub_json import (
@@ -81,7 +84,7 @@ _URL_OR_Q_CAND_RE = re.compile(
     rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
-_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>»」』】”]++|{_URL_TAG_TOK})*+")
+_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>»」』】”）“]++|{_URL_TAG_TOK})*+")
 _DQ_URL_END_RE = re.compile(
     rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
     r'|"(?![\s;>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
@@ -448,7 +451,9 @@ def _unbalanced_closer_cut(run: str, ch: str, excess: int) -> int:
     return sum(map(len, run.split(ch, keep)[:keep])) + keep
 
 
-_UNICODE_CLOSER_PAIRS: dict[str, str] = {"»": "«", "」": "「", "』": "『", "】": "【", "”": "“"}
+_UNICODE_CLOSER_PAIRS: dict[str, str] = {
+    "»": "«", "」": "「", "』": "『", "】": "【", "”": "“", "）": "（", "“": "„",
+}
 
 
 def _has_punct_closer_prev(
@@ -710,6 +715,10 @@ def _scrub_url_plain(text: str, *, extra_pats: list[re.Pattern[str]], keep_nl: b
     return scrubbed if keep_nl else _CTRL_CHARS_RE.sub(" ", scrubbed).strip()
 
 
+def _norm_url_json_text(s: str) -> str:
+    return _strip_ansi_and_ctrl(s, url_mode=True)
+
+
 def scrub_url_secrets(
     text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
 ) -> str:
@@ -717,38 +726,43 @@ def scrub_url_secrets(
     if max_len <= 0:
         return ""
     extra_pats = _collect_secret_patterns(extra_secrets)
-    norm = _strip_ansi_and_ctrl(text, url_mode=True)
-    if "{" in norm or "[" in norm:
-        def _leaf_json(s: str) -> str:
-            return _scrub_url_plain(s, extra_pats=extra_pats, keep_nl=True)
 
-        def _outer_json(s: str) -> str:
-            return _CTRL_CHARS_RE.sub(" ", _scrub_url_plain(s, extra_pats=extra_pats, keep_nl=True))
+    def _leaf_json(s: str) -> str:
+        return _scrub_url_plain(s, extra_pats=extra_pats, keep_nl=True)
 
+    if _may_be_top_level_json(text):
+        norm = _norm_url_json_text(text)
         structured = _scrub_json_text(
             norm,
             scrub_leaf=_leaf_json,
+            norm_fn=_norm_url_json_text,
             is_secret_key=_is_json_text_secret_key,
             is_mac_key=_is_mac_key,
             mask_mac=mask_mac_address,
             single_line=True,
         )
-        if structured is None:
-            structured = _scrub_embedded_json_text(
-                norm,
-                scrub_leaf=_leaf_json,
-                is_secret_key=_is_json_text_secret_key,
-                is_mac_key=_is_mac_key,
-                mask_mac=mask_mac_address,
-                scrub_outer=_outer_json,
-                single_line=True,
-            )
         if structured is not None:
             for pat in extra_pats:
                 structured = pat.sub("<redacted>", structured)
             cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", structured)).strip()
             return _truncate_scrubbed(cleaned, max_len)
-    return _truncate_scrubbed(_scrub_url_plain(text, extra_pats=extra_pats, keep_nl=False), max_len)
+    plain = _scrub_url_plain(text, extra_pats=extra_pats, keep_nl=False)
+    if ('"' in plain) and ("{" in plain or "[" in plain):
+        embedded = _scrub_embedded_json_text(
+            plain,
+            scrub_leaf=_leaf_json,
+            norm_fn=_norm_url_json_text,
+            is_secret_key=_is_json_text_secret_key,
+            is_mac_key=_is_mac_key,
+            mask_mac=mask_mac_address,
+            single_line=True,
+        )
+        if embedded is not None:
+            for pat in extra_pats:
+                embedded = pat.sub("<redacted>", embedded)
+            cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", embedded)).strip()
+            return _truncate_scrubbed(cleaned, max_len)
+    return _truncate_scrubbed(plain, max_len)
 
 
 def _read_prev_manifest_bytes(

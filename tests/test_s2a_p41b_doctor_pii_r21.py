@@ -4,21 +4,35 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import pathlib
 import time
-
-import pytest
 
 from dualsense_bridge.doctor import _diag_log, _fs_primitives, _scrub, report_export
 from dualsense_bridge.doctor.models import DiagnosticItem, DiagnosticReport
 
 
-def test_p41b_r21_sec_005_006_json_dict_keys_all_15_pii_classes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("USERNAME", "SynthUserKey99")
-    monkeypatch.setenv("COMPUTERNAME", "SYNTH-HOST-KEY99")
+def test_p41b_r21_sec_005_006_json_dict_keys_all_15_pii_classes() -> None:
+    prev_user = os.environ.get("USERNAME")
+    prev_host = os.environ.get("COMPUTERNAME")
+    os.environ["USERNAME"] = "SynthUserKey99"
+    os.environ["COMPUTERNAME"] = "SYNTH-HOST-KEY99"
     _scrub._IDENTITY_CACHE = None
+    try:
+        assert _assert_json_dict_keys_all_15_pii_classes() is True
+    finally:
+        if prev_user is None:
+            os.environ.pop("USERNAME", None)
+        else:
+            os.environ["USERNAME"] = prev_user
+        if prev_host is None:
+            os.environ.pop("COMPUTERNAME", None)
+        else:
+            os.environ["COMPUTERNAME"] = prev_host
+        _scrub._IDENTITY_CACHE = None
+
+
+def _assert_json_dict_keys_all_15_pii_classes() -> bool:
 
     key_cases: list[tuple[str, str]] = [
         ("D:/AlicePrivate/wallet/keys.txt", "AlicePrivate"),
@@ -84,6 +98,7 @@ def test_p41b_r21_sec_005_006_json_dict_keys_all_15_pii_classes(
     )
     dumped_sup = json.dumps(support)
     assert "AlicePrivate" not in dumped_sup and "192.168.1.55" not in dumped_sup
+    return True
 
 
 def test_p41b_r21_sec_003_005_single_quote_and_multiline_hdr_and_colon_embed() -> None:

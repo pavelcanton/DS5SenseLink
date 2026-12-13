@@ -170,7 +170,8 @@ def _render_meta_section(safe_meta: Mapping[str, object]) -> list[str]:
     lines = ["", "### Device & Telemetry Metadata", ""]
     for key in sorted(safe_meta):
         safe_key = _md_cell(key).replace("*", "\\*").replace("#", "\\#")
-        lines.append(f"- **{safe_key}:** `{_md_cell(safe_meta[key], escape_pipe=False)}`")
+        val_txt = _md_cell(safe_meta[key], escape_pipe=False) or "none"
+        lines.append(f"- **{safe_key}:** `{val_txt}`")
     return lines
 
 

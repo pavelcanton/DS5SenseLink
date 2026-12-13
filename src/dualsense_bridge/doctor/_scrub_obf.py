@@ -821,67 +821,6 @@ def strip_ansi_and_ctrl(
     return "".join(out)
 
 
-def _scan_balanced_json_val(text: str, start: int) -> tuple[int, bool]:
-    n, depth, in_q, esc, first_eol, i = len(text), 0, "", False, -1, start
-    while i < n:
-        ch = text[i]
-        if first_eol == -1 and ch in ("\r", "\n"):
-            first_eol = i
-        i += 1
-        if in_q:
-            if not esc and ch == in_q:
-                in_q = ""
-            esc = (ch == "\\") and not esc
-            continue
-        if ch in ('"', "'"):
-            in_q, esc = ch, False
-            continue
-        if ch in ("{", "[", "("):
-            depth += 1
-        elif ch in ("}", "]", ")"):
-            depth -= 1
-            if depth <= 0:
-                return i, True
-    return (first_eol if first_eol != -1 else i), False
-
-
-def _scan_balanced_edq_container(text: str, start: int) -> tuple[int, bool]:
-    n, depth, in_s, bs, first_eol, i = len(text), 0, False, 0, -1, start
-    while i < n:
-        ch = text[i]
-        if first_eol == -1 and ch in ("\r", "\n"):
-            first_eol = i
-        if ch == "\\":
-            bs, i = bs + 1, i + 1
-            continue
-        if ch == '"':
-            if bs == 0:
-                return i, False
-            if bs % 4 == 1:
-                in_s = not in_s
-            bs, i = 0, i + 1
-            continue
-        bs, i = 0, i + 1
-        if in_s:
-            continue
-        if ch in ("{", "[", "("):
-            depth += 1
-        elif ch in ("}", "]", ")"):
-            depth -= 1
-            if depth <= 0:
-                return i, True
-    return (first_eol if first_eol != -1 else i), False
-
-
-def scan_balanced_container(text: str, start: int, *, escaped_dq: bool) -> tuple[int, bool]:
-    """Scan balanced JSON/Python/double-JSON container literals ({}, [], ())."""
-    return (
-        _scan_balanced_edq_container(text, start)
-        if escaped_dq
-        else _scan_balanced_json_val(text, start)
-    )
-
-
 _OPEN_QUOTE_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n,;)}]\"'.!?")
 _QUOTED_NEXT_KEY_RE = re.compile(r"""^(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])[ \t]*[:=#]""")
 _BEFORE_KV_ASSIGN_RE = re.compile(
@@ -994,5 +933,5 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
 
 __all__ = [
     "_ACTIVE_ENV_SKIP", "_AMBIGUOUS_ENGLISH_WORDS", "prepare_url_obf_text",
-    "scan_balanced_container", "scan_edq_val", "scan_quoted_val", "strip_ansi_and_ctrl",
+    "scan_edq_val", "scan_quoted_val", "strip_ansi_and_ctrl",
 ]
