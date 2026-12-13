@@ -38,11 +38,8 @@ from dualsense_bridge.doctor._scrub_json import (
 from dualsense_bridge.doctor._scrub_json import (
     scrub_json_text as _scrub_json_text,
 )
-from dualsense_bridge.doctor._scrub_obf import (
-    _OBF_STRIP_RE,
-    _find_wrapped_url_close,
-    prepare_url_obf_text,
-)
+from dualsense_bridge.doctor._scrub_obf import _OBF_STRIP_RE, prepare_url_obf_text
+from dualsense_bridge.doctor._scrub_values import _find_wrapped_url_close
 
 MAX_MANIFEST_BYTES: int = 256 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -94,7 +91,7 @@ _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|us
 _BARE_URL_END_RE = re.compile(rf"(?>[^\s<>`»」』】”）“’‘]++|{_URL_TAG_TOK})*+")
 _DQ_URL_END_RE = re.compile(
     rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
-    r'|"(?![\s;>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
+    r'|"(?![\s;:=>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
 )
 _SQ_URL_END_RE = re.compile(
     rf"(?>[^\s'<>\\]++|{_URL_TAG_TOK}|\\[^\r\n]|'(?=[^\s,;!?)}}\]>.:'\"]))*+"

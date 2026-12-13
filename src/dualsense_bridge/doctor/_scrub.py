@@ -6,6 +6,7 @@ import collections
 import contextlib
 import getpass
 import ipaddress
+import json
 import math
 import os
 import pathlib
@@ -27,14 +28,8 @@ from ._scrub_json import (
     scrub_json_text,
     search_prefix_near_sep,
 )
-from ._scrub_obf import (
-    _ACTIVE_ENV_SKIP,
-    _AMBIGUOUS_ENGLISH_WORDS,
-    _ANSI_ESC_RE,
-    _IPV6_BODY,
-    _find_wrapped_url_close,
-    strip_ansi_and_ctrl,
-)
+from ._scrub_obf import _ANSI_ESC_RE, _IPV6_BODY, strip_ansi_and_ctrl
+from ._scrub_values import _ACTIVE_ENV_SKIP, _AMBIGUOUS_ENGLISH_WORDS, _find_wrapped_url_close
 
 _WIN_SYS_ROOTS = r"(?:Device|SystemRoot|Users|Windows|ProgramData|Program Files(?: \(x86\))?)"
 _QUOTED_PATH_PREFIX = (
@@ -77,7 +72,7 @@ _PROSE_STOPWORDS = (
     r"|был|была|было|были|найден|найдена|найдено|удалён|удален|открыт|закрыт)\b"
 )
 _PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’—–"
-_ATOM_CHAR = rf"(?:[^{_PATH_STOP}.]|\.(?!\s|$)|'(?=[A-Za-z0-9])|,(?=[^{_PATH_STOP}]))"
+_ATOM_CHAR = rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|'(?=[A-Za-z0-9])|,(?=[^{_PATH_STOP}]))"
 _BALANCED_PAREN = rf"\([^{_PATH_STOP}]+\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
 _PATH_SEP = r"(?:\\\\|[\\/])"
@@ -87,11 +82,11 @@ _NO_EXT_WORD = (
 )
 _EXT_WORD = (
     rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}"
-    r"(?=$|[\s\"',;:|<>?*().,;`«»「」『』【】（）“”„‘’])"
+    r"(?=$|[\s\"',;:|<>?*().,;!`«»「」『』【】（）“”„‘’])"
 )
 _EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
 _STOPWORD_NOT_TITLE = rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?-i:[A-Z]))"
-_TAIL_WORD = rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT}"
+_TAIL_WORD = rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG})(?!-(?:\s|$)){_SEG_UNIT}"
 _FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?"
 _JSON_ESC_LB = (
     r"(?:(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])|(?<=\\u001[0-9A-Fa-f])"
@@ -172,11 +167,11 @@ _DOT_MAC_RE = re.compile(
 )
 _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
-    r"""((?:\\"|"(?![ \t]*(?:[,}\]][ \t]*(?:["'}\]\\]|[\s]|$)|[\s]|$))"""
-    r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))|[^\s/?#">}\]\\]|\\(?!"))+)@"""
+    r"""((?:\\"|"(?![ \t]*(?:[:,;=}\])][ \t]*(?:["'}\]\\]|[\s]|$)|[:=]|[\s]|$))"""
+    r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))"""
+    r"""|[^\s/?#">}\]\\»」』】（）“”„‘’]|\\(?!"))+)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
-_SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
 _HOST_ONLY_OR_PORT_RE = re.compile(
     r"^(?:localhost"
     r"|\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_~.-]+)?\](?::\d{1,5})?"
@@ -184,8 +179,6 @@ _HOST_ONLY_OR_PORT_RE = re.compile(
     r"|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?)$",
     re.IGNORECASE,
 )
-_CSV_EMAIL_LOCAL_RE = re.compile(r"^'(?:,[ \t]*|[ \t]+)[A-Za-z0-9._%+-]+$")
-_AFTER_AT_EMAIL_RE = re.compile(r"^(?:[A-Za-z0-9-]++\.)++[A-Za-z]{2,}+(?![A-Za-z0-9.:/'?#])")
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _QUOTED_HEADER_PREFIX_RE = re.compile(
     r"""(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)\s*[:=]\s*""",
@@ -366,24 +359,16 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
         res = _split_url_creds_at(match, body[: em.start()], body[em.start() :])
         if res is not None:
             return res
-    if p > 0 and s[p - 1] in '[{("' and any(c in body for c in ']})"'):
-        scan_end = match.end()
-        lim = min(len(s), scan_end + 128)
-        while scan_end < lim and not s[scan_end].isspace():
-            scan_end += 1
-        split_at = _find_wrapped_url_close(s, p, scan_end)
-        if match.start(2) < split_at < match.end(2):
-            rel = split_at - match.start(2)
-            res = _split_url_creds_at(match, body[:rel], body[rel:])
-            if res is not None:
-                return res
-    if p > 0 and s[p - 1] == "'" and (sm := _SQ_WRAP_STOP_RE.search(body)) is not None:
-        before, tail = body[: sm.start()], body[sm.start() :]
-        after_at = s[match.end() : match.end() + 128]
-        if _CSV_EMAIL_LOCAL_RE.match(tail) and _AFTER_AT_EMAIL_RE.match(after_at):
-            res = _split_url_creds_at(match, before, tail)
-            if res is not None:
-                return res
+    scan_end = match.end()
+    lim = min(len(s), scan_end + 128)
+    while scan_end < lim and not s[scan_end].isspace():
+        scan_end += 1
+    split_at = _find_wrapped_url_close(s, p, scan_end)
+    if match.start(2) < split_at < match.end(2):
+        rel = split_at - match.start(2)
+        res = _split_url_creds_at(match, body[:rel], body[rel:])
+        if res is not None:
+            return res
     return f"{match.group(1)}<redacted>@"
 
 
@@ -405,7 +390,9 @@ def _scrub_prefix_values(
             out.append(text[cursor:val_start])
             cursor = val_start
             continue
-        kq = m.group("kq") if "kq" in prefix_re.groupindex else None
+        kq = m.group("kq") if "kq" in prefix_re.groupindex else (
+            '\\"' if text.startswith('\\"', m.start()) else '"'
+        )
         scanned = scan_prefix_value(
             text, val_start, quoted_only, kq=kq,
             crossed_nl="\n" in text[m.start() : val_start], close_cache=close_cache,
@@ -702,24 +689,33 @@ def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
 
 
 _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|cookie|cred|s[/_]?n", re.I)
-_JSON_U_KEY_ESC_RE = re.compile(r"\\{1,2}u00([2-7][0-9A-Fa-f])")
-_QUOTED_U_KEY_RE = re.compile(
-    r'(?P<q>\\?")([^"\r\n\\]*(?:\\{1,2}u00[2-7][0-9A-Fa-f][^"\r\n\\]*)+)(?P=q)(?=[ \t]*:)'
+_QUOTED_ESC_KEY_RE = re.compile(
+    r'(?:"(?P<mqk>(?:[^"\r\n\\]++|\\(?:u[0-9A-Fa-f]{4}|["\\/bfnrt]))++)"'
+    r'|\\"(?P<muk>(?:[^"\r\n\\]++|\\\\(?:\\"|u[0-9A-Fa-f]{4}|[\\/bfnrt])|\\(?!"))++)\\")'
+    r"[ \t\r\n]*:[ \t\r\n]*"
 )
 
 
-def _decode_ascii_u_key(m: re.Match[str]) -> str:
-    def _dec(u: re.Match[str]) -> str:
-        ch = chr(int(u.group(1), 16))
-        return u.group(0) if ch in ('"', "\\") else ch
-
-    q = m.group("q")
-    return f"{q}{_JSON_U_KEY_ESC_RE.sub(_dec, m.group(2))}{q}"
+def _is_escaped_secret_or_mac_key(raw_body: str) -> bool:
+    if "\\" not in raw_body:
+        return False
+    try:
+        dec = json.loads(f'"{raw_body}"', strict=False)
+    except ValueError:
+        return False
+    if isinstance(dec, str) and "\\" in dec:
+        with contextlib.suppress(ValueError):
+            dec2 = json.loads(f'"{dec}"', strict=False)
+            if isinstance(dec2, str):
+                dec = dec2
+    return isinstance(dec, str) and (_is_json_text_secret_key(dec) or _is_mac_key(dec))
 
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
-    if "\\" in cleaned and "\\u00" in cleaned:
-        cleaned = _QUOTED_U_KEY_RE.sub(_decode_ascii_u_key, cleaned)
+    if "\\" in cleaned and '"' in cleaned and ":" in cleaned:
+        cleaned = _scrub_prefix_values(
+            cleaned, _QUOTED_ESC_KEY_RE, quoted_only=False, key_filter=_is_escaped_secret_or_mac_key
+        )
     if "://" in cleaned and "@" in cleaned:
         cleaned = _URL_CREDS_RE.sub(_scrub_url_creds_repl, cleaned)
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:

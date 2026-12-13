@@ -163,6 +163,7 @@ def _atomic_write_safe_text(dest: pathlib.Path, content: str) -> None:
     fd = os.open(tmp, flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
+            _verify_open_handle_path(fh.fileno(), tmp)
             fh.write(content.encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())

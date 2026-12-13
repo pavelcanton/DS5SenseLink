@@ -11,13 +11,8 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import quote, quote_plus
 
-from ._scrub_obf import (
-    _CTRL_SPACE_RE,
-    _ESCAPE_OR_ZW_RE,
-    _OBF_STRIP_RE,
-    scan_edq_val,
-    scan_quoted_val,
-)
+from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _OBF_STRIP_RE
+from ._scrub_values import scan_edq_val, scan_quoted_val
 
 _JSON_STRUCT_MAX_DEPTH, _JSON_MAX_BYTES = 32, 524288
 _JSON_SAFE_VALS = frozenset({"", "n/a", "none", "<redacted>", "[redacted]", "redacted"})
@@ -210,6 +205,9 @@ def _looks_like_json_open(text: str, start: int) -> tuple[bool, int]:
 
 _JSON_OPEN_SQ_RUN_RE = re.compile(r"\[{34,}")
 _JSON_CLOSE_SQ_RUN_RE = re.compile(r"\]{2,}")
+_LOG_LINE_START_RE = re.compile(
+    r"(?:\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|-]))"
+)
 
 
 def _flush_stack_children(
@@ -243,31 +241,36 @@ def _attach_closed_node(
 
 
 def _flush_and_rewind(
-    text: str,
-    stack: list[tuple[str, int, list[Any], int, bool, int]],
-    roots: list[Any], str_first_open: int, rewind_floor: int, pos: int,
+    text: str, stack: list[tuple[str, int, list[Any], int, bool, int]],
+    roots: list[Any], str_open: int, last_open: int, rfloor: int, pos: int, budget: list[int],
 ) -> tuple[int, int]:
     _flush_stack_children(stack, roots)
-    if str_first_open > rewind_floor:
-        return str_first_open, max(str_first_open, pos - 1)
-    if pos < len(text) and text[pos] in "{[":
-        return pos, rewind_floor
-    return pos + 1, rewind_floor
+    target = last_open if (last_open > rfloor and pos - last_open <= 256) else str_open
+    if target > rfloor and budget[0] > 0:
+        budget[0] -= max(1, pos - target)
+        return target, target
+    return (pos, rfloor) if (pos < len(text) and text[pos] in "{[") else (pos + 1, rfloor)
 
 
-def _scan_json_str_body(text: str, start: int) -> tuple[int, int, bool]:
+def _scan_json_str_body(text: str, start: int, *, allow_nl: bool = True) -> tuple[int, int, bool]:
     """Advance inside a JSON string starting at start; returns (next_i, first_open, closed)."""
-    n, i, esc, first_open = len(text), start, False, -1
-    while i < n:
+    lim, i, esc, first_open = min(len(text), start + _JSON_MAX_BYTES), start, False, -1
+    while i < lim:
         ch = text[i]
         if ch in ("\r", "\n"):
-            return i, first_open, False
+            if not allow_nl:
+                return i, first_open, False
+            nxt_i = i + (2 if text.startswith("\r\n", i) else 1)
+            if nxt_i < lim and _LOG_LINE_START_RE.match(text, nxt_i) is not None:
+                return i, first_open, False
+            esc, i = False, nxt_i
+            continue
         if first_open == -1 and ch in "{[":
             first_open = i
         if not esc and ch == '"':
             return i + 1, first_open, True
         esc, i = (not esc) and ch == "\\", i + 1
-    return n, first_open, False
+    return i, first_open, False
 
 
 def _seek_json_root(
@@ -322,49 +325,50 @@ def _pop_json_close(
     return i + 1
 
 
-def _parse_json_candidate_tree(text: str) -> list[Any]:
+def _parse_json_candidate_tree(text: str, *, allow_nl: bool = True) -> list[Any]:
     """Single-pass strictly O(N) stack parser building (st, en, children, depth, has_q) trees."""
     roots: list[Any] = []
     stack: list[tuple[str, int, list[Any], int, bool, int]] = []
-    n, i, prev_nws, str_open, rfloor = len(text), 0, "", -1, -1
+    n, i, prev_nws, s_op, l_op, rf, bgt = len(text), 0, "", -1, -1, -1, [max(4096, len(text) * 2)]
     while True:
         if i >= n:
             if not stack:
                 break
-            nxt, rfloor = _flush_and_rewind(text, stack, roots, str_open, rfloor, n)
+            nxt, rf = _flush_and_rewind(text, stack, roots, s_op, l_op, rf, n, bgt)
             if nxt >= n:
                 break
-            i, prev_nws, str_open = nxt, "", -1
+            i, prev_nws, s_op, l_op = nxt, "", -1, -1
             continue
         if not stack:
             i, prev_nws = _seek_json_root(text, i, stack)
-            str_open = -1
+            s_op = l_op = -1
             continue
         ch = text[i]
         if ch == '"' and prev_nws in "{[:,":
             p_cl, p_st, p_ch, p_dep, _, p_rep = stack[-1]
             stack[-1] = (p_cl, p_st, p_ch, p_dep, True, p_rep)
-            ni, new_open, ok = _scan_json_str_body(text, i + 1)
-            if new_open > rfloor and (str_open == -1 or new_open < str_open):
-                str_open = new_open
+            ni, new_open, ok = _scan_json_str_body(text, i + 1, allow_nl=allow_nl)
+            if new_open > rf:
+                l_op, s_op = new_open, (new_open if (s_op == -1 or new_open < s_op) else s_op)
             if ok:
                 i, prev_nws = ni, '"'
                 continue
-            i, rfloor = _flush_and_rewind(text, stack, roots, str_open, rfloor, ni)
-            prev_nws, str_open = "", -1
+            i, rf = _flush_and_rewind(text, stack, roots, s_op, l_op, rf, ni, bgt)
+            prev_nws, s_op, l_op = "", -1, -1
             continue
         if (prev_nws == '"' and ch not in " \t\r\n:,}]") or ch == '"':
-            i, rfloor = _flush_and_rewind(text, stack, roots, str_open, rfloor, i)
-            prev_nws, str_open = "", -1
+            i, rf = _flush_and_rewind(text, stack, roots, s_op, l_op, rf, i, bgt)
+            prev_nws, s_op, l_op = "", -1, -1
             continue
         if ch in "{[":
             prev_nws, i = ch, _push_json_open(text, i, stack)
         elif ch in "}]" and stack[-1][0] == ch:
-            i = _pop_json_close(text, i, stack, roots)
-            prev_nws, str_open = ch, (-1 if not stack else str_open)
+            i, prev_nws = _pop_json_close(text, i, stack, roots), ch
+            if not stack:
+                s_op = l_op = -1
         elif ch not in _JSON_OUTSIDE_STR_CHARS or ch in "}]":
-            i, rfloor = _flush_and_rewind(text, stack, roots, str_open, rfloor, i)
-            prev_nws, str_open = "", -1
+            i, rf = _flush_and_rewind(text, stack, roots, s_op, l_op, rf, i, bgt)
+            prev_nws, s_op, l_op = "", -1, -1
         else:
             prev_nws, i = (ch if ch not in " \t\r\n" else prev_nws), i + 1
     return roots
@@ -379,7 +383,9 @@ def _find_unquoted_json_tok(text: str, st: int, en: int, tok: str) -> int:
     return -1
 
 
-def _select_valid_json_spans(text: str, roots: list[Any]) -> list[tuple[int, int]]:
+def _select_valid_json_spans(
+    text: str, roots: list[Any], *, nl_retry: bool = True
+) -> list[tuple[int, int]]:
     out: list[tuple[int, int]] = []
     valid_raw: set[str] = set()
     work: list[tuple[Any, int]] = [(node, -1) for node in reversed(roots)]
@@ -414,6 +420,11 @@ def _select_valid_json_spans(text: str, roots: list[Any]) -> list[tuple[int, int
             next_err = -1
         if ch_list:
             work.extend((ch, next_err) for ch in reversed(ch_list))
+        if nl_retry and err_pos == -1 and ("\n" in raw or "\r" in raw):
+            sub_s = raw[1:]
+            sub_r = _parse_json_candidate_tree(sub_s, allow_nl=False)
+            for a, b in _select_valid_json_spans(sub_s, sub_r, nl_retry=False):
+                out.append((st + 1 + a, st + 1 + b))
     if len(out) > 1:
         out.sort(key=lambda sp: (sp[0], -sp[1]))
     return out
@@ -625,17 +636,7 @@ def _scrub_json_str(node: str, ctx: _JsonCtx, rem_depth: int) -> str:
             is_secret_key=is_sec, is_mac_key=is_mac, mask_mac=mask_mac,
             extra_secrets=extra_secrets, max_depth=rem_depth - 1,
         )
-    plain = scrub_leaf(work)
-    if '"' in plain and ("{" in plain or "[" in plain) and ("\n" in plain or "\r" in plain):
-        flat = plain.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-        post_m, post_p = mask_embedded_json_spans(flat, extra_secrets=extra_secrets)
-        if post_p:
-            return restore_masked_json_spans(
-                post_m, post_p, scrub_leaf=scrub_leaf, norm_fn=norm_fn,
-                is_secret_key=is_sec, is_mac_key=is_mac, mask_mac=mask_mac,
-                extra_secrets=extra_secrets, max_depth=rem_depth - 1,
-            )
-    return plain
+    return scrub_leaf(work)
 
 
 def _scrub_json_node(node: Any, ctx: _JsonCtx, rem_depth: int, tree_depth: int = 0) -> Any:
@@ -694,9 +695,6 @@ _PY_STR_PREFS_1: frozenset[str] = frozenset("bBrRuUfF")
 _PY_STR_PREFS_2: frozenset[str] = frozenset({"rb", "br", "rf", "fr"})
 _QUOTE_NO_OPEN_PREV: frozenset[str] = frozenset(")]}`")
 _WIN_PATH_CLOSE_NEXT: frozenset[str] = frozenset(" \t,;)[]}")
-_LOG_LINE_START_RE = re.compile(
-    r"(?:\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|-]))"
-)
 
 
 _StackState = tuple[list[tuple[str, int, int]], dict[str, int], dict[str, int]]
