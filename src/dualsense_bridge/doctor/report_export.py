@@ -190,14 +190,15 @@ def _render_items_section(report_dict: Mapping[str, Any]) -> list[str]:
     for item in items:
         if not isinstance(item, Mapping):
             continue
-        lvl = _md_cell(item.get("level", "info")).upper()
-        code = _md_cell(item.get("code", "UNKNOWN"))
+        lvl = (_md_cell(item.get("level", "info")) or "info").upper()
+        raw_code = _md_cell(item.get("code", "UNKNOWN"), escape_pipe=False) or "none"
+        code = raw_code.replace("|", "\\|")
         title = _md_cell(item.get("title", ""))
         summary = _md_cell(item.get("summary", ""))
         lines.append(f"| `{lvl}` | `{code}` | {title} | {summary} |")
         rec = item.get("recommendation")
         if rec and lvl in ("WARN", "ERROR"):
-            recs.append(f"- **`{code}`:** {_md_cell(rec)}")
+            recs.append(f"- **`{raw_code}`:** {_md_cell(rec, escape_pipe=False)}")
     if recs:
         lines.extend(["", "### Recommended Actions", ""])
         lines.extend(recs)

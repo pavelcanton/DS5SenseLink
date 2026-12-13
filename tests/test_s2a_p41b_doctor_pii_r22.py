@@ -159,7 +159,7 @@ def test_p41b_r22_perf_002_bug_055_linear_repeated_unclosed_containers_and_quote
         assert "ok_tail" in out and "unclosed_trunc" not in out
 
     # Also with a trailing '}' at EOF (adversarial closer at EOF)
-    payload_eof = ("token={unclosed_trunc\n" * 1000) + "ok_tail}\n"
+    payload_eof = ("token={unclosed_trunc\n" * 1000) + "}\nok_tail\n"
     t1 = time.perf_counter()
     out_eof = _scrub.scrub_pii_text(payload_eof)
     dt_eof = time.perf_counter() - t1

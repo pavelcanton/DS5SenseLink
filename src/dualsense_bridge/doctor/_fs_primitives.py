@@ -27,10 +27,13 @@ from dualsense_bridge.doctor._scrub import (
     scrub_pii_text,
 )
 from dualsense_bridge.doctor._scrub_json import (
+    mask_embedded_json_spans as _mask_embedded_json_spans,
+)
+from dualsense_bridge.doctor._scrub_json import (
     may_be_top_level_json as _may_be_top_level_json,
 )
 from dualsense_bridge.doctor._scrub_json import (
-    scrub_embedded_json_text as _scrub_embedded_json_text,
+    restore_masked_json_spans as _restore_masked_json_spans,
 )
 from dualsense_bridge.doctor._scrub_json import (
     scrub_json_text as _scrub_json_text,
@@ -63,7 +66,7 @@ _WIN_PATH_RE = re.compile(
     r"(?:\\|(?=$|[\s'\"()\[\],;]))"
     r"|(?<![A-Za-z0-9_:/])/(?:Users|home)/)"
     r"(?:(?![A-Za-z]:[\\/]| (?:and )?(?:https?://|\\\\|//|(?i:\\Device\\)|\\\?\?\\))"
-    r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
+    r"(?:[^\r\n'\":|<>?*`«»「」『』【】（）“”„]|'(?=[A-Za-z0-9_])))*"
 )
 _URL_HOST_START_RE = re.compile(r"(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])")
 _JSON_WS_ESC = r"(?:[nrtfb]|u00(?:[01][0-9A-Fa-f]|20|85|[Aa]0)|u202[89])"
@@ -746,23 +749,24 @@ def scrub_url_secrets(
                 structured = pat.sub("<redacted>", structured)
             cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", structured)).strip()
             return _truncate_scrubbed(cleaned, max_len)
-    plain = _scrub_url_plain(text, extra_pats=extra_pats, keep_nl=False)
-    if ('"' in plain) and ("{" in plain or "[" in plain):
-        embedded = _scrub_embedded_json_text(
-            plain,
-            scrub_leaf=_leaf_json,
-            norm_fn=_norm_url_json_text,
-            is_secret_key=_is_json_text_secret_key,
-            is_mac_key=_is_mac_key,
-            mask_mac=mask_mac_address,
-            single_line=True,
-        )
-        if embedded is not None:
-            for pat in extra_pats:
-                embedded = pat.sub("<redacted>", embedded)
-            cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", embedded)).strip()
-            return _truncate_scrubbed(cleaned, max_len)
-    return _truncate_scrubbed(plain, max_len)
+    masked, pairs = _mask_embedded_json_spans(text, extra_secrets=extra_secrets)
+    plain = _scrub_url_plain(masked, extra_pats=extra_pats, keep_nl=False)
+    if not pairs:
+        return _truncate_scrubbed(plain, max_len)
+    restored = _restore_masked_json_spans(
+        plain,
+        pairs,
+        scrub_leaf=_leaf_json,
+        norm_fn=_norm_url_json_text,
+        is_secret_key=_is_json_text_secret_key,
+        is_mac_key=_is_mac_key,
+        mask_mac=mask_mac_address,
+        single_line=True,
+    )
+    for pat in extra_pats:
+        restored = pat.sub("<redacted>", restored)
+    cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", restored)).strip()
+    return _truncate_scrubbed(cleaned, max_len)
 
 
 def _read_prev_manifest_bytes(
