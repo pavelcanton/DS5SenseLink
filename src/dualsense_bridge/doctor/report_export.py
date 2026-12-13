@@ -15,11 +15,10 @@ from dualsense_bridge.doctor._diag_log import (
     read_last_crash,
 )
 from dualsense_bridge.doctor._scrub import (
-    _CTRL_SPACE_RE,
-    _ESCAPE_OR_ZW_RE,
     _MAX_SCRUB_DEPTH,
     _is_secret_object,
     _is_sensitive_key,
+    _normalize_policy_key,
     _scrub_diag_value,
     _scrub_pii_text,
 )
@@ -32,26 +31,26 @@ _SENSITIVE_META_KEYS: frozenset[str] = frozenset(
         "api_key", "apikey", "access_token", "auth_token", "authorization",
         "backup_dir", "bt_mac", "client_secret", "cookie", "device_mac",
         "device_path", "dir", "endpoint_id", "hid_path", "host", "hostname",
-        "install_dir", "instance_id", "mac", "mac_address", "pass", "passwd",
-        "password", "path", "private_key", "pwd", "refresh_token", "secret",
-        "serial", "serial_number", "staged_path", "target_dir", "token",
-        "user", "username",
+        "install_dir", "instance_id", "mac", "mac_address", "macaddress", "pass",
+        "passwd", "password", "path", "private_key", "pwd", "refresh_token",
+        "s/n", "s_n", "secret", "serial", "serial_number", "sn", "staged_path",
+        "target_dir", "token", "user", "username",
     }
 )
 _SENSITIVE_META_TOKENS: tuple[str, ...] = (
     "password", "passwd", "secret", "token", "serial", "apikey", "api_key",
     "private_key", "privatekey", "authorization", "credential", "cookie",
     "username", "user_name", "hostname", "host_name", "endpoint_id",
-    "endpointid", "instance_id", "instanceid", "mac_addr", "_mac", "mac_",
-    "install_dir", "target_dir", "staged_path", "backup_dir", "device_path",
-    "hid_path",
+    "endpointid", "instance_id", "instanceid", "mac_addr", "macaddr", "_mac",
+    "mac_", "install_dir", "target_dir", "staged_path", "backup_dir",
+    "device_path", "hid_path",
 )
 
 
 def _is_sensitive_meta_key(norm_key: str) -> bool:
     if _is_sensitive_key(norm_key):
         return True
-    clean = _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", norm_key))
+    clean = _normalize_policy_key(norm_key)
     leaf = clean.replace("\\", "/").rsplit("/", 1)[-1]
     return (
         clean in _SENSITIVE_META_KEYS

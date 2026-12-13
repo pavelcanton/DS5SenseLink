@@ -992,3 +992,172 @@ def test_p41b_r7_scanner_incremental_obf_multi_url_and_meta() -> None:
         assert bad not in dumped
 
 
+# ---------------------------------------------------------------------------
+# Round 8 regressions: O(N) collapse-first obf, pass order, quoted headers,
+# unquoted-between-quoted KV, multi-URL obf split, paren URLs & key policy
+# ---------------------------------------------------------------------------
+def test_p41b_r8_linear_dual_obf_pass_order_quotes_and_urls() -> None:
+    # 1. O(N) performance on dense ANSI/NUL spans & 30KB VT-separated URLs (SEC-004 / PERF-002)
+    t0 = time.perf_counter()
+    _scrub.scrub_pii_text(("a" * 3500) + ("\x00b" * 200))
+    out_4k = _scrub.scrub_pii_text(("x\x1b[31m" * 4000) + "Bearer synth_end_999")
+    assert "synth_end_999" not in out_4k
+    assert (time.perf_counter() - t0) < 0.35
+
+    t_vt = time.perf_counter()
+    vt_30k = "\x0b".join(f"https://ex{i}.invalid/p?t=sec{i}" for i in range(600))
+    vt_out = _fs_primitives.scrub_url_secrets(vt_30k, max_len=40000)
+    assert (time.perf_counter() - t_vt) < 0.35 and "sec599" not in vt_out
+
+    # 2. Mid-token, base64-pad, long-token & UI-word obfuscation (SEC-004)
+    obf_cases = [
+        ("Bearer eyJhbGciOiJIUzI1NiJ9\x1b[0mpayload_b64_pad==", ("payload_b64_pad",)),
+        ("api_key=tok_prefix\x1b[0mpayload_kv_b64==", ("payload_kv_b64",)),
+        ("api_key=tok_prefix\x1b[0mpayload_colon:secret_tail", ("secret_tail",)),
+        ("Bearer " + ("X" * 4200) + "\x1b[0mtail_4200_secret", ("tail_4200_secret",)),
+        ("alice@\u200bcorp.example.com", ("corp.example.com", "alice")),
+        ("alice@\x1b[31mexample.com", ("example.com", "alice")),
+        ("alice@\x00example.com", ("example.com", "alice")),
+        ("alice@corp.\x1b[31mexample.com", ("example.com", "alice")),
+        ("contact alice@exa\x1b[31mmple.com now", ("mple.com", "alice")),
+        ("alice\u200b.smith@corp.example.com", ("alice", "smith")),
+        ("192.168\x1b[0m.1.50", ("192.168", ".1.50")),
+        ("10.0.\x1b[31m0.42", ("10.0", "0.42")),
+        ("2001:db8:\u200b:1", ("2001:db8",)),
+        ("fe80::\u200b1234:5678", ("1234:5678",)),
+        ("aa:bb:cc\u200b:dd:ee:ff", ("aa:bb:cc", "dd:ee:ff")),
+        ("11:22:33:\x1b[31m44:55:66", ("11:22:33", "44:55:66")),
+        ("aabb.\x1b[0mccdd.eeff", ("aabb", "ccdd.eeff")),
+        ("USB\\VID_054C&\x1b[31mPID_0CE6\\serial999", ("serial999",)),
+        ("BTHENUM\\DEV_\x1b[0maabbccddeeff", ("aabbccddeeff",)),
+        (
+            "{0.0.0.00000000}.\x1b[31m{12345678-1234-1234-1234-1234567890ab}",
+            ("1234567890ab",),
+        ),
+        ("%user\x1b[0mprofile%\\documents\\secret.txt", ("secret.txt",)),
+        ("error\x1b[31mC\x1b[0m:Users\\AlicePriv\\secret.txt", ("AlicePriv",)),
+        (
+            '{\\"\ufeffCookie\\": \\"sid=synth_bom_edq_real_999\\"}',
+            ("synth_bom_edq_real_999",),
+        ),
+        (
+            '{\\"\x00Authorization\\": \\"Basic synth_nul_edq_999\\"}',
+            ("synth_nul_edq_999",),
+        ),
+    ]
+    for raw, bads in obf_cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+    assert _scrub.scrub_pii_text("Dual\x1b[1mSense") == "DualSense"
+
+    # 3. Pass order, quoted HTTP headers with unquoted values, & quote scanner (SEC-005)
+    sec5_cases = [
+        ('"Authorization": Basic c2VjcmV0OnBhc3M=', ("c2VjcmV0OnBhc3M=",)),
+        (
+            '"Cookie": theme=dark; session_id=synth_ck_leak_999; csrf=synth_csrf_999',
+            ("synth_ck_leak_999", "synth_csrf_999"),
+        ),
+        (
+            "'Proxy-Authorization': Digest username=alice, response=synth_pa_999",
+            ("synth_pa_999",),
+        ),
+        ("Token: Bearer tok_ui_jwt_999", ("tok_ui_jwt_999",)),
+        ("auth_token: Bearer eyJhbGci.payload.sig999", ("sig999",)),
+        (
+            "secret: C:\\Users\\Иван Петров\\Мои документы\\пароли.txt",
+            ("Петров", "пароли.txt"),
+        ),
+        ("password: /Users/Alice Smith/my keys/pass.txt", ("Smith", "pass.txt")),
+        ("serial: USB\\VID_054C&PID_0CE6\\my_serial_999", ("my_serial_999",)),
+        ('api_key="first\\" status=ok token="second_secret_dq"', ("first", "second_secret_dq")),
+        (
+            'api_key="first\\", ok=true, token="second_secret_comma"',
+            ("first", "second_secret_comma"),
+        ),
+        ("api_key='first\\' status=ok token='second_secret_sq'", ("first", "second_secret_sq")),
+        (
+            'api_key=\\"first\\\\\\" status=ok token=\\"second_secret_edq\\"',
+            ("first", "second_secret_edq"),
+        ),
+        (
+            'dir="C:\\Users\\Alice\\" Cookie: a=1", session_id=cookie_tail_leak',
+            ("Alice", "cookie_tail_leak"),
+        ),
+        ('{"password": "foo\\"} super_secret_tail_999', ("super_secret_tail_999",)),
+        ('password="foo\\" user: alice_secret_999', ("alice_secret_999",)),
+    ]
+    for raw, bads in sec5_cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+    assert "status=ok" in _scrub.scrub_pii_text(
+        'api_key="first\\" status=ok token="second_secret_dq"'
+    )
+
+    # 4. Multi-URL obf split (NUL/ZWSP/BOM/ANSI/long-ANSI) & parentheses in URLs (SEC-003)
+    for sep in ("\x00", "\u200b", "\ufeff", "\x1b[0m\x1b[32m", "\x0b" + ("\x1b[31m" * 20)):
+        raw_multi = (
+            "https://a.ex/long_path_1234567890123456"
+            + sep
+            + "https://alice_u:pw_multi_999@localhost:8080/y?k=q_multi_999"
+        )
+        m_out = _fs_primitives.scrub_url_secrets(raw_multi, max_len=500)
+        assert "pw_multi_999" not in m_out and "q_multi_999" not in m_out, f"Leaked: {m_out!r}"
+    for raw_paren, bads in (
+        (
+            "https://example.com/p?cb=(fn)&sig=sig_paren_leak&user=alice_priv#frag_paren_leak",
+            ("sig_paren_leak", "alice_priv", "frag_paren_leak"),
+        ),
+        ("https://user:p)ass_paren@example.com/p", ("user:", "ass_paren")),
+        ("https://alice:pa(ss)99@localhost:8080/api", ("alice:", "pa(ss)99")),
+    ):
+        p_out = _fs_primitives.scrub_url_secrets(raw_paren)
+        p_pii = _scrub.scrub_pii_text(raw_paren)
+        for bad in bads:
+            assert bad not in p_out, f"{bad!r} leaked in scrub_url_secrets: {p_out!r}"
+            if "@" in raw_paren:
+                assert bad not in p_pii, f"{bad!r} leaked in scrub_pii_text: {p_pii!r}"
+    assert _fs_primitives.scrub_url_secrets("See (https://example.com/p?tok=secret) done") == (
+        "See (https://example.com/p) done"
+    )
+
+    # 5. Unified key policy & non-JSON object fallback (SEC-006 / PERF-002)
+    class _OpaquePathObj:
+        def __str__(self) -> str:
+            return r"C:\Users\OpaqueAlice\secret.bin"
+
+    meta_keys = {
+        "private key": "s_sp1",
+        "api.key": "s_dot2",
+        "user name": "s_sp3",
+        "host.name": "s_dot4",
+        "sn": "s_sn5",
+        "s/n": "s_sn6",
+        "macAddress": "aabbccddeeff",
+        "bt-mac": "112233445566",
+        "mac\u200b_address": "112233445566",
+        "opaque": _OpaquePathObj(),
+    }
+    expected_bad = (
+        "s_sp1", "s_dot2", "s_sp3", "s_dot4", "s_sn5", "s_sn6",
+        "aabbccddeeff", "112233445566", "OpaqueAlice",
+    )
+    diag_out = _scrub.scrub_diag_value(meta_keys)
+    dumped_diag = json.dumps(diag_out, allow_nan=False)
+    for bad in expected_bad:
+        assert bad not in dumped_diag, f"{bad!r} leaked in diag: {dumped_diag!r}"
+    rep_meta = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3241,
+        items=(DiagnosticItem(code="K1", title="T", level="ok", summary="S", details=meta_keys),),
+    )
+    bundle_meta = report_export.build_doctor_export_bundle(
+        rep_meta, app_version="0.8.2", os_build=22631, device_meta=meta_keys
+    )
+    dumped_b = json.dumps(bundle_meta, allow_nan=False)
+    for bad in expected_bad:
+        assert bad not in dumped_b, f"{bad!r} leaked in bundle: {dumped_b!r}"
+
+
+
