@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import functools
 import getpass
 import ipaddress
 import math
@@ -13,6 +14,12 @@ import re
 import socket
 from collections.abc import Callable, Mapping
 from typing import Any
+
+from ._scrub_obf import (
+    _ANSI_ESC_RE as _ANSI_ESC_RE,
+)
+from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _IPV6_BODY
+from ._scrub_obf import strip_ansi_and_ctrl as _strip_obf_text
 
 _QUOTED_PATH_PREFIX = (
     r"(?:\\\\\\\\[?.]\\\\(?:UNC\\\\[^\\\r\n\"'\s]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
@@ -105,7 +112,8 @@ _QUOTED_HEADER_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _RAW_HEADER_PREFIX_RE = re.compile(
-    r"""(?:(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)\s*[:=]\s*(?!["']|\\")"""
+    r"""(?:(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)"""
+    r"""\s*[:=](?![ \t]*(?:["']|\\"))[ \t]*"""
     r"""|\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?!["']|\\")\s*[:=]\s*)""",
     re.IGNORECASE,
 )
@@ -128,7 +136,8 @@ _KV_PREFIX_RE = re.compile(
 _UQ_VAL_RE = re.compile(r"""[^\s,;)"'&}]+""")
 _NEXT_JSON_KEY_RE = re.compile(r"""^[ \t]*,[ \t]*"[^"\r\n]{1,64}"[ \t]*:""")
 _KV_AFTER_ESC_RE = re.compile(
-    r"""^(?:[ \t]*[,;&)}\]]|[ \t]+[A-Za-z0-9_-]{1,64}[ \t]*[:=#])"""
+    r"""^(?:[ \t]*[,;&)}\]]|[ \t]+(?:(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])"""
+    r"""|[A-Za-z0-9_-]{1,64})[ \t]*[:=#])"""
 )
 _ONLY_CLOSERS_EOL_RE = re.compile(r"""^[ \t]*[}\])]*[ \t]*(?:$|[\r\n])""")
 _EDQ_NEXT_JSON_RE = re.compile(r"""^[ \t]*(?:,[ \t]*\\"(?![\\])|[}\]][ \t]*")""")
@@ -156,7 +165,6 @@ _WASAPI_ENDPOINT_RE = re.compile(
     r"\{[0-9.]+\}\.\{[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}",
     re.IGNORECASE,
 )
-_IPV6_BODY = r"(?:[0-9A-Fa-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})"
 _IPV6_ZONE = r"(?:%[A-Za-z0-9_~-]+(?:\.[A-Za-z0-9_~-]+)*)?"
 _IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
 _IPV6_CANDIDATE_RE = re.compile(
@@ -194,7 +202,8 @@ _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", 
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "serial", "token", "secret", "api_key", "apikey", "password", "passwd", "private_key",
     "privatekey", "authorization", "cookie", "credential", "username", "user_name", "hostname",
-    "host_name", "endpoint_id", "endpointid", "instance_id", "instanceid",
+    "host_name", "endpoint_id", "endpointid", "instance_id", "instanceid", "install_dir",
+    "target_dir", "staged_path", "backup_dir", "device_path", "hid_path",
 )
 _KEY_SEP_TRANS = str.maketrans({"-": "_", " ": "_", ".": "_"})
 _MAX_SCRUB_DEPTH, _MAX_SCRUB_NODES = 32, 4096
@@ -266,18 +275,24 @@ def _scrub_home_dir(text: str) -> str:
     return cleaned
 
 
-_OPEN_QUOTE_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n,;)}]")
+_OPEN_QUOTE_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n,;)}]\"'.!?")
+_QUOTED_NEXT_KEY_RE = re.compile(r"""^(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])[ \t]*[:=#]""")
+_BEFORE_KV_ASSIGN_RE = re.compile(
+    r"""(?:^|[\s,;&({\[])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])?[ \t]*[:=#][ \t]*$"""
+)
 
 
-def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int) -> bool:
+def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int, q_tok: str) -> bool:
+    tail = text[quote_pos : quote_pos + 80]
+    if _QUOTED_NEXT_KEY_RE.match(tail):
+        return True
     if after_pos >= len(text) or text[after_pos] in _OPEN_QUOTE_STOP_CHARS:
         return False
-    j = quote_pos - 1
-    while j >= 0 and text[j] in (" ", "\t"):
-        j -= 1
-    if j < 0 or text[j] not in (":", "=", "#"):
+    if not _BEFORE_KV_ASSIGN_RE.search(text[max(0, quote_pos - 72) : quote_pos]):
         return False
-    return not (text[j] == "=" and j > 0 and text[j - 1] == "=")
+    eol = text.find("\n", after_pos)
+    line_rest = text[after_pos:] if eol == -1 else text[after_pos:eol]
+    return q_tok in line_rest
 
 
 def _scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
@@ -292,7 +307,7 @@ def _scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
             if bs == 0:
                 return i, text[start + 2 : i], '\\"', '\\"'
             if bs % 4 == 1:
-                if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1):
+                if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1, '\\"'):
                     return cand, text[start + 2 : max(start + 2, cand - 2)], '\\"', '\\"'
                 return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
             if bs % 4 == 3:
@@ -322,7 +337,7 @@ def _scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
             continue
         if ch == q:
             if bs % 2 == 0:
-                if cand != -1 and _is_opening_kv_quote(text, i, i + 1):
+                if cand != -1 and _is_opening_kv_quote(text, i, i + 1, q):
                     return cand, text[start + 1 : max(start + 1, cand - 1)], q, q
                 return i + 1, text[start + 1 : i], q, q
             tail = text[i + 1 : i + 96]
@@ -397,15 +412,20 @@ def _is_structured_quote_close(text: str, pos: int) -> bool:
     return j >= n or text[j] in _STRUCT_CLOSE_CHARS
 
 
+def _is_win_path_quote_body(text: str, open_pos: int) -> bool:
+    head = text[open_pos + 1 : open_pos + 5]
+    return head.startswith("\\\\") or (len(head) >= 3 and head[0].isalpha() and head[1:3] == ":\\")
+
+
 def _advance_quote_state(
-    text: str, start: int, end: int, state: tuple[str | None, str]
-) -> tuple[str | None, str]:
-    in_q, open_delim = state
+    text: str, start: int, end: int, state: tuple[str | None, str, int]
+) -> tuple[str | None, str, int]:
+    in_q, open_delim, q_pos = state
     i, bs = start, 0
     while i < end:
         ch = text[i]
         if ch in ("\r", "\n"):
-            in_q, open_delim, bs = None, "", 0
+            in_q, open_delim, q_pos, bs = None, "", -1, 0
             i += 1
             continue
         if ch == "\\":
@@ -413,21 +433,19 @@ def _advance_quote_state(
             i += 1
             continue
         if in_q is not None:
-            if ch == in_q and (
-                bs % 2 == 0
-                or (
-                    open_delim == "="
-                    and (i + 1 >= end or text[i + 1] in (" ", "\t", ",", ";", ")", "]", "}"))
-                )
-            ):
-                in_q, open_delim = None, ""
+            can_close_bs = (
+                (open_delim == "=" or (q_pos >= 0 and _is_win_path_quote_body(text, q_pos)))
+                and (i + 1 >= end or text[i + 1] in (" ", "\t", ",", ";", ")", "]", "}"))
+            )
+            if ch == in_q and (bs % 2 == 0 or can_close_bs):
+                in_q, open_delim, q_pos = None, "", -1
         elif ch in ('"', "'"):
             delim = _structured_open_delim(text, i)
             if delim is not None:
-                in_q, open_delim = ch, delim
+                in_q, open_delim, q_pos = ch, delim, i
         bs = 0
         i += 1
-    return in_q, open_delim
+    return in_q, open_delim, q_pos
 
 
 def _scan_raw_header_end(text: str, start: int, in_q: str | None) -> int:
@@ -447,7 +465,7 @@ def _scan_raw_header_end(text: str, start: int, in_q: str | None) -> int:
 def _scrub_raw_http_headers(text: str) -> str:
     out: list[str] = []
     cursor, n = 0, len(text)
-    q_state: tuple[str | None, str] = (None, "")
+    q_state: tuple[str | None, str, int] = (None, "", -1)
     while cursor < n:
         m = _RAW_HEADER_PREFIX_RE.search(text, cursor)
         if m is None:
@@ -551,196 +569,16 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
 _EMAIL_PII_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
 )
-_ANSI_ESC_PAT = (
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?|[@-Z\\-_])"
-    r"|\x9b[0-?]*[ -/]*[@-~]"
-    r"|\x9d[^\x9c\x07\r\n]*(?:\x9c|\x07)?"
-)
-_ANSI_ESC_RE = re.compile(_ANSI_ESC_PAT)
-_ZW_BIDI_PAT = r"[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
-_ZW_BIDI_RE = re.compile(_ZW_BIDI_PAT + "+")
-_ESCAPE_OR_ZW_RE = re.compile(rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT})+")
-_CTRL_SPACE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]+")
-_OBF_STRIP_RE = re.compile(
-    rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT}|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff])+"
-)
-_LINE_BREAK_CTRL_RE = re.compile(r"[\x85\u2028\u2029]")
-_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
-_CUT_PATH_START_RE = re.compile(
-    r"^(?:[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
-    r"|/(?:Users|home|mnt/[a-z])/"
-    r"|~[\\/]"
-    r"|\\\\(?:[?.]\\|Device\\|SystemRoot\\|Users\\|[^\\\r\n\s\"',;:|<>?*]+\\)"
-    r"|%[A-Za-z_][A-Za-z0-9_()]*%[\\/])",
-    re.IGNORECASE,
-)
-_CUT_SECRET_START_RE = re.compile(
-    r"^(?:Bearer[ \t]"
-    r"|(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)\s*[:=]"
-    r"|(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn|api[_-]?key|apikey|token"
-    r"|password|passwd|secret|private[_-]?key|privatekey|credential"
-    r"|mac(?:[\s_-]?address)?)\s*[:=#]"
-    r"|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}"
-    r"|sk-[A-Za-z0-9_-]{6,}"
-    r"|(?:BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?|USB|HID)[\\#]"
-    r"|(?:https?|ftp|sftp|ws|wss|file)://)",
-    re.IGNORECASE,
-)
-_CUT_IPV4_START_RE = re.compile(r"^((?:\d{1,3}\.){3}\d{1,3})(?![0-9.])")
-_CUT_MAC_START_RE = re.compile(
-    r"^(?:(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}(?![0-9A-Fa-f.])"
-    r"|(?:[0-9A-Fa-f]{2}([:-])){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f]))"
-)
-_CUT_IPV6_START_RE = re.compile(rf"^({_IPV6_BODY})")
-_CUT_IPV4_END_RE = re.compile(r"(?<![0-9.])((?:\d{1,3}\.){3}(\d{1,3}))$")
-_CUT_MAC_END_RE = re.compile(
-    r"(?:(?<![0-9A-Fa-f.])(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}"
-    r"|(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}([:-])){5}[0-9A-Fa-f]{2})$"
-)
-_CUT_IPV6_END_RE = re.compile(rf"(?<![0-9A-Fa-f:])({_IPV6_BODY})$")
-_CUT_EMAIL_END_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_MULTI_US_RE = re.compile(r"_+")
+_SLASH_SPACE_RE = re.compile(r"\s*/\s*")
+_MASKED_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:\*\*:\*\*:\*\*$")
 
 
-def _vt_inside_url_userinfo(text: str, start: int, end: int) -> bool:
-    before = text[max(0, start - 128) : start]
-    s_idx = before.rfind("://")
-    if s_idx == -1 or any(ch in before[s_idx:] for ch in (" ", "\t", "\r", "\n")):
-        return False
-    after = text[end : end + 128]
-    for ch in after:
-        if ch == "@":
-            return True
-        if ch in (" ", "\t", "\r", "\n", "/", "?", "#"):
-            return False
-    return False
-
-
-def _hex_run_len(text: str, pos: int, step: int) -> int:
-    cnt, n = 0, len(text)
-    while 0 <= pos < n and text[pos] in _HEX_CHARS and cnt < 5:
-        cnt += 1
-        pos += step
-    return cnt
-
-
-def _is_valid_ipv6_str(cand: str) -> bool:
-    try:
-        ipaddress.IPv6Address(cand)
-        return True
-    except ValueError:
-        return False
-
-
-def _cut_needs_right_space(
-    s: str, c: int, prev_ch: str, active_lows: tuple[str, ...]
-) -> bool:
-    if not (prev_ch.isalnum() or prev_ch in ("_", "-")):
-        return False
-    right = s[c : c + 64]
-    if _CUT_PATH_START_RE.match(right) or _CUT_SECRET_START_RE.match(right):
-        return True
-    if not prev_ch.isdigit() and _CUT_IPV4_START_RE.match(right):
-        return True
-    if prev_ch not in (".", ":", "-") and _CUT_MAC_START_RE.match(right):
-        return True
-    if prev_ch != ":":
-        v6m = _CUT_IPV6_START_RE.match(right)
-        if v6m is not None and _is_valid_ipv6_str(v6m.group(1)):
-            l_hex = _hex_run_len(s, c - 1, -1)
-            r_hex = _hex_run_len(s, c, 1)
-            if l_hex == 0 or l_hex + r_hex > 4:
-                return True
-    if active_lows:
-        right_low = right.lower()
-        if any(right_low.startswith(tok) for tok in active_lows):
-            return True
-    return False
-
-
-def _cut_needs_left_space(
-    s: str, c: int, next_ch: str, active_lows: tuple[str, ...]
-) -> bool:
-    if not (next_ch.isalnum() or next_ch == "_"):
-        return False
-    left = s[max(0, c - 64) : c]
-    v4m = _CUT_IPV4_END_RE.search(left)
-    if v4m is not None:
-        try:
-            ipaddress.IPv4Address(v4m.group(1))
-        except ValueError:
-            pass
-        else:
-            if not (next_ch.isdigit() and int(v4m.group(2) + next_ch) <= 255):
-                return True
-    if _CUT_MAC_END_RE.search(left):
-        return True
-    if ":" in left:
-        v6m = _CUT_IPV6_END_RE.search(left)
-        if v6m is not None and _is_valid_ipv6_str(v6m.group(1)):
-            l_hex = _hex_run_len(s, c - 1, -1)
-            r_hex = _hex_run_len(s, c, 1)
-            if next_ch not in _HEX_CHARS or l_hex + r_hex > 4:
-                return True
-    if next_ch.isdigit() and "@" in left and _CUT_EMAIL_END_RE.search(left):
-        return True
-    if active_lows:
-        left_low = left.lower()
-        if any(left_low.endswith(tok) for tok in active_lows):
-            return True
-    return False
-
-
-def _collapse_obf_with_cuts(text: str) -> tuple[str, list[int]]:
-    chunks: list[str] = []
-    cuts: list[int] = []
-    cursor, col_len = 0, 0
-    for m in _OBF_STRIP_RE.finditer(text):
-        seg = text[cursor : m.start()]
-        if seg:
-            chunks.append(seg)
-            col_len += len(seg)
-        span = m.group(0)
-        is_line_br = _LINE_BREAK_CTRL_RE.search(span) is not None
-        is_vt_ff = ("\x0b" in span or "\x0c" in span) and not _vt_inside_url_userinfo(
-            text, m.start(), m.end()
-        )
-        if is_line_br or is_vt_ff:
-            chunks.append(" ")
-            col_len += 1
-        elif col_len > 0 and (not cuts or cuts[-1] != col_len):
-            cuts.append(col_len)
-        cursor = m.end()
-    if cursor < len(text):
-        chunks.append(text[cursor:])
-    return "".join(chunks), cuts
-
-
-def _strip_ansi_and_ctrl(text: str) -> str:
+def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
     """O(N) collapse-first obfuscation normalizer with O(1) per-cut glue-boundary recovery."""
-    if (text.isascii() and text.isprintable()) or _OBF_STRIP_RE.search(text) is None:
-        return text
-    collapsed, cuts = _collapse_obf_with_cuts(text)
-    if not cuts:
-        return collapsed
     active_lows = tuple(val.lower() for val, _ in _gather_local_identity_tokens())
-    out: list[str] = []
-    pos, n_col = 0, len(collapsed)
-    for c in cuts:
-        if c <= pos or c >= n_col:
-            continue
-        prev_ch, next_ch = collapsed[c - 1], collapsed[c]
-        if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
-            continue
-        if _cut_needs_right_space(collapsed, c, prev_ch, active_lows) or _cut_needs_left_space(
-            collapsed, c, next_ch, active_lows
-        ):
-            out.append(collapsed[pos:c])
-            out.append(" ")
-            pos = c
-    if not out:
-        return collapsed
-    out.append(collapsed[pos:])
-    return "".join(out)
+    return _strip_obf_text(text, active_lows=active_lows, url_mode=url_mode)
 
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
@@ -803,6 +641,8 @@ def mask_mac_address(mac: str) -> str:
     stripped = mac.strip()
     if not stripped:
         return stripped
+    if _MASKED_MAC_RE.match(stripped):
+        return stripped.upper()
     match = _MAC_RE.match(stripped)
     if match:
         oui = f"{match.group(1).upper()}:{match.group(3).upper()}:{match.group(4).upper()}"
@@ -810,23 +650,39 @@ def mask_mac_address(mac: str) -> str:
     return "[REDACTED]"
 
 
+@functools.lru_cache(maxsize=512)
 def _normalize_policy_key(key: str) -> str:
     if not (key.isascii() and key.isprintable()):
         key = _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", key))
-    return key.strip().lower().translate(_KEY_SEP_TRANS)
+    norm = _SLASH_SPACE_RE.sub("/", _CAMEL_RE.sub(r"\1_\2", key).strip())
+    return _MULTI_US_RE.sub("_", norm.lower().translate(_KEY_SEP_TRANS)).strip("_")
 
 
+@functools.lru_cache(maxsize=512)
 def _is_sensitive_key(key: str | None) -> bool:
     if key is None:
         return False
     lower = _normalize_policy_key(key)
-    return lower in _SENSITIVE_EXACT_KEYS or any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
+    leaf = lower.replace("\\", "/").rsplit("/", 1)[-1]
+    return (
+        lower in _SENSITIVE_EXACT_KEYS
+        or leaf in _SENSITIVE_EXACT_KEYS
+        or any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
+    )
+
+
+def _is_mac_key(key: str | None) -> bool:
+    if key is None:
+        return False
+    lower = _normalize_policy_key(key)
+    leaf = lower.replace("\\", "/").rsplit("/", 1)[-1]
+    return lower in _MAC_KEYS or leaf in _MAC_KEYS
 
 
 def _scrub_scalar_text(
     text: str, *, key: str | None, str_cache: dict[str, str] | None = None
 ) -> str:
-    if key is not None and _normalize_policy_key(key) in _MAC_KEYS:
+    if _is_mac_key(key):
         return mask_mac_address(text)
     if str_cache is not None:
         cached = str_cache.get(text)
@@ -855,6 +711,7 @@ def _scrub_container(
     next_seen = seen | {obj_id}
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
+        parent_mac = _is_mac_key(key)
         for k, v in value.items():
             if budget[0] <= 0:
                 out["[TRUNCATED]"] = "[REDACTED]"
@@ -869,8 +726,9 @@ def _scrub_container(
                 budget[0] -= 1
                 out[clean_k] = "[REDACTED]"
             else:
+                child_k = key if (parent_mac and not _is_mac_key(clean_k)) else clean_k
                 out[clean_k] = _scrub_diag_value(
-                    v, key=clean_k, _depth=depth + 1, _seen=next_seen,
+                    v, key=child_k, _depth=depth + 1, _seen=next_seen,
                     _budget=budget, _str_cache=str_cache,
                 )
         return out

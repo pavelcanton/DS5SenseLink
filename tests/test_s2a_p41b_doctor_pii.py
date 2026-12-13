@@ -1160,4 +1160,188 @@ def test_p41b_r8_linear_dual_obf_pass_order_quotes_and_urls() -> None:
         assert bad not in dumped_b, f"{bad!r} leaked in bundle: {dumped_b!r}"
 
 
+# ---------------------------------------------------------------------------
+# Round 9 per-spec regressions (SEC-003, SEC-004, SEC-005, SEC-006, PERF-002)
+# ---------------------------------------------------------------------------
+def test_p41b_r9_sec_003_url_scheme_obf_apostrophe_and_vertical_breaks() -> None:
+    # 1. Scheme-separator obfuscation before/inside '://'
+    for raw, bad in (
+        ("https\u200b://example.com/callback#session_bearer_synth999", "session_bearer_synth999"),
+        ("https:\x00//example.com/dl?rawsecrettoken999#frag_sec", "rawsecrettoken999"),
+        ("https:/\x1b[31m/example.com/dl?rawsecrettoken999#frag_sec", "frag_sec"),
+        ("https\ufeff://example.com/p#frag_bom_999", "frag_bom_999"),
+        ("https:\x1b[31m//example.com/p?synth_q99#synth_f99", "synth_q99"),
+    ):
+        out = _fs_primitives.scrub_url_secrets(raw)
+        assert bad not in out, f"{bad!r} leaked in {out!r}"
+
+    # 2. RFC 3986 apostrophes inside URLs + single-quoted wrapper preservation
+    for raw, bads in (
+        ("https://example.com/O'Brien/dl?synth_raw_q#synth_frag", ("synth_raw_q", "synth_frag")),
+        (
+            "https://example.com/p?a=1'2&sig=synth_sig_leak#synth_frag",
+            ("synth_sig_leak", "synth_frag"),
+        ),
+        (
+            "https://user:p;a,s's@example.com/dl?synth_rawq#synth_frag",
+            ("p;a,s's", "synth_rawq", "synth_frag"),
+        ),
+    ):
+        out = _fs_primitives.scrub_url_secrets(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r}"
+    assert _fs_primitives.scrub_url_secrets("See 'https://example.com/p?tok=sec', next") == (
+        "See 'https://example.com/p', next"
+    )
+    assert _fs_primitives.scrub_url_secrets("Failed [https://example.com/p?tok=sec].") == (
+        "Failed [https://example.com/p]."
+    )
+
+    # 3. Vertical breaks & ANSI after URLs must not swallow/glue next-line secrets or text
+    for raw, bad in (
+        ("https://example.com/p?a=1\u2028Authorization: Basic synth_auth_999", "synth_auth_999"),
+        ("https://example.com/p?a=1\x0cBearer synth_jwt_999", "synth_jwt_999"),
+        ("https://example.com/p?a=1\x85Cookie: sid=synth_ck_999", "synth_ck_999"),
+        ("https://example.com/p#frag\u2028Bearer synth_jwt_888", "synth_jwt_888"),
+        ("https://example.com/p?a=1\u2028s/n: synth_sn_777", "synth_sn_777"),
+        ("https://example.com/a\x0bb\u2028Bearer synth_jwt_2breaks", "synth_jwt_2breaks"),
+        ("\x1b[36mhttps://example.com/p\x1b[0mAuthorization: Basic synth_ansi_a", "synth_ansi_a"),
+        ("\x1b[36mhttps://example.com/p\x1b[0mBearer synth_ansi_jwt", "synth_ansi_jwt"),
+        ("https://example.com/p\x1b[0mghp_AbCdEfGhIjKlMnOpQrStUvWxYz", "AbCdEfGhIjKl"),
+        ("https://example.com/p\x1b[0m192.168.1.50", "192.168.1.50"),
+        ("https://example.com/p\x00/Users/alice/secret.txt", "alice"),
+        ("GET /dl?a=1\x1b[0mBearer synth_bare_ansi_jwt", "synth_bare_ansi_jwt"),
+    ):
+        out = _fs_primitives.scrub_url_secrets(raw)
+        assert bad not in out, f"{bad!r} leaked in {out!r}"
+    assert "Error: connection reset" in _fs_primitives.scrub_url_secrets(
+        "https://example.com/p?a=1\u2028Error: connection reset"
+    )
+
+    # 4. extra_secrets catches obfuscated non-URL secrets after normalization
+    for raw in ("err my\u200bsecret_tok_999", "err my\x1b[31msecret_tok_999"):
+        out = _fs_primitives.scrub_url_secrets(raw, extra_secrets=("mysecret_tok_999",))
+        assert "mysecret_tok_999" not in out, f"extra_secret leaked in {out!r}"
+
+
+def test_p41b_r9_sec_004_glue_boundaries_digits_punct_email_and_schemes() -> None:
+    cases = [
+        ("code200\x1b[31m10.0.0.42", "10.0.0.42"),
+        ("pid99\x1b[31m192.168.1.50", "192.168.1.50"),
+        ("v2\x0010.0.0.42", "10.0.0.42"),
+        ("192.168.1.20\x1b[0m00", "192.168.1.20"),
+        ("10.0.0.1\x1b[0m404", "10.0.0.1"),
+        ("status.\x1b[31m192.168.1.50", "192.168.1.50"),
+        ("192.168.1.50\x1b[0m.9", "192.168.1.50"),
+        ("foo.\x1b[31maabb.ccdd.eeff", "aabb.ccdd.eeff"),
+        ("aabb.ccdd.eeff\x1b[0m.1", "aabb.ccdd.eeff"),
+        ("err:\x1b[31m2001:db8::1", "2001:db8::1"),
+        ("2001:db8::1\x1b[0m.a", "2001:db8::1"),
+        ("path~\x1b[31m~/secret/keys.txt", "secret"),
+        ("ghp_AbCdEf12345\x1b[0m-revoked", "AbCdEf12345"),
+        ("alice@example.com\x1b[0mok123", "alice@example.com"),
+        ("alice@example.com\u200bv2", "alice@example.com"),
+        (
+            "connectionerroropening\x1b[31mpostgresql://alice:synth_pg_sec@localhost/app",
+            "synth_pg_sec",
+        ),
+    ]
+    for raw, bad in cases:
+        out = _scrub.scrub_pii_text(raw)
+        assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+    assert "failed" in _scrub.scrub_pii_text("alice@example.com\x1b[0mfailed")
+
+
+def test_p41b_r9_sec_005_json_headers_quoted_next_key_and_win_paths() -> None:
+    # 1. Valid JSON/dict payloads with quoted HTTP headers must NOT be corrupted
+    j_in = json.dumps(
+        {
+            "headers": {"Authorization": "Bearer synth_tok_999", "Accept": "application/json"},
+            "Cookie": "theme=dark",
+            "status": "ok",
+        }
+    )
+    j_out = _scrub.scrub_pii_text(j_in)
+    parsed = json.loads(j_out)
+    assert parsed["status"] == "ok" and parsed["headers"]["Accept"] == "application/json"
+    assert "synth_tok_999" not in j_out and "theme=dark" not in j_out
+
+    # 2. Trailing-backslash quoted values before quoted next keys & repr-wrapped base64/colon tails
+    cases = [
+        ('api_key="first\\" "token"="synth_second_999"', ("first", "synth_second_999")),
+        ("{'api_key': 'first\\', 'token': 'synth_second_999'}", ("first", "synth_second_999")),
+        (
+            'api_key=\\"first\\\\\\"; \\"token\\"=\\"synth_edq_999\\"',
+            ("first", "synth_edq_999"),
+        ),
+        (
+            'dir: "C:\\Users\\Alice\\" Cookie: a=1", session_id=synth_ck_tail',
+            ("Alice", "synth_ck_tail"),
+        ),
+        (
+            '["C:\\Users\\Alice\\"] Cookie: a=1", session_id=synth_ck_list',
+            ("Alice", "synth_ck_list"),
+        ),
+        ("'password=\"my \\\"quoted\\\", b64_secret_999=\"'", ("b64_secret_999",)),
+        ('password="a=\\"1\\", note:synth_secret_999:".', ("synth_secret_999",)),
+    ]
+    for raw, bads in cases:
+        out = _scrub.scrub_pii_text(raw)
+        for bad in bads:
+            assert bad not in out, f"{bad!r} leaked in {out!r} from {raw!r}"
+
+
+def test_p41b_r9_sec_006_camelcase_collapsed_seps_leaf_and_nested_mac() -> None:
+    payload = {
+        "btMac": "aabbccddeeff",
+        "deviceMac": "112233445566",
+        "installDir": "relative_game_folder_99",
+        "devicePath": "hid_rel_path_99",
+        "api  key": "s_dblsp",
+        "private__key": "s_dblus",
+        "api--key": "s_dblhy",
+        "user__name": "s_usrus",
+        "host__name": "s_hstus",
+        "s / n": "s_snsp",
+        "device/sn": "s_leafsn",
+        "controller/user": "s_leafusr",
+        "bt_mac": {"addr": "deadbeefcafe"},
+        "mac_address": "AA:BB:CC:DD:EE:FF",
+    }
+    bad_vals = (
+        "aabbccddeeff", "112233445566", "s_dblsp", "s_dblus", "s_dblhy",
+        "s_usrus", "s_hstus", "s_snsp", "s_leafsn", "s_leafusr", "deadbeefcafe", "DD:EE:FF",
+    )
+    diag = _scrub.scrub_diag_value(payload)
+    dumped_d = json.dumps(diag, allow_nan=False)
+    for bad in bad_vals:
+        assert bad not in dumped_d, f"{bad!r} leaked in diag: {dumped_d!r}"
+    assert diag["mac_address"] == "AA:BB:CC:**:**:**"
+
+    rep = DiagnosticReport(
+        os_build=22631,
+        recommended_usbip_port=3241,
+        items=(DiagnosticItem(code="K9", title="T", level="ok", summary="S", details=payload),),
+    )
+    sup = report_export.build_support_bundle(
+        rep, app_version="0.8.2", os_build=22631, device_meta=payload
+    )
+    dumped_s = json.dumps(sup, allow_nan=False)
+    for bad in (*bad_vals, "relative_game_folder_99", "hid_rel_path_99"):
+        assert bad not in dumped_s, f"{bad!r} leaked in support bundle"
+    assert sup["doctor"]["json"]["report"]["items"][0]["details"]["mac_address"] == (
+        "AA:BB:CC:**:**:**"
+    )
+
+
+def test_p41b_r9_perf_002_linear_obf_and_closers() -> None:
+    t0 = time.perf_counter()
+    raw = "https://example.com/p?k=sec" + (")" * 12000)
+    out = _fs_primitives.scrub_url_secrets(raw, max_len=13000)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.08, f"Quadratic closer trim: {elapsed:.3f}s"
+    assert "sec" not in out and out.endswith(")" * 12000)
+
+
+
 

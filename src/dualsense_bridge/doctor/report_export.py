@@ -81,7 +81,7 @@ def _sanitize_meta_value(
     budget = [4096] if _budget is None else _budget
     if _depth >= _MAX_SCRUB_DEPTH or budget[0] <= 0 or _is_secret_object(value):
         return "<redacted>"
-    if key is not None and _is_sensitive_meta_key(key.strip().lower().replace("-", "_")):
+    if key is not None and _is_sensitive_meta_key(key):
         return "<redacted>"
     if isinstance(value, (Mapping, list, tuple, set, frozenset, collections.deque)):
         obj_id = id(value)
@@ -128,12 +128,10 @@ def _sanitize_device_meta(
             budget[0] -= 1
             continue
         raw_str = str(raw_key)
-        raw_norm = raw_str.strip().lower().replace("-", "_")
         key = _scrub_pii_text(raw_str).strip()
         if not key:
             continue
-        norm = key.lower().replace("-", "_")
-        if _is_sensitive_meta_key(raw_norm) or _is_sensitive_meta_key(norm):
+        if _is_sensitive_meta_key(raw_str) or _is_sensitive_meta_key(key):
             cleaned[key] = "<redacted>"
             budget[0] -= 1
         else:
