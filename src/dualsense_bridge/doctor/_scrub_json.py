@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import math
@@ -26,7 +27,7 @@ _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _MULTI_US_RE = re.compile(r"_+")
 _KEY_CTRL_WS_RE = re.compile(r"[\t\r\n]+")
 _SLASH_SPACE_RE = re.compile(r"\s*([/\\])\s*")
-_KEY_SEP_TRANS = str.maketrans({"-": "_", " ": "_", ".": "_", "\u00a0": "_"})
+_KEY_SEP_TRANS = str.maketrans({"-": "_", " ": "_", ".": "_", "\u00a0": "_", '"': "_", "'": "_"})
 _NON_MAC_WORDS: frozenset[str] = frozenset({"tarmac", "sumac", "emacs", "imac", "imacs", "macos"})
 _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -56,10 +57,6 @@ _KEY_TOKEN_SPLIT_RE = re.compile(r"[_/\\]+")
 _UQ_VAL_RE = re.compile(r"""(?:[^\s,;)"'&}\]`«»「」『』【】（）“”„‘’\\]|\\(?!"))++""")
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NEXT_HDR_LINE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
-_SEP_SCAN_RE = re.compile(r"[:=#]\s*")
-_KEY_END_CHARS: frozenset[str] = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-/\"'"
-)
 
 
 @functools.lru_cache(maxsize=512)
@@ -252,25 +249,30 @@ def _flush_and_rewind(
     return (pos, rfloor) if (pos < len(text) and text[pos] in "{[") else (pos + 1, rfloor)
 
 
-def _scan_json_str_body(text: str, start: int, *, allow_nl: bool = True) -> tuple[int, int, bool]:
-    """Advance inside a JSON string starting at start; returns (next_i, first_open, closed)."""
-    lim, i, esc, first_open = min(len(text), start + _JSON_MAX_BYTES), start, False, -1
+def _scan_json_str_body(
+    text: str, start: int, *, allow_nl: bool = True
+) -> tuple[int, int, int, bool]:
+    """Scan JSON string body; returns (next_i, first_open, last_open, closed)."""
+    lim, i, esc = min(len(text), start + _JSON_MAX_BYTES), start, False
+    first_open, last_open = -1, -1
     while i < lim:
         ch = text[i]
         if ch in ("\r", "\n"):
             if not allow_nl:
-                return i, first_open, False
+                return i, first_open, last_open, False
             nxt_i = i + (2 if text.startswith("\r\n", i) else 1)
             if nxt_i < lim and _LOG_LINE_START_RE.match(text, nxt_i) is not None:
-                return i, first_open, False
+                return i, first_open, last_open, False
             esc, i = False, nxt_i
             continue
-        if first_open == -1 and ch in "{[":
-            first_open = i
+        if ch in "{[":
+            if first_open == -1:
+                first_open = i
+            last_open = i
         if not esc and ch == '"':
-            return i + 1, first_open, True
+            return i + 1, first_open, last_open, True
         esc, i = (not esc) and ch == "\\", i + 1
-    return i, first_open, False
+    return i, first_open, last_open, False
 
 
 def _seek_json_root(
@@ -347,9 +349,11 @@ def _parse_json_candidate_tree(text: str, *, allow_nl: bool = True) -> list[Any]
         if ch == '"' and prev_nws in "{[:,":
             p_cl, p_st, p_ch, p_dep, _, p_rep = stack[-1]
             stack[-1] = (p_cl, p_st, p_ch, p_dep, True, p_rep)
-            ni, new_open, ok = _scan_json_str_body(text, i + 1, allow_nl=allow_nl)
-            if new_open > rf:
-                l_op, s_op = new_open, (new_open if (s_op == -1 or new_open < s_op) else s_op)
+            ni, f_op, sl_op, ok = _scan_json_str_body(text, i + 1, allow_nl=allow_nl)
+            if f_op > rf:
+                s_op = f_op if (s_op == -1 or f_op < s_op) else s_op
+            if sl_op > rf:
+                l_op = sl_op
             if ok:
                 i, prev_nws = ni, '"'
                 continue
@@ -951,46 +955,36 @@ def scan_prefix_value(
     return um.end(), raw, wrap, wrap
 
 
-def search_prefix_near_sep(
-    text: str, prefix_re: re.Pattern[str], cursor: int
-) -> re.Match[str] | None:
-    """Find next prefix_re match covering the current [:=#] separator in O(N) time."""
-    n = len(text)
-    if n - cursor <= 512:
-        return prefix_re.search(text, cursor)
-    pos, floor = cursor, cursor
-    while pos < n:
-        sm = _SEP_SCAN_RE.search(text, pos)
-        if sm is None:
-            return None
-        key_end = sm.start()
-        while key_end > floor and text[key_end - 1].isspace():
-            key_end -= 1
-        if key_end <= cursor or text[key_end - 1] not in _KEY_END_CHARS:
-            pos = floor = sm.end()
-            continue
-        last_ch = text[key_end - 1]
-        if last_ch in ('"', "'"):
-            open_q = text.rfind(last_ch, max(cursor, key_end - 160), key_end - 1)
-            if open_q == -1:
-                pos = floor = sm.end()
-                continue
-            win_lo = max(cursor, open_q - 1)
-        else:
-            win_lo = max(floor, key_end - 192)
-            if key_end - win_lo < 2:
-                pos = floor = sm.end()
-                continue
-        m = prefix_re.search(text, win_lo, min(n, sm.end() + 16))
-        if m is not None and m.start() <= sm.start() < m.end() <= sm.end():
-            return m
-        pos = floor = sm.end()
-    return None
+_QUOTED_ESC_KEY_RE = re.compile(
+    r'(?:"(?P<mqk>(?:[^"\r\n\\]++|\\(?:u[0-9A-Fa-f]{4}|["\\/bfnrt]))++)"'
+    r"|'(?P<sqk>(?:[^'\r\n\\]++|\\[^\r\n])++)'"
+    r'|\\"(?P<muk>(?:[^"\r\n\\]++|\\\\(?:\\"|u[0-9A-Fa-f]{4}|[\\/bfnrt])|\\(?!"))++)\\")'
+    r"[ \t\r\n]*:[ \t\r\n]*"
+)
+
+
+def _is_escaped_secret_or_mac_key(raw_body: str) -> bool:
+    if "\\" not in raw_body:
+        return False
+    try:
+        dec = json.loads(f'"{raw_body}"', strict=False)
+    except ValueError:
+        try:
+            dec = json.loads(
+                '"' + raw_body.replace("\\'", "'").replace('"', '\\"') + '"', strict=False
+            )
+        except ValueError:
+            return False
+    if isinstance(dec, str) and "\\" in dec:
+        with contextlib.suppress(ValueError):
+            dec2 = json.loads(f'"{dec}"', strict=False)
+            dec = dec2 if isinstance(dec2, str) else dec
+    return isinstance(dec, str) and (_is_json_text_secret_key(dec) or _is_mac_key(dec))
 
 
 __all__ = [
-    "_is_json_text_secret_key", "_is_mac_key", "_is_sensitive_key", "_normalize_policy_key",
-    "_policy_key_and_leaf", "mask_embedded_json_spans", "may_be_top_level_json",
-    "restore_masked_json_spans", "scan_balanced_container", "scan_prefix_value",
-    "scrub_json_text", "search_prefix_near_sep",
+    "_QUOTED_ESC_KEY_RE", "_is_escaped_secret_or_mac_key", "_is_json_text_secret_key",
+    "_is_mac_key", "_is_sensitive_key", "_normalize_policy_key", "_policy_key_and_leaf",
+    "mask_embedded_json_spans", "may_be_top_level_json", "restore_masked_json_spans",
+    "scan_balanced_container", "scan_prefix_value", "scrub_json_text",
 ]

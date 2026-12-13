@@ -6,7 +6,6 @@ import collections
 import contextlib
 import getpass
 import ipaddress
-import json
 import math
 import os
 import pathlib
@@ -16,6 +15,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from ._scrub_json import (
+    _QUOTED_ESC_KEY_RE,
+    _is_escaped_secret_or_mac_key,
     _is_json_text_secret_key,
     _is_mac_key,
     _is_sensitive_key,
@@ -26,10 +27,14 @@ from ._scrub_json import (
     scan_balanced_container,
     scan_prefix_value,
     scrub_json_text,
-    search_prefix_near_sep,
 )
 from ._scrub_obf import _ANSI_ESC_RE, _IPV6_BODY, strip_ansi_and_ctrl
-from ._scrub_values import _ACTIVE_ENV_SKIP, _AMBIGUOUS_ENGLISH_WORDS, _find_wrapped_url_close
+from ._scrub_values import (
+    _ACTIVE_ENV_SKIP,
+    _AMBIGUOUS_ENGLISH_WORDS,
+    _find_wrapped_url_close,
+    search_prefix_near_sep,
+)
 
 _WIN_SYS_ROOTS = r"(?:Device|SystemRoot|Users|Windows|ProgramData|Program Files(?: \(x86\))?)"
 _QUOTED_PATH_PREFIX = (
@@ -169,14 +174,12 @@ _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
     r"""((?:\\"|"(?![ \t]*(?:[:,;=}\])][ \t]*(?:["'}\]\\]|[\s]|$)|[:=]|[\s]|$))"""
     r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))"""
-    r"""|[^\s/?#">}\]\\»」』】（）“”„‘’]|\\(?!"))+)@"""
+    r"""|[^\s/?#">}\]\\`|»」』】（）“”„‘’]|\\(?!"))+)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _HOST_ONLY_OR_PORT_RE = re.compile(
-    r"^(?:localhost"
-    r"|\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_~.-]+)?\](?::\d{1,5})?"
-    r"|[A-Za-z0-9-]+:\d{1,5}"
-    r"|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?)$",
+    r"^(?:localhost|\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_~.-]+)?\](?::\d{1,5})?"
+    r"|[A-Za-z0-9-]+:\d{1,5}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?)$",
     re.IGNORECASE,
 )
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
@@ -386,13 +389,22 @@ def _scrub_prefix_values(
             out.append(text[cursor:])
             break
         val_start = m.end()
-        if key_filter is not None and not key_filter(m.group("mqk") or m.group("muk") or ""):
-            out.append(text[cursor:val_start])
-            cursor = val_start
-            continue
-        kq = m.group("kq") if "kq" in prefix_re.groupindex else (
-            '\\"' if text.startswith('\\"', m.start()) else '"'
+        if key_filter is not None:
+            k_txt = (
+                m.group("mqk")
+                or m.group("muk")
+                or (m.group("sqk") if "sqk" in prefix_re.groupindex else None)
+                or ""
+            )
+            if not key_filter(k_txt):
+                out.append(text[cursor:val_start])
+                cursor = val_start
+                continue
+        def_kq: str | None = (
+            '\\"' if text.startswith('\\"', m.start())
+            else (text[m.start()] if text[m.start()] in ('"', "'") else None)
         )
+        kq = m.group("kq") if "kq" in prefix_re.groupindex else def_kq
         scanned = scan_prefix_value(
             text, val_start, quoted_only, kq=kq,
             crossed_nl="\n" in text[m.start() : val_start], close_cache=close_cache,
@@ -689,30 +701,10 @@ def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
 
 
 _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|cookie|cred|s[/_]?n", re.I)
-_QUOTED_ESC_KEY_RE = re.compile(
-    r'(?:"(?P<mqk>(?:[^"\r\n\\]++|\\(?:u[0-9A-Fa-f]{4}|["\\/bfnrt]))++)"'
-    r'|\\"(?P<muk>(?:[^"\r\n\\]++|\\\\(?:\\"|u[0-9A-Fa-f]{4}|[\\/bfnrt])|\\(?!"))++)\\")'
-    r"[ \t\r\n]*:[ \t\r\n]*"
-)
-
-
-def _is_escaped_secret_or_mac_key(raw_body: str) -> bool:
-    if "\\" not in raw_body:
-        return False
-    try:
-        dec = json.loads(f'"{raw_body}"', strict=False)
-    except ValueError:
-        return False
-    if isinstance(dec, str) and "\\" in dec:
-        with contextlib.suppress(ValueError):
-            dec2 = json.loads(f'"{dec}"', strict=False)
-            if isinstance(dec2, str):
-                dec = dec2
-    return isinstance(dec, str) and (_is_json_text_secret_key(dec) or _is_mac_key(dec))
 
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
-    if "\\" in cleaned and '"' in cleaned and ":" in cleaned:
+    if "\\" in cleaned and ('"' in cleaned or "'" in cleaned) and ":" in cleaned:
         cleaned = _scrub_prefix_values(
             cleaned, _QUOTED_ESC_KEY_RE, quoted_only=False, key_filter=_is_escaped_secret_or_mac_key
         )
