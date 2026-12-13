@@ -57,15 +57,25 @@ _KV_KEY_WORD = (
 )
 _PROSE_COLON_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
 _MAC_KV_WORD = (
-    r"(?>(?:[A-Za-z0-9_-]*?(?:(?<![Hh])|(?<=[A-Za-z][Hh]))(?<!tar)(?<!su)mac"
-    r"(?:[ \t\u00a0_-]?addr(?:ess)?)?(?:[0-9]{1,3})?"
+    r"(?>(?:[A-Za-z0-9_-]*?(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)"
+    r"mac(?!_?[Oo][Ss](?![A-Za-z0-9]))"
+    r"(?:s(?![A-Za-z0-9])|[ \t\u00a0_-]?addr(?:ess)?)?(?:[0-9]{1,3})?"
     r"(?:[_-][A-Za-z0-9_-]++|(?-i:[A-Z][A-Za-z0-9_-]*+))?))"
 )
 _ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|{_MAC_KV_WORD})"
+_ANY_Q_KV_KEY = (
+    r"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{0,48}?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd"
+    r"|secret|private[ \t\u00a0_-]?key|privatekey|cookie|credential"
+    r"|(?<![A-Za-z0-9])s/n(?![A-Za-z0-9])"
+    r"|(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)mac(?!_?[Oo][Ss](?![A-Za-z0-9]))"
+    r"(?:s(?![A-Za-z0-9])|[ \t\u00a0_-]?addr(?:ess)?)?(?:[0-9]{1,3})?)"
+    r"[A-Za-z0-9_./ \t\u00a0-]{0,48}+)|sn)"
+)
 _CUT_SECRET_START_RE = re.compile(
     rf"^(?:[{{(\[]?(?:Bearer[ \t\u00a0]"
     rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?\s*[:=]"
-    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?\s*[:=#])"
+    rf"|(?:[\"']|\\\"){_ANY_Q_KV_KEY}(?:[\"']|\\\")\s*[:=#]"
+    rf"|{_ANY_KV_KEY}\s*[:=#])"
     r"|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,}"
     r"|(?:BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?|USB|HID)[\\#]"
     r"|(?:https?|ftp|sftp|ws|wss|file|ssh|ldaps?|smtp|imap|pop3|redis|postgres(?:ql)?"
@@ -76,7 +86,7 @@ _CUT_URL_HEADER_BREAK_RE = re.compile(
     rf"^[{{(\[]?(?:Bearer[ \t\u00a0]"
     rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)"
     r"(?:[\"']|\\\")?[ \t\u00a0]*[:=][ \t\u00a0]?"
-    rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?[ \t\u00a0]*[:=#]"
+    rf"|(?:(?:[\"']|\\\"){_ANY_Q_KV_KEY}(?:[\"']|\\\")|{_ANY_KV_KEY})[ \t\u00a0]*[:=#]"
     r"(?:[ \t\u00a0]|[\"']|\\\"|[{(\[]))",
     re.IGNORECASE,
 )
@@ -316,10 +326,23 @@ def _is_url_hdr_break(text: str, prev_ch: str) -> bool:
     m = _CUT_URL_HEADER_BREAK_RE.match(text)
     if m is None:
         return False
-    if prev_ch in ("?", "&", "=", "#"):
-        matched = m.group(0)
-        return " " in matched or "\t" in matched or "\u00a0" in matched
-    return True
+    if prev_ch not in ("?", "&", "=", "#"):
+        return True
+    matched = m.group(0)
+    if (
+        " " in matched
+        or "\t" in matched
+        or "\u00a0" in matched
+        or ":" in matched
+        or matched[0] in ("{", "(", "[", '"', "'", "\\")
+    ):
+        return True
+    if matched[-1] in ('"', "'"):
+        q_end = text.find(matched[-1], m.end())
+        span = text[m.end() : (q_end if q_end != -1 else m.end() + 128)]
+        return any(c in span for c in (" ", "\t", "\u00a0"))
+    ws_m = _ASCII_WS_RE.search(text, m.end())
+    return ws_m is not None and ";" in text[m.end() : ws_m.start()]
 
 
 def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:

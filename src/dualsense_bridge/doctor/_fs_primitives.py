@@ -52,22 +52,19 @@ _WIN_PATH_RE = re.compile(
     r"(?:(?![A-Za-z]:[\\/]| (?:and )?(?:https?://|\\\\|//|(?i:\\Device\\)|\\\?\?\\))"
     r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
-_URL_OR_REL_START_RE = re.compile(
-    r"(?:[A-Za-z][A-Za-z0-9+.-]{0,20}://|/[A-Za-z0-9_.~/%+:\x01-]+\?|\?[A-Za-z0-9_.%~+\[\]\x01-])"
-)
 _URL_HOST_START_RE = re.compile(r"(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])")
 _URL_OR_Q_CAND_RE = re.compile(
     r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]{0,20}://)"
-    r"|^(?P<rel0>/[A-Za-z0-9_.~/%+:\x01-]+)\?(?=[A-Za-z0-9_.%~+\[\]\x01-])"
-    r"|(?<=[\s'\"(=:\x01])(?P<rel>/[A-Za-z0-9_.~/%+:\x01-]+)\?(?=[A-Za-z0-9_.%~+\[\]\x01-])"
-    r"|(?P<bq1>\?[A-Za-z0-9_.%~+\[\]\x01-]+=)"
-    r"|^(?P<bq0>\?(?=[A-Za-z0-9_.%~+\[\]\x01-]))"
-    r"|(?<=[\s'\"/=:\x01])(?P<bq2>\?(?=[A-Za-z0-9_.%~+\[\]\x01-]))"
+    r"|^(?P<rel0>/[\w.~/%+:\x01-]+)\?(?=[\w.%~+\[\]\x01-])"
+    r"|(?<=[\s'\"(\[=:\x01])(?P<rel>/[\w.~/%+:\x01-]+)\?(?=[\w.%~+\[\]\x01-])"
+    r"|(?P<bq1>\?[\w.%~+\[\]\x01-]+=)"
+    r"|^(?P<bq0>\?(?=[\w.%~+\[\]\x01-]))"
+    r"|(?<=[\s'\"(\[/=:\x01])(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _BARE_URL_END_RE = re.compile(r"[^\s<>]*")
-_DQ_URL_END_RE = re.compile(r'(?:\\[^\r\n]|[^\s"<>\\])*')
+_DQ_URL_END_RE = re.compile(r'(?>\\[^\s\r\n]|[^\s"<>\\])*+')
 _SQ_URL_END_RE = re.compile(r"(?:\\[^\r\n]|[^\s'<>\\]|'(?=[^\s,;!?)}\]>.:'\"]))*")
-_EDQ_URL_END_RE = re.compile(r'(?:\\\\\\"|\\\\(?!\\?")|\\[^"\r\n]|[^\s"<>\\])*')
+_EDQ_URL_END_RE = re.compile(r'(?>\\\\\\\\|\\\\\\"|\\\\(?!\\")|\\[^\s\\"\r\n]|[^\s"<>\\])*+')
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {
@@ -446,7 +443,7 @@ def _trim_unbalanced_url_closers(rest: str, *, sq_wrapped: bool = False) -> tupl
             suf.append(ch)
             end -= 1
             continue
-        if ch in ".,;:" and end >= 2:
+        if ch in ".,;:!" and end >= 2:
             prev = rest[end - 2]
             if (
                 (prev == ")" and close_p > open_p)
@@ -475,22 +472,34 @@ def _scrub_clean_single_url(
     return f"{scheme_prefix}{authority}{sep}{path_part}{suffix}"
 
 
-def _step_url_q_ctx(text: str, i: int, bs: int, q_ctx: str | None) -> str | None:
-    ch = text[i]
-    if ch == '"':
+_Q_OPEN_PREV = " \t\r\n,;=([:{\x01"
+_SQ_CLOSE_NEXT = " \t\r\n,;!?)}]>.:'\""
+
+
+def _step_dq_ctx(text: str, i: int, bs: int, q_ctx: str | None) -> str | None:
+    if bs % 2 == 0:
         if q_ctx is None:
-            return '"' if bs == 0 else ('\\"' if bs == 1 else None)
-        if q_ctx == '"':
-            if bs == 0:
-                return None
-            if bs == 1 and _URL_OR_REL_START_RE.match(text, i + 1) is not None:
-                return '\\"'
             return '"'
-        return None if bs == 0 else ('"' if bs == 1 else '\\"')
-    if q_ctx is None and bs == 0 and (i == 0 or text[i - 1] in " \t\r\n,;=([:{\x01"):
+        if q_ctx == "'":
+            return '\'"' if (i == 0 or text[i - 1] in _Q_OPEN_PREV) else "'"
+        return "'" if q_ctx == '\'"' else None
+    if q_ctx == '"':
+        open_ok = i - bs == 0 or text[i - bs - 1] in _Q_OPEN_PREV
+        return '\\"' if (bs % 4 == 1 and open_ok) else '"'
+    if q_ctx == '\\"':
+        return '"' if bs % 4 == 1 else '\\"'
+    if q_ctx is None and bs == 1:
+        return '\\"'
+    return q_ctx
+
+
+def _step_url_q_ctx(text: str, i: int, bs: int, q_ctx: str | None) -> str | None:
+    if text[i] == '"':
+        return _step_dq_ctx(text, i, bs, q_ctx)
+    if q_ctx is None and bs == 0 and (i == 0 or text[i - 1] in _Q_OPEN_PREV):
         return "'"
-    if q_ctx == "'" and bs % 2 == 0 and (
-        i + 1 >= len(text) or text[i + 1] in " \t\r\n,;!?)}]>.:'\""
+    if q_ctx in ("'", '\'"') and bs % 2 == 0 and (
+        i + 1 >= len(text) or text[i + 1] in _SQ_CLOSE_NEXT
     ):
         return None
     return q_ctx
@@ -517,7 +526,7 @@ def _advance_url_q_ctx(text: str, start: int, end: int, q_ctx: str | None) -> st
 
 def _scan_url_span_end(text: str, start: int, q_ctx: str | None) -> int:
     pat = (
-        _DQ_URL_END_RE if q_ctx == '"'
+        _DQ_URL_END_RE if q_ctx in ('"', '\'"')
         else (_SQ_URL_END_RE if q_ctx == "'"
               else (_EDQ_URL_END_RE if q_ctx == '\\"' else _BARE_URL_END_RE))
     )
@@ -536,6 +545,7 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
             out.append(text[cursor:])
             break
         q_ctx = _advance_url_q_ctx(text, cursor, m.start(), q_ctx)
+        sq_w = q_ctx != "'" and m.start() > 0 and text[m.start() - 1] == "'"
         scheme = m.group("scheme")
         if scheme is not None:
             if not include_schemes or _URL_HOST_START_RE.match(text, m.end()) is None:
@@ -544,13 +554,12 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
                 continue
             end = _scan_url_span_end(text, m.end(), q_ctx)
             out.append(text[cursor : m.start()])
-            sq_w = q_ctx is None and m.start() > 0 and text[m.start() - 1] == "'"
             out.append(_scrub_clean_single_url(scheme, text[m.end() : end], sq_wrapped=sq_w))
             cursor = end
             continue
         end = _scan_url_span_end(text, m.end(), q_ctx)
         rel = m.group("rel0") or m.group("rel") or ""
-        _, suf = _trim_unbalanced_url_closers(text[m.end() : end]) if q_ctx is None else ("", "")
+        _, suf = _trim_unbalanced_url_closers(text[m.end() : end], sq_wrapped=sq_w)
         out.append(text[cursor : m.start()])
         out.append(rel + suf)
         cursor = end
