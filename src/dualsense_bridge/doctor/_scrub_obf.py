@@ -536,12 +536,11 @@ def _tokenize_obf(text: str) -> tuple[list[str], list[int]]:
     for m in _OBF_STRIP_RE.finditer(text):
         segs.append(text[cursor : m.start()])
         span = m.group(0)
-        if _LINE_BREAK_CTRL_RE.search(span) is not None:
-            kinds.append(2)
-        elif "\x0b" in span or "\x0c" in span or "\r" in span:
-            kinds.append(1)
-        else:
-            kinds.append(0)
+        kinds.append(
+            2 if _LINE_BREAK_CTRL_RE.search(span) else (
+                1 if ("\x0b" in span or "\x0c" in span or "\r" in span) else 0
+            )
+        )
         cursor = m.end()
     segs.append(text[cursor:])
     return segs, kinds
@@ -562,11 +561,9 @@ def _collapse_obf_with_cuts(text: str, *, url_mode: bool = False) -> tuple[str, 
     cuts, col_len = [], 0
     in_url, in_userinfo, in_rel_tok, in_qf, tail3, last_ch = False, False, False, False, "", ""
     for i, k in enumerate(kinds):
-        seg = segs[i]
-        if seg:
+        if (seg := segs[i]):
             chunks.append(seg)
-            col_len += len(seg)
-            last_ch = seg[-1]
+            col_len, last_ch = col_len + len(seg), seg[-1]
             in_url, in_userinfo, in_rel_tok, in_qf, tail3 = _update_url_state(
                 seg, in_url, in_userinfo, in_rel_tok, in_qf, tail3
             )
@@ -580,9 +577,9 @@ def _collapse_obf_with_cuts(text: str, *, url_mode: bool = False) -> tuple[str, 
                 cuts.append(col_len)
         else:
             chunks.append(" ")
-            col_len += 1
-            in_url, in_userinfo, in_rel_tok, in_qf = False, False, False, False
-            tail3, last_ch = "", " "
+            col_len, in_url, in_userinfo, in_rel_tok, in_qf, tail3, last_ch = (
+                col_len + 1, False, False, False, False, "", " "
+            )
     if segs[-1]:
         chunks.append(segs[-1])
     return "".join(chunks), cuts
@@ -594,9 +591,9 @@ def _tok_is_bearer_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
     j = tok_start - 1
     while j >= min_left and s[j] in (" ", "\t", "\u00a0"):
         j -= 1
-    if j < min_left + 5:
-        return False
-    return _CUT_BEARER_END_RE.search(s[max(min_left, j - 6) : j + 1]) is not None
+    return (
+        j >= min_left + 5 and _CUT_BEARER_END_RE.search(s[max(min_left, j - 6) : j + 1]) is not None
+    )
 
 
 def _tok_is_spaced_kv_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
@@ -604,15 +601,11 @@ def _tok_is_spaced_kv_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
         return False
     if tok_start < len(s) and s[tok_start] in ('"', "'"):
         return False
-    return (
-        _ACTIVE_KV_BEFORE_VAL_RE.search(s[max(min_left, tok_start - 64) : tok_start]) is not None
-    )
+    return _ACTIVE_KV_BEFORE_VAL_RE.search(s[max(min_left, tok_start - 64) : tok_start]) is not None
 
 
 def _compute_cut_userinfo_at_ahead(s: str, cuts: list[int]) -> list[bool]:
-    res = [False] * len(cuts)
-    scan = len(s) - 1
-    seen_at = False
+    res, scan, seen_at = [False] * len(cuts), len(s) - 1, False
     for idx in range(len(cuts) - 1, -1, -1):
         c = cuts[idx]
         while scan >= c:
@@ -641,14 +634,8 @@ def _is_kv_seg_start(s: str, seg_start: int, c: int, min_left: int = 0) -> bool:
 
 
 def _should_split_cut(
-    s: str,
-    c: int,
-    *,
-    in_userinfo_prot: bool,
-    in_secret_tok: bool,
-    active_lows: tuple[str, ...],
-    cut_set: frozenset[int],
-    min_left: int = 0,
+    s: str, c: int, *, in_userinfo_prot: bool, in_secret_tok: bool,
+    active_lows: tuple[str, ...], cut_set: frozenset[int], min_left: int = 0,
 ) -> bool:
     prev_ch, next_ch = s[c - 1], s[c]
     if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
@@ -656,15 +643,13 @@ def _should_split_cut(
     right = s[c : c + 64]
     if in_userinfo_prot:
         return bool(
-            _CUT_ANY_SCHEME_RE.match(right)
-            or _CUT_URL_HEADER_BREAK_RE.match(right)
+            _CUT_ANY_SCHEME_RE.match(right) or _CUT_URL_HEADER_BREAK_RE.match(right)
             or _CUT_PATH_START_RE.match(right)
             or _right_unc_slash_glued(s, c, prev_ch, right, min_left)
         )
     if in_secret_tok:
         return bool(
-            _CUT_ANY_SCHEME_RE.match(right)
-            or _CUT_SECRET_START_RE.match(right)
+            _CUT_ANY_SCHEME_RE.match(right) or _CUT_SECRET_START_RE.match(right)
             or _CUT_PATH_START_RE.match(right)
             or _right_unc_slash_glued(s, c, prev_ch, right, min_left)
         )
@@ -681,25 +666,20 @@ def _advance_tok_scan(
     while scan_i < target:
         ch = s[scan_i]
         if ch in (" ", "\t", "\r", "\n", "\u00a0"):
-            tok_start = scan_i + 1
-            seg_start = tok_start
+            tok_start = seg_start = scan_i + 1
             has_scheme, in_ui = False, False
             bearer_ok = _tok_is_bearer_prefix(s, tok_start, min_left)
             spaced_kv = _tok_is_spaced_kv_prefix(s, tok_start, min_left)
             scan_i += 1
             continue
+        is_sn_slash = (
+            ch == "/" and scan_i > 0 and s[scan_i - 1] in "sS"
+            and scan_i + 1 < n_s and s[scan_i + 1] in "nN"
+        )
         if (
             ch in "(,;{[&|?<"
             or (ch in ('"', "'") and (scan_i + 1 >= n_s or s[scan_i + 1] not in ":=#"))
-            or (
-                ch == "/"
-                and not (
-                    scan_i > 0
-                    and s[scan_i - 1] in ("s", "S")
-                    and scan_i + 1 < n_s
-                    and s[scan_i + 1] in ("n", "N")
-                )
-            )
+            or (ch == "/" and not is_sn_slash)
         ):
             seg_start = scan_i + 1
         if ch == "/" and scan_i >= tok_start + 2 and s[scan_i - 2 : scan_i + 1] == "://":
@@ -707,8 +687,7 @@ def _advance_tok_scan(
         elif in_ui and ch in "/?#@":
             in_ui = False
         if ch in ",;)\"'}":
-            bearer_ok = False
-            spaced_kv = False
+            bearer_ok = spaced_kv = False
         scan_i += 1
     return tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv
 
@@ -716,10 +695,8 @@ def _advance_tok_scan(
 def _is_inside_scheme_delim(s: str, c: int) -> bool:
     if "://" in s[max(0, c - 2) : min(len(s), c + 3)]:
         return True
-    prev = s[c - 1]
-    if not (prev.isalnum() or prev in ("+", ".", "-")):
-        return False
-    return _CUT_SCHEME_TAIL_RE.match(s[c : c + 24]) is not None
+    p = s[c - 1]
+    return (p.isalnum() or p in "+.-") and _CUT_SCHEME_TAIL_RE.match(s[c : c + 24]) is not None
 
 
 def prepare_url_obf_text(text: str) -> str:
@@ -735,17 +712,16 @@ def prepare_url_obf_text(text: str) -> str:
         if c <= pos or c >= n_col:
             continue
         while scan_i < c:
-            if collapsed[scan_i] in (" ", "\t", "\r", "\n"):
+            if collapsed[scan_i] in " \t\r\n":
                 tok_start, has_scheme = scan_i + 1, False
             elif (
-                collapsed[scan_i] == "/"
-                and scan_i >= tok_start + 2
+                collapsed[scan_i] == "/" and scan_i >= tok_start + 2
                 and collapsed[scan_i - 2 : scan_i + 1] == "://"
             ):
                 has_scheme = True
             scan_i += 1
         prev_ch, next_ch = collapsed[c - 1], collapsed[c]
-        if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
+        if prev_ch in " \t\r\n" or next_ch in " \t\r\n":
             continue
         right = collapsed[c : c + 64]
         is_breakout = not right.isalnum() and bool(
@@ -757,17 +733,12 @@ def prepare_url_obf_text(text: str) -> str:
             or _right_unc_slash_glued(collapsed, c, prev_ch, right, pos)
         )
         if is_breakout:
-            out.append(collapsed[pos:c])
-            out.append(" ")
+            out.extend((collapsed[pos:c], " "))
             pos, tok_start, has_scheme = c, c, False
         elif has_scheme or right.isalnum() or not _is_inside_scheme_delim(collapsed, c):
-            out.append(collapsed[pos:c])
-            out.append("\x01")
+            out.extend((collapsed[pos:c], "\x01"))
             pos = c
-    if not out:
-        return collapsed
-    out.append(collapsed[pos:])
-    return "".join(out)
+    return collapsed if not out else "".join((*out, collapsed[pos:]))
 
 
 def strip_ansi_and_ctrl(
@@ -827,8 +798,7 @@ def _extract_unquoted_exe(text: str) -> str:
     head = stripped[: arg_m.start()].strip() if arg_m is not None else stripped
     if not head:
         return ""
-    ext_m = _UNQUOTED_EXE_RE.match(head)
-    if ext_m is not None:
+    if (ext_m := _UNQUOTED_EXE_RE.match(head)) is not None:
         return ext_m.group(1).strip()
     sep_idx = max(head.rfind("\\"), head.rfind("/"))
     if sep_idx < 0:
@@ -870,33 +840,53 @@ def extract_service_executable(image_path: str) -> str:
     return _normalize_service_exe_prefix(exe) if exe else ""
 
 
-_CHAINED_KEY_SUFFIX_RE = re.compile(
-    r"^(?!synth_|sk_|gh[pousr]_|my_)(?!.*\d{3})[a-z0-9_/-]{0,40}"
-    r"(?:^|[_/-])(?:api_?key|private_?key|token|password|passwd|pwd|secret"
-    r"|authorization|cookie|credential|credentials|serial(?:_?(?:no|num|number))?"
-    r"|s/n|s_n|sn|mac(?:s|_?addr(?:ess(?:es)?)?)?)(?:_?[0-9]{1,2})?$"
+_DIAG_ERR_VAL_RE = re.compile(
+    r"^(?:invalid(?:[\s_-]+format)?|expired|rejected|mismatch(?:ed)?|bad|revoked|missing"
+    r"|required|failed|denied|unauthorized|forbidden|not[\s_-]+found|timeout|error(?:_detail)?)$",
+    re.IGNORECASE,
 )
+_DIAG_ERR_OBJ_RE = re.compile(
+    r"""^\{\s*(?:\\?"|')(?:reason|error|message|detail|status|code)(?:\\?"|')\s*:""", re.I
+)
+_DIAG_RHS_Q_RE = re.compile(r"""^(?:[bBrRuUfF]{1,2})?(?P<q>\\"|["'])([^"'\r\n]{1,48})(?P=q)""")
+_DIAG_RHS_UQ_RE = re.compile(r"^([A-Za-z_][\w-]{0,24}(?:[ \t]+[A-Za-z_][\w-]{0,24})?)")
 _QHDR_NEXT_MEMBER_RE = re.compile(
     r"""^[ \t]*,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
 )
+_QHDR_OPEN: dict[str, int] = {"{": 0, "[": 1, "(": 2}
+_QHDR_CLOSE: dict[str, int] = {"}": 0, "]": 1, ")": 2}
 
 
-def is_chained_key_shape(norm: str) -> bool:
-    return bool(norm) and _CHAINED_KEY_SUFFIX_RE.match(norm) is not None
+def is_chained_rhs_value(text: str, rhs_start: int) -> bool:
+    win = text[rhs_start : rhs_start + 96].lstrip(" \t\u00a0\r\n")
+    if not win or _DIAG_ERR_OBJ_RE.match(win) is not None:
+        return False
+    if (qm := _DIAG_RHS_Q_RE.match(win)) is not None:
+        val = qm.group(2).strip()
+        words = val.split()
+        return _DIAG_ERR_VAL_RE.match(val) is None and not (
+            1 < len(words) <= 3 and any(_DIAG_ERR_VAL_RE.match(w) for w in words)
+        )
+    if (um := _DIAG_RHS_UQ_RE.match(win)) is not None:
+        w = um.group(1).strip()
+        if _DIAG_ERR_VAL_RE.match(w) or _DIAG_ERR_VAL_RE.match(w.split()[0]):
+            return False
+    return True
 
 
 def _advance_qhdr_quote(
-    text: str, i: int, end_pos: int, kq: str, no_close: dict[str, bool]
+    text: str, i: int, end_pos: int, kq: str, no_close: dict[tuple[str, bool], bool]
 ) -> int:
-    q = text[i]
-    if no_close[q]:
-        return i + 1
-    bs, k = 0, i - 1
+    q, bs, k = text[i], 0, i - 1
     while k >= 0 and text[k] == "\\":
         bs, k = bs + 1, k - 1
     if bs % 2 == 1 and (q == "'" or kq != '\\"'):
         return i + 1
-    esc_open, pos = (bs % 2 == 1), i + 1
+    esc_open = bs % 2 == 1
+    key = (q, esc_open)
+    if no_close.get(key):
+        return i + 1
+    pos = i + 1
     while pos < end_pos and (j := text.find(q, pos, end_pos)) != -1:
         bs_j, m = 0, j - 1
         while m >= i and text[m] == "\\":
@@ -904,35 +894,27 @@ def _advance_qhdr_quote(
         if (bs_j % 2 == 1) if esc_open else (bs_j % 2 == 0):
             return j + 1
         pos = j + 1
-    no_close[q] = True
+    no_close[key] = True
     return i + 1
 
 
 def scan_balanced_qhdr_end(text: str, ws_end: int, end_pos: int, kq: str = '"') -> int:
-    """Scan quoted-key raw header end in O(N), skipping quoted strings and tracking {}/[] depth."""
-    b_d, s_d, i, no_close = 0, 0, ws_end, {"'": False, '"': False}
+    """Scan quoted-key raw header end in O(N), skipping quoted strings & tracking {}/[]/()."""
+    d, i = [0, 0, 0], ws_end
+    no_close: dict[tuple[str, bool], bool] = {}
     while i < end_pos:
         ch = text[i]
         if ch in ('"', "'"):
             i = _advance_qhdr_quote(text, i, end_pos, kq, no_close)
             continue
-        if ch == "{":
-            b_d, i = b_d + 1, i + 1
-            continue
-        if ch == "}":
-            if b_d == 0:
+        if (oi := _QHDR_OPEN.get(ch)) is not None:
+            d[oi] += 1
+        if (ci := _QHDR_CLOSE.get(ch)) is not None:
+            if d[ci] == 0 and ci < 2:
                 return i
-            b_d, i = b_d - 1, i + 1
-            continue
-        if ch == "[":
-            s_d, i = s_d + 1, i + 1
-            continue
-        if ch == "]":
-            if s_d == 0:
-                return i
-            s_d, i = s_d - 1, i + 1
-            continue
-        if ch == "," and b_d == 0 and s_d == 0 and _QHDR_NEXT_MEMBER_RE.match(text[i : i + 128]):
+            if d[ci] > 0:
+                d[ci] -= 1
+        if ch == "," and not any(d) and _QHDR_NEXT_MEMBER_RE.match(text[i : i + 128]):
             return i
         i += 1
     return end_pos
@@ -950,16 +932,15 @@ def is_quote_opener(text: str, i: int) -> bool:
         return False
     if not prev.isalnum() or (prev in _PY_STR_PREFS_1 and (i == 1 or not text[i - 2].isalnum())):
         return True
-    return (
-        i >= 2 and text[i - 2 : i].lower() in _PY_STR_PREFS_2
-        and (i == 2 or not text[i - 3].isalnum())
+    return i >= 2 and text[i - 2 : i].lower() in _PY_STR_PREFS_2 and (
+        i == 2 or not text[i - 3].isalnum()
     )
 
 
 def find_line_quote_close(text: str, start: int, lim: int, q: str) -> int:
     win_bs_ok = q == '"' and (
-        (start + 4 < lim and text[start + 1].isalpha() and text[start + 2 : start + 4] == ":\\"
-         and text[start + 4] != "\\")
+        (start + 4 < lim and text[start + 1].isalpha()
+         and text[start + 2 : start + 4] == ":\\" and text[start + 4] != "\\")
         or (start + 3 < lim and text[start + 1 : start + 3] == "\\\\" and text[start + 3] != "\\")
     )
     bs = 0
@@ -990,9 +971,24 @@ def find_line_edq_close(text: str, start: int, lim: int) -> int:
     return -1
 
 
+def scan_esq_val(text: str, start: int) -> tuple[int, str, str, str]:
+    """Scan escaped-single-quoted string literal (\\'...\\') on a single line."""
+    i, n, bs = start + 2, len(text), 0
+    while i < n and text[i] not in ("\r", "\n"):
+        if text[i] == "\\":
+            bs, i = bs + 1, i + 1
+            continue
+        if text[i] == "'":
+            return (i + 1, text[start + 2 : i - 1], "\\'", "\\'") if bs % 2 == 1 else (
+                i, text[start + 2 : i], "\\'", "\\'"
+            )
+        bs, i = 0, i + 1
+    return i, text[start + 2 : i], "\\'", ""
+
+
 __all__ = [
     "_ANSI_ESC_RE", "_CTRL_SPACE_RE", "_ESCAPE_OR_ZW_RE", "_IPV6_BODY", "_OBF_STRIP_RE",
     "extract_service_executable", "find_line_edq_close", "find_line_quote_close",
-    "is_chained_key_shape", "is_quote_opener", "prepare_url_obf_text",
-    "scan_balanced_qhdr_end", "strip_ansi_and_ctrl",
+    "is_chained_rhs_value", "is_quote_opener", "prepare_url_obf_text",
+    "scan_balanced_qhdr_end", "scan_esq_val", "strip_ansi_and_ctrl",
 ]

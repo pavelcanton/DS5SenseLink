@@ -231,7 +231,9 @@ def _scan_unclosed_block_end(text: str, body_s: int, lim: int) -> int:
     return last_eol
 
 
-_EMPTY_BT_AFTER_RE = re.compile(r"[ \t]*(?:$|[|,;)\]}]|[A-Za-z_][\w.-]{0,32}[:=])")
+_EMPTY_BT_AFTER_RE = re.compile(
+    r"[ \t]*(?:$|[|,;)\]}]|[A-Za-z_][\w.-]{0,32}(?:=[^=\s]|:[ \t]))"
+)
 
 
 def scan_wrapped_val(text: str, start: int) -> tuple[int, str, str, str]:
@@ -598,7 +600,7 @@ def _should_split_wrap_url(
 
 
 _SAFE_MD_WORDS = (
-    r"ok|pass|passed|fail|failed|warn|warning|error|info|debug|done|yes|no|true|false"
+    r"ok|all|pass|passed|fail|failed|warn|warning|error|info|debug|done|yes|no|true|false"
     r"|ready|healthy|unhealthy|active|inactive|idle|online|offline|open|closed|pending"
     r"|skipped|blocked|timeout|not-found|good|bad|up|down|get|post|put|patch|delete|head"
     r"|работает|готово|ошибка|успешно|норма|активен|отключен|подключен|пройдено|ок"
@@ -611,20 +613,14 @@ _SAFE_MD_CELL_RE = re.compile(
     r"|v[0-9]+(?:\.[0-9]+){1,2}|https?://\S+)$",
     re.IGNORECASE,
 )
-_SAFE_MD_HEAD_RE = re.compile(r"^(?:[1-5][0-9]{2}|[A-Za-zА-Яа-яЁё]{1,12})$")
 
 
 def _md_pipe_split(text: str, first_qf: int, last_close: int, url_end: int) -> int:
     if url_end < len(text) and text[url_end] in " \t" and last_close >= first_qf:
         nl = text.find("\n", url_end)
-        seg = text[last_close + 1 : url_end]
-        ok_case = seg.isdigit() or seg.islower() or seg.isupper() or (
-            len(seg) > 1 and seg[0].isupper() and seg[1:].islower()
-        )
-        if (
-            text.find("|", url_end, nl if nl != -1 else len(text)) != -1
-            and _SAFE_MD_HEAD_RE.match(seg) and ok_case
-        ):
+        np = text.find("|", url_end, nl if nl != -1 else len(text))
+        words = text[last_close + 1 : np].split() if np != -1 else []
+        if 1 <= len(words) <= 4 and all(_SAFE_MD_CELL_RE.match(w) for w in words):
             return last_close
     if text.count("|", first_qf + 1, last_close) > 16:
         return -1
@@ -746,7 +742,7 @@ _QUOTED_KEY_SEP_RE = re.compile(
     r"(?:\*{1,3})?[ \t\u00a0\r\n]*([:=#])"
     r"(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]*)?|[ \t\u00a0\r\n]*)"
 )
-_PY_STR_PREFIX_RE = re.compile(r"(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])(?=(?:\\\"|[\"']))")
+_PY_STR_PREFIX_RE = re.compile(r"(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])(?=(?:\\[\"']|[\"']))")
 _PY_PREFIX_SET: frozenset[str] = frozenset({"b", "r", "u", "f", "rb", "br", "rf", "fr"})
 _PURE_AFTER_QHDR_RE = re.compile(
     r"""[ \t]*(?:[})\]]|\r?\n|$|,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:)"""

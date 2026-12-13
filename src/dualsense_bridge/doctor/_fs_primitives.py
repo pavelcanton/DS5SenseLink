@@ -30,6 +30,9 @@ from dualsense_bridge.doctor._scrub_json import (
     mask_embedded_json_spans as _mask_embedded_json_spans,
 )
 from dualsense_bridge.doctor._scrub_json import (
+    masked_json_context as _masked_json_context,
+)
+from dualsense_bridge.doctor._scrub_json import (
     may_be_top_level_json as _may_be_top_level_json,
 )
 from dualsense_bridge.doctor._scrub_json import (
@@ -697,14 +700,37 @@ def _collect_secret_pattern(extra_secrets: Sequence[str]) -> re.Pattern[str] | N
                     items.append((len(enc), src))
     if not items:
         return None
-    items.extend(((10, r"<redacted>"), (10, r"\[REDACTED\]")))
+    items.extend((len(ph), re.escape(ph)) for ph in _SHIELDED_PLACEHOLDERS)
     items.sort(key=lambda pair: pair[0], reverse=True)
     return re.compile("|".join(src for _, src in items))
 
 
+_SHIELDED_PLACEHOLDERS: frozenset[str] = frozenset({
+    "<redacted>", "[REDACTED]", "<endpoint-id>", "<device-id>",
+    "<email>", "<path>", "<host>", "<user>", "<mac>", "<ip>",
+})
+
+
+_PRE_EXTRA_KV_KEY_RE = re.compile(r"(?:^|[\s,;&({\[])[A-Za-z_][A-Za-z0-9_.-]{0,48}=$")
+_PRE_EXTRA_AFTER_OK = frozenset(" \t\r\n,;)]}\"'")
+
+
+def _pre_extra_secret_repl(m: re.Match[str]) -> str:
+    tok = m.group(0)
+    if tok in _SHIELDED_PLACEHOLDERS:
+        return tok
+    s, e, text = m.start(), m.end(), m.string
+    if (
+        s > 0 and text[s - 1] == "=" and (e >= len(text) or text[e] in _PRE_EXTRA_AFTER_OK)
+        and _PRE_EXTRA_KV_KEY_RE.search(text[max(0, s - 64) : s]) is not None
+    ):
+        return "<redacted>"
+    return tok
+
+
 def _extra_secret_repl(m: re.Match[str]) -> str:
     tok = m.group(0)
-    return tok if tok in ("<redacted>", "[REDACTED]") else "<redacted>"
+    return tok if tok in _SHIELDED_PLACEHOLDERS else "<redacted>"
 
 
 def _truncate_scrubbed(text: str, max_len: int) -> str:
@@ -722,14 +748,15 @@ def _scrub_url_plain(
     scrubbed = _scrub_urls_and_queries_linear(marked, include_schemes=True)
     scrubbed = _strip_ansi_and_ctrl(scrubbed, url_mode=False)
     scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
-    if extra_pat is not None:
-        scrubbed = extra_pat.sub(_extra_secret_repl, scrubbed)
-    scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
     if not keep_nl:
         scrubbed = _UNICODE_LINE_BREAK_RE.sub(" ", scrubbed)
+    if extra_pat is not None:
+        scrubbed = extra_pat.sub(_pre_extra_secret_repl, scrubbed)
     scrubbed = _scrub_pii_text_plain(scrubbed)
     if any(ch in scrubbed for ch in "\\/:"):
         scrubbed = _WIN_PATH_RE.sub("<path>", scrubbed)
+    if extra_pat is not None:
+        scrubbed = extra_pat.sub(_extra_secret_repl, scrubbed)
     return scrubbed if keep_nl else _CTRL_CHARS_RE.sub(" ", scrubbed).strip()
 
 
@@ -783,7 +810,8 @@ def scrub_url_secrets(
             cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", structured)).strip()
             return _truncate_scrubbed(cleaned, max_len)
     masked, pairs = _mask_embedded_json_spans(text, extra_secrets=extra_secrets)
-    plain = _scrub_url_plain(masked, extra_pat=extra_pat, keep_nl=False)
+    with _masked_json_context(pairs):
+        plain = _scrub_url_plain(masked, extra_pat=extra_pat, keep_nl=False)
     res = _restore_url_json_pairs(plain, pairs, _leaf_json, extra_secrets) if pairs else plain
     has_ctrl_or_obf = (
         "\n" in text or "\r" in text or "\t" in text or _OBF_STRIP_RE.search(text) is not None

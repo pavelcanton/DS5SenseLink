@@ -22,10 +22,14 @@ from ._scrub_json import (
     _normalize_policy_key,
     _policy_key_and_leaf,
     mask_embedded_json_spans,
+    masked_json_context,
     may_be_top_level_json,
     restore_masked_json_spans,
     scan_balanced_container,
+    scan_esq_val,
     scan_prefix_value,
+    scan_yaml_block,
+    scan_yaml_list,
     scrub_json_text,
 )
 from ._scrub_obf import (
@@ -172,14 +176,15 @@ _COMPACT_MAC_RE = re.compile(
     rf"""|(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
     r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]+)?|[ \t\u00a0]*(?:\r?\n[ \t]+)?)))"""
     rf"""(?:(?P<vq>\\"|["'`])[ \t\u00a0]*{_MAC_VAL_ATOM}(?:[ \t\u00a0,;|]++{_MAC_VAL_ATOM})*+"""
-    r"""(?P<endq>[ \t\u00a0]*(?P=vq))?"""
+    r"""(?P<endq>[ \t\u00a0]*(?P=vq)|(?=[ \t\u00a0]*(?:$|[\r\n])))"""
     rf"""|{_MAC_VAL_ATOM}(?:[ \t]*[,;|][ \t]*{_MAC_VAL_ATOM})*+)(?![0-9A-Fa-f])""",
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
     rf"""(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
-    r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]*)?|[ \t\u00a0]*)"""
-    r"""(?=(?:\\"|["'`«「『【（“„‘]|(?:[bBrRuUfF]{1,2})["'])|(?:\r?\n[ \t]*)?[{(\[])""",
+    r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*|[ \t\u00a0]*)"""
+    r"""(?=(?:\\"|["'`«「『【（“„‘]|(?:[bBrRuUfF]{1,2})\\?["'])"""
+    r"""|(?:\r?\n[ \t]*)?[{(\[]|\r?\n[ \t]+\S|[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*\r?\n)""",
     re.IGNORECASE,
 )
 _INLINE_MAC_RE = re.compile(
@@ -346,16 +351,14 @@ def _get_home_patterns() -> tuple[re.Pattern[str], ...]:
 
 
 def _scrub_home_dir(text: str) -> str:
-    cleaned = text
     for pattern in _get_home_patterns():
-        cleaned = pattern.sub("<path>", cleaned)
-    return cleaned
+        text = pattern.sub("<path>", text)
+    return text
 
 
 def _split_url_creds_at(match: re.Match[str], before: str, tail: str) -> str | None:
     if "@" in before:
-        host_cand = before.rsplit("@", 1)[1]
-        if _STRICT_HOST_RE.fullmatch(host_cand) is not None:
+        if _STRICT_HOST_RE.fullmatch(host_cand := before.rsplit("@", 1)[1]) is not None:
             return f"{match.group(1)}<redacted>@{host_cand}{tail}@"
     elif _STRICT_HOST_RE.fullmatch(before) is not None:
         return match.group(0)
@@ -443,14 +446,11 @@ _KV_AFTER_Q_RE = re.compile(r"\w[\w.-]{0,64}[ \t]*[:=]")
 
 
 def _is_structured_quote_close(text: str, pos: int) -> bool:
-    n = len(text)
-    j = pos + 1
+    n, j = len(text), pos + 1
     while j < n and text[j] in (" ", "\t"):
         j += 1
-    return (
-        j >= n
-        or text[j] in _STRUCT_CLOSE_CHARS
-        or (j > pos + 1 and _KV_AFTER_Q_RE.match(text, j) is not None)
+    return j >= n or text[j] in _STRUCT_CLOSE_CHARS or (
+        j > pos + 1 and _KV_AFTER_Q_RE.match(text, j) is not None
     )
 
 
@@ -567,6 +567,9 @@ def _scrub_next_line_raw_header(
         or _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
     ):
         return start, ""
+    if text.startswith(("- ", "-\t"), nl_i):
+        lst = scan_yaml_list(text, start, nl_i, nl_i - indent_s)
+        return (lst[0], lst[2] + "[REDACTED]") if lst is not None else (start, "")
     ep, repl = _scrub_unquoted_raw_header(text, nl_i, in_q, close_cache)
     return ep, text[start:nl_i] + repl
 
@@ -577,12 +580,14 @@ def _scrub_unquoted_raw_header(
     n = len(text)
     plen = match_py_str_prefix(text, start) if start < n else 0
     if start < n and (
-        plen > 0 or text.startswith('\\"', start)
+        plen > 0 or text.startswith(('\\"', "\\'"), start)
         or text[start] in ('"', "'") or text[start] in _WRAP_VAL_CLOSE
     ):
         q_pos = start + plen
         if text.startswith('\\"', q_pos):
             q_end, inner, w_open, w_close = scan_edq_val(text, q_pos)
+        elif text.startswith("\\'", q_pos):
+            q_end, inner, w_open, w_close = scan_esq_val(text, q_pos)
         elif plen > 0 or text[start] in ('"', "'"):
             q_end, inner, w_open, w_close = scan_quoted_val(text, q_pos)
         else:
@@ -596,6 +601,8 @@ def _scrub_unquoted_raw_header(
     if start < n and text[start] in ("{", "[", "("):
         end_pos, _ = scan_balanced_container(text, start, escaped_dq=False, close_cache=close_cache)
         return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
+    if start < n and text[start] in "|>" and (blk := scan_yaml_block(text, start)) is not None:
+        return blk[0], blk[2] + "[REDACTED]"
     if start < n and text[start] in ("\r", "\n"):
         return _scrub_next_line_raw_header(text, start, in_q, close_cache)
     end_pos = _scan_raw_header_end(text, start, in_q)
@@ -664,15 +671,13 @@ def _scrub_active_env_tokens(text: str) -> str:
         return text
     cleaned, low = text, text.lower()
     for val, ph in _gather_local_identity_tokens():
-        vlow = val.lower()
-        if vlow not in low:
+        if (vlow := val.lower()) not in low:
             continue
         lb, rb = (r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])") if val.isascii() else (
             r"(?<!\w)", r"(?!\w)"
         )
-        pattern = re.compile(lb + re.escape(val) + rb, re.IGNORECASE)
         repl: Any = _make_ambiguous_repl(ph) if vlow in _AMBIGUOUS_ENGLISH_WORDS else ph
-        cleaned = pattern.sub(repl, cleaned)
+        cleaned = re.compile(lb + re.escape(val) + rb, re.IGNORECASE).sub(repl, cleaned)
         low = cleaned.lower()
     return cleaned
 
@@ -824,9 +829,9 @@ def _scrub_secrets_and_net(cleaned: str) -> str:
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
         if "mac" in cleaned.lower():
             cleaned = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, cleaned)
-            if any(ch in cleaned for ch in "{[(\"'`«「『【（“„‘"):
+            if any(ch in cleaned for ch in "{[(\"'`«「『【（“„‘\n|>"):
                 cleaned = _scrub_prefix_values(
-                    cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=True, key_filter=_is_mac_key
+                    cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=False, key_filter=_is_mac_key
                 )
         cleaned = _scrub_quoted_secret_keys(cleaned, quoted_only=False)
         if _HAS_KV_KEY_HINT_RE.search(cleaned) is not None:
@@ -850,22 +855,20 @@ def _scrub_pii_text_plain(text: str) -> str:
 def _scrub_pii_text(text: str) -> str:
     """Scrub paths, env vars, MACs, emails, ANSI/ctrl escapes, secrets, HW IDs, and IPs."""
     norm = _strip_ansi_and_ctrl(text)
-    if may_be_top_level_json(norm):
-        structured = scrub_json_text(
+    if may_be_top_level_json(norm) and (
+        structured := scrub_json_text(
             norm, scrub_leaf=_scrub_pii_text_plain, norm_fn=_strip_ansi_and_ctrl,
             is_secret_key=_is_json_text_secret_key, is_mac_key=_is_mac_key,
             mask_mac=mask_mac_address,
         )
-        if structured is not None:
-            return structured
+    ) is not None:
+        return structured
     masked, pairs = mask_embedded_json_spans(norm)
-    plain = _scrub_secrets_and_net(_scrub_paths_and_hw(masked))
-    if not pairs:
-        return plain
-    return restore_masked_json_spans(
+    with masked_json_context(pairs):
+        plain = _scrub_secrets_and_net(_scrub_paths_and_hw(masked))
+    return plain if not pairs else restore_masked_json_spans(
         plain, pairs, scrub_leaf=_scrub_pii_text_plain, norm_fn=_strip_ansi_and_ctrl,
-        is_secret_key=_is_json_text_secret_key, is_mac_key=_is_mac_key,
-        mask_mac=mask_mac_address,
+        is_secret_key=_is_json_text_secret_key, is_mac_key=_is_mac_key, mask_mac=mask_mac_address,
     )
 
 
@@ -876,17 +879,15 @@ def mask_mac_address(mac: str) -> str:
         return stripped
     if _MASKED_MAC_RE.match(stripped):
         return stripped.upper()
-    match = _MAC_RE.match(stripped)
-    if match:
-        oui = f"{match.group(1).upper()}:{match.group(3).upper()}:{match.group(4).upper()}"
-        return f"{oui}:**:**:**"
+    if (m := _MAC_RE.match(stripped)) is not None:
+        return f"{m.group(1).upper()}:{m.group(3).upper()}:{m.group(4).upper()}:**:**:**"
     return "[REDACTED]"
 
 
 def _key_to_str(key: object) -> str:
-    if isinstance(key, (bytes, bytearray, memoryview)):
-        return bytes(key).decode("utf-8", errors="replace")
-    return str(key)
+    return bytes(key).decode("utf-8", errors="replace") if isinstance(
+        key, (bytes, bytearray, memoryview)
+    ) else str(key)
 
 
 def _scrub_scalar_text(
@@ -894,14 +895,13 @@ def _scrub_scalar_text(
 ) -> str:
     if _is_mac_key(key):
         return mask_mac_address(text)
-    if str_cache is not None:
-        cached = str_cache.get(text)
-        if cached is not None:
-            return cached
-        cleaned = _scrub_pii_text(text)
-        str_cache[text] = cleaned
-        return cleaned
-    return _scrub_pii_text(text)
+    if str_cache is None:
+        return _scrub_pii_text(text)
+    if (cached := str_cache.get(text)) is not None:
+        return cached
+    cleaned = _scrub_pii_text(text)
+    str_cache[text] = cleaned
+    return cleaned
 
 
 def _is_secret_object(value: Any) -> bool:
@@ -914,14 +914,12 @@ def _scrub_container(
     value: Any, *, key: str | None, depth: int, seen: frozenset[int],
     budget: list[int], str_cache: dict[str, str],
 ) -> Any:
-    obj_id = id(value)
-    if obj_id in seen or budget[0] <= 0:
+    if (obj_id := id(value)) in seen or budget[0] <= 0:
         return "[REDACTED]"
     budget[0] -= 1
     next_seen = seen | {obj_id}
     if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        parent_mac = _is_mac_key(key)
+        out, parent_mac = {}, _is_mac_key(key)
         for k, v in value.items():
             if budget[0] <= 0:
                 out["[TRUNCATED]"] = "[REDACTED]"
@@ -980,11 +978,11 @@ def _scrub_diag_value(
         )
     if isinstance(value, str):
         return _scrub_scalar_text(value, key=key, str_cache=str_cache)
-    if isinstance(value, os.PathLike):
-        rp = os.fspath(value)
-        txt = rp.decode("utf-8", errors="replace") if isinstance(rp, bytes) else str(rp)
-    else:
-        txt = _key_to_str(value)
+    rp = os.fspath(value) if isinstance(value, os.PathLike) else None
+    txt = (
+        (rp.decode("utf-8", errors="replace") if isinstance(rp, bytes) else str(rp))
+        if rp is not None else _key_to_str(value)
+    )
     return _scrub_scalar_text(txt, key=key, str_cache=str_cache)
 
 
