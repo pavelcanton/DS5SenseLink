@@ -100,7 +100,7 @@ _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
     r"""((?:\\"|"(?![ \t]*(?:[:,;=}\])][ \t]*(?:["'}\]\\]|[\s]|$)|[:=]|[\s]|$))"""
     r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))"""
-    r"""|[^\s/?#">}\]\\]|\\(?!"))+)@"""
+    r"""|[^\s/?#"}\]\\]|\\(?!"))+)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
@@ -124,6 +124,11 @@ _BEARER_RE = re.compile(
     re.IGNORECASE,
 )
 _KNOWN_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_\\-])"
+    r"(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
+    r"(?![A-Za-z0-9_-])"
+)
+_KNOWN_TOKEN_ESC_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_\\-])|{_JSON_ESC_LB})"
     r"(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
     r"(?![A-Za-z0-9_-])"
@@ -181,11 +186,22 @@ _WASAPI_ENDPOINT_RE = re.compile(
 _IPV6_ZONE_CHAR = r"(?:[A-Za-z0-9_~-]|%[0-9A-Fa-f]{2})"
 _IPV6_ZONE = rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+)?"
 _IPV6_BRACKET_RE = re.compile(rf"\[({_IPV6_BODY}{_IPV6_ZONE})\](?::\d{{1,5}}(?![0-9]))?")
+_IPV6_QUICK_RE = re.compile(r"::|:[0-9A-Fa-f]{1,4}:")
+_IPV6_CANDIDATE_FAST_RE = re.compile(
+    rf"(?<![0-9A-Fa-f:\\])({_IPV6_BODY}"
+    rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
+    r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
+)
 _IPV6_CANDIDATE_RE = re.compile(
     rf"(?:(?<![0-9A-Fa-f:\\])|{_JSON_ESC_LB})({_IPV6_BODY}"
     rf"(?:%{_IPV6_ZONE_CHAR}++(?:\.{_IPV6_ZONE_CHAR}++)*+"
     r"(?![A-Za-z0-9_~-])|(?![0-9A-Fa-f:]|\.[0-9A-Fa-f])))"
 )
+_JSON_ESC_MARKERS: tuple[str, ...] = ("\\n", "\\r", "\\t", "\\f", "\\b", "\\u")
+
+
+def _has_json_esc(text: str) -> bool:
+    return "\\" in text and any(tok in text for tok in _JSON_ESC_MARKERS)
 _PRIVATE_IPV4_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9_.])|{_JSON_ESC_LB})"
     r"((?:\d{1,3}\.){3}\d{1,3})(:(\d{1,5})(?![0-9]))?(?![A-Za-z0-9]|\.\d)"
@@ -272,6 +288,12 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
         res := _split_url_creds_at(match, body[: em.start()], body[em.start() :])
     ) is not None:
         return res
+    if ">" in body and p > 0 and s[p - 1] not in ('"', "'"):
+        lo = max(0, p - 64)
+        if s.rfind("<", lo, p) > s.rfind(">", lo, p):
+            gt = body.find(">")
+            if (res := _split_url_creds_at(match, body[:gt], body[gt:])) is not None:
+                return res
     scan_end, lim = match.end(), min(len(s), match.end() + 128)
     while scan_end < lim and not s[scan_end].isspace():
         scan_end += 1
@@ -609,6 +631,15 @@ def _scrub_hwids(c: str) -> str:
     ) else c
 
 
+def _scrub_ipv6(c: str) -> str:
+    if ":" not in c or _IPV6_QUICK_RE.search(c) is None:
+        return c
+    if "[" in c:
+        c = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, c)
+    pat = _IPV6_CANDIDATE_RE if _has_json_esc(c) else _IPV6_CANDIDATE_FAST_RE
+    return pat.sub(_scrub_ipv6_repl, c)
+
+
 def scrub_hw_net_and_env_pii(text: str) -> str:
     """Fast linear O(N) scrubber for HWIDs, WASAPI GUIDs, IPs, %ENV%/tilde & host/user tokens."""
     c = _paths.TILDE_PATH_RE.sub("<path>", text) if "~" in text else text
@@ -617,18 +648,19 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
         if "%" in c else c
     )
     c = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", c) if "{" in c else c
-    c = _scrub_hwids(c)
-    if ":" in c:
-        c = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, c) if "[" in c else c
-        c = _IPV6_CANDIDATE_RE.sub(_scrub_ipv6_repl, c)
+    c = _scrub_ipv6(_scrub_hwids(c))
     return _scrub_active_env_tokens(
         _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, c) if "." in c else c
     )
 
 
 _EMAIL_PII_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+\\-])"
+    r"[A-Za-z0-9._%+-]++@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
+_EMAIL_PII_ESC_RE = re.compile(
     rf"(?i)(?:(?<![A-Za-z0-9._%+\\-])|{_JSON_ESC_LB})"
-    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+    r"[A-Za-z0-9._%+-]++@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
 )
 _MASKED_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:\*\*:\*\*:\*\*$")
 _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|auth|cookie|cred|s[/_]?n", re.I)
@@ -686,7 +718,9 @@ def _scrub_paths_and_hw(c: str) -> str:
     c = _paths.PATH_PII_RE.sub("<path>", c) if ("\\" in c or "/" in c) else c
     c = _paths.ENV_PII_RE.sub("<path>", c) if "%" in c else c
     c = _scrub_home_dir(c) if ("\\" in c or "/" in c) else c
-    return _EMAIL_PII_RE.sub("<email>", c) if "@" in c else c
+    if "@" not in c:
+        return c
+    return (_EMAIL_PII_ESC_RE if _has_json_esc(c) else _EMAIL_PII_RE).sub("<email>", c)
 
 
 def _scrub_compact_mac_repl(match: re.Match[str]) -> str:
@@ -708,7 +742,8 @@ def _scrub_secrets_and_net(c: str) -> str:
         if any(ch in c for ch in "{[(\"'`«「『【（“„‘"):
             c = _scrub_prefix_values(c, _BEARER_CONTAINER_RE, quoted_only=True, use_sep_scan=False)
         c = _BEARER_RE.sub("Bearer [REDACTED]", c)
-    c = _KNOWN_TOKEN_RE.sub("[REDACTED]", c) if ("_" in c or "-" in c) else c
+    if "_" in c or "-" in c:
+        c = (_KNOWN_TOKEN_ESC_RE if _has_json_esc(c) else _KNOWN_TOKEN_RE).sub("[REDACTED]", c)
     if ":" in c or "=" in c or "#" in c:
         if "mac" in c.lower():
             c = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, c)
@@ -716,9 +751,7 @@ def _scrub_secrets_and_net(c: str) -> str:
         c = _scrub_quoted_secret_keys(c, quoted_only=False)
         if _HAS_KV_KEY_HINT_RE.search(c) is not None:
             c = _scrub_prefix_values(c, _KV_PREFIX_RE, quoted_only=False)
-    if ":" in c:
-        c = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, c) if "[" in c else c
-        c = _IPV6_CANDIDATE_RE.sub(_scrub_ipv6_repl, c)
+    c = _scrub_ipv6(c)
     c = _INLINE_MAC_RE.sub("<mac>", c) if (":" in c or "-" in c) else c
     if "." in c:
         c = _PRIVATE_IPV4_RE.sub(_scrub_private_ipv4_repl, _DOT_MAC_RE.sub("<mac>", c))

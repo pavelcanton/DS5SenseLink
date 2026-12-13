@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
 import pathlib
 import time
-
-import pytest
 
 from dualsense_bridge.doctor import _diag_log, _fs_primitives, _scrub, report_export
 from dualsense_bridge.doctor.models import DiagnosticItem, DiagnosticReport
@@ -283,7 +282,7 @@ def test_p41b_r40_perf_002_yaml_scanners_strict_linear_scaling() -> None:
 
 
 def test_p41b_r40_bug_055_diag_log_handle_error_scrubs_raw_path(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path,
 ) -> None:
     """BUG-055: _RetryRotatingFileHandler.handleError scrubs raw local path from stderr."""
     secret_dir = tmp_path / "AlicePrivateFolder"
@@ -293,15 +292,17 @@ def test_p41b_r40_bug_055_diag_log_handle_error_scrubs_raw_path(
         log_path, mode="a", maxBytes=128, backupCount=1, encoding="utf-8", delay=True
     )
     buf = io.StringIO()
-    monkeypatch.setattr("sys.stderr", buf)
-    monkeypatch.setattr(logging, "raiseExceptions", True)
+    prev_raise = logging.raiseExceptions
+    logging.raiseExceptions = True
     try:
-        try:
-            raise PermissionError(13, "Access denied", str(log_path))
-        except PermissionError:
-            rec = logging.LogRecord("dsb", logging.ERROR, str(log_path), 1, "boom", (), None)
-            handler.handleError(rec)
+        with contextlib.redirect_stderr(buf):
+            try:
+                raise PermissionError(13, "Access denied", str(log_path))
+            except PermissionError:
+                rec = logging.LogRecord("dsb", logging.ERROR, str(log_path), 1, "boom", (), None)
+                handler.handleError(rec)
     finally:
+        logging.raiseExceptions = prev_raise
         handler.close()
     err_txt = buf.getvalue()
     assert "AlicePrivateFolder" not in err_txt, f"raw path leaked to stderr: {err_txt!r}"

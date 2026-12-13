@@ -61,9 +61,7 @@ _UQ_NEXT_CRED_RE = re.compile(
     r"""((?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]"""
     r"""|\\["'](?![\s,;)\]}]|$)|\\(?!["'])|'(?=[A-Za-z0-9_]))++)"""
 )
-_UQ_SCHEME_TOK_RE = re.compile(
-    r"(?:[A-Za-z]{2,24}|[A-Za-z]{2,16}[0-9]{1,2}(?:[-_][A-Za-z0-9]{1,8})?)"
-)
+_UQ_SCHEME_TOK_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,39}")
 _UQ_TERMINAL_STATUS = frozenset({
     "ok", "none", "null", "empty", "missing", "unknown", "unset", "absent",
     "disabled", "enabled", "ready", "done", "true", "false", "valid",
@@ -772,7 +770,7 @@ def _scan_edq_from(
             cur_bs, bs = bs, 0
             is_inner_apos = q == "'" and (
                 (i + 1 < lim and text[i + 1].isalnum())
-                or (i < last_esq and i > start and text[i - 1] in "sSnN")
+                or (i < last_esq and i > start and text[i + 1 : i + 2] not in ",;&)}]\r\n")
             )
             if cur_bs == 0 and not is_inner_apos:
                 return None, cmap, i, False
@@ -833,7 +831,9 @@ def _is_chained_next_key(
         return False
     rhs_pos = m.end()
     if (pmap := _JSON_PH_MAP.get()) is not None:
-        p = _ys.skip_ws(text, rhs_pos, len(text))
+        p = rhs_pos
+        while p < len(text) and text[p] in " \t":
+            p += 1
         if p < len(text) and text[p] == "{" and (eb := text.find("}", p, p + 64)) != -1 and (
             orig := pmap.get(text[p : eb + 1])
         ) is not None:
@@ -911,7 +911,7 @@ def _scan_crossed_nl_yaml(
     key_pos: int, close_cache: list[Any] | None,
 ) -> tuple[bool, tuple[int, str, str, str] | None]:
     ls = text.rfind("\n", 0, val_start) + 1
-    if _ys.skip_ws(text, ls, val_start) != val_start:
+    if text[ls:val_start].strip(" \t"):
         return False, None
     if _ys.is_yaml_dash_item(text, val_start):
         if quoted_only:

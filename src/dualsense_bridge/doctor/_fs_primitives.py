@@ -70,6 +70,10 @@ _WIN_PATH_RE = re.compile(
     r"|(?:(?i:\\Device\\)[^\\\r\n'\",;:|<>?*\s]+"
     r"|\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]+\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]+)"
     r"|\\\?\?\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]+\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]+)"
+    r"|(?<![A-Za-z0-9:/])//[?.]/(?:UNC/[^/\r\n'\",;:|<>?*\s]+/|Volume\{[0-9A-Fa-f-]+\}/"
+    r"|[A-Za-z]:[\\/]|[^/\r\n'\",;:|<>?*\s]+)"
+    r"|(?<![A-Za-z0-9:/])/\?\?/(?:UNC/[^/\r\n'\",;:|<>?*\s]+/|Volume\{[0-9A-Fa-f-]+\}/"
+    r"|[A-Za-z]:[\\/]|[^/\r\n'\",;:|<>?*\s]+)"
     r"|\\\\[^\\\r\n'\",;:|<>?*\s]+\\"
     r"|(?<![A-Za-z0-9:/])//[^/\r\n'\",;:|<>?*\s]+/"
     r"|[A-Za-z]:\\"
@@ -103,16 +107,24 @@ _URL_OR_Q_CAND_RE = re.compile(
     rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
-_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>]++|{_URL_TAG_TOK})*+")
+_URL_HTML_TAG_STOP = (
+    r"<(?:/[A-Za-z]|!--|(?!redacted>|path>|email>|mac>|ipv6?>|device-id>|endpoint-id>|host>|user>|num>)"
+    r"[A-Za-z][A-Za-z0-9_-]{0,15}(?:[\s/>]|$))"
+)
+_ANGLE_URL_END_RE = re.compile(rf"(?>[^\s<>]++|{_URL_TAG_TOK})*+")
+_BARE_URL_END_RE = re.compile(
+    rf"(?>[^\s<>]++|{_URL_TAG_TOK}|(?!{_URL_HTML_TAG_STOP})<|>(?![\s<]|$))*+"
+)
+_JSON_LEAF_URL_END_RE = re.compile(r"[^\s]*+")
 _DQ_URL_END_RE = re.compile(
-    rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
+    rf'(?>[^\s"\\]++|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
     r'|"(?![\s;:=>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
 )
 _SQ_URL_END_RE = re.compile(
-    rf"(?>[^\s'<>\\]++|{_URL_TAG_TOK}|\\[^\r\n]|'(?=[^\s,;!?)}}\]>.:'\"]))*+"
+    r"(?>[^\s'\\]++|\\[^\r\n]|'(?=[^\s,;!?)}}\]>.:'\"]))*+"
 )
 _EDQ_URL_END_RE = re.compile(
-    rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\\\\\\\|\\\\\\"|\\\\(?!\\"|(?:{_JSON_WS_ESC}))'
+    rf'(?>[^\s"\\]++|\\\\\\\\|\\\\\\"|\\\\(?!\\"|(?:{_JSON_WS_ESC}))'
     rf'|\\(?!{_JSON_WS_ESC})[^\s\\"\r\n])*+'
 )
 _DOUBLE_JSON_OPEN_RE = re.compile(r'[ \t]*(?:\{[ \t]*\\"|\[[ \t]*(?:\\"|\{|\[))')
@@ -607,37 +619,46 @@ def _advance_url_q_ctx(text: str, start: int, end: int, q_ctx: str | None) -> st
     return q_ctx
 
 
-def _scan_url_span_end(text: str, start: int, q_ctx: str | None) -> int:
-    if q_ctx in ('"', '"{', '\'"'):
+def _is_angle_url_ctx(text: str, pos: int) -> bool:
+    if pos <= 0:
+        return False
+    if text[pos - 1] == "<":
+        return True
+    lo = max(0, pos - 96)
+    return text.rfind("<", lo, pos) > text.rfind(">", lo, pos)
+
+
+def _scan_url_span_end(
+    text: str, start: int, q_ctx: str | None, *, angle_ctx: bool = False, allow_angle: bool = False
+) -> int:
+    if allow_angle and q_ctx is None:
+        pat = _JSON_LEAF_URL_END_RE
+    elif q_ctx in ('"', '"{', '\'"'):
         pat = _DQ_URL_END_RE
     elif q_ctx in ("'", "'{"):
         pat = _SQ_URL_END_RE
     elif q_ctx in ('\\"', '"{edq'):
         pat = _EDQ_URL_END_RE
     else:
-        pat = _BARE_URL_END_RE
+        pat = _ANGLE_URL_END_RE if angle_ctx else _BARE_URL_END_RE
     m = pat.match(text, start)
     return start if m is None else m.end()
 
 
-def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -> str:
+def _scrub_urls_and_queries_linear(
+    text: str, *, include_schemes: bool = True, allow_angle: bool = False
+) -> str:
     if (not include_schemes or "://" not in text) and "?" not in text:
         return text
     out: list[str] = []
-    cursor, q_ctx, n = 0, None, len(text)
-    raw_end, raw_ctx = -1, None
+    cursor, q_ctx, n, raw_end, raw_ctx = 0, None, len(text), -1, None
     while cursor < n:
-        m = _URL_OR_Q_CAND_RE.search(text, cursor)
-        if m is None:
+        if (m := _URL_OR_Q_CAND_RE.search(text, cursor)) is None:
             out.append(text[cursor:])
             break
         q_ctx = _advance_url_q_ctx(text, cursor, m.start(), q_ctx)
         sq_w = q_ctx != "'" and m.start() > 0 and text[m.start() - 1] == "'"
-        edq_w = (
-            q_ctx == '"'
-            and m.start() >= 2
-            and text[m.start() - 2 : m.start()] == '\\"'
-        )
+        edq_w = q_ctx == '"' and m.start() >= 2 and text[m.start() - 2 : m.start()] == '\\"'
         scheme = m.group("scheme")
         if scheme is not None and (
             not include_schemes or _URL_HOST_START_RE.match(text, m.end()) is None
@@ -645,13 +666,16 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
             out.append(text[cursor : m.end()])
             cursor = m.end()
             continue
-        if q_ctx == raw_ctx and m.end() < raw_end:
+        ang = (not allow_angle) and q_ctx is None and _is_angle_url_ctx(text, m.start())
+        ctx_key = (q_ctx, ang)
+        if ctx_key == raw_ctx and m.end() < raw_end:
             end = raw_end
         else:
-            end = _scan_url_span_end(text, m.end(), q_ctx)
-            raw_end, raw_ctx = end, q_ctx
-        split_at = _find_wrapped_url_close(text, m.start(), end)
-        if split_at != -1:
+            end = _scan_url_span_end(
+                text, m.end(), q_ctx, angle_ctx=ang, allow_angle=allow_angle
+            )
+            raw_end, raw_ctx = end, ctx_key
+        if (split_at := _find_wrapped_url_close(text, m.start(), end)) != -1:
             end = split_at
         out.append(text[cursor : m.start()])
         if scheme is not None:
@@ -753,12 +777,16 @@ def _truncate_scrubbed(text: str, max_len: int) -> str:
 
 
 def _scrub_url_plain(
-    text: str, *, extra_pat: re.Pattern[str] | None, keep_nl: bool
+    text: str, *, extra_pat: re.Pattern[str] | None, keep_nl: bool, allow_angle: bool = False
 ) -> str:
     marked = prepare_url_obf_text(text)
-    scrubbed = _scrub_urls_and_queries_linear(marked, include_schemes=True)
+    scrubbed = _scrub_urls_and_queries_linear(
+        marked, include_schemes=True, allow_angle=allow_angle
+    )
     scrubbed = _strip_ansi_and_ctrl(scrubbed, url_mode=False)
-    scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
+    scrubbed = _scrub_urls_and_queries_linear(
+        scrubbed, include_schemes=False, allow_angle=allow_angle
+    )
     if not keep_nl:
         scrubbed = _UNICODE_LINE_BREAK_RE.sub(" ", scrubbed)
     if extra_pat is not None:
@@ -804,7 +832,7 @@ def scrub_url_secrets(
     extra_pat = _collect_secret_pattern(extra_secrets)
 
     def _leaf_json(s: str) -> str:
-        return _scrub_url_plain(s, extra_pat=extra_pat, keep_nl=True)
+        return _scrub_url_plain(s, extra_pat=extra_pat, keep_nl=True, allow_angle=True)
 
     if _may_be_top_level_json(text):
         structured = _scrub_json_text(

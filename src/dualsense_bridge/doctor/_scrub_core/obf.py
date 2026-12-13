@@ -73,10 +73,12 @@ _ANY_Q_KV_KEY = (
     r"(?:s(?![A-Za-z])|[ \t\u00a0_-]?addr(?:ess(?:es)?|s)?)?(?:[0-9]{1,3})?)"
     r"[A-Za-z0-9_./ \t\u00a0-]{0,48}+)|sn)"
 )
+_OBF_KEY_Q_OPEN = r"(?:(?:[bBrRuUfF]{1,2})?(?:\\[\"']|[\"']))"
+_OBF_KEY_Q_CLOSE = r"(?:\\[\"']|[\"'])"
 _CUT_SECRET_START_RE = re.compile(
     rf"^(?:[{{(\[]?(?:Bearer[ \t\u00a0]"
-    rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?\s*[:=]"
-    rf"|(?:[\"']|\\\"){_ANY_Q_KV_KEY}(?:[\"']|\\\")\s*[:=#]"
+    rf"|{_OBF_KEY_Q_OPEN}?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie){_OBF_KEY_Q_CLOSE}?\s*[:=]"
+    rf"|{_OBF_KEY_Q_OPEN}{_ANY_Q_KV_KEY}{_OBF_KEY_Q_CLOSE}\s*[:=#]"
     rf"|{_ANY_KV_KEY}\s*[:=#])"
     r"|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,}"
     r"|(?:BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?|USB|HID)[\\#]"
@@ -86,24 +88,25 @@ _CUT_SECRET_START_RE = re.compile(
 )
 _CUT_URL_HEADER_BREAK_RE = re.compile(
     rf"[{{(\[]?(?:Bearer[ \t\u00a0]"
-    rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)"
-    r"(?:[\"']|\\\")?[ \t\u00a0]*[:=][ \t\u00a0]?"
-    rf"|(?:(?:[\"']|\\\"){_ANY_Q_KV_KEY}(?:[\"']|\\\")|{_ANY_KV_KEY})[ \t\u00a0]*[:=#]"
-    r"(?:[ \t\u00a0]|[\"']|\\\"|[{(\[]))",
+    rf"|{_OBF_KEY_Q_OPEN}?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)"
+    rf"{_OBF_KEY_Q_CLOSE}?[ \t\u00a0]*[:=][ \t\u00a0]?"
+    rf"|(?:{_OBF_KEY_Q_OPEN}{_ANY_Q_KV_KEY}{_OBF_KEY_Q_CLOSE}|{_ANY_KV_KEY})[ \t\u00a0]*[:=#]"
+    rf"(?:[ \t\u00a0]|{_OBF_KEY_Q_OPEN}|[{{(\[]))",
     re.IGNORECASE,
 )
 _ACTIVE_KV_TIGHT_RE = re.compile(
-    rf"""^(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t\u00a0]*[:=#][ \t\u00a0]*[^"',;)\s&}}]+$""",
+    rf"""^{_OBF_KEY_Q_OPEN}?{_KV_KEY_WORD}{_OBF_KEY_Q_CLOSE}?"""
+    r"""[ \t\u00a0]*[:=#][ \t\u00a0]*[^"',;)\s&}]+$""",
     re.IGNORECASE,
 )
 _ACTIVE_KV_BEFORE_VAL_RE = re.compile(
-    rf"""(?:^|[\s,;&({{\[|"'?</])(?:\\?"|')?{_KV_KEY_WORD}"""
-    r"""(?:\\?"|')?[ \t\u00a0]*[:=#][ \t\u00a0]+$""",
+    rf"""(?:^|[\s,;&({{\[|"'?</]){_OBF_KEY_Q_OPEN}?{_KV_KEY_WORD}"""
+    rf"""{_OBF_KEY_Q_CLOSE}?[ \t\u00a0]*[:=#][ \t\u00a0]+$""",
     re.IGNORECASE,
 )
 _CUT_KV_COLON_END_RE = re.compile(
-    rf"""(?:^|[\s,;&({{\[|"'?</])(?:\\?"|')?{_KV_KEY_WORD}"""
-    r"""(?:\\?"|')?[ \t\u00a0]*[:=#][ \t\u00a0]*$""",
+    rf"""(?:^|[\s,;&({{\[|"'?</]){_OBF_KEY_Q_OPEN}?{_KV_KEY_WORD}"""
+    rf"""{_OBF_KEY_Q_CLOSE}?[ \t\u00a0]*[:=#][ \t\u00a0]*$""",
     re.IGNORECASE,
 )
 _CUT_BEARER_END_RE = re.compile(r"(?<![A-Za-z0-9_])Bearer$", re.IGNORECASE)
@@ -303,8 +306,10 @@ _URL_STOP_RE = re.compile(r"[\s<>]")
 
 
 def _quote_has_url_stop(text: str, start: int, mode: str, limit: int) -> bool:
-    i, bs, mod, step = (start + 2, 0, 4, 1) if mode == "edq" else (start + 1, 0, 2, 0)
-    q = '"' if mode == "edq" else mode
+    if mode in ("edq", "esq"):
+        i, bs, mod, step, q = start + 2, 0, 4, 1, ('"' if mode == "edq" else "'")
+    else:
+        i, bs, mod, step, q = start + 1, 0, 2, 0, mode
     while i < limit and text[i] != "\r":
         ch = text[i]
         if ch.isspace() or ch in "<>":
@@ -345,19 +350,20 @@ def _delim_val_has_url_stop(text: str, start: int, *, mode: str) -> bool:
     """O(1)-early-exit check: returns True as soon as whitespace or < / > appears inside value."""
     eol = text.find("\n", start)
     limit = len(text) if eol == -1 else eol
-    if mode in ("edq", '"', "'"):
+    if mode in ("edq", "esq", '"', "'"):
         return _quote_has_url_stop(text, start, mode, limit)
     return _container_has_url_stop(text, start, mode, limit)
 
 
 def _hdr_eq_val_has_space(text: str, m: re.Match[str], matched: str) -> bool:
     vpos = m.end()
-    if matched.endswith('\\"'):
-        return _delim_val_has_url_stop(text, vpos - 2, mode="edq")
+    if matched.endswith(('\\"', "\\'")):
+        mode = "edq" if matched[-1] == '"' else "esq"
+        return _delim_val_has_url_stop(text, vpos - 2, mode=mode)
     if matched[-1] in ('"', "'", "{", "[", "("):
         return _delim_val_has_url_stop(text, vpos - 1, mode=matched[-1])
-    if text.startswith('\\"', vpos):
-        return _delim_val_has_url_stop(text, vpos, mode="edq")
+    if text.startswith(('\\"', "\\'"), vpos):
+        return _delim_val_has_url_stop(text, vpos, mode=("edq" if text[vpos + 1] == '"' else "esq"))
     if vpos < len(text) and text[vpos] in ('"', "'", "{", "[", "("):
         return _delim_val_has_url_stop(text, vpos, mode=text[vpos])
     eol = text.find("\n", vpos)

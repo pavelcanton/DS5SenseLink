@@ -12,7 +12,8 @@ _QUOTED_PATH_PREFIX = (
     r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\"'\s]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
     rf"|\\\\[^\\\r\n\"'\s]+\\|(?:\\/|/\\)[^\\/\r\n\"'\s]+[\\/]|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
     r"|[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\"'\s]+(?:\\\\|[\\/]))"
-    r"|file://|//[^/\r\n\"'\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]"
+    r"|file://|(?:(?<!:)//[?.]|/\?\?)/(?:UNC/[^\\/\r\n\"'\s]+/|Volume\{[0-9A-Fa-f-]+\}/|[A-Za-z]:[\\/])?"
+    r"|//[^/\r\n\"'\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]"
     r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))"
 )
 ESCAPED_QUOTED_PATH_DQ_RE = re.compile(
@@ -35,10 +36,10 @@ _NEXT_PATH_OR_FLAG = (
     r"(?:[A-Za-z]:(?:\\\\|[\\/])|\\\\|(?:\\/|/\\)[^\\/\r\n\s]+[\\/]"
     rf"|\\\\{_WIN_SYS_ROOTS}\\\\|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
     r"|(?:USB|HID)(?:\\\\|[\\#])VID_|BTH(?:ENUM|HFENUM|LE(?:DEVICE)?|MODEM)?(?:\\\\|[\\#])"
-    r"|file://|//[^/\r\n\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
+    r"|file://|(?:(?<!:)//[?.]|/\?\?)/|//[^/\r\n\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
 )
 _PROSE_VERBS = (
-    r"(?:does|has|have|missing|failed|uses|using|into|onto|via"
+    r"(?-i:does|has|have|missing|failed|uses|using|into|onto|via"
     r"|недоступен|недоступна|недоступно|отсутствует)\b"
 )
 _PROSE_STOPWORDS = (
@@ -83,9 +84,13 @@ _STOPWORD_NOT_TITLE = (
 _FILE_EXT_BEFORE_PROSE = (
     rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+\.[A-Za-z][A-Za-z0-9]{{1,9}}[ \t]+{_PROSE_STOPWORDS}"
 )
-_FS_CONFIRM_AFTER = (
-    r"(?=[^\s\\/]+[\\/]|[^\s\\/]+\.[A-Za-z][A-Za-z0-9]{0,9}(?=$|[\s\"'.,;:!?)\]}]))"
+_SLASH_PROSE_PAIR = (
+    r"(?:read/write|on/off|yes/no|true/false|in/out|up/down|and/or|pass/fail|ok/error"
+    r"|min/max|left/right|get/post|open/close|start/stop|enable/disable|wired/wireless"
+    r"|wired/bluetooth|bluetooth/usb|usb/bt|tcp/udp|http/https|ipv4/ipv6|x86/x64|win/mac"
+    r"|l2/r2|r2/l2|l1/r1|r1/l1)(?=$|[\s/,.;:!?)\]}])"
 )
+_FS_CONFIRM_AFTER = r"(?=[^\s\\/\"'<>|;,\)\]\}\r\n])"
 _BS_DIR_SEG = (
     rf"(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE}){_DIR_UNIT}"
     rf"(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})"
@@ -93,15 +98,15 @@ _BS_DIR_SEG = (
 )
 _FS_DIR_PLAIN = (
     rf"(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH})"
-    rf"{_DIR_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
+    rf"(?!{_SLASH_PROSE_PAIR}){_DIR_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
     rf"(?!{_PROSE_STOPWORDS})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
-    rf"(?!{_DATE_SLASH}){_DIR_UNIT}){{0,12}}/)"
+    rf"(?!{_DATE_SLASH})(?!{_SLASH_PROSE_PAIR}){_DIR_UNIT}){{0,12}}/)"
 )
 _FS_DIR_STOP_CONFIRMED = (
-    rf"(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})(?!{_DATE_SLASH})"
-    rf"{_DIR_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
-    rf"(?!{_PROSE_VERBS})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
-    rf"(?!{_DATE_SLASH}){_DIR_UNIT}){{1,12}}/{_FS_CONFIRM_AFTER})"
+    rf"(?:(?<=/)|(?<=:\\))(?:(?!{_KV_KEY_AHEAD})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
+    rf"(?!{_DATE_SLASH})(?!{_SLASH_PROSE_PAIR}){_DIR_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})"
+    rf"(?!{_KV_KEY_AHEAD})(?!{_PROSE_VERBS})(?!{_FILE_EXT_BEFORE_PROSE})(?!{_ACRONYM_SLASH})"
+    rf"(?!{_DATE_SLASH})(?!{_SLASH_PROSE_PAIR}){_DIR_UNIT}){{1,12}}/{_FS_CONFIRM_AFTER})"
 )
 DIR_SEGMENT = rf"(?:{_BS_DIR_SEG}|{_FS_DIR_PLAIN}|{_FS_DIR_STOP_CONFIRMED})"
 _NO_EXT_WORD = (
@@ -134,6 +139,8 @@ PATH_PII_RE = re.compile(
     r"|file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
     rf"|(?:(?<![A-Za-z0-9_])|{JSON_ESC_LB})(?:[A-Za-z]:(?:\\\\|[\\/]"
     r"|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))|/(?:Users|home)/|/mnt/[a-z]/)"
+    r"|(?:(?<!:)//[?.]|(?<![A-Za-z0-9_:/])/\?\?)/(?:UNC/[^\\/\r\n\s\"',;:|<>?*]+/"
+    r"|Volume\{[0-9A-Fa-f-]+\}/|[A-Za-z]:[\\/])?"
     rf"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/|(?:(?<![A-Za-z0-9_~])|{JSON_ESC_LB})~(?:\\\\|[\\/])"
     r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))" + DIR_SEGMENT + r"*" + FINAL_SEGMENT,
     re.IGNORECASE,

@@ -62,7 +62,9 @@ def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int, q_tok: str) 
 def _is_esq_inner_apos(text: str, pos: int, start: int, lim: int, last_esq: int) -> bool:
     if pos + 1 < lim and text[pos + 1].isalnum():
         return True
-    return pos < last_esq and pos > start and text[pos - 1] in "sSnN"
+    if pos >= last_esq or pos <= start:
+        return False
+    return _KV_AFTER_ESC_RE.match(text[pos + 1 : min(lim, pos + 80)]) is None
 
 
 def scan_edq_val(text: str, start: int, q: str = '"') -> tuple[int, str, str, str]:
@@ -127,6 +129,8 @@ def _scan_ml_line_quotes(
     text: str, line_s: int, lim: int, q: str, *, edq: bool, is_pem: bool = False
 ) -> tuple[int, int, int, int]:
     j, bs, cnt, first_q, bare_dq = line_s, 0, 0, -1, -1
+    eol = lim if (nl := text.find("\n", line_s, lim)) == -1 else nl
+    last_esq = text.rfind("\\'", line_s, eol) if (edq and q == "'") else -1
     while j < lim and text[j] not in ("\r", "\n"):
         ch = text[j]
         if ch == "\\":
@@ -136,8 +140,11 @@ def _scan_ml_line_quotes(
             edq and ch == q and bs % 2 == 0 and bare_dq == -1
             and not (
                 q == "'" and (
-                    (j + 1 < lim and text[j + 1].isalnum())
-                    or (j > line_s and text[j - 1] in "sSnN")
+                    (j + 1 < eol and text[j + 1].isalnum())
+                    or (
+                        (is_pem or j < last_esq)
+                        and _KV_AFTER_ESC_RE.match(text[j + 1 : min(eol, j + 80)]) is None
+                    )
                 )
             )
         ):
