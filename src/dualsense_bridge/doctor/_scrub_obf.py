@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 
@@ -750,8 +751,7 @@ def strip_ansi_and_ctrl(
     collapsed, cuts = _collapse_obf_with_cuts(text, url_mode=url_mode)
     if not cuts:
         return collapsed
-    has_any_url = "://" in collapsed
-    ui_at = _compute_cut_userinfo_at_ahead(collapsed, cuts) if has_any_url else []
+    ui_at = _compute_cut_userinfo_at_ahead(collapsed, cuts) if "://" in collapsed else []
     cut_set = frozenset(cuts)
     out: list[str] = []
     pos, scan_i, n_col = 0, 0, len(collapsed)
@@ -760,28 +760,20 @@ def strip_ansi_and_ctrl(
         if c <= pos or c >= n_col:
             continue
         state = _advance_tok_scan(collapsed, scan_i, c, state, pos)
-        scan_i = c
-        tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv = state
-        in_ui_prot = has_scheme and in_ui and ui_at[idx]
+        scan_i, (_, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv) = c, state
         in_sec = bearer_ok or spaced_kv or (
             not in_ui and _is_kv_seg_start(collapsed, seg_start, c, pos)
         )
         if _should_split_cut(
-            collapsed, c, in_userinfo_prot=in_ui_prot, in_secret_tok=in_sec,
-            active_lows=active_lows, cut_set=cut_set, min_left=pos,
+            collapsed, c, in_userinfo_prot=(has_scheme and in_ui and ui_at[idx]),
+            in_secret_tok=in_sec, active_lows=active_lows, cut_set=cut_set, min_left=pos,
         ):
             left_win = collapsed[max(pos, c - 64) : c]
-            was_bearer = _CUT_BEARER_END_RE.search(left_win) is not None
-            was_kv = (
-                collapsed[c] not in ('"', "'") and _CUT_KV_COLON_END_RE.search(left_win) is not None
-            )
-            out.append(collapsed[pos:c])
-            out.append(" ")
-            pos, state = c, (c, c, False, False, was_bearer, was_kv)
-    if not out:
-        return collapsed
-    out.append(collapsed[pos:])
-    return "".join(out)
+            was_b = _CUT_BEARER_END_RE.search(left_win) is not None
+            was_kv = collapsed[c] not in "\"'" and _CUT_KV_COLON_END_RE.search(left_win) is not None
+            out.extend((collapsed[pos:c], " "))
+            pos, state = c, (c, c, False, False, was_b, was_kv)
+    return collapsed if not out else "".join((*out, collapsed[pos:]))
 
 
 _CLI_ARG_START_RE = re.compile(
@@ -791,48 +783,42 @@ _UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re
 
 
 def _extract_unquoted_exe(text: str) -> str:
-    stripped = text.strip()
-    if not stripped:
+    if not (stripped := text.strip()):
         return ""
     arg_m = _CLI_ARG_START_RE.search(stripped)
-    head = stripped[: arg_m.start()].strip() if arg_m is not None else stripped
-    if not head:
+    if not (head := stripped[: arg_m.start()].strip() if arg_m is not None else stripped):
         return ""
     if (ext_m := _UNQUOTED_EXE_RE.match(head)) is not None:
         return ext_m.group(1).strip()
-    sep_idx = max(head.rfind("\\"), head.rfind("/"))
-    if sep_idx < 0:
+    if (sep_idx := max(head.rfind("\\"), head.rfind("/"))) < 0:
         return head.split(None, 1)[0]
     tail = head[sep_idx + 1 :].strip()
     return (head[: sep_idx + 1] + (tail.split(None, 1)[0] if tail else "")).strip()
 
 
 def _normalize_service_exe_prefix(exe: str) -> str:
-    lower, env = exe.lower(), os.environ.get
-    sr = env("SYSTEMROOT", "").strip() or env("WINDIR", "").strip() or r"C:\Windows"
-    sys_root, win_dir = sr.rstrip("\\/"), (env("WINDIR", "").strip() or sr).rstrip("\\/")
-    if lower.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
+    lo, env = exe.lower(), os.environ.get
+    sr = (env("SYSTEMROOT", "").strip() or env("WINDIR", "").strip() or r"C:\Windows").rstrip("\\/")
+    wd = (env("WINDIR", "").strip() or sr).rstrip("\\/")
+    if lo.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
         return "\\\\" + exe[8:]
-    if lower.startswith(("\\\\?\\", "\\??\\")):
+    if lo.startswith(("\\\\?\\", "\\??\\")):
         return exe[4:]
     for pref, base in (
-        (("\\systemroot\\", "\\systemroot/"), sys_root),
-        (("%systemroot%\\", "%systemroot%/"), sys_root),
-        (("%windir%\\", "%windir%/"), win_dir),
+        (("\\systemroot\\", "\\systemroot/"), sr), (("%systemroot%\\", "%systemroot%/"), sr),
+        (("%windir%\\", "%windir%/"), wd),
     ):
-        if lower.startswith(pref):
+        if lo.startswith(pref):
             return f"{base}\\" + exe[len(pref[0]) :]
-    return f"{sys_root}\\" + exe if lower.startswith(("system32\\", "system32/")) else exe
+    return f"{sr}\\" + exe if lo.startswith(("system32\\", "system32/")) else exe
 
 
 def extract_service_executable(image_path: str) -> str:
     """Extract only the service executable path, stripping CLI args and normalizing NT prefixes."""
-    raw = image_path.strip()
-    if not raw:
+    if not (raw := image_path.strip()):
         return ""
     if raw.startswith('"'):
-        end_q = raw.find('"', 1)
-        if end_q == 1:
+        if (end_q := raw.find('"', 1)) == 1:
             return ""
         exe = raw[1:end_q].strip() if end_q > 1 else _extract_unquoted_exe(raw[1:])
     else:
@@ -840,37 +826,58 @@ def extract_service_executable(image_path: str) -> str:
     return _normalize_service_exe_prefix(exe) if exe else ""
 
 
-_DIAG_ERR_VAL_RE = re.compile(
-    r"^(?:invalid(?:[\s_-]+format)?|expired|rejected|mismatch(?:ed)?|bad|revoked|missing"
-    r"|required|failed|denied|unauthorized|forbidden|not[\s_-]+found|timeout|error(?:_detail)?)$",
+_DIAG_ERR_CORE = (
+    r"(?:invalid|expired|rejected|mismatch(?:ed)?|bad|revoked|missing|required|failed|denied"
+    r"|unauthorized|forbidden|timeout|error(?:_detail)?|not[\s_-]+found"
+    r"|истёк|истек|неверный|отозван|ошибка|просрочен)"
+)
+_DIAG_ERR_MOD = r"(?:format|token|key|password|secret|signature|value|auth|header|not|found)"
+_DIAG_ERR_PHRASE_RE = re.compile(
+    rf"^(?:{_DIAG_ERR_CORE}|{_DIAG_ERR_MOD}[\s_-]+{_DIAG_ERR_CORE}"
+    rf"|{_DIAG_ERR_CORE}[\s_-]+{_DIAG_ERR_MOD})$",
     re.IGNORECASE,
 )
-_DIAG_ERR_OBJ_RE = re.compile(
-    r"""^\{\s*(?:\\?"|')(?:reason|error|message|detail|status|code)(?:\\?"|')\s*:""", re.I
+_DIAG_ERR_OBJ_KEYS: frozenset[str] = frozenset(
+    {"reason", "error", "message", "detail", "status", "code"}
 )
-_DIAG_RHS_Q_RE = re.compile(r"""^(?:[bBrRuUfF]{1,2})?(?P<q>\\"|["'])([^"'\r\n]{1,48})(?P=q)""")
-_DIAG_RHS_UQ_RE = re.compile(r"^([A-Za-z_][\w-]{0,24}(?:[ \t]+[A-Za-z_][\w-]{0,24})?)")
+_DIAG_RHS_Q_RE = re.compile(
+    r"""^(?:[bBrRuUfF]{1,2})?(?P<q>\\["']|["'])([^"'\r\n]{1,64})(?P=q)"""
+    r"""(?=[ \t]*(?:[,;)\]}]|$|[\r\n]))"""
+)
+_DIAG_RHS_UQ_RE = re.compile(r"^([^\r\n,;)\]}]{1,64})")
 _QHDR_NEXT_MEMBER_RE = re.compile(
-    r"""^[ \t]*,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:"""
+    r"""^[ \t]*,[ \t\r\n]*(?:\\?["'])[^"'\r\n]{1,64}(?:\\?["'])[ \t]*:"""
 )
-_QHDR_OPEN: dict[str, int] = {"{": 0, "[": 1, "(": 2}
-_QHDR_CLOSE: dict[str, int] = {"}": 0, "]": 1, ")": 2}
+_QHDR_OPEN, _QHDR_CLOSE = {"{": 0, "[": 1, "(": 2}, {"}": 0, "]": 1, ")": 2}
+
+
+def _is_diag_err_obj(raw: str) -> bool:
+    if len(raw) > 512 or not raw.startswith("{"):
+        return False
+    end_b = len(raw) if raw.endswith("}") else (raw.find("}") + 1)
+    if end_b <= 2:
+        return False
+    try:
+        obj = json.loads(raw[:end_b])
+    except ValueError:
+        return False
+    return isinstance(obj, dict) and 1 <= len(obj) <= 3 and all(
+        isinstance(k, str) and k.lower() in _DIAG_ERR_OBJ_KEYS and (
+            (isinstance(v, int) and not isinstance(v, bool) and 400 <= v <= 599)
+            or (isinstance(v, str) and _DIAG_ERR_PHRASE_RE.match(v.strip()) is not None)
+        )
+        for k, v in obj.items()
+    )
 
 
 def is_chained_rhs_value(text: str, rhs_start: int) -> bool:
-    win = text[rhs_start : rhs_start + 96].lstrip(" \t\u00a0\r\n")
-    if not win or _DIAG_ERR_OBJ_RE.match(win) is not None:
+    win = text[rhs_start : rhs_start + 512].lstrip(" \t\u00a0\r\n")
+    if not win or _is_diag_err_obj(win):
         return False
     if (qm := _DIAG_RHS_Q_RE.match(win)) is not None:
-        val = qm.group(2).strip()
-        words = val.split()
-        return _DIAG_ERR_VAL_RE.match(val) is None and not (
-            1 < len(words) <= 3 and any(_DIAG_ERR_VAL_RE.match(w) for w in words)
-        )
+        return _DIAG_ERR_PHRASE_RE.match(qm.group(2).strip()) is None
     if (um := _DIAG_RHS_UQ_RE.match(win)) is not None:
-        w = um.group(1).strip()
-        if _DIAG_ERR_VAL_RE.match(w) or _DIAG_ERR_VAL_RE.match(w.split()[0]):
-            return False
+        return _DIAG_ERR_PHRASE_RE.match(um.group(1).strip()) is None
     return True
 
 
@@ -880,18 +887,16 @@ def _advance_qhdr_quote(
     q, bs, k = text[i], 0, i - 1
     while k >= 0 and text[k] == "\\":
         bs, k = bs + 1, k - 1
-    if bs % 2 == 1 and (q == "'" or kq != '\\"'):
+    if bs % 2 == 1 and (bs % 4 != 1 or kq != f"\\{q}"):
         return i + 1
-    esc_open = bs % 2 == 1
-    key = (q, esc_open)
-    if no_close.get(key):
+    esc_open, pos = bs % 4 == 1, i + 1
+    if no_close.get(key := (q, esc_open)):
         return i + 1
-    pos = i + 1
     while pos < end_pos and (j := text.find(q, pos, end_pos)) != -1:
         bs_j, m = 0, j - 1
         while m >= i and text[m] == "\\":
             bs_j, m = bs_j + 1, m - 1
-        if (bs_j % 2 == 1) if esc_open else (bs_j % 2 == 0):
+        if (bs_j % 4 == 1) if esc_open else (bs_j % 2 == 0):
             return j + 1
         pos = j + 1
     no_close[key] = True
@@ -904,7 +909,7 @@ def scan_balanced_qhdr_end(text: str, ws_end: int, end_pos: int, kq: str = '"') 
     no_close: dict[tuple[str, bool], bool] = {}
     while i < end_pos:
         ch = text[i]
-        if ch in ('"', "'"):
+        if ch in "\"'":
             i = _advance_qhdr_quote(text, i, end_pos, kq, no_close)
             continue
         if (oi := _QHDR_OPEN.get(ch)) is not None:
@@ -927,8 +932,7 @@ _QUOTE_NO_OPEN_PREV, _WIN_PATH_CLOSE_NEXT = frozenset(")]}`"), frozenset(" \t,;)
 def is_quote_opener(text: str, i: int) -> bool:
     if i == 0:
         return True
-    prev = text[i - 1]
-    if prev in _QUOTE_NO_OPEN_PREV:
+    if (prev := text[i - 1]) in _QUOTE_NO_OPEN_PREV:
         return False
     if not prev.isalnum() or (prev in _PY_STR_PREFS_1 and (i == 1 or not text[i - 2].isalnum())):
         return True
@@ -945,11 +949,10 @@ def find_line_quote_close(text: str, start: int, lim: int, q: str) -> int:
     )
     bs = 0
     for j in range(start + 1, lim):
-        ch = text[j]
-        if ch == "\\":
+        if text[j] == "\\":
             bs += 1
             continue
-        if ch == q and (
+        if text[j] == q and (
             bs % 2 == 0
             or (win_bs_ok and bs == 1 and (j + 1 >= lim or text[j + 1] in _WIN_PATH_CLOSE_NEXT))
         ):
@@ -961,27 +964,27 @@ def find_line_quote_close(text: str, start: int, lim: int, q: str) -> int:
 def find_line_edq_close(text: str, start: int, lim: int) -> int:
     bs = 0
     for j in range(start + 1, lim):
-        ch = text[j]
-        if ch == "\\":
+        if text[j] == "\\":
             bs += 1
             continue
-        if ch == '"' and (bs == 0 or bs % 4 == 1):
+        if text[j] == '"' and (bs == 0 or bs % 4 == 1):
             return -1 if bs == 0 else j
         bs = 0
     return -1
 
 
 def scan_esq_val(text: str, start: int) -> tuple[int, str, str, str]:
-    """Scan escaped-single-quoted string literal (\\'...\\') on a single line."""
+    """Scan escaped-single-quoted string literal (\\'...\\') with mod-4 escape parity."""
     i, n, bs = start + 2, len(text), 0
-    while i < n and text[i] not in ("\r", "\n"):
+    while i < n and text[i] not in "\r\n":
         if text[i] == "\\":
             bs, i = bs + 1, i + 1
             continue
         if text[i] == "'":
-            return (i + 1, text[start + 2 : i - 1], "\\'", "\\'") if bs % 2 == 1 else (
-                i, text[start + 2 : i], "\\'", "\\'"
-            )
+            if bs % 2 == 0:
+                return i, text[start + 2 : i], "\\'", "\\'"
+            if bs % 4 == 1:
+                return i + 1, text[start + 2 : i - 1], "\\'", "\\'"
         bs, i = 0, i + 1
     return i, text[start + 2 : i], "\\'", ""
 

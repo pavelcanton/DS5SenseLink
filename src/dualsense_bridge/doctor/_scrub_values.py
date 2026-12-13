@@ -745,7 +745,7 @@ _QUOTED_KEY_SEP_RE = re.compile(
 _PY_STR_PREFIX_RE = re.compile(r"(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])(?=(?:\\[\"']|[\"']))")
 _PY_PREFIX_SET: frozenset[str] = frozenset({"b", "r", "u", "f", "rb", "br", "rf", "fr"})
 _PURE_AFTER_QHDR_RE = re.compile(
-    r"""[ \t]*(?:[})\]]|\r?\n|$|,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:)"""
+    r"""[ \t]*(?:[})\]]|\r?\n|$|,[ \t\r\n]*(?:\\?["'])[^"'\r\n]{1,64}(?:\\?["'])[ \t]*:)"""
 )
 
 
@@ -829,7 +829,7 @@ def _scrub_quoted_val_at(
     use_raw = quoted_only and scan_raw_hdr is not None and is_raw_hdr and val_start < len(text)
     if (
         use_raw and scan_raw_hdr is not None
-        and not text.startswith('\\"', val_start)
+        and not text.startswith(('\\"', "\\'"), val_start)
         and text[val_start] not in ('"', "'", "{", "[", "(")
         and text[val_start] not in _WRAP_VAL_CLOSE
         and match_py_str_prefix(text, val_start) == 0
@@ -898,7 +898,7 @@ def _scrub_quoted_key_pass(
     is_mac: Callable[[str], bool], is_sn: Callable[[str], bool],
     safe_vals: frozenset[str], safe_hdr_vals: frozenset[str],
 ) -> str:
-    n, i, emitted, kq = len(text), 0, 0, ('\\"' if edq else q)
+    n, i, emitted, kq = len(text), 0, 0, (f"\\{q}" if edq else q)
     close_cache: list[Any] = [None, None]
     out: list[str] = []
     seps = [-2, -2, -2, -1, -1]
@@ -949,7 +949,10 @@ def scrub_quoted_keys(
     if not (":" in text or "=" in text or "#" in text):
         return text
     cleaned = text
-    passes = (('"', True, '\\"' in text), ('"', False, '"' in text), ("'", False, "'" in text))
+    passes = (
+        ('"', True, '\\"' in text), ('"', False, '"' in text),
+        ("'", True, "\\'" in text), ("'", False, "'" in text),
+    )
     for q, edq, ok in passes:
         if ok:
             cleaned = _scrub_quoted_key_pass(

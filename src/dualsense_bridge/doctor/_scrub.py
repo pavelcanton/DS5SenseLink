@@ -104,7 +104,14 @@ _ATOM_CHAR = (
 _BALANCED_PAREN = rf"\([^{_PATH_STOP}]+\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
 _PATH_SEP = r"(?:\\\\|[\\/])"
-_DIR_SEGMENT = rf"(?:{_SEG_UNIT}(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT})*{_PATH_SEP})"
+_KV_KEY_AHEAD = r"(?:[\w.-]{1,48}(?:/[\w.-]{1,32})?(?:\*{1,3})?[ \t\u00a0]*[:=#])"
+_ACRONYM_SLASH = r"(?-i:[A-Z]{1,8}/[A-Z]{1,8})\b"
+_STOPWORD_NOT_TITLE = rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?-i:[A-Z][a-z]))"
+_DIR_SEGMENT = (
+    rf"(?:(?!{_KV_KEY_AHEAD}){_SEG_UNIT}"
+    rf"(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_STOPWORD_NOT_TITLE})"
+    rf"(?!{_KV_KEY_AHEAD})(?!{_ACRONYM_SLASH}){_SEG_UNIT})*{_PATH_SEP})"
+)
 _NO_EXT_WORD = (
     rf"(?!{_NEXT_PATH_OR_FLAG})(?:[^{_PATH_STOP}.]|['\u2019`](?=\w)"
     rf"|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_BALANCED_PAREN})+"
@@ -114,8 +121,10 @@ _EXT_WORD = (
     r"(?=$|[\s\"',;:|<>?*().,;!`«»「」『』【】（）“”„‘’])"
 )
 _EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
-_STOPWORD_NOT_TITLE = rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?-i:[A-Z]))"
-_TAIL_WORD = rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG})(?![-—–](?:\s|$)){_SEG_UNIT}"
+_TAIL_WORD = (
+    rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG})"
+    rf"(?!{_KV_KEY_AHEAD})(?!{_ACRONYM_SLASH})(?![-—–](?:\s|$)){_SEG_UNIT}"
+)
 _FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?"
 _JSON_ESC_LB = (
     r"(?:(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])|(?<=\\u001[0-9A-Fa-f])"
@@ -172,19 +181,21 @@ _MAC_VAL_ATOM = (
     r"|[1-9][0-9]{8,14}(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
 )
 _COMPACT_MAC_RE = re.compile(
-    rf"""(?P<pref>(?:(?P<kq>\\?"|')(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
+    rf"""(?P<pref>(?:(?P<kq>\\?["'])(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
     rf"""|(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
     r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]+)?|[ \t\u00a0]*(?:\r?\n[ \t]+)?)))"""
-    rf"""(?:(?P<vq>\\"|["'`])[ \t\u00a0]*{_MAC_VAL_ATOM}(?:[ \t\u00a0,;|]++{_MAC_VAL_ATOM})*+"""
+    rf"""(?:(?P<vq>\\["']|["'`])[ \t\u00a0]*{_MAC_VAL_ATOM}(?:[ \t\u00a0,;|]++{_MAC_VAL_ATOM})*+"""
     r"""(?P<endq>[ \t\u00a0]*(?P=vq)|(?=[ \t\u00a0]*(?:$|[\r\n])))"""
-    rf"""|{_MAC_VAL_ATOM}(?:[ \t]*[,;|][ \t]*{_MAC_VAL_ATOM})*+)(?![0-9A-Fa-f])""",
+    rf"""|{_MAC_VAL_ATOM}(?:[ \t]*[,;|/][ \t]*{_MAC_VAL_ATOM})*+)(?![A-Za-z0-9_])""",
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
     rf"""(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
     r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*|[ \t\u00a0]*)"""
-    r"""(?=(?:\\"|["'`«「『【（“„‘]|(?:[bBrRuUfF]{1,2})\\?["'])"""
-    r"""|(?:\r?\n[ \t]*)?[{(\[]|\r?\n[ \t]+\S|[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*\r?\n)""",
+    r"""(?=(?:\\["']|["'`«「『【（“„‘]|(?:[bBrRuUfF]{1,2})\\?["'])"""
+    r"""|(?:\r?\n[ \t]*)?[{(\[]|\r?\n(?:[ \t]*-[ \t]|[ \t]+\S)"""
+    r"""|[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"""
+    r"""|(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})[A-Za-z0-9_-])""",
     re.IGNORECASE,
 )
 _INLINE_MAC_RE = re.compile(
@@ -206,8 +217,8 @@ _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _HDR_KEY_CORE = r"(?:[\w.-]{0,32}?(?:authorization|cookie)[\w.-]{0,32}+)"
 _RAW_HEADER_PREFIX_RE = re.compile(
-    rf"""(?:(?P<kq>\\?"|')[ \t\u00a0]*{_HDR_KEY_CORE}[ \t\u00a0]*(?P=kq)"""
-    r"""\s*[:=](?!\s*(?:["'`«「『【（“„‘]|\\"))[ \t\u00a0]*"""
+    rf"""(?:(?P<kq>\\?["'])[ \t\u00a0]*{_HDR_KEY_CORE}[ \t\u00a0]*(?P=kq)"""
+    r"""\s*[:=](?!\s*(?:["'`«「『【（“„‘]|\\["']))[ \t\u00a0]*"""
     rf"""|(?:(?<![\w-])|{_JSON_ESC_LB}){_HDR_KEY_CORE}(?:\*{{1,3}})?"""
     r"""(?!["']|\\")[ \t\u00a0]*(?::(?:\*{1,3}(?!\*)[ \t\u00a0]*|[ \t\u00a0]*)|=[ \t\u00a0]*))""",
     re.IGNORECASE,
@@ -321,11 +332,9 @@ def _scrub_private_ipv4_repl(match: re.Match[str]) -> str:
         addr = ipaddress.IPv4Address(match.group(1))
     except ValueError:
         return match.group(0)
-    if addr.is_loopback or addr.is_unspecified:
-        return match.group(0)
-    has_port = match.group(2) is not None
-    first_octet = addr.packed[0]
-    if first_octet == 0 or (first_octet == 1 and not has_port):
+    if addr.is_loopback or addr.is_unspecified or addr.packed[0] == 0 or (
+        addr.packed[0] == 1 and match.group(2) is None
+    ):
         return match.group(0)
     return "<ip>"
 
@@ -341,10 +350,9 @@ def _get_home_patterns() -> tuple[re.Pattern[str], ...]:
     if _HOME_PATTERNS_CACHE is not None and _HOME_PATTERNS_CACHE[0] == home_raw:
         return _HOME_PATTERNS_CACHE[1]
     h = home_raw
-    variants = dict.fromkeys((h, h.replace("\\", "/"), h.replace("\\", "\\\\")))
     pats = tuple(
         re.compile(re.escape(v) + rf"(?:{_PATH_SEP}{_DIR_SEGMENT}*{_FINAL_SEGMENT})?", re.I)
-        for v in variants
+        for v in dict.fromkeys((h, h.replace("\\", "/"), h.replace("\\", "\\\\")))
     )
     _HOME_PATTERNS_CACHE = (home_raw, pats)
     return pats
@@ -358,8 +366,8 @@ def _scrub_home_dir(text: str) -> str:
 
 def _split_url_creds_at(match: re.Match[str], before: str, tail: str) -> str | None:
     if "@" in before:
-        if _STRICT_HOST_RE.fullmatch(host_cand := before.rsplit("@", 1)[1]) is not None:
-            return f"{match.group(1)}<redacted>@{host_cand}{tail}@"
+        if _STRICT_HOST_RE.fullmatch(h := before.rsplit("@", 1)[1]) is not None:
+            return f"{match.group(1)}<redacted>@{h}{tail}@"
     elif _STRICT_HOST_RE.fullmatch(before) is not None:
         return match.group(0)
     return None
@@ -367,19 +375,16 @@ def _split_url_creds_at(match: re.Match[str], before: str, tail: str) -> str | N
 
 def _scrub_url_creds_repl(match: re.Match[str]) -> str:
     p, body, s = match.start(), match.group(2), match.string
-    if '\\"' in body and (em := _EDQ_JSON_SEP_RE.search(body)) is not None:
-        res = _split_url_creds_at(match, body[: em.start()], body[em.start() :])
-        if res is not None:
-            return res
-    scan_end = match.end()
-    lim = min(len(s), scan_end + 128)
+    if '\\"' in body and (em := _EDQ_JSON_SEP_RE.search(body)) is not None and (
+        res := _split_url_creds_at(match, body[: em.start()], body[em.start() :])
+    ) is not None:
+        return res
+    scan_end, lim = match.end(), min(len(s), match.end() + 128)
     while scan_end < lim and not s[scan_end].isspace():
         scan_end += 1
-    split_at = _find_wrapped_url_close(s, p, scan_end)
-    if match.start(2) < split_at < match.end(2):
+    if match.start(2) < (split_at := _find_wrapped_url_close(s, p, scan_end)) < match.end(2):
         rel = split_at - match.start(2)
-        res = _split_url_creds_at(match, body[:rel], body[rel:])
-        if res is not None:
+        if (res := _split_url_creds_at(match, body[:rel], body[rel:])) is not None:
             return res
     return f"{match.group(1)}<redacted>@"
 
@@ -510,7 +515,7 @@ _JSON_SAFE_HEADER_VALS: frozenset[str] = frozenset(
 
 
 _QHDR_TAIL_PAT = (
-    r"""[ \t]*(?:[})\]]|\r?\n|$|,[ \t\r\n]*(?:\\?"|')[^"'\r\n]{1,64}(?:\\?"|')[ \t]*:)"""
+    r"""[ \t]*(?:[})\]]|\r?\n|$|,[ \t\r\n]*(?:\\?["'])[^"'\r\n]{1,64}(?:\\?["'])[ \t]*:)"""
 )
 _JSON_PRIMITIVE_RE = re.compile(
     rf"""^(?:null|none|true|false|n/a|<redacted>|\[redacted\]|redacted)(?={_QHDR_TAIL_PAT})""",
@@ -524,27 +529,31 @@ def _scrub_quoted_key_raw_header(
     text: str, val_start: int, in_q: str | None, kq: str, *, close_cache: list[Any]
 ) -> tuple[int, str]:
     n, ws_end = len(text), val_start
-    while ws_end < n and text[ws_end] in (" ", "\t", "\r", "\n"):
+    while ws_end < n and text[ws_end] in " \t\r\n":
         ws_end += 1
     if ws_end >= n:
         return val_start, ""
-    pm = _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 128])
-    if pm is not None:
-        end_pos = ws_end + pm.end()
-        return end_pos, text[val_start:end_pos]
-    if text[ws_end] in ("{", "[", "("):
+    if (pm := _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 128])) is not None:
+        return ws_end + pm.end(), text[val_start : ws_end + pm.end()]
+    if text[ws_end] in "|>" and (blk := scan_yaml_block(text, ws_end)) is not None:
+        return blk[0], text[val_start:ws_end] + blk[2] + "[REDACTED]"
+    if text.startswith(("- ", "-\t"), ws_end):
+        ls = text.rfind("\n", 0, ws_end) + 1
+        if ls > 0 and not text[ls:ws_end].strip() and (
+            lst := scan_yaml_list(text, ws_end, ws_end, ws_end - ls)
+        ) is not None:
+            return lst[0], text[val_start:ws_end] + lst[2] + "[REDACTED]"
+    if text[ws_end] in "{[(":
         c_end, closed = scan_balanced_container(
             text, ws_end, escaped_dq=(kq == '\\"'), close_cache=close_cache
         )
         if closed and _QHDR_AFTER_RE.match(text, c_end) is not None:
-            use_q = kq == "'" or text[ws_end] in ("{", "[")
-            rep = f"{kq}[REDACTED]{kq}" if use_q else "[REDACTED]"
-            return c_end, text[val_start:ws_end] + rep
+            uq = kq in ("'", "\\'") or text[ws_end] in "{["
+            return c_end, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if uq else "[REDACTED]")
     if "\n" in text[val_start:ws_end] and _NEXT_HDR_LINE_RE.match(text, ws_end) is not None:
         return val_start, ""
     end_pos = scan_balanced_qhdr_end(text, ws_end, _scan_raw_header_end(text, ws_end, in_q), kq)
-    raw_val = text[ws_end:end_pos].strip()
-    if not raw_val:
+    if not (raw_val := text[ws_end:end_pos].strip()):
         return end_pos, text[val_start:end_pos]
     is_num = kq in ('"', '\\"') and _JSON_NUM_RE.match(raw_val)
     return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if is_num else "[REDACTED]")
@@ -555,21 +564,21 @@ def _scrub_next_line_raw_header(
 ) -> tuple[int, str]:
     n, indent_s = len(text), start + (2 if text.startswith("\r\n", start) else 1)
     nl_i = indent_s
-    while nl_i < n and text[nl_i] in (" ", "\t"):
+    while nl_i < n and text[nl_i] in " \t":
         nl_i += 1
-    if nl_i >= n or text[nl_i] in ("\r", "\n"):
+    if nl_i >= n or text[nl_i] in "\r\n":
         return start, ""
-    if text[nl_i] in ("{", "[", "("):
+    if text[nl_i] in "{[(":
         ep, _ = scan_balanced_container(text, nl_i, escaped_dq=False, close_cache=close_cache)
         return _scan_raw_header_end(text, ep, in_q), text[start:nl_i] + "[REDACTED]"
+    if text.startswith(("- ", "-\t"), nl_i):
+        lst = scan_yaml_list(text, start, nl_i, nl_i - indent_s)
+        return (lst[0], lst[2] + "[REDACTED]") if lst is not None else (start, "")
     if (
         nl_i == indent_s or text[nl_i] == "#"
         or _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
     ):
         return start, ""
-    if text.startswith(("- ", "-\t"), nl_i):
-        lst = scan_yaml_list(text, start, nl_i, nl_i - indent_s)
-        return (lst[0], lst[2] + "[REDACTED]") if lst is not None else (start, "")
     ep, repl = _scrub_unquoted_raw_header(text, nl_i, in_q, close_cache)
     return ep, text[start:nl_i] + repl
 
@@ -613,23 +622,20 @@ def _scrub_unquoted_raw_header(
 
 def _scrub_raw_http_headers(text: str) -> str:
     out: list[str] = []
-    cursor, n = 0, len(text)
-    close_cache: list[Any] = [None, None]
+    cursor, n, close_cache = 0, len(text), [None, None]
     q_state: tuple[str | None, str, int] = (None, "", -1)
     while cursor < n:
-        m = _RAW_HEADER_PREFIX_RE.search(text, cursor)
-        if m is None:
+        if (m := _RAW_HEADER_PREFIX_RE.search(text, cursor)) is None:
             out.append(text[cursor:])
             break
         q_state = _advance_quote_state(text, cursor, m.start(), q_state)
         out.append(text[cursor : m.end()])
         kq = m.group("kq")
-        if kq is not None:
-            end_pos, repl = _scrub_quoted_key_raw_header(
-                text, m.end(), q_state[0], kq, close_cache=close_cache
-            )
-        else:
-            end_pos, repl = _scrub_unquoted_raw_header(text, m.end(), q_state[0], close_cache)
+        end_pos, repl = (
+            _scrub_quoted_key_raw_header(text, m.end(), q_state[0], kq, close_cache=close_cache)
+            if kq is not None
+            else _scrub_unquoted_raw_header(text, m.end(), q_state[0], close_cache)
+        )
         out.append(repl)
         cursor = end_pos
     return "".join(out)
@@ -641,10 +647,9 @@ def _make_ambiguous_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
 
 def _gather_local_identity_tokens() -> list[tuple[str, str]]:
     global _IDENTITY_CACHE
-    env_key = tuple(
-        os.environ.get(v, "") for v in (*_HOST_ENV_VARS, *_USER_ENV_VARS, *_HOME_ENV_VARS)
-    )
-    cache_key = (env_key, pathlib.Path.home, getpass.getuser, socket.gethostname)
+    ev = (*_HOST_ENV_VARS, *_USER_ENV_VARS, *_HOME_ENV_VARS)
+    ek = tuple(os.environ.get(v, "") for v in ev)
+    cache_key = (ek, pathlib.Path.home, getpass.getuser, socket.gethostname)
     if _IDENTITY_CACHE is not None and _IDENTITY_CACHE[0] == cache_key:
         return _IDENTITY_CACHE[1]
     raw_items = [(os.environ.get(v, ""), "<host>") for v in _HOST_ENV_VARS]
@@ -658,9 +663,8 @@ def _gather_local_identity_tokens() -> list[tuple[str, str]]:
     dedup: dict[str, tuple[str, str]] = {}
     for raw, placeholder in raw_items:
         val = raw.strip()
-        lower = val.lower()
-        if len(val) >= 3 and lower not in _ACTIVE_ENV_SKIP and lower not in dedup:
-            dedup[lower] = (val, placeholder)
+        if len(val) >= 3 and (lo := val.lower()) not in _ACTIVE_ENV_SKIP and lo not in dedup:
+            dedup[lo] = (val, placeholder)
     result = sorted(dedup.values(), key=lambda item: len(item[0]), reverse=True)
     _IDENTITY_CACHE = (cache_key, result)
     return result
@@ -695,17 +699,15 @@ def _scrub_usb_hwid_repl(m: re.Match[str]) -> str:
     return f"{m.group(1)}{sep}{m.group(3)}{sep}<redacted>"
 
 
-def _scrub_hwids(cleaned: str) -> str:
-    if "\\" not in cleaned and "#" not in cleaned:
-        return cleaned
-    low = cleaned.lower()
-    if "bth" in low:
-        cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
-    if "hid\\" in low or "hid#" in low:
-        cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
-    if "vid_" in low and "pid_" in low and ("usb" in low or "hid" in low):
-        cleaned = _USB_HWID_RE.sub(_scrub_usb_hwid_repl, cleaned)
-    return cleaned
+def _scrub_hwids(c: str) -> str:
+    if "\\" not in c and "#" not in c:
+        return c
+    lo = c.lower()
+    c = _BTH_HWID_RE.sub("<device-id>", c) if "bth" in lo else c
+    c = _BT_HID_HWID_RE.sub("<device-id>", c) if ("hid\\" in lo or "hid#" in lo) else c
+    return _USB_HWID_RE.sub(_scrub_usb_hwid_repl, c) if (
+        "vid_" in lo and "pid_" in lo and ("usb" in lo or "hid" in lo)
+    ) else c
 
 
 def scrub_hw_net_and_env_pii(text: str) -> str:
@@ -829,10 +831,9 @@ def _scrub_secrets_and_net(cleaned: str) -> str:
     if ":" in cleaned or "=" in cleaned or "#" in cleaned:
         if "mac" in cleaned.lower():
             cleaned = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, cleaned)
-            if any(ch in cleaned for ch in "{[(\"'`«「『【（“„‘\n|>"):
-                cleaned = _scrub_prefix_values(
-                    cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=False, key_filter=_is_mac_key
-                )
+            cleaned = _scrub_prefix_values(
+                cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=False, key_filter=_is_mac_key
+            )
         cleaned = _scrub_quoted_secret_keys(cleaned, quoted_only=False)
         if _HAS_KV_KEY_HINT_RE.search(cleaned) is not None:
             cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=False)

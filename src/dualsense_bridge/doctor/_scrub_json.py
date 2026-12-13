@@ -34,19 +34,16 @@ from ._scrub_values import (
 
 _JSON_STRUCT_MAX_DEPTH, _JSON_MAX_BYTES = 32, 524288
 _JSON_SAFE_VALS = frozenset({"", "n/a", "none", "<redacted>", "[redacted]", "redacted"})
+_JSON_SAFE_PRIMS = _JSON_SAFE_VALS | {"null", "true", "false"}
 _JSON_OUTSIDE_STR_CHARS = frozenset(' \t\r\n{}[],:"-0123456789.eE+truefalsn')
 _JSON_ARR_START_CHARS = frozenset('"{}[]-0123456789tfn')
-_CLOSE_FOR: dict[str, str] = {"{": "}", "[": "]", "(": ")"}
-_NOT_JSON: object = object()
-
-_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
-_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
-_MULTI_US_RE = re.compile(r"_+")
-_KEY_CTRL_WS_RE = re.compile(r"[\t\r\n]+")
+_CLOSE_FOR, _NOT_JSON = {"{": "}", "[": "]", "(": ")"}, object()
+_ACRONYM_RE, _CAMEL_RE = re.compile(r"([A-Z]+)([A-Z][a-z])"), re.compile(r"([a-z0-9])([A-Z])")
+_MULTI_US_RE, _KEY_CTRL_WS_RE = re.compile(r"_+"), re.compile(r"[\t\r\n]+")
 _SLASH_SPACE_RE = re.compile(r"\s*([/\\])\s*")
 _KEY_SEP_TRANS = str.maketrans(dict.fromkeys("- .\u00a0\"':[]()$", "_"))
-_NON_MAC_WORDS: frozenset[str] = frozenset({"tarmac", "sumac", "emacs", "imac", "imacs", "macos"})
-_SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
+_NON_MAC_WORDS = frozenset({"tarmac", "sumac", "emacs", "imac", "imacs", "macos"})
+_SENSITIVE_EXACT_KEYS = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "serial", "token", "secret", "api_key", "apikey", "password", "passwd", "private_key",
     "privatekey", "authorization", "cookie", "credential", "username", "user_name", "hostname",
@@ -68,13 +65,20 @@ _MAC_TOKEN_RE = re.compile(
 )
 _KEY_TOKEN_SPLIT_RE = re.compile(r"[_/\\]+")
 _UQ_VAL_RE = re.compile(r"""(?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]|\\(?!"))++""")
+_UQ_NEXT_CRED_RE = re.compile(
+    r"""[ \t]+(?!(?:\d{4}-\d{2}-\d{2}|\d{2}:\d{2}|HTTP/\d|\d+(?:ms|s)\b"""
+    r"""|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)\b|[A-Za-z_][\w.-]{0,32}[ \t]*[:=#]))"""
+    r"""((?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]|\\(?!"))++)"""
+)
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
 _QUOTED_NEXT_KEY_FOLLOW_RE = re.compile(r"[ \t\u00a0]*:[ \t\u00a0]*(?=\S)")
 _QUOTED_NL_KEY_FOLLOW_RE = re.compile(r"[ \t\u00a0]*[:=][ \t\u00a0]*")
 _CHAINED_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_./ -]{0,48}$")
 _YAML_CHILD_KV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,32}:(?:[ \t\r\n]|$)")
-_YAML_BLOCK_SCALAR_RE = re.compile(r"[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n")
+_YAML_BLOCK_SCALAR_RE = re.compile(
+    r"[|>](?:[+-](?P<ind1>[1-9])?|(?P<ind2>[1-9])[+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"
+)
 
 
 @functools.lru_cache(maxsize=512)
@@ -105,11 +109,10 @@ def _is_json_text_secret_key(key: str) -> bool:
 def _is_sensitive_key(key: str | None) -> bool:
     if key is None:
         return False
-    lower, leaf = _policy_key_and_leaf(key)
+    lo, leaf = _policy_key_and_leaf(key)
     return (
-        lower in _SENSITIVE_EXACT_KEYS or leaf in _SENSITIVE_EXACT_KEYS
-        or _SENSITIVE_SHORT_TOK_RE.search(lower) is not None
-        or any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
+        lo in _SENSITIVE_EXACT_KEYS or leaf in _SENSITIVE_EXACT_KEYS
+        or bool(_SENSITIVE_SHORT_TOK_RE.search(lo)) or any(t in lo for t in _SENSITIVE_KEY_TOKENS)
     )
 
 
@@ -117,10 +120,10 @@ def _is_sensitive_key(key: str | None) -> bool:
 def _is_mac_key(key: str | None) -> bool:
     if key is None:
         return False
-    cleaned = _NON_MAC_PHRASE_RE.sub("_", _policy_key_and_leaf(key)[0])
+    c = _NON_MAC_PHRASE_RE.sub("_", _policy_key_and_leaf(key)[0])
     return any(
-        tok not in _NON_MAC_WORDS and _MAC_TOKEN_RE.match(tok) is not None
-        for tok in _KEY_TOKEN_SPLIT_RE.split(cleaned) if tok
+        t not in _NON_MAC_WORDS and _MAC_TOKEN_RE.match(t)
+        for t in _KEY_TOKEN_SPLIT_RE.split(c) if t
     )
 
 
@@ -188,11 +191,11 @@ def _parse_strict_json_bounded(text: str, *, depth_checked: bool = False) -> Any
 
 
 def _dump_json_like(obj: Any, orig: str, *, single_line: bool = False) -> str:
-    ensure_ascii = orig.isascii()
+    ea = orig.isascii()
     if not single_line and "\n" in orig:
-        return json.dumps(obj, ensure_ascii=ensure_ascii, indent=2, allow_nan=False)
+        return json.dumps(obj, ensure_ascii=ea, indent=2, allow_nan=False)
     seps = (", ", ": ") if (": " in orig or ", " in orig) else (",", ":")
-    return json.dumps(obj, ensure_ascii=ensure_ascii, separators=seps, allow_nan=False)
+    return json.dumps(obj, ensure_ascii=ea, separators=seps, allow_nan=False)
 
 
 def _looks_like_json_open(text: str, start: int) -> tuple[bool, int]:
@@ -204,16 +207,15 @@ def _looks_like_json_open(text: str, start: int) -> tuple[bool, int]:
     )
 
 
-_JSON_OPEN_SQ_RUN_RE = re.compile(r"\[{34,}")
-_JSON_CLOSE_SQ_RUN_RE = re.compile(r"\]{2,}")
+_JSON_OPEN_SQ_RUN_RE, _JSON_CLOSE_SQ_RUN_RE = re.compile(r"\[{34,}"), re.compile(r"\]{2,}")
 _LOG_LINE_START_RE = re.compile(
-    r"(?:\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|-]))"
+    r"(?:\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}"
+    r"|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)(?=[\s:\[\]|-]))"
 )
+_JStack = list[tuple[str, int, list[Any], int, bool, int]]
 
 
-def _update_parent_depth(
-    stack: list[tuple[str, int, list[Any], int, bool, int]], dep: int, has_q: bool
-) -> None:
+def _update_parent_depth(stack: _JStack, dep: int, has_q: bool) -> None:
     if not stack:
         return
     p_cl, p_st, p_ch, p_dep, p_hq, p_rep = stack[-1]
@@ -221,17 +223,12 @@ def _update_parent_depth(
         stack[-1] = (p_cl, p_st, p_ch, max(p_dep, dep), p_hq or has_q, p_rep)
 
 
-def _flush_stack_children(
-    stack: list[tuple[str, int, list[Any], int, bool, int]], roots: list[Any]
-) -> None:
-    for _, _, ch_list, _, _, _ in stack:
-        roots.extend(ch_list)
+def _flush_stack_children(stack: _JStack, roots: list[Any]) -> None:
+    roots.extend(ch for _, _, ch_list, _, _, _ in stack for ch in ch_list)
     stack.clear()
 
 
-def _attach_closed_node(
-    stack: list[tuple[str, int, list[Any], int, bool, int]], roots: list[Any], end: int
-) -> None:
+def _attach_closed_node(stack: _JStack, roots: list[Any], end: int) -> None:
     _, st, ch_list, ch_dep, has_q, _ = stack.pop()
     new_dep = ch_dep + 1
     if new_dep > _JSON_STRUCT_MAX_DEPTH:
@@ -242,8 +239,8 @@ def _attach_closed_node(
 
 
 def _flush_and_rewind(
-    text: str, stack: list[tuple[str, int, list[Any], int, bool, int]],
-    roots: list[Any], str_open: int, last_open: int, rfloor: int, pos: int, budget: list[int],
+    text: str, stack: _JStack, roots: list[Any], str_open: int, last_open: int,
+    rfloor: int, pos: int, budget: list[int],
 ) -> tuple[int, int]:
     _flush_stack_children(stack, roots)
     target = last_open if (last_open > rfloor and pos - last_open <= 256) else str_open
@@ -260,7 +257,7 @@ def _scan_json_str_body(
     lim, i, esc, first_op, last_op = min(len(text), start + _JSON_MAX_BYTES), start, False, -1, -1
     while i < lim:
         ch = text[i]
-        if ch in ("\r", "\n"):
+        if ch in "\r\n":
             nxt_i = i + (2 if text.startswith("\r\n", i) else 1)
             if not allow_nl or (nxt_i < lim and _LOG_LINE_START_RE.match(text, nxt_i) is not None):
                 return i, first_op, last_op, False
@@ -274,9 +271,7 @@ def _scan_json_str_body(
     return i, first_op, last_op, False
 
 
-def _seek_json_root(
-    text: str, i: int, stack: list[tuple[str, int, list[Any], int, bool, int]]
-) -> tuple[int, str]:
+def _seek_json_root(text: str, i: int, stack: _JStack) -> tuple[int, str]:
     if (ch := text[i]) not in "{[":
         return i + 1, ""
     ok, ws_end = _looks_like_json_open(text, i)
@@ -286,9 +281,7 @@ def _seek_json_root(
     return (ws_end if ws_end > i else i + 1), ""
 
 
-def _push_json_open(
-    text: str, i: int, stack: list[tuple[str, int, list[Any], int, bool, int]]
-) -> int:
+def _push_json_open(text: str, i: int, stack: _JStack) -> int:
     if (ch := text[i]) == "[" and text.startswith("[[", i) and (
         rm := _JSON_OPEN_SQ_RUN_RE.match(text, i)
     ) is not None:
@@ -300,9 +293,7 @@ def _push_json_open(
     return i + 1
 
 
-def _pop_json_close(
-    text: str, i: int, stack: list[tuple[str, int, list[Any], int, bool, int]], roots: list[Any]
-) -> int:
+def _pop_json_close(text: str, i: int, stack: _JStack, roots: list[Any]) -> int:
     if stack[-1][5] <= 1:
         _attach_closed_node(stack, roots, i + 1)
         return i + 1
@@ -321,7 +312,7 @@ def _pop_json_close(
 def _parse_json_candidate_tree(text: str, *, allow_nl: bool = True) -> list[Any]:
     """Single-pass strictly O(N) stack parser building (st, en, children, depth, has_q) trees."""
     roots: list[Any] = []
-    stack: list[tuple[str, int, list[Any], int, bool, int]] = []
+    stack: _JStack = []
     n, i, prev_nws, s_op, l_op, rf, bgt = len(text), 0, "", -1, -1, -1, [max(4096, len(text) * 2)]
     while True:
         if i >= n:
@@ -405,18 +396,19 @@ def _select_valid_json_spans(
             next_err = -1
         work.extend((ch, next_err) for ch in reversed(ch_list))
         if nl_retry and err_pos == -1 and ("\n" in raw or "\r" in raw):
-            sub_s = raw[1:]
-            sub_r = _parse_json_candidate_tree(sub_s, allow_nl=False)
-            sub_sp = _select_valid_json_spans(sub_s, sub_r, nl_retry=False)
-            out.extend((st + 1 + a, st + 1 + b) for a, b in sub_sp)
+            sub_r = _parse_json_candidate_tree(sub_s := raw[1:], allow_nl=False)
+            out.extend(
+                (st + 1 + a, st + 1 + b)
+                for a, b in _select_valid_json_spans(sub_s, sub_r, nl_retry=False)
+            )
     if len(out) > 1:
         out.sort(key=lambda sp: (sp[0], -sp[1]))
     return out
 
 
-_MASK_PREF_ALPHA = "jmnpqvwxz"
-_MASK_FALLBACK_ALPHA = "jmnpqvwxzbcdfghklrtuy0123456789"
-_MASK_SEQ_MIN_LEN = 6
+_MASK_PREF_ALPHA, _MASK_FALLBACK_ALPHA, _MASK_SEQ_MIN_LEN = (
+    "jmnpqvwxz", "jmnpqvwxzbcdfghklrtuy0123456789", 6
+)
 
 
 def _expand_secret_needles(extra_secrets: Sequence[str]) -> tuple[str, ...]:
@@ -425,29 +417,29 @@ def _expand_secret_needles(extra_secrets: Sequence[str]) -> tuple[str, ...]:
         if not isinstance(secret, str) or not secret:
             continue
         needles.add(secret.lower())
-        if not (s := secret.strip()):
-            continue
-        needles.update(
-            e.lower() for e in (
-                s, quote(s, safe=""), quote(s, safe="/"), quote_plus(s), quote_plus(s, safe="/")
-            ) if e
-        )
+        if (s := secret.strip()):
+            needles.update(
+                e.lower() for e in (
+                    s, quote(s, safe=""), quote(s, safe="/"),
+                    quote_plus(s), quote_plus(s, safe="/"),
+                ) if e
+            )
     return tuple(needles)
 
 
 def _encode_seq_base(seq: int, alpha: str, width: int) -> str:
     base, v, chars = len(alpha), seq, []
     for _ in range(width):
-        chars.append(alpha[v % base])
-        v //= base
+        v, r = divmod(v, base)
+        chars.append(alpha[r])
     return "".join(chars)
 
 
 def _pick_unique_stem(text: str, alpha: str, low_secs: tuple[str, ...], *, pure: bool) -> str:
     n = len(alpha)
-    base_len = 10 if n >= 8 else (16 if n >= 4 else 24)
+    bl = 10 if n >= 8 else (16 if n >= 4 else 24)
     for step in range(64):
-        cand = "".join(alpha[b % n] for b in os.urandom(base_len + (step // 16) * 4))
+        cand = "".join(alpha[b % n] for b in os.urandom(bl + (step // 16) * 4))
         if not cand.startswith(("gh", "sk")) and cand not in text and (
             pure or not any(s in cand for s in low_secs)
         ):
@@ -460,8 +452,7 @@ def _choose_mask_spec(
 ) -> tuple[str, str, int, int, bool]:
     used = {ch for s in low_secs for ch in s}
     pure = "".join(ch for ch in _MASK_PREF_ALPHA if ch not in used)
-    if len(pure) < 2:
-        pure = "".join(ch for ch in _MASK_FALLBACK_ALPHA if ch not in used)
+    pure = pure if len(pure) >= 2 else "".join(ch for ch in _MASK_FALLBACK_ALPHA if ch not in used)
     is_pure = len(pure) >= 2
     alpha = pure if is_pure else "".join(
         ch for ch in _MASK_FALLBACK_ALPHA if ch not in {s for s in low_secs if len(s) == 1}
@@ -469,7 +460,7 @@ def _choose_mask_spec(
     if len(alpha) < 2 or not (stem := _pick_unique_stem(text, alpha, low_secs, pure=is_pure)):
         return "", "", 0, 0, False
     guaranteed = is_pure and not any(s in "{}[]" for s in low_secs)
-    needed = span_count + 64 if guaranteed else span_count * 33 + 64
+    needed = span_count * (1 if guaranteed else 33) + 64
     width, cap = _MASK_SEQ_MIN_LEN, len(alpha) ** _MASK_SEQ_MIN_LEN
     while cap <= needed:
         width, cap = width + 1, cap * len(alpha)
@@ -568,9 +559,9 @@ def _scrub_mac_json_val(val: Any, mask_mac: Callable[[str], str], ctx: _JsonCtx)
     mv = val if val.strip().lower() in _JSON_SAFE_VALS else mask_mac(val)
     if not ctx[5]:
         return mv
-    mv_low, v_low = mv.lower(), val.lower()
+    mv_n, v_n = mv.lower().replace("-", ":"), val.lower().replace("-", ":")
     return "<redacted>" if any(
-        (t := s.strip().lower()) and t in mv_low and t in v_low for s in ctx[5]
+        (t := s.strip().lower().replace("-", ":")) and t in mv_n and t in v_n for s in ctx[5]
     ) else ctx[0](mv)
 
 
@@ -585,8 +576,6 @@ _JsonCtx = tuple[
     Callable[[str], str], Callable[[str], str] | None,
     Callable[[str], bool], Callable[[str], bool], Callable[[str], str], Sequence[str],
 ]
-
-
 _JSON_PH_MAP: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "_JSON_PH_MAP", default=None
 )
@@ -664,32 +653,24 @@ def scrub_json_text(
         return None
     ctx: _JsonCtx = (scrub_leaf, norm_fn, is_secret_key, is_mac_key, mask_mac, extra_secrets)
     try:
-        cleaned = _scrub_json_node(parsed, ctx, max_depth)
+        dumped = _dump_json_like(
+            _scrub_json_node(parsed, ctx, max_depth), s, single_line=single_line
+        )
     except (ValueError, RecursionError):
         return None
-    dumped = _dump_json_like(cleaned, s, single_line=single_line)
     if single_line:
         return dumped
-    lead_n = len(text) - len(text.lstrip(" \t\r\n"))
-    trail_n = len(text) - len(text.rstrip(" \t\r\n"))
-    return f"{text[:lead_n]}{dumped}{text[len(text) - trail_n :] if trail_n else ''}"
+    ln, tn = len(text) - len(text.lstrip(" \t\r\n")), len(text) - len(text.rstrip(" \t\r\n"))
+    return f"{text[:ln]}{dumped}{text[len(text) - tn :] if tn else ''}"
 
 
 _StackState = tuple[list[tuple[str, int, int]], dict[str, int], dict[str, int]]
 
 
-def _pop_line_frames(st: _StackState, line_no: int) -> None:
-    stack, counts, same_cnt = st
-    while stack and stack[-1][2] == line_no:
-        cl = stack.pop()[0]
-        counts[cl], same_cnt[cl] = counts[cl] - 1, same_cnt[cl] - 1
-
-
 def _next_line_is_log_header(text: str, lim: int) -> bool:
-    n = len(text)
-    pos = lim + int(lim < n and text[lim] == "\n")
-    pos += int(pos < n and text[pos] == "\r")
-    return pos < n and _LOG_LINE_START_RE.match(text, pos) is not None
+    pos = lim + int(lim < len(text) and text[lim] == "\n")
+    pos += int(pos < len(text) and text[pos] == "\r")
+    return pos < len(text) and _LOG_LINE_START_RE.match(text, pos) is not None
 
 
 def _unwind_enclosing_frame(st: _StackState, ch: str, line_no: int) -> int | None:
@@ -717,8 +698,11 @@ def _next_line_limit(text: str, pos: int) -> int:
 def _abort_on_unclosed_quote(text: str, lim: int, st: _StackState, line_no: int) -> bool:
     if not st[0] or not _next_line_is_log_header(text, lim):
         return False
-    _pop_line_frames(st, line_no)
-    return not st[0]
+    stack, counts, same_cnt = st
+    while stack and stack[-1][2] == line_no:
+        cl = stack.pop()[0]
+        counts[cl], same_cnt[cl] = counts[cl] - 1, same_cnt[cl] - 1
+    return not stack
 
 
 def _push_frame(st: _StackState, ch: str, pos: int, line_no: int) -> None:
@@ -735,7 +719,7 @@ def _record_closer(
     return open_i
 
 
-def _scan_plain_from(text: str, start: int) -> tuple[int | None, dict[int, int], bool]:
+def _scan_plain_from(text: str, start: int) -> tuple[int | None, dict[int, int], int, bool]:
     cmap: dict[int, int] = {}
     st: _StackState = ([], {"}": 0, "]": 0, ")": 0}, {"}": 0, "]": 0, ")": 0})
     n, i, line_no = len(text), start, 0
@@ -752,13 +736,13 @@ def _scan_plain_from(text: str, start: int) -> tuple[int | None, dict[int, int],
                 continue
             no_q[ch] = line_no
             if _abort_on_unclosed_quote(text, lim, st, line_no):
-                return None, cmap, False
+                return None, cmap, n, False
         elif ch in "{[(":
             _push_frame(st, ch, i, line_no)
         elif ch in "}])" and _record_closer(st, cmap, ch, i, line_no) == start:
-            return i + 1, cmap, False
+            return i + 1, cmap, i + 1, False
         i += 1
-    return cmap.get(start), cmap, True
+    return cmap.get(start), cmap, n, True
 
 
 def _scan_edq_from(text: str, start: int) -> tuple[int | None, dict[int, int], int, bool]:
@@ -807,36 +791,43 @@ def scan_balanced_container(
             return (ep, True) if (ep := cmap.get(start)) is not None else (
                 min(c_end, _next_line_limit(text, start)), False
             )
-    if escaped_dq:
-        ep, cmap, stop_at, reached_eof = _scan_edq_from(text, start)
-        if ep is not None:
-            return ep, True
-        eol = _next_line_limit(text, start)
-        if close_cache is not None and (reached_eof or stop_at > eol):
-            close_cache[idx] = (start, stop_at, cmap)
-        return min(stop_at, eol), False
-    ep, cmap, reached_eof = _scan_plain_from(text, start)
+    ep, cmap, stop_at, reached_eof = (
+        _scan_edq_from(text, start) if escaped_dq else _scan_plain_from(text, start)
+    )
     if ep is not None:
         return ep, True
-    if close_cache is not None and reached_eof:
-        close_cache[idx] = (start, len(text), cmap)
-    return _next_line_limit(text, start), False
+    eol = _next_line_limit(text, start)
+    if close_cache is not None and (reached_eof or (escaped_dq and stop_at > eol)):
+        close_cache[idx] = (start, stop_at, cmap)
+    return min(stop_at, eol), False
 
 
 def _skip_ws(text: str, pos: int, lim: int) -> int:
-    while pos < lim and text[pos] in (" ", "\t"):
+    while pos < lim and text[pos] in " \t":
         pos += 1
     return pos
+
+
+def _next_yaml_list_item(text: str, eol: int, min_ind: int) -> int:
+    n, scan_p, skipped = len(text), eol + 1, 0
+    while scan_p < n and skipped <= 3:
+        nxt_i = _skip_ws(text, scan_p, n)
+        nxt_eol = _next_line_limit(text, nxt_i)
+        if nxt_i == nxt_eol or (nxt_i < n and text[nxt_i] in "\r#"):
+            scan_p, skipped = nxt_eol + 1, skipped + 1
+            continue
+        return nxt_i if nxt_i - scan_p >= min_ind and text.startswith(("- ", "-\t"), nxt_i) else -1
+    return -1
 
 
 def scan_yaml_list(
     text: str, val_start: int, nl_i: int, min_ind: int
 ) -> tuple[int, str, str, str] | None:
-    """Scan one or more indented YAML list items (- val) under a secret/MAC/header key."""
+    """Scan one or more YAML list items (- val) under a secret/MAC/header key."""
     n, pos, first_v, last_end = len(text), nl_i, -1, -1
     while pos < n:
         v = _skip_ws(text, pos + 2, n)
-        if v >= n or text[v] in ("*", "#", "\r", "\n") or _ML_LOG_ONLY_RE.match(text, v):
+        if v >= n or text[v] in "*#\r\n" or _ML_LOG_ONLY_RE.match(text, v):
             break
         if first_v == -1:
             if _NEXT_HDR_LINE_RE.match(text, v) or _YAML_CHILD_KV_RE.match(text, v):
@@ -844,41 +835,36 @@ def scan_yaml_list(
             first_v = v
         eol = _next_line_limit(text, v)
         last_end = eol - int(eol > v and text[eol - 1] == "\r")
-        if eol >= n:
+        if eol >= n or (pos := _next_yaml_list_item(text, eol, min_ind)) == -1:
             break
-        nxt_i = _skip_ws(text, eol + 1, n)
-        if nxt_i - (eol + 1) < min_ind or not text.startswith(("- ", "-\t"), nxt_i):
-            break
-        pos = nxt_i
-    return None if first_v == -1 else (
-        last_end, text[first_v:last_end], text[val_start:first_v], ""
-    )
+    fv, le = first_v, last_end
+    return None if fv == -1 else (le, text[fv:le], text[val_start:fv], "")
 
 
 def scan_yaml_block(text: str, val_start: int) -> tuple[int, str, str, str] | None:
-    """Scan bounded YAML literal/folded block scalar (| / >) under a secret/MAC/header key."""
+    """Scan bounded YAML literal/folded block scalar (| / >) honoring explicit indent."""
     if (m := _YAML_BLOCK_SCALAR_RE.match(text, val_start)) is None:
         return None
-    lim, pos = min(len(text), m.end() + 8192), m.end()
-    first_v, last_end, min_ind, blanks = -1, -1, 0, 0
+    ind_s = m.group("ind1") or m.group("ind2")
+    ls = text.rfind("\n", 0, val_start) + 1
+    min_ind = (_skip_ws(text, ls, val_start) - ls + int(ind_s)) if ind_s else 0
+    lim, pos, first_v, last_end, blanks = min(len(text), m.end() + 8192), m.end(), -1, -1, 0
     while pos < lim:
         i = _skip_ws(text, pos, lim)
         eol = _next_line_limit(text, i)
         line_end = eol - int(eol > i and text[eol - 1] == "\r")
         if i == line_end:
-            blanks += 1
-            if first_v == -1 and blanks > 2:
+            if first_v == -1 and (blanks := blanks + 1) > 2:
                 break
             pos = eol + 1
             continue
         ind = i - pos
         if ind == 0 or (min_ind and ind < min_ind) or _ML_LOG_ONLY_RE.match(text, i):
             break
-        first_v, min_ind = (i, ind) if first_v == -1 else (first_v, min_ind)
+        first_v, min_ind = (i if first_v == -1 else first_v), (ind if min_ind == 0 else min_ind)
         last_end, pos = min(line_end, lim), eol + 1
-    return None if first_v == -1 else (
-        last_end, text[first_v:last_end], text[val_start:first_v], ""
-    )
+    fv, le = first_v, last_end
+    return None if fv == -1 else (le, text[fv:le], text[val_start:fv], "")
 
 
 def _is_chained_next_key(
@@ -914,12 +900,11 @@ def _scan_next_line_val(
             text, nl_i, escaped_dq=(kq == '\\"'), close_cache=close_cache
         )
         return ep, text[nl_i:ep], text[val_start:nl_i], ""
-    if quoted_only or nl_i == indent_s or text[nl_i] == "#":
-        return None
-    if text.startswith(("- ", "-\t"), nl_i):
+    if not quoted_only and text.startswith(("- ", "-\t"), nl_i):
         return scan_yaml_list(text, val_start, nl_i, nl_i - indent_s)
     if (
-        _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
+        quoted_only or nl_i == indent_s or text[nl_i] == "#"
+        or _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
         or _YAML_CHILD_KV_RE.match(text, nl_i)
     ):
         return None
@@ -929,12 +914,34 @@ def _scan_next_line_val(
 
 def _scan_py_str_val(text: str, val_start: int, plen: int) -> tuple[int, str, str, str]:
     q_pos = val_start + plen
-    ep, inner, wo, wc = (
-        scan_edq_val if text.startswith('\\"', q_pos) else (
-            scan_esq_val if text.startswith("\\'", q_pos) else scan_quoted_val
-        )
-    )(text, q_pos)
+    fn = scan_edq_val if text.startswith('\\"', q_pos) else (
+        scan_esq_val if text.startswith("\\'", q_pos) else scan_quoted_val
+    )
+    ep, inner, wo, wc = fn(text, q_pos)
     return ep, inner, text[val_start:q_pos] + wo, wc
+
+
+def _scan_uq_val(
+    text: str, val_start: int, kq: str | None, crossed_nl: bool
+) -> tuple[int, str, str, str] | None:
+    if (um := _UQ_VAL_RE.match(text, val_start)) is None:
+        return None
+    raw, end_pos = um.group(0), um.end()
+    if raw.endswith("`") and raw.count("`") == 1:
+        raw, end_pos = raw[:-1], end_pos - 1
+    if (not raw) or (crossed_nl and (
+        (kq is None and not _JSON_NUM_RE.match(raw)) or _NEXT_HDR_LINE_RE.match(text, val_start)
+    )):
+        return None
+    if raw.isalpha() and len(raw) <= 12 and raw.lower() not in _JSON_SAFE_PRIMS and (
+        nm := _UQ_NEXT_CRED_RE.match(text, end_pos)
+    ) is not None and not (
+        (nt := nm.group(1)).isalpha() and (nt.islower() or nt.isupper() or nt.istitle())
+    ) and ":" not in nt and ("=" not in nt or nt.endswith("=")):
+        raw, end_pos = text[val_start : nm.end()], nm.end()
+    return end_pos, raw, *(
+        (kq, kq) if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ("", "")
+    )
 
 
 def scan_prefix_value(
@@ -943,12 +950,12 @@ def scan_prefix_value(
 ) -> tuple[int, str, str, str] | None:
     """Scan quoted, wrapped, balanced-container, YAML block/list, or unquoted KV value."""
     n = len(text)
-    if text.startswith('\\"', val_start) or (val_start < n and text[val_start] in "\"'"):
-        fn = scan_edq_val if text[val_start] == "\\" else scan_quoted_val
+    if text.startswith(('\\"', "\\'"), val_start) or (val_start < n and text[val_start] in "\"'"):
+        fn = scan_edq_val if text.startswith('\\"', val_start) else (
+            scan_esq_val if text.startswith("\\'", val_start) else scan_quoted_val
+        )
         res = fn(text, val_start)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
-    if text.startswith("\\'", val_start):
-        return scan_esq_val(text, val_start)
     if (plen := match_py_str_prefix(text, val_start)) > 0:
         res = _scan_py_str_val(text, val_start, plen)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
@@ -967,19 +974,13 @@ def scan_prefix_value(
         blk := scan_yaml_block(text, val_start)
     ) is not None:
         return blk
+    if not quoted_only and crossed_nl and text.startswith(("- ", "-\t"), val_start):
+        ls = text.rfind("\n", 0, val_start) + 1
+        if _skip_ws(text, ls, val_start) == val_start:
+            return scan_yaml_list(text, val_start, val_start, val_start - ls)
     if val_start < n and text[val_start] in "\r\n":
         return _scan_next_line_val(text, val_start, quoted_only, kq, close_cache)
-    if quoted_only or (um := _UQ_VAL_RE.match(text, val_start)) is None:
-        return None
-    raw, end_pos = um.group(0), um.end()
-    if raw.endswith("`") and raw.count("`") == 1:
-        raw, end_pos = raw[:-1], end_pos - 1
-    if (not raw) or (crossed_nl and (
-        (kq is None and not _JSON_NUM_RE.match(raw)) or _NEXT_HDR_LINE_RE.match(text, val_start)
-    )):
-        return None
-    wrap = kq if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ""
-    return end_pos, raw, wrap, wrap
+    return None if quoted_only else _scan_uq_val(text, val_start, kq, crossed_nl)
 
 
 _SN_HASH_KEY_RE = re.compile(r"(?:^|[_/\\])(?:s/n|s_n|sn)(?:[0-9]{0,3})(?:$|[_/\\])")
