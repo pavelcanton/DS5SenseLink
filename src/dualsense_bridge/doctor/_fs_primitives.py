@@ -88,16 +88,16 @@ _URL_OR_Q_CAND_RE = re.compile(
     rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
-_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>`|»」』】”）“’‘]++|{_URL_TAG_TOK})*+")
+_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>]++|{_URL_TAG_TOK})*+")
 _DQ_URL_END_RE = re.compile(
-    rf'(?>[^\s"<>\\`|»」』】）”’]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
+    rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
     r'|"(?![\s;:=>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
 )
 _SQ_URL_END_RE = re.compile(
-    rf"(?>[^\s'<>\\`|»」』】）”’]++|{_URL_TAG_TOK}|\\[^\r\n]|'(?=[^\s,;!?)}}\]>.:'\"]))*+"
+    rf"(?>[^\s'<>\\]++|{_URL_TAG_TOK}|\\[^\r\n]|'(?=[^\s,;!?)}}\]>.:'\"]))*+"
 )
 _EDQ_URL_END_RE = re.compile(
-    rf'(?>[^\s"<>\\`|»」』】）”’]++|{_URL_TAG_TOK}|\\\\\\\\|\\\\\\"|\\\\(?!\\"|(?:{_JSON_WS_ESC}))'
+    rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\\\\\\\|\\\\\\"|\\\\(?!\\"|(?:{_JSON_WS_ESC}))'
     rf'|\\(?!{_JSON_WS_ESC})[^\s\\"\r\n])*+'
 )
 _DOUBLE_JSON_OPEN_RE = re.compile(r'[ \t]*(?:\{[ \t]*\\"|\[[ \t]*(?:\\"|\{|\[))')

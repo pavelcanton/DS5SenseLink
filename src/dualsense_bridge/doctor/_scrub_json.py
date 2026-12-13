@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
+import ast
 import functools
 import json
 import math
@@ -956,30 +956,39 @@ def scan_prefix_value(
 
 
 _QUOTED_ESC_KEY_RE = re.compile(
-    r'(?:"(?P<mqk>(?:[^"\r\n\\]++|\\(?:u[0-9A-Fa-f]{4}|["\\/bfnrt]))++)"'
+    r'(?:"(?P<mqk>(?:[^"\r\n\\]++'
+    r'|\\(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2}|["\\/bfnrt\']))++)"'
     r"|'(?P<sqk>(?:[^'\r\n\\]++|\\[^\r\n])++)'"
     r'|\\"(?P<muk>(?:[^"\r\n\\]++|\\\\(?:\\"|u[0-9A-Fa-f]{4}|[\\/bfnrt])|\\(?!"))++)\\")'
-    r"[ \t\r\n]*:[ \t\r\n]*"
+    r"[ \t\r\n]*[:=][ \t\r\n]*"
 )
 
 
-def _is_escaped_secret_or_mac_key(raw_body: str) -> bool:
+def _decode_escaped_key_str(raw_body: str) -> str | None:
     if "\\" not in raw_body:
-        return False
+        return raw_body
     try:
         dec = json.loads(f'"{raw_body}"', strict=False)
+        return dec if isinstance(dec, str) else None
     except ValueError:
-        try:
-            dec = json.loads(
-                '"' + raw_body.replace("\\'", "'").replace('"', '\\"') + '"', strict=False
-            )
-        except ValueError:
-            return False
-    if isinstance(dec, str) and "\\" in dec:
-        with contextlib.suppress(ValueError):
-            dec2 = json.loads(f'"{dec}"', strict=False)
-            dec = dec2 if isinstance(dec2, str) else dec
-    return isinstance(dec, str) and (_is_json_text_secret_key(dec) or _is_mac_key(dec))
+        for wrap in ("'", '"'):
+            try:
+                lit = ast.literal_eval(f"{wrap}{raw_body}{wrap}")
+            except (ValueError, SyntaxError):
+                continue
+            if isinstance(lit, str):
+                return lit
+    return None
+
+
+def _is_escaped_secret_or_mac_key(raw_body: str) -> bool:
+    if len(raw_body) > 1024 or not any(c in raw_body for c in "\\\"'"):
+        return False
+    if (dec := _decode_escaped_key_str(raw_body)) is None:
+        return False
+    if "\\" in dec and (dec2 := _decode_escaped_key_str(dec)) is not None:
+        dec = dec2
+    return _is_json_text_secret_key(dec) or _is_mac_key(dec)
 
 
 __all__ = [

@@ -589,6 +589,7 @@ def _create_guarded_log_handler(
         if _has_reparse_ancestor(logs_dir) or is_symlink_or_reparse_point(logs_dir):
             raise ValueError("Refusing symlink or junction logs directory")
         log_path, crash_path = logs_dir / "bridge.log", logs_dir / "last_crash.json"
+        _reject_unsafe_win32_path(log_path, label="diagnostic log")
         handler = _GuardedRotatingFileHandler(log_path, level=level)
         return handler, str(log_path), str(crash_path)
     return None, "", ""

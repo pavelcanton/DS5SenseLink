@@ -174,7 +174,7 @@ _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
     r"""((?:\\"|"(?![ \t]*(?:[:,;=}\])][ \t]*(?:["'}\]\\]|[\s]|$)|[:=]|[\s]|$))"""
     r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))"""
-    r"""|[^\s/?#">}\]\\`|»」』】（）“”„‘’]|\\(?!"))+)@"""
+    r"""|[^\s/?#">}\]\\]|\\(?!"))+)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _HOST_ONLY_OR_PORT_RE = re.compile(
@@ -220,17 +220,17 @@ _KV_SN_CORE = (
     rf"|(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z]))|{_JSON_ESC_LB})(?:s/n|s_n|sn)(?![A-Za-z]))"
 )
 _KV_Q_KEY_PAT = (
-    rf"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{{0,48}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})"
-    r"[A-Za-z0-9_./ \t\u00a0-]{0,48}+))"
+    rf"(?>(?:[\w./ \t\u00a0-]{{0,48}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})"
+    r"[\w./ \t\u00a0-]{0,48}+))"
 )
 _KV_SN_Q_PAT = (
-    rf"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{{0,48}}?{_KV_SN_CORE}[A-Za-z0-9_./ \t\u00a0-]{{0,48}}+))"
+    rf"(?>(?:[\w./ \t\u00a0-]{{0,48}}?{_KV_SN_CORE}[\w./ \t\u00a0-]{{0,48}}+))"
 )
 _KV_UQ_SN_PAT = (
-    rf"(?>(?:(?:[A-Za-z0-9_.-]{{1,32}}/)?[A-Za-z0-9_.-]{{0,32}}?{_KV_SN_CORE}[A-Za-z0-9_.-]{{0,32}}+))"
+    rf"(?>(?:(?:[\w.-]{{1,32}}/)?[\w.-]{{0,32}}?{_KV_SN_CORE}[\w.-]{{0,32}}+))"
 )
 _KV_KEY_PAT = (
-    rf"(?>(?:[A-Za-z0-9_.-]{{0,32}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})[A-Za-z0-9_.-]{{0,32}}+))"
+    rf"(?>(?:[\w.-]{{0,32}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})[\w.-]{{0,32}}+))"
 )
 _KV_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')(?:{_KV_SN_Q_PAT}(?P=kq)\s*[:=#]\s*|{_KV_Q_KEY_PAT}(?P=kq)\s*[:=]\s*)"""
@@ -704,7 +704,11 @@ _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|cookie|cred|
 
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
-    if "\\" in cleaned and ('"' in cleaned or "'" in cleaned) and ":" in cleaned:
+    if (
+        ('"' in cleaned or "'" in cleaned)
+        and (":" in cleaned or "=" in cleaned)
+        and ("\\" in cleaned or ('"' in cleaned and "'" in cleaned))
+    ):
         cleaned = _scrub_prefix_values(
             cleaned, _QUOTED_ESC_KEY_RE, quoted_only=False, key_filter=_is_escaped_secret_or_mac_key
         )
