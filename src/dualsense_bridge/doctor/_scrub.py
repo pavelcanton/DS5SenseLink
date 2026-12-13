@@ -32,6 +32,7 @@ from ._scrub_obf import (
     _AMBIGUOUS_ENGLISH_WORDS,
     _ANSI_ESC_RE,
     _IPV6_BODY,
+    _find_unmatched_bracket_csv_split,
     strip_ansi_and_ctrl,
 )
 
@@ -57,7 +58,7 @@ _ESCAPED_QUOTED_PATH_DQ_RE = re.compile(
 )
 _QUOTED_PATH_DQ_RE = re.compile(
     r'(?<!\\)"(?:' + _QUOTED_PATH_PREFIX
-    + r'(?:\\[^\r\n]|[^\\\r\n"])+|%[A-Za-z_][A-Za-z0-9_()]*%)"',
+    + r'(?:\\"(?![\s,;)\]}]|$)|\\[^"\r\n]|\\(?=")|[^\\\r\n"])++|%[A-Za-z_][A-Za-z0-9_()]*%)"',
     re.IGNORECASE,
 )
 _QUOTED_PATH_SQ_RE = re.compile(
@@ -71,7 +72,7 @@ _NEXT_PATH_OR_FLAG = (
     r"|file://|//[^/\r\n\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
 )
 _PROSE_STOPWORDS = r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when)\b"
-_PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„"
+_PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’"
 _ATOM_CHAR = rf"(?:[^{_PATH_STOP}]|'(?=[A-Za-z0-9])|,(?=[^{_PATH_STOP}]))"
 _BALANCED_PAREN = rf"\([^{_PATH_STOP}]+\)"
 _SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
@@ -82,7 +83,7 @@ _NO_EXT_WORD = (
 )
 _EXT_WORD = (
     rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}"
-    r"(?=$|[\s\"',;:|<>?*().,;`«»「」『』【】（）“”„])"
+    r"(?=$|[\s\"',;:|<>?*().,;`«»「」『』【】（）“”„‘’])"
 )
 _EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
 _STOPWORD_NOT_TITLE = rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?-i:[A-Z]))"
@@ -234,7 +235,6 @@ _KV_PREFIX_RE = re.compile(
     rf"""[ \t\u00a0]*[:=#][ \t\u00a0]*|{_KV_KEY_PAT}(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*))""",
     re.IGNORECASE,
 )
-_UQ_VAL_RE = re.compile(r"""[^\s,;)"'&}]+""")
 _KV_SAFE_PLACEHOLDERS: frozenset[str] = frozenset(
     {"n/a", "none", "<redacted>", "[redacted]", "redacted"}
 )
@@ -351,11 +351,7 @@ def _scrub_home_dir(text: str) -> str:
     return cleaned
 
 
-def _maybe_split_edq_url_creds(match: re.Match[str], body: str) -> str | None:
-    edq_m = _EDQ_JSON_SEP_RE.search(body)
-    if edq_m is None:
-        return None
-    before, tail = body[: edq_m.start()], body[edq_m.start() :]
+def _split_url_creds_at(match: re.Match[str], before: str, tail: str) -> str | None:
     if "@" in before:
         host_cand = before.rsplit("@", 1)[1]
         if _HOST_ONLY_OR_PORT_RE.match(host_cand) is not None:
@@ -367,25 +363,21 @@ def _maybe_split_edq_url_creds(match: re.Match[str], body: str) -> str | None:
 
 def _scrub_url_creds_repl(match: re.Match[str]) -> str:
     p, body = match.start(), match.group(2)
-    if '\\"' in body:
-        edq_res = _maybe_split_edq_url_creds(match, body)
-        if edq_res is not None:
-            return edq_res
-    if p <= 0 or match.string[p - 1] != "'":
-        return f"{match.group(1)}<redacted>@"
-    sq_m = _SQ_WRAP_STOP_RE.search(body)
-    if sq_m is None:
-        return f"{match.group(1)}<redacted>@"
-    before, tail = body[: sq_m.start()], body[sq_m.start() :]
-    after_at = match.string[match.end() : match.end() + 128]
-    if _CSV_EMAIL_LOCAL_RE.match(tail) is None or _AFTER_AT_EMAIL_RE.match(after_at) is None:
-        return f"{match.group(1)}<redacted>@"
-    if "@" in before:
-        host_cand = before.rsplit("@", 1)[1]
-        if _HOST_ONLY_OR_PORT_RE.match(host_cand) is not None:
-            return f"{match.group(1)}<redacted>@{host_cand}{tail}@"
-    elif _HOST_ONLY_OR_PORT_RE.match(before) is not None:
-        return match.group(0)
+    if '\\"' in body and (em := _EDQ_JSON_SEP_RE.search(body)) is not None:
+        res = _split_url_creds_at(match, body[: em.start()], body[em.start() :])
+        if res is not None:
+            return res
+    if any(c in body for c in "]})") and (pos := _find_unmatched_bracket_csv_split(body)) > 0:
+        res = _split_url_creds_at(match, body[:pos], body[pos:])
+        if res is not None:
+            return res
+    if p > 0 and match.string[p - 1] == "'" and (sm := _SQ_WRAP_STOP_RE.search(body)) is not None:
+        before, tail = body[: sm.start()], body[sm.start() :]
+        after_at = match.string[match.end() : match.end() + 128]
+        if _CSV_EMAIL_LOCAL_RE.match(tail) and _AFTER_AT_EMAIL_RE.match(after_at):
+            res = _split_url_creds_at(match, before, tail)
+            if res is not None:
+                return res
     return f"{match.group(1)}<redacted>@"
 
 
@@ -399,7 +391,7 @@ def _scrub_prefix_values(
 ) -> str:
     out: list[str] = []
     cursor, n = 0, len(text)
-    close_cache: list[dict[int, int] | None] = [None, None]
+    close_cache: list[Any] = [None, None]
     while cursor < n:
         m = (
             search_prefix_near_sep(text, prefix_re, cursor)
@@ -523,12 +515,7 @@ _NEXT_HDR_LINE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
 
 
 def _scrub_quoted_key_raw_header(
-    text: str,
-    val_start: int,
-    in_q: str | None,
-    kq: str,
-    *,
-    close_cache: list[dict[int, int] | None],
+    text: str, val_start: int, in_q: str | None, kq: str, *, close_cache: list[Any]
 ) -> tuple[int, str]:
     n, ws_end = len(text), val_start
     while ws_end < n and text[ws_end] in (" ", "\t", "\r", "\n"):
@@ -562,10 +549,33 @@ def _scrub_quoted_key_raw_header(
     return end_pos, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if is_num else "[REDACTED]")
 
 
+def _scrub_unquoted_raw_header(
+    text: str, start: int, in_q: str | None, close_cache: list[Any]
+) -> tuple[int, str]:
+    n = len(text)
+    if start < n and text[start] in ("{", "[", "("):
+        end_pos, _ = scan_balanced_container(text, start, escaped_dq=False, close_cache=close_cache)
+        return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
+    if start < n and text[start] in ("\r", "\n"):
+        nl_i = start + (2 if text.startswith("\r\n", start) else 1)
+        while nl_i < n and text[nl_i] in (" ", "\t"):
+            nl_i += 1
+        if nl_i < n and text[nl_i] in ("{", "[", "("):
+            end_pos, _ = scan_balanced_container(
+                text, nl_i, escaped_dq=False, close_cache=close_cache
+            )
+            return end_pos, text[start:nl_i] + "[REDACTED]"
+    end_pos = _scan_raw_header_end(text, start, in_q)
+    raw_val = text[start:end_pos]
+    stripped = raw_val.strip()
+    keep = (not stripped) or (stripped.lower() in _KV_SAFE_PLACEHOLDERS)
+    return end_pos, raw_val if keep else "[REDACTED]"
+
+
 def _scrub_raw_http_headers(text: str) -> str:
     out: list[str] = []
     cursor, n = 0, len(text)
-    close_cache: list[dict[int, int] | None] = [None, None]
+    close_cache: list[Any] = [None, None]
     q_state: tuple[str | None, str, int] = (None, "", -1)
     while cursor < n:
         m = _RAW_HEADER_PREFIX_RE.search(text, cursor)
@@ -579,26 +589,9 @@ def _scrub_raw_http_headers(text: str) -> str:
             end_pos, repl = _scrub_quoted_key_raw_header(
                 text, m.end(), q_state[0], kq, close_cache=close_cache
             )
-            out.append(repl)
-        elif m.end() < n and text[m.end()] in ("\r", "\n"):
-            nl_i = m.end() + (2 if text.startswith("\r\n", m.end()) else 1)
-            while nl_i < n and text[nl_i] in (" ", "\t"):
-                nl_i += 1
-            if nl_i < n and text[nl_i] in ("{", "[", "("):
-                end_pos, _ = scan_balanced_container(
-                    text, nl_i, escaped_dq=False, close_cache=close_cache
-                )
-                out.append(text[m.end() : nl_i] + "[REDACTED]")
-            else:
-                end_pos = _scan_raw_header_end(text, m.end(), q_state[0])
-                seg = text[m.end() : end_pos]
-                out.append("[REDACTED]" if seg.strip() else seg)
         else:
-            end_pos = _scan_raw_header_end(text, m.end(), q_state[0])
-            raw_val = text[m.end() : end_pos]
-            stripped = raw_val.strip()
-            keep = (not stripped) or (stripped.lower() in _KV_SAFE_PLACEHOLDERS)
-            out.append(raw_val if keep else "[REDACTED]")
+            end_pos, repl = _scrub_unquoted_raw_header(text, m.end(), q_state[0], close_cache)
+        out.append(repl)
         cursor = end_pos
     return "".join(out)
 
@@ -659,7 +652,7 @@ def _scrub_active_env_tokens(text: str) -> str:
 
 
 _TILDE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_~])~[\\/](?:[^\s'\"<>|;,?*`«»「」『』【】（）“”„\\]|\\(?!\"))*+"
+    r"(?<![A-Za-z0-9_~])~[\\/](?:[^\s'\"<>|;,?*`«»「」『』【】（）“”„‘’\\]|\\(?!\"))*+"
 )
 _ENV_PATH_RE = re.compile(
     rf"%(?:{_ENV_VAR_PAT})%(?:\\\\|[\\/])" + _DIR_SEGMENT + r"*" + _FINAL_SEGMENT, re.IGNORECASE
@@ -669,6 +662,19 @@ _ENV_PATH_RE = re.compile(
 def _scrub_usb_hwid_repl(m: re.Match[str]) -> str:
     sep = "\\\\" if m.group("sep") == "\\\\" else "\\"
     return f"{m.group(1)}{sep}{m.group(3)}{sep}<redacted>"
+
+
+def _scrub_hwids(cleaned: str) -> str:
+    if "\\" not in cleaned and "#" not in cleaned:
+        return cleaned
+    low = cleaned.lower()
+    if "bth" in low:
+        cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
+    if "hid" in low:
+        cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
+    if "usb" in low or "hid" in low:
+        cleaned = _USB_HWID_RE.sub(_scrub_usb_hwid_repl, cleaned)
+    return cleaned
 
 
 def scrub_hw_net_and_env_pii(text: str) -> str:
@@ -681,10 +687,7 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
         cleaned = _ENV_PII_RE.sub("<path>", cleaned)
     if "{" in cleaned:
         cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
-    if "\\" in cleaned or "#" in cleaned:
-        cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
-        cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
-        cleaned = _USB_HWID_RE.sub(_scrub_usb_hwid_repl, cleaned)
+    cleaned = _scrub_hwids(cleaned)
     if ":" in cleaned:
         if "[" in cleaned:
             cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
@@ -722,17 +725,14 @@ def _scrub_paths_and_hw(cleaned: str) -> str:
             cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=True)
     if "{" in cleaned:
         cleaned = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", cleaned)
-    if "\\" in cleaned or "#" in cleaned:
-        cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
-        cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
-        cleaned = _USB_HWID_RE.sub(_scrub_usb_hwid_repl, cleaned)
+    cleaned = _scrub_hwids(cleaned)
     if '"' in cleaned:
         if '\\"' in cleaned:
             cleaned = _ESCAPED_QUOTED_PATH_DQ_RE.sub('\\"<path>\\"', cleaned)
         cleaned = _QUOTED_PATH_DQ_RE.sub('"<path>"', cleaned)
     if "'" in cleaned:
         cleaned = _QUOTED_PATH_SQ_RE.sub("'<path>'", cleaned)
-    if any(ch in cleaned for ch in "\\/:~%"):
+    if "\\" in cleaned or "/" in cleaned:
         cleaned = _PATH_PII_RE.sub("<path>", cleaned)
     if "%" in cleaned:
         cleaned = _ENV_PII_RE.sub("<path>", cleaned)

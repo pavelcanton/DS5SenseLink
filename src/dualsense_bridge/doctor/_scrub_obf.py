@@ -931,7 +931,28 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
     "robin", "roman", "sandy", "stone", "storm", "sunny", "victor", "violet", "winter",
 })
 
+_BRK_OPEN_TO_CLOSE: dict[str, str] = {"[": "]", "{": "}", "(": ")"}
+
+
+def _find_unmatched_bracket_csv_split(body: str) -> int:
+    bal = {"]": 0, "}": 0, ")": 0}
+    n = len(body)
+    for i, ch in enumerate(body):
+        cl = _BRK_OPEN_TO_CLOSE.get(ch)
+        if cl is not None:
+            bal[cl] += 1
+            continue
+        if ch not in bal:
+            continue
+        if bal[ch] > 0:
+            bal[ch] -= 1
+            continue
+        if i + 1 < n and body[i + 1] == ",":
+            return i
+    return -1
+
+
 __all__ = [
-    "_ACTIVE_ENV_SKIP", "_AMBIGUOUS_ENGLISH_WORDS", "prepare_url_obf_text",
-    "scan_edq_val", "scan_quoted_val", "strip_ansi_and_ctrl",
+    "_ACTIVE_ENV_SKIP", "_AMBIGUOUS_ENGLISH_WORDS", "_find_unmatched_bracket_csv_split",
+    "prepare_url_obf_text", "scan_edq_val", "scan_quoted_val", "strip_ansi_and_ctrl",
 ]

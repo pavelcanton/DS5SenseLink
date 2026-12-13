@@ -224,6 +224,7 @@ class _RetryRotatingFileHandler(logging.handlers.RotatingFileHandler):
             return
         src_p, dst_p = pathlib.Path(source), pathlib.Path(dest)
         if src_p.exists():
+            _make_writable(dst_p)
             _replace_with_retry(src_p, dst_p)
 
     @override

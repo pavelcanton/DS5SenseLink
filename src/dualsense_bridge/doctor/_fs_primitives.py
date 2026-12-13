@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 from dualsense_bridge.doctor._scrub import (
+    _HOST_ONLY_OR_PORT_RE,
     _URL_CREDS_RE,
     _is_json_text_secret_key,
     _is_mac_key,
@@ -38,7 +39,11 @@ from dualsense_bridge.doctor._scrub_json import (
 from dualsense_bridge.doctor._scrub_json import (
     scrub_json_text as _scrub_json_text,
 )
-from dualsense_bridge.doctor._scrub_obf import prepare_url_obf_text
+from dualsense_bridge.doctor._scrub_obf import (
+    _OBF_STRIP_RE,
+    _find_unmatched_bracket_csv_split,
+    prepare_url_obf_text,
+)
 
 MAX_MANIFEST_BYTES: int = 256 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -66,16 +71,16 @@ _WIN_PATH_RE = re.compile(
     r"(?:\\|(?=$|[\s'\"()\[\],;]))"
     r"|(?<![A-Za-z0-9_:/])/(?:Users|home)/)"
     r"(?:(?![A-Za-z]:[\\/]| (?:and )?(?:https?://|\\\\|//|(?i:\\Device\\)|\\\?\?\\))"
-    r"(?:[^\r\n'\":|<>?*`«»「」『』【】（）“”„]|'(?=[A-Za-z0-9_])))*"
+    r"(?:[^\r\n'\":|<>?*`«»「」『』【】（）“”„‘’]|'(?=[A-Za-z0-9_])))*"
 )
 _URL_HOST_START_RE = re.compile(r"(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])")
 _JSON_WS_ESC = r"(?:[nrtfb]|u00(?:[01][0-9A-Fa-f]|20|85|[Aa]0)|u202[89])"
 _REL_JSON_LB = (
-    r"(?:(?<=[\s'\"(\[=:\x01«「『【“])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
+    r"(?:(?<=[\s'\"(\[=:\x01«「『【“‘])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
     r"|(?<=\\u001[0-9A-Fa-f])|(?<=\\u0020)|(?<=\\u0085)|(?<=\\u00[Aa]0)|(?<=\\u202[89]))"
 )
 _BQ_JSON_LB = (
-    r"(?:(?<=[\s'\"(\[/=:\x01«「『【“])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
+    r"(?:(?<=[\s'\"(\[/=:\x01«「『【“‘])|(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])"
     r"|(?<=\\u001[0-9A-Fa-f])|(?<=\\u0020)|(?<=\\u0085)|(?<=\\u00[Aa]0)|(?<=\\u202[89]))"
 )
 _URL_OR_Q_CAND_RE = re.compile(
@@ -87,7 +92,7 @@ _URL_OR_Q_CAND_RE = re.compile(
     rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
-_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>`»」』】”）“]++|{_URL_TAG_TOK})*+")
+_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>`»」』】”）“’‘]++|{_URL_TAG_TOK})*+")
 _DQ_URL_END_RE = re.compile(
     rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
     r'|"(?![\s;>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
@@ -455,7 +460,7 @@ def _unbalanced_closer_cut(run: str, ch: str, excess: int) -> int:
 
 
 _UNICODE_CLOSER_PAIRS: dict[str, str] = {
-    "»": "«", "」": "「", "』": "『", "】": "【", "”": "“", "）": "（", "“": "„",
+    "»": "«", "」": "「", "』": "『", "】": "【", "”": "“", "）": "（", "“": "„", "’": "‘",
 }
 
 
@@ -518,12 +523,29 @@ def _trim_unbalanced_url_closers(
     return rest[:end], "".join(reversed(suf))
 
 
+def _split_unmatched_authority_csv(rest: str) -> tuple[str, str]:
+    authority_pre = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if not any(ch in authority_pre for ch in "]})"):
+        return rest, ""
+    split_pos = _find_unmatched_bracket_csv_split(authority_pre)
+    if split_pos <= 0:
+        return rest, ""
+    before = authority_pre[:split_pos]
+    host_cand = before.rsplit("@", 1)[-1]
+    if _HOST_ONLY_OR_PORT_RE.match(host_cand) is None:
+        return rest, ""
+    return before, rest[split_pos:]
+
+
 def _scrub_clean_single_url(
     scheme_prefix: str, clean_rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False
 ) -> str:
     rest, suffix = _trim_unbalanced_url_closers(
         clean_rest, sq_wrapped=sq_wrapped, edq_wrapped=edq_wrapped
     )
+    rest, csv_tail = _split_unmatched_authority_csv(rest)
+    if csv_tail:
+        suffix = csv_tail + suffix
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
     if "&" in path_part and "=" in path_part.split("&", 1)[1]:
@@ -727,6 +749,7 @@ def _restore_url_json_pairs(
     pairs: list[tuple[str, str]],
     leaf_fn: Callable[[str], str],
     extra_pats: list[re.Pattern[str]],
+    extra_secrets: Sequence[str],
 ) -> str:
     res = _restore_masked_json_spans(
         text,
@@ -736,6 +759,7 @@ def _restore_url_json_pairs(
         is_secret_key=_is_json_text_secret_key,
         is_mac_key=_is_mac_key,
         mask_mac=mask_mac_address,
+        extra_secrets=extra_secrets,
         single_line=True,
     )
     for pat in extra_pats:
@@ -762,6 +786,7 @@ def scrub_url_secrets(
             is_secret_key=_is_json_text_secret_key,
             is_mac_key=_is_mac_key,
             mask_mac=mask_mac_address,
+            extra_secrets=extra_secrets,
             single_line=True,
         )
         if structured is not None:
@@ -771,11 +796,17 @@ def scrub_url_secrets(
             return _truncate_scrubbed(cleaned, max_len)
     masked, pairs = _mask_embedded_json_spans(text, extra_secrets=extra_secrets)
     plain = _scrub_url_plain(masked, extra_pats=extra_pats, keep_nl=False)
-    res = _restore_url_json_pairs(plain, pairs, _leaf_json, extra_pats) if pairs else plain
-    if not (text.isascii() and text.isprintable()) and '"' in res and ("{" in res or "[" in res):
+    res = (
+        _restore_url_json_pairs(plain, pairs, _leaf_json, extra_pats, extra_secrets)
+        if pairs
+        else plain
+    )
+    if _OBF_STRIP_RE.search(text) is not None and '"' in res and ("{" in res or "[" in res):
         post_masked, post_pairs = _mask_embedded_json_spans(res, extra_secrets=extra_secrets)
         if post_pairs:
-            res = _restore_url_json_pairs(post_masked, post_pairs, _leaf_json, extra_pats)
+            res = _restore_url_json_pairs(
+                post_masked, post_pairs, _leaf_json, extra_pats, extra_secrets
+            )
     return _truncate_scrubbed(res, max_len)
 
 
