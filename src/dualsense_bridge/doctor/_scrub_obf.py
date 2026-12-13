@@ -51,24 +51,26 @@ _CUT_PATH_START_RE = re.compile(
 )
 _CUT_UNC_SLASH_RE = re.compile(r"^//([^/\r\n\s\"',;:|<>?*]+)/")
 _KV_KEY_WORD = (
-    r"(?:(?>(?:[A-Za-z0-9_-]*?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
-    r"|private[ \t\u00a0_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
+    r"(?:(?>(?:[A-Za-z0-9_./-]*?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
+    r"|private[ \t\u00a0_-]?key|privatekey|cookie|credential"
+    r"|(?<![A-Za-z0-9])(?:s/n|s_n|sn|pwd)(?![A-Za-z]))[A-Za-z0-9_.-]*+))"
     r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
 )
 _PROSE_COLON_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
 _MAC_KV_WORD = (
     r"(?>(?:[A-Za-z0-9_-]*?(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)"
-    r"mac(?!_?[Oo][Ss](?![A-Za-z0-9]))"
-    r"(?:s(?![A-Za-z0-9])|[ \t\u00a0_-]?addr(?:ess)?)?(?:[0-9]{1,3})?"
+    r"mac(?!_?[Oo][Ss][0-9]{0,3}(?![A-Za-z0-9]))"
+    r"(?:s(?![A-Za-z])|[ \t\u00a0_-]?addr(?:ess(?:es)?|s)?)?(?:[0-9]{1,3})?"
     r"(?:[_-][A-Za-z0-9_-]++|(?-i:[A-Z][A-Za-z0-9_-]*+))?))"
 )
 _ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|{_MAC_KV_WORD})"
 _ANY_Q_KV_KEY = (
     r"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{0,48}?(?:serial|api[ \t\u00a0_-]?key|token|password|passwd"
     r"|secret|private[ \t\u00a0_-]?key|privatekey|cookie|credential"
-    r"|(?<![A-Za-z0-9])s/n(?![A-Za-z0-9])"
-    r"|(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)mac(?!_?[Oo][Ss](?![A-Za-z0-9]))"
-    r"(?:s(?![A-Za-z0-9])|[ \t\u00a0_-]?addr(?:ess)?)?(?:[0-9]{1,3})?)"
+    r"|(?<![A-Za-z0-9])(?:s/n|s_n|sn|pwd)(?![A-Za-z])"
+    r"|(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)"
+    r"mac(?!_?[Oo][Ss][0-9]{0,3}(?![A-Za-z0-9]))"
+    r"(?:s(?![A-Za-z])|[ \t\u00a0_-]?addr(?:ess(?:es)?|s)?)?(?:[0-9]{1,3})?)"
     r"[A-Za-z0-9_./ \t\u00a0-]{0,48}+)|sn)"
 )
 _CUT_SECRET_START_RE = re.compile(
@@ -83,7 +85,7 @@ _CUT_SECRET_START_RE = re.compile(
     re.IGNORECASE,
 )
 _CUT_URL_HEADER_BREAK_RE = re.compile(
-    rf"^[{{(\[]?(?:Bearer[ \t\u00a0]"
+    rf"[{{(\[]?(?:Bearer[ \t\u00a0]"
     rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)"
     r"(?:[\"']|\\\")?[ \t\u00a0]*[:=][ \t\u00a0]?"
     rf"|(?:(?:[\"']|\\\"){_ANY_Q_KV_KEY}(?:[\"']|\\\")|{_ANY_KV_KEY})[ \t\u00a0]*[:=#]"
@@ -322,27 +324,49 @@ def _cut_needs_left_space(
     )
 
 
-def _is_url_hdr_break(text: str, prev_ch: str) -> bool:
-    m = _CUT_URL_HEADER_BREAK_RE.match(text)
+_WS_ANY_RE = re.compile(r"[ \t\u00a0]")
+
+
+def _hdr_eq_val_has_space(text: str, m: re.Match[str], matched: str) -> bool:
+    if matched.endswith('\\"'):
+        _, inner, _, _ = scan_edq_val(text, m.end() - 2)
+        return any(ch.isspace() for ch in inner)
+    last = matched[-1]
+    if last in ('"', "'"):
+        _, inner, _, _ = scan_quoted_val(text, m.end() - 1)
+        return any(ch.isspace() for ch in inner)
+    if last in ("{", "[", "("):
+        end_pos, _ = scan_balanced_container(text, m.end() - 1, escaped_dq=False)
+        return any(ch.isspace() for ch in text[m.end() - 1 : end_pos])
+    eol = text.find("\n", m.end())
+    line = text[m.end() : (min(eol, m.end() + 4096) if eol != -1 else m.end() + 4096)]
+    low = matched.lower()
+    if "cookie" in low:
+        semi = line.find(";")
+        return semi != -1 and "&" not in line[:semi]
+    if "authorization" in low:
+        ws_m = _WS_ANY_RE.search(line)
+        if ws_m is None or "&" in line[: ws_m.start()]:
+            return False
+        after = line[ws_m.end() :].lstrip(" \t\u00a0")
+        return bool(after) and not after.upper().startswith("HTTP/")
+    return False
+
+
+def _is_url_hdr_break(text: str, pos: int, prev_ch: str) -> bool:
+    m = _CUT_URL_HEADER_BREAK_RE.match(text, pos)
     if m is None:
         return False
     if prev_ch not in ("?", "&", "=", "#"):
         return True
     matched = m.group(0)
     if (
-        " " in matched
-        or "\t" in matched
-        or "\u00a0" in matched
-        or ":" in matched
+        ":" in matched
         or matched[0] in ("{", "(", "[", '"', "'", "\\")
+        or any(ch in matched for ch in (" ", "\t", "\u00a0"))
     ):
         return True
-    if matched[-1] in ('"', "'"):
-        q_end = text.find(matched[-1], m.end())
-        span = text[m.end() : (q_end if q_end != -1 else m.end() + 128)]
-        return any(c in span for c in (" ", "\t", "\u00a0"))
-    ws_m = _ASCII_WS_RE.search(text, m.end())
-    return ws_m is not None and ";" in text[m.end() : ws_m.start()]
+    return _hdr_eq_val_has_space(text, m, matched)
 
 
 def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
@@ -352,7 +376,7 @@ def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
         return False
     if _URL_SCHEME_START_RE.match(tok) or tok.startswith(("/Users/", "/home/", "/mnt/")):
         return True
-    if _is_url_hdr_break(seg_with_ws, prev_ch):
+    if _is_url_hdr_break(seg_with_ws, 0, prev_ch):
         return True
     if prev_ch in ("?", "&", "=", "#"):
         return False
@@ -385,7 +409,7 @@ def _compute_break_lookahead(
         ui_head = seg if ui_m is None else seg[: ui_m.start()]
         flow_at, flow_sig = ui_m is None, ws_m is None
         cur_tok = (head[:64] + next_tok)[:64] if flow_sig else head[:64]
-        seg_ws = seg[:64] if ws_m is not None else cur_tok
+        seg_ws = seg[:4096] if ws_m is not None else cur_tok
         is_hdr = _is_url_break_header(cur_tok, seg_ws, prev_chars[i])
         not_hdr[i] = not is_hdr
         not_prose[i] = bool(head) and _PROSE_COLON_START_RE.match(seg[:40]) is None
@@ -671,7 +695,7 @@ def prepare_url_obf_text(text: str) -> str:
             _KNOWN_SCHEME_PREFIX_RE.match(right)
             or (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
             or _right_scheme_glued(collapsed, c, prev_ch, right, pos)
-            or _is_url_hdr_break(right, prev_ch)
+            or _is_url_hdr_break(collapsed, c, prev_ch)
             or _CUT_PATH_START_RE.match(right)
             or _right_unc_slash_glued(collapsed, c, prev_ch, right, pos)
         )
@@ -887,7 +911,27 @@ def scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
     return end_pos, text[start + 1 : inner_end], q, q
 
 
+_ACTIVE_ENV_SKIP: frozenset[str] = frozenset({
+    "user", "port", "host", "root", "test", "admin", "local", "system", "windows", "localhost",
+    "workgroup", "default", "mock", "audio", "game", "home", "sony", "bridge", "dualsense", "dev",
+    "app", "win", "usb", "hid", "web", "api", "run", "log", "tmp", "bin", "src", "sys", "net",
+    "tcp", "udp", "mac", "cpu", "gpu", "ram", "led", "mic", "pad", "ps5", "ds5", "dsx", "mod",
+    "exe", "dll", "inf", "com", "org", "all", "any", "one", "two", "new", "old", "set", "get",
+    "put", "add", "end", "top", "key", "off", "out", "err",
+})
+_AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
+    "will", "may", "can", "mark", "bill", "pat", "art", "max", "grant", "grace", "hope", "joy",
+    "rob", "ray", "don", "kit", "van", "wade", "ward", "chase", "clay", "dale", "dean", "drew",
+    "ford", "gene", "gray", "grey", "jack", "jade", "june", "lane", "link", "long", "miles",
+    "nick", "page", "reed", "rich", "rose", "ruby", "rush", "sage", "shaw", "west", "wood",
+    "amber", "angel", "april", "august", "brook", "cliff", "dawn", "faith", "frank", "hazel",
+    "holly", "iris", "ivory", "lance", "lily", "mason", "mercy", "olive", "pearl", "penny",
+    "robin", "roman", "sandy", "stone", "storm", "sunny", "victor", "violet", "winter",
+})
+
 __all__ = [
+    "_ACTIVE_ENV_SKIP",
+    "_AMBIGUOUS_ENGLISH_WORDS",
     "prepare_url_obf_text",
     "scan_balanced_container",
     "scan_edq_val",

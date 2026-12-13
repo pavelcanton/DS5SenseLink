@@ -15,8 +15,14 @@ import socket
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from ._scrub_obf import (
+    _ACTIVE_ENV_SKIP,
+    _AMBIGUOUS_ENGLISH_WORDS,
+    _CTRL_SPACE_RE,
+    _ESCAPE_OR_ZW_RE,
+    _IPV6_BODY,
+)
 from ._scrub_obf import _ANSI_ESC_RE as _ANSI_ESC_RE
-from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _IPV6_BODY
 from ._scrub_obf import scan_balanced_container as _scan_balanced_container
 from ._scrub_obf import scan_edq_val as _scan_edq_val
 from ._scrub_obf import scan_quoted_val as _scan_quoted_val
@@ -69,6 +75,10 @@ _EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
 _STOPWORD_NOT_TITLE = rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?-i:[A-Z]))"
 _TAIL_WORD = rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG}){_SEG_UNIT}"
 _FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?"
+_JSON_ESC_LB = (
+    r"(?:(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])|(?<=\\u001[0-9A-Fa-f])"
+    r"|(?<=\\u0020)|(?<=\\u00[Aa]0))"
+)
 _PATH_PII_RE = re.compile(
     r"(?:\\\\\\\\[?.]\\\\(?:UNC\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
     r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\s\"',;:|<>?*]+\\\\)?"
@@ -80,8 +90,8 @@ _PATH_PII_RE = re.compile(
     r"|\\\?\?\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
     rf"|\\{_WIN_SYS_ROOTS}\\|file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
     r"|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|[\\/]))"
-    r"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/|(?<![A-Za-z0-9_])/(?:Users|home)/"
-    r"|(?<![A-Za-z0-9_])/mnt/[a-z]/|(?<![A-Za-z0-9_~])~(?:\\\\|[\\/])"
+    rf"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/|(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})/(?:Users|home)/"
+    rf"|(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})/mnt/[a-z]/|(?<![A-Za-z0-9_~])~(?:\\\\|[\\/])"
     r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))" + _DIR_SEGMENT + r"*" + _FINAL_SEGMENT,
     re.IGNORECASE,
 )
@@ -96,15 +106,17 @@ _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
 )
 _MAC_CORE = (
-    r"(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)mac(?!_?[Oo][Ss](?![A-Za-z0-9]))"
-    r"(?:s(?![A-Za-z0-9])|[ \t\u00a0_-]?addr(?:ess)?)?(?:[0-9]{1,3})?"
+    r"(?:(?<![Hh])|(?<=[tcswTCSW][Hh]))(?<!tar)(?<!su)mac"
+    r"(?:s(?![A-Za-z])|[ \t\u00a0_-]?addr(?:ess(?:es)?|s)?)?(?:[0-9]{1,3})?"
     r"(?:[_-][A-Za-z0-9_-]++|(?-i:[A-Z][A-Za-z0-9_-]*+))?"
 )
 _MAC_Q_KEY = (
     rf"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{{0,48}}?{_MAC_CORE}"
     r"(?:[ \t\u00a0_./-][A-Za-z0-9_./ \t\u00a0-]{0,48}+)?))"
 )
-_MAC_UQ_KEY = rf"(?<![A-Za-z0-9_-])(?>(?:[A-Za-z0-9_-]*?{_MAC_CORE}))"
+_MAC_UQ_KEY = (
+    rf"(?:(?<![A-Za-z0-9_-])(?!(?<=\\)[nrtfb])|{_JSON_ESC_LB})(?>(?:[A-Za-z0-9_-]*?{_MAC_CORE}))"
+)
 _MAC_VAL_ATOM = (
     r"(?:(?:[0-9A-Fa-f]{2}(?:[:-]|[ \t\u00a0])){5}[0-9A-Fa-f]{2}"
     r"|(?:[0-9A-Fa-f]{4}[.-]){2}[0-9A-Fa-f]{4}"
@@ -113,16 +125,16 @@ _MAC_VAL_ATOM = (
     r"|[1-9][0-9]{8,14})"
 )
 _COMPACT_MAC_RE = re.compile(
-    rf"""(?P<pref>(?:(?P<kq>\\?"|'){_MAC_Q_KEY}(?P=kq)\s*[:=#]\s*"""
-    rf"""|{_MAC_UQ_KEY}(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*))"""
+    rf"""(?P<pref>(?:(?P<kq>\\?"|')(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
+    rf"""|(?P<muk>{_MAC_UQ_KEY})(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*))"""
     rf"""(?:(?P<vq>\\"|["'])[ \t\u00a0]*{_MAC_VAL_ATOM}(?:[ \t\u00a0,;|]++{_MAC_VAL_ATOM})*+"""
     r"""(?P<endq>[ \t\u00a0]*(?P=vq))?"""
     rf"""|{_MAC_VAL_ATOM}(?:[ \t]*[,;|][ \t]*{_MAC_VAL_ATOM})*+)(?![0-9A-Fa-f])""",
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
-    rf"""(?:(?P<kq>\\?"|'){_MAC_Q_KEY}(?P=kq)\s*[:=#]\s*"""
-    rf"""|{_MAC_UQ_KEY}(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*)(?=[{{(\[])""",
+    rf"""(?:(?P<kq>\\?"|')(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
+    rf"""|(?P<muk>{_MAC_UQ_KEY})(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*)(?=[{{(\[])""",
     re.IGNORECASE,
 )
 _INLINE_MAC_RE = re.compile(
@@ -138,7 +150,8 @@ _URL_CREDS_RE = re.compile(
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
 _HOST_ONLY_OR_PORT_RE = re.compile(
-    r"^(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d{1,5})?$", re.IGNORECASE
+    r"^(?:localhost|[A-Za-z0-9-]+:\d{1,5}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?)$",
+    re.IGNORECASE,
 )
 _CSV_EMAIL_LOCAL_RE = re.compile(r"^'(?:,[ \t]*|[ \t]+)[A-Za-z0-9._%+-]+$")
 _AFTER_AT_EMAIL_RE = re.compile(r"^(?:[A-Za-z0-9-]++\.)++[A-Za-z]{2,}+(?![A-Za-z0-9.:/'?#])")
@@ -149,12 +162,16 @@ _QUOTED_HEADER_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _RAW_HEADER_PREFIX_RE = re.compile(
-    r"""(?:(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)"""
-    r"""\s*[:=](?!\s*(?:["']|\\"))[ \t\u00a0]*"""
-    r"""|\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*)""",
+    rf"""(?:(?P<kq>\\?"|')(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?P=kq)"""
+    rf"""\s*[:=](?!\s*(?:["']|\\"))[ \t\u00a0]*"""
+    rf"""|(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)"""
+    r"""(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*)""",
     re.IGNORECASE,
 )
-_BEARER_RE = re.compile(r"\bBearer[ \t\u00a0]+[^\s,;)\"'\}]+", re.IGNORECASE)
+_BEARER_RE = re.compile(
+    rf"(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})Bearer[ \t\u00a0]+[^\s,;)\"'}}]+",
+    re.IGNORECASE,
+)
 _KNOWN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
     r"(?![A-Za-z0-9_-])"
@@ -163,22 +180,24 @@ _KV_WORDS_CORE = (
     r"(?:serial|api[ \t\u00a0_-]?key|token|password|passwd|secret"
     r"|private[ \t\u00a0_-]?key|privatekey|cookie|credential)"
 )
-_KV_Q_WORDS_CORE = rf"(?:{_KV_WORDS_CORE}|(?<![A-Za-z0-9])s/n(?![A-Za-z0-9]))"
+_KV_SHORT_CORE = rf"(?:(?:(?<![A-Za-z0-9])|{_JSON_ESC_LB})(?:s/n|s_n|sn|pwd)(?![A-Za-z]))"
+_KV_SN_CORE = (
+    rf"(?:serial(?:[\s_-]?(?:no|num|number))?"
+    rf"|(?:(?<![A-Za-z0-9])|{_JSON_ESC_LB})(?:s/n|s_n|sn)(?![A-Za-z]))"
+)
 _KV_Q_KEY_PAT = (
-    rf"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{{0,48}}?{_KV_Q_WORDS_CORE}"
+    rf"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{{0,48}}?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})"
     r"[A-Za-z0-9_./ \t\u00a0-]{0,48}+))"
 )
 _KV_SN_Q_PAT = (
-    r"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{0,48}?(?:serial(?:[\s_-]?(?:no|num|number))?"
-    r"|(?<![A-Za-z0-9])s/n(?![A-Za-z0-9]))|sn))"
+    rf"(?>(?:[A-Za-z0-9_./ \t\u00a0-]{{0,48}}?{_KV_SN_CORE}[A-Za-z0-9_./ \t\u00a0-]{{0,48}}+))"
 )
-_KV_KEY_PAT = rf"(?>(?:[A-Za-z0-9_.-]*?{_KV_WORDS_CORE}[A-Za-z0-9_.-]*+))"
+_KV_UQ_SN_PAT = rf"(?>(?:[A-Za-z0-9_./-]{{0,48}}?{_KV_SN_CORE}[A-Za-z0-9_.-]{{0,48}}+))"
+_KV_KEY_PAT = rf"(?>(?:[A-Za-z0-9_./-]*?(?:{_KV_WORDS_CORE}|{_KV_SHORT_CORE})[A-Za-z0-9_.-]*+))"
 _KV_PREFIX_RE = re.compile(
-    rf"""(?:(?P<kq>\\?"|')(?:{_KV_SN_Q_PAT}(?P=kq)\s*[:=#]\s*"""
-    rf"""|{_KV_Q_KEY_PAT}(?P=kq)\s*[:=]\s*)"""
-    rf"""|(?<![A-Za-z0-9_-])(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"""
-    rf"""(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*"""
-    rf"""|{_KV_KEY_PAT}(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*))""",
+    rf"""(?:(?P<kq>\\?"|')(?:{_KV_SN_Q_PAT}(?P=kq)\s*[:=#]\s*|{_KV_Q_KEY_PAT}(?P=kq)\s*[:=]\s*)"""
+    rf"""|(?:(?<![A-Za-z0-9_-])|{_JSON_ESC_LB})(?:{_KV_UQ_SN_PAT}(?!["']|\\")"""
+    rf"""[ \t\u00a0]*[:=#][ \t\u00a0]*|{_KV_KEY_PAT}(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*))""",
     re.IGNORECASE,
 )
 _UQ_VAL_RE = re.compile(r"""[^\s,;)"'&}]+""")
@@ -222,23 +241,6 @@ _UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re
 
 _HOST_ENV_VARS: tuple[str, ...] = ("COMPUTERNAME", "HOSTNAME", "USERDOMAIN")
 _USER_ENV_VARS: tuple[str, ...] = ("USERNAME", "USER")
-_ACTIVE_ENV_SKIP: frozenset[str] = frozenset({
-    "user", "port", "host", "root", "test", "admin", "local", "system", "windows", "localhost",
-    "workgroup", "default", "mock", "audio", "game", "home", "sony", "bridge", "dualsense", "dev",
-    "app", "win", "usb", "hid", "web", "api", "run", "log", "tmp", "bin", "src", "sys", "net",
-    "tcp", "udp", "mac", "cpu", "gpu", "ram", "led", "mic", "pad", "ps5", "ds5", "dsx", "mod",
-    "exe", "dll", "inf", "com", "org", "all", "any", "one", "two", "new", "old", "set", "get",
-    "put", "add", "end", "top", "key", "off", "out", "err",
-})
-_AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
-    "will", "may", "can", "mark", "bill", "pat", "art", "max", "grant", "grace", "hope", "joy",
-    "rob", "ray", "don", "kit", "van", "wade", "ward", "chase", "clay", "dale", "dean", "drew",
-    "ford", "gene", "gray", "grey", "jack", "jade", "june", "lane", "link", "long", "miles",
-    "nick", "page", "reed", "rich", "rose", "ruby", "rush", "sage", "shaw", "west", "wood",
-    "amber", "angel", "april", "august", "brook", "cliff", "dawn", "faith", "frank", "hazel",
-    "holly", "iris", "ivory", "lance", "lily", "mason", "mercy", "olive", "pearl", "penny",
-    "robin", "roman", "sandy", "stone", "storm", "sunny", "victor", "violet", "winter",
-})
 _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "serial", "token", "secret", "api_key", "apikey", "password", "passwd", "private_key",
@@ -388,7 +390,11 @@ def _scan_prefix_value(
 
 
 def _scrub_prefix_values(
-    text: str, prefix_re: re.Pattern[str], *, quoted_only: bool = False
+    text: str,
+    prefix_re: re.Pattern[str],
+    *,
+    quoted_only: bool = False,
+    key_filter: Callable[[str], bool] | None = None,
 ) -> str:
     out: list[str] = []
     cursor, n = 0, len(text)
@@ -398,6 +404,10 @@ def _scrub_prefix_values(
             out.append(text[cursor:])
             break
         val_start = m.end()
+        if key_filter is not None and not key_filter(m.group("mqk") or m.group("muk") or ""):
+            out.append(text[cursor:val_start])
+            cursor = val_start
+            continue
         kq = m.group("kq") if "kq" in prefix_re.groupindex else None
         crossed_nl = "\n" in text[m.start() : val_start]
         scanned = _scan_prefix_value(text, val_start, quoted_only, kq=kq, crossed_nl=crossed_nl)
@@ -473,10 +483,20 @@ def _advance_quote_state(
     return in_q, open_delim, q_pos
 
 
+_EDQ_RAW_HDR_CLOSE_RE = re.compile(r'[ \t]*(?:,[ \t]*\\"|[}\]][ \t]*")')
+
+
 def _scan_raw_header_end(text: str, start: int, in_q: str | None) -> int:
     i, n = start, len(text)
     while i < n and text[i] not in ("\r", "\n"):
         if in_q is not None and text[i] == "\\":
+            if (
+                in_q == '"'
+                and i + 1 < n
+                and text[i + 1] == '"'
+                and _EDQ_RAW_HDR_CLOSE_RE.match(text, i + 2) is not None
+            ):
+                break
             i = min(n, i + 2)
             continue
         if in_q is not None and text[i] == in_q:
@@ -691,6 +711,8 @@ def _scrub_paths_and_hw(cleaned: str) -> str:
 
 
 def _scrub_compact_mac_repl(match: re.Match[str]) -> str:
+    if not _is_mac_key(match.group("mqk") or match.group("muk") or ""):
+        return match.group(0)
     kq = match.group("kq")
     if kq:
         vq = match.group("vq")
@@ -711,7 +733,9 @@ def _scrub_secrets_and_net(cleaned: str) -> str:
         cleaned = _scrub_prefix_values(cleaned, _KV_PREFIX_RE, quoted_only=False)
         if "mac" in cleaned.lower():
             if any(ch in cleaned for ch in "{[("):
-                cleaned = _scrub_prefix_values(cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=True)
+                cleaned = _scrub_prefix_values(
+                    cleaned, _MAC_CONTAINER_PREFIX_RE, quoted_only=True, key_filter=_is_mac_key
+                )
             cleaned = _COMPACT_MAC_RE.sub(_scrub_compact_mac_repl, cleaned)
     if ":" in cleaned:
         if "[" in cleaned:
@@ -762,6 +786,11 @@ def _policy_key_and_leaf(key: str) -> tuple[str, str]:
     return lower, unified.rsplit("/", 1)[-1].strip("_")
 
 
+_SENSITIVE_SHORT_TOK_RE = re.compile(
+    r"(?:^|[_/\\])(?:s/n|s_n|sn|pwd)(?:[0-9]{0,3})(?:$|[_/\\])"
+)
+
+
 @functools.lru_cache(maxsize=512)
 def _is_sensitive_key(key: str | None) -> bool:
     if key is None:
@@ -770,14 +799,17 @@ def _is_sensitive_key(key: str | None) -> bool:
     return (
         lower in _SENSITIVE_EXACT_KEYS
         or leaf in _SENSITIVE_EXACT_KEYS
+        or _SENSITIVE_SHORT_TOK_RE.search(lower) is not None
         or any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
     )
 
 
-_MAC_TOKEN_RE = re.compile(
-    r"^(?:[a-z0-9]*(?:(?<!h)|(?<=[tcsw]h)))?mac(?:s|[0-9]{1,3}|addr(?:ess)?)?$"
+_NON_MAC_PHRASE_RE = re.compile(
+    r"(?:^|(?<=_))(?:mac_?os[0-9]{0,3}|i_?macs?[0-9]{0,2}|mac_?book(?:s|_?pro|_?air)?)(?=_|$)"
 )
-_MAC_OS_RE = re.compile(r"(?:^|(?<=_))mac_os(?=_|$)")
+_MAC_TOKEN_RE = re.compile(
+    r"^(?:[a-z0-9]*(?:(?<!h)|(?<=[tcsw]h)))?mac(?:s|addr(?:ess(?:es)?|s)?)?[0-9]{0,3}$"
+)
 _KEY_TOKEN_SPLIT_RE = re.compile(r"[_/\\]+")
 
 
@@ -792,7 +824,7 @@ def _is_mac_key(key: str | None) -> bool:
     if key is None:
         return False
     lower, _ = _policy_key_and_leaf(key)
-    cleaned = _MAC_OS_RE.sub("_", lower)
+    cleaned = _NON_MAC_PHRASE_RE.sub("_", lower)
     return any(
         tok not in _NON_MAC_WORDS and _MAC_TOKEN_RE.match(tok) is not None
         for tok in _KEY_TOKEN_SPLIT_RE.split(cleaned)

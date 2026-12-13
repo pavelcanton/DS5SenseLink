@@ -53,18 +53,23 @@ _WIN_PATH_RE = re.compile(
     r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
 _URL_HOST_START_RE = re.compile(r"(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])")
+_JSON_WS_ESC = r"(?:[nrtfb]|u00(?:[01][0-9A-Fa-f]|20|[Aa]0)|u202[89])"
 _URL_OR_Q_CAND_RE = re.compile(
     r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]{0,20}://)"
     r"|^(?P<rel0>/[\w.~/%+:\x01-]+)\?(?=[\w.%~+\[\]\x01-])"
-    r"|(?<=[\s'\"(\[=:\x01])(?P<rel>/[\w.~/%+:\x01-]+)\?(?=[\w.%~+\[\]\x01-])"
+    r"|(?:(?<=[\s'\"(\[=:\x01«])|(?<=\\[nrtfb]))(?P<rel>/[\w.~/%+:\x01-]+)\?(?=[\w.%~+\[\]\x01-])"
     r"|(?P<bq1>\?[\w.%~+\[\]\x01-]+=)"
     r"|^(?P<bq0>\?(?=[\w.%~+\[\]\x01-]))"
-    r"|(?<=[\s'\"(\[/=:\x01])(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
+    r"|(?:(?<=[\s'\"(\[/=:\x01«])|(?<=\\[nrtfb]))(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _BARE_URL_END_RE = re.compile(r"[^\s<>]*")
-_DQ_URL_END_RE = re.compile(r'(?>\\[^\s\r\n]|[^\s"<>\\])*+')
+_DQ_URL_END_RE = re.compile(rf'(?>\\(?!{_JSON_WS_ESC})[^\s\r\n]|[^\s"<>\\])*+')
 _SQ_URL_END_RE = re.compile(r"(?:\\[^\r\n]|[^\s'<>\\]|'(?=[^\s,;!?)}\]>.:'\"]))*")
-_EDQ_URL_END_RE = re.compile(r'(?>\\\\\\\\|\\\\\\"|\\\\(?!\\")|\\[^\s\\"\r\n]|[^\s"<>\\])*+')
+_EDQ_URL_END_RE = re.compile(
+    rf'(?>\\\\\\\\|\\\\\\"|\\\\(?!\\"|(?:{_JSON_WS_ESC}))'
+    rf'|\\(?!{_JSON_WS_ESC})[^\s\\"\r\n]|[^\s"<>\\])*+'
+)
+_DOUBLE_JSON_OPEN_RE = re.compile(r'[ \t]*(?:\{[ \t]*\\"|\[[ \t]*(?:\\"|\{|\[))')
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {
@@ -417,50 +422,65 @@ def _unbalanced_closer_cut(run: str, ch: str, excess: int) -> int:
     return sum(map(len, run.split(ch, keep)[:keep])) + keep
 
 
-def _trim_unbalanced_url_closers(rest: str, *, sq_wrapped: bool = False) -> tuple[str, str]:
-    open_p, close_p = rest.count("("), rest.count(")")
-    open_b, close_b = rest.count("["), rest.count("]")
+def _has_punct_closer_prev(
+    rest: str, end: int, cp: int, cb: int, cg: int, sq_w: bool, edq_w: bool
+) -> bool:
+    prev = rest[end - 2]
+    return (
+        (prev == ")" and cp > 0)
+        or (prev == "]" and cb > 0)
+        or (prev == "»" and cg > 0)
+        or (sq_w and prev == "'")
+        or (edq_w and end >= 3 and rest[end - 3 : end - 1] == '\\"')
+    )
+
+
+def _trim_unbalanced_url_closers(
+    rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False
+) -> tuple[str, str]:
+    cp, cb, cg = rest.count(")") - rest.count("("), rest.count("]") - rest.count("["), (
+        rest.count("»") - rest.count("«")
+    )
     suf: list[str] = []
     end = len(rest)
     while end > 0:
         ch = rest[end - 1]
-        if (ch == ")" and close_p > open_p) or (ch == "]" and close_b > open_b):
+        if (ch == ")" and cp > 0) or (ch == "]" and cb > 0):
             run = rest[_trailing_closer_start(rest, end) : end]
-            cut = max(
-                _unbalanced_closer_cut(run, ")", close_p - open_p),
-                _unbalanced_closer_cut(run, "]", close_b - open_b),
-            )
+            cut = max(_unbalanced_closer_cut(run, ")", cp), _unbalanced_closer_cut(run, "]", cb))
             stripped = run[cut:]
             if not stripped:
                 break
-            close_p -= stripped.count(")")
-            close_b -= stripped.count("]")
+            cp, cb = cp - stripped.count(")"), cb - stripped.count("]")
             suf.append(stripped)
             end -= len(stripped)
             continue
-        if sq_wrapped and ch == "'":
-            sq_wrapped = False
+        if (ch == "»" and cg > 0) or (sq_wrapped and ch == "'"):
+            cg, sq_wrapped = (cg - 1, sq_wrapped) if ch == "»" else (cg, False)
             suf.append(ch)
             end -= 1
             continue
-        if ch in ".,;:!" and end >= 2:
-            prev = rest[end - 2]
-            if (
-                (prev == ")" and close_p > open_p)
-                or (prev == "]" and close_b > open_b)
-                or (sq_wrapped and prev == "'")
-            ):
-                suf.append(ch)
-                end -= 1
-                continue
+        if edq_wrapped and end >= 2 and rest[end - 2 : end] == '\\"':
+            edq_wrapped = False
+            suf.append('\\"')
+            end -= 2
+            continue
+        if ch in ".,;:!?" and end >= 2 and _has_punct_closer_prev(
+            rest, end, cp, cb, cg, sq_wrapped, edq_wrapped
+        ):
+            suf.append(ch)
+            end -= 1
+            continue
         break
     return rest[:end], "".join(reversed(suf))
 
 
 def _scrub_clean_single_url(
-    scheme_prefix: str, clean_rest: str, *, sq_wrapped: bool = False
+    scheme_prefix: str, clean_rest: str, *, sq_wrapped: bool = False, edq_wrapped: bool = False
 ) -> str:
-    rest, suffix = _trim_unbalanced_url_closers(clean_rest, sq_wrapped=sq_wrapped)
+    rest, suffix = _trim_unbalanced_url_closers(
+        clean_rest, sq_wrapped=sq_wrapped, edq_wrapped=edq_wrapped
+    )
     rest = rest.split("#", 1)[0].split("?", 1)[0]
     authority, sep, path_part = rest.partition("/")
     if "&" in path_part and "=" in path_part.split("&", 1)[1]:
@@ -479,15 +499,17 @@ _SQ_CLOSE_NEXT = " \t\r\n,;!?)}]>.:'\""
 def _step_dq_ctx(text: str, i: int, bs: int, q_ctx: str | None) -> str | None:
     if bs % 2 == 0:
         if q_ctx is None:
-            return '"'
+            return '"{' if _DOUBLE_JSON_OPEN_RE.match(text, i + 1) is not None else '"'
         if q_ctx == "'":
             return '\'"' if (i == 0 or text[i - 1] in _Q_OPEN_PREV) else "'"
         return "'" if q_ctx == '\'"' else None
-    if q_ctx == '"':
+    if q_ctx == '"{':
         open_ok = i - bs == 0 or text[i - bs - 1] in _Q_OPEN_PREV
-        return '\\"' if (bs % 4 == 1 and open_ok) else '"'
+        return '"{edq' if (bs % 4 == 1 and open_ok) else '"{'
+    if q_ctx == '"{edq':
+        return '"{' if bs % 4 == 1 else '"{edq'
     if q_ctx == '\\"':
-        return '"' if bs % 4 == 1 else '\\"'
+        return None if bs % 4 == 1 else '\\"'
     if q_ctx is None and bs == 1:
         return '\\"'
     return q_ctx
@@ -498,7 +520,7 @@ def _step_url_q_ctx(text: str, i: int, bs: int, q_ctx: str | None) -> str | None
         return _step_dq_ctx(text, i, bs, q_ctx)
     if q_ctx is None and bs == 0 and (i == 0 or text[i - 1] in _Q_OPEN_PREV):
         return "'"
-    if q_ctx in ("'", '\'"') and bs % 2 == 0 and (
+    if q_ctx == "'" and bs % 2 == 0 and (
         i + 1 >= len(text) or text[i + 1] in _SQ_CLOSE_NEXT
     ):
         return None
@@ -525,11 +547,14 @@ def _advance_url_q_ctx(text: str, start: int, end: int, q_ctx: str | None) -> st
 
 
 def _scan_url_span_end(text: str, start: int, q_ctx: str | None) -> int:
-    pat = (
-        _DQ_URL_END_RE if q_ctx in ('"', '\'"')
-        else (_SQ_URL_END_RE if q_ctx == "'"
-              else (_EDQ_URL_END_RE if q_ctx == '\\"' else _BARE_URL_END_RE))
-    )
+    if q_ctx in ('"', '"{', '\'"'):
+        pat = _DQ_URL_END_RE
+    elif q_ctx == "'":
+        pat = _SQ_URL_END_RE
+    elif q_ctx in ('\\"', '"{edq'):
+        pat = _EDQ_URL_END_RE
+    else:
+        pat = _BARE_URL_END_RE
     m = pat.match(text, start)
     return start if m is None else m.end()
 
@@ -546,6 +571,11 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
             break
         q_ctx = _advance_url_q_ctx(text, cursor, m.start(), q_ctx)
         sq_w = q_ctx != "'" and m.start() > 0 and text[m.start() - 1] == "'"
+        edq_w = (
+            q_ctx == '"'
+            and m.start() >= 2
+            and text[m.start() - 2 : m.start()] == '\\"'
+        )
         scheme = m.group("scheme")
         if scheme is not None:
             if not include_schemes or _URL_HOST_START_RE.match(text, m.end()) is None:
@@ -554,12 +584,18 @@ def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -
                 continue
             end = _scan_url_span_end(text, m.end(), q_ctx)
             out.append(text[cursor : m.start()])
-            out.append(_scrub_clean_single_url(scheme, text[m.end() : end], sq_wrapped=sq_w))
+            out.append(
+                _scrub_clean_single_url(
+                    scheme, text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w
+                )
+            )
             cursor = end
             continue
         end = _scan_url_span_end(text, m.end(), q_ctx)
         rel = m.group("rel0") or m.group("rel") or ""
-        _, suf = _trim_unbalanced_url_closers(text[m.end() : end], sq_wrapped=sq_w)
+        _, suf = _trim_unbalanced_url_closers(
+            text[m.end() : end], sq_wrapped=sq_w, edq_wrapped=edq_w
+        )
         out.append(text[cursor : m.start()])
         out.append(rel + suf)
         cursor = end
