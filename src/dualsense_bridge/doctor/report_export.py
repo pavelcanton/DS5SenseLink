@@ -44,8 +44,8 @@ _SENSITIVE_META_TOKENS: tuple[str, ...] = (
     "password", "passwd", "secret", "token", "serial", "apikey", "api_key",
     "private_key", "privatekey", "authorization", "credential", "cookie",
     "username", "user_name", "hostname", "host_name", "endpoint_id",
-    "endpointid", "instance_id", "instanceid", "mac_addr", "macaddr", "_mac",
-    "mac_", "install_dir", "target_dir", "staged_path", "backup_dir",
+    "endpointid", "instance_id", "instanceid", "mac_addr", "macaddr",
+    "install_dir", "target_dir", "staged_path", "backup_dir",
     "device_path", "hid_path",
 )
 

@@ -57,7 +57,7 @@ _KV_KEY_WORD = (
 )
 _PROSE_COLON_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
 _MAC_KV_WORD = (
-    r"(?>(?:[A-Za-z0-9_-]*?(?<![Hh])(?<!tar)(?<!su)mac"
+    r"(?>(?:[A-Za-z0-9_-]*?(?:(?<![Hh])|(?<=[A-Za-z][Hh]))(?<!tar)(?<!su)mac"
     r"(?:[ \t\u00a0_-]?addr(?:ess)?)?(?:[0-9]{1,3})?"
     r"(?:[_-][A-Za-z0-9_-]++|(?-i:[A-Z][A-Za-z0-9_-]*+))?))"
 )
@@ -74,7 +74,8 @@ _CUT_SECRET_START_RE = re.compile(
 )
 _CUT_URL_HEADER_BREAK_RE = re.compile(
     rf"^[{{(\[]?(?:Bearer[ \t\u00a0]"
-    rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?[ \t\u00a0]*[:=]"
+    rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)"
+    r"(?:[\"']|\\\")?[ \t\u00a0]*[:=][ \t\u00a0]?"
     rf"|(?:[\"']|\\\")?{_ANY_KV_KEY}(?:[\"']|\\\")?[ \t\u00a0]*[:=#]"
     r"(?:[ \t\u00a0]|[\"']|\\\"|[{(\[]))",
     re.IGNORECASE,
@@ -381,11 +382,13 @@ def _compute_break_lookahead(
 
 
 def _extract_rel_url_state(text: str) -> tuple[bool, bool]:
-    pre_q = text.split("?", 1)[0]
-    delim = max((pre_q.rfind(ch) for ch in "'\"([=:"), default=-1)
-    cand = text[delim + 1 :] if delim != -1 else text
-    if cand.startswith(("/", "?")):
-        return True, "?" in cand
+    q_pos = text.find("?")
+    limit = len(text) if q_pos == -1 else q_pos
+    for idx in range(limit):
+        if text[idx] == "/" and (idx == 0 or text[idx - 1] in "'\"([=:\x01"):
+            return True, q_pos != -1
+    if q_pos != -1 and (q_pos == 0 or text[q_pos - 1] in "'\"([=:\x01"):
+        return True, True
     return False, False
 
 

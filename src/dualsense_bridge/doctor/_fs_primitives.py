@@ -52,23 +52,22 @@ _WIN_PATH_RE = re.compile(
     r"(?:(?![A-Za-z]:[\\/]| (?:and )?(?:https?://|\\\\|//|(?i:\\Device\\)|\\\?\?\\))"
     r"(?:[^\r\n'\":|<>?*]|'(?=[A-Za-z0-9_])))*"
 )
-_URL_SECRET_RE = re.compile(
-    r"(?:(?<=\")(?P<s1>[A-Za-z][A-Za-z0-9+.-]{0,20}://)"
-    r"(?P<b1>(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])[^\s\"<>]*)"
-    r"|(?<!\")(?P<s2>[A-Za-z][A-Za-z0-9+.-]{0,20}://)"
-    r"(?P<b2>(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])[^\s<>]*))"
+_URL_OR_REL_START_RE = re.compile(
+    r"(?:[A-Za-z][A-Za-z0-9+.-]{0,20}://|/[A-Za-z0-9_.~/%+:\x01-]+\?|\?[A-Za-z0-9_.%~+\[\]\x01-])"
 )
-_BARE_QUERY_RE = re.compile(
-    r"(?:(?<=\")\?[A-Za-z0-9_.%~+\[\]\x01-][^\s\"<>]*"
-    r"|(?<=')\?[A-Za-z0-9_.%~+\[\]\x01-][^\s'<>]*"
-    r"|(?<!['\"])(?:\?[A-Za-z0-9_.%~+\[\]\x01-]+=[^\s<>]*"
-    r"|(?<=[\s/=:])\?[A-Za-z0-9_.%~+\[\]\x01-][^\s<>]*))"
+_URL_HOST_START_RE = re.compile(r"(?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])")
+_URL_OR_Q_CAND_RE = re.compile(
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]{0,20}://)"
+    r"|^(?P<rel0>/[A-Za-z0-9_.~/%+:\x01-]+)\?(?=[A-Za-z0-9_.%~+\[\]\x01-])"
+    r"|(?<=[\s'\"(=:\x01])(?P<rel>/[A-Za-z0-9_.~/%+:\x01-]+)\?(?=[A-Za-z0-9_.%~+\[\]\x01-])"
+    r"|(?P<bq1>\?[A-Za-z0-9_.%~+\[\]\x01-]+=)"
+    r"|^(?P<bq0>\?(?=[A-Za-z0-9_.%~+\[\]\x01-]))"
+    r"|(?<=[\s'\"/=:\x01])(?P<bq2>\?(?=[A-Za-z0-9_.%~+\[\]\x01-]))"
 )
-_REL_PATH_QUERY_RE = re.compile(
-    r"(?:(?<=\")(?P<p1>/[A-Za-z0-9_.~/%+\x01-]+)\?[A-Za-z0-9_.%~+\[\]\x01-][^\s\"<>]*"
-    r"|(?<=')(?P<p2>/[A-Za-z0-9_.~/%+\x01-]+)\?[A-Za-z0-9_.%~+\[\]\x01-][^\s'<>]*"
-    r"|(?P<p3>(?:^|[\s(=:])/[A-Za-z0-9_.~/%+\x01-]+)\?[A-Za-z0-9_.%~+\[\]\x01-][^\s<>]*)"
-)
+_BARE_URL_END_RE = re.compile(r"[^\s<>]*")
+_DQ_URL_END_RE = re.compile(r'(?:\\[^\r\n]|[^\s"<>\\])*')
+_SQ_URL_END_RE = re.compile(r"(?:\\[^\r\n]|[^\s'<>\\]|'(?=[^\s,;!?)}\]>.:'\"]))*")
+_EDQ_URL_END_RE = re.compile(r'(?:\\\\\\"|\\\\(?!\\?")|\\[^"\r\n]|[^\s"<>\\])*')
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {
@@ -476,24 +475,86 @@ def _scrub_clean_single_url(
     return f"{scheme_prefix}{authority}{sep}{path_part}{suffix}"
 
 
-def _scrub_single_url_match(match: re.Match[str]) -> str:
-    if match.group("s1") is not None:
-        return _scrub_clean_single_url(match.group("s1"), match.group("b1"))
-    sq_wrapped = match.start() > 0 and match.string[match.start() - 1] == "'"
-    body = match.group("b2")
-    dq_trail = ""
-    if body.endswith('"') and body.count('"') % 2 == 1:
-        body, dq_trail = body[:-1], '"'
-    return _scrub_clean_single_url(match.group("s2"), body, sq_wrapped=sq_wrapped) + dq_trail
+def _step_url_q_ctx(text: str, i: int, bs: int, q_ctx: str | None) -> str | None:
+    ch = text[i]
+    if ch == '"':
+        if q_ctx is None:
+            return '"' if bs == 0 else ('\\"' if bs == 1 else None)
+        if q_ctx == '"':
+            if bs == 0:
+                return None
+            if bs == 1 and _URL_OR_REL_START_RE.match(text, i + 1) is not None:
+                return '\\"'
+            return '"'
+        return None if bs == 0 else ('"' if bs == 1 else '\\"')
+    if q_ctx is None and bs == 0 and (i == 0 or text[i - 1] in " \t\r\n,;=([:{\x01"):
+        return "'"
+    if q_ctx == "'" and bs % 2 == 0 and (
+        i + 1 >= len(text) or text[i + 1] in " \t\r\n,;!?)}]>.:'\""
+    ):
+        return None
+    return q_ctx
 
 
-def _strip_rel_and_bare_queries(text: str) -> str:
-    if "?" not in text:
-        return text
-    out = _REL_PATH_QUERY_RE.sub(
-        lambda m: m.group("p1") or m.group("p2") or m.group("p3") or "", text
+def _advance_url_q_ctx(text: str, start: int, end: int, q_ctx: str | None) -> str | None:
+    chunk = text[start:end]
+    if q_ctx is None and '"' not in chunk and "'" not in chunk:
+        return None
+    bs = 0
+    for i in range(start, end):
+        ch = text[i]
+        if ch in ("\r", "\n"):
+            q_ctx, bs = None, 0
+        elif ch == "\\":
+            bs += 1
+        elif ch in ('"', "'"):
+            q_ctx = _step_url_q_ctx(text, i, bs, q_ctx)
+            bs = 0
+        else:
+            bs = 0
+    return q_ctx
+
+
+def _scan_url_span_end(text: str, start: int, q_ctx: str | None) -> int:
+    pat = (
+        _DQ_URL_END_RE if q_ctx == '"'
+        else (_SQ_URL_END_RE if q_ctx == "'"
+              else (_EDQ_URL_END_RE if q_ctx == '\\"' else _BARE_URL_END_RE))
     )
-    return _BARE_QUERY_RE.sub("", out)
+    m = pat.match(text, start)
+    return start if m is None else m.end()
+
+
+def _scrub_urls_and_queries_linear(text: str, *, include_schemes: bool = True) -> str:
+    if (not include_schemes or "://" not in text) and "?" not in text:
+        return text
+    out: list[str] = []
+    cursor, q_ctx, n = 0, None, len(text)
+    while cursor < n:
+        m = _URL_OR_Q_CAND_RE.search(text, cursor)
+        if m is None:
+            out.append(text[cursor:])
+            break
+        q_ctx = _advance_url_q_ctx(text, cursor, m.start(), q_ctx)
+        scheme = m.group("scheme")
+        if scheme is not None:
+            if not include_schemes or _URL_HOST_START_RE.match(text, m.end()) is None:
+                out.append(text[cursor : m.end()])
+                cursor = m.end()
+                continue
+            end = _scan_url_span_end(text, m.end(), q_ctx)
+            out.append(text[cursor : m.start()])
+            sq_w = q_ctx is None and m.start() > 0 and text[m.start() - 1] == "'"
+            out.append(_scrub_clean_single_url(scheme, text[m.end() : end], sq_wrapped=sq_w))
+            cursor = end
+            continue
+        end = _scan_url_span_end(text, m.end(), q_ctx)
+        rel = m.group("rel0") or m.group("rel") or ""
+        _, suf = _trim_unbalanced_url_closers(text[m.end() : end]) if q_ctx is None else ("", "")
+        out.append(text[cursor : m.start()])
+        out.append(rel + suf)
+        cursor = end
+    return "".join(out)
 
 
 def _compile_pct_variant_pattern(encoded: str) -> re.Pattern[str]:
@@ -548,13 +609,12 @@ def scrub_url_secrets(
 ) -> str:
     """Scrub URL userinfo, query/fragment tokens, explicit secrets & local PII/paths."""
     marked = prepare_url_obf_text(text)
-    scrubbed = _URL_SECRET_RE.sub(_scrub_single_url_match, marked) if "://" in marked else marked
-    scrubbed = _strip_rel_and_bare_queries(scrubbed)
+    scrubbed = _scrub_urls_and_queries_linear(marked, include_schemes=True)
     scrubbed = _strip_ansi_and_ctrl(scrubbed, url_mode=False)
-    scrubbed = _strip_rel_and_bare_queries(scrubbed)
+    scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
     for pat in _collect_secret_patterns(extra_secrets):
         scrubbed = pat.sub("<redacted>", scrubbed)
-    scrubbed = _strip_rel_and_bare_queries(scrubbed)
+    scrubbed = _scrub_urls_and_queries_linear(scrubbed, include_schemes=False)
     return scrub_windows_paths(scrubbed, max_len=max_len)
 
 

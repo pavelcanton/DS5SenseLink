@@ -28,6 +28,7 @@ else:
 from dualsense_bridge import __version__
 from dualsense_bridge.doctor._fs_primitives import (
     _has_symlink_or_junction_ancestor,
+    _make_writable,
     _parse_finite_json_float,
     _reject_json_constant,
     _reject_unsafe_win32_path,
@@ -167,6 +168,7 @@ def _atomic_write_safe_text(dest: pathlib.Path, content: str) -> None:
             os.fsync(fh.fileno())
         if _has_reparse_ancestor(dest) or is_symlink_or_reparse_point(dest):
             raise ValueError(f"Refusing symlink or junction file: {dest.name!r}")
+        _make_writable(dest)
         _replace_with_retry(tmp, dest)
     except BaseException:
         with contextlib.suppress(OSError):
