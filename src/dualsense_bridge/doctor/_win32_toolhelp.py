@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
+import os
 import pathlib
+import re
 import sys
 from ctypes import wintypes
 from typing import Any
@@ -101,11 +103,62 @@ def iter_toolhelp_processes(
             close_fn(snap)
 
 
+_CLI_ARG_START_RE = re.compile(
+    r"\s+(?:--?[A-Za-z0-9?]|/[A-Za-z0-9?]|[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\/]|\\\\)"
+)
+_UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re.IGNORECASE)
+
+
+def _extract_unquoted_exe(text: str) -> str:
+    if not (stripped := text.strip()):
+        return ""
+    arg_m = _CLI_ARG_START_RE.search(stripped)
+    if not (head := stripped[: arg_m.start()].strip() if arg_m is not None else stripped):
+        return ""
+    if (ext_m := _UNQUOTED_EXE_RE.match(head)) is not None:
+        return ext_m.group(1).strip()
+    if (sep_idx := max(head.rfind("\\"), head.rfind("/"))) < 0:
+        return head.split(None, 1)[0]
+    tail = head[sep_idx + 1 :].strip()
+    return (head[: sep_idx + 1] + (tail.split(None, 1)[0] if tail else "")).strip()
+
+
+def _normalize_service_exe_prefix(exe: str) -> str:
+    lo, env = exe.lower(), os.environ.get
+    sr = (env("SYSTEMROOT", "").strip() or env("WINDIR", "").strip() or r"C:\Windows").rstrip("\\/")
+    wd = (env("WINDIR", "").strip() or sr).rstrip("\\/")
+    if lo.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
+        return "\\\\" + exe[8:]
+    if lo.startswith(("\\\\?\\", "\\??\\")):
+        return exe[4:]
+    for pref, base in (
+        (("\\systemroot\\", "\\systemroot/"), sr), (("%systemroot%\\", "%systemroot%/"), sr),
+        (("%windir%\\", "%windir%/"), wd),
+    ):
+        if lo.startswith(pref):
+            return f"{base}\\" + exe[len(pref[0]) :]
+    return f"{sr}\\" + exe if lo.startswith(("system32\\", "system32/")) else exe
+
+
+def extract_service_executable(image_path: str) -> str:
+    """Extract only the service executable path, stripping CLI args and normalizing NT prefixes."""
+    if not (raw := image_path.strip()):
+        return ""
+    if raw.startswith('"'):
+        if (end_q := raw.find('"', 1)) == 1:
+            return ""
+        exe = raw[1:end_q].strip() if end_q > 1 else _extract_unquoted_exe(raw[1:])
+    else:
+        exe = _extract_unquoted_exe(raw)
+    return _normalize_service_exe_prefix(exe) if exe else ""
+
+
 __all__ = [
     "INVALID_HANDLE_VALUE",
     "MAX_TOOLHELP_ENTRIES",
     "TH32CS_SNAPPROCESS",
     "ProcessEntry32W",
+    "extract_service_executable",
     "get_toolhelp_kernel32",
     "iter_toolhelp_processes",
 ]

@@ -17,11 +17,15 @@ from ._scrub_obf import (
     _CTRL_SPACE_RE,
     _ESCAPE_OR_ZW_RE,
     _OBF_STRIP_RE,
+    _scan_yaml_indented_cont,
+    _skip_ws,
     find_line_edq_close,
     find_line_quote_close,
     is_chained_rhs_value,
     is_quote_opener,
-    scan_esq_val,
+    scan_yaml_block,
+    scan_yaml_list,
+    skip_yaml_lead_lines,
 )
 from ._scrub_values import (
     _ML_LOG_ONLY_RE,
@@ -64,21 +68,38 @@ _MAC_TOKEN_RE = re.compile(
     r"^(?:[a-z0-9]*(?:(?<!h)|(?<=[tcsw]h)))?mac(?:s|addr(?:ess(?:es)?|s)?)?[0-9]{0,3}$"
 )
 _KEY_TOKEN_SPLIT_RE = re.compile(r"[_/\\]+")
-_UQ_VAL_RE = re.compile(r"""(?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]|\\(?!"))++""")
-_UQ_NEXT_CRED_RE = re.compile(
-    r"""[ \t]+(?!(?:\d{4}-\d{2}-\d{2}|\d{2}:\d{2}|HTTP/\d|\d+(?:ms|s)\b"""
-    r"""|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)\b|[A-Za-z_][\w.-]{0,32}[ \t]*[:=#]))"""
-    r"""((?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]|\\(?!"))++)"""
+_UQ_VAL_RE = re.compile(
+    r"""(?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]"""
+    r"""|\\["'](?=[A-Za-z0-9_])|\\(?!["'])|'(?=[A-Za-z0-9_]))++"""
 )
+_UQ_NEXT_CRED_RE = re.compile(
+    r"""[ \t]+(?!\[|<|v?\d+(?:\.\d+)+(?=$|[\s,;)\]}])|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}"""
+    r"""|HTTP/\d|\d+(?:ms|s)\b|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)\b"""
+    r"""|[A-Za-z_][\w.-]{0,32}[ \t]*[:=#])"""
+    r"""((?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]"""
+    r"""|\\["'](?=[A-Za-z0-9_])|\\(?!["'])|'(?=[A-Za-z0-9_]))++)"""
+)
+_UQ_SCHEME_PREFIXES = frozenset({
+    "bearer", "basic", "token", "digest", "apikey", "oauth", "hmac", "aws4", "ntlm",
+    "negotiate", "bad", "expired", "invalid", "revoked", "rejected", "error", "failed",
+    "old", "new", "live", "raw",
+})
+_UQ_SAFE_AFTER = frozenset({
+    "format", "token", "key", "password", "secret", "signature", "value", "auth", "header",
+    "error", "status", "failed", "ok", "true", "false", "null", "none", "and", "or", "for",
+    "with", "from", "into", "in", "on", "at", "to", "not", "by", "of", "is", "was", "are",
+    "retrying", "done", "ready", "suffix",
+})
+_YAML_BENIGN_CHILD_KEYS = frozenset({
+    "host", "port", "url", "status", "enabled", "disabled", "mode", "type", "name",
+    "region", "env", "timeout", "retries", "version", "provider", "source", "issuer", "scope",
+})
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
 _QUOTED_NEXT_KEY_FOLLOW_RE = re.compile(r"[ \t\u00a0]*:[ \t\u00a0]*(?=\S)")
 _QUOTED_NL_KEY_FOLLOW_RE = re.compile(r"[ \t\u00a0]*[:=][ \t\u00a0]*")
 _CHAINED_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_./ -]{0,48}$")
-_YAML_CHILD_KV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,32}:(?:[ \t\r\n]|$)")
-_YAML_BLOCK_SCALAR_RE = re.compile(
-    r"[|>](?:[+-](?P<ind1>[1-9])?|(?P<ind2>[1-9])[+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"
-)
+_YAML_CHILD_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]{0,32}):(?:[ \t\r\n]|$)")
 
 
 @functools.lru_cache(maxsize=512)
@@ -559,10 +580,14 @@ def _scrub_mac_json_val(val: Any, mask_mac: Callable[[str], str], ctx: _JsonCtx)
     mv = val if val.strip().lower() in _JSON_SAFE_VALS else mask_mac(val)
     if not ctx[5]:
         return mv
-    mv_n, v_n = mv.lower().replace("-", ":"), val.lower().replace("-", ":")
-    return "<redacted>" if any(
-        (t := s.strip().lower().replace("-", ":")) and t in mv_n and t in v_n for s in ctx[5]
-    ) else ctx[0](mv)
+    v_n = val.lower().replace("-", ":")
+    v_hex = v_n.replace(":", "")
+    for s in ctx[5]:
+        if (t := s.strip().lower().replace("-", ":")) and (
+            t in v_n or (len(tc := t.replace(":", "")) >= 6 and tc in v_hex)
+        ):
+            return "<redacted>"
+    return ctx[0](mv)
 
 
 def _scrub_secret_json_val(val: Any) -> Any:
@@ -745,7 +770,9 @@ def _scan_plain_from(text: str, start: int) -> tuple[int | None, dict[int, int],
     return cmap.get(start), cmap, n, True
 
 
-def _scan_edq_from(text: str, start: int) -> tuple[int | None, dict[int, int], int, bool]:
+def _scan_edq_from(
+    text: str, start: int, q: str = '"'
+) -> tuple[int | None, dict[int, int], int, bool]:
     cmap: dict[int, int] = {}
     st: _StackState = ([], {"}": 0, "]": 0, ")": 0}, {"}": 0, "]": 0, ")": 0})
     n, i, bs, line_no, lim, no_edq = len(text), start, 0, 0, _next_line_limit(text, start), -1
@@ -758,12 +785,12 @@ def _scan_edq_from(text: str, start: int) -> tuple[int | None, dict[int, int], i
         if ch == "\\":
             bs, i = bs + 1, i + 1
             continue
-        if ch == '"':
+        if ch == q:
             cur_bs, bs = bs, 0
             if cur_bs == 0:
                 return None, cmap, i, False
             if cur_bs % 4 == 1 and no_edq != line_no:
-                if (close_j := find_line_edq_close(text, i, lim)) != -1:
+                if (close_j := find_line_edq_close(text, i, lim, q)) != -1:
                     i = close_j + 1
                     continue
                 no_edq = line_no
@@ -781,10 +808,14 @@ def _scan_edq_from(text: str, start: int) -> tuple[int | None, dict[int, int], i
 
 
 def scan_balanced_container(
-    text: str, start: int, *, escaped_dq: bool, close_cache: list[Any] | None = None
+    text: str, start: int, *, escaped_dq: bool = False, esc_q: str = "",
+    close_cache: list[Any] | None = None,
 ) -> tuple[int, bool]:
-    """Scan balanced container literals ({}, [], ()) in strictly O(N) with zero fail-open."""
-    idx = int(escaped_dq)
+    """Scan balanced container literals ({}, [], ()) in O(N) for plain, \\\", and \\'."""
+    eq = esc_q or ('"' if escaped_dq else "")
+    idx = 0 if not eq else (1 if eq == '"' else 2)
+    if close_cache is not None and len(close_cache) <= idx:
+        close_cache.extend([None] * (idx + 1 - len(close_cache)))
     if close_cache is not None and close_cache[idx] is not None:
         c_start, c_end, cmap = close_cache[idx]
         if c_start <= start < c_end:
@@ -792,79 +823,19 @@ def scan_balanced_container(
                 min(c_end, _next_line_limit(text, start)), False
             )
     ep, cmap, stop_at, reached_eof = (
-        _scan_edq_from(text, start) if escaped_dq else _scan_plain_from(text, start)
+        _scan_edq_from(text, start, eq) if eq else _scan_plain_from(text, start)
     )
     if ep is not None:
         return ep, True
     eol = _next_line_limit(text, start)
-    if close_cache is not None and (reached_eof or (escaped_dq and stop_at > eol)):
+    if close_cache is not None and (reached_eof or (bool(eq) and stop_at > eol)):
         close_cache[idx] = (start, stop_at, cmap)
     return min(stop_at, eol), False
 
 
-def _skip_ws(text: str, pos: int, lim: int) -> int:
-    while pos < lim and text[pos] in " \t":
-        pos += 1
-    return pos
-
-
-def _next_yaml_list_item(text: str, eol: int, min_ind: int) -> int:
-    n, scan_p, skipped = len(text), eol + 1, 0
-    while scan_p < n and skipped <= 3:
-        nxt_i = _skip_ws(text, scan_p, n)
-        nxt_eol = _next_line_limit(text, nxt_i)
-        if nxt_i == nxt_eol or (nxt_i < n and text[nxt_i] in "\r#"):
-            scan_p, skipped = nxt_eol + 1, skipped + 1
-            continue
-        return nxt_i if nxt_i - scan_p >= min_ind and text.startswith(("- ", "-\t"), nxt_i) else -1
-    return -1
-
-
-def scan_yaml_list(
-    text: str, val_start: int, nl_i: int, min_ind: int
-) -> tuple[int, str, str, str] | None:
-    """Scan one or more YAML list items (- val) under a secret/MAC/header key."""
-    n, pos, first_v, last_end = len(text), nl_i, -1, -1
-    while pos < n:
-        v = _skip_ws(text, pos + 2, n)
-        if v >= n or text[v] in "*#\r\n" or _ML_LOG_ONLY_RE.match(text, v):
-            break
-        if first_v == -1:
-            if _NEXT_HDR_LINE_RE.match(text, v) or _YAML_CHILD_KV_RE.match(text, v):
-                return None
-            first_v = v
-        eol = _next_line_limit(text, v)
-        last_end = eol - int(eol > v and text[eol - 1] == "\r")
-        if eol >= n or (pos := _next_yaml_list_item(text, eol, min_ind)) == -1:
-            break
-    fv, le = first_v, last_end
-    return None if fv == -1 else (le, text[fv:le], text[val_start:fv], "")
-
-
-def scan_yaml_block(text: str, val_start: int) -> tuple[int, str, str, str] | None:
-    """Scan bounded YAML literal/folded block scalar (| / >) honoring explicit indent."""
-    if (m := _YAML_BLOCK_SCALAR_RE.match(text, val_start)) is None:
-        return None
-    ind_s = m.group("ind1") or m.group("ind2")
-    ls = text.rfind("\n", 0, val_start) + 1
-    min_ind = (_skip_ws(text, ls, val_start) - ls + int(ind_s)) if ind_s else 0
-    lim, pos, first_v, last_end, blanks = min(len(text), m.end() + 8192), m.end(), -1, -1, 0
-    while pos < lim:
-        i = _skip_ws(text, pos, lim)
-        eol = _next_line_limit(text, i)
-        line_end = eol - int(eol > i and text[eol - 1] == "\r")
-        if i == line_end:
-            if first_v == -1 and (blanks := blanks + 1) > 2:
-                break
-            pos = eol + 1
-            continue
-        ind = i - pos
-        if ind == 0 or (min_ind and ind < min_ind) or _ML_LOG_ONLY_RE.match(text, i):
-            break
-        first_v, min_ind = (i if first_v == -1 else first_v), (ind if min_ind == 0 else min_ind)
-        last_end, pos = min(line_end, lim), eol + 1
-    fv, le = first_v, last_end
-    return None if fv == -1 else (le, text[fv:le], text[val_start:fv], "")
+def scan_esq_val(text: str, start: int) -> tuple[int, str, str, str]:
+    """Scan escaped-single-quoted literal (\\'...\\', \\'\\'\\', PEM) via unified scanner."""
+    return scan_edq_val(text, start, "'")
 
 
 def _is_chained_next_key(
@@ -891,23 +862,24 @@ def _is_chained_next_key(
 def _scan_next_line_val(
     text: str, val_start: int, quoted_only: bool, kq: str | None, close_cache: list[Any] | None
 ) -> tuple[int, str, str, str] | None:
-    indent_s = val_start + (2 if text.startswith("\r\n", val_start) else 1)
-    nl_i = _skip_ws(text, indent_s, len(text))
-    if nl_i >= len(text) or text[nl_i] in "\r\n":
+    if (lead := skip_yaml_lead_lines(text, val_start)) is None:
         return None
+    indent_s, nl_i = lead
+    eq = kq[1] if kq in ('\\"', "\\'") else ""
     if text[nl_i] in "{[(":
-        ep, _ = scan_balanced_container(
-            text, nl_i, escaped_dq=(kq == '\\"'), close_cache=close_cache
-        )
+        ep, _ = scan_balanced_container(text, nl_i, esc_q=eq, close_cache=close_cache)
         return ep, text[nl_i:ep], text[val_start:nl_i], ""
     if not quoted_only and text.startswith(("- ", "-\t"), nl_i):
         return scan_yaml_list(text, val_start, nl_i, nl_i - indent_s)
-    if (
-        quoted_only or nl_i == indent_s or text[nl_i] == "#"
-        or _NEXT_HDR_LINE_RE.match(text, nl_i) or _ML_LOG_ONLY_RE.match(text, nl_i)
-        or _YAML_CHILD_KV_RE.match(text, nl_i)
-    ):
+    pls = text.rfind("\n", 0, val_start) + 1
+    p_ind = _skip_ws(text, pls, val_start) - pls
+    if quoted_only or nl_i - indent_s <= p_ind or _ML_LOG_ONLY_RE.match(text, nl_i):
         return None
+    if (cm := _YAML_CHILD_KV_RE.match(text, nl_i)) is not None:
+        if cm.group(1).lower() in _YAML_BENIGN_CHILD_KEYS:
+            return None
+        end_p, _ = _scan_yaml_indented_cont(text, _next_line_limit(text, nl_i), p_ind)
+        return end_p, text[nl_i:end_p], text[val_start:nl_i], ""
     sub = scan_prefix_value(text, nl_i, False, kq=kq, crossed_nl=False, close_cache=close_cache)
     return (sub[0], sub[1], text[val_start:nl_i] + sub[2], sub[3]) if sub is not None else None
 
@@ -933,12 +905,18 @@ def _scan_uq_val(
         (kq is None and not _JSON_NUM_RE.match(raw)) or _NEXT_HDR_LINE_RE.match(text, val_start)
     )):
         return None
-    if raw.isalpha() and len(raw) <= 12 and raw.lower() not in _JSON_SAFE_PRIMS and (
-        nm := _UQ_NEXT_CRED_RE.match(text, end_pos)
-    ) is not None and not (
-        (nt := nm.group(1)).isalpha() and (nt.islower() or nt.isupper() or nt.istitle())
-    ) and ":" not in nt and ("=" not in nt or nt.endswith("=")):
-        raw, end_pos = text[val_start : nm.end()], nm.end()
+    low_r = raw.lower()
+    if low_r == "bearer" and text.startswith(" [REDACTED]", end_pos):
+        end_pos += 11
+        return end_pos, text[val_start:end_pos], "", ""
+    if low_r in _UQ_SCHEME_PREFIXES and (nm := _UQ_NEXT_CRED_RE.match(text, end_pos)) is not None:
+        nt = nm.group(1)
+        is_plain = nt.isalpha() and (nt.islower() or nt.isupper() or nt.istitle())
+        ok_nt = (not is_plain) or (
+            kq is not None and len(nt) >= 8 and nt.lower() not in _UQ_SAFE_AFTER
+        )
+        if ok_nt and ":" not in nt and ("=" not in nt or nt.endswith("=")):
+            raw, end_pos = text[val_start : nm.end()], nm.end()
     return end_pos, raw, *(
         (kq, kq) if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ("", "")
     )
@@ -962,12 +940,11 @@ def scan_prefix_value(
     if val_start < n and text[val_start] in _WRAP_VAL_CLOSE:
         return scan_wrapped_val(text, val_start)
     if val_start < n and text[val_start] in "{[(" and (kq is not None or not crossed_nl):
-        ep, closed = scan_balanced_container(
-            text, val_start, escaped_dq=(kq == '\\"'), close_cache=close_cache
-        )
+        eq = kq[1] if kq in ('\\"', "\\'") else ""
+        ep, closed = scan_balanced_container(text, val_start, esc_q=eq, close_cache=close_cache)
         wrap = kq if (
             closed and kq is not None
-            and (kq == "'" or (kq in ('"', '\\"') and text[val_start] in "{["))
+            and (kq in ("'", "\\'") or (kq in ('"', '\\"') and text[val_start] in "{["))
         ) else ""
         return ep, text[val_start:ep], wrap, wrap
     if not quoted_only and val_start < n and text[val_start] in "|>" and (
@@ -978,7 +955,9 @@ def scan_prefix_value(
         ls = text.rfind("\n", 0, val_start) + 1
         if _skip_ws(text, ls, val_start) == val_start:
             return scan_yaml_list(text, val_start, val_start, val_start - ls)
-    if val_start < n and text[val_start] in "\r\n":
+    if val_start < n and (
+        text[val_start] in "\r\n" or (not quoted_only and text[val_start] == "#")
+    ):
         return _scan_next_line_val(text, val_start, quoted_only, kq, close_cache)
     return None if quoted_only else _scan_uq_val(text, val_start, kq, crossed_nl)
 

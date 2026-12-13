@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import os
 import re
+
+from ._scrub_values import _ML_LOG_ONLY_RE
+from ._win32_toolhelp import extract_service_executable
 
 _IPV6_BODY = r"(?:[0-9A-Fa-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})"
 _ANSI_ESC_PAT = (
@@ -144,11 +146,8 @@ def _is_valid_ipv6_str(cand: str) -> bool:
         return False
 
 
-def _right_unc_slash_glued(
-    s: str, c: int, prev_ch: str, right: str, min_left: int = 0
-) -> bool:
-    m = _CUT_UNC_SLASH_RE.match(right)
-    if m is None:
+def _right_unc_slash_glued(s: str, c: int, prev_ch: str, right: str, min_left: int = 0) -> bool:
+    if (m := _CUT_UNC_SLASH_RE.match(right)) is None:
         return False
     if prev_ch != ":":
         return True
@@ -161,8 +160,7 @@ def _right_unc_slash_glued(
 
 
 def _right_ipv4_glued(s: str, c: int, right: str, min_left: int = 0) -> bool:
-    m = _CUT_IPV4_START_RE.match(right)
-    if m is None:
+    if (m := _CUT_IPV4_START_RE.match(right)) is None:
         return False
     try:
         ipaddress.IPv4Address(m.group(1))
@@ -171,19 +169,14 @@ def _right_ipv4_glued(s: str, c: int, right: str, min_left: int = 0) -> bool:
     j = c - 1
     while j >= min_left and s[j].isdigit() and (c - j) <= 4:
         j -= 1
-    left_digs = s[j + 1 : c]
-    before = s[j] if j >= min_left else ""
+    left_digs, before = s[j + 1 : c], (s[j] if j >= min_left else "")
     return (
-        not left_digs
-        or before.isalpha()
-        or before in ("_", ".")
+        not left_digs or before.isalpha() or before in ("_", ".")
         or int(left_digs + m.group(3)) > 255
     )
 
 
-def _right_scheme_glued(
-    s: str, c: int, prev_ch: str, right: str, min_left: int = 0
-) -> bool:
+def _right_scheme_glued(s: str, c: int, prev_ch: str, right: str, min_left: int = 0) -> bool:
     sm = _CUT_ANY_SCHEME_RE.match(right)
     if sm is None or not (prev_ch.isalnum() or prev_ch in ("+", ".", "-")):
         return False
@@ -194,9 +187,7 @@ def _right_scheme_glued(
     return (c - 1 - j) + len(sm.group(1)) > 21 or not first_ch.isalpha()
 
 
-def _right_ipv6_glued(
-    s: str, c: int, prev_ch: str, right: str, min_left: int = 0
-) -> bool:
+def _right_ipv6_glued(s: str, c: int, prev_ch: str, right: str, min_left: int = 0) -> bool:
     v6m = _CUT_IPV6_START_RE.match(right)
     if v6m is None or not _is_valid_ipv6_str(v6m.group(1)):
         return False
@@ -207,32 +198,23 @@ def _right_ipv6_glued(
 
 
 def _cut_needs_right_space(
-    s: str,
-    c: int,
-    prev_ch: str,
-    active_lows: tuple[str, ...],
-    *,
-    cut_set: frozenset[int] = frozenset(),
-    min_left: int = 0,
+    s: str, c: int, prev_ch: str, active_lows: tuple[str, ...],
+    *, cut_set: frozenset[int] = frozenset(), min_left: int = 0,
 ) -> bool:
     if not (prev_ch.isalnum() or prev_ch in ("_", "-", ".", ":", "~")):
         return False
     right = s[c : c + 64]
     if (c + 6) in cut_set and right[:6].lower() == "bearer":
         return True
-    if not right.isalnum():
-        if _CUT_PATH_START_RE.match(right) or _CUT_SECRET_START_RE.match(right):
-            return True
-        if _right_unc_slash_glued(s, c, prev_ch, right, min_left) or _right_ipv4_glued(
-            s, c, right, min_left
-        ):
-            return True
-        if prev_ch not in (":", "-") and _CUT_MAC_START_RE.match(right):
-            return True
-        if _right_scheme_glued(s, c, prev_ch, right, min_left) or _right_ipv6_glued(
-            s, c, prev_ch, right, min_left
-        ):
-            return True
+    if not right.isalnum() and (
+        _CUT_PATH_START_RE.match(right) or _CUT_SECRET_START_RE.match(right)
+        or _right_unc_slash_glued(s, c, prev_ch, right, min_left)
+        or _right_ipv4_glued(s, c, right, min_left)
+        or (prev_ch not in (":", "-") and _CUT_MAC_START_RE.match(right))
+        or _right_scheme_glued(s, c, prev_ch, right, min_left)
+        or _right_ipv6_glued(s, c, prev_ch, right, min_left)
+    ):
+        return True
     return bool(active_lows and any(right.lower().startswith(tok) for tok in active_lows))
 
 
@@ -289,13 +271,9 @@ def _left_ipv6_glued(
 
 
 def _left_email_glued(s: str, c: int, left: str, next_ch: str) -> bool:
-    if not (next_ch.isalnum() and "@" in left):
+    if not (next_ch.isalnum() and "@" in left) or (em := _CUT_EMAIL_END_RE.search(left)) is None:
         return False
-    em = _CUT_EMAIL_END_RE.search(left)
-    if em is None:
-        return False
-    wm = _RIGHT_WORD_RE.match(s[c : c + 24])
-    w = wm.group(0) if wm is not None else ""
+    w = wm.group(0) if (wm := _RIGHT_WORD_RE.match(s[c : c + 24])) is not None else ""
     return any(ch.isdigit() for ch in w) or (len(em.group(1)) >= 3 and len(w) >= 2)
 
 
@@ -307,19 +285,17 @@ def _cut_needs_left_space(
         return True
     if not (next_ch.isalnum() or next_ch in ("_", ".", "-", ":")):
         return False
-    if not left.isalnum():
-        if _left_ipv4_glued(s, c, left, next_ch):
-            return True
-        if _CUT_MAC_END_RE.search(left) and (
-            next_ch.isalnum() or (next_ch == "." and c + 1 < len(s) and s[c + 1] in _HEX_CHARS)
-        ):
-            return True
-        if _left_ipv6_glued(s, c, left, next_ch, min_left):
-            return True
-        if next_ch == "-" and _CUT_GH_TOK_END_RE.search(left):
-            return True
-        if _left_email_glued(s, c, left, next_ch):
-            return True
+    if not left.isalnum() and (
+        _left_ipv4_glued(s, c, left, next_ch)
+        or (
+            _CUT_MAC_END_RE.search(left)
+            and (next_ch.isalnum() or (next_ch == "." and s[c + 1 : c + 2] in _HEX_CHARS))
+        )
+        or _left_ipv6_glued(s, c, left, next_ch, min_left)
+        or (next_ch == "-" and _CUT_GH_TOK_END_RE.search(left))
+        or _left_email_glued(s, c, left, next_ch)
+    ):
+        return True
     return bool(
         next_ch.isalnum() and active_lows and any(left.lower().endswith(t) for t in active_lows)
     )
@@ -404,15 +380,13 @@ def _hdr_eq_val_has_space(text: str, m: re.Match[str], matched: str) -> bool:
 def _is_url_hdr_break(
     text: str, pos: int, prev_ch: str, *, no_stop_until: list[int] | None = None
 ) -> bool:
-    m = _CUT_URL_HEADER_BREAK_RE.match(text, pos)
-    if m is None:
+    if (m := _CUT_URL_HEADER_BREAK_RE.match(text, pos)) is None:
         return False
     if prev_ch not in ("?", "&", "=", "#"):
         return True
     matched = m.group(0)
     if (
-        ":" in matched
-        or matched[0] in ("{", "(", "[", '"', "'", "\\")
+        ":" in matched or matched[0] in "{([\"'\\"
         or any(ch in matched for ch in (" ", "\t", "\u00a0"))
     ):
         return True
@@ -420,8 +394,7 @@ def _is_url_hdr_break(
         return False
     res = _hdr_eq_val_has_space(text, m, matched)
     if not res and no_stop_until is not None:
-        eol = text.find("\n", pos)
-        end = len(text) if eol == -1 else eol
+        end = len(text) if (eol := text.find("\n", pos)) == -1 else eol
         if _URL_STOP_RE.search(text, pos, end) is None:
             no_stop_until[0] = end
     return res
@@ -432,19 +405,16 @@ def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
         return True
     if seg_with_ws.isalnum():
         return False
-    if _URL_SCHEME_START_RE.match(tok) or tok.startswith(("/Users/", "/home/", "/mnt/")):
+    if (
+        _URL_SCHEME_START_RE.match(tok) or tok.startswith(("/Users/", "/home/", "/mnt/"))
+        or _is_url_hdr_break(seg_with_ws, 0, prev_ch)
+    ):
         return True
-    if _is_url_hdr_break(seg_with_ws, 0, prev_ch):
-        return True
-    if prev_ch in ("?", "&", "=", "#"):
-        return False
-    return _CUT_SECRET_START_RE.match(seg_with_ws) is not None
+    return prev_ch not in "?&=#" and _CUT_SECRET_START_RE.match(seg_with_ws) is not None
 
 
 def _head_has_url_sig(head: str, flow_sig: bool) -> bool:
-    if any(ch in head for ch in "@#&"):
-        return True
-    return ("?" in head[:-1]) or (head.endswith("?") and flow_sig)
+    return any(c in head for c in "@#&") or ("?" in head[:-1]) or (head.endswith("?") and flow_sig)
 
 
 def _compute_break_lookahead(
@@ -452,36 +422,31 @@ def _compute_break_lookahead(
 ) -> tuple[list[bool], list[bool], list[bool], list[bool]]:
     m = len(kinds)
     has_at, has_sig, not_hdr, not_prose = [False] * m, [False] * m, [False] * m, [False] * m
-    next_at, next_sig, next_tok = False, False, ""
-    prev_chars = [""] * m
-    last_ch = ""
+    next_at, next_sig, next_tok, prev_chars, last_ch = False, False, "", [""] * m, ""
     for i in range(m):
-        if segs[i]:
-            last_ch = segs[i][-1]
+        last_ch = segs[i][-1] if segs[i] else last_ch
         prev_chars[i] = last_ch
     for i in range(m - 1, -1, -1):
         seg = segs[i + 1]
-        ws_m = _ASCII_WS_RE.search(seg)
+        ws_m, ui_m = _ASCII_WS_RE.search(seg), _USERINFO_STOP_RE.search(seg)
         head = seg if ws_m is None else seg[: ws_m.start()]
-        ui_m = _USERINFO_STOP_RE.search(seg)
         ui_head = seg if ui_m is None else seg[: ui_m.start()]
         flow_at, flow_sig = ui_m is None, ws_m is None
         cur_tok = (head[:64] + next_tok)[:64] if flow_sig else head[:64]
-        seg_ws = seg[:4096] if ws_m is not None else cur_tok
-        is_hdr = _is_url_break_header(cur_tok, seg_ws, prev_chars[i])
+        is_hdr = _is_url_break_header(
+            cur_tok, (seg[:4096] if ws_m is not None else cur_tok), prev_chars[i]
+        )
         not_hdr[i] = not is_hdr
         not_prose[i] = bool(head) and _PROSE_COLON_START_RE.match(seg[:40]) is None
         if is_hdr:
             cur_at, cur_sig = False, False
         else:
             cur_at = ("@" in ui_head) or (flow_at and next_at)
-            local_sig = _head_has_url_sig(head, flow_sig)
             starts_cont = bool(cur_tok) and (
-                cur_tok[0] in ("?", "#", "&", "=") or (cur_tok[0] == "/" and kinds[i] == 1)
+                cur_tok[0] in "?#&=" or (cur_tok[0] == "/" and kinds[i] == 1)
             )
-            cur_sig = local_sig or (flow_sig and next_sig) or starts_cont
-        has_at[i], has_sig[i] = cur_at, cur_sig
-        next_at, next_sig = cur_at, cur_sig
+            cur_sig = _head_has_url_sig(head, flow_sig) or (flow_sig and next_sig) or starts_cont
+        has_at[i], has_sig[i], next_at, next_sig = cur_at, cur_sig, cur_at, cur_sig
         next_tok = "" if (kinds[i] != 0) else cur_tok
     return has_at, has_sig, not_hdr, not_prose
 
@@ -531,17 +496,12 @@ def _update_url_state(
 
 
 def _tokenize_obf(text: str) -> tuple[list[str], list[int]]:
-    segs: list[str] = []
-    kinds: list[int] = []
-    cursor = 0
+    segs, kinds, cursor = [], [], 0
     for m in _OBF_STRIP_RE.finditer(text):
         segs.append(text[cursor : m.start()])
         span = m.group(0)
-        kinds.append(
-            2 if _LINE_BREAK_CTRL_RE.search(span) else (
-                1 if ("\x0b" in span or "\x0c" in span or "\r" in span) else 0
-            )
-        )
+        k = 2 if _LINE_BREAK_CTRL_RE.search(span) else int(any(c in span for c in "\x0b\x0c\r"))
+        kinds.append(k)
         cursor = m.end()
     segs.append(text[cursor:])
     return segs, kinds
@@ -560,7 +520,8 @@ def _collapse_obf_with_cuts(text: str, *, url_mode: bool = False) -> tuple[str, 
     has_at, has_sig, not_hdr, not_prose = _compute_break_lookahead(segs, kinds, url_mode=url_mode)
     chunks: list[str] = []
     cuts, col_len = [], 0
-    in_url, in_userinfo, in_rel_tok, in_qf, tail3, last_ch = False, False, False, False, "", ""
+    in_url = in_userinfo = in_rel_tok = in_qf = False
+    tail3 = last_ch = ""
     for i, k in enumerate(kinds):
         if (seg := segs[i]):
             chunks.append(seg)
@@ -592,15 +553,14 @@ def _tok_is_bearer_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
     j = tok_start - 1
     while j >= min_left and s[j] in (" ", "\t", "\u00a0"):
         j -= 1
-    return (
-        j >= min_left + 5 and _CUT_BEARER_END_RE.search(s[max(min_left, j - 6) : j + 1]) is not None
-    )
+    return j >= min_left + 5 and bool(_CUT_BEARER_END_RE.search(s[max(min_left, j - 6) : j + 1]))
 
 
 def _tok_is_spaced_kv_prefix(s: str, tok_start: int, min_left: int = 0) -> bool:
-    if tok_start <= min_left or s[tok_start - 1] not in (" ", "\t", "\u00a0"):
-        return False
-    if tok_start < len(s) and s[tok_start] in ('"', "'"):
+    if (
+        tok_start <= min_left or s[tok_start - 1] not in (" ", "\t", "\u00a0")
+        or (tok_start < len(s) and s[tok_start] in ('"', "'"))
+    ):
         return False
     return _ACTIVE_KV_BEFORE_VAL_RE.search(s[max(min_left, tok_start - 64) : tok_start]) is not None
 
@@ -610,8 +570,7 @@ def _compute_cut_userinfo_at_ahead(s: str, cuts: list[int]) -> list[bool]:
     for idx in range(len(cuts) - 1, -1, -1):
         c = cuts[idx]
         while scan >= c:
-            ch = s[scan]
-            if ch in (" ", "\t", "\r", "\n", "/", "?", "#"):
+            if (ch := s[scan]) in (" ", "\t", "\r", "\n", "/", "?", "#"):
                 seen_at = False
             elif ch == "@":
                 seen_at = True
@@ -625,8 +584,7 @@ def _is_kv_seg_start(s: str, seg_start: int, c: int, min_left: int = 0) -> bool:
     if not head.isalnum() and _ACTIVE_KV_TIGHT_RE.match(head) is not None:
         return True
     if seg_start > min_left and s[seg_start - 1] in (" ", "\t", "\u00a0"):
-        j = seg_start - 2
-        lim = max(min_left, seg_start - 16)
+        j, lim = seg_start - 2, max(min_left, seg_start - 16)
         while j >= lim and (s[j].isalnum() or s[j] in ("_", "-")):
             j -= 1
         wide = s[j + 1 : min(c, j + 97)]
@@ -726,8 +684,7 @@ def prepare_url_obf_text(text: str) -> str:
             continue
         right = collapsed[c : c + 64]
         is_breakout = not right.isalnum() and bool(
-            _KNOWN_SCHEME_PREFIX_RE.match(right)
-            or (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
+            _KNOWN_SCHEME_PREFIX_RE.match(right) or (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
             or _right_scheme_glued(collapsed, c, prev_ch, right, pos)
             or _is_url_hdr_break(collapsed, c, prev_ch, no_stop_until=no_stop)
             or _CUT_PATH_START_RE.match(right)
@@ -752,9 +709,8 @@ def strip_ansi_and_ctrl(
     if not cuts:
         return collapsed
     ui_at = _compute_cut_userinfo_at_ahead(collapsed, cuts) if "://" in collapsed else []
-    cut_set = frozenset(cuts)
+    cut_set, pos, scan_i, n_col = frozenset(cuts), 0, 0, len(collapsed)
     out: list[str] = []
-    pos, scan_i, n_col = 0, 0, len(collapsed)
     state: tuple[int, int, bool, bool, bool, bool] = (0, 0, False, False, False, False)
     for idx, c in enumerate(cuts):
         if c <= pos or c >= n_col:
@@ -776,56 +732,6 @@ def strip_ansi_and_ctrl(
     return collapsed if not out else "".join((*out, collapsed[pos:]))
 
 
-_CLI_ARG_START_RE = re.compile(
-    r"\s+(?:--?[A-Za-z0-9?]|/[A-Za-z0-9?]|[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\/]|\\\\)"
-)
-_UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re.IGNORECASE)
-
-
-def _extract_unquoted_exe(text: str) -> str:
-    if not (stripped := text.strip()):
-        return ""
-    arg_m = _CLI_ARG_START_RE.search(stripped)
-    if not (head := stripped[: arg_m.start()].strip() if arg_m is not None else stripped):
-        return ""
-    if (ext_m := _UNQUOTED_EXE_RE.match(head)) is not None:
-        return ext_m.group(1).strip()
-    if (sep_idx := max(head.rfind("\\"), head.rfind("/"))) < 0:
-        return head.split(None, 1)[0]
-    tail = head[sep_idx + 1 :].strip()
-    return (head[: sep_idx + 1] + (tail.split(None, 1)[0] if tail else "")).strip()
-
-
-def _normalize_service_exe_prefix(exe: str) -> str:
-    lo, env = exe.lower(), os.environ.get
-    sr = (env("SYSTEMROOT", "").strip() or env("WINDIR", "").strip() or r"C:\Windows").rstrip("\\/")
-    wd = (env("WINDIR", "").strip() or sr).rstrip("\\/")
-    if lo.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
-        return "\\\\" + exe[8:]
-    if lo.startswith(("\\\\?\\", "\\??\\")):
-        return exe[4:]
-    for pref, base in (
-        (("\\systemroot\\", "\\systemroot/"), sr), (("%systemroot%\\", "%systemroot%/"), sr),
-        (("%windir%\\", "%windir%/"), wd),
-    ):
-        if lo.startswith(pref):
-            return f"{base}\\" + exe[len(pref[0]) :]
-    return f"{sr}\\" + exe if lo.startswith(("system32\\", "system32/")) else exe
-
-
-def extract_service_executable(image_path: str) -> str:
-    """Extract only the service executable path, stripping CLI args and normalizing NT prefixes."""
-    if not (raw := image_path.strip()):
-        return ""
-    if raw.startswith('"'):
-        if (end_q := raw.find('"', 1)) == 1:
-            return ""
-        exe = raw[1:end_q].strip() if end_q > 1 else _extract_unquoted_exe(raw[1:])
-    else:
-        exe = _extract_unquoted_exe(raw)
-    return _normalize_service_exe_prefix(exe) if exe else ""
-
-
 _DIAG_ERR_CORE = (
     r"(?:invalid|expired|rejected|mismatch(?:ed)?|bad|revoked|missing|required|failed|denied"
     r"|unauthorized|forbidden|timeout|error(?:_detail)?|not[\s_-]+found"
@@ -834,12 +740,9 @@ _DIAG_ERR_CORE = (
 _DIAG_ERR_MOD = r"(?:format|token|key|password|secret|signature|value|auth|header|not|found)"
 _DIAG_ERR_PHRASE_RE = re.compile(
     rf"^(?:{_DIAG_ERR_CORE}|{_DIAG_ERR_MOD}[\s_-]+{_DIAG_ERR_CORE}"
-    rf"|{_DIAG_ERR_CORE}[\s_-]+{_DIAG_ERR_MOD})$",
-    re.IGNORECASE,
+    rf"|{_DIAG_ERR_CORE}[\s_-]+{_DIAG_ERR_MOD})$", re.IGNORECASE,
 )
-_DIAG_ERR_OBJ_KEYS: frozenset[str] = frozenset(
-    {"reason", "error", "message", "detail", "status", "code"}
-)
+_DIAG_ERR_OBJ_KEYS = frozenset({"reason", "error", "message", "detail", "status", "code"})
 _DIAG_RHS_Q_RE = re.compile(
     r"""^(?:[bBrRuUfF]{1,2})?(?P<q>\\["']|["'])([^"'\r\n]{1,64})(?P=q)"""
     r"""(?=[ \t]*(?:[,;)\]}]|$|[\r\n]))"""
@@ -854,8 +757,7 @@ _QHDR_OPEN, _QHDR_CLOSE = {"{": 0, "[": 1, "(": 2}, {"}": 0, "]": 1, ")": 2}
 def _is_diag_err_obj(raw: str) -> bool:
     if len(raw) > 512 or not raw.startswith("{"):
         return False
-    end_b = len(raw) if raw.endswith("}") else (raw.find("}") + 1)
-    if end_b <= 2:
+    if (end_b := len(raw) if raw.endswith("}") else (raw.find("}") + 1)) <= 2:
         return False
     try:
         obj = json.loads(raw[:end_b])
@@ -961,37 +863,136 @@ def find_line_quote_close(text: str, start: int, lim: int, q: str) -> int:
     return -1
 
 
-def find_line_edq_close(text: str, start: int, lim: int) -> int:
+def find_line_edq_close(text: str, start: int, lim: int, q: str = '"') -> int:
     bs = 0
     for j in range(start + 1, lim):
         if text[j] == "\\":
             bs += 1
             continue
-        if text[j] == '"' and (bs == 0 or bs % 4 == 1):
+        if text[j] == q and (bs == 0 or bs % 4 == 1):
             return -1 if bs == 0 else j
         bs = 0
     return -1
 
 
-def scan_esq_val(text: str, start: int) -> tuple[int, str, str, str]:
-    """Scan escaped-single-quoted string literal (\\'...\\') with mod-4 escape parity."""
-    i, n, bs = start + 2, len(text), 0
-    while i < n and text[i] not in "\r\n":
-        if text[i] == "\\":
-            bs, i = bs + 1, i + 1
+def skip_yaml_lead_lines(text: str, start: int) -> tuple[int, int] | None:
+    """Skip optional inline '# comment' and up to 3 blank/comment lines before YAML value."""
+    n, pos = len(text), start
+    if pos < n and text[pos] == "#":
+        if (nl := text.find("\n", pos)) == -1:
+            return None
+        pos = nl
+    if pos >= n or text[pos] not in "\r\n":
+        return None
+    pos += 2 if text.startswith("\r\n", pos) else 1
+    for _ in range(4):
+        if pos >= n:
+            return None
+        i = pos
+        while i < n and text[i] in " \t":
+            i += 1
+        eol = n if (nl := text.find("\n", i)) == -1 else nl
+        if i == eol or text[i] in "\r#":
+            pos = eol + 1
             continue
-        if text[i] == "'":
-            if bs % 2 == 0:
-                return i, text[start + 2 : i], "\\'", "\\'"
-            if bs % 4 == 1:
-                return i + 1, text[start + 2 : i - 1], "\\'", "\\'"
-        bs, i = 0, i + 1
-    return i, text[start + 2 : i], "\\'", ""
+        return pos, i
+    return None
+
+
+_YAML_BLOCK_SCALAR_RE = re.compile(
+    r"[|>](?:[+-](?P<ind1>[1-9])?|(?P<ind2>[1-9])[+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"
+)
+
+
+def _skip_ws(text: str, pos: int, lim: int) -> int:
+    while pos < lim and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
+def _line_lim(text: str, pos: int) -> int:
+    return len(text) if (lim := text.find("\n", pos)) == -1 else lim
+
+
+def _scan_yaml_indented_cont(text: str, eol: int, min_gt: int) -> tuple[int, int]:
+    n, last_end = len(text), eol - int(eol > 0 and text[eol - 1] == "\r")
+    while eol < n:
+        cs = eol + 1
+        ci, ceol = _skip_ws(text, cs, n), _line_lim(text, cs)
+        cend = ceol - int(ceol > ci and text[ceol - 1] == "\r")
+        if (
+            ci == cend or ci - cs <= min_gt or text.startswith(("- ", "-\t"), ci)
+            or _ML_LOG_ONLY_RE.match(text, ci)
+        ):
+            break
+        last_end, eol = cend, ceol
+    return last_end, eol
+
+
+def _next_yaml_list_item(text: str, eol: int, min_ind: int) -> int:
+    n, scan_p, skipped = len(text), eol + 1, 0
+    while scan_p < n and skipped <= 3:
+        nxt_i, nxt_eol = _skip_ws(text, scan_p, n), _line_lim(text, scan_p)
+        if nxt_i == nxt_eol or (nxt_i < n and text[nxt_i] in "\r#"):
+            scan_p, skipped = nxt_eol + 1, skipped + 1
+            continue
+        return nxt_i if nxt_i - scan_p >= min_ind and text.startswith(("- ", "-\t"), nxt_i) else -1
+    return -1
+
+
+def scan_yaml_list(
+    text: str, val_start: int, nl_i: int, min_ind: int
+) -> tuple[int, str, str, str] | None:
+    """Scan YAML list items (- val, - |, wrapped continuations, list-of-maps)."""
+    n, pos, first_v, last_end = len(text), nl_i, -1, -1
+    while pos < n:
+        v = _skip_ws(text, pos + 2, n)
+        if v >= n or text[v] in "*#\r\n" or _ML_LOG_ONLY_RE.match(text, v):
+            break
+        first_v = v if first_v == -1 else first_v
+        item_ind = pos - (text.rfind("\n", 0, pos) + 1)
+        if text[v] in "|>" and (blk := scan_yaml_block(text, v)) is not None:
+            last_end, eol = blk[0], _line_lim(text, blk[0])
+        else:
+            last_end, eol = _scan_yaml_indented_cont(text, _line_lim(text, v), item_ind)
+        if eol >= n or (pos := _next_yaml_list_item(text, eol, min_ind)) == -1:
+            break
+    if first_v == -1:
+        return None
+    return last_end, text[first_v:last_end], text[val_start:first_v], ""
+
+
+def scan_yaml_block(text: str, val_start: int) -> tuple[int, str, str, str] | None:
+    """Scan bounded YAML literal/folded block scalar (| / >) honoring explicit indent."""
+    if (m := _YAML_BLOCK_SCALAR_RE.match(text, val_start)) is None:
+        return None
+    ind_s = m.group("ind1") or m.group("ind2")
+    ls = text.rfind("\n", 0, val_start) + 1
+    min_ind = (_skip_ws(text, ls, val_start) - ls + int(ind_s)) if ind_s else 0
+    lim, pos, first_v, last_end, blanks = min(len(text), m.end() + 8192), m.end(), -1, -1, 0
+    while pos < lim:
+        i = _skip_ws(text, pos, lim)
+        eol = _line_lim(text, i)
+        line_end = eol - int(eol > i and text[eol - 1] == "\r")
+        if i == line_end:
+            if first_v == -1 and (blanks := blanks + 1) > 2:
+                break
+            pos = eol + 1
+            continue
+        ind = i - pos
+        if ind == 0 or (min_ind and ind < min_ind) or _ML_LOG_ONLY_RE.match(text, i):
+            break
+        first_v, min_ind = (i if first_v == -1 else first_v), (ind if min_ind == 0 else min_ind)
+        last_end, pos = min(line_end, lim), eol + 1
+    if first_v == -1:
+        return None
+    return last_end, text[first_v:last_end], text[val_start:first_v], ""
 
 
 __all__ = [
     "_ANSI_ESC_RE", "_CTRL_SPACE_RE", "_ESCAPE_OR_ZW_RE", "_IPV6_BODY", "_OBF_STRIP_RE",
-    "extract_service_executable", "find_line_edq_close", "find_line_quote_close",
-    "is_chained_rhs_value", "is_quote_opener", "prepare_url_obf_text",
-    "scan_balanced_qhdr_end", "scan_esq_val", "strip_ansi_and_ctrl",
+    "_scan_yaml_indented_cont", "_skip_ws", "extract_service_executable",
+    "find_line_edq_close", "find_line_quote_close", "is_chained_rhs_value",
+    "is_quote_opener", "prepare_url_obf_text", "scan_balanced_qhdr_end",
+    "scan_yaml_block", "scan_yaml_list", "skip_yaml_lead_lines", "strip_ansi_and_ctrl",
 ]

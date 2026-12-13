@@ -31,11 +31,13 @@ _ML_LOG_ONLY_RE = re.compile(
 _ML_SAME_Q_KEY_RES: dict[tuple[str, bool], re.Pattern[str]] = {
     ('"', True): re.compile(r'[ \t]*\\"(?:[^"\r\n\\]++|\\\\[^\r\n]|\\(?!"))++\\"[ \t]*[:=]'),
     ('"', False): re.compile(r'[ \t]*"(?:[^"\r\n\\]++|\\[^\r\n])++"[ \t]*[:=]'),
+    ("'", True): re.compile(r"[ \t]*\\'(?:[^'\r\n\\]++|\\\\[^\r\n]|\\(?!'))++\\'[ \t]*[:=]"),
     ("'", False): re.compile(r"[ \t]*'(?:[^'\r\n\\]++|\\[^\r\n])++'[ \t]*[:=]"),
 }
 _ML_SAME_Q_KV_RES: dict[tuple[str, bool], re.Pattern[str]] = {
     ('"', True): re.compile(r'[ \t]*\w[\w.-]{0,64}[ \t]*[:=][ \t]*\\"'),
     ('"', False): re.compile(r'[ \t]*\w[\w.-]{0,64}[ \t]*[:=][ \t]*"'),
+    ("'", True): re.compile(r"[ \t]*\w[\w.-]{0,64}[ \t]*[:=][ \t]*\\'"),
     ("'", False): re.compile(r"[ \t]*\w[\w.-]{0,64}[ \t]*[:=][ \t]*'"),
 }
 _ML_UNQUOTED_KV_RE = re.compile(r"^\w[\w.-]{0,64}=[^=\s]")
@@ -62,44 +64,39 @@ def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int, q_tok: str) 
     return q_pos != -1 and text.find("\n", win_end, q_pos) == -1
 
 
-def scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
-    """Scan escaped-double-quoted JSON string values with trailing-backslash recovery."""
-    if text.startswith('\\"\\"\\"', start):
-        return _scan_triple_quoted_val(text, start, '\\"\\"\\"')
+def scan_edq_val(text: str, start: int, q: str = '"') -> tuple[int, str, str, str]:
+    """Scan escaped-quoted (\\\" or \\') values with triple-quote, PEM & mod-4 parity."""
+    tok = f"\\{q}"
+    if text.startswith(tok * 3, start):
+        return _scan_triple_quoted_val(text, start, tok * 3)
     i, n, bs, cand = start + 2, len(text), 0, -1
-    while i < n and text[i] not in ("\r", "\n"):
-        ch = text[i]
-        if ch == "\\":
-            bs += 1
-            i += 1
+    while i < n and text[i] not in "\r\n":
+        if text[i] == "\\":
+            bs, i = bs + 1, i + 1
             continue
-        if ch == '"':
+        if text[i] == q:
             if bs % 2 == 0:
-                return i, text[start + 2 : i], '\\"', '\\"'
+                return i, text[start + 2 : i], tok, tok
             if bs % 4 == 1:
-                if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1, '\\"'):
-                    return cand, text[start + 2 : max(start + 2, cand - 2)], '\\"', '\\"'
-                return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
+                if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1, tok):
+                    return cand, text[start + 2 : max(start + 2, cand - 2)], tok, tok
+                return i + 1, text[start + 2 : i - 1], tok, tok
             if bs % 4 == 3:
                 tail = text[i + 1 : i + 96]
-                if _EDQ_NEXT_JSON_RE.match(tail):
-                    return i + 1, text[start + 2 : i - 1], '\\"', '\\"'
-                if cand == -1 and (
-                    _KV_AFTER_ESC_RE.match(tail) or _EDQ_CLOSERS_EOL_RE.match(tail)
-                ):
+                if q == '"' and _EDQ_NEXT_JSON_RE.match(tail):
+                    return i + 1, text[start + 2 : i - 1], tok, tok
+                if cand == -1 and (_KV_AFTER_ESC_RE.match(tail) or _EDQ_CLOSERS_EOL_RE.match(tail)):
                     cand = i + 1
-        bs = 0
-        i += 1
-    if cand == -1 and i < n and text[i] in ("\r", "\n"):
-        ml_end = _scan_ml_val_end(text, start, i, '"', edq=True)
-        if ml_end != -1:
-            has_cl = ml_end >= start + 4 and text[ml_end - 2 : ml_end] == '\\"'
-            in_end = ml_end - 2 if has_cl else ml_end
-            return ml_end, text[start + 2 : in_end], '\\"', '\\"'
+        bs, i = 0, i + 1
+    if cand == -1 and i < n and text[i] in "\r\n" and (
+        ml_end := _scan_ml_val_end(text, start, i, q, edq=True)
+    ) != -1:
+        has_cl = ml_end >= start + 4 and text[ml_end - 2 : ml_end] == tok
+        return ml_end, text[start + 2 : (ml_end - 2 if has_cl else ml_end)], tok, tok
     use_cand = cand != -1 and bool(_EDQ_CLOSERS_EOL_RE.match(text, cand))
     end_pos = cand if use_cand else i
-    inner_end = max(start + 2, end_pos - 2) if use_cand else end_pos
-    return end_pos, text[start + 2 : inner_end], '\\"', '\\"'
+    in_end = max(start + 2, end_pos - 2) if use_cand else end_pos
+    return end_pos, text[start + 2 : in_end], tok, tok
 
 
 def _starts_pem_armor(text: str, start: int, nl_pos: int, *, edq: bool) -> bool:
@@ -130,7 +127,7 @@ def _scan_ml_line_quotes(
         if ch == "\\":
             bs, j = bs + 1, j + 1
             continue
-        if edq and ch == '"' and bs % 2 == 0 and bare_dq == -1:
+        if edq and ch == q and bs % 2 == 0 and bare_dq == -1:
             bare_dq = j
             break
         if ch == q and ((bs % 4 == 1) if edq else (bs % 2 == 0)):
@@ -899,7 +896,7 @@ def _scrub_quoted_key_pass(
     safe_vals: frozenset[str], safe_hdr_vals: frozenset[str],
 ) -> str:
     n, i, emitted, kq = len(text), 0, 0, (f"\\{q}" if edq else q)
-    close_cache: list[Any] = [None, None]
+    close_cache: list[Any] = [None, None, None]
     out: list[str] = []
     seps = [-2, -2, -2, -1, -1]
     while (i := _next_sep_jump(text, i, n, seps)) < n:
