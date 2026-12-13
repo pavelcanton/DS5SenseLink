@@ -75,7 +75,7 @@ def scan_edq_val(text: str, start: int, q: str = '"') -> tuple[int, str, str, st
             bs, i = bs + 1, i + 1
             continue
         if text[i] == q:
-            if bs % 2 == 0:
+            if bs % 2 == 0 and not (q == "'" and i + 1 < n and text[i + 1].isalnum()):
                 return i, text[start + 2 : i], tok, tok
             if bs % 4 == 1:
                 if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1, tok):
@@ -127,7 +127,10 @@ def _scan_ml_line_quotes(
         if ch == "\\":
             bs, j = bs + 1, j + 1
             continue
-        if edq and ch == q and bs % 2 == 0 and bare_dq == -1:
+        if (
+            edq and ch == q and bs % 2 == 0 and bare_dq == -1
+            and not (q == "'" and j + 1 < lim and text[j + 1].isalnum())
+        ):
             bare_dq = j
             break
         if ch == q and ((bs % 4 == 1) if edq else (bs % 2 == 0)):

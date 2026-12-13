@@ -13,28 +13,10 @@ from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 from urllib.parse import quote, quote_plus
 
-from ._scrub_obf import (
-    _CTRL_SPACE_RE,
-    _ESCAPE_OR_ZW_RE,
-    _OBF_STRIP_RE,
-    _scan_yaml_indented_cont,
-    _skip_ws,
-    find_line_edq_close,
-    find_line_quote_close,
-    is_chained_rhs_value,
-    is_quote_opener,
-    scan_yaml_block,
-    scan_yaml_list,
-    skip_yaml_lead_lines,
-)
-from ._scrub_values import (
-    _ML_LOG_ONLY_RE,
-    _WRAP_VAL_CLOSE,
-    match_py_str_prefix,
-    scan_edq_val,
-    scan_quoted_val,
-    scan_wrapped_val,
-)
+from . import _scrub_obf as _obf
+from . import _scrub_values as _sv
+
+scan_yaml_block, scan_yaml_list = _obf.scan_yaml_block, _obf.scan_yaml_list
 
 _JSON_STRUCT_MAX_DEPTH, _JSON_MAX_BYTES = 32, 524288
 _JSON_SAFE_VALS = frozenset({"", "n/a", "none", "<redacted>", "[redacted]", "redacted"})
@@ -70,20 +52,26 @@ _MAC_TOKEN_RE = re.compile(
 _KEY_TOKEN_SPLIT_RE = re.compile(r"[_/\\]+")
 _UQ_VAL_RE = re.compile(
     r"""(?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]"""
-    r"""|\\["'](?=[A-Za-z0-9_])|\\(?!["'])|'(?=[A-Za-z0-9_]))++"""
+    r"""|\\["'](?![\s,;)\]}]|$)|\\(?!["'])|'(?=[A-Za-z0-9_]))++"""
 )
 _UQ_NEXT_CRED_RE = re.compile(
-    r"""[ \t]+(?!\[|<|v?\d+(?:\.\d+)+(?=$|[\s,;)\]}])|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}"""
+    r"""[ \t]+(?!\[|<|\(|\{|v?\d+(?:\.\d+)+(?=$|[\s,;)\]}])|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}"""
     r"""|HTTP/\d|\d+(?:ms|s)\b|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)\b"""
     r"""|[A-Za-z_][\w.-]{0,32}[ \t]*[:=#])"""
     r"""((?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]"""
-    r"""|\\["'](?=[A-Za-z0-9_])|\\(?!["'])|'(?=[A-Za-z0-9_]))++)"""
+    r"""|\\["'](?![\s,;)\]}]|$)|\\(?!["'])|'(?=[A-Za-z0-9_]))++)"""
 )
-_UQ_SCHEME_PREFIXES = frozenset({
-    "bearer", "basic", "token", "digest", "apikey", "oauth", "hmac", "aws4", "ntlm",
-    "negotiate", "bad", "expired", "invalid", "revoked", "rejected", "error", "failed",
-    "old", "new", "live", "raw",
+_UQ_TERMINAL_STATUS = frozenset({
+    "ok", "none", "null", "empty", "missing", "unknown", "unset", "absent",
+    "disabled", "enabled", "ready", "done", "true", "false", "valid",
 })
+_UQ_AUTH_SCHEMES = frozenset({
+    "bearer", "basic", "token", "digest", "apikey", "oauth", "hmac", "aws4", "ntlm",
+    "negotiate", "jwt", "dpop", "bot", "prod", "dev", "primary", "old", "new", "live", "raw",
+    "bad", "expired", "invalid", "revoked", "rejected",
+})
+_MAC_SEP_TRANS = str.maketrans("", "", ":-. \t")
+_HEX_LOW = frozenset("0123456789abcdef")
 _UQ_SAFE_AFTER = frozenset({
     "format", "token", "key", "password", "secret", "signature", "value", "auth", "header",
     "error", "status", "failed", "ok", "true", "false", "null", "none", "and", "or", "for",
@@ -105,7 +93,9 @@ _YAML_CHILD_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]{0,32}):(?:[ \t\r\n]|$)
 @functools.lru_cache(maxsize=512)
 def _normalize_policy_key(key: str) -> str:
     if not (key.isascii() and key.isprintable()):
-        key = _KEY_CTRL_WS_RE.sub("", _CTRL_SPACE_RE.sub("", _ESCAPE_OR_ZW_RE.sub("", key)))
+        key = _KEY_CTRL_WS_RE.sub(
+            "", _obf._CTRL_SPACE_RE.sub("", _obf._ESCAPE_OR_ZW_RE.sub("", key))
+        )
     s = _ACRONYM_RE.sub(r"\1_\2", key.strip())
     norm = _SLASH_SPACE_RE.sub(r"\1", _CAMEL_RE.sub(r"\1_\2", s))
     return _MULTI_US_RE.sub("_", norm.lower().translate(_KEY_SEP_TRANS)).strip("_")
@@ -185,13 +175,11 @@ def _check_json_depth(text: str) -> bool:
     for ch in text:
         if in_s:
             in_s, esc = not (not esc and ch == '"'), (not esc) and ch == "\\"
-            continue
-        if ch == '"':
+        elif ch == '"':
             in_s = True
-            continue
-        if ch in "{[" and (depth := depth + 1) > _JSON_STRUCT_MAX_DEPTH:
-            return False
-        if ch in "}]" and (depth := depth - 1) < 0:
+        elif (ch in "{[" and (depth := depth + 1) > _JSON_STRUCT_MAX_DEPTH) or (
+            ch in "}]" and (depth := depth - 1) < 0
+        ):
             return False
     return depth == 0 and not in_s
 
@@ -220,10 +208,10 @@ def _dump_json_like(obj: Any, orig: str, *, single_line: bool = False) -> str:
 
 
 def _looks_like_json_open(text: str, start: int) -> tuple[bool, int]:
-    n, j = len(text), start + 1
-    while j < n and text[j] in " \t\r\n":
+    j = start + 1
+    while j < len(text) and text[j] in " \t\r\n":
         j += 1
-    return (False, j) if j >= n else (
+    return (False, j) if j >= len(text) else (
         ((text[j] in '"}') if text[start] == "{" else (text[j] in _JSON_ARR_START_CHARS)), j
     )
 
@@ -441,8 +429,7 @@ def _expand_secret_needles(extra_secrets: Sequence[str]) -> tuple[str, ...]:
         if (s := secret.strip()):
             needles.update(
                 e.lower() for e in (
-                    s, quote(s, safe=""), quote(s, safe="/"),
-                    quote_plus(s), quote_plus(s, safe="/"),
+                    s, quote(s, safe=""), quote(s, safe="/"), quote_plus(s), quote_plus(s, safe="/")
                 ) if e
             )
     return tuple(needles)
@@ -505,7 +492,7 @@ def mask_embedded_json_spans(
         return text, []
     out: list[str] = []
     pairs: list[tuple[str, str]] = []
-    cursor, seq = 0, 0
+    cursor = seq = 0
     for st, en in cands:
         if st < cursor:
             continue
@@ -581,11 +568,11 @@ def _scrub_mac_json_val(val: Any, mask_mac: Callable[[str], str], ctx: _JsonCtx)
     if not ctx[5]:
         return mv
     v_n = val.lower().replace("-", ":")
-    v_hex = v_n.replace(":", "")
+    v_hex = v_n.removeprefix("0x").translate(_MAC_SEP_TRANS)
     for s in ctx[5]:
-        if (t := s.strip().lower().replace("-", ":")) and (
-            t in v_n or (len(tc := t.replace(":", "")) >= 6 and tc in v_hex)
-        ):
+        t = s.strip().lower().replace("-", ":")
+        th = t.removeprefix("0x").translate(_MAC_SEP_TRANS)
+        if t and (t in v_n or (len(th) >= 6 and all(c in _HEX_LOW for c in th) and th in v_hex)):
             return "<redacted>"
     return ctx[0](mv)
 
@@ -620,7 +607,7 @@ def _scrub_json_str(node: str, ctx: _JsonCtx, rem_depth: int) -> str:
     scrub_leaf, norm_fn, is_sec, is_mac, mask_mac, extra_secrets = ctx
     if rem_depth <= 0:
         return scrub_leaf(node)
-    work = norm_fn(node) if (norm_fn is not None and _OBF_STRIP_RE.search(node)) else node
+    work = norm_fn(node) if (norm_fn is not None and _obf._OBF_STRIP_RE.search(node)) else node
     if may_be_top_level_json(work) and (
         nested := scrub_json_text(
             work, scrub_leaf=scrub_leaf, norm_fn=norm_fn, is_secret_key=is_sec, is_mac_key=is_mac,
@@ -671,9 +658,7 @@ def scrub_json_text(
     max_depth: int = 4, single_line: bool = False, _depth_checked: bool = False,
 ) -> str | None:
     """Structurally parse, scrub, and re-serialize a valid JSON object/array string."""
-    if not text or len(text) > _JSON_MAX_BYTES:
-        return None
-    s = text.strip(" \t\r\n")
+    s = text.strip(" \t\r\n") if text and len(text) <= _JSON_MAX_BYTES else ""
     if (parsed := _parse_strict_json_bounded(s, depth_checked=_depth_checked)) is _NOT_JSON:
         return None
     ctx: _JsonCtx = (scrub_leaf, norm_fn, is_secret_key, is_mac_key, mask_mac, extra_secrets)
@@ -736,10 +721,8 @@ def _push_frame(st: _StackState, ch: str, pos: int, line_no: int) -> None:
     st[1][cl], st[2][cl] = st[1][cl] + 1, st[2][cl] + 1
 
 
-def _record_closer(
-    st: _StackState, cmap: dict[int, int], ch: str, pos: int, line_no: int
-) -> int | None:
-    if (open_i := _unwind_enclosing_frame(st, ch, line_no)) is not None:
+def _record_closer(st: _StackState, cmap: dict[int, int], ch: str, pos: int, ln: int) -> int | None:
+    if (open_i := _unwind_enclosing_frame(st, ch, ln)) is not None:
         cmap[open_i] = pos + 1
     return open_i
 
@@ -755,8 +738,8 @@ def _scan_plain_from(text: str, start: int) -> tuple[int | None, dict[int, int],
             st[2]["}"], st[2]["]"], st[2][")"] = 0, 0, 0
             continue
         ch = text[i]
-        if ch in no_q and no_q[ch] != line_no and is_quote_opener(text, i):
-            if (close_j := find_line_quote_close(text, i, lim, ch)) != -1:
+        if ch in no_q and no_q[ch] != line_no and _obf.is_quote_opener(text, i):
+            if (close_j := _obf.find_line_quote_close(text, i, lim, ch)) != -1:
                 i = close_j + 1
                 continue
             no_q[ch] = line_no
@@ -787,10 +770,10 @@ def _scan_edq_from(
             continue
         if ch == q:
             cur_bs, bs = bs, 0
-            if cur_bs == 0:
+            if cur_bs == 0 and not (q == "'" and i + 1 < lim and text[i + 1].isalnum()):
                 return None, cmap, i, False
             if cur_bs % 4 == 1 and no_edq != line_no:
-                if (close_j := find_line_edq_close(text, i, lim, q)) != -1:
+                if (close_j := _obf.find_line_edq_close(text, i, lim, q)) != -1:
                     i = close_j + 1
                     continue
                 no_edq = line_no
@@ -835,7 +818,7 @@ def scan_balanced_container(
 
 def scan_esq_val(text: str, start: int) -> tuple[int, str, str, str]:
     """Scan escaped-single-quoted literal (\\'...\\', \\'\\'\\', PEM) via unified scanner."""
-    return scan_edq_val(text, start, "'")
+    return _sv.scan_edq_val(text, start, "'")
 
 
 def _is_chained_next_key(
@@ -851,43 +834,74 @@ def _is_chained_next_key(
         return False
     rhs_pos = m.end()
     if (pmap := _JSON_PH_MAP.get()) is not None:
-        p = _skip_ws(text, rhs_pos, len(text))
+        p = _obf._skip_ws(text, rhs_pos, len(text))
         if p < len(text) and text[p] == "{" and (eb := text.find("}", p, p + 64)) != -1 and (
             orig := pmap.get(text[p : eb + 1])
         ) is not None:
-            return is_chained_rhs_value(orig, 0)
-    return is_chained_rhs_value(text, rhs_pos)
+            return _obf.is_chained_rhs_value(orig, 0)
+    return _obf.is_chained_rhs_value(text, rhs_pos)
+
+
+def scan_yaml_indented_map(
+    text: str, val_start: int, nl_i: int, p_ind: int
+) -> tuple[int, str, str, str] | None:
+    """Scan indented YAML child mapping under secret key; preserve leading benign metadata."""
+    n, first_sec, last_end, blanks = len(text), -1, -1, 0
+    pos = text.rfind("\n", 0, nl_i) + 1
+    if nl_i - pos <= p_ind or _sv._ML_LOG_ONLY_RE.match(text, nl_i):
+        return None
+    while pos < n:
+        ci, ceol = _obf._skip_ws(text, pos, n), _next_line_limit(text, pos)
+        cend = ceol - int(ceol > ci and text[ceol - 1] == "\r")
+        if ci == cend or text[ci] == "#":
+            if (blanks := blanks + 1) > 2:
+                break
+            pos = ceol + 1
+            continue
+        if ci - pos <= p_ind or _sv._ML_LOG_ONLY_RE.match(text, ci):
+            break
+        blanks = 0
+        if first_sec == -1:
+            cm = _YAML_CHILD_KV_RE.match(text, ci)
+            rhs = _obf._skip_ws(text, cm.end(), cend) if cm is not None else ci
+            is_benign = (
+                cm is not None and cm.group(1).lower() in _YAML_BENIGN_CHILD_KEYS
+                and rhs < cend and text[rhs] not in "|>"
+            )
+            if not is_benign:
+                first_sec = rhs if (cm is not None and rhs < cend) else ci
+        last_end, pos = cend, ceol + 1
+    if first_sec == -1:
+        return None
+    return last_end, text[first_sec:last_end], text[val_start:first_sec], ""
 
 
 def _scan_next_line_val(
     text: str, val_start: int, quoted_only: bool, kq: str | None, close_cache: list[Any] | None
 ) -> tuple[int, str, str, str] | None:
-    if (lead := skip_yaml_lead_lines(text, val_start)) is None:
+    if (lead := _obf.skip_yaml_lead_lines(text, val_start)) is None:
         return None
     indent_s, nl_i = lead
     eq = kq[1] if kq in ('\\"', "\\'") else ""
     if text[nl_i] in "{[(":
         ep, _ = scan_balanced_container(text, nl_i, esc_q=eq, close_cache=close_cache)
         return ep, text[nl_i:ep], text[val_start:nl_i], ""
-    if not quoted_only and text.startswith(("- ", "-\t"), nl_i):
+    if not quoted_only and _obf.is_yaml_dash_item(text, nl_i):
         return scan_yaml_list(text, val_start, nl_i, nl_i - indent_s)
     pls = text.rfind("\n", 0, val_start) + 1
-    p_ind = _skip_ws(text, pls, val_start) - pls
-    if quoted_only or nl_i - indent_s <= p_ind or _ML_LOG_ONLY_RE.match(text, nl_i):
+    p_ind = _obf._skip_ws(text, pls, val_start) - pls
+    if quoted_only or nl_i - indent_s <= p_ind or _sv._ML_LOG_ONLY_RE.match(text, nl_i):
         return None
-    if (cm := _YAML_CHILD_KV_RE.match(text, nl_i)) is not None:
-        if cm.group(1).lower() in _YAML_BENIGN_CHILD_KEYS:
-            return None
-        end_p, _ = _scan_yaml_indented_cont(text, _next_line_limit(text, nl_i), p_ind)
-        return end_p, text[nl_i:end_p], text[val_start:nl_i], ""
+    if _YAML_CHILD_KV_RE.match(text, nl_i) is not None:
+        return scan_yaml_indented_map(text, val_start, nl_i, p_ind)
     sub = scan_prefix_value(text, nl_i, False, kq=kq, crossed_nl=False, close_cache=close_cache)
     return (sub[0], sub[1], text[val_start:nl_i] + sub[2], sub[3]) if sub is not None else None
 
 
 def _scan_py_str_val(text: str, val_start: int, plen: int) -> tuple[int, str, str, str]:
     q_pos = val_start + plen
-    fn = scan_edq_val if text.startswith('\\"', q_pos) else (
-        scan_esq_val if text.startswith("\\'", q_pos) else scan_quoted_val
+    fn = _sv.scan_edq_val if text.startswith('\\"', q_pos) else (
+        scan_esq_val if text.startswith("\\'", q_pos) else _sv.scan_quoted_val
     )
     ep, inner, wo, wc = fn(text, q_pos)
     return ep, inner, text[val_start:q_pos] + wo, wc
@@ -907,19 +921,21 @@ def _scan_uq_val(
         return None
     low_r = raw.lower()
     if low_r == "bearer" and text.startswith(" [REDACTED]", end_pos):
-        end_pos += 11
-        return end_pos, text[val_start:end_pos], "", ""
-    if low_r in _UQ_SCHEME_PREFIXES and (nm := _UQ_NEXT_CRED_RE.match(text, end_pos)) is not None:
+        return end_pos + 11, text[val_start : end_pos + 11], "", ""
+    if (
+        raw.isalpha() and 2 <= len(raw) <= 12 and low_r not in _UQ_TERMINAL_STATUS
+        and (nm := _UQ_NEXT_CRED_RE.match(text, end_pos)) is not None
+    ):
         nt = nm.group(1)
         is_plain = nt.isalpha() and (nt.islower() or nt.isupper() or nt.istitle())
         ok_nt = (not is_plain) or (
-            kq is not None and len(nt) >= 8 and nt.lower() not in _UQ_SAFE_AFTER
+            len(nt) >= 8 and nt.lower() not in _UQ_SAFE_AFTER
+            and (kq is not None or low_r in _UQ_AUTH_SCHEMES)
         )
         if ok_nt and ":" not in nt and ("=" not in nt or nt.endswith("=")):
             raw, end_pos = text[val_start : nm.end()], nm.end()
-    return end_pos, raw, *(
-        (kq, kq) if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ("", "")
-    )
+    wrap = kq if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ""
+    return end_pos, raw, wrap, wrap
 
 
 def scan_prefix_value(
@@ -929,16 +945,16 @@ def scan_prefix_value(
     """Scan quoted, wrapped, balanced-container, YAML block/list, or unquoted KV value."""
     n = len(text)
     if text.startswith(('\\"', "\\'"), val_start) or (val_start < n and text[val_start] in "\"'"):
-        fn = scan_edq_val if text.startswith('\\"', val_start) else (
-            scan_esq_val if text.startswith("\\'", val_start) else scan_quoted_val
+        fn = _sv.scan_edq_val if text.startswith('\\"', val_start) else (
+            scan_esq_val if text.startswith("\\'", val_start) else _sv.scan_quoted_val
         )
         res = fn(text, val_start)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
-    if (plen := match_py_str_prefix(text, val_start)) > 0:
+    if (plen := _sv.match_py_str_prefix(text, val_start)) > 0:
         res = _scan_py_str_val(text, val_start, plen)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
-    if val_start < n and text[val_start] in _WRAP_VAL_CLOSE:
-        return scan_wrapped_val(text, val_start)
+    if val_start < n and text[val_start] in _sv._WRAP_VAL_CLOSE:
+        return _sv.scan_wrapped_val(text, val_start)
     if val_start < n and text[val_start] in "{[(" and (kq is not None or not crossed_nl):
         eq = kq[1] if kq in ('\\"', "\\'") else ""
         ep, closed = scan_balanced_container(text, val_start, esc_q=eq, close_cache=close_cache)
@@ -951,10 +967,15 @@ def scan_prefix_value(
         blk := scan_yaml_block(text, val_start)
     ) is not None:
         return blk
-    if not quoted_only and crossed_nl and text.startswith(("- ", "-\t"), val_start):
+    if not quoted_only and crossed_nl:
         ls = text.rfind("\n", 0, val_start) + 1
-        if _skip_ws(text, ls, val_start) == val_start:
-            return scan_yaml_list(text, val_start, val_start, val_start - ls)
+        if _obf._skip_ws(text, ls, val_start) == val_start:
+            if _obf.is_yaml_dash_item(text, val_start):
+                return scan_yaml_list(text, val_start, val_start, val_start - ls)
+            if _YAML_CHILD_KV_RE.match(text, val_start) is not None and ls > 0:
+                pls = text.rfind("\n", 0, max(0, ls - 1)) + 1
+                p_ind = _obf._skip_ws(text, pls, ls - 1) - pls
+                return scan_yaml_indented_map(text, val_start, val_start, p_ind)
     if val_start < n and (
         text[val_start] in "\r\n" or (not quoted_only and text[val_start] == "#")
     ):
@@ -975,5 +996,5 @@ __all__ = [
     "_normalize_policy_key", "_policy_key_and_leaf", "mask_embedded_json_spans",
     "masked_json_context", "may_be_top_level_json", "restore_masked_json_spans",
     "scan_balanced_container", "scan_esq_val", "scan_prefix_value", "scan_yaml_block",
-    "scan_yaml_list", "scrub_json_text",
+    "scan_yaml_indented_map", "scan_yaml_list", "scrub_json_text",
 ]
