@@ -246,6 +246,8 @@ class SessionRecorder:
 
     def stop(self) -> TriggerRecording:
         with self._lock:
+            if not self._recording:
+                return TriggerRecording(name=self._name, frames=())
             self._recording = False
             frames = tuple(self._frames)
             self._frames = []
@@ -306,8 +308,20 @@ class RecordingReplayer:
     """Serialized, stop-cancellable replay coordinator for TriggerRecording playback."""
 
     def __init__(self) -> None:
+        self._state_lock = threading.Lock()
         self._lock = asyncio.Lock()
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._tasks: set[asyncio.Task[object]] = set()
+
+    def _ensure_loop_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        with self._state_lock:
+            prev = self._lock_loop
+            if prev is None:
+                self._lock_loop = loop
+            elif prev is not loop and (prev.is_closed() or not self._lock.locked()):
+                self._lock = asyncio.Lock()
+                self._lock_loop = loop
+            return self._lock
 
     async def cancel_all(self) -> None:
         """Cancel and await all active replay tasks (called on engine stop)."""
@@ -323,6 +337,7 @@ class RecordingReplayer:
                 elif task is not current:
                     tasks.append(task)
             if not tasks:
+                self._ensure_loop_lock(loop)
                 return
             for task in tasks:
                 task.cancel()
@@ -348,6 +363,7 @@ class RecordingReplayer:
         validate_replay_speed(speed)
         if recording is None or not recording.frames:
             return 0
+        lock = self._ensure_loop_lock(asyncio.get_running_loop())
         task = asyncio.current_task()
         if task is not None:
             self._tasks.add(task)
@@ -362,18 +378,15 @@ class RecordingReplayer:
                 return
             try:
                 await flush_async_safe(f"{label}:stop")
-            except asyncio.CancelledError:
+            except BaseException:
                 flush_sync_safe(f"{label}:stop")
                 raise
 
         try:
-            async with self._lock:
+            async with lock:
                 return await replay_recording_frames(
-                    recording,
-                    speed=speed,
-                    is_yielding=is_yielding,
-                    apply_frame=_apply,
-                    cleanup=_cleanup,
+                    recording, speed=speed, is_yielding=is_yielding,
+                    apply_frame=_apply, cleanup=_cleanup,
                 )
         finally:
             if task is not None:

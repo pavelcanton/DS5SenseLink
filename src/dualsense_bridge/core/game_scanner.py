@@ -76,7 +76,6 @@ from dualsense_bridge.core._scan_policy import (
     _WIN_PROTECTED_ENV_VARS,
     MAX_CUSTOM_SCAN_DIRS,
     MAX_MANIFEST_BYTES,
-    _DirScanCache,
     _extract_leaf_label,
     _extract_safe_exe_basename,
     _find_all_safe_exes_in_dir,
@@ -97,21 +96,62 @@ from dualsense_bridge.core._scan_policy import (
     validate_safe_scan_dir,
     validate_scan_dir_policy,
 )
+from dualsense_bridge.core._scan_policy import (
+    _DirScanCache as _BaseDirScanCache,
+)
 from dualsense_bridge.core.game_detector import GameMetadata
 
 logger = logging.getLogger(__name__)
 
+_WIN_ARCHS: tuple[str, ...] = ("Win64", "WinGDK", "Win32")
+_EXACT_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
+    ("bin", "*"), ("Content",), ("Content", "bin", "*"),
+    *(("Binaries", a) for a in _WIN_ARCHS),
+    *(("Content", "Binaries", a) for a in _WIN_ARCHS),
+    *(("Content", "*", "Binaries", a) for a in _WIN_ARCHS),
+)
+_WILDCARD_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
+    *(("*", "Binaries", a) for a in _WIN_ARCHS),
+    *(("*", "*", a) for a in _WIN_ARCHS),
+)
 _CUSTOM_BINARY_LAYOUTS: tuple[tuple[str, ...], ...] = (
-    ("bin", "*"),
-    ("Content",),
-    ("Content", "bin", "*"),
-    ("Binaries", "Win64"),
-    ("Content", "Binaries", "Win64"),
-    ("*", "Binaries", "Win64"),
-    ("Content", "*", "Binaries", "Win64"),
-    ("*", "*", "Win64"),
+    *_EXACT_BINARY_LAYOUTS, *_WILDCARD_BINARY_LAYOUTS,
 )
 _DIRECT_GAME_LAYOUTS: tuple[tuple[str, ...], ...] = ((), *_CUSTOM_BINARY_LAYOUTS)
+_DIRECT_EXACT_LAYOUTS: tuple[tuple[str, ...], ...] = ((), *_EXACT_BINARY_LAYOUTS)
+_LEAF_ARCH_LAYOUTS: tuple[tuple[str, ...], ...] = tuple((a,) for a in _WIN_ARCHS)
+_DEEP_FALLBACK_LAYOUTS: tuple[tuple[str, ...], ...] = (
+    *(("*", "Binaries", a) for a in _WIN_ARCHS),
+    *(("*", a) for a in _WIN_ARCHS),
+)
+_EXTRA_GENERIC_GAME_SUBDIRS: frozenset[str] = _GENERIC_GAME_SUBDIRS | frozenset(
+    {"win_x64", "x64_dx12", "bin64", "bin32", "_retail_", "project"}
+)
+
+
+class _DirScanCache(_BaseDirScanCache):
+    """Single-pass bounded os.scandir cache serving already-cached dirs even at budget 0."""
+
+    def is_cached(self, cur: pathlib.Path) -> bool:
+        return cur in self._cache
+
+    def resolve_layout_dirs(
+        self, root: pathlib.Path, segments: tuple[str, ...]
+    ) -> list[pathlib.Path]:
+        dirs = [root]
+        for seg in segments:
+            nxt: list[pathlib.Path] = []
+            for cur in dirs:
+                rem = _MAX_LAYOUT_SCAN_DIRS - len(nxt)
+                if rem <= 0:
+                    break
+                if self.remaining <= 0 and cur not in self._cache:
+                    continue
+                nxt.extend(self.list_child_dirs(cur, seg, skip_assets=(seg == "*"), limit=rem))
+            if not nxt:
+                return []
+            dirs = nxt
+        return dirs[:_MAX_LAYOUT_SCAN_DIRS]
 
 
 def _resolve_custom_install_root(
@@ -136,12 +176,14 @@ def _resolve_custom_install_root(
             except OSError:
                 has_engine = False
         is_ue_root = (
-            len(parts) >= 4
-            or has_engine
-            or parts[0].lower() == scan_root.name.lower()
+            has_engine
+            or parts[-3].lower() == ue_parent.name.lower()
+            or ue_parent.name.lower() == "content"
         )
         parts = parts[:-3] if is_ue_root else parts[:-2]
-    while parts and parts[-1].lower() in _GENERIC_GAME_SUBDIRS:
+    while len(parts) >= 2 and parts[-2].lower() == "bin":
+        parts = parts[:-2]
+    while parts and parts[-1].lower() in _EXTRA_GENERIC_GAME_SUBDIRS:
         parts.pop()
     return scan_root.joinpath(*parts) if parts else scan_root
 
@@ -201,33 +243,65 @@ def _probe_known_binary_layouts(
     return hits
 
 
+def _round_robin_level2_dirs(
+    d1_dirs: Sequence[pathlib.Path], cache: _DirScanCache
+) -> list[pathlib.Path]:
+    """Interleave depth-2 child dirs fairly across top-level folders so none starve siblings."""
+    buckets = [
+        deque(cache.list_child_dirs(d1, "*", skip_assets=True, limit=64))
+        for d1 in d1_dirs
+        if cache.is_cached(d1)
+    ]
+    ordered: list[pathlib.Path] = []
+    while buckets:
+        nxt_buckets: list[deque[pathlib.Path]] = []
+        for q in buckets:
+            if q:
+                ordered.append(q.popleft())
+            if q:
+                nxt_buckets.append(q)
+        buckets = nxt_buckets
+    return ordered
+
+
 def _probe_custom_root_subpaths(
     safe_root: pathlib.Path, by_exe: dict[str, GameMetadata], seen_ids: set[str],
     *, max_depth: int = _MAX_CUSTOM_SCAN_DEPTH, scan_cache: _DirScanCache | None = None,
 ) -> list[InstalledGame]:
-    """Probe bounded game folders for UE Binaries/Win64 & bin/* honoring max_depth & budget."""
+    """Probe bounded game folders breadth-first for UE Binaries & bin/* honoring budget."""
     cache = scan_cache if scan_cache is not None else _DirScanCache(_MAX_CUSTOM_SCAN_DIRS)
     eff_depth = _MAX_CUSTOM_UE_DEPTH if max_depth >= _MAX_CUSTOM_SCAN_DEPTH else max(0, max_depth)
     if eff_depth <= 0:
         return []
     hits = _probe_known_binary_layouts(
-        safe_root, safe_root, by_exe, seen_ids, _CUSTOM_BINARY_LAYOUTS,
+        safe_root, safe_root, by_exe, seen_ids, _EXACT_BINARY_LAYOUTS,
         max_rel_depth=eff_depth, scan_cache=cache,
     )
-    for d1 in cache.list_child_dirs(safe_root, "*", skip_assets=True, limit=_MAX_CUSTOM_SCAN_DIRS):
-        if cache.remaining <= 0:
+    d1_dirs = cache.list_child_dirs(safe_root, "*", skip_assets=True, limit=_MAX_CUSTOM_SCAN_DIRS)
+    for d1 in d1_dirs:
+        if cache.remaining <= 0 and not cache.is_cached(d1):
             break
         hits.extend(_probe_known_binary_layouts(
-            d1, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS,
+            d1, safe_root, by_exe, seen_ids, _DIRECT_EXACT_LAYOUTS,
             max_rel_depth=eff_depth - 1, scan_cache=cache,
         ))
-        if eff_depth < 2 or cache.remaining <= 0:
-            continue
-        for d2 in cache.list_child_dirs(d1, "*", skip_assets=True, limit=64):
-            if cache.remaining <= 0:
+    if eff_depth < 2:
+        return hits
+    d2_dirs = _round_robin_level2_dirs(d1_dirs, cache)
+    d2_layouts = (*_DIRECT_EXACT_LAYOUTS, *_LEAF_ARCH_LAYOUTS)
+    for d2 in d2_dirs:
+        if cache.remaining <= 0 and not cache.is_cached(d2):
+            break
+        hits.extend(_probe_known_binary_layouts(
+            d2, safe_root, by_exe, seen_ids, d2_layouts,
+            max_rel_depth=eff_depth - 2, scan_cache=cache,
+        ))
+    if eff_depth >= 4 and cache.remaining > 0:
+        for d2 in d2_dirs:
+            if cache.remaining <= 0 and not cache.is_cached(d2):
                 break
             hits.extend(_probe_known_binary_layouts(
-                d2, safe_root, by_exe, seen_ids, _DIRECT_GAME_LAYOUTS,
+                d2, safe_root, by_exe, seen_ids, _DEEP_FALLBACK_LAYOUTS,
                 max_rel_depth=eff_depth - 2, scan_cache=cache,
             ))
     return hits
@@ -338,85 +412,28 @@ def scan_installed_games(
 
 
 __all__ = [
-    "MAX_CUSTOM_SCAN_DIRS",
-    "MAX_MANIFEST_BYTES",
-    "_DEFAULT_EPIC_MANIFEST_DIR",
-    "_GENERIC_GAME_SUBDIRS",
-    "_ILLEGAL_WIN_PATH_CHARS",
-    "_LOCALAPPDATA_BLOCKED_SUBDIRS",
-    "_MAX_CUSTOM_SCAN_DEPTH",
-    "_MAX_CUSTOM_SCAN_DIRS",
-    "_MAX_CUSTOM_UE_DEPTH",
-    "_MAX_LAYOUT_SCAN_DIRS",
-    "_MAX_REG_SUBKEYS",
-    "_POSIX_PROTECTED_ROOTS",
-    "_ROCKSTAR_REG_KEYS",
-    "_SAFE_SUBPATH_LAYOUTS",
-    "_SKIP_CUSTOM_ASSET_DIRS",
-    "_WIN_BLOCKED_TOP_DIRS",
-    "_WIN_EXACT_BLOCKED_ENV_VARS",
-    "_WIN_PROTECTED_ENV_VARS",
-    "InstalledGame",
-    "LauncherKind",
-    "_default_heroic_installed_files",
-    "_discover_gog_entries",
-    "_discover_hklm_install_dirs",
-    "_discover_rockstar_folders",
-    "_discover_steam_roots",
-    "_discover_xbox_roots",
-    "_extract_epic_launch_exe",
-    "_extract_leaf_label",
-    "_extract_safe_exe_basename",
-    "_find_matching_exe",
-    "_find_safe_exe_in_dir",
-    "_has_control_chars",
-    "_is_locallow_path",
-    "_is_protected_env_root",
-    "_is_protected_scan_root",
-    "_iter_heroic_records",
-    "_iter_hklm_subkey_names",
-    "_iter_vdf_kv_pairs",
-    "_iter_vdf_tokens",
-    "_list_safe_child_dirs",
-    "_list_safe_dir_files",
-    "_make_installed_game",
-    "_match_dir_to_catalog",
-    "_parse_epic_item",
-    "_parse_gog_info_exes",
-    "_parse_steam_acf",
-    "_parse_steam_library_dirs",
-    "_parse_top_level_vdf_kv",
-    "_parse_xbox_game_config_exes",
-    "_parse_xml_tag_attrs",
-    "_query_hklm_values",
-    "_read_manifest_text",
-    "_read_vdf_quoted",
-    "_resolve_catalog",
-    "_resolve_custom_install_root",
-    "_resolve_env_path",
-    "_resolve_local_dir",
-    "_resolve_safe_common_root",
-    "_resolve_safe_layout_dirs",
-    "_resolve_steam_game_dir",
-    "_resolve_xbox_content_dir",
-    "_scan_dir_for_catalog_exe",
-    "_scan_dirs_as_launcher",
-    "_scan_steam_common_fallback",
-    "_step_custom_scan_dir",
-    "_validate_local_abs_dir_str",
-    "_validate_steam_installdir",
-    "is_symlink_or_reparse",
-    "scan_battlenet_games",
-    "scan_custom_dirs",
-    "scan_ea_games",
-    "scan_epic_manifests",
-    "scan_gog_games",
-    "scan_heroic_games",
-    "scan_installed_games",
-    "scan_rockstar_installs",
-    "scan_steam_libraries",
-    "scan_ubisoft_games",
-    "scan_xbox_games",
-    "validate_safe_scan_dir",
-    "validate_scan_dir_policy",
+    "MAX_CUSTOM_SCAN_DIRS", "MAX_MANIFEST_BYTES", "_DEFAULT_EPIC_MANIFEST_DIR",
+    "_GENERIC_GAME_SUBDIRS", "_ILLEGAL_WIN_PATH_CHARS", "_LOCALAPPDATA_BLOCKED_SUBDIRS",
+    "_MAX_CUSTOM_SCAN_DEPTH", "_MAX_CUSTOM_SCAN_DIRS", "_MAX_CUSTOM_UE_DEPTH",
+    "_MAX_LAYOUT_SCAN_DIRS", "_MAX_REG_SUBKEYS", "_POSIX_PROTECTED_ROOTS", "_ROCKSTAR_REG_KEYS",
+    "_SAFE_SUBPATH_LAYOUTS", "_SKIP_CUSTOM_ASSET_DIRS", "_WIN_BLOCKED_TOP_DIRS",
+    "_WIN_EXACT_BLOCKED_ENV_VARS", "_WIN_PROTECTED_ENV_VARS", "InstalledGame", "LauncherKind",
+    "_default_heroic_installed_files", "_discover_gog_entries", "_discover_hklm_install_dirs",
+    "_discover_rockstar_folders", "_discover_steam_roots", "_discover_xbox_roots",
+    "_extract_epic_launch_exe", "_extract_leaf_label", "_extract_safe_exe_basename",
+    "_find_matching_exe", "_find_safe_exe_in_dir", "_has_control_chars", "_is_locallow_path",
+    "_is_protected_env_root", "_is_protected_scan_root", "_iter_heroic_records",
+    "_iter_hklm_subkey_names", "_iter_vdf_kv_pairs", "_iter_vdf_tokens", "_list_safe_child_dirs",
+    "_list_safe_dir_files", "_make_installed_game", "_match_dir_to_catalog", "_parse_epic_item",
+    "_parse_gog_info_exes", "_parse_steam_acf", "_parse_steam_library_dirs",
+    "_parse_top_level_vdf_kv", "_parse_xbox_game_config_exes", "_parse_xml_tag_attrs",
+    "_query_hklm_values", "_read_manifest_text", "_read_vdf_quoted", "_resolve_catalog",
+    "_resolve_custom_install_root", "_resolve_env_path", "_resolve_local_dir",
+    "_resolve_safe_common_root", "_resolve_safe_layout_dirs", "_resolve_steam_game_dir",
+    "_resolve_xbox_content_dir", "_scan_dir_for_catalog_exe", "_scan_dirs_as_launcher",
+    "_scan_steam_common_fallback", "_step_custom_scan_dir", "_validate_local_abs_dir_str",
+    "_validate_steam_installdir", "is_symlink_or_reparse", "scan_battlenet_games",
+    "scan_custom_dirs", "scan_ea_games", "scan_epic_manifests", "scan_gog_games",
+    "scan_heroic_games", "scan_installed_games", "scan_rockstar_installs", "scan_steam_libraries",
+    "scan_ubisoft_games", "scan_xbox_games", "validate_safe_scan_dir", "validate_scan_dir_policy",
 ]

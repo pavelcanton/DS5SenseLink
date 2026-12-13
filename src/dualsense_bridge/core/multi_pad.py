@@ -19,7 +19,11 @@ from dualsense_bridge.core._runtime._pii import (
 from dualsense_bridge.core.profiles import BUILTIN_PROFILES, sanitize_profile_id
 from dualsense_bridge.doctor import scrub_pii_text
 from dualsense_bridge.protocol.reports import InputState, OutputCommand
-from dualsense_bridge.protocol.triggers import TriggerEffect, validate_raw_trigger_block
+from dualsense_bridge.protocol.triggers import (
+    TriggerEffect,
+    UnsafeTriggerOpcodeError,
+    validate_raw_trigger_block,
+)
 from dualsense_bridge.transport.base import ConnectionMode, ControllerTransport, DeviceInfo
 from dualsense_bridge.transport.win32_hid import Win32HidTransport
 
@@ -177,7 +181,7 @@ class _SlotRecord:
         if clear_device:
             self.device_info, self.player_led_mask = None, _LEDS[self.slot_id]
         self.transport, self.connected, self.latest_input, self.last_error = None, False, None, None
-        self.sent_transport = None
+        self.sent_transport, self.pending_cmd = None, None
 def _same_unopened(s: _SlotRecord, path: str) -> bool:
     return (
         not s.transport
@@ -362,7 +366,9 @@ class MultiControllerHub:
         _close_all_safe(to_close)
     def _commit_open_locked(
         self, sid: int, dev: DeviceInfo, epoch: int, token: int,
-        tx: ControllerTransport | None = None, leds: int | None = None) -> bool:
+        tx: ControllerTransport | None = None, leds: int | None = None,
+        sent_gen: int | None = None,
+    ) -> bool:
         pk, paths, cur = _path_key(dev.path), self._synced_paths, self._opening.get(sid)
         owned = cur is not None and cur[2] == token
         stale = (
@@ -378,28 +384,60 @@ class MultiControllerHub:
         if tx is not None:
             s = self._slots[sid]
             s.device_info, s.transport, s.connected, s.last_error = dev, tx, True, None
-            s.sent_transport = None
+            if sent_gen is not None:
+                s.sent_transport, s.sent_profile_gen = tx, sent_gen
+                if s.profile_gen == sent_gen:
+                    s.pending_cmd = None
+            else:
+                s.sent_transport = None
             if leds is not None:
                 s.player_led_mask = leds
         return True
+    def _resolve_open_cmd(
+        self, sid: int, cur_pid: str, cur_gen: int, cur_cmd: OutputCommand | None
+    ) -> OutputCommand:
+        if cur_cmd is not None:
+            return cur_cmd
+        try:
+            return self._sanitize_cmd(sid, self._resolve_profile_cmd(sid, cur_pid), force_leds=True)
+        except UnsafeTriggerOpcodeError:
+            raise
+        except (KeyError, ValueError, TypeError):
+            if cur_pid == "default":
+                raise
+            fb_cmd = self._sanitize_cmd(
+                sid, self._resolve_profile_cmd(sid, "default"), force_leds=True
+            )
+            with self._lock:
+                s = self._slots[sid]
+                if s.profile_gen == cur_gen and s.profile_id == cur_pid:
+                    s.profile_id = "default"
+            return fb_cmd
     def _apply_and_commit_open(
         self, sid: int, dev: DeviceInfo, eff: DeviceInfo, epoch: int, token: int,
-        tx: ControllerTransport, initial_pid: str) -> bool:
-        sent_pid: str | None = (
-            None if (self._auto_leds or initial_pid != "default") else initial_pid
-        )
+        tx: ControllerTransport,
+    ) -> bool:
+        sent_gen: int | None = None
         sent_leds: int | None = None
-        for _ in range(3):
+        while True:
             with self._lock:
                 if not self._commit_open_locked(sid, dev, epoch, token):
                     return False
-                if (cur_pid := self._slots[sid].profile_id) == sent_pid:
-                    return self._commit_open_locked(sid, eff, epoch, token, tx=tx, leds=sent_leds)
-            cmd = self._sanitize_cmd(sid, self._resolve_profile_cmd(sid, cur_pid), force_leds=True)
+                s = self._slots[sid]
+                cur_gen, cur_pid, cur_cmd = s.profile_gen, s.profile_id, s.pending_cmd
+                skip_init = (
+                    sent_gen is None
+                    and cur_gen == 0
+                    and cur_pid == "default"
+                    and not self._auto_leds
+                )
+                if skip_init or cur_gen == sent_gen:
+                    return self._commit_open_locked(
+                        sid, eff, epoch, token, tx=tx, leds=sent_leds, sent_gen=cur_gen
+                    )
+            cmd = self._resolve_open_cmd(sid, cur_pid, cur_gen, cur_cmd)
             tx.send_output(cmd)
-            sent_pid, sent_leds = cur_pid, cmd.player_leds
-        with self._lock:
-            return self._commit_open_locked(sid, eff, epoch, token, tx=tx, leds=sent_leds)
+            sent_gen, sent_leds = cur_gen, cmd.player_leds
     def _record_open_failure_locked(
         self, sid: int, dev: DeviceInfo, epoch: int, token: int, err: str
     ) -> None:
@@ -417,17 +455,18 @@ class MultiControllerHub:
         eff_dev, handled = dev, False
         try:
             with self._lock:
-                init_pid = self._slots[sid].profile_id
                 if not self._commit_open_locked(sid, dev, epoch, token):
                     handled = True
                     return
             tx = self._factory(dev)
             tx.open()
             eff_dev = _tx_dev(tx, dev)
-            if self._apply_and_commit_open(sid, dev, eff_dev, epoch, token, tx, init_pid):
+            if self._apply_and_commit_open(sid, dev, eff_dev, epoch, token, tx):
                 tx = None
             handled = True
-        except OSError as exc:
+        except UnsafeTriggerOpcodeError:
+            raise
+        except (OSError, KeyError, ValueError, TypeError) as exc:
             handled, eff_dev = True, _tx_dev(tx, eff_dev)
             err = _scrub_dev(exc, eff_dev)
             logger.warning("Secondary slot %d open/init failed: %s", sid, err)
@@ -522,7 +561,7 @@ class MultiControllerHub:
             s = self._slots[sid]
             s.profile_id = safe_id
             s.profile_gen += 1
-            s.pending_cmd = safe_cmd
+            s.pending_cmd = safe_cmd if (s.connected or sid in self._opening) else None
             if not s.connected or s.transport is None:
                 return self._snap_locked(s)
         with self._slot_io_locks[sid]:
@@ -557,11 +596,12 @@ class MultiControllerHub:
         safe_cmd = self._sanitize_cmd(sid, command, force_leds=False)
         if sid == 0:
             return False
-        with self._lock:
-            if not (s := self._slots[sid]).connected or s.transport is None:
-                return False
-            tx, dev = s.transport, s.device_info
-        return self._send_and_record(sid, tx, dev, safe_cmd)
+        with self._slot_io_locks[sid]:
+            with self._lock:
+                if not (s := self._slots[sid]).connected or s.transport is None:
+                    return False
+                tx, dev = s.transport, s.device_info
+            return self._send_and_record(sid, tx, dev, safe_cmd)
     def get_dsu_slot_states(self) -> dict[int, tuple[InputState, ConnectionMode, bool]]:
         """Return thread-safe DSU snapshot for all currently connected slots 0..max_slots-1."""
         with self._lock:

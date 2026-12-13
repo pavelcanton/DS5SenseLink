@@ -386,6 +386,15 @@ class ControllerHealthBench:
             self._left_stick.reset()
             self._right_stick.reset()
 
+    def _reset_timing_locked(self) -> None:
+        self._hw_dts_ms.clear()
+        self._os_jitters_ms.clear()
+        self._prev_sensor_ts = None
+        self._prev_host_s = None
+        self._reset_gen += 1
+        self._metrics_cache = None
+        self._summary_cache = None
+
     def record_sample(
         self, state: InputState, *, host_monotonic_s: float | None = None,
         connection_mode: ConnectionMode = "usb",
@@ -416,6 +425,8 @@ class ControllerHealthBench:
         ry = _require_stick_axis("ry", state.ry)
         with self._lock:
             now_s = time.monotonic() if exp_host_s is None else exp_host_s
+            if self._sample_count > 0 and connection_mode != self._connection_mode:
+                self._reset_timing_locked()
             self._sample_count += 1
             self._connection_mode = connection_mode
             self._record_timing_locked(cur_ts, now_s)
