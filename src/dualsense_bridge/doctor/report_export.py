@@ -20,6 +20,7 @@ from dualsense_bridge.doctor._scrub import (
     _is_mac_key,
     _is_secret_object,
     _is_sensitive_key,
+    _key_to_str,
     _policy_key_and_leaf,
     _scrub_diag_value,
     _scrub_pii_text,
@@ -128,7 +129,7 @@ def _sanitize_device_meta(
             cleaned["<redacted>"] = "<redacted>"
             budget[0] -= 1
             continue
-        raw_str = str(raw_key)
+        raw_str = _key_to_str(raw_key)
         key = _scrub_pii_text(raw_str).strip()
         if not key:
             continue
@@ -149,9 +150,11 @@ def _sanitize_device_meta(
 _BS_PIPE_RE = re.compile(r"(\\*)(\|)")
 
 
-def _md_cell(value: object) -> str:
+def _md_cell(value: object, *, escape_pipe: bool = True) -> str:
     raw = "" if value is None else str(value)
-    text = _BS_PIPE_RE.sub(lambda m: m.group(1) * 2 + "\\|", _scrub_pii_text(raw))
+    text = _scrub_pii_text(raw)
+    if escape_pipe:
+        text = _BS_PIPE_RE.sub(lambda m: m.group(1) * 2 + "\\|", text)
     return (
         text.replace("`", "'")
         .replace("\t", " ")
@@ -167,7 +170,7 @@ def _render_meta_section(safe_meta: Mapping[str, object]) -> list[str]:
     lines = ["", "### Device & Telemetry Metadata", ""]
     for key in sorted(safe_meta):
         safe_key = _md_cell(key).replace("*", "\\*").replace("#", "\\#")
-        lines.append(f"- **{safe_key}:** `{_md_cell(safe_meta[key])}`")
+        lines.append(f"- **{safe_key}:** `{_md_cell(safe_meta[key], escape_pipe=False)}`")
     return lines
 
 

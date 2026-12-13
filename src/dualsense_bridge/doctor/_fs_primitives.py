@@ -54,14 +54,14 @@ _WIN_PATH_RE = re.compile(
 )
 _URL_SECRET_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.-]{0,20}://)"
-    r"((?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])[^\s\"<>]*)"
+    r"((?:\[[0-9A-Za-z:.%_~\x01-]+\]|[^\s\"<>\[\]])(?:[^\s\"<>]|\"(?=[^\s,}\])]))*)"
 )
 _BARE_QUERY_RE = re.compile(
     r"(?:\?[A-Za-z0-9_.%~+\[\]\x01-]+=[^\s'\"<>]*"
     r"|(?<=[\s/])\?[A-Za-z0-9_.%~+\[\]\x01-][^\s'\"<>]*)"
 )
 _REL_PATH_QUERY_RE = re.compile(
-    r"((?:^|[\s'\"(])/[A-Za-z0-9_.~/%+-]+)\?[A-Za-z0-9_.%~+\[\]\x01-][^\s'\"<>]*"
+    r"((?:^|[\s'\"(])/[A-Za-z0-9_.~/%+\x01-]+)\?[A-Za-z0-9_.%~+\[\]\x01-][^\s'\"<>]*"
 )
 _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(

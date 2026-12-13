@@ -51,12 +51,16 @@ _CUT_PATH_START_RE = re.compile(
 )
 _CUT_UNC_SLASH_RE = re.compile(r"^//([^/\r\n\s\"',;:|<>?*]+)/")
 _KV_KEY_WORD = (
-    r"(?:(?>(?:[A-Za-z0-9_-]*?(?:serial|api[_-]?key|token|password|passwd|secret"
-    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
+    r"(?:(?>(?:[A-Za-z0-9_-]*?(?:serial|api[ \t_-]?key|token|password|passwd|secret"
+    r"|private[ \t_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
     r"|serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"
 )
 _PROSE_COLON_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]")
-_ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|[A-Za-z0-9_-]*mac(?:[\s_-]?addr(?:ess)?)?)"
+_MAC_KV_WORD = (
+    r"(?>(?:[A-Za-z0-9_-]*?(?<![Hh])(?<!tar)(?<!su)mac"
+    r"(?:[\s_-]?addr(?:ess)?)?(?:[_-][A-Za-z0-9_-]++|[0-9]{1,3})?))"
+)
+_ANY_KV_KEY = rf"(?:{_KV_KEY_WORD}|{_MAC_KV_WORD})"
 _CUT_SECRET_START_RE = re.compile(
     rf"^(?:[{{(\[]?(?:Bearer[ \t]"
     rf"|(?:[\"']|\\\")?(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?:[\"']|\\\")?\s*[:=]"
@@ -77,11 +81,11 @@ _ACTIVE_KV_TIGHT_RE = re.compile(
     rf"""^(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]*[^"',;)\s&}}]+$""", re.IGNORECASE
 )
 _ACTIVE_KV_BEFORE_VAL_RE = re.compile(
-    rf"""(?:^|[\s,;&({{\[|"'?<])(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]+$""",
+    rf"""(?:^|[\s,;&({{\[|"'?</])(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]+$""",
     re.IGNORECASE,
 )
 _CUT_KV_COLON_END_RE = re.compile(
-    rf"""(?:^|[\s,;&({{\[|"'?<])(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]*$""",
+    rf"""(?:^|[\s,;&({{\[|"'?</])(?:\\?"|')?{_KV_KEY_WORD}(?:\\?"|')?[ \t]*[:=#][ \t]*$""",
     re.IGNORECASE,
 )
 _CUT_BEARER_END_RE = re.compile(r"(?<![A-Za-z0-9_])Bearer$", re.IGNORECASE)
@@ -309,10 +313,12 @@ def _is_url_break_header(tok: str, seg_with_ws: str, prev_ch: str) -> bool:
         return False
     if _URL_SCHEME_START_RE.match(tok) or tok.startswith(("/Users/", "/home/", "/mnt/")):
         return True
+    if prev_ch in ("?", "&", "=", "#"):
+        return _CUT_URL_HEADER_BREAK_RE.match(seg_with_ws) is not None and (
+            " " in seg_with_ws or "\t" in seg_with_ws
+        )
     if _CUT_URL_HEADER_BREAK_RE.match(seg_with_ws):
         return True
-    if prev_ch in ("?", "&", "=", "#"):
-        return False
     return _CUT_SECRET_START_RE.match(seg_with_ws) is not None
 
 
@@ -372,7 +378,7 @@ def _update_url_state(
             post = after.rsplit("://", 1)[1]
             qf = "?" in post or "#" in post
             return True, not any(c in post for c in "/?#@"), False, qf, after[-3:]
-        trimmed = after.lstrip("'\"([")
+        trimmed = after.lstrip("'\"([=")
         rel_tok = trimmed.startswith(("/", "?"))
         return False, False, rel_tok, (rel_tok and "?" in trimmed), after[-3:]
     joined = tail3 + seg
@@ -381,6 +387,10 @@ def _update_url_state(
         post = joined[s_idx + 3 :]
         qf = "?" in post or "#" in post
         return True, not any(c in post for c in "/?#@"), False, qf, joined[-3:]
+    if not in_url and not in_rel_tok and not tail3:
+        trimmed = seg.lstrip("'\"([=")
+        if trimmed.startswith(("/", "?")):
+            return False, False, True, ("?" in trimmed), joined[-3:]
     if in_url:
         if in_userinfo and any(c in seg for c in "/?#@"):
             in_userinfo = False
@@ -603,11 +613,14 @@ def prepare_url_obf_text(text: str) -> str:
         if prev_ch in (" ", "\t", "\r", "\n") or next_ch in (" ", "\t", "\r", "\n"):
             continue
         right = collapsed[c : c + 64]
+        url_hdr_break = _CUT_URL_HEADER_BREAK_RE.match(right) is not None and not (
+            prev_ch in ("?", "&", "=", "#") and " " not in right and "\t" not in right
+        )
         is_breakout = not right.isalnum() and bool(
             _KNOWN_SCHEME_PREFIX_RE.match(right)
             or (has_scheme and _CUT_ANY_SCHEME_RE.match(right))
             or _right_scheme_glued(collapsed, c, prev_ch, right, pos)
-            or _CUT_URL_HEADER_BREAK_RE.match(right)
+            or url_hdr_break
             or _CUT_PATH_START_RE.match(right)
             or _right_unc_slash_glued(collapsed, c, prev_ch, right, pos)
         )
@@ -648,7 +661,7 @@ def strip_ansi_and_ctrl(
         tok_start, seg_start, has_scheme, in_ui, bearer_ok, spaced_kv = state
         in_ui_prot = has_scheme and in_ui and ui_at[idx]
         in_sec = bearer_ok or spaced_kv or (
-            not has_scheme and _is_kv_seg_start(collapsed, seg_start, c)
+            not in_ui and _is_kv_seg_start(collapsed, seg_start, c)
         )
         if _should_split_cut(
             collapsed,

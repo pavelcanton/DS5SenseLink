@@ -92,16 +92,15 @@ _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
 )
 _MAC_KEY_PAT = (
-    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*?(?<![Hh])(?<!tar)(?<!su)mac"
-    r"(?:[\s_-]?addr(?:ess)?)?(?:[_-]?[0-9]{1,3})?"
+    r"(?<![A-Za-z0-9_-])(?>(?:[A-Za-z0-9_-]*?(?<![Hh])(?<!tar)(?<!su)mac"
+    r"(?:[\s_-]?addr(?:ess)?)?(?:[_-][A-Za-z0-9_-]++|[0-9]{1,3})?))"
 )
+_MAC_VAL_ATOM = r"(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})"
 _COMPACT_MAC_RE = re.compile(
     rf"""(?P<pref>(?P<kq>\\?"|'|){_MAC_KEY_PAT}(?P=kq)\s*[:=#]\s*)"""
-    r"""(?:(?P<vq>\\"|["'])[ \t]*"""
-    r"""(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12})"""
+    rf"""(?:(?P<vq>\\"|["'])[ \t]*{_MAC_VAL_ATOM}(?:[ \t,;|]++{_MAC_VAL_ATOM})*+"""
     r"""(?P<endq>[ \t]*(?P=vq))?"""
-    r"""|(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12}))"""
-    r"""(?![0-9A-Fa-f])""",
+    rf"""|{_MAC_VAL_ATOM}(?:[ \t]*,[ \t]*{_MAC_VAL_ATOM})*+)(?![0-9A-Fa-f])""",
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
@@ -120,7 +119,8 @@ _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)([^\s/?#">}\]]+)@"""
 )
 _SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
-_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9.-]+:\d{1,5}$")
+_HOST_PORT_RE = re.compile(r"^(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):\d{1,5}$", re.I)
+_AFTER_AT_EMAIL_RE = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9:/'])")
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NON_MAC_WORDS: frozenset[str] = frozenset({"tarmac", "sumac"})
 _QUOTED_HEADER_PREFIX_RE = re.compile(
@@ -133,21 +133,21 @@ _RAW_HEADER_PREFIX_RE = re.compile(
     r"""|\b(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)(?!["']|\\")[ \t]*[:=][ \t]*)""",
     re.IGNORECASE,
 )
-_BEARER_RE = re.compile(r"\bBearer[ \t]+[^\s,;)\"'\}]+", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\bBearer[ \t\u00a0]+[^\s,;)\"'\}]+", re.IGNORECASE)
 _KNOWN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{4,}|sk-[A-Za-z0-9_-]{6,})"
     r"(?![A-Za-z0-9_-])"
 )
 _KV_KEY_PAT = (
-    r"(?>(?:[A-Za-z0-9_-]*?(?:serial|api[_-]?key|token|password|passwd|secret"
-    r"|private[_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
+    r"(?>(?:[A-Za-z0-9_-]*?(?:serial|api[ \t_-]?key|token|password|passwd|secret"
+    r"|private[ \t_-]?key|privatekey|cookie|credential)[A-Za-z0-9_-]*+))"
 )
 _KV_PREFIX_RE = re.compile(
     rf"""(?:(?P<kq>\\?"|')(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)(?P=kq)\s*[:=#]\s*"""
     rf"""|{_KV_KEY_PAT}(?P=kq)\s*[:=]\s*)"""
     rf"""|(?<![A-Za-z0-9_-])(?:(?:serial(?:[\s_-]?(?:no|num|number))?|s/n|sn)"""
-    rf"""(?!["']|\\")[ \t]*[:=#][ \t]*"""
-    rf"""|{_KV_KEY_PAT}(?!["']|\\")[ \t]*[:=][ \t]*))""",
+    rf"""(?!["']|\\")[ \t\u00a0]*[:=#][ \t\u00a0]*"""
+    rf"""|{_KV_KEY_PAT}(?!["']|\\")[ \t\u00a0]*[:=][ \t\u00a0]*))""",
     re.IGNORECASE,
 )
 _UQ_VAL_RE = re.compile(r"""[^\s,;)"'&}]+""")
@@ -216,9 +216,9 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
     "holly", "iris", "ivory", "lance", "lily", "mason", "mercy", "olive", "pearl", "penny",
     "robin", "roman", "sandy", "stone", "storm", "sunny", "victor", "violet", "winter",
 })
-_MAC_KEYS: frozenset[str] = frozenset(
-    {"mac_address", "macaddress", "mac", "bt_mac", "btmac", "device_mac", "devicemac"}
-)
+_MAC_KEYS: frozenset[str] = frozenset({
+    "mac_address", "macaddress", "mac", "bt_mac", "btmac", "device_mac", "devicemac",
+})
 _MAC_KEY_TOKENS: tuple[str, ...] = ("mac_addr", "macaddr", "_mac", "mac_", "btmac", "devicemac")
 _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -388,7 +388,12 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
             before, tail = body[: sq_m.start()], body[sq_m.start() :]
             if "@" in before:
                 return f"{match.group(1)}<redacted>@{before.rsplit('@', 1)[1]}{tail}@"
-            if ":" not in before or _HOST_PORT_RE.match(before):
+            after_at = match.string[match.end() : match.end() + 128]
+            if (
+                tail[1:2] in (",", " ", "\t")
+                and (":" not in before or _HOST_PORT_RE.match(before))
+                and _AFTER_AT_EMAIL_RE.match(after_at) is not None
+            ):
                 return match.group(0)
     return f"{match.group(1)}<redacted>@"
 
@@ -737,7 +742,7 @@ def _scrub_compact_mac_repl(match: re.Match[str]) -> str:
 
 
 def _scrub_secrets_and_net(cleaned: str) -> str:
-    if " " in cleaned or "\t" in cleaned:
+    if " " in cleaned or "\t" in cleaned or "\u00a0" in cleaned:
         cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
     if "_" in cleaned or "-" in cleaned:
         cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
@@ -808,6 +813,15 @@ def _is_sensitive_key(key: str | None) -> bool:
     )
 
 
+_MAC_NUM_RE = re.compile(r"^(?:[a-z0-9_]*(?<!h)(?<!tar)(?<!su))?mac[0-9]{1,3}$")
+
+
+def _key_to_str(key: object) -> str:
+    if isinstance(key, (bytes, bytearray, memoryview)):
+        return bytes(key).decode("utf-8", errors="replace")
+    return str(key)
+
+
 @functools.lru_cache(maxsize=512)
 def _is_mac_key(key: str | None) -> bool:
     if key is None:
@@ -819,6 +833,7 @@ def _is_mac_key(key: str | None) -> bool:
     )
     return (
         lower in _MAC_KEYS or leaf in _MAC_KEYS or suf
+        or _MAC_NUM_RE.match(leaf) is not None
         or any(t in lower for t in _MAC_KEY_TOKENS)
     )
 
@@ -864,7 +879,7 @@ def _scrub_container(
                 budget[0] -= 1
                 out["[REDACTED]"] = "[REDACTED]"
                 continue
-            raw_k = str(k)
+            raw_k = _key_to_str(k)
             clean_k = _scrub_scalar_text(raw_k, key=None, str_cache=str_cache)
             if v is not None and (_is_sensitive_key(raw_k) or _is_sensitive_key(clean_k)):
                 budget[0] -= 1
@@ -883,12 +898,9 @@ def _scrub_container(
         if budget[0] <= 0:
             res.append("[REDACTED]")
             break
-        res.append(
-            _scrub_diag_value(
-                item, key=key, _depth=depth + 1, _seen=next_seen,
-                _budget=budget, _str_cache=str_cache,
-            )
-        )
+        res.append(_scrub_diag_value(
+            item, key=key, _depth=depth + 1, _seen=next_seen, _budget=budget, _str_cache=str_cache
+        ))
     return sorted(res, key=str) if isinstance(value, (set, frozenset)) else res
 
 
@@ -909,19 +921,19 @@ def _scrub_diag_value(
             value, key=key, depth=_depth, seen=_seen, budget=budget, str_cache=str_cache
         )
     budget[0] -= 1
-    if value is None or isinstance(value, (bool, int)):
+    if value is None or isinstance(value, bool):
         return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
+    if isinstance(value, (int, float)):
+        return "[REDACTED]" if _is_mac_key(key) else (
+            value if (isinstance(value, int) or math.isfinite(value)) else None
+        )
     if isinstance(value, str):
         return _scrub_scalar_text(value, key=key, str_cache=str_cache)
     if isinstance(value, os.PathLike):
         rp = os.fspath(value)
         txt = rp.decode("utf-8", errors="replace") if isinstance(rp, bytes) else str(rp)
-    elif isinstance(value, (bytes, bytearray, memoryview)):
-        txt = bytes(value).decode("utf-8", errors="replace")
     else:
-        txt = str(value)
+        txt = _key_to_str(value)
     return _scrub_scalar_text(txt, key=key, str_cache=str_cache)
 
 
