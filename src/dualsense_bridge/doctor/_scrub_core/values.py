@@ -1,4 +1,4 @@
-"""Pure-stdlib leaf quoted/multiline value scanners, URL boundary splitters & env token sets."""
+"""Pure-stdlib leaf quoted/multiline value scanners, quoted-key walker & env token sets."""
 
 from __future__ import annotations
 
@@ -6,11 +6,6 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-_KNOWN_SCHEME_PREFIX_RE = re.compile(
-    r"(?:https?|ftp|sftp|ws|wss|file|ssh|ldaps?|smtp|imap|pop3|redis|postgres(?:ql)?"
-    r"|mysql|mongodb|amqps?|socks5?|smb|rdp)://",
-    re.IGNORECASE,
-)
 _OPEN_QUOTE_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n,;)}]\"'.!?")
 _QUOTED_NEXT_KEY_RE = re.compile(r"""^(?:\\"|["'])[A-Za-z0-9_/-]{1,64}(?:\\"|["'])[ \t]*[:=#]""")
 _BEFORE_KV_ASSIGN_RE = re.compile(
@@ -64,18 +59,28 @@ def _is_opening_kv_quote(text: str, quote_pos: int, after_pos: int, q_tok: str) 
     return q_pos != -1 and text.find("\n", win_end, q_pos) == -1
 
 
+def _is_esq_inner_apos(text: str, pos: int, start: int, lim: int, last_esq: int) -> bool:
+    if pos + 1 < lim and text[pos + 1].isalnum():
+        return True
+    return pos < last_esq and pos > start and text[pos - 1] in "sSnN"
+
+
 def scan_edq_val(text: str, start: int, q: str = '"') -> tuple[int, str, str, str]:
     """Scan escaped-quoted (\\\" or \\') values with triple-quote, PEM & mod-4 parity."""
     tok = f"\\{q}"
     if text.startswith(tok * 3, start):
         return _scan_triple_quoted_val(text, start, tok * 3)
     i, n, bs, cand = start + 2, len(text), 0, -1
-    while i < n and text[i] not in "\r\n":
+    eol = n if (nl := text.find("\n", i)) == -1 else nl
+    last_esq = text.rfind("\\'", i, eol) if q == "'" else -1
+    while i < eol and text[i] != "\r":
         if text[i] == "\\":
             bs, i = bs + 1, i + 1
             continue
         if text[i] == q:
-            if bs % 2 == 0 and not (q == "'" and i + 1 < n and text[i + 1].isalnum()):
+            if bs % 2 == 0 and not (
+                q == "'" and _is_esq_inner_apos(text, i, start + 2, eol, last_esq)
+            ):
                 return i, text[start + 2 : i], tok, tok
             if bs % 4 == 1:
                 if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1, tok):
@@ -129,7 +134,12 @@ def _scan_ml_line_quotes(
             continue
         if (
             edq and ch == q and bs % 2 == 0 and bare_dq == -1
-            and not (q == "'" and j + 1 < lim and text[j + 1].isalnum())
+            and not (
+                q == "'" and (
+                    (j + 1 < lim and text[j + 1].isalnum())
+                    or (j > line_s and text[j - 1] in "sSnN")
+                )
+            )
         ):
             bare_dq = j
             break
@@ -336,401 +346,6 @@ _AMBIGUOUS_ENGLISH_WORDS: frozenset[str] = frozenset({
     "robin", "roman", "sandy", "stone", "storm", "sunny", "victor", "violet", "winter",
 })
 
-_WRAPPED_URL_CLOSE: dict[str, str] = {
-    "[": "]", "{": "}", "(": ")", '"': '"', "'": "'", "`": "`", "|": "|", "«": "»",
-    "「": "」", "『": "』", "【": "】", "（": "）", "“": "”", "\u201e": "\u201c", "‘": "’",
-}
-_WRAP_NEXT_DELIMS = ",;:=]})\"'`|»」』】）”\u201c’"
-_PAREN_UI_RE = re.compile(r"[A-Za-z0-9._~%!$&'*+:-]+")
-_STRICT_HOST_RE = re.compile(
-    r"(?:localhost(?::\d{1,5})?|\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_~.-]+)?\](?::\d{1,5})?"
-    r"|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d{1,5})?|(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?)",
-    re.IGNORECASE,
-)
-_AFTER_AT_EMAIL_RE = re.compile(r"(?:[A-Za-z0-9-]++\.)++[A-Za-z]{2,}+(?![A-Za-z0-9.:/'?#])")
-_BARE_CSV_EMAIL_RE = re.compile(
-    r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]++\.)++[A-Za-z]{2,}+(?![A-Za-z0-9.:/'?#])"
-)
-
-
-def _skip_obf_markers(text: str, pos: int, url_end: int) -> int:
-    while pos < url_end and text[pos] == "\x01":
-        pos += 1
-    return pos
-
-
-def _is_wrap_delim_at(text: str, pos: int, url_end: int) -> bool:
-    if pos >= url_end:
-        return False
-    return text[pos] in _WRAP_NEXT_DELIMS or text.startswith('\\"', pos)
-
-
-def _is_paren_userinfo_csv(text: str, url_start: int, close_i: int, url_end: int) -> bool:
-    scheme_end = text.find("://", url_start, close_i)
-    before = text[(scheme_end + 3 if scheme_end != -1 else url_start) : close_i].replace("\x01", "")
-    if not before or any(c in before for c in "/@[") or before.lower().startswith("localhost"):
-        return False
-    at_pos = text.find("@", close_i + 2, min(url_end, close_i + 130))
-    if at_pos == -1 or _PAREN_UI_RE.fullmatch(text, close_i + 2, at_pos) is None:
-        return False
-    if _STRICT_HOST_RE.fullmatch(before) is not None and (
-        _AFTER_AT_EMAIL_RE.match(text, at_pos + 1) is not None or ":" in before
-    ):
-        return False
-    outer_lp, rbal = 0, 0
-    for k in range(url_start - 2, max(-1, url_start - 4096), -1):
-        c = text[k]
-        if c == "\n":
-            break
-        if c == ")":
-            rbal += 1
-        elif c == "(":
-            rbal, outer_lp = (rbal - 1, outer_lp) if rbal > 0 else (0, outer_lp + 1)
-    unmatched_rp, bal = 0, 0
-    for j in range(close_i + 2, min(url_end, at_pos + 256)):
-        if text[j] == "(":
-            bal += 1
-        elif text[j] == ")":
-            bal, unmatched_rp = (bal - 1, unmatched_rp) if bal > 0 else (0, unmatched_rp + 1)
-    return unmatched_rp > outer_lp
-
-
-def _find_bare_csv_url_split(text: str, url_start: int, url_end: int) -> int:
-    scheme_end = text.find("://", url_start, url_end)
-    if scheme_end == -1:
-        return -1
-    host_start = scheme_end + 3
-    for j in range(host_start, min(url_end, host_start + 260)):
-        ch = text[j]
-        if ch in "/?#":
-            return -1
-        if ch == "@":
-            host_start = j + 1
-            continue
-        if ch not in ",;|":
-            continue
-        trim_j = j
-        while trim_j > host_start and text[trim_j - 1] in "\x01»」』】）”\u201c’`":
-            trim_j -= 1
-        host_clean = text[host_start:trim_j].replace("\x01", "")
-        if _STRICT_HOST_RE.fullmatch(host_clean) is None:
-            continue
-        aft = _skip_obf_markers(text, j + 1, url_end)
-        if aft >= url_end:
-            return -1
-        aft_clean = text[aft : min(url_end, aft + 256)].replace("\x01", "")
-        if (
-            _BARE_CSV_EMAIL_RE.match(aft_clean) is not None
-            or _KNOWN_SCHEME_PREFIX_RE.match(aft_clean) is not None
-            or aft_clean.startswith("mailto:")
-        ):
-            return trim_j
-        return -1
-    return -1
-
-
-def _build_url_span_ctx(
-    text: str, url_start: int, url_end: int, want_close: str
-) -> tuple[int, int, int, int, int, int, bool]:
-    scheme_end = text.find("://", url_start, url_end)
-    auth_s = scheme_end + 3 if scheme_end != -1 else url_start
-    fs = text.find("/", auth_s, url_end)
-    fq = text.find("?", auth_s, url_end)
-    fh = text.find("#", auth_s, url_end)
-    last_at_any = text.rfind("@", auth_s, url_end)
-    last_close = text.rfind(want_close, url_start, url_end)
-    has_next_cell = (
-        last_at_any > auth_s
-        or text.find("://", auth_s, url_end) != -1
-        or text.find("mailto:", auth_s, url_end) != -1
-    )
-    return (
-        auth_s,
-        url_end if fs == -1 else fs,
-        url_end if fq == -1 else fq,
-        url_end if fh == -1 else fh,
-        last_at_any,
-        last_close,
-        has_next_cell,
-    )
-
-
-def _is_sq_close_split(
-    text: str, close_i: int, nxt_i: int, url_start: int, url_end: int,
-    ctx: tuple[int, int, int, int, int, int, bool], last_at_before: int,
-) -> bool:
-    nxt = text[nxt_i]
-    if nxt in "}]\"'`|»」』】）”\u201c’":
-        return True
-    if nxt == ")":
-        return url_start >= 2 and text[url_start - 2] == "("
-    if nxt not in ",;:=":
-        return False
-    auth_s, first_slash, _, _, last_at_any, _, _ = ctx
-    host_s = last_at_before + 1 if last_at_before >= auth_s else auth_s
-    if close_i < first_slash:
-        if close_i - host_s > 255:
-            return False
-        if _STRICT_HOST_RE.fullmatch(text[host_s:close_i].replace("\x01", "")) is None:
-            return False
-    if last_at_any <= nxt_i:
-        return True
-    aft = _skip_obf_markers(text, nxt_i + 1, url_end)
-    if aft >= url_end:
-        return True
-    aft_clean = text[aft : min(url_end, aft + 256)].replace("\x01", "")
-    at_rel = aft_clean.find("@")
-    if at_rel == -1:
-        return True
-    before_at = aft_clean[:at_rel]
-    if any(c in before_at for c in "'\"{[="):
-        return True
-    if "," in before_at and _BARE_CSV_EMAIL_RE.match(aft_clean[before_at.rfind(",") + 1 :]):
-        return True
-    return _starts_next_cell_token(aft_clean)
-
-
-def _find_edq_url_close(text: str, url_start: int, url_end: int) -> int:
-    bs = 0
-    for i in range(url_start, url_end):
-        ch = text[i]
-        if ch == "\\":
-            bs += 1
-            continue
-        if ch == '"' and bs % 4 == 1:
-            nxt_i = _skip_obf_markers(text, i + 1, url_end)
-            if nxt_i >= url_end or _is_wrap_delim_at(text, nxt_i, url_end):
-                return i - 1
-        bs = 0
-    return _find_bare_csv_url_split(text, url_start, url_end)
-
-
-def _starts_next_cell_token(aft_clean: str) -> bool:
-    return (
-        _BARE_CSV_EMAIL_RE.match(aft_clean) is not None
-        or _KNOWN_SCHEME_PREFIX_RE.match(aft_clean) is not None
-        or aft_clean.startswith("mailto:")
-    )
-
-
-_TRAIL_WRAP_PUNCT: frozenset[str] = frozenset(".,;!?:)]}\"'|»」』】）”\u201c’\x01")
-_OPEN_CELL_WRAP: frozenset[str] = frozenset("\"'`«「『【（“„‘([")
-
-
-def _skip_outer_url_sep(text: str, pos: int, url_end: int) -> int:
-    aft = _skip_obf_markers(text, pos, url_end)
-    while aft < url_end:
-        if text.startswith('\\"', aft):
-            aft = _skip_obf_markers(text, aft + 2, url_end)
-        elif text[aft] in "\"')]}":
-            aft = _skip_obf_markers(text, aft + 1, url_end)
-        else:
-            break
-    if aft < url_end and text[aft] in ",;:|":
-        aft = _skip_obf_markers(text, aft + 1, url_end)
-        if aft < url_end and text[aft] in _OPEN_CELL_WRAP:
-            aft = _skip_obf_markers(text, aft + 1, url_end)
-    return aft
-
-
-def _is_trailing_wrap_punct(text: str, pos: int, url_end: int) -> bool:
-    if pos >= url_end or (pos + 1 == url_end and text[pos] == "?"):
-        return True
-    return all(ch in _TRAIL_WRAP_PUNCT for ch in text[pos:url_end])
-
-
-def _should_split_wrap_qf(
-    text: str, close_i: int, url_end: int, want_open: str, first_qf: int, first_h: int,
-    last_close: int, has_next_cell: bool,
-) -> bool:
-    if has_next_cell:
-        aft = _skip_outer_url_sep(text, close_i + 1, url_end)
-        if (
-            aft < url_end
-            and text[aft].isalnum()
-            and _starts_next_cell_token(text[aft : min(url_end, aft + 256)].replace("\x01", ""))
-        ):
-            return True
-    if close_i < last_close or close_i < first_qf:
-        return False
-    if _is_trailing_wrap_punct(text, close_i + 1, url_end):
-        return True
-    if want_open in ("|", "`"):
-        return False
-    rem = text[close_i + 1 : url_end]
-    if any(c in rem for c in "&=#?"):
-        return False
-    nxt_i = _skip_obf_markers(text, close_i + 1, url_end)
-    if _is_wrap_delim_at(text, nxt_i, url_end):
-        return True
-    if want_open not in "「『【（":
-        return False
-    return not (close_i >= first_h and any(c in rem for c in "_0123456789/"))
-
-
-def _should_split_wrap_url(
-    text: str, close_i: int, url_end: int, want_open: str, want_close: str,
-    ctx: tuple[int, int, int, int, int, int, bool], last_at_before: int,
-) -> bool:
-    if close_i + 1 >= url_end:
-        return True
-    auth_s, first_slash, first_q, first_h, last_at_any, last_close, has_next_cell = ctx
-    first_qf = min(first_q, first_h)
-    if close_i < first_slash and close_i < first_qf:
-        if last_at_any <= close_i:
-            return True
-        host_s = last_at_before + 1 if last_at_before >= auth_s else auth_s
-        if close_i - host_s > 255:
-            return False
-        if _STRICT_HOST_RE.fullmatch(text[host_s:close_i].replace("\x01", "")) is None:
-            return False
-        aft = _skip_outer_url_sep(text, close_i + 1, url_end)
-        aft_clean = text[aft : min(url_end, aft + 256)].replace("\x01", "")
-        if _starts_next_cell_token(aft_clean):
-            return True
-        at_rel = aft_clean.find("@")
-        if at_rel != -1 and want_close in aft_clean[:at_rel]:
-            return _starts_next_cell_token(aft_clean[aft_clean[:at_rel].rfind(want_close) + 1 :])
-        return False
-    if first_qf < url_end:
-        return _should_split_wrap_qf(
-            text, close_i, url_end, want_open, first_qf, first_h, last_close, has_next_cell
-        )
-    return True
-
-
-_SAFE_MD_WORDS = (
-    r"ok|all|pass|passed|fail|failed|warn|warning|error|info|debug|done|yes|no|true|false"
-    r"|ready|healthy|unhealthy|active|inactive|idle|online|offline|open|closed|pending"
-    r"|skipped|blocked|timeout|not-found|good|bad|up|down|get|post|put|patch|delete|head"
-    r"|работает|готово|ошибка|успешно|норма|активен|отключен|подключен|пройдено|ок"
-)
-_SAFE_MD_CELL_RE = re.compile(
-    rf"^(?:(?:{_SAFE_MD_WORDS})|[1-5][0-9]{{2}}"
-    r"|[0-9]+(?:\.[0-9]+)?(?:ms|us|ns|s|%|px|kb|mb|gb|hz)"
-    r"|(?:status|state|level|result|http|latency|mode|env|ver|version)"
-    rf"=(?:{_SAFE_MD_WORDS}|[1-5][0-9]{{2}}|[0-9]+(?:\.[0-9]+)?(?:ms|s|%))"
-    r"|v[0-9]+(?:\.[0-9]+){1,2}|https?://\S+)$",
-    re.IGNORECASE,
-)
-
-
-def _md_pipe_split(text: str, first_qf: int, last_close: int, url_end: int) -> int:
-    if url_end < len(text) and text[url_end] in " \t" and last_close >= first_qf:
-        nl = text.find("\n", url_end)
-        np = text.find("|", url_end, nl if nl != -1 else len(text))
-        words = text[last_close + 1 : np].split() if np != -1 else []
-        if 1 <= len(words) <= 4 and all(_SAFE_MD_CELL_RE.match(w) for w in words):
-            return last_close
-    if text.count("|", first_qf + 1, last_close) > 16:
-        return -1
-    pos = first_qf + 1
-    while (p := text.find("|", pos, last_close)) != -1:
-        cells = text[p + 1 : last_close].split("|")
-        if cells and all((c := cell.strip()) and _SAFE_MD_CELL_RE.match(c) for cell in cells):
-            return p
-        pos = p + 1
-    return -1
-
-
-def _fast_pipe_bt_qf_close(
-    text: str, url_start: int, url_end: int, want_open: str,
-    ctx: tuple[int, int, int, int, int, int, bool],
-) -> int:
-    _, first_slash, first_q, first_h, _, last_close, has_next_cell = ctx
-    first_qf = min(first_q, first_h)
-    if has_next_cell or first_qf >= url_end or last_close < first_slash:
-        return -2
-    if want_open == "|" and (p1 := _md_pipe_split(text, first_qf, last_close, url_end)) != -1:
-        return p1
-    if _is_trailing_wrap_punct(text, last_close + 1, url_end):
-        return last_close
-    return _find_bare_csv_url_split(text, url_start, url_end)
-
-
-def _find_sym_wrap_close(
-    text: str, url_start: int, url_end: int, want_open: str,
-    ctx: tuple[int, int, int, int, int, int, bool],
-) -> int:
-    if want_open in ("|", "`"):
-        fast = _fast_pipe_bt_qf_close(text, url_start, url_end, want_open, ctx)
-        if fast != -2:
-            return fast
-    auth_s, first_slash, _, _, last_at_any, _, _ = ctx
-    pos, prev_at_scan, last_at = url_start, auth_s, -1
-    while pos < url_end:
-        i = text.find(want_open, pos, url_end)
-        if i == -1:
-            break
-        bs, k = 0, i - 1
-        while k >= url_start and text[k] == "\\":
-            bs, k = bs + 1, k - 1
-        if bs % 2 != 0:
-            pos = i + 1
-            continue
-        if last_at_any >= prev_at_scan:
-            at_p = text.rfind("@", prev_at_scan, i)
-            if at_p != -1:
-                last_at = at_p
-            prev_at_scan = i
-        host_s = last_at + 1 if last_at >= auth_s else auth_s
-        if want_open in ("'", "|", "`") and i < first_slash and i - host_s > 255:
-            next_at = text.find("@", i + 1, first_slash) if last_at_any > i else -1
-            pos = next_at + 1 if next_at != -1 else first_slash
-            continue
-        if want_open in ("|", "`"):
-            if _should_split_wrap_url(text, i, url_end, want_open, want_open, ctx, last_at):
-                return i
-            pos = i + 1
-            continue
-        nxt_i = _skip_obf_markers(text, i + 1, url_end)
-        if _is_wrap_delim_at(text, nxt_i, url_end) and (
-            want_open != "'"
-            or _is_sq_close_split(text, i, nxt_i, url_start, url_end, ctx, last_at)
-        ):
-            return i
-        pos = i + 1
-    return _find_bare_csv_url_split(text, url_start, url_end)
-
-
-def _find_wrapped_url_close(text: str, url_start: int, url_end: int) -> int:
-    if url_start >= 2 and text[url_start - 2 : url_start] == '\\"':
-        return _find_edq_url_close(text, url_start, url_end)
-    want_open = text[url_start - 1] if url_start > 0 else ""
-    want_close = _WRAPPED_URL_CLOSE.get(want_open)
-    if want_close is None:
-        return _find_bare_csv_url_split(text, url_start, url_end)
-    ctx = _build_url_span_ctx(text, url_start, url_end, want_close)
-    if want_open in ('"', "'", "`", "|"):
-        return _find_sym_wrap_close(text, url_start, url_end, want_open, ctx)
-    depth, is_uni, last_at = 0, not want_open.isascii(), -1
-    for i in range(url_start, url_end):
-        ch = text[i]
-        if ch == "@":
-            last_at = i
-            continue
-        if ch == want_open:
-            depth += 1
-            continue
-        if ch != want_close:
-            continue
-        if depth > 0:
-            depth -= 1
-            continue
-        if is_uni:
-            if _should_split_wrap_url(text, i, url_end, want_open, want_close, ctx, last_at):
-                return i
-            continue
-        nxt_i = _skip_obf_markers(text, i + 1, url_end)
-        if _is_wrap_delim_at(text, nxt_i, url_end) and (
-            want_open != "("
-            or text[nxt_i] not in ",;:"
-            or not _is_paren_userinfo_csv(text, url_start, i, url_end)
-        ):
-            return i
-    return _find_bare_csv_url_split(text, url_start, url_end)
-
-
 _KEY_ESC_MAP: dict[str, str] = {
     "a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
     "\\": "\\", "'": "'", '"': '"', "/": "/",
@@ -835,11 +450,15 @@ def _scrub_quoted_val_at(
         and match_py_str_prefix(text, val_start) == 0
     ):
         if crossed_nl and _NEXT_HDR_KV_LINE_RE.match(text, val_start) is not None:
-            return None
+            vls = text.rfind("\n", 0, val_start) + 1
+            kls = text.rfind("\n", 0, key_pos) + 1
+            if (val_start - vls) <= (key_pos - kls):
+                return None
         end_pos, repl = scan_raw_hdr(text, val_start, key_pos, kq, close_cache)
         return max(val_start, end_pos), repl
     scanned = scan_val(
-        text, val_start, quoted_only, kq=kq, crossed_nl=crossed_nl, close_cache=close_cache,
+        text, val_start, quoted_only, kq=kq, crossed_nl=crossed_nl,
+        close_cache=close_cache, key_pos=key_pos,
     )
     if scanned is None:
         return None
@@ -899,7 +518,7 @@ def _scrub_quoted_key_pass(
     safe_vals: frozenset[str], safe_hdr_vals: frozenset[str],
 ) -> str:
     n, i, emitted, kq = len(text), 0, 0, (f"\\{q}" if edq else q)
-    close_cache: list[Any] = [None, None, None]
+    close_cache: list[Any] = [None, None, None, None, None]
     out: list[str] = []
     seps = [-2, -2, -2, -1, -1]
     while (i := _next_sep_jump(text, i, n, seps)) < n:
@@ -992,8 +611,13 @@ def search_prefix_near_sep(
     return None
 
 
+ACTIVE_ENV_SKIP = _ACTIVE_ENV_SKIP
+AMBIGUOUS_ENGLISH_WORDS = _AMBIGUOUS_ENGLISH_WORDS
+ML_LOG_ONLY_RE = _ML_LOG_ONLY_RE
+WRAP_VAL_CLOSE = _WRAP_VAL_CLOSE
+
 __all__ = [
-    "_ACTIVE_ENV_SKIP", "_AMBIGUOUS_ENGLISH_WORDS", "_STRICT_HOST_RE", "_WRAP_VAL_CLOSE",
-    "_find_wrapped_url_close", "match_py_str_prefix", "scan_edq_val", "scan_quoted_val",
-    "scan_wrapped_val", "scrub_quoted_keys", "search_prefix_near_sep",
+    "ACTIVE_ENV_SKIP", "AMBIGUOUS_ENGLISH_WORDS", "ML_LOG_ONLY_RE", "WRAP_VAL_CLOSE",
+    "match_py_str_prefix", "scan_edq_val", "scan_quoted_val", "scan_wrapped_val",
+    "scrub_quoted_keys", "search_prefix_near_sep",
 ]

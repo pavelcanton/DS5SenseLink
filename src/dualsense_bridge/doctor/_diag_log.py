@@ -246,6 +246,18 @@ class _RetryRotatingFileHandler(logging.handlers.RotatingFileHandler):
         if not self.delay:
             self.stream = self._open()
 
+    @override
+    def handleError(self, record: logging.LogRecord) -> None:
+        if not logging.raiseExceptions or not sys.stderr:
+            return
+        import traceback
+
+        with contextlib.suppress(OSError, ValueError):
+            raw = traceback.format_exc()
+            sys.stderr.write(scrub_pii_text(raw)[:_MAX_RECORD_CHARS])
+            if not raw.endswith("\n"):
+                sys.stderr.write("\n")
+
 
 class _GuardedRotatingFileHandler(logging.Handler):
     """Symlink/reparse-guarded composition wrapper over RotatingFileHandler."""

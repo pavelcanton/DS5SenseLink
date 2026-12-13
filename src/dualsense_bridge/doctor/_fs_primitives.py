@@ -26,6 +26,15 @@ from dualsense_bridge.doctor._scrub import (
     mask_mac_address,
     scrub_pii_text,
 )
+from dualsense_bridge.doctor._scrub_core.obf import (
+    OBF_STRIP_RE as _OBF_STRIP_RE,
+)
+from dualsense_bridge.doctor._scrub_core.obf import (
+    prepare_url_obf_text,
+)
+from dualsense_bridge.doctor._scrub_core.url_bounds import (
+    find_wrapped_url_close as _find_wrapped_url_close,
+)
 from dualsense_bridge.doctor._scrub_json import (
     mask_embedded_json_spans as _mask_embedded_json_spans,
 )
@@ -41,8 +50,6 @@ from dualsense_bridge.doctor._scrub_json import (
 from dualsense_bridge.doctor._scrub_json import (
     scrub_json_text as _scrub_json_text,
 )
-from dualsense_bridge.doctor._scrub_obf import _OBF_STRIP_RE, prepare_url_obf_text
-from dualsense_bridge.doctor._scrub_values import _find_wrapped_url_close
 
 MAX_MANIFEST_BYTES: int = 256 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
@@ -55,7 +62,7 @@ _GET_FINAL_PATH_FN: Callable[..., int] | None = None
 
 _UNICODE_LINE_BREAK_RE = re.compile(r"[\x85\u2028\u2029]+")
 _CTRL_CHARS_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]+"
+    r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]+"
 )
 _WIN_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_\\])\\(?i:Users|Windows|Program Files(?: \(x86\))?|ProgramData)"

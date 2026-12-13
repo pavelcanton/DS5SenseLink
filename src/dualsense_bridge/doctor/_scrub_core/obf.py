@@ -6,8 +6,6 @@ import ipaddress
 import json
 import re
 
-from ._scrub_values import _ML_LOG_ONLY_RE
-
 _IPV6_BODY = r"(?:[0-9A-Fa-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})"
 _ANSI_ESC_PAT = (
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?|[@-Z\\-_])"
@@ -15,7 +13,7 @@ _ANSI_ESC_PAT = (
     r"|\x9d[^\x9c\x07\r\n]*(?:\x9c|\x07)?"
 )
 _ANSI_ESC_RE = re.compile(_ANSI_ESC_PAT)
-_ZW_BIDI_PAT = r"[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+_ZW_BIDI_PAT = r"[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
 _ZW_BIDI_RE = re.compile(_ZW_BIDI_PAT + "+")
 _ESCAPE_OR_ZW_RE = re.compile(rf"(?:{_ANSI_ESC_PAT}|{_ZW_BIDI_PAT})+")
 _CTRL_SPACE_RE = re.compile(
@@ -860,139 +858,21 @@ def find_line_edq_close(text: str, start: int, lim: int, q: str = '"') -> int:
         if text[j] == "\\":
             bs += 1
             continue
-        if text[j] == q and (
-            bs % 4 == 1 or (bs == 0 and not (q == "'" and j + 1 < lim and text[j + 1].isalnum()))
-        ):
+        if text[j] == q and (bs % 4 == 1 or (bs == 0 and q == '"')):
             return -1 if bs == 0 else j
         bs = 0
     return -1
 
 
-def skip_yaml_lead_lines(text: str, start: int) -> tuple[int, int] | None:
-    """Skip optional inline '# comment' and up to 3 blank/comment lines before YAML value."""
-    n, pos = len(text), start
-    if pos < n and text[pos] == "#" and (pos := text.find("\n", pos)) == -1:
-        return None
-    if pos >= n or text[pos] not in "\r\n":
-        return None
-    pos += 2 if text.startswith("\r\n", pos) else 1
-    for _ in range(4):
-        if pos >= n:
-            return None
-        i, eol = _skip_ws(text, pos, n), _line_lim(text, pos)
-        if i == eol or text[i] in "\r#":
-            pos = eol + 1
-            continue
-        return pos, i
-    return None
-
-
-_YAML_BLOCK_SCALAR_RE = re.compile(
-    r"[|>](?:[+-](?P<ind1>[1-9])?|(?P<ind2>[1-9])[+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n"
-)
-
-
-def _skip_ws(text: str, pos: int, lim: int) -> int:
-    while pos < lim and text[pos] in " \t":
-        pos += 1
-    return pos
-
-
-def _line_lim(text: str, pos: int) -> int:
-    return len(text) if (lim := text.find("\n", pos)) == -1 else lim
-
-
-def is_yaml_dash_item(text: str, pos: int) -> bool:
-    return pos < len(text) and text[pos] == "-" and (
-        pos + 1 >= len(text) or text[pos + 1] in " \t\r\n"
-    )
-
-
-def _scan_yaml_indented_cont(text: str, eol: int, min_gt: int) -> tuple[int, int, int]:
-    n, first_i, last_end, blanks = len(text), -1, eol - int(eol > 0 and text[eol - 1] == "\r"), 0
-    while eol < n:
-        cs = eol + 1
-        ci, ceol = _skip_ws(text, cs, n), _line_lim(text, cs)
-        cend = ceol - int(ceol > ci and text[ceol - 1] == "\r")
-        if ci == cend:
-            if (blanks := blanks + 1) > 2:
-                break
-            eol = ceol
-            continue
-        if ci - cs <= min_gt or is_yaml_dash_item(text, ci) or _ML_LOG_ONLY_RE.match(text, ci):
-            break
-        blanks, first_i, last_end, eol = 0, (ci if first_i == -1 else first_i), cend, ceol
-    return first_i, last_end, eol
-
-
-def _next_yaml_list_item(text: str, eol: int, min_ind: int) -> int:
-    n, scan_p, skipped = len(text), eol + 1, 0
-    while scan_p < n and skipped <= 3:
-        nxt_i, nxt_eol = _skip_ws(text, scan_p, n), _line_lim(text, scan_p)
-        if nxt_i == nxt_eol or (nxt_i < n and text[nxt_i] in "\r#"):
-            scan_p, skipped = nxt_eol + 1, skipped + 1
-            continue
-        return nxt_i if nxt_i - scan_p >= min_ind and is_yaml_dash_item(text, nxt_i) else -1
-    return -1
-
-
-def scan_yaml_list(
-    text: str, val_start: int, nl_i: int, min_ind: int
-) -> tuple[int, str, str, str] | None:
-    """Scan YAML list items (- val, - |, -\\n, - # cmt, empty items, wrapped cont)."""
-    n, pos, first_v, last_end = len(text), nl_i, -1, -1
-    while pos < n:
-        v = _skip_ws(text, pos + 1, n)
-        if v < n and text[v] == "*":
-            break
-        item_ind = pos - (text.rfind("\n", 0, pos) + 1)
-        if v >= n or text[v] in "#\r\n":
-            fi, le, eol = _scan_yaml_indented_cont(text, _line_lim(text, pos), item_ind)
-            if fi != -1:
-                first_v, last_end = (fi if first_v == -1 else first_v), le
-        elif _ML_LOG_ONLY_RE.match(text, v):
-            break
-        elif text[v] in "|>" and (blk := scan_yaml_block(text, v)) is not None:
-            first_v = v if first_v == -1 else first_v
-            last_end, eol = blk[0], _line_lim(text, blk[0])
-        else:
-            first_v = v if first_v == -1 else first_v
-            _, last_end, eol = _scan_yaml_indented_cont(text, _line_lim(text, v), item_ind)
-        if eol >= n or (pos := _next_yaml_list_item(text, eol, min_ind)) == -1:
-            break
-    if first_v == -1:
-        return None
-    return last_end, text[first_v:last_end], text[val_start:first_v], ""
-
-
-def scan_yaml_block(text: str, val_start: int) -> tuple[int, str, str, str] | None:
-    """Scan bounded YAML literal/folded block scalar (| / >) honoring explicit indent."""
-    if (m := _YAML_BLOCK_SCALAR_RE.match(text, val_start)) is None:
-        return None
-    ind_s, ls = m.group("ind1") or m.group("ind2"), text.rfind("\n", 0, val_start) + 1
-    min_ind = (_skip_ws(text, ls, val_start) - ls + int(ind_s)) if ind_s else 0
-    lim, pos, first_v, last_end, blanks = min(len(text), m.end() + 8192), m.end(), -1, -1, 0
-    while pos < lim:
-        i, eol = _skip_ws(text, pos, lim), _line_lim(text, pos)
-        line_end = eol - int(eol > i and text[eol - 1] == "\r")
-        if i == line_end:
-            if first_v == -1 and (blanks := blanks + 1) > 2:
-                break
-            pos = eol + 1
-            continue
-        ind = i - pos
-        if ind == 0 or (min_ind and ind < min_ind) or _ML_LOG_ONLY_RE.match(text, i):
-            break
-        first_v, min_ind = (i if first_v == -1 else first_v), (ind if min_ind == 0 else min_ind)
-        last_end, pos = min(line_end, lim), eol + 1
-    if first_v == -1:
-        return None
-    return last_end, text[first_v:last_end], text[val_start:first_v], ""
-
+ANSI_ESC_RE = _ANSI_ESC_RE
+CTRL_SPACE_RE = _CTRL_SPACE_RE
+ESCAPE_OR_ZW_RE = _ESCAPE_OR_ZW_RE
+IPV6_BODY = _IPV6_BODY
+OBF_STRIP_RE = _OBF_STRIP_RE
 
 __all__ = [
-    "_ANSI_ESC_RE", "_CTRL_SPACE_RE", "_ESCAPE_OR_ZW_RE", "_IPV6_BODY", "_OBF_STRIP_RE",
-    "_skip_ws", "find_line_edq_close", "find_line_quote_close", "is_chained_rhs_value",
-    "is_quote_opener", "is_yaml_dash_item", "prepare_url_obf_text", "scan_balanced_qhdr_end",
-    "scan_yaml_block", "scan_yaml_list", "skip_yaml_lead_lines", "strip_ansi_and_ctrl",
+    "ANSI_ESC_RE", "CTRL_SPACE_RE", "ESCAPE_OR_ZW_RE", "IPV6_BODY", "OBF_STRIP_RE",
+    "find_line_edq_close", "find_line_quote_close", "is_chained_rhs_value",
+    "is_quote_opener", "prepare_url_obf_text", "scan_balanced_qhdr_end",
+    "strip_ansi_and_ctrl",
 ]

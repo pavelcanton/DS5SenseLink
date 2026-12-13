@@ -14,8 +14,11 @@ import socket
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from . import _scrub_obf as _obf
-from . import _scrub_values as _sv
+from ._scrub_core import obf as _obf
+from ._scrub_core import paths as _paths
+from ._scrub_core import url_bounds as _ub
+from ._scrub_core import values as _sv
+from ._scrub_core import yaml_scan as _ys
 from ._scrub_json import (
     _is_json_text_secret_key,
     _is_mac_key,
@@ -29,144 +32,11 @@ from ._scrub_json import (
     restore_masked_json_spans,
     scan_balanced_container,
     scan_prefix_value,
-    scan_yaml_indented_map,
     scrub_json_text,
 )
 from ._win32_toolhelp import extract_service_executable
 
-_ANSI_ESC_RE, _IPV6_BODY = _obf._ANSI_ESC_RE, _obf._IPV6_BODY
-
-_WIN_SYS_ROOTS = r"(?:Device|SystemRoot|Users|Windows|ProgramData|Program Files(?: \(x86\))?)"
-_QUOTED_PATH_PREFIX = (
-    r"(?:(?:\\\\\\\\[?.]|\\\\\?\?)\\\\(?:UNC\\\\[^\\\r\n\"'\s]+\\\\|Volume\{[0-9A-Fa-f-]+\}\\\\"
-    r"|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\"'\s]+\\\\)?"
-    rf"|\\\\{_WIN_SYS_ROOTS}\\\\|\\\\\\\\[^\\\r\n\"'\s]+\\\\(?:\\\\)?"
-    r"|\\\\[?.]\\(?:UNC\\[^\\\r\n\"'\s]+\\|Volume\{[0-9A-Fa-f-]+\}\\|[A-Za-z]:[\\/])?"
-    rf"|\\\\[^\\\r\n\"'\s]+\\|(?:\\/|/\\)[^\\/\r\n\"'\s]+[\\/]|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
-    r"|[A-Za-z]:(?:\\\\|[\\/]|[^\\/\r\n\"'\s]+(?:\\\\|[\\/]))"
-    r"|file://|//[^/\r\n\"'\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]"
-    r"|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|[\\/]))"
-)
-_ESCAPED_QUOTED_PATH_DQ_RE = re.compile(
-    r'(?<!\\)\\"(?:' + _QUOTED_PATH_PREFIX
-    + r'(?>\\\\\\\\|\\\\\\"|\\\\(?!\\")|\\[^\\"\r\n]|[^"\\\r\n])*+'
-    + r'|%[A-Za-z_][A-Za-z0-9_()]*%)\\"',
-    re.IGNORECASE,
-)
-_QUOTED_PATH_DQ_RE = re.compile(
-    r'(?<!\\)"(?:' + _QUOTED_PATH_PREFIX
-    + r'(?:\\"(?![\s,;.)\]}]|$)|\\[^"\r\n]|\\(?=")|[^\\\r\n"])++|%[A-Za-z_][A-Za-z0-9_()]*%)"',
-    re.IGNORECASE,
-)
-_QUOTED_PATH_SQ_RE = re.compile(
-    r"'(?:" + _QUOTED_PATH_PREFIX
-    + r"(?:[^\r\n']|'(?=[A-Za-z0-9\\]))+|%[A-Za-z_][A-Za-z0-9_()]*%)'",
-    re.IGNORECASE,
-)
-_NEXT_PATH_OR_FLAG = (
-    r"(?:[A-Za-z]:(?:\\\\|[\\/])|\\\\|(?:\\/|/\\)[^\\/\r\n\s]+[\\/]"
-    rf"|\\\\{_WIN_SYS_ROOTS}\\\\|\\(?:{_WIN_SYS_ROOTS}|\?\?)\\"
-    r"|file://|//[^/\r\n\s]+/|/(?:Users|home)/|/mnt/[a-z]/|~[\\/]|%[A-Za-z_]|--?[A-Za-z])"
-)
-_PROSE_STOPWORDS = (
-    r"(?:and|or|in|on|at|to|for|from|with|by|is|was|are|not|of|the|as|if|when"
-    r"|does|has|have|missing|failed|uses|using"
-    r"|не|и|в|на|с|по|из|к|от|для|при|как|что|или|но|а|у|о|до|за|без|под|над"
-    r"|был|была|было|были|найден|найдена|найдено|удалён|удален|открыт|закрыт"
-    r"|недоступен|недоступна|недоступно|отсутствует)\b"
-)
-_PATH_STOP = r"\s\\/\r\n\"',;:|<>?*()`«»「」『』【】（）“”„‘’"
-_KV_SENS_AHEAD = (
-    r"(?:(?:api|private)[ \t\u00a0]+key[ \t\u00a0]*[:=]"
-    r"|serial[ \t\u00a0]+(?:no|num|number)[ \t\u00a0]*[:=#]"
-    r"|mac[ \t\u00a0]+addr(?:ess(?:es)?|s)?[ \t\u00a0]*[:=#]|bearer[ \t\u00a0]+\S"
-    r"|[\w.-]{0,32}(?:serial|api_?key|token|pass(?:wd|word)?|secret|private_?key|auth(?:orization)?"
-    r"|cookie|cred(?:ential)?|mac(?:s|addr(?:ess(?:es)?|s)?)?"
-    r"|(?<![A-Za-z0-9])(?:s/n|s_n|sn|pwd)(?![A-Za-z]))[\w.-]{0,24}[ \t\u00a0]*[:=#])"
-)
-_KV_KEY_AHEAD = (
-    rf"(?:{_KV_SENS_AHEAD}|[\w.-]{{1,48}}(?:/[\w.-]{{1,32}})?(?:\*{{1,3}})?[ \t\u00a0]*:)"
-)
-_ANY_EQ_AHEAD = r"(?:[\w.-]{1,48}=)"
-_COMMA_SAFE = rf",(?=[^{_PATH_STOP}])(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})"
-_ATOM_CHAR = (
-    rf"(?:[^{_PATH_STOP}.!]|[.!](?![\s)\]}}]|$)|['\u2019`](?=\w)"
-    rf"|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_COMMA_SAFE})"
-)
-_BALANCED_PAREN = rf"\([^{_PATH_STOP}]+(?:[ \t]+[^{_PATH_STOP}]+){{0,12}}\)"
-_SEG_UNIT = rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})+"
-_DIR_UNIT = (
-    rf"(?:[^{_PATH_STOP}]|['\u2019`](?=\w)|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])"
-    rf"|{_COMMA_SAFE}|{_BALANCED_PAREN})+"
-)
-_ACRONYM_SLASH = (
-    r"(?-i:(?:[A-Z]{1,8}|[A-Z][a-z]{1,12}[A-Z][A-Za-z]{0,12})"
-    r"/[A-Z0-9][A-Z0-9-]{0,10})(?=$|[\s,;!?)\]}]|(?:\.(?=$|\s)))"
-)
-_TITLE_WORD = r"(?-i:[A-Z\u0401\u0410-\u042f][A-Za-z\u0401\u0451\u0410-\u044f]*)"
-_STOPWORD_NOT_TITLE = (
-    rf"(?:{_PROSE_STOPWORDS})(?![ \t]+(?!{_NEXT_PATH_OR_FLAG})(?![^\s/]+/){_TITLE_WORD})"
-)
-_BS_DIR_SEG = (
-    rf"(?:(?!{_KV_KEY_AHEAD}){_DIR_UNIT}"
-    rf"(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
-    rf"(?!{_ACRONYM_SLASH}){_DIR_UNIT}){{0,12}}(?:\\\\|\\))"
-)
-_FS_SWITCH_SEG = rf"(?:(?!{_KV_KEY_AHEAD})(?!{_ACRONYM_SLASH}){_DIR_UNIT}/)"
-_FS_DIR_SEG = (
-    rf"(?:(?!{_KV_KEY_AHEAD})(?!{_ACRONYM_SLASH}){_DIR_UNIT}"
-    rf"(?:,?[ \t]+(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
-    rf"(?!{_ACRONYM_SLASH}){_DIR_UNIT}){{0,12}}/)"
-)
-_BS_DIR_CHAIN = rf"{_BS_DIR_SEG}*(?:{_FS_SWITCH_SEG}{_FS_DIR_SEG}*)?"
-_NO_EXT_WORD = (
-    rf"(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})(?:[^{_PATH_STOP}.]"
-    rf"|['\u2019`](?=\w)|(?<=[sS])['\u2019](?=[ \t]+\w|[\\/])|{_BALANCED_PAREN})+"
-)
-_EXT_WORD = (
-    rf"(?!{_KV_KEY_AHEAD})(?!{_ANY_EQ_AHEAD})(?!\d+\.\d+(?=$|[\s,.;:!?)\]}}]))"
-    rf"(?:{_ATOM_CHAR}|{_BALANCED_PAREN})*\.[A-Za-z0-9]{{1,10}}"
-    r"(?=$|[\s\"',;:|<>?*().,;!`«»「」『』【】（）“”„‘’])"
-)
-_EXT_PATTERN = rf"(?:{_NO_EXT_WORD}[ \t]+){{0,5}}{_EXT_WORD}"
-_TAIL_WORD = (
-    rf"(?!{_STOPWORD_NOT_TITLE})(?!{_NEXT_PATH_OR_FLAG})(?!{_KV_KEY_AHEAD})"
-    rf"(?!{_ANY_EQ_AHEAD})(?!{_ACRONYM_SLASH})(?![-—–](?:\s|$)){_SEG_UNIT}"
-)
-_FINAL_SEGMENT = rf"(?:{_EXT_PATTERN}|{_SEG_UNIT}(?:[ \t]+{_TAIL_WORD}){{0,4}})?"
-_JSON_ESC_LB = (
-    r"(?:(?<=\\[nrtfb])|(?<=\\u000[0-9A-Fa-f])|(?<=\\u001[0-9A-Fa-f])"
-    r"|(?<=\\u0020)|(?<=\\u0085)|(?<=\\u00[Aa]0)|(?<=\\u202[89]))"
-)
-_BS_PATH_ROOT = (
-    r"(?:(?:\\\\\\\\[?.]|\\\\\?\?)\\\\(?:UNC\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\"
-    r"|Volume\{[0-9A-Fa-f-]+\}\\\\|[A-Za-z]:(?:\\\\|[\\/])|[^\\\r\n\s\"',;:|<>?*]+\\\\)?"
-    rf"|(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})(?:\\\\{_WIN_SYS_ROOTS}\\\\"
-    r"|\\\\\\\\[^\\\r\n\s\"',;:|<>?*]+\\\\|\\\\[^\\\r\n\s\"',;:|<>?*]+\\)"
-    r"|(?:\\\\[?.]|\\\?\?)\\(?:UNC\\[^\\\r\n\s\"',;:|<>?*]+\\|Volume\{[0-9A-Fa-f-]+\}\\"
-    r"|[A-Za-z]:[\\/])?"
-    rf"|\\/[^\\/\r\n\s\"',;:|<>?*]+\\|\\{_WIN_SYS_ROOTS}\\"
-    rf"|(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})[A-Za-z]:(?:\\\\|\\|[^\\/\r\n\s\"',;:|<>?*]+(?:\\\\|\\))"
-    rf"|(?:(?<![A-Za-z0-9_~])|{_JSON_ESC_LB})~(?:\\\\|\\)|%[A-Za-z_][A-Za-z0-9_()]*%(?:\\\\|\\))"
-)
-_FS_PATH_ROOT = (
-    r"(?:file://(?:/?[A-Za-z]:(?:\\\\|[\\/])|[^/\r\n\s\"',;:|<>?*]+/|/)"
-    r"|(?:\\/|/\\)[^\\/\r\n\s\"',;:|<>?*]+/|/\\[^\\/\r\n\s\"',;:|<>?*]+\\"
-    rf"|(?:(?<![A-Za-z0-9_])|{_JSON_ESC_LB})(?:[A-Za-z]:(?:/|[^\\/\r\n\s\"',;:|<>?*]+/)"
-    r"|/(?:Users|home)/|/mnt/[a-z]/)"
-    rf"|(?<!:)//[^/\r\n\s\"',;:|<>?*]+/|(?:(?<![A-Za-z0-9_~])|{_JSON_ESC_LB})~/"
-    r"|%[A-Za-z_][A-Za-z0-9_()]*%/)"
-)
-_PATH_PII_RE = re.compile(
-    rf"(?:{_BS_PATH_ROOT}{_BS_DIR_CHAIN}|{_FS_PATH_ROOT}{_FS_DIR_SEG}*){_FINAL_SEGMENT}",
-    re.IGNORECASE,
-)
-_ENV_VAR_PAT = (
-    r"USERPROFILE|USERNAME|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|TEMP|TMP|HOME|COMPUTERNAME"
-    r"|USERDOMAIN|USERDNSDOMAIN|LOGONSERVER|ONEDRIVE|ONEDRIVECONSUMER|ONEDRIVECOMMERCIAL"
-    r"|PUBLIC|PROGRAMDATA|SYSTEMROOT|WINDIR"
-)
-_ENV_PII_RE = re.compile(rf"%(?:{_ENV_VAR_PAT})%", re.IGNORECASE)
+_ANSI_ESC_RE, _IPV6_BODY, _JSON_ESC_LB = _obf.ANSI_ESC_RE, _obf.IPV6_BODY, _paths.JSON_ESC_LB
 
 _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})\2([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){3}$"
@@ -197,13 +67,15 @@ _MAC_Q_ITEM = (
     + rf"""|"[ \t\u00a0]*{_MAC_Q_LIST}[ \t\u00a0]*" """.strip()
     + rf"""|'[ \t\u00a0]*{_MAC_Q_LIST}[ \t\u00a0]*'|`[ \t\u00a0]*{_MAC_Q_LIST}[ \t\u00a0]*`)"""
 )
+_MAC_ANY_ITEM = rf"(?:{_MAC_Q_ITEM}|{_MAC_VAL_ATOM})"
+_MAC_CHAIN_SEP = r"(?:[ \t\u00a0]*[,;|/][ \t\u00a0]*|[ \t\u00a0]+)"
 _COMPACT_MAC_RE = re.compile(
     rf"""(?P<pref>(?:(?P<kq>\\?["'])(?P<mqk>{_MAC_Q_KEY})(?P=kq)\s*[:=#]\s*"""
     rf"""|(?P<muk>{_MAC_UQ_KEY})(?:\*{{1,3}})?(?!["']|\\")[ \t\u00a0]*[:=#]"""
     r"""(?:\*{1,3}(?!\*)[ \t\u00a0]*(?:\r?\n[ \t]+)?|[ \t\u00a0]*(?:\r?\n[ \t]+)?)))"""
     rf"""(?:(?P<vq>\\["']|["'`])[ \t\u00a0]*{_MAC_Q_LIST}(?P<endq>[ \t\u00a0]*(?P=vq)"""
-    rf"""(?:[ \t\u00a0]*[,;|/][ \t\u00a0]*{_MAC_Q_ITEM})*+|(?=[ \t\u00a0]*(?:$|[\r\n])))"""
-    rf"""|{_MAC_VAL_ATOM}(?:[ \t]*[,;|/][ \t]*{_MAC_VAL_ATOM})*+)""",
+    rf"""(?:{_MAC_CHAIN_SEP}{_MAC_ANY_ITEM})*+|(?=[ \t\u00a0]*(?:$|[\r\n])))"""
+    rf"""|{_MAC_VAL_ATOM}(?:{_MAC_CHAIN_SEP}{_MAC_ANY_ITEM})*+)""",
     re.IGNORECASE,
 )
 _MAC_CONTAINER_PREFIX_RE = re.compile(
@@ -370,7 +242,8 @@ def _get_home_patterns() -> tuple[re.Pattern[str], ...]:
     h = home_raw
     pats = tuple(
         re.compile(
-            re.escape(v) + rf"(?:(?:\\\\|\\){_BS_DIR_CHAIN}|/{_FS_DIR_SEG}*)?{_FINAL_SEGMENT}", re.I
+            re.escape(v) + rf"(?:{_paths.PATH_SEP}{_paths.DIR_SEGMENT}*{_paths.FINAL_SEGMENT})?",
+            re.I,
         )
         for v in dict.fromkeys((h, h.replace("\\", "/"), h.replace("\\", "\\\\")))
     )
@@ -386,9 +259,9 @@ def _scrub_home_dir(text: str) -> str:
 
 def _split_url_creds_at(match: re.Match[str], before: str, tail: str) -> str | None:
     if "@" in before:
-        if _sv._STRICT_HOST_RE.fullmatch(h := before.rsplit("@", 1)[1]) is not None:
+        if _ub.STRICT_HOST_RE.fullmatch(h := before.rsplit("@", 1)[1]) is not None:
             return f"{match.group(1)}<redacted>@{h}{tail}@"
-    elif _sv._STRICT_HOST_RE.fullmatch(before) is not None:
+    elif _ub.STRICT_HOST_RE.fullmatch(before) is not None:
         return match.group(0)
     return None
 
@@ -402,7 +275,7 @@ def _scrub_url_creds_repl(match: re.Match[str]) -> str:
     scan_end, lim = match.end(), min(len(s), match.end() + 128)
     while scan_end < lim and not s[scan_end].isspace():
         scan_end += 1
-    if match.start(2) < (split_at := _sv._find_wrapped_url_close(s, p, scan_end)) < match.end(2):
+    if match.start(2) < (split_at := _ub.find_wrapped_url_close(s, p, scan_end)) < match.end(2):
         rel = split_at - match.start(2)
         if (res := _split_url_creds_at(match, body[:rel], body[rel:])) is not None:
             return res
@@ -414,7 +287,7 @@ def _scrub_prefix_values(
     key_filter: Callable[[str], bool] | None = None, use_sep_scan: bool = True,
 ) -> str:
     out: list[str] = []
-    cursor, n, close_cache = 0, len(text), [None, None, None]
+    cursor, n, close_cache = 0, len(text), [None, None, None, None, None]
     while cursor < n:
         m = (
             _sv.search_prefix_near_sep(text, prefix_re, cursor)
@@ -437,7 +310,8 @@ def _scrub_prefix_values(
         kq = m.group("kq") if "kq" in prefix_re.groupindex else def_kq
         scanned = scan_prefix_value(
             text, val_start, quoted_only, kq=kq,
-            crossed_nl="\n" in text[m.start() : val_start], close_cache=close_cache,
+            crossed_nl="\n" in text[m.start() : val_start],
+            close_cache=close_cache, key_pos=m.start(),
         )
         out.append(text[cursor:val_start])
         if scanned is None:
@@ -541,13 +415,14 @@ _QHDR_AFTER_RE, _NEXT_HDR_LINE_RE = re.compile(_QHDR_TAIL_PAT), re.compile(r"\w[
 
 
 def _scrub_quoted_key_raw_header(
-    text: str, val_start: int, in_q: str | None, kq: str, *, close_cache: list[Any]
+    text: str, val_start: int, in_q: str | None, kq: str,
+    *, close_cache: list[Any], key_pos: int = -1,
 ) -> tuple[int, str]:
     n, ws_end = len(text), val_start
     while ws_end < n and text[ws_end] in " \t":
         ws_end += 1
     if ws_end < n and text[ws_end] in "\r\n#" and (
-        lead := _obf.skip_yaml_lead_lines(text, ws_end)
+        lead := _ys.skip_yaml_lead_lines(text, ws_end)
     ) is not None:
         ws_end = lead[1]
     else:
@@ -557,12 +432,12 @@ def _scrub_quoted_key_raw_header(
         return val_start, ""
     if (pm := _JSON_PRIMITIVE_RE.match(text[ws_end : ws_end + 128])) is not None:
         return ws_end + pm.end(), text[val_start : ws_end + pm.end()]
-    if text[ws_end] in "|>" and (blk := _obf.scan_yaml_block(text, ws_end)) is not None:
+    if text[ws_end] in "|>" and (blk := _ys.scan_yaml_block(text, ws_end)) is not None:
         return blk[0], text[val_start:ws_end] + blk[2] + "[REDACTED]"
-    if _obf.is_yaml_dash_item(text, ws_end):
+    if _ys.is_yaml_dash_item(text, ws_end):
         ls = text.rfind("\n", 0, ws_end) + 1
         if ls > 0 and not text[ls:ws_end].strip() and (
-            lst := _obf.scan_yaml_list(text, ws_end, ws_end, ws_end - ls)
+            lst := _ys.scan_yaml_list(text, ws_end, ws_end, ws_end - ls, close_cache=close_cache)
         ) is not None:
             return lst[0], text[val_start:ws_end] + lst[2] + "[REDACTED]"
     if text[ws_end] in "{[(":
@@ -571,11 +446,13 @@ def _scrub_quoted_key_raw_header(
         if closed and _QHDR_AFTER_RE.match(text, c_end) is not None:
             uq = kq in ("'", "\\'") or text[ws_end] in "{["
             return c_end, text[val_start:ws_end] + (f"{kq}[REDACTED]{kq}" if uq else "[REDACTED]")
-    if "\n" in text[val_start:ws_end] and _NEXT_HDR_LINE_RE.match(text, ws_end) is not None:
-        pls = text.rfind("\n", 0, val_start) + 1
-        ym = scan_yaml_indented_map(
-            text, val_start, ws_end, _obf._skip_ws(text, pls, val_start) - pls
-        )
+    has_nl = "\n" in text[(key_pos if key_pos >= 0 else val_start) : ws_end]
+    if has_nl and (
+        _ys.YAML_CHILD_KV_RE.match(text, ws_end) is not None
+        or _NEXT_HDR_LINE_RE.match(text, ws_end) is not None
+    ):
+        p_ind = _ys.parent_indent(text, key_pos, val_start)
+        ym = _ys.scan_yaml_indented_map(text, val_start, ws_end, p_ind, close_cache=close_cache)
         return (ym[0], ym[2] + "[REDACTED]") if ym is not None else (val_start, "")
     raw_end = _scan_raw_header_end(text, ws_end, in_q)
     end_pos = _obf.scan_balanced_qhdr_end(text, ws_end, raw_end, kq)
@@ -586,36 +463,35 @@ def _scrub_quoted_key_raw_header(
 
 
 def _scrub_next_line_raw_header(
-    text: str, start: int, in_q: str | None, close_cache: list[Any]
+    text: str, start: int, in_q: str | None, close_cache: list[Any], *, key_pos: int = -1
 ) -> tuple[int, str]:
-    if (lead := _obf.skip_yaml_lead_lines(text, start)) is None:
+    if (lead := _ys.skip_yaml_lead_lines(text, start)) is None:
         return start, ""
     indent_s, nl_i = lead
     if text[nl_i] in "{[(":
         ep, _ = scan_balanced_container(text, nl_i, close_cache=close_cache)
         return _scan_raw_header_end(text, ep, in_q), text[start:nl_i] + "[REDACTED]"
-    if _obf.is_yaml_dash_item(text, nl_i):
-        lst = _obf.scan_yaml_list(text, start, nl_i, nl_i - indent_s)
+    if _ys.is_yaml_dash_item(text, nl_i):
+        lst = _ys.scan_yaml_list(text, start, nl_i, nl_i - indent_s, close_cache=close_cache)
         return (lst[0], lst[2] + "[REDACTED]") if lst is not None else (start, "")
-    pls = text.rfind("\n", 0, start) + 1
-    p_ind = _obf._skip_ws(text, pls, start) - pls
-    if nl_i - indent_s <= p_ind or _sv._ML_LOG_ONLY_RE.match(text, nl_i):
+    p_ind = _ys.parent_indent(text, key_pos, start)
+    if nl_i - indent_s <= p_ind or _sv.ML_LOG_ONLY_RE.match(text, nl_i):
         return start, ""
-    if _NEXT_HDR_LINE_RE.match(text, nl_i):
-        ym = scan_yaml_indented_map(text, start, nl_i, p_ind)
+    if _ys.YAML_CHILD_KV_RE.match(text, nl_i) is not None or _NEXT_HDR_LINE_RE.match(text, nl_i):
+        ym = _ys.scan_yaml_indented_map(text, start, nl_i, p_ind, close_cache=close_cache)
         return (ym[0], ym[2] + "[REDACTED]") if ym is not None else (start, "")
-    ep, repl = _scrub_unquoted_raw_header(text, nl_i, in_q, close_cache)
+    ep, repl = _scrub_unquoted_raw_header(text, nl_i, in_q, close_cache, key_pos=key_pos)
     return ep, text[start:nl_i] + repl
 
 
 def _scrub_unquoted_raw_header(
-    text: str, start: int, in_q: str | None, close_cache: list[Any]
+    text: str, start: int, in_q: str | None, close_cache: list[Any], *, key_pos: int = -1
 ) -> tuple[int, str]:
     n = len(text)
     plen = _sv.match_py_str_prefix(text, start) if start < n else 0
     if start < n and (
         plen > 0 or text.startswith(('\\"', "\\'"), start)
-        or text[start] in ('"', "'") or text[start] in _sv._WRAP_VAL_CLOSE
+        or text[start] in ('"', "'") or text[start] in _sv.WRAP_VAL_CLOSE
     ):
         q_pos = start + plen
         if text.startswith(('\\"', "\\'"), q_pos):
@@ -629,18 +505,18 @@ def _scrub_unquoted_raw_header(
             not (lo := inner.strip().lower()) or lo in _KV_SAFE_PLACEHOLDERS
         ):
             return end_pos, text[start:end_pos]
-        if end_pos == q_end and w_open in _sv._WRAP_VAL_CLOSE:
+        if end_pos == q_end and w_open in _sv.WRAP_VAL_CLOSE:
             return end_pos, f"{w_open}[REDACTED]{w_close}"
         return end_pos, "[REDACTED]"
     if start < n and text[start] in ("{", "[", "("):
         end_pos, _ = scan_balanced_container(text, start, close_cache=close_cache)
         return _scan_raw_header_end(text, end_pos, in_q), "[REDACTED]"
     if start < n and text[start] in "|>" and (
-        blk := _obf.scan_yaml_block(text, start)
+        blk := _ys.scan_yaml_block(text, start)
     ) is not None:
         return blk[0], blk[2] + "[REDACTED]"
     if start < n and text[start] in "\r\n#":
-        return _scrub_next_line_raw_header(text, start, in_q, close_cache)
+        return _scrub_next_line_raw_header(text, start, in_q, close_cache, key_pos=key_pos)
     end_pos = _scan_raw_header_end(text, start, in_q)
     raw_val = text[start:end_pos]
     keep = (not raw_val.strip()) or (raw_val.strip().lower() in _KV_SAFE_PLACEHOLDERS)
@@ -649,7 +525,7 @@ def _scrub_unquoted_raw_header(
 
 def _scrub_raw_http_headers(text: str) -> str:
     out: list[str] = []
-    cursor, n, close_cache = 0, len(text), [None, None, None]
+    cursor, n, close_cache = 0, len(text), [None, None, None, None, None]
     q_state: tuple[str | None, str, int] = (None, "", -1)
     while cursor < n:
         if (m := _RAW_HEADER_PREFIX_RE.search(text, cursor)) is None:
@@ -659,9 +535,13 @@ def _scrub_raw_http_headers(text: str) -> str:
         out.append(text[cursor : m.end()])
         kq = m.group("kq")
         end_pos, repl = (
-            _scrub_quoted_key_raw_header(text, m.end(), q_state[0], kq, close_cache=close_cache)
+            _scrub_quoted_key_raw_header(
+                text, m.end(), q_state[0], kq, close_cache=close_cache, key_pos=m.start()
+            )
             if kq is not None
-            else _scrub_unquoted_raw_header(text, m.end(), q_state[0], close_cache)
+            else _scrub_unquoted_raw_header(
+                text, m.end(), q_state[0], close_cache, key_pos=m.start()
+            )
         )
         out.append(repl)
         cursor = end_pos
@@ -690,7 +570,7 @@ def _gather_local_identity_tokens() -> list[tuple[str, str]]:
     dedup: dict[str, tuple[str, str]] = {}
     for raw, placeholder in raw_items:
         val = raw.strip()
-        if len(val) >= 3 and (lo := val.lower()) not in _sv._ACTIVE_ENV_SKIP and lo not in dedup:
+        if len(val) >= 3 and (lo := val.lower()) not in _sv.ACTIVE_ENV_SKIP and lo not in dedup:
             dedup[lo] = (val, placeholder)
     result = sorted(dedup.values(), key=lambda item: len(item[0]), reverse=True)
     _IDENTITY_CACHE = (cache_key, result)
@@ -707,19 +587,10 @@ def _scrub_active_env_tokens(text: str) -> str:
         lb, rb = (r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])") if val.isascii() else (
             r"(?<!\w)", r"(?!\w)"
         )
-        repl: Any = _make_ambiguous_repl(ph) if vlow in _sv._AMBIGUOUS_ENGLISH_WORDS else ph
+        repl: Any = _make_ambiguous_repl(ph) if vlow in _sv.AMBIGUOUS_ENGLISH_WORDS else ph
         cleaned = re.compile(lb + re.escape(val) + rb, re.IGNORECASE).sub(repl, cleaned)
         low = cleaned.lower()
     return cleaned
-
-
-_TILDE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_~])~[\\/](?:[^\s'\"<>|;,?*`«»「」『』【】（）“”„‘’\\]|\\(?!\"))*+"
-)
-_ENV_PATH_RE = re.compile(
-    rf"%(?:{_ENV_VAR_PAT})%(?:(?:\\\\|\\){_BS_DIR_CHAIN}|/{_FS_DIR_SEG}*){_FINAL_SEGMENT}",
-    re.IGNORECASE,
-)
 
 
 def _scrub_usb_hwid_repl(m: re.Match[str]) -> str:
@@ -740,8 +611,11 @@ def _scrub_hwids(c: str) -> str:
 
 def scrub_hw_net_and_env_pii(text: str) -> str:
     """Fast linear O(N) scrubber for HWIDs, WASAPI GUIDs, IPs, %ENV%/tilde & host/user tokens."""
-    c = _TILDE_PATH_RE.sub("<path>", text) if "~" in text else text
-    c = _ENV_PII_RE.sub("<path>", _ENV_PATH_RE.sub("<path>", c)) if "%" in c else c
+    c = _paths.TILDE_PATH_RE.sub("<path>", text) if "~" in text else text
+    c = (
+        _paths.ENV_PII_RE.sub("<path>", _paths.ENV_PATH_RE.sub("<path>", c))
+        if "%" in c else c
+    )
     c = _WASAPI_ENDPOINT_RE.sub("<endpoint-id>", c) if "{" in c else c
     c = _scrub_hwids(c)
     if ":" in c:
@@ -777,7 +651,7 @@ def _make_quoted_raw_hdr_scanner() -> Callable[[str, int, int, str, list[Any]], 
         state[2] = _advance_quote_state(text, state[1], key_pos, state[2])
         state[1] = key_pos
         return _scrub_quoted_key_raw_header(
-            text, val_start, state[2][0], kq, close_cache=close_cache
+            text, val_start, state[2][0], kq, close_cache=close_cache, key_pos=key_pos
         )
 
     return _scan
@@ -806,11 +680,11 @@ def _scrub_paths_and_hw(c: str) -> str:
             c = _scrub_prefix_values(c, _KV_PREFIX_RE, quoted_only=True)
     c = _scrub_hwids(_WASAPI_ENDPOINT_RE.sub("<endpoint-id>", c) if "{" in c else c)
     if '"' in c:
-        c = _ESCAPED_QUOTED_PATH_DQ_RE.sub('\\"<path>\\"', c) if '\\"' in c else c
-        c = _QUOTED_PATH_DQ_RE.sub('"<path>"', c)
-    c = _QUOTED_PATH_SQ_RE.sub("'<path>'", c) if "'" in c else c
-    c = _PATH_PII_RE.sub("<path>", c) if ("\\" in c or "/" in c) else c
-    c = _ENV_PII_RE.sub("<path>", c) if "%" in c else c
+        c = _paths.ESCAPED_QUOTED_PATH_DQ_RE.sub('\\"<path>\\"', c) if '\\"' in c else c
+        c = _paths.QUOTED_PATH_DQ_RE.sub('"<path>"', c)
+    c = _paths.QUOTED_PATH_SQ_RE.sub("'<path>'", c) if "'" in c else c
+    c = _paths.PATH_PII_RE.sub("<path>", c) if ("\\" in c or "/" in c) else c
+    c = _paths.ENV_PII_RE.sub("<path>", c) if "%" in c else c
     c = _scrub_home_dir(c) if ("\\" in c or "/" in c) else c
     return _EMAIL_PII_RE.sub("<email>", c) if "@" in c else c
 

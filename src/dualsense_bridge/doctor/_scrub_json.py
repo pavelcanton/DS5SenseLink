@@ -13,10 +13,9 @@ from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 from urllib.parse import quote, quote_plus
 
-from . import _scrub_obf as _obf
-from . import _scrub_values as _sv
-
-scan_yaml_block, scan_yaml_list = _obf.scan_yaml_block, _obf.scan_yaml_list
+from ._scrub_core import obf as _obf
+from ._scrub_core import values as _sv
+from ._scrub_core import yaml_scan as _ys
 
 _JSON_STRUCT_MAX_DEPTH, _JSON_MAX_BYTES = 32, 524288
 _JSON_SAFE_VALS = frozenset({"", "n/a", "none", "<redacted>", "[redacted]", "redacted"})
@@ -55,18 +54,22 @@ _UQ_VAL_RE = re.compile(
     r"""|\\["'](?![\s,;)\]}]|$)|\\(?!["'])|'(?=[A-Za-z0-9_]))++"""
 )
 _UQ_NEXT_CRED_RE = re.compile(
-    r"""[ \t]+(?!\[|<|\(|\{|v?\d+(?:\.\d+)+(?=$|[\s,;)\]}])|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}"""
+    r"""[ \t]+(?!\[|<|\(|\{|v?\d+(?:\.\d+)+(?=$|[\s,;)\]}])|\d{1,5}(?=$|[\s,;)\]}])"""
+    r"""|[-—–|/+=]+(?=$|[\s,;)\]}])|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}"""
     r"""|HTTP/\d|\d+(?:ms|s)\b|(?:INFO|WARN(?:ING)?|ERROR|DEBUG|CRITICAL|TRACE)\b"""
     r"""|[A-Za-z_][\w.-]{0,32}[ \t]*[:=#])"""
     r"""((?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]"""
     r"""|\\["'](?![\s,;)\]}]|$)|\\(?!["'])|'(?=[A-Za-z0-9_]))++)"""
+)
+_UQ_SCHEME_TOK_RE = re.compile(
+    r"(?:[A-Za-z]{2,24}|[A-Za-z]{2,16}[0-9]{1,2}(?:[-_][A-Za-z0-9]{1,8})?)"
 )
 _UQ_TERMINAL_STATUS = frozenset({
     "ok", "none", "null", "empty", "missing", "unknown", "unset", "absent",
     "disabled", "enabled", "ready", "done", "true", "false", "valid",
 })
 _UQ_AUTH_SCHEMES = frozenset({
-    "bearer", "basic", "token", "digest", "apikey", "oauth", "hmac", "aws4", "ntlm",
+    "bearer", "basic", "token", "digest", "apikey", "oauth", "oauth2", "hmac", "aws4", "ntlm",
     "negotiate", "jwt", "dpop", "bot", "prod", "dev", "primary", "old", "new", "live", "raw",
     "bad", "expired", "invalid", "revoked", "rejected",
 })
@@ -78,23 +81,18 @@ _UQ_SAFE_AFTER = frozenset({
     "with", "from", "into", "in", "on", "at", "to", "not", "by", "of", "is", "was", "are",
     "retrying", "done", "ready", "suffix",
 })
-_YAML_BENIGN_CHILD_KEYS = frozenset({
-    "host", "port", "url", "status", "enabled", "disabled", "mode", "type", "name",
-    "region", "env", "timeout", "retries", "version", "provider", "source", "issuer", "scope",
-})
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
 _QUOTED_NEXT_KEY_FOLLOW_RE = re.compile(r"[ \t\u00a0]*:[ \t\u00a0]*(?=\S)")
 _QUOTED_NL_KEY_FOLLOW_RE = re.compile(r"[ \t\u00a0]*[:=][ \t\u00a0]*")
 _CHAINED_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_./ -]{0,48}$")
-_YAML_CHILD_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]{0,32}):(?:[ \t\r\n]|$)")
 
 
 @functools.lru_cache(maxsize=512)
 def _normalize_policy_key(key: str) -> str:
     if not (key.isascii() and key.isprintable()):
         key = _KEY_CTRL_WS_RE.sub(
-            "", _obf._CTRL_SPACE_RE.sub("", _obf._ESCAPE_OR_ZW_RE.sub("", key))
+            "", _obf.CTRL_SPACE_RE.sub("", _obf.ESCAPE_OR_ZW_RE.sub("", key))
         )
     s = _ACRONYM_RE.sub(r"\1_\2", key.strip())
     norm = _SLASH_SPACE_RE.sub(r"\1", _CAMEL_RE.sub(r"\1_\2", s))
@@ -607,7 +605,7 @@ def _scrub_json_str(node: str, ctx: _JsonCtx, rem_depth: int) -> str:
     scrub_leaf, norm_fn, is_sec, is_mac, mask_mac, extra_secrets = ctx
     if rem_depth <= 0:
         return scrub_leaf(node)
-    work = norm_fn(node) if (norm_fn is not None and _obf._OBF_STRIP_RE.search(node)) else node
+    work = norm_fn(node) if (norm_fn is not None and _obf.OBF_STRIP_RE.search(node)) else node
     if may_be_top_level_json(work) and (
         nested := scrub_json_text(
             work, scrub_leaf=scrub_leaf, norm_fn=norm_fn, is_secret_key=is_sec, is_mac_key=is_mac,
@@ -759,9 +757,11 @@ def _scan_edq_from(
     cmap: dict[int, int] = {}
     st: _StackState = ([], {"}": 0, "]": 0, ")": 0}, {"}": 0, "]": 0, ")": 0})
     n, i, bs, line_no, lim, no_edq = len(text), start, 0, 0, _next_line_limit(text, start), -1
+    last_esq = text.rfind("\\'", start, lim) if q == "'" else -1
     while i < n:
         if i == lim:
             line_no, i, bs, lim = line_no + 1, i + 1, 0, _next_line_limit(text, i + 1)
+            last_esq = text.rfind("\\'", i, lim) if q == "'" else -1
             st[2]["}"], st[2]["]"], st[2][")"] = 0, 0, 0
             continue
         ch = text[i]
@@ -770,7 +770,11 @@ def _scan_edq_from(
             continue
         if ch == q:
             cur_bs, bs = bs, 0
-            if cur_bs == 0 and not (q == "'" and i + 1 < lim and text[i + 1].isalnum()):
+            is_inner_apos = q == "'" and (
+                (i + 1 < lim and text[i + 1].isalnum())
+                or (i < last_esq and i > start and text[i - 1] in "sSnN")
+            )
+            if cur_bs == 0 and not is_inner_apos:
                 return None, cmap, i, False
             if cur_bs % 4 == 1 and no_edq != line_no:
                 if (close_j := _obf.find_line_edq_close(text, i, lim, q)) != -1:
@@ -816,11 +820,6 @@ def scan_balanced_container(
     return min(stop_at, eol), False
 
 
-def scan_esq_val(text: str, start: int) -> tuple[int, str, str, str]:
-    """Scan escaped-single-quoted literal (\\'...\\', \\'\\'\\', PEM) via unified scanner."""
-    return _sv.scan_edq_val(text, start, "'")
-
-
 def _is_chained_next_key(
     text: str, res: tuple[int, str, str, str], *, kq: str | None, crossed_nl: bool
 ) -> bool:
@@ -834,7 +833,7 @@ def _is_chained_next_key(
         return False
     rhs_pos = m.end()
     if (pmap := _JSON_PH_MAP.get()) is not None:
-        p = _obf._skip_ws(text, rhs_pos, len(text))
+        p = _ys.skip_ws(text, rhs_pos, len(text))
         if p < len(text) and text[p] == "{" and (eb := text.find("}", p, p + 64)) != -1 and (
             orig := pmap.get(text[p : eb + 1])
         ) is not None:
@@ -842,68 +841,36 @@ def _is_chained_next_key(
     return _obf.is_chained_rhs_value(text, rhs_pos)
 
 
-def scan_yaml_indented_map(
-    text: str, val_start: int, nl_i: int, p_ind: int
-) -> tuple[int, str, str, str] | None:
-    """Scan indented YAML child mapping under secret key; preserve leading benign metadata."""
-    n, first_sec, last_end, blanks = len(text), -1, -1, 0
-    pos = text.rfind("\n", 0, nl_i) + 1
-    if nl_i - pos <= p_ind or _sv._ML_LOG_ONLY_RE.match(text, nl_i):
-        return None
-    while pos < n:
-        ci, ceol = _obf._skip_ws(text, pos, n), _next_line_limit(text, pos)
-        cend = ceol - int(ceol > ci and text[ceol - 1] == "\r")
-        if ci == cend or text[ci] == "#":
-            if (blanks := blanks + 1) > 2:
-                break
-            pos = ceol + 1
-            continue
-        if ci - pos <= p_ind or _sv._ML_LOG_ONLY_RE.match(text, ci):
-            break
-        blanks = 0
-        if first_sec == -1:
-            cm = _YAML_CHILD_KV_RE.match(text, ci)
-            rhs = _obf._skip_ws(text, cm.end(), cend) if cm is not None else ci
-            is_benign = (
-                cm is not None and cm.group(1).lower() in _YAML_BENIGN_CHILD_KEYS
-                and rhs < cend and text[rhs] not in "|>"
-            )
-            if not is_benign:
-                first_sec = rhs if (cm is not None and rhs < cend) else ci
-        last_end, pos = cend, ceol + 1
-    if first_sec == -1:
-        return None
-    return last_end, text[first_sec:last_end], text[val_start:first_sec], ""
-
-
 def _scan_next_line_val(
-    text: str, val_start: int, quoted_only: bool, kq: str | None, close_cache: list[Any] | None
+    text: str, val_start: int, quoted_only: bool, kq: str | None,
+    close_cache: list[Any] | None, *, key_pos: int = -1,
 ) -> tuple[int, str, str, str] | None:
-    if (lead := _obf.skip_yaml_lead_lines(text, val_start)) is None:
+    if (lead := _ys.skip_yaml_lead_lines(text, val_start)) is None:
         return None
     indent_s, nl_i = lead
     eq = kq[1] if kq in ('\\"', "\\'") else ""
     if text[nl_i] in "{[(":
         ep, _ = scan_balanced_container(text, nl_i, esc_q=eq, close_cache=close_cache)
         return ep, text[nl_i:ep], text[val_start:nl_i], ""
-    if not quoted_only and _obf.is_yaml_dash_item(text, nl_i):
-        return scan_yaml_list(text, val_start, nl_i, nl_i - indent_s)
-    pls = text.rfind("\n", 0, val_start) + 1
-    p_ind = _obf._skip_ws(text, pls, val_start) - pls
-    if quoted_only or nl_i - indent_s <= p_ind or _sv._ML_LOG_ONLY_RE.match(text, nl_i):
+    if not quoted_only and _ys.is_yaml_dash_item(text, nl_i):
+        return _ys.scan_yaml_list(text, val_start, nl_i, nl_i - indent_s, close_cache=close_cache)
+    p_ind = _ys.parent_indent(text, key_pos, val_start)
+    if quoted_only or nl_i - indent_s <= p_ind or _sv.ML_LOG_ONLY_RE.match(text, nl_i):
         return None
-    if _YAML_CHILD_KV_RE.match(text, nl_i) is not None:
-        return scan_yaml_indented_map(text, val_start, nl_i, p_ind)
-    sub = scan_prefix_value(text, nl_i, False, kq=kq, crossed_nl=False, close_cache=close_cache)
+    if _ys.YAML_CHILD_KV_RE.match(text, nl_i) is not None:
+        return _ys.scan_yaml_indented_map(text, val_start, nl_i, p_ind, close_cache=close_cache)
+    sub = scan_prefix_value(
+        text, nl_i, False, kq=kq, crossed_nl=False, close_cache=close_cache, key_pos=key_pos
+    )
     return (sub[0], sub[1], text[val_start:nl_i] + sub[2], sub[3]) if sub is not None else None
 
 
 def _scan_py_str_val(text: str, val_start: int, plen: int) -> tuple[int, str, str, str]:
     q_pos = val_start + plen
-    fn = _sv.scan_edq_val if text.startswith('\\"', q_pos) else (
-        scan_esq_val if text.startswith("\\'", q_pos) else _sv.scan_quoted_val
-    )
-    ep, inner, wo, wc = fn(text, q_pos)
+    if text.startswith(('\\"', "\\'"), q_pos):
+        ep, inner, wo, wc = _sv.scan_edq_val(text, q_pos, text[q_pos + 1])
+    else:
+        ep, inner, wo, wc = _sv.scan_quoted_val(text, q_pos)
     return ep, inner, text[val_start:q_pos] + wo, wc
 
 
@@ -923,7 +890,8 @@ def _scan_uq_val(
     if low_r == "bearer" and text.startswith(" [REDACTED]", end_pos):
         return end_pos + 11, text[val_start : end_pos + 11], "", ""
     if (
-        raw.isalpha() and 2 <= len(raw) <= 12 and low_r not in _UQ_TERMINAL_STATUS
+        low_r not in _UQ_TERMINAL_STATUS
+        and (low_r in _UQ_AUTH_SCHEMES or _UQ_SCHEME_TOK_RE.fullmatch(raw) is not None)
         and (nm := _UQ_NEXT_CRED_RE.match(text, end_pos)) is not None
     ):
         nt = nm.group(1)
@@ -938,22 +906,52 @@ def _scan_uq_val(
     return end_pos, raw, wrap, wrap
 
 
+def _scan_crossed_nl_yaml(
+    text: str, val_start: int, quoted_only: bool,
+    key_pos: int, close_cache: list[Any] | None,
+) -> tuple[bool, tuple[int, str, str, str] | None]:
+    ls = text.rfind("\n", 0, val_start) + 1
+    if _ys.skip_ws(text, ls, val_start) != val_start:
+        return False, None
+    if _ys.is_yaml_dash_item(text, val_start):
+        if quoted_only:
+            return True, None
+        return True, _ys.scan_yaml_list(
+            text, val_start, val_start, val_start - ls, close_cache=close_cache
+        )
+    if _ys.YAML_CHILD_KV_RE.match(text, val_start) is not None:
+        p_ind = _ys.parent_indent(text, key_pos, max(0, ls - 1))
+        if val_start - ls > p_ind:
+            if quoted_only:
+                return True, None
+            return True, _ys.scan_yaml_indented_map(
+                text, val_start, val_start, p_ind, close_cache=close_cache
+            )
+    return False, None
+
+
 def scan_prefix_value(
     text: str, val_start: int, quoted_only: bool, *,
-    kq: str | None = None, crossed_nl: bool = False, close_cache: list[Any] | None = None,
+    kq: str | None = None, crossed_nl: bool = False,
+    close_cache: list[Any] | None = None, key_pos: int = -1,
 ) -> tuple[int, str, str, str] | None:
-    """Scan quoted, wrapped, balanced-container, YAML block/list, or unquoted KV value."""
+    """Scan quoted, wrapped, balanced-container, YAML block/list/map, or unquoted KV value."""
     n = len(text)
+    if crossed_nl and val_start < n:
+        handled, yres = _scan_crossed_nl_yaml(text, val_start, quoted_only, key_pos, close_cache)
+        if handled:
+            return yres
     if text.startswith(('\\"', "\\'"), val_start) or (val_start < n and text[val_start] in "\"'"):
-        fn = _sv.scan_edq_val if text.startswith('\\"', val_start) else (
-            scan_esq_val if text.startswith("\\'", val_start) else _sv.scan_quoted_val
+        res = (
+            _sv.scan_edq_val(text, val_start, text[val_start + 1])
+            if text.startswith(('\\"', "\\'"), val_start)
+            else _sv.scan_quoted_val(text, val_start)
         )
-        res = fn(text, val_start)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if (plen := _sv.match_py_str_prefix(text, val_start)) > 0:
         res = _scan_py_str_val(text, val_start, plen)
         return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
-    if val_start < n and text[val_start] in _sv._WRAP_VAL_CLOSE:
+    if val_start < n and text[val_start] in _sv.WRAP_VAL_CLOSE:
         return _sv.scan_wrapped_val(text, val_start)
     if val_start < n and text[val_start] in "{[(" and (kq is not None or not crossed_nl):
         eq = kq[1] if kq in ('\\"', "\\'") else ""
@@ -964,22 +962,15 @@ def scan_prefix_value(
         ) else ""
         return ep, text[val_start:ep], wrap, wrap
     if not quoted_only and val_start < n and text[val_start] in "|>" and (
-        blk := scan_yaml_block(text, val_start)
+        blk := _ys.scan_yaml_block(text, val_start)
     ) is not None:
         return blk
-    if not quoted_only and crossed_nl:
-        ls = text.rfind("\n", 0, val_start) + 1
-        if _obf._skip_ws(text, ls, val_start) == val_start:
-            if _obf.is_yaml_dash_item(text, val_start):
-                return scan_yaml_list(text, val_start, val_start, val_start - ls)
-            if _YAML_CHILD_KV_RE.match(text, val_start) is not None and ls > 0:
-                pls = text.rfind("\n", 0, max(0, ls - 1)) + 1
-                p_ind = _obf._skip_ws(text, pls, ls - 1) - pls
-                return scan_yaml_indented_map(text, val_start, val_start, p_ind)
     if val_start < n and (
         text[val_start] in "\r\n" or (not quoted_only and text[val_start] == "#")
     ):
-        return _scan_next_line_val(text, val_start, quoted_only, kq, close_cache)
+        return _scan_next_line_val(
+            text, val_start, quoted_only, kq, close_cache, key_pos=key_pos
+        )
     return None if quoted_only else _scan_uq_val(text, val_start, kq, crossed_nl)
 
 
@@ -995,6 +986,5 @@ __all__ = [
     "_is_json_text_secret_key", "_is_mac_key", "_is_sensitive_key", "_is_sn_key",
     "_normalize_policy_key", "_policy_key_and_leaf", "mask_embedded_json_spans",
     "masked_json_context", "may_be_top_level_json", "restore_masked_json_spans",
-    "scan_balanced_container", "scan_esq_val", "scan_prefix_value", "scan_yaml_block",
-    "scan_yaml_indented_map", "scan_yaml_list", "scrub_json_text",
+    "scan_balanced_container", "scan_prefix_value", "scrub_json_text",
 ]
