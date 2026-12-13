@@ -32,6 +32,31 @@ _INT16_MIN = -32768
 _INT16_MAX = 32767
 
 
+def _safe_finite_float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        num = float(val)
+    except OverflowError:
+        return None
+    if not math.isfinite(num):
+        return None
+    return 0.0 if num == 0.0 else num
+
+
+def _sanitize_axis_triple(values: tuple[float, float, float]) -> tuple[list[float], bool]:
+    out: list[float] = []
+    ok = True
+    for val in values:
+        clean = _safe_finite_float(val)
+        if clean is None:
+            out.append(0.0)
+            ok = False
+        else:
+            out.append(clean)
+    return out, ok
+
+
 @dataclass(frozen=True, slots=True)
 class ImuCalibration:
     """Parsed DualSense Feature Report 0x05 IMU calibration parameters."""
@@ -45,13 +70,17 @@ class ImuCalibration:
     raw_gyro_bias: tuple[int, int, int] = (0, 0, 0)
 
     def to_dict(self) -> dict[str, object]:
-        """Return a JSON-serializable snapshot of calibration parameters."""
+        """Return a strictly RFC-8259 JSON-serializable snapshot of calibration parameters."""
+        gb, ok1 = _sanitize_axis_triple(self.gyro_bias)
+        gs, ok2 = _sanitize_axis_triple(self.gyro_scale)
+        ab, ok3 = _sanitize_axis_triple(self.accel_bias)
+        asc, ok4 = _sanitize_axis_triple(self.accel_scale)
         return {
-            "gyro_bias": list(self.gyro_bias),
-            "gyro_scale": list(self.gyro_scale),
-            "accel_bias": list(self.accel_bias),
-            "accel_scale": list(self.accel_scale),
-            "is_valid": self.is_valid,
+            "gyro_bias": gb,
+            "gyro_scale": gs,
+            "accel_bias": ab,
+            "accel_scale": asc,
+            "is_valid": bool(self.is_valid) and ok1 and ok2 and ok3 and ok4,
             "speed_2x": self.speed_2x,
             "raw_gyro_bias": list(self.raw_gyro_bias),
         }
@@ -178,28 +207,52 @@ def parse_feature_calibration(
     a1_b, a1_s, a1_ok = _compute_accel_axis(f[13], f[14])
     a2_b, a2_s, a2_ok = _compute_accel_axis(f[15], f[16])
     is_valid = speed_ok and speed_2x > 0 and g0_ok and g1_ok and g2_ok and a0_ok and a1_ok and a2_ok
+    if not is_valid:
+        return ImuCalibration(
+            gyro_bias=DEFAULT_IMU_CALIBRATION.gyro_bias,
+            gyro_scale=DEFAULT_IMU_CALIBRATION.gyro_scale,
+            accel_bias=DEFAULT_IMU_CALIBRATION.accel_bias,
+            accel_scale=DEFAULT_IMU_CALIBRATION.accel_scale,
+            is_valid=False,
+            speed_2x=speed_2x,
+            raw_gyro_bias=(f[0], f[1], f[2]),
+        )
 
     return ImuCalibration(
         gyro_bias=(g0_b, g1_b, g2_b),
         gyro_scale=(g0_s, g1_s, g2_s),
         accel_bias=(a0_b, a1_b, a2_b),
         accel_scale=(a0_s, a1_s, a2_s),
-        is_valid=is_valid,
+        is_valid=True,
         speed_2x=speed_2x,
         raw_gyro_bias=(f[0], f[1], f[2]),
     )
 
 
-def _apply_axis(raw_val: int, bias: float, scale: float) -> float:
-    if not (math.isfinite(bias) and math.isfinite(scale)):
-        return 0.0
+def _apply_axis(raw_val: int, bias: float, scale: float) -> tuple[float, bool]:
+    rf = _safe_finite_float(raw_val)
+    bf = _safe_finite_float(bias)
+    sf = _safe_finite_float(scale)
+    if rf is None or bf is None or sf is None:
+        return 0.0, False
     try:
-        result = (raw_val - bias) * scale
+        result = (rf - bf) * sf
     except OverflowError:
-        return 0.0
+        return 0.0, False
     if not math.isfinite(result):
-        return 0.0
-    return 0.0 if result == 0.0 else result
+        return 0.0, False
+    return (0.0 if result == 0.0 else result), True
+
+
+def _apply_triple(
+    raw: tuple[int, int, int],
+    bias: tuple[float, float, float],
+    scale: tuple[float, float, float],
+) -> tuple[tuple[float, float, float], bool]:
+    v0, ok0 = _apply_axis(raw[0], bias[0], scale[0])
+    v1, ok1 = _apply_axis(raw[1], bias[1], scale[1])
+    v2, ok2 = _apply_axis(raw[2], bias[2], scale[2])
+    return (v0, v1, v2), (ok0 and ok1 and ok2)
 
 
 def calibrate_input_state(
@@ -219,38 +272,10 @@ def calibrate_input_state(
         cal, is_cal = calibration, bool(calibration.is_valid)
     sensor_ts = require_int("state.sensor_timestamp", state.sensor_timestamp)
 
-    gx, gy, gz = state.gyro
-    ax, ay, az = state.accel
-    gb0, gb1, gb2 = cal.gyro_bias
-    gs0, gs1, gs2 = cal.gyro_scale
-    ab0, ab1, ab2 = cal.accel_bias
-    as0, as1, as2 = cal.accel_scale
-    try:
-        rg0, rg1, rg2 = (gx - gb0) * gs0, (gy - gb1) * gs1, (gz - gb2) * gs2
-        ra0, ra1, ra2 = (ax - ab0) * as0, (ay - ab1) * as1, (az - ab2) * as2
-        all_finite = math.isfinite(rg0 + rg1 + rg2 + ra0 + ra1 + ra2)
-    except OverflowError:
-        all_finite = False
-    if all_finite:
-        gyro_dps = (
-            0.0 if rg0 == 0.0 else rg0,
-            0.0 if rg1 == 0.0 else rg1,
-            0.0 if rg2 == 0.0 else rg2,
-        )
-        accel_g = (
-            0.0 if ra0 == 0.0 else ra0,
-            0.0 if ra1 == 0.0 else ra1,
-            0.0 if ra2 == 0.0 else ra2,
-        )
-    else:
-        gyro_dps = (
-            _apply_axis(gx, gb0, gs0), _apply_axis(gy, gb1, gs1), _apply_axis(gz, gb2, gs2)
-        )
-        accel_g = (
-            _apply_axis(ax, ab0, as0), _apply_axis(ay, ab1, as1), _apply_axis(az, ab2, as2)
-        )
+    gyro_dps, g_ok = _apply_triple(state.gyro, cal.gyro_bias, cal.gyro_scale)
+    accel_g, a_ok = _apply_triple(state.accel, cal.accel_bias, cal.accel_scale)
     sensor_ts_us = (sensor_ts & 0xFFFFFFFF) // SENSOR_TIMESTAMP_TICKS_PER_US
-    return CalibratedImuSample(gyro_dps, accel_g, sensor_ts_us, is_cal)
+    return CalibratedImuSample(gyro_dps, accel_g, sensor_ts_us, is_cal and g_ok and a_ok)
 
 
 __all__ = [
