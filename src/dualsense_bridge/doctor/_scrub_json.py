@@ -12,7 +12,13 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 from ._scrub_obf import _CTRL_SPACE_RE, _ESCAPE_OR_ZW_RE, _OBF_STRIP_RE
-from ._scrub_values import _WRAP_VAL_CLOSE, scan_edq_val, scan_quoted_val, scan_wrapped_val
+from ._scrub_values import (
+    _WRAP_VAL_CLOSE,
+    match_py_str_prefix,
+    scan_edq_val,
+    scan_quoted_val,
+    scan_wrapped_val,
+)
 
 _JSON_STRUCT_MAX_DEPTH, _JSON_MAX_BYTES = 32, 524288
 _JSON_SAFE_VALS = frozenset({"", "n/a", "none", "<redacted>", "[redacted]", "redacted"})
@@ -26,10 +32,7 @@ _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _MULTI_US_RE = re.compile(r"_+")
 _KEY_CTRL_WS_RE = re.compile(r"[\t\r\n]+")
 _SLASH_SPACE_RE = re.compile(r"\s*([/\\])\s*")
-_KEY_SEP_TRANS = str.maketrans({
-    "-": "_", " ": "_", ".": "_", "\u00a0": "_", '"': "_", "'": "_",
-    ":": "_", "[": "_", "]": "_", "(": "_", ")": "_", "$": "_",
-})
+_KEY_SEP_TRANS = str.maketrans(dict.fromkeys("- .\u00a0\"':[]()$", "_"))
 _NON_MAC_WORDS: frozenset[str] = frozenset({"tarmac", "sumac", "emacs", "imac", "imacs", "macos"})
 _SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset({"user", "pass", "pwd", "sn", "s/n", "s_n"})
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -43,14 +46,10 @@ _JSON_TEXT_SECRET_TOKENS: tuple[str, ...] = (
     "serial", "api_key", "apikey", "token", "password", "passwd", "secret",
     "private_key", "privatekey", "authorization", "cookie", "credential",
 )
-_SENSITIVE_SHORT_TOK_RE = re.compile(
-    r"(?:^|[_/\\])(?:s/n|s_n|sn|pwd)(?:[0-9]{0,3})(?:$|[_/\\])"
-)
+_SENSITIVE_SHORT_TOK_RE = re.compile(r"(?:^|[_/\\])(?:s/n|s_n|sn|pwd)(?:[0-9]{0,3})(?:$|[_/\\])")
 _NON_MAC_PHRASE_RE = re.compile(
-    r"(?:^|(?<=[_/\\]))(?:"
-    r"mac_?os[0-9]{0,3}|i_?macs?[0-9]{0,2}"
-    r"|mac_?(?:book(?:s|_?pro|_?air)?|(?:mini|studio|pro)[0-9]{0,2})"
-    r")(?=[_/\\]|$)"
+    r"(?:^|(?<=[_/\\]))(?:mac_?os[0-9]{0,3}|i_?macs?[0-9]{0,2}"
+    r"|mac_?(?:book(?:s|_?pro|_?air)?|(?:mini|studio|pro)[0-9]{0,2}))(?=[_/\\]|$)"
 )
 _MAC_TOKEN_RE = re.compile(
     r"^(?:[a-z0-9]*(?:(?<!h)|(?<=[tcsw]h)))?mac(?:s|addr(?:ess(?:es)?|s)?)?[0-9]{0,3}$"
@@ -58,8 +57,11 @@ _MAC_TOKEN_RE = re.compile(
 _KEY_TOKEN_SPLIT_RE = re.compile(r"[_/\\]+")
 _UQ_VAL_RE = re.compile(r"""(?:[^\s,;)"'&}\]«»「」『』【】（）“”„‘’\\]|\\(?!"))++""")
 _JSON_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
-_NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}[ \t]*[:=]")
-_QUOTED_NEXT_KEY_FOLLOW_RE = re.compile(r"[ \t]*[:=]")
+_NEXT_HDR_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
+_QUOTED_NEXT_KEY_FOLLOW_RE = re.compile(
+    r"[ \t]*[:=][ \t]*(?:\\\"|[\"'{\[(`]|(?:[bBrRuUfF]{1,2})[\"'])"
+)
+_QUOTED_NL_KEY_FOLLOW_RE = re.compile(r"[ \t]*[:=]")
 
 
 @functools.lru_cache(maxsize=512)
@@ -152,8 +154,7 @@ def _check_json_depth(text: str) -> bool:
     depth, in_s, esc = 0, False, False
     for ch in text:
         if in_s:
-            in_s = not (not esc and ch == '"')
-            esc = (not esc) and ch == "\\"
+            in_s, esc = not (not esc and ch == '"'), (not esc) and ch == "\\"
             continue
         if ch == '"':
             in_s = True
@@ -920,6 +921,18 @@ def scan_balanced_container(
     return _next_line_limit(text, start), False
 
 
+def _is_chained_next_key(
+    text: str, res: tuple[int, str, str, str], *, kq: str | None, crossed_nl: bool
+) -> bool:
+    if kq is None or "\n" in res[1]:
+        return False
+    if crossed_nl:
+        return _QUOTED_NL_KEY_FOLLOW_RE.match(text, res[0]) is not None
+    return _QUOTED_NEXT_KEY_FOLLOW_RE.match(text, res[0]) is not None and (
+        _is_json_text_secret_key(res[1]) or _is_mac_key(res[1])
+    )
+
+
 def scan_prefix_value(
     text: str, val_start: int, quoted_only: bool, *,
     kq: str | None = None, crossed_nl: bool = False, close_cache: list[Any] | None = None,
@@ -927,14 +940,13 @@ def scan_prefix_value(
     """Scan quoted, wrapped, balanced-container, next-line-container, or unquoted KV value."""
     if text.startswith('\\"', val_start):
         res = scan_edq_val(text, val_start)
-        if "\n" not in res[1] and _QUOTED_NEXT_KEY_FOLLOW_RE.match(text, res[0]) is not None:
-            return None
-        return res
+        return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
     if val_start < len(text) and text[val_start] in ('"', "'"):
         res = scan_quoted_val(text, val_start)
-        if "\n" not in res[1] and _QUOTED_NEXT_KEY_FOLLOW_RE.match(text, res[0]) is not None:
-            return None
-        return res
+        return None if _is_chained_next_key(text, res, kq=kq, crossed_nl=crossed_nl) else res
+    if (plen := match_py_str_prefix(text, val_start)) > 0:
+        end_p, inner, w_open, w_close = scan_quoted_val(text, val_start + plen)
+        return end_p, inner, text[val_start : val_start + plen] + w_open, w_close
     if val_start < len(text) and text[val_start] in _WRAP_VAL_CLOSE:
         return scan_wrapped_val(text, val_start)
     is_cont = val_start < len(text) and text[val_start] in ("{", "[", "(")
@@ -950,21 +962,18 @@ def scan_prefix_value(
         while nl_i < len(text) and text[nl_i] in (" ", "\t"):
             nl_i += 1
         if nl_i < len(text) and text[nl_i] in ("{", "[", "("):
-            end_pos, _ = scan_balanced_container(
+            ep, _ = scan_balanced_container(
                 text, nl_i, escaped_dq=(kq == '\\"'), close_cache=close_cache
             )
-            return end_pos, text[nl_i:end_pos], text[val_start:nl_i], ""
+            return ep, text[nl_i:ep], text[val_start:nl_i], ""
     if quoted_only or (um := _UQ_VAL_RE.match(text, val_start)) is None:
         return None
     raw, end_pos = um.group(0), um.end()
     if raw.endswith("`") and raw.count("`") == 1:
         raw, end_pos = raw[:-1], end_pos - 1
-    if not raw:
-        return None
-    if crossed_nl and (
-        (kq is None and not _JSON_NUM_RE.match(raw))
-        or _NEXT_HDR_LINE_RE.match(text, val_start) is not None
-    ):
+    if not raw or (crossed_nl and (
+        (kq is None and not _JSON_NUM_RE.match(raw)) or _NEXT_HDR_LINE_RE.match(text, val_start)
+    )):
         return None
     wrap = kq if (kq in ('"', '\\"') and _JSON_NUM_RE.match(raw)) else ""
     return end_pos, raw, wrap, wrap

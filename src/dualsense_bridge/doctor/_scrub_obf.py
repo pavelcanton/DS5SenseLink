@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 
 _IPV6_BODY = r"(?:[0-9A-Fa-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})"
@@ -812,7 +813,64 @@ def strip_ansi_and_ctrl(
     return "".join(out)
 
 
+_CLI_ARG_START_RE = re.compile(
+    r"\s+(?:--?[A-Za-z0-9?]|/[A-Za-z0-9?]|[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\/]|\\\\)"
+)
+_UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re.IGNORECASE)
+
+
+def _extract_unquoted_exe(text: str) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    arg_m = _CLI_ARG_START_RE.search(stripped)
+    head = stripped[: arg_m.start()].strip() if arg_m is not None else stripped
+    if not head:
+        return ""
+    ext_m = _UNQUOTED_EXE_RE.match(head)
+    if ext_m is not None:
+        return ext_m.group(1).strip()
+    sep_idx = max(head.rfind("\\"), head.rfind("/"))
+    if sep_idx < 0:
+        return head.split(None, 1)[0]
+    tail = head[sep_idx + 1 :].strip()
+    return (head[: sep_idx + 1] + (tail.split(None, 1)[0] if tail else "")).strip()
+
+
+def _normalize_service_exe_prefix(exe: str) -> str:
+    lower, env = exe.lower(), os.environ.get
+    sr = env("SYSTEMROOT", "").strip() or env("WINDIR", "").strip() or r"C:\Windows"
+    sys_root, win_dir = sr.rstrip("\\/"), (env("WINDIR", "").strip() or sr).rstrip("\\/")
+    if lower.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
+        return "\\\\" + exe[8:]
+    if lower.startswith(("\\\\?\\", "\\??\\")):
+        return exe[4:]
+    for pref, base in (
+        (("\\systemroot\\", "\\systemroot/"), sys_root),
+        (("%systemroot%\\", "%systemroot%/"), sys_root),
+        (("%windir%\\", "%windir%/"), win_dir),
+    ):
+        if lower.startswith(pref):
+            return f"{base}\\" + exe[len(pref[0]) :]
+    return f"{sys_root}\\" + exe if lower.startswith(("system32\\", "system32/")) else exe
+
+
+def extract_service_executable(image_path: str) -> str:
+    """Extract only the service executable path, stripping CLI args and normalizing NT prefixes."""
+    raw = image_path.strip()
+    if not raw:
+        return ""
+    if raw.startswith('"'):
+        end_q = raw.find('"', 1)
+        if end_q == 1:
+            return ""
+        exe = raw[1:end_q].strip() if end_q > 1 else _extract_unquoted_exe(raw[1:])
+    else:
+        exe = _extract_unquoted_exe(raw)
+    return _normalize_service_exe_prefix(exe) if exe else ""
+
+
 __all__ = [
     "_ANSI_ESC_RE", "_CTRL_SPACE_RE", "_ESCAPE_OR_ZW_RE", "_IPV6_BODY", "_OBF_STRIP_RE",
-    "prepare_url_obf_text", "strip_ansi_and_ctrl",
+    "extract_service_executable", "prepare_url_obf_text", "strip_ansi_and_ctrl",
 ]

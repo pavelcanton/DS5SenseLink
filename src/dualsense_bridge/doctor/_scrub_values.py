@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Callable
 from typing import Any
@@ -73,7 +72,7 @@ def scan_edq_val(text: str, start: int) -> tuple[int, str, str, str]:
             i += 1
             continue
         if ch == '"':
-            if bs == 0:
+            if bs % 2 == 0:
                 return i, text[start + 2 : i], '\\"', '\\"'
             if bs % 4 == 1:
                 if cand != -1 and _is_opening_kv_quote(text, i - 1, i + 1, '\\"'):
@@ -121,7 +120,7 @@ def _starts_pem_armor(text: str, start: int, nl_pos: int, *, edq: bool) -> bool:
 
 
 def _scan_ml_line_quotes(
-    text: str, line_s: int, lim: int, q: str, *, edq: bool
+    text: str, line_s: int, lim: int, q: str, *, edq: bool, is_pem: bool = False
 ) -> tuple[int, int, int, int]:
     j, bs, cnt, first_q, bare_dq = line_s, 0, 0, -1, -1
     while j < lim and text[j] not in ("\r", "\n"):
@@ -133,9 +132,12 @@ def _scan_ml_line_quotes(
             bare_dq = j
             break
         if ch == q and ((bs % 4 == 1) if edq else (bs % 2 == 0)):
-            is_apos = (
-                q == "'" and not edq and j > line_s and j + 1 < lim
-                and text[j - 1].isalnum() and text[j + 1].isalnum()
+            is_apos = q == "'" and not edq and j > line_s and (
+                (j + 1 < lim and text[j - 1].isalnum() and text[j + 1].isalnum())
+                or (
+                    is_pem and text[j - 1] in "sS"
+                    and j + 2 < lim and text[j + 1] == " " and text[j + 2].isalpha()
+                )
             )
             if not is_apos:
                 if first_q == -1:
@@ -172,18 +174,18 @@ def _scan_ml_val_end(text: str, start: int, nl_pos: int, q: str, *, edq: bool = 
     is_pem = _starts_pem_armor(text, start, nl_pos, edq=edq)
     same_q_key, same_q_kv = _ML_SAME_Q_KEY_RES[(q, edq)], _ML_SAME_Q_KV_RES[(q, edq)]
     all_tok, lim, j, last_eol = True, min(len(text), start + 8192), nl_pos, nl_pos
-    first_log_eol, first_blank_eol, log_streak = -1, -1, 0
+    first_log_eol, first_blank_eol = -1, -1
     while j < lim:
         j += 2 if text.startswith("\r\n", j) else 1
         if j >= lim:
             break
         is_log = _ML_LOG_ONLY_RE.match(text, j) is not None
-        if (is_pem and is_log) or (not is_pem and is_log and log_streak >= 1):
-            break
         if not is_pem and (same_q_key.match(text, j) or same_q_kv.match(text, j)):
             break
         line_s = j
-        j, cnt, first_q, bare_dq = _scan_ml_line_quotes(text, line_s, lim, q, edq=edq)
+        j, cnt, first_q, bare_dq = _scan_ml_line_quotes(
+            text, line_s, lim, q, edq=edq, is_pem=is_pem
+        )
         if bare_dq != -1:
             return bare_dq
         if cnt > 0 and _is_ml_closing_quote(
@@ -192,9 +194,8 @@ def _scan_ml_val_end(text: str, start: int, nl_pos: int, q: str, *, edq: bool = 
             return first_q + 1
         if is_log:
             first_log_eol = last_eol if first_log_eol == -1 else first_log_eol
-            log_streak, all_tok, last_eol = log_streak + 1, False, j
+            all_tok, last_eol = False, j
             continue
-        log_streak = 0
         seg = text[line_s:j].strip()
         if not seg:
             if not is_pem and first_blank_eol == -1:
@@ -209,25 +210,53 @@ def _scan_ml_val_end(text: str, start: int, nl_pos: int, q: str, *, edq: bool = 
 
 
 def scan_wrapped_val(text: str, start: int) -> tuple[int, str, str, str]:
-    """Scan single-line backtick or Unicode-quoted/bracketed KV value."""
-    op = text[start]
-    cl = _WRAP_VAL_CLOSE[op]
-    lim = min(len(text), start + 4096)
-    nl = text.find("\n", start + 1, lim)
-    cr = text.find("\r", start + 1, lim)
-    if nl != -1 and nl < lim:
-        lim = nl
-    if cr != -1 and cr < lim:
-        lim = cr
+    """Scan backtick (1..N inline/fenced/PEM) or Unicode-quoted/bracketed KV value."""
+    op, n = text[start], len(text)
+    if op == "`":
+        run = 1
+        while run < 16 and start + run < n and text[start + run] == "`":
+            run += 1
+        tok, body_s = "`" * run, start + run
+        allow_ml = run >= 3 or text[body_s : body_s + 24].lstrip().startswith("-----BEGIN ")
+        lim = min(n, body_s + (8192 if allow_ml else 4096))
+        if not allow_ml:
+            nl, cr = text.find("\n", body_s, lim), text.find("\r", body_s, lim)
+            lim = min(lim, nl if nl != -1 else lim, cr if cr != -1 else lim)
+        j = text.find(tok, body_s, lim)
+        if j != -1:
+            return j + run, text[body_s:j], tok, tok
+        return lim, text[body_s:lim], tok, ""
+    cl, lim = _WRAP_VAL_CLOSE[op], min(n, start + 4096)
+    nl, cr = text.find("\n", start + 1, lim), text.find("\r", start + 1, lim)
+    lim = min(lim, nl if nl != -1 else lim, cr if cr != -1 else lim)
     j = text.find(cl, start + 1, lim)
-    if j != -1:
-        return j + 1, text[start + 1 : j], op, cl
-    return lim, text[start + 1 : lim], op, ""
+    return (j + 1, text[start + 1 : j], op, cl) if j != -1 else (lim, text[start + 1 : lim], op, "")
+
+
+def _scan_triple_quoted_val(text: str, start: int, q: str) -> tuple[int, str, str, str]:
+    tok, body_s, n = q * 3, start + 3, len(text)
+    lim, pos = min(n, body_s + 8192), body_s
+    while pos < lim:
+        j = text.find(tok, pos, lim)
+        if j == -1:
+            break
+        bs, k = 0, j - 1
+        while k >= body_s and text[k] == "\\":
+            bs, k = bs + 1, k - 1
+        if bs % 2 == 0:
+            return j + 3, text[body_s:j], tok, tok
+        pos = j + 1
+    nl, cr = text.find("\n", body_s, lim), text.find("\r", body_s, lim)
+    eol = min(lim, nl if nl != -1 else lim, cr if cr != -1 else lim)
+    return eol, text[body_s:eol], tok, ""
 
 
 def scan_quoted_val(text: str, start: int) -> tuple[int, str, str, str]:
-    """Scan single- or double-quoted KV/header values with multiline & backslash recovery."""
-    q, i, n, bs, cand = text[start], start + 1, len(text), 0, -1
+    """Scan single-, double-, or triple-quoted KV/header values with multiline recovery."""
+    q = text[start]
+    if text.startswith(q * 3, start):
+        return _scan_triple_quoted_val(text, start, q)
+    i, n, bs, cand = start + 1, len(text), 0, -1
     while i < n and text[i] not in ("\r", "\n"):
         ch = text[i]
         if ch == "\\":
@@ -451,6 +480,10 @@ def _starts_next_cell_token(aft_clean: str) -> bool:
     )
 
 
+_TRAIL_WRAP_PUNCT: frozenset[str] = frozenset(".,;!?:)]}\"'|»」』】）”\u201c’\x01")
+_OPEN_CELL_WRAP: frozenset[str] = frozenset("\"'`«「『【（“„‘([")
+
+
 def _skip_outer_url_sep(text: str, pos: int, url_end: int) -> int:
     aft = _skip_obf_markers(text, pos, url_end)
     while aft < url_end:
@@ -462,7 +495,17 @@ def _skip_outer_url_sep(text: str, pos: int, url_end: int) -> int:
             break
     if aft < url_end and text[aft] in ",;:|":
         aft = _skip_obf_markers(text, aft + 1, url_end)
+        if aft < url_end and text[aft] in _OPEN_CELL_WRAP:
+            aft = _skip_obf_markers(text, aft + 1, url_end)
     return aft
+
+
+def _is_trailing_wrap_punct(text: str, pos: int, url_end: int) -> bool:
+    if pos >= url_end:
+        return True
+    if pos + 1 == url_end and text[pos] == "?":
+        return True
+    return all(ch in _TRAIL_WRAP_PUNCT for ch in text[pos:url_end])
 
 
 def _should_split_wrap_qf(
@@ -477,15 +520,19 @@ def _should_split_wrap_qf(
             and _starts_next_cell_token(text[aft : min(url_end, aft + 256)].replace("\x01", ""))
         ):
             return True
-    if close_i < last_close or close_i < first_qf or want_open in ("|", "`"):
+    if close_i < last_close or close_i < first_qf:
         return False
-    if close_i + 2 == url_end and text[close_i + 1] in ".,;!?":
+    if _is_trailing_wrap_punct(text, close_i + 1, url_end):
         return True
+    if want_open in ("|", "`"):
+        return False
+    rem = text[close_i + 1 : url_end]
+    if any(c in rem for c in "&=#?"):
+        return False
     nxt_i = _skip_obf_markers(text, close_i + 1, url_end)
     if _is_wrap_delim_at(text, nxt_i, url_end):
         return True
-    rem = text[close_i + 1 : url_end]
-    if any(c in rem for c in "&=#?") or want_open not in "「『【（":
+    if want_open not in "「『【（":
         return False
     return not (close_i >= first_h and any(c in rem for c in "_0123456789/"))
 
@@ -521,33 +568,61 @@ def _should_split_wrap_url(
     return True
 
 
+def _fast_pipe_bt_qf_close(
+    text: str, url_start: int, url_end: int, want_open: str,
+    ctx: tuple[int, int, int, int, int, int, bool],
+) -> int:
+    _, first_slash, first_q, first_h, _, last_close, has_next_cell = ctx
+    first_qf = min(first_q, first_h)
+    if has_next_cell or first_qf >= url_end or last_close < first_slash:
+        return -2
+    if want_open == "|" and first_q < first_h and first_h >= url_end:
+        last_meta = max(text.rfind(c, first_q, url_end) for c in "&=?#")
+        p1 = text.find("|", last_meta + 1, last_close)
+        if (
+            p1 != -1 and p1 + 1 < last_close and text[p1 + 1].isalnum()
+            and text.find("|", p1 + 1, last_close) != -1
+        ):
+            return p1
+    if _is_trailing_wrap_punct(text, last_close + 1, url_end):
+        return last_close
+    return _find_bare_csv_url_split(text, url_start, url_end)
+
+
 def _find_sym_wrap_close(
     text: str, url_start: int, url_end: int, want_open: str,
     ctx: tuple[int, int, int, int, int, int, bool],
 ) -> int:
-    bs, last_at = 0, -1
     if want_open in ("|", "`"):
-        _, first_slash, first_q, first_h, _, last_close, has_next_cell = ctx
-        first_qf = min(first_q, first_h)
-        if not has_next_cell and first_qf < url_end and last_close >= first_slash:
-            if last_close + 1 >= url_end:
-                return last_close
-            return _find_bare_csv_url_split(text, url_start, url_end)
-    for i in range(url_start, url_end):
-        ch = text[i]
-        if ch == "\\":
-            bs += 1
+        fast = _fast_pipe_bt_qf_close(text, url_start, url_end, want_open, ctx)
+        if fast != -2:
+            return fast
+    auth_s, first_slash, _, _, last_at_any, _, _ = ctx
+    pos, prev_at_scan, last_at = url_start, auth_s, -1
+    while pos < url_end:
+        i = text.find(want_open, pos, url_end)
+        if i == -1:
+            break
+        bs, k = 0, i - 1
+        while k >= url_start and text[k] == "\\":
+            bs, k = bs + 1, k - 1
+        if bs % 2 != 0:
+            pos = i + 1
             continue
-        if ch == "@":
-            last_at, bs = i, 0
+        if last_at_any >= prev_at_scan:
+            at_p = text.rfind("@", prev_at_scan, i)
+            if at_p != -1:
+                last_at = at_p
+            prev_at_scan = i
+        host_s = last_at + 1 if last_at >= auth_s else auth_s
+        if want_open in ("'", "|", "`") and i < first_slash and i - host_s > 255:
+            next_at = text.find("@", i + 1, first_slash) if last_at_any > i else -1
+            pos = next_at + 1 if next_at != -1 else first_slash
             continue
-        if ch != want_open or bs % 2 != 0:
-            bs = 0
-            continue
-        bs = 0
         if want_open in ("|", "`"):
             if _should_split_wrap_url(text, i, url_end, want_open, want_open, ctx, last_at):
                 return i
+            pos = i + 1
             continue
         nxt_i = _skip_obf_markers(text, i + 1, url_end)
         if _is_wrap_delim_at(text, nxt_i, url_end) and (
@@ -555,6 +630,7 @@ def _find_sym_wrap_close(
             or _is_sq_close_split(text, i, nxt_i, url_start, url_end, ctx, last_at)
         ):
             return i
+        pos = i + 1
     return _find_bare_csv_url_split(text, url_start, url_end)
 
 
@@ -603,19 +679,37 @@ _KEY_ESC_MAP: dict[str, str] = {
 _KEY_ESC_RE = re.compile(
     r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|([0-7]{1,3})|([abfnrtv\\'\"/]))"
 )
-_QUOTED_KEY_SEP_RE = re.compile(r"[ \t\r\n]*([:=#])[ \t\r\n]*")
-_KEY_OPEN_PREV: frozenset[str] = frozenset(" \t\r\n{[,(;=&|:<>\"'`«「『【（“„‘")
+_QUOTED_KEY_SEP_RE = re.compile(
+    r"(?:\*{1,2})?[ \t\r\n]*([:=#])(?:\*{1,2}[ \t\u00a0]+|[ \t\r\n]*)"
+)
+_PY_STR_PREFIX_RE = re.compile(r"(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])(?=[\"'])")
+_PY_PREFIX_SET: frozenset[str] = frozenset({"b", "r", "u", "f", "rb", "br", "rf", "fr"})
+_PURE_AFTER_QHDR_RE = re.compile(r"[ \t]*(?:[,})\]]|\r?\n|$)")
 
 
-def _is_valid_key_open_quote(text: str, tok_start: int) -> bool:
+def match_py_str_prefix(text: str, pos: int) -> int:
+    m = _PY_STR_PREFIX_RE.match(text, pos)
+    return (m.end() - pos) if m is not None else 0
+
+
+def _is_valid_key_open_quote(text: str, tok_start: int, q: str) -> bool:
     if tok_start <= 0:
         return True
     prev = text[tok_start - 1]
-    if prev in _KEY_OPEN_PREV:
+    if not prev.isalnum() and prev != "_":
         return True
     if tok_start >= 2 and text[tok_start - 2] == "\\" and prev in "nrtfb":
         return True
-    return tok_start >= 6 and text[tok_start - 6 : tok_start - 4] == "\\u"
+    if tok_start >= 6 and text[tok_start - 6 : tok_start - 4] == "\\u":
+        return True
+    for plen in (1, 2):
+        ps = tok_start - plen
+        if (
+            ps >= 0 and text[ps:tok_start].lower() in _PY_PREFIX_SET
+            and (ps == 0 or (not text[ps - 1].isalnum() and text[ps - 1] not in ("_", q)))
+        ):
+            return True
+    return False
 
 
 def _is_raw_hdr_norm_key(norm_k: str) -> bool:
@@ -677,7 +771,7 @@ def _key_matches_policy(
     return is_secret(dec) or is_mac(dec)
 
 
-_NEXT_HDR_KV_LINE_RE = re.compile(r"\w[\w.-]{0,64}[ \t]*[:=]")
+_NEXT_HDR_KV_LINE_RE = re.compile(r"\w[\w.-]{0,64}:[ \t]")
 
 
 def _scrub_quoted_val_at(
@@ -686,11 +780,13 @@ def _scrub_quoted_val_at(
     scan_raw_hdr: Callable[[str, int, str, list[Any]], tuple[int, str]] | None,
     safe_vals: frozenset[str], safe_hdr_vals: frozenset[str], close_cache: list[Any],
 ) -> tuple[int, str] | None:
+    use_raw = quoted_only and scan_raw_hdr is not None and is_raw_hdr and val_start < len(text)
     if (
-        quoted_only and scan_raw_hdr is not None and is_raw_hdr and val_start < len(text)
+        use_raw and scan_raw_hdr is not None
         and not text.startswith('\\"', val_start)
         and text[val_start] not in ('"', "'", "{", "[", "(")
         and text[val_start] not in _WRAP_VAL_CLOSE
+        and match_py_str_prefix(text, val_start) == 0
     ):
         if crossed_nl and _NEXT_HDR_KV_LINE_RE.match(text, val_start) is not None:
             return None
@@ -702,6 +798,12 @@ def _scrub_quoted_val_at(
     if scanned is None:
         return None
     end_pos, inner, w_open, w_close = scanned
+    if (
+        use_raw and scan_raw_hdr is not None and w_open
+        and _PURE_AFTER_QHDR_RE.match(text, end_pos) is None
+    ):
+        r_end, repl = scan_raw_hdr(text, val_start, kq, close_cache)
+        return max(end_pos, r_end), repl
     low_in = inner.strip().lower()
     keep = (
         (w_open and inner == "")
@@ -711,9 +813,34 @@ def _scrub_quoted_val_at(
     return end_pos, (text[val_start:end_pos] if keep else f"{w_open}[REDACTED]{w_close}")
 
 
-def _next_after_non_key(text: str, q2: int, *, edq: bool) -> int:
-    q2_tok = q2 - 1 if edq else q2
-    return q2 if _is_valid_key_open_quote(text, q2_tok) else q2 + 1
+def _next_after_non_key(text: str, q2: int, q: str, *, edq: bool) -> int:
+    return q2 if _is_valid_key_open_quote(text, q2 - 1 if edq else q2, q) else q2 + 1
+
+
+def _next_sep_jump(text: str, pos: int, n: int, seps: list[int]) -> int:
+    best = n
+    for idx, ch in ((0, ":"), (1, "="), (2, "#")):
+        p = seps[idx]
+        if p != -1 and p < pos:
+            p = text.find(ch, pos)
+            seps[idx] = p
+        if p != -1 and p < best:
+            best = p
+    if best == n:
+        return n
+    if best == seps[3]:
+        return max(pos, seps[4])
+    b = best
+    while b > pos and text[b - 1] in " \t\r\n*":
+        b -= 1
+    seps[3], seps[4] = best, b - 1030
+    return max(pos, seps[4])
+
+
+def _match_qkey_sep(text: str, q2: int, n: int) -> re.Match[str] | None:
+    if q2 + 1 >= n or text[q2 + 1] not in ":=#* \t\r\n":
+        return None
+    return _QUOTED_KEY_SEP_RE.match(text, q2 + 1)
 
 
 def _scrub_quoted_key_pass(
@@ -725,43 +852,45 @@ def _scrub_quoted_key_pass(
     safe_vals: frozenset[str], safe_hdr_vals: frozenset[str],
 ) -> str:
     n, i, emitted, kq = len(text), 0, 0, ('\\"' if edq else q)
-    out: list[str] = []
     close_cache: list[Any] = [None, None]
-    while i < n:
+    out: list[str] = []
+    seps = [-2, -2, -2, -1, -1]
+    while (i := _next_sep_jump(text, i, n, seps)) < n:
         q1, _ = _find_unesc_quote(text, i, n, q, edq=edq, stop_nl=False)
         if q1 == -1:
             break
-        if not _is_valid_key_open_quote(text, q1 - 1 if edq else q1):
+        if not _is_valid_key_open_quote(text, q1 - 1 if edq else q1, q):
             i = q1 + 1
             continue
         q2, stop = _find_unesc_quote(text, q1 + 1, min(n, q1 + 1028), q, edq=edq, stop_nl=True)
         if q2 == -1:
             i = (stop + 1) if (stop < n and text[stop] in ("\r", "\n")) else max(q1 + 1, stop)
             continue
-        sm = _QUOTED_KEY_SEP_RE.match(text, q2 + 1)
+        sm = _match_qkey_sep(text, q2, n)
         raw_body = text[q1 + 1 : (q2 - 1 if edq else q2)] if sm is not None else ""
         dec = _decode_quoted_key(raw_body) if raw_body else ""
         if sm is None or not dec or not _key_matches_policy(
             dec, sm.group(1), is_secret=is_secret, is_mac=is_mac, is_sn=is_sn
         ):
-            i = _next_after_non_key(text, q2, edq=edq)
+            i = _next_after_non_key(text, q2, q, edq=edq)
             continue
-        val_start = sm.end()
+        val_start, is_hdr = sm.end(), _is_raw_hdr_norm_key(norm_key(dec))
+        defer = (
+            quoted_only and is_hdr and raw_body == dec and q == "'"
+            and '"' in text[max(0, text.rfind("\n", 0, q1) + 1) : q1]
+        )
         res = _scrub_quoted_val_at(
             text, val_start, kq=kq, crossed_nl="\n" in text[q2 + 1 : val_start],
-            quoted_only=quoted_only, is_raw_hdr=_is_raw_hdr_norm_key(norm_key(dec)),
-            scan_val=scan_val, scan_raw_hdr=scan_raw_hdr,
-            safe_vals=safe_vals, safe_hdr_vals=safe_hdr_vals, close_cache=close_cache,
+            quoted_only=quoted_only, is_raw_hdr=is_hdr and not defer, scan_val=scan_val,
+            scan_raw_hdr=scan_raw_hdr, safe_vals=safe_vals, safe_hdr_vals=safe_hdr_vals,
+            close_cache=close_cache,
         )
         if res is None:
             i = val_start
             continue
         out.extend((text[emitted:val_start], res[1]))
         i = emitted = res[0]
-    if not out:
-        return text
-    out.append(text[emitted:])
-    return "".join(out)
+    return text if not out else "".join((*out, text[emitted:]))
 
 
 def scrub_quoted_keys(
@@ -790,9 +919,9 @@ def scrub_quoted_keys(
     return cleaned
 
 
-_SEP_SCAN_RE = re.compile(r"[:=#]\s*")
+_SEP_SCAN_RE = re.compile(r"[:=#](?:\*{1,2}[ \t\u00a0]+|\s*)")
 _KEY_END_CHARS: frozenset[str] = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-/"
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-/*"
 )
 
 
@@ -827,73 +956,8 @@ def search_prefix_near_sep(
     return None
 
 
-_CLI_ARG_START_RE = re.compile(
-    r"\s+(?:--?[A-Za-z0-9?]|/[A-Za-z0-9?]|[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\/]|\\\\)"
-)
-_UNQUOTED_EXE_RE = re.compile(r"^(.*?\.(?:exe|sys|dll|com|bat|cmd))(?=$|\s)", re.IGNORECASE)
-
-
-def _extract_unquoted_exe(text: str) -> str:
-    stripped = text.strip()
-    if not stripped:
-        return ""
-    arg_m = _CLI_ARG_START_RE.search(stripped)
-    head = stripped[: arg_m.start()].strip() if arg_m is not None else stripped
-    if not head:
-        return ""
-    ext_m = _UNQUOTED_EXE_RE.match(head)
-    if ext_m is not None:
-        return ext_m.group(1).strip()
-    sep_idx = max(head.rfind("\\"), head.rfind("/"))
-    if sep_idx < 0:
-        return head.split(None, 1)[0]
-    tail = head[sep_idx + 1 :].strip()
-    return (head[: sep_idx + 1] + (tail.split(None, 1)[0] if tail else "")).strip()
-
-
-def _normalize_service_exe_prefix(exe: str) -> str:
-    lower, env = exe.lower(), os.environ.get
-    sr = env("SYSTEMROOT", "").strip() or env("WINDIR", "").strip() or r"C:\Windows"
-    sys_root, win_dir = sr.rstrip("\\/"), (env("WINDIR", "").strip() or sr).rstrip("\\/")
-    if lower.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
-        return "\\\\" + exe[8:]
-    if lower.startswith(("\\\\?\\", "\\??\\")):
-        return exe[4:]
-    for pref, base in (
-        (("\\systemroot\\", "\\systemroot/"), sys_root),
-        (("%systemroot%\\", "%systemroot%/"), sys_root),
-        (("%windir%\\", "%windir%/"), win_dir),
-    ):
-        if lower.startswith(pref):
-            return f"{base}\\" + exe[len(pref[0]) :]
-    return f"{sys_root}\\" + exe if lower.startswith(("system32\\", "system32/")) else exe
-
-
-def extract_service_executable(image_path: str) -> str:
-    """Extract only the service executable path, stripping CLI args and normalizing NT prefixes."""
-    raw = image_path.strip()
-    if not raw:
-        return ""
-    if raw.startswith('"'):
-        end_q = raw.find('"', 1)
-        if end_q == 1:
-            return ""
-        exe = raw[1:end_q].strip() if end_q > 1 else _extract_unquoted_exe(raw[1:])
-    else:
-        exe = _extract_unquoted_exe(raw)
-    return _normalize_service_exe_prefix(exe) if exe else ""
-
-
 __all__ = [
-    "_ACTIVE_ENV_SKIP",
-    "_AMBIGUOUS_ENGLISH_WORDS",
-    "_STRICT_HOST_RE",
-    "_WRAP_VAL_CLOSE",
-    "_find_wrapped_url_close",
-    "extract_service_executable",
-    "scan_edq_val",
-    "scan_quoted_val",
-    "scan_wrapped_val",
-    "scrub_quoted_keys",
-    "search_prefix_near_sep",
+    "_ACTIVE_ENV_SKIP", "_AMBIGUOUS_ENGLISH_WORDS", "_STRICT_HOST_RE", "_WRAP_VAL_CLOSE",
+    "_find_wrapped_url_close", "match_py_str_prefix", "scan_edq_val", "scan_quoted_val",
+    "scan_wrapped_val", "scrub_quoted_keys", "search_prefix_near_sep",
 ]
