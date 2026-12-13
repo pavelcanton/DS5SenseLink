@@ -87,7 +87,7 @@ _URL_OR_Q_CAND_RE = re.compile(
     rf"|{_BQ_JSON_LB}(?P<bq2>\?(?=[\w.%~+\[\]\x01-])(?!P<))"
 )
 _URL_TAG_TOK = r"<(?:redacted|path|email|mac|ipv6?|device-id|endpoint-id|host|user|num)>"
-_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>»」』】”）“]++|{_URL_TAG_TOK})*+")
+_BARE_URL_END_RE = re.compile(rf"(?>[^\s<>`»」』】”）“]++|{_URL_TAG_TOK})*+")
 _DQ_URL_END_RE = re.compile(
     rf'(?>[^\s"<>\\]++|{_URL_TAG_TOK}|\\(?!{_JSON_WS_ESC})[^\s\r\n]'
     r'|"(?![\s;>)\]]|[.,}](?=[\s,}\]"' + r"':]|$)|$))*+"
@@ -722,6 +722,27 @@ def _norm_url_json_text(s: str) -> str:
     return _strip_ansi_and_ctrl(s, url_mode=True)
 
 
+def _restore_url_json_pairs(
+    text: str,
+    pairs: list[tuple[str, str]],
+    leaf_fn: Callable[[str], str],
+    extra_pats: list[re.Pattern[str]],
+) -> str:
+    res = _restore_masked_json_spans(
+        text,
+        pairs,
+        scrub_leaf=leaf_fn,
+        norm_fn=_norm_url_json_text,
+        is_secret_key=_is_json_text_secret_key,
+        is_mac_key=_is_mac_key,
+        mask_mac=mask_mac_address,
+        single_line=True,
+    )
+    for pat in extra_pats:
+        res = pat.sub("<redacted>", res)
+    return _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", res)).strip()
+
+
 def scrub_url_secrets(
     text: str, *, extra_secrets: Sequence[str] = (), max_len: int = 280
 ) -> str:
@@ -734,9 +755,8 @@ def scrub_url_secrets(
         return _scrub_url_plain(s, extra_pats=extra_pats, keep_nl=True)
 
     if _may_be_top_level_json(text):
-        norm = _norm_url_json_text(text)
         structured = _scrub_json_text(
-            norm,
+            _norm_url_json_text(text),
             scrub_leaf=_leaf_json,
             norm_fn=_norm_url_json_text,
             is_secret_key=_is_json_text_secret_key,
@@ -751,22 +771,12 @@ def scrub_url_secrets(
             return _truncate_scrubbed(cleaned, max_len)
     masked, pairs = _mask_embedded_json_spans(text, extra_secrets=extra_secrets)
     plain = _scrub_url_plain(masked, extra_pats=extra_pats, keep_nl=False)
-    if not pairs:
-        return _truncate_scrubbed(plain, max_len)
-    restored = _restore_masked_json_spans(
-        plain,
-        pairs,
-        scrub_leaf=_leaf_json,
-        norm_fn=_norm_url_json_text,
-        is_secret_key=_is_json_text_secret_key,
-        is_mac_key=_is_mac_key,
-        mask_mac=mask_mac_address,
-        single_line=True,
-    )
-    for pat in extra_pats:
-        restored = pat.sub("<redacted>", restored)
-    cleaned = _CTRL_CHARS_RE.sub(" ", _UNICODE_LINE_BREAK_RE.sub(" ", restored)).strip()
-    return _truncate_scrubbed(cleaned, max_len)
+    res = _restore_url_json_pairs(plain, pairs, _leaf_json, extra_pats) if pairs else plain
+    if not (text.isascii() and text.isprintable()) and '"' in res and ("{" in res or "[" in res):
+        post_masked, post_pairs = _mask_embedded_json_spans(res, extra_secrets=extra_secrets)
+        if post_pairs:
+            res = _restore_url_json_pairs(post_masked, post_pairs, _leaf_json, extra_pats)
+    return _truncate_scrubbed(res, max_len)
 
 
 def _read_prev_manifest_bytes(

@@ -169,7 +169,7 @@ def _render_meta_section(safe_meta: Mapping[str, object]) -> list[str]:
         return []
     lines = ["", "### Device & Telemetry Metadata", ""]
     for key in sorted(safe_meta):
-        safe_key = _md_cell(key).replace("*", "\\*").replace("#", "\\#")
+        safe_key = _md_cell(key, escape_pipe=False).replace("*", "\\*").replace("#", "\\#")
         val_txt = _md_cell(safe_meta[key], escape_pipe=False) or "none"
         lines.append(f"- **{safe_key}:** `{val_txt}`")
     return lines
@@ -192,7 +192,7 @@ def _render_items_section(report_dict: Mapping[str, Any]) -> list[str]:
             continue
         lvl = (_md_cell(item.get("level", "info")) or "info").upper()
         raw_code = _md_cell(item.get("code", "UNKNOWN"), escape_pipe=False) or "none"
-        code = raw_code.replace("|", "\\|")
+        code = _md_cell(item.get("code", "UNKNOWN"), escape_pipe=True) or "none"
         title = _md_cell(item.get("title", ""))
         summary = _md_cell(item.get("summary", ""))
         lines.append(f"| `{lvl}` | `{code}` | {title} | {summary} |")
@@ -228,10 +228,10 @@ def build_doctor_export_bundle(
     md_lines: list[str] = [
         "## DS5SenseLink System Doctor Report",
         "",
-        f"- **App Version:** `{_md_cell(safe_version)}`",
+        f"- **App Version:** `{_md_cell(safe_version, escape_pipe=False)}`",
         f"- **Windows Build:** `{safe_build}`",
         f"- **Checks Summary:** `ok={ok_n}, info={info_n}, warn={warn_n}, error={err_n}`",
-        f"- **Recommended USB/IP Port:** `{_md_cell(rec_port)}`",
+        f"- **Recommended USB/IP Port:** `{_md_cell(rec_port, escape_pipe=False)}`",
         "- **Privacy:** Zero-PII scrubbed export (no local paths, usernames, MACs, or tokens)",
     ]
     md_lines.extend(_render_meta_section(safe_meta))

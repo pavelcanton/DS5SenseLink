@@ -168,7 +168,7 @@ _DOT_MAC_RE = re.compile(
 _URL_CREDS_RE = re.compile(
     r"""([a-zA-Z][a-zA-Z0-9+.-]{0,20}://)"""
     r"""((?:\\"|"(?![ \t]*(?:[,}\]][ \t]*(?:["'}\]\\]|[\s]|$)|[\s]|$))"""
-    r"""|\}(?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))|[^\s/?#">}\]\\]|\\(?!"))+)@"""
+    r"""|[}\]](?![ \t]*(?:["'}\]\\](?:[\s,}\]]|$)|[\s]|$))|[^\s/?#">}\]\\]|\\(?!"))+)@"""
 )
 _EDQ_JSON_SEP_RE = re.compile(r'(?<!\\)(?:\\\\\\\\)*\\"(?=[ \t]*,[ \t]*\\")')
 _SQ_WRAP_STOP_RE = re.compile(r"""'(?=[,\s)\]}])""")
@@ -666,6 +666,11 @@ _ENV_PATH_RE = re.compile(
 )
 
 
+def _scrub_usb_hwid_repl(m: re.Match[str]) -> str:
+    sep = "\\\\" if m.group("sep") == "\\\\" else "\\"
+    return f"{m.group(1)}{sep}{m.group(3)}{sep}<redacted>"
+
+
 def scrub_hw_net_and_env_pii(text: str) -> str:
     """Fast linear O(N) scrubber for HWIDs, WASAPI GUIDs, IPs, %ENV%/tilde & host/user tokens."""
     cleaned = text
@@ -679,7 +684,7 @@ def scrub_hw_net_and_env_pii(text: str) -> str:
     if "\\" in cleaned or "#" in cleaned:
         cleaned = _BTH_HWID_RE.sub("<device-id>", cleaned)
         cleaned = _BT_HID_HWID_RE.sub("<device-id>", cleaned)
-        cleaned = _USB_HWID_RE.sub(r"\1\\\2\\<redacted>", cleaned)
+        cleaned = _USB_HWID_RE.sub(_scrub_usb_hwid_repl, cleaned)
     if ":" in cleaned:
         if "[" in cleaned:
             cleaned = _IPV6_BRACKET_RE.sub(_scrub_ipv6_repl, cleaned)
@@ -703,11 +708,6 @@ def _strip_ansi_and_ctrl(text: str, *, url_mode: bool = False) -> str:
 
 
 _HAS_KV_KEY_HINT_RE = re.compile(r"serial|key|token|pass|pwd|secret|cookie|cred|s[/_]?n", re.I)
-
-
-def _scrub_usb_hwid_repl(m: re.Match[str]) -> str:
-    sep = "\\\\" if m.group("sep") == "\\\\" else "\\"
-    return f"{m.group(1)}{sep}{m.group(3)}{sep}<redacted>"
 
 
 def _scrub_paths_and_hw(cleaned: str) -> str:
