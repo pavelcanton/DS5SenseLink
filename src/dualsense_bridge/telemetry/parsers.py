@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
+import threading
 from dataclasses import dataclass, replace
 
 from dualsense_bridge.telemetry.models import (
@@ -37,6 +38,7 @@ F1_CAR_COUNT_2026 = 24
 F1_CAR_STRIDE_LEGACY = 60
 F1_CAR_STRIDE_2026 = 59
 F1_CAR_STATUS_STRIDE = 55
+F1_CAR_STATUS_STRIDE_2026 = 59
 F1_DEFAULT_MAX_RPM = 13_500.0
 F1_MAX_PACKET_LEN = 2048
 F1_MOTION_EX_MIN_LEN = F1_HEADER_LEN + 96
@@ -72,6 +74,7 @@ _FORZA_SLED_PACK = struct.Struct("<i4x3f3f3f40x4f48x4f16x4f")
 _FORZA_DASH_PACK = struct.Struct("<12xf55x5B")
 _F1_HEADER_PACK = struct.Struct("<H4xBQ4xI4xB")
 _F1_CAR_STATUS_PACK = struct.Struct("<17xH35xB")
+_F1_CAR_STATUS_PACK_2026 = struct.Struct("<17xH39xB")
 _F1_MOTION_EX_PACK = struct.Struct("<8f")
 _F1_CAR_TELEM_PACK = struct.Struct("<H3fxbHxB")
 _AC_CORE_PACK = struct.Struct("<i2f4x2i4xf24x4f132xf44xf")
@@ -172,6 +175,7 @@ class F1TelemetryAssembler:
     """Stateful F1 23/24/25/26 assembler merging Packet 6, Packet 7 (CarStatus), and Packet 13."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._session_uid: int | None = None
         self._player_car_index: int | None = None
         self._packet_format: int | None = None
@@ -186,11 +190,12 @@ class F1TelemetryAssembler:
 
     def reset(self) -> None:
         """Clear all session, slip, pause, max_rpm, and cached frame state."""
-        self._session_uid = None
-        self._player_car_index = None
-        self._packet_format = None
-        self._last_frame_id = 0
-        self._reset_volatile_state(reset_max_rpm=True)
+        with self._lock:
+            self._session_uid = None
+            self._player_car_index = None
+            self._packet_format = None
+            self._last_frame_id = 0
+            self._reset_volatile_state(reset_max_rpm=True)
 
     def _reset_volatile_state(self, *, reset_max_rpm: bool) -> None:
         self._slip_front = 0.0
@@ -229,9 +234,10 @@ class F1TelemetryAssembler:
         return True
 
     def _expire_stale_slip(self, frame_id: int) -> None:
-        if self._slip_frame_id is None:
+        slip_fid = self._slip_frame_id
+        if slip_fid is None:
             return
-        if ((frame_id - self._slip_frame_id) & 0xFFFFFFFF) > F1_SLIP_STALE_FRAME_GAP:
+        if ((frame_id - slip_fid) & 0xFFFFFFFF) > F1_SLIP_STALE_FRAME_GAP:
             self._slip_front = 0.0
             self._slip_rear = 0.0
             self._slip_frame_id = None
@@ -242,23 +248,27 @@ class F1TelemetryAssembler:
         hdr = parse_f1_header(view)
         if hdr is None:
             return None
-        if hdr.packet_id == F1_PACKET_MOTION_EX:
-            return self._ingest_motion_ex(view, hdr)
-        if hdr.packet_id == F1_PACKET_CAR_STATUS:
-            return self._ingest_car_status(view, hdr)
-        if hdr.packet_id == F1_PACKET_CAR_TELEMETRY:
-            return self._ingest_car_telemetry(view, hdr)
-        return None
+        with self._lock:
+            if hdr.packet_id == F1_PACKET_MOTION_EX:
+                return self._ingest_motion_ex(view, hdr)
+            if hdr.packet_id == F1_PACKET_CAR_STATUS:
+                return self._ingest_car_status(view, hdr)
+            if hdr.packet_id == F1_PACKET_CAR_TELEMETRY:
+                return self._ingest_car_telemetry(view, hdr)
+            return None
 
     def _ingest_car_status(self, data: _BytesLike, hdr: F1PacketHeader) -> TelemetryFrame | None:
-        car_count = F1_CAR_COUNT_2026 if hdr.packet_format >= 2026 else F1_CAR_COUNT_LEGACY
-        min_len = F1_HEADER_LEN + car_count * F1_CAR_STATUS_STRIDE
+        is_2026 = hdr.packet_format >= 2026
+        car_count = F1_CAR_COUNT_2026 if is_2026 else F1_CAR_COUNT_LEGACY
+        stride = F1_CAR_STATUS_STRIDE_2026 if is_2026 else F1_CAR_STATUS_STRIDE
+        unpacker = _F1_CAR_STATUS_PACK_2026 if is_2026 else _F1_CAR_STATUS_PACK
+        min_len = F1_HEADER_LEN + car_count * stride
         if not (min_len <= len(data) <= F1_MAX_PACKET_LEN):
             return None
         if not self._sync_session(hdr):
             return None
-        offset = F1_HEADER_LEN + hdr.player_car_index * F1_CAR_STATUS_STRIDE
-        max_rpm_raw, paused_raw = _F1_CAR_STATUS_PACK.unpack_from(data, offset)
+        offset = F1_HEADER_LEN + hdr.player_car_index * stride
+        max_rpm_raw, paused_raw = unpacker.unpack_from(data, offset)
         max_rpm = float(max_rpm_raw)
         if max_rpm > 100.0:
             self._max_rpm = max_rpm
@@ -287,25 +297,30 @@ class F1TelemetryAssembler:
         sr_rl, sr_rr, sr_fl, sr_fr, sa_rl, sa_rr, sa_fl, sa_fr = _F1_MOTION_EX_PACK.unpack_from(
             data, F1_HEADER_LEN + 64
         )
-        self._slip_rear = clamp_unit(max(_avg_abs_pair(sr_rl, sr_rr), _avg_abs_pair(sa_rl, sa_rr)))
-        self._slip_front = clamp_unit(max(_avg_abs_pair(sr_fl, sr_fr), _avg_abs_pair(sa_fl, sa_fr)))
+        slip_rear = clamp_unit(max(_avg_abs_pair(sr_rl, sr_rr), _avg_abs_pair(sa_rl, sa_rr)))
+        slip_front = clamp_unit(max(_avg_abs_pair(sr_fl, sr_fr), _avg_abs_pair(sa_fl, sa_fr)))
+        self._slip_rear = slip_rear
+        self._slip_front = slip_front
         self._slip_frame_id = hdr.frame_identifier
-        if self._last_frame is None or self._last_telemetry_frame_id is None:
+        last_frame = self._last_frame
+        last_telem_id = self._last_telemetry_frame_id
+        if last_frame is None or last_telem_id is None:
             return None
-        gap = (hdr.frame_identifier - self._last_telemetry_frame_id) & 0xFFFFFFFF
+        gap = (hdr.frame_identifier - last_telem_id) & 0xFFFFFFFF
         if gap > F1_SLIP_STALE_FRAME_GAP:
             self._last_frame = None
             self._last_telemetry_frame_id = None
             return None
-        self._last_frame = replace(
-            self._last_frame,
+        updated = replace(
+            last_frame,
             max_rpm=self._max_rpm,
-            wheel_slip_front=self._slip_front,
-            wheel_slip_rear=self._slip_rear,
-            abs_active=self._last_frame.brake > 0.3 and self._slip_front > 0.6,
-            tc_active=self._last_frame.throttle > 0.3 and self._slip_rear > 0.6,
+            wheel_slip_front=slip_front,
+            wheel_slip_rear=slip_rear,
+            abs_active=last_frame.brake > 0.3 and slip_front > 0.6,
+            tc_active=last_frame.throttle > 0.3 and slip_rear > 0.6,
         )
-        return self._last_frame
+        self._last_frame = updated
+        return updated
 
     def _ingest_car_telemetry(self, data: _BytesLike, hdr: F1PacketHeader) -> TelemetryFrame | None:
         is_2026 = hdr.packet_format >= 2026

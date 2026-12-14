@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import logging
@@ -9,6 +10,7 @@ import math
 import re
 import sys
 import threading
+from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
@@ -35,7 +37,7 @@ _INVALIDATED_HRESULTS: frozenset[int] = frozenset(
     }
 )
 _RECOVERABLE_WIN32_ERRORS: frozenset[int] = frozenset(
-    {6, 21, 22, 31, 55, 121, 433, 995, 1117, 1167}
+    {6, 21, 22, 31, 55, 121, 258, 433, 995, 1117, 1167}
 )
 _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
     "88890004",
@@ -50,6 +52,7 @@ _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
     "win32 error 31",
     "win32 error 55",
     "win32 error 121",
+    "win32 error 258",
     "win32 error 433",
     "win32 error 995",
     "win32 error 1117",
@@ -58,13 +61,14 @@ _RECOVERABLE_ERROR_MARKERS: tuple[str, ...] = (
 )
 _RECOVERABLE_ERROR_RE = re.compile(
     r"(?<![0-9a-f])(?:0x)?(?:88890004|8889000f|88890010|88890026|80070490)(?![0-9a-f])"
-    r"|(?<![a-z0-9_])win32 error (?:6|21|22|31|55|121|433|995|1117|1167)(?![0-9])"
-    r"|\[winerror (?:6|21|22|31|55|121|433|995|1117|1167)\]"
+    r"|(?<![a-z0-9_])win32 error (?:6|21|22|31|55|121|258|433|995|1117|1167)(?![0-9])"
+    r"|\[winerror (?:6|21|22|31|55|121|258|433|995|1117|1167)\]"
     r"|no active dualsense wasapi render endpoint"
     r"|hid device is not open",
     re.IGNORECASE,
 )
 _MAX_COM_VTABLE_SLOT: int = 64
+_MAX_WASAPI_ENDPOINTS: int = 256
 RPC_E_CHANGED_MODE: int = 0x80010106
 WAIT_FAILED: int = 0xFFFFFFFF
 _MIN_RENDER_SAMPLE_RATE: int = 8_000
@@ -578,3 +582,341 @@ def _validate_volume_fix_args(
     if not isinstance(unmute, bool):
         raise ValueError(f"unmute must be a bool, got {type(unmute).__name__}")
     return (E_RENDER if direction == "render" else E_CAPTURE), max(0.0, min(1.0, raw_f))
+
+
+def _signal_win32_event_safe(evt: int | None, k32: Any) -> None:
+    if evt and k32 is not None and callable(set_evt := getattr(k32, "SetEvent", None)):
+        with contextlib.suppress(Exception):
+            set_evt(evt)
+
+
+def _drain_wasapi_io_locked(obj: Any) -> None:
+    """Pulse auto-reset Win32 event under obj._io_cond until all in-flight I/O exits."""
+    while obj._io_inflight > 0:
+        _signal_win32_event_safe(obj._event, obj._k32)
+        obj._io_cond.wait(timeout=0.005)
+
+
+def _claim_same_thread_co_init_locked(obj: Any, label: str) -> tuple[Any, bool, int | None]:
+    """Claim COM MTA uninit ownership strictly on the thread that called CoInitializeEx."""
+    if not obj._co_init:
+        return None, False, None
+    cur_tid = threading.get_ident()
+    co_tid = obj._co_init_tid
+    if co_tid is None or co_tid == cur_tid:
+        ole32 = obj._ole32
+        obj._co_init = False
+        obj._co_init_tid = None
+        obj._ole32 = None
+        return ole32, True, co_tid
+    logger.warning(
+        "%s: skipping CoUninitialize() on cross-thread close() (init_tid=%s, close_tid=%s)",
+        label,
+        co_tid,
+        cur_tid,
+    )
+    return None, False, None
+
+
+def _stop_and_release_wasapi(
+    client: int | None, service: int | None, label: str, *, stop_client: bool = True,
+    vtable_fn: Callable[..., Any] = _vtable_func,
+    release_fn: Callable[[int | None], None] = com_release,
+) -> None:
+    try:
+        if client and stop_client:
+            try:
+                vtable_fn(client, 11, ctypes.c_long)(client)
+            except (OSError, ValueError) as exc:
+                logger.debug("%s IAudioClient::Stop failed: %s", label, exc)
+    finally:
+        try:
+            release_fn(service)
+        finally:
+            release_fn(client)
+
+
+def _finalize_wasapi_close(
+    client: int | None, svc: int | None, label: str,
+    evt: int | None, k32: Any, ole32: Any, co_init: bool, co_tid: int | None,
+    *, stop_client: bool = True, stop_rel: Callable[..., Any] | None = None,
+    release_fn: Callable[[int | None], None] = com_release,
+) -> None:
+    try:
+        if stop_rel is not None and stop_client:
+            stop_rel(client, svc, label)
+        else:
+            _stop_and_release_wasapi(
+                client, svc, label, stop_client=stop_client, release_fn=release_fn
+            )
+    finally:
+        try:
+            if evt and k32:
+                k32.CloseHandle(evt)
+        finally:
+            if co_init and ole32:
+                _co_uninit_if_same_thread(ole32, co_tid, label)
+
+
+_VOL_EPSILON: float = 1e-4
+
+
+def _activate_dev_volume_hr(
+    dev_ptr: int, resolver: Callable[..., Any], releaser: Callable[[int | None], None]
+) -> tuple[int | None, int]:
+    vol_out = ctypes.c_void_p()
+    act = resolver(
+        dev_ptr, 3, ctypes.c_long, ctypes.POINTER(ComGuid),
+        wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    )
+    hr = int(
+        act(
+            dev_ptr, ctypes.byref(IID_IAUDIO_ENDPOINT_VOLUME), CLSCTX_ALL,
+            None, ctypes.byref(vol_out),
+        )
+    )
+    if _hr_failed(hr) or not vol_out.value:
+        if vol_out.value:
+            releaser(int(vol_out.value))
+        return None, hr
+    return int(vol_out.value), hr
+
+
+def _activate_dev_volume(
+    dev_ptr: int, resolver: Callable[..., Any], releaser: Callable[[int | None], None]
+) -> int | None:
+    vol_ptr, _hr = _activate_dev_volume_hr(dev_ptr, resolver, releaser)
+    return vol_ptr
+
+
+def _read_vol_pair(vol_ptr: int, resolver: Callable[..., Any]) -> tuple[float | None, bool | None]:
+    lvl, muted_val = ctypes.c_float(0.0), wintypes.BOOL(0)
+    get_vol = resolver(vol_ptr, 9, ctypes.c_long, ctypes.POINTER(ctypes.c_float))
+    get_mute = resolver(vol_ptr, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))
+    vol_s: float | None = None
+    if not _hr_failed(int(get_vol(vol_ptr, ctypes.byref(lvl)))):
+        raw = float(lvl.value)
+        vol_s = max(0.0, min(1.0, raw)) if math.isfinite(raw) else None
+    hr_m = int(get_mute(vol_ptr, ctypes.byref(muted_val)))
+    muted: bool | None = bool(muted_val.value) if not _hr_failed(hr_m) else None
+    return vol_s, muted
+
+
+def _describe_dualsense_item(
+    ole32: Any, dev_addr: int, hr_item: int,
+    describe_fn: Callable[[Any, int], Any], scrub_label_fn: Callable[[str], str],
+) -> str | None:
+    if _hr_failed(hr_item):
+        return None
+    desc = describe_fn(ole32, dev_addr)
+    if not getattr(desc, "is_dualsense", False):
+        return None
+    return scrub_label_fn(str(getattr(desc, "friendly_name", "")))
+
+
+def _try_get_dualsense_item(
+    ole32: Any, get_item: Any, coll_val: int, idx: int,
+    describe_fn: Callable[[Any, int], Any], scrub_label_fn: Callable[[str], str],
+    releaser: Callable[[int | None], None],
+) -> tuple[int, str] | None:
+    dev_ptr = ctypes.c_void_p()
+    try:
+        hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
+        if not dev_ptr.value:
+            return None
+        dev_addr = int(dev_ptr.value)
+        label = _describe_dualsense_item(ole32, dev_addr, hr_item, describe_fn, scrub_label_fn)
+        if label is None:
+            releaser(dev_addr)
+            return None
+        return dev_addr, label
+    except OSError:
+        if dev_ptr.value:
+            releaser(int(dev_ptr.value))
+        return None
+
+
+def _iter_dualsense_flow_devices(
+    ole32: Any, flow: int, resolver: Callable[..., Any], releaser: Callable[[int | None], None],
+    enum_creator: Callable[[Any], int], describe_fn: Callable[[Any, int], Any],
+    scrub_label_fn: Callable[[str], str],
+) -> Iterator[tuple[int, str]]:
+    enum_ptr: int | None = None
+    coll_ptr = ctypes.c_void_p()
+    try:
+        enum_ptr = enum_creator(ole32)
+        enum_fn = resolver(
+            enum_ptr, 3, ctypes.c_long, ctypes.c_int, wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = int(enum_fn(enum_ptr, flow, DEVICE_STATE_ACTIVE, ctypes.byref(coll_ptr)))
+        if _hr_failed(hr) or not coll_ptr.value:
+            return
+        coll_val, count = int(coll_ptr.value), wintypes.UINT(0)
+        get_count = resolver(coll_val, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))
+        get_item = resolver(
+            coll_val, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+        )
+        if _hr_failed(int(get_count(coll_val, ctypes.byref(count)))):
+            return
+        capped = min(max(0, int(count.value)), _MAX_WASAPI_ENDPOINTS)
+        for idx in range(capped):
+            item = _try_get_dualsense_item(
+                ole32, get_item, coll_val, idx, describe_fn, scrub_label_fn, releaser
+            )
+            if item is None:
+                continue
+            dev_addr, label = item
+            try:
+                yield dev_addr, label
+            finally:
+                releaser(dev_addr)
+    finally:
+        releaser(int(coll_ptr.value) if coll_ptr.value else None)
+        releaser(enum_ptr)
+
+
+def _read_capture_ep_info(
+    dev_addr: int, label: str, resolver: Callable[..., Any],
+    releaser: Callable[[int | None], None],
+) -> DualSenseEndpointVolumeInfo:
+    vol_ptr: int | None = None
+    try:
+        vol_ptr = _activate_dev_volume(dev_addr, resolver, releaser)
+        if vol_ptr is None:
+            return DualSenseEndpointVolumeInfo(label, "capture", None, None)
+        vol_s, muted = _read_vol_pair(vol_ptr, resolver)
+        return DualSenseEndpointVolumeInfo(label, "capture", vol_s, muted)
+    except OSError:
+        return DualSenseEndpointVolumeInfo(label, "capture", None, None)
+    finally:
+        releaser(vol_ptr)
+
+
+def _inspect_dualsense_capture_impl(
+    *, platform_name: str, ole32_loader: Callable[[], Any], enum_creator: Callable[[Any], int],
+    describe_fn: Callable[[Any, int], Any], scrub_label_fn: Callable[[str], str],
+    resolver: Callable[..., Any] = _vtable_func,
+    releaser: Callable[[int | None], None] = com_release,
+) -> tuple[DualSenseEndpointVolumeInfo, ...]:
+    if platform_name != "win32":
+        return ()
+    ole32: Any = None
+    should_uninit = False
+    results: list[DualSenseEndpointVolumeInfo] = []
+    try:
+        ole32 = ole32_loader()
+        init_hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
+        should_uninit = not _hr_failed(init_hr)
+        if not should_uninit and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
+            return ()
+        for dev_addr, label in _iter_dualsense_flow_devices(
+            ole32, E_CAPTURE, resolver, releaser, enum_creator, describe_fn, scrub_label_fn
+        ):
+            results.append(_read_capture_ep_info(dev_addr, label, resolver, releaser))
+    except OSError as exc:
+        logger.debug("DualSense capture endpoint probe degraded: %s", sanitize_audio_error(exc))
+    finally:
+        if should_uninit and ole32 is not None:
+            ole32.CoUninitialize()
+    return tuple(results)
+
+
+def _apply_endpoint_fix(
+    vol_ptr: int, target_scalar: float, unmute: bool, resolver: Callable[..., Any]
+) -> tuple[bool, list[str]]:
+    vol_s, muted = _read_vol_pair(vol_ptr, resolver)
+    changed = False
+    errors: list[str] = []
+    if unmute and muted is not False:
+        set_mute = resolver(vol_ptr, 14, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p)
+        hr_m = int(set_mute(vol_ptr, wintypes.BOOL(0), None))
+        if _hr_failed(hr_m):
+            errors.append(f"SetMute failed: 0x{hr_m & 0xFFFFFFFF:08X}")
+        else:
+            changed = True
+    target_f32 = float(ctypes.c_float(target_scalar).value)
+    if vol_s is None or (vol_s + _VOL_EPSILON) < target_f32:
+        set_vol = resolver(vol_ptr, 7, ctypes.c_long, ctypes.c_float, ctypes.c_void_p)
+        hr_v = int(set_vol(vol_ptr, ctypes.c_float(target_scalar), None))
+        if _hr_failed(hr_v):
+            errors.append(f"SetMasterVolumeLevelScalar failed: 0x{hr_v & 0xFFFFFFFF:08X}")
+        else:
+            changed = True
+    return changed, errors
+
+
+def _fix_one_dualsense_dev(
+    dev_addr: int, clamped: float, do_unmute: bool,
+    resolver: Callable[..., Any], releaser: Callable[[int | None], None],
+) -> tuple[bool, list[str]]:
+    vol_ptr: int | None = None
+    try:
+        vol_ptr, hr_act = _activate_dev_volume_hr(dev_addr, resolver, releaser)
+        if vol_ptr is None:
+            code = (hr_act & 0xFFFFFFFF) if _hr_failed(hr_act) else 0x80004003
+            return False, [f"IMMDevice::Activate(IAudioEndpointVolume) failed: 0x{code:08X}"]
+        return _apply_endpoint_fix(vol_ptr, clamped, do_unmute, resolver)
+    except OSError as exc:
+        return False, [sanitize_audio_error(exc)]
+    finally:
+        releaser(vol_ptr)
+
+
+def _apply_flow_volume_fix(
+    ole32: Any, flow: int, clamped: float, do_unmute: bool,
+    resolver: Callable[..., Any], releaser: Callable[[int | None], None],
+    enum_creator: Callable[[Any], int], describe_fn: Callable[[Any, int], Any],
+    scrub_label_fn: Callable[[str], str],
+) -> tuple[int, int, list[str]]:
+    found = updated = 0
+    errors: list[str] = []
+    for dev_addr, _label in _iter_dualsense_flow_devices(
+        ole32, flow, resolver, releaser, enum_creator, describe_fn, scrub_label_fn
+    ):
+        found += 1
+        ep_changed, ep_errors = _fix_one_dualsense_dev(
+            dev_addr, clamped, do_unmute, resolver, releaser
+        )
+        updated += int(ep_changed)
+        errors.extend(ep_errors)
+    return found, updated, errors
+
+
+def _set_dualsense_volume_impl(
+    direction: Literal["render", "capture"], *, target_scalar: float, unmute: bool,
+    platform_name: str, ole32_loader: Callable[[], Any], enum_creator: Callable[[Any], int],
+    describe_fn: Callable[[Any, int], Any], scrub_label_fn: Callable[[str], str],
+    resolver: Callable[..., Any] = _vtable_func,
+    releaser: Callable[[int | None], None] = com_release,
+) -> dict[str, object]:
+    flow, clamped = _validate_volume_fix_args(direction, target_scalar, unmute)
+    if platform_name != "win32":
+        return {"ok": False, "found": 0, "updated": 0, "changed": False, "error": "Windows only"}
+    ole32: Any = None
+    should_uninit = False
+    try:
+        ole32 = ole32_loader()
+        init_hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
+        should_uninit = not _hr_failed(init_hr)
+        if not should_uninit and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
+            return {
+                "ok": False, "found": 0, "updated": 0, "changed": False, "error": "COM init failed"
+            }
+        found, updated, errors = _apply_flow_volume_fix(
+            ole32, flow, clamped, unmute, resolver, releaser,
+            enum_creator, describe_fn, scrub_label_fn,
+        )
+        err_msg = sanitize_audio_error("; ".join(errors)) if errors else None
+        return {
+            "ok": found > 0 and not errors, "found": found,
+            "updated": updated, "changed": updated > 0, "error": err_msg,
+        }
+    except OSError as exc:
+        return {
+            "ok": False, "found": 0, "updated": 0,
+            "changed": False, "error": sanitize_audio_error(exc),
+        }
+    finally:
+        if should_uninit and ole32 is not None:
+            ole32.CoUninitialize()

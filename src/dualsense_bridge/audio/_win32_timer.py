@@ -164,46 +164,50 @@ def _begin_winmm_1ms(loader: Callable[[str], Any]) -> Any | None:
         return None
 
 
+def _acquire_timer_1ms_locked(loader: Callable[[str], Any]) -> bool:
+    global _TIMER_ATEXIT_REGISTERED, _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT
+    global _TIMER_REFCOUNT, _TIMER_SAVED_POWER_STATE, _TIMER_WINMM_DLL
+    if _TIMER_REFCOUNT > 0:
+        _TIMER_REFCOUNT += 1
+        return True
+    if (winmm := _begin_winmm_1ms(loader)) is None:
+        return False
+    k32: Any = None
+    power_ok = False
+    saved_state: tuple[int, int] | None = None
+    try:
+        try:
+            k32 = loader("kernel32")
+            saved_state = _query_process_power_throttling(k32)
+            power_ok = _set_process_timer_throttling(k32, opt_out=True, prior_state=saved_state)
+        except OSError:
+            k32 = None
+        _TIMER_REFCOUNT, _TIMER_WINMM_DLL, _TIMER_K32_DLL = 1, winmm, k32
+        _TIMER_POWER_OPTED_OUT, _TIMER_SAVED_POWER_STATE = power_ok, saved_state
+        if not _TIMER_ATEXIT_REGISTERED:
+            atexit.register(_cleanup_high_res_timer_at_exit)
+            _TIMER_ATEXIT_REGISTERED = True
+        return True
+    except BaseException:
+        _TIMER_REFCOUNT = 0
+        _TIMER_WINMM_DLL = _TIMER_K32_DLL = _TIMER_SAVED_POWER_STATE = None
+        _TIMER_POWER_OPTED_OUT = False
+        if power_ok and k32 is not None:
+            _set_process_timer_throttling(k32, opt_out=False, prior_state=saved_state)
+        with contextlib.suppress(Exception):
+            winmm.timeEndPeriod(1)
+        raise
+
+
 def acquire_high_res_timer_1ms(
     *, _dll_loader: Callable[[str], Any] | None = None
 ) -> bool:
     """Refcounted 1ms Win32 timer + Win11 EcoQoS timer opt-out (0->1 acquires)."""
-    global _TIMER_ATEXIT_REGISTERED, _TIMER_K32_DLL, _TIMER_POWER_OPTED_OUT
-    global _TIMER_REFCOUNT, _TIMER_SAVED_POWER_STATE, _TIMER_WINMM_DLL
     if sys.platform != "win32":
         return False
     loader = _load_system_dll if _dll_loader is None else _dll_loader
     with _TIMER_LOCK:
-        if _TIMER_REFCOUNT > 0:
-            _TIMER_REFCOUNT += 1
-            return True
-        if (winmm := _begin_winmm_1ms(loader)) is None:
-            return False
-        k32: Any = None
-        power_ok = False
-        saved_state: tuple[int, int] | None = None
-        try:
-            try:
-                k32 = loader("kernel32")
-                saved_state = _query_process_power_throttling(k32)
-                power_ok = _set_process_timer_throttling(k32, opt_out=True, prior_state=saved_state)
-            except OSError:
-                k32 = None
-            _TIMER_REFCOUNT, _TIMER_WINMM_DLL, _TIMER_K32_DLL = 1, winmm, k32
-            _TIMER_POWER_OPTED_OUT, _TIMER_SAVED_POWER_STATE = power_ok, saved_state
-            if not _TIMER_ATEXIT_REGISTERED:
-                atexit.register(_cleanup_high_res_timer_at_exit)
-                _TIMER_ATEXIT_REGISTERED = True
-            return True
-        except BaseException:
-            _TIMER_REFCOUNT = 0
-            _TIMER_WINMM_DLL = _TIMER_K32_DLL = _TIMER_SAVED_POWER_STATE = None
-            _TIMER_POWER_OPTED_OUT = False
-            if power_ok and k32 is not None:
-                _set_process_timer_throttling(k32, opt_out=False, prior_state=saved_state)
-            with contextlib.suppress(Exception):
-                winmm.timeEndPeriod(1)
-            raise
+        return _acquire_timer_1ms_locked(loader)
 
 
 def _validate_period_ms(period_ms: object) -> int:
@@ -212,20 +216,56 @@ def _validate_period_ms(period_ms: object) -> int:
     return period_ms
 
 
+def _release_timer_1ms_locked() -> None:
+    global _SYNC_TIMER_HELD, _TIMER_REFCOUNT
+    if _TIMER_REFCOUNT <= 0:
+        _SYNC_TIMER_HELD = False
+        return
+    _TIMER_REFCOUNT -= 1
+    if _TIMER_REFCOUNT > 0:
+        return
+    _SYNC_TIMER_HELD = False
+    _teardown_timer_locked()
+
+
 def release_high_res_timer_1ms() -> None:
     """Release one refcount on 1ms Win32 timer; 1->0 restores EcoQoS + timeEndPeriod under lock."""
-    global _SYNC_TIMER_HELD, _TIMER_REFCOUNT
     if sys.platform != "win32":
         return
     with _TIMER_LOCK:
-        if _TIMER_REFCOUNT <= 0:
-            _SYNC_TIMER_HELD = False
-            return
-        _TIMER_REFCOUNT -= 1
-        if _TIMER_REFCOUNT > 0:
-            return
+        _release_timer_1ms_locked()
+
+
+_ORIG_ACQUIRE_1MS = acquire_high_res_timer_1ms
+_ORIG_RELEASE_1MS = release_high_res_timer_1ms
+
+
+def _sync_1arg_timer_locked(
+    target: bool, dll_loader: Callable[[str], Any] | None
+) -> bool:
+    global _SYNC_TIMER_HELD
+    if sys.platform != "win32":
         _SYNC_TIMER_HELD = False
-        _teardown_timer_locked()
+        return False
+    if target:
+        is_orig = acquire_high_res_timer_1ms is _ORIG_ACQUIRE_1MS
+        if _SYNC_TIMER_HELD and (_TIMER_REFCOUNT > 0 or not is_orig):
+            return True
+        if is_orig:
+            loader = _load_system_dll if dll_loader is None else dll_loader
+            acquired = _acquire_timer_1ms_locked(loader)
+        else:
+            acquired = bool(acquire_high_res_timer_1ms(_dll_loader=dll_loader))
+        _SYNC_TIMER_HELD = acquired
+        return acquired
+    if not _SYNC_TIMER_HELD:
+        return False
+    _SYNC_TIMER_HELD = False
+    if release_high_res_timer_1ms is _ORIG_RELEASE_1MS:
+        _release_timer_1ms_locked()
+    else:
+        release_high_res_timer_1ms()
+    return False
 
 
 def sync_high_res_timer_1ms(
@@ -236,7 +276,6 @@ def sync_high_res_timer_1ms(
     _dll_loader: Callable[[str], Any] | None = None,
 ) -> bool:
     """Acquire/release the refcounted 1ms timer cleanly (idempotent 1-arg and edge 2-arg)."""
-    global _SYNC_TIMER_HELD
     target = active if enabled is None else enabled
     if target is None:
         raise TypeError("sync_high_res_timer_1ms requires a boolean active/enabled flag")
@@ -244,30 +283,11 @@ def sync_high_res_timer_1ms(
         if target == held:
             return held
         if target:
-            acquired = acquire_high_res_timer_1ms(_dll_loader=_dll_loader)
-            with _TIMER_LOCK:
-                _SYNC_TIMER_HELD = acquired or _SYNC_TIMER_HELD
-            return acquired
-        with _TIMER_LOCK:
-            _SYNC_TIMER_HELD = False
+            return acquire_high_res_timer_1ms(_dll_loader=_dll_loader)
         release_high_res_timer_1ms()
         return False
     with _TIMER_LOCK:
-        if target and _SYNC_TIMER_HELD and _TIMER_REFCOUNT > 0:
-            return True
-        if not target and not _SYNC_TIMER_HELD:
-            return False
-    if target:
-        acquired = acquire_high_res_timer_1ms(_dll_loader=_dll_loader)
-        with _TIMER_LOCK:
-            _SYNC_TIMER_HELD = acquired
-        return acquired
-    with _TIMER_LOCK:
-        was_held = _SYNC_TIMER_HELD
-        _SYNC_TIMER_HELD = False
-    if was_held:
-        release_high_res_timer_1ms()
-    return False
+        return _sync_1arg_timer_locked(bool(target), _dll_loader)
 
 
 @contextlib.contextmanager
@@ -389,9 +409,13 @@ def _classify_live_error(
     is_custom = from_capture and custom_src
     if is_custom and is_access_denied(exc):
         return "ppl"
-    if is_recoverable(exc) or reconnecting or hw_disc:
+    if hw_disc or is_recoverable(exc):
         return "recover"
-    return "custom" if is_custom else "fatal"
+    if is_custom:
+        return "custom"
+    if reconnecting and isinstance(exc, OSError) and not isinstance(exc, PermissionError):
+        return "recover"
+    return "fatal"
 
 
 def _status_batch(
@@ -454,6 +478,47 @@ def _compute_planar_offset(
     if spk_gain > 0.0 and not isinstance(usb_render, win32_cls):
         return 0
     return max(0, min(total, int(write_fn())))
+
+
+def _abort_error_backoff(ctx: Any, backoff_s: float, min_s: float) -> tuple[bool, float]:
+    return (not ctx.stop.is_set()), (backoff_s if ctx.stop.is_set() else min_s)
+
+
+def _apply_usb_flush_progress(
+    st: _StatusT, wrote: int, stalls: int, pending_stereo: list[Any], pending_vcm: list[Any]
+) -> tuple[_StatusT, int]:
+    if wrote > 0:
+        cur: Any = st
+        return cast(_StatusT, replace(cur, frames_processed=cur.frames_processed + wrote)), 0
+    if pending_vcm:
+        stalls += 1
+        if stalls >= 20:
+            pending_stereo.clear()
+            pending_vcm.clear()
+            return st, 0
+    return st, stalls
+
+
+def _dispatch_session_error(
+    kind: str, mode: Any, safe_err: str, mmcss_active: bool, backoff_s: float,
+    min_s: float, max_s: float, ctx: Any, *, emit_denied: Callable[[], None],
+    record_err: Callable[[Any, str, int | None], None],
+    enter_reconn: Callable[[Any, str, bool, int | None], None],
+    wait_backoff: Callable[[float, Any], None], log: Any,
+) -> tuple[bool, float]:
+    if kind == "ppl":
+        emit_denied()
+        return True, min_s
+    if kind == "custom":
+        log.warning("Live A2H (%s) custom capture failed, reverting: %s", mode, safe_err)
+        return True, min_s
+    if kind == "fatal":
+        record_err(mode, safe_err, ctx.gen)
+        return False, backoff_s
+    log.warning("Live A2H (%s) lost device, retry %.1fs: %s", mode, backoff_s, safe_err)
+    enter_reconn(mode, safe_err, mmcss_active, ctx.gen)
+    wait_backoff(backoff_s, ctx)
+    return True, min(backoff_s * 2.0, max_s)
 
 
 __all__ = [

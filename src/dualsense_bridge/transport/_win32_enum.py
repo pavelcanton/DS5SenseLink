@@ -561,9 +561,12 @@ class DeviceArrivalWatcher:
             name="dualsense-cm-unreg",
             daemon=True,
         )
-        with self._lock:
-            self._deferred_threads.add(th)
-        th.start()
+        try:
+            with self._lock:
+                th.start()
+                self._deferred_threads.add(th)
+        except RuntimeError as exc:
+            logger.debug("DeviceArrivalWatcher deferred drain spawn failed: %s", exc)
 
     def _on_cm_notify(
         self, _h: int | None, ctx: int | None, action: int, _data: int | None, _sz: int
@@ -587,7 +590,10 @@ class DeviceArrivalWatcher:
                 if self._stopped and self._handles and not self._callback_tids:
                     defer_gen = self._active_gen
             if defer_gen:
-                self._schedule_deferred_drain(defer_gen)
+                try:
+                    self._schedule_deferred_drain(defer_gen)
+                except Exception:
+                    logger.debug("DeviceArrivalWatcher deferred drain error", exc_info=True)
         return 0
 
     def _register_one(self, cfg: Any, guid: _Guid, tag: int, cb_ref: Any) -> int | None:
@@ -618,19 +624,25 @@ class DeviceArrivalWatcher:
                 if expected_gen is None
                 else []
             )
-        if stale_cfg is not None and stale_handles:
-            self._unregister_handles(stale_cfg, stale_handles)
-        self._unpin_gen(stale_gen)
+        unreg_ok = True
+        if stale_handles:
+            unreg_ok = (
+                self._unregister_handles(stale_cfg, stale_handles)
+                if stale_cfg is not None
+                else False
+            )
+        if unreg_ok:
+            self._unpin_gen(stale_gen)
         for th in deferred:
             th.join(timeout=2.0)
 
     def _abort_registration(self, cfg: Any, handles: list[int], gen: int) -> None:
-        if handles:
-            self._unregister_handles(cfg, handles)
+        unreg_ok = self._unregister_handles(cfg, handles) if handles else True
         with self._lock:
             if self._gen == gen and not self._handles:
                 self._stopped, self._on_event = True, None
-        self._unpin_gen(gen)
+        if unreg_ok:
+            self._unpin_gen(gen)
 
     def _register_and_commit(
         self, cfg: Any, cb_ref: Any, token: int, on_event: Callable[[str], None]
@@ -706,10 +718,27 @@ class DeviceArrivalWatcher:
         return self._register_and_commit(cfg, cb_ref, token, on_event)
 
     @staticmethod
-    def _unregister_handles(cfg: Any, handles: list[int]) -> None:
+    def _unregister_handles(cfg: Any, handles: list[int]) -> bool:
+        all_ok = True
         for h in handles:
-            with contextlib.suppress(OSError, ctypes.ArgumentError, TypeError):
-                cfg.CM_Unregister_Notification(h)
+            try:
+                rc = cfg.CM_Unregister_Notification(h)
+                if rc is not None and int(rc) != 0:
+                    all_ok = False
+                    logger.warning(
+                        "CM_Unregister_Notification(%s) returned CONFIGRET 0x%X; "
+                        "quarantining callback trampoline",
+                        h,
+                        int(rc),
+                    )
+            except (OSError, ctypes.ArgumentError, TypeError, ValueError) as exc:
+                all_ok = False
+                logger.warning(
+                    "CM_Unregister_Notification(%s) failed (%s); quarantining callback trampoline",
+                    h,
+                    exc,
+                )
+        return all_ok
 
     def stop(self) -> None:
         """Unregister notifications safely (never unregisters inside CM callback)."""
@@ -722,8 +751,10 @@ class DeviceArrivalWatcher:
                 return
             cfg, handles, gen = self._claim_handles_locked()
             deferred = [t for t in self._deferred_threads if t is not threading.current_thread()]
-        if cfg is not None and handles:
-            self._unregister_handles(cfg, handles)
-        self._unpin_gen(gen)
+        unreg_ok = True
+        if handles:
+            unreg_ok = self._unregister_handles(cfg, handles) if cfg is not None else False
+        if unreg_ok:
+            self._unpin_gen(gen)
         for th in deferred:
             th.join(timeout=2.0)

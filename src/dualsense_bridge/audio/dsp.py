@@ -9,7 +9,9 @@ Pipeline stages (@ 48 kHz mono):
 
 from __future__ import annotations
 
+import itertools
 import math
+import operator
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -418,12 +420,12 @@ class ClickProofMicDsp:
         open_sq, close_sq = self._open_hop_sq, self._close_hop_sq
         gate_open, gain, hold_rem = self._gate_open, self._current_gain, self._hold_remaining
         closed_gain, open_step, close_step = self._closed_gain, self._open_step, self._close_step
-        boost, tanh = self._boost_linear, math.tanh
-        sb, df, in_sq, out_sq, peak = _STATE_SAFE_BOUND, _DENORMAL_FLUSH, 0.0, 0.0, 0.0
-        output: list[float] = []
-        out_append = output.append
-        for x in samples:
-            raw = x if (-1.0 <= x <= 1.0) else _clamp_unit_sample(x)
+        boost, sb, df, in_sq, n = (
+            self._boost_linear, _STATE_SAFE_BOUND, _DENORMAL_FLUSH, 0.0, len(samples)
+        )
+        pre, clamp = [0.0] * n, _clamp_unit_sample
+        for idx, x in enumerate(samples):
+            raw = x if (-1.0 <= x <= 1.0) else clamp(x)
             in_sq += raw * raw
             filtered = b0 * raw + z1
             z1, z2 = b1 * raw - a1 * filtered + z2, b2 * raw - a2 * filtered
@@ -446,14 +448,117 @@ class ClickProofMicDsp:
                 delay_idx = 0 if delay_idx + 1 == lookahead else delay_idx + 1
             else:
                 delayed = filtered
-            gain = min(1.0, gain + open_step) if gate_open else max(closed_gain, gain - close_step)
-            boosted = tanh(delayed * gain * boost)
-            boosted = 0.0 if -df < boosted < df else boosted
-            out_sq += boosted * boosted
-            ab = -boosted if boosted < 0.0 else boosted
-            peak = ab if ab > peak else peak
-            out_append(boosted)
+            if gate_open:
+                gain = 1.0 if (g := gain + open_step) > 1.0 else g
+            else:
+                gain = closed_gain if (g := gain - close_step) < closed_gain else g
+            drive = delayed * gain * boost
+            pre[idx] = 0.0 if -df < drive < df else drive
+        output = list(map(math.tanh, pre))
+        out_sq = sum(map(operator.mul, output, output))
+        lo, hi = min(output), max(output)
         return output, self._commit_block_state(
             z1, z2, delay_idx, hop_sq, hop_count, gate_open, gain, hold_rem,
-            in_sq, out_sq, peak, len(samples),
+            in_sq, out_sq, hi if hi >= -lo else -lo, n,
         )
+
+
+def _all_unit_seq(seq: Sequence[float]) -> bool:
+    try:
+        return math.isfinite(sum(seq)) and min(seq) >= -1.0 and max(seq) <= 1.0
+    except (TypeError, OverflowError):
+        return False
+
+
+def _is_biquad_ovf_risk(lz1: float, lz2: float, rz1: float, rz2: float) -> bool:
+    return not (-1e50 < lz1 < 1e50 and -1e50 < lz2 < 1e50
+                and -1e50 < rz1 < 1e50 and -1e50 < rz2 < 1e50)
+
+
+def _guard_biquad_ovf(
+    yl: float, lz1: float, lz2: float, yr: float, rz1: float, rz2: float, sb: float
+) -> tuple[float, float, float, float, float, float, bool]:
+    if not (-sb < yl < sb and -sb < lz1 < sb and -sb < lz2 < sb):
+        yl = lz1 = lz2 = 0.0
+    if not (-sb < yr < sb and -sb < rz1 < sb and -sb < rz2 < sb):
+        yr = rz1 = rz2 = 0.0
+    return yl, lz1, lz2, yr, rz1, rz2, _is_biquad_ovf_risk(lz1, lz2, rz1, rz2)
+
+
+def _finish_fused_4ch(
+    pre_l: list[float], pre_r: list[float], buf: list[int],
+    sp_l: Sequence[float] | None, sp_r: Sequence[float] | None, *, want_vcm: bool,
+) -> tuple[list[tuple[float, float]] | None, list[int]]:
+    vl = list(map(math.tanh, pre_l))
+    vr = list(map(math.tanh, pre_r))
+    n = len(vl)
+    fround, mul, rep = float.__round__, operator.mul, itertools.repeat(32767.0)
+    if sp_l is not None and sp_r is not None:
+        flat = list(map(fround, map(mul, itertools.chain(sp_l, sp_r, vl, vr), rep)))
+        n2, n3 = n + n, n * 3
+        buf[0::4], buf[1::4] = flat[:n], flat[n:n2]
+        buf[2::4], buf[3::4] = flat[n2:n3], flat[n3:]
+    else:
+        flat = list(map(fround, map(mul, itertools.chain(vl, vr), rep)))
+        buf[2::4], buf[3::4] = flat[:n], flat[n:]
+    return (list(zip(vl, vr, strict=True)) if want_vcm else None), buf
+
+
+def _safe_float_or_zero(value: float) -> float:
+    if type(value) is float:
+        return value if math.isfinite(value) else 0.0
+    try:
+        fv = float(value)
+    except OverflowError:
+        return 0.0
+    return fv if math.isfinite(fv) else 0.0
+
+
+def _scale_speaker_pair(sl: float, sr: float, gain: float) -> tuple[int, int]:
+    if type(sl) is not float:
+        sl = _safe_float_or_zero(sl)
+    if type(sr) is not float:
+        sr = _safe_float_or_zero(sr)
+    ul, ur = sl * gain, sr * gain
+    if not (-1.0 <= ul <= 1.0):
+        ul = (1.0 if ul > 1.0 else -1.0) if math.isfinite(sl) else 0.0
+    if not (-1.0 <= ur <= 1.0):
+        ur = (1.0 if ur > 1.0 else -1.0) if math.isfinite(sr) else 0.0
+    return round(ul * 32767.0), round(ur * 32767.0)
+
+
+def _fill_4ch_pcm16_samples(
+    stereo_frames: Sequence[tuple[float, float]],
+    vcm_frames: Sequence[tuple[float, float]],
+    buf: list[int],
+    gain: float,
+) -> None:
+    rnd = round
+    if gain == 0.0:
+        idx = 2
+        for vl, vr in vcm_frames:
+            if not (-1.0 <= vl <= 1.0):
+                vl = _clamp_unit_sample(vl)
+            if not (-1.0 <= vr <= 1.0):
+                vr = _clamp_unit_sample(vr)
+            buf[idx], buf[idx + 1] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+            idx += 4
+        return
+    idx = 0
+    for (sl, sr), (vl, vr) in zip(stereo_frames, vcm_frames, strict=True):
+        if type(sl) is not float:
+            sl = _safe_float_or_zero(sl)
+        if type(sr) is not float:
+            sr = _safe_float_or_zero(sr)
+        ul, ur = sl * gain, sr * gain
+        if not (-1.0 <= ul <= 1.0):
+            ul = (1.0 if ul > 1.0 else -1.0) if math.isfinite(sl) else 0.0
+        if not (-1.0 <= ur <= 1.0):
+            ur = (1.0 if ur > 1.0 else -1.0) if math.isfinite(sr) else 0.0
+        if not (-1.0 <= vl <= 1.0):
+            vl = _clamp_unit_sample(vl)
+        if not (-1.0 <= vr <= 1.0):
+            vr = _clamp_unit_sample(vr)
+        buf[idx], buf[idx + 1] = rnd(ul * 32767.0), rnd(ur * 32767.0)
+        buf[idx + 2], buf[idx + 3] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+        idx += 4

@@ -12,7 +12,7 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal, Protocol
@@ -22,43 +22,54 @@ from dualsense_bridge.audio._com_primitives import (
     _MAX_RENDER_CHANNELS,
     _MAX_RENDER_SAMPLE_RATE,
     _MIN_RENDER_SAMPLE_RATE,
+    _VOL_EPSILON,
     AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_S_BUFFER_EMPTY,
     AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     CLSCTX_ALL,
-    COINIT_MULTITHREADED,
-    DEVICE_STATE_ACTIVE,
-    E_CAPTURE,
     IID_IAUDIO_CLIENT,
     IID_IAUDIO_CLIENT3,
-    IID_IAUDIO_ENDPOINT_VOLUME,
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
     KSDATAFORMAT_SUBTYPE_PCM,
-    RPC_E_CHANGED_MODE,
     WAIT_FAILED,
     WAVE_FORMAT_EXTENSIBLE,
     WAVE_FORMAT_IEEE_FLOAT,
     WAVE_FORMAT_PCM,
     ComGuid,
-    DualSenseEndpointVolumeInfo,
     RenderSampleFormat,
     WasapiDeviceInvalidatedError,
     WasapiRenderFormat,
     WaveFormatEx,
+    _activate_dev_volume,
+    _activate_dev_volume_hr,
+    _apply_endpoint_fix,
+    _apply_flow_volume_fix,
+    _describe_dualsense_item,
     _hr_failed,
+    _iter_dualsense_flow_devices,
     _raise_wasapi_hr,
-    _validate_volume_fix_args,
+    _read_vol_pair,
     _vtable_func,
     com_release,
-    sanitize_audio_error,
 )
 from dualsense_bridge.audio._com_primitives import (
     BtHapticsSink as BtHapticsSink,
 )
+from dualsense_bridge.audio._com_primitives import (
+    _inspect_dualsense_capture_impl as _inspect_dualsense_capture_impl,
+)
+from dualsense_bridge.audio._com_primitives import (
+    _set_dualsense_volume_impl as _set_dualsense_volume_impl,
+)
 
 _logger = logging.getLogger(__name__)
+_REEXPORTED_VOL_HELPERS = (
+    _VOL_EPSILON, _activate_dev_volume, _activate_dev_volume_hr, _apply_endpoint_fix,
+    _apply_flow_volume_fix, _describe_dualsense_item, _inspect_dualsense_capture_impl,
+    _iter_dualsense_flow_devices, _read_vol_pair, _set_dualsense_volume_impl,
+)
 
 _MAX_CAPTURE_WAIT_TIMEOUT_MS: int = 60_000
 _MAX_CAPTURE_PACKETS_PER_READ: int = 64
@@ -582,13 +593,20 @@ def _extract_capture_pid(obj: object) -> int | None:
 
 
 def _open_capture_with_deny_guard(
-    cap_factory: Callable[[], Any] | None,
-    default_factory: Callable[[], Any] | None,
+    cap_factory: Callable[[], CaptureSource] | None,
+    default_factory: Callable[[], CaptureSource] | None,
     denied_pids: _DeniedPidCache,
-    fallback_cls: Callable[[], Any],
+    fallback_cls: Callable[[], CaptureSource],
     on_attempt_pid: Callable[[int | None], None],
-) -> tuple[Any, bool]:
+    *,
+    mock_cls: Callable[[], CaptureSource] | None = None,
+) -> tuple[CaptureSource, bool]:
     """Open capture source, falling back immediately if target PID is in deny cache."""
+    if mock_cls is not None:
+        on_attempt_pid(None)
+        cap = cap_factory() if cap_factory else mock_cls()
+        cap.open()
+        return cap, False
     is_custom = cap_factory is not default_factory
     fac_pid = _extract_capture_pid(cap_factory) if is_custom else None
     if is_custom and denied_pids.is_denied(fac_pid):
@@ -596,14 +614,18 @@ def _open_capture_with_deny_guard(
         cap = default_factory() if default_factory else fallback_cls()
         cap.open()
         return cap, True
-    cap = cap_factory() if cap_factory else fallback_cls()
+    try:
+        cap = cap_factory() if cap_factory else fallback_cls()
+    except BaseException:
+        on_attempt_pid(fac_pid)
+        raise
     cap_pid = _extract_capture_pid(cap) if is_custom else None
     if is_custom and denied_pids.is_denied(cap_pid):
         on_attempt_pid(None)
         cap = default_factory() if default_factory else fallback_cls()
         cap.open()
         return cap, True
-    on_attempt_pid(cap_pid)
+    on_attempt_pid(cap_pid if cap_pid is not None else fac_pid)
     cap.open()
     return cap, False
 
@@ -765,231 +787,202 @@ def _open_usb_render_sink(
         raise
 
 
-
-_VOL_EPSILON: float = 1e-4
-
-
-def _activate_dev_volume_hr(
-    dev_ptr: int, resolver: Callable[..., Any], releaser: Callable[[int | None], None]
-) -> tuple[int | None, int]:
-    vol_out = ctypes.c_void_p()
-    act = resolver(
-        dev_ptr, 3, ctypes.c_long, ctypes.POINTER(ComGuid),
-        wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-    )
-    hr = int(
-        act(
-            dev_ptr, ctypes.byref(IID_IAUDIO_ENDPOINT_VOLUME), CLSCTX_ALL,
-            None, ctypes.byref(vol_out),
-        )
-    )
-    if _hr_failed(hr) or not vol_out.value:
-        if vol_out.value:
-            releaser(int(vol_out.value))
-        return None, hr
-    return int(vol_out.value), hr
+_PACK_512X4_F32 = struct.Struct("<2048f")
+_PACK_512X4_I16 = struct.Struct("<2048h")
 
 
-def _activate_dev_volume(
-    dev_ptr: int, resolver: Callable[..., Any], releaser: Callable[[int | None], None]
-) -> int | None:
-    vol_ptr, _hr = _activate_dev_volume_hr(dev_ptr, resolver, releaser)
-    return vol_ptr
+def _clamp_f32(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
 
 
-def _read_vol_pair(vol_ptr: int, resolver: Callable[..., Any]) -> tuple[float | None, bool | None]:
-    lvl, muted_val = ctypes.c_float(0.0), wintypes.BOOL(0)
-    get_vol = resolver(vol_ptr, 9, ctypes.c_long, ctypes.POINTER(ctypes.c_float))
-    get_mute = resolver(vol_ptr, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))
-    vol_s: float | None = None
-    if not _hr_failed(int(get_vol(vol_ptr, ctypes.byref(lvl)))):
-        raw = float(lvl.value)
-        vol_s = max(0.0, min(1.0, raw)) if math.isfinite(raw) else None
-    hr_m = int(get_mute(vol_ptr, ctypes.byref(muted_val)))
-    muted: bool | None = bool(muted_val.value) if not _hr_failed(hr_m) else None
-    return vol_s, muted
+def _clamp_i16(value: float) -> int:
+    if not math.isfinite(value):
+        return 0
+    clamped = 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
+    return max(-32768, min(32767, round(clamped * 32767.0)))
 
 
-def _describe_dualsense_item(
-    ole32: Any,
-    dev_addr: int,
-    hr_item: int,
-    describe_fn: Callable[[Any, int], Any],
-    scrub_label_fn: Callable[[str], str],
-) -> str | None:
-    if _hr_failed(hr_item):
-        return None
-    desc = describe_fn(ole32, dev_addr)
-    if not getattr(desc, "is_dualsense", False):
-        return None
-    return scrub_label_fn(str(getattr(desc, "friendly_name", "")))
+def _sanitize_planar_f32(vals: list[float], n_frames: int) -> list[float]:
+    sl = vals if len(vals) == n_frames else vals[:n_frames]
+    isf = math.isfinite
+    return [
+        v if -1.0 <= v <= 1.0 else ((1.0 if v > 1.0 else -1.0) if isf(v) else 0.0)
+        for v in sl
+    ]
 
 
-def _iter_dualsense_flow_devices(
-    ole32: Any,
-    flow: int,
-    resolver: Callable[..., Any],
-    releaser: Callable[[int | None], None],
-    enum_creator: Callable[[Any], int],
-    describe_fn: Callable[[Any, int], Any],
-    scrub_label_fn: Callable[[str], str],
-) -> Iterator[tuple[int, str]]:
-    enum_ptr: int | None = None
-    coll_ptr = ctypes.c_void_p()
+def _validate_speaker_gain(speaker_gain: object) -> float:
+    if isinstance(speaker_gain, bool) or not isinstance(speaker_gain, (int, float)):
+        raise ValueError(f"speaker_gain must be numeric, got {type(speaker_gain).__name__}")
     try:
-        enum_ptr = enum_creator(ole32)
-        enum_fn = resolver(
-            enum_ptr, 3, ctypes.c_long, ctypes.c_int, wintypes.DWORD,
-            ctypes.POINTER(ctypes.c_void_p),
-        )
-        hr = int(enum_fn(enum_ptr, flow, DEVICE_STATE_ACTIVE, ctypes.byref(coll_ptr)))
-        if _hr_failed(hr) or not coll_ptr.value:
-            return
-        coll_val, count = int(coll_ptr.value), wintypes.UINT(0)
-        get_count = resolver(coll_val, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))
-        get_item = resolver(
-            coll_val, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
-        )
-        if _hr_failed(int(get_count(coll_val, ctypes.byref(count)))):
-            return
-        for idx in range(int(count.value)):
-            dev_ptr = ctypes.c_void_p()
-            hr_item = int(get_item(coll_val, idx, ctypes.byref(dev_ptr)))
-            if not dev_ptr.value:
-                continue
-            dev_addr = int(dev_ptr.value)
-            try:
-                label = _describe_dualsense_item(
-                    ole32, dev_addr, hr_item, describe_fn, scrub_label_fn
-                )
-                if label is not None:
-                    yield dev_addr, label
-            finally:
-                releaser(dev_addr)
-    finally:
-        releaser(int(coll_ptr.value) if coll_ptr.value else None)
-        releaser(enum_ptr)
+        gain_f = float(speaker_gain)
+    except OverflowError as exc:
+        raise ValueError("speaker_gain numeric value exceeds float range") from exc
+    return gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
 
 
-def _inspect_dualsense_capture_impl(
+def pack_render_planar_f32_vcm_only(
+    vcm_l: list[float], vcm_r: list[float], ch: int
+) -> bytes:
+    """Fast zero-tuple 4+ch float32 render packer for speaker_gain == 0.0."""
+    if isinstance(ch, bool) or not isinstance(ch, int) or not 4 <= ch <= _MAX_RENDER_CHANNELS:
+        raise ValueError(f"DualSense render requires ch in [4, {_MAX_RENDER_CHANNELS}], got {ch!r}")
+    n_frames = min(len(vcm_l), len(vcm_r))
+    if n_frames == 0:
+        return b""
+    out_f = array.array("f", bytes(n_frames * ch * 4))
+    out_f[2::ch] = array.array("f", _sanitize_planar_f32(vcm_l, n_frames))
+    out_f[3::ch] = array.array("f", _sanitize_planar_f32(vcm_r, n_frames))
+    if sys.byteorder != "little":
+        out_f.byteswap()
+    return out_f.tobytes()
+
+
+def _scale_planar_f32(samples: list[float], n_frames: int, gain: float) -> list[float]:
+    isf = math.isfinite
+    return [
+        (1.0 if (u := s * gain) > 1.0 else (-1.0 if u < -1.0 else u)) if isf(s) else 0.0
+        for s in samples[:n_frames]
+    ]
+
+
+def pack_render_planar_f32(
+    stereo_l: list[float] | None, stereo_r: list[float] | None,
+    vcm_l: list[float], vcm_r: list[float], ch: int, *, speaker_gain: float = 0.0,
+) -> bytes:
+    """Zero-tuple 4+ch float32 render packer with optional 3.5mm stereo ch1-2 passthrough."""
+    if isinstance(ch, bool) or not isinstance(ch, int) or not 4 <= ch <= _MAX_RENDER_CHANNELS:
+        raise ValueError(f"DualSense render requires ch in [4, {_MAX_RENDER_CHANNELS}], got {ch!r}")
+    gain = _validate_speaker_gain(speaker_gain)
+    if gain == 0.0 or stereo_l is None or stereo_r is None:
+        return pack_render_planar_f32_vcm_only(vcm_l, vcm_r, ch)
+    n_frames = min(len(stereo_l), len(stereo_r), len(vcm_l), len(vcm_r))
+    if n_frames == 0:
+        return b""
+    out_f = array.array("f", bytes(n_frames * ch * 4))
+    out_f[0::ch] = array.array("f", _scale_planar_f32(stereo_l, n_frames, gain))
+    out_f[1::ch] = array.array("f", _scale_planar_f32(stereo_r, n_frames, gain))
+    out_f[2::ch] = array.array("f", _sanitize_planar_f32(vcm_l, n_frames))
+    out_f[3::ch] = array.array("f", _sanitize_planar_f32(vcm_r, n_frames))
+    if sys.byteorder != "little":
+        out_f.byteswap()
+    return out_f.tobytes()
+
+
+def _pack_render_f32_vcm_only(vcm_slice: list[tuple[float, float]], ch: int, total: int) -> bytes:
+    isf = math.isfinite
+    out_f = array.array("f", bytes(total * 4))
+    vcm_l, vcm_r = [0.0] * len(vcm_slice), [0.0] * len(vcm_slice)
+    for i, (vl, vr) in enumerate(vcm_slice):
+        vcm_l[i] = vl if -1.0 <= vl <= 1.0 else ((1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0)
+        vcm_r[i] = vr if -1.0 <= vr <= 1.0 else ((1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0)
+    out_f[2::ch], out_f[3::ch] = array.array("f", vcm_l), array.array("f", vcm_r)
+    if sys.byteorder != "little":
+        out_f.byteswap()
+    return out_f.tobytes()
+
+
+def _pack_render_float32(
+    stereo_frames: list[tuple[float, float]],
+    vcm_frames: list[tuple[float, float]],
+    n_frames: int,
+    ch: int,
+    gain: float,
+) -> bytes:
+    total = n_frames * ch
+    vcm_slice = vcm_frames if len(vcm_frames) == n_frames else vcm_frames[:n_frames]
+    if gain == 0.0:
+        return _pack_render_f32_vcm_only(vcm_slice, ch, total)
+    isf = math.isfinite
+    buf = [0.0] * total
+    st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
+    idx = 0
+    for (sl, sr), (vl, vr) in zip(st_slice, vcm_slice, strict=True):
+        ul, ur = sl * gain, sr * gain
+        if not (-1.0 <= ul <= 1.0):
+            ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
+        if not (-1.0 <= ur <= 1.0):
+            ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
+        if not (-1.0 <= vl <= 1.0):
+            vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+        if not (-1.0 <= vr <= 1.0):
+            vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+        buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = ul, ur, vl, vr
+        idx += ch
+    if total == 2048:
+        return _PACK_512X4_F32.pack(*buf)
+    out_f = array.array("f", buf)
+    if sys.byteorder != "little":
+        out_f.byteswap()
+    return out_f.tobytes()
+
+
+def _pack_render_pcm16(
+    stereo_frames: list[tuple[float, float]],
+    vcm_frames: list[tuple[float, float]],
+    n_frames: int,
+    ch: int,
+    gain: float,
+) -> bytes:
+    total = n_frames * ch
+    buf = [0] * total
+    isf, rnd = math.isfinite, round
+    vcm_slice = vcm_frames if len(vcm_frames) == n_frames else vcm_frames[:n_frames]
+    if gain == 0.0:
+        idx = 2
+        for vl, vr in vcm_slice:
+            if not (-1.0 <= vl <= 1.0):
+                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            if not (-1.0 <= vr <= 1.0):
+                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            buf[idx], buf[idx + 1] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+            idx += ch
+    else:
+        st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
+        idx = 0
+        for (sl, sr), (vl, vr) in zip(st_slice, vcm_slice, strict=True):
+            ul, ur = sl * gain, sr * gain
+            if not (-1.0 <= ul <= 1.0):
+                ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
+            if not (-1.0 <= ur <= 1.0):
+                ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
+            if not (-1.0 <= vl <= 1.0):
+                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
+            if not (-1.0 <= vr <= 1.0):
+                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
+            buf[idx], buf[idx + 1] = rnd(ul * 32767.0), rnd(ur * 32767.0)
+            buf[idx + 2], buf[idx + 3] = rnd(vl * 32767.0), rnd(vr * 32767.0)
+            idx += ch
+    if total == 2048:
+        return _PACK_512X4_I16.pack(*buf)
+    out_h = array.array("h", buf)
+    if sys.byteorder != "little":
+        out_h.byteswap()
+    return out_h.tobytes()
+
+
+def pack_render_frames(
+    stereo_frames: list[tuple[float, float]],
+    vcm_frames: list[tuple[float, float]],
+    fmt: WasapiRenderFormat,
     *,
-    platform_name: str,
-    ole32_loader: Callable[[], Any],
-    enum_creator: Callable[[Any], int],
-    describe_fn: Callable[[Any, int], Any],
-    scrub_label_fn: Callable[[str], str],
-    resolver: Callable[..., Any] = _vtable_func,
-    releaser: Callable[[int | None], None] = com_release,
-) -> tuple[DualSenseEndpointVolumeInfo, ...]:
-    if platform_name != "win32":
-        return ()
-    ole32 = ole32_loader()
-    init_hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
-    should_uninit = not _hr_failed(init_hr)
-    if not should_uninit and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
-        return ()
-    results: list[DualSenseEndpointVolumeInfo] = []
-    try:
-        for dev_addr, label in _iter_dualsense_flow_devices(
-            ole32, E_CAPTURE, resolver, releaser, enum_creator, describe_fn, scrub_label_fn
-        ):
-            vol_ptr = _activate_dev_volume(dev_addr, resolver, releaser)
-            if vol_ptr is None:
-                results.append(DualSenseEndpointVolumeInfo(label, "capture", None, None))
-                continue
-            try:
-                vol_s, muted = _read_vol_pair(vol_ptr, resolver)
-                results.append(DualSenseEndpointVolumeInfo(label, "capture", vol_s, muted))
-            finally:
-                releaser(vol_ptr)
-    except OSError as exc:
-        _logger.debug("DualSense capture endpoint probe degraded: %s", sanitize_audio_error(exc))
-    finally:
-        if should_uninit:
-            ole32.CoUninitialize()
-    return tuple(results)
-
-
-def _apply_endpoint_fix(
-    vol_ptr: int, target_scalar: float, unmute: bool, resolver: Callable[..., Any]
-) -> tuple[bool, list[str]]:
-    vol_s, muted = _read_vol_pair(vol_ptr, resolver)
-    changed = False
-    errors: list[str] = []
-    if unmute and muted is not False:
-        set_mute = resolver(vol_ptr, 14, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p)
-        hr_m = int(set_mute(vol_ptr, wintypes.BOOL(0), None))
-        if _hr_failed(hr_m):
-            errors.append(f"SetMute failed: 0x{hr_m & 0xFFFFFFFF:08X}")
-        else:
-            changed = True
-    target_f32 = float(ctypes.c_float(target_scalar).value)
-    if vol_s is None or (vol_s + _VOL_EPSILON) < target_f32:
-        set_vol = resolver(vol_ptr, 7, ctypes.c_long, ctypes.c_float, ctypes.c_void_p)
-        hr_v = int(set_vol(vol_ptr, ctypes.c_float(target_scalar), None))
-        if _hr_failed(hr_v):
-            errors.append(f"SetMasterVolumeLevelScalar failed: 0x{hr_v & 0xFFFFFFFF:08X}")
-        else:
-            changed = True
-    return changed, errors
-
-
-def _apply_flow_volume_fix(
-    ole32: Any, flow: int, clamped: float, do_unmute: bool,
-    resolver: Callable[..., Any], releaser: Callable[[int | None], None],
-    enum_creator: Callable[[Any], int], describe_fn: Callable[[Any, int], Any],
-    scrub_label_fn: Callable[[str], str],
-) -> tuple[int, int, list[str]]:
-    found = updated = 0
-    errors: list[str] = []
-    for dev_addr, _label in _iter_dualsense_flow_devices(
-        ole32, flow, resolver, releaser, enum_creator, describe_fn, scrub_label_fn
-    ):
-        found += 1
-        vol_ptr, hr_act = _activate_dev_volume_hr(dev_addr, resolver, releaser)
-        if vol_ptr is None:
-            code = (hr_act & 0xFFFFFFFF) if _hr_failed(hr_act) else 0x80004003
-            errors.append(f"IMMDevice::Activate(IAudioEndpointVolume) failed: 0x{code:08X}")
-            continue
-        try:
-            ep_changed, ep_errors = _apply_endpoint_fix(vol_ptr, clamped, do_unmute, resolver)
-            updated += int(ep_changed)
-            errors.extend(ep_errors)
-        finally:
-            releaser(vol_ptr)
-    return found, updated, errors
-
-
-def _set_dualsense_volume_impl(
-    direction: Literal["render", "capture"], *, target_scalar: float, unmute: bool,
-    platform_name: str, ole32_loader: Callable[[], Any], enum_creator: Callable[[Any], int],
-    describe_fn: Callable[[Any, int], Any], scrub_label_fn: Callable[[str], str],
-    resolver: Callable[..., Any] = _vtable_func,
-    releaser: Callable[[int | None], None] = com_release,
-) -> dict[str, object]:
-    flow, clamped = _validate_volume_fix_args(direction, target_scalar, unmute)
-    if platform_name != "win32":
-        return {"ok": False, "found": 0, "updated": 0, "changed": False, "error": "Windows only"}
-    ole32 = ole32_loader()
-    init_hr = int(ole32.CoInitializeEx(None, COINIT_MULTITHREADED))
-    should_uninit = not _hr_failed(init_hr)
-    if not should_uninit and (init_hr & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
-        return {"ok": False, "found": 0, "updated": 0, "changed": False, "error": "COM init failed"}
-    try:
-        found, updated, errors = _apply_flow_volume_fix(
-            ole32, flow, clamped, unmute, resolver, releaser,
-            enum_creator, describe_fn, scrub_label_fn,
+    speaker_gain: float = 0.0,
+) -> bytes:
+    """Pack stereo + VCM channels into native DualSense render format (float32 or pcm16)."""
+    ch = fmt.channels
+    if isinstance(ch, bool) or not isinstance(ch, int) or not 4 <= ch <= _MAX_RENDER_CHANNELS:
+        raise ValueError(
+            f"DualSense render format requires >= 4 channels "
+            f"(int in [4, {_MAX_RENDER_CHANNELS}]), got {ch!r}"
         )
-        err_msg = sanitize_audio_error("; ".join(errors)) if errors else None
-        return {
-            "ok": found > 0 and not errors, "found": found,
-            "updated": updated, "changed": updated > 0, "error": err_msg,
-        }
-    except OSError as exc:
-        return {
-            "ok": False, "found": 0, "updated": 0,
-            "changed": False, "error": sanitize_audio_error(exc),
-        }
-    finally:
-        if should_uninit:
-            ole32.CoUninitialize()
+    if fmt.sample_format not in ("float32", "pcm16"):
+        raise ValueError(f"Unsupported DualSense render sample_format: {fmt.sample_format!r}")
+    gain = _validate_speaker_gain(speaker_gain)
+    n_frames = min(len(stereo_frames), len(vcm_frames))
+    if n_frames == 0:
+        return b""
+    if fmt.sample_format == "float32":
+        return _pack_render_float32(stereo_frames, vcm_frames, n_frames, ch, gain)
+    return _pack_render_pcm16(stereo_frames, vcm_frames, n_frames, ch, gain)

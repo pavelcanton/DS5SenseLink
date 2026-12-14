@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from dualsense_bridge.audio.haptics import encode_bt_haptics_tlv
+from dualsense_bridge.audio.haptics import BT_HAPTICS_DECIMATION, encode_bt_haptics_tlv
 from dualsense_bridge.audio.live_stream import (
     BT_HAPTICS_CADENCE_S,
     BT_HAPTICS_CHUNK_FRAMES,
@@ -69,6 +69,7 @@ _USB_BURST_CHUNK_FRAMES: int = 2048
 _USB_STALL_SLEEP_S: float = 0.004
 _USB_DEADLINE_SLACK_S: float = 1.5
 _DEFAULT_USB_STALL_TIMEOUT_S: float = 0.4
+_BT_TLV_NYQUIST_HZ: float = USB_AUDIO_SAMPLE_RATE / (2.0 * BT_HAPTICS_DECIMATION)
 
 
 def _require_strict_int(name: str, value: object, low: int, high: int) -> int:
@@ -376,32 +377,54 @@ def play_usb_4ch_burst(
             logger.debug("USB 4-ch burst render close failed: %s", exc)
 
 
+def _validate_bt_burst_args(
+    bt_pace: object, max_wall_seconds: object
+) -> tuple[bool, float | None]:
+    if not isinstance(bt_pace, bool):
+        raise ValueError(f"bt_pace must be bool, got {type(bt_pace).__name__}")
+    validated_wall = (
+        None
+        if max_wall_seconds is None
+        else _require_positive_finite("max_wall_seconds", max_wall_seconds)
+    )
+    return bt_pace, validated_wall
+
+
 def play_bt_0x32_burst(
     vcm_frames: Sequence[tuple[float, float]],
     bt_sink: BtHapticsSink,
     *,
     cancel_event: threading.Event | None = None,
     bt_pace: bool = True,
+    max_wall_seconds: float | None = None,
 ) -> int:
     """Prime BT audio and transmit bounded 512-frame VCM chunks over BT 0x32 TLV 0x12."""
+    pace_ok, validated_wall = _validate_bt_burst_args(bt_pace, max_wall_seconds)
+    if len(vcm_frames) == 0 or (cancel_event is not None and cancel_event.is_set()):
+        return 0
     max_frames = round(USB_AUDIO_SAMPLE_RATE * MAX_BURST_PLAYBACK_SECONDS)
     frames = list(vcm_frames[:max_frames])
-    if not frames or (cancel_event is not None and cancel_event.is_set()):
+    if not frames:
         return 0
+    audio_dur = len(frames) / USB_AUDIO_SAMPLE_RATE
+    default_wall = min(MAX_BURST_PLAYBACK_SECONDS, audio_dur) + _USB_DEADLINE_SLACK_S
+    wall_cap = max(0.05, default_wall if validated_wall is None else validated_wall)
+    deadline = time.monotonic() + wall_cap
     bt_sink.prime_bt_audio()
-    if cancel_event is not None and cancel_event.is_set():
+    if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() >= deadline:
         return 0
     packets_sent = 0
     next_tick = time.perf_counter()
     for start in range(0, len(frames), BT_HAPTICS_CHUNK_FRAMES):
-        if cancel_event is not None and cancel_event.is_set():
+        if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() >= deadline:
             break
         chunk = frames[start : start + BT_HAPTICS_CHUNK_FRAMES]
         if len(chunk) < BT_HAPTICS_CHUNK_FRAMES:
             chunk = chunk + [(0.0, 0.0)] * (BT_HAPTICS_CHUNK_FRAMES - len(chunk))
-        if bt_pace and packets_sent > 0:
-            delay = min(BT_HAPTICS_CADENCE_S, next_tick - time.perf_counter())
-            if _sleep_interruptible(delay, cancel_event):
+        if pace_ok and packets_sent > 0:
+            rem_wall = max(0.0, deadline - time.monotonic())
+            delay = min(BT_HAPTICS_CADENCE_S, next_tick - time.perf_counter(), rem_wall)
+            if _sleep_interruptible(delay, cancel_event) or time.monotonic() >= deadline:
                 break
         bt_sink.send_bt_haptics(encode_bt_haptics_tlv(chunk))
         packets_sent += 1
@@ -495,7 +518,7 @@ def _dispatch_bt_channel_test(
         sent = play_bt_0x32_burst(
             vcm_frames, bt_sink, cancel_event=cancel_event, bt_pace=bt_pace
         )
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return _burst_result(
             params, played=False, backend="bt_0x32_unavailable", reason=sanitize_audio_error(exc)
         )
@@ -541,6 +564,31 @@ def _check_channel_test_availability(
     return None
 
 
+def _validate_burst_request(
+    target: ChannelTestTarget,
+    connection_mode: str,
+    duration_ms: int,
+    frequency_hz: float | None,
+    gain: float,
+    bt_pace: bool,
+) -> _BurstParams:
+    if not isinstance(bt_pace, bool):
+        raise ValueError(f"bt_pace must be bool, got {type(bt_pace).__name__}")
+    tgt, dur, freq, gn, _sr = _validate_channel_test_params(
+        target, duration_ms, frequency_hz, gain, USB_AUDIO_SAMPLE_RATE
+    )
+    if (
+        connection_mode == "bluetooth"
+        and tgt not in _USB_ONLY_TARGETS
+        and freq >= _BT_TLV_NYQUIST_HZ
+    ):
+        raise ValueError(
+            f"frequency_hz ({freq}) must be strictly below Bluetooth 0x32 3 kHz TLV "
+            f"Nyquist ({_BT_TLV_NYQUIST_HZ} Hz)"
+        )
+    return _BurstParams(tgt, tgt in _USB_ONLY_TARGETS, dur, freq, gn)
+
+
 def run_channel_test_burst(
     target: ChannelTestTarget,
     *,
@@ -556,10 +604,9 @@ def run_channel_test_burst(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute an isolated VCM or USB speaker channel test with graceful transport fallbacks."""
-    tgt, dur, freq, gn, _sr = _validate_channel_test_params(
-        target, duration_ms, frequency_hz, gain, USB_AUDIO_SAMPLE_RATE
+    params = _validate_burst_request(
+        target, connection_mode, duration_ms, frequency_hz, gain, bt_pace
     )
-    params = _BurstParams(tgt, tgt in _USB_ONLY_TARGETS, dur, freq, gn)
     blocked = _check_channel_test_availability(
         params, connection_mode=connection_mode, connected=connected, yield_active=yield_active
     )
@@ -577,15 +624,16 @@ def run_channel_test_burst(
             params, [], bt_sink=None, bt_pace=bt_pace, cancel_event=cancel_event
         )
     speaker_frames, vcm_frames = generate_channel_test_frames(
-        tgt, duration_ms=dur, frequency_hz=freq, gain=gn, sample_rate=USB_AUDIO_SAMPLE_RATE
+        params.target,
+        duration_ms=params.duration_ms,
+        frequency_hz=params.frequency_hz,
+        gain=params.gain,
+        sample_rate=USB_AUDIO_SAMPLE_RATE,
     )
     if connection_mode == "usb":
         return _dispatch_usb_channel_test(
-            params,
-            speaker_frames,
-            vcm_frames,
-            usb_render_factory=usb_render_factory,
-            cancel_event=cancel_event,
+            params, speaker_frames, vcm_frames,
+            usb_render_factory=usb_render_factory, cancel_event=cancel_event,
         )
     return _dispatch_bt_channel_test(
         params, vcm_frames, bt_sink=bt_sink, bt_pace=bt_pace, cancel_event=cancel_event

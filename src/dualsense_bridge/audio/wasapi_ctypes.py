@@ -11,19 +11,54 @@ Enforces:
 
 from __future__ import annotations
 
-import array
-import contextlib
 import ctypes
 import logging
-import math
-import struct
-import sys
 import threading
 from ctypes import wintypes
 from typing import Any
 
+from dualsense_bridge.audio._com_primitives import (
+    _INVALIDATED_HRESULTS,
+    _claim_same_thread_co_init_locked,
+    _drain_wasapi_io_locked,
+    _finalize_wasapi_close,
+    _signal_win32_event_safe,
+    _stop_and_release_wasapi,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _PACK_512X4_F32 as _PACK_512X4_F32,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _PACK_512X4_I16 as _PACK_512X4_I16,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _clamp_f32 as _clamp_f32,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _clamp_i16 as _clamp_i16,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _pack_render_f32_vcm_only as _pack_render_f32_vcm_only,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _pack_render_float32 as _pack_render_float32,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _pack_render_pcm16 as _pack_render_pcm16,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _sanitize_planar_f32 as _sanitize_planar_f32,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _scale_planar_f32 as _scale_planar_f32,
+)
+from dualsense_bridge.audio._wasapi_capture import (
+    _validate_speaker_gain,
+    pack_render_frames,
+    pack_render_planar_f32,
+    pack_render_planar_f32_vcm_only,
+)
 from dualsense_bridge.audio.wasapi_com import (
-    _MAX_RENDER_CHANNELS,
     AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_E_ENDPOINT_CREATE_FAILED,
@@ -106,207 +141,6 @@ from dualsense_bridge.audio.wasapi_com import (
 logger = logging.getLogger(__name__)
 
 
-_PACK_512X4_F32 = struct.Struct("<2048f")
-_PACK_512X4_I16 = struct.Struct("<2048h")
-
-
-def _clamp_f32(value: float) -> float:
-    if not math.isfinite(value):
-        return 0.0
-    return 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
-
-
-def _clamp_i16(value: float) -> int:
-    if not math.isfinite(value):
-        return 0
-    clamped = 1.0 if value > 1.0 else (-1.0 if value < -1.0 else value)
-    return max(-32768, min(32767, round(clamped * 32767.0)))
-
-
-def _sanitize_planar_f32(vals: list[float], n_frames: int) -> list[float]:
-    sl = vals if len(vals) == n_frames else vals[:n_frames]
-    isf = math.isfinite
-    return [
-        v if -1.0 <= v <= 1.0 else ((1.0 if v > 1.0 else -1.0) if isf(v) else 0.0)
-        for v in sl
-    ]
-
-
-def _validate_speaker_gain(speaker_gain: object) -> float:
-    if isinstance(speaker_gain, bool) or not isinstance(speaker_gain, (int, float)):
-        raise ValueError(f"speaker_gain must be numeric, got {type(speaker_gain).__name__}")
-    try:
-        gain_f = float(speaker_gain)
-    except OverflowError as exc:
-        raise ValueError("speaker_gain numeric value exceeds float range") from exc
-    return gain_f if math.isfinite(gain_f) and gain_f > 0.0 else 0.0
-
-
-def pack_render_planar_f32_vcm_only(
-    vcm_l: list[float], vcm_r: list[float], ch: int
-) -> bytes:
-    """Fast zero-tuple 4+ch float32 render packer for speaker_gain == 0.0."""
-    if isinstance(ch, bool) or not isinstance(ch, int) or not 4 <= ch <= _MAX_RENDER_CHANNELS:
-        raise ValueError(f"DualSense render requires ch in [4, {_MAX_RENDER_CHANNELS}], got {ch!r}")
-    n_frames = min(len(vcm_l), len(vcm_r))
-    if n_frames == 0:
-        return b""
-    out_f = array.array("f", bytes(n_frames * ch * 4))
-    out_f[2::ch] = array.array("f", _sanitize_planar_f32(vcm_l, n_frames))
-    out_f[3::ch] = array.array("f", _sanitize_planar_f32(vcm_r, n_frames))
-    if sys.byteorder != "little":
-        out_f.byteswap()
-    return out_f.tobytes()
-
-
-def _scale_planar_f32(samples: list[float], n_frames: int, gain: float) -> list[float]:
-    isf = math.isfinite
-    return [
-        (1.0 if (u := s * gain) > 1.0 else (-1.0 if u < -1.0 else u)) if isf(s) else 0.0
-        for s in samples[:n_frames]
-    ]
-
-
-def pack_render_planar_f32(
-    stereo_l: list[float] | None, stereo_r: list[float] | None,
-    vcm_l: list[float], vcm_r: list[float], ch: int, *, speaker_gain: float = 0.0,
-) -> bytes:
-    """Zero-tuple 4+ch float32 render packer with optional 3.5mm stereo ch1-2 passthrough."""
-    if isinstance(ch, bool) or not isinstance(ch, int) or not 4 <= ch <= _MAX_RENDER_CHANNELS:
-        raise ValueError(f"DualSense render requires ch in [4, {_MAX_RENDER_CHANNELS}], got {ch!r}")
-    gain = _validate_speaker_gain(speaker_gain)
-    if gain == 0.0 or stereo_l is None or stereo_r is None:
-        return pack_render_planar_f32_vcm_only(vcm_l, vcm_r, ch)
-    n_frames = min(len(stereo_l), len(stereo_r), len(vcm_l), len(vcm_r))
-    if n_frames == 0:
-        return b""
-    out_f = array.array("f", bytes(n_frames * ch * 4))
-    out_f[0::ch] = array.array("f", _scale_planar_f32(stereo_l, n_frames, gain))
-    out_f[1::ch] = array.array("f", _scale_planar_f32(stereo_r, n_frames, gain))
-    out_f[2::ch] = array.array("f", _sanitize_planar_f32(vcm_l, n_frames))
-    out_f[3::ch] = array.array("f", _sanitize_planar_f32(vcm_r, n_frames))
-    if sys.byteorder != "little":
-        out_f.byteswap()
-    return out_f.tobytes()
-
-
-def _pack_render_f32_vcm_only(vcm_slice: list[tuple[float, float]], ch: int, total: int) -> bytes:
-    isf = math.isfinite
-    out_f = array.array("f", bytes(total * 4))
-    vcm_l, vcm_r = [0.0] * len(vcm_slice), [0.0] * len(vcm_slice)
-    for i, (vl, vr) in enumerate(vcm_slice):
-        vcm_l[i] = vl if -1.0 <= vl <= 1.0 else ((1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0)
-        vcm_r[i] = vr if -1.0 <= vr <= 1.0 else ((1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0)
-    out_f[2::ch], out_f[3::ch] = array.array("f", vcm_l), array.array("f", vcm_r)
-    if sys.byteorder != "little":
-        out_f.byteswap()
-    return out_f.tobytes()
-
-
-def _pack_render_float32(
-    stereo_frames: list[tuple[float, float]],
-    vcm_frames: list[tuple[float, float]],
-    n_frames: int,
-    ch: int,
-    gain: float,
-) -> bytes:
-    total = n_frames * ch
-    vcm_slice = vcm_frames if len(vcm_frames) == n_frames else vcm_frames[:n_frames]
-    if gain == 0.0:
-        return _pack_render_f32_vcm_only(vcm_slice, ch, total)
-    isf = math.isfinite
-    buf = [0.0] * total
-    st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
-    idx = 0
-    for (sl, sr), (vl, vr) in zip(st_slice, vcm_slice, strict=True):
-        ul, ur = sl * gain, sr * gain
-        if not (-1.0 <= ul <= 1.0):
-            ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
-        if not (-1.0 <= ur <= 1.0):
-            ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
-        if not (-1.0 <= vl <= 1.0):
-            vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
-        if not (-1.0 <= vr <= 1.0):
-            vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
-        buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = ul, ur, vl, vr
-        idx += ch
-    if total == 2048:
-        return _PACK_512X4_F32.pack(*buf)
-    out_f = array.array("f", buf)
-    if sys.byteorder != "little":
-        out_f.byteswap()
-    return out_f.tobytes()
-
-
-def _pack_render_pcm16(
-    stereo_frames: list[tuple[float, float]],
-    vcm_frames: list[tuple[float, float]],
-    n_frames: int,
-    ch: int,
-    gain: float,
-) -> bytes:
-    total = n_frames * ch
-    buf = [0] * total
-    isf, rnd = math.isfinite, round
-    vcm_slice = vcm_frames if len(vcm_frames) == n_frames else vcm_frames[:n_frames]
-    if gain == 0.0:
-        idx = 2
-        for vl, vr in vcm_slice:
-            if not (-1.0 <= vl <= 1.0):
-                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
-            if not (-1.0 <= vr <= 1.0):
-                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
-            buf[idx], buf[idx + 1] = rnd(vl * 32767.0), rnd(vr * 32767.0)
-            idx += ch
-    else:
-        st_slice = stereo_frames if len(stereo_frames) == n_frames else stereo_frames[:n_frames]
-        idx = 0
-        for (sl, sr), (vl, vr) in zip(st_slice, vcm_slice, strict=True):
-            ul, ur = sl * gain, sr * gain
-            if not (-1.0 <= ul <= 1.0):
-                ul = (1.0 if ul > 1.0 else -1.0) if isf(sl) else 0.0
-            if not (-1.0 <= ur <= 1.0):
-                ur = (1.0 if ur > 1.0 else -1.0) if isf(sr) else 0.0
-            if not (-1.0 <= vl <= 1.0):
-                vl = (1.0 if vl > 1.0 else -1.0) if isf(vl) else 0.0
-            if not (-1.0 <= vr <= 1.0):
-                vr = (1.0 if vr > 1.0 else -1.0) if isf(vr) else 0.0
-            buf[idx], buf[idx + 1] = rnd(ul * 32767.0), rnd(ur * 32767.0)
-            buf[idx + 2], buf[idx + 3] = rnd(vl * 32767.0), rnd(vr * 32767.0)
-            idx += ch
-    if total == 2048:
-        return _PACK_512X4_I16.pack(*buf)
-    out_h = array.array("h", buf)
-    if sys.byteorder != "little":
-        out_h.byteswap()
-    return out_h.tobytes()
-
-
-def pack_render_frames(
-    stereo_frames: list[tuple[float, float]],
-    vcm_frames: list[tuple[float, float]],
-    fmt: WasapiRenderFormat,
-    *,
-    speaker_gain: float = 0.0,
-) -> bytes:
-    """Pack stereo + VCM channels into native DualSense render format (float32 or pcm16)."""
-    ch = fmt.channels
-    if isinstance(ch, bool) or not isinstance(ch, int) or not 4 <= ch <= _MAX_RENDER_CHANNELS:
-        raise ValueError(
-            f"DualSense render format requires >= 4 channels "
-            f"(int in [4, {_MAX_RENDER_CHANNELS}]), got {ch!r}"
-        )
-    if fmt.sample_format not in ("float32", "pcm16"):
-        raise ValueError(f"Unsupported DualSense render sample_format: {fmt.sample_format!r}")
-    gain = _validate_speaker_gain(speaker_gain)
-    n_frames = min(len(stereo_frames), len(vcm_frames))
-    if n_frames == 0:
-        return b""
-    if fmt.sample_format == "float32":
-        return _pack_render_float32(stereo_frames, vcm_frames, n_frames, ch, gain)
-    return _pack_render_pcm16(stereo_frames, vcm_frames, n_frames, ch, gain)
-
-
 def _extract_mix_format(client_ptr: int, ole32: Any) -> tuple[int, WasapiRenderFormat]:
     mix_ptr = ctypes.c_void_p()
     get_mix = _vtable_func(client_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
@@ -328,39 +162,31 @@ def _extract_mix_format(client_ptr: int, ole32: Any) -> tuple[int, WasapiRenderF
     return int(mix_ptr.value), fmt
 
 
-def _stop_and_release_client(client: int | None, service: int | None, label: str) -> None:
-    try:
-        if client:
-            try:
-                _vtable_func(client, 11, ctypes.c_long)(client)
-            except (OSError, ValueError) as exc:
-                logger.debug("%s IAudioClient::Stop failed: %s", label, exc)
-    finally:
-        try:
-            com_release(service)
-        finally:
-            com_release(client)
+def _stop_and_release_client(
+    client: int | None, service: int | None, label: str, *, stop_client: bool = True
+) -> None:
+    _stop_and_release_wasapi(
+        client, service, label, stop_client=stop_client,
+        vtable_fn=_vtable_func, release_fn=com_release,
+    )
 
 
-def _signal_win32_event(evt: int | None, k32: Any) -> None:
-    if evt and k32 is not None and callable(set_evt := getattr(k32, "SetEvent", None)):
-        with contextlib.suppress(Exception):
-            set_evt(evt)
+_signal_win32_event = _signal_win32_event_safe
 
 
 def _finalize_close_resources(
     client: int | None, svc: int | None, label: str,
     evt: int | None, k32: Any, ole32: Any, co_init: bool, co_tid: int | None,
+    *, stop_client: bool = True,
 ) -> None:
-    try:
-        _stop_and_release_client(client, svc, label)
-    finally:
-        try:
-            if evt and k32:
-                k32.CloseHandle(evt)
-        finally:
-            if co_init and ole32:
-                _co_uninit_if_same_thread(ole32, co_tid, label)
+    _finalize_wasapi_close(
+        client, svc, label, evt, k32, ole32, co_init, co_tid,
+        stop_client=stop_client, stop_rel=_stop_and_release_client, release_fn=com_release,
+    )
+
+
+class _OpenAbortedError(OSError):
+    """Internal marker for WASAPI open() aborted by concurrent close()."""
 
 
 def _commit_render_buffer(
@@ -403,6 +229,8 @@ class Win32WasapiLoopbackCapture:
         self._fn_get_buf: Any = None
         self._fn_rel_buf: Any = None
         self._io_cond = threading.Condition(threading.Lock())
+        self._open_lock = threading.Lock()
+        self._lifecycle_gen: int = 0
         self._closing: bool = False
         self._io_inflight: int = 0
 
@@ -416,94 +244,156 @@ class Win32WasapiLoopbackCapture:
     def endpoint_name(self) -> str:
         return self._endpoint_name
 
+    @staticmethod
+    def _resolve_capture_vtable(cap_ptr: int) -> tuple[Any, Any, Any]:
+        return (
+            _vtable_func(cap_ptr, 5, ctypes.c_long, ctypes.POINTER(wintypes.UINT)),
+            _vtable_func(
+                cap_ptr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+            ),
+            _vtable_func(cap_ptr, 4, ctypes.c_long, wintypes.UINT),
+        )
+
     def _bind_capture_vtable(self) -> None:
         if not self._capture:
             return
-        self._fn_get_next = _vtable_func(
-            self._capture, 5, ctypes.c_long, ctypes.POINTER(wintypes.UINT)
+        self._fn_get_next, self._fn_get_buf, self._fn_rel_buf = self._resolve_capture_vtable(
+            self._capture
         )
-        self._fn_get_buf = _vtable_func(
-            self._capture, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.DWORD),
-            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
-        )
-        self._fn_rel_buf = _vtable_func(self._capture, 4, ctypes.c_long, wintypes.UINT)
 
-    def _pick_capture_device(self, ole32: Any, enum_ptr: int) -> int:
+    def _try_default_capture_device(
+        self, ole32: Any, enum_ptr: int
+    ) -> tuple[int | None, str, int | None]:
         dev_ptr = ctypes.c_void_p()
         get_def = _vtable_func(
             enum_ptr, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
         )
         hr_def = int(get_def(enum_ptr, E_RENDER, E_CONSOLE, ctypes.byref(dev_ptr)))
-        if dev_ptr.value:
-            dev_addr = int(dev_ptr.value)
-            if _hr_failed(hr_def):
-                com_release(dev_addr)
-            else:
-                try:
-                    desc = _describe_imm_device(ole32, dev_addr)
-                except BaseException:
-                    com_release(dev_addr)
-                    raise
-                if desc.instance_id and not desc.is_dualsense:
-                    self._endpoint_name = _scrub_endpoint_label(
-                        desc.friendly_name, fallback="System Loopback Endpoint"
-                    )
-                    return dev_addr
-                com_release(dev_addr)
+        inv_hr = (hr_def & 0xFFFFFFFF) if (
+            _hr_failed(hr_def) and (hr_def & 0xFFFFFFFF) in _INVALIDATED_HRESULTS
+        ) else None
+        if not dev_ptr.value:
+            return None, "", inv_hr
+        dev_addr = int(dev_ptr.value)
+        if _hr_failed(hr_def):
+            com_release(dev_addr)
+            return None, "", inv_hr
+        try:
+            desc = _describe_imm_device(ole32, dev_addr)
+        except BaseException:
+            com_release(dev_addr)
+            raise
+        if desc.instance_id and not desc.is_dualsense:
+            label = _scrub_endpoint_label(desc.friendly_name, fallback="System Loopback Endpoint")
+            return dev_addr, label, inv_hr
+        com_release(dev_addr)
+        return None, "", inv_hr
+
+    def _pick_capture_device_info(self, ole32: Any, enum_ptr: int) -> tuple[int, str]:
+        dev_addr, ep_name, inv_hr = self._try_default_capture_device(ole32, enum_ptr)
+        if dev_addr is not None:
+            return dev_addr, ep_name
         get_dev = _vtable_func(
             enum_ptr, 5, ctypes.c_long, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)
         )
         for ep in enumerate_wasapi_render_endpoints():
-            if ep.instance_id and not ep.is_dualsense and ep.endpoint_id:
-                alt_ptr = ctypes.c_void_p()
-                hr_alt = int(get_dev(enum_ptr, ep.endpoint_id, ctypes.byref(alt_ptr)))
-                if not _hr_failed(hr_alt) and alt_ptr.value:
-                    self._endpoint_name = _scrub_endpoint_label(
-                        ep.friendly_name, fallback="System Loopback Endpoint"
-                    )
-                    return int(alt_ptr.value)
-                com_release(int(alt_ptr.value) if alt_ptr.value else None)
+            if not (ep.instance_id and not ep.is_dualsense and ep.endpoint_id):
+                continue
+            alt_ptr = ctypes.c_void_p()
+            hr_alt = int(get_dev(enum_ptr, ep.endpoint_id, ctypes.byref(alt_ptr)))
+            if not _hr_failed(hr_alt) and alt_ptr.value:
+                return int(alt_ptr.value), _scrub_endpoint_label(
+                    ep.friendly_name, fallback="System Loopback Endpoint"
+                )
+            if _hr_failed(hr_alt) and inv_hr is None:
+                u_hr = hr_alt & 0xFFFFFFFF
+                if u_hr in _INVALIDATED_HRESULTS:
+                    inv_hr = u_hr
+            com_release(int(alt_ptr.value) if alt_ptr.value else None)
+        if inv_hr is not None:
+            raise WasapiDeviceInvalidatedError(
+                "No non-DualSense render endpoint available for loopback "
+                f"(loop guard, 0x{inv_hr:08X})",
+                hresult=inv_hr,
+            )
         raise OSError("No non-DualSense render endpoint available for loopback (loop guard)")
 
-    def open(self) -> None:
-        self.close()
-        with self._io_cond:
-            self._closing = False
-        self._ole32 = _load_ole32()
-        self._k32 = _bind_kernel32_events()
-        self._co_init = _co_init_mta(self._ole32)
-        self._co_init_tid = threading.get_ident() if self._co_init else None
-        enum_ptr: int | None = None
-        dev_ptr: int | None = None
+    def _pick_capture_device(self, ole32: Any, enum_ptr: int) -> int:
+        dev_addr, ep_name = self._pick_capture_device_info(ole32, enum_ptr)
+        self._endpoint_name = ep_name
+        return dev_addr
+
+    def _build_loopback_handles(
+        self, ole32: Any, k32: Any
+    ) -> tuple[int, int, int, tuple[Any, Any, Any], str]:
+        enum_ptr = dev_ptr = client = capture = evt = None
+        started = False
         try:
             try:
-                enum_ptr = _create_device_enumerator(self._ole32)
-                dev_ptr = self._pick_capture_device(self._ole32, enum_ptr)
-                self._client = _activate_audio_client(dev_ptr)
+                enum_ptr = _create_device_enumerator(ole32)
+                dev_ptr, ep_name = self._pick_capture_device_info(ole32, enum_ptr)
+                client = _activate_audio_client(dev_ptr)
                 fmt = build_capture_float32_format(48_000, 2)
-                _init_wasapi_client(self._client, WASAPI_LOOPBACK_CAPTURE_FLAGS, ctypes.byref(fmt))
-                self._event = int(self._k32.CreateEventW(None, False, False, None) or 0) or None
-                if not self._event:
+                _init_wasapi_client(client, WASAPI_LOOPBACK_CAPTURE_FLAGS, ctypes.byref(fmt))
+                evt = int(k32.CreateEventW(None, False, False, None) or 0) or None
+                if not evt:
                     raise OSError("Failed to create WASAPI capture event handle")
-                set_evt = _vtable_func(self._client, 13, ctypes.c_long, ctypes.c_void_p)
-                hr_evt = int(set_evt(self._client, self._event))
+                hr_evt = int(_vtable_func(client, 13, ctypes.c_long, ctypes.c_void_p)(client, evt))
                 if _hr_failed(hr_evt):
                     _raise_wasapi_hr("IAudioClient::SetEventHandle", hr_evt)
-                self._capture = _get_audio_service(self._client, IID_IAUDIO_CAPTURE_CLIENT)
-                self._bind_capture_vtable()
-                hr_start = int(_vtable_func(self._client, 10, ctypes.c_long)(self._client))
+                capture = _get_audio_service(client, IID_IAUDIO_CAPTURE_CLIENT)
+                fns = self._resolve_capture_vtable(capture)
+                hr_start = int(_vtable_func(client, 10, ctypes.c_long)(client))
                 if _hr_failed(hr_start):
                     _raise_wasapi_hr("Loopback IAudioClient::Start", hr_start)
+                started = True
+                return client, capture, evt, fns, ep_name
             finally:
-                # Release local COM pointers BEFORE self.close() calls CoUninitialize()
                 try:
                     com_release(dev_ptr)
                 finally:
                     com_release(enum_ptr)
         except BaseException:
-            self.close()
+            _finalize_close_resources(
+                client, capture, "Loopback", evt, k32, None, False, None, stop_client=started
+            )
             raise
+
+    def open(self) -> None:
+        with self._open_lock:
+            self.close()
+            with self._io_cond:
+                self._lifecycle_gen += 1
+                my_gen = self._lifecycle_gen
+                self._closing = False
+            ole32 = _load_ole32()
+            k32 = _bind_kernel32_events()
+            co_init, co_tid = False, None
+            client = capture = evt = None
+            try:
+                co_init = _co_init_mta(ole32)
+                co_tid = threading.get_ident() if co_init else None
+                client, capture, evt, fns, ep_name = self._build_loopback_handles(ole32, k32)
+                with self._io_cond:
+                    aborted = self._closing or self._lifecycle_gen != my_gen
+                    if not aborted:
+                        c_p, cap_p, e_p = client, capture, evt
+                        client = capture = evt = None
+                        self._ole32, self._k32 = ole32, k32
+                        self._client, self._capture, self._event = c_p, cap_p, e_p
+                        self._fn_get_next, self._fn_get_buf, self._fn_rel_buf = fns
+                        self._endpoint_name = ep_name
+                        self._co_init, self._co_init_tid = co_init, co_tid
+                        co_init = False
+                if aborted:
+                    raise _OpenAbortedError("WASAPI loopback open aborted by concurrent close()")
+            except BaseException:
+                _finalize_close_resources(
+                    client, capture, "Loopback", evt, k32, ole32, co_init, co_tid
+                )
+                raise
 
     def _drain_packet(
         self, get_buf: Any, rel_buf: Any, out: list[tuple[float, float]]
@@ -530,7 +420,7 @@ class Win32WasapiLoopbackCapture:
     def _end_capture_io(self) -> None:
         with self._io_cond:
             self._io_inflight -= 1
-            if self._io_inflight == 0:
+            if self._io_inflight == 0 or self._closing:
                 self._io_cond.notify_all()
 
     def read_stereo_planar(
@@ -568,16 +458,13 @@ class Win32WasapiLoopbackCapture:
     def close(self) -> None:
         with self._io_cond:
             self._closing = True
-            evt_wake, k32_wake = self._event, self._k32
-        _signal_win32_event(evt_wake, k32_wake)
-        with self._io_cond:
-            while self._io_inflight > 0:
-                self._io_cond.wait()
+            self._lifecycle_gen += 1
+            _drain_wasapi_io_locked(self)
             client, capture, evt, k32 = self._client, self._capture, self._event, self._k32
-            ole32, co_init, co_tid = self._ole32, self._co_init, self._co_init_tid
-            self._client = self._capture = self._event = self._co_init_tid = None
+            self._client = self._capture = self._event = None
             self._fn_get_next = self._fn_get_buf = self._fn_rel_buf = None
-            self._co_init = False
+            self._endpoint_name = ""
+            ole32, co_init, co_tid = _claim_same_thread_co_init_locked(self, "Loopback")
         _finalize_close_resources(client, capture, "Loopback", evt, k32, ole32, co_init, co_tid)
 
 
@@ -599,6 +486,8 @@ class Win32WasapiDualSenseRender:
         self._fn_get_buf: Any = None
         self._fn_rel_buf: Any = None
         self._io_cond = threading.Condition(threading.Lock())
+        self._open_lock = threading.Lock()
+        self._lifecycle_gen: int = 0
         self._io_inflight: int = 0
 
     def __enter__(self) -> Win32WasapiDualSenseRender:
@@ -657,10 +546,11 @@ class Win32WasapiDualSenseRender:
             _raise_wasapi_hr("IMMDeviceEnumerator::GetDevice", hr_dev)
         return int(dev_ptr.value)
 
-    def _attach_render_event(self, client_ptr: int) -> int:
-        if self._k32 is None:
-            self._k32 = _bind_kernel32_events()
-        evt = int(self._k32.CreateEventW(None, False, False, None) or 0)
+    def _attach_render_event(self, client_ptr: int, k32: Any = None) -> int:
+        eff_k32 = k32 if k32 is not None else self._k32
+        if eff_k32 is None:
+            eff_k32 = self._k32 = _bind_kernel32_events()
+        evt = int(eff_k32.CreateEventW(None, False, False, None) or 0)
         if not evt:
             raise OSError("Failed to create WASAPI render event handle")
         try:
@@ -670,11 +560,11 @@ class Win32WasapiDualSenseRender:
                 _raise_wasapi_hr("DualSense SetEventHandle", hr_evt)
             return evt
         except BaseException:
-            self._k32.CloseHandle(evt)
+            eff_k32.CloseHandle(evt)
             raise
 
     def _init_render_client(
-        self, dev_ptr: int, client_ptr: int, mix_ptr_val: int
+        self, dev_ptr: int, client_ptr: int, mix_ptr_val: int, k32: Any = None
     ) -> tuple[int, int | None, int, bool]:
         cur: int = client_ptr
         owned: int | None = client_ptr
@@ -682,7 +572,7 @@ class Win32WasapiDualSenseRender:
             period = _try_init_wasapi_client3(cur, WASAPI_RENDER_FLAGS, mix_ptr_val)
             if period is not None:
                 try:
-                    evt = self._attach_render_event(cur)
+                    evt = self._attach_render_event(cur, k32)
                     owned = None
                     return cur, evt, period, True
                 except OSError as exc:
@@ -694,7 +584,7 @@ class Win32WasapiDualSenseRender:
                     owned = cur
             try:
                 _init_wasapi_client(cur, WASAPI_RENDER_FLAGS, mix_ptr_val, duration_100ns=0)
-                evt = self._attach_render_event(cur)
+                evt = self._attach_render_event(cur, k32)
                 owned = None
                 return cur, evt, 0, True
             except OSError as exc:
@@ -726,20 +616,37 @@ class Win32WasapiDualSenseRender:
             _raise_wasapi_hr("DualSense GetBufferSize", hr_sz)
         return int(buf_sz.value)
 
-    def _open_candidate_device(
-        self, enum_ptr: int, ep: WasapiEndpointDescriptor
-    ) -> WasapiRenderFormat:
-        dev_ptr = mix_ptr_val = client_ptr = render_ptr = render_evt = None
+    def _publish_render_locked(
+        self, ep_label: str, c_ptr: int, r_ptr: int, r_evt: int | None,
+        fmt: WasapiRenderFormat, buf_frames: int, period: int, ev_mode: bool,
+        fns: tuple[Any, Any, Any], ole32: Any, k32: Any, co_init: bool, co_tid: int | None,
+    ) -> None:
+        if ole32 is not None:
+            self._ole32, self._k32 = ole32, k32
+            self._co_init, self._co_init_tid = co_init, co_tid
+        self._endpoint_name = ep_label
+        self._client, self._render, self._fmt = c_ptr, r_ptr, fmt
+        self._event, self._period_frames, self._event_driven = r_evt, period, ev_mode
+        self._buf_frames = buf_frames
+        self._fn_get_pad, self._fn_get_buf, self._fn_rel_buf = fns
+
+    def _start_render_handles(
+        self, dev_ptr: int, eff_ole: Any, k32: Any
+    ) -> tuple[int, int, int | None, WasapiRenderFormat, int, int, bool, tuple[Any, Any, Any]]:
+        eff_k32 = self._k32 if k32 is None else k32
+        mix_ptr_val = client_ptr = render_ptr = render_evt = None
+        started = False
         try:
-            dev_ptr = self._get_device_ptr(enum_ptr, ep.endpoint_id)
             raw_client = _activate_audio_client(dev_ptr)
             try:
-                mix_ptr_val, fmt = _extract_mix_format(raw_client, self._ole32)
+                mix_ptr_val, fmt = _extract_mix_format(raw_client, eff_ole)
             except BaseException:
                 com_release(raw_client)
                 raise
-            client_ptr, render_evt, period, ev_mode = self._init_render_client(
-                dev_ptr, raw_client, mix_ptr_val
+            client_ptr, render_evt, period, ev_mode = (
+                self._init_render_client(dev_ptr, raw_client, mix_ptr_val)
+                if k32 is None
+                else self._init_render_client(dev_ptr, raw_client, mix_ptr_val, k32)
             )
             buf_frames = self._read_render_buffer_size(client_ptr)
             render_ptr = _get_audio_service(client_ptr, IID_IAUDIO_RENDER_CLIENT)
@@ -747,33 +654,59 @@ class Win32WasapiDualSenseRender:
             hr_start = int(_vtable_func(client_ptr, 10, ctypes.c_long)(client_ptr))
             if _hr_failed(hr_start):
                 _raise_wasapi_hr("DualSense render Start", hr_start)
-            self._endpoint_name = _scrub_endpoint_label(
-                ep.friendly_name, fallback="DualSense 4-ch WASAPI"
-            )
-            self._client, self._render, self._fmt = client_ptr, render_ptr, fmt
-            self._event, self._period_frames, self._event_driven = render_evt, period, ev_mode
-            self._buf_frames = buf_frames
-            self._fn_get_pad, self._fn_get_buf, self._fn_rel_buf = fns
-            client_ptr = render_ptr = render_evt = None
-            return fmt
+            started = True
+            return client_ptr, render_ptr, render_evt, fmt, buf_frames, period, ev_mode, fns
         except BaseException:
-            try:
-                try:
-                    com_release(render_ptr)
-                finally:
-                    com_release(client_ptr)
-            finally:
-                if render_evt and self._k32:
-                    self._k32.CloseHandle(render_evt)
+            _finalize_close_resources(
+                client_ptr, render_ptr, "DualSense render", render_evt,
+                eff_k32, None, False, None, stop_client=started,
+            )
             raise
         finally:
-            try:
-                if mix_ptr_val:
-                    self._ole32.CoTaskMemFree(mix_ptr_val)
-            finally:
-                com_release(dev_ptr)
+            if mix_ptr_val:
+                eff_ole.CoTaskMemFree(mix_ptr_val)
 
-    def _probe_dualsense_endpoints(self, enum_ptr: int) -> WasapiRenderFormat:
+    def _open_candidate_device(
+        self, enum_ptr: int, ep: WasapiEndpointDescriptor, *,
+        ole32: Any = None, k32: Any = None, co_init: bool = False,
+        co_tid: int | None = None, expected_gen: int | None = None,
+    ) -> WasapiRenderFormat:
+        eff_ole = self._ole32 if ole32 is None else ole32
+        eff_k32 = self._k32 if k32 is None else k32
+        dev_ptr = client_ptr = render_ptr = render_evt = None
+        try:
+            dev_ptr = self._get_device_ptr(enum_ptr, ep.endpoint_id)
+            (
+                client_ptr, render_ptr, render_evt, fmt, buf_frames, period, ev_mode, fns
+            ) = self._start_render_handles(dev_ptr, eff_ole, k32)
+            ep_label = _scrub_endpoint_label(ep.friendly_name, fallback="DualSense 4-ch WASAPI")
+            with self._io_cond:
+                aborted = self._closing or (
+                    expected_gen is not None and self._lifecycle_gen != expected_gen
+                )
+                if not aborted:
+                    c_p, r_p, e_p = client_ptr, render_ptr, render_evt
+                    client_ptr = render_ptr = render_evt = None
+                    self._publish_render_locked(
+                        ep_label, c_p, r_p, e_p, fmt, buf_frames, period, ev_mode,
+                        fns, ole32, eff_k32, co_init, co_tid,
+                    )
+            if aborted:
+                raise _OpenAbortedError("DualSense render open aborted by concurrent close()")
+            return fmt
+        except BaseException:
+            _finalize_close_resources(
+                client_ptr, render_ptr, "DualSense render", render_evt,
+                eff_k32, None, False, None, stop_client=client_ptr is not None,
+            )
+            raise
+        finally:
+            com_release(dev_ptr)
+
+    def _probe_dualsense_endpoints(
+        self, enum_ptr: int, *, ole32: Any = None, k32: Any = None,
+        co_init: bool = False, co_tid: int | None = None, expected_gen: int | None = None,
+    ) -> WasapiRenderFormat:
         ds_eps = [
             ep
             for ep in enumerate_wasapi_render_endpoints()
@@ -787,7 +720,12 @@ class Win32WasapiDualSenseRender:
         last_err: Exception | None = None
         for ep in ds_eps:
             try:
-                return self._open_candidate_device(enum_ptr, ep)
+                return self._open_candidate_device(
+                    enum_ptr, ep, ole32=ole32, k32=k32, co_init=co_init,
+                    co_tid=co_tid, expected_gen=expected_gen,
+                )
+            except _OpenAbortedError:
+                raise
             except (OSError, ValueError) as exc:
                 if not isinstance(last_err, WasapiDeviceInvalidatedError) or isinstance(
                     exc, WasapiDeviceInvalidatedError
@@ -801,24 +739,33 @@ class Win32WasapiDualSenseRender:
         )
 
     def open(self) -> WasapiRenderFormat:
-        self.close()
-        with self._io_cond:
-            self._closing = False
-        self._ole32 = _load_ole32()
-        self._k32 = _bind_kernel32_events()
-        self._co_init = _co_init_mta(self._ole32)
-        self._co_init_tid = threading.get_ident() if self._co_init else None
-        enum_ptr: int | None = None
-        try:
-            try:
-                enum_ptr = _create_device_enumerator(self._ole32)
-                return self._probe_dualsense_endpoints(enum_ptr)
-            finally:
-                # Release local COM pointers BEFORE self.close() calls CoUninitialize()
-                com_release(enum_ptr)
-        except BaseException:
+        with self._open_lock:
             self.close()
-            raise
+            with self._io_cond:
+                self._lifecycle_gen += 1
+                my_gen = self._lifecycle_gen
+                self._closing = False
+            ole32 = _load_ole32()
+            k32 = _bind_kernel32_events()
+            co_init, co_tid, published = False, None, False
+            enum_ptr: int | None = None
+            try:
+                try:
+                    co_init = _co_init_mta(ole32)
+                    co_tid = threading.get_ident() if co_init else None
+                    enum_ptr = _create_device_enumerator(ole32)
+                    fmt = self._probe_dualsense_endpoints(
+                        enum_ptr, ole32=ole32, k32=k32, co_init=co_init,
+                        co_tid=co_tid, expected_gen=my_gen,
+                    )
+                    published = True
+                    return fmt
+                finally:
+                    com_release(enum_ptr)
+            except BaseException:
+                if not published and co_init:
+                    _co_uninit_if_same_thread(ole32, co_tid, "DualSense render")
+                raise
 
     def _acquire_render_avail_frames_snap(
         self, requested_frames: int, client: int, fn_get_pad: Any, fmt: WasapiRenderFormat | None,
@@ -885,7 +832,7 @@ class Win32WasapiDualSenseRender:
     def _end_render_io(self) -> None:
         with self._io_cond:
             self._io_inflight -= 1
-            if self._io_inflight == 0:
+            if self._io_inflight == 0 or self._closing:
                 self._io_cond.notify_all()
 
     def write_frames_planar(
@@ -947,17 +894,15 @@ class Win32WasapiDualSenseRender:
     def close(self) -> None:
         with self._io_cond:
             self._closing = True
-            evt_wake, k32_wake = self._event, self._k32
-        _signal_win32_event(evt_wake, k32_wake)
-        with self._io_cond:
-            while self._io_inflight > 0:
-                self._io_cond.wait()
+            self._lifecycle_gen += 1
+            _drain_wasapi_io_locked(self)
             client, render, evt, k32 = self._client, self._render, self._event, self._k32
-            ole32, co_init, co_tid = self._ole32, self._co_init, self._co_init_tid
-            self._client = self._render = self._event = self._fmt = self._co_init_tid = None
+            self._client = self._render = self._event = self._fmt = None
             self._buf_frames = self._period_frames = 0
-            self._event_driven = self._co_init = False
+            self._event_driven = False
+            self._endpoint_name = ""
             self._fn_get_pad = self._fn_get_buf = self._fn_rel_buf = None
+            ole32, co_init, co_tid = _claim_same_thread_co_init_locked(self, "DualSense render")
         _finalize_close_resources(
             client, render, "DualSense render", evt, k32, ole32, co_init, co_tid
         )
