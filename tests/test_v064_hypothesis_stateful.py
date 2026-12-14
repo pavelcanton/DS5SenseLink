@@ -282,6 +282,10 @@ def test_hypothesis_custom_scanner_root_resolution_and_containment(
             (scan_root / "Noise" / "Content" / "Paks" / f"p_{idx}").mkdir(parents=True)
         exe_dir = scan_root.joinpath(*layout)
         exe_dir.mkdir(parents=True)
+        if "Binaries" in layout:
+            (scan_root.joinpath(*layout[: layout.index("GameRoot") + 1]) / "Engine").mkdir(
+                exist_ok=True
+            )
         (exe_dir / "HypUE-Win64-Shipping.exe").write_bytes(b"MZ")
 
         found = scan_custom_dirs([scan_root], catalog=(synthetic_game,))

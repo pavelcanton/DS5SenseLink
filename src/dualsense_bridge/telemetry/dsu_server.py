@@ -260,6 +260,9 @@ async def _close_and_wait_transport(
             await asyncio.wait_for(closed_evt.wait(), timeout=_TRANSPORT_CLOSE_TIMEOUT_S)
         except TimeoutError:
             _close_raw_socket(transport)
+        except BaseException:
+            _close_raw_socket(transport)
+            raise
     elif scheduled_foreign and old_loop is not None:
         if closed_sync_evt is not None:
             await asyncio.to_thread(

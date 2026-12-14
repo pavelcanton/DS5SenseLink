@@ -1821,8 +1821,9 @@ def test_v06_regression_atomic_update_blocks_concurrent_install_staged_zip(
         upd_task = asyncio.create_task(inst.atomic_update_mod(mod_id, dl, catalog=cat))
         await asyncio.wait_for(fetcher.entered.wait(), timeout=3.0)
 
-        # Concurrent manual install_staged_zip during download window MUST fail closed!
-        inst.stage_local_zip(mod_id, "side.zip", zip_side)
+        # Concurrent stage_local_zip & install_staged_zip during update MUST fail closed!
+        with pytest.raises(RuntimeError, match="update is currently in progress"):
+            inst.stage_local_zip(mod_id, "side.zip", zip_side)
         with pytest.raises(RuntimeError, match="update is currently in progress"):
             inst.install_staged_zip(mod_id, game_dir, version="v9.9.9", game_id="rdr2")
         assert not (game_dir / "side_only.txt").exists()

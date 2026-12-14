@@ -1911,7 +1911,9 @@ console.log(JSON.stringify({ ok: true }));
 
 
 @pytest.mark.unit
-def test_ux006_catalog_integrity_suggestion_filter_and_mod_hub_badges() -> None:
+def test_ux006_catalog_integrity_suggestion_filter_and_mod_hub_badges(
+    tmp_path: pathlib.Path,
+) -> None:
     cat = ModCatalog()
     by_mod = {m.id: m for m in cat.list_entries()}
     games_raw: list[dict[str, Any]] = list(load_json_resource("games_catalog.json"))
@@ -1936,7 +1938,7 @@ def test_ux006_catalog_integrity_suggestion_filter_and_mod_hub_badges() -> None:
 
     # evaluate_mod_suggestion() filters to recommended==True, non-loader/non-dongle/non-manual-exec
     eng = DualSenseWorkbenchEngine(transport=MockDualSenseTransport())
-    chains = AutoAutomationChains(eng)
+    chains = AutoAutomationChains(eng, prefs_path=tmp_path / "easy_prefs.json")
     by_gobj = {g.game_id: g for g in GAME_CATALOG}
     assert chains.evaluate_mod_suggestion(
         active_game=by_gobj["beamng_drive"], mod_catalog=cat, installed_mod_ids=frozenset()

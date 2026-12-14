@@ -82,7 +82,7 @@
       || (activeEl && activeEl !== document.body && activeEl !== document.documentElement ? activeEl : null)
       || (window.DSB && window.DSB._lastActionBtn) || null;
     const tEl = $("dsb-confirm-title"), bEl = $("dsb-confirm-body"), okBtn = $("dsb-confirm-ok"), cancelBtn = $("dsb-confirm-cancel");
-    dlg.setAttribute("role", danger ? "alertdialog" : "dialog");
+    if (typeof dlg.setAttribute === "function") dlg.setAttribute("role", danger ? "alertdialog" : "dialog");
     if (tEl) tEl.textContent = title;
     if (bEl) {
       const hasLines = Array.isArray(opts.lines) && opts.lines.length > 0;

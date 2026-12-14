@@ -237,7 +237,7 @@
         statusEl.textContent = `✓ Архив принят (${chosenId}, SHA-256: ${sha}…). Нажмите «Установить (SHA-256)» в карточке игры.`;
         notify(`NexusMods ZIP проверен и принят (${chosenId}).`); emitModsUpdated(); uploaded = true;
       } catch (err) { statusEl.textContent = `Ошибка загрузки ZIP: ${errMsg(err)}`; notify(errMsg(err), "error"); }
-      finally { st.uploadInFlight = false; zone.removeAttribute("aria-busy"); fileInp.disabled = false; modSel.disabled = false; }
+      finally { st.uploadInFlight = false; if (typeof zone.removeAttribute === "function") zone.removeAttribute("aria-busy"); fileInp.disabled = false; modSel.disabled = false; }
       if (uploaded) refresh().catch(() => {});
     };
     fileInp.addEventListener("change", () => { const f = fileInp.files && fileInp.files[0]; fileInp.value = ""; if (f) handleFile(f); });
