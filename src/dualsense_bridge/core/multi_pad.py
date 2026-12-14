@@ -419,7 +419,7 @@ class MultiControllerHub:
     ) -> bool:
         sent_gen: int | None = None
         sent_leds: int | None = None
-        while True:
+        for _ in range(64):
             with self._lock:
                 if not self._commit_open_locked(sid, dev, epoch, token):
                     return False
@@ -438,6 +438,10 @@ class MultiControllerHub:
             cmd = self._resolve_open_cmd(sid, cur_pid, cur_gen, cur_cmd)
             tx.send_output(cmd)
             sent_gen, sent_leds = cur_gen, cmd.player_leds
+        with self._lock:
+            return self._commit_open_locked(
+                sid, eff, epoch, token, tx=tx, leds=sent_leds, sent_gen=sent_gen
+            )
     def _record_open_failure_locked(
         self, sid: int, dev: DeviceInfo, epoch: int, token: int, err: str
     ) -> None:

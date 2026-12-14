@@ -1423,7 +1423,7 @@ def test_select_slot_profile_mid_open_toctou_sync() -> None:
     assert hub.get_status()["slots"][1]["profile_id"] == "fps_shooter"
     hub.close_all()
 
-    # Rapid profile churn on all 3 passes terminates via bounded 3-pass fallback and commits
+    # Rapid profile churn during open drains all pending profile_gen updates (CONCURRENCY-017)
     profiles = ["fps_shooter", "racing_sim", "melee_souls"]
 
     class _ChurnProfileTransport(_FakeTransport):
@@ -1437,7 +1437,8 @@ def test_select_slot_profile_mid_open_toctou_sync() -> None:
     hub_b = MultiControllerHub(transport_factory=lambda _: tx_b)
     snaps_b = hub_b.sync_discovered_devices([p0, p1], primary_device_path=p0.path)
     assert snaps_b[1].connected is True
-    assert tx_b.write_count == 3
+    assert snaps_b[1].profile_id == "melee_souls"
+    assert tx_b.write_count == 4
     hub_b.close_all()
 
     # With auto_assign_player_leds=False, mid-open select_slot_profile syncs BOTH hardware & cached

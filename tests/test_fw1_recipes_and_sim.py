@@ -1124,10 +1124,10 @@ class TestReceiverIntegrationF8:
         )
 
         async def _run() -> TelemetryFrame | None:
+            mgr._safe_poll_once = lambda: None
             status = await mgr.start(poll_hz=60.0)
             try:
                 assert mgr._task is not None
-                mgr._task.cancel()
                 port = mgr.bound_ports["codemasters"]
                 assert port > 0
                 assert status["ports"]["codemasters"] == port
