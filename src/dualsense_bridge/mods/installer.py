@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import io
 import logging
@@ -17,6 +18,7 @@ from dualsense_bridge.mods._fs_safe import (
     _IO_REPARSE_TAG_MOUNT_POINT,
     _is_junction_path,
     _is_symlink_or_junction,
+    _make_writable,
     atomic_write_json,
     scrub_windows_paths,
 )
@@ -35,7 +37,6 @@ from dualsense_bridge.mods._installer_archive import (
     _copy_staged_zip_atomic_impl,
     _extract_leaf_label,
     _extract_members_atomic_impl,
-    _handoff_overlapping_uninstall_locked,
     _list_installed_manifests_impl,
     _manifest_order_key,
     _open_verified_zip_handle,
@@ -65,6 +66,12 @@ from dualsense_bridge.mods._installer_health import (
 from dualsense_bridge.mods._installer_health import (
     build_install_plan as _build_install_plan,
 )
+from dualsense_bridge.mods._installer_overlap import (
+    commit_overlapping_uninstall_plan,
+    filter_safe_target_manifests,
+    plan_overlapping_uninstall_locked,
+    prepare_install_backup_dir_locked,
+)
 from dualsense_bridge.mods._installer_paths import (
     _ALLOWED_PF_GAME_LIBRARY_SUBPATHS,
     _BLOCKED_ZIP_EXTENSIONS,
@@ -83,10 +90,12 @@ from dualsense_bridge.mods._installer_paths import (
     validate_safe_game_dir,
 )
 from dualsense_bridge.mods._installer_update_tx import (
+    _drain_future,
     assert_auto_updatable,
     execute_atomic_reinstall_staged_zip,
     execute_atomic_update_mod,
     install_bundle_atomic,
+    is_active_download_tx_context,
     prevalidate_staged_zip_for_reinstall,
     recover_orphaned_update_transactions,
     restore_update_snapshot_locked,
@@ -113,9 +122,7 @@ class ModInstaller:
     """Stages local .zip drop-ins and installs/rolls back mods with automatic file backups."""
 
     def __init__(
-        self,
-        *,
-        staging_root: pathlib.Path | None = None,
+        self, *, staging_root: pathlib.Path | None = None,
         backup_root: pathlib.Path | None = None,
         max_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES,
     ) -> None:
@@ -144,6 +151,9 @@ class ModInstaller:
         self, safe_id: str, safe_name: str, raw_bytes: bytes
     ) -> StagedModRecord:
         with self._lock, get_mod_stage_lock(safe_id):
+            active_tok = self._active_update_tokens.get(safe_id.casefold())
+            if active_tok is not None and not is_active_download_tx_context(safe_id, active_tok):
+                raise RuntimeError(f"Mod {safe_id!r} update is currently in progress")
             return _copy_staged_zip_atomic_impl(self._staging_root, safe_id, safe_name, raw_bytes)
 
     def stage_local_zip(
@@ -168,7 +178,6 @@ class ModInstaller:
     ) -> tuple[pathlib.Path | None, str | None]:
         return _resolve_manifest_staged_zip_impl(mod_dir, safe_id)
 
-
     def _resolve_staged_zip_and_sha(self, safe_id: str) -> tuple[pathlib.Path, str | None]:
         mod_dir = _safe_child_dir(self._staging_root, safe_id, "staging")
         staged_path, expected_sha = self._resolve_manifest_staged_zip(mod_dir, safe_id)
@@ -192,11 +201,8 @@ class ModInstaller:
         return self._resolve_staged_zip_and_sha(safe_id)[0]
 
     def _extract_members_atomic(
-        self,
-        zf: zipfile.ZipFile,
-        members: list[tuple[zipfile.ZipInfo, pathlib.Path]],
-        target_root: pathlib.Path,
-        backup_files_dir: pathlib.Path,
+        self, zf: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, pathlib.Path]],
+        target_root: pathlib.Path, backup_files_dir: pathlib.Path,
         created_dirs_out: list[pathlib.Path] | None = None,
         rollback_state: list[bool] | None = None,
     ) -> tuple[list[str], list[str]]:
@@ -227,13 +233,8 @@ class ModInstaller:
         return pinned
 
     def install_staged_zip(
-        self,
-        mod_id: str,
-        target_game_dir: pathlib.Path,
-        *,
-        version: str | None = None,
-        game_id: str = "",
-        expected_zip_sha256: str | None = None,
+        self, mod_id: str, target_game_dir: pathlib.Path, *, version: str | None = None,
+        game_id: str = "", expected_zip_sha256: str | None = None,
         _update_tx_token: str | None = None,
     ) -> InstalledModRecord:
         """Extract a staged .zip into target_game_dir with full backup & atomic rollback."""
@@ -251,30 +252,27 @@ class ModInstaller:
             clean_game_id = _clean_short_tag(game_id)
             with _open_verified_zip_handle(zip_path, expected_sha, safe_id) as (zip_fh, zip_sha):
                 backup_dir = _safe_child_dir(self._backup_root, safe_id, "backup")
-                backup_files_dir, manifest_path = backup_dir / "files", (
-                    backup_dir / "install_manifest.json"
+                backup_files_dir = backup_dir / "files"
+                manifest_path = backup_dir / "install_manifest.json"
+                preserved_backups, pending_path = prepare_install_backup_dir_locked(
+                    safe_id, target_root, zip_fh, backup_dir, backup_files_dir, manifest_path,
+                    max_uncompressed_bytes=self._max_uncompressed_bytes,
+                    inspect_fn=inspect_zip_members,
+                    collect_preserved_fn=_collect_preserved_backup_rels,
+                    is_sym=_is_symlink_or_junction, rmtree_fn=_safe_rmtree,
+                    write_json=atomic_write_json, read_manifest_fn=_read_manifest_dict,
                 )
-                if _is_symlink_or_junction(manifest_path) or _is_symlink_or_junction(
-                    backup_files_dir
-                ):
-                    raise ValueError(f"Refusing symlink/junction in backup dir for {safe_id!r}")
-                if manifest_path.is_file():
-                    raise ValueError(f"Mod {safe_id!r} is already installed; uninstall first.")
-                preserved_backups: dict[str, pathlib.Path] = {}
-                if backup_dir.exists():
-                    preserved_backups = _collect_preserved_backup_rels(
-                        backup_files_dir, target_root
-                    )
-                    if not preserved_backups:
-                        _safe_rmtree(backup_dir)
                 rec = self._run_install_transaction(
                     safe_id, zip_fh, zip_sha, target_root, backup_dir, backup_files_dir,
                     manifest_path, version=resolved_ver, game_id=clean_game_id,
                     preserved_backups=preserved_backups,
                 )
+                if pending_path.is_file() and not _is_symlink_or_junction(pending_path):
+                    with contextlib.suppress(OSError):
+                        _make_writable(pending_path)
+                        pending_path.unlink()
                 self._commit_install_tx_locked(safe_id, _update_tx_token)
                 return rec
-
 
     def _write_install_manifest(
         self, safe_id: str, target_root: pathlib.Path, zip_sha: str,
@@ -323,24 +321,27 @@ class ModInstaller:
             target_root, created_raw, backed_up_raw = self._parse_uninstall_manifest(
                 manifest_path, safe_id
             )
-            direct_created, direct_backed_up = _handoff_overlapping_uninstall_locked(
+            plan = plan_overlapping_uninstall_locked(
                 self._backup_root, safe_id, backup_dir, target_root,
                 created_raw, backed_up_raw, _manifest_order_key(mf_data, safe_id),
+                installed_manifests=_list_installed_manifests_impl(self._backup_root),
+                prevalidate_fn=_prevalidate_rollback_entries, is_sym=_is_symlink_or_junction,
             )
             removed_count, restored_count = _rollback_changes(
-                target_root, backup_dir / "files", direct_created, direct_backed_up,
+                target_root, backup_dir / "files", plan.direct_created, plan.direct_backed_up,
                 require_backups=True,
+            )
+            commit_overlapping_uninstall_plan(
+                plan, backup_copy_fn=_backup_existing_target,
+                write_json=atomic_write_json, is_sym=_is_symlink_or_junction,
             )
             _safe_rmtree(backup_dir)
             tok = self._active_update_tokens.pop(safe_id.casefold(), None)
             if tok is not None:
                 self._aborted_update_tokens.add(tok)
             return {
-                "mod_id": safe_id,
-                "removed_files": removed_count,
-                "restored_files": restored_count,
+                "mod_id": safe_id, "removed_files": removed_count, "restored_files": restored_count
             }
-
 
     def rollback_game_mods(self, game_id: str) -> dict[str, Any]:
         """Roll back all installed mods for a game (Prepare for Online)."""
@@ -368,27 +369,22 @@ class ModInstaller:
                 mf = bdir / "install_manifest.json"
                 if not _is_symlink_or_junction(mf) and not mf.exists():
                     continue
-                statuses.append(
-                    inspect_single_mod_health(
-                        sid, bdir, staging_root=self._staging_root, backup_root=self._backup_root,
-                        catalog=catalog, direct_hid_games=hid_set, dsx_udp_running=dsx_udp_running,
-                    )
-                )
+                statuses.append(inspect_single_mod_health(
+                    sid, bdir, staging_root=self._staging_root, backup_root=self._backup_root,
+                    catalog=catalog, direct_hid_games=hid_set, dsx_udp_running=dsx_udp_running,
+                ))
         return statuses
 
     def build_install_plan(
         self, mod_id: str, catalog: ModCatalog, *, installed_ids: Collection[str] | None = None
     ) -> dict[str, Any]:
         """Compute topological dependency install plan for mod_id (Frozen Contract)."""
-        effective_installed: Collection[str] = (
-            tuple(
-                str(m["mod_id"])
-                for m in self.list_installed()
-                if isinstance(m.get("mod_id"), str)
+        if installed_ids is None:
+            effective_installed: Collection[str] = tuple(
+                str(m["mod_id"]) for m in self.list_installed() if isinstance(m.get("mod_id"), str)
             )
-            if installed_ids is None
-            else installed_ids
-        )
+        else:
+            effective_installed = installed_ids
         return _build_install_plan(mod_id, catalog, installed_ids=effective_installed)
 
     def preview_install_overlap(self, mod_id: str, target_dir: pathlib.Path) -> dict[str, Any]:
@@ -399,13 +395,12 @@ class ModInstaller:
                 target_dir, extra_blocked_roots=(self._staging_root, self._backup_root)
             )
             zip_path, expected_sha = self._resolve_staged_zip_and_sha(safe_id)
-            installed = self.list_installed()
+            installed = filter_safe_target_manifests(self.list_installed())
             with _open_verified_zip_handle(zip_path, expected_sha, safe_id) as (zip_fh, _sha):
                 return preview_install_overlap_from_zip(
                     safe_id, zip_fh, target_root, installed,
                     max_uncompressed_bytes=self._max_uncompressed_bytes,
                 )
-
 
     def _validate_update_manifest(
         self, safe_id: str, target_game_dir: pathlib.Path | None
@@ -417,11 +412,8 @@ class ModInstaller:
         assert_auto_updatable(safe_id, catalog)
 
     def _snapshot_and_uninstall_for_update(
-        self,
-        safe_id: str,
-        target_game_dir: pathlib.Path | None,
-        catalog: ModCatalog | None,
-        tx_ctx: Any = None,
+        self, safe_id: str, target_game_dir: pathlib.Path | None,
+        catalog: ModCatalog | None, tx_ctx: Any = None,
     ) -> tuple[pathlib.Path, pathlib.Path, list[str], bool, str, str]:
         return snapshot_and_uninstall_for_update(self, safe_id, target_game_dir, catalog, tx_ctx)
 
@@ -437,9 +429,10 @@ class ModInstaller:
     ) -> None:
         with self._lock, get_mod_stage_lock(safe_id):
             if tx_token is not None:
+                owns = self._active_update_tokens.get(safe_id.casefold()) == tx_token
                 self._pop_update_token_locked(safe_id, tx_token)
                 done = self._committed_update_tokens | self._aborted_update_tokens
-                if tx_token in done:
+                if not owns or tx_token in done:
                     return
             self._restore_update_snapshot_locked(
                 safe_id, target_root, tx_dir, snap_rels, had_staging
@@ -504,9 +497,11 @@ class ModInstaller:
             self._committed_update_tokens.add(tx_token)
             self._pop_update_token_locked(safe_id, tx_token)
 
-    def _uncommit_update_tx(self, tx_token: str) -> None:
+    def _uncommit_update_tx(self, tx_token: str, safe_id: str | None = None) -> None:
         with self._lock:
             self._committed_update_tokens.discard(tx_token)
+            if safe_id is not None and safe_id.casefold() not in self._active_update_tokens:
+                self._active_update_tokens[safe_id.casefold()] = tx_token
 
     def _clear_update_tx_state(self, safe_id: str, tx_token: str) -> None:
         with self._lock:
@@ -515,8 +510,7 @@ class ModInstaller:
             self._committed_update_tokens.discard(tx_token)
 
     def _get_update_lock(self, safe_id: str) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        key = safe_id.casefold()
+        loop, key = asyncio.get_running_loop(), safe_id.casefold()
         with self._lock:
             locks = self._update_locks.setdefault(loop, weakref.WeakValueDictionary())
             lock = locks.get(key)
@@ -532,14 +526,17 @@ class ModInstaller:
     ) -> bool:
         if tx_ctx is not None:
             tx_ctx.cleanup_delegated = True
+        fut = asyncio.ensure_future(asyncio.to_thread(
+            self._try_restore_update_snapshot, safe_id, target_root, tx_dir,
+            snap_rels, had_staging, tx_token=tx_token, cleanup_tx_dir=cleanup_tx_dir,
+        ))
         try:
-            return await asyncio.shield(
-                asyncio.to_thread(
-                    self._try_restore_update_snapshot, safe_id, target_root, tx_dir,
-                    snap_rels, had_staging, tx_token=tx_token, cleanup_tx_dir=cleanup_tx_dir,
-                )
-            )
-        except BaseException:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            await _drain_future(fut)
+            raise
+        except Exception:
+            await _drain_future(fut)
             return False
 
     def _verify_zip_stream_bounds(
