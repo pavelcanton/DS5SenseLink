@@ -915,6 +915,39 @@ def test_sec016_http_error_sanitizer_scrubs_windows_and_unc_paths_before_env_pii
                 r"Failed C:\Users\AliceGamerSec016\cfg.json from ::ffff:192.0.2.1",
                 ("192.0.2.1", "cfg.json"),
             ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json peer=aa:bb:cc:dd:ee:ff",
+                ("bb:cc", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "addr=2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+                ("0db8", "8a2e", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "host=[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:8765",
+                ("0db8", "8a2e", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json ip=fe80::1%eth0",
+                ("fe80", "eth0", "cfg.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "url=https://user:SuperSecretPass@localhost:8080/api",
+                ("SuperSecretPass", "user:", "cfg.json"),
+            ),
+            (
+                r"Copy failed: src=C:\Users\AliceGamerSec016\a.json "
+                r"dst=D:\PrivateDir\secret.json --out=E:\OtherPrivate\out.json",
+                ("PrivateDir", "secret.json", "OtherPrivate", "out.json", "a.json"),
+            ),
+            (
+                r"Failed C:\Users\AliceGamerSec016\cfg.json "
+                "ws://user:WsSecretPass@127.0.0.1:8765/ws access_token: tok999 Cookie: sid=xyz",
+                ("WsSecretPass", "tok999", "sid=xyz", "cfg.json"),
+            ),
         ):
             cleaned_after = sanitize_error_message(ValueError(raw_after))
             for tok in forbidden_toks:

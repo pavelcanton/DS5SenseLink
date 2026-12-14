@@ -52,7 +52,8 @@ _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb
 
 _REDACTED_KEY_NAMES = (
     r"x-csrf-token|x-api-key|csrf_token|api_key|apikey|nexus_api_key"
-    r"|serial_number|serial|mac_address|mac|token|password|secret"
+    r"|access_token|refresh_token|client_secret|private_key|passwd"
+    r"|authorization|set-cookie|cookie|serial_number|serial|mac_address|mac|token|password|secret"
 )
 _AUTH_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic)[ \t]++[^\s'\",;)]++")
 _SECRET_KV_RE = re.compile(
@@ -63,10 +64,11 @@ _SECRET_KV_RE = re.compile(
 )
 MOCK_STATE_LOCK = threading.Lock()
 _MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b")
-_URL_USERINFO_RE = re.compile(r"((?i:https?://))[^/\s'\"<>@]++@")
+_URL_USERINFO_RE = re.compile(r"((?i:(?:https?|wss?|ftps?|socks5?)://))[^/\s'\"<>@]++@")
 _WIN_SEG = r"(?:[^\r\n'\",;:|<>?*\s]++|'(?=[^\r\n'\",;:|<>?*\s]))++"
 _WIN_STOP = (
     r"(?![(\[\{'\"]*+(?:[A-Za-z]:|[A-Za-z][A-Za-z0-9+.-]*+://|[\{\[]['\"]"
+    r"|[A-Za-z0-9_.-]{1,48}['\"]?+[ \t]*+="
     rf"|(?i:{_REDACTED_KEY_NAMES})\b['\"]?+[ \t]*+[:=]|(?i:Bearer|Basic)[ \t]"
     r"|[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){4}\b"
     r"|(?:[0-9A-Fa-f]{1,4}:){2}[0-9A-Fa-f:]|[0-9A-Fa-f]{0,4}::[0-9A-Fa-f:%]))"
@@ -75,7 +77,7 @@ _WIN_TAIL = rf"(?:{_WIN_SEG})?+(?:[ ]++{_WIN_STOP}{_WIN_SEG})*+"
 _POSIX_WORD = r"(?:[A-Za-z0-9._-]++|'(?=[A-Za-z0-9._-]))++"
 _POSIX_DIR = rf"{_POSIX_WORD}(?:[ ]++{_POSIX_WORD})*+/"
 _PATH_SCRUB_RE = re.compile(
-    r"((?i:https?://)[^\s'\"<>]++)"
+    r"((?i:(?:https?|wss?|ftps?|socks5?)://)[^\s'\"<>]++)"
     r"|(?i:file://)(?:/?+[A-Za-z]:[\\/]|/++|(?=\S))"
     + _WIN_TAIL
     + r"|\\\\[?.]\\(?:UNC\\[^\\\r\n'\",;:|<>?*\s]++\\|[A-Za-z]:[\\/]|[^\\\r\n'\",;:|<>?*\s]++)"
